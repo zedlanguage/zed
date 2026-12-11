@@ -177,7 +177,7 @@ local probe_span(a: int, b: int) -> Span = span_new(file_id_new(0), byte_pos_new
 /// the declarations.
 probe_compat(x: int, y: int, k: int) -> ([ExprId], [DeclId], [Expr | #none], [Span | #none], [Decl]) {
   ops = [#add, #sub, #mul, #div];
-  op = ops[k - k / 4 * 4] else #outOfBounds -> #add;
+  op = ops[k mod 4];
   (a1, e0) = compat_arena_alloc_expr(compat_arena_new(), #int(x), probe_span(0, 1));
   (a2, e1) = compat_arena_alloc_expr(a1, #int(y), probe_span(1, 2));
   (a3, e2) = compat_arena_alloc_expr(a2, #binary(ExprBinary(op:, lhs: e0, rhs: e1)), probe_span(2, 3));

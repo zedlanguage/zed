@@ -27,7 +27,13 @@ import types.int_set.{IntSpan, int_span_from_interval};
 
 import types.union.branch.{intersect_branch_structural};
 
-import types.union_tracker_cover.{CoverFindOut, CoverIndex, CoverIntSpan, cover_span_lower_bound_hi};
+import types.union_tracker_cover.{
+  CoverFindOut,
+  CoverIndex,
+  CoverSpanNode,
+  cover_span_collect_overlap,
+  cover_span_find_point,
+};
 
 import types.union_tracker_spans.{extract_record_disc_tags};
 
@@ -206,12 +212,7 @@ local collect_atom_hits(ci: CoverIndex, arena: TypeArena, base_hit: int, out: [i
 local collect_int_point_hits(ci: CoverIndex, x: int, out: [int]) -> [int] {
   ei: [int] = [];
   o1 = out.concat(ci.int_points.get(x) else #notFound -> ei);
-  key: Bound = #finite(x);
-  idx = cover_span_lower_bound_hi(ci.int_spans, key);
-  if idx < ci.int_spans.len {
-    sp = ci.int_spans[idx] else #outOfBounds -> CoverIntSpan(lo: #posInf, hi: #negInf, arm_idx: 0);
-    if bound_le(sp.lo, key) && bound_le(key, sp.hi) then o1.push(sp.arm_idx) else o1
-  } else { o1 }
+  match cover_span_find_point(ci.int_spans, #finite(x)) { #none -> o1, arm_idx -> o1.push(arm_idx) }
 }
 
 /// Collects integer point and span hits intersecting [sp].
@@ -237,16 +238,7 @@ local collect_int_span_hits(ci: CoverIndex, sp: IntSpan, out: [int]) -> [int] {
       } else { acc };
     }.acc
   };
-  start = cover_span_lower_bound_hi(ci.int_spans, sp.lo);
-  dummy = CoverIntSpan(lo: #posInf, hi: #negInf, arm_idx: 0);
-  loop {
-    initial k = start;
-    initial .acc = o1;
-    while k < ci.int_spans.len && bound_le((ci.int_spans[k] else #outOfBounds -> dummy).lo, sp.hi);
-    cur = ci.int_spans[k] else #outOfBounds -> dummy;
-    acc' = acc.push(cur.arm_idx);
-    k' = k + 1;
-  }.acc
+  cover_span_collect_overlap(ci.int_spans, sp, o1)
 }
 
 /// Collects covering integer arms for [base_hit].
@@ -307,12 +299,12 @@ local collect_int_hits(ci: CoverIndex, arena: TypeArena, base_hit: int, out: [in
         ar' = a1;
         acc' = if hit then acc.concat(ci.int_points.get(x) else #notFound -> ei) else acc;
       };
-      dummy = CoverIntSpan(lo: #negInf, hi: #negInf, arm_idx: 0);
+      dummy = CoverSpanNode(lo: #negInf, hi: #negInf, arm_idx: 0, left: -1, right: -1, height: 0);
       r2 = loop i {
-        while i < ci.int_spans.len;
+        while i < ci.int_spans.nodes.len;
         initial .ar = r1.ar;
         initial .acc = r1.acc;
-        sp = ci.int_spans[i] else #outOfBounds -> dummy;
+        sp = ci.int_spans.nodes[i] else #outOfBounds -> dummy;
         s = raw_result(arena_int_interval(ar, iv_closed(sp.lo, sp.hi)));
         (a1, hit) = cover_hits(s.arena, base_hit, s.id);
         ar' = a1;
@@ -390,7 +382,7 @@ cover_index_find_covering(ci: CoverIndex, arena: TypeArena, base_hit: int) -> Co
     (a2, o2)
   };
   (a4, o4) = if carrier_mask_contains(CarrierMask(bits: carriers), #int)
-    && (ci.int_points.len > 0 || ci.int_spans.len > 0) { collect_int_hits(ci, a3, base_hit, o3) } else {
+    && (ci.int_points.len > 0 || ci.int_spans.nodes.len > 0) { collect_int_hits(ci, a3, base_hit, o3) } else {
     (a3, o3)
   };
   (a5, o5) = if carrier_mask_contains(CarrierMask(bits: carriers), #struct) {

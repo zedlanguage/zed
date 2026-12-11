@@ -24,7 +24,7 @@ import types.value_stack.{pop_ids};
 /// - [#wild]: Wildcard `_` or variable binder (accepts and covers `any`).
 /// - [#exact]: Exact semantic type pattern (`is T`, scalar literal, or int range).
 /// - [#strLit]: Concrete string literal pattern `SymId` (accepts `Utf8String`, covers `never`).
-/// - [#ratLit]: Concrete rational literal pattern [Rat] (accepts `rat`, covers `never`).
+/// - [#ratLit]: Concrete rational literal pattern `Rat` (accepts `rat`, covers `never`).
 /// - [#atom]: Bare or payload atom `(tag, has_payload, payload_pat_idx)`.
 /// - [#tuple]: Fixed-arity tuple pattern `[pat_idx]`.
 /// - [#record]: Open structural record/struct pattern `(has_struct_ty, struct_ty, fields)` where each field

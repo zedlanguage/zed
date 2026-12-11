@@ -33,8 +33,8 @@ import types.int_set.{IntSpan, int_span_from_interval, int_span_to_interval, mer
 /// A single factored integer clause `$(\bigcup \text{pos}) \setminus (\bigcup \text{neg})$`.
 ///
 /// ## Fields
-/// - [pos]: Positive [IntDomain]s (unioned).
-/// - [neg]: Negative [IntDomain]s (unioned then subtracted).
+/// - [pos]: Positive `IntDomain`s (unioned).
+/// - [neg]: Negative `IntDomain`s (unioned then subtracted).
 struct IntClause { pos: [IntDomain], neg: [IntDomain] }
 
 /// Closed exact representation of an integer carrier subset.
@@ -54,7 +54,7 @@ type IntSetRes = #ok(IntSet) | #refusal(TypeRefusal);
 /// Fallible result of [meet_domain_lists_sweep].
 ///
 /// ## Variants
-/// - [#ok]: Intersected [IntDomain] array.
+/// - [#ok]: Intersected `IntDomain` array.
 /// - [#refusal]: CRT [TypeRefusal].
 type DomListRes = #ok([IntDomain]) | #refusal(TypeRefusal);
 
@@ -82,7 +82,7 @@ int_set_empty() -> IntSet {
 /// `#pure([IntSpan(lo: #negInf, hi: #posInf)])`.
 int_set_full() -> IntSet = #pure([IntSpan(lo: #negInf, hi: #posInf)]);
 
-/// Converts a single [IntDomain] into a canonical [IntSet].
+/// Converts a single `IntDomain` into a canonical [IntSet].
 ///
 /// ## Params
 /// - [dom]: Canonical integer domain.
@@ -207,7 +207,7 @@ int_set_union_many(items: [IntSet]) -> IntSet {
 /// Canonical union [IntSet].
 int_set_union(a: IntSet, b: IntSet) -> IntSet = int_set_union_many([a, b]);
 
-/// Merges two sorted runs of [IntDomain]s by ascending interval lower bound.
+/// Merges two sorted runs of `IntDomain`s by ascending interval lower bound.
 ///
 /// ## Params
 /// - [src]: Source domain array.
@@ -251,7 +251,7 @@ local merge_dom_by_lo_run(src: [IntDomain], lo: int, mid: int, hi: int, dst: [In
 /// - [xs]: Unsorted domain array.
 ///
 /// ## Returns
-/// Non-empty [IntDomain]s sorted by `interval.lo`.
+/// Non-empty `IntDomain`s sorted by `interval.lo`.
 local sort_nonempty_by_lo(xs: [IntDomain]) -> [IntDomain] {
   ed: [IntDomain] = [];
   dummy = int_domain_empty_fallback();
@@ -330,7 +330,7 @@ local meet_one_with_peers(d: IntDomain, peers: [IntDomain], out: [IntDomain]) ->
   res
 }
 
-/// Output-sensitive sorted interval sweep intersecting two [IntDomain] lists in
+/// Output-sensitive sorted interval sweep intersecting two `IntDomain` lists in
 /// `$O((|a|+|b|)\log(|a|+|b|) + K)$`.
 ///
 /// ## Params

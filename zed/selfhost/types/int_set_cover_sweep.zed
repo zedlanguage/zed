@@ -208,8 +208,7 @@ local active_covers_x(active: Map(int, Map(int, int)), x: int) -> bool {
     rm = active.get(m) else #notFound -> Map();
     // Modulus `0` encodes singleton `{residue}`; positive moduli check `x mod m`.
     matched = if m == 0 { rm.contains(x) } else {
-      r = rem_positive(x, m) else #nonPositiveModulus -> -1;
-      rm.contains(r)
+      match rem_positive(x, m) { #nonPositiveModulus -> false, r -> rm.contains(r) }
     };
     i' = i + 1;
     hit' = matched;
@@ -332,12 +331,14 @@ remove_singleton_keys(rem: Map(int, bool), rkeys: [int]) -> Map(int, bool) = loo
 
 /// Checks whether a single point [x] is covered by any modulus group in [moduli].
 ///
+/// Modulus `0` encodes singleton `{residue}`; positive moduli test `x mod m`.
+///
 /// ## Params
 /// - [x]: query integer.
-/// - [moduli]: unbounded modulus groups.
+/// - [moduli]: modulus groups.
 ///
 /// ## Returns
-/// `true` iff some `(m, residues)` contains `x mod m`.
+/// `true` iff some `(m, residues)` covers [x].
 point_covered_by_mods(x: int, moduli: [ModResidues]) -> bool {
   def_m = ModResidues(modulus: 1, residues: Map());
   loop {
@@ -345,9 +346,11 @@ point_covered_by_mods(x: int, moduli: [ModResidues]) -> bool {
     initial .hit = false;
     while i < moduli.len && !hit;
     mr = moduli[i] else #outOfBounds -> def_m;
-    r = rem_positive(x, mr.modulus) else #nonPositiveModulus -> -1;
+    matched = if mr.modulus == 0 { mr.residues.contains(x) } else {
+      match rem_positive(x, mr.modulus) { #nonPositiveModulus -> false, r -> mr.residues.contains(r) }
+    };
     i' = i + 1;
-    hit' = mr.residues.contains(r);
+    hit' = matched;
   }.hit
 }
 

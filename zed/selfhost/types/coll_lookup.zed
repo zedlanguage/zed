@@ -395,6 +395,33 @@ local step_enter_lookup(st: LookupState, recv_ty: int, key_ty: int) -> LookupSta
   }
 }
 
+/// Pops [count] lookup outcomes from [results] in `RC=1` order and restores their original left-to-right
+/// order.
+///
+/// ## Params
+/// - [results]: Post-order [LookupOutcome] stack.
+/// - [count]: Number of branch outcomes to pop.
+///
+/// ## Returns
+/// `(remaining_results, popped_in_order)`.
+local pop_lookup_outcomes(results: [LookupOutcome], count: int) -> ([LookupOutcome], [LookupOutcome]) {
+  er: [LookupOutcome] = [];
+  rev_st = loop i {
+    initial .v = results;
+    initial .rev = er;
+    while i < count;
+    (v1, x) = v.pop() else #empty -> (er, #invalidReceiver);
+    v' = v1;
+    rev' = rev.push(x);
+  };
+  ordered = loop i {
+    initial .out = er;
+    while i < rev_st.rev.len;
+    out' = out.push(rev_st.rev[rev_st.rev.len - 1 - i] else #outOfBounds -> #invalidReceiver);
+  }.out;
+  (rev_st.v, ordered)
+}
+
 /// Classifies an indexing operation `recv_ty[key_ty]` according to Zed's lookup miss-atom law
 /// (`design/04-01 §3.1`) strictly iteratively with zero native recursion: total on guaranteed keys `L`,
 /// `#alwaysMiss` when disjoint from permitted keys `U`, `#outOfBounds` on contiguous integer
@@ -419,16 +446,12 @@ classify_lookup(arena: TypeArena, recv_ty: int, key_ty: int) -> LookupOut {
       #emit(outcome) -> base with { results = base.results.push(outcome) },
       #enter(id) -> step_enter_lookup(base, id, key_ty),
       #finishUnion(arms) -> {
-        start = if base.results.len >= arms.len then base.results.len - arms.len else 0;
-        sub = base.results.slice(start, base.results.len);
-        kept = base.results.slice(0, start);
+        (kept, sub) = pop_lookup_outcomes(base.results, arms.len);
         r = combine_union_outcomes(base.arena, arms, sub);
         base with { arena = r.arena, results = kept.push(r.outcome) }
       },
       #finishInter(count) -> {
-        start = if base.results.len >= count then base.results.len - count else 0;
-        sub = base.results.slice(start, base.results.len);
-        kept = base.results.slice(0, start);
+        (kept, sub) = pop_lookup_outcomes(base.results, count);
         r = combine_inter_outcomes(base.arena, sub);
         base with { arena = r.arena, results = kept.push(r.outcome) }
       },

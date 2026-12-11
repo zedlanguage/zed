@@ -24,10 +24,9 @@ import syntax.ast.ty_pat_refine.{BracketRefineItem, TypeWhereRefine};
 ///
 /// ## Returns
 /// The arena with the span replaced, or [a] unchanged when [id] is out of range.
-arena_set_type_span(a: AstArena, id: TypeId, span: Span) -> AstArena {
-  spans = a.type_spans.set(id, span) else #outOfBounds -> a.type_spans;
-  a with { type_spans = spans }
-}
+arena_set_type_span(a: AstArena, id: TypeId, span: Span) -> AstArena = if id < 0 || id >= a.type_spans.len {
+  a
+} else { a with { type_spans = a.type_spans.set(id, span) else #outOfBounds -> [] } };
 
 /// Appends a bracket refinement group (`[...]`) to a type node.
 ///

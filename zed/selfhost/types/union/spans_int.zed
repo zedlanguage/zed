@@ -43,7 +43,7 @@ struct FastIntDirectOut {
 ///
 /// ## Params
 /// - [spans]: Sorted disjoint [IntSpan] array.
-/// - [target]: Query [Bound].
+/// - [target]: Query `Bound`.
 ///
 /// ## Returns
 /// Index in `0..=spans.len`.

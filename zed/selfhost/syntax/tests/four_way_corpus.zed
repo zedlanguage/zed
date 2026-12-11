@@ -29,7 +29,7 @@ import syntax.corpus.{
 /// Folds integer [v] into [acc] modulo `1_000_000_007`.
 local fold_i(acc: int, v: int) -> int {
   x = acc * 31 + v;
-  x - x / 1_000_000_007 * 1_000_000_007
+  x mod 1_000_000_007
 }
 
 /// Folds UTF-8 bytes of [s] into [acc] modulo `1_000_000_007`.
@@ -57,7 +57,7 @@ local build_synthetic_corpus() -> CorpusFs {
     ipath = "corpus/" ++ tag ++ ".in";
     opath = "corpus/" ++ tag ++ ".out";
     src = "// layer L"
-      ++ span_int_to_dec(n - n / 5 * 5)
+      ++ span_int_to_dec(n mod 5)
       ++ "\n// prog "
       ++ tag
       ++ "\nmain() -> int = "

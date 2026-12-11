@@ -325,7 +325,7 @@ skip_param_tail_to_comma(p: Parser, start: int, close: int) -> int {
 /// ## Returns
 /// The counts with the last one increased; unchanged when [counts] is empty.
 bump_last_count(counts: [int]) -> [int] = match counts.pop() {
-  #empty -> counts,
+  #empty -> [],
   (rest, top) -> rest.push(top + 1),
 };
 
@@ -348,7 +348,7 @@ tuple_param_step(counts: [int], expect_elem: bool, kind: TokenKind) -> ([int], b
   #rParen -> if counts.len > 1 {
     // A nested tuple needs two elements and then counts as one element of its parent.
     match counts.pop() {
-      #empty -> (counts, expect_elem, false),
+      #empty -> ([], expect_elem, false),
       (rest, top) -> if top < 2 { (rest, expect_elem, false) } else { (bump_last_count(rest), false, true) },
     }
   } else { (counts, expect_elem, false) },

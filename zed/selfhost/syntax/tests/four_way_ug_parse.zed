@@ -18,7 +18,7 @@ import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
 /// Updated checksum.
 local fold(acc: int, v: int) -> int {
   x = acc * 31 + v;
-  x - x / 1_000_000_007 * 1_000_000_007
+  x mod 1_000_000_007
 }
 
 /// Maps [RuleKind] to a stable integer code.

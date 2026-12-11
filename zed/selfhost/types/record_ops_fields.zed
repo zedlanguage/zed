@@ -240,6 +240,33 @@ local finish_fields_inter(arena: TypeArena, slice: [OptFields]) -> (TypeArena, O
   (st.ar, st.acc)
 }
 
+/// Pops [count] optional field-list entries from [vals] in `RC=1` order and restores their original order.
+///
+/// ## Params
+/// - [vals]: Post-order [OptFields] value stack.
+/// - [count]: Number of branch results to pop.
+///
+/// ## Returns
+/// `(remaining_vals, popped_in_order)`.
+local pop_opt_fields(vals: [OptFields], count: int) -> ([OptFields], [OptFields]) {
+  def_opt: OptFields = #none;
+  no_opts: [OptFields] = [];
+  rev_st = loop i {
+    initial .v = vals;
+    initial .rev: [OptFields] = [];
+    while i < count;
+    (v1, x) = match v.pop() { #empty -> (no_opts, def_opt), p -> p };
+    v' = v1;
+    rev' = rev.push(x);
+  };
+  ordered = loop i {
+    initial .out: [OptFields] = [];
+    while i < rev_st.rev.len;
+    out' = out.push(rev_st.rev[rev_st.rev.len - 1 - i] else #outOfBounds -> def_opt);
+  }.out;
+  (rev_st.v, ordered)
+}
+
 /// Iteratively collects the sorted list of fields guaranteed on [root].
 ///
 /// Returns `#none` if [root] is not a record (or union/intersection/diff of records). Mirrors
@@ -303,18 +330,18 @@ record_fields(arena: TypeArena, root: TypeId) -> RecordFieldsOut {
         },
       },
       #finishUnion(n) -> {
-        start = if vals.len >= n { vals.len - n } else { 0 };
-        (next_ar, res) = finish_fields_union(ar, vals.slice(start, vals.len));
+        (v_rest, kids) = pop_opt_fields(vals, n);
+        (next_ar, res) = finish_fields_union(ar, kids);
         ar' = next_ar;
         work' = rem_w;
-        vals' = vals.slice(0, start).push(res);
+        vals' = v_rest.push(res);
       },
       #finishInter(n) -> {
-        start = if vals.len >= n { vals.len - n } else { 0 };
-        (next_ar, res) = finish_fields_inter(ar, vals.slice(start, vals.len));
+        (v_rest, kids) = pop_opt_fields(vals, n);
+        (next_ar, res) = finish_fields_inter(ar, kids);
         ar' = next_ar;
         work' = rem_w;
-        vals' = vals.slice(0, start).push(res);
+        vals' = v_rest.push(res);
       },
     };
   };

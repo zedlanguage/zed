@@ -402,7 +402,8 @@ local step_conservative_false(s: RunState, reason: Utf8String) -> RunRes = if s.
 /// next child pushed.
 local step_combinator(s: RunState, is_all: bool, pending: [int], memo: OptMemo) -> RunState = if pending.len
   == 0 { RunState(eng: record_opt(s.eng, memo, is_all), ctx: work_push_val(s.ctx, is_all)) } else {
-  (rest, first) = pending.pop() else #empty -> (pending, -1);
+  ei: [int] = [];
+  (rest, first) = pending.pop() else #empty -> (ei, -1);
   cont = if is_all then #allCont((rest, memo)) else #anyCont((rest, memo));
   s with { ctx = work_push_id(work_push_node(s.ctx, cont), first) }
 };

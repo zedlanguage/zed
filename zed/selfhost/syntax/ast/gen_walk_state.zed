@@ -10,7 +10,7 @@
 //! Rust pushes the children of one node onto the work stack and then reverses that new tail
 //! (`work[base..].reverse()`). Here a visit pushes children onto `pending` in source order and [walker_flush]
 //! moves them onto `work` in reverse, which leaves the stack in the same order. Every task is pushed and
-//! popped once, so a walk is `$O(V + E)$`, and [SymSet] keeps deduplication `$O(1)$` per symbol.
+//! popped once, so a walk is `$O(V + E)$`, and `SymSet` keeps deduplication `$O(1)$` per symbol.
 
 import intern.interner.{StringInterner, SymId};
 

@@ -21,7 +21,7 @@ import syntax.peg.verify.{verify_peg};
 /// Updated checksum.
 local fold(acc: int, v: int) -> int {
   x = acc * 31 + v;
-  x - x / 1_000_000_007 * 1_000_000_007
+  x mod 1_000_000_007
 }
 
 /// Parses and verifies a PEG grammar and folds the rule and SCC summary counts into one integer.

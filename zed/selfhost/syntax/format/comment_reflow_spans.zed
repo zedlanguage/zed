@@ -128,7 +128,7 @@ local index_bracket_spans(bs: Bytes, span_end: Map(int, int)) -> Map(int, int) {
       pos' = pos + 1;
     } else if b == 93 {
       popped = stack.pop();
-      step = match popped { #empty -> (stack, se), (rest, open) -> (rest, se.set(open, pos + 1)) };
+      step = match popped { #empty -> ([], se), (rest, open) -> (rest, se.set(open, pos + 1)) };
       (ns, nse) = step;
       stack' = ns;
       se' = nse;
@@ -157,7 +157,7 @@ local index_paren_spans(bs: Bytes, span_end: Map(int, int)) -> Map(int, int) {
       pos' = pos + 1;
     } else if b == 41 {
       popped = stack.pop();
-      step = match popped { #empty -> (stack, se), (rest, open) -> (rest, se.set(open, pos + 1)) };
+      step = match popped { #empty -> ([], se), (rest, open) -> (rest, se.set(open, pos + 1)) };
       (ns, nse) = step;
       stack' = ns;
       se' = nse;

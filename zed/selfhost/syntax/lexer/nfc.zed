@@ -234,9 +234,38 @@ append_run(out: [int], run: [(int, int)]) -> [int] = loop k {
   acc' = acc.push(cp);
 }.acc;
 
-/// Stable merge sort of `(ccc, cp)` pairs by `ccc`.
+/// Merges two adjacent `ccc`-sorted runs `src[lo..mid)` and `src[mid..hi)` onto [out], taking from the left
+/// run on ties to preserve stability.
 ///
-/// Mirrors `sort_by_key(|&c| combining_class(c))`, which is stable, in `O(k log k)`.
+/// ## Params
+/// - [src]: Source array containing both sorted runs.
+/// - [lo]: Start index of the left run.
+/// - [mid]: End of left run / start of right run.
+/// - [hi]: Exclusive end index of the right run.
+/// - [out]: Destination accumulator.
+///
+/// ## Returns
+/// [out] extended with the merged sorted run.
+local merge_ccc_run(src: [(int, int)], lo: int, mid: int, hi: int, out: [(int, int)]) -> [(int, int)] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .acc = out;
+  while i < mid || j < hi;
+  (ka, va) = src[i] else #outOfBounds -> (0, 0);
+  (kb, vb) = src[j] else #outOfBounds -> (0, 0);
+  // Take from the left run unless the right run holds a strictly smaller key to keep the sort stable.
+  if j >= hi || i < mid && ka <= kb {
+    acc' = acc.push((ka, va));
+    i' = i + 1;
+  } else {
+    acc' = acc.push((kb, vb));
+    j' = j + 1;
+  };
+}.acc;
+
+/// Strictly iterative bottom-up stable merge sort of `(ccc, cp)` pairs by `ccc`.
+///
+/// Mirrors `sort_by_key(|&c| combining_class(c))`, which is stable, in `$O(k \log k)$` with zero recursion.
 ///
 /// ## Params
 /// - [run]: Pairs to sort.
@@ -246,38 +275,22 @@ append_run(out: [int], run: [(int, int)]) -> [int] = loop k {
 sort_by_ccc(run: [(int, int)]) -> [(int, int)] {
   n = run.len;
   if n <= 1 { run } else {
-    mid = n div 2;
-    merge_by_ccc(sort_by_ccc(run.slice(0, mid)), sort_by_ccc(run.slice(mid, n)))
+    loop {
+      initial w = 1;
+      initial .cur = run;
+      while w < n;
+      cur' = loop {
+        initial s = 0;
+        initial .out: [(int, int)] = [];
+        while s < n;
+        mid = min(s + w, n);
+        hi = min(s + w * 2, n);
+        out' = merge_ccc_run(cur, s, mid, hi, out);
+        s' = hi;
+      }.out;
+      w' = w * 2;
+    }.cur
   }
-}
-
-/// Merges two `ccc`-sorted pair lists, taking from [a] on ties.
-///
-/// ## Params
-/// - [a]: First sorted list (earlier in the original order).
-/// - [b]: Second sorted list.
-///
-/// ## Returns
-/// The merged sorted list.
-merge_by_ccc(a: [(int, int)], b: [(int, int)]) -> [(int, int)] {
-  r = loop {
-    initial .i: int = 0;
-    initial .j: int = 0;
-    initial .out: [(int, int)] = [];
-    while i < a.len || j < b.len;
-    (ka, va) = a[i] else #outOfBounds -> (0, 0);
-    (kb, vb) = b[j] else #outOfBounds -> (0, 0);
-    // Take from `a` unless `b` holds a strictly smaller key; this keeps the sort stable.
-    take_a = j >= b.len || i < a.len && ka <= kb;
-    if take_a {
-      out' = out.push((ka, va));
-      i' = i + 1;
-    } else {
-      out' = out.push((kb, vb));
-      j' = j + 1;
-    };
-  };
-  r.out
 }
 
 /// Applies canonical composition to canonically ordered scalars.
@@ -292,6 +305,7 @@ merge_by_ccc(a: [(int, int)], b: [(int, int)]) -> [(int, int)] {
 /// ## Returns
 /// The composed scalars.
 canonical_compose(t: NfcTables, ordered: [int]) -> [int] {
+  empty_out: [int] = [];
   r = loop k {
     initial .out: [int] = [];
     initial .starter_pos: int = -1;
@@ -305,9 +319,9 @@ canonical_compose(t: NfcTables, ordered: [int]) -> [int] {
       starter,
       cp,
     ) else -1;
-    if composed >= 0 {
-      // The pair composes: replace the starter and drop the mark.
-      out' = out.set(starter_pos, composed) else #outOfBounds -> out;
+    if composed >= 0 && starter_pos >= 0 && starter_pos < out.len {
+      // The pair composes: replace the starter in place (`RC=1`) and drop the mark.
+      out' = out.set(starter_pos, composed) else #outOfBounds -> empty_out;
     } else {
       out' = out.push(cp);
       starter_pos' = if ccc == 0 then out.len else starter_pos;
@@ -364,8 +378,8 @@ decompose_to_nfd(t: NfcTables, cp: int, out: [int]) -> [int] = if cp >= HANGUL_S
 /// - [xs]: Stack.
 ///
 /// ## Returns
-/// `(rest, last)`, or `(xs, 0)` when [xs] is empty.
-pop_int(xs: [int]) -> ([int], int) = match xs.pop() { #empty -> (xs, 0), (rest, x) -> (rest, x) };
+/// `(rest, last)`, or `([], 0)` when [xs] is empty.
+pop_int(xs: [int]) -> ([int], int) = match xs.pop() { #empty -> ([], 0), (rest, x) -> (rest, x) };
 
 /// Returns the canonical composition of the pair `(a, b)`, or `-1`.
 ///

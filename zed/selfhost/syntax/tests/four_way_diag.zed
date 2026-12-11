@@ -37,7 +37,7 @@ import syntax.error_payload.{SyntaxErrorUnclosedDelimiter, SyntaxErrorUnexpected
 /// Updated checksum.
 local fold(acc: int, v: int) -> int {
   x = acc * 31 + v;
-  x - x / 1_000_000_007 * 1_000_000_007
+  x mod 1_000_000_007
 }
 
 /// Converts sample syntax errors, applies their repairs to [src], exercises `syntax.compat`, and folds the

@@ -23,6 +23,20 @@ struct RenderGroupRest { sep: Utf8String, close: Utf8String, parts: [int], idx: 
 /// - [#lit]: Emit a literal delimiter fragment directly.
 type RenderItem = #doc(int) | #groupRest(RenderGroupRest) | #lit(Utf8String);
 
+/// Appends every integer in [items] onto [dst] linearly in `RC=1` order without intermediate concat buffers.
+///
+/// ## Params
+/// - [dst]: Target stack.
+/// - [items]: Source elements.
+///
+/// ## Returns
+/// Extended stack.
+local push_all_ints(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = acc.push(items[i] else #outOfBounds -> -1);
+}.acc;
+
 /// Computes the exact rendered UTF-8 byte length of `(nodes, root)` in `$O(\text{nodes})$` time and
 /// `$O(\text{depth})$` stack space.
 ///
@@ -45,7 +59,7 @@ tydoc_nodes_rendered_len(nodes: [TyDocNode], root: int) -> int {
         total' = total + s.byte_len;
       },
       #seq(parts) -> {
-        stack' = srest.concat(parts);
+        stack' = push_all_ints(srest, parts);
       },
       #paren(inner) -> {
         stack' = srest.push(inner);
@@ -53,7 +67,7 @@ tydoc_nodes_rendered_len(nodes: [TyDocNode], root: int) -> int {
       },
       #group(g) -> {
         sep_bytes = if g.parts.len > 1 then g.sep.byte_len * (g.parts.len - 1) else 0;
-        stack' = srest.concat(g.parts);
+        stack' = push_all_ints(srest, g.parts);
         total' = total + g.open.byte_len + g.close.byte_len + sep_bytes;
       },
     };
@@ -85,7 +99,7 @@ tydoc_nodes_is_empty(nodes: [TyDocNode], root: int) -> bool {
         };
       },
       #seq(parts) -> {
-        stack' = srest.concat(parts);
+        stack' = push_all_ints(srest, parts);
       },
       #paren(_) -> {
         stack' = srest;
@@ -97,7 +111,7 @@ tydoc_nodes_is_empty(nodes: [TyDocNode], root: int) -> bool {
           stack' = srest;
           empty' = false;
         } else {
-          stack' = srest.concat(g.parts);
+          stack' = push_all_ints(srest, g.parts);
         };
       },
     };

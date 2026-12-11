@@ -132,6 +132,34 @@ finish_opt_inter(arena: TypeArena, slice: [OptTy]) -> (TypeArena, OptTy) {
   } else { (arena, #none) }
 }
 
+/// Pops [count] optional type entries from [vals] in `RC=1` order, restoring their original left-to-right
+/// order.
+///
+/// ## Params
+/// - [vals]: Post-order [OptTy] value stack.
+/// - [count]: Number of branch results to pop.
+///
+/// ## Returns
+/// `(remaining_vals, popped_in_order)`.
+pop_opt_tys(vals: [OptTy], count: int) -> ([OptTy], [OptTy]) {
+  def_opt: OptTy = #none;
+  no_opts: [OptTy] = [];
+  rev_st = loop i {
+    initial .v = vals;
+    initial .rev: [OptTy] = [];
+    while i < count;
+    (v1, x) = match v.pop() { #empty -> (no_opts, def_opt), p -> p };
+    v' = v1;
+    rev' = rev.push(x);
+  };
+  ordered = loop i {
+    initial .out: [OptTy] = [];
+    while i < rev_st.rev.len;
+    out' = out.push(rev_st.rev[rev_st.rev.len - 1 - i] else #outOfBounds -> def_opt);
+  }.out;
+  (rev_st.v, ordered)
+}
+
 /// Iteratively projects the semantic type of [field] from [root].
 ///
 /// Returns `#none` when [field] is not guaranteed present on every non-empty branch. Mirrors
@@ -201,19 +229,19 @@ record_field_type(arena: TypeArena, root: TypeId, field: int) -> RecordTypeOut {
         },
       },
       #finishUnion(n) -> {
-        // Combine the last `n` results into one, replacing them on the value stack.
-        start = if vals.len >= n { vals.len - n } else { 0 };
-        (next_ar, res) = finish_opt_union(ar, vals.slice(start, vals.len));
+        // Combine the last `n` results into one, replacing them on the value stack in `RC=1` order.
+        (v_rest, kids) = pop_opt_tys(vals, n);
+        (next_ar, res) = finish_opt_union(ar, kids);
         ar' = next_ar;
         work' = rem_w;
-        vals' = vals.slice(0, start).push(res);
+        vals' = v_rest.push(res);
       },
       #finishInter(n) -> {
-        start = if vals.len >= n { vals.len - n } else { 0 };
-        (next_ar, res) = finish_opt_inter(ar, vals.slice(start, vals.len));
+        (v_rest, kids) = pop_opt_tys(vals, n);
+        (next_ar, res) = finish_opt_inter(ar, kids);
         ar' = next_ar;
         work' = rem_w;
-        vals' = vals.slice(0, start).push(res);
+        vals' = v_rest.push(res);
       },
     };
   };

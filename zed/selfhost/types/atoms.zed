@@ -358,6 +358,33 @@ local schedule_compound(arena: TypeArena, id: TypeId, work: [RewriteStep], vals:
   }
 }
 
+/// Pops [count] rewritten handles from [vals] in `RC=1` order and restores their original order.
+///
+/// ## Params
+/// - [vals]: Post-order value stack.
+/// - [count]: Number of child handles to pop.
+///
+/// ## Returns
+/// `(remaining_vals, popped_in_order)`.
+local pop_filter_vals(vals: [TypeId], count: int) -> ([TypeId], [TypeId]) {
+  def_id = TypeId(raw: 0);
+  no_ids: [TypeId] = [];
+  rev_st = loop i {
+    initial .v = vals;
+    initial .rev: [TypeId] = [];
+    while i < count;
+    (v1, x) = match v.pop() { #empty -> (no_ids, def_id), p -> p };
+    v' = v1;
+    rev' = rev.push(x);
+  };
+  ordered = loop i {
+    initial .out: [TypeId] = [];
+    while i < rev_st.rev.len;
+    out' = out.push(rev_st.rev[rev_st.rev.len - 1 - i] else #outOfBounds -> def_id);
+  }.out;
+  (rev_st.v, ordered)
+}
+
 /// Iteratively rewrites [root] under [mode] using an explicit work stack and memo map.
 ///
 /// Mirrors `crate::atoms::rewrite_atom_filter` without recursion so deep type DAGs never risk call-stack
@@ -372,6 +399,7 @@ local schedule_compound(arena: TypeArena, id: TypeId, work: [RewriteStep], vals:
 /// Updated `ArenaId` with the rewritten root type.
 local rewrite_atom_filter(arena: TypeArena, root: TypeId, mode: AtomFilter) -> ArenaId {
   def_id = TypeId(raw: 0);
+  no_ids: [TypeId] = [];
   def_step: RewriteStep = #enter(def_id);
   no_steps: [RewriteStep] = [];
   // Post-order rewrite with an explicit stack; `memo` maps each visited id to its rewritten id.
@@ -410,29 +438,28 @@ local rewrite_atom_filter(arena: TypeArena, root: TypeId, mode: AtomFilter) -> A
       },
       // Combine the last `count` rewritten children and memoize the result for `orig`.
       #finishUnion(orig, count) -> {
-        start = if vals.len >= count { vals.len - count } else { 0 };
-        r = arena_union(a, vals.slice(start, vals.len));
+        (v_rest, kids) = pop_filter_vals(vals, count);
+        r = arena_union(a, kids);
         a' = r.arena;
         memo' = memo.set(orig.raw, r.id);
         work' = rem_w;
-        vals' = vals.slice(0, start).push(r.id);
+        vals' = v_rest.push(r.id);
       },
       #finishInter(orig, count) -> {
-        start = if vals.len >= count { vals.len - count } else { 0 };
-        r = arena_inter(a, vals.slice(start, vals.len));
+        (v_rest, kids) = pop_filter_vals(vals, count);
+        r = arena_inter(a, kids);
         a' = r.arena;
         memo' = memo.set(orig.raw, r.id);
         work' = rem_w;
-        vals' = vals.slice(0, start).push(r.id);
+        vals' = v_rest.push(r.id);
       },
       #finishDiff(orig, rhs) -> {
-        top_idx = if vals.len > 0 { vals.len - 1 } else { 0 };
-        lhs_f = if vals.len > 0 { vals[top_idx] else #outOfBounds -> a.never } else { a.never };
+        (v_rest, lhs_f) = match vals.pop() { #empty -> (no_ids, a.never), p -> p };
         r = arena_diff(a, lhs_f, rhs);
         a' = r.arena;
         memo' = memo.set(orig.raw, r.id);
         work' = rem_w;
-        vals' = vals.slice(0, top_idx).push(r.id);
+        vals' = v_rest.push(r.id);
       },
     };
   };

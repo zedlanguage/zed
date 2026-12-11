@@ -46,7 +46,7 @@ type ScanItem = #expr((ExprId, bool)) | #stmt((StmtId, bool)) | #pushShadow([Sym
 
 /// State of one nested-loop scan.
 ///
-/// Mirrors `NestedLoopScanner`; the result list is owned here instead of borrowed. The Rust stack of [SymSet]
+/// Mirrors `NestedLoopScanner`; the result list is owned here instead of borrowed. The Rust stack of `SymSet`
 /// values is stored as lists plus per-symbol counts (see the module header).
 ///
 /// ## Fields

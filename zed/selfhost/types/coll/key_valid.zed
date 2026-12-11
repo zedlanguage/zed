@@ -7,7 +7,7 @@ import types.arena_node.{RecordField, TypeArena, TypeId, TypeNode, record_type_i
 
 import types.dnf.{Dnf};
 
-import types.dnf.indices.{raw_ids, unfolded_index};
+import types.dnf.indices.{unfolded_index};
 
 import types.dnf.payload_expr.{payload_empty};
 
@@ -115,10 +115,10 @@ push_dnf_atom_payloads(dnf: Dnf, out: [int]) -> PayloadPushOut = if dnf.atoms.co
             pacc' = pacc.push(ty);
           },
           #or(cs) -> {
-            pstack' = prest.concat(cs);
+            pstack' = push_ints_into(prest, cs);
           },
           #and(cs) -> {
-            pstack' = prest.concat(cs);
+            pstack' = push_ints_into(prest, cs);
           },
         };
       };
@@ -167,7 +167,7 @@ local push_one_compound_carrier(arena: TypeArena, cdnf: CompoundDnf, allow_fn_br
             p = cl.pos_conj[j] else #outOfBounds -> 0;
             s' = if has_non_fn && is_fn_node(arena, p) then s else s.push(p);
           }.s;
-          acc' = acc1.concat(cl.pos_disj);
+          acc' = push_ints_into(acc1, cl.pos_disj);
         };
       };
     };
@@ -207,6 +207,34 @@ local push_dnf_compound_children(arena: TypeArena, dnf: Dnf, stack: [int]) -> (b
   }
 }
 
+/// Appends all elements of [items] onto [dst] in `RC=1` order.
+///
+/// ## Params
+/// - [dst]: Target integer stack.
+/// - [items]: Source integer slice.
+///
+/// ## Returns
+/// Extended integer stack.
+local push_ints_into(dst: [int], items: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = acc.push(items[i] else #outOfBounds -> 0);
+}.acc;
+
+/// Appends the raw `TypeId` handles of [items] onto [dst] in `RC=1` order.
+///
+/// ## Params
+/// - [dst]: Target integer stack.
+/// - [items]: Source `[TypeId]` array.
+///
+/// ## Returns
+/// Extended integer stack.
+local push_raw_type_ids(dst: [int], items: [TypeId]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < items.len;
+  acc' = acc.push((items[i] else #outOfBounds -> TypeId(raw: 0)).raw);
+}.acc;
+
 /// Pushes child `TypeId`s relevant to key validity from [node] onto [stack].
 ///
 /// ## Params
@@ -226,14 +254,8 @@ local push_key_children(arena: TypeArena, cur: int, node: TypeNode, stack: [int]
   #array({ raw: elem }, _) -> stack.push(elem),
   #set({ raw: elem }) -> stack.push(elem),
   #range({ raw: elem }, _) -> stack.push(elem),
-  #tuple(items_ids) -> {
-    items = raw_ids(items_ids);
-    stack.concat(items)
-  },
-  #union(items_ids) -> {
-    items = raw_ids(items_ids);
-    stack.concat(items)
-  },
+  #tuple(items_ids) -> push_raw_type_ids(stack, items_ids),
+  #union(items_ids) -> push_raw_type_ids(stack, items_ids),
   #record(rec) -> loop i {
     while i < rec.fields.len;
     initial .acc = stack;
@@ -276,8 +298,7 @@ local fallback_refusal_key_validity(arena: TypeArena, ty: int) -> KeyValidity {
           stack' = srest;
         },
         #inter(items_ids) -> {
-          items = raw_ids(items_ids);
-          stack' = srest.concat(items);
+          stack' = push_raw_type_ids(srest, items_ids);
         },
         #diff({ raw: lhs }, _) -> {
           stack' = srest.push(lhs);

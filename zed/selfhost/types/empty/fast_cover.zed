@@ -18,15 +18,15 @@ import types.dnf.domain_parts.{domain_has_members};
 ///
 /// ## Fields
 /// - [has]: `true` when extraction succeeded.
-/// - [lo]: Inclusive lower [Bound].
-/// - [hi]: Inclusive upper [Bound].
+/// - [lo]: Inclusive lower `Bound`.
+/// - [hi]: Inclusive upper `Bound`.
 struct OptBounds { has: bool, lo: Bound, hi: Bound }
 
 /// Single indexed entry `(lo, hi, idx)` stored inside [PureIntCoverIndex].
 ///
 /// ## Fields
-/// - [lo]: Inclusive lower [Bound].
-/// - [hi]: Inclusive upper [Bound].
+/// - [lo]: Inclusive lower `Bound`.
+/// - [hi]: Inclusive upper `Bound`.
 /// - [idx]: Caller-supplied payload index.
 struct BoundEntry { lo: Bound, hi: Bound, idx: int }
 
@@ -77,7 +77,7 @@ struct PureIntCoverIndex { entries: [BoundEntry], size: int, max_hi: [Bound] }
 /// ## Params
 /// - [xs]: Owned bound array.
 /// - [i]: Target index.
-/// - [v]: Replacement [Bound].
+/// - [v]: Replacement `Bound`.
 ///
 /// ## Returns
 /// Updated array.

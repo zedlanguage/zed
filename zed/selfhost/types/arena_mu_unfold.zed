@@ -1,145 +1,339 @@
-//! Eager 1-step contractive `Mu` unfolding (`drain_pending_mu_unfoldings`) and de Bruijn variable
-//! substitution (`VarRewrite::Unfold`) for `TypeArena`.
+//! Eager 1-step contractive `Mu` unfolding (`drain_pending_mu_unfoldings`) and iterative DAG-memoized de
+//! Bruijn variable substitution (`VarRewrite::Unfold`) for `TypeArena`.
 //!
 //! Mirrors `drain_pending_mu_unfoldings` (`crates/zed-types/src/mu.rs`) and `VarRewrite::Unfold`
-//! (`crates/zed-types/src/mu_subst.rs`) so closed contractive `#mu` nodes cache their exact 1-step unfolding
-//! at interning time.
+//! (`crates/zed-types/src/mu_subst.rs`) in `$O(|G|)$` DAG time with zero native call-stack recursion so
+//! closed contractive `#mu` nodes cache their exact 1-step unfolding at interning time without exponential
+//! blowup on shared DAGs.
+
+import domains.product.{IntDomain};
 
 import types.arena_mu_hooks.{is_contractive_mu};
 
-import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, arena_get, arena_mu_free_depth};
+import types.arena_node.{
+  RecordField,
+  RecordType,
+  TypeArena,
+  TypeId,
+  TypeNode,
+  arena_get,
+  arena_mu_free_depth,
+};
 
 import types.arena_raw.{RawInternOut, RawInternRes, arena_try_intern_raw_node};
 
 import types.error.{TypeRefusal};
 
-/// Rewrites `[TypeId]` children by substituting `#muVar(depth)` with closed [repl].
+/// Explicit worklist step for iterative DAG-memoized `Mu` unfolding substitution.
 ///
-/// ## Params
-/// - [arena]: active arena.
-/// - [items]: child type handles.
-/// - [depth]: current de Bruijn target depth.
-/// - [repl]: closed replacement handle (`mu_id`).
-/// - [pending]: pending unfold queue.
+/// ## Variants
+/// - [#enter]: Visit `(cur, depth)` and either memo-hit, resolve leaf, or enqueue children.
+/// - [#atomPayload]: Reconstruct `#atomPayload(tag, payload)` and memoize under `(orig_raw, depth)`.
+/// - [#tuple]: Reconstruct `#tuple(items)` from the top `count` values.
+/// - [#record]: Reconstruct `#record(RecordType(fields, open))` from `names` and top values.
+/// - [#fnTy]: Reconstruct `#fnTy(params, ret)` from `param_count` params and top `ret`.
+/// - [#array]: Reconstruct `#array(elem, len_opt)`.
+/// - [#set]: Reconstruct `#set(elem)`.
+/// - [#morphism]: Reconstruct `#morphism(g, pm, v, fin)`.
+/// - [#range]: Reconstruct `#range(elem, fin)`.
+/// - [#union]: Reconstruct `#union(items)` from the top `count` values.
+/// - [#inter]: Reconstruct `#inter(items)` from the top `count` values.
+/// - [#neg]: Reconstruct `#neg(inner)`.
+/// - [#diff]: Reconstruct `#diff(lhs, rhs)`.
+/// - [#mu]: Reconstruct `#mu(name_opt, body)`.
+local type UnfoldStep = #enter(TypeId, int)
+  | #atomPayload(int, int, int)
+  | #tuple(int, int, int)
+  | #record(int, int, [int], bool)
+  | #fnTy(int, int, int)
+  | #array(int, int, IntDomain | #none)
+  | #set(int, int)
+  | #morphism(int, int, bool)
+  | #range(int, int, bool)
+  | #union(int, int, int)
+  | #inter(int, int, int)
+  | #neg(int, int)
+  | #diff(int, int)
+  | #mu(int, int, int | #none);
+
+/// State threaded through the iterative [subst_mu_var_in_node] worklist.
 ///
-/// ## Returns
-/// `#ok((arena, rewritten_ids, pending))` or `#err(TypeRefusal)`.
-local subst_mu_ids(arena: TypeArena, items: [TypeId], depth: int, repl: TypeId, pending: [TypeId]) -> #ok(
-  (TypeArena, [TypeId], [TypeId]),
-)
-  | #err(TypeRefusal) {
-  def_id = TypeId(raw: 0);
-  // Substitute into each child in order; the arena and pending queue are threaded through.
-  st = loop {
-    initial i = 0;
-    initial failed = false;
-    initial .a = arena;
-    initial .out: [TypeId] = [];
-    initial .p = pending;
-    initial .err: TypeRefusal | #none = #none;
-    while i < items.len && !failed;
-    cid = items[i] else #outOfBounds -> def_id;
-    match subst_mu_var_in_node(a, cid, depth, repl, p) {
-      #err(e) -> {
-        err' = e;
-        failed' = true;
-      },
-      #ok(res) -> {
-        i' = i + 1;
-        a' = res.arena;
-        out' = out.push(res.id);
-        p' = res.pending;
-      },
-    };
-  };
-  match st.err { #none -> #ok((st.a, st.out, st.p)), e -> #err(e) }
+/// ## Fields
+/// - [arena]: Active type arena.
+/// - [pending]: Queued closed contractive `#mu` handles awaiting unfolding.
+/// - [memo]: DAG memoization table `(orig_raw, depth) -> rewritten_id`.
+/// - [work]: Pending [UnfoldStep] stack.
+/// - [vals]: Post-order rewritten [TypeId] stack.
+/// - [err]: First capacity/structural refusal encountered, or `#none`.
+local struct UnfoldState {
+  arena: TypeArena,
+  pending: [TypeId],
+  memo: Map((int, int), TypeId),
+  work: [UnfoldStep],
+  vals: [TypeId],
+  err: TypeRefusal | #none,
 }
 
-/// Rewrites every field type in [rec] under [subst_mu_var_in_node].
+/// Pushes `#enter(items[i], depth)` onto [work] in reverse order so children evaluate left to right.
 ///
 /// ## Params
-/// - [arena]: active arena.
-/// - [rec]: canonical record type.
-/// - [depth]: current de Bruijn target depth.
-/// - [repl]: closed replacement handle.
-/// - [pending]: pending unfold queue.
+/// - [work]: Worklist stack.
+/// - [items]: Child type handles in source order.
+/// - [depth]: Target de Bruijn depth.
 ///
 /// ## Returns
-/// `#ok(RawInternOut)` or `#err(TypeRefusal)`.
-local subst_mu_record(
-  arena: TypeArena,
-  rec: RecordType,
-  depth: int,
-  repl: TypeId,
-  pending: [TypeId],
-) -> RawInternRes {
-  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
-  // Substitute into each field type in order; the arena and pending queue are threaded through.
-  st = loop {
-    initial i = 0;
-    initial failed = false;
-    initial .a = arena;
-    initial .fs: [RecordField] = [];
-    initial .p = pending;
-    initial .err: TypeRefusal | #none = #none;
-    while i < rec.fields.len && !failed;
-    f = rec.fields[i] else #outOfBounds -> def_f;
-    match subst_mu_var_in_node(a, f.ty, depth, repl, p) {
-      #err(e) -> {
-        err' = e;
-        failed' = true;
-      },
-      #ok(r) -> {
-        i' = i + 1;
-        a' = r.arena;
-        fs' = fs.push(RecordField(name: f.name, ty: r.id));
-        p' = r.pending;
-      },
-    };
+/// Extended [UnfoldStep] stack.
+local push_enter_ids_rev(work: [UnfoldStep], items: [TypeId], depth: int) -> [UnfoldStep] {
+  def_id = TypeId(raw: 0);
+  loop i {
+    initial .acc = work;
+    while i < items.len;
+    cid = items[items.len - 1 - i] else #outOfBounds -> def_id;
+    acc' = acc.push(#enter(cid, depth));
+  }.acc
+}
+
+/// Pops [count] handles from [vals] in `RC=1` order and restores their original left-to-right sequence.
+///
+/// ## Params
+/// - [vals]: Post-order value stack.
+/// - [count]: Number of child handles to pop.
+///
+/// ## Returns
+/// `(remaining_vals, popped_children_in_order)`.
+local pop_type_ids(vals: [TypeId], count: int) -> ([TypeId], [TypeId]) {
+  def_id = TypeId(raw: 0);
+  no_ids: [TypeId] = [];
+  rev_st = loop i {
+    initial .v = vals;
+    initial .rev: [TypeId] = [];
+    while i < count;
+    (v1, x) = match v.pop() { #empty -> (no_ids, def_id), p -> p };
+    v' = v1;
+    rev' = rev.push(x);
   };
-  match st.err {
-    #none -> arena_try_intern_raw_node(st.a, #record(RecordType(fields: st.fs, open: rec.open)), st.p),
-    e -> #err(e),
+  ordered = loop i {
+    initial .out: [TypeId] = [];
+    while i < rev_st.rev.len;
+    out' = out.push(rev_st.rev[rev_st.rev.len - 1 - i] else #outOfBounds -> def_id);
+  }.out;
+  (rev_st.v, ordered)
+}
+
+/// Interns [node] and records `(orig_raw, depth) -> id` into [st].
+///
+/// ## Params
+/// - [st]: Active [UnfoldState].
+/// - [orig_raw]: Original node raw index.
+/// - [depth]: Binder depth of the rewrite.
+/// - [node]: Reconstructed [TypeNode].
+/// - [vals]: Updated post-order stack with child operands already popped.
+///
+/// ## Returns
+/// Updated [UnfoldState].
+local commit_unfold_node(
+  st: UnfoldState,
+  orig_raw: int,
+  depth: int,
+  node: TypeNode,
+  vals: [TypeId],
+) -> UnfoldState = match arena_try_intern_raw_node(st.arena, node, st.pending) {
+  #err(e) -> st with { vals = vals, err = e },
+  #ok(r) -> st with {
+    arena = r.arena,
+    pending = r.pending,
+    memo = st.memo.set((orig_raw, depth), r.id),
+    vals = vals.push(r.id),
+  },
+};
+
+/// Schedules `#record` field types onto [work] in reverse source order after pushing the finish step.
+///
+/// ## Params
+/// - [work]: Active [UnfoldStep] stack.
+/// - [orig_raw]: Original record node raw index.
+/// - [depth]: Current de Bruijn depth.
+/// - [rec]: Canonical [RecordType] to rewrite.
+///
+/// ## Returns
+/// Extended [UnfoldStep] stack.
+local push_record_unfold(work: [UnfoldStep], orig_raw: int, depth: int, rec: RecordType) -> [UnfoldStep] {
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  names = loop i {
+    initial .ns: [int] = [];
+    while i < rec.fields.len;
+    ns' = ns.push((rec.fields[i] else #outOfBounds -> def_f).name);
+  }.ns;
+  loop i {
+    initial .w = work.push(#record(orig_raw, depth, names, rec.open));
+    while i < rec.fields.len;
+    f = rec.fields[rec.fields.len - 1 - i] else #outOfBounds -> def_f;
+    w' = w.push(#enter(f.ty, depth));
+  }.w
+}
+
+/// Schedules children or resolves a leaf for `#enter(cur, depth)`.
+///
+/// ## Params
+/// - [st]: Active [UnfoldState] with the `#enter` step already popped from `st.work`.
+/// - [cur]: Current subtree root.
+/// - [depth]: Target de Bruijn depth.
+/// - [repl]: Closed replacement handle (`mu_id`).
+///
+/// ## Returns
+/// Updated [UnfoldState].
+local step_enter_unfold(st: UnfoldState, cur: TypeId, depth: int, repl: TypeId) -> UnfoldState {
+  if arena_mu_free_depth(st.arena, cur) <= depth { st with { vals = st.vals.push(cur) } } else {
+    match st.memo.get((cur.raw, depth)) {
+      #notFound -> match arena_get(st.arena, cur) {
+        #none -> st with { vals = st.vals.push(cur) },
+        #muVar(idx) -> if idx == depth {
+          st with { memo = st.memo.set((cur.raw, depth), repl), vals = st.vals.push(repl) }
+        } else if idx > depth { commit_unfold_node(st, cur.raw, depth, #muVar(idx - 1), st.vals) } else {
+          st with { memo = st.memo.set((cur.raw, depth), cur), vals = st.vals.push(cur) }
+        },
+        #atomPayload(tag, p) -> st with {
+          work = st.work.push(#atomPayload(cur.raw, depth, tag)).push(#enter(p, depth)),
+        },
+        #tuple(items) -> st with {
+          work = push_enter_ids_rev(st.work.push(#tuple(cur.raw, depth, items.len)), items, depth),
+        },
+        #record(rec) -> st with { work = push_record_unfold(st.work, cur.raw, depth, rec) },
+        #fnTy(params, ret) -> st with {
+          work = push_enter_ids_rev(
+            st.work.push(#fnTy(cur.raw, depth, params.len)).push(#enter(ret, depth)),
+            params,
+            depth,
+          ),
+        },
+        #array(elem, len_opt) -> st with {
+          work = st.work.push(#array(cur.raw, depth, len_opt)).push(#enter(elem, depth)),
+        },
+        #set(elem) -> st with { work = st.work.push(#set(cur.raw, depth)).push(#enter(elem, depth)) },
+        #morphism(g, pm, v, fin) -> st with {
+          work = st.work
+            .push(#morphism(cur.raw, depth, fin))
+            .push(#enter(v, depth))
+            .push(#enter(pm, depth))
+            .push(#enter(g, depth)),
+        },
+        #range(elem, fin) -> st with {
+          work = st.work.push(#range(cur.raw, depth, fin)).push(#enter(elem, depth)),
+        },
+        #union(items) -> st with {
+          work = push_enter_ids_rev(st.work.push(#union(cur.raw, depth, items.len)), items, depth),
+        },
+        #inter(items) -> st with {
+          work = push_enter_ids_rev(st.work.push(#inter(cur.raw, depth, items.len)), items, depth),
+        },
+        #neg(inner) -> st with { work = st.work.push(#neg(cur.raw, depth)).push(#enter(inner, depth)) },
+        #diff(lhs, rhs) -> st with {
+          work = st.work.push(#diff(cur.raw, depth)).push(#enter(rhs, depth)).push(#enter(lhs, depth)),
+        },
+        #mu(name_opt, body) -> st with {
+          work = st.work.push(#mu(cur.raw, depth, name_opt)).push(#enter(body, depth + 1)),
+        },
+        _ -> st with { vals = st.vals.push(cur) },
+      },
+      cached -> st with { vals = st.vals.push(cached) },
+    }
   }
 }
 
-/// Rewrites the three type components of `#morphism(g, pm, v, fin)` under [subst_mu_var_in_node].
+/// Zips field names [names] with rewritten field types [tys] into canonical `[RecordField]` entries.
 ///
 /// ## Params
-/// - [arena]: active arena.
-/// - [g]: guarantee key domain.
-/// - [pm]: permission key domain.
-/// - [v]: value codomain.
-/// - [fin]: finiteness flag.
-/// - [depth]: current de Bruijn target depth.
-/// - [repl]: closed replacement handle.
-/// - [pending]: pending unfold queue.
+/// - [names]: Sorted field name symbol IDs.
+/// - [tys]: Rewritten field type handles matching [names] 1-to-1.
 ///
 /// ## Returns
-/// `#ok(RawInternOut)` or `#err(TypeRefusal)`.
-local subst_mu_morphism(
-  arena: TypeArena,
-  g: TypeId,
-  pm: TypeId,
-  v: TypeId,
-  fin: bool,
-  depth: int,
-  repl: TypeId,
-  pending: [TypeId],
-) -> RawInternRes {
-  match subst_mu_var_in_node(arena, g, depth, repl, pending) {
-    #err(e) -> #err(e),
-    #ok(r1) -> match subst_mu_var_in_node(r1.arena, pm, depth, repl, r1.pending) {
-      #err(e) -> #err(e),
-      #ok(r2) -> match subst_mu_var_in_node(r2.arena, v, depth, repl, r2.pending) {
-        #err(e) -> #err(e),
-        #ok(r3) -> arena_try_intern_raw_node(r3.arena, #morphism(r1.id, r2.id, r3.id, fin), r3.pending),
-      },
+/// Reconstructed `[RecordField]` array.
+local zip_record_fields(names: [int], tys: [TypeId]) -> [RecordField] {
+  def_id = TypeId(raw: 0);
+  loop i {
+    initial .acc: [RecordField] = [];
+    while i < names.len;
+    acc' = acc.push(
+      RecordField(name: names[i] else #outOfBounds -> 0, ty: tys[i] else #outOfBounds -> def_id),
+    );
+  }.acc
+}
+
+/// Finishes one post-order compound reconstruction step for [subst_mu_var_in_node].
+///
+/// ## Params
+/// - [st]: Active [UnfoldState] with [step] already popped from `st.work`.
+/// - [step]: Compound reconstruction [UnfoldStep].
+///
+/// ## Returns
+/// Updated [UnfoldState].
+local step_finish_unfold(st: UnfoldState, step: UnfoldStep) -> UnfoldState {
+  def_id = TypeId(raw: 0);
+  no_ids: [TypeId] = [];
+  match step {
+    #enter(_, _) -> st,
+    #atomPayload(orig, depth, tag) -> {
+      (v1, p) = match st.vals.pop() { #empty -> (no_ids, def_id), x -> x };
+      commit_unfold_node(st, orig, depth, #atomPayload(tag, p), v1)
+    },
+    #tuple(orig, depth, count) -> {
+      (v1, items) = pop_type_ids(st.vals, count);
+      commit_unfold_node(st, orig, depth, #tuple(items), v1)
+    },
+    #record(orig, depth, names, open) -> {
+      (v1, tys) = pop_type_ids(st.vals, names.len);
+      rec = RecordType(fields: zip_record_fields(names, tys), open:);
+      commit_unfold_node(st, orig, depth, #record(rec), v1)
+    },
+    #fnTy(orig, depth, count) -> {
+      (v1, ret) = match st.vals.pop() { #empty -> (no_ids, def_id), x -> x };
+      (v2, params) = pop_type_ids(v1, count);
+      commit_unfold_node(st, orig, depth, #fnTy(params, ret), v2)
+    },
+    #array(orig, depth, len_opt) -> {
+      (v1, elem) = match st.vals.pop() { #empty -> (no_ids, def_id), x -> x };
+      commit_unfold_node(st, orig, depth, #array(elem, len_opt), v1)
+    },
+    #set(orig, depth) -> {
+      (v1, elem) = match st.vals.pop() { #empty -> (no_ids, def_id), x -> x };
+      commit_unfold_node(st, orig, depth, #set(elem), v1)
+    },
+    #morphism(orig, depth, fin) -> {
+      (v1, v) = match st.vals.pop() { #empty -> (no_ids, def_id), x -> x };
+      (v2, pm) = match v1.pop() { #empty -> (no_ids, def_id), x -> x };
+      (v3, g) = match v2.pop() { #empty -> (no_ids, def_id), x -> x };
+      commit_unfold_node(st, orig, depth, #morphism(g, pm, v, fin), v3)
+    },
+    #range(orig, depth, fin) -> {
+      (v1, elem) = match st.vals.pop() { #empty -> (no_ids, def_id), x -> x };
+      commit_unfold_node(st, orig, depth, #range(elem, fin), v1)
+    },
+    #union(orig, depth, count) -> {
+      (v1, items) = pop_type_ids(st.vals, count);
+      commit_unfold_node(st, orig, depth, #union(items), v1)
+    },
+    #inter(orig, depth, count) -> {
+      (v1, items) = pop_type_ids(st.vals, count);
+      commit_unfold_node(st, orig, depth, #inter(items), v1)
+    },
+    #neg(orig, depth) -> {
+      (v1, inner) = match st.vals.pop() { #empty -> (no_ids, def_id), x -> x };
+      commit_unfold_node(st, orig, depth, #neg(inner), v1)
+    },
+    #diff(orig, depth) -> {
+      (v1, rhs) = match st.vals.pop() { #empty -> (no_ids, def_id), x -> x };
+      (v2, lhs) = match v1.pop() { #empty -> (no_ids, def_id), x -> x };
+      commit_unfold_node(st, orig, depth, #diff(lhs, rhs), v2)
+    },
+    #mu(orig, depth, name_opt) -> {
+      (v1, body) = match st.vals.pop() { #empty -> (no_ids, def_id), x -> x };
+      commit_unfold_node(st, orig, depth, #mu(name_opt, body), v1)
     },
   }
 }
 
-/// Substitutes `#muVar(depth)` with closed [repl] inside [cur], shifting deeper vars down by 1.
+/// Iteratively substitutes `#muVar(depth)` with closed [repl] inside [cur], shifting deeper vars down by 1,
+/// with full DAG memoization over `(node_id, depth)`.
 ///
 /// ## Params
 /// - [arena]: active arena.
@@ -158,64 +352,30 @@ local subst_mu_var_in_node(
   pending: [TypeId],
 ) -> RawInternRes {
   if arena_mu_free_depth(arena, cur) <= depth { #ok(RawInternOut(arena:, id: cur, pending:)) } else {
-    match arena_get(arena, cur) {
-      #none -> #ok(RawInternOut(arena:, id: cur, pending:)),
-      #muVar(idx) -> if idx == depth { #ok(RawInternOut(arena:, id: repl, pending:)) } else if idx > depth {
-        arena_try_intern_raw_node(arena, #muVar(idx - 1), pending)
-      } else { #ok(RawInternOut(arena:, id: cur, pending:)) },
-      #atomPayload(tag, p) -> match subst_mu_var_in_node(arena, p, depth, repl, pending) {
-        #err(e) -> #err(e),
-        #ok(r) -> arena_try_intern_raw_node(r.arena, #atomPayload(tag, r.id), r.pending),
+    no_steps: [UnfoldStep] = [];
+    fin = loop {
+      initial .st = UnfoldState(
+        arena:,
+        pending:,
+        memo: Map(),
+        work: [#enter(cur, depth)],
+        vals: [],
+        err: #none,
+      );
+      while st.work.len > 0 && match st.err { #none -> true, _ -> false };
+      (w_rest, step) = match st.work.pop() { #empty -> (no_steps, #neg(0, 0)), p -> p };
+      base = st with { work = w_rest };
+      st' = match step {
+        #enter(id, d) -> step_enter_unfold(base, id, d, repl),
+        other -> step_finish_unfold(base, other),
+      };
+    }.st;
+    match fin.err {
+      #none -> {
+        ans = match fin.vals.pop() { #empty -> cur, (_, id) -> id };
+        #ok(RawInternOut(arena: fin.arena, id: ans, pending: fin.pending))
       },
-      #tuple(items) -> match subst_mu_ids(arena, items, depth, repl, pending) {
-        #err(e) -> #err(e),
-        #ok((a1, xs, p1)) -> arena_try_intern_raw_node(a1, #tuple(xs), p1),
-      },
-      #record(rec) -> subst_mu_record(arena, rec, depth, repl, pending),
-      #fnTy(params, ret) -> match subst_mu_ids(arena, params, depth, repl, pending) {
-        #err(e) -> #err(e),
-        #ok((a1, ps, p1)) -> match subst_mu_var_in_node(a1, ret, depth, repl, p1) {
-          #err(e) -> #err(e),
-          #ok(r2) -> arena_try_intern_raw_node(r2.arena, #fnTy(ps, r2.id), r2.pending),
-        },
-      },
-      #array(elem, len_opt) -> match subst_mu_var_in_node(arena, elem, depth, repl, pending) {
-        #err(e) -> #err(e),
-        #ok(r) -> arena_try_intern_raw_node(r.arena, #array(r.id, len_opt), r.pending),
-      },
-      #set(elem) -> match subst_mu_var_in_node(arena, elem, depth, repl, pending) {
-        #err(e) -> #err(e),
-        #ok(r) -> arena_try_intern_raw_node(r.arena, #set(r.id), r.pending),
-      },
-      #morphism(g, pm, v, fin) -> subst_mu_morphism(arena, g, pm, v, fin, depth, repl, pending),
-      #range(elem, fin) -> match subst_mu_var_in_node(arena, elem, depth, repl, pending) {
-        #err(e) -> #err(e),
-        #ok(r) -> arena_try_intern_raw_node(r.arena, #range(r.id, fin), r.pending),
-      },
-      #union(items) -> match subst_mu_ids(arena, items, depth, repl, pending) {
-        #err(e) -> #err(e),
-        #ok((a1, xs, p1)) -> arena_try_intern_raw_node(a1, #union(xs), p1),
-      },
-      #inter(items) -> match subst_mu_ids(arena, items, depth, repl, pending) {
-        #err(e) -> #err(e),
-        #ok((a1, xs, p1)) -> arena_try_intern_raw_node(a1, #inter(xs), p1),
-      },
-      #neg(inner) -> match subst_mu_var_in_node(arena, inner, depth, repl, pending) {
-        #err(e) -> #err(e),
-        #ok(r) -> arena_try_intern_raw_node(r.arena, #neg(r.id), r.pending),
-      },
-      #diff(lhs, rhs) -> match subst_mu_var_in_node(arena, lhs, depth, repl, pending) {
-        #err(e) -> #err(e),
-        #ok(r1) -> match subst_mu_var_in_node(r1.arena, rhs, depth, repl, r1.pending) {
-          #err(e) -> #err(e),
-          #ok(r2) -> arena_try_intern_raw_node(r2.arena, #diff(r1.id, r2.id), r2.pending),
-        },
-      },
-      #mu(name_opt, body) -> match subst_mu_var_in_node(arena, body, depth + 1, repl, pending) {
-        #err(e) -> #err(e),
-        #ok(r) -> arena_try_intern_raw_node(r.arena, #mu(name_opt, r.id), r.pending),
-      },
-      _ -> #ok(RawInternOut(arena:, id: cur, pending:)),
+      e -> #err(e),
     }
   }
 }

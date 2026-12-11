@@ -37,7 +37,7 @@ import syntax.user_grammar.ir.{RuleKind};
 /// Updated checksum.
 local fold(acc: int, v: int) -> int {
   x = acc * 31 + v;
-  x - x / 1_000_000_007 * 1_000_000_007
+  x mod 1_000_000_007
 }
 
 /// Builds a single text [CompiledUserRule] entry.

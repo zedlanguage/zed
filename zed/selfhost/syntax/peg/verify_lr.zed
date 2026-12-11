@@ -170,34 +170,62 @@ local has_base_alternative(
   }.hit;
 }.found;
 
-/// Sorts [xs] ascending by byte order, like Rust `Vec<String>::sort` (stable merge sort).
+/// Merges two adjacent sorted string runs `src[lo..mid)` and `src[mid..hi)` stably onto [out].
+///
+/// ## Params
+/// - [src]: Source string array.
+/// - [lo]: Start of left run.
+/// - [mid]: Split index.
+/// - [hi]: Exclusive end of right run.
+/// - [out]: Destination accumulator.
+///
+/// ## Returns
+/// [out] extended with the merged sorted run.
+local merge_str_run(src: [Utf8String], lo: int, mid: int, hi: int, out: [Utf8String]) -> [Utf8String] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .acc = out;
+  while i < mid || j < hi;
+  a = src[i] else #outOfBounds -> "";
+  b = src[j] else #outOfBounds -> "";
+  if j >= hi || i < mid && !(b < a) {
+    acc' = acc.push(a);
+    i' = i + 1;
+  } else {
+    acc' = acc.push(b);
+    j' = j + 1;
+  };
+}.acc;
+
+/// Sorts [xs] ascending by byte order via iterative bottom-up stable merge sort (`$O(n \log n)$`).
+///
+/// Mirrors Rust `Vec<String>::sort` with zero native recursion.
 ///
 /// ## Params
 /// - [xs]: Strings to sort.
 ///
 /// ## Returns
 /// The sorted strings.
-sort_strs(xs: [Utf8String]) -> [Utf8String] = if xs.len <= 1 { xs } else {
-  mid = xs.len div 2;
-  left = sort_strs(xs.slice(0, mid));
-  right = sort_strs(xs.slice(mid, xs.len));
-  // Merge, taking from the left run on ties to keep the sort stable.
-  loop {
-    initial .out: [Utf8String] = [];
-    initial i = 0;
-    initial j = 0;
-    while i < left.len || j < right.len;
-    a = left[i] else #outOfBounds -> "";
-    b = right[j] else #outOfBounds -> "";
-    if j >= right.len || i < left.len && !(b < a) {
-      out' = out.push(a);
-      i' = i + 1;
-    } else {
-      out' = out.push(b);
-      j' = j + 1;
-    };
-  }.out
-};
+sort_strs(xs: [Utf8String]) -> [Utf8String] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      cur' = loop {
+        initial s = 0;
+        initial .out: [Utf8String] = [];
+        while s < n;
+        mid = min(s + w, n);
+        hi = min(s + w * 2, n);
+        out' = merge_str_run(cur, s, mid, hi, out);
+        s' = hi;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
 
 /// Returns `true` when list [a] sorts strictly before list [b] (lexicographic, shorter prefix first).
 ///
@@ -221,31 +249,65 @@ local str_list_less(a: [Utf8String], b: [Utf8String]) -> bool {
   res < 0 || res == 0 && a.len < b.len
 }
 
-/// Sorts a list of name lists ascending, like Rust `Vec<Vec<String>>::sort` (stable merge sort).
+/// Merges two adjacent sorted string-list runs `src[lo..mid)` and `src[mid..hi)` stably onto [out].
+///
+/// ## Params
+/// - [src]: Source array of string lists.
+/// - [lo]: Start of left run.
+/// - [mid]: Split index.
+/// - [hi]: Exclusive end of right run.
+/// - [out]: Destination accumulator.
+///
+/// ## Returns
+/// [out] extended with the merged sorted run.
+local merge_str_list_run(
+  src: [[Utf8String]],
+  lo: int,
+  mid: int,
+  hi: int,
+  out: [[Utf8String]],
+) -> [[Utf8String]] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .acc = out;
+  while i < mid || j < hi;
+  a = src[i] else #outOfBounds -> [];
+  b = src[j] else #outOfBounds -> [];
+  if j >= hi || i < mid && !str_list_less(b, a) {
+    acc' = acc.push(a);
+    i' = i + 1;
+  } else {
+    acc' = acc.push(b);
+    j' = j + 1;
+  };
+}.acc;
+
+/// Sorts a list of name lists ascending via iterative bottom-up stable merge sort (`$O(n \log n)$`).
+///
+/// Mirrors Rust `Vec<Vec<String>>::sort` with zero native recursion.
 ///
 /// ## Params
 /// - [xs]: Lists to sort.
 ///
 /// ## Returns
 /// The sorted lists.
-local sort_str_lists(xs: [[Utf8String]]) -> [[Utf8String]] = if xs.len <= 1 { xs } else {
-  mid = xs.len div 2;
-  left = sort_str_lists(xs.slice(0, mid));
-  right = sort_str_lists(xs.slice(mid, xs.len));
-  // Merge, taking from the left run on ties to keep the sort stable.
-  loop {
-    initial .out: [[Utf8String]] = [];
-    initial i = 0;
-    initial j = 0;
-    while i < left.len || j < right.len;
-    a = left[i] else #outOfBounds -> [];
-    b = right[j] else #outOfBounds -> [];
-    if j >= right.len || i < left.len && !str_list_less(b, a) {
-      out' = out.push(a);
-      i' = i + 1;
-    } else {
-      out' = out.push(b);
-      j' = j + 1;
-    };
-  }.out
-};
+local sort_str_lists(xs: [[Utf8String]]) -> [[Utf8String]] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      cur' = loop {
+        initial s = 0;
+        initial .out: [[Utf8String]] = [];
+        while s < n;
+        mid = min(s + w, n);
+        hi = min(s + w * 2, n);
+        out' = merge_str_list_run(cur, s, mid, hi, out);
+        s' = hi;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}

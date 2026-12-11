@@ -350,9 +350,11 @@ neg_cong_index_contains_elem(idx: NegCongIndex, x: int) -> bool {
     initial .hit = false;
     while i < idx.unbounded_by_mod.len && !hit;
     mr = idx.unbounded_by_mod[i] else #outOfBounds -> dm;
-    r = rem_positive(x, mr.modulus) else #nonPositiveModulus -> -1;
+    matched = if mr.modulus == 0 { mr.residues.contains(x) } else {
+      match rem_positive(x, mr.modulus) { #nonPositiveModulus -> false, r -> mr.residues.contains(r) }
+    };
     i' = i + 1;
-    hit' = mr.residues.contains(r);
+    hit' = matched;
   }.hit;
   if hit_unb { true } else {
     // 2. Check heavy bounded modulus buckets via residue lookup + span binary search.
@@ -361,8 +363,14 @@ neg_cong_index_contains_elem(idx: NegCongIndex, x: int) -> bool {
       initial .hit = false;
       while i < idx.bounded_heavy_by_mod.len && !hit;
       hm = idx.bounded_heavy_by_mod[i] else #outOfBounds -> dh;
-      r = rem_positive(x, hm.modulus) else #nonPositiveModulus -> -1;
-      found = match hm.res_map.get(r) { #notFound -> false, sps -> spans_contain(sps, x) };
+      found = if hm.modulus == 0 {
+        match hm.res_map.get(x) { #notFound -> false, sps -> spans_contain(sps, x) }
+      } else {
+        match rem_positive(x, hm.modulus) {
+          #nonPositiveModulus -> false,
+          r -> match hm.res_map.get(r) { #notFound -> false, sps -> spans_contain(sps, x) },
+        }
+      };
       i' = i + 1;
       hit' = found;
     }.hit;

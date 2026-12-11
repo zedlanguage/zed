@@ -295,7 +295,7 @@ local pick_fresh_str(interner: StringInterner, excluded: Map(int, bool)) -> Utf8
 /// - [excluded]: Rational literals already matched by earlier arms.
 ///
 /// ## Returns
-/// Fresh canonical [Rat].
+/// Fresh canonical `Rat`.
 local pick_fresh_rat(excluded: [Rat]) -> Rat {
   dummy = rat_from_int(0);
   loop {

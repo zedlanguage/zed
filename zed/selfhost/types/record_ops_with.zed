@@ -14,6 +14,7 @@ import types.record_ops.{
   finish_opt_inter,
   finish_opt_union,
   live_arms,
+  pop_opt_tys,
   push_rec_enter_rev,
 };
 
@@ -313,19 +314,19 @@ record_with_fields(arena: TypeArena, root: TypeId, updates: [RecordField]) -> Re
           vals' = ent.vals;
         },
         #finishUnion(n) -> {
-          // Combine the last `n` results into one, replacing them on the value stack.
-          start = if vals.len >= n { vals.len - n } else { 0 };
-          (next_ar, res) = finish_opt_union(ar, vals.slice(start, vals.len));
+          // Combine the last `n` results into one, replacing them on the value stack in `RC=1` order.
+          (v_rest, kids) = pop_opt_tys(vals, n);
+          (next_ar, res) = finish_opt_union(ar, kids);
           ar' = next_ar;
           work' = rem_w;
-          vals' = vals.slice(0, start).push(res);
+          vals' = v_rest.push(res);
         },
         #finishInter(n) -> {
-          start = if vals.len >= n { vals.len - n } else { 0 };
-          (next_ar, res) = finish_opt_inter(ar, vals.slice(start, vals.len));
+          (v_rest, kids) = pop_opt_tys(vals, n);
+          (next_ar, res) = finish_opt_inter(ar, kids);
           ar' = next_ar;
           work' = rem_w;
-          vals' = vals.slice(0, start).push(res);
+          vals' = v_rest.push(res);
         },
       };
     };

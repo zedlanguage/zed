@@ -60,7 +60,7 @@ opt_int_none() -> OptionalBound = OptionalBound(has: false, val: 0);
 /// [OptionalBound] with `has: true`.
 opt_int_some(val: int) -> OptionalBound = OptionalBound(has: true, val:);
 
-/// Typed optional [IntDomain] wrapper.
+/// Typed optional `IntDomain` wrapper.
 ///
 /// ## Fields
 /// - [has]: `true` when [val] is present.
@@ -315,7 +315,7 @@ struct FnDisjState {
 ///
 /// ## Fields
 /// - [elem]: Negative element (or callable return) `TypeId`.
-/// - [len]: Covered non-negative length [IntDomain].
+/// - [len]: Covered non-negative length `IntDomain`.
 struct ArrayCand { elem: int, len: IntDomain }
 
 /// Constructs an [ArrayCand].

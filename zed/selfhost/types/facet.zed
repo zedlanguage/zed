@@ -128,18 +128,18 @@ type FacetSet = fset.FacetSet;
 /// Re-exported attachment result pair (`fset.AttachOut`).
 type AttachOut = fset.AttachOut;
 
-/// Exact normative count of prelude facets (`24`, delegates to `fpre.prelude_facet_count`).
+/// Exact normative count of prelude facets (`25`, delegates to `fpre.prelude_facet_count`).
 ///
 /// ## Returns
-/// Constant `24`.
+/// Constant `25`.
 prelude_facet_count() -> int {
   fpre.prelude_facet_count()
 }
 
-/// Constructs all 24 canonical prelude [FacetDef] entries (`design/04-04 §2.4`).
+/// Constructs all 25 canonical prelude [FacetDef] entries (`design/04-04 §2.4`).
 ///
 /// ## Returns
-/// 24-element `[FacetDef]` array.
+/// 25-element `[FacetDef]` array.
 prelude_facet_defs() -> [FacetDef] {
   fpre.prelude_facet_defs()
 }

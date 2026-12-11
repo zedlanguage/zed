@@ -227,7 +227,7 @@ pop_doc(pool: TyDocPool, out: [DocPrec]) -> PopDocOut {
   }
 }
 
-/// Formats a canonical [IntDomain] in Zed surface notation (`int`, `7`, `{1, 2}`, `int[...]`).
+/// Formats a canonical `IntDomain` in Zed surface notation (`int`, `7`, `{1, 2}`, `int[...]`).
 ///
 /// ## Params
 /// - [dom]: Non-empty canonical integer domain.
@@ -361,7 +361,7 @@ finish_record_doc(
 ///
 /// ## Params
 /// - [has_len]: `true` when an explicit length domain [len_dom] is attached.
-/// - [len_dom]: Length [IntDomain] (used when [has_len] is `true`).
+/// - [len_dom]: Length `IntDomain` (used when [has_len] is `true`).
 /// - [pool]: Active document node pool.
 /// - [out]: Current printer output stack.
 ///

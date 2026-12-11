@@ -37,7 +37,7 @@ import syntax.user_grammar.value.{ParsedDocument, ParsedField, ParsedNodeStruct,
 /// Updated checksum.
 local fold(acc: int, v: int) -> int {
   x = acc * 31 + v;
-  x - x / 1_000_000_007 * 1_000_000_007
+  x mod 1_000_000_007
 }
 
 /// Folds raw bytes of [s] into checksum [acc].

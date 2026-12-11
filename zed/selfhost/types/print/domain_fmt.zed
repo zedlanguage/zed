@@ -40,7 +40,7 @@ join_int_dec(elems: [int]) -> Utf8String = loop i {
   acc' = if i == 0 then part else acc ++ ", " ++ part;
 }.acc;
 
-/// Formats a canonical [IntDomain] in Zed surface type syntax.
+/// Formats a canonical `IntDomain` in Zed surface type syntax.
 ///
 /// Unconstrained `$\mathbb{Z}$` renders as `"int"`; finite sets render as a singleton literal (`"7"`) or
 /// braced set (`"{1, 3, 5}"`); all other domains render as `"int[<constraint>]"`.
@@ -73,7 +73,7 @@ format_int_domain_constraint(dom: IntDomain) -> Utf8String {
   }
 }
 
-/// Formats a closed integer [Interval] into Zed range notation (`lo..=hi`, `lo..`, `..=hi`).
+/// Formats a closed integer `Interval` into Zed range notation (`lo..=hi`, `lo..`, `..=hi`).
 ///
 /// Returns `""` for empty or unconstrained `$(-\infty, +\infty)$` intervals.
 ///

@@ -196,42 +196,48 @@ has_directed_cycle(adj: [[int]]) -> bool {
 ///
 /// ## Returns
 /// `true` iff any group variable in `[depth, depth + group_len)` occurs free in [root].
-reaches_group_var(arena: TypeArena, root: int, depth: int, group_len: int) -> bool = if arena_mu_free_depth(
-  arena,
-  TypeId(raw: root),
-)
-  <= depth { false } else {
-  empty_st: [(int, int)] = [];
-  empty_vis: Map((int, int), bool) = {};
-  loop {
-    initial stack: [(int, int)] = [(root, depth)];
-    initial visited = empty_vis;
-    initial .found = false;
-    while !found && stack.len > 0;
-    (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
-    (id, d) = top;
-    skip = arena_mu_free_depth(arena, TypeId(raw: id)) <= d || visited.contains((id, d));
-    if skip {
-      stack' = srest;
-    } else {
-      visited' = visited.set((id, d), true);
-      match arena.nodes[id] {
-        #outOfBounds -> {
-          stack' = srest;
-        },
-        #muVar(idx) -> {
-          stack' = srest;
-          if idx >= d && idx - d < group_len {
-            found' = true;
-          };
-        },
-        #mu(_, { raw: body }) -> {
-          stack' = srest.push((body, d + 1));
-        },
-        node -> {
-          stack' = push_all_children(node, d, srest);
-        },
+reaches_group_var(arena: TypeArena, root: int, depth: int, group_len: int) -> bool {
+  fd = arena_mu_free_depth(arena, TypeId(raw: root));
+  // `free_depth` is exact (`1 + max_free_var`, or `0` if closed):
+  // - `fd <= depth` => no free var `>= depth` (`false` in O(1));
+  // - `depth < fd <= depth + group_len` => max free var `fd - 1` lies in `[depth, depth + group_len)` (`true`
+  //   in O(1)).
+  if fd <= depth { false } else if fd <= depth + group_len { true } else {
+    empty_st: [(int, int)] = [];
+    empty_vis: Map((int, int), bool) = {};
+    loop {
+      initial stack: [(int, int)] = [(root, depth)];
+      initial visited = empty_vis;
+      initial .found = false;
+      while !found && stack.len > 0;
+      (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
+      (id, d) = top;
+      sub_fd = arena_mu_free_depth(arena, TypeId(raw: id));
+      if sub_fd <= d || visited.contains((id, d)) {
+        stack' = srest;
+      } else if sub_fd <= d + group_len {
+        stack' = srest;
+        found' = true;
+      } else {
+        visited' = visited.set((id, d), true);
+        match arena.nodes[id] {
+          #outOfBounds -> {
+            stack' = srest;
+          },
+          #muVar(idx) -> {
+            stack' = srest;
+            if idx >= d && idx - d < group_len {
+              found' = true;
+            };
+          },
+          #mu(_, { raw: body }) -> {
+            stack' = srest.push((body, d + 1));
+          },
+          node -> {
+            stack' = push_all_children(node, d, srest);
+          },
+        };
       };
-    };
-  }.found
-};
+    }.found
+  }
+}

@@ -232,10 +232,11 @@ local finish_item(
   skip_ws: bool,
   results: [UserClauseId],
 ) -> (CompiledUserGrammar, [UserClauseId]) {
+  empty_res: [UserClauseId] = [];
   (res1, sep): ([UserClauseId], UserClauseId | #none) = if has_sep {
-    match results.pop() { #empty -> (results, #none), (r, s) -> (r, s) }
+    match results.pop() { #empty -> (empty_res, #none), (r, s) -> (r, s) }
   } else { (results, #none) };
-  (res2, inner) = match res1.pop() { #empty -> (res1, 0), (r, v) -> (r, v) };
+  (res2, inner) = match res1.pop() { #empty -> (empty_res, 0), (r, v) -> (r, v) };
   f = report.expr_first[expr_id] else #outOfBounds -> charset_empty();
   n = report.expr_nullable[expr_id] else #outOfBounds -> false;
   c = report.expr_continue[expr_id] else #outOfBounds -> charset_empty();

@@ -96,7 +96,11 @@ extract_i64_interval_set(arena: TypeArena, ty: TypeId) -> CanonicalIntervalSet |
         stack' = rem;
       },
       #union(members) -> {
-        stack' = rem ++ members;
+        stack' = loop i {
+          initial .s = rem;
+          while i < members.len;
+          s' = s.push(members[i] else #outOfBounds -> def_id);
+        }.s;
       },
       #int(dom) -> match dom.finite {
         #none -> if !cong_is_top(dom.congruence) {

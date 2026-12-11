@@ -215,16 +215,30 @@ peg_error_display(e: PegError) -> Utf8String = match e {
   #unguardedLeftRecursion(cycle) -> "unguarded left-recursion in PEG cycle: " ++ peg_join(cycle, " -> "),
 };
 
-/// Formats [n] in base 10, as Rust `Display` does for integers.
+/// Formats [n] in base 10 iteratively, as Rust `Display` does for integers.
 ///
 /// ## Params
 /// - [n]: Integer to format.
 ///
 /// ## Returns
 /// The decimal text, with a leading `-` for negative values.
-peg_int_dec(n: int) -> Utf8String = if n < 0 { "-" ++ peg_int_dec(-n) } else if n < 10 {
-  from_codepoint(48 + bitAnd(n, 15))
-} else { peg_int_dec(n div 10) ++ from_codepoint(48 + bitAnd(n mod 10, 15)) };
+peg_int_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  digits = loop {
+    initial cur = if neg then -n else n;
+    initial .rev: [int] = [];
+    while cur > 0;
+    rev' = rev.push(cur mod 10);
+    cur' = cur div 10;
+  }.rev;
+  body = loop i {
+    initial .out = "";
+    while i < digits.len;
+    d = digits[digits.len - 1 - i] else #outOfBounds -> 0;
+    out' = out ++ from_codepoint(48 + bitAnd(d, 15));
+  }.out;
+  if neg then "-" ++ body else body
+};
 
 /// Joins [parts] with [sep] between consecutive items.
 ///

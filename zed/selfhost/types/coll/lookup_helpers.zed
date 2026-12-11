@@ -222,7 +222,7 @@ narrow_array_with_negations(
 /// - [arena]: Owning type arena.
 /// - [elem]: Array element `TypeId`.
 /// - [has_len]: `true` when [len_dom] carries a refined length domain.
-/// - [len_dom]: Length [IntDomain] (valid when [has_len]).
+/// - [len_dom]: Length `IntDomain` (valid when [has_len]).
 /// - [key_ty]: Lookup key `TypeId`.
 ///
 /// ## Returns

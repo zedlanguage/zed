@@ -20,7 +20,7 @@ import syntax.ast.ids.{DeclId, ExprId, TypeId};
 
 import syntax.ast.spec_meta.{StructLaw};
 
-/// Packs a [Span] into a comparable `(file, start, end)` tuple key for `Set`.
+/// Packs a `Span` into a comparable `(file, start, end)` tuple key for `Set`.
 ///
 /// ## Params
 /// - [s]: Span to pack.

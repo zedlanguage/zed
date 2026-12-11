@@ -291,10 +291,7 @@ local emit_item(
   (p1, f_start, f_len) -> {
     item = GExprItem(capture:, primary:, repeat:, sep:, facets_start: f_start, facets_len: f_len);
     (p2, id) = sp_push_expr(p1, #item(item));
-    fs1 = match frames.pop() {
-      #empty -> frames,
-      (rest, top) -> rest.push(top with { seq = top.seq.push(id) }),
-    };
+    fs1 = match frames.pop() { #empty -> [], (rest, top) -> rest.push(top with { seq = top.seq.push(id) }) };
     (p2, fs1)
   },
   e -> e,

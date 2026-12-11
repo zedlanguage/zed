@@ -424,7 +424,7 @@ local bound_spans_disjoint(los: [Bound], his: [Bound]) -> bool {
 /// - [xs]: Unsorted bounds.
 ///
 /// ## Returns
-/// Bounds in non-decreasing [bound_cmp] order.
+/// Bounds in non-decreasing `bound_cmp` order.
 local sort_bounds(xs: [Bound]) -> [Bound] = loop {
   initial width = 1;
   initial .cur = xs;

@@ -208,12 +208,10 @@ local is_comma_tok(kind: TokenKind) -> bool = match kind { #comma -> true, _ -> 
 /// Updated comment list.
 local push_comment(out: [TriviaComment], first_idx: int, comment: TriviaComment) -> [TriviaComment] {
   if out.len > first_idx && comment.blank_line_before {
-    last_idx = out.len - 1;
-    updated: [TriviaComment] = match out[last_idx] else #outOfBounds -> #none {
-      #none -> out,
-      prev -> out.set(last_idx, prev with { blank_line_after = true }) else #outOfBounds -> out,
-    };
-    updated.push(comment)
+    match out.pop() {
+      #empty -> [comment],
+      (rest, prev) -> rest.push(prev with { blank_line_after = true }).push(comment),
+    }
   } else { out.push(comment) }
 }
 
@@ -281,11 +279,7 @@ local scan_gap(
     };
   };
   if st.out.len > first_idx && st.nl_since >= 2 {
-    last_idx = st.out.len - 1;
-    match st.out[last_idx] else #outOfBounds -> #none {
-      #none -> st.out,
-      last -> st.out.set(last_idx, last with { blank_line_after = true }) else #outOfBounds -> st.out,
-    }
+    match st.out.pop() { #empty -> [], (rest, last) -> rest.push(last with { blank_line_after = true }) }
   } else { st.out }
 }
 

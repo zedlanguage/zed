@@ -298,6 +298,7 @@ bit_writer_write_bits(
   }.acc;
   BitWriter(bytes: bs, bit_pos: w.bit_pos + bits)
 } else {
+  empty_bs: [int] = [];
   r = loop i {
     initial .bs = w.bytes;
     initial .bp = w.bit_pos;
@@ -315,7 +316,9 @@ bit_writer_write_bits(
     shift = match bitorder { #msb -> 7 - bit_in_byte, #lsb -> bit_in_byte };
     cur = bs1[byte_idx] else #outOfBounds -> 0;
     upd = if shift >= 0 then bitOr(cur, shl(bit, shift)) else cur;
-    bs' = bs1.set(byte_idx, upd) else #outOfBounds -> bs1;
+    bs' = if byte_idx >= 0 && byte_idx < bs1.len {
+      bs1.set(byte_idx, upd) else #outOfBounds -> empty_bs
+    } else { bs1 };
     bp' = bp + 1;
   };
   BitWriter(bytes: r.bs, bit_pos: r.bp)

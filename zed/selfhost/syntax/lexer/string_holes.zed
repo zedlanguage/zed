@@ -274,6 +274,7 @@ extract_direct_string_holes(file: FileId, bytes: Bytes, tok_start: int, tok_end:
 /// ## Returns
 /// The state with `ScanState.done` set and every node filled.
 scan_unwind(ctx: ScanCtx, st: ScanState) -> ScanState {
+  empty_nodes: [ScannedString | #none] = [];
   r = loop {
     initial .s: ScanState = st;
     while !s.done;
@@ -282,8 +283,10 @@ scan_unwind(ctx: ScanCtx, st: ScanState) -> ScanState {
     // once per binder.
     f2_it2 = if f.brace_depth > 0 then close_hole_at(ctx, ctx.limit, f, s.it) else (f, s.it);
     (f2, it2) = f2_it2;
-    nodes = s.nodes.set(f2.node_idx, scan_frame_into_node(f2, ctx.limit, ctx.limit))
-      else #outOfBounds -> s.nodes;
+    node = scan_frame_into_node(f2, ctx.limit, ctx.limit);
+    nodes = if f2.node_idx >= 0 && f2.node_idx < s.nodes.len {
+      s.nodes.set(f2.node_idx, node) else #outOfBounds -> empty_nodes
+    } else { s.nodes };
     s' = match s.parents.pop() {
       #empty -> s with { nodes = nodes, it = it2, done = true },
       (rest, parent) -> s with { nodes = nodes, it = it2, parents = rest, top = parent },
@@ -364,9 +367,12 @@ step_scan_text(ctx: ScanCtx, i: int, st: ScanState) -> (ScanState, int) {
 /// ## Returns
 /// The state with the parent frame on top, or with `ScanState.done` set.
 close_top_frame(ctx: ScanCtx, st: ScanState, close_start: int, span_end: int) -> ScanState {
+  empty_nodes: [ScannedString | #none] = [];
   f = st.top;
   node = scan_frame_into_node(f, close_start, span_end);
-  nodes = st.nodes.set(f.node_idx, node) else #outOfBounds -> st.nodes;
+  nodes = if f.node_idx >= 0 && f.node_idx < st.nodes.len {
+    st.nodes.set(f.node_idx, node) else #outOfBounds -> empty_nodes
+  } else { st.nodes };
   match st.parents.pop() {
     #empty -> st with { nodes = nodes, done = true },
     (rest, parent) -> {

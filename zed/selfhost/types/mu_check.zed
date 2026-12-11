@@ -259,7 +259,7 @@ local check_monotone_emptiness_in_body(arena: TypeArena, body: int, group_len: i
     while !failed && stack.len > 0;
     (srest, top) = stack.pop() else #empty -> (empty_st, (0, 0, false));
     (id, depth, under_meet) = top;
-    skip = !reaches_group_var(arena, id, depth, group_len) || visited.contains((id, depth, under_meet));
+    skip = arena_mu_free_depth(arena, TypeId(raw: id)) <= depth || visited.contains((id, depth, under_meet));
     if skip {
       stack' = srest;
     } else {

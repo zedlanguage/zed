@@ -1,9 +1,12 @@
 //! Indexed unreachable-arm cover lookup ([CoverIndex]) for `MatchTracker`, avoiding `$O(n^2)$` scans across
 //! large arm lists while preserving exact non-truncated covering-arm reporting.
 //!
-//! The lookup side lives in `types.union.cover_find`.
+//! Disjoint integer interval arms are indexed in an iterative arena-backed AVL tree ([CoverSpanTree]) giving
+//! `$O(\log n)$` insertion, overlap testing, and point lookup plus `$O(\log n + k)$` range overlap queries
+//! (matching Rust's `BTreeMap<Bound, (Bound, usize)>` asymptotics). The lookup side lives in
+//! `types.union.cover_find`.
 //!
-//! Mirrors `crates/zed-types/src/union_tracker_cover.rs` line-by-line.
+//! Mirrors `crates/zed-types/src/union_tracker_cover.rs`.
 
 import domains.bound.{Bound, bound_le, bound_lt};
 
@@ -17,13 +20,23 @@ import types.int_set.{IntSpan, int_span_from_interval};
 
 import types.union_tracker_spans.{extract_record_disc_tags};
 
-/// Indexed span entry `(lo, hi, arm_idx)` stored sorted by `lo` inside [CoverIndex].
+/// AVL tree node storing one disjoint integer interval arm `[lo, hi] -> arm_idx`.
 ///
 /// ## Fields
-/// - [lo]: Inclusive lower [Bound].
-/// - [hi]: Inclusive upper [Bound].
+/// - [lo]: Inclusive lower `Bound` (BST key).
+/// - [hi]: Inclusive upper `Bound`.
 /// - [arm_idx]: Zero-based covering arm index.
-struct CoverIntSpan { lo: Bound, hi: Bound, arm_idx: int }
+/// - [left]: Left child arena index, or `-1` when empty.
+/// - [right]: Right child arena index, or `-1` when empty.
+/// - [height]: Subtree height (`>= 1` for live nodes).
+struct CoverSpanNode { lo: Bound, hi: Bound, arm_idx: int, left: int, right: int, height: int }
+
+/// Iterative arena-backed AVL tree of pairwise-disjoint integer interval arms ordered by `lo`.
+///
+/// ## Fields
+/// - [nodes]: Flat arena of [CoverSpanNode] entries (`RC=1` updated in place).
+/// - [root]: Root node index, or `-1` when empty.
+struct CoverSpanTree { nodes: [CoverSpanNode], root: int }
 
 /// Indexed storage of reachable unguarded arm covers for `$O(\log n + k)$`
 /// `types.union.cover_find.cover_index_find_covering` queries.
@@ -32,7 +45,7 @@ struct CoverIntSpan { lo: Bound, hi: Bound, arm_idx: int }
 /// - [bare_atoms]: Map from bare atom `SymId` to arm indices.
 /// - [payload_atoms]: Map from payload atom `SymId` to `(arm_idx, cover_ty)` entries.
 /// - [int_points]: Map from exact integer literal to arm indices.
-/// - [int_spans]: Sorted disjoint [CoverIntSpan] entries.
+/// - [int_spans]: Balanced AVL [CoverSpanTree] of pairwise-disjoint integer interval arms.
 /// - [bool_false_arms]: Arm indices covering `false`.
 /// - [bool_true_arms]: Arm indices covering `true`.
 /// - [unit_arms]: Arm indices covering `()`.
@@ -44,7 +57,7 @@ struct CoverIndex {
   bare_atoms: Map(int, [int]),
   payload_atoms: Map(int, [(int, int)]),
   int_points: Map(int, [int]),
-  int_spans: [CoverIntSpan],
+  int_spans: CoverSpanTree,
   bool_false_arms: [int],
   bool_true_arms: [int],
   unit_arms: [int],
@@ -62,6 +75,88 @@ struct CoverIndex {
 /// - [arms]: Sorted deduplicated covering arm indices.
 struct CoverFindOut { arena: TypeArena, arms: [int] }
 
+/// Sentinel [CoverSpanNode] used only in unreachable `#outOfBounds` fallback arms.
+local csn_dummy() -> CoverSpanNode = CoverSpanNode(
+  lo: #posInf,
+  hi: #negInf,
+  arm_idx: 0,
+  left: -1,
+  right: -1,
+  height: 0,
+);
+
+/// Creates an empty [CoverSpanTree].
+///
+/// ## Returns
+/// Empty [CoverSpanTree] with `root == -1`.
+local cover_span_tree_empty() -> CoverSpanTree = CoverSpanTree(nodes: [], root: -1);
+
+/// Returns subtree height of node [idx] (`0` for `-1`).
+local csn_height(nodes: [CoverSpanNode], idx: int) -> int = if idx < 0 { 0 } else {
+  (nodes[idx] else #outOfBounds -> csn_dummy()).height
+};
+
+/// Updates `nodes[idx]` in place (`RC=1`) when [idx] is in range.
+local csn_set(nodes: [CoverSpanNode], idx: int, node: CoverSpanNode) -> [CoverSpanNode] {
+  empty_n: [CoverSpanNode] = [];
+  if idx < 0 || idx >= nodes.len { nodes } else { nodes.set(idx, node) else #outOfBounds -> empty_n }
+}
+
+/// Recomputes and stores the AVL height of node [idx] from its children.
+local csn_update_height(nodes: [CoverSpanNode], idx: int) -> [CoverSpanNode] {
+  nd = nodes[idx] else #outOfBounds -> csn_dummy();
+  hl = csn_height(nodes, nd.left);
+  hr = csn_height(nodes, nd.right);
+  h = 1 + (if hl > hr then hl else hr);
+  csn_set(nodes, idx, nd with { height = h })
+}
+
+/// Performs a single AVL left rotation around root [x], returning `(nodes, new_root)`.
+local csn_rot_left(nodes: [CoverSpanNode], x: int) -> ([CoverSpanNode], int) {
+  xn = nodes[x] else #outOfBounds -> csn_dummy();
+  y = xn.right;
+  if y < 0 { (nodes, x) } else {
+    yn = nodes[y] else #outOfBounds -> csn_dummy();
+    n1 = csn_update_height(csn_set(nodes, x, xn with { right = yn.left }), x);
+    n2 = csn_update_height(csn_set(n1, y, yn with { left = x }), y);
+    (n2, y)
+  }
+}
+
+/// Performs a single AVL right rotation around root [y], returning `(nodes, new_root)`.
+local csn_rot_right(nodes: [CoverSpanNode], y: int) -> ([CoverSpanNode], int) {
+  yn = nodes[y] else #outOfBounds -> csn_dummy();
+  x = yn.left;
+  if x < 0 { (nodes, y) } else {
+    xn = nodes[x] else #outOfBounds -> csn_dummy();
+    n1 = csn_update_height(csn_set(nodes, y, yn with { left = xn.right }), y);
+    n2 = csn_update_height(csn_set(n1, x, xn with { right = y }), x);
+    (n2, x)
+  }
+}
+
+/// Restores the AVL balance invariant at node [idx], returning `(nodes, new_subtree_root)`.
+local csn_rebalance(nodes: [CoverSpanNode], idx: int) -> ([CoverSpanNode], int) {
+  n0 = csn_update_height(nodes, idx);
+  nd = n0[idx] else #outOfBounds -> csn_dummy();
+  bf = csn_height(n0, nd.left) - csn_height(n0, nd.right);
+  if bf > 1 {
+    ln = n0[nd.left] else #outOfBounds -> csn_dummy();
+    if csn_height(n0, ln.left) < csn_height(n0, ln.right) {
+      (n1, new_l) = csn_rot_left(n0, nd.left);
+      nd1 = n1[idx] else #outOfBounds -> csn_dummy();
+      csn_rot_right(csn_set(n1, idx, nd1 with { left = new_l }), idx)
+    } else { csn_rot_right(n0, idx) }
+  } else if bf < -1 {
+    rn = n0[nd.right] else #outOfBounds -> csn_dummy();
+    if csn_height(n0, rn.left) > csn_height(n0, rn.right) {
+      (n1, new_r) = csn_rot_right(n0, nd.right);
+      nd1 = n1[idx] else #outOfBounds -> csn_dummy();
+      csn_rot_left(csn_set(n1, idx, nd1 with { right = new_r }), idx)
+    } else { csn_rot_left(n0, idx) }
+  } else { (n0, idx) }
+}
+
 /// Creates an empty [CoverIndex] with optional discriminated-record field [disc_field].
 ///
 /// ## Params
@@ -73,14 +168,13 @@ struct CoverFindOut { arena: TypeArena, arms: [int] }
 cover_index_new(has_disc: bool, disc_field: int) -> CoverIndex {
   emi: Map(int, [int]) = {};
   emp: Map(int, [(int, int)]) = {};
-  es: [CoverIntSpan] = [];
   ei: [int] = [];
   eg: [(int, int, int)] = [];
   CoverIndex(
     bare_atoms: emi,
     payload_atoms: emp,
     int_points: emi,
-    int_spans: es,
+    int_spans: cover_span_tree_empty(),
     bool_false_arms: ei,
     bool_true_arms: ei,
     unit_arms: ei,
@@ -91,58 +185,136 @@ cover_index_new(has_disc: bool, disc_field: int) -> CoverIndex {
   )
 }
 
-/// Partition point: smallest index in [spans] where `!(entry.hi < target)`.
+/// Returns `true` iff [sp] overlaps any existing disjoint span in [tree] in `$O(\log n)$` time.
+///
+/// Finds the largest node with `node.lo <= sp.hi` (exact mirror of Rust's
+/// `BTreeMap::range(..=sp.hi).next_back()`).
 ///
 /// ## Params
-/// - [spans]: Sorted disjoint [CoverIntSpan] array.
-/// - [target]: Target [Bound].
-///
-/// ## Returns
-/// Index in `0..=spans.len`.
-cover_span_lower_bound_hi(spans: [CoverIntSpan], target: Bound) -> int {
-  dummy = CoverIntSpan(lo: #negInf, hi: #negInf, arm_idx: 0);
-  loop {
-    initial .lo = 0;
-    initial hi = spans.len;
-    while lo < hi;
-    mid = lo + (hi - lo) div 2;
-    sp = spans[mid] else #outOfBounds -> dummy;
-    if bound_lt(sp.hi, target) {
-      lo' = mid + 1;
-    } else {
-      hi' = mid;
-    };
-  }.lo
-}
-
-/// Returns `true` iff [sp] overlaps any existing span in [spans].
-///
-/// ## Params
-/// - [spans]: Sorted disjoint [CoverIntSpan] array.
+/// - [tree]: Balanced [CoverSpanTree] of pairwise-disjoint spans.
 /// - [sp]: Candidate [IntSpan].
 ///
 /// ## Returns
 /// `true` on overlap.
-local cover_span_overlaps(spans: [CoverIntSpan], sp: IntSpan) -> bool {
-  idx = cover_span_lower_bound_hi(spans, sp.lo);
-  if idx >= spans.len { false } else {
-    cur = spans[idx] else #outOfBounds -> CoverIntSpan(lo: #posInf, hi: #negInf, arm_idx: 0);
-    bound_le(cur.lo, sp.hi)
+local cover_span_overlaps(tree: CoverSpanTree, sp: IntSpan) -> bool {
+  best = loop {
+    initial cur = tree.root;
+    initial .found = false;
+    initial .hi: Bound = #negInf;
+    while cur >= 0;
+    nd = tree.nodes[cur] else #outOfBounds -> csn_dummy();
+    if bound_le(nd.lo, sp.hi) {
+      found' = true;
+      hi' = nd.hi;
+      cur' = nd.right;
+    } else {
+      cur' = nd.left;
+    };
+  };
+  best.found && bound_le(sp.lo, best.hi)
+}
+
+/// Inserts a non-overlapping span `[lo, hi] -> arm_idx` into [tree] in `$O(\log n)$` time.
+///
+/// ## Params
+/// - [tree]: Balanced [CoverSpanTree].
+/// - [lo]: Inclusive lower `Bound`.
+/// - [hi]: Inclusive upper `Bound`.
+/// - [arm_idx]: Zero-based covering arm index.
+///
+/// ## Returns
+/// Rebalanced [CoverSpanTree].
+local cover_span_insert(tree: CoverSpanTree, lo: Bound, hi: Bound, arm_idx: int) -> CoverSpanTree {
+  leaf = CoverSpanNode(lo:, hi:, arm_idx:, left: -1, right: -1, height: 1);
+  if tree.root < 0 { CoverSpanTree(nodes: tree.nodes.push(leaf), root: tree.nodes.len) } else {
+    path = loop {
+      initial cur = tree.root;
+      initial .st: [(int, bool)] = [];
+      while cur >= 0;
+      nd = tree.nodes[cur] else #outOfBounds -> csn_dummy();
+      go_left = bound_lt(lo, nd.lo);
+      st' = st.push((cur, go_left));
+      cur' = if go_left then nd.left else nd.right;
+    }.st;
+    new_idx = tree.nodes.len;
+    nodes0 = tree.nodes.push(leaf);
+    ep: [(int, bool)] = [];
+    fin = loop {
+      initial .nodes = nodes0;
+      initial .child = new_idx;
+      initial stk = path;
+      while stk.len > 0;
+      (srest, step) = stk.pop() else #empty -> (ep, (-1, false));
+      (pidx, went_left) = step;
+      pnd = nodes[pidx] else #outOfBounds -> csn_dummy();
+      attached = if went_left then csn_set(nodes, pidx, pnd with { left = child }) else csn_set(
+        nodes,
+        pidx,
+        pnd with { right = child },
+      );
+      (n_bal, r_bal) = csn_rebalance(attached, pidx);
+      nodes' = n_bal;
+      child' = r_bal;
+      stk' = srest;
+    };
+    CoverSpanTree(nodes: fin.nodes, root: fin.child)
   }
 }
 
-/// Inserts a non-overlapping [CoverIntSpan] in sorted order into [spans].
+/// Finds the arm index whose disjoint span in [tree] contains [key], or `#none`, in `$O(\log n)$` time.
 ///
 /// ## Params
-/// - [spans]: Existing sorted disjoint spans.
-/// - [entry]: New non-overlapping [CoverIntSpan].
+/// - [tree]: Balanced [CoverSpanTree].
+/// - [key]: Query integer `Bound`.
 ///
 /// ## Returns
-/// Extended sorted array.
-local insert_cover_span(spans: [CoverIntSpan], entry: CoverIntSpan) -> [CoverIntSpan] {
-  idx = cover_span_lower_bound_hi(spans, entry.lo);
-  spans.slice(0, idx).push(entry).concat(spans.slice(idx, spans.len))
+/// Covering arm index, or `#none` when no span contains [key].
+cover_span_find_point(tree: CoverSpanTree, key: Bound) -> int | #none {
+  best = loop {
+    initial cur = tree.root;
+    initial .found = false;
+    initial .hi: Bound = #negInf;
+    initial .arm = 0;
+    while cur >= 0;
+    nd = tree.nodes[cur] else #outOfBounds -> csn_dummy();
+    if bound_le(nd.lo, key) {
+      found' = true;
+      hi' = nd.hi;
+      arm' = nd.arm_idx;
+      cur' = nd.right;
+    } else {
+      cur' = nd.left;
+    };
+  };
+  if best.found && bound_le(key, best.hi) { best.arm } else { #none }
 }
+
+/// Appends every arm index in [tree] whose span intersects [sp] onto [out] in `$O(\log n + k)$` time.
+///
+/// ## Params
+/// - [tree]: Balanced [CoverSpanTree] of pairwise-disjoint spans.
+/// - [sp]: Query [IntSpan].
+/// - [out]: Accumulated covering arm indices.
+///
+/// ## Returns
+/// Extended covering arm indices.
+cover_span_collect_overlap(tree: CoverSpanTree, sp: IntSpan, out: [int]) -> [int] = if tree.root < 0 {
+  out
+} else {
+  ei: [int] = [];
+  loop {
+    initial stk: [int] = [tree.root];
+    initial .acc = out;
+    while stk.len > 0;
+    (srest, cur) = stk.pop() else #empty -> (ei, -1);
+    nd = tree.nodes[cur] else #outOfBounds -> csn_dummy();
+    // Because stored spans are strictly disjoint and ordered by `lo`: right subtree can overlap `sp` only
+    // when `nd.hi < sp.hi`; left subtree can overlap `sp` only when `sp.lo < nd.lo`.
+    s1 = if nd.right >= 0 && bound_lt(nd.hi, sp.hi) then srest.push(nd.right) else srest;
+    stk' = if nd.left >= 0 && bound_lt(sp.lo, nd.lo) then s1.push(nd.left) else s1;
+    acc' = if bound_le(nd.lo, sp.hi) && bound_le(sp.lo, nd.hi) then acc.push(nd.arm_idx) else acc;
+  }.acc
+};
 
 /// Records integer domain [dom] for arm [arm_idx] into [ci].
 ///
@@ -151,7 +323,7 @@ local insert_cover_span(spans: [CoverIntSpan], entry: CoverIntSpan) -> [CoverInt
 /// - [arena]: Type arena.
 /// - [arm_idx]: Arm index.
 /// - [cov]: Cover `TypeId`.
-/// - [dom]: Reduced integer domain.
+/// - [dom]: Reduced `IntDomain`.
 ///
 /// ## Returns
 /// Updated [CoverIndex].
@@ -177,8 +349,7 @@ local record_int_cover(
       general = ci.general.push((arm_idx, cov, arena_carriers(arena, TypeId(raw: cov)).bits)),
     },
     sp -> if !cover_span_overlaps(ci.int_spans, sp) {
-      entry: CoverIntSpan = CoverIntSpan(lo: sp.lo, hi: sp.hi, arm_idx:);
-      ci with { int_spans = insert_cover_span(ci.int_spans, entry) }
+      ci with { int_spans = cover_span_insert(ci.int_spans, sp.lo, sp.hi, arm_idx) }
     } else {
       ci with { general = ci.general.push((arm_idx, cov, arena_carriers(arena, TypeId(raw: cov)).bits)) }
     },

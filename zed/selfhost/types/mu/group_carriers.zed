@@ -113,32 +113,39 @@ local push_id_slice(items: [int], depth: int, stack: [(int, int)]) -> [(int, int
 /// ## Returns
 /// `true` when `MuVar(target)` is reachable unshadowed from [root].
 has_free_mu_var(arena: TypeArena, root: int, target: int) -> bool {
-  empty_seen: Map((int, int), bool) = {};
-  empty_st: [(int, int)] = [];
-  res = loop {
-    initial stack = [(root, target)];
-    initial seen = empty_seen;
-    initial .found = false;
-    while !found && stack.len > 0;
-    (rest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
-    (id, depth) = top;
-    skip = arena_mu_free_depth(arena, TypeId(raw: id)) <= depth || seen.contains((id, depth));
-    if skip {
-      stack' = rest;
-    } else {
-      seen' = seen.set((id, depth), true);
-      step = match arena.nodes[id] {
-        #outOfBounds -> (rest, false),
-        #muVar(idx) -> (rest, idx == depth),
-        #mu(_, { raw: body }) -> (rest.push((body, depth + 1)), false),
-        node -> (push_all_children(node, depth, rest), false),
+  fd0 = arena_mu_free_depth(arena, TypeId(raw: root));
+  // `free_depth` is exact (`1 + max_free_var`, or `0` if closed): `fd0 == target + 1` proves `MuVar(target)`.
+  if fd0 <= target { false } else if fd0 == target + 1 { true } else {
+    empty_seen: Map((int, int), bool) = {};
+    empty_st: [(int, int)] = [];
+    res = loop {
+      initial stack = [(root, target)];
+      initial seen = empty_seen;
+      initial .found = false;
+      while !found && stack.len > 0;
+      (rest, top) = stack.pop() else #empty -> (empty_st, (0, 0));
+      (id, depth) = top;
+      fd = arena_mu_free_depth(arena, TypeId(raw: id));
+      if fd <= depth || seen.contains((id, depth)) {
+        stack' = rest;
+      } else if fd == depth + 1 {
+        stack' = rest;
+        found' = true;
+      } else {
+        seen' = seen.set((id, depth), true);
+        step = match arena.nodes[id] {
+          #outOfBounds -> (rest, false),
+          #muVar(idx) -> (rest, idx == depth),
+          #mu(_, { raw: body }) -> (rest.push((body, depth + 1)), false),
+          node -> (push_all_children(node, depth, rest), false),
+        };
+        (next_stack, next_found) = step;
+        stack' = next_stack;
+        found' = next_found;
       };
-      (next_stack, next_found) = step;
-      stack' = next_stack;
-      found' = next_found;
     };
-  };
-  res.found
+    res.found
+  }
 }
 
 /// Resolves `(carriers, full)` for a free `MuVar(idx)` at binder depth [depth].

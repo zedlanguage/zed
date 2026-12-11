@@ -22,8 +22,8 @@ use zed_benchkit::{
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::SyntaxMode::DotAssign;
 use zed_driver::{
-    DiagFormat, PackageConfig, link_workspace_to_source, load_workspace_from_file,
-    render_diagnostics,
+    DiagFormat, PackageConfig, discover_zed_files, link_workspace_to_source,
+    load_workspace_from_file, render_diagnostics,
 };
 use zed_intern::Interner;
 use zed_rt::{OwnedWord, RtContext};
@@ -57,33 +57,18 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn walk_zed(dir: &Path, out: &mut Vec<PathBuf>) -> BenchRes {
-    for entry in fs::read_dir(dir)? {
-        let p = entry?.path();
-        if p.is_dir() {
-            walk_zed(&p, out)?;
-        } else if p.extension().is_some_and(|s| s == "zed") {
-            out.push(p);
-        }
-    }
-    out.sort();
-    Ok(())
-}
-
 fn stage_pkgs(label: &str, pkgs: &[&str]) -> Result<TempDirGuard, Box<dyn Error>> {
     let tmp = TempDirGuard::new(label)?;
     let sh = Path::new(ROOT).join("zed/selfhost");
     fs::copy(sh.join("zed.manifest"), tmp.0.join("zed.manifest"))?;
-    let mut files = Vec::new();
     for p in pkgs {
-        walk_zed(&sh.join(p), &mut files)?;
-    }
-    for f in files {
-        let dst = tmp.0.join(f.strip_prefix(&sh)?);
-        if let Some(p) = dst.parent() {
-            fs::create_dir_all(p)?;
+        for f in discover_zed_files(&sh.join(p))? {
+            let dst = tmp.0.join(f.strip_prefix(&sh)?);
+            if let Some(par) = dst.parent() {
+                fs::create_dir_all(par)?;
+            }
+            fs::copy(&f, dst)?;
         }
-        fs::copy(&f, dst)?;
     }
     Ok(tmp)
 }
@@ -184,18 +169,15 @@ bench_parse_and_format(src: Utf8String) -> int {
 main() -> int = 0;"##;
 
 const TYPES_BENCH_SRC: &str = r##"//! Types scaling entry.
-import domains.interval.{iv_from_i64};
-import types.arena.{ty_arena_new};
-import types.arena_ctors.{arena_int_interval};
-import types.arena_node.{TypeArena};
-import types.core_rt.fmt_num.{int_to_str};
+import domains.interval.{iv_from_i64}; import types.arena.{ty_arena_new};
+import types.arena_ctors.{arena_int_interval, arena_tuple}; import types.arena_node.{TypeArena, TypeId, arena_unfolded_mu};
+import types.core_rt.fmt_num.{int_to_str}; import types.mu.{arena_mu, mu_var};
 import types.facet.{FacetRegistry, facet_def_new, facet_registry_get_by_name, facet_registry_lookup_lang_fact, facet_registry_register_facet, facet_registry_with_prelude};
-import types.facet.defs.{FacetDefInput};
-import types.facet.lattice.{lattice_trivial};
-import types.facet.target.{facet_target_value};
+import types.facet.defs.{FacetDefInput}; import types.facet.lattice.{lattice_trivial}; import types.facet.target.{facet_target_value};
 import types.interval_set.{CanonicalIntervalSet, ClosedInterval, cis_contains, cis_diff, cis_from_intervals, cis_intersect, cis_total_len, cis_union};
-import types.subtype.{is_subtype};
+import types.subtype.{is_subtype}; import types.union_tracker_cover.{cover_index_new, cover_index_record, cover_span_find_point};
 struct TypesScaleFx { arena: TypeArena, sub_ids: [int], sup_ids: [int], s1: CanonicalIntervalSet, s2: CanonicalIntervalSet, reg: FacetRegistry }
+struct MuCoverFx { dag_ar: TypeArena, dag_body: int, cov_ar: TypeArena, desc_ids: [int] }
 bench_build_types_fx(n: int) -> TypesScaleFx {
   b = loop i {
     initial .ar = ty_arena_new(); initial .subs: [int] = []; initial .sups: [int] = []; initial .ivs1: [ClosedInterval] = []; initial .ivs2: [ClosedInterval] = [];
@@ -212,6 +194,19 @@ bench_run_types_fx(fx: TypesScaleFx) -> int {
   qh = loop i { initial .acc = 0; while i < fx.sub_ids.len; acc' = acc + (if cis_contains(u, i * 4 + 1) then 1 else 0); }.acc;
   iw = match facet_registry_lookup_lang_fact(fx.reg, "idempotentWrite") { #none -> 0, _ -> 1 };
   sh + qh + cis_total_len(inter) + cis_total_len(diff) + iw
+}
+bench_build_mu_cover_fx(n: int) -> MuCoverFx {
+  v0 = mu_var(ty_arena_new(), 0);
+  dag = loop i { initial .ar = v0.arena; initial .cur = v0.id; while i < n; tp = arena_tuple(ar, [TypeId(raw: cur), TypeId(raw: cur)]); ar' = tp.arena; cur' = tp.id.raw; };
+  cov = loop i { initial .ar = ty_arena_new(); initial .ids: [int] = []; while i < n; k = n - 1 - i; r = arena_int_interval(ar, iv_from_i64(k * 4, k * 4 + 1)); ar' = r.arena; ids' = ids.push(r.id.raw); };
+  MuCoverFx(dag_ar: dag.ar, dag_body: dag.cur, cov_ar: cov.ar, desc_ids: cov.ids)
+}
+bench_run_mu_cover_fx(fx: MuCoverFx) -> int {
+  mu_ok = match arena_mu(fx.dag_ar, false, 0, fx.dag_body) { #err(_) -> 0, #ok(o) -> match arena_unfolded_mu(o.arena, TypeId(raw: o.id)) { #none -> 0, _ -> 1 } };
+  n = fx.desc_ids.len;
+  ci = loop i { initial .c = cover_index_new(false, 0); while i < n; c' = cover_index_record(c, fx.cov_ar, n - 1 - i, fx.desc_ids[i] else #outOfBounds -> 0); }.c;
+  hits = loop i { initial .h = 0; while i < n; h' = h + (match cover_span_find_point(ci.int_spans, #finite(i * 4)) { #none -> 0, _ -> 1 }); }.h;
+  mu_ok + hits
 }
 bench_build_registry_n(n: int) -> FacetRegistry = loop i {
   initial .reg = facet_registry_with_prelude(); while i < n;
@@ -266,10 +261,10 @@ fn call_jit_or_unit(
 }
 
 fn build_dot_hole_source(n: usize) -> String {
-    let mut s = String::with_capacity(n * 80);
+    let mut s = String::with_capacity(n * 130);
     for i in 0..n {
         s.push_str(&format!(
-            "f_{i}(x: ?) -> ? {{\n  .a = x + {i};\n  .b = ?;\n  _ = m as k -> v into k -> v;\n}}\n\n"
+            "// Note ({i}) [ref {i}]\n\nf_{i}(x: ?) -> ? {{\n  .a = x + {i};\n  .b = ?;\n  _ = m as k -> v into k -> v;\n}}\n\n"
         ));
     }
     s
@@ -313,6 +308,27 @@ fn assert_linear_alloc(rep: &ScalingReport) -> BenchRes {
     Ok(())
 }
 
+fn run_pair_scaling(name: &str, jit: &JitModule, f_build: FuncId, f_run: FuncId) -> BenchRes {
+    let rep = check_scaling_fresh(
+        name,
+        64,
+        5,
+        |n| {
+            let mut rt = RtContext::default();
+            let word = call_jit_or_unit(jit, f_build, &mut rt, &[&OwnedWord::int(n as i64)]);
+            OneWordFx { rt, word }
+        },
+        |mut fx| {
+            let v = call_jit_or_unit(jit, f_run, &mut fx.rt, &[&fx.word])
+                .as_int()
+                .unwrap_or(0);
+            assert!(v > 0);
+            (fx, black_box(v))
+        },
+    )?;
+    assert_linear_alloc(&rep)
+}
+
 #[test]
 fn syntax_types_delta_sync_scaling_suite() -> BenchRes {
     let syn_bench = CompiledBench::compile(
@@ -351,6 +367,8 @@ fn syntax_types_delta_sync_scaling_suite() -> BenchRes {
         &[
             "bench_build_types_fx",
             "bench_run_types_fx",
+            "bench_build_mu_cover_fx",
+            "bench_run_mu_cover_fx",
             "bench_build_registry_n",
             "bench_probe_lang_and_facet",
         ],
@@ -359,34 +377,26 @@ fn syntax_types_delta_sync_scaling_suite() -> BenchRes {
         ty_bench.fid("bench_build_types_fx")?,
         ty_bench.fid("bench_run_types_fx")?,
     );
+    let (fn_build_mc, fn_run_mc) = (
+        ty_bench.fid("bench_build_mu_cover_fx")?,
+        ty_bench.fid("bench_run_mu_cover_fx")?,
+    );
     let (fn_build_reg, fn_probe_reg) = (
         ty_bench.fid("bench_build_registry_n")?,
         ty_bench.fid("bench_probe_lang_and_facet")?,
     );
-
-    let ty_rep = check_scaling_fresh(
+    run_pair_scaling(
         "types_subtype_interval_facet_64_to_512",
-        64,
-        5,
-        |n| {
-            let mut rt = RtContext::default();
-            let word = call_jit_or_unit(
-                &ty_bench.jit,
-                fn_build_ty,
-                &mut rt,
-                &[&OwnedWord::int(n as i64)],
-            );
-            OneWordFx { rt, word }
-        },
-        |mut fx| {
-            let v = call_jit_or_unit(&ty_bench.jit, fn_run_ty, &mut fx.rt, &[&fx.word])
-                .as_int()
-                .unwrap_or(0);
-            assert!(v > 0);
-            (fx, black_box(v))
-        },
+        &ty_bench.jit,
+        fn_build_ty,
+        fn_run_ty,
     )?;
-    assert_linear_alloc(&ty_rep)?;
+    run_pair_scaling(
+        "types_mu_dag_unfold_and_cover_avl_64_to_512",
+        &ty_bench.jit,
+        fn_build_mc,
+        fn_run_mc,
+    )?;
 
     let lang_names: Vec<&'static str> = language_defined_facts().iter().map(|f| f.name).collect();
     let prelude_names: Vec<String> = prelude_facet_defs().into_iter().map(|f| f.name).collect();

@@ -46,7 +46,7 @@ struct DiscTagsOut { ok: bool, tags: [int] }
 /// ## Variants
 /// - [#none]: Pattern contains non-literal or mixed sub-patterns.
 /// - [#strs]: Pure disjunction of string literal `SymId`s.
-/// - [#rats]: Pure disjunction of rational literals [Rat].
+/// - [#rats]: Pure disjunction of rational literals `Rat`.
 type PureLitOr = #none | #strs([int]) | #rats([Rat]);
 
 /// Attempts to index a `>= 4`-member record union by a unique bare-atom discriminant field.

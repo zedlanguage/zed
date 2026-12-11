@@ -85,7 +85,7 @@ local set_gfp_node(nodes: [GfpNode], idx: int, val: GfpNode) -> [GfpNode] {
 /// Returns `true` iff [dom] is bounded on both sides or represented as a finite set.
 ///
 /// ## Params
-/// - [dom]: Canonical [IntDomain].
+/// - [dom]: Canonical `IntDomain`.
 ///
 /// ## Returns
 /// `true` when [dom] contains finitely many integers.

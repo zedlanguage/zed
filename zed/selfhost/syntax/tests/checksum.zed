@@ -26,7 +26,7 @@ local checksum_file() -> FileId = file_id_new(0);
 /// The new checksum.
 local probe_fold(acc: int, v: int) -> int {
   x = acc * 31 + v;
-  x - x / 1_000_000_007 * 1_000_000_007
+  x mod 1_000_000_007
 }
 
 /// Folds the start and end of every span in [spans], then the span count, into [acc].
