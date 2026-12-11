@@ -189,34 +189,61 @@ fn shrink_single_slot(
     goal: &ProofExpr,
 ) -> (ProofVal, u32) {
     let cur_val = &current[slot].1;
-    match (dom, cur_val) {
+    if let (BinderDomain::Tuple(elem_doms), ProofVal::Tuple(elems)) = (dom, cur_val)
+        && elem_doms.len() == elems.len()
+    {
+        return shrink_tuple_in_domain(slot, elem_doms, elems, current, premises, goal);
+    }
+    shrink_val_with_test(dom, cur_val, &mut |cand| {
+        eval_with_override(current, slot, cand, premises, goal)
+    })
+}
+
+fn shrink_val_with_test(
+    dom: &BinderDomain,
+    cur: &ProofVal,
+    still_fails: &mut dyn FnMut(ProofVal) -> bool,
+) -> (ProofVal, u32) {
+    match (dom, cur) {
         (BinderDomain::Int, ProofVal::Int(n)) => {
-            let (shrunk, s) = shrink_int_halving(n, |cand| {
-                eval_with_override(current, slot, ProofVal::Int(cand.clone()), premises, goal)
+            let (shrunk, s) = shrink_int_toward(n, &Int::zero(), &mut |c| {
+                still_fails(ProofVal::Int(c.clone()))
             });
             (ProofVal::Int(shrunk), s)
         }
         (BinderDomain::IntRange { lo, hi }, ProofVal::Int(n)) => {
-            let zero = Int::zero();
-            let target = if zero < *lo {
+            let z = Int::zero();
+            let target = if z < *lo {
                 lo.clone()
-            } else if zero > *hi {
+            } else if z > *hi {
                 hi.clone()
             } else {
-                zero
+                z
             };
-            let (shrunk, s) = shrink_int_toward(n, &target, &mut |cand| {
-                cand >= lo
-                    && cand <= hi
-                    && eval_with_override(
-                        current,
-                        slot,
-                        ProofVal::Int(cand.clone()),
-                        premises,
-                        goal,
-                    )
+            let (shrunk, s) = shrink_int_toward(n, &target, &mut |c| {
+                c >= lo && c <= hi && still_fails(ProofVal::Int(c.clone()))
             });
             (ProofVal::Int(shrunk), s)
+        }
+        (BinderDomain::Bool, ProofVal::Bool(true)) => {
+            if still_fails(ProofVal::Bool(false)) {
+                (ProofVal::Bool(false), 1)
+            } else {
+                (ProofVal::Bool(true), 1)
+            }
+        }
+        (BinderDomain::FiniteAtoms(atoms), ProofVal::Atom(cur_atom)) => {
+            let mut steps = 0u32;
+            for &cand in atoms {
+                if cand == *cur_atom {
+                    break;
+                }
+                steps += 1;
+                if still_fails(ProofVal::Atom(cand)) {
+                    return (ProofVal::Atom(cand), steps);
+                }
+            }
+            (ProofVal::Atom(*cur_atom), steps)
         }
         (BinderDomain::FiniteVals(vals), v) => {
             let mut steps = 0u32;
@@ -225,19 +252,33 @@ fn shrink_single_slot(
                     break;
                 }
                 steps += 1;
-                if eval_with_override(current, slot, cand.clone(), premises, goal) {
+                if still_fails(cand.clone()) {
                     return (cand.clone(), steps);
                 }
             }
             (v.clone(), steps)
         }
-        (BinderDomain::Tuple(elem_doms), ProofVal::Tuple(elems))
-            if elem_doms.len() == elems.len() =>
-        {
-            shrink_tuple_in_domain(slot, elem_doms, elems, current, premises, goal)
-        }
         (_, other) => (other.clone(), 0),
     }
+}
+
+fn replace_tuple_path(root: &ProofVal, path: &[usize], replacement: ProofVal) -> ProofVal {
+    let mut frames: Vec<(Vec<ProofVal>, usize)> = Vec::with_capacity(path.len());
+    let mut cur = root;
+    for &idx in path {
+        if let ProofVal::Tuple(elems) = cur {
+            frames.push((elems.clone(), idx));
+            cur = &elems[idx];
+        } else {
+            return replacement;
+        }
+    }
+    let mut acc = replacement;
+    while let Some((mut elems, idx)) = frames.pop() {
+        elems[idx] = acc;
+        acc = ProofVal::Tuple(elems);
+    }
+    acc
 }
 
 fn shrink_tuple_in_domain(
@@ -248,39 +289,41 @@ fn shrink_tuple_in_domain(
     premises: &[ProofExpr],
     goal: &ProofExpr,
 ) -> (ProofVal, u32) {
-    let mut best = elems.to_vec();
+    let mut root = ProofVal::Tuple(elems.to_vec());
     let mut steps = 0u32;
-    for k in 0..best.len() {
-        let target = match (&elem_doms[k], &best[k]) {
-            (BinderDomain::Int, ProofVal::Int(_)) => Some((Int::zero(), None)),
-            (BinderDomain::IntRange { lo, hi }, ProofVal::Int(_)) => {
-                let z = Int::zero();
-                let t = if z < *lo {
-                    lo.clone()
-                } else if z > *hi {
-                    hi.clone()
-                } else {
-                    z
-                };
-                Some((t, Some((lo, hi))))
+    let mut paths: Vec<(Vec<usize>, &BinderDomain)> = Vec::new();
+    let mut work: Vec<(Vec<usize>, &BinderDomain, &ProofVal)> = Vec::new();
+    for k in (0..elems.len()).rev() {
+        work.push((vec![k], &elem_doms[k], &elems[k]));
+    }
+    while let Some((path, dom, val)) = work.pop() {
+        if let (BinderDomain::Tuple(sub_doms), ProofVal::Tuple(sub_vals)) = (dom, val)
+            && sub_doms.len() == sub_vals.len()
+        {
+            for k in (0..sub_vals.len()).rev() {
+                let mut child_path = path.clone();
+                child_path.push(k);
+                work.push((child_path, &sub_doms[k], &sub_vals[k]));
             }
-            _ => None,
-        };
-        if let (Some((t, bounds)), ProofVal::Int(cur_n)) = (target, &best[k]) {
-            let start_n = cur_n.clone();
-            let (shrunk, s) = shrink_int_toward(&start_n, &t, &mut |cand| {
-                if let Some((lo, hi)) = bounds
-                    && (cand < lo || cand > hi)
-                {
-                    return false;
-                }
-                let mut tuple_cand = best.clone();
-                tuple_cand[k] = ProofVal::Int(cand.clone());
-                eval_with_override(current, slot, ProofVal::Tuple(tuple_cand), premises, goal)
-            });
-            best[k] = ProofVal::Int(shrunk);
-            steps += s;
+        } else {
+            paths.push((path, dom));
         }
     }
-    (ProofVal::Tuple(best), steps)
+    for (path, dom) in paths {
+        let mut leaf = &root;
+        for &idx in &path {
+            if let ProofVal::Tuple(xs) = leaf {
+                leaf = &xs[idx];
+            }
+        }
+        let cur_leaf = leaf.clone();
+        let snapshot = root.clone();
+        let (shrunk, s) = shrink_val_with_test(dom, &cur_leaf, &mut |cand| {
+            let next_root = replace_tuple_path(&snapshot, &path, cand);
+            eval_with_override(current, slot, next_root, premises, goal)
+        });
+        root = replace_tuple_path(&root, &path, shrunk);
+        steps += s;
+    }
+    (root, steps)
 }

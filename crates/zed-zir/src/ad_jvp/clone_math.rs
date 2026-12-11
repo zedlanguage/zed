@@ -3,14 +3,137 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashSet;
 use zed_span::Span;
 
 use crate::builder::ParamSpec;
 use crate::facts::EdgeFact;
-use crate::ir::{ApplyTarget, NodeId, NodeKind, RegionId, ValueId};
+use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
-use super::JvpError;
+use super::analyze::for_each_child_region;
 use super::ctrl::{JvpState, RegionWorkItem, region_kind_of};
+use super::{JvpConfig, JvpError, JvpMathOp};
+
+/// Computes the exact set of primal math catalog helpers (plus derivative
+/// companions `Sin <-> Cos` and `Pow -> Log` and their transitive direct callees)
+/// needed for `target_funcs` (or all catalog helpers when `root.is_none()`).
+pub(crate) fn collect_needed_math_clones(
+    src: &ZirModule,
+    root: Option<FuncId>,
+    target_funcs: &[FuncId],
+    config: &JvpConfig,
+) -> Vec<(FuncId, Option<JvpMathOp>)> {
+    let mut entries: Vec<(FuncId, Option<JvpMathOp>)> = Vec::new();
+    let mut seen: FastHashSet<FuncId> = FastHashSet::default();
+    let mut queue: Vec<FuncId> = Vec::new();
+    let seed_op = |op: JvpMathOp,
+                   seen: &mut FastHashSet<FuncId>,
+                   entries: &mut Vec<(FuncId, Option<JvpMathOp>)>,
+                   queue: &mut Vec<FuncId>| {
+        if let Some(fid) = config.math.lookup_op(op)
+            && seen.insert(fid)
+        {
+            entries.push((fid, Some(op)));
+            queue.push(fid);
+        }
+    };
+    let seed_with_companion = |fid: FuncId,
+                               op: JvpMathOp,
+                               seen: &mut FastHashSet<FuncId>,
+                               entries: &mut Vec<(FuncId, Option<JvpMathOp>)>,
+                               queue: &mut Vec<FuncId>| {
+        if matches!(op, JvpMathOp::Min | JvpMathOp::Max) {
+            return;
+        }
+        if seen.insert(fid) {
+            entries.push((fid, Some(op)));
+            queue.push(fid);
+        }
+        match op {
+            JvpMathOp::Sin => seed_op(JvpMathOp::Cos, seen, entries, queue),
+            JvpMathOp::Cos => seed_op(JvpMathOp::Sin, seen, entries, queue),
+            _ => {}
+        }
+    };
+
+    if root.is_none() {
+        for (fid, op) in config.math.iter_funcs() {
+            seed_with_companion(fid, op, &mut seen, &mut entries, &mut queue);
+        }
+    } else {
+        let mut reg_seen: FastHashSet<RegionId> = FastHashSet::default();
+        let mut reg_stack: Vec<RegionId> = Vec::new();
+        for &fid in target_funcs {
+            if let Some(op) = config.math.lookup_func(fid) {
+                seed_with_companion(fid, op, &mut seen, &mut entries, &mut queue);
+                continue;
+            }
+            if let Some(fdef) = src.funcs.get(fid)
+                && reg_seen.insert(fdef.body)
+            {
+                reg_stack.push(fdef.body);
+            }
+        }
+        while let Some(rid) = reg_stack.pop() {
+            for &nid in src.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+                let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
+                    continue;
+                };
+                match kind {
+                    NodeKind::Apply {
+                        target: ApplyTarget::Direct(callee),
+                    } => {
+                        if let Some(op) = config.math.lookup_func(callee) {
+                            seed_with_companion(callee, op, &mut seen, &mut entries, &mut queue);
+                        }
+                    }
+                    NodeKind::Prim(PrimOp::Pow) => {
+                        seed_op(JvpMathOp::Log, &mut seen, &mut entries, &mut queue);
+                    }
+                    other => for_each_child_region(src, other, |ch| {
+                        if reg_seen.insert(ch) {
+                            reg_stack.push(ch);
+                        }
+                    }),
+                }
+            }
+        }
+    }
+
+    let mut reg_seen: FastHashSet<RegionId> = FastHashSet::default();
+    let mut reg_stack: Vec<RegionId> = Vec::new();
+    while let Some(fid) = queue.pop() {
+        if let Some(fdef) = src.funcs.get(fid)
+            && reg_seen.insert(fdef.body)
+        {
+            reg_stack.push(fdef.body);
+        }
+        while let Some(rid) = reg_stack.pop() {
+            for &nid in src.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+                let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
+                    continue;
+                };
+                if let NodeKind::Apply {
+                    target: ApplyTarget::Direct(callee),
+                } = kind
+                {
+                    if seen.insert(callee) {
+                        entries.push((callee, config.math.lookup_func(callee)));
+                        queue.push(callee);
+                    }
+                } else {
+                    for_each_child_region(src, kind, |ch| {
+                        if reg_seen.insert(ch) {
+                            reg_stack.push(ch);
+                        }
+                    });
+                }
+            }
+        }
+    }
+    entries.sort_by_key(|(fid, _)| *fid);
+    entries
+}
 
 /// Clones `orig_rid` verbatim into `dst_rid` using the shared iterative worklist.
 pub(crate) fn clone_region_verbatim(
@@ -41,7 +164,11 @@ pub(crate) fn clone_region_verbatim(
 
     let mut dst_results = Vec::with_capacity(orig_results.len());
     for ov in orig_results {
-        dst_results.push(st.clone_values.get(ov).copied().unwrap_or(ValueId(0)));
+        let &dv = st.clone_values.get(ov).ok_or(JvpError::MalformedOperand {
+            node: NodeId(0),
+            reason: "unmapped region result in verbatim math clone",
+        })?;
+        dst_results.push(dv);
     }
     st.builder.set_region_results(dst_rid, &dst_results);
     if had_return {
@@ -59,10 +186,14 @@ fn clone_node_verbatim(
 ) -> Result<(), JvpError> {
     let orig_in = st.src.node_inputs(nid).unwrap_or(&[]).to_vec();
     let orig_out = st.src.node_outputs(nid).unwrap_or(&[]).to_vec();
-    let mapped_in: Vec<ValueId> = orig_in
-        .iter()
-        .map(|&iv| st.clone_values.get(iv).copied().unwrap_or(ValueId(0)))
-        .collect();
+    let mut mapped_in = Vec::with_capacity(orig_in.len());
+    for &iv in &orig_in {
+        let &dv = st.clone_values.get(iv).ok_or(JvpError::MalformedOperand {
+            node: nid,
+            reason: "unmapped node operand in verbatim math clone",
+        })?;
+        mapped_in.push(dv);
+    }
     let out_facts: Vec<EdgeFact> = orig_out
         .iter()
         .map(|&v| {

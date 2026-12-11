@@ -181,7 +181,7 @@ impl JvpMathCatalog {
                 continue;
             };
             let param_len = module.regions.get(fdef.body).map_or(0, |r| r.params.len());
-            if param_len == op.arity() {
+            if param_len == op.arity() && catalog.lookup_op(op).is_none() {
                 catalog.register(op, fid);
             }
         }

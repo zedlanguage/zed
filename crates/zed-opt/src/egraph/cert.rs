@@ -51,6 +51,8 @@ pub struct CertEmitConfig {
     pub max_steps: usize,
     /// Maximum terms permitted in one emitted certificate before failing closed.
     pub max_terms: usize,
+    /// Maximum child step references per emitted `Chain` step (clamped to `2..=MAX_CERT_CHAIN_LEN`).
+    pub max_chain_len: usize,
 }
 
 impl Default for CertEmitConfig {
@@ -61,6 +63,7 @@ impl Default for CertEmitConfig {
             var_sorts: Vec::new(),
             max_steps: zed_verify::egraph_verify::MAX_CERT_STEPS,
             max_terms: zed_verify::egraph_verify::MAX_CERT_TERMS,
+            max_chain_len: zed_verify::egraph_verify::MAX_CERT_CHAIN_LEN,
         }
     }
 }

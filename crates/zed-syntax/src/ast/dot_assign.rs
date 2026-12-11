@@ -6,7 +6,7 @@
 use zed_intern::SymId;
 use zed_span::Span;
 
-use super::{AstArena, BindTarget, DeclId, ExprId, InitTarget, Stmt, StmtId};
+use super::{AstArena, BindTarget, Decl, DeclId, ExprId, InitTarget, Stmt, StmtId};
 
 /// Surface syntax polarity mode selected when parsing or formatting Zed source.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -286,23 +286,21 @@ impl AstArena {
     /// Collects every dot-exposed [`SymId`] bound by block statement `id` in source order.
     #[must_use]
     pub fn stmt_exposed_names(&self, id: StmtId) -> Vec<SymId> {
-        let Some(meta) = self.stmt_dot_meta(id) else {
+        let Some(stmt) = self.stmt(id) else {
             return Vec::new();
         };
-        let Some(stmt) = self.stmt(id) else {
+        if let Stmt::Decl(mut cur) = *stmt {
+            while let Some(Decl::Annotated { decl, .. }) = self.decl(cur) {
+                cur = *decl;
+            }
+            return self.decl_exposed_names(cur);
+        }
+        let Some(meta) = self.stmt_dot_meta(id) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         match stmt {
-            Stmt::Bind { targets, .. } => {
-                for (i, t) in targets.iter().enumerate() {
-                    if let BindTarget::Name(sym) = *t
-                        && meta.target_exposed(i)
-                    {
-                        out.push(sym);
-                    }
-                }
-            }
+            Stmt::Bind { targets, .. } => push_exposed_targets(targets, meta, &mut out),
             Stmt::Initial { target, .. } => match target {
                 InitTarget::Typed { name, .. } | InitTarget::Indexed { name, .. } => {
                     if meta.target_exposed(0) {
@@ -331,5 +329,33 @@ impl AstArena {
             _ => {}
         }
         out
+    }
+
+    fn decl_exposed_names(&self, id: DeclId) -> Vec<SymId> {
+        let Some(meta) = self.decl_dot_meta(id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match self.decl(id) {
+            Some(Decl::Bind { targets, .. }) => push_exposed_targets(targets, meta, &mut out),
+            Some(Decl::IndexedDef { name, .. }) if meta.target_exposed(0) => out.push(*name),
+            Some(Decl::Push { .. }) => {
+                if let Some((name, true)) = meta.ack_target {
+                    out.push(name);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+fn push_exposed_targets(targets: &[BindTarget], meta: &DotBindMeta, out: &mut Vec<SymId>) {
+    for (i, t) in targets.iter().enumerate() {
+        if let BindTarget::Name(sym) = *t
+            && meta.target_exposed(i)
+        {
+            out.push(sym);
+        }
     }
 }

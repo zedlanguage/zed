@@ -3,13 +3,14 @@
 
 use std::collections::BTreeSet;
 
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
 use crate::ir::{NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::rc_liveness::ModuleLiveness;
 use crate::rc_model::{ModuleRcPlan, RcPlanError};
 use crate::rc_outcomes::{ModuleOutcomes, detect_gamma_tag_guard};
-use crate::rc_restitute_plan::node_children_mention;
+use crate::rc_restitute_gamma::RegionUseIndex;
 use crate::rc_reuse::RcOp;
 use crate::rc_verify_ext::{
     VerifyExt, else_body_result_node, outer_live_contains, single_owned_call_slot,
@@ -26,6 +27,7 @@ pub(crate) fn verify_gamma_restitutions_ext(
     outcomes: &ModuleOutcomes,
     ext: &mut VerifyExt,
 ) -> Result<(), RcPlanError> {
+    let mut use_indices: FastHashMap<RegionId, RegionUseIndex> = FastHashMap::default();
     for (nid, node) in module.nodes.iter_enumerated() {
         let NodeKind::Gamma { branches } = node.kind else {
             continue;
@@ -48,13 +50,16 @@ pub(crate) fn verify_gamma_restitutions_ext(
                     tag,
                 } = op
                 {
+                    let use_idx = use_indices
+                        .entry(parent_rid)
+                        .or_insert_with(|| RegionUseIndex::build(module, parent_order));
                     verify_single_gamma_restitute(
                         module,
                         plan,
                         liveness,
                         outcomes,
                         parent_rid,
-                        parent_order,
+                        use_idx,
                         nid,
                         branches,
                         brs,
@@ -83,7 +88,7 @@ fn verify_single_gamma_restitute(
     liveness: &ModuleLiveness,
     outcomes: &ModuleOutcomes,
     parent_rid: RegionId,
-    parent_order: &[NodeId],
+    use_idx: &mut RegionUseIndex,
     gamma_nid: NodeId,
     branches: crate::ir::IdSpan,
     brs: &[RegionId],
@@ -130,10 +135,9 @@ fn verify_single_gamma_restitute(
         ));
     }
     check_gamma_schedule_and_non_interference(
-        module,
         liveness,
         parent_rid,
-        parent_order,
+        use_idx,
         source_node,
         gamma_nid,
         br_rid,
@@ -160,10 +164,9 @@ fn verify_single_gamma_restitute(
     reason = "checks source_node precedes Gamma and value is unused in between"
 )]
 fn check_gamma_schedule_and_non_interference(
-    module: &ZirModule,
     liveness: &ModuleLiveness,
     parent_rid: RegionId,
-    parent_order: &[NodeId],
+    use_idx: &mut RegionUseIndex,
     source_node: NodeId,
     gamma_nid: NodeId,
     br_rid: RegionId,
@@ -171,10 +174,8 @@ fn check_gamma_schedule_and_non_interference(
     value: ValueId,
     v_parent: ValueId,
 ) -> Result<(), RcPlanError> {
-    let (Some(src_pos), Some(g_pos)) = (
-        parent_order.iter().position(|&n| n == source_node),
-        parent_order.iter().position(|&n| n == gamma_nid),
-    ) else {
+    let (Some(src_pos), Some(g_pos)) = (use_idx.pos_of(source_node), use_idx.pos_of(gamma_nid))
+    else {
         return Err(rest_err(
             br_rid,
             Some(gamma_nid),
@@ -183,12 +184,7 @@ fn check_gamma_schedule_and_non_interference(
         ));
     };
     let between_used = src_pos >= g_pos
-        || parent_order[src_pos + 1..g_pos].iter().any(|&n| {
-            module
-                .node_inputs(n)
-                .is_some_and(|ins| ins.contains(&v_parent))
-                || node_children_mention(module, liveness, n, v_parent)
-        });
+        || use_idx.used_strictly_between(parent_rid, liveness, v_parent, src_pos, g_pos);
     if between_used || gamma_inputs.first() == Some(&v_parent) {
         return Err(rest_err(
             parent_rid,

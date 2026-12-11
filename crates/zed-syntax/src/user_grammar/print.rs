@@ -297,9 +297,18 @@ impl TextPrinter<'_> {
             });
         }
         if items_len > 0 {
+            let Some(items_end) = items_start
+                .checked_add(items_len)
+                .filter(|&end| (end as usize) <= self.doc.items.len())
+            else {
+                return Err(GrammarExecError::SerializeMismatch {
+                    rule: "list".to_owned(),
+                    detail: "list item range out of bounds".to_owned(),
+                });
+            };
             self.tasks.push(PrintTask::ListNext {
                 items_start,
-                items_end: items_start + items_len,
+                items_end,
                 next_idx: items_start,
                 elem_clause: inner,
                 sep_clause: sep,
@@ -366,7 +375,9 @@ impl TextPrinter<'_> {
         if next_idx >= items_end {
             return;
         }
-        let item_val = self.doc.items[next_idx as usize];
+        let Some(&item_val) = self.doc.items.get(next_idx as usize) else {
+            return;
+        };
         if next_idx + 1 < items_end {
             self.tasks.push(PrintTask::ListNext {
                 items_start,

@@ -49,7 +49,7 @@ pub enum TerminationVerifyError {
         /// Member parameter count.
         arity: u32,
     },
-    /// Member invokes a negative recursive `Mu` type without `@fuel(n)`.
+    /// Member invokes a negative recursive `Mu` type (rejected even under `@fuel(n)`).
     #[error("SCC member {member_idx} invokes a negative recursive type")]
     NegativeMuCallNotTotal {
         /// Member index.

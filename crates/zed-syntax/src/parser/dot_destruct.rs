@@ -239,6 +239,9 @@ impl Parser<'_> {
                 span: f_start.merge(self.prev_span()),
             });
         }
+        if !top_level && let Some(dot_span) = outer_dot {
+            self.validate_dot_on_primed_name(field, dot_span, field_span);
+        }
         Some(RecDestructField {
             field,
             target: BindTarget::Name(field),
@@ -273,7 +276,7 @@ impl Parser<'_> {
                         span: id.merge(name_span),
                     });
                 }
-                if let Some(dot_span) = inner_dot {
+                if let Some(dot_span) = inner_dot.or(outer_dot) {
                     self.validate_dot_on_primed_name(sym, dot_span, name_span);
                 }
                 Some((BindTarget::Name(sym), inner_dot.is_some()))

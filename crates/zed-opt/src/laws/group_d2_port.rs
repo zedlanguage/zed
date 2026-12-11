@@ -88,7 +88,10 @@ fn try_commute_port_pair(
     else {
         return false;
     };
-    if has_non_state_data_dep(&pair)
+    let s1 = port_state_output_index(pair.op1);
+    let threaded = pair.p1 == pair.p2 && pair.in2[0] == pair.out1[s1];
+    if (threaded && !idx.is_single_use(pair.out1[s1]))
+        || has_non_state_data_dep(&pair)
         || !is_out_of_canonical_order(module, idx, n1, n2, &pair, policy)
     {
         return false;
@@ -125,7 +128,11 @@ fn extract_port_pair(module: &ZirModule, n1: NodeId, n2: NodeId) -> Option<PortP
     let in2 = module.node_inputs(n2)?.to_vec();
     let out1 = module.node_outputs(n1)?.to_vec();
     let out2 = module.node_outputs(n2)?.to_vec();
-    if in1.is_empty() || in2.is_empty() {
+    if in1.is_empty()
+        || in2.is_empty()
+        || out1.len() <= port_state_output_index(op1)
+        || out2.len() <= port_state_output_index(op2)
+    {
         return None;
     }
     Some(PortPairInfo {

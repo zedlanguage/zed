@@ -196,7 +196,9 @@ impl BackoffScheduler {
                 &mut report,
             )?;
             if report.stop_reason.is_some() {
-                let _ = eg.rebuild();
+                if let Err(err) = eg.rebuild() {
+                    report.stop_reason = Some(map_limit_stop(err)?);
+                }
                 return Ok(report);
             }
             let rstats = match eg.rebuild() {

@@ -322,7 +322,15 @@ impl BigFloat {
         if self.mant.is_zero() || self.top_exp() < -1 {
             return 0;
         }
-        let s = (-self.exp).max(1) as u32;
+        if self.top_exp() >= 63 {
+            return if self.neg { i64::MIN } else { i64::MAX };
+        }
+        if self.exp >= 0 {
+            let shifted = mul_pow2(&self.mant, self.exp as u32);
+            let v = shifted.as_small().unwrap_or(i64::MAX);
+            return if self.neg { -v } else { v };
+        }
+        let s = (-self.exp) as u32;
         let half = mul_pow2(&Int::one(), s - 1);
         let div = mul_pow2(&Int::one(), s);
         let mag = self.mant.add(&half).div_euclid(&div).unwrap_or(Int::zero());
@@ -442,4 +450,48 @@ fn parse_hex_int(hex: &str) -> Int {
         acc = acc.mul(&sixteen).add(&Int::from(d));
     }
     acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bigfloat_round_to_i64_handles_non_negative_and_overflow_exponents() {
+        let pos_zero_exp = BigFloat {
+            neg: false,
+            mant: Int::from(5),
+            exp: 0,
+        };
+        assert_eq!(pos_zero_exp.round_to_i64(), 5);
+
+        let neg_pos_exp = BigFloat {
+            neg: true,
+            mant: Int::from(3),
+            exp: 2,
+        };
+        assert_eq!(neg_pos_exp.round_to_i64(), -12);
+
+        let neg_frac = BigFloat {
+            neg: true,
+            mant: Int::from(7),
+            exp: -1,
+        };
+        assert_eq!(neg_frac.round_to_i64(), -4);
+
+        let huge_pos = BigFloat {
+            neg: false,
+            mant: Int::one(),
+            exp: 1000,
+        };
+        assert_eq!(huge_pos.round_to_i64(), i64::MAX);
+
+        let huge_neg = BigFloat {
+            neg: true,
+            mant: Int::one(),
+            exp: 63,
+        };
+        assert_eq!(huge_neg.round_to_i64(), i64::MIN);
+        assert_eq!(BigFloat::zero().round_to_i64(), 0);
+    }
 }

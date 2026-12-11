@@ -153,8 +153,8 @@ pub(crate) fn check_step_safety(
 ) -> Result<(), EGraphVerifyError> {
     let either_secret = ctx.ta.secret[lhs.0 as usize].is_secret()
         || ctx.ta.secret[rhs.0 as usize].is_secret()
-        || ctx.uf.term_or_direct_children_secret(ctx.terms, lhs)
-        || ctx.uf.term_or_direct_children_secret(ctx.terms, rhs);
+        || ctx.uf.class_secret(lhs).is_secret()
+        || ctx.uf.class_secret(rhs).is_secret();
     let either_wipe = ctx.ta.has_wipe[lhs.0 as usize] || ctx.ta.has_wipe[rhs.0 as usize];
     match safety {
         CertRewriteSafety::SecretSafe => Ok(()),
@@ -276,8 +276,12 @@ fn eval_ac_mul<'a>(
     let mut has_zero = false;
     for &a in args {
         if let Some(v) = int_of(a) {
-            has_zero |= v.is_zero();
-            acc = acc.mul(v);
+            if v.is_zero() {
+                has_zero = true;
+                acc = Int::zero();
+            } else if all_const && !has_zero {
+                acc = acc.mul(v);
+            }
         } else {
             all_const = false;
         }

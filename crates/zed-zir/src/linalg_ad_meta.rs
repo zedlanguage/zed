@@ -196,20 +196,24 @@ impl ModuleBuilder {
     /// Copies and remaps [`ZirModule::linalg_tags`] and [`ZirModule::ad_sites`] from
     /// `src` through dense function map `func_map`, deduplicating target `linalg_tags`.
     pub fn copy_linalg_ad_metadata(&mut self, src: &ZirModule, func_map: &[FuncId]) {
+        let mut seen_linalg: zed_hash::FastHashSet<FuncId> =
+            self.module().linalg_tags.iter().map(|t| t.func).collect();
         for tag in &src.linalg_tags {
             if let Some(&nf) = func_map.get(tag.func.index())
-                && !self.module().linalg_tags.iter().any(|t| t.func == nf)
+                && seen_linalg.insert(nf)
             {
                 let mut cloned = tag.clone();
                 cloned.func = nf;
                 self.record_linalg_tag(cloned);
             }
         }
+        let mut seen_ad: zed_hash::FastHashSet<FuncId> =
+            self.module().ad_sites.iter().map(|s| s.func).collect();
         for site in &src.ad_sites {
             if let (Some(&nf), Some(&np)) = (
                 func_map.get(site.func.index()),
                 func_map.get(site.primal_func.index()),
-            ) && !self.module().ad_sites.iter().any(|s| s.func == nf)
+            ) && seen_ad.insert(nf)
             {
                 let mut cloned = site.clone();
                 cloned.func = nf;
@@ -217,6 +221,17 @@ impl ModuleBuilder {
                 self.record_ad_site(cloned);
             }
         }
+    }
+
+    /// Copies module-level function/tier/FFI metadata tags verbatim from `src`.
+    pub fn copy_module_tags(&mut self, src: &ZirModule) {
+        let dst = self.module_mut();
+        dst.cryptosafe_funcs = src.cryptosafe_funcs.clone();
+        dst.memoized_funcs = src.memoized_funcs.clone();
+        dst.cpu_tiers = src.cpu_tiers.clone();
+        dst.tier_variants = src.tier_variants.clone();
+        dst.foreign_imports = src.foreign_imports.clone();
+        dst.c_exports = src.c_exports.clone();
     }
 }
 

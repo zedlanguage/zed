@@ -97,6 +97,9 @@ fn apply_capability_grant(mut caps: PortCaps, cap: &Capability, package_root: &P
         Capability::Port(kind) if kind == "Clock" => {
             caps.clock = true;
         }
+        Capability::Port(kind) if kind == "Pmu" => {
+            caps.pmu = true;
+        }
         Capability::Named(name) if name == "log" => {
             caps.log = true;
         }
@@ -176,10 +179,10 @@ pub fn derive_workspace_runtime_policy(ws: &CompiledWorkspace) -> RuntimePolicy 
         && let Some(manifest) = loaded.manifest.as_ref()
     {
         let unit_paths: Vec<Vec<String>> = loaded.units.iter().map(|u| u.path.clone()).collect();
-        let root = loaded
-            .package_root
-            .as_deref()
-            .unwrap_or_else(|| Path::new("."));
+        let root = match loaded.package_root.as_deref() {
+            Some(p) => p,
+            None => Path::new("."),
+        };
         return derive_manifest_runtime_policy(manifest, &unit_paths, root);
     }
     RuntimePolicy {

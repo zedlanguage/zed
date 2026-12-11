@@ -184,11 +184,11 @@ pub(crate) fn apply_const_folds(
 ) -> Result<usize, SaturationError> {
     let mut merges = 0usize;
     for &raw_root in index.live_roots() {
-        let root = EClassId(eg.uf_ref().find_immutable(raw_root.0));
-        if taint.is_float(root) || taint.is_wipe(root) {
-            continue;
-        }
         for node in index.nodes_of(raw_root) {
+            let root = EClassId(eg.uf_ref().find_immutable(raw_root.0));
+            if taint.is_float(root) || taint.is_wipe(root) {
+                break;
+            }
             let Some(folded) = eval_exact_const_node(eg, node) else {
                 continue;
             };
@@ -282,19 +282,19 @@ pub(crate) fn apply_nary_ac_reductions(
 ) -> Result<usize, SaturationError> {
     let mut merges = 0usize;
     for &raw_root in index.live_roots() {
-        let root = EClassId(eg.uf_ref().find_immutable(raw_root.0));
-        if taint.is_float(root) {
-            continue;
-        }
-        let is_secret = eg.is_secret_immutable(root)?;
-        let has_wipe = taint.is_wipe(root);
         for node in index.nodes_of(raw_root) {
+            let root = EClassId(eg.uf_ref().find_immutable(raw_root.0));
+            if taint.is_float(root) {
+                break;
+            }
             let ENode::AcMulti(op, args) = node else {
                 continue;
             };
             if args.len() < 3 {
                 continue;
             }
+            let is_secret = eg.is_secret_immutable(root)?;
+            let has_wipe = taint.is_wipe(root);
             let Some((reduced_node, reason)) = try_reduce_nary_ac(
                 eg,
                 *op,
@@ -440,7 +440,13 @@ fn filter_ac_identity(
     is_identity: impl Fn(EClassId) -> bool,
 ) -> Option<(AcReduceTarget, MergeReason)> {
     let kept: Vec<EClassId> = args.iter().copied().filter(|&c| !is_identity(c)).collect();
-    if kept.len() < args.len() && !kept.is_empty() {
+    if kept.is_empty() && !args.is_empty() {
+        return Some((
+            AcReduceTarget::Existing(args[0]),
+            MergeReason::AcCanonicalize,
+        ));
+    }
+    if kept.len() < args.len() {
         let target = if kept.len() == 1 {
             AcReduceTarget::Existing(kept[0])
         } else {

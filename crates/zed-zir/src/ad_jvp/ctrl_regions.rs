@@ -317,11 +317,7 @@ fn bind_forwarded_region_params(
         .zip(jvp_params.iter().skip(offset))
         .zip(jvp_params.iter().skip(offset + k).zip(tan_tys.iter()))
     {
-        let orig_ty = st
-            .src
-            .edge_fact(orig_pv)
-            .map_or(ZirType::Unknown, |f| f.ty.clone());
-        let tan = if is_differentiable_zir_type(&orig_ty) {
+        let tan = if is_differentiable_zir_type(tty) {
             TangentVal::Val(t_vid)
         } else {
             TangentVal::Unit
@@ -342,11 +338,7 @@ fn record_paired_outputs(
         .zip(jvp_outputs.iter())
         .zip(jvp_outputs.iter().skip(r).zip(tan_tys.iter()))
     {
-        let orig_ty = st
-            .src
-            .edge_fact(ov)
-            .map_or(ZirType::Unknown, |f| f.ty.clone());
-        let tval = if is_differentiable_zir_type(&orig_ty) {
+        let tval = if is_differentiable_zir_type(tty) {
             TangentVal::Val(dy)
         } else {
             TangentVal::Unit

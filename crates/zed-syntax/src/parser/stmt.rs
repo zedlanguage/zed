@@ -198,8 +198,14 @@ impl Parser<'_> {
         allow_omit_semi: bool,
     ) -> crate::ast::StmtId {
         if self.is_dot_assign() {
-            let local_span = self.bump().span;
-            self.emit_retired_local(local_span);
+            while self.at_kw(Keyword::Local) {
+                let local_span = self.bump().span;
+                self.emit_retired_local(local_span);
+            }
+            if self.at_eof() || self.at(TokenKind::RBrace) {
+                let span = start.merge(self.prev_span());
+                return self.arena.alloc_stmt(Stmt::Error, span);
+            }
             return match self.parse_block_item(allow_omit_semi) {
                 BlockItem::Stmt(s) => s,
                 BlockItem::Tail(e) => {

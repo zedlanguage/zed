@@ -14,17 +14,32 @@ fn div_ceil_pos(num: &Int, den: &Int) -> Int {
     num.neg().div_floor(den).unwrap_or_default().neg()
 }
 
+fn index_rows_by_var(rows: &[LinearIneq], num_vars: usize) -> Vec<Vec<usize>> {
+    let mut by_var = vec![Vec::new(); num_vars];
+    for (ri, row) in rows.iter().enumerate() {
+        for t in &row.terms {
+            if let Some(bucket) = by_var.get_mut(t.var as usize)
+                && bucket.last() != Some(&ri)
+            {
+                bucket.push(ri);
+            }
+        }
+    }
+    by_var
+}
+
 /// Computes exact integer interval `[lo, hi]` allowed for `var` given already
-/// assigned variables in `assigned` across all `rows` mentioning `var` (and no
-/// other unassigned variables).
+/// assigned variables in `assigned` across indexed `row_ids` mentioning `var`.
 fn bounds_for_var(
     rows: &[LinearIneq],
+    row_ids: &[usize],
     var: u32,
     assigned: &[Option<Int>],
 ) -> (Option<Int>, Option<Int>) {
     let mut lo: Option<Int> = None;
     let mut hi: Option<Int> = None;
-    for row in rows {
+    for &ri in row_ids {
+        let row = &rows[ri];
         let mut target_coeff: Option<&Int> = None;
         let mut rest = Int::zero();
         let mut skip = false;
@@ -85,10 +100,11 @@ pub(crate) fn extract_witness_or_resolve_gray(
 ) -> Result<Vec<Int>, Option<u32>> {
     let n = state.problem.domains.len();
     let all_rows: Vec<LinearIneq> = state.rows.iter().map(|r| r.ineq.clone()).collect();
+    let by_var = index_rows_by_var(&all_rows, n);
     let mut assigned: Vec<Option<Int>> = vec![None; n];
 
     for &var in state.elim_order.iter().rev() {
-        let (lo, hi) = bounds_for_var(&all_rows, var, &assigned);
+        let (lo, hi) = bounds_for_var(&all_rows, &by_var[var as usize], var, &assigned);
         match pick_int_in_bounds(lo, hi) {
             Some(val) => assigned[var as usize] = Some(val),
             None => return Err(Some(var)),
@@ -138,8 +154,14 @@ fn bounded_gray_box_search(state: &SolverState<'_>) -> Option<Vec<Int>> {
     let last_var = *state.elim_order.last()?;
     let all_rows: Vec<LinearIneq> = state.rows.iter().map(|r| r.ineq.clone()).collect();
     let n = problem.domains.len();
+    let by_var = index_rows_by_var(&all_rows, n);
     let base_assigned = vec![None; n];
-    let (lo_opt, hi_opt) = bounds_for_var(&all_rows, last_var, &base_assigned);
+    let (lo_opt, hi_opt) = bounds_for_var(
+        &all_rows,
+        &by_var[last_var as usize],
+        last_var,
+        &base_assigned,
+    );
     let center = pick_int_in_bounds(lo_opt.clone(), hi_opt.clone())?;
     let max_probes = state.budget.max_box_samples.min(128);
 
@@ -161,7 +183,7 @@ fn bounded_gray_box_search(state: &SolverState<'_>) -> Option<Vec<Int>> {
             if var == last_var {
                 continue;
             }
-            let (l, u) = bounds_for_var(&all_rows, var, &assigned);
+            let (l, u) = bounds_for_var(&all_rows, &by_var[var as usize], var, &assigned);
             match pick_int_in_bounds(l, u) {
                 Some(v) => assigned[var as usize] = Some(v),
                 None => {

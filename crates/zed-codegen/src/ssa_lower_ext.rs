@@ -480,3 +480,15 @@ pub(crate) fn extract_compiled_debug(
         line_locs,
     })
 }
+
+pub(crate) const fn is_compound_node(kind: zed_zir::NodeKind) -> bool {
+    matches!(
+        kind,
+        zed_zir::NodeKind::Gamma { .. }
+            | zed_zir::NodeKind::Theta { .. }
+            | zed_zir::NodeKind::ElseHandle { .. }
+            | zed_zir::NodeKind::ParBool { .. }
+            | zed_zir::NodeKind::ParFork { .. }
+            | zed_zir::NodeKind::DagSchedule { .. }
+    )
+}

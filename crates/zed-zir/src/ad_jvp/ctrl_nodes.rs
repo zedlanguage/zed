@@ -127,7 +127,7 @@ fn translate_const(
         .unwrap_or_else(EdgeFact::unknown);
     let pv = st.builder.emit_const(jvp_rid, cval, fact.clone(), span);
     let tan_ty = tangent_zir_type(&fact.ty);
-    let tan = if is_differentiable_zir_type(&fact.ty) {
+    let tan = if is_differentiable_zir_type(&tan_ty) {
         TangentVal::Zero
     } else {
         TangentVal::Unit
@@ -284,7 +284,13 @@ fn translate_direct_apply(
     outputs: &[ValueId],
     span: Span,
 ) {
-    let jvp_fid = st.func_map.get(orig_fid).copied().unwrap_or(FuncId(0));
+    let Some(&jvp_fid) = st.func_map.get(orig_fid) else {
+        st.builder.latch_err(JvpError::MalformedOperand {
+            node: nid,
+            reason: "unmapped direct callee in JVP",
+        });
+        return;
+    };
     let call_args = pack_dual_call_args(st, jvp_rid, nid, None, inputs, span);
     let nd_opt = st.config.not_diff_atom();
     let orig_out_tys: Vec<ZirType> = outputs

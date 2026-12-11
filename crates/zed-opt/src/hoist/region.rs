@@ -36,14 +36,20 @@ pub(super) fn build_region_tree(module: &ZirModule) -> RegionTree {
     let mut in_crypto = vec![false; r_len];
     let mut preorder = Vec::with_capacity(r_len);
 
+    let crypto_par_forks: zed_hash::FastHashSet<NodeId> = module
+        .par_fork_plans
+        .iter()
+        .filter(|p| p.cryptosafe)
+        .map(|p| p.node)
+        .collect();
     let mut stack: Vec<WalkFrame> = Vec::new();
-    for (_, func) in module.funcs.iter_enumerated() {
+    for (fid, func) in module.funcs.iter_enumerated() {
         stack.push(WalkFrame {
             rid: func.body,
             parent: None,
             owner: None,
             depth: 0,
-            crypto: false,
+            crypto: module.is_cryptosafe_func(fid),
         });
     }
     while let Some(fr) = stack.pop() {
@@ -71,8 +77,15 @@ pub(super) fn build_region_tree(module: &ZirModule) -> RegionTree {
 
         for &nid in &reg.nodes {
             if let Some(node) = module.nodes.get(nid) {
+                let child_crypto = fr.crypto || crypto_par_forks.contains(&nid);
                 push_children(
-                    module, fr.rid, nid, node.kind, my_depth, fr.crypto, &mut stack,
+                    module,
+                    fr.rid,
+                    nid,
+                    node.kind,
+                    my_depth,
+                    child_crypto,
+                    &mut stack,
                 );
             }
         }
@@ -249,6 +262,17 @@ pub(super) const fn is_fallible_kind(kind: NodeKind) -> bool {
                 | PrimOp::MapInverse
                 | PrimOp::WriteHoleSlot
                 | PrimOp::ParFold
+                | PrimOp::PrefixScan
+                | PrimOp::Reindex
+                | PrimOp::Discard
+                | PrimOp::Group
+                | PrimOp::SeqSort
+                | PrimOp::SeqSliceByKey
+                | PrimOp::Join3
+                | PrimOp::JoinDiff
+                | PrimOp::JoinNWay
+                | PrimOp::RangeMake { .. }
+                | PrimOp::RangeSlice
         ),
         _ => false,
     }

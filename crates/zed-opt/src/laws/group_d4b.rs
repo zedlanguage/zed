@@ -44,11 +44,15 @@ fn match_dual_fold(
     out_ty: &ZirType,
     sp_n: zed_span::Span,
 ) -> Option<(NodeId, Vec<zed_zir::ValueId>)> {
-    if inputs.len() < 3 || outputs.len() != 1 || is_collection_type(out_ty) || is_float_type(out_ty)
+    if inputs.len() < 3
+        || outputs.len() != 1
+        || matches!(out_ty, ZirType::Unknown)
+        || is_collection_type(out_ty)
+        || is_float_type(out_ty)
     {
         return None;
     }
-    let flags = const_i64(module, idx, inputs[1]).unwrap_or(0);
+    let flags = const_i64(module, idx, inputs[1])?;
     let (spec, _) = classify_scan_monoid(module, idx, inputs[2], flags, out_ty)?;
     let elem_safe = !type_admits_atom(out_ty)
         && module.edge_fact(inputs[0]).is_some_and(|f| match &f.ty {

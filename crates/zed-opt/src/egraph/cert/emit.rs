@@ -151,6 +151,7 @@ pub(crate) struct CertEmitter<'a> {
     edge_cert_step: Vec<Option<u32>>,
     steps: Vec<CertStep>,
     max_steps: usize,
+    max_chain_len: usize,
     active_flags: CertLawFlags,
     extra_secret_vars: Vec<u32>,
     var_sorts: Vec<(u32, CertSort)>,
@@ -174,6 +175,9 @@ impl<'a> CertEmitter<'a> {
             edge_cert_step: vec![None; eg.proof_edges().len()],
             steps: Vec::new(),
             max_steps: cfg.max_steps,
+            max_chain_len: cfg
+                .max_chain_len
+                .clamp(2, zed_verify::egraph_verify::MAX_CERT_CHAIN_LEN),
             active_flags: cfg.active_flags,
             extra_secret_vars: cfg.extra_secret_vars.clone(),
             var_sorts,
@@ -220,7 +224,17 @@ impl<'a> CertEmitter<'a> {
         rhs: CertTermId,
         step_ids: &[u32],
     ) -> Result<Option<u32>, CertEmitError> {
-        let filtered: Vec<u32> = step_ids
+        self.chain_steps_capped(lhs, rhs, step_ids, self.max_chain_len)
+    }
+
+    pub(crate) fn chain_steps_capped(
+        &mut self,
+        lhs: CertTermId,
+        rhs: CertTermId,
+        step_ids: &[u32],
+        max_len: usize,
+    ) -> Result<Option<u32>, CertEmitError> {
+        let mut cur: Vec<u32> = step_ids
             .iter()
             .copied()
             .filter(|&sid| {
@@ -228,15 +242,32 @@ impl<'a> CertEmitter<'a> {
                 s.lhs != s.rhs
             })
             .collect();
-        match filtered.as_slice() {
+        while cur.len() > max_len {
+            let mut next = Vec::with_capacity(cur.len().div_ceil(max_len));
+            for chunk in cur.chunks(max_len) {
+                if chunk.len() == 1 {
+                    next.push(chunk[0]);
+                } else {
+                    let c_lhs = self.steps[chunk[0] as usize].lhs;
+                    let c_rhs = self.steps[chunk[chunk.len() - 1] as usize].rhs;
+                    next.push(self.push_step(
+                        c_lhs,
+                        c_rhs,
+                        CertJustification::Chain {
+                            step_ids: chunk.to_vec(),
+                        },
+                    )?);
+                }
+            }
+            cur = next;
+        }
+        match cur.as_slice() {
             [] => Ok(None),
             [only] => Ok(Some(*only)),
-            many => Ok(Some(self.push_step(
+            _ => Ok(Some(self.push_step(
                 lhs,
                 rhs,
-                CertJustification::Chain {
-                    step_ids: many.to_vec(),
-                },
+                CertJustification::Chain { step_ids: cur },
             )?)),
         }
     }

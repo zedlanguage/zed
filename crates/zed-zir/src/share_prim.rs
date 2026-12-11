@@ -214,6 +214,9 @@ pub(crate) fn prim_slot_aliases(
     {
         return true;
     }
+    if matches!(op, PrimOp::CastToStr | PrimOp::CastF32ToStr) && value_may_be_str(module, inp) {
+        return true;
+    }
     if matches!(op, PrimOp::MapGet)
         && slot == 1
         && inputs

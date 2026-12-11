@@ -25,13 +25,19 @@ impl Parser<'_> {
     /// `if cond then expr1 else expr2`, recording [`IfStyle`] on each [`Expr::If`].
     #[inline(never)]
     pub(crate) fn parse_if_expr_unified(&mut self) -> ExprId {
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, self.current().span);
+        }
         let first_start = self.bump().span; // `if`
         let err_before = self.errors.len();
         let first_cond = self.parse_head_expr();
-        if self.is_ident_word("then") {
-            return self.parse_then_else_chain(first_start, first_cond);
-        }
-        self.parse_block_if_chain(first_start, first_cond, err_before)
+        let id = if self.is_ident_word("then") {
+            self.parse_then_else_chain(first_start, first_cond)
+        } else {
+            self.parse_block_if_chain(first_start, first_cond, err_before)
+        };
+        self.leave_depth();
+        id
     }
 
     fn parse_then_else_chain(&mut self, first_start: Span, first_cond: ExprId) -> ExprId {

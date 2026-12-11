@@ -43,7 +43,7 @@ fn sample_user_facet(
 fn prelude_24_facets_and_34_language_facts_match_spec() -> TestRes {
     let reg = FacetRegistry::with_prelude();
     assert_eq!(reg.facet_count(), PRELUDE_FACET_COUNT);
-    assert_eq!(PRELUDE_FACET_COUNT, 24);
+    assert_eq!(PRELUDE_FACET_COUNT, 25);
 
     let expected_names = [
         "units",
@@ -62,6 +62,7 @@ fn prelude_24_facets_and_34_language_facts_match_spec() -> TestRes {
         "associative",
         "commutative",
         "idempotent",
+        "idempotentWrite",
         "injective",
         "cost",
         "fused",
@@ -72,10 +73,15 @@ fn prelude_24_facets_and_34_language_facts_match_spec() -> TestRes {
         "stack",
     ];
     let removable_expected: BTreeSet<&str> = ["units", "names", "order"].into_iter().collect();
-    let evidence_expected: BTreeSet<&str> =
-        ["associative", "commutative", "idempotent", "injective"]
-            .into_iter()
-            .collect();
+    let evidence_expected: BTreeSet<&str> = [
+        "associative",
+        "commutative",
+        "idempotent",
+        "idempotentWrite",
+        "injective",
+    ]
+    .into_iter()
+    .collect();
 
     let mut ids = BTreeSet::new();
     for name in expected_names {
@@ -122,9 +128,9 @@ fn prelude_24_facets_and_34_language_facts_match_spec() -> TestRes {
     assert!(taint.targets.contains(FacetTarget::FUNCTION));
     assert!(cost.targets.contains(FacetTarget::FUNCTION));
 
-    // Language-defined facts table (§2.4): 34 facts across 5 categories, `@export` sole repeatable.
+    // Language-defined facts table (§2.4 + §5.9): 35 facts across 5 categories, `@export` sole repeatable.
     let lfs = language_defined_facts();
-    assert_eq!(lfs.len(), 34);
+    assert_eq!(lfs.len(), 35);
     let repeatable_lfs: Vec<&str> = lfs
         .iter()
         .filter(|f| f.repeatable)
@@ -148,6 +154,10 @@ fn prelude_24_facets_and_34_language_facts_match_spec() -> TestRes {
     assert_eq!(
         reg.lookup_lang_fact("approx").map(|f| f.category),
         Some(LangFactCategory::Numerics)
+    );
+    assert_eq!(
+        reg.lookup_lang_fact("idempotentWrite").map(|f| f.category),
+        Some(LangFactCategory::Effects)
     );
     assert!(reg.lookup_lang_fact("not_a_lang_fact").is_none());
     Ok(())

@@ -13,6 +13,8 @@
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_span::Span;
 
+use super::ExternalEffects;
+
 /// Diagnostic code for `retry(...)` on a non-idempotent external write lacking
 /// an explicit idempotency-key witness (`design/05-09 §4.1`).
 pub const E_NON_IDEMPOTENT_RETRY: &str = "E_NON_IDEMPOTENT_RETRY";
@@ -32,6 +34,11 @@ pub const E_IDEMPOTENT_ZERO_TRIP_HOIST: &str = "E_IDEMPOTENT_ZERO_TRIP_HOIST";
 /// Diagnostic code for concurrent non-commuting external writes on overlapping
 /// keys (even if both carry `idempotentWrite == true`; `design/05-09 §3.4`).
 pub const E_IDEMPOTENT_CONCURRENT_CONFLICT: &str = "E_CONCURRENT_EXTERNAL_EFFECT";
+
+/// Diagnostic code when an EOP combinator (`retry`, `hedge`, `race`, or pure
+/// parallel `&&&` / `|||`) receives a branch violating its static effect or
+/// `idempotentWrite` gate (`R9-02c/eop-workflows`, `design/05-09 §§3–4`).
+pub const E_EOP_NON_IDEMPOTENT_COMBINATOR: &str = "E_EOP_NON_IDEMPOTENT_COMBINATOR";
 
 /// Three-way algebraic effect classification for external writes (`design/05-09 §2.1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,57 +108,49 @@ impl Default for IdempotentWriteSummary {
 }
 
 impl IdempotentWriteSummary {
+    const fn mk(writes_external: bool, idempotent_write: bool, reason: IdempotencyReason) -> Self {
+        Self {
+            writes_external,
+            idempotent_write,
+            reason,
+        }
+    }
+
     /// Pure summary (`writes_external = false, idempotent_write = true`).
     #[must_use]
     pub const fn pure() -> Self {
-        Self {
-            writes_external: false,
-            idempotent_write: true,
-            reason: IdempotencyReason::PureVacuous,
-        }
+        Self::mk(false, true, IdempotencyReason::PureVacuous)
     }
 
     /// Single idempotent external write summary (`writes_external = true, idempotent_write = true`).
     #[must_use]
     pub const fn single_idempotent() -> Self {
-        Self {
-            writes_external: true,
-            idempotent_write: true,
-            reason: IdempotencyReason::SingleIdempotentCall,
-        }
+        Self::mk(true, true, IdempotencyReason::SingleIdempotentCall)
     }
 
     /// Default `ResourceSpec::close` idempotent summary.
     #[must_use]
     pub const fn resource_close() -> Self {
-        Self {
-            writes_external: true,
-            idempotent_write: true,
-            reason: IdempotencyReason::ResourceCloseDefault,
-        }
+        Self::mk(true, true, IdempotencyReason::ResourceCloseDefault)
     }
 
     /// Fail-closed non-idempotent external write summary.
     #[must_use]
     pub fn non_idempotent(op_name: impl Into<String>) -> Self {
-        Self {
-            writes_external: true,
-            idempotent_write: false,
-            reason: IdempotencyReason::NonIdempotentWriteCall {
+        Self::mk(
+            true,
+            false,
+            IdempotencyReason::NonIdempotentWriteCall {
                 op_name: op_name.into(),
             },
-        }
+        )
     }
 
     /// Fail-closed conservative default when external writes are present
     /// without an explicit idempotency proof (`design/05-09 §2.2`).
     #[must_use]
     pub const fn unknown_non_idempotent() -> Self {
-        Self {
-            writes_external: true,
-            idempotent_write: false,
-            reason: IdempotencyReason::UnknownConservativeDefault,
-        }
+        Self::mk(true, false, IdempotencyReason::UnknownConservativeDefault)
     }
 
     /// Three-way algebraic classification in `O(1)` (zero allocation).
@@ -166,10 +165,17 @@ impl IdempotentWriteSummary {
         }
     }
 
-    /// `O(1)` retry/hedge admissibility (`design/05-09 §4.1`).
+    /// `O(1)` retry/hedge/race admissibility (`!writesExternal || idempotentWrite || hasKey`).
     #[must_use]
     pub const fn allows_retry_or_hedge(&self, has_idempotency_key: bool) -> bool {
         !self.writes_external || self.idempotent_write || has_idempotency_key
+    }
+
+    /// `O(1)` pure parallel (`&&&` / `|||`) admissibility: strictly requires
+    /// structural purity (`!readsExternal && !writesExternal`).
+    #[must_use]
+    pub const fn allows_pure_par(&self, reads_external: bool) -> bool {
+        !reads_external && !self.writes_external
     }
 
     /// `O(1)` speculation admissibility: ALWAYS `false` when `writes_external == true`
@@ -262,20 +268,13 @@ impl EffectOpNode {
     #[must_use]
     pub fn resource_close(port_id: u64, key_expr_id: Option<u64>, span: Span) -> Self {
         Self {
-            op_name: "ResourceSpec::close".to_owned(),
             port_id,
             key_expr_id,
             arg_digest: Some([0u8; 32]),
-            is_read: false,
-            is_order_independent_read: false,
             is_write: true,
-            op_idempotent_write: true,
             is_resource_close: true,
-            args_depend_on_prior_read: false,
-            args_deterministic: true,
             has_distinct_keys_proof: true,
-            has_verified_idempotent_contract: false,
-            span,
+            ..Self::pure("ResourceSpec::close", span)
         }
     }
 
@@ -289,20 +288,11 @@ impl EffectOpNode {
         span: Span,
     ) -> Self {
         Self {
-            op_name: op_name.into(),
             port_id,
             key_expr_id,
-            arg_digest: None,
-            is_read: false,
-            is_order_independent_read: false,
             is_write: true,
             op_idempotent_write,
-            is_resource_close: false,
-            args_depend_on_prior_read: false,
-            args_deterministic: true,
-            has_distinct_keys_proof: false,
-            has_verified_idempotent_contract: false,
-            span,
+            ..Self::pure(op_name, span)
         }
     }
 
@@ -315,22 +305,66 @@ impl EffectOpNode {
         span: Span,
     ) -> Self {
         Self {
-            op_name: op_name.into(),
             port_id,
-            key_expr_id: None,
-            arg_digest: None,
             is_read: true,
             is_order_independent_read: order_independent,
-            is_write: false,
-            op_idempotent_write: true,
-            is_resource_close: false,
-            args_depend_on_prior_read: false,
-            args_deterministic: true,
-            has_distinct_keys_proof: false,
-            has_verified_idempotent_contract: false,
-            span,
+            ..Self::pure(op_name, span)
         }
     }
+}
+
+/// EOP combinator gated by static effect & idempotency checking (`design/05-09 §§3–4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EopCombinatorKind {
+    /// `retry(...)`: requires `!writesExternal || idempotentWrite` (or key witness).
+    Retry,
+    /// `hedge(...)`: requires `!writesExternal || idempotentWrite` (or key witness).
+    Hedge,
+    /// `race(...)`: requires `!writesExternal || idempotentWrite` (or key witness).
+    Race,
+    /// Pure parallel (`&&&` / `|||`): strictly requires `!readsExternal && !writesExternal`.
+    PurePar,
+}
+
+impl EopCombinatorKind {
+    /// Surface combinator label for diagnostics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Retry => "retry",
+            Self::Hedge => "hedge",
+            Self::Race => "race",
+            Self::PurePar => "&&& / |||",
+        }
+    }
+
+    /// Maps an EOP combinator surface identifier (`"retry"`, `"hedge"`, `"race"`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "retry" => Some(Self::Retry),
+            "hedge" => Some(Self::Hedge),
+            "race" => Some(Self::Race),
+            _ => None,
+        }
+    }
+}
+
+/// One combinator call or branch target checked by the static EOP effect gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EopCombinatorSite<'a> {
+    /// Combinator kind (`Retry`, `Hedge`, `Race`, `PurePar`).
+    pub kind: EopCombinatorKind,
+    /// Inferred `readsExternal` / `writesExternal` lattice bits.
+    pub effects: ExternalEffects,
+    /// Inferred `idempotentWrite` summary.
+    pub idempotency: &'a IdempotentWriteSummary,
+    /// Whether an explicit `idempotencyKey` witness is supplied.
+    pub has_idempotency_key: bool,
+    /// Human-readable operation or branch name.
+    pub op_name: &'a str,
+    /// Source span of the combinator site.
+    pub span: Span,
 }
 
 struct PortWriteState<'a> {
@@ -359,22 +393,22 @@ pub fn compose_effect_sequence(ops: &[EffectOpNode]) -> IdempotentWriteSummary {
             return IdempotentWriteSummary::non_idempotent(op.op_name.clone());
         }
         if !op.args_deterministic {
-            return IdempotentWriteSummary {
-                writes_external: true,
-                idempotent_write: false,
-                reason: IdempotencyReason::NonDeterministicArguments {
+            return IdempotentWriteSummary::mk(
+                true,
+                false,
+                IdempotencyReason::NonDeterministicArguments {
                     op_name: op.op_name.clone(),
                 },
-            };
+            );
         }
         if op.args_depend_on_prior_read || order_dep_read_ports.contains(&op.port_id) {
-            return IdempotentWriteSummary {
-                writes_external: true,
-                idempotent_write: false,
-                reason: IdempotencyReason::ReadModifyWriteSelfInterference {
+            return IdempotentWriteSummary::mk(
+                true,
+                false,
+                IdempotencyReason::ReadModifyWriteSelfInterference {
                     port: format!("port#{}", op.port_id),
                 },
-            };
+            );
         }
         all_verified_contract &= op.has_verified_idempotent_contract;
         write_indices.push(idx);
@@ -390,11 +424,11 @@ pub fn compose_effect_sequence(ops: &[EffectOpNode]) -> IdempotentWriteSummary {
         };
     }
     if all_verified_contract {
-        return IdempotentWriteSummary {
-            writes_external: true,
-            idempotent_write: true,
-            reason: IdempotencyReason::ExplicitIdempotentContract,
-        };
+        return IdempotentWriteSummary::mk(
+            true,
+            true,
+            IdempotencyReason::ExplicitIdempotentContract,
+        );
     }
     check_multi_write_disjointness(ops, &write_indices)
 }
@@ -454,19 +488,12 @@ fn check_multi_write_disjointness(
         }
     }
 
-    IdempotentWriteSummary {
-        writes_external: true,
-        idempotent_write: true,
-        reason: IdempotencyReason::DisjointKeyIdempotentWrites,
-    }
+    IdempotentWriteSummary::mk(true, true, IdempotencyReason::DisjointKeyIdempotentWrites)
 }
 
 fn overlapping_conflict(port_id: u64) -> IdempotentWriteSummary {
-    IdempotentWriteSummary {
-        writes_external: true,
-        idempotent_write: false,
-        reason: IdempotencyReason::OverlappingWriteOrderConflict {
-            port: format!("port#{port_id}"),
-        },
-    }
+    let reason = IdempotencyReason::OverlappingWriteOrderConflict {
+        port: format!("port#{port_id}"),
+    };
+    IdempotentWriteSummary::mk(true, false, reason)
 }

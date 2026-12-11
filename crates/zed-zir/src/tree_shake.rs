@@ -192,7 +192,7 @@ fn compute_reachability(
     let mut func_queue: Vec<FuncId> = Vec::new();
     seed_root_funcs(module, roots, &mut reach, &mut func_queue)?;
     let patch_callees = build_region_patch_callees(module)?;
-    let tier_callees = build_tier_variant_callees(module)?;
+    let extra_callees = build_extra_callees(module)?;
 
     let mut region_stack: Vec<RegionId> = Vec::new();
     while let Some(fid) = func_queue.pop() {
@@ -200,14 +200,9 @@ fn compute_reachability(
             func: fid,
             count: f_count,
         })?;
-        if let Some(variants) = tier_callees.get(fid.index()) {
-            for &vfid in variants {
-                enqueue_func(vfid, f_count, &mut reach, &mut func_queue)?;
-            }
-        }
-        for site in &module.ad_sites {
-            if !site.lowered && site.func == fid {
-                enqueue_func(site.primal_func, f_count, &mut reach, &mut func_queue)?;
+        if let Some(callees) = extra_callees.get(fid.index()) {
+            for &cfid in callees {
+                enqueue_func(cfid, f_count, &mut reach, &mut func_queue)?;
             }
         }
         region_stack.push(fdef.body);
@@ -296,8 +291,9 @@ fn enqueue_func(
     Ok(())
 }
 
-fn build_tier_variant_callees(module: &ZirModule) -> Result<Vec<Vec<FuncId>>, ZirError> {
-    if module.tier_variants.is_empty() {
+fn build_extra_callees(module: &ZirModule) -> Result<Vec<Vec<FuncId>>, ZirError> {
+    let has_pending_ad = module.ad_sites.iter().any(|s| !s.lowered);
+    if module.tier_variants.is_empty() && !has_pending_ad {
         return Ok(Vec::new());
     }
     let f_count = module.funcs.len();
@@ -316,6 +312,13 @@ fn build_tier_variant_callees(module: &ZirModule) -> Result<Vec<Vec<FuncId>>, Zi
             });
         }
         by_base[tv.base_func.index()].push(tv.variant_func);
+    }
+    for site in &module.ad_sites {
+        if !site.lowered
+            && let Some(slot) = by_base.get_mut(site.func.index())
+        {
+            slot.push(site.primal_func);
+        }
     }
     Ok(by_base)
 }

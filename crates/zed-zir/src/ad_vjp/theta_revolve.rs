@@ -170,12 +170,21 @@ fn emit_revolve_min_reps_fn(st: &mut VjpState<'_>, beta_fn: FuncId, span: Span) 
         ParamSpec::typed(None, ZirType::Int),
     ];
     let (fid, b, p) = st.builder.begin_function(name, &specs, false, span);
+    let k0 = st
+        .builder
+        .emit_const_ty(b, ConstVal::Int(Int::zero()), ZirType::Int, span);
     let k1 = st
         .builder
         .emit_const_ty(b, ConstVal::Int(Int::one()), ZirType::Int, span);
     let n_le_1 = st
         .builder
         .emit_prim_ty(b, PrimOp::Le, &[p[0], k1], ZirType::Bool, span);
+    let c_le_0 = st
+        .builder
+        .emit_prim_ty(b, PrimOp::Le, &[p[1], k0], ZirType::Bool, span);
+    let trivial = st
+        .builder
+        .emit_prim_ty(b, PrimOp::Or, &[n_le_1, c_le_0], ZirType::Bool, span);
 
     let (br_z, _) = st.builder.create_region(RegionKind::GammaBranch, &specs);
     let z0 = st
@@ -197,9 +206,27 @@ fn emit_revolve_min_reps_fn(st: &mut VjpState<'_>, beta_fn: FuncId, span: Span) 
         &[EdgeFact::typed(ZirType::Int)],
         span,
     )[0];
-    let need_more = st
+    let cap = st.builder.emit_const_ty(
+        tb,
+        ConstVal::Int(Int::from(1_000_000_000_000i64)),
+        ZirType::Int,
+        span,
+    );
+    let lt_n = st
         .builder
         .emit_prim_ty(tb, PrimOp::Lt, &[bv, tp[1]], ZirType::Bool, span);
+    let lt_cap = st
+        .builder
+        .emit_prim_ty(tb, PrimOp::Lt, &[bv, cap], ZirType::Bool, span);
+    let r_lt_n = st
+        .builder
+        .emit_prim_ty(tb, PrimOp::Lt, &[tp[0], tp[1]], ZirType::Bool, span);
+    let can_grow = st
+        .builder
+        .emit_prim_ty(tb, PrimOp::And, &[lt_cap, r_lt_n], ZirType::Bool, span);
+    let need_more =
+        st.builder
+            .emit_prim_ty(tb, PrimOp::And, &[lt_n, can_grow], ZirType::Bool, span);
     let t1 = st
         .builder
         .emit_const_ty(tb, ConstVal::Int(Int::one()), ZirType::Int, span);
@@ -227,7 +254,7 @@ fn emit_revolve_min_reps_fn(st: &mut VjpState<'_>, beta_fn: FuncId, span: Span) 
 
     let out = st.builder.emit_gamma(
         b,
-        n_le_1,
+        trivial,
         &[p[0], p[1]],
         &[br_s, br_z],
         &[EdgeFact::typed(ZirType::Int)],

@@ -206,7 +206,13 @@ fn seed_non_unique_params(
         }
     }
     for (_, reg) in module.regions.iter_enumerated() {
-        if reg.kind == RegionKind::Lambda {
+        if matches!(
+            reg.kind,
+            RegionKind::Lambda
+                | RegionKind::ParBoolBranch
+                | RegionKind::ParForkBranch
+                | RegionKind::DagChunk
+        ) {
             for &pv in &reg.params {
                 mark_not_unique(pv, not_unique, queue);
             }

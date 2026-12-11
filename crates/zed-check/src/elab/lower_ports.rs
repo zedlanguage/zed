@@ -27,6 +27,15 @@ use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::lower_cast::{PreludeCastKind, emit_zir_prelude_cast, reject_if_ambient_stdio};
 use crate::elab::lower_expr_step::ZirLowerer;
 
+/// `PortOp::Sync` sub-op codes for `R8-00/pmu-port` hardware PMU & heap telemetry builtins
+/// (matching `zed_rt_pmu_*` / `zed_rt_heap_*` slots `90..=95`).
+const OP_PMU_OPEN: u32 = 90;
+const OP_PMU_START: u32 = 91;
+const OP_PMU_STOP_READ: u32 = 92;
+const OP_PMU_CLOSE: u32 = 93;
+const OP_HEAP_ALLOC_BYTES: u32 = 94;
+const OP_HEAP_LIVE_OBJECTS: u32 = 95;
+
 /// Classification of one Phase-2 port, store, or resilience prelude builtin.
 #[derive(Clone, Copy, Debug)]
 struct PortBuiltinSpec {
@@ -100,6 +109,12 @@ fn classify_port_builtin(name: &str) -> Option<PortBuiltinSpec> {
         "policyBoundNew" => sync("policy", OP_POLICY_BOUND_NEW, 2),
         "policyBoundPush" => sync("policy", OP_POLICY_BOUND_PUSH, 2),
         "policyBoundPop" => sync("policy", OP_POLICY_BOUND_POP, 1),
+        "pmu_open" => sync("clock", OP_PMU_OPEN, 0),
+        "pmu_start" => sync("clock", OP_PMU_START, 1),
+        "pmu_stop_read" => sync("clock", OP_PMU_STOP_READ, 1),
+        "pmu_close" => sync("clock", OP_PMU_CLOSE, 1),
+        "heap_alloc_bytes" => sync("clock", OP_HEAP_ALLOC_BYTES, 0),
+        "heap_live_objects" => sync("clock", OP_HEAP_LIVE_OBJECTS, 0),
         _ => return None,
     };
     Some(spec)
@@ -388,9 +403,27 @@ mod tests {
             },
             Span::synthetic(),
         );
+        let pair = ast.alloc_expr(Expr::Tuple(vec![c1, c2]), Span::synthetic());
         assert!(is_port_prelude_name("readFile"));
         assert!(!is_port_prelude_name("unknownFn"));
         assert!(expr_contains_port_op(&ast, c1, &interner));
+        assert!(expr_contains_port_op(&ast, pair, &interner));
         assert!(!expr_contains_port_op(&ast, c2, &interner));
+
+        for (name, op, arity) in [
+            ("pmu_open", OP_PMU_OPEN, 0usize),
+            ("pmu_start", OP_PMU_START, 1),
+            ("pmu_stop_read", OP_PMU_STOP_READ, 1),
+            ("pmu_close", OP_PMU_CLOSE, 1),
+            ("heap_alloc_bytes", OP_HEAP_ALLOC_BYTES, 0),
+            ("heap_live_objects", OP_HEAP_LIVE_OBJECTS, 0),
+        ] {
+            assert_eq!(
+                classify_port_builtin(name).map(|s| (s.port_name, s.op, s.arity)),
+                Some(("clock", op, arity))
+            );
+            assert!(is_port_prelude_name(name));
+            assert_eq!(port_prelude_domain(name), Some("clock"));
+        }
     }
 }

@@ -276,7 +276,7 @@ fn exact_log_base_rat(base: LogBase, ratio_exp: &BaseExpansion) -> Option<Rat> {
     if !ratio_exp.pi_power.is_zero() {
         return None;
     }
-    if ratio_exp.fractional_factors.is_empty() && ratio_exp.rational_factor == Rat::one() {
+    if ratio_exp.rational_ratio_to(&BaseExpansion::one()) == Some(Rat::one()) {
         return Some(Rat::zero());
     }
     let base_int: u64 = match base {

@@ -121,7 +121,7 @@ fn seed_top_cotans(
             } else {
                 CotanVal::Unit
             };
-            cotans.seed(res_v, cv, cty);
+            cotans.add_contrib(st, dst_rid, res_v, cv, cty, span);
         }
     }
     cotans
@@ -287,13 +287,18 @@ fn run_forward_one(
             let [orig_out] = st
                 .builder
                 .expect_n(outputs, nid, "LoadParam expects 1 output");
-            let mut fact = st
+            let Some(&orig_param) = st
                 .src
-                .edge_fact(orig_out)
-                .cloned()
-                .unwrap_or_else(EdgeFact::unknown);
-            fact.ty = vjp_primal_zir_type(&fact.ty, st.slice_has_kinks, nd);
-            let pv = st.builder.emit_load_param(fwd.dst_rid, index, fact, span);
+                .regions
+                .get(orig_rid)
+                .and_then(|r| r.params.get(index as usize))
+            else {
+                return Err(VjpError::MalformedOperand {
+                    node: nid,
+                    reason: "out-of-bounds LoadParam index in VJP",
+                });
+            };
+            let pv = fwd.primal(orig_param);
             fwd.record_primal(st, orig_out, pv);
         }
         NodeKind::Prim(op) => fwd_prim_node(st, fwd, nid, op, inputs, outputs, nd, span)?,
@@ -322,11 +327,20 @@ fn run_forward_one(
         } => {
             fwd_else_handle(st, fwd, nid, body, arms, default_arm, inputs, outputs, span);
         }
-        NodeKind::ParBool { .. }
-        | NodeKind::ParFork { .. }
-        | NodeKind::DagSchedule { .. }
-        | NodeKind::PortCall { .. }
-        | NodeKind::Return => {}
+        NodeKind::PortCall { port, op } => {
+            return Err(VjpError::ImpurePortCall {
+                node: nid,
+                port,
+                op,
+            });
+        }
+        NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            return Err(VjpError::MalformedOperand {
+                node: nid,
+                reason: "parallel control nodes are not supported in reverse-mode VJP",
+            });
+        }
+        NodeKind::Return => {}
     }
     Ok(())
 }
@@ -382,13 +396,14 @@ fn run_reverse_node(
     let inputs = st.src.node_inputs(nid).unwrap_or(&[]).to_vec();
     let outputs = st.src.node_outputs(nid).unwrap_or(&[]).to_vec();
     match kind {
-        NodeKind::Const(_)
-        | NodeKind::Lambda { .. }
+        NodeKind::Const(_) | NodeKind::Lambda { .. } | NodeKind::Return => Ok(()),
+        NodeKind::PortCall { .. }
         | NodeKind::ParBool { .. }
         | NodeKind::ParFork { .. }
-        | NodeKind::DagSchedule { .. }
-        | NodeKind::PortCall { .. }
-        | NodeKind::Return => Ok(()),
+        | NodeKind::DagSchedule { .. } => Err(VjpError::MalformedOperand {
+            node: nid,
+            reason: "unsupported impure or parallel node in VJP reverse pass",
+        }),
         NodeKind::LoadParam { index } => {
             rev_load_param(st, rcx, nid, index, &outputs, cotans, span);
             Ok(())

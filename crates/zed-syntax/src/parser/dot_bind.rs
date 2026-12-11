@@ -69,16 +69,22 @@ impl Parser<'_> {
     /// Emits `E_LEADING_DOT_EXPR` when a leading `.` appears in expression position
     /// under `DotAssign` mode and recovers cleanly by parsing the inner expression.
     pub(crate) fn parse_leading_dot_expr_recovery(&mut self, in_head: bool) -> ExprId {
-        let dot_span = self.bump().span;
-        let next_span = self.current().span;
-        let span = if self.at_eof() {
-            dot_span
-        } else {
-            dot_span.merge(next_span)
-        };
-        self.push_error(SyntaxError::LeadingDotExpr { dot_span, span });
+        let mut last_span = self.current().span;
+        while self.at(TokenKind::Dot) {
+            let dot_span = self.bump().span;
+            let next_span = self.current().span;
+            last_span = if self.at_eof() {
+                dot_span
+            } else {
+                dot_span.merge(next_span)
+            };
+            self.push_error(SyntaxError::LeadingDotExpr {
+                dot_span,
+                span: last_span,
+            });
+        }
         if self.at_eof() || matches!(self.peek(), TokenKind::Semi | TokenKind::RBrace) {
-            return self.arena.alloc_expr(Expr::Error, span);
+            return self.arena.alloc_expr(Expr::Error, last_span);
         }
         self.parse_primary(in_head)
     }

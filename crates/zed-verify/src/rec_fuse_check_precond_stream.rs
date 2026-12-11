@@ -9,7 +9,7 @@ use zed_zir::{
 
 use super::emit::topo_nodes;
 use super::precond::{EffectKind, PrecondCtx, classify_region_effect, region_has_metadata};
-use super::precond_rec::{check_caller_pair_order, err_witness, is_strictly_forced_in_region};
+use super::precond_rec::{check_caller_pair_order_pos, err_witness, is_strictly_forced_in_region};
 use super::precond_reindex::match_fold_loop_counter;
 use super::{RecFuseCheckError, RecFuseWitness};
 
@@ -95,10 +95,11 @@ pub(crate) fn verify_theta_stream_precond(
         step_index,
     )?;
     let cons = verify_stream_consumer_branches(ctx, prod.4, empty_br, run_br, step_index)?;
-    check_caller_pair_order(
+    check_caller_pair_order_pos(
         ctx.module,
         ctx.region_orders,
         ctx.func_impure,
+        ctx.caller_order,
         caller_region,
         producer_node,
         consumer_node,

@@ -121,18 +121,55 @@ impl CloneCtx<'_> {
             NodeKind::Theta { body } => NodeKind::Theta {
                 body: self.queue_child_clone(body, RegionKind::ThetaBody, val_map),
             },
-            NodeKind::Gamma { branches } => {
+            NodeKind::Gamma { branches }
+            | NodeKind::ParBool { branches, .. }
+            | NodeKind::ParFork { branches, .. }
+            | NodeKind::DagSchedule {
+                chunks: branches, ..
+            } => {
+                let rkind = match kind {
+                    NodeKind::ParBool { .. } => RegionKind::ParBoolBranch,
+                    NodeKind::ParFork { .. } => RegionKind::ParForkBranch,
+                    NodeKind::DagSchedule { .. } => RegionKind::DagChunk,
+                    _ => RegionKind::GammaBranch,
+                };
                 let old_brs = gamma_brs(self.module, branches).to_vec();
                 let start = u32::try_from(self.module.region_pool.len()).unwrap_or(u32::MAX);
                 for br in old_brs {
-                    let nbr = self.queue_child_clone(br, RegionKind::GammaBranch, val_map);
+                    let nbr = self.queue_child_clone(br, rkind, val_map);
                     self.module.region_pool.push(nbr);
                 }
                 let len = u32::try_from(self.module.region_pool.len())
                     .unwrap_or(0)
                     .saturating_sub(start);
-                NodeKind::Gamma {
-                    branches: IdSpan::new(start, len),
+                let span = IdSpan::new(start, len);
+                match kind {
+                    NodeKind::ParBool { op, full_scan, .. } => NodeKind::ParBool {
+                        op,
+                        full_scan,
+                        branches: span,
+                    },
+                    NodeKind::ParFork {
+                        join_mode,
+                        fork_mode,
+                        spec_arm_mask,
+                        ..
+                    } => NodeKind::ParFork {
+                        join_mode,
+                        fork_mode,
+                        spec_arm_mask,
+                        branches: span,
+                    },
+                    NodeKind::DagSchedule {
+                        fork_mode,
+                        schedule_idx,
+                        ..
+                    } => NodeKind::DagSchedule {
+                        fork_mode,
+                        schedule_idx,
+                        chunks: span,
+                    },
+                    _ => NodeKind::Gamma { branches: span },
                 }
             }
             NodeKind::ElseHandle {

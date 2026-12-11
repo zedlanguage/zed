@@ -86,7 +86,12 @@ impl CompiledUserGrammar {
                     if next_idx >= items_end {
                         continue;
                     }
-                    let v = doc.items[next_idx as usize];
+                    let Some(&v) = doc.items.get(next_idx as usize) else {
+                        return Err(GrammarExecError::SerializeMismatch {
+                            rule: "list".to_owned(),
+                            detail: "list item index out of bounds".to_owned(),
+                        });
+                    };
                     if next_idx + 1 < items_end {
                         tasks.push(EncTask::ListNext {
                             elem,
@@ -124,7 +129,7 @@ impl CompiledUserGrammar {
                 if writer.bit_pos() != byte_offset.saturating_mul(8) {
                     return Err(GrammarExecError::SerializeMismatch {
                         rule: "at".to_owned(),
-                        detail: format!("expected bit offset {}", byte_offset * 8),
+                        detail: format!("expected bit offset {}", byte_offset.saturating_mul(8)),
                     });
                 }
                 tasks.push(EncTask::Item {
@@ -257,9 +262,15 @@ impl CompiledUserGrammar {
             });
         }
         if items_len > 0 {
+            let Some(items_end) = items_start.checked_add(items_len) else {
+                return Err(GrammarExecError::SerializeMismatch {
+                    rule: self.sym_str(field).to_owned(),
+                    detail: "list item range overflow".to_owned(),
+                });
+            };
             tasks.push(EncTask::ListNext {
                 elem,
-                items_end: items_start + items_len,
+                items_end,
                 next_idx: items_start,
             });
         }
@@ -300,12 +311,13 @@ impl CompiledUserGrammar {
         if let Some(sid) = struct_ctx
             && let Some(tf_val) = doc.field_by_name(sid, self.sym_str(tag_field))
             && let Some(ParsedNode::Scalar(sv)) = doc.node(tf_val)
-            && let Some(tag_num) = sv.as_i64()
         {
-            let matched_alt = sorted_tags
-                .binary_search_by_key(&tag_num, |&(t, _)| t)
-                .ok()
-                .map(|i| sorted_tags[i].1);
+            let matched_alt = sv.as_i64().and_then(|tag_num| {
+                sorted_tags
+                    .binary_search_by_key(&tag_num, |&(t, _)| t)
+                    .ok()
+                    .map(|i| sorted_tags[i].1)
+            });
             if matched_alt != Some(alt_index) {
                 return Err(GrammarExecError::SerializeMismatch {
                     rule: self.sym_str(field).to_owned(),

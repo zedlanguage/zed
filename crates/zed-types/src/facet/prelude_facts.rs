@@ -1,5 +1,5 @@
-//! Complete table of the 34 normative language-defined facts
-//! (`design/04-04 §2.4`).
+//! Complete table of the 35 normative language-defined facts
+//! (`design/04-04 §2.4`, `design/05-09 §2`).
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +16,7 @@ pub enum LangFactCategory {
     Proof,
     /// `@approx`, `@checked`, `@exactEmulate`.
     Numerics,
-    /// `@log`, `@nonblocking`, `@timeout`, `@durable`, `@target`, `@require`, `@thread`, `@after`, `@retry`, `@recovery`, `@concurrency`.
+    /// `@log`, `@nonblocking`, `@timeout`, `@durable`, `@target`, `@require`, `@thread`, `@after`, `@retry`, `@recovery`, `@concurrency`, `@idempotentWrite`.
     Effects,
 }
 
@@ -213,7 +213,17 @@ const LANG_FACTS: &[LangFactDef] = &[
         false,
         None,
     ),
-    // Effects & Runtime (11)
+    // Effects & Runtime (12)
+    lf!(
+        "idempotentWrite",
+        LangFactCategory::Effects,
+        FacetTarget::FUNCTION
+            .union(FacetTarget::EVAL)
+            .union(FacetTarget::PORT)
+            .union(FacetTarget::DECL),
+        false,
+        None,
+    ),
     lf!(
         "log",
         LangFactCategory::Effects,
@@ -299,7 +309,7 @@ const LANG_FACTS: &[LangFactDef] = &[
     ),
 ];
 
-/// Returns the static table of all 34 language-defined facts (`design/04-04 §2.4`).
+/// Returns the static table of all 35 language-defined facts (`design/04-04 §2.4`, `design/05-09 §2`).
 #[must_use]
 pub const fn language_defined_facts() -> &'static [LangFactDef] {
     LANG_FACTS

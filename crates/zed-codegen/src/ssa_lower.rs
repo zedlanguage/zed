@@ -17,17 +17,20 @@ use crate::abi_map::{AtomTable, ConstBlobPool, RtSymbols, SsaVal, ValRepr, conve
 use crate::closure_gen::{
     LambdaMeta, declare_lambdas, define_lambda_function, emit_indirect_apply,
 };
+use crate::pmu_ops::emit_port_call_with_pmu;
 use crate::proof_opts::{ModuleOptPlan, NodeOptInfo};
 use crate::ssa_ctrl::ssa_lower_par_bool::{
     ParBoolLowerState, declare_par_bool_thunks, define_par_bool_thunks, emit_par_bool,
 };
 use crate::ssa_ctrl::{
-    emit_direct_apply, emit_else_handle, emit_gamma, emit_gamma_outcome, emit_port_call, emit_theta,
+    emit_direct_apply, emit_else_handle, emit_gamma, emit_gamma_outcome, emit_theta,
 };
 pub use crate::ssa_ctrl_branch::FuncValMap;
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
 use crate::ssa_entry::{declare_top_funcs, define_entry_wrapper, emit_rc_ops, intern_blob_in_func};
-use crate::ssa_lower_ext::{LowerExtState, enter_lambda_frame_scope, lower_lambda_node};
+use crate::ssa_lower_ext::{
+    LowerExtState, enter_lambda_frame_scope, is_compound_node, lower_lambda_node,
+};
 use crate::ssa_lower_frame::drop_frame_scope_slots;
 pub(crate) use crate::ssa_lower_frame::{LowerInnerOut, LowerOpts};
 use crate::ssa_lower_fuel::ledger::FuelRcLedger;
@@ -411,15 +414,7 @@ fn lower_node<M: Module>(
     let inputs = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]).to_vec();
     let outputs = fl.mctx.zir.node_outputs(nid).unwrap_or(&[]).to_vec();
     let nops = fl.mctx.rc.node(nid).cloned().unwrap_or_default();
-    let is_compound = matches!(
-        kind,
-        NodeKind::Gamma { .. }
-            | NodeKind::Theta { .. }
-            | NodeKind::ElseHandle { .. }
-            | NodeKind::ParBool { .. }
-            | NodeKind::ParFork { .. }
-            | NodeKind::DagSchedule { .. }
-    );
+    let is_compound = is_compound_node(kind);
     fl.rc_ledger
         .before_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);
     emit_node_promotions(fl, nid);
@@ -489,12 +484,15 @@ fn lower_node_kind<M: Module>(
         NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
             crate::ssa_par_fork::emit_guarded_par_fork_or_dag(fl, nid, kind, inputs, outputs)
         }
-        NodeKind::PortCall { port, op } => emit_port_call(fl, port, op, inputs, outputs),
-        NodeKind::LoadParam { index } => {
-            let r = fl.mctx.zir.regions.get(rid);
-            let pvid = r.and_then(|r| r.params.get(index as usize)).copied();
-            Ok(vec![pvid.map_or(SsaVal::Unit, |v| fl.val(v))])
-        }
+        NodeKind::PortCall { port, op } => emit_port_call_with_pmu(fl, port, op, inputs, outputs),
+        NodeKind::LoadParam { index } => Ok(vec![
+            fl.mctx
+                .zir
+                .regions
+                .get(rid)
+                .and_then(|r| r.params.get(index as usize))
+                .map_or(SsaVal::Unit, |&v| fl.val(v)),
+        ]),
         NodeKind::Return => Ok(Vec::new()),
     }
 }

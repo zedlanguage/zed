@@ -2,8 +2,10 @@
 //! `design/05-05 §4.1`), guaranteeing 4-way differential parity with native
 //! Cranelift JIT and stripped AOT ELF binaries.
 
+use std::collections::BTreeMap;
+
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 
 use crate::eval::EvalSession;
 use crate::family::FamilyArena;
@@ -66,27 +68,153 @@ pub(crate) enum MemoLookup {
     Skip,
 }
 
-fn resolve_for_memo_hash(val: &Value, families: &FamilyArena) -> Option<Value> {
-    if value_contains_closure(val) {
+enum MemoResolveStep {
+    Enter(Value),
+    FinishTuple(usize),
+    FinishKeyPath(usize),
+    FinishAtom(SymId, usize),
+    FinishRecord(Vec<SymId>),
+    FinishFamily(usize),
+}
+
+fn resolve_for_memo_hash(root: &Value, families: &FamilyArena) -> Option<Value> {
+    if is_memo_scalar(root) {
+        return Some(root.clone());
+    }
+    if value_contains_closure(root) {
         return None;
     }
-    match val {
-        Value::Lazy(fid) => {
-            if let Some(root) = families.pvec_root(*fid) {
-                let elems = families.pvecs.to_vec(root);
-                let mut resolved = Vec::with_capacity(elems.len());
-                for elem in &elems {
-                    resolved.push(resolve_for_memo_hash(elem, families)?);
+    let mut work = vec![MemoResolveStep::Enter(root.clone())];
+    let mut out: Vec<Value> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            MemoResolveStep::Enter(v) => push_memo_value(v, families, &mut work, &mut out)?,
+            MemoResolveStep::FinishTuple(n) => {
+                let start = out.len().checked_sub(n)?;
+                let elems = out.split_off(start);
+                out.push(Value::Tuple(elems));
+            }
+            MemoResolveStep::FinishKeyPath(n) => {
+                let start = out.len().checked_sub(n)?;
+                let elems = out.split_off(start);
+                out.push(Value::KeyPath(elems));
+            }
+            MemoResolveStep::FinishAtom(name, n) => {
+                let start = out.len().checked_sub(n)?;
+                let payload = out.split_off(start);
+                out.push(Value::Atom { name, payload });
+            }
+            MemoResolveStep::FinishRecord(keys) => {
+                let start = out.len().checked_sub(keys.len())?;
+                let vals = out.split_off(start);
+                let mut map = BTreeMap::new();
+                for (k, v) in keys.into_iter().zip(vals) {
+                    map.insert(k, v);
                 }
-                return Some(Value::Tuple(resolved));
+                out.push(Value::Record(map));
             }
-            if let Some(root) = families.pbytes_root(*fid) {
-                return Some(Value::Bytes(families.pbytes.to_vec(root)));
+            MemoResolveStep::FinishFamily(n) => {
+                let start = out.len().checked_sub(n.checked_mul(2)?)?;
+                let mut pairs = out.split_off(start).into_iter();
+                let mut map = BTreeMap::new();
+                while let (Some(k), Some(v)) = (pairs.next(), pairs.next()) {
+                    map.insert(k, v);
+                }
+                out.push(Value::Family(map));
             }
-            None
         }
-        other => Some(other.clone()),
     }
+    out.pop()
+}
+
+fn is_memo_scalar(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Unit
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Rat(_)
+            | Value::F64(_)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::Range(_)
+            | Value::IntervalSet(_)
+            | Value::UnboundKey
+    )
+}
+
+fn push_memo_value(
+    mut val: Value,
+    families: &FamilyArena,
+    work: &mut Vec<MemoResolveStep>,
+    out: &mut Vec<Value>,
+) -> Option<()> {
+    match val {
+        Value::Closure(_) => return None,
+        Value::Lazy(fid) => {
+            if let Some(root) = families.pvec_root(fid) {
+                let elems = families.pvecs.to_vec(root);
+                work.push(MemoResolveStep::FinishTuple(elems.len()));
+                for elem in elems.into_iter().rev() {
+                    work.push(MemoResolveStep::Enter(elem));
+                }
+                return Some(());
+            }
+            if let Some(root) = families.pbytes_root(fid) {
+                out.push(Value::Bytes(families.pbytes.to_vec(root)));
+                return Some(());
+            }
+            return None;
+        }
+        Value::Tuple(ref mut xs) => {
+            let elems = std::mem::take(xs);
+            work.push(MemoResolveStep::FinishTuple(elems.len()));
+            for elem in elems.into_iter().rev() {
+                work.push(MemoResolveStep::Enter(elem));
+            }
+        }
+        Value::KeyPath(ref mut xs) => {
+            let elems = std::mem::take(xs);
+            work.push(MemoResolveStep::FinishKeyPath(elems.len()));
+            for elem in elems.into_iter().rev() {
+                work.push(MemoResolveStep::Enter(elem));
+            }
+        }
+        Value::Atom {
+            name,
+            ref mut payload,
+        } => {
+            let elems = std::mem::take(payload);
+            work.push(MemoResolveStep::FinishAtom(name, elems.len()));
+            for elem in elems.into_iter().rev() {
+                work.push(MemoResolveStep::Enter(elem));
+            }
+        }
+        Value::Record(ref mut fs) => {
+            let map = std::mem::take(fs);
+            let mut keys = Vec::with_capacity(map.len());
+            let mut vals = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                keys.push(k);
+                vals.push(v);
+            }
+            work.push(MemoResolveStep::FinishRecord(keys));
+            for v in vals.into_iter().rev() {
+                work.push(MemoResolveStep::Enter(v));
+            }
+        }
+        Value::Family(ref mut m) => {
+            let map = std::mem::take(m);
+            work.push(MemoResolveStep::FinishFamily(map.len()));
+            let entries: Vec<(Value, Value)> = map.into_iter().collect();
+            for (k, v) in entries.into_iter().rev() {
+                work.push(MemoResolveStep::Enter(v));
+                work.push(MemoResolveStep::Enter(k));
+            }
+        }
+        other => out.push(other),
+    }
+    Some(())
 }
 
 fn value_contains_closure(root: &Value) -> bool {

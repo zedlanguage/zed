@@ -142,6 +142,7 @@ fn parse_options_str(input: &str) -> Result<Vec<String>, String> {
 
 fn parse_libraries_str(input: &str, span: Span) -> Result<Vec<LibraryEntry>, String> {
     let mut entries = Vec::new();
+    let mut seen_libs = BTreeSet::new();
     for raw_entry in input.split(';') {
         let entry = raw_entry.trim();
         if entry.is_empty() {
@@ -156,6 +157,9 @@ fn parse_libraries_str(input: &str, span: Span) -> Result<Vec<LibraryEntry>, Str
         }
         if lib_name == "c" {
             return Err("library name `c` is reserved for the target C runtime".to_owned());
+        }
+        if !seen_libs.insert(lib_name) {
+            return Err(format!("duplicate library `{lib_name}`"));
         }
         let mut targets = BTreeMap::new();
         for pair in rhs.split(',') {

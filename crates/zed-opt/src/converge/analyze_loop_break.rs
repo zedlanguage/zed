@@ -162,7 +162,8 @@ fn extract_updated_slot_in_branch(
                 Some(NodeKind::Prim(PrimOp::ArraySet))
                     if sins.len() == 3
                         && resolve_in_region(module, def_node, rid, sins[0], fwd) == p_gs
-                        && match_int_const(module, def_node, sins[1]) == Some(slot_idx as i64) =>
+                        && match_int_const(module, def_node, sins[1])
+                            == i64::try_from(slot_idx).ok() =>
                 {
                     Some(resolve_in_region(module, def_node, rid, sins[2], fwd))
                 }

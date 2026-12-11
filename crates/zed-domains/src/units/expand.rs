@@ -199,9 +199,7 @@ impl UnitRegistry {
             UnitDeclKind::Scaled | UnitDeclKind::Point => {
                 let ax = self.axis_of_decl[id.0 as usize].unwrap_or(UnitAxisId(0));
                 if !target.unit.is_linear() {
-                    return Err(UnitError::PointUnitInCompound {
-                        name: def.name.clone(),
-                    });
+                    return Err(non_linear_unit_err(&target.unit, &def.name));
                 }
                 let unit = if decl_kind == UnitDeclKind::Point {
                     Unit::point(ax, def.offset.clone(), target.unit.kind)
@@ -268,7 +266,7 @@ impl UnitRegistry {
     fn eval_linear(
         &self,
         linear: &ParsedUnitLinear,
-        forbid_point: bool,
+        forbid_non_linear: bool,
     ) -> Result<UnitResolveResult, UnitError> {
         let total = linear.numerator.len() + linear.denominator.len();
         if total == 0 {
@@ -280,10 +278,8 @@ impl UnitRegistry {
         if total == 1 && linear.denominator.is_empty() && linear.numerator[0].power == Rat::one() {
             let f = &linear.numerator[0];
             let res = self.lookup_resolved_factor(&f.name)?;
-            if forbid_point && res.unit.is_point() {
-                return Err(UnitError::PointUnitInCompound {
-                    name: f.name.clone(),
-                });
+            if forbid_non_linear && !res.unit.is_linear() {
+                return Err(non_linear_unit_err(&res.unit, &f.name));
             }
             return Ok(res);
         }
@@ -307,9 +303,7 @@ impl UnitRegistry {
         for f in factors {
             let resolved = self.lookup_resolved_factor(&f.name)?;
             if !resolved.unit.is_linear() {
-                return Err(UnitError::PointUnitInCompound {
-                    name: f.name.clone(),
-                });
+                return Err(non_linear_unit_err(&resolved.unit, &f.name));
             }
             let power = if negate {
                 f.power.neg()
@@ -404,6 +398,18 @@ impl UnitRegistry {
         UnitError::UndeclaredUnit {
             name: name.to_owned(),
             repairs: suggest_undeclared_repairs(self, name),
+        }
+    }
+}
+
+fn non_linear_unit_err(unit: &Unit, name: &str) -> UnitError {
+    if unit.is_log() {
+        UnitError::LogUnitInCompound {
+            name: name.to_owned(),
+        }
+    } else {
+        UnitError::PointUnitInCompound {
+            name: name.to_owned(),
         }
     }
 }

@@ -268,19 +268,19 @@ fn align_ac_extracted_pairs(
 ) -> Result<Vec<(ENodeId, usize)>, CertEmitError> {
     let uf = eg.uf_ref();
     let classes = eg.classes_ref();
-    let mut used = vec![false; ext_children.len()];
+    let mut by_leader: zed_hash::FastHashMap<u32, Vec<usize>> = zed_hash::FastHashMap::default();
+    by_leader.reserve(ext_children.len());
+    for &ec in ext_children.iter().rev() {
+        let leader = uf.find_immutable(eg.node_class[rep_nodes[ec].0 as usize].0);
+        by_leader.entry(leader).or_default().push(ec);
+    }
     let mut pairs = Vec::with_capacity(raw_args.len());
     for &rc in raw_args {
         let r_leader = uf.find_immutable(rc.0);
-        let (pos, &ec) = ext_children
-            .iter()
-            .enumerate()
-            .find(|&(idx, &ec)| {
-                !used[idx]
-                    && uf.find_immutable(eg.node_class[rep_nodes[ec].0 as usize].0) == r_leader
-            })
+        let ec = by_leader
+            .get_mut(&r_leader)
+            .and_then(Vec::pop)
             .ok_or(CertEmitError::NotEquivalent)?;
-        used[pos] = true;
         pairs.push((classes[rc.0 as usize].rep_node, ec));
     }
     Ok(pairs)

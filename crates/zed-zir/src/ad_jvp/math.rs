@@ -124,6 +124,7 @@ fn emit_unary_math_jvp(
         .builder
         .expect_n(primals, orig_nid, "unary math op expects 1 operand");
     let tx = tangents.first().copied().unwrap_or(TangentVal::Zero);
+    super::arith::require_diff_tan(tx, orig_nid)?;
     let tx_ty = tan_tys.first().cloned().unwrap_or(ZirType::Unit);
     let base_ty = carrier.to_zir_type();
     let py = call_primal_math(st, jvp_rid, orig_nid, op, &[px], &base_ty, span)?;
@@ -250,6 +251,9 @@ fn emit_fma_jvp(
     let ta = tangents.first().copied().unwrap_or(TangentVal::Zero);
     let tb = tangents.get(1).copied().unwrap_or(TangentVal::Zero);
     let tc = tangents.get(2).copied().unwrap_or(TangentVal::Zero);
+    super::arith::require_diff_tan(ta, orig_nid)?;
+    super::arith::require_diff_tan(tb, orig_nid)?;
+    super::arith::require_diff_tan(tc, orig_nid)?;
     let ta_ty = tan_tys.first().cloned().unwrap_or(ZirType::Unit);
     let tb_ty = tan_tys.get(1).cloned().unwrap_or(ZirType::Unit);
     let tc_ty = tan_tys.get(2).cloned().unwrap_or(ZirType::Unit);

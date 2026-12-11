@@ -1,4 +1,4 @@
-//! Fixed spec-versioned 9-entry algebraic injectivity witness catalog,
+//! Fixed spec-versioned 10-entry algebraic injectivity witness catalog,
 //! deterministic structural collision counterexamples, and tractable refusal
 //! rules for `reindex` / collection remapping (`R3-02a`).
 
@@ -51,7 +51,7 @@ impl CheckMode {
 }
 
 /// Checks whether `expr` is injective over coordinate domains `domains` using
-/// Zed's fixed spec-versioned 9-entry catalog.
+/// Zed's fixed spec-versioned 10-entry catalog.
 #[must_use]
 pub fn check_injective(expr: &KeyExpr, domains: &[KeyDomain]) -> InjectivityOutcome {
     if domains.iter().any(KeyDomain::is_empty) {
@@ -151,20 +151,37 @@ fn check_tagged(
     active: &[u32],
     mode: CheckMode,
 ) -> InjectivityOutcome {
-    match check_expr_for_active(inner, domains, active, mode) {
-        InjectivityOutcome::Proven(sub) => InjectivityOutcome::Proven(InjectivityWitness {
-            catalog_version: INJECTIVITY_CATALOG_VERSION,
-            entry: CatalogEntry::Identity,
-            invertibility: sub.invertibility.meet(EdgeInvertibility::Injective),
-            requires_collision_atom: sub.requires_collision_atom,
-            sub_witnesses: vec![sub],
-            detail: WitnessDetail::Tagged { tag_id },
-        }),
+    let mut tags = vec![tag_id];
+    let mut cur = inner;
+    while let KeyExpr::Tag {
+        tag_id: next_tag,
+        inner: next_inner,
+    } = cur
+    {
+        tags.push(*next_tag);
+        cur = next_inner;
+    }
+    match check_expr_for_active(cur, domains, active, mode) {
+        InjectivityOutcome::Proven(mut w) => {
+            for t in tags.into_iter().rev() {
+                w = InjectivityWitness {
+                    catalog_version: INJECTIVITY_CATALOG_VERSION,
+                    entry: CatalogEntry::Identity,
+                    invertibility: w.invertibility.meet(EdgeInvertibility::Injective),
+                    requires_collision_atom: w.requires_collision_atom,
+                    sub_witnesses: vec![w],
+                    detail: WitnessDetail::Tagged { tag_id: t },
+                };
+            }
+            InjectivityOutcome::Proven(w)
+        }
         InjectivityOutcome::Collision(mut col) => {
-            col.shared_output = WitnessVal::Tag {
-                tag_id,
-                payload: Box::new(col.shared_output),
-            };
+            for t in tags.into_iter().rev() {
+                col.shared_output = WitnessVal::Tag {
+                    tag_id: t,
+                    payload: Box::new(col.shared_output),
+                };
+            }
             InjectivityOutcome::Collision(col)
         }
         InjectivityOutcome::Refused(r) => InjectivityOutcome::Refused(r),
@@ -299,7 +316,7 @@ pub(crate) fn dropped_or_refuse(
     InjectivityOutcome::Refused(InjectivityRefusal {
         nearest_entry,
         domain_refusal: None,
-        reason: "key map does not match any entry of the fixed 9-entry injectivity catalog"
+        reason: "key map does not match any entry of the fixed 10-entry injectivity catalog"
             .to_string(),
         repair_hint: "widen with `.group(...)`, aggregate with `><`, or attach a verified `@injective` witness",
     })
@@ -393,5 +410,41 @@ fn trivial_identity_witness(invertibility: EdgeInvertibility) -> InjectivityWitn
         requires_collision_atom: false,
         sub_witnesses: Vec::new(),
         detail: WitnessDetail::Identity,
+    }
+}
+
+/// Adjusts `shared_output` on a collision returned by delegating a nested
+/// 1-element `KeyExpr::Tuple([..[inner]..])` to `check_expr_for_active(inner)`.
+pub(crate) fn wrap_singleton_tuple_outcome(
+    outer: &KeyExpr,
+    mut outcome: InjectivityOutcome,
+) -> InjectivityOutcome {
+    if let InjectivityOutcome::Collision(ref mut col) = outcome {
+        let mut depth = 0usize;
+        let mut cur = outer;
+        while let KeyExpr::Tuple(elems) = cur
+            && elems.len() == 1
+        {
+            depth += 1;
+            cur = &elems[0];
+        }
+        let mut wrapped = std::mem::replace(&mut col.shared_output, WitnessVal::OpaqueVal);
+        for _ in 0..depth {
+            wrapped = WitnessVal::Tuple(vec![wrapped]);
+        }
+        col.shared_output = wrapped;
+    }
+    outcome
+}
+
+impl Drop for InjectivityWitness {
+    fn drop(&mut self) {
+        if self.sub_witnesses.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.sub_witnesses);
+        while let Some(mut w) = stack.pop() {
+            stack.append(&mut w.sub_witnesses);
+        }
     }
 }

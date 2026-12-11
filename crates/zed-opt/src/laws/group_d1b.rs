@@ -51,11 +51,11 @@ fn apply_join3_equiv(
         let empty_drop = (l_empty
             && f.rp == POLICY_DROP
             && f.lp != POLICY_ASSERT_EMPTY
-            && value_non_atom_pure(module, idx, inputs[1]))
+            && is_non_atom_collection(module, idx, inputs[1]))
             || (r_empty
                 && f.lp == POLICY_DROP
                 && f.rp != POLICY_ASSERT_EMPTY
-                && value_non_atom_pure(module, idx, inputs[0]));
+                && is_non_atom_collection(module, idx, inputs[0]));
         let repl = if empty_drop {
             Some(
                 batch
@@ -144,7 +144,7 @@ fn apply_join_nway_equiv(
             && is_canonical_range_seq(module, idx, inputs[1])
         {
             Some(batch.resolve(inputs[1]))
-        } else if same_operands && mode == 6 && value_non_atom_pure(module, idx, inputs[1]) {
+        } else if same_operands && mode == 6 && is_non_atom_collection(module, idx, inputs[1]) {
             Some(
                 batch
                     .emit_prim(module, rid, Some(nid), PrimOp::SeqMake, &[], out_fact, sp)
@@ -157,6 +157,16 @@ fn apply_join_nway_equiv(
             finish_join_subst(batch, nid, outputs[0], new_v);
         }
     }
+}
+
+fn is_non_atom_collection(module: &ZirModule, idx: &ModuleIndex, v: ValueId) -> bool {
+    value_non_atom_pure(module, idx, v)
+        && module.edge_fact(v).is_some_and(|f| {
+            matches!(
+                f.ty,
+                ZirType::Map(_, _) | ZirType::Set(_) | ZirType::Array(_) | ZirType::Range(_)
+            )
+        })
 }
 
 fn is_non_atom_map(module: &ZirModule, idx: &ModuleIndex, v: ValueId) -> bool {

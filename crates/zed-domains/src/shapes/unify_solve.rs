@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::UnionFind;
 use zed_hash::FastHashMap;
 use zed_num::{Int, Rat};
 
@@ -131,6 +132,53 @@ fn run_utvpi_phase(
     }
 }
 
+fn mark_mixed_linear_components(
+    var_count: usize,
+    local_of: &FastHashMap<SizeVarId, VarId>,
+    eqs: &[AffineSize],
+    ineqs: &[(AffineSize, CmpOp)],
+) -> (UnionFind, Vec<bool>) {
+    let mut uf = UnionFind::with_len(var_count);
+    let mut connect = |expr: &AffineSize| {
+        if let Some((first, _)) = expr.terms.first()
+            && let Some(&r0) = local_of.get(first)
+        {
+            for (v, _) in &expr.terms[1..] {
+                if let Some(&rv) = local_of.get(v) {
+                    let _ = uf.union(r0.0, rv.0);
+                }
+            }
+        }
+    };
+    for eq in eqs {
+        connect(eq);
+    }
+    for (ex, op) in ineqs {
+        if *op != CmpOp::Ne {
+            connect(ex);
+        }
+    }
+    let mut mixed = vec![false; var_count];
+    let mut mark_if_non_utvpi = |expr: &AffineSize, op: CmpOp| {
+        if op != CmpOp::Ne
+            && expr.terms.len() >= 2
+            && !is_utvpi_constraint(expr, op)
+            && let Some((first, _)) = expr.terms.first()
+            && let Some(&lv) = local_of.get(first)
+        {
+            let root = uf.find(lv.0) as usize;
+            mixed[root] = true;
+        }
+    };
+    for eq in eqs {
+        mark_if_non_utvpi(eq, CmpOp::Eq);
+    }
+    for (ex, op) in ineqs {
+        mark_if_non_utvpi(ex, *op);
+    }
+    (uf, mixed)
+}
+
 fn run_acyclic_linear_phase(
     bounds: &mut [Interval],
     local_of: &FastHashMap<SizeVarId, VarId>,
@@ -138,28 +186,32 @@ fn run_acyclic_linear_phase(
     eqs: &[AffineSize],
     ineqs: &[(AffineSize, CmpOp)],
 ) -> Result<bool, ShapeError> {
+    let (mut uf, mixed) = mark_mixed_linear_components(global_of.len(), local_of, eqs, ineqs);
+    if !mixed.iter().any(|&m| m) {
+        return Ok(false);
+    }
     let active_bounds: Vec<Interval> = global_of
         .iter()
         .map(|gv| bounds[gv.0 as usize].clone())
         .collect();
     let mut lin = AcyclicLinearSolver::with_bounds(active_bounds);
-    let mut has_linear = false;
+    let mut in_mixed = |expr: &AffineSize| {
+        expr.terms
+            .first()
+            .and_then(|(v, _)| local_of.get(v))
+            .is_some_and(|lv| mixed[uf.find(lv.0) as usize])
+    };
     for eq in eqs {
-        if is_utvpi_constraint(eq, CmpOp::Eq) {
+        if !in_mixed(eq) {
             continue;
         }
-        has_linear = true;
         let _ = lin.add(to_linear_constraint(local_of, eq, CmpOp::Eq));
     }
     for (ex, op) in ineqs {
-        if is_utvpi_constraint(ex, *op) {
+        if !in_mixed(ex) {
             continue;
         }
-        has_linear = true;
         let _ = lin.add(to_linear_constraint(local_of, ex, *op));
-    }
-    if !has_linear {
-        return Ok(false);
     }
     match lin.solve() {
         Ok(LinearSolution::Unsat) => Err(unsat_err(

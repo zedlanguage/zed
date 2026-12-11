@@ -1,28 +1,24 @@
-//! Enforcement of `idempotentWrite` rejections (`0 != 1`, `design/05-09 §3`)
-//! and sound exploitations (`1 == 2`, `design/05-09 §4`):
-//! - Speculation (`SpeculativeSelect` / `ParFork` / `&&&` / `|||`) rejects even
-//!   `idempotentWrite == true` writes.
-//! - DCE / Form-0 `E_DEAD_EFFECTLESS_BLOCK` preserves `idempotentWrite == true`.
-//! - `Theta` (`t_min == 0`) rejects unguarded hoisting; `t_min >= 1` coalesces
-//!   loop-invariant idempotent writes (`N >= 1 -> 1`).
-//! - Concurrent writes reject overlapping keys even when `idempotentWrite == true`.
-//! - `retry` / `hedge` admits `idempotentWrite == true` or explicit key witness;
-//!   rejects non-idempotent writes (`E_NON_IDEMPOTENT_RETRY` / `E_NON_IDEMPOTENT_HEDGE`).
-//! - Recovery & cleanup certification (`op(x) else #timeout -> op(x)`, `onError + close`).
-//! - Tier-2 live-patch rewind eligibility (`can_promote_idempotent_rewind`).
-//! - Adjacent duplicate write coalescing (`w(x); w(x) -> w(x)`).
+//! Enforcement of `idempotentWrite` rejections (`0 != 1`, `design/05-09 §3`),
+//! sound exploitations (`1 == 2`, `design/05-09 §4`), and EOP combinator gating.
 
 #![forbid(unsafe_code)]
 
 use zed_diag::{DiagDoc, RepairOption, RepairSafety};
+use zed_intern::Interner;
 use zed_kernel::port::Commutes;
+use zed_resolve::{Resolution, ResolvedUnit};
 use zed_span::Span;
+use zed_syntax::ast::{AstArena, Expr, ExprId};
 
+pub use super::idempotent::{
+    E_EOP_NON_IDEMPOTENT_COMBINATOR, EopCombinatorKind, EopCombinatorSite,
+};
 use super::idempotent::{
     E_IDEMPOTENT_CONCURRENT_CONFLICT, E_IDEMPOTENT_SPECULATION, E_IDEMPOTENT_ZERO_TRIP_HOIST,
     E_NON_IDEMPOTENT_HEDGE, E_NON_IDEMPOTENT_RETRY, EffectOpNode, IdempotentWriteSummary,
     compose_effect_sequence,
 };
+use super::{EffectTable, ExternalEffects};
 
 /// Speculative execution context where `0 -> 1` execution is unsound (`design/05-09 §3.1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -332,4 +328,171 @@ pub fn certify_recovery_or_cleanup_sequence(
         op_name: primary.op_name.clone(),
         via_close_latch,
     })
+}
+
+/// Static effect gate for `Retry`, `Hedge`, `Race`, and `PurePar` (`design/05-09 §§3–4`).
+///
+/// `PurePar` requires `!readsExternal && !writesExternal`; `Retry`/`Hedge`/`Race`
+/// require `!writesExternal || idempotentWrite` (or `has_idempotency_key`).
+/// Violations fail closed with [`E_EOP_NON_IDEMPOTENT_COMBINATOR`].
+pub fn check_eop_combinator_idempotency(site: &EopCombinatorSite<'_>) -> Result<(), Box<DiagDoc>> {
+    let writes = site.effects.writes_external || site.idempotency.writes_external;
+    match site.kind {
+        EopCombinatorKind::PurePar if !site.effects.reads_external && !writes => Ok(()),
+        EopCombinatorKind::PurePar => {
+            let msg = format!(
+                "pure parallel `{}` requires `!readsExternal && !writesExternal`, got `{}` (reads={}, writes={writes})",
+                site.kind.label(),
+                site.op_name,
+                site.effects.reads_external,
+            );
+            Err(Box::new(DiagDoc::error(E_EOP_NON_IDEMPOTENT_COMBINATOR, site.span, msg).with_note(
+                "pure `&&&`/`|||` forbids external reads/writes even under `@idempotentWrite` (`0 != 1`)",
+            )))
+        }
+        EopCombinatorKind::Retry | EopCombinatorKind::Hedge | EopCombinatorKind::Race
+            if !writes || site.idempotency.idempotent_write || site.has_idempotency_key =>
+        {
+            Ok(())
+        }
+        EopCombinatorKind::Retry | EopCombinatorKind::Hedge | EopCombinatorKind::Race => {
+            let at = Span::new(site.span.file, site.span.start, site.span.start);
+            let msg = format!(
+                "`{}` refused on non-idempotent external write `{}` (`{:?}`)",
+                site.kind.label(),
+                site.op_name,
+                site.idempotency.reason,
+            );
+            let rep =
+                RepairOption::single(at, "@idempotentWrite ", "mark write `@idempotentWrite`")
+                    .with_safety(RepairSafety::LocalControlOrFallback);
+            Err(Box::new(
+                DiagDoc::error(E_EOP_NON_IDEMPOTENT_COMBINATOR, site.span, msg)
+                    .with_note("annotate with `@idempotentWrite` or supply an `idempotencyKey`")
+                    .with_repair(rep),
+            ))
+        }
+    }
+}
+
+/// Strictly iterative `O(|AST|)` gate over all `retry`/`hedge`/`race` and `&&&`/`|||` sites.
+#[must_use]
+pub fn check_unit_eop_combinators(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    effects: &EffectTable,
+    interner: &Interner,
+) -> Vec<DiagDoc> {
+    let mut diags = Vec::new();
+    let mut gate = |kind, target, has_idempotency_key, span| {
+        let (effects, sum, op_name) = resolve_eop_thunk(ast, target, resolved, effects, interner);
+        let site = EopCombinatorSite {
+            kind,
+            effects,
+            idempotency: &sum,
+            has_idempotency_key,
+            op_name,
+            span,
+        };
+        if let Err(d) = check_eop_combinator_idempotency(&site) {
+            diags.push(*d);
+        }
+    };
+    let resolve_kind = |sym| interner.resolve(sym).and_then(EopCombinatorKind::from_name);
+    for raw in 0..ast.expr_count() {
+        let eid = ExprId(raw as u32);
+        let span = ast.expr_span(eid).unwrap_or_else(Span::synthetic);
+        let (kind, recv, args) = match ast.expr(eid) {
+            Some(Expr::ParBool { operands, .. }) => {
+                operands
+                    .iter()
+                    .for_each(|&op| gate(EopCombinatorKind::PurePar, op, false, span));
+                continue;
+            }
+            Some(Expr::Call { callee, args }) => match ast.expr(*callee) {
+                Some(Expr::Name(s)) if resolve_kind(*s).is_some() => (
+                    resolve_kind(*s).unwrap_or(EopCombinatorKind::Retry),
+                    None,
+                    args.as_slice(),
+                ),
+                _ => continue,
+            },
+            Some(Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            }) => match resolve_kind(*method) {
+                Some(k) => (k, Some(*receiver), args.as_slice()),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let hk = args.iter().any(|a| {
+            a.label
+                .and_then(|s| interner.resolve(s))
+                .is_some_and(|l| l == "key" || l == "idempotencyKey")
+        });
+        for t in recv.into_iter().chain(
+            args.iter()
+                .filter(|a| a.label.is_none())
+                .filter_map(|a| a.value),
+        ) {
+            gate(kind, t, hk, span);
+        }
+    }
+    diags
+}
+
+fn resolve_eop_thunk<'a>(
+    ast: &AstArena,
+    root: ExprId,
+    resolved: &ResolvedUnit,
+    effects: &EffectTable,
+    interner: &'a Interner,
+) -> (ExternalEffects, IdempotentWriteSummary, &'a str) {
+    let (mut cur, mut eff) = (root, effects.expr_effects(root));
+    loop {
+        let (res_id, label) = match ast.expr(cur) {
+            Some(Expr::Annotated { expr: i, .. }) => {
+                (eff, cur) = (eff | effects.expr_effects(*i), *i);
+                continue;
+            }
+            Some(Expr::Lambda { body, .. }) => {
+                (eff, cur) = (
+                    eff | effects.lambda_effects(cur) | effects.expr_effects(*body),
+                    *body,
+                );
+                continue;
+            }
+            Some(Expr::Block {
+                stmts,
+                tail: Some(t),
+            }) if stmts.is_empty() => {
+                (eff, cur) = (eff | effects.expr_effects(*t), *t);
+                continue;
+            }
+            Some(Expr::Name(s)) => (Some(cur), interner.resolve(*s).unwrap_or("op")),
+            Some(Expr::Call { callee, .. }) => (
+                Some(*callee),
+                ast.expr(*callee)
+                    .and_then(|e| match e {
+                        Expr::Name(s) => interner.resolve(*s),
+                        _ => None,
+                    })
+                    .unwrap_or("call"),
+            ),
+            _ => (None, "expr"),
+        };
+        return match res_id.and_then(|id| resolved.expr_resolution(id)) {
+            Some(Resolution::Single(d)) => (
+                eff | effects.def_effects(*d),
+                effects.def_idempotency_summary(*d).clone(),
+                label,
+            ),
+            _ if eff.writes_external => {
+                (eff, IdempotentWriteSummary::unknown_non_idempotent(), label)
+            }
+            _ => (eff, IdempotentWriteSummary::pure(), label),
+        };
+    }
 }

@@ -83,18 +83,11 @@ fn collect_exposed_gen_vars(arena: &AstArena, summary: &LoopSyntaxSummary) -> Ve
         if upd.top_level
             && upd.kind == GenVarUpdateKind::PrimedBind
             && let Some(stmt_id) = upd.stmt
-            && let Some(Stmt::Bind { targets, .. }) = arena.stmt(stmt_id)
+            && arena.stmt_exposed_names(stmt_id).contains(&upd.sym)
         {
-            for (i, t) in targets.iter().enumerate() {
-                if let BindTarget::Name(sym) = *t
-                    && sym == upd.sym
-                    && arena.stmt_target_exposed(stmt_id, i)
-                {
-                    let base = upd.base_sym.unwrap_or(sym);
-                    if seen.insert(base) {
-                        exposed.push(base);
-                    }
-                }
+            let base = upd.base_sym.unwrap_or(upd.sym);
+            if seen.insert(base) {
+                exposed.push(base);
             }
         }
     }
@@ -104,6 +97,7 @@ fn collect_exposed_gen_vars(arena: &AstArena, summary: &LoopSyntaxSummary) -> Ve
 enum ScanItem {
     Expr(ExprId, bool),
     Stmt(StmtId, bool),
+    PushShadow(SymSet),
     PopShadow,
 }
 
@@ -120,6 +114,7 @@ impl NestedLoopScanner<'_> {
     fn run(&mut self) {
         while let Some(item) = self.work.pop() {
             match item {
+                ScanItem::PushShadow(s) => self.shadow_stack.push(s),
                 ScanItem::PopShadow => {
                     self.shadow_stack.pop();
                 }
@@ -180,39 +175,24 @@ impl NestedLoopScanner<'_> {
                 value,
             }
             | Stmt::Expr(value) => self.push_expr(*value, nested),
-            Stmt::Return(vals) => {
-                for &v in vals {
-                    self.push_expr(v, nested);
-                }
-            }
+            Stmt::Return(vals) => vals.iter().for_each(|&v| self.push_expr(v, nested)),
             Stmt::IndexedDef {
-                value, boundaries, ..
-            } => {
-                self.push_expr(*value, nested);
-                for b in boundaries {
-                    self.push_expr(b.value, nested);
-                }
-            }
+                name,
+                value,
+                boundaries,
+                ..
+            } => self.scan_indexed_def(*name, *value, boundaries, id, span, nested),
             Stmt::Decl(d) => self.scan_stmt_decl(*d, id, span, nested),
             Stmt::Break | Stmt::Error => {}
         }
         self.work[base..].reverse();
     }
 
-    fn scan_push_items(
-        &mut self,
-        target: &PushTarget,
-        val: ExprId,
-        id: StmtId,
-        span: Span,
-        n: bool,
-    ) {
+    fn scan_push_items(&mut self, t: &PushTarget, val: ExprId, id: StmtId, span: Span, n: bool) {
         if n {
-            self.record_primed_push(target, id, span);
+            self.record_primed_push(t, id, span);
         }
-        for &k in &target.keys {
-            self.push_expr(k, n);
-        }
+        t.keys.iter().for_each(|&k| self.push_expr(k, n));
         self.push_expr(val, n);
     }
 
@@ -236,16 +216,30 @@ impl NestedLoopScanner<'_> {
                 self.scan_push_items(target, *value, id, span, nested);
             }
             Some(Decl::IndexedDef {
-                value, boundaries, ..
-            }) => {
-                self.push_expr(*value, nested);
-                for b in boundaries {
-                    self.push_expr(b.value, nested);
-                }
-            }
+                name,
+                value,
+                boundaries,
+                ..
+            }) => self.scan_indexed_def(*name, *value, boundaries, id, span, nested),
             Some(Decl::Expr(e)) => self.push_expr(*e, nested),
             _ => {}
         }
+    }
+
+    fn scan_indexed_def(
+        &mut self,
+        name: SymId,
+        val: ExprId,
+        bounds: &[super::BoundaryItem],
+        id: StmtId,
+        span: Span,
+        n: bool,
+    ) {
+        if n {
+            self.record_primed_bind_targets(&[BindTarget::Name(name)], false, id, span);
+        }
+        self.push_expr(val, n);
+        bounds.iter().for_each(|b| self.push_expr(b.value, n));
     }
 
     fn push_update(
@@ -343,11 +337,19 @@ impl NestedLoopScanner<'_> {
                 }
             }
             Expr::For { gens, guard, body } => {
+                let mut shadows = SymSet::new();
                 for g in gens {
                     self.push_expr(g.iter, in_nested_loop);
+                    for b in &g.binders {
+                        if let BindTarget::Name(sym) = *b {
+                            shadows.insert(sym);
+                        }
+                    }
                 }
+                self.work.push(ScanItem::PushShadow(shadows));
                 self.push_opt(*guard, in_nested_loop);
                 self.push_expr(*body, in_nested_loop);
+                self.work.push(ScanItem::PopShadow);
             }
             Expr::MutMethodCall { receiver, args, .. } => {
                 self.scan_mut_method_call(id, *receiver, args, span, in_nested_loop);

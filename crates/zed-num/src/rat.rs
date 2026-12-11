@@ -14,6 +14,7 @@ mod float_conv;
 mod sort;
 
 pub use float_conv::RoundMode;
+pub(crate) use float_conv::pack_ieee_from_ratio;
 
 /// Exact canonical rational number (`rat` in Zed).
 ///

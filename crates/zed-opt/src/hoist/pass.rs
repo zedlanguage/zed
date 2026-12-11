@@ -348,6 +348,11 @@ fn apply_hoist_splice(
         if let Some(vdef) = out.values.get_mut(vid) {
             vdef.region = target_region;
         }
+        if let Some(fact) = out.edge_facts.get_mut(vid.index())
+            && fact.alias == zed_zir::AliasClass::Unique
+        {
+            fact.alias = zed_zir::AliasClass::Shared;
+        }
     }
     removed_from_orig[nid.index()] = true;
     hoist_before.entry(anchor_theta).or_default().push(nid);

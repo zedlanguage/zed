@@ -404,16 +404,10 @@ pub fn plan_module_slp_packs(
         }
     }
 
+    let eff_crypto = is_cryptosafe || !module.cryptosafe_funcs.is_empty();
     let mut acc = SlpAcc::default();
     for (rid, _) in module.regions.iter_enumerated() {
-        pack_single_region(
-            module,
-            rid,
-            target,
-            is_cryptosafe,
-            &non_affine_nodes,
-            &mut acc,
-        );
+        pack_single_region(module, rid, target, eff_crypto, &non_affine_nodes, &mut acc);
     }
 
     let mut h = Hasher::with_domain(SLP_PLAN_DOMAIN);

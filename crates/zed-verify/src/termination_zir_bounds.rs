@@ -262,12 +262,18 @@ pub(super) fn caller_param_bounds(
             }
         }
     }
-    for (var, target) in raw_neq_guards {
-        if lbs.get(var) == Some(target) {
-            tighten_lb(&mut lbs, *var, target.add(&Int::one()));
-        }
-        if ubs.get(var) == Some(target) {
-            tighten_ub(&mut ubs, *var, target.sub(&Int::one()));
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (var, target) in raw_neq_guards {
+            if lbs.get(var) == Some(target) {
+                tighten_lb(&mut lbs, *var, target.add(&Int::one()));
+                changed = true;
+            }
+            if ubs.get(var) == Some(target) {
+                tighten_ub(&mut ubs, *var, target.sub(&Int::one()));
+                changed = true;
+            }
         }
     }
     (lbs, ubs)

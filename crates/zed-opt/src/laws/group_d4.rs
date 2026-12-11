@@ -243,7 +243,7 @@ fn inner_already_sorted(module: &ZirModule, idx: &ModuleIndex, v: ValueId, flags
         .and_then(|ins| ins.get(1))
         .and_then(|&fv| const_i64(module, idx, fv))
         .is_some_and(|sf| {
-            (sf & (SORT_FLAG_REVERSE_ONLY | SORT_FLAG_HAS_KEY_FN)) == 0
+            (sf & (SORT_FLAG_REVERSE_ONLY | SORT_FLAG_HAS_KEY_FN | SORT_FLAG_ELIDE_NOOP)) == 0
                 && (sf & SORT_FLAG_DESC) == (flags & SORT_FLAG_DESC)
         })
 }
@@ -336,7 +336,9 @@ fn match_reverse_sort_pair(
     flags: i64,
     sp: Span,
 ) -> Option<(NodeId, Vec<ValueId>)> {
-    if (flags & SORT_FLAG_REVERSE_ONLY) == 0 || (flags & SORT_FLAG_HAS_KEY_FN) != 0 {
+    if (flags & SORT_FLAG_REVERSE_ONLY) == 0
+        || (flags & (SORT_FLAG_HAS_KEY_FN | SORT_FLAG_ELIDE_NOOP)) != 0
+    {
         return None;
     }
     let inner = idx.producer(inputs[0])?;
@@ -348,7 +350,7 @@ fn match_reverse_sort_pair(
             Some(NodeKind::Prim(PrimOp::SeqSort))
         )
         && (i_flags & SORT_FLAG_REVERSE_ONLY) != 0
-        && (i_flags & SORT_FLAG_HAS_KEY_FN) == 0
+        && (i_flags & (SORT_FLAG_HAS_KEY_FN | SORT_FLAG_ELIDE_NOOP)) == 0
         && same_concrete_carrier(module, out_v, i_in[0])
         && debug_filter_allows(
             AlgebraLawId::RankPassBijection,

@@ -232,68 +232,64 @@ impl<'a> CanonFmt<'a> {
     }
 
     fn expand_postfix(&mut self, id: ExprId, expr: &Expr) {
-        if let Some((root, steps)) = self.collect_fluent_chain(id) {
-            self.emit_fluent_chain(root, &steps);
+        if let Some((root, steps, is_fluent)) = self.collect_postfix_chain(id) {
+            if is_fluent {
+                self.emit_fluent_chain(root, &steps);
+            } else {
+                self.emit_plain_postfix_chain(root, &steps);
+            }
             return;
         }
-        match expr {
-            Expr::Call { callee, args } => {
-                let wrap_field = matches!(self.arena.expr(*callee), Some(Expr::Field { .. }));
-                if wrap_field {
-                    self.push_char('(');
-                }
-                self.push_expr(*callee, PREC_POSTFIX, false);
-                if wrap_field {
-                    self.push_char(')');
-                }
-                self.push_expr_call_args(id, args);
+        if let Expr::Call { callee, args } = expr {
+            let wrap_field = matches!(self.arena.expr(*callee), Some(Expr::Field { .. }));
+            if wrap_field {
+                self.push_char('(');
             }
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-            } => {
-                self.push_expr(*receiver, PREC_POSTFIX, false);
-                self.push_char('.');
-                self.push_sym(*method);
-                self.push_expr_call_args(id, args);
+            self.push_expr(*callee, PREC_POSTFIX, false);
+            if wrap_field {
+                self.push_char(')');
             }
-            Expr::MutMethodCall {
-                receiver,
-                method,
-                args,
-            } => {
-                self.push_expr(*receiver, PREC_POSTFIX, false);
-                self.push_static("*.");
-                self.push_sym(*method);
-                self.push_expr_call_args(id, args);
-            }
-            Expr::Field { receiver, field } => {
-                self.push_expr(*receiver, PREC_POSTFIX, false);
-                self.push_char('.');
-                self.push_sym(*field);
-            }
-            Expr::SafeField { receiver, field } => {
-                self.push_expr(*receiver, PREC_POSTFIX, false);
-                self.push_static("?.");
-                self.push_sym(*field);
-            }
-            Expr::ReadFacet { receiver, facet } => {
-                self.push_expr(*receiver, PREC_POSTFIX, false);
-                self.push_static("::");
-                self.push_sym(*facet);
-            }
-            Expr::Index { receiver, index } => {
-                self.push_expr(*receiver, PREC_POSTFIX, false);
-                self.push_char('[');
-                self.push_expr(*index, PREC_LAMBDA, false);
-                self.push_char(']');
-            }
-            _ => {}
+            self.push_expr_call_args(id, args);
         }
     }
 
-    fn collect_fluent_chain(&self, id: ExprId) -> Option<(ExprId, Vec<ChainStep>)> {
+    fn emit_plain_postfix_chain(&mut self, root: ExprId, steps: &[ChainStep]) {
+        self.push_expr(root, PREC_POSTFIX, false);
+        for &step in steps {
+            match step {
+                ChainStep::Method {
+                    id,
+                    method,
+                    mutable,
+                } => {
+                    self.push_static(if mutable { "*." } else { "." });
+                    self.push_sym(method);
+                    if let Some(args) = self.method_args(id) {
+                        self.push_expr_call_args(id, args);
+                    }
+                }
+                ChainStep::Field { field, .. } => {
+                    self.push_char('.');
+                    self.push_sym(field);
+                }
+                ChainStep::SafeField { field, .. } => {
+                    self.push_static("?.");
+                    self.push_sym(field);
+                }
+                ChainStep::ReadFacet { facet, .. } => {
+                    self.push_static("::");
+                    self.push_sym(facet);
+                }
+                ChainStep::Index { index, .. } => {
+                    self.push_char('[');
+                    self.push_expr(index, PREC_LAMBDA, false);
+                    self.push_char(']');
+                }
+            }
+        }
+    }
+
+    fn collect_postfix_chain(&self, id: ExprId) -> Option<(ExprId, Vec<ChainStep>, bool)> {
         let mut steps = Vec::new();
         let mut method_count = 0usize;
         let mut cur = id;
@@ -352,11 +348,11 @@ impl<'a> CanonFmt<'a> {
                 _ => break,
             }
         }
-        if method_count < 2 {
+        if steps.is_empty() {
             return None;
         }
         steps.reverse();
-        Some((cur, steps))
+        Some((cur, steps, method_count >= 2))
     }
 
     fn emit_fluent_chain(&mut self, root: ExprId, steps: &[ChainStep]) {

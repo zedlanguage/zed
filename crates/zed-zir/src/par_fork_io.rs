@@ -39,16 +39,16 @@ pub(crate) fn par_node_fwd_inputs(kind: NodeKind, inputs: &[ValueId]) -> &[Value
 }
 
 /// Visits every directed `(src, dst, is_output_edge)` value-transfer edge of a
-/// [`NodeKind::ParFork`] node.
-fn try_for_each_par_fork_directed<E>(
+/// [`NodeKind::ParFork`] node, stopping early if `f` returns `false`.
+fn visit_par_fork_directed(
     module: &ZirModule,
     join_mode: JoinMode,
     fork_mode: ForkMode,
     branches: IdSpan,
     inputs: &[ValueId],
     outputs: &[ValueId],
-    mut f: impl FnMut(ValueId, ValueId, bool) -> Result<(), E>,
-) -> Result<(), E> {
+    f: &mut dyn FnMut(ValueId, ValueId, bool) -> bool,
+) -> bool {
     let fwd = if matches!(fork_mode, ForkMode::Guarded) {
         inputs.get(1..).unwrap_or(&[])
     } else {
@@ -64,7 +64,9 @@ fn try_for_each_par_fork_directed<E>(
             continue;
         };
         for (&inp, &bp) in fwd.iter().zip(&breg.params) {
-            f(inp, bp, false)?;
+            if !f(inp, bp, false) {
+                return false;
+            }
         }
         let target_out = match join_mode {
             JoinMode::All => outputs.get(br_idx).copied(),
@@ -73,25 +75,27 @@ fn try_for_each_par_fork_directed<E>(
                 (br_idx >= 1).then(|| outputs.first().copied()).flatten()
             }
         };
-        if let (Some(&bres), Some(out)) = (breg.results.first(), target_out) {
-            f(bres, out, true)?;
+        if let (Some(&bres), Some(out)) = (breg.results.first(), target_out)
+            && !f(bres, out, true)
+        {
+            return false;
         }
     }
-    Ok(())
+    true
 }
 
 /// Visits every directed `(src, dst, is_output_edge)` value-transfer edge of a
-/// [`NodeKind::DagSchedule`] node.
-fn try_for_each_dag_schedule_directed<E>(
+/// [`NodeKind::DagSchedule`] node, stopping early if `f` returns `false`.
+fn visit_dag_schedule_directed(
     module: &ZirModule,
     fork_mode: ForkMode,
     schedule_idx: u32,
     inputs: &[ValueId],
     outputs: &[ValueId],
-    mut f: impl FnMut(ValueId, ValueId, bool) -> Result<(), E>,
-) -> Result<(), E> {
+    f: &mut dyn FnMut(ValueId, ValueId, bool) -> bool,
+) -> bool {
     let Some(plan) = module.dag_schedule_plan(schedule_idx) else {
-        return Ok(());
+        return true;
     };
     let outer = if matches!(fork_mode, ForkMode::Guarded) {
         inputs.get(1..).unwrap_or(&[])
@@ -112,8 +116,10 @@ fn try_for_each_dag_schedule_directed<E>(
                     .and_then(|r| r.results.get(result_idx as usize))
                     .copied(),
             };
-            if let Some(sv) = src_val {
-                f(sv, param, false)?;
+            if let Some(sv) = src_val
+                && !f(sv, param, false)
+            {
+                return false;
             }
         }
     }
@@ -123,11 +129,35 @@ fn try_for_each_dag_schedule_directed<E>(
             .get(chunk as usize)
             .and_then(|c| module.regions.get(c.region))
             .and_then(|r| r.results.get(ridx as usize))
+            && !f(res, out, true)
         {
-            f(res, out, true)?;
+            return false;
         }
     }
-    Ok(())
+    true
+}
+
+fn visit_par_or_dag_directed_edge(
+    module: &ZirModule,
+    kind: NodeKind,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    f: &mut dyn FnMut(ValueId, ValueId, bool) -> bool,
+) -> bool {
+    match kind {
+        NodeKind::ParFork {
+            join_mode,
+            fork_mode,
+            branches,
+            ..
+        } => visit_par_fork_directed(module, join_mode, fork_mode, branches, inputs, outputs, f),
+        NodeKind::DagSchedule {
+            fork_mode,
+            schedule_idx,
+            ..
+        } => visit_dag_schedule_directed(module, fork_mode, schedule_idx, inputs, outputs, f),
+        _ => true,
+    }
 }
 
 /// Visits every directed `(src, dst, is_output_edge)` value-transfer edge of a
@@ -137,26 +167,19 @@ pub(crate) fn try_for_each_par_or_dag_directed_edge<E>(
     kind: NodeKind,
     inputs: &[ValueId],
     outputs: &[ValueId],
-    f: impl FnMut(ValueId, ValueId, bool) -> Result<(), E>,
+    mut f: impl FnMut(ValueId, ValueId, bool) -> Result<(), E>,
 ) -> Result<(), E> {
-    match kind {
-        NodeKind::ParFork {
-            join_mode,
-            fork_mode,
-            branches,
-            ..
-        } => try_for_each_par_fork_directed(
-            module, join_mode, fork_mode, branches, inputs, outputs, f,
-        ),
-        NodeKind::DagSchedule {
-            fork_mode,
-            schedule_idx,
-            ..
-        } => {
-            try_for_each_dag_schedule_directed(module, fork_mode, schedule_idx, inputs, outputs, f)
-        }
-        _ => Ok(()),
-    }
+    let mut err: Option<E> = None;
+    let _ =
+        visit_par_or_dag_directed_edge(module, kind, inputs, outputs, &mut |src, dst, is_out| {
+            if let Err(e) = f(src, dst, is_out) {
+                err = Some(e);
+                false
+            } else {
+                true
+            }
+        });
+    err.map_or(Ok(()), Err)
 }
 
 /// Unified IO-edge visitor for [`NodeKind::ParFork`] and [`NodeKind::DagSchedule`].
@@ -183,16 +206,20 @@ pub fn for_each_par_node_dataflow_edge(
     outputs: &[ValueId],
     mut f: impl FnMut(ValueId, ValueId),
 ) {
-    let _ = try_for_each_par_or_dag_directed_edge::<std::convert::Infallible>(
-        module,
-        kind,
-        inputs,
-        outputs,
-        |src, dst, _| {
-            f(src, dst);
-            Ok(())
-        },
-    );
+    for_each_par_node_dataflow_edge_dyn(module, kind, inputs, outputs, &mut f);
+}
+
+fn for_each_par_node_dataflow_edge_dyn(
+    module: &ZirModule,
+    kind: NodeKind,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    f: &mut dyn FnMut(ValueId, ValueId),
+) {
+    let _ = visit_par_or_dag_directed_edge(module, kind, inputs, outputs, &mut |src, dst, _| {
+        f(src, dst);
+        true
+    });
     let guarded = matches!(
         kind,
         NodeKind::ParFork {
@@ -222,15 +249,13 @@ pub fn for_each_par_node_dataflow_edge(
     }
 }
 
-/// Visits every boundary value that MUST be `MaybeShared` when a `ParFork` or
-/// `DagSchedule` runs in parallel (`ForkMode::Always | ForkMode::Guarded`).
-pub(crate) fn try_for_each_par_boundary_val<E>(
+fn visit_par_boundary_val(
     module: &ZirModule,
     kind: NodeKind,
     inputs: &[ValueId],
     outputs: &[ValueId],
-    mut f: impl FnMut(ValueId, &'static str) -> Result<(), E>,
-) -> Result<(), E> {
+    f: &mut dyn FnMut(ValueId, &'static str) -> bool,
+) -> bool {
     let is_par = matches!(
         kind,
         NodeKind::ParFork {
@@ -242,24 +267,51 @@ pub(crate) fn try_for_each_par_boundary_val<E>(
         }
     );
     if !is_par {
-        return Ok(());
+        return true;
     }
     for &inp in par_node_fwd_inputs(kind, inputs) {
-        f(inp, "parallel fork captured input")?;
+        if !f(inp, "parallel fork captured input") {
+            return false;
+        }
     }
     for &out in outputs {
-        f(out, "parallel fork output")?;
+        if !f(out, "parallel fork output") {
+            return false;
+        }
     }
     if let NodeKind::DagSchedule { chunks, .. } = kind {
         for &ch in module.dag_schedule_chunks(chunks).unwrap_or(&[]) {
             if let Some(reg) = module.regions.get(ch) {
                 for &v in reg.params.iter().chain(&reg.results) {
-                    f(v, "DagSchedule inter-chunk value")?;
+                    if !f(v, "DagSchedule inter-chunk value") {
+                        return false;
+                    }
                 }
             }
         }
     }
-    Ok(())
+    true
+}
+
+/// Visits every boundary value that MUST be `MaybeShared` when a `ParFork` or
+/// `DagSchedule` runs in parallel (`ForkMode::Always | ForkMode::Guarded`).
+pub(crate) fn try_for_each_par_boundary_val<E>(
+    module: &ZirModule,
+    kind: NodeKind,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    mut f: impl FnMut(ValueId, &'static str) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut err: Option<E> = None;
+    let _ = visit_par_boundary_val(module, kind, inputs, outputs, &mut |v, label| {
+        if let Err(e) = f(v, label) {
+            err = Some(e);
+            false
+        } else {
+            true
+        }
+    });
+    err.map_or(Ok(()), Err)
 }
 
 /// Validates strict acyclicity via Kahn topological sort and strict transitive
@@ -380,9 +432,16 @@ pub(crate) fn check_dag_version_rank_order(
             if let DagInputSource::ChunkOutput { chunk, result_idx } = src
                 && let Some(&dr) = rank_by_val.get(dst_param)
             {
+                let Some(src_chunk) = plan.chunks.get(chunk as usize) else {
+                    return Err(plan_err(
+                        "dag_schedule",
+                        chunk as usize,
+                        "DagSchedule chunk input references out-of-bounds chunk index",
+                    ));
+                };
                 let Some(src_val) = module
                     .regions
-                    .get(plan.chunks[chunk as usize].region)
+                    .get(src_chunk.region)
                     .and_then(|r| r.results.get(result_idx as usize))
                     .copied()
                 else {

@@ -171,8 +171,8 @@ pub(super) fn match_text_scalar(
             Some((pos + end, ScalarValue::from_f64(v)))
         }
         ScalarType::F32 => {
-            let (end, v) = scan_float_f64(rest)?;
-            Some((pos + end, ScalarValue::from_f32(v as f32)))
+            let (end, v) = scan_float_f32(rest)?;
+            Some((pos + end, ScalarValue::from_f32(v)))
         }
     }
 }
@@ -187,19 +187,48 @@ fn scan_int_end(bytes: &[u8]) -> Option<usize> {
 }
 
 fn scan_float_f64(rest: &str) -> Option<(usize, f64)> {
+    match scan_float_special(rest) {
+        Some((len, SpecialFloat::NegInf)) => return Some((len, f64::NEG_INFINITY)),
+        Some((len, SpecialFloat::PosInf)) => return Some((len, f64::INFINITY)),
+        Some((len, SpecialFloat::Nan)) => return Some((len, f64::NAN)),
+        None => {}
+    }
+    let end = scan_float_num_end(rest.as_bytes())?;
+    rest.get(..end)?.parse::<f64>().ok().map(|v| (end, v))
+}
+
+fn scan_float_f32(rest: &str) -> Option<(usize, f32)> {
+    match scan_float_special(rest) {
+        Some((len, SpecialFloat::NegInf)) => return Some((len, f32::NEG_INFINITY)),
+        Some((len, SpecialFloat::PosInf)) => return Some((len, f32::INFINITY)),
+        Some((len, SpecialFloat::Nan)) => return Some((len, f32::NAN)),
+        None => {}
+    }
+    let end = scan_float_num_end(rest.as_bytes())?;
+    rest.get(..end)?.parse::<f32>().ok().map(|v| (end, v))
+}
+
+enum SpecialFloat {
+    NegInf,
+    PosInf,
+    Nan,
+}
+
+fn scan_float_special(rest: &str) -> Option<(usize, SpecialFloat)> {
     if rest.starts_with("-inf") {
-        return Some((4, f64::NEG_INFINITY));
+        Some((4, SpecialFloat::NegInf))
+    } else if rest.starts_with("inf") {
+        Some((3, SpecialFloat::PosInf))
+    } else if rest.starts_with("-nan") {
+        Some((4, SpecialFloat::Nan))
+    } else if rest.starts_with("nan") {
+        Some((3, SpecialFloat::Nan))
+    } else {
+        None
     }
-    if rest.starts_with("inf") {
-        return Some((3, f64::INFINITY));
-    }
-    if rest.starts_with("-nan") {
-        return Some((4, f64::NAN));
-    }
-    if rest.starts_with("nan") {
-        return Some((3, f64::NAN));
-    }
-    let bytes = rest.as_bytes();
+}
+
+fn scan_float_num_end(bytes: &[u8]) -> Option<usize> {
     let mut i = usize::from(bytes.first() == Some(&b'-'));
     let d0 = i;
     while bytes.get(i).is_some_and(u8::is_ascii_digit) {
@@ -227,8 +256,7 @@ fn scan_float_f64(rest: &str) -> Option<(usize, f64)> {
             i = j;
         }
     }
-    let v = rest.get(..i)?.parse::<f64>().ok()?;
-    Some((i, v))
+    Some(i)
 }
 
 /// Matches a built-in [`CharClass`] at `pos`.

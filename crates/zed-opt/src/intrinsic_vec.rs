@@ -110,6 +110,7 @@ pub fn plan_tier_vectorization(
     elem: SimdElemKind,
     is_cryptosafe: bool,
 ) -> Result<TierVectorPlan, VecError> {
+    let eff_crypto = is_cryptosafe || !module.cryptosafe_funcs.is_empty();
     let target_spec = simd_target_for_tier(tier);
     let (tile_bytes, unroll_factor) = tier_wrapper_tile_and_unroll(tier);
     let active_intrinsics: Vec<IntrinsicId> = IntrinsicId::ALL
@@ -117,7 +118,7 @@ pub fn plan_tier_vectorization(
         .copied()
         .filter(|&id| {
             tier.supports_intrinsic(id)
-                && (!is_cryptosafe || (id.signature().const_time_safe && tier.ct_dit_active))
+                && (!eff_crypto || (id.signature().const_time_safe && tier.ct_dit_active))
         })
         .collect();
     let (loop_plan, slp_plan) = if target_spec.isa == SimdIsaKind::ScalarOnly {
@@ -129,9 +130,9 @@ pub fn plan_tier_vectorization(
                 cert,
                 target_spec,
                 elem,
-                is_cryptosafe,
+                eff_crypto,
             )?),
-            Some(plan_module_slp_packs(module, target_spec, is_cryptosafe)?),
+            Some(plan_module_slp_packs(module, target_spec, eff_crypto)?),
         )
     };
     Ok(TierVectorPlan {

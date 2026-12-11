@@ -84,9 +84,15 @@ impl<'a> JvpState<'a> {
     pub(crate) fn lookup_dual(
         &mut self,
         orig: ValueId,
-        _site: NodeId,
+        site: NodeId,
     ) -> (ValueId, TangentVal, ZirType) {
-        let p = self.primal_values.get(orig).copied().unwrap_or(ValueId(0));
+        let Some(&p) = self.primal_values.get(orig) else {
+            self.builder.latch_err(JvpError::MalformedOperand {
+                node: site,
+                reason: "unmapped source value in JVP",
+            });
+            return (ValueId(0), TangentVal::Unit, ZirType::Unit);
+        };
         let t = self
             .tangent_vals
             .get(orig)
@@ -145,10 +151,10 @@ pub(crate) fn run_jvp(
     let target_funcs = collect_target_funcs(src, root, config);
     check_no_state_tokens(src, root, &target_funcs, config)?;
 
-    let kink_info = analyze_kink_propagation(src, &target_funcs, config);
+    let kink_info = analyze_kink_propagation(src, root, &target_funcs, config);
     let mut st = init_state(src, config, kink_info);
 
-    predeclare_math_clones(&mut st);
+    predeclare_math_clones(&mut st, root, &target_funcs);
     predeclare_jvp_funcs(&mut st, &target_funcs)?;
     drain_worklist(&mut st)?;
 
@@ -228,42 +234,9 @@ fn finalize_jvp_result(st: JvpState<'_>) -> Result<JvpResult, JvpError> {
     })
 }
 
-fn predeclare_math_clones(st: &mut JvpState<'_>) {
-    let mut entries: Vec<(FuncId, Option<JvpMathOp>)> = st
-        .config
-        .math
-        .iter_funcs()
-        .filter(|(_, op)| !matches!(op, JvpMathOp::Min | JvpMathOp::Max))
-        .map(|(f, op)| (f, Some(op)))
-        .collect();
-    entries.sort_by_key(|(fid, _)| *fid);
-    let mut seen: zed_hash::FastHashSet<FuncId> = entries.iter().map(|&(f, _)| f).collect();
-    let mut queue: Vec<FuncId> = entries.iter().map(|&(f, _)| f).collect();
-    let mut reg_stack: Vec<RegionId> = Vec::new();
-    while let Some(fid) = queue.pop() {
-        if let Some(fdef) = st.src.funcs.get(fid) {
-            reg_stack.push(fdef.body);
-        }
-        while let Some(rid) = reg_stack.pop() {
-            for &nid in st.src.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
-                let Some(kind) = st.src.nodes.get(nid).map(|n| n.kind) else {
-                    continue;
-                };
-                if let NodeKind::Apply {
-                    target: crate::ir::ApplyTarget::Direct(callee),
-                } = kind
-                {
-                    if seen.insert(callee) {
-                        entries.push((callee, None));
-                        queue.push(callee);
-                    }
-                } else {
-                    super::analyze::for_each_child_region(st.src, kind, |ch| reg_stack.push(ch));
-                }
-            }
-        }
-    }
-    entries.sort_by_key(|(fid, _)| *fid);
+fn predeclare_math_clones(st: &mut JvpState<'_>, root: Option<FuncId>, target_funcs: &[FuncId]) {
+    let entries =
+        super::clone_math::collect_needed_math_clones(st.src, root, target_funcs, st.config);
     for (orig_fid, op_opt) in entries {
         let Some((fdef, body_reg)) = st
             .src
@@ -350,13 +323,9 @@ fn predeclare_jvp_funcs(st: &mut JvpState<'_>, target_funcs: &[FuncId]) -> Resul
 
         let m = orig_body.params.len();
         for (i, &orig_p) in orig_body.params.iter().enumerate() {
-            let orig_ty = st
-                .src
-                .edge_fact(orig_p)
-                .map_or(ZirType::Unknown, |f| f.ty.clone());
             let tan_ty = param_tan_tys.get(i).cloned().unwrap_or(ZirType::Unit);
             if let (Some(&p_vid), Some(&t_vid)) = (jvp_params.get(i), jvp_params.get(m + i)) {
-                let tan = if is_differentiable_zir_type(&orig_ty) {
+                let tan = if is_differentiable_zir_type(&tan_ty) {
                     TangentVal::Val(t_vid)
                 } else {
                     TangentVal::Unit

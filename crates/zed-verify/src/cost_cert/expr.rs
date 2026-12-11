@@ -362,7 +362,7 @@ impl CostExpr {
             return Some(0);
         }
         if ts.len() == 1 && ts[0].monomial.is_const() {
-            return Some(ts[0].coeff.ceil().to_u64().unwrap_or(u64::MAX));
+            return ts[0].coeff.ceil().to_u64();
         }
         None
     }

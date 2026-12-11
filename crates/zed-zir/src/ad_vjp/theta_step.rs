@@ -162,7 +162,7 @@ pub(crate) fn translate_theta_vjp_step(
         } else {
             CotanVal::Unit
         };
-        cotans.seed(cv_orig, cv, cty.clone());
+        cotans.add_contrib(st, dst_rid, cv_orig, cv, cty.clone(), ret_span);
     }
     let rcx = RevCtx {
         rev_rid: dst_rid,

@@ -316,15 +316,17 @@ impl Parser<'_> {
         let Some(close) = self.find_matching_paren(open_pos) else {
             return false;
         };
-        let mut depth = 0usize;
-        for tok in &self.tokens[(open_pos + 1)..close] {
-            match tok.kind {
-                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
-                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
-                    depth = depth.saturating_sub(1);
+        let mut i = open_pos + 1;
+        while i < close {
+            match self.tokens[i].kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                    let Some(next) = self.find_matching_paren(i) else {
+                        return false;
+                    };
+                    i = next + 1;
                 }
-                TokenKind::Arrow if depth == 0 => return true,
-                _ => {}
+                TokenKind::Arrow => return true,
+                _ => i += 1,
             }
         }
         false
@@ -350,23 +352,28 @@ impl Parser<'_> {
         if self.tokens.get(close + 1).map(|t| t.kind) != Some(TokenKind::Arrow) {
             return false;
         }
-        let mut depth = 0usize;
         let mut has_comma = false;
         let mut has_label = false;
-        let slice = &self.tokens[(open_pos + 1)..close];
-        for (i, tok) in slice.iter().enumerate() {
-            match tok.kind {
-                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
-                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
-                    depth = depth.saturating_sub(1);
+        let mut i = open_pos + 1;
+        while i < close {
+            match self.tokens[i].kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                    let Some(next) = self.find_matching_paren(i) else {
+                        return false;
+                    };
+                    i = next + 1;
                 }
-                TokenKind::Comma if depth == 0 => has_comma = true,
+                TokenKind::Comma => {
+                    has_comma = true;
+                    i += 1;
+                }
                 TokenKind::Ident(_)
-                    if depth == 0 && slice.get(i + 1).map(|t| t.kind) == Some(TokenKind::Colon) =>
+                    if i + 1 < close && self.tokens[i + 1].kind == TokenKind::Colon =>
                 {
                     has_label = true;
+                    i += 2;
                 }
-                _ => {}
+                _ => i += 1,
             }
         }
         has_comma && has_label

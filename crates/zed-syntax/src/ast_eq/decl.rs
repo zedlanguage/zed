@@ -30,7 +30,7 @@ impl EqCtx<'_> {
                 self.opt_sym_eq(x.label, y.label)
                     && self.a.annot_arg_sort_dir(d1, annot_idx, arg_idx)
                         == self.b.annot_arg_sort_dir(d2, annot_idx, arg_idx)
-                    && self.push_opt_expr(x.value, y.value)
+                    && self.push_call_arg_val(x, y)
             })
     }
 
@@ -52,7 +52,7 @@ impl EqCtx<'_> {
                         self.opt_sym_eq(u.label, v.label)
                             && self.a.annot_expr_arg_sort_dir(e1, annot_idx, arg_idx)
                                 == self.b.annot_expr_arg_sort_dir(e2, annot_idx, arg_idx)
-                            && self.push_opt_expr(u.value, v.value)
+                            && self.push_call_arg_val(u, v)
                     })
             })
     }
@@ -70,6 +70,7 @@ impl EqCtx<'_> {
         for (i, (x, y)) in p1.iter().zip(p2).enumerate() {
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
             if !self.sym_eq(x.name, y.name)
+                || self.a.is_erased_param(x) != self.b.is_erased_param(y)
                 || !self.push_opt_pat(
                     self.a.decl_param_pat(d1, idx),
                     self.b.decl_param_pat(d2, idx),
@@ -96,6 +97,7 @@ impl EqCtx<'_> {
         for (i, (x, y)) in p1.iter().zip(p2).enumerate() {
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
             if !self.sym_eq(x.name, y.name)
+                || self.a.is_erased_param(x) != self.b.is_erased_param(y)
                 || !self.push_opt_pat(
                     self.a.expr_param_pat(e1, idx),
                     self.b.expr_param_pat(e2, idx),

@@ -121,7 +121,7 @@ pub(crate) fn check_no_state_tokens(
         }
         return Ok(());
     }
-    let reachable_regs = collect_reachable_regions(src, target_funcs, config);
+    let reachable_regs = collect_reachable_regions(src, root, target_funcs, config);
     for (idx, &keep) in reachable_regs.iter().enumerate() {
         if !keep {
             continue;
@@ -164,12 +164,18 @@ fn check_val_no_state(src: &ZirModule, vid: crate::ir::ValueId) -> Result<(), Jv
 
 fn collect_reachable_regions(
     src: &ZirModule,
+    root: Option<FuncId>,
     target_funcs: &[FuncId],
     config: &JvpConfig,
 ) -> Vec<bool> {
     let mut visited = vec![false; src.regions.len()];
     let mut stack: Vec<RegionId> = Vec::new();
     for &fid in target_funcs {
+        if let Some(fdef) = src.funcs.get(fid) {
+            push_region_once(fdef.body, &mut visited, &mut stack);
+        }
+    }
+    for (fid, _) in super::clone_math::collect_needed_math_clones(src, root, target_funcs, config) {
         if let Some(fdef) = src.funcs.get(fid) {
             push_region_once(fdef.body, &mut visited, &mut stack);
         }
@@ -181,19 +187,7 @@ fn collect_reachable_regions(
             .map(|r| r.nodes.as_slice())
             .unwrap_or(&[]);
         for &nid in nodes {
-            let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
-                continue;
-            };
-            if let NodeKind::Apply {
-                target: ApplyTarget::Direct(callee),
-            } = kind
-            {
-                if config.math.lookup_func(callee).is_some()
-                    && let Some(fdef) = src.funcs.get(callee)
-                {
-                    push_region_once(fdef.body, &mut visited, &mut stack);
-                }
-            } else {
+            if let Some(kind) = src.nodes.get(nid).map(|n| n.kind) {
                 for_each_child_region(src, kind, |ch| {
                     push_region_once(ch, &mut visited, &mut stack)
                 });
@@ -230,6 +224,7 @@ struct KinkGraph {
 /// or receive `#notDifferentiable` atoms (bottom-up AND top-down across calls and closures).
 pub(crate) fn analyze_kink_propagation(
     src: &ZirModule,
+    root: Option<FuncId>,
     target_funcs: &[FuncId],
     config: &JvpConfig,
 ) -> KinkAnalysis {
@@ -243,7 +238,7 @@ pub(crate) fn analyze_kink_propagation(
             slice_has_kinks: false,
         };
     }
-    let reachable_regs = collect_reachable_regions(src, target_funcs, config);
+    let reachable_regs = collect_reachable_regions(src, root, target_funcs, config);
     let mut g = KinkGraph {
         reg_kink: vec![false; n_reg],
         fn_kink: vec![false; n_fn],

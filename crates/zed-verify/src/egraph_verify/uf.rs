@@ -7,21 +7,38 @@ use super::error::EGraphVerifyError;
 use super::term::{CertNode, CertSort, CertTermId, SecretTaint};
 
 /// Strictly `O(alpha(N))` e-class union-find propagating carrier sorts,
-/// `@cryptosafe` secret taint, and IEEE float taint monotonically across proof steps.
+/// `@cryptosafe` secret taint (to arbitrary term depth via upward parent links),
+/// and IEEE float taint monotonically across proof steps.
 pub(crate) struct EClassUnionFind {
     parent: Vec<usize>,
     rank: Vec<u8>,
+    next_in_class: Vec<usize>,
+    term_parents: Vec<Vec<usize>>,
+    secret_propagated: Vec<bool>,
     sort: Vec<CertSort>,
     secret: Vec<SecretTaint>,
     float_tainted: Vec<bool>,
 }
 
 impl EClassUnionFind {
-    pub(crate) fn from_analysis(ta: &TermAnalysis) -> Self {
+    pub(crate) fn from_analysis(terms: &[CertNode], ta: &TermAnalysis) -> Self {
         let n = ta.sort.len();
+        let mut term_parents = vec![Vec::new(); n];
+        for (pi, node) in terms.iter().enumerate() {
+            node.for_each_child(|c| {
+                let ci = c.0 as usize;
+                if ci < n {
+                    term_parents[ci].push(pi);
+                }
+            });
+        }
+        let secret_propagated = ta.secret.iter().map(|s| s.is_secret()).collect();
         Self {
             parent: (0..n).collect(),
             rank: vec![0; n],
+            next_in_class: (0..n).collect(),
+            term_parents,
+            secret_propagated,
             sort: ta.sort.clone(),
             secret: ta.secret.clone(),
             float_tainted: ta.float_tainted.clone(),
@@ -60,24 +77,31 @@ impl EClassUnionFind {
         self.float_tainted[self.find_ro(t.0 as usize)]
     }
 
-    /// Returns `true` if `t` or any direct child/grandchild belongs to a secret e-class.
-    pub(crate) fn term_or_direct_children_secret(&self, terms: &[CertNode], t: CertTermId) -> bool {
-        if self.class_secret(t).is_secret() {
-            return true;
-        }
-        let mut sec = false;
-        terms[t.0 as usize].for_each_child(|c| {
-            if self.class_secret(c).is_secret() {
-                sec = true;
-            } else {
-                terms[c.0 as usize].for_each_child(|gc| {
-                    if self.class_secret(gc).is_secret() {
-                        sec = true;
+    /// Propagates newly acquired secret taint upward along `term_parents` in
+    /// strictly `O(|terms| + |edges|)` total amortized work across the replay.
+    fn propagate_secret_from(&mut self, start_root: usize) {
+        let mut queue = vec![start_root];
+        while let Some(r) = queue.pop() {
+            let mut cur = r;
+            loop {
+                if !self.secret_propagated[cur] {
+                    self.secret_propagated[cur] = true;
+                    let plen = self.term_parents[cur].len();
+                    for idx in 0..plen {
+                        let p = self.term_parents[cur][idx];
+                        let pr = self.find(p);
+                        if !self.secret[pr].is_secret() {
+                            self.secret[pr] = SecretTaint::Secret;
+                            queue.push(pr);
+                        }
                     }
-                });
+                }
+                cur = self.next_in_class[cur];
+                if cur == r {
+                    break;
+                }
             }
-        });
-        sec
+        }
     }
 
     /// Unions `lhs` and `rhs` after a verified step, rejecting cross-sort merges.
@@ -103,6 +127,23 @@ impl EClassUnionFind {
             self.float_tainted[ra] = merged_float;
             return Ok(());
         }
+        let pub_side = if merged_secret.is_secret() {
+            if !self.secret[ra].is_secret() {
+                Some(ra)
+            } else if !self.secret[rb].is_secret() {
+                Some(rb)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ps) = pub_side {
+            self.secret[ps] = SecretTaint::Secret;
+            self.propagate_secret_from(ps);
+        }
+        let ra = self.find(lhs.0 as usize);
+        let rb = self.find(rhs.0 as usize);
         let (keep, drop) = if self.rank[ra] < self.rank[rb] {
             (rb, ra)
         } else {
@@ -112,6 +153,7 @@ impl EClassUnionFind {
             (ra, rb)
         };
         self.parent[drop] = keep;
+        self.next_in_class.swap(keep, drop);
         self.sort[keep] = merged_sort;
         self.secret[keep] = merged_secret;
         self.float_tainted[keep] = merged_float;

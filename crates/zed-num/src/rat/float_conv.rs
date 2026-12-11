@@ -169,7 +169,14 @@ fn rat_bits(r: &Rat, prec: i32, e_min: i32, e_max: i32, bias: i32, sign_bit: u32
     sign | pack_ieee_from_ratio(&mag_num, r.den_ref(), prec, e_min, e_max, bias)
 }
 
-fn pack_ieee_from_ratio(num: &Int, den: &Int, prec: i32, e_min: i32, e_max: i32, bias: i32) -> u64 {
+pub(crate) fn pack_ieee_from_ratio(
+    num: &Int,
+    den: &Int,
+    prec: i32,
+    e_min: i32,
+    e_max: i32,
+    bias: i32,
+) -> u64 {
     let inf_bits = ((e_max + bias + 1) as u64) << (prec - 1);
     let diff = num.bit_len() as i64 - den.bit_len() as i64;
     if diff > i64::from(e_max) + 1 {

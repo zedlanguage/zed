@@ -214,22 +214,27 @@ fn apply_singleton_theta(
         }
         let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
         let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
-        let inlined = inline_region_into(batch, module, idx, body, rid, Some(nid), &inputs);
-        if inlined.len() == outputs.len() + 1 {
-            for (&old_out, &new_out) in outputs.iter().zip(inlined.iter().skip(1)) {
-                batch.substitute(old_out, new_out);
-            }
-            batch.mark_dead(nid);
-            batch.record_fire(
-                nid,
-                AlgebraLawId::SingletonFold,
-                LawWitnessDetail::ControlRewrite {
-                    node: nid.0,
-                    partner: None,
-                },
-                None,
-            );
+        let arity_ok = module
+            .regions
+            .get(body)
+            .is_some_and(|r| r.results.len() == outputs.len() + 1);
+        if !arity_ok {
+            continue;
         }
+        let inlined = inline_region_into(batch, module, idx, body, rid, Some(nid), &inputs);
+        for (&old_out, &new_out) in outputs.iter().zip(inlined.iter().skip(1)) {
+            batch.substitute(old_out, new_out);
+        }
+        batch.mark_dead(nid);
+        batch.record_fire(
+            nid,
+            AlgebraLawId::SingletonFold,
+            LawWitnessDetail::ControlRewrite {
+                node: nid.0,
+                partner: None,
+            },
+            None,
+        );
     }
 }
 

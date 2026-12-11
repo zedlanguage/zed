@@ -106,33 +106,54 @@ fn head_of(expr: &ProofExpr) -> Option<HeadOp> {
 }
 
 fn var_multiplicity(root: &ProofExpr) -> FastHashMap<SymId, usize> {
+    enum Frame<'a> {
+        Enter(&'a ProofExpr),
+        Shadow(SymId),
+        Unshadow(SymId),
+    }
     let mut counts: FastHashMap<SymId, usize> = FastHashMap::default();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match node {
-            ProofExpr::Var(s) => *counts.entry(*s).or_insert(0) += 1,
-            ProofExpr::Unary { arg, .. } => stack.push(arg),
-            ProofExpr::Binary { lhs, rhs, .. } => {
-                stack.push(lhs);
-                stack.push(rhs);
+    let mut shadowed: FastHashMap<SymId, usize> = FastHashMap::default();
+    let mut stack = vec![Frame::Enter(root)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Shadow(sym) => *shadowed.entry(sym).or_insert(0) += 1,
+            Frame::Unshadow(sym) => {
+                if let Some(c) = shadowed.get_mut(&sym) {
+                    *c -= 1;
+                    if *c == 0 {
+                        shadowed.remove(&sym);
+                    }
+                }
             }
-            ProofExpr::If {
+            Frame::Enter(ProofExpr::Var(s)) => {
+                if !shadowed.contains_key(s) {
+                    *counts.entry(*s).or_insert(0) += 1;
+                }
+            }
+            Frame::Enter(ProofExpr::Unary { arg, .. }) => stack.push(Frame::Enter(arg)),
+            Frame::Enter(ProofExpr::Binary { lhs, rhs, .. }) => {
+                stack.push(Frame::Enter(lhs));
+                stack.push(Frame::Enter(rhs));
+            }
+            Frame::Enter(ProofExpr::If {
                 cond,
                 then_branch,
                 else_branch,
-            } => {
-                stack.push(cond);
-                stack.push(then_branch);
-                stack.push(else_branch);
+            }) => {
+                stack.push(Frame::Enter(cond));
+                stack.push(Frame::Enter(then_branch));
+                stack.push(Frame::Enter(else_branch));
             }
-            ProofExpr::Tuple(es) | ProofExpr::Call { args: es, .. } => {
-                stack.extend(es.iter());
+            Frame::Enter(ProofExpr::Tuple(es) | ProofExpr::Call { args: es, .. }) => {
+                stack.extend(es.iter().map(Frame::Enter));
             }
-            ProofExpr::Let { value, body, .. } => {
-                stack.push(value);
-                stack.push(body);
+            Frame::Enter(ProofExpr::Let { name, value, body }) => {
+                stack.push(Frame::Unshadow(*name));
+                stack.push(Frame::Enter(body));
+                stack.push(Frame::Shadow(*name));
+                stack.push(Frame::Enter(value));
             }
-            ProofExpr::Val(_) => {}
+            Frame::Enter(ProofExpr::Val(_)) => {}
         }
     }
     counts
@@ -230,7 +251,7 @@ fn collect_all_heads(root: &ProofExpr) -> FastHashSet<HeadOp> {
     out
 }
 
-enum AcStep<'a> {
+enum ExprStep<'a> {
     Visit(&'a ProofExpr),
     RebuildUnary(UnOp),
     RebuildBinary(BinOp),
@@ -239,80 +260,93 @@ enum AcStep<'a> {
     RebuildIf,
 }
 
-/// Strictly iterative canonical AC operand ordering (`Add`/`Mul`/`And`/`Or`/`Eq`/`Ne`).
-fn canonicalize_ac(root: &ProofExpr) -> ProofExpr {
-    let mut stack = vec![AcStep::Visit(root)];
-    let mut out: Vec<ProofExpr> = Vec::new();
-    while let Some(step) = stack.pop() {
-        match step {
-            AcStep::Visit(node) => push_ac_visit(node, &mut stack, &mut out),
-            AcStep::RebuildUnary(op) => {
-                if let Some(a) = out.pop() {
-                    out.push(ProofExpr::unary(op, a));
-                }
+fn apply_rebuild_step(step: ExprStep<'_>, sort_comm: bool, out: &mut Vec<ProofExpr>) {
+    match step {
+        ExprStep::Visit(_) => {}
+        ExprStep::RebuildUnary(op) => {
+            if let Some(a) = out.pop() {
+                out.push(ProofExpr::unary(op, a));
             }
-            AcStep::RebuildBinary(op) => {
-                if let (Some(r), Some(l)) = (out.pop(), out.pop()) {
-                    let comm = matches!(
+        }
+        ExprStep::RebuildBinary(op) => {
+            if let (Some(r), Some(l)) = (out.pop(), out.pop()) {
+                let comm = sort_comm
+                    && matches!(
                         op,
                         BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Eq | BinOp::Ne
                     );
-                    if comm && expr_digest(&r) < expr_digest(&l) {
-                        out.push(ProofExpr::binary(op, r, l));
-                    } else {
-                        out.push(ProofExpr::binary(op, l, r));
-                    }
+                if comm && expr_digest(&r) < expr_digest(&l) {
+                    out.push(ProofExpr::binary(op, r, l));
+                } else {
+                    out.push(ProofExpr::binary(op, l, r));
                 }
             }
-            AcStep::RebuildCall(func, n) => {
-                let start = out.len().saturating_sub(n);
-                let args = out.split_off(start);
-                out.push(ProofExpr::Call { func, args });
-            }
-            AcStep::RebuildTuple(n) => {
-                let start = out.len().saturating_sub(n);
-                let elems = out.split_off(start);
-                out.push(ProofExpr::Tuple(elems));
-            }
-            AcStep::RebuildIf => {
-                if let (Some(e), Some(t), Some(c)) = (out.pop(), out.pop(), out.pop()) {
-                    out.push(ProofExpr::If {
-                        cond: Box::new(c),
-                        then_branch: Box::new(t),
-                        else_branch: Box::new(e),
-                    });
-                }
+        }
+        ExprStep::RebuildCall(func, n) => {
+            let start = out.len().saturating_sub(n);
+            let args = out.split_off(start);
+            out.push(ProofExpr::Call { func, args });
+        }
+        ExprStep::RebuildTuple(n) => {
+            let start = out.len().saturating_sub(n);
+            let elems = out.split_off(start);
+            out.push(ProofExpr::Tuple(elems));
+        }
+        ExprStep::RebuildIf => {
+            if let (Some(e), Some(t), Some(c)) = (out.pop(), out.pop(), out.pop()) {
+                out.push(ProofExpr::If {
+                    cond: Box::new(c),
+                    then_branch: Box::new(t),
+                    else_branch: Box::new(e),
+                });
             }
         }
     }
-    let Some(v) = out.pop() else {
-        return root.clone();
-    };
-    v
 }
 
-fn push_ac_visit<'a>(node: &'a ProofExpr, stack: &mut Vec<AcStep<'a>>, out: &mut Vec<ProofExpr>) {
+/// Strictly iterative canonical AC operand ordering (`Add`/`Mul`/`And`/`Or`/`Eq`/`Ne`).
+fn canonicalize_ac(root: &ProofExpr) -> ProofExpr {
+    let mut stack = vec![ExprStep::Visit(root)];
+    let mut out: Vec<ProofExpr> = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            ExprStep::Visit(node) => push_expr_visit(node, &mut stack, &mut out),
+            other => apply_rebuild_step(other, true, &mut out),
+        }
+    }
+    if let Some(res) = out.pop() {
+        res
+    } else {
+        root.clone()
+    }
+}
+
+fn push_expr_visit<'a>(
+    node: &'a ProofExpr,
+    stack: &mut Vec<ExprStep<'a>>,
+    out: &mut Vec<ProofExpr>,
+) {
     match node {
         ProofExpr::Val(_) | ProofExpr::Var(_) | ProofExpr::Let { .. } => out.push(node.clone()),
         ProofExpr::Unary { op, arg } => {
-            stack.push(AcStep::RebuildUnary(*op));
-            stack.push(AcStep::Visit(arg));
+            stack.push(ExprStep::RebuildUnary(*op));
+            stack.push(ExprStep::Visit(arg));
         }
         ProofExpr::Binary { op, lhs, rhs } => {
-            stack.push(AcStep::RebuildBinary(*op));
-            stack.push(AcStep::Visit(rhs));
-            stack.push(AcStep::Visit(lhs));
+            stack.push(ExprStep::RebuildBinary(*op));
+            stack.push(ExprStep::Visit(rhs));
+            stack.push(ExprStep::Visit(lhs));
         }
         ProofExpr::Call { func, args } => {
-            stack.push(AcStep::RebuildCall(*func, args.len()));
+            stack.push(ExprStep::RebuildCall(*func, args.len()));
             for a in args.iter().rev() {
-                stack.push(AcStep::Visit(a));
+                stack.push(ExprStep::Visit(a));
             }
         }
         ProofExpr::Tuple(es) => {
-            stack.push(AcStep::RebuildTuple(es.len()));
+            stack.push(ExprStep::RebuildTuple(es.len()));
             for e in es.iter().rev() {
-                stack.push(AcStep::Visit(e));
+                stack.push(ExprStep::Visit(e));
             }
         }
         ProofExpr::If {
@@ -320,29 +354,22 @@ fn push_ac_visit<'a>(node: &'a ProofExpr, stack: &mut Vec<AcStep<'a>>, out: &mut
             then_branch,
             else_branch,
         } => {
-            stack.push(AcStep::RebuildIf);
-            stack.push(AcStep::Visit(else_branch));
-            stack.push(AcStep::Visit(then_branch));
-            stack.push(AcStep::Visit(cond));
+            stack.push(ExprStep::RebuildIf);
+            stack.push(ExprStep::Visit(else_branch));
+            stack.push(ExprStep::Visit(then_branch));
+            stack.push(ExprStep::Visit(cond));
         }
     }
 }
 
 /// Strictly iterative first-match single-step rewrite across `root`.
 fn apply_one_rewrite_iter(root: &ProofExpr, rules: &[RewriteLawSpec]) -> Option<ProofExpr> {
-    enum Step<'a> {
-        Visit(&'a ProofExpr),
-        RebuildUnary(UnOp),
-        RebuildBinary(BinOp),
-        RebuildCall(SymId, usize),
-    }
     let mut applied = false;
-    let mut stack = vec![Step::Visit(root)];
+    let mut stack = vec![ExprStep::Visit(root)];
     let mut out: Vec<ProofExpr> = Vec::new();
-
     while let Some(step) = stack.pop() {
         match step {
-            Step::Visit(node) => {
+            ExprStep::Visit(node) => {
                 if !applied {
                     for rule in rules {
                         if let Some(binding) = match_pattern(&rule.lhs, node, &rule.binders) {
@@ -358,40 +385,9 @@ fn apply_one_rewrite_iter(root: &ProofExpr, rules: &[RewriteLawSpec]) -> Option<
                         continue;
                     }
                 }
-                match node {
-                    ProofExpr::Unary { op, arg } => {
-                        stack.push(Step::RebuildUnary(*op));
-                        stack.push(Step::Visit(arg));
-                    }
-                    ProofExpr::Binary { op, lhs, rhs } => {
-                        stack.push(Step::RebuildBinary(*op));
-                        stack.push(Step::Visit(rhs));
-                        stack.push(Step::Visit(lhs));
-                    }
-                    ProofExpr::Call { func, args } => {
-                        stack.push(Step::RebuildCall(*func, args.len()));
-                        for a in args.iter().rev() {
-                            stack.push(Step::Visit(a));
-                        }
-                    }
-                    _ => out.push(node.clone()),
-                }
+                push_expr_visit(node, &mut stack, &mut out);
             }
-            Step::RebuildUnary(op) => {
-                if let Some(a) = out.pop() {
-                    out.push(ProofExpr::unary(op, a));
-                }
-            }
-            Step::RebuildBinary(op) => {
-                if let (Some(r), Some(l)) = (out.pop(), out.pop()) {
-                    out.push(ProofExpr::binary(op, l, r));
-                }
-            }
-            Step::RebuildCall(func, n) => {
-                let start = out.len().saturating_sub(n);
-                let args = out.split_off(start);
-                out.push(ProofExpr::Call { func, args });
-            }
+            other => apply_rebuild_step(other, false, &mut out),
         }
     }
     if applied { out.pop() } else { None }

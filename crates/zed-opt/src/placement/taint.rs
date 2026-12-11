@@ -213,12 +213,73 @@ fn solve_taint_bfs(total: usize, edges: &[(usize, usize)], seeds: &[usize]) -> V
     tainted
 }
 
+fn seed_subtree_values(
+    module: &ZirModule,
+    roots: &[RegionId],
+    num_vals: usize,
+    seeds: &mut Vec<usize>,
+) {
+    let mut stack: Vec<RegionId> = roots.to_vec();
+    while let Some(rid) = stack.pop() {
+        let Some(reg) = module.regions.get(rid) else {
+            continue;
+        };
+        seeds.extend(
+            reg.params
+                .iter()
+                .map(|p| p.index())
+                .filter(|&i| i < num_vals),
+        );
+        for &nid in &reg.nodes {
+            seeds.push(num_vals + nid.index());
+            seeds.extend(
+                module
+                    .node_outputs(nid)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|o| o.index())
+                    .filter(|&i| i < num_vals),
+            );
+            if let Some(node) = module.nodes.get(nid) {
+                match node.kind {
+                    NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(body),
+                    NodeKind::Gamma { branches }
+                    | NodeKind::ParBool { branches, .. }
+                    | NodeKind::ParFork { branches, .. }
+                    | NodeKind::DagSchedule {
+                        chunks: branches, ..
+                    } => {
+                        stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
+                    }
+                    NodeKind::ElseHandle {
+                        body,
+                        arms,
+                        default_arm,
+                    } => {
+                        stack.push(body);
+                        stack.extend(
+                            module
+                                .else_arms(arms)
+                                .unwrap_or(&[])
+                                .iter()
+                                .map(|a| a.handler),
+                        );
+                        stack.extend(default_arm);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Computes the exact least fixed point of the monotone `#secret` boolean
 /// taint lattice across ALL ZIR node operands, structured child regions, and
 /// `ddg_ranks` edges in strictly iterative `O(V + E)` time.
 pub(super) fn propagate_secret_taint(module: &ZirModule, config: &PlacementConfig) -> Vec<bool> {
     let n_ranks = module.ddg_ranks.len();
-    if config.cryptosafe_mode {
+    let has_crypto_pf = module.par_fork_plans.iter().any(|p| p.cryptosafe);
+    if config.cryptosafe_mode || !module.cryptosafe_funcs.is_empty() {
         return vec![true; n_ranks];
     }
     let has_full_scan_pb = module.nodes.iter_enumerated().any(|(_, n)| {
@@ -230,7 +291,7 @@ pub(super) fn propagate_secret_taint(module: &ZirModule, config: &PlacementConfi
             }
         )
     });
-    if config.secret_values.is_empty() && !has_full_scan_pb {
+    if config.secret_values.is_empty() && !has_full_scan_pb && !has_crypto_pf {
         return vec![false; n_ranks];
     }
 
@@ -255,15 +316,29 @@ pub(super) fn propagate_secret_taint(module: &ZirModule, config: &PlacementConfi
             seeds.push(sv.index());
         }
     }
-    for (nid, node) in module.nodes.iter_enumerated() {
-        if matches!(
-            node.kind,
-            NodeKind::ParBool {
-                full_scan: true,
+    for pf in &module.par_fork_plans {
+        if pf.cryptosafe && pf.node.index() < module.nodes.len() {
+            seeds.push(num_vals + pf.node.index());
+            if let Some(Node {
+                kind: NodeKind::ParFork { branches, .. },
                 ..
+            }) = module.nodes.get(pf.node)
+            {
+                let brs = module.par_fork_branches(*branches).unwrap_or(&[]);
+                seed_subtree_values(module, brs, num_vals, &mut seeds);
             }
-        ) {
+        }
+    }
+    for (nid, node) in module.nodes.iter_enumerated() {
+        if let NodeKind::ParBool {
+            full_scan: true,
+            branches,
+            ..
+        } = node.kind
+        {
             seeds.push(num_vals + nid.index());
+            let brs = module.par_bool_branches(branches).unwrap_or(&[]);
+            seed_subtree_values(module, brs, num_vals, &mut seeds);
         }
     }
 

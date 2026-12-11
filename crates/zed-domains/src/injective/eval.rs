@@ -119,49 +119,101 @@ pub(crate) fn build_tuple_witness_val(mut vals: Vec<WitnessVal>) -> WitnessVal {
     }
 }
 
-/// Evaluates a pure algebraic [`KeyExpr`] at concrete coordinate values for
-/// self-verifying every emitted [`CollisionCounterexample`].
+enum EvalStep<'a> {
+    Enter(&'a KeyExpr),
+    FinishTag(u32),
+    FinishTuple(usize),
+    FinishMod(&'a Int),
+    FinishDiv(&'a Int),
+}
+
+/// Evaluates a pure algebraic [`KeyExpr`] iteratively at concrete coordinate
+/// values for self-verifying every emitted [`CollisionCounterexample`] (zero
+/// native recursion).
 pub(crate) fn eval_key_expr(expr: &KeyExpr, coords: &[WitnessVal]) -> Option<WitnessVal> {
-    match expr {
-        KeyExpr::Coord(c) => coords.get(*c as usize).cloned(),
-        KeyExpr::ConstInt(n) => Some(WitnessVal::Int(n.clone())),
-        KeyExpr::ConstRat(r) => Some(WitnessVal::Rat(r.clone())),
-        KeyExpr::ConstTag(t) => Some(WitnessVal::Tag {
+    let mut work = vec![EvalStep::Enter(expr)];
+    let mut vals: Vec<WitnessVal> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            EvalStep::Enter(cur) => enter_eval_step(cur, coords, &mut work, &mut vals)?,
+            EvalStep::FinishTag(tag_id) => {
+                let payload = vals.pop()?;
+                vals.push(WitnessVal::Tag {
+                    tag_id,
+                    payload: Box::new(payload),
+                });
+            }
+            EvalStep::FinishTuple(len) => {
+                let start = vals.len().checked_sub(len)?;
+                let elems = vals.split_off(start);
+                vals.push(WitnessVal::Tuple(elems));
+            }
+            EvalStep::FinishMod(modulus) => {
+                let Some(WitnessVal::Int(v)) = vals.pop() else {
+                    return None;
+                };
+                vals.push(WitnessVal::Int(v.rem_positive(modulus).ok()?));
+            }
+            EvalStep::FinishDiv(divisor) => {
+                let Some(WitnessVal::Int(v)) = vals.pop() else {
+                    return None;
+                };
+                vals.push(WitnessVal::Int(v.div_euclid(divisor).ok()?));
+            }
+        }
+    }
+    vals.pop()
+}
+
+fn enter_eval_step<'a>(
+    cur: &'a KeyExpr,
+    coords: &[WitnessVal],
+    work: &mut Vec<EvalStep<'a>>,
+    vals: &mut Vec<WitnessVal>,
+) -> Option<()> {
+    match cur {
+        KeyExpr::Coord(c) => vals.push(coords.get(*c as usize)?.clone()),
+        KeyExpr::ConstInt(n) => vals.push(WitnessVal::Int(n.clone())),
+        KeyExpr::ConstRat(r) => vals.push(WitnessVal::Rat(r.clone())),
+        KeyExpr::ConstTag(t) => vals.push(WitnessVal::Tag {
             tag_id: *t,
             payload: Box::new(WitnessVal::Tuple(Vec::new())),
         }),
-        KeyExpr::Tag { tag_id, inner } => Some(WitnessVal::Tag {
-            tag_id: *tag_id,
-            payload: Box::new(eval_key_expr(inner, coords)?),
-        }),
-        KeyExpr::Tuple(elems) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for e in elems {
-                out.push(eval_key_expr(e, coords)?);
-            }
-            Some(WitnessVal::Tuple(out))
+        KeyExpr::Tag { tag_id, inner } => {
+            work.push(EvalStep::FinishTag(*tag_id));
+            work.push(EvalStep::Enter(inner));
         }
-        KeyExpr::IntLinear { terms, offset } => eval_int_linear(terms, offset, coords),
-        KeyExpr::RatLinear { terms, offset } => eval_rat_linear(terms, offset, coords),
+        KeyExpr::Tuple(elems) => {
+            work.push(EvalStep::FinishTuple(elems.len()));
+            for e in elems.iter().rev() {
+                work.push(EvalStep::Enter(e));
+            }
+        }
+        KeyExpr::IntLinear { terms, offset } => {
+            vals.push(eval_int_linear(terms, offset, coords)?);
+        }
+        KeyExpr::RatLinear { terms, offset } => {
+            vals.push(eval_rat_linear(terms, offset, coords)?);
+        }
         KeyExpr::IntPow { coord, exp } => {
             let v = coord_int(coords, *coord)?;
             let res = v
                 .pow_checked(&Int::from(u64::from(*exp)), DEFAULT_POW_MAX_BITS)
                 .ok()?;
-            Some(WitnessVal::Int(res))
+            vals.push(WitnessVal::Int(res));
         }
         KeyExpr::Mod { inner, modulus } => {
-            let v = eval_int(inner, coords)?;
-            Some(WitnessVal::Int(v.rem_positive(modulus).ok()?))
+            work.push(EvalStep::FinishMod(modulus));
+            work.push(EvalStep::Enter(inner));
         }
         KeyExpr::Div { inner, divisor } => {
-            let v = eval_int(inner, coords)?;
-            Some(WitnessVal::Int(v.div_euclid(divisor).ok()?))
+            work.push(EvalStep::FinishDiv(divisor));
+            work.push(EvalStep::Enter(inner));
         }
         KeyExpr::Piecewise { coord, branches } => {
             let v = coord_int(coords, *coord)?;
             let br = branches.iter().find(|b| b.domain.contains(v))?;
-            eval_key_expr(&br.expr, coords)
+            work.push(EvalStep::Enter(&br.expr));
         }
         KeyExpr::BitSwizzle {
             coord,
@@ -176,23 +228,17 @@ pub(crate) fn eval_key_expr(expr: &KeyExpr, coords: &[WitnessVal]) -> Option<Wit
                 basis_masks,
                 outer_affine.as_ref(),
             )?;
-            Some(WitnessVal::Int(out))
+            vals.push(WitnessVal::Int(out));
         }
         KeyExpr::VerifiedCall { .. } | KeyExpr::UniqueField { .. } | KeyExpr::Opaque { .. } => {
-            Some(WitnessVal::OpaqueVal)
+            vals.push(WitnessVal::OpaqueVal);
         }
     }
+    Some(())
 }
 
 fn coord_int(coords: &[WitnessVal], coord: u32) -> Option<&Int> {
     match coords.get(coord as usize) {
-        Some(WitnessVal::Int(v)) => Some(v),
-        _ => None,
-    }
-}
-
-fn eval_int(expr: &KeyExpr, coords: &[WitnessVal]) -> Option<Int> {
-    match eval_key_expr(expr, coords) {
         Some(WitnessVal::Int(v)) => Some(v),
         _ => None,
     }
@@ -254,7 +300,14 @@ pub(crate) fn opaque_is_invariant(expr: &KeyExpr, k1: &[WitnessVal], k2: &[Witne
             KeyExpr::VerifiedCall { args, .. } => {
                 for a in args {
                     match (eval_key_expr(a, k1), eval_key_expr(a, k2)) {
-                        (Some(v1), Some(v2)) if v1 == v2 => {}
+                        (Some(v1), Some(v2)) => {
+                            let eq = witness_val_eq(&v1, &v2);
+                            drop_witness_val_iter(v1);
+                            drop_witness_val_iter(v2);
+                            if !eq {
+                                return false;
+                            }
+                        }
                         _ => return false,
                     }
                     stack.push(a);
@@ -286,6 +339,54 @@ pub(crate) fn opaque_is_invariant(expr: &KeyExpr, k1: &[WitnessVal], k2: &[Witne
     true
 }
 
+pub(crate) fn witness_val_eq(a: &WitnessVal, b: &WitnessVal) -> bool {
+    let mut stack = vec![(a, b)];
+    while let Some((lhs, rhs)) = stack.pop() {
+        match (lhs, rhs) {
+            (
+                WitnessVal::Tag {
+                    tag_id: t1,
+                    payload: p1,
+                },
+                WitnessVal::Tag {
+                    tag_id: t2,
+                    payload: p2,
+                },
+            ) => {
+                if t1 != t2 {
+                    return false;
+                }
+                stack.push((p1, p2));
+            }
+            (WitnessVal::Tuple(xs), WitnessVal::Tuple(ys)) => {
+                if xs.len() != ys.len() {
+                    return false;
+                }
+                for pair in xs.iter().zip(ys.iter()) {
+                    stack.push(pair);
+                }
+            }
+            _ => {
+                if lhs != rhs {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn drop_witness_val_iter(val: WitnessVal) {
+    let mut stack = vec![val];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            WitnessVal::Tag { payload, .. } => stack.push(*payload),
+            WitnessVal::Tuple(elems) => stack.extend(elems),
+            _ => {}
+        }
+    }
+}
+
 /// Self-verifies `k1 != k2`, opaque invariance, and `eval(k1) == eval(k2)`.
 pub(crate) fn verify_collision_pair(
     expr: &KeyExpr,
@@ -299,7 +400,10 @@ pub(crate) fn verify_collision_pair(
     }
     let out1 = eval_key_expr(expr, &k1_vals)?;
     let out2 = eval_key_expr(expr, &k2_vals)?;
-    if out1 != out2 {
+    let eq = witness_val_eq(&out1, &out2);
+    drop_witness_val_iter(out2);
+    if !eq {
+        drop_witness_val_iter(out1);
         return None;
     }
     Some(CollisionCounterexample {

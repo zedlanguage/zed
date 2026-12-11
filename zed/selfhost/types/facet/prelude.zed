@@ -1,6 +1,6 @@
-//! Complete table of the 24 normative prelude facets (`design/04-04 §2.3`–`§2.5`).
+//! Complete table of the 25 normative prelude facets (`design/04-04 §2.3`–`§2.5`, `design/05-09 §2`).
 //!
-//! Mirrors `crates/zed-types/src/facet/prelude.rs` 1-to-1 across all 24 prelude facet descriptors, their
+//! Mirrors `crates/zed-types/src/facet/prelude.rs` 1-to-1 across all 25 prelude facet descriptors, their
 //! backing finite lattices, attachment target masks, removability flags (`units`, `order`, `names` only), and
 //! BLAKE3 content IDs.
 
@@ -38,12 +38,12 @@ import types.facet.types.{FacetKind, PrintedForm, TransferClass, facet_kind_eq};
 /// - [#evidenceFlag]: 2-element chain `"holds" < "unknown"`.
 local type PreludeLatticeKind = #trivial | #taint | #inexact | #precision | #endian | #layout | #evidenceFlag;
 
-/// Exact normative count of prelude facets in `design/04-04 §2.4` (`24`).
+/// Exact normative count of prelude facets in `design/04-04 §2.4` + `design/05-09 §2` (`25`).
 ///
 /// ## Returns
-/// Constant `24`.
+/// Constant `25`.
 prelude_facet_count() -> int {
-  24
+  25
 }
 
 /// Constructs the backing `FiniteLattice` for a prelude facet row.
@@ -176,7 +176,7 @@ local prelude_group_qfl() -> [FacetDef] {
   ]
 }
 
-/// Builds the 9 Representation (5) and Evidence (4) prelude facets.
+/// Builds the 10 Representation (5) and Evidence (5) prelude facets.
 ///
 /// ## Returns
 /// Ordered `[FacetDef]` slice for `reducer`..`injective`.
@@ -184,11 +184,14 @@ local prelude_group_re() -> [FacetDef] {
   tv = facet_target_value();
   tt = facet_target_type();
   tf = facet_target_function();
+  te = facet_target_eval();
+  tp = facet_target_port();
   td = facet_target_decl();
   vt = facet_target_union(tv, tt);
   td_u = facet_target_union(tt, td);
   vtd = u3(tv, tt, td);
   fv = facet_target_union(tf, tv);
+  iw = facet_target_union(u4(tf, te, tp, tv), td);
   [
     // Representation (5).
     mk_prelude("reducer", #semantic, #representation, false, #with, vt, #trivial),
@@ -196,10 +199,11 @@ local prelude_group_re() -> [FacetDef] {
     mk_prelude("endian", #semantic, #representation, false, #with, td_u, #endian),
     mk_prelude("layout", #hint, #representation, false, #with, vtd, #layout),
     mk_prelude("store", #hint, #representation, false, #with, vtd, #trivial),
-    // Evidence (4).
+    // Evidence (5).
     mk_prelude("associative", #evidence, #evidenceHint, false, #annotation, fv, #evidenceFlag),
     mk_prelude("commutative", #evidence, #evidenceHint, false, #annotation, fv, #evidenceFlag),
     mk_prelude("idempotent", #evidence, #evidenceHint, false, #annotation, fv, #evidenceFlag),
+    mk_prelude("idempotentWrite", #evidence, #evidenceHint, false, #annotation, iw, #evidenceFlag),
     mk_prelude("injective", #evidence, #evidenceHint, false, #annotation, fv, #evidenceFlag),
   ]
 }
@@ -228,12 +232,12 @@ local prelude_group_hints() -> [FacetDef] {
   ]
 }
 
-/// Constructs all 24 canonical prelude `FacetDef` entries (`design/04-04 §2.4`).
+/// Constructs all 25 canonical prelude `FacetDef` entries (`design/04-04 §2.4`, `design/05-09 §2`).
 ///
 /// Preserves the exact order, lattice tables, targets, and BLAKE3 `FacetId`s of Rust `prelude_facet_defs()`.
 ///
 /// ## Returns
-/// 24-element `[FacetDef]` array.
+/// 25-element `[FacetDef]` array.
 prelude_facet_defs() -> [FacetDef] {
   g1 = prelude_group_qfl();
   g2 = append_defs(g1, prelude_group_re());

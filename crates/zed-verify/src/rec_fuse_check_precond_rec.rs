@@ -21,33 +21,6 @@ pub(crate) const fn err_witness(step_index: usize, reason: &'static str) -> RecF
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "delegates to O(1)-indexed caller pair order check"
-)]
-pub(crate) fn check_caller_pair_order(
-    module: &ZirModule,
-    region_orders: &[Vec<NodeId>],
-    func_impure: &[bool],
-    caller_region: RegionId,
-    first_call: NodeId,
-    second_call: NodeId,
-    first_effect: EffectKind,
-    step_index: usize,
-) -> Result<(), RecFuseCheckError> {
-    check_caller_pair_order_pos(
-        module,
-        region_orders,
-        func_impure,
-        None,
-        caller_region,
-        first_call,
-        second_call,
-        first_effect,
-        step_index,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
     reason = "O(1) order/prefix check or linear fallback"
 )]
 pub(crate) fn check_caller_pair_order_pos(

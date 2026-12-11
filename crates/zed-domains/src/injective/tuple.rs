@@ -12,7 +12,7 @@ use crate::injective::{
     CatalogEntry, CheckMode, CollisionCounterexample, EdgeInvertibility,
     INJECTIVITY_CATALOG_VERSION, InjectivityOutcome, InjectivityWitness, KeyDomain, KeyExpr,
     WitnessDetail, WitnessVal, check_expr_for_active, dropped_or_refuse, expr_depends_on_value,
-    referenced_active_coords,
+    referenced_active_coords, wrap_singleton_tuple_outcome,
 };
 
 /// Orchestrates Entries 2, 7-unpack, 4-residue, 3-component-product, and 8-affine
@@ -35,6 +35,10 @@ pub(crate) fn check_tuple_expr(
 
     if let Some(outcome) = try_tuple_permute(&flat, active, &coord_to_active) {
         return outcome;
+    }
+    if let [single] = flat.as_slice() {
+        let sub = check_expr_for_active(single, domains, active, mode);
+        return wrap_singleton_tuple_outcome(expr, sub);
     }
     if let Some(outcome) = try_euclidean_unpack(&flat, domains, active) {
         return outcome;

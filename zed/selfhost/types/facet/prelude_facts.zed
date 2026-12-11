@@ -1,4 +1,4 @@
-//! Complete table of the 34 normative language-defined facts (`design/04-04 §2.4`).
+//! Complete table of the 35 normative language-defined facts (`design/04-04 §2.4`, `design/05-09 §2`).
 //!
 //! Mirrors `crates/zed-types/src/facet/prelude_facts.rs` 1-to-1 across all five categories (`Trust`, `Build`,
 //! `Proof`, `Numerics`, `Effects`), preserving exact target masks, `@export` sole repeatability, and
@@ -25,8 +25,8 @@ import types.facet.target.{
 /// - [#proof]: `@measure`, `@fuel`, `@decides`, `@exhaustive`, `@exact`, `@ensure`, `@invariant`,
 ///   `@equivalent`.
 /// - [#numerics]: `@approx`, `@checked`, `@exactEmulate`.
-/// - [#effects]: `@log`, `@nonblocking`, `@timeout`, `@durable`, `@target`, `@require`, `@thread`, `@after`,
-///   `@retry`, `@recovery`, `@concurrency`.
+/// - [#effects]: `@idempotentWrite`, `@log`, `@nonblocking`, `@timeout`, `@durable`, `@target`, `@require`,
+///   `@thread`, `@after`, `@retry`, `@recovery`, `@concurrency`.
 type LangFactCategory = #trust | #build | #proof | #numerics | #effects;
 
 /// Static descriptor of one language-defined fact (`design/04-04 §2.4`).
@@ -205,10 +205,10 @@ local facts_proof_numerics() -> [LangFactDef] {
   ]
 }
 
-/// Builds the 11 Effects & Runtime language-defined fact descriptors.
+/// Builds the 12 Effects & Runtime language-defined fact descriptors.
 ///
 /// ## Returns
-/// 11-element `[LangFactDef]` array (`log`..`concurrency`).
+/// 12-element `[LangFactDef]` array (`idempotentWrite`..`concurrency`).
 local facts_effects() -> [LangFactDef] {
   tv = facet_target_value();
   tf = facet_target_function();
@@ -220,8 +220,10 @@ local facts_effects() -> [LangFactDef] {
   ep = facet_target_union(te, tp);
   fp = facet_target_union(tf, tp);
   pv = facet_target_union(tp, tv);
+  iw = facet_target_union(u3(tf, te, tp), td);
   [
-    // Effects & Runtime (11).
+    // Effects & Runtime (12).
+    lf("idempotentWrite", #effects, iw, false, #none),
     lf("log", #effects, pe, false, #none),
     lf("nonblocking", #effects, fp, false, #none),
     lf("timeout", #effects, u3(te, tf, tp), false, "timeout"),
@@ -236,12 +238,12 @@ local facts_effects() -> [LangFactDef] {
   ]
 }
 
-/// Returns the canonical table of all 34 language-defined facts (`design/04-04 §2.4`).
+/// Returns the canonical table of all 35 language-defined facts (`design/04-04 §2.4`, `design/05-09 §2`).
 ///
 /// Mirrors Rust `language_defined_facts()` verbatim.
 ///
 /// ## Returns
-/// 34-element `[LangFactDef]` array.
+/// 35-element `[LangFactDef]` array.
 language_defined_facts() -> [LangFactDef] {
   g1 = facts_trust_build();
   g2 = append_lfs(g1, facts_proof_numerics());

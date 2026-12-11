@@ -1,5 +1,6 @@
-//! Sticky-atom-preserving `O(E)` RVSDG lowering for `Map` and `FunctionOverride`
-//! `patch` plans (`design/03-04 §4.5`) backing [`crate::patch_lower`].
+//! Sticky-atom-preserving `O(E)` RVSDG lowering for static `Map` `patch` plans
+//! (`design/03-04 §4.5`) backing [`crate::patch_lower`].
+//! (`FunctionOverride` plans are lowered in [`crate::patch_lower::fn_overlay`].)
 
 use zed_intern::{Interner, SymId};
 use zed_span::Span;

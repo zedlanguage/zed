@@ -308,7 +308,7 @@ pub enum DecisionListClaim {
     Idempotent,
     /// Identity `op(e, a) == a && op(a, e) == a` given explicit identity clause rank.
     Identity {
-        /// Key rank of the candidate identity element (`>= max clause key_rank`).
+        /// Key rank of the candidate identity element (`> max clause key_rank`).
         identity_rank: i64,
     },
 }

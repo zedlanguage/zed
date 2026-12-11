@@ -200,6 +200,16 @@ pub(crate) fn check_div_alone(
     active: &[u32],
     mode: CheckMode,
 ) -> InjectivityOutcome {
+    if divisor.is_zero() {
+        return InjectivityOutcome::Refused(InjectivityRefusal {
+            nearest_entry: CatalogEntry::EuclideanPackUnpack,
+            domain_refusal: Some(DomainRefusal::invalid_constraint(
+                "division witness requires a non-zero divisor",
+            )),
+            reason: "zero divisor is invalid for integer division".to_string(),
+            repair_hint: "use a non-zero integer divisor",
+        });
+    }
     if divisor == &Int::one()
         && let KeyExpr::Div { inner, .. } = expr
     {

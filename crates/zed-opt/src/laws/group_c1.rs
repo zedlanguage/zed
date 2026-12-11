@@ -110,7 +110,12 @@ fn downgrade_outer_unique_refs(module: &mut ZirModule, batch: &mut RewriteBatch,
             if let Some(node) = module.nodes.get(nid) {
                 match node.kind {
                     NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(body),
-                    NodeKind::Gamma { branches } => {
+                    NodeKind::Gamma { branches }
+                    | NodeKind::ParBool { branches, .. }
+                    | NodeKind::ParFork { branches, .. }
+                    | NodeKind::DagSchedule {
+                        chunks: branches, ..
+                    } => {
                         stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
                     }
                     NodeKind::ElseHandle {

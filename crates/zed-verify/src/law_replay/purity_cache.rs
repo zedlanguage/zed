@@ -351,13 +351,13 @@ pub(crate) fn for_each_child_region(module: &ZirModule, nid: NodeId, mut f: impl
     };
     match kind {
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => f(body),
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                f(br);
-            }
-        }
-        NodeKind::ParBool { branches, .. } => {
-            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
                 f(br);
             }
         }

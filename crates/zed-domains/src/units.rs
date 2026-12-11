@@ -289,6 +289,14 @@ pub enum UnitError {
         /// Offending point unit spelling.
         name: String,
     },
+    /// Logarithmic unit used inside a compound product, power, scaled/point declaration, or nested `log(...)` (`§4.12`).
+    #[error(
+        "logarithmic unit `{name}` cannot appear in a compound, power, scaled/point, or nested logarithmic unit"
+    )]
+    LogUnitInCompound {
+        /// Offending logarithmic unit spelling.
+        name: String,
+    },
     /// Conflicting or duplicate kind atom on one `UnitText` (`§4.2`, `§4.8`).
     #[error("unit text specifies conflicting kinds")]
     ConflictingKinds,

@@ -66,7 +66,7 @@ pub(crate) fn analyze_fptaylor_dag(dag: &FpTaylorDag) -> Result<FpTaylorReport, 
     for (idx, node) in dag.nodes.iter().enumerate() {
         let id = u32::try_from(idx).unwrap_or(u32::MAX);
         validate_node_operands(id, node)?;
-        let (er, ea) = node_rounding_params(id, node)?;
+        let (er, ea) = node_rounding_params(id, node, dag)?;
         let exact_iv = eval_exact_node(id, &node.op, &vals)?;
         if exact_iv.is_overflow() {
             return Err(overflow_err(id));
@@ -320,7 +320,23 @@ fn validate_node_operands(id: u32, node: &FpNode) -> Result<(), FpTaylorError> {
     }
 }
 
-fn node_rounding_params(id: u32, node: &FpNode) -> Result<(Dyadic, Dyadic), FpTaylorError> {
+fn neg_abs_is_lossless(src: FpFormat, dst: FpFormat) -> bool {
+    dst == FpFormat::Exact
+        || src == dst
+        || matches!(
+            (src, dst),
+            (
+                FpFormat::F16 | FpFormat::Bf16,
+                FpFormat::F32 | FpFormat::F64
+            ) | (FpFormat::F32, FpFormat::F64)
+        )
+}
+
+fn node_rounding_params(
+    id: u32,
+    node: &FpNode,
+    dag: &FpTaylorDag,
+) -> Result<(Dyadic, Dyadic), FpTaylorError> {
     if let FpFormat::Fixed(fmt) = node.format
         && !fmt.is_valid()
     {
@@ -329,7 +345,12 @@ fn node_rounding_params(id: u32, node: &FpNode) -> Result<(Dyadic, Dyadic), FpTa
             reason: "invalid Fixed(m, n) bit widths",
         });
     }
-    let free = node.is_rounding_free();
+    let free = match &node.op {
+        FpOp::Neg(a) | FpOp::Abs(a) => {
+            neg_abs_is_lossless(dag.nodes[*a as usize].format, node.format)
+        }
+        _ => node.is_rounding_free(),
+    };
     let mut rel = if free {
         Dyadic::ZERO
     } else {

@@ -1,4 +1,4 @@
-//! Public data types for Zed's fixed spec-versioned 9-entry algebraic
+//! Public data types for Zed's fixed spec-versioned 10-entry algebraic
 //! injectivity witness catalog (`R3-02a`).
 
 use zed_num::{Int, Rat};
@@ -460,7 +460,7 @@ pub struct CollisionCounterexample {
 }
 
 /// Deterministic structural refusal when injectivity cannot be proved or refuted
-/// inside the 9-entry tractable catalog.
+/// inside the 10-entry tractable catalog.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InjectivityRefusal {
     /// Nearest catalog entry that the key map failed to match.
@@ -473,13 +473,13 @@ pub struct InjectivityRefusal {
     pub repair_hint: &'static str,
 }
 
-/// Result of checking a key map against the fixed 9-entry injectivity catalog.
+/// Result of checking a key map against the fixed 10-entry injectivity catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InjectivityOutcome {
     /// Mathematically proved injective over `domains`.
     Proven(InjectivityWitness),
     /// Verified concrete counterexample proving non-injectivity on `domains`.
     Collision(CollisionCounterexample),
-    /// Deterministically refused outside the 9-entry tractable catalog.
+    /// Deterministically refused outside the 10-entry tractable catalog.
     Refused(InjectivityRefusal),
 }

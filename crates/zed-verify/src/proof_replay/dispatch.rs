@@ -225,6 +225,13 @@ fn replay_termination_cert(
             }
         }
         TerminationReplayInput::ZirModule { module, interner } => {
+            if cert.digest != subject {
+                return Err(subject_mismatch(
+                    subject,
+                    WitnessKind::TerminationCert,
+                    "TerminationCert.digest disagrees with subject_digest",
+                ));
+            }
             match verify_termination_cert_against_zir(&cert, module, interner) {
                 Ok(rep) => Ok(rep.grade),
                 Err(e) => Err(verify_err(subject, block.kind, e)),

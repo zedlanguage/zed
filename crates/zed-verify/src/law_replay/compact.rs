@@ -335,40 +335,27 @@ fn materialize_regions_and_nodes(
 
 fn remap_node_kind(
     module: &ZirModule,
-    kind: NodeKind,
+    mut kind: NodeKind,
     maps: &CompactMaps,
     out: &mut ZirModule,
 ) -> NodeKind {
     let map_r = |r: RegionId| maps.region_map[r.index()].unwrap_or(r);
-    match kind {
-        NodeKind::Lambda {
-            body,
-            param_count,
-            result_count,
-        } => NodeKind::Lambda {
-            body: map_r(body),
-            param_count,
-            result_count,
-        },
-        NodeKind::Theta { body } => NodeKind::Theta { body: map_r(body) },
-        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+    match &mut kind {
+        NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => *body = map_r(*body),
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             let start = u32::try_from(out.region_pool.len()).unwrap_or(u32::MAX);
-            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+            for &br in module.gamma_branches(*branches).unwrap_or(&[]) {
                 out.region_pool.push(map_r(br));
             }
             let len = u32::try_from(out.region_pool.len())
                 .unwrap_or(0)
                 .saturating_sub(start);
-            let branches = IdSpan::new(start, len);
-            if let NodeKind::ParBool { op, full_scan, .. } = kind {
-                NodeKind::ParBool {
-                    op,
-                    full_scan,
-                    branches,
-                }
-            } else {
-                NodeKind::Gamma { branches }
-            }
+            *branches = IdSpan::new(start, len);
         }
         NodeKind::ElseHandle {
             body,
@@ -376,7 +363,7 @@ fn remap_node_kind(
             default_arm,
         } => {
             let start = u32::try_from(out.else_arm_pool.len()).unwrap_or(u32::MAX);
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
+            for arm in module.else_arms(*arms).unwrap_or(&[]) {
                 out.else_arm_pool.push(ElseArm {
                     atom: arm.atom,
                     handler: map_r(arm.handler),
@@ -385,14 +372,13 @@ fn remap_node_kind(
             let len = u32::try_from(out.else_arm_pool.len())
                 .unwrap_or(0)
                 .saturating_sub(start);
-            NodeKind::ElseHandle {
-                body: map_r(body),
-                arms: IdSpan::new(start, len),
-                default_arm: default_arm.map(map_r),
-            }
+            *body = map_r(*body);
+            *arms = IdSpan::new(start, len);
+            *default_arm = default_arm.map(map_r);
         }
-        other => other,
+        _ => {}
     }
+    kind
 }
 
 fn remap_metadata(

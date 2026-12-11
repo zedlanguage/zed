@@ -191,9 +191,10 @@ impl<'a> EqCtx<'a> {
 
     pub(super) fn push_call_args_plain(&mut self, a1: &[CallArg], a2: &[CallArg]) -> bool {
         a1.len() == a2.len()
-            && a1.iter().zip(a2).all(|(x, y)| {
-                self.opt_sym_eq(x.label, y.label) && self.push_opt_expr(x.value, y.value)
-            })
+            && a1
+                .iter()
+                .zip(a2)
+                .all(|(x, y)| self.opt_sym_eq(x.label, y.label) && self.push_call_arg_val(x, y))
     }
 
     pub(super) fn run(&mut self) -> Result<(), AstMismatch> {

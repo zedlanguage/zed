@@ -170,7 +170,7 @@ impl CompiledUserGrammar {
                 self.push_repeat(inner, 1, sep_opt, skip_ws, f, n, c)
             }
             (RepeatKind::Optional, _) => {
-                if self.clause_contains_rule_ref(inner) {
+                if self.clause_has_rule_ref[inner.0 as usize] {
                     self.use_memo = true;
                 }
                 self.push_clause(CompiledUserClause::Optional(inner), f, n, c)
@@ -197,11 +197,8 @@ impl CompiledUserGrammar {
         n: bool,
         c: CharSet256,
     ) -> UserClauseId {
-        let sep_has_ref = match sep {
-            Some(s) => self.clause_contains_rule_ref(s),
-            None => false,
-        };
-        if self.clause_contains_rule_ref(inner) || sep_has_ref {
+        let sep_has_ref = sep.is_some_and(|s| self.clause_has_rule_ref[s.0 as usize]);
+        if self.clause_has_rule_ref[inner.0 as usize] || sep_has_ref {
             self.use_memo = true;
         }
         self.push_clause(
@@ -295,35 +292,6 @@ impl CompiledUserGrammar {
                 results.push(self.push_clause(CompiledUserClause::RuleRef(rid), f, n, c));
             }
         }
-    }
-
-    fn clause_contains_rule_ref(&self, root: UserClauseId) -> bool {
-        let mut stack = vec![root];
-        while let Some(cid) = stack.pop() {
-            match self.clauses[cid.0 as usize] {
-                CompiledUserClause::RuleRef(_) => return true,
-                CompiledUserClause::Choice { start, len, .. }
-                | CompiledUserClause::Seq { start, len, .. } => {
-                    let s = start as usize;
-                    let e = s + len as usize;
-                    stack.extend_from_slice(&self.children[s..e]);
-                }
-                CompiledUserClause::Capture { inner, .. } | CompiledUserClause::Optional(inner) => {
-                    stack.push(inner)
-                }
-                CompiledUserClause::Repeat { inner, sep, .. } => {
-                    stack.push(inner);
-                    if let Some(s) = sep {
-                        stack.push(s);
-                    }
-                }
-                CompiledUserClause::Literal { .. }
-                | CompiledUserClause::CharClass(_)
-                | CompiledUserClause::Scalar(_)
-                | CompiledUserClause::BytesLit { .. } => {}
-            }
-        }
-        false
     }
 }
 

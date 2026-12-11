@@ -420,18 +420,22 @@ fn record_node_boundary_reqs(
             default_arm,
         } => {
             record_region_io(reqs, module, body, 0, inputs, outputs);
-            let handlers = module
+            for h_rid in module
                 .else_arms(arms)
                 .unwrap_or(&[])
                 .iter()
                 .map(|a| a.handler)
-                .chain(default_arm);
-            for h_rid in handlers {
+                .chain(default_arm)
+            {
                 record_region_io(reqs, module, h_rid, 1, inputs, outputs);
             }
         }
-        NodeKind::ParBool { branches, .. } => {
-            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
+        NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                 record_region_io(reqs, module, br, 0, inputs, outputs);
             }
         }
@@ -439,9 +443,7 @@ fn record_node_boundary_reqs(
     }
 }
 
-/// Precomputes in `O(V + E)` the concrete boundary `ValueRepr` requirements
-/// (`REQ_HEAP` / `REQ_UNBOXED`) imposed on every [`ValueId`], preventing
-/// non-transitive `HeapRc ~ Mixed ~ UnboxedScalar` substitution mismatches.
+/// Precomputes in `O(V + E)` boundary `ValueRepr` requirements per [`ValueId`].
 pub(crate) fn build_boundary_repr_reqs(module: &ZirModule) -> Vec<u8> {
     let mut reqs = vec![0u8; module.values.len()];
     for (_, reg) in module.regions.iter_enumerated() {

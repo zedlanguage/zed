@@ -37,6 +37,16 @@ pub(super) fn run_rung1(
         return RungOutcome::Open;
     }
 
+    if binders.iter().any(|b| b.domain.is_empty_domain()) {
+        return RungOutcome::Proved {
+            grade: ObligationGrade::CheckedExhaustive {
+                domain_digest: compute_obligation_digest(binders, premises, goal),
+                checked_points: 0,
+            },
+            witness: None,
+        };
+    }
+
     let mut finite_binders = Vec::new();
     let mut infinite_binders = Vec::new();
     for b in binders {
@@ -72,15 +82,6 @@ pub(super) fn run_rung1(
         else {
             return RungOutcome::Open;
         };
-        if vals.is_empty() {
-            return RungOutcome::Proved {
-                grade: ObligationGrade::CheckedExhaustive {
-                    domain_digest: compute_obligation_digest(binders, premises, goal),
-                    checked_points: 0,
-                },
-                witness: None,
-            };
-        }
         domains.push(vals);
     }
 

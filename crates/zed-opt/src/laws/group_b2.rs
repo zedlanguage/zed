@@ -51,7 +51,7 @@ fn try_map_reduce_one(
 ) {
     let inputs = module.node_inputs(nid).unwrap_or(&[]).to_vec();
     let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
-    let Some(r_nid) = (inputs.len() >= 3 && outputs.len() == 1)
+    let Some(r_nid) = (inputs.len() >= 4 && outputs.len() == 1)
         .then(|| idx.producer(inputs[0]))
         .flatten()
     else {
@@ -75,6 +75,9 @@ fn try_map_reduce_one(
     let Some(orig_flags) = const_i64(module, idx, inputs[1]) else {
         return;
     };
+    if (orig_flags & 16) == 0 {
+        return;
+    }
     if !is_identity_lambda(module, idx, r_in[2]) && (orig_flags & SCAN_STRATEGY_MASK) != 0 {
         return;
     }
@@ -144,6 +147,7 @@ fn is_map_reduce_eligible(
         && lambda_arity(module, idx, r_in[2]) == Some((1, 1))
         && lambda_body_of(module, idx, r_in[2]).is_some_and(|b| region_cannot_fail(module, idx, b))
         && is_pure_total_lambda_val(module, idx, inputs[2])
+        && lambda_arity(module, idx, inputs[2]) == Some((2, 1))
         && debug_filter_allows(AlgebraLawId::MapReduceFusion, &[spans.0, spans.1], config)
 }
 

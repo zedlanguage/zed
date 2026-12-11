@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_intern::SymId;
+use zed_intern::{SymId, SymMap, SymSet};
 use zed_span::Span;
 
 use super::{AstArena, Decl, DeclId, ExprId, InterfaceMember, Param, TypeId, insert_sorted_kv};
@@ -86,30 +86,36 @@ impl AstArena {
             .map_or(&[], |idx| self.spec_meta.struct_laws[idx].1.as_slice())
     }
 
-    /// Collects all `(field_name, field_ty)` pairs declared directly or
-    /// transitively via same-unit `import` clauses on `interface root_iface`,
-    /// strictly iteratively and cycle-safely.
-    #[must_use]
-    pub fn inherited_interface_fields(&self, root_iface: SymId) -> Vec<(SymId, TypeId)> {
-        let mut by_name = std::collections::BTreeMap::new();
+    fn build_interface_map(&self) -> SymMap<DeclId> {
+        let mut by_name = SymMap::new();
         for raw in 0..self.decl_count() {
             let mut id = DeclId(raw as u32);
             while let Some(Decl::Annotated { decl, .. }) = self.decl(id) {
                 id = *decl;
             }
-            if let Some(Decl::Interface { name, .. }) = self.decl(id) {
-                by_name.entry(*name).or_insert(id);
+            if let Some(Decl::Interface { name, .. }) = self.decl(id)
+                && !by_name.contains_key(*name)
+            {
+                by_name.insert(*name, id);
             }
         }
-        let mut visited = std::collections::BTreeSet::new();
-        let mut seen_fields = std::collections::BTreeSet::new();
-        let mut out = Vec::new();
+        by_name
+    }
+
+    fn collect_inherited_interface_fields(
+        &self,
+        by_name: &SymMap<DeclId>,
+        root_iface: SymId,
+        visited: &mut SymSet,
+        seen_fields: &mut SymSet,
+        out: &mut Vec<(SymId, TypeId)>,
+    ) {
         let mut work = vec![root_iface];
         while let Some(cur) = work.pop() {
             if !visited.insert(cur) {
                 continue;
             }
-            let Some(&did) = by_name.get(&cur) else {
+            let Some(&did) = by_name.get(cur) else {
                 continue;
             };
             let Some(Decl::Interface { members, .. }) = self.decl(did) else {
@@ -131,6 +137,24 @@ impl AstArena {
                 }
             }
         }
+    }
+
+    /// Collects all `(field_name, field_ty)` pairs declared directly or
+    /// transitively via same-unit `import` clauses on `interface root_iface`,
+    /// strictly iteratively and cycle-safely.
+    #[must_use]
+    pub fn inherited_interface_fields(&self, root_iface: SymId) -> Vec<(SymId, TypeId)> {
+        let by_name = self.build_interface_map();
+        let mut visited = SymSet::new();
+        let mut seen_fields = SymSet::new();
+        let mut out = Vec::new();
+        self.collect_inherited_interface_fields(
+            &by_name,
+            root_iface,
+            &mut visited,
+            &mut seen_fields,
+            &mut out,
+        );
         out
     }
 
@@ -142,22 +166,36 @@ impl AstArena {
         &self,
         members: &[InterfaceMember],
     ) -> Vec<(SymId, TypeId, Span)> {
-        let mut seen: std::collections::BTreeSet<SymId> = members
+        let mut seen = SymSet::new();
+        for m in members {
+            if let InterfaceMember::Field { name, .. } = m {
+                seen.insert(*name);
+            }
+        }
+        let has_imports = members
             .iter()
-            .filter_map(|m| match m {
-                InterfaceMember::Field { name, .. } => Some(*name),
-                _ => None,
-            })
-            .collect();
+            .any(|m| matches!(m, InterfaceMember::Import { path, .. } if path.len() == 1));
+        if !has_imports {
+            return Vec::new();
+        }
+        let by_name = self.build_interface_map();
+        let mut visited = SymSet::new();
         let mut out = Vec::new();
+        let mut inherited = Vec::new();
         for m in members {
             if let InterfaceMember::Import { path, span, .. } = m
                 && let [target] = path.as_slice()
             {
-                for (fname, fty) in self.inherited_interface_fields(*target) {
-                    if seen.insert(fname) {
-                        out.push((fname, fty, *span));
-                    }
+                inherited.clear();
+                self.collect_inherited_interface_fields(
+                    &by_name,
+                    *target,
+                    &mut visited,
+                    &mut seen,
+                    &mut inherited,
+                );
+                for (fname, fty) in inherited.drain(..) {
+                    out.push((fname, fty, *span));
                 }
             }
         }

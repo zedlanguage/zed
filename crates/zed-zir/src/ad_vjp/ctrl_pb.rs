@@ -57,7 +57,7 @@ pub(crate) fn emit_pullback_lambda(
         } else {
             CotanVal::Unit
         };
-        cotans.seed(rv, cv, cty);
+        cotans.add_contrib(st, pb_rid, rv, cv, cty, span);
     }
     run_reverse_nodes(st, &rcx, orig_nodes, &fwd.local_cap_lambdas, &mut cotans)?;
 

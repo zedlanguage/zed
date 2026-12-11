@@ -17,12 +17,35 @@ pub(super) fn eval_prim(
         (PrimOp::Add, [VmVal::Int(a), VmVal::Int(b)]) => Ok(a
             .checked_add(*b)
             .map_or(VmVal::Atom(atom_map.overflow_sym), VmVal::Int)),
+        (PrimOp::Sub, [VmVal::Int(a), VmVal::Int(b)]) => Ok(a
+            .checked_sub(*b)
+            .map_or(VmVal::Atom(atom_map.overflow_sym), VmVal::Int)),
         (PrimOp::Mul, [VmVal::Int(a), VmVal::Int(b)]) => Ok(a
             .checked_mul(*b)
             .map_or(VmVal::Atom(atom_map.overflow_sym), VmVal::Int)),
+        (PrimOp::Div, [VmVal::Int(a), VmVal::Int(b)]) => {
+            if *b == 0 {
+                return Err(eval_err("division by zero in patch VM"));
+            }
+            Ok(a.checked_div_euclid(*b)
+                .map_or(VmVal::Atom(atom_map.overflow_sym), VmVal::Int))
+        }
+        (PrimOp::Mod, [VmVal::Int(a), VmVal::Int(b)]) => {
+            if *b == 0 {
+                return Err(eval_err("modulo by zero in patch VM"));
+            }
+            Ok(a.checked_rem_euclid(*b)
+                .map_or(VmVal::Atom(atom_map.overflow_sym), VmVal::Int))
+        }
+        (PrimOp::Neg, [VmVal::Int(a)]) => Ok(a
+            .checked_neg()
+            .map_or(VmVal::Atom(atom_map.overflow_sym), VmVal::Int)),
         (PrimOp::Eq, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a == b)),
+        (PrimOp::Ne, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a != b)),
         (PrimOp::Lt, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a < b)),
         (PrimOp::Le, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a <= b)),
+        (PrimOp::Gt, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a > b)),
+        (PrimOp::Ge, [VmVal::Int(a), VmVal::Int(b)]) => Ok(VmVal::Bool(a >= b)),
         (PrimOp::And, [VmVal::Bool(a), VmVal::Bool(b)]) => Ok(VmVal::Bool(*a && *b)),
         (PrimOp::Or, [VmVal::Bool(a), VmVal::Bool(b)]) => Ok(VmVal::Bool(*a || *b)),
         (PrimOp::Not, [VmVal::Bool(a)]) => Ok(VmVal::Bool(!*a)),

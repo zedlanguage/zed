@@ -116,7 +116,7 @@ impl CompiledUserGrammar {
                 name: root_rule.to_owned(),
             });
         };
-        if input.len() >= u32::MAX as usize {
+        if input.len() > i32::MAX as usize {
             return Err(GrammarExecError::InputTooLarge { len: input.len() });
         }
 

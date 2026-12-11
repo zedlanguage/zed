@@ -242,7 +242,7 @@ fn extract_gen_theta_step(
                         if sins.len() == 3
                             && peel_load_param(module, &summary.def_node, sins[0]) == p_gs
                             && match_int_const(module, &summary.def_node, sins[1])
-                                == Some(slot_idx as i64) =>
+                                == i64::try_from(slot_idx).ok() =>
                     {
                         Some(peel_load_param(module, &summary.def_node, sins[2]))
                     }
@@ -409,7 +409,7 @@ fn is_array_get_slot(
         node_kind(module, nid) == Some(NodeKind::Prim(PrimOp::ArrayGet))
             && ins.len() == 2
             && peel_load_param(module, def_node, ins[0]) == arr_val
-            && match_int_const(module, def_node, ins[1]) == Some(slot_idx as i64)
+            && match_int_const(module, def_node, ins[1]) == i64::try_from(slot_idx).ok()
     })
 }
 

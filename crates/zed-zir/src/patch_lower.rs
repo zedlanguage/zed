@@ -108,6 +108,11 @@ pub fn lower_patch_plan_to_zir(
         oob: interner.intern("outOfBounds"),
         custom: BTreeMap::new(),
     };
+    for edit in &plan.edits {
+        if let Some(PatchUpdateOp::EmitFailureAtom(id)) = edit.update_op {
+            let _ = atoms.intern_custom(id, interner);
+        }
+    }
     let driver_fn = if let Some(spec) = plan.dynamic_delta {
         if plan.target_kind == PatchTargetKind::FunctionOverride {
             return Err(PatchPlanError::InvalidDynamicPatch {
@@ -373,6 +378,14 @@ fn fold_slot_update(
     (outs[0], outs[1])
 }
 
+fn union_or_single(mut members: Vec<ZirType>) -> ZirType {
+    if members.len() == 1 {
+        members.swap_remove(0)
+    } else {
+        ZirType::Union(members)
+    }
+}
+
 pub(crate) fn elem_val_fact(plan: &PatchPlan, atoms: &LowerAtoms) -> EdgeFact {
     let mut members = vec![plan.val_ty.clone()];
     if plan.domain_prune.may_emit_exists {
@@ -381,12 +394,10 @@ pub(crate) fn elem_val_fact(plan: &PatchPlan, atoms: &LowerAtoms) -> EdgeFact {
     if plan.domain_prune.may_emit_missing {
         members.push(ZirType::Atom(Some(atoms.missing)));
     }
-    let ty = if members.len() == 1 {
-        plan.val_ty.clone()
-    } else {
-        ZirType::Union(members)
-    };
-    pure_fact(ty, CostHint::Constant(1))
+    for &sym in atoms.custom.values() {
+        members.push(ZirType::Atom(Some(sym)));
+    }
+    pure_fact(union_or_single(members), CostHint::Constant(1))
 }
 
 pub(crate) fn collection_type(plan: &PatchPlan, atoms: &LowerAtoms) -> ZirType {
@@ -415,12 +426,7 @@ pub(crate) fn result_fact(plan: &PatchPlan, coll_ty: &ZirType, atoms: &LowerAtom
     {
         members.push(ZirType::Atom(Some(atoms.missing)));
     }
-    let ty = if members.len() == 1 {
-        coll_ty.clone()
-    } else {
-        ZirType::Union(members)
-    };
-    pure_fact(ty, CostHint::Linear)
+    pure_fact(union_or_single(members), CostHint::Linear)
 }
 
 pub(crate) fn pure_fact(ty: ZirType, cost: CostHint) -> EdgeFact {

@@ -62,7 +62,17 @@ fn try_lookup_group_one(
     else {
         return;
     };
+    let key_float = module
+        .edge_fact(inputs[1])
+        .is_some_and(|f| type_may_contain_float(&f.ty))
+        || module.edge_fact(g_in[1]).is_some_and(|f| match &f.ty {
+            ZirType::Function { results, .. } => {
+                results.first().is_some_and(type_may_contain_float)
+            }
+            _ => false,
+        });
     let eligible = !batch.is_dead(grp_nid)
+        && !key_float
         && module
             .nodes
             .get(grp_nid)
@@ -265,4 +275,22 @@ fn emit_group_eq_pred(
             sp_get,
         )
         .1
+}
+
+fn type_may_contain_float(ty: &ZirType) -> bool {
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ZirType::F64 | ZirType::F32 | ZirType::Unknown => return true,
+            ZirType::Tuple(es) | ZirType::Union(es) => stack.extend(es.iter()),
+            ZirType::Record(fs) => stack.extend(fs.iter().map(|(_, t)| t)),
+            ZirType::Array(e) | ZirType::Set(e) | ZirType::Range(e) => stack.push(e),
+            ZirType::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
+            _ => {}
+        }
+    }
+    false
 }

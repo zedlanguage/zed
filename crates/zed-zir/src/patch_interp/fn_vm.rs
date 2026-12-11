@@ -5,8 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zed_intern::SymId;
 
-use crate::ir::{ConstVal, RegionId, ZirModule};
-use crate::patch::{EvalFunctionOverlay, EvalFunctionSlot, PatchEditSpec};
+use crate::ir::{ConstVal, NodeKind, PrimOp, RegionId, ZirModule};
+use crate::patch::{
+    EvalFunctionOverlay, EvalFunctionSlot, PatchEditSpec, PatchOpKind, PatchTargetKind,
+};
 use crate::patch_eval::{
     PATCH_EVAL_ATOM_OVERFLOW, PatchEvalAtoms, PatchEvalInput, PatchEvalResult, PatchEvalVal,
 };
@@ -35,6 +37,11 @@ impl InterpAtomMap {
         }
         for (_, cv) in module.consts.iter_enumerated() {
             if let ConstVal::Atom(sym) = cv {
+                max_sym = max_sym.max(sym.0);
+            }
+        }
+        for (_, node) in module.nodes.iter_enumerated() {
+            if let NodeKind::Prim(PrimOp::AtomIs(sym)) = node.kind {
                 max_sym = max_sym.max(sym.0);
             }
         }
@@ -219,5 +226,119 @@ fn collect_deferred_groups(
         overrides
             .entry(key)
             .or_insert_with(|| EvalFunctionSlot::Deferred(edits[start..i].to_vec()));
+    }
+}
+
+pub(super) fn encode_eval_input(
+    lowered: &PatchLoweredIr,
+    input: &PatchEvalInput,
+    atom_map: &mut InterpAtomMap,
+) -> Result<VmVal, PatchPlanError> {
+    match (lowered.plan.target_kind, input) {
+        (PatchTargetKind::Map, PatchEvalInput::Map(m)) => {
+            let mut map = BTreeMap::new();
+            for (&k, &v) in m {
+                map.insert(k, eval_val_to_vm(v, atom_map));
+            }
+            Ok(VmVal::Map(map))
+        }
+        (
+            PatchTargetKind::FunctionOverride,
+            PatchEvalInput::FunctionOverride {
+                base,
+                divergent_keys,
+            },
+        ) => Ok(encode_fn_input(
+            base,
+            divergent_keys,
+            lowered.missing_atom,
+            atom_map,
+        )),
+        (PatchTargetKind::RankArray, PatchEvalInput::RankArray(xs)) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for &v in xs {
+                out.push(eval_val_to_vm(v, atom_map));
+            }
+            Ok(VmVal::Array(out))
+        }
+        (PatchTargetKind::Seq, PatchEvalInput::Seq(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            let mut seen = BTreeSet::new();
+            let check_unique = lowered.plan.dynamic_delta.is_none();
+            for &(k, v) in items {
+                if check_unique && !seen.insert(k) {
+                    return Err(eval_err("duplicate origin key in input Seq"));
+                }
+                out.push(VmVal::Tuple(vec![
+                    VmVal::Int(k),
+                    eval_val_to_vm(v, atom_map),
+                ]));
+            }
+            Ok(VmVal::Array(out))
+        }
+        _ => Err(eval_err(
+            "lowered patch VM input does not match target_kind",
+        )),
+    }
+}
+
+pub(super) fn decode_eval_output(
+    module: &ZirModule,
+    out: &VmVal,
+    lowered: &PatchLoweredIr,
+    input: &PatchEvalInput,
+    atom_map: InterpAtomMap,
+    atoms: PatchEvalAtoms,
+) -> Result<PatchEvalResult, PatchPlanError> {
+    if let VmVal::Atom(sym) = *out {
+        if sym == lowered.oob_atom {
+            return Ok(PatchEvalResult::OutOfBounds(atoms.out_of_bounds));
+        }
+        if sym == lowered.missing_atom {
+            return Ok(PatchEvalResult::MissingOrigin(atoms.missing));
+        }
+        return Err(eval_err(
+            "unexpected top-level atom from lowered patch driver",
+        ));
+    }
+    match (lowered.plan.target_kind, out) {
+        (PatchTargetKind::Map, VmVal::Map(m)) => {
+            let mut decoded = BTreeMap::new();
+            for (&k, v) in m {
+                decoded.insert(k, vm_to_eval_val(v, &atom_map)?);
+            }
+            Ok(PatchEvalResult::Map(decoded))
+        }
+        (PatchTargetKind::FunctionOverride, _) => {
+            decode_fn_overlay(module, lowered, input, out, atom_map, atoms)
+        }
+        (PatchTargetKind::RankArray, VmVal::Array(xs)) => {
+            let mut decoded = Vec::with_capacity(xs.len());
+            for v in xs {
+                decoded.push(vm_to_eval_val(v, &atom_map)?);
+            }
+            Ok(PatchEvalResult::RankArray(decoded))
+        }
+        (PatchTargetKind::Seq, VmVal::Array(xs)) => {
+            let mut decoded = Vec::with_capacity(xs.len());
+            let mut seen = BTreeSet::new();
+            let check_unique =
+                lowered.plan.dynamic_delta.is_none() && lowered.plan.op_kind == PatchOpKind::Splice;
+            for item in xs {
+                let VmVal::Tuple(parts) = item else {
+                    return Err(eval_err("expected (key, val) tuple in Seq driver output"));
+                };
+                let [VmVal::Int(k), val] = parts.as_slice() else {
+                    return Err(eval_err("expected (Int, val) 2-tuple in Seq driver output"));
+                };
+                if check_unique && !seen.insert(*k) {
+                    return Err(eval_err("Seq splice insert collided with kept origin key"));
+                }
+                let v = vm_to_eval_val(val, &atom_map)?;
+                decoded.push((*k, v));
+            }
+            Ok(PatchEvalResult::Seq(decoded))
+        }
+        _ => Err(eval_err("lowered patch driver output kind mismatch")),
     }
 }

@@ -2,15 +2,100 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use zed_hash::FastHashMap;
+
 use crate::ir::{NodeId, RegionId, ValueId, ZirModule};
 use crate::rc_borrow::BorrowPlan;
-use crate::rc_liveness::{LastUseSite, ModuleLiveness};
+use crate::rc_liveness::{LastUseSite, ModuleLiveness, collect_child_regions};
 use crate::rc_outcomes::{GammaTagGuard, ModuleOutcomes};
 use crate::rc_plan::OwnershipMode;
 use crate::rc_restitute_plan::{
-    RestituteEntry, RestitutionPlan, is_live_after_in, node_children_mention,
-    register_restituted_call,
+    RestituteEntry, RestitutionPlan, is_live_after_in, register_restituted_call,
 };
+
+/// Per-region `O(V + E)` schedule and value-use index for non-interference
+/// queries between `source_node` and a `Gamma` tag guard (`O(log deg)` per check).
+pub(crate) struct RegionUseIndex {
+    pos_of: FastHashMap<NodeId, usize>,
+    child_owner_pos: FastHashMap<RegionId, usize>,
+    direct_uses: FastHashMap<ValueId, Vec<usize>>,
+    child_uses: FastHashMap<ValueId, Vec<usize>>,
+}
+
+impl RegionUseIndex {
+    pub(crate) fn build(module: &ZirModule, node_order: &[NodeId]) -> Self {
+        let mut pos_of = FastHashMap::default();
+        pos_of.reserve(node_order.len());
+        let mut child_owner_pos = FastHashMap::default();
+        let mut direct_uses: FastHashMap<ValueId, Vec<usize>> = FastHashMap::default();
+        let mut children = Vec::new();
+        for (pos, &nid) in node_order.iter().enumerate() {
+            pos_of.insert(nid, pos);
+            for &iv in module.node_inputs(nid).unwrap_or(&[]) {
+                let list = direct_uses.entry(iv).or_default();
+                if list.last() != Some(&pos) {
+                    list.push(pos);
+                }
+            }
+            if let Some(node) = module.nodes.get(nid) {
+                children.clear();
+                let _ = collect_child_regions(module, node.kind, &mut children);
+                for &c in &children {
+                    child_owner_pos.insert(c, pos);
+                }
+            }
+        }
+        Self {
+            pos_of,
+            child_owner_pos,
+            direct_uses,
+            child_uses: FastHashMap::default(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pos_of(&self, nid: NodeId) -> Option<usize> {
+        self.pos_of.get(&nid).copied()
+    }
+
+    pub(crate) fn used_strictly_between(
+        &mut self,
+        rid: RegionId,
+        liveness: &ModuleLiveness,
+        vid: ValueId,
+        src_pos: usize,
+        gamma_pos: usize,
+    ) -> bool {
+        if self
+            .direct_uses
+            .get(&vid)
+            .is_some_and(|ps| has_pos_between(ps, src_pos, gamma_pos))
+        {
+            return true;
+        }
+        if self.child_owner_pos.is_empty() {
+            return false;
+        }
+        let child_owner_pos = &self.child_owner_pos;
+        let ps = self.child_uses.entry(vid).or_insert_with(|| {
+            let hits = liveness.collect_child_uses_for_tracked(rid, &[vid]);
+            let mut positions: Vec<usize> = hits
+                .keys()
+                .filter_map(|c| child_owner_pos.get(c).copied())
+                .collect();
+            positions.sort_unstable();
+            positions.dedup();
+            positions
+        });
+        has_pos_between(ps, src_pos, gamma_pos)
+    }
+}
+
+#[inline]
+fn has_pos_between(positions: &[usize], lo_excl: usize, hi_excl: usize) -> bool {
+    let idx = positions.partition_point(|&p| p <= lo_excl);
+    positions.get(idx).is_some_and(|&p| p < hi_excl)
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -25,7 +110,7 @@ pub(crate) fn try_gamma_tag_restitution(
     guard: GammaTagGuard,
     brs: &[RegionId],
     gamma_inputs: &[ValueId],
-    node_order: &[NodeId],
+    use_idx: &mut RegionUseIndex,
     owned_in_rid: &BTreeSet<ValueId>,
     outer_last: &BTreeMap<ValueId, LastUseSite>,
     liveness: &ModuleLiveness,
@@ -51,7 +136,7 @@ pub(crate) fn try_gamma_tag_restitution(
             src_inputs,
             &src_modes,
             gamma_inputs,
-            node_order,
+            use_idx,
             owned_in_rid,
             outer_last,
             liveness,
@@ -141,7 +226,7 @@ fn is_gamma_slot_eligible(
     src_inputs: &[ValueId],
     src_modes: &[OwnershipMode],
     gamma_inputs: &[ValueId],
-    node_order: &[NodeId],
+    use_idx: &mut RegionUseIndex,
     owned_in_rid: &BTreeSet<ValueId>,
     outer_last: &BTreeMap<ValueId, LastUseSite>,
     liveness: &ModuleLiveness,
@@ -161,26 +246,7 @@ fn is_gamma_slot_eligible(
     if outcomes.node_untouched_tags(module, guard.source_node, slot) != vec![guard.tag] {
         return false;
     }
-    !value_used_in_slice(
-        module,
-        liveness,
-        &node_order[src_pos + 1..gamma_pos as usize],
-        v,
-    )
-}
-
-fn value_used_in_slice(
-    module: &ZirModule,
-    liveness: &ModuleLiveness,
-    nodes: &[NodeId],
-    vid: ValueId,
-) -> bool {
-    nodes.iter().any(|&nid| {
-        module
-            .node_inputs(nid)
-            .is_some_and(|ins| ins.contains(&vid))
-            || node_children_mention(module, liveness, nid, vid)
-    })
+    !use_idx.used_strictly_between(rid, liveness, v, src_pos, gamma_pos as usize)
 }
 
 fn record_gamma_restitute_outer(

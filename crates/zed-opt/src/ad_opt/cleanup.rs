@@ -386,16 +386,14 @@ fn has_atom_union(ty: &ZirType) -> bool {
     let mut stack = vec![ty];
     while let Some(cur) = stack.pop() {
         match cur {
-            ZirType::Atom(_) => return true,
-            ZirType::Union(ms) => {
-                if ms.iter().any(|m| matches!(m, ZirType::Atom(_))) {
-                    return true;
-                }
-                stack.extend(ms.iter());
-            }
-            ZirType::Tuple(es) => stack.extend(es.iter()),
+            ZirType::Atom(_) | ZirType::Unknown => return true,
+            ZirType::Union(ms) | ZirType::Tuple(ms) => stack.extend(ms.iter()),
             ZirType::Record(fs) => stack.extend(fs.iter().map(|(_, t)| t)),
-            ZirType::Array(e) => stack.push(e),
+            ZirType::Array(e) | ZirType::Set(e) | ZirType::Range(e) => stack.push(e),
+            ZirType::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
             _ => {}
         }
     }

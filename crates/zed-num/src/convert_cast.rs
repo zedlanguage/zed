@@ -4,14 +4,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
-
 use num_bigint::{BigInt, BigUint, Sign};
-use num_integer::Integer;
 use num_traits::{ToPrimitive, Zero};
 
 use crate::int::Int;
-use crate::rat::Rat;
+use crate::rat::{Rat, pack_ieee_from_ratio};
 
 /// Truncates any finite IEEE 754 `f64` toward zero into an exact unbounded [`Int`].
 ///
@@ -70,21 +67,18 @@ pub fn rat_to_int_trunc(value: &Rat) -> Int {
 }
 
 /// Converts an exact canonical [`Rat`] to IEEE 754 `f64` with exact
-/// round-to-nearest-ties-to-even (handling subnormals, ties, and overflow).
+/// round-to-nearest-ties-to-even (handling subnormals, ties, and overflow in
+/// `O(bit_len)` time, with `O(1)` zero-shift exit for out-of-range exponents).
 #[must_use]
 pub fn rat_to_f64_round(value: &Rat) -> f64 {
-    let num = value.num().as_bigint();
-    let den = value.den().as_bigint();
-    f64::from_bits(rat_to_ieee_bits(&num, &den, 53, 1023, 1023))
+    value.to_f64_rne()
 }
 
 /// Converts an exact canonical [`Rat`] to IEEE 754 `f32` with exact
-/// round-to-nearest-ties-to-even (single rounding).
+/// round-to-nearest-ties-to-even (single rounding, `O(bit_len)` time).
 #[must_use]
 pub fn rat_to_f32_round(value: &Rat) -> f32 {
-    let num = value.num().as_bigint();
-    let den = value.den().as_bigint();
-    f32::from_bits(rat_to_ieee_bits(&num, &den, 24, 127, 127) as u32)
+    value.to_f32_rne()
 }
 
 /// Parses a strict base-10 integer string for `int(s: Utf8String)`
@@ -177,18 +171,21 @@ pub fn parse_f64_str(raw: &str) -> Option<f64> {
         net_exp += 1;
     }
     let mag = BigUint::parse_bytes(&digits, 10)?;
-    let sign = if neg { Sign::Minus } else { Sign::Plus };
     let (num, den) = if net_exp >= 0 {
         let p = BigUint::from(10u8).pow(net_exp as u32);
-        (BigInt::from_biguint(sign, mag * p), BigInt::from(1u8))
+        (
+            Int::from_bigint(BigInt::from_biguint(Sign::Plus, mag * p)),
+            Int::one(),
+        )
     } else {
         let p = BigUint::from(10u8).pow((-net_exp) as u32);
         (
-            BigInt::from_biguint(sign, mag),
-            BigInt::from_biguint(Sign::Plus, p),
+            Int::from_bigint(BigInt::from_biguint(Sign::Plus, mag)),
+            Int::from_bigint(BigInt::from_biguint(Sign::Plus, p)),
         )
     };
-    let val = f64::from_bits(rat_to_ieee_bits(&num, &den, 53, 1023, 1023));
+    let sign = if neg { 1u64 << 63 } else { 0 };
+    let val = f64::from_bits(sign | pack_ieee_from_ratio(&num, &den, 53, -1022, 1023, 1023));
     val.is_finite().then_some(val)
 }
 
@@ -233,7 +230,7 @@ fn parse_opt_dec_exp(bytes: &[u8], i: &mut usize) -> Option<i64> {
     let start = *i;
     let mut mag: i64 = 0;
     while *i < bytes.len() && bytes[*i].is_ascii_digit() {
-        mag = (mag * 10 + i64::from(bytes[*i] - b'0')).min(1_000_000);
+        mag = (mag * 10 + i64::from(bytes[*i] - b'0')).min(1_000_000_000);
         *i += 1;
     }
     if *i == start {
@@ -300,76 +297,6 @@ fn biguint_to_ieee_bits(abs: &BigUint, neg: bool, sig_bits: u32, max_exp: i32, b
     }
     let frac_mask = (1u64 << (sig_bits - 1)) - 1;
     pack_ieee_bits(neg, exp + bias as u64, mant & frac_mask, sig_bits, exp_bits)
-}
-
-fn rat_to_ieee_bits(num: &BigInt, den: &BigInt, sig_bits: u32, max_exp: i32, bias: i32) -> u64 {
-    let exp_bits = if sig_bits == 53 { 11 } else { 8 };
-    let inf_exp = (1u64 << exp_bits) - 1;
-    if num.is_zero() {
-        return 0;
-    }
-    let neg = num.sign() == Sign::Minus;
-    let abs_num = num.magnitude();
-    let abs_den = den.magnitude();
-    let mut exp = abs_num.bits() as i64 - abs_den.bits() as i64;
-    let less_than_pow = if exp >= 0 {
-        *abs_num < (abs_den << (exp as usize))
-    } else {
-        (abs_num << ((-exp) as usize)) < *abs_den
-    };
-    if less_than_pow {
-        exp -= 1;
-    }
-    if exp > i64::from(max_exp) {
-        return pack_ieee_bits(neg, inf_exp, 0, sig_bits, exp_bits);
-    }
-    let min_normal = 1 - i64::from(bias);
-    let min_sub = min_normal - i64::from(sig_bits - 1);
-    if exp < min_sub - 1 {
-        return pack_ieee_bits(neg, 0, 0, sig_bits, exp_bits);
-    }
-    let is_subnormal = exp < min_normal;
-    let shift = if is_subnormal {
-        -min_sub
-    } else {
-        i64::from(sig_bits - 1) - exp
-    };
-    let (scaled_num, scaled_den) = if shift >= 0 {
-        (abs_num << (shift as usize), abs_den.clone())
-    } else {
-        (abs_num.clone(), abs_den << ((-shift) as usize))
-    };
-    let (q, r) = scaled_num.div_rem(&scaled_den);
-    let mut mant = q.to_u64().unwrap_or(0);
-    let round_up = match (&r << 1usize).cmp(&scaled_den) {
-        Ordering::Greater => true,
-        Ordering::Equal => (mant & 1) == 1,
-        Ordering::Less => false,
-    };
-    if round_up {
-        mant += 1;
-    }
-    let frac_mask = (1u64 << (sig_bits - 1)) - 1;
-    if is_subnormal {
-        if mant == (1u64 << (sig_bits - 1)) {
-            return pack_ieee_bits(neg, 1, 0, sig_bits, exp_bits);
-        }
-        return pack_ieee_bits(neg, 0, mant & frac_mask, sig_bits, exp_bits);
-    }
-    if mant == (1u64 << sig_bits) {
-        mant >>= 1;
-        exp += 1;
-        if exp > i64::from(max_exp) {
-            return pack_ieee_bits(neg, inf_exp, 0, sig_bits, exp_bits);
-        }
-    }
-    pack_ieee_bits(
-        neg,
-        (exp + i64::from(bias)) as u64,
-        mant & frac_mask,
-        sig_bits,
-        exp_bits,
-    )
 }
 
 #[cfg(test)]

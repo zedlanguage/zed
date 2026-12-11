@@ -3,13 +3,15 @@
 //! Step-by-step independent equational proof replayer for [`super::EGraphCert`]
 //! (`R7-02a/egraph-cert`).
 
+use zed_hash::FastHashMap;
+
 use crate::Grade;
 
 use super::analysis::{EClassUnionFind, analyze_and_validate_terms, unify_sorts};
 use super::codec::compute_term_dag_digest;
 use super::error::{EGraphVerifyError, EGraphVerifyReport};
 use super::eval::{StepVerifyCtx, verify_ac_canonicalize_step, verify_constant_fold_step};
-use super::policy::{BoundSorts, VerifyPolicy};
+use super::policy::{BoundSorts, VerifiedCustomRule, VerifyPolicy};
 use super::rules::{RuleStepArgs, verify_rule_step};
 use super::term::{CertNode, CertTermId};
 use super::types::{CertJustification, CertStep, EGraphCert};
@@ -44,7 +46,7 @@ pub(crate) fn verify_egraph_cert_bound(
         });
     }
 
-    let mut uf = EClassUnionFind::from_analysis(&ta);
+    let mut uf = EClassUnionFind::from_analysis(&cert.terms, &ta);
     let proved = replay_cert_steps(cert, policy, &ta, &mut uf)?;
 
     verify_endpoints(cert, &proved)?;
@@ -81,6 +83,11 @@ fn replay_cert_steps(
     ta: &super::analysis::TermAnalysis,
     uf: &mut EClassUnionFind,
 ) -> Result<Vec<(CertTermId, CertTermId)>, EGraphVerifyError> {
+    let mut custom_map: FastHashMap<u32, &VerifiedCustomRule> = FastHashMap::default();
+    custom_map.reserve(policy.custom_rules.len());
+    for spec in &policy.custom_rules {
+        custom_map.entry(spec.rule_id).or_insert(spec);
+    }
     let mut proved: Vec<(CertTermId, CertTermId)> = Vec::with_capacity(cert.steps.len());
     for (idx, step) in cert.steps.iter().enumerate() {
         check_term_id(step.lhs, cert.terms.len())?;
@@ -98,7 +105,7 @@ fn replay_cert_steps(
             uf,
             flags: cert.active_flags,
         };
-        verify_single_step(ctx, policy, idx, step, &proved)?;
+        verify_single_step(ctx, &custom_map, idx, step, &proved)?;
         uf.union_checked(idx, step.lhs, step.rhs)?;
         proved.push((step.lhs, step.rhs));
     }
@@ -136,7 +143,7 @@ fn check_limits_and_policy(
 
 fn verify_single_step(
     ctx: StepVerifyCtx<'_>,
-    policy: &VerifyPolicy,
+    custom_rules: &FastHashMap<u32, &VerifiedCustomRule>,
     idx: usize,
     step: &CertStep,
     proved: &[(CertTermId, CertTermId)],
@@ -160,7 +167,7 @@ fn verify_single_step(
             safety,
         } => verify_rule_step(
             ctx,
-            policy,
+            custom_rules,
             RuleStepArgs {
                 step_idx: idx,
                 lhs: step.lhs,

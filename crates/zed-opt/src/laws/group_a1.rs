@@ -13,6 +13,7 @@ use super::clone::{node_span, set_region_results};
 use super::group_a3::emit_composed_unary_lambda;
 use super::guards::{
     debug_filter_allows, is_float_type, is_pure_total_lambda_val, is_pure_total_region,
+    lambda_arity,
 };
 use super::index::{ModuleIndex, RewriteBatch};
 use super::linear::compose_certs;
@@ -387,6 +388,7 @@ fn fuse_lambda_affine(
     span: Span,
 ) -> Option<ValueId> {
     if !is_pure_total_lambda_val(module, idx, fam_val)
+        || lambda_arity(module, idx, fam_val) != Some((1, 1))
         || (*slope != Int::one() && *slope != Int::from(-1))
     {
         return None;
@@ -439,24 +441,20 @@ fn fuse_lambda_affine(
         span,
     );
     set_region_results(module, body, vec![res]);
-    Some(
-        batch
-            .emit_lambda(
-                module,
-                rid,
-                Some(anchor),
-                body,
-                &[cap_fam],
-                vec![ZirType::Int],
-                vec![ZirType::Unknown],
-                span,
-            )
-            .1,
-    )
+    let (_, lam) = batch.emit_lambda(
+        module,
+        rid,
+        Some(anchor),
+        body,
+        &[cap_fam],
+        vec![ZirType::Int],
+        vec![ZirType::Unknown],
+        span,
+    );
+    Some(lam)
 }
 
-/// `PrimOp::Reindex` always yields a `PMap`; eliding `reindex(src, id)` is sound
-/// only when `src` is already a `Map` with matching key/value types and non-array/seq/set/range producer.
+/// Eliding `reindex(src, id)` requires `src` to already carry a matching `Map` carrier.
 fn reindex_identity_preserves_repr(
     module: &ZirModule,
     idx: &ModuleIndex,

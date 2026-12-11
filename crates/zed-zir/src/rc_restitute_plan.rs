@@ -14,7 +14,7 @@ use crate::rc_liveness::{LastUseSite, ModuleLiveness, collect_child_regions};
 use crate::rc_outcomes::{ModuleOutcomes, RestitutedCallSite, detect_gamma_tag_guard};
 use crate::rc_plan::OwnershipMode;
 use crate::rc_restitute_else::plan_else_node;
-use crate::rc_restitute_gamma::try_gamma_tag_restitution;
+use crate::rc_restitute_gamma::{RegionUseIndex, try_gamma_tag_restitution};
 
 use self::demand::OwnedDemandIndex;
 pub(crate) use self::demand::region_demands_owned;
@@ -318,6 +318,7 @@ fn plan_region_restitutions(
     for (p, &nid) in node_order.iter().enumerate() {
         pos_of.insert(nid, p);
     }
+    let mut use_idx: Option<RegionUseIndex> = None;
 
     for (pos_u, &nid) in node_order.iter().enumerate() {
         let Some(node) = module.nodes.get(nid) else {
@@ -334,6 +335,7 @@ fn plan_region_restitutions(
                     branches,
                     &node_order,
                     &pos_of,
+                    &mut use_idx,
                     &owned_in_rid,
                     &outer_last,
                     &moved_child_uses,
@@ -383,6 +385,7 @@ fn plan_gamma_node(
     branches: crate::ir::IdSpan,
     node_order: &[NodeId],
     pos_of: &BTreeMap<NodeId, usize>,
+    use_idx: &mut Option<RegionUseIndex>,
     owned_in_rid: &BTreeSet<ValueId>,
     outer_last: &BTreeMap<ValueId, LastUseSite>,
     moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
@@ -400,6 +403,7 @@ fn plan_gamma_node(
         && let Some(&src_pos) = pos_of.get(&guard.source_node)
         && src_pos < pos as usize
     {
+        let idx = use_idx.get_or_insert_with(|| RegionUseIndex::build(module, node_order));
         try_gamma_tag_restitution(
             module,
             rid,
@@ -409,7 +413,7 @@ fn plan_gamma_node(
             guard,
             &brs,
             &inputs,
-            node_order,
+            idx,
             owned_in_rid,
             outer_last,
             liveness,

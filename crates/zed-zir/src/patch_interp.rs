@@ -10,20 +10,17 @@ mod prims;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zed_ds::Id;
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
 use crate::ir::{ApplyTarget, ConstVal, NodeId, NodeKind, RegionId, ValueId, ZirModule};
-use crate::patch::PatchTargetKind;
 use crate::patch_dynamic::DynamicDeltaEntry;
 use crate::patch_eval::{PatchEvalAtoms, PatchEvalInput, PatchEvalResult};
 use crate::patch_lower::PatchLoweredIr;
 use crate::patch_validate::PatchPlanError;
 
 pub(crate) use self::fn_vm::LoweredFnOverlayExec;
-use self::fn_vm::{
-    InterpAtomMap, decode_fn_overlay, encode_fn_input, eval_val_to_vm, vm_to_eval_val,
-};
+use self::fn_vm::{InterpAtomMap, decode_eval_output, encode_eval_input};
 use self::prims::eval_prim;
 
 const MAX_THETA_ITERS: u64 = 50_000;
@@ -53,7 +50,10 @@ struct Frame {
     region: RegionId,
     cursor: usize,
     theta_loop: Option<ThetaState>,
+    owns_env: bool,
 }
+
+type VmEnv = FastHashMap<ValueId, VmVal>;
 
 struct ThetaState {
     body: RegionId,
@@ -120,122 +120,21 @@ pub(super) const fn eval_err(reason: &'static str) -> PatchPlanError {
     PatchPlanError::Eval { reason }
 }
 
-fn encode_eval_input(
-    lowered: &PatchLoweredIr,
-    input: &PatchEvalInput,
-    atom_map: &mut InterpAtomMap,
-) -> Result<VmVal, PatchPlanError> {
-    match (lowered.plan.target_kind, input) {
-        (PatchTargetKind::Map, PatchEvalInput::Map(m)) => {
-            let mut map = BTreeMap::new();
-            for (&k, &v) in m {
-                map.insert(k, eval_val_to_vm(v, atom_map));
-            }
-            Ok(VmVal::Map(map))
-        }
-        (
-            PatchTargetKind::FunctionOverride,
-            PatchEvalInput::FunctionOverride {
-                base,
-                divergent_keys,
-            },
-        ) => Ok(encode_fn_input(
-            base,
-            divergent_keys,
-            lowered.missing_atom,
-            atom_map,
-        )),
-        (PatchTargetKind::RankArray, PatchEvalInput::RankArray(xs)) => {
-            let mut out = Vec::with_capacity(xs.len());
-            for &v in xs {
-                out.push(eval_val_to_vm(v, atom_map));
-            }
-            Ok(VmVal::Array(out))
-        }
-        (PatchTargetKind::Seq, PatchEvalInput::Seq(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for &(k, v) in items {
-                out.push(VmVal::Tuple(vec![
-                    VmVal::Int(k),
-                    eval_val_to_vm(v, atom_map),
-                ]));
-            }
-            Ok(VmVal::Array(out))
-        }
-        _ => Err(eval_err(
-            "lowered patch VM input does not match target_kind",
-        )),
-    }
-}
-
-fn decode_eval_output(
-    module: &ZirModule,
-    out: &VmVal,
-    lowered: &PatchLoweredIr,
-    input: &PatchEvalInput,
-    atom_map: InterpAtomMap,
-    atoms: PatchEvalAtoms,
-) -> Result<PatchEvalResult, PatchPlanError> {
-    if let VmVal::Atom(sym) = *out {
-        if sym == lowered.oob_atom {
-            return Ok(PatchEvalResult::OutOfBounds(atoms.out_of_bounds));
-        }
-        if sym == lowered.missing_atom {
-            return Ok(PatchEvalResult::MissingOrigin(atoms.missing));
-        }
-        return Err(eval_err(
-            "unexpected top-level atom from lowered patch driver",
-        ));
-    }
-    match (lowered.plan.target_kind, out) {
-        (PatchTargetKind::Map, VmVal::Map(m)) => {
-            let mut decoded = BTreeMap::new();
-            for (&k, v) in m {
-                decoded.insert(k, vm_to_eval_val(v, &atom_map)?);
-            }
-            Ok(PatchEvalResult::Map(decoded))
-        }
-        (PatchTargetKind::FunctionOverride, _) => {
-            decode_fn_overlay(module, lowered, input, out, atom_map, atoms)
-        }
-        (PatchTargetKind::RankArray, VmVal::Array(xs)) => {
-            let mut decoded = Vec::with_capacity(xs.len());
-            for v in xs {
-                decoded.push(vm_to_eval_val(v, &atom_map)?);
-            }
-            Ok(PatchEvalResult::RankArray(decoded))
-        }
-        (PatchTargetKind::Seq, VmVal::Array(xs)) => {
-            let mut decoded = Vec::with_capacity(xs.len());
-            for item in xs {
-                let VmVal::Tuple(parts) = item else {
-                    return Err(eval_err("expected (key, val) tuple in Seq driver output"));
-                };
-                let [VmVal::Int(k), val] = parts.as_slice() else {
-                    return Err(eval_err("expected (Int, val) 2-tuple in Seq driver output"));
-                };
-                let v = vm_to_eval_val(val, &atom_map)?;
-                decoded.push((*k, v));
-            }
-            Ok(PatchEvalResult::Seq(decoded))
-        }
-        _ => Err(eval_err("lowered patch driver output kind mismatch")),
-    }
-}
-
 pub(super) fn run_region(
     module: &ZirModule,
     entry_region: RegionId,
     args: &[VmVal],
     atom_map: &InterpAtomMap,
 ) -> Result<VmVal, PatchPlanError> {
-    let mut vals: Vec<Option<VmVal>> = vec![None; module.values.len()];
-    bind_region_params(module, entry_region, args, &mut vals)?;
+    let mut cur_env = VmEnv::default();
+    bind_region_params(module, entry_region, args, &mut cur_env)?;
+    let mut saved_envs: Vec<VmEnv> = Vec::new();
     let mut stack: Vec<(Frame, NodeId)> = Vec::new();
     let mut cur = Frame {
         region: entry_region,
         cursor: 0,
         theta_loop: None,
+        owns_env: true,
     };
     loop {
         let reg = module
@@ -245,7 +144,7 @@ pub(super) fn run_region(
         if cur.cursor < reg.nodes.len() {
             let nid = reg.nodes[cur.cursor];
             cur.cursor += 1;
-            if let Some(child) = step_node(module, nid, &mut vals, atom_map)? {
+            if let Some(child) = step_node(module, nid, &mut cur_env, &mut saved_envs, atom_map)? {
                 if stack.len() >= MAX_CALL_DEPTH {
                     return Err(eval_err("VM frame depth budget exceeded"));
                 }
@@ -254,7 +153,7 @@ pub(super) fn run_region(
             }
             continue;
         }
-        let results = read_vals(&vals, &reg.results)?;
+        let results = read_vals(&cur_env, &reg.results)?;
         let out_slice = if let Some(mut th) = cur.theta_loop {
             let Some(VmVal::Bool(cont)) = results.first() else {
                 return Err(eval_err("ThetaBody result[0] is not Bool"));
@@ -264,11 +163,12 @@ pub(super) fn run_region(
                 if th.iters > MAX_THETA_ITERS {
                     return Err(eval_err("Theta iteration budget exceeded"));
                 }
-                bind_region_params(module, th.body, &results[1..], &mut vals)?;
+                bind_region_params(module, th.body, &results[1..], &mut cur_env)?;
                 cur = Frame {
                     region: th.body,
                     cursor: 0,
                     theta_loop: Some(th),
+                    owns_env: false,
                 };
                 continue;
             }
@@ -282,7 +182,12 @@ pub(super) fn run_region(
                 .next()
                 .ok_or(eval_err("driver returned zero values"));
         };
-        bind_node_outputs(module, dest_nid, out_slice, &mut vals)?;
+        if cur.owns_env {
+            cur_env = saved_envs
+                .pop()
+                .ok_or(eval_err("empty VM environment stack"))?;
+        }
+        bind_node_outputs(module, dest_nid, out_slice, &mut cur_env)?;
         cur = parent;
     }
 }
@@ -290,7 +195,8 @@ pub(super) fn run_region(
 fn step_node(
     module: &ZirModule,
     nid: NodeId,
-    vals: &mut [Option<VmVal>],
+    vals: &mut VmEnv,
+    saved_envs: &mut Vec<VmEnv>,
     atom_map: &InterpAtomMap,
 ) -> Result<Option<Frame>, PatchPlanError> {
     let node = module
@@ -343,16 +249,19 @@ fn step_node(
                 .get(fid)
                 .ok_or(eval_err("Direct Apply FuncId out of bounds"))?;
             let call_args = read_vals(vals, inputs)?;
-            bind_region_params(module, func.body, &call_args, vals)?;
+            let mut callee_env = VmEnv::default();
+            bind_region_params(module, func.body, &call_args, &mut callee_env)?;
+            saved_envs.push(std::mem::replace(vals, callee_env));
             Ok(Some(Frame {
                 region: func.body,
                 cursor: 0,
                 theta_loop: None,
+                owns_env: true,
             }))
         }
         NodeKind::Apply {
             target: ApplyTarget::Indirect,
-        } => step_indirect_apply(module, nid, inputs, vals),
+        } => step_indirect_apply(module, nid, inputs, vals, saved_envs),
         NodeKind::Gamma { branches } => step_gamma_node(module, branches, inputs, vals),
         NodeKind::Theta { body } => {
             let init = read_vals(vals, inputs)?;
@@ -361,6 +270,7 @@ fn step_node(
                 region: body,
                 cursor: 0,
                 theta_loop: Some(ThetaState { body, iters: 0 }),
+                owns_env: false,
             }))
         }
         _ => Err(eval_err("unsupported NodeKind in patch VM")),
@@ -371,9 +281,12 @@ fn step_gamma_node(
     module: &ZirModule,
     branches: crate::ir::IdSpan,
     inputs: &[ValueId],
-    vals: &mut [Option<VmVal>],
+    vals: &mut VmEnv,
 ) -> Result<Option<Frame>, PatchPlanError> {
-    let idx = match read_val(vals, inputs[0])? {
+    let Some(&pred_id) = inputs.first() else {
+        return Err(eval_err("Gamma node missing predicate input"));
+    };
+    let idx = match read_val(vals, pred_id)? {
         VmVal::Bool(false) => 0usize,
         VmVal::Bool(true) => 1usize,
         _ => return Err(eval_err("Gamma predicate is not Bool")),
@@ -390,6 +303,7 @@ fn step_gamma_node(
         region: br,
         cursor: 0,
         theta_loop: None,
+        owns_env: false,
     }))
 }
 
@@ -397,7 +311,8 @@ fn step_indirect_apply(
     module: &ZirModule,
     nid: NodeId,
     inputs: &[ValueId],
-    vals: &mut [Option<VmVal>],
+    vals: &mut VmEnv,
+    saved_envs: &mut Vec<VmEnv>,
 ) -> Result<Option<Frame>, PatchPlanError> {
     let Some(&callee_id) = inputs.first() else {
         return Err(eval_err("Indirect Apply missing callee"));
@@ -434,11 +349,14 @@ fn step_indirect_apply(
             let mut reg_params = Vec::with_capacity(call_args.len() + captures.len());
             reg_params.extend(call_args);
             reg_params.extend(captures);
-            bind_region_params(module, body, &reg_params, vals)?;
+            let mut callee_env = VmEnv::default();
+            bind_region_params(module, body, &reg_params, &mut callee_env)?;
+            saved_envs.push(std::mem::replace(vals, callee_env));
             Ok(Some(Frame {
                 region: body,
                 cursor: 0,
                 theta_loop: None,
+                owns_env: true,
             }))
         }
         _ => Err(eval_err("Indirect Apply callee is not callable")),
@@ -449,7 +367,7 @@ fn bind_region_params(
     module: &ZirModule,
     rid: RegionId,
     params: &[VmVal],
-    vals: &mut [Option<VmVal>],
+    vals: &mut VmEnv,
 ) -> Result<(), PatchPlanError> {
     let reg = module
         .regions
@@ -459,7 +377,7 @@ fn bind_region_params(
         return Err(eval_err("region param arity mismatch"));
     }
     for (&vid, val) in reg.params.iter().zip(params.iter()) {
-        vals[vid.index()] = Some(val.clone());
+        vals.insert(vid, val.clone());
     }
     Ok(())
 }
@@ -468,7 +386,7 @@ fn bind_node_outputs(
     module: &ZirModule,
     nid: NodeId,
     outs: &[VmVal],
-    vals: &mut [Option<VmVal>],
+    vals: &mut VmEnv,
 ) -> Result<(), PatchPlanError> {
     let out_ids = module
         .node_outputs(nid)
@@ -477,18 +395,17 @@ fn bind_node_outputs(
         return Err(eval_err("node output arity mismatch"));
     }
     for (&vid, val) in out_ids.iter().zip(outs.iter()) {
-        vals[vid.index()] = Some(val.clone());
+        vals.insert(vid, val.clone());
     }
     Ok(())
 }
 
-fn read_val(vals: &[Option<VmVal>], vid: ValueId) -> Result<VmVal, PatchPlanError> {
-    let Some(Some(val)) = vals.get(vid.index()) else {
-        return Err(eval_err("unassigned ValueId in patch VM"));
-    };
-    Ok(val.clone())
+fn read_val(vals: &VmEnv, vid: ValueId) -> Result<VmVal, PatchPlanError> {
+    vals.get(&vid)
+        .cloned()
+        .ok_or(eval_err("unassigned ValueId in patch VM"))
 }
 
-fn read_vals(vals: &[Option<VmVal>], ids: &[ValueId]) -> Result<Vec<VmVal>, PatchPlanError> {
+fn read_vals(vals: &VmEnv, ids: &[ValueId]) -> Result<Vec<VmVal>, PatchPlanError> {
     ids.iter().map(|&id| read_val(vals, id)).collect()
 }

@@ -252,7 +252,10 @@ fn schedule_antichain_level(
     let use_cpu_parallel = cpu_nontrivial >= 2;
     let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::new();
     if use_cpu_parallel {
-        for lane in 0..profile.cpu_workers {
+        let lanes = profile
+            .cpu_workers
+            .min(u32::try_from(cpu_nontrivial).unwrap_or(u32::MAX));
+        for lane in 0..lanes {
             heap.push(Reverse((0u64, lane)));
         }
     }

@@ -311,7 +311,9 @@ fn dec_const_exponent(cval: &ConstVal, carrier: ScalarCarrier) -> Option<(ConstV
         ConstVal::F32(f) if carrier == ScalarCarrier::F32 => {
             Some((ConstVal::F32(CanonF32::new(f.get() - 1.0)), ZirType::F32))
         }
-        ConstVal::Rat(r) => Some((ConstVal::Rat(r.sub(&Rat::one())), ZirType::Rat)),
+        ConstVal::Rat(r) if carrier == ScalarCarrier::Rat => {
+            Some((ConstVal::Rat(r.sub(&Rat::one())), ZirType::Rat))
+        }
         _ => None,
     }
 }

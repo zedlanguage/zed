@@ -249,6 +249,7 @@ pub(crate) fn rebuild_module_into_builder(
         .map(|i| FuncId(u32::try_from(i).unwrap_or(u32::MAX)))
         .collect();
     b.inner.copy_linalg_ad_metadata(src, &id_map);
+    b.inner.copy_module_tags(src);
     for tag in &src.intrinsics {
         b.inner.record_intrinsic(tag.func, tag.id);
     }

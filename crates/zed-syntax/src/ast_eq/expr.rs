@@ -23,7 +23,7 @@ impl EqCtx<'_> {
             })
     }
 
-    fn push_call_arg_val(&mut self, x: &CallArg, y: &CallArg) -> bool {
+    pub(super) fn push_call_arg_val(&mut self, x: &CallArg, y: &CallArg) -> bool {
         if self.allow_arg_pun_equiv {
             match (x.label, x.value, y.label, y.value) {
                 (Some(lx), Some(vx), Some(_), None) => {

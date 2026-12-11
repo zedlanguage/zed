@@ -1,26 +1,25 @@
-//! Unified scoped structured cancellation, priority dispatch, and `ParBool`
-//! coordination over [`crate::HeartbeatScheduler`] and [`crate::SerialScheduler`]
-//! (`design/05-05 §3.4(3)`).
-//!
-//! Serves both parallel temporal short-circuit boolean operators (`&&&` / `|||`)
-//! and speculative multi-arm execution:
-//! - Lock-free `O(1)` [`CancelToken::is_cancelled`] with iterative recursive
-//!   parent-to-child propagation (zero native recursion, zero `unsafe`).
-//! - Per-lane [`TaskPriority`] (`Mandatory` strictly prioritized over
-//!   `Speculative`) with live in-place [`CancelGroup::promote_to_mandatory`]
-//!   preserving head-start progress.
-//! - Linearizable atomic first-winner [`CancelGroup::claim_winner`] (`AcqRel`
-//!   CAS from `PENDING` to winning lane index), selective [`CancelGroup::cancel_lane`],
-//!   [`CancelGroup::cancel_all_except`], and [`CancelGroup::cancel_all`].
-//! - Structured join teardown guaranteeing zero dangling tasks and deterministic
-//!   cooperation under both multi-worker [`crate::HeartbeatScheduler`] and
-//!   single-threaded [`crate::SerialScheduler`].
+//! Unified scoped structured cancellation, priority dispatch, `ParBool`,
+//! and EOP `race`/`delay`/`on_interrupt`/`SyncRef`/`TestClockRt` runtime
+//! primitives (`design/05-05 §3.4(3)`, `R9-02c/eop-workflows`).
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+/// EOP structured cancellation combinators (`race`, `delay`, `on_interrupt`).
+pub mod eop_ops;
+mod eop_race;
+/// Capability-scoped lock-free `PureRef` and serialized `SyncRefHandle` ports.
+pub mod sync_ref;
+mod sync_ref_handle;
+mod test_aspect_rt;
+/// Virtual deterministic `TestClockRt` and composable `TestAspectRunner`.
+pub mod test_clock_rt;
 
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+
+pub use self::eop_ops::*;
+pub use self::sync_ref::*;
+pub use self::test_clock_rt::*;
 use crate::cancel_group_par::LaneDispatchState;
 pub use crate::cancel_group_par::{
     eval_par_bool_parallel, eval_par_bool_serial, eval_par_bool_with_group,
@@ -150,6 +149,7 @@ struct CancelNode {
     priority: AtomicU8,
     parent: Option<Arc<CancelNode>>,
     children: Mutex<ChildrenList>,
+    interrupt: OnceLock<Arc<eop_ops::InterruptState>>,
 }
 
 impl CancelNode {
@@ -159,7 +159,17 @@ impl CancelNode {
             priority: AtomicU8::new(priority.to_u8()),
             parent,
             children: Mutex::new(ChildrenList::new()),
+            interrupt: OnceLock::new(),
         })
+    }
+
+    fn push_live_children(&self, stack: &mut Vec<Arc<Self>>) {
+        let kids = lock_unpoison(&self.children);
+        for w in &kids.entries {
+            if let Some(c) = w.upgrade() {
+                stack.push(c);
+            }
+        }
     }
 }
 
@@ -259,30 +269,25 @@ impl CancelToken {
     }
 
     /// Cancels this token and iteratively propagates cancellation to every
-    /// descendant child token (zero native recursion).
+    /// descendant child token (zero native recursion), firing any registered
+    /// `on_interrupt` hooks strictly once.
     pub fn cancel(&self) {
-        if self.node.cancelled.swap(true, Ordering::AcqRel) {
+        if self.node.cancelled.swap(true, Ordering::SeqCst) {
             return;
         }
-        let mut stack: Vec<Arc<CancelNode>> = Vec::new();
-        {
-            let kids = lock_unpoison(&self.node.children);
-            for w in &kids.entries {
-                if let Some(c) = w.upgrade() {
-                    stack.push(c);
-                }
-            }
+        if let Some(st) = self.node.interrupt.get() {
+            st.trigger();
         }
+        let mut stack: Vec<Arc<CancelNode>> = Vec::new();
+        self.node.push_live_children(&mut stack);
         while let Some(cur) = stack.pop() {
-            if cur.cancelled.swap(true, Ordering::AcqRel) {
+            if cur.cancelled.swap(true, Ordering::SeqCst) {
                 continue;
             }
-            let kids = lock_unpoison(&cur.children);
-            for w in &kids.entries {
-                if let Some(c) = w.upgrade() {
-                    stack.push(c);
-                }
+            if let Some(st) = cur.interrupt.get() {
+                st.trigger();
             }
+            cur.push_live_children(&mut stack);
         }
     }
 
@@ -293,22 +298,10 @@ impl CancelToken {
     pub fn promote_to_mandatory(&self) -> bool {
         let prev = self.node.priority.swap(PRIO_MANDATORY, Ordering::AcqRel);
         let mut stack: Vec<Arc<CancelNode>> = Vec::new();
-        {
-            let kids = lock_unpoison(&self.node.children);
-            for w in &kids.entries {
-                if let Some(c) = w.upgrade() {
-                    stack.push(c);
-                }
-            }
-        }
+        self.node.push_live_children(&mut stack);
         while let Some(cur) = stack.pop() {
             cur.priority.store(PRIO_MANDATORY, Ordering::Release);
-            let kids = lock_unpoison(&cur.children);
-            for w in &kids.entries {
-                if let Some(c) = w.upgrade() {
-                    stack.push(c);
-                }
-            }
+            cur.push_live_children(&mut stack);
         }
         prev == PRIO_SPECULATIVE
     }
@@ -318,6 +311,14 @@ impl CancelToken {
     #[inline]
     pub(crate) fn atomic_flag(&self) -> &AtomicBool {
         &self.node.cancelled
+    }
+
+    fn interrupt_state(&self) -> Arc<eop_ops::InterruptState> {
+        Arc::clone(
+            self.node
+                .interrupt
+                .get_or_init(|| Arc::new(eop_ops::InterruptState::new())),
+        )
     }
 }
 

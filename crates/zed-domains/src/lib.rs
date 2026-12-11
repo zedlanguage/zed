@@ -27,7 +27,7 @@ mod diff_scc_bfct;
 pub mod finite_set;
 /// Exact IEEE 754 `totalOrder` floating-point interval domain (`f64`/`f32`/`f16`/`bf16`).
 pub mod float_interval;
-/// Fixed spec-versioned 9-entry algebraic injectivity witness catalog (`R3-02a`).
+/// Fixed spec-versioned 10-entry algebraic injectivity witness catalog (`R3-02a`).
 pub mod injective;
 /// Exact unbounded integer interval lattice and transfer operations.
 pub mod interval;

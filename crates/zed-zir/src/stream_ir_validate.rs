@@ -10,6 +10,9 @@ use crate::stream_ir_cycles::{is_positive_delay_stage, validate_stream_cycles};
 
 // The cyclic validator peels at most one SCC layer per wave scope.
 const MAX_WAVE_SCOPE_DEPTH: u16 = 64;
+// Upper bounds preventing unbounded OOM pre-allocation in `stream_fuse_eval`.
+const MAX_FLATMAP_FANOUT: u32 = 65_536;
+const MAX_DELAY_DEPTH: u32 = 65_536;
 
 /// Validates structural well-formedness, dense stage numbering, `EnterScope`/`LeaveScope`
 /// wave-scope stack alignment, join/semijoin scope matching, operator parameter invariants,
@@ -94,19 +97,21 @@ fn validate_stage_scope(stage: &StreamStage, stages: &[StreamStage]) -> Result<(
                 });
             }
         }
-        StreamStageKind::Delay { input, .. } if stages[input.index()].scope != stage.scope => {
-            return Err(StreamIrError::InvalidStageConfig {
-                stage: sid,
-                reason: "Delay input wave scope depth must match Delay stage scope",
-            });
+        StreamStageKind::Delay { input, .. } => {
+            if stages[input.index()].scope != stage.scope {
+                return Err(StreamIrError::InvalidStageConfig {
+                    stage: sid,
+                    reason: "Delay input wave scope depth must match Delay stage scope",
+                });
+            }
         }
-        StreamStageKind::NestedFixFeedback { input, .. }
-            if stage.scope.0 == 0 || stages[input.index()].scope != stage.scope =>
-        {
-            return Err(StreamIrError::InvalidStageConfig {
-                stage: sid,
-                reason: "NestedFixFeedback requires nested wave scope >= 1 matching input scope",
-            });
+        StreamStageKind::NestedFixFeedback { input, .. } => {
+            if stage.scope.0 == 0 || stages[input.index()].scope != stage.scope {
+                return Err(StreamIrError::InvalidStageConfig {
+                    stage: sid,
+                    reason: "NestedFixFeedback requires nested wave scope >= 1 matching input scope",
+                });
+            }
         }
         _ => {
             for inp in stage_inputs(&stage.kind).into_iter().flatten() {
@@ -125,13 +130,24 @@ fn validate_stage_scope(stage: &StreamStage, stages: &[StreamStage]) -> Result<(
 fn validate_stage_kind(stage: &StreamStage, stages: &[StreamStage]) -> Result<(), StreamIrError> {
     let sid = stage.id.0;
     match &stage.kind {
-        StreamStageKind::Map { op, .. } | StreamStageKind::FlatMap { op, .. } => {
+        StreamStageKind::Map { op, .. } => {
             validate_map_op_and_effect(sid, *op, stage.effect)?;
         }
-        StreamStageKind::Delay { depth, .. } if *depth == 0 => {
+        StreamStageKind::FlatMap {
+            op, fanout_bound, ..
+        } => {
+            if fanout_bound.is_some_and(|b| b > MAX_FLATMAP_FANOUT) {
+                return Err(StreamIrError::InvalidStageConfig {
+                    stage: sid,
+                    reason: "FlatMap fanout_bound exceeds 65536",
+                });
+            }
+            validate_map_op_and_effect(sid, *op, stage.effect)?;
+        }
+        StreamStageKind::Delay { depth, .. } if *depth == 0 || *depth > MAX_DELAY_DEPTH => {
             return Err(StreamIrError::InvalidStageConfig {
                 stage: sid,
-                reason: "delay depth must be >= 1",
+                reason: "delay depth must be in 1..=65536",
             });
         }
         StreamStageKind::NestedFixFeedback { step_inc, .. } if *step_inc == 0 => {

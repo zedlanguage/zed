@@ -129,7 +129,12 @@ fn check_region_param_slice(
 fn child_regions_with_offsets(module: &ZirModule, kind: NodeKind) -> Vec<(RegionId, usize, bool)> {
     let mut out = Vec::new();
     match kind {
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                 out.push((br, 0, false));
             }
@@ -156,18 +161,28 @@ fn child_regions_with_offsets(module: &ZirModule, kind: NodeKind) -> Vec<(Region
     out
 }
 
+fn ctrl_fwd_inputs(kind: NodeKind, inputs: &[ValueId]) -> &[ValueId] {
+    match kind {
+        NodeKind::Gamma { .. } => inputs.get(1..).unwrap_or(&[]),
+        NodeKind::ParFork { fork_mode, .. } | NodeKind::DagSchedule { fork_mode, .. }
+            if matches!(fork_mode, zed_zir::ForkMode::Guarded) =>
+        {
+            inputs.get(1..).unwrap_or(&[])
+        }
+        _ => inputs,
+    }
+}
+
 fn verify_child_param_order(
     module: &ZirModule,
     nid: NodeId,
     kind: NodeKind,
     rank_by_val: &DenseMap<ValueId, VersionRank>,
 ) -> Result<(), TraceOrderError> {
-    let inputs = module.node_inputs(nid).unwrap_or(&[]);
-    let fwd = if matches!(kind, NodeKind::Gamma { .. }) {
-        inputs.get(1..).unwrap_or(&[])
-    } else {
-        inputs
-    };
+    let fwd = ctrl_fwd_inputs(kind, module.node_inputs(nid).unwrap_or(&[]));
+    if matches!(kind, NodeKind::DagSchedule { .. }) {
+        return Ok(());
+    }
     for (rid, off, _) in child_regions_with_offsets(module, kind) {
         check_region_param_slice(module, rid, fwd, off, rank_by_val)?;
     }
@@ -302,17 +317,16 @@ impl<'a> LambdaWalk<'a> {
                     }
                 }
             }
-            NodeKind::Gamma { .. } | NodeKind::Theta { .. } | NodeKind::ElseHandle { .. } => {
-                let fwd = if matches!(kind, NodeKind::Gamma { .. }) {
-                    ins.get(1..).unwrap_or(&[])
+            kind => {
+                let fwd = if matches!(kind, NodeKind::DagSchedule { .. }) {
+                    &[]
                 } else {
-                    ins
+                    ctrl_fwd_inputs(kind, ins)
                 };
                 for (child_rid, off, inv_theta) in child_regions_with_offsets(self.module, kind) {
                     self.fwd(child_rid, owner, fwd, off, inv_theta);
                 }
             }
-            _ => {}
         }
     }
 }
@@ -369,28 +383,13 @@ impl<'a> CallGraphScan<'a> {
                         target: ApplyTarget::Indirect,
                     } => self.scan_indirect_apply(src, nid),
                     NodeKind::Prim(op) => self.scan_ho_prim(src, nid, op),
-                    NodeKind::Gamma { branches } => {
-                        self.work
-                            .extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
-                    }
-                    NodeKind::Theta { body } => self.work.push(body),
-                    NodeKind::ElseHandle {
-                        body,
-                        arms,
-                        default_arm,
-                    } => {
-                        self.work.push(body);
-                        self.work.extend(
-                            module
-                                .else_arms(arms)
-                                .unwrap_or(&[])
-                                .iter()
-                                .map(|a| a.handler),
-                        );
-                        self.work.extend(default_arm);
-                    }
                     // Nested Lambdas are scanned as their own call-graph vertices.
-                    _ => {}
+                    NodeKind::Lambda { .. } => {}
+                    kind => {
+                        for (cr, _, _) in child_regions_with_offsets(module, kind) {
+                            self.work.push(cr);
+                        }
+                    }
                 }
             }
         }

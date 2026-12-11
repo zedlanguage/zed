@@ -122,12 +122,23 @@ fn summarize_region_local(
                         PrimOp::Add
                         | PrimOp::Sub
                         | PrimOp::Mul
-                        | PrimOp::Div
-                        | PrimOp::Mod
                         | PrimOp::BitAnd
                         | PrimOp::BitOr
                         | PrimOp::BitXor,
                     ) => sum.arith_ops += 1,
+                    NodeKind::Prim(
+                        PrimOp::Div
+                        | PrimOp::Mod
+                        | PrimOp::StoreOp
+                        | PrimOp::RtCompile
+                        | PrimOp::CodecApply
+                        | PrimOp::DbspApply
+                        | PrimOp::GrammarParse
+                        | PrimOp::GrammarSerialize
+                        | PrimOp::GrammarParseRecover,
+                    ) => {
+                        sum.has_unsupported_ctrl = true;
+                    }
                     NodeKind::PortCall { .. } => {
                         sum.has_impure = true;
                         sum.has_unsupported_ctrl = true;
@@ -400,7 +411,8 @@ pub fn plan_module_loop_vectorization(
     elem: SimdElemKind,
     is_cryptosafe: bool,
 ) -> Result<LoopVecPlan, VecError> {
-    if (is_cryptosafe || target.is_cryptosafe_target) && elem.is_float() {
+    let eff_crypto = is_cryptosafe || !module.cryptosafe_funcs.is_empty();
+    if (eff_crypto || target.is_cryptosafe_target) && elem.is_float() {
         return Err(VecError::CryptosafeFloatForbidden { elem });
     }
     if elem == SimdElemKind::F64 && !target.supports_f64 {

@@ -308,8 +308,9 @@ fn wire_par_fork_or_dag_edges(
                 push_zir_edge(graph, ctx, rv, ov, false);
             }
         }
+    } else {
+        wire_par_bool_edges(graph, ctx, crypto, branches, fwd, outputs);
     }
-    wire_par_bool_edges(graph, ctx, crypto, branches, fwd, outputs);
 }
 
 fn wire_node_dataflow(
@@ -468,7 +469,7 @@ pub fn build_rpc_graph_from_zir(
         graph.add_node(
             format!("{vid}"),
             authority,
-            secret_values.contains(&vid),
+            secret_values.contains(&vid) || !module.cryptosafe_funcs.is_empty(),
             cap_bearing,
         );
     }

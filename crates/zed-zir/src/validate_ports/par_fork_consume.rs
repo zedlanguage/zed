@@ -44,6 +44,21 @@ pub(super) fn check_par_or_dag_consume(
     }
     let fwd = par_node_fwd_inputs(kind, ins);
     match kind {
+        NodeKind::ParBool {
+            full_scan,
+            branches,
+            ..
+        } => {
+            let brs = ctx.m.par_bool_branches(branches).unwrap_or(&[]);
+            let join_mode = if full_scan {
+                JoinMode::All
+            } else {
+                JoinMode::CancelOnFalse
+            };
+            check_all_par_fork_consume(
+                ctx, summaries, site, join_mode, brs, fwd, consumed, violations,
+            );
+        }
         NodeKind::ParFork {
             join_mode: JoinMode::SpeculativeSelect,
             branches,
@@ -154,9 +169,25 @@ fn check_all_par_fork_consume(
 ) {
     let outs = ctx.m.node_outputs(site.nid).unwrap_or(&[]);
     let fb = fwd.first().copied().unwrap_or(ValueId(0));
+    let cancellable = matches!(join_mode, JoinMode::CancelOnFalse | JoinMode::CancelOnTrue);
     for (idx, &br) in brs.iter().enumerate() {
-        let (mut moved, rset) =
+        let (branch_consumed, rset) =
             child_consumed_and_returned(ctx, summaries, site, br, fwd, 0, violations);
+        if cancellable {
+            for &v in &branch_consumed {
+                if let Some(s) = ctx.spec_of(v) {
+                    ctx.record(
+                        violations,
+                        s,
+                        ConsumeViolationKind::BranchConsumptionMismatch,
+                        site.rid,
+                        site.nid,
+                        v,
+                    );
+                }
+            }
+        }
+        let mut moved = branch_consumed;
         union_val_sets(&mut moved, rset);
         mark_all_once(ctx, site, moved, consumed, violations);
         if let Some(spec_idx) = summaries[br.index()]

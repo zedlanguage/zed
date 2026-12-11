@@ -175,7 +175,13 @@ fn build_region_owners(module: &ZirModule) -> RegionOwners {
                     {
                         let child_kind = module.regions.get(child).map(|r| r.kind);
                         *slot = Some(match child_kind {
-                            Some(RegionKind::ThetaBody | RegionKind::Lambda) => child,
+                            Some(
+                                RegionKind::ThetaBody
+                                | RegionKind::Lambda
+                                | RegionKind::ParBoolBranch
+                                | RegionKind::ParForkBranch
+                                | RegionKind::DagChunk,
+                            ) => child,
                             _ => owner,
                         });
                         lambda_owner[child.index()] = Some(match child_kind {
@@ -416,13 +422,17 @@ fn unique_use_sites_conflict(
     let Some(def_reg) = module.values.get(vid).map(|vd| vd.region) else {
         return false;
     };
-    let def_scope = owners
+    let Some(def_scope) = owners
         .non_branch_owner
         .get(def_reg.index())
         .copied()
-        .flatten();
+        .flatten()
+    else {
+        return true;
+    };
     let def_lam = owners.lambda_owner.get(def_reg.index()).copied().flatten();
-    let Some(summary) = summarize_consuming_sites(module, def_reg, def_scope, use_sites, owners)
+    let Some(summary) =
+        summarize_consuming_sites(module, def_reg, Some(def_scope), use_sites, owners)
     else {
         return true;
     };

@@ -202,7 +202,7 @@ pub(crate) fn run_vjp(
     if is_gradient {
         validate_gradient_returns(eff_src, root, &target_funcs, config)?;
     }
-    let kink_info = analyze_kink_propagation(eff_src, &target_funcs, &jvp_cfg);
+    let kink_info = analyze_kink_propagation(eff_src, root, &target_funcs, &jvp_cfg);
     let mut st = init_state(eff_src, config, kink_info.slice_has_kinks);
     let called_helpers = collect_direct_helper_callees(eff_src, &target_funcs, config);
     let need_helper_clones = matches!(config.tape_policy, VjpTapePolicy::Checkpointed { .. })

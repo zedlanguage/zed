@@ -50,6 +50,14 @@ pub(crate) fn tokenize_inline_spans(text: &str) -> Vec<String> {
         let mut tok = String::new();
         while pos < n && !bytes[pos].is_ascii_whitespace() {
             let b = bytes[pos];
+            if b == b'\\' && pos + 1 < n && !bytes[pos + 1].is_ascii_whitespace() {
+                tok.push('\\');
+                pos += 1;
+                let ch = text[pos..].chars().next().unwrap_or(' ');
+                tok.push(ch);
+                pos += ch.len_utf8();
+                continue;
+            }
             if b == b'`' {
                 let end = span_end.get(pos).copied().unwrap_or(0);
                 if end > pos {

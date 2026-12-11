@@ -70,6 +70,7 @@ impl EqCtx<'_> {
         p1.len() == p2.len()
             && p1.iter().zip(p2).all(|(x, y)| {
                 self.sym_eq(x.name, y.name)
+                    && self.a.is_erased_param(x) == self.b.is_erased_param(y)
                     && self.push_opt_ty(x.ty, y.ty)
                     && self.push_opt_expr(x.default, y.default)
             })

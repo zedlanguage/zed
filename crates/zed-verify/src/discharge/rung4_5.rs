@@ -157,12 +157,11 @@ fn build_validated_induction_subgoals(
             step_expr,
             is_until,
         } => {
-            let g = if *is_until {
-                negate_cond(guard)
-            } else {
-                guard.clone()
-            };
-            build_reach_subgoals(ctx, *state_var, *reach, init, step_expr, Some(g))
+            // `while` is pre-tested (`(p && guard) => p(step)`); `until` is post-tested
+            // (`design/03-04 §4.3`, `design/04-06 §2.3`), so the first step runs before
+            // `guard` is checked and must preserve `p` unconditionally (`p => p(step)`).
+            let step_guard = (!*is_until).then(|| guard.clone());
+            build_reach_subgoals(ctx, *state_var, *reach, init, step_expr, step_guard)
         }
         InductionHint::Functional {
             var,

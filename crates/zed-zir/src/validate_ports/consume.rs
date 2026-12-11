@@ -317,11 +317,11 @@ fn check_node(
         NodeKind::Apply { target } => {
             check_apply(ctx, summaries, rid, nid, target, ins, consumed, violations);
         }
-        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+        NodeKind::Gamma { branches } => {
             let fwd = crate::par_fork_io::par_node_fwd_inputs(kind, ins);
             check_gamma(ctx, summaries, site, branches, fwd, consumed, violations);
         }
-        NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+        NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
             super::par_fork_consume::check_par_or_dag_consume(
                 ctx, summaries, site, kind, ins, consumed, violations,
             );

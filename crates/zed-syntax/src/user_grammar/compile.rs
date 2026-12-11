@@ -155,6 +155,7 @@ pub struct CompiledUserGrammar {
     pub(crate) clause_first: Vec<CharSet256>,
     pub(crate) clause_nullable: Vec<bool>,
     pub(crate) clause_continue: Vec<CharSet256>,
+    pub(crate) clause_has_rule_ref: Vec<bool>,
     pub(crate) children: Vec<UserClauseId>,
     pub(crate) lit_bytes: Vec<u8>,
     pub(crate) binary_plans: Vec<Option<BinaryRulePlan>>,
@@ -203,6 +204,7 @@ impl CompiledUserGrammar {
             clause_first: Vec::new(),
             clause_nullable: Vec::new(),
             clause_continue: Vec::new(),
+            clause_has_rule_ref: Vec::new(),
             children: Vec::new(),
             lit_bytes: Vec::new(),
             binary_plans: vec![None; spec.rules.len()],
@@ -306,11 +308,34 @@ impl CompiledUserGrammar {
         nullable: bool,
         cont: CharSet256,
     ) -> UserClauseId {
+        let has_ref = match clause {
+            CompiledUserClause::RuleRef(_) => true,
+            CompiledUserClause::Choice { start, len, .. }
+            | CompiledUserClause::Seq { start, len, .. } => {
+                let s = start as usize;
+                let e = s + len as usize;
+                self.children[s..e]
+                    .iter()
+                    .any(|c| self.clause_has_rule_ref[c.0 as usize])
+            }
+            CompiledUserClause::Capture { inner, .. } | CompiledUserClause::Optional(inner) => {
+                self.clause_has_rule_ref[inner.0 as usize]
+            }
+            CompiledUserClause::Repeat { inner, sep, .. } => {
+                self.clause_has_rule_ref[inner.0 as usize]
+                    || sep.is_some_and(|s| self.clause_has_rule_ref[s.0 as usize])
+            }
+            CompiledUserClause::Literal { .. }
+            | CompiledUserClause::CharClass(_)
+            | CompiledUserClause::Scalar(_)
+            | CompiledUserClause::BytesLit { .. } => false,
+        };
         let id = UserClauseId(u32::try_from(self.clauses.len()).unwrap_or(u32::MAX));
         self.clauses.push(clause);
         self.clause_first.push(first);
         self.clause_nullable.push(nullable);
         self.clause_continue.push(cont);
+        self.clause_has_rule_ref.push(has_ref);
         id
     }
 

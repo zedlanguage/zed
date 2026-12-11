@@ -156,3 +156,24 @@ fn parse_int_and_f64_str_enforce_strict_spec_rules() {
         assert_eq!(parse_f64_str(bad), None, "expected None for `{bad}`");
     }
 }
+
+#[test]
+fn rat_to_float_round_huge_exponents_exit_without_shifting() {
+    let huge_pow = Int::from_bigint(BigInt::from(1u8) << 200_000usize);
+    if let Ok(tiny_pos) = Rat::new(Int::one(), huge_pow.clone()) {
+        assert_eq!(rat_to_f64_round(&tiny_pos).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(rat_to_f32_round(&tiny_pos).to_bits(), 0.0_f32.to_bits());
+    }
+    if let Ok(tiny_neg) = Rat::new(Int::from(-1), huge_pow.clone()) {
+        assert_eq!(rat_to_f64_round(&tiny_neg).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(rat_to_f32_round(&tiny_neg).to_bits(), (-0.0_f32).to_bits());
+    }
+    if let Ok(giant_pos) = Rat::new(huge_pow.clone(), Int::one()) {
+        assert_eq!(rat_to_f64_round(&giant_pos), f64::INFINITY);
+        assert_eq!(rat_to_f32_round(&giant_pos), f32::INFINITY);
+    }
+    if let Ok(giant_neg) = Rat::new(huge_pow.neg(), Int::one()) {
+        assert_eq!(rat_to_f64_round(&giant_neg), f64::NEG_INFINITY);
+        assert_eq!(rat_to_f32_round(&giant_neg), f32::NEG_INFINITY);
+    }
+}

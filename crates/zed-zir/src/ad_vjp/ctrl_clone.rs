@@ -23,10 +23,9 @@ pub(crate) fn region_parts(
     src: &ZirModule,
     rid: RegionId,
 ) -> (Vec<ValueId>, Vec<NodeId>, Vec<ValueId>) {
-    src.regions.get(rid).map_or_else(
-        || (Vec::new(), Vec::new(), Vec::new()),
-        |r| (r.params.clone(), r.nodes.clone(), r.results.clone()),
-    )
+    src.regions.get(rid).map_or_else(Default::default, |r| {
+        (r.params.clone(), r.nodes.clone(), r.results.clone())
+    })
 }
 
 /// Validates that every target gradient function returns a single continuous scalar.
@@ -207,7 +206,18 @@ pub(crate) fn clone_node_verbatim(
         }
         NodeKind::Prim(op) => vec![st.builder.emit_prim(dst_rid, op, &mapped_in, first, span)],
         NodeKind::LoadParam { index } => {
-            vec![st.builder.emit_load_param(dst_rid, index, first, span)]
+            let mapped = st
+                .src
+                .nodes
+                .get(nid)
+                .and_then(|n| st.src.regions.get(n.region))
+                .and_then(|r| r.params.get(index as usize))
+                .and_then(|orig_param| val_map.get(orig_param).copied())
+                .ok_or(VjpError::MalformedOperand {
+                    node: nid,
+                    reason: "unmapped LoadParam in VJP verbatim clone",
+                })?;
+            vec![mapped]
         }
         NodeKind::Apply { target } => {
             clone_apply_verbatim(st, dst_rid, nid, target, &mapped_in, &out_facts, span)?

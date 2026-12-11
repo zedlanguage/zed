@@ -1,4 +1,4 @@
-//! Complete table of the 24 normative prelude facets (`design/04-04 §2.3`–`§2.5`).
+//! Complete table of the 25 normative prelude facets (`design/04-04 §2.3`–`§2.5`, `design/05-09 §2`).
 
 #![forbid(unsafe_code)]
 
@@ -7,8 +7,8 @@ use super::{
     TypeChangeKind,
 };
 
-/// Exact normative count of prelude facets in `design/04-04 §2.4`.
-pub const PRELUDE_FACET_COUNT: usize = 24;
+/// Exact normative count of prelude facets in `design/04-04 §2.4` + `design/05-09 §2`.
+pub const PRELUDE_FACET_COUNT: usize = 25;
 
 struct PreludeRow {
     name: &'static str,
@@ -162,7 +162,7 @@ const PRELUDE_ROWS: [PreludeRow; PRELUDE_FACET_COUNT] = [
             .union(FacetTarget::DECL),
         lattice_kind: PreludeLatticeKind::Trivial,
     },
-    // Evidence (4)
+    // Evidence (5)
     PreludeRow {
         name: "associative",
         kind: FacetKind::Evidence,
@@ -188,6 +188,19 @@ const PRELUDE_ROWS: [PreludeRow; PRELUDE_FACET_COUNT] = [
         removable: false,
         printed_form: PrintedForm::Annotation,
         targets: FacetTarget::FUNCTION.union(FacetTarget::VALUE),
+        lattice_kind: PreludeLatticeKind::EvidenceFlag,
+    },
+    PreludeRow {
+        name: "idempotentWrite",
+        kind: FacetKind::Evidence,
+        transfer_class: TransferClass::EvidenceHint,
+        removable: false,
+        printed_form: PrintedForm::Annotation,
+        targets: FacetTarget::FUNCTION
+            .union(FacetTarget::EVAL)
+            .union(FacetTarget::PORT)
+            .union(FacetTarget::VALUE)
+            .union(FacetTarget::DECL),
         lattice_kind: PreludeLatticeKind::EvidenceFlag,
     },
     PreludeRow {
@@ -287,7 +300,7 @@ fn build_prelude_lattice(kind: PreludeLatticeKind) -> FiniteLattice {
     }
 }
 
-/// Constructs all 24 canonical prelude [`FacetDef`] entries (`design/04-04 §2.4`).
+/// Constructs all 25 canonical prelude [`FacetDef`] entries (`design/04-04 §2.4`, `design/05-09 §2`).
 #[must_use]
 pub fn prelude_facet_defs() -> Vec<FacetDef> {
     let mut out = Vec::with_capacity(PRELUDE_FACET_COUNT);

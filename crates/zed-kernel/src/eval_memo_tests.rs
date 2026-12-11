@@ -122,3 +122,70 @@ fn kernel_eval_memo_caches_calls_and_skips_closures() {
     ));
     sess.store_memo_result(0, Digest::ZERO, &clo);
 }
+
+#[test]
+fn kernel_eval_memo_resolves_nested_lazy_compounds_and_deep_stacks_iteratively()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut interner = Interner::new();
+    let tag = interner.intern("tag");
+    let field = interner.intern("xs");
+    let mut fa = FamilyArena::new();
+    let pv_root = fa
+        .pvecs
+        .build_from_vec(vec![Value::Int(Int::from(10)), Value::Int(Int::from(20))]);
+    let pv = Value::Lazy(fa.alloc_pvec(pv_root));
+    let pb_root = fa.pbytes.build_from_vec(vec![7u8, 8u8]);
+    let pb = Value::Lazy(fa.alloc_pbytes(pb_root));
+
+    // Compound values containing Lazy(pvec/pbytes) now resolve & hash cleanly instead of skipping!
+    let tup = Value::Tuple(vec![pv.clone(), pb.clone()]);
+    let kp = Value::KeyPath(vec![pv.clone()]);
+    let atom = Value::Atom {
+        name: tag,
+        payload: vec![pv.clone()],
+    };
+    let mut rec_map = BTreeMap::new();
+    rec_map.insert(field, pv.clone());
+    let rec = Value::Record(rec_map);
+    let mut fam_map = BTreeMap::new();
+    fam_map.insert(Value::Int(Int::from(1)), pv.clone());
+    let fam = Value::Family(fam_map);
+
+    for val in [&tup, &kp, &atom, &rec, &fam] {
+        assert!(
+            hash_memo_args(0, std::slice::from_ref(val), &fa, Some(&interner)).is_some(),
+            "expected compound lazy arg to hash cleanly: {val:?}"
+        );
+    }
+
+    // Matching materialized Tuple produces the exact same memo digest as Lazy(pvec) inside Record.
+    let mut mat_rec_map = BTreeMap::new();
+    mat_rec_map.insert(
+        field,
+        Value::Tuple(vec![Value::Int(Int::from(10)), Value::Int(Int::from(20))]),
+    );
+    assert_eq!(
+        hash_memo_args(0, &[rec], &fa, Some(&interner)),
+        hash_memo_args(0, &[Value::Record(mat_rec_map)], &fa, Some(&interner))
+    );
+
+    // Unresolvable lazy handle nested inside Tuple still fails closed (returns None).
+    let bad = Value::Tuple(vec![Value::Lazy(crate::value::FamilyId(9999))]);
+    assert!(hash_memo_args(0, &[bad], &fa, Some(&interner)).is_none());
+
+    // Deeply nested 4,000-layer Lazy(pvec) resolves iteratively on a tiny 256 KiB stack.
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut deep_fa = FamilyArena::new();
+            let mut cur = Value::Int(Int::from(42));
+            for _ in 0..4000 {
+                let r = deep_fa.pvecs.build_from_vec(vec![cur]);
+                cur = Value::Lazy(deep_fa.alloc_pvec(r));
+            }
+            let digest = hash_memo_args(7, &[cur], &deep_fa, None);
+            assert!(digest.is_some());
+        })?;
+    handle.join().map_err(|_| "deep memo thread panicked")?;
+    Ok(())
+}

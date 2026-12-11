@@ -82,6 +82,11 @@ impl<'a> FnEmitter<'a> {
         if let Some(reg) = self.m.regions.get_mut(region) {
             reg.results.clear();
             reg.results.extend_from_slice(results);
+        } else if self.err.is_none() {
+            self.err = Some(ZirError::RegionOutOfBounds {
+                region,
+                count: self.m.regions.len(),
+            });
         }
     }
 
@@ -204,6 +209,9 @@ mod tests {
     fn fn_emitter_records_first_error_and_returns_fallback() {
         let mut m = ZirModule::new();
         let mut em = FnEmitter::new(&mut m);
+        em.set_results(RegionId(99), &[]);
+        assert!(matches!(em.err, Some(ZirError::RegionOutOfBounds { .. })));
+        em.err = None;
         assert_eq!(em.record(Err(ZirError::EmptyGraph), 11u32), 11);
         assert_eq!(
             em.record(

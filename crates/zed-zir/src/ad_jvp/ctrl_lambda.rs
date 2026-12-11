@@ -208,7 +208,7 @@ fn bind_lambda_params(
         .map(|r| r.params.as_slice())
         .unwrap_or(&[]);
     let c = cap_p_tys.len();
-    for ((&orig_pv, &p_vid), (&t_vid, (pty, tty))) in
+    for ((&orig_pv, &p_vid), (&t_vid, (_, tty))) in
         orig_params.iter().take(m).zip(jvp_params.iter()).zip(
             jvp_params
                 .iter()
@@ -216,14 +216,14 @@ fn bind_lambda_params(
                 .zip(call_p_tys.iter().zip(call_t_tys.iter())),
         )
     {
-        let tan = if is_differentiable_zir_type(pty) {
+        let tan = if is_differentiable_zir_type(tty) {
             TangentVal::Val(t_vid)
         } else {
             TangentVal::Unit
         };
         st.record_dual(orig_pv, p_vid, tan, tty.clone());
     }
-    for ((&orig_pv, &p_vid), (&t_vid, (pty, tty))) in orig_params
+    for ((&orig_pv, &p_vid), (&t_vid, (_, tty))) in orig_params
         .iter()
         .skip(m)
         .take(c)
@@ -235,7 +235,7 @@ fn bind_lambda_params(
                 .zip(cap_p_tys.iter().zip(cap_t_tys.iter())),
         )
     {
-        let tan = if is_differentiable_zir_type(pty) {
+        let tan = if is_differentiable_zir_type(tty) {
             TangentVal::Val(t_vid)
         } else {
             TangentVal::Unit

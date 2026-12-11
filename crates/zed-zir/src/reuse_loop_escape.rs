@@ -57,12 +57,23 @@ pub(crate) fn compute_escape_fixpoint(module: &ZirModule) -> Vec<bool> {
     let mut queue: Vec<ValueId> = Vec::new();
 
     for (rid, reg) in module.regions.iter_enumerated() {
-        if matches!(reg.kind, RegionKind::Function | RegionKind::Lambda) {
+        let is_par_reg = matches!(
+            reg.kind,
+            RegionKind::ParBoolBranch | RegionKind::ParForkBranch | RegionKind::DagChunk
+        );
+        if matches!(reg.kind, RegionKind::Function | RegionKind::Lambda) || is_par_reg {
             for &rv in &reg.results {
                 mark_escaping(rv, &mut escapes, &mut queue);
             }
         }
         for &nid in &reg.nodes {
+            if is_par_reg {
+                for &iv in module.node_inputs(nid).unwrap_or(&[]) {
+                    if module.values.get(iv).is_some_and(|d| d.region != rid) {
+                        mark_escaping(iv, &mut escapes, &mut queue);
+                    }
+                }
+            }
             collect_node_escape_constraints(
                 module,
                 rid,

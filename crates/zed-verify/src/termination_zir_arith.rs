@@ -16,7 +16,13 @@ pub(crate) struct I64Bound {
 
 /// Extracts candidate `(lo, hi)` integer bounds from `dom` across closed/open
 /// intervals, singleton congruences (`modulus == 0`), and non-empty finite sets.
+///
+/// Rejects bottom domains and inverted closed intervals (`lo > hi`) fail-closed
+/// so callers never observe contradictory bounds (`lo > hi`).
 pub(crate) fn domain_int_bounds(dom: &DomainSummary) -> (Option<Int>, Option<Int>) {
+    if dom.is_bottom {
+        return (None, None);
+    }
     if let Some(iv) = &dom.interval
         && let (Some(lo), Some(hi)) = (&iv.lo, &iv.hi)
         && lo <= hi
@@ -31,19 +37,16 @@ pub(crate) fn domain_int_bounds(dom: &DomainSummary) -> (Option<Int>, Option<Int
     if let Some(fs) = &dom.finite_set
         && let Some(first) = fs.first()
     {
-        let mut lo = first.clone();
-        let mut hi = first.clone();
+        let (mut lo, mut hi) = (first, first);
         for v in &fs[1..] {
-            if v < &lo {
-                lo = v.clone();
-            }
-            if v > &hi {
-                hi = v.clone();
-            }
+            lo = lo.min(v);
+            hi = hi.max(v);
         }
-        return (Some(lo), Some(hi));
+        return (Some(lo.clone()), Some(hi.clone()));
     }
-    if let Some(iv) = &dom.interval {
+    if let Some(iv) = &dom.interval
+        && !matches!((&iv.lo, &iv.hi), (Some(l), Some(h)) if l > h)
+    {
         return (iv.lo.clone(), iv.hi.clone());
     }
     (None, None)

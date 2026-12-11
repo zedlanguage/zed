@@ -316,7 +316,12 @@ fn remap_node_kind(
             result_count,
         },
         NodeKind::Theta { body } => NodeKind::Theta { body: map_r(body) },
-        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             let start = u32::try_from(out.region_pool.len()).unwrap_or(u32::MAX);
             for &br in gamma_brs(module, branches) {
                 out.region_pool.push(map_r(br));
@@ -324,15 +329,34 @@ fn remap_node_kind(
             let len = u32::try_from(out.region_pool.len())
                 .unwrap_or(0)
                 .saturating_sub(start);
-            let branches = IdSpan::new(start, len);
-            if let NodeKind::ParBool { op, full_scan, .. } = kind {
-                NodeKind::ParBool {
+            let span = IdSpan::new(start, len);
+            match kind {
+                NodeKind::ParBool { op, full_scan, .. } => NodeKind::ParBool {
                     op,
                     full_scan,
-                    branches,
-                }
-            } else {
-                NodeKind::Gamma { branches }
+                    branches: span,
+                },
+                NodeKind::ParFork {
+                    join_mode,
+                    fork_mode,
+                    spec_arm_mask,
+                    ..
+                } => NodeKind::ParFork {
+                    join_mode,
+                    fork_mode,
+                    spec_arm_mask,
+                    branches: span,
+                },
+                NodeKind::DagSchedule {
+                    fork_mode,
+                    schedule_idx,
+                    ..
+                } => NodeKind::DagSchedule {
+                    fork_mode,
+                    schedule_idx,
+                    chunks: span,
+                },
+                _ => NodeKind::Gamma { branches: span },
             }
         }
         NodeKind::ElseHandle {

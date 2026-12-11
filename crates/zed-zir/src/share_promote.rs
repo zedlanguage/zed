@@ -2,6 +2,7 @@
 //! [`crate::share_analyze`] and [`crate::share_verify`].
 
 use zed_ds::Id;
+use zed_hash::FastHashSet;
 
 use crate::ir::{ApplyTarget, NodeId, NodeKind, PortOp, RegionId, ValueId, ZirModule};
 use crate::rc_borrow::value_needs_rc;
@@ -14,6 +15,7 @@ struct PromoteCtx<'a> {
     meta: &'a RegionShareMeta,
     modes: &'a [ShareMode],
     deepest_shared_lambdas: &'a [Option<(u32, NodeId, ValueId)>],
+    seen_par_outer: FastHashSet<(RegionId, ValueId)>,
 }
 
 impl PromoteCtx<'_> {
@@ -34,7 +36,7 @@ impl PromoteCtx<'_> {
     }
 
     fn push_outer_ref(
-        &self,
+        &mut self,
         rid: RegionId,
         node: Option<NodeId>,
         slot: u32,
@@ -63,7 +65,7 @@ impl PromoteCtx<'_> {
     }
 
     fn push_parallel_boundary_sites(
-        &self,
+        &mut self,
         rid: RegionId,
         node: Option<NodeId>,
         slot: u32,
@@ -95,6 +97,9 @@ impl PromoteCtx<'_> {
                 .copied()
                 .flatten()
             {
+                if !self.seen_par_outer.insert((b_rid, val)) {
+                    break;
+                }
                 sites.push(PromoteSite {
                     region: owner_rid,
                     node: Some(pb_nid),
@@ -143,7 +148,7 @@ impl PromoteCtx<'_> {
         }
     }
 
-    fn collect_node(&self, nid: NodeId, sites: &mut Vec<PromoteSite>) {
+    fn collect_node(&mut self, nid: NodeId, sites: &mut Vec<PromoteSite>) {
         let Some(node) = self.module.nodes.get(nid) else {
             return;
         };
@@ -270,12 +275,13 @@ pub(crate) fn collect_required_promote_sites(
             .copied()
             .is_some_and(ShareMode::is_shared)
     });
-    let ctx = PromoteCtx {
+    let mut ctx = PromoteCtx {
         module,
         roots,
         meta,
         modes,
         deepest_shared_lambdas: &deepest_shared_lambdas,
+        seen_par_outer: FastHashSet::default(),
     };
     let mut sites: Vec<PromoteSite> = Vec::new();
     for (nid, _) in module.nodes.iter_enumerated() {

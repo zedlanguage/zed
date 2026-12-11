@@ -4,13 +4,14 @@
 //! (`1..=19`, `100`) and policy-authorized custom `Grade::Proved` rules
 //! (`R7-02a/egraph-cert`).
 
+use zed_hash::FastHashMap;
 use zed_num::{CanonF64, Int};
 
 use super::analysis::unify_sorts;
 use super::custom_rules::{CustomMatchOutcome, match_custom_rule};
 use super::error::EGraphVerifyError;
 use super::eval::{StepVerifyCtx, check_step_safety};
-use super::policy::VerifyPolicy;
+use super::policy::VerifiedCustomRule;
 use super::term::{CertAcOp, CertBinOp, CertNode, CertSort, CertTermId, CertUnaryOp, TotalityFact};
 use super::types::{CertLawFlags, CertRewriteSafety, CertRuleGuard};
 
@@ -36,7 +37,7 @@ struct RuleMeta {
 /// the trusted built-in rule kernel or caller-authorized `policy.custom_rules`.
 pub(crate) fn verify_rule_step(
     ctx: StepVerifyCtx<'_>,
-    policy: &VerifyPolicy,
+    custom_rules: &FastHashMap<u32, &VerifiedCustomRule>,
     args: RuleStepArgs,
 ) -> Result<(), EGraphVerifyError> {
     if ctx.ta.has_wipe[args.lhs.0 as usize] != ctx.ta.has_wipe[args.rhs.0 as usize] {
@@ -71,11 +72,7 @@ pub(crate) fn verify_rule_step(
         }
         return Ok(());
     }
-    let Some(custom) = policy
-        .custom_rules
-        .iter()
-        .find(|r| r.rule_id == args.rule_id)
-    else {
+    let Some(&custom) = custom_rules.get(&args.rule_id) else {
         return Err(EGraphVerifyError::UnknownRule {
             step: args.step_idx,
             rule_id: args.rule_id,
