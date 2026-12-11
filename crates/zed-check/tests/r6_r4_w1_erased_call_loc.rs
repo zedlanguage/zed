@@ -68,8 +68,8 @@ run_box2(b: Cfg2) -> int = (b.f)();
             "local_ctor_impure_fn_default_direct",
             r#"
 main() -> int = {
-    local c = Cfg();
-    @erased local _g = (c.f)();
+    c = Cfg();
+    @erased _g = (c.f)();
     0
 };
 "#,
@@ -78,8 +78,8 @@ main() -> int = {
             "local_ctor_impure_fn_default_hof",
             r#"
 main() -> int = {
-    local c = Cfg();
-    @erased local _g = run_box(c);
+    c = Cfg();
+    @erased _g = run_box(c);
     0
 };
 "#,
@@ -88,8 +88,8 @@ main() -> int = {
             "local_partial_ctor_impure_fn_default_hof",
             r#"
 main() -> int = {
-    local c = Cfg2(k: 5);
-    @erased local _g = run_box2(c);
+    c = Cfg2(k: 5);
+    @erased _g = run_box2(c);
     0
 };
 "#,
@@ -98,8 +98,8 @@ main() -> int = {
             "local_nested_outer_cfg_impure_fn_default",
             r#"
 main() -> int = {
-    local o = OuterCfg();
-    @erased local _g = (o.c.f)();
+    o = OuterCfg();
+    @erased _g = (o.c.f)();
     0
 };
 "#,
@@ -123,11 +123,11 @@ main() -> int = {
     let rec_bad_cases = [
         (
             "typed_empty_record_impure_fn_default",
-            "main() -> int = { local c: Cfg = {}; @erased local _g = (c.f)(); 0 };",
+            "main() -> int = { c: Cfg = {}; @erased _g = (c.f)(); 0 };",
         ),
         (
             "typed_partial_record_impure_fn_default",
-            "main() -> int = { local c: Cfg2 = { k: 5 }; @erased local _g = run_box2(c); 0 };",
+            "main() -> int = { c: Cfg2 = { k: 5 }; @erased _g = run_box2(c); 0 };",
         ),
     ];
     for (label, body) in rec_bad_cases {
@@ -146,16 +146,16 @@ main() -> int = {
     let ok_src = format!(
         r#"{hdr}
 main() -> int = {{
-    local c1 = Cfg(f: pure_helper);
-    local c2 = Cfg2(f: pure_helper, k: 5);
-    local o1 = OuterCfg(c: Cfg(f: pure_helper));
-    local d1 = DataCfg();
-    @erased local _e1 = (c1.f)();
-    @erased local _e2 = run_box(c1);
-    @erased local _e3 = run_box2(c2);
-    @erased local _e4 = (o1.c.f)();
-    @erased local _e5 = pure_id(d1.v);
-    @erased local _e6 = pure_id(c2.k);
+    c1 = Cfg(f: pure_helper);
+    c2 = Cfg2(f: pure_helper, k: 5);
+    o1 = OuterCfg(c: Cfg(f: pure_helper));
+    d1 = DataCfg();
+    @erased _e1 = (c1.f)();
+    @erased _e2 = run_box(c1);
+    @erased _e3 = run_box2(c2);
+    @erased _e4 = (o1.c.f)();
+    @erased _e5 = pure_id(d1.v);
+    @erased _e6 = pure_id(c2.k);
     0
 }};
 "#
@@ -197,27 +197,27 @@ my_diag_arr(xs: [int]) -> int = xs.len;
     let u2a_bad = [
         (
             "u2a_log_direct_ctor_default",
-            "main(x: int) -> int = { local _k = 0; @log Cfg().v; x };",
+            "main(x: int) -> int = { _k = 0; @log Cfg().v; x };",
         ),
         (
             "u2a_log_my_diag_ctor_default",
-            "main(x: int) -> int = { local _k = 0; @log my_diag(Cfg().v); x };",
+            "main(x: int) -> int = { _k = 0; @log my_diag(Cfg().v); x };",
         ),
         (
             "u2a_log_my_diag_mk_helper",
-            "main(x: int) -> int = { local _k = 0; @log my_diag(mk().v); x };",
+            "main(x: int) -> int = { _k = 0; @log my_diag(mk().v); x };",
         ),
         (
             "u2a_log_nested_outer_ctor_default",
-            "main(x: int) -> int = { local _k = 0; @log OuterCfg().c.v; x };",
+            "main(x: int) -> int = { _k = 0; @log OuterCfg().c.v; x };",
         ),
         (
             "u2a_log_my_diag_mk_outer",
-            "main(x: int) -> int = { local _k = 0; @log my_diag(mk_outer().c.v); x };",
+            "main(x: int) -> int = { _k = 0; @log my_diag(mk_outer().c.v); x };",
         ),
         (
             "u2a_diag_fn_local_ctor_default",
-            "@diagnostic bad() -> int = { local c = Cfg(); c.v };",
+            "@diagnostic bad() -> int = { c = Cfg(); c.v };",
         ),
         ("u2a_diag_fn_mk_v", "@diagnostic bad() -> int = mk().v;"),
         (
@@ -244,7 +244,7 @@ my_diag_arr(xs: [int]) -> int = xs.len;
     }
 
     // 2. U2a digest distinctness (`@log` with effectful struct default MUST NOT be erased!).
-    let base_main = format!("{hdr}\nmain(x: int) -> int = {{ local _k = 0; x }};\n");
+    let base_main = format!("{hdr}\nmain(x: int) -> int = {{ _k = 0; x }};\n");
     assert_type_valid("u2a_base_main", &base_main);
     let base_dig = digest_src(&base_main);
     for (label, stmt) in [
@@ -252,7 +252,7 @@ my_diag_arr(xs: [int]) -> int = xs.len;
         ("u2a_dig_mk_v", "@log my_diag(mk().v);"),
         ("u2a_dig_outer_cfg", "@log OuterCfg().c.v;"),
     ] {
-        let with_stmt = format!("{hdr}\nmain(x: int) -> int = {{ local _k = 0; {stmt} x }};\n");
+        let with_stmt = format!("{hdr}\nmain(x: int) -> int = {{ _k = 0; {stmt} x }};\n");
         assert_type_valid(label, &with_stmt);
         assert_ne!(
             digest_src(&with_stmt),
@@ -263,10 +263,10 @@ my_diag_arr(xs: [int]) -> int = xs.len;
 
     // F5: `@diagnostic d2() -> int = mk().v; ... @log d2();` MUST NOT be erased!
     let f5_with = format!(
-        "{hdr}\n@diagnostic d2() -> int = mk().v;\nmain(x: int) -> int = {{ local _k = 0; @log d2(); x }};\n"
+        "{hdr}\n@diagnostic d2() -> int = mk().v;\nmain(x: int) -> int = {{ _k = 0; @log d2(); x }};\n"
     );
     let f5_without = format!(
-        "{hdr}\n@diagnostic d2() -> int = mk().v;\nmain(x: int) -> int = {{ local _k = 0; x }};\n"
+        "{hdr}\n@diagnostic d2() -> int = mk().v;\nmain(x: int) -> int = {{ _k = 0; x }};\n"
     );
     assert_type_valid("u2a_f5_with", &f5_with);
     assert_type_valid("u2a_f5_without", &f5_without);
@@ -285,7 +285,7 @@ my_diag_arr(xs: [int]) -> int = xs.len;
 
     // 3. U2b: HOF non-Name/non-Lambda callbacks (`if`, `match`, block, field, index, call).
     let base_flag = format!(
-        "{hdr}\nmain(flag: bool, n: int, b: FnBox, fs: [(int) -> int], x: int) -> int | #outOfBounds = {{ local _k = 0; x }};\n"
+        "{hdr}\nmain(flag: bool, n: int, b: FnBox, fs: [(int) -> int], x: int) -> int | #outOfBounds = {{ _k = 0; x }};\n"
     );
     assert_type_valid("u2b_base_flag", &base_flag);
     let base_flag_dig = digest_src(&base_flag);
@@ -301,7 +301,7 @@ my_diag_arr(xs: [int]) -> int = xs.len;
         ),
         (
             "u2b_hof_block_local_impure",
-            "@log [1].map({ local f = impure_id; f });",
+            "@log [1].map({ f = impure_id; f });",
         ),
         ("u2b_hof_field_cb", "@log [1].map(b.cb);"),
         ("u2b_hof_index_cb", "@log [1].map(fs[0]);"),
@@ -309,7 +309,7 @@ my_diag_arr(xs: [int]) -> int = xs.len;
     ];
     for (label, stmt) in u2b_stmts {
         let src = format!(
-            "{hdr}\nmain(flag: bool, n: int, b: FnBox, fs: [(int) -> int], x: int) -> int | #outOfBounds = {{ local _k = 0; {stmt} x }};\n"
+            "{hdr}\nmain(flag: bool, n: int, b: FnBox, fs: [(int) -> int], x: int) -> int | #outOfBounds = {{ _k = 0; {stmt} x }};\n"
         );
         assert_type_valid(label, &src);
         let rep = check_oblig_src(&src);
@@ -329,10 +329,10 @@ my_diag_arr(xs: [int]) -> int = xs.len;
 
     // Specific digest collision witness from Round 4 (`if flag { impure_id }` vs `if flag { pure_id }`).
     let if_imp = format!(
-        "{hdr}\nmain(flag: bool, x: int) -> int = {{ local _k = 0; @log [1].map(if flag {{ impure_id }} else {{ pure_id }}); x }};\n"
+        "{hdr}\nmain(flag: bool, x: int) -> int = {{ _k = 0; @log [1].map(if flag {{ impure_id }} else {{ pure_id }}); x }};\n"
     );
     let if_pure = format!(
-        "{hdr}\nmain(flag: bool, x: int) -> int = {{ local _k = 0; @log [1].map(if flag {{ pure_id }} else {{ pure_id }}); x }};\n"
+        "{hdr}\nmain(flag: bool, x: int) -> int = {{ _k = 0; @log [1].map(if flag {{ pure_id }} else {{ pure_id }}); x }};\n"
     );
     assert_type_valid("u2b_if_imp", &if_imp);
     assert_type_valid("u2b_if_pure", &if_pure);
@@ -344,7 +344,7 @@ my_diag_arr(xs: [int]) -> int = xs.len;
 
     // `@diagnostic` fn body with HOF `if` / `match` / `b.cb` / block callback.
     let diag_hof_if = format!(
-        "{hdr}\n@diagnostic bad_hof(flag: bool, b: FnBox) -> int = {{ local _a = [1].map(if flag {{ impure_id }} else {{ pure_id }}); local _b = [1].map(b.cb); 0 }};\n"
+        "{hdr}\n@diagnostic bad_hof(flag: bool, b: FnBox) -> int = {{ _a = [1].map(if flag {{ impure_id }} else {{ pure_id }}); _b = [1].map(b.cb); 0 }};\n"
     );
     assert_type_valid("u2b_diag_hof_if", &diag_hof_if);
     assert!(
@@ -360,13 +360,13 @@ my_diag_arr(xs: [int]) -> int = xs.len;
     let k7_2lvl_with = format!(
         r#"{hdr}
 main(x: int) -> int = {{
-    local h = impure_id;
+    h = impure_id;
     @diagnostic
-    outer() -> int = {{
+    _outer() -> int = {{
         inner() -> int = h(1);
         inner()
     }};
-    @log outer();
+    @log _outer();
     x
 }};
 "#
@@ -374,9 +374,9 @@ main(x: int) -> int = {{
     let k7_2lvl_without = format!(
         r#"{hdr}
 main(x: int) -> int = {{
-    local h = impure_id;
+    h = impure_id;
     @diagnostic
-    outer() -> int = {{
+    _outer() -> int = {{
         inner() -> int = h(1);
         inner()
     }};
@@ -402,16 +402,16 @@ main(x: int) -> int = {{
     let k7_3lvl_with = format!(
         r#"{hdr}
 main(x: int) -> int = {{
-    local h = impure_id;
+    h = impure_id;
     @diagnostic
-    outer() -> int = {{
+    _outer() -> int = {{
         mid() -> int = {{
             inner() -> int = h(1);
             inner()
         }};
         mid()
     }};
-    @log outer();
+    @log _outer();
     x
 }};
 "#
@@ -419,9 +419,9 @@ main(x: int) -> int = {{
     let k7_3lvl_without = format!(
         r#"{hdr}
 main(x: int) -> int = {{
-    local h = impure_id;
+    h = impure_id;
     @diagnostic
-    outer() -> int = {{
+    _outer() -> int = {{
         mid() -> int = {{
             inner() -> int = h(1);
             inner()
@@ -457,7 +457,7 @@ main(x: int) -> int = {{
         ),
     ] {
         let src = format!(
-            "{hdr}\nmain(flag: bool, n: int, b: FnBox, fs: [(int) -> int], x: int) -> int | #outOfBounds = {{ local _k = 0; {stmt} x }};\n"
+            "{hdr}\nmain(flag: bool, n: int, b: FnBox, fs: [(int) -> int], x: int) -> int | #outOfBounds = {{ _k = 0; {stmt} x }};\n"
         );
         assert_type_valid(label, &src);
         assert!(
@@ -491,7 +491,7 @@ ok_override() -> int = Cfg(v: 1).v;
 @diagnostic
 ok_mk_clean() -> int = mk_clean().v;
 main(flag: bool, n: int, s: DataBox, x: int) -> int = {{
-    local _k = 0;
+    _k = 0;
     @log my_diag(Cfg(v: 1).v);
     @log my_diag(mk_clean().v);
     @log ok_override();
@@ -513,9 +513,9 @@ main(flag: bool, n: int, s: DataBox, x: int) -> int = {{
 
     // 5b. Labeled HOF callback position (`f:` non-last vs `init:` data-labeled, plus unknown label).
     let bad_labeled_fold = format!(
-        "{hdr}\nmain(b: FnBox, x: int) -> int = {{ local _k = 0; @log [1].fold(f: b.cb, init: 0); x }};\n"
+        "{hdr}\nmain(b: FnBox, x: int) -> int = {{ _k = 0; @log [1].fold(f: b.cb, init: 0); x }};\n"
     );
-    let base_fnbox = format!("{hdr}\nmain(b: FnBox, x: int) -> int = {{ local _k = 0; x }};\n");
+    let base_fnbox = format!("{hdr}\nmain(b: FnBox, x: int) -> int = {{ _k = 0; x }};\n");
     assert!(
         check_oblig_src(&bad_labeled_fold)
             .diagnostics
@@ -529,7 +529,7 @@ main(flag: bool, n: int, s: DataBox, x: int) -> int = {{
         "labeled callback `fold(f: b.cb, init: 0)` MUST NOT be erased"
     );
     let bad_custom_lbl = format!(
-        "{hdr}\nmain(b: FnBox, x: int) -> int = {{ local _k = 0; @log [1].map(custom: b.cb); x }};\n"
+        "{hdr}\nmain(b: FnBox, x: int) -> int = {{ _k = 0; @log [1].map(custom: b.cb); x }};\n"
     );
     assert!(
         check_oblig_src(&bad_custom_lbl)
@@ -544,10 +544,10 @@ main(flag: bool, n: int, s: DataBox, x: int) -> int = {{
         "custom-labeled tail callback `map(custom: b.cb)` MUST NOT be erased"
     );
     let ok_labeled_fold = format!(
-        "{hdr}\npure_fold(acc: int, v: int) -> int = acc + v;\nmain(s: DataBox, x: int) -> int = {{ local _k = 0; @log [1].fold(f: pure_fold, init: s.init); x }};\n"
+        "{hdr}\npure_fold(acc: int, v: int) -> int = acc + v;\nmain(s: DataBox, x: int) -> int = {{ _k = 0; @log [1].fold(f: pure_fold, init: s.init); x }};\n"
     );
     let ok_labeled_fold_base = format!(
-        "{hdr}\npure_fold(acc: int, v: int) -> int = acc + v;\nmain(s: DataBox, x: int) -> int = {{ local _k = 0; x }};\n"
+        "{hdr}\npure_fold(acc: int, v: int) -> int = acc + v;\nmain(s: DataBox, x: int) -> int = {{ _k = 0; x }};\n"
     );
     let rep_ok_fold = check_oblig_src(&ok_labeled_fold);
     assert!(
@@ -562,8 +562,7 @@ main(flag: bool, n: int, s: DataBox, x: int) -> int = {{
     );
 
     // Pure overridden `Cfg(v: 1)` `@log` statement IS erasable from digest!
-    let clean_with =
-        format!("{hdr}\nmain(x: int) -> int = {{ local _k = 0; @log Cfg(v: 1).v; x }};\n");
+    let clean_with = format!("{hdr}\nmain(x: int) -> int = {{ _k = 0; @log Cfg(v: 1).v; x }};\n");
     assert_type_valid("u2_clean_override_erased", &clean_with);
     assert_eq!(
         digest_src(&clean_with),

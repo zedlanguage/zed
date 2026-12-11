@@ -46,10 +46,6 @@ fn assert_module_roundtrip_with_mode(src: &str, mode: SyntaxMode) -> String {
     fmt1
 }
 
-fn assert_module_roundtrip(src: &str) -> String {
-    assert_module_roundtrip_with_mode(src, SyntaxMode::Legacy)
-}
-
 fn assert_expr_roundtrip(src: &str) -> String {
     let mut interner = Interner::new();
     let (a1, e1, errs1) = parse_expr(FileId(0), src, &mut interner);
@@ -65,9 +61,13 @@ fn assert_expr_roundtrip(src: &str) -> String {
     fmt1
 }
 
-fn verify_repair_clears_error(src: &str, expected_code: &str) -> String {
+fn verify_repair_clears_error_with_mode(
+    src: &str,
+    expected_code: &str,
+    mode: SyntaxMode,
+) -> String {
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(
         !parsed.errors.is_empty(),
         "expected syntax error `{expected_code}` for:\n{src}"
@@ -91,13 +91,17 @@ fn verify_repair_clears_error(src: &str, expected_code: &str) -> String {
         return String::new();
     };
     let mut interner2 = Interner::new();
-    let reparsed = parse_module(FileId(1), &repaired, &mut interner2);
+    let reparsed = parse_module_with_mode(FileId(1), &repaired, &mut interner2, mode);
     assert!(
         reparsed.errors.is_empty(),
         "repaired source still has errors:\n{repaired}\nerrors: {:?}",
         reparsed.errors
     );
     repaired
+}
+
+fn verify_repair_clears_error(src: &str, expected_code: &str) -> String {
+    verify_repair_clears_error_with_mode(src, expected_code, SyntaxMode::DotAssign)
 }
 
 #[test]
@@ -153,7 +157,7 @@ sim_all(p0: int, v0: int, n: int) {
   (bare, empty_l, empty_t, recent, item, chained, stopped)
 }
 "#;
-    let formatted = assert_module_roundtrip(src);
+    let formatted = assert_module_roundtrip_with_mode(src, SyntaxMode::Legacy);
     assert!(formatted.contains("loop t {"));
     assert!(formatted.contains("initial vel: int = v0 with carryForward;"));
     assert!(formatted.contains("initial walk::frames[-2].pos = -1;"));
@@ -170,7 +174,7 @@ sim_all(p0: int, v0: int, n: int) {
 
     // Verify AST variants and `InitTarget` / `IndexKey` helpers explicitly.
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
     assert!(parsed.errors.is_empty());
     assert!(matches!(
         parsed.arena.decl(parsed.top_decls[0]),
@@ -313,10 +317,11 @@ fn malformed_generation_forms_emit_structured_diags_and_verified_repairs() {
         assert_eq!(diags[0].code, "E_SYN_WILDCARD_INITIAL");
     }
 
-    // 2. `local initial ...` inside loop and at top level -> E_SYN_LOCAL_INITIAL + verified repair
-    let fixed_local = verify_repair_clears_error(
+    // 2. `local initial ...` inside loop (Legacy) and at top level -> E_SYN_LOCAL_INITIAL + verified repair
+    let fixed_local = verify_repair_clears_error_with_mode(
         "f() { loop { local initial x = 0; x' = x + 1; until x' > 3; } }",
         "E_SYN_LOCAL_INITIAL",
+        SyntaxMode::Legacy,
     );
     assert_eq!(
         fixed_local,
@@ -504,7 +509,7 @@ walk = loop t {
 };
 "#;
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
     assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
 
     let loop_expr = match parsed.arena.decl(parsed.top_decls[0]) {

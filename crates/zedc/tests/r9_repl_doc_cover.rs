@@ -169,7 +169,7 @@ fn cache_invariance_refresh_and_impurity() -> Result<()> {
     let dir = Temp::new()?;
     let file = dir.0.join("unit.zed");
     let args = ["test", "unit.zed", "--json", "--cache-dir", "verdicts"];
-    let source = "inc(x: int) -> int = { local y = x+1; y } test { 8 -> 9 }\n";
+    let source = "inc(x: int) -> int = { y = x+1; y } test { 8 -> 9 }\n";
     fs::write(&file, source)?;
     assert_eq!(json(&dir.0, &args)?["cached"], 0);
     fs::write(
@@ -206,7 +206,8 @@ fn cache_invariance_refresh_and_impurity() -> Result<()> {
 fn doc_fence_cache_and_link_validation() -> Result<()> {
     let dir = Temp::new()?;
     let file = dir.0.join("doc.zed");
-    let doc = "/// Example.\n/// ```zed\n/// main() -> int = { local a = 2; a + 1 };\n/// ```\nf() = 0;\n";
+    let doc =
+        "/// Example.\n/// ```zed\n/// main() -> int = { a = 2; a + 1 };\n/// ```\nf() = 0;\n";
     fs::write(&file, doc)?;
     let args = ["doc", "doc.zed", "--test", "--json", "--cache-dir", "docs"];
     assert_eq!(json(&dir.0, &args)?["fences_ok"], 1);

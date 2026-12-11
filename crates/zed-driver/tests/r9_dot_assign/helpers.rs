@@ -42,8 +42,8 @@ impl Drop for TempDir {
 }
 
 pub fn compile_dot(src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
-    assert_eq!(SyntaxMode::default(), SyntaxMode::Legacy);
+    assert_eq!(CheckConfig::default(), CheckConfig::DOT_ASSIGN);
+    assert_eq!(SyntaxMode::default(), SyntaxMode::DotAssign);
     let cfg = CompileConfig {
         use_prelude: false,
         ..CompileConfig::default()

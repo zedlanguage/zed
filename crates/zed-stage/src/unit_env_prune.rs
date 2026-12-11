@@ -46,7 +46,9 @@ const BUILTIN_COLL_FIELDS: &[&str] = &["len", "count", "keys", "values", "invers
 /// Returns `true` when block statement `sid` requires residualization in `eval_r1`
 /// (multi-target/record destructuring, or an exposed binding in a Form 2 tail-less block).
 pub(crate) fn block_stmt_is_nonstatic(ast: &AstArena, sid: StmtId, no_tail: bool) -> bool {
-    if no_tail && ast.syntax_mode() == zed_syntax::SyntaxMode::DotAssign {
+    let exposes = ast.stmt_dot_meta(sid).is_some_and(|m| m.any_exposed())
+        || matches!(ast.stmt(sid), Some(Stmt::Bind { local: false, .. }));
+    if no_tail && ast.syntax_mode() == zed_syntax::SyntaxMode::DotAssign && exposes {
         return true;
     }
     let Some(Stmt::Bind { targets, .. }) = ast.stmt(sid) else {

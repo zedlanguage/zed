@@ -221,17 +221,17 @@ sign_ok(s: Pos | Neg) -> int = match s {
 };
 
 main() -> int = {
-    local a = area(Circle(tag: #circle, r: 0))
+    a = area(Circle(tag: #circle, r: 0))
         + area(Circle(tag: #circle, r: 4))
         + area(Rect(tag: #rect, w: 3, h: 5));
-    local b = pick_disc({ tag: #x, x: 2 }) + pick_disc({ tag: #y, y: 8 });
-    local c = common_x({ tag: #a, x: 3 }) + common_x({ tag: #b, x: 4 });
-    local d = point_or_none(Point(x: 3, y: 4)) + point_or_none(#none);
-    local e = tup_or_none((5, 6)) + tup_or_none(#none);
-    local f = tup_disc((#num, 0)) + tup_disc((#num, 3)) + tup_disc((#flag, true)) + tup_disc((#flag, false));
-    local g = range_or_none(5) + range_or_none(10) + range_or_none(#none) + range_or_none(20);
-    local h = box_or_empty(#box({ x: 11 })) + box_or_empty(#box(#empty));
-    local k = sign_ok(Pos(x: 5)) + sign_ok(Neg(x: -4));
+    b = pick_disc({ tag: #x, x: 2 }) + pick_disc({ tag: #y, y: 8 });
+    c = common_x({ tag: #a, x: 3 }) + common_x({ tag: #b, x: 4 });
+    d = point_or_none(Point(x: 3, y: 4)) + point_or_none(#none);
+    e = tup_or_none((5, 6)) + tup_or_none(#none);
+    f = tup_disc((#num, 0)) + tup_disc((#num, 3)) + tup_disc((#flag, true)) + tup_disc((#flag, false));
+    g = range_or_none(5) + range_or_none(10) + range_or_none(#none) + range_or_none(20);
+    h = box_or_empty(#box({ x: 11 })) + box_or_empty(#box(#empty));
+    k = sign_ok(Pos(x: 5)) + sign_ok(Neg(x: -4));
     a + b + c + d + e + f + g + h + k
 };
 "#;

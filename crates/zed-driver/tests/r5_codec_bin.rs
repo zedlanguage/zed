@@ -23,35 +23,35 @@ type TestRes = Result<(), Box<dyn Error>>;
 fn prelude_codec_bin_passes_four_way_differential_parity() -> TestRes {
     let bin_src = r#"
 main() -> (bool, int, int, int, int, int, CodecLayer, CodecLayer, CodecLayer) = {
-    local be_ok = bin_is_big_endian(#big) && !bin_is_big_endian(#little);
-    local w_sum = bin_length_prefix_width(#w1)
+    be_ok = bin_is_big_endian(#big) && !bin_is_big_endian(#little);
+    w_sum = bin_length_prefix_width(#w1)
         + bin_length_prefix_width(#w2)
         + bin_length_prefix_width(#w4)
         + bin_length_prefix_width(#w8);
 
     // Bijective zigzag round-trip across positive, zero, and negative integers.
-    local z_ok = bin_zigzag_decode(bin_zigzag_encode(0))
+    z_ok = bin_zigzag_decode(bin_zigzag_encode(0))
         + bin_zigzag_decode(bin_zigzag_encode(-1))
         + bin_zigzag_decode(bin_zigzag_encode(1))
         + bin_zigzag_decode(bin_zigzag_encode(-42))
         + bin_zigzag_decode(bin_zigzag_encode(1000));
 
     // Canonical minimal uleb128 byte lengths: 0->1, 127->1, 128->2, 16384->3.
-    local v_sizes = bin_uleb128_size(0)
+    v_sizes = bin_uleb128_size(0)
         + bin_uleb128_size(127)
         + bin_uleb128_size(128)
         + bin_uleb128_size(16384);
 
     // Compose framed binary stacks with `codec_then_layer` from `prelude.codec`:
     // Canonical ⊓ Canonical = Canonical, Canonical ⊓ Codec (f64) = Codec!
-    local hdr = bin_length_prefixed(#w4, #big);
-    local int_stack = hdr.codec_then_layer(bin_u64(#big)).codec_then_layer(bin_uleb128());
-    local flt_stack = bin_fixed_size(8).codec_then_layer(bin_f64(#little));
-    local enc_stack = bin_delimited(0)
+    hdr = bin_length_prefixed(#w4, #big);
+    int_stack = hdr.codec_then_layer(bin_u64(#big)).codec_then_layer(bin_uleb128());
+    flt_stack = bin_fixed_size(8).codec_then_layer(bin_f64(#little));
+    enc_stack = bin_delimited(0)
         .codec_then_layer(bin_hex())
         .codec_then_layer(bin_base64());
 
-    local scalar_ranks = codec_class_rank(bin_u8().class)
+    scalar_ranks = codec_class_rank(bin_u8().class)
         + codec_class_rank(bin_i8().class)
         + codec_class_rank(bin_u16(#big).class)
         + codec_class_rank(bin_i16(#little).class)
@@ -62,7 +62,7 @@ main() -> (bool, int, int, int, int, int, CodecLayer, CodecLayer, CodecLayer) = 
         + codec_class_rank(bin_sleb128().class);
 
     // Stack meet ranks: int_stack = Canonical(2), flt_stack = Codec(1), enc_stack = Canonical(2).
-    local stack_ranks = codec_class_rank(int_stack.class)
+    stack_ranks = codec_class_rank(int_stack.class)
         + codec_class_rank(flt_stack.class)
         + codec_class_rank(enc_stack.class);
 

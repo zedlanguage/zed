@@ -74,10 +74,10 @@ fn eval_elaborated(src: &str) -> Value {
 fn r7_a06_stmt_forward_calls_later_capturing_local_fn_with_and_without_earlier_fn() {
     let with_earlier = "\
 main() -> int = {
-    local k = 2;
-    local a(n: int) -> int = n + k;
-    local y = g(2);
-    local g(n: int) -> int = n + k;
+    k = 2;
+    a(n: int) -> int = n + k;
+    y = g(2);
+    g(n: int) -> int = n + k;
     y + a(1)
 };
 ";
@@ -85,9 +85,9 @@ main() -> int = {
 
     let without_earlier = "\
 main() -> int = {
-    local k = 2;
-    local y = g(2);
-    local g(n: int) -> int = n + k;
+    k = 2;
+    y = g(2);
+    g(n: int) -> int = n + k;
     y + 10
 };
 ";
@@ -95,8 +95,8 @@ main() -> int = {
 
     let forward_lifted_stmt = "\
 main() -> int = {
-    local y = g(5);
-    local g(n: int) -> int = n * 3;
+    y = g(5);
+    g(n: int) -> int = n * 3;
     y
 };
 ";
@@ -112,15 +112,15 @@ fn r7_c02_omitted_default_forward_bind_and_infix_call_defaults() {
 struct Tag { id: int }
 main() -> (int, Utf8String) = (
     {
-        local f(x: int) -> int = g(x);
-        local k = 10;
-        local g(x: int, d: int = k) -> int = x + d;
+        f(x: int) -> int = g(x);
+        k = 10;
+        g(x: int, d: int = k) -> int = x + d;
         f(5)
     },
     {
-        local render(t: Tag) -> Utf8String = \"v=${t}\";
-        local suf_v = \"tag7\";
-        local Utf8String(t: Tag, suf: Utf8String = suf_v) -> Utf8String = suf ++ \"!\";
+        render(t: Tag) -> Utf8String = \"v=${t}\";
+        suf_v = \"tag7\";
+        Utf8String(t: Tag, suf: Utf8String = suf_v) -> Utf8String = suf ++ \"!\";
         render(Tag(id: 7))
     }
 );
@@ -135,10 +135,10 @@ main() -> (int, Utf8String) = (
 
     let infix_defaults = "\
 main() -> int = {
-    local k = 100;
-    local my_add(a: int, b: int, c: int = k) -> int = a + b + c;
-    local caller_fn(x: int) -> int = x ~my_add~ 2;
-    local caller_lam = (x: int) -> x ~my_add~ 3;
+    k = 100;
+    my_add(a: int, b: int, c: int = k) -> int = a + b + c;
+    caller_fn(x: int) -> int = x ~my_add~ 2;
+    caller_lam = (x: int) -> x ~my_add~ 3;
     caller_fn(5) + caller_lam(6)
 };
 ";
@@ -150,10 +150,10 @@ fn r7_a07_and_n2_unused_kernel_default_passes_and_omitted_cycle_diagnoses_cleanl
     // Explicit argument overrides `v: int = y`, so `g` has no declaration-time dependency on `y`.
     let unused_default = "\
 main() -> int = {
-    local k = 2;
-    local f(n: int) -> int = g(n, 9);
-    local y = f(1);
-    local g(n: int, v: int = y) -> int = n + v + k;
+    k = 2;
+    f(n: int) -> int = g(n, 9);
+    y = f(1);
+    g(n: int, v: int = y) -> int = n + v + k;
     y
 };
 ";
@@ -162,9 +162,9 @@ main() -> int = {
     // Omitting `v` makes `f` genuinely depend on `y` via `v`'s default -> stmt-fn cycle!
     let omitted_cycle = "\
 main() -> int = {
-    local f(n: int) -> int = g(n);
-    local y = f(1);
-    local g(n: int, v: int = y) -> int = n + v;
+    f(n: int) -> int = g(n);
+    y = f(1);
+    g(n: int, v: int = y) -> int = n + v;
     y
 };
 ";
@@ -189,10 +189,10 @@ main() -> int = {
     // a genuine data cycle `z = mid + 5` still diagnoses `R7-N2` in both tiers.
     let pure_reordered = "\
 main() -> int = {
-    local f(n: int) -> int = g(n);
-    local mid = f(3);
-    local z = 5;
-    local g(n: int) -> int = z + n;
+    f(n: int) -> int = g(n);
+    mid = f(3);
+    z = 5;
+    g(n: int) -> int = z + n;
     mid
 };
 ";
@@ -200,10 +200,10 @@ main() -> int = {
 
     let stmt_fn_cycle = "\
 main() -> int = {
-    local f(n: int) -> int = g(n);
-    local mid = f(3);
-    local z = mid + 5;
-    local g(n: int) -> int = z + n;
+    f(n: int) -> int = g(n);
+    mid = f(3);
+    z = mid + 5;
+    g(n: int) -> int = z + n;
     mid
 };
 ";
@@ -229,11 +229,11 @@ fn r7_c03_outer_shadowed_pun_lifted_puns_and_self_recursive_pun() {
     let shadowed_outer = "\
 take(x: int) -> int = x;
 main() -> int = {
-    local x = 10;
+    x = 10;
     {
-        local g() -> int = f();
-        local f() -> int = take(x:);
-        local x = 99;
+        g() -> int = f();
+        f() -> int = take(x:);
+        x = 99;
         g() + x
     }
 };
@@ -245,10 +245,10 @@ main() -> int = {
 struct BoxFn { b: (int) -> int }
 apply1(b: (int) -> int, x: int) -> int = b(x);
 main() -> int = {
-    local b(x: int) -> int = x * 3;
-    local a(x: int) -> int = {
-        local rec = { b: };
-        local bx = BoxFn(b:);
+    b(x: int) -> int = x * 3;
+    a(x: int) -> int = {
+        rec = { b: };
+        bx = BoxFn(b:);
         apply1(b:, x: x) + (rec.b)(x) + (bx.b)(x)
     };
     a(7)
@@ -260,9 +260,9 @@ main() -> int = {
     let forward_lifted_pun = "\
 apply1(b: (int) -> int, x: int) -> int = b(x);
 main() -> int = {
-    local bias = 1;
-    local a(x: int) -> int = apply1(b:, x: x) + bias;
-    local b(x: int) -> int = x * 4;
+    bias = 1;
+    a(x: int) -> int = apply1(b:, x: x) + bias;
+    b(x: int) -> int = x * 4;
     a(5)
 };
 ";
@@ -275,8 +275,8 @@ main() -> int = {
     let self_rec_pun = "\
 apply1(f: (int) -> int, x: int) -> int = f(x);
 main() -> int = {
-    local k = 1;
-    local f(n: int) -> int = if n <= 0 { k } else { apply1(f:, x: n - 1) };
+    k = 1;
+    f(n: int) -> int = if n <= 0 { k } else { apply1(f:, x: n - 1) };
     f(2)
 };
 ";
@@ -290,8 +290,8 @@ ov_fn(x: int) -> int = x + 1;
 ov_fn(s: Utf8String) -> Utf8String = s;
 take_mixed(cb: (int) -> int, tag: int) -> int = cb(tag);
 main() -> (int, int, int) = {
-    local g = ov_fn;
-    local tag = 30;
+    g = ov_fn;
+    tag = 30;
     (
         take_mixed(g, tag: 10),
         take_mixed(x -> x + 2, tag: 20),
@@ -380,9 +380,9 @@ f(x: int | #err(int)) -> int = 1;
 f(x: Utf8String) -> int = 2;
 h(x: int | #err(1)) -> int = 1;
 run(c: bool) -> (int, int) = {
-    local g: (int | #err(1)) -> int = f;
-    local a = g(if c { #err(1) } else { #err(2) }) else #err(_) -> 77;
-    local b = h(if c { #err(1) } else { #err(2) }) else #err(_) -> 77;
+    g: (int | #err(1)) -> int = f;
+    a = g(if c { #err(1) } else { #err(2) }) else #err(_) -> 77;
+    b = h(if c { #err(1) } else { #err(2) }) else #err(_) -> 77;
     (a, b)
 };
 main() -> (int, int) = run(true);
@@ -418,20 +418,20 @@ struct Top { v: int }
 Utf8String(t: Top) -> Utf8String = \"top\";
 main() -> (Utf8String, (Utf8String, int)) = (
     {
-        local k = 7;
-        local tag = \"t\";
-        local type LocalInt = int;
-        local s = \"${Box(v: 1)}:${Box(v: 2)}:${f(3)}\";
-        local Utf8String(b: Box, p: Utf8String = tag) -> Utf8String = p ++ \"!\";
-        local Utf8String(n: LocalInt) -> Utf8String = if n == 10 { \"10\" } else { \"?\" };
-        local f(n: LocalInt) -> int = n + k;
+        k = 7;
+        tag = \"t\";
+        type LocalInt = int;
+        s = \"${Box(v: 1)}:${Box(v: 2)}:${f(3)}\";
+        Utf8String(b: Box, p: Utf8String = tag) -> Utf8String = p ++ \"!\";
+        Utf8String(n: LocalInt) -> Utf8String = if n == 10 { \"10\" } else { \"?\" };
+        f(n: LocalInt) -> int = n + k;
         s
     },
     {
-        local k = 1;
-        local s = \"${Top(v: 1)}\";
-        local y = g(2);
-        local g(n: int) -> int = n + k;
+        k = 1;
+        s = \"${Top(v: 1)}\";
+        y = g(2);
+        g(n: int) -> int = n + k;
         (s, y)
     }
 );

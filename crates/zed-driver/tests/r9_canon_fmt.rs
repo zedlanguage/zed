@@ -196,7 +196,7 @@ fn four_way_differential_parity_before_and_after_canonical_formatting() -> TestR
         (
             "long_wrapping_and_match",
             "score(alpha_input:int,beta_input:int,gamma_input:int,delta_input:int)->int {\n\
-               local total = alpha_input+beta_input+gamma_input+delta_input;\n\
+               total = alpha_input+beta_input+gamma_input+delta_input;\n\
                match total { 0 -> 1, 42 -> 100, _ -> total * 2 }\n\
              }\n\
              main()->int = score(10,11,12,9);\n",

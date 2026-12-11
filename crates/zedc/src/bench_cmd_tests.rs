@@ -317,7 +317,7 @@ bench_ologn_zero_halve(n: int) -> int = halve_rec(n, 0);
 bench_zero_linear(n: int) -> int = sum_rec(0, n * 20, 0);
 
 bench_alloc_array(n: int) -> int = {
-    local xs = for i in 0..<n { i * 2 };
+    xs = for i in 0..<n { i * 2 };
     xs.len
 };
 
@@ -476,7 +476,7 @@ local outer_sum(i: int, n: int, acc: int) -> int = if i >= n {
 bench_quad(n: int) -> int = outer_sum(0, n, 0);
 
 bench_zero_leaks_alloc(n: int) -> int = {
-    local xs = for i in 0..<n { i };
+    xs = for i in 0..<n { i };
     xs.len
 };
 

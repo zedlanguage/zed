@@ -20,7 +20,12 @@ type TestRes = Result<(), Box<dyn Error>>;
 
 fn parse_and_resolve(src: &str) -> (zed_syntax::ParseOutput, zed_resolve::ResolvedUnit, Interner) {
     let mut interner = Interner::new();
-    let parsed = zed_syntax::parse_module(FileId(0), src, &mut interner);
+    let parsed = zed_syntax::parse_module_with_mode(
+        FileId(0),
+        src,
+        &mut interner,
+        zed_syntax::SyntaxMode::Legacy,
+    );
     assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
     let prelude = zed_check::standard_prelude_with_collections(&mut interner);
     let resolved = zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);

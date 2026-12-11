@@ -187,7 +187,7 @@ dyn_abs(x: int) -> int = if x >= 0 { x } else { 0 - x };
 narrow_then(x: int[1..=10]) -> int = if x >= 1 { x } else { x / 0 };
 narrow_else(x: int[1..=10]) -> int = if x > 20 { x / 0 } else { x };
 inferred(x: int) = {
-  local t = -x;
+  t = -x;
   (t / (x + 1) else #divByZero -> 0) + (if x > 0 { 1 } else { 2 })
 };
 ";

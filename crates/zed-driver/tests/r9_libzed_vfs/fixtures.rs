@@ -281,11 +281,11 @@ pub(crate) const FOUR_WAY_CASES: &[(&str, &str, &str, &str)] = &[
         "src/vfs/slice.zed",
         r#"
 main() -> int = {
-    local root = vfs_slice_from_bytes([10, 20, 30, 40, 50, 60]);
-    local sub = vfs_slice_subslice(root, 1, 4) else #outOfBounds -> root;
-    local b = vfs_slice_subslice_read_u8_o1(sub, 1, 3, 1);
-    local bad = vfs_normalize_entry_path([46, 46, 47, 120]) else #unsafeArchivePath -> [99];
-    local ch = vfs_split_chain([97, 46, 122, 105, 112, 33, 47, 98, 46, 116, 120, 116]) else #unsafeArchivePath -> [];
+    root = vfs_slice_from_bytes([10, 20, 30, 40, 50, 60]);
+    sub = vfs_slice_subslice(root, 1, 4) else #outOfBounds -> root;
+    b = vfs_slice_subslice_read_u8_o1(sub, 1, 3, 1);
+    bad = vfs_normalize_entry_path([46, 46, 47, 120]) else #unsafeArchivePath -> [99];
+    ch = vfs_split_chain([97, 46, 122, 105, 112, 33, 47, 98, 46, 116, 120, 116]) else #unsafeArchivePath -> [];
     if b == 40 && bad.len == 1 && ch.len == 2 { 101 } else { 0 }
 };
 "#,
@@ -296,14 +296,14 @@ main() -> int = {
         "src/vfs/policy.zed",
         r#"
 main() -> int = {
-    local pol = vfs_cache_policy_default();
-    local p0 = vfs_decide_materialization(pol, true, 100, VFS_HINT_SINGLE_SEQ(), 1)
+    pol = vfs_cache_policy_default();
+    p0 = vfs_decide_materialization(pol, true, 100, VFS_HINT_SINGLE_SEQ(), 1)
         else #missingTempDirCap -> -1 else #limitExceeded -> -2;
-    local p1 = vfs_decide_materialization(pol, false, 100, VFS_HINT_SINGLE_SEQ(), 1)
+    p1 = vfs_decide_materialization(pol, false, 100, VFS_HINT_SINGLE_SEQ(), 1)
         else #missingTempDirCap -> -1 else #limitExceeded -> -2;
-    local al = vfs_allowance_new(vfs_budget_default());
-    local ok_sm = vfs_allowance_check_ratio(al, 2048, 1) else #limitExceeded -> false;
-    local rej_lg = vfs_allowance_check_ratio(al, 8192, 1) else #limitExceeded -> false;
+    al = vfs_allowance_new(vfs_budget_default());
+    ok_sm = vfs_allowance_check_ratio(al, 2048, 1) else #limitExceeded -> false;
+    rej_lg = vfs_allowance_check_ratio(al, 8192, 1) else #limitExceeded -> false;
     if p0 == VFS_PLAN_ZERO_COPY() && p1 == VFS_PLAN_STREAM_DIRECT() && ok_sm && !rej_lg { 102 } else { 0 }
 };
 "#,
@@ -314,12 +314,12 @@ main() -> int = {
         "src/vfs/cache.zed",
         r#"
 main() -> int = {
-    local r1 = vfs_cache_insert_bytes(vfs_cache_new(8, 16), vfs_cache_tracker_new(), 1, [97], [1, 2, 3, 4]);
-    local r2 = vfs_cache_insert_bytes(r1[0], r1[1], 1, [98], [5, 6, 7, 8]);
-    local g1 = vfs_cache_get(r2[0], r2[1], 1, [97]);
-    local r3 = vfs_cache_insert_bytes(g1[0], g1[1], 1, [99], [9, 10, 11, 12]);
-    local gb = vfs_cache_get(r3[0], r3[1], 1, [98]);
-    local ga = vfs_cache_get(gb[0], gb[1], 1, [97]);
+    r1 = vfs_cache_insert_bytes(vfs_cache_new(8, 16), vfs_cache_tracker_new(), 1, [97], [1, 2, 3, 4]);
+    r2 = vfs_cache_insert_bytes(r1[0], r1[1], 1, [98], [5, 6, 7, 8]);
+    g1 = vfs_cache_get(r2[0], r2[1], 1, [97]);
+    r3 = vfs_cache_insert_bytes(g1[0], g1[1], 1, [99], [9, 10, 11, 12]);
+    gb = vfs_cache_get(r3[0], r3[1], 1, [98]);
+    ga = vfs_cache_get(gb[0], gb[1], 1, [97]);
     if !gb[3] && ga[3] && ga[1].cache_evictions == 1 { 103 } else { 0 }
 };
 "#,
@@ -330,7 +330,7 @@ main() -> int = {
         "src/vfs/zip_view.zed",
         r#"
 main() -> int = {
-    local z = [
+    z = [
         80, 75, 3, 4, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 129, 250, 97, 232, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 97, 72, 105,
         80, 75, 1, 2, 20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 129, 250, 97, 232, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 97,
         80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 47, 0, 0, 0, 33, 0, 0, 0, 0, 0
@@ -353,19 +353,19 @@ main() -> int = {
         "src/vfs/tar_view.zed",
         r#"
 main() -> int = {
-    local emp: [int] = [];
-    local z = loop {
-        initial i = 0; initial a = emp;
+    emp: [int] = [];
+    z = loop {
+        initial .i = 0; initial .a = emp;
         while i < 1536;
-        local b = if i == 0 { 97 } else if i == 134 { 50 } else if i >= 124 && i < 135 { 48 }
+        b = if i == 0 { 97 } else if i == 134 { 50 } else if i >= 124 && i < 135 { 48 }
             else if i == 156 { 48 } else if i >= 148 && i < 156 { 32 } else if i == 512 { 65 } else if i == 513 { 66 } else { 0 };
         a' = a.push(b); i' = i + 1;
     }.a;
-    local csum = loop { initial j = 0; initial acc = 0; while j < 512; acc' = acc + (z[j] else #outOfBounds -> 0); j' = j + 1; }.acc;
-    local z2 = loop {
-        initial k = 0; initial out = emp;
+    csum = loop { initial .j = 0; initial .acc = 0; while j < 512; acc' = acc + (z[j] else #outOfBounds -> 0); j' = j + 1; }.acc;
+    z2 = loop {
+        initial .k = 0; initial .out = emp;
         while k < 1536;
-        local b = if k == 148 { 48 + ((csum div 32768) mod 8) }
+        b = if k == 148 { 48 + ((csum div 32768) mod 8) }
             else if k == 149 { 48 + ((csum div 4096) mod 8) }
             else if k == 150 { 48 + ((csum div 512) mod 8) }
             else if k == 151 { 48 + ((csum div 64) mod 8) }
@@ -391,12 +391,12 @@ main() -> int = {
         "src/vfs/rar_view.zed",
         r#"
 main() -> int = {
-    local bad = match vfs_mount_rar5_bytes([82, 97, 114, 33], 64) {
+    bad = match vfs_mount_rar5_bytes([82, 97, 114, 33], 64) {
         #badRar -> true, #encryptedArchive -> false, #unsupportedRarMethod -> false,
         #unsafeArchivePath -> false, #corruptChecksum -> false, #limitExceeded -> false,
         _ -> false,
     };
-    local ok_r = [
+    ok_r = [
         82, 97, 114, 33, 26, 7, 1, 0,
         197, 26, 51, 50, 3, 1, 0, 0,
         25, 178, 58, 53, 3, 5, 0, 0
@@ -419,12 +419,12 @@ local let_ok(bad: bool, ok_r: [int]) -> int =
         "src/vfs/resource.zed",
         r#"
 main() -> int = {
-    local a0 = res_acquire(res_pool_new(true), res_spec_spill_file(1, 256));
-    local a1 = res_acquire_with_deps(a0[0], res_spec_default(2), [a0[1]]) else #invalidResource -> (a0[0], -1);
-    local p1 = res_release(a1[0], a0[1]);
-    local ne = res_notify_error(p1, a1[1], 7);
-    local p2 = res_release(ne[0], a1[1]);
-    local h_ok = match res_hedge_checked(res_policy_idempotent(), 10, 0, 100, 80, true, true, 1, 20, true, 2) {
+    a0 = res_acquire(res_pool_new(true), res_spec_spill_file(1, 256));
+    a1 = res_acquire_with_deps(a0[0], res_spec_default(2), [a0[1]]) else #invalidResource -> (a0[0], -1);
+    p1 = res_release(a1[0], a0[1]);
+    ne = res_notify_error(p1, a1[1], 7);
+    p2 = res_release(ne[0], a1[1]);
+    h_ok = match res_hedge_checked(res_policy_idempotent(), 10, 0, 100, 80, true, true, 1, 20, true, 2) {
         #invalidLimit -> false,
         #nonIdempotentRetry -> false,
         #timeout -> false,

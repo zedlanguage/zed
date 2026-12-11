@@ -226,35 +226,35 @@ top_ov(s: Utf8String) -> int = s.len + 200;
 apply_int(cb: int -> int, v: int) -> int = cb(v);
 
 main() -> (int, int, int, int, int) = {
-    local outer_bias = 7;
+    outer_bias = 7;
 
-    local multi = {
-        local f(x: int) -> int = x + outer_bias;
-        local f(s: Utf8String) -> int = s.len * 10 + outer_bias;
-        local f(flag: bool, step: int = 5) -> int = if flag { step + outer_bias } else { step };
-        local pick: int -> int = f;
+    multi = {
+        f(x: int) -> int = x + outer_bias;
+        f(s: Utf8String) -> int = s.len * 10 + outer_bias;
+        f(flag: bool, step: int = 5) -> int = if flag { step + outer_bias } else { step };
+        pick: int -> int = f;
         f(3) + f("zed") + f(true) + f(false, 9) + 6.f() + apply_int(pick, 11)
     };
 
-    local shadow_a = {
-        local top_ov(x: int) -> int = x * 3;
-        local top_ov(flag: bool) -> int = if flag { 40 } else { 0 };
+    shadow_a = {
+        top_ov(x: int) -> int = x * 3;
+        top_ov(flag: bool) -> int = if flag { 40 } else { 0 };
         top_ov(8) + top_ov(true)
     };
 
-    local shadow_b = {
-        local top_ov(x: int) -> int = x + 50;
-        local top_ov(a: int, b: int) -> int = a * b;
+    shadow_b = {
+        top_ov(x: int) -> int = x + 50;
+        top_ov(a: int, b: int) -> int = a * b;
         top_ov(4) + top_ov(6, 7)
     };
 
-    local mutual_fwd = {
-        local step(n: int) -> int = if n <= 0 { step(false) } else { step(true) + step(n - 1) };
-        local step(active: bool) -> int = if active { 8 } else { 2 };
+    mutual_fwd = {
+        step(n: int) -> int = if n <= 0 { step(false) } else { step(true) + step(n - 1) };
+        step(active: bool) -> int = if active { 8 } else { 2 };
         step(3)
     };
 
-    local top_intact = top_ov(5) + top_ov("abcd");
+    top_intact = top_ov(5) + top_ov("abcd");
     (multi, shadow_a, shadow_b, mutual_fwd, top_intact)
 };
 "#;

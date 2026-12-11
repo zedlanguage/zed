@@ -104,13 +104,13 @@ impl ExportPreds<'_> {
 }
 
 /// Demand-driven hygienic prelude preparation for a Zed source string in
-/// [`SyntaxMode::Legacy`].
+/// [`SyntaxMode::DotAssign`].
 #[must_use]
 pub fn prepare_source_with_prelude<'a>(
     source: &'a str,
     use_prelude: bool,
 ) -> PreparedPreludeSource<'a> {
-    prepare_source_with_mode(source, use_prelude, SyntaxMode::Legacy)
+    prepare_source_with_mode(source, use_prelude, SyntaxMode::DotAssign)
 }
 
 /// Demand-driven hygienic prelude preparation for a Zed source string under an

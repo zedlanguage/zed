@@ -282,7 +282,7 @@ fn build_ufcs_linking_workspaces(n: usize) -> (Option<LoadedWorkspace>, Option<L
     for i in 0..n {
         let _ = writeln!(
             m1,
-            "f{i}(x: int) -> bool = {{ local v = x.wrap_big; (x + {i}).is_big && {{ is_big: true }}.is_big && v.is_big }};"
+            "f{i}(x: int) -> bool = {{ v = x.wrap_big; (x + {i}).is_big && {{ is_big: true }}.is_big && v.is_big }};"
         );
     }
     let last = n.saturating_sub(1);
@@ -369,7 +369,7 @@ fn build_wide_top_methods_x_sibling_blocks(n: usize) -> Option<LoadedWorkspace> 
     for i in 0..n {
         let _ = writeln!(
             helper,
-            "    _ = {{ local m(flag: bool) -> int = if flag {{ 1 }} else {{ 0 }}; (#t{i}).m() + m(true) }};"
+            "    _ = {{ m(flag: bool) -> int = if flag {{ 1 }} else {{ 0 }}; (#t{i}).m() + m(true) }};"
         );
     }
     let _ = writeln!(helper, "    0\n}};");

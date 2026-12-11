@@ -93,10 +93,7 @@ fn gen_nested_form2_collapse_src(leaves: usize) -> String {
     let _ = writeln!(src, "collapse(x: int, y: int) {{");
     write_tree(&mut src, 0, leaves);
     let _ = writeln!(src, "\n}}");
-    let _ = writeln!(
-        src,
-        "main() -> int {{ local r = collapse(0, 7); r.a + r.b }}"
-    );
+    let _ = writeln!(src, "main() -> int {{ r = collapse(0, 7); r.a + r.b }}");
     src
 }
 
@@ -114,7 +111,7 @@ fn gen_transitive_effects_chain_src(n: usize) -> String {
         let _ = writeln!(src, "r{i}() {{ r{prev}() }}");
     }
     let last = n - 1;
-    let _ = writeln!(src, "main() {{ local _x = r{last}(); w{last}(1); }}");
+    let _ = writeln!(src, "main() {{ _x = r{last}(); w{last}(1); }}");
     src
 }
 
@@ -211,11 +208,11 @@ fn scaling_form2_exposed_loop_jit_linear_zero_leak() -> TestRes {
         format!(
             "\
 main() -> int {{
-  local r = loop t {{
+  r = loop t {{
     while t < {iters};
     initial a = 0;
     initial b = 1;
-    local step = t + 1;
+    step = t + 1;
     a' = a + step;
     b' = b + 2;
   }};
@@ -255,16 +252,16 @@ fn scaling_form3_masked_tail_rec_jit_zero_alloc_linear() -> TestRes {
             "\
 sum_masked(i: int, n: int, acc: int) -> int {{
   if i >= n {{
-    local done = acc;
+    done = acc;
     done
   }} else {{
-    local step = i + 1;
-    local next = acc + step;
+    step = i + 1;
+    next = acc + step;
     sum_masked(step, n, next)
   }}
 }}
 main() -> int {{
-  local ans = sum_masked(0, {iters}, 0);
+  ans = sum_masked(0, {iters}, 0);
   ans
 }}
 "

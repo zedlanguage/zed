@@ -194,7 +194,7 @@ fn b22_p1_8_reverse_alias_chain_and_nested_port_scope_undo() -> TestRes {
     src.push_str("l1 = l2;\nl2 = (x: Utf8String) -> { println(x); 0 };\n");
     src.push_str("k_const = 42;\n");
     src.push_str("@nonblocking\ncall_chain() -> int = { a1(\"boom\"); 0 };\n");
-    src.push_str("@nonblocking\ncall_fn_alias() -> int = { local g = real_fn; local g2 = g; local h = (x: Utf8String) -> { println(x); 0 }; local h2 = h; f1(\"hi\") + l1(\"ho\") + g2(\"a\") + h2(\"b\") + k_const };\n");
+    src.push_str("@nonblocking\ncall_fn_alias() -> int = { g = real_fn; g2 = g; h = (x: Utf8String) -> { println(x); 0 }; h2 = h; f1(\"hi\") + l1(\"ho\") + g2(\"a\") + h2(\"b\") + k_const };\n");
     let cfg = OrderCapConfig {
         capability_policy: CapabilityPolicy::allow_only("app", []),
         strict_nonblocking: false,

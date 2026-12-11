@@ -66,7 +66,7 @@ fn r6_r9_u1_without_and_emit_erased_soundness() -> TestRes {
 struct S { ghost: int = 1, val: int = 2 }
 leak_tail(s: S) -> int = s.ghost without names;
 leak_recv(s: S) -> int = (s without names).ghost;
-leak_blk(s: S) -> int = ({ local x = s without names; x }).ghost;
+leak_blk(s: S) -> int = ({ x = s without names; x }).ghost;
 "#;
     assert_type_valid("u1_read_without", read_without);
     assert_eq!(
@@ -79,7 +79,7 @@ leak_blk(s: S) -> int = ({ local x = s without names; x }).ghost;
 @erased(ghost)
 struct S { ghost: int = 1, val: int = 2 }
 ok_recv(s: S) -> int = (s without names).val;
-ok_blk(s: S) -> int = ({ local x = s without names; x }).val;
+ok_blk(s: S) -> int = ({ x = s without names; x }).val;
 "#;
     assert_type_valid("u1_ok_without", ok_without);
     assert!(check_erased_src(ok_without).is_ok());
@@ -96,13 +96,13 @@ emit_fn() -> int = {{ emit 1; 0 }};
 @erased without_arg_impure(x: int) -> int = x without units(impure_helper());
 @erased without_arg_pun(x: int, cb: () -> int) -> int = x without units(cb:);
 ret_in_without() -> int = {{
-    local f = {{ ({{ return impure_helper; 0 }}) without names; pure_helper }};
-    @erased local _g = f();
+    f = {{ ({{ return impure_helper; 0 }}) without names; pure_helper }};
+    @erased _g = f();
     0
 }};
 ret_in_emit() -> int = {{
-    local f = {{ emit ({{ return impure_helper; 0 }}); pure_helper }};
-    @erased local _g = f();
+    f = {{ emit ({{ return impure_helper; 0 }}); pure_helper }};
+    @erased _g = f();
     0
 }};
 "
@@ -125,8 +125,8 @@ secret: int = 0;
 struct Ghost { secret: int, pub_v: int }
 
 leak_local() -> int = {
-    local g = Ghost(secret: 42, pub_v: 1);
-    local r: { secret: int, pub_v: int } = g;
+    g = Ghost(secret: 42, pub_v: 1);
+    r: { secret: int, pub_v: int } = g;
     r.secret
 };
 
@@ -152,8 +152,8 @@ secret: int = 0;
 struct Ghost { secret: int, pub_v: int }
 
 coerce_bind() -> int = {
-    local g = Ghost(secret: 42, pub_v: 1);
-    local r: { secret: int, pub_v: int } = g;
+    g = Ghost(secret: 42, pub_v: 1);
+    r: { secret: int, pub_v: int } = g;
     r.pub_v
 };
 
@@ -177,20 +177,20 @@ secret: int = 0;
 struct Ghost { secret: int, pub_v: int }
 
 ok_lit_direct() -> int = ({ secret: 1 }).secret;
-ok_lit_local() -> int = { local r = { secret: 1 }; r.secret };
-ok_lit_annot() -> int = { local r: { secret: int } = { secret: 1 }; r.secret };
-ok_lit_with() -> int = { local r = { secret: 1 } with { secret = 2 }; r.secret };
+ok_lit_local() -> int = { r = { secret: 1 }; r.secret };
+ok_lit_annot() -> int = { r: { secret: int } = { secret: 1 }; r.secret };
+ok_lit_with() -> int = { r = { secret: 1 } with { secret = 2 }; r.secret };
 ok_lit_match() -> int = match { secret: 1 } { { secret: x } -> x };
 ok_width_proj() -> int = {
-    local g = Ghost(secret: 42, pub_v: 1);
-    local r: { pub_v: int } = g;
+    g = Ghost(secret: 42, pub_v: 1);
+    r: { pub_v: int } = g;
     r.pub_v
 };
 safe_param(r: { pub_v: int }) -> int = r.pub_v;
 ok_safe_call() -> int = safe_param(Ghost(secret: 77, pub_v: 2));
 @erased
 ok_spec_coerce(g: Ghost) -> int = {
-    local r: { secret: int } = g;
+    r: { secret: int } = g;
     r.secret
 };
 "#;
@@ -222,22 +222,22 @@ fn_ret_stmt(g: Ghost) -> SRec = { return g; };
 fn_def(r: SRec = Ghost()) -> int = 0;
 take_named(a: int, r: SRec) -> int = a;
 exercise(g: Ghost, c: Consumer) -> int = {
-    local r = g;
-    local _a = take_named(1, r:);
-    local _b = take_named(r: g, a: 1);
-    local _c = ((x: SRec) -> 0)(g);
-    local _d = Holder(g);
-    local _e = Holder(r: g);
-    local _f: Holder = { r: g };
-    local _g: Holder = { r: };
-    local _h = c.take(g);
-    local _i: SRecAnd = g;
-    local _j = loop { initial lr: SRec = g; break; };
-    local _k = match g { (m is { secret: int }) -> 0, _ -> 1 };
+    r = g;
+    _a = take_named(1, r:);
+    _b = take_named(r: g, a: 1);
+    _c = ((x: SRec) -> 0)(g);
+    _d = Holder(g);
+    _e = Holder(r: g);
+    _f: Holder = { r: g };
+    _g: Holder = { r: };
+    _h = c.take(g);
+    _i: SRecAnd = g;
+    _j = loop { initial lr: SRec = g; break; };
+    _k = match g { (m is { secret: int }) -> 0, _ -> 1 };
     k(x: SRec) -> int = 0;
     nested_ret(x: Ghost) -> SRec = x;
-    local _l = k(g);
-    local _m = nested_ret(g);
+    _l = k(g);
+    _m = nested_ret(g);
     _a + _b + _c + _h + _k + _l
 };
 "#;
@@ -260,14 +260,14 @@ struct Boxed {{ v: int }}
 case_block_local() -> int = {{
     struct Inner {{ cb: () -> int }}
     type InnerAlias = Inner;
-    k(x: InnerAlias) -> int = {{ @erased local _g = run(x.cb); 0 }};
+    k(x: InnerAlias) -> int = {{ @erased _g = run(x.cb); 0 }};
     k(Inner(cb: impure_helper))
 }};
 
 case_shadowed_top() -> int = {{
     struct Boxed {{ cb: () -> int }}
     type BoxedAlias = Boxed;
-    k(x: BoxedAlias) -> int = {{ @erased local _g = run(x.cb); 0 }};
+    k(x: BoxedAlias) -> int = {{ @erased _g = run(x.cb); 0 }};
     k(Boxed(cb: impure_helper))
 }};
 "
@@ -282,13 +282,13 @@ case_shadowed_top() -> int = {{
 
     // Lexical alias isolation: unrelated block-local `type T = () -> int` must NOT poison `type T = int`.
     let case_2b = r#"
-other_scope() -> int = { type T = () -> int; 0 };
+other_scope() -> int = { type T = () -> int; _f: T = () -> 0; _ = _f; 0 };
 use_val(f: () -> int) -> int = f();
 use_val(n: int) -> int = n;
 
 clean_scope() -> int = {
     type T = int;
-    k(x: T) -> int = { @erased local _g = use_val(x); x };
+    k(x: T) -> int = { @erased _g = use_val(x); x };
     k(42)
 };
 "#;
@@ -321,18 +321,18 @@ chained_alias() -> int = {{
     type A = Inner;
     type B = A;
     struct Holder {{ f: B }}
-    k(h: Holder) -> int = {{ @erased local _g = run(h.f.cb); 0 }};
+    k(h: Holder) -> int = {{ @erased _g = run(h.f.cb); 0 }};
     k(Holder(f: Inner(cb: impure_helper)))
 }};
 
 block_recv_alias() -> int = {{
-    local x = {{
+    x = {{
         struct Loc {{ cb: () -> int }}
         type LA = Loc;
-        local v: LA = Loc(cb: impure_helper);
+        v: LA = Loc(cb: impure_helper);
         v
     }};
-    @erased local _g = run(x.cb);
+    @erased _g = run(x.cb);
     0
 }};
 "
@@ -350,9 +350,9 @@ fn r6_r9_u2_declaration_site_capture_snapshots() -> TestRes {
     let case_3a1 = format!(
         "{HDR}
 f() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct S {{ x: int = cb() }}
-    {{ local cb = () -> 1; @erased local _g = S().x; cb() }}
+    {{ cb = () -> 1; @erased _g = S().x; cb() }}
 }};
 "
     );
@@ -364,7 +364,7 @@ f() -> int = {{
         "{HDR}
 f(cb: () -> int) -> int = {{
     struct S {{ x: int = cb() }}
-    {{ local cb = () -> 1; @erased local _g = S().x; cb() }}
+    {{ cb = () -> 1; @erased _g = S().x; cb() }}
 }};
 "
     );
@@ -376,9 +376,9 @@ f(cb: () -> int) -> int = {{
         "{HDR}
 @erased x: int = 0;
 f() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Base {{ x: int = cb() }}
-    {{ local cb = () -> 1; @erased(x) struct Sub {{ import Base, v: int = 0 }}
+    {{ cb = () -> 1; @erased(x) struct Sub {{ import Base, v: int = 0 }}
     Sub().v + cb() }}
 }};
 "
@@ -394,19 +394,19 @@ fn r6_r9_u2_capture_snapshots_inherited_stored_and_pure_control() -> TestRes {
         "{HDR}
 @erased x: int = 0;
 inherited_ctor_shadow() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Base {{ x: int = cb() }}
-    {{ local cb = () -> 1; struct Sub {{ import Base, v: int = 0 }}
-    @erased local _g = Sub().x; cb() }}
+    {{ cb = () -> 1; struct Sub {{ import Base, v: int = 0 }}
+    @erased _g = Sub().x; cb() }}
 }};
 stored_arrow_shadow() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct S {{ g: () -> int = cb }}
-    {{ local cb = () -> 1; @erased local _r = (S().g)(); cb() }}
+    {{ cb = () -> 1; @erased _r = (S().g)(); cb() }}
 }};
 top_impure_shadow() -> int = {{
     struct Base {{ x: int = impure_helper() }}
-    {{ local impure_helper = () -> 1; @erased(x) struct Sub {{ import Base, v: int = 0 }}
+    {{ impure_helper = () -> 1; @erased(x) struct Sub {{ import Base, v: int = 0 }}
     Sub().v + impure_helper() }}
 }};
 "
@@ -417,9 +417,9 @@ top_impure_shadow() -> int = {{
     let pure_snapshot_ctrl = format!(
         "{HDR}
 f() -> int = {{
-    local cb = pure_helper;
+    cb = pure_helper;
     struct S {{ x: int = cb() }}
-    {{ local cb = impure_helper; @erased local _g = S().x; cb() }}
+    {{ cb = impure_helper; @erased _g = S().x; cb() }}
 }};
 "
     );
@@ -438,12 +438,12 @@ fn r6_r9_u2_sibling_fields_shadow_outer_params_and_top_impure() -> TestRes {
         "{HDR}
 f(x: () -> int) -> int = {{
     struct S {{ x: int = 1, y: int = pure_id_i(x) }}
-    @erased local _g = S().y;
+    @erased _g = S().y;
     0
 }};
 impure_top_x() -> int = {{ out <- 1; 7 }};
 struct TopShadow {{ impure_top_x: int = 1, y: int = pure_id_i(impure_top_x) }}
-use_top() -> int = {{ @erased local _g = TopShadow().y; 0 }};
+use_top() -> int = {{ @erased _g = TopShadow().y; 0 }};
 "
     );
     assert_type_valid("u2_b3_3c", &case_3c);
@@ -458,7 +458,7 @@ use_top() -> int = {{ @erased local _g = TopShadow().y; 0 }};
 g(x: () -> int) -> int = {{
     struct Base {{ x: int = 1 }}
     struct Sub {{ import Base, y: int = pure_id_i(x) }}
-    @erased local _g = Sub().y;
+    @erased _g = Sub().y;
     0
 }};
 "
@@ -477,10 +477,10 @@ fn r6_r9_u2_unbounded_sym_scan_and_block_origin_prefix_order() -> TestRes {
     let clean_big = format!(
         "{HDR}
 f() -> int = {{
-    local g = match impure_helper {{
-        q -> {{ local _s = {big_sum}; pure_helper }}
+    g = match impure_helper {{
+        q -> {{ _s = {big_sum}; pure_helper }}
     }};
-    @erased local _r = g();
+    @erased _r = g();
     0
 }};
 "
@@ -495,10 +495,10 @@ f() -> int = {{
     let ref_big = format!(
         "{HDR}
 f() -> int = {{
-    local g = match impure_helper {{
-        q -> {{ local _s = {big_sum}; q }}
+    g = match impure_helper {{
+        q -> {{ _s = {big_sum}; q }}
     }};
-    @erased local _r = g();
+    @erased _r = g();
     0
 }};
 "
@@ -514,14 +514,14 @@ f() -> int = {{
     let out_of_order = format!(
         "{HDR}
 f() -> int = {{
-    local res = {{
+    res = {{
         struct S1 {{ cb: () -> int = impure_helper }}
-        local a = S1();
+        a = S1();
         struct S2 {{ cb: () -> int = pure_helper }}
-        local _b = S2();
+        _b = S2();
         a
     }};
-    @erased local _r = (res.cb)();
+    @erased _r = (res.cb)();
     0
 }};
 "
@@ -547,17 +547,17 @@ make_imp_alias() -> ImpDefAlias = ({{}} without names);
 @erased use_imp_alias() -> ImpDefAlias = make_imp_alias();
 cov_blocks(x: int) -> int = {{
     type LocCyc = LocCyc;
-    local _a = {{
+    _a = {{
         type LocArr = [EdgeStruct];
         initial arr: LocArr = [EdgeStruct()];
-        local c: LocCyc = x;
-        local d: [LocCyc] = [];
+        c: LocCyc = x;
+        d: [LocCyc] = [];
         arr[0]
     }};
-    local _m1 = match impure_helper {{ q -> x with units(q:) }};
-    local _m2 = match impure_helper {{ q -> x without units(q:) }};
-    local _u: UnionRec = {{ v: 1 }};
-    local _df: DiffRec = {{ v: 1 }};
+    _m1 = match impure_helper {{ q -> x with units(q:) }};
+    _m2 = match impure_helper {{ q -> x without units(q:) }};
+    _u: UnionRec = {{ v: 1 }};
+    _df: DiffRec = {{ v: 1 }};
     0
 }};
 "
@@ -585,19 +585,19 @@ ov_fn(x: int) -> int = x;
 pure_op(a: () -> int, b: () -> int) -> int = 0;
 
 exercise_cov(xs: [Ghost], g: Ghost, x: int, cb: () -> int) -> int = {{
-    local _l1 = match xs {{ [h, ..rest] -> h.secret, _ -> 0 }};
-    local _l2 = match g {{ Ghost(secret:) -> secret }};
-    local _l3 = match x {{ (f is (() -> int)) -> {{ @erased local _e = f(); 0 }}, _ -> 0 }};
-    local _l4 = match impure_helper {{ (f is (() -> int)) -> {{ @erased local _e = f(); 0 }}, _ -> 0 }};
-    local _i1 = ((a: int = 1, r: {{ secret: int }} = Ghost()) -> a)();
-    local _i2 = ((a: int) -> a)();
-    local _s1 = {{ initial n = x; n }};
-    local _s2 = {{ return 1; }};
-    local _s3 = {{ {{ g }} }}.v;
-    local _lp = loop t {{ initial f: () -> int = x; break; }};
+    _l1 = match xs {{ [h, ..rest] -> h.secret, _ -> 0 }};
+    _l2 = match g {{ Ghost(secret:) -> secret }};
+    _l3 = match x {{ (f is (() -> int)) -> {{ @erased _e = f(); 0 }}, _ -> 0 }};
+    _l4 = match impure_helper {{ (f is (() -> int)) -> {{ @erased _e = f(); 0 }}, _ -> 0 }};
+    _i1 = ((a: int = 1, r: {{ secret: int }} = Ghost()) -> a)();
+    _i2 = ((a: int) -> a)();
+    _s1 = {{ initial n = x; n }};
+    _s2 = {{ return 1; }};
+    _s3 = {{ {{ g }} }}.v;
+    _lp = loop t {{ initial f: () -> int = x; break; }};
     @erased g.secret;
-    local _er_ret = {{ @erased local _r = {{ return 0; }}; 0 }};
-    @erased local _inf = cb ~pure_op~ cb;
+    _er_ret = {{ @erased _r = {{ return 0; }}; 0 }};
+    @erased _inf = cb ~pure_op~ cb;
     _l1 + _l2 + _l3 + _l4 + _i1 + _i2 + _s1 + _s2 + _s3 + _lp + _er_ret
 }};
 "
@@ -619,36 +619,36 @@ type CycY = CycX;
 CbBox.imp_m() -> int = impure_helper();
 
 exercise_ret_and_pats(b: CbBox, xs: [int], flag: bool) -> int = {{
-    local _cy: CycX = {{}};
-    local _id1: ImpD = if flag {{ ({{}}) }} else {{ ({{ v: 1 }}) }};
-    local _id2: ImpD = match flag {{ true -> ({{}}), _ -> ({{ v: 1 }}) }};
-    local _id3: ImpD = (({{}}) else #err -> ({{ v: 1 }}));
-    local S = b;
-    local _shadow_blk = {{ struct S {{ v: int = 1 }} S() }};
-    local _empty_blk = {{}};
-    local _ret_ctrl = {{
-        local _a = if flag {{ return impure_helper; 0 }} else {{ 1 }};
-        local _b = match flag {{ true where flag -> {{ return impure_helper; }}, _ -> 0 }};
-        local _c = (0 else #e -> {{ return impure_helper; }});
-        local _d = for i in xs where i > 0 {{ return impure_helper; i }};
-        local _e = (() -> 1);
-        @note(1) local _f = 1;
+    _cy: CycX = {{}};
+    _id1: ImpD = if flag {{ ({{}}) }} else {{ ({{ v: 1 }}) }};
+    _id2: ImpD = match flag {{ true -> ({{}}), _ -> ({{ v: 1 }}) }};
+    _id3: ImpD = (({{}}) else #err -> ({{ v: 1 }}));
+    S = b;
+    _shadow_blk = {{ struct S {{ v: int = 1 }} S() }};
+    _empty_blk = {{}};
+    _ret_ctrl = {{
+        _a = if flag {{ return impure_helper; 0 }} else {{ 1 }};
+        _b = match flag {{ true where flag -> {{ return impure_helper; }}, _ -> 0 }};
+        _c = (0 else #e -> {{ return impure_helper; }});
+        _d = for i in xs where i > 0 {{ return impure_helper; i }};
+        _e = (() -> 1);
+        @note(1) _f = 1;
         initial k = 0;
         return pure_helper;
     }};
-    local _mut_orig = xs*.push(1);
-    local _m_orig = b.imp_m();
-    local _iife_imp = (() -> {{ out <- 1; 1 }})();
-    local _p1 = match b {{ {{ cb: q }} -> q, (q is (() -> int)) -> q, #tag(q, k: p) -> q, CbBox(cb:) -> cb }};
-    local _p2 = (b else #ok(k:) -> b);
-    local _p3 = match b {{ CbBox(cb:) -> b }};
-    local _lp2 = loop {{ @note(1) local _x = 1; out <- 1; break; }};
+    _mut_orig = xs*.push(1);
+    _m_orig = b.imp_m();
+    _iife_imp = (() -> {{ out <- 1; 1 }})();
+    _p1 = match b {{ {{ cb: q }} -> q, (q is (() -> int)) -> q, #tag(q, k: p) -> q, CbBox(cb:) -> cb }};
+    _p2 = (b else #ok(k:) -> b);
+    _p3 = match b {{ CbBox(cb:) -> b }};
+    _lp2 = loop {{ @note(1) _x = 1; out <- 1; break; }};
     CbBox.nested_m() -> int = 1;
-    @erased local _call_ret = _ret_ctrl();
-    @erased local _call_mut = _mut_orig;
-    @erased local _call_m = _m_orig;
-    @erased local _call_iife = _iife_imp;
-    @erased local _call_p1 = _p1();
+    @erased _call_ret = _ret_ctrl();
+    @erased _call_mut = _mut_orig;
+    @erased _call_m = _m_orig;
+    @erased _call_iife = _iife_imp;
+    @erased _call_p1 = _p1();
     S.v
 }};
 "
@@ -665,16 +665,16 @@ fn r6_r9_cov_nested_push_empty_block_and_atoms() -> TestRes {
 struct ImpD {{ v: int = impure_helper() }}
 ret_imp_d() -> ImpD = {{ return {{}}; }};
 cov_more(flag: bool, cb: () -> int) -> int = {{
-    local _eb: ImpD = if flag {{}};
-    local _eb_o = if flag {{}};
-    local _blk_push = {{
+    _eb: ImpD = if flag {{}};
+    _eb_o = if flag {{}};
+    _blk_push = {{
         @note(1) out[0] <- 1;
         @note(1) 1;
         initial grid[i in 0..<2] = 0;
         cb
     }};
-    local _m_atom = match impure_helper {{ #tag(q, k: p) -> q }};
-    local _m_push = match impure_helper {{
+    _m_atom = match impure_helper {{ #tag(q, k: p) -> q }};
+    _m_push = match impure_helper {{
         q -> {{
             type LocT = int;
             @note(1) out[0] <- 1;
@@ -682,10 +682,10 @@ cov_more(flag: bool, cb: () -> int) -> int = {{
             q
         }}
     }};
-    @erased local _r1 = _blk_push();
-    @erased local _r2 = _m_atom();
-    @erased local _r3 = _m_push();
-    @erased local _r4 = ret_imp_d();
+    @erased _r1 = _blk_push();
+    @erased _r2 = _m_atom();
+    @erased _r3 = _m_push();
+    @erased _r4 = ret_imp_d();
     0
 }};
 "

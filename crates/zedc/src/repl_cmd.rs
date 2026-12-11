@@ -166,7 +166,7 @@ impl FutamuraState {
     ) -> Result<String> {
         let wrapped = format!("{session_source}\n{QUERY_FN}() = {expr};\n");
         let artifact = self.build_artifact(session_source, expr, syntax_mode, None)?;
-        let m1 = if syntax_mode == SyntaxMode::Legacy {
+        let m1 = if syntax_mode == SyntaxMode::DotAssign {
             interpret_source_named(&self.eval_cap, &wrapped, QUERY_FN, &[])?
         } else {
             interpret_zir(&self.eval_cap, &artifact, &[])?
@@ -175,7 +175,7 @@ impl FutamuraState {
         let mut tmp_table = LiveCodeTable::new(self.table.config());
         let h4 = compile_zir_to_native(&self.patch_cap, &artifact, &mut tmp_table)?;
         let m4 = run_native_handle(&tmp_table, &h4, &[])?;
-        let m24 = if syntax_mode == SyntaxMode::Legacy {
+        let m24 = if syntax_mode == SyntaxMode::DotAssign {
             let h24 = compile_source_to_native_named(
                 &self.patch_cap,
                 &wrapped,
@@ -260,7 +260,7 @@ impl FutamuraState {
             return self.verify_unit_artifact(unit);
         }
         let wrapped = format!("{session_source}\n{QUERY_FN}() = {expr};\n");
-        if syntax_mode == SyntaxMode::Legacy {
+        if syntax_mode == SyntaxMode::DotAssign {
             return Ok(compile_source_to_zir_named(
                 &self.eval_cap,
                 &wrapped,

@@ -80,9 +80,9 @@ fn diag_ascii_byte_98_arms_lowers_to_single_rodata_lut_and_passes_4way_all_256_b
     src.push_str(
         r#"
 main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, int) = {
-    local all_256 = loop t {
+    all_256 = loop t {
         while t < 256;
-        initial acc = "";
+        initial .acc = "";
         acc' = acc ++ diag_ascii_byte(t);
     }.acc;
     (
@@ -278,7 +278,7 @@ fn cryptosafe_refuses_lut_and_uniform_vs_nonuniform_rc_preserve_zero_leaks() -> 
     let src = r#"
 @cryptosafe
 cs_match(sec: bool with taint(#secret), k: int) -> Utf8String = {
-    local ok = sec &&& sec;
+    ok = sec &&& sec;
     if ok {
         match k {
             0 -> "z0",
@@ -443,7 +443,7 @@ fn fuel_lut_zed_e2e_4way_parity_and_zero_leaks() -> TestRes {
     let src = r#"
 @fuel(2)
 fuel_dispatch(n: int, k: int, s: Utf8String) -> int | #fuelExhausted = {
-    local score = match k {
+    score = match k {
         0 -> 10,
         1 -> 20,
         2 -> 30,
@@ -455,7 +455,7 @@ fuel_dispatch(n: int, k: int, s: Utf8String) -> int | #fuelExhausted = {
     if n <= 0 {
         score + s.len
     } else {
-        local sub = fuel_dispatch(n - 1, k, s ++ "!") else #fuelExhausted -> -999;
+        sub = fuel_dispatch(n - 1, k, s ++ "!") else #fuelExhausted -> -999;
         score + sub + s.len
     }
 };

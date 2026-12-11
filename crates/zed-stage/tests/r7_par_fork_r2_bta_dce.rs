@@ -377,8 +377,7 @@ fn p0_5_bta_guarded_dag_schedule_outer_and_inter_chunk_wiring() {
 #[test]
 fn r2_cryptosafe_block_bta_seeds_and_without_facet_spec_eval() {
     let mut interner = Interner::new();
-    let cs_src =
-        "mix(x: int) -> int = @cryptosafe { local a = x + 1; a };\nmain() -> int = mix(7);\n";
+    let cs_src = "mix(x: int) -> int = @cryptosafe { a = x + 1; a };\nmain() -> int = mix(7);\n";
     let staged =
         compile_unit_interleaved(FileId(91), cs_src, &mut interner, StageLimits::default())
             .expect("compile_unit_interleaved");

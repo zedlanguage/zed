@@ -295,10 +295,10 @@ Pt.host(
         buf = [1];
         buf[0] <- ext_b;
 
-        local decl_bind = p0 + 1;
-        local decl_fn(da: int = p0, ext_a: int = 0) -> int = da + ext_a + decl_bind;
-        local decl_idx[j in 0..<2] = j + ext_b;
-        local type LocalT = int;
+        decl_bind = p0 + 1;
+        decl_fn(da: int = p0, ext_a: int = 0) -> int = da + ext_a + decl_bind;
+        decl_idx[j in 0..<2] = j + ext_b;
+        type LocalT = int;
         Pt.decl_meth(dm: int = p0) -> int = this.x + dm;
 
         if flag {

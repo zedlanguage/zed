@@ -199,9 +199,9 @@ fn r9_live_eval_four_mode_and_aot_equivalence() -> TestRes {
     let src_int = r#"
 fact(n: int) -> int = if n <= 1 { 1 } else { n * fact(n - 1) };
 main() -> int = {
-    local a = fact(6);
-    local b = bitOr(bitAnd(shl(3, 4), 255), shr(64, 2));
-    local c = if (true != false) && !(false || false) { bitXor(a, b) } else { 0 };
+    a = fact(6);
+    b = bitOr(bitAnd(shl(3, 4), 255), shr(64, 2));
+    c = if (true != false) && !(false || false) { bitXor(a, b) } else { 0 };
     c + abs(-17) - (100 mod 7)
 };
 "#;
@@ -211,10 +211,10 @@ main() -> int = {
     // 2. Canonical IEEE-754 totalOrder floats: -0.0, +0.0, +Inf, -Inf, canonical NaN.
     let src_nan = r#"
 main() -> (f64, f64, f64, f64) = {
-    local neg_z = -0.0;
-    local pos_inf = 1.0 / 0.0;
-    local neg_inf = -1.0 / 0.0;
-    local qnan = 0.0 / 0.0;
+    neg_z = -0.0;
+    pos_inf = 1.0 / 0.0;
+    neg_inf = -1.0 / 0.0;
+    qnan = 0.0 / 0.0;
     (neg_z, pos_inf, neg_inf, qnan)
 };
 "#;
@@ -232,22 +232,22 @@ main() -> (f64, f64, f64, f64) = {
     let src_agg = r#"
 struct Pt { x: int, y: int }
 main() -> (int, int, Utf8String) = {
-    local p0 = Pt(x: 10, y: 20);
-    local lp = loop i {
+    p0 = Pt(x: 10, y: 20);
+    lp = loop i {
         while i < 5;
-        initial acc = p0.x + p0.y;
-        initial arr: [int] = [];
+        initial .acc = p0.x + p0.y;
+        initial .arr: [int] = [];
         acc' = acc + i * 2;
         arr' = arr.push(i + 1);
     };
-    local arr2 = lp.arr.set(0, 99) else #outOfBounds -> lp.arr;
-    local top = match arr2.pop() {
+    arr2 = lp.arr.set(0, 99) else #outOfBounds -> lp.arr;
+    top = match arr2.pop() {
         #empty -> 0,
         (_, last) -> last,
     };
-    local a0 = arr2[0] else #outOfBounds -> 0;
-    local bs = Bytes(65, 66) ++ Bytes(67);
-    local b0 = bs.get(0) else #outOfBounds -> 0;
+    a0 = arr2[0] else #outOfBounds -> 0;
+    bs = Bytes(65, 66) ++ Bytes(67);
+    b0 = bs.get(0) else #outOfBounds -> 0;
     (lp.acc + a0 + top, bs.len + b0, "live" ++ "-" ++ "eval")
 };
 "#;
@@ -267,12 +267,12 @@ main() -> (int, int, Utf8String) = {
 apply_twice(f: (int) -> int, x: int) -> int = f(f(x));
 safe_div(a: int, b: int) -> int = (a div b) else #divByZero -> -77;
 main() -> (int, bool, bool, int) = {
-    local k = 3;
-    local add_k = (v: int) -> v + k;
-    local r1 = apply_twice(add_k, 10);
-    local r2 = (10 > 2) &&& (20 < 30);
-    local r3 = (1 > 5) ||| (2 == 2);
-    local r4 = safe_div(10, 0) + ([1, 2][9] else #outOfBounds -> 7);
+    k = 3;
+    add_k = (v: int) -> v + k;
+    r1 = apply_twice(add_k, 10);
+    r2 = (10 > 2) &&& (20 < 30);
+    r3 = (1 > 5) ||| (2 == 2);
+    r4 = safe_div(10, 0) + ([1, 2][9] else #outOfBounds -> 7);
     (r1, r2, r3, r4)
 };
 "#;
@@ -737,7 +737,7 @@ fn r9_live_eval_security_capabilities_and_tamper_mutations() -> TestRes {
     ));
     // (f) Work-limit exhaustion during metered ZIR interpretation.
     let loop_src = r#"
-spin(n: int) -> int = loop i { while i < n; initial s = 0; s' = s + i; }.s;
+spin(n: int) -> int = loop i { while i < n; initial .s = 0; s' = s + i; }.s;
 "#;
     let loop_zir = compile_source_to_zir(&clean_cap, loop_src)?;
     let low_work_cap = EvalCap::pure(33, "low-work").with_limits(StageLimits {
@@ -914,11 +914,11 @@ fn r9_live_eval_external_builder_parbool_and_compound_sigs() -> TestRes {
     let src_ops = r#"
 struct Boxed { a: int, b: bool }
 wrap_check(x: int) -> (int, bool, bool, int) = {
-    local r0 = Boxed(a: x, b: true);
-    local r1 = Boxed(a: r0.a + 5, b: r0.b);
-    local div_res = 10 div (x - x);
-    local is_div = div_res == #divByZero;
-    local handled = div_res else #divByZero -> 99;
+    r0 = Boxed(a: x, b: true);
+    r1 = Boxed(a: r0.a + 5, b: r0.b);
+    div_res = 10 div (x - x);
+    is_div = div_res == #divByZero;
+    handled = div_res else #divByZero -> 99;
     (r1.a, r1.b, is_div, handled)
 };
 main() -> (int, bool, bool, int) = wrap_check(7);

@@ -189,17 +189,17 @@ fn jit_computed_nan_map_key_matches_kernel() -> TestRes {
 eq_maps(a: Map(f64[-1.0..=1.0], int), b: Map(f64[-1.0..=1.0], int)) -> bool = a == b;
 
 main() -> (bool, bool, bool, bool) = {
-    local z = 0.0 / 0.0;
-    local ef: Map(f64[-1.0..=1.0], int) = Map();
-    local es: Set(f64[-1.0..=1.0]) = Set();
-    local ei: Map(int, f64) = Map();
-    local m_neg = ef.set(-0.0, 1);
-    local m_pos = ef.set(0.0, 1);
-    local s_neg = es.insert(-0.0);
-    local s_pos = es.insert(0.0);
-    local mv_nan = ei.set(1, z);
-    local mv_neg = ei.set(1, -0.0);
-    local mv_pos = ei.set(1, 0.0);
+    z = 0.0 / 0.0;
+    ef: Map(f64[-1.0..=1.0], int) = Map();
+    es: Set(f64[-1.0..=1.0]) = Set();
+    ei: Map(int, f64) = Map();
+    m_neg = ef.set(-0.0, 1);
+    m_pos = ef.set(0.0, 1);
+    s_neg = es.insert(-0.0);
+    s_pos = es.insert(0.0);
+    mv_nan = ei.set(1, z);
+    mv_neg = ei.set(1, -0.0);
+    mv_pos = ei.set(1, 0.0);
     (m_neg == m_pos, s_neg == s_pos, mv_nan == mv_nan, mv_neg == mv_pos)
 };
 "#;

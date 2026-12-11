@@ -195,7 +195,7 @@ f() -> #bad = \"prefix${1}\";
 g() -> #bad = \"prefix\" ++ Utf8String(1);
 h() -> #divByZero = \"q=${10 div 0}\";
 local_closure(n: int) -> Utf8String = {
-    local Utf8String = (v: int) -> if v < 0 { #neg } else { \"pos\" };
+    Utf8String = (v: int) -> if v < 0 { #neg } else { \"pos\" };
     (\"v=${n}\") else #neg -> \"neg\"
 };
 main() -> #bad = f();
@@ -249,7 +249,7 @@ Utf8String(x: int) -> Utf8String = \"n\";
 early(n: Never) -> Never = \"a=${n}\";
 bubbled(v: int | #fail) -> Utf8String | #fail = \"x=${v}\";
 local_atom() -> #boom = {
-    local Utf8String = (v: int) -> \"n\";
+    Utf8String = (v: int) -> \"n\";
     \"q=${#boom}\"
 };
 ";
@@ -266,10 +266,10 @@ fn local_non_method_overloads_register_fn_sigs_and_shadow_outer_tiers() {
     // plus defaulted parameter) register `FnSig`s and type-check cleanly.
     let ok_src = "\
 main() -> int = {
-    local f(a: int, bonus: int = 1) -> int = a + bonus;
-    local f(a: bool) -> int = if a { 10 } else { 20 };
-    local g(a: int) = a + 2;
-    local g(a: bool) = if a { 3 } else { 4 };
+    f(a: int, bonus: int = 1) -> int = a + bonus;
+    f(a: bool) -> int = if a { 10 } else { 20 };
+    g(a: int) = a + 2;
+    g(a: bool) = if a { 3 } else { 4 };
     f(5) + f(true) + g(1) + g(false)
 };
 ";
@@ -309,9 +309,9 @@ main() -> int = {
     // Capturing overloaded local functions with default args + named args (`= 26`).
     let cap_src = "\
 main() -> int = {
-    local offset = 10;
-    local f(a: int, bonus: int = 1) -> int = a + bonus + offset;
-    local f(a: bool) -> int = if a { offset } else { 0 };
+    offset = 10;
+    f(a: int, bonus: int = 1) -> int = a + bonus + offset;
+    f(a: bool) -> int = if a { offset } else { 0 };
     f(5) + f(true)
 };
 ";
@@ -333,10 +333,10 @@ main() -> int = {
     // must be pre-registered before local `FnSig` pre-pass lowering (`R4-N1`).
     let fwd_src = "\
 main() -> int = {
-    local g(a: int) -> int = a + 1;
+    g(a: int) -> int = a + 1;
     type MyFlag = bool;
     struct Boxed { v: int }
-    local g(a: MyFlag) -> Boxed = Boxed(v: if a { 7 } else { 0 });
+    g(a: MyFlag) -> Boxed = Boxed(v: if a { 7 } else { 0 });
     g(10) + g(true).v
 };
 ";
@@ -359,10 +359,10 @@ main() -> int = {
     let rec_src = "\
 main() -> int = {
     @custom
-    local n: int = 5;
+    n: int = 5;
     @log
     1 + 2;
-    local fact(k: int) -> int = if k <= 1 { 1 } else { k * fact(k - 1) };
+    fact(k: int) -> int = if k <= 1 { 1 } else { k * fact(k - 1) };
     fact(n)
 };
 ";
@@ -380,8 +380,8 @@ main() -> int = {
 
     let cap_rec_src = "\
 main() -> int = {
-    local base = 7;
-    local go(k: int) -> int = if k <= 0 { base } else { go(k - 1) };
+    base = 7;
+    go(k: int) -> int = if k <= 0 { base } else { go(k - 1) };
     go(3)
 };
 ";
@@ -399,7 +399,7 @@ main() -> int = {
     let meth_src = "\
 struct P { v: int }
 main() -> int = {
-    P.get() -> int = this.v;
+    P._get() -> int = this.v;
     1
 };
 ";
@@ -430,8 +430,8 @@ main() -> int = {
     // Negative control: calling same-block local overloads with an unsupported type fails cleanly.
     let bad_src = "\
 main() -> int = {
-    local f(a: int) -> int = a;
-    local f(a: bool) -> int = if a { 1 } else { 0 };
+    f(a: int) -> int = a;
+    f(a: bool) -> int = if a { 1 } else { 0 };
     f(\"nope\")
 };
 ";
@@ -455,8 +455,8 @@ main() -> int = {
             "sibling_local_overload_call",
             "\
 main() -> int = {
-    local f(a: int) -> int = a + 1;
-    local f(a: int, b: int) -> int = f(a) + b;
+    f(a: int) -> int = a + 1;
+    f(a: int, b: int) -> int = f(a) + b;
     f(3, 4)
 };
 ",
@@ -466,9 +466,9 @@ main() -> int = {
             "closure_capturing_outer_local_overloads",
             "\
 main() -> int = {
-    local f(a: int) -> int = a * 2;
-    local f(b: bool) -> int = if b { 10 } else { 20 };
-    local g = (n: int) -> f(n) + f(true);
+    f(a: int) -> int = a * 2;
+    f(b: bool) -> int = if b { 10 } else { 20 };
+    g = (n: int) -> f(n) + f(true);
     g(5)
 };
 ",
@@ -478,8 +478,8 @@ main() -> int = {
             "self_recursive_overloaded_local_fn",
             "\
 main() -> int = {
-    local f(n: int) -> int = if n <= 0 { 0 } else { f(n - 1) + 1 };
-    local f(b: bool) -> int = if b { 10 } else { 20 };
+    f(n: int) -> int = if n <= 0 { 0 } else { f(n - 1) + 1 };
+    f(b: bool) -> int = if b { 10 } else { 20 };
     f(3) + f(true)
 };
 ",
@@ -489,10 +489,10 @@ main() -> int = {
             "closure_capturing_local_interp_converter",
             "\
 main() -> Utf8String = {
-    local Utf8String(x: int) -> Utf8String = \"num\";
-    local Utf8String(b: bool) -> Utf8String = if b { \"T\" } else { \"F\" };
-    local fmt_wrap(v: int) -> Utf8String = \"w=${v}\";
-    local g = (n: int) -> \"v=${n}:${true}\";
+    Utf8String(x: int) -> Utf8String = \"num\";
+    Utf8String(b: bool) -> Utf8String = if b { \"T\" } else { \"F\" };
+    fmt_wrap(v: int) -> Utf8String = \"w=${v}\";
+    g = (n: int) -> \"v=${n}:${true}\";
     g(42) ++ \":\" ++ fmt_wrap(7)
 };
 ",
@@ -524,8 +524,8 @@ main() -> Utf8String = {
 
     // Exercise untyped `compute_lambda_captures` fallback on single and overloaded local `Utf8String`.
     for interp_cap_src in [
-        "main() -> Utf8String = { local Utf8String(x: int) -> Utf8String = \"n\"; local g = (n: int) -> \"${n}\"; g(1) };\n",
-        "main() -> Utf8String = { local Utf8String(x: int) -> Utf8String = \"n\"; local Utf8String(b: bool) -> Utf8String = \"b\"; local g = (n: int) -> \"${n}\"; g(1) };\n",
+        "main() -> Utf8String = { Utf8String(x: int) -> Utf8String = \"n\"; g = (n: int) -> \"${n}\"; g(1) };\n",
+        "main() -> Utf8String = { Utf8String(x: int) -> Utf8String = \"n\"; Utf8String(b: bool) -> Utf8String = \"b\"; g = (n: int) -> \"${n}\"; g(1) };\n",
     ] {
         let (_, p, r, _) = check_src(interp_cap_src);
         let mut outer_locals = zed_hash::FastHashMap::default();
@@ -569,10 +569,10 @@ main() -> Utf8String = {
 f(s: Utf8String) -> int = 1;
 main() -> int = {
     @custom
-    local typed_v: int = 7;
+    typed_v: int = 7;
     @checked
     clean_local(k: int) = k + 1;
-    local f(a: int) -> int = a + typed_v + clean_local(0);
+    f(a: int) -> int = a + typed_v + clean_local(0);
     f(1) + f(\"outer\")
 };
 ";
@@ -633,8 +633,8 @@ fn r5_local_overload_forward_ufcs_recursive_default_and_value_positions() {
             "forward_sibling_local_overload",
             "\
 main() -> int = {
-    local f(a: int) -> int = f(true) + a;
-    local f(a: bool) -> int = if a { 7 } else { 0 };
+    f(a: int) -> int = f(true) + a;
+    f(a: bool) -> int = if a { 7 } else { 0 };
     f(5) + f(false)
 };
 ",
@@ -644,9 +644,9 @@ main() -> int = {
             "capturing_forward_sibling_local_overload",
             "\
 main() -> int = {
-    local offset = 10;
-    local f(a: int) -> int = f(true) + a;
-    local f(a: bool) -> int = if a { offset } else { 0 };
+    offset = 10;
+    f(a: int) -> int = f(true) + a;
+    f(a: bool) -> int = if a { offset } else { 0 };
     f(5)
 };
 ",
@@ -656,8 +656,8 @@ main() -> int = {
             "single_local_fn_ufcs_explicit_and_inferred",
             "\
 main() -> int = {
-    local f(a: int) -> int = a + 1;
-    local g(a: int) = a * 2;
+    f(a: int) -> int = a + 1;
+    g(a: int) = a * 2;
     5.f() + 3.g()
 };
 ",
@@ -667,9 +667,9 @@ main() -> int = {
             "recursive_local_overload_calling_earlier_and_later_zero_capture_siblings",
             "\
 main() -> int = {
-    local f(b: bool) -> int = if b { 10 } else { 20 };
-    local f(n: int) -> int = if n <= 0 { f(true) + f(\"k\") } else { f(n - 1) + 1 };
-    local f(s: Utf8String) -> int = s.len;
+    f(b: bool) -> int = if b { 10 } else { 20 };
+    f(n: int) -> int = if n <= 0 { f(true) + f(\"k\") } else { f(n - 1) + 1 };
+    f(s: Utf8String) -> int = s.len;
     f(3)
 };
 ",
@@ -679,10 +679,10 @@ main() -> int = {
             "closure_capturing_omitted_default_arg_of_local_overload",
             "\
 main() -> int = {
-    local def_val = 40;
-    local f(a: int, bonus: int = def_val) -> int = a + bonus;
-    local f(a: bool) -> int = if a { 1 } else { 0 };
-    local k = (x: int) -> f(x);
+    def_val = 40;
+    f(a: int, bonus: int = def_val) -> int = a + bonus;
+    f(a: bool) -> int = if a { 1 } else { 0 };
+    k = (x: int) -> f(x);
     k(2)
 };
 ",
@@ -695,12 +695,12 @@ top_f(a: int) -> int = a + 1;
 top_f(a: bool) -> int = if a { 10 } else { 20 };
 ap(cb: (int) -> int, x: int) -> int = cb(x);
 main() -> int = {
-    local g_top = top_f;
-    local h_top: (int) -> int = top_f;
-    local loc_f(a: int) -> int = a * 3;
-    local loc_f(a: bool) -> int = if a { 100 } else { 200 };
-    local g_loc = loc_f;
-    local h_loc: (int) -> int = loc_f;
+    g_top = top_f;
+    h_top: (int) -> int = top_f;
+    loc_f(a: int) -> int = a * 3;
+    loc_f(a: bool) -> int = if a { 100 } else { 200 };
+    g_loc = loc_f;
+    h_loc: (int) -> int = loc_f;
     g_top(1) + g_top(true) + h_top(2) + ap(top_f, 4) + g_loc(2) + g_loc(false) + h_loc(3) + ap(loc_f, 5)
 };
 ",
@@ -739,7 +739,7 @@ main() -> int = {
         ),
         (
             E_AMBIGUOUS_CALL,
-            "f(a: int) -> int = a;\nf(a: bool) -> int = 0;\nmain() -> Any = { local g = f; g };\n",
+            "f(a: int) -> int = a;\nf(a: bool) -> int = 0;\nmain() -> Any = { g = f; g };\n",
         ),
         (
             E_AMBIGUOUS_CALL,
@@ -751,7 +751,7 @@ main() -> int = {
         ),
         (
             E_AMBIGUOUS_CALL,
-            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\nap(h: (int | Utf8String) -> int) -> int = h(1);\nmain() -> int = { local g: (int | Utf8String) -> int = f; ap(g) };\n",
+            "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\nap(h: (int | Utf8String) -> int) -> int = h(1);\nmain() -> int = { g: (int | Utf8String) -> int = f; ap(g) };\n",
         ),
         (
             E_AMBIGUOUS_CALL,
@@ -779,23 +779,23 @@ main() -> int = {
         ),
         (
             E_TYPE_MISMATCH,
-            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nf(s: Utf8String) -> int = s.len;\nmain() -> int | Utf8String = { local h: int -> int | Utf8String = f; h(\"not an int!\") };\n",
+            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nf(s: Utf8String) -> int = s.len;\nmain() -> int | Utf8String = { h: int -> int | Utf8String = f; h(\"not an int!\") };\n",
         ),
         (
             E_TYPE_MISMATCH,
-            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nf(s: Utf8String) -> int = s.len;\nmain() -> int | Utf8String = { local h: int -> int | Utf8String = f; h(s: \"not an int!\") };\n",
+            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nf(s: Utf8String) -> int = s.len;\nmain() -> int | Utf8String = { h: int -> int | Utf8String = f; h(s: \"not an int!\") };\n",
         ),
         (
             E_TYPE_MISMATCH,
-            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nmain() -> int | Utf8String = { local h: int[5..=15] -> int | Utf8String = f; h(100) };\n",
+            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nmain() -> int | Utf8String = { h: int[5..=15] -> int | Utf8String = f; h(100) };\n",
         ),
         (
             E_TYPE_MISMATCH,
-            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nmain() -> int | Utf8String = { local h: int[5..=15] -> int | Utf8String = f; h(x: 100) };\n",
+            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nmain() -> int | Utf8String = { h: int[5..=15] -> int | Utf8String = f; h(x: 100) };\n",
         ),
         (
             E_TYPE_MISMATCH,
-            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\nf(b: bool) -> int = if b { 1 } else { 0 };\nmain() -> int = { local g: (int | Utf8String) -> int = f; g(true) };\n",
+            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\nf(b: bool) -> int = if b { 1 } else { 0 };\nmain() -> int = { g: (int | Utf8String) -> int = f; g(true) };\n",
         ),
         (
             E_TYPE_MISMATCH,
@@ -803,19 +803,19 @@ main() -> int = {
         ),
         (
             E_TYPE_MISMATCH,
-            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nf(a: #err) -> int = 99;\nmain() -> int | Utf8String = { local h: int -> int | Utf8String = f; h(#err) };\n",
+            "f(x: int) -> int = x;\nf(x: int[1..=10]) -> Utf8String = \"hi\";\nf(a: #err) -> int = 99;\nmain() -> int | Utf8String = { h: int -> int | Utf8String = f; h(#err) };\n",
         ),
         (
             E_ARITY_MISMATCH,
-            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\nmain() -> int = { local g: (int | Utf8String) -> int = f; g(1, 2) };\n",
+            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\nmain() -> int = { g: (int | Utf8String) -> int = f; g(1, 2) };\n",
         ),
         (
             E_ARITY_MISMATCH,
-            "f(a: int = 0, b: Utf8String = \"\") -> int = a;\nf(a: int[1..=5]) -> Utf8String = \"hi\";\nmain() -> int | Utf8String = { local h: int -> int | Utf8String = f; h(b: \"hi\") };\n",
+            "f(a: int = 0, b: Utf8String = \"\") -> int = a;\nf(a: int[1..=5]) -> Utf8String = \"hi\";\nmain() -> int | Utf8String = { h: int -> int | Utf8String = f; h(b: \"hi\") };\n",
         ),
         (
             E_NO_MATCHING_OVERLOAD,
-            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\nmain(v: int | Utf8String) -> int = { local g = f; g(v) };\n",
+            "f(x: int) -> int = x;\nf(s: Utf8String) -> int = s.len;\nmain(v: int | Utf8String) -> int = { g = f; g(v) };\n",
         ),
         (
             E_RETURN_TYPE_MISMATCH,
@@ -866,7 +866,7 @@ main() -> int = {
         })
     ));
 
-    let mutual_local = "main() -> int = { local a(n: int) -> int = if n <= 0 { 0 } else { b(n - 1) }; local b(n: int) -> int = if n <= 0 { 1 } else { a(n - 1) }; a(2) };\n";
+    let mutual_local = "main() -> int = { a(n: int) -> int = if n <= 0 { 0 } else { b(n - 1) }; b(n: int) -> int = if n <= 0 { 1 } else { a(n - 1) }; a(2) };\n";
     let mut i_mut = Interner::new();
     let (_, _, _, mut_elab) =
         elaborate_module_source(FileId(0), mutual_local, &mut i_mut).expect("mutual local elab");
@@ -880,9 +880,10 @@ main() -> int = {
     );
 
     // Coherence scoping: disjoint sibling blocks never falsely overlap, same-block duplicates do.
-    let disjoint_ok = "h(x: int) -> int = x + 100;\nmain() -> int = { local a = { local h(x: int) -> int = x + 1; h(2) }; local b = { local h(x: int) -> int = x + 2; h(3) }; a + b + h(1) };\n";
+    let disjoint_ok = "h(x: int) -> int = x + 100;\nmain() -> int = { a = { h(x: int) -> int = x + 1; h(2) }; b = { h(x: int) -> int = x + 2; h(3) }; a + b + h(1) };\n";
     assert!(!check_src(disjoint_ok).3.has_errors());
-    let same_block_dup = "main() -> int = { local h(x: int) -> int = x + 1; local h(x: int) -> int = x + 2; h(1) };\n";
+    let same_block_dup =
+        "main() -> int = { h(x: int) -> int = x + 1; h(x: int) -> int = x + 2; h(1) };\n";
     assert!(
         check_src(same_block_dup)
             .3
@@ -908,7 +909,7 @@ main() -> int = {
             .expect("main result"),
         Value::Int(zed_num::Int::from(0))
     );
-    let cap_rec_fwd = "main() -> int = { local k = 1; local a(n: int) -> int = if n <= 0 { b(0) } else { a(n - 1) }; local b(n: int) -> int = n + k; a(1) };\n";
+    let cap_rec_fwd = "main() -> int = { k = 1; a(n: int) -> int = if n <= 0 { b(0) } else { a(n - 1) }; b(n: int) -> int = n + k; a(1) };\n";
     let (_, _, _, cap_fwd_elab) =
         elaborate_module_source(FileId(0), cap_rec_fwd, &mut i_kmut).expect("cap rec fwd elab");
     assert_eq!(
@@ -925,17 +926,17 @@ main() -> int = {
     for (label, src, expected) in [
         (
             "method_local_fn_capturing_this_and_stmt_separated_locals",
-            "struct Boxed { v: int }\nBoxed.compute() -> int = { local a() -> int = this.v + 1; type Alias = int; @pure local c = 2; _ = c; local b(x: Alias) -> int = x + c; a() + b(3) };\nmain() -> int = Boxed(v: 10).compute();\n",
+            "struct Boxed { v: int }\nBoxed.compute() -> int = { a() -> int = this.v + 1; type Alias = int; @pure c = 2; _ = c; b(x: Alias) -> int = x + c; a() + b(3) };\nmain() -> int = Boxed(v: 10).compute();\n",
             Value::Int(zed_num::Int::from(16)),
         ),
         (
             "default_arg_and_interp_hole_forward_siblings",
-            "main() -> Utf8String = { local a(x: int = b()) -> int = x + 1; local b() -> int = 41; local show(n: int) -> Utf8String = \"v=${n}\"; local Utf8String(n: int) -> Utf8String = if n == 42 { \"42\" } else { \"other\" }; show(a()) };\n",
+            "main() -> Utf8String = { a(x: int = b()) -> int = x + 1; b() -> int = 41; show(n: int) -> Utf8String = \"v=${n}\"; Utf8String(n: int) -> Utf8String = if n == 42 { \"42\" } else { \"other\" }; show(a()) };\n",
             Value::Str("v=42".to_owned()),
         ),
         (
             "two_chain_ufcs_phase2_atom_bubbling_and_union_fallback",
-            "struct A { v: int }\nA.m(y: int) -> int = this.v + y;\nrun(a: A, y: int | #err, u: A | #err) -> int = { local m(flag: bool) -> int = if flag { 1 } else { 0 }; local r1 = a.m(y) else #err -> 5; local r2 = u.m(2) else #err -> 6; local r3 = (#err).m(2) else #err -> 7; r1 + r2 + r3 + m(true) };\nmain() -> int = run(A(v: 10), #err, #err);\n",
+            "struct A { v: int }\nA.m(y: int) -> int = this.v + y;\nrun(a: A, y: int | #err, u: A | #err) -> int = { m(flag: bool) -> int = if flag { 1 } else { 0 }; r1 = a.m(y) else #err -> 5; r2 = u.m(2) else #err -> 6; r3 = (#err).m(2) else #err -> 7; r1 + r2 + r3 + m(true) };\nmain() -> int = run(A(v: 10), #err, #err);\n",
             Value::Int(zed_num::Int::from(19)),
         ),
         (
@@ -961,7 +962,7 @@ main() -> int = {
     }
 
     // Mutual recursion separated by a pure `Stmt::Bind` (`y = 5`) now lowers cleanly in both ZIR and Kernel.
-    let mutual_sep = "main() -> int = { local a(n: int) -> int = if n <= 0 { 0 } else { b(n - 1) }; local y = 5; local b(n: int) -> int = if n <= 0 { y } else { a(n - 1) }; a(2) + b(2) };\n";
+    let mutual_sep = "main() -> int = { a(n: int) -> int = if n <= 0 { 0 } else { b(n - 1) }; y = 5; b(n: int) -> int = if n <= 0 { y } else { a(n - 1) }; a(2) + b(2) };\n";
     let mut i_ms = Interner::new();
     let (_, _, t_ms, elab_ms) =
         elaborate_module_source(FileId(0), mutual_sep, &mut i_ms).expect("mutual sep elab");
@@ -978,7 +979,7 @@ main() -> int = {
     );
 
     // Two-chain UFCS labeled arg and no-matching-overload fallback paths.
-    let two_chain_bad = "struct A { v: int }\nA.m(y: int) -> int = this.v + y;\nmain(a: A) -> int = { local m(flag: bool) -> int = if flag { 1 } else { 0 }; a.m(\"bad\") + m(true) };\n";
+    let two_chain_bad = "struct A { v: int }\nA.m(y: int) -> int = this.v + y;\nmain(a: A) -> int = { m(flag: bool) -> int = if flag { 1 } else { 0 }; a.m(\"bad\") + m(true) };\n";
     assert!(
         check_src(two_chain_bad)
             .3

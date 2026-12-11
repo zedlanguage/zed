@@ -65,8 +65,8 @@ pub(crate) fn slice_bounds(source: &str, start: u32, end: u32) -> &str {
 fn push_rewritten_prelude_decl(out: &mut String, raw: &str, mangled_names: &FastHashSet<&str>) {
     let trimmed = raw.trim();
     let stripped = trimmed.strip_prefix("local ").unwrap_or(trimmed).trim();
-    // `parse_module_with_prelude` parses the appended prelude tail in `Legacy` mode
-    // starting at `trusted_prelude_start`, so block-level `local` keywords stay intact.
+    // `parse_module_with_prelude` parses the appended prelude tail in `DotAssign` mode
+    // starting at `trusted_prelude_start`, matching the migrated `zed/prelude/*.zed` sources.
     if mangled_names.is_empty() {
         out.push_str(stripped);
         return;

@@ -186,9 +186,9 @@ fn end_to_end_euler_tour_rec_fold_map_and_fusion_publication() -> TestRes {
 type Tree(A) = #leaf(A) | #branch(Tree(A), Tree(A));
 
 pipeline(t: Tree(int)) -> int {
-    local id_tree = t.map(A: (x: int) -> x);
-    local mapped1 = id_tree.map(A: (x: int) -> x > 0);
-    local mapped2 = mapped1.map(A: (b: bool) -> if b { 1 } else { 0 });
+    id_tree = t.map(A: (x: int) -> x);
+    mapped1 = id_tree.map(A: (x: int) -> x > 0);
+    mapped2 = mapped1.map(A: (b: bool) -> if b { 1 } else { 0 });
     mapped2.fold((n: #leaf(int) | #branch(int, int)) -> match n {
         #leaf(v) -> v,
         #branch(l, r) -> l + r,
@@ -437,16 +437,16 @@ Pt.sum(dx: int) -> int = this.x + this.y + dx;
 @total mixed_lex(a: int[0..], b: int[0..]) -> int =
     if a == 0 || b <= 1 { 0 } else { 1 + mixed_lex(a - 1, b div 2) };
 @total alloc_forms(p: Pt, xs: [int], ys: [int], s: Utf8String) {
-    local helper(z: int) -> int = z + 1;
-    local st = { 1, 2 };
-    local mp = { 1 -> 2 };
-    local rc = { a: p.x, b: helper(p.y) };
-    local pt2 = Pt(x: p.x, y: p.y);
-    local pt3 = p with { x = p.x + 1 };
-    local cat = xs ++ ys;
-    local txt = "hi=${s}";
-    local tag = #ok(1);
-    local a[i in 0..<4] = i + 1;
+    helper(z: int) -> int = z + 1;
+    st = { 1, 2 };
+    mp = { 1 -> 2 };
+    rc = { a: p.x, b: helper(p.y) };
+    pt2 = Pt(x: p.x, y: p.y);
+    pt3 = p with { x = p.x + 1 };
+    cat = xs ++ ys;
+    txt = "hi=${s}";
+    tag = #ok(1);
+    a[i in 0..<4] = i + 1;
     if p.x < 0 { return (st, mp, rc, pt2, pt3, cat, txt, tag, a); };
     (st, mp, rc, pt2, pt3, cat, txt, tag, a)
 }
@@ -542,8 +542,8 @@ fn round2_scanner_indirect_for_combinator_tuple_and_mixed_lex_halving() -> TestR
     //    mixed NumericDiff + NumericDiv(2) where NumericDiff precedes NumericDiv in edge order!).
     let pos_src = r#"
 @total @preallocated swap_pair(p: (int, int)) -> int {
-    local a, b = p;
-    @custom local s = a + b;
+    a, b = p;
+    @custom s = a + b;
     s
 }
 @total inc_one(x: int) -> int = x + 1;

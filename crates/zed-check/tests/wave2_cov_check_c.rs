@@ -88,8 +88,8 @@ fn remap_expr_laws_lowering_and_kernel_bridge_cover_custom_reducers_collisions_a
     let custom_red_src = r#"
 my_add(a: int, b: int) -> int = a + b;
 main() -> int {
-    local m = { 1 -> 10, 2 -> 20 };
-    local r = (m as k -> v into (k mod 2) -> v >< my_add) else #empty -> m;
+    m = { 1 -> 10, 2 -> 20 };
+    r = (m as k -> v into (k mod 2) -> v >< my_add) else #empty -> m;
     r.len()
 }
 "#;
@@ -125,19 +125,19 @@ main() -> int {
     //    - colliding literal remap (ExhaustiveBijective vs Collision diag!)
     //    - bubbling failure atoms from key & value expressions + reducer expr!
     let remap_err_cases = [
-        r#"main() -> int { local m = { 1 -> 10 }; local r = m as k -> v into k -> v >< 42; r.len() }"#,
-        r#"main() -> int { local m = { 1 -> "a" }; local r = m as k -> v into 0 -> v >< (+); r.len() }"#,
-        r#"main() -> int { local m = { 1 -> 10 }; local r = m as k1 -> k2 -> v into k1 -> v; r.len() }"#,
-        r#"main() -> int { local m = { 0 -> 10, 1 -> 20 }; local r = m as k -> v into (match k { 0 -> 0, 1 -> 0, _ -> 0 }) -> v; r.len() }"#,
+        r#"main() -> int { m = { 1 -> 10 }; r = m as k -> v into k -> v >< 42; r.len() }"#,
+        r#"main() -> int { m = { 1 -> "a" }; r = m as k -> v into 0 -> v >< (+); r.len() }"#,
+        r#"main() -> int { m = { 1 -> 10 }; r = m as k1 -> k2 -> v into k1 -> v; r.len() }"#,
+        r#"main() -> int { m = { 0 -> 10, 1 -> 20 }; r = m as k -> v into (match k { 0 -> 0, 1 -> 0, _ -> 0 }) -> v; r.len() }"#,
         // Literal map inverse collision (`remap_expr_law.rs:286-294`), `uses_val_binder` (NO `><`!)
         // for Call / MethodCall / Unary / Tuple / Array (`remap_expr_law.rs:378-395`),
         // non-injective Widen (`remap_expr_law.rs:256`), non-map / bad-tuple sources (`remap_expr.rs:121, 200-224`)!
-        r#"main() -> int { local r = Map((1, 10), (2, 10)) as k -> v into v -> k; r.len() }"#,
-        r#"main() -> int { local r = 42 as k -> v into k -> v; 0 }"#,
-        r#"main() -> int { local r = (1, 2) as k -> v into k -> v; 0 }"#,
-        r#"id_i(x: int) -> int = x; main(m: Map(int, int)) -> int { local r1 = m as k -> v into id_i(v) -> v; local r2 = m as k -> v into v.max(1) -> v; local r3 = m as k -> v into (-v, [v]) -> v; local r4 = m as k -> v into (k + 1) -> (k + 2) -> v; r1.len() + r2.len() + r3.len() + r4.len() }"#,
-        r#"main(m_nest: Map(int, Map(int, int)), any_v: Any, mu1: Map((int, int) | int, int), mu2: Map((int, int) | (int, int, int), int), m1: Map(int, int)) -> int { local r0 = (#err as k -> v into k -> v); local r1 = m_nest as k1 -> k2 -> k3 -> v into k1 -> v; local r2 = [1, 2] as k -> v into k -> v; local r3 = any_v as k -> v into k -> v; local r4 = mu1 as (k1, k2) -> v into k1 -> v; local r5 = mu2 as (k1, k2) -> v into k1 -> v; local r6 = m1 as (k1, k2) -> v into k1 -> v; 0 }"#,
-        r#"f_add(a: int, b: int) -> int | #err = a + b; main() -> int | #err | #empty { local r = { 1 -> 10, 2 -> 20 } as k -> v into 0 -> v >< f_add; r.len() }"#,
+        r#"main() -> int { r = Map((1, 10), (2, 10)) as k -> v into v -> k; r.len() }"#,
+        r#"main() -> int { r = 42 as k -> v into k -> v; 0 }"#,
+        r#"main() -> int { r = (1, 2) as k -> v into k -> v; 0 }"#,
+        r#"id_i(x: int) -> int = x; main(m: Map(int, int)) -> int { r1 = m as k -> v into id_i(v) -> v; r2 = m as k -> v into v.max(1) -> v; r3 = m as k -> v into (-v, [v]) -> v; r4 = m as k -> v into (k + 1) -> (k + 2) -> v; r1.len() + r2.len() + r3.len() + r4.len() }"#,
+        r#"main(m_nest: Map(int, Map(int, int)), any_v: Any, mu1: Map((int, int) | int, int), mu2: Map((int, int) | (int, int, int), int), m1: Map(int, int)) -> int { r0 = (#err as k -> v into k -> v); r1 = m_nest as k1 -> k2 -> k3 -> v into k1 -> v; r2 = [1, 2] as k -> v into k -> v; r3 = any_v as k -> v into k -> v; r4 = mu1 as (k1, k2) -> v into k1 -> v; r5 = mu2 as (k1, k2) -> v into k1 -> v; r6 = m1 as (k1, k2) -> v into k1 -> v; 0 }"#,
+        r#"f_add(a: int, b: int) -> int | #err = a + b; main() -> int | #err | #empty { r = { 1 -> 10, 2 -> 20 } as k -> v into 0 -> v >< f_add; r.len() }"#,
     ];
     for src in remap_err_cases {
         let _ = check_src(src)?;
@@ -154,36 +154,36 @@ main() -> int {
 id_i(x: int) -> int = x;
 
 main(r0: rat, d: int) -> int | #collision {
-    local m = { 1 -> 10, 2 -> 20 };
-    local m_f = { 1 -> 1.5, 2 -> 2.5 };
-    local m_r = { 1 -> r0, 2 -> r0 };
-    local m_arr = { 1 -> [1, 2], 2 -> [3] };
-    local m_b = { 1 -> Bytes(1), 2 -> Bytes(2) };
-    local m_nest = { 1 -> { 10 -> 100 }, 2 -> { 20 -> 200 } };
-    local m_tup = { (1, 2) -> 30 };
+    m = { 1 -> 10, 2 -> 20 };
+    m_f = { 1 -> 1.5, 2 -> 2.5 };
+    m_r = { 1 -> r0, 2 -> r0 };
+    m_arr = { 1 -> [1, 2], 2 -> [3] };
+    m_b = { 1 -> Bytes(1), 2 -> Bytes(2) };
+    m_nest = { 1 -> { 10 -> 100 }, 2 -> { 20 -> 200 } };
+    m_tup = { (1, 2) -> 30 };
 
-    local r_add_f = m_f as k -> v into 0 -> v >< (+);
-    local r_mul_f = m_f as k -> v into 0 -> v >< (*);
-    local r_add_r = m_r as k -> v into 0 -> v >< (+);
-    local r_mul_r = m_r as k -> v into 0 -> v >< (*);
-    local r_cat_a = m_arr as k -> v into 0 -> v >< (++);
-    local r_cat_b = m_b as k -> v into 0 -> v >< (++);
-    local r_use_v = m as k -> v into (id_i(k) + v) -> v >< (+);
-    local r_call_v = m as k -> v into id_i(v) -> v >< (+);
-    local r_meth_v = m as k -> v into v.abs() -> v >< (+);
-    local r_tup_v = m as k -> v into (-v, [v]) -> v >< (+);
-    local r_widen = m as k -> v into (k, v) -> v;
-    local r_bij = Map((1, 10), (2, 20)) as k -> v into v -> k;
-    local r_wild = m as _ -> _ into 0 -> 1 >< (+);
-    local r_nest = m_nest as k1 -> k2 -> v into k2 -> k1 -> v;
-    local r_tup = m_tup as (k1, k2) -> v into (k2, k1) -> v;
-    local r_bub = (m as k -> v into (k div d) -> (v div d) >< (+)) else _ -> m;
-    local k = 99;
-    local v = 88;
-    local r_shadow = m as k -> v into k -> (v + 1);
-    local r_cone = m as k -> v into k -> { local arr[i in 0..<4] = i with arr[-1] = 0; v + arr.len() };
-    local lam = (delta: int) -> m as k -> v into (k + delta) -> (v + delta) >< (+);
-    local r_lam = lam(5);
+    r_add_f = m_f as k -> v into 0 -> v >< (+);
+    r_mul_f = m_f as k -> v into 0 -> v >< (*);
+    r_add_r = m_r as k -> v into 0 -> v >< (+);
+    r_mul_r = m_r as k -> v into 0 -> v >< (*);
+    r_cat_a = m_arr as k -> v into 0 -> v >< (++);
+    r_cat_b = m_b as k -> v into 0 -> v >< (++);
+    r_use_v = m as k -> v into (id_i(k) + v) -> v >< (+);
+    r_call_v = m as k -> v into id_i(v) -> v >< (+);
+    r_meth_v = m as k -> v into v.abs() -> v >< (+);
+    r_tup_v = m as k -> v into (-v, [v]) -> v >< (+);
+    r_widen = m as k -> v into (k, v) -> v;
+    r_bij = Map((1, 10), (2, 20)) as k -> v into v -> k;
+    r_wild = m as _ -> _ into 0 -> 1 >< (+);
+    r_nest = m_nest as k1 -> k2 -> v into k2 -> k1 -> v;
+    r_tup = m_tup as (k1, k2) -> v into (k2, k1) -> v;
+    r_bub = (m as k -> v into (k div d) -> (v div d) >< (+)) else _ -> m;
+    k = 99;
+    v = 88;
+    r_shadow = m as k -> v into k -> (v + 1);
+    r_cone = m as k -> v into k -> { arr[i in 0..<4] = i with arr[-1] = 0; v + arr.len() };
+    lam = (delta: int) -> m as k -> v into (k + delta) -> (v + delta) >< (+);
+    r_lam = lam(5);
     k + v + r_shadow.len() + r_cone.len() + r_add_f.len() + r_mul_f.len() + r_add_r.len() + r_mul_r.len() + r_cat_a.len() + r_cat_b.len() + r_use_v.len() + r_call_v.len() + r_meth_v.len() + r_tup_v.len() + r_widen.len() + r_bij.len() + r_wild.len() + r_nest.len() + r_tup.len() + r_bub.len() + r_lam.len()
 }
 "#;
@@ -194,7 +194,7 @@ main(r0: rat, d: int) -> int | #collision {
 struct Boxed { bias: int }
 Boxed.shift(m: Map(int, int)) -> Map(int, int) = m as k -> v into (k + this.bias) -> (v + this.bias) >< (+);
 main() -> int {
-    local b = Boxed(bias: 3);
+    b = Boxed(bias: 3);
     b.shift({ 1 -> 2 }).len()
 }
 "#;
@@ -213,50 +213,50 @@ fn corpus_helpers_coll_corpus_facets_peek_and_prelude_cover_all_eta_wraps_patter
     //    `Bytes.len()`, `IntervalSet.len()`, `.sum()`, `.first()`, `.last()`, `sliceCodePoints`!
     let corpus_ok_src = r#"
 main(r0: rat) -> int {
-    local xs = [-3, 2, -1, 4];
-    local a1 = xs.map(abs);
-    local mn = xs.foldl(0, min);
-    local mx = xs.foldl(0, max);
-    local bx = xs.foldl(0, bitXor);
-    local ba = xs.foldl(7, bitAnd);
-    local bo = xs.foldl(0, bitOr);
-    local f_shl = shl;
-    local f_shr = shr;
-    local s_val = f_shl(1, 3) + f_shr(16, 2);
+    xs = [-3, 2, -1, 4];
+    a1 = xs.map(abs);
+    mn = xs.foldl(0, min);
+    mx = xs.foldl(0, max);
+    bx = xs.foldl(0, bitXor);
+    ba = xs.foldl(7, bitAnd);
+    bo = xs.foldl(0, bitOr);
+    f_shl = shl;
+    f_shr = shr;
+    s_val = f_shl(1, 3) + f_shr(16, 2);
 
-    local pairs = [(1, 2), (3, 4)];
-    local nested_pairs = [(1, (2, 3)), (4, (5, 6))];
-    local r_mapped = pairs.map(((a, b)) -> a + b);
-    local w_mapped = nested_pairs.map(((a, (b, _))) -> a + b);
+    pairs = [(1, 2), (3, 4)];
+    nested_pairs = [(1, (2, 3)), (4, (5, 6))];
+    r_mapped = pairs.map(((a, b)) -> a + b);
+    w_mapped = nested_pairs.map(((a, (b, _))) -> a + b);
 
     // `facets_peek.rs`: foldl initial accumulator peek across ALL literal/expr kinds
-    local f_rec = xs.foldl(({ s: 0 }), (acc, x) -> ({ s: acc.s + x }));
-    local f_arr = xs.foldl([0], (acc, x) -> acc ++ [x]);
-    local f_flt = xs.foldl(1.5, (acc, x) -> acc + f64(x));
-    local f_f32 = xs.foldl(1.0f32, (acc, _x) -> acc);
-    local f_bl = xs.foldl(true, (acc, x) -> acc && (x > -10));
-    local f_str = xs.foldl("x", (acc, _x) -> acc);
-    local f_rat = xs.foldl(r0, (acc, _x) -> acc);
-    local f_neg = xs.foldl(-1, (acc, x) -> acc + x);
+    f_rec = xs.foldl(({ s: 0 }), (acc, x) -> ({ s: acc.s + x }));
+    f_arr = xs.foldl([0], (acc, x) -> acc ++ [x]);
+    f_flt = xs.foldl(1.5, (acc, x) -> acc + f64(x));
+    f_f32 = xs.foldl(1.0f32, (acc, _x) -> acc);
+    f_bl = xs.foldl(true, (acc, x) -> acc && (x > -10));
+    f_str = xs.foldl("x", (acc, _x) -> acc);
+    f_rat = xs.foldl(r0, (acc, _x) -> acc);
+    f_neg = xs.foldl(-1, (acc, x) -> acc + x);
 
     // `coll_corpus.rs` + `facets_peek.rs`: `.sum()`, `.first()`, `.last()`, `Bytes.len()`, `sliceCodePoints`
-    local sm_i = xs.sum();
-    local sm_r = [r0].sum();
-    local fst = xs.first() else _ -> 0;
-    local lst = xs.last() else _ -> 0;
-    local blen = Bytes(1, 2, 3).len();
-    local sp1 = "abcdef".sliceCodePoints(1, 4);
-    local sp2 = "abcdef".sliceCodePoints(1..<4);
+    sm_i = xs.sum();
+    sm_r = [r0].sum();
+    fst = xs.first() else _ -> 0;
+    lst = xs.last() else _ -> 0;
+    blen = Bytes(1, 2, 3).len();
+    sp1 = "abcdef".sliceCodePoints(1, 4);
+    sp2 = "abcdef".sliceCodePoints(1..<4);
     // `facets_peek.rs` + `prelude_corpus.rs`: literal Rat `1r`, bool/int literals, `::len` on array/Bytes/IntervalSet,
     // `char32`, `int("42")`, `f64("2.5")`, `mix`, and tuple-destructuring top-level param!
-    local f_rat_lit = xs.foldl(1r, (acc, _x) -> acc);
-    local alen_f = [1, 2, 3]::len;
-    local blen_f = Bytes(1, 2, 3)::len;
-    local c_ok = char32(65);
-    local c_s = char32("A");
-    local i_s = int("42");
-    local f_s = f64("2.5");
-    local _u = (f_flt, f_f32, f_bl, f_str, f_rat, f_rat_lit, sm_r, f_s);
+    f_rat_lit = xs.foldl(1r, (acc, _x) -> acc);
+    alen_f = [1, 2, 3]::len;
+    blen_f = Bytes(1, 2, 3)::len;
+    c_ok = char32(65);
+    c_s = char32("A");
+    i_s = int("42");
+    f_s = f64("2.5");
+    _u = (f_flt, f_f32, f_bl, f_str, f_rat, f_rat_lit, sm_r, f_s);
     a1.len() + mn + mx + bx + ba + bo + s_val + r_mapped.len() + w_mapped.len() + f_rec.s + f_arr.len() + f_neg + sm_i + fst + lst + blen + alen_f + blen_f + c_ok + c_s + i_s + sp1.len() + sp2.len()
 }
 "#;
@@ -275,7 +275,7 @@ main(r0: rat) -> int {
         // `IntervalSet::len`, invalid `::domain`, `coll_corpus.rs` atom-bearing elem & flatMap mismatch,
         // `prelude_corpus.rs`: `mix`, `int("bad")`, `f64("bad")`, `char32("ab")`, non-prelude `#invalid` fn, top-level tuple param!
         r#"main(iv: IntervalSet) -> int = iv::len;"#,
-        r#"main() -> int { local _d = 42::domain; 0 }"#,
+        r#"main() -> int { _d = 42::domain; 0 }"#,
         r#"main(xs: [int | #err]) -> [int] | #err = xs.map((x: int) -> x + 1);"#,
         r#"main() -> [Utf8String] = [1, 2].flatMap((s: Utf8String) -> [s]);"#,
         r#"
@@ -285,16 +285,16 @@ get_inv_fn() -> Utf8String -> int | #invalid = mk_inv;
 fn_tup((a, b): (int, int)) -> int = a + b;
 use_atom_lbl(v: #my_atom(a: int, b: bool)) -> int = 1;
 main(f_dyn: Utf8String -> int | #invalid) -> int {
-    local _m = mix(add2, 1)(2);
-    local _i1 = int("bad") else _ -> 0;
-    local _i2 = int(x:) else _ -> 0;
-    local _f1 = f64("bad") else _ -> 0.0;
-    local _c1 = char32("ab") else _ -> 0;
-    local _c2 = char32(@pure "A") else _ -> 0;
-    local _u1 = mk_inv("x") else _ -> 0;
-    local _g1 = get_inv_fn()("x") else _ -> 0;
-    local _d1 = f_dyn("x") else _ -> 0;
-    local _t1 = fn_tup((3, 4));
+    _m = mix(add2, 1)(2);
+    _i1 = int("bad") else _ -> 0;
+    _i2 = int(x:) else _ -> 0;
+    _f1 = f64("bad") else _ -> 0.0;
+    _c1 = char32("ab") else _ -> 0;
+    _c2 = char32(@pure "A") else _ -> 0;
+    _u1 = mk_inv("x") else _ -> 0;
+    _g1 = get_inv_fn()("x") else _ -> 0;
+    _d1 = f_dyn("x") else _ -> 0;
+    _t1 = fn_tup((3, 4));
     _m + _i1 + _i2 + _c1 + _c2 + _u1 + _g1 + _d1 + _t1
 }
 "#,
@@ -307,8 +307,8 @@ main(f_dyn: Utf8String -> int | #invalid) -> int {
     //    `elab/corpus_helpers.rs:259-271`, and `elab/corpus_khelpers.rs:269-274,316-317,359-385`!
     let rec_pat_src = r#"
 main() -> int {
-    local recs = [({ a: 1, b: 2 }), ({ a: 3, b: 4 })];
-    local out = recs.map((r: { a: int, b: int }) -> a + b);
+    recs = [({ a: 1, b: 2 }), ({ a: 3, b: 4 })];
+    out = recs.map((r: { a: int, b: int }) -> a + b);
     out.len()
 }
 "#;
@@ -363,7 +363,8 @@ main() -> int {
     // Additional synthetic param pats covering `prelude_corpus.rs:285,293,298,314,317`
     // (missing `PatId`, unmapped `Pat::Name`, unmapped `Pat::Record` pun, `Pat::Bool` wildcard arm)!
     {
-        let extra_pat_src = "main() -> int { local xs = [({ a: 1 })]; local out = xs.map((r: { a: int }) -> 1); out.len() }";
+        let extra_pat_src =
+            "main() -> int { xs = [({ a: 1 })]; out = xs.map((r: { a: int }) -> 1); out.len() }";
         let mut interner = Interner::new();
         let mut parsed = parse_module(FileId(0), extra_pat_src, &mut interner);
         assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
@@ -424,14 +425,14 @@ fn ranked_patch_splice_dynamic_is_and_show_plan_cover_all_lowering_paths() -> Te
 dbl(x: int) -> int = x * 2;
 
 main() -> int {
-    local f_p = dbl.patch({ 1 -> { 0 -> #set(10), 1 -> #update((v: int) -> v + 1) } });
-    local f_p2 = dbl.patch({ 2 -> { 0 -> #update((v: int) -> v + 5) } });
-    local m_p = ({ 1 -> 10, 2 -> 20 }).patch({ 1 -> { 0 -> #set(99), 1 -> #update((v: int) -> v + 1) } });
-    local a_p = [1, 2, 3].patch({ 0 -> { 0 -> #set(9), 1 -> #update((v: int) -> v + 1) } });
-    local a_s = [1, 2, 3].splice({ 1 -> { 0 -> #insert(8), 1 -> #update((v: int) -> v + 1) } });
-    local a_s_arr = [1, 2, 3].splice({ 1 -> [#insert(8), #delete] });
-    local a_empty_p = [1, 2].patch({});
-    local v1 = f_p(1) + f_p(2) + f_p2(2);
+    f_p = dbl.patch({ 1 -> { 0 -> #set(10), 1 -> #update((v: int) -> v + 1) } });
+    f_p2 = dbl.patch({ 2 -> { 0 -> #update((v: int) -> v + 5) } });
+    m_p = ({ 1 -> 10, 2 -> 20 }).patch({ 1 -> { 0 -> #set(99), 1 -> #update((v: int) -> v + 1) } });
+    a_p = [1, 2, 3].patch({ 0 -> { 0 -> #set(9), 1 -> #update((v: int) -> v + 1) } });
+    a_s = [1, 2, 3].splice({ 1 -> { 0 -> #insert(8), 1 -> #update((v: int) -> v + 1) } });
+    a_s_arr = [1, 2, 3].splice({ 1 -> [#insert(8), #delete] });
+    a_empty_p = [1, 2].patch({});
+    v1 = f_p(1) + f_p(2) + f_p2(2);
     v1 + m_p.len() + a_p.len() + a_s.len() + a_s_arr.len() + a_empty_p.len()
 }
 "#;
@@ -448,26 +449,26 @@ type NotInt = Any \ int;
 type IntAndPos = int & int[0..=10];
 
 test_is(x: Any, n: int | bool, r: int | rat | Bytes | () | true | #ok | [Any] | Map(int, Any) | (int -> int) | {..}) -> int {
-    local c = 0;
-    local b0 = x is Any;
-    local b1 = x is ();
-    local b2 = x is true;
-    local b3 = x is rat;
-    local b4 = x is Bytes;
-    local b5 = x is #_;
-    local b6 = x is {..};
-    local b7 = x is [Any];
-    local b8 = x is Map(int, Any);
-    local b9 = x is (int -> int);
-    local b10 = x is EvenInt;
-    local b11 = x is SmallSet;
-    local b12 = x is PosF64;
-    local b13 = x is PosF32;
-    local b14 = x is NotInt;
-    local b15 = x is IntAndPos;
-    local b16 = n is int;
-    local b17 = r is rat;
-    local b18 = x is !int;
+    c = 0;
+    b0 = x is Any;
+    b1 = x is ();
+    b2 = x is true;
+    b3 = x is rat;
+    b4 = x is Bytes;
+    b5 = x is #_;
+    b6 = x is {..};
+    b7 = x is [Any];
+    b8 = x is Map(int, Any);
+    b9 = x is (int -> int);
+    b10 = x is EvenInt;
+    b11 = x is SmallSet;
+    b12 = x is PosF64;
+    b13 = x is PosF32;
+    b14 = x is NotInt;
+    b15 = x is IntAndPos;
+    b16 = n is int;
+    b17 = r is rat;
+    b18 = x is !int;
     if b0 && b1 && b2 && b3 && b4 && b5 && b6 && b7 && b8 && b9 && b10 && b11 && b12 && b13 && b14 && b15 && b16 && b17 && b18 { 1 } else { c }
 }
 main() -> int = test_is(1, 1, 1);
@@ -484,36 +485,36 @@ type NanF64 = (v: f64 where v != v);
 type PosF32 = (v: f32 where v >= 0.0f32 && v <= 5.0f32);
 
 main(x: Any, i: int | f64 | rat | Bytes | () | bool | #ok | [Any] | Map(int, Any) | (int -> int)) -> int {
-    local b1 = x is Any;
-    local b2 = x is ();
-    local b3 = x is true;
-    local b4 = x is rat;
-    local b5 = x is Bytes;
-    local b6 = x is (int | #_);
-    local b7 = x is (Any, int);
-    local b8 = x is Map(int, Any);
-    local b9 = x is (int -> int);
-    local b10 = x is (int[0..=3] \ 1);
-    local b11 = x is LeFive;
-    local b12 = x is int[10..];
-    local b13 = x is {..};
-    local b14 = x is !bool;
-    local b15 = x is Set(int);
-    local b16 = x is [int];
-    local b17 = x is EvenInt;
-    local b18 = x is PosF64;
-    local b19 = x is PosF32;
-    local b20 = x is f16;
-    local b21 = x is bf16;
-    local b22 = x is f32;
-    local b23 = i is ((int | bool) \ bool);
-    local b24 = x is ({ a: int } & !({ a: 0 }));
-    local b25 = x is [int \ int];
-    local b26 = x is ([Any] | int);
-    local b27 = x is Even0to10;
-    local b28 = x is (EmptyF64, int);
-    local b29 = x is (NanF64, int);
-    local b30 = x is #_;
+    b1 = x is Any;
+    b2 = x is ();
+    b3 = x is true;
+    b4 = x is rat;
+    b5 = x is Bytes;
+    b6 = x is (int | #_);
+    b7 = x is (Any, int);
+    b8 = x is Map(int, Any);
+    b9 = x is (int -> int);
+    b10 = x is (int[0..=3] \ 1);
+    b11 = x is LeFive;
+    b12 = x is int[10..];
+    b13 = x is {..};
+    b14 = x is !bool;
+    b15 = x is Set(int);
+    b16 = x is [int];
+    b17 = x is EvenInt;
+    b18 = x is PosF64;
+    b19 = x is PosF32;
+    b20 = x is f16;
+    b21 = x is bf16;
+    b22 = x is f32;
+    b23 = i is ((int | bool) \ bool);
+    b24 = x is ({ a: int } & !({ a: 0 }));
+    b25 = x is [int \ int];
+    b26 = x is ([Any] | int);
+    b27 = x is Even0to10;
+    b28 = x is (EmptyF64, int);
+    b29 = x is (NanF64, int);
+    b30 = x is #_;
     if b1 || b2 || b3 || b4 || b5 || b6 || b7 || b8 || b9 || b10 || b11 || b12 || b13 || b14 || b15 || b16 || b17 || b18 || b19 || b20 || b21 || b22 || b23 || b24 || b25 || b26 || b27 || b28 || b29 || b30 { 1 } else { 0 }
 }
 "#;
@@ -624,8 +625,8 @@ main(x: Any) -> bool {
     let kpat_ok_src = r#"
 fail_fn() -> int | #err(int) = #err(1);
 main(r: { a: int }) -> int {
-    local e = fail_fn() else #err(v) -> v;
-    local m1 = match r { ({ a: }) -> a };
+    e = fail_fn() else #err(v) -> v;
+    m1 = match r { ({ a: }) -> a };
     e + m1
 }
 "#;
@@ -694,7 +695,7 @@ show_all(
     arr: [int],
     tup: (int, bool)
 ) -> Utf8String {
-    local deep = (1, (2, (3, (4, (5, (6, (7, (8, (9, (10, (11, (12, 13))))))))))));
+    deep = (1, (2, (3, (4, (5, (6, (7, (8, (9, (10, (11, (12, 13))))))))))));
     show(u) ++ show(r0) ++ show(s) ++ show(f3) ++ show(f6) ++ show(u_if32) ++ show(u_if64) ++ show(u_f32_f64) ++ show(u_f64_f32_arr) ++ show(u_f64_f16_f32) ++ show(u_arr3) ++ show(u_rec_arr) ++ show(u_arr) ++ show(u_mix) ++ show(a) ++ show(open_r) ++ show(closed_r) ++ show(emp_r) ++ show(arr) ++ show(tup) ++ show(#plain) ++ show(#wrap(7)) ++ show(deep)
 }
 main(r0: rat) -> int {

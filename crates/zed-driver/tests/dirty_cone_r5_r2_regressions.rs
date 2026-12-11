@@ -521,8 +521,8 @@ fn r5_r2_u1_u2_compile_source_downgrades_shadowed_and_capturing_loops() -> TestR
         r#"
 max(a: int[0..=10], b: int[0..=10]) -> int[0..=10] = b;
 f() -> int[0..=10] = (loop {
-    initial x: int[0..=10] = 0;
-    initial y: int[0..=10] = 10;
+    initial .x: int[0..=10] = 0;
+    initial .y: int[0..=10] = 10;
     x' = max(x, y);
     y' = max(y, x);
     until x' == x && y' == y;
@@ -530,9 +530,9 @@ f() -> int[0..=10] = (loop {
 "#,
         r#"
 f() -> bool = (loop {
-    initial a = false;
-    initial b = false;
-    local g = () -> !a;
+    initial .a = false;
+    initial .b = false;
+    g = () -> !a;
     a' = a || true;
     b' = b || g();
     until a' == a && b' == b;

@@ -215,30 +215,55 @@ pub(crate) fn decl_is_local(arena: &AstArena, id: DeclId) -> bool {
     )
 }
 
+pub(crate) fn is_zero_arg_pmu_builtin(name: &str) -> bool {
+    matches!(name, "pmu_open" | "heap_alloc_bytes" | "heap_live_objects")
+}
+
+fn is_user_def(
+    def: crate::model::DefId,
+    ws: &crate::lookup::ResolvedWorkspace,
+    allow_method: bool,
+) -> bool {
+    ws.defs.get(def).is_some_and(|info| {
+        !matches!(info.kind, crate::model::DefKind::Prelude { .. })
+            && (allow_method || !matches!(info.kind, crate::model::DefKind::Method { .. }))
+    })
+}
+
+fn check_user_defs(
+    defs: crate::overload::CandidateView<'_>,
+    ws: &crate::lookup::ResolvedWorkspace,
+    allow_method: bool,
+    require_all: bool,
+) -> bool {
+    !defs.is_empty()
+        && if require_all {
+            defs.iter().all(|d| is_user_def(*d, ws, allow_method))
+        } else {
+            defs.iter().any(|d| is_user_def(*d, ws, allow_method))
+        }
+}
+
 pub(crate) fn are_all_user_defs(
     defs: crate::overload::CandidateView<'_>,
     ws: &crate::lookup::ResolvedWorkspace,
     allow_method: bool,
 ) -> bool {
-    !defs.is_empty()
-        && defs.iter().all(|d| {
-            ws.defs.get(*d).is_some_and(|info| {
-                !matches!(info.kind, crate::model::DefKind::Prelude { .. })
-                    && (allow_method || !matches!(info.kind, crate::model::DefKind::Method { .. }))
-            })
-        })
+    check_user_defs(defs, ws, allow_method, true)
 }
 
-pub(crate) fn is_shadowed_by_user(
+fn resolution_matches_user_defs(
     res: &crate::model::Resolution,
     ws: &crate::lookup::ResolvedWorkspace,
     allow_method: bool,
+    require_all: bool,
 ) -> bool {
     match res {
-        crate::model::Resolution::Single(def_id) => are_all_user_defs(
+        crate::model::Resolution::Single(def_id) => check_user_defs(
             crate::overload::CandidateView::new(std::slice::from_ref(def_id), &[]),
             ws,
             allow_method,
+            require_all,
         ),
         crate::model::Resolution::Overload(set_id)
         | crate::model::Resolution::Ufcs {
@@ -246,9 +271,25 @@ pub(crate) fn is_shadowed_by_user(
         } => ws
             .overloads
             .get(*set_id)
-            .is_some_and(|set| are_all_user_defs(set.candidates, ws, allow_method)),
+            .is_some_and(|set| check_user_defs(set.candidates, ws, allow_method, require_all)),
         crate::model::Resolution::UnitQual(_) | crate::model::Resolution::Error => false,
     }
+}
+
+pub(crate) fn has_any_user_def(
+    res: &crate::model::Resolution,
+    ws: &crate::lookup::ResolvedWorkspace,
+    allow_method: bool,
+) -> bool {
+    resolution_matches_user_defs(res, ws, allow_method, false)
+}
+
+pub(crate) fn is_shadowed_by_user(
+    res: &crate::model::Resolution,
+    ws: &crate::lookup::ResolvedWorkspace,
+    allow_method: bool,
+) -> bool {
+    resolution_matches_user_defs(res, ws, allow_method, true)
 }
 
 pub(crate) fn record_resolution_callees(

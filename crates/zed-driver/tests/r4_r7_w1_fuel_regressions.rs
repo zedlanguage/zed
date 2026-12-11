@@ -108,8 +108,8 @@ main() -> (int, int, int, int) = (
         (
             "h2g_alias",
             r#"
-@fuel(1) a(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { local k = b; k(n - 1) };
-@fuel(1) b(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { local k = a; k(n - 1) };
+@fuel(1) a(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { k = b; k(n - 1) };
+@fuel(1) b(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { k = a; k(n - 1) };
 main() -> (int, int, int, int) = (
     a(1) else #fuelExhausted -> -1,
     a(2) else #fuelExhausted -> -2,
@@ -139,7 +139,7 @@ main() -> (int, int, int, int, int) = (
             "h4c_unfueled_helper_alias",
             r#"
 ap(cb: int -> int | #fuelExhausted, x: int) -> int | #fuelExhausted = cb(x);
-@fuel(3) a(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { local f = ap; f(h, n - 1) + 1 };
+@fuel(3) a(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { f = ap; f(h, n - 1) + 1 };
 @fuel(3) h(n: int) -> int | #fuelExhausted = a(n);
 main() -> (int, int, int, int, int) = (
     a(1) else #fuelExhausted -> -1,
@@ -240,7 +240,7 @@ fn r4_r7_u3_local_rec_first_class_evasion_rejected_with_e_invalid_fuel() -> Test
             r#"
 @fuel(1) g(n: int) -> int | #fuelExhausted =
     if n < 0 { g(n + 1) } else {
-        rec(k: int) -> int = { local f = rec; if k <= 0 { 0 } else { f(k - 1) + 1 } };
+        rec(k: int) -> int = { f = rec; if k <= 0 { 0 } else { f(k - 1) + 1 } };
         rec(n)
     };
 main() -> int = g(500) else #fuelExhausted -> -1;
@@ -251,7 +251,7 @@ main() -> int = g(500) else #fuelExhausted -> -1;
             r#"
 @fuel(1) g(n: int) -> int | #fuelExhausted =
     if n < 0 { g(n + 1) } else {
-        rec(k: int) -> int = { local f = rec; f(k + 1) + 1 };
+        rec(k: int) -> int = { f = rec; f(k + 1) + 1 };
         rec(n)
     };
 main() -> int = (g(0) else #fuelExhausted -> -1) else #stackOverflow -> -999;
@@ -273,7 +273,7 @@ main() -> int = g(500) else #fuelExhausted -> -1;
             r#"
 @fuel(1) g(n: int) -> int | #fuelExhausted =
     if n < 0 { g(n + 1) } else {
-        la(k: int) -> int = { local f = lb; if k <= 0 { 0 } else { f(k - 1) + 1 } };
+        la(k: int) -> int = { f = lb; if k <= 0 { 0 } else { f(k - 1) + 1 } };
         lb(k: int) -> int = la(k);
         la(n)
     };
@@ -285,7 +285,7 @@ main() -> int = g(500) else #fuelExhausted -> -1;
             r#"
 @fuel(1) g(n: int) -> int | #fuelExhausted =
     if n < 0 { g(n + 1) } else {
-        rec(k: int) -> int = { local f: int -> int = rec; if k <= 0 { 0 } else { f(k - 1) + 1 } };
+        rec(k: int) -> int = { f: int -> int = rec; if k <= 0 { 0 } else { f(k - 1) + 1 } };
         rec(a: int, b: int) -> int = a + b;
         rec(n)
     };
@@ -324,7 +324,7 @@ main() -> int = g(500) else #fuelExhausted -> -1;
         r#"
 @fuel(3) g(n: int) -> int | #fuelExhausted = {
     inc(k: int) -> int = k + 1;
-    local f = inc;
+    f = inc;
     if n <= 0 { 0 } else { g(n - 1) + f(0) }
 };
 main() -> (int, int) = (g(3) else #fuelExhausted -> -1, g(6) else #fuelExhausted -> -2);
@@ -341,12 +341,12 @@ fn r4_r7_u4_post_trip_spin_aborts_immediately_4way_parity() -> TestRes {
         (
             "p2_spin_after_trip",
             r#"
-spin(n: int) -> int = loop t { while t >= 0; initial s = 0; s' = s + 1; }.s + n;
+spin(n: int) -> int = loop t { while t >= 0; initial .s = 0; s' = s + 1; }.s + n;
 ap(cb: int -> int | #fuelExhausted, k: int) -> int | #fuelExhausted = cb(k);
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local r = ap(g, n - 1);
-        local w = if n > 2 { spin(0) } else { 0 };
+        r = ap(g, n - 1);
+        w = if n > 2 { spin(0) } else { 0 };
         r + w + 1
     };
 main() -> (int, int) = (g(2) else #fuelExhausted -> -1, g(6) else #fuelExhausted -> -2);
@@ -356,12 +356,12 @@ main() -> (int, int) = (g(2) else #fuelExhausted -> -1, g(6) else #fuelExhausted
         (
             "p3_closure_spin_after_trip",
             r#"
-spin(n: int) -> int = loop t { while t >= 0; initial s = 0; s' = s + 1; }.s + n;
+spin(n: int) -> int = loop t { while t >= 0; initial .s = 0; s' = s + 1; }.s + n;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local cb = (k: int) -> (g(k) else #fuelExhausted -> -100);
-        local r = cb(n - 1);
-        local w = if n > 2 { spin(0) } else { 0 };
+        cb = (k: int) -> (g(k) else #fuelExhausted -> -100);
+        r = cb(n - 1);
+        w = if n > 2 { spin(0) } else { 0 };
         r + w + 1
     };
 main() -> (int, int) = (g(2) else #fuelExhausted -> -1, g(6) else #fuelExhausted -> -2);
@@ -386,9 +386,9 @@ fn r4_r7_u5_compositional_unfueled_handler_4way_and_port_log_parity() -> TestRes
     assert_4way(
         "p5_helper_burn_after_trip",
         r#"
-burn(n: int) -> int = loop t { while t < n; initial s = 0; s' = s + 1; }.s;
+burn(n: int) -> int = loop t { while t < n; initial .s = 0; s' = s + 1; }.s;
 swallow(cb: int -> int | #fuelExhausted, k: int) -> int = {
-    local v = cb(k) else #fuelExhausted -> -7;
+    v = cb(k) else #fuelExhausted -> -7;
     if v == -7 { burn(50) } else { v }
 };
 @fuel(2) g(n: int) -> int | #fuelExhausted =

@@ -261,10 +261,10 @@ format_line_result(ok: bool, canon: Utf8String, err_pos: int) -> Utf8String =
     if ok { canon } else { "error at ${nat_to_str(err_pos)}" };
 
 main() -> (int, int, Utf8String, Utf8String, Utf8String, Utf8String) = {
-    local l0 = format_line_result(true, "{\"a\":1,\"b\":[true,false,null],\"c\":{\"d\":\"x y\"}}", 0);
-    local l1 = format_line_result(true, "[1,-2.5,\"three\",[],{}]", 0);
-    local l2 = format_line_result(false, "", 8);
-    local l4 = format_line_result(false, "", 5);
+    l0 = format_line_result(true, "{\"a\":1,\"b\":[true,false,null],\"c\":{\"d\":\"x y\"}}", 0);
+    l1 = format_line_result(true, "[1,-2.5,\"three\",[],{}]", 0);
+    l2 = format_line_result(false, "", 8);
+    l4 = format_line_result(false, "", 5);
     (4, 3, l0, l1, l2, l4)
 };
 "#;
@@ -385,10 +385,10 @@ rpc_format(found: bool, sym: Utf8String, cents: int) -> Utf8String =
 decode_u16_be(hi: int, lo: int) -> int = hi * 256 + lo;
 
 main() -> (Utf8String, Utf8String, int, int) = {
-    local ok_resp = rpc_format(true, "AAPL", 182);
-    local miss_resp = rpc_format(false, "FOO", 0);
-    local sum = decode_u16_be(0, 10) + decode_u16_be(0, 32);
-    local payload = decode_u16_be(1, 2);
+    ok_resp = rpc_format(true, "AAPL", 182);
+    miss_resp = rpc_format(false, "FOO", 0);
+    sum = decode_u16_be(0, 10) + decode_u16_be(0, 32);
+    payload = decode_u16_be(1, 2);
     (ok_resp, miss_resp, sum, payload)
 };
 "#;

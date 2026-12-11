@@ -216,7 +216,7 @@ fn assert_six_way_and_zedlive_envelope(tag: &str, src: &str) -> Result<Value, Bo
         tag,
         src,
         &zir.format_value_canonical(&v_m1)?,
-        SyntaxMode::Legacy,
+        SyntaxMode::DotAssign,
     )?;
     Ok(v_m1)
 }
@@ -404,12 +404,12 @@ fn r9_live_evolve_six_way_and_zedlive_envelope_parity() -> TestRes {
         ),
         (
             "sixway_if_match",
-            "struct Pair { lo: int, hi: int }\nclassify(x: int) -> int = match x { 0 -> 10, 1 -> 20, _ -> if x > 5 { x * 3 } else { x + 7 } };\nmain() -> (int, int) = { local p = Pair(lo: classify(1), hi: classify(9)); (p.lo, p.hi) };\n",
+            "struct Pair { lo: int, hi: int }\nclassify(x: int) -> int = match x { 0 -> 10, 1 -> 20, _ -> if x > 5 { x * 3 } else { x + 7 } };\nmain() -> (int, int) = { p = Pair(lo: classify(1), hi: classify(9)); (p.lo, p.hi) };\n",
             Value::Tuple(vec![Value::Int(Int::from(20)), Value::Int(Int::from(27))]),
         ),
         (
             "sixway_loops_vec",
-            "main() -> (int, Utf8String) = { local st = loop i { while i < 6; initial sum = 0; initial v: [int] = []; sum' = sum + i * i; v' = v.push(i + 10); }; local v2 = st.v.set(2, 99) else #outOfBounds -> st.v; (st.sum + (v2[2] else #outOfBounds -> 0), \"wave\" ++ \"-\" ++ \"ok\") };\n",
+            "main() -> (int, Utf8String) = { st = loop i { while i < 6; initial .sum = 0; initial .v: [int] = []; sum' = sum + i * i; v' = v.push(i + 10); }; v2 = st.v.set(2, 99) else #outOfBounds -> st.v; (st.sum + (v2[2] else #outOfBounds -> 0), \"wave\" ++ \"-\" ++ \"ok\") };\n",
             Value::Tuple(vec![
                 Value::Int(Int::from(154)),
                 Value::Str("wave-ok".to_owned()),
@@ -417,7 +417,7 @@ fn r9_live_evolve_six_way_and_zedlive_envelope_parity() -> TestRes {
         ),
         (
             "sixway_closures",
-            "apply2(f: (int) -> int, x: int) -> int = f(f(x));\nmain() -> int = { local bias = 4; local step = (n: int) -> n * 2 + bias; apply2(step, 5) };\n",
+            "apply2(f: (int) -> int, x: int) -> int = f(f(x));\nmain() -> int = { bias = 4; step = (n: int) -> n * 2 + bias; apply2(step, 5) };\n",
             Value::Int(Int::from(32)),
         ),
         (

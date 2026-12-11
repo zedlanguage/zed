@@ -212,8 +212,8 @@ fn parse_annot_expr_and_annotated_block_items() -> TestRes {
     let mut interner = Interner::new();
     let src = r#"
 f(x: int) -> bool {
-    local a = @after(x) check(x);
-    @after(a) local b = check(x);
+    a = @after(x) check(x);
+    @after(a) b = check(x);
     @total helper(a, b);
     @after(b) (a &&& b)
 }
@@ -391,7 +391,7 @@ fn canonical_formatter_roundtrips_par_bool_and_annot_expr() -> TestRes {
         "f(a: bool, b: bool, c: bool) -> bool = a || (b ||| c);\n",
         "f(a: bool, b: bool, c: bool) -> bool = (a &&& b) &&& c;\n",
         "f(a: bool, b: bool, c: bool) -> bool = (a ||| b) ||| c;\n",
-        "f(x: int) -> bool {\n  local a = @after(x) check(x);\n  @after(a) (a &&& a)\n}\n",
+        "f(x: int) -> bool {\n  a = @after(x) check(x);\n  @after(a) (a &&& a)\n}\n",
     ];
     for src in cases {
         let out1 = parse_module(FileId(0), src, &mut interner);
@@ -422,9 +422,9 @@ fn canonical_formatter_roundtrips_par_bool_and_annot_expr() -> TestRes {
     // Exercise head_unsafe, starts_with_block, ends_with_open_if, and no-arg @annot formatting in format/prec.rs
     for extra in [
         "f(a: bool, b: bool, c: bool) -> int = if (a &&& b) { 1 } else { 2 };\n",
-        "f(a: bool, b: bool) -> int = if ({ local x = a; x } &&& b) { 1 } else { 2 };\n",
+        "f(a: bool, b: bool) -> int = if ({ x = a; x } &&& b) { 1 } else { 2 };\n",
         "f(a: bool, b: bool) -> int = if (@after(a) b) { 1 } else { 2 };\n",
-        "f(a: bool, b: bool) -> bool = ({ local x = a; x } &&& b);\n",
+        "f(a: bool, b: bool) -> bool = ({ x = a; x } &&& b);\n",
         "f(a: bool, b: bool) -> bool = (@pure a) &&& b;\n",
         "f(a: bool, c: bool) -> bool = (a &&& (if c { true })) else #err -> false;\n",
         "f(a: bool, c: bool) -> bool = (@after(a) (if c { true })) else #err -> false;\n",

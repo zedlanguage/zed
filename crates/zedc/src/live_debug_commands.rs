@@ -39,11 +39,7 @@ pub(crate) struct LiveDebugArgs {
 
 /// Executes `zedc live-debug <file> [--edit-file <path>] [--continue-from <wave>] [--debug-nan-origin] [--json]`.
 pub(crate) fn cmd_live_debug(args: LiveDebugArgs) -> Result<String> {
-    let mode = if args.dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
+    let mode = crate::syntax_mode_flag(args.dot_assign);
     let label = args.file.display().to_string();
     let src = fs::read_to_string(&args.file)
         .with_context(|| format!("failed to read `{}`", args.file.display()))?;

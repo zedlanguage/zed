@@ -75,7 +75,7 @@ pub struct IncrementalSessionConfig {
 impl Default for IncrementalSessionConfig {
     fn default() -> Self {
         Self {
-            syntax_mode: SyntaxMode::Legacy,
+            syntax_mode: SyntaxMode::DotAssign,
             cutoff: CutoffGranularity::ExportAddress,
             memo_limits: MemoLimits::unbounded(),
             arena_policy: ArenaPolicy::Standard,

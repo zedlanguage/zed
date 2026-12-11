@@ -39,7 +39,7 @@ fn a15_p0_4_live_bytes_long_loop_and_growing_negative_control() -> TestRes {
         work_limit: 5_000_000,
         mem_limit_bytes: 1_048_576,
     });
-    let sum_src = "sum_n(n: int) -> int = loop i { while i < n; initial s = 0; s' = s + i; }.s;";
+    let sum_src = "sum_n(n: int) -> int = loop i { while i < n; initial .s = 0; s' = s + i; }.s;";
     let sum_zir = compile_source_to_zir_named(&loop_cap, sum_src, "sum_n")?;
     assert_eq!(
         interpret_zir(&loop_cap, &sum_zir, &[Value::Int(Int::from(50_000))])?,
@@ -50,7 +50,7 @@ fn a15_p0_4_live_bytes_long_loop_and_growing_negative_control() -> TestRes {
         work_limit: 5_000_000,
         mem_limit_bytes: 65_536,
     });
-    let grow_src = "grow(n: int) -> int = loop i { while i < n; initial a: [int] = []; a' = a.push(i); }.a.len;";
+    let grow_src = "grow(n: int) -> int = loop i { while i < n; initial .a: [int] = []; a' = a.push(i); }.a.len;";
     let grow_zir = compile_source_to_zir_named(&loop_cap, grow_src, "grow")?;
     assert!(matches!(
         interpret_zir(&tight_cap, &grow_zir, &[Value::Int(Int::from(10_000))]),
@@ -144,8 +144,7 @@ fn a15_p1_1_unsupported_op_fail_closed_and_auto_promote() -> TestRes {
     ));
 
     let clean = EvalCap::pure(111, "a15-map");
-    let map_src =
-        "main() -> int = { local m = Map().set(\"k\", 42); m.get(\"k\") else #notFound -> 0 };";
+    let map_src = "main() -> int = { m = Map().set(\"k\", 42); m.get(\"k\") else #notFound -> 0 };";
     let map_zir = compile_source_to_zir(&clean, map_src)?;
     let no_nat = LivePatchCap::new(111, "no-nat").with_native_codegen(false);
     let mut tbl = LiveCodeTable::new(LiveTableConfig::default());
@@ -306,7 +305,7 @@ fn a15_p1_5_cap_getters_validation_limits_and_revocation() -> TestRes {
     let mut tbl = LiveCodeTable::new(LiveTableConfig::default());
     let loop_z = compile_source_to_zir_named(
         &eval_cap,
-        "spin(n: int) -> int = loop i { while i < n; initial s = 0; s' = s + i; }.s;",
+        "spin(n: int) -> int = loop i { while i < n; initial .s = 0; s' = s + i; }.s;",
         "spin",
     )?;
     let s_lim = tbl.live_add_fn(&tight, loop_z.clone(), ExecutionTier::InterpretedZir)?;

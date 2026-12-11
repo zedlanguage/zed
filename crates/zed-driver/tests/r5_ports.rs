@@ -609,22 +609,22 @@ fn r5_port_audit_four_way_differential_parity_and_zedrlog3_replay() -> TestRes {
     //    0 compiler symbols, live_objects() == 0) + RecordingHost -> ZEDRLOG3 -> ReplayHost!
     let zed_src = r#"
 backoff(attempt: int, base: int, cap: int) -> int = {
-  local shifted = if attempt == 0 { base } else if attempt == 1 { base * 2 } else { base * 4 };
+  shifted = if attempt == 0 { base } else if attempt == 1 { base * 2 } else { base * 4 };
   if shifted > cap { cap } else { shifted }
 };
 
 main() -> (int, int, Utf8String) = {
-  local b0 = backoff(0, 50, 150);
-  local b1 = backoff(1, 50, 150);
-  local b2 = backoff(2, 50, 150);
-  local (clk_w, _clk_m) = clockNow() else _ -> (0, 0);
-  local _lg = logWrite("r5-port-audit") else _ -> #ok;
-  local st = storeNew() else _ -> 0;
-  local tx = storeBegin(st);
-  local _p = storePut(st, tx, "tag", "r5-port-audit-ok");
-  local got = storeGet(st, tx, "tag") else _ -> "missing";
-  local gen = storeCommit(st, tx) else _ -> -1;
-  local (r_att, _r_del) = policyRetry(3, 10, 1, true) else _ -> (-1, -1);
+  b0 = backoff(0, 50, 150);
+  b1 = backoff(1, 50, 150);
+  b2 = backoff(2, 50, 150);
+  (clk_w, _clk_m) = clockNow() else _ -> (0, 0);
+  _lg = logWrite("r5-port-audit") else _ -> #ok;
+  st = storeNew() else _ -> 0;
+  tx = storeBegin(st);
+  _p = storePut(st, tx, "tag", "r5-port-audit-ok");
+  got = storeGet(st, tx, "tag") else _ -> "missing";
+  gen = storeCommit(st, tx) else _ -> -1;
+  (r_att, _r_del) = policyRetry(3, 10, 1, true) else _ -> (-1, -1);
   (b0 + b1 + b2, gen + r_att + (if clk_w >= 0 { 0 } else { -100 }), got)
 };
 "#;

@@ -49,9 +49,9 @@ fn r4_r11_u3_recursive_calls_inside_loops_l0_to_l6_4way() -> TestRes {
             r#"
 f(n: int) -> int =
     if n <= 0 { 0 } else {
-        local r = loop i {
+        r = loop i {
             while i < 3;
-            initial s = 0;
+            initial .s = 0;
             s' = s + ((n - 1) + 1);
         };
         r.s
@@ -65,9 +65,9 @@ main() -> int = f(2);
             r#"
 f(n: int) -> int =
     if n <= 0 { 0 } else {
-        local r = loop i {
+        r = loop i {
             while i < 3;
-            initial s = 0;
+            initial .s = 0;
             s' = s + (f(n - 1) + 1);
         };
         r.s
@@ -81,9 +81,9 @@ main() -> int = f(2);
             r#"
 f(n: int) -> int =
     if n <= 0 { 0 } else {
-        local r = loop i {
+        r = loop i {
             while i < f(n - 1) + 2;
-            initial s = 0;
+            initial .s = 0;
             s' = s + 1;
         };
         r.s
@@ -97,9 +97,9 @@ main() -> int = f(2);
             r#"
 f(n: int) -> int =
     if n <= 0 { 0 } else {
-        local r = loop i {
+        r = loop i {
             while i < 3;
-            initial s = 0;
+            initial .s = 0;
             s' = s + (if ((i > 0) && (f(n - 1) >= 0)) { 1 } else { 0 });
         };
         r.s
@@ -113,9 +113,9 @@ main() -> int = f(2);
             r#"
 @fuel(50) f(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local r = loop i {
+        r = loop i {
             while i < 3;
-            initial s = 0;
+            initial .s = 0;
             s' = s + (f(n - 1) + 1);
         };
         r.s
@@ -129,9 +129,9 @@ main() -> int = f(2) else #fuelExhausted -> -1;
             r#"
 @fuel(50) f(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local r = loop i {
+        r = loop i {
             while i < 3;
-            initial s = 0;
+            initial .s = 0;
             s' = s + (if ((i > 0) &&& (f(n - 1) >= 0)) { 1 } else { 0 });
         };
         r.s
@@ -145,9 +145,9 @@ main() -> int = f(2) else #fuelExhausted -> -1;
             r#"
 @fuel(4) f(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local r = loop i {
+        r = loop i {
             while i < 3;
-            initial s = 0;
+            initial .s = 0;
             s' = s + (f(n - 1) + 1);
         };
         r.s
@@ -175,8 +175,8 @@ fn r4_r11_u3_recursive_calls_in_until_initial_indexed_def_and_for_4way() -> Test
             r#"
 f(n: int) -> int =
     if n <= 0 { 0 } else {
-        local r = loop {
-            initial s = 0;
+        r = loop {
+            initial .s = 0;
             s' = s + 1;
             until s' >= f(n - 1) + 2;
         };
@@ -191,9 +191,9 @@ main() -> int = f(2);
             r#"
 f(n: int) -> int =
     if n <= 0 { 1 } else {
-        local r = loop i {
+        r = loop i {
             while i < 2;
-            initial s = f(n - 1);
+            initial .s = f(n - 1);
             s' = s + 1;
         };
         r.s
@@ -207,7 +207,7 @@ main() -> int = f(2);
             r#"
 f(n: int) -> int =
     if n <= 0 { 1 } else {
-        local a[i in 0..<2] = a[i - 1] + f(n - 1) with a[-1] = f(n - 1);
+        a[i in 0..<2] = a[i - 1] + f(n - 1) with a[-1] = f(n - 1);
         a[1] else #outOfBounds -> -1
     };
 main() -> int = f(2);
@@ -219,7 +219,7 @@ main() -> int = f(2);
             r#"
 f(n: int) -> int =
     if n <= 0 { 1 } else {
-        local xs = for i in 0..<2 where f(n - 1) > 0 { f(n - 1) + i };
+        xs = for i in 0..<2 where f(n - 1) > 0 { f(n - 1) + i };
         (xs[0] else #outOfBounds -> 0) + (xs[1] else #outOfBounds -> 0)
     };
 main() -> int = f(2);
@@ -231,8 +231,8 @@ main() -> int = f(2);
             r#"
 f(n: int) -> int =
     if n <= 0 { 2 } else {
-        local a[i in 0..<f(n - 1)] = i + 1;
-        local ys = for k in 0..<f(n - 1) { a[k] else #outOfBounds -> 0 };
+        a[i in 0..<f(n - 1)] = i + 1;
+        ys = for k in 0..<f(n - 1) { a[k] else #outOfBounds -> 0 };
         ys.len
     };
 main() -> int = f(2);

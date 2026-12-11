@@ -802,62 +802,62 @@ demo(
     pc: [complex(f64); 2], pq: [quat(f64); 2], po: [oct(f64); 2], p_unk: [Unknown; 2],
     k_bw: int, flag: bool, rec: { x: int }
 ) -> f64 = {
-    local c = matmul(a, b);
-    local bc = matmul(ba, bb);
-    local bmv = matvec(ba, bv);
-    local ufcs_c = a.matmul(b);
-    local ct = transpose(c);
-    local x1 = solve(sq, rhs) else #singularMatrix -> [0.0, 0.0, 0.0];
-    local x2 = solve(q, rhs);
-    local qi = inv(q);
-    local d_ctor = Diagonal(alg_tag: #diagonal, diag: [2.0, 4.0]);
-    local b_ctor = Banded(lower_bw: 1, upper_bw: 1, rows: [[2.0, 1.0], [1.0, 2.0]]);
-    local b_dyn = Banded(lower_bw: k_bw, upper_bw: k_bw, rows: [[1.0, 0.0], [0.0, 1.0]]);
-    local b_mv = matvec(b_ctor, [1.0, 2.0]);
-    local o_prod = outer([1.0, 2.0], [3.0, 4.0, 5.0]);
-    local w3 = u3.cross3(v3);
-    local w3_gen = cross(u3, v3);
-    local w = cross7(u, v);
-    local dd = dot(u, w);
-    local n2 = norm2(w);
-    local nf = frobeniusNorm(sq);
-    local tr = trace(sq);
-    local dt = det(d_ctor);
-    local ch = cholesky(Spd(rows: [[4.0, 0.0], [0.0, 9.0]]));
-    local ein = einsum("ij,jk->ik", [[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]);
-    local s_add = s1 + s2;
-    local s_sub = s1 - s2;
-    local s_neg = -s1;
-    local _not = !flag;
-    local _arith = [1.0 + 2.0, -3.0, 2.0 * 2.0, 4.0 / 2.0];
-    local picked = if flag { x1 } else { x2 };
-    local no_else = if flag { c };
-    local m_res = match flag {
+    c = matmul(a, b);
+    bc = matmul(ba, bb);
+    bmv = matvec(ba, bv);
+    ufcs_c = a.matmul(b);
+    ct = transpose(c);
+    x1 = solve(sq, rhs) else #singularMatrix -> [0.0, 0.0, 0.0];
+    x2 = solve(q, rhs);
+    qi = inv(q);
+    d_ctor = Diagonal(alg_tag: #diagonal, diag: [2.0, 4.0]);
+    b_ctor = Banded(lower_bw: 1, upper_bw: 1, rows: [[2.0, 1.0], [1.0, 2.0]]);
+    b_dyn = Banded(lower_bw: k_bw, upper_bw: k_bw, rows: [[1.0, 0.0], [0.0, 1.0]]);
+    b_mv = matvec(b_ctor, [1.0, 2.0]);
+    o_prod = outer([1.0, 2.0], [3.0, 4.0, 5.0]);
+    w3 = u3.cross3(v3);
+    w3_gen = cross(u3, v3);
+    w = cross7(u, v);
+    dd = dot(u, w);
+    n2 = norm2(w);
+    nf = frobeniusNorm(sq);
+    tr = trace(sq);
+    dt = det(d_ctor);
+    ch = cholesky(Spd(rows: [[4.0, 0.0], [0.0, 9.0]]));
+    ein = einsum("ij,jk->ik", [[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]);
+    s_add = s1 + s2;
+    s_sub = s1 - s2;
+    s_neg = -s1;
+    _not = !flag;
+    _arith = [1.0 + 2.0, -3.0, 2.0 * 2.0, 4.0 / 2.0];
+    picked = if flag { x1 } else { x2 };
+    no_else = if flag { c };
+    m_res = match flag {
         true where flag -> u3,
         false -> v3,
     };
-    local _mc = cross3(m_res, w3);
-    local s_inv = inv(4.0);
-    local shadowed = { local c: [int; 2] = [1, 2]; local _e = []; c };
-    local _no_tail = { local _p, _q = (1, 2); unknown_fn(1.0); };
-    local _t = transpose(raw);
-    local _di = inv(d);
-    local _wc_t = transpose(wc);
-    local _wc_s = solve(wc, [1.0, 2.0]);
-    local _wc_t2 = transpose(wc);
-    local _nl_t = transpose(nl);
-    local _nl_mm = matmul(nl, [[1.0], [2.0]]);
-    local _lam = (z: [f64; 3] = [1.0, 2.0, 3.0]) -> dot(z, z);
-    local helper(z: [f64; 3]) -> f64 = norm2(z);
+    _mc = cross3(m_res, w3);
+    s_inv = inv(4.0);
+    shadowed = { c: [int; 2] = [1, 2]; _e = []; c };
+    _no_tail = { _p, _q = (1, 2); unknown_fn(1.0); };
+    _t = transpose(raw);
+    _di = inv(d);
+    _wc_t = transpose(wc);
+    _wc_s = solve(wc, [1.0, 2.0]);
+    _wc_t2 = transpose(wc);
+    _nl_t = transpose(nl);
+    _nl_mm = matmul(nl, [[1.0], [2.0]]);
+    _lam = (z: [f64; 3] = [1.0, 2.0, 3.0]) -> dot(z, z);
+    helper(z: [f64; 3]) -> f64 = norm2(z);
     @checked
-    local nested_b = dot(u3, v3);
-    local _misc = (
+    nested_b = dot(u3, v3);
+    _misc = (
         rec.x, rec?.x, rec::meta, rec is int, 0..<3, u3[0],
         { a: 1 }, {}, { 1, 2 }, { "k" -> 1 }, "v=${k_bw}",
         rec with { x = 2 }, u3 with units("m"), [1, 2]*.push(3),
         for i in 0..<2 where flag { i }, k_bw
     );
-    local _lp = loop {
+    _lp = loop {
         initial acc: [f64; 3] = [1.0, 2.0, 3.0];
         initial step = 0;
         initial p1, p2 = (1, 2);
@@ -870,8 +870,8 @@ demo(
 };
 
 rect_band(b: Banded, a: [f64; 2, 3], c: [f64; 4, 5]) -> f64 = {
-    local _1 = matmul(a, b);
-    local _2 = matmul(b, c);
+    _1 = matmul(a, b);
+    _2 = matmul(b, c);
     0.0
 };
 
@@ -901,27 +901,27 @@ bad(
     other_f: [f64; 2] with otherFacet("x"), q_sym: Orthogonal, tup_param: (int, int),
     rect_sym: [f64; n, n + 1], deg_v: [f64; 2] with units("degC")
 ) -> f64 = {
-    local c4 = cross(u4, v4);
-    local c3_on_7 = cross3(u7, v7);
-    local c7_on_3 = cross7(u3, v3);
-    local neg_arr_c4 = cross([-1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]);
-    local neg_rag = [[1.0, 2.0], [-3.0]];
-    local neg_deg = -deg_v;
-    local bad_add = [[1.0, 2.0]] + [[1.0, 2.0, 3.0]];
-    local mm_bad = matmul([[1.0, 2.0]], [[1.0, 2.0]]);
-    local _q_ok = solve(q_sym, [1.0, 2.0, 3.0]);
-    local _q_bad = solve(q_sym, u4);
-    local _unk_mm = matmul(missing_a, missing_b);
-    local _unk_tr = trace(missing_a);
-    local _unk_d = Diagonal(diag: missing_a);
-    local _unk_e1 = einsum(123, [[1.0, 2.0]]);
-    local _unk_e2 = einsum("ij->ji", missing_a);
-    local neg_bw = Banded(lower_bw: -1, upper_bw: -2, rows: [[1.0, 0.0], [0.0, 1.0]]);
-    local bad_orth = Orthogonal(rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
-    local bad_orth_sym = Orthogonal(rows: rect_sym);
-    local bad_diag_rank = Diagonal(diag: [[1.0, 0.0], [0.0, 1.0]]);
-    local bad_orth_rank = Orthogonal(rows: [1.0, 2.0]);
-    local bad_ein = einsum("ij->k", [[1.0, 2.0], [3.0, 4.0]]);
+    c4 = cross(u4, v4);
+    c3_on_7 = cross3(u7, v7);
+    c7_on_3 = cross7(u3, v3);
+    neg_arr_c4 = cross([-1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]);
+    neg_rag = [[1.0, 2.0], [-3.0]];
+    neg_deg = -deg_v;
+    bad_add = [[1.0, 2.0]] + [[1.0, 2.0, 3.0]];
+    mm_bad = matmul([[1.0, 2.0]], [[1.0, 2.0]]);
+    _q_ok = solve(q_sym, [1.0, 2.0, 3.0]);
+    _q_bad = solve(q_sym, u4);
+    _unk_mm = matmul(missing_a, missing_b);
+    _unk_tr = trace(missing_a);
+    _unk_d = Diagonal(diag: missing_a);
+    _unk_e1 = einsum(123, [[1.0, 2.0]]);
+    _unk_e2 = einsum("ij->ji", missing_a);
+    neg_bw = Banded(lower_bw: -1, upper_bw: -2, rows: [[1.0, 0.0], [0.0, 1.0]]);
+    bad_orth = Orthogonal(rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    bad_orth_sym = Orthogonal(rows: rect_sym);
+    bad_diag_rank = Diagonal(diag: [[1.0, 0.0], [0.0, 1.0]]);
+    bad_orth_rank = Orthogonal(rows: [1.0, 2.0]);
+    bad_ein = einsum("ij->k", [[1.0, 2.0], [3.0, 4.0]]);
     0.0
 };
 "#;
@@ -964,15 +964,15 @@ fn round2_p0_single_call_cross_call_and_nested_ast_regressions() -> TestRes {
         "f(a: [f64; m + 5, 2], b: [f64; 2]) -> [f64; 2] = solve(a, b);",
         "f(a: [f64; m, n], b: [f64; n + 1]) -> [f64; m] = solve(a, b);",
         "f(a: [f64; x, y], b: [f64; y, z], c: [f64; x + 1, z]) -> f64 = einsum(\"ij,jk,ki->\", a, b, c);",
-        "f(a: [f64; m, k], b: [f64; n, p], c: [f64; n + 1, p]) -> f64 = { local _1 = matmul(a, b); local _2 = matmul(a, c); 0.0 };",
+        "f(a: [f64; m, k], b: [f64; n, p], c: [f64; n + 1, p]) -> f64 = { _1 = matmul(a, b); _2 = matmul(a, c); 0.0 };",
         "f(u: [f64; 7], v: [f64; 7]) -> [f64; 7] = u.cross3(v);",
         "f(u: [f64; 3], v: [f64; 3]) -> [f64; 3] = u.cross7(v);",
         "f(sq: [f64; 3, 3], r: [f64; 3], u: [f64; 4], v: [f64; 4]) -> [f64; 3] = solve(sq, r) else #singularMatrix -> cross(u, v);",
         "f(flag: bool, u3: [f64; 3], u4: [f64; 4]) -> [f64; 3] = match flag { true where dot(u3, u4) == 0.0 -> u3, false -> u3 };",
-        "f(u: [f64; 4], v: [f64; 4]) -> f64 = { local g = () -> cross(u, v); 0.0 };",
-        "f(u: [f64; 4], v: [f64; 4]) -> f64 = { local bad_inner() -> [f64; 4] = cross(u, v); 0.0 };",
-        "f(u: [f64; 4], v: [f64; 4]) -> f64 = { local _ = (pick(cross(u, v)))(1); 0.0 };",
-        "f(_d: [f64; p, q], y: [f64; q + 1, r], bad: [f64; 3, r + 1]) -> f64 = { local o = Orthogonal(rows: y); local _c = matmul(bad, o); 0.0 };",
+        "f(u: [f64; 4], v: [f64; 4]) -> f64 = { g = () -> cross(u, v); 0.0 };",
+        "f(u: [f64; 4], v: [f64; 4]) -> f64 = { bad_inner() -> [f64; 4] = cross(u, v); 0.0 };",
+        "f(u: [f64; 4], v: [f64; 4]) -> f64 = { _ = (pick(cross(u, v)))(1); 0.0 };",
+        "f(_d: [f64; p, q], y: [f64; q + 1, r], bad: [f64; 3, r + 1]) -> f64 = { o = Orthogonal(rows: y); _c = matmul(bad, o); 0.0 };",
     ]
     .iter()
     .enumerate()
@@ -983,7 +983,8 @@ fn round2_p0_single_call_cross_call_and_nested_ast_regressions() -> TestRes {
             "case {idx} must emit diagnostic for `{src}`"
         );
     }
-    let pos_orth = "f(_d: [f64; p, q], y: [f64; q + 1, r]) -> f64 = { local o = Orthogonal(rows: y); trace(o) };";
+    let pos_orth =
+        "f(_d: [f64; p, q], y: [f64; q + 1, r]) -> f64 = { o = Orthogonal(rows: y); trace(o) };";
     let rep_pos = check_src(&mut env, &mut int, 200, pos_orth);
     assert!(
         rep_pos.diagnostics.is_empty(),

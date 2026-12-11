@@ -186,7 +186,7 @@ fn annot_leading_token_parens_and_block_items() -> TestRes {
         "h2 = @f r with { x = 1 };\n",
         "i = @f (a else #e -> b);\n",
         "j = @f(1) (-x - y);\n",
-        "k() -> int {\n  @unit_tag(1);\n  @doc(asc k)\n  local x = 1;\n  @f(asc x) x\n}\n",
+        "k() -> int {\n  @unit_tag(1);\n  @doc(asc k)\n  x = 1;\n  @f(asc x) x\n}\n",
         "m() -> int {\n  @timeout(d) -x\n}\n",
         "n() -> int {\n  @f(1) x + 1;\n  return 1, 2;\n}\n",
     ];

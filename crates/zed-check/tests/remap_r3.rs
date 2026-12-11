@@ -57,64 +57,64 @@ fn rekey_reindex_map_where_inverse_image_zir_and_kernel_parity() -> TestRes {
 encode(k: int) -> int = k * 3 + 1;
 
 test_rekey_affine() -> int = {
-    local m = Map((1, 10), (2, 20), (3, 30));
-    local r1 = m.rekey(k -> 2 * k + 1);
-    local r2 = reindex(m, k -> k + 10, (k, v) -> k + v);
-    local r3 = m.rekey(encode);
-    local r4 = m.rekey(k -> #ok(k));
-    local r5 = m.rekey(k -> (k mod 2, k));
-    local a = r1[5] else #notFound -> 0;
-    local b = r2[12] else #notFound -> 0;
-    local c = r3[7] else #notFound -> 0;
-    local d = r4[#ok(3)] else #notFound -> 0;
-    local e = r5[(1, 1)] else #notFound -> 0;
+    m = Map((1, 10), (2, 20), (3, 30));
+    r1 = m.rekey(k -> 2 * k + 1);
+    r2 = reindex(m, k -> k + 10, (k, v) -> k + v);
+    r3 = m.rekey(encode);
+    r4 = m.rekey(k -> #ok(k));
+    r5 = m.rekey(k -> (k mod 2, k));
+    a = r1[5] else #notFound -> 0;
+    b = r2[12] else #notFound -> 0;
+    c = r3[7] else #notFound -> 0;
+    d = r4[#ok(3)] else #notFound -> 0;
+    e = r5[(1, 1)] else #notFound -> 0;
     a + b + c + d + e
 };
 
 test_layout_bijection_transpose() -> int = {
-    local grid = Map(((0, 1), 42), ((1, 0), 99));
-    local transposed = grid.rekey(rc -> (rc[1], rc[0]));
-    local x = transposed[(1, 0)] else #notFound -> 0;
-    local y = transposed[(0, 1)] else #notFound -> 0;
+    grid = Map(((0, 1), 42), ((1, 0), 99));
+    transposed = grid.rekey(rc -> (rc[1], rc[0]));
+    x = transposed[(1, 0)] else #notFound -> 0;
+    y = transposed[(0, 1)] else #notFound -> 0;
     x + y
 };
 
 test_inverse_and_image() -> int = {
-    local inv_lit = Map((1, 100), (2, 200)).inverse;
-    local k1 = inv_lit[100] else #notFound -> 0;
-    local k2 = inv_lit[200] else #notFound -> 0;
+    inv_lit = Map((1, 100), (2, 200)).inverse;
+    k1 = inv_lit[100] else #notFound -> 0;
+    k2 = inv_lit[200] else #notFound -> 0;
 
-    local dup = Map((1, 10), (2, 20), (3, 10));
-    local img = dup.image;
-    local cnt = img.count;
-    local has20 = if 20 in img { 1 } else { 0 };
+    dup = Map((1, 10), (2, 20), (3, 10));
+    img = dup.image;
+    cnt = img.count;
+    has20 = if 20 in img { 1 } else { 0 };
     k1 + k2 + cnt + has20
 };
 
 test_dynamic_inverse_collision(m: Map(int, int)) -> int = {
-    local inv = m.inverse else #collision -> Map((0, 77));
+    inv = m.inverse else #collision -> Map((0, 77));
     inv[0] else #notFound -> 5
 };
 
 test_where_discard_and_map() -> int = {
-    local m = Map((1, 10), (2, 25), (3, 5));
-    local big = m.where(v -> v >= 10);
-    local big2 = discard(m, (k, v) -> k + v > 20);
-    local doubled = big.map(v -> v * 2);
-    local weighted = big.map((k, v) -> k * 100 + v);
-    local arr_filtered = [5, 15, 25].where(v -> v > 10);
-    local arr_mapped = [1, 2].map(v -> v + 10);
-    local a = doubled[2] else #notFound -> 0;
-    local b = weighted[1] else #notFound -> 0;
-    local c = big2[2] else #notFound -> 0;
-    local d = arr_filtered[1] else #notFound -> 0;
-    local e = arr_mapped[0] else #notFound -> 0;
+    m = Map((1, 10), (2, 25), (3, 5));
+    big = m.where(v -> v >= 10);
+    big2 = discard(m, (k, v) -> k + v > 20);
+    doubled = big.map(v -> v * 2);
+    weighted = big.map((k, v) -> k * 100 + v);
+    arr_filtered = [5, 15, 25].where(v -> v > 10);
+    arr_mapped = [1, 2].map(v -> v + 10);
+    a = doubled[2] else #notFound -> 0;
+    b = weighted[1] else #notFound -> 0;
+    c = big2[2] else #notFound -> 0;
+    d = arr_filtered[1] else #notFound -> 0;
+    e = arr_mapped[0] else #notFound -> 0;
     a + b + c + d + e
 };
 
 main() -> int = {
-    local c1 = test_dynamic_inverse_collision(Map((1, 9), (2, 9)));
-    local c2 = test_dynamic_inverse_collision(Map((0, 0), (1, 1)));
+    c1 = test_dynamic_inverse_collision(Map((1, 9), (2, 9)));
+    c2 = test_dynamic_inverse_collision(Map((0, 0), (1, 1)));
     test_rekey_affine()
         + test_layout_bijection_transpose()
         + test_inverse_and_image()

@@ -55,8 +55,8 @@ fn persist_store_linear_and_linear_ctrl_cover_all_control_flow_and_leak_paths() 
         // Match arms disagree on consuming linear StoreTxn
         r#"
 main(flag: bool) -> int {
-    local s = store_open("v1:items:file:transactional:id=int!pk,v=int", "a.zdb") else _ -> 0;
-    local tx = store_begin(s) else _ -> 0;
+    s = store_open("v1:items:file:transactional:id=int!pk,v=int", "a.zdb") else _ -> 0;
+    tx = store_begin(s) else _ -> 0;
     match flag {
         true -> store_commit(tx) else _ -> 0,
         false -> 0
@@ -66,8 +66,8 @@ main(flag: bool) -> int {
         // Match producing StoreTxn (and then committing)
         r#"
 main(flag: bool) -> int {
-    local s = store_open("v1:items:file:transactional:id=int!pk,v=int", "a.zdb") else _ -> 0;
-    local tx = match flag {
+    s = store_open("v1:items:file:transactional:id=int!pk,v=int", "a.zdb") else _ -> 0;
+    tx = match flag {
         true -> store_begin(s) else _ -> 0,
         false -> store_begin(s) else _ -> 0
     };
@@ -77,22 +77,22 @@ main(flag: bool) -> int {
         // Unconsumed StoreTxn inside `if` condition
         r#"
 main() -> int {
-    local s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
+    s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
     if (store_begin(s) else _ -> 0) == 0 { 1 } else { 2 }
 }
 "#,
         // Unconsumed StoreTxn in `match` scrutinee
         r#"
 main() -> int {
-    local s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
+    s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
     match (store_begin(s) else _ -> 0) { 0 -> 1, _ -> 2 }
 }
 "#,
         // StoreTxn packed into tuple / array
         r#"
 main() -> int {
-    local s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
-    local p = (store_begin(s) else _ -> 0, 1);
+    s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
+    p = (store_begin(s) else _ -> 0, 1);
     p[1]
 }
 "#,
@@ -100,18 +100,18 @@ main() -> int {
         r#"
 sink(x: int) -> int = x;
 main() -> int {
-    local s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
+    s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
     sink(store_begin(s) else _ -> 0)
 }
 "#,
         // Double-consumed StoreTxn & use-after-consume in store_delete / store_txn_get
         r#"
 main() -> int {
-    local s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
-    local tx = store_begin(s) else _ -> 0;
-    local _c1 = store_commit(tx) else _ -> 0;
-    local _d = store_delete(tx, "k") else _ -> 0;
-    local _g = store_txn_get(tx, "k") else _ -> ({ id: 0 });
+    s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
+    tx = store_begin(s) else _ -> 0;
+    _c1 = store_commit(tx) else _ -> 0;
+    _d = store_delete(tx, "k") else _ -> 0;
+    _g = store_txn_get(tx, "k") else _ -> ({ id: 0 });
     store_rollback(tx) else _ -> 0;
     0
 }
@@ -119,26 +119,26 @@ main() -> int {
         // Bare expr statement producing StoreTxn + unconsumed leaving scope
         r#"
 main() -> int {
-    local s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
+    s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
     store_begin(s) else _ -> 0;
-    local tx = store_begin(s) else _ -> 0;
+    tx = store_begin(s) else _ -> 0;
     0
 }
 "#,
         // Loop body with initial tx, local leaked tx, primed tx', wild bind, bare expr tx, method/index/match/block child walk!
         r#"
 main(xs: [int]) -> int {
-    local s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
+    s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
     loop i {
         initial acc = 0;
         initial tx_init = store_begin(s) else _ -> 0;
-        local tx_leak = store_begin(s) else _ -> 0;
-        local _ = store_begin(s) else _ -> 0;
+        tx_leak = store_begin(s) else _ -> 0;
+        _ = store_begin(s) else _ -> 0;
         store_begin(s) else _ -> 0;
-        local _idx = xs[0];
-        local _mlen = xs.len();
-        local _m = match i { 0 -> 1, _ -> 2 };
-        local _b = { local tmp = 1; tmp };
+        _idx = xs[0];
+        _mlen = xs.len();
+        _m = match i { 0 -> 1, _ -> 2 };
+        _b = { tmp = 1; tmp };
         while i < 2;
         acc' = acc + 1;
         tx_init' = tx_init;
@@ -151,7 +151,7 @@ helper(s: int) -> int {
     store_begin(s) else _ -> 0
 }
 main() -> int {
-    local s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
+    s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
     helper(s)
 }
 "#,
@@ -163,20 +163,20 @@ top_tx = store_begin(top_s) else _ -> 0;
 
 leak_misc(xs: [int], not_tx: int, flag: bool) -> int {
     nested_fn() -> int = 1;
-    local _empty_lam = (z: int) -> z + 1;
-    local s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
-    local _if = if (store_begin(s) else _ -> 0) { 1 } else { 2 };
-    local tx1 = store_begin(s) else _ -> 0;
-    local _p = store_put(tx1, "k", store_begin(s) else _ -> 0) else _ -> 0;
-    local _g = store_get(store_begin(s) else _ -> 0, "k") else _ -> 0;
-    local _c_nt = store_commit(not_tx) else _ -> 0;
-    local tx_cap = store_begin(s) else _ -> 0;
-    local _cap_lam = (x: int) -> {
-        local _n = xs.map((y: int) -> y);
-        local _m = match x { 0 -> tx_cap, _ -> tx_cap };
+    _empty_lam = (z: int) -> z + 1;
+    s = store_open("v1:items:file:transactional:id=int!pk", "a.zdb") else _ -> 0;
+    _if = if (store_begin(s) else _ -> 0) { 1 } else { 2 };
+    tx1 = store_begin(s) else _ -> 0;
+    _p = store_put(tx1, "k", store_begin(s) else _ -> 0) else _ -> 0;
+    _g = store_get(store_begin(s) else _ -> 0, "k") else _ -> 0;
+    _c_nt = store_commit(not_tx) else _ -> 0;
+    tx_cap = store_begin(s) else _ -> 0;
+    _cap_lam = (x: int) -> {
+        _n = xs.map((y: int) -> y);
+        _m = match x { 0 -> tx_cap, _ -> tx_cap };
         _m
     };
-    local _lp = loop i {
+    _lp = loop i {
         initial acc = 0;
         initial tx_t: int = store_begin(s) else _ -> 0;
         while i < 2;
@@ -196,11 +196,11 @@ main() -> int = leak_misc([1, 2], 0, false);
         r#"
 top_s = store_open("v1:items:file:transactional:id=int!pk,v=int", "top.zdb") else _ -> 0;
 main(unknown_s: int) -> int {
-    local _m1 = store_migrate(top_s, "v2:items:file:transactional:id=str!pk", "") else _ -> 0;
-    local _m2 = store_migrate(top_s, "v2:items:file:transactional:id=int!pk!null", "") else _ -> 0;
-    local _m3 = store_migrate(top_s, "v2:items:file:transactional:id=int!pk", 123) else _ -> 0;
-    local _m4 = store_migrate(1 + 2, "v2:items:file:transactional:id=int!pk", "") else _ -> 0;
-    local _m5 = store_migrate(unknown_s, "v2:items:file:transactional:id=int!pk", "") else _ -> 0;
+    _m1 = store_migrate(top_s, "v2:items:file:transactional:id=str!pk", "") else _ -> 0;
+    _m2 = store_migrate(top_s, "v2:items:file:transactional:id=int!pk!null", "") else _ -> 0;
+    _m3 = store_migrate(top_s, "v2:items:file:transactional:id=int!pk", 123) else _ -> 0;
+    _m4 = store_migrate(1 + 2, "v2:items:file:transactional:id=int!pk", "") else _ -> 0;
+    _m5 = store_migrate(unknown_s, "v2:items:file:transactional:id=int!pk", "") else _ -> 0;
     0
 }
 "#,
@@ -224,26 +224,26 @@ struct Item { id: int, code: Utf8String, raw: Bytes, ts: int, tag: Utf8String }
 struct ItemV2 { id: int, code2: Utf8String, raw: Bytes, ts: int, extra: int }
 
 main() -> int {
-    local s_kv = store_open("v1:items:kv:idempotent:id=int!pk,code=str(32)!uniq,raw=bytes(16)!null,ts=ts!default,tag=str|uniq:u_ct=code+tag;", "kv.zdb") else _ -> 0;
-    local s_pg = store_open("v1:items_pg:postgres:raw:id=i64!pk,t=timestamp,flag=bool,score=f64", "pg.zdb") else _ -> 0;
-    local tx = store_begin(s_kv) else _ -> 0;
-    local _p = store_put(tx, "k1", ({ id: 1, code: "a", raw: Bytes(1), ts: 0, tag: "t" })) else _ -> 0;
-    local _tg = store_txn_get(tx, "k1") else _ -> ({ id: 0, code: "", raw: Bytes(), ts: 0, tag: "" });
-    local _del = store_delete(tx, "k1") else _ -> 0;
-    local _cm = store_commit(tx) else _ -> 0;
+    s_kv = store_open("v1:items:kv:idempotent:id=int!pk,code=str(32)!uniq,raw=bytes(16)!null,ts=ts!default,tag=str|uniq:u_ct=code+tag;", "kv.zdb") else _ -> 0;
+    s_pg = store_open("v1:items_pg:postgres:raw:id=i64!pk,t=timestamp,flag=bool,score=f64", "pg.zdb") else _ -> 0;
+    tx = store_begin(s_kv) else _ -> 0;
+    _p = store_put(tx, "k1", ({ id: 1, code: "a", raw: Bytes(1), ts: 0, tag: "t" })) else _ -> 0;
+    _tg = store_txn_get(tx, "k1") else _ -> ({ id: 0, code: "", raw: Bytes(), ts: 0, tag: "" });
+    _del = store_delete(tx, "k1") else _ -> 0;
+    _cm = store_commit(tx) else _ -> 0;
 
-    local _m1 = store_migrate(
+    _m1 = store_migrate(
         s_kv,
         "v2:items:kv:idempotent:id=int!pk,code2=str(64)!uniq,raw=bytes(32),ts=ts!default,extra=int!default|uniq:u_c=code2",
         "rename:code->code2;convert:raw->raw:coalesce(0);backfill:extra=0;drop:tag->archived_tag;unique:u_c"
     ) else _ -> 0;
-    local _m2 = store_migrate(
+    _m2 = store_migrate(
         s_pg,
         "v2:items_pg:postgres:raw:id=i64!pk,t=timestamp,flag=bool",
         "drop:score"
     ) else _ -> 0;
-    local _cl1 = store_close(s_kv) else _ -> 0;
-    local _cl2 = store_close(s_pg) else _ -> 0;
+    _cl1 = store_close(s_kv) else _ -> 0;
+    _cl2 = store_close(s_pg) else _ -> 0;
     0
 }
 "#;
@@ -274,7 +274,7 @@ main() -> int {
     ];
     for spec in bad_specs {
         let src = format!(
-            "main() -> int {{ local s = store_open(\"{spec}\", \"x.zdb\") else _ -> 0; store_close(s) else _ -> 0 }}"
+            "main() -> int {{ s = store_open(\"{spec}\", \"x.zdb\") else _ -> 0; store_close(s) else _ -> 0 }}"
         );
         let _ = check_src(&src)?;
     }
@@ -294,7 +294,7 @@ main() -> int {
     ];
     for (v2, plan) in bad_migs {
         let src = format!(
-            "main() -> int {{ local s = store_open(\"v1:items:file:transactional:id=int!pk,v=int\", \"x.zdb\") else _ -> 0; store_migrate(s, \"{v2}\", \"{plan}\") else _ -> 0 }}"
+            "main() -> int {{ s = store_open(\"v1:items:file:transactional:id=int!pk,v=int\", \"x.zdb\") else _ -> 0; store_migrate(s, \"{v2}\", \"{plan}\") else _ -> 0 }}"
         );
         let _ = check_src(&src)?;
     }
@@ -304,21 +304,21 @@ main() -> int {
     let wire_err_src = r#"
 struct Row { id: int, name: Utf8String }
 main() -> int {
-    local _e1 = store_open("only_one_arg");
-    local _e2 = store_open(123, "bad_first");
-    local _e3 = store_begin("not_int");
-    local _e4 = store_put(1, "k");
-    local _e5 = store_put("bad", 123, 456);
-    local _e6 = store_delete("bad", 123);
-    local _e7 = store_txn_get("bad", 123);
-    local _e8 = store_commit("bad");
-    local _e9 = store_rollback("bad");
-    local _e10 = store_get("bad", 123);
-    local _e11 = store_checkpoint("bad");
-    local _e12 = store_migrate("bad", 1, 2);
-    local _e13 = store_close("bad");
-    local _e14 = store_open(spec:);
-    local _inline = store_begin(store_open("v1:items:file:transactional:id=int!pk,name=str", "i.zdb") else _ -> 0);
+    _e1 = store_open("only_one_arg");
+    _e2 = store_open(123, "bad_first");
+    _e3 = store_begin("not_int");
+    _e4 = store_put(1, "k");
+    _e5 = store_put("bad", 123, 456);
+    _e6 = store_delete("bad", 123);
+    _e7 = store_txn_get("bad", 123);
+    _e8 = store_commit("bad");
+    _e9 = store_rollback("bad");
+    _e10 = store_get("bad", 123);
+    _e11 = store_checkpoint("bad");
+    _e12 = store_migrate("bad", 1, 2);
+    _e13 = store_close("bad");
+    _e14 = store_open(spec:);
+    _inline = store_begin(store_open("v1:items:file:transactional:id=int!pk,name=str", "i.zdb") else _ -> 0);
     0
 }
 "#;
@@ -331,41 +331,41 @@ main() -> int {
 fn rt_compile_wire_covers_all_refusal_and_diagnostic_paths() -> TestRes {
     let cases = [
         // 0 args
-        "main() -> int { local _g = compile(); 0 }",
+        "main() -> int { _g = compile(); 0 }",
         // Named first arg
-        "f(x: int) -> int = x; main() -> int { local _g = compile(target: f); 0 }",
+        "f(x: int) -> int = x; main() -> int { _g = compile(target: f); 0 }",
         // Non-callable first arg
-        "main() -> int { local _g = compile(42, 1); 0 }",
+        "main() -> int { _g = compile(42, 1); 0 }",
         // Static arg type mismatch
-        "f(x: int, y: int) -> int = x + y; main() -> int { local _g = compile(f, \"bad\"); 0 }",
+        "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, \"bad\"); 0 }",
         // Unknown named option & duplicate named option
-        "f(x: int, y: int) -> int = x + y; main() -> int { local _g = compile(f, 1, badOpt: 2); 0 }",
-        "f(x: int, y: int) -> int = x + y; main() -> int { local _g = compile(f, 1, workLimit: 10, workLimit: 20); 0 }",
+        "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, 1, badOpt: 2); 0 }",
+        "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, 1, workLimit: 10, workLimit: 20); 0 }",
         // Positional arg after named option
-        "f(x: int, y: int) -> int = x + y; main() -> int { local _g = compile(f, workLimit: 10, 1); 0 }",
+        "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, workLimit: 10, 1); 0 }",
         // Non-int workLimit / memLimit
-        "f(x: int, y: int) -> int = x + y; main() -> int { local _g = compile(f, 1, workLimit: \"no\"); 0 }",
-        "f(x: int, y: int) -> int = x + y; main() -> int { local _g = compile(f, 1, memLimit: \"no\"); 0 }",
+        "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, 1, workLimit: \"no\"); 0 }",
+        "f(x: int, y: int) -> int = x + y; main() -> int { _g = compile(f, 1, memLimit: \"no\"); 0 }",
         // `@cryptosafe` target forbidden
-        "@cryptosafe\ncf(x: int, y: int) -> int = x + y;\nmain() -> int { local g = compile(cf, 1); g(2) }",
+        "@cryptosafe\ncf(x: int, y: int) -> int = x + y;\nmain() -> int { g = compile(cf, 1); g(2) }",
         // Impure closure (`logWrite`), `#secret`-tainted target fn, and closures capturing `#secret`/`#untrusted` (`rt_compile_wire.rs:352,361,371,377`)!
         r#"
 sec_f(x: int) -> int = x + (1 with taint(#secret));
 main() -> int {
-    local sec = 3 with taint(#secret);
-    local unt = 4 with taint(#untrusted);
-    local _gs = compile((x: int) -> x + sec);
-    local _gu = compile((x: int) -> x + unt);
-    local _gs_dir = compile(((x: int) -> x + 1) with taint(#secret));
-    local _gu_dir = compile(((x: int) -> x + 1) with taint(#untrusted));
-    local _gio = compile((x: int) -> { local _w = logWrite("hi"); x });
-    local _gsec = compile((x: int) -> x + 1, sec);
-    local _gt = compile(sec_f, 1);
+    sec = 3 with taint(#secret);
+    unt = 4 with taint(#untrusted);
+    _gs = compile((x: int) -> x + sec);
+    _gu = compile((x: int) -> x + unt);
+    _gs_dir = compile(((x: int) -> x + 1) with taint(#secret));
+    _gu_dir = compile(((x: int) -> x + 1) with taint(#untrusted));
+    _gio = compile((x: int) -> { _w = logWrite("hi"); x });
+    _gsec = compile((x: int) -> x + 1, sec);
+    _gt = compile(sec_f, 1);
     0
 }
 "#,
         // Punned/missing value arguments (`rt_compile_wire.rs:83,187`)!
-        "f(x: int) -> int = x; main() -> int { local _a = compile(target:); local _b = compile(f, x:); 0 }",
+        "f(x: int) -> int = x; main() -> int { _a = compile(target:); _b = compile(f, x:); 0 }",
     ];
     for src in cases {
         let (_, errs) = check_src(src)?;
@@ -423,10 +423,10 @@ struct Tok grammar {
 }
 
 main() -> int {
-    local p1 = Tok.parseText("a: ;x");
-    local pr1 = Tok.parseTextRecovering("a: ;x", "\n");
-    local pr2 = Tok.parseTextRecovering("a: ;x");
-    local s1 = match p1 {
+    p1 = Tok.parseText("a: ;x");
+    pr1 = Tok.parseTextRecovering("a: ;x", "\n");
+    pr2 = Tok.parseTextRecovering("a: ;x");
+    s1 = match p1 {
         #syntaxError(_) -> "",
         t -> Tok.serializeText(t)
     };
@@ -488,8 +488,8 @@ struct Pkt grammar {
 }
 
 main() -> int {
-    local parsed = Pkt.parseBytes(Bytes(0));
-    local ser = match parsed {
+    parsed = Pkt.parseBytes(Bytes(0));
+    ser = match parsed {
         #syntaxError(_) -> Bytes(),
         pkt -> Pkt.serializeBytes(pkt)
     };
@@ -506,10 +506,10 @@ main() -> int {
         r#"
 struct T grammar { x: int }
 main() -> int {
-    local _a = T.parseTextRecovering(123);
-    local _b = T.parseTextRecovering("a", "b", "c");
-    local _c = T.serializeText(1, 2);
-    local _d = T.serializeBytes(1);
+    _a = T.parseTextRecovering(123);
+    _b = T.parseTextRecovering("a", "b", "c");
+    _c = T.serializeText(1, 2);
+    _d = T.serializeBytes(1);
     0
 }
 "#,
@@ -519,9 +519,9 @@ struct B grammar {
     x: u32 with endian(#big)
 }
 main() -> int {
-    local _a = B.parseTextRecovering("abc");
-    local _b = B.serializeText(1);
-    local _c = B.serializeBytes(1, 2);
+    _a = B.parseTextRecovering("abc");
+    _b = B.serializeText(1);
+    _c = B.serializeBytes(1, 2);
     0
 }
 "#,

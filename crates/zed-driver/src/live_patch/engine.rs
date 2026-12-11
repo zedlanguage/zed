@@ -86,7 +86,7 @@ impl LivePatchEngine {
             .collect()
     }
 
-    /// Registers all functions compiled from real Zed `source` (`SyntaxMode::Legacy`) into
+    /// Registers all functions compiled from real Zed `source` (`SyntaxMode::DotAssign`) into
     /// real sealed W^X pages inside `self.code`, wiring direct call-graph `callees`/`callers`.
     pub fn register_zed_source(
         &mut self,
@@ -94,10 +94,10 @@ impl LivePatchEngine {
         unit_name: &str,
         source: &str,
     ) -> Result<Vec<FnSlotId>, LivePatchError> {
-        self.register_zed_source_with_mode(cap, unit_name, source, SyntaxMode::Legacy)
+        self.register_zed_source_with_mode(cap, unit_name, source, SyntaxMode::DotAssign)
     }
 
-    /// Compiles real Zed `new_source` (`SyntaxMode::Legacy`) and applies reactive 3-checkpoint
+    /// Compiles real Zed `new_source` (`SyntaxMode::DotAssign`) and applies reactive 3-checkpoint
     /// diffing onto real `live_eval::LiveCodeTable` W^X pages atomically.
     pub fn apply_zed_source_edit(
         &mut self,
@@ -105,7 +105,7 @@ impl LivePatchEngine {
         unit_name: &str,
         new_source: &str,
     ) -> Result<ReactiveDiffPlan, LivePatchError> {
-        self.apply_zed_source_edit_with_mode(cap, unit_name, new_source, SyntaxMode::Legacy)
+        self.apply_zed_source_edit_with_mode(cap, unit_name, new_source, SyntaxMode::DotAssign)
     }
 
     /// Executes a complete, atomic cooperative live patch transaction (`design/05-08 §4`).

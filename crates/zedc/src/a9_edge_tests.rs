@@ -205,7 +205,7 @@ main() -> int = if par_check(true, true) { handle_all(1) + apply_lam(2) + __hidd
 branch_a(x: int) -> int = leaf(x);\n\
 branch_b(x: int) -> int = leaf(x);\n\
 fail_p(k: int) -> int | #oops = if k == 0 { #oops } else { k };\n\
-exported_fn(x: int) -> int = { local f = (y: int) -> y + 1; f(fail_p(branch_a(x) + branch_b(x)) else _ -> 0) };\n",
+exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + branch_b(x)) else _ -> 0) };\n",
     )
     .unwrap();
     let ports_lib = exec_tool(ToolingCommand::Ports(PortsArgs {
@@ -905,7 +905,7 @@ fn round2_regressions_interp_diags_dot_assign_proof_merge_json_id_and_bench_hook
     }))
     .unwrap();
     assert!(rep.contains("proof check OK"));
-    // Without `--dot-assign`, checking the DotAssign-only file fails cleanly.
+    // With `DotAssign` as the default mode, `--dot-assign` is a no-op so `dot_assign: false` also succeeds.
     assert!(
         exec_tool(ToolingCommand::Proof(ProofArgs {
             action: ProofAction::Check {
@@ -916,7 +916,7 @@ fn round2_regressions_interp_diags_dot_assign_proof_merge_json_id_and_bench_hook
                 replay_only: false,
             },
         }))
-        .is_err()
+        .is_ok()
     );
 
     // P0-3c: DotAssign-only 3-way merge formats canonically under `SyntaxMode::DotAssign`.

@@ -588,14 +588,14 @@ noisy_write(x: f64) -> f64 = {
 };
 
 demo() -> () = {
-    local a = jvp(pure_sq);
-    local b = jvp(pure_sq, 3.0, 1.0);
-    local c = jvp(pure_add, 2.0, 4.0, 1.0, 0.0);
-    local d = jvp((t: f64) -> t * t, 5.0, 1.0);
-    local bad_impure = jvp(noisy_write, 3.0, 1.0);
-    local bad_lam = jvp((t: f64) -> noisy_write(t), 3.0, 1.0);
-    local bad_zero = jvp();
-    local bad_odd = jvp(pure_sq, 3.0);
+    a = jvp(pure_sq);
+    b = jvp(pure_sq, 3.0, 1.0);
+    c = jvp(pure_add, 2.0, 4.0, 1.0, 0.0);
+    d = jvp((t: f64) -> t * t, 5.0, 1.0);
+    bad_impure = jvp(noisy_write, 3.0, 1.0);
+    bad_lam = jvp((t: f64) -> noisy_write(t), 3.0, 1.0);
+    bad_zero = jvp();
+    bad_odd = jvp(pure_sq, 3.0);
     ()
 };
 "#;
@@ -801,12 +801,12 @@ sq(x: f64 = 1.0) -> f64 = x * x;
 top_j = jvp(sq);
 driver(x: f64) -> () = {
     local_sq(v: f64) -> f64 = v * v;
-    local _no_tail = { _tmp = 1.0; };
-    local a = jvp(local_sq, x, 1.0);
-    local b = jvp((t: f64 = 2.0) -> t + 1.0, x, 1.0);
-    local _u1 = jvp(missing_fn, 1.0, 1.0);
-    local _u2 = jvp(sq, missing_arg, 1.0);
-    local _u3 = jvp(sq, 1.0, missing_tan);
+    _no_tail = { _tmp = 1.0; };
+    a = jvp(local_sq, x, 1.0);
+    b = jvp((t: f64 = 2.0) -> t + 1.0, x, 1.0);
+    _u1 = jvp(missing_fn, 1.0, 1.0);
+    _u2 = jvp(sq, missing_arg, 1.0);
+    _u3 = jvp(sq, 1.0, missing_tan);
     ()
 };
 "#;
@@ -908,13 +908,13 @@ kinky_abs(x: f64) -> f64 = abs(x);
 call_kinky(x: f64) -> f64 = kinky_abs(x);
 method_kinky(x: f64) -> f64 = x.abs();
 driver(x: f64) -> () = {
-    local a = jvp(pure_sq, x, 1.0);
-    local b = jvp(call_kinky, x, 1.0);
-    local c = jvp(method_kinky, x, 1.0);
-    local d = jvp((u: f64) -> min(u, 1.0), x, 1.0);
-    local e = jvp(jvp(pure_sq));
-    local f = jvp(jvp(pure_sq), 2.0, 1.0, 1.0, 0.0);
-    local g = jvp(jvp(kinky_abs));
+    a = jvp(pure_sq, x, 1.0);
+    b = jvp(call_kinky, x, 1.0);
+    c = jvp(method_kinky, x, 1.0);
+    d = jvp((u: f64) -> min(u, 1.0), x, 1.0);
+    e = jvp(jvp(pure_sq));
+    f = jvp(jvp(pure_sq), 2.0, 1.0, 1.0, 0.0);
+    g = jvp(jvp(kinky_abs));
     ()
 };
 "#;

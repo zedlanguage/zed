@@ -17,7 +17,7 @@ use zed_intern::Interner;
 use zed_resolve::{DefId, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::ast::{BindTarget, Decl};
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -30,7 +30,7 @@ struct Bundle {
 
 fn check_src(src: &str) -> Bundle {
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
     assert!(
         parsed.errors.is_empty(),
         "parse errors: {:?}",

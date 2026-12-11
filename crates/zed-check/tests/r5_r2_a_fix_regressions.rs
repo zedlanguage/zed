@@ -55,8 +55,8 @@ fn r5_r2_u1_user_shadowed_builtins_and_methods_never_certify_fix() -> TestRes {
         r#"
 max(a: int[0..=10], b: int[0..=10]) -> int[0..=10] = b;
 f() -> int[0..=10] = (loop {
-    initial x: int[0..=10] = 0;
-    initial y: int[0..=10] = 10;
+    initial .x: int[0..=10] = 0;
+    initial .y: int[0..=10] = 10;
     x' = max(x, y);
     y' = max(y, x);
     until x' == x && y' == y;
@@ -66,8 +66,8 @@ f() -> int[0..=10] = (loop {
         r#"
 bitOr(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a;
 f() -> int[0..=15] = (loop {
-    initial x: int[0..=15] = 0;
-    initial y: int[0..=15] = 1;
+    initial .x: int[0..=15] = 0;
+    initial .y: int[0..=15] = 1;
     x' = bitOr(y, x);
     y' = bitOr(x, y);
     until x' == x && y' == y;
@@ -77,8 +77,8 @@ f() -> int[0..=15] = (loop {
         r#"
 min(a: int[0..=10], b: int[0..=10]) -> int[0..=10] = b;
 f() -> int[0..=10] = (loop {
-    initial x: int[0..=10] = 0;
-    initial y: int[0..=10] = 10;
+    initial .x: int[0..=10] = 0;
+    initial .y: int[0..=10] = 10;
     x' = min(x, y);
     y' = min(y, x);
     until x' == x && y' == y;
@@ -88,8 +88,8 @@ f() -> int[0..=10] = (loop {
         r#"
 bitAnd(a: int[0..=15], b: int[0..=15]) -> int[0..=15] = a;
 f() -> int[0..=15] = (loop {
-    initial x: int[0..=15] = 7;
-    initial y: int[0..=15] = 3;
+    initial .x: int[0..=15] = 7;
+    initial .y: int[0..=15] = 3;
     x' = bitAnd(y, x);
     y' = bitAnd(x, y);
     until x' == x && y' == y;
@@ -99,8 +99,8 @@ f() -> int[0..=15] = (loop {
         r#"
 int.max(other: int[0..=10]) -> int[0..=10] = other;
 f() -> int[0..=10] = (loop {
-    initial x: int[0..=10] = 0;
-    initial y: int[0..=10] = 10;
+    initial .x: int[0..=10] = 0;
+    initial .y: int[0..=10] = 10;
     x' = x.max(y);
     y' = y.max(x);
     until x' == x && y' == y;
@@ -110,8 +110,8 @@ f() -> int[0..=10] = (loop {
         r#"
 @monotone int.max(other: int[0..=10]) -> int[0..=10] = other;
 f() -> int[0..=10] = (loop {
-    initial x: int[0..=10] = 0;
-    initial y: int[0..=10] = 10;
+    initial .x: int[0..=10] = 0;
+    initial .y: int[0..=10] = 10;
     x' = x.max(y);
     y' = y.max(x);
     until x' == x && y' == y;
@@ -122,7 +122,7 @@ f() -> int[0..=10] = (loop {
 struct SBox { v: int }
 SBox.union(other: SBox) -> SBox = other;
 f(a: SBox, b: SBox) = loop {
-    initial x = a;
+    initial .x = a;
     x*.union(b);
 };
 "#,
@@ -130,8 +130,8 @@ f(a: SBox, b: SBox) = loop {
         // (resolved via `Resolution::Ufcs` with empty `selected_calls`) MUST fail closed!
         r#"
 f() = loop {
-    initial s: Set(bool) = Set();
-    local union(a: Set(bool), b: Set(bool)) -> Set(bool) = Set();
+    initial .s: Set(bool) = Set();
+    union(a: Set(bool), b: Set(bool)) -> Set(bool) = Set();
     s*.union({ true });
 };
 "#,
@@ -141,15 +141,15 @@ struct MBox { v: int[0..=5] }
 MBox.contains(k: int[0..=5]) -> bool = false;
 MBox.set(k: int[0..=5], val: int[0..=5]) -> MBox = MBox(v: val);
 f(init: MBox) = loop {
-    initial m = init;
+    initial .m = init;
     m' = if !m.contains(0) { m.set(0, 1) } else { m };
 };
 "#,
         // B6b: user-selected `set` with built-in `not in` guard must not certify Definedness.
         r#"
 f() = loop {
-    initial m: Map(int[0..=1], int[0..=5]) = Map();
-    local set(cur: Map(int[0..=1], int[0..=5]), k: int[0..=1], val: int[0..=5]) -> Map(int[0..=1], int[0..=5]) = cur;
+    initial .m: Map(int[0..=1], int[0..=5]) = Map();
+    set(cur: Map(int[0..=1], int[0..=5]), k: int[0..=1], val: int[0..=5]) -> Map(int[0..=1], int[0..=5]) = cur;
     m' = if 0 not in m { m.set(0, 1) } else { m };
     until m' == m;
 };
@@ -172,23 +172,23 @@ f() = loop {
     // Positive controls: genuine prelude builtins certify Fix cleanly with 0 errors.
     for (src, want) in [
         (
-            "f() -> int[0..=10] = (loop { initial x: int[0..=10] = 0; initial y: int[0..=10] = 10; x' = max(x, y); y' = max(y, x); until x' == x && y' == y; }).x;",
+            "f() -> int[0..=10] = (loop { initial .x: int[0..=10] = 0; initial .y: int[0..=10] = 10; x' = max(x, y); y' = max(y, x); until x' == x && y' == y; }).x;",
             IterationOrder::Fix(FixDomainKind::Lattice),
         ),
         (
-            "f() -> int[0..=15] = (loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 1; x' = bitOr(y, x); y' = bitOr(x, y); until x' == x && y' == y; }).x;",
+            "f() -> int[0..=15] = (loop { initial .x: int[0..=15] = 0; initial .y: int[0..=15] = 1; x' = bitOr(y, x); y' = bitOr(x, y); until x' == x && y' == y; }).x;",
             IterationOrder::Fix(FixDomainKind::Lattice),
         ),
         (
-            "f() -> int[0..=15] = (loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 3; x' = bitAnd(y, x); y' = bitAnd(x, y); until x' == x && y' == y; }).x;",
+            "f() -> int[0..=15] = (loop { initial .x: int[0..=15] = 7; initial .y: int[0..=15] = 3; x' = bitAnd(y, x); y' = bitAnd(x, y); until x' == x && y' == y; }).x;",
             IterationOrder::Fix(FixDomainKind::Lattice),
         ),
         (
-            "f() -> int[0..=10] = (loop { initial x: int[0..=10] = 0; initial y: int[0..=10] = 10; x' = x.max(y); y' = y.max(x); until x' == x && y' == y; }).x;",
+            "f() -> int[0..=10] = (loop { initial .x: int[0..=10] = 0; initial .y: int[0..=10] = 10; x' = x.max(y); y' = y.max(x); until x' == x && y' == y; }).x;",
             IterationOrder::Fix(FixDomainKind::Lattice),
         ),
         (
-            "f() = loop { initial m: Map(int[0..=1], int[0..=5]) = Map(); m' = if !m.contains(0) { m.set(0, 1) } else { m }; until m' == m; };",
+            "f() = loop { initial .m: Map(int[0..=1], int[0..=5]) = Map(); m' = if !m.contains(0) { m.set(0, 1) } else { m }; until m' == m; };",
             IterationOrder::Fix(FixDomainKind::Definedness),
         ),
     ] {
@@ -214,8 +214,8 @@ fn r5_r2_u1_each_check_site_alone_fails_closed() -> TestRes {
         // `fix_check/guards.rs`: loop-local `contains` guarding a built-in `set`.
         r#"
 f() = loop {
-    initial m: Map(int[0..=1], int[0..=5]) = Map();
-    local contains(cur: Map(int[0..=1], int[0..=5]), k: int[0..=1]) -> bool = false;
+    initial .m: Map(int[0..=1], int[0..=5]) = Map();
+    contains(cur: Map(int[0..=1], int[0..=5]), k: int[0..=1]) -> bool = false;
     m' = if !m.contains(0) { m.set(0, 1) } else { m };
     until m' == m;
 };
@@ -225,8 +225,8 @@ f() = loop {
         r#"
 bitOr(p: int[0..=15], q: bool) -> int[0..=15] = 15 - p;
 f() -> int[0..=15] = (loop {
-    initial x: int[0..=15] = 0;
-    initial y: int[0..=15] = 0;
+    initial .x: int[0..=15] = 0;
+    initial .y: int[0..=15] = 0;
     x' = bitOr(x, 15);
     y' = bitOr(y, bitOr(x, true));
     until x' == x && y' == y;
@@ -235,8 +235,8 @@ f() -> int[0..=15] = (loop {
         // `fix_check/updates.rs`: loop-local `insert` selected for `s' = s.insert(1)`.
         r#"
 f() = loop {
-    initial s: Set(int[0..=3]) = Set();
-    local insert(cur: Set(int[0..=3]), k: int[0..=3]) -> Set(int[0..=3]) = Set();
+    initial .s: Set(int[0..=3]) = Set();
+    insert(cur: Set(int[0..=3]), k: int[0..=3]) -> Set(int[0..=3]) = Set();
     s' = s.insert(1);
     until s' == s;
 };
@@ -289,9 +289,9 @@ fn r5_r2_u2_loop_local_captures_and_local_monotone_fns_fail_closed() -> TestRes 
     // C1: loop-local zero-arg closure capturing generation variable `a` antitonely.
     let c1 = r#"
 f() -> bool = (loop {
-    initial a = false;
-    initial b = false;
-    local g = () -> !a;
+    initial .a = false;
+    initial .b = false;
+    g = () -> !a;
     a' = a || true;
     b' = b || g();
     until a' == a && b' == b;
@@ -300,9 +300,9 @@ f() -> bool = (loop {
     // C3: loop-local zero-arg function capturing generation variable `a` antitonely.
     let c3 = r#"
 f() -> bool = (loop {
-    initial a = false;
-    initial b = false;
-    local sneak() -> bool = !a;
+    initial .a = false;
+    initial .b = false;
+    sneak() -> bool = !a;
     a' = a || true;
     b' = b || sneak();
     until a' == a && b' == b;
@@ -311,9 +311,9 @@ f() -> bool = (loop {
     // C4: loop-local capturing function invoked via UFCS method call on invariant receiver.
     let c4 = r#"
 f() -> bool = (loop {
-    initial a = false;
-    initial b = false;
-    local sneak(x: int) -> bool = !a;
+    initial .a = false;
+    initial .b = false;
+    sneak(x: int) -> bool = !a;
     a' = a || true;
     b' = b || 0.sneak();
     until a' == a && b' == b;
@@ -324,9 +324,9 @@ f() -> bool = (loop {
     let q1 = r#"
 apply(cb: () -> bool) -> bool = cb();
 f() -> bool = (loop {
-    initial a = false;
-    initial b = false;
-    local sneak() -> bool = !a;
+    initial .a = false;
+    initial .b = false;
+    sneak() -> bool = !a;
     a' = a || true;
     b' = b || apply(sneak);
     until a' == a && b' == b;
@@ -336,9 +336,9 @@ f() -> bool = (loop {
     let q2 = r#"
 int.apply(cb: () -> bool) -> bool = cb();
 f() -> bool = (loop {
-    initial a = false;
-    initial b = false;
-    local sneak() -> bool = !a;
+    initial .a = false;
+    initial .b = false;
+    sneak() -> bool = !a;
     a' = a || true;
     b' = b || 0.apply(sneak);
     until a' == a && b' == b;
@@ -346,11 +346,11 @@ f() -> bool = (loop {
 "#;
     // Q3: wrapped in record literal `{ cb: sneak }` passed to top-level helper.
     let q3 = r#"
-apply_rec(r: { cb: () -> bool }) -> bool = { local f = r.cb; f() };
+apply_rec(r: { cb: () -> bool }) -> bool = { f = r.cb; f() };
 f() -> bool = (loop {
-    initial a = false;
-    initial b = false;
-    local sneak() -> bool = !a;
+    initial .a = false;
+    initial .b = false;
+    sneak() -> bool = !a;
     a' = a || true;
     b' = b || apply_rec({ cb: sneak });
     until a' == a && b' == b;
@@ -360,9 +360,9 @@ f() -> bool = (loop {
     let q8 = r#"
 apply(cb: () -> bool) -> bool = cb();
 f() -> bool = (loop {
-    initial a = false;
-    initial b = false;
-    local sneak() -> bool = !a;
+    initial .a = false;
+    initial .b = false;
+    sneak() -> bool = !a;
     a' = a || true;
     b' = match sneak { h -> b || apply(h) };
     until a' == a && b' == b;
@@ -372,10 +372,10 @@ f() -> bool = (loop {
     let q9 = r#"
 apply(cb: () -> bool) -> bool = cb();
 f() -> bool = (loop {
-    initial a = false;
-    initial b = false;
-    local sneak() -> bool = !a;
-    local sneak(k: int) -> bool = k > 0 && !a;
+    initial .a = false;
+    initial .b = false;
+    sneak() -> bool = !a;
+    sneak(k: int) -> bool = k > 0 && !a;
     a' = a || true;
     b' = b || apply(sneak);
     until a' == a && b' == b;
@@ -399,9 +399,9 @@ f() -> bool = (loop {
     let q10 = r#"
 @monotone call_with(cb: () -> bool, x: bool) -> bool = x || cb();
 f() -> bool = (loop {
-    initial a = false;
-    initial b = false;
-    local sneak() -> bool = !a;
+    initial .a = false;
+    initial .b = false;
+    sneak() -> bool = !a;
     a' = a || true;
     b' = b || call_with(sneak, b);
     until a' == a && b' == b;
@@ -413,8 +413,8 @@ f() -> bool = (loop {
     // C2 & C5: loop-local / function-local `@monotone` MUST emit E_FIX_NON_MONOTONE and downgrade.
     let c2 = r#"
 f() = loop {
-    initial a: Set(bool) = Set();
-    initial b: Set(bool) = Set();
+    initial .a: Set(bool) = Set();
+    initial .b: Set(bool) = Set();
     @monotone sneak(x: Set(bool)) -> Set(bool) = if a.contains(true) { Set() } else { { false } };
     a' = a.union({ true });
     b' = b.union(sneak(b));
@@ -425,7 +425,7 @@ f() = loop {
 f() = {
     @monotone local_id(x: Set(bool)) -> Set(bool) = x;
     loop {
-        initial s: Set(bool) = Set();
+        initial .s: Set(bool) = Set();
         s' = s.union(local_id(s));
         until s' == s;
     }
@@ -448,9 +448,9 @@ f() = {
     // Positive controls: top-level non-capturing helpers, first-class top-level fn ref,
     // and UFCS methods with invariant args certify Fix cleanly.
     for ok_src in [
-        "const_true() -> bool = true;\nf() -> bool = (loop { initial b = false; b' = b || const_true(); until b' == b; }).b;",
-        "int.always_true() -> bool = true;\nf() -> bool = (loop { initial b = false; b' = b || 0.always_true(); until b' == b; }).b;",
-        "const_true() -> bool = true;\napply(cb: () -> bool) -> bool = cb();\nf() -> bool = (loop { initial b = false; b' = b || apply(const_true); until b' == b; }).b;",
+        "const_true() -> bool = true;\nf() -> bool = (loop { initial .b = false; b' = b || const_true(); until b' == b; }).b;",
+        "int.always_true() -> bool = true;\nf() -> bool = (loop { initial .b = false; b' = b || 0.always_true(); until b' == b; }).b;",
+        "const_true() -> bool = true;\napply(cb: () -> bool) -> bool = cb();\nf() -> bool = (loop { initial .b = false; b' = b || apply(const_true); until b' == b; }).b;",
     ] {
         let (typed, ord) = loop_order_of(ok_src)?;
         assert!(
@@ -470,7 +470,7 @@ fn r5_r2_n4_monotone_arith_shift_acc_boundary_and_prelude_bitwise_refinement() -
     let unbounded_src = r#"
 @monotone bump(n: int) -> int = n + 1;
 f() = loop {
-    initial n: int = 0;
+    initial .n: int = 0;
     n' = max(n, bump(n));
     until n' == n;
 };
@@ -489,7 +489,7 @@ f() = loop {
     let bounded_src = r#"
 @monotone clamp_inc(n: int[0..=100]) -> int[0..=100] = if n < 100 { n + 1 } else { 100 };
 f() = loop {
-    initial n: int[0..=100] = 0;
+    initial .n: int[0..=100] = 0;
     n' = max(n, clamp_inc(n));
     until n' == n;
 };

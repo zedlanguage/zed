@@ -134,7 +134,7 @@ impl Default for LlvmOracleConfig {
     fn default() -> Self {
         Self {
             oracle: OracleConfig::default(),
-            syntax_mode: SyntaxMode::Legacy,
+            syntax_mode: SyntaxMode::DotAssign,
             debug_nan_origin: false,
             require_proof_grade: true,
             verify_elf_hygiene: true,

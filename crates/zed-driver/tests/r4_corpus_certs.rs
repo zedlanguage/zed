@@ -312,16 +312,16 @@ fn canary_100k_constant_stack_recursive_fold_and_zero_alloc_intrusive_drop_queue
 type Chain(A) = #nil | #cons(A, Chain(A));
 
 mk_chain(n: int) -> Chain(int) = {
-    local sim = loop t {
+    sim = loop t {
         while t < n;
-        initial acc: Chain(int) = #nil;
+        initial .acc: Chain(int) = #nil;
         acc' = #cons(t + 1, acc);
     };
     sim.acc
 };
 
 @total map_and_fold_chain(xs: Chain(int)) -> int {
-    local ys = xs.map(A: (v: int) -> v * 3 + 2);
+    ys = xs.map(A: (v: int) -> v * 3 + 2);
     ys.fold((n: #nil | #cons(int, int)) -> match n {
         #nil -> 10,
         #cons(v, acc) -> v + acc,
@@ -368,9 +368,9 @@ main() -> int = map_and_fold_chain(mk_chain(10));
 type Chain(A) = #nil | #cons(A, Chain(A));
 
 mk_chain(n: int) -> Chain(int) = {
-    local sim = loop t {
+    sim = loop t {
         while t < n;
-        initial acc: Chain(int) = #nil;
+        initial .acc: Chain(int) = #nil;
         acc' = #cons(t + 1, acc);
     };
     sim.acc
@@ -636,8 +636,8 @@ fn r4_rec_fuse_reuse_termination_combined_certs_and_adversarial_negatives() -> T
     // 3. `CombinedCert` via `run_r3_opt_differential_oracle` (`Grade::Proved`).
     let comb_src = r#"
 comb_opt(x: int) -> int = {
-    local a = (x + 0) * 1;
-    local b = (a - 0) + (x - x);
+    a = (x + 0) * 1;
+    b = (a - 0) + (x - x);
     if true { b + 10 } else { 999 }
 };
 

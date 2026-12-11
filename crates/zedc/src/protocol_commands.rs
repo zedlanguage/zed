@@ -60,11 +60,7 @@ pub(crate) fn cmd_kernel(args: KernelArgs) -> Result<String> {
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    let mode = if args.dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
+    let mode = crate::syntax_mode_flag(args.dot_assign);
     let _ = args.connection_file;
     let _ = serve_kernel_io(&mut reader, &mut writer, mode, args.once)?;
     Ok(String::new())

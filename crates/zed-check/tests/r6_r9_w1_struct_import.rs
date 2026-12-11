@@ -23,7 +23,7 @@ use zed_intern::Interner;
 use zed_resolve::{DefId, ResolvedUnit, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, Stmt};
-use zed_syntax::{ParseOutput, parse_module};
+use zed_syntax::{ParseOutput, SyntaxMode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -429,7 +429,7 @@ main() -> int = { a: 5 }.get_a() + fn_a();
     );
 
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
     let prelude = standard_prelude_with_collections(&mut interner);
     let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);

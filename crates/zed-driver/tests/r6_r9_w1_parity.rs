@@ -52,6 +52,8 @@ read_a(r: { a: int }) -> int = r.a;
 
 other_scope() -> int = {
     type T = () -> int;
+    _f: T = () -> 0;
+    _ = _f;
     0
 };
 
@@ -63,13 +65,13 @@ clean_scope() -> int = {
 
 sibling_shadow(x: () -> int) -> int = {
     struct S { x: int = 1, y: int = x + 41 }
-    local _unused = x;
+    _unused = x;
     S().y
 };
 
 main() -> (int, int, int, int) = {
-    local p = PubRec(a: 10, b: 20);
-    local r: { a: int } = p;
+    p = PubRec(a: 10, b: 20);
+    r: { a: int } = p;
     (
         read_a(p) + r.a,
         clean_scope(),
@@ -125,15 +127,15 @@ inc(x: int) -> int = x + 1;
 wrap(g: (int) -> int) -> ((int) -> int) = (x: int) -> g(x);
 apply(f: (int) -> int, x: int) -> int = f(x);
 apply2(g: ((int) -> int, int) -> int, h: (int) -> int, x: int) -> int = g(h, x);
-force(t: () -> ((int) -> int), x: int) -> int = {{ local d = t(); d(x) }};
+force(t: () -> ((int) -> int), x: int) -> int = {{ d = t(); d(x) }};
 curry(g: (int) -> int) -> ((int) -> ((int) -> int)) = (a: int) -> (b: int) -> g(a + b);
 big65({big65_params}) -> int = cb(a0);
 
 main() -> (int, int, int, int, int) = {{
-    local w6 = wrap(wrap(wrap(wrap(wrap(wrap(inc))))));
-    local h = wrap(inc);
-    local c = curry(inc);
-    local d = c(10);
+    w6 = wrap(wrap(wrap(wrap(wrap(wrap(inc))))));
+    h = wrap(inc);
+    c = curry(inc);
+    d = c(10);
     (
         w6(41),
         apply2(g: apply, h:, x: 5),

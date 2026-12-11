@@ -407,7 +407,7 @@ type Expr = #num(int) | #bool(bool) | #add(Expr, Expr) | #eq(Expr, Expr) | #bad;
 struct Decl { line: int, key: int, expr: Expr }
 
 make_decl(i: int) -> Decl = {
-    local e = if (i mod 3) == 0 { #add(#num(i), #num(1)) }
+    e = if (i mod 3) == 0 { #add(#num(i), #num(1)) }
         else if (i mod 3) == 1 { #eq(#num(i), #num(i)) }
         else { #add(#num(i), #bool(true)) };
     Decl(line: i + 1, key: i, expr: e)
@@ -444,7 +444,7 @@ import ast.{Decl, make_decl};
 import check.{Ty, infer, ty_score};
 
 build_decls(n: int) -> [Decl] = {
-    local sim = loop t {
+    sim = loop t {
         while t < n;
         initial acc: [Decl] = [];
         acc' = acc.push(make_decl(t));
@@ -453,7 +453,7 @@ build_decls(n: int) -> [Decl] = {
 };
 
 step_ty(ds: [Decl]) -> Map(int, Ty) = {
-    local sim = loop t {
+    sim = loop t {
         while t < ds.len;
         initial acc: Map(int, Ty) = Map();
         d = ds[t] else #outOfBounds -> Decl(line: 0, key: -1, expr: #bad);
@@ -471,7 +471,7 @@ fix_ty(ds: [Decl], init: Map(int, Ty)) -> Map(int, Ty) =
     }.cur;
 
 score_all(n: int, ty: Map(int, Ty)) -> int = {
-    local sim = loop t {
+    sim = loop t {
         while t < n;
         initial total = 0;
         v = ty[t] else #notFound -> #error;
@@ -481,13 +481,13 @@ score_all(n: int, ty: Map(int, Ty)) -> int = {
 };
 
 main(n: int) -> int = {
-    local ds = build_decls(n);
-    local init = loop t {
+    ds = build_decls(n);
+    init = loop t {
         while t < n;
         initial m: Map(int, Ty) = Map();
         m' = m.set(t, #unknown);
     }.m;
-    local ty = fix_ty(ds, init);
+    ty = fix_ty(ds, init);
     score_all(n, ty)
 };
 "#;
@@ -606,11 +606,11 @@ decode_fused(bs: Bytes, i: int, n: int, need: int, cp: int, min_cp: int, acc: in
     if i >= n {
         acc
     } else {
-        local c = bs[i] else #outOfBounds -> 0;
+        c = bs[i] else #outOfBounds -> 0;
         if c == 37 {
-            local b1 = bs[i + 1] else #outOfBounds -> 0;
-            local b2 = bs[i + 2] else #outOfBounds -> 0;
-            local byte = hex_val(b1) * 16 + hex_val(b2);
+            b1 = bs[i + 1] else #outOfBounds -> 0;
+            b2 = bs[i + 2] else #outOfBounds -> 0;
+            byte = hex_val(b1) * 16 + hex_val(b2);
             if need == 0 {
                 if byte < 128 {
                     decode_fused(bs, i + 3, n, 0, 0, 0, acc + byte)
@@ -626,9 +626,9 @@ decode_fused(bs: Bytes, i: int, n: int, need: int, cp: int, min_cp: int, acc: in
                     decode_fused(bs, i + 3, n, 0, 0, 0, acc)
                 }
             } else {
-                local cp2 = cp * 64 + (byte mod 64);
+                cp2 = cp * 64 + (byte mod 64);
                 if need == 1 {
-                    local acc2 = if cp2 >= min_cp && is_valid_scalar(cp2) { acc + cp2 } else { acc };
+                    acc2 = if cp2 >= min_cp && is_valid_scalar(cp2) { acc + cp2 } else { acc };
                     decode_fused(bs, i + 3, n, 0, 0, 0, acc2)
                 } else {
                     decode_fused(bs, i + 3, n, need - 1, cp2, min_cp, acc)
@@ -762,7 +762,7 @@ init_parent(i: int, n: int, acc: [int]) -> [int] =
     if i >= n { acc } else { init_parent(i + 1, n, acc.push(i)) };
 
 find_root(p: [int], x: int) -> int = {
-    local par = p[x] else #outOfBounds -> x;
+    par = p[x] else #outOfBounds -> x;
     if par == x { x } else { find_root(p, par) }
 };
 
@@ -770,11 +770,11 @@ link_ring(p: [int], i: int, n: int) -> [int] =
     if i >= n {
         p
     } else {
-        local a = i;
-        local b = if i + 1 < n && ((i + 1) mod 8) != 0 { i + 1 } else { i };
-        local ra = find_root(p, a);
-        local rb = find_root(p, b);
-        local p2 = if ra == rb { p } else if ra < rb { p.set(rb, ra) else #outOfBounds -> p } else { p.set(ra, rb) else #outOfBounds -> p };
+        a = i;
+        b = if i + 1 < n && ((i + 1) mod 8) != 0 { i + 1 } else { i };
+        ra = find_root(p, a);
+        rb = find_root(p, b);
+        p2 = if ra == rb { p } else if ra < rb { p.set(rb, ra) else #outOfBounds -> p } else { p.set(ra, rb) else #outOfBounds -> p };
         link_ring(p2, i + 1, n)
     };
 
@@ -782,13 +782,13 @@ count_roots(p: [int], i: int, n: int, acc: int) -> int =
     if i >= n {
         acc
     } else {
-        local par = p[i] else #outOfBounds -> -1;
+        par = p[i] else #outOfBounds -> -1;
         count_roots(p, i + 1, n, if par == i { acc + 1 } else { acc })
     };
 
 main(n: int) -> int = {
-    local p0 = init_parent(0, n, []);
-    local p1 = link_ring(p0, 0, n);
+    p0 = init_parent(0, n, []);
+    p1 = link_ring(p0, 0, n);
     count_roots(p1, 0, n, 0)
 };
 "#;

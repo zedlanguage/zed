@@ -121,15 +121,15 @@ fn export_hash_distinguishes_any_tuple_and_any_payload_and_preserves_plain_stabi
     // Plain units remain alpha-equivalent on local binders, while public param renames change the export hash (A7).
     let a = hash_unit(
         "type Pair = (int, [int]);\n\
-         add(x: int, z: int) -> int = { local a = x + z; a };",
+         add(x: int, z: int) -> int = { a = x + z; a };",
     );
     let b_local_rename = hash_unit(
         "type Pair = (int, [int]);\n\
-         add(x: int, z: int) -> int = { local b = x + z; b };",
+         add(x: int, z: int) -> int = { b = x + z; b };",
     );
     let c_pub_rename = hash_unit(
         "type Pair = (int, [int]);\n\
-         add(y: int, w: int) -> int = { local b = y + w; b };",
+         add(y: int, w: int) -> int = { b = y + w; b };",
     );
     assert_eq!(a, b_local_rename);
     assert_ne!(a, c_pub_rename);

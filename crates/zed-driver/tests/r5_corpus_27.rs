@@ -289,19 +289,19 @@ find_best_j(xs: Vec(int), ys: Vec(int), lbl: Vec(int), i: int, j: int, n: int, b
     if j >= n {
         (bd, ba, bb)
     } else {
-        local li = lbl[i] else #outOfBounds -> 0;
-        local lj = lbl[j] else #outOfBounds -> 0;
+        li = lbl[i] else #outOfBounds -> 0;
+        lj = lbl[j] else #outOfBounds -> 0;
         if li == lj {
             find_best_j(xs, ys, lbl, i, j + 1, n, bd, ba, bb)
         } else {
-            local xi = xs[i] else #outOfBounds -> 0;
-            local yi = ys[i] else #outOfBounds -> 0;
-            local xj = xs[j] else #outOfBounds -> 0;
-            local yj = ys[j] else #outOfBounds -> 0;
-            local d = d2(xi, yi, xj, yj);
-            local a = if li < lj { li } else { lj };
-            local b = if li < lj { lj } else { li };
-            local better = d < bd || (d == bd && (a < ba || (a == ba && b < bb)));
+            xi = xs[i] else #outOfBounds -> 0;
+            yi = ys[i] else #outOfBounds -> 0;
+            xj = xs[j] else #outOfBounds -> 0;
+            yj = ys[j] else #outOfBounds -> 0;
+            d = d2(xi, yi, xj, yj);
+            a = if li < lj { li } else { lj };
+            b = if li < lj { lj } else { li };
+            better = d < bd || (d == bd && (a < ba || (a == ba && b < bb)));
             if better {
                 find_best_j(xs, ys, lbl, i, j + 1, n, d, a, b)
             } else {
@@ -316,7 +316,7 @@ find_best_i(xs: Vec(int), ys: Vec(int), lbl: Vec(int), i: int, n: int, bd: int, 
     if i >= n {
         (bd, ba, bb)
     } else {
-        local nd, na, nb = find_best_j(xs, ys, lbl, i, i + 1, n, bd, ba, bb);
+        nd, na, nb = find_best_j(xs, ys, lbl, i, i + 1, n, bd, ba, bb);
         find_best_i(xs, ys, lbl, i + 1, n, nd, na, nb)
     };
 
@@ -326,8 +326,8 @@ relabel(lbl: Vec(int), i: int, n: int, a: int, b: int, acc: Vec(int)) -> Vec(int
     if i >= n {
         acc
     } else {
-        local cur = lbl[i] else #outOfBounds -> 0;
-        local nxt = if cur == b { a } else { cur };
+        cur = lbl[i] else #outOfBounds -> 0;
+        nxt = if cur == b { a } else { cur };
         relabel(lbl, i + 1, n, a, b, acc.push(nxt))
     };
 
@@ -336,15 +336,15 @@ cluster(xs: Vec(int), ys: Vec(int), lbl: Vec(int), steps: int) -> Vec(int) =
     if steps <= 0 {
         lbl
     } else {
-        local _, a, b = find_best_i(xs, ys, lbl, 0, xs.len, 999999999, 999, 999);
-        local next_lbl = relabel(lbl, 0, xs.len, a, b, []);
+        _, a, b = find_best_i(xs, ys, lbl, 0, xs.len, 999999999, 999, 999);
+        next_lbl = relabel(lbl, 0, xs.len, a, b, []);
         cluster(xs, ys, next_lbl, steps - 1)
     };
 
 main() -> Vec(int) = {
-    local xs = [0, 1, 10, 11, 0, 20, 21, 10, 5];
-    local ys = [0, 0, 10, 11, 2, 0, 1, 12, 5];
-    local init = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    xs = [0, 1, 10, 11, 0, 20, 21, 10, 5];
+    ys = [0, 0, 10, 11, 2, 0, 1, 12, 5];
+    init = [0, 1, 2, 3, 4, 5, 6, 7, 8];
     cluster(xs, ys, init, 6)
 };
 "#;
@@ -546,14 +546,14 @@ fn r5_corpus_15_spreadsheet_dirty_cone_and_4way_parity() -> TestRes {
     // 4-way differential parity on surface Zed spreadsheet evaluation across all 7 waves.
     let src_15 = r#"
 eval_wave(a1: int, b1_const: int, a2: int) -> Vec(int) = {
-    local b1 = if b1_const < 0 { a1 + 2 } else { b1_const };
-    local c1 = a1 + b1 + 10;
-    local d1 = c1 + c1;
+    b1 = if b1_const < 0 { a1 + 2 } else { b1_const };
+    c1 = a1 + b1 + 10;
+    d1 = c1 + c1;
     [a1, a2, b1, c1, d1]
 };
 main() -> Vec(int) = {
-    local w4 = eval_wave(7, -1, 0);
-    local w7 = eval_wave(7, 1, 3);
+    w4 = eval_wave(7, -1, 0);
+    w7 = eval_wave(7, 1, 3);
     [
         w4[0] else #outOfBounds -> 0,
         w4[2] else #outOfBounds -> 0,
@@ -651,11 +651,11 @@ fn r5_corpus_16_reactive_game_tick_coalescing_replay_and_4way_parity() -> TestRe
     let src_16 = r#"
 clamp10(v: int) -> int = if v < 0 { 0 } else if v > 10 { 10 } else { v };
 main() -> Vec(int) = {
-    local ann_dx = [3, 8 + (-6), 0, (-10) + 2];
-    local bob_dx = [-2, -4, 0, 1];
-    local run = loop t {
-        initial ann = 5;
-        initial bob = 5;
+    ann_dx = [3, 8 + (-6), 0, (-10) + 2];
+    bob_dx = [-2, -4, 0, 1];
+    run = loop t {
+        initial .ann = 5;
+        initial .bob = 5;
         while t < 4;
         da = ann_dx[t] else #outOfBounds -> 0;
         db = bob_dx[t] else #outOfBounds -> 0;
@@ -930,13 +930,13 @@ fn r5_corpus_17_18_29_streaming_dbsp_windows_frontier_and_4way_parity() -> TestR
     // 5. 4-way differential parity verifying `#17`/`#18`/`#29` window aggregates.
     let src_win = r#"
 sum_vec(xs: Vec(int)) -> int = {
-    local r = loop t { initial acc = 0; while t < xs.len; acc' = acc + (xs[t] else #outOfBounds -> 0); };
+    r = loop t { initial .acc = 0; while t < xs.len; acc' = acc + (xs[t] else #outOfBounds -> 0); };
     r.acc
 };
 main() -> Vec(int) = {
-    local w0_temp = sum_vec([20, 22, 25]);
-    local w10_hum = sum_vec([60, 58]);
-    local w29_sum = 10 + 20 + 5 + 40 + 30 + 60 + 80;
+    w0_temp = sum_vec([20, 22, 25]);
+    w10_hum = sum_vec([60, 58]);
+    w29_sum = 10 + 20 + 5 + 40 + 30 + 60 + 80;
     [w0_temp, w10_hum, w29_sum]
 };
 "#;
@@ -955,9 +955,9 @@ fn r5_corpus_r3_r4_representative_4way_parity_and_27_registry() -> TestRes {
     // #24 prefix-sum + binary search, #25 autocorrelation, #28 precedence climbing.
     let src_r3_r4 = r#"
 kadane_max(xs: Vec(int)) -> int = {
-    local run = loop t {
-        initial cur = 0;
-        initial best = 0;
+    run = loop t {
+        initial .cur = 0;
+        initial .best = 0;
         while t < xs.len;
         v = xs[t] else #outOfBounds -> 0;
         nxt = if cur + v > v { cur + v } else { v };
@@ -971,8 +971,8 @@ apply_tx(bal: int, delta: int) -> int | #insufficientFunds =
     if bal + delta < 0 { #insufficientFunds } else { bal + delta };
 
 autocorr_lag1(xs: Vec(int)) -> int = {
-    local run = loop t {
-        initial acc = 0;
+    run = loop t {
+        initial .acc = 0;
         while t + 1 < xs.len;
         a = xs[t] else #outOfBounds -> 0;
         b = xs[t + 1] else #outOfBounds -> 0;
@@ -982,11 +982,11 @@ autocorr_lag1(xs: Vec(int)) -> int = {
 };
 
 main() -> Vec(int) = {
-    local c5 = kadane_max([-2, 1, -3, 4, -1, 2, 1, -5, 4]);
-    local c6 = 1 * 5 + 2 * 7;
-    local b1 = apply_tx(100, -40) else #insufficientFunds -> -1;
-    local b2 = apply_tx(b1, -80) else #insufficientFunds -> -1;
-    local c25 = autocorr_lag1([2, 3, 4, 5]);
+    c5 = kadane_max([-2, 1, -3, 4, -1, 2, 1, -5, 4]);
+    c6 = 1 * 5 + 2 * 7;
+    b1 = apply_tx(100, -40) else #insufficientFunds -> -1;
+    b2 = apply_tx(b1, -80) else #insufficientFunds -> -1;
+    c25 = autocorr_lag1([2, 3, 4, 5]);
     [c5, c6, b1, b2, c25]
 };
 "#;

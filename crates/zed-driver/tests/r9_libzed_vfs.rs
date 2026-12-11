@@ -383,10 +383,10 @@ fn r9_vfs_integrated_jit_and_bench_smoke() -> TestRes {
         &libzed.join("tests/vfs_bench.zed"),
         r#"
 main() -> int = {
-    local r1 = bench_vfs_walk_and_teardown_linear(bench_vfs_build_walk_fixture(8), bench_vfs_build_res_pool_fixture(8));
-    local r2 = bench_vfs_o1_slice_close_policy(bench_vfs_build_o1_slice_fixture(16), bench_vfs_build_o1_closed_pool(16), bench_vfs_build_o1_policy_fixture());
-    local r3 = bench_vfs_ologk_lru_evict_and_touch(bench_vfs_build_lru_fixture(16));
-    local r4 = bench_vfs_linear_scan_neg(bench_vfs_build_raw_fixture(64));
+    r1 = bench_vfs_walk_and_teardown_linear(bench_vfs_build_walk_fixture(8), bench_vfs_build_res_pool_fixture(8));
+    r2 = bench_vfs_o1_slice_close_policy(bench_vfs_build_o1_slice_fixture(16), bench_vfs_build_o1_closed_pool(16), bench_vfs_build_o1_policy_fixture());
+    r3 = bench_vfs_ologk_lru_evict_and_touch(bench_vfs_build_lru_fixture(16));
+    r4 = bench_vfs_linear_scan_neg(bench_vfs_build_raw_fixture(64));
     if r1 > 0 && r2 > 0 && r3 > 0 && r4 > 0 { 1 } else { 0 }
 };
 "#,

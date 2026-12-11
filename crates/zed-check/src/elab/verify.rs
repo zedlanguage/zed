@@ -299,7 +299,7 @@ k_guard = match 5 { x where pred(x) -> x, _ -> 0 };
 helper(v: int) -> int = v + 1;
 k_decl = {
     nested(x: int = c_def) -> int = helper(x);
-    local _y = helper(4);
+    _y = helper(4);
     4
 };
 

@@ -88,14 +88,14 @@ fn r9_archive_codecs_four_way_parity_and_standalone_elf_under_1mb() -> TestRes {
 local u32_mask() -> int = 4294967295;
 
 crc32_ieee_zed(bs: [int]) -> int = {{
-    local c = loop {{
-        initial i = 0;
-        initial crc = u32_mask();
+    c = loop {{
+        initial .i = 0;
+        initial .crc = u32_mask();
         while i < bs.len;
-        local b = bs[i] else #outOfBounds -> 0;
-        local step = loop {{
-            initial bit = 0;
-            initial x = bitXor(crc, bitAnd(b, 255));
+        b = bs[i] else #outOfBounds -> 0;
+        step = loop {{
+            initial .bit = 0;
+            initial .x = bitXor(crc, bitAnd(b, 255));
             while bit < 8;
             x' = if bitAnd(x, 1) != 0 {{ bitXor(shr(x, 1), 3988292384) }} else {{ shr(x, 1) }};
             bit' = bit + 1;
@@ -107,17 +107,17 @@ crc32_ieee_zed(bs: [int]) -> int = {{
 }};
 
 crc32_bzip2_zed(bs: [int]) -> int = {{
-    local c = loop {{
-        initial i = 0;
-        initial crc = u32_mask();
+    c = loop {{
+        initial .i = 0;
+        initial .crc = u32_mask();
         while i < bs.len;
-        local b = bs[i] else #outOfBounds -> 0;
-        local step = loop {{
-            initial bit = 0;
-            initial x = bitXor(crc, shl(bitAnd(b, 255), 24));
+        b = bs[i] else #outOfBounds -> 0;
+        step = loop {{
+            initial .bit = 0;
+            initial .x = bitXor(crc, shl(bitAnd(b, 255), 24));
             while bit < 8;
-            local hi = bitAnd(x, 2147483648) != 0;
-            local s = bitAnd(shl(x, 1), u32_mask());
+            hi = bitAnd(x, 2147483648) != 0;
+            s = bitAnd(shl(x, 1), u32_mask());
             x' = if hi {{ bitXor(s, 79764919) }} else {{ s }};
             bit' = bit + 1;
         }}.x;
@@ -128,7 +128,7 @@ crc32_bzip2_zed(bs: [int]) -> int = {{
 }};
 
 main() -> int = {{
-    local msg = [49, 50, 51, 52, 53, 54, 55, 56, 57];
+    msg = [49, 50, 51, 52, 53, 54, 55, 56, 57];
     if crc32_ieee_zed(msg) == {expected_ieee} && crc32_bzip2_zed(msg) == {expected_bz2} {{ 1 }} else {{ 0 }}
 }};
 "#

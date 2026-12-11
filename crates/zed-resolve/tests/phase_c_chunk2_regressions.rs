@@ -76,12 +76,12 @@ fn check_package_grants_enforces_pmu_grant_on_all_six_builtins() {
     }
     let src = r#"
 main() -> int {
-  local h = pmu_open();
-  local _ = pmu_start(h);
-  local c = pmu_stop_read(h);
-  local _ = pmu_close(h);
-  local b = heap_alloc_bytes();
-  local l = heap_live_objects();
+  h = pmu_open();
+  _ = pmu_start(h);
+  c = pmu_stop_read(h);
+  _ = pmu_close(h);
+  b = heap_alloc_bytes();
+  l = heap_live_objects();
   c + b + l
 }
 "#;

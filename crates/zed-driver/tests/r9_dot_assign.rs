@@ -17,10 +17,7 @@ use zed_check::{
     E_MULTIPLE_BARE_EXPRESSIONS, check_unit_with_config,
 };
 use zed_diag::Severity;
-use zed_driver::{
-    DriverError, OracleConfig, verify_differential, verify_differential_with_mode,
-    verify_native_parity,
-};
+use zed_driver::{DriverError, OracleConfig, verify_differential_with_mode, verify_native_parity};
 use zed_intern::Interner;
 use zed_resolve::{PreludeConfig, resolve_unit};
 use zed_span::FileId;
@@ -772,10 +769,11 @@ main() -> int {
     r.acc
 }
 ";
-    let leg_rep = verify_differential(
+    let leg_rep = verify_differential_with_mode(
         "legacy_primed_sib",
         legacy_primed_sib,
         &OracleConfig::default(),
+        SyntaxMode::Legacy,
     )?;
     assert_eq!(leg_rep.aot_canonical, "int:108");
 
@@ -822,10 +820,11 @@ main() -> int {
     r.acc
 }
 ";
-    let bneed_rep = verify_differential(
+    let bneed_rep = verify_differential_with_mode(
         "legacy_bneed_ract",
         legacy_bneed_ract,
         &OracleConfig::default(),
+        SyntaxMode::Legacy,
     )?;
     assert_eq!(bneed_rep.aot_canonical, "int:11");
 

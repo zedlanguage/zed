@@ -47,34 +47,35 @@ may_fail(flag: bool) -> int | #e1(int) | #e2(int) =
     if flag { #e1(5) } else { 7 };
 
 big_closure_host(cap: int, k: int, unused: int, pair: (int, int)) -> int = {
-    local f = (x: int) -> {
-        local_nested(z: int) -> int = z + 1;
-        local neg_x = -x;
-        local arr = [cap, x, neg_x];
-        local elem = arr[0] else #outOfBounds -> 0;
-        local rng = 0..=3;
+    f = (x: int) -> {
+        _local_nested(z: int) -> int = z + 1;
+        _ = _local_nested(0);
+        neg_x = -x;
+        arr = [cap, x, neg_x];
+        elem = arr[0] else #outOfBounds -> 0;
+        rng = 0..=3;
         _ = rng;
         _ = x + 1;
-        local infx = elem ~combine~ x;
-        local ufcs = neg_x.abs();
-        local pun = take_labeled(k:, m: ufcs);
-        local id_lam = (a: int) -> a;
-        local a = 0;
-        local pun_ind = id_lam(a:);
-        local handled = may_fail(x == 0)
+        infx = elem ~combine~ x;
+        ufcs = neg_x.abs();
+        pun = take_labeled(k:, m: ufcs);
+        id_lam = (a: int) -> a;
+        a = 0;
+        pun_ind = id_lam(a:);
+        handled = may_fail(x == 0)
             else #e1(v) -> v + cap
             else #e2(v) -> v;
-        local m_val = match pair {
+        m_val = match pair {
             (p0, p1) -> p0 + p1 + cap,
         };
-        local m_guard = match x {
+        m_guard = match x {
             0 -> 0,
             n -> n - n,
         };
-        local shadow = {
-            local s = 1;
-            local inner_s = {
-                local s = 2;
+        shadow = {
+            s = 1;
+            inner_s = {
+                s = 2;
                 s
             };
             inner_s - s - 1
@@ -82,7 +83,7 @@ big_closure_host(cap: int, k: int, unused: int, pair: (int, int)) -> int = {
         if x < 0 {
             return neg_x;
         };
-        local inner = (y: int) -> y + infx + pun + pun_ind + handled + m_val + m_guard + shadow;
+        inner = (y: int) -> y + infx + pun + pun_ind + handled + m_val + m_guard + shadow;
         inner(1)
     };
     f(2)
@@ -135,29 +136,29 @@ unit_ret(flag: bool) -> () = {
 add_pair(x: int, y: int) -> int = x + y;
 
 use_pun_and_infix(a: int, b: int) -> int = {
-    local sum = a ~add_pair~ b;
-    local p = pair_out(a == 1);
-    local p0, p1 = p;
+    sum = a ~add_pair~ b;
+    p = pair_out(a == 1);
+    p0, p1 = p;
     _ = unit_ret(a == 1);
     _ = unit_ret(a != 1);
-    local x = a;
-    local y = b;
+    x = a;
+    y = b;
     sum + p0 + p1 + add_pair(x:, y:)
 };
 
 match_rich(b: bool, x: int, p: (int, int)) -> int = {
-    local m1 = match b {
+    m1 = match b {
         true -> 10,
         false -> 20,
     };
-    local m2 = match x {
+    m2 = match x {
         0 -> 1,
         n -> n,
     };
-    local m3 = match p {
+    m3 = match p {
         (a, c) -> a + c,
     };
-    local f = (z: int) -> match x {
+    f = (z: int) -> match x {
         0 -> z,
         _ -> z + 1,
     };
@@ -165,10 +166,10 @@ match_rich(b: bool, x: int, p: (int, int)) -> int = {
 };
 
 main() -> int = {
-    local r1 = use_pun_and_infix(1, 2);
-    local r2 = match_rich(true, 7, (3, 4));
-    local r3 = match_rich(false, 0, (1, 2));
-    local r4 = match_rich(true, 9, (0, 1));
+    r1 = use_pun_and_infix(1, 2);
+    r2 = match_rich(true, 7, (3, 4));
+    r3 = match_rich(false, 0, (1, 2));
+    r4 = match_rich(true, 9, (0, 1));
     r1 + r2 + r3 + r4
 };
 "#;
@@ -199,32 +200,32 @@ handle_all(k: int) -> int =
     emit_err(k)
         else (#a | #b) -> 100
         else #pair(p) -> {
-            local x, y = p;
+            x, y = p;
             x + y
         }
         else (e) -> if (e is #other) else _ -> false { 77 } else { 0 };
 
 ops_and_prelude(x: int, y: int) -> int = {
-    local a = (-x).abs();
-    local i = int(a);
-    local f1 = f64(3.5);
-    local f2 = f32(2.0f32);
+    a = (-x).abs();
+    i = int(a);
+    f1 = f64(3.5);
+    f2 = f32(2.0f32);
     _ = f1 / 0.5;
     _ = f2 / f32(1.0f32);
     _ = (10 / 2) else _ -> 0;
     _ = (1r / 2r) else _ -> 0r;
-    local c = (x != y) && (x < y) || (x <= y);
-    local n = !c;
-    local is_i = x is int;
-    local not_b = x is not bool;
-    local d = (x div y) else #divByZero -> 0;
-    local r = -0.5r;
+    c = (x != y) && (x < y) || (x <= y);
+    n = !c;
+    is_i = x is int;
+    not_b = x is not bool;
+    d = (x div y) else #divByZero -> 0;
+    r = -0.5r;
     _ = r;
-    local s_esc = "a\r\t\0\\\"\n";
+    s_esc = "a\r\t\0\\\"\n";
     _ = len(s_esc);
-    local open_rng = 0..;
+    open_rng = 0..;
     _ = open_rng;
-    local empty_atom = #empty();
+    empty_atom = #empty();
     _ = empty_atom else #empty -> 0;
     if is_i && not_b && !n { i + d } else { 0 }
 };
@@ -381,7 +382,8 @@ classify_float(x: f64) -> int = match x {
 
 nested_decl_host(x: int) -> int = {
     _ = x + 1;
-    local_helper(y: int) -> int = y * 2;
+    _local_helper(y: int) -> int = y * 2;
+    _ = _local_helper(0);
     x + 5
 };
 
@@ -425,12 +427,13 @@ may_nested(flag: bool) -> int | #outer(#inner(int)) =
 
 @checked
 run_rich(cap: int) -> int = {
-    local_sub(z: int) -> int = z + 1;
-    local f = (x: int = cap) -> x + 1;
-    local m1 = 10.mix(2, b: 5);
-    local m2 = 10.mix(b: 5);
-    local n1 = may_nested(true) else #outer(p) -> match p { #inner(v) -> v };
-    local n2 = (10 div 0) else _ -> 3 else _ -> 4;
+    _local_sub(z: int) -> int = z + 1;
+    _ = _local_sub(0);
+    f = (x: int = cap) -> x + 1;
+    m1 = 10.mix(2, b: 5);
+    m2 = 10.mix(b: 5);
+    n1 = may_nested(true) else #outer(p) -> match p { #inner(v) -> v };
+    n2 = (10 div 0) else _ -> 3 else _ -> 4;
     f(cap) + m1 + m2 + n1 + n2
 };
 

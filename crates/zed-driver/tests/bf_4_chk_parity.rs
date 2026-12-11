@@ -118,12 +118,12 @@ main() -> (int, int, int, int, int, int, int, int, int, int, int, int, int, int,
 fn r2_c04_two_operand_errs_all_four_sites_4way_parity() -> TestRes {
     let src = r#"
 rng_case(a: int | #e1, b: int | #e2) -> int = {
-    local r = (a..=b) else (#e1 | #e2) -> (0..=0) else #errs(s) -> (1..=(s.len * 10));
+    r = (a..=b) else (#e1 | #e2) -> (0..=0) else #errs(s) -> (1..=(s.len * 10));
     r.len
 };
 
 bytes_case(a: int[0..=255] | #e1, b: int[0..=255] | #e2) -> int = {
-    local bs = Bytes(a, b) else (#e1 | #e2) -> Bytes(9) else #errs(s) -> if s.len == 2 { Bytes(1, 2, 3, 4) } else { Bytes(0) };
+    bs = Bytes(a, b) else (#e1 | #e2) -> Bytes(9) else #errs(s) -> if s.len == 2 { Bytes(1, 2, 3, 4) } else { Bytes(0) };
     bs.len
 };
 
@@ -134,7 +134,7 @@ tup_idx_case(t: (int, int) | #e1, i: 0 | #e2) -> int =
     t[i] else (#e1 | #e2) -> -2 else #errs(s) -> s.len * 50;
 
 method_case(xs: [int] | #e1, i: int | #e2) -> int = {
-    local ys: [int] = xs.set(i, 77) else (#e1 | #e2 | #outOfBounds) -> [-3] else #errs(s) -> [s.len * 7];
+    ys: [int] = xs.set(i, 77) else (#e1 | #e2 | #outOfBounds) -> [-3] else #errs(s) -> [s.len * 7];
     ys[ys.len - 1] else #outOfBounds -> -9
 };
 

@@ -88,13 +88,13 @@ fn c4_17_forward_ref_to_unannotated_overload_does_not_cache_any() -> TestRes {
     // and never poison `overload_set_tys` with `any`.
     let src = r#"
 early_use() -> Utf8String = {
-    local g = helper;
+    g = helper;
     g(1)
 };
 helper(x: int) = "hi";
 helper(x: bool) = true;
 late_use() -> Utf8String = {
-    local g = helper;
+    g = helper;
     g(2)
 };
 "#;
@@ -108,13 +108,13 @@ late_use() -> Utf8String = {
     // Forward reference expecting `int` when unannotated overload returns `Utf8String` MUST fail.
     let bad_src = r#"
 bad_early() -> int = {
-    local g = helper;
+    g = helper;
     g(1)
 };
 helper(x: int) = "hi";
 helper(x: bool) = true;
 bad_late() -> int = {
-    local g = helper;
+    g = helper;
     g(2)
 };
 "#;
@@ -135,7 +135,7 @@ bad_late() -> int = {
     // Cyclic forward ref to an unannotated overload must NOT permanently cache `any` for later callers.
     let cyclic_src = r#"
 cyc(n: int) -> int = {
-    local g = ov;
+    g = ov;
     if n <= 0 { 0 } else {
         _ = g(true);
         0
@@ -144,7 +144,7 @@ cyc(n: int) -> int = {
 ov(x: int) = { _ = cyc(0); "text" };
 ov(x: bool) = true;
 after_cyc() -> Utf8String = {
-    local g = ov;
+    g = ov;
     g(1)
 };
 "#;
@@ -545,16 +545,16 @@ bad_int(n: int) -> Utf8String = \"hi ${n}\";
     // and a no-prelude lambda whose interpolation has no `Utf8String` resolution in scope.
     let cap_src = "\
 main(flag: bool) -> Utf8String = {
-    local Utf8String(b: bool) -> Utf8String = if b { \"T\" } else { \"F\" };
-    local mk = (v: bool) -> {
-        local keep = v;
-        local id(x: bool) -> bool = x;
+    Utf8String(b: bool) -> Utf8String = if b { \"T\" } else { \"F\" };
+    mk = (v: bool) -> {
+        keep = v;
+        id(x: bool) -> bool = x;
         \"flag=${id(keep)}\"
     };
     mk(flag)
 };
 plain(s: Utf8String) -> Utf8String = {
-    local wrap = (t: Utf8String) -> \"p=${t}\";
+    wrap = (t: Utf8String) -> \"p=${t}\";
     wrap(s)
 };
 ";
@@ -588,8 +588,8 @@ plain(s: Utf8String) -> Utf8String = {
 fwd_a() = "x=${fwd_b()}";
 fwd_b() = "ok";
 main(xs: [Utf8String]) -> ([Utf8String], [Utf8String]) = {
-    local sorted = xs.sortBy(s -> "k=${s}");
-    local scanned = xs.scan("", (acc, s) -> "${acc}${s}");
+    sorted = xs.sortBy(s -> "k=${s}");
+    scanned = xs.scan("", (acc, s) -> "${acc}${s}");
     _ = xs.rekey(k -> ("r=${fwd_b()}", k));
     (sorted, scanned)
 };
@@ -601,7 +601,7 @@ main(xs: [Utf8String]) -> ([Utf8String], [Utf8String]) = {
     // (not plain `ZirType::Str`).
     let fallible_src = "\
 f(n: int) -> Utf8String = {
-    local Utf8String = (v: int) -> if v < 0 { #neg } else { \"ok\" };
+    Utf8String = (v: int) -> if v < 0 { #neg } else { \"ok\" };
     (\"v=${n}\") else #neg -> \"bad\"
 };
 ";

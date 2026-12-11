@@ -70,7 +70,7 @@ const RETAINED_PORTS_ZED_SRC: &str = r#"
 dom_immediate(n: int, scale: int, scroll: int) -> int =
     loop i {
         while i < n;
-        initial area = 0;
+        initial .area = 0;
         area' = area + (10 + (i mod 8)) * scale + (6 + (i mod 4)) * scale;
     }.area + scroll * 0;
 
@@ -80,7 +80,7 @@ dom_retained_wave(w_sum: int, h_sum: int, scale: int) -> int =
 gpu_immediate_x(n: int, sx: int, tx: int) -> int =
     loop i {
         while i < n;
-        initial acc = 0;
+        initial .acc = 0;
         acc' = acc + ((i + 1) * sx + tx);
     }.acc;
 
@@ -90,7 +90,7 @@ gpu_retained_x(v_sum_x: int, n: int, sx: int, tx: int) -> int =
 sql_immediate_score(n: int, mult: int, base_off: int, rows: int, min_k: int) -> int =
     loop i {
         while i < n;
-        initial w_sum = 0;
+        initial .w_sum = 0;
         w_sum' = w_sum + ((i mod 7) + 1);
     }.w_sum * mult + n * base_off + rows * (min_k + 1);
 
@@ -104,34 +104,34 @@ struct WaveTotals {
 }
 
 run_profile(profile_id: int) -> WaveTotals = {
-    local n = 16;
-    local w_sum = loop i {
+    n = 16;
+    w_sum = loop i {
         while i < n;
-        initial s = 0;
+        initial .s = 0;
         s' = s + (10 + (i mod 8));
     }.s;
-    local h_sum = loop i {
+    h_sum = loop i {
         while i < n;
-        initial s = 0;
+        initial .s = 0;
         s' = s + (6 + (i mod 4));
     }.s;
-    local v_sum_x = loop i {
+    v_sum_x = loop i {
         while i < n;
-        initial s = 0;
+        initial .s = 0;
         s' = s + (i + 1);
     }.s;
-    local sql_w_sum = loop i {
+    sql_w_sum = loop i {
         while i < n;
-        initial s = 0;
+        initial .s = 0;
         s' = s + ((i mod 7) + 1);
     }.s;
-    local retain_enabled = profile_id > 0;
-    local dom_w1 = if retain_enabled { dom_retained_wave(w_sum, h_sum, 2) } else { dom_immediate(n, 2, 10) };
-    local dom_w2 = if retain_enabled { dom_retained_wave(w_sum, h_sum, 3) } else { dom_immediate(n, 3, 20) };
-    local gpu_w1 = if retain_enabled { gpu_retained_x(v_sum_x, n, 2, 10) } else { gpu_immediate_x(n, 2, 10) };
-    local gpu_w2 = if retain_enabled { gpu_retained_x(v_sum_x, n, 5, -3) } else { gpu_immediate_x(n, 5, -3) };
-    local sql_w1 = if retain_enabled { sql_retained_score(sql_w_sum, n, 3, 5, 10, 4) } else { sql_immediate_score(n, 3, 5, 10, 4) };
-    local sql_w2 = if retain_enabled { sql_retained_score(sql_w_sum, n, 4, 5, 12, 4) } else { sql_immediate_score(n, 4, 5, 12, 4) };
+    retain_enabled = profile_id > 0;
+    dom_w1 = if retain_enabled { dom_retained_wave(w_sum, h_sum, 2) } else { dom_immediate(n, 2, 10) };
+    dom_w2 = if retain_enabled { dom_retained_wave(w_sum, h_sum, 3) } else { dom_immediate(n, 3, 20) };
+    gpu_w1 = if retain_enabled { gpu_retained_x(v_sum_x, n, 2, 10) } else { gpu_immediate_x(n, 2, 10) };
+    gpu_w2 = if retain_enabled { gpu_retained_x(v_sum_x, n, 5, -3) } else { gpu_immediate_x(n, 5, -3) };
+    sql_w1 = if retain_enabled { sql_retained_score(sql_w_sum, n, 3, 5, 10, 4) } else { sql_immediate_score(n, 3, 5, 10, 4) };
+    sql_w2 = if retain_enabled { sql_retained_score(sql_w_sum, n, 4, 5, 12, 4) } else { sql_immediate_score(n, 4, 5, 12, 4) };
     WaveTotals(dom: dom_w1 + dom_w2, gpu: gpu_w1 + gpu_w2, sql: sql_w1 + sql_w2)
 };
 
@@ -139,17 +139,17 @@ totals_eq(a: WaveTotals, b: WaveTotals) -> bool =
     a.dom == b.dom && a.gpu == b.gpu && a.sql == b.sql;
 
 main() -> (int, int, int, int) = {
-    local p_tiny = run_profile(0);
-    local p_bal = run_profile(1);
-    local p_tp = run_profile(2);
-    local p_pg = run_profile(3);
-    local all_eq = if totals_eq(p_tiny, p_bal) && totals_eq(p_bal, p_tp) && totals_eq(p_tp, p_pg) { 1 } else { 0 };
+    p_tiny = run_profile(0);
+    p_bal = run_profile(1);
+    p_tp = run_profile(2);
+    p_pg = run_profile(3);
+    all_eq = if totals_eq(p_tiny, p_bal) && totals_eq(p_bal, p_tp) && totals_eq(p_tp, p_pg) { 1 } else { 0 };
     (all_eq, p_bal.dom, p_bal.gpu, p_bal.sql)
 };
 "#;
 
 fn verify_four_way_and_elf(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    assert_eq!(CheckConfig::default(), CheckConfig::DOT_ASSIGN);
     let file_name = format!("{tag}.zed");
     let fmt1 = format_source(&file_name, src)?;
     let fmt2 = format_source(&file_name, &fmt1.formatted)?;

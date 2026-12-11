@@ -157,11 +157,12 @@ pub const E_BRANCH_BINDING_MISMATCH: &str = "E_BRANCH_BINDING_MISMATCH";
 pub struct CheckConfig {
     /// Enforces the normative four-form block value/effect rules (`design/03-02 §2.1`).
     ///
-    /// Enabled by default via [`CheckConfig::default()`] (`CheckConfig::UNIFORM_BLOCKS`).
+    /// Enabled by default via [`CheckConfig::default()`] (`CheckConfig::DOT_ASSIGN`).
     pub enforce_uniform_blocks: bool,
     /// Parses source-level entry points under [`SyntaxMode::DotAssign`]
     /// (default-local bare bindings, dot-exposed `.x` block fields).
     ///
+    /// Enabled by default via [`CheckConfig::default()`] (`CheckConfig::DOT_ASSIGN`).
     /// The new block semantics activate whenever the checked [`AstArena`]
     /// records [`SyntaxMode::DotAssign`] (see [`dot_assign_active`]).
     pub dot_assign: bool,
@@ -169,12 +170,12 @@ pub struct CheckConfig {
 
 impl Default for CheckConfig {
     fn default() -> Self {
-        Self::UNIFORM_BLOCKS
+        Self::DOT_ASSIGN
     }
 }
 
 impl CheckConfig {
-    /// Default strict configuration enabling uniform four-form block checking.
+    /// Legacy-polarity strict configuration enabling uniform four-form block checking.
     pub const UNIFORM_BLOCKS: Self = Self {
         enforce_uniform_blocks: true,
         dot_assign: false,

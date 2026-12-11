@@ -125,13 +125,13 @@ ov(x: int) -> int = x;
 ov(x: bool) -> bool = x;
 
 guarded(n: int) -> int = {
-    local rec = { a: 1, b: n };
-    local f = (z: int = 1) -> z + rec.a;
-    local picked = match n {
+    rec = { a: 1, b: n };
+    f = (z: int = 1) -> z + rec.a;
+    picked = match n {
         k if k > 0 -> f(k),
         _ -> 0,
     };
-    local local_only = picked + double(n);
+    local_only = picked + double(n);
     local_only
 };
 
@@ -169,9 +169,9 @@ main() -> int = guarded(5);
     // 2. ZIR size runtime helper attribution for Map, Set, Bytes, and library module without `main`.
     let coll_src = "\
 main() -> int = {
-    local m = Map((1, 100));
-    local s = Set(1, 2);
-    local b = Bytes(10, 20);
+    m = Map((1, 100));
+    s = Set(1, 2);
+    b = Bytes(10, 20);
     len(m) + len(s) + len(b)
 };
 ";

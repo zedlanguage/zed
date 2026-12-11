@@ -72,11 +72,11 @@ call_it(f: () -> int) -> int = f();
     let bad_cases = [
         (
             "ufcs_unknown_fn_method_callee",
-            "f(cb: int -> int) -> int = { @erased local g = 1.cb(); 0 };",
+            "f(cb: int -> int) -> int = { @erased g = 1.cb(); 0 };",
         ),
         (
             "ufcs_unknown_fn_receiver",
-            "f(cb: () -> int) -> int = { @erased local g = cb.call_it(); 0 };",
+            "f(cb: () -> int) -> int = { @erased g = cb.call_it(); 0 };",
         ),
     ];
     for (label, body) in bad_cases {
@@ -96,8 +96,8 @@ call_it(f: () -> int) -> int = f();
 pure_helper() -> int = 1;
 call_it(f: () -> int) -> int = f();
 ok(len: int, xs: [int]) -> int = {
-    @erased local g1 = xs.len();
-    @erased local g2 = pure_helper.call_it();
+    @erased g1 = xs.len();
+    @erased g2 = pure_helper.call_it();
     len
 };
 "#;
@@ -123,19 +123,19 @@ struct Secret { ghost: int = 1, val: int = 2 }
         ),
         (
             "erased_local_init_block_return",
-            "leak(s: Secret) -> int = { @erased local g = { return s.ghost; 0 }; 0 };",
+            "leak(s: Secret) -> int = { @erased g = { return s.ghost; 0 }; 0 };",
         ),
         (
             "ctor_erased_field_block_return",
-            "leak(s: Secret) -> int = { local x = Secret(ghost: { return s.ghost; 0 }, val: 1); 0 };",
+            "leak(s: Secret) -> int = { x = Secret(ghost: { return s.ghost; 0 }, val: 1); 0 };",
         ),
         (
             "with_erased_field_block_return",
-            "leak(s: Secret) -> int = { local x = s with { ghost = { return s.ghost; 0 } }; 0 };",
+            "leak(s: Secret) -> int = { x = s with { ghost = { return s.ghost; 0 } }; 0 };",
         ),
         (
             "runtime_lambda_erased_return",
-            "leak(s: Secret) -> int = { local f = () -> { @erased { return s.ghost; }; 0 }; f() };",
+            "leak(s: Secret) -> int = { f = () -> { @erased { return s.ghost; }; 0 }; f() };",
         ),
     ];
     for (label, body) in bad_cases {
@@ -163,7 +163,7 @@ ok_top_erased(s: Secret) -> int = {{ return s.ghost; }};
 ok_nested_and_iife(s: Secret) -> int = {{
     @erased
     helper() -> int = {{ return s.ghost; }};
-    @erased local g = (() -> {{ return s.ghost; }})();
+    @erased g = (() -> {{ return s.ghost; }})();
     s.val
 }};
 "#
@@ -191,43 +191,43 @@ call_it(f: () -> int) -> int = f();
     let bad_cases = [
         (
             "param_iife_captures_impure_local",
-            "f() -> int = { local a = impure_helper; local h = ((x: int) -> a)(1); @erased local g = call_it(h); 0 };",
+            "f() -> int = { a = impure_helper; h = ((x: int) -> a)(1); @erased g = call_it(h); 0 };",
         ),
         (
             "param_iife_captures_unknown_fn_param",
-            "f(cb: () -> int) -> int = { local h = ((x: int) -> cb)(1); @erased local g = call_it(h); 0 };",
+            "f(cb: () -> int) -> int = { h = ((x: int) -> cb)(1); @erased g = call_it(h); 0 };",
         ),
         (
             "forward_chained_fn_type_alias",
-            "f(cb: AliasA) -> int = { @erased local g = call_it(cb); 0 };",
+            "f(cb: AliasA) -> int = { @erased g = call_it(cb); 0 };",
         ),
         (
             "block_if_return_impure",
-            "f(flag: bool) -> int = { local h = { if flag { return impure_helper; } else { 0 }; pure_helper }; @erased local g = h(); 0 };",
+            "f(flag: bool) -> int = { h = { if flag { return impure_helper; } else { 0 }; pure_helper }; @erased g = h(); 0 };",
         ),
         (
             "block_match_return_impure",
-            "f(n: int) -> int = { local h = { match n { 0 where n == 0 -> { return impure_helper; }, _ -> 0 }; pure_helper }; @erased local g = h(); 0 };",
+            "f(n: int) -> int = { h = { match n { 0 where n == 0 -> { return impure_helper; }, _ -> 0 }; pure_helper }; @erased g = h(); 0 };",
         ),
         (
             "block_else_return_impure",
-            "f(x: int) -> int = { local h = { x else #err -> { return impure_helper; }; pure_helper }; @erased local g = h(); 0 };",
+            "f(x: int) -> int = { h = { x else #err -> { return impure_helper; }; pure_helper }; @erased g = h(); 0 };",
         ),
         (
             "block_loop_and_for_return_impure",
-            "f(xs: [int]) -> int = { local h = { loop { initial a = impure_helper; break; }; for v in xs where v > 0 { return impure_helper; }; pure_helper }; @erased local g = h(); 0 };",
+            "f(xs: [int]) -> int = { h = { loop { initial a = impure_helper; break; }; for v in xs where v > 0 { return impure_helper; }; pure_helper }; @erased g = h(); 0 };",
         ),
         (
             "block_nested_init_names_and_decl_expr_return",
-            "f() -> int = { local h = { initial k = impure_helper; @inline { return impure_helper; }; k }; @erased local g = call_it(h); 0 };",
+            "f() -> int = { h = { initial k = impure_helper; @inline { return impure_helper; }; k }; @erased g = call_it(h); 0 };",
         ),
         (
             "block_annotated_and_inner_bind_return",
-            "f() -> int = { local h = { local _t = (@inline { return impure_helper; }); pure_helper }; @erased local g = h(); 0 };",
+            "f() -> int = { h = { _t = (@inline { return impure_helper; }); pure_helper }; @erased g = h(); 0 };",
         ),
         (
             "block_if_inner_annot_decl_return",
-            "f(flag: bool) -> int = { local h = { type LocalT = int; initial arr[0] = 0; if flag { @inline local a = { return impure_helper; 0 }; a } else { 0 }; pure_helper }; @erased local g = h(); 0 };",
+            "f(flag: bool) -> int = { h = { type LocalT = int; initial arr[0] = 0; if flag { @inline a = { return impure_helper; 0 }; a } else { 0 }; pure_helper }; @erased g = h(); 0 };",
         ),
     ];
     for (label, body) in bad_cases {
@@ -246,15 +246,15 @@ call_it(f: () -> int) -> int = f();
     let ok_src = format!(
         r#"{hdr}
 ok_controls(flag: bool) -> int = {{
-    local n = ((x: int) -> x + 1)(1);
-    local p = {{
-        local _unused_lam = () -> {{ return impure_helper; }};
-        local _unused_fn() -> int = {{ return impure_helper; }};
+    n = ((x: int) -> x + 1)(1);
+    p = {{
+        _unused_lam = () -> {{ return impure_helper; }};
+        _unused_fn() -> int = {{ return impure_helper; }};
         if flag {{ 1 }} else {{ 2 }};
         pure_helper
     }};
-    @erased local e1 = pure_id(n);
-    @erased local e2 = p();
+    @erased e1 = pure_id(n);
+    @erased e2 = p();
     n
 }};
 "#
@@ -323,14 +323,14 @@ leak_pun_rec() -> { steal_loc: () -> int } = { steal_loc };
         (
             "log_block_annot_push",
             format!(
-                "{eff_hdr}f(pos: int) -> int = {{ @log {{ local k = 0; @after(k) out[0] <- pos; 0 }}; pos }};\n",
+                "{eff_hdr}f(pos: int) -> int = {{ @log {{ k = 0; @after(k) out[0] <- pos; 0 }}; pos }};\n",
             ),
             format!("{eff_hdr}f(pos: int) -> int = pos;\n"),
         ),
         (
             "log_block_annot_bind_and_type",
             format!(
-                "{eff_hdr}f(pos: int) -> int = {{ @log {{ type T = int; @inline local a = write_out(pos); a }}; pos }};\n",
+                "{eff_hdr}f(pos: int) -> int = {{ @log {{ type T = int; @inline a = write_out(pos); a }}; pos }};\n",
             ),
             format!("{eff_hdr}f(pos: int) -> int = pos;\n"),
         ),
@@ -374,7 +374,7 @@ leak_pun_rec() -> { steal_loc: () -> int } = { steal_loc };
 pure_log_fn(pos: int) -> int = pos;
 f(x: int, loc: int = callLocation) -> int = {
     @log {
-        local lam = () -> 1;
+        lam = () -> 1;
         local_unused() -> int = 1;
         log <- loc;
         @after(x) log[0] <- loc;
@@ -431,33 +431,33 @@ fn p0_5_deep_nested_functions_single_pass_and_scan_step_forms() -> TestRes {
     // punned call/method/mut-method/record refs, nested local UFCS, and top-level bind/indexed_def.
     let forms_src = r#"
 struct Pair { a: int = 0, b: int = 0 }
-top_bind = { local h(p: int) -> int = { out <- p; p }; 0 };
+top_bind = { h(p: int) -> int = { out <- p; p }; 0 };
 top_arr[i in 0..<2] = i with top_arr[0] = 0;
 
 @diagnostic
 scan_forms(p: Pair, xs: [int], loc: int = callLocation) -> int = {
     local_io(q: int) -> int = { out <- q; q };
     local_capture_pun() -> int = {
-        local _r = { loc };
-        local _c = local_io(loc:);
+        _r = { loc };
+        _c = local_io(loc:);
         0
     };
-    local m1 = match p {
+    m1 = match p {
         Pair(a:, b: bv) where bv > 0 -> a + bv,
         _ -> 0,
     };
-    local m2 = match xs {
+    m2 = match xs {
         [h, ..rest] -> h,
         _ -> 0,
     };
-    local m3 = match (1, 2) {
+    m3 = match (1, 2) {
         (x, y) -> x + y,
         (r is int) -> r,
         #tag(pos, f: fv, g:) -> pos + fv + g,
     };
-    local m4 = (1 else #ok(v: mv) -> mv else #err(e) -> 0 else _ -> 2);
-    local fr = for v in xs where v > 0 { v };
-    local lp = loop step {
+    m4 = (1 else #ok(v: mv) -> mv else #err(e) -> 0 else _ -> 2);
+    fr = for v in xs where v > 0 { v };
+    lp = loop step {
         initial k: int = 0;
         initial m = 0;
         initial arr[0] = 0;

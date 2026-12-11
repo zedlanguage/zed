@@ -487,7 +487,7 @@ main() -> int = loop i {
 }.acc;
 "#;
         assert_eq!(
-            eval_main(legacy_src, CheckConfig::default()),
+            eval_main(legacy_src, CheckConfig::UNIFORM_BLOCKS),
             Ok(Value::Int(Int::from(31)))
         );
     }

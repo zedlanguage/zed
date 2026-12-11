@@ -51,11 +51,7 @@ pub(crate) fn doc_with_options(
     args: DocArgs,
     options: crate::info_and_test::CacheOptions,
 ) -> Result<String> {
-    let mode = if args.dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
+    let mode = crate::syntax_mode_flag(args.dot_assign);
     let config = DocSiteConfig {
         syntax_mode: mode,
         document_private: args.document_private,

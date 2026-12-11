@@ -37,33 +37,33 @@ top_dp[i in 0..<3] = i with top_dp[0] = 0;
 struct Boxed { v: int = 0 }
 
 Boxed.read_self(x: int) -> int = {
-    local r = { a: 1, b: 2 };
-    local s = { 1, 2, 3 };
-    local m = { "k" -> 1, "m" -> 2 };
-    local t = (1, 2, 3);
-    local arr = [1, 2, 3];
-    local q = 1/2;
-    local fl = 1.5;
-    local st = "hi ${x}";
-    local at = #ok;
-    local bo = true;
-    local u = -x;
-    local f1 = r.a;
-    local f2 = r?.b;
-    local f3 = r::tag;
-    local ix = arr[0];
-    local wf = r with facet(x);
-    local wu = r with { a = x };
-    local rg = 0..<10;
-    local pb = true &&& false;
-    local is_t = x is int;
-    local opf = (+);
-    local inf = x ~plus~ 1;
-    local mc = arr.len();
-    local mm = arr*.push(1);
-    local el = (#err else #err -> 0);
-    local lam = (z: int = 1) -> z + 1;
-    local lp = loop step {
+    r = { a: 1, b: 2 };
+    s = { 1, 2, 3 };
+    m = { "k" -> 1, "m" -> 2 };
+    t = (1, 2, 3);
+    arr = [1, 2, 3];
+    q = 1/2;
+    fl = 1.5;
+    st = "hi ${x}";
+    at = #ok;
+    bo = true;
+    u = -x;
+    f1 = r.a;
+    f2 = r?.b;
+    f3 = r::tag;
+    ix = arr[0];
+    wf = r with facet(x);
+    wu = r with { a = x };
+    rg = 0..<10;
+    pb = true &&& false;
+    is_t = x is int;
+    opf = (+);
+    inf = x ~plus~ 1;
+    mc = arr.len();
+    mm = arr*.push(1);
+    el = (#err else #err -> 0);
+    lam = (z: int = 1) -> z + 1;
+    lp = loop step {
         initial k: int = 0;
         initial fb::frames[0].v = 1;
         initial idp[j in 0..<2] = j;
@@ -73,10 +73,10 @@ Boxed.read_self(x: int) -> int = {
         out_sink[0] <- 2;
         break;
     };
-    local fr = for i in 0..<2 where i >= 0 { i };
-    local fr_wild = for _ in 0..<2 { 1 };
-    local rg_open = 0..;
-    local mt = match x {
+    fr = for i in 0..<2 where i >= 0 { i };
+    fr_wild = for _ in 0..<2 { 1 };
+    rg_open = 0..;
+    mt = match x {
         (n is int) where n > 0 -> n,
         (a, b) -> a + b,
         #tag(p, f: v, g:) -> p + v + g,
@@ -87,7 +87,7 @@ Boxed.read_self(x: int) -> int = {
         _ -> 0,
     };
     @log x;
-    local helper_var = 3;
+    helper_var = 3;
     @diagnostic
     nested_diag(loc: int = callLocation) -> int = {
         log(loc);
@@ -105,8 +105,8 @@ Boxed.read_self(x: int) -> int = {
 };
 
 pure_hash_extra(x: int, loc: int = callLocation) -> int = {
-    local t = loc;
-    local r = { t: };
+    t = loc;
+    r = { t: };
     log(loc);
     normal_call(x, loc);
     out_p[0] <- x;
@@ -118,7 +118,7 @@ pure_hash_extra(x: int, loc: int = callLocation) -> int = {
 diag_valid(loc: int = callLocation) -> int = {
     log(loc);
     @log loc;
-    local r = { callLocation: };
+    r = { callLocation: };
     log(callLocation:);
     log_stream[0] <- loc;
     loc
@@ -126,15 +126,15 @@ diag_valid(loc: int = callLocation) -> int = {
 
 @memoized
 memo_bad(a: int = callLocation) -> int = {
-    local x = a;
+    x = a;
     log(x);
     0
 };
 
 pure_nested_bad(a: int) -> int = {
-    local r = { callLocation: };
-    local _ = log(callLocation:);
-    local _ = (x: int = callLocation) -> x;
+    r = { callLocation: };
+    _ = log(callLocation:);
+    _ = (x: int = callLocation) -> x;
     a
 };
 "#;
@@ -153,12 +153,12 @@ pure_nested_bad(a: int) -> int = {
     let src_a = r#"
 @diagnostic
 f(x: int, loc: int = callLocation) -> int = {
-    local t = loc;
+    t = loc;
     log(loc);
     x + 1
 };
 g(x: int) -> int = {
-    local y = x * 2;
+    y = x * 2;
     y + 1
 };
 "#;
@@ -168,7 +168,7 @@ f(x: int, loc: int = callLocation) -> int = {
     x + 1
 };
 g(x: int) -> int = {
-    local y = x * 2;
+    y = x * 2;
     y + 1
 };
 "#;
@@ -233,29 +233,29 @@ top_dp[i in 0..<2] = old_fn(i) with top_dp[0] = old_fn(0);
 struct Holder { x: int = 0 }
 
 caller(x: int) -> int = {
-    local a = old_fn(x);
-    local b = old_name_rep(x);
-    local c = old_kw_rep(x);
-    local d = old_digit_rep(x);
-    local e = old_dash_rep(x);
-    local f = old_empty_rep(x);
-    local inf = x ~old_op~ 1;
-    local inf2 = x ~other_op~ 1;
-    local mc = x.old_fn(1);
-    local mc2 = x.other_m(1);
-    local lam = (z: int = old_fn(1)) -> old_fn(z);
-    local lam2 = (z: int) -> z;
-    local an = @log old_fn(x);
-    local mp = { old_fn(1) -> old_fn(2) };
-    local rc = { k: old_fn(1), x: };
-    local iff = if old_fn(x) > 0 { old_fn(1) } else { old_fn(2) };
-    local el = (old_fn(x) else #e -> old_fn(0));
-    local rg = old_fn(0)..<old_fn(2);
-    local rg2 = old_fn(0)..;
-    local si = "v=${old_fn(x)}";
-    local wu = rc with { k = old_fn(3) };
-    local wf = rc with facet(old_fn(4), x:);
-    local mt = match x {
+    a = old_fn(x);
+    b = old_name_rep(x);
+    c = old_kw_rep(x);
+    d = old_digit_rep(x);
+    e = old_dash_rep(x);
+    f = old_empty_rep(x);
+    inf = x ~old_op~ 1;
+    inf2 = x ~other_op~ 1;
+    mc = x.old_fn(1);
+    mc2 = x.other_m(1);
+    lam = (z: int = old_fn(1)) -> old_fn(z);
+    lam2 = (z: int) -> z;
+    an = @log old_fn(x);
+    mp = { old_fn(1) -> old_fn(2) };
+    rc = { k: old_fn(1), x: };
+    iff = if old_fn(x) > 0 { old_fn(1) } else { old_fn(2) };
+    el = (old_fn(x) else #e -> old_fn(0));
+    rg = old_fn(0)..<old_fn(2);
+    rg2 = old_fn(0)..;
+    si = "v=${old_fn(x)}";
+    wu = rc with { k = old_fn(3) };
+    wf = rc with facet(old_fn(4), x:);
+    mt = match x {
         (n is int) where old_fn(n) > 0 -> n,
         (p, q) -> p + q,
         #tag(u, f: v, g:) -> u + v + g,
@@ -266,7 +266,7 @@ caller(x: int) -> int = {
         (1 | 2) -> 0,
         _ -> old_fn(9),
     };
-    local lp = loop step {
+    lp = loop step {
         initial k: int = old_fn(0);
         initial fb::frames[old_fn(0)].v = old_fn(1);
         initial idp[j in 0..<old_fn(2)] = old_fn(j);
@@ -277,14 +277,14 @@ caller(x: int) -> int = {
         dp[p in 0..<old_fn(2)] = old_fn(p) with dp[old_fn(0)] = old_fn(0);
         break;
     };
-    local fr = for i in 0..<old_fn(2) where old_fn(i) >= 0 { old_fn(i) };
-    local fr2 = for _ in 0..<2 { 1 };
-    local pun = new_fn(old_val:);
-    local pun2 = new_fn(x:);
+    fr = for i in 0..<old_fn(2) where old_fn(i) >= 0 { old_fn(i) };
+    fr2 = for _ in 0..<2 { 1 };
+    pun = new_fn(old_val:);
+    pun2 = new_fn(x:);
     @log
     nested_bind = old_fn(1);
     nested_fn(old_fn: int) -> int = {
-        local old_fn = 2;
+        old_fn = 2;
         old_fn
     };
     if x > 10 {
@@ -520,22 +520,22 @@ exh_mixed_pats(x: int) -> int = match x {
 
 @law
 wf_all_subtrees(x: int, y: int) -> bool = {
-    local a = if 0 != x && 1 <= y { x div x + y div y } else { 0 };
-    local r = { k: 1, x: };
-    local rg = 0..<10;
-    local rg_open = 0..;
-    local inf = x ~plus~ y;
-    local mc_pun = x.m(y:);
-    local wf = r with facet(x, y:);
-    local wu = r with { k = x };
-    local st = { 1, 2 };
-    local mp = { 1 -> 2 };
-    local si = "x=${x}";
-    local lm = (z: int = 1) -> z;
-    local fr = for i in 0..<2 where i >= 0 { i };
-    local fr2 = for i in 0..<2 { i };
-    local pb = true &&& true;
-    local lp = loop {
+    a = if 0 != x && 1 <= y { x div x + y div y } else { 0 };
+    r = { k: 1, x: };
+    rg = 0..<10;
+    rg_open = 0..;
+    inf = x ~plus~ y;
+    mc_pun = x.m(y:);
+    wf = r with facet(x, y:);
+    wu = r with { k = x };
+    st = { 1, 2 };
+    mp = { 1 -> 2 };
+    si = "x=${x}";
+    lm = (z: int = 1) -> z;
+    fr = for i in 0..<2 where i >= 0 { i };
+    fr2 = for i in 0..<2 { i };
+    pb = true &&& true;
+    lp = loop {
         initial k: int = 0;
         initial idp[j in 0..<2] = j;
         initial fb::frames[0].v = 1;
@@ -550,11 +550,11 @@ wf_all_subtrees(x: int, y: int) -> bool = {
     nested_fn(z: int) -> int = z;
     nested_dp[i in 0..<2] = i;
     type LocalT = int;
-    local mt = match x {
+    mt = match x {
         (#a | #b) -> true,
         _ -> true,
     };
-    local unused = (a, rg, rg_open, inf, mc_pun, wf, wu, st, mp, si, lm, fr, fr2, pb, lp);
+    unused = (a, rg, rg_open, inf, mc_pun, wf, wu, st, mp, si, lm, fr, fr2, pb, lp);
     mt && (#e else _ -> true)
 };
 "#;

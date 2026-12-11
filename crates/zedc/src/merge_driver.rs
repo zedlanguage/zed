@@ -48,11 +48,7 @@ pub(crate) fn cmd_merge_driver(args: MergeDriverArgs) -> Result<String> {
     let (_, base_src) = read_source(&args.base)?;
     let (_, ours_src) = read_source(&args.ours)?;
     let (_, theirs_src) = read_source(&args.theirs)?;
-    let mode = if args.dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
+    let mode = crate::syntax_mode_flag(args.dot_assign);
     let result = merge_three_way_sources(&base_src, &ours_src, &theirs_src, mode)?;
     let dest = args.output.unwrap_or(args.ours);
     write_bytes(&dest, result.merged_text.as_bytes())?;

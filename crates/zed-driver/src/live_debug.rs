@@ -41,7 +41,7 @@ impl Default for LiveDebugConfig {
     fn default() -> Self {
         Self {
             nan_origin: NanOriginConfig::disabled(),
-            syntax_mode: SyntaxMode::Legacy,
+            syntax_mode: SyntaxMode::DotAssign,
             port_caps: PortCaps::stdio(),
         }
     }

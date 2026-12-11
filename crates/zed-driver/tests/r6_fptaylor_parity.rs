@@ -237,7 +237,7 @@ biquad(x: f32[-0.5..=0.5], y: f32[-0.5..=0.5]) -> f32 =
     let fixed_src = format!(
         r#"
 q_mul(a: int, b: int) -> int = {{
-    local p = a * b;
+    p = a * b;
     if p >= 0 {{ (p + {half_s}) / {scale} }} else {{ (p - {half_s}) / {scale} }}
 }};
 biquad_q(x: int, y: int) -> int = q_mul({c_half}, x) + q_mul({c_quarter}, y);

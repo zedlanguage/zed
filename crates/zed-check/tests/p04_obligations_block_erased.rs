@@ -17,7 +17,7 @@ use zed_check::{CheckConfig, check_unit_with_config, standard_prelude_with_colle
 use zed_intern::Interner;
 use zed_resolve::resolve_unit;
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -40,7 +40,7 @@ fn run_obligations(src: &str) -> zed_check::obligations::ObligationsReport {
 
 fn check_blocks(src: &str) -> Vec<String> {
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
     assert!(
         parsed.errors.is_empty(),
         "parse errors: {:?}",
@@ -251,7 +251,7 @@ hex_comm(x: int) -> bool = (x + 0x10) == (0x10 + x);
 @law
 blk_paren(x: int) -> bool = ({ x + 0 }) == ({ x + 0 });
 @law
-blk_nonempty(x: int) -> bool = ({ local t = x; t }) == ({ local t = x; t });
+blk_nonempty(x: int) -> bool = ({ t = x; t }) == ({ t = x; t });
 @law
 vanish_4(x: int) -> bool = (x * (x - 1) * (x - 2) * (x + 1)) == 0;
 @law
@@ -392,7 +392,7 @@ fn p1_5_nested_erased_structs_and_aliases_are_audited() -> TestRes {
 f() -> int {
     @erased(g)
     struct Local { g: int, x: int }
-    local s: Local = Local(g: 1, x: 2);
+    s: Local = Local(g: 1, x: 2);
     s.g
 }
 ";
@@ -419,7 +419,7 @@ f() -> int {
 f() -> int {
     @erased(g)
     struct LocalImp { g: int = readLine(), x: int = 1 }
-    local s: LocalImp = LocalImp(x: 2);
+    s: LocalImp = LocalImp(x: 2);
     s.x
 }
 ";
@@ -440,7 +440,7 @@ f() -> int {
     @erased(g)
     struct LocalOk { g: int = 1, x: int = 2 }
     type AliasOk = LocalOk;
-    local s: AliasOk = LocalOk(g: 3, x: 4);
+    s: AliasOk = LocalOk(g: 3, x: 4);
     @ensure(s.g >= 0)
     s.x
 }

@@ -207,7 +207,7 @@ fn absorbing_traps_four_way_differential_parity() -> TestRes {
         ),
         (
             "sub_self_trap",
-            "f(d: int) -> int | #divByZero = { local q = 1 div d; q - q };\nmain() -> int | #divByZero = f(0);\n",
+            "f(d: int) -> int | #divByZero = { q = 1 div d; q - q };\nmain() -> int | #divByZero = f(0);\n",
         ),
     ];
     let cfg = OracleConfig::default();

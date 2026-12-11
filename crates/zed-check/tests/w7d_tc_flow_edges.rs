@@ -130,8 +130,8 @@ Box.make_getter() -> (bool -> int) = (c: bool) -> {
     0
 };
 nested_lambdas() -> Utf8String = {
-    local f = (c: bool) -> {
-        local g = (d: bool) -> { if d { return 10; }; 20 };
+    f = (c: bool) -> {
+        g = (d: bool) -> { if d { return 10; }; 20 };
         if c { return g(true); };
         g(false)
     };
@@ -139,10 +139,10 @@ nested_lambdas() -> Utf8String = {
     \"ok\"
 };
 bare_and_multi(c: bool) -> int = {
-    local u: bool -> () = (b: bool) -> { if b { return; }; () };
-    local p: bool -> (int, int) = (b: bool) -> { if b { return 1, 2; }; (3, 4) };
+    u: bool -> () = (b: bool) -> { if b { return; }; () };
+    p: bool -> (int, int) = (b: bool) -> { if b { return 1, 2; }; (3, 4) };
     _ = u(c);
-    local a, b = p(c);
+    a, b = p(c);
     a + b
 };
 unannotated_outer(c: bool) = { if c { return \"hi\"; }; 42 };
@@ -177,7 +177,7 @@ diverging_if_tail(c: bool) -> int = { if c { return 1; } else { return 2; }; _ =
     );
 
     let run_src = "\
-f(c: bool) -> int = { local g: bool -> int = (b: bool) -> { if b { return 7; }; 9 }; g(c) };
+f(c: bool) -> int = { g: bool -> int = (b: bool) -> { if b { return 7; }; 9 }; g(c) };
 main() -> int = f(true) + f(false);
 ";
     assert_eq!(eval_main(run_src)?, Value::Int(Int::from(16)));
@@ -205,7 +205,7 @@ _, _ = 99;
         "{diags:?}"
     );
 
-    let fallible = "f(m: Map(int, (int, int))) -> int = { local a, b = m[0]; a + b };";
+    let fallible = "f(m: Map(int, (int, int))) -> int = { a, b = m[0]; a + b };";
     let mut i2 = Interner::new();
     let (_, _, t2) = check_module_source(FileId(0), fallible, &mut i2);
     assert_eq!(t2.diags.as_slice().len(), 1, "{:?}", t2.diags.as_slice());
@@ -213,13 +213,13 @@ _, _ = 99;
 
     let valid = "\
 pick(c: bool) -> int = {
-    local a, _ = (10, 20);
-    local x, y = if c { (1, 2) } else { (3, 4) };
+    a, _ = (10, 20);
+    x, y = if c { (1, 2) } else { (3, 4) };
     a + x + y
 };
 nested_atom(c: bool) -> int | #err = {
-    local t: (int | #err, Utf8String) | (int, Utf8String) = if c { (#err, \"a\") } else { (5, \"b\") };
-    local v, _ = t;
+    t: (int | #err, Utf8String) | (int, Utf8String) = if c { (#err, \"a\") } else { (5, \"b\") };
+    v, _ = t;
     v
 };
 main() -> int = pick(true) + pick(false);
@@ -240,9 +240,9 @@ fn c4_12_block_local_decls_checking_closures_and_elaboration() -> TestRes {
     let src_valid = "\
 struct S { v: int }
 run_all(n: int) -> int = {
-    local a = 1;
-    local b: int = 2;
-    local c, d = (3, 4);
+    a = 1;
+    b: int = 2;
+    c, d = (3, 4);
     type Pair = (int, int);
     struct LocalBox { x: int = 1 }
     sig: int -> int;
@@ -254,17 +254,17 @@ run_all(n: int) -> int = {
     add_cap(x: int = 5) -> int = x + a + b + c + d test { 1 -> 11 }
     unann_ret(flag: bool) = { if flag { return 10; }; 20 };
     fact(k: int) -> int = if k <= 1 { 1 } else { k * fact(k - 1) };
-    local p: Pair = (add_cap(n), unann_ret(true));
-    local p0, p1 = p;
-    local lb = LocalBox(x: 2);
+    p: Pair = (add_cap(n), unann_ret(true));
+    p0, p1 = p;
+    lb = LocalBox(x: 2);
     p0 + p1 + lb.x + fact(5)
 };
 closure_captures_local_decls(outer: int) -> int = {
-    local f: int -> int = (y: int) -> {
-        local k = outer + y;
+    f: int -> int = (y: int) -> {
+        k = outer + y;
         @log k + 1;
-        helper(z: int = outer) -> int = k + z;
         type T = int;
+        helper(z: T = outer) -> int = k + z;
         helper(1)
     };
     f(2)
@@ -281,8 +281,8 @@ closure_captures_local_decls(outer: int) -> int = {
 
     let elab_src = "\
 fact_local(n: int) -> int = {
-    local base = 1;
-    local p, q = (2, 3);
+    base = 1;
+    p, q = (2, 3);
     @log base + p;
     @ensure(true);
     type MyInt = int;
@@ -291,11 +291,11 @@ fact_local(n: int) -> int = {
     add_outer(n) + fact(n)
 };
 nested_closure(outer: int) -> int = {
-    local f: int -> int = (y: int) -> {
-        local k = outer + y;
+    f: int -> int = (y: int) -> {
+        k = outer + y;
         @log k + 1;
         type T = int;
-        helper(z: int = outer) -> int = k + z;
+        helper(z: T = outer) -> int = k + z;
         helper(10)
     };
     f(3)
@@ -388,8 +388,8 @@ test_all(x: int[0..=10]) -> int = {
 map_union(c: bool) -> Map(int, Utf8String) = Map(if c { (1, \"a\") } else { (2, \"b\") });
 map_bubble(m: Map(int, (int, Utf8String))) -> Map(int, Utf8String) | #notFound = Map(m[0]);
 concat_both(c: bool) -> int = {
-    local a = (if c { [1] } else { [2, 3] }) ++ [4];
-    local b = [0] ++ (if c { [1] } else { [2, 3] });
+    a = (if c { [1] } else { [2, 3] }) ++ [4];
+    b = [0] ++ (if c { [1] } else { [2, 3] });
     a.len() + b.len()
 };
 ";
@@ -412,7 +412,7 @@ concat_both(c: bool) -> int = {
     let cone_src = "\
 k = 1;
 f(m: Map(int, int)) -> int = {
-    @note local z = k;
+    @note z = k;
     type T = int;
     g(x: int = k) -> int = x;
     _ = m[k] else #notFound -> k;

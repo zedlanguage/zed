@@ -762,17 +762,17 @@ fn r7_par_fork_all_cancel_spec_and_dag_4way_differential_parity() -> TestRes {
     // 5. Full source-to-planner 4-way differential check on Zed `&&&`/`|||` + `if`.
     let src = r#"
 heavy(n: int) -> int = {
-    local sim = loop i {
+    sim = loop i {
         while i < n;
-        initial acc = 0;
+        initial .acc = 0;
         acc' = acc + i;
     };
     sim.acc
 };
 
 main() -> (bool, int) = {
-    local ok = (heavy(20) > 10) &&& (heavy(30) > 10);
-    local v = if ok { heavy(25) } else { 0 };
+    ok = (heavy(20) > 10) &&& (heavy(30) > 10);
+    v = if ok { heavy(25) } else { 0 };
     (ok, v)
 };
 "#;

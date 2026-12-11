@@ -320,3 +320,152 @@ fn expression_level_capability_annotation_requires_grant() -> TestRes {
     assert!(run_dep_grant_check(src, Some("dep: clock;"))?.is_empty());
     Ok(())
 }
+
+#[test]
+fn non_zero_arity_user_pmu_overload_does_not_falsely_demand_pmu_port() -> TestRes {
+    let run_check =
+        |helper_src: &str, dep_src: &str| -> Result<Vec<GrantViolation>, Box<dyn Error>> {
+            let mut interner = StringInterner::new();
+            let helper_p = parse_module(FileId(0), helper_src, &mut interner);
+            assert!(helper_p.errors.is_empty(), "helper: {:?}", helper_p.errors);
+            let dep_p = parse_module(FileId(1), dep_src, &mut interner);
+            assert!(dep_p.errors.is_empty(), "dep: {:?}", dep_p.errors);
+            let root_p = parse_module(
+                FileId(2),
+                "import dep;\nmain() -> int = dep.go();\n",
+                &mut interner,
+            );
+            assert!(root_p.errors.is_empty(), "root: {:?}", root_p.errors);
+
+            let mut graph = UnitGraph::new();
+            let u_helper = graph.add_unit(vec![interner.intern("helper")]);
+            let u_dep = graph.add_unit(vec![interner.intern("dep")]);
+            let u_root = graph.add_unit(vec![interner.intern("main")]);
+            let mut prelude = prelude_with_cap_builtins(&mut interner);
+            for pmu_fn in ["pmu_open", "heap_alloc_bytes", "heap_live_objects"] {
+                prelude.add_func(interner.intern(pmu_fn));
+            }
+            let ws = resolve_workspace(
+                &mut graph,
+                &[
+                    WorkspaceUnitInput {
+                        unit: u_helper,
+                        arena: &helper_p.arena,
+                        top_decls: &helper_p.top_decls,
+                    },
+                    WorkspaceUnitInput {
+                        unit: u_dep,
+                        arena: &dep_p.arena,
+                        top_decls: &dep_p.top_decls,
+                    },
+                    WorkspaceUnitInput {
+                        unit: u_root,
+                        arena: &root_p.arena,
+                        top_decls: &root_p.top_decls,
+                    },
+                ],
+                &interner,
+                &prelude,
+            );
+            let helper_path = vec!["helper".to_owned()];
+            let dep_path = vec!["dep".to_owned()];
+            let root_path = vec!["main".to_owned()];
+            let inputs = [
+                UnitGrantInput {
+                    unit: u_helper,
+                    path: &helper_path,
+                    arena: &helper_p.arena,
+                    top_decls: &helper_p.top_decls,
+                    package_id: 1,
+                    own_manifest: None,
+                    is_dependency: true,
+                    is_prelude: false,
+                },
+                UnitGrantInput {
+                    unit: u_dep,
+                    path: &dep_path,
+                    arena: &dep_p.arena,
+                    top_decls: &dep_p.top_decls,
+                    package_id: 1,
+                    own_manifest: None,
+                    is_dependency: true,
+                    is_prelude: false,
+                },
+                UnitGrantInput {
+                    unit: u_root,
+                    path: &root_path,
+                    arena: &root_p.arena,
+                    top_decls: &root_p.top_decls,
+                    package_id: 0,
+                    own_manifest: None,
+                    is_dependency: false,
+                    is_prelude: false,
+                },
+            ];
+            Ok(check_package_grants(
+                u_root,
+                None,
+                GrantPolicy::DependenciesOnly,
+                &graph,
+                &ws,
+                &inputs,
+                &interner,
+            ))
+        };
+
+    let helper = concat!(
+        "heap_alloc_bytes(a: int, b: int) -> int = a + b;\n",
+        "heap_live_objects(a: int) -> int = a;\n",
+        "pmu_open(a: int) -> int = a;\n",
+    );
+    // 1. Imported 1-/2-arg user functions colliding with 0-arg prelude PMU builtins must NOT demand `port(Pmu)`.
+    let ok_dep = concat!(
+        "import helper.{heap_alloc_bytes, heap_live_objects, pmu_open};\n",
+        "go() -> int = heap_alloc_bytes(1, 2) + heap_live_objects(3) + pmu_open(4);\n",
+    );
+    let viols_ok = run_check(helper, ok_dep)?;
+    assert!(
+        viols_ok.is_empty(),
+        "false-positive Pmu demand: {viols_ok:?}"
+    );
+
+    // 2. Negative control: 0-arg call in the same overload set STILL demands `port(Pmu)`.
+    let pmu_dep = concat!(
+        "import helper.{heap_alloc_bytes};\n",
+        "go() -> int = heap_alloc_bytes();\n",
+    );
+    let viols_pmu = run_check(helper, pmu_dep)?;
+    assert_eq!(viols_pmu.len(), 1, "expected Pmu demand: {viols_pmu:?}");
+    assert_eq!(viols_pmu[0].capability, Capability::Port("Pmu".to_owned()));
+
+    // 3. Negative control: non-empty args WITHOUT any user def still fails closed and demands `port(Pmu)`.
+    let no_user_dep = "go() -> int = heap_alloc_bytes(1);\n";
+    let viols_no_user = run_check("unused() -> int = 0;\n", no_user_dep)?;
+    assert_eq!(
+        viols_no_user.len(),
+        1,
+        "expected fail-closed Pmu: {viols_no_user:?}"
+    );
+    assert_eq!(
+        viols_no_user[0].capability,
+        Capability::Port("Pmu".to_owned())
+    );
+
+    // 4. Transitive capabilities of the non-zero-arg user callee are still propagated without false Pmu.
+    let cap_helper = "heap_alloc_bytes(a: int) -> int = clock() + a;\n";
+    let cap_dep = concat!(
+        "import helper.{heap_alloc_bytes};\n",
+        "go() -> int = heap_alloc_bytes(7);\n",
+    );
+    let viols_cap = run_check(cap_helper, cap_dep)?;
+    assert_eq!(
+        viols_cap.len(),
+        1,
+        "expected only Clock demand: {viols_cap:?}"
+    );
+    assert_eq!(
+        viols_cap[0].capability,
+        Capability::Port("Clock".to_owned())
+    );
+    Ok(())
+}

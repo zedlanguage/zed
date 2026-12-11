@@ -769,7 +769,7 @@ fn run_rust_r6_baseline() {
     let mut interner = Interner::new();
     let p_bad = parse_module(
         FileId(0),
-        "side(out: int) -> int = { out <- 1; 0 };\nstruct BadDef { x: int = side(1) }\nf() -> int = { @erased local b = BadDef(); 0 };\n",
+        "side(out: int) -> int = { out <- 1; 0 };\nstruct BadDef { x: int = side(1) }\nf() -> int = { @erased b = BadDef(); 0 };\n",
         &mut interner,
     );
     assert!(p_bad.errors.is_empty());
@@ -782,7 +782,7 @@ fn run_rust_r6_baseline() {
     );
     let p_ok = parse_module(
         FileId(1),
-        "side(out: int) -> int = { out <- 1; 0 };\nstruct BadDef { x: int = side(1) }\nf() -> int = { @erased local b = BadDef(x: 5); 0 };\n",
+        "side(out: int) -> int = { out <- 1; 0 };\nstruct BadDef { x: int = side(1) }\nf() -> int = { @erased b = BadDef(x: 5); 0 };\n",
         &mut interner,
     );
     assert!(p_ok.errors.is_empty());

@@ -88,8 +88,8 @@ struct positional { positional: int }
 type positional_t = positional;
 positional_fn(positional: int, extra: int = 1) -> int = positional + extra;
 main() -> int = {
-    local p = positional(positional: 5);
-    local positional = 10;
+    p = positional(positional: 5);
+    positional = 10;
     positional_fn(positional:) + positional_fn(positional: 2, extra: 3) + p.positional
 };
 "#;
@@ -106,20 +106,20 @@ struct Vec2 { x: int, y: int }
 Vec2.scale(factor: int, bias: int = 0) -> int = this.x * factor + this.y + bias;
 
 main() -> int = {
-    local a = 10;
-    local b = 3;
-    local p = Vec2(x: 4, y: 5);
-    local arr = [1, 2, 3, 4];
-    local arr2 = arr.set(value: 99, index: 0);
-    local sl = arr2.slice(end: 3, start: 1);
-    local sc = sl.scan(f: (acc: int, v: int) -> acc + v, init: 0);
-    local inc = (n: int) -> n + 1;
-    local mapped1 = sc.map(f: inc);
-    local mapped2 = mapped1.map(inc:);
-    local r1 = sub(10, 3) + sub(a: 10, b: 3) + sub(b: 3, a: 10) + sub(10, b: 3) + sub(b:, a:);
-    local r2 = 10.sub(3) + 10.sub(b: 3);
-    local r3 = p.scale(2) + p.scale(2, bias: 1) + p.scale(bias: 1, factor: 2);
-    local r4 = tri(1) + tri(1, c: 5) + tri(c: 5, a: 1);
+    a = 10;
+    b = 3;
+    p = Vec2(x: 4, y: 5);
+    arr = [1, 2, 3, 4];
+    arr2 = arr.set(value: 99, index: 0);
+    sl = arr2.slice(end: 3, start: 1);
+    sc = sl.scan(f: (acc: int, v: int) -> acc + v, init: 0);
+    inc = (n: int) -> n + 1;
+    mapped1 = sc.map(f: inc);
+    mapped2 = mapped1.map(inc:);
+    r1 = sub(10, 3) + sub(a: 10, b: 3) + sub(b: 3, a: 10) + sub(10, b: 3) + sub(b:, a:);
+    r2 = 10.sub(3) + 10.sub(b: 3);
+    r3 = p.scale(2) + p.scale(2, bias: 1) + p.scale(bias: 1, factor: 2);
+    r4 = tri(1) + tri(1, c: 5) + tri(c: 5, a: 1);
     r1 + r2 + r3 + r4 + mapped2.len
 };
 "#;
@@ -155,7 +155,7 @@ fn call_site_positional_after_named_and_duplicate_arg_diagnostics() -> TestRes {
         ),
         (
             "pos_alias",
-            "ov(a: int, b: int) -> int = a + b;\nov(a: Utf8String, b: int) -> int = b;\nmain() -> int = { local g = ov; g(a: 1, 2) };\n",
+            "ov(a: int, b: int) -> int = a + b;\nov(a: Utf8String, b: int) -> int = b;\nmain() -> int = { g = ov; g(a: 1, 2) };\n",
         ),
         (
             "pos_builtin",
@@ -407,20 +407,20 @@ sel_b: (b: int) -> int = ov;
 top_pair: ((a: int, b: int) -> int, int) = (sub, 1);
 top_cb, _ = top_pair;
 main(flag: bool) -> int = {
-    local loc_ok: (x: int, y: int) -> int = sub;
-    local rec = { op: sub };
-    local nested = { inner: { op: sub } };
-    local { op } = rec;
-    local rec_upd = rec with { op = add_xy };
-    local bx = Box(op: sub);
-    local bd = BoxDef();
-    local (tcb, _) = top_pair;
-    local joined_same = if flag { sub } else { g_exact };
-    local joined_diff = if flag { sub } else { add_xy };
-    local m_same = match flag { true -> sub, false -> g_exact };
-    local ho = (a: int, f: (int) -> int) -> f(a);
-    local v_bidir = ho(f: x -> x + 1, a: 5);
-    local lfn(cb: (a: int, b: int) -> int = sub) -> (a: int, b: int) -> int = cb;
+    loc_ok: (x: int, y: int) -> int = sub;
+    rec = { op: sub };
+    nested = { inner: { op: sub } };
+    { op } = rec;
+    rec_upd = rec with { op = add_xy };
+    bx = Box(op: sub);
+    bd = BoxDef();
+    (tcb, _) = top_pair;
+    joined_same = if flag { sub } else { g_exact };
+    joined_diff = if flag { sub } else { add_xy };
+    m_same = match flag { true -> sub, false -> g_exact };
+    ho = (a: int, f: (int) -> int) -> f(a);
+    v_bidir = ho(f: x -> x + 1, a: 5);
+    lfn(cb: (a: int, b: int) -> int = sub) -> (a: int, b: int) -> int = cb;
     apply() + apply(op: add_xy) + apply(op:) + (Box(op:).op)(b: 1, a: 2)
         + ho_apply(ho_consumer) + g_wild_l(10, b: 3) + g_wild_r(10, 3) + g_unnamed(10, 3)
         + g_override_ok(a: 3, b: 10) + make_op(flag)(b: 3, a: 10) + make_inferred()(b: 3, a: 10)
@@ -456,7 +456,7 @@ fn arrow_name_overlap_negative_matrix_binds_returns_and_calls() -> TestRes {
         ),
         (
             "s2_local_swap",
-            "sub(a: int, b: int) -> int = a - b;\nmain() -> int = { local g: (b: int, a: int) -> int = sub; g(b: 1, a: 2) };\n",
+            "sub(a: int, b: int) -> int = a - b;\nmain() -> int = { g: (b: int, a: int) -> int = sub; g(b: 1, a: 2) };\n",
         ),
         (
             "s3_body_swap",
@@ -468,7 +468,7 @@ fn arrow_name_overlap_negative_matrix_binds_returns_and_calls() -> TestRes {
         ),
         (
             "s3_lfn_swap",
-            "sub(a: int, b: int) -> int = a - b;\nmain() -> int = { local mk() -> (b: int, a: int) -> int = sub; mk()(b: 1, a: 2) };\n",
+            "sub(a: int, b: int) -> int = a - b;\nmain() -> int = { mk() -> (b: int, a: int) -> int = sub; mk()(b: 1, a: 2) };\n",
         ),
         (
             "s4_direct_swap",
@@ -488,7 +488,7 @@ fn arrow_name_overlap_negative_matrix_binds_returns_and_calls() -> TestRes {
         ),
         (
             "s5_ldef_swap",
-            "sub(a: int, b: int) -> int = a - b;\nmain() -> int = { local apply(op: (b: int, a: int) -> int = sub) -> int = op(b: 1, a: 2); apply() };\n",
+            "sub(a: int, b: int) -> int = a - b;\nmain() -> int = { apply(op: (b: int, a: int) -> int = sub) -> int = op(b: 1, a: 2); apply() };\n",
         ),
     ];
     for &(tag, src) in neg_cases {
@@ -510,7 +510,7 @@ fn arrow_name_overlap_negative_matrix_structs_puns_tuples_and_branches() -> Test
         ),
         (
             "s6_with_swap",
-            "sub(a: int, b: int) -> int = a - b;\nflip(b: int, a: int) -> int = b - a;\nmain() -> int = { local r = { op: sub }; local r2 = r with { op = flip }; (r2.op)(1, 2) };\n",
+            "sub(a: int, b: int) -> int = a - b;\nflip(b: int, a: int) -> int = b - a;\nmain() -> int = { r = { op: sub }; r2 = r with { op = flip }; (r2.op)(1, 2) };\n",
         ),
         (
             "s7_ov_swap",
@@ -519,15 +519,15 @@ fn arrow_name_overlap_negative_matrix_structs_puns_tuples_and_branches() -> Test
         // P0-2 regressions: punned args on direct call, indirect HOF call, and struct ctor!
         (
             "p02_pun_direct",
-            "sub_ba(b: int, a: int) -> int = b - a;\napply(op: (a: int, b: int) -> int) -> int = op(a: 1, b: 2);\nmain() -> int = { local op = sub_ba; apply(op:) };\n",
+            "sub_ba(b: int, a: int) -> int = b - a;\napply(op: (a: int, b: int) -> int) -> int = op(a: 1, b: 2);\nmain() -> int = { op = sub_ba; apply(op:) };\n",
         ),
         (
             "p02_pun_indirect",
-            "sub_ba(b: int, a: int) -> int = b - a;\nrun(h: (op: (a: int, b: int) -> int) -> int) -> int = { local op = sub_ba; h(op:) };\n",
+            "sub_ba(b: int, a: int) -> int = b - a;\nrun(h: (op: (a: int, b: int) -> int) -> int) -> int = { op = sub_ba; h(op:) };\n",
         ),
         (
             "p02_pun_ctor",
-            "sub_ba(b: int, a: int) -> int = b - a;\nstruct Box { op: (a: int, b: int) -> int }\nmain() -> int = { local op = sub_ba; (Box(op:).op)(a: 1, b: 2) };\n",
+            "sub_ba(b: int, a: int) -> int = b - a;\nstruct Box { op: (a: int, b: int) -> int }\nmain() -> int = { op = sub_ba; (Box(op:).op)(a: 1, b: 2) };\n",
         ),
         // P0-3 regressions: tuple literal top-level/local shape check & destructured cb mismatch!
         (
@@ -536,7 +536,7 @@ fn arrow_name_overlap_negative_matrix_structs_puns_tuples_and_branches() -> Test
         ),
         (
             "p03_local_tuple",
-            "sub_ba(b: int, a: int) -> int = b - a;\nmain() -> int = { local pair: ((a: int, b: int) -> int, int) = (sub_ba, 1); local (_, v) = pair; v };\n",
+            "sub_ba(b: int, a: int) -> int = b - a;\nmain() -> int = { pair: ((a: int, b: int) -> int, int) = (sub_ba, 1); (_, v) = pair; v };\n",
         ),
     ];
     for &(tag, src) in neg_cases {
@@ -549,13 +549,13 @@ fn arrow_name_overlap_negative_matrix_structs_puns_tuples_and_branches() -> Test
     );
     assert_has_code(
         "joined_diff_branch_unnamed",
-        "f1(a: int, b: int) -> int = a - b;\nf2(x: int, y: int) -> int = x + y;\nmain(c: bool) -> int = { local g = if c { f1 } else { f2 }; g(a: 1, b: 2) };\n",
+        "f1(a: int, b: int) -> int = a - b;\nf2(x: int, y: int) -> int = x + y;\nmain(c: bool) -> int = { g = if c { f1 } else { f2 }; g(a: 1, b: 2) };\n",
         E_UNKNOWN_ARG,
     );
     // P0-3 iterative `SafeField` resolution on optional record.
     assert_clean(
         "p03_safe_field_iter",
-        "sub(a: int, b: int) -> int = a - b;\nmain(flag: bool) -> int = { local opt = if flag { { op: sub } } else { #none }; local f = opt?.op; (f else #none -> sub)(10, 2) };\n",
+        "sub(a: int, b: int) -> int = a - b;\nmain(flag: bool) -> int = { opt = if flag { { op: sub } } else { #none }; f = opt?.op; (f else #none -> sub)(10, 2) };\n",
     );
     Ok(())
 }
@@ -672,7 +672,7 @@ fn large_arity_arrow_compat_join_and_source_check() -> TestRes {
         }
         let _ = write!(big_src, "p{i}: int");
     }
-    big_src.push_str(") -> int = p0 + p19;\nmain() -> int = { local cb = big; big(");
+    big_src.push_str(") -> int = p0 + p19;\nmain() -> int = { cb = big; big(");
     for i in (0..20).rev() {
         if i < 19 {
             big_src.push_str(", ");
@@ -700,19 +700,19 @@ struct DualBox { f1: (a: int, b: int) -> int, f2: (a: int, b: int) -> int }
 type DualRec = { f1: (a: int, b: int) -> int, f2: (a: int, b: int) -> int };
 use_dual(b: DualBox, r: DualRec) -> int = (b.f1)(b: 1, a: 2) + (r.f2)(b: 1, a: 2);
 main() -> int = {
-    local arr = [1, 2, 3];
-    local a2 = arr.push(value: 4);
-    local a3 = a2.set(0, value: 99);
-    local a4 = a3.concat(other: [5]);
-    local f = a4.filter(f: x -> x > 0);
-    local g = f[0] else #outOfBounds -> 0;
-    local rng = 1..<5;
-    local rg = rng.get(index: 1) else #outOfBounds -> 0;
-    local s = Set(1, 2).insert(value: 3);
-    local has = s.contains(value: 1);
-    local m = Map(("a", 1));
-    local mv = m.get(key: "a") else #notFound -> 0;
-    local m2 = m.remove(key: "a");
+    arr = [1, 2, 3];
+    a2 = arr.push(value: 4);
+    a3 = a2.set(0, value: 99);
+    a4 = a3.concat(other: [5]);
+    f = a4.filter(f: x -> x > 0);
+    g = f[0] else #outOfBounds -> 0;
+    rng = 1..<5;
+    rg = rng.get(index: 1) else #outOfBounds -> 0;
+    s = Set(1, 2).insert(value: 3);
+    has = s.contains(value: 1);
+    m = Map(("a", 1));
+    mv = m.get(key: "a") else #notFound -> 0;
+    m2 = m.remove(key: "a");
     if has { g + rg + mv + m2.len } else { 0 }
 };
 "#,

@@ -35,7 +35,7 @@ fn discarded_loose_failure_atoms_are_rejected_against_non_atom_return_and_at_top
         ("wild_bind", "f(x: int) -> int = { _ = 1 div x; 7 };"),
         (
             "tuple_wild",
-            "f(x: int) -> int = { local a, _ = (1, 1 div x); a };",
+            "f(x: int) -> int = { a, _ = (1, 1 div x); a };",
         ),
         ("bare_expr", "f(x: int) -> int = { 1 div x; 7 };"),
         (
@@ -66,7 +66,7 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
         Some(Value::Int(Int::from(7)))
     );
     assert_eq!(
-        eval_kernel("main() -> int = { local a, _ = (10, (1 div 0) else #divByZero -> 0); a };")?,
+        eval_kernel("main() -> int = { a, _ = (10, (1 div 0) else #divByZero -> 0); a };")?,
         Some(Value::Int(Int::from(10)))
     );
 
@@ -85,7 +85,7 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
         Some(Value::Int(Int::from(42)))
     );
     assert_eq!(
-        eval_kernel("main() -> int = ({ local a, _ = (1, 1 div 0); a }) else #divByZero -> 99;")?,
+        eval_kernel("main() -> int = ({ a, _ = (1, 1 div 0); a }) else #divByZero -> 99;")?,
         Some(Value::Int(Int::from(99)))
     );
     assert_eq!(
@@ -103,7 +103,7 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
     // 4. Non-failing inputs continue past the guard and return the block tail.
     assert_eq!(
         eval_kernel(
-            "f(x: int) = { _ = 1 div x; local a, _ = (10, 2 div x); _ = 3 div x; a + 5 };\n\
+            "f(x: int) = { _ = 1 div x; a, _ = (10, 2 div x); _ = 3 div x; a + 5 };\n\
              main() -> int = f(1) else #divByZero -> 0;"
         )?,
         Some(Value::Int(Int::from(15)))
@@ -113,7 +113,7 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
     assert_eq!(
         eval_kernel(
             "main() -> int = \
-             ({ local a, _, _ = (1, 1 div 0, [1][9]); a }) \
+             ({ a, _, _ = (1, 1 div 0, [1][9]); a }) \
              else #divByZero -> 11 else #outOfBounds -> 22;"
         )?,
         Some(Value::Int(Int::from(11)))
@@ -162,11 +162,11 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
     //    must reject dropped loose atoms against `-> int` and propagate them when allowed.
     for bad in [
         "f(x: int | #_) -> int = { _ = x else #divByZero -> 0; 7 };\n",
-        "f(x: int | #_) -> int = { local a, _ = (1, x else #divByZero -> 0); a };\n",
+        "f(x: int | #_) -> int = { a, _ = (1, x else #divByZero -> 0); a };\n",
         "f(x: #_ & !#divByZero) -> int = { _ = x; 7 };\n",
         "type RecAtom = int | #_ | (RecAtom,);\nf(x: RecAtom) -> int = { _ = x; 7 };\n",
         "f(x: Any) -> int = { _ = x; 7 };\n",
-        "f(x: Any) -> int = { local a, _ = (1, x); a };\n",
+        "f(x: Any) -> int = { a, _ = (1, x); a };\n",
         "f(x: !int) -> int = { _ = x; 7 };\n",
         "f(x: !int) -> int = { x; 7 };\n",
         "f(x: int) -> int = { @custom _ = 1 div x; 7 };\n",
@@ -183,10 +183,10 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
 
     let diff_and_annot_ok = concat!(
         "p_diff(x: int | #_) -> int | #_ = { _ = x else #divByZero -> 0; 7 };\n",
-        "p_tup(x: int | #_) -> int | #_ = { local a, _ = (3, x else #divByZero -> 0); a };\n",
+        "p_tup(x: int | #_) -> int | #_ = { a, _ = (3, x else #divByZero -> 0); a };\n",
         "p_annot_w(x: int) -> int | #divByZero = { @custom _ = 1 div x; 7 };\n",
         "p_annot_e(x: int) -> int | #divByZero = { @log 1 div x; 8 };\n",
-        "p_annot_t(x: int) -> int | #divByZero = { @custom local a, _ = (9, 1 div x); a };\n",
+        "p_annot_t(x: int) -> int | #divByZero = { @custom a, _ = (9, 1 div x); a };\n",
         "main() -> int = (\n",
         "    (p_diff(#boom) else _ -> 10) + (p_diff(#divByZero) else _ -> 100)\n",
         "    + (p_tup(#boom) else _ -> 20) + (p_tup(#divByZero) else _ -> 200)\n",
@@ -204,7 +204,7 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
     // 9. Unannotated / atom-carrying discards of `Any` and `!int` propagate failure atoms.
     let top_and_neg_ok = concat!(
         "discard_any(x: Any) = { _ = x; 7 };\n",
-        "discard_any_tuple(x: Any) = { local a, _ = (1, x); a };\n",
+        "discard_any_tuple(x: Any) = { a, _ = (1, x); a };\n",
         "discard_neg(x: !int) = { _ = x; 8 };\n",
         "main() -> int = (\n",
         "    (discard_any(#boom) else _ -> 100)\n",

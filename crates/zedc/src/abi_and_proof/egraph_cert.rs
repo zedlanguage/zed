@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use zed_driver::{
-    CompiledUnit, DiagFormat, MiddleEndLevel, PackageConfig, SyntaxMode, compile_workspace_file,
-};
+use zed_driver::{CompiledUnit, DiagFormat, MiddleEndLevel, PackageConfig, compile_workspace_file};
 use zed_hash::Hasher;
 use zed_verify::Grade;
 use zed_verify::egraph_verify::{
@@ -163,11 +161,7 @@ pub(crate) fn inspect_proof_with_egraph(
 }
 
 fn compile_release_for_egraph(file: &Path, dot_assign: bool) -> Result<CompiledUnit> {
-    let mode = if dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
+    let mode = crate::syntax_mode_flag(dot_assign);
     let ws = compile_workspace_file(
         file,
         PackageConfig {

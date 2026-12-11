@@ -270,8 +270,8 @@ fn interleaved_local_overloads_preserve_self_recursion_and_nested_active_trackin
 struct S0 { x: int }
 struct S1 { x: int }
 main() -> int {
-    local f(a: S0) -> int = f(a);
-    local f(a: S1) -> int = f(a);
+    f(a: S0) -> int = f(a);
+    f(a: S1) -> int = f(a);
     0
 }
 "#,
@@ -286,9 +286,9 @@ struct A { x: int }
 struct B { x: int }
 struct C { x: int }
 main(a: A) -> int {
-    local f(x: A) -> int {
-        local f(y: B) -> int = f(y);
-        local f(z: C) -> int = f(z);
+    f(x: A) -> int {
+        f(y: B) -> int = f(y);
+        f(z: C) -> int = f(z);
         f(x)
     }
     f(a)
@@ -304,8 +304,8 @@ main(a: A) -> int {
 struct A { x: int }
 struct B { x: int }
 main() -> int {
-    local f(x: A) -> int {
-        local f(y: B) -> int = f(y);
+    f(x: A) -> int {
+        f(y: B) -> int = f(y);
         f(x)
     }
     0
@@ -325,7 +325,7 @@ fn tier2_unit_merges_with_tier4_manifest_prelude_and_lazy_two_chain_ufcs_dedups(
 choose(x: bool) -> int = if x { 7 } else { 8 };
 main() -> int = choose(4) + choose(true);
 shadowed() -> int = {
-    local choose(x: bool) -> int = if x { 1 } else { 2 };
+    choose(x: bool) -> int = if x { 1 } else { 2 };
     choose(true)
 };
 ",
@@ -442,7 +442,7 @@ A.tag() -> int = this.v;
 B.tag() -> int = this.v;
 tag(x: int) -> int = x;
 run(a: A, b: B) -> int = {
-    r1 = { local tag(z: bool) -> int = if z { 1 } else { 0 }; a.tag() };
+    r1 = { tag(z: bool) -> int = if z { 1 } else { 0 }; a.tag() };
     r2 = b.tag();
     r1 + r2
 };
@@ -537,7 +537,7 @@ struct Custom { n: int }
 Utf8String(c: Custom) -> Utf8String = "custom";
 use_all(s: Utf8String, t: Tag, c: Custom) -> Utf8String = "${s}:${t}:${c}";
 shadow_local(t: Tag) -> Utf8String = {
-    local Utf8String(x: Tag) -> Utf8String = "local";
+    Utf8String(x: Tag) -> Utf8String = "local";
     Utf8String(t)
 };
 "#;
@@ -629,8 +629,8 @@ shadow_local(t: Tag) -> Utf8String = {
         r#"
 main() -> int {
     f(x: int) -> int = f("hi") + x;
-    local f(s: Utf8String) -> int = s.len();
-    0
+    f(s: Utf8String) -> int = s.len();
+    f(0)
 }
 "#,
     );
@@ -656,8 +656,8 @@ local f(s: Utf8String) -> int = s.len();
 fn r4_n1_forward_local_overload_call_resolves_full_overload_set() {
     let src = r#"
 main() -> int {
-    local f(a: int) -> int = f(true) + a;
-    local f(a: bool) -> int = if a { 7 } else { 0 };
+    f(a: int) -> int = f(true) + a;
+    f(a: bool) -> int = if a { 7 } else { 0 };
     f(1)
 }
 "#;
@@ -711,8 +711,8 @@ fn annotated_local_fn_forward_call_unused_neg_control_and_overloads() {
     let (i_fwd, res_fwd) = resolve_src(
         r#"
 main() -> int {
-    local caller(x: int) -> int = f(x) + 1;
-    @inline local f(x: int) -> int = x * 2;
+    caller(x: int) -> int = f(x) + 1;
+    @inline f(x: int) -> int = x * 2;
     caller(5)
 }
 "#,
@@ -739,7 +739,7 @@ main() -> int {
     let (i_dead, res_dead) = resolve_src(
         r#"
 main() -> int {
-    @inline local dead(n: int) -> int = if n <= 0 { 0 } else { dead(n - 1) };
+    @inline dead(n: int) -> int = if n <= 0 { 0 } else { dead(n - 1) };
     42
 }
 "#,
@@ -754,9 +754,9 @@ main() -> int {
     // Overloaded `@inline local f` forward-called from an earlier local function resolves to both arms.
     let src_ov = r#"
 main() -> int {
-    local caller() -> int = f(1) + f("hi");
-    @inline local f(x: int) -> int = x + 1;
-    @inline local f(s: Utf8String) -> int = s.len;
+    caller() -> int = f(1) + f("hi");
+    @inline f(x: int) -> int = x + 1;
+    @inline f(s: Utf8String) -> int = s.len;
     caller()
 }
 "#;

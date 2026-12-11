@@ -10,21 +10,21 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const TUPLE: &str = r"
 sq(m: Map((int[0..], int[0..]), int)) -> Map((int, int), int) = m.rekey(k -> (k[0], k[1] ^ 2));
 main() -> int = {
-    local r = sq(Map(((1, 2), 10), ((3, 4), 20)));
+    r = sq(Map(((1, 2), 10), ((3, 4), 20)));
     r[(3, 16)] else #notFound -> 0
 };";
 
 const SIGNED: &str = r"
 sq(m: Map((int[0..], int), int)) -> Map((int, int), int) = m.rekey(k -> (k[0], k[1] ^ 2));
 main() -> int = {
-    local r = sq(Map(((1, 2), 10), ((3, -4), 20), ((3, 4), 30)));
+    r = sq(Map(((1, 2), 10), ((3, -4), 20), ((3, 4), 30)));
     r[(3, 16)] else #notFound -> 0
 };";
 
 const SCALAR: &str = r"
 sq(m: Map(int[0..], int)) -> Map(int, int) = m.rekey(k -> k ^ 2);
 main() -> int = {
-    local r = sq(Map((2, 10), (3, 20)));
+    r = sq(Map((2, 10), (3, 20)));
     r[9] else #notFound -> 0
 };";
 
@@ -33,14 +33,14 @@ main() -> int = {
 const SUBSET: &str = r"
 sq(m: Map((int[0..], int, int[1..=1]), int)) -> Map((int, int, int), int) = m.rekey(k -> (k[0] ^ 2, k[1], k[1] ^ 2));
 main() -> int = {
-    local r = sq(Map(((1, 2, 1), 10), ((3, -4, 1), 20)));
+    r = sq(Map(((1, 2, 1), 10), ((3, -4, 1), 20)));
     r[(9, -4, 16)] else #notFound -> 0
 };";
 
 const NORMALIZED: &str = r"
 sq(m: Map((int, int[0..]), int)) -> Map((int, int), int) = m.rekey(k -> (k[0], (k[1] + 0) ^ 2));
 main() -> int = {
-    local r = sq(Map(((1, 2), 10), ((3, 4), 20)));
+    r = sq(Map(((1, 2), 10), ((3, 4), 20)));
     r[(3, 16)] else #notFound -> 0
 };";
 

@@ -267,13 +267,14 @@ pub fn handle_mcp_patch_apply(req_json: &str, session: &mut McpPatchSession) -> 
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
     let syntax_mode = if args
-        .get("dot_assign")
+        .get("legacy")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false)
+        || args.get("dot_assign").and_then(JsonValue::as_bool) == Some(false)
     {
-        SyntaxMode::DotAssign
-    } else {
         SyntaxMode::Legacy
+    } else {
+        SyntaxMode::DotAssign
     };
     let edits = parse_edits_array(args.get("edits"))?;
     let req = PatchApplyRequest {

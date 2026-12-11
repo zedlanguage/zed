@@ -525,9 +525,9 @@ check_small(x: int) -> bool = x < 3;
 secret_bounds(k: int with taint("secret")) -> bool = (k > 0) &&& (k < 100);
 
 eval_par(a: int, b: int, k: int with taint("secret")) -> int = {
-    local p1 = check_pos(a) &&& check_small(b) &&& (a > 0);
-    local p2 = check_pos(-a) ||| check_small(b) ||| false;
-    local p3 = secret_bounds(k);
+    p1 = check_pos(a) &&& check_small(b) &&& (a > 0);
+    p2 = check_pos(-a) ||| check_small(b) ||| false;
+    p3 = secret_bounds(k);
     (if p1 { 10 } else { 0 }) + (if p2 { 20 } else { 0 }) + (if p3 { 30 } else { 0 })
 };
 

@@ -118,7 +118,7 @@ main() = omit_ret(10);
     //     and `verify_differential` error path coverage.
     assert_4way(
         "r4_surf_fuel_nonrec_trivial",
-        "@fuel(1) trivial(x: int) -> int = { local s = 0..=x; local r = { a: x } with { a = x + 1 }; if s.len > 0 { r.a } else { 0 } }; main() -> int = trivial(3);",
+        "@fuel(1) trivial(x: int) -> int = { s = 0..=x; r = { a: x } with { a = x + 1 }; if s.len > 0 { r.a } else { 0 } }; main() -> int = trivial(3);",
         "int:4",
     )?;
     assert!(
@@ -159,7 +159,7 @@ main() -> int | #fuelExhausted = ping(5);
 @fuel(3) count_loop(n: int) -> int | #fuelExhausted =
     loop t {
         while t < n;
-        initial s = 0;
+        initial .s = 0;
         s' = s + t + 1;
     }.s;
 main() -> int | #fuelExhausted = count_loop(4);
@@ -170,7 +170,7 @@ main() -> int | #fuelExhausted = count_loop(4);
 @fuel(3) count_loop(n: int) -> int | #fuelExhausted =
     loop t {
         while t < n;
-        initial s = 0;
+        initial .s = 0;
         s' = s + t + 1;
     }.s;
 main() -> int | #fuelExhausted = count_loop(5);
@@ -206,7 +206,7 @@ main() -> (int, int) = (
     //     and `verify_differential` error path coverage.
     assert_4way(
         "r4_surf_fuel_nonrec_trivial",
-        "@fuel(1) trivial(x: int) -> int = { local s = 0..=x; local r = { a: x } with { a = x + 1 }; if s.len > 0 { r.a } else { 0 } }; main() -> int = trivial(3);",
+        "@fuel(1) trivial(x: int) -> int = { s = 0..=x; r = { a: x } with { a = x + 1 }; if s.len > 0 { r.a } else { 0 } }; main() -> int = trivial(3);",
         "int:4",
     )?;
     assert!(
@@ -228,10 +228,10 @@ fn surface_fuel_restituted_mutation_dup_and_theta_4way_parity() -> TestRes {
     let src_a1_inner_else = r#"
 @fuel(1) f(xs: Vec(int), n: int) -> int | #fuelExhausted =
     if n == 0 { #fuelExhausted } else {
-        local ys = xs.push(n);
+        ys = xs.push(n);
         f(ys, n - 1) else #fuelExhausted -> ys.len
     };
-main() -> int = { local arr = [10, 20]; f(arr, 5) else #fuelExhausted -> arr.len };
+main() -> int = { arr = [10, 20]; f(arr, 5) else #fuelExhausted -> arr.len };
 "#;
     assert_4way("r4_fuel_a1_inner_else", src_a1_inner_else, "int:2")?;
 
@@ -240,22 +240,22 @@ main() -> int = { local arr = [10, 20]; f(arr, 5) else #fuelExhausted -> arr.len
     let src_a1_nontail_and_normal = r#"
 @fuel(1) f1(xs: Vec(int), n: int) -> int | #fuelExhausted =
     if n == 0 { #fuelExhausted } else {
-        local ys = xs.push(n);
+        ys = xs.push(n);
         _ = f1(ys, n - 1);
         ys.len
     };
 @fuel(5) f_ok(xs: Vec(int), n: int) -> int | #fuelExhausted =
     if n == 0 { #fuelExhausted } else if n == 1 { xs.push(1).len } else {
-        local ys = xs.push(n);
+        ys = xs.push(n);
         f_ok(ys, n - 1)
     };
 main() -> (int, int, int) = {
-    local a1 = [10, 20];
-    local r1 = f1(a1, 5) else #fuelExhausted -> a1.len;
-    local a2 = [10, 20, 30];
-    local r2 = f1(a2, 0) else #fuelExhausted -> a2.len;
-    local a3 = [10, 20];
-    local r3 = f_ok(a3, 2) else #fuelExhausted -> a3.len;
+    a1 = [10, 20];
+    r1 = f1(a1, 5) else #fuelExhausted -> a1.len;
+    a2 = [10, 20, 30];
+    r2 = f1(a2, 0) else #fuelExhausted -> a2.len;
+    a3 = [10, 20];
+    r3 = f_ok(a3, 2) else #fuelExhausted -> a3.len;
     (r1, r2, r3)
 };
 "#;
@@ -272,15 +272,15 @@ main() -> (int, int, int) = {
     if n == 0 { #fuelExhausted } else {
         loop t {
             while t < n;
-            initial a = xs;
+            initial .a = xs;
             a' = a.push(t);
         }.a.len
     };
 main() -> (int, int) = {
-    local a1 = [10, 20];
-    local r1 = spin_arr(a1, 5) else #fuelExhausted -> a1.len;
-    local a2 = [10, 20];
-    local r2 = spin_arr(a2, 1) else #fuelExhausted -> a2.len;
+    a1 = [10, 20];
+    r1 = spin_arr(a1, 5) else #fuelExhausted -> a1.len;
+    a2 = [10, 20];
+    r2 = spin_arr(a2, 1) else #fuelExhausted -> a2.len;
     (r1, r2)
 };
 "#;
@@ -296,7 +296,7 @@ main() -> (int, int) = {
         _ = dup_trip(xs, n - 1);
         xs.len
     };
-main() -> int = { local arr = [10, 20, 30]; dup_trip(arr, 3) else #fuelExhausted -> arr.len };
+main() -> int = { arr = [10, 20, 30]; dup_trip(arr, 3) else #fuelExhausted -> arr.len };
 "#;
     assert_4way("r4_fuel_a2_dup_trip", src_a2_dup, "int:3")?;
 

@@ -92,16 +92,16 @@ type Q1_7 = Fixed(intBits: 1, fracBits: 7);
 outer(x: Q1_7) -> int = {
     inner_bad(a: Q4, b: Q4) -> Q4 = a + b;
     @note
-    local bad_fix: Q1_7 = 50.0;
+    bad_fix: Q1_7 = 50.0;
     0
 };
 shadow_decl_bad(x: Q1_7) -> Q1_7 = {
     @note
-    local x = 50.0;
+    x = 50.0;
     x
 };
 shadow_multi_bad(x: Q1_7) -> Q1_7 = {
-    local x, _y = (50.0, 1.0);
+    x, _y = (50.0, 1.0);
     x
 };
 "#;
@@ -159,12 +159,12 @@ fn b22_p1_3_storage_only_div_mod_builtins_and_inline_quantize() -> TestRes {
     let src = r#"
 type Q4 = Quant(elem: #fp4_e2m1);
 bad_ops(a: Q4, b: Q4, raw: f32) -> int = {
-    local _q1 = a div b;
-    local _q2 = a mod b;
-    local _q3 = abs(a);
-    local _q4 = a.abs();
-    local q_inline = raw.quantize(to: Quant(elem: #fp4_e2m1));
-    local _q5 = q_inline + q_inline;
+    _q1 = a div b;
+    _q2 = a mod b;
+    _q3 = abs(a);
+    _q4 = a.abs();
+    q_inline = raw.quantize(to: Quant(elem: #fp4_e2m1));
+    _q5 = q_inline + q_inline;
     0
 };
 "#;
@@ -225,32 +225,32 @@ type Q4 = Quant(elem: #fp4_e2m1);
 Q1_7.id_fix() -> Q1_7 = this;
 
 method_and_binds(a: Q1_7, b: Q1_7, pair: (Q1_7, int)) -> Q2_7 = {
-    local x, _ = pair;
+    x, _ = pair;
     initial acc: Q1_7 = a.id_fix();
     initial s1, s2 = (a, b);
     @approx(relErr: 1r / 100r)
-    local y: Q1_7 = min(max(abs(acc), a), b);
+    y: Q1_7 = min(max(abs(acc), a), b);
     @approx(relErr: 1r / 100r)
-    local z1, _ = pair;
+    z1, _ = pair;
     @approx(relErr: 1r / 100r)
     0;
-    local _shadow = x;
-    local _s1 = s1;
-    local _s2 = s2;
-    local _z1 = z1;
+    _shadow = x;
+    _s1 = s1;
+    _s2 = s2;
+    _z1 = z1;
     y + b
 };
 
 inline_quantize_edges(raw: f32, q: Q4) -> int = {
-    local _ok_len = len(q);
-    local _free_q = quantize(raw, to: Q4);
-    local _bad_elem = raw.quantize(to: Quant(elem: #no_such_elem));
-    local _bad_round = raw.quantize(to: Quant(elem: #fp4_e2m1, rounding: #stochastic));
-    local _ok_round = raw.quantize(to: Quant(elem: #fp4_e2m1, rounding: #stochastic(seed: 7)));
-    local _bad_spec = raw.quantize(to: Quant(elem: #i4));
-    local _other_call = raw.quantize(to: foo(1));
-    local _non_name = raw.quantize(to: (1 + 2)(1));
-    local _lit_target = raw.quantize(to: 1);
+    _ok_len = len(q);
+    _free_q = quantize(raw, to: Q4);
+    _bad_elem = raw.quantize(to: Quant(elem: #no_such_elem));
+    _bad_round = raw.quantize(to: Quant(elem: #fp4_e2m1, rounding: #stochastic));
+    _ok_round = raw.quantize(to: Quant(elem: #fp4_e2m1, rounding: #stochastic(seed: 7)));
+    _bad_spec = raw.quantize(to: Quant(elem: #i4));
+    _other_call = raw.quantize(to: foo(1));
+    _non_name = raw.quantize(to: (1 + 2)(1));
+    _lit_target = raw.quantize(to: 1);
     @approx(relErr: 1r / 100r)
     grid[i in 0..<2] = 0 with grid[-1] = 1;
     @approx(relErr: 1r / 100r)
@@ -260,10 +260,10 @@ inline_quantize_edges(raw: f32, q: Q4) -> int = {
 
 unlowerable_fixed_edges(a: Q1_7, b: Q1_7) -> Q2_7 = {
     initial arr[0] = a;
-    local _u1 = unknown_ext(a) + b;
-    local _u2 = abs(unknown_ext(a));
-    local _u3 = a.unknown_m();
-    local _arr = arr;
+    _u1 = unknown_ext(a) + b;
+    _u2 = abs(unknown_ext(a));
+    _u3 = a.unknown_m();
+    _arr = arr;
     a + b
 };
 "#;
@@ -292,14 +292,14 @@ fn b22_r2_mixed_precision_matmul_dot_and_e8m0_rejection() -> TestRes {
 type Q4 = Quant(elem: #fp4_e2m1);
 
 w4a32_free_and_ufcs(w: Q4, x: f32) -> f32 = {
-    local _a = matmul(w, x);
-    local _b = dot(w, x);
-    local _c = matmul(x, w);
-    local _d = dot(x, w);
-    local _e = w.matmul(x);
-    local _f = w.dot(x);
-    local _g = x.matmul(w);
-    local _h = x.dot(w);
+    _a = matmul(w, x);
+    _b = dot(w, x);
+    _c = matmul(x, w);
+    _d = dot(x, w);
+    _e = w.matmul(x);
+    _f = w.dot(x);
+    _g = x.matmul(w);
+    _h = x.dot(w);
     x
 };
 "#;
@@ -314,10 +314,10 @@ w4a32_free_and_ufcs(w: Q4, x: f32) -> f32 = {
 type ScaleOnly = Quant(elem: #e8m0);
 
 e8m0_matmul_bad(s: ScaleOnly, x: f32) -> f32 = {
-    local _a = matmul(s, x);
-    local _b = dot(x, s);
-    local _c = s.matmul(x);
-    local _d = x.dot(s);
+    _a = matmul(s, x);
+    _b = dot(x, s);
+    _c = s.matmul(x);
+    _d = x.dot(s);
     x
 };
 "#;
@@ -399,36 +399,36 @@ mismatch_scale(raw: f32) -> Q4 =
 fn b22_r2_inline_quantize_invalid_specs_and_missing_seeds_rejected() -> TestRes {
     let bad_src = r#"
 bad_inline_specs(raw: f32) -> int = {
-    local _a = raw.quantize(to: Quant(elem: #fp4_e2m1, scale: #mx(block: 16, dtype: #e8m0)));
-    local _b = raw.quantize(to: Quant(elem: #e8m0, scale: #perTensor(dtype: f32)));
-    local _c = raw.quantize(to: Quant(elem: #fp4_e2m1, #none, #stochastic));
-    local _d = raw.quantize(to: Quant(elem: #fp4_e2m1, rounding: #stochastic()));
-    local _e = raw.quantize(to: Quant(scale: #none));
-    local _f = raw.quantize(to: Quant(elem: 1));
-    local _g = raw.quantize(to: Quant(elem: #fp4_e2m1, bogus: 1));
-    local _h = raw.quantize(to: Quant(#fp4_e2m1, #none, #toZero, 1));
-    local _i = raw.quantize(to: Quant(elem:));
-    local _j = raw.quantize(to: Quant(elem: #i8, scale: #bogus(1)));
-    local _k = raw.quantize(to: Quant(elem: #i8, scale: foo(1)));
-    local _l = raw.quantize(to: Quant(elem: #i8, scale: 1));
-    local _m = raw.quantize(to: Quant(elem: #i8, scale: #perTensor()));
-    local _n = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(bogus: 1)));
-    local _o = raw.quantize(to: Quant(elem: #fp4_e2m1, scale: #mx(outer: f32)));
-    local _p = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(dtype: bogus)));
-    local _q = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(dtype: 1)));
-    local _r = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(dtype: f32, zeroPoint: #bad)));
-    local _s = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(dtype: f32, zeroPoint: 1)));
-    local _t = raw.quantize(to: Quant(elem: #fp4_e2m1, scale: #mx(block: "x")));
-    local _u = raw.quantize(to: Quant(elem: #i8, scale: #perChannel(axis: 99999, dtype: f32)));
-    local _v = raw.quantize(to: Quant(elem: #i8, rounding: #bogus));
-    local _w = raw.quantize(to: Quant(elem: #i8, rounding: 1));
-    local _x = raw.quantize(to: Quant(elem: #i8, rounding: #stochastic(bogus: 1)));
-    local _y = raw.quantize(to: Quant(elem: #i8, rounding: #stochastic(seed: "x")));
-    local _z = raw.quantize(to: Quant(elem: #i8, rounding: #stochastic(seed: 999999999999999999999999999)));
-    local _aa = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(dtype:)));
-    local _ab = raw.quantize(to: Quant(elem: #fp4_e2m1, scale: #mx(block:)));
-    local _ac = raw.quantize(to: Quant(elem: #i4, scale: #group(size: "x", dtype: f16)));
-    local _ad = raw.quantize(to: Quant(elem: #fp4_e2m1, scale: #nvfp4(block: 16, outer: bogus)));
+    _a = raw.quantize(to: Quant(elem: #fp4_e2m1, scale: #mx(block: 16, dtype: #e8m0)));
+    _b = raw.quantize(to: Quant(elem: #e8m0, scale: #perTensor(dtype: f32)));
+    _c = raw.quantize(to: Quant(elem: #fp4_e2m1, #none, #stochastic));
+    _d = raw.quantize(to: Quant(elem: #fp4_e2m1, rounding: #stochastic()));
+    _e = raw.quantize(to: Quant(scale: #none));
+    _f = raw.quantize(to: Quant(elem: 1));
+    _g = raw.quantize(to: Quant(elem: #fp4_e2m1, bogus: 1));
+    _h = raw.quantize(to: Quant(#fp4_e2m1, #none, #toZero, 1));
+    _i = raw.quantize(to: Quant(elem:));
+    _j = raw.quantize(to: Quant(elem: #i8, scale: #bogus(1)));
+    _k = raw.quantize(to: Quant(elem: #i8, scale: foo(1)));
+    _l = raw.quantize(to: Quant(elem: #i8, scale: 1));
+    _m = raw.quantize(to: Quant(elem: #i8, scale: #perTensor()));
+    _n = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(bogus: 1)));
+    _o = raw.quantize(to: Quant(elem: #fp4_e2m1, scale: #mx(outer: f32)));
+    _p = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(dtype: bogus)));
+    _q = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(dtype: 1)));
+    _r = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(dtype: f32, zeroPoint: #bad)));
+    _s = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(dtype: f32, zeroPoint: 1)));
+    _t = raw.quantize(to: Quant(elem: #fp4_e2m1, scale: #mx(block: "x")));
+    _u = raw.quantize(to: Quant(elem: #i8, scale: #perChannel(axis: 99999, dtype: f32)));
+    _v = raw.quantize(to: Quant(elem: #i8, rounding: #bogus));
+    _w = raw.quantize(to: Quant(elem: #i8, rounding: 1));
+    _x = raw.quantize(to: Quant(elem: #i8, rounding: #stochastic(bogus: 1)));
+    _y = raw.quantize(to: Quant(elem: #i8, rounding: #stochastic(seed: "x")));
+    _z = raw.quantize(to: Quant(elem: #i8, rounding: #stochastic(seed: 999999999999999999999999999)));
+    _aa = raw.quantize(to: Quant(elem: #i8, scale: #perTensor(dtype:)));
+    _ab = raw.quantize(to: Quant(elem: #fp4_e2m1, scale: #mx(block:)));
+    _ac = raw.quantize(to: Quant(elem: #i4, scale: #group(size: "x", dtype: f16)));
+    _ad = raw.quantize(to: Quant(elem: #fp4_e2m1, scale: #nvfp4(block: 16, outer: bogus)));
     0
 };
 "#;

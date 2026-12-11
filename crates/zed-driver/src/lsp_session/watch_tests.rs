@@ -84,7 +84,7 @@ grow(s: Utf8String, n: int) -> Utf8String = if n <= 0 then s else grow(s ++ s, n
 //> grow("abcdefgh", 28)
 main() -> int = 0;
 "#;
-    let oom_res = eval_pure_watch_probes(oom_src, hash, &mut cache, SyntaxMode::Legacy);
+    let oom_res = eval_pure_watch_probes(oom_src, hash, &mut cache, SyntaxMode::DotAssign);
     assert_eq!(oom_res.len(), 1);
     assert!(matches!(
         &oom_res[0].status,

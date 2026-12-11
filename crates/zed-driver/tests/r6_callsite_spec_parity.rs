@@ -236,7 +236,7 @@ match_pick(mode: int, x: int) -> int = match mode {
 };
 
 sc_pick(flag: bool, x: int) -> int {
-    local p = flag && { log <- Utf8String(x); true };
+    p = flag && { log <- Utf8String(x); true };
     if p { x * 3 } else { x + 2 }
 }
 
@@ -301,7 +301,7 @@ lam_helper(flag: bool, x: int) -> int =
     if flag { x + 3 } else { apply((y: int) -> { log <- Utf8String(y); y }, x) };
 dyn_cb_helper(flag: bool, x: int) -> int =
     if flag { x + 4 } else {
-        local f = if x > 0 { io_cb } else { io_cb };
+        f = if x > 0 { io_cb } else { io_cb };
         apply(f, x)
     };
 comp_callee(flag: bool, c: bool, x: int) -> int =

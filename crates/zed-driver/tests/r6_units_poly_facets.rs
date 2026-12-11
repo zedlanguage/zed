@@ -786,14 +786,14 @@ celsius_diff(hi: f64, lo: f64) -> f64 = hi - lo;
 sq_f64(x: f64) -> f64 = x * x;
 
 main() -> (int, int, int, bool, bool, f64, f64, f64) = {
-    local b16 = 16 div 8;
-    local bg1 = gbit_to_byte(1);
-    local b3_ceil = bit_to_byte_ceil(3);
-    local lt_7_1 = bit_lt_byte(7, 1);
-    local lt_8_1 = bit_lt_byte(8, 1);
-    local k20 = celsius_to_kelvin(20.0);
-    local dk = celsius_diff(100.0, 20.0);
-    local area = sq_f64(3.5);
+    b16 = 16 div 8;
+    bg1 = gbit_to_byte(1);
+    b3_ceil = bit_to_byte_ceil(3);
+    lt_7_1 = bit_lt_byte(7, 1);
+    lt_8_1 = bit_lt_byte(8, 1);
+    k20 = celsius_to_kelvin(20.0);
+    dk = celsius_diff(100.0, 20.0);
+    area = sq_f64(3.5);
     (b16, bg1, b3_ceil, lt_7_1, lt_8_1, k20, dk, area)
 };
 "#;

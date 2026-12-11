@@ -366,7 +366,7 @@ fn zedc_repl_futamura_multiline_modes_ir_stats_and_cli_script() -> Result<()> {
     // 2. Direct scripted inverse-Futamura session via `run_repl_script` (Legacy + DotAssign).
     let legacy_script = "\
 add_ml(a: int, b: int) -> int = {
-    local s = a + b;
+    s = a + b;
     s * 2
 };
 add_ml(3, 4)

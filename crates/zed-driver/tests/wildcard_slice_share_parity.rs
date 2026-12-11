@@ -66,7 +66,7 @@ discard_wild() -> int | #divByZero = {
 };
 
 discard_partial() -> int | #divByZero = {
-    local a, _ = (10, 1 div 0);
+    a, _ = (10, 1 div 0);
     a
 };
 
@@ -86,12 +86,12 @@ discard_ltr() -> int | #divByZero | #outOfBounds = {
 };
 
 main() -> int = {
-    local r1 = discard_wild() else #divByZero -> 42;
-    local r2 = discard_partial() else #divByZero -> 99;
-    local r3 = discard_bare() else #divByZero -> 55;
-    local r4 = discard_ok() else #divByZero -> 1;
-    local r5 = discard_ltr() else #divByZero -> 1000 else #outOfBounds -> 2000;
-    local r6 = ({ _ = 1 div 0; 3 }) else #divByZero -> 4;
+    r1 = discard_wild() else #divByZero -> 42;
+    r2 = discard_partial() else #divByZero -> 99;
+    r3 = discard_bare() else #divByZero -> 55;
+    r4 = discard_ok() else #divByZero -> 1;
+    r5 = discard_ltr() else #divByZero -> 1000 else #outOfBounds -> 2000;
+    r6 = ({ _ = 1 div 0; 3 }) else #divByZero -> 4;
     r1 + r2 + r3 + r4 + r5 + r6
 };
 "#;
@@ -131,7 +131,7 @@ main() -> int = bad();
 
     let unannotated_partial = r#"
 bad() -> int = {
-    local a, _ = (1, 1 div 0);
+    a, _ = (1, 1 div 0);
     a
 };
 main() -> int = bad();
@@ -185,35 +185,35 @@ main() -> int = 1;
 fn slice_by_key_pmap_pset_pam_and_keyfn_4way_parity() -> TestRes {
     let src = r#"
 main() -> int = {
-    local m = Map((10, 1), (20, 2), (30, 3), (40, 4), (50, 5));
-    local m_empty = m.sliceByKey(60, 70);
-    local m_sing = m.sliceByKey(30..=30);
-    local m_wide = m.sliceByKey(20, 40);
-    local m_excl = m.sliceByKey(20..<40);
-    local m_open = m.sliceByKey(40..);
+    m = Map((10, 1), (20, 2), (30, 3), (40, 4), (50, 5));
+    m_empty = m.sliceByKey(60, 70);
+    m_sing = m.sliceByKey(30..=30);
+    m_wide = m.sliceByKey(20, 40);
+    m_excl = m.sliceByKey(20..<40);
+    m_open = m.sliceByKey(40..);
 
-    local s = Set(10, 20, 30, 40, 50);
-    local s_empty = s.sliceByKey(60, 70);
-    local s_sing = s.sliceByKey(30..=30);
-    local s_wide = s.sliceByKey(20..=40);
-    local s_open = s.sliceByKey(40..);
+    s = Set(10, 20, 30, 40, 50);
+    s_empty = s.sliceByKey(60, 70);
+    s_sing = s.sliceByKey(30..=30);
+    s_wide = s.sliceByKey(20..=40);
+    s_open = s.sliceByKey(40..);
 
-    local s_asc = Seq(50, 10, 40, 20, 30).sort();
-    local a_empty = s_asc.sliceByKey(60, 70);
-    local a_sing = s_asc.sliceByKey(30..=30);
-    local a_wide = s_asc.sliceByKey(20, 40);
-    local a_excl = s_asc.sliceByKey(20..<40);
-    local a_open = s_asc.sliceByKey(40..);
+    s_asc = Seq(50, 10, 40, 20, 30).sort();
+    a_empty = s_asc.sliceByKey(60, 70);
+    a_sing = s_asc.sliceByKey(30..=30);
+    a_wide = s_asc.sliceByKey(20, 40);
+    a_excl = s_asc.sliceByKey(20..<40);
+    a_open = s_asc.sliceByKey(40..);
 
-    local s_desc = Seq(50, 10, 40, 20, 30).sortByDesc(x -> x);
-    local d_sing = s_desc.sliceByKey(30..=30);
-    local d_wide = s_desc.sliceByKey(20..=40);
+    s_desc = Seq(50, 10, 40, 20, 30).sortByDesc(x -> x);
+    d_sing = s_desc.sliceByKey(30..=30);
+    d_wide = s_desc.sliceByKey(20..=40);
 
-    local kf_seq = Seq(10, 15, 20, 25, 30).sortBy(x -> 100 - x);
-    local kf_sl = kf_seq.sliceByKey(x -> 100 - x, 75..=85);
-    local kf_sum = (kf_sl[0] + kf_sl[1] + kf_sl[2]) else #outOfBounds -> 0;
+    kf_seq = Seq(10, 15, 20, 25, 30).sortBy(x -> 100 - x);
+    kf_sl = kf_seq.sliceByKey(x -> 100 - x, 75..=85);
+    kf_sum = (kf_sl[0] + kf_sl[1] + kf_sl[2]) else #outOfBounds -> 0;
 
-    local m_v = m_sing[30] else #notFound -> 0;
+    m_v = m_sing[30] else #notFound -> 0;
     (m_empty.len * 100000
         + m_sing.len * 10000
         + m_wide.len * 1000
@@ -245,13 +245,13 @@ main() -> int = {
 fn parallel_scan_and_shared_closure_4way_parity() -> TestRes {
     let src = r#"
 main() -> int = {
-    local xs: [int] = [1, 2, 3, 4, 5, 6, 7, 8];
-    local p_sum = xs.scan(0, (+), #parallel);
-    local p_mul = xs.scan(1, (*), #parallel);
-    local k = 10;
-    local f = (x: int) -> x + k;
-    local a = p_sum[7] else #outOfBounds -> 0;
-    local b = p_mul[3] else #outOfBounds -> 0;
+    xs: [int] = [1, 2, 3, 4, 5, 6, 7, 8];
+    p_sum = xs.scan(0, (+), #parallel);
+    p_mul = xs.scan(1, (*), #parallel);
+    k = 10;
+    f = (x: int) -> x + k;
+    a = p_sum[7] else #outOfBounds -> 0;
+    b = p_mul[3] else #outOfBounds -> 0;
     f(a) + b + xs.len
 };
 "#;
@@ -329,7 +329,7 @@ p_diff(x: int | #_) -> int | #_ = {
     7
 };
 p_diff_tup(x: int | #_) -> int | #_ = {
-    local a, _ = (3, x else #divByZero -> 0);
+    a, _ = (3, x else #divByZero -> 0);
     a
 };
 p_annot_wild(x: int) -> int | #divByZero = {
@@ -341,7 +341,7 @@ p_annot_expr(x: int) -> int | #divByZero = {
     8
 };
 p_annot_tup(x: int) -> int | #divByZero = {
-    @custom local a, _ = (9, 1 div x);
+    @custom a, _ = (9, 1 div x);
     a
 };
 main() -> int = (
@@ -438,7 +438,7 @@ main() -> Any = #errs({ #e1 -> 99 }) + #errs({ #e1 -> 99 });
     assert!(rep_map.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
 
     let empty_pay = r#"
-main() -> #e1 | #errs(Set(int)) | #errs(Set(#e1 | #errs(Set(int)))) = { local s: Set(int) = {}; #errs(s) + #e1 };
+main() -> #e1 | #errs(Set(int)) | #errs(Set(#e1 | #errs(Set(int)))) = { s: Set(int) = {}; #errs(s) + #e1 };
 "#;
     let rep_empty = verify_differential(
         "r5_errs_empty_set_payload",
@@ -504,43 +504,43 @@ top_f(a: bool) -> int = if a { 10 } else { 20 };
 ap(cb: (int) -> int, x: int) -> int = cb(x);
 take_cb(cb: (int) -> int) -> int = cb(4);
 main() -> (int, int, int, int, int, int) = {
-    local fwd = {
-        local f(a: int) -> int = f(true) + a;
-        local f(a: bool) -> int = if a { 7 } else { 0 };
+    fwd = {
+        f(a: int) -> int = f(true) + a;
+        f(a: bool) -> int = if a { 7 } else { 0 };
         f(5) + f(false)
     };
-    local cap_fwd = {
-        local offset = 10;
-        local f(a: int) -> int = f(true) + a;
-        local f(a: bool) -> int = if a { offset } else { 0 };
+    cap_fwd = {
+        offset = 10;
+        f(a: int) -> int = f(true) + a;
+        f(a: bool) -> int = if a { offset } else { 0 };
         f(5)
     };
-    local single_ufcs = {
-        local inc(a: int) -> int = a + 1;
-        local dbl(a: int) = a * 2;
+    single_ufcs = {
+        inc(a: int) -> int = a + 1;
+        dbl(a: int) = a * 2;
         5.inc() + 3.dbl()
     };
-    local rec_sib = {
-        local f(b: bool) -> int = if b { 10 } else { 20 };
-        local f(n: int) -> int = if n <= 0 { f(true) + f("k") } else { f(n - 1) + 1 };
-        local f(s: Utf8String) -> int = s.len;
+    rec_sib = {
+        f(b: bool) -> int = if b { 10 } else { 20 };
+        f(n: int) -> int = if n <= 0 { f(true) + f("k") } else { f(n - 1) + 1 };
+        f(s: Utf8String) -> int = s.len;
         f(3)
     };
-    local def_cap = {
-        local def_val = 40;
-        local f(a: int, bonus: int = def_val) -> int = a + bonus;
-        local f(a: bool) -> int = if a { 1 } else { 0 };
-        local k = (x: int) -> f(x);
+    def_cap = {
+        def_val = 40;
+        f(a: int, bonus: int = def_val) -> int = a + bonus;
+        f(a: bool) -> int = if a { 1 } else { 0 };
+        k = (x: int) -> f(x);
         k(2)
     };
-    local val_pos = {
-        local g_top = top_f;
-        local h_top: (int) -> int = top_f;
-        local loc_f(a: int) -> int = a * 3;
-        local loc_f(a: bool) -> int = if a { 100 } else { 200 };
-        local g_loc = loc_f;
-        local h_loc: (int) -> int = loc_f;
-        local cb(n: int) -> int = n + 100;
+    val_pos = {
+        g_top = top_f;
+        h_top: (int) -> int = top_f;
+        loc_f(a: int) -> int = a * 3;
+        loc_f(a: bool) -> int = if a { 100 } else { 200 };
+        g_loc = loc_f;
+        h_loc: (int) -> int = loc_f;
+        cb(n: int) -> int = n + 100;
         g_top(1) + g_top(true) + h_top(2) + ap(top_f, 4)
             + g_loc(2) + g_loc(false) + h_loc(3) + ap(loc_f, 5)
             + take_cb(cb:)
@@ -565,39 +565,39 @@ al_f(s: Utf8String) -> int = s.len;
 union_f(x: int) -> int = x + 1;
 union_f(s: Utf8String) -> int = s.len;
 run_alias(n: int, v: int | #err) -> int = {
-    local g1 = spec_f;
-    local g2 = al_f;
-    local g3: (int | Utf8String) -> int = union_f;
-    local r_bub = g2(v) else #err -> 40;
+    g1 = spec_f;
+    g2 = al_f;
+    g3: (int | Utf8String) -> int = union_f;
+    r_bub = g2(v) else #err -> 40;
     g1(n) + g1(0) + g2(x: 3) + g2(s: "hi") + g3(1) + g3("abc") + r_bub
 };
 main() -> (int, int, int, int, int) = {
-    local cap_a = {
-        local k = 10;
-        local z(x: int) -> int = x + 1;
-        local a(x: int) -> int = b(x) + k;
-        local b(x: int) -> int = x + k;
+    cap_a = {
+        k = 10;
+        z(x: int) -> int = x + 1;
+        a(x: int) -> int = b(x) + k;
+        b(x: int) -> int = x + k;
         a(z(1))
     };
-    local cap_b = {
-        local k = 10;
-        local c(x: int) -> int = x + k;
-        local a(x: int) -> int = b(x) + k;
-        local b(x: int) -> int = x + k;
+    cap_b = {
+        k = 10;
+        c(x: int) -> int = x + k;
+        a(x: int) -> int = b(x) + k;
+        b(x: int) -> int = x + k;
         a(c(1))
     };
-    local cap_c = {
-        local k = 10;
-        local z(x: int) -> int = x + 1;
-        local m = z(k);
-        local a(x: int) -> int = b(x) + m;
-        local b(x: int) -> int = x + m;
+    cap_c = {
+        k = 10;
+        z(x: int) -> int = x + 1;
+        m = z(k);
+        a(x: int) -> int = b(x) + m;
+        b(x: int) -> int = x + m;
         a(1)
     };
-    local sep_zero = {
-        local a(x: int) -> int = b(x) + 1;
-        local y = 5;
-        local b(x: int) -> int = x + 1;
+    sep_zero = {
+        a(x: int) -> int = b(x) + 1;
+        y = 5;
+        b(x: int) -> int = x + 1;
         a(y)
     };
     (cap_a, cap_b, cap_c, sep_zero, run_alias(5, #err))
@@ -623,9 +623,9 @@ g_ann: (int | Utf8String) -> int = f;
 g_one: int -> int = f;
 ap(cb: int -> int) -> int = cb(10);
 main() -> (int, int, Utf8String, int) = {
-    local h_wide: int -> int | Utf8String = band_f;
-    local h_mid: int[5..=15] -> int | Utf8String = band_f;
-    local r_top = g(1) + h("abc") + g_ann(x: 2) + g_ann(s: "hi") + ap(g_one);
+    h_wide: int -> int | Utf8String = band_f;
+    h_mid: int[5..=15] -> int | Utf8String = band_f;
+    r_top = g(1) + h("abc") + g_ann(x: 2) + g_ann(s: "hi") + ap(g_one);
     (r_top, h_mid(12), h_wide(5), h_wide(100))
 };
 "#;
@@ -715,8 +715,8 @@ g = f_pun;
 take(g: (int) -> int) -> int = g(10);
 take_cb(cb: (int) -> int) -> int = cb(5);
 run_alias(c: bool) -> (int, int, int, int) = {
-    local g_ann: (int | Utf8String) -> int = f;
-    local g_allow: (int | #err | Utf8String) -> int = f;
+    g_ann: (int | Utf8String) -> int = f;
+    g_allow: (int | #err | Utf8String) -> int = f;
     (
         g_ann(x: #err) else #err -> 77,
         g_ann(if c { 0 } else { #err }) else #err -> 77,
@@ -725,40 +725,40 @@ run_alias(c: bool) -> (int, int, int, int) = {
     )
 };
 main() -> (int, int, Utf8String, (int, int, int, int), int, int) = {
-    local fwd_bind = {
-        local k = 4;
-        local a(n: int) -> int = b(n);
-        local z = 3;
-        local b(n: int) -> int = k + n;
+    fwd_bind = {
+        k = 4;
+        a(n: int) -> int = b(n);
+        z = 3;
+        b(n: int) -> int = k + n;
         a(z)
     };
-    local fwd_later_cap = {
-        local a(n: int) -> int = b(n);
-        local z = 10;
-        local b(n: int) -> int = z + n;
+    fwd_later_cap = {
+        a(n: int) -> int = b(n);
+        z = 10;
+        b(n: int) -> int = z + n;
         a(5)
     };
-    local interp_def = {
-        local want_id = 7;
-        local suffix_v = "tag7!";
-        local Utf8String(t: Tag, suf: Utf8String = suffix_v) -> Utf8String =
+    interp_def = {
+        want_id = 7;
+        suffix_v = "tag7!";
+        Utf8String(t: Tag, suf: Utf8String = suffix_v) -> Utf8String =
             if t.id == want_id { suf } else { "other" };
-        local mk = (t: Tag) -> "v=${t}";
+        mk = (t: Tag) -> "v=${t}";
         mk(Tag(id: 7))
     };
-    local annot_fwd = {
-        local call_both() -> int = af(2) + af("abc");
-        @inline local af(x: int) -> int = x * 10;
-        @inline local af(s: Utf8String) -> int = s.len;
+    annot_fwd = {
+        call_both() -> int = af(2) + af("abc");
+        @inline af(x: int) -> int = x * 10;
+        @inline af(s: Utf8String) -> int = s.len;
         call_both()
     };
-    local pun_all = {
-        local w = Wrap(g:);
-        local r: { g: (int) -> int } = { g: };
-        local k = 20;
-        local cb(x: int) -> int = x + k;
-        local cb(s: Utf8String) -> int = s.len;
-        local lam = () -> take_cb(cb:);
+    pun_all = {
+        w = Wrap(g:);
+        r: { g: (int) -> int } = { g: };
+        k = 20;
+        cb(x: int) -> int = x + k;
+        cb(s: Utf8String) -> int = s.len;
+        lam = () -> take_cb(cb:);
         take(g:) + (w.g)(0) + (r.g)(3) + lam()
     };
     (fwd_bind, fwd_later_cap, interp_def, run_alias(true), annot_fwd, pun_all)
@@ -786,12 +786,12 @@ main() -> (int, int, Utf8String, (int, int, int, int), int, int) = {
     )?;
     assert_compile_rejected(
         "reject_annotated_alias_disallowed_atom",
-        "f(x: int | #err) -> int = 1;\nf(s: Utf8String) -> int = s.len;\nmain() -> int = { local g: (int | Utf8String) -> int = f; g(#err) };\n",
+        "f(x: int | #err) -> int = 1;\nf(s: Utf8String) -> int = s.len;\nmain() -> int = { g: (int | Utf8String) -> int = f; g(#err) };\n",
         "E_UNHANDLED_FAILURE",
     )?;
     assert_compile_rejected(
         "reject_ambiguous_pun_overload_value",
-        "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\ntake_any(g: Any) -> int = 0;\nmain() -> int = { local g = f; take_any(g:) };\n",
+        "f(x: int) -> int = x + 1;\nf(s: Utf8String) -> int = s.len;\ntake_any(g: Any) -> int = 0;\nmain() -> int = { g = f; take_any(g:) };\n",
         "E_AMBIGUOUS_CALL",
     )?;
     Ok(())

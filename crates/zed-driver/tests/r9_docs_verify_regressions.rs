@@ -341,17 +341,17 @@ fn doc_verify_observed_cutoffs_and_empty_expected_4way_elf() -> TestRes {
         r#"{dv_lib}
 
 main() -> (int, int, int, int) = {{
-    local waves = [42, 45, 73, 79, 12];
-    local outs = [
+    waves = [42, 45, 73, 79, 12];
+    outs = [
         767, 767, 800, 800, 752,
         767, 767, 800, 800, 752,
         767, 767, 800, 800, 752,
         767, 767, 800, 800, 752,
     ];
-    local ok = dv_verify_profile_commutation(waves, outs, 0, [0, 2, 2, 2]);
-    local bad0 = dv_verify_profile_commutation(waves, outs, 0, [0, 0, 0, 0]);
-    local bad2 = dv_verify_profile_commutation(waves, outs, 0, [2, 2, 2, 2]);
-    local emp = dv_verify_directives(["a"], ["sigA"], ["srcA"], [1], ["int"], [2], ["a"], [""], [""], [1]);
+    ok = dv_verify_profile_commutation(waves, outs, 0, [0, 2, 2, 2]);
+    bad0 = dv_verify_profile_commutation(waves, outs, 0, [0, 0, 0, 0]);
+    bad2 = dv_verify_profile_commutation(waves, outs, 0, [2, 2, 2, 2]);
+    emp = dv_verify_directives(["a"], ["sigA"], ["srcA"], [1], ["int"], [2], ["a"], [""], [""], [1]);
     (ok.status, bad0.status, bad2.status, emp.failed)
 }};
 "#
@@ -441,17 +441,17 @@ fn doc_verify_real_toc_vs_pages_directives_4way_elf() -> TestRes {
         r#"{dv_lib}
 
 main() -> (int, int) = {{
-    local dn = {dn};
-    local ds = {ds};
-    local dc = {dc};
-    local dp = [{dp}];
-    local kt = ["int"];
-    local dk = [{dk}];
-    local dt = {dt};
-    local da = {da};
-    local df = [{df}];
-    local ok = dv_verify_directives(dn, ds, dc, dp, kt, dk, dt, {de}, da, df);
-    local bad = dv_verify_directives(dn, ds, dc, dp, kt, dk, dt, {be}, da, df);
+    dn = {dn};
+    ds = {ds};
+    dc = {dc};
+    dp = [{dp}];
+    kt = ["int"];
+    dk = [{dk}];
+    dt = {dt};
+    da = {da};
+    df = [{df}];
+    ok = dv_verify_directives(dn, ds, dc, dp, kt, dk, dt, {de}, da, df);
+    bad = dv_verify_directives(dn, ds, dc, dp, kt, dk, dt, {be}, da, df);
     (ok.failed, bad.failed)
 }};
 "#,

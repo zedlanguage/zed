@@ -44,7 +44,7 @@ fn u9_fact_wave_preserves_sanitizer_clears_taints_boundary() -> TestRes {
 @sanitizer
 clean_sql(flag: bool, x: int with taint(#sql)) -> int =
     if flag {
-        @taint(#sql) local t = x;
+        @taint(#sql) t = x;
         t + 1
     } else {
         log <- Utf8String(x);
@@ -53,7 +53,7 @@ clean_sql(flag: bool, x: int with taint(#sql)) -> int =
 
 pass_sql(flag: bool, x: int with taint(#sql)) -> int =
     if flag {
-        @taint(#sql) local t = x;
+        @taint(#sql) t = x;
         t + 1
     } else {
         log <- Utf8String(x);
@@ -231,29 +231,29 @@ secret_val: int with taint(#secret) = 7;
 helper1(a: int) -> int = a + 1;
 
 eval_cases(mode: bool, dyn_b: bool, x: int, out: int) -> int {
-    local c_mode = if mode { 1 } else { 0 };
-    local c_or = if true || dyn_b { 1 } else { print(x); 2 };
-    local c_bad_and = if 1 && true { 1 } else { 2 };
-    local c_bad_if = if (if 1 { 2 } else { 3 }) == 0 { 1 } else { 2 };
-    local c_unit_if = if (if false { 1 }) == 0 { 1 } else { 2 };
-    local c_dyn_if = if dyn_b { 1 };
-    local c_unary_err = if -true { 1 } else { 2 };
-    local c_bin_err = if 1 / 0 == 0 { 1 } else { 2 };
-    local c_flt = if 1.5 == 1.5 { 1 } else { 2 };
-    local c_str = if "hello" == "hello" { 1 } else { 2 };
-    local c_arity = if helper1(1, 2) == 0 { 1 } else { 2 };
-    local c_lbl = if helper1(wrong: 1) == 0 { 1 } else { 2 };
-    local c_non_fn = if print(1) == 0 { 1 } else { 2 };
-    local c_unres = if unresolved_sym == 0 { 1 } else { 2 };
+    c_mode = if mode { 1 } else { 0 };
+    c_or = if true || dyn_b { 1 } else { print(x); 2 };
+    c_bad_and = if 1 && true { 1 } else { 2 };
+    c_bad_if = if (if 1 { 2 } else { 3 }) == 0 { 1 } else { 2 };
+    c_unit_if = if (if false { 1 }) == 0 { 1 } else { 2 };
+    c_dyn_if = if dyn_b { 1 };
+    c_unary_err = if -true { 1 } else { 2 };
+    c_bin_err = if 1 / 0 == 0 { 1 } else { 2 };
+    c_flt = if 1.5 == 1.5 { 1 } else { 2 };
+    c_str = if "hello" == "hello" { 1 } else { 2 };
+    c_arity = if helper1(1, 2) == 0 { 1 } else { 2 };
+    c_lbl = if helper1(wrong: 1) == 0 { 1 } else { 2 };
+    c_non_fn = if print(1) == 0 { 1 } else { 2 };
+    c_unres = if unresolved_sym == 0 { 1 } else { 2 };
     dp[i] = i + 1;
     @after(c_or) out <- x;
     type LocalAlias = int;
-    local lp = loop {
+    lp = loop {
         initial arr[0] = secret_val;
         while false;
         arr' = arr;
     };
-    local m = match secret_val {
+    m = match secret_val {
         s -> s + 1
     };
     return c_mode + c_or + m;

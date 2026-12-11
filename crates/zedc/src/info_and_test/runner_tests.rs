@@ -129,10 +129,10 @@ fn mutant_verdict_cache_hits_alpha_invariance_invalidation_and_impurity() {
     // surviving mutant, killed mutants, test rows, AND prop_*!
     let src = "\
 check_ops(a: int[1..=10], b: int[1..=10]) -> int = {\n\
-    local c1 = a < b && a <= b;\n\
-    local c2 = a > b || a >= b;\n\
-    local c3 = a == b && a != 0;\n\
-    local sum = a + b - 1;\n\
+    c1 = a < b && a <= b;\n\
+    c2 = a > b || a >= b;\n\
+    c3 = a == b && a != 0;\n\
+    sum = a + b - 1;\n\
     if c1 || c2 || c3 { sum * 1 } else { 0 }\n\
 } test { (2, 3) -> 4, (3, 2) -> 4, (2, 2) -> 3 }\n\
 nonneg(x: int[0..=5]) -> int[0..] = x + 1 test { 0 -> 1 }\n\

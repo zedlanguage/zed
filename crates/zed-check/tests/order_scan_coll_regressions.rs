@@ -92,14 +92,14 @@ fn two_arg_key_value_callbacks_typecheck_and_run_in_order_methods() -> TestRes {
     let src = r#"
 key_idx(k: int, v: int) -> int = k;
 demo(m: Map(Utf8String, int)) = {
-    local a = [2, 1].sortBy((k, v) -> k);
-    local b = ["b", "a"].sortBy((k, v) -> k + 1);
-    local c = [10, 20, 30].sortByDesc((k, v) -> k);
-    local d = [10, 20, 30, 40].chunkBy((k, v) -> k mod 2);
-    local e = m.sortBy((k, v) -> v + 1);
-    local f = [10, 20, 30].filter((k, v) -> (k + v) > 20);
-    local g = [30, 10, 20].sortBy((_k, v) -> v).sliceByKey((_k, v) -> v, 10..=20);
-    local h = m.sliceByKey((k, _v) -> k, "a", "z");
+    a = [2, 1].sortBy((k, v) -> k);
+    b = ["b", "a"].sortBy((k, v) -> k + 1);
+    c = [10, 20, 30].sortByDesc((k, v) -> k);
+    d = [10, 20, 30, 40].chunkBy((k, v) -> k mod 2);
+    e = m.sortBy((k, v) -> v + 1);
+    f = [10, 20, 30].filter((k, v) -> (k + v) > 20);
+    g = [30, 10, 20].sortBy((_k, v) -> v).sliceByKey((_k, v) -> v, 10..=20);
+    h = m.sliceByKey((k, _v) -> k, "a", "z");
     (a, b, c, d, e, f, g, h)
 };
 "#;
@@ -130,12 +130,12 @@ bad() = [10, 20, 30].sortBy(key_idx).sliceByKey(key_idx, -2..=0);
 fn range_summary_enforces_numeric_carrier_and_propagates_element_atoms() -> TestRes {
     let ok_src = r#"
 ok_summaries(xs: [int], fs: [f64], rs: [rat], y: int) = {
-    local s_i: int = xs.rangeSummary(0, 2);
-    local s_f: f64 = fs.rangeSummary(0..=1);
-    local s_r: rat = rs.rangeSummary(0, 1);
-    local s_empty: int = Seq().rangeSummary(0, 0);
-    local fallible = Seq(1, 1 div y);
-    local s_div: int = fallible.rangeSummary(0, 2) else #divByZero -> 0;
+    s_i: int = xs.rangeSummary(0, 2);
+    s_f: f64 = fs.rangeSummary(0..=1);
+    s_r: rat = rs.rangeSummary(0, 1);
+    s_empty: int = Seq().rangeSummary(0, 0);
+    fallible = Seq(1, 1 div y);
+    s_div: int = fallible.rangeSummary(0, 2) else #divByZero -> 0;
     (s_i, s_f, s_r, s_empty, s_div)
 };
 "#;
@@ -176,8 +176,8 @@ ok_summaries(xs: [int], fs: [f64], rs: [rat], y: int) = {
     // Exercise rangeSummary error edges, Seq concat (ok + error edges), and singleton Map.get.
     let extra_ok = r#"
 extra_ok(xs: [int], ys: [int]) = {
-    local c = xs.concat(ys);
-    local v: int = Map((1, 42)).get(1) else #notFound -> 0;
+    c = xs.concat(ys);
+    v: int = Map((1, 42)).get(1) else #notFound -> 0;
     (c, v)
 };
 "#;
@@ -205,19 +205,19 @@ fn filter_where_discard_per_key_failure_typing_and_empty_atom_pred_guard() -> Te
     // Predicate failure atoms belong per-key/per-element, not on the outer collection.
     let ok_src = r#"
 per_key_ok(m: Map(int, int), xs: [int], s: Set(int), nested: Map(int, Map(int, int)), flag: bool) -> int = {
-    local w = m.where(v -> (10 div v) > 0);
-    local wv: int = (w[1] else #notFound -> 0) else #divByZero -> 0;
-    local f_arr = xs.filter(v -> (10 div v) > 0);
-    local fv: int = (f_arr[0] else #outOfBounds -> 0) else #divByZero -> 0;
-    local f_set = s.filter(v -> (10 div v) > 0);
-    local sv: int = (f_set[1] else #notFound -> 0) else #divByZero -> 0;
-    local td = nested.discardTopDown(v -> (v is Map(int, int)) || ((10 div v) > 0));
-    local td_inner = (td[1] else #notFound -> Map()) else #divByZero -> Map();
-    local tdv: int = (td_inner[1] else #notFound -> 0) else #divByZero -> 0;
+    w = m.where(v -> (10 div v) > 0);
+    wv: int = (w[1] else #notFound -> 0) else #divByZero -> 0;
+    f_arr = xs.filter(v -> (10 div v) > 0);
+    fv: int = (f_arr[0] else #outOfBounds -> 0) else #divByZero -> 0;
+    f_set = s.filter(v -> (10 div v) > 0);
+    sv: int = (f_set[1] else #notFound -> 0) else #divByZero -> 0;
+    td = nested.discardTopDown(v -> (v is Map(int, int)) || ((10 div v) > 0));
+    td_inner = (td[1] else #notFound -> Map()) else #divByZero -> Map();
+    tdv: int = (td_inner[1] else #notFound -> 0) else #divByZero -> 0;
     // Atom-valued predicate itself bubbles on the outer collection.
-    local pred_fn = if flag { (x: int) -> x > 0 } else { #missing };
-    local outer_f = xs.filter(pred_fn) else #missing -> [];
-    local outer_w = m.where(pred_fn) else #missing -> Map();
+    pred_fn = if flag { (x: int) -> x > 0 } else { #missing };
+    outer_f = xs.filter(pred_fn) else #missing -> [];
+    outer_w = m.where(pred_fn) else #missing -> Map();
     _ = (outer_f, outer_w);
     wv + fv + sv + tdv
 };
@@ -365,7 +365,7 @@ fn scan_canonical_tree_homomorphism_soundness_and_exclusive_identities() -> Test
     }
 
     // Homogeneous float scan still dispatches to CanonicalTreeScan.
-    let hom_src = "hom(fs: [f64]) = { local y = fs.scan(0.0, (a: f64, x: f64) -> a + x); y };\n";
+    let hom_src = "hom(fs: [f64]) = { y = fs.scan(0.0, (a: f64, x: f64) -> a + x); y };\n";
     let (hp, _, ht, hi) = check(hom_src);
     assert!(!ht.has_errors(), "{:?}", ht.diags.as_slice());
     let hy = stmt_rhs(&hp, &hi, "hom", "y")?;
@@ -449,9 +449,9 @@ main() = [Mix(z_prod: 3, a_sum: 2), Mix(z_prod: 4, a_sum: 5)].scanExclusive((acc
     // emits `Tuple([IntZero, EmptyArray])`.
     let f32_src = r#"
 f32_scans(fs: [f32], pairs: [(int, [int])]) = {
-    local a = fs.scanExclusive((x, y) -> x + y);
-    local b = fs.scanExclusive((x, y) -> x * y);
-    local c = pairs.scanExclusive((acc, p) -> (acc[0] + p[0], acc[1] ++ p[1]));
+    a = fs.scanExclusive((x, y) -> x + y);
+    b = fs.scanExclusive((x, y) -> x * y);
+    c = pairs.scanExclusive((acc, p) -> (acc[0] + p[0], acc[1] ++ p[1]));
     (a, b, c)
 };
 "#;

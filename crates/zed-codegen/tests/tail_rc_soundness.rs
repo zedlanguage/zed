@@ -47,11 +47,11 @@ fn tail_rc_owned_swap_outer_drops_bigint_and_borrowed_swaps() -> TestRes {
 struct Boxed { v: int, label: Utf8String }
 
 swap_reuse(n: int, a: Boxed, b: Boxed) -> int = {
-    local outer_tmp = "frame-" ++ a.label;
+    outer_tmp = "frame-" ++ a.label;
     if n <= 0 {
         a.v + b.v + len(outer_tmp)
     } else {
-        local k = len(outer_tmp);
+        k = len(outer_tmp);
         swap_reuse(n - 1, b with { v = b.v + (k - k) + 1 }, a)
     }
 };
@@ -97,7 +97,7 @@ swap_borrowed(n: int, a: Utf8String, b: Utf8String) -> int =
 
 dup_borrowed(n: int, a: Utf8String, b: Utf8String) -> int =
     if n <= 0 { len(a) + len(b) } else {
-        local t = "abcd";
+        t = "abcd";
         dup_borrowed(n - 1, t, t)
     };
 

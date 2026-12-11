@@ -254,13 +254,13 @@ fn scaling_on_a1_cast_str_loop_and_a8_two_phase_elab() -> BenchRes {
         "on_cast_loop.zed",
         r#"
 step_len(t: int) -> int = {
-    local d = f64(t) + 0.75;
-    local k = int(d) else #notFinite -> 0;
-    local s = Utf8String(k);
+    d = f64(t) + 0.75;
+    k = int(d) else #notFinite -> 0;
+    s = Utf8String(k);
     s::len
 };
 main(n: int) -> int = {
-    local r = loop t {
+    r = loop t {
         initial acc = 0;
         while t < n;
         acc' = acc + step_len(t);

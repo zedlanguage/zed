@@ -163,7 +163,7 @@ pub struct LspSessionConfig {
 impl Default for LspSessionConfig {
     fn default() -> Self {
         Self {
-            syntax_mode: SyntaxMode::Legacy,
+            syntax_mode: SyntaxMode::DotAssign,
             middle_end: MiddleEndLevel::Debug,
             live_patch_cap: None,
             live_eval_cap: None,

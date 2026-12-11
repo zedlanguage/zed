@@ -255,11 +255,11 @@ fn r2_c04_pinned_negative_diag_codes_spans_and_all_four_merge_sites() -> TestRes
     // and all 4 sites succeed when `#errs(s)` IS handled!
     let ok_all_sites = r#"
 rng_errs(a: int | #e1, b: int | #e2) -> int = {
-    local r = (a..=b) else (#e1 | #e2) -> (0..=1) else #errs(s) -> (0..=s.len);
+    r = (a..=b) else (#e1 | #e2) -> (0..=1) else #errs(s) -> (0..=s.len);
     r.len
 };
 bytes_errs(a: int[0..=255] | #e1, b: int[0..=255] | #e2) -> int = {
-    local bs = Bytes(a, b) else (#e1 | #e2) -> Bytes(0) else #errs(s) -> if s.len == 2 { Bytes(1, 2, 3, 4) } else { Bytes(0) };
+    bs = Bytes(a, b) else (#e1 | #e2) -> Bytes(0) else #errs(s) -> if s.len == 2 { Bytes(1, 2, 3, 4) } else { Bytes(0) };
     bs.len
 };
 idx_arr_errs(xs: [int] | #e1, i: int | #e2) -> int =
@@ -269,7 +269,7 @@ idx_tup_errs(t: (int, int) | #e1, i: 0 | #e2) -> int =
 idx_any_atom(a: Any, i: int | #e2) -> Any =
     a[i] else (#e2 | #outOfBounds) -> 0;
 method_errs(xs: [int] | #e1, i: int | #e2) -> int = {
-    local ys: [int] = xs.set(i, 99) else (#e1 | #e2 | #outOfBounds) -> [0] else #errs(s) -> [s.len];
+    ys: [int] = xs.set(i, 99) else (#e1 | #e2 | #outOfBounds) -> [0] else #errs(s) -> [s.len];
     ys[0] else #outOfBounds -> -1
 };
 "#;

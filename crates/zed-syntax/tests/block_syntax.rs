@@ -6,20 +6,21 @@
 
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::ast::{BindTarget, DisplayExpr, Expr, Stmt};
+use zed_syntax::ast::{BindTarget, DisplayExpr, Expr, Stmt, SyntaxMode};
 use zed_syntax::diag::syntax_errors_to_diags;
 use zed_syntax::format::{format_expr, format_module};
-use zed_syntax::parser::{parse_expr, parse_module};
+use zed_syntax::parser::{parse_expr, parse_expr_with_mode, parse_module};
 use zed_syntax::token::SyntaxError;
 
-fn assert_single_bind_block(
+fn assert_single_bind_block_with_mode(
     src: &str,
+    mode: SyntaxMode,
     expect_local: bool,
     expect_targets: &[Option<&str>],
     expect_typed: bool,
 ) {
     let mut interner = Interner::new();
-    let (arena, root, errs) = parse_expr(FileId(0), src, &mut interner);
+    let (arena, root, errs) = parse_expr_with_mode(FileId(0), src, &mut interner, mode);
     assert!(errs.is_empty(), "`{src}` failed to parse: {errs:?}");
     assert!(
         matches!(arena.expr(root), Some(Expr::Block { .. })),
@@ -56,63 +57,86 @@ fn assert_single_bind_block(
     }
 }
 
+fn assert_single_bind_block(
+    src: &str,
+    expect_local: bool,
+    expect_targets: &[Option<&str>],
+    expect_typed: bool,
+) {
+    assert_single_bind_block_with_mode(
+        src,
+        SyntaxMode::DotAssign,
+        expect_local,
+        expect_targets,
+        expect_typed,
+    );
+}
+
 #[test]
 fn single_binding_blocks_parse_in_expression_and_all_body_positions() {
-    assert_single_bind_block("{ a = 1 }", false, &[Some("a")], false);
-    assert_single_bind_block("{ a = 1; }", false, &[Some("a")], false);
-    assert_single_bind_block("{ local a = 1 }", true, &[Some("a")], false);
-    assert_single_bind_block("{ local a = 1; }", true, &[Some("a")], false);
-    assert_single_bind_block("{ a: int = 1 }", false, &[Some("a")], true);
-    assert_single_bind_block("{ local a: int = 1 }", true, &[Some("a")], true);
-    assert_single_bind_block("{ a: int -> int = x -> x }", false, &[Some("a")], true);
-    assert_single_bind_block("{ r: { x: int } = { x: 1 } }", false, &[Some("r")], true);
-    assert_single_bind_block("{ a, b = p }", false, &[Some("a"), Some("b")], false);
-    assert_single_bind_block("{ local a, b = p }", true, &[Some("a"), Some("b")], false);
-    assert_single_bind_block("{ _ = f() }", false, &[None], false);
-    assert_single_bind_block("{ local _ = f() }", true, &[None], false);
-    assert_single_bind_block("{ a = { b = 1 } }", false, &[Some("a")], false);
-    assert_single_bind_block("{ local a = { b = 1 } }", true, &[Some("a")], false);
-    assert_single_bind_block("{ a = x -> x }", false, &[Some("a")], false);
+    assert_single_bind_block("{ .a = 1 }", false, &[Some("a")], false);
+    assert_single_bind_block("{ .a = 1; }", false, &[Some("a")], false);
+    assert_single_bind_block("{ a = 1 }", true, &[Some("a")], false);
+    assert_single_bind_block("{ a = 1; }", true, &[Some("a")], false);
+    assert_single_bind_block("{ .a: int = 1 }", false, &[Some("a")], true);
+    assert_single_bind_block("{ a: int = 1 }", true, &[Some("a")], true);
+    assert_single_bind_block("{ .a: int -> int = x -> x }", false, &[Some("a")], true);
+    assert_single_bind_block("{ .r: { x: int } = { x: 1 } }", false, &[Some("r")], true);
+    assert_single_bind_block("{ .a, .b = p }", false, &[Some("a"), Some("b")], false);
+    assert_single_bind_block("{ a, b = p }", true, &[Some("a"), Some("b")], false);
+    assert_single_bind_block("{ _ = f() }", true, &[None], false);
+    assert_single_bind_block("{ .a = { .b = 1 } }", false, &[Some("a")], false);
+    assert_single_bind_block("{ a = { b = 1 } }", true, &[Some("a")], false);
+    assert_single_bind_block("{ .a = x -> x }", false, &[Some("a")], false);
+    // Explicit legacy-mode compatibility checks retain coverage of legacy `local` block syntax.
+    assert_single_bind_block_with_mode(
+        "{ local a = 1 }",
+        SyntaxMode::Legacy,
+        true,
+        &[Some("a")],
+        false,
+    );
+    assert_single_bind_block_with_mode("{ a = 1 }", SyntaxMode::Legacy, false, &[Some("a")], false);
 
     let mut interner = Interner::new();
     for expr_src in [
-        "{ a = 1; b = 2; }",
-        "{ local tmp = 1; a = tmp; b = tmp + 1; }",
-        "{ local tmp = 1; tmp + 2 }",
-        "{ a = 1 }.a",
-        "{ a = 1 } with { a = 2 }",
-        "{ a = 1 } else #err -> { a = 0 }",
+        "{ .a = 1; .b = 2; }",
+        "{ tmp = 1; .a = tmp; .b = tmp + 1; }",
+        "{ tmp = 1; tmp + 2 }",
+        "{ .a = 1 }.a",
+        "{ .a = 1 } with { a = 2 }",
+        "{ .a = 1 } else #err -> { .a = 0 }",
+        "if (c) { .a = 1 } else { .a = 2 }",
+        "if c { .a = 1 } else { .a = 2 }",
         "if (c) { a = 1 } else { a = 2 }",
-        "if c { a = 1 } else { a = 2 }",
-        "if (c) { local a = 1 } else { local a = 2 }",
-        "if (c) { a = 1; b = 2; } else { a = 2; b = 10; }",
-        "if (c1) { if (c2) { a = 1 } else { a = 2 } } else if (c3) { a = 3 } else { a = 4 }",
-        "if (c) { a = x -> x } else { a = y -> y }",
-        "match x { 0 -> { a = 1 }, 1 -> { local a = 2 }, _ -> { a = 3; b = 4; } }",
-        "loop { a = 1 }",
-        "loop t { local a = t }",
-        "for x in xs { a = x }",
-        "for x in xs { local tmp = x; a = tmp; }",
+        "if (c) { .a = 1; .b = 2; } else { .a = 2; .b = 10; }",
+        "if (c1) { if (c2) { .a = 1 } else { .a = 2 } } else if (c3) { .a = 3 } else { .a = 4 }",
+        "if (c) { .a = x -> x } else { .a = y -> y }",
+        "match x { 0 -> { .a = 1 }, 1 -> { a = 2 }, _ -> { .a = 3; .b = 4; } }",
+        "loop { .a = 1 }",
+        "loop t { a = t }",
+        "for x in xs { .a = x }",
+        "for x in xs { tmp = x; .a = tmp; }",
+        "x -> { .a = x }",
         "x -> { a = x }",
-        "x -> { local a = x }",
-        "x -> { a = x; b = x + 1; }",
-        "e else #err -> { a = 0 }",
-        "if ({ a = 1 }.a == 1) { b = 2 } else { b = 3 }",
-        r#""v=${ { a = 1 } }""#,
+        "x -> { .a = x; .b = x + 1; }",
+        "e else #err -> { .a = 0 }",
+        "if ({ .a = 1 }.a == 1) { .b = 2 } else { .b = 3 }",
+        r#""v=${ { .a = 1 } }""#,
     ] {
         let (_, _, errs) = parse_expr(FileId(0), expr_src, &mut interner);
         assert!(errs.is_empty(), "expr `{expr_src}` failed: {errs:?}");
     }
 
     let module_src = r#"
-x = { a = 1 };
-y = { local a = 1 };
-z = { a = 1; b = 2; };
-w = if (c) { a = 1; b = 2; } else { a = 2; b = 10; };
-f() { a = 1 }
-g() { local a = 1 }
-h() = { a = 1 };
-Point.m { a = this.x }
+x = { .a = 1 };
+y = { a = 1 };
+z = { .a = 1; .b = 2; };
+w = if (c) { .a = 1; .b = 2; } else { .a = 2; .b = 10; };
+f() { .a = 1 }
+g() { a = 1 }
+h() = { .a = 1 };
+Point.m { .a = this.x }
 "#;
     let parsed = parse_module(FileId(0), module_src, &mut interner);
     assert!(
@@ -196,16 +220,16 @@ fn multi_statement_missing_semicolon_and_head_negative_controls() {
 
     // Two or more statements MUST terminate every statement with `;` (`design/02-02 §2.3`).
     for bad_multi in [
-        "{ a = 1; b = 2 }",
-        "{ local a = 1; b = 2 }",
-        "{ a = 1; local b = 2 }",
-        "{ a = 1; b: int = 2 }",
-        "{ a = 1; b, c = p }",
-        "{ f(); a = 1 }",
-        "{ struct S { x: int } a = 1 }",
-        "{ a = 1 b = 2 }",
-        "{ a = 1, b = 2 }",
-        "if (c) { a = 1; b = 2 } else { a = 2; b = 10; }",
+        "{ .a = 1; .b = 2 }",
+        "{ a = 1; .b = 2 }",
+        "{ .a = 1; b = 2 }",
+        "{ .a = 1; .b: int = 2 }",
+        "{ .a = 1; .b, .c = p }",
+        "{ f(); .a = 1 }",
+        "{ struct S { x: int } .a = 1 }",
+        "{ .a = 1 .b = 2 }",
+        "{ .a = 1, .b = 2 }",
+        "if (c) { .a = 1; .b = 2 } else { .a = 2; .b = 10; }",
     ] {
         let (_, _, errs) = parse_expr(FileId(0), bad_multi, &mut interner);
         assert!(
@@ -229,8 +253,8 @@ fn multi_statement_missing_semicolon_and_head_negative_controls() {
 
     // Single-binding blocks in `HEAD` position emit `E_SYN_BLOCK_IN_HEAD` with verified `(...)` repair.
     for bad_head in [
+        "if { .a = 1 } { 2 } else { 3 }",
         "if { a = 1 } { 2 } else { 3 }",
-        "if { local a = 1 } { 2 } else { 3 }",
     ] {
         let (_, _, h_errs) = parse_expr(FileId(0), bad_head, &mut interner);
         assert!(
@@ -303,24 +327,24 @@ fn canonical_formatter_is_idempotent_and_unifies_single_binding_blocks() {
     assert_eq!(f_bare, "{\n  a = 1;\n}");
 
     for src in [
+        "{ .a = 1 }",
         "{ a = 1 }",
-        "{ local a = 1 }",
-        "{ a: int = 1 }",
-        "{ a, b = p }",
+        "{ .a: int = 1 }",
+        "{ .a, .b = p }",
         "{ _ = f() }",
-        "{ a = 1; b = 2; }",
-        "{ local tmp = 1; tmp + 2 }",
-        "{ local tmp = 1; a = tmp; b = tmp + 1; }",
-        "if (c) { a = 1 } else { a = 2 }",
-        "if (c) { a = 1; b = 2; } else { a = 2; b = 10; }",
-        "if ({ a = 1 }) { b = 2 } else { b = 3 }",
-        "if ({ a = 1 }.a == 1) { b = 2 } else { b = 3 }",
-        "match x { 0 -> { a = 1 }, 1 -> { local a = 2 }, _ -> { a = 3; b = 4; } }",
-        "loop { a = 1 }",
-        "for x in xs { a = x }",
-        "x -> { a = x }",
-        "x -> ({ a = x }.a)",
-        "e else #err -> { a = 0 }",
+        "{ .a = 1; .b = 2; }",
+        "{ tmp = 1; tmp + 2 }",
+        "{ tmp = 1; .a = tmp; .b = tmp + 1; }",
+        "if (c) { .a = 1 } else { .a = 2 }",
+        "if (c) { .a = 1; .b = 2; } else { .a = 2; .b = 10; }",
+        "if ({ .a = 1 }) { .b = 2 } else { .b = 3 }",
+        "if ({ .a = 1 }.a == 1) { .b = 2 } else { .b = 3 }",
+        "match x { 0 -> { .a = 1 }, 1 -> { a = 2 }, _ -> { .a = 3; .b = 4; } }",
+        "loop { .a = 1 }",
+        "for x in xs { .a = x }",
+        "x -> { .a = x }",
+        "x -> ({ .a = x }.a)",
+        "e else #err -> { .a = 0 }",
     ] {
         let (a1, r1, e1) = parse_expr(FileId(0), src, &mut interner);
         assert!(e1.is_empty(), "parse1 `{src}`: {e1:?}");
@@ -332,14 +356,14 @@ fn canonical_formatter_is_idempotent_and_unifies_single_binding_blocks() {
     }
 
     let mod_src = "\
-x = { a = 1 };
-y = { local a = 1 };
-z = { a = 1; b = 2; };
-w = if (c) { a = 1; b = 2; } else { a = 2; b = 10; };
-f() { a = 1 }
-g() = { a = 1 };
-({ a = 1 });
-({ a = 1 }.a);
+x = { .a = 1 };
+y = { a = 1 };
+z = { .a = 1; .b = 2; };
+w = if (c) { .a = 1; .b = 2; } else { .a = 2; .b = 10; };
+f() { .a = 1 }
+g() = { .a = 1 };
+({ .a = 1 });
+({ .a = 1 }.a);
 ";
     let p1 = parse_module(FileId(0), mod_src, &mut interner);
     assert!(p1.errors.is_empty(), "{:?}", p1.errors);

@@ -192,7 +192,7 @@ local def_b() -> int = 41;
 struct Pair { a: int, b: int = def_b() }
 struct SubPair { import Pair, c: int = 1 }
 main() -> int = {
-    local sp = SubPair(a: 0);
+    sp = SubPair(a: 0);
     sp.b + sp.c
 };
 "#;

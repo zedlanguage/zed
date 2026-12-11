@@ -34,16 +34,16 @@ check_prefix(s: Utf8String, expected: Utf8String) -> bool = (s ++ "!") == expect
 has_min_len(xs: [int], min_len: int) -> bool = xs.len() >= min_len;
 
 eval_bundle(s: Utf8String, xs: [int], flag: bool) -> (bool, bool, bool, bool) = {
-    local a = check_prefix(s, "hello!") &&& has_min_len(xs, 3) &&& flag;
-    local b = check_prefix(s, "wrong!") &&& has_min_len(xs, 3) &&& true;
-    local c = check_prefix(s, "nope!") ||| has_min_len(xs, 99) ||| flag;
-    local d = (check_prefix(s, "hello!") &&& has_min_len(xs, 2)) ||| false;
+    a = check_prefix(s, "hello!") &&& has_min_len(xs, 3) &&& flag;
+    b = check_prefix(s, "wrong!") &&& has_min_len(xs, 3) &&& true;
+    c = check_prefix(s, "nope!") ||| has_min_len(xs, 99) ||| flag;
+    d = (check_prefix(s, "hello!") &&& has_min_len(xs, 2)) ||| false;
     (a, b, c, d)
 };
 
 main() -> (bool, bool, bool, bool) = {
-    local s = "hello";
-    local xs = [1, 2, 3, 4];
+    s = "hello";
+    xs = [1, 2, 3, 4];
     eval_bundle(s, xs, true)
 };
 "#;
@@ -133,10 +133,10 @@ fn r6_par_bool_real_multi_worker_temporal_cancellation_zero_leaks() -> TestRes {
     // 1. Moderate loop count: verify 4-way differential parity including heap allocations in loops.
     let parity_src = r#"
 spin_alloc(limit: int, tag: Utf8String) -> bool = {
-    local sim = loop t {
+    sim = loop t {
         while t < limit;
-        initial acc = 0;
-        local tmp = tag ++ "!";
+        initial .acc = 0;
+        tmp = tag ++ "!";
         acc' = acc + tmp.len();
     };
     sim.acc > 0
@@ -146,9 +146,9 @@ fast_false(n: int) -> bool = n < 0;
 fast_true(n: int) -> bool = n > 0;
 
 main() -> (bool, bool, bool) = {
-    local a = spin_alloc(30, "work") &&& fast_false(5);
-    local b = fast_false(5) &&& spin_alloc(30, "work");
-    local c = spin_alloc(30, "work") ||| fast_true(5);
+    a = spin_alloc(30, "work") &&& fast_false(5);
+    b = fast_false(5) &&& spin_alloc(30, "work");
+    c = spin_alloc(30, "work") ||| fast_true(5);
     (a, b, c)
 };
 "#;
@@ -169,10 +169,10 @@ main() -> (bool, bool, bool) = {
     //    Must cancel promptly (< 2s) and leave `ctx.heap.live_objects() == 0`!
     let cancel_src = r#"
 heavy_spin(limit: int, prefix: Utf8String) -> bool = {
-    local sim = loop t {
+    sim = loop t {
         while t < limit;
-        initial acc = 0;
-        local s = prefix ++ "-iter";
+        initial .acc = 0;
+        s = prefix ++ "-iter";
         acc' = acc + s.len();
     };
     sim.acc >= 0
@@ -222,10 +222,10 @@ main() -> bool = heavy_spin(25_000_000, "cancel-me") &&& fast_decide(10);
     //    plus non-tail recursive helper inside `&&&` cancelling via `zed_rt_stack_enter`.
     let inline_loop_src = r#"
 main() -> bool = {
-    local inline_ok = (
+    inline_ok = (
         loop t {
             while t < 40;
-            initial acc = 0;
+            initial .acc = 0;
             acc' = acc + 1;
         }.acc > 0
     ) &&& (1 < 2);
@@ -244,7 +244,7 @@ main() -> bool = {
 deep_rec(n: int, s: Utf8String) -> bool = if n <= 0 {
     s.len() > 0
 } else {
-    local sub = deep_rec(n - 1, s ++ "x");
+    sub = deep_rec(n - 1, s ++ "x");
     sub && (s.len() > 0)
 };
 
@@ -267,8 +267,8 @@ check_secrets(
     b: bool with taint(#secret),
     c: bool with taint(#secret),
 ) -> (bool, bool) = {
-    local both = a &&& b &&& c;
-    local either = a ||| b ||| c;
+    both = a &&& b &&& c;
+    either = a ||| b ||| c;
     (both, either)
 };
 
@@ -325,7 +325,7 @@ check_secret_err(a: bool with taint(#secret), b: bool with taint(#secret), ok: b
     secret_or_err(a, ok) &&& b;
 
 run_sec(a: bool, b: bool, ok: bool) -> Utf8String = {
-    local v = check_secret_err(a, b, ok) else #secretFail(msg) -> msg;
+    v = check_secret_err(a, b, ok) else #secretFail(msg) -> msg;
     match v {
         true -> "ok",
         false -> "no",
@@ -427,7 +427,7 @@ may_fail(ok: bool, tag: Utf8String) -> bool | #badCheck(Utf8String) =
     if ok { true } else { #badCheck(tag ++ "-err") };
 
 run_case(ok: bool, tag: Utf8String) -> Utf8String = {
-    local v = (may_fail(ok, tag) &&& true &&& true) else #badCheck(msg) -> msg;
+    v = (may_fail(ok, tag) &&& true &&& true) else #badCheck(msg) -> msg;
     match v {
         true -> "ok",
         false -> "false",
@@ -550,10 +550,10 @@ fn zed_kernel_term_par_bool_direct_semantics_analysis_and_hashing() -> TestRes {
 fn r6_par_bool_nested_cancel_propagates_promptly_zero_leaks() -> TestRes {
     let nested_cancel_src = r#"
 heavy_spin(limit: int, prefix: Utf8String) -> bool = {
-    local sim = loop t {
+    sim = loop t {
         while t < limit;
-        initial acc = 0;
-        local s = prefix ++ "-nest";
+        initial .acc = 0;
+        s = prefix ++ "-nest";
         acc' = acc + s.len();
     };
     sim.acc >= 0
@@ -599,7 +599,7 @@ fn r6_par_bool_clif_promotes_outer_captures_before_spawning_lanes() -> TestRes {
 check_len(s: Utf8String, k: int) -> bool = s.len() >= k;
 
 main() -> bool = {
-    local s = "shared-parent-string";
+    s = "shared-parent-string";
     check_len(s, 3) &&& check_len(s, 5)
 };
 "#;

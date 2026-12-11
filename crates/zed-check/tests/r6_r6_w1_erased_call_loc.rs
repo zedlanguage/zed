@@ -110,19 +110,19 @@ struct ShadowUnErased {{ import MidErased, g: int = 9 }}
     for (label, body) in [
         (
             "redecl_no_def",
-            "f() -> int = { @erased local _v = RedeclNoDef(); 0 };",
+            "f() -> int = { @erased _v = RedeclNoDef(); 0 };",
         ),
         (
             "diamond_second_def",
-            "f() -> int = { @erased local _v = DiamondSecond(); 0 };",
+            "f() -> int = { @erased _v = DiamondSecond(); 0 };",
         ),
         (
             "three_hop_mid_adds_imp",
-            "f() -> int = { @erased local _v = SubThreeHop(); 0 };",
+            "f() -> int = { @erased _v = SubThreeHop(); 0 };",
         ),
         (
             "direct_first_named_misses_s",
-            "f() -> int = { @erased local _v = DirectFirst(x: 42); 0 };",
+            "f() -> int = { @erased _v = DirectFirst(x: 42); 0 };",
         ),
     ] {
         let src = format!("{hdr}\n{body}\n");
@@ -134,10 +134,9 @@ struct ShadowUnErased {{ import MidErased, g: int = 9 }}
             rep.refusals
         );
     }
-    let pos_miss = format!("{hdr}\nf() -> int = {{ @erased local _v = DirectFirst(42); 0 }};\n");
+    let pos_miss = format!("{hdr}\nf() -> int = {{ @erased _v = DirectFirst(42); 0 }};\n");
     assert!(count_erased_code(&check_erased_src(&pos_miss), E_ERASED_IMPURE_EXPR) >= 1);
-    let pos_both =
-        format!("{hdr}\nf() -> int = {{ @erased local _v = DirectFirst(42, 99); 0 }};\n");
+    let pos_both = format!("{hdr}\nf() -> int = {{ @erased _v = DirectFirst(42, 99); 0 }};\n");
     assert_eq!(
         count_erased_code(&check_erased_src(&pos_both), E_ERASED_IMPURE_EXPR),
         0
@@ -145,11 +144,11 @@ struct ShadowUnErased {{ import MidErased, g: int = 9 }}
     for (label, body) in [
         (
             "mid_override_pure",
-            "f() -> int = { @erased local _v = SubFromMidPure(); 0 };",
+            "f() -> int = { @erased _v = SubFromMidPure(); 0 };",
         ),
         (
             "direct_first_supplies_s",
-            "f() -> int = { @erased local _v = DirectFirst(x: 42, s: 99); 0 };",
+            "f() -> int = { @erased _v = DirectFirst(x: 42, s: 99); 0 };",
         ),
     ] {
         let src = format!("{hdr}\n{body}\n");
@@ -216,7 +215,7 @@ fn r6_r6_u1_nested_struct_decls_in_erased_and_call_loc() -> TestRes {
         "{IMPURE_HDR}
 outer_bad() -> int {{
     struct Inner {{ k: int = impure_helper() }}
-    @erased local _x = Inner();
+    @erased _x = Inner();
     0
 }}
 "
@@ -234,7 +233,7 @@ outer_bad() -> int {{
 outer_imp() -> int {{
     struct B {{ k: int = impure_helper() }}
     struct C {{ import B }}
-    @erased local _x = C();
+    @erased _x = C();
     0
 }}
 "
@@ -254,7 +253,7 @@ outer_imp() -> int {{
 diag_ctor() -> int {{
     struct B {{ k: int = impure_helper() }}
     struct C {{ import B }}
-    local _c = C();
+    _c = C();
     0
 }}
 "
@@ -272,7 +271,7 @@ diag_ctor() -> int {{
         "{IMPURE_HDR}
 @diagnostic
 diag_decl_only() -> int {{
-    struct Unused {{ k: int = impure_helper() }}
+    struct _Unused {{ k: int = impure_helper() }}
     0
 }}
 "
@@ -300,39 +299,39 @@ id_int(x: int) -> int = x;
     for (label, body) in [
         (
             "iife_named_before_pos_1",
-            "f() -> int = { @erased local _x = ((a: int, g: () -> int) -> g())(0, g: impure_helper); 0 };",
+            "f() -> int = { @erased _x = ((a: int, g: () -> int) -> g())(0, g: impure_helper); 0 };",
         ),
         (
             "match_result_origin",
-            "f() -> int = { local g = match impure_helper { q -> q }; @erased local _x = g(); 0 };",
+            "f() -> int = { g = match impure_helper { q -> q }; @erased _x = g(); 0 };",
         ),
         (
             "match_arm_hof_call",
-            "f() -> int = { @erased local _x = match impure_helper { q -> run(q) }; 0 };",
+            "f() -> int = { @erased _x = match impure_helper { q -> run(q) }; 0 };",
         ),
         (
             "match_ctor_impure_cb",
-            "f() -> int = { local b = FnBox(cb: impure_helper, val: 1); @erased local _x = match b { FnBox(cb: q, val: _) -> q() }; 0 };",
+            "f() -> int = { b = FnBox(cb: impure_helper, val: 1); @erased _x = match b { FnBox(cb: q, val: _) -> q() }; 0 };",
         ),
         (
             "match_ctor_param_cb",
-            "f(b: FnBox) -> int = { @erased local _x = match b { FnBox(cb: q, val: _) -> q() }; 0 };",
+            "f(b: FnBox) -> int = { @erased _x = match b { FnBox(cb: q, val: _) -> q() }; 0 };",
         ),
         (
             "match_tuple_cb",
-            "f() -> int = { local p = (1, impure_helper); @erased local _x = match p { (_, q) -> q() }; 0 };",
+            "f() -> int = { p = (1, impure_helper); @erased _x = match p { (_, q) -> q() }; 0 };",
         ),
         (
             "match_list_cb",
-            "f() -> int = { local xs = [impure_helper]; @erased local _x = match xs { [q] -> q(), _ -> 0 }; 0 };",
+            "f() -> int = { xs = [impure_helper]; @erased _x = match xs { [q] -> q(), _ -> 0 }; 0 };",
         ),
         (
             "for_two_binder_array",
-            "f() -> int = { @erased local _xs = for _i -> g in [impure_helper] { g() }; 0 };",
+            "f() -> int = { @erased _xs = for _i -> g in [impure_helper] { g() }; 0 };",
         ),
         (
             "for_two_binder_map",
-            "f() -> int = { @erased local _xs = for _k -> g in { 0 -> impure_helper } { g() }; 0 };",
+            "f() -> int = { @erased _xs = for _k -> g in { 0 -> impure_helper } { g() }; 0 };",
         ),
     ] {
         let src = format!("{hdr}\n{body}\n");
@@ -345,7 +344,7 @@ id_int(x: int) -> int = x;
         );
     }
     let iife_pos = format!(
-        "{hdr}\nf() -> int = {{ @erased local _x = ((g: () -> int, a: () -> int) -> g())(a: impure_helper, g: pure_helper); 0 }};\n"
+        "{hdr}\nf() -> int = {{ @erased _x = ((g: () -> int, a: () -> int) -> g())(a: impure_helper, g: pure_helper); 0 }};\n"
     );
     assert_type_valid("iife_pos_first_arg", &iife_pos);
     assert!(count_erased_code(&check_erased_src(&iife_pos), E_ERASED_IMPURE_EXPR) >= 1);
@@ -363,27 +362,27 @@ id_int(x: int) -> int = x;
     for (label, body) in [
         (
             "iife_named_pure",
-            "f() -> int = { @erased local _x = ((a: int, g: () -> int) -> g())(0, g: pure_helper); 0 };",
+            "f() -> int = { @erased _x = ((a: int, g: () -> int) -> g())(0, g: pure_helper); 0 };",
         ),
         (
             "match_pure_binder",
-            "f() -> int = { @erased local _x = match pure_helper { q -> q() }; 0 };",
+            "f() -> int = { @erased _x = match pure_helper { q -> q() }; 0 };",
         ),
         (
             "match_pure_branches",
-            "f(x: int) -> int = { local g = match x { 0 -> pure_helper, _ -> pure_helper }; @erased local _x = g(); 0 };",
+            "f(x: int) -> int = { g = match x { 0 -> pure_helper, _ -> pure_helper }; @erased _x = g(); 0 };",
         ),
         (
             "match_non_arrow_field",
-            "f(b: FnBox) -> int = { @erased local _x = match b { FnBox(cb: _, val: v) -> id_int(v) }; 0 };",
+            "f(b: FnBox) -> int = { @erased _x = match b { FnBox(cb: _, val: v) -> id_int(v) }; 0 };",
         ),
         (
             "match_unused_cb_binder",
-            "f(b: FnBox) -> int = { @erased local _x = match b { FnBox(cb: _q, val: _) -> pure_helper() }; 0 };",
+            "f(b: FnBox) -> int = { @erased _x = match b { FnBox(cb: _q, val: _) -> pure_helper() }; 0 };",
         ),
         (
             "for_two_binder_pure",
-            "f() -> int = { @erased local _xs = for _i -> g in [pure_helper] { g() }; 0 };",
+            "f() -> int = { @erased _xs = for _i -> g in [pure_helper] { g() }; 0 };",
         ),
     ] {
         let src = format!("{hdr}\n{body}\n");
@@ -447,7 +446,7 @@ fallible_cb(flag: bool) -> ((int) -> int) | #err((int) -> int) = if flag {{ pure
         ),
         (
             "nested_indexed_def_call_loc",
-            "f() -> int | #notFound = { local a[i in 0..<2] = callLocation.line; a[0] };",
+            "f() -> int | #notFound = { a[i in 0..<2] = callLocation.line; a[0] };",
         ),
         ("top_expr_call_loc", "callLocation;\n"),
     ] {
@@ -475,8 +474,8 @@ fallible_cb(flag: bool) -> ((int) -> int) | #err((int) -> int) = if flag {{ pure
 #[test]
 fn r6_r6_u3_nested_decl_and_stmt_digest_non_collision_and_erasure() -> TestRes {
     // Nested `Decl::Struct` distinct defaults must produce distinct ZIR digests.
-    let s1 = "f() -> int = { struct S { x: int = 1 } 0 };";
-    let s2 = "f() -> int = { struct S { x: int = 2 } 0 };";
+    let s1 = "f() -> int = { struct _S { x: int = 1 } 0 };";
+    let s2 = "f() -> int = { struct _S { x: int = 2 } 0 };";
     assert_type_valid("nested_struct_d1", s1);
     assert_type_valid("nested_struct_d2", s2);
     assert_ne!(
@@ -486,8 +485,8 @@ fn r6_r6_u3_nested_decl_and_stmt_digest_non_collision_and_erasure() -> TestRes {
     );
 
     // Nested `Stmt::IndexedDef` distinct values must produce distinct ZIR digests.
-    let idx1 = "f() -> int | #notFound = { local a[i in 0..<2] = i + 1; a[0] };";
-    let idx2 = "f() -> int | #notFound = { local a[i in 0..<2] = i + 2; a[0] };";
+    let idx1 = "f() -> int | #notFound = { a[i in 0..<2] = i + 1; a[0] };";
+    let idx2 = "f() -> int | #notFound = { a[i in 0..<2] = i + 2; a[0] };";
     assert_type_valid("nested_idx_d1", idx1);
     assert_type_valid("nested_idx_d2", idx2);
     assert_ne!(
@@ -545,9 +544,9 @@ fn r6_r6_u6_survivor_kills_punned_annot_and_free_combinators() -> TestRes {
     let pun_bad = format!(
         "{IMPURE_HDR}
 f() -> int {{
-    local f = impure_helper;
-    local g = ((f: () -> int) -> f)(f:);
-    @erased local _x = run(g);
+    f = impure_helper;
+    g = ((f: () -> int) -> f)(f:);
+    @erased _x = run(g);
     0
 }}
 "
@@ -563,9 +562,9 @@ f() -> int {{
     let pun_ok = format!(
         "{IMPURE_HDR}
 f() -> int {{
-    local f = pure_helper;
-    local g = ((f: () -> int) -> f)(f:);
-    @erased local _x = run(g);
+    f = pure_helper;
+    g = ((f: () -> int) -> f)(f:);
+    @erased _x = run(g);
     0
 }}
 "
@@ -651,19 +650,19 @@ nested_forms(b: FnBox, ob: OuterBox) -> int = {{
     type MyFn = () -> int;
     struct LocalS {{ x: int = impure_helper() }}
     a[i in 0..<2] = i with a[0] = 0;
-    local _st = loop {{
+    _st = loop {{
         initial arr[i in 0..<2] = 0;
         initial k: int = 0;
         k' <- k + 1;
         break;
     }};
-    @erased local _s = LocalS();
-    @erased local _m1 = match b {{ FnBox(cb: q, val: _) -> {{ local _t = 1; q() }} }};
-    @erased local _m2 = match b {{ FnBox(cb: q, val: _) -> ({{ q: }}).q() }};
-    @erased local _m3 = match b {{ FnBox(cb: q, val: _) -> (() -> q())() }};
-    @erased local _m4 = match b {{ FnBox(cb: q, val: _) -> run_q(q:) }};
-    @erased local _m5 = match ob {{ OuterBox(inner: FnBox(cb: q, val: _)) -> q() }};
-    @erased local _lp = {{ local g = loop {{ break; }}; 0 }};
+    @erased _s = LocalS();
+    @erased _m1 = match b {{ FnBox(cb: q, val: _) -> {{ _t = 1; q() }} }};
+    @erased _m2 = match b {{ FnBox(cb: q, val: _) -> ({{ q: }}).q() }};
+    @erased _m3 = match b {{ FnBox(cb: q, val: _) -> (() -> q())() }};
+    @erased _m4 = match b {{ FnBox(cb: q, val: _) -> run_q(q:) }};
+    @erased _m5 = match ob {{ OuterBox(inner: FnBox(cb: q, val: _)) -> q() }};
+    @erased _lp = {{ g = loop {{ break; }}; 0 }};
     return a[0];
 }};
 "
@@ -706,7 +705,7 @@ f(x: int, unk_fn: () -> int) -> int = {{
     log(match {{ cb: impure_helper }} {{ {{ cb: g }} -> g() }});
     log(match [impure_helper] {{ [g, ..rest] -> g(), _ -> 0 }});
     log({{ a[i in 0..<2] = i with a[0] = impure_helper(); a[0] }});
-    log({{ @tag(0) local b[0] = impure_helper() with b[j in 0..<1] = 0; b[0] }});
+    log({{ @tag(0) b[0] = impure_helper() with b[j in 0..<1] = 0; b[0] }});
     log({{ ((impure_helper: () -> int) -> impure_helper())(impure_helper:) }});
     log({{ ((pure_zero: () -> int) -> pure_zero())(pure_zero:) }});
     log({{ ((unk_fn: () -> int) -> unk_fn())(unk_fn:) }});
@@ -714,10 +713,10 @@ f(x: int, unk_fn: () -> int) -> int = {{
 }};
 @diagnostic
 diag_hof(x: int) -> int = {{
-    local _a = [1].map(match x {{ 0 -> @tag impure_id, _ -> {{ local g = pure_id; g }} }});
-    local _b = [1].map((pure_id else #err -> pure_id));
-    local _c = [1].fold(init: 0, f: (_a: int, _b: int) -> 0);
-    local _d = [1].map(match (x, pure_id) {{ (0, g) -> g, _ -> pure_id }});
+    _a = [1].map(match x {{ 0 -> @tag impure_id, _ -> {{ g = pure_id; g }} }});
+    _b = [1].map((pure_id else #err -> pure_id));
+    _c = [1].fold(init: 0, f: (_a: int, _b: int) -> 0);
+    _d = [1].map(match (x, pure_id) {{ (0, g) -> g, _ -> pure_id }});
     0
 }};
 "

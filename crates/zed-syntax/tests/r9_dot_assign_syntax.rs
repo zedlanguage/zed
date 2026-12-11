@@ -210,9 +210,18 @@ fn positive_dot_assign_indexed_ack_push_and_legacy_default() -> TestRes {
         Some((Some("top_ack"), false))
     );
     let mut leg_int = Interner::new();
-    let leg = parse_module(FileId(1), "f() { local x = 1; x }", &mut leg_int);
+    let leg = parse_module_with_mode(
+        FileId(1),
+        "f() { local x = 1; x }",
+        &mut leg_int,
+        SyntaxMode::Legacy,
+    );
     assert!(leg.errors.is_empty());
     assert_eq!(leg.arena.syntax_mode(), SyntaxMode::Legacy);
+    let mut def_int = Interner::new();
+    let def_mod = parse_module(FileId(2), "f() { x = 1; x }", &mut def_int);
+    assert!(def_mod.errors.is_empty());
+    assert_eq!(def_mod.arena.syntax_mode(), SyntaxMode::DotAssign);
     Ok(())
 }
 
@@ -419,7 +428,7 @@ fn negative_leading_dot_state_update_missing_semi_and_if_repairs() -> TestRes {
 #[test]
 fn canonical_formatter_punning_and_110_column_width() -> TestRes {
     assert_eq!(CANON_LINE_WIDTH, 110);
-    assert_eq!(FormatOptions::default(), FormatOptions::legacy());
+    assert_eq!(FormatOptions::default(), FormatOptions::dot_assign());
     assert_eq!(FormatOptions::dot_assign().line_width, 110);
     assert_eq!(FormatOptions::dot_assign().mode, SyntaxMode::DotAssign);
 
@@ -632,7 +641,8 @@ fn ast_eq_mode_aware_punning_equivalence() -> TestRes {
     let b = "f(x: int) = g(x:);";
     assert!(mods_eq(a, b, Some(SyntaxMode::DotAssign))?);
     assert!(mods_eq(b, a, Some(SyntaxMode::DotAssign))?);
-    assert!(!mods_eq(a, b, None)?);
+    assert!(mods_eq(a, b, None)?);
+    assert!(!mods_eq(a, b, Some(SyntaxMode::Legacy))?);
     Ok(())
 }
 
@@ -765,7 +775,7 @@ fn dot_bind_and_destruct_edge_recovery_and_legacy_isolation() -> TestRes {
         "f(r) { .{ a } = r; }",
     ] {
         let mut interner = Interner::new();
-        let out = parse_module(FileId(11), leg_src, &mut interner);
+        let out = parse_module_with_mode(FileId(11), leg_src, &mut interner, SyntaxMode::Legacy);
         assert!(
             !out.errors.is_empty(),
             "expected legacy err for `{leg_src}`"
@@ -790,7 +800,12 @@ fn ast_dot_assign_tables_and_canon_edge_cases() -> TestRes {
     );
 
     let mut leg_i = Interner::new();
-    let leg = parse_module(FileId(14), "f() { local h = 1; e = 2; }", &mut leg_i);
+    let leg = parse_module_with_mode(
+        FileId(14),
+        "f() { local h = 1; e = 2; }",
+        &mut leg_i,
+        SyntaxMode::Legacy,
+    );
     assert!(leg.errors.is_empty());
     let dot_from_leg = format_module_canonical_with_mode(
         &leg.arena,

@@ -420,7 +420,7 @@ nested_or_tuple(p: (#x | #y, int)) -> int = match p {
 
 is_union(v: int | #none) -> int = match v {
     (n is int) -> {
-        local f = (k: int) -> n + k;
+        f = (k: int) -> n + k;
         f(1)
     },
     (is #none) -> 0,
@@ -428,19 +428,19 @@ is_union(v: int | #none) -> int = match v {
 
 record_shorthand_capture(r: { a: int, b: int }) -> int = match r {
     { a:, b: y } -> {
-        local g = (z: int) -> a + y + z;
+        g = (z: int) -> a + y + z;
         g(3)
     },
 };
 
 main() -> int = {
-    local a1 = area(Circle(tag: #circle, r: 4));
-    local a2 = area(Rect(tag: #rect, w: 3, h: 5));
-    local r1 = classify_range(-5) + classify_range(5) + classify_range(15) + classify_range(25);
-    local o1 = or_bind(#a(7)) + or_bind(#b(8));
-    local t1 = nested_or_tuple((#y, 6));
-    local i1 = is_union(9) + is_union(#none);
-    local c1 = record_shorthand_capture({ a: 2, b: 4 });
+    a1 = area(Circle(tag: #circle, r: 4));
+    a2 = area(Rect(tag: #rect, w: 3, h: 5));
+    r1 = classify_range(-5) + classify_range(5) + classify_range(15) + classify_range(25);
+    o1 = or_bind(#a(7)) + or_bind(#b(8));
+    t1 = nested_or_tuple((#y, 6));
+    i1 = is_union(9) + is_union(#none);
+    c1 = record_shorthand_capture({ a: 2, b: 4 });
     // a1=16, a2=15, r1=(-1+1+2+3=5), o1=(17+18=35), t1=12, i1=(10+0=10), c1=9 => 102
     a1 + a2 + r1 + o1 + t1 + i1 + c1
 };

@@ -72,12 +72,12 @@ u(v: { x: int }) -> int = match v {
     // 2. List patterns with rest binder (both empty and non-empty items) on `[int]` and `any`.
     let src_list = r#"
 list_pat(xs: [int], a: any) -> int = {
-    local r1 = match xs {
+    r1 = match xs {
         [h, ..rest] -> h,
         [..all] -> 0,
         _ -> 1,
     };
-    local r2 = match a {
+    r2 = match a {
         [x, ..ys] -> 1,
         _ -> 0,
     };
@@ -160,7 +160,7 @@ ref3(t: ((int, bool), int)) -> int = match t {
         use zed_hash::FastHashMap;
         use zed_syntax::ast::{Expr, ExprId};
 
-        let list_src = "host(cap: int, xs: [int]) -> int = { local f = (ys: [int]) -> match ys { [h, ..rest] -> h + cap, [..all] -> cap, _ -> 0 }; f(xs) };\n";
+        let list_src = "host(cap: int, xs: [int]) -> int = { f = (ys: [int]) -> match ys { [h, ..rest] -> h + cap, [..all] -> cap, _ -> 0 }; f(xs) };\n";
         let mut i_cap = Interner::new();
         let p_cap = parse_module(FileId(0), list_src, &mut i_cap);
         let pre = PreludeConfig::standard(&mut i_cap);
@@ -200,7 +200,7 @@ ref3(t: ((int, bool), int)) -> int = match t {
 empty_m(x: #a | #b) -> int = match x {};
 single_line(x: #a | #b) -> int = match x { #a -> 1 };
 synth_m(x: #a | #b) -> int = {
-    local v = match x { #a -> 1 };
+    v = match x { #a -> 1 };
     v
 };
 last_unreach(x: #a | #b) -> int = match x {
@@ -247,14 +247,14 @@ fn closure_capture_and_full_r2_zir_kernel_differential_execution() {
 struct Pair { x: int, y: int }
 
 closure_pats(base: int, q: #pt({ a: int, b: int })) -> int = {
-    local f = (p: Pair, u: int | #none) -> {
-        local r1 = match p {
+    f = (p: Pair, u: int | #none) -> {
+        r1 = match p {
             Pair(x:, y: yy) -> x + yy + base,
         };
-        local r2 = match q {
+        r2 = match q {
             #pt(a:, b: bb) -> a + bb,
         };
-        local r3 = match u {
+        r3 = match u {
             (n is int) -> n,
             #none -> 0,
         };
@@ -271,34 +271,34 @@ scalar_and_range_pats(
     s: Utf8String,
     r: { a: int, b: int, c: int }
 ) -> int = {
-    local rb = { k: b };
-    local v1 = match rb {
+    rb = { k: b };
+    v1 = match rb {
         { k: true } -> 10,
         { k: false } -> 20,
     };
-    local v2 = match n {
+    v2 = match n {
         (0..=5) -> 1,
         (6..<10) -> 2,
         (10..) -> 3,
         _ -> 4,
     };
-    local rq = { v: q };
-    local v3 = match rq {
+    rq = { v: q };
+    v3 = match rq {
         { v: 0.5r } -> 5,
         { v: -0.5r } -> 6,
         { v: _ } -> 7,
     };
-    local rf = { v: fl };
-    local v4 = match rf {
+    rf = { v: fl };
+    v4 = match rf {
         { v: 1.5 } -> 8,
         { v: _ } -> 9,
     };
-    local rs = { v: s };
-    local v5 = match rs {
+    rs = { v: s };
+    v5 = match rs {
         { v: "ok" } -> 11,
         { v: _ } -> 12,
     };
-    local v6 = match r {
+    v6 = match r {
         { a: 1, b: 2, c: } -> c,
         { a: _, b: _, c: _ } -> 0,
     };
@@ -311,18 +311,18 @@ atom_and_or_binders(
     pt: #pt({ x: int, y: int }),
     pr: #pair(int, int)
 ) -> int = {
-    local o1 = match sw {
+    o1 = match sw {
         (#pair(x, y) | #rev(y, x)) -> x * 10 + y,
     };
-    local o2 = match k {
+    o2 = match k {
         (#a(v) | #b(v)) where v > 0 -> v,
         _ -> 0,
     };
-    local o3 = match pt {
+    o3 = match pt {
         #pt(x: 0, y:) -> y,
         #pt(x:, y:) -> x + y,
     };
-    local o4 = match pr {
+    o4 = match pr {
         #pair(a, b) -> a + b,
     };
     o1 + o2 + o3 + o4
@@ -341,47 +341,47 @@ is_pat_variants(
     mby: Bytes | #none,
     mun: () | #none
 ) -> int = {
-    local r1 = match u {
+    r1 = match u {
         (is #_) -> 1,
         (n is int) -> n,
     };
-    local r2 = match a {
+    r2 = match a {
         (is #ok) -> 10,
         _ -> 20,
     };
-    local r3 = match flag {
+    r3 = match flag {
         (is true) -> 100,
         _ -> 200,
     };
-    local r4 = match k {
+    r4 = match k {
         (is 7) -> 7,
         (x is int) -> x,
     };
-    local r5 = match mb {
+    r5 = match mb {
         (b is bool) -> if b { 1 } else { 2 },
         (is #none) -> 0,
     };
-    local r6 = match mf {
+    r6 = match mf {
         (is f64) -> 1,
         (is #none) -> 0,
     };
-    local r7 = match mq {
+    r7 = match mq {
         (is rat) -> 1,
         (is #none) -> 0,
     };
-    local r8 = match ms {
+    r8 = match ms {
         (is Utf8String) -> 1,
         (is #none) -> 0,
     };
-    local r9 = match mf32 {
+    r9 = match mf32 {
         (is f32) -> 1,
         (is #none) -> 0,
     };
-    local r10 = match mby {
+    r10 = match mby {
         (is Bytes) -> 1,
         (is #none) -> 0,
     };
-    local r11 = match mun {
+    r11 = match mun {
         (is Unit) -> 1,
         (is #none) -> 0,
     };
@@ -393,26 +393,26 @@ ext_or_and_atoms(
     t: (#x, int) | (#y, int),
     nested: #a(int) | #b(int) | #c(int)
 ) -> int = {
-    local a = match v {
+    a = match v {
         ({ tag: #a, x: } | { tag: #b, x: } | #one(x) | #two(x, _)) where x > 0 -> x,
         _ -> 0,
     };
-    local b = match t {
+    b = match t {
         ((#x, n) | (#y, n)) -> n,
     };
-    local c = match nested {
+    c = match nested {
         ((#a(n) | #b(n)) | #c(n)) -> n,
     };
     a + b + c
 };
 
 main() -> int = {
-    local a = closure_pats(10, #pt({ a: 3, b: 4 }));
-    local b = scalar_and_range_pats(true, 12, 0.5r, 1.5, "ok", { a: 1, b: 2, c: 3 });
-    local c = scalar_and_range_pats(false, 7, -0.5r, 2.0, "no", { a: 9, b: 2, c: 3 });
-    local d = atom_and_or_binders(#rev(3, 2), #b(4), #pt({ x: 0, y: 5 }), #pair(6, 7));
-    local e = is_pat_variants(3, #ok, true, 7, true, 1.0, #none, 0.5r, "hi", #none, ());
-    local f = ext_or_and_atoms({ tag: #b, x: 9 }, (#x, 2), #c(3))
+    a = closure_pats(10, #pt({ a: 3, b: 4 }));
+    b = scalar_and_range_pats(true, 12, 0.5r, 1.5, "ok", { a: 1, b: 2, c: 3 });
+    c = scalar_and_range_pats(false, 7, -0.5r, 2.0, "no", { a: 9, b: 2, c: 3 });
+    d = atom_and_or_binders(#rev(3, 2), #b(4), #pt({ x: 0, y: 5 }), #pair(6, 7));
+    e = is_pat_variants(3, #ok, true, 7, true, 1.0, #none, 0.5r, "hi", #none, ());
+    f = ext_or_and_atoms({ tag: #b, x: 9 }, (#x, 2), #c(3))
         + ext_or_and_atoms(#one(4), (#y, 1), #b(2))
         + ext_or_and_atoms(#two(5, 6), (#x, 0), #a(1));
     a + b + c + d + e + f

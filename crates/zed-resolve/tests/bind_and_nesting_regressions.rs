@@ -125,7 +125,7 @@ fn nested_active_decl_preserves_self_recursion_and_overload_pending_active() {
     // 1. Self-recursive local function never read outside its own body MUST trigger UnusedBinding.
     let src_unused = "\
 main(x: int) -> int {
-  local rec(n: int) -> int = if n <= 0 { 0 } else { rec(n - 1) };
+  rec(n: int) -> int = if n <= 0 { 0 } else { rec(n - 1) };
   x + 1
 }
 ";
@@ -147,8 +147,8 @@ main(x: int) -> int {
 struct A { v: int }
 struct B { v: int }
 main(a: A) -> int {
-  local ov(x: A) -> int = ov(x);
-  local ov(x: B) -> int = ov(x);
+  ov(x: A) -> int = ov(x);
+  ov(x: B) -> int = ov(x);
   a.v
 }
 ";
@@ -170,8 +170,8 @@ main(a: A) -> int {
 struct A { v: int }
 struct B { v: int }
 main(a: A) -> int {
-  local ov(x: A) -> int = ov(x);
-  local ov(x: B) -> int = ov(x);
+  ov(x: A) -> int = ov(x);
+  ov(x: B) -> int = ov(x);
   ov(a)
 }
 ";
@@ -184,7 +184,7 @@ main(a: A) -> int {
     let mut deep = String::from("main(seed: int) -> int {\n");
     let depth = 32usize;
     for i in 0..depth {
-        let _ = writeln!(deep, "  local f{i:02}(v{i:02}: int) -> int {{");
+        let _ = writeln!(deep, "  f{i:02}(v{i:02}: int) -> int {{");
     }
     let last = depth - 1;
     let _ = writeln!(deep, "  seed + v{last:02}");

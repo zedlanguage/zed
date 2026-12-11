@@ -196,7 +196,7 @@ fn compile_interleave_base(
         unit.file_id,
         &unit.source,
         interner,
-        zed_syntax::SyntaxMode::Legacy,
+        zed_syntax::SyntaxMode::DotAssign,
     );
     Ok(crate::pipeline::compile_parsed_unit_with_intrinsics(
         parsed,

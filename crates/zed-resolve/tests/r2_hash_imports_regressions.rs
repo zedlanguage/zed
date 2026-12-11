@@ -219,7 +219,7 @@ local base_v = 10;
 local struct LBox { x: int = base_v }
 @pure
 local helper_rich(a: int = base_v, b: int = 1) -> int {
-    local sub(z: int) -> int = z + base_v;
+    sub(z: int) -> int = z + base_v;
     base_v.out <- a;
     r = { a:, y: sub(b) } with { y = -a };
     m = (a ~sub~ b) + r.y + r?.y + r::size + ([a, b])[0] + (a, b)[0];
@@ -235,7 +235,7 @@ local renamed_v = 10;
 local struct RBox { x: int = renamed_v }
 @pure
 local renamed_rich(a: int = renamed_v, b: int = 1) -> int {
-    local inner(w: int) -> int = w + renamed_v;
+    inner(w: int) -> int = w + renamed_v;
     renamed_v.out <- a;
     rec = { a:, y: inner(b) } with { y = -a };
     mid = (a ~inner~ b) + rec.y + rec?.y + rec::size + ([a, b])[0] + (a, b)[0];

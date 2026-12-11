@@ -56,7 +56,7 @@ pub struct DocSiteConfig {
 impl Default for DocSiteConfig {
     fn default() -> Self {
         Self {
-            syntax_mode: SyntaxMode::Legacy,
+            syntax_mode: SyntaxMode::DotAssign,
             document_private: false,
             strict_links: false,
         }

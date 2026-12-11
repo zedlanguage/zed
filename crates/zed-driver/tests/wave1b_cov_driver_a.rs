@@ -180,7 +180,7 @@ safe_div(a: int, b: int) -> int | #divByZero = a div b;
 sum(p: Pt) -> int = p.x + p.y;
 label_s() -> String = "hello";
 main() -> int = {
-    local p = Pt(x: 1, y: 2);
+    p = Pt(x: 1, y: 2);
     p.sum() + abs(const_v) + (safe_div(4, 2) else #divByZero -> 0)
 };
 "#;
@@ -193,7 +193,7 @@ main() -> int = {
         "rich.zed",
         rich_src,
         CompileConfig::default(),
-        SyntaxMode::Legacy,
+        SyntaxMode::DotAssign,
     )?;
     let toks = collect_semantic_tokens(rich_src, &unit);
     assert!(!toks.is_empty());

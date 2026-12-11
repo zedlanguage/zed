@@ -184,16 +184,16 @@ pos_zero() -> f64 = 0.0;
 make_nan() -> f64 = 0.0 / 0.0;
 
 main() -> (int, int, int, int, bool, f64, f64, f64, rat, Utf8String) = {
-    local big = (9223372036854775807 * 9223372036854775807) + 1;
-    local neg_big = -big;
-    local q = (-7 div 2) else #divByZero -> -999;
-    local r = (-7 mod 2) else #divByZero -> -888;
-    local sc = (false && ((10 div 0) > 0)) || true;
-    local nz = neg_zero() + neg_zero();
-    local pz = pos_zero() + neg_zero();
-    local nan_v = make_nan();
-    local rt = (0.5r + 1r) * 2r;
-    local st = "zed" ++ "-" ++ "aot!";
+    big = (9223372036854775807 * 9223372036854775807) + 1;
+    neg_big = -big;
+    q = (-7 div 2) else #divByZero -> -999;
+    r = (-7 mod 2) else #divByZero -> -888;
+    sc = (false && ((10 div 0) > 0)) || true;
+    nz = neg_zero() + neg_zero();
+    pz = pos_zero() + neg_zero();
+    nan_v = make_nan();
+    rt = (0.5r + 1r) * 2r;
+    st = "zed" ++ "-" ++ "aot!";
     (big, neg_big, q, r, sc, nz, pz, nan_v, rt, st)
 };
 "#;
@@ -243,19 +243,19 @@ classify(x: int) -> Utf8String = match x {
 };
 
 main() -> (int, bool, bool, int, Utf8String, int, int, Utf8String, Utf8String) = {
-    local f = fact(8);
-    local ev = is_even(10);
-    local od = is_odd(9);
-    local add = make_adder(5, "hi");
-    local v1, s1 = add(7);
-    local nested = (k: int) -> {
-        local inner = (m: int) -> m + k + 3;
+    f = fact(8);
+    ev = is_even(10);
+    od = is_odd(9);
+    add = make_adder(5, "hi");
+    v1, s1 = add(7);
+    nested = (k: int) -> {
+        inner = (m: int) -> m + k + 3;
         inner(2)
     };
-    local v2 = apply_twice(nested, 4);
-    local recovered = safe_div(9, 0) else #divByZero -> -42;
-    local pay = (if true { #bad("oops") } else { "ok" }) else #bad(msg) -> msg ++ "!";
-    local cls = classify(1) ++ "/" ++ classify(7);
+    v2 = apply_twice(nested, 4);
+    recovered = safe_div(9, 0) else #divByZero -> -42;
+    pay = (if true { #bad("oops") } else { "ok" }) else #bad(msg) -> msg ++ "!";
+    cls = classify(1) ++ "/" ++ classify(7);
     (f, ev, od, v1, s1, v2, recovered, pay, cls)
 };
 "#;

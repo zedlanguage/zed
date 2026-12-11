@@ -63,7 +63,7 @@ fn cli_mutate_populates_reuses_and_invalidates_verdict_cache() -> Result<()> {
     let dir = TempDir::new("main")?;
     let file = dir.0.join("unit.zed");
     let cache = dir.0.join("verdicts");
-    let src = "inc(x: int) -> int = { local y = x + 1; y } test { 5 -> 6 }\n";
+    let src = "inc(x: int) -> int = { y = x + 1; y } test { 5 -> 6 }\n";
     fs::write(&file, src)?;
 
     let args = [
@@ -87,7 +87,8 @@ fn cli_mutate_populates_reuses_and_invalidates_verdict_cache() -> Result<()> {
     );
 
     // Re-running on an alpha-equivalent renamed + commented file hits the exact same keys!
-    let renamed = "// alpha-equivalent comment\ninc(x: int) -> int = { local z = x + 1; z } test { 5 -> 6 }\n";
+    let renamed =
+        "// alpha-equivalent comment\ninc(x: int) -> int = { z = x + 1; z } test { 5 -> 6 }\n";
     fs::write(&file, renamed)?;
     let r2 = run_zedc(&dir.0, &args)?;
     assert_eq!(r2["killed"], 1);
@@ -151,7 +152,7 @@ fn cli_mutate_populates_reuses_and_invalidates_verdict_cache() -> Result<()> {
     // Changing source logic invalidates fail-closed (creates new baseline + mutant keys).
     fs::write(
         &file,
-        "inc(x: int) -> int = { local z = x + 2; z } test { 5 -> 7 }\n",
+        "inc(x: int) -> int = { z = x + 2; z } test { 5 -> 7 }\n",
     )?;
     let r6 = run_zedc(&dir.0, &args)?;
     assert_eq!(r6["killed"], 1);
@@ -198,10 +199,10 @@ fn cli_mutate_covers_properties_filters_and_all_operators() -> Result<()> {
     let cache = dir.0.join("verdicts");
     let src = "\
 check_all(a: int[1..=8], b: int[1..=8]) -> int = {\n\
-    local c1 = a < b && a <= b;\n\
-    local c2 = a > b || a >= b;\n\
-    local c3 = a == b && a != 0;\n\
-    local s = a + b - 1;\n\
+    c1 = a < b && a <= b;\n\
+    c2 = a > b || a >= b;\n\
+    c3 = a == b && a != 0;\n\
+    s = a + b - 1;\n\
     if c1 || c2 || c3 { s * 1 } else { 0 }\n\
 } test { (2, 3) -> 4, (3, 2) -> 4, (2, 2) -> 3 }\n\
 prop_ok(x: int[1..=6]) -> bool = check_all(x, x) > 0;\n";

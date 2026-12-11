@@ -59,11 +59,7 @@ pub(crate) fn cmd_lsp(args: LspArgs) -> Result<String> {
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    let mode = if args.dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
+    let mode = crate::syntax_mode_flag(args.dot_assign);
     let clean_exit = serve_lsp_io(
         &mut reader,
         &mut writer,

@@ -87,12 +87,12 @@ fn r6_r7_u2_decl_id_struct_isolation_erased_and_call_loc() -> TestRes {
         "{HDR}
 f1() -> int {{
     struct Inner {{ k: int = 1 }}
-    @erased local _x = Inner();
+    @erased _x = Inner();
     0
 }}
 f2() -> int {{
     struct Inner {{ k: int = impure_helper() }}
-    @erased local _x = Inner();
+    @erased _x = Inner();
     0
 }}
 "
@@ -113,7 +113,7 @@ ok_top(s: S) -> int = s.ghost;
 bad_inner() -> int {
     @erased
     struct S { ghost: int = 2 }
-    local s: S = S(ghost: 2);
+    s: S = S(ghost: 2);
     s.ghost
 }
 ";
@@ -132,7 +132,7 @@ bad_inner() -> int {
 struct S { ghost: int = 1 }
 ok_inner() -> int {
     struct S { ghost: int = 2 }
-    local s: S = S(ghost: 2);
+    s: S = S(ghost: 2);
     s.ghost
 }
 ";
@@ -151,13 +151,13 @@ ok_inner() -> int {
 @diagnostic
 d1() -> int {{
     struct Inner {{ k: int = 1 }}
-    local _x = Inner();
+    _x = Inner();
     0
 }}
 @diagnostic
 d2() -> int {{
     struct Inner {{ k: int = impure_helper() }}
-    local _x = Inner();
+    _x = Inner();
     0
 }}
 "
@@ -215,7 +215,7 @@ fn r6_r7_u3_erased_sibling_defaults_untyped_lambda_and_nested_match_captures() -
     );
 
     // 2. `@erased` lambda sibling default bypass.
-    let lam_sib = "f() -> int = { @erased local _h = (cb: () -> int, x: int = cb()) -> x; 0 };\n";
+    let lam_sib = "f() -> int = { @erased _h = (cb: () -> int, x: int = cb()) -> x; 0 };\n";
     assert_type_valid("u3_lam_sib", lam_sib);
     assert!(
         count_erased_code(&check_erased_src(lam_sib), E_ERASED_IMPURE_EXPR) >= 1,
@@ -240,7 +240,7 @@ ok_plain(r: PlainS, x: int = r.ghost) -> int = x;
     let untyped_lam = "
 apply_cb(cb: () -> int) -> int = cb();
 f() -> int = {
-    local h: (() -> int) -> int = (cb) -> { @erased local _x = apply_cb(cb); 0 };
+    h: (() -> int) -> int = (cb) -> { @erased _x = apply_cb(cb); 0 };
     h(() -> 1)
 };
 ";
@@ -254,15 +254,15 @@ f() -> int = {
     for (label, body) in [
         (
             "match_nested_fn",
-            "f() -> int = { local g = match impure_helper { q -> { wrap() -> int = q(); wrap } }; @erased local _x = g(); 0 };",
+            "f() -> int = { g = match impure_helper { q -> { wrap() -> int = q(); wrap } }; @erased _x = g(); 0 };",
         ),
         (
             "match_nested_struct_def",
-            "f() -> int = { local g = match impure_helper { q -> { struct W { v: int = q() } () -> W().v } }; @erased local _x = g(); 0 };",
+            "f() -> int = { g = match impure_helper { q -> { struct W { v: int = q() } () -> W().v } }; @erased _x = g(); 0 };",
         ),
         (
             "match_lambda_param_default",
-            "f() -> int = { local g = match impure_helper { q -> ((x: int = q()) -> x) }; @erased local _x = g(); 0 };",
+            "f() -> int = { g = match impure_helper { q -> ((x: int = q()) -> x) }; @erased _x = g(); 0 };",
         ),
     ] {
         let src = format!("{HDR}\n{body}\n");
@@ -351,7 +351,7 @@ fn r6_r7_u6_and_u7_positional_lambda_and_survivor_kills() -> TestRes {
     // `J7` / `J2` / `M04` / `U2a`: positional lambda binding (`@erased` INSIDE lambda body!).
     let j7 = format!(
         "{HDR}
-k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x = f(); 0 }})(imp, g: pure_helper);
+k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased _x = f(); 0 }})(imp, g: pure_helper);
 "
     );
     assert_type_valid("j7_pos", &j7);
@@ -362,7 +362,7 @@ k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x 
 
     let j2_clean = format!(
         "{HDR}
-k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x = f(); 0 }})(g: imp, f: pure_helper);
+k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased _x = f(); 0 }})(g: imp, f: pure_helper);
 "
     );
     assert_type_valid("j2_clean", &j2_clean);
@@ -374,7 +374,7 @@ k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x 
 
     let j2_bad = format!(
         "{HDR}
-k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x = g(); 0 }})(g: imp, f: pure_helper);
+k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased _x = g(); 0 }})(g: imp, f: pure_helper);
 "
     );
     assert_type_valid("j2_bad", &j2_bad);
@@ -388,14 +388,14 @@ k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x 
         "{HDR}
 struct BaseImp {{ s: int = impure_helper(), a: int = 1 }}
 struct DirectFirst {{ x: int = 10, import BaseImp }}
-f() -> int = {{ @erased local _v = DirectFirst(x: 42); 0 }};
+f() -> int = {{ @erased _v = DirectFirst(x: 42); 0 }};
 "
     );
     let m01_named_hit = format!(
         "{HDR}
 struct BaseImp {{ s: int = impure_helper(), a: int = 1 }}
 struct DirectFirst {{ x: int = 10, import BaseImp }}
-f() -> int = {{ @erased local _v = DirectFirst(x: 42, s: 99); 0 }};
+f() -> int = {{ @erased _v = DirectFirst(x: 42, s: 99); 0 }};
 "
     );
     assert_type_valid("m01_named_miss", &m01_named_miss);
@@ -409,14 +409,14 @@ f() -> int = {{ @erased local _v = DirectFirst(x: 42, s: 99); 0 }};
         "{HDR}
 struct BaseImp {{ s: int = impure_helper(), a: int = 1 }}
 struct DirectFirst {{ x: int = 10, import BaseImp }}
-f() -> int = {{ @erased local _v = DirectFirst(42); 0 }};
+f() -> int = {{ @erased _v = DirectFirst(42); 0 }};
 "
     );
     let m01_pos_hit = format!(
         "{HDR}
 struct BaseImp {{ s: int = impure_helper(), a: int = 1 }}
 struct DirectFirst {{ x: int = 10, import BaseImp }}
-f() -> int = {{ @erased local _v = DirectFirst(42, 99); 0 }};
+f() -> int = {{ @erased _v = DirectFirst(42, 99); 0 }};
 "
     );
     assert!(count_erased_code(&check_erased_src(&m01_pos_miss), E_ERASED_IMPURE_EXPR) >= 1);
@@ -429,8 +429,8 @@ f() -> int = {{ @erased local _v = DirectFirst(42, 99); 0 }};
     let m06_list = format!(
         "{HDR}
 f() -> int = {{
-    local xs = [impure_helper];
-    @erased local _r = for _i -> g in xs {{ g() }};
+    xs = [impure_helper];
+    @erased _r = for _i -> g in xs {{ g() }};
     0
 }};
 "
@@ -438,8 +438,8 @@ f() -> int = {{
     let m07_map = format!(
         "{HDR}
 f() -> int = {{
-    local m = {{ 0 -> impure_helper }};
-    @erased local _r = for _k -> g in m {{ g() }};
+    m = {{ 0 -> impure_helper }};
+    @erased _r = for _k -> g in m {{ g() }};
     0
 }};
 "
@@ -511,19 +511,19 @@ fn r6_r7_cov_nested_decl_exprs_and_iife_call_loc_defaults() -> TestRes {
     for (label, body) in [
         (
             "match_fn_returns_q",
-            "f() -> int = { local g = match impure_helper { q -> { @pure h(x: int = 0) -> (() -> int) = q; h() } }; @erased local _r = g(); 0 };",
+            "f() -> int = { g = match impure_helper { q -> { @pure h(x: int = 0) -> (() -> int) = q; h() } }; @erased _r = g(); 0 };",
         ),
         (
             "match_struct_default_q",
-            "f() -> int = { local g = match impure_helper { q -> { struct W { cb: () -> int = q } W().cb } }; @erased local _r = g(); 0 };",
+            "f() -> int = { g = match impure_helper { q -> { struct W { cb: () -> int = q } W().cb } }; @erased _r = g(); 0 };",
         ),
         (
             "match_bind_push_indexed_q",
-            "f() -> int = { local g = match impure_helper { q -> { local a[i in 0..<1] = 1 with a[0] = 2; local v = q; v } }; @erased local _r = g(); 0 };",
+            "f() -> int = { g = match impure_helper { q -> { a[i in 0..<1] = 1 with a[0] = 2; v = q; v } }; @erased _r = g(); 0 };",
         ),
         (
             "match_push_decl_q",
-            "f() -> int = { local g = match impure_helper { q -> { out[0] <- 1; q } }; @erased local _r = g(); 0 };",
+            "f() -> int = { g = match impure_helper { q -> { out[0] <- 1; q } }; @erased _r = g(); 0 };",
         ),
     ] {
         let src = format!("{HDR}\n{body}\n");

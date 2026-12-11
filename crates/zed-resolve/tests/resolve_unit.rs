@@ -235,7 +235,7 @@ demo(xs: [int], p: Node(int), flag: bool) -> int {
     upd = p with { value = a };
     chk = a is int;
     rng = 0..=a;
-    _tup = (rec, upd, chk, rng, [1, 2], -a, a::size);
+    _tup = (rec, upd, chk, rng, [1, 2], -a, a::size, LocalRec(v: a).read());
 
     matched = match xs {
         [head, ..rest] where flag -> head,

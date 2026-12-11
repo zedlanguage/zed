@@ -1,222 +1,225 @@
-// Standard Zed core prelude: identity, constant combinators, ordering,
-// pairs, option, result, and failure-handling helpers.
+//! Standard Zed core prelude: identity, constant combinators, ordering, pairs, option, result, checked
+//! Euclidean division, and target-overridable 64-bit bitwise intrinsics (`design/05-04 §5b`).
 
+/// Three-way total ordering result (`#lt`, `#eq`, `#gt`).
 type Ordering = #lt | #eq | #gt;
+
+/// Optional integer (`int | #none`).
 type IntOption = int | #none;
+
+/// Optional boolean (`bool | #none`).
 type BoolOption = bool | #none;
+
+/// Optional UTF-8 string (`Utf8String | #none`).
 type StrOption = Utf8String | #none;
+
+/// Fallible integer result carrying a `#err(Utf8String)` failure atom.
 type IntResult = int | #err(Utf8String);
+
+/// Fallible UTF-8 string result carrying a `#err(Utf8String)` failure atom.
 type StrResult = Utf8String | #err(Utf8String);
 
+/// Ordered pair of integers.
 struct Pair {
-    first: int,
-    second: int,
+  /// First element of the pair.
+  first: int,
+  /// Second element of the pair.
+  second: int,
 }
 
+/// Returns integer [x] unchanged.
 identity(x: int) -> int = x;
+
+/// Returns boolean [x] unchanged.
 identity(x: bool) -> bool = x;
+
+/// Returns `f64` [x] unchanged.
 identity(x: f64) -> f64 = x;
+
+/// Returns string [x] unchanged.
 identity(x: Utf8String) -> Utf8String = x;
 
+/// Constant combinator returning integer [x] while discarding [_ignored].
 always(x: int, _ignored: int) -> int = x;
+
+/// Constant combinator returning boolean [x] while discarding [_ignored].
 always(x: bool, _ignored: bool) -> bool = x;
+
+/// Constant combinator returning string [x] while discarding [_ignored].
 always(x: Utf8String, _ignored: Utf8String) -> Utf8String = x;
 
+/// Logical negation of boolean [b].
 bool_not(b: bool) -> bool = !b;
 
-// --- Ordering & Comparison ---
+/// Three-way comparison of integers [a] and [b].
+compare(a: int, b: int) -> Ordering = if a < b then #lt else if a > b then #gt else #eq;
 
-compare(a: int, b: int) -> Ordering = if a < b {
-    #lt
-} else if a > b {
-    #gt
-} else {
-    #eq
-};
+/// Three-way comparison of `f64` values [a] and [b].
+compare(a: f64, b: f64) -> Ordering = if a < b then #lt else if a > b then #gt else #eq;
 
-compare(a: f64, b: f64) -> Ordering = if a < b {
-    #lt
-} else if a > b {
-    #gt
-} else {
-    #eq
-};
+/// Returns `true` iff ordering [o] is `#lt`.
+is_lt(o: Ordering) -> bool = match o { #lt -> true, #eq -> false, #gt -> false };
 
-is_lt(o: Ordering) -> bool = match o {
-    #lt -> true,
-    #eq -> false,
-    #gt -> false,
-};
+/// Returns `true` iff ordering [o] is `#eq`.
+is_eq(o: Ordering) -> bool = match o { #lt -> false, #eq -> true, #gt -> false };
 
-is_eq(o: Ordering) -> bool = match o {
-    #lt -> false,
-    #eq -> true,
-    #gt -> false,
-};
+/// Returns `true` iff ordering [o] is `#gt`.
+is_gt(o: Ordering) -> bool = match o { #lt -> false, #eq -> false, #gt -> true };
 
-is_gt(o: Ordering) -> bool = match o {
-    #lt -> false,
-    #eq -> false,
-    #gt -> true,
-};
+/// Reverses ordering [o] (`#lt <-> #gt`, `#eq -> #eq`).
+flip_ordering(o: Ordering) -> Ordering = match o { #lt -> #gt, #eq -> #eq, #gt -> #lt };
 
-flip_ordering(o: Ordering) -> Ordering = match o {
-    #lt -> #gt,
-    #eq -> #eq,
-    #gt -> #lt,
-};
+/// Maps ordering [o] to `-1`, `0`, or `1`.
+ordering_to_int(o: Ordering) -> int[-1..=1] = match o { #lt -> -1, #eq -> 0, #gt -> 1 };
 
-// Maps `#lt -> -1`, `#eq -> 0`, `#gt -> 1`.
-ordering_to_int(o: Ordering) -> int[-1..=1] = match o {
-    #lt -> -1,
-    #eq -> 0,
-    #gt -> 1,
-};
-
+/// Swaps the `first` and `second` elements of pair [p].
 swap_pair(p: Pair) -> Pair = Pair(first: p.second, second: p.first);
 
-// --- Option & Result Combinators ---
+/// Returns `true` when [v] holds an integer rather than `#none`.
+is_some(v: IntOption) -> bool = match v { #none -> false, _ -> true };
 
-is_some(v: IntOption) -> bool = match v {
-    #none -> false,
-    _ -> true,
-};
+/// Returns `true` when [v] is `#none`.
+is_none(v: IntOption) -> bool = match v { #none -> true, _ -> false };
 
-is_none(v: IntOption) -> bool = match v {
-    #none -> true,
-    _ -> false,
-};
-
+/// Unwraps integer option [v], returning [fallback] when `#none`.
 unwrap_or(v: IntOption, fallback: int) -> int = v else #none -> fallback;
+
+/// Unwraps boolean option [v], returning [fallback] when `#none`.
 unwrap_or(v: BoolOption, fallback: bool) -> bool = v else #none -> fallback;
+
+/// Unwraps string option [v], returning [fallback] when `#none`.
 unwrap_or(v: StrOption, fallback: Utf8String) -> Utf8String = v else #none -> fallback;
 
-map_option(v: IntOption, f: int -> int) -> IntOption = match v {
-    #none -> #none,
-    x -> f(x),
-};
+/// Applies [f] to the payload of [v] when present, preserving `#none`.
+map_option(v: IntOption, f: int -> int) -> IntOption = match v { #none -> #none, x -> f(x) };
 
-and_then_option(v: IntOption, f: int -> IntOption) -> IntOption = match v {
-    #none -> #none,
-    x -> f(x),
-};
+/// Monadic bind applying [f] to the payload of [v] when present, preserving `#none`.
+and_then_option(v: IntOption, f: int -> IntOption) -> IntOption = match v { #none -> #none, x -> f(x) };
 
-is_ok(v: IntResult) -> bool = match v {
-    #err(_) -> false,
-    _ -> true,
-};
+/// Returns `true` when [v] is an integer rather than `#err(_)`.
+is_ok(v: IntResult) -> bool = match v { #err(_) -> false, _ -> true };
 
-is_err(v: IntResult) -> bool = match v {
-    #err(_) -> true,
-    _ -> false,
-};
+/// Returns `true` when [v] is `#err(_)`.
+is_err(v: IntResult) -> bool = match v { #err(_) -> true, _ -> false };
 
+/// Unwraps integer result [v], returning [fallback] on `#err(_)`.
 result_or(v: IntResult, fallback: int) -> int = v else #err(_) -> fallback;
+
+/// Unwraps string result [v], returning [fallback] on `#err(_)`.
 result_or(v: StrResult, fallback: Utf8String) -> Utf8String = v else #err(_) -> fallback;
 
-map_result(v: IntResult, f: int -> int) -> IntResult = match v {
-    #err(msg) -> #err(msg),
-    x -> f(x),
-};
+/// Applies [f] to the success integer of [v], forwarding `#err(msg)`.
+map_result(v: IntResult, f: int -> int) -> IntResult = match v { #err(msg) -> #err(msg), x -> f(x) };
 
+/// Extracts the error message from [v], or returns [default_msg] on success.
 err_message(v: IntResult, default_msg: Utf8String) -> Utf8String = match v {
-    #err(msg) -> msg,
-    _ -> default_msg,
+  #err(msg) -> msg,
+  _ -> default_msg,
 };
 
-// --- Checked Euclidean Integer Division (`#divByZero` when `b == 0`) ---
-
+/// Checked Euclidean integer division of [a] by [b] (`#divByZero` when `b == 0`).
 checked_div(a: int, b: int) -> int | #divByZero = a div b;
-div_or(a: int, b: int, fallback: int) -> int = (a div b) else #divByZero -> fallback;
-mod_or(a: int, b: int, fallback: int) -> int = (a mod b) else #divByZero -> fallback;
 
-// --- Bitwise 64-Bit Target-Overridable Intrinsics (`design/05-04 §5b`) ---
+/// Euclidean quotient `a div b`, returning [fallback] when `b == 0`.
+div_or(a: int, b: int, fallback: int) -> int = a div b else #divByZero -> fallback;
 
+/// Euclidean remainder `a mod b`, returning [fallback] when `b == 0`.
+mod_or(a: int, b: int, fallback: int) -> int = a mod b else #divByZero -> fallback;
+
+/// Extracts the unsigned low 32 bits of [x].
 local bit_lo32(x: int) -> int = bitAnd(x, 4294967295);
+
+/// Extracts the unsigned high 32 bits of 64-bit word [x].
 local bit_hi32(x: int) -> int = bitAnd(shr(x, 32), 4294967295);
-local bit_join64(hi: int, lo: int) -> int = if hi >= 2147483648 {
-    shl(hi - 4294967296, 32) + lo
-} else {
-    shl(hi, 32) + lo
-};
 
-local bit_pop32(v: int, acc: int[0..=32]) -> int[0..=32] = if v <= 0 || acc >= 32 {
-    acc
-} else {
-    bit_pop32(bitAnd(v, v - 1), acc + 1)
-};
+/// Rejoins unsigned 32-bit halves [hi] and [lo] into a signed 64-bit integer.
+local bit_join64(hi: int, lo: int) -> int = if hi >= 2147483648 then shl(hi - 4294967296, 32) + lo else shl(
+  hi,
+  32,
+)
+  + lo;
 
+/// Counts set bits in 32-bit unsigned word [v] into [acc].
+local bit_pop32(v: int, acc: int[0..=32]) -> int[0..=32] = if v <= 0 || acc >= 32 then acc else bit_pop32(
+  bitAnd(v, v - 1),
+  acc + 1,
+);
+
+/// Returns the population count (number of set bits in the 64-bit two's-complement representation of [x]).
 @intrinsic("bit.popcount")
 popcount(x: int) -> int[0..=64] = bit_pop32(bit_lo32(x), 0) + bit_pop32(bit_hi32(x), 0);
 
-local bit_clz32(v: int, n: int[0..=32]) -> int[0..=32] = if n <= 0 {
-    32
-} else if v == 0 {
-    32
-} else if bitAnd(v, shl(1, n - 1)) != 0 {
-    32 - n
-} else {
-    bit_clz32(v, n - 1)
-};
+/// Counts leading zero bits in 32-bit unsigned word [v] starting at bit position [n].
+local bit_clz32(v: int, n: int[0..=32]) -> int[0..=32] = if n <= 0 || v == 0 { 32 } else if bitAnd(
+  v,
+  shl(1, n - 1),
+)
+  != 0 { 32 - n } else { bit_clz32(v, n - 1) };
 
+/// Returns the number of leading zero bits in 64-bit word [x] (`64` for `0`).
 @intrinsic("bit.clz")
-clz(x: int) -> int[0..=64] = {
-    local hi = bit_hi32(x);
-    if hi != 0 { bit_clz32(hi, 32) } else { 32 + bit_clz32(bit_lo32(x), 32) }
-};
+clz(x: int) -> int[0..=64] {
+  hi = bit_hi32(x);
+  if hi != 0 then bit_clz32(hi, 32) else 32 + bit_clz32(bit_lo32(x), 32)
+}
 
-local bit_ctz32(v: int, n: int[0..=32]) -> int[0..=32] = if n >= 32 {
-    32
-} else if v == 0 {
-    32
-} else if bitAnd(shr(v, n), 1) != 0 {
-    n
-} else {
-    bit_ctz32(v, n + 1)
-};
+/// Counts trailing zero bits in 32-bit unsigned word [v] starting at bit position [n].
+local bit_ctz32(v: int, n: int[0..=32]) -> int[0..=32] = if n >= 32 || v == 0 { 32 } else if bitAnd(
+  shr(v, n),
+  1,
+)
+  != 0 { n } else { bit_ctz32(v, n + 1) };
 
+/// Returns the number of trailing zero bits in 64-bit word [x] (`64` for `0`).
 @intrinsic("bit.ctz")
-ctz(x: int) -> int[0..=64] = {
-    local lo = bit_lo32(x);
-    if lo != 0 { bit_ctz32(lo, 0) } else { 32 + bit_ctz32(bit_hi32(x), 0) }
-};
+ctz(x: int) -> int[0..=64] {
+  lo = bit_lo32(x);
+  if lo != 0 then bit_ctz32(lo, 0) else 32 + bit_ctz32(bit_hi32(x), 0)
+}
 
-local bit_shl(v: int, k: int) -> int = if k <= 0 { v } else { shl(v, k) };
-local bit_shr(v: int, k: int) -> int = if k <= 0 { v } else { shr(v, k) };
+/// Guarded left shift of [v] by non-negative [k].
+local bit_shl(v: int, k: int) -> int = if k <= 0 then v else shl(v, k);
 
-local bit_rotl_norm(hi: int, lo: int, k: int) -> int = if k <= 0 {
-    bit_join64(hi, lo)
-} else if k >= 32 {
-    bit_rotl_norm(lo, hi, k - 32)
+/// Guarded logical right shift of [v] by non-negative [k].
+local bit_shr(v: int, k: int) -> int = if k <= 0 then v else shr(v, k);
+
+/// Rotates `(hi, lo)` left by normalized shift [k] (`0..=63`).
+local bit_rotl_norm(hi: int, lo: int, k: int) -> int = if k <= 0 { bit_join64(hi, lo) } else if k >= 32 {
+  bit_rotl_norm(lo, hi, k - 32)
 } else {
-    local nh = bitOr(bitAnd(bit_shl(hi, k), 4294967295), bit_shr(lo, 32 - k));
-    local nl = bitOr(bitAnd(bit_shl(lo, k), 4294967295), bit_shr(hi, 32 - k));
-    bit_join64(nh, nl)
+  nh = bitOr(bitAnd(bit_shl(hi, k), 4294967295), bit_shr(lo, 32 - k));
+  nl = bitOr(bitAnd(bit_shl(lo, k), 4294967295), bit_shr(hi, 32 - k));
+  bit_join64(nh, nl)
 };
 
+/// Rotates 64-bit word [x] left by `n mod 64` bits.
 @intrinsic("bit.rotl")
 rotl(x: int, n: int) -> int = bit_rotl_norm(bit_hi32(x), bit_lo32(x), n mod 64);
 
+/// Rotates 64-bit word [x] right by `n mod 64` bits.
 @intrinsic("bit.rotr")
-rotr(x: int, n: int) -> int = {
-    local k = n mod 64;
-    bit_rotl_norm(bit_hi32(x), bit_lo32(x), if k == 0 { 0 } else { 64 - k })
-};
+rotr(x: int, n: int) -> int {
+  k = n mod 64;
+  bit_rotl_norm(bit_hi32(x), bit_lo32(x), if k == 0 then 0 else 64 - k)
+}
 
+/// Reverses byte order within unsigned 32-bit word [v].
 local bit_bswap32(v: int) -> int = bitOr(
-    bitOr(shl(bitAnd(v, 255), 24), shl(bitAnd(shr(v, 8), 255), 16)),
-    bitOr(shl(bitAnd(shr(v, 16), 255), 8), bitAnd(shr(v, 24), 255)),
+  bitOr(shl(bitAnd(v, 255), 24), shl(bitAnd(shr(v, 8), 255), 16)),
+  bitOr(shl(bitAnd(shr(v, 16), 255), 8), bitAnd(shr(v, 24), 255)),
 );
 
+/// Reverses the 8 bytes of 64-bit word [x].
 @intrinsic("bit.bswap")
 bswap(x: int) -> int = bit_join64(bit_bswap32(bit_lo32(x)), bit_bswap32(bit_hi32(x)));
 
-local bit_rev32(v: int, i: int, acc: int) -> int = if i >= 32 {
-    acc
-} else {
-    bit_rev32(shr(v, 1), i + 1, bitOr(shl(acc, 1), bitAnd(v, 1)))
-};
+/// Reverses the low 32 bits of [v] starting at step [i] into [acc].
+local bit_rev32(v: int, i: int, acc: int) -> int = if i >= 32 then acc else bit_rev32(
+  shr(v, 1),
+  i + 1,
+  bitOr(shl(acc, 1), bitAnd(v, 1)),
+);
 
+/// Reverses all 64 bits of [x].
 @intrinsic("bit.bitreverse")
-bitreverse(x: int) -> int =
-    bit_join64(bit_rev32(bit_lo32(x), 0, 0), bit_rev32(bit_hi32(x), 0, 0));
+bitreverse(x: int) -> int = bit_join64(bit_rev32(bit_lo32(x), 0, 0), bit_rev32(bit_hi32(x), 0, 0));

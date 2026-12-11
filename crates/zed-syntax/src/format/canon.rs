@@ -40,7 +40,7 @@ pub fn format_source_canonical(
     super::canon_dot_assign::format_source_canonical_with_options(
         file,
         source,
-        FormatOptions::legacy(),
+        FormatOptions::dot_assign(),
     )
 }
 

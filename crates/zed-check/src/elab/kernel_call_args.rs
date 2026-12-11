@@ -392,12 +392,12 @@ dep_mix(a: int | #ok, b: int, c: int = a else #ok -> 5) -> int = b + c;
 indep(a: int, b: int = 7) -> int = a + b;
 may_err(flag: bool) -> int | #err = if flag { #err } else { 3 };
 main() -> (int, int, int, int, int) = {
-    local d = 5;
-    local a = 2;
-    local bx = Boxed(base: 3);
-    local e_const = dep_bub(#err) else #err -> -1;
-    local e_mix = dep_mix(#ok, may_err(true)) else #err -> -2;
-    local e_indep = indep(may_err(true)) else #err -> -3;
+    d = 5;
+    a = 2;
+    bx = Boxed(base: 3);
+    e_const = dep_bub(#err) else #err -> -1;
+    e_mix = dep_mix(#ok, may_err(true)) else #err -> -2;
+    e_indep = indep(may_err(true)) else #err -> -3;
     (g(d:, a:), bx.calc(), e_const, e_mix, e_indep)
 };
 "#;

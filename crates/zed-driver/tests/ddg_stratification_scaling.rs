@@ -42,9 +42,9 @@ fn build_stratified_surface_source(n: usize) -> String {
         let _ = writeln!(
             src,
             "tier_fn_{i}(x: int, flag: bool) -> int = {{\n\
-             \tlocal base = x + {i};\n\
-             \tlocal chosen = if flag {{ base + 1 }} else {{ base + 2 }};\n\
-             \tlocal w = loop t {{\n\
+             \tbase = x + {i};\n\
+             \tchosen = if flag {{ base + 1 }} else {{ base + 2 }};\n\
+             \tw = loop t {{\n\
              \t\tinitial acc = chosen;\n\
              \t\twhile t < 4;\n\
              \t\tacc' = acc + t;\n\

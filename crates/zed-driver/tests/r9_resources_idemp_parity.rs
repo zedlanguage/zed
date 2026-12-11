@@ -119,22 +119,22 @@ res_close_once(r: ResourceLatch) -> ResourceLatch =
     };
 
 res_drop(r: ResourceLatch) -> ResourceLatch = {
-    local next_rc = r.rc - 1;
-    local base = ResourceLatch(rc: next_rc, closed: r.closed, phys_closes: r.phys_closes, on_error_calls: r.on_error_calls);
+    next_rc = r.rc - 1;
+    base = ResourceLatch(rc: next_rc, closed: r.closed, phys_closes: r.phys_closes, on_error_calls: r.on_error_calls);
     if next_rc == 0 { res_close_once(base) } else { base }
 };
 
 // Adjacent duplicate idempotent write coalescing (`1 == 2`, never drops first write `1 != 0`).
 coalesce_idemp_writes(keys: [int], vals: [int]) -> int =
     loop {
-        initial i = 0;
-        initial kept = 0;
-        initial prev_k = -1;
-        initial prev_v = -1;
+        initial .i = 0;
+        initial .kept = 0;
+        initial .prev_k = -1;
+        initial .prev_v = -1;
         while i < keys.len;
-        local k = keys[i] else #outOfBounds -> -1;
-        local v = vals[i] else #outOfBounds -> -1;
-        local dup = k == prev_k && v == prev_v;
+        k = keys[i] else #outOfBounds -> -1;
+        v = vals[i] else #outOfBounds -> -1;
+        dup = k == prev_k && v == prev_v;
         kept' = if dup { kept } else { kept + 1 };
         prev_k' = k;
         prev_v' = v;
@@ -142,12 +142,12 @@ coalesce_idemp_writes(keys: [int], vals: [int]) -> int =
     }.kept;
 
 main() -> int = {
-    local r0 = res_clone(res_acquire());
-    local r1 = res_on_error_default(r0);
-    local still_open = if !r1.closed { 100 } else { 0 };
-    local r2 = res_close_once(res_close_once(r1));
-    local r3 = res_drop(res_drop(r2));
-    local coalesced = coalesce_idemp_writes([1, 1, 2, 2, 2, 1], [10, 10, 20, 20, 20, 10]);
+    r0 = res_clone(res_acquire());
+    r1 = res_on_error_default(r0);
+    still_open = if !r1.closed { 100 } else { 0 };
+    r2 = res_close_once(res_close_once(r1));
+    r3 = res_drop(res_drop(r2));
+    coalesced = coalesce_idemp_writes([1, 1, 2, 2, 2, 1], [10, 10, 20, 20, 20, 10]);
     still_open + r3.phys_closes * 10 + r3.on_error_calls + coalesced * 1000
 };
 "#;

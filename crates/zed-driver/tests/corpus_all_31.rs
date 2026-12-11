@@ -705,7 +705,7 @@ fn corpus_all_31_parallel_determinism_1_vs_4_workers() -> TestRes {
             unit_id: 4,
             file_id: FileId(5),
             name: "c28_ring_chk".to_owned(),
-            source: "m16(x: int) -> int = { local r = x mod 65536; if r < 0 { r + 65536 } else { r } };\n\
+            source: "m16(x: int) -> int = { r = x mod 65536; if r < 0 { r + 65536 } else { r } };\n\
                      main() -> int = m16(3 - 10);\n"
                 .to_owned(),
         },

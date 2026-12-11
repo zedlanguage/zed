@@ -53,9 +53,9 @@ fn program(n: usize) -> String {
         let _ = writeln!(
             src,
             "g{i}(xs: [int], m: Map(int, int), k: int) -> int = {{
-    local m2 = m.reindex(x -> x);
-    local a = xs[k] else #outOfBounds -> {i};
-    local b = m2[k] else #notFound -> a;
+    m2 = m.reindex(x -> x);
+    a = xs[k] else #outOfBounds -> {i};
+    b = m2[k] else #notFound -> a;
     if k > {i} {{ b + 1 }} else {{ b + 2 }}
 }};"
         );

@@ -59,10 +59,10 @@ pub(super) fn verify_pillar_27_parent_chain_and_ffi() -> TestRes {
 depth_step(par: int, d: int) -> int = if par < 0 { d } else { d + 1 };
 
 main() -> (int, int) = {
-    local d_root = depth_step(-1, 0);
-    local d_a = depth_step(0, d_root);
-    local d_b = depth_step(1, d_a);
-    local d_c = depth_step(2, d_b);
+    d_root = depth_step(-1, 0);
+    d_a = depth_step(0, d_root);
+    d_b = depth_step(1, d_a);
+    d_c = depth_step(2, d_b);
     (d_c, d_a + d_b + d_c)
 };
 "#;
@@ -259,7 +259,7 @@ pub(super) fn verify_pillar_28_precedence_and_theories() -> TestRes {
 
     let src = r#"
 mod65536(x: int) -> int = {
-    local r = x mod 65536;
+    r = x mod 65536;
     if r < 0 { r + 65536 } else { r }
 };
 
@@ -321,7 +321,7 @@ price_of(item_id: int) -> int =
     if item_id == 1 { 3 } else if item_id == 2 { 5 } else if item_id == 3 { 2 } else { -1 };
 
 quote_total(item_id: int, qty: int) -> int = {
-    local p = price_of(item_id);
+    p = price_of(item_id);
     if p < 0 { -1 } else { p * qty }
 };
 
@@ -554,12 +554,12 @@ same(a: int, b: int) -> int = lift(a, b, if a == b { 2 } else { 3 });
 cond_ty(c: int, a: int, b: int) -> int = lift(c, lift(a, b, a), if c == 2 && a == b { a } else { 3 });
 
 main() -> (int, int, int, int) = {
-    local base = 1;
-    local total = arith(base, 1);
-    local flag = same(total, 1);
-    local pick = cond_ty(flag, total, 1);
-    local bad = arith(flag, 1);
-    local mixed = cond_ty(flag, 1, 2);
+    base = 1;
+    total = arith(base, 1);
+    flag = same(total, 1);
+    pick = cond_ty(flag, total, 1);
+    bad = arith(flag, 1);
+    mixed = cond_ty(flag, 1, 2);
     (total, flag, pick, bad + mixed)
 };
 "#;

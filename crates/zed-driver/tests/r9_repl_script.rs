@@ -203,7 +203,7 @@ fn assert_4way_and_stripped_elf(
 
 #[test]
 fn r9_repl_script_modules_parse_format_and_check_uniform_blocks() -> TestRes {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    assert_eq!(CheckConfig::default(), CheckConfig::DOT_ASSIGN);
     for rel in [
         "repl.zed",
         "repl/parse.zed",

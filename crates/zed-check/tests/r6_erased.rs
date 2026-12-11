@@ -340,7 +340,7 @@ mk_box(x: int) -> BoxA = BoxA(v: x);
 
 exercise_forms(a: BoxA, b_in: BoxB, c: BoxC, xs: [int], pair: (int, int), bx: Box(int)) -> int = {
     b: BoxB = BoxB(v: 1);
-    local pt: (int, int) = (1, 2);
+    pt: (int, int) = (1, 2);
     t = (a.v, b.v);
     arr = [1, 2, 3];
     empty_m = {};
@@ -371,7 +371,7 @@ exercise_forms(a: BoxA, b_in: BoxB, c: BoxC, xs: [int], pair: (int, int), bx: Bo
     nested_fn(z: int) -> int = z + 1;
     _ann = @ensure(a.g >= 0 && b_in.g >= 0 && ghost_item == 1) (a.v + b_in.v);
     _note = @note(1) (a.v);
-    @erased local _er = a.g;
+    @erased _er = a.g;
     _el = a.v else #err(msg: m_val) -> 0 else #other(e_val) -> 1 else _ -> 2;
     _idx = arr[0];
     _is = a.v is int;
@@ -560,7 +560,7 @@ steal1(s: S) -> int = @ensure(true) s.ghost;
 steal2(s: S) -> int = @invariant(true) s.ghost;
 steal3(s: S) -> int = {
     @ensure(true)
-    local x = s.ghost;
+    x = s.ghost;
     x
 };
 "#;
@@ -609,13 +609,13 @@ take_v(erased_item: int) -> int = erased_item;
 
 // P0-3A: inner block shadows `x` as Plain, outer `x.g` MUST still fail!
 bad_block_restore(x: S) -> int = {
-    local _u = { local x: Plain = Plain(g: 0, v: 0); x.g };
+    _u = { x: Plain = Plain(g: 0, v: 0); x.g };
     x.g
 };
 
 // P0-3A: lambda & nested function shadow `x` as Plain, outer `x.g` MUST still fail!
 bad_lambda_restore(x: S) -> int = {
-    local _f = (x: Plain) -> x.g;
+    _f = (x: Plain) -> x.g;
     x.g
 };
 bad_nested_fn_restore(x: S) -> int = {
@@ -624,8 +624,8 @@ bad_nested_fn_restore(x: S) -> int = {
 };
 
 // P0-3B: typed, untyped record literals & untyped `with` MUST NOT promote `s.g` to ErasedExpr!
-bad_record_typed(s: S) -> int = { local p: Plain = { g: s.g, v: 0 }; p.g };
-bad_record_untyped(s: S) -> int = { local p = { g: s.g, v: 0 }; p.g };
+bad_record_typed(s: S) -> int = { p: Plain = { g: s.g, v: 0 }; p.g };
+bad_record_untyped(s: S) -> int = { p = { g: s.g, v: 0 }; p.g };
 bad_untyped_with(s: S) -> int = ({ g: 0, v: 0 } with { g = s.g }).v;
 
 // P0-3C: shared `@erased` field across A & B on unknown/block/if/fn-return/method receivers!
@@ -683,19 +683,19 @@ S.clone_s() -> S = this;
 Plain.clone_s() -> Plain = this;
 
 ok_outer_plain_restored(x: Plain) -> int = {
-    local _u = { local x: S = S(v: 0); x.v };
+    _u = { x: S = S(v: 0); x.v };
     x.g
 };
 
 ok_lambda_shadow_plain(x: S) -> int = ((x: Plain) -> x.g)(Plain(g: 1, v: 2));
 ok_rebind_non_struct(x: S) -> int = {
-    local x: int = 1;
-    local _t = (x, 2);
+    x: int = 1;
+    _t = (x, 2);
     make_plain().g
 };
 ok_plain_method_disambig(p: Plain) -> int = p.clone_s().g;
 ok_typed_s_record_erased_init(s: S) -> S = {
-    local s2: S = { g: s.g, v: 1 };
+    s2: S = { g: s.g, v: 1 };
     s2
 };
 ok_fn_ret_record_erased_init(s: S) -> S = { g: s.g, v: 1 };

@@ -219,7 +219,7 @@ pub fn compile_checked_with_mode(
     src: &str,
     mode: SyntaxMode,
 ) -> Result<CompiledUnit, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    assert_eq!(CheckConfig::default(), CheckConfig::DOT_ASSIGN);
     let mut interner = Interner::new();
     let parsed = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(

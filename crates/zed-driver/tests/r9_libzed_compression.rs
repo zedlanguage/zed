@@ -356,16 +356,16 @@ fn r9_codec_all_integrated_jit_and_bench_smoke() -> TestRes {
 
     let bench_smoke = concat!(
         "main() -> int = {\n",
-        "    local p = bench_payload_build_fixture(128);\n",
-        "    local es = bench_entries_build_fixture(8);\n",
-        "    local a = bench_gzip_roundtrip_linear(p);\n",
-        "    local b = bench_bzip2_xz_roundtrip_linear(p);\n",
-        "    local c = bench_containers_roundtrip_linear(es);\n",
-        "    local zi = bench_zip_build_fixture(16);\n",
-        "    local gz = bench_gz_build_fixture(128);\n",
-        "    local pp = bench_entry_path_fixture(7);\n",
-        "    local d = bench_detect_and_zip_lookup_o1(zi, gz, pp);\n",
-        "    local e = bench_codec_linear_scan_neg(gz);\n",
+        "    p = bench_payload_build_fixture(128);\n",
+        "    es = bench_entries_build_fixture(8);\n",
+        "    a = bench_gzip_roundtrip_linear(p);\n",
+        "    b = bench_bzip2_xz_roundtrip_linear(p);\n",
+        "    c = bench_containers_roundtrip_linear(es);\n",
+        "    zi = bench_zip_build_fixture(16);\n",
+        "    gz = bench_gz_build_fixture(128);\n",
+        "    pp = bench_entry_path_fixture(7);\n",
+        "    d = bench_detect_and_zip_lookup_o1(zi, gz, pp);\n",
+        "    e = bench_codec_linear_scan_neg(gz);\n",
         "    if a > 0 && b > 0 && c > 0 && d > 0 && e > 0 { 1 } else { 0 }\n",
         "};\n",
     );
@@ -786,8 +786,8 @@ fn r9_codec_4way_differential_parity_and_stripped_elf_audit() -> TestRes {
     let pipe_src = link_entry_with_suffix(
         &libzed.join("src/codec/compress.zed"),
         r#"main() -> int = {
-    local msg = [90, 69, 68, 45, 80, 73, 80, 69];
-    local p = comp_then(COMP_GZIP(), COMP_XZ());
+    msg = [90, 69, 68, 45, 80, 73, 80, 69];
+    p = comp_then(COMP_GZIP(), COMP_XZ());
     match comp_pipeline_encode(p, msg) {
         #unsupportedCompression -> -1,
         enc -> match comp_pipeline_decode(p, enc, 4096, 100) {

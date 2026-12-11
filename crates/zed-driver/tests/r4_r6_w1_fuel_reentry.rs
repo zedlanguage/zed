@@ -52,7 +52,7 @@ fn r4_r6_u2_reentrant_fuel_all_twelve_reproducers_4way_parity() -> TestRes {
             "rec_lam_twice",
             r#"
 @fuel(3) g(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local h = (x: int) -> (g(n - 1) else #fuelExhausted -> -100) + x; h(1) + h(0) };
+    if n <= 0 { 0 } else { h = (x: int) -> (g(n - 1) else #fuelExhausted -> -100) + x; h(1) + h(0) };
 main() -> (int, int, int) = (g(1) else #fuelExhausted -> -1, g(2) else #fuelExhausted -> -2, g(6) else #fuelExhausted -> -3);
 "#,
             "tuple:(int:1,int:-2,int:-3)",
@@ -61,7 +61,7 @@ main() -> (int, int, int) = (g(1) else #fuelExhausted -> -1, g(2) else #fuelExha
             "rec_lam_twice_f8",
             r#"
 @fuel(8) g(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local h = (x: int) -> (g(n - 1) else #fuelExhausted -> -100) + x; h(1) + h(0) };
+    if n <= 0 { 0 } else { h = (x: int) -> (g(n - 1) else #fuelExhausted -> -100) + x; h(1) + h(0) };
 main() -> (int, int, int) = (g(2) else #fuelExhausted -> -1, g(3) else #fuelExhausted -> -2, g(4) else #fuelExhausted -> -3);
 "#,
             "tuple:(int:3,int:-2,int:-3)",
@@ -90,7 +90,7 @@ main() -> (int, int, int) = (g(2) else #fuelExhausted -> -1, g(3) else #fuelExha
             "rec_lam_noelse_twice",
             r#"
 @fuel(3) g(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local h = (x: int) -> g(n - 1); (h(1) else #fuelExhausted -> -50) + (h(0) else #fuelExhausted -> -60) };
+    if n <= 0 { 0 } else { h = (x: int) -> g(n - 1); (h(1) else #fuelExhausted -> -50) + (h(0) else #fuelExhausted -> -60) };
 main() -> (int, int, int) = (g(1) else #fuelExhausted -> -1, g(2) else #fuelExhausted -> -2, g(6) else #fuelExhausted -> -3);
 "#,
             "tuple:(int:0,int:-2,int:-3)",
@@ -99,7 +99,7 @@ main() -> (int, int, int) = (g(1) else #fuelExhausted -> -1, g(2) else #fuelExha
             "rec_in_listmap",
             r#"
 @fuel(3) g(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local ys = [1, 2].map(v -> (g(n - 1) else #fuelExhausted -> -100) + v); (ys[0] else #outOfBounds -> 0) + (ys[1] else #outOfBounds -> 0) };
+    if n <= 0 { 0 } else { ys = [1, 2].map(v -> (g(n - 1) else #fuelExhausted -> -100) + v); (ys[0] else #outOfBounds -> 0) + (ys[1] else #outOfBounds -> 0) };
 main() -> (int, int, int) = (g(1) else #fuelExhausted -> -1, g(2) else #fuelExhausted -> -2, g(6) else #fuelExhausted -> -3);
 "#,
             "tuple:(int:3,int:-2,int:-3)",
@@ -128,7 +128,7 @@ main() -> (int, int) = (g(3) else #fuelExhausted -> -1, g(6) else #fuelExhausted
             "alias_member",
             r#"
 @fuel(3) g(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local k = g; (k(n - 1) else #fuelExhausted -> -100) + 1 };
+    if n <= 0 { 0 } else { k = g; (k(n - 1) else #fuelExhausted -> -100) + 1 };
 main() -> (int, int) = (g(3) else #fuelExhausted -> -1, g(6) else #fuelExhausted -> -2);
 "#,
             "tuple:(int:3,int:-2)",
@@ -138,7 +138,7 @@ main() -> (int, int) = (g(3) else #fuelExhausted -> -1, g(6) else #fuelExhausted
             r#"
 ap(cb: int -> int | #fuelExhausted, a: int) -> int | #fuelExhausted = cb(a);
 @fuel(3) g(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local k = g; (ap(k, n - 1) else #fuelExhausted -> -100) + 1 };
+    if n <= 0 { 0 } else { k = g; (ap(k, n - 1) else #fuelExhausted -> -100) + 1 };
 main() -> (int, int) = (g(3) else #fuelExhausted -> -1, g(6) else #fuelExhausted -> -2);
 "#,
             "tuple:(int:3,int:-2)",
@@ -216,7 +216,7 @@ main() -> (int, int) = (g(3) else #fuelExhausted -> -1, g(6) else #fuelExhausted
             "rec_lam_once",
             r#"
 @fuel(3) g(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local h = (x: int) -> (g(n - 1) else #fuelExhausted -> -100) + x; h(1) };
+    if n <= 0 { 0 } else { h = (x: int) -> (g(n - 1) else #fuelExhausted -> -100) + x; h(1) };
 main() -> (int, int) = (g(3) else #fuelExhausted -> -1, g(6) else #fuelExhausted -> -2);
 "#,
             "tuple:(int:3,int:-2)",
@@ -251,13 +251,13 @@ ap_box(cb: int -> [int], a: int) -> [int] = cb(a);
     if n <= 0 {
         xs
     } else {
-        local keep = [n, n + 1, n + 2];
-        local h = (k: int) -> {
-            local sub = g([k, n], n - 1) else #fuelExhausted -> [99, 100];
+        keep = [n, n + 1, n + 2];
+        h = (k: int) -> {
+            sub = g([k, n], n - 1) else #fuelExhausted -> [99, 100];
             [sub.len(), keep.len()]
         };
-        local a = ap_box(h, 1);
-        local b = h(2);
+        a = ap_box(h, 1);
+        b = h(2);
         [a.len(), b.len(), keep.len(), xs.len()]
     };
 main() -> (int, int) = (
@@ -279,7 +279,7 @@ main() -> (int, int) = (
         "rc_restitute_reentry_and_ext_owned_param",
         r#"
 ext_call(arr: [int], cb: int -> int | #fuelExhausted, k: int) -> [int] | #fuelExhausted = {
-    local v = cb(k);
+    v = cb(k);
     if v is #fuelExhausted {
         #fuelExhausted
     } else {
@@ -290,16 +290,16 @@ ext_call(arr: [int], cb: int -> int | #fuelExhausted, k: int) -> [int] | #fuelEx
     if n <= 0 {
         xs.len()
     } else {
-        local live_arr = [n, n + 1];
-        local out = ext_call(live_arr, (k: int) -> r_atom([k, n], k), n - 1) else #fuelExhausted -> live_arr;
+        live_arr = [n, n + 1];
+        out = ext_call(live_arr, (k: int) -> r_atom([k, n], k), n - 1) else #fuelExhausted -> live_arr;
         out.len()
     };
 @fuel(2) r_val(xs: [int], n: int) -> int | #fuelExhausted =
     if n <= 0 {
         xs.len()
     } else {
-        local live_arr = [n, n + 1];
-        local out = ext_call(
+        live_arr = [n, n + 1];
+        out = ext_call(
             live_arr,
             (k: int) -> (r_val([k, n], k) else #fuelExhausted -> 77),
             n - 1,
@@ -307,14 +307,14 @@ ext_call(arr: [int], cb: int -> int | #fuelExhausted, k: int) -> [int] | #fuelEx
         out.len()
     };
 main() -> (int, int, int, int) = {
-    local a = [10, 20, 30];
-    local ok_a = r_atom(a, 1) else #fuelExhausted -> a.len() * 100;
-    local b = [1, 2, 3, 4];
-    local exh_a = r_atom(b, 5) else #fuelExhausted -> b.len() * 100;
-    local c = [5, 6];
-    local ok_v = r_val(c, 1) else #fuelExhausted -> c.len() * 100;
-    local d = [7, 8, 9];
-    local exh_v = r_val(d, 5) else #fuelExhausted -> d.len() * 100;
+    a = [10, 20, 30];
+    ok_a = r_atom(a, 1) else #fuelExhausted -> a.len() * 100;
+    b = [1, 2, 3, 4];
+    exh_a = r_atom(b, 5) else #fuelExhausted -> b.len() * 100;
+    c = [5, 6];
+    ok_v = r_val(c, 1) else #fuelExhausted -> c.len() * 100;
+    d = [7, 8, 9];
+    exh_v = r_val(d, 5) else #fuelExhausted -> d.len() * 100;
     (ok_a, exh_a, ok_v, exh_v)
 };
 "#,
@@ -329,12 +329,12 @@ rec_cb(n: int, cb: int -> int) -> int =
     if n <= 0 {
         cb(0)
     } else {
-        local c1 = if n == 1 { ((x: int) -> x + n) } else { ((x: int) -> x + 2) };
-        local a = rec_cb(n - 1, c1);
-        local st = loop t {
+        c1 = if n == 1 { ((x: int) -> x + n) } else { ((x: int) -> x + 2) };
+        a = rec_cb(n - 1, c1);
+        st = loop t {
             while t < 1;
-            initial f = c1;
-            initial acc = 0;
+            initial .f = c1;
+            initial .acc = 0;
             acc' = acc + rec_cb(n - 1, f);
             f' = (x: int) -> f(x) + t;
         };
@@ -342,12 +342,12 @@ rec_cb(n: int, cb: int -> int) -> int =
     };
 apply_clo(f: int -> int, x: int) -> int = f(x);
 replace_clo(k: int) -> int -> int = {
-    local f0 = (x: int) -> x + k;
-    local base = apply_clo(f0, 1);
+    f0 = (x: int) -> x + k;
+    base = apply_clo(f0, 1);
     (x: int) -> x + base
 };
 main() -> (int, int) = {
-    local f1 = replace_clo(10);
+    f1 = replace_clo(10);
     (rec_cb(2, (x: int) -> x), f1(3))
 };
 "#;
@@ -373,7 +373,7 @@ main() -> (int, int) = {
         "rest_ext_non_fuel_atom_local_and_param",
         r#"
 ext_oops(arr: [int], cb: int -> int | #fuelExhausted, k: int) -> [int] | #oops = {
-    local v = cb(k);
+    v = cb(k);
     if v is #fuelExhausted {
         #oops
     } else {
@@ -384,20 +384,20 @@ ext_oops(arr: [int], cb: int -> int | #fuelExhausted, k: int) -> [int] | #oops =
     if n <= 0 {
         xs.len()
     } else {
-        local live_arr = [n, n + 1];
-        local out = ext_oops(live_arr, (k: int) -> r_oops_local([k, n], k), n - 1) else #oops -> live_arr;
+        live_arr = [n, n + 1];
+        out = ext_oops(live_arr, (k: int) -> r_oops_local([k, n], k), n - 1) else #oops -> live_arr;
         out.len()
     };
 @fuel(2) r_oops_param(xs: [int], n: int) -> int | #fuelExhausted =
     if n <= 0 {
         xs.len()
     } else {
-        local out = ext_oops(xs, (k: int) -> r_oops_param([k, n], k), n - 1) else #oops -> xs;
+        out = ext_oops(xs, (k: int) -> r_oops_param([k, n], k), n - 1) else #oops -> xs;
         out.len()
     };
 main() -> (int, int) = {
-    local a = [1, 2, 3, 4];
-    local b = [5, 6, 7, 8, 9];
+    a = [1, 2, 3, 4];
+    b = [5, 6, 7, 8, 9];
     (
         r_oops_local(a, 5) else #fuelExhausted -> a.len() * 100,
         r_oops_param(b, 5) else #fuelExhausted -> b.len() * 100,
@@ -411,7 +411,7 @@ main() -> (int, int) = {
         "rest_ext_pure_propagated_and_payload_atom",
         r#"
 ext_prop(arr: [int], cb: int -> int | #fuelExhausted, k: int) -> [int] | #oops = {
-    local v = cb(k);
+    v = cb(k);
     if v is #fuelExhausted {
         #oops
     } else {
@@ -425,7 +425,7 @@ ext_prop(arr: [int], cb: int -> int | #fuelExhausted, k: int) -> [int] | #oops =
         ext_prop(xs, (k: int) -> (r_pure_prop([k, n], k) else #oops -> []).len(), n - 1)
     };
 ext_payload(arr: [int], cb: int -> int | #fuelExhausted, k: int) -> [int] | #oops([int]) = {
-    local v = cb(k);
+    v = cb(k);
     if v is #fuelExhausted {
         #oops([k, k + 1, k + 2])
     } else {
@@ -436,17 +436,17 @@ ext_payload(arr: [int], cb: int -> int | #fuelExhausted, k: int) -> [int] | #oop
     if n <= 0 {
         xs.len()
     } else {
-        local live_arr = [n, n + 1];
-        local out = ext_payload(live_arr, (k: int) -> r_payload([k, n], k), n - 1) else #oops(_) -> live_arr;
+        live_arr = [n, n + 1];
+        out = ext_payload(live_arr, (k: int) -> r_payload([k, n], k), n - 1) else #oops(_) -> live_arr;
         out.len()
     };
 main() -> (int, int, int) = {
-    local a = [1, 2, 3];
-    local v1 = (r_pure_prop(a, 5) else #fuelExhausted -> a) else #oops -> a;
-    local b = [4, 5, 6, 7];
-    local v2 = (r_pure_prop(b, 5) else #oops -> b) else #fuelExhausted -> [9];
-    local c = [10, 20];
-    local v3 = r_payload(c, 5) else #fuelExhausted -> c.len() * 100;
+    a = [1, 2, 3];
+    v1 = (r_pure_prop(a, 5) else #fuelExhausted -> a) else #oops -> a;
+    b = [4, 5, 6, 7];
+    v2 = (r_pure_prop(b, 5) else #oops -> b) else #fuelExhausted -> [9];
+    c = [10, 20];
+    v3 = r_payload(c, 5) else #fuelExhausted -> c.len() * 100;
     (v1.len(), v2.len(), v3)
 };
 "#,

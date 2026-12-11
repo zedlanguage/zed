@@ -13,7 +13,7 @@ use zed_check::{CheckConfig, check_unit_with_config};
 use zed_intern::Interner;
 use zed_resolve::{PreludeConfig, resolve_unit};
 use zed_span::FileId;
-use zed_syntax::{SyntaxMode, parse_module, parse_module_with_mode};
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -27,10 +27,7 @@ fn check_src_mode(
     Interner,
 ) {
     let mut interner = Interner::new();
-    let parsed = match mode {
-        SyntaxMode::Legacy => parse_module(FileId(0), src, &mut interner),
-        SyntaxMode::DotAssign => parse_module_with_mode(FileId(0), src, &mut interner, mode),
-    };
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(
         parsed.errors.is_empty(),
         "parse errors: {:?}",

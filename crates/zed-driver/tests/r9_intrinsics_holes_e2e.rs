@@ -19,7 +19,7 @@ use zed_driver::{
     CompileConfig, MiddleEndLevel, OracleConfig, SyntaxMode, compile_source,
     compile_source_with_cpu_tiers, compile_source_with_mode, format_source_with_mode,
     parse_cpu_tiers_flag, query_typed_holes, query_typed_holes_file, render_typed_holes,
-    render_typed_holes_json, render_typed_holes_plain, verify_differential,
+    render_typed_holes_json, render_typed_holes_plain, verify_differential_with_mode,
     verify_multi_tier_differential,
 };
 use zed_opt::{
@@ -305,7 +305,12 @@ main() -> int = choose(3, 4, "hi");
         .find(|r| r.edits.first().is_some_and(|e| e.replacement == "c_local"))
         .ok_or("missing `c_local` expr hole repair")?;
     let repaired_src = c_repair.apply(expr_src, unit.file_id)?;
-    let clean = verify_differential("repaired_expr", &repaired_src, &OracleConfig::default())?;
+    let clean = verify_differential_with_mode(
+        "repaired_expr",
+        &repaired_src,
+        &OracleConfig::default(),
+        SyntaxMode::Legacy,
+    )?;
     assert_eq!(clean.kernel_canonical, "int:7");
     assert_eq!(clean.kernel_canonical, clean.aot_canonical);
 

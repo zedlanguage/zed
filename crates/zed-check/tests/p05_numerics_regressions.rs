@@ -327,15 +327,15 @@ kink_if(x: f64) -> f64 = if x > 0.0 { x } else { -x };
 kink_match(x: f64) -> f64 = match x { 0.0 -> 0.0, _ -> x };
 kink_clamp(x: f64) -> f64 = clamp(x, 0.0, 1.0);
 driver(x: f64, g: f64 -> f64) -> () = {
-    local _s0 = jvp(smooth_sin, x, 1.0);
-    local _s1 = jvp((u: f64) -> sin(u), x, 1.0);
-    local _k0 = jvp(kink_floor, x, 1.0);
-    local _k1 = jvp((u: f64) -> floor(u), x, 1.0);
-    local _k2 = jvp(kink_if, x, 1.0);
-    local _k3 = jvp((u: f64) -> if u > 0.0 { u } else { -u }, x, 1.0);
-    local _k4 = jvp(kink_match, x, 1.0);
-    local _k5 = jvp(kink_clamp, x, 1.0);
-    local _k6 = jvp(g, x, 1.0);
+    _s0 = jvp(smooth_sin, x, 1.0);
+    _s1 = jvp((u: f64) -> sin(u), x, 1.0);
+    _k0 = jvp(kink_floor, x, 1.0);
+    _k1 = jvp((u: f64) -> floor(u), x, 1.0);
+    _k2 = jvp(kink_if, x, 1.0);
+    _k3 = jvp((u: f64) -> if u > 0.0 { u } else { -u }, x, 1.0);
+    _k4 = jvp(kink_match, x, 1.0);
+    _k5 = jvp(kink_clamp, x, 1.0);
+    _k6 = jvp(g, x, 1.0);
     ()
 };
 "#;
@@ -431,12 +431,12 @@ fn spec_matmul_contracts_last_axis_of_lhs_with_first_axis_of_rhs() -> TestRes {
 
     let src = r#"
 ok_contract(a: [f64; 2, 3, 4], b: [f64; 4, 5, 6], v: [f64; 3], m: [f64; 3, 5]) -> f64 = {
-    local _p = matmul(a, b);
-    local _q = matmul(v, m);
+    _p = matmul(a, b);
+    _q = matmul(v, m);
     0.0
 };
 bad_contract(a: [f64; 2, 3, 4], b: [f64; 2, 4, 5]) -> f64 = {
-    local _bad = matmul(a, b);
+    _bad = matmul(a, b);
     0.0
 };
 "#;

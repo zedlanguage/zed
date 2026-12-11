@@ -424,13 +424,13 @@ type NamedTag = #ok({ k: int, v: int });
     nt: NamedTag,
     v: int | bool
 ) -> int {
-    local r1 = match bx { Box2(a:, b: b2) -> a + b2 };
-    local r2 = match rec { { x:, y: y2 } -> x + y2 };
-    local r3 = match pair { (p1, p2) -> p1 + p2 };
-    local r4 = match xs { [only] -> only, [h, ..rest] -> h, _ -> 0 };
-    local r5 = match tg { (#a(z) | #b(z)) -> z };
-    local r6 = match v { (iv is int) -> iv, _ -> 0 };
-    local r7 = match nt { #ok(k:, v: v2) -> k + v2 };
+    r1 = match bx { Box2(a:, b: b2) -> a + b2 };
+    r2 = match rec { { x:, y: y2 } -> x + y2 };
+    r3 = match pair { (p1, p2) -> p1 + p2 };
+    r4 = match xs { [only] -> only, [h, ..rest] -> h, _ -> 0 };
+    r5 = match tg { (#a(z) | #b(z)) -> z };
+    r6 = match v { (iv is int) -> iv, _ -> 0 };
+    r7 = match nt { #ok(k:, v: v2) -> k + v2 };
     r1 + r2 + r3 + r4 + r5 + r6 + r7
 }
 "#;

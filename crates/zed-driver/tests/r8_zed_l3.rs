@@ -143,7 +143,7 @@ fn run_zed_int(tag: &str, src: &str) -> Result<i64, Box<dyn Error>> {
 
 #[test]
 fn r8_zed_l3_all_three_modules_parse_and_check_cleanly_under_uniform_blocks() -> TestRes {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    assert_eq!(CheckConfig::default(), CheckConfig::DOT_ASSIGN);
     for file in ["stage.zed", "opt.zed", "verify.zed"] {
         let path = l3_module_path(file);
         let src = fs::read_to_string(&path)?;

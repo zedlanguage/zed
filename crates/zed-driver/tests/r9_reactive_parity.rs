@@ -77,12 +77,12 @@ lut_lookup(idx: int) -> int = match idx {
 };
 
 eval_wave(scale: int, bucket: int, sensor: int) -> (int, bool, int) = {
-    local static_k = 10 * 5;
-    local init_offset = scale + static_k;
-    local lut_val = lut_lookup(bucket);
-    local total = init_offset + sensor + lut_val;
-    local over = total > 500;
-    local score = if over { total * 2 + static_k } else { total + 10 };
+    static_k = 10 * 5;
+    init_offset = scale + static_k;
+    lut_val = lut_lookup(bucket);
+    total = init_offset + sensor + lut_val;
+    over = total > 500;
+    score = if over { total * 2 + static_k } else { total + 10 };
     (total, over, score)
 };
 

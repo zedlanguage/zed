@@ -71,49 +71,49 @@ fn law4_keeps_nested_range_rebuild() -> TestRes {
 /// Law 6 probe: `cat.filter((i, x) -> ...)` over `s1.concat(s2)`.
 const LAW6_SEQ: &str = r#"
 main() -> int = {
-    local s1 = Seq(10, 20, 30);
-    local s2 = Seq(40, 50);
-    local cat = s1.concat(s2);
-    local sl_excl = cat.slice(1..<4);
-    local sl_incl = cat.slice(1..=3);
-    local sl_pos = cat.slice(1, 4);
-    local tk = cat.take(2);
-    local dr = cat.drop(3);
-    local rsum_i = cat.rangeSummary(1, 4);
-    local rsum_r = cat.rangeSummary(1..=3);
-    local fsum = Seq(1.5, 2.25, 0.25).rangeSummary(0, 3);
-    local f_ok = if fsum == 4.0 { 1 } else { 0 };
+    s1 = Seq(10, 20, 30);
+    s2 = Seq(40, 50);
+    cat = s1.concat(s2);
+    sl_excl = cat.slice(1..<4);
+    sl_incl = cat.slice(1..=3);
+    sl_pos = cat.slice(1, 4);
+    tk = cat.take(2);
+    dr = cat.drop(3);
+    rsum_i = cat.rangeSummary(1, 4);
+    rsum_r = cat.rangeSummary(1..=3);
+    fsum = Seq(1.5, 2.25, 0.25).rangeSummary(0, 3);
+    f_ok = if fsum == 4.0 { 1 } else { 0 };
 
-    local raw = Seq(30, 10, 20, 10, 30);
-    local s_asc = raw.sort();
-    local s_pruned = s_asc.sort();
-    local s_rev = s_asc.sortByDesc(x -> x);
-    local rev_direct = s_asc.reverse;
-    local b_rev = Bytes(1, 2, 3).reverse;
-    local b_ok = if b_rev == Bytes(3, 2, 1) { 1 } else { 0 };
+    raw = Seq(30, 10, 20, 10, 30);
+    s_asc = raw.sort();
+    s_pruned = s_asc.sort();
+    s_rev = s_asc.sortByDesc(x -> x);
+    rev_direct = s_asc.reverse;
+    b_rev = Bytes(1, 2, 3).reverse;
+    b_ok = if b_rev == Bytes(3, 2, 1) { 1 } else { 0 };
 
-    local pairs = [(1, 10), (2, 1), (1, 20)];
-    local stable = pairs.sortBy(p -> p[0]);
-    local st0 = stable[0];
-    local st1 = stable[1];
+    pairs = [(1, 10), (2, 1), (1, 20)];
+    stable = pairs.sortBy(p -> p[0]);
+    st0 = stable[0];
+    st1 = stable[1];
 
-    local chunks = Seq(10, 12, 21, 25, 11).chunkBy(x -> x / 10);
-    local m = Map((3, 300), (1, 100), (2, 200));
-    local ov = m.orderedValues;
+    chunks = Seq(10, 12, 21, 25, 11).chunkBy(x -> x / 10);
+    m = Map((3, 300), (1, 100), (2, 200));
+    ov = m.orderedValues;
 
-    local flt1 = cat.filter(x -> x >= 30);
-    local flt2 = cat.filter((i, x) -> i >= 1 && x <= 40);
-    local sflt = Set(1, 2, 3, 4).filter(x -> x > 2);
+    flt1 = cat.filter(x -> x >= 30);
+    flt2 = cat.filter((i, x) -> i >= 1 && x <= 40);
+    sflt = Set(1, 2, 3, 4).filter(x -> x > 2);
 
-    local k_asc = s_asc.sliceByKey(10..=20);
-    local k_desc = s_rev.sliceByKey(10..=20);
-    local k_fn = stable.sliceByKey(p -> p[0], 1, 1);
-    local k_map = m.sliceByKey(2, 3);
-    local k_set = Set(1, 2, 3, 4, 5).sliceByKey(2..<5);
+    k_asc = s_asc.sliceByKey(10..=20);
+    k_desc = s_rev.sliceByKey(10..=20);
+    k_fn = stable.sliceByKey(p -> p[0], 1, 1);
+    k_map = m.sliceByKey(2, 3);
+    k_set = Set(1, 2, 3, 4, 5).sliceByKey(2..<5);
 
-    local eq_sl = if sl_excl == sl_incl && sl_incl == sl_pos { 1 } else { 0 };
-    local eq_pr = if s_pruned == s_asc && s_rev == rev_direct { 1 } else { 0 };
-    local eq_tk = if tk == [10, 20] && dr == [40, 50] { 1 } else { 0 };
+    eq_sl = if sl_excl == sl_incl && sl_incl == sl_pos { 1 } else { 0 };
+    eq_pr = if s_pruned == s_asc && s_rev == rev_direct { 1 } else { 0 };
+    eq_tk = if tk == [10, 20] && dr == [40, 50] { 1 } else { 0 };
     rsum_i + rsum_r + f_ok + b_ok + st0[1] + st1[1] + chunks.len + ov.len
         + flt1.len + flt2.len + sflt.len + k_asc.len + k_desc.len + k_fn.len
         + k_map.len + k_set.len + eq_sl + eq_pr + eq_tk
@@ -155,41 +155,41 @@ main() -> (int, int, int, int, int, int, int, int, int) = (
 /// Law 16 probe: atoms reaching lookups and collection updates.
 const LAW16_COLLECTIONS: &str = r#"
 test_atoms(r_hi: Range(int[10..=20])) -> int = {
-    local s: Set(#red | #blue) = Set(#red, #blue);
-    local s2 = s.insert(#green).remove(#red);
-    local in_s = if #blue in s2 && #red not in s2 && s2.contains(#green) { 1 } else { 0 };
-    local s_hit = match s2[#blue] { #blue -> 10, _ -> 0 };
+    s: Set(#red | #blue) = Set(#red, #blue);
+    s2 = s.insert(#green).remove(#red);
+    in_s = if #blue in s2 && #red not in s2 && s2.contains(#green) { 1 } else { 0 };
+    s_hit = match s2[#blue] { #blue -> 10, _ -> 0 };
 
-    local m: Map(#red | #blue, #ok | #err) = Map((#red, #ok), (#blue, #err));
-    local m2 = m.set(#green, #ok).remove(#red);
-    local in_m = if #green in m2 && #red not in m2 && m2.contains(#blue) { 1 } else { 0 };
-    local m_hit = match m2[#green] { #ok -> 20, _ -> 0 };
-    local m_get = match m2.get(#blue) { #err -> 30, _ -> 0 };
+    m: Map(#red | #blue, #ok | #err) = Map((#red, #ok), (#blue, #err));
+    m2 = m.set(#green, #ok).remove(#red);
+    in_m = if #green in m2 && #red not in m2 && m2.contains(#blue) { 1 } else { 0 };
+    m_hit = match m2[#green] { #ok -> 20, _ -> 0 };
+    m_get = match m2.get(#blue) { #err -> 30, _ -> 0 };
 
-    local arr = [#red].push(#blue);
-    local arr2 = arr.set(0, #green);
-    local a_hit = match arr2[0] { #green -> 40, _ -> 0 };
+    arr = [#red].push(#blue);
+    arr2 = arr.set(0, #green);
+    a_hit = match arr2[0] { #green -> 40, _ -> 0 };
 
-    local r0 = r_hi[0] else #outOfBounds -> -1;
-    local r_oob = (10..=20)[11] else #outOfBounds -> 5;
-    local r_open = (100..)[5] else #outOfBounds -> 0;
+    r0 = r_hi[0] else #outOfBounds -> -1;
+    r_oob = (10..=20)[11] else #outOfBounds -> 5;
+    r_open = (100..)[5] else #outOfBounds -> 0;
     in_s + s_hit + in_m + m_hit + m_get + a_hit + r0 + r_oob + r_open
 };
 
 test_bubble(cond: bool) -> int = {
-    local mv = if cond { Map((1, 10)) } else { #none };
-    local sv = if cond { Set(1, 2) } else { #none };
-    local bv = if cond { Bytes(1, 2) } else { #none };
-    local av = if cond { [1, 2] } else { #none };
-    local rv = if cond { 0..=4 } else { #none };
-    local g1 = (mv[1] else #notFound -> 0) else #none -> 1;
-    local g2 = (av.push(3)).len else #none -> 2;
-    local g3 = (av ++ [4]).len else #none -> 3;
-    local g4 = (bv ++ Bytes(3)).len else #none -> 4;
-    local g5 = (sv.insert(3)).len else #none -> 5;
-    local g6 = (rv.slice(0, 2)).len else #none -> 6;
-    local g7 = (sv.union(sv)).len else #none -> 7;
-    local g8 = (mv.set(2, 20).remove(1)).len else #none -> 8;
+    mv = if cond { Map((1, 10)) } else { #none };
+    sv = if cond { Set(1, 2) } else { #none };
+    bv = if cond { Bytes(1, 2) } else { #none };
+    av = if cond { [1, 2] } else { #none };
+    rv = if cond { 0..=4 } else { #none };
+    g1 = (mv[1] else #notFound -> 0) else #none -> 1;
+    g2 = (av.push(3)).len else #none -> 2;
+    g3 = (av ++ [4]).len else #none -> 3;
+    g4 = (bv ++ Bytes(3)).len else #none -> 4;
+    g5 = (sv.insert(3)).len else #none -> 5;
+    g6 = (rv.slice(0, 2)).len else #none -> 6;
+    g7 = (sv.union(sv)).len else #none -> 7;
+    g8 = (mv.set(2, 20).remove(1)).len else #none -> 8;
     g1 + g2 + g3 + g4 + g5 + g6 + g7 + g8
 };
 
@@ -319,16 +319,16 @@ fn law1_identity_reindex_preserves_repr_for_array_range_set_and_fires_on_map() -
 #[test]
 fn cryptosafe_blocks_and_methods_skip_middle_end_with_zero_rewrites() -> TestRes {
     let block_src = "mix(x: int with taint(#secret)) -> int = @cryptosafe {\n\
-                     \x20   local a = bitAnd(x, 255);\n\
-                     \x20   local _dead = a * 3;\n\
+                     \x20   a = bitAnd(x, 255);\n\
+                     \x20   _dead = a * 3;\n\
                      \x20   a + 9\n\
                      };\n\
                      main() -> int = mix(7);\n";
     let method_src = "struct Mask { tag: int }\n\
                       @cryptosafe\n\
                       Mask.mix(x: int with taint(#secret)) -> int = {\n\
-                      \x20   local a = bitAnd(x, 255);\n\
-                      \x20   local _dead = a * 3;\n\
+                      \x20   a = bitAnd(x, 255);\n\
+                      \x20   _dead = a * 3;\n\
                       \x20   a + 9\n\
                       };\n\
                       main() -> int = Mask(tag: 5).mix(7);\n";
@@ -338,13 +338,13 @@ fn cryptosafe_blocks_and_methods_skip_middle_end_with_zero_rewrites() -> TestRes
         ("crypto_method", method_src, "int:16", true),
         (
             "crypto_top_annot",
-            "@cryptosafe { local a = 7; local _dead = a * 3; a + 9 };\n",
+            "@cryptosafe { a = 7; _dead = a * 3; a + 9 };\n",
             "int:16",
             false,
         ),
         (
             "crypto_top_nested",
-            "0 + @cryptosafe { local a = 7; local _dead = a * 3; a + 9 };\n",
+            "0 + @cryptosafe { a = 7; _dead = a * 3; a + 9 };\n",
             "int:16",
             false,
         ),
@@ -463,7 +463,7 @@ fn surface_reduce_operator_four_way_parity_and_type_errors() -> TestRes {
         "red_f32_bool_ann_rec",
         "fdiv32(xs: Vec(f32)) -> f32 = xs >< (/) else #empty -> 0.0f32;\n\
          rng_ab(a: int, b: int) -> int = (a..=b) >< (+) else #empty -> 0;\n\
-         rng_var(a: int, b: int) -> int = { local r = a..=b; r >< (+) else #empty -> 0 };\n\
+         rng_var(a: int, b: int) -> int = { r = a..=b; r >< (+) else #empty -> 0 };\n\
          empty_u(flag: bool) -> int = (if flag { [] } else { Set() }) >< (+) else #empty -> 42;\n\
          sum_rec(xs: Vec({ x: int })) -> { x: int } = xs >< ((a, b) -> ({ x: a.x + b.x })) else #empty -> ({ x: 0 });\n\
          main() -> (bool, int, int, int, int, int, f32) = (\n\

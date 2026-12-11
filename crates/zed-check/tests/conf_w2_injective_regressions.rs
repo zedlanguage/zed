@@ -348,8 +348,8 @@ struct User { id: int, name: Utf8String }
 rekey_tx(users: Set(User)) -> Map(int, User) | #collision = users.rekey(u -> u.id);
 
 main() -> Map(int, User) | #collision = {
-    local u1 = User(id: 7, name: "alice");
-    local u2 = User(id: 7, name: "bob");
+    u1 = User(id: 7, name: "alice");
+    u2 = User(id: 7, name: "bob");
     rekey_tx(Set(u1, u2))
 };
 "#;

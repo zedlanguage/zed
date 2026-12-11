@@ -137,7 +137,7 @@ pub_val: int = 7;
 pub_fn(k: int = 1) -> int = k;
 sig_only: int;
 calc(a: int, b: int) -> int {
-    local sub(k: int) -> int = k;
+    sub(k: int) -> int = k;
     a.stdout <- 1;
     top_port::out <- 2;
     sub(1);
@@ -165,7 +165,7 @@ calc(a: int, b: int) -> int {
     let equiv = r#"
 // Moved comments and reordered declarations!
 calc(a: int, b: int) -> int {
-    local sub2(j: int) -> int = j;
+    sub2(j: int) -> int = j;
     a.stdout <- 1;
     top_port::out <- 2;
     sub2(1);

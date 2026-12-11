@@ -446,7 +446,7 @@ fn cov_final_shims_edit_query_and_test_runner_edges() {
     let sp_15 = Span::new(FileId(0), BytePos(0), BytePos(15));
     assert!(plan_replace_decl(&[mk_decl(sp_15)], "f", "   ", 20).is_err());
 
-    let ufcs_src = "struct Obj { inc2: int }\ninc(x: int) -> int = x + 1;\nuse_obj() -> int = { local o = Obj(inc2: 5); o.inc2 };\nmain() -> int = inc(1) + use_obj();\n";
+    let ufcs_src = "struct Obj { inc2: int }\ninc(x: int) -> int = x + 1;\nuse_obj() -> int = { o = Obj(inc2: 5); o.inc2 };\nmain() -> int = inc(1) + use_obj();\n";
     let ufcs_ed = edit_source(
         "ufcs.zed",
         ufcs_src,

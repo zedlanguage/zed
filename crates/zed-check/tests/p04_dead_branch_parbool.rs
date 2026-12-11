@@ -13,7 +13,7 @@ use zed_intern::Interner;
 use zed_resolve::{PreludeConfig, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::ast::{Decl, Expr, ExprId};
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 use zed_types::is_subtype;
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -27,7 +27,7 @@ struct Bundle {
 
 fn check_src(src: &str) -> Bundle {
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
     assert!(
         parsed.errors.is_empty(),
         "parse errors: {:?}",
@@ -96,7 +96,7 @@ fn find_first_if_in_fn(b: &Bundle, fn_name: &str) -> Option<(ExprId, ExprId, Opt
 #[test]
 fn p0_1_tx_rollback_vs_branch_narrowing_isolation() {
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), "", &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), "", &mut interner, SyntaxMode::Legacy);
     let prelude = PreludeConfig::standard(&mut interner);
     let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
     let mut env = TypeEnv::new(&resolved, &mut interner);

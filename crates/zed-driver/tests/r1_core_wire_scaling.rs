@@ -281,7 +281,7 @@ main() -> bool = check_is(42);
     // elements (both sizes exceed `LEAF_COALESCE_BYTES = 512`; setup & drop outside!).
     let show_src = "\
 build_arr(n: int) -> [int] = {
-    local xs = loop t {
+    xs = loop t {
         initial acc: [int] = [];
         while t < n;
         acc' = acc.push(1000 + t);

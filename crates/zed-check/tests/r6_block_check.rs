@@ -626,7 +626,12 @@ mismatch_two_extras(c: bool) {
     // Exercise `check_unit_with_config(..., source = None, CheckConfig::UNIFORM_BLOCKS)`.
     let mut interner = Interner::new();
     let src_no_text = "f() { a = 1; a + 1 }\n";
-    let parsed = zed_syntax::parse_module(FileId(0), src_no_text, &mut interner);
+    let parsed = zed_syntax::parse_module_with_mode(
+        FileId(0),
+        src_no_text,
+        &mut interner,
+        zed_syntax::SyntaxMode::Legacy,
+    );
     let prelude = zed_check::standard_prelude_with_collections(&mut interner);
     let resolved = zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
     let typed_none = zed_check::check_unit_with_config(

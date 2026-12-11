@@ -351,10 +351,6 @@ fn write_str_arr(w: &mut JsonWriter, field: &str, items: &[String]) {
     w.end_arr();
 }
 
-const fn syntax_mode(dot_assign: bool) -> SyntaxMode {
-    if dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    }
+const fn syntax_mode(_dot_assign: bool) -> SyntaxMode {
+    SyntaxMode::DotAssign
 }

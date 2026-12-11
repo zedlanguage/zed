@@ -114,9 +114,9 @@ struct Pt { x: int, y: int }
 @total @preallocated chain(x: int) -> int = add1(add1(x));
 @total alloc_arr(x: int) = [x, x + 1];
 @total alloc_rec(x: int) = { a: x, b: x + 1 };
-@total alloc_set_map(x: int) = { local s = { x, x + 1 }; local m = { x -> x + 1 }; (s, m) };
+@total alloc_set_map(x: int) = { s = { x, x + 1 }; m = { x -> x + 1 }; (s, m) };
 @total alloc_with_and_str(p: Pt, xs: [int], ys: [int], s: Utf8String) = {
-    local q = p with { x = p.x + 1 }; local zs = xs ++ ys; local t = "val=${s}"; (q, zs, t)
+    q = p with { x = p.x + 1 }; zs = xs ++ ys; t = "val=${s}"; (q, zs, t)
 };
 @total use_alloc(x: int) = alloc_arr(x);
 "#;
@@ -226,9 +226,9 @@ fn entry3_numeric_descent_guards_locals_div_and_match() -> TestRes {
 @total sum_nat(n: int[0..]) -> int = if n == 0 { 0 } else { n + sum_nat(n - 1) };
 @total fact(n: int) -> int = if n <= 0 { 1 } else { n * fact(n - 1) };
 @total early_ret(n: int) -> int = { if n <= 0 { return 0; }; n + early_ret(n - 1) };
-@total local_step(n: int[0..]) -> int = if n == 0 { 0 } else { local m = n - 1; 1 + local_step(m) };
+@total local_step(n: int[0..]) -> int = if n == 0 { 0 } else { m = n - 1; 1 + local_step(m) };
 @total @preallocated log2_steps(n: int[0..], acc: int) -> int = if n <= 1 { acc } else { log2_steps(n div 2, acc + 1) };
-@total local_div(n: int[0..]) -> int = if n <= 1 { 0 } else { local h = n div 2; 1 + local_div(h) };
+@total local_div(n: int[0..]) -> int = if n <= 1 { 0 } else { h = n div 2; 1 + local_div(h) };
 @total dc_merge(n: int[0..]) -> int = if n <= 1 { 1 } else { dc_merge(n div 2) + dc_merge(n div 2) };
 @total match_nat(n: int[0..]) -> int = match n { 0 -> 1, (1..=2) -> 2, _ -> 1 + match_nat(n - 1) };
 @total compound_guard(n: int) -> int = if !(n <= 0) && n < 1000 { 1 + compound_guard(n - 1) } else { 0 };
@@ -584,8 +584,8 @@ unproved_helper(n: int) -> int = unproved_helper(n + 1);
     let bad_sound_src = r#"
 type List = #nil | #cons(int, List);
 @total bad_guarded_match(n: int[0..], flag: bool) -> int = match n { 0 where flag -> 1, _ -> bad_guarded_match(n - 1, flag) };
-@total bad_sub_shadow(xs: List) -> int = match xs { #nil -> 0, #cons(_, t) -> { local t = #cons(1, xs); bad_sub_shadow(t) } };
-@total bad_num_shadow(n: int[0..]) -> int = if n == 0 { 0 } else { local n = n + 1; bad_num_shadow(n - 1) };
+@total bad_sub_shadow(xs: List) -> int = match xs { #nil -> 0, #cons(_, t) -> { t = #cons(1, xs); bad_sub_shadow(t) } };
+@total bad_num_shadow(n: int[0..]) -> int = if n == 0 { 0 } else { n = n + 1; bad_num_shadow(n - 1) };
 "#;
     let (si, _sp, sr, st) = check(bad_sound_src);
     assert_each(
@@ -688,7 +688,7 @@ struct Lim { hi: int }
 @total ne_upper(n: int) -> int = if n <= 10 && n != 10 && n > 0 { 1 + ne_upper(n - 1) } else { 0 };
 @total sum_guards(m: int[0..], n: int[0..]) -> int = if m + n < 50 && m + n >= 1 && m > 0 { 1 + sum_guards(m - 1, n) } else { 0 };
 @total div_sub(n: int[0..], m: int[0..]) -> int = if m <= n && m >= 1 { 1 + div_sub(m div 2, m - 1) } else { 0 };
-@total const_local(n: int[0..]) -> int = if n == 0 { 0 } else { local z = 0; local c = n - n; local m = n - 1; z + c + 1 + const_local(m) };
+@total const_local(n: int[0..]) -> int = if n == 0 { 0 } else { z = 0; c = n - n; m = n - 1; z + c + 1 + const_local(m) };
 @total @measure(hi - lo + 1) m_diff_off(lo: int, hi: int, mid: int) -> int =
     if lo >= hi { 0 } else if mid < hi && mid >= lo { 1 + m_diff_off(lo, mid, mid) } else { 1 + m_diff_off(lo + 1, hi, mid) };
 @total @measure(m + n + 1) m_sum_off(m: int[0..], n: int[0..]) -> int = if m == 0 { 0 } else { 1 + m_sum_off(m - 1, n) };
@@ -709,7 +709,7 @@ struct Lim { hi: int }
 @total bad_div1(n: int[0..]) -> int = if n == 0 { 0 } else { bad_div1(n div 1) };
 @total bad_div_expr(n: int[0..]) -> int = if n == 0 { 0 } else { bad_div_expr((n + 1) div 2) };
 @total bad_div_pos_floor(n: int[1..]) -> int = if n <= 2 { 0 } else { bad_div_pos_floor(n div 2) };
-@total bad_div_weak(n: int[0..], f: bool) -> int = if f { local h = n div 2; bad_div_weak(h, false) } else { 0 };
+@total bad_div_weak(n: int[0..], f: bool) -> int = if f { h = n div 2; bad_div_weak(h, false) } else { 0 };
 @total @measure(0) bad_m_const(n: int[0..]) -> int = if n == 0 { 0 } else { bad_m_const(n - 1) };
 @total @measure(n div 2) bad_m_div_expr(n: int[0..]) -> int = if n <= 1 { 0 } else { bad_m_div_expr(n - 1) };
 @total @measure(n) bad_m_div_zero(n: int[0..], f: bool) -> int = if f { bad_m_div_zero(n div 2, false) } else { 0 };
@@ -726,7 +726,7 @@ struct Lim { hi: int }
 @total @measure(m + n) bad_m_non_aff_sum(m: int[0..], n: int[0..]) -> int =
     if m == 0 { 0 } else { bad_m_non_aff_sum(m * 2, n) };
 @total guard_untracked(n: int[0..]) -> int = if n == 0 { 0 } else {
-    local k = n * 2;
+    k = n * 2;
     if k > 0 && k < 100 && k != 5 && k > n && k + n < 200 && k + n > 0 { 1 + guard_untracked(n - 1) } else { 0 }
 };
 @total @measure(n + 1) bad_m_add_div(n: int[0..], m: int[0..]) -> int =
@@ -743,12 +743,12 @@ fn round2_soundness_local_fn_indirect_measure_fix_and_methods() -> TestRes {
     // 1a. Local functions: cyclic local fn, mutual local fns, local calling enclosing fn,
     //     and `@preallocated` local heap allocation rejected; acyclic pure local fn passes.
     let local_bad = r#"
-@total sneaky(n: int) -> int { local inf(k: int) -> int = inf(k + 1); inf(n) }
-@total sneaky_mut(n: int) -> int { local a(k: int) -> int = b(k); local b(k: int) -> int = a(k); a(n) }
-@total sneaky_self(n: int) -> int { local f(k: int) -> int = sneaky_self(k + 1); f(n) }
-@total sneaky_local_ov(n: int) -> int { local f(x: int) -> int = f(x + 1); local f(x: bool) -> int = 0; f(n) }
-@total sneaky_local_ov_mut(n: int) -> int { local f(x: int) -> int = f(x == 0); local f(x: bool) -> int = if x { 0 } else { f(1) }; f(n) }
-@total @preallocated sneaky_alloc(x: int) { local mk(a: int) = [a]; mk(x) }
+@total sneaky(n: int) -> int { inf(k: int) -> int = inf(k + 1); inf(n) }
+@total sneaky_mut(n: int) -> int { a(k: int) -> int = b(k); b(k: int) -> int = a(k); a(n) }
+@total sneaky_self(n: int) -> int { f(k: int) -> int = sneaky_self(k + 1); f(n) }
+@total sneaky_local_ov(n: int) -> int { f(x: int) -> int = f(x + 1); f(x: bool) -> int = 0; f(n) }
+@total sneaky_local_ov_mut(n: int) -> int { f(x: int) -> int = f(x == 0); f(x: bool) -> int = if x { 0 } else { f(1) }; f(n) }
+@total @preallocated sneaky_alloc(x: int) { mk(a: int) = [a]; mk(x) }
 "#;
     let (lbi, _, lbr, lbt) = check(local_bad);
     assert_eq!(count_code(&lbt, E_TOTAL_UNPROVED_TERMINATION), 5);
@@ -762,8 +762,8 @@ fn round2_soundness_local_fn_indirect_measure_fix_and_methods() -> TestRes {
     )?;
 
     let local_ok = r#"
-@total @preallocated good_local(x: int) -> int { local h2(a: int) -> int = a + 1; local h1(a: int) -> int = h2(a); h1(x) }
-@total @preallocated good_local_ov(n: int) -> int { local h(x: bool) -> int = if x { 1 } else { 0 }; local h(x: int) -> int = h(x > 0); h(n) }
+@total @preallocated good_local(x: int) -> int { h2(a: int) -> int = a + 1; h1(a: int) -> int = h2(a); h1(x) }
+@total @preallocated good_local_ov(n: int) -> int { h(x: bool) -> int = if x { 1 } else { 0 }; h(x: int) -> int = h(x > 0); h(n) }
 @total inc_cb(x: int) -> int = x + 1;
 @total ov_cb(x: int) -> int = x + 1;
 @total ov_cb(x: bool) -> bool = x;
@@ -798,8 +798,8 @@ diverge_cb(x: int) -> int = diverge_cb(x + 1);
 @total apply_compound(g: int -> (int -> int), x: int) -> int = g(x)(x);
 @preallocated apply_pre(f: int -> int, x: int) -> int = f(x);
 @total self_cb(n: int) -> int = { _ = [n].map(self_cb); 0 };
-@total bad_shadow_lam(xs: [int], f: int -> int) = { local fe = (x: int) -> x + 1; _ = { local fe = f; xs.map(fe) }; xs.map(fe) };
-@total local_cb_rec(n: int) -> int { local lf(k: int) -> int = { _ = [k].map(lf); 0 }; lf(n) }
+@total bad_shadow_lam(xs: [int], f: int -> int) = { fe = (x: int) -> x + 1; _ = { fe = f; xs.map(fe) }; xs.map(fe) };
+@total local_cb_rec(n: int) -> int { lf(k: int) -> int = { _ = [k].map(lf); 0 }; lf(n) }
 "#;
     let (hi, _, hr, ht) = check(ho_bad);
     assert!(diag_codes(&ht).contains(&E_PREALLOCATED_UNBOUNDED));
@@ -900,8 +900,8 @@ type Expr = #lit(int) | #block(Stmt);
 type Stmt = #eval(Expr) | #seq(Stmt, Stmt);
 struct Pair(A, B) { first: A, second: B }
 @total fold_stmt(s: Stmt) -> bool {
-    local fe = (x: #lit(int) | #block(bool)) -> match x { #lit(n) -> n, #block(f) -> if f { 1 } else { 0 } };
-    local fs = (st: #eval(int) | #seq(bool, bool)) -> match st { #eval(n) -> n > 0, #seq(a, b) -> a && b };
+    fe = (x: #lit(int) | #block(bool)) -> match x { #lit(n) -> n, #block(f) -> if f { 1 } else { 0 } };
+    fs = (st: #eval(int) | #seq(bool, bool)) -> match st { #eval(n) -> n > 0, #seq(a, b) -> a && b };
     s.fold(Expr: fe, Stmt: fs)
 }
 @total map_pair(p: Pair(int, bool)) = p.map(A: (x: int) -> x + 1);

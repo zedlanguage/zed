@@ -57,7 +57,7 @@ fn numeric_descent_ne_and_div_dedup_proves_termination() -> TestRes {
     let src = "\
 halve(n: int[0..=100]) -> int =
     if n != 0 {
-        local h = n div 2;
+        h = n div 2;
         1 + halve(h)
     } else {
         0

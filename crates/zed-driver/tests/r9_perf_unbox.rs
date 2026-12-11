@@ -22,8 +22,8 @@ type TestRes = Result<(), Box<dyn Error>>;
 const PAR: &str = r#"
 scan_par(pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos { acc } else {
-        local np = if pos < 1000000 then pos + 1 else 1000000;
-        local hit = (pos > 3 &&& pos < 100) ||| pos == 7;
+        np = if pos < 1000000 then pos + 1 else 1000000;
+        hit = (pos > 3 &&& pos < 100) ||| pos == 7;
         scan_par(np, end_pos, if hit then (acc + 1) mod 256 else acc)
     };
 
@@ -33,8 +33,8 @@ main() -> int = scan_par(0, 300, 0);
 const PAR_TWIN: &str = r#"
 scan_par(pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos { acc } else {
-        local np = if pos < 1000000 then pos + 1 else 1000000;
-        local hit = (pos > 3 && pos < 100) || pos == 7;
+        np = if pos < 1000000 then pos + 1 else 1000000;
+        hit = (pos > 3 && pos < 100) || pos == 7;
         scan_par(np, end_pos, if hit then (acc + 1) mod 256 else acc)
     };
 
@@ -46,8 +46,8 @@ get_at(xs: [int[0..=255]], i: int[0..=1000000]) -> int[0..=255] | #outOfBounds =
 
 scan_typed(xs: [int[0..=255]], pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos { acc } else {
-        local b = get_at(xs, pos) else #outOfBounds -> 32;
-        local np = if pos < 1000000 then pos + 1 else 1000000;
+        b = get_at(xs, pos) else #outOfBounds -> 32;
+        np = if pos < 1000000 then pos + 1 else 1000000;
         scan_typed(xs, np, end_pos, (acc + b) mod 256)
     };
 
@@ -59,8 +59,8 @@ get_at(xs: [int[0..=255]], i: int[0..=1000000]) -> int[0..=255] | #outOfBounds =
 
 scan_typed(xs: [int[0..=255]], pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos { acc } else {
-        local b = get_at(xs, pos) else _ -> 32;
-        local np = if pos < 1000000 then pos + 1 else 1000000;
+        b = get_at(xs, pos) else _ -> 32;
+        np = if pos < 1000000 then pos + 1 else 1000000;
         scan_typed(xs, np, end_pos, (acc + b) mod 256)
     };
 
@@ -73,8 +73,8 @@ get_two(xs: [int[0..=255]], i: int[0..=1000000]) -> int[0..=255] | #outOfBounds 
 
 scan_neg(xs: [int[0..=255]], pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] | #bad =
     if pos >= end_pos { acc } else {
-        local b = get_two(xs, pos) else #outOfBounds -> 32;
-        local np = if pos < 1000000 then pos + 1 else 1000000;
+        b = get_two(xs, pos) else #outOfBounds -> 32;
+        np = if pos < 1000000 then pos + 1 else 1000000;
         scan_neg(xs, np, end_pos, (acc + b) mod 256)
     };
 
@@ -84,8 +84,8 @@ main() -> int[0..=255] | #bad = scan_neg([1, 2, 3, 4, 5, 6, 7], 0, 7, 0);
 const NEG_PAR: &str = r#"
 scan_npar(xs: [int[0..=255]], d: int[0..=3], pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos { acc } else {
-        local np = if pos < 1000000 then pos + 1 else 1000000;
-        local hit = (((xs[pos] else _ -> 0) > 3) &&& (pos div d > 0)) else #divByZero -> false;
+        np = if pos < 1000000 then pos + 1 else 1000000;
+        hit = (((xs[pos] else _ -> 0) > 3) &&& (pos div d > 0)) else #divByZero -> false;
         scan_npar(xs, d, np, end_pos, if hit then (acc + 1) mod 256 else acc)
     };
 
@@ -95,11 +95,11 @@ main() -> (int, int) = (scan_npar([5, 6, 7], 2, 0, 3, 0), scan_npar([5, 6, 7], 0
 const COMBINED: &str = r#"
 scan_both(xs: [int[0..=255]], pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos { acc } else {
-        local b = xs[pos] else #outOfBounds -> 0;
-        local ok1 = (b > 3 && b < 200) || b == 1;
-        local ok2 = (pos > 0 &&& pos < 100) ||| b == 2;
-        local np = if pos < 1000000 then pos + 1 else 1000000;
-        local add = if ok1 &&& ok2 then b else 0;
+        b = xs[pos] else #outOfBounds -> 0;
+        ok1 = (b > 3 && b < 200) || b == 1;
+        ok2 = (pos > 0 &&& pos < 100) ||| b == 2;
+        np = if pos < 1000000 then pos + 1 else 1000000;
+        add = if ok1 &&& ok2 then b else 0;
         scan_both(xs, np, end_pos, (acc + add) mod 256)
     };
 
@@ -114,8 +114,8 @@ get_two(xs: [int[0..=255]], i: int[0..=1000000]) -> int[0..=255] | #outOfBounds 
 
 scan_nested(xs: [int[0..=255]], pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos { acc } else {
-        local b = (get_two(xs, pos) else #outOfBounds -> 32) else #bad -> 64;
-        local np = if pos < 1000000 then pos + 1 else 1000000;
+        b = (get_two(xs, pos) else #outOfBounds -> 32) else #bad -> 64;
+        np = if pos < 1000000 then pos + 1 else 1000000;
         scan_nested(xs, np, end_pos, (acc + b) mod 256)
     };
 
@@ -128,8 +128,8 @@ build(n: int) -> [int[0..=255]] =
 
 scan_u(xs: [int[0..=255]], pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos { acc } else {
-        local b = xs[pos] else #outOfBounds -> 0;
-        local np = if pos < 1000000 then pos + 1 else 1000000;
+        b = xs[pos] else #outOfBounds -> 0;
+        np = if pos < 1000000 then pos + 1 else 1000000;
         scan_u(xs, np, end_pos, (acc + b) mod 256)
     };
 

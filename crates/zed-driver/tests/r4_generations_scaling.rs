@@ -215,7 +215,7 @@ fn gen_pipeline_source(n_fns: usize) -> String {
     for i in 0..n_fns {
         let _ = writeln!(
             src,
-            "walk_{i}(v0: int) -> int = {{\n  local s = loop t {{\n    while t < 8;\n    initial v = v0 + {i};\n    v' = if v > 0 {{ v - 1 }} else {{ 0 }};\n  }};\n  s.v\n}};"
+            "walk_{i}(v0: int) -> int = {{\n  s = loop t {{\n    while t < 8;\n    initial v = v0 + {i};\n    v' = if v > 0 {{ v - 1 }} else {{ 0 }};\n  }};\n  s.v\n}};"
         );
     }
     src

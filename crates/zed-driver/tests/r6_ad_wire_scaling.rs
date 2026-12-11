@@ -108,7 +108,7 @@ fn build_ad_program(n: usize) -> String {
         let _ = writeln!(s, "ad_f{i}(x: f64) -> f64 = x * x * {k}.0 + x * 0.5;");
         let _ = writeln!(
             s,
-            "ad_g{i}(x: f64) -> f64 = {{ local _, dy = jvp(ad_f{i}, x, 1.0); grad(ad_f{i}, x) + dy }};"
+            "ad_g{i}(x: f64) -> f64 = {{ _, dy = jvp(ad_f{i}, x, 1.0); grad(ad_f{i}, x) + dy }};"
         );
     }
     let _ = writeln!(s, "main() -> f64 = ad_g0(1.0);");

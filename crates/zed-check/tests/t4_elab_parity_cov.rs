@@ -24,59 +24,59 @@ fn top_level_cross_fn_faceted_loops_and_whole_frame_self_lookback_parity() -> Te
     let src = r#"
 top_sim = loop t {
   while t < 3;
-  initial a, b = (1, 10);
+  initial .a, .b = (1, 10);
   a' = a + 1;
   b' = b + 2;
 };
 
 make_walk(n: int) = {
-  local lim = n + 1;
+  lim = n + 1;
   loop t {
     while t < lim;
-    initial x = 0;
+    initial .x = 0;
     x' = x + 2;
   }
 };
 
 probe_all(k0: int, k2: int, d_ok: int, d_zero: int) {
-  local r = make_walk(2);
-  local r_direct_len = make_walk(2)::len;
-  local r_direct_f = make_walk(2)::frames[k0] is #notFound;
-  local n = 2;
-  local r_pun = make_walk(n:);
-  local r_ok = make_walk(4 div d_ok);
-  local r_err = make_walk(4 div d_zero) is #divByZero;
+  r = make_walk(2);
+  r_direct_len = make_walk(2)::len;
+  r_direct_f = make_walk(2)::frames[k0] is #notFound;
+  n = 2;
+  r_pun = make_walk(n:);
+  r_ok = make_walk(4 div d_ok);
+  r_err = make_walk(4 div d_zero) is #divByZero;
 
   // Multi-variable ring buffers (`base_off > 0`) + whole-frame lookback (`walk::frames[t - 2]`).
-  local walk = loop t {
+  walk = loop t {
     while t < 5;
-    initial a = 1;
-    initial b = 10;
+    initial .a = 1;
+    initial .b = 10;
     initial walk::frames[-2].a = 0;
     initial walk::frames[-2].b = 5;
-    local prev = walk::frames[t - 2];
-    local c0 = walk::frames[-2].a;
+    prev = walk::frames[t - 2];
+    c0 = walk::frames[-2].a;
     a' = prev.a + 1;
     b' = prev.b + 2 + c0;
   };
 
   // Whole-frame lookback with gv-only loop + explicit `::frames` read.
-  local hist = loop t {
+  hist = loop t {
     while t < 4;
-    initial p = 1;
-    local prev = hist::frames[t - 1];
+    initial .p = 1;
+    prev = hist::frames[t - 1];
     p' = prev.p + 1;
   };
-  local hist_f = hist::frames[k2] else #outOfBounds -> ({ p: -1 });
+  hist_f = hist::frames[k2] else #outOfBounds -> ({ p: -1 });
 
   // Explicit `with bound(0)` suppresses retained frame map (`::frames` returns empty map).
-  local z = loop t {
+  z = loop t {
     while t < 3;
-    initial k = 0;
+    initial .k = 0;
     k' = k + 1;
   };
-  local z_empty = (z::frames with bound(0))[k0] else #notFound -> ({ k: -9 });
-  local z_ok = (z::frames with bound(2))[k2] else #outOfBounds -> ({ k: -1 });
+  z_empty = (z::frames with bound(0))[k0] else #notFound -> ({ k: -9 });
+  z_ok = (z::frames with bound(2))[k2] else #outOfBounds -> ({ k: -1 });
 
   (
     top_sim.a,
@@ -129,15 +129,15 @@ main() = probe_all(1, 2, 2, 0);
 fn kernel_and_zir_conditional_match_breaks_primed_trees_and_carry_forward_parity() -> TestResult {
     let src = r#"
 run_tree(n: int) {
-  local sim = loop t {
+  sim = loop t {
     while t < n;
-    initial x = 0;
-    initial y = 10 with carryForward;
-    initial tag = #ok;
+    initial .x = 0;
+    initial .y = 10 with carryForward;
+    initial .tag = #ok;
     u1 = t * 2;
     if t >= 1 {
-      local unused_pre = 100 div 0;
-      local used_pre = u1 + 1;
+      unused_pre = 100 div 0;
+      used_pre = u1 + 1;
       if used_pre == 7 {
         break;
       };
@@ -153,7 +153,7 @@ run_tree(n: int) {
     post = u2 * 3;
     match t {
       0 -> {
-        local step_inc = 2;
+        step_inc = 2;
         x' = x + step_inc;
         y' = y + 1;
       },
@@ -168,29 +168,29 @@ run_tree(n: int) {
     tag' = if x > 20 { #big } else { #ok };
     until t >= 10;
   };
-  local f0 = sim::frames[0] else #notFound -> ({ x: -1, y: 0, tag: #ok, u1: 0, u2: 0, post: 0 });
+  f0 = sim::frames[0] else #notFound -> ({ x: -1, y: 0, tag: #ok, u1: 0, u2: 0, post: 0 });
   (sim.x, sim.y, sim::len, f0.x)
 }
 
 run_bare_and_else_break(lim: int) {
-  local b1 = loop t {
+  b1 = loop t {
     while t < 5;
-    initial x = 7;
+    initial .x = 7;
     break;
     x' = x + 1;
   };
-  local b2 = loop t {
+  b2 = loop t {
     while t < 6;
-    initial x = 0;
+    initial .x = 0;
     if t < lim {
       x' = x + 10;
     } else {
       break;
     };
   };
-  local b3 = loop t {
+  b3 = loop t {
     while t < 4;
-    initial x = 0;
+    initial .x = 0;
     x' = x + 1;
     until x' >= 3;
   };
@@ -224,24 +224,24 @@ fn for_fallible_iterators_guards_and_nested_multigen_zir_coverage() -> TestResul
 maybe_arr(ok: bool) -> [int] | #empty = if ok { [10, 20] } else { #empty };
 
 run_for(ok: bool, d: int) {
-  local a = for x in maybe_arr(ok) { x + 1 };
-  local b = for i in 0..<2, x in maybe_arr(ok) { i * 100 + x };
-  local c = for i in 1..=3 where i != 2 {
+  a = for x in maybe_arr(ok) { x + 1 };
+  b = for i in 0..<2, x in maybe_arr(ok) { i * 100 + x };
+  c = for i in 1..=3 where i != 2 {
     while (10 div (i + d)) > 0;
     until (10 div (i + d)) == 1;
     i * 10
   };
-  local e = for i in 0..<4 {
+  e = for i in 0..<4 {
     match i {
       2 -> { break; },
       _ -> { if false { break; }; },
     };
     i + 1
   };
-  local m = { 2 -> 20, 1 -> 10 };
-  local s = Set(3, 1);
-  local mk = for k -> v in m { k * 100 + v };
-  local sk = for k -> v in s { k + v };
+  m = { 2 -> 20, 1 -> 10 };
+  s = Set(3, 1);
+  mk = for k -> v in m { k * 100 + v };
+  sk = for k -> v in s { k + v };
   (a, b, c, e, mk, sk)
 }
 
@@ -309,28 +309,28 @@ type PureTree = #leaf(int) | #node(PureTree, PureTree);
 
 main() {
   // 1. Tuple-payload recursive type `.map` + `.fold`.
-  local pt0: PairTree(int) = #ptNode((#ptLeaf(2), #ptNode((#ptLeaf(3), #ptLeaf(5)))));
-  local pt1 = pt0.map(A: (x: int) -> x * 2);
-  local pt_sum = pt1.fold((l: #ptLeaf(int) | #ptNode((int, int))) -> match l {
+  pt0: PairTree(int) = #ptNode((#ptLeaf(2), #ptNode((#ptLeaf(3), #ptLeaf(5)))));
+  pt1 = pt0.map(A: (x: int) -> x * 2);
+  pt_sum = pt1.fold((l: #ptLeaf(int) | #ptNode((int, int))) -> match l {
     #ptLeaf(v) -> v,
     #ptNode((a, b)) -> a + b,
   });
 
   // 2. Map-value-payload recursive type `.map` + `.fold`.
-  local tr0: Trie(int) = #branch({ 1 -> #tip(4), 2 -> #branch({ 3 -> #tip(6) }) });
-  local tr1 = tr0.map(A: (x: int) -> x + 1);
-  local tr_sum = tr1.fold((l: #tip(int) | #branch(Map(int, int))) -> match l {
+  tr0: Trie(int) = #branch({ 1 -> #tip(4), 2 -> #branch({ 3 -> #tip(6) }) });
+  tr1 = tr0.map(A: (x: int) -> x + 1);
+  tr_sum = tr1.fold((l: #tip(int) | #branch(Map(int, int))) -> match l {
     #tip(v) -> v,
     #branch(mp) -> (mp[1] else #notFound -> 0) + (mp[2] else #notFound -> 0) + (mp[3] else #notFound -> 0),
   });
 
   // 3. Pure Euler-tour `.fold` with punned algebra argument.
-  local e0: PureTree = #node(#leaf(10), #node(#leaf(20), #leaf(30)));
-  local PureTree = (l: #leaf(int) | #node(int, int)) -> match l {
+  e0: PureTree = #node(#leaf(10), #node(#leaf(20), #leaf(30)));
+  PureTree = (l: #leaf(int) | #node(int, int)) -> match l {
     #leaf(v) -> v,
     #node(a, b) -> a + b,
   };
-  local e_sum = e0.fold(PureTree:);
+  e_sum = e0.fold(PureTree:);
 
   (pt_sum, tr_sum, e_sum)
 }

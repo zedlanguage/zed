@@ -34,28 +34,28 @@ cs_tier_pop(x: i64) -> int = @equivalent if target::has_intrinsic("bit.popcount"
 };
 
 compound_tier(x: i64, n: int) -> int = @equivalent if (!target::has_intrinsic("crypto.aes_enc_round") && target::has_intrinsic("bit.popcount")) || target::has_intrinsic("math.fma") {
-    local inc = (v: int) -> v + 1;
-    local base = if n > 0 { inc(popcount(x)) } else { 0 };
-    local st = loop {
-        initial acc = base;
+    inc = (v: int) -> v + 1;
+    base = if n > 0 { inc(popcount(x)) } else { 0 };
+    st = loop {
+        initial .acc = base;
         initial i = 0;
         while i < 3;
         acc' = acc + 1;
         i' = i + 1;
     };
-    local a = st.acc;
+    a = st.acc;
     fallible_inc(a) else #neg -> 0 else _ -> 1
 } else {
-    local inc = (v: int) -> v + 1;
-    local base = if n > 0 { inc(popcount(x)) } else { 0 };
-    local st = loop {
-        initial acc = base;
+    inc = (v: int) -> v + 1;
+    base = if n > 0 { inc(popcount(x)) } else { 0 };
+    st = loop {
+        initial .acc = base;
         initial i = 0;
         while i < 3;
         acc' = acc + 1;
         i' = i + 1;
     };
-    local a = st.acc;
+    a = st.acc;
     fallible_inc(a) else #neg -> 0 else _ -> 1
 };
 
@@ -127,20 +127,20 @@ wrap_size(x: int) -> int = if x < 10 { x } else { x };
 @intrinsic("bit.popcount")
 trusted_pop(x: i64) -> int = 0;
 main() -> int = {
-    local p = { a: 1, b: 2 };
-    local m1 = @equivalent match target::has_intrinsic("bit.popcount") {
+    p = { a: 1, b: 2 };
+    m1 = @equivalent match target::has_intrinsic("bit.popcount") {
         true where target::has_intrinsic("math.fma") -> p.a,
         _ -> p.b
     };
-    local m2 = @equivalent if target::has_intrinsic("bit.popcount") { 1 } else { 1 };
-    local m3 = @equivalent match target::intrinsics { _ -> 1 };
-    local m4 = @pure (m1 + m2 + m3);
-    local m5 = match m4 { 1 where m4 > 0 -> p.a, _ -> p.b };
-    local arr = [1, 2];
-    local tup = (m5, arr.len());
+    m2 = @equivalent if target::has_intrinsic("bit.popcount") { 1 } else { 1 };
+    m3 = @equivalent match target::intrinsics { _ -> 1 };
+    m4 = @pure (m1 + m2 + m3);
+    m5 = match m4 { 1 where m4 > 0 -> p.a, _ -> p.b };
+    arr = [1, 2];
+    tup = (m5, arr.len());
     @equivalent
-    local eq_d = if target::has_intrinsic("bit.popcount") { 1 } else { 1 };
-    local r = (tup[0] + eq_d) else _ -> 0;
+    eq_d = if target::has_intrinsic("bit.popcount") { 1 } else { 1 };
+    r = (tup[0] + eq_d) else _ -> 0;
     return r;
 };
 "#;

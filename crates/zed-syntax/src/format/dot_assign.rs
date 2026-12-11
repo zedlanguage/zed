@@ -25,7 +25,7 @@ pub struct FormatOptions {
 
 impl Default for FormatOptions {
     fn default() -> Self {
-        Self::legacy()
+        Self::dot_assign()
     }
 }
 

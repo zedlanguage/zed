@@ -29,14 +29,14 @@ use crate::live_eval::types::{
 use crate::pipeline::{CompileConfig, compile_source_with_mode};
 use crate::prelude::PRELUDE_MANGLE_PREFIX;
 
-/// Compiles `src` through Zed's single shared front-end (`SyntaxMode::Legacy`)
+/// Compiles `src` through Zed's single shared front-end (`SyntaxMode::DotAssign`)
 /// and produces a verified, capability-checked [`VerifiedZirArtifact`].
 pub(crate) fn compile_verified_artifact(
     cap: &EvalCap,
     src: &str,
     entry_name: Option<&str>,
 ) -> Result<VerifiedZirArtifact, LiveEvalError> {
-    compile_verified_artifact_with_mode(cap, src, entry_name, SyntaxMode::Legacy)
+    compile_verified_artifact_with_mode(cap, src, entry_name, SyntaxMode::DotAssign)
 }
 
 /// Compiles `src` under explicit [`SyntaxMode`] (`Legacy` or `DotAssign`) into a

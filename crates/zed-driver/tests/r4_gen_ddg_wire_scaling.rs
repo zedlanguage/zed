@@ -394,7 +394,7 @@ fn prepare_loop_module(n_loops: usize) -> Result<(ZirModule, Interner), Box<dyn 
     for i in 0..n_loops {
         let _ = writeln!(
             src,
-            "f{i}(n: int) -> int = {{ local w = loop t {{ initial x = {i}; initial w::frames[-2].x = 0; while t < n; x' = x + (w::frames[t - 2].x else #outOfBounds -> 0) + 1; }}; w.x }};"
+            "f{i}(n: int) -> int = {{ w = loop t {{ initial x = {i}; initial w::frames[-2].x = 0; while t < n; x' = x + (w::frames[t - 2].x else #outOfBounds -> 0) + 1; }}; w.x }};"
         );
     }
     src.push_str("main() -> int = f0(4);\n");

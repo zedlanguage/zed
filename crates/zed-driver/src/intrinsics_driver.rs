@@ -198,14 +198,14 @@ fn stage_and_plan_tiers(
     })
 }
 
-/// Compiles `source` for explicit `tiers` under [`SyntaxMode::Legacy`].
+/// Compiles `source` for explicit `tiers` under [`SyntaxMode::DotAssign`].
 pub fn compile_source_with_cpu_tiers(
     file_name: &str,
     source: &str,
     tiers: &[CpuTierSpec],
     config: CompileConfig,
 ) -> Result<MultiTierCompileOutput, DriverError> {
-    compile_source_with_cpu_tiers_with_mode(file_name, source, tiers, config, SyntaxMode::Legacy)
+    compile_source_with_cpu_tiers_with_mode(file_name, source, tiers, config, SyntaxMode::DotAssign)
 }
 
 /// Compiles `source` for explicit `tiers` under an explicit [`SyntaxMode`], running

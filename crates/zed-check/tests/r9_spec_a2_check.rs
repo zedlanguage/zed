@@ -152,20 +152,20 @@ struct S {
 law top_l(a: f64) = a == a proof { a == a }
 proof top_p(a: f64) { a == a }
 walk(r: { x: f64 }, n: int) -> f64 {
-    local type LocalT = f64;
-    local struct LocalS { v: LocalT = 1.0 }
-    local d0 = {};
-    local d1 = {1.0, 2.0};
-    local d2 = { 1 -> 2.0 };
-    local s = "v=${n}";
-    local t = (1.0, [2.0]);
-    local rg = 0..=n;
-    local l = (k: f64 = 0.0) -> k + r?.x;
-    local w = r with { x = 3.0 };
-    local e = (n div 1) else #divByZero -> 0;
-    local m = match n { k where k > 0 -> k, _ -> 0 };
-    local fs = for i in 0..<n where i > 0 { i };
-    local lp = loop t {
+    type LocalT = f64;
+    struct LocalS { v: LocalT = 1.0 }
+    d0 = {};
+    d1 = {1.0, 2.0};
+    d2 = { 1 -> 2.0 };
+    s = "v=${n}";
+    t = (1.0, [2.0]);
+    rg = 0..=n;
+    l = (k: f64 = 0.0) -> k + r?.x;
+    w = r with { x = 3.0 };
+    e = (n div 1) else #divByZero -> 0;
+    m = match n { k where k > 0 -> k, _ -> 0 };
+    fs = for i in 0..<n where i > 0 { i };
+    lp = loop t {
         initial acc: int = 0;
         initial p, q = (0, 1);
         initial a[0] = 2;
@@ -176,8 +176,8 @@ walk(r: { x: f64 }, n: int) -> f64 {
         until t > 2;
         break;
     };
-    local b = (n > 0) &&& (n < 10);
-    local is_f = n is int;
+    b = (n > 0) &&& (n < 10);
+    is_f = n is int;
     emit (1.0 with units("m")) without units("m");
     emit out[0] <- (1.0 with names()) without names;
     if b && is_f { return l(w.x) + d0.len() + d1.len() + d2.len() + s.len() + t[0] + rg.len() + e + m + fs.len() + lp; } else { 0.0 }
@@ -402,7 +402,7 @@ Counter.val() -> int = this.n proof { this.missing == 0 }
 
     let bad_local = r#"
 main() -> int = {
-    local f(x: int) -> int = x proof { x + "bad" == 0 }
+    f(x: int) -> int = x proof { x + "bad" == 0 }
     f(1)
 };
 "#;
@@ -521,7 +521,7 @@ law refl({lp}: int = 0) = {lp} == {lp} proof {{ {lp} == {lp} }}
 proof lem({lp}: int) {{ {lp} == {lp} }}
 proof {{ 1 == 1 }}
 f(x: f64) -> f64 {{
-    local {v} = x;
+    {v} = x;
     emit {v};
     emit stdout <- {v};
     ({v} with units("m")) without units("m")
@@ -604,12 +604,12 @@ proof p(a: int) {
     a == a
 }
 ctrl(r: { x: int }, n: int) -> int {
-    local g = (k: int = 0) -> k + n;
-    local r2 = r with { x = n };
-    local e = (n div 1) else #divByZero -> 0;
-    local m = match n { 0 -> 1, k where k > 0 -> k, _ -> 2 };
-    local xs = for i in 0..<n where i > 0 { i };
-    local lp = loop t { initial s = 0; while t < 1; break; };
+    g = (k: int = 0) -> k + n;
+    r2 = r with { x = n };
+    e = (n div 1) else #divByZero -> 0;
+    m = match n { 0 -> 1, k where k > 0 -> k, _ -> 2 };
+    xs = for i in 0..<n where i > 0 { i };
+    lp = loop t { initial s = 0; while t < 1; break; };
     emit (e without names);
     emit stdout <- g(m) + r2.x + xs.len() + lp;
     if n > 0 { 1 } else { 0 }
@@ -631,26 +631,26 @@ fn elab_closure_emit_without_and_kernel_with_paths() -> TestRes {
 apply(f: (int) -> int, x: int) -> int = f(x);
 
 upd_opt(b: bool) -> { x: int } | #none = {
-    local r = if b { { x: 1 } } else { #none };
+    r = if b { { x: 1 } } else { #none };
     r with { x = 2 }
 };
 
 main() -> int = {
-    local base = 40;
-    local a = apply((d: int) -> {
+    base = 40;
+    a = apply((d: int) -> {
         emit base;
         ((base with names()) without names) + d
     }, 1);
-    local b = apply((d: int) -> {
+    b = apply((d: int) -> {
         emit out[0] <- base;
         ((d with units("m")) without units("m"))
     }, a);
-    local opt = upd_opt(true);
-    local v = match opt {
+    opt = upd_opt(true);
+    v = match opt {
         { x: rx } -> rx,
         #none -> 0,
     };
-    local local_chk() -> int = {
+    local_chk() -> int = {
         emit v;
         if v == 2 { return b + 1; } else { 0 }
     };
@@ -765,9 +765,9 @@ local LocalS.tag_m(x: int) -> int = helper(x) proof {{ helper(x) == helper(x) }}
 local law local_l(a: int = 0) = helper(a) == helper(a) proof {{ helper(a) == helper(a) }}
 local proof local_p(a: int) {{ helper(a) == helper(a) }}
 local local_emit(x: f64) -> f64 {{
-    local dp[j in 0..<2] = helper(j) with dp[0] = 0;
-    local c = (x > 0.0) &&& (x < 9.0);
-    local m = match dp[0] {{
+    dp[j in 0..<2] = helper(j) with dp[0] = 0;
+    c = (x > 0.0) &&& (x < 9.0);
+    m = match dp[0] {{
         #ok(v) -> v,
         [hd, ..rest] -> hd + rest.len(),
         (n is int) -> n,
@@ -776,7 +776,7 @@ local local_emit(x: f64) -> f64 {{
     }};
     emit helper(m);
     emit stdout <- helper(m);
-    local a = (x with units("m")) without units("m");
+    a = (x with units("m")) without units("m");
     if c {{ a without names }} else {{ a }}
 }} proof {{
     helper(1) == helper(1)

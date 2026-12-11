@@ -122,19 +122,19 @@ text_escape_legacy(cp: int) -> bool =
     || (cp >= 64976 && cp <= 65007);
 
 main() -> (int, int, int, bool) = {
-    local sweep = loop {
+    sweep = loop {
         initial cp = -10;
-        initial hits = 0;
-        initial mismatches = 0;
+        initial .hits = 0;
+        initial .mismatches = 0;
         while cp <= 70000;
-        local a = text_escape_type(cp);
-        local b = text_escape_pe_set(cp);
-        local c = text_escape_legacy(cp);
+        a = text_escape_type(cp);
+        b = text_escape_pe_set(cp);
+        c = text_escape_legacy(cp);
         cp' = cp + 1;
         hits' = hits + (if a { 1 } else { 0 });
         mismatches' = mismatches + (if a == b && b == c { 0 } else { 1 });
     };
-    local extremes_ok =
+    extremes_ok =
         !text_escape_type(-9223372036854775808)
         && !text_escape_pe_set(-9223372036854775808)
         && !text_escape_type(9223372036854775807)
@@ -299,29 +299,29 @@ main() -> (int, int, int, int, int, int, int, (bool, bool, bool, bool), (bool, b
 fn dynamic_interval_set_api_range_algebra_bsearch_and_rc_4way() -> TestRes {
     let src = r#"
 build_dynamic(base: int) -> IntervalSet = {
-    local a = IntervalSet([base..<base + 10, base + 5..=base + 20, base + 21]);
-    local b = IntervalSet.fromRange(base + 50, base + 60);
-    local c = IntervalSet.fromRange(base + 100..<base + 110);
+    a = IntervalSet([base..<base + 10, base + 5..=base + 20, base + 21]);
+    b = IntervalSet.fromRange(base + 50, base + 60);
+    c = IntervalSet.fromRange(base + 100..<base + 110);
     a.union(b).union(c).diff(base + 8..=base + 12)
 };
 
 build_sparse_dynamic(step: int) -> IntervalSet = loop {
     initial i = 0;
-    initial acc = IntervalSet.empty();
+    initial .acc = IntervalSet.empty();
     while i < 16;
-    local lo = i * step;
+    lo = i * step;
     i' = i + 1;
     acc' = acc.union(IntervalSet.fromRange(lo, lo + 3));
 }.acc;
 
 main() -> (bool, bool, bool, bool, int, int, bool, bool, int, int, int) = {
-    local s = build_dynamic(100);
-    local rng_u = (0..<10).union(10..=20);
-    local rng_i = rng_u.intersect(5..=15);
-    local rng_d = rng_u.diff(5..=15);
-    local sp = build_sparse_dynamic(1000);
-    local empty = IntervalSet.empty();
-    local univ = IntervalSet.fromRange(-9223372036854775808, 9223372036854775807);
+    s = build_dynamic(100);
+    rng_u = (0..<10).union(10..=20);
+    rng_i = rng_u.intersect(5..=15);
+    rng_d = rng_u.diff(5..=15);
+    sp = build_sparse_dynamic(1000);
+    empty = IntervalSet.empty();
+    univ = IntervalSet.fromRange(-9223372036854775808, 9223372036854775807);
     (
         105 in s,
         110 in s,
@@ -506,8 +506,8 @@ fn variadic_ctor_and_interval_set_check_diagnostics_coverage() -> TestRes {
     // Variadic ctor, empty ctor, and typechecker diagnostic coverage.
     let ok_src = r#"
 main() -> (int, int, bool) = {
-    local e = IntervalSet();
-    local v = IntervalSet(0..<10, 20, 30..=35);
+    e = IntervalSet();
+    v = IntervalSet(0..<10, 20, 30..=35);
     (e.interval_count(), v.len(), 20 in v)
 };
 "#;
@@ -585,7 +585,7 @@ tag_iset(v: IntervalSet | #divByZero) -> int = match v {
 };
 
 mk_multi_tag(d: int, fail: bool) -> int = {
-    local second: int | #err = if fail { #err } else { 9 };
+    second: int | #err = if fail { #err } else { 9 };
     match IntervalSet([1 div d, second]) {
         #errs(_) -> 99,
         #divByZero -> 10,
@@ -671,14 +671,14 @@ cs_compound_pats(
     r: { v: int[0..=60] },
     a: #ok(int[0..=60]) | #none,
 ) -> int = {
-    local t1 = match p { (((0..=10) | (20..=30)), true) -> 1, _ -> 0 };
-    local t2 = match r { { v: ((0..=10) | (20..=30)) } -> 2, _ -> 0 };
-    local t3 = match a { #ok((0..=10) | (20..=30)) -> 4, _ -> 0 };
+    t1 = match p { (((0..=10) | (20..=30)), true) -> 1, _ -> 0 };
+    t2 = match r { { v: ((0..=10) | (20..=30)) } -> 2, _ -> 0 };
+    t3 = match a { #ok((0..=10) | (20..=30)) -> 4, _ -> 0 };
     t1 + t2 + t3
 };
 
 main() -> (bool, bool, bool, bool, bool, bool, int, int) = {
-    local dyn_s = IntervalSet([0..=10, 20..=30]);
+    dyn_s = IntervalSet([0..=10, 20..=30]);
     (
         sec_small_is(25),
         sec_small_in(15),
@@ -731,13 +731,13 @@ nested_guard(p: (int, { v: int })) -> int = match p {
 check_fast(x: int) -> bool = x is int[0..=5, 10..=15];
 
 main() -> (int, int) = {
-    local s = IntervalSet([0..=5, 10..=15]);
-    local total = loop {
+    s = IntervalSet([0..=5, 10..=15]);
+    total = loop {
         initial i = 0;
-        initial acc = 0;
+        initial .acc = 0;
         while i < 64;
-        local k = i mod 4;
-        local v = (i mod 10) + 1;
+        k = i mod 4;
+        v = (i mod 10) + 1;
         i' = i + 1;
         acc' = acc
             + nested_guard((k, { v: v }))

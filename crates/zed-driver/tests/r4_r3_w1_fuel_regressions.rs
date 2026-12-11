@@ -119,7 +119,7 @@ fn r4_r3_u1a_fuel_preserved_across_patch_splice_fold_map_callbacks_and_helpers()
         r#"
 @fuel(1) spin_patch(n: int) -> int | #fuelExhausted =
     if n <= 0 {
-        local m = Map((1, 10)).patch({ 1 -> #set(20) });
+        m = Map((1, 10)).patch({ 1 -> #set(20) });
         m[1] else #notFound -> 0
     } else {
         spin_patch(n - 1)
@@ -135,7 +135,7 @@ main() -> int = spin_patch(10) else #fuelExhausted -> -1;
         r#"
 @fuel(1) spin_splice(n: int) -> int | #fuelExhausted =
     if n <= 0 {
-        local xs = [10, 20].splice({ 1 -> [#set(200)] });
+        xs = [10, 20].splice({ 1 -> [#set(200)] });
         xs[1] else #outOfBounds -> 0
     } else {
         spin_splice(n - 1)
@@ -184,7 +184,7 @@ main() -> (int, int) = (
         r#"
 @fuel(3) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local h = (x: int) -> (g(n - 1) else #fuelExhausted -> -100) + x;
+        h = (x: int) -> (g(n - 1) else #fuelExhausted -> -100) + x;
         h(1)
     };
 main() -> (int, int) = (
@@ -219,15 +219,15 @@ fn r4_r3_u1b_gen_patch_splice_and_fold_map_exact_fuel_boundaries_4way() -> TestR
         "gen_patch_boundaries",
         r#"
 @fuel(1) patch2_f1() -> int | #fuelExhausted = {
-    local m = Map((1, 10), (2, 20)).patch({ 1 -> #set(100), 2 -> #set(200) });
+    m = Map((1, 10), (2, 20)).patch({ 1 -> #set(100), 2 -> #set(200) });
     (m[1] else #notFound -> 0) + (m[2] else #notFound -> 0)
 };
 @fuel(1) patch3_f1() -> int | #fuelExhausted = {
-    local m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(10), 2 -> #set(20), 3 -> #set(30) });
+    m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(10), 2 -> #set(20), 3 -> #set(30) });
     m[3] else #notFound -> 0
 };
 @fuel(2) patch3_f2() -> int | #fuelExhausted = {
-    local m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(10), 2 -> #set(20), 3 -> #set(30) });
+    m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(10), 2 -> #set(20), 3 -> #set(30) });
     (m[1] else #notFound -> 0) + (m[2] else #notFound -> 0) + (m[3] else #notFound -> 0)
 };
 main() -> (int, int, int) = (
@@ -246,31 +246,31 @@ main() -> (int, int, int) = (
         "gen_splice_boundaries",
         r#"
 @fuel(1) splice2_f1(a: int, b: int) -> int | #fuelExhausted = {
-    local xs = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] });
+    xs = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] });
     (xs[0] else #outOfBounds -> 0) + (xs[1] else #outOfBounds -> 0)
 };
 @fuel(2) splice2_f2(a: int, b: int) -> int | #fuelExhausted = {
-    local xs = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] });
+    xs = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] });
     (xs[0] else #outOfBounds -> 0) + (xs[1] else #outOfBounds -> 0)
 };
 @fuel(2) splice3_f2(a: int, b: int, c: int) -> int | #fuelExhausted = {
-    local xs = [1, 2, 3].splice({ 0 -> [#set(a)], 1 -> [#set(b)], 2 -> [#set(c)] });
+    xs = [1, 2, 3].splice({ 0 -> [#set(a)], 1 -> [#set(b)], 2 -> [#set(c)] });
     xs[2] else #outOfBounds -> 0
 };
 @fuel(3) splice3_f3(a: int, b: int, c: int) -> int | #fuelExhausted = {
-    local xs = [1, 2, 3].splice({ 0 -> [#set(a)], 1 -> [#set(b)], 2 -> [#set(c)] });
+    xs = [1, 2, 3].splice({ 0 -> [#set(a)], 1 -> [#set(b)], 2 -> [#set(c)] });
     xs[2] else #outOfBounds -> 0
 };
 @fuel(4) splice3_f4(a: int, b: int, c: int) -> int | #fuelExhausted = {
-    local xs = [1, 2, 3].splice({ 0 -> [#set(a)], 1 -> [#set(b)], 2 -> [#set(c)] });
+    xs = [1, 2, 3].splice({ 0 -> [#set(a)], 1 -> [#set(b)], 2 -> [#set(c)] });
     (xs[0] else #outOfBounds -> 0) + (xs[2] else #outOfBounds -> 0)
 };
 @fuel(5) splice3_f5(a: int, b: int, c: int) -> int | #fuelExhausted = {
-    local xs = [1, 2, 3].splice({ 0 -> [#set(a)], 1 -> [#set(b)], 2 -> [#set(c)] });
+    xs = [1, 2, 3].splice({ 0 -> [#set(a)], 1 -> [#set(b)], 2 -> [#set(c)] });
     (xs[0] else #outOfBounds -> 0) + (xs[1] else #outOfBounds -> 0) + (xs[2] else #outOfBounds -> 0)
 };
 @fuel(6) splice3_f6(a: int, b: int, c: int) -> int | #fuelExhausted = {
-    local xs = [1, 2, 3].splice({ 0 -> [#set(a)], 1 -> [#set(b)], 2 -> [#set(c)] });
+    xs = [1, 2, 3].splice({ 0 -> [#set(a)], 1 -> [#set(b)], 2 -> [#set(c)] });
     (xs[0] else #outOfBounds -> 0) + (xs[1] else #outOfBounds -> 0) + (xs[2] else #outOfBounds -> 0)
 };
 main() -> (int, int, int, int, int, int, int) = (
@@ -300,7 +300,7 @@ type Chain(A) = #nil | #cons(A, Chain(A));
     });
 @fuel(2) map_then_fold_f2(xs: Chain(int), n: int) -> int | #fuelExhausted =
     if n <= 0 {
-        local ys = xs.map(A: (x: int) -> x * 2);
+        ys = xs.map(A: (x: int) -> x * 2);
         ys.fold((node: #nil | #cons(int, int)) -> match node {
             #nil -> 0,
             #cons(v, acc) -> v + acc,
@@ -309,7 +309,7 @@ type Chain(A) = #nil | #cons(A, Chain(A));
         map_then_fold_f2(xs, n - 1)
     };
 main() -> (int, int, int) = {
-    local c = #cons(1, #cons(2, #cons(3, #cons(4, #cons(5, #nil)))));
+    c = #cons(1, #cons(2, #cons(3, #cons(4, #cons(5, #nil)))));
     (
         fold_f1(c) else #fuelExhausted -> -1,
         map_then_fold_f2(c, 2) else #fuelExhausted -> -2,
@@ -329,7 +329,7 @@ fn r4_r4_u2_non_recursive_patch_and_splice_fuel_require_exhaust_ret() -> TestRes
             "non_rec_map_patch_missing_exhaust",
             r#"
 @fuel(1) sneaky_patch() -> int = {
-    local m = { 0 -> 1, 1 -> 2 }.patch({ 0 -> #set(10), 1 -> #set(20) });
+    m = { 0 -> 1, 1 -> 2 }.patch({ 0 -> #set(10), 1 -> #set(20) });
     m[0] else #notFound -> 0
 };
 main() -> int = sneaky_patch();
@@ -339,7 +339,7 @@ main() -> int = sneaky_patch();
             "non_rec_vec_splice_missing_exhaust",
             r#"
 @fuel(1) sneaky_splice(a: int, b: int) -> int = {
-    local xs = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] });
+    xs = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] });
     xs[0] else #outOfBounds -> 0
 };
 main() -> int = sneaky_splice(10, 20);
@@ -365,11 +365,11 @@ main() -> int = sneaky_splice(10, 20);
         "non_rec_patch_splice_with_exhaust_ret_4way",
         r#"
 @fuel(1) ok_patch(a: int, b: int, c: int) -> int | #fuelExhausted = {
-    local m = { 0 -> 1, 1 -> 2, 2 -> 3 }.patch({ 0 -> #set(a), 1 -> #set(b), 2 -> #set(c) });
+    m = { 0 -> 1, 1 -> 2, 2 -> 3 }.patch({ 0 -> #set(a), 1 -> #set(b), 2 -> #set(c) });
     m[0] else #notFound -> 0
 };
 @fuel(1) ok_splice(a: int, b: int) -> int | #fuelExhausted = {
-    local xs = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] });
+    xs = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] });
     xs[0] else #outOfBounds -> 0
 };
 main() -> (int, int) = (
@@ -460,28 +460,28 @@ fn r4_r4_u3_loop_frames_whole_hub_and_field_lookback_widening() -> TestRes {
     // whole-frame aliases, and a singleton carrier widening before a cyclic `::frames` SCC.
     let src = r#"
 whole_and_field() -> int = {
-    local sim = loop t {
+    sim = loop t {
         while t < 4;
-        initial v0 = 0;
-        initial v1 = 1;
-        local f = sim::frames[t - 1];
-        local f2 = sim::frames[t - 1];
+        initial .v0 = 0;
+        initial .v1 = 1;
+        f = sim::frames[t - 1];
+        f2 = sim::frames[t - 1];
         v0' = if t == 0 { true } else { f.v0 };
         v1' = v1 + sim::frames[t - 1].v1 + (f2.v1 - f2.v1);
     };
-    local ro = loop t {
+    ro = loop t {
         while t < 3;
-        initial x = 1;
+        initial .x = 1;
         x' = x + 1;
-        local snap = ro::frames[t - 1];
-        local _ = snap.x;
+        snap = ro::frames[t - 1];
+        _ = snap.x;
     };
-    local mixed = loop t {
+    mixed = loop t {
         while t < 4;
-        initial s = 0;
-        initial a = 0;
+        initial .s = 0;
+        initial .a = 0;
         s' = if t == 0 { 1 } else { 2 };
-        local prev = mixed::frames[t - 1];
+        prev = mixed::frames[t - 1];
         a' = prev.s + prev.a;
     };
     sim.v1 + ro.x + mixed.a
@@ -558,8 +558,8 @@ fn r4_r5_u2_fuel_ops_inside_closures_and_local_fns_rejected_statically() -> Test
             "lam_twice",
             r#"
 @fuel(1) f(a: int) -> int | #fuelExhausted = {
-    local h = (x: int) -> {
-        local m = Map((1, 1), (2, 2)).patch({ 1 -> #set(x), 2 -> #set(x) });
+    h = (x: int) -> {
+        m = Map((1, 1), (2, 2)).patch({ 1 -> #set(x), 2 -> #set(x) });
         m[2] else #notFound -> 0
     };
     h(a) + h(a)
@@ -571,12 +571,12 @@ main() -> int = f(10) else #fuelExhausted -> -1;
             "two_lams",
             r#"
 @fuel(1) f(a: int) -> int | #fuelExhausted = {
-    local h1 = (x: int) -> {
-        local m = Map((1, 1), (2, 2)).patch({ 1 -> #set(x), 2 -> #set(x) });
+    h1 = (x: int) -> {
+        m = Map((1, 1), (2, 2)).patch({ 1 -> #set(x), 2 -> #set(x) });
         m[2] else #notFound -> 0
     };
-    local h2 = (x: int) -> {
-        local m = Map((1, 1), (2, 2)).patch({ 1 -> #set(x), 2 -> #set(x) });
+    h2 = (x: int) -> {
+        m = Map((1, 1), (2, 2)).patch({ 1 -> #set(x), 2 -> #set(x) });
         m[2] else #notFound -> 0
     };
     h1(a) + h2(a)
@@ -590,7 +590,7 @@ main() -> int = f(10) else #fuelExhausted -> -1;
 apply_i(cb: int -> int, x: int) -> int = cb(x);
 @fuel(1) f(a: int) -> int | #fuelExhausted =
     apply_i((x: int) -> {
-        local m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(x), 2 -> #set(x), 3 -> #set(x) });
+        m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(x), 2 -> #set(x), 3 -> #set(x) });
         m[3] else #notFound -> 0
     }, a);
 main() -> int = f(10) else #fuelExhausted -> -1;
@@ -602,7 +602,7 @@ main() -> int = f(10) else #fuelExhausted -> -1;
 apply_i(cb: int -> int, x: int) -> int = cb(x);
 @fuel(1) f(a: int) -> int | #fuelExhausted =
     apply_i((x: int) -> {
-        local xs = [1, 2, 3].splice({ 0 -> [#set(x)], 1 -> [#set(x)], 2 -> [#set(x)] });
+        xs = [1, 2, 3].splice({ 0 -> [#set(x)], 1 -> [#set(x)], 2 -> [#set(x)] });
         xs[2] else #outOfBounds -> 0
     }, a);
 main() -> int = f(10) else #fuelExhausted -> -1;
@@ -613,8 +613,8 @@ main() -> int = f(10) else #fuelExhausted -> -1;
             r#"
 apply_i(cb: int -> int, x: int) -> int = cb(x);
 @fuel(1) f(a: int) -> int | #fuelExhausted = {
-    local h = (x: int) -> {
-        local m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(x), 2 -> #set(x), 3 -> #set(x) });
+    h = (x: int) -> {
+        m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(x), 2 -> #set(x), 3 -> #set(x) });
         m[3] else #notFound -> 0
     };
     apply_i(h, a)
@@ -626,9 +626,9 @@ main() -> int = f(10) else #fuelExhausted -> -1;
             "nested_lam_patch",
             r#"
 @fuel(1) f(a: int) -> int | #fuelExhausted = {
-    local outer = (x: int) -> {
-        local inner = (y: int) -> {
-            local m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(y), 2 -> #set(y), 3 -> #set(y) });
+    outer = (x: int) -> {
+        inner = (y: int) -> {
+            m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(y), 2 -> #set(y), 3 -> #set(y) });
             m[3] else #notFound -> 0
         };
         inner(x)
@@ -642,10 +642,10 @@ main() -> int = f(10) else #fuelExhausted -> -1;
             "loop_in_lambda",
             r#"
 @fuel(2) f(n: int) -> int | #fuelExhausted = {
-    local h = (k: int) -> {
-        local r = loop t {
+    h = (k: int) -> {
+        r = loop t {
             while t < k;
-            initial acc = 0;
+            initial .acc = 0;
             acc' = acc + t;
         };
         r.acc
@@ -659,8 +659,8 @@ main() -> int = f(5) else #fuelExhausted -> -1;
             "for_in_lambda",
             r#"
 @fuel(2) f(n: int) -> int | #fuelExhausted = {
-    local h = (k: int) -> {
-        local xs = for i in 0..<k { i + 1 };
+    h = (k: int) -> {
+        xs = for i in 0..<k { i + 1 };
         xs.len()
     };
     h(n)
@@ -673,7 +673,7 @@ main() -> int = f(5) else #fuelExhausted -> -1;
             r#"
 @fuel(1) f(a: int) -> int | #fuelExhausted = {
     inner(x: int) -> int = {
-        local m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(x), 2 -> #set(x), 3 -> #set(x) });
+        m = Map((1, 1), (2, 2), (3, 3)).patch({ 1 -> #set(x), 2 -> #set(x), 3 -> #set(x) });
         m[3] else #notFound -> 0
     };
     inner(a)

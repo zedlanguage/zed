@@ -45,10 +45,10 @@ pub struct ParseOutput {
 }
 
 /// Parses a complete Zed compilation unit with full linear error recovery
-/// under default [`SyntaxMode::Legacy`].
+/// under default [`SyntaxMode::DotAssign`].
 #[must_use]
 pub fn parse_module(file: FileId, source: &str, interner: &mut Interner) -> ParseOutput {
-    parse_module_with_mode(file, source, interner, SyntaxMode::Legacy)
+    parse_module_with_mode(file, source, interner, SyntaxMode::DotAssign)
 }
 
 /// Parses a complete Zed compilation unit under an explicit [`SyntaxMode`].
@@ -62,7 +62,7 @@ pub fn parse_module_with_mode(
     parse_module_with_prelude(file, source, interner, mode, None)
 }
 
-/// Parses a user unit with an optional compiler-linked legacy prelude suffix.
+/// Parses a user unit with an optional compiler-linked `DotAssign` prelude suffix.
 /// Both portions share one token stream, source coordinate system, and AST arena.
 #[must_use]
 pub fn parse_module_with_prelude(
@@ -78,7 +78,7 @@ pub fn parse_module_with_prelude(
     let mut top_decls = Vec::new();
     while !parser.at_eof() {
         if prelude_start.is_some_and(|off| parser.current().span.start.0 >= off) {
-            parser.mode = SyntaxMode::Legacy;
+            parser.mode = SyntaxMode::DotAssign;
         }
         let before = parser.pos;
         let decl_id = parser.parse_decl();
@@ -94,14 +94,14 @@ pub fn parse_module_with_prelude(
     }
 }
 
-/// Parses a single Zed expression under default [`SyntaxMode::Legacy`].
+/// Parses a single Zed expression under default [`SyntaxMode::DotAssign`].
 #[must_use]
 pub fn parse_expr(
     file: FileId,
     source: &str,
     interner: &mut Interner,
 ) -> (AstArena, ExprId, Vec<SyntaxError>) {
-    parse_expr_with_mode(file, source, interner, SyntaxMode::Legacy)
+    parse_expr_with_mode(file, source, interner, SyntaxMode::DotAssign)
 }
 
 /// Parses a single Zed expression under an explicit [`SyntaxMode`].
@@ -189,7 +189,7 @@ impl<'a> Parser<'a> {
         interner: &'a mut Interner,
         errors: Vec<SyntaxError>,
     ) -> Self {
-        Self::new_with_mode(source, tokens, interner, errors, SyntaxMode::Legacy)
+        Self::new_with_mode(source, tokens, interner, errors, SyntaxMode::DotAssign)
     }
 
     fn new_with_mode(

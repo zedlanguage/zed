@@ -775,7 +775,8 @@ const PIPELINE_NEG_PROGS: [(&str, &str); 12] = [
 fn r8_stage1_self_hosted_pipeline_and_tamper_resistance_4way() -> TestRes {
     let mut body = PIPELINE_HARNESS_BODY.to_owned();
     for (ph, tag, src, want) in PIPELINE_ORACLE_PROGS {
-        let rep = verify_differential(tag, src, &OracleConfig::default())?;
+        let rep =
+            verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::Legacy)?;
         assert_eq!(rep.kernel_canonical, want);
         assert_eq!(rep.aot_canonical, want);
         body = body.replace(ph, &zed_packed_bytes7_expr(src.as_bytes()));

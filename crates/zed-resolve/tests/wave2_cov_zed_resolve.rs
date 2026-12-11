@@ -48,7 +48,7 @@ exercise_all(m: int, p: Pkt, b: int, out: int) -> int = {
     ann = @tag(k) (k + 1);
     tq = target::has_intrinsic;
     @inline
-    local nested_ann(z: int) -> int = z + k;
+    nested_ann(z: int) -> int = z + k;
     emit out[k] <- r1;
     emit r2;
     _ = (r3, p1, p2, p3, p4, p5, p6, p7, p8, st, wo1, wo2, ann, tq, nested_ann(k));

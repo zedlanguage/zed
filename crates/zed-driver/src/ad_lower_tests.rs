@@ -225,18 +225,18 @@ kink_f(x: f64) -> f64 = abs(x) + x * x;
 bipoly(x: f64, y: f64) -> f64 = (x + y) * (x + 2.0 * y);
 
 main() -> f64 {
-    local d1 = diff(poly, 3.0);
-    local d2 = diff(bipoly, 2.0, 3.0, axis: 1, laws: #reals);
-    local s1 = simplify(bipoly, 2.0, 3.0, laws: #reals);
-    local e1 = expand(bipoly, 2.0, 3.0, laws: #reals);
-    local h1 = hvp(poly, 2.0, 1.0, laws: #reals, checkpoints: 2, steps: 4);
-    local h2 = hvp(kink_f, 0.0, 1.0, kinks: #zero);
-    local j_def = jvp(diff(poly), 2.0, 1.0);
-    local j_def_r = jvp(diff(poly, laws: #reals), 2.0, 1.0, laws: #reals, kinks: #zero);
-    local v_def = vjp(diff(poly), 2.0, 1.0);
-    local v_def_cp = vjp(expand(bipoly, laws: #reals), 2.0, 3.0, 1.0, laws: #reals, kinks: #zero, checkpoints: 2, steps: 4);
-    local g_def = grad(diff(poly), 2.0);
-    local g_def_cp = grad(simplify(poly, laws: #reals), 2.0, laws: #reals, kinks: #zero, checkpoints: 2, steps: 4);
+    d1 = diff(poly, 3.0);
+    d2 = diff(bipoly, 2.0, 3.0, axis: 1, laws: #reals);
+    s1 = simplify(bipoly, 2.0, 3.0, laws: #reals);
+    e1 = expand(bipoly, 2.0, 3.0, laws: #reals);
+    h1 = hvp(poly, 2.0, 1.0, laws: #reals, checkpoints: 2, steps: 4);
+    h2 = hvp(kink_f, 0.0, 1.0, kinks: #zero);
+    j_def = jvp(diff(poly), 2.0, 1.0);
+    j_def_r = jvp(diff(poly, laws: #reals), 2.0, 1.0, laws: #reals, kinks: #zero);
+    v_def = vjp(diff(poly), 2.0, 1.0);
+    v_def_cp = vjp(expand(bipoly, laws: #reals), 2.0, 3.0, 1.0, laws: #reals, kinks: #zero, checkpoints: 2, steps: 4);
+    g_def = grad(diff(poly), 2.0);
+    g_def_cp = grad(simplify(poly, laws: #reals), 2.0, laws: #reals, kinks: #zero, checkpoints: 2, steps: 4);
     d1 + d2 + s1 + e1 + h1 + h2 + j_def[1] + j_def_r[1] + v_def[1] + v_def_cp[1][0] + g_def + g_def_cp
 }
 "#;

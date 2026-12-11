@@ -66,12 +66,12 @@ match_bool(b: bool) -> int = match b {
 };
 
 loop_with_match(b: bool) -> int = {
-    local r = @invariant(true) loop {
+    r = @invariant(true) loop {
         initial k = 0;
         while k < 1;
         break;
     };
-    local m = @exhaustive match b {
+    m = @exhaustive match b {
         true -> 1,
         false -> 0,
     };
@@ -287,9 +287,9 @@ report_pos(x: int, site: int = callLocation) -> int = {
 @ensure(x >= 0)
 checked_inc(x: int) -> int = {
     assert(x >= 0, callLocation);
-    local loc = callLocation;
+    loc = callLocation;
     log(loc);
-    local _u = { local loc = 42; loc == 42 };
+    _u = { loc = 42; loc == 42 };
     x + 1
 };
 "#;
@@ -346,12 +346,12 @@ leak_memo(x: int) -> int = {
 leak_pure_call() -> int = pure_helper(callLocation);
 
 leak_alias_return() -> int = {
-    local loc = callLocation;
+    loc = callLocation;
     loc
 };
 
 leak_compound_tuple() -> int = {
-    local _t = (callLocation == callLocation, 1);
+    _t = (callLocation == callLocation, 1);
     0
 };
 
@@ -423,13 +423,13 @@ wrong_arity(x: int, y: int) -> int = x + y;
 self_dep(x: int) -> int = x;
 
 caller(a: int, b: int) -> int = {
-    local r1 = old_add(a, b);
-    local r2 = bare_old(a);
-    local r3 = bad_kw_old(a);
-    local r4 = bad_arity_old(a);
-    local r5 = self_dep(a);
-    local _shadowed = {
-        local old_add = 99;
+    r1 = old_add(a, b);
+    r2 = bare_old(a);
+    r3 = bad_kw_old(a);
+    r4 = bad_arity_old(a);
+    r5 = self_dep(a);
+    _shadowed = {
+        old_add = 99;
         old_add
     };
     r1 + r2 + r3 + r4 + r5 + _shadowed
@@ -480,7 +480,7 @@ caller(a: int, b: int) -> int = {
 
     // Applying the repair removes `old_add` call cleanly and re-parses with 0 errors!
     let patched = repair.apply(src, FileId(0))?;
-    assert!(patched.contains("local r1 = new_add(a, b);"));
+    assert!(patched.contains("r1 = new_add(a, b);"));
     let p_after = parse_module(FileId(0), &patched, &mut interner);
     assert!(p_after.errors.is_empty());
     let rep_after = check_unit_obligations(
@@ -633,18 +633,18 @@ mul_f32(a: f32, b: f32) -> f32 = a * b;
 branch_leak() -> int = if callLocation == 0 { 1 } else { 2 };
 
 record_leak() -> int = {
-    local r = { loc: callLocation };
+    r = { loc: callLocation };
     r
 };
 
 compound_rhs_leak() -> int = {
-    local y = callLocation + 1;
+    y = callLocation + 1;
     y
 };
 
 array_tuple_ok(x: int) -> int = {
-    local a = [x, x + 1];
-    local t = (x, a);
+    a = [x, x + 1];
+    t = (x, a);
     log(callLocation);
     x
 };
@@ -691,7 +691,7 @@ good_fn(x: int) -> int = x;
 caller_bind = old_fn(1);
 
 shadow_param(old_fn: int) -> int = {
-    local a = bad_arg_fn(old_fn);
+    a = bad_arg_fn(old_fn);
     a
 };
 "#;

@@ -379,13 +379,13 @@ lookup_or_zero(m: Map(int, int), k: int) -> int =
   m[k] else #notFound -> 0;
 
 main() -> int = {
-  local ledger = { 1 -> 25, 2 -> 17 };
-  local a = lookup_or_zero(ledger, 1);
-  local b = lookup_or_zero(ledger, 2);
-  local miss = lookup_or_zero(ledger, 99);
-  local c1 = apply_tx(a, 10, false) else #collision -> a;
-  local c2 = apply_tx(b, 10, false) else #collision -> b;
-  local rolled = apply_tx(999, 1, true) else #collision -> 0;
+  ledger = { 1 -> 25, 2 -> 17 };
+  a = lookup_or_zero(ledger, 1);
+  b = lookup_or_zero(ledger, 2);
+  miss = lookup_or_zero(ledger, 99);
+  c1 = apply_tx(a, 10, false) else #collision -> a;
+  c2 = apply_tx(b, 10, false) else #collision -> b;
+  rolled = apply_tx(999, 1, true) else #collision -> 0;
   c1 + c2 + miss + rolled
 };
 "#;

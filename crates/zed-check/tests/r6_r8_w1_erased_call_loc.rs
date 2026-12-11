@@ -17,7 +17,7 @@ use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -33,14 +33,14 @@ use contract_diagnostics::assert_type_valid;
 
 fn check_erased_src(src: &str) -> ErasedUnitReport {
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
     assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
     check_unit_erased(&parsed.arena, &parsed.top_decls, &interner)
 }
 
 fn check_oblig_src(src: &str) -> ObligationsReport {
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
     assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
     check_unit_obligations(
         &parsed.arena,
@@ -53,7 +53,7 @@ fn check_oblig_src(src: &str) -> ObligationsReport {
 
 fn digest_src(src: &str) -> Digest {
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
     assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
     semantic_ast_digest_erasing_call_location(&parsed.arena, &parsed.top_decls, &interner)
 }

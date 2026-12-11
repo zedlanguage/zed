@@ -301,8 +301,8 @@ f(w: int, a: int, bound_arg: int) {
     initial a[h1()] = h2();
     a[h3()] <- h4();
     @note a[h1()] <- h2();
-    local sub[k in 0..<h1()] = k + h2() with sub[h3()] = h4();
-    arr[k in 0..<h1()] = k + h2() with arr[h3()] = h4();
+    sub[k in 0..<h1()] = k + h2() with sub[h3()] = h4();
+    .arr[k in 0..<h1()] = k + h2() with arr[h3()] = h4();
     w*.bump(bound_arg:);
     while t < 4;
     if t == 2 { break; };

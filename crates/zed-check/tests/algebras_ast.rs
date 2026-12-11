@@ -44,14 +44,14 @@ top_c: complex(f64) with units("V") = complex(top_v, 4.0 with units("V"));
 
 struct Holder { x: int }
 Holder.eval(z: complex(f64) with units("V")) -> f64 = {
-    local c = conj(z);
-    local nsq = normSq(c);
-    local mag = abs(z);
-    local rz = re(z);
-    local iz = im(z);
-    local inv_z = inv(z);
+    c = conj(z);
+    nsq = normSq(c);
+    mag = abs(z);
+    rz = re(z);
+    iz = im(z);
+    inv_z = inv(z);
     _ = z * inv_z;
-    local p3 = z ^ 3;
+    p3 = z ^ 3;
     _ = -z;
     _ = mag + rz + iz;
     nsq
@@ -109,10 +109,10 @@ check_ops(
     _ = quat(re(q), im(q));
     _ = oct(re(o), im(o));
     _ = quat4(1.0, 2.0, 3.0, 4.0);
-    local s0 = isqrt(n0);
-    local s1 = iroot(k1, n0);
-    local s2 = ilog2(n1);
-    local s3 = ilog(b2, n1);
+    s0 = isqrt(n0);
+    s1 = iroot(k1, n0);
+    s2 = ilog2(n1);
+    s3 = ilog(b2, n1);
     _ = isqrt(16);
     _ = isqrt(-(-25));
     s0 + s1 + s2 + s3
@@ -367,9 +367,9 @@ scope_and_compound_ok(
     x: f64,
     y: f64
 ) -> f64 = {
-    local x_v: complex(f64) with units("V") = v;
+    x_v: complex(f64) with units("V") = v;
     _ = {
-        local x_v: complex(f64) with units("A") = a;
+        x_v: complex(f64) with units("A") = a;
         x_v + a
     };
     // Outer `x_v` must still be `"V"` (inner `"A"` binding did not leak!).
@@ -382,10 +382,10 @@ scope_and_compound_ok(
     _ = (x ~hypot~ y);
     _ = (v else #err -> v);
     _ = (p: complex(f64)) -> p.normSq();
-    @pure local helper(u: complex(f64)) -> f64 = u.re();
+    @pure helper(u: complex(f64)) -> f64 = u.re();
     @doc("bind") bound_v: complex(f64) with units("V") = v;
     @doc("expr") bound_v + v;
-    local struct LocalTag { a: int }
+    struct LocalTag { a: int }
     _ = helper(v);
     _ = { k: 1, m: v };
     _ = { 1, 2 };
@@ -399,7 +399,7 @@ scope_and_compound_ok(
     _ = for i in 0..<3 where i >= 0 { i };
     _ = loop { initial s = 0; while s < 1; until s >= 1; break; return s; };
     _ = {
-        local arr[i in 0..<2] = i with arr[-1] = 0;
+        arr[i in 0..<2] = i with arr[-1] = 0;
         obj.push_it(x);
         obj*.bump(x);
         x ~custom_in~ y;
@@ -502,7 +502,7 @@ scope_and_compound_ok(
         ),
         (
             "quat / quat inside block-local fn decl caught",
-            "f(a: quat(f64), b: quat(f64)) = { local g() = a / b; g() };",
+            "f(a: quat(f64), b: quat(f64)) = { g() = a / b; g() };",
             E_ALG_NONCOMMUTATIVE_DIV,
         ),
         (
@@ -554,17 +554,17 @@ scope_and_compound_ok(
         // Defect 4c: annotation compatibility & non-linear division-algebra unit facets
         (
             "mismatched unit annotation vs initializer rejected",
-            "f(z: complex(f64) with units(\"V\")) = { local x: complex(f64) with units(\"A\") = z; x };",
+            "f(z: complex(f64) with units(\"V\")) = { x: complex(f64) with units(\"A\") = z; x };",
             E_ALG_UNIT_MISMATCH,
         ),
         (
             "narrowing complex into real annotation rejected",
-            "f(z: complex(f64)) = { local x: f64 = z; x };",
+            "f(z: complex(f64)) = { x: f64 = z; x };",
             E_ALG_INVALID_OP,
         ),
         (
             "mismatched carrier annotation vs initializer rejected",
-            "f(z: complex(f32)) = { local x: complex(f64) = z; x };",
+            "f(z: complex(f32)) = { x: complex(f64) = z; x };",
             E_ALG_CARRIER_MISMATCH,
         ),
         (

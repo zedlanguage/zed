@@ -103,18 +103,17 @@ fn recompute_sidecar_bundle_digest(doc: &Value) -> Result<String, Box<dyn Error>
 #[test]
 fn zedc_proof_egraph_cert_lifecycle_and_tamper_rejection_both_modes() -> TestRes {
     for dot_assign in [false, true] {
-        let tag = if dot_assign { "dot" } else { "legacy" };
+        let tag = if dot_assign { "dot" } else { "default" };
         let dir = TempDir::new(tag)?;
         let file = dir.0.join("alg.zed");
-        let kw = if dot_assign { "" } else { "local " };
-        let src = format!(
-            "f(a: int, b: int) -> int = {{\n\
-             {kw}t = (-(-a)) + bitXor(b, b);\n\
-             t + bitAnd(b, b)\n\
-             }};\n\
-             main() -> int = f(20, 22);\n"
-        );
-        fs::write(&file, &src)?;
+        let src = "\
+f(a: int, b: int) -> int = {
+ t = (-(-a)) + bitXor(b, b);
+ t + bitAnd(b, b)
+ };
+ main() -> int = f(20, 22);
+";
+        fs::write(&file, src)?;
 
         let mode_flag: &[&str] = if dot_assign { &["--dot-assign"] } else { &[] };
 

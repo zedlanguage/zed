@@ -97,7 +97,7 @@ main() -> (int | #fuelExhausted, f64 | #fuelExhausted, f64 | #fuelExhausted) = (
 fn p0_2_first_class_intrinsic_values_and_isa_downgrade_fallback() -> TestRes {
     let fc_src = r#"
 apply_pop(x: int) -> int = {
-    local f = popcount;
+    f = popcount;
     f(x)
 };
 map_pop() = [1, 3, 7].map(popcount);
@@ -185,7 +185,7 @@ tier_inv_sqrt(x: f64) -> f64 = sqrt(x);
 dispatch_pop(x: i64) -> int = popcount(x);
 dispatch_fma(a: f64, b: f64, c: f64) -> f64 = fma(a, b, c);
 main() -> (int, f64, f64, f64) = {
-    local inc = (z: int) -> z + 1;
+    inc = (z: int) -> z + 1;
     (inc(dispatch_pop(255)), dispatch_fma(2.0, 3.0, 4.0), tier_inv_mul(2.0, 3.0, 4.0), tier_inv_sqrt(9.0))
 };
 "#;
@@ -662,12 +662,12 @@ fueled_pop_or_empty(xs: [int], k: i64) -> int | #empty | #fuelExhausted =
         if xs.len() == 0 { #empty } else { (if k == 255 { 8 } else { 0 }) + (xs[0] else #outOfBounds -> 0) }
     };
 main() -> (int, int, int, int) = {
-    local xs = [10, 20];
-    local empty: [int] = [];
-    local a = pop_or_empty(xs, 255) else #empty -> xs.len();
-    local b = pop_or_empty(empty, 255) else #empty -> empty.len();
-    local c = fueled_pop_or_empty(xs, 255) else #empty -> xs.len() else #fuelExhausted -> -1;
-    local d = fueled_pop_or_empty(empty, 255) else #empty -> empty.len() else #fuelExhausted -> -1;
+    xs = [10, 20];
+    empty: [int] = [];
+    a = pop_or_empty(xs, 255) else #empty -> xs.len();
+    b = pop_or_empty(empty, 255) else #empty -> empty.len();
+    c = fueled_pop_or_empty(xs, 255) else #empty -> xs.len() else #fuelExhausted -> -1;
+    d = fueled_pop_or_empty(empty, 255) else #empty -> empty.len() else #fuelExhausted -> -1;
     (a, b, c, d)
 };
 "#;

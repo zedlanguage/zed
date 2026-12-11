@@ -10,8 +10,9 @@ use zed_syntax::ast::{
 use crate::grants::DirectCapabilityUse;
 use crate::grants_caps::{
     are_all_user_defs, builtin_call_capability, check_push_target_cap, collect_annot_caps,
-    decl_display_name, facet_port_capability, is_shadowed_by_user, port_member_capability,
-    receiver_is_ambient_port, record_resolution_callees, record_with_facet_cap, unwrap_decl_annots,
+    decl_display_name, facet_port_capability, has_any_user_def, is_shadowed_by_user,
+    is_zero_arg_pmu_builtin, port_member_capability, receiver_is_ambient_port,
+    record_resolution_callees, record_with_facet_cap, unwrap_decl_annots,
 };
 use crate::lookup::{ResolvedWorkspace, UnitResolution};
 use crate::model::DefId;
@@ -270,7 +271,12 @@ fn step_scan_expr(
                 record_with_facet_cap(ctx.arena, *facet, args, span, ctx.interner, caps);
             }
             scan_call_args(ctx, id, args, caps, callees, work);
-            work.push(ScanWork::Expr(*base));
+            let skip_pmu = matches!(expr, Expr::Call { .. })
+                && !args.is_empty()
+                && skip_zero_arg_pmu_callee(ctx, *base, callees);
+            if !skip_pmu {
+                work.push(ScanWork::Expr(*base));
+            }
         }
         Expr::MethodCall {
             receiver,
@@ -413,6 +419,19 @@ fn scan_record_fields(
             maybe_record_builtin_cap(field.name, shadowed, field.span, ctx.interner, caps);
         }
     }
+}
+
+fn skip_zero_arg_pmu_callee(ctx: &ScanCtx<'_>, base: ExprId, callees: &mut Vec<DefId>) -> bool {
+    if let (Some(Expr::Name(sym)), Some(ures), Some(ws)) =
+        (ctx.arena.expr(base), ctx.unit_res, ctx.workspace)
+        && is_zero_arg_pmu_builtin(ctx.interner.resolve_or_empty(*sym))
+        && let Some(res) = ures.expr_resolution(base)
+        && has_any_user_def(res, ws, false)
+    {
+        record_resolution_callees(res, ws, callees);
+        return true;
+    }
+    false
 }
 
 fn maybe_record_builtin_cap(

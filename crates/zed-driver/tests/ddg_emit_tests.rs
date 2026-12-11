@@ -36,8 +36,8 @@ fn compiled_tier1_and_alpha_invariance_roundtrip() -> TestRes {
 offset = seed * 3;
 seed = 7;
 compute(alpha_in: int) -> int = {
-    local step1 = alpha_in + offset;
-    local step2 = step1 * 2;
+    step1 = alpha_in + offset;
+    step2 = step1 * 2;
     step2 - seed
 };
 main() -> int = compute(5);
@@ -46,8 +46,8 @@ main() -> int = compute(5);
 offset = seed * 3;
 seed = 7;
 compute(beta_in: int) -> int = {
-    local first = beta_in + offset;
-    local second = first * 2;
+    first = beta_in + offset;
+    second = first * 2;
     second - seed
 };
 main() -> int = compute(5);
@@ -95,13 +95,13 @@ main() -> int = compute(5);
 fn compiled_tier2_branch_else_versioned_read_and_loop_verified() -> TestRes {
     let src = r#"
 lookup_branch(xs: Vec(int), idx: int, flag: bool) -> int = {
-    local picked = if flag {
+    picked = if flag {
         xs[idx] else #outOfBounds -> 10
     } else {
         (xs[idx + 1] else #outOfBounds -> 20) + (12 div (idx + 1) else #divByZero -> 0)
     };
-    local run = loop t {
-        initial acc = picked;
+    run = loop t {
+        initial .acc = picked;
         while t < 3;
         acc' = acc + t;
     };
@@ -392,7 +392,7 @@ fn compiled_non_recursive_lambda_proved_and_dynamic_patch_update_checked() -> Te
     // 1. Non-recursive first-order local lambda invoked directly and across branches -> Grade::Proved!
     let direct_lam = r#"
 apply_inc(x: int, flag: bool) -> int = {
-    local add_five = (v: int) -> v + 5;
+    add_five = (v: int) -> v + 5;
     if flag { add_five(x) } else { add_five(x + 1) }
 };
 main() -> int = apply_inc(10, true) + apply_inc(20, false);

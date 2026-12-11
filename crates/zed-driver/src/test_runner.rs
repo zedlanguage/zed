@@ -54,7 +54,7 @@ struct PlannedTest {
 /// all inline `test { ... }` tables (on functions and methods) and `test_*`
 /// functions natively via Cranelift JIT.
 pub fn run_tests_file(path: &Path, config: &RunConfig) -> Result<TestSuiteReport, DriverError> {
-    run_tests_file_with_mode(path, config, SyntaxMode::Legacy)
+    run_tests_file_with_mode(path, config, SyntaxMode::DotAssign)
 }
 
 /// Like [`run_tests_file`], parsing under an explicit [`SyntaxMode`].
@@ -112,7 +112,7 @@ pub fn run_tests_source(
     source: &str,
     config: &RunConfig,
 ) -> Result<TestSuiteReport, DriverError> {
-    run_tests_source_with_mode(file_name, source, config, SyntaxMode::Legacy)
+    run_tests_source_with_mode(file_name, source, config, SyntaxMode::DotAssign)
 }
 
 /// Like [`run_tests_source`], parsing under an explicit [`SyntaxMode`].

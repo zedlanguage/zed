@@ -36,7 +36,7 @@ fn defect1_affine_rekey_preserves_congruence_gaps_and_finite_set_guarantees() ->
     // `m[0]` and `m[2]` are proved total (`int`), while `m[1]` MUST NOT be total (`#notFound` at runtime!).
     let bad_gap_src = r#"
 bad_gap() -> int = {
-    local m = [10, 20, 30].rekey(k -> 2 * k);
+    m = [10, 20, 30].rekey(k -> 2 * k);
     m[1]
 };
 "#;
@@ -48,13 +48,13 @@ bad_gap() -> int = {
 
     let ok_src = r#"
 main() -> int = {
-    local m = [10, 20, 30].rekey(k -> 2 * k);
-    local a = m[0];
-    local b = m[2];
-    local c = m[1] else #notFound -> 5;
-    local n = [10, 20, 30].rekey(k -> -2 * k + 5);
-    local d = n[3];
-    local e = n[2] else #notFound -> 7;
+    m = [10, 20, 30].rekey(k -> 2 * k);
+    a = m[0];
+    b = m[2];
+    c = m[1] else #notFound -> 5;
+    n = [10, 20, 30].rekey(k -> -2 * k + 5);
+    d = n[3];
+    e = n[2] else #notFound -> 7;
     a + b + c + d + e
 };
 "#;
@@ -65,7 +65,7 @@ main() -> int = {
     // so `23` (inside `[21..=33]` and odd) still requires `#notFound` while `21, 31, 33` are total.
     let bad_fs_gap = r#"
 f() -> int = {
-    local m = Map((1, 10), (2, 15), (3, 16)).inverse.rekey(k -> 2 * k + 1);
+    m = Map((1, 10), (2, 15), (3, 16)).inverse.rekey(k -> 2 * k + 1);
     m[23]
 };
 "#;
@@ -73,7 +73,7 @@ f() -> int = {
     assert!(ty_fs_bad.has_errors(), "FiniteSet gap `m[23]` must fail");
     let ok_fs_src = r#"
 main() -> int = {
-    local m = Map((1, 10), (2, 15), (3, 16)).inverse.rekey(k -> 2 * k + 1);
+    m = Map((1, 10), (2, 15), (3, 16)).inverse.rekey(k -> 2 * k + 1);
     m[21] + m[31] + m[33] + (m[23] else #notFound -> 4)
 };
 "#;
@@ -361,14 +361,14 @@ fn defect3_literal_inverse_unescaped_strings_and_sound_inv_guarantee() -> TestRe
     // and Tuple-with-String (non-singleton -> `never` guarantee), plus dynamic fallbacks.
     let ok_lit_total = r#"
 main() -> int = {
-    local inv = Map((1, 10), (2, 20)).inverse;
-    local a = inv[10];
-    local b = inv[15] else #notFound -> 9;
-    local mix = Map((1, ()), (2, true), (3, false), (4, #tag), (5, (1, true)), (6, -5)).inverse;
-    local c = mix[()] + mix[true] + mix[false] + mix[#tag] + mix[(1, true)] + mix[-5];
-    local e = Map().inverse;
-    local s = Map((1, (1, "a"))).inverse;
-    local d = Map((1, 2 + 3)).inverse else #collision -> Map();
+    inv = Map((1, 10), (2, 20)).inverse;
+    a = inv[10];
+    b = inv[15] else #notFound -> 9;
+    mix = Map((1, ()), (2, true), (3, false), (4, #tag), (5, (1, true)), (6, -5)).inverse;
+    c = mix[()] + mix[true] + mix[false] + mix[#tag] + mix[(1, true)] + mix[-5];
+    e = Map().inverse;
+    s = Map((1, (1, "a"))).inverse;
+    d = Map((1, 2 + 3)).inverse else #collision -> Map();
     a + b + c + e.count + s.count + d.count
 };
 "#;
@@ -397,11 +397,11 @@ f(m: Map(int, int), c: bool) -> Map(int, Map(int, int)) =
     assert!(ty_fa.has_errors(), "closure operand #err must bubble");
     let ok_fn_atom = r#"
 main() -> int = {
-    local m = Map((1, 10), (2, 20));
-    local g = m.group(if false { ((v: int) -> v) } else { #err }) else #err -> Map();
-    local r = m.rekey(#err) else #err -> Map();
-    local w = m.where(if false { ((v: int) -> v > 0) } else { #err }) else #err -> Map();
-    local p = m.map(if false { ((v: int) -> v + 1) } else { #err }) else #err -> Map();
+    m = Map((1, 10), (2, 20));
+    g = m.group(if false { ((v: int) -> v) } else { #err }) else #err -> Map();
+    r = m.rekey(#err) else #err -> Map();
+    w = m.where(if false { ((v: int) -> v > 0) } else { #err }) else #err -> Map();
+    p = m.map(if false { ((v: int) -> v + 1) } else { #err }) else #err -> Map();
     g.count + r.count + w.count + p.count
 };
 "#;
@@ -411,16 +411,16 @@ main() -> int = {
     // 4c. Tuple-keyed link maps, pair sets, empty sets/seqs, mixed adj/link maps, and singleton group in `classes`/`group`!
     let tup_cls_src = r#"
 main() -> int = {
-    local p1 = classes(Map(((1, 2), (1, 2))));
-    local p2 = classes(Map(((1, 2), (3, 4))));
-    local ps = classes(Set((1, 2), (2, 3)));
-    local pe = classes(Set());
-    local pa = classes([]);
-    local g1 = [10, 20].group(v -> 1);
-    local a = (p1[(1, 2)] else #notFound -> Map()).count;
-    local b = (p2[(1, 2)] else #notFound -> Map()).count;
-    local c = (ps[1] else #notFound -> Map()).count;
-    local d = g1[1].count;
+    p1 = classes(Map(((1, 2), (1, 2))));
+    p2 = classes(Map(((1, 2), (3, 4))));
+    ps = classes(Set((1, 2), (2, 3)));
+    pe = classes(Set());
+    pa = classes([]);
+    g1 = [10, 20].group(v -> 1);
+    a = (p1[(1, 2)] else #notFound -> Map()).count;
+    b = (p2[(1, 2)] else #notFound -> Map()).count;
+    c = (ps[1] else #notFound -> Map()).count;
+    d = g1[1].count;
     a * 100 + b * 10 + c + pe.count + pa.count + d
 };
 "#;
@@ -445,8 +445,8 @@ f_bad_set_elem() = classes(Set(1, 2));
     //    roundtrips codecs, balances RC, and runs with exact kernel parity!
     let perm_dup_src = r#"
 main() -> int = {
-    local m = Map(((1, 2), 10), ((3, 4), 20));
-    local r = m.rekey(k -> (k[1], k[0], k[0]));
+    m = Map(((1, 2), 10), ((3, 4), 20));
+    r = m.rekey(k -> (k[1], k[0], k[0]));
     r[(2, 1, 1)] else #notFound -> 0
 };
 "#;

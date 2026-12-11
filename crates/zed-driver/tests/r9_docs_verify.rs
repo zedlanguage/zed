@@ -124,7 +124,7 @@ fn verify_4way_and_elf(
     strict_warnings: bool,
     mode: SyntaxMode,
 ) -> Result<String, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    assert_eq!(CheckConfig::default(), CheckConfig::DOT_ASSIGN);
     let mut interner = Interner::new();
     let parsed = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(

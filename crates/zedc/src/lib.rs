@@ -451,12 +451,8 @@ fn execute_build_command(b: BuildCliArgs) -> Result<String> {
     )
 }
 
-const fn syntax_mode_flag(dot_assign: bool) -> SyntaxMode {
-    if dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    }
+pub(crate) const fn syntax_mode_flag(_dot_assign: bool) -> SyntaxMode {
+    SyntaxMode::DotAssign
 }
 
 /// Runs the `zedc` CLI entrypoint against `std::env::args_os()`.

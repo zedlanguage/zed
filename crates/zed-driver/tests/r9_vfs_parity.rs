@@ -111,12 +111,12 @@ nested_subslice_offset(base_off: int, base_len: int, rel_off: int, sub_len: int)
     };
 
 main() -> (int, int, int, int, int) = {
-    local p0 = decide_vfs_plan(true, true, 500000, 32768);
-    local p1 = decide_vfs_plan(false, false, 16384, 32768);
-    local p2 = decide_vfs_plan(false, true, 16384, 32768);
-    local p3 = decide_vfs_plan(false, true, 65536, 32768);
-    local off1 = nested_subslice_offset(0, 4096, 100, 1024);
-    local off2 = nested_subslice_offset(off1, 1024, 24, 256);
+    p0 = decide_vfs_plan(true, true, 500000, 32768);
+    p1 = decide_vfs_plan(false, false, 16384, 32768);
+    p2 = decide_vfs_plan(false, true, 16384, 32768);
+    p3 = decide_vfs_plan(false, true, 65536, 32768);
+    off1 = nested_subslice_offset(0, 4096, 100, 1024);
+    off2 = nested_subslice_offset(off1, 1024, 24, 256);
     (p0, p1, p2, p3, off2)
 };
 "#;

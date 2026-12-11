@@ -37,85 +37,85 @@ fn assert_4way(tag: &str, src: &str, want_canon: Option<&str>) -> TestRes {
 fn r3_collections_full_4way_parity_all_five_carriers() -> TestRes {
     let src = r#"
 test_vec(v: Vec(int)) -> int = {
-    local v1 = v.push(40);
-    local v2 = v1.set(0, 100) else #outOfBounds -> v1;
-    local v3 = v2 ++ [50, 60];
-    local s = v3.slice(0, 4);
-    local empty_sl = v3.slice(9, 2);
-    local last = match s.pop() { (_, x) -> x, #empty -> 0 };
-    local empty_pop = match empty_sl.pop() { (_, x) -> x, #empty -> 13 };
-    local a = [10, 20, 30];
-    local total_elem = a[1];
-    local miss_elem = v3[9] else #outOfBounds -> 7;
-    local eq_v = if [100, 2, 3, 40] == s { 1 } else { 0 };
+    v1 = v.push(40);
+    v2 = v1.set(0, 100) else #outOfBounds -> v1;
+    v3 = v2 ++ [50, 60];
+    s = v3.slice(0, 4);
+    empty_sl = v3.slice(9, 2);
+    last = match s.pop() { (_, x) -> x, #empty -> 0 };
+    empty_pop = match empty_sl.pop() { (_, x) -> x, #empty -> 13 };
+    a = [10, 20, 30];
+    total_elem = a[1];
+    miss_elem = v3[9] else #outOfBounds -> 7;
+    eq_v = if [100, 2, 3, 40] == s { 1 } else { 0 };
     total_elem + miss_elem + len(v3) + v3.len + s.count + last + empty_pop + eq_v
 };
 
 test_map() -> int = {
-    local empty_m = Map();
-    local e_miss = empty_m[1] else #notFound -> 5;
-    local p = (2, 200);
-    local m0 = Map((1, 100), p);
-    local m1 = m0.set(3, 300);
-    local m2 = m1.remove(2);
-    local hit = m2[3] else #notFound -> 0;
-    local hit_g = m2.get(1) else #notFound -> 0;
-    local miss = m2[2] else #notFound -> 11;
-    local ks = m2.keys;
-    local vs = m2.values;
-    local has3 = if 3 in m2 { 1 } else { 0 };
-    local no2 = if 2 not in m2 { 1 } else { 0 };
-    local has1 = if m2.contains(1) { 1 } else { 0 };
-    local eq_m = if m2 == Map((3, 300), (1, 100)) { 1 } else { 0 };
-    local k0 = ks[0] else #outOfBounds -> 0;
-    local v1 = vs[1] else #outOfBounds -> 0;
+    empty_m = Map();
+    e_miss = empty_m[1] else #notFound -> 5;
+    p = (2, 200);
+    m0 = Map((1, 100), p);
+    m1 = m0.set(3, 300);
+    m2 = m1.remove(2);
+    hit = m2[3] else #notFound -> 0;
+    hit_g = m2.get(1) else #notFound -> 0;
+    miss = m2[2] else #notFound -> 11;
+    ks = m2.keys;
+    vs = m2.values;
+    has3 = if 3 in m2 { 1 } else { 0 };
+    no2 = if 2 not in m2 { 1 } else { 0 };
+    has1 = if m2.contains(1) { 1 } else { 0 };
+    eq_m = if m2 == Map((3, 300), (1, 100)) { 1 } else { 0 };
+    k0 = ks[0] else #outOfBounds -> 0;
+    v1 = vs[1] else #outOfBounds -> 0;
     e_miss + hit + hit_g + miss + len(m2) + m2.count + ks.len + vs.len + has3 + no2 + has1 + eq_m + k0 + v1
 };
 
 test_set() -> int = {
-    local s0 = Set(1, 2);
-    local s1 = s0.insert(3);
-    local s2 = s1.remove(1);
-    local s3 = Set(2, 4);
-    local su = s2.union(s3);
-    local si = s2.inter(s3);
-    local sd = s2.diff(s3);
-    local in_ok = if 4 in su { 1 } else { 0 };
-    local not_in = if 9 not in su { 1 } else { 0 };
-    local has2 = if si.contains(2) { 1 } else { 0 };
-    local hit = s2[3] else #notFound -> 0;
-    local miss = s2[9] else #notFound -> 6;
-    local eq_s = if Set(3, 2) == s2 { 1 } else { 0 };
+    s0 = Set(1, 2);
+    s1 = s0.insert(3);
+    s2 = s1.remove(1);
+    s3 = Set(2, 4);
+    su = s2.union(s3);
+    si = s2.inter(s3);
+    sd = s2.diff(s3);
+    in_ok = if 4 in su { 1 } else { 0 };
+    not_in = if 9 not in su { 1 } else { 0 };
+    has2 = if si.contains(2) { 1 } else { 0 };
+    hit = s2[3] else #notFound -> 0;
+    miss = s2[9] else #notFound -> 6;
+    eq_s = if Set(3, 2) == s2 { 1 } else { 0 };
     len(su) + su.count + si.len + sd.len + in_ok + not_in + has2 + hit + miss + eq_s
 };
 
 test_bytes() -> int = {
-    local b0 = Bytes(10, 20, 30);
-    local b1 = Bytes(40, 50);
-    local b2 = b0 ++ b1;
-    local b3 = b0.concat(b1);
-    local sl = b2.slice(1, 4);
-    local clamped = b2.slice(-5, 99);
-    local g0 = b2[0] else #outOfBounds -> 0;
-    local g1 = sl.get(2) else #outOfBounds -> 0;
-    local gm = b2[99] else #outOfBounds -> 9;
-    local eq_b = if b2 == b3 && clamped == b2 { 1 } else { 0 };
-    local lt_b = if b0 < b1 { 1 } else { 0 };
+    b0 = Bytes(10, 20, 30);
+    b1 = Bytes(40, 50);
+    b2 = b0 ++ b1;
+    b3 = b0.concat(b1);
+    sl = b2.slice(1, 4);
+    clamped = b2.slice(-5, 99);
+    g0 = b2[0] else #outOfBounds -> 0;
+    g1 = sl.get(2) else #outOfBounds -> 0;
+    gm = b2[99] else #outOfBounds -> 9;
+    eq_b = if b2 == b3 && clamped == b2 { 1 } else { 0 };
+    lt_b = if b0 < b1 { 1 } else { 0 };
     len(b2) + sl.len + g0 + g1 + gm + eq_b + lt_b
 };
 
 test_range(r_bound: Range(int[0..=5])) -> int = {
-    local r = 10..=20;
-    local r_ex = 0..<5;
-    local r_open = 100..;
-    local sl = r.slice(2, 6);
-    local in_r = if 15 in r { 1 } else { 0 };
-    local out_r = if 99 not in r { 1 } else { 0 };
-    local in_o = if 500 in r_open { 1 } else { 0 };
-    local hit = r[2] else #outOfBounds -> 0;
-    local hit_g = r.get(4) else #outOfBounds -> 0;
-    local miss = r[11] else #outOfBounds -> 3;
-    local eq_r = if (0..=4) == (0..=4) { 1 } else { 0 };
+    r = 10..=20;
+    r_ex = 0..<5;
+    r_open = 100..;
+    sl = r.slice(2, 6);
+    in_r = if 15 in r { 1 } else { 0 };
+    out_r = if 99 not in r { 1 } else { 0 };
+    in_o = if 500 in r_open { 1 } else { 0 };
+    hit = r[2] else #outOfBounds -> 0;
+    hit_g = r.get(4) else #outOfBounds -> 0;
+    miss = r[11] else #outOfBounds -> 3;
+    eq_r = if (0..=4) == (0..=4) { 1 } else { 0 };
     len(r) + r_ex.len + sl.len + r_bound.len + in_r + out_r + in_o + hit + hit_g + miss + eq_r
 };
 
@@ -163,9 +163,9 @@ fn r3_collections_direct_carrier_returns_and_nested_4way_parity() -> TestRes {
         "r3_ret_nested",
         r#"
 main() -> (Map(Utf8String, [Set(int)]), Bytes, Range(int)) = {
-    local m = Map(("b", [Set(3, 1)]), ("a", [Set(2, 4).inter(Set(4, 5))]));
-    local b = Bytes(65, 66, 67).slice(0, 2);
-    local r = 1..=3;
+    m = Map(("b", [Set(3, 1)]), ("a", [Set(2, 4).inter(Set(4, 5))]));
+    b = Bytes(65, 66, 67).slice(0, 2);
+    r = 1..=3;
     (m, b, r)
 };
 "#,
@@ -180,41 +180,41 @@ main() -> (Map(Utf8String, [Set(int)]), Bytes, Range(int)) = {
 fn r3_collections_data_atoms_bubbling_and_tail_loop_4way_parity() -> TestRes {
     let atom_src = r#"
 test_atoms(r_hi: Range(int[10..=20])) -> int = {
-    local s: Set(#red | #blue) = Set(#red, #blue);
-    local s2 = s.insert(#green).remove(#red);
-    local in_s = if #blue in s2 && #red not in s2 && s2.contains(#green) { 1 } else { 0 };
-    local s_hit = match s2[#blue] { #blue -> 10, _ -> 0 };
+    s: Set(#red | #blue) = Set(#red, #blue);
+    s2 = s.insert(#green).remove(#red);
+    in_s = if #blue in s2 && #red not in s2 && s2.contains(#green) { 1 } else { 0 };
+    s_hit = match s2[#blue] { #blue -> 10, _ -> 0 };
 
-    local m: Map(#red | #blue, #ok | #err) = Map((#red, #ok), (#blue, #err));
-    local m2 = m.set(#green, #ok).remove(#red);
-    local in_m = if #green in m2 && #red not in m2 && m2.contains(#blue) { 1 } else { 0 };
-    local m_hit = match m2[#green] { #ok -> 20, _ -> 0 };
-    local m_get = match m2.get(#blue) { #err -> 30, _ -> 0 };
+    m: Map(#red | #blue, #ok | #err) = Map((#red, #ok), (#blue, #err));
+    m2 = m.set(#green, #ok).remove(#red);
+    in_m = if #green in m2 && #red not in m2 && m2.contains(#blue) { 1 } else { 0 };
+    m_hit = match m2[#green] { #ok -> 20, _ -> 0 };
+    m_get = match m2.get(#blue) { #err -> 30, _ -> 0 };
 
-    local arr = [#red].push(#blue);
-    local arr2 = arr.set(0, #green);
-    local a_hit = match arr2[0] { #green -> 40, _ -> 0 };
+    arr = [#red].push(#blue);
+    arr2 = arr.set(0, #green);
+    a_hit = match arr2[0] { #green -> 40, _ -> 0 };
 
-    local r0 = r_hi[0] else #outOfBounds -> -1;
-    local r_oob = (10..=20)[11] else #outOfBounds -> 5;
-    local r_open = (100..)[5] else #outOfBounds -> 0;
+    r0 = r_hi[0] else #outOfBounds -> -1;
+    r_oob = (10..=20)[11] else #outOfBounds -> 5;
+    r_open = (100..)[5] else #outOfBounds -> 0;
     in_s + s_hit + in_m + m_hit + m_get + a_hit + r0 + r_oob + r_open
 };
 
 test_bubble(cond: bool) -> int = {
-    local mv = if cond { Map((1, 10)) } else { #none };
-    local sv = if cond { Set(1, 2) } else { #none };
-    local bv = if cond { Bytes(1, 2) } else { #none };
-    local av = if cond { [1, 2] } else { #none };
-    local rv = if cond { 0..=4 } else { #none };
-    local g1 = (mv[1] else #notFound -> 0) else #none -> 1;
-    local g2 = (av.push(3)).len else #none -> 2;
-    local g3 = (av ++ [4]).len else #none -> 3;
-    local g4 = (bv ++ Bytes(3)).len else #none -> 4;
-    local g5 = (sv.insert(3)).len else #none -> 5;
-    local g6 = (rv.slice(0, 2)).len else #none -> 6;
-    local g7 = (sv.union(sv)).len else #none -> 7;
-    local g8 = (mv.set(2, 20).remove(1)).len else #none -> 8;
+    mv = if cond { Map((1, 10)) } else { #none };
+    sv = if cond { Set(1, 2) } else { #none };
+    bv = if cond { Bytes(1, 2) } else { #none };
+    av = if cond { [1, 2] } else { #none };
+    rv = if cond { 0..=4 } else { #none };
+    g1 = (mv[1] else #notFound -> 0) else #none -> 1;
+    g2 = (av.push(3)).len else #none -> 2;
+    g3 = (av ++ [4]).len else #none -> 3;
+    g4 = (bv ++ Bytes(3)).len else #none -> 4;
+    g5 = (sv.insert(3)).len else #none -> 5;
+    g6 = (rv.slice(0, 2)).len else #none -> 6;
+    g7 = (sv.union(sv)).len else #none -> 7;
+    g8 = (mv.set(2, 20).remove(1)).len else #none -> 8;
     g1 + g2 + g3 + g4 + g5 + g6 + g7 + g8
 };
 
@@ -230,9 +230,9 @@ build_loop(n: int, v: [int], m: Map(int, int)) -> int =
     if n <= 0 {
         v.len + m.len + (v[599] else #outOfBounds -> 0) + (m[7] else #notFound -> 0)
     } else {
-        local k = n mod 16;
-        local v1 = v.push(n);
-        local m1 = m.set(k, n);
+        k = n mod 16;
+        v1 = v.push(n);
+        m1 = m.set(k, n);
         build_loop(n - 1, v1, m1)
     };
 
@@ -359,25 +359,40 @@ empty_m() -> Map(Utf8String, int) = {};
 empty_s() -> Set(int) = {};
 
 main() -> int {
-    local em = empty_m();
-    local es = empty_s();
-    local prices = { "apple" -> 3, "pear" -> 5, "plum" -> 2 };
-    local allowed = { "apple", "plum" };
-    local a = if "apple" in allowed { prices["apple"] else #notFound -> 0 } else { 0 };
-    local b = if "pear" in { "pear", "plum" } { prices["pear"] else #notFound -> 0 } else { 0 };
-    local c = if { x: 2 } == { x: 2 } { 10 } else { 0 };
-    local d = em["none"] else #notFound -> 1;
+    em = empty_m();
+    es = empty_s();
+    prices = { "apple" -> 3, "pear" -> 5, "plum" -> 2 };
+    allowed = { "apple", "plum" };
+    a = if "apple" in allowed { prices["apple"] else #notFound -> 0 } else { 0 };
+    b = if "pear" in { "pear", "plum" } { prices["pear"] else #notFound -> 0 } else { 0 };
+    c = if { x: 2 } == { x: 2 } { 10 } else { 0 };
+    d = em["none"] else #notFound -> 1;
     a + b + c + d + es.len + allowed.len
 }
 "#;
     // 3 + 5 + 10 + 1 + 0 + 2 = 21
     assert_4way("r3_display_literals", display_src, Some("int:21"))?;
 
-    // Verify `E_RES_UNUSED_BINDING` and `E_SYN_*` bridge cleanly through `compile_source`.
-    let unused_out = zed_driver::compile_source(
+    // Verify `W_UNUSED_VALUE` (DotAssign), `E_RES_UNUSED_BINDING` (Legacy), and `E_SYN_*` bridge cleanly.
+    let unused_dot = zed_driver::compile_source(
+        "unused_dot.zed",
+        "main() -> int {\n  dead = 1;\n  2\n}\n",
+        zed_driver::CompileConfig::default(),
+    )?;
+    assert!(
+        unused_dot
+            .diagnostics
+            .as_slice()
+            .iter()
+            .any(|d| d.code == "W_UNUSED_VALUE"),
+        "expected W_UNUSED_VALUE under DotAssign, got {:?}",
+        unused_dot.diagnostics.as_slice()
+    );
+    let unused_out = zed_driver::compile_source_with_mode(
         "unused.zed",
         "main() -> int {\n  local dead = 1;\n  2\n}\n",
         zed_driver::CompileConfig::default(),
+        zed_driver::SyntaxMode::Legacy,
     )?;
     assert!(unused_out.has_errors());
     assert!(
@@ -393,7 +408,7 @@ main() -> int {
     for (code, src) in [
         (
             "E_SYN_BLOCK_IN_HEAD",
-            "f() -> int = if { local x = 1; x > 0 } { 1 } else { 0 };\n",
+            "f() -> int = if { x = 1; x > 0 } { 1 } else { 0 };\n",
         ),
         (
             "E_SYN_DISPLAY_IN_BODY",
@@ -421,11 +436,11 @@ helper() -> int = 7;
 add_pair(a: int, b: int) -> int = a + b;
 
 use_it(b: Boxed) -> int {
-    local e = {};
-    local s = { helper(), b.bump() };
-    local m = { 1 -> helper(), 2 -> b.bump };
-    local pv = match b { Boxed(v:) -> v };
-    local inf = 1 ~add_pair~ 2;
+    e = {};
+    s = { helper(), b.bump() };
+    m = { 1 -> helper(), 2 -> b.bump };
+    pv = match b { Boxed(v:) -> v };
+    inf = 1 ~add_pair~ 2;
     e.len + s.len + m.len + pv + inf
 }
 "#;

@@ -394,7 +394,12 @@ fn differential_syntax_peg_vs_parser_on_expressions_patterns_and_modules() {
     for (src, expect_ok) in expr_cases {
         let toks = lex(FileId(0), src, &mut interner).expect("lex expr case");
         let peg_ok = peg.matches_full("Expr", src, &toks);
-        let (_, _, errs) = parse_expr(FileId(0), src, &mut interner);
+        let mode = if src.contains("local ") {
+            SyntaxMode::Legacy
+        } else {
+            SyntaxMode::DotAssign
+        };
+        let (_, _, errs) = zed_syntax::parse_expr_with_mode(FileId(0), src, &mut interner, mode);
         let parser_ok = errs.is_empty();
         assert_eq!(
             peg_ok, expect_ok,

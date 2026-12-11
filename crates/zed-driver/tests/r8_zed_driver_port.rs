@@ -191,7 +191,7 @@ fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
 
 #[test]
 fn r8_driver_port_all_modules_parse_format_and_check_clean() -> TestRes {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    assert_eq!(CheckConfig::default(), CheckConfig::DOT_ASSIGN);
     let mut assembled = String::new();
     for rel in DRIVER_CLI_FILES {
         let path = repo_root().join(rel);

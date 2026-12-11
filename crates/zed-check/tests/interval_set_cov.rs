@@ -15,17 +15,17 @@ fn interval_set_check_constructors_methods_and_elab_coverage() {
 type AtomTag = #ok | #bad;
 
 f(x: int, a: AtomTag) -> (bool, int, int, bool) = {
-    local s0 = IntervalSet.empty();
-    local s1 = IntervalSet();
-    local s2 = IntervalSet.fromRange(0..=10);
-    local s3 = s0.union(s1).union(s2);
-    local is_ok = a is #ok;
-    local m = match x {
+    s0 = IntervalSet.empty();
+    s1 = IntervalSet();
+    s2 = IntervalSet.fromRange(0..=10);
+    s3 = s0.union(s1).union(s2);
+    is_ok = a is #ok;
+    m = match x {
         ((0..=5) | ((10..=15) | 20)) -> 1,
         ((90..=95) | (100..)) -> 2,
         _ -> 0,
     };
-    local len = 0;
+    len = 0;
     (is_ok, s3.len() + len + m, s3.interval_count(), s3.is_empty())
 };
 
@@ -101,10 +101,10 @@ f(s: IntervalSet) -> (IntervalSet, bool, IntervalSet) = (
 
     let bubble_src = r#"
 f(x: int | #err, y: int | #bad) -> (bool | #err, #err, IntervalSet | #err) | #bad = {
-    local s = IntervalSet(0..=5);
-    local _ = (0..=5).union(y);
-    local pure_err = #err in s;
-    local from_err = IntervalSet.fromRange(#err);
+    s = IntervalSet(0..=5);
+    _ = (0..=5).union(y);
+    pure_err = #err in s;
+    from_err = IntervalSet.fromRange(#err);
     (x in s, pure_err, from_err)
 };
 main() -> (bool | #err, #err, IntervalSet | #err) | #bad = f(#err, 1);
@@ -148,9 +148,9 @@ match_is_lit(x: int) -> int = match x {
 do_shr(x: int) -> int = shr(x, 2);
 map_pair(p: (int, int)) -> Map(int, int) = Map(p);
 seq_ops(s: [int], b: bool) -> ([int], int, int) = {
-    local c = s.concat(Seq(3));
-    local r = c.rangeSummary(0, 2);
-    local u = (if b { Seq(1, 2) } else { #err }).rangeSummary(0, 2) else #err -> 0;
+    c = s.concat(Seq(3));
+    r = c.rangeSummary(0, 2);
+    u = (if b { Seq(1, 2) } else { #err }).rangeSummary(0, 2) else #err -> 0;
     (c, r, u)
 };
 main() -> (bool, int, int, Map(int, int), ([int], int, int)) = (
@@ -188,13 +188,13 @@ main() -> (bool, int, int, Map(int, int), ([int], int, int)) = (
 fn interval_set_ctor_method_and_or_pat_edges() {
     let src = r#"
 f(x: int) -> (bool, bool, int, int) = {
-    local s_arr = IntervalSet([0..=5, 10]);
-    local s_var = IntervalSet(0..=5, 10);
-    local s_two = IntervalSet.fromRange(1, 5);
-    local s_int = s_arr.intersect(s_two);
-    local s_dif = s_var.diff(s_int);
-    local s_rng = (0..=5).diff(1..=2);
-    local m = match x {
+    s_arr = IntervalSet([0..=5, 10]);
+    s_var = IntervalSet(0..=5, 10);
+    s_two = IntervalSet.fromRange(1, 5);
+    s_int = s_arr.intersect(s_two);
+    s_dif = s_var.diff(s_int);
+    s_rng = (0..=5).diff(1..=2);
+    m = match x {
         ((0..<10) | 20) -> 1,
         _ -> 0,
     };

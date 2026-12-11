@@ -114,10 +114,10 @@ fn loop_order(src: &str) -> Option<IterationOrder> {
 #[test]
 fn r2_f09_2a_set_singleton_and_insert_reject_gen_vars() {
     for bad in [
-        r#"f() { loop { initial x: int[0..=5] = 0; initial s: Set(int[0..=5]) = Set(); x' = max(x, 5); s' = s.union({ x }); until x' == x && s' == s; } }"#,
-        r#"f() { loop { initial x: int[0..=5] = 0; initial s: Set(int[0..=5]) = Set(); x' = max(x, 5); s' = s.insert(x); until x' == x && s' == s; } }"#,
-        r#"f() { loop { initial x: int[0..=5] = 0; initial s: Set((int[0..=5], int[0..=1])) = Set(); x' = max(x, 5); s' = s.union({ (x, 1) }); until x' == x && s' == s; } }"#,
-        r#"f() { loop { initial x: int[0..=5] = 0; initial s: Set([int[0..=5]]) = Set(); x' = max(x, 5); s' = s.union({ [x] }); until x' == x && s' == s; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .s: Set(int[0..=5]) = Set(); x' = max(x, 5); s' = s.union({ x }); until x' == x && s' == s; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .s: Set(int[0..=5]) = Set(); x' = max(x, 5); s' = s.insert(x); until x' == x && s' == s; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .s: Set((int[0..=5], int[0..=1])) = Set(); x' = max(x, 5); s' = s.union({ (x, 1) }); until x' == x && s' == s; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .s: Set([int[0..=5]]) = Set(); x' = max(x, 5); s' = s.union({ [x] }); until x' == x && s' == s; } }"#,
     ] {
         assert_eq!(
             loop_order(bad),
@@ -127,9 +127,9 @@ fn r2_f09_2a_set_singleton_and_insert_reject_gen_vars() {
     }
 
     for ok in [
-        r#"f(k: int[0..=5]) { loop { initial s: Set(int[0..=5]) = Set(); s' = s.union({ k }); until s' == s; } }"#,
-        r#"f(k: int[0..=5]) { loop { initial s: Set(int[0..=5]) = Set(); s' = s.insert(k); until s' == s; } }"#,
-        r#"f() { loop { initial a: Set(bool) = Set(); initial b: Set(bool) = Set(); a' = a.union({ true }); b' = b.union(a); until a' == a && b' == b; } }"#,
+        r#"f(k: int[0..=5]) { loop { initial .s: Set(int[0..=5]) = Set(); s' = s.union({ k }); until s' == s; } }"#,
+        r#"f(k: int[0..=5]) { loop { initial .s: Set(int[0..=5]) = Set(); s' = s.insert(k); until s' == s; } }"#,
+        r#"f() { loop { initial .a: Set(bool) = Set(); initial .b: Set(bool) = Set(); a' = a.union({ true }); b' = b.union(a); until a' == a && b' == b; } }"#,
     ] {
         assert_eq!(
             loop_order(ok),
@@ -142,13 +142,13 @@ fn r2_f09_2a_set_singleton_and_insert_reject_gen_vars() {
 #[test]
 fn r2_f09_2b_2c_dual_order_and_bitwise_order_separation() {
     for bad in [
-        r#"f() { loop { initial b = true; initial s: Set(bool) = Set(); b' = b && false; s' = if b { s.union({ true }) } else { s }; until b' == b && s' == s; } }"#,
-        r#"f() { loop { initial n: int[0..=5] = 5; initial b = false; n' = min(n, 0); b' = b || (n >= 1); until n' == n && b' == b; } }"#,
-        r#"f() { loop { initial n: int[0..=5] = 5; initial m: int[0..=5] = 0; n' = min(n, 0); m' = max(m, n); until n' == n && m' == m; } }"#,
-        r#"f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=31] = 0; x' = bitOr(x, 2); y' = bitOr(y, x + 1); until x' == x && y' == y; } }"#,
-        r#"f() { loop { initial x: int[0..=15] = 0; initial b = false; x' = bitOr(x, 2); b' = b || (x >= 1); until x' == x && b' == b; } }"#,
-        r#"f() { loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 0; x' = bitAnd(x, 3); y' = bitOr(y, x); until x' == x && y' == y; } }"#,
-        r#"f() { loop { initial x: int[0..=5] = 2; x' = max(x, 3); x' = min(x, 1); until x' == x; } }"#,
+        r#"f() { loop { initial .b = true; initial .s: Set(bool) = Set(); b' = b && false; s' = if b { s.union({ true }) } else { s }; until b' == b && s' == s; } }"#,
+        r#"f() { loop { initial .n: int[0..=5] = 5; initial .b = false; n' = min(n, 0); b' = b || (n >= 1); until n' == n && b' == b; } }"#,
+        r#"f() { loop { initial .n: int[0..=5] = 5; initial .m: int[0..=5] = 0; n' = min(n, 0); m' = max(m, n); until n' == n && m' == m; } }"#,
+        r#"f() { loop { initial .x: int[0..=15] = 0; initial .y: int[0..=31] = 0; x' = bitOr(x, 2); y' = bitOr(y, x + 1); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial .x: int[0..=15] = 0; initial .b = false; x' = bitOr(x, 2); b' = b || (x >= 1); until x' == x && b' == b; } }"#,
+        r#"f() { loop { initial .x: int[0..=15] = 7; initial .y: int[0..=15] = 0; x' = bitAnd(x, 3); y' = bitOr(y, x); until x' == x && y' == y; } }"#,
+        r#"f(flag: bool) { loop { initial .x: int[0..=5] = 2; x' = if flag { max(x, 3) } else { min(x, 1) }; until x' == x; } }"#,
     ] {
         assert_eq!(
             loop_order(bad),
@@ -158,12 +158,12 @@ fn r2_f09_2b_2c_dual_order_and_bitwise_order_separation() {
     }
 
     for ok in [
-        r#"f() { loop { initial b = true; initial s: Set(bool) = Set(); b' = b && false; s' = if !b { s.union({ true }) } else { s }; until b' == b && s' == s; } }"#,
-        r#"f() { loop { initial n: int[0..=5] = 5; initial b = false; n' = min(n, 0); b' = b || (n <= 1); until n' == n && b' == b; } }"#,
-        r#"f() { loop { initial n: int[0..=5] = 5; initial m: int[0..=5] = 5; n' = min(n, 0); m' = min(m, n); until n' == n && m' == m; } }"#,
-        r#"f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, bitOr(x, 4)); until x' == x && y' == y; } }"#,
-        r#"f() { loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 7; x' = bitAnd(x, 3); y' = bitAnd(y, bitAnd(x, 1)); until x' == x && y' == y; } }"#,
-        r#"f(flag: bool) { loop { initial x: int[0..=5] = 5; x' = if flag { min(x, 1) } else { x }; until x' == x; } }"#,
+        r#"f() { loop { initial .b = true; initial .s: Set(bool) = Set(); b' = b && false; s' = if !b { s.union({ true }) } else { s }; until b' == b && s' == s; } }"#,
+        r#"f() { loop { initial .n: int[0..=5] = 5; initial .b = false; n' = min(n, 0); b' = b || (n <= 1); until n' == n && b' == b; } }"#,
+        r#"f() { loop { initial .n: int[0..=5] = 5; initial .m: int[0..=5] = 5; n' = min(n, 0); m' = min(m, n); until n' == n && m' == m; } }"#,
+        r#"f() { loop { initial .x: int[0..=15] = 0; initial .y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, bitOr(x, 4)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial .x: int[0..=15] = 7; initial .y: int[0..=15] = 7; x' = bitAnd(x, 3); y' = bitAnd(y, bitAnd(x, 1)); until x' == x && y' == y; } }"#,
+        r#"f(flag: bool) { loop { initial .x: int[0..=5] = 5; x' = if flag { min(x, 1) } else { x }; until x' == x; } }"#,
     ] {
         assert_eq!(
             loop_order(ok),
@@ -176,11 +176,11 @@ fn r2_f09_2b_2c_dual_order_and_bitwise_order_separation() {
 #[test]
 fn r2_f09_2d_definedness_rejects_gen_var_values_and_competing_writes() {
     for bad in [
-        r#"f() { loop { initial x: int[0..=5] = 0; initial m: Map(int[0..=1], int[0..=5]) = Map(); x' = max(x, 5); m' = m.insertIfAbsent(0, x); until x' == x && m' == m; } }"#,
-        r#"f() { loop { initial x: int[0..=5] = 0; initial m: Map(int[0..=1], int[0..=5]) = Map(); x' = max(x, 5); m'[0] <- x; until x' == x && m' == m; } }"#,
-        r#"f() { loop { initial x: int[0..=5] = 0; initial m: Map(int[0..=1], int[0..=5]) = Map(); x' = max(x, 5); m' = if !m.contains(0) { m.set(0, x) } else { m }; until x' == x && m' == m; } }"#,
-        r#"f() { loop { initial m: Map(int[0..=1], int[0..=5]) = Map(); m' = m.insertIfAbsent(0, 1); m' = m.insertIfAbsent(0, 2); until m' == m; } }"#,
-        r#"f() { loop { initial m: Map(int[0..=1], int[0..=5]) = Map(); initial m2: Map(int[0..=1], int[0..=5]) = Map(); m2' = m2.insertIfAbsent(0, 1); m'[0] <- 2; m' = m.mergeNew(m2); until m' == m && m2' == m2; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .m: Map(int[0..=1], int[0..=5]) = Map(); x' = max(x, 5); m' = m.insertIfAbsent(0, x); until x' == x && m' == m; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .m: Map(int[0..=1], int[0..=5]) = Map(); x' = max(x, 5); m'[0] <- x; until x' == x && m' == m; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .m: Map(int[0..=1], int[0..=5]) = Map(); x' = max(x, 5); m' = if !m.contains(0) { m.set(0, x) } else { m }; until x' == x && m' == m; } }"#,
+        r#"f() { loop { initial .m: Map(int[0..=1], int[0..=5]) = Map(); m' = m.insertIfAbsent(0, 1); m' = m.insertIfAbsent(0, 2); until m' == m; } }"#,
+        r#"f() { loop { initial .m: Map(int[0..=1], int[0..=5]) = Map(); initial .m2: Map(int[0..=1], int[0..=5]) = Map(); m2' = m2.insertIfAbsent(0, 1); m'[0] <- 2; m' = m.mergeNew(m2); until m' == m && m2' == m2; } }"#,
     ] {
         assert_eq!(
             loop_order_raw(bad),
@@ -190,9 +190,9 @@ fn r2_f09_2d_definedness_rejects_gen_var_values_and_competing_writes() {
     }
 
     for ok in [
-        r#"f(v: int[0..=5]) { loop { initial m: Map(int[0..=1], int[0..=5]) = Map(); m' = m.insertIfAbsent(0, v); until m' == m; } }"#,
-        r#"f(v: int[0..=5]) { loop { initial m: Map(int[0..=1], int[0..=5]) = Map(); initial m2: Map(int[0..=1], int[0..=5]) = Map(); m' = m.insertIfAbsent(0, v); m2' = m2.mergeNew(m); until m' == m && m2' == m2; } }"#,
-        r#"f(v: int[0..=5]) { loop { initial m: Map(int[0..=1], int[0..=5]) = Map(); initial b = false; m' = m.insertIfAbsent(0, v); b' = b || (0 in m); until m' == m && b' == b; } }"#,
+        r#"f(v: int[0..=5]) { loop { initial .m: Map(int[0..=1], int[0..=5]) = Map(); m' = m.insertIfAbsent(0, v); until m' == m; } }"#,
+        r#"f(v: int[0..=5]) { loop { initial .m: Map(int[0..=1], int[0..=5]) = Map(); initial .m2: Map(int[0..=1], int[0..=5]) = Map(); m' = m.insertIfAbsent(0, v); m2' = m2.mergeNew(m); until m' == m && m2' == m2; } }"#,
+        r#"f(v: int[0..=5]) { loop { initial .m: Map(int[0..=1], int[0..=5]) = Map(); initial .b = false; m' = m.insertIfAbsent(0, v); b' = b || (0 in m); until m' == m && b' == b; } }"#,
     ] {
         assert_eq!(
             loop_order_raw(ok),
@@ -206,9 +206,9 @@ fn r2_f09_2d_definedness_rejects_gen_var_values_and_competing_writes() {
 fn r2_f10_3a_3b_3c_primed_conflation_missing_else_and_condkey_distinct() {
     let hang_primed = r#"
 @total hang_primed() -> int {
-    local r = loop {
-        initial a = 1;
-        initial b = 5;
+    r = loop {
+        initial .a = 1;
+        initial .b = 5;
         while b > 0;
         a' = a + 2;
         b' = b + (a' - a) - 1;
@@ -225,8 +225,8 @@ fn r2_f10_3a_3b_3c_primed_conflation_missing_else_and_condkey_distinct() {
 
     let hang_until_diff = r#"
 @total hang_until() -> int {
-    local r = loop {
-        initial a = 1;
+    r = loop {
+        initial .a = 1;
         a' = a + 1;
         until a' - a < 0;
     };
@@ -242,8 +242,8 @@ fn r2_f10_3a_3b_3c_primed_conflation_missing_else_and_condkey_distinct() {
 
     let ok_until = r#"
 @total ok_until(n: int[0..]) -> int {
-    local r = loop {
-        initial i = 0;
+    r = loop {
+        initial .i = 0;
         i' = i + 1;
         until i' >= n;
     };
@@ -253,15 +253,15 @@ fn r2_f10_3a_3b_3c_primed_conflation_missing_else_and_condkey_distinct() {
     let _ = check_ok(ok_until);
 
     for bad in [
-        r#"@total hang_no_else(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; if false { k' = k - 1; }; }; r.k }"#,
-        r#"@total hang_stale(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; local d = k - 1; local d = k * k; k' = d; }; r.k }"#,
-        r#"@total hang_overwrite(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = k - 1; k' = k + 1; }; r.k }"#,
-        r#"@total hang_mixed_until() -> int { local r = loop { initial a = 10; initial b = 0; a' = 2 * a; b' = a + b + 1; until a' - b <= 0; }; r.a }"#,
-        r#"@total hang_rebound_local(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; local d = k * k; k' = d; local d = k - 1; }; r.k }"#,
-        r#"@total hang_multi_rebind(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; local d = k - 1; d, _ = (k * k, 0); k' = d; }; r.k }"#,
-        r#"@total hang_if_multi_rebind(flag: bool, n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; if flag { local d = k - 1; d, _ = (k * k, 0); k' = d; } else { k' = k - 1; }; }; r.k }"#,
-        r#"@total hang_match_shadow(n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; k' = match (k + 10) { k -> k - 1 }; }; r.k }"#,
-        r#"@total hang_match_shadow_bound(n: int[0..]) -> int { local r = loop { initial k = 0; while k < n; k' = match (k - 1) { n -> n }; }; r.k }"#,
+        r#"@total hang_no_else(n: int[0..]) -> int { r = loop { initial .k = n; while k > 0; if false { k' = k - 1; }; }; r.k }"#,
+        r#"@total hang_stale(n: int[0..]) -> int { r = loop { initial .k = n; while k > 0; d = k - 1; d = k * k; k' = d; }; r.k }"#,
+        r#"@total hang_overwrite(n: int[0..]) -> int { r = loop { initial .k = n; while k > 0; k' = k - 1; k' = k + 1; }; r.k }"#,
+        r#"@total hang_mixed_until() -> int { r = loop { initial .a = 10; initial .b = 0; a' = 2 * a; b' = a + b + 1; until a' - b <= 0; }; r.a }"#,
+        r#"@total hang_rebound_local(n: int[0..]) -> int { r = loop { initial .k = n; while k > 0; d = k * k; k' = d; d = k - 1; }; r.k }"#,
+        r#"@total hang_multi_rebind(n: int[0..]) -> int { r = loop { initial .k = n; while k > 0; d = k - 1; d, _ = (k * k, 0); k' = d; }; r.k }"#,
+        r#"@total hang_if_multi_rebind(flag: bool, n: int[0..]) -> int { r = loop { initial .k = n; while k > 0; if flag { d = k - 1; d, _ = (k * k, 0); k' = d; } else { k' = k - 1; }; }; r.k }"#,
+        r#"@total hang_match_shadow(n: int[0..]) -> int { r = loop { initial .k = n; while k > 0; k' = match (k + 10) { k -> k - 1 }; }; r.k }"#,
+        r#"@total hang_match_shadow_bound(n: int[0..]) -> int { r = loop { initial .k = 0; while k < n; k' = match (k - 1) { n -> n }; }; r.k }"#,
     ] {
         let (_, _, _, t) = check(bad);
         assert!(
@@ -274,11 +274,11 @@ fn r2_f10_3a_3b_3c_primed_conflation_missing_else_and_condkey_distinct() {
     let distinct_else_pats = r#"
 probe(x: int) -> int | #a | #b = if x == 0 { #a } else { #b };
 @total cond_collision_else(n: int[0..]) -> int {
-    local r = loop {
-        initial lo = 0;
-        initial hi = n;
+    r = loop {
+        initial .lo = 0;
+        initial .hi = n;
         while lo < hi;
-        local mid = (lo + hi) div 2;
+        mid = (lo + hi) div 2;
         lo' = if (probe(mid) else #a -> 0 else #b -> 1) == 0 { mid + 1 } else { lo };
         hi' = if (probe(mid) else #b -> 0 else #a -> 1) == 0 { hi } else { mid };
     };
@@ -294,11 +294,11 @@ probe(x: int) -> int | #a | #b = if x == 0 { #a } else { #b };
 
     let field_vs_safefield = r#"
 @total cond_collision_field(rec: { x: int } | #none, n: int[0..]) -> int {
-    local r = loop {
-        initial lo = 0;
-        initial hi = n;
+    r = loop {
+        initial .lo = 0;
+        initial .hi = n;
         while lo < hi;
-        local mid = (lo + hi) div 2;
+        mid = (lo + hi) div 2;
         lo' = if (rec?.x else #none -> 0) == 0 { mid + 1 } else { lo };
         hi' = if ({ x: mid }.x) == 0 { hi } else { mid };
     };
@@ -378,11 +378,11 @@ diverge(x: int) -> int = diverge(x + 1);
 #[test]
 fn r2_f11_4a_4b_4c_distinct_keys_scoping_and_exhaustive_walk() {
     for bad in [
-        r#"f(raw: int) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4, j in 0..<4 { p[i] <- j; }; 0 }"#,
-        r#"f(raw: int, xs: [int]) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = xs.map((v: int) -> p[i]); }; 0 }"#,
-        r#"f(raw: int) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { i = 0; p[i] <- 1; }; 0 }"#,
-        r#"f(raw: int) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = match 0 { i -> { p[i] <- 1; 0 } }; }; 0 }"#,
-        r#"f(raw: [int]) -> int | #ioError { local bad_port = raw with commutes(#none); _ = for i in 0..<4 { _ = for j in bad_port { j }; }; 0 }"#,
+        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4, j in 0..<4 { p[i] <- j; }; 0 }"#,
+        r#"f(raw: int, xs: [int]) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = xs.map((v: int) -> p[i]); }; 0 }"#,
+        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { i = 0; p[i] <- 1; }; 0 }"#,
+        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = match 0 { i -> { p[i] <- 1; 0 } }; }; 0 }"#,
+        r#"f(raw: [int]) -> int | #ioError { bad_port = raw with commutes(#none); _ = for i in 0..<4 { _ = for j in bad_port { j }; }; 0 }"#,
     ] {
         let (_, _, _, t) = check(bad);
         assert!(
@@ -394,7 +394,7 @@ fn r2_f11_4a_4b_4c_distinct_keys_scoping_and_exhaustive_walk() {
 
     let ok_2d = r#"
 f(raw: int) -> int | #ioError {
-    local p = raw with commutes(#distinctKeys);
+    p = raw with commutes(#distinctKeys);
     for i in 0..<4, j in 0..<4 {
         p[i][j] <- 1;
     };
@@ -405,7 +405,7 @@ f(raw: int) -> int | #ioError {
 
     let no_leak = r#"
 f1(raw: int) -> int {
-    local p = raw with commutes(#none);
+    p = raw with commutes(#none);
     0
 }
 f2(p: [int]) -> [int] = for i in 0..<3 { p[i] else #outOfBounds -> 0 };
@@ -416,7 +416,7 @@ f2(p: [int]) -> [int] = for i in 0..<3 { p[i] else #outOfBounds -> 0 };
 raw0 = 0;
 p = raw0 with commutes(#none);
 f1(raw: int) -> int {
-    local p = raw with commutes(#all);
+    p = raw with commutes(#all);
     _ = for i in 0..<3 { p };
     0
 }
@@ -432,9 +432,9 @@ f2() -> [int] = for i in 0..<3 { p };
 
     let self_shadow = r#"
 f(raw: int) -> int {
-    local p = raw with commutes(#none);
+    p = raw with commutes(#none);
     _ = for i in 0..<3 {
-        local p = p with commutes(#all);
+        p = p with commutes(#all);
         0
     };
     0
@@ -448,14 +448,14 @@ f(raw: int) -> int {
     );
 
     for bad in [
-        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { a: bad_port }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { bad_port: }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { bad_port }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { 1 -> bad_port }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { a: 0 } with { a = bad_port }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = "${bad_port}"; 0 }; 0 }"#,
-        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = bad_port with bound(4); 0 }; 0 }"#,
-        r#"f(raw: int) -> int { local bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = match 0 { x where bad_port == 0 -> x, _ -> 0 }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { a: bad_port }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { bad_port: }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { bad_port }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { 1 -> bad_port }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = { a: 0 } with { a = bad_port }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = "${bad_port}"; 0 }; 0 }"#,
+        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = bad_port with bound(4); 0 }; 0 }"#,
+        r#"f(raw: int) -> int { bad_port = raw with commutes(#none); _ = for i in 0..<3 { _ = match 0 { x where bad_port == 0 -> x, _ -> 0 }; 0 }; 0 }"#,
     ] {
         let (_, _, _, t) = check(bad);
         assert!(
@@ -471,7 +471,7 @@ fn r2_f11_4d_end_to_end_must_consume_zir_lowering_and_parity() -> TestRes {
     let leak_src = r#"
 release_h(x: int) -> int = 0;
 main() -> int {
-    local h = 1 with mustConsume(by: [release_h], else: "close");
+    h = 1 with mustConsume(by: [release_h], else: "close");
     _ = h;
     0
 }
@@ -502,7 +502,7 @@ main() -> int {
     let branch_leak_src = r#"
 release_h(x: int) -> int = 0;
 main(flag: bool) -> int {
-    local h = 1 with mustConsume(by: [release_h], else: "close");
+    h = 1 with mustConsume(by: [release_h], else: "close");
     if flag { release_h(h) } else { 0 }
 }
 "#;
@@ -519,7 +519,7 @@ main(flag: bool) -> int {
     let unauth_src = r#"
 release_h(x: int) -> int = 0;
 main() -> int {
-    local h = 1 with mustConsume(by: [release_h], else: "close");
+    h = 1 with mustConsume(by: [release_h], else: "close");
     other(h)
 }
 other(x: int) -> int = 0;
@@ -539,7 +539,7 @@ other(x: int) -> int = 0;
 release_h(x: int) -> int = 0;
 abort_h(x: int) -> int = 0;
 main() -> int {
-    local h = 1 with mustConsume(by: [release_h], else: "close") with onAbort(abort_h);
+    h = 1 with mustConsume(by: [release_h], else: "close") with onAbort(abort_h);
     abort_h(h)
 }
 "#;
@@ -557,7 +557,7 @@ main() -> int {
     let dbl_src = r#"
 release_h(x: int) -> int = 0;
 main() -> int {
-    local h = 1 with mustConsume(by: [release_h], else: "close");
+    h = 1 with mustConsume(by: [release_h], else: "close");
     _ = release_h(h);
     release_h(h)
 }
@@ -576,7 +576,7 @@ main() -> int {
         r#"
 release_h(x: int) -> int = x;
 main() -> int {
-    local h = 42 with mustConsume(by: [release_h], else: "close");
+    h = 42 with mustConsume(by: [release_h], else: "close");
     release_h(h)
 }
 "#,
@@ -587,7 +587,7 @@ main() -> int {
         r#"
 release_h(x: int) -> int = 7;
 main() -> int {
-    local h = 1 with mustConsume(by: [release_h], else: "close");
+    h = 1 with mustConsume(by: [release_h], else: "close");
     release_h(h)
 }
 "#,
@@ -772,8 +772,8 @@ main() = (
         r#"
 release_h(x: int) -> int = x;
 main() -> int {
-    local h = 1 with mustConsume(by: [release_h], else: "close");
-    local r = { h: h };
+    h = 1 with mustConsume(by: [release_h], else: "close");
+    r = { h: h };
     release_h(r.h)
 }
 "#,
@@ -813,11 +813,11 @@ fn r2_coverage_closure_edge_cases() {
     let _ = check_ok(
         r#"
 @total bsearch_cf(xs: [int], target: int) -> int {
-    local r = loop {
-        initial lo: int = 0 with carryForward;
-        initial hi = xs.len() with carryForward;
+    r = loop {
+        initial .lo: int = 0 with carryForward;
+        initial .hi = xs.len() with carryForward;
         while lo < hi;
-        local mid = (lo + hi) div 2;
+        mid = (lo + hi) div 2;
         if (xs[mid] else _ -> 0) < target {
             lo' = mid + 1;
         } else {
@@ -831,8 +831,8 @@ fn r2_coverage_closure_edge_cases() {
     for bad_cf in [
         r#"
 @total bad_cf_stagnant(flag: bool, n: int[0..]) -> int {
-    local r = loop {
-        initial k = n with carryForward;
+    r = loop {
+        initial .k = n with carryForward;
         while k > 0;
         if flag {
             k' = k - 1;
@@ -843,8 +843,8 @@ fn r2_coverage_closure_edge_cases() {
 "#,
         r#"
 @total bad_cf_nonlinear(flag: bool, n: int[0..]) -> int {
-    local r = loop {
-        initial k = n with carryForward;
+    r = loop {
+        initial .k = n with carryForward;
         while k > 0;
         if flag {
             k' = k * k;
@@ -864,10 +864,10 @@ fn r2_coverage_closure_edge_cases() {
         );
     }
     for bad_loop in [
-        r#"@total div_until(n: int[0..]) -> int { local r = loop { initial i = 0; i' = i + 1; until (i + 1) div 2 >= n; }; r.i }"#,
-        r#"@total div_until_rhs(n: int[0..]) -> int { local r = loop { initial i = 0; i' = i + 1; until n <= (i + 1) div 2; }; r.i }"#,
-        r#"@total block_until(n: int[0..]) -> int { local r = loop { initial i = n; i' = i - 1; until { i } <= 0; }; r.i }"#,
-        r#"@total if_stale_local(flag: bool, n: int[0..]) -> int { local r = loop { initial k = n; while k > 0; if flag { local d = k - 1; local d = k * k; k' = d; } else { k' = k - 1; }; }; r.k }"#,
+        r#"@total div_until(n: int[0..]) -> int { r = loop { initial .i = 0; i' = i + 1; until (i + 1) div 2 >= n; }; r.i }"#,
+        r#"@total div_until_rhs(n: int[0..]) -> int { r = loop { initial .i = 0; i' = i + 1; until n <= (i + 1) div 2; }; r.i }"#,
+        r#"@total block_until(n: int[0..]) -> int { r = loop { initial .i = n; i' = i - 1; until { i } <= 0; }; r.i }"#,
+        r#"@total if_stale_local(flag: bool, n: int[0..]) -> int { r = loop { initial .k = n; while k > 0; if flag { d = k - 1; d = k * k; k' = d; } else { k' = k - 1; }; }; r.k }"#,
     ] {
         let _ = check(bad_loop);
     }
@@ -876,22 +876,22 @@ fn r2_coverage_closure_edge_cases() {
     let fp_src = r#"
 probe(x: int) -> int | #a(val: int) | #b = if x == 0 { #b } else { #a(val: x) };
 @total fp_patterns(n: int[0..]) -> int {
-    local r = loop {
-        initial lo = 0;
-        initial hi = n;
+    r = loop {
+        initial .lo = 0;
+        initial .hi = n;
         while lo < hi;
-        local mid = (lo + hi) div 2;
+        mid = (lo + hi) div 2;
         lo' = if (probe(mid) else #a(val: v) -> v else #b -> 0) == 0 { mid + 1 } else { lo };
         hi' = if (probe(mid) else (#a | #b) -> 0 else _ -> 1) == 0 { hi } else { mid };
     };
     r.lo
 }
 @total fp_wild_and_bare(xs: [int], n: int[0..]) -> int {
-    local r = loop {
-        initial lo = 0;
-        initial hi = n;
+    r = loop {
+        initial .lo = 0;
+        initial .hi = n;
         while lo < hi;
-        local mid = (lo + hi) div 2;
+        mid = (lo + hi) div 2;
         lo' = if (xs[mid] else _ -> 0) < 5 { mid + 1 } else { lo };
         hi' = if (probe(mid) else #a(val: 1) -> 0 else #a(val: _) -> 1 else #b -> 2) < 5 { hi } else { mid };
     };
@@ -903,17 +903,17 @@ probe(x: int) -> int | #a(val: int) | #b = if x == 0 { #b } else { #a(val: x) };
     // 4. `fix_check/polarity.rs`: `BitMonotone`/`BitAntiMonotone` `.invert()`, nested `s.insert(1)`,
     //    `x.max(1)`, `max(x, 1)`, and unannotated call / unknown method polarity fallback.
     for pol_case in [
-        r#"f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, 10 - x); until x' == x && y' == y; } }"#,
-        r#"f() { loop { initial x: int[0..=15] = 7; initial y: int[0..=15] = 7; x' = bitAnd(x, 3); y' = bitAnd(y, 10 - x); until x' == x && y' == y; } }"#,
-        r#"f() { loop { initial s: Set(int[0..=5]) = Set(); s' = s.union(s.insert(1)); until s' == s; } }"#,
-        r#"f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, max(x, 1)); until x' == x && y' == y; } }"#,
-        r#"f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, x.max(1)); until x' == x && y' == y; } }"#,
-        r#"unk(v: int) -> int = v; f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, unk(x)); until x' == x && y' == y; } }"#,
-        r#"unk(x: int) -> int = x; f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, unk(x:)); until x' == x && y' == y; } }"#,
-        r#"f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, x.foo(y:)); until x' == x && y' == y; } }"#,
-        r#"f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = max(y, max(x, 1)); until x' == x && y' == y; } }"#,
-        r#"f() { loop { initial x: int[0..=15] = 0; initial y: int[0..=15] = 0; x' = bitOr(x, 2); y' = max(y, x.max(1)); until x' == x && y' == y; } }"#,
-        r#"f() { loop { initial x: int[0..=5] = 0; initial y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, x.foo(1)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial .x: int[0..=15] = 0; initial .y: int[0..=15] = 0; x' = bitOr(x, 2); y' = bitOr(y, 10 - x); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial .x: int[0..=15] = 7; initial .y: int[0..=15] = 7; x' = bitAnd(x, 3); y' = bitAnd(y, 10 - x); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial .s: Set(int[0..=5]) = Set(); s' = s.union(s.insert(1)); until s' == s; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, max(x, 1)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, x.max(1)); until x' == x && y' == y; } }"#,
+        r#"unk(v: int) -> int = v; f() { loop { initial .x: int[0..=5] = 0; initial .y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, unk(x)); until x' == x && y' == y; } }"#,
+        r#"unk(x: int) -> int = x; f() { loop { initial .x: int[0..=5] = 0; initial .y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, unk(x:)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, x.foo(y:)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial .x: int[0..=15] = 0; initial .y: int[0..=15] = 0; x' = bitOr(x, 2); y' = max(y, max(x, 1)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial .x: int[0..=15] = 0; initial .y: int[0..=15] = 0; x' = bitOr(x, 2); y' = max(y, x.max(1)); until x' == x && y' == y; } }"#,
+        r#"f() { loop { initial .x: int[0..=5] = 0; initial .y: int[0..=5] = 0; x' = max(x, 2); y' = max(y, x.foo(1)); until x' == x && y' == y; } }"#,
     ] {
         let _ = check(pol_case);
     }
@@ -923,8 +923,8 @@ probe(x: int) -> int | #a(val: int) | #b = if x == 0 { #b } else { #a(val: x) };
     let walk_src = r#"
 release_h(x: int) -> int = x;
 walk_all(raw: int, xs: [int], rec: { a: int, b: int }, val: int | #ok(v: int)) -> int {
-    local p = raw with commutes(#none);
-    local a, b = (1, 2) with bound(4);
+    p = raw with commutes(#none);
+    a, b = (1, 2) with bound(4);
     _ = for i in 0..<3 where i > 0 {
         _ = match xs {
             [h, ..rest] -> h + rest.len(),
@@ -937,11 +937,11 @@ walk_all(raw: int, xs: [int], rec: { a: int, b: int }, val: int | #ok(v: int)) -
             (n is int) -> n,
             #ok(v: y) -> y,
         };
-        local h = 1 with mustConsume(by: [release_h], else: "close");
+        h = 1 with mustConsume(by: [release_h], else: "close");
         release_h(h)
     };
     _ = loop {
-        initial k = 0;
+        initial .k = 0;
         if k == 0 { break; };
         k' = k + 1;
     };

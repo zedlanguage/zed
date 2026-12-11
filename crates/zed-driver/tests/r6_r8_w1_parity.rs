@@ -51,7 +51,7 @@ other_fn() -> int = {
 };
 
 case_d2() -> int = {
-    local a = {
+    a = {
         struct S { v: int = 111 }
         S().v
     };
@@ -65,7 +65,7 @@ case_d2w() -> int = {
 };
 
 main() -> (int, int, int, int, int) = {
-    local m = Mid();
+    m = Mid();
     (m.x, m.y, m.z, case_d2(), case_d2w())
 };
 "#;
@@ -92,13 +92,15 @@ case_d3f() -> int = {
     hh() -> int = 0;
     struct SubBefore { import S, k: int = 0 }
     struct S { v: int = 111 }
+    _s: S = S();
+    _ = _s;
     SubBefore().v + hh()
 };
 
 case_d3g() -> int = {
-    local before = S().v;
+    before = S().v;
     struct S { v: int = 111 }
-    local after = S().v;
+    after = S().v;
     before * 1000 + after
 };
 
@@ -142,7 +144,7 @@ named_fn(a: int, b: int) -> int = a * 10 + b;
 call_hof(f: (a: int, b: int) -> int) -> int = f(b: 3, a: 4);
 
 main() -> (int, int, int) = {
-    local w = named_fn;
+    w = named_fn;
     (
         w(b: 1, a: 2),
         call_hof(named_fn),

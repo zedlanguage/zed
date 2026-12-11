@@ -347,16 +347,16 @@ fn compile_unit_interleaved_rejects_unbounded_exact_int_preallocated_and_mutated
 fn compile_unit_interleaved_verifies_loops_fix_and_euler_fold_against_zir() -> TestRes {
     let src = r#"
 type Chain(A) = #nil | #cons(A, Chain(A));
-@total gen_countdown(n: int[0..]) -> int = { local s = loop { initial k = n; while k > 0; k' = k - 1; }; s.k };
-@total gen_two_var(n: int[0..]) -> int = { local s = loop { initial a = n; initial b = 0; while a >= 1; a' = a - 1; b' = b + 1; }; s.b };
-@total gen_le(n: int[0..]) -> int = { local s = loop { initial k = n; while 1 <= k; k' = k - 1; }; s.k };
-@total gen_halve(n: int[0..]) -> int = { local s = loop { initial k = n; while k > 0; k' = k div 2; }; s.k };
-@total gen_halve_ge(n: int[0..]) -> int = { local s = loop { initial k = n; while k >= 1; k' = k div 2; }; s.k };
-@total fix_lattice(extra: Set(int)) -> Set(int) = { local s = loop { initial acc = Set(); acc' = acc.union(extra); until acc' == acc; }; s.acc };
+@total gen_countdown(n: int[0..]) -> int = { s = loop { initial .k = n; while k > 0; k' = k - 1; }; s.k };
+@total gen_two_var(n: int[0..]) -> int = { s = loop { initial a = n; initial .b = 0; while a >= 1; a' = a - 1; b' = b + 1; }; s.b };
+@total gen_le(n: int[0..]) -> int = { s = loop { initial .k = n; while 1 <= k; k' = k - 1; }; s.k };
+@total gen_halve(n: int[0..]) -> int = { s = loop { initial .k = n; while k > 0; k' = k div 2; }; s.k };
+@total gen_halve_ge(n: int[0..]) -> int = { s = loop { initial .k = n; while k >= 1; k' = k div 2; }; s.k };
+@total fix_lattice(extra: Set(int)) -> Set(int) = { s = loop { initial .acc = Set(); acc' = acc.union(extra); until acc' == acc; }; s.acc };
 @total sum_chain(xs: Chain(int)) -> int { xs.fold((n: #nil | #cons(int, int)) -> match n { #nil -> 0, #cons(v, acc) -> v + acc }) }
 @total @measure(10 - i) up_eq(i: int[0..=10]) -> int = if i >= 10 { 0 } else { up_eq(i + 1) };
 @total half_bounded(n: int[0..=100]) -> int = if n <= 1 { 0 } else { half_bounded(n div 2) };
-@fuel(8) fuel_loop(n: int) -> int | #fuelExhausted = { local s = loop { initial k = n; while k > 0; k' = k + 1; }; s.k };
+@fuel(8) fuel_loop(n: int) -> int | #fuelExhausted = { s = loop { initial .k = n; while k > 0; k' = k + 1; }; s.k };
 "#;
     let mut interner = Interner::new();
     let staged = compile_unit_interleaved(FileId(12), src, &mut interner, StageLimits::default())?;

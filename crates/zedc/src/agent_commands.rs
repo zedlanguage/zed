@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use zed_driver::{
-    DEFAULT_AROUND_RADIUS, EditOp, EditOptions, QueryMode, SyntaxMode, ViewMode, ViewOptions,
+    DEFAULT_AROUND_RADIUS, EditOp, EditOptions, QueryMode, ViewMode, ViewOptions,
     dev_snapshot_file, edit_file, get_skill_topic, parse_param_spec, query_file,
     query_typed_holes_file, render_dev_snapshot, render_edit, render_query, render_skill_slice,
     render_skills_list, render_typed_holes, render_view, view_source,
@@ -193,11 +193,7 @@ pub(crate) fn cmd_view(args: ViewArgs) -> Result<String> {
 
 pub(crate) fn cmd_query(args: QueryArgs) -> Result<String> {
     if args.holes {
-        let syntax_mode = if args.dot_assign {
-            SyntaxMode::DotAssign
-        } else {
-            SyntaxMode::Legacy
-        };
+        let syntax_mode = crate::syntax_mode_flag(args.dot_assign);
         let out = query_typed_holes_file(&args.file, syntax_mode)?;
         return Ok(render_typed_holes(&out, args.json));
     }

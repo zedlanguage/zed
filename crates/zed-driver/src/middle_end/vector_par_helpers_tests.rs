@@ -395,7 +395,7 @@ fn plan_tier_vectors_dag_schedules_and_par_fork_promotion_edges() {
     assert!(plan_tier_vectors(&bad_mod, None, SimdElemKind::I64, false).is_err());
 
     // Real vectorizable loop exercises `tile_bytes >= 16 && tier_vec > 0` and I64 ThetaBody check.
-    let loop_src = "sum_loop(n: int) -> int = loop { initial i = 0; initial acc = 0; while i < n; acc' = acc + i; i' = i + 1; }.acc;\n";
+    let loop_src = "sum_loop(n: int) -> int = loop { initial i = 0; initial .acc = 0; while i < n; acc' = acc + i; i' = i + 1; }.acc;\n";
     let loop_u = compile_source("vl.zed", loop_src, CompileConfig::at(MiddleEndLevel::Off))
         .expect("compile");
     let loop_mod = &loop_u.residual().expect("res").residual_module;

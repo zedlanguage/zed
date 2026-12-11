@@ -18,8 +18,8 @@ use zed_check::{
 use zed_intern::{Interner, SymId};
 use zed_resolve::resolve_unit;
 use zed_span::{BytePos, FileId, Span};
-use zed_syntax::ast::Expr;
-use zed_syntax::parser::{parse_expr, parse_module};
+use zed_syntax::ast::{Expr, SyntaxMode};
+use zed_syntax::parser::{parse_expr, parse_module, parse_module_with_mode};
 
 struct Checked {
     typed: TypedUnit,
@@ -74,18 +74,18 @@ fn sp(a: u32, b: u32) -> Span {
 fn group1_block_stmts_and_nested_loop_in_initial() {
     // 1. `initial` RHS block statements & inner `loop` capturing outer `t`.
     assert!(has_code(
-        &check_src("f() = loop t { initial x = { local a = t; 0 }; while t < 2; x' = x + 1; };"),
+        &check_src("f() = loop t { initial .x = { a = t; 0 }; while t < 2; x' = x + 1; };"),
         E_GEN_INITIAL_SCOPE
     ));
     assert!(has_code(
         &check_src(
-            "f() = loop t { initial x = (loop s { initial y = t; while s < 2; y' = y + 1; }).y; while t < 2; x' = x + 1; };"
+            "f() = loop t { initial .x = (loop s { initial .y = t; while s < 2; y' = y + 1; }).y; while t < 2; x' = x + 1; };"
         ),
         E_GEN_INITIAL_SCOPE
     ));
     // Positive control: inner `loop t` shadows outer `t`.
     let shadow_ok = check_src(
-        "f() = loop t { initial x = (loop t { initial y = 0; while t < 2; y' = y + 1; }).y; while t < 2; x' = x + 1; };",
+        "f() = loop t { initial .x = (loop t { initial .y = 0; while t < 2; y' = y + 1; }).y; while t < 2; x' = x + 1; };",
     );
     assert!(
         !shadow_ok.typed.has_errors(),
@@ -95,33 +95,29 @@ fn group1_block_stmts_and_nested_loop_in_initial() {
 
     // 2. 1D & 2D `IndexedDef` self-reads inside block statements.
     assert!(has_code(
-        &check_src(
-            "f() = { local bad_cdf[i in 0..<8] = { local p = bad_cdf[i - 1]; p + i }; bad_cdf };"
-        ),
+        &check_src("f() = { bad_cdf[i in 0..<8] = { p = bad_cdf[i - 1]; p + i }; bad_cdf };"),
         E_GEN_MISSING_BOUNDARY
     ));
     assert!(has_code(
-        &check_src(
-            "f() = { local bad_fwd[i in 0..<8] = { local q = bad_fwd[i + 1]; q }; bad_fwd };"
-        ),
+        &check_src("f() = { bad_fwd[i in 0..<8] = { q = bad_fwd[i + 1]; q }; bad_fwd };"),
         E_GEN_FORWARD_READ
     ));
     assert!(has_code(
         &check_src(
-            "f(ks: [int]) = { local bad_unb[i in 0..<8] = { local u = bad_unb[i - ks[i]]; u }; bad_unb };"
+            "f(ks: [int]) = { bad_unb[i in 0..<8] = { u = bad_unb[i - ks[i]]; u }; bad_unb };"
         ),
         E_GEN_UNBOUNDED_LOOKBACK
     ));
     assert!(has_code(
         &check_src(
-            "f() = { local bad_dp[i in 0..<4][j in 0..<4] = { local up = bad_dp[i - 1][j]; up }; bad_dp };"
+            "f() = { bad_dp[i in 0..<4][j in 0..<4] = { up = bad_dp[i - 1][j]; up }; bad_dp };"
         ),
         E_GEN_MISSING_BOUNDARY
     ));
 
     // 3. `if` condition containing a block statement keeps `a` in `U_1`.
     let br = check_src(
-        "f() = loop t { initial x = 0; while t < 4; a = t - 1; if ({ local tmp = a + 1; tmp < 0 }) { break; }; x' = x + 1; };",
+        "f() = loop t { initial .x = 0; while t < 4; a = t - 1; if ({ tmp = a + 1; tmp < 0 }) { break; }; x' = x + 1; };",
     );
     assert!(!br.typed.has_errors(), "{:#?}", br.typed.diags);
     let plan = &br.loop_plans[0];
@@ -133,7 +129,7 @@ fn group1_block_stmts_and_nested_loop_in_initial() {
     let mut interner = Interner::new();
     let (arena, expr, _) = parse_expr(
         FileId(0),
-        "{ local a = target; @note b = target; local c[i in 0..<target] = i with c[-1] = target; out[target] <- target; return target; 0 }",
+        "{ a = target; @note b = target; c[i in 0..<target] = i with c[-1] = target; out[target] <- target; return target; 0 }",
         &mut interner,
     );
     let target = interner.intern("target");
@@ -156,7 +152,7 @@ fn group1_block_stmts_and_nested_loop_in_initial() {
 fn group2_presburger_and_for_step_count_soundness() {
     // 2a: Mixed Presburger + runtime `while` or `break` -> exact_const = None, may_be_zero = true.
     let mixed_w = check_src(
-        "f(flag: bool) = loop t { initial x = 0; while t < 10; while flag; y = t + 1; x' = x + 1; };",
+        "f(flag: bool) = loop t { initial .x = 0; while t < 10; while flag; y = t + 1; x' = x + 1; };",
     );
     assert!(!mixed_w.typed.has_errors(), "{:#?}", mixed_w.typed.diags);
     let pw = &mixed_w.loop_plans[0];
@@ -166,7 +162,7 @@ fn group2_presburger_and_for_step_count_soundness() {
     assert_eq!(pw.step_count.kind, StepCountKind::RuntimeTested);
 
     let mixed_b = check_src(
-        "f(flag: bool) = loop t { initial x = 0; while t < 10; if flag { break; }; y = t + 1; x' = x + 1; };",
+        "f(flag: bool) = loop t { initial .x = 0; while t < 10; if flag { break; }; y = t + 1; x' = x + 1; };",
     );
     assert!(!mixed_b.typed.has_errors(), "{:#?}", mixed_b.typed.diags);
     let pb = &mixed_b.loop_plans[0];
@@ -177,9 +173,9 @@ fn group2_presburger_and_for_step_count_soundness() {
     // 2b: `until ... == ...` rejects non-divisible step, wrong direction, and symbolic bound;
     // accepts exact divisible hits.
     for unproved in [
-        "f() = loop { initial k = 0; k' = k + 2; until k' == 5; };",
-        "f() = loop { initial k = 10; k' = k + 1; until k' == 5; };",
-        "f(n: int) = loop { initial k = 0; k' = k + 1; until k' == n; };",
+        "f() = loop { initial .k = 0; k' = k + 2; until k' == 5; };",
+        "f() = loop { initial .k = 10; k' = k + 1; until k' == 5; };",
+        "f(n: int) = loop { initial .k = 0; k' = k + 1; until k' == n; };",
     ] {
         let c = check_src(unproved);
         assert!(!c.typed.has_errors(), "{unproved}: {:#?}", c.typed.diags);
@@ -187,17 +183,17 @@ fn group2_presburger_and_for_step_count_soundness() {
         assert_eq!(sc.kind, StepCountKind::RuntimeTested, "{unproved}");
         assert!(!sc.has_upper_bound, "{unproved}");
     }
-    let eq_hit_primed = check_src("f() = loop { initial k = 0; k' = k + 2; until k' == 6; };");
+    let eq_hit_primed = check_src("f() = loop { initial .k = 0; k' = k + 2; until k' == 6; };");
     assert_eq!(eq_hit_primed.loop_plans[0].step_count.exact_const, Some(3));
-    let eq_hit_pre = check_src("f() = loop { initial k = 0; k' = k + 2; until k == 6; };");
+    let eq_hit_pre = check_src("f() = loop { initial .k = 0; k' = k + 2; until k == 6; };");
     assert_eq!(eq_hit_pre.loop_plans[0].step_count.exact_const, Some(4));
-    let eq_hit_zero = check_src("f() = loop { initial k = 5; k' = k + 1; until k == 5; };");
+    let eq_hit_zero = check_src("f() = loop { initial .k = 5; k' = k + 1; until k == 5; };");
     assert_eq!(eq_hit_zero.loop_plans[0].step_count.exact_const, Some(1));
 
     // 2c: Non-affine gen var and step-local bounds are rejected as loop-variant.
     for variant_bound in [
-        "f() = loop t { initial lim = 1; while t < lim; lim' = lim * 2; };",
-        "f(xs: [int]) = loop t { initial x = 0; lim = xs[t]; while t < lim; x' = x + 1; };",
+        "f() = loop t { initial .lim = 1; while t < lim; lim' = lim * 2; };",
+        "f(xs: [int]) = loop t { initial .x = 0; lim = xs[t]; while t < lim; x' = x + 1; };",
     ] {
         let c = check_src(variant_bound);
         let sc = &c.loop_plans[0].step_count;
@@ -207,13 +203,13 @@ fn group2_presburger_and_for_step_count_soundness() {
 
     // 2d: Tuple-initialized or multi-update `k` is not registered as a simple affine induction.
     let tup_ind =
-        check_src("f() = loop { initial a, k = (0, 5); while k < 10; a' = a + 1; k' = k + 1; };");
+        check_src("f() = loop { initial .a, .k = (0, 5); while k < 10; a' = a + 1; k' = k + 1; };");
     assert_eq!(
         tup_ind.loop_plans[0].step_count.kind,
         StepCountKind::RuntimeTested
     );
     let multi_upd = check_src(
-        "f(c: bool) = loop { initial k = 0; while k < 10; if c { k' = k + 1; } else { k' = k + 2; }; k' = k + 1; };",
+        "f(c: bool) = loop { initial .k = 0; while k < 10; if c { k' = k + 1; } else { k' = k + 2; }; k' = k + 1; };",
     );
     assert_eq!(
         multi_upd.loop_plans[0].step_count.kind,
@@ -238,7 +234,7 @@ fn group2_presburger_and_for_step_count_soundness() {
     );
     // Positive control: pure Presburger `while t < 3` yields exact `::frames` and `::len` types.
     let exact_fac = check_src(
-        "f() = { local exact_sim = loop t { initial z = 0; while t < 3; z' = z + 1; }; (exact_sim::frames, exact_sim::frames with bound(2), exact_sim::frames with bound(1), exact_sim::len) };",
+        "f() = { exact_sim = loop t { initial .z = 0; while t < 3; z' = z + 1; }; (exact_sim::frames, exact_sim::frames with bound(2), exact_sim::frames with bound(1), exact_sim::len) };",
     );
     assert!(
         !exact_fac.typed.has_errors(),
@@ -584,11 +580,11 @@ fn group3_piecewise_cross_category_arms_and_multidim() {
 
     // 3c: 2D piecewise families disjoint on axis 1 pass; overlapping on both axes collide.
     let ok_2d = check_src(
-        "f() = { local grid[i in 0..<4][j in 0..<4] = 1; local grid[i in 0..<4][j in 4..<8] = 2; grid };",
+        "f() = { grid[i in 0..<4][j in 0..<4] = 1; grid[i in 0..<4][j in 4..<8] = 2; grid };",
     );
     assert!(!ok_2d.typed.has_errors(), "{:#?}", ok_2d.typed.diags);
     let bad_2d = check_src(
-        "f() = { local grid[i in 0..<4][j in 0..<5] = 1; local grid[i in 0..<4][j in 4..<8] = 2; grid };",
+        "f() = { grid[i in 0..<4][j in 0..<5] = 1; grid[i in 0..<4][j in 4..<8] = 2; grid };",
     );
     assert!(has_code(&bad_2d, E_GEN_PIECEWISE_COLLISION));
 }
@@ -596,27 +592,26 @@ fn group3_piecewise_cross_category_arms_and_multidim() {
 #[test]
 fn group4_static_boundaries_and_top_level_indexed_def() {
     // 4a: Non-zero lower bound with symbolic upper bound (`1..<n`).
-    let ok_1d =
-        check_src("f(n: int) = { local cdf[i in 1..<n] = cdf[i - 1] + i with cdf[0] = 0; cdf };");
+    let ok_1d = check_src("f(n: int) = { cdf[i in 1..<n] = cdf[i - 1] + i with cdf[0] = 0; cdf };");
     assert!(!ok_1d.typed.has_errors(), "{:#?}", ok_1d.typed.diags);
     let bad_1d =
-        check_src("f(n: int) = { local cdf[i in 1..<n] = cdf[i - 1] + i with cdf[-1] = 0; cdf };");
+        check_src("f(n: int) = { cdf[i in 1..<n] = cdf[i - 1] + i with cdf[-1] = 0; cdf };");
     assert!(has_code(&bad_1d, E_GEN_MISSING_BOUNDARY));
 
     // 4b: Multi-dim unbounded lookback, duplicate boundaries, and symbolic upper bounds.
     let md_unb = check_src(
-        "f(ks: [int]) = { local dp[i in 0..<4][j in 0..<4] = dp[i - ks[i]][j] with dp[-1][j in 0..<4] = 0; dp };",
+        "f(ks: [int]) = { dp[i in 0..<4][j in 0..<4] = dp[i - ks[i]][j] with dp[-1][j in 0..<4] = 0; dp };",
     );
     assert!(has_code(&md_unb, E_GEN_UNBOUNDED_LOOKBACK));
     let md_dup = check_src(
-        "f() = { local dp[i in 0..<4][j in 0..<4] = dp[i - 1][j] with dp[-1][j in 0..<4] = 0, dp[-1][j in 2..<4] = 1; dp };",
+        "f() = { dp[i in 0..<4][j in 0..<4] = dp[i - 1][j] with dp[-1][j in 0..<4] = 0, dp[-1][j in 2..<4] = 1; dp };",
     );
     assert!(has_code(&md_dup, E_GEN_BOUNDARY_COLLISION));
     let md_sym_miss =
-        check_src("f(n: int, m: int) = { local dp[i in 0..<n][j in 0..<m] = dp[i - 1][j]; dp };");
+        check_src("f(n: int, m: int) = { dp[i in 0..<n][j in 0..<m] = dp[i - 1][j]; dp };");
     assert!(has_code(&md_sym_miss, E_GEN_MISSING_BOUNDARY));
     let md_sym_ok = check_src(
-        "f(n: int, m: int) = { local dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] with dp[-1][j in 0..<m] = 0; dp };",
+        "f(n: int, m: int) = { dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] with dp[-1][j in 0..<m] = 0; dp };",
     );
     assert!(
         !md_sym_ok.typed.has_errors(),
@@ -628,10 +623,10 @@ fn group4_static_boundaries_and_top_level_indexed_def() {
     let scoped_const = check_src(
         r#"
 f() = {
-  local walk = loop t {
-    initial p = 0;
+  walk = loop t {
+    initial .p = 0;
     initial walk::frames[-2].p = 1;
-    initial q = 0;
+    initial .q = 0;
     while t < 3;
     p' = p + walk::frames[-2].p;
     q' = q + 1;
@@ -646,7 +641,7 @@ f() = {
         scoped_const.typed.diags
     );
     let unupd_idx =
-        check_src("f() = loop t { initial u[0] = 0; initial x = 0; while t < 2; x' = x + 1; };");
+        check_src("f() = loop t { initial .u[0] = 0; initial .x = 0; while t < 2; x' = x + 1; };");
     assert!(has_code(&unupd_idx, E_GEN_INITIAL_SCOPE));
 
     // 4d: Top-level `Decl::IndexedDef` checks key expressions and preserves `selected_calls`.
@@ -669,10 +664,10 @@ fn group5_retention_break_reach_nested_loop_and_for_while() {
     let ret = check_src(
         r#"
 f() = {
-  local walk = loop t {
-    initial p = 0;
+  walk = loop t {
+    initial .p = 0;
     initial walk::frames[k in -3..=-2].p = 0;
-    initial q = 0;
+    initial .q = 0;
     while t < 5;
     p' = p + walk::frames[t - 3].p;
     q' = q + 1;
@@ -706,7 +701,7 @@ f() = {
     let m_guard = check_src(
         r#"
 f() = loop t {
-  initial x = 0;
+  initial .x = 0;
   while t < 4;
   g = t + 1;
   match t {
@@ -730,7 +725,7 @@ f() = loop t {
     let cond_brk = check_src(
         r#"
 f() = loop t {
-  initial x = 0;
+  initial .x = 0;
   while t < 4;
   a = t == 1;
   b = t == 2;
@@ -754,11 +749,11 @@ f() = loop t {
     let nested_ok = check_src(
         r#"
 f() = {
-  local walk = loop t {
-    initial p = 0;
+  walk = loop t {
+    initial .p = 0;
     while t < 3;
     inner = loop s {
-      initial y = p;
+      initial .y = p;
       while s < 2;
       y' = y + 1;
     };
@@ -798,24 +793,39 @@ f() = {
     );
     assert!(has_code(
         &check_src(
-            "f() = loop t { initial p = 0; while t < 2; p' = p + 1; inner = loop s { initial y = p'; while s < 1; y' = y + 1; }; };"
+            "f() = loop t { initial .p = 0; while t < 2; p' = p + 1; inner = loop s { initial .y = p'; while s < 1; y' = y + 1; }; };"
         ),
         E_GEN_PRIMED_READ
     ));
     assert!(has_code(
         &check_src(
-            "f() = { local walk = loop t { initial p = 0; while t < 2; inner = loop s { initial y = 0; while s < 1; y' = walk.p; }; p' = p + inner.y; }; walk };"
+            "f() = { walk = loop t { initial .p = 0; while t < 2; inner = loop s { initial .y = 0; while s < 1; y' = walk.p; }; p' = p + inner.y; }; walk };"
         ),
         E_GEN_SELF_LOOP_FIELD
     ));
 
-    // 5d: `for` with `while` inside `loop` does NOT prove `x'` must-assigned.
-    assert!(has_code(
-        &check_src(
-            "f(flag: bool) = loop t { initial x = 0; while t < 2; for i in 0..<3 { while flag; x' = x + 1; }; };"
-        ),
-        E_GEN_UNUPDATED_RECURRENCE
-    ));
+    // 5d: `for` with `while` inside `loop` does NOT prove `x'` must-assigned (Legacy mode; DotAssign auto-carries-forward).
+    {
+        let mut interner = Interner::new();
+        let src = "f(flag: bool) = loop t { initial x = 0; while t < 2; for i in 0..<3 { while flag; x' = x + 1; }; };";
+        let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
+        let prelude = standard_prelude_with_collections(&mut interner);
+        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+        let typed = check_unit(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &mut interner,
+            Some(src),
+        );
+        assert!(
+            typed
+                .diags
+                .as_slice()
+                .iter()
+                .any(|d| d.code == E_GEN_UNUPDATED_RECURRENCE)
+        );
+    }
 }
 
 #[test]
@@ -825,7 +835,7 @@ fn round3_multidim_symbolic_boundary_soundness() {
         &check_src(
             r#"
 f(n: int, m: int) = {
-  local dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] + dp[i][j - 1]
+  dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] + dp[i][j - 1]
     with dp[-1][j in 0..<m] = 0, dp[i in 0..<m][-1] = 0;
   dp
 };
@@ -839,7 +849,7 @@ f(n: int, m: int) = {
         &check_src(
             r#"
 f(n: int, m: int, k: int) = {
-  local dp[i in 0..<n][j in 0..<m] = dp[i - 1][j]
+  dp[i in 0..<n][j in 0..<m] = dp[i - 1][j]
     with dp[-1][j in 0..<k] = 0;
   dp
 };
@@ -853,7 +863,7 @@ f(n: int, m: int, k: int) = {
         &check_src(
             r#"
 f(n: int, m: int) = {
-  local dp[i in 0..<n][j in 0..<m] = dp[i - 1][j]
+  dp[i in 0..<n][j in 0..<m] = dp[i - 1][j]
     with dp[-1][j in 0..<25] = 0;
   dp
 };
@@ -865,7 +875,7 @@ f(n: int, m: int) = {
         &check_src(
             r#"
 f(n: int, m: int) = {
-  local dp[i in 0..<n][j in 0..<m] = dp[i - 1][j]
+  dp[i in 0..<n][j in 0..<m] = dp[i - 1][j]
     with dp[-1][j in 0..<2000000000] = 0;
   dp
 };
@@ -879,7 +889,7 @@ f(n: int, m: int) = {
         &check_src(
             r#"
 f(k: int) = {
-  local dp[i in 0..<4][j in 0..<10] = dp[i - 1][j]
+  dp[i in 0..<4][j in 0..<10] = dp[i - 1][j]
     with dp[-1][j in 0..<k] = 0;
   dp
 };
@@ -891,7 +901,7 @@ f(k: int) = {
         &check_src(
             r#"
 f(n: int, m: int) = {
-  local dp[i in 0..=n][j in 0..=m] = dp[i - 1][j]
+  dp[i in 0..=n][j in 0..=m] = dp[i - 1][j]
     with dp[-1][j in 0..<m] = 0;
   dp
 };
@@ -902,65 +912,62 @@ f(n: int, m: int) = {
 
     // Positive: exact matching symbolic bounds, piecewise split, range-key initial, and fixed lookbacks.
     for ok_src in [
-        "f(n: int, m: int) = { local dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] + dp[i][j - 1] with dp[-1][j in 0..<m] = 0, dp[i in 0..<n][-1] = 0; local dp2[i in 0..=n][j in 0..=m] = dp2[i - 1][j] with dp2[-1][j in 0..=m] = 0; dp };",
-        "f(n: int, m: int) = { local dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] with dp[-1][j in 0..<25] = 0, dp[-1][j in 25..<m] = 1; dp };",
-        "f(n: int) -> int = { local walk = loop t { initial p = 1; initial walk::frames[i in -3..<-1].p = -i * 100; while t < n; prev3 = walk::frames[t - 3].p; p' = p + prev3; }; walk.p };",
-        "f(m: int, n: int, k: int) = { local dp[i in 0..<m][j in 0..<n] = dp[-1][j] with dp[-1][j in 0..<n] = 0; local empty_d[i in 0..<4][j in k..<k] = empty_d[i - 1][j]; local brk_ne = loop t { initial x = 0; if !(3 != t) { break; }; x' = x + 1; }; local brk_dm = loop t { initial x = 0; if !(t < 2 || t < 5) { break; }; x' = x + 1; }; local brk_mix = loop t { initial x = 0; if t >= 3 { break; }; if t >= n && t >= 4 { break; }; x' = x + 1; }; (dp, empty_d, brk_ne, brk_dm, brk_mix) };",
+        "f(n: int, m: int) = { dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] + dp[i][j - 1] with dp[-1][j in 0..<m] = 0, dp[i in 0..<n][-1] = 0; dp2[i in 0..=n][j in 0..=m] = dp2[i - 1][j] with dp2[-1][j in 0..=m] = 0; dp };",
+        "f(n: int, m: int) = { dp[i in 0..<n][j in 0..<m] = dp[i - 1][j] with dp[-1][j in 0..<25] = 0, dp[-1][j in 25..<m] = 1; dp };",
+        "f(n: int) -> int = { walk = loop t { initial .p = 1; initial walk::frames[i in -3..<-1].p = -i * 100; while t < n; prev3 = walk::frames[t - 3].p; p' = p + prev3; }; walk.p };",
+        "f(m: int, n: int, k: int) = { dp[i in 0..<m][j in 0..<n] = dp[-1][j] with dp[-1][j in 0..<n] = 0; empty_d[i in 0..<4][j in k..<k] = empty_d[i - 1][j]; brk_ne = loop t { initial .x = 0; if !(3 != t) { break; }; x' = x + 1; }; brk_dm = loop t { initial .x = 0; if !(t < 2 || t < 5) { break; }; x' = x + 1; }; brk_mix = loop t { initial .x = 0; if t >= 3 { break; }; if t >= n && t >= 4 { break; }; x' = x + 1; }; (dp, empty_d, brk_ne, brk_dm, brk_mix) };",
     ] {
         let res = check_src(ok_src);
         assert!(!res.typed.has_errors(), "{:#?}", res.typed.diags);
     }
     for (src, code) in [
         (
-            "f() = { local w = loop t { initial p = 0; initial w::frames[-2].p = 0; while t < 3; a = 1; local d = w::frames[t - 2]; p' = p + a + d.p; }; w };",
+            "f() = { w = loop t { initial .p = 0; initial w::frames[-2].p = 0; while t < 3; .a = 1; d = w::frames[t - 2]; p' = p + a + d.p; }; w };",
             E_GEN_MISSING_BOUNDARY,
         ),
         (
-            "f() = loop t { initial x: int = 0; initial y = 0; while t < 2; x', y' = (\"bad\", 1); };",
+            "f() = loop t { initial .x: int = 0; initial .y = 0; while t < 2; x', y' = (\"bad\", 1); };",
             "E_TYPE_MISMATCH",
         ),
         (
-            "f(n: int, xs: [int]) = { local s[i in 0..<n] = s[xs[0]]; s };",
+            "f(n: int, xs: [int]) = { s[i in 0..<n] = s[xs[0]]; s };",
             "E_GEN_UNVERSIONED_SELF_READ",
         ),
+        ("f() = { s[i in 0..] = s[-1]; s };", E_GEN_MISSING_BOUNDARY),
         (
-            "f() = { local s[i in 0..] = s[-1]; s };",
+            "f(n: int) = { s[i in 0..<n] = s[-2] with s[-1] = 0; s };",
             E_GEN_MISSING_BOUNDARY,
         ),
         (
-            "f(n: int) = { local s[i in 0..<n] = s[-2] with s[-1] = 0; s };",
+            "f(n: int) = { s[i in 0..<4] = s[i - 1] with s[-n] = 0, s[0 - n] = 0; s };",
             E_GEN_MISSING_BOUNDARY,
         ),
         (
-            "f(n: int) = { local s[i in 0..<4] = s[i - 1] with s[-n] = 0, s[0 - n] = 0; s };",
-            E_GEN_MISSING_BOUNDARY,
-        ),
-        (
-            "f(m: int, n: int, k: int) = { local dp[i in 0..<m][j in 0..<n] = dp[i - 1][k]; dp };",
+            "f(m: int, n: int, k: int) = { dp[i in 0..<m][j in 0..<n] = dp[i - 1][k]; dp };",
             "E_GEN_UNVERSIONED_SELF_READ",
         ),
         (
-            "f(m: int, n: int, xs: [int]) = { local dp[i in 0..<m][j in 0..<n] = dp[xs[0]][j]; dp };",
+            "f(m: int, n: int, xs: [int]) = { dp[i in 0..<m][j in 0..<n] = dp[xs[0]][j]; dp };",
             "E_GEN_UNVERSIONED_SELF_READ",
         ),
         (
-            "f() = { local dp[i in 0..<4][j in 0..<4] = dp[0][j]; dp };",
+            "f() = { dp[i in 0..<4][j in 0..<4] = dp[0][j]; dp };",
             E_GEN_FORWARD_READ,
         ),
         (
-            "f(m: int, n: int) = { local dp[i in 0..<m][j in 0..<n] = dp[i - 1][j] with dp[-1] = 0; dp };",
+            "f(m: int, n: int) = { dp[i in 0..<m][j in 0..<n] = dp[i - 1][j] with dp[-1] = 0; dp };",
             E_GEN_MISSING_BOUNDARY,
         ),
         (
-            "f(m: int) = { local dp[i in 0..<4][j in 0..<m] = dp[i - 1][j] with dp[-1][0] = 0, dp[-1][1] = 0, dp[-1] = 0, dp[-1][j in 0..<m] = 0; dp };",
+            "f(m: int) = { dp[i in 0..<4][j in 0..<m] = dp[i - 1][j] with dp[-1][0] = 0, dp[-1][1] = 0, dp[-1] = 0, dp[-1][j in 0..<m] = 0; dp };",
             E_GEN_BOUNDARY_COLLISION,
         ),
         (
-            "f(a: int) = { local s[i in a..] = s[i - 1]; s };",
+            "f(a: int) = { s[i in a..] = s[i - 1]; s };",
             E_GEN_MISSING_BOUNDARY,
         ),
         (
-            "f(n: int, m: int, p: int, q: int) = { local d4[t in 0..<n][x in 0..<m][y in 0..<p][z in 0..<q] = d4[t - 1][x][y][z] with d4[-1][1][1][1] = 0, d4[-1][3][3][3] = 0, d4[-1][5][5][5] = 0, d4[-1][7][7][7] = 0, d4[-1][9][9][9] = 0, d4[-1][i in 5..<2][0][0] = 0; d4 };",
+            "f(n: int, m: int, p: int, q: int) = { d4[t in 0..<n][x in 0..<m][y in 0..<p][z in 0..<q] = d4[t - 1][x][y][z] with d4[-1][1][1][1] = 0, d4[-1][3][3][3] = 0, d4[-1][5][5][5] = 0, d4[-1][7][7][7] = 0, d4[-1][9][9][9] = 0, d4[-1][i in 5..<2][0][0] = 0; d4 };",
             E_GEN_MISSING_BOUNDARY,
         ),
     ] {

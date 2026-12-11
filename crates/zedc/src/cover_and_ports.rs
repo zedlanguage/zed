@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Args;
-use zed_driver::{JsonWriter, PackageConfig, SyntaxMode, compile_workspace_file};
+use zed_driver::{JsonWriter, PackageConfig, compile_workspace_file};
 use zed_intern::Interner;
 use zed_zir::{ApplyTarget, FuncId, NodeKind, RegionId, ZirModule};
 
@@ -80,11 +80,7 @@ pub(crate) fn push_child_regions(module: &ZirModule, kind: &NodeKind, stack: &mu
 
 /// Executes `zedc ports <file> [--json] [--dot-assign]`.
 pub(crate) fn cmd_ports(args: PortsArgs) -> Result<String> {
-    let mode = if args.dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
+    let mode = crate::syntax_mode_flag(args.dot_assign);
     let ws = compile_workspace_file(
         &args.file,
         PackageConfig {

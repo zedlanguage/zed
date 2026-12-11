@@ -440,8 +440,8 @@ fast_fma_equiv(a: f64, b: f64, c: f64) -> f64 = @equivalent if target::has_intri
 };
 
 main() -> (int, int, f64, int) = {
-    local r0, r1 = fast_pop_equiv(65535, "hello_tier");
-    local f = fast_fma_equiv(100000001.0, 99999999.0, -10000000000000000.0);
+    r0, r1 = fast_pop_equiv(65535, "hello_tier");
+    f = fast_fma_equiv(100000001.0, 99999999.0, -10000000000000000.0);
     (r0, r1, f, tier_invariant_add(3, 4))
 };
 "#;
@@ -527,7 +527,7 @@ fn t5a_fail_closed_security_signature_and_equivalent_guard() -> TestRes {
 
     for bad_q in [
         "main() -> int = if !target::has_intrinsic(\"math.fma\") { 1 } else { 0 };\n",
-        "main() -> int = { local s = target::intrinsics; 0 };\n",
+        "main() -> int = { s = target::intrinsics; 0 };\n",
     ] {
         let uq = compile_source("unguarded.zed", bad_q, CompileConfig::default())?;
         assert!(

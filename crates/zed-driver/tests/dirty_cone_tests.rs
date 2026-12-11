@@ -967,7 +967,7 @@ fn end_to_end_four_way_differential_parity_against_zed_program() -> TestResult {
 
         let zed_src = format!(
             "clamp(v: int) -> int = if v > 10 {{ 10 }} else {{ if v < 0 {{ 0 }} else {{ v }} }};\n\
-             main() -> int = {{ local x = {x}; local y = {y}; local a = x + 1; local b = x * 2; local c = clamp(y); local d = a + b + c; local e = c * 10; d + e }};\n"
+             main() -> int = {{ x = {x}; y = {y}; a = x + 1; b = x * 2; c = clamp(y); d = a + b + c; e = c * 10; d + e }};\n"
         );
         let rep = verify_differential(
             &format!("dirty_cone_wave_{epoch}"),

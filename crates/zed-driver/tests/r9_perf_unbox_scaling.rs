@@ -35,8 +35,8 @@ fn par_src(n: usize) -> String {
         "\
 scan_par(pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos {{ acc }} else {{
-        local np = if pos < 1000000 then pos + 1 else 1000000;
-        local hit = (pos > 3 &&& pos < 100) ||| pos == 7;
+        np = if pos < 1000000 then pos + 1 else 1000000;
+        hit = (pos > 3 &&& pos < 100) ||| pos == 7;
         scan_par(np, end_pos, if hit then (acc + 1) mod 256 else acc)
     }};
 
@@ -53,8 +53,8 @@ get_at(i: int[0..=1000000]) -> int[0..=255] | #outOfBounds =
 
 scan_typed(pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos {{ acc }} else {{
-        local b = get_at(pos) else #outOfBounds -> 32;
-        local np = if pos < 1000000 then pos + 1 else 1000000;
+        b = get_at(pos) else #outOfBounds -> 32;
+        np = if pos < 1000000 then pos + 1 else 1000000;
         scan_typed(np, end_pos, (acc + b) mod 256)
     }};
 

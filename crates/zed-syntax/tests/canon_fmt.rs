@@ -82,7 +82,7 @@ fn assert_canon_idempotent_with_mode(
     let out1 = format_source_canonical_with_mode(FileId(0), src, mode)
         .map_err(|e| format!("[{tag}] pass 1 ({mode:?}) failed: {e:?}\nsource:\n{src}"))?;
     assert_whitespace_hygiene(tag, &out1.formatted);
-    if mode == SyntaxMode::Legacy {
+    if mode == SyntaxMode::DotAssign {
         verify_formatted_ast_equality(FileId(0), src, &out1.formatted)
             .map_err(|e| format!("[{tag}] AST verification failed: {e}"))?;
     }
@@ -130,8 +130,8 @@ fn corpus_and_prelude_all_files_pass_ast_eq_and_idempotence() -> TestRes {
     let mut skipped_unparsed = 0usize;
     let tagged_files = corpus_files
         .into_iter()
-        .map(|p| (p, SyntaxMode::DotAssign))
-        .chain(prelude_files.into_iter().map(|p| (p, SyntaxMode::Legacy)));
+        .chain(prelude_files)
+        .map(|p| (p, SyntaxMode::DotAssign));
     for (path, mode) in tagged_files {
         let tag = path.display().to_string();
         let src = fs::read_to_string(&path)?;

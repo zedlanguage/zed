@@ -45,7 +45,7 @@ blowup_swap(n: int, m: int) -> int =
 
 @cost(work: O(n * m))
 blowup_shadow(n: int, m: int) -> int =
-    if n <= 0 { linear_loop(m) } else { local m = m * 2; blowup_shadow(n - 1, m) };
+    if n <= 0 { linear_loop(m) } else { m = m * 2; blowup_shadow(n - 1, m) };
 
 @cost(work: O(n * xs::len))
 blowup_coll(n: int, xs: [int]) -> int =
@@ -301,7 +301,7 @@ leak_infix(loc: int = callLocation) -> int = loc ~trace~ 1;
     let src_local_shadow = r#"
 leak_param(trace: int -> int, loc: int = callLocation) -> int = trace(loc);
 leak_local(loc: int = callLocation) -> int = {
-    local log = (x: int) -> x;
+    log = (x: int) -> x;
     log(loc)
 };
 leak_nested_fn(loc: int = callLocation) -> int = {
@@ -346,8 +346,8 @@ leak_nested_fn(loc: int = callLocation) -> int = {
 my_diag(pos: int) -> int = pos;
 
 compute(x: int, site: int = callLocation) -> int = {
-    local alias = site;
-    local direct = callLocation;
+    alias = site;
+    direct = callLocation;
     my_diag(alias);
     log(direct);
     helper(x, alias)
@@ -367,8 +367,8 @@ compute(x: int) -> int = helper(x);
     );
 
     // 5. Local untainting: rebinding `local site = x + 1` vs `x + 2` MUST produce distinct hashes!
-    let src_u1 = "f(x: int, site: int = callLocation) -> int = { local site = x + 1; site };\n";
-    let src_u2 = "f(x: int, site: int = callLocation) -> int = { local site = x + 2; site };\n";
+    let src_u1 = "f(x: int, site: int = callLocation) -> int = { site = x + 1; site };\n";
+    let src_u2 = "f(x: int, site: int = callLocation) -> int = { site = x + 2; site };\n";
     let p_u1 = parse_module(FileId(6), src_u1, &mut interner);
     let p_u2 = parse_module(FileId(7), src_u2, &mut interner);
     assert_ne!(
@@ -390,7 +390,7 @@ _ = 1;
 cycle_a(x: int) -> int = { cycle_b(x); x };
 cycle_b(x: int) -> int = { cycle_a(x); print(x); x };
 push_annot(out: int, x: int) -> int = {
-    local a = x;
+    a = x;
     @after(a) out <- x;
     0
 };
@@ -416,43 +416,43 @@ bad_erased_annot_push(out: int, x: int) -> int = push_annot(out, x) + cycle_a(x)
     // InitTarget::Names, nested taint/local_diag shadow pop, and inline diagnostic call.
     let src_hash_a = r#"
 f(x: int, site: int = callLocation) -> int = {
-    @erased local alias = site;
-    local s = loop {
+    @erased alias = site;
+    s = loop {
         initial acc = callLocation;
         while false;
         acc' = acc;
     };
-    local nested = {
-        local alias = x + 1;
+    nested = {
+        alias = x + 1;
         @diagnostic trace(p: int) -> int = p;
-        local inner = {
-            local trace = (p: int) -> p + 1;
+        inner = {
+            trace = (p: int) -> p + 1;
             trace(alias)
         };
         inner
     };
-    local pair = (1r, { @inline x + 1 }, trace(callLocation));
+    pair = (1r, { @inline x + 1 }, trace(callLocation));
     nested
 };
 "#;
     let src_hash_b = r#"
 f(x: int, site: int = callLocation) -> int = {
-    @erased local alias = site;
-    local s = loop {
+    @erased alias = site;
+    s = loop {
         initial acc = callLocation;
         while false;
         acc' = acc;
     };
-    local nested = {
-        local alias = x + 1;
+    nested = {
+        alias = x + 1;
         @diagnostic trace(p: int) -> int = p;
-        local inner = {
-            local trace = (p: int) -> p + 1;
+        inner = {
+            trace = (p: int) -> p + 1;
             trace(alias)
         };
         inner
     };
-    local pair = (2r, { @inline x + 1 }, trace(callLocation));
+    pair = (2r, { @inline x + 1 }, trace(callLocation));
     nested
 };
 "#;
@@ -473,8 +473,8 @@ f(x: int, site: int = callLocation) -> int = {
 struct Sink { tag: int }
 
 sink_push(out: Sink with push() with commutes(#all), x: int) -> int {
-    local a = x + 1;
-    @after(a) local b = a + 2;
+    a = x + 1;
+    @after(a) b = a + 2;
     out <- a;
     out <- b;
     b
@@ -513,32 +513,32 @@ Other.get(x: Secret) -> Secret = x;
 Other.get(x: Other) -> Other = x;
 
 leak_block(s: Secret) -> int {
-    local x = { ghost: 0 };
-    ({ local x = s; x }).ghost
+    x = { ghost: 0 };
+    ({ x = s; x }).ghost
 }
 
 leak_match_expr(s: Secret) -> int {
-    local x = { ghost: 0 };
+    x = { ghost: 0 };
     (match s { x -> x }).ghost
 }
 
 leak_match_body(s: Secret) -> int {
-    local x = { ghost: 0 };
+    x = { ghost: 0 };
     match s { x -> x.ghost }
 }
 
 leak_else_body(s: Secret) -> int {
-    local x = { ghost: 0 };
+    x = { ghost: 0 };
     s else #err(x) -> x.ghost
 }
 
 leak_else_expr(s: Secret) -> int {
-    local x = { ghost: 0 };
+    x = { ghost: 0 };
     (s else #err(x) -> x).ghost
 }
 
 leak_for_body(xs: [Secret]) -> [int] {
-    local x = { ghost: 0 };
+    x = { ghost: 0 };
     for x in xs { x.ghost }
 }
 
@@ -547,7 +547,7 @@ leak_overload(s: Secret) -> int = pick(s).ghost;
 leak_method_overload(o: Other, s: Secret) -> int = o.get(s).ghost;
 
 leak_shadow_closure(s: Secret) -> int {
-    local make_other = (y: Secret) -> y;
+    make_other = (y: Secret) -> y;
     make_other(s).ghost
 }
 
@@ -557,19 +557,19 @@ leak_shadow_nested_fn(s: Secret) -> int {
 }
 
 leak_pat_variants(s: Secret, xs: [Secret]) -> int {
-    local x = { ghost: 0 };
-    local a = match s { (x is Secret) -> x.ghost };
-    local b = match xs { [head, ..rest] -> head.ghost };
-    local c = match s { Secret(val: v) -> v };
-    local d = match s { { val: } -> val };
-    local e = match s { #ok(val:) -> val };
+    x = { ghost: 0 };
+    a = match s { (x is Secret) -> x.ghost };
+    b = match xs { [head, ..rest] -> head.ghost };
+    c = match s { Secret(val: v) -> v };
+    d = match s { { val: } -> val };
+    e = match s { #ok(val:) -> val };
     a + b + c + d + e
 }
 
 ok_anon_and_no_binder(o: Other) -> int {
-    local r = { ghost: 1 };
-    local m = match 1 { 1 -> o, _ -> o };
-    local el = o else #err -> o;
+    r = { ghost: 1 };
+    m = match 1 { 1 -> o, _ -> o };
+    el = o else #err -> o;
     r.ghost + m.ghost + el.ghost
 }
 "#;
@@ -781,7 +781,7 @@ struct Secret { val: int, ghost: int }
 
 @erased
 bad_direct_annot_push(out: int, x: int) -> int {
-    local a = x;
+    a = x;
     @after(a) out <- x;
     0
 }
@@ -799,7 +799,7 @@ bad_direct_stmt_indexed_key() -> int {
 }
 
 leak_annot_push(out: int, s: Secret) -> int {
-    local a = 0;
+    a = 0;
     @after(a) out <- s.ghost;
     0
 }
@@ -812,7 +812,7 @@ leak_annot_indexed(s: Secret) -> int {
 leak_stmt_keys(out: int, s: Secret) -> int {
     dp[i in 0..<s.ghost] = i with dp[s.ghost] = 0;
     out[s.ghost] <- 1;
-    local lp = loop {
+    lp = loop {
         initial a[s.ghost] = 0;
         while false;
         a' = a;
@@ -862,7 +862,7 @@ Other.pick(s: Other) -> Other = s;
 leak_ufcs_collision(o: Other, s: Secret) -> int = o.get(s).ghost;
 
 leak_local_shadow_method(o: Other, s: Secret) -> int {
-    local pick = (x: Secret) -> x;
+    pick = (x: Secret) -> x;
     o.pick(s).ghost
 }
 "#;
@@ -884,29 +884,29 @@ leak_local_shadow_method(o: Other, s: Secret) -> int {
     // must untaint and shadow diagnostic erasure in semantic AST digests.
     let src_h1 = r#"
 f(v: int, xs: [int], site: int = callLocation) -> int {
-    local a = match v {
+    a = match v {
         trace -> trace(1),
         (x is int) -> x,
         [h, ..rest] -> h,
         { k: } -> k,
         #ok(p:) -> p
     };
-    local b = v else #err(site) -> site + 1;
-    local c = for site in xs { site + 1 };
+    b = v else #err(site) -> site + 1;
+    c = for site in xs { site + 1 };
     a + b
 }
 "#;
     let src_h2 = r#"
 f(v: int, xs: [int], site: int = callLocation) -> int {
-    local a = match v {
+    a = match v {
         trace -> trace(2),
         (x is int) -> x,
         [h, ..rest] -> h,
         { k: } -> k,
         #ok(p:) -> p
     };
-    local b = v else #err(site) -> site + 2;
-    local c = for site in xs { site + 2 };
+    b = v else #err(site) -> site + 2;
+    c = for site in xs { site + 2 };
     a + b
 }
 "#;

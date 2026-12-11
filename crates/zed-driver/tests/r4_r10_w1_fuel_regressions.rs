@@ -33,9 +33,9 @@ type TestRes = Result<(), Box<dyn Error>>;
 
 const BURN_ALLOC_HELPER: &str = r#"
 burn_alloc(k: int) -> int = {
-    local res = loop i {
+    res = loop i {
         while i < k;
-        initial xs = [[0, 1]];
+        initial .xs = [[0, 1]];
         xs' = xs ++ [[i, i + 1]];
     };
     res.xs.len
@@ -206,7 +206,7 @@ main() -> int = if (sp(3, 4) else #fuelExhausted -> false) { 1 } else { 0 };
             "splice_block_operand_of_par_and_fuel_1",
             r#"
 @fuel(1) sp(a: int, b: int) -> bool | #fuelExhausted =
-    ({ local v = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] }); (v[0] else #outOfBounds -> 0) > 0 } &&& true);
+    ({ v = [1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] }); (v[0] else #outOfBounds -> 0) > 0 } &&& true);
 main() -> int = if (sp(3, 4) else #fuelExhausted -> false) { 1 } else { 0 };
 "#,
             "int:0",
@@ -233,7 +233,7 @@ main() -> int = if (sp(3, 4) else #fuelExhausted -> false) { 1 } else { 0 };
             "ctrl_splice_hoisted_local_before_par_and_fuel_1",
             r#"
 @fuel(1) sp(a: int, b: int) -> bool | #fuelExhausted = {
-    local ok = ([1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] })[0] else #outOfBounds -> 0) > 0;
+    ok = ([1, 2].splice({ 0 -> [#set(a)], 1 -> [#set(b)] })[0] else #outOfBounds -> 0) > 0;
     ok &&& true
 };
 main() -> int = if (sp(3, 4) else #fuelExhausted -> false) { 1 } else { 0 };
@@ -269,12 +269,12 @@ fn r4_r10_u1_par_bool_theta_loops_and_post_trip_4way() -> TestRes {
     let p1_and = r#"
 @fuel(3) lo_and(n: int) -> bool | #fuelExhausted =
     ({
-        local r = loop i { while i < n; initial s = 0; s' = s + i; };
+        r = loop i { while i < n; initial .s = 0; s' = s + i; };
         r.s >= 0
     } &&& true);
 @fuel(20) hi_and(n: int) -> bool | #fuelExhausted =
     ({
-        local r = loop i { while i < n; initial s = 0; s' = s + i; };
+        r = loop i { while i < n; initial .s = 0; s' = s + i; };
         r.s >= 0
     } &&& true);
 main() -> int =
@@ -286,7 +286,7 @@ main() -> int =
     let p1_or = r#"
 @fuel(3) lo_or(n: int) -> bool | #fuelExhausted =
     (false ||| {
-        local r = loop i { while i < n; initial s = 0; s' = s + i; };
+        r = loop i { while i < n; initial .s = 0; s' = s + i; };
         r.s >= 0
     });
 main() -> int = if (lo_or(10) else #fuelExhausted -> false) { 1 } else { 0 };
@@ -298,14 +298,14 @@ main() -> int = if (lo_or(10) else #fuelExhausted -> false) { 1 } else { 0 };
     let p2_inf = r#"
 @fuel(5) inf_and(n: int) -> bool | #fuelExhausted =
     ({
-        local live = [n, n + 1];
-        local r = loop i { while true; initial s = live.len; s' = s + 1; };
+        live = [n, n + 1];
+        r = loop i { while true; initial .s = live.len; s' = s + 1; };
         r.s > 0
     } &&& true);
 @fuel(5) inf_or(n: int) -> bool | #fuelExhausted =
     (false ||| {
-        local live = [n, n + 2];
-        local r = loop i { while true; initial s = live.len; s' = s + 1; };
+        live = [n, n + 2];
+        r = loop i { while true; initial .s = live.len; s' = s + 1; };
         r.s > 0
     });
 main() -> int =
@@ -320,8 +320,8 @@ main() -> int =
         r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local _ = ((g(n - 1) else #fuelExhausted -> 1) > 0) &&& (burn_alloc(128) > 0);
+        live = [n, n + 1];
+        _ = ((g(n - 1) else #fuelExhausted -> 1) > 0) &&& (burn_alloc(128) > 0);
         live.len
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -333,8 +333,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
         r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local _ = ((g(n - 1) else #fuelExhausted -> 0) > 0) ||| (burn_alloc(128) > 0);
+        live = [n, n + 1];
+        _ = ((g(n - 1) else #fuelExhausted -> 0) > 0) ||| (burn_alloc(128) > 0);
         live.len
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -348,8 +348,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
         r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local _ = ({{ local _ = (g(n - 1) else #fuelExhausted -> 0); burn_alloc(128) > 0 }} &&& true);
+        live = [n, n + 1];
+        _ = ({{ _ = (g(n - 1) else #fuelExhausted -> 0); burn_alloc(128) > 0 }} &&& true);
         live.len
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -364,8 +364,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 unfueled_and(f: (int) -> bool, n: int) -> bool = f(n) &&& (burn_alloc(128) > 0);
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local _ = unfueled_and((x: int) -> (g(x - 1) else #fuelExhausted -> 1) > 0, n);
+        live = [n, n + 1];
+        _ = unfueled_and((x: int) -> (g(x - 1) else #fuelExhausted -> 1) > 0, n);
         live.len
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -383,8 +383,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 unfueled_or(f: (int) -> bool, n: int) -> bool = f(n) ||| (burn_alloc(128) > 0);
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local _ = unfueled_or((x: int) -> (g(x - 1) else #fuelExhausted -> 0) > 0, n);
+        live = [n, n + 1];
+        _ = unfueled_or((x: int) -> (g(x - 1) else #fuelExhausted -> 0) > 0, n);
         live.len
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -403,9 +403,9 @@ main() -> int = g(5) else #fuelExhausted -> -2;
     let frame_and_atom = r#"
 @fuel(3) with_closure_and_atom(n: int) -> bool | #boom | #fuelExhausted =
     if n <= 0 { true } else {
-        local live = [n, n + 1];
-        local chk = (k: int) -> (live[0] else #outOfBounds -> 0) == k;
-        local step = (chk(n) &&& with_closure_and_atom(n - 1));
+        live = [n, n + 1];
+        chk = (k: int) -> (live[0] else #outOfBounds -> 0) == k;
+        step = (chk(n) &&& with_closure_and_atom(n - 1));
         if n == 2 { (#boom &&& step) } else { step }
     };
 @fuel(3) short_or_atom(flag: bool) -> bool | #boom | #fuelExhausted =
@@ -453,8 +453,8 @@ fn r4_r10_u2_all_8_callback_join_prims_unmaskable_post_trip_kills() -> TestRes {
                 r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local _ = Seq(n - 1).sliceByKey((x: int) -> (g(x) else #fuelExhausted -> live[0]), 0..=100);
+        live = [n, n + 1];
+        _ = Seq(n - 1).sliceByKey((x: int) -> (g(x) else #fuelExhausted -> live[0]), 0..=100);
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -468,8 +468,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
                 r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1, n + 2];
-        local _ = Seq(n - 1, n).sortBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        live = [n, n + 1, n + 2];
+        _ = Seq(n - 1, n).sortBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -483,8 +483,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
                 r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local _ = Seq(n - 1, n).chunkBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        live = [n, n + 1];
+        _ = Seq(n - 1, n).chunkBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -498,8 +498,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
                 r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local _ = [n - 1, n].scan(0, (a: int, x: int) -> a + (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0), #sequential);
+        live = [n, n + 1];
+        _ = [n - 1, n].scan(0, (a: int, x: int) -> a + (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0), #sequential);
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -513,8 +513,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
                 r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local _ = Set(n - 1, n).discardTopDown((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0) >= 0).len;
+        live = [n, n + 1];
+        _ = Set(n - 1, n).discardTopDown((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0) >= 0).len;
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -528,8 +528,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
                 r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local _ = [n - 1, n].group((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        live = [n, n + 1];
+        _ = [n - 1, n].group((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -543,9 +543,9 @@ main() -> int = g(5) else #fuelExhausted -> -2;
                 r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local src = Map((n - 1, n));
-        local _ = reindex(src, k -> k + 10, (_k, v) -> (g(v - 1) else #fuelExhausted -> live[0])).len;
+        live = [n, n + 1];
+        src = Map((n - 1, n));
+        _ = reindex(src, k -> k + 10, (_k, v) -> (g(v - 1) else #fuelExhausted -> live[0])).len;
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -559,10 +559,10 @@ main() -> int = g(5) else #fuelExhausted -> -2;
                 r#"{BURN_ALLOC_HELPER}
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
-        local live = [n, n + 1];
-        local lhs = Map((1, n - 1));
-        local rhs = Map((1, n));
-        local _ = lhs.join3(
+        live = [n, n + 1];
+        lhs = Map((1, n - 1));
+        rhs = Map((1, n));
+        _ = lhs.join3(
             rhs, #keep, #keep, #keep,
             (va: int) -> va,
             (_k: int, va: int, _vb: int) -> (g(va) else #fuelExhausted -> live[0]),
@@ -612,7 +612,7 @@ main() -> int = match (f(5, true) else #badVec(xs) -> xs.len else #fuelExhausted
 @cryptosafe
 @fuel(2) g(s: bool with taint(#secret)) -> bool | #badVec([int]) | #fuelExhausted =
     (#badVec([1, 2, 3]) &&& (if s { true } else { false }) &&& ({
-        local r = loop i { while i < 10; initial acc = 0; acc' = acc + i; };
+        r = loop i { while i < 10; initial .acc = 0; acc' = acc + i; };
         r.acc >= 0
     }));
 main() -> int = match (g(true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
@@ -630,7 +630,7 @@ main() -> int = match (g(true) else #badVec(xs) -> xs.len else #fuelExhausted ->
 @cryptosafe
 @fuel(2) fwd_local(n: int, s: bool with taint(#secret)) -> bool | #badVec([int]) | #fuelExhausted =
     if n <= 0 { s } else {
-        local box_v: bool | #badVec([int]) = #badVec([n, n + 1, n + 2]);
+        box_v: bool | #badVec([int]) = #badVec([n, n + 1, n + 2]);
         box_v &&& fwd_local(n - 1, s)
     };
 main() -> (int, int, int, int) = (
@@ -660,7 +660,7 @@ main() -> (int, int, int, int) = (
 @cryptosafe
 @fuel(5) both_ok(n: int, s: bool with taint(#secret)) -> bool | #fuelExhausted =
     if n <= 0 { s } else {
-        local _ = (s &&& !s);
+        _ = (s &&& !s);
         s ||| both_ok(n - 1, s)
     };
 main() -> int = if (both_ok(2, true) else #fuelExhausted -> false) { 1 } else { 0 };
@@ -702,13 +702,13 @@ fn r4_r10_u1_frame_callable_defined_inside_inline_par_bool_lane() -> TestRes {
     let src = r#"
 @fuel(6) f(n: int) -> bool | #fuelExhausted =
     if n <= 0 { false } else {
-        local live = [n, n + 1];
-        f(n - 1) &&& { local chk = (k: int) -> (live[0] else #outOfBounds -> 0) == k; chk(n) }
+        live = [n, n + 1];
+        f(n - 1) &&& { chk = (k: int) -> (live[0] else #outOfBounds -> 0) == k; chk(n) }
     };
 @fuel(6) h(n: int) -> bool | #fuelExhausted =
     if n <= 0 { false } else {
-        local live = [n, n + 1];
-        h(n - 1) ||| { local chk = (k: int) -> (live[0] else #outOfBounds -> 0) == k + 100; chk(n) }
+        live = [n, n + 1];
+        h(n - 1) ||| { chk = (k: int) -> (live[0] else #outOfBounds -> 0) == k + 100; chk(n) }
     };
 main() -> int =
     (if (f(3) else #fuelExhausted -> true) { 1 } else { 0 })
@@ -742,8 +742,8 @@ fn r4_r12_u1_full_scan_ledger_scope_released_after_combine() -> TestRes {
 @cryptosafe
 @fuel(2) f(n: int, s: bool with taint(#secret)) -> bool | #badVec([int]) | #fuelExhausted =
     if n <= 0 { s } else {
-        local a = (#badVec([n, n + 1, n + 2]) &&& s);
-        local b = f(n - 1, s);
+        a = (#badVec([n, n + 1, n + 2]) &&& s);
+        b = f(n - 1, s);
         a &&& b
     };
 main() -> (int, int) = (
@@ -763,7 +763,7 @@ main() -> (int, int) = (
 @cryptosafe
 @fuel(2) g(s: bool with taint(#secret)) -> bool | #badVec([int]) | #fuelExhausted =
     (#badVec([1, 2, 3]) &&& (#badVec([4, 5]) &&& s) &&& ({
-        local r = loop i { while i < 10; initial acc = 0; acc' = acc + i; };
+        r = loop i { while i < 10; initial .acc = 0; acc' = acc + i; };
         r.acc >= 0
     }));
 main() -> int = match (g(true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
@@ -776,9 +776,9 @@ main() -> int = match (g(true) else #badVec(xs) -> xs.len else #fuelExhausted ->
 @cryptosafe
 @fuel(2) f(n: int, s: bool with taint(#secret)) -> bool | #fuelExhausted =
     if n <= 0 { s } else {
-        local live = [n, n + 1];
-        local q = if n > 1 { local tmp = [n, n]; (s &&& !s) ||| (tmp.len > 5) } else { s };
-        local r = f(n - 1, s);
+        live = [n, n + 1];
+        q = if n > 1 { tmp = [n, n]; (s &&& !s) ||| (tmp.len > 5) } else { s };
+        r = f(n - 1, s);
         (q ||| r) &&& (live.len > 0)
     };
 main() -> (int, int) = (

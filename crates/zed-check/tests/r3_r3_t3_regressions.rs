@@ -112,7 +112,7 @@ f(s: Set(Map(int, int))) -> Set(Map(int, int)) =
 by_type(m: Map(int, int | Map(int, int))) -> Map(int, int | Map(int, int)) =
     discardTopDown(m, (k, _v) -> k is int);
 main() -> Map(int, int | Map(int, int)) = {
-    local m: Map(int, int | Map(int, int)) = Map((1, Map((2, 3))), (2, 9));
+    m: Map(int, int | Map(int, int)) = Map((1, Map((2, 3))), (2, 9));
     by_type(m)
 };
 ";
@@ -200,7 +200,7 @@ f(m: Map(int, Tree)) -> Any = discardTopDown(m, (k: int | (int, int), _v: Any) -
 fn wildcard_tuple_atom_slots_cover_inter_diff_mu_any_neg() {
     // 1. `Inter` with loose atom propagates `#boom` in kernel & ZIR.
     let inter_boom = "\
-f(x: ((int, int | #boom) & (int, Any))) -> int | #boom = { local a, _ = x; a };
+f(x: ((int, int | #boom) & (int, Any))) -> int | #boom = { a, _ = x; a };
 main() -> int | #boom = f((42, #boom));
 ";
     let mut interner = Interner::new();
@@ -220,7 +220,7 @@ main() -> int | #boom = f((42, #boom));
 
     // 2. `Inter` narrowing away loose atom (`(int, int | #boom) & (int, int)`) stays pure int.
     let inter_pure = "\
-f(x: ((int, int | #boom) & (int, int))) -> int = { local a, _ = x; a };
+f(x: ((int, int | #boom) & (int, int))) -> int = { a, _ = x; a };
 main() -> int = f((42, 7));
 ";
     assert_eq!(eval_src(inter_pure), Value::Int(Int::from(42)));
@@ -228,13 +228,13 @@ main() -> int = f((42, 7));
     // 3. `Diff`, `Mu`, `Neg`-filtered `Inter`, and `!bool` / `Any` slot checks.
     let compound_src = "\
 type RecPair = (int, int | #boom) | (int, RecPair);
-f_diff(x: ((int, int | #boom) \\ (bool, bool))) -> int | #boom = { local a, _ = x; a };
-f_mu(x: RecPair) -> int | #boom = { local a, _ = x; a };
-f_neg_inter(x: ((int, int | #boom) & !(bool, bool))) -> int | #boom = { local a, _ = x; a };
-f_any_slot(x: (int, Any)) -> int | #_ = { local a, _ = x; a };
-f_any_inter(x: ((int, int | #boom) & Any)) -> int | #boom = { local a, _ = x; a };
-f_neg_slot(x: (int, !int)) -> int | #_ = { local a, _ = x; a };
-f_shared(x: ((int, int) | (int, int))) -> int = { local a, _ = x; a };
+f_diff(x: ((int, int | #boom) \\ (bool, bool))) -> int | #boom = { a, _ = x; a };
+f_mu(x: RecPair) -> int | #boom = { a, _ = x; a };
+f_neg_inter(x: ((int, int | #boom) & !(bool, bool))) -> int | #boom = { a, _ = x; a };
+f_any_slot(x: (int, Any)) -> int | #_ = { a, _ = x; a };
+f_any_inter(x: ((int, int | #boom) & Any)) -> int | #boom = { a, _ = x; a };
+f_neg_slot(x: (int, !int)) -> int | #_ = { a, _ = x; a };
+f_shared(x: ((int, int) | (int, int))) -> int = { a, _ = x; a };
 main() -> (int | #boom, int | #boom, int | #boom, int | #_, int | #boom, int | #_, int) = (
     f_diff((1, #boom)),
     f_mu((2, #boom)),

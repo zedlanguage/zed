@@ -854,7 +854,7 @@ fn r7_04_multi_unit_parenthesized_interp_shim_in_if_match_and_binop_4way_parity(
         .linked_source
         .as_deref()
         .ok_or("expected linked source")?;
-    assert!(linked.contains("({ local Utf8String("));
+    assert!(linked.contains("({ Utf8String("));
     let rep = verify_differential(
         "r7_04_interp_parens_linked",
         linked,
@@ -882,7 +882,7 @@ fn r7_a05_multi_unit_punned_call_and_record_overloads_4way_parity() -> TestRes {
             "apply_int(m: (int) -> int, v: int) -> int = m(v);\n",
             "wrap_rec() -> { m: (int) -> int } = { m: };\n",
             "run() -> int = {\n",
-            "    local r = wrap_rec();\n",
+            "    r = wrap_rec();\n",
             "    apply_int(m:, v: 41) + (r.m)(9)\n",
             "};\n",
         ),

@@ -252,8 +252,11 @@ fn legacy_annotated_block_locals_keep_local_negative_control() -> TestRes {
     let plain = plain_fmt_roundtrip(src, SyntaxMode::Legacy)?;
     assert!(plain.contains("local x = 1;"), "{plain}");
     assert!(plain.contains("local dp[i in 0..<3] = i;"), "{plain}");
-    let legacy_default = format_source_canonical(FileId(0), src)?;
-    assert!(legacy_default.formatted.contains("local x = 1;"));
+    let dot_default = format_source_canonical(FileId(0), src);
+    assert!(
+        matches!(dot_default, Err(CanonicalFormatError::ParseFailed(_))),
+        "default DotAssign mode must reject retired block `local`: {dot_default:?}"
+    );
     Ok(())
 }
 

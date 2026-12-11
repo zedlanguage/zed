@@ -67,11 +67,7 @@ pub(crate) fn cmd_diff_with_options(args: DiffArgs, extra: DiffExtraOptions) -> 
     let (old_path, new_path) = resolve_diff_paths(&args.old, args.new.as_deref())?;
     let (_, old_src) = read_source(&old_path)?;
     let (_, new_src) = read_source(&new_path)?;
-    let mode = if args.dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
+    let mode = crate::syntax_mode_flag(args.dot_assign);
     let changes = compute_semantic_diff(&old_src, &new_src, mode)?;
     let old_spec = extract_module_spec(&old_path.display().to_string(), &old_src, mode).ok();
     let new_spec = extract_module_spec(&new_path.display().to_string(), &new_src, mode).ok();

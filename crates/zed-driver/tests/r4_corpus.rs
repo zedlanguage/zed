@@ -318,14 +318,14 @@ decode_loop(bs: Bytes, i: int, n: int, d: Dec, out: [int]) -> [int] =
     if i >= n {{
         out
     }} else {{
-        local c = bs[i] else #outOfBounds -> 0;
+        c = bs[i] else #outOfBounds -> 0;
         if c == 37 {{
-            local b1 = bs[i + 1] else #outOfBounds -> 0;
-            local b2 = bs[i + 2] else #outOfBounds -> 0;
-            local byte = hex_val(b1) * 16 + hex_val(b2);
+            b1 = bs[i + 1] else #outOfBounds -> 0;
+            b2 = bs[i + 2] else #outOfBounds -> 0;
+            byte = hex_val(b1) * 16 + hex_val(b2);
             if d.need == 0 {{
                 if byte < 128 {{
-                    local out2 = if is_valid_scalar(byte) {{ out.push(byte) }} else {{ out }};
+                    out2 = if is_valid_scalar(byte) {{ out.push(byte) }} else {{ out }};
                     decode_loop(bs, i + 3, n, Dec(need: 0, cp: 0, min_cp: 0), out2)
                 }} else if byte < 192 {{
                     decode_loop(bs, i + 3, n, Dec(need: 0, cp: 0, min_cp: 0), out)
@@ -339,9 +339,9 @@ decode_loop(bs: Bytes, i: int, n: int, d: Dec, out: [int]) -> [int] =
                     decode_loop(bs, i + 3, n, Dec(need: 0, cp: 0, min_cp: 0), out)
                 }}
             }} else {{
-                local cp2 = d.cp * 64 + (byte mod 64);
+                cp2 = d.cp * 64 + (byte mod 64);
                 if d.need == 1 {{
-                    local out2 = if cp2 >= d.min_cp && is_valid_scalar(cp2) {{ out.push(cp2) }} else {{ out }};
+                    out2 = if cp2 >= d.min_cp && is_valid_scalar(cp2) {{ out.push(cp2) }} else {{ out }};
                     decode_loop(bs, i + 3, n, Dec(need: 0, cp: 0, min_cp: 0), out2)
                 }} else {{
                     decode_loop(bs, i + 3, n, Dec(need: d.need - 1, cp: cp2, min_cp: d.min_cp), out)
@@ -362,16 +362,16 @@ decode_all(lines: [Bytes], idx: int, acc: [[int]]) -> [[int]] =
     if idx >= lines.len {{
         acc
     }} else {{
-        local cur = lines[idx] else #outOfBounds -> Bytes();
+        cur = lines[idx] else #outOfBounds -> Bytes();
         decode_all(lines, idx + 1, acc.push(decode_bytes(cur)))
     }};
 
 main() -> ([[int]], int) = {{
-    local inputs = [
+    inputs = [
         {bytes_exprs}
     ];
-    local decoded = decode_all(inputs, 0, []);
-    local bad_atom_check = (strict_decode_byte(128) else #invalidUtf8 -> 77)
+    decoded = decode_all(inputs, 0, []);
+    bad_atom_check = (strict_decode_byte(128) else #invalidUtf8 -> 77)
         + (strict_decode_byte(65) else #invalidUtf8 -> 0);
     (decoded, bad_atom_check)
 }};
@@ -444,8 +444,8 @@ combine_splits(tbl: Map(int, Cell), w: int, i: int, k: int, acc: Cell) -> Cell =
     if k >= w {{
         acc
     }} else {{
-        local c1 = tbl[cell_key(k, i)] else #notFound -> no_cell();
-        local c2 = tbl[cell_key(w - k, i + k)] else #notFound -> no_cell();
+        c1 = tbl[cell_key(k, i)] else #notFound -> no_cell();
+        c2 = tbl[cell_key(w - k, i + k)] else #notFound -> no_cell();
         combine_splits(tbl, w, i, k + 1, or_cell(acc, join2(c1, c2)))
     }};
 
@@ -453,13 +453,13 @@ fill_row(s: [int], n: int, w: int, i: int, tbl: Map(int, Cell), s_cnt: int) -> (
     if i > n - w {{
         (tbl, s_cnt)
     }} else {{
-        local cell = if w == 1 {{
-            local tok = s[i] else #outOfBounds -> 0;
+        cell = if w == 1 {{
+            tok = s[i] else #outOfBounds -> 0;
             leaf_cell(tok)
         }} else {{
             combine_splits(tbl, w, i, 1, no_cell())
         }};
-        local next_cnt = if cell.s {{ s_cnt + 1 }} else {{ s_cnt }};
+        next_cnt = if cell.s {{ s_cnt + 1 }} else {{ s_cnt }};
         fill_row(s, n, w, i + 1, tbl.set(cell_key(w, i), cell), next_cnt)
     }};
 
@@ -467,20 +467,20 @@ fill_widths(s: [int], n: int, w: int, tbl: Map(int, Cell), s_cnt: int) -> (Map(i
     if w > n {{
         (tbl, s_cnt)
     }} else {{
-        local row = fill_row(s, n, w, 0, tbl, s_cnt);
+        row = fill_row(s, n, w, 0, tbl, s_cnt);
         fill_widths(s, n, w + 1, row[0], row[1])
     }};
 
 run_case(raw: Utf8String, toks: [int]) -> Utf8String = {{
-    local n = toks.len;
+    n = toks.len;
     if n == 0 {{
         "unbalanced 0 ${{raw}}"
     }} else {{
-        local res = fill_widths(toks, n, 1, Map(), 0);
-        local tbl = res[0];
-        local cnt = res[1];
-        local top = tbl[cell_key(n, 0)] else #notFound -> no_cell();
-        local lbl = if top.s {{ "balanced" }} else {{ "unbalanced" }};
+        res = fill_widths(toks, n, 1, Map(), 0);
+        tbl = res[0];
+        cnt = res[1];
+        top = tbl[cell_key(n, 0)] else #notFound -> no_cell();
+        lbl = if top.s {{ "balanced" }} else {{ "unbalanced" }};
         "${{lbl}} ${{cnt}} ${{raw}}"
     }}
 }};
@@ -489,12 +489,12 @@ run_all(cases: [(Utf8String, [int])], idx: int, acc: [Utf8String]) -> [Utf8Strin
     if idx >= cases.len {{
         acc
     }} else {{
-        local c = cases[idx] else #outOfBounds -> ("", []);
+        c = cases[idx] else #outOfBounds -> ("", []);
         run_all(cases, idx + 1, acc.push(run_case(c[0], c[1])))
     }};
 
 main() -> [Utf8String] = {{
-    local cases = [
+    cases = [
         {cyk_cases}
     ];
     run_all(cases, 0, [])
@@ -544,8 +544,8 @@ min_neighbor(v: int, label: [int], edges: [Edge], ei: int, best: int) -> int =
     if ei >= edges.len {
         best
     } else {
-        local e = edges[ei] else #outOfBounds -> Edge(a: 0, b: 0);
-        local cand = if e.a == v {
+        e = edges[ei] else #outOfBounds -> Edge(a: 0, b: 0);
+        cand = if e.a == v {
             label[e.b] else #outOfBounds -> best
         } else if e.b == v {
             label[e.a] else #outOfBounds -> best
@@ -559,13 +559,13 @@ step_labels(v: int, n: int, label: [int], edges: [Edge], out: [int]) -> [int] =
     if v >= n {
         out
     } else {
-        local cur = label[v] else #outOfBounds -> v;
-        local lo = min_neighbor(v, label, edges, 0, cur);
+        cur = label[v] else #outOfBounds -> v;
+        lo = min_neighbor(v, label, edges, 0, cur);
         step_labels(v + 1, n, label, edges, out.push(lo))
     };
 
 fix_labels(n: int, label: [int], edges: [Edge]) -> [int] = {
-    local next = step_labels(0, n, label, edges, []);
+    next = step_labels(0, n, label, edges, []);
     if next == label { label } else { fix_labels(n, next, edges) }
 };
 
@@ -573,7 +573,7 @@ components_fix(n: int, edges: [Edge]) -> [int] =
     fix_labels(n, init_labels(0, n, []), edges);
 
 find_root(parent: [int], x: int) -> int = {
-    local p = parent[x] else #outOfBounds -> x;
+    p = parent[x] else #outOfBounds -> x;
     if p == x { x } else { find_root(parent, p) }
 };
 
@@ -584,10 +584,10 @@ apply_edges_uf(parent: [int], edges: [Edge], ei: int) -> [int] =
     if ei >= edges.len {
         parent
     } else {
-        local e = edges[ei] else #outOfBounds -> Edge(a: 0, b: 0);
-        local ra = find_root(parent, e.a);
-        local rb = find_root(parent, e.b);
-        local next_p = if ra == rb {
+        e = edges[ei] else #outOfBounds -> Edge(a: 0, b: 0);
+        ra = find_root(parent, e.a);
+        rb = find_root(parent, e.b);
+        next_p = if ra == rb {
             parent
         } else if ra < rb {
             parent.set(rb, ra) else #outOfBounds -> parent
@@ -612,7 +612,7 @@ max_node(edges: [Edge], i: int, best: int) -> int =
     if i >= edges.len {{
         best
     }} else {{
-        local e = edges[i] else #outOfBounds -> Edge(a: -1, b: -1);
+        e = edges[i] else #outOfBounds -> Edge(a: -1, b: -1);
         max_node(edges, i + 1, max(best, max(e.a, e.b)))
     }};
 
@@ -620,7 +620,7 @@ count_roots(label: [int], v: int, n: int, acc: int) -> int =
     if v >= n {{
         acc
     }} else {{
-        local cur = label[v] else #outOfBounds -> -1;
+        cur = label[v] else #outOfBounds -> -1;
         count_roots(label, v + 1, n, if cur == v {{ acc + 1 }} else {{ acc }})
     }};
 
@@ -628,21 +628,21 @@ answer_queries(label: [int], qs: [(int, int)], i: int, acc: [Utf8String]) -> [Ut
     if i >= qs.len {{
         acc
     }} else {{
-        local q = qs[i] else #outOfBounds -> (0, 0);
-        local la = label[q[0]] else #outOfBounds -> q[0];
-        local lb = label[q[1]] else #outOfBounds -> q[1];
-        local yn = if la == lb {{ "yes" }} else {{ "no" }};
+        q = qs[i] else #outOfBounds -> (0, 0);
+        la = label[q[0]] else #outOfBounds -> q[0];
+        lb = label[q[1]] else #outOfBounds -> q[1];
+        yn = if la == lb {{ "yes" }} else {{ "no" }};
         answer_queries(label, qs, i + 1, acc.push("${{q[0]}} ${{q[1]}} ${{yn}}"))
     }};
 
 main() -> [Utf8String] = {{
-    local edges = [{edges_lit}];
-    local qs = [{queries_lit}];
-    local n = max_node(edges, 0, -1) + 1;
-    local lbl_fix = components_fix(n, edges);
-    local lbl_uf = components_uf(n, edges);
-    local same_labels = if lbl_fix == lbl_uf {{ 1 }} else {{ 0 }};
-    local roots = count_roots(lbl_uf, 0, n, 0) * same_labels;
+    edges = [{edges_lit}];
+    qs = [{queries_lit}];
+    n = max_node(edges, 0, -1) + 1;
+    lbl_fix = components_fix(n, edges);
+    lbl_uf = components_uf(n, edges);
+    same_labels = if lbl_fix == lbl_uf {{ 1 }} else {{ 0 }};
+    roots = count_roots(lbl_uf, 0, n, 0) * same_labels;
     answer_queries(lbl_uf, qs, 0, []).push("components ${{roots}}")
 }};
 "#

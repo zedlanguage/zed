@@ -141,7 +141,7 @@ float_proj(a: f64, b: f64) -> f64 = a;
 
     // P0-3C: `surface_wf` walks Block.stmts, Index, BinOp::Div, guarded Match, and `@law` ret_ty!
     let src_wf = r#"
-@ensure({ local y = x.refine(x > 0); true })
+@ensure({ y = x.refine(x > 0); true })
 ensure_block_refine(x: int) -> int = x;
 
 @ensure(xs[x.refine(x > 0)] == 0)
@@ -149,7 +149,7 @@ ensure_index_refine(xs: [int], x: int) -> int = x;
 
 @law
 block_div_zero(x: int) -> bool = {
-    local y = 1 / x;
+    y = 1 / x;
     true
 };
 
@@ -268,7 +268,7 @@ add_v1(a: int, b: int) -> int = a + b;
 add_v2(a: int, b: int) -> int = a + b;
 
 capture_hazard(x: int, y: int) -> int = {
-    local add_v2 = 99;
+    add_v2 = 99;
     add_v1(x, y)
 };
 
@@ -277,11 +277,11 @@ match_shadow(z: int) -> int = match z {
 };
 
 in_loop_and_for() -> int = {
-    local a = loop {
+    a = loop {
         initial k = add_v1(1, 2);
         break;
     };
-    local b = for i in [add_v1(3, 4)] { i };
+    b = for i in [add_v1(3, 4)] { i };
     a
 };
 "#;

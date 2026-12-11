@@ -29,79 +29,79 @@ fn eval_src(src: &str) -> Result<Value, Box<dyn Error>> {
 fn end_to_end_collections_check_zir_rc_and_kernel_execution() -> TestRes {
     let src = r#"
 test_vec(v: Vec(int)) -> int = {
-    local v1 = v.push(40);
-    local v2 = v1.set(0, 100) else #outOfBounds -> v1;
-    local v3 = v2 ++ [50, 60];
-    local s = v3.slice(0, 4);
-    local last = match s.pop() { (_, x) -> x, #empty -> 0 };
-    local a = [10, 20, 30];
-    local total_elem = a[1];
-    local miss_elem = v3[9] else #outOfBounds -> 7;
+    v1 = v.push(40);
+    v2 = v1.set(0, 100) else #outOfBounds -> v1;
+    v3 = v2 ++ [50, 60];
+    s = v3.slice(0, 4);
+    last = match s.pop() { (_, x) -> x, #empty -> 0 };
+    a = [10, 20, 30];
+    total_elem = a[1];
+    miss_elem = v3[9] else #outOfBounds -> 7;
     total_elem + miss_elem + len(v3) + v3.len + s.count + last
 };
 
 test_map() -> int = {
-    local empty_m = Map();
-    local e_miss = empty_m[1] else #notFound -> 5;
-    local p = (2, 200);
-    local m0 = Map((1, 100), p);
-    local m1 = m0.set(3, 300);
-    local m2 = m1.remove(2);
-    local hit = m2[3] else #notFound -> 0;
-    local hit_g = m2.get(1) else #notFound -> 0;
-    local miss = m2[2] else #notFound -> 11;
-    local ks = m2.keys;
-    local vs = m2.values;
-    local has3 = if 3 in m2 { 1 } else { 0 };
-    local no2 = if 2 not in m2 { 1 } else { 0 };
-    local has1 = if m2.contains(1) { 1 } else { 0 };
-    local eq_m = if m2 == Map((1, 100), (3, 300)) { 1 } else { 0 };
+    empty_m = Map();
+    e_miss = empty_m[1] else #notFound -> 5;
+    p = (2, 200);
+    m0 = Map((1, 100), p);
+    m1 = m0.set(3, 300);
+    m2 = m1.remove(2);
+    hit = m2[3] else #notFound -> 0;
+    hit_g = m2.get(1) else #notFound -> 0;
+    miss = m2[2] else #notFound -> 11;
+    ks = m2.keys;
+    vs = m2.values;
+    has3 = if 3 in m2 { 1 } else { 0 };
+    no2 = if 2 not in m2 { 1 } else { 0 };
+    has1 = if m2.contains(1) { 1 } else { 0 };
+    eq_m = if m2 == Map((1, 100), (3, 300)) { 1 } else { 0 };
     e_miss + hit + hit_g + miss + len(m2) + m2.count + ks.len + vs.len + has3 + no2 + has1 + eq_m
 };
 
 test_set() -> int = {
-    local s0 = Set(1, 2);
-    local s1 = s0.insert(3);
-    local s2 = s1.remove(1);
-    local s3 = Set(2, 4);
-    local su = s2.union(s3);
-    local si = s2.inter(s3);
-    local sd = s2.diff(s3);
-    local in_ok = if 4 in su { 1 } else { 0 };
-    local not_in = if 9 not in su { 1 } else { 0 };
-    local has2 = if si.contains(2) { 1 } else { 0 };
-    local hit = s2[3] else #notFound -> 0;
-    local miss = s2[9] else #notFound -> 6;
-    local eq_s = if Set(3, 2) == s2 { 1 } else { 0 };
+    s0 = Set(1, 2);
+    s1 = s0.insert(3);
+    s2 = s1.remove(1);
+    s3 = Set(2, 4);
+    su = s2.union(s3);
+    si = s2.inter(s3);
+    sd = s2.diff(s3);
+    in_ok = if 4 in su { 1 } else { 0 };
+    not_in = if 9 not in su { 1 } else { 0 };
+    has2 = if si.contains(2) { 1 } else { 0 };
+    hit = s2[3] else #notFound -> 0;
+    miss = s2[9] else #notFound -> 6;
+    eq_s = if Set(3, 2) == s2 { 1 } else { 0 };
     len(su) + su.count + si.len + sd.len + in_ok + not_in + has2 + hit + miss + eq_s
 };
 
 test_bytes() -> int = {
-    local b0 = Bytes(10, 20, 30);
-    local b1 = Bytes(40, 50);
-    local b2 = b0 ++ b1;
-    local b3 = b0.concat(b1);
-    local sl = b2.slice(1, 4);
-    local g0 = b2[0] else #outOfBounds -> 0;
-    local g1 = sl.get(2) else #outOfBounds -> 0;
-    local gm = b2[99] else #outOfBounds -> 9;
-    local eq_b = if b2 == b3 { 1 } else { 0 };
-    local lt_b = if b0 < b1 { 1 } else { 0 };
+    b0 = Bytes(10, 20, 30);
+    b1 = Bytes(40, 50);
+    b2 = b0 ++ b1;
+    b3 = b0.concat(b1);
+    sl = b2.slice(1, 4);
+    g0 = b2[0] else #outOfBounds -> 0;
+    g1 = sl.get(2) else #outOfBounds -> 0;
+    gm = b2[99] else #outOfBounds -> 9;
+    eq_b = if b2 == b3 { 1 } else { 0 };
+    lt_b = if b0 < b1 { 1 } else { 0 };
     len(b2) + sl.len + g0 + g1 + gm + eq_b + lt_b
 };
 
 test_range(r_bound: Range(int[0..=5])) -> int = {
-    local r = 10..=20;
-    local r_ex = 0..<5;
-    local r_open = 100..;
-    local sl = r.slice(2, 6);
-    local in_r = if 15 in r { 1 } else { 0 };
-    local out_r = if 99 not in r { 1 } else { 0 };
-    local in_o = if 500 in r_open { 1 } else { 0 };
-    local hit = r[2] else #outOfBounds -> 0;
-    local hit_g = r.get(4) else #outOfBounds -> 0;
-    local miss = r[11] else #outOfBounds -> 3;
-    local eq_r = if (0..=4) == (0..=4) { 1 } else { 0 };
+    r = 10..=20;
+    r_ex = 0..<5;
+    r_open = 100..;
+    sl = r.slice(2, 6);
+    in_r = if 15 in r { 1 } else { 0 };
+    out_r = if 99 not in r { 1 } else { 0 };
+    in_o = if 500 in r_open { 1 } else { 0 };
+    hit = r[2] else #outOfBounds -> 0;
+    hit_g = r.get(4) else #outOfBounds -> 0;
+    miss = r[11] else #outOfBounds -> 3;
+    eq_r = if (0..=4) == (0..=4) { 1 } else { 0 };
     len(r) + r_ex.len + sl.len + r_bound.len + in_r + out_r + in_o + hit + hit_g + miss + eq_r
 };
 
@@ -286,45 +286,45 @@ fn collection_methods_puns_atom_bubbling_and_error_edges() -> TestRes {
     //    `any` indexing, intersection of int intervals, and atom bubbling through all ops.
     let ok_src = r#"
 test_methods(xs: Vec(int), m: Map(int, int), s: Set(int), b: Bytes, r: Range(int[0..=5])) -> int = {
-    local a = [10, 20];
-    local a1 = a.push(30);
-    local a2 = a1.set(0, 99);
-    local a_tot = a2[0];
-    local p = (2, 200);
-    local x = 7;
-    local m_pun = Map((1, 100), p:);
-    local s_pun = Set(x:);
-    local has_r = if r.contains(3) { 1 } else { 0 };
+    a = [10, 20];
+    a1 = a.push(30);
+    a2 = a1.set(0, 99);
+    a_tot = a2[0];
+    p = (2, 200);
+    x = 7;
+    m_pun = Map((1, 100), p:);
+    s_pun = Set(x:);
+    has_r = if r.contains(3) { 1 } else { 0 };
     a_tot + a2.len + a2.len() + xs.count() + m.len() + m.count() + m.keys().len() + m.values().len()
         + s.len() + s.count() + b.len() + b.count() + r.len() + r.count()
         + m_pun.len() + s_pun.len() + has_r
 };
 
 test_bubble(cond: bool, bm: int[0..=2] ->? int, dyn_v: Any, iv: int[0..=10] & int[5..=15]) -> int = {
-    local mv = if cond { Map((1, 10)) } else { #none };
-    local sv = if cond { Set(1, 2) } else { #none };
-    local bv = if cond { Bytes(1, 2) } else { #none };
-    local av = if cond { [1, 2] } else { #none };
-    local rv = if cond { 0..=4 } else { #none };
-    local e = if cond { 1 } else { #none };
-    local b_b = Bytes(e);
-    local g1 = mv[1] else _ -> 0;
-    local g2 = av[0] else _ -> 0;
-    local g3 = (av.push(3)).len() else _ -> 0;
-    local g3b = av.len else _ -> 0;
-    local g4 = (av ++ [4]).len() else _ -> 0;
-    local g5 = (bv ++ Bytes(3)).len() else _ -> 0;
-    local g6 = (sv.insert(3)).len() else _ -> 0;
-    local g7 = (rv.slice(0, 2)).len() else _ -> 0;
-    local g8 = (av.set(e, 99)).len() else _ -> 0;
-    local g9 = bv.get(e) else _ -> 0;
-    local g10 = (b_b.len()) else _ -> 0;
-    local g11 = rv.get(e) else _ -> 0;
+    mv = if cond { Map((1, 10)) } else { #none };
+    sv = if cond { Set(1, 2) } else { #none };
+    bv = if cond { Bytes(1, 2) } else { #none };
+    av = if cond { [1, 2] } else { #none };
+    rv = if cond { 0..=4 } else { #none };
+    e = if cond { 1 } else { #none };
+    b_b = Bytes(e);
+    g1 = mv[1] else _ -> 0;
+    g2 = av[0] else _ -> 0;
+    g3 = (av.push(3)).len() else _ -> 0;
+    g3b = av.len else _ -> 0;
+    g4 = (av ++ [4]).len() else _ -> 0;
+    g5 = (bv ++ Bytes(3)).len() else _ -> 0;
+    g6 = (sv.insert(3)).len() else _ -> 0;
+    g7 = (rv.slice(0, 2)).len() else _ -> 0;
+    g8 = (av.set(e, 99)).len() else _ -> 0;
+    g9 = bv.get(e) else _ -> 0;
+    g10 = (b_b.len()) else _ -> 0;
+    g11 = rv.get(e) else _ -> 0;
     _ = (1 in sv) else _ -> false;
     _ = (sv.union(sv)).len() else _ -> 0;
     _ = dyn_v[0] else _ -> 0;
-    local hit_tot = bm.get(1) else _ -> 0;
-    local miss_bm = bm.get(9) else _ -> 0;
+    hit_tot = bm.get(1) else _ -> 0;
+    miss_bm = bm.get(9) else _ -> 0;
     iv + hit_tot + miss_bm + g1 + g2 + g3 + g3b + g4 + g5 + g6 + g7 + g8 + g9 + g10 + g11
 };
 
@@ -373,7 +373,7 @@ e20(v: [int]) -> [int] = v ++ "str";
 e21(b: Bytes) -> Bytes = b ++ [1];
 e22() -> int = (#none)[0];
 e23(x: int) -> bool = x in "abc";
-e24(cond: bool) -> Map(int, int) = { local p = if cond { (1, 2) } else { #err }; Map(p) };
+e24(cond: bool) -> Map(int, int) = { p = if cond { (1, 2) } else { #err }; Map(p) };
 e25(r: Range(int[10..=20])) -> int = r[-1];
 e26() -> bool = #none in (0..=5);
 "#;
@@ -389,24 +389,24 @@ fn data_atoms_range_ordinal_and_user_type_shadowing_regressions() -> TestRes {
     //    typecheck WITHOUT failure-atom stripping and execute with exact kernel parity.
     let atom_src = r#"
 test_atoms(r_hi: Range(int[10..=20])) -> int = {
-    local s: Set(#red | #blue) = Set(#red, #blue);
-    local s2 = s.insert(#green).remove(#red);
-    local in_s = if #blue in s2 && #red not in s2 && s2.contains(#green) { 1 } else { 0 };
-    local s_hit = match s2[#blue] { #blue -> 10, _ -> 0 };
+    s: Set(#red | #blue) = Set(#red, #blue);
+    s2 = s.insert(#green).remove(#red);
+    in_s = if #blue in s2 && #red not in s2 && s2.contains(#green) { 1 } else { 0 };
+    s_hit = match s2[#blue] { #blue -> 10, _ -> 0 };
 
-    local m: Map(#red | #blue, #ok | #err) = Map((#red, #ok), (#blue, #err));
-    local m2 = m.set(#green, #ok).remove(#red);
-    local in_m = if #green in m2 && #red not in m2 && m2.contains(#blue) { 1 } else { 0 };
-    local m_hit = match m2[#green] { #ok -> 20, _ -> 0 };
-    local m_get = match m2.get(#blue) { #err -> 30, _ -> 0 };
+    m: Map(#red | #blue, #ok | #err) = Map((#red, #ok), (#blue, #err));
+    m2 = m.set(#green, #ok).remove(#red);
+    in_m = if #green in m2 && #red not in m2 && m2.contains(#blue) { 1 } else { 0 };
+    m_hit = match m2[#green] { #ok -> 20, _ -> 0 };
+    m_get = match m2.get(#blue) { #err -> 30, _ -> 0 };
 
-    local arr = [#red].push(#blue);
-    local arr2 = arr.set(0, #green);
-    local a_hit = match arr2[0] { #green -> 40, _ -> 0 };
+    arr = [#red].push(#blue);
+    arr2 = arr.set(0, #green);
+    a_hit = match arr2[0] { #green -> 40, _ -> 0 };
 
-    local r0 = r_hi[0] else #outOfBounds -> -1;
-    local r_oob = (10..=20)[11] else #outOfBounds -> 5;
-    local r_open = (100..)[5] else #outOfBounds -> 0;
+    r0 = r_hi[0] else #outOfBounds -> -1;
+    r_oob = (10..=20)[11] else #outOfBounds -> 5;
+    r_open = (100..)[5] else #outOfBounds -> 0;
     in_s + s_hit + in_m + m_hit + m_get + a_hit + r0 + r_oob + r_open
 };
 

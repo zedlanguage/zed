@@ -799,10 +799,10 @@ main() -> int {
 
 #[test]
 fn default_check_config_enforces_uniform_blocks_and_legacy_opt_out_works() -> TestRes {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
-    let unmasked_src = "\
+    assert_eq!(CheckConfig::default(), CheckConfig::DOT_ASSIGN);
+    let exposed_with_bare_src = "\
 compute(n: int) -> int {
-  a = n + 1;
+  .a = n + 1;
   b = a * 2;
   b + 3
 }
@@ -813,15 +813,25 @@ main() -> int {
     assert!(
         verify_differential(
             "r6_elab_default_reject",
-            unmasked_src,
+            exposed_with_bare_src,
             &OracleConfig::default()
         )
         .is_err()
     );
+    let legacy_unmasked_src = "\
+compute(n: int) -> int {
+  a = n + 1;
+  b = a * 2;
+  b + 3
+}
+main() -> int {
+  compute(10)
+}
+";
     let mut i_leg = Interner::new();
     let (p_leg, _, t_leg) = check_module_source_with_config(
         FileId(0),
-        unmasked_src,
+        legacy_unmasked_src,
         &mut i_leg,
         CheckConfig::LEGACY_BLOCKS,
     );
@@ -829,16 +839,16 @@ main() -> int {
 
     let migrated_src = "\
 compute(n: int) -> int {
-  local a = n + 1;
-  local b = a * 2;
+  a = n + 1;
+  b = a * 2;
   b + 3
 }
 mk(n: int) {
-  a = n + 1;
-  b = a * 2;
+  .a = n + 1;
+  .b = a * 2;
 }
 main() -> int {
-  local r = mk(10);
+  r = mk(10);
   compute(10) + r.a + r.b
 }
 ";

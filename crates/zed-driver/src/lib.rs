@@ -264,7 +264,7 @@ pub fn compile_source(
     source: &str,
     config: CompileConfig,
 ) -> Result<CompiledUnit, DriverError> {
-    compile_source_with_mode(file_name, source, config, zed_syntax::SyntaxMode::Legacy)
+    compile_source_with_mode(file_name, source, config, zed_syntax::SyntaxMode::DotAssign)
 }
 
 /// Runs the full 4-way differential oracle under an explicit [`zed_syntax::SyntaxMode`].

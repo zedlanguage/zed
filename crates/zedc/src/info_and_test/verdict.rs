@@ -243,7 +243,7 @@ impl UnitKeys {
 
 /// Build the production alpha-ZIR test verdict index for a checked unit.
 pub fn bench_verdict_index(unit: &CompiledUnit) -> anyhow::Result<impl Sized + use<>> {
-    UnitKeys::new(unit, SyntaxMode::Legacy, zed_driver::DEFAULT_STACK_LIMIT)
+    UnitKeys::new(unit, SyntaxMode::DotAssign, zed_driver::DEFAULT_STACK_LIMIT)
 }
 
 /// Prepare real on-disk pass records and return the lookup for the last case.

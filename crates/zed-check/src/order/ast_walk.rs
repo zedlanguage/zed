@@ -436,7 +436,7 @@ f(n: int) -> int = {
     w = loop t { initial x = 0; initial w::frames[t - 1].x = 1; dp[k in 0..<n] = k with dp[0] = 0; hist'[t] <- x; msg = \"r=${{ return 7; }}\"; until t >= n; };
     if pb { return 1, 2; } else { 0 }
 };
-g1(u: int) -> int = f(u:); g2(u: int) -> int = 1.abs(u:); g3(u: int) -> int = { local h() -> int = 0; 0 };
+g1(u: int) -> int = f(u:); g2(u: int) -> int = 1.abs(u:); g3(u: int) -> int = { h() -> int = 0; 0 };
 ";
         let mut interner = Interner::new();
         let (parsed, resolved, _) = crate::check_module_source(FileId(0), src, &mut interner);

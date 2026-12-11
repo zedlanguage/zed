@@ -96,24 +96,24 @@ sum_tail(n: int, acc: int) -> int =
     if n <= 0 { acc } else { sum_tail(n - 1, acc + n) };
 
 contify_branch(n: int, tag: Utf8String) -> (int, Utf8String) = {
-    local finish = (v: int) -> (v.clamp(0, 100), tag);
+    finish = (v: int) -> (v.clamp(0, 100), tag);
     if n < 0 { finish(-n * 10) } else { finish(n * 3) }
 };
 
 main() -> (int, int, int, int, int, (int, Utf8String), f64, Pair) = {
-    local it = Item(x: 4);
-    local it2 = it with { x = 10 };
-    local sh_sum = score_shape({ kind: #circle, r: 3 })
+    it = Item(x: 4);
+    it2 = it with { x = 10 };
+    sh_sum = score_shape({ kind: #circle, r: 3 })
         + score_shape({ kind: #rect, w: 4, h: 5 })
         + score_shape({ kind: #sq, s: 6 })
         + score_shape({ kind: #dot, p: 2 });
-    local ev_val = apply_event(apply_event(apply_event(10, #add(5)), #mul(2)), #note("zed"));
-    local prel_val = gcd(48, 18) + lcm(12, 18) + pow_int(2, 8)
+    ev_val = apply_event(apply_event(apply_event(10, #add(5)), #mul(2)), #note("zed"));
+    prel_val = gcd(48, 18) + lcm(12, 18) + pow_int(2, 8)
         + unwrap_or(#none, 9) + result_or(#err("bad"), 11)
         + ordering_to_int(compare(9, 4).flip_ordering());
-    local t_sum = sum_tail(30, 0);
-    local c_out = contify_branch(-15, "clamped");
-    local swapped = Pair(first: it.norm(), second: it2.norm()).swap_pair();
+    t_sum = sum_tail(30, 0);
+    c_out = contify_branch(-15, "clamped");
+    swapped = Pair(first: it.norm(), second: it2.norm()).swap_pair();
     (it.norm(), it2.norm(), sh_sum, ev_val, prel_val + t_sum, c_out, identity(-0.0), swapped)
 };
 "#;
@@ -283,8 +283,8 @@ bounded_gcd(a: int, b: int) -> int = gcd(a, b).clamp(1, 50);
 import util.{Metric, bump, tail_sum, bounded_gcd};
 
 main() -> (int, int, Utf8String) = {
-    local m = Metric(label: "ok").bump(5).bump(7);
-    local finish = (v: int) -> (v + bounded_gcd(144, 60), m.total, m.label);
+    m = Metric(label: "ok").bump(5).bump(7);
+    finish = (v: int) -> (v + bounded_gcd(144, 60), m.total, m.label);
     finish(tail_sum(100000, 0))
 };
 "#,
@@ -367,12 +367,12 @@ sum_loop(n: int, acc: int) -> int =
     if n <= 0 { acc } else { sum_loop(n - 1, acc + n) };
 
 run_join(val: int) -> int = {
-    local k = (u: int) -> u * 2 + 1;
+    k = (u: int) -> u * 2 + 1;
     if val < 0 { k(-val) } else { k(val) }
 };
 
 main() -> int = {
-    local p = Vec2(x: 3, y: 4);
+    p = Vec2(x: 3, y: 4);
     sum_loop(p.x + p.y, 0) + run_join(p.x) + clamp(99, 0, 10)
 };
 "#;
@@ -384,12 +384,12 @@ sum_loop(steps: int, total: int) -> int =
     if steps <= 0 { total } else { sum_loop(steps - 1, total + steps) };
 
 run_join(input: int) -> int = {
-    local cont = (z: int) -> z * 2 + 1;
+    cont = (z: int) -> z * 2 + 1;
     if input < 0 { cont(-input) } else { cont(input) }
 };
 
 main() -> int = {
-    local pt = Vec2(x: 3, y: 4);
+    pt = Vec2(x: 3, y: 4);
     sum_loop(pt.x + pt.y, 0) + run_join(pt.x) + clamp(99, 0, 10)
 };
 "#;

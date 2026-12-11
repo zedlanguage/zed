@@ -347,7 +347,7 @@ fn live_debug_replay_continue_and_nan_origin() -> Result<()> {
 #[test]
 fn canonical_fmt_and_three_way_semantic_merge_driver() -> Result<()> {
     let dir = TempDir::new("fmt_merge")?;
-    let orig = "add(a:int,b:int)->int={local s=a+b;s};\n";
+    let orig = "add(a:int,b:int)->int={s=a+b;s};\n";
     let broken_src = "bad(x: int) -> = ;;;\n";
     dir.write("tree/good.zed", orig)?;
     dir.write("tree/broken.zed", broken_src)?;

@@ -45,7 +45,7 @@ pub struct PackageConfig {
     pub verify_pins: bool,
     /// Capability grant enforcement policy across loaded units (`AllNonPrelude` by default).
     pub grant_policy: GrantPolicy,
-    /// Surface syntax mode (`Legacy` by default, or `DotAssign`).
+    /// Surface syntax mode (`DotAssign` by default, or `Legacy`).
     pub syntax_mode: SyntaxMode,
     /// Middle-end optimization level for the linked unit (`Release` by default).
     pub middle_end: crate::MiddleEndLevel,
@@ -58,7 +58,7 @@ impl Default for PackageConfig {
             stage_limits: StageLimits::default(),
             verify_pins: false,
             grant_policy: GrantPolicy::AllNonPrelude,
-            syntax_mode: SyntaxMode::Legacy,
+            syntax_mode: SyntaxMode::DotAssign,
             middle_end: crate::MiddleEndLevel::default(),
         }
     }

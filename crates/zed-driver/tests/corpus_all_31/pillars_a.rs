@@ -261,14 +261,14 @@ json_line_ok(open_b: int, close_b: int, trailing_comma: bool) -> bool =
     (open_b == close_b) && !trailing_comma;
 
 main() -> (int, int) = {
-    local ok0 = if json_line_ok(2, 2, false) { 1 } else { 0 };
-    local ok1 = if json_line_ok(3, 3, false) { 1 } else { 0 };
-    local ok2 = if json_line_ok(1, 1, true) { 1 } else { 0 };
-    local ok3 = if json_line_ok(0, 0, false) { 1 } else { 0 };
-    local ok4 = if json_line_ok(1, 0, false) { 1 } else { 0 };
-    local ok5 = if json_line_ok(1, 1, true) { 1 } else { 0 };
-    local ok6 = if json_line_ok(0, 0, false) { 1 } else { 0 };
-    local valid = ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6;
+    ok0 = if json_line_ok(2, 2, false) { 1 } else { 0 };
+    ok1 = if json_line_ok(3, 3, false) { 1 } else { 0 };
+    ok2 = if json_line_ok(1, 1, true) { 1 } else { 0 };
+    ok3 = if json_line_ok(0, 0, false) { 1 } else { 0 };
+    ok4 = if json_line_ok(1, 0, false) { 1 } else { 0 };
+    ok5 = if json_line_ok(1, 1, true) { 1 } else { 0 };
+    ok6 = if json_line_ok(0, 0, false) { 1 } else { 0 };
+    valid = ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6;
     (valid, 7 - valid)
 };
 "#;
@@ -291,22 +291,22 @@ pub(super) fn verify_pillar_10_staged_regex() -> TestRes {
 in_rng(c: int, lo: int, hi: int) -> bool = (c >= lo) && (c <= hi);
 
 match_hhmm(sep: int, len: int, c0: int, c1: int, c2: int, c3: int, c4: int) -> bool = {
-    local h_ok = (in_rng(c0, 48, 49) && in_rng(c1, 48, 57))
+    h_ok = (in_rng(c0, 48, 49) && in_rng(c1, 48, 57))
         || ((c0 == 50) && in_rng(c1, 48, 51));
-    local m_ok = in_rng(c3, 48, 53) && in_rng(c4, 48, 57);
+    m_ok = in_rng(c3, 48, 53) && in_rng(c4, 48, 57);
     (len == 5) && h_ok && (c2 == sep) && m_ok
 };
 
 main() -> int = {
-    local b0 = if match_hhmm(58, 5, 48, 48, 58, 48, 48) { 1 } else { 0 };
-    local b1 = if match_hhmm(58, 5, 50, 51, 58, 53, 57) { 2 } else { 0 };
-    local b2 = if match_hhmm(58, 5, 50, 52, 58, 48, 48) { 4 } else { 0 };
-    local b3 = if match_hhmm(58, 5, 49, 57, 58, 54, 48) { 8 } else { 0 };
-    local b4 = if match_hhmm(58, 4, 57, 58, 51, 48, 0) { 16 } else { 0 };
-    local b5 = if match_hhmm(58, 5, 48, 57, 58, 51, 48) { 32 } else { 0 };
-    local b6 = if match_hhmm(58, 6, 49, 50, 58, 51, 52) { 64 } else { 0 };
-    local b7 = if match_hhmm(58, 5, 50, 97, 58, 48, 48) { 128 } else { 0 };
-    local b8 = if match_hhmm(58, 0, 0, 0, 0, 0, 0) { 256 } else { 0 };
+    b0 = if match_hhmm(58, 5, 48, 48, 58, 48, 48) { 1 } else { 0 };
+    b1 = if match_hhmm(58, 5, 50, 51, 58, 53, 57) { 2 } else { 0 };
+    b2 = if match_hhmm(58, 5, 50, 52, 58, 48, 48) { 4 } else { 0 };
+    b3 = if match_hhmm(58, 5, 49, 57, 58, 54, 48) { 8 } else { 0 };
+    b4 = if match_hhmm(58, 4, 57, 58, 51, 48, 0) { 16 } else { 0 };
+    b5 = if match_hhmm(58, 5, 48, 57, 58, 51, 48) { 32 } else { 0 };
+    b6 = if match_hhmm(58, 6, 49, 50, 58, 51, 52) { 64 } else { 0 };
+    b7 = if match_hhmm(58, 5, 50, 97, 58, 48, 48) { 128 } else { 0 };
+    b8 = if match_hhmm(58, 0, 0, 0, 0, 0, 0) { 256 } else { 0 };
     b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8
 };
 "#;
@@ -570,14 +570,14 @@ apply_tx(bal: int, delta: int, ok: bool) -> (int, bool, int) =
     };
 
 main() -> (int, int, int, int) = {
-    local a1, aok1, _ = apply_tx(0, 100, true);
-    local a2, aok2, _ = apply_tx(a1, -30, aok1);
-    local a3, _, _ = apply_tx(a2, -60, aok2);
-    local b1, bok1, _ = apply_tx(0, 50, true);
-    local _, bok2, bshort = apply_tx(b1, -80, bok1);
-    local c1, cok1, _ = apply_tx(0, 10, true);
-    local c2, _, _ = apply_tx(c1, -10, cok1);
-    local fails = if bok2 { 0 } else { 1 };
+    a1, aok1, _ = apply_tx(0, 100, true);
+    a2, aok2, _ = apply_tx(a1, -30, aok1);
+    a3, _, _ = apply_tx(a2, -60, aok2);
+    b1, bok1, _ = apply_tx(0, 50, true);
+    _, bok2, bshort = apply_tx(b1, -80, bok1);
+    c1, cok1, _ = apply_tx(0, 10, true);
+    c2, _, _ = apply_tx(c1, -10, cok1);
+    fails = if bok2 { 0 } else { 1 };
     (a3, c2, fails, bshort)
 };
 "#;

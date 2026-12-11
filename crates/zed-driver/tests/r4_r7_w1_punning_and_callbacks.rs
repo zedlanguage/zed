@@ -90,9 +90,9 @@ main() -> (int, int, int) = (
             "punned_record_field_mutual_scc",
             r#"
 @fuel(2) ping_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { pong_fc: }; local f = r.pong_fc; f(n - 1) };
+    if n <= 0 { 0 } else { r = { pong_fc: }; f = r.pong_fc; f(n - 1) };
 @fuel(2) pong_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { ping_fc: }; local f = r.ping_fc; f(n - 1) };
+    if n <= 0 { 0 } else { r = { ping_fc: }; f = r.ping_fc; f(n - 1) };
 main() -> (int, int, int) = (
     ping_fc(2) else #fuelExhausted -> -1,
     ping_fc(3) else #fuelExhausted -> -2,
@@ -151,9 +151,9 @@ main() -> int = ping_fc(2) else #fuelExhausted -> -1;
             "punned_record_field_fuel_mismatch",
             r#"
 @fuel(1) ping_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { pong_fc: }; local f = r.pong_fc; f(n - 1) };
+    if n <= 0 { 0 } else { r = { pong_fc: }; f = r.pong_fc; f(n - 1) };
 @fuel(5) pong_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { ping_fc: }; local f = r.ping_fc; f(n - 1) };
+    if n <= 0 { 0 } else { r = { ping_fc: }; f = r.ping_fc; f(n - 1) };
 main() -> int = ping_fc(2) else #fuelExhausted -> -1;
 "#,
         ),
@@ -161,9 +161,9 @@ main() -> int = ping_fc(2) else #fuelExhausted -> -1;
             "punned_record_field_partial_fuel",
             r#"
 @fuel(2) ping_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { pong_fc: }; local f = r.pong_fc; f(n - 1) };
+    if n <= 0 { 0 } else { r = { pong_fc: }; f = r.pong_fc; f(n - 1) };
 pong_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { ping_fc: }; local f = r.ping_fc; f(n - 1) };
+    if n <= 0 { 0 } else { r = { ping_fc: }; f = r.ping_fc; f(n - 1) };
 main() -> int = ping_fc(2) else #fuelExhausted -> -1;
 "#,
         ),
@@ -201,7 +201,7 @@ fn r4_r7_u3_punned_record_ctor_indirect_and_lambda_default_rejected() -> TestRes
             r#"
 @fuel(1) g(n: int) -> int | #fuelExhausted =
     if n < 0 { g(n + 1) } else {
-        rec(k: int) -> int = { local r = { rec: }; local f = r.rec; if k <= 0 { 0 } else { f(k - 1) + 1 } };
+        rec(k: int) -> int = { r = { rec: }; f = r.rec; if k <= 0 { 0 } else { f(k - 1) + 1 } };
         rec(n)
     };
 main() -> int = g(500) else #fuelExhausted -> -1;
@@ -213,7 +213,7 @@ main() -> int = g(500) else #fuelExhausted -> -1;
 struct Holder { rec: int -> int }
 @fuel(1) g(n: int) -> int | #fuelExhausted =
     if n < 0 { g(n + 1) } else {
-        rec(k: int) -> int = { local h = Holder(rec:); local f = h.rec; if k <= 0 { 0 } else { f(k - 1) + 1 } };
+        rec(k: int) -> int = { h = Holder(rec:); f = h.rec; if k <= 0 { 0 } else { f(k - 1) + 1 } };
         rec(n)
     };
 main() -> int = g(500) else #fuelExhausted -> -1;
@@ -225,7 +225,7 @@ main() -> int = g(500) else #fuelExhausted -> -1;
 @fuel(1) g(n: int) -> int | #fuelExhausted =
     if n < 0 { g(n + 1) } else {
         rec(k: int) -> int = {
-            local ap = (rec: int -> int, x: int) -> rec(x);
+            ap = (rec: int -> int, x: int) -> rec(x);
             if k <= 0 { 0 } else { ap(rec:, k - 1) + 1 }
         };
         rec(n)
@@ -250,8 +250,8 @@ main() -> int = g(500) else #fuelExhausted -> -1;
 struct WrapA { a: int -> int }
 @fuel(1) g(n: int) -> int | #fuelExhausted =
     if n < 0 { g(n + 1) } else {
-        a(k: int) -> int = { local r = { b: }; local f = r.b; if k <= 0 { 0 } else { f(k - 1) + 1 } };
-        b(k: int) -> int = { local h = WrapA(a:); local f = h.a; if k <= 0 { 0 } else { f(k - 1) + 1 } };
+        a(k: int) -> int = { r = { b: }; f = r.b; if k <= 0 { 0 } else { f(k - 1) + 1 } };
+        b(k: int) -> int = { h = WrapA(a:); f = h.a; if k <= 0 { 0 } else { f(k - 1) + 1 } };
         a(n)
     };
 main() -> int = g(500) else #fuelExhausted -> -1;
@@ -393,7 +393,7 @@ use_rec(r: { pong_fc: int -> int | #fuelExhausted }, x: int) -> int | #fuelExhau
 @fuel(2) ping_fc(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else { use_rec({ pong_fc: }, n - 1) };
 @fuel(2) pong_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { ping_fc: }; match r { { ping_fc: f } -> f(n - 1) } };
+    if n <= 0 { 0 } else { r = { ping_fc: }; match r { { ping_fc: f } -> f(n - 1) } };
 main() -> (int, int) = (
     pong_fc(true) else #fuelExhausted -> -1,
     ping_fc(3) else #fuelExhausted -> -2
@@ -519,7 +519,7 @@ main() -> int = g(500) else #fuelExhausted -> -1;
             r#"
 @fuel(1) g(n: int) -> int | #fuelExhausted =
     if n < 0 { g(n + 1) } else {
-        rec(k: int) -> int = if k <= 0 { 0 } else { local v = @after(k) rec(k - 1); v + 1 };
+        rec(k: int) -> int = if k <= 0 { 0 } else { v = @after(k) rec(k - 1); v + 1 };
         rec(n)
     };
 main() -> int = g(500) else #fuelExhausted -> -1;
@@ -530,7 +530,7 @@ main() -> int = g(500) else #fuelExhausted -> -1;
             r#"
 @fuel(1) g(n: int) -> int | #fuelExhausted =
     if n < 0 { g(n + 1) } else {
-        rec(k: int) -> int = if k <= 0 { 0 } else { local v = @after(rec(k - 1)) 1; v };
+        rec(k: int) -> int = if k <= 0 { 0 } else { v = @after(rec(k - 1)) 1; v };
         rec(n)
     };
 main() -> int = g(500) else #fuelExhausted -> -1;
@@ -565,8 +565,8 @@ fn r4_r8_u4_callback_join_prims_post_trip_early_exit_4way() -> TestRes {
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1, n + 2];
-        local _ = Seq(n - 1, n).sortBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        live = [n, n + 1, n + 2];
+        _ = Seq(n - 1, n).sortBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -578,8 +578,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local _ = Seq(n - 1, n).chunkBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        live = [n, n + 1];
+        _ = Seq(n - 1, n).chunkBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -591,8 +591,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local _ = [n - 1, n].scan(0, (a: int, x: int) -> a + (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0), #sequential);
+        live = [n, n + 1];
+        _ = [n - 1, n].scan(0, (a: int, x: int) -> a + (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0), #sequential);
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -604,8 +604,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local _ = [n - 1, n].group((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        live = [n, n + 1];
+        _ = [n - 1, n].group((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -617,8 +617,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local _ = Set(n - 1, n).discardTopDown((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0) >= 0).len;
+        live = [n, n + 1];
+        _ = Set(n - 1, n).discardTopDown((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0) >= 0).len;
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -630,8 +630,8 @@ main() -> int = g(5) else #fuelExhausted -> -2;
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local _ = Seq(n - 1).sliceByKey((x: int) -> (g(x) else #fuelExhausted -> live[0]), 0..=100);
+        live = [n, n + 1];
+        _ = Seq(n - 1).sliceByKey((x: int) -> (g(x) else #fuelExhausted -> live[0]), 0..=100);
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -655,9 +655,9 @@ fn r4_r8_u5_non_ufcs_punned_record_destructuring_scc_mismatch() -> TestRes {
             "non_ufcs_punned_record_destructuring_diff_fuel",
             r#"
 @fuel(1) ping_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { pong_fc: }; match r { { pong_fc: f } -> f(n - 1) } };
+    if n <= 0 { 0 } else { r = { pong_fc: }; match r { { pong_fc: f } -> f(n - 1) } };
 @fuel(5) pong_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { ping_fc: }; match r { { ping_fc: f } -> f(n - 1) } };
+    if n <= 0 { 0 } else { r = { ping_fc: }; match r { { ping_fc: f } -> f(n - 1) } };
 main() -> int = ping_fc(2) else #fuelExhausted -> -1;
 "#,
         ),
@@ -665,9 +665,9 @@ main() -> int = ping_fc(2) else #fuelExhausted -> -1;
             "non_ufcs_punned_record_destructuring_partial_fuel",
             r#"
 @fuel(2) ping_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { pong_fc: }; match r { { pong_fc: f } -> f(n - 1) } };
+    if n <= 0 { 0 } else { r = { pong_fc: }; match r { { pong_fc: f } -> f(n - 1) } };
 pong_fc(n: int) -> int | #fuelExhausted =
-    if n <= 0 { 0 } else { local r = { ping_fc: }; match r { { ping_fc: f } -> f(n - 1) } };
+    if n <= 0 { 0 } else { r = { ping_fc: }; match r { { ping_fc: f } -> f(n - 1) } };
 main() -> int = ping_fc(2) else #fuelExhausted -> -1;
 "#,
         ),
@@ -784,14 +784,14 @@ main() -> int = 0;
         (
             "total_inf_annotated_expr",
             r#"
-@total inf(n: int) -> int = { local v = @after(n) inf(n + 1); v };
+@total inf(n: int) -> int = { v = @after(n) inf(n + 1); v };
 main() -> int = 0;
 "#,
         ),
         (
             "total_inf_annotated_arg",
             r#"
-@total inf(n: int) -> int = { local v = @after(inf(n + 1)) 1; v };
+@total inf(n: int) -> int = { v = @after(inf(n + 1)) 1; v };
 main() -> int = 0;
 "#,
         ),
@@ -820,8 +820,8 @@ main() -> int = 0;
         (
             "fuel_mismatch_via_annotated_expr",
             r#"
-@fuel(1) ping(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { local v = @after(n) pong(n - 1); v };
-@fuel(5) pong(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { local v = @after(n) ping(n - 1); v };
+@fuel(1) ping(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { v = @after(n) pong(n - 1); v };
+@fuel(5) pong(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { v = @after(n) ping(n - 1); v };
 main() -> int = 0;
 "#,
         ),

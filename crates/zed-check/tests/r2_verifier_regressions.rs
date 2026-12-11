@@ -102,8 +102,8 @@ fn overload_buckets_straddle_defaults_payloads_tuples_phase1_and_ufcs() -> Resul
         src.push_str("f(a: Utf8String = \"hi\", b: int) -> int = b;\n");
         src.push_str("f(p: #tagA(int)) -> int = 100;\n");
         src.push_str("f(p: #tagB(int)) -> int = 200;\n");
-        src.push_str("f(t: (int, int)) -> int = { local a, _ = t; a };\n");
-        src.push_str("f(t: (int, int, int)) -> int = { local a, _, _ = t; a };\n");
+        src.push_str("f(t: (int, int)) -> int = { a, _ = t; a };\n");
+        src.push_str("f(t: (int, int, int)) -> int = { a, _, _ = t; a };\n");
         src.push_str("use_f(x: #tagA(int)) -> int = f(0) + f(b: 42) + f(x) + f((1, 2)) + f((1, 2, 3)) + (0).f();\n");
         let (_, typed) = check(&src)?;
         assert!(
@@ -174,7 +174,7 @@ h(y: bool, x: int) -> int = x + 1;
 f(x: int) -> int = x;
 f(x: int[1..=10]) -> Utf8String = "hi";
 bad() -> int = {
-    local g: int -> int = f;
+    g: int -> int = f;
     g(5)
 };
 "#;
@@ -189,8 +189,8 @@ bad() -> int = {
 f(x: int) -> int = x;
 f(x: int[1..=10]) -> Utf8String = "hi";
 good() -> int | Utf8String = {
-    local h: int -> int | Utf8String = f;
-    local k: int[11..=20] -> int = f;
+    h: int -> int | Utf8String = f;
+    k: int[11..=20] -> int = f;
     _ = k(15);
     h(5)
 };
@@ -300,12 +300,12 @@ multi_ov(x: int[1..=5], y: int) -> bool = x == y;
 mix_arity(x: int) -> int = x;
 mix_arity(x: int, y: int) -> bool = x == y;
 use_all(y: int) -> int = {
-    local s = same_ret;
-    local m = multi_ov;
-    local ma = mix_arity;
-    local a: int = s(3);
-    local _b: int | bool = m(y, 1);
-    local c: int = ma(7);
+    s = same_ret;
+    m = multi_ov;
+    ma = mix_arity;
+    a: int = s(3);
+    _b: int | bool = m(y, 1);
+    c: int = ma(7);
     a + c
 };
 "#;
@@ -320,7 +320,7 @@ use_all(y: int) -> int = {
 mix_arity(x: int) -> int = x;
 mix_arity(x: int, y: int) -> bool = x == y;
 bad() -> int = {
-    local ma = mix_arity;
+    ma = mix_arity;
     ma()
 };
 "#;

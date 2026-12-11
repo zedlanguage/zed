@@ -160,24 +160,24 @@ step_tx(accts: Map(Utf8String, Bal), txs: [Tx], t: int) -> Map(Utf8String, Bal) 
     if t >= txs.len {{
         accts
     }} else {{
-        local tx = txs[t] else #outOfBounds -> #bad;
-        local next = match tx {{
+        tx = txs[t] else #outOfBounds -> #bad;
+        next = match tx {{
             #open(id) -> accts.set(id, 0),
             #deposit(pair) -> {{
-                local id = pair[0];
-                local amt = pair[1];
+                id = pair[0];
+                amt = pair[1];
                 if id in accts {{
-                    local cur = accts[id] else #notFound -> 0;
+                    cur = accts[id] else #notFound -> 0;
                     accts.set(id, apply_dep(cur, amt))
                 }} else {{
                     accts
                 }}
             }},
             #withdraw(pair) -> {{
-                local id = pair[0];
-                local amt = pair[1];
+                id = pair[0];
+                amt = pair[1];
                 if id in accts {{
-                    local cur = accts[id] else #notFound -> 0;
+                    cur = accts[id] else #notFound -> 0;
                     accts.set(id, apply_wd(cur, t, amt))
                 }} else {{
                     accts
@@ -197,8 +197,8 @@ render_report(accts: Map(Utf8String, Bal), ks: [Utf8String], i: int, acc: [Utf8S
     if i >= ks.len {{
         acc
     }} else {{
-        local id = ks[i] else #outOfBounds -> "";
-        local v = accts[id] else #notFound -> 0;
+        id = ks[i] else #outOfBounds -> "";
+        v = accts[id] else #notFound -> 0;
         render_report(accts, ks, i + 1, acc.push(show_acct(id, v)))
     }};
 
@@ -206,7 +206,7 @@ sum_good(vals: [Bal], i: int, total: int, good_cnt: int) -> (int, int) =
     if i >= vals.len {{
         (total, good_cnt)
     }} else {{
-        local v = vals[i] else #outOfBounds -> 0;
+        v = vals[i] else #outOfBounds -> 0;
         match v {{
             #insufficient(_) -> sum_good(vals, i + 1, total, good_cnt),
             b -> sum_good(vals, i + 1, total + b, good_cnt + 1),
@@ -214,17 +214,17 @@ sum_good(vals: [Bal], i: int, total: int, good_cnt: int) -> (int, int) =
     }};
 
 main() -> [Utf8String] = {{
-    local txs: [Tx] = [
+    txs: [Tx] = [
         {tx_lit}
     ];
-    local closing = step_tx(Map(), txs, 0);
-    local ks = closing.keys;
-    local good_only = closing.where(v -> v is not #insufficient);
-    local sums = sum_good(closing.orderedValues, 0, 0, 0);
-    local good_sum = sums[0];
-    local good_cnt = good_only.len;
-    local fail_cnt = closing.len - good_cnt;
-    local summary = "total ${{good_sum}} over ${{good_cnt}} accounts, ${{fail_cnt}} failed";
+    closing = step_tx(Map(), txs, 0);
+    ks = closing.keys;
+    good_only = closing.where(v -> v is not #insufficient);
+    sums = sum_good(closing.orderedValues, 0, 0, 0);
+    good_sum = sums[0];
+    good_cnt = good_only.len;
+    fail_cnt = closing.len - good_cnt;
+    summary = "total ${{good_sum}} over ${{good_cnt}} accounts, ${{fail_cnt}} failed";
     render_report(closing, ks, 0, []).push(summary)
 }};
 "#
@@ -239,8 +239,8 @@ withdraw(bal: int, amt: int) -> int | #insufficient =
     if amt > bal { #insufficient } else { bal - amt };
 
 main() -> int = {
-    local b = withdraw(50, 80);
-    local after_dep = b + 100;
+    b = withdraw(50, 80);
+    after_dep = b + 100;
     after_dep else #insufficient -> 404
 };
 "#;
@@ -345,8 +345,8 @@ bsearch(cumul: [int], n: int, q: int, r: Range) -> int =
     if r.hi - r.lo <= 1 {{
         r.hi
     }} else {{
-        local m = (r.lo + r.hi) div 2;
-        local next = if below(cumul, n, q, m) {{ Range(lo: m, hi: r.hi) }} else {{ Range(lo: r.lo, hi: m) }};
+        m = (r.lo + r.hi) div 2;
+        next = if below(cumul, n, q, m) {{ Range(lo: m, hi: r.hi) }} else {{ Range(lo: r.lo, hi: m) }};
         bsearch(cumul, n, q, next)
     }};
 
@@ -354,22 +354,22 @@ answer_all(cumul: [int], n: int, total: int, qs: [int], idx: int, acc: [Utf8Stri
     if idx >= qs.len {{
         acc
     }} else {{
-        local q = qs[idx] else #outOfBounds -> 0;
-        local line = if q >= total {{
+        q = qs[idx] else #outOfBounds -> 0;
+        line = if q >= total {{
             "${{q}} none"
         }} else {{
-            local ans = bsearch(cumul, n, q, Range(lo: -1, hi: n));
+            ans = bsearch(cumul, n, q, Range(lo: -1, hi: n));
             "${{q}} ${{ans}}"
         }};
         answer_all(cumul, n, total, qs, idx + 1, acc.push(line))
     }};
 
 main() -> [Utf8String] = {{
-    local w = [{}];
-    local n = w.len;
-    local cumul = w.scan(0, (a, x) -> a + x);
-    local total = cumul[n - 1] else #outOfBounds -> 0;
-    local qs = [{}];
+    w = [{}];
+    n = w.len;
+    cumul = w.scan(0, (a, x) -> a + x);
+    total = cumul[n - 1] else #outOfBounds -> 0;
+    qs = [{}];
     answer_all(cumul, n, total, qs, 0, [])
 }};
 "#,
@@ -391,8 +391,8 @@ main() -> [Utf8String] = {{
     let src24_opt = format!(
         r#"
 norm_weight(x: int) -> int = {{
-    local a = (x + 0) * 1;
-    local b = (a - 0) + (x - x);
+    a = (x + 0) * 1;
+    b = (a - 0) + (x - x);
     if true {{ b }} else {{ 0 }}
 }};
 
@@ -471,11 +471,11 @@ apply_op(o: int, a: int, b: int) -> int = wrap(
 );
 
 reduce1(s: Stacks) -> Stacks = {{
-    local vn = s.vals.len;
-    local on = s.ops.len;
-    local b = s.vals[vn - 1] else #outOfBounds -> 0;
-    local a = s.vals[vn - 2] else #outOfBounds -> 0;
-    local o = s.ops[on - 1] else #outOfBounds -> 1;
+    vn = s.vals.len;
+    on = s.ops.len;
+    b = s.vals[vn - 1] else #outOfBounds -> 0;
+    a = s.vals[vn - 2] else #outOfBounds -> 0;
+    o = s.ops[on - 1] else #outOfBounds -> 1;
     Stacks(vals: s.vals.take(vn - 2).push(apply_op(o, a, b)), ops: s.ops.take(on - 1))
 }};
 
@@ -483,7 +483,7 @@ pops(s: Stacks, o: int) -> bool =
     if s.ops.len == 0 {{
         false
     }} else {{
-        local top = s.ops[s.ops.len - 1] else #outOfBounds -> 1;
+        top = s.ops[s.ops.len - 1] else #outOfBounds -> 1;
         if prec(top) > prec(o) {{ true }} else {{ prec(top) == prec(o) && o != 4 }}
     }};
 
@@ -499,10 +499,10 @@ eval_tokens(toks: [Tok], t: int, s: Stacks) -> Stacks =
     }} else if t == toks.len {{
         eval_tokens(toks, t + 1, flush_all(s))
     }} else {{
-        local tk = toks[t] else #outOfBounds -> #num(0);
-        local next = match tk {{
+        tk = toks[t] else #outOfBounds -> #num(0);
+        next = match tk {{
             #op(o) -> {{
-                local r = reduce_for(s, o);
+                r = reduce_for(s, o);
                 Stacks(vals: r.vals, ops: r.ops.push(o))
             }},
             #num(n) -> Stacks(vals: s.vals.push(wrap(n)), ops: s.ops),
@@ -514,14 +514,14 @@ run_all(cases: [(Utf8String, [Tok])], i: int, acc: [Utf8String]) -> [Utf8String]
     if i >= cases.len {{
         acc
     }} else {{
-        local c = cases[i] else #outOfBounds -> ("", []);
-        local fin = eval_tokens(c[1], 0, Stacks(vals: [], ops: []));
-        local val = fin.vals[0] else #outOfBounds -> 0;
+        c = cases[i] else #outOfBounds -> ("", []);
+        fin = eval_tokens(c[1], 0, Stacks(vals: [], ops: []));
+        val = fin.vals[0] else #outOfBounds -> 0;
         run_all(cases, i + 1, acc.push("${{c[0]}} = ${{val}}"))
     }};
 
 main() -> [Utf8String] = {{
-    local cases = [
+    cases = [
         {expr_cases}
     ];
     run_all(cases, 0, [])
@@ -638,7 +638,7 @@ main() -> [Utf8String] = {{
         r#"
 {INT_TO_STR_ZED}
 walk_root(p: Map(Utf8String, Utf8String), cur: Utf8String, d: int) -> (Utf8String, int) = {{
-    local par = p[cur] else #notFound -> "-";
+    par = p[cur] else #notFound -> "-";
     if par == "-" {{ (cur, d) }} else {{ walk_root(p, par, d + 1) }}
 }};
 
@@ -646,13 +646,13 @@ render_nodes(p: Map(Utf8String, Utf8String), ns: [Utf8String], i: int, acc: [Utf
     if i >= ns.len {{
         acc
     }} else {{
-        local n = ns[i] else #outOfBounds -> "";
-        local res = walk_root(p, n, 0);
+        n = ns[i] else #outOfBounds -> "";
+        res = walk_root(p, n, 0);
         render_nodes(p, ns, i + 1, acc.push("${{n}} ${{res[0]}} ${{res[1]}}"))
     }};
 
 main() -> [Utf8String] = {{
-    local p: Map(Utf8String, Utf8String) = {set_chain};
+    p: Map(Utf8String, Utf8String) = {set_chain};
     render_nodes(p, [{nodes_lit}], 0, [])
 }};
 "#

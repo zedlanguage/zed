@@ -24,15 +24,15 @@ fn faceted_direct_loop_method_inline_bubbles_and_unbounded_self_frames_parity() 
     let src = r#"
 top_sim = loop t {
   while t < 3;
-  initial a = 1;
+  initial .a = 1;
   a' = a + 2;
 };
 
 top_blk = {
-  local step = 2;
+  step = 2;
   loop t {
     while t < 2;
-    initial a = 1;
+    initial .a = 1;
     a' = a + step;
   }
 };
@@ -41,135 +41,135 @@ struct Stepper { lim: int }
 
 Stepper.make_m(step: int) = loop t {
   while t < this.lim;
-  initial x = 0;
+  initial .x = 0;
   x' = x + step;
 };
 
 choose_loop(flag: bool) = if flag {
   loop t {
     while t < 2;
-    initial x = 1;
+    initial .x = 1;
     x' = x + 1;
   }
 } else {
   loop t {
     while t < 3;
-    initial x = 10;
+    initial .x = 10;
     x' = x + 2;
   }
 };
 
 run_all(d_ok: int, d_zero: int) {
   // Top-level `::frames` demand (direct, block-wrapped, pattern-bound, and conditional receivers).
-  local top_f0 = top_sim::frames[0] else #outOfBounds -> ({ a: -1 });
-  local top_blk_f0 = top_blk::frames[0] is #notFound;
-  local pat_fr = match choose_loop(true) {
+  top_f0 = top_sim::frames[0] else #outOfBounds -> ({ a: -1 });
+  top_blk_f0 = top_blk::frames[0] is #notFound;
+  pat_fr = match choose_loop(true) {
     s -> s::frames[0] is #notFound,
   };
-  local if_fr = (if true { top_sim } else { top_sim })::frames[0] is #notFound;
+  if_fr = (if true { top_sim } else { top_sim })::frames[0] is #notFound;
 
   // Block-tail faceted binding + typed initial + `::len` and `::frames`.
-  local blk = {
-    local step = 3;
+  blk = {
+    step = 3;
     loop t {
       while t < 3;
-      initial x: int = 1;
+      initial .x: int = 1;
       x' = x + step;
     }
   };
-  local blk_f1_miss = blk::frames[99] is #notFound;
+  blk_f1_miss = blk::frames[99] is #notFound;
 
   // Direct loop expressions as `ReadFacet` receivers.
-  local dir_len = (loop t {
+  dir_len = (loop t {
     while t < 2;
-    initial x = 0;
+    initial .x = 0;
     x' = x + 1;
   })::len;
-  local dir_fr = (loop t {
+  dir_fr = (loop t {
     while t < 2;
-    initial x = 5;
+    initial .x = 5;
     x' = x + 1;
   })::frames[0] else #outOfBounds -> ({ x: -1 });
 
   // Standalone non-faceted loop.
-  local plain = loop t {
+  plain = loop t {
     while t < 2;
-    initial x = 4;
+    initial .x = 4;
     x' = x + 3;
   };
 
   // Non-inlined opaque loop result fallback for `::len` and `::frames`.
-  local chosen = choose_loop(true);
-  local chosen_len = chosen::len;
-  local chosen_fr = chosen::frames[0] is #notFound;
+  chosen = choose_loop(true);
+  chosen_len = chosen::len;
+  chosen_fr = chosen::frames[0] is #notFound;
 
   // Method-call loop inlining with argument atom-bubble guards (`ok`, `#divByZero`, and `::frames`).
-  local st = Stepper(lim: 3);
-  local m_ok = st.make_m(4 div d_ok);
-  local m_ok_len = m_ok::len;
-  local m_ok_x = (m_ok else #divByZero -> ({ x: -1 })).x;
-  local m_fr = st.make_m(4 div d_ok);
-  local m_fr0_miss = m_fr::frames[0] is #notFound;
-  local m_fr_err = st.make_m(4 div d_zero);
-  local m_fr_err_miss = m_fr_err::frames[0] is #notFound;
-  local m_err = st.make_m(4 div d_zero);
-  local m_err_is = m_err is #divByZero;
+  st = Stepper(lim: 3);
+  m_ok = st.make_m(4 div d_ok);
+  m_ok_len = m_ok::len;
+  m_ok_x = (m_ok else #divByZero -> ({ x: -1 })).x;
+  m_fr = st.make_m(4 div d_ok);
+  m_fr0_miss = m_fr::frames[0] is #notFound;
+  m_fr_err = st.make_m(4 div d_zero);
+  m_fr_err_miss = m_fr_err::frames[0] is #notFound;
+  m_err = st.make_m(4 div d_zero);
+  m_err_is = m_err is #divByZero;
 
   // Constant negative lookback with external `::frames` tracking + ranged neg boundary + annotated step decl.
-  local dyn_walk = loop t {
+  dyn_walk = loop t {
     while t < 4;
-    initial p = 1;
+    initial .p = 1;
     initial dyn_walk::frames[i in -3..<-1].p = -i * 10;
     type LoopT = int;
-    @doc("s") step_v: LoopT = t + 1;
-    local prev_neg = dyn_walk::frames[-2].p;
+    @doc("s") .step_v: LoopT = t + 1;
+    prev_neg = dyn_walk::frames[-2].p;
     p' = p + prev_neg + step_v - step_v;
   };
-  local dyn_f0 = dyn_walk::frames[0] else #outOfBounds -> ({ p: -1, step_v: 0 });
+  dyn_f0 = dyn_walk::frames[0] else #outOfBounds -> ({ p: -1, step_v: 0 });
 
   // Whole-frame lookback with local gen var `h` excluded from whole-frame records.
-  local uf_walk = loop t {
+  uf_walk = loop t {
     while t < 3;
-    initial p = 1;
+    initial .p = 1;
     initial h = 10;
-    local u = t + 1;
-    local prev_f = uf_walk::frames[t - 1];
+    u = t + 1;
+    prev_f = uf_walk::frames[t - 1];
     p' = prev_f.p + u;
-    local h' = h + 1;
+    h' = h + 1;
     until h' < 0;
   };
 
   // Whole-frame lookback with external `::frames` tracking (`track_frames == true`) and unbounded self-frames.
-  local uf_tracked = loop t {
+  uf_tracked = loop t {
     while t < 3;
-    initial p = 1;
-    local prev_f = uf_tracked::frames[t - 1];
+    initial .p = 1;
+    prev_f = uf_tracked::frames[t - 1];
     p' = prev_f.p + t + 1;
   };
-  local uf_tr0 = uf_tracked::frames[0] else #outOfBounds -> ({ p: -1 });
-  local uf_unb = loop t {
+  uf_tr0 = uf_tracked::frames[0] else #outOfBounds -> ({ p: -1 });
+  uf_unb = loop t {
     while t < 3;
-    initial p = 1;
-    local k: int[1..=1] = 1;
-    local prev_f = uf_unb::frames[t - k];
+    initial .p = 1;
+    k: int[1..=1] = 1;
+    prev_f = uf_unb::frames[t - k];
     p' = prev_f.p + t + 1;
   };
 
   // Indexed initial syntax (`initial x[-1] = ...`) + wildcard bind inside loop body.
-  local idx_loop = loop t {
+  idx_loop = loop t {
     while t < 3;
-    initial x[-1] = 2;
+    initial .x[-1] = 2;
     _ = (1, 2);
     x' = x + 3;
   };
 
   // `with bound(0)` on `::frames`.
-  local zb = loop t {
+  zb = loop t {
     while t < 3;
-    initial k = 0;
+    initial .k = 0;
     k' = k + 1;
   };
-  local zb_zero = (zb::frames with bound(0))[0] is #notFound;
+  zb_zero = (zb::frames with bound(0))[0] is #notFound;
 
   (
     top_f0.a,
@@ -246,18 +246,21 @@ make_msg(t: int) -> Msg = if t == 0 {
 };
 
 run_trees(lim: int) {
-  local sim = loop t {
+  sim = loop t {
     while t < lim;
-    initial x = 0 with carryForward;
-    initial flag = false with carryForward;
+    initial .x = 0 with carryForward;
+    initial y = 0 with carryForward;
+    initial z = 0 with carryForward;
+    initial .flag = false with carryForward;
+    _ = y + z;
     if t >= 1 {
-      local p, _ = (t, t + 10);
+      p, _ = (t, t + 10);
       type LocalT = int;
-      @total unused_fn(z: LocalT) -> int = z;
-      @doc("u") local unused_b = 1;
+      @total _unused_fn(z: LocalT) -> int = z;
+      @doc("u") unused_b = 1;
       _ = unused_b;
       @total helper(v: int = 1) -> int = v + 1;
-      @doc("k") local adj = helper(p);
+      @doc("k") adj = helper(p);
       if adj == 3 {
         break;
       };
@@ -266,39 +269,40 @@ run_trees(lim: int) {
       };
     };
     if t == 1 {
-      local bonus = 7;
+      bonus = 7;
       if bonus > 0 {
-        x' = x + bonus;
+        y' = x + bonus;
       }
     };
     m = make_msg(t);
-    match m {
-      #one(a) -> {
-        x' = x + a;
+    match t {
+      n where n == 0 -> {
+        x' = x + 1;
       },
-      #pair(a, b) -> {
-        local pair_t = (a, b);
-        match pair_t {
-          (u, v) where u + v > 2 -> {
-            x' = x + u + v;
+      (99 | _) -> {
+        match m {
+          #one(a) -> {
+            x' = x + a;
           },
-          _ -> { if false { break; }; },
+          #pair(a, b) -> {
+            pair_t = (a, b);
+            match pair_t {
+              (u, v) where u + v > 2 -> {
+                x' = x + u + v;
+              },
+              _ -> { if false { break; }; },
+            };
+          },
         };
       },
     };
     match flag {
       true -> {
-        x' = x + 100;
+        z' = x + 100;
       },
       false -> {
         flag' = t >= 1;
       },
-    };
-    match t {
-      n where n == 0 -> {
-        x' = x + 1;
-      },
-      (99 | _) -> { if false { break; }; },
     };
   };
   (sim.x, sim::len)
@@ -321,22 +325,22 @@ main() = (run_trees(5), run_trees(2));
 fn for_multi_while_multi_until_break_tail_and_tailless_zir_coverage() -> TestResult {
     let src = r#"
 run_extra_for() {
-  local a = for i in 0..<6 {
+  a = for i in 0..<6 {
     while i < 5;
     while i != 4;
     until i == 3;
     until i == 2;
     i * 10
   };
-  local b = for i in 0..<3 {
+  b = for i in 0..<3 {
     _ = i;
     ()
   };
-  local c = for i in 0..<5 {
+  c = for i in 0..<5 {
     if i == 2 {
       break;
     };
-    local k = i + 10;
+    k = i + 10;
     k
   };
   (a, b, c)
@@ -388,11 +392,11 @@ type MixTree = #mLeaf(int) | [MixTree];
 
 main() {
   // 1. Pure Euler-tour `.map` over multi-arg `#node` + punned `.map` + `.fold` sum.
-  local pt0: PureTree(int) = #node(#leaf(2), #node(#leaf(3), #leaf(4)));
-  local pt1 = pt0.map(A: (x: int) -> x * 3);
-  local A = (x: int) -> x + 1;
-  local pt1_pun = pt0.map(A:);
-  local pt_sum = pt1.fold((l: #leaf(int) | #node(int, int)) -> match l {
+  pt0: PureTree(int) = #node(#leaf(2), #node(#leaf(3), #leaf(4)));
+  pt1 = pt0.map(A: (x: int) -> x * 3);
+  A = (x: int) -> x + 1;
+  pt1_pun = pt0.map(A:);
+  pt_sum = pt1.fold((l: #leaf(int) | #node(int, int)) -> match l {
     #leaf(v) -> v,
     #node(a, b) -> a + b,
   }) + pt1_pun.fold((l: #leaf(int) | #node(int, int)) -> match l {
@@ -401,28 +405,28 @@ main() {
   });
 
   // 2. Fallible `.fold` returning specific abort atom `#bad` (both ok and abort paths).
-  local pt_ok = pt0.fold((l: #leaf(int) | #node(int, int)) -> match l {
+  pt_ok = pt0.fold((l: #leaf(int) | #node(int, int)) -> match l {
     #leaf(v) -> if v < 0 { #bad } else { v },
     #node(a, b) -> a + b,
   });
-  local pt_neg: PureTree(int) = #node(#leaf(2), #leaf(-1));
-  local pt_abort = pt_neg.fold((l: #leaf(int) | #node(int, int)) -> match l {
+  pt_neg: PureTree(int) = #node(#leaf(2), #leaf(-1));
+  pt_abort = pt_neg.fold((l: #leaf(int) | #node(int, int)) -> match l {
     #leaf(v) -> if v < 0 { #bad } else { v },
     #node(a, b) -> a + b,
   });
 
   // 2b. Specific-atom abort check (`AbortAtomCheck::SpecificAtoms([#bad, #err])`) where non-abort type is a `Mu` carrying atoms (`PureTree(int)`).
-  local spec_ok = pt0.fold(rebuild_or_abort);
-  local spec_abort = pt_neg.fold(rebuild_or_abort);
-  local spec_ok_v = match spec_ok {
+  spec_ok = pt0.fold(rebuild_or_abort);
+  spec_abort = pt_neg.fold(rebuild_or_abort);
+  spec_ok_v = match spec_ok {
     #node(#leaf(v), _) -> v,
     _ -> -1,
   };
 
   // 3. Mutual recursive `.fold` and `.map` with labeled member algebras.
-  local mex0: MExpr(int) = #mNeg(#mWrap(#mLit(5)));
-  local mex1 = mex0.map(A: (x: int) -> x * 4);
-  local mex_val = mex1.fold(
+  mex0: MExpr(int) = #mNeg(#mWrap(#mLit(5)));
+  mex1 = mex0.map(A: (x: int) -> x * 4);
+  mex_val = mex1.fold(
     MExpr: (e: #mLit(int) | #mNeg(int)) -> match e {
       #mLit(v) -> v,
       #mNeg(t) -> -t,
@@ -431,8 +435,8 @@ main() {
       #mWrap(v) -> v + 2,
     },
   );
-  local ex: Expr = #neg(#wrap(#lit(7)));
-  local ex_val = ex.fold(
+  ex: Expr = #neg(#wrap(#lit(7)));
+  ex_val = ex.fold(
     Expr: (e: #lit(int) | #neg(int)) -> match e {
       #lit(v) -> v,
       #neg(t) -> -t,
@@ -443,30 +447,30 @@ main() {
   );
 
   // 4. Non-recursive single-atom `Wrap(A)` `.map` + RichTree(A) with Record, Vec, partial Arrow, and Tag alias.
-  local w0: Wrap(int) = #box(10);
-  local w1 = w0.map(A: (x: int) -> x + 5);
-  local w_out = match w1 { #box(v) -> v };
+  w0: Wrap(int) = #box(10);
+  w1 = w0.map(A: (x: int) -> x + 5);
+  w_out = match w1 { #box(v) -> v };
 
-  local rt0: RichTree(int) = #rRec({
+  rt0: RichTree(int) = #rRec({
     l: #rVec([#rLeaf(1, #ok), #rLeaf(2, #err)]),
     r: #rRec({ l: #rLeaf(3, #ok), r: #rPass(Set(1), [2]) }),
   });
-  local rt1 = rt0.map(A: (x: int) -> x * 10);
-  local rt_sum = rt1.fold((l: #rLeaf(int, Tag) | #rRec({ l: int, r: int }) | #rVec([int]) | #rPass(Set(int), [int])) -> match l {
+  rt1 = rt0.map(A: (x: int) -> x * 10);
+  rt_sum = rt1.fold((l: #rLeaf(int, Tag) | #rRec({ l: int, r: int }) | #rVec([int]) | #rPass(Set(int), [int])) -> match l {
     #rLeaf(v, _t) -> v,
     #rRec(rec) -> rec.l + rec.r,
     #rVec(xs) -> (xs[0] else #outOfBounds -> 0) + (xs[1] else #outOfBounds -> 0),
     #rPass(_s, _a) -> 0,
   });
 
-  local mt: MixTree = [#mLeaf(2), [#mLeaf(3)]];
-  local mt_sum = mt.fold((l: #mLeaf(int) | [int]) -> match l {
+  mt: MixTree = [#mLeaf(2), [#mLeaf(3)]];
+  mt_sum = mt.fold((l: #mLeaf(int) | [int]) -> match l {
     #mLeaf(v) -> v,
     xs -> (xs[0] else #outOfBounds -> 0) + (xs[1] else #outOfBounds -> 0),
   });
 
-  local pt_arr: PartTree = #pArrow({ true -> #pLeaf(4) });
-  local pt_arr_sum = pt_arr.fold((l: #pLeaf(int) | #pArrow(bool ->? int)) -> match l {
+  pt_arr: PartTree = #pArrow({ true -> #pLeaf(4) });
+  pt_arr_sum = pt_arr.fold((l: #pLeaf(int) | #pArrow(bool ->? int)) -> match l {
     #pLeaf(v) -> v,
     #pArrow(mp) -> mp[true] else #notFound -> 0,
   });

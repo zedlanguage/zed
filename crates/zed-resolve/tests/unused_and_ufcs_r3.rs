@@ -80,14 +80,14 @@ fn nested_local_decls_require_external_read_and_self_recursion_does_not_count() 
     let (interner, _, res) = resolve_src(
         r#"
 f(n: int) -> int {
-    local unused_helper(k: int) -> int = k + 1;
-    local self_rec(k: int) -> int = if k <= 0 { 0 } else { self_rec(k - 1) };
-    local _ignored(k: int) -> int = k;
-    local used_rec(k: int) -> int = if k <= 0 { 1 } else { used_rec(k - 1) };
-    local type UsedAlias = int;
-    local type UnusedAlias = int;
-    local struct UnusedBox { v: int }
-    local struct UsedBox { v: int }
+    unused_helper(k: int) -> int = k + 1;
+    self_rec(k: int) -> int = if k <= 0 { 0 } else { self_rec(k - 1) };
+    _ignored(k: int) -> int = k;
+    used_rec(k: int) -> int = if k <= 0 { 1 } else { used_rec(k - 1) };
+    type UsedAlias = int;
+    type UnusedAlias = int;
+    struct UnusedBox { v: int }
+    struct UsedBox { v: int }
     val: UsedAlias = UsedBox(v: used_rec(n)).v;
     val
 }
@@ -335,11 +335,11 @@ fn self_referential_unused_nested_local_struct_and_type_alias_are_reported() {
     let (interner, _, res) = resolve_src(
         r#"
 f() -> int {
-    local struct UnusedNode { next: UnusedNode | #none }
-    local struct UnusedSelfImport { import UnusedSelfImport, v: int }
-    local type UnusedSelf = UnusedSelf | int;
-    local struct UsedNode { next: UsedNode | #none }
-    local type UsedSelf = UsedSelf | int;
+    struct UnusedNode { next: UnusedNode | #none }
+    struct UnusedSelfImport { import UnusedSelfImport, v: int }
+    type UnusedSelf = UnusedSelf | int;
+    struct UsedNode { next: UsedNode | #none }
+    type UsedSelf = UsedSelf | int;
     x: UsedSelf = 1;
     n: UsedNode = UsedNode(next: #none);
     _ = (x, n);

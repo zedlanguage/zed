@@ -271,7 +271,7 @@ fn public_query_edit_test_runner_and_shim_edges() -> TestRes {
 struct Obj { inc2: int }
 inc(x: int) -> int = x + 1;
 inc(x: bool) -> int = 1;
-use_obj() -> int = { local o = Obj(inc2: 5); o.inc2 };
+use_obj() -> int = { o = Obj(inc2: 5); o.inc2 };
 main() -> int = inc(1) + inc(true) + use_obj();
 ";
     let ov_ed = edit_source(

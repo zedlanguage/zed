@@ -679,10 +679,10 @@ main() -> (bool, bool, bool, bool) = (
     // 2. Multi-core temporal cancellation when a specialized pure call runs inside `&&&`!
     let cancel_src = r#"
 heavy_spec(mode: int, limit: int) -> bool = {
-    local step = if mode > 0 { 1 } else { 2 };
-    local sim = loop t {
+    step = if mode > 0 { 1 } else { 2 };
+    sim = loop t {
         while t < limit;
-        initial acc = 0;
+        initial .acc = 0;
         acc' = acc + step;
     };
     sim.acc >= 0

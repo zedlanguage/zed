@@ -146,7 +146,7 @@ pub fn verify_differential(
     source: &str,
     config: &OracleConfig,
 ) -> Result<OracleReport, DriverError> {
-    verify_unit(tag, source, config, true, SyntaxMode::Legacy)
+    verify_unit(tag, source, config, true, SyntaxMode::DotAssign)
 }
 
 /// Runs the 3-way native parity oracle (`JIT Pre-PE == JIT Post-PE == AOT ELF`)
@@ -156,7 +156,7 @@ pub fn verify_native_parity(
     source: &str,
     config: &OracleConfig,
 ) -> Result<OracleReport, DriverError> {
-    verify_unit(tag, source, config, false, SyntaxMode::Legacy)
+    verify_unit(tag, source, config, false, SyntaxMode::DotAssign)
 }
 
 /// Compiles `source` and inspects a single named top-level function's lowered

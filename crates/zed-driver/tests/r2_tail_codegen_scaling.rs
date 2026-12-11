@@ -44,22 +44,22 @@ const LARGE: usize = 32_768;
 const MUTUAL_SRC: &str = r#"
 step_a(n: int[0..=100000], acc: int[0..=1000000]) -> int[0..=1000000] =
     if n <= 0 { acc } else {
-        local next_n = if n > 0 then n - 1 else 0;
-        local next_a = if acc < 999990 then acc + 1 else 0;
+        next_n = if n > 0 then n - 1 else 0;
+        next_a = if acc < 999990 then acc + 1 else 0;
         step_b(next_n, next_a)
     };
 
 step_b(n: int[0..=100000], acc: int[0..=1000000]) -> int[0..=1000000] =
     if n <= 0 { acc } else {
-        local next_n = if n > 0 then n - 1 else 0;
-        local next_a = if acc < 999990 then acc + 2 else 0;
+        next_n = if n > 0 then n - 1 else 0;
+        next_a = if acc < 999990 then acc + 2 else 0;
         step_c(next_n, next_a)
     };
 
 step_c(n: int[0..=100000], acc: int[0..=1000000]) -> int[0..=1000000] =
     if n <= 0 { acc } else {
-        local next_n = if n > 0 then n - 1 else 0;
-        local next_a = if acc < 999990 then acc + 3 else 0;
+        next_n = if n > 0 then n - 1 else 0;
+        next_a = if acc < 999990 then acc + 3 else 0;
         step_a(next_n, next_a)
     };
 
@@ -80,8 +80,8 @@ mk_odd(bias: int) -> Step =
 dispatch(n: int, acc: int, a: Step, b: Step) -> int = a(n, acc, a, b);
 
 main(n: int[0..=100000]) -> int = {
-    local ev = mk_even(7);
-    local od = mk_odd(11);
+    ev = mk_even(7);
+    od = mk_odd(11);
     dispatch(n, 0, ev, od)
 };
 "#;

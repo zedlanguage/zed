@@ -398,21 +398,21 @@ helper(x: int) -> int | #neg | #other =
     if x < 0 { #neg } else if x == 99 { #other } else { x + 1 };
 
 spec_body(mode: int, x: int) -> int = {
-    local base: int = if mode > 0 { x } else { 0 };
-    local ok = (base >= 0) &&& (x < 100);
-    local step = (v: int) -> ((helper(v) else #neg -> 0) else _ -> 1);
-    local init: int = if ok { base } else { 0 };
-    local sim = loop t {
+    base: int = if mode > 0 { x } else { 0 };
+    ok = (base >= 0) &&& (x < 100);
+    step = (v: int) -> ((helper(v) else #neg -> 0) else _ -> 1);
+    init: int = if ok { base } else { 0 };
+    sim = loop t {
         while t < 2;
-        initial acc = init;
+        initial .acc = init;
         acc' = acc + step(t);
     };
     sim.acc
 };
 
 pa(flag: bool, n: int) -> int = if flag {
-    local r1 = fa(n) else #fuelExhausted -> 1;
-    local r2 = fb(n) else #fuelExhausted -> 1;
+    r1 = fa(n) else #fuelExhausted -> 1;
+    r2 = fb(n) else #fuelExhausted -> 1;
     if (r1 > 0) &&& (r2 > 0) { r1 * 10 + r2 } else { 0 }
 } else {
     log <- Utf8String(n);
@@ -420,8 +420,8 @@ pa(flag: bool, n: int) -> int = if flag {
 };
 
 pb(flag: bool, n: int) -> int = if flag {
-    local r1 = fa(n) else #fuelExhausted -> 1;
-    local r2 = fb(n) else #fuelExhausted -> 1;
+    r1 = fa(n) else #fuelExhausted -> 1;
+    r2 = fb(n) else #fuelExhausted -> 1;
     if (r2 > 0) &&& (r1 > 0) { r2 * 10 + r1 } else { 0 }
 } else {
     log <- Utf8String(n);

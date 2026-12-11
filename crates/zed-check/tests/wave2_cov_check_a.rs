@@ -114,7 +114,7 @@ fn ad_wire_rules_wire_and_post_cover_all_diagnostics_units_shapes_and_layouts() 
         "main() -> f64 = grad(42, 1.0);",
         "main() -> f64 = hvp(42, 1.0, 1.0);",
         "main() -> f64 = diff(42, 1.0);",
-        "main() -> f64 { local n = 42; jvp(n, 1.0, 1.0) }",
+        "main() -> f64 { n = 42; jvp(n, 1.0, 1.0) }",
         "main() -> f64 = jvp(1 + 2, 1.0, 1.0);",
         // `jvp`: arity mismatch, tangent mismatch, non-diff param/ret, checkpoints: 0
         "f(x: f64) -> f64 = x * x; main() -> (f64, f64) = jvp(f, 1.0);",
@@ -125,8 +125,8 @@ fn ad_wire_rules_wire_and_post_cover_all_diagnostics_units_shapes_and_layouts() 
         "f(x: f64) -> f64 = x * x; main() -> (f64, f64) = vjp(f, 1.0, 2.0, 3.0);",
         "f(x: f64) -> f64 = x * x; main() -> (f64, f64) = vjp(f, 1.0, \"bad\");",
         "f(x: f64) -> f64 = x * x; main() -> (f64, f64) = vjp(f, \"bad\", 1.0);",
-        "f(x: any) -> f64 = 1.0; main() -> f64 { local g = vjp(f); 0.0 }",
-        "f(x: f64) -> any = x; main() -> f64 { local g = vjp(f); 0.0 }",
+        "f(x: any) -> f64 = 1.0; main() -> f64 { g = vjp(f); 0.0 }",
+        "f(x: f64) -> any = x; main() -> f64 { g = vjp(f); 0.0 }",
         // `grad`: non-scalar return, arity mismatch, non-diff param
         "f(x: f64) -> [f64] = [x]; main() -> f64 = grad(f, 1.0);",
         "f(x: f64) -> f64 = x * x; main() -> f64 = grad(f, 1.0, 2.0);",
@@ -135,7 +135,7 @@ fn ad_wire_rules_wire_and_post_cover_all_diagnostics_units_shapes_and_layouts() 
         "f(x: f64) -> [f64] = [x]; main() -> f64 = hvp(f, 1.0, 1.0);",
         "f(x: f64) -> f64 = x * x; main() -> f64 = hvp(f, 1.0);",
         "f(x: f64) -> f64 = x * x; main() -> f64 = hvp(f, 1.0, \"bad\");",
-        "f(x: any) -> f64 = 1.0; main() -> f64 { local g = hvp(f); 0.0 }",
+        "f(x: any) -> f64 = 1.0; main() -> f64 { g = hvp(f); 0.0 }",
         // `diff` / `simplify` / `expand`: axis out of bounds, arity mismatch
         "f(x: f64) -> f64 = x * x; main() -> f64 = diff(f, 1.0, axis: 3);",
         "f(x: f64) -> f64 = x * x; main() -> f64 = diff(f, 1.0, 2.0);",
@@ -159,20 +159,20 @@ poly(x: f64) -> f64 = x * x + 1.0;
 const_f() -> f64 = 3.0;
 kink_f(x: f64) -> f64 = abs(x);
 main() -> f64 {
-    local vj_cur = vjp(poly);
-    local hv_cur = hvp(poly);
-    local df_cur = diff(poly);
-    local dz = diff(poly::zir, 2.0);
-    local jz = jvp(poly::zir, 2.0, 1.0);
-    local j_lbl = jvp(poly, 2.0, v: 1.0);
-    local j_pun = jvp(poly, 2.0, x:);
-    local j_badopt = jvp(poly, 2.0, 1.0, laws: 1, kinks: 1, axis: "x", steps: "x");
-    local j_kfail = jvp(kink_f, 0.0, 1.0, kinks: #fail);
-    local v0 = vjp(const_f, 1.0);
-    local vk = vjp(kink_f, 0.0, 1.0);
-    local r1 = vj_cur(2.0, 1.0);
-    local r2 = hv_cur(2.0, 1.0);
-    local r3 = df_cur(2.0);
+    vj_cur = vjp(poly);
+    hv_cur = hvp(poly);
+    df_cur = diff(poly);
+    dz = diff(poly::zir, 2.0);
+    jz = jvp(poly::zir, 2.0, 1.0);
+    j_lbl = jvp(poly, 2.0, v: 1.0);
+    j_pun = jvp(poly, 2.0, x:);
+    j_badopt = jvp(poly, 2.0, 1.0, laws: 1, kinks: 1, axis: "x", steps: "x");
+    j_kfail = jvp(kink_f, 0.0, 1.0, kinks: #fail);
+    v0 = vjp(const_f, 1.0);
+    vk = vjp(kink_f, 0.0, 1.0);
+    r1 = vj_cur(2.0, 1.0);
+    r2 = hv_cur(2.0, 1.0);
+    r3 = df_cur(2.0);
     dz + jz[1] + j_lbl[1] + j_badopt[1] + v0[0] + r1[1] + r2 + r3 + (match vk { (v, _) -> v, _ -> 0.0 }) + (match j_kfail { (v, _) -> v, _ -> 0.0 })
 }
 "#;
@@ -183,8 +183,8 @@ main() -> f64 {
 ov_ad(x: f64) -> f64 = x * x;
 ov_ad(x: int) -> int = x;
 main() -> f64 {
-    local _a = grad(no_such_fn, 1.0);
-    local _b = grad(ov_ad, 1.0);
+    _a = grad(no_such_fn, 1.0);
+    _b = grad(ov_ad, 1.0);
     0.0
 }
 "#;
@@ -194,7 +194,7 @@ main() -> f64 {
     let kfail_elab = r#"
 kink_g(x: f64) -> f64 = abs(x);
 main() -> f64 | #notDifferentiable {
-    local j1 = jvp(kink_g, 2.0, 1.0, kinks: #fail);
+    j1 = jvp(kink_g, 2.0, 1.0, kinks: #fail);
     j1[1]
 }
 "#;
@@ -209,17 +209,17 @@ arr_dyn(v: [f64]) -> f64 = v[0];
 arr_f(v: f64[2]) -> f64 = v[0] + v[1];
 arr_sh(v: [f64; 2]) -> f64 = v[0] + v[1];
 main(a: f64 with units("m"), bad_dt: f64 with units("s"), v: f64[2], vs: [f64; 2]) -> f64 {
-    local u_bad = jvp(move_m, a, bad_dt);
-    local u_lit = jvp(move_m, 2.0, 1.0 with units("s"));
-    local u_cur = jvp(move_m);
-    local u_oth = jvp(other_f, 1.0, 1.0);
-    local u_grd = grad(other_f, 1.0);
-    local u_lam = jvp((x: f64) -> x * 2.0, 2.0 with units("m"), 1.0 with units("s"));
-    local s_dyn = jvp(arr_dyn, [1.0, 2.0], [1.0, 2.0, 3.0]);
-    local s_bad = jvp(arr_f, v, [1.0, 2.0, 3.0]);
-    local s_lit = jvp(arr_sh, [1.0, 2.0], [1.0, 2.0, 3.0]);
-    local s_ok = jvp(arr_sh, vs, [1.0, 2.0]);
-    local u_wf = jvp(move_m, (a with units("m")), a);
+    u_bad = jvp(move_m, a, bad_dt);
+    u_lit = jvp(move_m, 2.0, 1.0 with units("s"));
+    u_cur = jvp(move_m);
+    u_oth = jvp(other_f, 1.0, 1.0);
+    u_grd = grad(other_f, 1.0);
+    u_lam = jvp((x: f64) -> x * 2.0, 2.0 with units("m"), 1.0 with units("s"));
+    s_dyn = jvp(arr_dyn, [1.0, 2.0], [1.0, 2.0, 3.0]);
+    s_bad = jvp(arr_f, v, [1.0, 2.0, 3.0]);
+    s_lit = jvp(arr_sh, [1.0, 2.0], [1.0, 2.0, 3.0]);
+    s_ok = jvp(arr_sh, vs, [1.0, 2.0]);
+    u_wf = jvp(move_m, (a with units("m")), a);
     u_bad[1] + u_lit[1] + u_cur(a, a)[1] + u_oth[1] + u_grd + u_lam[1] + s_dyn[1] + s_bad[1] + s_lit[1] + s_ok[1] + u_wf[1]
 }
 "#;
@@ -241,18 +241,18 @@ use_shapes(
     b_lay: [f64; r: 3, c: 4] with layout(r, c),
     t3: [f64; d0: 2, d1: 2, d2: 2] with layout(d0, d1, d2)
 ) -> f64 {
-    local m1 = matmul(a, b);
-    local m2 = matmul(a, c);
-    local m3 = matmul(v, v);
-    local m4 = matmul(a_lay, b_lay);
-    local m5 = matmul(a_lay, b);
-    local m5b = matmul((a_lay with units("m")), b);
-    local m6 = matmul((a with layout(((2, 3), (3, 1)))), b);
-    local m7 = matmul(t3, t3);
-    local mp = { 1 -> 2, 3 -> 4 };
-    local _rm = mp as k -> val into (k + 1) -> (val + 1);
-    local _vl = v.len();
-    local d1 = dot(v, v);
+    m1 = matmul(a, b);
+    m2 = matmul(a, c);
+    m3 = matmul(v, v);
+    m4 = matmul(a_lay, b_lay);
+    m5 = matmul(a_lay, b);
+    m5b = matmul((a_lay with units("m")), b);
+    m6 = matmul((a with layout(((2, 3), (3, 1)))), b);
+    m7 = matmul(t3, t3);
+    mp = { 1 -> 2, 3 -> 4 };
+    _rm = mp as k -> val into (k + 1) -> (val + 1);
+    _vl = v.len();
+    d1 = dot(v, v);
     d1
 }
 "#;
@@ -343,26 +343,26 @@ disc_a(x: f64) -> #ok = #ok;
 mix_disc(x: f64, n: int, b: bool, a: #ok, u: ()) -> f64 = if b { x * x } else { x + 1.0 };
 
 main(r0: rat, dr0: rat) -> f64 | #notDifferentiable {
-    local j1 = jvp(sq_f64, 2.0, 1.0, laws: #reals);
-    local j2 = jvp(sq_f64, 3.0, 1.0, laws: #reals);
-    local j_lam = jvp((x: f64) -> x * x + x, 2.0, 1.0);
-    local j_f32 = jvp(sq_f32, f32(2.0), f32(1.0));
-    local j_rat = jvp(sq_rat, r0, dr0);
-    local j_di = jvp(disc_i, 1.0, 1.0);
-    local j_db = jvp(disc_b, 1.0, 1.0);
-    local j_da = jvp(disc_a, 1.0, 1.0);
-    local v_f32_1 = vjp(sq_f32, f32(2.0), f32(1.0));
-    local v_f32_2 = vjp(sq_f32, f32(3.0), f32(1.0));
-    local v_rat = vjp(sq_rat, r0, dr0);
-    local v0 = vjp(const_f, 1.0);
-    local vk = vjp(kink_f, 2.0, 1.0);
-    local gk2 = grad(kink_2, 2.0, 3.0);
-    local vm = vjp(mix_disc, 2.0, 1, true, #ok, (), 1.0);
-    local gm = grad(mix_disc, 2.0, 1, true, #ok, ());
-    local mm_f32_a = min(f32(1.0), f32(2.0));
-    local mm_f32_b = min(f32(3.0), f32(2.0));
-    local mm_rat = min(r0, dr0);
-    local _keep = (j_di, j_db, j_da, gk2, mm_f32_a, mm_f32_b, mm_rat);
+    j1 = jvp(sq_f64, 2.0, 1.0, laws: #reals);
+    j2 = jvp(sq_f64, 3.0, 1.0, laws: #reals);
+    j_lam = jvp((x: f64) -> x * x + x, 2.0, 1.0);
+    j_f32 = jvp(sq_f32, f32(2.0), f32(1.0));
+    j_rat = jvp(sq_rat, r0, dr0);
+    j_di = jvp(disc_i, 1.0, 1.0);
+    j_db = jvp(disc_b, 1.0, 1.0);
+    j_da = jvp(disc_a, 1.0, 1.0);
+    v_f32_1 = vjp(sq_f32, f32(2.0), f32(1.0));
+    v_f32_2 = vjp(sq_f32, f32(3.0), f32(1.0));
+    v_rat = vjp(sq_rat, r0, dr0);
+    v0 = vjp(const_f, 1.0);
+    vk = vjp(kink_f, 2.0, 1.0);
+    gk2 = grad(kink_2, 2.0, 3.0);
+    vm = vjp(mix_disc, 2.0, 1, true, #ok, (), 1.0);
+    gm = grad(mix_disc, 2.0, 1, true, #ok, ());
+    mm_f32_a = min(f32(1.0), f32(2.0));
+    mm_f32_b = min(f32(3.0), f32(2.0));
+    mm_rat = min(r0, dr0);
+    _keep = (j_di, j_db, j_da, gk2, mm_f32_a, mm_f32_b, mm_rat);
     j1[1] + j2[1] + j_lam[1] + f64(j_f32[1]) + f64(j_rat[1]) + f64(v_f32_1[1]) + f64(v_f32_2[1]) + f64(v_rat[1]) + v0[0] + vm[0] + gm[0] + (match vk { (v, _) -> v, _ -> 0.0 })
 }
 "#;
@@ -390,36 +390,36 @@ solve(a: [[f64]], b: [f64]) -> [f64] = b;
 inv(a: [[f64]]) -> [[f64]] = a;
 
 main() -> int {
-    local a = [[2.0, 0.0], [0.0, 2.0]];
-    local v = [1.0, 2.0];
-    local v3 = [1.0, 0.0, 0.0];
-    local v7 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    local bat = [a];
-    local dg = ({ alg_tag: #diagonal, diag: v });
-    local nt = ({ alg_tag: #bogus });
-    local m1 = matmul(a, a);
-    local m1b = matmul(a, a);
-    local m2 = matmul(dg, a);
-    local m3 = matmul(nt, a);
-    local m4 = matmul(1, a);
-    local bm = batched_matmul(bat, bat);
-    local bm2 = batched_matmul(bat, bat);
-    local mv = matvec(a, v);
-    local mv2 = matvec(a, v);
-    local _d = dot(v, v);
-    local _d2 = dot(v, v);
-    local o1 = outer(v, v);
-    local o2 = outer(v, v);
-    local c3 = cross3(v3, v3);
-    local c3b = cross3(v3, v3);
-    local c7 = cross7(v7, v7);
-    local c7b = cross7(v7, v7);
-    local s1 = solve(a, v);
-    local s2 = solve(a, v);
-    local i1 = inv(a);
-    local i2 = inv(a);
-    local mp = { 1 -> 2, 3 -> 4 };
-    local rm = mp as k -> val into (k + 1) -> (val + 1);
+    a = [[2.0, 0.0], [0.0, 2.0]];
+    v = [1.0, 2.0];
+    v3 = [1.0, 0.0, 0.0];
+    v7 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    bat = [a];
+    dg = ({ alg_tag: #diagonal, diag: v });
+    nt = ({ alg_tag: #bogus });
+    m1 = matmul(a, a);
+    m1b = matmul(a, a);
+    m2 = matmul(dg, a);
+    m3 = matmul(nt, a);
+    m4 = matmul(1, a);
+    bm = batched_matmul(bat, bat);
+    bm2 = batched_matmul(bat, bat);
+    mv = matvec(a, v);
+    mv2 = matvec(a, v);
+    _d = dot(v, v);
+    _d2 = dot(v, v);
+    o1 = outer(v, v);
+    o2 = outer(v, v);
+    c3 = cross3(v3, v3);
+    c3b = cross3(v3, v3);
+    c7 = cross7(v7, v7);
+    c7b = cross7(v7, v7);
+    s1 = solve(a, v);
+    s2 = solve(a, v);
+    i1 = inv(a);
+    i2 = inv(a);
+    mp = { 1 -> 2, 3 -> 4 };
+    rm = mp as k -> val into (k + 1) -> (val + 1);
     rm.len() + m1.len() + m1b.len() + m2.len() + m3.len() + m4.len() + bm.len() + bm2.len() + mv.len() + mv2.len() + o1.len() + o2.len() + c3.len() + c3b.len() + c7.len() + c7b.len() + s1.len() + s2.len() + i1.len() + i2.len()
 }
 "#;
@@ -520,7 +520,7 @@ inv(a: [[f64]]) -> [[f64]] = a;
     let static_user_mm = r#"
 matmul(a: [f64; 2, 3], b: [f64; 3, 4]) -> [[f64]] = [[0.0]];
 main(a: [f64; 2, 3], b: [f64; 3, 4]) -> int {
-    local r = matmul(a, b);
+    r = matmul(a, b);
     r.len()
 }
 "#;

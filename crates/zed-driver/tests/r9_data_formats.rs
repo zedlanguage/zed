@@ -43,12 +43,12 @@ fn r9_data_formats_all_nine_modules_and_prelude_tsv_four_way_parity() -> TestRes
     // Verify `zed/prelude/codec_text.zed` out-of-the-box TSV descriptors across all 4 tiers!
     let prelude_tsv_prog = "\
 main() -> int = {
-    local l1 = tsv(#ianaStrict);
-    local l2 = tsv(#ianaEscaped);
-    local l3 = tsv(#quotedRfc4180);
-    local ok_forb = text_tsv_forbidden_strict(9) && text_tsv_forbidden_strict(10) && text_tsv_forbidden_strict(13) && !text_tsv_forbidden_strict(34);
-    local ok_esc = text_tsv_needs_escape(92) && text_tsv_needs_escape(9) && !text_tsv_needs_escape(65);
-    local ok_cls = codec_is_canonical(l1.class) && codec_is_canonical(l2.class) && !codec_is_canonical(l3.class);
+    l1 = tsv(#ianaStrict);
+    l2 = tsv(#ianaEscaped);
+    l3 = tsv(#quotedRfc4180);
+    ok_forb = text_tsv_forbidden_strict(9) && text_tsv_forbidden_strict(10) && text_tsv_forbidden_strict(13) && !text_tsv_forbidden_strict(34);
+    ok_esc = text_tsv_needs_escape(92) && text_tsv_needs_escape(9) && !text_tsv_needs_escape(65);
+    ok_cls = codec_is_canonical(l1.class) && codec_is_canonical(l2.class) && !codec_is_canonical(l3.class);
     if ok_forb && ok_esc && ok_cls { 42 } else { 0 }
 };
 ";

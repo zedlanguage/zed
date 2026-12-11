@@ -371,7 +371,7 @@ fn evaluate_binding(source: &str, name: &str, mode: SyntaxMode, limit: u32) -> R
 
 /// A warmed session for measuring repeated JIT evaluation against a fixed revision.
 pub fn bench_repl_session() -> anyhow::Result<impl FnMut() -> anyhow::Result<String>> {
-    let mut session = Session::new(SyntaxMode::Legacy, 64);
+    let mut session = Session::new(SyntaxMode::DotAssign, 64);
     session
         .futamura
         .set_mode(crate::repl_cmd::FutamuraMode::Jit);

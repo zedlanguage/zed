@@ -228,29 +228,29 @@ fn check_parity(src: &str, calls: &[(&str, Vec<Value>)]) -> TestRes {
 fn differential_arithmetic_floats_rats_strings_and_short_circuit() -> TestRes {
     let src = r#"
 arith(a: int, b: int) -> (int, int, int, int, bool, f64, rat, Utf8String) = {
-    local s = a + b * 2 - 1;
-    local p = 2 ^ 5;
-    local q = (17 div 5) else #divByZero -> -1;
-    local r = (17 mod 5) else #divByZero -> -1;
-    local c = (a < b) && (b >= 3);
-    local f = 3.0 / 2.0;
-    local rt = 0.5r + 1r;
-    local st = "zed" ++ "!";
+    s = a + b * 2 - 1;
+    p = 2 ^ 5;
+    q = (17 div 5) else #divByZero -> -1;
+    r = (17 mod 5) else #divByZero -> -1;
+    c = (a < b) && (b >= 3);
+    f = 3.0 / 2.0;
+    rt = 0.5r + 1r;
+    st = "zed" ++ "!";
     (s, p, q, r, c, f, rt, st)
 };
 
 neg_div_mod(a: int, b: int) -> (int, int) = {
-    local q = (a div b) else #divByZero -> -999;
-    local r = (a mod b) else #divByZero -> -888;
+    q = (a div b) else #divByZero -> -999;
+    r = (a mod b) else #divByZero -> -888;
     (q, r)
 };
 
 float_edge(x: f64, y: f64) -> (f64, f64, bool, bool, bool) = {
-    local z = x + y;
-    local q = x / y;
-    local eq = x == y;
-    local lt = x < y;
-    local ne = q != q;
+    z = x + y;
+    q = x / y;
+    eq = x == y;
+    lt = x < y;
+    ne = q != q;
     (z, q, eq, lt, ne)
 };
 
@@ -261,13 +261,13 @@ early_ret(x: int) -> int {
     if x < 0 {
         return -x;
     } else {
-        local a, b = (x, x + 1);
+        a, b = (x, x + 1);
         a + b
     }
 }
 
 str_ops(a: Utf8String, b: Utf8String) -> (Utf8String, int, bool, bool) = {
-    local c = a ++ "-" ++ b;
+    c = a ++ "-" ++ b;
     (c, len(c), c == "hi-zed", a < b)
 };
 
@@ -338,13 +338,13 @@ make_adder(base: int, tag: Utf8String) -> (int -> (int, Utf8String)) =
 apply_twice(f: int -> int, x: int) -> int = f(f(x));
 
 closure_test(a: int, s: Utf8String) -> (int, Utf8String, int) = {
-    local add = make_adder(a, s);
-    local v1, s1 = add(10);
-    local nested = (k: int) -> {
-        local inner = (m: int) -> m + k + a;
+    add = make_adder(a, s);
+    v1, s1 = add(10);
+    nested = (k: int) -> {
+        inner = (m: int) -> m + k + a;
         inner(3)
     };
-    local v2 = apply_twice(nested, 2);
+    v2 = apply_twice(nested, 2);
     (v1, s1, v2)
 };
 
@@ -371,7 +371,7 @@ classify(x: int) -> Utf8String = match x {
 };
 
 arr_pick(i: int) -> int = {
-    local xs = [10, 20, 30];
+    xs = [10, 20, 30];
     xs[i] else #outOfBounds -> -1
 };
 
@@ -459,8 +459,8 @@ int.double() -> int = this + this;
 triple(x: int) -> int = x * 3;
 rat_div(x: rat, y: rat) -> rat | #divByZero = x / y;
 check_atom(flag: bool) -> (bool, bool) = {
-    local a = (if flag { #ok } else { #err }) else #ok -> true else _ -> false;
-    local b = (if flag { #ok } else { #err }) else #err -> true else _ -> false;
+    a = (if flag { #ok } else { #err }) else #ok -> true else _ -> false;
+    b = (if flag { #ok } else { #err }) else #err -> true else _ -> false;
     (a, b)
 };
 run_misc(n: int) -> (bool, int, int, int) =

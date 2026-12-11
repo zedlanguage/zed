@@ -107,7 +107,7 @@ over(x: int) -> int = x + 1;
 take_x(x: int) -> int = x * 2;
 x = 5;
 use_puns() -> int = {
-    local rec = { x: };
+    rec = { x: };
     rec.x + take_x(x:) + loc_val() + val() + a + b + kept + pub_base_secret(Base(id: 1))
 };
 ",
@@ -120,8 +120,8 @@ import helper.{Sub, a, b, kept, loc_val, over, use_puns};
 Base.doubled() -> int = this.id * 2;
 over(s: Utf8String) -> int = len(s) + 100;
 main() -> int = {
-    local s = Sub(id: 4, extra: 6);
-    local bs = Base(id: 3);
+    s = Sub(id: 4, extra: 6);
+    bs = Base(id: 3);
     s.total() + bs.id_plus(2) + bs.doubled() + over(10) + over(\"abcd\") + use_puns() + loc_val() + a + b + kept
 };
 ",
@@ -233,7 +233,7 @@ main() -> int = 1.step0.step1.step2.step3.step4.step5.step6.step7.step8.step9;
         let entry_p = rec_pkg.write(
             "main.zed",
             &format!(
-                "import shadow.{{p}};\nmain() -> int = {{\n    local r = {rec_lit};\n    {chain}\n}};\n"
+                "import shadow.{{p}};\nmain() -> int = {{\n    r = {rec_lit};\n    {chain}\n}};\n"
             ),
         )?;
         let loaded = load_workspace_from_file(&entry_p, &PackageConfig::default())?;

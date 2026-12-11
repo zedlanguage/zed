@@ -125,7 +125,7 @@ fix_cond_and_multi_guard(c: bool, x: int, y: int) {
   };
   e_t1 = loop t {
     initial hi = 0;
-    local shadow_lam = (t) -> t;
+    shadow_lam = (t) -> t;
     hi' = match c { true -> max(hi, e_t1::frames[t - 1].hi), false -> hi };
     until hi' == hi;
   };
@@ -241,7 +241,7 @@ fix_definedness_variants(k: int, v: int, delta: Map(int, int)) {
 outer_shadow() {
   loop t {
     initial hi = 0;
-    local inner = loop t { initial a = 0; a' = a + 1; until a' == a; };
+    inner = loop t { initial a = 0; a' = a + 1; until a' == a; };
     hi' = max(hi, 1);
     until hi' == hi;
   }
@@ -249,7 +249,7 @@ outer_shadow() {
 outer_capture() {
   loop t {
     initial hi = 0;
-    local inner = loop { initial a = 0; a' = t; until a' == a; };
+    inner = loop { initial a = 0; a' = t; until a' == a; };
     hi' = max(hi, 1);
     until hi' == hi;
   }
@@ -333,15 +333,15 @@ fn fix_check_negative_controls_force_time_ordered_gen() -> TestRes {
         ),
         // Round-2 Finding 3: lambda capturing `t` in body or default param MUST force `Gen`.
         (
-            "f() { loop t { initial hi = 0; local fn_t = () -> t; hi' = max(hi, fn_t()); until hi' == hi; } }",
+            "f() { loop t { initial hi = 0; fn_t = () -> t; hi' = max(hi, fn_t()); until hi' == hi; } }",
             has_clk,
         ),
         (
-            "f() { loop t { initial hi = 0; local fn_d = (x: int = t) -> x; hi' = max(hi, fn_d()); until hi' == hi; } }",
+            "f() { loop t { initial hi = 0; fn_d = (x: int = t) -> x; hi' = max(hi, fn_d()); until hi' == hi; } }",
             has_clk,
         ),
         (
-            "f() { w = loop t { initial hi = 0; local a = w::frames[t - 2].hi; hi' = max(hi, w::frames[t - 3].hi); until hi' == hi; }; w }",
+            "f() { w = loop t { initial hi = 0; a = w::frames[t - 2].hi; hi' = max(hi, w::frames[t - 3].hi); until hi' == hi; }; w }",
             |rs| rs.contains(&GenForceReason::HistoryLookbackDepth { depth: 3 }),
         ),
         (
@@ -402,7 +402,7 @@ fn fix_check_negative_controls_force_time_ordered_gen() -> TestRes {
         ),
         // Round-2 Finding 4b: non-empty block RHS MUST NOT unwrap past `local` bindings.
         (
-            "f() { loop { initial hi = 0; hi' = { local y = hi + 1; max(hi, y) }; until hi' == hi; } }",
+            "f() { loop { initial hi = 0; hi' = { y = hi + 1; max(hi, y) }; until hi' == hi; } }",
             has_nm,
         ),
         // Round-2 Finding 4c: cross-var antitone, cross-var shift, and Mul/IntDiv/Mod scaling.
@@ -508,7 +508,7 @@ fn fix_check_negative_controls_force_time_ordered_gen() -> TestRes {
             has_ow,
         ),
         (
-            "f(k: int, v: int) { loop { initial m = Map(); m' = if k in m { local z = 1; m } else { m.set(k, v) }; until m' == m; } }",
+            "f(k: int, v: int) { loop { initial m = Map(); m' = if k in m { z = 1; m } else { m.set(k, v) }; until m' == m; } }",
             has_ow,
         ),
         ("f() { loop {} }", |rs| {

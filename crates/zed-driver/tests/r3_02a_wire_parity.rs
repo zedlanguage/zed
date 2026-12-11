@@ -197,24 +197,24 @@ fn r3_02a_keypaths_and_origin_4way_parity_and_lineage() -> TestRes {
 struct Cell { x: int }
 
 main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, [Utf8String], [Utf8String], [Utf8String], [Utf8String], int, int, int, int, int) = {
-    local m = Map((1, Map((10, Cell(x: 7)))), (2, Map()));
-    local flat = Map((2, 20), (1, 10));
-    local arr = [100, 200];
-    local s = Set(3, 1);
-    local kp_scalar = arr::keypath;
-    local kp_idx = flat[2]::keypath;
-    local kp_nested = m[1][10].x::keypath;
-    local ori_ok = arr[1]::origin;
-    local ori_fail = flat[999]::origin;
-    local kps_nested = m::keypaths;
-    local kps_fn = keypaths(s);
-    local kps_arr = arr::keypaths;
-    local kps_rng = (1..=3)::keypaths;
-    local open_err = (0..)::keypaths else #invalid -> [];
-    local sh1 = keypath_shard((1, "a"), 1, 16);
-    local sh2 = keypath_shard((1, "a"), 2, 16);
-    local sh3 = keypath_shard(42, 1, 8);
-    local sh0 = keypath_shard((1, 2), 1, 0);
+    m = Map((1, Map((10, Cell(x: 7)))), (2, Map()));
+    flat = Map((2, 20), (1, 10));
+    arr = [100, 200];
+    s = Set(3, 1);
+    kp_scalar = arr::keypath;
+    kp_idx = flat[2]::keypath;
+    kp_nested = m[1][10].x::keypath;
+    ori_ok = arr[1]::origin;
+    ori_fail = flat[999]::origin;
+    kps_nested = m::keypaths;
+    kps_fn = keypaths(s);
+    kps_arr = arr::keypaths;
+    kps_rng = (1..=3)::keypaths;
+    open_err = (0..)::keypaths else #invalid -> [];
+    sh1 = keypath_shard((1, "a"), 1, 16);
+    sh2 = keypath_shard((1, "a"), 2, 16);
+    sh3 = keypath_shard(42, 1, 8);
+    sh0 = keypath_shard((1, 2), 1, 0);
     (
         kp_scalar,
         kp_idx,
@@ -242,10 +242,10 @@ main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, [Utf8Stri
     // Verify `::origin.show` classifies normal vs failure values dynamically AND populates ZirModule::keypaths!
     let src_show = r#"
 main() -> (bool, bool, bool) = {
-    local flat = Map((1, 10));
-    local ok_s = flat[1]::origin.show;
-    local fail_s = flat[99]::origin.show;
-    local lit_s = (42)::origin.show;
+    flat = Map((1, 10));
+    ok_s = flat[1]::origin.show;
+    fail_s = flat[99]::origin.show;
+    lit_s = (42)::origin.show;
     (
         ok_s != fail_s,
         ok_s != lit_s,
@@ -312,11 +312,11 @@ fn r3_02a_as_into_repack_transpose_widen_tuples_empty_levels_4way_parity() -> Te
     // 1-level repack + outer capture + array source + parenthesized form:
     let src_repack = r#"
 main() -> (Map(int, int), Map(int, int), Map(int, int)) = {
-    local bias = 10;
-    local m = Map((1, 5), (2, 8));
-    local r1 = m as k -> v into (k + 10) -> (v * 2 + bias);
-    local r2 = [100, 200] as i -> v into (i + 1) -> (v + 1);
-    local r3 = m as (k -> v) into ((k + 1) -> (v + 1));
+    bias = 10;
+    m = Map((1, 5), (2, 8));
+    r1 = m as k -> v into (k + 10) -> (v * 2 + bias);
+    r2 = [100, 200] as i -> v into (i + 1) -> (v + 1);
+    r3 = m as (k -> v) into ((k + 1) -> (v + 1));
     (r1, r2, r3)
 };
 "#;
@@ -329,11 +329,11 @@ main() -> (Map(int, int), Map(int, int), Map(int, int)) = {
     // 2-level transpose + empty-level preservation on affine repack + empty-level drop on transpose:
     let src_nested = r#"
 main() -> (Map(int, Map(int, int)), Map(int, Map(int, int)), Map(int, Map(int, int))) = {
-    local m = Map((1, Map((10, 5), (20, 7))), (2, Map()));
-    local transposed = m as k1 -> k2 -> v into k2 -> k1 -> v;
-    local shifted = m as k1 -> k2 -> v into (k1 + 1) -> (k2 + 1) -> (v * 10);
-    local flat = Map((1, 10), (2, 20), (3, 30));
-    local widened = flat as k -> v into (k mod 2) -> k -> v;
+    m = Map((1, Map((10, 5), (20, 7))), (2, Map()));
+    transposed = m as k1 -> k2 -> v into k2 -> k1 -> v;
+    shifted = m as k1 -> k2 -> v into (k1 + 1) -> (k2 + 1) -> (v * 10);
+    flat = Map((1, 10), (2, 20), (3, 30));
+    widened = flat as k -> v into (k mod 2) -> k -> v;
     (transposed, shifted, widened)
 };
 "#;
@@ -347,9 +347,9 @@ main() -> (Map(int, Map(int, int)), Map(int, Map(int, int)), Map(int, Map(int, i
     // Tupled input keys -> tupled output keys AND tupled input -> nested 2-level map:
     let src_tuples = r#"
 main() -> (Map((int, int), int), Map(int, Map(int, int))) = {
-    local m = Map(((1, 2), 10), ((3, 4), 20));
-    local swapped = m as (a, b) -> v into (b, a) -> v;
-    local nested = m as (a, b) -> v into a -> b -> (v + 1);
+    m = Map(((1, 2), 10), ((3, 4), 20));
+    swapped = m as (a, b) -> v into (b, a) -> v;
+    nested = m as (a, b) -> v into a -> b -> (v + 1);
     (swapped, nested)
 };
 "#;
@@ -363,10 +363,10 @@ main() -> (Map((int, int), int), Map(int, Map(int, int))) = {
     // affine shift preserving empty inner levels at both depth 2 and depth 3:
     let src_empty_depth3 = r#"
 main() -> (Map(int, Map(int, int)), Map(int, Map(int, Map(int, int)))) = {
-    local m2 = Map((1, Map((10, 5))), (2, Map()));
-    local tr_shift = m2 as k1 -> k2 -> v into (k2 + 1) -> (k1 + 1) -> v;
-    local m3 = Map((1, Map((10, Map((100, 5))), (20, Map()))), (2, Map()));
-    local sh3 = m3 as k1 -> k2 -> k3 -> v into (k1 + 1) -> (k2 + 1) -> (k3 + 1) -> v;
+    m2 = Map((1, Map((10, 5))), (2, Map()));
+    tr_shift = m2 as k1 -> k2 -> v into (k2 + 1) -> (k1 + 1) -> v;
+    m3 = Map((1, Map((10, Map((100, 5))), (20, Map()))), (2, Map()));
+    sh3 = m3 as k1 -> k2 -> k3 -> v into (k1 + 1) -> (k2 + 1) -> (k3 + 1) -> v;
     (tr_shift, sh3)
 };
 "#;
@@ -383,17 +383,17 @@ fn r3_02a_as_into_reductions_names_and_collision_bubbling_4way_parity() -> TestR
     // Monoid reductions (+, *, ++, &&, ||), colliding-key group reduction, empty-level identity:
     let src_reduce = r#"
 main() -> (Map(int, int), Map(int, int), Map(int, int), Map(int, Utf8String), Map(int, bool), Map(int, bool)) = {
-    local m2 = Map((1, Map((10, 5), (20, 7))), (2, Map()));
-    local sum_m = m2 as k1 -> k2 -> v into k1 -> v >< +;
-    local prod_m = m2 as k1 -> k2 -> v into k1 -> v >< (*);
-    local shift = 2;
-    local flat = Map((1, 10), (2, 20), (3, 30), (4, 40));
-    local parity_sum = flat as k -> v into ((k + shift) mod 2) -> v >< (+);
-    local ms = Map((1, Map((1, "a"), (2, "b"))), (2, Map()));
-    local cat_m = ms as k1 -> k2 -> v into k1 -> v >< ++;
-    local mb = Map((1, Map((1, true), (2, false))), (2, Map()));
-    local and_m = mb as k1 -> k2 -> v into k1 -> v >< &&;
-    local or_m = mb as k1 -> k2 -> v into k1 -> v >< ||;
+    m2 = Map((1, Map((10, 5), (20, 7))), (2, Map()));
+    sum_m = m2 as k1 -> k2 -> v into k1 -> v >< +;
+    prod_m = m2 as k1 -> k2 -> v into k1 -> v >< (*);
+    shift = 2;
+    flat = Map((1, 10), (2, 20), (3, 30), (4, 40));
+    parity_sum = flat as k -> v into ((k + shift) mod 2) -> v >< (+);
+    ms = Map((1, Map((1, "a"), (2, "b"))), (2, Map()));
+    cat_m = ms as k1 -> k2 -> v into k1 -> v >< ++;
+    mb = Map((1, Map((1, true), (2, false))), (2, Map()));
+    and_m = mb as k1 -> k2 -> v into k1 -> v >< &&;
+    or_m = mb as k1 -> k2 -> v into k1 -> v >< ||;
     (sum_m, prod_m, parity_sum, cat_m, and_m, or_m)
 };
 "#;
@@ -406,13 +406,13 @@ main() -> (Map(int, int), Map(int, int), Map(int, int), Map(int, Utf8String), Ma
     // Value-keyed inversion (#collision bubbling + catch) and §6.3 `::names` propagation:
     let src_coll_names = r#"
 main() -> (Map(int, int), Map(int, int), (Utf8String, Utf8String, Utf8String), (Utf8String, Utf8String)) = {
-    local bij = Map((1, 10), (2, 20));
-    local dup = Map((1, 10), (2, 10));
-    local inv_ok = bij as k -> v into v -> k else #collision -> Map((0, -1));
-    local inv_bad = dup as k -> v into v -> k else #collision -> Map((0, -1));
-    local m2 = Map((1, Map((10, 5))));
-    local labeled = m2 as k1 -> k2 -> v into outer: k2 -> inner: k1 -> total: v;
-    local direct_names = (bij as k -> v into id: k -> score: v)::names;
+    bij = Map((1, 10), (2, 20));
+    dup = Map((1, 10), (2, 10));
+    inv_ok = bij as k -> v into v -> k else #collision -> Map((0, -1));
+    inv_bad = dup as k -> v into v -> k else #collision -> Map((0, -1));
+    m2 = Map((1, Map((10, 5))));
+    labeled = m2 as k1 -> k2 -> v into outer: k2 -> inner: k1 -> total: v;
+    direct_names = (bij as k -> v into id: k -> score: v)::names;
     (inv_ok, inv_bad, labeled::names, direct_names)
 };
 "#;
@@ -426,11 +426,11 @@ main() -> (Map(int, int), Map(int, int), (Utf8String, Utf8String, Utf8String), (
     // unnamed collection `::names` (`design/04-01 §6.3` `"_"` sentinel):
     let src_names_chain = r#"
 main() -> ((Utf8String, Utf8String, Utf8String), (Utf8String, Utf8String), (Utf8String, Utf8String)) = {
-    local m2 = Map((1, Map((10, 5))));
-    local labeled = m2 as k1 -> k2 -> v into outer: k2 -> inner: k1 -> total: v;
-    local aliased = labeled;
-    local bij = Map((1, 10), (2, 20));
-    local guarded = bij as k -> v into k_out: v -> v_out: k else #collision -> Map((0, -1));
+    m2 = Map((1, Map((10, 5))));
+    labeled = m2 as k1 -> k2 -> v into outer: k2 -> inner: k1 -> total: v;
+    aliased = labeled;
+    bij = Map((1, 10), (2, 20));
+    guarded = bij as k -> v into k_out: v -> v_out: k else #collision -> Map((0, -1));
     (aliased::names, guarded::names, bij::names)
 };
 "#;
@@ -490,9 +490,9 @@ main() -> (Map(int, int), Utf8String, (Utf8String, Utf8String)) {
         let dot_file = tmp.join("dot.zed");
         let leg_src = r#"
 main() -> int = {
-    local m = Map((1, 10), (2, 20), (3, 30));
-    local g = m as k -> v into (k mod 2) -> v >< +;
-    local s = keypath_shard((1, "a"), 1, 16);
+    m = Map((1, 10), (2, 20), (3, 30));
+    g = m as k -> v into (k mod 2) -> v >< +;
+    s = keypath_shard((1, "a"), 1, 16);
     (g[1] else #notFound -> 0) + (if s >= 0 && s < 16 { 1 } else { 0 })
 };
 "#;

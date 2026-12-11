@@ -63,7 +63,7 @@ bench_ologn_zero_halve(n: int) -> int = halve_rec(n, 0);
 bench_zero_linear(n: int) -> int = sum_rec(0, n * 24, 0);
 
 bench_alloc_arr(n: int) -> int = {
-    local xs = for i in 0..<n { i + 1 };
+    xs = for i in 0..<n { i + 1 };
     xs.len
 };
 
@@ -194,7 +194,7 @@ main() -> int = 0;
         &alloc,
         r#"
 bench_o1_alloc_bug(n: int) -> int = {
-    local xs = [n, n + 1];
+    xs = [n, n + 1];
     xs.len
 };
 main() -> int = 0;

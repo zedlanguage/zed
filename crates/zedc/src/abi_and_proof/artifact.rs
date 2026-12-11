@@ -9,8 +9,7 @@ use crate::commands::write_bytes;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use zed_driver::{
-    CompiledUnit, DiagFormat, JsonWriter, PackageConfig, SyntaxMode, compile_workspace_file,
-    hash_source_hex,
+    CompiledUnit, DiagFormat, JsonWriter, PackageConfig, compile_workspace_file, hash_source_hex,
 };
 use zed_verify::{decode_proof_artifact_text, encode_proof_artifact_text, verify_trace_order_cert};
 
@@ -34,11 +33,7 @@ struct ProofSummary {
 }
 
 fn compile(file: &Path, dot_assign: bool) -> Result<(CompiledUnit, String)> {
-    let mode = if dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
+    let mode = crate::syntax_mode_flag(dot_assign);
     let ws = compile_workspace_file(
         file,
         PackageConfig {

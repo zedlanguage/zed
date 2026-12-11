@@ -30,8 +30,8 @@ use zed_check::{
 use zed_intern::{Interner, SymId};
 use zed_resolve::resolve_unit;
 use zed_span::{BytePos, FileId, Span};
-use zed_syntax::ast::{CallArg, Expr, ExprId, IndexKey, StmtId};
-use zed_syntax::parser::{parse_expr, parse_module};
+use zed_syntax::ast::{CallArg, Expr, ExprId, IndexKey, StmtId, SyntaxMode};
+use zed_syntax::parser::{parse_expr, parse_module, parse_module_with_mode};
 
 fn sp(a: u32, b: u32) -> Span {
     Span::new(FileId(0), BytePos(a), BytePos(b))
@@ -313,7 +313,7 @@ fn disjoint_ast_and_piecewise_comprehensive_edges() {
     }
 
     let (am, em) = parse_k(
-        "{ local _a = grid[i].cell*.relax(); local _b = mat[0][i]*.relax(); local _c = (a -> a*.bump()); return c*.bump(); }",
+        "{ _a = grid[i].cell*.relax(); _b = mat[0][i]*.relax(); _c = (a -> a*.bump()); return c*.bump(); }",
         &mut interner,
     );
     assert!(find_non_key_mut_calls(&am, em, &[]).is_empty());
@@ -649,35 +649,35 @@ fn surface_flow_must_assign_presburger_and_indexed_bounds_edges() {
 edge_loops(c: bool, n: int, grid: [int]) = {
   // 1. Unconditional break, return inside loop, local decl fn/indexed/bind, nested for updating grid,
   //    uninterned push `uninit_p' <- 1`, `local x' = x + 1` Decl::Bind inside loop.
-  local l1 = loop t {
-    initial x: int = 0;
-    initial arr = grid;
+  l1 = loop t {
+    initial .x: int = 0;
+    initial .arr = grid;
     while t < 3;
-    local helper(z: int) = z + 1;
-    local arr_loc[i in 0..<2] = i with arr_loc[-1] = 0;
-    local a_p'[i in 0..<2] = i;
+    helper(z: int) = z + 1;
+    arr_loc[i in 0..<2] = i with arr_loc[-1] = 0;
+    a_p'[i in 0..<2] = i;
     for i in 0..<2 { arr[i]*.relax() };
-    local x' = x + 1;
+    x' = x + 1;
     if t == 99 { return 0; };
     if c { break; };
     break;
   };
   loop { uninit_p' <- 1; until true; };
   // 2. Presburger wrong directions, unsupported op, non-invariant bound, non-affine sub, local induction.
-  local l2 = loop t { initial k: int = 10; while k < 0; k' = k - 1; };
-  local l3 = loop t { initial k = 0; k' = k + 1; until k' < 10; };
-  local l4 = loop t { initial k = 0; while t != 5; k' = k + 1; };
-  local l5 = loop t { initial k = 0; while t < k; k' = k + 1; };
-  local l6 = loop t { initial k = 0; while k < 5; k' = 1 - k; };
-  loop { initial k: int = 0; while k < 6; local k' = k + 2; };
+  l2 = loop t { initial .k: int = 10; while k < 0; k' = k - 1; };
+  l3 = loop t { initial .k = 0; k' = k + 1; until k' < 10; };
+  l4 = loop t { initial .k = 0; while t != 5; k' = k + 1; };
+  l5 = loop t { initial .k = 0; while t < k; k' = k + 1; };
+  l6 = loop t { initial .k = 0; while k < 5; k' = 1 - k; };
+  loop { initial k: int = 0; while k < 6; k' = k + 2; };
   // 3. 1D IndexedDef with covered negative constant lookback + outer array read.
-  local id1[i in 0..<4] = id1[i - 1] + id1[-1] + (grid[n] else #outOfBounds -> 0) with id1[-1] = 0;
+  id1[i in 0..<4] = id1[i - 1] + id1[-1] + (grid[n] else #outOfBounds -> 0) with id1[-1] = 0;
   // 4. Nested loop referencing outer `walk::frames[t - 1].p`.
-  local walk = loop t {
-    initial p = 0;
+  walk = loop t {
+    initial .p = 0;
     while t < 3;
     inner = loop s {
-      initial q = 0;
+      initial .q = 0;
       while s < 2;
       outer_p = walk::frames[t - 1].p;
       q' = q + outer_p;
@@ -695,7 +695,7 @@ edge_loops(c: bool, n: int, grid: [int]) = {
     );
 
     let t_id2 = check_module(
-        "f(n: int) = { local id2[i in 0..<n][j in 0..<2] = id2[i - 1][j] + id2[i][j - 1] with id2[-1][j in 0..<2] = 0; id2 };",
+        "f(n: int) = { id2[i in 0..<n][j in 0..<2] = id2[i - 1][j] + id2[i][j - 1] with id2[-1][j in 0..<2] = 0; id2 };",
     );
     assert!(
         t_id2
@@ -705,7 +705,7 @@ edge_loops(c: bool, n: int, grid: [int]) = {
             .any(|d| d.code == zed_check::E_GEN_MISSING_BOUNDARY)
     );
     let t_id2_fwd = check_module(
-        "f(n: int) = { local id2[i in 0..<2][j in 0..<2] = id2[i + 1][j] + id2[i - 1][j] + id2[n][j]; id2 };",
+        "f(n: int) = { id2[i in 0..<2][j in 0..<2] = id2[i + 1][j] + id2[i - 1][j] + id2[n][j]; id2 };",
     );
     assert!(
         t_id2_fwd
@@ -723,7 +723,7 @@ edge_loops(c: bool, n: int, grid: [int]) = {
     // Flow negative controls: bare `walk` self-read, primed read inside `if` break condition,
     // and loop unbounded data-dependent lookback `walk::frames[t - ks[t]].p`.
     let t_self = check_module(
-        "f() = { local walk = loop t { initial x = 0; while t < 2; y = walk; x' = x + 1; }; walk };",
+        "f() = { walk = loop t { initial .x = 0; while t < 2; y = walk; x' = x + 1; }; walk };",
     );
     assert!(
         t_self
@@ -734,7 +734,7 @@ edge_loops(c: bool, n: int, grid: [int]) = {
     );
 
     let t_primed = check_module(
-        "f() = loop t { initial x = 0; while t < 3; x' = x + 1; if x' > 0 { break; }; };",
+        "f() = loop t { initial .x = 0; while t < 3; x' = x + 1; if x' > 0 { break; }; };",
     );
     assert!(
         t_primed
@@ -745,7 +745,7 @@ edge_loops(c: bool, n: int, grid: [int]) = {
     );
 
     let t_unb = check_module(
-        "f(ks: [int]) = { local walk = loop t { initial p = 0; while t < 3; q = walk::frames[t - ks[t]].p; p' = p + q; }; walk };",
+        "f(ks: [int]) = { walk = loop t { initial .p = 0; while t < 3; q = walk::frames[t - ks[t]].p; p' = p + q; }; walk };",
     );
     assert!(
         t_unb
@@ -768,15 +768,15 @@ mk_cell() -> int = 0;
 
 f(c: bool, flag: bool, v16: f16, vb: bf16, v32: f32, cell0: int, grid: [[int]], a: int, b: int, k: int, s: Utf8String) = {
   // Annotated local decls + port push + tuple bind + mut-call update + non-root mut call
-  local l1 = loop t {
-    initial x = 0;
-    initial cell = cell0;
-    initial u = if c { 0 } else { 1.5 };
-    initial a16 = v16;
-    initial abf = vb;
-    initial a32 = v32;
-    initial p, q = (0, 1);
-    initial fn_v = (y: int) -> y + 1;
+  l1 = loop t {
+    initial .x = 0;
+    initial .cell = cell0;
+    initial .u = if c { 0 } else { 1.5 };
+    initial .a16 = v16;
+    initial .abf = vb;
+    initial .a32 = v32;
+    initial .p, .q = (0, 1);
+    initial .fn_v = (y: int) -> y + 1;
     while t < 3;
     @note x' = 1 + x;
     @note loc_idx[i in 0..<2] = i;
@@ -795,33 +795,35 @@ f(c: bool, flag: bool, v16: f16, vb: bf16, v32: f32, cell0: int, grid: [[int]], 
     fn_v' = fn_v;
   };
   // Presburger countdown (`Sub`), reversed `Add`, flipped `Eq`, non-binary guard, non-var cmp
-  local l_down = loop { initial n = 5; while n > 0; n' = n - 1; };
-  local l_eq = loop { initial n = 0; n' = n + 1; until 10 == n; };
-  local l_flag = loop { initial n = 0; while flag; n' = n + 1; };
-  local l_cmp = loop { initial n = 0; while 1 < 2; n' = n + 1; };
+  l_down = loop { initial .n = 5; while n > 0; n' = n - 1; };
+  l_eq = loop { initial .n = 0; n' = n + 1; until 10 == n; };
+  l_flag = loop { initial .n = 0; while flag; n' = n + 1; };
+  l_cmp = loop { initial .n = 0; while 1 < 2; n' = n + 1; };
   // Disjoint AST: symbolic Below/Through/Sub/non-name/Open + affine residues + nested index mut
-  local s_rng[i in a..<b] = i;
-  local s_rng[i in b..=b + 2] = i;
-  local s_sub[i in a - 1..=b] = i;
-  local s_non[i in (a + b) + 1..=b + 5] = i;
-  local s_ab[i in a + b..=b + 5] = i;
-  local s_open[i in a..] = i;
-  local res_a[k * 2] = 1;
-  local res_a[k * 2 + 1] = 2;
-  local res_b[2 * k - 1] = 3;
-  local res_c[(k + 1) + 1] = 4;
-  local res_m1[k * 1 + 1] = 5;
-  local res_ma[k * 2 + a] = 6;
-  local res_ka[k * a] = 7;
-  local ok_grid[i in 0..<2] = grid[i][0]*.bump(1);
-  local msg = "step=${s}";
+  s_rng[i in a..<b] = i;
+  s_rng[i in b..=b + 2] = i;
+  s_sub[i in a - 1..=b] = i;
+  s_non[i in (a + b) + 1..=b + 5] = i;
+  s_ab[i in a + b..=b + 5] = i;
+  s_open[i in a..] = i;
+  res_a[k * 2] = 1;
+  res_a[k * 2 + 1] = 2;
+  res_b[2 * k - 1] = 3;
+  res_c[(k + 1) + 1] = 4;
+  res_m1[k * 1 + 1] = 5;
+  res_ma[k * 2 + a] = 6;
+  res_ka[k * a] = 7;
+  ok_grid[i in 0..<2] = grid[i][0]*.bump(1);
+  msg = "step=${s}";
   // Lambda shadowing `t` in `initial`, lambda shadowing `x` in loop body, and non-empty array `for`.
-  local l_shad = loop t {
-    initial f = (t: int = a) -> t + 1;
-    initial x = 0;
+  l_shad = loop t {
+    initial .f = (t: int = a) -> t + 1;
+    initial .x = 0;
     while t < 2;
     g = (x: int = 1) -> x + 2;
-    for i in [1, 2] { x' = x + i; };
+    _ = g(0);
+    _for_arr = for i in [1, 2] { x + i };
+    x' = x + 1;
     f' = f;
   };
   (l1, l_down, l_eq, l_flag, l_cmp, s_rng, s_sub, s_non, s_ab, s_open, res_a, res_b, res_c, res_m1, res_ma, res_ka, ok_grid, msg, l_shad)
@@ -838,7 +840,7 @@ f(c: bool, flag: bool, v16: f16, vb: bf16, v32: f32, cell0: int, grid: [[int]], 
     let t_mut_args = check_module(
         r#"
 int.bump(d: int) -> int = this + d;
-f(cell: int) = { local out[i in 0..<2] = cell*.bump(i); out };
+f(cell: int) = { out[i in 0..<2] = cell*.bump(i); out };
 "#,
     );
     assert!(
@@ -851,12 +853,12 @@ f(cell: int) = { local out[i in 0..<2] = cell*.bump(i); out };
 
     // Unresolved name inside `initial` RHS (`Resolution::Error | None` branch)
     let t_init_err =
-        check_module("f() = loop { initial x = missing_outer_val; while x < 2; x' = x + 1; };");
+        check_module("f() = loop { initial .x = missing_outer_val; while x < 2; x' = x + 1; };");
     assert!(t_init_err.has_errors());
 
     // String interpolation inside a loop triggers `E_GEN_PRIMED_READ` on `${x'}` hole.
     let t_interp_primed =
-        check_module("f() = loop t { initial x = 0; while t < 2; x' = x + 1; s = \"v=${x'}\"; };");
+        check_module("f() = loop t { initial .x = 0; while t < 2; x' = x + 1; s = \"v=${x'}\"; };");
     assert!(
         t_interp_primed
             .diags
@@ -867,7 +869,7 @@ f(cell: int) = { local out[i in 0..<2] = cell*.bump(i); out };
 
     // Soundness regressions: lambda capture in `initial`, lambda/for primed read, and empty/breaking `for`.
     let t_init_lam = check_module(
-        "f() = loop t { initial h = () -> t; initial x = 0; while t < 2; x' = x + 1; h' = h; };",
+        "f() = loop t { initial .h = () -> t; initial .x = 0; while t < 2; x' = x + 1; h' = h; };",
     );
     assert!(
         t_init_lam
@@ -877,7 +879,7 @@ f(cell: int) = { local out[i in 0..<2] = cell*.bump(i); out };
             .any(|d| d.code == zed_check::E_GEN_INITIAL_SCOPE)
     );
     let t_lam_primed =
-        check_module("f() = loop t { initial x = 0; while t < 2; x' = x + 1; h = () -> x'; };");
+        check_module("f() = loop t { initial .x = 0; while t < 2; x' = x + 1; h = () -> x'; };");
     assert!(
         t_lam_primed
             .diags
@@ -886,7 +888,7 @@ f(cell: int) = { local out[i in 0..<2] = cell*.bump(i); out };
             .any(|d| d.code == E_GEN_PRIMED_READ)
     );
     let t_for_primed = check_module(
-        "f() = loop t { initial x = 0; while t < 2; x' = x + 1; for i in 0..<2 where i >= 0 { y = x'; }; };",
+        "f() = loop t { initial .x = 0; while t < 2; x' = x + 1; for i in 0..<2 where i >= 0 { y = x'; }; };",
     );
     assert!(
         t_for_primed
@@ -895,13 +897,25 @@ f(cell: int) = { local out[i in 0..<2] = cell*.bump(i); out };
             .iter()
             .any(|d| d.code == E_GEN_PRIMED_READ)
     );
+    // Legacy-mode `E_GEN_UNUPDATED_RECURRENCE` checks (DotAssign auto-carries-forward non-keyed initials).
     for bad_for in [
         "f() = loop t { initial x = 0; while t < 2; for i in 0..<0 { x' = x + 1; }; };",
         "f() = loop t { initial x = 0; while t < 2; for i in 0..<2 { if i == 0 { break; }; x' = x + 1; }; };",
         "f() = loop t { initial x = 0; while t < 2; if t == 1 { x' = x + 1; }; for i in 0..<2 { break; }; };",
         "f() = loop t { initial x = 0; while t < 2; for i in 0..<2 where i > 0 { x' = x + 1; }; };",
     ] {
-        let res = check_module(bad_for);
+        let mut i = Interner::new();
+        let parsed = parse_module_with_mode(FileId(0), bad_for, &mut i, SyntaxMode::Legacy);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let prelude = standard_prelude_with_collections(&mut i);
+        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &i, &prelude);
+        let res = check_unit(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &mut i,
+            Some(bad_for),
+        );
         assert!(
             res.diags
                 .as_slice()

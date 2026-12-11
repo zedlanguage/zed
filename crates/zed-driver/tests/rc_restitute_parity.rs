@@ -56,8 +56,8 @@ loop_vec(n: int, xs: Vec(int)) -> Vec(int) =
     if n <= 0 {
         xs
     } else {
-        local idx = n mod 8;
-        local xs2 = xs.set(idx, n * 10) else #outOfBounds -> xs;
+        idx = n mod 8;
+        xs2 = xs.set(idx, n * 10) else #outOfBounds -> xs;
         loop_vec(n - 1, xs2)
     };
 
@@ -69,22 +69,22 @@ pop_or_keep(s: Vec(int)) -> Vec(int) =
 
 main() -> int = {
     // 1. Unique PVec loop mixing in-bounds (0..3) and #outOfBounds (4..7) iterations.
-    local u = loop_vec(12, [1, 2, 3, 4]);
-    local u0 = u[0] else #outOfBounds -> -1;
-    local u1 = u[1] else #outOfBounds -> -1;
-    local u3 = u[3] else #outOfBounds -> -1;
+    u = loop_vec(12, [1, 2, 3, 4]);
+    u0 = u[0] else #outOfBounds -> -1;
+    u1 = u[1] else #outOfBounds -> -1;
+    u3 = u[3] else #outOfBounds -> -1;
 
     // 2. Dynamically shared (rc == 2) PVec preserves original untouched.
-    local orig = [100, 200, 300, 400];
-    local sh = loop_vec(10, orig);
-    local o0 = orig[0];
-    local s1 = sh[1] else #outOfBounds -> -1;
+    orig = [100, 200, 300, 400];
+    sh = loop_vec(10, orig);
+    o0 = orig[0];
+    s1 = sh[1] else #outOfBounds -> -1;
 
     // 3. ArrayPop Gamma tag-guard restitution on empty, non-empty, and shared vectors.
-    local e0 = pop_or_keep([]);
-    local p1 = pop_or_keep([7, 8, 9]);
-    local sh_p = [5, 6];
-    local p2 = pop_or_keep(sh_p);
+    e0 = pop_or_keep([]);
+    p1 = pop_or_keep([7, 8, 9]);
+    sh_p = [5, 6];
+    p2 = pop_or_keep(sh_p);
     u0 + u1 + u3 + o0 + s1 + len(e0) + len(p1) + len(p2) + len(sh_p)
 };
 "#;
@@ -120,8 +120,8 @@ loop_map(n: int, m: Map(int, int)) -> Map(int, int) =
     if n <= 0 {
         m
     } else {
-        local k = n mod 6;
-        local m2 = wrap_update(m, k, n * 3) else #notFound -> m else #badKey -> m;
+        k = n mod 6;
+        m2 = wrap_update(m, k, n * 3) else #notFound -> m else #badKey -> m;
         loop_map(n - 1, m2)
     };
 
@@ -130,21 +130,21 @@ partial_call(m: Map(int, int), k: int, v: int) -> Map(int, int) | #badKey =
 
 main() -> int = {
     // 1. Unique PMap loop with hits (0, 1, 2) and #notFound misses (3, 4, 5).
-    local base = Map((0, 1), (1, 2), (2, 3));
-    local m1 = loop_map(12, base);
+    base = Map((0, 1), (1, 2), (2, 3));
+    m1 = loop_map(12, base);
     // 2. Shared PMap retains original values.
-    local sh = Map((0, 50), (1, 60), (2, 70));
-    local m_sh = loop_map(8, sh);
+    sh = Map((0, 50), (1, 60), (2, 70));
+    m_sh = loop_map(8, sh);
     // 3. remove_checked hit & miss.
-    local r_hit = remove_checked(Map((1, 10), (2, 20)), 1) else #notFound -> Map((99, 0));
-    local r_miss = remove_checked(Map((1, 10)), 9) else #notFound -> Map((1, 10));
+    r_hit = remove_checked(Map((1, 10), (2, 20)), 1) else #notFound -> Map((99, 0));
+    r_miss = remove_checked(Map((1, 10)), 9) else #notFound -> Map((1, 10));
     // 4. Partial error handling letting #badKey propagate cleanly with 0 leaks.
-    local p_bad = match partial_call(Map((1, 5)), -3, 99) { #badKey -> 7, _ -> 0 };
-    local v0 = m1[0] else #notFound -> -1;
-    local v1 = m1[1] else #notFound -> -1;
-    local v2 = m1[2] else #notFound -> -1;
-    local s0 = sh[0] else #notFound -> -1;
-    local ms1 = m_sh[1] else #notFound -> -1;
+    p_bad = match partial_call(Map((1, 5)), -3, 99) { #badKey -> 7, _ -> 0 };
+    v0 = m1[0] else #notFound -> -1;
+    v1 = m1[1] else #notFound -> -1;
+    v2 = m1[2] else #notFound -> -1;
+    s0 = sh[0] else #notFound -> -1;
+    ms1 = m_sh[1] else #notFound -> -1;
     v0 + v1 + v2 + s0 + ms1 + r_hit.len + r_miss.len + p_bad
 };
 "#;
@@ -162,8 +162,8 @@ loop_v1(n: int, state: { xs: Vec(int), count: int }) -> { xs: Vec(int), count: i
     if n <= 0 {
         state
     } else {
-        local xs = state.xs;
-        local xs2 = xs.set(n mod 6, n) else #outOfBounds -> xs;
+        xs = state.xs;
+        xs2 = xs.set(n mod 6, n) else #outOfBounds -> xs;
         loop_v1(n - 1, state with { xs = xs2, count = state.count + 1 })
     };
 
@@ -183,7 +183,7 @@ loop_v2(n: int, state: { xs: Vec(int), count: int }) -> { xs: Vec(int), count: i
 
 // Dying aggregate dismantle + DropResidual reading scalar sibling after refcounted take.
 consume_record(r: { xs: Vec(int), ys: Vec(int), bonus: int }) -> int = {
-    local a = r.xs.push(r.bonus);
+    a = r.xs.push(r.bonus);
     len(a) + (a[len(a) - 1] else #outOfBounds -> 0)
 };
 
@@ -192,24 +192,24 @@ swap_vecs(t: (Vec(int), Vec(int))) -> (Vec(int), Vec(int)) =
     match t { (a, b) -> (b, a) };
 
 main() -> int = {
-    local s1 = loop_v1(10, { xs: [0, 0, 0], count: 0 });
-    local s2 = loop_v2(10, { xs: [0, 0, 0], count: 0 });
+    s1 = loop_v1(10, { xs: [0, 0, 0], count: 0 });
+    s2 = loop_v2(10, { xs: [0, 0, 0], count: 0 });
 
     // Dynamically shared records preserve originals under BOTH Version 1 and Version 2!
-    local sh1 = { xs: [9, 8, 7], count: 5 };
-    local u1 = loop_v1(8, sh1);
-    local sh2 = { xs: [9, 8, 7], count: 5 };
-    local u2 = loop_v2(8, sh2);
+    sh1 = { xs: [9, 8, 7], count: 5 };
+    u1 = loop_v1(8, sh1);
+    sh2 = { xs: [9, 8, 7], count: 5 };
+    u2 = loop_v2(8, sh2);
 
-    local c_val = consume_record({ xs: [1, 2], ys: [3, 4], bonus: 11 });
-    local sw_len = match swap_vecs(([10, 20], [30, 40, 50])) { (a, b) -> len(a) * 10 + len(b) };
+    c_val = consume_record({ xs: [1, 2], ys: [3, 4], bonus: 11 });
+    sw_len = match swap_vecs(([10, 20], [30, 40, 50])) { (a, b) -> len(a) * 10 + len(b) };
 
-    local x1 = s1.xs[1] else #outOfBounds -> -1;
-    local x2 = s2.xs[1] else #outOfBounds -> -1;
-    local o1 = sh1.xs[1];
-    local o2 = sh2.xs[1];
-    local n1 = u1.xs[1] else #outOfBounds -> -1;
-    local n2 = u2.xs[1] else #outOfBounds -> -1;
+    x1 = s1.xs[1] else #outOfBounds -> -1;
+    x2 = s2.xs[1] else #outOfBounds -> -1;
+    o1 = sh1.xs[1];
+    o2 = sh2.xs[1];
+    n1 = u1.xs[1] else #outOfBounds -> -1;
+    n2 = u2.xs[1] else #outOfBounds -> -1;
     s1.count + s2.count + x1 + x2 + sh1.count + sh2.count + o1 + o2 + u1.count + u2.count + n1 + n2 + c_val + sw_len
 };
 "#;

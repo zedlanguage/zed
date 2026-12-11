@@ -67,8 +67,8 @@ fn eval_kernel_int(tag: &str, src: &str) -> Result<i64, Box<dyn Error>> {
 fn r4_r10_u3_kernel_order_indexed_def_par_bool_forward_refs() -> TestRes {
     let and_src = r#"
 main() -> int = {
-    local flags[i in 0..<2] = true &&& later(i + 1);
-    local later(x: int) -> bool = x > 0;
+    flags[i in 0..<2] = true &&& later(i + 1);
+    later(x: int) -> bool = x > 0;
     if (flags[0] else #outOfBounds -> false) { 1 } else { 0 }
 };
 "#;
@@ -79,8 +79,8 @@ main() -> int = {
 
     let or_src = r#"
 main() -> int = {
-    local flags[i in 0..<2] = false ||| later(i + 1);
-    local later(x: int) -> bool = x > 0;
+    flags[i in 0..<2] = false ||| later(i + 1);
+    later(x: int) -> bool = x > 0;
     if (flags[1] else #outOfBounds -> false) { 1 } else { 0 }
 };
 "#;
@@ -88,8 +88,8 @@ main() -> int = {
 
     let nested_src = r#"
 main() -> int = {
-    local flags[i in 0..<2] = true &&& (false ||| check(i + 2));
-    local check(v: int) -> bool = v >= 2;
+    flags[i in 0..<2] = true &&& (false ||| check(i + 2));
+    check(v: int) -> bool = v >= 2;
     (if (flags[0] else #outOfBounds -> false) { 1 } else { 0 })
         + (if (flags[1] else #outOfBounds -> false) { 1 } else { 0 })
 };

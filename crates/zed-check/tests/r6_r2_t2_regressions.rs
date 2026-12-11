@@ -93,7 +93,7 @@ fn r6_r2_u2_vector_a_expr_annotations_never_upgrade_runtime_value_position() -> 
         ),
         (
             "bind_rhs",
-            "leak(s: Secret) -> int = { local x = @erased s.ghost; x };",
+            "leak(s: Secret) -> int = { x = @erased s.ghost; x };",
         ),
     ];
     for (label, body) in bad_cases {
@@ -134,7 +134,7 @@ fn r6_r2_u2_vector_b_nested_erased_decls_scoped_lifo() -> TestRes {
     let bad_cases = [
         (
             "nested_erased_bind",
-            "leak(s: Secret) -> int = { @erased local g = s.ghost; g };",
+            "leak(s: Secret) -> int = { @erased g = s.ghost; g };",
         ),
         (
             "nested_erased_fn",
@@ -142,11 +142,11 @@ fn r6_r2_u2_vector_b_nested_erased_decls_scoped_lifo() -> TestRes {
         ),
         (
             "nested_law_bind",
-            "leak(s: Secret) -> int = { @law local p = s.ghost >= 0; if p { 1 } else { 0 } };",
+            "leak(s: Secret) -> int = { @law p = s.ghost >= 0; if p { 1 } else { 0 } };",
         ),
         (
             "nested_proof_bind",
-            "leak(s: Secret) -> int = { @proof local pf = s.ghost; pf };",
+            "leak(s: Secret) -> int = { @proof pf = s.ghost; pf };",
         ),
         (
             "nested_erased_indexed",
@@ -154,11 +154,11 @@ fn r6_r2_u2_vector_b_nested_erased_decls_scoped_lifo() -> TestRes {
         ),
         (
             "nested_erased_restored_after_inner_shadow",
-            "leak(s: Secret) -> int = { @erased local g = s.ghost; local _u = { local g = 1; g }; g };",
+            "leak(s: Secret) -> int = { @erased g = s.ghost; _u = { g = 1; g }; g };",
         ),
         (
             "nested_erased_captured_by_pure_fn",
-            "leak(s: Secret) -> int = { @erased local g = s.ghost; helper() -> int = g; helper() };",
+            "leak(s: Secret) -> int = { @erased g = s.ghost; helper() -> int = g; helper() };",
         ),
         (
             "top_level_law_called_at_runtime",
@@ -179,17 +179,17 @@ fn r6_r2_u2_vector_b_nested_erased_decls_scoped_lifo() -> TestRes {
     let ok_src = format!(
         "{header}\
          ok_same_scope_shadow(s: Secret) -> int = {{\n\
-             @erased local g = s.ghost;\n\
-             local g = s.val;\n\
+             @erased g = s.ghost;\n\
+             g = s.val;\n\
              g\n\
          }};\n\
          ok_inner_erased_pops_cleanly(s: Secret) -> int = {{\n\
-             local g = s.val;\n\
-             local _u = {{ @erased local g = s.ghost; @ensure(g >= 0) 0 }};\n\
+             g = s.val;\n\
+             _u = {{ @erased g = s.ghost; @ensure(g >= 0) 0 }};\n\
              g\n\
          }};\n\
          ok_spec_reads_nested_erased(s: Secret) -> int = {{\n\
-             @erased local g = s.ghost;\n\
+             @erased g = s.ghost;\n\
              @erased get_g() -> int = g + s.ghost;\n\
              @ensure(g >= 0 && get_g() >= 0) s.val\n\
          }};\n"
@@ -228,7 +228,7 @@ apply1(f: int -> int, x: int) -> int = f(x);
         ),
         (
             "local_alias",
-            "@erased(g) struct A { g: int = { local f = impure_helper; f() }, v: int = 0 }",
+            "@erased(g) struct A { g: int = { f = impure_helper; f() }, v: int = 0 }",
         ),
         (
             "collection_element",
@@ -264,43 +264,43 @@ apply1(f: int -> int, x: int) -> int = f(x);
         ),
         (
             "fn_typed_param_direct_call",
-            "f(cb: () -> int) -> int = { @erased local g: int = cb(); 0 };",
+            "f(cb: () -> int) -> int = { @erased g: int = cb(); 0 };",
         ),
         (
             "fn_typed_param_passed_to_hof",
-            "f(cb: () -> int) -> int = { @erased local g: int = call_it(cb); 0 };",
+            "f(cb: () -> int) -> int = { @erased g: int = call_it(cb); 0 };",
         ),
         (
             "fn_typed_param_via_closure",
-            "f(cb: () -> int) -> int = { local h = () -> cb(); @erased local g: int = h(); 0 };",
+            "f(cb: () -> int) -> int = { h = () -> cb(); @erased g: int = h(); 0 };",
         ),
         (
             "fn_typed_param_via_nested_fn",
-            "f(cb: () -> int) -> int = { run_cb() -> int = cb(); @erased local g: int = run_cb(); 0 };",
+            "f(cb: () -> int) -> int = { run_cb() -> int = cb(); @erased g: int = run_cb(); 0 };",
         ),
         (
             "fn_type_alias_param_to_hof",
-            "type Cb = () -> int;\nf(cb: Cb) -> int = { @erased local g: int = call_it(cb); 0 };",
+            "type Cb = () -> int;\nf(cb: Cb) -> int = { @erased g: int = call_it(cb); 0 };",
         ),
         (
             "runtime_impure_lambda_called_in_erased",
-            "f(out: int) -> int = { local lam = (x: int) -> { out <- x; x }; @erased local g = lam(1); 0 };",
+            "f(out: int) -> int = { lam = (x: int) -> { out <- x; x }; @erased g = lam(1); 0 };",
         ),
         (
             "runtime_impure_nested_fn_called_in_erased",
-            "f(out: int) -> int = { do_io() -> int = { out <- 1; 0 }; @erased local g = do_io(); 0 };",
+            "f(out: int) -> int = { do_io() -> int = { out <- 1; 0 }; @erased g = do_io(); 0 };",
         ),
         (
             "untyped_param_invoked_in_erased",
-            "f(cb) -> int = { @erased local g = cb(); 0 };",
+            "f(cb) -> int = { @erased g = cb(); 0 };",
         ),
         (
             "array_of_fn_param_invoked_in_erased",
-            "f(fns: [() -> int]) -> int = { @erased local g = fns[0](); 0 };",
+            "f(fns: [() -> int]) -> int = { @erased g = fns[0](); 0 };",
         ),
         (
             "runtime_alias_called_in_erased",
-            "f() -> int = { local h = impure_helper; @erased local g = h(); 0 };",
+            "f() -> int = { h = impure_helper; @erased g = h(); 0 };",
         ),
     ];
     for (label, case_src) in escape_cases {
@@ -322,18 +322,18 @@ apply1(f: int -> int, x: int) -> int = f(x);
          @erased(g1, g2, g3, g4, g5, g6, g7, g8)\n\
          struct PureControls {{\n\
              g1: int = call_it(pure_helper),\n\
-             g2: int = {{ local f = pure_helper; f() }},\n\
-             g3: int = {{ local now = 3; now + 1 }},\n\
+             g2: int = {{ f = pure_helper; f() }},\n\
+             g3: int = {{ now = 3; now + 1 }},\n\
              g4: int = shadow(5) + expired(6),\n\
              g5: int = ((run: () -> int) -> run())(pure_helper),\n\
              g6: int = (() -> pure_helper)()(),\n\
              g7: int = [pure_helper][0](),\n\
-             g8: int = {{ local f = (x: int) -> x + 1; f(5) }},\n\
+             g8: int = {{ f = (x: int) -> x + 1; f(5) }},\n\
              v: int = 0,\n\
          }}\n\
          ok_rt_run() -> int = ((run: () -> int) -> run())(pure_helper);\n\
-         ok_data_param(x: int) -> int = {{ @erased local g = pure_id(x); x }};\n\
-         ok_untyped_data_param(x) -> int = {{ @erased local g = pure_id(x); x }};\n"
+         ok_data_param(x: int) -> int = {{ @erased g = pure_id(x); x }};\n\
+         ok_untyped_data_param(x) -> int = {{ @erased g = pure_id(x); x }};\n"
     );
     let rep_ok = parse_erased(&ok_src);
     assert!(
@@ -375,7 +375,7 @@ fn r6_r2_u3_vector_a_call_location_value_escapes_and_effectful_diag_rejected() -
         ),
         (
             "diag_id_local_bind",
-            "leak(loc: int = callLocation) -> int = { local r = diag_id(loc); r };",
+            "leak(loc: int = callLocation) -> int = { r = diag_id(loc); r };",
             CallLocationEscapeKind::PureComputation,
         ),
         (
@@ -519,8 +519,8 @@ fn r6_r2_u3_vector_b_and_n4_semantic_digest_distinctness_and_stmt_erasure() -> T
         ),
         (
             "value_bind_rhs_diag",
-            format!("{diag_hdr}f(x: int) -> int = {{ local r = my_diag(1); r }};\n"),
-            format!("{diag_hdr}f(x: int) -> int = {{ local r = my_diag(2); r }};\n"),
+            format!("{diag_hdr}f(x: int) -> int = {{ r = my_diag(1); r }};\n"),
+            format!("{diag_hdr}f(x: int) -> int = {{ r = my_diag(2); r }};\n"),
         ),
         (
             "nested_pure_fn_body",
@@ -585,13 +585,13 @@ take_cb(cb: () -> int) -> int = 0;
 take_ok(pure_helper: () -> int) -> int = 0;
 
 helper_with_loop_and_for(xs: [int], out: int) -> int = {
-    local lp = loop step {
+    lp = loop step {
         initial k: int = 0;
         while k < 1;
         @after(k) out[0] <- k;
         break;
     };
-    local fr = for a in xs, b in xs where a > 0 { a + b };
+    fr = for a in xs, b in xs where a > 0 { a + b };
     lp + fr.len()
 };
 
@@ -606,27 +606,27 @@ erased_edges(
     s: Secret,
     out: int,
 ) -> int = {
-    local m1 = xs.len();
-    local m2 = xs.print();
-    local m3 = xs*.push(1);
-    local m4 = pure_id(impure_helper:);
-    local m5 = ((x: int) -> { out <- x; x })(1);
-    local h_imp = impure_helper;
-    local cap_imp = () -> h_imp();
-    local ctor_shorthand = match s { Secret(val:) -> val };
-    @erased local e1 = fns[0](1);
-    @erased local e2 = take_fn(impure_helper:);
-    @erased local e3 = take_cb(cb:);
-    @erased local e4 = take_ok(pure_helper:);
-    @erased local e5 = cb ~pure_op~ 1;
-    @erased local e6 = cap_imp();
-    @erased local e7 = ((run: () -> int) -> run())(pure_helper:);
-    @erased local e8 = ((f: () -> int = pure_helper) -> f())();
-    @erased local e9 = ((f: () -> int) -> f())();
-    @erased local e10 = (if true { m2 } else { m3 })();
-    @erased local e11 = call_it(wcb) + call_it(rcb) + call_it(dcb) + call_it(acb);
-    @erased local e12 = {
-        local p = (m1, m4, m5);
+    m1 = xs.len();
+    m2 = xs.print();
+    m3 = xs*.push(1);
+    m4 = pure_id(impure_helper:);
+    m5 = ((x: int) -> { out <- x; x })(1);
+    h_imp = impure_helper;
+    cap_imp = () -> h_imp();
+    ctor_shorthand = match s { Secret(val:) -> val };
+    @erased e1 = fns[0](1);
+    @erased e2 = take_fn(impure_helper:);
+    @erased e3 = take_cb(cb:);
+    @erased e4 = take_ok(pure_helper:);
+    @erased e5 = cb ~pure_op~ 1;
+    @erased e6 = cap_imp();
+    @erased e7 = ((run: () -> int) -> run())(pure_helper:);
+    @erased e8 = ((f: () -> int = pure_helper) -> f())();
+    @erased e9 = ((f: () -> int) -> f())();
+    @erased e10 = (if true { m2 } else { m3 })();
+    @erased e11 = call_it(wcb) + call_it(rcb) + call_it(dcb) + call_it(acb);
+    @erased e12 = {
+        p = (m1, m4, m5);
         p[0]
     };
     ctor_shorthand + helper_with_loop_and_for([1, 2], out)
@@ -661,7 +661,7 @@ log[0] <- callLocation;
 
 @diagnostic
 inner_bad(pos: int) -> int = {
-    local a = pos;
+    a = pos;
     @after(a) out[0] <- pos;
     pos
 };
@@ -685,11 +685,11 @@ outer_steal() -> int = inner_steal();
 
 @diagnostic
 diag_with_forms(x: int = 1) -> int = {
-    local lam = (z: int = 2) -> z + x;
+    lam = (z: int = 2) -> z + x;
     nested_h(p: int = 3) -> int = p + lam(1);
     dp[i in 0..<2] = i with dp[0] = 0;
     @inline dp2[0] = 1 with dp2[0] = 0;
-    local lp = loop {
+    lp = loop {
         initial a[0] = 0;
         initial acc = 0;
         while acc < 1;
@@ -701,7 +701,7 @@ diag_with_forms(x: int = 1) -> int = {
 
 @diagnostic
 diag_nested_push_port(pos: int = callLocation) -> int = {
-    local k = 0;
+    k = 0;
     @after(k) out[0] <- pos;
     @after(k) log[0] <- pos;
     sys::log[0] <- pos;
@@ -715,11 +715,11 @@ leak_all(get_fn: () -> (int -> int), loc: int = callLocation) -> int = {
     @inline pure_id(loc);
     @diagnostic log(loc);
     (@log loc);
-    local a = 1.outer_steal();
-    local b = 1 ~outer_steal~ 2;
-    local c = (get_fn())(loc);
-    local d = loc();
-    local e = nested_wrap();
+    a = 1.outer_steal();
+    b = 1 ~outer_steal~ 2;
+    c = (get_fn())(loc);
+    d = loc();
+    e = nested_wrap();
     a + b + c + d + e
 };
 "#;
@@ -803,35 +803,35 @@ call_it(f: () -> int) -> int = f();
     let bad_cases = [
         (
             "runtime_block_tail_impure",
-            "f() -> int = { local h = { local tmp = 0; impure_helper }; @erased local g = call_it(h); 0 };",
+            "f() -> int = { h = { tmp = 0; impure_helper }; @erased g = call_it(h); 0 };",
         ),
         (
             "runtime_block_local_alias_impure",
-            "f() -> int = { local h = { local a = impure_helper; a }; @erased local g = call_it(h); 0 };",
+            "f() -> int = { h = { a = impure_helper; a }; @erased g = call_it(h); 0 };",
         ),
         (
             "runtime_block_nested_fn_impure",
-            "f() -> int = { local h = { sub() -> int = { out <- 1; 0 }; sub }; @erased local g = call_it(h); 0 };",
+            "f() -> int = { h = { sub() -> int = { out <- 1; 0 }; sub }; @erased g = call_it(h); 0 };",
         ),
         (
             "runtime_block_annot_bind_and_if_impure",
-            "f(flag: bool) -> int = { local h = { @inline local a = impure_helper; sub() -> int = { out <- 1; 0 }; if flag { a } else { sub } }; @erased local g = call_it(h); 0 };",
+            "f(flag: bool) -> int = { h = { @inline a = impure_helper; sub() -> int = { out <- 1; 0 }; if flag { a } else { sub } }; @erased g = call_it(h); 0 };",
         ),
         (
             "runtime_block_return_stmt_impure",
-            "f() -> int = { local h = { return impure_helper; }; @erased local g = call_it(h); 0 };",
+            "f() -> int = { h = { return impure_helper; }; @erased g = call_it(h); 0 };",
         ),
         (
             "runtime_typed_arrow_local_from_opaque",
-            "f() -> int = { local k: () -> int = opaque(); @erased local g = call_it(k); 0 };",
+            "f() -> int = { k: () -> int = opaque(); @erased g = call_it(k); 0 };",
         ),
         (
             "runtime_typed_arrow_loop_initial_from_opaque",
-            "f() -> int = loop { initial k: () -> int = opaque(); @erased local g = call_it(k); break; };",
+            "f() -> int = loop { initial k: () -> int = opaque(); @erased g = call_it(k); break; };",
         ),
         (
             "runtime_block_local_init_typed",
-            "f() -> int = { local h = { initial k: () -> int = impure_helper; k }; @erased local g = call_it(h); 0 };",
+            "f() -> int = { h = { initial k: () -> int = impure_helper; k }; @erased g = call_it(h); 0 };",
         ),
     ];
     for (label, body) in bad_cases {
@@ -850,12 +850,12 @@ call_it(f: () -> int) -> int = f();
     let ok_src = format!(
         r#"{hdr}
 ok_controls() -> int = {{
-    local n = {{ print("setup"); 42 }};
-    local p: () -> int = pure_helper;
-    local q = {{ local a = pure_helper; a }};
-    @erased local e1 = pure_id(n);
-    @erased local e2 = call_it(p);
-    @erased local e3 = call_it(q);
+    n = {{ print("setup"); 42 }};
+    p: () -> int = pure_helper;
+    q = {{ a = pure_helper; a }};
+    @erased e1 = pure_id(n);
+    @erased e2 = call_it(p);
+    @erased e3 = call_it(q);
     n
 }};
 "#

@@ -907,7 +907,7 @@ order_export_expr(xs: [int], a: bool, b: bool) = if (@after(a) (a &&& b)) { xs.s
     let mut gi = Interner::new();
     let gp = zed_syntax::parse_module(
         FileId(0),
-        "g(a: bool, b: bool) -> bool { local x = a; @after(x) ((now() > 0) &&& b) }\n",
+        "g(a: bool, b: bool) -> bool { x = a; @after(x) ((now() > 0) &&& b) }\n",
         &mut gi,
     );
     assert!(gp.errors.is_empty());

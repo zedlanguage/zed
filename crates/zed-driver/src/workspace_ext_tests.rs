@@ -215,9 +215,9 @@ fn covers_pruning_edges_punning_overloads_and_empty_erased_paths() {
          struct Boxed { import Pair }\n\
          take_pair(a: int, b: int) -> int = a + b;\n\
          use_all(v: int) -> int = {\n\
-             local a = ln.floor_div(v, 2) else #divByZero -> 0;\n\
-             local b = a.bump();\n\
-             local r = ({ a, b });\n\
+             a = ln.floor_div(v, 2) else #divByZero -> 0;\n\
+             b = a.bump();\n\
+             r = ({ a, b });\n\
              take_pair(a:, b:) + r.a + r.b\n\
          };\n",
     );
@@ -226,9 +226,9 @@ fn covers_pruning_edges_punning_overloads_and_empty_erased_paths() {
         &entry,
         "import helper.{Boxed, Pair, bump, use_all};\n\
          main() -> int = {\n\
-             local x = use_all(10);\n\
-             local _p = Pair(a: x, b: 1);\n\
-             local _bx = Boxed(a: x, b: 2);\n\
+             x = use_all(10);\n\
+             _p = Pair(a: x, b: 1);\n\
+             _bx = Boxed(a: x, b: 2);\n\
              if bump(false) { bump(x) } else { 0 }\n\
          };\n",
     );
@@ -381,8 +381,8 @@ fn pruning_skips_unreachable_overloads_interp_and_ufcs_without_dangling_shims() 
          dead_ufcs(x: int) -> int = x + 9;\n\
          Utf8String(x: int) -> Utf8String = if x == 0 { \"0\" } else { \"n\" };\n\
          dead_caller(x: int) -> int = {\n\
-             local _s = \"val=${x}\";\n\
-             local a = if dead_ov(true) { dead_ov(x) } else { 0 };\n\
+             _s = \"val=${x}\";\n\
+             a = if dead_ov(true) { dead_ov(x) } else { 0 };\n\
              a + x.dead_ufcs()\n\
          };\n",
     );

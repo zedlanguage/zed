@@ -165,7 +165,7 @@ ok_single_mixed(c: [int]) = for _ in 0..<1, j in 0..<3 { c[j]*.bump(1) };
     assert_has_code(
         r#"
 int.bump(n: int) -> int = this + n;
-bad_idx(c: int) = { local out[i in 0..<2] = { _ = c*.bump(1); i }; out };
+bad_idx(c: int) = { out[i in 0..<2] = { _ = c*.bump(1); i }; out };
 "#,
         E_GEN_NON_DISJOINT_MUT,
         "indexed def over size > 1 must reject unindexed `*.` call",
@@ -173,7 +173,7 @@ bad_idx(c: int) = { local out[i in 0..<2] = { _ = c*.bump(1); i }; out };
     assert_clean(
         r#"
 int.bump(n: int) -> int = this + n;
-ok_idx(c: int) = { local out[i in 0..<1] = { _ = c*.bump(1); i }; out };
+ok_idx(c: int) = { out[i in 0..<1] = { _ = c*.bump(1); i }; out };
 "#,
         "indexed def over size 1 remains accepted",
     );
@@ -235,7 +235,7 @@ stmt_return_law(b: bool) -> bool {
 
 @law
 ground_stmt_law() -> bool {
-    local x = false;
+    x = false;
     true
 }
 
@@ -284,7 +284,7 @@ non_bool_empty_block() -> bool { 42 }
 
 @exhaustive
 exh_with_stmt(b: bool) -> int {
-    local x = 1;
+    x = 1;
     match b {
         true -> x,
         false -> 0,

@@ -151,16 +151,16 @@ public_unused(x: int) -> int = x * 777;
 exported_api(x: i64) -> i64 = x;
 
 main() -> int = {
-    local a = if false { dead_if_then(1) } else { live_leaf(10) };
-    local b = if true { live_default() } else { dead_if_else(2) };
-    local c = if false && dead_short_and(3) { 1 } else { 0 };
-    local d = if true || dead_short_or(4) { 1 } else { 0 };
-    local e = match 1 { n where false -> dead_match_arm(n), _ -> 10 };
-    local f = (1 + 2) else #missing -> dead_else_arm(6);
-    local g = if (false &&& dead_par_bool(7)) { 1 } else { 0 };
-    local h = if (true ||| dead_par_bool(8)) { 1 } else { 0 };
-    local rf = (if false { { a: dead_if_then(1) } } else { { a: 1 } }).a;
-    local bx = Boxed();
+    a = if false { dead_if_then(1) } else { live_leaf(10) };
+    b = if true { live_default() } else { dead_if_else(2) };
+    c = if false && dead_short_and(3) { 1 } else { 0 };
+    d = if true || dead_short_or(4) { 1 } else { 0 };
+    e = match 1 { n where false -> dead_match_arm(n), _ -> 10 };
+    f = (1 + 2) else #missing -> dead_else_arm(6);
+    g = if (false &&& dead_par_bool(7)) { 1 } else { 0 };
+    h = if (true ||| dead_par_bool(8)) { 1 } else { 0 };
+    rf = (if false { { a: dead_if_then(1) } } else { { a: 1 } }).a;
+    bx = Boxed();
     a + b + c + d + e + f + g + h + rf + bx.v
 };
 "#;
@@ -516,8 +516,8 @@ local fueled_sum(n: int, acc: int) -> int | #fuelExhausted =
 keep_c_api(x: i64) -> i64 = x;
 
 main() -> int = {
-    local s = fueled_sum(5, 0) else #fuelExhausted -> -1;
-    local r = spec_router(false, s);
+    s = fueled_sum(5, 0) else #fuelExhausted -> -1;
+    r = spec_router(false, s);
     s + r
 };
 "#;
@@ -708,26 +708,26 @@ local Pair.sum_pair(bias: int = def_b()) -> int = this.a + this.b + bias;
 local ov(x: int) -> int = x + 1;
 local ov(s: Utf8String) -> int = len(s);
 local use_pun(a: int) -> int = a + 10;
-local early_ret(x: int) -> int { local inner(k: int = 1) -> int = k + 1; return inner() + x; }
+local early_ret(x: int) -> int { inner(k: int = 1) -> int = k + 1; return inner() + x; }
 
 main() -> int = {
-    local a = base_x + p_lo + p_hi;
-    local tbl[i in 0..<3] = i + 1;
-    local pr = Pair(a:);
-    local pr2 = pr with { a = 2 };
-    local sp = SubPair(a:);
-    local rec = { a: };
-    local s0 = "hi";
-    local s = "v=${s0}";
-    local m = Map((1, 2));
-    local st = Set(1, 2);
-    local fl = for k in 0..<3 where k > 0 { k * 2 };
-    local lp = loop t { while t < 2; initial acc = 0; acc' = acc + t; };
-    local lam = (z: int = 1) -> z + 1;
+    a = base_x + p_lo + p_hi;
+    tbl[i in 0..<3] = i + 1;
+    pr = Pair(a:);
+    pr2 = pr with { a = 2 };
+    sp = SubPair(a:);
+    rec = { a: };
+    s0 = "hi";
+    s = "v=${s0}";
+    m = Map((1, 2));
+    st = Set(1, 2);
+    fl = for k in 0..<3 where k > 0 { k * 2 };
+    lp = loop t { while t < 2; initial .acc = 0; acc' = acc + t; };
+    lam = (z: int = 1) -> z + 1;
     if false { dead_unit(); };
-    local pure_else = (-(1) + 2) else #missing -> dead_else_u();
-    local tup_else = ([1, 2], (3, 4)) else #missing -> ([0], (0, 0));
-    local ok_is = if a is int { 1 } else { 0 };
+    pure_else = (-(1) + 2) else #missing -> dead_else_u();
+    tup_else = ([1, 2], (3, 4)) else #missing -> ([0], (0, 0));
+    ok_is = if a is int { 1 } else { 0 };
     pr2.sum_pair() + sp.c + use_pun(a:) + rec.a + ov(a) + ov(s) + m.len + st.len + fl.len + lp.acc + lp::len + lam(1) + early_ret(1) + (tbl[0] else #outOfBounds -> 0) + pure_else + tup_else[0].len + ok_is
 };
 "#;
@@ -788,10 +788,10 @@ out[0] <- 1;
 1 ~add_d~ 2;
 main() -> int = {
     struct LocalBox { v: int }
-    local lb = LocalBox(v: 1);
-    local sf = lb?.v;
-    local l = loop t {
-        initial s[0] = 0;
+    lb = LocalBox(v: 1);
+    sf = lb?.v;
+    l = loop t {
+        initial .s[0] = 0;
         s' = s + t;
         out[t] <- t;
         if t == 2 { break; };

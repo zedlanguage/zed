@@ -68,7 +68,7 @@ fn has_prim(unit: &CompiledUnit, op: PrimOp) -> Result<bool, Box<dyn Error>> {
 #[test]
 fn r4_r9_u1_pe_pruned_mutual_scc_override_4way_parity() -> TestRes {
     let src = r#"
-@fuel(3) a(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { local z = 0; if z > 0 { b(n) } else { a(n - 1) } };
+@fuel(3) a(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { z = 0; if z > 0 { b(n) } else { a(n - 1) } };
 @fuel(3) b(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { a(n - 1) };
 main() -> int = (a(3) else #fuelExhausted -> -1) + (b(4) else #fuelExhausted -> -10) + (b(3) else #fuelExhausted -> -100);
 "#;
@@ -101,9 +101,9 @@ fn r4_r9_u2_remaining_four_callback_join_prims_bounded_4way() -> TestRes {
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local src = Map((n - 1, n));
-        local _ = reindex(
+        live = [n, n + 1];
+        src = Map((n - 1, n));
+        _ = reindex(
             src,
             k -> k + 10,
             (_k, v) -> (g(v - 1) else #fuelExhausted -> live[0])
@@ -120,10 +120,10 @@ main() -> int = g(5) else #fuelExhausted -> -2;
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local lhs = Map((1, n - 1));
-        local rhs = Map((1, n));
-        local _ = lhs.join3(
+        live = [n, n + 1];
+        lhs = Map((1, n - 1));
+        rhs = Map((1, n));
+        _ = lhs.join3(
             rhs,
             #keep,
             #keep,
@@ -144,10 +144,10 @@ main() -> int = g(5) else #fuelExhausted -> -2;
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local lhs = Map((1, n - 1));
-        local rhs = Map((2, n));
-        local _ = lhs.join3(
+        live = [n, n + 1];
+        lhs = Map((1, n - 1));
+        rhs = Map((2, n));
+        _ = lhs.join3(
             rhs,
             #keep,
             #keep,
@@ -168,10 +168,10 @@ main() -> int = g(5) else #fuelExhausted -> -2;
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local lhs = Map((1, n));
-        local rhs = Map((2, n - 1));
-        local _ = lhs.join3(
+        live = [n, n + 1];
+        lhs = Map((1, n));
+        rhs = Map((2, n - 1));
+        _ = lhs.join3(
             rhs,
             #keep,
             #keep,
@@ -192,11 +192,11 @@ main() -> int = g(5) else #fuelExhausted -> -2;
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local m0 = Map((1, n), (2, n + 1));
-        local m1 = Map((1, n), (2, n + 2), (3, n + 3));
-        local diffed = m0.diff(m1, #symmetric);
-        local sub = g(n - 1);
+        live = [n, n + 1];
+        m0 = Map((1, n), (2, n + 1));
+        m1 = Map((1, n), (2, n + 2), (3, n + 3));
+        diffed = m0.diff(m1, #symmetric);
+        sub = g(n - 1);
         sub + diffed.len + live.len
     };
 main() -> (int, int) = (
@@ -212,12 +212,12 @@ main() -> (int, int) = (
             r#"
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
-        local live = [n, n + 1];
-        local m1 = Map((1, n), (2, n + 1));
-        local m2 = Map((2, n + 2), (3, n + 3));
-        local m3 = Map((2, n + 4), (4, n + 5));
-        local joined = joinN(m1, m2, m3);
-        local sub = g(n - 1);
+        live = [n, n + 1];
+        m1 = Map((1, n), (2, n + 1));
+        m2 = Map((2, n + 2), (3, n + 3));
+        m3 = Map((2, n + 4), (4, n + 5));
+        joined = joinN(m1, m2, m3);
+        sub = g(n - 1);
         sub + joined.len + live.len
     };
 main() -> (int, int) = (
@@ -283,12 +283,12 @@ main() -> int =
             r#"
 @fuel(4) even_rc(n: int) -> bool | #fuelExhausted =
     if n <= 0 { true } else {
-        local live = [n, n + 1];
+        live = [n, n + 1];
         (odd_rc(n - 1) &&& (live.len == 2))
     };
 @fuel(4) odd_rc(n: int) -> bool | #fuelExhausted =
     if n <= 0 { false } else {
-        local live = [n, n + 2];
+        live = [n, n + 2];
         (even_rc(n - 1) ||| (live.len == 99))
     };
 main() -> int =

@@ -197,19 +197,19 @@ fn r6_r5_u1_struct_import_defaults_in_erased() -> TestRes {
     for (label, body) in [
         (
             "erased_import_default_omitted_all",
-            "main() -> int = { @erased local _g = ImpureSub(); 0 };",
+            "main() -> int = { @erased _g = ImpureSub(); 0 };",
         ),
         (
             "erased_import_default_omitted_named",
-            "main() -> int = { @erased local _g = ImpureSub(k: 5); 0 };",
+            "main() -> int = { @erased _g = ImpureSub(k: 5); 0 };",
         ),
         (
             "erased_import_2hop_default_omitted",
-            "main() -> int = { @erased local _g = ImpureSub2(m: 2); 0 };",
+            "main() -> int = { @erased _g = ImpureSub2(m: 2); 0 };",
         ),
         (
             "erased_import_fn_default_omitted",
-            "main() -> int = { local s = FnSub(k: 5); @erased local _g = (s.f)(); 0 };",
+            "main() -> int = { s = FnSub(k: 5); @erased _g = (s.f)(); 0 };",
         ),
     ] {
         let src = format!("{IMPORT_DEFAULTS_HDR}\n{body}\n");
@@ -227,11 +227,11 @@ fn r6_r5_u1_struct_import_defaults_in_erased() -> TestRes {
     let ok_erased = format!(
         r#"{IMPORT_DEFAULTS_HDR}
 ok_override() -> int = {{
-    @erased local _a = ImpureSub(v: 1, k: 5);
-    @erased local _b = ImpureSub(v: 1);
-    @erased local _c = ImpureSub2(v: 1);
-    local s = FnSub(f: pure_helper, k: 5);
-    @erased local _d = (s.f)();
+    @erased _a = ImpureSub(v: 1, k: 5);
+    @erased _b = ImpureSub(v: 1);
+    @erased _c = ImpureSub2(v: 1);
+    s = FnSub(f: pure_helper, k: 5);
+    @erased _d = (s.f)();
     0
 }};
 "#
@@ -249,20 +249,20 @@ ok_override() -> int = {{
 #[test]
 fn r6_r5_u1_struct_import_defaults_in_call_loc() -> TestRes {
     let bad_diag = format!(
-        "{IMPORT_DEFAULTS_HDR}\n@diagnostic\ndiag_bad() -> int = {{ local _x = ImpureSub(k: 5); 0 }};\nmain() -> int = {{ local _d = diag_bad(); 1 }};\n"
+        "{IMPORT_DEFAULTS_HDR}\n@diagnostic\ndiag_bad() -> int = {{ _x = ImpureSub(k: 5); 0 }};\nmain() -> int = {{ _d = diag_bad(); 1 }};\n"
     );
     let base_no_diag = format!("{IMPORT_DEFAULTS_HDR}\nmain() -> int = 1;\n");
     let ok_diag = format!(
-        "{IMPORT_DEFAULTS_HDR}\n@diagnostic\ndiag_ok() -> int = {{ local _x = ImpureSub(v: 1, k: 5); 0 }};\nmain() -> int = {{ local _d = diag_ok(); 1 }};\n"
+        "{IMPORT_DEFAULTS_HDR}\n@diagnostic\ndiag_ok() -> int = {{ _x = ImpureSub(v: 1, k: 5); 0 }};\nmain() -> int = {{ _d = diag_ok(); 1 }};\n"
     );
     assert_type_valid("call_loc_import_bad", &bad_diag);
     assert_type_valid("call_loc_import_ok", &ok_diag);
 
     let bad_stmt = format!(
-        "{IMPORT_DEFAULTS_HDR}\n@diagnostic\ndiag_bad() -> int = {{ local _x = ImpureSub(k: 5); 0 }};\nmain() -> int = {{ diag_bad(); 1 }};\n"
+        "{IMPORT_DEFAULTS_HDR}\n@diagnostic\ndiag_bad() -> int = {{ _x = ImpureSub(k: 5); 0 }};\nmain() -> int = {{ diag_bad(); 1 }};\n"
     );
     let ok_stmt = format!(
-        "{IMPORT_DEFAULTS_HDR}\n@diagnostic\ndiag_ok() -> int = {{ local _x = ImpureSub(v: 1, k: 5); 0 }};\nmain() -> int = {{ diag_ok(); 1 }};\n"
+        "{IMPORT_DEFAULTS_HDR}\n@diagnostic\ndiag_ok() -> int = {{ _x = ImpureSub(v: 1, k: 5); 0 }};\nmain() -> int = {{ diag_ok(); 1 }};\n"
     );
     let ob_bad = check_oblig_src(&bad_stmt);
     assert!(
@@ -287,52 +287,52 @@ fn r6_r5_u1_struct_import_defaults_in_call_loc() -> TestRes {
 const U2_ORIGIN_CASES: &[(&str, &str, bool)] = &[
     (
         "origin_infix_impure_callable",
-        "main() -> int = { local f = 1 ~pick_impure~ 0; @erased local _g = f(1); 0 };",
+        "main() -> int = { f = 1 ~pick_impure~ 0; @erased _g = f(1); 0 };",
         true,
     ),
     (
         "origin_display_set_impure_callable",
-        "main() -> int = { local s = { impure_helper }; @erased local _g = s[0](1); 0 };",
+        "main() -> int = { s = { impure_helper }; @erased _g = s[0](1); 0 };",
         false,
     ),
     (
         "origin_display_map_impure_callable",
-        "main() -> int = { local m = { 1 -> impure_helper }; @erased local _g = m[1](1); 0 };",
+        "main() -> int = { m = { 1 -> impure_helper }; @erased _g = m[1](1); 0 };",
         false,
     ),
     (
         "origin_for_impure_callable",
-        "main() -> int = { local fs = for x in [1] { impure_helper }; @erased local _g = fs[0](1); 0 };",
+        "main() -> int = { fs = for x in [1] { impure_helper }; @erased _g = fs[0](1); 0 };",
         true,
     ),
     (
         "origin_loop_impure_callable",
-        "main() -> int = { local f = loop { return impure_helper; }; @erased local _g = f(1); 0 };",
+        "main() -> int = { f = loop { return impure_helper; }; @erased _g = f(1); 0 };",
         false,
     ),
     (
         "origin_loop_initial_and_tail",
-        "main() -> int = { local f = loop { initial cur = pure_helper; cur' = impure_helper; while false; cur }; @erased local _g = f(1); 0 };",
+        "main() -> int = { f = loop { initial cur = pure_helper; cur' = impure_helper; while false; cur }; @erased _g = f(1); 0 };",
         false,
     ),
     (
         "origin_loop_nested_fn_decl",
-        "main() -> int = { local f = loop { @tag inner(x: int) -> int = impure_helper(x); local h = inner; while false; h }; @erased local _g = f(1); 0 };",
+        "main() -> int = { f = loop { @tag inner(x: int) -> int = impure_helper(x); h = inner; while false; h }; @erased _g = f(1); 0 };",
         false,
     ),
     (
         "origin_punned_call_arg",
-        "main() -> int = { local f = impure_helper; @erased local _g = run_cb(f:); 0 };",
+        "main() -> int = { f = impure_helper; @erased _g = run_cb(f:); 0 };",
         true,
     ),
     (
         "origin_punned_method_arg",
-        "main() -> int = { local r = Runner(k: 0); local f = impure_helper; @erased local _g = r.apply_cb(f:); 0 };",
+        "main() -> int = { r = Runner(k: 0); f = impure_helper; @erased _g = r.apply_cb(f:); 0 };",
         true,
     ),
     (
         "origin_punned_iife_arg",
-        "main() -> int = { local f = impure_helper; @erased local _g = ((f: int -> int) -> f(1))(f:); 0 };",
+        "main() -> int = { f = impure_helper; @erased _g = ((f: int -> int) -> f(1))(f:); 0 };",
         true,
     ),
 ];
@@ -366,14 +366,14 @@ Runner.apply_cb(f: int -> int) -> int = f(this.k);
     let ok_src = format!(
         r#"{hdr}
 ok_controls() -> int = {{
-    @erased local _a = 1 ~add_pure~ 2;
-    local fs = for x in [1] {{ pure_helper }};
-    @erased local _b = fs[0](1);
-    local f = pure_helper;
-    @erased local _c = run_cb(f:);
-    local r = Runner(k: 0);
-    @erased local _d = r.apply_cb(f:);
-    @erased local _e = ((f: int -> int) -> f(1))(f:);
+    @erased _a = 1 ~add_pure~ 2;
+    fs = for x in [1] {{ pure_helper }};
+    @erased _b = fs[0](1);
+    f = pure_helper;
+    @erased _c = run_cb(f:);
+    r = Runner(k: 0);
+    @erased _d = r.apply_cb(f:);
+    @erased _e = ((f: int -> int) -> f(1))(f:);
     0
 }};
 "#
@@ -398,13 +398,13 @@ pure_helper() -> int = 1;
 fn r6_r5_u3_ob1_param_alias_and_cb2_scoped_effects() -> TestRes {
     let base_plain = format!("{U3_HDR}\nmain() -> int = 42;\n");
     let ob1_direct = format!(
-        "{U3_HDR}\n@diagnostic\ndiag_alias(cb: () -> int) -> int = {{ local alias = cb; alias() }};\nmain() -> int = 42;\n"
+        "{U3_HDR}\n@diagnostic\ndiag_alias(cb: () -> int) -> int = {{ alias = cb; alias() }};\nmain() -> int = 42;\n"
     );
     let ob1_wrapped = format!(
-        "{U3_HDR}\n@diagnostic\ndiag_wrap(cb: () -> int) -> int = {{ local a1 = @tag cb; local a2 = a1; a2() }};\nmain() -> int = 42;\n"
+        "{U3_HDR}\n@diagnostic\ndiag_wrap(cb: () -> int) -> int = {{ a1 = @tag cb; a2 = a1; a2() }};\nmain() -> int = 42;\n"
     );
     let ob1_pure = format!(
-        "{U3_HDR}\n@diagnostic\ndiag_pure() -> int = {{ local alias = pure_helper; alias() }};\nmain() -> int = 42;\n"
+        "{U3_HDR}\n@diagnostic\ndiag_pure() -> int = {{ alias = pure_helper; alias() }};\nmain() -> int = 42;\n"
     );
     assert_type_valid("ob1_direct", &ob1_direct);
     assert_type_valid("ob1_wrapped", &ob1_wrapped);
@@ -415,13 +415,10 @@ fn r6_r5_u3_ob1_param_alias_and_cb2_scoped_effects() -> TestRes {
 
     let base_main = format!("{U3_HDR}\nmain(x: int) -> int = x + 1;\n");
     for (label, stmt) in [
-        (
-            "cb2_block_local_alias",
-            "log({ local g = impure_helper; g() });",
-        ),
+        ("cb2_block_local_alias", "log({ g = impure_helper; g() });"),
         (
             "cb2_block_shadow_pure",
-            "log({ local pure_helper = impure_helper; pure_helper() });",
+            "log({ pure_helper = impure_helper; pure_helper() });",
         ),
         (
             "cb2_iife_impure_arg",
@@ -431,7 +428,7 @@ fn r6_r5_u3_ob1_param_alias_and_cb2_scoped_effects() -> TestRes {
         ("cb2_for_binder", "log(for g in [impure_helper] { g() });"),
         (
             "cb2_loop_scoped",
-            "log(loop { local g = impure_helper; local _r = g(); break; });",
+            "log(loop { g = impure_helper; _r = g(); break; });",
         ),
     ] {
         let src = format!("{U3_HDR}\nmain(x: int) -> int = {{ {stmt} x + 1 }};\n");
@@ -447,7 +444,7 @@ fn r6_r5_u3_ob1_param_alias_and_cb2_scoped_effects() -> TestRes {
     }
 
     for (label, stmt) in [
-        ("cb2_pure_block", "log({ local g = pure_helper; g() });"),
+        ("cb2_pure_block", "log({ g = pure_helper; g() });"),
         ("cb2_pure_iife", "log(((n: int) -> n + 1)(5));"),
     ] {
         let src = format!("{U3_HDR}\nmain(x: int) -> int = {{ {stmt} x + 1 }};\n");
@@ -466,9 +463,8 @@ fn r6_r5_u3_cb3_annot_args_and_hof_combinators() -> TestRes {
         format!("{U3_HDR}\nmain(x: int) -> int = {{ @log(impure_helper2()) 0; x + 1 }};\n");
     let annot_pure = format!("{U3_HDR}\nmain(x: int) -> int = {{ @log(\"ok\") 0; x + 1 }};\n");
     let annot_top_imp = format!("{U3_HDR}\n@log(impure_helper())\nmain(x: int) -> int = x + 1;\n");
-    let annot_nested_decl = format!(
-        "{U3_HDR}\nmain(x: int) -> int = {{ @log(impure_helper()) local _y = 1; x + 1 }};\n"
-    );
+    let annot_nested_decl =
+        format!("{U3_HDR}\nmain(x: int) -> int = {{ @log(impure_helper()) _y = 1; x + 1 }};\n");
     assert_ne!(digest_src(&annot_imp1), digest_src(&base_main));
     assert_ne!(digest_src(&annot_imp1), digest_src(&annot_imp2));
     assert_ne!(digest_src(&annot_top_imp), digest_src(&base_main));
@@ -545,11 +541,11 @@ const U3_SCOPED_CASES: &[(&str, &str)] = &[
     ),
     (
         "sc_loop_step_var",
-        "log(loop step { initial f = impure_helper; initial a, b = impure_helper; f' <- 1; local _v = f(); break; });",
+        "log(loop step { initial f = impure_helper; initial a, b = impure_helper; f' <- 1; _v = f(); break; });",
     ),
     (
         "sc_iife_punned",
-        "local cb = impure_helper; log(((cb: () -> int) -> cb())(cb:));",
+        "cb = impure_helper; log(((cb: () -> int) -> cb())(cb:));",
     ),
     (
         "sc_iife_default",
@@ -557,7 +553,7 @@ const U3_SCOPED_CASES: &[(&str, &str)] = &[
     ),
     (
         "sc_iife_named_pure_wrapper",
-        "log({ local g = @tag impure_helper; g() });",
+        "log({ g = @tag impure_helper; g() });",
     ),
     (
         "sc_iife_return_impure",
@@ -570,17 +566,14 @@ const U3_SCOPED_CASES: &[(&str, &str)] = &[
     ),
     (
         "sc_block_nested_bind_decl",
-        "log({ @tag local g = impure_helper; g() });",
+        "log({ @tag g = impure_helper; g() });",
     ),
     ("sc_block_nested_push_decl", "log({ @tag out <- 1; 0 });"),
     (
         "sc_block_nested_expr_decl",
         "log({ @log(\"ok\") impure_helper(); 0 });",
     ),
-    (
-        "sc_hof_punned_cb",
-        "local cb = impure_helper; log([1].map(cb:));",
-    ),
+    ("sc_hof_punned_cb", "cb = impure_helper; log([1].map(cb:));"),
     (
         "sc_hof_zero_param_lambda",
         "log([1].map(() -> impure_helper()));",

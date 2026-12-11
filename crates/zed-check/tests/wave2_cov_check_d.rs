@@ -87,11 +87,11 @@ dep_def(a: int, b: int = a + 1) -> int = a + b;
 apply_named(f: (a: int, b: int) -> int, x: int) -> int = f(b: x div 1, a: 100) else _ -> 0;
 
 main(d: int) -> int {
-    local r1 = sub_named(c: 5, a: 30 div d) else _ -> 0;
-    local r2 = sub_named(b: 4 div d, a: 50) else _ -> 0;
-    local r_dep = dep_def(10 div d) else _ -> 0;
-    local lam = (a: int, b: int) -> a - b;
-    local r3 = apply_named(lam, 7);
+    r1 = sub_named(c: 5, a: 30 div d) else _ -> 0;
+    r2 = sub_named(b: 4 div d, a: 50) else _ -> 0;
+    r_dep = dep_def(10 div d) else _ -> 0;
+    lam = (a: int, b: int) -> a - b;
+    r3 = apply_named(lam, 7);
     r1 + r2 + r_dep + r3
 }
 "#;
@@ -179,11 +179,11 @@ dead_fn() -> int = 999;
     //    `port_prelude_domain` (`lower_ports.rs:117`) AND `cone_walk.rs:144-149` run!
     let port_loop_src = r#"
 main() -> int | #ioError | #invalid | #contractMismatch | #timeout {
-    local arr[i in 0..<4] = i with arr[-1] = 0;
-    local lp = loop i {
-        initial acc = 0;
+    arr[i in 0..<4] = i with arr[-1] = 0;
+    lp = loop i {
+        initial .acc = 0;
         while i < 2;
-        local _w = logWrite("hi");
+        _w = logWrite("hi");
         acc' = acc + 1;
     };
     lp.acc + arr.len()
@@ -194,49 +194,49 @@ main() -> int | #ioError | #invalid | #contractMismatch | #timeout {
     let mc_cases: [(&str, Vec<&str>, Option<&str>); 8] = [
         // EmptyConsumerSet
         (
-            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { local s = storeNew() else _ -> 0; local tx = storeBegin(s); local _c = storeCommit(s, tx); 1 }",
+            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { s = storeNew() else _ -> 0; tx = storeBegin(s); _c = storeCommit(s, tx); 1 }",
             vec![],
             None,
         ),
         // UnconsumedAtExit (uses builtin StoreTxn mustConsume when extra_must_consume is empty!)
         (
-            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { local s = storeNew() else _ -> 0; local _tx = storeBegin(s); 1 }",
+            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { s = storeNew() else _ -> 0; _tx = storeBegin(s); 1 }",
             vec!["storeCommit", "storeRollback"],
             Some("storeRollback"),
         ),
         // DoubleConsumed
         (
-            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { local s = storeNew() else _ -> 0; local tx = storeBegin(s); local _c1 = storeCommit(s, tx); local _c2 = storeCommit(s, tx); 1 }",
+            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { s = storeNew() else _ -> 0; tx = storeBegin(s); _c1 = storeCommit(s, tx); _c2 = storeCommit(s, tx); 1 }",
             vec!["storeCommit", "storeRollback"],
             Some("storeRollback"),
         ),
         // UnauthorizedConsumer (is_on_abort: true)
         (
-            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { local s = storeNew() else _ -> 0; local tx = storeBegin(s); local _r = storeRollback(s, tx); 1 }",
+            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { s = storeNew() else _ -> 0; tx = storeBegin(s); _r = storeRollback(s, tx); 1 }",
             vec!["storeCommit"],
             Some("storeRollback"),
         ),
         // UnauthorizedConsumer (is_on_abort: false)
         (
-            "use_tx(x: Any) -> int = 1; main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { local s = storeNew() else _ -> 0; local tx = storeBegin(s); use_tx(tx) }",
+            "use_tx(x: Any) -> int = 1; main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { s = storeNew() else _ -> 0; tx = storeBegin(s); use_tx(tx) }",
             vec!["storeCommit"],
             None,
         ),
         // CapturedByLambda (consume `tx` afterward so ONLY `CapturedByLambda` fires, not `UnconsumedAtExit`!)
         (
-            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { local s = storeNew() else _ -> 0; local tx = storeBegin(s); local f = (x: int) -> { local _t = tx; x }; local r = f(1); local _c = storeCommit(s, tx); r }",
+            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { s = storeNew() else _ -> 0; tx = storeBegin(s); f = (x: int) -> { _t = tx; x }; r = f(1); _c = storeCommit(s, tx); r }",
             vec!["storeCommit", "storeRollback"],
             Some("storeRollback"),
         ),
         // BranchConsumptionMismatch (consume `tx` afterward so `Gamma`'s mismatch fires BEFORE any exit check!)
         (
-            "main(flag: bool) -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { local s = storeNew() else _ -> 0; local tx = storeBegin(s); local r = if flag { local _c = storeCommit(s, tx); 1 } else { 0 }; local _c2 = storeCommit(s, tx); r }",
+            "main(flag: bool) -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { s = storeNew() else _ -> 0; tx = storeBegin(s); r = if flag { _c = storeCommit(s, tx); 1 } else { 0 }; _c2 = storeCommit(s, tx); r }",
             vec!["storeCommit", "storeRollback"],
             Some("storeRollback"),
         ),
         // PackedIntoPrimitive (consume `tx` afterward so ONLY `PackedIntoPrimitive` fires!)
         (
-            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { local s = storeNew() else _ -> 0; local tx = storeBegin(s); local p = (tx, 1); local _c = storeCommit(s, tx); p[1] }",
+            "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { s = storeNew() else _ -> 0; tx = storeBegin(s); p = (tx, 1); _c = storeCommit(s, tx); p[1] }",
             vec!["storeCommit", "storeRollback"],
             Some("storeRollback"),
         ),
@@ -303,7 +303,7 @@ main() -> int | #ioError | #invalid | #contractMismatch | #timeout {
     }
     // Also hit LeakedInLoop (tx carried into loop as `initial cur = tx; cur' = 0` -> `in_spec != back_spec`!),
     // plus `StoreTxn` interned before elab!
-    let mc_loop_src = "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { local s = storeNew() else _ -> 0; local tx = storeBegin(s); local _lp = loop i { initial acc = 0; while i < 2; local _c = storeCommit(s, tx); acc' = acc + 1; }; local _c2 = storeCommit(s, tx); 1 }";
+    let mc_loop_src = "main() -> int | #notFound | #contractMismatch | #timeout | #collision | #overflow { s = storeNew() else _ -> 0; tx = storeBegin(s); _lp = loop i { initial .acc = 0; while i < 2; _c = storeCommit(s, tx); acc' = acc + 1; }; _c2 = storeCommit(s, tx); 1 }";
     {
         let mut interner = Interner::new();
         let _ = interner.intern("StoreTxn");
@@ -377,13 +377,13 @@ apply_f(f: int -> int) -> int = f(1);
 take_x(x: int) -> int = x * 2;
 mk_rec() -> { f: int -> int } = ({ f: });
 main() -> int {
-    local x = 5;
-    local r = mk_rec();
-    local g = r.f;
-    local rx = ({ x: });
-    local g_plain: int -> int = ov_plain;
-    local g_chain: int -> int = ov_chain;
-    local g_abs: int -> int = abs;
+    x = 5;
+    r = mk_rec();
+    g = r.f;
+    rx = ({ x: });
+    g_plain: int -> int = ov_plain;
+    g_chain: int -> int = ov_chain;
+    g_abs: int -> int = abs;
     apply_f(f:) + g(2) + take_x(x:) + rx.x + g_plain(3) + g_chain(4) + g_abs(-5)
 }
 "#;
@@ -433,7 +433,7 @@ f_err(x: Any, b: bool = (x is RecDef)) -> int = 1;
 f_err(a: int, b: int) -> int = a + b;
 apply_err(f_err: Any -> int) -> int = f_err(1);
 main(x: Any) -> int {
-    local g: Any -> int = f_err;
+    g: Any -> int = f_err;
     apply_err(f_err:) + g(x)
 }
 "#;
@@ -477,7 +477,7 @@ main(x: Any) -> int {
 ov(x: int) -> int = x + 1;
 ov(x: Utf8String) -> Utf8String = x;
 main() -> int {
-    local ov_ref = ov;
+    ov_ref = ov;
     ov_ref(1)
 }
 "#;
@@ -593,7 +593,7 @@ main() -> int = grow(5) + ping(4) + u1(4) + f_ann(3) + wide_u(6) + a_head(5) + c
         // -> hits `cone_walk.rs:24,144-149`!
         let cone_idx_src = r#"
 main() -> int {
-    local k = 3;
+    k = 3;
     arr[i in 0..<4] = i + k with arr[-1] = 0;
     arr.len()
 }
@@ -628,16 +628,16 @@ main() -> int {
     let kp_src = r#"
 id_m(m: Map(int, int)) -> Map(int, int) = m;
 main(r: { sub: Map(int, int) }, flag: bool) -> int {
-    local m = { 1 -> 10, 2 -> 20 };
-    local d1 = discardTopDown(r.sub, (_k, v) -> v > 5);
-    local d2 = discardTopDown(id_m(m), (_k, v) -> v > 5);
-    local d3 = discardTopDown((m as k -> v into k -> v), (_k, v) -> v > 5);
-    local d4 = discardTopDown([m][0], (_k, v) -> v > 5);
-    local o1 = (r.sub)::origin;
-    local o2 = id_m(m)::origin;
-    local o3 = (m as k -> v into k -> v)::origin;
-    local o4 = (if flag { m } else { m })::origin;
-    local kp_s = (r.sub[1] else _ -> 0)::keypath;
+    m = { 1 -> 10, 2 -> 20 };
+    d1 = discardTopDown(r.sub, (_k, v) -> v > 5);
+    d2 = discardTopDown(id_m(m), (_k, v) -> v > 5);
+    d3 = discardTopDown((m as k -> v into k -> v), (_k, v) -> v > 5);
+    d4 = discardTopDown([m][0], (_k, v) -> v > 5);
+    o1 = (r.sub)::origin;
+    o2 = id_m(m)::origin;
+    o3 = (m as k -> v into k -> v)::origin;
+    o4 = (if flag { m } else { m })::origin;
+    kp_s = (r.sub[1] else _ -> 0)::keypath;
     d1.len() + d2.len() + d3.len() + d4.len() + o1.show.len() + o2.show.len() + o3.show.len() + o4.show.len() + kp_s.len()
 }
 "#;
@@ -649,15 +649,15 @@ main(r: { sub: Map(int, int) }, flag: bool) -> int {
 type Pt = #pt(x: int) | #pt(x: int, y: int);
 type Pt3 = #pt(x: int) | #pt(x: int, y: int) | #pt(int);
 test_atoms(x: Any, p: Pt, p3: Pt3, a: #pair(int, int) | #one(int) | #none) -> int {
-    local r0 = match p {
+    r0 = match p {
         #pt(x: vx) -> vx,
         _ -> 0
     };
-    local r0c = match p3 {
+    r0c = match p3 {
         #pt(x: vx) -> vx,
         _ -> 0
     };
-    local r0b = match x {
+    r0b = match x {
         #pt(x: vx, y: vy) -> vx + vy,
         #pt(x: vx) -> vx,
         #pt(x: v1, x: v2) -> v1 + v2,
@@ -666,7 +666,7 @@ test_atoms(x: Any, p: Pt, p3: Pt3, a: #pair(int, int) | #one(int) | #none) -> in
         #none -> 0,
         _ -> 1
     };
-    local r2 = match a {
+    r2 = match a {
         #pair(q1, q2) -> q1 + q2,
         #pair(only_one) -> 0,
         #one(v) -> v,
@@ -685,16 +685,16 @@ pure_f(x: int) -> int = x + 1;
 ufcs_add(a: int, b: int) -> int = a + b;
 ufcs_apply(a: int, f: int -> int, extra: int = 0) -> int = f(a) + extra;
 idx_sym(n: int where n >= 2 && n <= 10) -> [int] {
-    local arr[i in 0..<n] = i + 1 with arr[-1] = 0;
+    arr[i in 0..<n] = i + 1 with arr[-1] = 0;
     arr
 }
 idx_split(k: int where k >= 1 && k <= 4, n: int where n >= k && n <= 8) -> [int] {
-    local a[i in 0..<k] = i;
-    local a[i in k..<n] = a[i - 1] + 1;
+    a[i in 0..<k] = i;
+    a[i in k..<n] = a[i - 1] + 1;
     a
 }
 idx_rev(n: int where n >= 2 && n <= 6) -> [int] {
-    local r[i in 0..<n] = r[i + 1] + 1 with r[n] = 0;
+    r[i in 0..<n] = r[i + 1] + 1 with r[n] = 0;
     r
 }
 main(
@@ -703,20 +703,20 @@ main(
     br: bool | #e2,
     d_arr: ([int] | bool) \ bool
 ) -> int {
-    local re = pure_f::readsExternal;
-    local we = pure_f::writesExternal;
-    local sl = s::len;
-    local u = 1.ufcs_add(2);
-    local ua = 3.ufcs_apply((z) -> z + 1);
-    local ua_named = 3.ufcs_apply(f: (z) -> z + 1);
-    local a1 = idx_sym(4);
-    local a2 = idx_split(2, 5);
-    local a3 = idx_rev(3);
-    local b1 = (bl && br) else _ -> false;
-    local b2 = (bl || br) else _ -> false;
-    local cat_d = d_arr ++ [1];
-    local _bad_red = 1 >< (+);
-    local _ = (re, we, b1, b2, cat_d, ua_named);
+    re = pure_f::readsExternal;
+    we = pure_f::writesExternal;
+    sl = s::len;
+    u = 1.ufcs_add(2);
+    ua = 3.ufcs_apply((z) -> z + 1);
+    ua_named = 3.ufcs_apply(f: (z) -> z + 1);
+    a1 = idx_sym(4);
+    a2 = idx_split(2, 5);
+    a3 = idx_rev(3);
+    b1 = (bl && br) else _ -> false;
+    b2 = (bl || br) else _ -> false;
+    cat_d = d_arr ++ [1];
+    _bad_red = 1 >< (+);
+    _ = (re, we, b1, b2, cat_d, ua_named);
     sl + u + ua + a1.len() + a2.len() + a3.len()
 }
 "#;
@@ -817,33 +817,33 @@ main(
     //      `with` facet expr in ZIR & kernel lowering, `xs >< (+)` reduction with policy!
     let flow_pat_src = r#"
 ret_early(flag: bool) -> int {
-    local a = if flag { 1 } else { 2 };
+    a = if flag { 1 } else { 2 };
     a + 10;
-    local _after = a + 1;
+    _after = a + 1;
 }
 main(xs: [int], v: int | bool | #err, n: int, flag: bool) -> int {
-    local red = xs >< (+);
-    local red_pol = @canonicalTree (xs >< (+));
-    local wf = (10 with units("m"));
-    local m1 = match v {
+    red = xs >< (+);
+    red_pol = @canonicalTree (xs >< (+));
+    wf = (10 with units("m"));
+    m1 = match v {
         (k is int) -> k,
         true -> 1,
         false -> 0,
         #err -> -1
     };
-    local m2 = match n {
+    m2 = match n {
         (0..=3) -> 1,
         (4..<10) -> 2,
         (10..) -> 3,
         _ -> 4
     };
-    local lp = loop i {
-        initial acc = 0;
+    lp = loop i {
+        initial .acc = 0;
         while i < 3;
         acc' = acc + i;
     };
-    local red_v = red else _ -> 0;
-    local red_pv = red_pol else _ -> 0;
+    red_v = red else _ -> 0;
+    red_pv = red_pol else _ -> 0;
     red_v + red_pv + wf + m1 + m2 + lp.acc + ret_early(flag)
 }
 "#;

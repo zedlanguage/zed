@@ -18,15 +18,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zed_check::{
     CheckConfig, E_BRANCH_BINDING_MISMATCH, E_BRANCH_SHAPE_MISMATCH, E_DEAD_EFFECTLESS_BLOCK,
     E_EMPTY_BLOCK_VALUE, E_MULTIPLE_BARE_EXPRESSIONS, E_UNMASKED_BLOCK_BINDING, ExternalEffects,
-    check_module_source, elaborate_unit_checked,
+    check_module_source_with_config, elaborate_unit_checked,
 };
 use zed_codegen::{
     AotConfig, AotOutputMode, AtomTable, LinkConfig, OptLevel, emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig, compile_source,
-    format_source, format_word_canonical, inspect_elf64, kernel_to_word, run_zir_jit,
-    verify_differential,
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig,
+    compile_source_with_mode, format_source_with_mode, format_word_canonical, inspect_elf64,
+    kernel_to_word, run_zir_jit, verify_differential_with_mode,
 };
 use zed_hash::FastHashMap;
 use zed_intern::Interner;
@@ -35,6 +35,7 @@ use zed_resolve::DefId;
 use zed_rt::{DEFAULT_STACK_LIMIT, RtContext};
 use zed_span::FileId;
 use zed_stage::build_residual_zir;
+use zed_syntax::SyntaxMode;
 use zed_syntax::ast::Decl;
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -64,14 +65,15 @@ impl Drop for TempDir {
 }
 
 fn compile_default(src: &str) -> Result<zed_driver::CompiledUnit, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
-    Ok(compile_source(
+    assert_eq!(CheckConfig::default(), CheckConfig::DOT_ASSIGN);
+    Ok(compile_source_with_mode(
         "r6_block_records.zed",
         src,
         CompileConfig {
             use_prelude: false,
             ..CompileConfig::default()
         },
+        SyntaxMode::Legacy,
     )?)
 }
 
@@ -139,7 +141,8 @@ fn apply_driver_repair_and_verify_clean(
 
 fn verify_four_way_uniform(tag: &str, src: &str) -> Result<(String, u64), Box<dyn Error>> {
     let mut interner = Interner::new();
-    let (parsed, resolved, typed) = check_module_source(FileId(0), src, &mut interner);
+    let (parsed, resolved, typed) =
+        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::UNIFORM_BLOCKS);
     assert!(
         parsed.errors.is_empty(),
         "[{tag}] parse errors: {:?}",
@@ -349,7 +352,12 @@ trans_read() { read_pull() }
 call_pure_cb(v: int) -> int { invoke(pure_cb, v) }
 ";
     let mut interner = Interner::new();
-    let (parsed, resolved, typed) = check_module_source(FileId(0), port_effects_src, &mut interner);
+    let (parsed, resolved, typed) = check_module_source_with_config(
+        FileId(0),
+        port_effects_src,
+        &mut interner,
+        CheckConfig::UNIFORM_BLOCKS,
+    );
     assert!(!typed.has_errors());
     for name in [
         "leaf_write",
@@ -397,7 +405,12 @@ read_clk() { clk }
 bad_pull_form0() { _ = read_clk(); }
 ";
     let mut pull_interner = Interner::new();
-    let (_, _, pull_typed) = check_module_source(FileId(0), read_only_pull, &mut pull_interner);
+    let (_, _, pull_typed) = check_module_source_with_config(
+        FileId(0),
+        read_only_pull,
+        &mut pull_interner,
+        CheckConfig::UNIFORM_BLOCKS,
+    );
     assert!(
         pull_typed
             .diags
@@ -522,8 +535,8 @@ main() -> int {
   r.a + r2.b
 }
 ";
-    let fmt1 = format_source("shorthand.zed", shorthand_src)?;
-    let fmt2 = format_source("shorthand.zed", &fmt1.formatted)?;
+    let fmt1 = format_source_with_mode("shorthand.zed", shorthand_src, SyntaxMode::Legacy)?;
+    let fmt2 = format_source_with_mode("shorthand.zed", &fmt1.formatted, SyntaxMode::Legacy)?;
     assert_eq!(
         fmt1.formatted, fmt2.formatted,
         "formatter not idempotent on shorthand"
@@ -664,10 +677,11 @@ main() -> int {
     assert!(aot_bytes < MAX_STANDALONE_AOT_BYTES);
 
     // Also run the driver's built-in 4-way oracle (`verify_differential`) on the combined program!
-    let diff = verify_differential(
+    let diff = verify_differential_with_mode(
         "r6_block_records_4way",
         combined_src,
         &OracleConfig::default(),
+        SyntaxMode::Legacy,
     )?;
     assert_eq!(diff.max_check_executions, 1);
     assert!(diff.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);

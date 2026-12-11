@@ -426,9 +426,9 @@ step_chain(k: int, n: int) -> int | #fuelExhausted =
     if k <= 0 { n } else { step_chain(k - 1, n + 1) };
 
 main() -> int = {
-    local a = loop_or_leaf(true, 10) else #fuelExhausted -> -1;
-    local b = loop_or_leaf(false, 10) else #fuelExhausted -> 100;
-    local c = step_chain(2, 10) else #fuelExhausted -> 200;
+    a = loop_or_leaf(true, 10) else #fuelExhausted -> -1;
+    b = loop_or_leaf(false, 10) else #fuelExhausted -> 100;
+    c = step_chain(2, 10) else #fuelExhausted -> 200;
     a + b + c
 };
 "#;
@@ -452,8 +452,8 @@ f_b(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { f_b(n - 1) };
 
 pick_a(flag: bool, n: int) -> int =
     if flag {
-        local r1 = f_a(n) else #fuelExhausted -> 1;
-        local r2 = f_b(n) else #fuelExhausted -> 1;
+        r1 = f_a(n) else #fuelExhausted -> 1;
+        r2 = f_b(n) else #fuelExhausted -> 1;
         r1 * 100 + r2
     } else {
         log <- Utf8String(n);
@@ -462,8 +462,8 @@ pick_a(flag: bool, n: int) -> int =
 
 pick_b(flag: bool, n: int) -> int =
     if flag {
-        local r1 = f_a(n) else #fuelExhausted -> 1;
-        local r2 = f_b(n) else #fuelExhausted -> 1;
+        r1 = f_a(n) else #fuelExhausted -> 1;
+        r2 = f_b(n) else #fuelExhausted -> 1;
         r2 * 100 + r1
     } else {
         log <- Utf8String(n);
@@ -472,8 +472,8 @@ pick_b(flag: bool, n: int) -> int =
 
 pick_a_dup(flag: bool, m: int) -> int =
     if flag {
-        local x = f_a(m) else #fuelExhausted -> 1;
-        local y = f_b(m) else #fuelExhausted -> 1;
+        x = f_a(m) else #fuelExhausted -> 1;
+        y = f_b(m) else #fuelExhausted -> 1;
         x * 100 + y
     } else {
         log <- Utf8String(m);
@@ -525,14 +525,14 @@ f(flag: bool, n: int) -> int | #fuelExhausted = if flag { n + 1 } else { g(n) };
 
 @fuel(1)
 g(n: int) -> int | #fuelExhausted = {
-    local a = f(true, n);
-    local b = f(true, n);
+    a = f(true, n);
+    b = f(true, n);
     a + b
 };
 
 main() -> (int, int) = {
-    local reenter = f(false, 10) else #fuelExhausted -> 999;
-    local fresh = f(true, 10) else #fuelExhausted -> -1;
+    reenter = f(false, 10) else #fuelExhausted -> 999;
+    fresh = f(true, 10) else #fuelExhausted -> -1;
     (reenter, fresh)
 };
 "#;
@@ -550,8 +550,8 @@ f(flag: bool, n: int) -> int | #fuelExhausted =
 apply_cb(h: (int) -> int | #fuelExhausted, n: int) -> int | #fuelExhausted = h(n);
 
 main() -> (int, int) = {
-    local reenter = f(false, 10) else #fuelExhausted -> 999;
-    local fresh = f(true, 10) else #fuelExhausted -> -1;
+    reenter = f(false, 10) else #fuelExhausted -> 999;
+    fresh = f(true, 10) else #fuelExhausted -> -1;
     (reenter, fresh)
 };
 "#;
@@ -617,8 +617,8 @@ fb(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { fb(n - 1) };
 u1(flag: bool, n: int) -> int =
     if flag {
         if n <= 0 {
-            local r1 = fa(2) else #fuelExhausted -> 1;
-            local r2 = fb(2) else #fuelExhausted -> 1;
+            r1 = fa(2) else #fuelExhausted -> 1;
+            r2 = fb(2) else #fuelExhausted -> 1;
             r1 * 100 + r2
         } else {
             v1(flag, n - 1)
@@ -639,8 +639,8 @@ v1(flag: bool, n: int) -> int =
 u2(flag: bool, n: int) -> int =
     if flag {
         if n <= 0 {
-            local r1 = fa(2) else #fuelExhausted -> 1;
-            local r2 = fb(2) else #fuelExhausted -> 1;
+            r1 = fa(2) else #fuelExhausted -> 1;
+            r2 = fb(2) else #fuelExhausted -> 1;
             r2 * 100 + r1
         } else {
             v2(flag, n - 1)
@@ -661,8 +661,8 @@ v2(flag: bool, n: int) -> int =
 u1_dup(flag: bool, m: int) -> int =
     if flag {
         if m <= 0 {
-            local x1 = fa(2) else #fuelExhausted -> 1;
-            local x2 = fb(2) else #fuelExhausted -> 1;
+            x1 = fa(2) else #fuelExhausted -> 1;
+            x2 = fb(2) else #fuelExhausted -> 1;
             x1 * 100 + x2
         } else {
             v1_dup(flag, m - 1)
@@ -680,7 +680,7 @@ v1_dup(flag: bool, m: int) -> int =
         0
     };
 
-dyn_one() -> int = { local s = loop { initial i = 0; while i < 1; i' = i + 1; }; s.i };
+dyn_one() -> int = { s = loop { initial .i = 0; while i < 1; i' = i + 1; }; s.i };
 
 run_pair(n: int) -> (int, int) = (v1(true, n) * 1000 + v2(true, n), v1_dup(true, n));
 
@@ -735,8 +735,8 @@ fb(n: int) -> int | #fuelExhausted = if n <= 0 { 2 } else { fb(n - 1) };
 w1(flag: bool, n: int) -> int =
     if flag {
         if n <= 0 {
-            local r1 = fa(2) else #fuelExhausted -> 1;
-            local r2 = fb(2) else #fuelExhausted -> 1;
+            r1 = fa(2) else #fuelExhausted -> 1;
+            r2 = fb(2) else #fuelExhausted -> 1;
             r1 * 10 + r2
         } else if n == 1 {
             x1(flag, n - 1)
@@ -755,8 +755,8 @@ w1(flag: bool, n: int) -> int =
 w2(flag: bool, n: int) -> int =
     if flag {
         if n <= 0 {
-            local r1 = fa(2) else #fuelExhausted -> 1;
-            local r2 = fb(2) else #fuelExhausted -> 1;
+            r1 = fa(2) else #fuelExhausted -> 1;
+            r2 = fb(2) else #fuelExhausted -> 1;
             r2 * 10 + r1
         } else if n == 1 {
             x1(flag, n - 1)
@@ -783,8 +783,8 @@ y1(flag: bool, n: int) -> int =
         if n <= 0 {
             9
         } else {
-            local a = w1(flag, n - 1);
-            local b = w2(flag, n - 1);
+            a = w1(flag, n - 1);
+            b = w2(flag, n - 1);
             a * 100 + b
         }
     } else {
@@ -797,8 +797,8 @@ y2(flag: bool, n: int) -> int =
         if n <= 0 {
             9
         } else {
-            local a = w1(flag, n - 1);
-            local b = w2(flag, n - 1);
+            a = w1(flag, n - 1);
+            b = w2(flag, n - 1);
             b * 100 + a
         }
     } else {
@@ -806,7 +806,7 @@ y2(flag: bool, n: int) -> int =
         0
     };
 
-dyn_one() -> int = { local s = loop { initial i = 0; while i < 1; i' = i + 1; }; s.i };
+dyn_one() -> int = { s = loop { initial .i = 0; while i < 1; i' = i + 1; }; s.i };
 
 run_intra(n: int) -> (int, int, int, int) = (x1(true, n), x2(true, n), y1(true, n), y2(true, n));
 

@@ -41,8 +41,8 @@ use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext};
 use zed_span::FileId;
 use zed_stage::reactive::{ReactivityProfile, plan_reactivity};
 use zed_syntax::format::{
-    CANON_INDENT_WIDTH, CANON_LINE_WIDTH, CanonicalFormatError, DocArena, format_source_canonical,
-    infix_operand_needs_parens, verify_formatted_ast_equality,
+    CANON_INDENT_WIDTH, CANON_LINE_WIDTH, CanonicalFormatError, DocArena,
+    format_source_canonical_with_mode, infix_operand_needs_parens, verify_formatted_ast_equality,
 };
 use zed_syntax::{SyntaxMode, parse_expr, parse_module_with_mode};
 
@@ -163,7 +163,7 @@ fn strip_main(src: &str) -> String {
 }
 
 fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    assert_eq!(CheckConfig::default(), CheckConfig::DOT_ASSIGN);
     let mut interner = Interner::new();
     let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
     assert!(parsed.errors.is_empty(), "[{name}] {:?}", parsed.errors);
@@ -434,11 +434,13 @@ fn check_prec_and_canonical_parity() -> TestRes {
     assert_eq!(prec_jit.ints("test_triv", &[])?, [2, 0, 1, 1, 1]);
 
     let messy = "// header comment\nf(x:int,y:int)->int=((x+y)*2+((1)));\n\ng(a:int)->int={\nlocal t=(a*3);\nif t>10 {t+1} else {t-1}\n};\n";
-    let rc1 = format_source_canonical(FileId(0), messy)?;
-    assert!(!format_source_canonical(FileId(0), &rc1.formatted)?.changed);
-    assert!(verify_formatted_ast_equality(FileId(0), messy, &rc1.formatted).is_ok());
+    let rc1 = format_source_canonical_with_mode(FileId(0), messy, SyntaxMode::Legacy)?;
+    assert!(rc1.changed);
+    assert!(
+        !format_source_canonical_with_mode(FileId(0), &rc1.formatted, SyntaxMode::Legacy)?.changed
+    );
     let blk_c = "g(a: int) -> int {\n  local t = a * 3;\n  t + 1\n}\n// after block; comment with semicolon\nh(b: int) -> int = b + 2;\n";
-    let rc_blk = format_source_canonical(FileId(0), blk_c)?;
+    let rc_blk = format_source_canonical_with_mode(FileId(0), blk_c, SyntaxMode::Legacy)?;
     let (fa, fb) = ("f(x: int) -> int = x + 1;", "f(x: int) -> int = x + 2;");
     let (fs1, fs2, fs3) = (
         "f(x: int) -> int = 1;",

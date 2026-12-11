@@ -347,9 +347,9 @@ fn r2_p0_3_mem_limit_bytes_and_compile_stage_limits_enforced() -> TestRes {
 
     let loop_src = r#"
 grow(n: int) -> int = {
-    local lp = loop i {
+    lp = loop i {
         while i < n;
-        initial arr: [int] = [];
+        initial .arr: [int] = [];
         arr' = arr.push(i);
     };
     lp.arr.len
@@ -460,10 +460,10 @@ fn r2_p0_4_multi_output_failure_atoms_and_indirect_atom_callee_parity() -> TestR
     //    Reading BOTH `lp.a` and `lp.b` must propagate `#divByZero` across M1 == M2 == M3 == M4.
     let theta_src = r#"
 fail_theta(d: int) -> (int | #divByZero, int | #divByZero) = {
-    local lp = loop i {
+    lp = loop i {
         while (10 div d) > i;
-        initial a = 1;
-        initial b = 2;
+        initial .a = 1;
+        initial .b = 2;
         a' = a + i;
         b' = b + 1;
     };

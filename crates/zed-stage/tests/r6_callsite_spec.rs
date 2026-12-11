@@ -167,7 +167,7 @@ fn spec_mask_relevance_projection_ignores_irrelevant_and_propagates_transitively
 struct Boxed { val: int }
 add(a: int, b: int) -> int = a + b;
 pick(flag: bool, x: int) -> int = if flag { stderr <- Utf8String(x); x } else { x + 1 };
-alias_pick(flag: bool, unused: int) -> int { local _, b = (unused, flag); local g = !b; if g { unused + 1 } else { stderr <- Utf8String(unused); unused } }
+alias_pick(flag: bool, unused: int) -> int { _, b = (unused, flag); g = !b; if g { unused + 1 } else { stderr <- Utf8String(unused); unused } }
 match_pick(mode: int, x: int) -> int = match mode { m where m > 10 -> { stderr <- Utf8String(x); x }, _ -> x };
 short_pick(flag: bool, x: int) -> bool = flag && { stderr <- Utf8String(x); true };
 is_pick(v: int | #ok, x: int) -> int = if v is #ok { x } else { stderr <- Utf8String(x); x };
@@ -177,8 +177,8 @@ Boxed.meth_pick(flag: bool, x: int) -> int = if flag { stderr <- Utf8String(x); 
 hop3(k: bool, x: int) -> int = pick(k, x); hop2(flag: bool, x: int) -> int = hop3(flag, x + 1);
 hop1(flag: bool, x: int) -> int = hop2(flag:, x: x * 2);
 use_infix(f: bool, x: int) -> int = f ~infix_pick~ x; use_meth(b: Boxed, f: bool, x: int) -> int = b.meth_pick(f, x);
-for_pick(limit: int, x: int) -> int { local _xs = for i in 0..<2 where i < limit { x }; x }
-loop_pick(stop: bool, x: int) -> int { local _r = loop t { initial s = stop; s' = s; while t < 1 && !s; }; x }
+for_pick(limit: int, x: int) -> int { _xs = for i in 0..<2 where i < limit { x }; x }
+loop_pick(stop: bool, x: int) -> int { _r = loop t { initial .s = stop; s' = !s; while t < 1 && !s; }; x }
 else_pick(v: int | #err, x: int) -> int = v else #err -> { stderr <- Utf8String(x); x };
 call_irrelevant_1() -> int = add(1, 2); call_irrelevant_2() -> int = add(3, 4);
 call_pick_a(x: int) -> int = pick(false, 10) + x; call_pick_b(x: int) -> int = pick(false, 20) + x;
@@ -246,12 +246,12 @@ fn opposite_static_callsites_produce_distinct_pure_and_impure_outcomes_and_facts
 @foreign foreign_io(x: int) -> int = x;
 @grants(#net) @taint(#ext) tagged_io(x: int) -> int { print(x); x }
 @sanitizer clean_helper(flag: bool, x: int) -> int {
-    local _t = x with taint(#dirty);
+    _t = x with taint(#dirty);
     if flag { print(x); x } else { x + 1 }
 }
 is_debug_mode(m: int) -> bool = m == 1;
 maybe_log(debug: bool, x: int) -> int {
-    if debug { local _t = x with taint(#leak) with capability(#hw) with store("kv"); print(x); x }
+    if debug { _t = x with taint(#leak) with capability(#hw) with store("kv"); print(x); x }
     else { x + 1 }
 }
 helper_via_pure_fn(mode: int, x: int) -> int = if is_debug_mode(mode) { print(x); x } else { x + 2 };
@@ -401,16 +401,16 @@ fn cryptosafe_preserves_secret_conditioned_branches_while_pruning_public_constan
 top_sec = true;
 sig_sec: () -> bool with taint(#secret);
 struct Wrap { flag: bool }
-secret_sink(x: int) -> int { local _t = x with taint(#leak); print(x); x }
-debug_sink(x: int) -> int { local _t = x with taint(#debug); print(x); x }
+secret_sink(x: int) -> int { _t = x with taint(#leak); print(x); x }
+debug_sink(x: int) -> int { _t = x with taint(#debug); print(x); x }
 get_sec() -> bool with taint(#secret) = true;
 
 @cryptosafe
 cs_mixed(s: bool with taint(#secret), pub_flag: bool, x: int) -> int {
-    local _d = if pub_flag { debug_sink(x) } else { x };
-    local _g = get_sec();
-    local _ts = top_sec;
-    local _m = match (s, Wrap(flag: s)) {
+    _d = if pub_flag { debug_sink(x) } else { x };
+    _g = get_sec();
+    _ts = top_sec;
+    _m = match (s, Wrap(flag: s)) {
         (t, Wrap(flag:)) -> if t { if flag { 1 } else { 2 } } else { 0 },
     };
     if s { secret_sink(x) } else { x }
@@ -627,7 +627,7 @@ fn wait_scc_refuses_self_referential_fact_guards_and_pe_specialize_priority() ->
         "paradox(x: int) -> int = if paradox::writesExternal { x } else { print(x); x };",
         "fa(x: int) -> int = if fb::writesExternal { x } else { print(x); x };\n\
          fb(x: int) -> int = if fa::writesExternal { print(x); x } else { x };",
-        "nested(x: int) -> int { local y = if nested::writesExternal { 0 } else { print(x); 1 }; y }",
+        "nested(x: int) -> int { y = if nested::writesExternal { 0 } else { print(x); 1 }; y }",
     ] {
         let (staged, _) = stage_src(paradox_src)?;
         assert!(
@@ -752,33 +752,33 @@ mk_pair(b: bool) -> (bool, int) = (b, 1);
 pure_str(flag: bool, s: Utf8String) -> bool = if flag { s == "ok" } else { false };
 pure_cb(x: int) -> int = x + 1; io_cb(x: int) -> int = { print(x); x };
 inner_cb(cb: int -> int, x: int) -> int = cb(x);
-outer_cb(cb: int -> int, x: int) -> int = { local r1 = inner_cb(cb:, x:); local r2 = inner_cb(cb, x); local _ = { local cb = pure_cb; cb(x) }; r1 + r2 };
+outer_cb(cb: int -> int, x: int) -> int = { r1 = inner_cb(cb:, x:); r2 = inner_cb(cb, x); _ = { cb = pure_cb; cb(x) }; r1 + r2 };
 match_forms(b: bool, tag: #ok | #err, xs: [int], bx: Box2, x: int) -> int = {
-    local u, _ = mk_pair(b); local _ = match 1 { k -> k };
-    local r1 = match b { true where x > 0 -> 1, true -> 2, false where x < 0 -> { print(x); 3 }, false -> 4 };
-    local r2 = match tag { #ok -> 10, #err -> { print(x); 20 } };
-    local r3 = match xs { [h, ..rest] -> h + rest.len(), [..all] -> all.len(), _ -> 0 };
-    local r4 = match bx { { a: av, b: _ } -> av };
-    local r5 = { local b = false; if b { print(x); 0 } else { 1 } };
-    local r6 = if u { 1 } else { 2 };
+    u, _ = mk_pair(b); _ = match 1 { k -> k };
+    r1 = match b { true where x > 0 -> 1, true -> 2, false where x < 0 -> { print(x); 3 }, false -> 4 };
+    r2 = match tag { #ok -> 10, #err -> { print(x); 20 } };
+    r3 = match xs { [h, ..rest] -> h + rest.len(), [..all] -> all.len(), _ -> 0 };
+    r4 = match bx { { a: av, b: _ } -> av };
+    r5 = { b = false; if b { print(x); 0 } else { 1 } };
+    r6 = if u { 1 } else { 2 };
     if b && pure_str(true, "ok") { r1 + r2 + r3 + r4 + r5 + r6 } else { print(x); 0 }
 };
 push_and_init(flag: bool, x: int) -> int = {
-    local sim = loop t { while t < 1; initial k: int = if flag { 0 } else { 1 }; initial sim::frames[-2].k = 0; initial m = Map(); m'[0] <- x; k' = k + 1; };
-    local _ = sim; if flag { x } else { out::log <- x; x }
+    sim = loop t { while t < 1; initial .k: int = if flag { 0 } else { 1 }; initial sim::frames[-2].k = 0; initial .m = Map(); m'[0] <- x; k' = k + 1; };
+    _ = sim; if flag { x } else { out::log <- x; x }
 };
 @cryptosafe cs_extra(k: int[0..=65535] with taint("secret"), xs: [int], bx: Box2, x: int[0..=65535]) -> int = {
-    local s1: int[0..=65535] with secret() = x; local s2 = s1; local s3 = s2;
-    local _ = match xs { [h, ..t] -> h + t.len(), [..a] -> a.len(), _ -> 0 };
-    local _ = match bx { { a: av, b: _ } -> av };
-    local _ = if (x with secret()) is int { 1 } else { 2 }; local _ = if s3 == 0 { 1 } else { 2 };
-    local _ = loop t { initial si: int[0..=65536] with secret() = k; while t < 1; si' = k + 1; };
+    s1: int[0..=65535] with secret() = x; s2 = s1; s3 = s2;
+    _ = match xs { [h, ..t] -> h + t.len(), [..a] -> a.len(), _ -> 0 };
+    _ = match bx { { a: av, b: _ } -> av };
+    _ = if (x with secret()) is int { 1 } else { 2 }; _ = if s3 == 0 { 1 } else { 2 };
+    _ = loop t { initial .si: int[0..=65536] with secret() = k; while t < 1; si' = k + 1; };
     if k == 0 { 1 } else { 2 }
 };
-dup_facets(flag: bool, x: int) = if flag { 0 } else { local _ = ((x with taint(#dup)) with taint(#dup)) with taint(1); x };
+dup_facets(flag: bool, x: int) = if flag { 0 } else { _ = ((x with taint(#dup)) with taint(#dup)) with taint(1); x };
 div_err(flag: bool, x: int) = if flag && (1 / 0 == 0) && (io_cb(x) == 0) { 1 } else { x };
 run_all(d_b: bool, d_tag: #ok | #err, xs: [int], bx: Box2, x: int) = {
-    local _ = div_err(true, x); local _ = dup_facets(false, x);
+    _ = div_err(true, x); _ = dup_facets(false, x);
     outer_cb(pure_cb, x) + outer_cb(io_cb, x) + match_forms(true, #ok, xs, bx, x)
     + match_forms(false, #err, xs, bx, x) + match_forms(d_b, d_tag, xs, bx, x)
     + push_and_init(true, x) + push_and_init(false, x)
@@ -838,15 +838,15 @@ fn direct_effects_ports_hofs_pushes_and_foreign_pure() -> TestRes {
 struct MainArgs { stdin: [Utf8String], env: [Utf8String] }
 @foreign(pure: true) f_pure_a(x: int) -> int = x; @pure @foreign f_pure_b(x: int) -> int = x;
 pure_cb(x: int) -> int = x + 1; io_cb(x: int) -> int = { print(x); x };
-p_stdin(flag: bool, m: MainArgs, x: int) -> int = if flag { x } else { local _ = m.stdin; x };
-p_facet(flag: bool, m: MainArgs, x: int) -> int | #_ = if flag { x } else { local _ = m::files; x };
-p_pull(flag: bool, x: int) -> int | #_ = if flag { x } else { local p = 0 with pull(); local _ = p; x };
+p_stdin(flag: bool, m: MainArgs, x: int) -> int = if flag { x } else { _ = m.stdin; x };
+p_facet(flag: bool, m: MainArgs, x: int) -> int | #_ = if flag { x } else { _ = m::files; x };
+p_pull(flag: bool, x: int) -> int | #_ = if flag { x } else { p = 0 with pull(); _ = p; x };
 h_map_io(flag: bool, xs: [int]) = if flag { xs } else { xs.map(io_cb) };
 h_map_lam(flag: bool, xs: [int]) = if flag { xs } else { xs.map((y: int) -> { print(y); y }) };
 map_cb(cb: int -> int, xs: [int]) = xs.map(cb); map_pun(cb: int -> int, xs: [int]) = xs.map(cb:); map_wrap(cb: int -> int, xs: [int]) = xs.map((y: int) -> cb(y));
-map_loc(xs: [int]) = { local cb = io_cb; xs.map(cb) }; map_pun_loc(xs: [int]) = { local cb = io_cb; xs.map(cb:) };
+map_loc(xs: [int]) = { cb = io_cb; xs.map(cb) }; map_pun_loc(xs: [int]) = { cb = io_cb; xs.map(cb:) };
 map_pun_top(xs: [int]) = xs.map(io_cb:); pruned_hof(flag: bool, xs: [int]) = (if flag { xs } else { xs }).map(io_cb);
-idx_io(flag: bool, x: int) -> int = if flag { x } else { local a[i in 0..<2] = { print(i); i } with a[-1] = x; a[0] };
+idx_io(flag: bool, x: int) -> int = if flag { x } else { a[i in 0..<2] = { print(i); i } with a[-1] = x; a[0] };
 push_non_primed(flag: bool, x: int) -> int = if flag { x } else { a.x' <- x; x };
 push_grant(flag: bool, x: int) -> int = if flag { x } else { out::log <- x; x };
 param_taint(flag: bool, x: int with taint(#pt)) -> int = if flag { 0 } else { x };
@@ -894,14 +894,14 @@ c_pt_live(x: int with taint(#pt)) -> int = param_taint(false, x); c_pt_dead(x: i
 
     let sink_src = r#"
 b_println(flag: bool, x: int) = if flag { x } else { println(x); x }; b_readfile(flag: bool, x: int) = if flag { x } else { readFile("a") };
-b_spawn(flag: bool, x: int) = if flag { x } else { spawn("ls") }; p_out(flag: bool, x: int) = if flag { x } else { local p = 0 with outStream(); p.send(x) };
+b_spawn(flag: bool, x: int) = if flag { x } else { spawn("ls") }; p_out(flag: bool, x: int) = if flag { x } else { p = 0 with outStream(); p.send(x) };
 p_store(flag: bool, k: int) = if flag { k } else { store.get(k) }; p_fs_idx(flag: bool, x: int) = if flag { x } else { fs[0] };
 p_main_args(flag: bool, x: int) = if flag { x } else { main::args }; pruned_ext(flag: bool, x: int) = println(if flag { readFile("a"); x } else { x });
 pruned_rf(flag: bool) = readFile(if flag { "a" } else { "b" }); pruned_sp(flag: bool) = spawn(if flag { "a" } else { "b" });
 pruned_st(flag: bool, k: int) = store.get(if flag { k } else { k + 1 }); pruned_ix(flag: bool) = fs[if flag { 0 } else { 1 }];
-pruned_fld(flag: bool, m) = (if flag { m } else { m }).stdin; id_m(m) = m; call_fld(flag: bool, m) = if flag { 0 } else { local _ = id_m(m).stdin; 1 };
+pruned_fld(flag: bool, m) = (if flag { m } else { m }).stdin; id_m(m) = m; call_fld(flag: bool, m) = if flag { 0 } else { _ = id_m(m).stdin; 1 };
 pruned_chof(flag: bool, xs: [int], cb: int -> int) = map(if flag { xs } else { xs }, cb); pruned_unk(flag: bool, x: int) = unknown_ext(if flag { 1 } else { x });
-pruned_ext_inf(x: int) = x ~ext_op~ 1; pruned_lam(flag: bool, x: int) = { local f = (y: int) -> { println(y); y }; f(if flag { readFile("a"); x } else { x }) };
+pruned_ext_inf(x: int) = x ~ext_op~ 1; pruned_lam(flag: bool, x: int) = { f = (y: int) -> { println(y); y }; f(if flag { readFile("a"); x } else { x }) };
 c_println(x: int) = b_println(false, x); c_readfile(x: int) = b_readfile(false, x); c_spawn(x: int) = b_spawn(false, x);
 c_out(x: int) = p_out(false, x); c_store(k: int) = p_store(false, k); c_fs_idx(x: int) = p_fs_idx(false, x);
 c_main_args(x: int) = p_main_args(false, x); c_pruned_ext(x: int) = pruned_ext(false, x); c_pruned_rf() = pruned_rf(false);
@@ -936,14 +936,14 @@ c_pruned_chof(xs: [int], cb: int -> int) = pruned_chof(false, xs, cb); c_pruned_
 fn callbacks_else_arms_cryptosafe_forwarding_and_match_guards() -> TestRes {
     let src = r#"
 apply(cb: int -> int, x: int) -> int = cb(x);
-wrap_apply(cb: int -> int, x: int) -> int = { local f = cb; apply(f, x) };
+wrap_apply(cb: int -> int, x: int) -> int = { f = cb; apply(f, x) };
 mut_cb_a(cb: int -> int, n: int, x: int) -> int = if n <= 0 { cb(x) } else { mut_cb_b(cb, n - 1, x) };
 mut_cb_b(cb: int -> int, n: int, x: int) -> int = if n <= 0 { x } else { mut_cb_a(cb, n - 1, x) };
 pure_cb(x: int) -> int = x + 1; io_cb(x: int) -> int = { print(x); x };
 lam_in_clone(flag: bool, x: int) -> int = if flag { x } else { apply((y: int) -> { print(y); y }, x) };
 pruned_arg_cb(flag: bool, x: int) -> int = apply((y: int) -> { print(y); y }, if flag { print(x); x } else { x });
 reord_cb(flag: bool, x: int) -> int = apply(x: if flag { 1 } else { 2 }, cb: if x > 0 { io_cb } else { io_cb });
-dyn_cb_in_clone(flag: bool, x: int) -> int = if flag { x } else { local cb = if x > 0 { io_cb } else { io_cb }; apply(cb:, x:) };
+dyn_cb_in_clone(flag: bool, x: int) -> int = if flag { x } else { cb = if x > 0 { io_cb } else { io_cb }; apply(cb:, x:) };
 wrap_in_clone(flag: bool, x: int) -> int = if flag { x } else { wrap_apply((y: int) -> { print(y); y }, x) };
 mut_in_clone(flag: bool, n: int, x: int) -> int = if flag { x } else { mut_cb_b((y: int) -> { print(y); y }, n, x) };
 comp_callee(flag: bool, c: bool, x: int) -> int = if flag { x } else { (if c { pure_cb } else { io_cb })(x) };
@@ -951,7 +951,7 @@ maybe_esc(flag: bool, x: int) -> int = if flag { print(x); x } else { x };
 direct_esc_pure(x: int) -> int = maybe_esc(false, x);
 lam_esc(y: int) -> (() -> int) = () -> maybe_esc(true, y);
 else_or(v: int | #a | #b | #err, x: int) -> int = v else (#a | #b) -> x else #err -> { print(x); x };
-else_dyn(flag: bool, v: int | #err, x: int) -> int = { if flag { print(x); }; @taint(#a) local y = x; v else _ -> y };
+else_dyn(flag: bool, v: int | #err, x: int) -> int = { if flag { print(x); }; @taint(#a) y = x; v else _ -> y };
 @cryptosafe cs_else_sec(s: int | #err with taint(#secret), x: int) -> int = s else #err -> { print(x); x };
 else_payload(v: int | #ok(int) | #err, x: int) -> int = v else #ok(n) -> n + x else #err -> { print(x); x };
 match_payload(v: #ok | #ok(int), x: int) -> int = match v { #ok(n) -> n, #ok -> { print(x); x } };
@@ -959,7 +959,7 @@ cs_helper(flag: bool, x: int) -> int = if flag { print(x); x } else { x };
 cs_helper_pun(s: bool, x: int) -> int = if s { print(x); x } else { x };
 @cryptosafe cs_param_fwd(s: bool with taint(#secret), x: int) -> int = cs_helper(s, x);
 @cryptosafe cs_pun_fwd(s: bool with taint(#secret), x: int) -> int = cs_helper_pun(s:, x:);
-@cryptosafe cs_local_fwd(x: int) -> int = { local s: bool with secret() = false; cs_helper(s, x) };
+@cryptosafe cs_local_fwd(x: int) -> int = { s: bool with secret() = false; cs_helper(s, x) };
 guard_chk(n: int) -> bool = if n == 0 { true } else { print(n); false };
 guard_match(v: int, x: int) -> int = match v { m where guard_chk(m) -> x + 1, _ -> x };
 c_lam_pure(x: int) -> int = lam_in_clone(true, x); c_lam_io(x: int) -> int = lam_in_clone(false, x);

@@ -97,7 +97,7 @@ bad_decl(x: f64) -> f64 = sqrt(x);
 @approx(relErr: -1e-3)
 bad_neg_decl(x: f64) -> f64 = sqrt(x);
 caller(x: f64) -> f64 = {
-    local a = (@approx(relErr: 1e-1) (x + 0.1));
+    a = (@approx(relErr: 1e-1) (x + 0.1));
     need_nonconst(a)
 };
 "#;
@@ -137,7 +137,7 @@ fn b22_p0_4_wide_params_over_64_propagate_and_lambdas_never_alias_slot_63() -> T
         let _ = write!(src, "p{i}: f64");
     }
     src.push_str(") -> f64 = p69;\n");
-    src.push_str("bad_wide(x: f64) -> f64 = {\n    local r = pick69(");
+    src.push_str("bad_wide(x: f64) -> f64 = {\n    r = pick69(");
     for i in 0..70 {
         if i > 0 {
             src.push_str(", ");
@@ -157,7 +157,7 @@ fn b22_p0_4_wide_params_over_64_propagate_and_lambdas_never_alias_slot_63() -> T
         }
         let _ = write!(src, "p{i}: f64");
     }
-    src.push_str(") -> f64 = {\n    local _f = (z: f64) -> z;\n    0.5\n};\n");
+    src.push_str(") -> f64 = {\n    _f = (z: f64) -> z;\n    0.5\n};\n");
     src.push_str("good_lam(x: f64) -> f64 = need_exact(lam_safe(");
     for i in 0..65 {
         if i > 0 {
@@ -192,7 +192,7 @@ fn b22_p0_5_and_p0_6_stmt_decl_and_unsummarized_float_calls_fail_closed() -> Tes
 need_exact(x: f64 with precision(#exact)) -> f64 = x;
 outer_bind(a: f64) -> f64 = {
     @approx(relErr: 1e-3)
-    local y = a;
+    y = a;
     need_exact(y)
 };
 outer_local_fn(a: f64) -> f64 = {
@@ -271,16 +271,16 @@ need_exact(x: f64 with precision(#exact)) -> f64 = x;
 
 local_decl_forms(x: f64, pair: (f64, int)) -> f64 = {
     @approx(relErr: 1r / 100r)
-    local a = sqrt(x);
+    a = sqrt(x);
     @approx(relErr: 1r / 100r)
-    local p0, _ = pair;
+    p0, _ = pair;
     @approx(relErr: 1r / 100r)
     0.5;
     @approx(relErr: 1r / 100r)
     grid[i in 0..<2] = 0.5 with grid[-1] = 0.25;
     @approx(relErr: 1r / 100r)
     out[0] <- 0.5;
-    local _lhs_pow2 = 2.0 * 0.5;
+    _lhs_pow2 = 2.0 * 0.5;
     need_exact(a + p0)
 };
 "#;

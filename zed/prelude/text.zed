@@ -1,112 +1,53 @@
-// Standard Zed text prelude (`zed/prelude/text.zed`).
-//
-// Provides total, statically bounds-checked Unicode scalar constructors,
-// decimal/hexadecimal character formatters, integer-to-decimal formatting,
-// and byte-slice hexadecimal encoding built directly on Zed's string and
-// bitwise-narrowing primitives (`from_codepoint`, `shr`, `bitAnd`).
-// Every public helper carries tight interval parameter bounds so callers
-// never need runtime error handling (`#outOfBounds` / `#invalid`).
+//! Standard Zed text prelude (`zed/prelude/text.zed`).
+//!
+//! Provides total, statically bounds-checked Unicode scalar constructors, decimal and hexadecimal formatters,
+//! byte-slice hexadecimal encoding, and HTML taint sanitization built on Zed's string and bitwise-narrowing
+//! primitives (`from_codepoint`, `shr`, `bitAnd`).
 
-// Maps a 4-bit nibble `n` (`0..=15`) to its single lowercase ASCII hex digit
-// (`"0"`..`"9"` for `0..=9` via codepoints `48..=57`, `"a"`..`"f"` for
-// `10..=15` via codepoints `97..=102`, i.e. `87 + n`).
-hex_nibble(n: int[0..=15]) -> Utf8String =
-    from_codepoint(if n < 10 { 48 + n } else { 87 + n });
+/// Maps 4-bit nibble [n] (`0..=15`) to its lowercase ASCII hex digit (`"0"`..`"f"`).
+hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
 
-// Maps a 4-bit nibble `n` (`0..=15`) to its single uppercase ASCII hex digit
-// (`"0"`..`"9"` for `0..=9` via `48 + n`, `"A"`..`"F"` for `10..=15` via
-// codepoints `65..=70`, i.e. `55 + n`).
-hex_nibble_upper(n: int[0..=15]) -> Utf8String =
-    from_codepoint(if n < 10 { 48 + n } else { 55 + n });
+/// Maps 4-bit nibble [n] (`0..=15`) to its uppercase ASCII hex digit (`"0"`..`"F"`).
+hex_nibble_upper(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 55 + n);
 
-// Maps a single base-10 digit `d` (`0..=9`) to its ASCII string (`"0"`..`"9"`),
-// using ASCII `'0' == 48` so `48 + d` is statically proved in `48..=57`.
+/// Maps base-10 digit [d] (`0..=9`) to its single-character ASCII string (`"0"`..`"9"`).
 dec_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
 
-// Converts a 7-bit ASCII byte `b` (`0..=127`) directly into a 1-character
-// `Utf8String`. Because `0..=127` lies strictly inside the valid Unicode
-// scalar domain (`0..=0xD7FF`), `from_codepoint(b)` is statically total.
+/// Converts 7-bit ASCII byte [b] (`0..=127`) directly into a 1-character `Utf8String`.
 ascii_str(b: int[0..=127]) -> Utf8String = from_codepoint(b);
 
-// Formats one unsigned byte `b` (`0..=255`) as two lowercase hex digits:
-// - High nibble: `shr(b, 4)` narrows `int[0..=255]` to `int[0..=15]`.
-// - Low nibble: `bitAnd(b, 15)` extracts bits `0..=3` into `int[0..=15]`.
-byte_to_hex(b: int[0..=255]) -> Utf8String =
-    hex_nibble(shr(b, 4)) ++ hex_nibble(bitAnd(b, 15));
+/// Formats unsigned byte [b] (`0..=255`) as two lowercase hexadecimal digits.
+byte_to_hex(b: int[0..=255]) -> Utf8String = hex_nibble(shr(b, 4)) ++ hex_nibble(bitAnd(b, 15));
 
-// Private recursive helper formatting a non-negative integer `n >= 0` in base 10.
-// Termination variant: `n` strictly decreases (`0 <= n div 10 < n` whenever
-// `n >= 10`), reaching the base case `n < 10` in `O(log10(n))` steps.
-local int_to_dec_pos(n: int[0..]) -> Utf8String = if n < 10 {
-    // Base case: single digit `0..=9` formats directly without leading zeros.
-    dec_digit(n)
+/// Recursively formats non-negative integer [n] in base 10 (`O(log10(n))` steps).
+local int_to_dec_pos(n: int[0..]) -> Utf8String = if n < 10 then dec_digit(n) else int_to_dec_pos(n div 10)
+  ++ dec_digit(n mod 10);
+
+/// Formats signed integer [n] in canonical base-10 decimal notation without a leading `+`.
+int_to_dec(n: int) -> Utf8String = if n < 0 then "-" ++ int_to_dec_pos(-n) else int_to_dec_pos(n);
+
+/// Tail-recursively encodes `bs[i .. i + rem]` into lowercase hex appended onto [acc].
+local bytes_to_hex_step(bs: Bytes, i: int[0..], rem: int[0..], acc: Utf8String) -> Utf8String = if rem <= 0 {
+  acc
 } else {
-    // Recursive step: format the higher-order prefix `n div 10`, then append
-    // the least-significant digit `n mod 10` (`int[0..=9]`).
-    int_to_dec_pos(n div 10) ++ dec_digit(n mod 10)
+  b = bs[i] else #outOfBounds -> 0;
+  bytes_to_hex_step(bs, i + 1, rem - 1, acc ++ byte_to_hex(b))
 };
 
-// Formats any signed integer `n` in canonical base-10 decimal notation
-// (no leading `+`, `"0"` for zero, leading `"-"` followed by magnitude for
-// negative values).
-int_to_dec(n: int) -> Utf8String = if n < 0 {
-    // Negate negative inputs into `int[1..]` before delegating to `int_to_dec_pos`.
-    "-" ++ int_to_dec_pos(-n)
-} else {
-    // Non-negative inputs (`0..`) already satisfy `int_to_dec_pos`'s domain.
-    int_to_dec_pos(n)
-};
-
-// Private tail-recursive scanner converting `bs[i .. i + rem]` into lowercase
-// hex and appending each 2-character byte encoding onto `acc`.
-// Loop invariant: `i + rem == bs.len`, `0 <= i <= bs.len`, and `acc` holds the
-// exact lowercase hex encoding of prefix `bs[0..i]`.
-// Termination variant: `rem` decreases by `1` on every recursive call until `0`.
-local bytes_to_hex_step(bs: Bytes, i: int[0..], rem: int[0..], acc: Utf8String) -> Utf8String =
-    if rem <= 0 {
-        // Base case: all bytes consumed; return accumulated rope in `O(1)`.
-        acc
-    } else {
-        // Read byte `i` (`int[0..=255]`); the fallback `0` is statically
-        // unreachable whenever `i < bs.len` (maintained by `i + rem == bs.len`).
-        local b = bs[i] else #outOfBounds -> 0;
-        // Advance cursor `i -> i + 1`, decrement remaining count `rem -> rem - 1`,
-        // and append the 2-char hex encoding via balanced rope concatenation.
-        bytes_to_hex_step(bs, i + 1, rem - 1, acc ++ byte_to_hex(b))
-    };
-
-// Encodes an arbitrary `Bytes` sequence into a lowercase hexadecimal
-// `Utf8String` of exact length `2 * bs.len` (`""` for empty `Bytes`).
+/// Encodes byte buffer [bs] into a lowercase hexadecimal `Utf8String` of length `2 * bs.len`.
 bytes_to_hex(bs: Bytes) -> Utf8String = bytes_to_hex_step(bs, 0, bs.len, "");
 
-// Escapes a single character for HTML text and attribute safety (`& < > " '`).
-local html_escape_char(ch: Utf8String) -> Utf8String = if ch == "&" {
-    "&amp;"
-} else if ch == "<" {
-    "&lt;"
-} else if ch == ">" {
-    "&gt;"
-} else if ch == "\"" {
-    "&quot;"
-} else if ch == "'" {
-    "&#39;"
-} else {
-    ch
+/// Escapes a single character [ch] for HTML text and attribute safety (`&`, `<`, `>`, `"`, `'`).
+local html_escape_char(ch: Utf8String) -> Utf8String = if ch == "&" { "&amp;" } else if ch == "<" {
+  "&lt;"
+} else if ch == ">" { "&gt;" } else if ch == "\"" { "&quot;" } else if ch == "'" { "&#39;" } else { ch };
+
+/// Tail-recursively HTML-escapes characters `s[i .. i + rem]` onto [acc].
+local html_escape_step(s: Utf8String, i: int[0..], rem: int[0..], acc: Utf8String) -> Utf8String = if rem
+  <= 0 { acc } else {
+  html_escape_step(s, i + 1, rem - 1, acc ++ html_escape_char(s.char_at(i) else #outOfBounds -> ""))
 };
 
-local html_escape_step(s: Utf8String, i: int[0..], rem: int[0..], acc: Utf8String) -> Utf8String =
-    if rem <= 0 {
-        acc
-    } else {
-        html_escape_step(
-            s,
-            i + 1,
-            rem - 1,
-            acc ++ html_escape_char(s.char_at(i) else #outOfBounds -> "")
-        )
-    };
-
-// HTML-escapes the five markup-significant characters (`&`, `<`, `>`, `"`, `'`)
-// to lower untrusted input taint to `#clean` (`design/04-04 §6.1`).
+/// HTML-escapes the five markup-significant characters in [s] to lower taint to `#clean`.
 @sanitizer
 sanitize(s: Utf8String) -> Utf8String = html_escape_step(s, 0, s.len, "");

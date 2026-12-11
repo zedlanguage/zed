@@ -77,7 +77,7 @@ type BoxDiffAlias = int \ FnBox;
 type BoxAtomAlias = #tag(FnBox);
 struct PureData { x: int = 1 }
 
-FnBox.read_pure_val() -> int = { @erased local g = pure_id(this.val); this.val };
+FnBox.read_pure_val() -> int = { @erased g = pure_id(this.val); this.val };
 
 struct Cfg { v: int = print(1) }
 struct Cfg2 { v: int = print(1), k: int = 0 }
@@ -90,11 +90,11 @@ run_box(b: FnBox) -> int = (b.cb)();
 run_outer(o: OuterBox) -> int = (o.inner.cb)();
 make_cfg() -> Cfg = Cfg();
 make_cfg_ok() -> Cfg = Cfg(v: 1);
-make_cfg_rec() -> Cfg2 = { local c: Cfg2 = { k: 5 }; c };
+make_cfg_rec() -> Cfg2 = { c: Cfg2 = { k: 5 }; c };
 make_cfg_ret() -> Cfg2 = { k: 5 };
-make_cfg_ret_blk() -> Cfg2 = { local a = 1; { k: 5 } };
+make_cfg_ret_blk() -> Cfg2 = { a = 1; { k: 5 } };
 make_cfg_alias_ret() -> CfgAlias = { k: 5 };
-make_cfg_empty() -> Cfg = { local c: Cfg = {}; c };
+make_cfg_empty() -> Cfg = { c: Cfg = {}; c };
 make_cfg_if(b: bool) -> Cfg = if b { {} } else { Cfg(v: 1) };
 make_cfg_match(n: int) -> Cfg = match n { 0 -> {}, _ -> Cfg(v: 1) };
 make_cfg_else(x: int) -> Cfg = Cfg(v: 1) else #err -> {};
@@ -110,103 +110,103 @@ opaque_box() -> FnBox = FnBox(cb: pure_helper, val: 0);
     let impure_cases = [
         (
             "ufcs_local_impure_closure",
-            "f() -> int = { local cb = impure_io; local w = () -> 1.cb(); @erased local g = w(); 0 };",
+            "f() -> int = { cb = impure_io; w = () -> 1.cb(); @erased g = w(); 0 };",
         ),
         (
             "ufcs_param_fn_closure",
-            "f(cb: int -> int) -> int = { local w = () -> 1.cb(); @erased local g = w(); 0 };",
+            "f(cb: int -> int) -> int = { w = () -> 1.cb(); @erased g = w(); 0 };",
         ),
         (
             "ufcs_param_fn_nested",
-            "f(cb: int -> int) -> int = { w() -> int = 1.cb(); @erased local g = w(); 0 };",
+            "f(cb: int -> int) -> int = { w() -> int = 1.cb(); @erased g = w(); 0 };",
         ),
         (
             "ufcs_local_impure_nested",
-            "f() -> int = { local cb = impure_io; w() -> int = 1.cb(); @erased local g = w(); 0 };",
+            "f() -> int = { cb = impure_io; w() -> int = 1.cb(); @erased g = w(); 0 };",
         ),
         (
             "arrow_struct_param_to_hof",
-            "f(b: FnBox) -> int = { @erased local g = run_box(b); 0 };",
+            "f(b: FnBox) -> int = { @erased g = run_box(b); 0 };",
         ),
         (
             "arrow_struct_nested_param_to_hof",
-            "f(o: OuterBox) -> int = { @erased local g = run_outer(o); 0 };",
+            "f(o: OuterBox) -> int = { @erased g = run_outer(o); 0 };",
         ),
         (
             "arrow_struct_alias_param_to_hof",
-            "f(b: BoxAlias) -> int = { @erased local g = run_box(b); 0 };",
+            "f(b: BoxAlias) -> int = { @erased g = run_box(b); 0 };",
         ),
         (
             "arrow_struct_compound_aliases_to_hof",
-            "f(a: BoxArrAlias, t: BoxTupAlias, r: BoxRecAlias, w: BoxWrapAlias, d: BoxDiffAlias, m: BoxAtomAlias, tc: TwoCb, dm: DiamondBox) -> int = { @erased local g = pure_id(a) + pure_id(t) + pure_id(r) + pure_id(w) + pure_id(d) + pure_id(m) + pure_id(tc) + pure_id(dm); 0 };",
+            "f(a: BoxArrAlias, t: BoxTupAlias, r: BoxRecAlias, w: BoxWrapAlias, d: BoxDiffAlias, m: BoxAtomAlias, tc: TwoCb, dm: DiamondBox) -> int = { @erased g = pure_id(a) + pure_id(t) + pure_id(r) + pure_id(w) + pure_id(d) + pure_id(m) + pure_id(tc) + pure_id(dm); 0 };",
         ),
         (
             "arrow_inline_atom_diff_apply_params_to_hof",
-            "f(a: #tag(() -> int), d: int \\ (() -> int), b: BoxAlias(int)) -> int = { @erased local g = pure_id(a) + pure_id(d) + pure_id(b); 0 };",
+            "f(a: #tag(() -> int), d: int \\ (() -> int), b: BoxAlias(int)) -> int = { @erased g = pure_id(a) + pure_id(d) + pure_id(b); 0 };",
         ),
         (
             "arrow_struct_field_direct_call",
-            "f(b: FnBox) -> int = { @erased local g = (b.cb)(); 0 };",
+            "f(b: FnBox) -> int = { @erased g = (b.cb)(); 0 };",
         ),
         (
             "arrow_struct_field_to_hof",
-            "f(b: FnBox) -> int = { @erased local g = call_it(b.cb); 0 };",
+            "f(b: FnBox) -> int = { @erased g = call_it(b.cb); 0 };",
         ),
         (
             "arrow_struct_typed_opaque_local",
-            "f() -> int = { local b: FnBox = opaque_box(); @erased local g = run_box(b); 0 };",
+            "f() -> int = { b: FnBox = opaque_box(); @erased g = run_box(b); 0 };",
         ),
         (
             "struct_default_direct_ctor",
-            "f() -> int = { @erased local g = Cfg(); 0 };",
+            "f() -> int = { @erased g = Cfg(); 0 };",
         ),
         (
             "struct_default_partial_override_still_impure",
-            "f() -> int = { @erased local g = Cfg2(k: 5); 0 };",
+            "f() -> int = { @erased g = Cfg2(k: 5); 0 };",
         ),
         (
             "struct_default_indirect_helper",
-            "f() -> int = { @erased local g = make_cfg(); 0 };",
+            "f() -> int = { @erased g = make_cfg(); 0 };",
         ),
         (
             "struct_default_impure_helper",
-            "f() -> int = { @erased local g = CfgHelper(); 0 };",
+            "f() -> int = { @erased g = CfgHelper(); 0 };",
         ),
         (
             "struct_default_transitive_nested_struct",
-            "f() -> int = { @erased local g = OuterCfg(); 0 };",
+            "f() -> int = { @erased g = OuterCfg(); 0 };",
         ),
         (
             "struct_default_lambda_ctor",
-            "f() -> int = { local mk = () -> Cfg(); @erased local g = mk(); 0 };",
+            "f() -> int = { mk = () -> Cfg(); @erased g = mk(); 0 };",
         ),
         (
             "struct_default_record_omitted",
-            "f() -> int = { @erased local g: Cfg2 = { k: 5 }; 0 };",
+            "f() -> int = { @erased g: Cfg2 = { k: 5 }; 0 };",
         ),
         (
             "struct_default_empty_braces_omitted",
-            "f() -> int = { @erased local g: Cfg = {}; 0 };",
+            "f() -> int = { @erased g: Cfg = {}; 0 };",
         ),
         (
             "struct_default_helper_typed_record",
-            "f() -> int = { @erased local g = make_cfg_rec(); 0 };",
+            "f() -> int = { @erased g = make_cfg_rec(); 0 };",
         ),
         (
             "struct_default_helper_return_record",
-            "f() -> int = { @erased local g = make_cfg_ret(); 0 };",
+            "f() -> int = { @erased g = make_cfg_ret(); 0 };",
         ),
         (
             "struct_default_helper_return_block_record",
-            "f() -> int = { @erased local g = make_cfg_ret_blk(); 0 };",
+            "f() -> int = { @erased g = make_cfg_ret_blk(); 0 };",
         ),
         (
             "struct_default_helper_alias_return_record",
-            "f() -> int = { @erased local g = make_cfg_alias_ret(); 0 };",
+            "f() -> int = { @erased g = make_cfg_alias_ret(); 0 };",
         ),
         (
             "struct_default_helper_empty_braces",
-            "f() -> int = { @erased local g = make_cfg_empty(); 0 };",
+            "f() -> int = { @erased g = make_cfg_empty(); 0 };",
         ),
         (
             "struct_default_erased_fn_empty_braces",
@@ -218,11 +218,11 @@ opaque_box() -> FnBox = FnBox(cb: pure_helper, val: 0);
         ),
         (
             "struct_default_outer_struct_empty_braces",
-            "f() -> int = { @erased local g = OuterCfgEmpty(); 0 };",
+            "f() -> int = { @erased g = OuterCfgEmpty(); 0 };",
         ),
         (
             "struct_default_top_bind_empty_braces",
-            "f() -> int = { @erased local g = top_cfg_empty; 0 };",
+            "f() -> int = { @erased g = top_cfg_empty; 0 };",
         ),
         (
             "struct_default_erased_field_empty_braces",
@@ -230,27 +230,27 @@ opaque_box() -> FnBox = FnBox(cb: pure_helper, val: 0);
         ),
         (
             "struct_default_param_default_empty_braces",
-            "with_def(c: Cfg = {}) -> int = 0; f() -> int = { @erased local g = with_def(); 0 };",
+            "with_def(c: Cfg = {}) -> int = 0; f() -> int = { @erased g = with_def(); 0 };",
         ),
         (
             "struct_default_nested_helper_record",
-            "f() -> int = { helper() -> Cfg2 = { k: 5 }; @erased local g = helper(); 0 };",
+            "f() -> int = { helper() -> Cfg2 = { k: 5 }; @erased g = helper(); 0 };",
         ),
         (
             "struct_default_initial_typed_empty_braces",
-            "mk_loop() -> int = loop { initial c: Cfg = {}; break; }; f() -> int = { @erased local g = mk_loop(); 0 };",
+            "mk_loop() -> int = loop { initial c: Cfg = {}; break; }; f() -> int = { @erased g = mk_loop(); 0 };",
         ),
         (
             "struct_default_erased_block_tail_empty",
-            "@erased mk_blk() -> Cfg = { local x = 1; {} };",
+            "@erased mk_blk() -> Cfg = { x = 1; {} };",
         ),
         (
             "struct_default_erased_block_tail_record",
-            "@erased mk_blk2() -> Cfg2 = { local x = 1; { k: 5 } };",
+            "@erased mk_blk2() -> Cfg2 = { x = 1; { k: 5 } };",
         ),
         (
             "struct_default_erased_local_block_record",
-            "f() -> int = { @erased local c: Cfg2 = { local x = 1; { k: 5 } }; 0 };",
+            "f() -> int = { @erased c: Cfg2 = { x = 1; { k: 5 } }; 0 };",
         ),
         (
             "struct_default_erased_if_empty",
@@ -266,19 +266,19 @@ opaque_box() -> FnBox = FnBox(cb: pure_helper, val: 0);
         ),
         (
             "struct_default_helper_if_empty",
-            "f(b: bool) -> int = { @erased local g = make_cfg_if(b); 0 };",
+            "f(b: bool) -> int = { @erased g = make_cfg_if(b); 0 };",
         ),
         (
             "struct_default_helper_match_empty",
-            "f(n: int) -> int = { @erased local g = make_cfg_match(n); 0 };",
+            "f(n: int) -> int = { @erased g = make_cfg_match(n); 0 };",
         ),
         (
             "struct_default_helper_else_empty",
-            "f(x: int) -> int = { @erased local g = make_cfg_else(x); 0 };",
+            "f(x: int) -> int = { @erased g = make_cfg_else(x); 0 };",
         ),
         (
             "struct_default_helper_annot_empty",
-            "f() -> int = { @erased local g = make_cfg_annot(); 0 };",
+            "f() -> int = { @erased g = make_cfg_annot(); 0 };",
         ),
         (
             "struct_default_erased_param_default_empty",
@@ -302,31 +302,28 @@ opaque_box() -> FnBox = FnBox(cb: pure_helper, val: 0);
         ),
         (
             "struct_default_helper_early_return_empty",
-            "f(b: bool) -> int = { @erased local g = make_cfg_early(b); 0 };",
+            "f(b: bool) -> int = { @erased g = make_cfg_early(b); 0 };",
         ),
         (
             "builtin_readLine",
-            "f() -> int = { @erased local g = readLine(); 0 };",
+            "f() -> int = { @erased g = readLine(); 0 };",
         ),
-        (
-            "builtin_sleep",
-            "f() -> int = { @erased local g = sleep(1); 0 };",
-        ),
+        ("builtin_sleep", "f() -> int = { @erased g = sleep(1); 0 };"),
         (
             "builtin_osSpawn",
-            "f() -> int = { @erased local g = osSpawn([\"ls\"]); 0 };",
+            "f() -> int = { @erased g = osSpawn([\"ls\"]); 0 };",
         ),
         (
             "builtin_osWrite",
-            "f() -> int = { @erased local g = osWrite(\"x\"); 0 };",
+            "f() -> int = { @erased g = osWrite(\"x\"); 0 };",
         ),
         (
             "builtin_osEntropy",
-            "f() -> int = { @erased local g = osEntropy(); 0 };",
+            "f() -> int = { @erased g = osEntropy(); 0 };",
         ),
         (
             "builtin_osMonotonicTime",
-            "f() -> int = { @erased local g = osMonotonicTime(); 0 };",
+            "f() -> int = { @erased g = osMonotonicTime(); 0 };",
         ),
     ];
 
@@ -372,30 +369,30 @@ struct GoodSibling {{
 }}
 
 @erased ok_erased_blk_if_ret_def(b: bool, c: Cfg2 = {{ v: 1, k: 2 }}) -> Cfg2 = {{
-    local x = loop {{ initial y: Cfg2 = {{ v: 1, k: 3 }}; break; }};
+    x = loop {{ initial y: Cfg2 = {{ v: 1, k: 3 }}; break; }};
     if b {{ return {{ v: 1, k: 4 }}; }};
     if b {{ {{ v: 1, k: 5 }} }} else {{ {{ v: 2, k: 6 }} }}
 }};
 
 ok_controls(d: PureData, b: FnBox, len: int) -> int = {{
-    local c = Cfg();
-    local pb = FnBox(cb: pure_helper, val: 1);
-    local w_len = () -> [1, 2].len();
-    @erased local e1 = Cfg(v: 1);
-    @erased local e2 = Cfg(1);
-    @erased local e3 = make_cfg_ok();
-    @erased local e4 = pure_id(c);
-    @erased local e5 = pure_id(d);
-    @erased local e6 = pure_id(b.val);
-    @erased local e7 = run_box(pb);
-    @erased local e8 = w_len();
-    @erased local e9 = make_cfg_rec_ok();
-    @erased local e10: Cfg2 = {{ v: 1, k: 5 }};
-    @erased local e11 = make_cfg_if_ok(true);
-    @erased local e12 = make_cfg_early_ok(false);
-    @erased local e13 = ok_erased_blk_if_ret_def(false);
-    @erased local e14 = Cfg2(1);
-    @erased local e15 = Cfg2(k: 5, 1);
+    c = Cfg();
+    pb = FnBox(cb: pure_helper, val: 1);
+    w_len = () -> [1, 2].len();
+    @erased e1 = Cfg(v: 1);
+    @erased e2 = Cfg(1);
+    @erased e3 = make_cfg_ok();
+    @erased e4 = pure_id(c);
+    @erased e5 = pure_id(d);
+    @erased e6 = pure_id(b.val);
+    @erased e7 = run_box(pb);
+    @erased e8 = w_len();
+    @erased e9 = make_cfg_rec_ok();
+    @erased e10: Cfg2 = {{ v: 1, k: 5 }};
+    @erased e11 = make_cfg_if_ok(true);
+    @erased e12 = make_cfg_early_ok(false);
+    @erased e13 = ok_erased_blk_if_ret_def(false);
+    @erased e14 = Cfg2(1);
+    @erased e15 = Cfg2(k: 5, 1);
     len
 }};
 "#
@@ -538,15 +535,15 @@ my_diag(pos: int) -> int = pos;
         ),
         (
             "local_alias_in_diag_arg",
-            "f() -> int = { local h = write_out; my_diag(h(1)); 0 };",
+            "f() -> int = { h = write_out; my_diag(h(1)); 0 };",
         ),
         (
             "local_alias_in_log",
-            "f() -> int = { local h = write_out; @log h(1); 0 };",
+            "f() -> int = { h = write_out; @log h(1); 0 };",
         ),
         (
             "local_alias_in_nested_diag",
-            "f() -> int = { local h = write_out; @diagnostic w() -> int = h(1); w(); 0 };",
+            "f() -> int = { h = write_out; @diagnostic w() -> int = h(1); w(); 0 };",
         ),
         (
             "param_cb_in_diag_fn",
@@ -570,7 +567,7 @@ my_diag(pos: int) -> int = pos;
         ),
         (
             "local_impure_lambda_in_diag_arg",
-            "f() -> int = { local l = (v: int) -> { out <- v; v }; my_diag(l(1)); 0 };",
+            "f() -> int = { l = (v: int) -> { out <- v; v }; my_diag(l(1)); 0 };",
         ),
         (
             "hof_call_it_write_out",
@@ -642,8 +639,8 @@ my_diag(pos: int) -> int = pos;
         ),
         (
             "local_alias_not_erased",
-            format!("{hdr}f(x: int) -> int = {{ local h = write_out; my_diag(h(1)); x }};\n"),
-            format!("{hdr}f(x: int) -> int = {{ local h = write_out; my_diag(h(2)); x }};\n"),
+            format!("{hdr}f(x: int) -> int = {{ h = write_out; my_diag(h(1)); x }};\n"),
+            format!("{hdr}f(x: int) -> int = {{ h = write_out; my_diag(h(2)); x }};\n"),
         ),
         (
             "param_cb_not_erased",
@@ -658,10 +655,10 @@ my_diag(pos: int) -> int = pos;
         (
             "local_impure_lambda_not_erased",
             format!(
-                "{hdr}f(x: int) -> int = {{ local l = (v: int) -> {{ out <- v; v }}; my_diag(l(1)); x }};\n"
+                "{hdr}f(x: int) -> int = {{ l = (v: int) -> {{ out <- v; v }}; my_diag(l(1)); x }};\n"
             ),
             format!(
-                "{hdr}f(x: int) -> int = {{ local l = (v: int) -> {{ out <- v; v }}; my_diag(l(2)); x }};\n"
+                "{hdr}f(x: int) -> int = {{ l = (v: int) -> {{ out <- v; v }}; my_diag(l(2)); x }};\n"
             ),
         ),
         (
@@ -715,8 +712,8 @@ my_diag(pos: int) -> int = pos;
         ),
         (
             "log_block_local_alias_not_erased",
-            format!("{hdr}f(x: int) -> int = {{ @log {{ local h = write_out; h(1) }}; x }};\n"),
-            format!("{hdr}f(x: int) -> int = {{ @log {{ local h = write_out; h(2) }}; x }};\n"),
+            format!("{hdr}f(x: int) -> int = {{ @log {{ h = write_out; h(1) }}; x }};\n"),
+            format!("{hdr}f(x: int) -> int = {{ @log {{ h = write_out; h(2) }}; x }};\n"),
         ),
         (
             "top_struct_default_change",
@@ -755,7 +752,7 @@ pure_add(a: int) -> int = a + 1;
 ok_nested_shadow(loc: int = callLocation) -> int = {{
     @diagnostic
     outer() -> int = {{
-        local loc = 0;
+        loc = 0;
         inner() -> int = loc;
         inner()
     }};
@@ -763,8 +760,8 @@ ok_nested_shadow(loc: int = callLocation) -> int = {{
 }};
 
 ok_pure_diag(x: int, xs: [int], loc: int = callLocation) -> int = {{
-    local plam = (z: int) -> z + 1;
-    local pfn = pure_add;
+    plam = (z: int) -> z + 1;
+    pfn = pure_add;
     my_diag(pure_add(x));
     my_diag(xs.len());
     my_diag(xs.map(v -> v + 1));
@@ -784,10 +781,10 @@ ok_pure_diag(x: int, xs: [int], loc: int = callLocation) -> int = {{
     );
 
     let pure_erased_a = format!(
-        "{hdr}pure_add(a: int) -> int = a + 1;\nf(x: int, xs: [int]) -> int = {{ local plam = (z: int) -> z + 1; my_diag(pure_add(x)); my_diag(xs.len()); my_diag(xs.map(v -> v + 1)); my_diag(plam(x)); @log {{ loop {{ break; }} }}; x }};\n"
+        "{hdr}pure_add(a: int) -> int = a + 1;\nf(x: int, xs: [int]) -> int = {{ plam = (z: int) -> z + 1; my_diag(pure_add(x)); my_diag(xs.len()); my_diag(xs.map(v -> v + 1)); my_diag(plam(x)); @log {{ loop {{ break; }} }}; x }};\n"
     );
     let pure_erased_b = format!(
-        "{hdr}pure_add(a: int) -> int = a + 1;\nf(x: int, xs: [int]) -> int = {{ local plam = (z: int) -> z + 1; x }};\n"
+        "{hdr}pure_add(a: int) -> int = a + 1;\nf(x: int, xs: [int]) -> int = {{ plam = (z: int) -> z + 1; x }};\n"
     );
     assert_eq!(digest_of(&pure_erased_a), digest_of(&pure_erased_b));
     Ok(())

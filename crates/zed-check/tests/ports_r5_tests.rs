@@ -363,7 +363,7 @@ fn ast_must_consume_facet_extraction_and_e_unconsumed_resource_repairs() -> Test
     // Parse real Zed `with mustConsume(...) with onAbort(...)` syntax!
     let src = "\
 f(tx: int) -> int = {
-    local x = tx with mustConsume(by: [commit, rollback], else: \"call commit(tx) or rollback(tx)\") with onAbort(rollback);
+    x = tx with mustConsume(by: [commit, rollback], else: \"call commit(tx) or rollback(tx)\") with onAbort(rollback);
     x
 };
 ";
@@ -753,8 +753,8 @@ f(tx: int) -> int = {
 fn r3_f11_distinct_keys_loop_shadow_outer_param_and_must_consume_parity() -> TestRes {
     // 2a: `loop t` step_var and `initial i` shadow enclosing `for` binders (parallel write races).
     for race_src in [
-        r#"f(raw: int) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for t in 0..<4 { _ = loop t { while t < 2; p[t] <- 1; }; 0 }; 0 }"#,
-        r#"f(raw: int) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = loop { initial i = 0; while i < 2; p[i] <- 1; i' = i + 1; }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for t in 0..<4 { _ = loop t { while t < 2; p[t] <- 1; }; 0 }; 0 }"#,
+        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = loop { initial i = 0; while i < 2; p[i] <- 1; i' = i + 1; }; 0 }; 0 }"#,
     ] {
         let mut i = Interner::new();
         let (parsed, _, typed) = check_module_source(FileId(0), race_src, &mut i);
@@ -775,9 +775,9 @@ fn r3_f11_distinct_keys_loop_shadow_outer_param_and_must_consume_parity() -> Tes
 
     // 2a rollback + 2b: outer param/local `i` and post-loop `for` push must succeed cleanly.
     for ok_src in [
-        r#"f(raw: int, i: int) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { p[i] <- 1; 0 }; i }"#,
-        r#"f(raw: int) -> int | #ioError { local i = 7; local p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { p[i] <- 1; 0 }; i }"#,
-        r#"f(raw: int) -> int | #ioError { local p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = loop { initial i = 0; while i < 2; i' = i + 1; }; p[i] <- 1; 0 }; 0 }"#,
+        r#"f(raw: int, i: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { p[i] <- 1; 0 }; i }"#,
+        r#"f(raw: int) -> int | #ioError { i = 7; p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { p[i] <- 1; 0 }; i }"#,
+        r#"f(raw: int) -> int | #ioError { p = raw with commutes(#distinctKeys); _ = for i in 0..<4 { _ = loop { initial .i = 0; while i < 2; i' = i + 1; }; p[i] <- 1; 0 }; 0 }"#,
     ] {
         let mut i = Interner::new();
         let (parsed, _, typed) = check_module_source(FileId(0), ok_src, &mut i);
@@ -797,7 +797,7 @@ fn r3_f11_distinct_keys_loop_shadow_outer_param_and_must_consume_parity() -> Tes
     let scalar_src = r#"
 release_h(x: int) -> int = x + 1;
 main() -> int {
-    local h = 42 with mustConsume(by: [release_h], else: "close");
+    h = 42 with mustConsume(by: [release_h], else: "close");
     release_h(h)
 }
 "#;
@@ -817,7 +817,7 @@ main() -> int {
     let heap_src = r#"
 release_arr(xs: [int]) -> int = xs.len();
 main() -> int {
-    local h = [1, 2, 3] with mustConsume(by: [release_arr], else: "close");
+    h = [1, 2, 3] with mustConsume(by: [release_arr], else: "close");
     release_arr(h)
 }
 "#;
@@ -853,8 +853,8 @@ main() -> int {
     let multi_ok = r#"
 close_a(x: int) -> int = x + 1;
 close_b(x: int) -> int = x + 2;
-f1() -> int { local h = 40 with mustConsume(by: [close_a], else: "a"); close_a(h) }
-f2() -> int { local h = 98 with mustConsume(by: [close_b], else: "b"); close_b(h) }
+f1() -> int { h = 40 with mustConsume(by: [close_a], else: "a"); close_a(h) }
+f2() -> int { h = 98 with mustConsume(by: [close_b], else: "b"); close_b(h) }
 main() -> int = f1() + f2();
 "#;
     assert_eq!(assert_zir_kernel_parity(multi_ok)?.0, V::Int(141));
@@ -862,8 +862,8 @@ main() -> int = f1() + f2();
     let multi_bad = r#"
 close_a(x: int) -> int = x + 1;
 close_b(x: int) -> int = x + 2;
-f1() -> int { local h = 40 with mustConsume(by: [close_a], else: "a"); close_a(h) }
-f2() -> int { local h = 98 with mustConsume(by: [close_b], else: "b"); close_a(h) }
+f1() -> int { h = 40 with mustConsume(by: [close_a], else: "a"); close_a(h) }
+f2() -> int { h = 98 with mustConsume(by: [close_b], else: "b"); close_a(h) }
 main() -> int = f1() + f2();
 "#;
     let mut imb = Interner::new();
@@ -879,7 +879,7 @@ main() -> int = f1() + f2();
     let annot_local_leak = r#"
 release_h(x: int) -> int = x;
 main() -> int {
-    @inline local h = 42 with mustConsume(by: [release_h], else: "close");
+    @inline h = 42 with mustConsume(by: [release_h], else: "close");
     _ = h;
     0
 }

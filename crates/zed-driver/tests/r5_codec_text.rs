@@ -24,11 +24,11 @@ type TestRes = Result<(), Box<dyn Error>>;
 fn prelude_codec_text_passes_four_way_differential_parity() -> TestRes {
     let text_src = r#"
 main() -> (bool, int, int, int, CodecLayer, CodecLayer, CodecLayer) = {
-    local strict_ok = text_is_strict_invalid(#strict) && !text_is_strict_invalid(#replace);
-    local nl_sum = text_newline_bytes(#lf) + text_newline_bytes(#crlf);
+    strict_ok = text_is_strict_invalid(#strict) && !text_is_strict_invalid(#replace);
+    nl_sum = text_newline_bytes(#lf) + text_newline_bytes(#crlf);
 
     // Canonical escape & CSV quoting predicate checks across ASCII, controls, bidi, nonchars.
-    local esc_ok = text_escape_needed(92)
+    esc_ok = text_escape_needed(92)
         && text_escape_needed(10)
         && text_escape_needed(27)
         && text_escape_needed(127)
@@ -36,7 +36,7 @@ main() -> (bool, int, int, int, CodecLayer, CodecLayer, CodecLayer) = {
         && text_escape_needed(64976)
         && !text_escape_needed(65)
         && !text_escape_needed(-1);
-    local csv_ok = text_csv_needs_quote(44, 44, 34)
+    csv_ok = text_csv_needs_quote(44, 44, 34)
         && text_csv_needs_quote(34, 44, 34)
         && text_csv_needs_quote(10, 44, 34)
         && text_csv_needs_quote(13, 44, 34)
@@ -46,11 +46,11 @@ main() -> (bool, int, int, int, CodecLayer, CodecLayer, CodecLayer) = {
     // textLines() = utf8Text().then(lines()) -> Canonical ⊓ Codec = Codec (rank 1)
     // utf16Text(#big, #strict).then(escaped()) -> Canonical ⊓ Canonical = Canonical (rank 2)
     // utf8TextReplace().then(csv(#rfc4180)) -> Codec ⊓ Codec = Codec (rank 1)
-    local tl = textLines();
-    local u16_esc = utf16Text(#big, #strict).codec_then_layer(escaped());
-    local csv_stack = utf8TextReplace().codec_then_layer(csv(#rfc4180));
+    tl = textLines();
+    u16_esc = utf16Text(#big, #strict).codec_then_layer(escaped());
+    csv_stack = utf8TextReplace().codec_then_layer(csv(#rfc4180));
 
-    local layer_ranks = codec_class_rank(utf8Text().class)
+    layer_ranks = codec_class_rank(utf8Text().class)
         + codec_class_rank(utf8TextReplace().class)
         + codec_class_rank(utf16Text(#little, #replace).class)
         + codec_class_rank(utf32Text(#big, #strict).class)
@@ -61,7 +61,7 @@ main() -> (bool, int, int, int, CodecLayer, CodecLayer, CodecLayer) = {
         + codec_class_rank(csv(#strict).class)
         + codec_class_rank(textDelimited(124).class);
 
-    local stack_ranks = codec_class_rank(tl.class)
+    stack_ranks = codec_class_rank(tl.class)
         + codec_class_rank(u16_esc.class)
         + codec_class_rank(csv_stack.class);
 

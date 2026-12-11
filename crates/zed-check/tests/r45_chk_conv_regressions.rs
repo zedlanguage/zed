@@ -124,7 +124,7 @@ fn monotone_def_id_isolation_methods_transitive_and_clamped_branches() -> TestRe
     let shadowed_src = r#"
 @monotone helper(x: Set(bool)) -> Set(bool) = x.union({ true });
 f() = {
-    local helper(x: Set(bool)) -> Set(bool) = if x.contains(true) { Set() } else { { false } };
+    helper(x: Set(bool)) -> Set(bool) = if x.contains(true) { Set() } else { { false } };
     loop {
         initial s: Set(bool) = Set();
         s' = s.union(helper(s));
@@ -182,7 +182,7 @@ f() = {
         "@monotone bad_le(n: int[0..=100]) -> int[0..=100] = if n <= 100 { n + 1 } else { 100 };\nf() = loop { initial n: int[0..=100] = 0; n' = max(n, bad_le(n)); until n' == n; };",
         "@monotone bad_low_jump(n: int[0..=100]) -> int[0..=100] = if n > 0 { n - 2 } else { 0 };\nf() = loop { initial n: int[0..=100] = 0; n' = max(n, bad_low_jump(n)); until n' == n; };",
         "max(a: int[0..=10], b: int[0..=10]) -> int[0..=10] = 10 - a;\nf() = loop { initial n: int[0..=10] = 0; n' = max(n, 1); until n' == n; };",
-        "f() = { local max = (a: int, b: int) -> a; loop { initial n: int[0..=10] = 0; n' = max(n, 1); until n' == n; } };",
+        "f() = { max = (a: int, b: int) -> a; loop { initial n: int[0..=10] = 0; n' = max(n, 1); until n' == n; } };",
         "@monotone bad_eq(n: int[0..=10]) -> int[0..=10] = if n == 0 { n } else { 0 };\nf() = loop { initial n: int[0..=10] = 0; n' = max(n, bad_eq(n)); until n' == n; };",
         "@monotone bad_const_cmp(n: int[0..=10]) -> int[0..=10] = if (n + 1) < (n + 2) { n } else { 0 };\nf() = loop { initial n: int[0..=10] = 0; n' = max(n, bad_const_cmp(n)); until n' == n; };",
         "@monotone step_m(x: Set(bool)) -> Set(bool) = x.union({ true });\nf() = loop { initial s: Set(bool) = Set(); s' = s.union(step_m(if s.contains(true) { Set() } else { { false } })); until s' == s; };",
@@ -673,11 +673,11 @@ fn modulus_diversity_guard_fail_closed_exclusive_and_same_mod_collision() {
 
 #[test]
 fn block_exit_and_multidim_piecewise_disjointness_and_loop_trial_rollback() {
-    let grid_ok = "grid_ok() = {\n\tlocal g[i in 0..=1][j in 0..=1] = i + j;\n\tlocal g[i in 0..=1][j in 2..=3] = i + j;\n\tlocal g[i in 2..=3][j in 0..=1] = i + j;\n\tlocal g[i in 2..=3][j in 2..=3] = i + j;\n\tg\n};";
+    let grid_ok = "grid_ok() = {\n\tg[i in 0..=1][j in 0..=1] = i + j;\n\tg[i in 0..=1][j in 2..=3] = i + j;\n\tg[i in 2..=3][j in 0..=1] = i + j;\n\tg[i in 2..=3][j in 2..=3] = i + j;\n\tg\n};";
     let (_, _, _, t_ok) = check_src(grid_ok);
     assert!(!t_ok.has_errors(), "{:?}", t_ok.diags.as_slice());
 
-    let grid_bad = "grid_bad() = {\n\tlocal g[i in 0..=2][j in 0..=2] = i + j;\n\tlocal g[i in 2..=4][j in 2..=4] = i + j;\n\tg\n};";
+    let grid_bad = "grid_bad() = {\n\tg[i in 0..=2][j in 0..=2] = i + j;\n\tg[i in 2..=4][j in 2..=4] = i + j;\n\tg\n};";
     let (_, _, _, t_bad) = check_src(grid_bad);
     assert!(
         t_bad
@@ -687,15 +687,15 @@ fn block_exit_and_multidim_piecewise_disjointness_and_loop_trial_rollback() {
             .any(|d| d.code == E_GEN_PIECEWISE_COLLISION)
     );
 
-    let tier1_ok = "tier1_ok() = {\n\tlocal g[i in 0..=1][j in 0..=5] = i + j;\n\tlocal g[i in 2..=3][j in 0..=5] = i + j;\n\tlocal g[i in 5..=4][j in 0..=5] = i + j;\n\tg\n};";
+    let tier1_ok = "tier1_ok() = {\n\tg[i in 0..=1][j in 0..=5] = i + j;\n\tg[i in 2..=3][j in 0..=5] = i + j;\n\tg[i in 5..=4][j in 0..=5] = i + j;\n\tg\n};";
     let (_, _, _, t_t1) = check_src(tier1_ok);
     assert!(!t_t1.has_errors(), "{:?}", t_t1.diags.as_slice());
 
-    let mix_disj = "mix_disj(n: int) = {\n\tlocal g[i in 0..<n][j in 0..=1] = i + j;\n\tlocal g[i in n..<n + 4][j in 0..=1] = i + j;\n\tlocal g[i in 0..<n][j in 2..=3] = i + j;\n\tg\n};";
+    let mix_disj = "mix_disj(n: int) = {\n\tg[i in 0..<n][j in 0..=1] = i + j;\n\tg[i in n..<n + 4][j in 0..=1] = i + j;\n\tg[i in 0..<n][j in 2..=3] = i + j;\n\tg\n};";
     let (_, _, _, t_md) = check_src(mix_disj);
     assert!(!t_md.has_errors(), "{:?}", t_md.diags.as_slice());
 
-    let mix_col = "mix_col(n: int) = {\n\tlocal g[i in 0..<n][j in 0..=2] = i + j;\n\tlocal g[i in 0..<n][j in 2..=4] = i + j;\n\tg\n};";
+    let mix_col = "mix_col(n: int) = {\n\tg[i in 0..<n][j in 0..=2] = i + j;\n\tg[i in 0..<n][j in 2..=4] = i + j;\n\tg\n};";
     let (_, _, _, t_mc) = check_src(mix_col);
     assert!(
         t_mc.diags
@@ -704,7 +704,7 @@ fn block_exit_and_multidim_piecewise_disjointness_and_loop_trial_rollback() {
             .any(|d| d.code == E_GEN_PIECEWISE_COLLISION)
     );
 
-    let mix_unproved = "mix_unproved(xs: [int], ys: [int]) = {\n\tlocal g[i in xs][j in ys] = i + j;\n\tlocal g[i in ys][j in xs] = i + j;\n\tg\n};";
+    let mix_unproved = "mix_unproved(xs: [int], ys: [int]) = {\n\tg[i in xs][j in ys] = i + j;\n\tg[i in ys][j in xs] = i + j;\n\tg\n};";
     let (_, _, _, t_mu) = check_src(mix_unproved);
     assert!(
         t_mu.diags
@@ -717,7 +717,7 @@ fn block_exit_and_multidim_piecewise_disjointness_and_loop_trial_rollback() {
 
     let mut big_mix = String::from("big_mix(n: int) = {\n");
     for k in 0..70usize {
-        let _ = writeln!(big_mix, "\tlocal g[i in 0..<n][j in {k}..={k}] = i + j;");
+        let _ = writeln!(big_mix, "\tg[i in 0..<n][j in {k}..={k}] = i + j;");
     }
     big_mix.push_str("\tg\n};\n");
     let (_, _, _, t_t1_big) = check_src(&big_mix);
@@ -726,7 +726,7 @@ fn block_exit_and_multidim_piecewise_disjointness_and_loop_trial_rollback() {
     let mut big_cap = String::from("big_cap(n: int) = {\n");
     for k in 0..70usize {
         let lo = k % 35;
-        let _ = writeln!(big_cap, "\tlocal g[i in 0..<n][j in {lo}..={lo}] = i + j;");
+        let _ = writeln!(big_cap, "\tg[i in 0..<n][j in {lo}..={lo}] = i + j;");
     }
     big_cap.push_str("\tg\n};\n");
     let (_, _, _, t_cap) = check_src(&big_cap);
@@ -748,7 +748,7 @@ fn block_exit_and_multidim_piecewise_disjointness_and_loop_trial_rollback() {
             .any(|d| d.code == E_GEN_PIECEWISE_COLLISION)
     );
 
-    let loop_rollback = "f() = loop t {\n\twhile t < 3;\n\tinitial acc = 0;\n\tp[i in 0..=0] = 0;\n\tp[i in 1..=1] = 1;\n\tp[i in 2..=2] = acc;\n\tacc' = true;\n};";
+    let loop_rollback = "f() = loop t {\n\twhile t < 3;\n\tinitial .acc = 0;\n\tp[i in 0..=0] = 0;\n\tp[i in 1..=1] = 1;\n\tp[i in 2..=2] = acc;\n\tacc' = true;\n};";
     let (_, _, _, t_lr) = check_src(loop_rollback);
     assert!(!t_lr.has_errors(), "{:?}", t_lr.diags.as_slice());
 
@@ -756,28 +756,28 @@ fn block_exit_and_multidim_piecewise_disjointness_and_loop_trial_rollback() {
     // outer-block dirty read, and typed-interval key domain extraction.
     let extra_pw = r#"
 md_prior() = {
-    local dp[i in 0..=0][j in 0..=2] = j;
-    local dp[i in 1..=2][j in 0..=2] = dp[i - 1][j] + 1;
+    dp[i in 0..=0][j in 0..=2] = j;
+    dp[i in 1..=2][j in 0..=2] = dp[i - 1][j] + 1;
     dp
 };
 mixed_dims() = {
-    local m[i in 0..=2] = i;
-    local m[i in 2..=3][j in 0..=1] = i + j;
+    m[i in 0..=2] = i;
+    m[i in 2..=3][j in 0..=1] = i + j;
     m
 };
 reduced() = {
-    local r[i in 0..=2] = i with reducer((+));
-    local r[i in 1..=3] = i;
+    r[i in 0..=2] = i with reducer((+));
+    r[i in 1..=3] = i;
     r
 };
 outer_dirty() = {
-    local a[i in 0..=0] = 0;
-    local a[i in 2..=2] = 2;
+    a[i in 0..=0] = 0;
+    a[i in 2..=2] = 2;
     { a[0] }
 };
 typed_key(k: int[0..=2]) = {
-    local t[k] = 1;
-    local t[k] = 2;
+    t[k] = 1;
+    t[k] = 2;
     t
 };
 "#;
@@ -793,20 +793,20 @@ typed_key(k: int[0..=2]) = {
 #[test]
 fn loop_carrier_preconvergence_chains_locals_rings_frames_and_nested_for() -> TestRes {
     let mut src = String::from(
-        "rev_chain() = {\n\tlocal sim = loop t {\n\t\twhile t < 30;\n\t\tinitial v0 = 0;\n",
+        "rev_chain() = {\n\tsim = loop t {\n\t\twhile t < 30;\n\t\tinitial .v0 = 0;\n",
     );
     for i in 1..20usize {
-        let _ = writeln!(src, "\t\tinitial v{i} = 0;");
+        let _ = writeln!(src, "\t\tinitial .v{i} = 0;");
     }
     for i in (1..20usize).rev() {
         let prev = i - 1;
-        let _ = writeln!(src, "\t\tlocal tmp{i} = v{prev};\n\t\tv{i}' = tmp{i};");
+        let _ = writeln!(src, "\t\ttmp{i} = v{prev};\n\t\tv{i}' = tmp{i};");
     }
     src.push_str(
         "\t\tv0' = true;\n\t};\n\tsim.v19\n};\n\
-ring_widen() = { local sim = loop t { while t < 10; initial a = 0; initial b = 0; initial c = 0; local tmp = a; a' = if t == 0 { true } else if t == 1 { \"s\" } else { c }; b' = tmp; c' = b; }; sim.c };\n\
-frame_lookback() = { local sim = loop t { while t < 6; initial x = 0; initial y = 0; local lx: int = t; x' = true; y' = sim::frames[t - 1].x; _ = lx; }; sim.y };\n\
-keyed_push_carrier() = { local sim = loop t { while t < 4; initial m: Map(int, int) = Map(); m'[t] <- t; }; sim.m };\n",
+ring_widen() = { sim = loop t { while t < 10; initial .a = 0; initial .b = 0; initial .c = 0; tmp = a; a' = if t == 0 { true } else if t == 1 { \"s\" } else { c }; b' = tmp; c' = b; }; sim.c };\n\
+frame_lookback() = { sim = loop t { while t < 6; initial .x = 0; initial .y = 0; lx: int = t; x' = true; y' = sim::frames[t - 1].x; _ = lx; }; sim.y };\n\
+keyed_push_carrier() = { sim = loop t { while t < 4; initial .m: Map(int, int) = Map(); m'[t] <- t; }; sim.m };\n",
     );
     let (interner, _parsed, resolved, mut typed) = check_src(&src);
     assert!(!typed.has_errors(), "{:?}", typed.diags.as_slice());

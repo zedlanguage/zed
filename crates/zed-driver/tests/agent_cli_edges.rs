@@ -161,24 +161,24 @@ update_state(s: State, i: int) -> State =
     s with { xs = s.xs.set(i, 99) else #outOfBounds -> s.xs };
 
 walk_all(s: State, flag: bool) -> int = {
-    local a = -s.tag;
-    local b = if flag { s.xs[0] else #outOfBounds -> 0 } else { 1 };
-    local r = 0..=3;
-    local t = (a, b);
-    local t0 = match t { (x, _) -> x };
-    local arr = [1, 2, 3];
-    local m = Map((1, 10));
-    local st = Set(1, 2);
-    local bs = Bytes(1, 2);
-    local f = (x: int) -> x + 1;
-    local s1 = update_state(s, 0);
-    local s2 = s1 with { tag = zero() + f(2) };
-    local picked = match s2.tag {
+    a = -s.tag;
+    b = if flag { s.xs[0] else #outOfBounds -> 0 } else { 1 };
+    r = 0..=3;
+    t = (a, b);
+    t0 = match t { (x, _) -> x };
+    arr = [1, 2, 3];
+    m = Map((1, 10));
+    st = Set(1, 2);
+    bs = Bytes(1, 2);
+    f = (x: int) -> x + 1;
+    s1 = update_state(s, 0);
+    s2 = s1 with { tag = zero() + f(2) };
+    picked = match s2.tag {
         n where n > 0 -> n,
         _ -> 0,
     };
-    local is_num = picked is int;
-    local extra = if is_num { len(r) + len(arr) + len(m) + len(st) + len(bs) + t0 } else { 0 };
+    is_num = picked is int;
+    extra = if is_num { len(r) + len(arr) + len(m) + len(st) + len(bs) + t0 } else { 0 };
     picked + extra
 };
 
@@ -216,11 +216,11 @@ main() -> int = walk_all(State(xs: [5, 6], tag: 1), true);
     // Cover prelude_fn, ArraySlice, Div, Mod, Dup, Shared, default else arm, minimal hints, and error returns.
     let prelude_ops = "\
 use_ops(v: Vec(int), d: int) -> int = {
-    local v_dup = (v, v);
-    local sl = v.slice(0, 1);
-    local q = (10 div d) else _ -> 0;
-    local rem = (10 mod d) else #divByZero -> 0;
-    local g = gcd(12, 8);
+    v_dup = (v, v);
+    sl = v.slice(0, 1);
+    q = (10 div d) else _ -> 0;
+    rem = (10 mod d) else #divByZero -> 0;
+    g = gcd(12, 8);
     len(sl) + q + rem + g + match v_dup { (a, _) -> len(a) }
 };
 main() -> int = use_ops([1, 2, 3], 3);
@@ -265,7 +265,7 @@ ov(x: bool) -> bool = x;
 add_in(a: int, b: int) -> int = a + b;
 check_pat(r: Rec) -> int = match r { Rec(x:) -> x };
 combo(a: int = 1) -> int = {
-    local sub(v: int) -> int = v;
+    sub(v: int) -> int = v;
     _ = { x: 1 };
     _ = for i in 0..=2 where i > 0 { sub(i) };
     _ = (x: int = 1) -> x;

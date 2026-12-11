@@ -203,7 +203,7 @@ fn zedc_live_debug_cli_nan_origin_and_replay_continue_both_syntax_modes() -> Tes
     let nan_file = dir.0.join("nan_prog.zed");
     fs::write(
         &nan_file,
-        "calc(x: f64) -> f64 = {\n  local z = x - x;\n  local bad = z / z;\n  bad + 1.0\n};\nmain() -> f64 = calc(5.0);\n",
+        "calc(x: f64) -> f64 = {\n  z = x - x;\n  bad = z / z;\n  bad + 1.0\n};\nmain() -> f64 = calc(5.0);\n",
     )?;
     let clean_file = dir.0.join("clean_prog.zed");
     fs::write(&clean_file, "main() -> f64 = 12.0 / 3.0;\n")?;

@@ -1,71 +1,162 @@
-// Binary codec descriptors and lossless scalar/varint/framing helpers (`design/03-03 §§3.7-3.8`).
-// Integer/varint/framing layers are canonical (`#bijective`); IEEE floats are `#injective`.
+//! Binary codec descriptors and lossless scalar, varint, framing, and archive helpers
+//! (`design/03-03 §§3.7-3.8`).
+//!
+//! Integer, varint, and framing layers are canonical (`#bijective`); IEEE floating-point and archive layers
+//! are injective (`#injective`).
 
+/// Byte order for multi-byte binary scalar and length-prefixed codecs.
 type Endian = #big | #little;
+
+/// Fixed byte width selector for length-prefixed binary framing.
 type BinWidth = #w1 | #w2 | #w4 | #w8;
 
-local bin_width_bytes(w: BinWidth) -> int = match w {
-    #w1 -> 1,
-    #w2 -> 2,
-    #w4 -> 4,
-    #w8 -> 8,
-};
+/// Returns the byte count for width tag [w].
+local bin_width_bytes(w: BinWidth) -> int = match w { #w1 -> 1, #w2 -> 2, #w4 -> 4, #w8 -> 8 };
 
-local bin_endian_label(e: Endian) -> Utf8String = match e {
-    #big -> "be",
-    #little -> "le",
-};
+/// Returns the short `"be"` / `"le"` suffix for endianness [e].
+local bin_endian_label(e: Endian) -> Utf8String = match e { #big -> "be", #little -> "le" };
 
-local bin_uleb128_steps(u: int, acc: int) -> int =
-    if u < 128 { acc } else { bin_uleb128_steps(u div 128, acc + 1) };
+/// Tail-recursively counts 7-bit LEB128 payload groups for non-negative [u].
+local bin_uleb128_steps(u: int, acc: int) -> int = if u < 128 then acc else bin_uleb128_steps(
+  u div 128,
+  acc + 1,
+);
 
-local bin_canon(n: Utf8String, op: int, param: int, off: int) -> CodecLayer =
-    CodecLayer(name: n, class: #canonicalCodec, tier: #bijective, base_offset: off, steps: [(op, param)]);
+/// Builds a canonical `#bijective` binary codec layer with name [n], opcode [op], [param], and offset [off].
+local bin_canon(n: Utf8String, op: int, param: int, off: int) -> CodecLayer = CodecLayer(
+  name: n,
+  class: #canonicalCodec,
+  tier: #bijective,
+  base_offset: off,
+  steps: [(op, param)],
+);
 
+/// Encodes endianness [e] as `1` (big-endian) or `-1` (little-endian).
 local bin_order(e: Endian) -> int = match e { #big -> 1, #little -> -1 };
-local bin_int(p: Utf8String, op: int, e: Endian) -> CodecLayer =
-    bin_canon(p ++ bin_endian_label(e), op, bin_order(e), 0);
 
-local bin_flt(p: Utf8String, op: int, e: Endian) -> CodecLayer =
-    CodecLayer(name: p ++ bin_endian_label(e), class: #codec, tier: #injective,
-        base_offset: 0, steps: [(op, bin_order(e))]);
+/// Builds an endian-parameterized canonical integer codec layer.
+local bin_int(p: Utf8String, op: int, e: Endian) -> CodecLayer = bin_canon(
+  p ++ bin_endian_label(e),
+  op,
+  bin_order(e),
+  0,
+);
 
+/// Builds an endian-parameterized `#injective` IEEE-754 float codec layer.
+local bin_flt(p: Utf8String, op: int, e: Endian) -> CodecLayer = CodecLayer(
+  name: p ++ bin_endian_label(e),
+  class: #codec,
+  tier: #injective,
+  base_offset: 0,
+  steps: [(op, bin_order(e))],
+);
+
+/// Returns `true` iff [e] is `#big`.
 bin_is_big_endian(e: Endian) -> bool = match e { #big -> true, #little -> false };
-bin_length_prefix_width(w: BinWidth) -> int = bin_width_bytes(w);
-// ZigZag bijection mapping signed integers `0, -1, 1, -2, ...` to unsigned `0, 1, 2, 3, ...`.
-bin_zigzag_encode(v: int) -> int = if v >= 0 { v * 2 } else { -(v * 2) - 1 };
-bin_zigzag_decode(u: int) -> int = if (u mod 2) == 0 { u div 2 } else { -((u + 1) div 2) };
-// Unsigned LEB128 byte length (7 payload bits per byte; returns 1 for `u <= 0`).
-bin_uleb128_size(u: int) -> int = if u <= 0 { 1 } else { bin_uleb128_steps(u, 1) };
 
+/// Returns the byte width (`1`, `2`, `4`, or `8`) for length-prefix selector [w].
+bin_length_prefix_width(w: BinWidth) -> int = bin_width_bytes(w);
+
+/// ZigZag bijection mapping signed integer [v] (`0, -1, 1, -2, ...`) to unsigned `0, 1, 2, 3, ...`.
+bin_zigzag_encode(v: int) -> int = if v >= 0 then v * 2 else -(v * 2) - 1;
+
+/// Inverse ZigZag bijection mapping unsigned integer [u] back to its signed value.
+bin_zigzag_decode(u: int) -> int = if u mod 2 == 0 then u div 2 else -((u + 1) div 2);
+
+/// Returns the unsigned LEB128 byte length of [u] (`1` for `u <= 0`).
+bin_uleb128_size(u: int) -> int = if u <= 0 then 1 else bin_uleb128_steps(u, 1);
+
+/// Canonical 8-bit unsigned integer codec layer.
 bin_u8() -> CodecLayer = bin_canon("u8", 1, 0, 0);
+
+/// Canonical 8-bit signed integer codec layer.
 bin_i8() -> CodecLayer = bin_canon("i8", 2, 0, 0);
+
+/// Canonical 16-bit unsigned integer codec layer with byte order [endian].
 bin_u16(endian: Endian) -> CodecLayer = bin_int("u16", 3, endian);
+
+/// Canonical 16-bit signed integer codec layer with byte order [endian].
 bin_i16(endian: Endian) -> CodecLayer = bin_int("i16", 4, endian);
+
+/// Canonical 32-bit unsigned integer codec layer with byte order [endian].
 bin_u32(endian: Endian) -> CodecLayer = bin_int("u32", 5, endian);
+
+/// Canonical 32-bit signed integer codec layer with byte order [endian].
 bin_i32(endian: Endian) -> CodecLayer = bin_int("i32", 6, endian);
+
+/// Canonical 64-bit unsigned integer codec layer with byte order [endian].
 bin_u64(endian: Endian) -> CodecLayer = bin_int("u64", 7, endian);
+
+/// Canonical 64-bit signed integer codec layer with byte order [endian].
 bin_i64(endian: Endian) -> CodecLayer = bin_int("i64", 8, endian);
+
+/// Injective IEEE-754 `f32` codec layer with byte order [endian].
 bin_f32(endian: Endian) -> CodecLayer = bin_flt("f32", 9, endian);
+
+/// Injective IEEE-754 `f64` codec layer with byte order [endian].
 bin_f64(endian: Endian) -> CodecLayer = bin_flt("f64", 10, endian);
+
+/// Canonical unsigned LEB128 varint codec layer.
 bin_uleb128() -> CodecLayer = bin_canon("uleb128", 11, 0, 0);
+
+/// Canonical signed LEB128 varint codec layer.
 bin_sleb128() -> CodecLayer = bin_canon("sleb128", 12, 0, 0);
+
+/// Canonical fixed-size binary frame codec of exact length [n] bytes.
 bin_fixed_size(n: int) -> CodecLayer = bin_canon("fixedSize", 13, n, 0);
-bin_length_prefixed(width: BinWidth, endian: Endian) -> CodecLayer =
-    bin_canon("lengthPrefixed_" ++ bin_endian_label(endian), 14, bin_order(endian) * bin_width_bytes(width), bin_width_bytes(width));
+
+/// Canonical length-prefixed binary frame codec with prefix [width] and byte order [endian].
+bin_length_prefixed(width: BinWidth, endian: Endian) -> CodecLayer = bin_canon(
+  "lengthPrefixed_" ++ bin_endian_label(endian),
+  14,
+  bin_order(endian) * bin_width_bytes(width),
+  bin_width_bytes(width),
+);
+
+/// Canonical sentinel-delimited binary frame codec terminated by [byte].
 bin_delimited(byte: int) -> CodecLayer = bin_canon("delimited", 15, byte, 0);
+
+/// Canonical hexadecimal byte-to-text codec layer.
 bin_hex() -> CodecLayer = bin_canon("hex", 16, 0, 0);
+
+/// Canonical Base64 byte-to-text codec layer.
 bin_base64() -> CodecLayer = bin_canon("base64", 17, 0, 0);
 
-local archive_layer(n: Utf8String, op: int) -> CodecLayer =
-    CodecLayer(name: n, class: #codec, tier: #injective, base_offset: 0, steps: [(op, 0)]);
+/// Builds an `#injective` compression or archive codec layer with name [n] and opcode [op].
+local archive_layer(n: Utf8String, op: int) -> CodecLayer = CodecLayer(
+  name: n,
+  class: #codec,
+  tier: #injective,
+  base_offset: 0,
+  steps: [(op, 0)],
+);
+
+/// Injective gzip compression codec layer.
 gzip() -> CodecLayer = archive_layer("gzip", 31);
+
+/// Injective bzip2 compression codec layer.
 bzip2() -> CodecLayer = archive_layer("bzip2", 32);
+
+/// Injective xz/LZMA2 compression codec layer.
 xz() -> CodecLayer = archive_layer("xz", 33);
+
+/// Injective POSIX tar archive codec layer.
 tar() -> CodecLayer = archive_layer("tar", 34);
+
+/// Injective ZIP archive codec layer.
 zipArchive() -> CodecLayer = archive_layer("zip", 35);
+
+/// Injective RAR archive codec layer.
 rar() -> CodecLayer = archive_layer("rar", 39);
+
+/// Injective RAR archive codec layer (alias for [rar]).
 rarArchive() -> CodecLayer = archive_layer("rar", 39);
+
+/// Injective compressed RAR archive codec layer.
 rarCompressed() -> CodecLayer = archive_layer("rar", 40);
+
+/// Lists virtual-filesystem entry paths inside archive payload [wire].
 vfsList(wire: Bytes) -> Any = codec_apply(36, 0, wire);
+
+/// Reads the entry at [path] from archive payload [wire].
 vfsRead(wire: Bytes, path: Utf8String) -> Any = codec_apply(37, 0, (wire, path));

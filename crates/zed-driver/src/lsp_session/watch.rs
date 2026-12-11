@@ -99,7 +99,7 @@ pub fn eval_pure_watch_probes(
 
 fn eval_single_pure_watch(helper_src: &str, expr: &str, mode: SyntaxMode) -> WatchProbeStatus {
     let wrapped = format!("{helper_src}\nmain() = {expr};\n");
-    if mode == SyntaxMode::Legacy {
+    if mode == SyntaxMode::DotAssign {
         let cap = EvalCap::pure(1, "lsp-watch-probe");
         return match compile_source_to_zir(&cap, &wrapped) {
             Ok(artifact) => match interpret_zir(&cap, &artifact, &[]) {

@@ -63,7 +63,7 @@ fn parses_empty_set_map_record_and_block_expressions_distinctly() {
         "{ a, b = (1, 2); a + b }",
         "{ return 1; }",
         "{ p <- 1; 0 }",
-        "{ local helper(v: int) -> int = v; helper(1) }",
+        "{ helper(v: int) -> int = v; helper(1) }",
         "{ @nonblocking f(); 0 }",
         "{ import dep; dep.x }",
         "{ struct S { v: int } S(v: 1) }",

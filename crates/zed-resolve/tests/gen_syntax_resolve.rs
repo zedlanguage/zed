@@ -58,14 +58,14 @@ run(n: int, p0: int) -> int {
     initial w::frames[-2].pos = -1;
     initial a[0] = 0;
     while t < n;
-    local tmp = pos + vel + lut[1];
+    tmp = pos + vel + lut[1];
     pos' = pos + tmp;
     vel' = vel + 1;
     a[t] <- tmp;
     pos*.bump(1);
     if tmp < 0 { break; };
-    local step_arr[k in 0..<n] = step_arr[k - 1] + k with step_arr[-1] = 0;
-    prefix[k in 0..<n] = prefix[k - 1] + k with prefix[-1] = 0;
+    step_arr[k in 0..<n] = step_arr[k - 1] + k with step_arr[-1] = 0;
+    .prefix[k in 0..<n] = prefix[k - 1] + k with prefix[-1] = 0;
     until pos' > 10;
   };
   win = w::frames with bound(4);
@@ -203,8 +203,8 @@ fn export_hash_is_sensitive_to_gen_nodes_and_alpha_invariant() {
     let loc_idx_a =
         "f(n: int) { prefix[k in 0..<n] = prefix[k - 1] + k with prefix[-1] = 0; prefix }\n";
     let loc_idx_alpha = "f(n: int) { acc[j in 0..<n] = acc[j - 1] + j with acc[-1] = 0; acc }\n";
-    let loc_idx_local =
-        "f(n: int) { local prefix[k in 0..<n] = prefix[k - 1] + k with prefix[-1] = 0; prefix }\n";
+    let loc_idx_exposed =
+        "f(n: int) { .prefix[k in 0..<n] = prefix[k - 1] + k with prefix[-1] = 0; prefix }\n";
     let loc_idx_bound =
         "f(n: int) { prefix[k in 0..<n] = prefix[k - 1] + k with prefix[-2] = 0; prefix }\n";
     assert_eq!(
@@ -213,7 +213,7 @@ fn export_hash_is_sensitive_to_gen_nodes_and_alpha_invariant() {
     );
     assert_ne!(
         export_digest(loc_idx_a, "f"),
-        export_digest(loc_idx_local, "f")
+        export_digest(loc_idx_exposed, "f")
     );
     assert_ne!(
         export_digest(loc_idx_a, "f"),
@@ -280,8 +280,8 @@ local helper(w: int, a: int) {
     a[leaf()] <- leaf();
     @note a[leaf()] <- leaf();
     x*.bump(leaf());
-    local sub[i in 0..<leaf()] = sub[i - 1] + i with sub[leaf()] = leaf();
-    arr[j in 0..<leaf()] = j with arr[leaf()] = leaf();
+    sub[i in 0..<leaf()] = sub[i - 1] + i with sub[leaf()] = leaf();
+    .arr[j in 0..<leaf()] = j with arr[leaf()] = leaf();
     while t < leaf();
     until t > leaf();
   };
@@ -302,8 +302,8 @@ local helper(w: int, a: int) {
     a[leaf()] <- leaf();
     @note a[leaf()] <- leaf();
     x*.bump(leaf());
-    local sub[i in 0..<leaf()] = sub[i - 1] + i with sub[leaf()] = leaf();
-    arr[j in 0..<leaf()] = j with arr[leaf()] = leaf();
+    sub[i in 0..<leaf()] = sub[i - 1] + i with sub[leaf()] = leaf();
+    .arr[j in 0..<leaf()] = j with arr[leaf()] = leaf();
     while t < leaf();
     until t > leaf();
   };

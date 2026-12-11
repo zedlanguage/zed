@@ -64,17 +64,17 @@ struct User { id: int, name: Utf8String }
 rekey_tx(users: Set(User)) -> Map(int, User) | #collision = users.rekey(u -> u.id);
 
 main() -> (int, int, int) = {
-    local m = Map((1, 10), (2, 20));
-    local r1 = m.rekey(inc);
-    local r2 = m.rekey(neg);
-    local u1 = User(id: 7, name: "alice");
-    local u2 = User(id: 7, name: "bob");
-    local hit_col = match rekey_tx(Set(u1, u2)) {
+    m = Map((1, 10), (2, 20));
+    r1 = m.rekey(inc);
+    r2 = m.rekey(neg);
+    u1 = User(id: 7, name: "alice");
+    u2 = User(id: 7, name: "bob");
+    hit_col = match rekey_tx(Set(u1, u2)) {
         #collision -> 1,
         _ -> 0,
     };
-    local a = r1[2] else #notFound -> 0;
-    local b = r2[-2] else #notFound -> 0;
+    a = r1[2] else #notFound -> 0;
+    b = r2[-2] else #notFound -> 0;
     (a, b, hit_col)
 };
 "#;

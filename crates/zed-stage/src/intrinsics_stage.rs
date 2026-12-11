@@ -10,7 +10,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_resolve::{ResolvedUnit, resolve_unit};
 use zed_span::FileId;
-use zed_syntax::SyntaxMode::Legacy;
+use zed_syntax::SyntaxMode::DotAssign;
 use zed_syntax::{ParseOutput, SyntaxMode, parse_module_with_prelude};
 use zed_zir::{
     ApplyTarget, CpuTierSpec, FuncDef, FuncId, IntrinsicId, ModuleRcPlan, NodeKind, PrimOp,
@@ -106,7 +106,7 @@ pub fn compile_unit_interleaved_with_intrinsics(
     interner: &mut Interner,
     limits: StageLimits,
 ) -> Result<StagedUnit, StageError> {
-    compile_unit_interleaved_with_mode(file, source, intrinsic_cfg, interner, limits, Legacy)
+    compile_unit_interleaved_with_mode(file, source, intrinsic_cfg, interner, limits, DotAssign)
 }
 
 /// [`compile_unit_interleaved_with_intrinsics`] parsing `source` under an

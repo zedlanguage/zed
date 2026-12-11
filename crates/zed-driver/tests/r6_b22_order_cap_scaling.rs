@@ -93,7 +93,7 @@ fn build_single_body_scopes(n: usize) -> PreparedUnit {
     let mut src = String::with_capacity(n * 48 + 128);
     src.push_str("nested_scopes(x: int) -> int = ");
     for i in 0..n {
-        let _ = write!(src, "{{ local p{i} = {i}; ");
+        let _ = write!(src, "{{ p{i} = {i}; ");
     }
     src.push('x');
     for _ in 0..n {

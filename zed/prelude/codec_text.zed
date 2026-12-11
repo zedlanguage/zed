@@ -1,77 +1,135 @@
-// Text codec descriptors and pure UTF/line/CSV/TSV/escape helpers (`design/03-03 §§455-497`).
-// Exports code-point escaping/quoting predicates and canonical vs. injective text codec layers.
+//! Text codec descriptors and pure UTF, line, CSV, TSV, and escape helpers (`design/03-03 §§455-497`).
+//!
+//! Exports code-point escaping and quoting predicates alongside canonical (`#bijective`) and injective text
+//! codec layers.
 
+/// Invalid-sequence handling policy for UTF decoding (`#strict` fails; `#replace` substitutes U+FFFD).
 type InvalidMode = #strict | #replace;
+
+/// Line-ending convention for text codecs (`#lf` or `#crlf`).
 type NewlineMode = #lf | #crlf;
+
+/// CSV quoting dialect (`#rfc4180` permissive or `#strict` canonical).
 type CsvQuote = #rfc4180 | #strict;
+
+/// TSV parsing and escaping dialect.
 type TsvMode = #ianaStrict | #ianaEscaped | #quotedRfc4180;
 
+/// Returns the `"be"` / `"le"` endianness suffix for [e].
 local text_endian_tag(e: Endian) -> Utf8String = match e { #big -> "be", #little -> "le" };
 
+/// Maps invalid-sequence policy [m] to its codec class (`#canonicalCodec` or `#codec`).
 local text_invalid_class(m: InvalidMode) -> CodecClass = match m {
-    #strict -> #canonicalCodec,
-    #replace -> #codec,
+  #strict -> #canonicalCodec,
+  #replace -> #codec,
 };
 
+/// Maps invalid-sequence policy [m] to its invertibility tier (`#bijective` or `#injective`).
 local text_invalid_tier(m: InvalidMode) -> InvertibilityTier = match m {
-    #strict -> #bijective,
-    #replace -> #injective,
+  #strict -> #bijective,
+  #replace -> #injective,
 };
 
-local text_layer(n: Utf8String, c: CodecClass, t: InvertibilityTier, op: int, param: int) -> CodecLayer =
-    CodecLayer(name: n, class: c, tier: t, base_offset: 0, steps: [(op, param)]);
+/// Builds a single-step text codec layer with name [n], class [c], tier [t], opcode [op], and [param].
+local text_layer(
+  n: Utf8String,
+  c: CodecClass,
+  t: InvertibilityTier,
+  op: int,
+  param: int,
+) -> CodecLayer = CodecLayer(name: n, class: c, tier: t, base_offset: 0, steps: [(op, param)]);
 
+/// Returns the byte length (`1` or `2`) of newline convention [m].
 text_newline_bytes(m: NewlineMode) -> int = match m { #lf -> 1, #crlf -> 2 };
+
+/// Returns `true` iff [m] is `#strict`.
 text_is_strict_invalid(m: InvalidMode) -> bool = match m { #strict -> true, #replace -> false };
 
-// True when Unicode scalar `cp` requires escaping: `\` (92), C0 (<32), DEL (127), C1 (128..159),
-// bidi controls (U+202A..202E, U+2066..2069), and Unicode noncharacters (U+FDD0..FDEF, xFFFE/xFFFF).
-text_escape_needed(cp: int) -> bool =
-    if cp < 0 {
-        false
-    } else {
-        cp == 92
-            || cp < 32
-            || cp == 127
-            || (cp >= 128 && cp <= 159)
-            || (cp >= 8234 && cp <= 8238)
-            || (cp >= 8294 && cp <= 8297)
-            || (cp >= 64976 && cp <= 65007)
-            || ((cp mod 65536) >= 65534)
-    };
+/// Returns `true` when Unicode scalar [cp] requires escaping (backslash, C0/DEL/C1, bidi controls, or
+/// noncharacters).
+text_escape_needed(cp: int) -> bool = if cp < 0 { false } else {
+  cp == 92
+    || cp < 32
+    || cp == 127
+    || cp >= 128 && cp <= 159
+    || cp >= 8234 && cp <= 8238
+    || cp >= 8294 && cp <= 8297
+    || cp >= 64976 && cp <= 65007
+    || cp mod 65536 >= 65534
+};
 
-// True when a CSV field containing `cp` must be quoted (separator, quote, LF=10, or CR=13).
-text_csv_needs_quote(cp: int, sep: int, quote: int) -> bool =
-    cp == sep || cp == quote || cp == 10 || cp == 13;
+/// Returns `true` when a CSV field containing [cp] must be quoted given [sep] and [quote] code points.
+text_csv_needs_quote(cp: int, sep: int, quote: int) -> bool = cp == sep
+  || cp == quote
+  || cp == 10
+  || cp == 13;
 
-// Strict TSV forbids raw TAB (9), LF (10), CR (13); escaped TSV additionally escapes `\` (92).
+/// Returns `true` when [cp] is forbidden in strict TSV (`TAB`, `LF`, or `CR`).
 text_tsv_forbidden_strict(cp: int) -> bool = cp == 9 || cp == 10 || cp == 13;
+
+/// Returns `true` when [cp] must be escaped in escaped TSV (`TAB`, `LF`, `CR`, or `\`).
 text_tsv_needs_escape(cp: int) -> bool = cp == 9 || cp == 10 || cp == 13 || cp == 92;
 
-local text_mode_param(endian: Endian, mode: InvalidMode) -> int =
-    (if bin_is_big_endian(endian) { 1 } else { -1 }) * (if text_is_strict_invalid(mode) { 1 } else { 2 });
+/// Packs [endian] and [mode] into the signed codec step parameter.
+local text_mode_param(endian: Endian, mode: InvalidMode) -> int = (if bin_is_big_endian(
+  endian,
+) then 1 else -1)
+  * (if text_is_strict_invalid(mode) then 1 else 2);
 
-// --- Text Codec Layer Constructors (strict layers are `#bijective`; lossy/normalizing `#injective`) ---
+/// Canonical strict UTF-8 text codec layer (`#bijective`).
 utf8Text() -> CodecLayer = text_layer("utf8Text", #canonicalCodec, #bijective, 18, 1);
+
+/// Lossless-on-valid UTF-8 text codec layer substituting invalid bytes with U+FFFD (`#injective`).
 utf8TextReplace() -> CodecLayer = text_layer("utf8TextReplace", #codec, #injective, 18, 2);
-utf16Text(endian: Endian, mode: InvalidMode) -> CodecLayer =
-    text_layer("utf16Text_" ++ text_endian_tag(endian), text_invalid_class(mode), text_invalid_tier(mode), 19, text_mode_param(endian, mode));
-utf32Text(endian: Endian, mode: InvalidMode) -> CodecLayer =
-    text_layer("utf32Text_" ++ text_endian_tag(endian), text_invalid_class(mode), text_invalid_tier(mode), 20, text_mode_param(endian, mode));
+
+/// UTF-16 text codec layer parameterized by [endian] and invalid-sequence [mode].
+utf16Text(endian: Endian, mode: InvalidMode) -> CodecLayer = text_layer(
+  "utf16Text_" ++ text_endian_tag(endian),
+  text_invalid_class(mode),
+  text_invalid_tier(mode),
+  19,
+  text_mode_param(endian, mode),
+);
+
+/// UTF-32 text codec layer parameterized by [endian] and invalid-sequence [mode].
+utf32Text(endian: Endian, mode: InvalidMode) -> CodecLayer = text_layer(
+  "utf32Text_" ++ text_endian_tag(endian),
+  text_invalid_class(mode),
+  text_invalid_tier(mode),
+  20,
+  text_mode_param(endian, mode),
+);
+
+/// Canonical UTF-16 code-unit codec layer (`#bijective`).
 utf16Units() -> CodecLayer = text_layer("utf16Units", #canonicalCodec, #bijective, 21, 0);
+
+/// LF-delimited text line-splitting codec layer (`#injective`).
 lines() -> CodecLayer = text_layer("lines", #codec, #injective, 22, 0);
+
+/// CRLF-delimited text line-splitting codec layer (`#injective`).
 linesCrlf() -> CodecLayer = text_layer("linesCrlf", #codec, #injective, 23, 0);
+
+/// Raw line-splitting codec layer preserving line terminators (`#injective`).
 rawLines() -> CodecLayer = text_layer("rawLines", #codec, #injective, 24, 0);
+
+/// Composed strict UTF-8 + LF line codec layer.
 textLines() -> CodecLayer = codec_then_layer(utf8Text(), lines());
+
+/// CSV codec layer for quoting dialect [quote].
 csv(quote: CsvQuote) -> CodecLayer = match quote {
-    #rfc4180 -> text_layer("csv_rfc4180", #codec, #injective, 26, 0),
-    #strict -> text_layer("csv_strict", #canonicalCodec, #bijective, 26, 1),
+  #rfc4180 -> text_layer("csv_rfc4180", #codec, #injective, 26, 0),
+  #strict -> text_layer("csv_strict", #canonicalCodec, #bijective, 26, 1),
 };
+
+/// TSV codec layer for dialect [mode].
 tsv(mode: TsvMode) -> CodecLayer = match mode {
-    #ianaStrict -> text_layer("tsv_iana_strict", #canonicalCodec, #bijective, 27, 0),
-    #ianaEscaped -> text_layer("tsv_iana_escaped", #canonicalCodec, #bijective, 28, 0),
-    #quotedRfc4180 -> text_layer("tsv_quoted_rfc4180", #codec, #injective, 29, 0),
+  #ianaStrict -> text_layer("tsv_iana_strict", #canonicalCodec, #bijective, 27, 0),
+  #ianaEscaped -> text_layer("tsv_iana_escaped", #canonicalCodec, #bijective, 28, 0),
+  #quotedRfc4180 -> text_layer("tsv_quoted_rfc4180", #codec, #injective, 29, 0),
 };
-textDelimited(delim: int) -> CodecLayer =
-    text_layer("textDelimited", #canonicalCodec, #bijective, 25, delim);
+
+/// Canonical code-point-delimited text codec layer using separator [delim].
+textDelimited(delim: int) -> CodecLayer = text_layer("textDelimited", #canonicalCodec, #bijective, 25, delim);
+
+/// Canonical backslash-escaped text codec layer (`#bijective`).
 escaped() -> CodecLayer = text_layer("escaped", #canonicalCodec, #bijective, 30, 0);

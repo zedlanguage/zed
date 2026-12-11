@@ -295,8 +295,8 @@ f(w: int, a: int) {
     @note a[13] <- 14;
     emit (16 without names);
     emit a[17] <- (18 without units(19));
-    local sub[j in 0..<2] = j with sub[-1] = 15;
-    p[k in 0..<3] = k with p[-2] = 11;
+    sub[j in 0..<2] = j with sub[-1] = 15;
+    .p[k in 0..<3] = k with p[-2] = 11;
     while t < 99;
     if t == 1 { break; };
     until t > 1;
@@ -304,17 +304,17 @@ f(w: int, a: int) {
 }
 struct S { x: int = 20 }
 g(r: { x: int }, n: int) -> int {
-  local d0 = {};
-  local d1 = {21, 22};
-  local d2 = { 23 -> 24 };
-  local s = "v=${25}";
-  local t = (26, [27]);
-  local rg = 28..=29;
-  local l = (k: int = 30) -> k + r?.x + (r::tag);
-  local w = r with { x = 31 };
-  local e = (n div 1) else #divByZero -> 32;
-  local m = match n { k where k > 33 -> 34, _ -> 35 };
-  local fs = for i in 0..<36 where i > 37 { 38 };
+  d0 = {};
+  d1 = {21, 22};
+  d2 = { 23 -> 24 };
+  s = "v=${25}";
+  t = (26, [27]);
+  rg = 28..=29;
+  l = (k: int = 30) -> k + r?.x + (r::tag);
+  w = r with { x = 31 };
+  e = (n div 1) else #divByZero -> 32;
+  m = match n { k where k > 33 -> 34, _ -> 35 };
+  fs = for i in 0..<36 where i > 37 { 38 };
   return l(39) + w.x + e + m + fs.len() + d0.len() + d1.len() + d2.len() + s.len() + t[0] + rg.len();
 }
 "#;

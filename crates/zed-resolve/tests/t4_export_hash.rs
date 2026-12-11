@@ -57,7 +57,7 @@ fn export_hash_covers_refactored_stmt_member_and_control_helpers() -> TestRes {
 import pkg.sub as u;
 local helper(k: int) -> int = k + 1;
 pub_fn(xs: [int], p: { x: int }, flag: bool) {
-    local a: int = helper(1);
+    a: int = helper(1);
     b, _ = (a, 2);
     w = loop t {
         initial s = 0;

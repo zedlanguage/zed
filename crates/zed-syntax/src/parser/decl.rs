@@ -96,7 +96,7 @@ impl Parser<'_> {
         match self.peek() {
             TokenKind::Kw(Keyword::Initial) if local => {
                 if let Some(tok) = local_tok
-                    && !self.is_dot_assign()
+                    && !(self.is_dot_assign() && self.in_block_depth > 0)
                 {
                     self.emit_local_initial_error(tok.span);
                 }

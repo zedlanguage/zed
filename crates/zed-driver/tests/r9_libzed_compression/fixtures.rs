@@ -254,11 +254,11 @@ pub(crate) const FOUR_WAY_CASES: [(&str, &str, &str, &str); 8] = [
         "crc_checksums",
         "src/codec/crc.zed",
         r#"main() -> int = {
-    local d19 = [49, 50, 51, 52, 53, 54, 55, 56, 57];
-    local c32 = crc32_ieee(d19);
-    local cmsb = crc32_msb(d19);
-    local c64 = crc64_ecma(d19);
-    local ad = adler32([87, 105, 107, 105, 112, 101, 100, 105, 97]);
+    d19 = [49, 50, 51, 52, 53, 54, 55, 56, 57];
+    c32 = crc32_ieee(d19);
+    cmsb = crc32_msb(d19);
+    c64 = crc64_ecma(d19);
+    ad = adler32([87, 105, 107, 105, 112, 101, 100, 105, 97]);
     if c32 == 3421780262 && cmsb == 4236843288 && c64.hi == 2573060539 && c64.lo == 3742972410 && ad == 300286872 { 101 } else { 0 }
 };
 "#,
@@ -268,7 +268,7 @@ pub(crate) const FOUR_WAY_CASES: [(&str, &str, &str, &str); 8] = [
         "gzip_deflate",
         "src/codec/gzip.zed",
         r#"main() -> int = {
-    local msg = [65, 66, 67, 65, 66, 67, 65, 66, 67, 68];
+    msg = [65, 66, 67, 65, 66, 67, 65, 66, 67, 68];
     match gz_decode(gz_encode(msg)) {
         #badGzip -> -1, #corruptChecksum -> -2, #limitExceeded -> -3,
         out -> 100 + out.len + (out[0] else #outOfBounds -> 0) + (out[9] else #outOfBounds -> 0)
@@ -281,7 +281,7 @@ pub(crate) const FOUR_WAY_CASES: [(&str, &str, &str, &str); 8] = [
         "bzip2",
         "src/codec/bzip2.zed",
         r#"main() -> int = {
-    local msg = [98, 97, 110, 97, 110, 97, 98, 97, 110, 97, 110, 97];
+    msg = [98, 97, 110, 97, 110, 97, 98, 97, 110, 97, 110, 97];
     match bz2_decode(bz2_encode(msg)) {
         #badBzip2 -> -1, #corruptChecksum -> -2, #limitExceeded -> -3,
         out -> 200 + out.len + (out[0] else #outOfBounds -> 0)
@@ -294,7 +294,7 @@ pub(crate) const FOUR_WAY_CASES: [(&str, &str, &str, &str); 8] = [
         "xz_lzma2",
         "src/codec/xz.zed",
         r#"main() -> int = {
-    local msg = [120, 122, 45, 112, 97, 114, 105, 116, 121];
+    msg = [120, 122, 45, 112, 97, 114, 105, 116, 121];
     match xz_decode(xz_encode(msg)) {
         #badXz -> -1, #corruptChecksum -> -2, #limitExceeded -> -3,
         out -> 300 + out.len + (out[0] else #outOfBounds -> 0)
@@ -351,12 +351,12 @@ pub(crate) const FOUR_WAY_CASES: [(&str, &str, &str, &str); 8] = [
         "archive_base_guards",
         "src/codec/archive_base.zed",
         r#"main() -> int = {
-    local ok1 = if archive_validate_path([100, 105, 114, 47, 97, 46, 116, 120, 116]) { 1 } else { 0 };
-    local rej1 = if !archive_validate_path([46, 46, 47, 101, 116, 99]) { 2 } else { 0 };
-    local rej2 = if !archive_validate_path([47, 101, 116, 99]) { 4 } else { 0 };
-    local rej3 = if !archive_validate_path([97, 0, 98]) { 8 } else { 0 };
-    local rat = if !archive_ratio_ok(10, 5000, 100) && archive_ratio_ok(100, 500, 100) { 16 } else { 0 };
-    local h = if archive_hash_path([97, 46, 116, 120, 116]) > 0 { 32 } else { 0 };
+    ok1 = if archive_validate_path([100, 105, 114, 47, 97, 46, 116, 120, 116]) { 1 } else { 0 };
+    rej1 = if !archive_validate_path([46, 46, 47, 101, 116, 99]) { 2 } else { 0 };
+    rej2 = if !archive_validate_path([47, 101, 116, 99]) { 4 } else { 0 };
+    rej3 = if !archive_validate_path([97, 0, 98]) { 8 } else { 0 };
+    rat = if !archive_ratio_ok(10, 5000, 100) && archive_ratio_ok(100, 500, 100) { 16 } else { 0 };
+    h = if archive_hash_path([97, 46, 116, 120, 116]) > 0 { 32 } else { 0 };
     700 + ok1 + rej1 + rej2 + rej3 + rat + h
 };
 "#,

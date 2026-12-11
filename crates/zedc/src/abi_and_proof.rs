@@ -13,9 +13,7 @@ use zed_codegen::ffi_export::{
     plan_c_exports,
 };
 use zed_codegen::{OptLevel as CodegenOptLevel, RuntimeArchiveConfig};
-use zed_driver::{
-    CompiledUnit, JsonWriter, OptLevel, PackageConfig, SyntaxMode, compile_workspace_file,
-};
+use zed_driver::{CompiledUnit, JsonWriter, OptLevel, PackageConfig, compile_workspace_file};
 use zed_syntax::ast::AstArena;
 mod artifact;
 mod bundle;
@@ -141,11 +139,7 @@ pub(crate) fn cmd_abi(args: AbiArgs) -> Result<String> {
         Some(raw) => parse_abi_standard(&raw)?,
         None => AbiStandard::C11,
     };
-    let mode = if dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
+    let mode = crate::syntax_mode_flag(dot_assign);
     let ws = compile_workspace_file(
         &file,
         PackageConfig {

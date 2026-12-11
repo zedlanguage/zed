@@ -228,7 +228,7 @@ pub fn check_modules_structurally_equal(
     ib: &Interner,
     db: &[DeclId],
 ) -> Result<(), AstMismatch> {
-    check_modules_structurally_equal_with_mode(a, ia, da, b, ib, db, SyntaxMode::Legacy)
+    check_modules_structurally_equal_with_mode(a, ia, da, b, ib, db, SyntaxMode::DotAssign)
 }
 
 /// Checks structural AST equality between two parsed modules under `mode`.

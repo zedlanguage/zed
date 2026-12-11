@@ -162,9 +162,9 @@ step_hasher(h: Hasher, x: int) -> Hasher =
 @cost(O(1))
 @noalloc
 main() -> (int, int) = {
-    local h0: Hasher = { state: 1 };
-    local h1 = step_hasher(h0, 7);
-    local h2 = step_hasher(h1, 11);
+    h0: Hasher = { state: 1 };
+    h1 = step_hasher(h0, 7);
+    h2 = step_hasher(h1, 11);
     (h1.state, h2.state)
 };
 "#;
@@ -178,9 +178,9 @@ step_hasher(h: Hasher, x: int) -> Hasher =
     h with { state = h.state * 31 + x };
 
 main() -> (int, int) = {
-    local h0: Hasher = { state: 1 };
-    local h1 = step_hasher(h0, 7);
-    local h2 = step_hasher(h1, 11);
+    h0: Hasher = { state: 1 };
+    h1 = step_hasher(h0, 7);
+    h2 = step_hasher(h1, 11);
     (h1.state, h2.state)
 };
 "#;

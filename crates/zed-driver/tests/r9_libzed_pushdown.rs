@@ -367,14 +367,14 @@ fn r9_pushdown_all_8_integrated_jit_and_bench_smoke() -> TestRes {
 
     let bench_smoke = concat!(
         "main() -> int = {\n",
-        "    local a = bench_inc_plan_linear(16);\n",
-        "    local b = bench_inc_early_cutoff_o1(bench_inc_build_fixture(16));\n",
-        "    local c = bench_egraph_linear(8);\n",
-        "    local d = bench_fixpoint_wto_linear(16);\n",
-        "    local e = bench_diff_patch_linear(16);\n",
-        "    local f = bench_peg_ad_rpc_linear(16);\n",
-        "    local g = bench_cache_get_o1_expect_zero(bench_cache_build_fixture(32), 7);\n",
-        "    local h = bench_o1_policies_expect_zero(100);\n",
+        "    a = bench_inc_plan_linear(16);\n",
+        "    b = bench_inc_early_cutoff_o1(bench_inc_build_fixture(16));\n",
+        "    c = bench_egraph_linear(8);\n",
+        "    d = bench_fixpoint_wto_linear(16);\n",
+        "    e = bench_diff_patch_linear(16);\n",
+        "    f = bench_peg_ad_rpc_linear(16);\n",
+        "    g = bench_cache_get_o1_expect_zero(bench_cache_build_fixture(32), 7);\n",
+        "    h = bench_o1_policies_expect_zero(100);\n",
         "    if a > 0 && b > 0 && c > 0 && d > 0 && e > 0 && f > 0 && g > 0 && h > 0 { 1 } else { 0 }\n",
         "};\n",
     );
@@ -391,7 +391,7 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
         (
             "algo/incremental",
             r#"main() -> int = {
-    local d = inc_dag_build(3, [0, 1], [1, 2], [20, 0, 0], [0, 4, 1], [0, 10, 5], [3, 0, 0], [false, false, true]);
+    d = inc_dag_build(3, [0, 1], [1, 2], [20, 0, 0], [0, 4, 1], [0, 10, 5], [3, 0, 0], [false, false, true]);
     match d {
         #invalidDag -> -1, #cyclic -> -2,
         dag -> match inc_eval_wave_cutoff(dag, 0, 25) {
@@ -419,12 +419,12 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
         (
             "algo/fixpoint",
             r#"main() -> int = {
-    local s = scalar_from_range_mod(1, 10, 0, 3);
-    local u0 = utvpi_new(2);
-    local u1 = utvpi_add_unit_two_var(u0, 0, 1, 0, 1, 1) else #invalidVar -> u0;
-    local u2 = utvpi_add_unit_two_var(u1, 0, -1, 0, -1, -1) else #invalidVar -> u1;
-    local inf = match utvpi_check_feasible(u2, 8) { #infeasible -> 10, _ -> 0 };
-    local fp = match wto_solve_edges(3, [0, 1, 2], [1, 2, 1], 0, 0, 0, [0, 1, 0], 2, 16) {
+    s = scalar_from_range_mod(1, 10, 0, 3);
+    u0 = utvpi_new(2);
+    u1 = utvpi_add_unit_two_var(u0, 0, 1, 0, 1, 1) else #invalidVar -> u0;
+    u2 = utvpi_add_unit_two_var(u1, 0, -1, 0, -1, -1) else #invalidVar -> u1;
+    inf = match utvpi_check_feasible(u2, 8) { #infeasible -> 10, _ -> 0 };
+    fp = match wto_solve_edges(3, [0, 1, 2], [1, 2, 1], 0, 0, 0, [0, 1, 0], 2, 16) {
         #invalidCfg -> 0, r -> if r.converged { 100 } else { 0 }
     };
     fp + inf + (if !scalar_is_empty(s) { 1 } else { 0 })
@@ -435,15 +435,15 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
         (
             "algo/egraph",
             r#"main() -> int = {
-    local eg0 = eg_new(16);
-    local rx = eg_add_node(eg0, eg_op_var(), -1, -1, 7);
-    local r1 = eg_add_node(rx[0], eg_op_const(), -1, -1, 1);
-    local rm = eg_add_node(r1[0], eg_op_mul(), rx[1], r1[1], 0);
-    local sat = eg_saturate_bounded(rm[0], 3);
-    local best = match eg_extract_acyclic(sat, rm[1], [1, 1, 5, 10, 2]) {
+    eg0 = eg_new(16);
+    rx = eg_add_node(eg0, eg_op_var(), -1, -1, 7);
+    r1 = eg_add_node(rx[0], eg_op_const(), -1, -1, 1);
+    rm = eg_add_node(r1[0], eg_op_mul(), rx[1], r1[1], 0);
+    sat = eg_saturate_bounded(rm[0], 3);
+    best = match eg_extract_acyclic(sat, rm[1], [1, 1, 5, 10, 2]) {
         #invalidClass -> -1, p -> p.best_val
     };
-    local ok = if eg_verify_proof_cert(ProofForestCert(step_kinds: [1], step_a: [1], step_b: [2], step_aux: [2], goal_lhs: 1, goal_rhs: 2)) { 100 } else { 0 };
+    ok = if eg_verify_proof_cert(ProofForestCert(step_kinds: [1], step_a: [1], step_b: [2], step_aux: [2], goal_lhs: 1, goal_rhs: 2)) { 100 } else { 0 };
     ok + best
 };
 "#,
@@ -452,14 +452,14 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
         (
             "math/tensor_ad",
             r#"main() -> int = {
-    local sw = if swizzle_verify_bijective(SwizzleSpec(bits: 2, base: 2, shift: 2), 64) { 100 } else { 0 };
-    local ix = ad_tape_input(ad_tape_new(), 3.0);
-    local sq = ad_tape_square(ix[0], ix[1]);
-    local g = match ad_tape_vjp_reverse(sq[0], sq[1], 1.0) {
+    sw = if swizzle_verify_bijective(SwizzleSpec(bits: 2, base: 2, shift: 2), 64) { 100 } else { 0 };
+    ix = ad_tape_input(ad_tape_new(), 3.0);
+    sq = ad_tape_square(ix[0], ix[1]);
+    g = match ad_tape_vjp_reverse(sq[0], sq[1], 1.0) {
         #invalidTape -> 0, #notDifferentiable -> 0,
         adj -> if (adj[ix[1]] else #outOfBounds -> 0.0) == 6.0 { 6 } else { 0 }
     };
-    local rv = match revolve_plan_schedule(50, 4) { #invalidRevolve -> 0, p -> p.peak_snaps_used * 10 };
+    rv = match revolve_plan_schedule(50, 4) { #invalidRevolve -> 0, p -> p.peak_snaps_used * 10 };
     sw + rv + g
 };
 "#,
@@ -468,11 +468,11 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
         (
             "sys/cache",
             r#"main() -> int = {
-    local c1 = flat_cache_insert(flat_cache_new(8), 11, 22, 77);
-    local hit = flat_cache_get_o1(c1, 11, 22);
-    local lp = lru_cache_put(lru_cache_new(64), 1, 9, 32);
-    local rp = rc_cache_insert(rc_cache_new(), 5, 16);
-    local sw = rc_cache_sweep_zero(rc_cache_release(rp[0], rp[1]));
+    c1 = flat_cache_insert(flat_cache_new(8), 11, 22, 77);
+    hit = flat_cache_get_o1(c1, 11, 22);
+    lp = lru_cache_put(lru_cache_new(64), 1, 9, 32);
+    rp = rc_cache_insert(rc_cache_new(), 5, 16);
+    sw = rc_cache_sweep_zero(rc_cache_release(rp[0], rp[1]));
     hit + lp[0].live_count * 100 + sw[1] * 10
 };
 "#,
@@ -481,11 +481,11 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
         (
             "algo/diff_patch",
             r#"main() -> int = {
-    local sd = match semantic_diff_snapshots([1, 2], [10, 20], [1, 3], [10, 30]) {
+    sd = match semantic_diff_snapshots([1, 2], [10, 20], [1, 3], [10, 30]) {
         #unsortedSnapshot -> 0, r -> r.added * 100 + r.removed * 10 + r.unchanged
     };
-    local base = [97, 98, 99];
-    local p = match apply_patch_atomic(base, patch_hash_bytes(base), [PatchHunk(start: 1, end: 2, replacement: [88])]) {
+    base = [97, 98, 99];
+    p = match apply_patch_atomic(base, patch_hash_bytes(base), [PatchHunk(start: 1, end: 2, replacement: [88])]) {
         #staleHash -> 0, #overlapConflict -> 0, #outOfBounds -> 0, out -> out.len
     };
     sd * 10 + p
@@ -496,13 +496,13 @@ fn r9_pushdown_8_packages_4way_differential_parity_and_elf_audit() -> TestRes {
         (
             "proto/json_rpc",
             r#"main() -> int = {
-    local body = [123, 34, 97, 34, 58, 49, 125];
-    local fr = rpc_encode_frame(body);
-    local ok = match rpc_decode_frame(fr, 256, 8) {
+    body = [123, 34, 97, 34, 58, 49, 125];
+    fr = rpc_encode_frame(body);
+    ok = match rpc_decode_frame(fr, 256, 8) {
         #malformedHeader -> 0, #frameTooLarge -> 0, #truncatedFrame -> 0,
         #invalidJson -> 0, #nestingTooDeep -> 0, f -> f.content_length * 10 + f.summary.root_kind
     };
-    local bad = match json_parse_strict([48, 49], 8) { #invalidJson -> 100, _ -> 0 };
+    bad = match json_parse_strict([48, 49], 8) { #invalidJson -> 100, _ -> 0 };
     bad + ok
 };
 "#,

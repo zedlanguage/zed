@@ -162,7 +162,7 @@ fn build_reactive_fixture(n: usize) -> Result<ReactiveBenchFixture, Box<dyn Erro
             "loop_{i}(cnt: int, k: int) -> int = loop {{\n\
                 initial idx = 0; initial acc = 0;\n\
                 while idx < cnt;\n\
-                local inv = k * k + {i};\n\
+                inv = k * k + {i};\n\
                 acc' = acc + inv;\n\
                 idx' = idx + 1;\n\
              }}.acc;"
@@ -252,7 +252,7 @@ fn r9_wire_scaling_2_reactive_hoist_and_retained_port_32_to_256() -> BenchRes {
 }
 
 fn build_float_unit(stages: usize) -> Result<CompiledUnit, Box<dyn Error>> {
-    let mut src = String::from("calc(x: f64) -> f64 = {\n  local a0 = x + 1.0;\n");
+    let mut src = String::from("calc(x: f64) -> f64 = {\n  a0 = x + 1.0;\n");
     for i in 1..stages {
         let prev = i - 1;
         let _ = writeln!(src, "  local a{i} = a{prev} + 0.5;");

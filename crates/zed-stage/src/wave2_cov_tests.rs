@@ -49,6 +49,17 @@ fn unit_env_prune_record_destruct_builtin_coll_fallback_and_dot_meta() -> TestRe
     };
     arena.set_stmt_dot_meta(sid, rec_meta.clone());
     assert!(block_stmt_is_nonstatic(&arena, sid, false));
+    assert!(block_stmt_is_nonstatic(&arena, sid, true));
+    let local_sid = arena.alloc_stmt(
+        Stmt::Bind {
+            local: true,
+            targets: vec![BindTarget::Name(s_a)],
+            ty: None,
+            value: val_e,
+        },
+        Span::synthetic(),
+    );
+    assert!(!block_stmt_is_nonstatic(&arena, local_sid, true));
 
     // 2. prune_resolved_builtin_method_errors fallback (L96, L132, L140, L143-149!)
     //    AND build_pruned_ast_for_elab preserving stmt_dot_meta & decl_dot_meta (L259, L277!)

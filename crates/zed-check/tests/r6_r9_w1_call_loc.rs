@@ -70,12 +70,12 @@ fn r6_r9_u1_expr_without_escape_and_digest_soundness() -> TestRes {
 d1() -> int = impure_helper() without names;
 @diagnostic
 d2() -> int = {{
-    local cb = impure_helper without names;
+    cb = impure_helper without names;
     cb()
 }};
 @diagnostic
 d3() -> int = {{
-    local xs = [1].map(((_x: int) -> impure_helper()) without names);
+    xs = [1].map(((_x: int) -> impure_helper()) without names);
     xs[0]
 }};
 log_without() -> int = {{
@@ -155,12 +155,12 @@ fn r6_r9_u3_block_local_struct_default_outer_captures_and_shadowing() -> TestRes
         "{HDR}
 @diagnostic
 diag_escape() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Local {{ x: int = cb() }}
     Local().x
 }};
 log_escape() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Local {{ x: int = cb() }}
     @log(Local().x) 0;
     0
@@ -173,7 +173,7 @@ log_escape() -> int = {{
     let dig_with = format!(
         "{HDR}
 f() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Local {{ x: int = cb() }}
     @log(Local().x) 0;
     0
@@ -183,7 +183,7 @@ f() -> int = {{
     let dig_without = format!(
         "{HDR}
 f() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Local {{ x: int = cb() }}
     0
 }};
@@ -202,10 +202,10 @@ fn r6_r9_u3_block_local_struct_shadowing_and_pure_controls() -> TestRes {
         "{HDR}
 @diagnostic
 diag_shadow() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Local {{ x: int = cb() }}
     {{
-        local cb = () -> 1;
+        cb = () -> 1;
         Local().x + cb()
     }}
 }};
@@ -213,16 +213,16 @@ diag_shadow() -> int = {{
 diag_param_shadow(cb: () -> int) -> int = {{
     struct Local {{ x: int = cb() }}
     {{
-        local cb = () -> 1;
+        cb = () -> 1;
         Local().x + cb()
     }}
 }};
 @diagnostic
 diag_inherit_shadow() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Base {{ x: int = cb() }}
     {{
-        local cb = () -> 1;
+        cb = () -> 1;
         struct Sub {{ import Base, y: int = 0 }}
         Sub().x + cb()
     }}
@@ -236,8 +236,8 @@ diag_inherit_shadow() -> int = {{
     let pure_with = format!(
         "{HDR}
 f() -> int = {{
-    local cb = pure_helper;
-    local v = impure_helper();
+    cb = pure_helper;
+    v = impure_helper();
     struct Local {{ x: int = cb(), y: int = v + 1 }}
     @log(Local().x + Local().y) 0;
     v
@@ -247,8 +247,8 @@ f() -> int = {{
     let pure_without = format!(
         "{HDR}
 f() -> int = {{
-    local cb = pure_helper;
-    local v = impure_helper();
+    cb = pure_helper;
+    v = impure_helper();
     struct Local {{ x: int = cb(), y: int = v + 1 }}
     v
 }};
@@ -266,41 +266,41 @@ fn r6_r9_u3_chained_local_struct_and_nested_fn_default_snapshots() -> TestRes {
         "{HDR}
 @diagnostic
 d_chained() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Inner {{ x: int = cb() }}
     struct Outer {{ y: int = Inner().x }}
     {{
-        local cb = () -> 1;
+        cb = () -> 1;
         Outer().y + cb()
     }}
 }};
 @diagnostic
 d_nested_uses_struct() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Inner {{ x: int = cb() }}
     g() -> int = Inner().x;
     {{
-        local cb = () -> 1;
+        cb = () -> 1;
         g() + cb()
     }}
 }};
 @diagnostic
 d_nested_param_cap() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     sneaky(res: int = cb()) -> int = res;
     g_bad() -> int = sneaky();
     {{
-        local cb = () -> 1;
+        cb = () -> 1;
         sneaky() + g_bad() + cb()
     }}
 }};
 @diagnostic
 d_nested_param_struct() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Inner {{ x: int = cb() }}
     h(y: int = Inner().x) -> int = y;
     {{
-        local cb = () -> 1;
+        cb = () -> 1;
         h() + cb()
     }}
 }};
@@ -314,7 +314,7 @@ d_nested_param_struct() -> int = {{
         "{HDR}
 @diagnostic
 d_ok() -> int = {{
-    local cb = impure_helper;
+    cb = impure_helper;
     struct Inner {{ x: int = cb() }}
     struct Outer {{ y: int = Inner().x }}
     sneaky(res: int = cb()) -> int = res;
@@ -337,7 +337,7 @@ fn r6_r9_u3_log_block_local_struct_and_diag_param_loc() -> TestRes {
         "{HDR}
 f() -> int = {{
     @log({{
-        local cb = impure_helper;
+        cb = impure_helper;
         struct Local {{ x: int = cb() }}
         Local().x
     }}) 0;
@@ -364,7 +364,7 @@ fn r6_r9_u3_sibling_arrow_fields_top_and_block_local() -> TestRes {
 struct Sd {{ a: () -> int, b: int = a() }}
 @diagnostic
 d() -> int = {{
-    local v = Sd(a: impure_helper).b;
+    v = Sd(a: impure_helper).b;
     v
 }};
 "
@@ -442,11 +442,11 @@ Box.m(res: int = impure_helper()) -> int = res;
 wrap_supplied() -> int = sneaky(pure_helper, 3);
 @diagnostic
 d_ok() -> int = {{
-    local a = sneaky(pure_helper, 3);
-    local b = sneaky(res: 3, cb: pure_helper);
-    local c = Sd(a: pure_helper, b: 3).b;
-    local d = Box(v: 1).m(3);
-    local e = pure_helper.sneaky(3);
+    a = sneaky(pure_helper, 3);
+    b = sneaky(res: 3, cb: pure_helper);
+    c = Sd(a: pure_helper, b: 3).b;
+    d = Box(v: 1).m(3);
+    e = pure_helper.sneaky(3);
     a + b + c + d + e + wrap_supplied()
 }};
 log_ok() -> int = {{
@@ -492,10 +492,10 @@ Box.m(res: int = impure_helper()) -> int = res;
 wrap_omitted() -> int = sneaky(impure_helper);
 @diagnostic
 d_bad() -> int = {{
-    local a = sneaky(impure_helper);
-    local b = Box(v: 1).m();
-    local c = impure_helper.sneaky();
-    local h = sneaky;
+    a = sneaky(impure_helper);
+    b = Box(v: 1).m();
+    c = impure_helper.sneaky();
+    h = sneaky;
     a + b + c + wrap_omitted() + h(impure_helper, 0)
 }};
 "
@@ -631,11 +631,12 @@ fn r6_r9_u3_scoped_env_shadowing_and_local_impure_default_capture() -> TestRes {
         "{HDR}
 callLocation: int = 0;
 f(S: int = callLocation) -> int = {{
-    local a = {{ struct S {{ v: int = 1 }} 1 }};
-    local _u = {{ @diagnostic ld() -> () = (); ld(); }};
-    local b = {{
+    a = {{ struct S {{ v: int = 1 }} _s: S = {{ v: 1 }}; _s.v }};
+    _u = {{ @diagnostic ld() -> () = (); ld(); }};
+    b = {{
         @diagnostic ld() -> () = ();
-        {{ struct ld {{ v: int = 2 }} 2 }}
+        _ = ld();
+        {{ struct ld {{ v: int = 2 }} _l: ld = {{ v: 2 }}; _l.v }}
     }};
     a + b
 }};
@@ -656,9 +657,9 @@ f(S: int = callLocation) -> int = {{
 @diagnostic
 d_bad() -> int = {{
     loc_imp(x: int = impure_helper()) -> int = x;
-    use_cap() -> int = {{ local h = loc_imp; h(1) }};
+    use_cap() -> int = {{ h = loc_imp; h(1) }};
     call_top() -> int = impure_helper();
-    local mapped = [1].map(loc_imp);
+    mapped = [1].map(loc_imp);
     use_cap() + call_top() + mapped[0]
 }};
 "

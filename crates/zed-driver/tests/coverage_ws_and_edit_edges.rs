@@ -99,7 +99,7 @@ local priv_fn(x: int) -> int = x;
 import lib.{Pt, add_op};
 local helper(n: int) -> int = n + 1;
 use_pt(p: Pt) -> int = {
-    local let v = match p { Pt(x:) -> x };
+    v = match p { Pt(x:) -> x };
     p.norm() + (1 ~add_op~ 2) + helper(v)
 };
 main() -> int = {
@@ -152,12 +152,12 @@ main() -> int = {
 
     let sf_src = "\
 f(x: int, a: Any) -> int = {
-    local let y = match x { z -> z };
+    let y = match x { z -> z };
     let _ = a.stdout;
     y
 };
 g() -> int = {
-    let _ = io.stdout;
+    _ = io.stdout;
     1
 };
 ";
@@ -210,9 +210,9 @@ struct Sub {
 }
 take(val: int) -> int = val;
 run(b: Base) -> int = {
-    local let rec = { val: };
-    local let c = take(val:);
-    local let m = match b { Base(x:) -> x };
+    rec = { val: };
+    c = take(val:);
+    m = match b { Base(x:) -> x };
     rec.val + c + m + b.scale(2) + bmod.helper(1) + (1 ~op2~ 2) + 5.helper
 };
 ",

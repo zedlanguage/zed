@@ -12,11 +12,11 @@ use super::{AstArena, BindTarget, Decl, DeclId, ExprId, InitTarget, Stmt, StmtId
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SyntaxMode {
     /// Legacy block polarity (`x = e;` exposed, `local x = e;` hidden).
-    #[default]
     Legacy,
     /// Default-local block polarity (`x = e;` local, `.x = e;` exposed,
     /// retired block-level `local`, tuple/record destructuring, and
     /// brace-less `if cond then e1 else e2`).
+    #[default]
     DotAssign,
 }
 
@@ -159,7 +159,7 @@ pub(super) struct DotAssignTables {
 impl DotAssignTables {
     pub(super) const fn new() -> Self {
         Self {
-            syntax_mode: SyntaxMode::Legacy,
+            syntax_mode: SyntaxMode::DotAssign,
             legacy_prelude_start: None,
             if_styles: Vec::new(),
             stmt_dot_meta: Vec::new(),
@@ -175,7 +175,7 @@ impl AstArena {
         self.dot_assign.syntax_mode
     }
 
-    /// Start of the legacy suffix supplied by the prelude linker, if present.
+    /// Start of the compiler-linked prelude suffix, if present.
     #[must_use]
     pub const fn linked_prelude_start(&self) -> Option<u32> {
         self.dot_assign.legacy_prelude_start

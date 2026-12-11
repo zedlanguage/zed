@@ -17,7 +17,7 @@ fn c4_01_nan_safe_float_comparison_negation() -> TestRes {
     let var_src = r#"
 @checked
 float_unsound(x: f64) -> int = {
-    local y = 0.0;
+    y = 0.0;
     if x < y {
         1
     } else {
@@ -47,7 +47,7 @@ float_lit_unsound(x: f64) -> int =
     let nan_branch = r#"
 @checked
 nan_else(x: f64) -> int = {
-    local y = 0.0;
+    y = 0.0;
     if x != x {
         if x < y { 0 } else { "boom" }
     } else {
@@ -82,7 +82,7 @@ fn c4_03_lambda_return_stack_and_diverging_if_block() -> TestRes {
     let bad_src = r#"
 @checked
 outer() = {
-    local f: int -> int = (x: int) -> {
+    f: int -> int = (x: int) -> {
         if x > 0 { return "not an int!"; };
         x + 1
     };
@@ -103,7 +103,7 @@ outer() = {
     // 2. Valid lambda `return` inside `outer() -> Utf8String` must be accepted & run cleanly.
     let ok_src = r#"
 outer() -> Utf8String = {
-    local f = (x: int) -> { return x + 1; };
+    f = (x: int) -> { return x + 1; };
     _ = f(5);
     "ok"
 };
@@ -137,7 +137,7 @@ fn c4_04_multi_target_destructuring_soundness() -> TestRes {
     let fail_src = r#"
 @checked
 swallow_atom(m: Map(int, (int, int))) -> int = {
-    local a, b = m[0];
+    a, b = m[0];
     a + b
 };
 "#;
@@ -156,7 +156,7 @@ swallow_atom(m: Map(int, (int, int))) -> int = {
     let non_tup_src = r#"
 @checked
 bad_non_tuple() -> int = {
-    local a, b = 42;
+    a, b = 42;
     0
 };
 "#;
@@ -175,7 +175,7 @@ bad_non_tuple() -> int = {
     let arity_src = r#"
 @checked
 bad_arity() -> int = {
-    local a, b, c = (1, 2);
+    a, b, c = (1, 2);
     0
 };
 "#;
@@ -193,7 +193,7 @@ bad_arity() -> int = {
     // 4. Union of tuples preserves precise element types (`1 | 3` and `2 | 4`).
     let union_src = r#"
 from_union(cond: bool) -> int[3..=7] = {
-    local a, b = if cond { (1, 2) } else { (3, 4) };
+    a, b = if cond { (1, 2) } else { (3, 4) };
     a + b
 };
 main() -> int = from_union(true) + from_union(false);

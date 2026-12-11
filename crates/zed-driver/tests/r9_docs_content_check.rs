@@ -818,8 +818,8 @@ fn docs_content_manifest_schema_crosslinks_and_hygiene() -> Result<(), String> {
 
 #[test]
 fn docs_content_all_zed_examples_and_experiments_parse_check_and_execute() -> Result<(), String> {
-    if CheckConfig::default() != CheckConfig::UNIFORM_BLOCKS {
-        return Err("Expected default CheckConfig::UNIFORM_BLOCKS".to_owned());
+    if CheckConfig::default() != CheckConfig::DOT_ASSIGN {
+        return Err("Expected default CheckConfig::DOT_ASSIGN".to_owned());
     }
     let toc_topics = load_toc_topics()?;
     let (mut file_idx, mut executed, mut error_demos) = (0_u32, 0_usize, 0_usize);

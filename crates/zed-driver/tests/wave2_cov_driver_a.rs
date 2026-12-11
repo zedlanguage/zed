@@ -150,22 +150,22 @@ drop_second(a: int, b: int) -> int = a * 10;
 branch_on_second(a: int, b: int) -> int = if b > 0 { a + b } else { a - b };
 
 main() -> int {
-    local fb = compile(add_bool, true);
-    local ff = compile(add_f64, 1.5);
-    local fu = compile(add_unit, ());
-    local fs = compile(add_str, "hi");
-    local fy = compile(add_bytes, Bytes(65, 66, 67));
-    local ft = compile(add_tup, (4, 5));
-    local fd = compile(drop_second, 7);
-    local fsp = compile(branch_on_second, 10);
-    local r1 = fb(10);
-    local r2 = int(ff(2.5)) else #notFinite -> 0;
-    local r3 = fu(4);
-    local r4 = fs(5);
-    local r5 = fy(6);
-    local r6 = ft(7);
-    local r7 = fd(99);
-    local r8 = fsp(5);
+    fb = compile(add_bool, true);
+    ff = compile(add_f64, 1.5);
+    fu = compile(add_unit, ());
+    fs = compile(add_str, "hi");
+    fy = compile(add_bytes, Bytes(65, 66, 67));
+    ft = compile(add_tup, (4, 5));
+    fd = compile(drop_second, 7);
+    fsp = compile(branch_on_second, 10);
+    r1 = fb(10);
+    r2 = int(ff(2.5)) else #notFinite -> 0;
+    r3 = fu(4);
+    r4 = fs(5);
+    r5 = fy(6);
+    r6 = ft(7);
+    r7 = fd(99);
+    r8 = fsp(5);
     r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8
 }
 "#;
@@ -206,7 +206,7 @@ main() -> int {
     // 2b. Invalid limits (`memLimit: 0`) -> hits `InvalidLimits => INVALID_LIMIT` (line 217)!
     let mut bc_unit = compile_source(
         "host_bridge_bad_mem.zed",
-        "f(a: int, b: int) -> int = a + b; main() -> int | #invalidLimit | #permissionDenied | #typeMismatch | #arityMismatch { local zm = 0; local g = compile(f, 3, memLimit: zm); g(4) }",
+        "f(a: int, b: int) -> int = a + b; main() -> int | #invalidLimit | #permissionDenied | #typeMismatch | #arityMismatch { zm = 0; g = compile(f, 3, memLimit: zm); g(4) }",
         CompileConfig::default(),
     )?;
     assert!(!bc_unit.has_errors());
@@ -227,8 +227,8 @@ main() -> int {
     let lim_src = r#"
 f(a: int, b: int) -> int = a + b;
 main() -> int | #permissionDenied | #invalidLimit | #typeMismatch | #arityMismatch {
-    local zero_lim = 0;
-    local g = compile(f, 3, workLimit: zero_lim);
+    zero_lim = 0;
+    g = compile(f, 3, workLimit: zero_lim);
     g(4)
 }
 "#;
@@ -255,7 +255,7 @@ main() -> int | #permissionDenied | #invalidLimit | #typeMismatch | #arityMismat
     let fb_src = r#"
 g(a: int, b: int) -> int = a * 3 + b * 2 + 1;
 main() -> int {
-    local h = compile(g, 2, workLimit: 1);
+    h = compile(g, 2, workLimit: 1);
     h(5)
 }
 "#;
@@ -299,8 +299,8 @@ main() -> int {
     // 5b. Lambda target (`target_func_id == -1`) -> hits `u32::try_from(target_func_id)` Fallback (line 57)!
     let lam_src = r#"
 main() -> int {
-    local lam = (a: int, b: int) -> a + b;
-    local h = compile(lam, 10);
+    lam = (a: int, b: int) -> a + b;
+    h = compile(lam, 10);
     h(5)
 }
 "#;
@@ -407,18 +407,18 @@ kink_f(x: f64) -> f64 = abs(x) + x * x;
 bipoly(x: f64, y: f64) -> f64 = (x + y) * (x + 2.0 * y);
 
 main() -> f64 {
-    local d1 = diff(poly, 3.0);
-    local d2 = diff(bipoly, 2.0, 3.0, axis: 1, laws: #reals);
-    local s1 = simplify(bipoly, 2.0, 3.0, laws: #reals);
-    local e1 = expand(bipoly, 2.0, 3.0, laws: #reals);
-    local h1 = hvp(poly, 2.0, 1.0, laws: #reals, checkpoints: 2, steps: 4);
-    local h2 = hvp(kink_f, 0.0, 1.0, kinks: #zero);
-    local j_def = jvp(diff(poly), 2.0, 1.0);
-    local j_def_r = jvp(diff(poly, laws: #reals), 2.0, 1.0, laws: #reals, kinks: #zero);
-    local v_def = vjp(diff(poly), 2.0, 1.0);
-    local v_def_cp = vjp(expand(bipoly, laws: #reals), 2.0, 3.0, 1.0, laws: #reals, kinks: #zero, checkpoints: 2, steps: 4);
-    local g_def = grad(diff(poly), 2.0);
-    local g_def_cp = grad(simplify(poly, laws: #reals), 2.0, laws: #reals, kinks: #zero, checkpoints: 2, steps: 4);
+    d1 = diff(poly, 3.0);
+    d2 = diff(bipoly, 2.0, 3.0, axis: 1, laws: #reals);
+    s1 = simplify(bipoly, 2.0, 3.0, laws: #reals);
+    e1 = expand(bipoly, 2.0, 3.0, laws: #reals);
+    h1 = hvp(poly, 2.0, 1.0, laws: #reals, checkpoints: 2, steps: 4);
+    h2 = hvp(kink_f, 0.0, 1.0, kinks: #zero);
+    j_def = jvp(diff(poly), 2.0, 1.0);
+    j_def_r = jvp(diff(poly, laws: #reals), 2.0, 1.0, laws: #reals, kinks: #zero);
+    v_def = vjp(diff(poly), 2.0, 1.0);
+    v_def_cp = vjp(expand(bipoly, laws: #reals), 2.0, 3.0, 1.0, laws: #reals, kinks: #zero, checkpoints: 2, steps: 4);
+    g_def = grad(diff(poly), 2.0);
+    g_def_cp = grad(simplify(poly, laws: #reals), 2.0, laws: #reals, kinks: #zero, checkpoints: 2, steps: 4);
     d1 + d2 + s1 + e1 + h1 + h2 + j_def[1] + j_def_r[1] + v_def[1] + v_def_cp[1][0] + g_def + g_def_cp
 }
 "#;
@@ -470,32 +470,32 @@ main() -> f64 {
 dyn_lay(a_lay: [[f64]], b_dyn: [[f64]]) -> [[f64]] | #dimensionMismatch = matmul((a_lay with layout(((2, 3), (3, 1)))), b_dyn);
 
 main() -> f64 {
-    local a = [[2.0, 0.0], [0.0, 2.0]];
-    local b = [[1.0, 2.0], [3.0, 4.0]];
-    local v = [1.0, 2.0];
-    local v3 = [1.0, 0.0, 0.0];
-    local v7 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    local d_mat = Diagonal(diag: v);
-    local m_diag: [[f64]] = matmul(d_mat, b) else _ -> a;
-    local m1: [[f64]] = matmul(a, b) else _ -> a;
-    local m2: [[f64]] = matmul(a, b) else _ -> a;
-    local bat = [a];
-    local bm1: [[[f64]]] = batched_matmul(bat, bat) else _ -> bat;
-    local bm2: [[[f64]]] = batched_matmul(bat, bat) else _ -> bat;
-    local mv1: [f64] = matvec(a, v) else _ -> v;
-    local mv2: [f64] = matvec(a, v) else _ -> v;
-    local o1: [[f64]] = outer(v, v);
-    local o2: [[f64]] = outer(v, v);
-    local c3a: [f64] = cross3(v3, v3) else _ -> v3;
-    local c3b: [f64] = cross3(v3, v3) else _ -> v3;
-    local c7a: [f64] = cross7(v7, v7) else _ -> v7;
-    local c7b: [f64] = cross7(v7, v7) else _ -> v7;
-    local s1: [f64] = solve(a, v) else _ -> v;
-    local s2: [f64] = solve(a, v) else _ -> v;
-    local i1: [[f64]] = inv(a) else _ -> a;
-    local i2: [[f64]] = inv(a) else _ -> a;
-    local d1 = dot(v, v) else _ -> 0.0;
-    local d2 = dot(v, v) else _ -> 0.0;
+    a = [[2.0, 0.0], [0.0, 2.0]];
+    b = [[1.0, 2.0], [3.0, 4.0]];
+    v = [1.0, 2.0];
+    v3 = [1.0, 0.0, 0.0];
+    v7 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    d_mat = Diagonal(diag: v);
+    m_diag: [[f64]] = matmul(d_mat, b) else _ -> a;
+    m1: [[f64]] = matmul(a, b) else _ -> a;
+    m2: [[f64]] = matmul(a, b) else _ -> a;
+    bat = [a];
+    bm1: [[[f64]]] = batched_matmul(bat, bat) else _ -> bat;
+    bm2: [[[f64]]] = batched_matmul(bat, bat) else _ -> bat;
+    mv1: [f64] = matvec(a, v) else _ -> v;
+    mv2: [f64] = matvec(a, v) else _ -> v;
+    o1: [[f64]] = outer(v, v);
+    o2: [[f64]] = outer(v, v);
+    c3a: [f64] = cross3(v3, v3) else _ -> v3;
+    c3b: [f64] = cross3(v3, v3) else _ -> v3;
+    c7a: [f64] = cross7(v7, v7) else _ -> v7;
+    c7b: [f64] = cross7(v7, v7) else _ -> v7;
+    s1: [f64] = solve(a, v) else _ -> v;
+    s2: [f64] = solve(a, v) else _ -> v;
+    i1: [[f64]] = inv(a) else _ -> a;
+    i2: [[f64]] = inv(a) else _ -> a;
+    d1 = dot(v, v) else _ -> 0.0;
+    d2 = dot(v, v) else _ -> 0.0;
     (m_diag[0][0] else _ -> 0.0)
         + (m1[0][0] else _ -> 0.0)
         + (m2[0][0] else _ -> 0.0)
@@ -546,8 +546,8 @@ struct Row grammar {
     opt: int?
 }
 main() -> (Utf8String, Utf8String) {
-    local r1 = Row.parseText("true|2.5:7") else #syntaxError(_) -> ({ flag: false, score: 0.0, opt: #none });
-    local r2 = Row.parseText("false|1.25:") else #syntaxError(_) -> ({ flag: false, score: 0.0, opt: #none });
+    r1 = Row.parseText("true|2.5:7") else #syntaxError(_) -> ({ flag: false, score: 0.0, opt: #none });
+    r2 = Row.parseText("false|1.25:") else #syntaxError(_) -> ({ flag: false, score: 0.0, opt: #none });
     (Row.serializeText(r1), Row.serializeText(r2))
 }
 "#;
@@ -571,9 +571,9 @@ struct Packet grammar {
     magic: bytes(0x42)
 }
 main() -> int {
-    local b = Bytes(65, 66);
-    local p = Packet.parseBytes(b) else #syntaxError(_) -> ({ hdr: 0, magic: Bytes(66) });
-    local out = Packet.serializeBytes(p);
+    b = Bytes(65, 66);
+    p = Packet.parseBytes(b) else #syntaxError(_) -> ({ hdr: 0, magic: Bytes(66) });
+    out = Packet.serializeBytes(p);
     out.len()
 }
 "#;
@@ -658,13 +658,13 @@ main() -> int {
     let store_src = format!(
         r#"
 main() -> int {{
-    local st = store_open("v1:items:file:transactional:id=int!pk,ok=bool,sc=f64,raw=bytes,opt=str!null", "{db_str}") else _ -> 0;
-    local tx = store_begin(st) else _ -> 0;
-    local tx2 = store_put(tx, "k1", {{ id: 1, ok: true, sc: 2.5, raw: Bytes(120, 121), opt: #none }}) else _ -> 0;
-    local _v = store_commit(tx2) else _ -> 0;
-    local got = store_get(st, "k1") else _ -> ({{ id: 0, ok: false, sc: 0.0, raw: Bytes(), opt: #none }});
-    local miss = store_get(st, "nope") else _ -> ({{ id: 9, ok: false, sc: 0.0, raw: Bytes(), opt: #none }});
-    local _c = store_close(st) else _ -> 0;
+    st = store_open("v1:items:file:transactional:id=int!pk,ok=bool,sc=f64,raw=bytes,opt=str!null", "{db_str}") else _ -> 0;
+    tx = store_begin(st) else _ -> 0;
+    tx2 = store_put(tx, "k1", {{ id: 1, ok: true, sc: 2.5, raw: Bytes(120, 121), opt: #none }}) else _ -> 0;
+    _v = store_commit(tx2) else _ -> 0;
+    got = store_get(st, "k1") else _ -> ({{ id: 0, ok: false, sc: 0.0, raw: Bytes(), opt: #none }});
+    miss = store_get(st, "nope") else _ -> ({{ id: 9, ok: false, sc: 0.0, raw: Bytes(), opt: #none }});
+    _c = store_close(st) else _ -> 0;
     got.id + miss.id
 }}
 "#
@@ -1846,7 +1846,7 @@ f(w: int, a: int) {
     @note a[13] <- 14;
     emit (16 without names);
     emit a[17] <- (18 without units(19));
-    local sub[j in 0..<2] = j with sub[-1] = 15;
+    sub[j in 0..<2] = j with sub[-1] = 15;
     p[k in 0..<3] = k with p[-2] = 11;
     while t < 99;
     if t == 1 { break; };
@@ -1856,18 +1856,18 @@ f(w: int, a: int) {
 struct S { x: int = 20 }
 helper(v: int) -> int = v + 1 test { 1 -> 2 };
 g(r: { x: int }, n: int) -> int {
-  local d0 = {};
-  local d1 = {21, 22};
-  local d2 = { 23 -> 24 };
-  local rm = d2 as k -> v into (k + 1) -> v;
-  local s = "v=${25}";
-  local t = (26, [27]);
-  local rg = 28..=29;
-  local l = (k: int = 30) -> k + r?.x + (r::tag);
-  local w = r with { x = 31 };
-  local e = (n div 1) else #divByZero -> 32;
-  local m = match n { k where k > 33 -> 34, _ -> 35 };
-  local fs = for i in 0..<36 where i > 37 { 38 };
+  d0 = {};
+  d1 = {21, 22};
+  d2 = { 23 -> 24 };
+  rm = d2 as k -> v into (k + 1) -> v;
+  s = "v=${25}";
+  t = (26, [27]);
+  rg = 28..=29;
+  l = (k: int = 30) -> k + r?.x + (r::tag);
+  w = r with { x = 31 };
+  e = (n div 1) else #divByZero -> 32;
+  m = match n { k where k > 33 -> 34, _ -> 35 };
+  fs = for i in 0..<36 where i > 37 { 38 };
   return helper(l(39)) + w.x + e + m + fs.len() + d0.len() + d1.len() + d2.len() + rm.len() + s.len() + t[0] + rg.len();
 }
 "#;

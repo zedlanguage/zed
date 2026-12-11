@@ -108,13 +108,13 @@ impl ExtractedSourceModule {
     }
 }
 
-/// Compiles real Zed source (`SyntaxMode::Legacy`) through `zed-driver`, validates ZIR,
+/// Compiles real Zed source (`SyntaxMode::DotAssign`) through `zed-driver`, validates ZIR,
 /// and extracts canonical per-function [`FnPatchSpec`]s.
 pub fn extract_zed_module_fn_specs(
     unit_name: &str,
     source: &str,
 ) -> Result<Vec<FnPatchSpec>, LivePatchError> {
-    extract_zed_module_fn_specs_with_mode(unit_name, source, SyntaxMode::Legacy)
+    extract_zed_module_fn_specs_with_mode(unit_name, source, SyntaxMode::DotAssign)
 }
 
 /// Compiles real Zed source under explicit [`SyntaxMode`] (`Legacy` or `DotAssign`),

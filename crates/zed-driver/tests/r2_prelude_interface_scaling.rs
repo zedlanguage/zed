@@ -58,7 +58,7 @@ fn build_synthetic_prelude(n: usize) -> SyntheticPreludeFixture {
         let prev = i - 1;
         let _ = writeln!(
             source,
-            "{vis}p_{i}(x: int) -> int = {{ local v = p_{prev}(x); v + 1 }};"
+            "{vis}p_{i}(x: int) -> int = {{ v = p_{prev}(x); v + 1 }};"
         );
     }
     let specs: &[(&[&str], &str, &str)] = &[(&["bench", "prel"], "bench.prel", &source)];

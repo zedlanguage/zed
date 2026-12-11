@@ -483,8 +483,8 @@ leaf(mode: int, x: int) -> int = if mode > 0 { x + 2 } else { log <- Utf8String(
 hop(mode: int, x: int) -> int = leaf(mode, x * 2);
 else_pick(v: int | #a | #b | #err, x: int) -> int = v else #a -> x + 1 else #b -> x + 1 else #err -> { log <- Utf8String(x); x + 9 };
 else_dyn(flag: bool, v: int | #a | #err, x: int) -> int = if flag { v else #a -> x + 1 else #err -> x + 2 } else { log <- Utf8String(x); x };
-loop_pick(mode: int, n: int) -> int { if mode > 0 { local s = loop { initial a = n; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + a; }; s.acc } else { log <- Utf8String(n); 0 } }
-lam_pick(mode: int, x: int) -> int { if mode > 0 { local f = (y: int) -> y + x; f(3) } else { log <- Utf8String(x); x } }
+loop_pick(mode: int, n: int) -> int { if mode > 0 { s = loop { initial a = n; initial .acc = 0; while a > 0; a' = a - 1; acc' = acc + a; }; s.acc } else { log <- Utf8String(n); 0 } }
+lam_pick(mode: int, x: int) -> int { if mode > 0 { f = (y: int) -> y + x; f(3) } else { log <- Utf8String(x); x } }
 apply_cb(cb: int -> int, x: int) -> int = cb(x);
 cb_one(x: int) -> int = x + 5;
 cb_two(x: int) -> int = x + 5;
@@ -908,12 +908,12 @@ main() -> int = a(9);
 
     let mut ci = Interner::new();
     let unsimp = compile_ok(
-        "up(a: Vec(int), v: int) -> int = a[v] else #outOfBounds -> v;\nwalk(a: Vec(int), v: int) -> int = { local p = up(a, v); if p == v { v } else { walk(a, p) } };\nmain() -> int = walk([0, 0, 1], 2);",
+        "up(a: Vec(int), v: int) -> int = a[v] else #outOfBounds -> v;\nwalk(a: Vec(int), v: int) -> int = { p = up(a, v); if p == v { v } else { walk(a, p) } };\nmain() -> int = walk([0, 0, 1], 2);",
         &mut ci,
     )?;
     assert_eq!(unsimp.spec_dedup.shared_after, 0);
     let as_unit = compile_ok(
-        "vlen(mode: int, xs: Vec(int)) -> int = if mode > 0 { xs.len } else { log <- Utf8String(xs.len); 0 };\nmain() -> int = { local a = [1, 2, 3]; vlen(1, a) + vlen(2, a) };",
+        "vlen(mode: int, xs: Vec(int)) -> int = if mode > 0 { xs.len } else { log <- Utf8String(xs.len); 0 };\nmain() -> int = { a = [1, 2, 3]; vlen(1, a) + vlen(2, a) };",
         &mut ci,
     )?;
     assert_eq!(as_unit.spec_dedup.shared_after, 1);
@@ -950,7 +950,7 @@ main() -> int = a(9);
     );
 
     // P0-1: colliding-alpha `@fuel(1)`/`@fuel(100)` callees with swapped dataflow + Gamma/Lambda/Theta/ElseHandle.
-    let p01_src = "@fuel(1) fa(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { fa(n - 1) };\n@fuel(100) fb(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { fb(n - 1) };\npa(flag: bool, n: int) -> int = if flag { local r1 = fa(n) else #fuelExhausted -> 1; local r2 = fb(n) else #fuelExhausted -> 1; local f = (k: int) -> k + r1; local s = loop { initial a = 1; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r2); }; r1 * 100 + r2 + s.acc } else { log <- Utf8String(n); 0 };\npb(flag: bool, n: int) -> int = if flag { local r1 = fa(n) else #fuelExhausted -> 1; local r2 = fb(n) else #fuelExhausted -> 1; local f = (k: int) -> k + r2; local s = loop { initial a = 1; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r1); }; r2 * 100 + r1 + s.acc } else { log <- Utf8String(n); 0 };\npa2(flag: bool, m: int) -> int = if flag { local r1 = fa(m) else #fuelExhausted -> 1; local r2 = fb(m) else #fuelExhausted -> 1; local f = (k: int) -> k + r1; local s = loop { initial a = 1; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r2); }; r1 * 100 + r2 + s.acc } else { log <- Utf8String(m); 0 };\nca(n: int) -> int = pa(true, n); cb(n: int) -> int = pb(true, n); ca2(n: int) -> int = pa2(true, n);\nmain() -> int = ca(2) + cb(2) + ca2(2);";
+    let p01_src = "@fuel(1) fa(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { fa(n - 1) };\n@fuel(100) fb(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { fb(n - 1) };\npa(flag: bool, n: int) -> int = if flag { r1 = fa(n) else #fuelExhausted -> 1; r2 = fb(n) else #fuelExhausted -> 1; f = (k: int) -> k + r1; s = loop { initial a = 1; initial .acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r2); }; r1 * 100 + r2 + s.acc } else { log <- Utf8String(n); 0 };\npb(flag: bool, n: int) -> int = if flag { r1 = fa(n) else #fuelExhausted -> 1; r2 = fb(n) else #fuelExhausted -> 1; f = (k: int) -> k + r2; s = loop { initial a = 1; initial .acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r1); }; r2 * 100 + r1 + s.acc } else { log <- Utf8String(n); 0 };\npa2(flag: bool, m: int) -> int = if flag { r1 = fa(m) else #fuelExhausted -> 1; r2 = fb(m) else #fuelExhausted -> 1; f = (k: int) -> k + r1; s = loop { initial a = 1; initial .acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r2); }; r1 * 100 + r2 + s.acc } else { log <- Utf8String(m); 0 };\nca(n: int) -> int = pa(true, n); cb(n: int) -> int = pb(true, n); ca2(n: int) -> int = pa2(true, n);\nmain() -> int = ca(2) + cb(2) + ca2(2);";
     let p01 = compile_ok(p01_src, &mut ci)?;
     let args2 = [ct.clone(), SpecArg::Const(ConstVal::Int(Int::from(2)))];
     assert_ne!(
@@ -963,7 +963,7 @@ main() -> int = a(9);
     );
 
     // P0-1B: cross-SCC and intra-SCC colliding callees + newly-split colliding peers.
-    let p01b_src = "@fuel(1) fa(n: int) -> int | #fuelExhausted = if n <= 0 { 2 } else { fa(n - 1) };\n@fuel(100) fb(n: int) -> int | #fuelExhausted = if n <= 0 { 2 } else { fb(n - 1) };\nu1(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; a * 10 + b } else { v1(f, n - 1) } } else { log <- Utf8String(n); 0 };\nv1(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { u1(f, n - 1) } } else { log <- Utf8String(n); 0 };\nu2(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; b * 10 + a } else { v2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nv2(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { u2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nw1(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; a * 10 + b } else if n == 1 { x1(f, n - 1) } else if n == 2 { x2(f, n - 1) } else if n == 3 { y1(f, n - 1) } else { y2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nw2(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; b * 10 + a } else if n == 1 { x1(f, n - 1) } else if n == 2 { x2(f, n - 1) } else if n == 3 { y1(f, n - 1) } else { y2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nx1(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { w1(f, n - 1) } } else { log <- Utf8String(n); 0 };\nx2(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { w2(f, n - 1) } } else { log <- Utf8String(n); 0 };\ny1(f: bool, n: int) -> int = if f { if n <= 0 { 9 } else { local a = w1(f, n - 1); local b = w2(f, n - 1); a * 100 + b } } else { log <- Utf8String(n); 0 };\ny2(f: bool, n: int) -> int = if f { if n <= 0 { 9 } else { local a = w1(f, n - 1); local b = w2(f, n - 1); b * 100 + a } } else { log <- Utf8String(n); 0 };\ndyn_one() -> int = { local s = loop { initial i = 0; while i < 1; i' = i + 1; }; s.i };\nrun(n: int) -> int = v1(true, n) + v2(true, n) + x1(true, n) + x2(true, n) + y1(true, n) + y2(true, n);\nmain() -> int = run(dyn_one());";
+    let p01b_src = "@fuel(1) fa(n: int) -> int | #fuelExhausted = if n <= 0 { 2 } else { fa(n - 1) };\n@fuel(100) fb(n: int) -> int | #fuelExhausted = if n <= 0 { 2 } else { fb(n - 1) };\nu1(f: bool, n: int) -> int = if f { if n <= 0 { a = fa(2) else #fuelExhausted -> 1; b = fb(2) else #fuelExhausted -> 1; a * 10 + b } else { v1(f, n - 1) } } else { log <- Utf8String(n); 0 };\nv1(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { u1(f, n - 1) } } else { log <- Utf8String(n); 0 };\nu2(f: bool, n: int) -> int = if f { if n <= 0 { a = fa(2) else #fuelExhausted -> 1; b = fb(2) else #fuelExhausted -> 1; b * 10 + a } else { v2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nv2(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { u2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nw1(f: bool, n: int) -> int = if f { if n <= 0 { a = fa(2) else #fuelExhausted -> 1; b = fb(2) else #fuelExhausted -> 1; a * 10 + b } else if n == 1 { x1(f, n - 1) } else if n == 2 { x2(f, n - 1) } else if n == 3 { y1(f, n - 1) } else { y2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nw2(f: bool, n: int) -> int = if f { if n <= 0 { a = fa(2) else #fuelExhausted -> 1; b = fb(2) else #fuelExhausted -> 1; b * 10 + a } else if n == 1 { x1(f, n - 1) } else if n == 2 { x2(f, n - 1) } else if n == 3 { y1(f, n - 1) } else { y2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nx1(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { w1(f, n - 1) } } else { log <- Utf8String(n); 0 };\nx2(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { w2(f, n - 1) } } else { log <- Utf8String(n); 0 };\ny1(f: bool, n: int) -> int = if f { if n <= 0 { 9 } else { a = w1(f, n - 1); b = w2(f, n - 1); a * 100 + b } } else { log <- Utf8String(n); 0 };\ny2(f: bool, n: int) -> int = if f { if n <= 0 { 9 } else { a = w1(f, n - 1); b = w2(f, n - 1); b * 100 + a } } else { log <- Utf8String(n); 0 };\ndyn_one() -> int = { s = loop { initial .i = 0; while i < 1; i' = i + 1; }; s.i };\nrun(n: int) -> int = v1(true, n) + v2(true, n) + x1(true, n) + x2(true, n) + y1(true, n) + y2(true, n);\nmain() -> int = run(dyn_one());";
     let p01b = compile_ok(p01b_src, &mut ci)?;
     let td = [ct, SpecArg::Dynamic];
     assert_ne!(lk_u(&p01b, &ci, "v1", &td)?, lk_u(&p01b, &ci, "v2", &td)?);
@@ -978,7 +978,7 @@ BoxS.mix(s: bool with secret(), x: int) -> int = if s { this.v + x } else { this
 cs_p(s: bool with secret(), x: int) -> int = if s { x + 3 } else { x + 4 };
 @fuel(1) fr(flag: bool, n: int) -> int | #fuelExhausted = if flag { n + 1 } else { ap((k: int) -> fr(true, k) + fr(true, k), n) };
 ap(h: (int) -> int | #fuelExhausted, n: int) -> int | #fuelExhausted = h(n);
-main() -> int = { local b = BoxS(v: 10); b.mix(true, 3) + cs_s(false, 4) + cs_p(true, 5) + (fr(false, 1) else #fuelExhausted -> 9) };
+main() -> int = { b = BoxS(v: 10); b.mix(true, 3) + cs_s(false, 4) + cs_p(true, 5) + (fr(false, 1) else #fuelExhausted -> 9) };
 "#;
     let p03 = compile_ok(p03_src, &mut ci)?;
     for e in p03.spec_dedup.table.shared_entries() {
