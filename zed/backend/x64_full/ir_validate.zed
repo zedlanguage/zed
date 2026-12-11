@@ -35,6 +35,7 @@ import ir.{
   TY_F64,
   TY_I64,
   TY_WORD_PTR,
+  ir_is_call,
   ir_is_term,
   ir_op_valid,
   ir_produces_val,
@@ -58,7 +59,11 @@ local ir_fill_block(fn: IrFunc, vblk: [int], b: int, bs: int, bl: int) -> [int] 
     is_last = k + 1 == bl;
     is_param = op == IR_PARAM || op == IR_BLOCK_PARAM;
     bad_t = is_last && !ir_is_term(op) || !is_last && ir_is_term(op);
-    if !ir_op_valid(op) || bad_t || op == IR_PARAM && b != 0 || is_param && seen_non_param {
+    if !ir_op_valid(op)
+      || bad_t
+      || op == IR_PARAM && b != 0
+      || op == IR_BLOCK_PARAM && b == 0
+      || is_param && seen_non_param {
       ok' = false;
     } else {
       vm' = si(vm, idx, b);
@@ -127,14 +132,42 @@ local ir_check_call_slice(fn: IrFunc, cur_i: int, start: int, len: int, is_tail:
   }
 }
 
-/// Validates `IR_JMP` target block [tgt] and distinct parallel phi edge slice `[start .. start + len)`.
-local ir_check_jmp_slice(fn: IrFunc, vblk: [int], jmp_idx: int, tgt: int, start: int, len: int) -> bool {
+/// Counts `IR_BLOCK_PARAM` instructions per basic block in exact `O(N)` time.
+local ir_count_block_params(fn: IrFunc) -> [int] {
+  nb = fn.num_blocks;
+  loop b {
+    initial .out: [int] = [];
+    while b < nb;
+    bs = gi(fn.block_start, b, 0);
+    bl = gi(fn.block_len, b, 0);
+    cnt = loop k {
+      initial .c = 0;
+      while k < bl;
+      if gi(fn.ops, bs + k, -1) == IR_BLOCK_PARAM {
+        c' = c + 1;
+      };
+    }.c;
+    out' = out.push(cnt);
+  }.out
+}
+
+/// Validates `IR_JMP` target block [tgt] and exact-arity distinct phi slice `[start .. start + len)`.
+local ir_check_jmp_slice(
+  fn: IrFunc,
+  vblk: [int],
+  bp_cnt: [int],
+  jmp_idx: int,
+  tgt: int,
+  start: int,
+  len: int,
+) -> bool {
   n = fn.ops.len;
   nb = fn.num_blocks;
   if tgt < 0
     || tgt >= nb
     || start < 0
     || len < 0
+    || len != gi(bp_cnt, tgt, -1)
     || start + len > fn.phi_dsts.len
     || start + len > fn.phi_srcs.len { false } else {
     loop k {
@@ -157,7 +190,7 @@ local ir_check_jmp_slice(fn: IrFunc, vblk: [int], jmp_idx: int, tgt: int, start:
 }
 
 /// Validates operands, def-before-use, call slices, phi edges, tail-call arity, and ISA feature gates.
-local ir_check_operands(fn: IrFunc, vblk: [int]) -> bool {
+local ir_check_operands(fn: IrFunc, vblk: [int], bp_cnt: [int]) -> bool {
   n = fn.ops.len;
   nb = fn.num_blocks;
   loop i {
@@ -181,10 +214,11 @@ local ir_check_operands(fn: IrFunc, vblk: [int]) -> bool {
     bad_feat = op == IR_POPCNT && !isa_has_features(fn.host_features, FEAT_POPCNT)
       || op == IR_LZCNT && !isa_has_features(fn.host_features, FEAT_LZCNT)
       || op == IR_TZCNT && !isa_has_features(fn.host_features, FEAT_BMI1);
-    bad_br = op == IR_BR_IF && (u1 < 0 || u1 >= nb || u2 < 0 || u2 >= nb);
+    bad_br = op == IR_BR_IF
+      && (u1 < 0 || u1 >= nb || u2 < 0 || u2 >= nb || gi(bp_cnt, u1, -1) != 0 || gi(bp_cnt, u2, -1) != 0);
     is_tail = op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT;
     bad_ca = ir_uses_call_args(op) && !ir_check_call_slice(fn, i, u1, u2, is_tail);
-    bad_jmp = op == IR_JMP && !ir_check_jmp_slice(fn, vblk, i, u0, u1, u2);
+    bad_jmp = op == IR_JMP && !ir_check_jmp_slice(fn, vblk, bp_cnt, i, u0, u1, u2);
     if bad_ty
       || bad_a0
       || bad_a1
@@ -221,10 +255,13 @@ local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
     d1 = if s1 then d0.push(i) else d0;
     e2 = if s2 then e1.push(gi(fn.a2, i, 0)) else e1;
     d2 = if s2 then d1.push(i) else d1;
-    em = if op == IR_STORE_I64 { e2.push(gi(fn.a1, i, 0)) } else if op == IR_LOAD_I64 { e2.push(n) } else {
-      e2
-    };
-    dm = if op == IR_STORE_I64 { d2.push(n) } else if op == IR_LOAD_I64 { d2.push(i) } else { d2 };
+    is_cm = ir_is_call(op);
+    em = if op == IR_STORE_I64 { e2.push(gi(fn.a1, i, 0)) } else if op == IR_LOAD_I64 {
+      e2.push(n)
+    } else if is_cm { e2.push(i) } else { e2 };
+    dm = if op == IR_STORE_I64 { d2.push(n) } else if op == IR_LOAD_I64 { d2.push(i) } else if is_cm {
+      d2.push(n)
+    } else { d2 };
     is_phi = op == IR_JMP;
     ln = if is_phi || pv && ir_uses_call_args(op) then gi(fn.a2, i, 0) else 0;
     base = gi(fn.a1, i, 0);
@@ -351,7 +388,7 @@ ir_validate(fn: IrFunc) -> [int] | #invalidIr | #cryptoViolation {
   if !lens_ok { #invalidIr } else {
     match ir_build_block_map(fn) {
       #invalidIr -> #invalidIr,
-      vblk -> if !ir_check_operands(fn, vblk) { #invalidIr } else {
+      vblk -> if !ir_check_operands(fn, vblk, ir_count_block_params(fn)) { #invalidIr } else {
         taint = ir_propagate_secret(fn);
         if fn.cryptosafe && !ir_check_cryptosafe(fn, taint) then #cryptoViolation else taint
       },

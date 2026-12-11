@@ -83,6 +83,8 @@ local struct VerifySt {
   rsp_delta: int,
   frame_depth: int,
   frame_locked: bool,
+  rbp_set: bool,
+  rbp_popped: bool,
   in_epilogue: bool,
   gpr_sec: int,
   xmm_sec: int,
@@ -142,12 +144,39 @@ local bit_set(mask: int, r: int, on: bool) -> int = if r < 0 || r > 15 then mask
   shl(1, r),
 ) else bitAnd(mask, bitXor(65535, shl(1, r)));
 
+/// Returns `true` iff GPR [r] is a stack/frame pointer (`REG_RBP` or `REG_RSP`).
+local is_fp_reg(r: int) -> bool = r == REG_RBP || r == REG_RSP;
+
+/// Returns `true` iff [m] is an authorized `REG_RSP` update modeled by `Meets` stack tracking.
+local allow_rsp_mop(op: int, inst_dst: int, m: MOp) -> bool = op == OP_PUSH_R
+  || op == OP_POP_R && inst_dst != REG_RSP && m.kind == MOP_SET_REG
+  || (op == OP_SUB_RI || op == OP_ADD_RI) && inst_dst == REG_RSP;
+
+/// Rejects `@cryptosafe` stack/frame-pointer aliasing (`RBP`/`RSP`) into GPRs, XMMs, memory, or calls.
+local ct_fp_mop_ok(
+  op: int,
+  inst_dst: int,
+  m: MOp,
+  allow_rbp_setup: bool,
+  allow_push_rbp: bool,
+  rbp_popped: bool,
+) -> bool = if m.kind == MOP_SET_REG {
+  if m.flag == 3 { !is_fp_reg(m.src1) } else if !m.is_xmm && m.flag != 1 && m.flag != 4 {
+    !(is_fp_reg(m.src1) || is_fp_reg(m.src2)) || allow_rbp_setup || allow_rsp_mop(op, inst_dst, m)
+  } else { true }
+} else if m.kind == MOP_ITE { !is_fp_reg(m.dst) && !is_fp_reg(m.src1) } else if m.kind == MOP_OPAQUE {
+  m.is_xmm || !is_fp_reg(m.dst) && !is_fp_reg(m.src1) && !is_fp_reg(m.src2)
+} else if m.kind == MOP_STORE {
+  (!rbp_popped || m.src1 != REG_RBP) && (m.is_xmm || m.flag == 1 || !is_fp_reg(m.src2) || allow_push_rbp)
+} else if m.kind == MOP_LOAD { (!rbp_popped || m.src1 != REG_RBP) && !is_fp_reg(m.src2) } else if m.kind
+  == MOP_SYS { !is_fp_reg(m.src1) } else { true };
+
 /// Updates spill dirtiness and memory/slot `#secret` taint for one `MOP_STORE`.
 local step_ct_store(st: VerifySt, m: MOp) -> VerifySt {
   bad_addr = bit_is_set(st.gpr_sec, m.src1);
   vt = m.flag != 1 && (if m.is_xmm then bit_is_set(st.xmm_sec, m.src2) else bit_is_set(st.gpr_sec, m.src2));
   is_slot = m.src1 == REG_RBP && bitAnd(m.disp, 7) == 0;
-  bad_stack = vt && (m.src1 == REG_RSP || m.src1 == REG_RBP && !is_slot);
+  bad_stack = m.src1 == REG_RBP && m.disp >= 0 || vt && (m.src1 == REG_RSP || m.src1 == REG_RBP && !is_slot);
   st0 = if is_slot {
     st with { slot_sec = st.slot_sec.set(m.disp, if vt then 1 else 0), any_slot_sec = st.any_slot_sec || vt }
   } else { st with { mem_sec = st.mem_sec || vt } };
@@ -194,11 +223,25 @@ local step_ct_set_reg(st: VerifySt, m: MOp) -> VerifySt {
 }
 
 /// Updates 1-bit `#secret` taint and spill tracking for one `MOp` under `@cryptosafe`.
-local step_ct_mop(st: VerifySt, m: MOp, cryptosafe: bool, allow_rbp: bool) -> VerifySt {
-  if !cryptosafe { st } else {
-    writes_gpr = m.kind == MOP_SET_REG || m.kind == MOP_LOAD || m.kind == MOP_ITE || m.kind == MOP_OPAQUE;
+local step_ct_mop(
+  st: VerifySt,
+  op: int,
+  inst_dst: int,
+  m: MOp,
+  cryptosafe: bool,
+  allow_rbp_setup: bool,
+  allow_rbp_pop: bool,
+  allow_push_rbp: bool,
+  prev_rbp_popped: bool,
+) -> VerifySt {
+  writes_gpr = m.kind == MOP_SET_REG || m.kind == MOP_LOAD || m.kind == MOP_ITE || m.kind == MOP_OPAQUE;
+  bad_rsp = writes_gpr && !m.is_xmm && m.dst == REG_RSP && !allow_rsp_mop(op, inst_dst, m);
+  st_m = if bad_rsp { st with { ok_meets = false } } else { st };
+  if !cryptosafe { st_m } else {
+    allow_rbp = allow_rbp_setup || allow_rbp_pop;
     bad_rbp = writes_gpr && !m.is_xmm && m.dst == REG_RBP && !allow_rbp;
-    st_r = if bad_rbp { st with { ok_ct = false } } else { st };
+    fp_ok = ct_fp_mop_ok(op, inst_dst, m, allow_rbp_setup, allow_push_rbp, prev_rbp_popped);
+    st_r = if bad_rbp || !fp_ok { st_m with { ok_ct = false } } else { st_m };
     if m.kind == MOP_BRANCH && m.flag == 1 { st_r with { ok_ct = false } } else if m.kind == MOP_LOAD {
       bad_addr = bit_is_set(st_r.gpr_sec, m.src1) || bit_is_set(st_r.gpr_sec, m.src2);
       is_slot = m.src1 == REG_RBP && m.src2 < 0 && bitAnd(m.disp, 7) == 0;
@@ -242,6 +285,64 @@ local step_ct_mop(st: VerifySt, m: MOp, cryptosafe: bool, allow_rbp: bool) -> Ve
   }
 }
 
+/// Evaluates instruction-level `@cryptosafe` epilogue/control/LEA preconditions for [inst].
+local ct_inst_ok(
+  st: VerifySt,
+  inst: X64Inst,
+  is_rel_jmp: bool,
+  is_rel_call: bool,
+  is_term: bool,
+  cryptosafe: bool,
+) -> bool = !cryptosafe
+  || isa_inst_is_doit_safe(inst.op)
+    && (inst.op != OP_JMP_REL32 || is_rel_jmp)
+    && (inst.op != OP_CALL_REL32 || is_rel_call)
+    && (inst.op != OP_LEA_MEM || inst.src != REG_RBP && inst.src != REG_RSP)
+    && (!is_rel_jmp || st.dirty_count == 0)
+    && (!st.in_epilogue
+      || inst.op == OP_POP_R
+      || inst.op == OP_ADD_RI && inst.dst == REG_RSP
+      || (inst.op == OP_XOR_RR || inst.op == OP_XORPD) && inst.dst == inst.src
+      || is_term
+      || inst.op == OP_NOP);
+
+/// Computes the updated tracked `rsp` delta for [inst] under authorized stack instructions.
+local step_rsp_delta(cur_rsp: int, inst: X64Inst) -> int {
+  op = inst.op;
+  if op == OP_PUSH_R { cur_rsp - 8 } else if op == OP_POP_R { cur_rsp + 8 } else if op == OP_SUB_RI
+    && inst.dst == REG_RSP { cur_rsp - inst.imm } else if op == OP_ADD_RI && inst.dst == REG_RSP {
+    cur_rsp + inst.imm
+  } else { cur_rsp }
+}
+
+/// Runs `Meets` `REG_RSP` tracking and `@cryptosafe` taint checks over all lowered `MOp`s of one instruction.
+local run_mops(
+  st: VerifySt,
+  op: int,
+  inst_dst: int,
+  mops: [MOp],
+  cryptosafe: bool,
+  allow_rbp_setup: bool,
+  allow_rbp_pop: bool,
+  allow_push_rbp: bool,
+  prev_rbp_popped: bool,
+) -> VerifySt = loop k {
+  initial .cur = st;
+  while k < mops.len;
+  m = mops[k] else #outOfBounds -> mk_mop(MOP_OPAQUE, -1, -1, -1, 0, false, 0);
+  cur' = step_ct_mop(
+    cur,
+    op,
+    inst_dst,
+    m,
+    cryptosafe,
+    allow_rbp_setup,
+    allow_rbp_pop,
+    allow_push_rbp,
+    prev_rbp_popped,
+  );
+}.cur;
+
 /// Processes one decoded instruction and its lowered `MOp`s against `Meets` & `@cryptosafe` rules.
 local step_verify_inst(
   st: VerifySt,
@@ -255,43 +356,37 @@ local step_verify_inst(
 ) -> VerifySt {
   op = inst.op;
   isa_ok = isa_has_features(host_features, isa_inst_req_features(op));
-  doit_ok = !cryptosafe || isa_inst_is_doit_safe(op);
   mops = isa_lower_x64_to_mops(inst, pc, next_pc);
   is_rel_jmp = op == OP_JMP_REL32 && (rel_set.get(next_pc - 4) else #notFound -> 0) != 0;
   is_rel_call = op == OP_CALL_REL32 && (rel_set.get(next_pc - 4) else #notFound -> 0) != 0;
-  ct_jmp_ok = !cryptosafe || op != OP_JMP_REL32 || is_rel_jmp;
-  ct_call_ok = !cryptosafe || op != OP_CALL_REL32 || is_rel_call;
-  ct_lea_ok = !cryptosafe || op != OP_LEA_MEM || inst.src != REG_RBP && inst.src != REG_RSP;
-  ct_tail_wipe_ok = !cryptosafe || !is_rel_jmp || st.dirty_count == 0;
+  is_term = op == OP_RET || op == OP_JMP_REG || is_rel_jmp;
+  is_wipe = op == OP_STORE_ZERO_MEM || (op == OP_XOR_RR || op == OP_XORPD) && inst.dst == inst.src;
   in_ep = st.in_epilogue || op == OP_POP_R || op == OP_ADD_RI && inst.dst == REG_RSP;
-  new_rsp = if op == OP_PUSH_R then st.rsp_delta - 8 else if op == OP_POP_R then st.rsp_delta + 8 else if op
-    == OP_SUB_RI
-    && inst.dst == REG_RSP then st.rsp_delta - inst.imm else if op == OP_ADD_RI
-    && inst.dst == REG_RSP then st.rsp_delta + inst.imm else st.rsp_delta;
-  allow_rbp = !st.frame_locked && op == OP_MOV_RR && inst.dst == REG_RBP && inst.src == REG_RSP
-    || in_ep && op == OP_POP_R && inst.dst == REG_RBP && new_rsp == 0 && st.dirty_count == 0;
+  new_rsp = step_rsp_delta(st.rsp_delta, inst);
+  is_rbp_setup = op == OP_MOV_RR && inst.dst == REG_RBP && inst.src == REG_RSP;
+  pre_frame = !st.rbp_set && !st.frame_locked && !st.in_epilogue;
+  rbp_init = pre_frame && st.rsp_delta == -8 && st.dirty_count == 0 && !st.any_slot_sec && is_rbp_setup;
+  allow_rbp_pop = in_ep && op == OP_POP_R && inst.dst == REG_RBP && new_rsp == 0 && st.dirty_count == 0;
+  allow_push_rbp = pre_frame && op == OP_PUSH_R && inst.src == REG_RBP && st.rsp_delta == 0;
   lock_now = !st.frame_locked
-    && !in_ep
-    && op != OP_PUSH_R
-    && !(op == OP_MOV_RR && inst.dst == REG_RBP && inst.src == REG_RSP)
-    && !(op == OP_SUB_RI && inst.dst == REG_RSP);
+    && (in_ep || op != OP_PUSH_R && !is_rbp_setup && !(op == OP_SUB_RI && inst.dst == REG_RSP));
   f_depth = if lock_now then st.rsp_delta else st.frame_depth;
   f_locked = st.frame_locked || lock_now;
   call_ok = op != OP_CALL_REL32 && op != OP_CALL_REG || bitAnd(new_rsp + 8, 15) == 0;
-  ret_ok = op != OP_RET && op != OP_JMP_REG && !is_rel_jmp || new_rsp == 0;
   tgt_ok = if op == OP_JMP_REL32 && !is_rel_jmp || op == OP_CALL_REL32 && !is_rel_call || op == OP_JCC_REL32 {
     (pc_set.get(next_pc + inst.disp) else #notFound -> 0) != 0
   } else { true };
   div_ok = op != OP_IDIV_R || st.guard_count > 0;
-  is_term = op == OP_RET || op == OP_JMP_REG || is_rel_jmp;
-  is_wipe = op == OP_STORE_ZERO_MEM || (op == OP_XOR_RR || op == OP_XORPD) && inst.dst == inst.src;
+  meets_ok = new_rsp <= 0 && call_ok && (!is_term || new_rsp == 0) && tgt_ok && div_ok;
   st1 = st with {
     ok_isa = st.ok_isa && isa_ok,
-    ok_meets = st.ok_meets && call_ok && ret_ok && tgt_ok && div_ok,
-    ok_ct = st.ok_ct && doit_ok && ct_jmp_ok && ct_call_ok && ct_lea_ok && ct_tail_wipe_ok,
+    ok_meets = st.ok_meets && meets_ok,
+    ok_ct = st.ok_ct && ct_inst_ok(st, inst, is_rel_jmp, is_rel_call, is_term, cryptosafe),
     rsp_delta = if is_term && f_locked then f_depth else new_rsp,
     frame_depth = f_depth,
     frame_locked = f_locked,
+    rbp_set = st.rbp_set || rbp_init,
+    rbp_popped = if is_term then false else st.rbp_popped || allow_rbp_pop,
     in_epilogue = if is_term then false else in_ep,
     mop_count = st.mop_count + mops.len,
     cmov_count = st.cmov_count + (if op == OP_CMOVCC then 1 else 0),
@@ -300,12 +395,7 @@ local step_verify_inst(
     guard_count = st.guard_count + (if op == OP_UD2 then 1 else 0),
     idiv_count = st.idiv_count + (if op == OP_IDIV_R then 1 else 0),
   };
-  loop k {
-    initial .cur = st1;
-    while k < mops.len;
-    m = mops[k] else #outOfBounds -> mk_mop(MOP_OPAQUE, -1, -1, -1, 0, false, 0);
-    cur' = step_ct_mop(cur, m, cryptosafe, allow_rbp);
-  }.cur
+  run_mops(st1, op, inst.dst, mops, cryptosafe, rbp_init, allow_rbp_pop, allow_push_rbp, st.rbp_popped)
 }
 
 /// Verifies raw emitted x86-64 machine code [code] via canonical decoding, `MOp` lowering, unary safety
@@ -345,6 +435,8 @@ verify_machine_code(
         rsp_delta: 0,
         frame_depth: 0,
         frame_locked: false,
+        rbp_set: false,
+        rbp_popped: false,
         in_epilogue: false,
         gpr_sec: init_secret_gpr_mask,
         xmm_sec: init_secret_xmm_mask,
