@@ -3,12 +3,7 @@
 //! checks, PPM profitability, rational density mergesort, and O(1) open-addressed per-port budgets.
 
 /// Data record for the retained-port knapsack planner (`RpknProfile`).
-struct RpknProfile {
-  kind: int,
-  port_resource_budget: int,
-  mem_weight: int,
-  max_untrusted_handles: int,
-}
+struct RpknProfile { kind: int, port_resource_budget: int, mem_weight: int, max_untrusted_handles: int }
 
 /// Data record for the retained-port knapsack planner (`RpknCand`).
 struct RpknCand {
@@ -39,17 +34,36 @@ struct RpknPlanOut {
 }
 
 /// Returns the `tiny` configuration preset returning [RpknProfile].
-rpkn_profile_tiny() -> RpknProfile = RpknProfile(kind: 0, port_resource_budget: 1024, mem_weight: 64,
-  max_untrusted_handles: 4);
+rpkn_profile_tiny() -> RpknProfile = RpknProfile(
+  kind: 0,
+  port_resource_budget: 1024,
+  mem_weight: 64,
+  max_untrusted_handles: 4,
+);
+
 /// Returns the `balanced` configuration preset returning [RpknProfile].
-rpkn_profile_balanced() -> RpknProfile = RpknProfile(kind: 1, port_resource_budget: 65536, mem_weight: 2,
-  max_untrusted_handles: 32);
+rpkn_profile_balanced() -> RpknProfile = RpknProfile(
+  kind: 1,
+  port_resource_budget: 65536,
+  mem_weight: 2,
+  max_untrusted_handles: 32,
+);
+
 /// Returns the `throughput` configuration preset returning [RpknProfile].
-rpkn_profile_throughput() -> RpknProfile = RpknProfile(kind: 2, port_resource_budget: 1048576, mem_weight: 1,
-  max_untrusted_handles: 128);
+rpkn_profile_throughput() -> RpknProfile = RpknProfile(
+  kind: 2,
+  port_resource_budget: 1048576,
+  mem_weight: 1,
+  max_untrusted_handles: 128,
+);
+
 /// Returns the `playground` configuration preset returning [RpknProfile].
-rpkn_profile_playground() -> RpknProfile = RpknProfile(kind: 3, port_resource_budget: 262144, mem_weight: 1,
-  max_untrusted_handles: 64);
+rpkn_profile_playground() -> RpknProfile = RpknProfile(
+  kind: 3,
+  port_resource_budget: 262144,
+  mem_weight: 1,
+  max_untrusted_handles: 64,
+);
 
 /// Returns the `by id` configuration preset returning [RpknProfile].
 rpkn_profile_by_id(pid: int) -> RpknProfile = match pid {
@@ -63,175 +77,273 @@ rpkn_profile_by_id(pid: int) -> RpknProfile = match pid {
 rpkn_stratum(tier: int, depth: int) -> int = tier * 65536 + depth;
 
 local rpkn_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
-local rpkn_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
-local rpkn_min(a: int, b: int) -> int = if a <= b { a } else { b };
-local rpkn_fill(n: int, x: int) -> Vec(int) =
-  loop i { initial .o: Vec(int) = []; while i < n; o' = o.push(x); }.o;
-local rpkn_pow2(min_cap: int) -> int =
-  loop i { initial .c = 16; while i < 30 && c < min_cap; c' = c * 2; }.c;
+
+local rpkn_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len then (v.set(i, x)
+  else #outOfBounds -> []) else v;
+
+local rpkn_min(a: int, b: int) -> int = if a <= b then a else b;
+
+local rpkn_fill(n: int, x: int) -> Vec(int) = loop i {
+  initial .o: Vec(int) = [];
+  while i < n;
+  o' = o.push(x);
+}.o;
+
+local rpkn_pow2(min_cap: int) -> int = loop i {
+  initial .c = 16;
+  while i < 30 && c < min_cap;
+  c' = c * 2;
+}.c;
+
 local rpkn_empty_cand() -> RpknCand = RpknCand(
-  site_id: 0, port_id: 0, adapter_verified: 0, static_stratum: 0, dynamic_stratum: 0,
-  hot_stratum: 0, safety: 0, expected_waves: 0, change_prob_ppm: 0, cost_immediate: 0,
-  cost_retain: 0, cost_patch: 0, cost_invoke: 0, resource_cost: 0,
+  site_id: 0,
+  port_id: 0,
+  adapter_verified: 0,
+  static_stratum: 0,
+  dynamic_stratum: 0,
+  hot_stratum: 0,
+  safety: 0,
+  expected_waves: 0,
+  change_prob_ppm: 0,
+  cost_immediate: 0,
+  cost_retain: 0,
+  cost_patch: 0,
+  cost_invoke: 0,
+  resource_cost: 0,
 );
 
-/// Action: 0=RetainPortStatic, 1=RetainPortInitOnce, 2=RetainPortLoop, 3=SubmitImmediate.
-/// Reject: 0=None, 1=UnverifiedAdapter, 2=SecretOrCryptosafeRefused, 3=NonRetainableStaticStratum,
+/// Action: 0=RetainPortStatic, 1=RetainPortInitOnce, 2=RetainPortLoop, 3=SubmitImmediate. Reject: 0=None,
+/// 1=UnverifiedAdapter, 2=SecretOrCryptosafeRefused, 3=NonRetainableStaticStratum,
 /// 4=InsufficientStratumSeparation, 5=ZeroResourceCost, 6=InvalidChangeProbability, 7=Unprofitable,
 /// 8=UntrustedHandleCapExceeded, 9=BudgetCapacitySpill.
-local rpkn_eval_cand(c: RpknCand, prof: RpknProfile) -> (int, int, int, int, int) =
-  if c.adapter_verified == 0 { (0, 1, 3, 0, 0) }
-  else if c.safety == 2 { (0, 2, 3, 0, 0) }
-  else if c.resource_cost <= 0 { (0, 5, 3, 0, 0) }
-  else if c.change_prob_ppm < 0 || c.change_prob_ppm > 1000000 { (0, 6, 3, 0, 0) }
-  else {
-    st_tier = c.static_stratum div 65536;
-    if st_tier > 2 { (0, 3, 3, 0, 0) }
-    else {
-      dyn_max = if c.dynamic_stratum >= c.hot_stratum { c.dynamic_stratum } else { c.hot_stratum };
-      if !(c.static_stratum < dyn_max) { (0, 4, 3, 0, 0) }
-      else {
-        ppm = 1000000;
-        per_wave_ppm = (c.cost_immediate - c.cost_invoke) * ppm - c.change_prob_ppm * c.cost_patch;
-        lhs_scaled = c.expected_waves * per_wave_ppm - c.cost_retain * ppm;
-        net_saved = if lhs_scaled > 0 { lhs_scaled div ppm } else { 0 };
-        if prof.mem_weight < 0 { (0, 7, 3, net_saved, 0) }
-        else {
-          rhs_scaled = prof.mem_weight * c.resource_cost * ppm;
-          if lhs_scaled <= rhs_scaled { (0, 7, 3, net_saved, 0) }
-          else { (1, 0, st_tier, net_saved, lhs_scaled) }
-        }
-      }
+local rpkn_eval_cand(c: RpknCand, prof: RpknProfile) -> (int, int, int, int, int) = if c.adapter_verified
+  == 0 { (0, 1, 3, 0, 0) } else if c.safety == 2 { (0, 2, 3, 0, 0) } else if c.resource_cost <= 0 {
+  (0, 5, 3, 0, 0)
+} else if c.change_prob_ppm is not int[0..=1000000] { (0, 6, 3, 0, 0) } else {
+  st_tier = c.static_stratum div 65536;
+  if st_tier > 2 { (0, 3, 3, 0, 0) } else {
+    dyn_max = if c.dynamic_stratum >= c.hot_stratum then c.dynamic_stratum else c.hot_stratum;
+    if c.static_stratum >= dyn_max { (0, 4, 3, 0, 0) } else {
+      ppm = 1000000;
+      per_wave_ppm = (c.cost_immediate - c.cost_invoke) * ppm - c.change_prob_ppm * c.cost_patch;
+      lhs_scaled = c.expected_waves * per_wave_ppm - c.cost_retain * ppm;
+      net_saved = if lhs_scaled > 0 then lhs_scaled div ppm else 0;
+      if prof.mem_weight < 0 || lhs_scaled <= prof.mem_weight * c.resource_cost * ppm then (
+        0,
+        7,
+        3,
+        net_saved,
+        0,
+      ) else (1, 0, st_tier, net_saved, lhs_scaled)
     }
-  };
+  }
+};
 
 /// Compares exact rational densities `a_lhs / a_rc > b_lhs / b_rc` via quotient + remainder to avoid
 /// overflow.
 local rpkn_better_elig(
-  a_lhs: int, a_rc: int, a_site: int, a_idx: int,
-  b_lhs: int, b_rc: int, b_site: int, b_idx: int,
-) -> bool = {
-  qa = if a_rc > 0 { a_lhs div a_rc } else { 0 };
-  qb = if b_rc > 0 { b_lhs div b_rc } else { 0 };
+  a_lhs: int,
+  a_rc: int,
+  a_site: int,
+  a_idx: int,
+  b_lhs: int,
+  b_rc: int,
+  b_site: int,
+  b_idx: int,
+) -> bool {
+  qa = if a_rc > 0 then a_lhs div a_rc else 0;
+  qb = if b_rc > 0 then b_lhs div b_rc else 0;
   if qa != qb { qa > qb } else {
-    ra = if a_rc > 0 { a_lhs mod a_rc } else { 0 };
-    rb = if b_rc > 0 { b_lhs mod b_rc } else { 0 };
-    l = ra * b_rc; r = rb * a_rc;
-    if l != r { l > r } else if a_site != b_site { a_site < b_site } else { a_idx < b_idx }
+    ra = if a_rc > 0 then a_lhs mod a_rc else 0;
+    rb = if b_rc > 0 then b_lhs mod b_rc else 0;
+    l = ra * b_rc;
+    r = rb * a_rc;
+    if l != r then l > r else if a_site != b_site then a_site < b_site else a_idx < b_idx
   }
-};
+}
 
-local rpkn_sort_elig(e_idx: Vec(int), e_site: Vec(int), e_lhs: Vec(int), e_rc: Vec(int)) -> Vec(int) = {
+local rpkn_sort_elig(e_idx: Vec(int), e_site: Vec(int), e_lhs: Vec(int), e_rc: Vec(int)) -> Vec(int) {
   m = e_idx.len;
-  init = loop i { initial .o: Vec(int) = []; while i < m; o' = o.push(i); }.o;
+  init = loop i {
+    initial .o: Vec(int) = [];
+    while i < m;
+    o' = o.push(i);
+  }.o;
   loop step {
-    initial .arr = init; initial w = 1; while step < 22 && w < m;
-    nxt = loop st {
-      initial pos = 0; initial .out: Vec(int) = []; while st < m + 1 && pos < m;
-      mid = rpkn_min(pos + w, m); hi = rpkn_min(pos + 2 * w, m);
+    initial .arr, w = (init, 1);
+    while step < 22 && w < m;
+    arr' = loop st {
+      initial pos = 0;
+      initial .out: Vec(int) = [];
+      while st < m + 1 && pos < m;
+      mid = rpkn_min(pos + w, m);
+      hi = rpkn_min(pos + 2 * w, m);
       mg = loop k {
-        initial .l = pos; initial .r = mid; initial .acc = out; while k < hi - pos;
+        initial .l, .r, .acc = (pos, mid, out);
+        while k < hi - pos;
         take_l = if l >= mid { false } else if r >= hi { true } else {
-          il = rpkn_gi(arr, l, 0); ir = rpkn_gi(arr, r, 0);
+          il = rpkn_gi(arr, l, 0);
+          ir = rpkn_gi(arr, r, 0);
           rpkn_better_elig(
-            rpkn_gi(e_lhs, il, 0), rpkn_gi(e_rc, il, 1), rpkn_gi(e_site, il, 0), rpkn_gi(e_idx, il, 0),
-            rpkn_gi(e_lhs, ir, 0), rpkn_gi(e_rc, ir, 1), rpkn_gi(e_site, ir, 0), rpkn_gi(e_idx, ir, 0),
+            rpkn_gi(e_lhs, il, 0),
+            rpkn_gi(e_rc, il, 1),
+            rpkn_gi(e_site, il, 0),
+            rpkn_gi(e_idx, il, 0),
+            rpkn_gi(e_lhs, ir, 0),
+            rpkn_gi(e_rc, ir, 1),
+            rpkn_gi(e_site, ir, 0),
+            rpkn_gi(e_idx, ir, 0),
           )
         };
-        if take_l { acc' = acc.push(rpkn_gi(arr, l, 0)); l' = l + 1; }
-        else { acc' = acc.push(rpkn_gi(arr, r, 0)); r' = r + 1; };
+        if take_l {
+          acc' = acc.push(rpkn_gi(arr, l, 0));
+          l' = l + 1;
+        } else {
+          acc' = acc.push(rpkn_gi(arr, r, 0));
+          r' = r + 1;
+        };
       };
-      out' = mg.acc; pos' = hi;
+      out' = mg.acc;
+      pos' = hi;
     }.out;
-    arr' = nxt; w' = w * 2;
+    w' = w * 2;
   }.arr
-};
+}
 
 /// O(1) open-addressed port-ID lookup/insert eliminating O(N * P) = O(N^2) linear scans.
-local rpkn_port_lookup(p_ht: Vec(int), p_ids: Vec(int), port_id: int) -> (int, int) = {
+local rpkn_port_lookup(p_ht: Vec(int), p_ids: Vec(int), port_id: int) -> (int, int) {
   mask = p_ht.len - 1;
   lp = loop k {
-    initial .pos = bitAnd(bitAnd(port_id, 4398046511103) * 2654435761, mask);
-    initial .found = -1; initial .stop = 0;
+    initial .pos, .found, stop = (bitAnd(bitAnd(port_id, 4398046511103) * 2654435761, mask), -1, 0);
     while k < p_ht.len && stop == 0;
     pi = rpkn_gi(p_ht, pos, -1);
-    if pi < 0 { found' = -1; stop' = 1; }
-    else if rpkn_gi(p_ids, pi, -1) == port_id { found' = pi; stop' = 1; }
-    else { pos' = bitAnd(pos + 1, mask); found' = -1; stop' = 0; };
+    if pi < 0 {
+      stop' = 1;
+    } else if rpkn_gi(p_ids, pi, -1) == port_id {
+      found' = pi;
+      stop' = 1;
+    } else {
+      pos' = bitAnd(pos + 1, mask);
+    };
   };
   (lp.found, lp.pos)
-};
+}
 
-/// Solves Rule-6 cross-port retention admission deterministically in O(N log N), refusing
-/// unverified/secret candidates and enforcing per-port resource and untrusted handle budgets.
-rpkn_plan_retention(cands: Vec(RpknCand), prof: RpknProfile) -> RpknPlanOut = {
+local type RpknPass1 = (
+  Vec(int),
+  Vec(int),
+  Vec(int),
+  Vec(int),
+  Vec(int),
+  Vec(int),
+  Vec(int),
+  Vec(int),
+  Vec(int),
+);
+
+local rpkn_score_pass(cands: Vec(RpknCand), prof: RpknProfile) -> RpknPass1 {
+  ev: Vec(int) = [];
   p1 = loop i {
-    initial .acts: Vec(int) = []; initial .rejs: Vec(int) = []; initial .savs: Vec(int) = [];
-    initial .rall: Vec(int) = [];
-    initial .e_idx: Vec(int) = []; initial .e_site: Vec(int) = []; initial .e_lhs: Vec(int) = [];
-    initial .e_rc: Vec(int) = []; initial .e_act: Vec(int) = [];
+    initial .acts, .rejs, .savs, .rall = (ev, ev, ev, ev);
+    initial .e_idx, .e_site, .e_lhs, .e_rc, .e_act = (ev, ev, ev, ev, ev);
     while i < cands.len;
     c = cands[i] else #outOfBounds -> rpkn_empty_cand();
-    ev = rpkn_eval_cand(c, prof);
-    acts' = acts.push(3); rejs' = rejs.push(ev[1]); savs' = savs.push(ev[3]); rall' = rall.push(0);
-    if ev[0] != 0 {
-      e_idx' = e_idx.push(i); e_site' = e_site.push(c.site_id); e_lhs' = e_lhs.push(ev[4]);
-      e_rc' = e_rc.push(c.resource_cost); e_act' = e_act.push(ev[2]);
+    r = rpkn_eval_cand(c, prof);
+    acts' = acts.push(3);
+    rejs' = rejs.push(r[1]);
+    savs' = savs.push(r[3]);
+    rall' = rall.push(0);
+    if r[0] != 0 {
+      e_idx' = e_idx.push(i);
+      e_site' = e_site.push(c.site_id);
+      e_lhs' = e_lhs.push(r[4]);
+      e_rc' = e_rc.push(c.resource_cost);
+      e_act' = e_act.push(r[2]);
     };
   };
-  order = rpkn_sort_elig(p1.e_idx, p1.e_site, p1.e_lhs, p1.e_rc);
+  (p1.acts, p1.rejs, p1.savs, p1.rall, p1.e_idx, p1.e_site, p1.e_lhs, p1.e_rc, p1.e_act)
+}
+
+/// Solves Rule-6 cross-port retention admission deterministically in O(N log N), refusing unverified/secret
+/// candidates and enforcing per-port resource and untrusted handle budgets.
+rpkn_plan_retention(cands: Vec(RpknCand), prof: RpknProfile) -> RpknPlanOut {
+  p1 = rpkn_score_pass(cands, prof);
+  order = rpkn_sort_elig(p1[4], p1[5], p1[6], p1[7]);
   ht_cap = rpkn_pow2(order.len * 4 + 16);
+  ev: Vec(int) = [];
   kn = loop k {
-    initial .acts = p1.acts; initial .rejs = p1.rejs; initial .rall = p1.rall;
-    initial .p_ht = rpkn_fill(ht_cap, -1); initial .p_ids: Vec(int) = [];
-    initial .p_res: Vec(int) = []; initial .p_unt: Vec(int) = [];
-    initial .tot_r = 0; initial .ret_c = 0;
+    initial .acts, .rejs, .rall, .tot_r, .ret_c = (p1[0], p1[1], p1[3], 0, 0);
+    initial .p_ht, .p_ids, .p_res, .p_unt = (rpkn_fill(ht_cap, -1), ev, ev, ev);
     while k < order.len;
-    ei = rpkn_gi(order, k, 0); idx = rpkn_gi(p1.e_idx, ei, 0);
+    ei = rpkn_gi(order, k, 0);
+    idx = rpkn_gi(p1[4], ei, 0);
     c = cands[idx] else #outOfBounds -> rpkn_empty_cand();
     lu = rpkn_port_lookup(p_ht, p_ids, c.port_id);
-    pi = if lu[0] >= 0 { lu[0] } else { p_ids.len };
-    p_ht1 = if lu[0] >= 0 { p_ht } else { rpkn_si(p_ht, lu[1], pi) };
-    p_ids1 = if lu[0] >= 0 { p_ids } else { p_ids.push(c.port_id) };
-    p_res1 = if lu[0] >= 0 { p_res } else { p_res.push(0) };
-    p_unt1 = if lu[0] >= 0 { p_unt } else { p_unt.push(0) };
-    cur_r = rpkn_gi(p_res1, pi, 0); cur_u = rpkn_gi(p_unt1, pi, 0);
+    pi = if lu[0] >= 0 then lu[0] else p_ids.len;
+    p_ht1 = if lu[0] >= 0 then p_ht else rpkn_si(p_ht, lu[1], pi);
+    p_ids1 = if lu[0] >= 0 then p_ids else p_ids.push(c.port_id);
+    p_res1 = if lu[0] >= 0 then p_res else p_res.push(0);
+    p_unt1 = if lu[0] >= 0 then p_unt else p_unt.push(0);
+    cur_r = rpkn_gi(p_res1, pi, 0);
+    cur_u = rpkn_gi(p_unt1, pi, 0);
+    p_ht' = p_ht1;
+    p_ids' = p_ids1;
     if c.safety == 1 && cur_u >= prof.max_untrusted_handles {
       rejs' = rpkn_si(rejs, idx, 8);
-      p_ht' = p_ht1; p_ids' = p_ids1; p_res' = p_res1; p_unt' = p_unt1;
+      p_res' = p_res1;
+      p_unt' = p_unt1;
     } else if cur_r + c.resource_cost > prof.port_resource_budget {
       rejs' = rpkn_si(rejs, idx, 9);
-      p_ht' = p_ht1; p_ids' = p_ids1; p_res' = p_res1; p_unt' = p_unt1;
+      p_res' = p_res1;
+      p_unt' = p_unt1;
     } else {
-      acts' = rpkn_si(acts, idx, rpkn_gi(p1.e_act, ei, 0)); rejs' = rpkn_si(rejs, idx, 0);
+      acts' = rpkn_si(acts, idx, rpkn_gi(p1[8], ei, 0));
+      rejs' = rpkn_si(rejs, idx, 0);
       rall' = rpkn_si(rall, idx, c.resource_cost);
-      p_ht' = p_ht1; p_ids' = p_ids1;
       p_res' = rpkn_si(p_res1, pi, cur_r + c.resource_cost);
-      p_unt' = rpkn_si(p_unt1, pi, cur_u + (if c.safety == 1 { 1 } else { 0 }));
-      tot_r' = tot_r + c.resource_cost; ret_c' = ret_c + 1;
+      p_unt' = rpkn_si(p_unt1, pi, cur_u + (if c.safety == 1 then 1 else 0));
+      tot_r' = tot_r + c.resource_cost;
+      ret_c' = ret_c + 1;
     };
   };
-  RpknPlanOut(actions: kn.acts, rejects: kn.rejs, net_saved: p1.savs, res_alloc: kn.rall,
-    total_resources: kn.tot_r, retained_count: kn.ret_c)
-};
+  RpknPlanOut(
+    actions: kn.acts,
+    rejects: kn.rejs,
+    net_saved: p1[2],
+    res_alloc: kn.rall,
+    total_resources: kn.tot_r,
+    retained_count: kn.ret_c,
+  )
+}
 
 /// Pre-builds an N-distinct-port fixture for O(N log N) hardware-PMU scaling benchmarks.
-rpkn_build_distinct_ports(n: int) -> Vec(RpknCand) =
-  loop i {
-    initial .cs: Vec(RpknCand) = []; while i < n;
-    cs' = cs.push(RpknCand(
-      site_id: i + 1, port_id: i + 1, adapter_verified: 1,
-      static_stratum: rpkn_stratum(i mod 3, 0), dynamic_stratum: rpkn_stratum(3, 0),
-      hot_stratum: rpkn_stratum(4, 0), safety: if i mod 5 == 0 { 1 } else { 0 },
-      expected_waves: 64, change_prob_ppm: 500000, cost_immediate: 800 + (i mod 97) * 5,
-      cost_retain: 200, cost_patch: 30, cost_invoke: 15, resource_cost: 64 + (i mod 32) * 4,
-    ));
-  }.cs;
+rpkn_build_distinct_ports(n: int) -> Vec(RpknCand) = loop i {
+  initial .cs: Vec(RpknCand) = [];
+  while i < n;
+  cs' = cs.push(
+    RpknCand(
+      site_id: i + 1,
+      port_id: i + 1,
+      adapter_verified: 1,
+      static_stratum: rpkn_stratum(i mod 3, 0),
+      dynamic_stratum: rpkn_stratum(3, 0),
+      hot_stratum: rpkn_stratum(4, 0),
+      safety: if i mod 5 == 0 then 1 else 0,
+      expected_waves: 64,
+      change_prob_ppm: 500000,
+      cost_immediate: 800 + i mod 97 * 5,
+      cost_retain: 200,
+      cost_patch: 30,
+      cost_invoke: 15,
+      resource_cost: 64 + i mod 32 * 4,
+    ),
+  );
+}.cs;
 
 /// Benchmark entrypoint exercising `bench knapsack` on [cs] in the retained-port knapsack planner.
-rpkn_bench_knapsack(cs: Vec(RpknCand)) -> int = {
+rpkn_bench_knapsack(cs: Vec(RpknCand)) -> int {
   pl = rpkn_plan_retention(cs, rpkn_profile_balanced());
   pl.retained_count + pl.total_resources
-};
+}
 
 main() -> int = rpkn_bench_knapsack(rpkn_build_distinct_ports(16));

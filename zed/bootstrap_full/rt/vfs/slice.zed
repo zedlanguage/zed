@@ -75,7 +75,7 @@ local vfs_s_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { 
   v[i] else #outOfBounds -> fb
 };
 
-local vfs_s_is_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+local vfs_s_is_alpha(b: int) -> bool = b is int[65..=90, 97..=122];
 
 local vfs_s_slice_vec(v: Vec(int), s: int, e: int) -> Vec(int) = loop i {
   while i < e - s;
@@ -88,7 +88,7 @@ local vfs_s_slice_vec(v: Vec(int), s: int, e: int) -> Vec(int) = loop i {
 /// Normalizes a relative VFS path: rejects leading slashes, NUL bytes, `..`, and drive letters (`C:`),
 /// collapses `.` and repeated separators to `/`, and returns `(err, normalized_bytes)`.
 vfs_normalize_path(raw: Vec(int)) -> (int, Vec(int)) {
-  bad0 = raw.len > 0 && (vfs_s_get(raw, 0, 0) == 47 || vfs_s_get(raw, 0, 0) == 92);
+  bad0 = raw.len > 0 && vfs_s_get(raw, 0, 0) is int[47, 92];
   has_nul = loop i {
     while i < raw.len;
     initial .n = false;
@@ -103,7 +103,7 @@ vfs_normalize_path(raw: Vec(int)) -> (int, Vec(int)) {
       while pos < raw.len && err == 0;
       nxt = loop {
         initial .k = pos;
-        while k < raw.len && vfs_s_get(raw, k, 0) != 47 && vfs_s_get(raw, k, 0) != 92;
+        while k < raw.len && vfs_s_get(raw, k, 0) is not int[47, 92];
         k' = k + 1;
       }.k;
       slen = nxt - pos;
@@ -118,9 +118,8 @@ vfs_normalize_path(raw: Vec(int)) -> (int, Vec(int)) {
         err' = vfs_err_unsafe_path();
       } else if slen == 0 || is_dot {
         pos' = nxt + 1;
-        err' = 0;
       } else {
-        o1 = if parts > 0 { out.push(47) } else { out };
+        o1 = if parts > 0 then out.push(47) else out;
         o2 = loop k {
           while k < slen;
           initial .t = o1;
@@ -129,7 +128,6 @@ vfs_normalize_path(raw: Vec(int)) -> (int, Vec(int)) {
         pos' = nxt + 1;
         out' = o2;
         parts' = parts + 1;
-        err' = 0;
       }
     };
     if lp.err != 0 { (lp.err, []) } else { (0, lp.out) }
@@ -174,7 +172,6 @@ vfs_split_chain(spec: Vec(int)) -> (int, Vec(Vec(int))) {
           pos' = spec.len;
           segs' = segs.push(seg);
           done' = true;
-          err' = 0;
         }
       } else {
         seg = vfs_s_slice_vec(spec, pos, cut);
@@ -185,8 +182,6 @@ vfs_split_chain(spec: Vec(int)) -> (int, Vec(Vec(int))) {
         } else {
           pos' = cut + 2;
           segs' = segs.push(seg);
-          done' = false;
-          err' = 0;
         }
       }
     };
@@ -232,7 +227,7 @@ vfs_slice_close_once(s: VfsSlice) -> (bool, VfsSlice) = if s.closed { (false, s)
 };
 
 /// Implements `vfs_slice_on_error` for the virtual filesystem mount and zero-copy slice runtime.
-vfs_slice_on_error(s: VfsSlice, err: int) -> VfsSlice = if err == 0 { s } else { s };
+vfs_slice_on_error(s: VfsSlice, err: int) -> VfsSlice = if err == 0 then s else s;
 
 /// Executes `slice identity` in the virtual filesystem mount and zero-copy slice runtime returning `int`.
 vfs_slice_identity(s: VfsSlice) -> int = bitXor(s.backing_id * 16777619, s.offset * 65537 + s.len * 257);

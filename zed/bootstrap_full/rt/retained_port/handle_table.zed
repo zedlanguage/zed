@@ -16,7 +16,8 @@ struct RportHtRel { table: RportHandleTable, status: int, slot_idx: int }
 
 local rpht_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local rpht_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local rpht_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len then (v.set(i, x)
+  else #outOfBounds -> []) else v;
 
 local rpht_pop(v: Vec(int)) -> Vec(int) = match v.pop() { (r, _) -> r, #empty -> v };
 
@@ -78,12 +79,12 @@ rport_ht_release(t: RportHandleTable, id: int) -> RportHtRel {
     idx = chk.slot_idx;
     cur_gen = rpht_gi(t.gens, idx, 1);
     wrapped = bitAnd(cur_gen + 1, 4294967295);
-    next_gen = if wrapped == 0 { 1 } else { wrapped };
+    next_gen = if wrapped == 0 then 1 else wrapped;
     nt = t with {
       occupied = rpht_si(t.occupied, idx, 0),
       gens = rpht_si(t.gens, idx, next_gen),
       free = t.free.push(idx),
-      live = if t.live > 0 { t.live - 1 } else { 0 },
+      live = if t.live > 0 then t.live - 1 else 0,
     };
     RportHtRel(table: nt, status: 0, slot_idx: idx)
   }
@@ -108,5 +109,5 @@ main() -> int {
     && a3.slot_idx == a1.slot_idx
     && rport_ht_unpack_gen(a3.handle_id) == 2
     && a3.table.live == 2;
-  if ok { 42 } else { 0 }
+  if ok then 42 else 0
 }

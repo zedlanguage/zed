@@ -1,102 +1,125 @@
-//! Self-hosted pure-Zed First-Class `idempotentWrite` Effect Inference,
-//! Normative Rule-2 Composition, Mandatory `0 != 1` Rejections & Sound `1 == 2`
-//! Exploitations (`zed/bootstrap_full/compiler/idempotent.zed`).
+//! Self-hosted pure-Zed First-Class `idempotentWrite` Effect Inference, Normative Rule-2 Composition,
+//! Mandatory `0 != 1` Rejections & Sound `1 == 2` Exploitations
+//! (`zed/bootstrap_full/compiler/idempotent.zed`).
 //!
 //! Ports `crates/zed-check/src/effects/idempotent{,_ast,_ops,_plan}.rs`:
-//! - Strictly O(|ops|) fail-closed `idemp_compose_sequence` with dynamic power-of-2
-//!   open-addressed port/key tables (zero hardcoded port or key limits).
-//! - Strictly O(|AST|) forward-evaluation-order AST walker (`idemp_analyze_ast`)
-//!   with memoized read-taint, loop-depth fail-closed enforcement, shadowed user
-//!   function/method rejection, and conservative unknown-write backstop.
-//! - §3 `0 != 1` rejections (speculation, Form-0 DCE preservation, 0-trip Theta hoist,
-//!   overlapping concurrent writes) and §4 `1 == 2` exploitations (retry/hedge,
-//!   recovery certification, strict-prefix Tier-2 rewind promotion, O(N) coalescing).
+//! - Strictly O(|ops|) fail-closed `idemp_compose_sequence` with dynamic power-of-2 open-addressed port/key
+//!   tables (zero hardcoded port or key limits).
+//! - Strictly O(|AST|) forward-evaluation-order AST walker (`idemp_analyze_ast`) with memoized read-taint,
+//!   loop-depth fail-closed enforcement, shadowed user function/method rejection, and conservative
+//!   unknown-write backstop.
+//! - §3 `0 != 1` rejections (speculation, Form-0 DCE preservation, 0-trip Theta hoist, overlapping concurrent
+//!   writes) and §4 `1 == 2` exploitations (retry/hedge, recovery certification, strict-prefix Tier-2 rewind
+//!   promotion, O(N) coalescing).
 
 // --- 1. Classification, Reason, Commutation & Diagnostic Constants ---
 
 /// Symbolic constant (`0`) for `class pure` in the idempotence and rewind-promotion analyzer.
 idemp_class_pure() -> int = 0;
+
 /// Symbolic constant (`1`) for `class idempotent` in the idempotence and rewind-promotion analyzer.
 idemp_class_idempotent() -> int = 1;
+
 /// Symbolic constant (`2`) for `class non idempotent` in the idempotence and rewind-promotion analyzer.
 idemp_class_non_idempotent() -> int = 2;
 
 /// Symbolic constant (`0`) for `reason pure vacuous` in the idempotence and rewind-promotion analyzer.
 idemp_reason_pure_vacuous() -> int = 0;
+
 /// Symbolic constant (`1`) for `reason single idemp` in the idempotence and rewind-promotion analyzer.
 idemp_reason_single_idemp() -> int = 1;
+
 /// Symbolic constant (`2`) for `reason resource close` in the idempotence and rewind-promotion analyzer.
 idemp_reason_resource_close() -> int = 2;
+
 /// Symbolic constant (`3`) for `reason disjoint keys` in the idempotence and rewind-promotion analyzer.
 idemp_reason_disjoint_keys() -> int = 3;
+
 /// Symbolic constant (`4`) for `reason explicit contract` in the idempotence and rewind-promotion analyzer.
 idemp_reason_explicit_contract() -> int = 4;
+
 /// Symbolic constant (`5`) for `reason non idemp call` in the idempotence and rewind-promotion analyzer.
 idemp_reason_non_idemp_call() -> int = 5;
+
 /// Constant `reason_rmw_self_interference` (`6`) for the idempotence and rewind-promotion analyzer.
 idemp_reason_rmw_self_interference() -> int = 6;
+
 /// Constant `reason_overlapping_conflict` (`7`) for the idempotence and rewind-promotion analyzer.
 idemp_reason_overlapping_conflict() -> int = 7;
+
 /// Constant `reason_non_deterministic_args` (`8`) for the idempotence and rewind-promotion analyzer.
 idemp_reason_non_deterministic_args() -> int = 8;
+
 /// Constant `reason_unknown_conservative` (`9`) for the idempotence and rewind-promotion analyzer.
 idemp_reason_unknown_conservative() -> int = 9;
 
 /// Success status code (`0`) for the idempotence and rewind-promotion analyzer.
 idemp_ok() -> int = 0;
+
 /// Error status code (`-1`) indicating `speculation` in the idempotence and rewind-promotion analyzer.
 idemp_err_speculation() -> int = -1;
+
 /// Error status code (`-2`) indicating `zero trip hoist` in the idempotence and rewind-promotion analyzer.
 idemp_err_zero_trip_hoist() -> int = -2;
+
 /// Constant `err_concurrent_conflict` (`-3`) for the idempotence and rewind-promotion analyzer.
 idemp_err_concurrent_conflict() -> int = -3;
+
 /// Error status code (`-4`) indicating `non idemp retry` in the idempotence and rewind-promotion analyzer.
 idemp_err_non_idemp_retry() -> int = -4;
+
 /// Error status code (`-5`) indicating `non idemp hedge` in the idempotence and rewind-promotion analyzer.
 idemp_err_non_idemp_hedge() -> int = -5;
 
 /// Symbolic constant (`0`) for `commutes none` in the idempotence and rewind-promotion analyzer.
 idemp_commutes_none() -> int = 0;
+
 /// Symbolic constant (`1`) for `commutes distinct keys` in the idempotence and rewind-promotion analyzer.
 idemp_commutes_distinct_keys() -> int = 1;
+
 /// Symbolic constant (`2`) for `commutes keypath` in the idempotence and rewind-promotion analyzer.
 idemp_commutes_keypath() -> int = 2;
+
 /// Symbolic constant (`3`) for `commutes all` in the idempotence and rewind-promotion analyzer.
 idemp_commutes_all() -> int = 3;
 
 /// Returns constant `dce elide pure` (`0`) for the idempotence and rewind-promotion analyzer.
 idemp_dce_elide_pure() -> int = 0;
+
 /// Returns constant `dce keep effectful` (`1`) for the idempotence and rewind-promotion analyzer.
 idemp_dce_keep_effectful() -> int = 1;
 
 /// Returns constant `loop pure invariant` (`0`) for the idempotence and rewind-promotion analyzer.
 idemp_loop_pure_invariant() -> int = 0;
+
 /// Returns constant `loop coalesce single` (`1`) for the idempotence and rewind-promotion analyzer.
 idemp_loop_coalesce_single() -> int = 1;
+
 /// Returns constant `loop keep in loop` (`2`) for the idempotence and rewind-promotion analyzer.
 idemp_loop_keep_in_loop() -> int = 2;
 
 /// Returns constant `tier2 rewind` (`2`) for the idempotence and rewind-promotion analyzer.
 idemp_tier2_rewind() -> int = 2;
+
 /// Returns constant `tier3 non idemp` (`31`) for the idempotence and rewind-promotion analyzer.
 idemp_tier3_non_idemp() -> int = 31;
+
 /// Returns constant `tier3 prefix conflict` (`32`) for the idempotence and rewind-promotion analyzer.
 idemp_tier3_prefix_conflict() -> int = 32;
+
 /// Returns constant `tier3 deleted` (`33`) for the idempotence and rewind-promotion analyzer.
 idemp_tier3_deleted() -> int = 33;
+
 /// Returns constant `tier3 args changed` (`34`) for the idempotence and rewind-promotion analyzer.
 idemp_tier3_args_changed() -> int = 34;
+
 /// Returns constant `tier3 order changed` (`35`) for the idempotence and rewind-promotion analyzer.
 idemp_tier3_order_changed() -> int = 35;
 
 // --- 2. Core Data Types ---
 
 /// Data record for the idempotence and rewind-promotion (`IdempSummary`).
-struct IdempSummary {
-  writes_external: bool,
-  idempotent_write: bool,
-  reason: int,
-}
+struct IdempSummary { writes_external: bool, idempotent_write: bool, reason: int }
 
 /// Data record for the idempotence and rewind-promotion (`IdempOpNode`).
 struct IdempOpNode {
@@ -129,11 +152,7 @@ struct IdempFrameWrite {
 }
 
 /// Data record for the idempotence and rewind-promotion (`IdempRewindDecision`).
-struct IdempRewindDecision {
-  tier: int,
-  replayed_count: int,
-  offending_op_id: int,
-}
+struct IdempRewindDecision { tier: int, replayed_count: int, offending_op_id: int }
 
 /// Data record for the idempotence and rewind-promotion (`IdempCoalesceOut`).
 struct IdempCoalesceOut {
@@ -143,10 +162,9 @@ struct IdempCoalesceOut {
   coalesced_indices: [int],
 }
 
-/// Flat forward-ordered AST node for iterative O(|AST|) inference:
-/// kind: 0=Pure, 1=Read(port), 2=CallWrite(op, port, idemp, is_close, shadowed_local),
-///       3=BindTaint(sym_id, src_node), 4=NameRef(sym_id), 5=EnterLoop, 6=LeaveLoop,
-///       7=Return(src_node), 8=MutMethodWrite(port), 9=PushWrite(port, is_primed)
+/// Flat forward-ordered AST node for iterative O(|AST|) inference: kind: 0=Pure, 1=Read(port),
+/// 2=CallWrite(op, port, idemp, is_close, shadowed_local), 3=BindTaint(sym_id, src_node), 4=NameRef(sym_id),
+/// 5=EnterLoop, 6=LeaveLoop, 7=Return(src_node), 8=MutMethodWrite(port), 9=PushWrite(port, is_primed)
 struct IdempAstStep {
   kind: int,
   sym_or_op: int,
@@ -159,74 +177,87 @@ struct IdempAstStep {
 
 // --- 3. Dynamic Open-Addressed Hash Helpers (Zero Hardcoded Caps) ---
 
-local idemp_mask42() -> int = 4398046511103;
-local idemp_mix(a: int, b: int) -> int =
-  bitAnd(bitXor(bitAnd(a, idemp_mask42()), bitAnd(b, idemp_mask42())) * 1000003 + 1469598103, idemp_mask42());
+local idemp_mix(a: int, b: int) -> int = bitAnd(
+  bitXor(bitAnd(a, 4398046511103), bitAnd(b, 4398046511103)) * 1000003 + 1469598103,
+  4398046511103,
+);
+
+local idemp_sum(w: bool, id: bool, r: int) -> IdempSummary = IdempSummary(
+  writes_external: w,
+  idempotent_write: id,
+  reason: r,
+);
 
 local idemp_empty_ints() -> [int] = [];
-local idemp_get_int(xs: [int], i: int, dflt: int) -> int =
-  if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
 
-local idemp_fill_ints(n: int, v: int) -> [int] = loop {
-  initial i = 0; initial .out = idemp_empty_ints();
+local idemp_get_int(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
+
+local idemp_si(xs: [int], i: int, x: int) -> [int] = if i >= 0 && i < xs.len then (xs.set(i, x)
+  else #outOfBounds -> []) else xs;
+
+local idemp_fill_ints(n: int, v: int) -> [int] = loop i {
+  initial .out: [int] = [];
   while i < n;
-  out' = out.push(v); i' = i + 1;
+  out' = out.push(v);
 }.out;
 
 local idemp_next_pow2(min_sz: int) -> int = loop {
-  initial .p = 2; while p < min_sz; p' = p * 2;
+  initial .p = 2;
+  while p < min_sz;
+  p' = p * 2;
 }.p;
 
-local idemp_ht_find(keys: [int], mask: int, key_pos: int) -> int = loop {
-  initial p = bitAnd(idemp_mix(7919, key_pos), mask);
-  initial steps = 0; initial done = false; initial .found = -1;
-  while !done && steps <= mask;
-  k = idemp_get_int(keys, p, 0);
-  done' = k == 0 || k == key_pos;
-  found' = if k == key_pos { p } else { -1 };
-  p' = if k == 0 || k == key_pos { p } else { bitAnd(p + 1, mask) };
-  steps' = steps + 1;
-}.found;
-
-local idemp_ht_slot(keys: [int], mask: int, key_pos: int) -> (int, bool) = {
-  lp = loop {
-    initial .p = bitAnd(idemp_mix(7919, key_pos), mask);
-    initial .steps = 0; initial .done = false; initial .existed = false;
+local idemp_ht_slot(keys: [int], mask: int, key_pos: int) -> (int, bool) {
+  lp = loop steps {
+    initial .p, .done, .existed = (bitAnd(idemp_mix(7919, key_pos), mask), false, false);
     while !done && steps <= mask;
     k = idemp_get_int(keys, p, 0);
-    done' = k == 0 || k == key_pos;
-    existed' = k == key_pos;
-    p' = if k == 0 || k == key_pos { p } else { bitAnd(p + 1, mask) };
-    steps' = steps + 1;
+    if k == 0 || k == key_pos {
+      done' = true;
+      existed' = k == key_pos;
+    } else {
+      p' = bitAnd(p + 1, mask);
+    };
   };
   (lp.p, lp.existed)
-};
+}
+
+local idemp_ht_find(keys: [int], mask: int, key_pos: int) -> int {
+  s = idemp_ht_slot(keys, mask, key_pos);
+  if s[1] then s[0] else -1
+}
 
 local idemp_dummy_op() -> IdempOpNode = IdempOpNode(
-  op_id: 0, port_id: 0, has_key: false, key_id: 0, has_arg_digest: false, arg_digest: 0,
-  is_read: false, is_order_independent_read: false, is_write: false,
-  op_idempotent_write: true, is_resource_close: false, args_depend_on_prior_read: false,
-  args_deterministic: true, has_distinct_keys_proof: false, has_verified_contract: false,
+  op_id: 0,
+  port_id: 0,
+  has_key: false,
+  key_id: 0,
+  has_arg_digest: false,
+  arg_digest: 0,
+  is_read: false,
+  is_order_independent_read: false,
+  is_write: false,
+  op_idempotent_write: true,
+  is_resource_close: false,
+  args_depend_on_prior_read: false,
+  args_deterministic: true,
+  has_distinct_keys_proof: false,
+  has_verified_contract: false,
   is_barrier: false,
 );
 
-local idemp_get_op(ops: [IdempOpNode], i: int) -> IdempOpNode =
-  if i < 0 || i >= ops.len { idemp_dummy_op() }
-  else { ops[i] else #outOfBounds -> idemp_dummy_op() };
+local idemp_get_op(ops: [IdempOpNode], i: int) -> IdempOpNode = ops[i] else #outOfBounds -> idemp_dummy_op();
 
 // --- 4. Strictly O(|ops|) Normative Rule-2 Composition Analyzer ---
 
-local idemp_check_multi_disjoint(ops: [IdempOpNode], widxs: [int]) -> IdempSummary = {
+local idemp_check_multi_disjoint(ops: [IdempOpNode], widxs: [int]) -> IdempSummary {
   cap = idemp_next_pow2(widxs.len * 2 + 4);
   mask = cap - 1;
-  lp = loop {
-    initial .wi = 0; initial .conflict = false;
-    initial .pkeys = idemp_fill_ints(cap, 0);
-    initial .p_dk = idemp_fill_ints(cap, 0);
-    initial .p_first_idx = idemp_fill_ints(cap, -1);
-    initial .p_multi = idemp_fill_ints(cap, 0);
-    initial .pk_keys = idemp_fill_ints(cap, 0);
-    initial .pk_first_idx = idemp_fill_ints(cap, -1);
+  zc = idemp_fill_ints(cap, 0);
+  nc = idemp_fill_ints(cap, -1);
+  lp = loop wi {
+    initial .conflict, .pkeys, .p_dk, .p_first_idx = (false, zc, zc, nc);
+    initial .p_multi, .pk_keys, .pk_first_idx = (zc, zc, nc);
     while !conflict && wi < widxs.len;
     idx = idemp_get_int(widxs, wi, 0);
     w = idemp_get_op(ops, idx);
@@ -235,209 +266,234 @@ local idemp_check_multi_disjoint(ops: [IdempOpNode], widxs: [int]) -> IdempSumma
     pslot = ps[0];
     if ps[1] {
       first_w = idemp_get_op(ops, idemp_get_int(p_first_idx, pslot, 0));
-      all_dk = idemp_get_int(p_dk, pslot, 0) == 1 && w.has_distinct_keys_proof && w.has_key;
-      if all_dk {
+      if idemp_get_int(p_dk, pslot, 0) == 1 && w.has_distinct_keys_proof && w.has_key {
         pair_k = idemp_mix(port_k, w.key_id + 17) + 1;
         ks = idemp_ht_slot(pk_keys, mask, pair_k);
         if ks[1] {
           prev_w = idemp_get_op(ops, idemp_get_int(pk_first_idx, ks[0], 0));
-          dup_ok = prev_w.op_id == w.op_id && prev_w.has_arg_digest
-            && w.has_arg_digest && prev_w.arg_digest == w.arg_digest;
-          conflict' = !dup_ok;
-
+          conflict' = !(prev_w.op_id == w.op_id
+            && prev_w.has_arg_digest
+            && w.has_arg_digest
+            && prev_w.arg_digest == w.arg_digest);
         } else {
-          conflict' = false;
-
-          p_multi' = p_multi.set(pslot, 1) else #outOfBounds -> p_multi;
-          pk_keys' = pk_keys.set(ks[0], pair_k) else #outOfBounds -> pk_keys;
-          pk_first_idx' = pk_first_idx.set(ks[0], idx) else #outOfBounds -> pk_first_idx;
-        }
+          p_multi' = idemp_si(p_multi, pslot, 1);
+          pk_keys' = idemp_si(pk_keys, ks[0], pair_k);
+          pk_first_idx' = idemp_si(pk_first_idx, ks[0], idx);
+        };
       } else {
-        dup_ok = idemp_get_int(p_multi, pslot, 0) == 0
-          && first_w.has_key == w.has_key && first_w.key_id == w.key_id
-          && first_w.op_id == w.op_id && first_w.has_arg_digest
-          && w.has_arg_digest && first_w.arg_digest == w.arg_digest;
-        conflict' = !dup_ok;
-
-      }
+        conflict' = !(idemp_get_int(p_multi, pslot, 0) == 0
+          && first_w.has_key == w.has_key
+          && first_w.key_id == w.key_id
+          && first_w.op_id == w.op_id
+          && first_w.has_arg_digest
+          && w.has_arg_digest
+          && first_w.arg_digest == w.arg_digest);
+      };
     } else {
-      dk_bit = if w.has_distinct_keys_proof && w.has_key { 1 } else { 0 };
-      pair_k = idemp_mix(port_k, w.key_id + 17) + 1;
-      ks = if dk_bit == 1 { idemp_ht_slot(pk_keys, mask, pair_k) } else { (0, true) };
-      conflict' = false;
-      pkeys' = pkeys.set(pslot, port_k) else #outOfBounds -> pkeys;
-      p_dk' = p_dk.set(pslot, dk_bit) else #outOfBounds -> p_dk;
-      p_first_idx' = p_first_idx.set(pslot, idx) else #outOfBounds -> p_first_idx;
-
-      pk_keys' = if dk_bit == 1 { pk_keys.set(ks[0], pair_k) else #outOfBounds -> pk_keys } else { pk_keys };
-      pk_first_idx' = if dk_bit == 1 { pk_first_idx.set(ks[0],
-        idx) else #outOfBounds -> pk_first_idx } else { pk_first_idx };
+      dk_bit = if w.has_distinct_keys_proof && w.has_key then 1 else 0;
+      pkeys' = idemp_si(pkeys, pslot, port_k);
+      p_dk' = idemp_si(p_dk, pslot, dk_bit);
+      p_first_idx' = idemp_si(p_first_idx, pslot, idx);
+      if dk_bit == 1 {
+        pair_k = idemp_mix(port_k, w.key_id + 17) + 1;
+        ks = idemp_ht_slot(pk_keys, mask, pair_k);
+        pk_keys' = idemp_si(pk_keys, ks[0], pair_k);
+        pk_first_idx' = idemp_si(pk_first_idx, ks[0], idx);
+      };
     };
-    wi' = wi + 1;
   };
-  if lp.conflict {
-    IdempSummary(writes_external: true, idempotent_write: false, reason: idemp_reason_overlapping_conflict())
-  } else {
-    IdempSummary(writes_external: true, idempotent_write: true, reason: idemp_reason_disjoint_keys())
-  }
-};
+  idemp_sum(
+    true,
+    !lp.conflict,
+    if lp.conflict then idemp_reason_overlapping_conflict() else idemp_reason_disjoint_keys(),
+  )
+}
 
 /// Executes `compose sequence` in the idempotence and rewind-promotion analyzer returning [IdempSummary].
-idemp_compose_sequence(ops: [IdempOpNode]) -> IdempSummary = {
+idemp_compose_sequence(ops: [IdempOpNode]) -> IdempSummary {
   cap = idemp_next_pow2(ops.len * 2 + 4);
   mask = cap - 1;
-  lp = loop {
-    initial .i = 0; initial .err_reason = -1;
-    initial .widxs = idemp_empty_ints();
-    initial .read_ports = idemp_fill_ints(cap, 0);
-    initial .all_contract = true;
+  lp = loop i {
+    initial .err_reason, .widxs, .read_ports, .all_contract = (
+      -1,
+      idemp_empty_ints(),
+      idemp_fill_ints(cap, 0),
+      true,
+    );
     while err_reason < 0 && i < ops.len;
     op = idemp_get_op(ops, i);
     rp1 = if op.is_read && !op.is_order_independent_read {
       rs = idemp_ht_slot(read_ports, mask, op.port_id + 1);
-      read_ports.set(rs[0], op.port_id + 1) else #outOfBounds -> read_ports
+      idemp_si(read_ports, rs[0], op.port_id + 1)
     } else { read_ports };
-    step_err = if !op.is_write { -1 }
-      else if !op.op_idempotent_write { idemp_reason_non_idemp_call() }
-      else if !op.args_deterministic { idemp_reason_non_deterministic_args() }
-      else if op.args_depend_on_prior_read || idemp_ht_find(rp1, mask, op.port_id + 1) >= 0 {
-        idemp_reason_rmw_self_interference()
-      } else { -1 };
+    step_err = if !op.is_write { -1 } else if !op.op_idempotent_write {
+      idemp_reason_non_idemp_call()
+    } else if !op.args_deterministic {
+      idemp_reason_non_deterministic_args()
+    } else if op.args_depend_on_prior_read || idemp_ht_find(rp1, mask, op.port_id + 1) >= 0 {
+      idemp_reason_rmw_self_interference()
+    } else { -1 };
     err_reason' = step_err;
     read_ports' = rp1;
-    widxs' = if op.is_write && step_err < 0 { widxs.push(i) } else { widxs };
-    all_contract' = if op.is_write && step_err < 0 { all_contract && op.has_verified_contract }
-      else { all_contract };
-    i' = i + 1;
+    if op.is_write && step_err < 0 {
+      widxs' = widxs.push(i);
+      all_contract' = all_contract && op.has_verified_contract;
+    };
   };
-  if lp.err_reason >= 0 {
-    IdempSummary(writes_external: true, idempotent_write: false, reason: lp.err_reason)
-  } else if lp.widxs.len == 0 {
-    IdempSummary(writes_external: false, idempotent_write: true, reason: idemp_reason_pure_vacuous())
+  if lp.err_reason >= 0 { idemp_sum(true, false, lp.err_reason) } else if lp.widxs.len == 0 {
+    idemp_sum(false, true, idemp_reason_pure_vacuous())
   } else if lp.widxs.len == 1 {
     only = idemp_get_op(ops, idemp_get_int(lp.widxs, 0, 0));
-    IdempSummary(
-      writes_external: true, idempotent_write: true,
-      reason: if only.is_resource_close { idemp_reason_resource_close() }
-        else { idemp_reason_single_idemp() },
+    idemp_sum(
+      true,
+      true,
+      if only.is_resource_close then idemp_reason_resource_close() else idemp_reason_single_idemp(),
     )
-  } else if lp.all_contract {
-    IdempSummary(writes_external: true, idempotent_write: true, reason: idemp_reason_explicit_contract())
-  } else {
+  } else if lp.all_contract { idemp_sum(true, true, idemp_reason_explicit_contract()) } else {
     idemp_check_multi_disjoint(ops, lp.widxs)
   }
-};
+}
 
 // --- 5. Strictly O(|AST|) Forward-Eval Memoized AST Analyzer ---
 
+local idemp_ast_emit(ops: [IdempOpNode], st: IdempAstStep, ld: int, rdep: bool) -> [IdempOpNode] = if st.kind
+  == 1 {
+  ops.push(
+    idemp_dummy_op() with {
+      op_id = st.sym_or_op,
+      port_id = st.port_id,
+      is_read = true,
+      is_order_independent_read = st.flag_a,
+    },
+  )
+} else if st.kind == 2 || st.kind == 8 || st.kind == 9 && !st.flag_a {
+  ok_id = st.kind == 2 && ld == 0 && st.flag_a && !st.flag_b;
+  ops.push(
+    idemp_dummy_op() with {
+      op_id = st.sym_or_op,
+      port_id = st.port_id,
+      is_write = true,
+      op_idempotent_write = ok_id,
+      is_resource_close = ok_id && st.sym_or_op == 999,
+      args_depend_on_prior_read = rdep,
+    },
+  )
+} else { ops };
+
 /// Executes `analyze ast` in the idempotence and rewind-promotion analyzer returning [IdempSummary].
-idemp_analyze_ast(steps: [IdempAstStep], fn_writes_external: bool, fn_declared_idemp: bool) -> IdempSummary =
-  if !fn_writes_external {
-    IdempSummary(writes_external: false, idempotent_write: true, reason: idemp_reason_pure_vacuous())
-  } else if fn_declared_idemp {
-    IdempSummary(writes_external: true, idempotent_write: true, reason: idemp_reason_explicit_contract())
-  } else {
-    cap = idemp_next_pow2(steps.len * 2 + 4);
-    mask = cap - 1;
-    lp = loop {
-      initial .i = 0; initial .loop_depth = 0;
-      initial .tainted_nodes = idemp_fill_ints(steps.len + 1, 0);
-      initial .tainted_syms = idemp_fill_ints(cap, 0);
-      initial .ops: [IdempOpNode] = [];
-      while i < steps.len;
-      st = steps[i] else #outOfBounds -> IdempAstStep(kind: 0, sym_or_op: 0, port_id: 0, src_a: -1, src_b: -1,
-        flag_a: false, flag_b: false);
-      ta = if st.src_a >= 0 { idemp_get_int(tainted_nodes, st.src_a, 0) == 1 } else { false };
-      tb = if st.src_b >= 0 { idemp_get_int(tainted_nodes, st.src_b, 0) == 1 } else { false };
-      is_tainted = if st.kind == 1 { !st.flag_a }
-        else if st.kind == 4 { idemp_ht_find(tainted_syms, mask, st.sym_or_op + 1) >= 0 }
-        else { ta || tb };
-      tn1 = if is_tainted { tainted_nodes.set(i,
-        1) else #outOfBounds -> tainted_nodes } else { tainted_nodes };
-      ts1 = if st.kind == 3 && ta {
-        slot = idemp_ht_slot(tainted_syms, mask, st.sym_or_op + 1);
-        tainted_syms.set(slot[0], st.sym_or_op + 1) else #outOfBounds -> tainted_syms
-      } else { tainted_syms };
-      ops1 = if st.kind == 1 {
-        ops.push(idemp_dummy_op() with { op_id = st.sym_or_op, port_id = st.port_id, is_read = true,
-          is_order_independent_read = st.flag_a })
-      } else if st.kind == 2 {
-        ok_idemp = loop_depth == 0 && st.flag_a && !st.flag_b;
-        ops.push(idemp_dummy_op() with {
-          op_id = st.sym_or_op, port_id = st.port_id, is_write = true,
-          op_idempotent_write = ok_idemp, is_resource_close = ok_idemp && st.sym_or_op == 999,
-          args_depend_on_prior_read = ta || tb,
-        })
-      } else if st.kind == 8 {
-        ops.push(idemp_dummy_op() with { op_id = st.sym_or_op, port_id = st.port_id, is_write = true,
-          op_idempotent_write = false, args_depend_on_prior_read = ta || tb })
-      } else if st.kind == 9 && !st.flag_a {
-        ops.push(idemp_dummy_op() with { op_id = st.sym_or_op, port_id = st.port_id, is_write = true,
-          op_idempotent_write = false, args_depend_on_prior_read = ta || tb })
-      } else { ops };
-      loop_depth' = if st.kind == 5 { loop_depth + 1 }
-        else if st.kind == 6 && loop_depth > 0 { loop_depth - 1 }
-        else { loop_depth };
-      tainted_nodes' = tn1;
-      tainted_syms' = ts1;
-      ops' = ops1;
-      i' = i + 1;
+idemp_analyze_ast(
+  steps: [IdempAstStep],
+  fn_writes_external: bool,
+  fn_declared_idemp: bool,
+) -> IdempSummary = if !fn_writes_external {
+  idemp_sum(false, true, idemp_reason_pure_vacuous())
+} else if fn_declared_idemp { idemp_sum(true, true, idemp_reason_explicit_contract()) } else {
+  cap = idemp_next_pow2(steps.len * 2 + 4);
+  mask = cap - 1;
+  dummy_s = IdempAstStep(
+    kind: 0,
+    sym_or_op: 0,
+    port_id: 0,
+    src_a: -1,
+    src_b: -1,
+    flag_a: false,
+    flag_b: false,
+  );
+  lp = loop i {
+    initial loop_depth, .tainted_nodes, .tainted_syms = (
+      0,
+      idemp_fill_ints(steps.len + 1, 0),
+      idemp_fill_ints(cap, 0),
+    );
+    initial .ops: [IdempOpNode] = [];
+    while i < steps.len;
+    st = steps[i] else #outOfBounds -> dummy_s;
+    ta = st.src_a >= 0 && idemp_get_int(tainted_nodes, st.src_a, 0) == 1;
+    tb = st.src_b >= 0 && idemp_get_int(tainted_nodes, st.src_b, 0) == 1;
+    is_tainted = if st.kind == 1 then !st.flag_a else if st.kind == 4 then idemp_ht_find(
+      tainted_syms,
+      mask,
+      st.sym_or_op + 1,
+    )
+      >= 0 else ta || tb;
+    if is_tainted {
+      tainted_nodes' = idemp_si(tainted_nodes, i, 1);
     };
-    res = idemp_compose_sequence(lp.ops);
-    if !res.writes_external {
-      IdempSummary(writes_external: true, idempotent_write: false,
-        reason: idemp_reason_unknown_conservative())
-    } else { res }
+    if st.kind == 3 && ta {
+      slot = idemp_ht_slot(tainted_syms, mask, st.sym_or_op + 1);
+      tainted_syms' = idemp_si(tainted_syms, slot[0], st.sym_or_op + 1);
+    };
+    ops' = idemp_ast_emit(ops, st, loop_depth, ta || tb);
+    if st.kind == 5 {
+      loop_depth' = loop_depth + 1;
+    } else if st.kind == 6 && loop_depth > 0 {
+      loop_depth' = loop_depth - 1;
+    };
   };
+  res = idemp_compose_sequence(lp.ops);
+  if !res.writes_external then idemp_sum(true, false, idemp_reason_unknown_conservative()) else res
+};
 
 // --- 6. Zero-Alloc O(1) Classifiers, §3 Rejections & §4 Exploitations ---
 
 /// Executes `classify o1` on [s] in the idempotence and rewind-promotion analyzer returning `int`.
-idemp_classify_o1(s: IdempSummary) -> int =
-  if !s.writes_external { idemp_class_pure() }
-  else if s.idempotent_write { idemp_class_idempotent() }
-  else { idemp_class_non_idempotent() };
+idemp_classify_o1(s: IdempSummary) -> int = if !s.writes_external {
+  idemp_class_pure()
+} else if s.idempotent_write { idemp_class_idempotent() } else { idemp_class_non_idempotent() };
 
 /// Executes `check speculation` on [s] in the idempotence and rewind-promotion analyzer returning `int`.
-idemp_check_speculation(s: IdempSummary) -> int =
-  if !s.writes_external { idemp_ok() } else { idemp_err_speculation() };
+idemp_check_speculation(
+  s: IdempSummary,
+) -> int = if !s.writes_external then idemp_ok() else idemp_err_speculation();
 
 /// Executes `check dce` on [s] in the idempotence and rewind-promotion analyzer returning `int`.
-idemp_check_dce(s: IdempSummary) -> int =
-  if !s.writes_external { idemp_dce_elide_pure() } else { idemp_dce_keep_effectful() };
+idemp_check_dce(
+  s: IdempSummary,
+) -> int = if !s.writes_external then idemp_dce_elide_pure() else idemp_dce_keep_effectful();
 
 /// Executes `check loop hoist` in the idempotence and rewind-promotion analyzer returning `int`.
-idemp_check_loop_hoist(s: IdempSummary, trip_min: int, inv_args: bool, conflict: bool,
-  unguarded: bool) -> int =
-  if !s.writes_external { idemp_loop_pure_invariant() }
-  else if trip_min <= 0 {
-    if unguarded { idemp_err_zero_trip_hoist() } else { idemp_loop_keep_in_loop() }
-  } else if s.idempotent_write && inv_args && !conflict { idemp_loop_coalesce_single() }
-  else { idemp_loop_keep_in_loop() };
+idemp_check_loop_hoist(
+  s: IdempSummary,
+  trip_min: int,
+  inv_args: bool,
+  conflict: bool,
+  unguarded: bool,
+) -> int = if !s.writes_external { idemp_loop_pure_invariant() } else if trip_min <= 0 {
+  if unguarded then idemp_err_zero_trip_hoist() else idemp_loop_keep_in_loop()
+} else if s.idempotent_write && inv_args && !conflict { idemp_loop_coalesce_single() } else {
+  idemp_loop_keep_in_loop()
+};
 
 /// Executes `check concurrent` in the idempotence and rewind-promotion analyzer returning `int`.
-idemp_check_concurrent(port_a: int, comm_a: int, has_ka: bool, ka: int, port_b: int, comm_b: int,
-  has_kb: bool, kb: int) -> int =
-  if port_a != port_b { idemp_ok() }
-  else if (comm_a == idemp_commutes_all() || comm_a == idemp_commutes_keypath())
-    && (comm_b == idemp_commutes_all() || comm_b == idemp_commutes_keypath())
-  { idemp_ok() }
-  else if comm_a == idemp_commutes_distinct_keys() && comm_b == idemp_commutes_distinct_keys()
-    && has_ka && has_kb && ka != kb
-  { idemp_ok() }
-  else { idemp_err_concurrent_conflict() };
+idemp_check_concurrent(
+  port_a: int,
+  comm_a: int,
+  has_ka: bool,
+  ka: int,
+  port_b: int,
+  comm_b: int,
+  has_kb: bool,
+  kb: int,
+) -> int = if port_a != port_b { idemp_ok() } else if comm_a is int[2..=3] && comm_b is int[2..=3] {
+  idemp_ok()
+} else if comm_a == idemp_commutes_distinct_keys()
+  && comm_b == idemp_commutes_distinct_keys()
+  && has_ka
+  && has_kb
+  && ka != kb { idemp_ok() } else { idemp_err_concurrent_conflict() };
 
 /// Executes `check retry or hedge` in the idempotence and rewind-promotion analyzer returning `int`.
-idemp_check_retry_or_hedge(s: IdempSummary, is_hedge: bool, has_key: bool) -> int =
-  if !s.writes_external || s.idempotent_write || has_key { idemp_ok() }
-  else if is_hedge { idemp_err_non_idemp_hedge() }
-  else { idemp_err_non_idemp_retry() };
+idemp_check_retry_or_hedge(s: IdempSummary, is_hedge: bool, has_key: bool) -> int = if !s.writes_external
+  || s.idempotent_write
+  || has_key { idemp_ok() } else if is_hedge { idemp_err_non_idemp_hedge() } else {
+  idemp_err_non_idemp_retry()
+};
 
 /// Executes `certify recovery` in the idempotence and rewind-promotion analyzer returning `(bool, bool)`.
-idemp_certify_recovery(primary: IdempOpNode, recovery: IdempOpNode) -> (bool, bool) =
-  if !primary.args_deterministic || !recovery.args_deterministic { (false, false) }
-  else {
-    comp = idemp_compose_sequence([primary, recovery]);
-    (comp.idempotent_write,
-      comp.idempotent_write && (primary.is_resource_close || recovery.is_resource_close))
-  };
+idemp_certify_recovery(primary: IdempOpNode, recovery: IdempOpNode) -> (
+  bool,
+  bool,
+) = if !primary.args_deterministic || !recovery.args_deterministic { (false, false) } else {
+  comp = idemp_compose_sequence([primary, recovery]);
+  (comp.idempotent_write, comp.idempotent_write && (primary.is_resource_close || recovery.is_resource_close))
+};

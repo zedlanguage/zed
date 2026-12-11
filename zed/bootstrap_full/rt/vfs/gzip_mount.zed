@@ -28,9 +28,8 @@ local vfg_open_core(root: VfsSlice, target: Vec(int), a: VfsAllowance, max_entri
         } else {
           resv = vfsc_reserve_inflated(ent[1], gz.out.len, 0, rd[1].len);
           if resv[0] != 0 {
-            be = if resv[0] == vfsc_err_budget_ratio() { vfs_err_budget_ratio() } else {
-              vfs_err_budget_inflated()
-            };
+            be = if resv[0]
+              == vfsc_err_budget_ratio() then vfs_err_budget_ratio() else vfs_err_budget_inflated();
             (be, root, a, false)
           } else {
             tar_slice = vfs_slice_from_bytes(gz.out, root.backing_id * 31 + 7);

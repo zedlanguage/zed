@@ -1,28 +1,22 @@
-//! Self-hosted pure-Zed Provenance-Coned Perceus RC Reconciliation, Schema
-//! Migration & Cooperative Safepoint 4-Tier Stack Recovery
-//! (`zed/bootstrap_full/compiler/live_patch/reconcile.zed`).
+//! Self-hosted pure-Zed Provenance-Coned Perceus RC Reconciliation, Schema Migration & Cooperative Safepoint
+//! 4-Tier Stack Recovery (`zed/bootstrap_full/compiler/live_patch/reconcile.zed`).
 //!
 //! Complements `live_patch.zed`, porting
 //! `crates/zed-driver/src/live_patch/{reconcile,migrate,stack_osr,recovery}.rs`:
-//! - O(|dirty_cone|) memo/closure/retained-handle reconciliation indexed by
-//!   producer slot (Clean values untouched in O(1)) with content-digest early
-//!   cutoff and exact Perceus zero-leak balance (`live_rc_objects == 0`).
-//! - Fail-closed structural record `LpSchemaMigratePlan` checking duplicate target
-//!   field names, subtype compatibility (`old <: new`), and `Int <: target_ty` on
-//!   default fields without leaking Perceus RC words on error.
-//! - O(1) zero-alloc cooperative `lp_poll_safepoint_o1` and 4-tier stack recovery
-//!   honoring Chapter 5.9 `idempotentWrite` strict-prefix Tier-2 promotion vs
-//!   Tier-3 Policy-A deferred epoch pinning (before retired page reclamation!).
+//! - O(|dirty_cone|) memo/closure/retained-handle reconciliation indexed by producer slot (Clean values
+//!   untouched in O(1)) with content-digest early cutoff and exact Perceus zero-leak balance
+//!   (`live_rc_objects == 0`).
+//! - Fail-closed structural record `LpSchemaMigratePlan` checking duplicate target field names, subtype
+//!   compatibility (`old <: new`), and `Int <: target_ty` on default fields without leaking Perceus RC words
+//!   on error.
+//! - O(1) zero-alloc cooperative `lp_poll_safepoint_o1` and 4-tier stack recovery honoring Chapter 5.9
+//!   `idempotentWrite` strict-prefix Tier-2 promotion vs Tier-3 Policy-A deferred epoch pinning (before
+//!   retired page reclamation!).
 
 // --- 1. Value Store, Schema Migration & Stack Recovery Types ---
 
 /// Data record for the live-patch (`LpMemoCell`).
-struct LpMemoCell {
-  val_id: int,
-  producer_slot: int,
-  val_digest: int,
-  rc_alive: bool,
-}
+struct LpMemoCell { val_id: int, producer_slot: int, val_digest: int, rc_alive: bool }
 
 /// Data record for the live-patch (`LpValueStore`).
 struct LpValueStore {
@@ -37,29 +31,13 @@ struct LpValueStore {
 }
 
 /// Data record for the live-patch (`LpSchemaField`).
-struct LpSchemaField {
-  field_id: int,
-  ty_tag: int,
-  union_mask: int,
-  has_default_int: bool,
-  default_int: int,
-}
+struct LpSchemaField { field_id: int, ty_tag: int, union_mask: int, has_default_int: bool, default_int: int }
 
 /// Data record for the live-patch (`LpRecordFieldVal`).
-struct LpRecordFieldVal {
-  field_id: int,
-  ty_tag: int,
-  union_mask: int,
-  val_int: int,
-}
+struct LpRecordFieldVal { field_id: int, ty_tag: int, union_mask: int, val_int: int }
 
 /// Data record for the live-patch carrying lp migrate out (`ok`, `err`, `fields`, `live_rc_after`).
-struct LpMigrateOut {
-  ok: bool,
-  err: int,
-  fields: [LpRecordFieldVal],
-  live_rc_after: int,
-}
+struct LpMigrateOut { ok: bool, err: int, fields: [LpRecordFieldVal], live_rc_after: int }
 
 /// Data record for the live-patch (`LpFrameWrite`).
 struct LpFrameWrite {
@@ -101,118 +79,155 @@ struct LpRecoveryOut {
 
 // --- 2. Safe Helpers ---
 
-local lp_dummy_cell() -> LpMemoCell = LpMemoCell(val_id: -1, producer_slot: -1, val_digest: 0,
-  rc_alive: false);
-local lp_get_cell(cells: [LpMemoCell], idx: int) -> LpMemoCell =
-  if idx < 0 || idx >= cells.len { lp_dummy_cell() }
-  else { cells[idx] else #outOfBounds -> lp_dummy_cell() };
+local lp_empty_cells() -> [LpMemoCell] = [];
+
+local lp_dummy_cell() -> LpMemoCell = LpMemoCell(
+  val_id: -1,
+  producer_slot: -1,
+  val_digest: 0,
+  rc_alive: false,
+);
+
+local lp_get_cell(cells: [LpMemoCell], idx: int) -> LpMemoCell = cells[idx]
+  else #outOfBounds -> lp_dummy_cell();
+
+local lp_set_cell(cells: [LpMemoCell], idx: int, x: LpMemoCell) -> [LpMemoCell] = if idx >= 0
+  && idx < cells.len then (cells.set(idx, x) else #outOfBounds -> lp_empty_cells()) else cells;
 
 local lp_dummy_frame() -> LpLiveFrame = LpLiveFrame(
-  fn_slot: -1, pinned_epoch: 1, zir_pc: 0, port_log_cursor: 0, has_osr_proof: false,
-  osr_skeleton_ok: false, osr_handles_ok: false, osr_local_ty_ok: false,
-  osr_target_pc: 0, write_start: 0, write_len: 0,
+  fn_slot: -1,
+  pinned_epoch: 1,
+  zir_pc: 0,
+  port_log_cursor: 0,
+  has_osr_proof: false,
+  osr_skeleton_ok: false,
+  osr_handles_ok: false,
+  osr_local_ty_ok: false,
+  osr_target_pc: 0,
+  write_start: 0,
+  write_len: 0,
 );
 
-local lp_get_frame(fs: [LpLiveFrame], idx: int) -> LpLiveFrame =
-  if idx < 0 || idx >= fs.len { lp_dummy_frame() }
-  else { fs[idx] else #outOfBounds -> lp_dummy_frame() };
+local lp_get_frame(fs: [LpLiveFrame], idx: int) -> LpLiveFrame = fs[idx]
+  else #outOfBounds -> lp_dummy_frame();
 
 local lp_dummy_fw() -> LpFrameWrite = LpFrameWrite(
-  op_id: -1, arg_digest: 0, idempotent_write: false,
-  has_key: false, key_id: 0, has_distinct_keys_proof: false,
+  op_id: -1,
+  arg_digest: 0,
+  idempotent_write: false,
+  has_key: false,
+  key_id: 0,
+  has_distinct_keys_proof: false,
 );
 
-local lp_get_fw(ws: [LpFrameWrite], idx: int) -> LpFrameWrite =
-  if idx < 0 || idx >= ws.len { lp_dummy_fw() }
-  else { ws[idx] else #outOfBounds -> lp_dummy_fw() };
+local lp_get_fw(ws: [LpFrameWrite], idx: int) -> LpFrameWrite = ws[idx] else #outOfBounds -> lp_dummy_fw();
 
 // --- 3. O(|dirty_cone|) Provenance-Coned Perceus RC Reconciliation ---
 
 /// Implements `lp_reconcile_dirty_cone` for the live-patch transactional reconciler and diff engine.
-lp_reconcile_dirty_cone(store: LpValueStore, dirty_slots: [int], salt: int) -> LpValueStore = {
-  lp = loop {
-    initial .si = 0; initial .cells = store.cells;
-    initial .recomp = 0; initial .cutoffs = 0; initial .touched = 0;
+lp_reconcile_dirty_cone(store: LpValueStore, dirty_slots: [int], salt: int) -> LpValueStore {
+  lp = loop si {
+    initial .cells, .recomp, .cutoffs, .touched = (store.cells, 0, 0, 0);
     while si < dirty_slots.len;
     sid = lp_get_int(dirty_slots, si, -1);
     start = lp_get_int(store.slot_cell_start, sid, 0);
     clen = lp_get_int(store.slot_cell_len, sid, 0);
-    inner = loop {
-      initial .j = 0; initial .c_in = cells; initial .r_in = recomp; initial .e_in = cutoffs;
-      initial .t_in = touched;
+    inner = loop j {
+      initial .c_in, .r_in, .e_in, .t_in = (cells, recomp, cutoffs, touched);
       while j < clen;
       cid = lp_get_int(store.cells_by_slot, start + j, -1);
       cell = lp_get_cell(c_in, cid);
-      valid = cell.val_id >= 0 && cell.rc_alive;
-      new_dig = if salt == 0 { cell.val_digest } else { lp_mix(cell.val_digest, salt + cell.val_id) + 1 };
-      unchanged = valid && new_dig == cell.val_digest;
-      c_in' = if valid && !unchanged {
-        c_in.set(cid, cell with { val_digest = new_dig }) else #outOfBounds -> c_in
-      } else { c_in };
-      r_in' = if valid && !unchanged { r_in + 1 } else { r_in };
-      e_in' = if unchanged { e_in + 1 } else { e_in };
-      t_in' = if valid { t_in + 1 } else { t_in };
-      j' = j + 1;
+      if cell.val_id >= 0 && cell.rc_alive {
+        new_dig = if salt == 0 then cell.val_digest else lp_mix(cell.val_digest, salt + cell.val_id) + 1;
+        t_in' = t_in + 1;
+        if new_dig == cell.val_digest {
+          e_in' = e_in + 1;
+        } else {
+          c_in' = lp_set_cell(c_in, cid, cell with { val_digest = new_dig });
+          r_in' = r_in + 1;
+        };
+      };
     };
-    cells' = inner.c_in; recomp' = inner.r_in; cutoffs' = inner.e_in; touched' = inner.t_in;
-    si' = si + 1;
+    cells' = inner.c_in;
+    recomp' = inner.r_in;
+    cutoffs' = inner.e_in;
+    touched' = inner.t_in;
   };
-  clean = if store.cells.len > lp.touched { store.cells.len - lp.touched } else { 0 };
+  clean = if store.cells.len > lp.touched then store.cells.len - lp.touched else 0;
   store with {
     cells = lp.cells,
     reused_clean = store.reused_clean + clean,
     recomputed_dirty = store.recomputed_dirty + lp.recomp,
     early_cutoffs = store.early_cutoffs + lp.cutoffs,
   }
-};
+}
 
 /// Implements `lp_shutdown_store` for the live-patch transactional reconciler and diff engine.
-lp_shutdown_store(store: LpValueStore) -> LpValueStore = {
-  lp = loop {
-    initial .i = 0; initial .cells = store.cells; initial .live = store.live_rc_objects;
+lp_shutdown_store(store: LpValueStore) -> LpValueStore {
+  lp = loop i {
+    initial .cells, .live = (store.cells, store.live_rc_objects);
     while i < cells.len;
     c = lp_get_cell(cells, i);
-    cells' = if c.rc_alive { cells.set(i,
-      c with { rc_alive = false }) else #outOfBounds -> cells } else { cells };
-    live' = if c.rc_alive && live > 0 { live - 1 } else { live };
-    i' = i + 1;
+    if c.rc_alive {
+      cells' = lp_set_cell(cells, i, c with { rc_alive = false });
+      if live > 0 {
+        live' = live - 1;
+      };
+    };
   };
   store with { cells = lp.cells, live_rc_objects = lp.live }
-};
+}
 
 // --- 4. O(F) Fail-Closed Structural Schema Migration (Zero RC Leaks) ---
 
-local lp_build_old_field_index(fields: [LpRecordFieldVal]) -> ([int], [int], int) = {
+local lp_ht_slot(keys: [int], mask: int, key_pos: int) -> (int, bool) {
+  lp = loop steps {
+    initial .p, done, .existed = (bitAnd(lp_mix(6133, key_pos), mask), false, false);
+    while !done && steps <= mask;
+    k = lp_get_int(keys, p, 0);
+    if k == 0 || k == key_pos {
+      done' = true;
+      existed' = k == key_pos;
+    } else {
+      p' = bitAnd(p + 1, mask);
+    };
+  };
+  (lp.p, lp.existed)
+}
+
+local lp_build_old_field_index(fields: [LpRecordFieldVal]) -> ([int], [int], int) {
   cap = lp_next_pow2(fields.len * 2 + 4);
   mask = cap - 1;
   dummy_rv = LpRecordFieldVal(field_id: -1, ty_tag: 0, union_mask: 0, val_int: 0);
-  lp = loop {
-    initial .i = 0; initial .ks = lp_fill_ints(cap, 0); initial .vs = lp_fill_ints(cap, -1);
+  lp = loop i {
+    initial .ks, .vs = (lp_fill_ints(cap, 0), lp_fill_ints(cap, -1));
     while i < fields.len;
     f = fields[i] else #outOfBounds -> dummy_rv;
-    fk = f.field_id + 1;
-    ps = lp_ht_slot(ks, mask, fk);
-    ks' = if f.field_id >= 0 && !ps[1] { ks.set(ps[0], fk) else #outOfBounds -> ks } else { ks };
-    vs' = if f.field_id >= 0 && !ps[1] { vs.set(ps[0], i) else #outOfBounds -> vs } else { vs };
-    i' = i + 1;
+    if f.field_id >= 0 {
+      fk = f.field_id + 1;
+      ps = lp_ht_slot(ks, mask, fk);
+      if !ps[1] {
+        ks' = lp_si(ks, ps[0], fk);
+        vs' = lp_si(vs, ps[0], i);
+      };
+    };
   };
   (lp.ks, lp.vs, mask)
-};
+}
 
 /// Implements `lp_migrate_record` for the live-patch transactional reconciler and diff engine.
 lp_migrate_record(
   old_fields: [LpRecordFieldVal],
   target_schema: [LpSchemaField],
   live_rc_before: int,
-) -> LpMigrateOut = {
+) -> LpMigrateOut {
   cap = lp_next_pow2(target_schema.len * 2 + 4);
   mask = cap - 1;
   oidx = lp_build_old_field_index(old_fields);
   dummy_sf = LpSchemaField(field_id: -1, ty_tag: 0, union_mask: 0, has_default_int: false, default_int: 0);
   dummy_rv = LpRecordFieldVal(field_id: -1, ty_tag: 0, union_mask: 0, val_int: 0);
-  lp = loop {
-    initial .i = 0; initial .ok = true;
-    initial .seen = lp_fill_ints(cap, 0);
+  lp = loop i {
+    initial .ok, seen = (true, lp_fill_ints(cap, 0));
     initial .out_fields: [LpRecordFieldVal] = [];
     while ok && i < target_schema.len;
     sf = target_schema[i] else #outOfBounds -> dummy_sf;
@@ -221,256 +236,265 @@ lp_migrate_record(
     if ps[1] || sf.field_id < 0 {
       ok' = false;
     } else {
-      nseen = seen.set(ps[0], fk) else #outOfBounds -> seen;
+      seen' = lp_si(seen, ps[0], fk);
       op = lp_ht_slot(oidx[0], oidx[2], fk);
-      old_idx = if op[1] { lp_get_int(oidx[1], op[0], -1) } else { -1 };
+      old_idx = if op[1] then lp_get_int(oidx[1], op[0], -1) else -1;
       if old_idx >= 0 {
         of = old_fields[old_idx] else #outOfBounds -> dummy_rv;
         sub_ok = lp_field_is_subtype(of.ty_tag, sf.ty_tag, of.union_mask, sf.union_mask);
         ok' = sub_ok;
-        seen' = nseen;
-        out_fields' = if sub_ok {
-          out_fields.push(LpRecordFieldVal(field_id: sf.field_id, ty_tag: sf.ty_tag,
-            union_mask: sf.union_mask, val_int: of.val_int))
-        } else { out_fields };
+        if sub_ok {
+          out_fields' = out_fields.push(lp_rfv(sf, of.val_int));
+        };
       } else if sf.has_default_int && lp_field_is_subtype(lp_ty_int(), sf.ty_tag, 0, sf.union_mask) {
-        ok' = true;
-        seen' = nseen;
-        out_fields' = out_fields.push(LpRecordFieldVal(field_id: sf.field_id, ty_tag: sf.ty_tag,
-          union_mask: sf.union_mask, val_int: sf.default_int));
+        out_fields' = out_fields.push(lp_rfv(sf, sf.default_int));
       } else {
-        ok' = false; seen' = nseen;
-      }
+        ok' = false;
+      };
     };
-    i' = i + 1;
   };
-  if !lp.ok {
-    LpMigrateOut(ok: false, err: lp_err_incompatible_schema(), fields: old_fields,
-      live_rc_after: live_rc_before)
-  } else {
-    next_live = live_rc_before - old_fields.len + lp.out_fields.len;
-    LpMigrateOut(ok: true, err: lp_ok(), fields: lp.out_fields, live_rc_after: next_live)
-  }
-};
+  LpMigrateOut(
+    ok: lp.ok,
+    err: if lp.ok then lp_ok() else lp_err_incompatible_schema(),
+    fields: if lp.ok then lp.out_fields else old_fields,
+    live_rc_after: if lp.ok then live_rc_before - old_fields.len + lp.out_fields.len else live_rc_before,
+  )
+}
 
 // --- 5. O(1) Safepoint Barrier & O(|frames| + |dirty|) 4-Tier Stack Recovery ---
 
 /// Executes `poll safepoint o1` in the live-patch transactional reconciler and diff engine returning `int`.
-lp_poll_safepoint_o1(pause_requested: bool, epoch: int) -> int =
-  if pause_requested { epoch } else { 0 };
+lp_poll_safepoint_o1(pause_requested: bool, epoch: int) -> int = if pause_requested then epoch else 0;
 
-local lp_build_slot_set(slots: [int]) -> ([int], int) = {
+local lp_build_slot_set(slots: [int]) -> ([int], int) {
   cap = lp_next_pow2(slots.len * 2 + 4);
   mask = cap - 1;
-  ks = loop {
-    initial i = 0; initial .tab = lp_fill_ints(cap, 0);
+  ks = loop i {
+    initial .tab = lp_fill_ints(cap, 0);
     while i < slots.len;
     s = lp_get_int(slots, i, -1);
-    ps = if s >= 0 { lp_ht_slot(tab, mask, s + 1) } else { (0, true) };
-    tab' = if s >= 0 && !ps[1] { tab.set(ps[0], s + 1) else #outOfBounds -> tab } else { tab };
-    i' = i + 1;
+    if s >= 0 {
+      ps = lp_ht_slot(tab, mask, s + 1);
+      if !ps[1] {
+        tab' = lp_si(tab, ps[0], s + 1);
+      };
+    };
   }.tab;
   (ks, mask)
-};
+}
 
-local lp_in_slot_set(keys: [int], mask: int, slot: int) -> bool =
-  if slot < 0 { false } else { lp_ht_slot(keys, mask, slot + 1)[1] };
+local lp_in_slot_set(keys: [int], mask: int, slot: int) -> bool = if slot < 0 then false else lp_ht_slot(
+  keys,
+  mask,
+  slot + 1,
+)[1];
 
-local lp_find_outermost_overlap_set(frames: [LpLiveFrame], dkeys: [int], dmask: int) -> int = loop {
-  initial i = 0; initial .k = -1;
+local lp_find_outermost_overlap_set(frames: [LpLiveFrame], dkeys: [int], dmask: int) -> int = loop i {
+  initial .k = -1;
   while k < 0 && i < frames.len;
-  f = lp_get_frame(frames, i);
-  k' = if lp_in_slot_set(dkeys, dmask, f.fn_slot) { i } else { -1 };
-  i' = i + 1;
+  if lp_in_slot_set(dkeys, dmask, lp_get_frame(frames, i).fn_slot) {
+    k' = i;
+  };
 }.k;
 
 /// Implements `lp_find_outermost_overlap` for the live-patch transactional reconciler and diff engine.
-lp_find_outermost_overlap(frames: [LpLiveFrame], dirty_slots: [int]) -> int = {
+lp_find_outermost_overlap(frames: [LpLiveFrame], dirty_slots: [int]) -> int {
   ds = lp_build_slot_set(dirty_slots);
   lp_find_outermost_overlap_set(frames, ds[0], ds[1])
-};
+}
 
-local lp_ht_slot(keys: [int], mask: int, key_pos: int) -> (int, bool) = {
-  lp = loop {
-    initial .p = bitAnd(lp_mix(6133, key_pos), mask);
-    initial .steps = 0; initial .done = false; initial .existed = false;
-    while !done && steps <= mask;
-    k = lp_get_int(keys, p, 0);
-    done' = k == 0 || k == key_pos;
-    existed' = k == key_pos;
-    p' = if k == 0 || k == key_pos { p } else { bitAnd(p + 1, mask) };
-    steps' = steps + 1;
-  };
-  (lp.p, lp.existed)
-};
-
-local lp_collect_suffix_writes(frames: [LpLiveFrame], k_star: int,
-  committed: [LpFrameWrite]) -> [LpFrameWrite] = loop {
-  initial fi = k_star; initial .out: [LpFrameWrite] = [];
+local lp_collect_suffix_writes(
+  frames: [LpLiveFrame],
+  k_star: int,
+  committed: [LpFrameWrite],
+) -> [LpFrameWrite] = loop {
+  initial fi = k_star;
+  initial .out: [LpFrameWrite] = [];
   while fi < frames.len;
   fr = lp_get_frame(frames, fi);
-  inner = loop {
-    initial wi = 0; initial .acc = out;
+  out' = loop wi {
+    initial .acc = out;
     while wi < fr.write_len;
     acc' = acc.push(lp_get_fw(committed, fr.write_start + wi));
-    wi' = wi + 1;
   }.acc;
-  out' = inner;
   fi' = fi + 1;
 }.out;
+
+local lp_rfv(sf: LpSchemaField, v: int) -> LpRecordFieldVal = LpRecordFieldVal(
+  field_id: sf.field_id,
+  ty_tag: sf.ty_tag,
+  union_mask: sf.union_mask,
+  val_int: v,
+);
 
 local lp_suffix_idempotent_prefix_ok(
   frames: [LpLiveFrame],
   k_star: int,
   committed: [LpFrameWrite],
   new_prefix: [LpFrameWrite],
-) -> (bool, int) = {
+) -> (bool, int) {
   flat = lp_collect_suffix_writes(frames, k_star, committed);
-  if flat.len == 0 {
-    (true, 0)
-  } else {
+  if flat.len == 0 { (true, 0) } else {
     cap = lp_next_pow2(flat.len * 2 + 4);
     mask = cap - 1;
-    lp = loop {
-      initial .i = 0; initial .ok = true;
-      initial .op_keys = lp_fill_ints(cap, 0);
-      initial .op_dk = lp_fill_ints(cap, 0);
-      initial .op_first = lp_fill_ints(cap, -1);
-      initial .op_multi = lp_fill_ints(cap, 0);
-      initial .pair_keys = lp_fill_ints(cap, 0);
-      initial .pair_dig = lp_fill_ints(cap, 0);
+    zc = lp_fill_ints(cap, 0);
+    lp = loop i {
+      initial .ok, op_keys, op_dk, op_first = (true, zc, zc, lp_fill_ints(cap, -1));
+      initial op_multi, pair_keys, pair_dig = (zc, zc, zc);
       while ok && i < flat.len;
       ew = lp_get_fw(flat, i);
       nw = lp_get_fw(new_prefix, i);
-      exact = i < new_prefix.len && ew.idempotent_write && nw.idempotent_write
-        && ew.op_id == nw.op_id && ew.arg_digest == nw.arg_digest;
-      if !exact {
+      if !(i < new_prefix.len
+        && ew.idempotent_write
+        && nw.idempotent_write
+        && ew.op_id == nw.op_id
+        && ew.arg_digest == nw.arg_digest) {
         ok' = false;
-
       } else {
         ok_k = ew.op_id + 1;
         ps = lp_ht_slot(op_keys, mask, ok_k);
         if ps[1] {
           fw = lp_get_fw(flat, lp_get_int(op_first, ps[0], 0));
-          all_dk = lp_get_int(op_dk, ps[0], 0) == 1 && ew.has_distinct_keys_proof && ew.has_key;
-          if all_dk {
+          if lp_get_int(op_dk, ps[0], 0) == 1 && ew.has_distinct_keys_proof && ew.has_key {
             pk = lp_mix(ok_k, ew.key_id + 17) + 1;
             ks = lp_ht_slot(pair_keys, mask, pk);
             if ks[1] {
               ok' = lp_get_int(pair_dig, ks[0], -1) == ew.arg_digest;
-
             } else {
-              ok' = true;
-              op_multi' = op_multi.set(ps[0], 1) else #outOfBounds -> op_multi;
-              pair_keys' = pair_keys.set(ks[0], pk) else #outOfBounds -> pair_keys;
-              pair_dig' = pair_dig.set(ks[0], ew.arg_digest) else #outOfBounds -> pair_dig;
-            }
+              op_multi' = lp_si(op_multi, ps[0], 1);
+              pair_keys' = lp_si(pair_keys, ks[0], pk);
+              pair_dig' = lp_si(pair_dig, ks[0], ew.arg_digest);
+            };
           } else {
-            ok' = lp_get_int(op_multi, ps[0], 0) == 0 && fw.has_key == ew.has_key
-              && fw.key_id == ew.key_id && fw.arg_digest == ew.arg_digest;
-
-          }
+            ok' = lp_get_int(op_multi, ps[0], 0) == 0
+              && fw.has_key == ew.has_key
+              && fw.key_id == ew.key_id
+              && fw.arg_digest == ew.arg_digest;
+          };
         } else {
-          dk_b = if ew.has_distinct_keys_proof && ew.has_key { 1 } else { 0 };
-          pk = lp_mix(ok_k, ew.key_id + 17) + 1;
-          ks = if dk_b == 1 { lp_ht_slot(pair_keys, mask, pk) } else { (0, true) };
-          ok' = true;
-          op_keys' = op_keys.set(ps[0], ok_k) else #outOfBounds -> op_keys;
-          op_dk' = op_dk.set(ps[0], dk_b) else #outOfBounds -> op_dk;
-          op_first' = op_first.set(ps[0], i) else #outOfBounds -> op_first;
-
-          pair_keys' = if dk_b == 1 { pair_keys.set(ks[0],
-            pk) else #outOfBounds -> pair_keys } else { pair_keys };
-          pair_dig' = if dk_b == 1 { pair_dig.set(ks[0],
-            ew.arg_digest) else #outOfBounds -> pair_dig } else { pair_dig };
-        }
+          dk_b = if ew.has_distinct_keys_proof && ew.has_key then 1 else 0;
+          op_keys' = lp_si(op_keys, ps[0], ok_k);
+          op_dk' = lp_si(op_dk, ps[0], dk_b);
+          op_first' = lp_si(op_first, ps[0], i);
+          if dk_b == 1 {
+            pk = lp_mix(ok_k, ew.key_id + 17) + 1;
+            ks = lp_ht_slot(pair_keys, mask, pk);
+            pair_keys' = lp_si(pair_keys, ks[0], pk);
+            pair_dig' = lp_si(pair_dig, ks[0], ew.arg_digest);
+          };
+        };
       };
-      i' = i + 1;
     };
-    (lp.ok, if lp.ok { flat.len } else { 0 })
+    (lp.ok, if lp.ok then flat.len else 0)
   }
-};
+}
 
-local lp_pin_suffix_epochs(table: LpCodeTable, frames: [LpLiveFrame], k_star: int) -> (LpCodeTable, int) = {
+local lp_pin_suffix_epochs(table: LpCodeTable, frames: [LpLiveFrame], k_star: int) -> (LpCodeTable, int) {
   lp = loop {
-    initial .i = k_star; initial .tbl = table; initial .min_ep = 9223372036854775807;
+    initial i, .tbl, .min_ep = (k_star, table, 9223372036854775807);
     while i < frames.len;
     fr = lp_get_frame(frames, i);
-    ep = if fr.pinned_epoch > 0 { fr.pinned_epoch } else { 1 };
+    ep = if fr.pinned_epoch > 0 then fr.pinned_epoch else 1;
     tbl' = lp_pin_epoch(tbl, ep);
-    min_ep' = if ep < min_ep { ep } else { min_ep };
+    min_ep' = if ep < min_ep then ep else min_ep;
     i' = i + 1;
   };
-  (lp.tbl, if lp.min_ep == 9223372036854775807 { table.current_epoch } else { lp.min_ep })
-};
+  (lp.tbl, if lp.min_ep == 9223372036854775807 then table.current_epoch else lp.min_ep)
+}
 
-local lp_rec_out(
-  ok: bool, err: int, tier: int, k: int, promo: int, pin: int, table: LpCodeTable, frames: [LpLiveFrame],
+local lp_ro(
+  ok: bool,
+  e: int,
+  t: int,
+  k: int,
+  pr: int,
+  pn: int,
+  tbl: LpCodeTable,
+  fs: [LpLiveFrame],
 ) -> LpRecoveryOut = LpRecoveryOut(
-  ok:, err:, tier:, outermost_k: k, idempotent_promotions: promo,
-  duplicated_external_writes: 0, deferred_pin_epoch: pin, table:, frames:,
+  ok:,
+  err: e,
+  tier: t,
+  outermost_k: k,
+  idempotent_promotions: pr,
+  duplicated_external_writes: 0,
+  deferred_pin_epoch: pn,
+  table: tbl,
+  frames: fs,
 );
+
+local lp_t1_ok(tbl: LpCodeTable, fs: [LpLiveFrame], ks: int, dk: [int], dm: int) -> bool = loop {
+  initial i, .ok = (ks, true);
+  while ok && i < fs.len;
+  fr = lp_get_frame(fs, i);
+  ok' = !lp_in_slot_set(dk, dm, fr.fn_slot)
+    || lp_slot_callable_o1(tbl.slots, fr.fn_slot)
+      && fr.has_osr_proof
+      && fr.osr_skeleton_ok
+      && fr.osr_handles_ok
+      && fr.osr_local_ty_ok;
+  i' = i + 1;
+}.ok;
 
 /// Executes `recover paused stack` on [table] and [frames] returning [LpRecoveryOut].
 lp_recover_paused_stack(
-  table: LpCodeTable, frames: [LpLiveFrame], dirty_slots: [int],
-  committed_writes: [LpFrameWrite], new_version_writes: [LpFrameWrite],
-  stack_log_cursor: int, replay_log_len: int, effect_policy: int, has_wave_checkpoint: bool,
-) -> LpRecoveryOut = {
+  table: LpCodeTable,
+  frames: [LpLiveFrame],
+  dirty_slots: [int],
+  committed_writes: [LpFrameWrite],
+  new_version_writes: [LpFrameWrite],
+  stack_log_cursor: int,
+  replay_log_len: int,
+  effect_policy: int,
+  has_wave_checkpoint: bool,
+) -> LpRecoveryOut {
   dset = lp_build_slot_set(dirty_slots);
   k_star = lp_find_outermost_overlap_set(frames, dset[0], dset[1]);
   if k_star < 0 {
     dr = lp_drain_retired_pages(table);
-    lp_rec_out(true, lp_ok(), lp_tier0_zero_rewind(), -1, 0, 0, dr[0], frames)
+    lp_ro(true, lp_ok(), lp_tier0_zero_rewind(), -1, 0, 0, dr[0], frames)
   } else {
     kf = lp_get_frame(frames, k_star);
     k_callable = lp_slot_callable_o1(table.slots, kf.fn_slot);
-    tier1_ok = k_callable && loop {
-      initial i = k_star; initial .ok = true; while ok && i < frames.len;
-      fr = lp_get_frame(frames, i);
-      is_dirty = lp_in_slot_set(dset[0], dset[1], fr.fn_slot);
-      ok' = !is_dirty || (lp_slot_callable_o1(table.slots, fr.fn_slot)
-        && fr.has_osr_proof && fr.osr_skeleton_ok && fr.osr_handles_ok && fr.osr_local_ty_ok);
-      i' = i + 1;
-    }.ok;
-    if tier1_ok {
-      upd = loop {
-        initial i = 0; initial .out: [LpLiveFrame] = []; while i < frames.len;
+    if k_callable && lp_t1_ok(table, frames, k_star, dset[0], dset[1]) {
+      upd = loop i {
+        initial .out: [LpLiveFrame] = [];
+        while i < frames.len;
         fr = lp_get_frame(frames, i);
-        nfr = if i >= k_star && lp_in_slot_set(dset[0], dset[1], fr.fn_slot) {
-          fr with { zir_pc = fr.osr_target_pc }
-        } else { fr };
-        out' = out.push(nfr); i' = i + 1;
+        nfr = if i >= k_star && lp_in_slot_set(dset[0], dset[1], fr.fn_slot) then fr with {
+          zir_pc = fr.osr_target_pc,
+        } else fr;
+        out' = out.push(nfr);
       }.out;
       dr = lp_drain_retired_pages(table);
-      lp_rec_out(true, lp_ok(), lp_tier1_structural_osr(), k_star, 0, 0, dr[0], upd)
+      lp_ro(true, lp_ok(), lp_tier1_structural_osr(), k_star, 0, 0, dr[0], upd)
     } else {
       cursor_valid = stack_log_cursor <= replay_log_len && kf.port_log_cursor <= stack_log_cursor;
       idem = lp_suffix_idempotent_prefix_ok(frames, k_star, committed_writes, new_version_writes);
       if k_callable && cursor_valid && idem[0] {
-        rewound = loop {
-          initial i = 0; initial .out: [LpLiveFrame] = []; while i <= k_star;
+        rewound = loop i {
+          initial .out: [LpLiveFrame] = [];
+          while i <= k_star;
           fr = lp_get_frame(frames, i);
-          out' = out.push(if i == k_star { fr with { zir_pc = 0 } } else { fr }); i' = i + 1;
+          out' = out.push(if i == k_star then fr with { zir_pc = 0 } else fr);
         }.out;
         dr = lp_drain_retired_pages(table);
-        lp_rec_out(true, lp_ok(), lp_tier2_pure_rewind(), k_star, idem[1], 0, dr[0], rewound)
+        lp_ro(true, lp_ok(), lp_tier2_pure_rewind(), k_star, idem[1], 0, dr[0], rewound)
       } else if effect_policy == lp_policy_wave_checkpoint() {
         if !has_wave_checkpoint {
-          lp_rec_out(false, lp_err_missing_checkpoint(), lp_tier3_wave_checkpoint(), k_star, 0, 0,
-            table, frames)
+          lp_ro(false, lp_err_missing_checkpoint(), lp_tier3_wave_checkpoint(), k_star, 0, 0, table, frames)
         } else if !k_callable {
-          lp_rec_out(false, lp_err_fn_removed(), lp_tier3_wave_checkpoint(), k_star, 0, 0, table, frames)
+          lp_ro(false, lp_err_fn_removed(), lp_tier3_wave_checkpoint(), k_star, 0, 0, table, frames)
         } else {
           dr = lp_drain_retired_pages(table);
-          lp_rec_out(true, lp_ok(), lp_tier3_wave_checkpoint(), k_star, 0, 0, dr[0], frames)
+          lp_ro(true, lp_ok(), lp_tier3_wave_checkpoint(), k_star, 0, 0, dr[0], frames)
         }
       } else {
         // Tier 3 Policy A: pin EVERY suffix frame's pinned_epoch BEFORE draining!
         pinned = lp_pin_suffix_epochs(table, frames, k_star);
         dr = lp_drain_retired_pages(pinned[0]);
-        lp_rec_out(true, lp_ok(), lp_tier3_defer_boundary(), k_star, 0, pinned[1], dr[0], frames)
+        lp_ro(true, lp_ok(), lp_tier3_defer_boundary(), k_star, 0, pinned[1], dr[0], frames)
       }
     }
   }
-};
+}

@@ -4,9 +4,8 @@
 //! Exact port of `crates/zed-stage/src/reactive/{model,planner,memo_plan}.rs`:
 //! - All 4 ReactivityProfile presets (#tiny, #balanced, #throughput, #playground) + custom
 //! - Non-overridable Axis-4 ceilings (@cryptosafe/#secret, impure, structural)
-//! - Rules 1-5 closed-form inequalities (FoldStatic, EmitStaticLut, HoistInitOnce,
-//!   HoistLoopInvariant with lazy_guarded, narrow-waist MemoCheckpoint density knapsack,
-//!   #untrusted entry caps, InlineRecompute)
+//! - Rules 1-5 closed-form inequalities (FoldStatic, EmitStaticLut, HoistInitOnce, HoistLoopInvariant with
+//!   lazy_guarded, narrow-waist MemoCheckpoint density knapsack, #untrusted entry caps, InlineRecompute)
 //! - Structured `--remarks=reactive` reason codes and O(N) scaling sweep.
 
 /// Data record for the reactive planner (`RplanProfile`).
@@ -26,56 +25,109 @@ struct RplanProfile {
 
 /// Data record for the reactive planner (`RplanInput`).
 struct RplanInput {
-  n_len: int, r_len: int, wave_depth: int, has_wave_roots: int,
-  strata: Vec(int), is_secret: Vec(int), is_impure: Vec(int),
-  is_untrusted: Vec(int), is_elig_kind: Vec(int), node_region: Vec(int),
-  reg_parent: Vec(int), enclosing_theta: Vec(int), reg_loop_depth: Vec(int),
-  theta_min_trips: Vec(int), node_depth: Vec(int), in_cond: Vec(int),
-  is_fallible: Vec(int), is_discharged: Vec(int),
-  c_eval: Vec(int), s_val: Vec(int), s_code: Vec(int),
-  dom_card: Vec(int), down_cost: Vec(int), is_narrow: Vec(int),
+  n_len: int,
+  r_len: int,
+  wave_depth: int,
+  has_wave_roots: int,
+  strata: Vec(int),
+  is_secret: Vec(int),
+  is_impure: Vec(int),
+  is_untrusted: Vec(int),
+  is_elig_kind: Vec(int),
+  node_region: Vec(int),
+  reg_parent: Vec(int),
+  enclosing_theta: Vec(int),
+  reg_loop_depth: Vec(int),
+  theta_min_trips: Vec(int),
+  node_depth: Vec(int),
+  in_cond: Vec(int),
+  is_fallible: Vec(int),
+  is_discharged: Vec(int),
+  c_eval: Vec(int),
+  s_val: Vec(int),
+  s_code: Vec(int),
+  dom_card: Vec(int),
+  down_cost: Vec(int),
+  is_narrow: Vec(int),
 }
 
 /// Data record for the reactive planner carrying rplan out (`actions`, `reasons`, `extra_a`, `extra_b`).
 struct RplanOut {
-  actions: Vec(int), reasons: Vec(int), extra_a: Vec(int), extra_b: Vec(int),
-  cycles_saved: Vec(int), bytes_spent: Vec(int),
-  compile_work_used: int, lut_bytes_used: int, memo_bytes_used: int,
+  actions: Vec(int),
+  reasons: Vec(int),
+  extra_a: Vec(int),
+  extra_b: Vec(int),
+  cycles_saved: Vec(int),
+  bytes_spent: Vec(int),
+  compile_work_used: int,
+  lut_bytes_used: int,
+  memo_bytes_used: int,
 }
 
 /// Data record for the reactive planner carrying rplan step (`act`, `reason`, `ea`, `eb`).
 struct RplanStep {
-  act: int, reason: int, ea: int, eb: int, saved: int, bytes: int,
-  cw_used: int, lut_used: int, staged: int, dens: int, max_ent: int,
+  act: int,
+  reason: int,
+  ea: int,
+  eb: int,
+  saved: int,
+  bytes: int,
+  cw_used: int,
+  lut_used: int,
+  staged: int,
+  dens: int,
+  max_ent: int,
 }
 
-/// Profile presets matching `crates/zed-stage/src/reactive/model.rs` (`mem_weight = -1` encodes `u64::MAX`).
-rplan_profile_tiny() -> RplanProfile = RplanProfile(
-  kind: 0, compile_work_budget: 100000, compile_weight: 4, lut_code_budget_bytes: 4096,
-  code_size_weight: 16, memo_budget_bytes: 0, mem_weight: -1, max_untrusted_entries: 0,
-  reactive_enabled: 0, expected_runs: 64, expected_waves: 0,
+local rplan_p(
+  k: int,
+  cwb: int,
+  cw: int,
+  lcb: int,
+  csw: int,
+  mb: int,
+  mw: int,
+  mue: int,
+  re: int,
+  er: int,
+  ew: int,
+) -> RplanProfile = RplanProfile(
+  kind: k,
+  compile_work_budget: cwb,
+  compile_weight: cw,
+  lut_code_budget_bytes: lcb,
+  code_size_weight: csw,
+  memo_budget_bytes: mb,
+  mem_weight: mw,
+  max_untrusted_entries: mue,
+  reactive_enabled: re,
+  expected_runs: er,
+  expected_waves: ew,
 );
+
+/// Profile presets matching `crates/zed-stage/src/reactive/model.rs` (`mem_weight = -1` encodes `u64::MAX`).
+rplan_profile_tiny() -> RplanProfile = rplan_p(0, 100000, 4, 4096, 16, 0, -1, 0, 0, 64, 0);
 
 /// Returns the `balanced` configuration preset returning [RplanProfile].
-rplan_profile_balanced() -> RplanProfile = RplanProfile(
-  kind: 1, compile_work_budget: 10000000, compile_weight: 2, lut_code_budget_bytes: 65536,
-  code_size_weight: 4, memo_budget_bytes: 4194304, mem_weight: 2, max_untrusted_entries: 1024,
-  reactive_enabled: 1, expected_runs: 256, expected_waves: 64,
-);
+rplan_profile_balanced() -> RplanProfile = rplan_p(1, 10000000, 2, 65536, 4, 4194304, 2, 1024, 1, 256, 64);
 
 /// Returns the `throughput` configuration preset returning [RplanProfile].
-rplan_profile_throughput() -> RplanProfile = RplanProfile(
-  kind: 2, compile_work_budget: 100000000, compile_weight: 1, lut_code_budget_bytes: 1048576,
-  code_size_weight: 1, memo_budget_bytes: 67108864, mem_weight: 1, max_untrusted_entries: 16384,
-  reactive_enabled: 1, expected_runs: 1024, expected_waves: 256,
+rplan_profile_throughput() -> RplanProfile = rplan_p(
+  2,
+  100000000,
+  1,
+  1048576,
+  1,
+  67108864,
+  1,
+  16384,
+  1,
+  1024,
+  256,
 );
 
 /// Returns the `playground` configuration preset returning [RplanProfile].
-rplan_profile_playground() -> RplanProfile = RplanProfile(
-  kind: 3, compile_work_budget: 500000, compile_weight: 4, lut_code_budget_bytes: 32768,
-  code_size_weight: 8, memo_budget_bytes: 16777216, mem_weight: 1, max_untrusted_entries: 4096,
-  reactive_enabled: 1, expected_runs: 128, expected_waves: 128,
-);
+rplan_profile_playground() -> RplanProfile = rplan_p(3, 500000, 4, 32768, 8, 16777216, 1, 4096, 1, 128, 128);
 
 /// Returns the `by id` configuration preset returning [RplanProfile].
 rplan_profile_by_id(pid: int) -> RplanProfile = match pid {
@@ -86,248 +138,362 @@ rplan_profile_by_id(pid: int) -> RplanProfile = match pid {
 };
 
 local rplan_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
-local rplan_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
-local rplan_sub0(a: int, b: int) -> int = if a > b { a - b } else { 0 };
-local rplan_max(a: int, b: int) -> int = if a >= b { a } else { b };
-local rplan_min(a: int, b: int) -> int = if a <= b { a } else { b };
 
-local rplan_inline(reason: int, cw: int, lut: int) -> RplanStep =
-  RplanStep(act: 0, reason:, ea: 0, eb: 0, saved: 0, bytes: 0, cw_used: cw, lut_used: lut, staged: 0, dens: 0,
-    max_ent: 0);
+local rplan_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len then (v.set(i, x)
+  else #outOfBounds -> []) else v;
 
-local rplan_eval_static(c_eval: int, s_val: int, s_code: int, prof: RplanProfile, cw: int,
-  lut: int) -> RplanStep =
-  if c_eval <= 1024 && s_val <= s_code {
-    saved = rplan_max(prof.expected_runs, 1) * rplan_sub0(c_eval, 1);
-    RplanStep(act: 1, reason: 4, ea: 0, eb: 0, saved:, bytes: 0, cw_used: cw, lut_used: lut, staged: 0,
-      dens: 0, max_ent: 0)
-  } else if c_eval > rplan_sub0(prof.compile_work_budget,
-    cw) || s_val > rplan_sub0(prof.lut_code_budget_bytes, lut) {
-    rplan_inline(6, cw, lut)
-  } else {
-    ben = prof.expected_runs * rplan_sub0(c_eval, 1);
-    cost = prof.compile_weight * c_eval + prof.code_size_weight * rplan_sub0(s_val, s_code);
-    if ben > cost {
-      RplanStep(act: 2, reason: 5, ea: 1, eb: s_val, saved: ben - cost, bytes: s_val, cw_used: cw + c_eval,
-        lut_used: lut + s_val, staged: 0, dens: 0, max_ent: 0)
-    } else { rplan_inline(6, cw, lut) }
-  };
+local rplan_fill(n: int, x: int) -> Vec(int) = loop i {
+  initial .o: Vec(int) = [];
+  while i < n;
+  o' = o.push(x);
+}.o;
+
+local rplan_sub0(a: int, b: int) -> int = if a > b then a - b else 0;
+
+local rplan_max(a: int, b: int) -> int = if a >= b then a else b;
+
+local rplan_min(a: int, b: int) -> int = if a <= b then a else b;
+
+local rplan_s(a: int, r: int, ea: int, eb: int, sv: int, by: int, cw: int, lt: int) -> RplanStep = RplanStep(
+  act: a,
+  reason: r,
+  ea:,
+  eb:,
+  saved: sv,
+  bytes: by,
+  cw_used: cw,
+  lut_used: lt,
+  staged: 0,
+  dens: 0,
+  max_ent: 0,
+);
+
+local rplan_inline(r: int, cw: int, lt: int) -> RplanStep = rplan_s(0, r, 0, 0, 0, 0, cw, lt);
+
+local rplan_eval_static(ce: int, sv: int, sc: int, prof: RplanProfile, cw: int, lt: int) -> RplanStep = if ce
+  <= 1024
+  && sv <= sc {
+  rplan_s(1, 4, 0, 0, rplan_max(prof.expected_runs, 1) * rplan_sub0(ce, 1), 0, cw, lt)
+} else if ce > rplan_sub0(prof.compile_work_budget, cw) || sv > rplan_sub0(prof.lut_code_budget_bytes, lt) {
+  rplan_inline(6, cw, lt)
+} else {
+  ben = prof.expected_runs * rplan_sub0(ce, 1);
+  cost = prof.compile_weight * ce + prof.code_size_weight * rplan_sub0(sv, sc);
+  if ben > cost then rplan_s(2, 5, 1, sv, ben - cost, sv, cw + ce, lt + sv) else rplan_inline(6, cw, lt)
+};
 
 local rplan_eval_hoist(
-  tier: int, depth: int, node_depth: int, in_cond: int, t_min: int,
-  fallible: int, discharged: int, c_eval: int, s_val: int,
-  prof: RplanProfile, cw: int, lut: int,
-) -> RplanStep =
-  if in_cond != 0 { rplan_inline(7, cw, lut) } else {
-    target_d = if tier == 2 { depth } else { 0 };
-    lazy_g = if fallible != 0 && discharged == 0 && node_depth > 0 && t_min == 0 { 1 } else { 0 };
-    mult = if tier == 1 { rplan_max(rplan_max(prof.expected_waves, t_min),
-      2) - 1 } else { rplan_max(rplan_sub0(t_min, 1), 1) };
-    saved = mult * c_eval;
-    mem_fail = if s_val > 32 { prof.mem_weight < 0 || saved <= 12 + prof.mem_weight * s_val } else { false };
-    if mem_fail { rplan_inline(8, cw, lut) }
-    else if tier == 1 && lazy_g == 0 {
-      RplanStep(act: 3, reason: 9, ea: 0, eb: 0, saved:, bytes: s_val, cw_used: cw, lut_used: lut, staged: 0,
-        dens: 0, max_ent: 0)
-    } else {
-      RplanStep(act: 4, reason: if lazy_g != 0 { 10 } else { 11 }, ea: target_d, eb: lazy_g, saved:,
-        bytes: s_val, cw_used: cw, lut_used: lut, staged: 0, dens: 0, max_ent: 0)
-    }
-  };
+  t: int,
+  d: int,
+  nd: int,
+  ic: int,
+  tm: int,
+  fl: int,
+  ds: int,
+  ce: int,
+  sv: int,
+  prof: RplanProfile,
+  cw: int,
+  lt: int,
+) -> RplanStep = if ic != 0 { rplan_inline(7, cw, lt) } else {
+  td = if t == 2 then d else 0;
+  lg = if fl != 0 && ds == 0 && nd > 0 && tm == 0 then 1 else 0;
+  mult = if t == 1 then rplan_max(rplan_max(prof.expected_waves, tm), 2) - 1 else rplan_max(
+    rplan_sub0(tm, 1),
+    1,
+  );
+  saved = mult * ce;
+  mem_fail = sv > 32 && (prof.mem_weight < 0 || saved <= 12 + prof.mem_weight * sv);
+  if mem_fail then rplan_inline(8, cw, lt) else if t == 1 && lg == 0 then rplan_s(
+    3,
+    9,
+    0,
+    0,
+    saved,
+    sv,
+    cw,
+    lt,
+  ) else rplan_s(4, if lg != 0 then 10 else 11, td, lg, saved, sv, cw, lt)
+};
 
 local rplan_stage_memo(
-  c_eval: int, s_val: int, down_cost: int, narrow: int, is_unt: int,
-  prof: RplanProfile, cw: int, lut: int,
-) -> RplanStep =
-  if prof.reactive_enabled == 0 { rplan_inline(12, cw, lut) }
-  else if prof.memo_budget_bytes == 0 || prof.mem_weight < 0 { rplan_inline(13, cw, lut) }
-  else if c_eval < rplan_max(48 + (s_val div 8), 48) { rplan_inline(14, cw, lut) }
-  else if is_unt != 0 && prof.max_untrusted_entries == 0 { rplan_inline(13, cw, lut) }
-  else {
-    s_ent = 64 + s_val;
-    p_hit = if narrow != 0 { 75 } else { 50 };
-    p_cut = if narrow != 0 { 60 } else { 15 };
-    gross = (prof.expected_waves * p_hit * rplan_sub0(c_eval, 24)) div 100;
-    cost = 48 + prof.mem_weight * s_ent;
-    if gross <= cost { rplan_inline(15, cw, lut) } else {
-      tot = (gross - cost) + (down_cost * p_cut) div 100;
-      den = if s_ent >= 1 { s_ent } else { 1 };
-      dens = if den <= 0 { 0 } else { (tot * 1000) div den };
-      b_ent = if den <= 0 { 1 } else { rplan_max(prof.memo_budget_bytes div den, 1) };
-      m_ent = if is_unt != 0 { rplan_min(b_ent, prof.max_untrusted_entries) } else { b_ent };
-      RplanStep(act: 0, reason: 13, ea: s_ent, eb: 0, saved: tot, bytes: s_ent, cw_used: cw, lut_used: lut,
-        staged: 1, dens:, max_ent: m_ent)
-    }
-  };
+  ce: int,
+  sv: int,
+  dc: int,
+  nar: int,
+  unt: int,
+  prof: RplanProfile,
+  cw: int,
+  lt: int,
+) -> RplanStep = if prof.reactive_enabled == 0 { rplan_inline(12, cw, lt) } else if prof.memo_budget_bytes
+  == 0
+  || prof.mem_weight < 0 { rplan_inline(13, cw, lt) } else if ce < rplan_max(48 + sv div 8, 48) {
+  rplan_inline(14, cw, lt)
+} else if unt != 0 && prof.max_untrusted_entries == 0 { rplan_inline(13, cw, lt) } else {
+  s_ent = 64 + sv;
+  p_hit = if nar != 0 then 75 else 50;
+  p_cut = if nar != 0 then 60 else 15;
+  gross = prof.expected_waves * p_hit * rplan_sub0(ce, 24) div 100;
+  cost = 48 + prof.mem_weight * s_ent;
+  if gross <= cost { rplan_inline(15, cw, lt) } else {
+    tot = gross - cost + dc * p_cut div 100;
+    den = if s_ent >= 1 then s_ent else 1;
+    dens = tot * 1000 div den;
+    b_ent = rplan_max(prof.memo_budget_bytes div den, 1);
+    m_ent = if unt != 0 then rplan_min(b_ent, prof.max_untrusted_entries) else b_ent;
+    rplan_s(0, 13, s_ent, 0, tot, s_ent, cw, lt) with { staged = 1, dens = dens, max_ent = m_ent }
+  }
+};
 
 /// Exact nested-Theta minimum crossed trip count matching
 /// `zed-stage::reactive::planner::min_crossed_loop_trips`.
-local rplan_min_crossed_trips(rid: int, target_d: int, inp: RplanInput) -> int = {
+local rplan_min_crossed_trips(rid: int, target_d: int, inp: RplanInput) -> int {
   lp = loop st {
-    initial .cur = rid; initial .mn = -1;
+    initial .cur, .mn = (rid, -1);
     while st < inp.r_len + 1 && cur >= 0 && rplan_gi(inp.reg_loop_depth, cur, 0) > target_d;
     th = rplan_gi(inp.enclosing_theta, cur, -1);
-    t = if th >= 0 { rplan_gi(inp.theta_min_trips, th, 0) } else { -1 };
-    mn' = if th < 0 { mn } else if mn < 0 || t < mn { t } else { mn };
+    if th >= 0 {
+      t = rplan_gi(inp.theta_min_trips, th, 0);
+      if mn < 0 || t < mn {
+        mn' = t;
+      };
+    };
     cur' = rplan_gi(inp.reg_parent, cur, -1);
   };
-  if lp.mn < 0 { 0 } else { lp.mn }
-};
+  if lp.mn < 0 then 0 else lp.mn
+}
 
-local rplan_decide_one(inp: RplanInput, i: int, prof: RplanProfile, cw: int, lut: int) -> RplanStep = {
+local rplan_decide_one(inp: RplanInput, i: int, prof: RplanProfile, cw: int, lut: int) -> RplanStep {
   st = rplan_gi(inp.strata, i, 0);
-  tier = st div 65536; dep = st mod 65536;
-  ce = rplan_gi(inp.c_eval, i, 1); sv = rplan_gi(inp.s_val, i, 8); sc = rplan_gi(inp.s_code, i, 8);
-  if rplan_gi(inp.is_secret, i, 0) != 0 { rplan_inline(1, cw, lut) }
-  else if rplan_gi(inp.is_impure, i, 0) != 0 { rplan_inline(2, cw, lut) }
-  else if rplan_gi(inp.is_elig_kind, i, 0) == 0 { rplan_inline(3, cw, lut) }
-  else if tier == 0 { rplan_eval_static(ce, sv, sc, prof, cw, lut) }
-  else {
+  tier = st div 65536;
+  dep = st mod 65536;
+  ce = rplan_gi(inp.c_eval, i, 1);
+  sv = rplan_gi(inp.s_val, i, 8);
+  sc = rplan_gi(inp.s_code, i, 8);
+  if rplan_gi(inp.is_secret, i, 0) != 0 { rplan_inline(1, cw, lut) } else if rplan_gi(inp.is_impure, i, 0)
+    != 0 { rplan_inline(2, cw, lut) } else if rplan_gi(inp.is_elig_kind, i, 0) == 0 {
+    rplan_inline(3, cw, lut)
+  } else if tier == 0 { rplan_eval_static(ce, sv, sc, prof, cw, lut) } else {
     card = rplan_gi(inp.dom_card, i, 0);
     s_lut = card * sv;
-    lut_ok = card >= 2 && card <= 65536
+    lut_ok = card is int[2..=65536]
       && s_lut <= rplan_sub0(prof.lut_code_budget_bytes, lut)
       && card * ce <= rplan_sub0(prof.compile_work_budget, cw)
       && prof.expected_runs * rplan_sub0(ce, 4) > prof.code_size_weight * s_lut;
     if lut_ok {
       ben = prof.expected_runs * rplan_sub0(ce, 4) - prof.code_size_weight * s_lut;
-      RplanStep(act: 2, reason: 5, ea: card, eb: s_lut, saved: ben, bytes: s_lut, cw_used: cw + card * ce,
-        lut_used: lut + s_lut, staged: 0, dens: 0, max_ent: 0)
+      rplan_s(2, 5, card, s_lut, ben, s_lut, cw + card * ce, lut + s_lut)
     } else {
       nd = rplan_gi(inp.node_depth, i, 0);
-      if (tier == 1 && (nd > 0 || inp.has_wave_roots != 0)) || (tier == 2 && dep < nd) {
-        td = if tier == 2 { dep } else { 0 };
+      if tier == 1 && (nd > 0 || inp.has_wave_roots != 0) || tier == 2 && dep < nd {
+        td = if tier == 2 then dep else 0;
         tm = rplan_min_crossed_trips(rplan_gi(inp.node_region, i, 0), td, inp);
-        rplan_eval_hoist(tier, dep, nd, rplan_gi(inp.in_cond, i, 0), tm, rplan_gi(inp.is_fallible, i, 0),
-          rplan_gi(inp.is_discharged, i, 0), ce, sv, prof, cw, lut)
+        rplan_eval_hoist(
+          tier,
+          dep,
+          nd,
+          rplan_gi(inp.in_cond, i, 0),
+          tm,
+          rplan_gi(inp.is_fallible, i, 0),
+          rplan_gi(inp.is_discharged, i, 0),
+          ce,
+          sv,
+          prof,
+          cw,
+          lut,
+        )
       } else if st >= 196608 + inp.wave_depth {
-        rplan_stage_memo(ce, sv, rplan_gi(inp.down_cost, i, 0), rplan_gi(inp.is_narrow, i, 0),
-          rplan_gi(inp.is_untrusted, i, 0), prof, cw, lut)
+        rplan_stage_memo(
+          ce,
+          sv,
+          rplan_gi(inp.down_cost, i, 0),
+          rplan_gi(inp.is_narrow, i, 0),
+          rplan_gi(inp.is_untrusted, i, 0),
+          prof,
+          cw,
+          lut,
+        )
       } else { rplan_inline(14, cw, lut) }
     }
   }
-};
+}
 
-local rplan_sort_cands(c_nid: Vec(int), c_dens: Vec(int)) -> Vec(int) = {
+local rplan_sort_cands(c_nid: Vec(int), c_dens: Vec(int)) -> Vec(int) {
   m = c_nid.len;
-  init = loop i { initial .o: Vec(int) = []; while i < m; o' = o.push(i); }.o;
+  init = loop i {
+    initial .o: Vec(int) = [];
+    while i < m;
+    o' = o.push(i);
+  }.o;
   loop step {
-    initial .arr = init; initial w = 1;
+    initial .arr, w = (init, 1);
     while step < 24 && w < m;
-    nxt = loop st {
-      initial pos = 0; initial .out: Vec(int) = [];
+    arr' = loop st {
+      initial pos = 0;
+      initial .out: Vec(int) = [];
       while st < m + 1 && pos < m;
-      mid = rplan_min(pos + w, m); hi = rplan_min(pos + 2 * w, m);
+      mid = rplan_min(pos + w, m);
+      hi = rplan_min(pos + 2 * w, m);
       mg = loop k {
-        initial .l = pos; initial .r = mid; initial .acc = out;
+        initial .l, .r, .acc = (pos, mid, out);
         while k < hi - pos;
         take_l = if l >= mid { false } else if r >= hi { true } else {
-          il = rplan_gi(arr, l, 0); ir = rplan_gi(arr, r, 0);
-          dl = rplan_gi(c_dens, il, 0); dr = rplan_gi(c_dens, ir, 0);
-          if dl != dr { dl > dr } else { rplan_gi(c_nid, il, 0) < rplan_gi(c_nid, ir, 0) }
+          il = rplan_gi(arr, l, 0);
+          ir = rplan_gi(arr, r, 0);
+          dl = rplan_gi(c_dens, il, 0);
+          dr = rplan_gi(c_dens, ir, 0);
+          if dl != dr then dl > dr else rplan_gi(c_nid, il, 0) < rplan_gi(c_nid, ir, 0)
         };
-        if take_l { acc' = acc.push(rplan_gi(arr, l, 0)); l' = l + 1; }
-        else { acc' = acc.push(rplan_gi(arr, r, 0)); r' = r + 1; };
+        if take_l {
+          acc' = acc.push(rplan_gi(arr, l, 0));
+          l' = l + 1;
+        } else {
+          acc' = acc.push(rplan_gi(arr, r, 0));
+          r' = r + 1;
+        };
       };
-      out' = mg.acc; pos' = hi;
+      out' = mg.acc;
+      pos' = hi;
     }.out;
-    arr' = nxt; w' = w * 2;
+    w' = w * 2;
   }.arr
-};
+}
 
 local rplan_admit_knapsack(
-  prof: RplanProfile, base: RplanOut,
-  cn: Vec(int), cd: Vec(int), cb: Vec(int), cs: Vec(int), cm: Vec(int),
-) -> RplanOut = {
+  prof: RplanProfile,
+  base: RplanOut,
+  cn: Vec(int),
+  cd: Vec(int),
+  cb: Vec(int),
+  cs: Vec(int),
+  cm: Vec(int),
+) -> RplanOut {
   order = rplan_sort_cands(cn, cd);
-  share = (prof.memo_budget_bytes div rplan_max(order.len, 1)) else #divByZero -> 0;
+  share = prof.memo_budget_bytes div rplan_max(order.len, 1) else #divByZero -> 0;
   kn = loop k {
-    initial .mu = 0; initial .acts = base.actions; initial .reas = base.reasons;
-    initial .eas = base.extra_a; initial .ebs = base.extra_b; initial .savs = base.cycles_saved;
-    initial .byts = base.bytes_spent;
+    initial .mu, .acts, .reas, .eas, .ebs, .savs, .byts = (
+      0,
+      base.actions,
+      base.reasons,
+      base.extra_a,
+      base.extra_b,
+      base.cycles_saved,
+      base.bytes_spent,
+    );
     while k < order.len;
-    ci = rplan_gi(order, k, 0); eb = rplan_gi(cb, ci, 0);
-    rem = rplan_sub0(prof.memo_budget_bytes, mu);
-    alloc_b = rplan_min(rplan_max(share, eb), rem);
-    eb1 = rplan_max(eb, 1);
-    ent = rplan_min(rplan_gi(cm, ci, 0), (alloc_b div eb1) else #divByZero -> 0);
+    ci = rplan_gi(order, k, 0);
+    eb = rplan_gi(cb, ci, 0);
+    alloc_b = rplan_min(rplan_max(share, eb), rplan_sub0(prof.memo_budget_bytes, mu));
+    ent = rplan_min(rplan_gi(cm, ci, 0), alloc_b div rplan_max(eb, 1) else #divByZero -> 0);
     if ent > 0 {
       nid = rplan_gi(cn, ci, 0);
       spent = ent * eb;
-      mu' = mu + spent; acts' = rplan_si(acts, nid, 5); reas' = rplan_si(reas, nid, 16);
-      eas' = rplan_si(eas, nid, rplan_gi(cd, ci, 0)); ebs' = rplan_si(ebs, nid, ent);
-      savs' = rplan_si(savs, nid, rplan_gi(cs, ci, 0)); byts' = rplan_si(byts, nid, spent);
+      mu' = mu + spent;
+      acts' = rplan_si(acts, nid, 5);
+      reas' = rplan_si(reas, nid, 16);
+      eas' = rplan_si(eas, nid, rplan_gi(cd, ci, 0));
+      ebs' = rplan_si(ebs, nid, ent);
+      savs' = rplan_si(savs, nid, rplan_gi(cs, ci, 0));
+      byts' = rplan_si(byts, nid, spent);
     };
   };
-  base with { actions = kn.acts, reasons = kn.reas, extra_a = kn.eas, extra_b = kn.ebs,
-    cycles_saved = kn.savs, bytes_spent = kn.byts, memo_bytes_used = kn.mu }
-};
+  base with {
+    actions = kn.acts,
+    reasons = kn.reas,
+    extra_a = kn.eas,
+    extra_b = kn.ebs,
+    cycles_saved = kn.savs,
+    bytes_spent = kn.byts,
+    memo_bytes_used = kn.mu,
+  }
+}
 
 /// Executes `solve` on [inp], [prof] in the reactive memoization and strata planner returning [RplanOut].
-rplan_solve(inp: RplanInput, prof: RplanProfile) -> RplanOut = {
+rplan_solve(inp: RplanInput, prof: RplanProfile) -> RplanOut {
+  ev: Vec(int) = [];
   p1 = loop i {
-    initial .acts: Vec(int) = []; initial .reas: Vec(int) = [];
-    initial .eas: Vec(int) = []; initial .ebs: Vec(int) = [];
-    initial .savs: Vec(int) = []; initial .byts: Vec(int) = [];
-    initial .cw = 0; initial .lut = 0;
-    initial .cn: Vec(int) = []; initial .cd: Vec(int) = []; initial .cb: Vec(int) = [];
-    initial .cs: Vec(int) = []; initial .cm: Vec(int) = [];
+    initial .cw, .lut, .acts, .reas, .eas, .ebs = (0, 0, ev, ev, ev, ev);
+    initial .savs, .byts, .cn, .cd, .cb, .cs, .cm = (ev, ev, ev, ev, ev, ev, ev);
     while i < inp.n_len;
     r = rplan_decide_one(inp, i, prof, cw, lut);
-    acts' = acts.push(r.act); reas' = reas.push(r.reason);
-    eas' = eas.push(r.ea); ebs' = ebs.push(r.eb);
-    savs' = savs.push(if r.staged != 0 { 0 } else { r.saved });
-    byts' = byts.push(if r.staged != 0 { 0 } else { r.bytes });
-    cw' = r.cw_used; lut' = r.lut_used;
-    cn' = if r.staged != 0 { cn.push(i) } else { cn };
-    cd' = if r.staged != 0 { cd.push(r.dens) } else { cd };
-    cb' = if r.staged != 0 { cb.push(r.bytes) } else { cb };
-    cs' = if r.staged != 0 { cs.push(r.saved) } else { cs };
-    cm' = if r.staged != 0 { cm.push(r.max_ent) } else { cm };
+    acts' = acts.push(r.act);
+    reas' = reas.push(r.reason);
+    eas' = eas.push(r.ea);
+    ebs' = ebs.push(r.eb);
+    savs' = savs.push(if r.staged != 0 then 0 else r.saved);
+    byts' = byts.push(if r.staged != 0 then 0 else r.bytes);
+    cw' = r.cw_used;
+    lut' = r.lut_used;
+    if r.staged != 0 {
+      cn' = cn.push(i);
+      cd' = cd.push(r.dens);
+      cb' = cb.push(r.bytes);
+      cs' = cs.push(r.saved);
+      cm' = cm.push(r.max_ent);
+    };
   };
   base = RplanOut(
-    actions: p1.acts, reasons: p1.reas, extra_a: p1.eas, extra_b: p1.ebs,
-    cycles_saved: p1.savs, bytes_spent: p1.byts,
-    compile_work_used: p1.cw, lut_bytes_used: p1.lut, memo_bytes_used: 0,
+    actions: p1.acts,
+    reasons: p1.reas,
+    extra_a: p1.eas,
+    extra_b: p1.ebs,
+    cycles_saved: p1.savs,
+    bytes_spent: p1.byts,
+    compile_work_used: p1.cw,
+    lut_bytes_used: p1.lut,
+    memo_bytes_used: 0,
   );
   rplan_admit_knapsack(prof, base, p1.cn, p1.cd, p1.cb, p1.cs, p1.cm)
-};
+}
 
 /// Pre-built real N-node `RplanInput` fixture exercising Rules 1-5 + `rplan_admit_knapsack` mergesort.
-rplan_build_bench_input(n: int) -> RplanInput = {
+rplan_build_bench_input(n: int) -> RplanInput {
+  ev: Vec(int) = [];
   lp = loop i {
-    initial .st: Vec(int) = []; initial .sec: Vec(int) = []; initial .imp: Vec(int) = [];
-    initial .unt: Vec(int) = []; initial .elig: Vec(int) = []; initial .nr: Vec(int) = [];
-    initial .nd: Vec(int) = []; initial .ic: Vec(int) = []; initial .fl: Vec(int) = [];
-    initial .ds: Vec(int) = []; initial .ce: Vec(int) = []; initial .sv: Vec(int) = [];
-    initial .sc: Vec(int) = []; initial .dc: Vec(int) = []; initial .down: Vec(int) = [];
-    initial .nar: Vec(int) = [];
+    initial .st, .unt, .nr, .fl, .ce, .down, .nar = (ev, ev, ev, ev, ev, ev, ev);
     while i < n;
     m = i mod 4;
-    st' = st.push(if m == 0 { 0 } else if m == 1 { 65536 } else if m == 2 { 131072 } else { 196608 });
-    sec' = sec.push(0); imp' = imp.push(0); unt' = unt.push(if i mod 8 == 3 { 1 } else { 0 });
-    elig' = elig.push(1); nr' = nr.push(if m == 2 { 2 } else if m == 1 { 1 } else { 0 });
-    nd' = nd.push(if m == 2 { 2 } else if m == 1 { 1 } else { 0 });
-    ic' = ic.push(0); fl' = fl.push(if m == 2 { 1 } else { 0 });
-    ds' = ds.push(0); ce' = ce.push(if m == 3 { 200 + (i mod 64) * 4 } else { 40 });
-    sv' = sv.push(16); sc' = sc.push(24); dc' = dc.push(0);
-    down' = down.push(if m == 3 { 400 + (i mod 32) * 10 } else { 0 });
-    nar' = nar.push(if m == 3 { 1 } else { 0 });
+    st' = st.push(m * 65536);
+    unt' = unt.push(if i mod 8 == 3 then 1 else 0);
+    nr' = nr.push(if m is int[1..=2] then m else 0);
+    fl' = fl.push(if m == 2 then 1 else 0);
+    ce' = ce.push(if m == 3 then 200 + i mod 64 * 4 else 40);
+    down' = down.push(if m == 3 then 400 + i mod 32 * 10 else 0);
+    nar' = nar.push(if m == 3 then 1 else 0);
   };
+  z_n = rplan_fill(n, 0);
   RplanInput(
-    n_len: n, r_len: 3, wave_depth: 0, has_wave_roots: 1, strata: lp.st, is_secret: lp.sec,
-    is_impure: lp.imp, is_untrusted: lp.unt, is_elig_kind: lp.elig, node_region: lp.nr,
-    reg_parent: [-1, 0, 1], enclosing_theta: [-1, 0, 1], reg_loop_depth: [0, 1, 2],
-    theta_min_trips: [8, 0], node_depth: lp.nd, in_cond: lp.ic,
-    is_fallible: lp.fl, is_discharged: lp.ds, c_eval: lp.ce,
-    s_val: lp.sv, s_code: lp.sc, dom_card: lp.dc, down_cost: lp.down, is_narrow: lp.nar,
+    n_len: n,
+    r_len: 3,
+    wave_depth: 0,
+    has_wave_roots: 1,
+    strata: lp.st,
+    is_secret: z_n,
+    is_impure: z_n,
+    is_untrusted: lp.unt,
+    is_elig_kind: rplan_fill(n, 1),
+    node_region: lp.nr,
+    reg_parent: [-1, 0, 1],
+    enclosing_theta: [-1, 0, 1],
+    reg_loop_depth: [0, 1, 2],
+    theta_min_trips: [8, 0],
+    node_depth: lp.nr,
+    in_cond: z_n,
+    is_fallible: lp.fl,
+    is_discharged: z_n,
+    c_eval: lp.ce,
+    s_val: rplan_fill(n, 16),
+    s_code: rplan_fill(n, 24),
+    dom_card: z_n,
+    down_cost: lp.down,
+    is_narrow: lp.nar,
   )
-};
+}
 
 /// Executes REAL `rplan_solve` (Rules 1-5 + `rplan_admit_knapsack`) on prebuilt `RplanInput`.
-rplan_bench_solve(inp: RplanInput) -> int = {
+rplan_bench_solve(inp: RplanInput) -> int {
   out = rplan_solve(inp, rplan_profile_balanced());
   out.actions.len + out.memo_bytes_used
-};
+}
 
 main() -> int = rplan_bench_solve(rplan_build_bench_input(16));

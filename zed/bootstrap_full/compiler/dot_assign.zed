@@ -1,24 +1,13 @@
-//! Standalone zero-import strictly iterative bootstrap mirror for default-local /
-//! dot-exposed syntax, hard fail-closed `E_DOT_EXPOSED_UNBOUND_BLOCK`, per-loop
-//! single-mutation duplicate & redundant `x' = x;` checks, `if..then` validation,
-//! and call-context-safe `pl: pl -> pl:` argument punning
+//! Standalone zero-import strictly iterative bootstrap mirror for default-local / dot-exposed syntax, hard
+//! fail-closed `E_DOT_EXPOSED_UNBOUND_BLOCK`, per-loop single-mutation duplicate & redundant `x' = x;`
+//! checks, `if..then` validation, and call-context-safe `pl: pl -> pl:` argument punning
 //! (`zed/bootstrap_full/compiler/dot_assign.zed`, `PortCaps = []`).
 
 /// Bootstrap diagnostic summary for a single source unit.
-struct BsDaSummary {
-  diags: [int],
-  error_count: int,
-  warn_count: int,
-  exposed_count: int,
-  canon_width: int,
-}
+struct BsDaSummary { diags: [int], error_count: int, warn_count: int, exposed_count: int, canon_width: int }
 
 /// Bootstrap canonical formatter result (`status == 0` means verified idempotent).
-struct BsDaFmtOut {
-  status: int,
-  changed: int,
-  out: [int],
-}
+struct BsDaFmtOut { status: int, changed: int, out: [int] }
 
 /// Compact bootstrap token stream.
 struct BsToks { kinds: [int], starts: [int], ends: [int] }
@@ -30,45 +19,80 @@ bs_da_canon_width() -> int = 110;
 bs_da_is_warning(code: int) -> bool = code == 15;
 
 local bs_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
-local bs_set(v: [int], i: int, x: int) -> [int] = v.set(i, x) else #outOfBounds -> v;
-local bs_fill(n: int, x: int) -> [int] =
-  loop i { initial .o: [int] = []; while i < n; o' = o.push(x); }.o;
 
-local bs_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
-local bs_is_dig(b: int) -> bool = b >= 48 && b <= 57;
-local bs_is_id0(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+local bs_set(v: [int], i: int, x: int) -> [int] = if i >= 0 && i < v.len then (v.set(i, x)
+  else #outOfBounds -> []) else v;
+
+local bs_fill(n: int, x: int) -> [int] = loop i {
+  initial .o: [int] = [];
+  while i < n;
+  o' = o.push(x);
+}.o;
+
+local bs_is_ws(b: int) -> bool = b is int[9..=10, 13, 32];
+
+local bs_is_dig(b: int) -> bool = b is int[48..=57];
+
+local bs_is_id0(b: int) -> bool = b is int[65..=90, 95, 97..=122];
+
 local bs_is_id(b: int) -> bool = bs_is_id0(b) || bs_is_dig(b);
 
-local bs_slice_eq(s1: [int], a1: int, b1: int, s2: [int], a2: int, b2: int) -> bool =
-  if b1 - a1 != b2 - a2 { false } else {
-    loop i {
-      initial .ok = true;
-      while i < b1 - a1 && ok;
-      ok' = bs_gi(s1, a1 + i, -1) == bs_gi(s2, a2 + i, -2);
-    }.ok
-  };
+local bs_slice_eq(s1: [int], a1: int, b1: int, s2: [int], a2: int, b2: int) -> bool = if b1 - a1 != b2 - a2 {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while i < b1 - a1 && ok;
+    ok' = bs_gi(s1, a1 + i, -1) == bs_gi(s2, a2 + i, -2);
+  }.ok
+};
 
-local bs_eq_word(src: [int], s: int, e: int, w: [int]) -> bool =
-  bs_slice_eq(src, s, e, w, 0, w.len);
+local bs_eq_word(src: [int], s: int, e: int, w: [int]) -> bool = bs_slice_eq(src, s, e, w, 0, w.len);
 
-local bs_push_slice(o: [int], src: [int], s: int, e: int) -> [int] =
-  loop i { initial .a = o; while i < e - s; a' = a.push(bs_gi(src, s + i, 32)); }.a;
+local bs_push_slice(o: [int], src: [int], s: int, e: int) -> [int] = loop i {
+  initial .a = o;
+  while i < e - s;
+  a' = a.push(bs_gi(src, s + i, 32));
+}.a;
 
-local bs_kw(src: [int], s: int, e: int) -> int =
-  if e - s == 1 && bs_gi(src, s, 0) == 95 { 6 }
-  else if bs_eq_word(src, s, e, [108, 111, 99, 97, 108]) { 7 }
-  else if bs_eq_word(src, s, e, [105, 102]) { 8 }
-  else if bs_eq_word(src, s, e, [101, 108, 115, 101]) { 9 }
-  else if bs_eq_word(src, s, e, [105, 110, 105, 116, 105, 97, 108]) { 10 }
-  else if bs_eq_word(src, s, e, [116, 104, 101, 110]) { 11 }
-  else if bs_eq_word(src, s, e, [114, 101, 116, 117, 114, 110]) { 14 }
-  else if bs_eq_word(src, s, e, [108, 111, 111, 112]) { 15 }
-  else { 1 };
+local bs_kw(src: [int], s: int, e: int) -> int = if e - s == 1 && bs_gi(src, s, 0) == 95 {
+  6
+} else if bs_eq_word(src, s, e, [108, 111, 99, 97, 108]) { 7 } else if bs_eq_word(src, s, e, [105, 102]) {
+  8
+} else if bs_eq_word(src, s, e, [101, 108, 115, 101]) { 9 } else if bs_eq_word(
+  src,
+  s,
+  e,
+  [105, 110, 105, 116, 105, 97, 108],
+) { 10 } else if bs_eq_word(src, s, e, [116, 104, 101, 110]) { 11 } else if bs_eq_word(
+  src,
+  s,
+  e,
+  [114, 101, 116, 117, 114, 110],
+) { 14 } else if bs_eq_word(src, s, e, [108, 111, 111, 112]) { 15 } else { 1 };
 
-local bs_lex(src: [int]) -> BsToks = {
+local bs_lex_one(b: int) -> int = match b {
+  40 -> 30,
+  41 -> 31,
+  123 -> 32,
+  125 -> 33,
+  91 -> 34,
+  93 -> 35,
+  46 -> 36,
+  44 -> 37,
+  58 -> 38,
+  59 -> 40,
+  61 -> 41,
+  _ -> 50,
+};
+
+local bs_lex(src: [int]) -> BsToks {
   n = src.len;
   lp = loop step {
-    initial .p = 0; initial .ks: [int] = []; initial .ss: [int] = []; initial .es: [int] = [];
+    initial .p = 0;
+    initial .ks: [int] = [];
+    initial .ss: [int] = [];
+    initial .es: [int] = [];
     while step <= n + 1 && p < n;
     b = bs_gi(src, p, 0);
     b1 = bs_gi(src, p + 1, 0);
@@ -76,43 +100,60 @@ local bs_lex(src: [int]) -> BsToks = {
       p' = p + 1;
     } else if b == 34 {
       q = loop j {
-        initial .k = p + 1; initial done = false;
+        initial .k = p + 1;
+        initial done = false;
         while j < n - p && k < n && !done;
         c = bs_gi(src, k, 0);
-        if c == 92 { k' = k + 2; done' = false; }
-        else if c == 34 { k' = k + 1; done' = true; }
-        else { k' = k + 1; done' = false; };
+        if c == 92 {
+          k' = k + 2;
+        } else if c == 34 {
+          k' = k + 1;
+          done' = true;
+        } else {
+          k' = k + 1;
+        };
       }.k;
-      p' = q; ks' = ks.push(3); ss' = ss.push(p); es' = es.push(q);
+      p' = q;
+      ks' = ks.push(3);
+      ss' = ss.push(p);
+      es' = es.push(q);
     } else if bs_is_id0(b) {
       q0 = loop j {
         initial .k = p + 1;
         while j < n - p && k < n && bs_is_id(bs_gi(src, k, 0));
         k' = k + 1;
       }.k;
-      q = if bs_gi(src, q0, 0) == 39 { q0 + 1 } else { q0 };
-      p' = q; ks' = ks.push(bs_kw(src, p, q)); ss' = ss.push(p); es' = es.push(q);
+      q = if bs_gi(src, q0, 0) == 39 then q0 + 1 else q0;
+      p' = q;
+      ks' = ks.push(bs_kw(src, p, q));
+      ss' = ss.push(p);
+      es' = es.push(q);
     } else if bs_is_dig(b) {
       q = loop j {
         initial .k = p + 1;
         while j < n - p && k < n && bs_is_dig(bs_gi(src, k, 0));
         k' = k + 1;
       }.k;
-      p' = q; ks' = ks.push(2); ss' = ss.push(p); es' = es.push(q);
+      p' = q;
+      ks' = ks.push(2);
+      ss' = ss.push(p);
+      es' = es.push(q);
     } else if b == 45 && b1 == 62 {
-      p' = p + 2; ks' = ks.push(42); ss' = ss.push(p); es' = es.push(p + 2);
+      p' = p + 2;
+      ks' = ks.push(42);
+      ss' = ss.push(p);
+      es' = es.push(p + 2);
     } else {
-      tk = match b {
-        40 -> 30, 41 -> 31, 123 -> 32, 125 -> 33, 91 -> 34, 93 -> 35,
-        46 -> 36, 44 -> 37, 58 -> 38, 59 -> 40, 61 -> 41, _ -> 50,
-      };
-      p' = p + 1; ks' = ks.push(tk); ss' = ss.push(p); es' = es.push(p + 1);
+      p' = p + 1;
+      ks' = ks.push(bs_lex_one(b));
+      ss' = ss.push(p);
+      es' = es.push(p + 1);
     };
   };
   BsToks(kinds: lp.ks.push(0), starts: lp.ss.push(n), ends: lp.es.push(n))
-};
+}
 
-local bs_delim_map(t: BsToks) -> [int] = {
+local bs_delim_map(t: BsToks) -> [int] {
   n = t.kinds.len;
   loop i {
     initial .pairs: [int] = bs_fill(n, -1);
@@ -120,124 +161,146 @@ local bs_delim_map(t: BsToks) -> [int] = {
     initial top = 0;
     while i < n;
     k = bs_gi(t.kinds, i, 0);
-    if k == 30 || k == 32 || k == 34 {
-      stk' = bs_set(stk, top, i); top' = top + 1;
-    } else if (k == 31 || k == 33 || k == 35) && top > 0 {
+    if k is int[30, 32, 34] {
+      stk' = bs_set(stk, top, i);
+      top' = top + 1;
+    } else if k is int[31, 33, 35] && top > 0 {
       open = bs_gi(stk, top - 1, -1);
-      pairs' = bs_set(pairs, open, i); top' = top - 1;
+      pairs' = bs_set(pairs, open, i);
+      top' = top - 1;
     };
   }.pairs
-};
+}
 
-/// Canonicalizes `name: name` -> `name:` strictly inside call-argument `(...)` lists,
-/// preserving record literals (`{ a: a, b: 1 }`) and parameter lists (`f(int: int)`).
-bs_da_pun_named_args(src: [int]) -> BsDaFmtOut = {
+/// Canonicalizes `name: name` -> `name:` strictly inside call-argument `(...)` lists, preserving record
+/// literals (`{ a: a, b: 1 }`) and parameter lists (`f(int: int)`).
+bs_da_pun_named_args(src: [int]) -> BsDaFmtOut {
   t = bs_lex(src);
   dm = bs_delim_map(t);
   n = t.kinds.len - 1;
   lp = loop step {
-    initial .i = 0; initial .prev = 0; initial .out: [int] = [];
-    initial .ctx: [int] = bs_fill(n + 2, 0); initial .top = 0; initial .bdep = 0;
+    initial .i = 0;
+    initial .prev = 0;
+    initial .out: [int] = [];
+    initial .ctx: [int] = bs_fill(n + 2, 0);
+    initial .top = 0;
+    initial .bdep = 0;
     while step <= n && i < n;
     k0 = bs_gi(t.kinds, i, 0);
-    prev_k = if i > 0 { bs_gi(t.kinds, i - 1, 0) } else { 0 };
+    prev_k = if i > 0 then bs_gi(t.kinds, i - 1, 0) else 0;
     in_call = top > 0 && bs_gi(ctx, top - 1, 0) == 1;
     if k0 == 30 {
       cl = bs_gi(dm, i, -1);
-      aft = if cl >= 0 { bs_gi(t.kinds, cl + 1, 0) } else { 0 };
-      is_fn_hdr = bdep == 0 && (aft == 41 || aft == 32 || aft == 42);
-      is_call = !is_fn_hdr
-        && (prev_k == 1 || prev_k == 11 || prev_k == 31 || prev_k == 35);
+      aft = if cl >= 0 then bs_gi(t.kinds, cl + 1, 0) else 0;
+      is_fn_hdr = bdep == 0 && aft is int[32, 41..=42];
+      is_call = !is_fn_hdr && prev_k is int[1, 11, 31, 35];
       i' = i + 1;
-      ctx' = bs_set(ctx, top, if is_call { 1 } else { 0 }); top' = top + 1;
-    } else if k0 == 32 || k0 == 34 {
+      ctx' = bs_set(ctx, top, if is_call then 1 else 0);
+      top' = top + 1;
+    } else if k0 is int[32, 34] {
       i' = i + 1;
-      ctx' = bs_set(ctx, top, 0); top' = top + 1;
-      bdep' = if k0 == 32 { bdep + 1 } else { bdep };
-    } else if k0 == 31 || k0 == 33 || k0 == 35 {
+      ctx' = bs_set(ctx, top, 0);
+      top' = top + 1;
+      bdep' = if k0 == 32 then bdep + 1 else bdep;
+    } else if k0 is int[31, 33, 35] {
       i' = i + 1;
-      top' = if top > 0 { top - 1 } else { 0 };
-      bdep' = if k0 == 33 && bdep > 0 { bdep - 1 } else { bdep };
-    } else if in_call && (k0 == 1 || k0 == 11)
+      top' = if top > 0 then top - 1 else 0;
+      bdep' = if k0 == 33 && bdep > 0 then bdep - 1 else bdep;
+    } else if in_call
+      && k0 is int[1, 11]
       && bs_gi(t.kinds, i + 1, 0) == 38
-      && (bs_gi(t.kinds, i + 2, 0) == 1 || bs_gi(t.kinds, i + 2, 0) == 11)
-      && (bs_gi(t.kinds, i + 3, 0) == 37 || bs_gi(t.kinds, i + 3, 0) == 31)
+      && bs_gi(t.kinds, i + 2, 0) is int[1, 11]
+      && bs_gi(t.kinds, i + 3, 0) is int[31, 37]
       && bs_slice_eq(
-        src, bs_gi(t.starts, i, 0), bs_gi(t.ends, i, 0),
-        src, bs_gi(t.starts, i + 2, 0), bs_gi(t.ends, i + 2, 0),
-      )
-    {
+        src,
+        bs_gi(t.starts, i, 0),
+        bs_gi(t.ends, i, 0),
+        src,
+        bs_gi(t.starts, i + 2, 0),
+        bs_gi(t.ends, i + 2, 0),
+      ) {
       o1 = bs_push_slice(out, src, prev, bs_gi(t.ends, i + 1, 0));
-      i' = i + 3; prev' = bs_gi(t.ends, i + 2, 0); out' = o1;
-
+      i' = i + 3;
+      prev' = bs_gi(t.ends, i + 2, 0);
+      out' = o1;
     } else {
       i' = i + 1;
     };
   };
   fin = bs_push_slice(lp.out, src, lp.prev, src.len);
   same = bs_slice_eq(src, 0, src.len, fin, 0, fin.len);
-  BsDaFmtOut(status: 0, changed: if same { 0 } else { 1 }, out: fin)
-};
+  BsDaFmtOut(status: 0, changed: if same then 0 else 1, out: fin)
+}
 
-local bs_then_has_else(t: BsToks, dm: [int], start: int) -> bool = {
+local bs_then_has_else(t: BsToks, dm: [int], start: int) -> bool {
   n = t.kinds.len - 1;
   loop step {
-    initial j = start; initial .found = false; initial done = false;
+    initial j = start;
+    initial .found = false;
+    initial done = false;
     while step <= n && j < n && !done;
     k = bs_gi(t.kinds, j, 0);
     if k == 9 {
-      found' = true; done' = true;
-    } else if k == 40 || k == 33 || k == 0 {
-      found' = false; done' = true;
-    } else if k == 30 || k == 32 || k == 34 {
+      found' = true;
+      done' = true;
+    } else if k is int[0, 33, 40] {
+      done' = true;
+    } else if k is int[30, 32, 34] {
       cl = bs_gi(dm, j, -1);
-      j' = if cl >= 0 { cl + 1 } else { j + 1 }; found' = false; done' = false;
+      j' = if cl >= 0 then cl + 1 else j + 1;
     } else {
-      j' = j + 1; found' = false; done' = false;
+      j' = j + 1;
     };
   }.found
-};
+}
 
-local bs_wr_contains(
-  src: [int], t: BsToks, wr: [int], lo: int, hi: int, ns: int, ne: int,
-) -> bool =
-  loop j {
-    initial .hit = false;
-    while j < hi - lo && !hit;
-    ti = bs_gi(wr, lo + j, -1);
-    hit' = ti >= 0 && bs_slice_eq(
-      src, bs_gi(t.starts, ti, 0), bs_gi(t.ends, ti, 0), src, ns, ne,
-    );
-  }.hit;
+local bs_wr_contains(src: [int], t: BsToks, wr: [int], lo: int, hi: int, ns: int, ne: int) -> bool = loop j {
+  initial .hit = false;
+  while j < hi - lo && !hit;
+  ti = bs_gi(wr, lo + j, -1);
+  hit' = ti >= 0 && bs_slice_eq(src, bs_gi(t.starts, ti, 0), bs_gi(t.ends, ti, 0), src, ns, ne);
+}.hit;
 
-local bs_da_count_summary(diags: [int], exp_cnt: int, deny_warnings: bool) -> BsDaSummary = {
+local bs_da_count_summary(diags: [int], exp_cnt: int, deny_warnings: bool) -> BsDaSummary {
   cnts = loop i {
-    initial .errs = 0; initial .warns = 0;
+    initial .errs = 0;
+    initial .warns = 0;
     while i < diags.len;
     c = bs_gi(diags, i, 0);
     if bs_da_is_warning(c) {
-      errs' = if deny_warnings { errs + 1 } else { errs }; warns' = warns + 1;
-    } else { errs' = errs + 1; };
+      errs' = if deny_warnings { errs + 1 } else { errs };
+      warns' = warns + 1;
+    } else {
+      errs' = errs + 1;
+    };
   };
   BsDaSummary(
-    diags:, error_count: cnts.errs, warn_count: cnts.warns,
-    exposed_count: exp_cnt, canon_width: bs_da_canon_width(),
+    diags:,
+    error_count: cnts.errs,
+    warn_count: cnts.warns,
+    exposed_count: exp_cnt,
+    canon_width: bs_da_canon_width(),
   )
-};
+}
 
-/// Standalone bootstrap verifier checking retired `local` (`1`), top-level `.` (`2`),
-/// hard fail-closed `E_DOT_EXPOSED_UNBOUND_BLOCK` (`3`), `._` (`4`), `.x' =` (`8`),
-/// per-loop duplicate `x' =` (`11`), mixed `if` form (`12`), multi-token `if..then`
-/// missing `else` (`13`), and redundant `x' = x;` (`15`).
-bs_da_verify_source(src: [int], deny_warnings: bool) -> BsDaSummary = {
+/// Standalone bootstrap verifier checking retired `local` (`1`), top-level `.` (`2`), hard fail-closed
+/// `E_DOT_EXPOSED_UNBOUND_BLOCK` (`3`), `._` (`4`), `.x' =` (`8`), per-loop duplicate `x' =` (`11`), mixed
+/// `if` form (`12`), multi-token `if..then` missing `else` (`13`), and redundant `x' = x;` (`15`).
+bs_da_verify_source(src: [int], deny_warnings: bool) -> BsDaSummary {
   t = bs_lex(src);
   dm = bs_delim_map(t);
   n = t.kinds.len - 1;
   lp = loop i {
-    initial .dep = 0; initial .diags: [int] = []; initial .exp_cnt = 0;
-    initial .ebind = 0; initial .bbind: [int] = bs_fill(n + 4, 1);
-    initial .ldep: [int] = bs_fill(n + 2, -1); initial .lmrk: [int] = bs_fill(n + 2, 0);
-    initial .ltop = 0; initial .wr: [int] = bs_fill(n + 2, -1); initial .wlen = 0;
+    initial .dep = 0;
+    initial .diags: [int] = [];
+    initial .exp_cnt = 0;
+    initial .ebind = 0;
+    initial .bbind: [int] = bs_fill(n + 4, 1);
+    initial .ldep: [int] = bs_fill(n + 2, -1);
+    initial .lmrk: [int] = bs_fill(n + 2, 0);
+    initial .ltop = 0;
+    initial .wr: [int] = bs_fill(n + 2, -1);
+    initial .wlen = 0;
     while i < n;
     k = bs_gi(t.kinds, i, 0);
     pk = if i > 0 { bs_gi(t.kinds, i - 1, 0) } else { 0 };
@@ -247,40 +310,43 @@ bs_da_verify_source(src: [int], deny_warnings: bool) -> BsDaSummary = {
     if k == 32 {
       nd = dep + 1;
       is_b = if dep == 0 { 1 } else if pk == 9 { bs_gi(bbind, nd, 0) } else { ebind };
-      is_lp = pk == 15 || (pk == 1 && p2k == 15);
-      dep' = nd; ebind' = 0; bbind' = bs_set(bbind, nd, is_b);
+      is_lp = pk == 15 || pk == 1 && p2k == 15;
+      dep' = nd;
+      ebind' = 0;
+      bbind' = bs_set(bbind, nd, is_b);
       ldep' = if is_lp { bs_set(ldep, ltop, nd) } else { ldep };
       lmrk' = if is_lp { bs_set(lmrk, ltop, wlen) } else { lmrk };
       ltop' = if is_lp { ltop + 1 } else { ltop };
     } else if k == 33 {
       pop_lp = ltop > 0 && bs_gi(ldep, ltop - 1, -1) == dep;
-      dep' = if dep > 0 { dep - 1 } else { 0 }; ebind' = 0;
+      dep' = if dep > 0 { dep - 1 } else { 0 };
+      ebind' = 0;
       ltop' = if pop_lp { ltop - 1 } else { ltop };
       wlen' = if pop_lp { bs_gi(lmrk, ltop - 1, 0) } else { wlen };
-    } else if k == 41 || k == 42 || k == 14 || k == 30 || k == 37 || k == 38 {
+    } else if k is int[14, 30, 37..=38, 41..=42] {
       ebind' = 1;
     } else if k == 40 {
       ebind' = 0;
     } else if k == 7 && dep > 0 {
       diags' = diags.push(1);
-    } else if k == 36 && dep == 0 && (pk == 0 || pk == 40 || pk == 30 || pk == 37 || pk == 38) {
+    } else if k == 36 && dep == 0 && pk is int[0, 30, 37..=38, 40] {
       diags' = diags.push(2);
     } else if k == 36 && dep > 0 && nk == 6 {
       diags' = diags.push(4);
-    } else if k == 36 && dep > 0 && nk == 1
-      && (pk == 32 || pk == 40 || pk == 10 || pk == 30 || pk == 37 || pk == 38)
-    {
-      ns = bs_gi(t.starts, i + 1, 0); ne = bs_gi(t.ends, i + 1, 0);
+    } else if k == 36 && dep > 0 && nk == 1 && pk is int[10, 30, 32, 37..=38, 40] {
+      ns = bs_gi(t.starts, i + 1, 0);
+      ne = bs_gi(t.ends, i + 1, 0);
       is_prm = ne > ns + 1 && bs_gi(src, ne - 1, 0) == 39;
-      d1 = if is_prm { diags.push(8) }
-        else if bs_gi(bbind, dep, 1) == 0 { diags.push(3) } else { diags };
-      diags' = d1; exp_cnt' = if is_prm { exp_cnt } else { exp_cnt + 1 };
+      d1 = if is_prm { diags.push(8) } else if bs_gi(bbind, dep, 1) == 0 { diags.push(3) } else { diags };
+      diags' = d1;
+      exp_cnt' = if is_prm { exp_cnt } else { exp_cnt + 1 };
     } else if k == 1 && nk == 41 {
-      ns = bs_gi(t.starts, i, 0); ne = bs_gi(t.ends, i, 0);
+      ns = bs_gi(t.starts, i, 0);
+      ne = bs_gi(t.ends, i, 0);
       if ne > ns + 1 && bs_gi(src, ne - 1, 0) == 39 {
-        is_self = n2k == 1 && bs_gi(t.kinds, i + 3, 0) == 40 && bs_slice_eq(
-          src, ns, ne - 1, src, bs_gi(t.starts, i + 2, 0), bs_gi(t.ends, i + 2, 0),
-        );
+        is_self = n2k == 1
+          && bs_gi(t.kinds, i + 3, 0) == 40
+          && bs_slice_eq(src, ns, ne - 1, src, bs_gi(t.starts, i + 2, 0), bs_gi(t.ends, i + 2, 0));
         d1 = if is_self { diags.push(15) } else { diags };
         in_lp = ltop > 0 && bs_gi(ldep, ltop - 1, -1) == dep;
         lo = if in_lp { bs_gi(lmrk, ltop - 1, 0) } else { wlen };
@@ -290,19 +356,44 @@ bs_da_verify_source(src: [int], deny_warnings: bool) -> BsDaSummary = {
         wlen' = if in_lp && !dup { wlen + 1 } else { wlen };
       };
     } else if k == 11 && pk != 36 {
-      diags' = if nk == 32 { diags.push(12) }
-        else if !bs_then_has_else(t, dm, i + 1) { diags.push(13) } else { diags };
+      diags' = if nk == 32 { diags.push(12) } else if !bs_then_has_else(t, dm, i + 1) {
+        diags.push(13)
+      } else { diags };
     };
   };
   bs_da_count_summary(lp.diags, lp.exp_cnt, deny_warnings)
-};
+}
 
 /// Self-check entry for standalone `TraceOrderCert` `Grade::Proved` & 4-way ELF parity.
-bs_da_self_check() -> int = {
+bs_da_self_check() -> int {
   // "f(a: int) = g(a: a, b: 1);" -> "f(a: int) = g(a:, b: 1);"
   pun_in = [
-    102, 40, 97, 58, 32, 105, 110, 116, 41, 32, 61, 32,
-    103, 40, 97, 58, 32, 97, 44, 32, 98, 58, 32, 49, 41, 59,
+    102,
+    40,
+    97,
+    58,
+    32,
+    105,
+    110,
+    116,
+    41,
+    32,
+    61,
+    32,
+    103,
+    40,
+    97,
+    58,
+    32,
+    97,
+    44,
+    32,
+    98,
+    58,
+    32,
+    49,
+    41,
+    59,
   ];
   p1 = bs_da_pun_named_args(pun_in);
   p2 = bs_da_pun_named_args(p1.out);
@@ -310,14 +401,15 @@ bs_da_self_check() -> int = {
   rec_in = [123, 32, 97, 58, 32, 97, 44, 32, 98, 58, 32, 49, 32, 125];
   pr = bs_da_pun_named_args(rec_in);
   // "f() { { .x = 1; }; }" -> E_DOT_EXPOSED_UNBOUND_BLOCK (3)
-  unb_in = [
-    102, 40, 41, 32, 123, 32, 123, 32, 46, 120, 32, 61, 32, 49, 59, 32, 125, 59, 32, 125,
-  ];
+  unb_in = [102, 40, 41, 32, 123, 32, 123, 32, 46, 120, 32, 61, 32, 49, 59, 32, 125, 59, 32, 125];
   unb_r = bs_da_verify_source(unb_in, false);
-  if p1.status == 0 && p1.changed == 1 && p2.changed == 0 && pr.changed == 0
-    && unb_r.error_count == 1 && bs_gi(unb_r.diags, 0, 0) == 3
-    && bs_da_canon_width() == 110
-  { 1 } else { 0 }
-};
+  if p1.status == 0
+    && p1.changed == 1
+    && p2.changed == 0
+    && pr.changed == 0
+    && unb_r.error_count == 1
+    && bs_gi(unb_r.diags, 0, 0) == 3
+    && bs_da_canon_width() == 110 { 1 } else { 0 }
+}
 
 main() -> int = bs_da_self_check();

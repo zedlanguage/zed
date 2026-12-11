@@ -1,6 +1,6 @@
-//! Cross-port retained-mode adapters: DOM/Scene patcher, GPU uniform pipeline, and SQL prepared
-//! statement (`zed/bootstrap_full/rt/retained_port.zed`, `PortCaps = []`; ports `zed-rt` retained_port).
-//! Proves bit-exact commutation (`submit_immediate == invoke(patch(retain(s), d), hot)`) and O(1) warm waves.
+//! Cross-port retained-mode adapters: DOM/Scene patcher, GPU uniform pipeline, and SQL prepared statement
+//! (`zed/bootstrap_full/rt/retained_port.zed`, `PortCaps = []`; ports `zed-rt` retained_port). Proves
+//! bit-exact commutation (`submit_immediate == invoke(patch(retain(s), d), hot)`) and O(1) warm waves.
 
 // --- 1. Retained DOM / Scene Patcher (`design/05-07 §9 #1`) ---
 
@@ -19,11 +19,7 @@ struct RportDomMount {
 }
 
 /// Data record for the retained-port (`RportDomOut`).
-struct RportDomOut {
-  viewport_area: int,
-  hit_node: int,
-  layout_checksum: int,
-}
+struct RportDomOut { viewport_area: int, hit_node: int, layout_checksum: int }
 
 // --- 2. Retained GPU Pipeline / Uniform Buffer (`design/05-07 §9 #2`) ---
 
@@ -43,12 +39,7 @@ struct RportGpuPipe {
 }
 
 /// Data record for the retained-port (`RportGpuOut`).
-struct RportGpuOut {
-  tx_sum: int,
-  ty_sum: int,
-  tz_sum: int,
-  draw_checksum: int,
-}
+struct RportGpuOut { tx_sum: int, ty_sum: int, tz_sum: int, draw_checksum: int }
 
 // --- 3. Retained SQL Prepared Statement (`design/05-07 §9 #3`) ---
 
@@ -67,51 +58,55 @@ struct RportSqlPlan {
 }
 
 /// Data record for the retained-port (`RportSqlOut`).
-struct RportSqlOut {
-  row_count: int,
-  aggregate_score: int,
-  plan_checksum: int,
-}
+struct RportSqlOut { row_count: int, aggregate_score: int, plan_checksum: int }
 
 /// Data record for the retained-port carrying rport o1 fixture (`dom`, `gpu`, `sql`, `v`).
-struct RportO1Fixture {
-  dom: RportDomMount,
-  gpu: RportGpuPipe,
-  sql: RportSqlPlan,
-}
+struct RportO1Fixture { dom: RportDomMount, gpu: RportGpuPipe, sql: RportSqlPlan }
 
 local rport_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
-local rport_abs(x: int) -> int = if x < 0 { 0 - x } else { x };
-local rport_sub0(a: int, b: int) -> int = if a > b { a - b } else { 0 };
-local rport_min(a: int, b: int) -> int = if a <= b { a } else { b };
 
-/// Exact two's-complement 64-bit wrapping arithmetic matching Rust `u64`/`i64` bit-for-bit
-/// (inline i64 intermediates throughout -> zero BigInt heap allocations!).
+local rport_abs(x: int) -> int = if x < 0 then 0 - x else x;
+
+local rport_sub0(a: int, b: int) -> int = if a > b then a - b else 0;
+
+local rport_min(a: int, b: int) -> int = if a <= b then a else b;
+
+/// Exact two's-complement 64-bit wrapping arithmetic matching Rust `u64`/`i64` bit-for-bit (inline i64
+/// intermediates throughout -> zero BigInt heap allocations!).
 local rport_u32(x: int) -> int = bitAnd(x, 4294967295);
+
 local rport_u64_lo(x: int) -> int = bitAnd(x, 4294967295);
+
 local rport_u64_hi(x: int) -> int = bitAnd(shr(x, 32), 4294967295);
 
-local rport_u64_pack(hi: int, lo: int) -> int = {
-  h = bitAnd(hi, 4294967295); l = bitAnd(lo, 4294967295);
-  if h >= 2147483648 { (h - 4294967296) * 4294967296 + l } else { h * 4294967296 + l }
-};
+local rport_u64_pack(hi: int, lo: int) -> int {
+  h = bitAnd(hi, 4294967295);
+  l = bitAnd(lo, 4294967295);
+  if h >= 2147483648 then (h - 4294967296) * 4294967296 + l else h * 4294967296 + l
+}
 
 local rport_u64_shl32(x: int) -> int = rport_u64_pack(bitAnd(x, 4294967295), 0);
 
-local rport_u64_add(a: int, b: int) -> int = {
+local rport_u64_add(a: int, b: int) -> int {
   lo = rport_u64_lo(a) + rport_u64_lo(b);
   rport_u64_pack(rport_u64_hi(a) + rport_u64_hi(b) + shr(lo, 32), lo)
-};
+}
 
-local rport_u64_xor(a: int, b: int) -> int =
-  rport_u64_pack(bitXor(rport_u64_hi(a), rport_u64_hi(b)), bitXor(rport_u64_lo(a), rport_u64_lo(b)));
+local rport_u64_xor(a: int, b: int) -> int = rport_u64_pack(
+  bitXor(rport_u64_hi(a), rport_u64_hi(b)),
+  bitXor(rport_u64_lo(a), rport_u64_lo(b)),
+);
 
 /// Schoolbook 4x16-bit wrapping multiply mod 2^64 using inline i64 intermediates (no BigInt).
-local rport_u64_mul(a: int, b: int) -> int = {
-  a0 = bitAnd(a, 65535); a1 = bitAnd(shr(a, 16), 65535);
-  a2 = bitAnd(shr(a, 32), 65535); a3 = bitAnd(shr(a, 48), 65535);
-  b0 = bitAnd(b, 65535); b1 = bitAnd(shr(b, 16), 65535);
-  b2 = bitAnd(shr(b, 32), 65535); b3 = bitAnd(shr(b, 48), 65535);
+local rport_u64_mul(a: int, b: int) -> int {
+  a0 = bitAnd(a, 65535);
+  a1 = bitAnd(shr(a, 16), 65535);
+  a2 = bitAnd(shr(a, 32), 65535);
+  a3 = bitAnd(shr(a, 48), 65535);
+  b0 = bitAnd(b, 65535);
+  b1 = bitAnd(shr(b, 16), 65535);
+  b2 = bitAnd(shr(b, 32), 65535);
+  b3 = bitAnd(shr(b, 48), 65535);
   s0 = a0 * b0;
   s1 = a0 * b1 + a1 * b0 + shr(s0, 16);
   s2 = a0 * b2 + a1 * b1 + a2 * b0 + shr(s1, 16);
@@ -119,147 +114,228 @@ local rport_u64_mul(a: int, b: int) -> int = {
   lo = bitAnd(s0, 65535) + shl(bitAnd(s1, 65535), 16);
   hi = bitAnd(s2, 65535) + shl(bitAnd(s3, 65535), 16);
   rport_u64_pack(hi, lo)
-};
+}
 
-local rport_u64_rotl(x: int, r0: int) -> int = {
+local rport_u64_rotl(x: int, r0: int) -> int {
   r = bitAnd(r0, 63);
   if r <= 0 || r >= 64 { x } else {
-    h = rport_u64_hi(x); l = rport_u64_lo(x);
+    h = rport_u64_hi(x);
+    l = rport_u64_lo(x);
     if r < 32 {
       nr = 32 - r;
       if nr >= 0 { rport_u64_pack(bitOr(shl(h, r), shr(l, nr)), bitOr(shl(l, r), shr(h, nr))) } else { x }
-    } else if r == 32 {
-      rport_u64_pack(l, h)
-    } else {
-      s = r - 32; ns = 32 - s;
-      if s >= 0 && ns >= 0 { rport_u64_pack(bitOr(shl(l, s), shr(h, ns)), bitOr(shl(h, s), shr(l,
-        ns))) } else { x }
+    } else if r == 32 { rport_u64_pack(l, h) } else {
+      s = r - 32;
+      ns = 32 - s;
+      if s >= 0 && ns >= 0 {
+        rport_u64_pack(bitOr(shl(l, s), shr(h, ns)), bitOr(shl(h, s), shr(l, ns)))
+      } else { x }
     }
   }
-};
+}
 
 local rport_u64_rotr(x: int, r0: int) -> int = rport_u64_rotl(x, 64 - bitAnd(r0, 63));
 
 /// Rust `dom.rs` / `gpu.rs` / `sql.rs` splitmix constants in canonical signed i64 representation.
-local rport_k_9e37() -> int = -7046029254386353131; // 0x9E37_79B9_7F4A_7C15
-local rport_k_bf58() -> int = -4658895280553007687; // 0xBF58_476D_1CE4_E5B9
-local rport_k_94d0() -> int = -7723592293110705685; // 0x94D0_49BB_1331_11EB
-local rport_k_517c() -> int = 5871781006564002453;  // 0x517C_C1B7_2722_0A95
-local rport_k_d1b5() -> int = -3335678366873096957; // 0xD1B5_4A32_D192_ED03
+local rport_k_9e37() -> int = -7046029254386353131;  // 0x9E37_79B9_7F4A_7C15
 
-local rport_dom_area_k(tw: int, th: int, scale: int) -> int =
-  rport_u64_add(rport_u64_mul(tw, scale), rport_u64_mul(th, scale));
-local rport_dom_hit_k(nc: int, cx: int, cy: int, scroll: int, hover: int) -> int =
-  if nc <= 0 { 0 } else { (rport_abs(rport_u64_xor(rport_u64_add(cx, scroll),
-    cy)) + rport_u32(hover)) mod nc };
-local rport_gpu_axis_k(sum_v: int, v_cnt: int, scale: int, trans: int) -> int =
-  rport_u64_add(rport_u64_mul(sum_v, scale), rport_u64_mul(v_cnt, trans));
-local rport_sql_span_k(min_k: int, max_k: int) -> int = if max_k >= min_k { (max_k - min_k) + 1 } else { 0 };
+local rport_k_bf58() -> int = -4658895280553007687;  // 0xBF58_476D_1CE4_E5B9
+
+local rport_k_94d0() -> int = -7723592293110705685;  // 0x94D0_49BB_1331_11EB
+
+local rport_k_517c() -> int = 5871781006564002453;  // 0x517C_C1B7_2722_0A95
+
+local rport_k_d1b5() -> int = -3335678366873096957;  // 0xD1B5_4A32_D192_ED03
+
+local rport_dom_area_k(tw: int, th: int, scale: int) -> int = rport_u64_add(
+  rport_u64_mul(tw, scale),
+  rport_u64_mul(th, scale),
+);
+
+local rport_dom_hit_k(nc: int, cx: int, cy: int, scroll: int, hover: int) -> int = if nc
+  <= 0 then 0 else (rport_abs(rport_u64_xor(rport_u64_add(cx, scroll), cy)) + rport_u32(hover)) mod nc;
+
+local rport_gpu_axis_k(sum_v: int, v_cnt: int, scale: int, trans: int) -> int = rport_u64_add(
+  rport_u64_mul(sum_v, scale),
+  rport_u64_mul(v_cnt, trans),
+);
+
+local rport_sql_span_k(min_k: int, max_k: int) -> int = if max_k >= min_k then max_k - min_k + 1 else 0;
 
 // --- DOM Adapter: retain / patch / invoke / submit_immediate ---
 
 /// Retains static DOM layout geometry once in O(N), computing aggregate bounds and tree fingerprint.
-rport_dom_retain(template_id: int, tags: Vec(int), widths: Vec(int), heights: Vec(int),
-  styles: Vec(int)) -> RportDomMount = {
+rport_dom_retain(
+  template_id: int,
+  tags: Vec(int),
+  widths: Vec(int),
+  heights: Vec(int),
+  styles: Vec(int),
+) -> RportDomMount {
   n = widths.len;
   lp = loop i {
-    initial .tw = 0; initial .th = 0; initial .fp = rport_u64_mul(rport_u32(template_id), rport_k_9e37());
+    initial .tw = 0;
+    initial .th = 0;
+    initial .fp = rport_u64_mul(rport_u32(template_id), rport_k_9e37());
     while i < n;
-    w = rport_gi(widths, i, 0); h = rport_gi(heights, i, 0);
-    tw' = rport_u64_add(tw, w); th' = rport_u64_add(th, h);
+    w = rport_gi(widths, i, 0);
+    h = rport_gi(heights, i, 0);
+    tw' = rport_u64_add(tw, w);
+    th' = rport_u64_add(th, h);
     e0 = rport_u64_xor(rport_u64_shl32(rport_gi(tags, i, 0)), rport_u64_mul(i, rport_k_bf58()));
     e1 = rport_u64_xor(rport_u64_xor(e0, rport_gi(styles, i, 0)), rport_u64_rotl(w, 13));
     elem = rport_u64_xor(e1, rport_u64_rotr(h, 7));
     fp' = rport_u64_add(rport_u64_rotl(fp, 17), elem);
   };
   RportDomMount(
-    template_id:, node_count: n, total_width: lp.tw, total_height: lp.th,
-    tree_fp: lp.fp, patched_scale: 1, patched_scroll: 0, patched_flags: 0,
-    scaled_area: rport_u64_add(lp.tw, lp.th), attr_mix: lp.fp,
+    template_id:,
+    node_count: n,
+    total_width: lp.tw,
+    total_height: lp.th,
+    tree_fp: lp.fp,
+    patched_scale: 1,
+    patched_scroll: 0,
+    patched_flags: 0,
+    scaled_area: rport_u64_add(lp.tw, lp.th),
+    attr_mix: lp.fp,
   )
-};
+}
 
 /// Executes `dom patch` in the retained-port DOM/GPU/SQL adapter runtime returning [RportDomMount].
-rport_dom_patch(m: RportDomMount, scale: int, scroll: int, flags: int) -> RportDomMount = {
+rport_dom_patch(m: RportDomMount, scale: int, scroll: int, flags: int) -> RportDomMount {
   area = rport_dom_area_k(m.total_width, m.total_height, scale);
   a0 = rport_u64_add(m.tree_fp, rport_u64_mul(scale, rport_k_94d0()));
   am = rport_u64_xor(rport_u64_xor(a0, rport_u64_rotl(scroll, 9)), rport_u64_rotr(flags, 11));
-  m with { patched_scale = scale, patched_scroll = scroll, patched_flags = flags, scaled_area = area,
-    attr_mix = am }
-};
+  m with {
+    patched_scale = scale,
+    patched_scroll = scroll,
+    patched_flags = flags,
+    scaled_area = area,
+    attr_mix = am,
+  }
+}
 
 /// Executes `dom invoke` in the retained-port DOM/GPU/SQL adapter runtime returning [RportDomOut].
-rport_dom_invoke(m: RportDomMount, cx: int, cy: int, hover: int) -> RportDomOut = {
+rport_dom_invoke(m: RportDomMount, cx: int, cy: int, hover: int) -> RportDomOut {
   hit = rport_dom_hit_k(m.node_count, cx, cy, m.patched_scroll, hover);
   c0 = rport_u64_add(rport_u64_add(m.attr_mix, rport_u64_rotl(cx, 5)), rport_u64_rotl(cy, 11));
-  chk = rport_u64_xor(rport_u64_xor(c0, rport_u64_mul(rport_u32(hit), rport_k_517c())),
-    rport_u32(m.template_id));
+  chk = rport_u64_xor(
+    rport_u64_xor(c0, rport_u64_mul(rport_u32(hit), rport_k_517c())),
+    rport_u32(m.template_id),
+  );
   RportDomOut(viewport_area: m.scaled_area, hit_node: hit, layout_checksum: chk)
-};
+}
 
 /// Executes `dom immediate` on [template_id], [tags] in the retained-port DOM/GPU/SQL adapter runtime.
 rport_dom_immediate(
-  template_id: int, tags: Vec(int), widths: Vec(int), heights: Vec(int), styles: Vec(int),
-  scale: int, scroll: int, flags: int, cx: int, cy: int, hover: int,
-) -> RportDomOut = {
+  template_id: int,
+  tags: Vec(int),
+  widths: Vec(int),
+  heights: Vec(int),
+  styles: Vec(int),
+  scale: int,
+  scroll: int,
+  flags: int,
+  cx: int,
+  cy: int,
+  hover: int,
+) -> RportDomOut {
   m0 = rport_dom_retain(template_id, tags, widths, heights, styles);
   m1 = rport_dom_patch(m0, scale, scroll, flags);
   rport_dom_invoke(m1, cx, cy, hover)
-};
+}
 
 // --- GPU Adapter: retain / patch / invoke / submit_immediate ---
 
 /// Retains static GPU vertex buffers once in O(N), pre-summing vertex axes and VBO fingerprint.
-rport_gpu_retain(shader_id: int, vx: Vec(int), vy: Vec(int), vz: Vec(int)) -> RportGpuPipe = {
+rport_gpu_retain(shader_id: int, vx: Vec(int), vy: Vec(int), vz: Vec(int)) -> RportGpuPipe {
   n = vx.len;
   lp = loop i {
-    initial .sx = 0; initial .sy = 0; initial .sz = 0;
+    initial .sx = 0;
+    initial .sy = 0;
+    initial .sz = 0;
     initial .fp = rport_u64_mul(rport_u32(shader_id), rport_k_d1b5());
     while i < n;
-    x = rport_gi(vx, i, 0); y = rport_gi(vy, i, 0); z = rport_gi(vz, i, 0);
-    sx' = rport_u64_add(sx, x); sy' = rport_u64_add(sy, y); sz' = rport_u64_add(sz, z);
+    x = rport_gi(vx, i, 0);
+    y = rport_gi(vy, i, 0);
+    z = rport_gi(vz, i, 0);
+    sx' = rport_u64_add(sx, x);
+    sy' = rport_u64_add(sy, y);
+    sz' = rport_u64_add(sz, z);
     m0 = rport_u64_xor(rport_u64_xor(x, rport_u64_rotl(y, 21)), rport_u64_rotr(z, 19));
     mix = rport_u64_xor(m0, rport_u64_mul(i, rport_k_9e37()));
     fp' = rport_u64_add(rport_u64_rotl(fp, 13), mix);
   };
   RportGpuPipe(
-    shader_id:, vertex_count: n, sum_x: lp.sx, sum_y: lp.sy, sum_z: lp.sz,
-    vbo_fp: lp.fp, tx_sum: lp.sx, ty_sum: lp.sy, tz_sum: lp.sz, material_id: 0, uniform_mix: lp.fp,
+    shader_id:,
+    vertex_count: n,
+    sum_x: lp.sx,
+    sum_y: lp.sy,
+    sum_z: lp.sz,
+    vbo_fp: lp.fp,
+    tx_sum: lp.sx,
+    ty_sum: lp.sy,
+    tz_sum: lp.sz,
+    material_id: 0,
+    uniform_mix: lp.fp,
   )
-};
+}
 
 /// Executes `gpu patch` in the retained-port DOM/GPU/SQL adapter runtime returning [RportGpuPipe].
-rport_gpu_patch(p: RportGpuPipe, sx: int, sy: int, sz: int, tx: int, ty: int, tz: int,
-  mat_id: int) -> RportGpuPipe = {
+rport_gpu_patch(
+  p: RportGpuPipe,
+  sx: int,
+  sy: int,
+  sz: int,
+  tx: int,
+  ty: int,
+  tz: int,
+  mat_id: int,
+) -> RportGpuPipe {
   x1 = rport_gpu_axis_k(p.sum_x, p.vertex_count, sx, tx);
   y1 = rport_gpu_axis_k(p.sum_y, p.vertex_count, sy, ty);
   z1 = rport_gpu_axis_k(p.sum_z, p.vertex_count, sz, tz);
   u0 = rport_u64_add(p.vbo_fp, rport_u64_mul(rport_u32(mat_id), rport_k_bf58()));
   um = rport_u64_xor(rport_u64_xor(u0, rport_u64_rotl(sx, 7)), rport_u64_rotr(ty, 11));
   p with { tx_sum = x1, ty_sum = y1, tz_sum = z1, material_id = mat_id, uniform_mix = um }
-};
+}
 
 /// Executes `gpu invoke` in the retained-port DOM/GPU/SQL adapter runtime returning [RportGpuOut].
-rport_gpu_invoke(p: RportGpuPipe, seed: int, count: int, tick: int) -> RportGpuOut = {
+rport_gpu_invoke(p: RportGpuPipe, seed: int, count: int, tick: int) -> RportGpuOut {
   pm = rport_u64_xor(rport_u64_mul(seed, rport_u64_add(rport_u32(count), 1)), rport_u64_rotl(tick, 15));
   c0 = rport_u64_xor(rport_u64_add(p.uniform_mix, pm), p.tx_sum);
   c1 = rport_u64_xor(rport_u64_xor(c0, rport_u64_rotl(p.ty_sum, 19)), rport_u64_rotr(p.tz_sum, 23));
   chk = rport_u64_xor(c1, rport_u32(p.shader_id));
   RportGpuOut(tx_sum: p.tx_sum, ty_sum: p.ty_sum, tz_sum: p.tz_sum, draw_checksum: chk)
-};
+}
 
 /// Executes `gpu immediate` on [shader_id], [vx] in the retained-port DOM/GPU/SQL adapter runtime.
 rport_gpu_immediate(
-  shader_id: int, vx: Vec(int), vy: Vec(int), vz: Vec(int),
-  sx: int, sy: int, sz: int, tx: int, ty: int, tz: int, mat_id: int,
-  seed: int, count: int, tick: int,
-) -> RportGpuOut = {
+  shader_id: int,
+  vx: Vec(int),
+  vy: Vec(int),
+  vz: Vec(int),
+  sx: int,
+  sy: int,
+  sz: int,
+  tx: int,
+  ty: int,
+  tz: int,
+  mat_id: int,
+  seed: int,
+  count: int,
+  tick: int,
+) -> RportGpuOut {
   n = vx.len;
   lp = loop i {
-    initial .ax = 0; initial .ay = 0; initial .az = 0;
+    initial .ax = 0;
+    initial .ay = 0;
+    initial .az = 0;
     initial .fp = rport_u64_mul(rport_u32(shader_id), rport_k_d1b5());
     while i < n;
-    x = rport_gi(vx, i, 0); y = rport_gi(vy, i, 0); z = rport_gi(vz, i, 0);
+    x = rport_gi(vx, i, 0);
+    y = rport_gi(vy, i, 0);
+    z = rport_gi(vz, i, 0);
     ax' = rport_u64_add(ax, rport_u64_add(rport_u64_mul(x, sx), tx));
     ay' = rport_u64_add(ay, rport_u64_add(rport_u64_mul(y, sy), ty));
     az' = rport_u64_add(az, rport_u64_add(rport_u64_mul(z, sz), tz));
@@ -274,12 +350,12 @@ rport_gpu_immediate(
   c1 = rport_u64_xor(rport_u64_xor(c0, rport_u64_rotl(lp.ay, 19)), rport_u64_rotr(lp.az, 23));
   chk = rport_u64_xor(c1, rport_u32(shader_id));
   RportGpuOut(tx_sum: lp.ax, ty_sum: lp.ay, tz_sum: lp.az, draw_checksum: chk)
-};
+}
 
 // --- SQL Adapter: retain / patch / invoke / submit_immediate ---
 
 /// Retains static SQL column weights once in O(N), precomputing `weight_sum` and plan fingerprint.
-rport_sql_retain(table_id: int, weights: Vec(int), base_off: int) -> RportSqlPlan = {
+rport_sql_retain(table_id: int, weights: Vec(int), base_off: int) -> RportSqlPlan {
   n = weights.len;
   lp = loop i {
     initial .ws = 0;
@@ -291,82 +367,107 @@ rport_sql_retain(table_id: int, weights: Vec(int), base_off: int) -> RportSqlPla
     fp' = rport_u64_add(rport_u64_rotl(fp, 11), elem);
   };
   RportSqlPlan(
-    table_id:, base_offset: base_off, col_count: n, weight_sum: lp.ws,
-    plan_fp: lp.fp, bound_min: 0, bound_max: -1, bound_span: 0, bound_score_base: 0, bound_mix: lp.fp,
+    table_id:,
+    base_offset: base_off,
+    col_count: n,
+    weight_sum: lp.ws,
+    plan_fp: lp.fp,
+    bound_min: 0,
+    bound_max: -1,
+    bound_span: 0,
+    bound_score_base: 0,
+    bound_mix: lp.fp,
   )
-};
+}
 
 /// Executes `sql patch` in the retained-port DOM/GPU/SQL adapter runtime returning [RportSqlPlan].
-rport_sql_patch(pl: RportSqlPlan, min_k: int, max_k: int, mult: int) -> RportSqlPlan = {
+rport_sql_patch(pl: RportSqlPlan, min_k: int, max_k: int, mult: int) -> RportSqlPlan {
   span = rport_sql_span_k(min_k, max_k);
   sb = rport_u64_add(rport_u64_mul(pl.weight_sum, mult), rport_u64_mul(pl.col_count, pl.base_offset));
   b0 = rport_u64_add(pl.plan_fp, rport_u64_rotl(min_k, 7));
   bm = rport_u64_xor(rport_u64_xor(b0, rport_u64_rotr(max_k, 13)), rport_u64_mul(mult, rport_k_9e37()));
   pl with { bound_min = min_k, bound_max = max_k, bound_span = span, bound_score_base = sb, bound_mix = bm }
-};
+}
 
 /// Executes `sql invoke` in the retained-port DOM/GPU/SQL adapter runtime returning [RportSqlOut].
-rport_sql_invoke(pl: RportSqlPlan, lim: int, off: int, token: int) -> RportSqlOut = {
+rport_sql_invoke(pl: RportSqlPlan, lim: int, off: int, token: int) -> RportSqlOut {
   rc = rport_min(rport_sub0(pl.bound_span, off), lim);
   sc0 = rport_u64_add(pl.bound_score_base, rport_u64_mul(rc, rport_u64_add(pl.bound_min, 1)));
   score = rport_u64_add(sc0, bitAnd(token, 65535));
   c0 = rport_u64_add(pl.bound_mix, rport_u64_mul(rport_u32(rc), rport_k_517c()));
   chk = rport_u64_xor(rport_u64_xor(c0, rport_u64_rotl(token, 9)), rport_u32(pl.table_id));
   RportSqlOut(row_count: rc, aggregate_score: score, plan_checksum: chk)
-};
+}
 
 /// Executes `sql immediate` on [table_id], [weights] in the retained-port DOM/GPU/SQL adapter runtime.
 rport_sql_immediate(
-  table_id: int, weights: Vec(int), base_off: int,
-  min_k: int, max_k: int, mult: int, lim: int, off: int, token: int,
-) -> RportSqlOut = {
+  table_id: int,
+  weights: Vec(int),
+  base_off: int,
+  min_k: int,
+  max_k: int,
+  mult: int,
+  lim: int,
+  off: int,
+  token: int,
+) -> RportSqlOut {
   p0 = rport_sql_retain(table_id, weights, base_off);
   p1 = rport_sql_patch(p0, min_k, max_k, mult);
   rport_sql_invoke(p1, lim, off, token)
-};
+}
 
 // --- Iterative O(1) Warm-Wave Patch & Invoke Benchmark (Exercises Real Adapters) ---
 
 /// Executes `build o1 fixture` in the retained-port DOM/GPU/SQL adapter runtime returning [RportO1Fixture].
-rport_build_o1_fixture(n: int) -> RportO1Fixture = {
+rport_build_o1_fixture(n: int) -> RportO1Fixture {
+  ev: Vec(int) = [];
   gen = loop i {
-    initial .dt: Vec(int) = []; initial .dw: Vec(int) = []; initial .dh: Vec(int) = [];
-    initial .ds: Vec(int) = [];
-    initial .gx: Vec(int) = []; initial .gy: Vec(int) = []; initial .gz: Vec(int) = [];
-    initial .sw: Vec(int) = [];
+    initial .dt, .dw, .dh, .ds, .gx, .gy, .gz, .sw = (ev, ev, ev, ev, ev, ev, ev, ev);
     while i < n;
-    dt' = dt.push(1); dw' = dw.push(10 + (i mod 8)); dh' = dh.push(6 + (i mod 4)); ds' = ds.push(i * 13);
-    gx' = gx.push(i + 1); gy' = gy.push((i mod 9) - 4); gz' = gz.push((i mod 5) + 2);
-    sw' = sw.push((i mod 7) + 1);
+    dt' = dt.push(1);
+    dw' = dw.push(10 + i mod 8);
+    dh' = dh.push(6 + i mod 4);
+    ds' = ds.push(i * 13);
+    gx' = gx.push(i + 1);
+    gy' = gy.push(i mod 9 - 4);
+    gz' = gz.push(i mod 5 + 2);
+    sw' = sw.push(i mod 7 + 1);
   };
   RportO1Fixture(
     dom: rport_dom_retain(1, gen.dt, gen.dw, gen.dh, gen.ds),
     gpu: rport_gpu_retain(2, gen.gx, gen.gy, gen.gz),
     sql: rport_sql_retain(3, gen.sw, 5),
   )
-};
+}
 
 /// Strictly O(1)-per-wave iterative benchmark invoking real DOM + GPU + SQL patch/invoke adapters.
-rport_bench_warm_wave_o1(fx: RportO1Fixture, iters: int) -> int =
-  loop k {
-    initial dm = fx.dom; initial gp = fx.gpu; initial sp = fx.sql; initial .acc = 1;
-    while k < iters;
-    sc = 2 + (k mod 3);
-    dm1 = rport_dom_patch(dm, sc, 10, 7);
-    d_o = rport_dom_invoke(dm1, k * 7, k * 3, 1);
-    gp1 = rport_gpu_patch(gp, sc, 2, 3, k + 1, 3, 4, 9);
-    g_o = rport_gpu_invoke(gp1, 77, 8, k);
-    sp1 = rport_sql_patch(sp, 4, 43, sc);
-    s_o = rport_sql_invoke(sp1, 16, 2, k * 17);
-    delta = bitAnd(d_o.viewport_area + d_o.hit_node + g_o.tx_sum + g_o.ty_sum + g_o.tz_sum
-      + s_o.aggregate_score, 1073741823);
-    dm' = dm1; gp' = gp1; sp' = sp1; acc' = bitAnd(acc + delta, 1073741823);
-  }.acc;
+rport_bench_warm_wave_o1(fx: RportO1Fixture, iters: int) -> int = loop k {
+  initial dm = fx.dom;
+  initial gp = fx.gpu;
+  initial sp = fx.sql;
+  initial .acc = 1;
+  while k < iters;
+  sc = 2 + k mod 3;
+  dm1 = rport_dom_patch(dm, sc, 10, 7);
+  d_o = rport_dom_invoke(dm1, k * 7, k * 3, 1);
+  gp1 = rport_gpu_patch(gp, sc, 2, 3, k + 1, 3, 4, 9);
+  g_o = rport_gpu_invoke(gp1, 77, 8, k);
+  sp1 = rport_sql_patch(sp, 4, 43, sc);
+  s_o = rport_sql_invoke(sp1, 16, 2, k * 17);
+  delta = bitAnd(
+    d_o.viewport_area + d_o.hit_node + g_o.tx_sum + g_o.ty_sum + g_o.tz_sum + s_o.aggregate_score,
+    1073741823,
+  );
+  dm' = dm1;
+  gp' = gp1;
+  sp' = sp1;
+  acc' = bitAnd(acc + delta, 1073741823);
+}.acc;
 
-main() -> int = {
+main() -> int {
   fx = rport_build_o1_fixture(16);
   d_ret = rport_dom_invoke(rport_dom_patch(fx.dom, 2, 10, 7), 15, 9, 3);
   g_ret = rport_gpu_invoke(rport_gpu_patch(fx.gpu, 2, 3, 4, 10, -5, 1, 9), 77, 8, 12);
   s_ret = rport_sql_invoke(rport_sql_patch(fx.sql, 4, 25, 3), 10, 2, 99);
   d_ret.viewport_area + g_ret.tx_sum + s_ret.aggregate_score
-};
+}

@@ -4,48 +4,71 @@
 
 /// Error status code (`0`) indicating `ok` in the CRC-32 and raw DEFLATE codec.
 arc_cd_err_ok() -> int = 0;
+
 /// Error status code (`1`) indicating `corrupt` in the CRC-32 and raw DEFLATE codec.
 arc_cd_err_corrupt() -> int = 1;
+
 /// Error status code (`2`) indicating `truncated` in the CRC-32 and raw DEFLATE codec.
 arc_cd_err_truncated() -> int = 2;
+
 /// Error status code (`3`) indicating `checksum` in the CRC-32 and raw DEFLATE codec.
 arc_cd_err_checksum() -> int = 3;
+
 /// Error status code (`4`) indicating `output limit` in the CRC-32 and raw DEFLATE codec.
 arc_cd_err_output_limit() -> int = 4;
+
 /// Error status code (`5`) indicating `ratio` in the CRC-32 and raw DEFLATE codec.
 arc_cd_err_ratio() -> int = 5;
+
 /// Error status code (`6`) indicating `unsupported` in the CRC-32 and raw DEFLATE codec.
 arc_cd_err_unsupported() -> int = 6;
 
 /// Data record for the DEFLATE/CRC-32 carrying arc cd bits (`pos`, `buf`, `cnt`, `err`).
 struct ArcCdBits { pos: int, buf: int, cnt: int, err: int, val: int }
+
 /// Data record for the DEFLATE/CRC-32 carrying arc cd huff (`ok`, `counts`, `syms`, `err`).
 struct ArcCdHuff { ok: bool, counts: Vec(int), syms: Vec(int) }
+
 /// Data record for the DEFLATE/CRC-32 carrying arc cd inflate out (`err`, `consumed`, `out`, `v`).
 struct ArcCdInflateOut { err: int, consumed: int, out: Vec(int) }
 
-local cd_get(v: Vec(int), i: int, fb: int) -> int =
-  if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
-local cd_set(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
-local cd_push_rep(v: Vec(int), val: int, n: int) -> Vec(int) =
-  loop i { while i < n; initial .out = v; out' = out.push(val); }.out;
-local cd_fill(n: int, val: int) -> Vec(int) = cd_push_rep([], val, n);
-local cd_slice(v: Vec(int), s: int, n: int) -> Vec(int) =
-  loop i { while i < n; initial .o: Vec(int) = []; o' = o.push(cd_get(v, s + i, 0)); }.o;
-local cd_pow2(n: int) -> int = loop i { while i < n; initial .p = 1; p' = p * 2; }.p;
+local cd_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
-local cd_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int =
-  if out_len > max_out { arc_cd_err_output_limit() }
-  else if max_ratio > 0 && out_len > 16384 {
-    denom = if in_len > 0 { in_len } else { 1 };
-    cap_d = 9223372036854775807 div max_ratio;
-    if denom <= cap_d && out_len > denom * max_ratio { arc_cd_err_ratio() } else { 0 }
-  } else { 0 };
+local cd_set(v: Vec(int), i: int, val: int) -> Vec(int) = if i >= 0 && i < v.len then (v.set(i, val)
+  else #outOfBounds -> []) else v;
+
+local cd_push_rep(v: Vec(int), val: int, n: int) -> Vec(int) = loop i {
+  while i < n;
+  initial .out = v;
+  out' = out.push(val);
+}.out;
+
+local cd_fill(n: int, val: int) -> Vec(int) = cd_push_rep([], val, n);
+
+local cd_slice(v: Vec(int), s: int, n: int) -> Vec(int) = loop i {
+  while i < n;
+  initial .o: Vec(int) = [];
+  o' = o.push(cd_get(v, s + i, 0));
+}.o;
+
+local cd_pow2(n: int) -> int = loop i {
+  while i < n;
+  initial .p = 1;
+  p' = p * 2;
+}.p;
+
+local cd_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int = if out_len > max_out {
+  arc_cd_err_output_limit()
+} else if max_ratio > 0 && out_len > 16384 {
+  denom = if in_len > 0 { in_len } else { 1 };
+  cap_d = 9223372036854775807 div max_ratio;
+  if denom <= cap_d && out_len > denom * max_ratio { arc_cd_err_ratio() } else { 0 }
+} else { 0 };
 
 // --- 1. Exact IEEE CRC-32 ---
 
 /// Computes IEEE 802.3 reflected CRC-32 (polynomial `0xEDB88320`).
-arc_cd_crc32_ieee(data: Vec(int)) -> int = {
+arc_cd_crc32_ieee(data: Vec(int)) -> int {
   tbl = loop i {
     while i < 256;
     initial .t: Vec(int) = [];
@@ -63,302 +86,330 @@ arc_cd_crc32_ieee(data: Vec(int)) -> int = {
     crc' = bitXor(cd_get(tbl, idx, 0), crc div 256);
   }.crc;
   bitXor(raw, 4294967295)
-};
+}
 
 // --- 2. RFC 1951 DEFLATE BitReader & Canonical Huffman (with Kraft Check) ---
 
-local cd_read_bits(data: Vec(int), end_pos: int, br: ArcCdBits, n: int) -> ArcCdBits =
-  if br.err != 0 || n == 0 {
-    br with { val = 0 }
-  } else if n == 1 && br.cnt >= 1 {
-    ArcCdBits(pos: br.pos, buf: br.buf div 2, cnt: br.cnt - 1, err: 0, val: bitAnd(br.buf, 1))
-  } else if n == 3 && br.cnt >= 3 {
-    ArcCdBits(pos: br.pos, buf: br.buf div 8, cnt: br.cnt - 3, err: 0, val: bitAnd(br.buf, 7))
-  } else {
-    rf = loop {
-      initial .p = br.pos; initial .b = br.buf; initial .c = br.cnt;
-      while c < n && p < end_pos;
-      b' = b + cd_get(data, p, 0) * cd_pow2(c);
-      p' = p + 1; c' = c + 8;
-    };
-    if rf.c < n {
-      br with { pos = rf.p, buf = rf.b, cnt = rf.c, err = arc_cd_err_truncated(), val = 0 }
-    } else {
-      p2 = if n == 1 { 2 } else if n == 3 { 8 } else { cd_pow2(n) };
-      v = bitAnd(rf.b, p2 - 1);
-      nb = (rf.b div p2) else #divByZero -> 0;
-      ArcCdBits(pos: rf.p, buf: nb, cnt: rf.c - n, err: 0, val: v)
-    }
+local cd_read_bits(data: Vec(int), end_pos: int, br: ArcCdBits, n: int) -> ArcCdBits = if br.err != 0
+  || n == 0 { br with { val = 0 } } else if n == 1 && br.cnt >= 1 {
+  ArcCdBits(pos: br.pos, buf: br.buf div 2, cnt: br.cnt - 1, err: 0, val: bitAnd(br.buf, 1))
+} else if n == 3 && br.cnt >= 3 {
+  ArcCdBits(pos: br.pos, buf: br.buf div 8, cnt: br.cnt - 3, err: 0, val: bitAnd(br.buf, 7))
+} else {
+  rf = loop {
+    initial .p, .b, .c = (br.pos, br.buf, br.cnt);
+    while c < n && p < end_pos;
+    b' = b + cd_get(data, p, 0) * cd_pow2(c);
+    p' = p + 1;
+    c' = c + 8;
   };
-
-local cd_align_byte(br: ArcCdBits) -> ArcCdBits = {
-  drop_b = bitAnd(br.cnt, 7);
-  if drop_b == 0 { br }
-  else { br with { buf = (br.buf div cd_pow2(drop_b)) else #divByZero -> 0, cnt = br.cnt - drop_b } }
+  if rf.c < n { br with { pos = rf.p, buf = rf.b, cnt = rf.c, err = arc_cd_err_truncated(), val = 0 } } else {
+    p2 = match n { 1 -> 2, 3 -> 8, _ -> cd_pow2(n) };
+    v = bitAnd(rf.b, p2 - 1);
+    nb = rf.b div p2 else #divByZero -> 0;
+    ArcCdBits(pos: rf.p, buf: nb, cnt: rf.c - n, err: 0, val: v)
+  }
 };
 
-local cd_build_huff(lens: Vec(int)) -> ArcCdHuff = {
+local cd_align_byte(br: ArcCdBits) -> ArcCdBits {
+  db = bitAnd(br.cnt, 7);
+  if db == 0 { br } else { br with { buf = br.buf div cd_pow2(db) else #divByZero -> 0, cnt = br.cnt - db } }
+}
+
+local cd_build_huff(lens: Vec(int)) -> ArcCdHuff {
   cnts = loop i {
     while i < lens.len;
     initial .c = cd_fill(16, 0);
     l = cd_get(lens, i, 0);
-    c' = if l > 0 && l <= 15 { cd_set(c, l, cd_get(c, l, 0) + 1) } else { c };
+    c' = if l is int[1..=15] then cd_set(c, l, cd_get(c, l, 0) + 1) else c;
   }.c;
   kraft = loop b {
     while b < 15;
-    initial .left = 1;
-    initial .ok = true;
+    initial .left, .ok = (1, true);
     nl = left * 2 - cd_get(cnts, b + 1, 0);
     ok' = ok && nl >= 0;
     left' = nl;
   };
-  if !kraft.ok {
-    ArcCdHuff(ok: false, counts: cnts, syms: [])
-  } else {
+  if !kraft.ok { ArcCdHuff(ok: false, counts: cnts, syms: []) } else {
     off_st = loop b {
       while b < 15;
-      initial .offs = cd_fill(16, 0);
-      initial .tot = 0;
+      initial .offs, .tot = (cd_fill(16, 0), 0);
       offs' = cd_set(offs, b + 1, tot);
       tot' = tot + cd_get(cnts, b + 1, 0);
     };
     syms = loop i {
       while i < lens.len;
-      initial o = off_st.offs;
-      initial .s = cd_fill(off_st.tot, 0);
+      initial o, .s = (off_st.offs, cd_fill(off_st.tot, 0));
       l = cd_get(lens, i, 0);
-      slot = cd_get(o, l, 0);
-      s' = if l > 0 && l <= 15 { cd_set(s, slot, i) } else { s };
-      o' = if l > 0 && l <= 15 { cd_set(o, l, slot + 1) } else { o };
+      sl = cd_get(o, l, 0);
+      s' = if l is int[1..=15] then cd_set(s, sl, i) else s;
+      o' = if l is int[1..=15] then cd_set(o, l, sl + 1) else o;
     }.s;
     ArcCdHuff(ok: true, counts: cnts, syms:)
   }
-};
+}
 
-local cd_huff_decode(data: Vec(int), end_pos: int, br: ArcCdBits, h: ArcCdHuff) -> ArcCdBits = {
+local cd_huff_decode(data: Vec(int), end_pos: int, br: ArcCdBits, h: ArcCdHuff) -> ArcCdBits {
   st = loop len {
-    initial .cur = br;
-    initial .code = 0;
-    initial .first = 0;
-    initial .idx = 0;
-    initial .found = false;
-    initial .sym = 0;
+    initial .cur, .code, .first, .idx, .found, .sym = (br, 0, 0, 0, false, 0);
     while len < 15 && !found && cur.err == 0;
     r1 = cd_read_bits(data, end_pos, cur, 1);
-    nc = if r1.err == 0 { code + r1.val } else { code };
+    nc = if r1.err == 0 then code + r1.val else code;
     c = cd_get(h.counts, len + 1, 0);
-    hit = r1.err == 0 && (nc - c < first);
-    s_val = if hit { cd_get(h.syms, idx + (nc - first), -1) } else { sym };
-    cur' = if hit && s_val < 0 { r1 with { err = arc_cd_err_corrupt() } } else { r1 };
+    hit = r1.err == 0 && nc - c < first;
+    sv = if hit then cd_get(h.syms, idx + (nc - first), -1) else sym;
+    cur' = if hit && sv < 0 { r1 with { err = arc_cd_err_corrupt() } } else { r1 };
     found' = hit;
-    sym' = if hit { s_val } else { sym };
-    idx' = if !hit { idx + c } else { idx };
-    first' = if !hit { (first + c) * 2 } else { first };
-    code' = if !hit { nc * 2 } else { nc };
+    sym' = if hit then sv else sym;
+    idx' = if !hit then idx + c else idx;
+    first' = if !hit then (first + c) * 2 else first;
+    code' = if !hit then nc * 2 else nc;
   };
-  if st.cur.err != 0 { st.cur }
-  else if !st.found { st.cur with { err = arc_cd_err_corrupt() } }
-  else { st.cur with { val = st.sym } }
-};
+  if st.cur.err != 0 { st.cur } else if !st.found { st.cur with { err = arc_cd_err_corrupt() } } else {
+    st.cur with { val = st.sym }
+  }
+}
 
-local cd_fixed_ll() -> ArcCdHuff = {
+local cd_fixed_ll() -> ArcCdHuff {
   lens = loop i {
     while i < 288;
     initial .ls: Vec(int) = [];
-    l = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 };
+    l = if i < 144 then 8 else if i < 256 then 9 else if i < 280 then 7 else 8;
     ls' = ls.push(l);
   }.ls;
   cd_build_huff(lens)
-};
+}
 
 local cd_fixed_dist() -> ArcCdHuff = cd_build_huff(cd_fill(32, 5));
 
 /// Data record for the DEFLATE/CRC-32 carrying arc cd dyn out (`err`, `br`, `ll`, `dt`).
 struct ArcCdDynOut { err: int, br: ArcCdBits, ll: ArcCdHuff, dt: ArcCdHuff }
 
-local cd_decode_dynamic(data: Vec(int), end_pos: int, br0: ArcCdBits) -> ArcCdDynOut = {
+local cd_dyn_err(err: int, br: ArcCdBits) -> ArcCdDynOut {
+  eh = ArcCdHuff(ok: false, counts: [], syms: []);
+  ArcCdDynOut(err:, br:, ll: eh, dt: eh)
+}
+
+local cd_decode_dynamic(data: Vec(int), end_pos: int, br0: ArcCdBits) -> ArcCdDynOut {
   r1 = cd_read_bits(data, end_pos, br0, 5);
   r2 = cd_read_bits(data, end_pos, r1, 5);
   r3 = cd_read_bits(data, end_pos, r2, 4);
   hlit = r1.val + 257;
   hdist = r2.val + 1;
   hclen = r3.val + 4;
-  empty_h = ArcCdHuff(ok: false, counts: [], syms: []);
-  if r3.err != 0 { ArcCdDynOut(err: r3.err, br: r3, ll: empty_h, dt: empty_h) }
-  else if hlit > 286 || hdist > 30 { ArcCdDynOut(err: arc_cd_err_corrupt(), br: r3, ll: empty_h,
-    dt: empty_h) }
-  else {
+  if r3.err != 0 { cd_dyn_err(r3.err, r3) } else if hlit > 286 || hdist > 30 {
+    cd_dyn_err(arc_cd_err_corrupt(), r3)
+  } else {
     cl_ord = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
     cl_st = loop i {
       while i < hclen;
-      initial .cur = r3; initial .cls = cd_fill(19, 0);
+      initial .cur, .cls = (r3, cd_fill(19, 0));
       rb = cd_read_bits(data, end_pos, cur, 3);
       cur' = rb;
-      cls' = if rb.err == 0 { cd_set(cls, cd_get(cl_ord, i, 0), rb.val) } else { cls };
+      cls' = if rb.err == 0 then cd_set(cls, cd_get(cl_ord, i, 0), rb.val) else cls;
     };
     cl_h = cd_build_huff(cl_st.cls);
     if cl_st.cur.err != 0 || !cl_h.ok {
-      ArcCdDynOut(err: if cl_st.cur.err != 0 { cl_st.cur.err } else { arc_cd_err_corrupt() }, br: cl_st.cur,
-        ll: empty_h, dt: empty_h)
+      cd_dyn_err(if cl_st.cur.err != 0 then cl_st.cur.err else arc_cd_err_corrupt(), cl_st.cur)
     } else {
       tot = hlit + hdist;
+      ev: Vec(int) = [];
       lp = loop {
-        initial .cur = cl_st.cur; initial .ls: Vec(int) = []; initial .err = 0;
+        initial .cur, .ls, .err = (cl_st.cur, ev, 0);
         while ls.len < tot && err == 0 && cur.err == 0;
         ds = cd_huff_decode(data, end_pos, cur, cl_h);
         sym = ds.val;
-        extra_n = if sym == 16 { 2 } else if sym == 17 { 3 } else if sym == 18 { 7 } else { 0 };
-        ex = if ds.err == 0 && sym >= 16 { cd_read_bits(data, end_pos, ds, extra_n) } else { ds };
-        rep = if sym == 16 { ex.val + 3 } else if sym == 17 { ex.val + 3 }
-          else if sym == 18 { ex.val + 11 } else { 1 };
-        bad_rep = (sym == 16 && ls.len == 0) || (ls.len + rep > tot);
-        fill_v = if sym <= 15 { sym } else if sym == 16 { cd_get(ls, ls.len - 1, 0) } else { 0 };
+        en = match sym { 16 -> 2, 17 -> 3, 18 -> 7, _ -> 0 };
+        ex = if ds.err == 0 && sym >= 16 then cd_read_bits(data, end_pos, ds, en) else ds;
+        rep = match sym { 16 -> ex.val + 3, 17 -> ex.val + 3, 18 -> ex.val + 11, _ -> 1 };
+        bad = sym == 16 && ls.len == 0 || ls.len + rep > tot;
+        fv = if sym <= 15 then sym else if sym == 16 then cd_get(ls, ls.len - 1, 0) else 0;
         cur' = ex;
-        err' = if ex.err != 0 { ex.err } else if bad_rep { arc_cd_err_corrupt() } else { 0 };
-        ls' = if ex.err == 0 && !bad_rep { cd_push_rep(ls, fill_v, rep) } else { ls };
+        err' = if ex.err != 0 then ex.err else if bad then arc_cd_err_corrupt() else 0;
+        ls' = if ex.err == 0 && !bad then cd_push_rep(ls, fv, rep) else ls;
       };
-      if lp.err != 0 { ArcCdDynOut(err: lp.err, br: lp.cur, ll: empty_h, dt: empty_h) }
-      else {
+      if lp.err != 0 { cd_dyn_err(lp.err, lp.cur) } else {
         ll_h = cd_build_huff(cd_slice(lp.ls, 0, hlit));
         dt_h = cd_build_huff(cd_slice(lp.ls, hlit, hdist));
-        if !ll_h.ok || !dt_h.ok { ArcCdDynOut(err: arc_cd_err_corrupt(), br: lp.cur, ll: empty_h,
-          dt: empty_h) }
-        else { ArcCdDynOut(err: 0, br: lp.cur, ll: ll_h, dt: dt_h) }
+        if !ll_h.ok || !dt_h.ok { cd_dyn_err(arc_cd_err_corrupt(), lp.cur) } else {
+          ArcCdDynOut(err: 0, br: lp.cur, ll: ll_h, dt: dt_h)
+        }
       }
     }
   }
-};
+}
 
 /// Data record for the DEFLATE/CRC-32 carrying arc cd blk out (`err`, `br`, `out`, `out`).
 struct ArcCdBlkOut { err: int, br: ArcCdBits, out: Vec(int) }
 
-local cd_lz77_copy(out: Vec(int), dist: int, mlen: int) -> Vec(int) =
-  loop k { while k < mlen; initial .o = out; o' = o.push(cd_get(o, o.len - dist, 0)); }.o;
+local cd_lz77_copy(out: Vec(int), dist: int, mlen: int) -> Vec(int) = loop k {
+  while k < mlen;
+  initial .o = out;
+  o' = o.push(cd_get(o, o.len - dist, 0));
+}.o;
+
+local cd_inflate_match(
+  data: Vec(int),
+  end_pos: int,
+  ds: ArcCdBits,
+  dt: ArcCdHuff,
+  out: Vec(int),
+  li: int,
+  lb: Vec(int),
+  lx: Vec(int),
+  db: Vec(int),
+  dx: Vec(int),
+  in_len: int,
+  max_out: int,
+  max_ratio: int,
+) -> ArcCdBlkOut {
+  r_le = cd_read_bits(data, end_pos, ds, cd_get(lx, li, 0));
+  mlen = cd_get(lb, li, 0) + r_le.val;
+  r_ds = cd_huff_decode(data, end_pos, r_le, dt);
+  di = r_ds.val;
+  bad_d = r_ds.err != 0 || di is not int[0..<30];
+  r_de = if !bad_d then cd_read_bits(data, end_pos, r_ds, cd_get(dx, di, 0)) else r_ds;
+  dist = cd_get(db, di, 0) + r_de.val;
+  ce = if r_de.err != 0 then r_de.err else if bad_d
+    || dist <= 0
+    || dist > out.len then arc_cd_err_corrupt() else cd_check_out(in_len, out.len + mlen, max_out, max_ratio);
+  ArcCdBlkOut(err: ce, br: r_de, out: if ce == 0 then cd_lz77_copy(out, dist, mlen) else out)
+}
 
 local cd_inflate_huff_block(
-  data: Vec(int), end_pos: int, br0: ArcCdBits, ll: ArcCdHuff, dt: ArcCdHuff,
-  out0: Vec(int), in_len: int, max_out: int, max_ratio: int,
-) -> ArcCdBlkOut = {
+  data: Vec(int),
+  end_pos: int,
+  br0: ArcCdBits,
+  ll: ArcCdHuff,
+  dt: ArcCdHuff,
+  out0: Vec(int),
+  in_len: int,
+  max_out: int,
+  max_ratio: int,
+) -> ArcCdBlkOut {
+  lx = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+  dx = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+  ev: Vec(int) = [];
+  lb = loop i {
+    while i < 29;
+    initial .o, b = (ev, 3);
+    o' = o.push(if i == 28 then 258 else b);
+    b' = b + cd_pow2(cd_get(lx, i, 0));
+  }.o;
+  db = loop i {
+    while i < 30;
+    initial .o, b = (ev, 1);
+    o' = o.push(b);
+    b' = b + cd_pow2(cd_get(dx, i, 0));
+  }.o;
   lp = loop {
-    initial .cur = br0; initial .out = out0; initial .done = false; initial .err = 0;
+    initial .cur, .out, .done, .err = (br0, out0, false, 0);
     while !done && err == 0;
     ds = cd_huff_decode(data, end_pos, cur, ll);
     sym = ds.val;
     if ds.err != 0 {
-      cur' = ds; done' = true; err' = ds.err;
+      cur' = ds;
+      done' = true;
+      err' = ds.err;
     } else if sym < 256 {
       ce = cd_check_out(in_len, out.len + 1, max_out, max_ratio);
-      cur' = ds; out' = if ce == 0 { out.push(sym) } else { out }; done' = ce != 0; err' = ce;
+      cur' = ds;
+      out' = if ce == 0 then out.push(sym) else out;
+      done' = ce != 0;
+      err' = ce;
     } else if sym == 256 {
-      cur' = ds; done' = true; err' = 0;
+      cur' = ds;
+      done' = true;
+    } else if sym is not int[257..<286] {
+      cur' = ds;
+      done' = true;
+      err' = arc_cd_err_corrupt();
     } else {
-      li = sym - 257;
-      if li < 0 || li >= 29 {
-        cur' = ds; done' = true; err' = arc_cd_err_corrupt();
-      } else {
-        lbase = [
-          3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-          35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
-        ];
-        lex = [
-          0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-          3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-        ];
-        dbase = [
-          1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-          257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-        ];
-        dex = [
-          0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-          7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
-        ];
-        r_le = cd_read_bits(data, end_pos, ds, cd_get(lex, li, 0));
-        mlen = cd_get(lbase, li, 0) + r_le.val;
-        r_ds = cd_huff_decode(data, end_pos, r_le, dt);
-        di = r_ds.val;
-        bad_d = r_ds.err != 0 || di < 0 || di >= 30;
-        r_de = if !bad_d { cd_read_bits(data, end_pos, r_ds, cd_get(dex, di, 0)) } else { r_ds };
-        dist = cd_get(dbase, di, 0) + r_de.val;
-        ce = if r_de.err != 0 { r_de.err }
-          else if bad_d || dist <= 0 || dist > out.len { arc_cd_err_corrupt() }
-          else { cd_check_out(in_len, out.len + mlen, max_out, max_ratio) };
-        cur' = r_de;
-        out' = if ce == 0 { cd_lz77_copy(out, dist, mlen) } else { out };
-        done' = ce != 0;
-        err' = ce;
-      }
+      m = cd_inflate_match(data, end_pos, ds, dt, out, sym - 257, lb, lx, db, dx, in_len, max_out, max_ratio);
+      cur' = m.br;
+      out' = m.out;
+      done' = m.err != 0;
+      err' = m.err;
     }
   };
   ArcCdBlkOut(err: lp.err, br: lp.cur, out: lp.out)
-};
+}
 
-local cd_copy_stored(data: Vec(int), end_pos: int, br0: ArcCdBits, out0: Vec(int), n: int) -> ArcCdBlkOut = {
+local cd_copy_stored(data: Vec(int), end_pos: int, br0: ArcCdBits, out0: Vec(int), n: int) -> ArcCdBlkOut {
   lp = loop k {
     while k < n;
-    initial .b_cur = br0; initial .o = out0;
-    rb = if b_cur.err == 0 { cd_read_bits(data, end_pos, b_cur, 8) } else { b_cur };
-    b_cur' = rb; o' = if rb.err == 0 { o.push(rb.val) } else { o };
+    initial .b_cur, .o = (br0, out0);
+    rb = if b_cur.err == 0 then cd_read_bits(data, end_pos, b_cur, 8) else b_cur;
+    b_cur' = rb;
+    o' = if rb.err == 0 then o.push(rb.val) else o;
   };
   ArcCdBlkOut(err: lp.b_cur.err, br: lp.b_cur, out: lp.o)
-};
+}
 
 /// Inflates an RFC 1951 DEFLATE stream from `data[start..end_pos)` under `max_out` and `max_ratio`.
-arc_cd_inflate_slice(data: Vec(int), start: int, end_pos: int, max_out: int,
-  max_ratio: int) -> ArcCdInflateOut =
-  if start < 0 || end_pos < start || end_pos > data.len || max_out < 0 {
-    ArcCdInflateOut(err: arc_cd_err_corrupt(), consumed: 0, out: [])
-  } else {
-    in_len = end_pos - start;
-    br0 = ArcCdBits(pos: start, buf: 0, cnt: 0, err: 0, val: 0);
-    empty: Vec(int) = [];
-    fix_ll = cd_fixed_ll();
-    fix_dt = cd_fixed_dist();
-    lp = loop {
-      initial .cur = br0; initial .out = empty; initial .done = false; initial .err = 0;
-      while !done && err == 0;
-      hdr = cd_read_bits(data, end_pos, cur, 3);
-      bfinal = bitAnd(hdr.val, 1);
-      btype = hdr.val div 2;
-      if hdr.err != 0 {
-        cur' = hdr; done' = true; err' = hdr.err;
-      } else if btype == 0 {
-        ba = cd_align_byte(hdr);
-        r_len = cd_read_bits(data, end_pos, ba, 16);
-        r_nlen = cd_read_bits(data, end_pos, r_len, 16);
-        ce = if r_nlen.err != 0 { r_nlen.err }
-          else if r_len.val != bitXor(r_nlen.val, 65535) { arc_cd_err_corrupt() }
-          else { cd_check_out(in_len, out.len + r_len.val, max_out, max_ratio) };
-        cp = if ce == 0 { cd_copy_stored(data, end_pos, r_nlen, out, r_len.val) }
-          else { ArcCdBlkOut(err: ce, br: r_nlen, out:) };
-        cur' = cp.br; out' = cp.out; err' = cp.err; done' = (bfinal == 1) || (cp.err != 0);
-      } else if btype == 1 {
-        res = cd_inflate_huff_block(
-          data, end_pos, hdr, fix_ll, fix_dt, out, in_len, max_out, max_ratio,
-        );
-        cur' = res.br; out' = res.out; err' = res.err;
-        done' = (bfinal == 1) || (res.err != 0);
-      } else if btype == 2 {
-        dyn = cd_decode_dynamic(data, end_pos, hdr);
-        res = if dyn.err != 0 { ArcCdBlkOut(err: dyn.err, br: dyn.br, out:) }
-          else {
-            cd_inflate_huff_block(
-              data, end_pos, dyn.br, dyn.ll, dyn.dt, out, in_len, max_out, max_ratio,
-            )
-          };
-        cur' = res.br; out' = res.out; err' = res.err;
-        done' = (bfinal == 1) || (res.err != 0);
-      } else {
-        cur' = hdr; done' = true; err' = arc_cd_err_corrupt();
-      }
-    };
-    consumed = (lp.cur.pos - start) - (lp.cur.cnt div 8);
-    ArcCdInflateOut(err: lp.err, consumed:, out: if lp.err == 0 { lp.out } else { empty })
+arc_cd_inflate_slice(
+  data: Vec(int),
+  start: int,
+  end_pos: int,
+  max_out: int,
+  max_ratio: int,
+) -> ArcCdInflateOut = if start < 0 || end_pos < start || end_pos > data.len || max_out < 0 {
+  ArcCdInflateOut(err: arc_cd_err_corrupt(), consumed: 0, out: [])
+} else {
+  in_len = end_pos - start;
+  br0 = ArcCdBits(pos: start, buf: 0, cnt: 0, err: 0, val: 0);
+  empty: Vec(int) = [];
+  fix_ll = cd_fixed_ll();
+  fix_dt = cd_fixed_dist();
+  lp = loop {
+    initial .cur, .out, .done, .err = (br0, empty, false, 0);
+    while !done && err == 0;
+    hdr = cd_read_bits(data, end_pos, cur, 3);
+    bfinal = bitAnd(hdr.val, 1);
+    btype = hdr.val div 2;
+    if hdr.err != 0 {
+      cur' = hdr;
+      done' = true;
+      err' = hdr.err;
+    } else {
+      res = match btype {
+        0 -> {
+          r_len = cd_read_bits(data, end_pos, cd_align_byte(hdr), 16);
+          r_nlen = cd_read_bits(data, end_pos, r_len, 16);
+          ce = if r_nlen.err != 0 then r_nlen.err else if r_len.val
+            != bitXor(r_nlen.val, 65535) then arc_cd_err_corrupt() else cd_check_out(
+            in_len,
+            out.len + r_len.val,
+            max_out,
+            max_ratio,
+          );
+          if ce == 0 { cd_copy_stored(data, end_pos, r_nlen, out, r_len.val) } else {
+            ArcCdBlkOut(err: ce, br: r_nlen, out:)
+          }
+        },
+        1 -> cd_inflate_huff_block(data, end_pos, hdr, fix_ll, fix_dt, out, in_len, max_out, max_ratio),
+        2 -> {
+          dyn = cd_decode_dynamic(data, end_pos, hdr);
+          if dyn.err != 0 { ArcCdBlkOut(err: dyn.err, br: dyn.br, out:) } else {
+            cd_inflate_huff_block(data, end_pos, dyn.br, dyn.ll, dyn.dt, out, in_len, max_out, max_ratio)
+          }
+        },
+        _ -> ArcCdBlkOut(err: arc_cd_err_corrupt(), br: hdr, out:),
+      };
+      cur' = res.br;
+      out' = res.out;
+      err' = res.err;
+      done' = bfinal == 1 || res.err != 0;
+    }
   };
+  consumed = lp.cur.pos - start - lp.cur.cnt div 8;
+  ArcCdInflateOut(err: lp.err, consumed:, out: if lp.err == 0 then lp.out else empty)
+};
 
 /// Runs the standalone self-check suite for the CRC-32 and raw DEFLATE codec returning `int`.
-arc_cd_self_check() -> int = {
+arc_cd_self_check() -> int {
   defl = [1, 9, 0, 246, 255, 49, 50, 51, 52, 53, 54, 55, 56, 57];
   dec = arc_cd_inflate_slice(defl, 0, defl.len, 4096, 100);
   crc_ok = arc_cd_crc32_ieee([49, 50, 51, 52, 53, 54, 55, 56, 57]) == 3421780262;
   if dec.err == 0 && dec.out.len == 9 && crc_ok { 42 } else { 0 }
-};
+}

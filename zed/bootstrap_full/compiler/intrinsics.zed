@@ -10,47 +10,33 @@ local bti_pop(xs: [int], d: int) -> ([int], int) {
 }
 
 /// Exhaustive 5-arch x 26-id required ISA capability bitmask (`-1` = fallback only).
-bs_ti_req_mask(arch: int, id: int) -> int = if id < 0 || id >= 26 { -1 } else if arch == 0 {
-  if id == 0 { 8 } else if id == 1 { 16 } else if id == 2 { 32 } else if id == 3
-    || id == 4
-    || id == 5
-    || id == 6 { 0 } else if id == 7 || id == 9 || id == 14 || id == 15 || id == 16 { 1 } else if id == 8 {
-    512
-  } else if id == 10 || id == 11 || id == 12 || id == 13 || id == 24 { 2 } else if id == 17 { 4 } else if id
-    == 18
-    || id == 19 { 2048 } else if id == 20 { 4096 } else if id == 21 { 8192 } else { 256 }
-} else if arch == 1 {
-  if id >= 0 && id <= 16 || id == 22 || id == 23 || id == 24 { 16384 } else if id == 17 { 32768 } else if id
-    == 18
-    || id == 19 { 65536 } else if id == 20 { 131072 } else if id == 21 { 262144 } else { 524288 }
-} else if arch == 2 {
-  if id >= 1 && id <= 6 { 0 } else if id == 0 || id >= 7 && id <= 16 || id >= 22 && id <= 25 { 16896 } else {
-    -1
-  }
-} else if arch == 3 {
-  if id >= 0 && id <= 4 || id == 7 || id >= 9 && id <= 16 { 0 } else if id >= 22 && id <= 25 {
-    1048576
-  } else { -1 }
-} else if arch == 4 {
-  if id >= 0 && id <= 6 { 4194304 } else if id == 7
-    || id == 8
-    || id == 9
-    || id == 14
-    || id == 15
-    || id == 16 { 2097152 } else { -1 }
-} else { -1 };
+bs_ti_req_mask(arch: int, id: int) -> int = if id is not int[0..=25] then -1 else match arch {
+  0 -> if id == 0 then 8 else if id == 1 then 16 else if id
+    == 2 then 32 else if id is int[3..=6] then 0 else if id is int[7, 9, 14..=16] then 1 else if id
+    == 8 then 512 else if id is int[10..=13, 24] then 2 else if id
+    == 17 then 4 else if id is int[18..=19] then 2048 else if id == 20 then 4096 else if id
+    == 21 then 8192 else 256,
+  1 -> if id is int[0..=16, 22..=24] then 16384 else if id
+    == 17 then 32768 else if id is int[18..=19] then 65536 else if id == 20 then 131072 else if id
+    == 21 then 262144 else 524288,
+  2 -> if id is int[1..=6] then 0 else if id is int[0, 7..=16, 22..=25] then 16896 else -1,
+  3 -> if id is int[0..=4, 7, 9..=16] then 0 else if id is int[22..=25] then 1048576 else -1,
+  4 -> if id is int[0..=6] then 4194304 else if id is int[7..=9, 14..=16] then 2097152 else -1,
+  _ -> -1,
+};
 
 /// Executes `is ct safe` on [id] in the bootstrap target-intrinsic tier selector returning `bool`.
-bs_ti_is_ct_safe(id: int) -> bool = id >= 0 && id <= 6 || id >= 17 && id <= 21 || id == 24 || id == 25;
+bs_ti_is_ct_safe(id: int) -> bool = id is int[0..=6, 17..=21, 24..=25];
 
 /// Executes `dit required` on [id] in the bootstrap target-intrinsic tier selector returning `bool`.
-bs_ti_dit_required(id: int) -> bool = id != 22 && id != 23;
+bs_ti_dit_required(id: int) -> bool = id is not int[22..=23];
 
 /// Mirrors `effective_intrinsic_lowering` with `@cryptosafe` `DIT_DOIT` check.
 bs_ti_effective_native(arch: int, tier_mask: int, ct_dit: bool, id: int, in_cs: bool) -> bool {
   req = bs_ti_req_mask(arch, id);
-  if req < 0 || bitAnd(tier_mask, req) != req { false } else if in_cs
-    && (!bs_ti_is_ct_safe(id) || bs_ti_dit_required(id) && !ct_dit) { false } else { true }
+  req >= 0
+    && bitAnd(tier_mask, req) == req
+    && (!in_cs || bs_ti_is_ct_safe(id) && (!bs_ti_dit_required(id) || ct_dit))
 }
 
 /// Executes `select tier` in the bootstrap target-intrinsic tier selector returning `int`.
@@ -75,7 +61,7 @@ local bti_unwrap_equiv(kinds: [int], a_ch: [int], b_ch: [int], start: int) -> in
     k = if ok { bti_gi(kinds, cur, 0) } else { 0 };
     ca = if ok { bti_gi(a_ch, cur, -1) } else { -1 };
     cb = if ok { bti_gi(b_ch, cur, -1) } else { -1 };
-    peel = ok && (k == 1 || k == 2 || k == 11 && ca >= 0 && cb < 0);
+    peel = ok && (k is int[1..=2] || k == 11 && ca >= 0 && cb < 0);
     cur' = if peel { ca } else { cur };
     steps' = steps + 1;
     done' = !peel;
@@ -103,9 +89,9 @@ bs_ti_check_query(kinds: [int], a_ch: [int], b_ch: [int], imms: [int], root: int
     k = if ok_id { bti_gi(kinds, id, 0) } else { 0 };
     ca = if ok_id { bti_gi(a_ch, id, -1) } else { -1 };
     cb = if ok_id { bti_gi(b_ch, id, -1) } else { -1 };
-    is_q = ok_id && (k == 3 || k == 4);
+    is_q = ok_id && k is int[3..=4];
     bad_eq = is_q && !eq;
-    bad_id = ok_id && k == 3 && (bti_gi(imms, id, -1) < 0 || bti_gi(imms, id, -1) >= 26);
+    bad_id = ok_id && k == 3 && bti_gi(imms, id, -1) is not int[0..=25];
     tgt = if ok_id && k == 1 { bti_unwrap_equiv(kinds, a_ch, b_ch, ca) } else { -1 };
     cyc = ok_id && k == 1 && tgt == -2;
     ik = if tgt >= 0 && tgt < kinds.len { bti_gi(kinds, tgt, 0) } else { 0 };
@@ -127,7 +113,7 @@ bs_ti_check_query(kinds: [int], a_ch: [int], b_ch: [int], imms: [int], root: int
       s1 = if ca >= 0 { pe[0].push(ca) } else { pe[0] };
       if cb >= 0 { s1.push(cb) } else { s1 }
     };
-    ga = if (k == 2 || k == 5 || k == 7 || k == 11 && cb < 0) && eq { 1 } else { 0 };
+    ga = if (k is int[2, 5, 7] || k == 11 && cb < 0) && eq then 1 else 0;
     gb = if k == 7 && eq { 1 } else { 0 };
     n_sg = if !ok_id || is_q || cyc { pg[0] } else if wrap_if {
       g1 = if ta >= 0 { pg[0].push(1) } else { pg[0] };

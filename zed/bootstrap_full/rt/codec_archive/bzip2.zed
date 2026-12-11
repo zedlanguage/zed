@@ -1,66 +1,84 @@
 //! Multi-stream `bzip2` (`BZh1`..`BZh9`) decoder (`zed/bootstrap_full/rt/codec_archive/bzip2.zed`,
-//! `PortCaps = []`), wire-compatible with `crates/zed-rt/src/codec_archive/bzip2.rs`: MSB-first bit
-//! I/O, 16x16 symbol map, MTF/RUNA/RUNB, canonical Huffman (Kraft check), O(N) inverse BWT, RLE1, CRC.
+//! `PortCaps = []`), wire-compatible with `crates/zed-rt/src/codec_archive/bzip2.rs`: MSB-first bit I/O,
+//! 16x16 symbol map, MTF/RUNA/RUNB, canonical Huffman (Kraft check), O(N) inverse BWT, RLE1, CRC.
 
 /// Error status code (`0`) indicating `ok` in the bzip2 stream decoder.
 arc_bz_err_ok() -> int = 0;
+
 /// Error status code (`1`) indicating `corrupt` in the bzip2 stream decoder.
 arc_bz_err_corrupt() -> int = 1;
+
 /// Error status code (`2`) indicating `truncated` in the bzip2 stream decoder.
 arc_bz_err_truncated() -> int = 2;
+
 /// Error status code (`3`) indicating `checksum` in the bzip2 stream decoder.
 arc_bz_err_checksum() -> int = 3;
+
 /// Error status code (`4`) indicating `output limit` in the bzip2 stream decoder.
 arc_bz_err_output_limit() -> int = 4;
+
 /// Error status code (`5`) indicating `ratio` in the bzip2 stream decoder.
 arc_bz_err_ratio() -> int = 5;
+
 /// Error status code (`6`) indicating `unsupported` in the bzip2 stream decoder.
 arc_bz_err_unsupported() -> int = 6;
 
 /// Data record for the archive codec carrying arc bz bits (`pos`, `buf`, `bits`, `err`).
 struct ArcBzBits { pos: int, buf: int, bits: int, err: int, val: int }
+
 /// Data record for the archive codec carrying arc bz huff (`ok`, `min_len`, `max_len`, `limit`).
 struct ArcBzHuff { ok: bool, min_len: int, max_len: int, limit: Vec(int), base: Vec(int), perm: Vec(int) }
+
 /// Data record for the archive codec carrying arc bz out (`err`, `out`, `err`, `br`).
 struct ArcBzOut { err: int, out: Vec(int) }
+
 /// Data record for the archive codec carrying arc bz vec res (`err`, `br`, `vals`, `err`).
 struct ArcBzVecRes { err: int, br: ArcBzBits, vals: Vec(int) }
+
 /// Data record for the archive codec carrying arc bz tabs res (`err`, `br`, `tabs`, `v`).
 struct ArcBzTabsRes { err: int, br: ArcBzBits, tabs: Vec(ArcBzHuff) }
 
-local bz_get(v: Vec(int), i: int, fb: int) -> int =
-  if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+local bz_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
-local bz_set(v: Vec(int), i: int, val: int) -> Vec(int) =
-  v.set(i, val) else #outOfBounds -> v;
+local bz_set(v: Vec(int), i: int, val: int) -> Vec(int) = if i >= 0 && i < v.len then (v.set(i, val)
+  else #outOfBounds -> []) else v;
 
-local bz_fill(n: int, val: int) -> Vec(int) =
-  loop i { while i < n; initial .o: Vec(int) = []; o' = o.push(val); }.o;
+local bz_empty_huff() -> ArcBzHuff {
+  ArcBzHuff(ok: false, min_len: 1, max_len: 1, limit: [], base: [], perm: [])
+}
 
-local bz_pow2(n: int) -> int =
-  loop i { while i < n; initial .p = 1; p' = p * 2; }.p;
+local bz_push_rep(v: Vec(int), ch: int, n: int) -> Vec(int) = loop k {
+  while k < n;
+  initial .o = v;
+  o' = o.push(ch);
+}.o;
 
-local bz_rotl1_u32(v: int) -> int =
-  bitAnd(v * 2, 4294967295) + (v div 2147483648);
+local bz_fill(n: int, val: int) -> Vec(int) = bz_push_rep([], val, n);
 
-local bz_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int =
-  if out_len > max_out { arc_bz_err_output_limit() }
-  else if max_ratio > 0 && out_len > 16384 {
-    d = if in_len > 0 { in_len } else { 1 };
-    if out_len > d * max_ratio { arc_bz_err_ratio() } else { 0 }
-  } else { 0 };
+local bz_pow2(n: int) -> int = loop i {
+  while i < n;
+  initial .p = 1;
+  p' = p * 2;
+}.p;
+
+local bz_rotl1_u32(v: int) -> int = bitAnd(v * 2, 4294967295) + v div 2147483648;
+
+local bz_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int = if out_len > max_out {
+  arc_bz_err_output_limit()
+} else if max_ratio > 0 && out_len > 16384 {
+  d = if in_len > 0 { in_len } else { 1 };
+  if out_len > d * max_ratio { arc_bz_err_ratio() } else { 0 }
+} else { 0 };
 
 /// Computes bzip2 MSB-first CRC-32 (polynomial `0x04C11DB7`).
-arc_bz_crc32(data: Vec(int)) -> int = {
+arc_bz_crc32(data: Vec(int)) -> int {
   tbl = loop i {
     while i < 256;
     initial .t: Vec(int) = [];
     c = loop j {
       while j < 8;
       initial .v = i * 16777216;
-      top = bitAnd(v, 2147483648) != 0;
-      sh = bitAnd(v * 2, 4294967295);
-      v' = if top { bitXor(sh, 79764919) } else { sh };
+      v' = bitXor(bitAnd(v * 2, 4294967295), if bitAnd(v, 2147483648) != 0 then 79764919 else 0);
     }.v;
     t' = t.push(c);
   }.t;
@@ -71,264 +89,269 @@ arc_bz_crc32(data: Vec(int)) -> int = {
     crc' = bitXor(bitAnd(crc * 256, 4294967295), bz_get(tbl, idx, 0));
   }.crc;
   bitXor(raw, 4294967295)
-};
+}
 
 // --- 1. MSB-First BitReader & Canonical Bzip2 Huffman (with Kraft Check) ---
 
-local bz_read_bits(data: Vec(int), br: ArcBzBits, n: int) -> ArcBzBits =
-  if br.err != 0 || n == 0 {
-    br with { val = 0 }
-  } else {
-    rf = loop {
-      initial .p = br.pos; initial .b = br.buf; initial .cnt = br.bits;
-      while cnt < n && p < data.len;
-      b' = b * 256 + bz_get(data, p, 0);
-      p' = p + 1; cnt' = cnt + 8;
-    };
-    if rf.cnt < n {
-      br with { pos = rf.p, buf = rf.b, bits = rf.cnt, err = arc_bz_err_truncated(), val = 0 }
-    } else {
-      rem = rf.cnt - n;
-      shift = bz_pow2(rem);
-      mask = bz_pow2(n) - 1;
-      v = bitAnd((rf.b div shift) else #divByZero -> 0, mask);
-      nb = bitAnd(rf.b, shift - 1);
-      ArcBzBits(pos: rf.p, buf: nb, bits: rem, err: 0, val: v)
-    }
+local bz_read_bits(data: Vec(int), br: ArcBzBits, n: int) -> ArcBzBits = if br.err != 0 || n == 0 {
+  br with { val = 0 }
+} else {
+  rf = loop {
+    initial .p, .b, .cnt = (br.pos, br.buf, br.bits);
+    while cnt < n && p < data.len;
+    b' = b * 256 + bz_get(data, p, 0);
+    p' = p + 1;
+    cnt' = cnt + 8;
   };
+  if rf.cnt < n {
+    br with { pos = rf.p, buf = rf.b, bits = rf.cnt, err = arc_bz_err_truncated(), val = 0 }
+  } else {
+    rem = rf.cnt - n;
+    sh = bz_pow2(rem);
+    v = bitAnd(rf.b div sh else #divByZero -> 0, bz_pow2(n) - 1);
+    ArcBzBits(pos: rf.p, buf: bitAnd(rf.b, sh - 1), bits: rem, err: 0, val: v)
+  }
+};
 
-local bz_read_u32(data: Vec(int), br: ArcBzBits) -> ArcBzBits = {
+local bz_read_u32(data: Vec(int), br: ArcBzBits) -> ArcBzBits {
   hi = bz_read_bits(data, br, 16);
   lo = bz_read_bits(data, hi, 16);
   lo with { val = hi.val * 65536 + lo.val }
-};
+}
 
 /// Builds canonical bzip2 Huffman tables (lengths `1..=20`) with Kraft oversubscription validation.
-local bz_build_huff(lens: Vec(int)) -> ArcBzHuff = {
+local bz_build_huff(lens: Vec(int)) -> ArcBzHuff {
   mm = loop i {
     while i < lens.len;
-    initial .mn = 20; initial .mx = 0; initial .cnts = bz_fill(22, 0); initial .ok = true;
+    initial .mn, .mx, .cnts, .ok = (20, 0, bz_fill(22, 0), true);
     l = bz_get(lens, i, 0);
-    ok' = ok && l >= 1 && l <= 20;
-    mn' = if l < mn { l } else { mn };
-    mx' = if l > mx { l } else { mx };
-    cnts' = if l >= 1 && l <= 20 { bz_set(cnts, l, bz_get(cnts, l, 0) + 1) } else { cnts };
+    in_r = l is int[1..=20];
+    ok' = ok && in_r;
+    mn' = if l < mn then l else mn;
+    mx' = if l > mx then l else mx;
+    cnts' = if in_r then bz_set(cnts, l, bz_get(cnts, l, 0) + 1) else cnts;
   };
   kraft = loop b {
     while b < 20;
-    initial .left = 1; initial .ok = mm.ok;
+    initial .left, .ok = (1, mm.ok);
     nl = left * 2 - bz_get(mm.cnts, b + 1, 0);
     ok' = ok && nl >= 0;
     left' = nl;
   };
-  if !kraft.ok || mm.mx < mm.mn {
-    ArcBzHuff(ok: false, min_len: 1, max_len: 1, limit: [], base: [], perm: [])
-  } else {
-    perm = loop len {
+  if !kraft.ok || mm.mx < mm.mn { bz_empty_huff() } else {
+    ev: Vec(int) = [];
+    perm = loop {
+      initial len, .p = (mm.mn, ev);
       while len <= mm.mx;
-      initial .p: Vec(int) = [];
-      p' = if len < mm.mn { p } else {
-        loop s {
-          while s < lens.len;
-          initial .o = p;
-          o' = if bz_get(lens, s, 0) == len { o.push(s) } else { o };
-        }.o
-      };
+      p' = loop s {
+        while s < lens.len;
+        initial .o = p;
+        o' = if bz_get(lens, s, 0) == len then o.push(s) else o;
+      }.o;
+      len' = len + 1;
     }.p;
-    bl = loop len {
+    bl = loop {
+      initial len, .base, .lim, .vc, .acc = (mm.mn, bz_fill(22, 0), bz_fill(22, -1), 0, 0);
       while len <= mm.mx;
-      initial .base = bz_fill(22, 0); initial .lim = bz_fill(22, -1);
-      initial .vec_c = 0; initial .acc = 0;
       c = bz_get(mm.cnts, len, 0);
-      base' = if len >= mm.mn { bz_set(base, len, acc - vec_c) } else { base };
-      lim' = if len >= mm.mn { bz_set(lim, len, vec_c + c - 1) } else { lim };
-      acc' = if len >= mm.mn { acc + c } else { acc };
-      vec_c' = if len >= mm.mn { (vec_c + c) * 2 } else { vec_c };
+      base' = bz_set(base, len, acc - vc);
+      lim' = bz_set(lim, len, vc + c - 1);
+      acc' = acc + c;
+      vc' = (vc + c) * 2;
+      len' = len + 1;
     };
     ArcBzHuff(ok: true, min_len: mm.mn, max_len: mm.mx, limit: bl.lim, base: bl.base, perm:)
   }
-};
+}
 
-local bz_huff_decode(data: Vec(int), br0: ArcBzBits, h: ArcBzHuff) -> ArcBzBits = {
+local bz_huff_decode(data: Vec(int), br0: ArcBzBits, h: ArcBzHuff) -> ArcBzBits {
   r0 = bz_read_bits(data, br0, h.min_len);
   st = loop {
-    initial .cur = r0; initial .zn = h.min_len; initial .zv = r0.val; initial .err = r0.err;
+    initial .cur, .zn, .zv, .err = (r0, h.min_len, r0.val, r0.err);
     while err == 0 && zv > bz_get(h.limit, zn, -1);
-    nzn = zn + 1;
-    if nzn > h.max_len {
-      zn' = nzn; err' = arc_bz_err_corrupt();
+    zn' = zn + 1;
+    if zn + 1 > h.max_len {
+      err' = arc_bz_err_corrupt();
     } else {
       rb = bz_read_bits(data, cur, 1);
-      cur' = rb; zn' = nzn; zv' = zv * 2 + rb.val; err' = rb.err;
+      cur' = rb;
+      zv' = zv * 2 + rb.val;
+      err' = rb.err;
     }
   };
-  if st.err != 0 {
-    st.cur with { err = st.err }
-  } else {
-    idx = st.zv + bz_get(h.base, st.zn, 0);
-    sym = bz_get(h.perm, idx, -1);
+  if st.err != 0 { st.cur with { err = st.err } } else {
+    sym = bz_get(h.perm, st.zv + bz_get(h.base, st.zn, 0), -1);
     if sym < 0 { st.cur with { err = arc_bz_err_corrupt() } } else { st.cur with { val = sym } }
   }
-};
+}
 
 // --- 2. Bzip2 Block Header, MTF/RUNA/RUNB Decode, O(N) Inverse BWT & RLE1 ---
 
-local bz_mtf_move_front(mtf: Vec(int), idx: int) -> Vec(int) = {
+local bz_mtf_move_front(mtf: Vec(int), idx: int) -> Vec(int) {
   val = bz_get(mtf, idx, 0);
   loop i {
     while i < mtf.len;
     initial .o: Vec(int) = [];
-    v = if i == 0 { val } else if i <= idx { bz_get(mtf, i - 1, 0) } else { bz_get(mtf, i, 0) };
+    v = if i == 0 then val else if i <= idx then bz_get(mtf, i - 1, 0) else bz_get(mtf, i, 0);
     o' = o.push(v);
   }.o
-};
+}
 
-local bz_read_sym_map(data: Vec(int), br0: ArcBzBits) -> ArcBzVecRes = {
+local bz_read_sym_map(data: Vec(int), br0: ArcBzBits) -> ArcBzVecRes {
   r_l1 = bz_read_bits(data, br0, 16);
+  ev: Vec(int) = [];
   lp = loop g {
     while g < 16;
-    initial .cur = r_l1; initial .syms: Vec(int) = [];
-    bit_g = bitAnd((r_l1.val div bz_pow2(15 - g)) else #divByZero -> 0, 1) != 0;
-    r2 = if cur.err == 0 && bit_g { bz_read_bits(data, cur, 16) } else { cur };
+    initial .cur, .syms = (r_l1, ev);
+    bg = bitAnd(r_l1.val div bz_pow2(15 - g) else #divByZero -> 0, 1) != 0;
+    r2 = if cur.err == 0 && bg then bz_read_bits(data, cur, 16) else cur;
     cur' = r2;
-    syms' = if r2.err == 0 && bit_g {
+    syms' = if r2.err == 0 && bg {
       loop b {
         while b < 16;
         initial .o = syms;
-        hit = bitAnd((r2.val div bz_pow2(15 - b)) else #divByZero -> 0, 1) != 0;
-        o' = if hit { o.push(g * 16 + b) } else { o };
+        hit = bitAnd(r2.val div bz_pow2(15 - b) else #divByZero -> 0, 1) != 0;
+        o' = if hit then o.push(g * 16 + b) else o;
       }.o
     } else { syms };
   };
-  err = if lp.cur.err != 0 { lp.cur.err } else if lp.syms.len == 0 { arc_bz_err_corrupt() } else { 0 };
+  err = if lp.cur.err != 0 then lp.cur.err else if lp.syms.len == 0 then arc_bz_err_corrupt() else 0;
   ArcBzVecRes(err:, br: lp.cur, vals: lp.syms)
-};
+}
 
-local bz_read_selectors(data: Vec(int), br0: ArcBzBits, n_groups: int) -> ArcBzVecRes = {
-  r_n = bz_read_bits(data, br0, 15);
-  if r_n.err != 0 || r_n.val == 0 {
-    ArcBzVecRes(err: if r_n.err != 0 { r_n.err } else { arc_bz_err_corrupt() }, br: r_n, vals: [])
+local bz_read_selectors(data: Vec(int), br0: ArcBzBits, n_groups: int) -> ArcBzVecRes {
+  rn = bz_read_bits(data, br0, 15);
+  if rn.err != 0 || rn.val == 0 {
+    ArcBzVecRes(err: if rn.err != 0 then rn.err else arc_bz_err_corrupt(), br: rn, vals: [])
   } else {
-    mtf0 = loop i { while i < n_groups; initial .o: Vec(int) = []; o' = o.push(i); }.o;
+    mtf0 = loop i {
+      while i < n_groups;
+      initial .o: Vec(int) = [];
+      o' = o.push(i);
+    }.o;
+    ev: Vec(int) = [];
     lp = loop k {
-      while k < r_n.val;
-      initial .cur = r_n; initial .mtf = mtf0; initial .sels: Vec(int) = []; initial .err = 0;
+      while k < rn.val;
+      initial .cur, .mtf, .sels, .err = (rn, mtf0, ev, 0);
       un = loop {
-        initial .bc = cur; initial .idx = 0; initial .done = false; initial .ue = err;
+        initial .bc, .idx, .done, .ue = (cur, 0, false, err);
         while !done && ue == 0;
         rb = bz_read_bits(data, bc, 1);
-        if rb.err != 0 { bc' = rb; done' = true; ue' = rb.err; }
-        else if rb.val == 0 { bc' = rb; done' = true; ue' = 0; }
-        else if idx + 1 >= n_groups { bc' = rb; idx' = idx + 1; done' = true; ue' = arc_bz_err_corrupt(); }
-        else { bc' = rb; idx' = idx + 1; done' = false; ue' = 0; }
+        more = rb.err == 0 && rb.val != 0;
+        bc' = rb;
+        idx' = if more then idx + 1 else idx;
+        done' = !more || idx + 1 >= n_groups;
+        ue' = if rb.err != 0 then rb.err else if more && idx + 1 >= n_groups then arc_bz_err_corrupt() else 0;
       };
-      cur' = un.bc; err' = un.ue;
+      cur' = un.bc;
+      err' = un.ue;
       grp = bz_get(mtf, un.idx, 0);
-      mtf' = if un.ue == 0 { bz_mtf_move_front(mtf, un.idx) } else { mtf };
-      sels' = if un.ue == 0 { sels.push(grp) } else { sels };
+      mtf' = if un.ue == 0 then bz_mtf_move_front(mtf, un.idx) else mtf;
+      sels' = if un.ue == 0 then sels.push(grp) else sels;
     };
     ArcBzVecRes(err: lp.err, br: lp.cur, vals: lp.sels)
   }
-};
+}
 
-local bz_read_tables(data: Vec(int), br0: ArcBzBits, n_groups: int, alpha_sz: int) -> ArcBzTabsRes = {
-  empty_t: Vec(ArcBzHuff) = [];
+local bz_read_tables(data: Vec(int), br0: ArcBzBits, n_groups: int, alpha_sz: int) -> ArcBzTabsRes {
+  et: Vec(ArcBzHuff) = [];
   lp = loop g {
     while g < n_groups;
-    initial .cur = br0; initial .tabs = empty_t; initial .err = 0;
-    r_init = if err == 0 { bz_read_bits(data, cur, 5) } else { cur };
+    initial .cur, .tabs, .err = (br0, et, 0);
+    ri = if err == 0 then bz_read_bits(data, cur, 5) else cur;
+    ev: Vec(int) = [];
     ls_st = loop s {
       while s < alpha_sz;
-      initial .bc = r_init; initial .lv = r_init.val; initial .ls: Vec(int) = []; initial .le = r_init.err;
+      initial .bc, .lv, .ls, .le = (ri, ri.val, ev, ri.err);
       dl = loop {
-        initial .b1 = bc; initial .cv = lv; initial .done = false; initial .de = le;
+        initial .b1, .cv, .done, .de = (bc, lv, false, le);
         while !done && de == 0;
-        if cv < 1 || cv > 20 { done' = true; de' = arc_bz_err_corrupt(); }
-        else {
+        if cv is not int[1..=20] {
+          done' = true;
+          de' = arc_bz_err_corrupt();
+        } else {
           r1 = bz_read_bits(data, b1, 1);
-          if r1.err != 0 || r1.val == 0 { b1' = r1; done' = true; de' = r1.err; }
-          else {
-            r2 = bz_read_bits(data, r1, 1);
-            b1' = r2; cv' = if r2.val == 0 { cv + 1 } else { cv - 1 }; done' = r2.err != 0; de' = r2.err;
-          }
+          step = r1.err == 0 && r1.val != 0;
+          r2 = if step then bz_read_bits(data, r1, 1) else r1;
+          b1' = r2;
+          cv' = if step then if r2.val == 0 then cv + 1 else cv - 1 else cv;
+          done' = !step || r2.err != 0;
+          de' = r2.err;
         }
       };
-      bc' = dl.b1; lv' = dl.cv; le' = dl.de; ls' = if dl.de == 0 { ls.push(dl.cv) } else { ls };
+      bc' = dl.b1;
+      lv' = dl.cv;
+      le' = dl.de;
+      ls' = if dl.de == 0 then ls.push(dl.cv) else ls;
     };
-    h = if ls_st.le == 0 { bz_build_huff(ls_st.ls) } else { ArcBzHuff(ok: false, min_len: 1, max_len: 1,
-      limit: [], base: [], perm: []) };
+    h = if ls_st.le == 0 then bz_build_huff(ls_st.ls) else bz_empty_huff();
     cur' = ls_st.bc;
-    err' = if err != 0 { err } else if ls_st.le != 0 { ls_st.le } else if !h.ok { arc_bz_err_corrupt() }
-      else { 0 };
-    tabs' = if err == 0 && ls_st.le == 0 && h.ok { tabs.push(h) } else { tabs };
+    err' = if err != 0 then err else if ls_st.le
+      != 0 then ls_st.le else if !h.ok then arc_bz_err_corrupt() else 0;
+    tabs' = if err == 0 && ls_st.le == 0 && h.ok then tabs.push(h) else tabs;
   };
   ArcBzTabsRes(err: lp.err, br: lp.cur, tabs: lp.tabs)
-};
+}
 
-local bz_decode_mtf_bwt(
-  data: Vec(int), br0: ArcBzBits, sym_map: Vec(int), sels: Vec(int), tabs: Vec(ArcBzHuff), max_blk: int,
-) -> ArcBzVecRes = {
-  eob = sym_map.len + 1;
-  empty_h = ArcBzHuff(ok: false, min_len: 1, max_len: 1, limit: [], base: [], perm: []);
+local bz_mtf_bwt(
+  d: Vec(int),
+  b: ArcBzBits,
+  sm: Vec(int),
+  sl: Vec(int),
+  tb: Vec(ArcBzHuff),
+  m: int,
+) -> ArcBzVecRes {
+  eob = sm.len + 1;
+  eh = bz_empty_huff();
+  ev: Vec(int) = [];
   lp = loop {
-    initial .cur = br0; initial .mtf = sym_map; initial .bwt: Vec(int) = [];
-    initial .g_idx = 0; initial .g_pos = 0; initial .cur_t = bz_get(sels, 0, 0);
-    initial .r_sh = 0; initial .r_acc = 0; initial .done = false; initial .err = 0;
+    initial .cur, .mtf, .bwt = (b, sm, ev);
+    initial .gi, .gp, .ct, .rsh, .racc, .done, .err = (0, 0, bz_get(sl, 0, 0), 0, 0, false, 0);
     while !done && err == 0;
-    step_g = g_pos == 50;
-    ng_idx = if step_g { g_idx + 1 } else { g_idx };
-    ng_pos = if step_g { 1 } else { g_pos + 1 };
-    nt = if step_g { bz_get(sels, ng_idx, -1) } else { cur_t };
-    if nt < 0 || nt >= tabs.len {
-      g_idx' = ng_idx; g_pos' = ng_pos;
-      done' = true; err' = arc_bz_err_corrupt();
+    sg = gp == 50;
+    ngi = if sg then gi + 1 else gi;
+    nt = if sg then bz_get(sl, ngi, -1) else ct;
+    gi' = ngi;
+    gp' = if sg then 1 else gp + 1;
+    if nt < 0 || nt >= tb.len {
+      done' = true;
+      err' = arc_bz_err_corrupt();
     } else {
-      h = tabs[nt] else #outOfBounds -> empty_h;
-      ds = bz_huff_decode(data, cur, h);
+      ct' = nt;
+      ds = bz_huff_decode(d, cur, tb[nt] else #outOfBounds -> eh);
       sym = ds.val;
-      if ds.err != 0 {
-        cur' = ds; g_idx' = ng_idx; g_pos' = ng_pos; cur_t' = nt;
-        done' = true; err' = ds.err;
-      } else if sym == 0 || sym == 1 {
-        if r_sh >= 24 {
-          cur' = ds; g_idx' = ng_idx; g_pos' = ng_pos; cur_t' = nt;
-          done' = true; err' = arc_bz_err_corrupt();
-        } else {
-          cur' = ds; g_idx' = ng_idx; g_pos' = ng_pos; cur_t' = nt;
-          r_sh' = r_sh + 1; r_acc' = r_acc + (sym + 1) * bz_pow2(r_sh); done' = false; err' = 0;
-        }
+      cur' = ds;
+      if ds.err != 0 || sym is int[0..=1] && rsh >= 24 {
+        done' = true;
+        err' = if ds.err != 0 then ds.err else arc_bz_err_corrupt();
+      } else if sym is int[0..=1] {
+        rsh' = rsh + 1;
+        racc' = racc + (sym + 1) * bz_pow2(rsh);
       } else {
-        bwt_r = if r_acc > 0 && bwt.len + r_acc <= max_blk {
-          ch0 = bz_get(mtf, 0, 0);
-          loop k { while k < r_acc; initial .o = bwt; o' = o.push(ch0); }.o
-        } else { bwt };
-        ovf = r_acc > 0 && bwt.len + r_acc > max_blk;
-        if ovf {
-          cur' = ds; g_idx' = ng_idx; g_pos' = ng_pos; cur_t' = nt;
-          r_sh' = 0; r_acc' = 0; done' = true; err' = arc_bz_err_corrupt();
-        } else if sym == eob {
-          cur' = ds; bwt' = bwt_r; g_idx' = ng_idx; g_pos' = ng_pos; cur_t' = nt;
-          r_sh' = 0; r_acc' = 0; done' = true; err' = 0;
-        } else if bwt_r.len >= max_blk || sym - 1 >= mtf.len {
-          cur' = ds; bwt' = bwt_r; g_idx' = ng_idx; g_pos' = ng_pos; cur_t' = nt;
-          r_sh' = 0; r_acc' = 0; done' = true; err' = arc_bz_err_corrupt();
+        ovf = racc > 0 && bwt.len + racc > m;
+        br = if racc > 0 && !ovf then bz_push_rep(bwt, bz_get(mtf, 0, 0), racc) else bwt;
+        rsh' = 0;
+        racc' = 0;
+        if !ovf && sym == eob {
+          bwt' = br;
+          done' = true;
+        } else if ovf || br.len >= m || sym - 1 >= mtf.len {
+          bwt' = br;
+          done' = true;
+          err' = arc_bz_err_corrupt();
         } else {
-          ch = bz_get(mtf, sym - 1, 0);
-          cur' = ds; mtf' = bz_mtf_move_front(mtf, sym - 1); bwt' = bwt_r.push(ch);
-          g_idx' = ng_idx; g_pos' = ng_pos; cur_t' = nt; r_sh' = 0; r_acc' = 0; done' = false; err' = 0;
+          mtf' = bz_mtf_move_front(mtf, sym - 1);
+          bwt' = br.push(bz_get(mtf, sym - 1, 0));
         }
       }
     }
   };
   ArcBzVecRes(err: lp.err, br: lp.cur, vals: lp.bwt)
-};
+}
 
 /// O(N) inverse BWT via transformation vector `tt` + RLE1 run expansion with streaming output/ratio caps.
-local bz_inv_bwt_rle1(bwt: Vec(int), orig_ptr: int, base_len: int, in_len: int, max_out: int,
-  max_ratio: int) -> ArcBzOut =
-  if bwt.len == 0 {
-    ArcBzOut(err: 0, out: [])
-  } else if orig_ptr < 0 || orig_ptr >= bwt.len {
+local bz_inv_bwt_rle1(bwt: Vec(int), op: int, bl: int, il: int, mo: int, mr: int) -> ArcBzOut {
+  if bwt.len == 0 { ArcBzOut(err: 0, out: []) } else if op < 0 || op >= bwt.len {
     ArcBzOut(err: arc_bz_err_corrupt(), out: [])
   } else {
     cnts = loop i {
@@ -339,112 +362,132 @@ local bz_inv_bwt_rle1(bwt: Vec(int), orig_ptr: int, base_len: int, in_len: int, 
     }.c;
     cf0 = loop i {
       while i < 256;
-      initial .cf = bz_fill(256, 0); initial s = 0;
-      cf' = bz_set(cf, i, s); s' = s + bz_get(cnts, i, 0);
+      initial .cf, s = (bz_fill(256, 0), 0);
+      cf' = bz_set(cf, i, s);
+      s' = s + bz_get(cnts, i, 0);
     }.cf;
     tt = loop i {
       while i < bwt.len;
-      initial cf = cf0; initial .t = bz_fill(bwt.len, 0);
+      initial cf, .t = (cf0, bz_fill(bwt.len, 0));
       b = bz_get(bwt, i, 0);
       sl = bz_get(cf, b, 0);
-      t' = bz_set(t, sl, i); cf' = bz_set(cf, b, sl + 1);
+      t' = bz_set(t, sl, i);
+      cf' = bz_set(cf, b, sl + 1);
     }.t;
-    dec = loop step {
-      while step < bwt.len;
-      initial .idx = bz_get(tt, orig_ptr, 0);
-      initial .out: Vec(int) = []; initial .prev_b = 0; initial .run_l = 0; initial .exp_r = false;
-      initial .err = 0;
+    ev: Vec(int) = [];
+    dec = loop {
+      initial step, .idx, .out, .pb, .rl, .er, .err = (0, bz_get(tt, op, 0), ev, 0, 0, false, 0);
+      while step < bwt.len && err == 0;
       ch = bz_get(bwt, idx, 0);
-      nidx = bz_get(tt, idx, 0);
-      if err != 0 {
-        idx' = nidx;
-      } else if exp_r {
-        ce = bz_check_out(in_len, base_len + out.len + ch, max_out, max_ratio);
-        out' = if ce == 0 { loop k { while k < ch; initial .o = out; o' = o.push(prev_b); }.o } else { out };
-        idx' = nidx; run_l' = 0; exp_r' = false; err' = ce;
-      } else {
-        ce = bz_check_out(in_len, base_len + out.len + 1, max_out, max_ratio);
-        nr = if run_l > 0 && ch == prev_b { run_l + 1 } else { 1 };
-        idx' = nidx; out' = if ce == 0 { out.push(ch) } else { out };
-        prev_b' = ch; run_l' = nr; exp_r' = nr == 4; err' = ce;
-      }
+      ce = bz_check_out(il, bl + out.len + (if er then ch else 1), mo, mr);
+      nr = if !er && rl > 0 && ch == pb then rl + 1 else 1;
+      step' = step + 1;
+      idx' = bz_get(tt, idx, 0);
+      out' = if ce != 0 then out else if er then bz_push_rep(out, pb, ch) else out.push(ch);
+      pb' = if er then pb else ch;
+      rl' = if er then 0 else nr;
+      er' = !er && nr == 4;
+      err' = ce;
     };
-    ferr = if dec.err != 0 { dec.err } else if dec.exp_r { arc_bz_err_corrupt() } else { 0 };
-    ArcBzOut(err: ferr, out: if ferr == 0 { dec.out } else { [] })
-  };
+    ferr = if dec.err != 0 then dec.err else if dec.er then arc_bz_err_corrupt() else 0;
+    ArcBzOut(err: ferr, out: if ferr == 0 then dec.out else [])
+  }
+}
 
 // --- 3. Public Multi-Stream Bzip2 Decoder ---
 
-/// Decodes one or more concatenated `BZh1..9` streams, verifying block/combined CRCs and output caps.
-arc_bz_decode(data: Vec(int), max_out: int, max_ratio: int) -> ArcBzOut = {
-  empty: Vec(int) = [];
-  if data.len < 14 {
-    ArcBzOut(err: arc_bz_err_truncated(), out: empty)
+local bz_decode_block(d: Vec(int), ml: ArcBzBits, acc: Vec(int), cb: int, lim: (int, int, int)) -> (
+  int,
+  ArcBzBits,
+  Vec(int),
+  int,
+) {
+  rcrc = bz_read_u32(d, ml);
+  rrnd = bz_read_bits(d, rcrc, 1);
+  rptr = bz_read_bits(d, rrnd, 24);
+  sm = bz_read_sym_map(d, rptr);
+  rng = bz_read_bits(d, sm.br, 3);
+  if rrnd.err != 0 || rrnd.val != 0 || sm.err != 0 || rng.err != 0 || rng.val is not int[2..=6] {
+    e1 = if rrnd.err != 0 then rrnd.err else if rrnd.val != 0 then arc_bz_err_unsupported() else if sm.err
+      != 0 then sm.err else if rng.err != 0 then rng.err else arc_bz_err_corrupt();
+    (e1, rng, acc, cb)
   } else {
-    st = loop {
-      initial .pos = 0; initial .out = empty; initial .err = 0;
-      while pos < data.len && err == 0;
-      if data.len - pos < 14 { pos' = data.len; err' = arc_bz_err_truncated(); }
-      else if bz_get(data, pos, 0) != 66 || bz_get(data, pos + 1, 0) != 90 || bz_get(data, pos + 2, 0) != 104
-        || bz_get(data, pos + 3, 0) < 49 || bz_get(data, pos + 3, 0) > 57
-      { pos' = data.len; err' = arc_bz_err_corrupt(); }
-      else {
-        max_blk = (bz_get(data, pos + 3, 49) - 48) * 100000;
-        bl = loop {
-          initial .br = ArcBzBits(pos: pos + 4, buf: 0, bits: 0, err: 0, val: 0);
-          initial .acc_out = out; initial .comb = 0; initial .done = false; initial .berr = 0;
-          while !done && berr == 0;
-          m_hi = bz_read_bits(data, br, 24);
-          m_lo = bz_read_bits(data, m_hi, 24);
-          if m_lo.err != 0 { br' = m_lo; done' = true; berr' = m_lo.err; }
-          else if m_hi.val == 1536581 && m_lo.val == 3690640 {
-            rc = bz_read_u32(data, m_lo);
-            ce = if rc.err != 0 { rc.err } else if rc.val != comb { arc_bz_err_checksum() } else { 0 };
-            br' = rc with { bits = rc.bits - bitAnd(rc.bits, 7) };
-            done' = true; berr' = ce;
-          } else if m_hi.val != 3227993 || m_lo.val != 2511705 {
-            br' = m_lo; done' = true; berr' = arc_bz_err_corrupt();
-          } else {
-            r_crc = bz_read_u32(data, m_lo);
-            r_rnd = bz_read_bits(data, r_crc, 1);
-            r_ptr = bz_read_bits(data, r_rnd, 24);
-            sm = bz_read_sym_map(data, r_ptr);
-            r_ng = bz_read_bits(data, sm.br, 3);
-            ok_ng = r_ng.err == 0 && r_ng.val >= 2 && r_ng.val <= 6;
-            if r_rnd.err != 0 || r_rnd.val != 0 || sm.err != 0 || !ok_ng {
-              e1 = if r_rnd.err != 0 { r_rnd.err } else if r_rnd.val != 0 { arc_bz_err_unsupported() }
-                else if sm.err != 0 { sm.err } else if r_ng.err != 0 { r_ng.err }
-                else { arc_bz_err_corrupt() };
-              br' = r_ng; done' = true; berr' = e1;
-            } else {
-              sels = bz_read_selectors(data, r_ng, r_ng.val);
-              tabs = if sels.err == 0 { bz_read_tables(data, sels.br, r_ng.val,
-                sm.vals.len + 2) } else { ArcBzTabsRes(err: sels.err, br: sels.br, tabs: []) };
-              bwt = if tabs.err == 0 { bz_decode_mtf_bwt(data, tabs.br, sm.vals, sels.vals, tabs.tabs,
-                max_blk) } else { ArcBzVecRes(err: tabs.err, br: tabs.br, vals: []) };
-              blk = if bwt.err == 0 { bz_inv_bwt_rle1(bwt.vals, r_ptr.val, acc_out.len, data.len, max_out,
-                max_ratio) } else { ArcBzOut(err: bwt.err, out: []) };
-              bcrc = if blk.err == 0 { arc_bz_crc32(blk.out) } else { 0 };
-              fe = if blk.err != 0 { blk.err } else if bcrc != r_crc.val { arc_bz_err_checksum() } else { 0 };
-              br' = bwt.br;
-              acc_out' = if fe == 0 { loop k { while k < blk.out.len; initial .o = acc_out;
-              o' = o.push(bz_get(blk.out, k, 0)); }.o } else { acc_out };
-              comb' = if fe == 0 { bitXor(bz_rotl1_u32(comb), bcrc) } else { comb };
-              done' = fe != 0; berr' = fe;
+    sels = bz_read_selectors(d, rng, rng.val);
+    if sels.err != 0 { (sels.err, sels.br, acc, cb) } else {
+      tabs = bz_read_tables(d, sels.br, rng.val, sm.vals.len + 2);
+      if tabs.err != 0 { (tabs.err, tabs.br, acc, cb) } else {
+        bwt = bz_mtf_bwt(d, tabs.br, sm.vals, sels.vals, tabs.tabs, lim[0]);
+        if bwt.err != 0 { (bwt.err, bwt.br, acc, cb) } else {
+          blk = bz_inv_bwt_rle1(bwt.vals, rptr.val, acc.len, d.len, lim[1], lim[2]);
+          if blk.err != 0 { (blk.err, bwt.br, acc, cb) } else {
+            bcrc = arc_bz_crc32(blk.out);
+            if bcrc != rcrc.val { (arc_bz_err_checksum(), bwt.br, acc, cb) } else {
+              no = loop k {
+                while k < blk.out.len;
+                initial .o = acc;
+                o' = o.push(bz_get(blk.out, k, 0));
+              }.o;
+              (0, bwt.br, no, bitXor(bz_rotl1_u32(cb), bcrc))
             }
           }
+        }
+      }
+    }
+  }
+}
+
+/// Decodes one or more concatenated `BZh1..9` streams, verifying block/combined CRCs and output caps.
+arc_bz_decode(data: Vec(int), max_out: int, max_ratio: int) -> ArcBzOut {
+  empty: Vec(int) = [];
+  if data.len < 14 { ArcBzOut(err: arc_bz_err_truncated(), out: empty) } else {
+    st = loop {
+      initial .pos, .out, .err = (0, empty, 0);
+      while pos < data.len && err == 0;
+      bad_m = bz_get(data, pos, 0) != 66
+        || bz_get(data, pos + 1, 0) != 90
+        || bz_get(data, pos + 2, 0) != 104
+        || bz_get(data, pos + 3, 0) is not int[49..=57];
+      if data.len - pos < 14 || bad_m {
+        pos' = data.len;
+        err' = if data.len - pos < 14 then arc_bz_err_truncated() else arc_bz_err_corrupt();
+      } else {
+        lim = ((bz_get(data, pos + 3, 49) - 48) * 100000, max_out, max_ratio);
+        bl = loop {
+          initial .br = ArcBzBits(pos: pos + 4, buf: 0, bits: 0, err: 0, val: 0);
+          initial .acc, .comb, .done, .berr = (out, 0, false, 0);
+          while !done && berr == 0;
+          mh = bz_read_bits(data, br, 24);
+          ml = bz_read_bits(data, mh, 24);
+          if ml.err == 0 && mh.val == 1536581 && ml.val == 3690640 {
+            rc = bz_read_u32(data, ml);
+            br' = rc with { bits = rc.bits - bitAnd(rc.bits, 7) };
+            done' = true;
+            berr' = if rc.err != 0 then rc.err else if rc.val != comb then arc_bz_err_checksum() else 0;
+          } else if ml.err == 0 && mh.val == 3227993 && ml.val == 2511705 {
+            r = bz_decode_block(data, ml, acc, comb, lim);
+            br' = r[1];
+            acc' = r[2];
+            comb' = r[3];
+            done' = r[0] != 0;
+            berr' = r[0];
+          } else {
+            br' = ml;
+            done' = true;
+            berr' = if ml.err != 0 then ml.err else arc_bz_err_corrupt();
+          }
         };
-        pos' = bl.br.pos - (bl.br.bits div 8); out' = bl.acc_out; err' = bl.berr;
+        pos' = bl.br.pos - bl.br.bits div 8;
+        out' = bl.acc;
+        err' = bl.berr;
       }
     };
-    ArcBzOut(err: st.err, out: if st.err == 0 { st.out } else { empty })
+    ArcBzOut(err: st.err, out: if st.err == 0 then st.out else empty)
   }
-};
+}
 
 /// Runs the standalone self-check suite for the bzip2 stream decoder returning `int`.
-arc_bz_self_check() -> int = {
-  empty_bz = [66, 90, 104, 57, 23, 114, 69, 56, 80, 144, 0, 0, 0, 0];
-  d0 = arc_bz_decode(empty_bz, 1024, 100);
+arc_bz_self_check() -> int {
+  d0 = arc_bz_decode([66, 90, 104, 57, 23, 114, 69, 56, 80, 144, 0, 0, 0, 0], 1024, 100);
   bad = arc_bz_decode([66, 90, 104, 57, 23, 114, 69, 56, 80, 144, 0, 0, 0, 1], 1024, 100);
-  if d0.err == 0 && d0.out.len == 0 && bad.err == arc_bz_err_checksum() { 42 } else { 0 }
-};
+  if d0.err == 0 && d0.out.len == 0 && bad.err == arc_bz_err_checksum() then 42 else 0
+}

@@ -1,9 +1,7 @@
 //! Composed PKZIP Stored + RFC 1951 DEFLATE decoder (`zed/bootstrap_full/rt/codec_archive/zip_deflate.zed`,
 //! `PortCaps = []`), composing `codec_archive/zip.zed` with `codec_archive/crc_deflate.zed`.
 
-local zd_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
-  v[i] else #outOfBounds -> fb
-};
+local zd_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
 local zd_slice(v: Vec(int), s: int, e: int) -> Vec(int) = loop i {
   while i < e - s;
@@ -43,18 +41,19 @@ arc_zip_decode(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -
         m = p.entries[i] else #outOfBounds -> empty_m;
         if m.kind == 1 {
           out' = out.push(ArcZipEntry(path: m.path, kind: 1, data: empty_b));
-          err' = 0;
         } else {
           rem = max_out - tot;
-          lim = if rem < m.uncomp_size { rem } else { m.uncomp_size };
-          dec = if m.method == 0 {
-            if m.comp_size != m.uncomp_size { (arc_zip_err_corrupt(), empty_b) } else {
+          lim = if rem < m.uncomp_size then rem else m.uncomp_size;
+          dec = match m.method {
+            0 -> if m.comp_size != m.uncomp_size { (arc_zip_err_corrupt(), empty_b) } else {
               (0, zd_slice(data, m.data_start, m.data_start + m.comp_size))
-            }
-          } else if m.method == 8 {
-            inf = arc_cd_inflate_slice(data, m.data_start, m.data_start + m.comp_size, lim, max_ratio);
-            (inf.err, inf.out)
-          } else { (arc_zip_err_unsupported(), empty_b) };
+            },
+            8 -> {
+              inf = arc_cd_inflate_slice(data, m.data_start, m.data_start + m.comp_size, lim, max_ratio);
+              (inf.err, inf.out)
+            },
+            _ -> (arc_zip_err_unsupported(), empty_b),
+          };
           if dec[0] != 0 {
             err' = dec[0];
           } else if dec[1].len != m.uncomp_size {

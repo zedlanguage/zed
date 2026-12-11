@@ -17,10 +17,8 @@ struct UgChoiceArm {
 struct UgBitFieldSpec { width: int, signed: bool }
 
 /// Verifies ordered choice disjointness (fail-closed): 0=OK, 1=invalid width/arm count, 2=nullable earlier
-/// arm
-/// shadows later arm, 3=overlapping first-sets without verified structural disjointness,
-/// 4=whitespace-skipping
-/// token-then-literal ambiguity.
+/// arm shadows later arm, 3=overlapping first-sets without verified structural disjointness,
+/// 4=whitespace-skipping token-then-literal ambiguity.
 ug_verify_choice_disjoint(arms: [UgChoiceArm]) -> int = if arms.len <= 0 { 1 } else {
   dflt = UgChoiceArm(
     first_mask: 0,
@@ -50,28 +48,30 @@ ug_verify_choice_disjoint(arms: [UgChoiceArm]) -> int = if arms.len <= 0 { 1 } e
 };
 
 /// Two's-complement bitfield bounds check & encoding (`1 <= width <= 31`). Returns `(ok, encoded_raw)`.
-ug_encode_bits(spec: UgBitFieldSpec, val: int) -> (bool, int) = if spec.width <= 0 || spec.width > 31 {
-  (false, 0)
-} else if spec.signed {
-  half = shl(1, abs(spec.width - 1));
-  mask = shl(1, abs(spec.width)) - 1;
-  if val < 0 - half || val >= half { (false, 0) } else { (true, bitAnd(val, mask)) }
-} else {
-  lim = shl(1, abs(spec.width));
-  if val < 0 || val >= lim { (false, 0) } else { (true, val) }
-};
+ug_encode_bits(spec: UgBitFieldSpec, val: int) -> (bool, int) {
+  w = spec.width;
+  if w is not int[1..=31] { (false, 0) } else if spec.signed {
+    half = shl(1, w - 1);
+    mask = shl(1, w) - 1;
+    if val < 0 - half || val >= half then (false, 0) else (true, bitAnd(val, mask))
+  } else {
+    lim = shl(1, w);
+    if val < 0 || val >= lim then (false, 0) else (true, val)
+  }
+}
 
 /// Exact two's-complement sign-extending bitfield decoder (`1 <= width <= 31`).
-ug_decode_bits(spec: UgBitFieldSpec, raw: int) -> (bool, int) = if spec.width <= 0 || spec.width > 31 {
-  (false, 0)
-} else {
-  mask = shl(1, abs(spec.width)) - 1;
-  v = bitAnd(raw, mask);
-  if !spec.signed { (true, v) } else {
-    sign_bit = shl(1, abs(spec.width - 1));
-    if bitAnd(v, sign_bit) != 0 { (true, v - shl(1, abs(spec.width))) } else { (true, v) }
+ug_decode_bits(spec: UgBitFieldSpec, raw: int) -> (bool, int) {
+  w = spec.width;
+  if w is not int[1..=31] { (false, 0) } else {
+    mask = shl(1, w) - 1;
+    v = bitAnd(raw, mask);
+    if !spec.signed { (true, v) } else {
+      sign_bit = shl(1, w - 1);
+      if bitAnd(v, sign_bit) != 0 then (true, v - shl(1, w)) else (true, v)
+    }
   }
-};
+}
 
 /// Enforces Packrat memoization on recursive ZeroOrMore/OneOrMore/Sep repetitions to eliminate exponential
 /// backtracking (`0=OK`, `1=unmemoized recursive repetition`).

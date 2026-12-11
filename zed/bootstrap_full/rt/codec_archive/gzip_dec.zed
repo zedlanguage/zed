@@ -1,9 +1,7 @@
 //! RFC 1952 multi-member gzip decoder (`zed/bootstrap_full/rt/codec_archive/gzip_dec.zed`, `PortCaps = []`),
 //! composing atop `codec_archive/crc_deflate.zed` with CRC-32/ISIZE/ratio checks.
 
-local gz_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
-  v[i] else #outOfBounds -> fb
-};
+local gz_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
 local gz_u16_le(data: Vec(int), off: int) -> int = gz_get(data, off, 0) + gz_get(data, off + 1, 0) * 256;
 

@@ -15,7 +15,7 @@ struct Ts7MigrationStep {
   has_replacement: bool,
 }
 
-local ts7_min_arity(kind: int) -> int = match kind {
+local ts7_min_arity(kind: int[0..=9]) -> int[1..=3] = match kind {
   0 -> 3,
   1 -> 2,
   2 -> 1,
@@ -26,27 +26,28 @@ local ts7_min_arity(kind: int) -> int = match kind {
   7 -> 2,
   8 -> 3,
   9 -> 2,
-  _ -> -1,
 };
 
 /// Fail-closed algebraic theory model verifier: 0=OK, 1=empty proof list, 2=refuted law present, 3=invalid
-/// law
-/// kind/shape/arity, 4=duplicate law_id (prevents overwriting a refutation or forging duplicates).
-ts7_verify_theory_model(proofs: [Ts7LawProof]) -> int = if proofs.len <= 0 || proofs.len > 60 { 1 } else {
+/// law kind/shape/arity, 4=duplicate law_id (prevents overwriting a refutation or forging duplicates).
+ts7_verify_theory_model(proofs: [Ts7LawProof]) -> int = if proofs.len is not int[1..=60] { 1 } else {
   dflt = Ts7LawProof(law_id: -1, law_kind: -1, arity: 0, is_refuted: false, shape_valid: false);
   lp = loop i {
     while i < proofs.len;
     initial .err = 0;
     initial .seen_mask = 0;
     p = proofs[i] else #outOfBounds -> dflt;
-    min_a = ts7_min_arity(p.law_kind);
-    bad_id = p.law_id < 0 || p.law_id >= 60;
-    bit = if bad_id { 0 } else { shl(1, abs(p.law_id)) };
+    lk = p.law_kind;
+    min_a = if lk is int[0..=9] then ts7_min_arity(lk) else -1;
+    lid = p.law_id;
+    bad_id = lid is not int[0..<60];
+    bit = if lid is int[0..<60] then shl(1, lid) else 0;
     is_dup = !bad_id && bitAnd(seen_mask, bit) != 0;
-    step_err = if p.is_refuted { 2 } else if bad_id || min_a < 0 || !p.shape_valid || p.arity < min_a {
-      3
-    } else if is_dup { 4 } else { 0 };
-    err' = if err == 0 { step_err } else { err };
+    step_err = if p.is_refuted then 2 else if bad_id
+      || min_a < 0
+      || !p.shape_valid
+      || p.arity < min_a then 3 else if is_dup then 4 else 0;
+    err' = if err == 0 then step_err else err;
     seen_mask' = bitOr(seen_mask, bit);
   };
   lp.err
@@ -68,15 +69,16 @@ ts7_verify_migration(pk_cols_mask: int, steps: [Ts7MigrationStep]) -> int = if p
     initial .err = 0;
     initial .seen_cols = 0;
     s = steps[i] else #outOfBounds -> dflt;
-    bad_c = s.col_id < 0 || s.col_id >= 60;
-    bad_op = s.op_kind < 0 || s.op_kind > 2;
-    bit = if bad_c { 0 } else { shl(1, abs(s.col_id)) };
+    cid = s.col_id;
+    bad_c = cid is not int[0..<60];
+    bad_op = s.op_kind is not int[0..=2];
+    bit = if cid is int[0..<60] then shl(1, cid) else 0;
     is_dup = !bad_c && bitAnd(seen_cols, bit) != 0;
-    step_err = if bad_op { 5 } else if bad_c || is_dup { 4 } else if s.op_kind == 1
-      && (s.is_pk_col || bitAnd(pk_cols_mask, bit) != 0) { 2 } else if s.op_kind == 1
+    step_err = if bad_op then 5 else if bad_c || is_dup then 4 else if s.op_kind == 1
+      && (s.is_pk_col || bitAnd(pk_cols_mask, bit) != 0) then 2 else if s.op_kind == 1
       && s.in_target_schema
-      && !s.has_replacement { 3 } else { 0 };
-    err' = if err == 0 { step_err } else { err };
+      && !s.has_replacement then 3 else 0;
+    err' = if err == 0 then step_err else err;
     seen_cols' = bitOr(seen_cols, bit);
   };
   lp.err

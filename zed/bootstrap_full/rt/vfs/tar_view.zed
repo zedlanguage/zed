@@ -6,7 +6,7 @@ local vft_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb
   v[i] else #outOfBounds -> fb
 };
 
-local vft_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+local vft_is_ws(b: int) -> bool = b is int[9..=10, 13, 32];
 
 local vft_slice_vec(v: Vec(int), s: int, e: int) -> Vec(int) = loop i {
   while i < e - s;
@@ -55,14 +55,11 @@ local vft_octal(s: VfsSlice, rel: int, len: int) -> (int, int) {
     if err == 0 && state != 3 {
       if c == 0 {
         state' = 3;
-        err' = 0;
       } else if vft_is_ws(c) {
-        state' = if state == 1 || state == 2 { 2 } else { 0 };
-        err' = 0;
-      } else if state != 2 && c >= 48 && c <= 55 && acc <= 1152921504606846975 {
+        state' = if state is int[1..=2] then 2 else 0;
+      } else if state != 2 && c is int[48..=55] && acc <= 1152921504606846975 {
         acc' = acc * 8 + (c - 48);
         state' = 1;
-        err' = 0;
       } else {
         state' = 3;
         err' = vfs_err_corrupt();
@@ -106,7 +103,7 @@ local vft_verify_csum(s: VfsSlice, pos: int) -> bool {
     us = loop i {
       while i < 512;
       initial .acc = 0;
-      b = if i >= 148 && i < 156 { 32 } else { vft_get(s.data, s.offset + pos + i, 0) };
+      b = if i is int[148..<156] then 32 else vft_get(s.data, s.offset + pos + i, 0);
       acc' = acc + b;
     }.acc;
     exp[1] == us
@@ -137,7 +134,7 @@ local vft_dec(s: VfsSlice, rel: int, len: int) -> (int, int) = if len <= 0 { (vf
     initial .acc = 0;
     initial .err = 0;
     c = vft_get(s.data, s.offset + rel + i, 0);
-    ok = c >= 48 && c <= 57 && acc <= 922337203685477580;
+    ok = c is int[48..=57] && acc <= 922337203685477580;
     na = acc * 10 + (c - 48);
     ok2 = ok && na >= 0;
     acc' = if err == 0 && ok2 { na } else { acc };
@@ -226,7 +223,7 @@ local vft_match_regular(
 ) -> VfTarWalk {
   clear_p = VfTarPax(err: 0, has_path: false, path: [], has_size: false, size: 0);
   base = st with { pos = nxt, has_gnu = false, gnu = [], pax = clear_p };
-  if tf != 48 && tf != 0 && tf != 53 { base } else {
+  if tf is not int[0, 48, 53] { base } else {
     raw_n = if st.pax.has_path { st.pax.path } else if st.has_gnu { st.gnu } else {
       vft_ustar_name(s, st.pos)
     };
@@ -255,20 +252,20 @@ local vft_step(s: VfsSlice, st: VfTarWalk, nt: Vec(int), max_entries: int) -> Vf
 ) { st with { eof = true } } else if !vft_verify_csum(s, st.pos) { vft_fail(st, vfs_err_corrupt()) } else {
   // Typeflags: 'L'(76)=GNU longname, 'x'(120)/'g'(103)=PAX headers, '0'(48)/NUL=file, '5'(53)=dir.
   tf = vft_get(s.data, s.offset + st.pos + 156, 0);
-  is_meta = tf == 76 || tf == 120 || tf == 103;
+  is_meta = tf is int[76, 103, 120];
   raw_sz = vft_size(s, st.pos + 124, 12);
-  sz = if !is_meta && st.pax.has_size { st.pax.size } else { raw_sz[1] };
+  sz = if !is_meta && st.pax.has_size then st.pax.size else raw_sz[1];
   ds = st.pos + 512;
   if raw_sz[0] != 0 || sz < 0 || ds > s.len || sz > s.len - ds {
-    vft_fail(st, if raw_sz[0] != 0 { raw_sz[0] } else { vfs_err_truncated() })
+    vft_fail(st, if raw_sz[0] != 0 then raw_sz[0] else vfs_err_truncated())
   } else {
     rem = sz mod 512;
-    nxt = ds + sz + if rem == 0 { 0 } else { 512 - rem };
+    nxt = ds + sz + (if rem == 0 then 0 else 512 - rem);
     if tf == 76 {
       if sz > 1048576 { vft_fail(st, vfs_err_corrupt()) } else {
         st with { pos = nxt, has_gnu = true, gnu = vft_cstr(s, ds, sz) }
       }
-    } else if tf == 120 || tf == 103 {
+    } else if tf is int[103, 120] {
       np = vft_parse_pax(s, ds, sz, st.pax);
       st with { pos = nxt, pax = np, err = np.err, eof = np.err != 0 }
     } else { vft_match_regular(s, st, tf, ds, sz, nxt, nt, max_entries) }

@@ -8,7 +8,7 @@
 
 local fpf_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 
-local fpf_gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
+local fpf_gb(s: Bytes, i: int) -> int[0..=255] = s[i] else #outOfBounds -> 0;
 
 // --- 1. Full 256-Bit (4x64-Bit Limb) Digest Primitives ---
 
@@ -24,31 +24,14 @@ fpf_dig_eq(a: FpfDigest256, b: FpfDigest256) -> bool = a.d0 == b.d0
 /// Executes `dig nonzero` on [d] in the full-parallel fixpoint digest and bundle verifier returning `bool`.
 fpf_dig_nonzero(d: FpfDigest256) -> bool = d.d0 != 0 || d.d1 != 0 || d.d2 != 0 || d.d3 != 0;
 
-local fpf_hex_nib(n: int) -> Utf8String = match n {
-  0 -> "0",
-  1 -> "1",
-  2 -> "2",
-  3 -> "3",
-  4 -> "4",
-  5 -> "5",
-  6 -> "6",
-  7 -> "7",
-  8 -> "8",
-  9 -> "9",
-  10 -> "a",
-  11 -> "b",
-  12 -> "c",
-  13 -> "d",
-  14 -> "e",
-  _ -> "f",
-};
+local fpf_hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
 
 local fpf_limb_to_hex16(v: int) -> Utf8String {
   sim = loop i {
     while i < 8;
     initial .out = "";
     bv = bitAnd(shr(v, i * 8), 255);
-    out' = out ++ fpf_hex_nib(bitAnd(shr(bv, 4), 15)) ++ fpf_hex_nib(bitAnd(bv, 15));
+    out' = out ++ fpf_hex_nib(shr(bv, 4)) ++ fpf_hex_nib(bitAnd(bv, 15));
   };
   sim.out
 }
@@ -81,8 +64,7 @@ fpf_seal_combine(a: FpfDigest256, b: FpfDigest256) -> FpfDigest256 = FpfDigest25
 /// Bitmask constants:
 /// - 4194303 = (1 << 22) - 1 (all 22 Rust crates accounted)
 /// - 4095 = (1 << 12) - 1 (all 12 post-R8-01 subsystems: format, reactive, hoist, reactive_dag,
-/// retained_port,
-///   live_eval, live_patch, idempotent, resource, codec_text_tsv, codec_archive, vfs)
+///   retained_port, live_eval, live_patch, idempotent, resource, codec_text_tsv, codec_archive, vfs)
 /// - 31 = (1 << 5) - 1 (all 5 R7-03b reconciled pure-Zed modules)
 fpf_all_22_crates_mask() -> int = 4194303;
 
@@ -175,8 +157,7 @@ local fpf_stage_digs_ok(s: FpfStageLink) -> bool = fpf_dig_nonzero(s.elf_digest)
 /// Fail-closed full-tree parallel parity & hermetic fixpoint seal verifier: 0=OK, 1=missing crate in 22-crate
 /// mask or zero tree digest, 2=unported_rust_gap != 0, 3=post-R8-01 subsystems or R7/R6 ports incomplete,
 /// 4=broken parent chain or stage1==stage2, 5=ELF/hermetic/path/live_objects hygiene failure, 6=stage2_full
-/// !=
-/// stage3_full bit-for-bit fixpoint mismatch, 7=cross-directory path invariance mismatch, 8=corpus < 31,
+/// != stage3_full bit-for-bit fixpoint mismatch, 7=cross-directory path invariance mismatch, 8=corpus < 31,
 /// 9=scaling invalid.
 fpf_verify_full_fixpoint(b: FpfFullBundle) -> FpfFullVerdict {
   crates_ok = bitAnd(b.crate_mask, fpf_all_22_crates_mask()) == fpf_all_22_crates_mask()
@@ -325,51 +306,23 @@ fpf_int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else if n == -922337203
 } else {
   neg = n < 0;
   lp = loop {
-    initial .rem = if neg { 0 - n } else { n };
+    initial .rem = if neg then 0 - n else n;
     initial .out = "";
     while rem > 0;
-    out' = fpf_hex_nib(rem mod 10) ++ out;
+    d = rem mod 10;
+    out' = from_codepoint(48 + d) ++ out;
     rem' = rem div 10;
   };
-  if neg { "-" ++ lp.out } else { lp.out }
+  if neg then "-" ++ lp.out else lp.out
 };
 
-local fpf_bool_str(v: bool) -> Utf8String = if v { "true" } else { "false" };
+local fpf_bool_str(v: bool) -> Utf8String = if v then "true" else "false";
 
-local fpf_safe_ascii(b: int) -> Utf8String = match b {
-  45 -> "-",
-  46 -> ".",
-  47 -> "/",
-  58 -> ":",
-  95 -> "_",
-  97 -> "a",
-  98 -> "b",
-  99 -> "c",
-  100 -> "d",
-  101 -> "e",
-  102 -> "f",
-  103 -> "g",
-  104 -> "h",
-  105 -> "i",
-  106 -> "j",
-  107 -> "k",
-  108 -> "l",
-  109 -> "m",
-  110 -> "n",
-  111 -> "o",
-  112 -> "p",
-  113 -> "q",
-  114 -> "r",
-  115 -> "s",
-  116 -> "t",
-  117 -> "u",
-  118 -> "v",
-  119 -> "w",
-  120 -> "x",
-  121 -> "y",
-  122 -> "z",
-  _ -> "\\u00" ++ fpf_hex_nib(bitAnd(shr(b, 4), 15)) ++ fpf_hex_nib(bitAnd(b, 15)),
-};
+local fpf_safe_ascii(
+  b: int[0..=255],
+) -> Utf8String = if b is int[45..=47, 58, 95, 97..=122] then from_codepoint(b) else "\\u00"
+  ++ fpf_hex_nib(shr(b, 4))
+  ++ fpf_hex_nib(bitAnd(b, 15));
 
 /// Implements `fpf_json_escape_bytes` for the full-parallel fixpoint digest and bundle verifier.
 fpf_json_escape_bytes(s: Bytes) -> Utf8String {
@@ -377,10 +330,17 @@ fpf_json_escape_bytes(s: Bytes) -> Utf8String {
     while i < s.len;
     initial .out = "";
     b = fpf_gb(s, i);
-    seg = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 8 { "\\b" } else if b == 12 {
-      "\\f"
-    } else if b == 10 { "\\n" } else if b == 13 { "\\r" } else if b == 9 { "\\t" } else if b >= 48
-      && b <= 57 { fpf_hex_nib(b - 48) } else { fpf_safe_ascii(b) };
+    seg = match b {
+      34 -> "\\\"",
+      92 -> "\\\\",
+      8 -> "\\b",
+      12 -> "\\f",
+      10 -> "\\n",
+      13 -> "\\r",
+      9 -> "\\t",
+      (48..=57) -> from_codepoint(b),
+      _ -> fpf_safe_ascii(b),
+    };
     out' = out ++ seg;
   };
   lp.out

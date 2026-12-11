@@ -4,9 +4,7 @@
 /// Data record for the DEFLATE/CRC-32 carrying arc cd bw (`out`, `buf`, `cnt`, `v`).
 struct ArcCdBw { out: Vec(int), buf: int, cnt: int }
 
-local de_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
-  v[i] else #outOfBounds -> fb
-};
+local de_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
 local de_pow2(n: int) -> int = loop i {
   while i < n;

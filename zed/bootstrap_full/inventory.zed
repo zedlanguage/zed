@@ -1,44 +1,56 @@
 //! Self-hosted pure-Zed Rust-vs-Zed Post-Bootstrap Parity Ledger & Gap-Closure Verifier
 //! (`zed/bootstrap_full/inventory.zed`).
 //!
-//! Models the complete 22-crate Rust-vs-Zed parity graph, verifies zero orphan or
-//! unclassified Rust production modules, enforces strictly monotonic `POST_R8` port
-//! transitions (`Unported -> Ported -> Verified`), computes exact zero-gap readiness,
-//! emits strict RFC-8259 JSON (`schema: "zed.bootstrap_parity.v1"`), and provides
-//! O(N) audit sweep and tail-recursive zero-allocation O(1) module-hash lookup drivers.
+//! Models the complete 22-crate Rust-vs-Zed parity graph, verifies zero orphan or unclassified Rust
+//! production modules, enforces strictly monotonic `POST_R8` port transitions
+//! (`Unported -> Ported -> Verified`), computes exact zero-gap readiness, emits strict RFC-8259 JSON
+//! (`schema: "zed.bootstrap_parity.v1"`), and provides O(N) audit sweep and tail-recursive zero-allocation
+//! O(1) module-hash lookup drivers.
 
 // --- 1. Classification, Port-Status & Error Codes ---
 
 /// Symbolic constant (`0`) for `class parity complete` in the Rust-to-Zed parity inventory ledger.
 inv_class_parity_complete() -> int = 0;
+
 /// Symbolic constant (`1`) for `class post r8 sealed` in the Rust-to-Zed parity inventory ledger.
 inv_class_post_r8_sealed() -> int = 1;
+
 /// Symbolic constant (`2`) for `class post r8 inflight` in the Rust-to-Zed parity inventory ledger.
 inv_class_post_r8_inflight() -> int = 2;
+
 /// Symbolic constant (`3`) for `class host only` in the Rust-to-Zed parity inventory ledger.
 inv_class_host_only() -> int = 3;
 
 /// Symbolic constant (`0`) for `port unported` in the Rust-to-Zed parity inventory ledger.
 inv_port_unported() -> int = 0;
+
 /// Symbolic constant (`1`) for `port ported` in the Rust-to-Zed parity inventory ledger.
 inv_port_ported() -> int = 1;
+
 /// Symbolic constant (`2`) for `port verified` in the Rust-to-Zed parity inventory ledger.
 inv_port_verified() -> int = 2;
+
 /// Symbolic constant (`3`) for `port not required` in the Rust-to-Zed parity inventory ledger.
 inv_port_not_required() -> int = 3;
 
 /// Success status code (`0`) for the Rust-to-Zed parity inventory ledger.
 inv_ok() -> int = 0;
+
 /// Error status code (`-1`) indicating `invalid entry` in the Rust-to-Zed parity inventory ledger.
 inv_err_invalid_entry() -> int = -1;
+
 /// Error status code (`-2`) indicating `duplicate module` in the Rust-to-Zed parity inventory ledger.
 inv_err_duplicate_module() -> int = -2;
+
 /// Error status code (`-3`) indicating `missing crate` in the Rust-to-Zed parity inventory ledger.
 inv_err_missing_crate() -> int = -3;
+
 /// Error status code (`-4`) indicating `orphan target` in the Rust-to-Zed parity inventory ledger.
 inv_err_orphan_target() -> int = -4;
+
 /// Error status code (`-5`) indicating `invalid transition` in the Rust-to-Zed parity inventory ledger.
 inv_err_invalid_transition() -> int = -5;
+
 /// Error status code (`-6`) indicating `unknown module` in the Rust-to-Zed parity inventory ledger.
 inv_err_unknown_module() -> int = -6;
 
@@ -94,395 +106,391 @@ struct InvAuditReport {
 }
 
 /// Data record for the parity inventory ledger (`InvTransitionOut`).
-struct InvTransitionOut {
-  ok: bool,
-  err: int,
-  entries: [InvModuleEntry],
-  updated_index: int,
-}
+struct InvTransitionOut { ok: bool, err: int, entries: [InvModuleEntry], updated_index: int }
 
-local inv_mask42() -> int = 4398046511103;
-local inv_prime() -> int = 1000003;
-
-local inv_mix(acc: int, val: int) -> int =
-  bitAnd(bitXor(bitAnd(acc, inv_mask42()), bitAnd(val, inv_mask42())) * inv_prime() + 1469598103,
-    inv_mask42());
-
-local inv_dummy_entry() -> InvModuleEntry = InvModuleEntry(
-  module_id: -1, crate_id: -1, path_hash: 0, loc: 0,
-  class_id: -1, port_status: -1, owner_id: -1, zed_target_hash: 0,
+local inv_mix(acc: int, val: int) -> int = bitAnd(
+  bitXor(bitAnd(acc, 4398046511103), bitAnd(val, 4398046511103)) * 1000003 + 1469598103,
+  4398046511103,
 );
 
-local inv_empty_entries() -> [InvModuleEntry] = [];
-local inv_empty_ints() -> [int] = [];
+local inv_dummy_entry() -> InvModuleEntry = inv_mk_entry(-1, -1, 0, 0, -1, 0) with { port_status = -1 };
 
-local inv_get_entry(xs: [InvModuleEntry], i: int) -> InvModuleEntry =
-  if i < 0 || i >= xs.len { inv_dummy_entry() } else { xs[i] else #outOfBounds -> inv_dummy_entry() };
+local inv_get_entry(xs: [InvModuleEntry], i: int) -> InvModuleEntry = xs[i]
+  else #outOfBounds -> inv_dummy_entry();
 
-local inv_get_int(xs: [int], i: int, dflt: int) -> int =
-  if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+local inv_get_int(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
-local inv_entry_digest(acc: int, e: InvModuleEntry) -> int = {
-  h1 = inv_mix(acc, e.module_id);
-  h2 = inv_mix(h1, e.crate_id * 31 + e.class_id * 7 + e.port_status);
-  h3 = inv_mix(h2, e.path_hash);
-  inv_mix(h3, e.loc * 17 + e.zed_target_hash)
-};
+local inv_set_int(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len then (xs.set(i, v)
+  else #outOfBounds -> []) else xs;
+
+local inv_entry_digest(acc: int, e: InvModuleEntry) -> int = inv_mix(
+  inv_mix(inv_mix(inv_mix(acc, e.module_id), e.crate_id * 31 + e.class_id * 7 + e.port_status), e.path_hash),
+  e.loc * 17 + e.zed_target_hash,
+);
 
 local inv_fail_report(err: int, seen_mask: int) -> InvAuditReport = InvAuditReport(
-  ok: false, err:, total_modules: 0, total_loc: 0, parity_complete: 0,
-  sealed_gap: 0, inflight_gap: 0, host_only: 0, ported_count: 0, verified_count: 0,
-  remaining_gap: 0, zero_gap_ready: false, seen_crate_mask: seen_mask, ledger_digest: 0,
+  ok: false,
+  err:,
+  total_modules: 0,
+  total_loc: 0,
+  parity_complete: 0,
+  sealed_gap: 0,
+  inflight_gap: 0,
+  host_only: 0,
+  ported_count: 0,
+  verified_count: 0,
+  remaining_gap: 0,
+  zero_gap_ready: false,
+  seen_crate_mask: seen_mask,
+  ledger_digest: 0,
 );
 
-local inv_entry_err(e: InvModuleEntry) -> int =
-  if e.module_id < 0 || e.path_hash <= 0 || e.loc < 0 || e.crate_id < 0 || e.crate_id >= 22
-    || e.class_id < 0 || e.class_id > 3 || e.port_status < 0 || e.port_status > 3 || e.owner_id < 0
-  {
-    inv_err_invalid_entry()
-  } else if e.class_id != inv_class_host_only() && e.zed_target_hash <= 0 {
-    inv_err_orphan_target()
-  } else if (e.class_id == inv_class_parity_complete() || e.class_id == inv_class_host_only())
-    && e.port_status != inv_port_not_required()
-  {
-    inv_err_invalid_entry()
-  } else if (e.class_id == inv_class_post_r8_sealed() || e.class_id == inv_class_post_r8_inflight())
-    && e.port_status == inv_port_not_required()
-  {
-    inv_err_invalid_entry()
-  } else {
-    inv_ok()
-  };
+local inv_entry_err(e: InvModuleEntry) -> int = if e.module_id < 0
+  || e.path_hash <= 0
+  || e.loc < 0
+  || e.crate_id is not int[0..=21]
+  || e.class_id is not int[0..=3]
+  || e.port_status is not int[0..=3]
+  || e.owner_id < 0
+  || e.class_id is int[0, 3] != (e.port_status == 3) then inv_err_invalid_entry() else if e.class_id != 3
+  && e.zed_target_hash <= 0 then inv_err_orphan_target() else inv_ok();
 
-local inv_fill_ints(n: int, v: int) -> [int] = loop {
-  initial i = 0; initial .out: [int] = []; while i < n;
-  out' = out.push(v); i' = i + 1;
+local inv_fill_ints(n: int, v: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(v);
 }.out;
 
 local inv_next_pow2(min_sz: int) -> int = loop {
-  initial .p = 2; while p < min_sz; p' = p * 2;
+  initial .p = 2;
+  while p < min_sz;
+  p' = p * 2;
 }.p;
 
-/// Strictly O(1) amortized in-place open-addressed set insert (val_pos > 0; 0 = empty).
-/// Returns `(is_dup, updated_table)`.
-local inv_set_insert(tbl: [int], mask: int, val_pos: int) -> (bool, [int]) = {
+/// Strictly O(1) amortized in-place open-addressed set insert (val_pos > 0; 0 = empty). Returns
+/// `(is_dup, updated_table)`.
+local inv_set_insert(tbl: [int], mask: int, val_pos: int) -> (bool, [int]) {
   start = bitAnd(inv_mix(5003, val_pos), mask);
-  st = loop {
-    initial .slot = start; initial .steps = 0; initial .done = false; initial .dup = false;
+  st = loop steps {
+    initial .slot = start;
+    initial done = false;
+    initial .dup = false;
     while !done && steps <= mask;
     cur = inv_get_int(tbl, slot, 0);
-    is_empty = cur == 0;
-    is_dup = cur == val_pos;
-    done' = is_empty || is_dup;
-    dup' = is_dup;
-    slot' = if is_empty || is_dup { slot } else { bitAnd(slot + 1, mask) };
-    steps' = steps + 1;
+    is_hit = cur == 0 || cur == val_pos;
+    done' = is_hit;
+    dup' = cur == val_pos;
+    slot' = if is_hit then slot else bitAnd(slot + 1, mask);
   };
-  if st.dup { (true, tbl) }
-  else { (false, tbl.set(st.slot, val_pos) else #outOfBounds -> inv_empty_ints()) }
-};
+  if st.dup then (true, tbl) else (false, inv_set_int(tbl, st.slot, val_pos))
+}
 
 // --- 2. O(N) Parity Ledger Auditor & Monotonic Gap-Closure State Machine ---
 
 /// Executes `audit ledger` in the Rust-to-Zed parity inventory ledger returning [InvAuditReport].
-inv_audit_ledger(entries: [InvModuleEntry], required_crate_mask: int) -> InvAuditReport = {
+inv_audit_ledger(entries: [InvModuleEntry], required_crate_mask: int) -> InvAuditReport {
   cap = inv_next_pow2(entries.len * 2 + 2);
   hmask = cap - 1;
-  lp = loop {
-    initial .i = 0; initial .err = inv_ok();
-    initial .seen_ids = inv_fill_ints(cap, 0);
-    initial .seen_paths = inv_fill_ints(cap, 0);
-    initial .mask = 0; initial .tot_loc = 0;
-    initial .c_par = 0; initial .c_seal = 0; initial .c_inf = 0; initial .c_host = 0;
-    initial .c_port = 0; initial .c_ver = 0; initial .c_rem = 0;
-    initial .dig = 2199023255579;
-    while err == inv_ok() && i < entries.len;
+  lp = loop i {
+    initial .err = 0;
+    initial ids, ps = (inv_fill_ints(cap, 0), inv_fill_ints(cap, 0));
+    initial .mask, .tot_loc, .dig = (0, 0, 2199023255579);
+    initial .c_par, .c_seal, .c_inf, .c_host = (0, 0, 0, 0);
+    initial .c_port, .c_ver, .c_rem = (0, 0, 0);
+    while err == 0 && i < entries.len;
     e = inv_get_entry(entries, i);
-    base_err = inv_entry_err(e);
-    id_ins = if base_err == inv_ok() { inv_set_insert(seen_ids, hmask, e.module_id + 1) } else { (false,
-      seen_ids) };
-    path_ins = if base_err == inv_ok() && !id_ins[0] { inv_set_insert(seen_paths, hmask,
-      e.path_hash) } else { (false, seen_paths) };
-    step_err = if base_err != inv_ok() { base_err }
-      else if id_ins[0] || path_ins[0] { inv_err_duplicate_module() }
-      else { inv_ok() };
-    ok_step = step_err == inv_ok();
-    is_post = e.class_id == inv_class_post_r8_sealed() || e.class_id == inv_class_post_r8_inflight();
-    err' = step_err;
-    seen_ids' = id_ins[1];
-    seen_paths' = path_ins[1];
-    mask' = if ok_step { bitOr(mask, shl(1, abs(e.crate_id))) } else { mask };
-    tot_loc' = if ok_step { tot_loc + e.loc } else { tot_loc };
-    c_par' = if ok_step && e.class_id == inv_class_parity_complete() { c_par + 1 } else { c_par };
-    c_seal' = if ok_step && e.class_id == inv_class_post_r8_sealed() { c_seal + 1 } else { c_seal };
-    c_inf' = if ok_step && e.class_id == inv_class_post_r8_inflight() { c_inf + 1 } else { c_inf };
-    c_host' = if ok_step && e.class_id == inv_class_host_only() { c_host + 1 } else { c_host };
-    c_port' = if ok_step && is_post && e.port_status == inv_port_ported() { c_port + 1 } else { c_port };
-    c_ver' = if ok_step && is_post && e.port_status == inv_port_verified() { c_ver + 1 } else { c_ver };
-    c_rem' = if ok_step && is_post && e.port_status != inv_port_verified() { c_rem + 1 } else { c_rem };
-    dig' = if ok_step { inv_entry_digest(dig, e) } else { dig };
-    i' = i + 1;
+    be = inv_entry_err(e);
+    id_ins = if be == 0 then inv_set_insert(ids, hmask, e.module_id + 1) else (false, ids);
+    p_ins = if be == 0 && !id_ins[0] then inv_set_insert(ps, hmask, e.path_hash) else (false, ps);
+    se = if be != 0 then be else if id_ins[0] || p_ins[0] then -2 else 0;
+    ok = se == 0;
+    post = e.class_id is int[1..=2];
+    err' = se;
+    ids' = id_ins[1];
+    ps' = p_ins[1];
+    mask' = if ok then bitOr(mask, shl(1, abs(e.crate_id))) else mask;
+    tot_loc' = if ok then tot_loc + e.loc else tot_loc;
+    c_par' = if ok && e.class_id == 0 then c_par + 1 else c_par;
+    c_seal' = if ok && e.class_id == 1 then c_seal + 1 else c_seal;
+    c_inf' = if ok && e.class_id == 2 then c_inf + 1 else c_inf;
+    c_host' = if ok && e.class_id == 3 then c_host + 1 else c_host;
+    c_port' = if ok && post && e.port_status == 1 then c_port + 1 else c_port;
+    c_ver' = if ok && post && e.port_status == 2 then c_ver + 1 else c_ver;
+    c_rem' = if ok && post && e.port_status != 2 then c_rem + 1 else c_rem;
+    dig' = if ok then inv_entry_digest(dig, e) else dig;
   };
-  if lp.err != inv_ok() {
-    inv_fail_report(lp.err, lp.mask)
-  } else if bitAnd(lp.mask, required_crate_mask) != required_crate_mask {
-    inv_fail_report(inv_err_missing_crate(), lp.mask)
-  } else {
-    InvAuditReport(
-      ok: true, err: inv_ok(), total_modules: entries.len, total_loc: lp.tot_loc,
-      parity_complete: lp.c_par, sealed_gap: lp.c_seal, inflight_gap: lp.c_inf,
-      host_only: lp.c_host, ported_count: lp.c_port, verified_count: lp.c_ver,
-      remaining_gap: lp.c_rem, zero_gap_ready: lp.c_rem == 0,
-      seen_crate_mask: lp.mask, ledger_digest: lp.dig,
-    )
-  }
-};
+  if lp.err != inv_ok() then inv_fail_report(lp.err, lp.mask) else if bitAnd(lp.mask, required_crate_mask)
+    != required_crate_mask then inv_fail_report(inv_err_missing_crate(), lp.mask) else InvAuditReport(
+    ok: true,
+    err: inv_ok(),
+    total_modules: entries.len,
+    total_loc: lp.tot_loc,
+    parity_complete: lp.c_par,
+    sealed_gap: lp.c_seal,
+    inflight_gap: lp.c_inf,
+    host_only: lp.c_host,
+    ported_count: lp.c_port,
+    verified_count: lp.c_ver,
+    remaining_gap: lp.c_rem,
+    zero_gap_ready: lp.c_rem == 0,
+    seen_crate_mask: lp.mask,
+    ledger_digest: lp.dig,
+  )
+}
 
 /// Executes `transition status` in the Rust-to-Zed parity inventory ledger returning [InvTransitionOut].
-inv_transition_status(entries: [InvModuleEntry], target_module_id: int,
-  next_status: int) -> InvTransitionOut = {
-  found = loop {
-    initial i = 0; initial .idx = -1;
+inv_transition_status(
+  entries: [InvModuleEntry],
+  target_module_id: int,
+  next_status: int,
+) -> InvTransitionOut {
+  found = loop i {
+    initial .idx = -1;
     while idx < 0 && i < entries.len;
-    idx' = if inv_get_entry(entries, i).module_id == target_module_id { i } else { -1 };
-    i' = i + 1;
+    idx' = if inv_get_entry(entries, i).module_id == target_module_id then i else -1;
   }.idx;
   if found < 0 {
     InvTransitionOut(ok: false, err: inv_err_unknown_module(), entries:, updated_index: -1)
   } else {
     e = inv_get_entry(entries, found);
-    is_post = e.class_id == inv_class_post_r8_sealed() || e.class_id == inv_class_post_r8_inflight();
-    valid_step = is_post && ((e.port_status == inv_port_unported() && next_status == inv_port_ported())
-      || (e.port_status == inv_port_ported() && next_status == inv_port_verified()));
+    valid_step = e.class_id is int[1..=2]
+      && (e.port_status == 0 && next_status == 1 || e.port_status == 1 && next_status == 2);
     if !valid_step {
       InvTransitionOut(ok: false, err: inv_err_invalid_transition(), entries:, updated_index: -1)
     } else {
-      upd = InvModuleEntry(
-        module_id: e.module_id, crate_id: e.crate_id, path_hash: e.path_hash, loc: e.loc,
-        class_id: e.class_id, port_status: next_status, owner_id: e.owner_id,
-        zed_target_hash: e.zed_target_hash,
-      );
-      next_entries = entries.set(found, upd) else #outOfBounds -> entries;
+      upd = e with { port_status = next_status };
+      empty_e: [InvModuleEntry] = [];
+      next_entries = if found < entries.len then (entries.set(found, upd)
+        else #outOfBounds -> empty_e) else entries;
       InvTransitionOut(ok: true, err: inv_ok(), entries: next_entries, updated_index: found)
     }
   }
-};
+}
 
 /// Executes `verify zero gap` on [rep] in the Rust-to-Zed parity inventory ledger returning `bool`.
-inv_verify_zero_gap(rep: InvAuditReport) -> bool =
-  rep.ok && rep.remaining_gap == 0 && rep.zero_gap_ready;
+inv_verify_zero_gap(rep: InvAuditReport) -> bool = rep.ok && rep.remaining_gap == 0 && rep.zero_gap_ready;
 
 // --- 3. Strict RFC-8259 JSON Report Emitter (`zed.bootstrap_parity.v1`) ---
 
-local inv_digit(d: int) -> Utf8String = match d {
-  0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
-  5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+local inv_int_str(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
+  "-9223372036854775808"
+} else {
+  neg = n < 0;
+  an = if neg then 0 - n else n;
+  s = loop {
+    initial x = an;
+    initial .out = "";
+    while x > 0;
+    d = x mod 10;
+    out' = from_codepoint(48 + d) ++ out;
+    x' = x div 10;
+  }.out;
+  if neg then "-" ++ s else s
 };
 
-local inv_int_str(n: int) -> Utf8String =
-  if n == 0 {
-    "0"
-  } else if n == -9223372036854775807 - 1 {
-    "-9223372036854775808"
-  } else {
-    neg = n < 0;
-    an = if neg { 0 - n } else { n };
-    s = loop {
-      initial x = an; initial .out = "";
-      while x > 0;
-      out' = inv_digit(x mod 10) ++ out;
-      x' = x div 10;
-    }.out;
-    if neg { "-" ++ s } else { s }
-  };
+local inv_jf(k: Utf8String, v: int) -> Utf8String = ",\"" ++ k ++ "\":" ++ inv_int_str(v);
 
 /// Executes `report to json` on [rep] in the Rust-to-Zed parity inventory ledger returning `Utf8String`.
-inv_report_to_json(rep: InvAuditReport) -> Utf8String =
-  "{\"schema\":\"zed.bootstrap_parity.v1\",\"ok\":" ++ (if rep.ok { "true" } else { "false" })
-    ++ ",\"err\":" ++ inv_int_str(rep.err)
-    ++ ",\"total_modules\":" ++ inv_int_str(rep.total_modules)
-    ++ ",\"total_loc\":" ++ inv_int_str(rep.total_loc)
-    ++ ",\"parity_complete\":" ++ inv_int_str(rep.parity_complete)
-    ++ ",\"sealed_gap\":" ++ inv_int_str(rep.sealed_gap)
-    ++ ",\"inflight_gap\":" ++ inv_int_str(rep.inflight_gap)
-    ++ ",\"host_only\":" ++ inv_int_str(rep.host_only)
-    ++ ",\"ported_count\":" ++ inv_int_str(rep.ported_count)
-    ++ ",\"verified_count\":" ++ inv_int_str(rep.verified_count)
-    ++ ",\"remaining_gap\":" ++ inv_int_str(rep.remaining_gap)
-    ++ ",\"zero_gap_ready\":" ++ (if rep.zero_gap_ready { "true" } else { "false" })
-    ++ ",\"seen_crate_mask\":" ++ inv_int_str(rep.seen_crate_mask)
-    ++ ",\"ledger_digest\":" ++ inv_int_str(rep.ledger_digest) ++ "}";
+inv_report_to_json(rep: InvAuditReport) -> Utf8String = "{\"schema\":\"zed.bootstrap_parity.v1\",\"ok\":"
+  ++ (if rep.ok then "true" else "false")
+  ++ inv_jf("err", rep.err)
+  ++ inv_jf("total_modules", rep.total_modules)
+  ++ inv_jf("total_loc", rep.total_loc)
+  ++ inv_jf("parity_complete", rep.parity_complete)
+  ++ inv_jf("sealed_gap", rep.sealed_gap)
+  ++ inv_jf("inflight_gap", rep.inflight_gap)
+  ++ inv_jf("host_only", rep.host_only)
+  ++ inv_jf("ported_count", rep.ported_count)
+  ++ inv_jf("verified_count", rep.verified_count)
+  ++ inv_jf("remaining_gap", rep.remaining_gap)
+  ++ ",\"zero_gap_ready\":"
+  ++ (if rep.zero_gap_ready then "true" else "false")
+  ++ inv_jf("seen_crate_mask", rep.seen_crate_mask)
+  ++ inv_jf("ledger_digest", rep.ledger_digest)
+  ++ "}";
 
 // --- 4. O(N) Audit Sweep & Tail-Recursive Zero-Alloc O(1) Module-Hash Lookup ---
 
+local inv_mk_entry(m: int, c: int, p: int, loc: int, cls: int, zt: int) -> InvModuleEntry = InvModuleEntry(
+  module_id: m,
+  crate_id: c,
+  path_hash: p,
+  loc:,
+  class_id: cls,
+  port_status: if cls is int[0, 3] then 3 else 0,
+  owner_id: cls,
+  zed_target_hash: zt,
+);
+
 /// Constructs `entries` from [n] for the Rust-to-Zed parity inventory ledger returning `[InvModuleEntry]`.
-inv_build_entries(n: int) -> [InvModuleEntry] = {
-  cnt = if n < 22 { 22 } else { n };
-  loop {
-    initial i = 0; initial .out = inv_empty_entries();
+inv_build_entries(n: int) -> [InvModuleEntry] {
+  cnt = if n < 22 then 22 else n;
+  loop i {
+    initial .out: [InvModuleEntry] = [];
     while i < cnt;
     cid = i mod 22;
-    cls = if cid >= 19 { inv_class_host_only() }
-      else if (i mod 9) == 0 { inv_class_post_r8_sealed() }
-      else if (i mod 13) == 0 { inv_class_post_r8_inflight() }
-      else { inv_class_parity_complete() };
-    st = if cls == inv_class_parity_complete() || cls == inv_class_host_only() {
-      inv_port_not_required()
-    } else { inv_port_unported() };
-    zt = if cls == inv_class_host_only() { 0 } else { inv_mix(7001, cid + 1) + 1 };
-    out' = out.push(InvModuleEntry(
-      module_id: i, crate_id: cid, path_hash: inv_mix(3001, i + 1) + 1,
-      loc: 120 + (i mod 300), class_id: cls, port_status: st, owner_id: cls, zed_target_hash: zt,
-    ));
-    i' = i + 1;
+    cls = if cid >= 19 then 3 else if i mod 9 == 0 then 1 else if i mod 13 == 0 then 2 else 0;
+    zt = if cls == 3 then 0 else inv_mix(7001, cid + 1) + 1;
+    out' = out.push(inv_mk_entry(i, cid, inv_mix(3001, i + 1) + 1, 120 + i mod 300, cls, zt));
   }.out
-};
+}
 
 /// Executes `bench audit entries` in the Rust-to-Zed parity inventory ledger returning `int`.
-inv_bench_audit_entries(entries: [InvModuleEntry]) -> int = {
+inv_bench_audit_entries(entries: [InvModuleEntry]) -> int {
   rep = inv_audit_ledger(entries, inv_all_22_crates_mask());
-  if rep.ok && rep.total_modules == entries.len {
-    rep.total_modules + rep.remaining_gap + (rep.ledger_digest mod 1000)
-  } else { -1 }
-};
+  if rep.ok && rep.total_modules == entries.len then rep.total_modules
+    + rep.remaining_gap
+    + rep.ledger_digest mod 1000 else -1
+}
 
-local inv_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) -> ([int], [int], bool) = {
+local inv_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) -> ([int], [int], bool) {
   start = bitAnd(key, mask);
-  st = loop {
-    initial .slot = start; initial .steps = 0; initial .ks = keys; initial .vs = vals; initial .done = false;
+  st = loop steps {
+    initial slot = start;
+    initial .ks = keys;
+    initial .vs = vals;
+    initial .done = false;
     while !done && steps <= mask;
     cur = inv_get_int(ks, slot, 0);
     place = cur == 0 || cur == key;
-    ks' = if place { ks.set(slot, key) else #outOfBounds -> ks } else { ks };
-    vs' = if place { vs.set(slot, val) else #outOfBounds -> vs } else { vs };
+    ks' = if place then inv_set_int(ks, slot, key) else ks;
+    vs' = if place then inv_set_int(vs, slot, val) else vs;
     slot' = bitAnd(slot + 1, mask);
-    steps' = steps + 1;
     done' = place;
   };
   (st.ks, st.vs, !st.done)
-};
+}
 
 /// Executes `hash table build` in the Rust-to-Zed parity inventory ledger returning `([int], [int], int)`.
-inv_hash_table_build(cap_pow2: int, count: int) -> ([int], [int], int) = {
+inv_hash_table_build(cap_pow2: int, count: int) -> ([int], [int], int) {
   cap = inv_next_pow2(cap_pow2);
   mask = cap - 1;
-  st = loop {
-    initial .i = 0; initial .ks = inv_fill_ints(cap, 0); initial .vs = inv_fill_ints(cap, -1);
+  st = loop i {
+    initial .ks = inv_fill_ints(cap, 0);
+    initial .vs = inv_fill_ints(cap, -1);
     initial .full = false;
     while i < count && !full;
-    k = inv_mix(8191, i + 1) + 1;
-    ins = inv_insert_slot(ks, vs, mask, k, (i mod 4) + 1);
-    ks' = ins[0]; vs' = ins[1]; full' = ins[2]; i' = i + 1;
+    ins = inv_insert_slot(ks, vs, mask, inv_mix(8191, i + 1) + 1, i mod 4 + 1);
+    ks' = ins[0];
+    vs' = ins[1];
+    full' = ins[2];
   };
-  (st.ks, st.vs, if st.full { -1 } else { mask })
-};
+  (st.ks, st.vs, if st.full then -1 else mask)
+}
 
 /// Implements `inv_hash_table_build_raw` for the Rust-to-Zed parity inventory ledger.
-inv_hash_table_build_raw(cap_pow2: int, raw_keys: [int]) -> ([int], [int], int) = {
+inv_hash_table_build_raw(cap_pow2: int, raw_keys: [int]) -> ([int], [int], int) {
   cap = inv_next_pow2(cap_pow2);
   mask = cap - 1;
-  st = loop {
-    initial .i = 0; initial .ks = inv_fill_ints(cap, 0); initial .vs = inv_fill_ints(cap, -1);
+  st = loop i {
+    initial .ks = inv_fill_ints(cap, 0);
+    initial .vs = inv_fill_ints(cap, -1);
     initial .full = false;
     while i < raw_keys.len && !full;
     k = inv_get_int(raw_keys, i, 0);
-    ins = if k == 0 { (ks, vs, true) } else { inv_insert_slot(ks, vs, mask, k, i + 1) };
-    ks' = ins[0]; vs' = ins[1]; full' = ins[2]; i' = i + 1;
+    ins = if k == 0 then (ks, vs, true) else inv_insert_slot(ks, vs, mask, k, i + 1);
+    ks' = ins[0];
+    vs' = ins[1];
+    full' = ins[2];
   };
-  (st.ks, st.vs, if st.full { -1 } else { mask })
+  (st.ks, st.vs, if st.full then -1 else mask)
+}
+
+local inv_bad_tbl(ks: [int], vs: [int], m: int) -> bool = m < 1
+  || bitAnd(m + 1, m) != 0
+  || ks.len != m + 1
+  || vs.len != m + 1;
+
+local inv_probe_o1_step(ks: [int], vs: [int], m: int, tgt: int, sl: int, rem: int) -> int = if rem <= 0 {
+  -1
+} else {
+  k = inv_get_int(ks, sl, 0);
+  if k == 0 then -1 else if k == tgt then inv_get_int(vs, sl, -1) else inv_probe_o1_step(
+    ks,
+    vs,
+    m,
+    tgt,
+    bitAnd(sl + 1, m),
+    rem - 1,
+  )
 };
 
-local inv_probe_o1_step(keys: [int], vals: [int], mask: int, target: int, slot: int, rem: int) -> int =
-  if rem <= 0 { -1 }
-  else {
-    k = inv_get_int(keys, slot, 0);
-    if k == 0 { -1 }
-    else if k == target { inv_get_int(vals, slot, -1) }
-    else { inv_probe_o1_step(keys, vals, mask, target, bitAnd(slot + 1, mask), rem - 1) }
-  };
-
 /// Executes `hash table lookup raw` in the Rust-to-Zed parity inventory ledger returning `int`.
-inv_hash_table_lookup_raw(keys: [int], vals: [int], mask: int, raw_key: int) -> int =
-  if mask < 1 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 || raw_key == 0 {
-    -2
-  } else {
-    inv_probe_o1_step(keys, vals, mask, raw_key, bitAnd(raw_key, mask), mask + 1)
-  };
+inv_hash_table_lookup_raw(keys: [int], vals: [int], mask: int, raw_key: int) -> int = if inv_bad_tbl(
+  keys,
+  vals,
+  mask,
+)
+  || raw_key == 0 then -2 else inv_probe_o1_step(keys, vals, mask, raw_key, bitAnd(raw_key, mask), mask + 1);
 
 /// Executes `hash table lookup o1` in the Rust-to-Zed parity inventory ledger returning `int`.
-inv_hash_table_lookup_o1(keys: [int], vals: [int], mask: int, module_id: int) -> int =
-  if mask < 1 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 {
-    -2
-  } else {
-    k = inv_mix(8191, module_id) + 1;
-    inv_probe_o1_step(keys, vals, mask, k, bitAnd(k, mask), mask + 1)
-  };
+inv_hash_table_lookup_o1(keys: [int], vals: [int], mask: int, module_id: int) -> int = if inv_bad_tbl(
+  keys,
+  vals,
+  mask,
+) { -2 } else {
+  k = inv_mix(8191, module_id) + 1;
+  inv_probe_o1_step(keys, vals, mask, k, bitAnd(k, mask), mask + 1)
+};
 
-local inv_o1_batch_step(keys: [int], vals: [int], mask: int, count: int, rem: int, acc: int) -> int =
-  if rem <= 0 { acc }
-  else {
-    idx = ((rem * 41) mod count) else #divByZero -> 0;
-    v = inv_hash_table_lookup_o1(keys, vals, mask, idx + 1);
-    inv_o1_batch_step(keys, vals, mask, count, rem - 1, acc + v)
-  };
+local inv_o1_batch_step(ks: [int], vs: [int], m: int, cnt: int, rem: int, acc: int) -> int = if rem <= 0 {
+  acc
+} else {
+  idx = rem * 41 mod cnt else #divByZero -> 0;
+  inv_o1_batch_step(ks, vs, m, cnt, rem - 1, acc + inv_hash_table_lookup_o1(ks, vs, m, idx + 1))
+};
 
 /// Executes `bench o1 lookup batch` in the Rust-to-Zed parity inventory ledger returning `int`.
-inv_bench_o1_lookup_batch(keys: [int], vals: [int], mask: int, count: int) -> int =
-  if count <= 0 { -1 } else { inv_o1_batch_step(keys, vals, mask, count, 256, 1) };
+inv_bench_o1_lookup_batch(keys: [int], vals: [int], mask: int, count: int) -> int = if count
+  <= 0 then -1 else inv_o1_batch_step(keys, vals, mask, count, 256, 1);
 
-local inv_linear_scan_step(xs: [int], i: int, n: int, acc: int) -> int =
-  if i >= n { acc }
-  else { inv_linear_scan_step(xs, i + 1, n, (acc + abs(inv_get_int(xs, i, 0)) + 1) mod 1000000007) };
+local inv_linear_scan_step(xs: [int], i: int, n: int, acc: int) -> int = if i
+  >= n then acc else inv_linear_scan_step(
+  xs,
+  i + 1,
+  n,
+  (acc + abs(inv_get_int(xs, i, 0)) + 1) mod 1000000007,
+);
 
 /// Executes `bench linear scan neg` in the Rust-to-Zed parity inventory ledger returning `int`.
-inv_bench_linear_scan_neg(xs: [int]) -> int =
-  if xs.len <= 0 { -1 } else { inv_linear_scan_step(xs, 0, xs.len, 1) };
+inv_bench_linear_scan_neg(xs: [int]) -> int = if xs.len <= 0 then -1 else inv_linear_scan_step(
+  xs,
+  0,
+  xs.len,
+  1,
+);
 
 // --- 5. Built-In Self-Check Covering 22-Crate Audit, Monotonic Closure & Fail-Closed Controls ---
 
 /// Runs the standalone self-check suite for the Rust-to-Zed parity inventory ledger.
-inv_self_check() -> (bool, int, int, int, int, int) = {
-  base = loop {
-    initial i = 0; initial .out = inv_empty_entries();
+inv_self_check() -> (bool, int, int, int, int, int) {
+  base = loop i {
+    initial .out: [InvModuleEntry] = [];
     while i < 22;
-    cls = if i >= 19 { inv_class_host_only() }
-      else if i == 17 { inv_class_post_r8_sealed() }
-      else if i == 18 { inv_class_post_r8_inflight() }
-      else { inv_class_parity_complete() };
-    st = if cls == inv_class_parity_complete() || cls == inv_class_host_only() {
-      inv_port_not_required()
-    } else { inv_port_unported() };
-    zt = if cls == inv_class_host_only() { 0 } else { 500 + i };
-    out' = out.push(InvModuleEntry(
-      module_id: i, crate_id: i, path_hash: 1000 + i, loc: 200,
-      class_id: cls, port_status: st, owner_id: cls, zed_target_hash: zt,
-    ));
-    i' = i + 1;
+    cls = if i >= 19 then 3 else if i == 17 then 1 else if i == 18 then 2 else 0;
+    out' = out.push(inv_mk_entry(i, i, 1000 + i, 200, cls, if cls == 3 then 0 else 500 + i));
   }.out;
   r0 = inv_audit_ledger(base, inv_all_22_crates_mask());
-  // Illegal skip Unported -> Verified must fail closed (-5).
-  bad_skip = inv_transition_status(base, 17, inv_port_verified());
-  // Valid monotonic closure: 17 & 18 Unported -> Ported -> Verified.
-  t1 = inv_transition_status(base, 17, inv_port_ported());
-  t2 = inv_transition_status(t1.entries, 17, inv_port_verified());
-  t3 = inv_transition_status(t2.entries, 18, inv_port_ported());
-  t4 = inv_transition_status(t3.entries, 18, inv_port_verified());
+  bad_skip = inv_transition_status(base, 17, 2);
+  t1 = inv_transition_status(base, 17, 1);
+  t2 = inv_transition_status(t1.entries, 17, 2);
+  t3 = inv_transition_status(t2.entries, 18, 1);
+  t4 = inv_transition_status(t3.entries, 18, 2);
   r_done = inv_audit_ledger(t4.entries, inv_all_22_crates_mask());
-  // Illegal regression Verified -> Ported must fail closed (-5).
-  bad_reg = inv_transition_status(t4.entries, 17, inv_port_ported());
-  // Missing crate mask (-3), duplicate module (-2), orphan non-host target (-4), short table (-2).
-  r_miss = inv_audit_ledger([inv_get_entry(base, 0)], inv_all_22_crates_mask());
-  r_dup = inv_audit_ledger([inv_get_entry(base, 0), inv_get_entry(base, 0)], 1);
-  orphan = InvModuleEntry(module_id: 99, crate_id: 0, path_hash: 9999, loc: 10, class_id: 0, port_status: 3,
-    owner_id: 0, zed_target_hash: 0);
-  r_orph = inv_audit_ledger([orphan], 1);
-  js = inv_report_to_json(r_done);
-  ok_all = r0.ok && r0.remaining_gap == 2 && !inv_verify_zero_gap(r0)
-    && !bad_skip.ok && bad_skip.err == inv_err_invalid_transition()
-    && t1.ok && t2.ok && t3.ok && t4.ok && inv_verify_zero_gap(r_done)
-    && !bad_reg.ok && bad_reg.err == inv_err_invalid_transition()
-    && r_miss.err == inv_err_missing_crate() && r_dup.err == inv_err_duplicate_module()
-    && r_orph.err == inv_err_orphan_target()
-    && inv_hash_table_lookup_o1([0], [0], 3, 1) == -2 && len(js) > 150;
+  bad_reg = inv_transition_status(t4.entries, 17, 1);
+  e0 = inv_get_entry(base, 0);
+  r_miss = inv_audit_ledger([e0], inv_all_22_crates_mask());
+  r_dup = inv_audit_ledger([e0, e0], 1);
+  r_orph = inv_audit_ledger([inv_mk_entry(99, 0, 9999, 10, 0, 0)], 1);
+  ok_t = t1.ok && t2.ok && t3.ok && t4.ok && !bad_skip.ok && !bad_reg.ok;
+  ok_e = bad_skip.err == -5 && bad_reg.err == -5 && r_miss.err == -3 && r_dup.err == -2 && r_orph.err == -4;
+  ok_all = r0.ok
+    && r0.remaining_gap == 2
+    && !inv_verify_zero_gap(r0)
+    && inv_verify_zero_gap(r_done)
+    && ok_t
+    && ok_e
+    && inv_hash_table_lookup_o1([0], [0], 3, 1) == -2
+    && len(inv_report_to_json(r_done)) > 150;
   (ok_all, r0.remaining_gap, r_done.remaining_gap, bad_skip.err, r_miss.err, r_orph.err)
-};
+}

@@ -4,6 +4,9 @@
 
 local ps7_g(a: [int], i: int, dflt: int) -> int = a[i] else #outOfBounds -> dflt;
 
+local ps7_si(v: [int], i: int, x: int) -> [int] = if i >= 0 && i < v.len then (v.set(i, x)
+  else #outOfBounds -> []) else v;
+
 /// WAL operation: op 0=Insert(key, val), 1=Delete(key), 2=CheckpointCompact.
 struct Ps7WalFrame { tx_id: int, op: int, key: int, val: int, committed: bool }
 
@@ -49,30 +52,32 @@ ps7_replay_wal(frames: [Ps7WalFrame]) -> Ps7StoreState {
     initial .err = 0;
     f = frames[i] else #outOfBounds -> dflt;
     act = err == 0 && f.committed;
-    bad_op = f.op < 0 || f.op > 2;
-    idx = if act && !bad_op && f.op != 2 { ps7_find_key(ks, f.key) } else { -1 };
+    bad_op = f.op is not int[0..=2];
+    idx = if act && !bad_op && f.op != 2 then ps7_find_key(ks, f.key) else -1;
     is_alive = idx >= 0 && ps7_g(al, idx, 0) == 1;
-    step_err = if !act { 0 } else if bad_op { 4 } else if f.op == 2 { 0 } else if f.key < 0 { 3 } else if f.op
-      == 0
-      && is_alive { 1 } else if f.op == 1 && !is_alive { 2 } else { 0 };
+    step_err = if !act then 0 else if bad_op then 4 else if f.op == 2 then 0 else if f.key
+      < 0 then 3 else if f.op == 0 && is_alive then 1 else if f.op == 1 && !is_alive then 2 else 0;
     ok_s = act && step_err == 0;
     ins_new = ok_s && f.op == 0 && idx < 0;
     ins_rev = ok_s && f.op == 0 && idx >= 0;
     del_hit = ok_s && f.op == 1 && idx >= 0;
     do_cmp = ok_s && f.op == 2;
-    comp = if do_cmp { ps7_compact_live(ks, vs, al) } else { (ks, vs, al) };
-    err' = if err == 0 { step_err } else { err };
-    ks' = if do_cmp { comp[0] } else if ins_new { ks.push(f.key) } else { ks };
-    vs' = if do_cmp { comp[1] } else if ins_new { vs.push(f.val) } else if ins_rev {
-      vs.set(idx, f.val) else #outOfBounds -> vs
-    } else { vs };
-    al' = if do_cmp { comp[2] } else if ins_new { al.push(1) } else if ins_rev {
-      al.set(idx, 1) else #outOfBounds -> al
-    } else if del_hit { al.set(idx, 0) else #outOfBounds -> al } else { al };
-    live' = if ins_new || ins_rev { live + 1 } else if del_hit { live - 1 } else { live };
-    tombs' = if do_cmp { 0 } else if del_hit { tombs + 1 } else if ins_rev && tombs > 0 { tombs - 1 } else {
-      tombs
-    };
+    comp = if do_cmp then ps7_compact_live(ks, vs, al) else (ks, vs, al);
+    err' = if err == 0 then step_err else err;
+    ks' = if do_cmp then comp[0] else if ins_new then ks.push(f.key) else ks;
+    vs' = if do_cmp then comp[1] else if ins_new then vs.push(f.val) else if ins_rev then ps7_si(
+      vs,
+      idx,
+      f.val,
+    ) else vs;
+    al' = if do_cmp then comp[2] else if ins_new then al.push(1) else if ins_rev then ps7_si(
+      al,
+      idx,
+      1,
+    ) else if del_hit then ps7_si(al, idx, 0) else al;
+    live' = if ins_new || ins_rev then live + 1 else if del_hit then live - 1 else live;
+    tombs' = if do_cmp then 0 else if del_hit then tombs + 1 else if ins_rev && tombs > 0 then tombs
+      - 1 else tombs;
   };
   Ps7StoreState(
     keys: lp.ks,

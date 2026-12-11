@@ -1,100 +1,88 @@
 //! Standalone zero-import bootstrap mirror for `R9-04/string-char-primitives`
 //! (`zed/bootstrap_full/compiler/str_prims.zed`).
 //!
-//! Mirrors `zed/compiler/str_prims.zed` as a completely self-contained Stage-0
-//! bootstrap unit (`PortCaps = []`, zero imports) so full-parallel bootstrap
-//! builds can independently validate ZIR string tags (`91..=98`; tag `90` is
-//! reserved for `TargetHasIntrinsic`), Unicode scalar / bitwise domain
+//! Mirrors `zed/compiler/str_prims.zed` as a completely self-contained Stage-0 bootstrap unit
+//! (`PortCaps = []`, zero imports) so full-parallel bootstrap builds can independently validate ZIR string
+//! tags (`91..=98`; tag `90` is reserved for `TargetHasIntrinsic`), Unicode scalar / bitwise domain
 //! transfers, and bounded text formatting.
 
 // --- Section 1: ZIR String Primitive Metadata (`91..=98`) ---
 
 /// Returns operand arity (`1`, `2`, or `3`) for ZIR string tags `91..=98` (unary
-/// `from_codepoint`/`len`/`byte_len`/`bytes`/`from_bytes`, binary `char_at`/`byte_at`,
-/// ternary `slice`), or `-1` outside the string primitive block (including tag `90`).
-bs_sp_tag_arity(tag: int) -> int =
-  if tag == 91 || tag == 95 || tag == 96 || tag == 97 || tag == 98 { 1 }
-  else if tag == 92 || tag == 94 { 2 }
-  else if tag == 93 { 3 }
-  else { -1 };
+/// `from_codepoint`/`len`/`byte_len`/`bytes`/`from_bytes`, binary `char_at`/`byte_at`, ternary `slice`), or
+/// `-1` outside the string primitive block (including tag `90`).
+bs_sp_tag_arity(
+  tag: int,
+) -> int = if tag is int[91, 95..=98] then 1 else if tag is int[92, 94] then 2 else if tag
+  == 93 then 3 else -1;
 
-/// Returns `true` iff the primitive does not retain input pointers in its
-/// result (`StrSlice = 93` retains rope subtrees from its input string).
-bs_sp_is_non_retaining(tag: int) -> bool =
-  tag == 91 || tag == 92 || tag == 94 || tag == 95 || tag == 96 || tag == 97 || tag == 98;
+/// Returns `true` iff the primitive does not retain input pointers in its result (`StrSlice = 93` retains
+/// rope subtrees from its input string).
+bs_sp_is_non_retaining(tag: int) -> bool = tag is int[91..=92, 94..=98];
 
-/// Returns `true` iff the primitive allocates a heap object (`Utf8String` or
-/// `Bytes`); `byte_at` (`94`), `len` (`95`), and `byte_len` (`96`) are inline.
-bs_sp_allocates_heap(tag: int) -> bool =
-  tag == 91 || tag == 92 || tag == 93 || tag == 97 || tag == 98;
+/// Returns `true` iff the primitive allocates a heap object (`Utf8String` or `Bytes`); `byte_at` (`94`),
+/// `len` (`95`), and `byte_len` (`96`) are inline.
+bs_sp_allocates_heap(tag: int) -> bool = tag is int[91..=93, 97..=98];
 
-/// Returns `true` iff the primitive may return an error atom on unrefined
-/// inputs (`#invalid` for `91`, `#outOfBounds` for `92`/`94`, `#badEncoding`
-/// for `98`).
-bs_sp_is_fallible(tag: int) -> bool =
-  tag == 91 || tag == 92 || tag == 94 || tag == 98;
+/// Returns `true` iff the primitive may return an error atom on unrefined inputs (`#invalid` for `91`,
+/// `#outOfBounds` for `92`/`94`, `#badEncoding` for `98`).
+bs_sp_is_fallible(tag: int) -> bool = tag is int[91..=92, 94, 98];
 
 // --- Section 2: Unicode Scalar & Bitwise Interval Transfer ---
 
-/// Validates that `cp` is a Unicode scalar (`0..=0xD7FF` or `0xE000..=0x10FFFF`),
-/// rejecting negative integers, UTF-16 surrogates (`0xD800..=0xDFFF`), and
-/// values above `0x10FFFF`.
-bs_sp_is_unicode_scalar(cp: int) -> bool =
-  (cp >= 0 && cp <= 55295) || (cp >= 57344 && cp <= 1114111);
+/// Validates that `cp` is a Unicode scalar (`0..=0xD7FF` or `0xE000..=0x10FFFF`), rejecting negative
+/// integers, UTF-16 surrogates (`0xD800..=0xDFFF`), and values above `0x10FFFF`.
+bs_sp_is_unicode_scalar(cp: int) -> bool = cp is int[0..=55295, 57344..=1114111];
 
-/// Sound upper bound for `bitAnd(a, b)` given `a in [la..=ha]` and
-/// `b in [lb..=hb]`, or `-1` if neither operand is proved non-negative.
-/// Any non-negative mask clears the sign bit and all bits above its upper bound.
-bs_sp_bitand_upper(la: int, ha: int, lb: int, hb: int) -> int = {
+/// Sound upper bound for `bitAnd(a, b)` given `a in [la..=ha]` and `b in [lb..=hb]`, or `-1` if neither
+/// operand is proved non-negative. Any non-negative mask clears the sign bit and all bits above its upper
+/// bound.
+bs_sp_bitand_upper(la: int, ha: int, lb: int, hb: int) -> int {
   a_ok = la >= 0 && ha >= la;
   b_ok = lb >= 0 && hb >= lb;
   if a_ok && b_ok {
     // Both non-negative: take the smaller upper bound.
     if ha < hb { ha } else { hb }
-  } else if a_ok {
-    ha
-  } else if b_ok {
-    hb
-  } else {
-    -1
-  }
+  } else if a_ok { ha } else if b_ok { hb } else { -1 }
+}
+
+/// Monotone arbitrary-precision right-shift upper bound `shr(ha, s_lo)` for `0 <= la <= ha` and `s_lo >= 0`
+/// (`-1` when preconditions fail).
+bs_sp_shr_upper(la: int, ha: int, s_lo: int) -> int = if la < 0 || ha < la || s_lo < 0 { -1 } else {
+  shr(ha, s_lo)
 };
 
-/// Monotone arbitrary-precision right-shift upper bound `shr(ha, s_lo)` for
-/// `0 <= la <= ha` and `s_lo >= 0` (`-1` when preconditions fail).
-bs_sp_shr_upper(la: int, ha: int, s_lo: int) -> int =
-  if la < 0 || ha < la || s_lo < 0 { -1 } else { shr(ha, s_lo) };
+/// Monotone left-shift upper bound `shl(ha, s_hi)` for `0 <= la <= ha` (bit-width <= 1024) and
+/// `0 <= s_lo <= s_hi <= 62` (`-1` otherwise).
+bs_sp_shl_upper(la: int, ha: int, s_lo: int, s_hi: int) -> int = if la < 0
+  || ha < la
+  || s_lo < 0
+  || s_hi < s_lo
+  || s_hi > 62
+  || shr(ha, 1024) != 0 { -1 } else { shl(ha, s_hi) };
 
-/// Monotone left-shift upper bound `shl(ha, s_hi)` for `0 <= la <= ha`
-/// (bit-width <= 1024) and `0 <= s_lo <= s_hi <= 62` (`-1` otherwise).
-bs_sp_shl_upper(la: int, ha: int, s_lo: int, s_hi: int) -> int =
-  if la < 0 || ha < la || s_lo < 0 || s_hi < s_lo || s_hi > 62 || shr(ha, 1024) != 0 {
-    -1
-  } else {
-    shl(ha, s_hi)
-  };
-
-/// Proves constant string literal indexing `[idx_lo..=idx_hi]` is strictly
-/// inside `[0..str_len)` so `#outOfBounds` cannot occur.
-bs_sp_idx_proved_total(idx_lo: int, idx_hi: int, str_len: int) -> bool =
-  str_len > 0 && idx_lo >= 0 && idx_hi >= idx_lo && idx_hi < str_len;
+/// Proves constant string literal indexing `[idx_lo..=idx_hi]` is strictly inside `[0..str_len)` so
+/// `#outOfBounds` cannot occur.
+bs_sp_idx_proved_total(idx_lo: int, idx_hi: int, str_len: int) -> bool = str_len > 0
+  && idx_lo >= 0
+  && idx_hi >= idx_lo
+  && idx_hi < str_len;
 
 // --- Section 3: Bounded Hex Helpers & Bootstrap Self-Check ---
 
-/// Maps a 4-bit nibble `0..=15` to lowercase ASCII hex via `from_codepoint`
-/// (`48 + n` -> `'0'..'9'`, `87 + n` -> `'a'..'f'`).
-bs_sp_hex_nibble(n: int[0..=15]) -> Utf8String =
-  from_codepoint(if n < 10 { 48 + n } else { 87 + n });
+/// Maps a 4-bit nibble `0..=15` to lowercase ASCII hex via `from_codepoint` (`48 + n` -> `'0'..'9'`, `87 + n`
+/// -> `'a'..'f'`).
+bs_sp_hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
 
-/// Formats an unsigned byte `0..=255` as two lowercase hex digits using
-/// `shr(b, 4)` (high nibble `0..=15`) and `bitAnd(b, 15)` (low nibble `0..=15`).
-bs_sp_byte_to_hex(b: int[0..=255]) -> Utf8String =
-  bs_sp_hex_nibble(shr(b, 4)) ++ bs_sp_hex_nibble(bitAnd(b, 15));
+/// Formats an unsigned byte `0..=255` as two lowercase hex digits using `shr(b, 4)` (high nibble `0..=15`)
+/// and `bitAnd(b, 15)` (low nibble `0..=15`).
+bs_sp_byte_to_hex(b: int[0..=255]) -> Utf8String = bs_sp_hex_nibble(shr(b, 4))
+  ++ bs_sp_hex_nibble(bitAnd(b, 15));
 
-/// End-to-end pure bootstrap verification returning `1` on pass, `0` on failure.
-/// Checks ZIR tag metadata, Unicode scalar/surrogate boundaries, bitwise/shift
-/// bounds, string length/slice primitives, and byte-to-hex formatting.
-bs_sp_self_check() -> int = {
+/// End-to-end pure bootstrap verification returning `1` on pass, `0` on failure. Checks ZIR tag metadata,
+/// Unicode scalar/surrogate boundaries, bitwise/shift bounds, string length/slice primitives, and byte-to-hex
+/// formatting.
+bs_sp_self_check() -> int {
   s = "0123456789abcdef";
   ok = bs_sp_tag_arity(91) == 1
     && bs_sp_tag_arity(93) == 3
@@ -115,4 +103,4 @@ bs_sp_self_check() -> int = {
     && s.slice(10, 16) == "abcdef"
     && bs_sp_byte_to_hex(171) == "ab";
   if ok { 1 } else { 0 }
-};
+}

@@ -92,18 +92,21 @@ local r6g_mix(a: int, b: int) -> int = bitAnd(
   r6g_mask42(),
 );
 
-local r6g_empty_ints() -> [int] = [];
+local r6g_get_int(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
-local r6g_get_int(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
-  xs[i] else #outOfBounds -> dflt
-};
+local r6g_si(xs: [int], i: int, x: int) -> [int] = if i >= 0 && i < xs.len then (xs.set(i, x)
+  else #outOfBounds -> []) else xs;
 
-local r6g_fill_ints(n: int, v: int) -> [int] = loop {
-  initial i = 0;
-  initial .out = r6g_empty_ints();
+local r6g_or_slot(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len then r6g_si(
+  xs,
+  i,
+  bitOr(r6g_get_int(xs, i, 0), v),
+) else xs;
+
+local r6g_fill_ints(n: int, v: int) -> [int] = loop i {
+  initial .out: [int] = [];
   while i < n;
   out' = out.push(v);
-  i' = i + 1;
 }.out;
 
 local r6g_next_pow2(min_sz: int) -> int = loop {
@@ -121,25 +124,25 @@ local r6g_dummy_def() -> R6gStructDefault = R6gStructDefault(
 );
 
 /// Non-aliasing field supply test: never wraps field_idx; fields >= 60 or < 0 fail closed as unsupplied.
-local r6g_field_unsupplied(field_idx: int, supplied_mask: int) -> bool = if field_idx < 0 || field_idx >= 60 {
-  true
-} else { bitAnd(supplied_mask, shl(1, field_idx)) == 0 };
+local r6g_field_unsupplied(
+  field_idx: int,
+  supplied_mask: int,
+) -> bool = if field_idx is not int[0..<60] then true else bitAnd(supplied_mask, shl(1, field_idx)) == 0;
 
 /// O(D) dynamic hash-chain index mapping struct_id -> linked list of default indices.
 struct R6gDefIndex { keys: [int], heads: [int], nexts: [int], mask: int }
 
 local r6g_ht_slot(keys: [int], mask: int, key_pos: int) -> (int, bool) {
-  lp = loop {
-    initial .p = bitAnd(r6g_mix(6133, key_pos), mask);
-    initial .st = 0;
-    initial .done = false;
-    initial .hit = false;
+  lp = loop st {
+    initial .p, .done, .hit = (bitAnd(r6g_mix(6133, key_pos), mask), false, false);
     while !done && st <= mask;
     k = r6g_get_int(keys, p, 0);
-    done' = k == 0 || k == key_pos;
-    hit' = k == key_pos;
-    p' = if k == 0 || k == key_pos { p } else { bitAnd(p + 1, mask) };
-    st' = st + 1;
+    if k == 0 || k == key_pos {
+      done' = true;
+      hit' = k == key_pos;
+    } else {
+      p' = bitAnd(p + 1, mask);
+    };
   };
   (lp.p, lp.hit)
 }
@@ -147,31 +150,30 @@ local r6g_ht_slot(keys: [int], mask: int, key_pos: int) -> (int, bool) {
 local r6g_index_defaults(defs: [R6gStructDefault]) -> R6gDefIndex {
   cap = r6g_next_pow2(defs.len * 2 + 4);
   mask = cap - 1;
-  lp = loop {
-    initial .i = 0;
-    initial .ks = r6g_fill_ints(cap, 0);
-    initial .hds = r6g_fill_ints(cap, -1);
-    initial .nxt = r6g_empty_ints();
+  lp = loop i {
+    initial .ks, .hds = (r6g_fill_ints(cap, 0), r6g_fill_ints(cap, -1));
+    initial .nxt: [int] = [];
     while i < defs.len;
     d = defs[i] else #outOfBounds -> r6g_dummy_def();
     if d.struct_id >= 0 {
       sk = d.struct_id + 1;
       ps = r6g_ht_slot(ks, mask, sk);
-      prev = if ps[1] { r6g_get_int(hds, ps[0], -1) } else { -1 };
-      ks' = if ps[1] { ks } else { ks.set(ps[0], sk) else #outOfBounds -> ks };
-      hds' = hds.set(ps[0], i) else #outOfBounds -> hds;
+      prev = if ps[1] then r6g_get_int(hds, ps[0], -1) else -1;
+      if !ps[1] {
+        ks' = r6g_si(ks, ps[0], sk);
+      };
+      hds' = r6g_si(hds, ps[0], i);
       nxt' = nxt.push(prev);
     } else {
       nxt' = nxt.push(-1);
     };
-    i' = i + 1;
   };
   R6gDefIndex(keys: lp.ks, heads: lp.hds, nexts: lp.nxt, mask:)
 }
 
 local r6g_lookup_def_head(idx: R6gDefIndex, sid: int) -> int = if sid < 0 { -1 } else {
   ps = r6g_ht_slot(idx.keys, idx.mask, sid + 1);
-  if ps[1] { r6g_get_int(idx.heads, ps[0], -1) } else { -1 }
+  if ps[1] then r6g_get_int(idx.heads, ps[0], -1) else -1
 };
 
 // --- 4. O(S + D) Transitive `@erased` Purity Across Struct Defaults & Nested Callables ---
@@ -183,16 +185,13 @@ local r6g_struct_unsupplied_impure(
   supplied_mask: int,
 ) -> bool {
   head = r6g_lookup_def_head(idx, sid);
-  if head < 0 { false } else {
-    loop {
-      initial cur = head;
-      initial .bad = false;
-      while !bad && cur >= 0;
-      d = defs[cur] else #outOfBounds -> r6g_dummy_def();
-      bad' = d.default_impure && r6g_field_unsupplied(d.field_idx, supplied_mask);
-      cur' = r6g_get_int(idx.nexts, cur, -1);
-    }.bad
-  }
+  if head < 0 then false else loop {
+    initial cur, .bad = (head, false);
+    while !bad && cur >= 0;
+    d = defs[cur] else #outOfBounds -> r6g_dummy_def();
+    bad' = d.default_impure && r6g_field_unsupplied(d.field_idx, supplied_mask);
+    cur' = r6g_get_int(idx.nexts, cur, -1);
+  }.bad
 }
 
 /// Executes `check erased purity` in the R6 backpatch purity/taint checker returning `int`.
@@ -205,17 +204,17 @@ r6g_check_erased_purity(sites: [R6gErasedSite], defaults: [R6gStructDefault]) ->
     supplied_mask: 0,
     callee_impure: false,
   );
-  loop {
-    initial i = 0;
+  loop i {
     initial .err = r6g_ok();
     while err == r6g_ok() && i < sites.len;
     s = sites[i] else #outOfBounds -> dummy;
-    err' = if !s.is_erased { r6g_ok() } else if s.direct_impure || s.callee_impure {
-      r6g_err_erased_impure()
-    } else if r6g_struct_unsupplied_impure(defaults, idx, s.struct_id, s.supplied_mask) {
-      r6g_err_erased_impure_default()
-    } else { r6g_ok() };
-    i' = i + 1;
+    if s.is_erased {
+      if s.direct_impure || s.callee_impure {
+        err' = r6g_err_erased_impure();
+      } else if r6g_struct_unsupplied_impure(defaults, idx, s.struct_id, s.supplied_mask) {
+        err' = r6g_err_erased_impure_default();
+      };
+    };
   }.err
 }
 
@@ -226,8 +225,7 @@ r6g_call_loc_hash(site: R6gCallSite) -> int {
   h1 = r6g_mix(2166136261, site.kind * 37 + site.file_id);
   h2 = r6g_mix(h1, site.span_start * 65537 + site.span_end);
   h3 = r6g_mix(h2, site.callee_id * 131 + site.callback_param_idx + 17);
-  h4 = r6g_mix(h3, site.struct_id * 257 + site.field_idx + 29);
-  h4 + 1
+  r6g_mix(h3, site.struct_id * 257 + site.field_idx + 29) + 1
 }
 
 // --- 6. O(Steps + D) Multi-Target Taint Union/Join & Struct-Default Sink Flow Analyzer ---
@@ -242,15 +240,15 @@ local r6g_struct_default_taint_and_violation(
   head = r6g_lookup_def_head(idx, sid);
   if head < 0 { (arg_taint, false) } else {
     lp = loop {
-      initial .cur = head;
-      initial .acc_taint = arg_taint;
-      initial .viol = false;
+      initial cur, .acc_taint, .viol = (head, arg_taint, false);
       while cur >= 0;
       d = defs[cur] else #outOfBounds -> r6g_dummy_def();
-      unsupplied = r6g_field_unsupplied(d.field_idx, supplied_mask);
-      acc_taint' = if unsupplied { bitOr(acc_taint, d.default_taint) } else { acc_taint };
-      viol' = viol
-        || unsupplied && bitAnd(bitOr(arg_taint, d.default_taint), d.default_sink_forbid_mask) != 0;
+      if r6g_field_unsupplied(d.field_idx, supplied_mask) {
+        acc_taint' = bitOr(acc_taint, d.default_taint);
+        if bitAnd(bitOr(arg_taint, d.default_taint), d.default_sink_forbid_mask) != 0 {
+          viol' = true;
+        };
+      };
       cur' = r6g_get_int(idx.nexts, cur, -1);
     };
     (lp.acc_taint, lp.viol)
@@ -265,56 +263,39 @@ r6g_propagate_taint(
   defaults: [R6gStructDefault],
 ) -> R6gTaintReport {
   idx = r6g_index_defaults(defaults);
-  sz = if slot_count < 1 { 1 } else { slot_count };
-  base = loop {
-    initial i = 0;
-    initial .out = r6g_empty_ints();
+  sz = if slot_count < 1 then 1 else slot_count;
+  base = loop i {
+    initial .out: [int] = [];
     while i < sz;
     out' = out.push(r6g_get_int(init_taints, i, 0));
-    i' = i + 1;
   }.out;
   dummy = R6gTaintStep(kind: 0, dst_a: 0, dst_b: -1, src_a: -1, src_b: -1, extra: 0);
-  lp = loop {
-    initial .i = 0;
-    initial .slots = base;
-    initial .viols = 0;
+  lp = loop i {
+    initial .slots, .viols = (base, 0);
     while i < steps.len;
     st = steps[i] else #outOfBounds -> dummy;
-    ta = if st.src_a >= 0 { r6g_get_int(slots, st.src_a, 0) } else { 0 };
-    tb = if st.src_b >= 0 { r6g_get_int(slots, st.src_b, 0) } else { 0 };
-    if st.kind == 0 || st.kind == 2 {
-      joined = bitOr(r6g_get_int(slots, st.dst_a, 0), bitOr(ta, tb));
-      slots' = if st.dst_a >= 0 && st.dst_a < slots.len {
-        slots.set(st.dst_a, joined) else #outOfBounds -> slots
-      } else { slots };
+    ta = if st.src_a >= 0 then r6g_get_int(slots, st.src_a, 0) else 0;
+    tb = if st.src_b >= 0 then r6g_get_int(slots, st.src_b, 0) else 0;
+    if st.kind is int[0, 2] {
+      slots' = r6g_or_slot(slots, st.dst_a, bitOr(ta, tb));
     } else if st.kind == 1 {
       joined = bitOr(ta, tb);
-      s1 = if st.dst_a >= 0 && st.dst_a < slots.len {
-        slots.set(st.dst_a, bitOr(r6g_get_int(slots, st.dst_a, 0), joined)) else #outOfBounds -> slots
-      } else { slots };
-      slots' = if st.dst_b >= 0 && st.dst_b < s1.len {
-        s1.set(st.dst_b, bitOr(r6g_get_int(s1, st.dst_b, 0), joined)) else #outOfBounds -> s1
-      } else { s1 };
+      slots' = r6g_or_slot(r6g_or_slot(slots, st.dst_a, joined), st.dst_b, joined);
     } else if st.kind == 3 {
-      joined = bitOr(r6g_get_int(slots, st.dst_a, 0), bitOr(ta, st.extra));
-      slots' = if st.dst_a >= 0 && st.dst_a < slots.len {
-        slots.set(st.dst_a, joined) else #outOfBounds -> slots
-      } else { slots };
+      slots' = r6g_or_slot(slots, st.dst_a, bitOr(ta, st.extra));
     } else if st.kind == 4 {
       df = r6g_struct_default_taint_and_violation(defaults, idx, st.src_a, st.extra, tb);
-      joined = bitOr(r6g_get_int(slots, st.dst_a, 0), df[0]);
-      slots' = if st.dst_a >= 0 && st.dst_a < slots.len {
-        slots.set(st.dst_a, joined) else #outOfBounds -> slots
-      } else { slots };
-      viols' = if df[1] { viols + 1 } else { viols };
-    } else if st.kind == 5 {
-      viols' = if bitAnd(ta, st.extra) != 0 { viols + 1 } else { viols };
+      slots' = r6g_or_slot(slots, st.dst_a, df[0]);
+      if df[1] {
+        viols' = viols + 1;
+      };
+    } else if st.kind == 5 && bitAnd(ta, st.extra) != 0 {
+      viols' = viols + 1;
     };
-    i' = i + 1;
   };
   R6gTaintReport(
     ok: lp.viols == 0,
-    err: if lp.viols == 0 { r6g_ok() } else { r6g_err_taint_sink_violation() },
+    err: if lp.viols == 0 then r6g_ok() else r6g_err_taint_sink_violation(),
     violations: lp.viols,
     slot_taints: lp.slots,
   )

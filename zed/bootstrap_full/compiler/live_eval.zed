@@ -163,25 +163,22 @@ struct LeEvalResult { ok: bool, err: int, val: int, ret_ty: int, steps: int, rc_
 
 // --- 3. Hash, Profile & Safe Array Helpers ---
 
-local le_mask42() -> int = 4398046511103;
-
 local le_mix(acc: int, val: int) -> int = bitAnd(
-  bitXor(bitAnd(acc, le_mask42()), bitAnd(val, le_mask42())) * 1000003 + 1469598103,
-  le_mask42(),
+  bitXor(bitAnd(acc, 4398046511103), bitAnd(val, 4398046511103)) * 1000003 + 1469598103,
+  4398046511103,
 );
 
-local le_get_int(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
-  xs[i] else #outOfBounds -> dflt
-};
+local le_get_int(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
+
+local le_si(xs: [int], i: int, x: int) -> [int] = if i >= 0 && i < xs.len then (xs.set(i, x)
+  else #outOfBounds -> []) else xs;
 
 local le_empty_ints() -> [int] = [];
 
-local le_fill_ints(n: int, v: int) -> [int] = loop {
-  initial i = 0;
-  initial .out = le_empty_ints();
+local le_fill_ints(n: int, v: int) -> [int] = loop i {
+  initial .out: [int] = [];
   while i < n;
   out' = out.push(v);
-  i' = i + 1;
 }.out;
 
 local le_next_pow2(min_sz: int) -> int = loop {
@@ -200,11 +197,10 @@ le_break_even_threshold(
   interp_cost: int,
   native_cost: int,
 ) -> int = if interp_cost <= native_cost { 9223372036854775807 } else {
-  weight = if profile == le_profile_tiny() { 4 } else if profile == le_profile_balanced() { 2 } else { 1 };
+  weight = match profile { 0 -> 4, 1 -> 2, _ -> 1 };
   savings = interp_cost - native_cost;
-  weighted = codegen_cost * weight;
-  thresh = (weighted + savings - 1) div savings else #divByZero -> 1;
-  if thresh <= 0 { 1 } else { thresh }
+  thresh = (codegen_cost * weight + savings - 1) div savings else #divByZero -> 1;
+  if thresh <= 0 then 1 else thresh
 };
 
 /// Executes `cap subset` in the live-eval bytecode/ZIR interpreter and code table returning `bool`.
@@ -213,15 +209,13 @@ le_cap_subset(req: int, granted: int) -> bool = bitAnd(req, granted) == req;
 /// Executes `hash tape` in the live-eval bytecode/ZIR interpreter and code table returning `int`.
 le_hash_tape(ops: [int], arg_a: [int], arg_b: [int], arg_c: [int], param_count: int, ret_ty: int) -> int {
   h0 = le_mix(le_mix(1099511628211, param_count + 7), ret_ty + 13);
-  loop {
-    initial i = 0;
+  loop i {
     initial .h = h0;
     while i < ops.len;
     h1 = le_mix(h, le_get_int(ops, i, 0) + 101);
     h2 = le_mix(h1, le_get_int(arg_a, i, 0) + 211);
     h3 = le_mix(h2, le_get_int(arg_b, i, 0) + 307);
     h' = le_mix(h3, le_get_int(arg_c, i, 0) + 409);
-    i' = i + 1;
   }.h
     + 1
 }
@@ -229,16 +223,15 @@ le_hash_tape(ops: [int], arg_a: [int], arg_b: [int], arg_c: [int], param_count: 
 /// Executes `compute sig hash` in the live-eval bytecode/ZIR interpreter and code table returning `int`.
 le_compute_sig_hash(param_count: int, ret_ty: int, required_caps: int, cryptosafe: bool) -> int {
   h1 = le_mix(2166136261, param_count * 17 + ret_ty);
-  h2 = le_mix(h1, required_caps * 31 + if cryptosafe { 1 } else { 0 });
-  h2 + 1
+  le_mix(h1, required_caps * 31 + (if cryptosafe then 1 else 0)) + 1
 }
 
 /// Executes `empty zir` in the live-eval bytecode/ZIR interpreter and code table returning [LeZirModule].
 le_empty_zir(err: int) -> LeZirModule = LeZirModule(
-  ops: le_empty_ints(),
-  arg_a: le_empty_ints(),
-  arg_b: le_empty_ints(),
-  arg_c: le_empty_ints(),
+  ops: [],
+  arg_a: [],
+  arg_b: [],
+  arg_c: [],
   param_count: 0,
   ret_ty: le_ty_int(),
   sig_hash: 0,
@@ -249,9 +242,9 @@ le_empty_zir(err: int) -> LeZirModule = LeZirModule(
   cryptosafe: false,
   rc_allocs: 0,
   rc_live_out: 0,
-  node_ranks: le_empty_ints(),
-  rank_from: le_empty_ints(),
-  rank_to: le_empty_ints(),
+  node_ranks: [],
+  rank_from: [],
+  rank_to: [],
   parse_err: err,
 );
 
@@ -262,60 +255,64 @@ local le_check_dep(dep: int, i: int, ranks: [int], cur_rank: int) -> bool = dep 
   && le_get_int(ranks, dep, -1) < cur_rank;
 
 local le_verify_nodes(cap: LeEvalCap, m: LeZirModule) -> int {
-  lp = loop {
-    initial .i = 0;
-    initial .err = le_ok();
-    initial .tys = le_empty_ints();
-    initial .ssa_edges = 0;
-    initial .saw_ret = false;
-    initial .d_sec = false;
-    initial .d_cs = false;
-    initial .saw_haz = false;
+  lp = loop i {
+    initial .err, .tys, .ssa_edges, .saw_ret = (le_ok(), le_empty_ints(), 0, false);
+    initial .d_sec, .d_cs, .saw_haz = (false, false, false);
     while err == le_ok() && i < m.ops.len;
     op = le_get_int(m.ops, i, -1);
     a = le_get_int(m.arg_a, i, 0);
     b = le_get_int(m.arg_b, i, 0);
     c = le_get_int(m.arg_c, i, 0);
     rk = le_get_int(m.node_ranks, i, -1);
-    haz = op == le_op_select() || op == le_op_div() || op == le_op_mod();
-    step = if op == le_op_attr_cryptosafe() {
-      if a != 1 { (le_err_verify_failed(), 0, 0, false) } else { (le_ok(), 0, 0, false) }
-    } else if op == le_op_const_int() { (le_ok(), le_ty_int(), 0, false) } else if op == le_op_param()
-      || op == le_op_secret_param() {
-      if a < 0 || a >= m.param_count { (le_err_verify_failed(), 0, 0, false) } else {
-        (le_ok(), le_ty_int(), 0, false)
-      }
+    if op == le_op_attr_cryptosafe() {
+      if a != 1 {
+        err' = le_err_verify_failed();
+      };
+      tys' = tys.push(0);
+    } else if op == le_op_const_int() {
+      tys' = tys.push(le_ty_int());
+    } else if op is int[1, 13] {
+      if a < 0 || a >= m.param_count {
+        err' = le_err_verify_failed();
+      };
+      tys' = tys.push(le_ty_int());
     } else if op == le_op_neg() {
       if !le_check_dep(a, i, m.node_ranks, rk) || le_get_int(tys, a, 0) != le_ty_int() {
-        (le_err_verify_failed(), 0, 0, false)
-      } else { (le_ok(), le_ty_int(), 1, false) }
-    } else if op >= le_op_add() && op <= le_op_lt() {
+        err' = le_err_verify_failed();
+      };
+      tys' = tys.push(le_ty_int());
+      ssa_edges' = ssa_edges + 1;
+    } else if op is int[2..=8] {
       ok_deps = le_check_dep(a, i, m.node_ranks, rk) && le_check_dep(b, i, m.node_ranks, rk);
       ok_ty = le_get_int(tys, a, 0) == le_ty_int() && le_get_int(tys, b, 0) == le_ty_int();
-      out_ty = if op >= le_op_eq() { le_ty_bool() } else { le_ty_int() };
-      if !ok_deps || !ok_ty { (le_err_verify_failed(), 0, 0, false) } else { (le_ok(), out_ty, 2, false) }
+      if !ok_deps || !ok_ty {
+        err' = le_err_verify_failed();
+      };
+      tys' = tys.push(if op >= le_op_eq() then le_ty_bool() else le_ty_int());
+      ssa_edges' = ssa_edges + 2;
     } else if op == le_op_select() {
       ok_deps = le_check_dep(a, i, m.node_ranks, rk)
         && le_check_dep(b, i, m.node_ranks, rk)
         && le_check_dep(c, i, m.node_ranks, rk);
       ty_t = le_get_int(tys, b, 0);
-      ty_f = le_get_int(tys, c, 0);
-      if !ok_deps || le_get_int(tys, a, 0) != le_ty_bool() || ty_t != ty_f || ty_t == 0 {
-        (le_err_verify_failed(), 0, 0, false)
-      } else { (le_ok(), ty_t, 3, false) }
+      if !ok_deps || le_get_int(tys, a, 0) != le_ty_bool() || ty_t != le_get_int(tys, c, 0) || ty_t == 0 {
+        err' = le_err_verify_failed();
+      };
+      tys' = tys.push(ty_t);
+      ssa_edges' = ssa_edges + 3;
     } else if op == le_op_ret() {
       if !le_check_dep(a, i, m.node_ranks, rk) || le_get_int(tys, a, 0) != m.ret_ty {
-        (le_err_verify_failed(), 0, 0, false)
-      } else { (le_ok(), m.ret_ty, 1, true) }
-    } else { (le_err_verify_failed(), 0, 0, false) };
-    err' = step[0];
-    tys' = tys.push(step[1]);
-    ssa_edges' = ssa_edges + step[2];
-    saw_ret' = saw_ret || step[3];
+        err' = le_err_verify_failed();
+      };
+      tys' = tys.push(m.ret_ty);
+      ssa_edges' = ssa_edges + 1;
+      saw_ret' = true;
+    } else {
+      err' = le_err_verify_failed();
+    };
     d_sec' = d_sec || op == le_op_secret_param();
     d_cs' = d_cs || op == le_op_attr_cryptosafe();
-    saw_haz' = saw_haz || haz;
-    i' = i + 1;
+    saw_haz' = saw_haz || op is int[5..=6, 9];
   };
   if lp.err != le_ok() { lp.err } else if lp.d_cs && lp.d_sec && lp.saw_haz {
     le_err_cryptosafe()
@@ -331,7 +328,7 @@ local le_verify_nodes(cap: LeEvalCap, m: LeZirModule) -> int {
 le_verify_zir(cap: LeEvalCap, m: LeZirModule) -> int = if m.parse_err != le_ok() {
   m.parse_err
 } else if m.ops.len == 0 || m.ops.len > cap.max_ops || m.ops.len * 64 > cap.max_memory_bytes {
-  if m.ops.len * 64 > cap.max_memory_bytes { le_err_memory_limit() } else { le_err_verify_failed() }
+  if m.ops.len * 64 > cap.max_memory_bytes then le_err_memory_limit() else le_err_verify_failed()
 } else if m.arg_a.len != m.ops.len
   || m.arg_b.len != m.ops.len
   || m.arg_c.len != m.ops.len
@@ -347,8 +344,7 @@ le_verify_zir(cap: LeEvalCap, m: LeZirModule) -> int = if m.parse_err != le_ok()
   || m.alpha_hash != le_hash_tape(m.ops, m.arg_a, m.arg_b, m.arg_c, m.param_count, m.ret_ty) {
   le_err_verify_failed()
 } else {
-  rank_ok = loop {
-    initial j = 0;
+  rank_ok = loop j {
     initial .ok = true;
     while ok && j < m.rank_from.len;
     rf = le_get_int(m.rank_from, j, -1);
@@ -358,7 +354,6 @@ le_verify_zir(cap: LeEvalCap, m: LeZirModule) -> int = if m.parse_err != le_ok()
       && rf < m.ops.len
       && rt < m.ops.len
       && le_get_int(m.node_ranks, rf, 0) < le_get_int(m.node_ranks, rt, -1);
-    j' = j + 1;
   }.ok;
-  if !rank_ok { le_err_verify_failed() } else { le_verify_nodes(cap, m) }
+  if !rank_ok then le_err_verify_failed() else le_verify_nodes(cap, m)
 };

@@ -77,7 +77,8 @@ rpool_profile_playground() -> RpoolProfile = RpoolProfile(
 
 local rpool_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local rpool_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local rpool_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len then (v.set(i, x)
+  else #outOfBounds -> []) else v;
 
 local rpool_fill(n: int, x: int) -> Vec(int) = loop i {
   initial .o: Vec(int) = [];
@@ -141,15 +142,12 @@ local rpool_ht_find(p: RpoolHandlePool, key: int) -> int {
     while k < p.ht.len && stop == 0;
     sl = rpool_gi(p.ht, pos, -1);
     if sl < 0 {
-      res' = -1;
       stop' = 1;
     } else if rpool_gi(p.alive, sl, 0) != 0 && rpool_gi(p.keys, sl, -1) == key {
       res' = sl;
       stop' = 1;
     } else {
       pos' = bitAnd(pos + 1, mask);
-      res' = -1;
-      stop' = 0;
     };
   }.res
 }
@@ -167,7 +165,9 @@ local rpool_ht_put(ht: Vec(int), key: int, sl: int) -> Vec(int) {
 local rpool_ht_rehash(p: RpoolHandlePool, new_cap: int) -> Vec(int) = loop i {
   initial .ht = rpool_fill(new_cap, -1);
   while i < p.keys.len;
-  ht' = if rpool_gi(p.alive, i, 0) != 0 { rpool_ht_put(ht, rpool_gi(p.keys, i, 0), i) } else { ht };
+  if rpool_gi(p.alive, i, 0) != 0 {
+    ht' = rpool_ht_put(ht, rpool_gi(p.keys, i, 0), i);
+  };
 }.ht;
 
 local rpool_ht_del(p: RpoolHandlePool, sl: int) -> Vec(int) {
@@ -180,15 +180,12 @@ local rpool_ht_del(p: RpoolHandlePool, sl: int) -> Vec(int) {
     while k < cap && stop == 0;
     v = rpool_gi(p.ht, pos, -1);
     if v < 0 {
-      found' = -1;
       stop' = 1;
     } else if v == sl {
       found' = pos;
       stop' = 1;
     } else {
       pos' = bitAnd(pos + 1, mask);
-      found' = -1;
-      stop' = 0;
     };
   }.found;
   if loc < 0 { p.ht } else {
@@ -207,12 +204,8 @@ local rpool_ht_del(p: RpoolHandlePool, sl: int) -> Vec(int) {
         if bitAnd(j + cap - home, mask) >= bitAnd(j + cap - hole, mask) {
           ht' = rpool_si(rpool_si(ht, hole, cur), j, -1);
           hole' = j;
-          j' = bitAnd(j + 1, mask);
-          stop' = 0;
-        } else {
-          j' = bitAnd(j + 1, mask);
-          stop' = 0;
         };
+        j' = bitAnd(j + 1, mask);
       };
     }.ht
   }
@@ -382,7 +375,6 @@ rpool_dispatch(
           done' = 1;
         } else {
           p' = rpool_remove_slot(p, vic, true);
-          done' = 0;
         };
       }.p;
       ins = rpool_insert_slot(p1, key, dyn_dig, cost, safety);
@@ -392,7 +384,7 @@ rpool_dispatch(
 }
 
 /// Executes `retain secret check` on [safety] in the retained-port handle pool returning `int`.
-rpool_retain_secret_check(safety: int) -> int = if safety == 2 { 1 } else { 0 };
+rpool_retain_secret_check(safety: int) -> int = if safety == 2 then 1 else 0;
 
 /// Strictly O(live) teardown releasing every handle by walking the intrusive global list head.
 rpool_release_all(p0: RpoolHandlePool) -> RpoolHandlePool = loop st {
