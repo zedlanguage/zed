@@ -30,7 +30,9 @@ struct ColStats {
 
 local col_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local col_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local col_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
 
 local col_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
 

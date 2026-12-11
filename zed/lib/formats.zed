@@ -143,7 +143,7 @@ local fm_push_scalar(a: FmtArena, kind: int, ival: int) -> FmtPushOut {
     children: a.children,
     payload: a.payload,
   };
-  { arena: na, id: id }
+  { arena: na, id: }
 }
 
 fmt_push_null(a: FmtArena) -> FmtPushOut = fm_push_scalar(a, 0, 0);
@@ -167,7 +167,7 @@ fmt_push_bytes_kind(a: FmtArena, kind: int, raw: [int]) -> FmtPushOut {
     children: a.children,
     payload: fm_append(a.payload, raw),
   };
-  { arena: na, id: id }
+  { arena: na, id: }
 }
 
 fmt_push_string(a: FmtArena, raw: [int]) -> FmtPushOut = fmt_push_bytes_kind(a, 4, raw);
@@ -187,7 +187,7 @@ fmt_push_container(a: FmtArena, kind: int, items: [int]) -> FmtPushOut {
     children: fm_append_ids(a.children, items),
     payload: a.payload,
   };
-  { arena: na, id: id }
+  { arena: na, id: }
 }
 
 fmt_push_array(a: FmtArena, items: [int]) -> FmtPushOut = fmt_push_container(a, 6, items);
@@ -209,7 +209,7 @@ fmt_push_opaque_ref(a: FmtArena, mod_qual_bytes: [int], args_node: int) -> FmtPu
     children: if args_node >= 0 { a.children.push(args_node) } else { a.children },
     payload: fm_append(a.payload, mod_qual_bytes),
   };
-  { arena: na, id: id }
+  { arena: na, id: }
 }
 
 // Deterministic canonical structural digest over an entire `FmtArena`.
@@ -238,14 +238,7 @@ fmt_arena_digest(a: FmtArena) -> int {
 
 // --- 2. Cross-Format Transcoding Capability Matrix & Lossless Check ---
 
-fmt_supports_binary(fmt_id: int) -> bool = fmt_id == 5
-  || fmt_id == 6
-  || fmt_id == 7
-  || fmt_id == 8
-  || fmt_id == 12
-  || fmt_id == 13
-  || fmt_id == 14
-  || fmt_id == 15;
+fmt_supports_binary(fmt_id: int) -> bool = fmt_id is int[5..=8, 12..=15];
 
 /// Returns `true` iff [fmt_id] supports nested container values.
 fmt_supports_nested(fmt_id: int) -> bool = fmt_id is int[3..=10, 12];
@@ -294,29 +287,25 @@ fmt_sniff_magic_o1(buf: [int]) -> int {
     } else if n >= 4 && b0 == 80 && b1 == 65 && b2 == 82 && b3 == 49 {
       15
       // 4. Python Pickle v2..v5 (`0x80`, protocol `2..=5`)
-    } else if n >= 2 && b0 == 0x80 && b1 >= 2 && b1 <= 5 {
+    } else if n >= 2 && b0 == 0x80 && b1 is int[2..=5] {
       12
       // 5. BSON 1.1 document: 4-byte LE doc size == n (>= 5) and trailing 0x00 EOO byte
     } else if n >= 5 && b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 == n && fm_b(buf, n - 1) == 0 {
       5
       // 6. JSON object/array (`{` or `[`)
-    } else if b0 == 123 || b0 == 91 {
+    } else if b0 is int[91, 123] {
       3
       // 7. RFC 8949 CBOR self-describe tag `0xD9 0xD9 0xF7`
     } else if n >= 3 && b0 == 0xD9 && b1 == 0xD9 && b2 == 0xF7 {
       7
       // 8. MessagePack fixmap/fixarray/map16/array16 (`0x81..0x9F`, `0xDC..0xDF`)
-    } else if b0 >= 0x81 && b0 <= 0x9F || b0 >= 0xDC && b0 <= 0xDF {
+    } else if b0 is int[0x81..=0x9F, 0xDC..=0xDF] {
       6
       // 9. YAML document marker `---`
     } else if n >= 3 && b0 == 45 && b1 == 45 && b2 == 45 {
       9
       // 10. Protobuf common field-1..15 tag (`(fnum<<3)|wt`, wt in {0,1,2,5})
-    } else if b0 >= 8
-      && b0 <= 125
-      && (bitAnd(b0, 7) == 0 || bitAnd(b0, 7) == 1 || bitAnd(b0, 7) == 2 || bitAnd(b0, 7) == 5) { 8 } else {
-      0
-    }
+    } else if b0 is int[8..=125] && bitAnd(b0, 7) is int[0..=2, 5] { 8 } else { 0 }
   }
 }
 

@@ -168,7 +168,7 @@ local check_v_header(ln: Utf8String) -> #header(int) | #badHeader | #notHeader {
   if n >= 2 && (b_get(bs, 0) == 86 || b_get(bs, 0) == 118) && b_get(bs, 1) == 61 {
     match parse_int_strict(b_str(bs, 2, n)) {
       #invalidNum -> #badHeader,
-      v -> if v >= 0 && v <= 1_000_000 then #header(v) else #badHeader,
+      v -> if v is int[0..=1_000_000] then #header(v) else #badHeader,
     }
   } else { #notHeader }
 }

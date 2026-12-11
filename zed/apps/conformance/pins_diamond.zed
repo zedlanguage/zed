@@ -1,37 +1,34 @@
-//! Hash-scoped transitive dependency pins (`bytes <hex> <pkg>@<hash8>`) in
-//! `zed.pins` with official BLAKE3-256 package byte-tree digests, diamond
-//! coexistence verification, fail-closed tamper rejection, and `O(1)` lookup.
+//! Hash-scoped transitive `zed.pins` (`bytes <hex> <pkg>@<hash8>`) with official BLAKE3-256 package byte-tree
+//! digests, diamond coexistence verification, fail-closed tamper rejection, and `O(1)` lookup.
 
+/// Returns `v[idx]`, or `0` on `#outOfBounds`.
 local cp_get(v: [int], idx: int) -> int = v[idx] else #outOfBounds -> 0;
-local cp_set(v: [int], idx: int, val: int) -> [int] = v.set(idx, val) else #outOfBounds -> v;
+
+/// Updates `v[idx]` to `val` in-place (`RC=1`), returning `v` unchanged on `#outOfBounds`.
+local cp_set(v: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < v.len() {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
+
+/// Masks [x] to an unsigned 32-bit integer.
 local cp_u32(x: int) -> int = bitAnd(x, 0xFFFF_FFFF);
-local cp_mask42() -> int = 4398046511103;
 
-local cp_rotr32(x: int, r: int) -> int {
-  v = cp_u32(x);
-  s = if r < 0 { 0 } else if r > 31 { 31 } else { r };
-  cp_u32(bitOr(shr(v, s), shl(v, 32 - s)))
-}
+/// Rotates unsigned 32-bit [x] right by bounded shift [r] in `0..=31`.
+local cp_rotr32(x: int, r: int[0..=31]) -> int = cp_u32(bitOr(shr(x, r), shl(x, 32 - r)));
 
-local cp_b3_iv() -> [int] = [
-  0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-  0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
-];
-
-local cp_b3_perm() -> [int] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-
+/// BLAKE3 quarter-round `G` updating four state words `(a, b, c, d)` in [st].
 local cp_b3_g(st: [int], a: int, b: int, c: int, d: int, mx: int, my: int) -> [int] {
   va1 = cp_u32(cp_get(st, a) + cp_get(st, b) + mx);
-  vd1 = cp_rotr32(bitXor(cp_get(st, d), va1), 16);
+  vd1 = cp_rotr32(cp_u32(bitXor(cp_get(st, d), va1)), 16);
   vc1 = cp_u32(cp_get(st, c) + vd1);
-  vb1 = cp_rotr32(bitXor(cp_get(st, b), vc1), 12);
+  vb1 = cp_rotr32(cp_u32(bitXor(cp_get(st, b), vc1)), 12);
   va2 = cp_u32(va1 + vb1 + my);
-  vd2 = cp_rotr32(bitXor(vd1, va2), 8);
+  vd2 = cp_rotr32(cp_u32(bitXor(vd1, va2)), 8);
   vc2 = cp_u32(vc1 + vd2);
-  vb2 = cp_rotr32(bitXor(vb1, vc2), 7);
+  vb2 = cp_rotr32(cp_u32(bitXor(vb1, vc2)), 7);
   cp_set(cp_set(cp_set(cp_set(st, a, va2), b, vb2), c, vc2), d, vd2)
 }
 
+/// Full BLAKE3 column and diagonal round over state [st] and 16-word message block [m].
 local cp_b3_round(st: [int], m: [int]) -> [int] {
   s0 = cp_b3_g(st, 0, 4, 8, 12, cp_get(m, 0), cp_get(m, 1));
   s1 = cp_b3_g(s0, 1, 5, 9, 13, cp_get(m, 2), cp_get(m, 3));
@@ -43,357 +40,370 @@ local cp_b3_round(st: [int], m: [int]) -> [int] {
   cp_b3_g(s6, 3, 4, 9, 14, cp_get(m, 14), cp_get(m, 15))
 }
 
-/// BLAKE3 7-round block compression (`flags`: 1=CHUNK_START, 2=CHUNK_END, 4=PARENT, 8=ROOT, 32/64=KDF).
+/// BLAKE3 7-round block compression (`flags`: 1=START, 2=END, 4=PARENT, 8=ROOT, 32/64=KDF).
 local cp_b3_compress(cv: [int], m: [int], ctr: int, blen: int, flags: int) -> [int] {
-  iv = cp_b3_iv();
-  st0: [int] = [
-    cp_get(cv, 0), cp_get(cv, 1), cp_get(cv, 2), cp_get(cv, 3),
-    cp_get(cv, 4), cp_get(cv, 5), cp_get(cv, 6), cp_get(cv, 7),
-    cp_get(iv, 0), cp_get(iv, 1), cp_get(iv, 2), cp_get(iv, 3),
-    cp_u32(ctr), cp_u32(shr(ctr, 32)), cp_u32(blen), cp_u32(flags),
-  ];
-  perm = cp_b3_perm();
+  iv = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A];
+  st0 = for i in 0..<16 {
+    if i < 8 then cp_get(cv, i) else if i < 12 then cp_get(iv, i - 8) else if i == 12 then cp_u32(
+      ctr,
+    ) else if i == 13 then cp_u32(shr(ctr, 32)) else if i == 14 then cp_u32(blen) else cp_u32(flags)
+  };
+  perm = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
   lp = loop r {
     initial .st = st0;
-    initial .mw = m;
+    initial mw = m;
     while r < 7;
     st' = cp_b3_round(st, mw);
-    mw' = if r < 6 { for i in 0..<16 { cp_get(mw, cp_get(perm, i)) } } else { mw };
+    if r < 6 {
+      mw' = for i in 0..<16 { cp_get(mw, cp_get(perm, i)) };
+    };
   };
   for i in 0..<8 { cp_u32(bitXor(cp_get(lp.st, i), cp_get(lp.st, i + 8))) }
 }
 
-local cp_b3_words(msg: [int], start: int, end_pos: int) -> [int] {
-  for w in 0..<16 {
-    base = start + w * 4;
-    b0 = if base < end_pos { bitAnd(cp_get(msg, base), 255) } else { 0 };
-    b1 = if base + 1 < end_pos { bitAnd(cp_get(msg, base + 1), 255) } else { 0 };
-    b2 = if base + 2 < end_pos { bitAnd(cp_get(msg, base + 2), 255) } else { 0 };
-    b3 = if base + 3 < end_pos { bitAnd(cp_get(msg, base + 3), 255) } else { 0 };
-    bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
-  }
-}
+/// Loads up to 64 bytes from `msg[start..end_pos]` into 16 little-endian 32-bit words.
+local cp_b3_words(msg: [int], start: int, end_pos: int) -> [int] = for w in 0..<16 {
+  b = start + w * 4;
+  b0 = if b < end_pos then bitAnd(cp_get(msg, b), 255) else 0;
+  b1 = if b + 1 < end_pos then bitAnd(cp_get(msg, b + 1), 255) else 0;
+  b2 = if b + 2 < end_pos then bitAnd(cp_get(msg, b + 2), 255) else 0;
+  b3 = if b + 3 < end_pos then bitAnd(cp_get(msg, b + 3), 255) else 0;
+  bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+};
 
-local cp_b3_chunk(msg: [int], start: int, end_pos: int, idx: int, key_cv: [int], base_flags: int, is_root: bool) -> [int] {
-  clen = end_pos - start;
-  n_blocks = if clen == 0 { 1 } else { (clen + 63) div 64 };
+/// Compresses one `<= 1024`-byte BLAKE3 leaf chunk (`end_f`: `10` if root else `2`).
+local cp_b3_chunk(msg: [int], start: int, end_pos: int, idx: int, kcv: [int], bf: int, end_f: int) -> [int] {
+  n_blk = if end_pos == start then 1 else (end_pos - start + 63) div 64;
   loop b {
-    initial .cv = key_cv;
-    while b < n_blocks;
+    initial .cv = kcv;
+    while b < n_blk;
     bs = start + b * 64;
-    be = if bs + 64 < end_pos { bs + 64 } else { end_pos };
-    f0 = if b == 0 { 1 } else { 0 };
-    f1 = if b + 1 == n_blocks { 2 } else { 0 };
-    f2 = if is_root && b + 1 == n_blocks { 8 } else { 0 };
-    cv' = cp_b3_compress(cv, cp_b3_words(msg, bs, be), idx, be - bs, bitOr(base_flags, bitOr(bitOr(f0, f1), f2)));
+    be = if bs + 64 < end_pos then bs + 64 else end_pos;
+    fl = bitOr(bf, (if b == 0 then 1 else 0) + (if b + 1 == n_blk then end_f else 0));
+    cv' = cp_b3_compress(cv, cp_b3_words(msg, bs, be), idx, be - bs, fl);
   }.cv
 }
 
-local cp_b3_pair(left: [int], right: [int]) -> [int] {
-  for i in 0..<16 { if i < 8 { cp_get(left, i) } else { cp_get(right, i - 8) } }
+/// Compresses Merkle parent block `(st[d-1], c)` with flags [f].
+local cp_b3_par(st: [int], d: int, c: [int], k: [int], f: int) -> [int] {
+  blk = for i in 0..<16 { if i < 8 then cp_get(st, (d - 1) * 8 + i) else cp_get(c, i - 8) };
+  cp_b3_compress(k, blk, 0, 64, f)
 }
 
-local cp_b3_stack_push(stack: [int], depth: int, cv: [int]) -> [int] {
-  loop i {
-    initial .st = stack;
-    while i < 8;
-    pos = depth * 8 + i;
-    st' = if pos < st.len() { cp_set(st, pos, cp_get(cv, i)) } else { st.push(cp_get(cv, i)) };
-  }.st
-}
+/// Writes 8-word [cv] at [depth] in flat Merkle [stack].
+local cp_b3_stack_push(stack: [int], depth: int, cv: [int]) -> [int] = loop i {
+  initial .st = stack;
+  while i < 8;
+  pos = depth * 8 + i;
+  st' = if pos < st.len() then cp_set(st, pos, cp_get(cv, i)) else st.push(cp_get(cv, i));
+}.st;
 
 /// Single-chunk or Merkle-tree BLAKE3-256 returning 8 little-endian 32-bit digest words.
-local cp_b3_hash_words(msg: [int], key_cv: [int], base_flags: int) -> [int] {
+local cp_b3_hash_words(msg: [int], kcv: [int], bf: int) -> [int] {
   n = msg.len();
-  if n <= 1024 {
-    cp_b3_chunk(msg, 0, n, 0, key_cv, base_flags, true)
-  } else {
-    n_chunks = (n + 1023) div 1024;
+  if n <= 1024 { cp_b3_chunk(msg, 0, n, 0, kcv, bf, 10) } else {
+    n_ch = (n + 1023) div 1024;
     chunks = loop c {
       initial .stack: [int] = [];
       initial .depth = 0;
-      initial .last_cv = key_cv;
-      while c < n_chunks;
+      initial .last_cv = kcv;
+      while c < n_ch;
       cs = c * 1024;
-      ce = if cs + 1024 < n { cs + 1024 } else { n };
-      cv0 = cp_b3_chunk(msg, cs, ce, c, key_cv, base_flags, false);
-      if c + 1 == n_chunks {
+      cv0 = cp_b3_chunk(msg, cs, if cs + 1024 < n then cs + 1024 else n, c, kcv, bf, 2);
+      if c + 1 == n_ch {
         last_cv' = cv0;
       } else {
-        merged = loop {
-          initial .cur = cv0; initial .d = depth; initial .rem = c + 1;
+        m = loop {
+          initial .cur = cv0;
+          initial .d = depth;
+          initial rem = c + 1;
           while bitAnd(rem, 1) == 0 && d > 0;
-          left = for i in 0..<8 { cp_get(stack, (d - 1) * 8 + i) };
-          cur' = cp_b3_compress(key_cv, cp_b3_pair(left, cur), 0, 64, bitOr(base_flags, 4));
-          d' = d - 1; rem' = shr(rem, 1);
+          cur' = cp_b3_par(stack, d, cur, kcv, bitOr(bf, 4));
+          d' = d - 1;
+          rem' = shr(rem, 1);
         };
-        stack' = cp_b3_stack_push(stack, merged.d, merged.cur);
-        depth' = merged.d + 1; last_cv' = merged.cur;
-      }
+        stack' = cp_b3_stack_push(stack, m.d, m.cur);
+        depth' = m.d + 1;
+        last_cv' = m.cur;
+      };
     };
     loop {
-      initial .cur = chunks.last_cv; initial .d = chunks.depth;
+      initial .cur = chunks.last_cv;
+      initial d = chunks.depth;
       while d > 0;
-      left = for i in 0..<8 { cp_get(chunks.stack, (d - 1) * 8 + i) };
-      pf = if d == 1 { bitOr(base_flags, 12) } else { bitOr(base_flags, 4) };
-      cur' = cp_b3_compress(key_cv, cp_b3_pair(left, cur), 0, 64, pf);
+      cur' = cp_b3_par(chunks.stack, d, cur, kcv, bitOr(bf, if d == 1 then 12 else 4));
       d' = d - 1;
     }.cur
   }
 }
 
-local cp_hex_nibble(n: int) -> int = if n < 10 { 48 + n } else { 87 + n };
+/// Maps bounded nibble [n] (`0..=15`) to its lowercase ASCII hex byte.
+local cp_hex_nibble(n: int[0..=15]) -> int = if n < 10 then 48 + n else 87 + n;
 
-local cp_words_to_hex(words: [int]) -> [int] {
-  loop i {
-    initial .out: [int] = [];
-    while i < 8;
-    w = cp_get(words, i);
-    b0 = bitAnd(w, 255); b1 = bitAnd(shr(w, 8), 255);
-    b2 = bitAnd(shr(w, 16), 255); b3 = bitAnd(shr(w, 24), 255);
-    out' = out.push(cp_hex_nibble(shr(b0, 4))).push(cp_hex_nibble(bitAnd(b0, 15)))
-      .push(cp_hex_nibble(shr(b1, 4))).push(cp_hex_nibble(bitAnd(b1, 15)))
-      .push(cp_hex_nibble(shr(b2, 4))).push(cp_hex_nibble(bitAnd(b2, 15)))
-      .push(cp_hex_nibble(shr(b3, 4))).push(cp_hex_nibble(bitAnd(b3, 15)));
-  }.out
-}
+/// Appends little-endian 64-bit integer [v] to [buf].
+local cp_push_u64_le(buf: [int], v: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < 8;
+  out' = out.push(bitAnd(shr(v, i * 8), 255));
+}.out;
 
-local cp_push_u64_le(buf: [int], v: int) -> [int] {
-  buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255))
-    .push(bitAnd(shr(v, 16), 255)).push(bitAnd(shr(v, 24), 255))
-    .push(bitAnd(shr(v, 32), 255)).push(bitAnd(shr(v, 40), 255))
-    .push(bitAnd(shr(v, 48), 255)).push(bitAnd(shr(v, 56), 255))
-}
-
-local cp_append_bytes(dst: [int], src: [int]) -> [int] {
-  loop i {
-    initial .out = dst;
-    while i < src.len();
-    out' = out.push(cp_get(src, i));
-  }.out
-}
+/// Appends all bytes of [src] onto [dst] in-place.
+local cp_append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len();
+  out' = out.push(cp_get(src, i));
+}.out;
 
 /// Computes exact framed BLAKE3-256 package byte-tree digest matching
 /// `zed_resolve::hash_package_byte_entries` for a single-file pure package.
 cp_pkg_bytes_hex(rel_path: [int], content: [int]) -> [int] {
-  // Domain::Source context string `"zed.domain.source.v1"`.
-  ctx: [int] = [122, 101, 100, 46, 100, 111, 109, 97, 105, 110, 46, 115, 111, 117, 114, 99, 101, 46, 118, 49];
-  key_cv = cp_b3_hash_words(ctx, cp_b3_iv(), 32);
-  p0 = cp_push_u64_le([1, 0xB1, 5], 1).push(3).push(0).push(10);
-  p1 = cp_append_bytes(cp_push_u64_le(p0, rel_path.len()), rel_path).push(9);
-  payload = cp_append_bytes(cp_push_u64_le(p1, content.len()), content);
-  cp_words_to_hex(cp_b3_hash_words(payload, key_cv, 64))
-}
-
-local cp_is_lower_hex(b: int) -> bool = (b >= 48 && b <= 57) || (b >= 97 && b <= 102);
-
-local cp_slice_eq(a: [int], a_off: int, b: [int], b_off: int, len: int) -> bool {
+  iv = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19];
+  ctx = [122, 101, 100, 46, 100, 111, 109, 97, 105, 110, 46, 115, 111, 117, 114, 99, 101, 46, 118, 49];
+  kcv = cp_b3_hash_words(ctx, iv, 32);
+  p0 = cp_push_u64_le([1, 0xB1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 10], rel_path.len());
+  p1 = cp_append_bytes(p0, rel_path).push(9);
+  words = cp_b3_hash_words(cp_append_bytes(cp_push_u64_le(p1, content.len()), content), kcv, 64);
   loop i {
-    initial .ok = true;
-    while i < len && ok;
-    ok' = cp_get(a, a_off + i) == cp_get(b, b_off + i);
-  }.ok
+    initial .out: [int] = [];
+    while i < 32;
+    b = bitAnd(shr(cp_get(words, i div 4), i mod 4 * 8), 255);
+    out' = out.push(cp_hex_nibble(shr(b, 4))).push(cp_hex_nibble(bitAnd(b, 15)));
+  }.out
 }
 
-local cp_hash_slice(v: [int], start: int, end_pos: int) -> int {
-  loop i {
-    initial .h = 2199023255579;
-    while i < end_pos - start;
-    c = bitAnd(cp_get(v, start + i), 255);
-    h' = bitAnd(bitXor(h, c) * 1000003 + 1469598103, cp_mask42());
-  }.h
-}
+/// Compares `a[a_off..a_off+len]` with `b[b_off..b_off+len]`.
+local cp_slice_eq(a: [int], a_off: int, b: [int], b_off: int, len: int) -> bool = loop i {
+  initial .ok = true;
+  while i < len && ok;
+  ok' = cp_get(a, a_off + i) == cp_get(b, b_off + i);
+}.ok;
+
+/// Computes a deterministic 42-bit rolling hash of `v[start..end_pos]`.
+local cp_hash_slice(v: [int], start: int, end_pos: int) -> int = loop i {
+  initial .h = 2199023255579;
+  while i < end_pos - start;
+  h' = bitAnd(bitXor(h, bitAnd(cp_get(v, start + i), 255)) * 1000003 + 1469598103, 4398046511103);
+}.h;
 
 /// Parsed `zed.pins` manifest indexed in an open-addressed hash table.
 struct CpPinList {
-  status: int, count: int, qual_count: int,
-  kind_hashes: [int], key_hashes: [int], hex_starts: [int],
-  k_starts: [int], key_lens: [int], ht: [int], mask: int,
+  status: int,
+  count: int,
+  qual_count: int,
+  kind_hashes: [int],
+  key_hashes: [int],
+  hex_starts: [int],
+  k_starts: [int],
+  key_lens: [int],
+  ht: [int],
+  mask: int,
 }
 
-local cp_find_byte(v: [int], start: int, end_pos: int, target: int) -> int =
-  loop { initial .p = start; while p < end_pos && cp_get(v, p) != target; p' = p + 1; }.p;
-
-local cp_validate_hex64(v: [int], start: int) -> bool =
-  loop i { initial .ok = true; while i < 64 && ok; ok' = cp_is_lower_hex(cp_get(v, start + i)); }.ok;
-
-local cp_count_lines(raw: [int]) -> int =
-  loop i { initial .c = 1; while i < raw.len(); c' = if cp_get(raw, i) == 10 { c + 1 } else { c }; }.c;
-
-local cp_next_pow2(n: int) -> int =
-  loop { initial .p = 8; while p < n; p' = p * 2; }.p;
-
-local cp_ht_slot(kh: int, keyh: int, mask: int) -> int =
-  bitAnd(bitXor(kh, keyh * 31), mask);
+/// Finds first offset `>= start` in `v[start..end_pos]` equal to [target], or [end_pos].
+local cp_find_byte(v: [int], start: int, end_pos: int, target: int) -> int = loop {
+  initial .p = start;
+  while p < end_pos && cp_get(v, p) != target;
+  p' = p + 1;
+}.p;
 
 /// Single parsed `zed.pins` entry line.
 struct CpLineRes { status: int, has_at: bool, kh: int, keyh: int, k_start: int, hex_start: int, key_len: int }
 
 /// Parses `<kind> <hex64> <key[@hash8]>`: `-11` malformed, `-12` bad hex64, `-14` qualifier mismatch.
-local cp_parse_one_line(raw: [int], pos: int, line_end: int) -> CpLineRes {
-  sp1 = cp_find_byte(raw, pos, line_end, 32);
-  sp2 = if sp1 + 1 <= line_end { cp_find_byte(raw, sp1 + 1, line_end, 32) } else { line_end };
-  sp3 = if sp2 + 1 <= line_end { cp_find_byte(raw, sp2 + 1, line_end, 32) } else { line_end };
-  if sp1 == pos || sp1 >= line_end || sp2 >= line_end || sp2 + 1 >= line_end || sp3 < line_end {
-    CpLineRes(status: -11, has_at: false, kh: 0, keyh: 0, k_start: 0, hex_start: 0, key_len: 0)
-  } else if sp2 - (sp1 + 1) != 64 || !cp_validate_hex64(raw, sp1 + 1) {
-    CpLineRes(status: -12, has_at: false, kh: 0, keyh: 0, k_start: 0, hex_start: 0, key_len: 0)
-  } else {
-    ks = sp2 + 1;
-    at_pos = cp_find_byte(raw, ks, line_end, 64);
-    has_at = at_pos < line_end;
-    q_ok = if !has_at { true } else {
-      at_pos > ks && line_end - (at_pos + 1) == 8 && cp_slice_eq(raw, sp1 + 1, raw, at_pos + 1, 8)
-    };
-    if !q_ok {
-      CpLineRes(status: -14, has_at: has_at, kh: 0, keyh: 0, k_start: 0, hex_start: 0, key_len: 0)
-    } else {
-      CpLineRes(
-        status: 0, has_at: has_at,
-        kh: cp_hash_slice(raw, pos, sp1), keyh: cp_hash_slice(raw, ks, line_end),
-        k_start: pos, hex_start: sp1 + 1, key_len: line_end - ks,
-      )
-    }
-  }
+local cp_parse_one_line(raw: [int], pos: int, le: int) -> CpLineRes {
+  sp1 = cp_find_byte(raw, pos, le, 32);
+  sp2 = if sp1 + 1 <= le then cp_find_byte(raw, sp1 + 1, le, 32) else le;
+  sp3 = if sp2 + 1 <= le then cp_find_byte(raw, sp2 + 1, le, 32) else le;
+  hex_ok = sp2 - (sp1 + 1) == 64
+    && loop i {
+      initial .ok = true;
+      while i < 64 && ok;
+      ok' = cp_get(raw, sp1 + 1 + i) is int[48..=57, 97..=102];
+    }.ok;
+  ks = sp2 + 1;
+  at = cp_find_byte(raw, ks, le, 64);
+  has_at = at < le;
+  q_ok = !has_at || at > ks && le - (at + 1) == 8 && cp_slice_eq(raw, sp1 + 1, raw, at + 1, 8);
+  malf = sp1 == pos || sp2 + 1 >= le || sp3 < le;
+  bad = if malf then -11 else if !hex_ok then -12 else if !q_ok then -14 else 0;
+  z = bad == 0;
+  ha = (z || bad == -14) && has_at;
+  kh = if z then cp_hash_slice(raw, pos, sp1) else 0;
+  keyh = if z then cp_hash_slice(raw, ks, le) else 0;
+  k_start = if z then pos else 0;
+  hex_start = if z then sp1 + 1 else 0;
+  key_len = if z then le - ks else 0;
+  CpLineRes(status: bad, has_at: ha, kh:, keyh:, k_start:, hex_start:, key_len:)
 }
 
 /// Probes open-addressed hash table in `O(1)`; returns empty slot `>= 0` or `-1` on exact duplicate.
-local cp_ht_probe_slot(
-  ht: [int], mask: int, khs: [int], keys: [int], raw: [int],
-  hstarts: [int], k_starts: [int], key_lens: [int], r: CpLineRes, p: int, steps: int,
+local cp_ht_probe(
+  ht: [int],
+  m: int,
+  kh: [int],
+  ky: [int],
+  raw: [int],
+  hs: [int],
+  ks: [int],
+  kl: [int],
+  r: CpLineRes,
+  p: int,
+  s: int,
 ) -> int {
   idx = cp_get(ht, p);
-  if idx == -1 {
-    p
-  } else if steps > mask {
-    -1
-  } else {
-    hs = cp_get(hstarts, idx);
-    ks_i = cp_get(k_starts, idx);
-    kl_r = (r.hex_start - 1) - r.k_start;
-    same = cp_get(khs, idx) == r.kh && cp_get(keys, idx) == r.keyh
-      && (hs - 1) - ks_i == kl_r && cp_get(key_lens, idx) == r.key_len
-      && cp_slice_eq(raw, ks_i, raw, r.k_start, kl_r)
-      && cp_slice_eq(raw, hs + 65, raw, r.hex_start + 65, r.key_len);
-    if same { -1 } else {
-      cp_ht_probe_slot(ht, mask, khs, keys, raw, hstarts, k_starts, key_lens, r, bitAnd(p + 1, mask), steps + 1)
-    }
+  if idx == -1 { p } else if s > m { -1 } else {
+    h0 = cp_get(hs, idx);
+    k0 = cp_get(ks, idx);
+    kr = r.hex_start - 1 - r.k_start;
+    s1 = cp_get(kh, idx) == r.kh && cp_get(ky, idx) == r.keyh && h0 - 1 - k0 == kr;
+    s2 = s1 && cp_get(kl, idx) == r.key_len && cp_slice_eq(raw, k0, raw, r.k_start, kr);
+    same = s2 && cp_slice_eq(raw, h0 + 65, raw, r.hex_start + 65, r.key_len);
+    if same then -1 else cp_ht_probe(ht, m, kh, ky, raw, hs, ks, kl, r, bitAnd(p + 1, m), s + 1)
   }
 }
+
+/// Computes power-of-two hash table capacity for newline-delimited [raw].
+local cp_ht_cap(raw: [int]) -> int = loop i {
+  initial c = 1;
+  initial .p = 8;
+  while i < raw.len();
+  nc = c + (if cp_get(raw, i) == 10 then 1 else 0);
+  c' = nc;
+  if p < nc * 2 + 2 {
+    p' = p * 2;
+  };
+}.p;
 
 /// Parses a canonical `zed.pins` byte buffer in `O(N)` using open-addressed dedup with raw-byte checks.
 cp_parse_pins(raw: [int]) -> CpPinList {
   n = raw.len();
-  cap = cp_next_pow2(cp_count_lines(raw) * 2 + 2);
-  mask = cap - 1;
-  init_ht = for _ in 0..<cap { -1 };
+  cap = cp_ht_cap(raw);
+  m = cap - 1;
   lp = loop {
-    initial .pos = 0; initial .status = 0; initial .qual_count = 0;
-    initial .khs: [int] = []; initial .keys: [int] = []; initial .hstarts: [int] = [];
-    initial .k_starts: [int] = []; initial .key_lens: [int] = []; initial .ht = init_ht;
+    initial pos = 0;
+    initial .status = 0;
+    initial .qc = 0;
+    initial .kh: [int] = [];
+    initial .ky: [int] = [];
+    initial .hs: [int] = [];
+    initial .ks: [int] = [];
+    initial .kl: [int] = [];
+    initial .ht = for _ in 0..<cap { -1 };
     while pos < n && status == 0;
     nl = cp_find_byte(raw, pos, n, 10);
-    line_end = if nl > pos && cp_get(raw, nl - 1) == 13 { nl - 1 } else { nl };
-    next_pos = if nl < n { nl + 1 } else { n };
-    if line_end == pos && next_pos == n {
-      pos' = next_pos;
-    } else {
-      r = cp_parse_one_line(raw, pos, line_end);
-      slot = if r.status == 0 {
-        cp_ht_probe_slot(ht, mask, khs, keys, raw, hstarts, k_starts, key_lens, r, cp_ht_slot(r.kh, r.keyh, mask), 0)
-      } else { -1 };
-      ok = r.status == 0 && slot >= 0;
-      idx = khs.len();
-      pos' = next_pos;
-      status' = if r.status != 0 { r.status } else if slot < 0 { -13 } else { 0 };
-      qual_count' = if ok && r.has_at { qual_count + 1 } else { qual_count };
-      khs' = if ok { khs.push(r.kh) } else { khs };
-      keys' = if ok { keys.push(r.keyh) } else { keys };
-      hstarts' = if ok { hstarts.push(r.hex_start) } else { hstarts };
-      k_starts' = if ok { k_starts.push(r.k_start) } else { k_starts };
-      key_lens' = if ok { key_lens.push(r.key_len) } else { key_lens };
-      ht' = if ok { cp_set(ht, slot, idx) } else { ht };
-    }
+    le = if nl > pos && cp_get(raw, nl - 1) == 13 then nl - 1 else nl;
+    np = if nl < n then nl + 1 else n;
+    pos' = np;
+    if !(le == pos && np == n) {
+      r = cp_parse_one_line(raw, pos, le);
+      p0 = bitAnd(bitXor(r.kh, r.keyh * 31), m);
+      slot = if r.status == 0 then cp_ht_probe(ht, m, kh, ky, raw, hs, ks, kl, r, p0, 0) else -1;
+      if r.status != 0 {
+        status' = r.status;
+      } else if slot < 0 {
+        status' = -13;
+      } else {
+        qc' = qc + (if r.has_at then 1 else 0);
+        kh' = kh.push(r.kh);
+        ky' = ky.push(r.keyh);
+        hs' = hs.push(r.hex_start);
+        ks' = ks.push(r.k_start);
+        kl' = kl.push(r.key_len);
+        ht' = cp_set(ht, slot, kh.len());
+      };
+    };
   };
   CpPinList(
-    status: lp.status, count: lp.khs.len(), qual_count: lp.qual_count,
-    kind_hashes: lp.khs, key_hashes: lp.keys, hex_starts: lp.hstarts,
-    k_starts: lp.k_starts, key_lens: lp.key_lens, ht: lp.ht, mask: mask,
+    status: lp.status,
+    count: lp.kh.len(),
+    qual_count: lp.qc,
+    kind_hashes: lp.kh,
+    key_hashes: lp.ky,
+    hex_starts: lp.hs,
+    k_starts: lp.ks,
+    key_lens: lp.kl,
+    ht: lp.ht,
+    mask: m,
   )
 }
 
-local cp_find_pin_tail(
-  pins: CpPinList, raw: [int], kind_b: [int], key_b: [int],
-  kind_h: int, key_h: int, p: int, steps: int,
-) -> int {
-  idx = cp_get(pins.ht, p);
-  if idx == -1 || steps > pins.mask {
-    -1
-  } else {
-    hs = cp_get(pins.hex_starts, idx);
-    ks_i = cp_get(pins.k_starts, idx);
-    same = cp_get(pins.kind_hashes, idx) == kind_h && cp_get(pins.key_hashes, idx) == key_h
-      && (hs - 1) - ks_i == kind_b.len() && cp_get(pins.key_lens, idx) == key_b.len()
-      && cp_slice_eq(raw, ks_i, kind_b, 0, kind_b.len())
-      && cp_slice_eq(raw, hs + 65, key_b, 0, key_b.len());
-    if same { hs } else {
-      cp_find_pin_tail(pins, raw, kind_b, key_b, kind_h, key_h, bitAnd(p + 1, pins.mask), steps + 1)
-    }
+/// Tail-recursive linear-probing lookup in [pl] for `("bytes", yb)`.
+local cp_find_tail(pl: CpPinList, raw: [int], kb: [int], yb: [int], kh: int, yh: int, p: int, s: int) -> int {
+  idx = cp_get(pl.ht, p);
+  if idx == -1 || s > pl.mask { -1 } else {
+    hs = cp_get(pl.hex_starts, idx);
+    k0 = cp_get(pl.k_starts, idx);
+    s1 = cp_get(pl.kind_hashes, idx) == kh && cp_get(pl.key_hashes, idx) == yh && hs - 1 - k0 == 5;
+    s2 = s1 && cp_get(pl.key_lens, idx) == yb.len() && cp_slice_eq(raw, k0, kb, 0, 5);
+    same = s2 && cp_slice_eq(raw, hs + 65, yb, 0, yb.len());
+    if same then hs else cp_find_tail(pl, raw, kb, yb, kh, yh, bitAnd(p + 1, pl.mask), s + 1)
   }
 }
 
-local cp_find_pin_hex_start(pins: CpPinList, raw: [int], kind_b: [int], key_b: [int]) -> int {
-  kh = cp_hash_slice(kind_b, 0, kind_b.len());
-  keyh = cp_hash_slice(key_b, 0, key_b.len());
-  cp_find_pin_tail(pins, raw, kind_b, key_b, kh, keyh, cp_ht_slot(kh, keyh, pins.mask), 0)
+/// Looks up `("bytes", key_b)` in [pins], returning hex digest start offset or `-1`.
+local cp_find_bytes_pin(pins: CpPinList, raw: [int], key_b: [int]) -> int {
+  kb = [98, 121, 116, 101, 115];
+  kh = cp_hash_slice(kb, 0, 5);
+  yh = cp_hash_slice(key_b, 0, key_b.len());
+  cp_find_tail(pins, raw, kb, key_b, kh, yh, bitAnd(bitXor(kh, yh * 31), pins.mask), 0)
 }
 
 /// Verdict of diamond coexistence verification on a `zed.pins` lockfile.
 struct CpDiamondVerdict { status: int, entries: int, qualified: int, coexisting: int, digest_w0: int }
 
-/// Verifies a diamond dependency lockfile where two distinct pure versions of
-/// a transitive package (`pkg@hashA`, `pkg@hashB`) coexist in one `zed.pins`.
+/// Verifies a diamond dependency lockfile where two distinct pure versions of a transitive package
+/// (`pkg@hashA`, `pkg@hashB`) coexist in one `zed.pins`.
 ///
 /// Status: `0=OK`, `-15` digest tamper, `-16` unpinned dep, `-17` FFI conflict, `-18` identical hashes.
 cp_verify_diamond_pins(
-  pins_raw: [int], key_a: [int], rel_a: [int], bytes_a: [int], ffi_a: bool,
-  key_b: [int], rel_b: [int], bytes_b: [int], ffi_b: bool,
+  pins_raw: [int],
+  key_a: [int],
+  rel_a: [int],
+  bytes_a: [int],
+  ffi_a: bool,
+  key_b: [int],
+  rel_b: [int],
+  bytes_b: [int],
+  ffi_b: bool,
 ) -> CpDiamondVerdict {
-  parsed = cp_parse_pins(pins_raw);
-  if parsed.status != 0 {
-    CpDiamondVerdict(status: parsed.status, entries: 0, qualified: 0, coexisting: 0, digest_w0: 0)
-  } else if ffi_a || ffi_b {
-    CpDiamondVerdict(status: -17, entries: parsed.count, qualified: parsed.qual_count, coexisting: 0, digest_w0: 0)
+  p = cp_parse_pins(pins_raw);
+  if p.status != 0 {
+    CpDiamondVerdict(status: p.status, entries: 0, qualified: 0, coexisting: 0, digest_w0: 0)
   } else {
-    bytes_kind = [98, 121, 116, 101, 115];
-    off_a = cp_find_pin_hex_start(parsed, pins_raw, bytes_kind, key_a);
-    off_b = cp_find_pin_hex_start(parsed, pins_raw, bytes_kind, key_b);
-    if off_a < 0 || off_b < 0 {
-      CpDiamondVerdict(status: -16, entries: parsed.count, qualified: parsed.qual_count, coexisting: 0, digest_w0: 0)
-    } else {
-      hex_a = cp_pkg_bytes_hex(rel_a, bytes_a);
-      hex_b = cp_pkg_bytes_hex(rel_b, bytes_b);
-      if !cp_slice_eq(pins_raw, off_a, hex_a, 0, 64) || !cp_slice_eq(pins_raw, off_b, hex_b, 0, 64) {
-        CpDiamondVerdict(status: -15, entries: parsed.count, qualified: parsed.qual_count, coexisting: 0, digest_w0: 0)
-      } else if cp_slice_eq(hex_a, 0, hex_b, 0, 64) {
-        CpDiamondVerdict(status: -18, entries: parsed.count, qualified: parsed.qual_count, coexisting: 0, digest_w0: 0)
-      } else {
-        dw = bitXor(cp_hash_slice(hex_a, 0, 64), cp_hash_slice(hex_b, 0, 64));
-        CpDiamondVerdict(status: 0, entries: parsed.count, qualified: parsed.qual_count, coexisting: 2, digest_w0: dw)
-      }
-    }
+    oa = if ffi_a || ffi_b then -1 else cp_find_bytes_pin(p, pins_raw, key_a);
+    ob = if oa < 0 then -1 else cp_find_bytes_pin(p, pins_raw, key_b);
+    ha = if ob < 0 then [] else cp_pkg_bytes_hex(rel_a, bytes_a);
+    hb = if ob < 0 then [] else cp_pkg_bytes_hex(rel_b, bytes_b);
+    bad_dig = !cp_slice_eq(pins_raw, oa, ha, 0, 64) || !cp_slice_eq(pins_raw, ob, hb, 0, 64);
+    st = if ffi_a || ffi_b then -17 else if oa < 0
+      || ob < 0 then -16 else if bad_dig then -15 else if cp_slice_eq(ha, 0, hb, 0, 64) then -18 else 0;
+    co = if st == 0 then 2 else 0;
+    dw = if st == 0 then bitXor(cp_hash_slice(ha, 0, 64), cp_hash_slice(hb, 0, 64)) else 0;
+    CpDiamondVerdict(status: st, entries: p.count, qualified: p.qual_count, coexisting: co, digest_w0: dw)
   }
 }
 
-/// Maps negative pin-parser and diamond-verification status codes to typed failure atoms.
-cp_status_to_atom(status: int) -> int | #pinMalformedLine | #pinInvalidDigest | #pinDuplicateEntry | #pinHashQualifierMismatch | #pinDigestMismatch | #pinUnpinnedDep | #pinFfiSymbolConflict | #pinLinkCollision =
-  if status >= 0 { status } else if status == -11 { #pinMalformedLine }
-  else if status == -12 { #pinInvalidDigest } else if status == -13 { #pinDuplicateEntry }
-  else if status == -14 { #pinHashQualifierMismatch } else if status == -15 { #pinDigestMismatch }
-  else if status == -16 { #pinUnpinnedDep } else if status == -17 { #pinFfiSymbolConflict }
-  else { #pinLinkCollision };
+/// Failure atoms emitted by [`cp_status_to_atom`].
+type CpPinError = #pinMalformedLine
+  | #pinInvalidDigest
+  | #pinDuplicateEntry
+  | #pinHashQualifierMismatch
+  | #pinDigestMismatch
+  | #pinUnpinnedDep
+  | #pinFfiSymbolConflict
+  | #pinLinkCollision;
 
-// --- O(1) Open-Addressed Hash-Scoped Pin Table & Real Parser Benchmarks ---
+/// Maps negative pin-parser and diamond-verification status codes to typed failure atoms.
+cp_status_to_atom(status: int) -> int | CpPinError = if status >= 0 then status else match status {
+  -11 -> #pinMalformedLine,
+  -12 -> #pinInvalidDigest,
+  -13 -> #pinDuplicateEntry,
+  -14 -> #pinHashQualifierMismatch,
+  -15 -> #pinDigestMismatch,
+  -16 -> #pinUnpinnedDep,
+  -17 -> #pinFfiSymbolConflict,
+  _ -> #pinLinkCollision,
+};
 
 /// Builds an open-addressed `(keys, vals)` pin table of power-of-two capacity `cap`.
 cp_pin_table_build(cap: int, count: int) -> ([int], [int]) {
@@ -403,59 +413,62 @@ cp_pin_table_build(cap: int, count: int) -> ([int], [int]) {
     initial .vs = for _ in 0..<cap { 0 };
     while i < count;
     k = i * 2654435 + 17;
-    slot = loop {
-      initial .p = bitAnd(k, mask); initial .steps = 0;
+    slot = loop steps {
+      initial .p = bitAnd(k, mask);
       while cp_get(ks, p) != -1 && cp_get(ks, p) != k && steps <= mask;
-      p' = bitAnd(p + 1, mask); steps' = steps + 1;
+      p' = bitAnd(p + 1, mask);
     }.p;
     ks' = cp_set(ks, slot, k);
-    vs' = cp_set(vs, slot, bitAnd(k * 31 + i, cp_mask42()));
+    vs' = cp_set(vs, slot, bitAnd(k * 31 + i, 4398046511103));
   };
   (lp.ks, lp.vs)
 }
 
-local cp_o1_probe_tail(ks: [int], vs: [int], mask: int, k: int, p: int, steps: int) -> int {
-  cur = cp_get(ks, p);
-  if cur == k { cp_get(vs, p) } else if cur == -1 || steps > mask { -1 }
-  else { cp_o1_probe_tail(ks, vs, mask, k, bitAnd(p + 1, mask), steps + 1) }
+/// Tail-recursive `O(1)` linear-probe lookup returning value or `-1`.
+local cp_o1p(ks: [int], vs: [int], m: int, k: int, p: int, s: int) -> int {
+  c = cp_get(ks, p);
+  if c == k then cp_get(vs, p) else if c == -1 || s > m then -1 else cp_o1p(
+    ks,
+    vs,
+    m,
+    k,
+    bitAnd(p + 1, m),
+    s + 1,
+  )
 }
 
-local cp_o1_batch_tail(ks: [int], vs: [int], mask: int, count: int, r: int, acc: int) -> int =
-  if r <= 0 { acc } else {
-    idx = ((r * 97) mod count) else #divByZero -> 0;
-    k = idx * 2654435 + 17;
-    v = cp_o1_probe_tail(ks, vs, mask, k, bitAnd(k, mask), 0);
-    cp_o1_batch_tail(ks, vs, mask, count, r - 1, bitAnd(acc + v, cp_mask42()))
-  };
+/// Tail-recursive `O(1)` lookup batch driver.
+local cp_o1b(ks: [int], vs: [int], m: int, cnt: int, r: int, acc: int) -> int = if r <= 0 { acc } else {
+  k = (r * 97 mod cnt else #divByZero -> 0) * 2654435 + 17;
+  cp_o1b(ks, vs, m, cnt, r - 1, bitAnd(acc + cp_o1p(ks, vs, m, k, bitAnd(k, m), 0), 4398046511103))
+};
 
 /// `O(1)` lookup batch over the open-addressed pin table (used for PMU scaling checks).
-cp_pin_table_lookup_o1(ks: [int], vs: [int], mask: int, count: int, reps: int) -> int =
-  if count <= 0 { 0 } else { cp_o1_batch_tail(ks, vs, mask, count, reps, 0) };
+cp_pin_table_lookup_o1(ks: [int], vs: [int], mask: int, count: int, reps: int) -> int = if count
+  <= 0 then 0 else cp_o1b(ks, vs, mask, count, reps, 0);
 
-local cp_lin_scan_tail(ks: [int], target: int, i: int, n: int, acc: int) -> int =
-  if i >= n { acc } else {
-    cp_lin_scan_tail(ks, target, i + 1, n, if cp_get(ks, i) == target { acc + 1 } else { acc })
-  };
+/// Tail-recursive linear scan helper for [`cp_pin_linear_scan_neg`].
+local cp_ls(ks: [int], t: int, i: int, n: int, a: int) -> int = if i >= n then a else cp_ls(
+  ks,
+  t,
+  i + 1,
+  n,
+  a + (if cp_get(ks, i) == t then 1 else 0),
+);
 
 /// Deliberate `O(N)` linear scan negative control contrasting with [`cp_pin_table_lookup_o1`].
-cp_pin_linear_scan_neg(ks: [int], target: int) -> int = cp_lin_scan_tail(ks, target, 0, ks.len(), 0);
+cp_pin_linear_scan_neg(ks: [int], target: int) -> int = cp_ls(ks, target, 0, ks.len(), 0);
 
 /// Benchmark entry parsing `raw` via [`cp_parse_pins`] and returning entry count or negative status.
 cp_bench_parse_pins(raw: [int]) -> int {
-  parsed = cp_parse_pins(raw);
-  if parsed.status == 0 { parsed.count } else { parsed.status }
+  p = cp_parse_pins(raw);
+  if p.status == 0 then p.count else p.status
 }
 
 /// Formats a canonical `"bytes <hex> <name>@<hex[0..8]>\n"` lockfile line.
 cp_build_pin_line(hex: [int], name: [int]) -> [int] {
-  p0 = cp_append_bytes([98, 121, 116, 101, 115, 32], hex).push(32);
-  p1 = cp_append_bytes(p0, name).push(64);
-  lp = loop i {
-    initial .out = p1;
-    while i < 8;
-    out' = out.push(cp_get(hex, i));
-  }.out;
-  lp.push(10)
+  p1 = cp_append_bytes(cp_append_bytes([98, 121, 116, 101, 115, 32], hex).push(32), name).push(64);
+  cp_append_bytes(p1, hex.slice(0, 8)).push(10)
 }
 
 /// Runs diamond pin coexistence, tamper, FFI conflict, and `O(1)` lookup self-checks (`222` on OK).
@@ -465,28 +478,19 @@ cp_self_check() -> int {
   vb = [102, 40, 41, 61, 50];
   ha = cp_pkg_bytes_hex(rel, va);
   hb = cp_pkg_bytes_hex(rel, vb);
-  name = [117, 116, 105, 108];
-  la = cp_build_pin_line(ha, name);
-  lb = cp_build_pin_line(hb, name);
-  manifest = cp_append_bytes(la, lb);
-  ka = cp_append_bytes(name, [64]);
-  key_a = loop i { initial .o = ka; while i < 8; o' = o.push(cp_get(ha, i)); }.o;
-  key_b = loop i { initial .o = ka; while i < 8; o' = o.push(cp_get(hb, i)); }.o;
-  ok = cp_verify_diamond_pins(manifest, key_a, rel, va, false, key_b, rel, vb, false);
-  bad_tamper = cp_verify_diamond_pins(manifest, key_a, rel, [102, 40, 41, 61, 57], false, key_b, rel, vb, false);
-  bad_ffi = cp_verify_diamond_pins(manifest, key_a, rel, va, true, key_b, rel, vb, false);
-  tbl = cp_pin_table_build(32, 12);
-  hit = cp_pin_table_lookup_o1(tbl[0], tbl[1], 31, 12, 8);
-  miss = cp_o1_probe_tail(tbl[0], tbl[1], 31, 9999999, bitAnd(9999999, 31), 0);
-  full_miss = cp_o1_probe_tail([2, 3, 4, 5], [10, 20, 30, 40], 3, 99, 0, 0);
-  if ok.status == 0 && ok.coexisting == 2 && ok.qualified == 2
-    && bad_tamper.status == -15 && bad_ffi.status == -17
-    && hit > 0 && miss == -1 && full_miss == -1
-  {
-    200 + ok.entries * 10 + ok.coexisting
-  } else {
-    -1
-  }
+  nm = [117, 116, 105, 108];
+  man = cp_append_bytes(cp_build_pin_line(ha, nm), cp_build_pin_line(hb, nm));
+  ka = cp_append_bytes(nm.push(64), ha.slice(0, 8));
+  kb = cp_append_bytes(nm.push(64), hb.slice(0, 8));
+  ok = cp_verify_diamond_pins(man, ka, rel, va, false, kb, rel, vb, false);
+  bt = cp_verify_diamond_pins(man, ka, rel, [102, 40, 41, 61, 57], false, kb, rel, vb, false);
+  bf = cp_verify_diamond_pins(man, ka, rel, va, true, kb, rel, vb, false);
+  (ks, vs) = cp_pin_table_build(32, 12);
+  ok_d = ok.status == 0 && ok.coexisting == 2 && ok.qualified == 2 && bt.status == -15 && bf.status == -17;
+  m0 = cp_o1p(ks, vs, 31, 9999999, 31, 0) == -1 && cp_o1p([2, 3, 4, 5], [10, 20, 30, 40], 3, 99, 0, 0) == -1;
+  if ok_d && cp_pin_table_lookup_o1(ks, vs, 31, 12, 8) > 0 && m0 then 200
+    + ok.entries * 10
+    + ok.coexisting else -1
 }
 
 /// Entry point invoking [`cp_self_check`].

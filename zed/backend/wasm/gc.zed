@@ -92,26 +92,34 @@ WASM_GC_OP_I31_GET_U() -> int = 30;
 
 /// Maps ZIR `ValRepr` (`0=Unit, 1=Bool, 2=I64, 3=F32, 4=F64, 5=Atom, 6=BoxedWord`) to Wasm stack slot count
 /// (`BoxedWord` uses 1 `(ref $ZedWord)` slot in WasmGC mode or 2 `i64` slots in linear).
-wasm_gc_val_repr_stack_slots(repr: int, gc_enabled: bool) -> int | #invalidValRepr = if repr == 0 {
-  0
-} else if repr >= 1 && repr <= 5 { 1 } else if repr == 6 { if gc_enabled then 1 else 2 } else {
-  #invalidValRepr
+wasm_gc_val_repr_stack_slots(repr: int, gc_enabled: bool) -> int | #invalidValRepr = match repr {
+  0 -> 0,
+  (is int[1..=5]) -> 1,
+  6 -> if gc_enabled then 1 else 2,
+  _ -> #invalidValRepr,
 };
 
 /// Primary Wasm value type code for each ZIR `ValRepr` (`UnboxedAtom` -> `i31ref` `0x6c` in WasmGC mode with
 /// 0 heap alloc or `i64` in linear mode; `BoxedWord` -> `0x64` ref or `(i64, i64)`).
-wasm_gc_val_repr_wasm_type(repr: int, gc_enabled: bool) -> int | #invalidValRepr = if repr == 0 {
-  64
-} else if repr == 1 { WASM_GC_TY_I32() } else if repr == 2 { WASM_GC_TY_I64() } else if repr == 3 {
-  WASM_GC_TY_F32()
-} else if repr == 4 { WASM_GC_TY_F64() } else if repr == 5 {
-  if gc_enabled then WASM_GC_TY_I31REF() else WASM_GC_TY_I64()
-} else if repr == 6 { if gc_enabled then WASM_GC_TY_REF() else WASM_GC_TY_I64() } else { #invalidValRepr };
+wasm_gc_val_repr_wasm_type(repr: int, gc_enabled: bool) -> int | #invalidValRepr = match repr {
+  0 -> 64,
+  1 -> WASM_GC_TY_I32(),
+  2 -> WASM_GC_TY_I64(),
+  3 -> WASM_GC_TY_F32(),
+  4 -> WASM_GC_TY_F64(),
+  5 -> if gc_enabled then WASM_GC_TY_I31REF() else WASM_GC_TY_I64(),
+  6 -> if gc_enabled then WASM_GC_TY_REF() else WASM_GC_TY_I64(),
+  _ -> #invalidValRepr,
+};
 
 /// Linear memory byte size for each ZIR `ValRepr` carrier on Wasm32 (`0`, `4`, `8`, or `16` bytes).
-wasm_gc_linear_word_bytes(repr: int) -> int | #invalidValRepr = if repr == 0 then 0 else if repr == 1
-  || repr == 3 then 4 else if repr == 2 || repr == 4 || repr == 5 then 8 else if repr
-  == 6 then 16 else #invalidValRepr;
+wasm_gc_linear_word_bytes(repr: int) -> int | #invalidValRepr = match repr {
+  0 -> 0,
+  (1 | 3) -> 4,
+  (2 | 4 | 5) -> 8,
+  6 -> 16,
+  _ -> #invalidValRepr,
+};
 
 wasm_gc_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w = loop t {

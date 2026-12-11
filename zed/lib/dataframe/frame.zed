@@ -1,6 +1,6 @@
 //! Immutable DataFrame core (`zed/lib/dataframe/frame.zed`, `PortCaps = []`): O(1) zero-alloc open-addressed
-//! column index, fail-closed schema ops (`select`/`drop`/`rename`/`with_col`), and iterative O(N log N) stable
-//! multi-key `sort_values`, `drop_duplicates`, `value_counts`, `describe`.
+//! column index, fail-closed schema ops (`select`/`drop`/`rename`/`with_col`), and iterative O(N log N)
+//! stable multi-key `sort_values`, `drop_duplicates`, `value_counts`, `describe`.
 
 /// Open-addressed flat column-name hash index supporting O(1) zero-alloc lookup.
 struct FrColIndex { status: int, cap: int, mask: int, col_count: int, keys: Vec(int), slots: Vec(int) }
@@ -20,20 +20,22 @@ struct FrValueCounts { vals: Vec(int), counts: Vec(int) }
 
 /// Summary statistics returned by [fr_describe_f].
 struct FrDescribe {
-  status: int,
-  count: int,
-  mean: f64,
-  std: f64,
-  min_v: f64,
-  q25: f64,
-  q50: f64,
-  q75: f64,
-  max_v: f64,
+  status: int = 0,
+  count: int = 0,
+  mean: f64 = 0.0,
+  std: f64 = 0.0,
+  min_v: f64 = 0.0,
+  q25: f64 = 0.0,
+  q50: f64 = 0.0,
+  q75: f64 = 0.0,
+  max_v: f64 = 0.0,
 }
 
 local fr_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local fr_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local fr_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
 
 local fr_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
 
@@ -43,6 +45,17 @@ local fr_err_schema(st: int, idx: FrColIndex) -> FrSchema = FrSchema(
   col_count: 0,
   names: [],
   dtypes: [],
+  index: idx,
+);
+
+local fr_err(st: int) -> FrSchema = fr_err_schema(st, fr_build_col_index([]));
+
+local fr_ok_schema(rc: int, ns: Vec(int), dts: Vec(int), idx: FrColIndex) -> FrSchema = FrSchema(
+  status: idx.status,
+  row_count: rc,
+  col_count: ns.len,
+  names: ns,
+  dtypes: dts,
   index: idx,
 );
 
@@ -59,22 +72,24 @@ local fr_next_pow2_double(n: int) -> int = loop step {
   p' = p * 2;
 }.p;
 
-local fr_probe_o1(keys: Vec(int), slots: Vec(int), mask: int, pos: int, name_id: int, rem: int) -> int =
-  if rem <= 0 { -1 } else {
-    k = fr_gi(keys, pos, -1);
-    if k == -1 then -1 else if k == name_id then fr_gi(slots, pos, -1) else fr_probe_o1(
-      keys,
-      slots,
-      mask,
-      bitAnd(pos + 1, mask),
-      name_id,
-      rem - 1,
-    )
-  };
+local fr_probe_o1(ks: Vec(int), sl: Vec(int), m: int, p: int, nid: int, rem: int) -> int = if rem <= 0 {
+  -1
+} else {
+  k = fr_gi(ks, p, -1);
+  if k == -1 then -1 else if k == nid then fr_gi(sl, p, -1) else fr_probe_o1(
+    ks,
+    sl,
+    m,
+    bitAnd(p + 1, m),
+    nid,
+    rem - 1,
+  )
+};
 
 /// O(1) zero-alloc column-name lookup (`-1` when missing).
-fr_col_lookup_o1(idx: FrColIndex, name_id: int) -> int = if idx.status != 0 || name_id < 0 then -1
-else fr_probe_o1(idx.keys, idx.slots, idx.mask, fr_hash_slot(name_id, idx.mask), name_id, idx.cap);
+fr_col_lookup_o1(idx: FrColIndex, name_id: int) -> int = if idx.status != 0 || name_id < 0 { -1 } else {
+  fr_probe_o1(idx.keys, idx.slots, idx.mask, fr_hash_slot(name_id, idx.mask), name_id, idx.cap)
+};
 
 /// Builds an O(1) column-name index; rejects negative IDs or duplicates (`status: -2`).
 fr_build_col_index(names: Vec(int)) -> FrColIndex {
@@ -87,22 +102,36 @@ fr_build_col_index(names: Vec(int)) -> FrColIndex {
     initial .slots = for _k in 0..<cap { -1 };
     while i < n;
     nid = fr_gi(names, i, -1);
-    if ok == 0 || nid < 0 { ok' = 0; } else {
+    if ok == 0 || nid < 0 {
+      ok' = 0;
+    } else {
       ins = loop step {
         initial .pos = fr_hash_slot(nid, mask);
         initial .done = false;
         initial .dup = false;
         while step < cap && !done && !dup;
         k = fr_gi(keys, pos, -1);
-        if k == -1 { done' = true; } else if k == nid { dup' = true; } else { pos' = bitAnd(pos + 1, mask); };
+        if k == -1 {
+          done' = true;
+        } else if k == nid {
+          dup' = true;
+        } else {
+          pos' = bitAnd(pos + 1, mask);
+        };
       };
       ok' = if ins.done && !ins.dup then 1 else 0;
       keys' = if ins.done then fr_si(keys, ins.pos, nid) else keys;
       slots' = if ins.done then fr_si(slots, ins.pos, i) else slots;
     };
   };
-  if lp.ok == 0 then FrColIndex(status: -2, cap: 0, mask: 0, col_count: 0, keys: [], slots: [])
-  else FrColIndex(status: 0, cap:, mask:, col_count: n, keys: lp.keys, slots: lp.slots)
+  if lp.ok == 0 then FrColIndex(
+    status: -2,
+    cap: 0,
+    mask: 0,
+    col_count: 0,
+    keys: [],
+    slots: [],
+  ) else FrColIndex(status: 0, cap:, mask:, col_count: n, keys: lp.keys, slots: lp.slots)
 }
 
 // --- 2. Schema Validation, Select, Drop, Rename, WithCol, Slice & Filter ---
@@ -110,7 +139,7 @@ fr_build_col_index(names: Vec(int)) -> FrColIndex {
 /// Validates schema lengths, dtypes (`0..=5`), and uniqueness (`status`: `0=ok, -1=shape/dtype, -2=dup`).
 fr_make_schema(names: Vec(int), dtypes: Vec(int), col_lens: Vec(int)) -> FrSchema {
   nc = names.len;
-  if nc == 0 || dtypes.len != nc || col_lens.len != nc { fr_err_schema(-1, fr_build_col_index([])) } else {
+  if nc == 0 || dtypes.len != nc || col_lens.len != nc { fr_err(-1) } else {
     rows = fr_gi(col_lens, 0, -1);
     chk = loop i {
       initial .ok = if rows >= 0 then 1 else 0;
@@ -118,17 +147,16 @@ fr_make_schema(names: Vec(int), dtypes: Vec(int), col_lens: Vec(int)) -> FrSchem
       dt = fr_gi(dtypes, i, -1);
       ok' = if ok == 0 || !(dt is int[0..=5]) || fr_gi(col_lens, i, -1) != rows then 0 else 1;
     }.ok;
-    if chk == 0 { fr_err_schema(-1, fr_build_col_index([])) } else {
+    if chk == 0 { fr_err(-1) } else {
       idx = fr_build_col_index(names);
-      if idx.status != 0 then fr_err_schema(-2, idx)
-      else FrSchema(status: 0, row_count: rows, col_count: nc, names:, dtypes:, index: idx)
+      if idx.status != 0 then fr_err_schema(-2, idx) else fr_ok_schema(rows, names, dtypes, idx)
     }
   }
 }
 
 /// Projects [sc] to [keep_names] (`status`: `-3=missing col`, `-2=duplicate col`).
 fr_select(sc: FrSchema, keep_names: Vec(int)) -> FrSchema {
-  if sc.status != 0 || keep_names.len == 0 { fr_err_schema(-3, fr_build_col_index([])) } else {
+  if sc.status != 0 || keep_names.len == 0 { fr_err(-3) } else {
     lp = loop i {
       initial .ok = 1;
       initial .dts: Vec(int) = [];
@@ -137,10 +165,9 @@ fr_select(sc: FrSchema, keep_names: Vec(int)) -> FrSchema {
       ok' = if ok == 0 || pos < 0 then 0 else 1;
       dts' = dts.push(if pos >= 0 then fr_gi(sc.dtypes, pos, 0) else 0);
     };
-    if lp.ok == 0 { fr_err_schema(-3, fr_build_col_index([])) } else {
+    if lp.ok == 0 { fr_err(-3) } else {
       idx = fr_build_col_index(keep_names);
-      if idx.status != 0 then fr_err_schema(-2, idx)
-      else FrSchema(status: 0, row_count: sc.row_count, col_count: keep_names.len, names: keep_names, dtypes: lp.dts, index: idx)
+      if idx.status != 0 then fr_err_schema(-2, idx) else fr_ok_schema(sc.row_count, keep_names, lp.dts, idx)
     }
   }
 }
@@ -148,42 +175,37 @@ fr_select(sc: FrSchema, keep_names: Vec(int)) -> FrSchema {
 /// Drops [drop_name] from [sc] (`status: -3` when absent).
 fr_drop(sc: FrSchema, drop_name: int) -> FrSchema {
   pos = fr_col_lookup_o1(sc.index, drop_name);
-  if sc.status != 0 || pos < 0 { fr_err_schema(-3, fr_build_col_index([])) } else {
+  if sc.status != 0 || pos < 0 { fr_err(-3) } else {
     lp = loop i {
       initial .ns: Vec(int) = [];
       initial .dts: Vec(int) = [];
       while i < sc.col_count;
-      ns' = if i == pos then ns else ns.push(fr_gi(sc.names, i, 0));
-      dts' = if i == pos then dts else dts.push(fr_gi(sc.dtypes, i, 0));
+      if i != pos {
+        ns' = ns.push(fr_gi(sc.names, i, 0));
+        dts' = dts.push(fr_gi(sc.dtypes, i, 0));
+      };
     };
-    idx = fr_build_col_index(lp.ns);
-    FrSchema(status: idx.status, row_count: sc.row_count, col_count: lp.ns.len, names: lp.ns, dtypes: lp.dts, index: idx)
+    fr_ok_schema(sc.row_count, lp.ns, lp.dts, fr_build_col_index(lp.ns))
   }
 }
 
 /// Renames [old_name] to [new_name] in [sc] (`-3=missing`, `-2=duplicate`).
 fr_rename(sc: FrSchema, old_name: int, new_name: int) -> FrSchema {
   pos = fr_col_lookup_o1(sc.index, old_name);
-  if sc.status != 0 || pos < 0 || new_name < 0 { fr_err_schema(-3, fr_build_col_index([])) } else {
+  if sc.status != 0 || pos < 0 || new_name < 0 { fr_err(-3) } else {
     ns = fr_si(sc.names, pos, new_name);
     idx = fr_build_col_index(ns);
-    if idx.status != 0 then fr_err_schema(-2, idx)
-    else FrSchema(status: 0, row_count: sc.row_count, col_count: sc.col_count, names: ns, dtypes: sc.dtypes, index: idx)
+    if idx.status != 0 then fr_err_schema(-2, idx) else fr_ok_schema(sc.row_count, ns, sc.dtypes, idx)
   }
 }
 
 /// Inserts or replaces column [name_id] with [dtype] and length [col_len] in [sc].
 fr_with_col(sc: FrSchema, name_id: int, dtype: int, col_len: int) -> FrSchema {
-  if sc.status != 0 || col_len != sc.row_count || !(dtype is int[0..=5]) || name_id < 0 {
-    fr_err_schema(-1, fr_build_col_index([]))
-  } else {
+  if sc.status != 0 || col_len != sc.row_count || !(dtype is int[0..=5]) || name_id < 0 { fr_err(-1) } else {
     existing = fr_col_lookup_o1(sc.index, name_id);
-    if existing >= 0 {
-      sc with { dtypes = fr_si(sc.dtypes, existing, dtype) }
-    } else {
+    if existing >= 0 { sc with { dtypes = fr_si(sc.dtypes, existing, dtype) } } else {
       ns = sc.names.push(name_id);
-      idx = fr_build_col_index(ns);
-      FrSchema(status: idx.status, row_count: sc.row_count, col_count: ns.len, names: ns, dtypes: sc.dtypes.push(dtype), index: idx)
+      fr_ok_schema(sc.row_count, ns, sc.dtypes.push(dtype), fr_build_col_index(ns))
     }
   }
 }
@@ -192,7 +214,7 @@ fr_with_col(sc: FrSchema, name_id: int, dtype: int, col_len: int) -> FrSchema {
 fr_slice_indices(row_count: int, start: int, stop: int) -> Vec(int) {
   lo = if start < 0 { 0 } else if start > row_count { row_count } else { start };
   hi = if stop < lo { lo } else if stop > row_count { row_count } else { stop };
-  for i in 0..<(hi - lo) { lo + i }
+  for i in 0..<hi - lo { lo + i }
 }
 
 /// Returns the first [k] row indices of [row_count].
@@ -214,10 +236,10 @@ fr_filter_indices(mask_flags: Vec(int)) -> Vec(int) = loop i {
 
 // --- 3. Iterative O(N log N) Sort, Dedup, Top-K, Value Counts & Describe ---
 
-local fr_cmp_key(va: int, ok_a: int, vb: int, ok_b: int, is_asc: bool, na_first: bool) -> int =
-  if ok_a == 0 && ok_b == 0 { 0 } else if ok_a == 0 { if na_first then -1 else 1 }
-  else if ok_b == 0 { if na_first then 1 else -1 } else if va == vb { 0 }
-  else if va < vb { if is_asc then -1 else 1 } else { if is_asc then 1 else -1 };
+local fr_cmp_key(va: int, ok_a: int, vb: int, ok_b: int, is_asc: bool, na_first: bool) -> int = if ok_a == 0
+  && ok_b == 0 { 0 } else if ok_a == 0 { if na_first then -1 else 1 } else if ok_b == 0 {
+  if na_first then 1 else -1
+} else if va == vb { 0 } else if va < vb { if is_asc then -1 else 1 } else { if is_asc then 1 else -1 };
 
 /// Iterative O(N log N) bottom-up stable 2-key `sort_values` returning row permutation `Vec(int)`.
 fr_sort_values_2k(
@@ -249,8 +271,22 @@ fr_sort_values_2k(
           while step < hi - lo;
           ia = fr_gi(cur, li, 0);
           ib = fr_gi(cur, ri, 0);
-          c1 = if li < mid && ri < hi then fr_cmp_key(fr_gi(k1, ia, 0), fr_gi(v1, ia, 0), fr_gi(k1, ib, 0), fr_gi(v1, ib, 0), asc1, na_first) else 0;
-          c2 = if li < mid && ri < hi && c1 == 0 then fr_cmp_key(fr_gi(k2, ia, 0), fr_gi(v2, ia, 0), fr_gi(k2, ib, 0), fr_gi(v2, ib, 0), asc2, na_first) else c1;
+          c1 = if li < mid && ri < hi then fr_cmp_key(
+            fr_gi(k1, ia, 0),
+            fr_gi(v1, ia, 0),
+            fr_gi(k1, ib, 0),
+            fr_gi(v1, ib, 0),
+            asc1,
+            na_first,
+          ) else 0;
+          c2 = if li < mid && ri < hi && c1 == 0 then fr_cmp_key(
+            fr_gi(k2, ia, 0),
+            fr_gi(v2, ia, 0),
+            fr_gi(k2, ib, 0),
+            fr_gi(v2, ib, 0),
+            asc2,
+            na_first,
+          ) else c1;
           take_l = ri >= hi || li < mid && c2 <= 0;
           out' = out.push(if take_l then ia else ib);
           li' = if take_l then li + 1 else li;
@@ -275,7 +311,8 @@ fr_drop_duplicates_i(keys: Vec(int), valid: Vec(int)) -> Vec(int) {
       while i < n;
       cur = fr_gi(perm, i, 0);
       prev = if i > 0 then fr_gi(perm, i - 1, 0) else -1;
-      is_dup = i > 0 && fr_gi(valid, cur, 0) == fr_gi(valid, prev, 0)
+      is_dup = i > 0
+        && fr_gi(valid, cur, 0) == fr_gi(valid, prev, 0)
         && (fr_gi(valid, cur, 0) == 0 || fr_gi(keys, cur, 0) == fr_gi(keys, prev, 0));
       kf' = if is_dup then kf else fr_si(kf, cur, 1);
     }.kf;
@@ -296,10 +333,20 @@ local fr_topk_indices(keys: Vec(int), valid: Vec(int), k: int, is_asc: bool) -> 
 }
 
 /// Returns indices of the [k] largest non-null entries in [keys].
-fr_nlargest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) = fr_topk_indices(keys, valid, k, false);
+fr_nlargest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) = fr_topk_indices(
+  keys,
+  valid,
+  k,
+  false,
+);
 
 /// Returns indices of the [k] smallest non-null entries in [keys].
-fr_nsmallest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) = fr_topk_indices(keys, valid, k, true);
+fr_nsmallest_indices(keys: Vec(int), valid: Vec(int), k: int) -> Vec(int) = fr_topk_indices(
+  keys,
+  valid,
+  k,
+  true,
+);
 
 /// O(N log N) `value_counts`: distinct non-null values sorted by descending count (ties ascending).
 fr_value_counts_i(keys: Vec(int), valid: Vec(int)) -> FrValueCounts {
@@ -370,39 +417,36 @@ local fr_sort_f64(clean: Vec(f64)) -> Vec(f64) {
   }.cur
 }
 
+/// Computes Neumaier compensated sum over [xs] (`(x - shift)` or `(x - shift)^2`).
+local fr_neumaier_sum(xs: Vec(f64), shift: f64, sq: bool) -> f64 {
+  s = loop i {
+    initial .sum = 0.0;
+    initial .comp = 0.0;
+    while i < xs.len;
+    d = fr_gf(xs, i, 0.0) - shift;
+    x = if sq then d * d else d;
+    t = sum + x;
+    comp' = comp + (if t - t != 0.0 then 0.0 else if abs(sum) >= abs(x) then sum - t + x else x - t + sum);
+    sum' = t;
+  };
+  s.sum + s.comp
+}
+
 /// Exact pandas `describe` (count, mean, std(ddof=1), min, 25%, 50%, 75%, max) using Neumaier sums.
 fr_describe_f(fv: Vec(f64), valid: Vec(int)) -> FrDescribe {
   clean = loop i {
     initial .out: Vec(f64) = [];
     while i < fv.len;
     x = fr_gf(fv, i, 0.0);
-    out' = if fr_gi(valid, i, 0) != 0 && !(x != x) then out.push(x) else out;
+    if fr_gi(valid, i, 0) != 0 && !(x != x) {
+      out' = out.push(x);
+    };
   }.out;
   n = clean.len;
-  if n == 0 || fv.len != valid.len {
-    FrDescribe(status: -1, count: 0, mean: 0.0, std: 0.0, min_v: 0.0, q25: 0.0, q50: 0.0, q75: 0.0, max_v: 0.0)
-  } else {
-    s = loop i {
-      initial .sum = 0.0;
-      initial .comp = 0.0;
-      while i < n;
-      x = fr_gf(clean, i, 0.0);
-      t = sum + x;
-      comp' = comp + if t - t != 0.0 then 0.0 else if abs(sum) >= abs(x) then sum - t + x else x - t + sum;
-      sum' = t;
-    };
-    mn = (s.sum + s.comp) / f64(n);
-    ss = loop i {
-      initial .sum = 0.0;
-      initial .comp = 0.0;
-      while i < n;
-      d = fr_gf(clean, i, 0.0) - mn;
-      x = d * d;
-      t = sum + x;
-      comp' = comp + if t - t != 0.0 then 0.0 else if abs(sum) >= abs(x) then sum - t + x else x - t + sum;
-      sum' = t;
-    };
-    sd = if n > 1 && ss.sum + ss.comp > 0.0 then sqrt((ss.sum + ss.comp) / f64(n - 1)) else 0.0;
+  if n == 0 || fv.len != valid.len { FrDescribe(status: -1) } else {
+    mn = fr_neumaier_sum(clean, 0.0, false) / f64(n);
+    ss = fr_neumaier_sum(clean, mn, true);
+    sd = if n > 1 && ss > 0.0 then sqrt(ss / f64(n - 1)) else 0.0;
     srt = fr_sort_f64(clean);
     FrDescribe(
       status: 0,
@@ -430,14 +474,23 @@ fr_self_check() -> int {
   bad_len = fr_make_schema([10, 20], [0, 1], [5, 4]);
   bad_dup = fr_make_schema([10, 10], [0, 1], [5, 5]);
   sc_add = fr_with_col(fr_rename(sc, 20, 25), 40, 2, 5);
-  ok1 = if sc.status == 0 && bad_len.status == -1 && bad_dup.status == -2
-    && fr_col_lookup_o1(sc_add.index, 25) == 1 && fr_col_lookup_o1(sc_add.index, 40) == 3 then 1 else 0;
+  ok1 = if sc.status == 0
+    && bad_len.status == -1
+    && bad_dup.status == -2
+    && fr_col_lookup_o1(sc_add.index, 25) == 1
+    && fr_col_lookup_o1(sc_add.index, 40) == 3 then 1 else 0;
   perm = fr_sort_values_2k([2, 1, 2, 1], [1, 1, 0, 1], [30, 50, 10, 20], [1, 1, 1, 1], true, true, false);
   dedup = fr_drop_duplicates_i([5, 2, 5, 3, 2], [1, 1, 1, 1, 1]);
   vc = fr_value_counts_i([3, 1, 3, 2, 3, 1], [1, 1, 1, 1, 1, 1]);
   ds = fr_describe_f([10.0, 20.0, 30.0, 40.0, 50.0], [1, 1, 1, 1, 1]);
-  ok2 = if fr_gi(perm, 0, -1) == 3 && fr_gi(perm, 1, -1) == 1 && fr_gi(perm, 3, -1) == 2 && dedup.len == 3 then 1 else 0;
-  ok3 = if fr_gi(vc.vals, 0, 0) == 3 && fr_gi(vc.counts, 0, 0) == 3 && abs(ds.mean - 30.0) < 1e-9 && abs(ds.q25 - 20.0) < 1e-9 then 1 else 0;
+  ok2 = if fr_gi(perm, 0, -1) == 3
+    && fr_gi(perm, 1, -1) == 1
+    && fr_gi(perm, 3, -1) == 2
+    && dedup.len == 3 then 1 else 0;
+  ok3 = if fr_gi(vc.vals, 0, 0) == 3
+    && fr_gi(vc.counts, 0, 0) == 3
+    && abs(ds.mean - 30.0) < 1e-9
+    && abs(ds.q25 - 20.0) < 1e-9 then 1 else 0;
   (ok1 + ok2 + ok3) * 10000 + sc_add.col_count
 }
 

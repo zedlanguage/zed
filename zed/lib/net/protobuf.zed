@@ -129,7 +129,7 @@ proto_encode_len_field(field_num: int, payload: [int]) -> [int]
 
 struct ProtoScanStep { next: int = 0, e: int = 0 }
 
-pstep(next: int, e: int) -> ProtoScanStep = { next: next, e: e };
+pstep(next: int, e: int) -> ProtoScanStep = { next:, e: };
 
 proto_decode_varint_tagged(buf: [int], off: int) -> ProtoVarint = proto_decode_varint(buf, off)
   else #protoTruncated -> proto_varint_err(-1)
@@ -155,60 +155,58 @@ local proto_skip_group(buf: [int], start_pos: int, open_fnum: int, n: int) -> Pr
       } else {
         wt = bitAnd(tv.value, 7);
         fn = shr(tv.value, 3);
-        if fn <= 0 || fn > 536870911 || fn >= 19000 && fn <= 19999 {
+        if fn <= 0 || fn > 536870911 || fn is int[19000..=19999] {
           err' = 2;
-        } else if wt == 3 {
-          if sp >= 64 {
-            err' = 5;
-          } else {
-            nst = if sp < stk.len() { stk.set(sp, fn) else #outOfBounds -> stk } else { stk.push(fn) };
-            p' = tv.next_off;
-            stk' = nst;
-            sp' = sp + 1;
-            err' = 0;
-          }
-        } else if wt == 4 {
-          if (stk[sp - 1] else #outOfBounds -> -1) != fn {
-            err' = 2;
-          } else {
-            p' = tv.next_off;
-            sp' = sp - 1;
-            err' = 0;
-          }
-        } else if wt == 0 {
-          vv = proto_decode_varint_tagged(buf, tv.next_off);
-          if vv.next_off < 0 {
-            err' = if vv.next_off == -1 { 1 } else { 4 };
-          } else {
-            p' = vv.next_off;
-            err' = 0;
-          }
-        } else if wt == 1 {
-          if tv.next_off + 8 > n {
-            err' = 1;
-          } else {
-            p' = tv.next_off + 8;
-            err' = 0;
-          }
-        } else if wt == 5 {
-          if tv.next_off + 4 > n {
-            err' = 1;
-          } else {
-            p' = tv.next_off + 4;
-            err' = 0;
-          }
-        } else if wt == 2 {
-          lv = proto_decode_varint_tagged(buf, tv.next_off);
-          if lv.next_off < 0 {
-            err' = if lv.next_off == -1 { 1 } else { 4 };
-          } else if lv.value < 0 || lv.value > n - lv.next_off {
-            err' = 1;
-          } else {
-            p' = lv.next_off + lv.value;
-            err' = 0;
-          }
         } else {
-          err' = 3;
+          match wt {
+            3 -> if sp >= 64 {
+              err' = 5;
+            } else {
+              nst = if sp >= 0 && sp < stk.len() { stk.set(sp, fn) else #outOfBounds -> [] } else {
+                stk.push(fn)
+              };
+              p' = tv.next_off;
+              stk' = nst;
+              sp' = sp + 1;
+            },
+            4 -> if (stk[sp - 1] else #outOfBounds -> -1) != fn {
+              err' = 2;
+            } else {
+              p' = tv.next_off;
+              sp' = sp - 1;
+            },
+            0 -> {
+              vv = proto_decode_varint_tagged(buf, tv.next_off);
+              if vv.next_off < 0 {
+                err' = if vv.next_off == -1 { 1 } else { 4 };
+              } else {
+                p' = vv.next_off;
+              }
+            },
+            1 -> if tv.next_off + 8 > n {
+              err' = 1;
+            } else {
+              p' = tv.next_off + 8;
+            },
+            5 -> if tv.next_off + 4 > n {
+              err' = 1;
+            } else {
+              p' = tv.next_off + 4;
+            },
+            2 -> {
+              lv = proto_decode_varint_tagged(buf, tv.next_off);
+              if lv.next_off < 0 {
+                err' = if lv.next_off == -1 { 1 } else { 4 };
+              } else if lv.value < 0 || lv.value > n - lv.next_off {
+                err' = 1;
+              } else {
+                p' = lv.next_off + lv.value;
+              }
+            },
+            _ -> {
+              err' = 3;
+            },
+          };
         };
       };
     };
@@ -234,31 +232,40 @@ proto_scan_fields(buf: [int]) -> int
     tv = proto_decode_varint_tagged(buf, pos);
     wt = bitAnd(tv.value, 7);
     fnum = shr(tv.value, 3);
-    bad_tag = tv.next_off >= 0 && (fnum <= 0 || fnum > 536870911 || fnum >= 19000 && fnum <= 19999);
+    bad_tag = tv.next_off >= 0 && (fnum <= 0 || fnum > 536870911 || fnum is int[19000..=19999]);
 
     after = if tv.next_off == -1 { pstep(pos, 1) } else if tv.next_off == -2 { pstep(pos, 4) } else if bad_tag
-      || wt == 4 { pstep(pos, 2) } else if wt == 0 {
-      vv = proto_decode_varint_tagged(buf, tv.next_off);
-      if vv.next_off == -1 { pstep(pos, 1) } else if vv.next_off == -2 { pstep(pos, 4) } else {
-        pstep(vv.next_off, 0)
+      || wt == 4 { pstep(pos, 2) } else {
+      match wt {
+        0 -> {
+          vv = proto_decode_varint_tagged(buf, tv.next_off);
+          if vv.next_off == -1 { pstep(pos, 1) } else if vv.next_off == -2 { pstep(pos, 4) } else {
+            pstep(vv.next_off, 0)
+          }
+        },
+        1 -> if tv.next_off + 8 > n { pstep(pos, 1) } else { pstep(tv.next_off + 8, 0) },
+        5 -> if tv.next_off + 4 > n { pstep(pos, 1) } else { pstep(tv.next_off + 4, 0) },
+        2 -> {
+          lv = proto_decode_varint_tagged(buf, tv.next_off);
+          if lv.next_off == -1 { pstep(pos, 1) } else if lv.next_off == -2 { pstep(pos, 4) } else if lv.value
+            < 0
+            || lv.value > n - lv.next_off { pstep(pos, 1) } else { pstep(lv.next_off + lv.value, 0) }
+        },
+        3 -> proto_skip_group(buf, tv.next_off, fnum, n),
+        _ -> pstep(pos, 3),
       }
-    } else if wt == 1 {
-      if tv.next_off + 8 > n { pstep(pos, 1) } else { pstep(tv.next_off + 8, 0) }
-    } else if wt == 5 {
-      if tv.next_off + 4 > n { pstep(pos, 1) } else { pstep(tv.next_off + 4, 0) }
-    } else if wt == 2 {
-      lv = proto_decode_varint_tagged(buf, tv.next_off);
-      if lv.next_off == -1 { pstep(pos, 1) } else if lv.next_off == -2 { pstep(pos, 4) } else if lv.value < 0
-        || lv.value > n - lv.next_off { pstep(pos, 1) } else { pstep(lv.next_off + lv.value, 0) }
-    } else if wt == 3 { proto_skip_group(buf, tv.next_off, fnum, n) } else { pstep(pos, 3) };
+    };
     err' = after.e;
     pos' = after.next;
     fields' = if after.e == 0 { fields + 1 } else { fields };
   };
-  if lp.err == 1 { #protoTruncated } else if lp.err == 2 { #protoInvalidTag } else if lp.err == 3 {
-    #protoInvalidWireType
-  } else if lp.err == 4 { #protoVarintOverflow } else if lp.err == 5 { #protoDepthExceeded } else {
-    lp.fields
+  match lp.err {
+    1 -> #protoTruncated,
+    2 -> #protoInvalidTag,
+    3 -> #protoInvalidWireType,
+    4 -> #protoVarintOverflow,
+    5 -> #protoDepthExceeded,
+    _ -> lp.fields,
   }
 }
 

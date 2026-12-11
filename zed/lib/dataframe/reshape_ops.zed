@@ -21,11 +21,15 @@ struct WrExplodeOut { status: int, len: int, row_ids: Vec(int), elem_vals: Vec(i
 
 local wr_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local wr_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local wr_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
 
 local wr_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
 
-local wr_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
+local wr_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = if i >= 0 && i < v.len {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
 
 // --- 3. Reshaping: `pivot_table` (Hierarchical Keypath Grid), `melt` & `explode` ---
 
@@ -151,9 +155,7 @@ wr_melt_impl(id_col: Vec(int), val_cols_flat: Vec(f64), n_val_cols: int) -> WrMe
   nr = id_col.len;
   if n_val_cols <= 0 || val_cols_flat.len != nr * n_val_cols {
     WrMeltOut(status: -1, len: 0, id_vals: [], var_cols: [], values: [])
-  } else if nr == 0 {
-    WrMeltOut(status: 0, len: 0, id_vals: [], var_cols: [], values: [])
-  } else {
+  } else if nr == 0 { WrMeltOut(status: 0, len: 0, id_vals: [], var_cols: [], values: []) } else {
     tot = nr * n_val_cols;
     WrMeltOut(
       status: 0,
@@ -207,4 +209,3 @@ wr_explode_impl(row_ids: Vec(int), elem_offs: Vec(int), elem_vals: Vec(int)) -> 
     WrExplodeOut(status: 0, len: lp.o_id.len, row_ids: lp.o_id, elem_vals: lp.o_el, valid: lp.o_ok)
   }
 }
-

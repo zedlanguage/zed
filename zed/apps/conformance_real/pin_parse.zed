@@ -3,6 +3,7 @@
 
 import blake3_pins.{
   bp_all_bytes_u8,
+  bp_append_bytes,
   bp_bytes_cmp,
   bp_bytes_eq,
   bp_digest_prefix8,
@@ -33,16 +34,11 @@ type DiamondReject = #malformedPinLine(int)
 type ParsePinsRes = #ok([PinRecord]) | #err(DiamondReject);
 
 /// Decodes one lowercase ASCII hex digit (`'0'..'9'`, `'a'..'f'`) to `0..=15`, or `-1` on invalid.
-local hex_val(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else {
-  -1
-};
+local hex_val(b: int) -> int = if b is int[48..=57] then b - 48 else if b is int[97..=102] then b
+  - 87 else -1;
 
 /// Checks whether ASCII byte [b] is allowed in a package identifier segment (`[a-zA-Z0-9_-]`).
-local is_pkg_char(b: int) -> bool = b >= 97 && b <= 122
-  || b >= 65 && b <= 90
-  || b >= 48 && b <= 57
-  || b == 95
-  || b == 45;
+local is_pkg_char(b: int) -> bool = b is int[45, 48..=57, 65..=90, 95, 97..=122];
 
 /// Validates dotted package name bytes (non-empty segments separated by `.`, no leading/trailing `.`).
 local valid_pkg_name(bs: [int]) -> bool {
@@ -154,7 +150,7 @@ parse_zed_pins(text: [int]) -> ParsePinsRes = if !bp_all_bytes_u8(text) { #err(#
     initial line_no = 1;
     initial .out: [PinRecord] = [];
     initial .err: #ok | #err(DiamondReject) = #ok;
-    while i <= n && match err { #ok -> true, _ -> false };
+    while i <= n && match err { #ok -> true, #err(_) -> false };
     if i == n || bp_get(text, i) == 10 {
       end_pos = if i > start && bp_get(text, i - 1) == 13 then i - 1 else i;
       if end_pos > start && bp_get(text, start) != 35 {
@@ -241,14 +237,10 @@ emit_canonical_pins(pins: [PinRecord]) -> [int] {
     while i < sorted.len;
     p: PinRecord = sorted[i] else #outOfBounds -> def_p;
     // `"bytes "` + hex64 + `" "` + pkg + `"@"` + hash8 + `"\n"`
-    line = [98, 121, 116, 101, 115, 32]
-      .concat(bp_digest_to_hex64(p.digest))
-      .push(32)
-      .concat(p.pkg_name)
-      .push(64)
-      .concat(p.hash8)
-      .push(10);
-    out' = out.concat(line);
+    b0 = out.push(98).push(121).push(116).push(101).push(115).push(32);
+    b1 = bp_append_bytes(b0, bp_digest_to_hex64(p.digest)).push(32);
+    b2 = bp_append_bytes(b1, p.pkg_name).push(64);
+    out' = bp_append_bytes(b2, p.hash8).push(10);
   }.out
 }
 

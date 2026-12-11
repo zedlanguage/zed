@@ -212,7 +212,7 @@ enc_ctrl_fields(op: int, rd: int, rn: int, imm: int, cond: int) -> int {
       bitOr(bf(if op == 66 then 1 else 0, 31, 1), bitOr(bf(5, 26, 5), sbf(imm div 4, 0, 26)))
     }
   } else if op == 67 {
-    if imm mod 4 != 0 || !in_signed(imm div 4, 19) || cond < 0 || cond > 14 { -1 } else {
+    if imm mod 4 != 0 || !in_signed(imm div 4, 19) || !(cond is int[0..=14]) { -1 } else {
       bitOr(bf(42, 25, 7), bitOr(sbf(imm div 4, 5, 19), bf(cond, 0, 4)))
     }
   } else if op == 68 || op == 69 {
@@ -225,14 +225,14 @@ enc_ctrl_fields(op: int, rd: int, rn: int, imm: int, cond: int) -> int {
         ),
       )
     }
-  } else if op == 70 || op == 71 || op == 72 {
+  } else if op is int[70..=72] {
     if !ok_r(rn) { -1 } else {
       bitOr(bf(107, 25, 7), bitOr(bf(op - 70, 21, 2), bitOr(bf(31, 16, 5), bf(rn, 5, 5))))
     }
   } else if op == 73 {
     if !in_unsigned(imm, 16) { -1 } else { bitOr(bf(212, 24, 8), bitOr(bf(1, 21, 3), bf(imm, 5, 16))) }
   } else if op == 74 {
-    if imm != 0 && imm != 1 { -1 } else {
+    if !(imm is int[0..=1]) { -1 } else {
       bitOr(
         bf(852, 22, 10),
         bitOr(bf(3, 16, 3), bitOr(bf(4, 12, 4), bitOr(bf(imm, 8, 4), bitOr(bf(2, 5, 3), bf(31, 0, 5))))),

@@ -4,7 +4,9 @@
 
 local fs_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
 
-local fs_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+local fs_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
 
 local fs_get_b(xs: [bool], i: int, def: bool) -> bool = xs[i] else #outOfBounds -> def;
 
@@ -111,7 +113,7 @@ local fs_sort_indices_by_rank(ranks: [int], max_rank: int) -> [int] {
   if max_rank >= 65536 then fs_radix_pass(o2, ranks, 16) else o2
 }
 
-local fs_device_count_valid(d: int) -> bool = d == 1 || d == 2 || d == 4 || d == 8;
+local fs_device_count_valid(d: int) -> bool = d is int[1, 2, 4, 8];
 
 local fs_check_edges(tasks: [WaveTask], edge_srcs: [int], edge_dsts: [int]) -> int {
   n = tasks.len;

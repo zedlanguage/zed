@@ -160,10 +160,7 @@ thumb2_add_w(rd: int, rn: int, rm: int) -> int {
 
 // --- 3. Post-Emit Machine-Code Verifier (Zero FPU/VFP Opcodes, Flash Budget) ---
 /// Returns true iff RV32 low 7-bit opcode falls in FP space (LOAD/STORE-FP, FMA, OP-FP).
-rv32_word_is_fpu(w: int) -> bool {
-  op = bitAnd(w, 127);
-  op == 7 || op == 39 || op == 67 || op == 71 || op == 75 || op == 79 || op == 83
-}
+rv32_word_is_fpu(w: int) -> bool = bitAnd(w, 127) is int[7, 39, 67, 71, 75, 79, 83];
 
 /// ARMv7-M §A5.3.18: 32-bit coprocessor/VFP/FP space spans `hw1[15:10] in {111011, 111111}`
 /// (`(hw1 & 0xEC00) == 0xEC00`, decimal `60416`).

@@ -59,12 +59,7 @@ local spv_root_of(p_root: [int], pid: int, bnd: int) -> int = loop k {
   cur' = kv_get(p_root, cur, cur);
 }.cur;
 
-local spv_is_div_op(op: int) -> bool = op == 12
-  || op == 61
-  || op >= 65 && op <= 67
-  || op >= 77 && op <= 83
-  || op >= 109 && op <= 205
-  || op == 245;
+local spv_is_div_op(op: int) -> bool = op is int[12, 61, 65..=67, 77..=83, 109..=205, 245];
 
 local spv_p1_decl(s: SpvP1, words: [int], pos: int, op: int, wc: int, bnd: int) -> SpvP1 {
   if op == 14 && wc >= 3 { s with { has_mm = true } } else if op == 15
@@ -79,11 +74,11 @@ local spv_p1_decl(s: SpvP1, words: [int], pos: int, op: int, wc: int, bnd: int) 
     if lx < 1 || ly < 1 || lz < 1 || tot > 1024 || tot mod 32 != 0 then s with { err = 3 } else s with {
       lthr = tot,
     }
-  } else if (op == 21 || op == 22) && wc >= 3 {
+  } else if op is int[21..=22] && wc >= 3 {
     id = kv_get(words, pos + 1, -1);
     sz = kv_get(words, pos + 2, 0) div 8;
     if id > 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, sz) } else s
-  } else if (op == 23 || op == 24) && wc >= 4 {
+  } else if op is int[23..=24] && wc >= 4 {
     id = kv_get(words, pos + 1, -1);
     sz = kv_get(s.ty_b, kv_get(words, pos + 2, -1), 0) * kv_get(words, pos + 3, 0);
     if id > 0 && id < bnd then s with { ty_b = kv_set(s.ty_b, id, sz) } else s
@@ -118,9 +113,9 @@ local spv_p1_decl(s: SpvP1, words: [int], pos: int, op: int, wc: int, bnd: int) 
   } else if op == 71 && wc >= 4 && kv_get(words, pos + 2, -1) == 11 {
     bi = kv_get(words, pos + 3, -1);
     id = kv_get(words, pos + 1, -1);
-    if id > 0 && id < bnd && (bi == 27 || bi == 28 || bi == 29 || bi == 40 || bi == 41) {
-      s with { div_m = kv_set(s.div_m, id, 1) }
-    } else { s }
+    if id > 0 && id < bnd && bi is int[27..=29, 40..=41] { s with { div_m = kv_set(s.div_m, id, 1) } } else {
+      s
+    }
   } else { s }
 }
 
@@ -132,7 +127,7 @@ local spv_p1_edges(s: SpvP1, words: [int], pos: int, op: int, wc: int, bnd: int)
     spv_add_du(spv_add_du(spv_add_du(s, obj, ptr, bnd), obj, rt, bnd), ptr, rt, bnd)
   } else if !spv_is_div_op(op) || wc < 4 { s } else {
     rid = kv_get(words, pos + 2, -1);
-    s0 = if (op >= 65 && op <= 67 || op == 124) && rid > 0 && rid < bnd {
+    s0 = if op is int[65..=67, 124] && rid > 0 && rid < bnd {
       rt = spv_root_of(s.p_root, kv_get(words, pos + 3, -1), bnd);
       if rt > 0 then s with { p_root = kv_set(s.p_root, rid, rt) } else s
     } else { s };
@@ -384,12 +379,22 @@ kv_bench_verify_spirv_linear(n: int) -> int {
   }
 }
 
+local kv_err_code(r: KvSpirvAudit | KvError) -> int = match r {
+  #invalidSpirvHeader -> 1,
+  #invalidSpirvBody -> 2,
+  #invalidWorkgroupSpec -> 3,
+  #smemLimitExceeded -> 4,
+  #divergentBarrier -> 5,
+  #invalidPtxTarget -> 6,
+  (is KvSpirvAudit) -> 0,
+};
+
 kv_spirv_r8_self_check() -> int {
   h = kv_spv_hdr32();
-  b0 = match kv_verify_spirv_words([0, 0, 0, 0, 0]) { #invalidSpirvHeader -> 1, _ -> 0 };
+  b0 = if kv_err_code(kv_verify_spirv_words([0, 0, 0, 0, 0])) == 1 then 1 else 0;
   b1 = if kv_bench_verify_spirv_linear(4) == 40 then 2 else 0;
   unm = kv_cat(h, [262215, 3, 11, 27, 131320, 2, 262394, 3, 4, 5, 131320, 4, 262368, 6, 6, 7, 131320, 5]);
-  b2 = match kv_verify_spirv_words(unm) { #divergentBarrier -> 4, _ -> 0 };
+  b2 = if kv_err_code(kv_verify_spirv_words(unm)) == 5 then 4 else 0;
   bv = kv_cat(
     h,
     [
@@ -421,9 +426,9 @@ kv_spirv_r8_self_check() -> int {
       4,
     ],
   );
-  b3 = match kv_verify_spirv_words(bv) { #smemLimitExceeded -> 8, _ -> 0 };
+  b3 = if kv_err_code(kv_verify_spirv_words(bv)) == 4 then 8 else 0;
   bad_wg = [119734787, 66048, 0, 16, 0, 196622, 0, 1, 262159, 5, 1, 1852400175, 393232, 1, 17, 30, 1, 1];
-  b4 = match kv_verify_spirv_words(bad_wg) { #invalidWorkgroupSpec -> 16, _ -> 0 };
+  b4 = if kv_err_code(kv_verify_spirv_words(bad_wg)) == 3 then 16 else 0;
   phi_d = kv_cat(
     h,
     [
@@ -457,6 +462,6 @@ kv_spirv_r8_self_check() -> int {
       7,
     ],
   );
-  b5 = match kv_verify_spirv_words(phi_d) { #divergentBarrier -> 32, _ -> 0 };
+  b5 = if kv_err_code(kv_verify_spirv_words(phi_d)) == 5 then 32 else 0;
   b0 + b1 + b2 + b3 + b4 + b5
 }

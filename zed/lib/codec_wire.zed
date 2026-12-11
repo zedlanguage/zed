@@ -79,23 +79,16 @@ json_scan_string(raw: [int], start: int) -> int {
       is_esc = !is_eof && b == 92;
 
       esc_next = if is_esc && pos + 1 < n { raw[pos + 1] else #outOfBounds -> -1 } else { -1 };
-      simple_esc = esc_next == 34
-        || esc_next == 92
-        || esc_next == 47
-        || esc_next == 98
-        || esc_next == 102
-        || esc_next == 110
-        || esc_next == 114
-        || esc_next == 116;
+      simple_esc = esc_next is int[34, 47, 92, 98, 102, 110, 114, 116];
       is_u = is_esc && esc_next == 117;
-      cp = if is_u { json_parse_hex4(raw, pos + 2) } else { 0 };
-      is_hi_sur = is_u && cp >= 0xD800 && cp <= 0xDBFF;
-      is_lo_sur = is_u && cp >= 0xDC00 && cp <= 0xDFFF;
+      cp = if is_u then json_parse_hex4(raw, pos + 2) else 0;
+      is_hi_sur = is_u && cp is int[0xD800..=0xDBFF];
+      is_lo_sur = is_u && cp is int[0xDC00..=0xDFFF];
       pair_ok = if is_hi_sur {
         b_sl = raw[pos + 6] else #outOfBounds -> -1;
         b_u = raw[pos + 7] else #outOfBounds -> -1;
-        lo = if b_sl == 92 && b_u == 117 { json_parse_hex4(raw, pos + 8) } else { -1 };
-        lo >= 0xDC00 && lo <= 0xDFFF
+        lo = if b_sl == 92 && b_u == 117 then json_parse_hex4(raw, pos + 8) else -1;
+        lo is int[0xDC00..=0xDFFF]
       } else { true };
       esc_err = is_esc && (!simple_esc && !is_u || is_u && (cp < 0 || is_lo_sur || is_hi_sur && !pair_ok));
       u8 = if !is_eof && !is_end && !is_ctl && !is_esc && b >= 128 { cw_utf8_step(raw, pos, n) } else { 1 };
@@ -131,7 +124,7 @@ json_scan_number(raw: [int], start: int) -> int {
     p_int = if first == 48 {
       nxt = if p0 + 1 < n { raw[p0 + 1] else #outOfBounds -> 0 } else { 0 };
       if json_is_digit(nxt) { -1 } else { p0 + 1 }
-    } else if first >= 49 && first <= 57 { json_scan_digits(raw, p0) } else { -1 };
+    } else if first is int[49..=57] { json_scan_digits(raw, p0) } else { -1 };
     if p_int < 0 { -1 } else {
       p_frac = if p_int < n && (raw[p_int] else #outOfBounds -> 0) == 46 {
         f0 = p_int + 1;
@@ -142,7 +135,7 @@ json_scan_number(raw: [int], start: int) -> int {
         && ((raw[p_frac] else #outOfBounds -> 0) == 101 || (raw[p_frac] else #outOfBounds -> 0) == 69) {
         e0 = p_frac + 1;
         eb = if e0 < n { raw[e0] else #outOfBounds -> 0 } else { 0 };
-        e1 = if eb == 43 || eb == 45 { e0 + 1 } else { e0 };
+        e1 = if eb is int[43, 45] then e0 + 1 else e0;
         e2 = json_scan_digits(raw, e1);
         if e2 == e1 { -1 } else { e2 }
       } else { p_frac }
@@ -178,26 +171,26 @@ struct JsonStep {
 }
 
 jstep(pos: int, mode: int, stack: [int], sp: int, vals: int, peak: int, done: bool, err: int) -> JsonStep = {
-  pos: pos,
-  mode: mode,
-  stack: stack,
-  sp: sp,
-  vals: vals,
-  peak: peak,
-  done: done,
-  err: err,
+  pos:,
+  mode:,
+  stack:,
+  sp:,
+  vals:,
+  peak:,
+  done:,
+  err:,
 };
 
 json_empty_stats() -> JsonStats = { values: 0, max_observed_depth: 0, bytes_consumed: 0 };
 
 json_make_stats(values: int, peak: int, consumed: int) -> JsonStats = {
-  values: values,
+  values:,
   max_observed_depth: peak,
   bytes_consumed: consumed,
 };
 
-json_stack_push(stack: [int], sp: int, kind: int) -> [int] = if sp < stack.len() {
-  stack.set(sp, kind) else #outOfBounds -> stack
+json_stack_push(stack: [int], sp: int, kind: int) -> [int] = if sp >= 0 && sp < stack.len() {
+  stack.set(sp, kind) else #outOfBounds -> []
 } else { stack.push(kind) };
 
 /// Advances one value-position JSON state transition for [raw] at byte [b] / offset [p].
@@ -217,7 +210,7 @@ local json_step_val(raw: [int], p: int, b: int, max_depth: int, s: JsonStep) -> 
     mode = 1,
     vals = s.vals + 1,
   }
-} else if b == 116 || b == 102 || b == 110 {
+} else if b is int[102, 110, 116] {
   lit = if b == 116 then [116, 114, 117, 101] else if b == 102 then [102, 97, 108, 115, 101] else [
     110,
     117,
@@ -246,8 +239,10 @@ json_validate_bytes(raw: [int], max_depth: int) -> JsonStats
     while !s.done && s.err == 0 && step < max_steps;
     p = json_skip_ws(raw, s.pos);
     b = if p < n then (raw[p] else #outOfBounds -> -1) else -1;
-    s' = if s.mode == 1 {
-      if s.sp == 0 { if p < n then s with { pos = p, err = 4 } else s with { pos = p, done = true } } else {
+    s' = match s.mode {
+      1 -> if s.sp == 0 {
+        if p < n then s with { pos = p, err = 4 } else s with { pos = p, done = true }
+      } else {
         top = s.stack[s.sp - 1] else #outOfBounds -> 0;
         if b == 44 {
           nm = if top == 1 then 0 else 2;
@@ -260,19 +255,22 @@ json_validate_bytes(raw: [int], max_depth: int) -> JsonStats
         } else if top == 1 && b == 93 || top == 2 && b == 125 {
           s with { pos = p + 1, mode = 1, sp = s.sp - 1 }
         } else { s with { pos = p, err = 1 } }
-      }
-    } else if s.mode == 2 {
-      if b == 125 { s with { pos = p + 1, mode = 1, sp = s.sp - 1 } } else if b == 34 {
+      },
+      2 -> if b == 125 { s with { pos = p + 1, mode = 1, sp = s.sp - 1 } } else if b == 34 {
         ks = json_scan_string(raw, p);
         if ks == -2 then s with { pos = p, err = 3 } else if ks < 0 then s with {
           pos = p,
           err = 1,
         } else s with { pos = ks, mode = 3 }
-      } else { s with { pos = p, err = 1 } }
-    } else if s.mode == 3 {
-      if b == 58 then s with { pos = p + 1, mode = 0 } else s with { pos = p, err = 1 }
-    } else if s.mode == 4 && b == 93 { s with { pos = p + 1, mode = 1, sp = s.sp - 1 } } else {
-      json_step_val(raw, p, b, max_depth, s)
+      } else { s with { pos = p, err = 1 } },
+      3 -> if b == 58 then s with { pos = p + 1, mode = 0 } else s with { pos = p, err = 1 },
+      _ -> if s.mode == 4 && b == 93 then s with { pos = p + 1, mode = 1, sp = s.sp - 1 } else json_step_val(
+        raw,
+        p,
+        b,
+        max_depth,
+        s,
+      ),
     };
   }.s;
   if lp.err == 2 then #jsonDepthExceeded else if lp.err == 3 then #jsonInvalidEscape else if lp.err
@@ -312,20 +310,25 @@ json_encode_string(raw: [int]) -> [int] | #jsonSyntaxError {
     b = raw[p] else #outOfBounds -> -1;
     u8 = if b >= 128 { cw_utf8_step(raw, p, n) } else if b < 0 { -1 } else { 1 };
     bad' = u8 < 0;
-    out' = if u8 < 0 { out } else if b == 34 || b == 92 { out.push(92).push(b) } else if b == 8 {
-      out.push(92).push(98)
-    } else if b == 12 { out.push(92).push(102) } else if b == 10 { out.push(92).push(110) } else if b == 13 {
-      out.push(92).push(114)
-    } else if b == 9 { out.push(92).push(116) } else if b < 32 {
-      out
-        .push(92)
-        .push(117)
-        .push(48)
-        .push(48)
-        .push(json_hex_digit(shr(b, 4)))
-        .push(json_hex_digit(bitAnd(b, 15)))
-    } else if u8 > 1 { cw_push_span(out, raw, p, u8) } else { out.push(b) };
-    p' = if u8 > 0 { p + u8 } else { p };
+    if u8 > 0 {
+      out' = match b {
+        (34 | 92) -> out.push(92).push(b),
+        8 -> out.push(92).push(98),
+        12 -> out.push(92).push(102),
+        10 -> out.push(92).push(110),
+        13 -> out.push(92).push(114),
+        9 -> out.push(92).push(116),
+        (c is int[0..=31]) -> out
+          .push(92)
+          .push(117)
+          .push(48)
+          .push(48)
+          .push(json_hex_digit(shr(c, 4)))
+          .push(json_hex_digit(bitAnd(c, 15))),
+        _ -> if u8 > 1 then cw_push_span(out, raw, p, u8) else out.push(b),
+      };
+      p' = p + u8;
+    };
   };
   if lp.bad { #jsonSyntaxError } else { lp.out.push(34) }
 }

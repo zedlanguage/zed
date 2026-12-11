@@ -303,11 +303,17 @@ bp_bytes_eq(a: [int], b: [int]) -> bool = bp_bytes_cmp(a, b) == 0;
 bp_all_bytes_u8(xs: [int]) -> bool = loop i {
   initial .ok = true;
   while i < xs.len && ok;
-  b = bp_get(xs, i);
-  if b < 0 || b > 255 {
+  if !(bp_get(xs, i) is int[0..=255]) {
     ok' = false;
   };
 }.ok;
+
+/// Appends every byte of [src] onto [dst] in-place (`O(src.len)`, zero quadratic array copying).
+bp_append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(bp_get(src, i));
+}.out;
 
 /// Maps nibble `n` in `0..=15` to its lowercase ASCII hex byte (`'0'..'9'` or `'a'..'f'`).
 bp_nibble_ascii(n: int[0..=15]) -> int = if n < 10 then 48 + n else 87 + n;
@@ -402,9 +408,9 @@ bp_hash_pkg_entries(entries: [PkgByteEntry]) -> [int] {
     while i < ord.len;
     e: PkgByteEntry = entries[bp_get(ord, i)] else #outOfBounds -> def_e;
     // `write_u8(kind)` (`0x03`), `write_str(rel_path)` (`0x0A`), `write_bytes(content)` (`0x09`).
-    b1 = buf.push(0x03).push(e.kind);
-    b2 = push_le64(b1.push(0x0A), e.rel_path.len).concat(e.rel_path);
-    buf' = push_le64(b2.push(0x09), e.content.len).concat(e.content);
+    b1 = push_le64(buf.push(0x03).push(e.kind).push(0x0A), e.rel_path.len);
+    b2 = push_le64(bp_append_bytes(b1, e.rel_path).push(0x09), e.content.len);
+    buf' = bp_append_bytes(b2, e.content);
   }.buf;
   // `Domain::Source.as_str()` = `"zed.domain.source.v1"`.
   ctx = [122, 101, 100, 46, 100, 111, 109, 97, 105, 110, 46, 115, 111, 117, 114, 99, 101, 46, 118, 49];

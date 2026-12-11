@@ -78,27 +78,13 @@ type GpuVerifyError = #targetBlocker
   | #invalidDeviceCount
   | #invalidConfig;
 
-local gv_valid_devices(d: int) -> bool = d == 1 || d == 2 || d == 4 || d == 8;
+local gv_valid_devices(d: int) -> bool = d is int[1, 2, 4, 8];
 
 /// Verifies hardware accumulator bit-width across all 5 SKUs and 4 Ozaki alphabets (`64` Fixed, `31` INT8,
 /// `24` Blackwell/CDNA4 FP8/FP4); blocks FP6 and Hopper/Metal FP8/FP4 (`#targetBlocker`).
-gpu_verify_sku_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker = if sku_id < 1
-  || sku_id > 5
-  || alphabet_id < 0
-  || alphabet_id > 4
-  || alphabet_id == 3 { #targetBlocker } else if alphabet_id == 0 {
-  // Exact integer Fixed(m, n) requires no float tensor-core accumulator.
-  64
-} else if alphabet_id == 1 {
-  // INT8 Ozaki II uses exact INT32 accumulation (Lambda = 2^31 - 1).
-  31
-} else if sku_id == 1 || sku_id == 3 {
-  // Blackwell sm_100/103 and CDNA4 provide verified 24-bit integer-exact FP32 accumulation.
-  24
-} else {
-  // Hopper sm_90 (13-14 frac bits), Metal, and unverified SKUs statically block FP8/FP6/FP4.
-  #targetBlocker
-};
+gpu_verify_sku_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker = if !(sku_id is int[1..=5])
+  || !(alphabet_id is int[0..=2, 4]) { #targetBlocker } else if alphabet_id == 0 { 64 } else if alphabet_id
+  == 1 { 31 } else if sku_id is int[1, 3] { 24 } else { #targetBlocker };
 
 /// Unified fail-closed pre-emission GPU verification policy check enforcing SKU, budget, opt-in,
 /// `@cryptosafe`, and power-of-two device count (`1, 2, 4, 8`).
@@ -140,7 +126,7 @@ gpu_verify_sku_matrix_count() -> int = loop {
     initial alpha = 1;
     initial .ok_cnt = 0;
     while alpha <= 4;
-    pass = match gpu_verify_sku_accum_bits(sku, alpha) { #targetBlocker -> 0, _ -> 1 };
+    pass = match gpu_verify_sku_accum_bits(sku, alpha) { #targetBlocker -> 0, (is int) -> 1 };
     ok_cnt' = ok_cnt + pass;
     alpha' = alpha + 1;
   }.ok_cnt;

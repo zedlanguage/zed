@@ -1,12 +1,6 @@
 //! JSON object-row scanner and O(1) chained schema table for `dataframe` (`PortCaps = []`).
 
-import dataframe.json_num.{
-  DfJsonTok,
-  df_is_id_cont,
-  df_is_id_start,
-  df_is_ws,
-  df_parse_json5_val,
-};
+import dataframe.json_num.{DfJsonTok, df_is_id_cont, df_is_id_start, df_is_ws, df_parse_json5_val};
 
 struct DfKeyOut { ok: bool, bytes: Vec(int) }
 
@@ -14,14 +8,17 @@ struct DfSchema { kbuf: Vec(int), koffs: Vec(int), klens: Vec(int), next: Vec(in
 
 struct DfRowOut { status: int, schema: DfSchema, fv: Vec(f64), valid: Vec(int) }
 
-
 local df_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local df_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local df_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
 
 local df_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
 
-local df_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
+local df_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = if i >= 0 && i < v.len {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
 
 df_skip_ws(bs: Vec(int), start: int, end: int) -> int = loop k {
   initial .p = start;
@@ -199,21 +196,9 @@ df_parse_obj_row(
   fv0: Vec(f64),
   val0: Vec(int),
 ) -> DfRowOut {
-  init_rf = loop i {
-    initial .o: Vec(f64) = [];
-    while i < exp_cols;
-    o' = o.push(0.0);
-  }.o;
-  init_rv = loop i {
-    initial .o: Vec(int) = [];
-    while i < exp_cols;
-    o' = o.push(0);
-  }.o;
-  init_sn = loop i {
-    initial .o: Vec(int) = [];
-    while i < exp_cols;
-    o' = o.push(0);
-  }.o;
+  init_rf = for _ in 0..<exp_cols { 0.0 };
+  init_rv = for _ in 0..<exp_cols { 0 };
+  init_sn = for _ in 0..<exp_cols { 0 };
   row = loop c {
     initial fp = lo;
     initial .cols = 0;
@@ -249,15 +234,16 @@ df_parse_obj_row(
           done' = true;
           fp' = hi;
         } else {
-          ci = if is_first { cols } else { idx0 };
-          sc' = if is_first { df_schema_insert(sc, key.bytes) } else { sc };
+          ci = if is_first then cols else idx0;
+          if is_first {
+            sc' = df_schema_insert(sc, key.bytes);
+          };
           rf' = df_sf(rf, ci, pt.val);
-          rv' = df_si(rv, ci, if pt.is_null != 0 { 0 } else { 1 });
+          rv' = df_si(rv, ci, if pt.is_null != 0 then 0 else 1);
           sn' = df_si(sn, ci, 1);
           cols' = cols + 1;
-          st' = 0;
           done' = com_p >= hi;
-          fp' = if com_p < hi { com_p + 1 } else { hi };
+          fp' = if com_p < hi then com_p + 1 else hi;
         }
       }
     };

@@ -311,7 +311,7 @@ local x64_emit_body(
       ar = x64_arg_reg(im);
       b1 = if ar >= 0 then emit_mov_rr(b, 0, ar) else emit_load_rbp(b, 0, 16 + (im - 6) * 8);
       b' = x64_store_dst(b1, ra, i, 0);
-    } else if op == 2 || op == 3 || op == 4 || op == 11 || op == 12 || op == 13 {
+    } else if op is int[2..=4, 11..=13] {
       b' = x64_emit_alu_op(b, ra, i, op, u0, u1);
     } else if op == 5 {
       b1 = x64_emit_div_guard(x64_load_op(x64_load_op(b, ra, u0, 0), ra, u1, 10));

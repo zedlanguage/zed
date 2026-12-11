@@ -43,7 +43,9 @@ struct McuStackReport { ok: bool, err: int, peak_stack_bytes: int, visited_funcs
 
 local lay_vget(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
-local lay_vset(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+local lay_vset(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
 
 local lay_vfill(n: int, val: int) -> Vec(int) = loop i {
   while i < n;
@@ -81,8 +83,8 @@ mcu_layout_static_slots(slots_bs: Bytes) -> McuLayoutReport = if slots_bs.len mo
     shi = slots_bs.get(base + 2) else #outOfBounds -> 0;
     ap2 = slots_bs.get(base + 3) else #outOfBounds -> 0;
     sz = slo + shi * 256;
-    bad_slot = sz <= 0 || ap2 < 0 || ap2 > 3;
-    align = if ap2 >= 0 && ap2 <= 3 then shl(1, ap2) else 1;
+    bad_slot = sz <= 0 || !(ap2 is int[0..=3]);
+    align = if ap2 is int[0..=3] then shl(1, ap2) else 1;
     next_err = if err != 0 { err } else if kind == slot_kind_heap_dynamic() {
       lay_err_heap_alloc_rejected()
     } else if kind == slot_kind_gpu_buffer() { lay_err_gpu_rejected() } else if bad_slot {

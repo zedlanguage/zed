@@ -2,7 +2,6 @@
 //! (`zed/lib/dataframe/window_reshape.zed`, `PortCaps = []`): two-stack SWAG `rolling(W)` stats, circular
 //! monotonic-deque min/max, null-aware scans, hierarchical `pivot_table`, `melt`, `explode`.
 
-
 import dataframe.reshape_ops.{
   WrExplodeOut,
   WrMeltOut,
@@ -21,18 +20,21 @@ struct WrRollingMinMax { status: int, len: int, min_v: Vec(f64), max_v: Vec(f64)
 /// Output of null-aware float window/prefix series operators.
 struct WrSeriesF { status: int, len: int, fv: Vec(f64), valid: Vec(int) }
 
-
 struct WrAgg { cnt: int, sum: f64, m2: f64 }
 
 struct WrSwag { fc: Vec(int), fs: Vec(f64), fm: Vec(f64), fl: int, bl: int, bc: int, bs: f64, bm: f64 }
 
 local wr_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local wr_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local wr_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
 
 local wr_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
 
-local wr_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
+local wr_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = if i >= 0 && i < v.len {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
 
 // --- 1. O(N) Two-Stack SWAG Chan-Parallel rolling(W) Stats & Circular Deque Min/Max ---
 
@@ -307,9 +309,14 @@ wr_cumscan(fv: Vec(f64), valid: Vec(int), kind: int) -> WrSeriesF {
       while i < n;
       x = wr_gf(fv, i, 0.0);
       ok = wr_gi(valid, i, 0) != 0 && !(x != x);
-      nxt = if !ok { acc } else if !has { x } else if kind == 0 { acc + x } else if kind == 1 {
-        acc * x
-      } else if kind == 2 { if x < acc then x else acc } else { if x > acc then x else acc };
+      nxt = if !ok { acc } else if !has { x } else {
+        match kind {
+          0 -> acc + x,
+          1 -> acc * x,
+          2 -> if x < acc then x else acc,
+          _ -> if x > acc then x else acc,
+        }
+      };
       has' = has || ok;
       acc' = nxt;
       out' = out.push(if ok then nxt else 0.0);
@@ -331,12 +338,18 @@ wr_pivot_table(
 ) -> WrPivotTable = wr_pivot_table_impl(row_keys, col_keys, vals, valid, agg_mode);
 
 /// Unpivots column-major [val_cols_flat] (`id_col.len * n_val_cols`) into long `(id, var_col, value)` rows.
-wr_melt(id_col: Vec(int), val_cols_flat: Vec(f64), n_val_cols: int) -> WrMeltOut =
-  wr_melt_impl(id_col, val_cols_flat, n_val_cols);
+wr_melt(id_col: Vec(int), val_cols_flat: Vec(f64), n_val_cols: int) -> WrMeltOut = wr_melt_impl(
+  id_col,
+  val_cols_flat,
+  n_val_cols,
+);
 
 /// Flattens a CSR list column (empty lists emit one null row matching pandas `explode`).
-wr_explode(row_ids: Vec(int), elem_offs: Vec(int), elem_vals: Vec(int)) -> WrExplodeOut =
-  wr_explode_impl(row_ids, elem_offs, elem_vals);
+wr_explode(row_ids: Vec(int), elem_offs: Vec(int), elem_vals: Vec(int)) -> WrExplodeOut = wr_explode_impl(
+  row_ids,
+  elem_offs,
+  elem_vals,
+);
 
 /// PMU scaling driver: strictly O(N) sliding `rolling(W=64)` sum + monotonic-deque min/max + cumsum.
 wr_bench_rolling_64(n: int) -> int {

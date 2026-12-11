@@ -45,22 +45,25 @@ local fm_scale_pow2(v: f64, exp: int) -> f64 = loop {
 }.cur;
 
 /// Certified worst-case relative error bound for `(op_id, tier)`.
-fast_math_cert_rel_err(op_id: int, tier: int) -> f64 | #invalidApprox {
-  if op_id < 1 || op_id > 7 || tier < 1 || tier > 3 { #invalidApprox } else if tier == 1 {
-    if op_id <= 2 then 0.0005 else 0.002
-  } else if tier == 2 { if op_id <= 2 then 0.0000005 else 0.000002 } else { 0.00000000005 }
-}
+fast_math_cert_rel_err(op_id: int, tier: int) -> f64 | #invalidApprox = if !(op_id is int[1..=7]) {
+  #invalidApprox
+} else {
+  match tier {
+    1 -> if op_id <= 2 then 0.0005 else 0.002,
+    2 -> if op_id <= 2 then 0.0000005 else 0.000002,
+    3 -> 0.00000000005,
+    _ -> #invalidApprox,
+  }
+};
 
 /// Certified worst-case absolute error bound for `(op_id, tier)`.
-fast_math_cert_abs_err(op_id: int, tier: int) -> f64 | #invalidApprox {
-  if op_id < 1 || op_id > 7 || tier < 1 || tier > 3 then #invalidApprox else if tier
-    == 1 then 0.002 else if tier == 2 then 0.000002 else 0.00000000005
-}
+fast_math_cert_abs_err(op_id: int, tier: int) -> f64 | #invalidApprox = if !(op_id is int[1..=7]) {
+  #invalidApprox
+} else { match tier { 1 -> 0.002, 2 -> 0.000002, 3 -> 0.00000000005, _ -> #invalidApprox } };
 
 /// Required Newton-Raphson refinement steps to meet certified tier bounds (`2, 3, 4` for rcp/rsqrt).
-fast_math_steps_for(op_id: int, tier: int) -> int = if (op_id == 1 || op_id == 2)
-  && tier >= 1
-  && tier <= 3 then tier + 1 else 0;
+fast_math_steps_for(op_id: int, tier: int) -> int = if op_id is int[1..=2] && tier is int[1..=3] then tier
+  + 1 else 0;
 
 // Strategy tag: 1 = NewtonRaphson, 2 = RemezMinimaxPoly.
 local fm_strategy_tag(op_id: int, tier: int) -> int = if op_id <= 2 && tier >= 1 then 1 else 2;
@@ -319,17 +322,20 @@ fast_gelu_approx(x: f64) -> f64 {
 }
 
 /// Evaluates an admitted `FastMathCert` at `x`, forwarding `cert.steps` to NR kernels.
-fast_math_eval(cert: FastMathCert, x: f64) -> f64 | #domainError | #invalidApprox {
-  if !cert.admitted || cert.op_id < 1 || cert.op_id > 7 then #invalidApprox else if cert.op_id
-    == 1 then fast_rcp_nr(x, cert.steps) else if cert.op_id == 2 then fast_rsqrt_nr(
-    x,
-    cert.steps,
-  ) else if cert.op_id == 3 then fast_exp_remez(x) else if cert.op_id == 4 then fast_log_remez(
-    x,
-  ) else if cert.op_id == 5 then fast_tanh_approx(x) else if cert.op_id == 6 then fast_silu_approx(
-    x,
-  ) else fast_gelu_approx(x)
-}
+fast_math_eval(cert: FastMathCert, x: f64) -> f64 | #domainError | #invalidApprox = if !cert.admitted {
+  #invalidApprox
+} else {
+  match cert.op_id {
+    1 -> fast_rcp_nr(x, cert.steps),
+    2 -> fast_rsqrt_nr(x, cert.steps),
+    3 -> fast_exp_remez(x),
+    4 -> fast_log_remez(x),
+    5 -> fast_tanh_approx(x),
+    6 -> fast_silu_approx(x),
+    7 -> fast_gelu_approx(x),
+    _ -> #invalidApprox,
+  }
+};
 
 /// Constant-time O(1) zero-allocation `@approx` budget admission benchmark (`ExpectZero`).
 fast_math_bench_o1_policy(n: int) -> int {

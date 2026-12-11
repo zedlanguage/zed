@@ -46,31 +46,19 @@ local abi_max(a: int, b: int) -> int = if a > b then a else b;
 /// Return target-device byte size of `field_kind`, failing closed with `#targetBlocker` when the target
 /// device ABI lacks native support (e.g., Metal `f64`/`i128`/generic ptr).
 device_field_size(target_id: int, field_kind: int) -> int | #abiRejected | #targetBlocker {
-  if target_id < 1 || target_id > 13 { #targetBlocker } else if field_kind < 1 || field_kind > 10 {
+  if !(target_id is int[1..=13]) { #targetBlocker } else if !(field_kind is int[1..=10]) {
     #abiRejected
-  } else if field_kind == 1 { 1 } else if field_kind == 2 || field_kind == 4 {
-    if field_kind == 4 && (target_id == 7 || target_id == 8 || target_id == 9) then #targetBlocker else 4
-  } else if field_kind == 3 || field_kind == 10 { 8 } else if field_kind == 5 {
-    if target_id == 7 || target_id == 8 || target_id == 9 || target_id == 12 then #targetBlocker else 8
-  } else if field_kind == 6 {
-    if target_id == 12 || target_id == 13 then #targetBlocker else 16
-  } else if field_kind == 7 {
-    if target_id == 7 || target_id == 8 || target_id == 9 { #targetBlocker } else if target_id == 11
-      || target_id == 12 {
-      // AMD ROCm & Apple Metal `float3` occupies 16 bytes (16-byte aligned).
-      16
-    } else {
-      // Host CPU, CUDA `float3`, and Vulkan std430 `vec3` have 12-byte payload.
-      12
-    }
-  } else if field_kind == 8 {
-    if target_id == 7 || target_id == 8 || target_id == 9 then #targetBlocker else 16
   } else {
-    // Generic pointer (`field_kind == 9`): forbidden on Metal (`12`), Vulkan (`13`), HDL (`9`).
-    if target_id == 9 || target_id == 12 || target_id == 13 then #targetBlocker else if target_id == 5
-      || target_id == 6
-      || target_id == 7
-      || target_id == 8 then 4 else 8
+    match field_kind {
+      1 -> 1,
+      (2 | 4) -> if field_kind == 4 && target_id is int[7..=9] then #targetBlocker else 4,
+      (3 | 10) -> 8,
+      5 -> if target_id is int[7..=9, 12] then #targetBlocker else 8,
+      6 -> if target_id is int[12..=13] then #targetBlocker else 16,
+      7 -> if target_id is int[7..=9] { #targetBlocker } else if target_id is int[11..=12] { 16 } else { 12 },
+      8 -> if target_id is int[7..=9] then #targetBlocker else 16,
+      _ -> if target_id is int[9, 12..=13] then #targetBlocker else if target_id is int[5..=8] then 4 else 8,
+    }
   }
 }
 
@@ -80,8 +68,8 @@ device_field_align(target_id: int, field_kind: int) -> int | #abiRejected | #tar
   if sz == -1 { #abiRejected } else if sz == -2 { #targetBlocker } else if field_kind == 7 {
     // Key cross-architecture divergence (`design/05-04 §4.3`): CUDA `float3` & host packed = 4 B align;
     // ROCm/Metal/Vulkan std430 `vec3` = 16 B align!
-    if target_id == 11 || target_id == 12 || target_id == 13 then 16 else 4
-  } else if field_kind == 6 || field_kind == 8 { 16 } else { sz }
+    if target_id is int[11..=13] then 16 else 4
+  } else if field_kind is int[6, 8] { 16 } else { sz }
 }
 
 /// Compute target-device struct field offsets, alignment, padding, and single-field capture flattening
@@ -140,10 +128,14 @@ dlpack_flag_is_copied() -> int = 2;
 dlpack_flag_subbyte_padded() -> int = 4;
 
 /// Map Zed `TargetKind` (`1..=13`) to standard DLPack v1.0 `DLDeviceType` discriminant.
-dlpack_device_type_for_target(target_id: int) -> int | #targetBlocker {
-  if target_id >= 1 && target_id <= 4 then 1 else if target_id == 10 then 2 else if target_id
-    == 11 then 10 else if target_id == 12 then 8 else if target_id == 13 then 7 else #targetBlocker
-}
+dlpack_device_type_for_target(target_id: int) -> int | #targetBlocker = match target_id {
+  (1 | 2 | 3 | 4) -> 1,
+  10 -> 2,
+  11 -> 10,
+  12 -> 8,
+  13 -> 7,
+  _ -> #targetBlocker,
+};
 
 /// Compute byte width per vector item (`(bits * lanes) / 8`) matching `DLDataType::item_bytes`.
 dlpack_item_bytes(dtype_code: int, bits: int, lanes: int) -> int | #invalidDlPack {

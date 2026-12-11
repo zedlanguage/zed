@@ -30,7 +30,9 @@ struct MmaTilePlan {
 
 local lay_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
-local lay_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+local lay_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
 
 local lay_fill(n: int, val: int) -> Vec(int) = loop i {
   while i < n;
@@ -113,10 +115,12 @@ layout_check_affine_stride(swizzle_bits: int) -> int | #nonAffineLayout {
 }
 
 /// Hardware per-CTA shared-memory capacity in bytes for GPU targets `10..=13`.
-gpu_smem_limit_bytes(target_id: int) -> int | #targetBlocker {
-  if target_id == 10 || target_id == 11 then 65536 else if target_id == 12 then 32768 else if target_id
-    == 13 then 49152 else #targetBlocker
-}
+gpu_smem_limit_bytes(target_id: int) -> int | #targetBlocker = match target_id {
+  (10 | 11) -> 65536,
+  12 -> 32768,
+  13 -> 49152,
+  _ -> #targetBlocker,
+};
 
 /// Compute exact 32-bank conflict degree for a 32-lane warp striding column `col_idx` across `min(32, rows)`
 /// consecutive rows of a `(rows x cols)` tile (`elem_bytes` per element).
@@ -134,7 +138,7 @@ smem_col_bank_conflicts(
     || cols <= 0
     || col_idx < 0
     || col_idx >= cols
-    || elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8
+    || !(elem_bytes is int[1, 2, 4, 8])
     || bits != 0 && !swizzle_spec_valid(bits, base, shift, width_bits) { #invalidLayout } else {
     lanes = if rows < 32 then rows else 32;
     sim = loop r {
@@ -215,20 +219,20 @@ mma_plan_warp_tile(
   num_warps: int,
 ) -> MmaTilePlan | #invalidLayout | #targetBlocker {
   limit = gpu_smem_limit_bytes(target_id) else #targetBlocker -> -1;
-  if limit < 0 || dtype_tag < 1 || dtype_tag > 4 { #targetBlocker } else if target_id == 12
-    && (dtype_tag == 2 || dtype_tag == 3) { #targetBlocker } else if target_id == 13
-    && (dtype_tag == 3 || dtype_tag == 4) { #targetBlocker } else if (target_id == 10 || target_id == 11)
-    && dtype_tag == 4 { #targetBlocker } else if tile_m <= 0 || tile_n <= 0 || tile_k <= 0 || num_warps <= 0 {
-    #invalidLayout
-  } else {
+  if limit < 0 || !(dtype_tag is int[1..=4]) { #targetBlocker } else if target_id == 12
+    && dtype_tag is int[2..=3] { #targetBlocker } else if target_id == 13 && dtype_tag is int[3..=4] {
+    #targetBlocker
+  } else if target_id is int[10..=11] && dtype_tag == 4 { #targetBlocker } else if tile_m <= 0
+    || tile_n <= 0
+    || tile_k <= 0
+    || num_warps <= 0 { #invalidLayout } else {
     mma_m = if target_id == 10 && dtype_tag == 3 then 8 else if target_id == 12 then 8 else 16;
-    mma_n = if target_id == 10 || target_id == 12 then 8 else 16;
+    mma_n = if target_id is int[10, 12] then 8 else 16;
     mma_k = if dtype_tag == 3 then 4 else if target_id == 12 then 8 else if dtype_tag == 2
-      && (target_id == 10 || target_id == 11) then 32 else 16;
-    elem_b = if dtype_tag == 2 then 1 else if dtype_tag == 1 then 2 else if dtype_tag == 4 then 4 else 8;
+      && target_id is int[10..=11] then 32 else 16;
+    elem_b = match dtype_tag { 2 -> 1, 1 -> 2, 4 -> 4, _ -> 8 };
     warp_w = if target_id == 11 then 64 else 32;
-    isa = if target_id == 10 then dtype_tag else if target_id == 11 then dtype_tag + 3 else if target_id
-      == 12 then 7 else 8;
+    isa = match target_id { 10 -> dtype_tag, 11 -> dtype_tag + 3, 12 -> 7, _ -> 8 };
     smem_req = (tile_m * tile_k + tile_k * tile_n) * elem_b;
     if tile_m mod mma_m != 0 || tile_n mod mma_n != 0 || tile_k mod mma_k != 0 || smem_req > limit {
       #invalidLayout

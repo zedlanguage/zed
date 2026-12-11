@@ -27,11 +27,17 @@ import util.{
 ///
 /// ## Returns
 /// `true` iff [cmp] satisfies [op].
-local eval_op(op: int, cmp: int) -> bool = if op == 0 then cmp == 0 else if op == 1 then cmp != 0 else if op
-  == 2 then cmp <= 0 else if op == 3 then cmp >= 0 else if op == 4 then cmp < 0 else cmp > 0;
+local eval_op(op: int[0..=5], cmp: int) -> bool = match op {
+  0 -> cmp == 0,
+  1 -> cmp != 0,
+  2 -> cmp <= 0,
+  3 -> cmp >= 0,
+  4 -> cmp < 0,
+  5 -> cmp > 0,
+};
 
 /// Matches comparison operator starting at [p] in [bs], returning `(op_code, op_len)` or `(-1, 0)`.
-local match_filter_op(bs: Bytes, p: int, n: int) -> (int, int) {
+local match_filter_op(bs: Bytes, p: int, n: int) -> (int[-1..=5], int[0..=2]) {
   b = b_get(bs, p);
   b1 = if p + 1 < n then b_get(bs, p + 1) else 0;
   if b == 61 && b1 == 61 then (0, 2) else if b == 33 && b1 == 61 then (1, 2) else if b == 60
@@ -49,14 +55,14 @@ local match_filter_op(bs: Bytes, p: int, n: int) -> (int, int) {
 ///
 /// ## Returns
 /// `#ok((col_name, op_code, literal))` or `#queryError(msg)`.
-local parse_filter_clause(clause: Utf8String) -> #ok((Utf8String, int, Utf8String))
+local parse_filter_clause(clause: Utf8String) -> #ok((Utf8String, int[0..=5], Utf8String))
   | #queryError(Utf8String) {
   bs = clause.bytes();
   n = bs.len;
   st = loop {
     initial p = 0;
     initial in_q = false;
-    initial .op = -1;
+    initial .op: int[-1..=5] = -1;
     initial .pos = -1;
     initial .olen = 0;
     while p < n && op < 0;
@@ -76,20 +82,24 @@ local parse_filter_clause(clause: Utf8String) -> #ok((Utf8String, int, Utf8Strin
       p' = p + 1;
     };
   };
-  if st.op < 0 { #queryError("invalid filter clause `" ++ clause ++ "`") } else {
+  sop = st.op;
+  if sop < 0 { #queryError("invalid filter clause `" ++ clause ++ "`") } else {
     lhs = b_str(bs, 0, st.pos).trim();
     rhs = b_str(bs, st.pos + st.olen, n).trim();
     if lhs.byte_len == 0 || rhs.byte_len == 0 {
       #queryError("invalid filter clause `" ++ clause ++ "`")
-    } else { #ok((lhs, st.op, rhs)) }
+    } else { #ok((lhs, sop, rhs)) }
   }
 }
 
+/// Returns `true` iff [cell] is `#null`.
+local is_null_cell(cell: CellVal) -> bool = match cell { #null -> true, (#i(_) | #f(_) | #s(_)) -> false };
+
 /// Compares non-null [cell] against typed literal [rhs] returning `-1`, `0`, or `1`.
 local cmp_cell_val(cell: CellVal, rhs: CellVal) -> int = match cell {
-  #i(a) -> match rhs { #i(b) -> if a < b then -1 else if a > b then 1 else 0, _ -> 0 },
-  #f(a) -> match rhs { #f(b) -> if a < b then -1 else if a > b then 1 else 0, _ -> 0 },
-  #s(a) -> match rhs { #s(b) -> cmp_str(a, b), _ -> 0 },
+  #i(a) -> match rhs { #i(b) -> if a < b then -1 else if a > b then 1 else 0, (#f(_) | #s(_) | #null) -> 0 },
+  #f(a) -> match rhs { #f(b) -> if a < b then -1 else if a > b then 1 else 0, (#i(_) | #s(_) | #null) -> 0 },
+  #s(a) -> match rhs { #s(b) -> cmp_str(a, b), (#i(_) | #f(_) | #null) -> 0 },
   #null -> 0,
 };
 
@@ -104,7 +114,7 @@ local cmp_cell_val(cell: CellVal, rhs: CellVal) -> int = match cell {
 ///
 /// ## Returns
 /// Filtered row indices or `#queryError(msg)` on type mismatch.
-local apply_one_filter(t: Table, keep: [int], col: int, op: int, lit: Utf8String) -> [int]
+local apply_one_filter(t: Table, keep: [int], col: int, op: int[0..=5], lit: Utf8String) -> [int]
   | #queryError(Utf8String) {
   ct = get_int(t.col_types, col, 2);
   parsed: #ok(CellVal) | #queryError(Utf8String) = if ct == 0 {
@@ -134,7 +144,7 @@ local apply_one_filter(t: Table, keep: [int], col: int, op: int, lit: Utf8String
         while i < keep.len;
         r = get_int(keep, i, 0);
         cv = get_cell(t.cells, base + r);
-        if match cv { #null -> false, _ -> eval_op(op, cmp_cell_val(cv, rhs)) } {
+        if !is_null_cell(cv) && eval_op(op, cmp_cell_val(cv, rhs)) {
           out' = out.push(r);
         };
       }.out
@@ -361,9 +371,12 @@ table_group_by(t: Table, key_col: Utf8String, val_col: Utf8String) -> Table
         while r < t.n_rows;
         kv = get_cell(t.cells, kbase + r);
         vv = get_cell(t.cells, vbase + r);
-        if match kv { #null -> false, _ -> true } && match vv { #i(_) -> true, #f(_) -> true, _ -> false } {
-          fv = match vv { #i(iv) -> f64(iv), #f(x) -> x, _ -> 0.0 };
-          a' = group_acc_add(a, table_cell_str(t, kc, r), fv);
+        if !is_null_cell(kv) {
+          a' = match vv {
+            #i(iv) -> group_acc_add(a, table_cell_str(t, kc, r), f64(iv)),
+            #f(fv) -> group_acc_add(a, table_cell_str(t, kc, r), fv),
+            (#s(_) | #null) -> a,
+          };
         };
       }.a;
       Table(
@@ -392,8 +405,8 @@ local row_leq(t: Table, col: int, descending: bool, ra: int, rb: int) -> bool {
   base = col * t.n_rows;
   ca = get_cell(t.cells, base + ra);
   cb = get_cell(t.cells, base + rb);
-  na = match ca { #null -> true, _ -> false };
-  nb = match cb { #null -> true, _ -> false };
+  na = is_null_cell(ca);
+  nb = is_null_cell(cb);
   if na && nb { true } else if na { false } else if nb { true } else {
     cmp = cmp_cell_val(ca, cb);
     if descending then cmp >= 0 else cmp <= 0

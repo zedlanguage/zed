@@ -245,7 +245,7 @@ http_validate_request_line(raw: [int], line_end: int) -> HttpReqLine {
 
 http_parse_header_line(raw: [int], start: int, end: int) -> HttpHeaderInfo {
   first = raw[start] else #outOfBounds -> 0;
-  obs_fold = first == 32 || first == 9;
+  obs_fold = first is int[9, 32];
   lp_col = loop i {
     initial .col = -1;
     while start + i < end && col == -1;
@@ -427,15 +427,17 @@ http_serialize_request(method: [int], target: [int], host: [int], body: [int]) -
     || http_has_forbidden_ctl(host, false) { #httpCrlfInjection } else if !http_is_valid_token(method) {
     #httpInvalidHeader
   } else {
-    http_append_bytes([], method)
-      .push(32)
-      .concat(http_append_bytes([], target))
-      .concat([32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32])
-      .concat(http_append_bytes([], host))
-      .concat([13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32])
-      .concat(http_uint_ascii(body.len()))
-      .concat([13, 10, 13, 10])
-      .concat(http_append_bytes([], body))
+    p0 = http_append_bytes([], method).push(32);
+    p1 = http_append_bytes(p0, target);
+    p2 = http_append_bytes(p1, [32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32]);
+    p3 = http_append_bytes(p2, host);
+    p4 = http_append_bytes(
+      p3,
+      [13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32],
+    );
+    p5 = http_append_bytes(p4, http_uint_ascii(body.len()));
+    p6 = http_append_bytes(p5, [13, 10, 13, 10]);
+    http_append_bytes(p6, body)
   }
 }
 

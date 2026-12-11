@@ -4,7 +4,9 @@
 
 local elf_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
-local elf_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+local elf_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
 
 local elf_push_u16(buf: Vec(int), v: int) -> Vec(int) = buf.push(v mod 256).push(v div 256 mod 256);
 
@@ -97,7 +99,7 @@ local elf_inputs_valid(
       while i < code.len;
       initial .ok = r_ok;
       b = elf_get(code, i, -1);
-      ok' = if ok == 0 || b < 0 || b > 255 then 0 else 1;
+      ok' = if ok == 0 || !(b is int[0..=255]) then 0 else 1;
     }.ok;
     b_ok != 0
   }

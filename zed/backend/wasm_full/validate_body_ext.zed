@@ -109,17 +109,15 @@ step_simd_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> Bo
           };
         }.ok;
       (if ok_l then p + 16 else -1, 123, 123, 123)
-    } else if sub == 14 || sub == 78 || sub == 174 || sub == 186 || sub >= 240 && sub <= 243 {
-      (p, 123, 123, 123)
-    } else if sub == 15 || sub == 20 { (p, if sub == 15 then 127 else 124, 0, 123) } else if sub == 27
-      || sub == 33
-      || sub == 34 {
+    } else if sub is int[14, 78, 174, 186, 240..=243] { (p, 123, 123, 123) } else if sub == 15 || sub == 20 {
+      (p, if sub == 15 then 127 else 124, 0, 123)
+    } else if sub is int[27, 33..=34] {
       lim = if sub == 27 then 4 else 2;
       q = if p < end && get_byte(bytes, p, lim) < lim then p + 1 else -1;
       if sub == 34 then (q, 123, 124, 123) else (q, 123, 0, if sub == 27 then 127 else 124)
-    } else if sub == 109 { (p, 123, 127, 123) } else if sub == 135 || sub == 136 || sub == 239 {
-      (p, 123, 0, 123)
-    } else { (-1, 0, 0, 0) };
+    } else if sub == 109 { (p, 123, 127, 123) } else if sub is int[135..=136, 239] { (p, 123, 0, 123) } else {
+      (-1, 0, 0, 0)
+    };
     if np < 0 { fail_body(st) } else if b_t != 0 { step_bin(set_pos(st, np), a_t, b_t, r_t, m) } else if a_t
       != 0 { step_un(set_pos(st, np), a_t, r_t, m) } else { push_ty(set_pos(st, np), r_t) }
   }
@@ -189,9 +187,7 @@ step_gc_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> Body
   if gpk < 0 { fail_body(st) } else {
     sub = pk_val(gpk);
     p = pk_pos(gpk);
-    if sub >= 0 && sub <= 5 { step_gc_struct(bytes, sub, p, end, st, m) } else if sub == 6
-      || sub == 7
-      || sub >= 11 && sub <= 14 {
+    if sub is int[0..=5] { step_gc_struct(bytes, sub, p, end, st, m) } else if sub is int[6..=7, 11..=14] {
       tpk = read_u32_pk(bytes, p, end);
       ti = if tpk >= 0 then pk_val(tpk) else -1;
       if tpk < 0 || ti >= ty_count(m) || ty_kind(m, ti) != 2 { fail_body(st) } else {
@@ -212,7 +208,7 @@ step_gc_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> Body
           if !pk_ok then fail_body(st) else step_bin(s0, a_t, 127, r_t, m)
         }
       }
-    } else if sub == 15 || sub == 28 || sub == 29 || sub == 30 {
+    } else if sub is int[15, 28..=30] {
       in_t = if sub == 15 then 106 else if sub == 28 then 127 else 108;
       out_t = if sub == 28 then 108 else 127;
       step_un(set_pos(st, p), in_t, out_t, m)

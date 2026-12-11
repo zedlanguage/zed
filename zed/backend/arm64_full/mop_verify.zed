@@ -22,25 +22,23 @@ local mk_mop(kind: int, dst: int, src1: int, src2: int, imm: int, aux: int) -> M
 
 local lower_arm_mem_ctrl_mops(inst: ArmInst) -> [MOp] {
   op = inst.op;
-  if op == 28 || op == 30 || op == 32 || op == 52 {
+  if op is int[28, 30, 32, 52] {
     idx_r = if op == 30 then inst.rm else -1;
     [mk_mop(1, inst.rd, inst.rn, idx_r, inst.imm, if op == 52 then 1 else 0)]
-  } else if op == 29 || op == 31 || op == 33 || op == 53 {
+  } else if op is int[29, 31, 33, 53] {
     idx_r = if op == 31 then inst.rm else -1;
     [mk_mop(2, inst.rd, inst.rn, idx_r, inst.imm, if op == 53 then 1 else 0)]
-  } else if op == 34 || op == 36 || op == 54 {
-    wb = if op == 34 || op == 54 then inst.imm else 0;
+  } else if op is int[34, 36, 54] {
+    wb = if op is int[34, 54] then inst.imm else 0;
     [mk_mop(2, inst.rd, inst.rn, inst.ra, inst.imm, wb)]
-  } else if op == 35 || op == 37 || op == 55 {
-    wb = if op == 35 || op == 55 then inst.imm else 0;
+  } else if op is int[35, 37, 55] {
+    wb = if op is int[35, 55] then inst.imm else 0;
     [mk_mop(1, inst.rd, inst.rn, inst.ra, inst.imm, wb)]
-  } else if op >= 38 && op <= 51 || op >= 56 && op <= 64 {
-    [mk_mop(6, inst.rd, inst.rn, inst.rm, 0, op)]
-  } else if op == 65 { [mk_mop(4, -1, -1, -1, inst.imm, 0)] } else if op == 66 {
-    [mk_mop(7, 30, -1, -1, inst.imm, 2)]
-  } else if op == 67 { [mk_mop(4, -1, -2, -1, inst.imm, 1)] } else if op == 68 || op == 69 {
-    [mk_mop(4, -1, inst.rd, -1, inst.imm, 1)]
-  } else if op == 70 || op == 71 {
+  } else if op is int[38..=51, 56..=64] { [mk_mop(6, inst.rd, inst.rn, inst.rm, 0, op)] } else if op == 65 {
+    [mk_mop(4, -1, -1, -1, inst.imm, 0)]
+  } else if op == 66 { [mk_mop(7, 30, -1, -1, inst.imm, 2)] } else if op == 67 {
+    [mk_mop(4, -1, -2, -1, inst.imm, 1)]
+  } else if op == 68 || op == 69 { [mk_mop(4, -1, inst.rd, -1, inst.imm, 1)] } else if op == 70 || op == 71 {
     if op == 71 { [mk_mop(7, 30, inst.rn, -1, 0, 2)] } else { [mk_mop(4, -1, inst.rn, -1, 0, 2)] }
   } else if op == 72 { [mk_mop(7, -1, inst.rn, -1, 0, 3)] } else if op == 73 {
     [mk_mop(5, -1, -1, -1, inst.imm, 1)]
@@ -53,13 +51,13 @@ lower_arm_to_mops(inst: ArmInst) -> [MOp] {
     scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
     delta = if op == 1 then 0 - scaled else scaled;
     [mk_mop(0, inst.rd, inst.rn, -1, delta, 0)]
-  } else if op == 2 || op == 3 || op == 4 {
+  } else if op is int[2..=4] {
     if op == 4 { [mk_mop(3, -1, inst.rn, -1, inst.imm, 0)] } else {
       [mk_mop(0, inst.rd, inst.rn, -1, inst.imm, 0), mk_mop(3, -1, inst.rn, -1, inst.imm, 0)]
     }
-  } else if op == 5 || op == 6 || op >= 11 && op <= 20 {
+  } else if op is int[5..=6, 11..=20] {
     [mk_mop(0, inst.rd, inst.rn, inst.rm, 0, op)]
-  } else if op == 7 || op == 8 || op == 9 {
+  } else if op is int[7..=9] {
     if op == 9 { [mk_mop(3, -1, inst.rn, inst.rm, 0, 0)] } else {
       [mk_mop(0, inst.rd, inst.rn, inst.rm, 0, 0), mk_mop(3, -1, inst.rn, inst.rm, 0, 0)]
     }
@@ -73,10 +71,9 @@ lower_arm_to_mops(inst: ArmInst) -> [MOp] {
 
 struct MeetsReport { ok: bool, error_code: int, mop_count: int, max_frame_depth: int, div_guarded_count: int }
 
-local mop_count_of_inst(inst: ArmInst) -> int = if inst.op < 0 then 0 else if inst.op == 2
-  || inst.op == 3
-  || inst.op == 7
-  || inst.op == 8 then 2 else 1;
+local mop_count_of_inst(inst: ArmInst) -> int = if inst.op < 0 { 0 } else if inst.op is int[2..=3, 7..=8] {
+  2
+} else { 1 };
 
 local build_ext_branch_targets(words: [int]) -> [int] {
   n = words.len;
@@ -85,7 +82,7 @@ local build_ext_branch_targets(words: [int]) -> [int] {
     while pc < n;
     inst = decode_word(gi(words, pc, -1));
     op = inst.op;
-    if op == 65 || op == 67 || op == 68 || op == 69 {
+    if op is int[65, 67..=69] {
       tgt = pc + inst.imm div 4;
       is_g1 = op == 69 && tgt == pc + 3 && pc + 2 < n && decode_word(gi(words, pc + 2, -1)).op == 73;
       is_g2 = op == 69 && tgt == pc + 2 && pc + 1 < n && decode_word(gi(words, pc + 1, -1)).op == 73;

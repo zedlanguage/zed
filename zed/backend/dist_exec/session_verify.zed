@@ -41,7 +41,7 @@ dist_worker_install_frame(w: DistWorkerState, frame: [int]) -> (DistWorkerState,
         vc -> {
           key = ship_closure_key(dec.claimed_hash);
           plen = dec.payload_bytes.len;
-          already = match w.cached_sizes.get(key) { #notFound -> false, _ -> true };
+          already = match w.cached_sizes.get(key) { #notFound -> false, (is int) -> true };
           next_w = w with {
             cached_sizes = w.cached_sizes.set(key, plen),
             cached_count = if already then w.cached_count else w.cached_count + 1,

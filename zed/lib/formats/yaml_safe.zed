@@ -51,6 +51,10 @@ tc_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() then -1 else bitAnd
 /// Reads index [i] from [v] with default [def].
 tc_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
 
+local tc_set(v: [int], i: int, x: int) -> [int] = if i >= 0 && i < v.len() {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
+
 /// Mixes integer [x] into rolling 31-bit checksum [h].
 tc_mix(h: int, x: int) -> int {
   r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
@@ -185,7 +189,7 @@ local tc_rehash_anchors(buf: [int], offs: [int], lens: [int], new_cap: int) -> (
     l = tc_get(lens, i, 0);
     slot = bitAnd(tc_hash_slice(buf, o, o + l), new_cap - 1);
     head = tc_get(bkt, slot, -1);
-    bkt' = bkt.set(slot, i) else #outOfBounds -> bkt;
+    bkt' = tc_set(bkt, slot, i);
     nxt' = nxt.push(head);
   };
   (lp.nxt, lp.bkt)
@@ -287,18 +291,18 @@ local tc_yaml_pop_closed(
   k = s.act_idx.len() - 1;
   id = tc_get(s.act_idx, k, -1);
   pw = tc_get(s.act_pend, k, 0);
-  nw = if id >= 0 && id < s.a_weights.len() && pw > 0 then (s.a_weights.set(
+  nw = if id >= 0 && id < s.a_weights.len() && pw > 0 then tc_set(
+    s.a_weights,
     id,
     tc_cap_add(tc_get(s.a_weights, id, 1), pw, max_nodes + 1),
-  )
-    else #outOfBounds -> s.a_weights) else s.a_weights;
+  ) else s.a_weights;
   oc = (s.act_open[id] else #notFound -> 0) - 1;
   nap = tc_pop_i(s.act_pend);
-  nap2 = if nap.len() > 0 && pw > 0 then (nap.set(
+  nap2 = if nap.len() > 0 && pw > 0 then tc_set(
+    nap,
     nap.len() - 1,
     tc_cap_add(tc_get(nap, nap.len() - 1, 0), pw, max_nodes + 1),
-  )
-    else #outOfBounds -> nap) else nap;
+  ) else nap;
   s' = s with {
     a_weights = nw,
     act_idx = tc_pop_i(s.act_idx),
@@ -319,11 +323,11 @@ local tc_yaml_commit_line(
   lh: int,
   max_nodes: int,
 ) -> TcYamlStep {
-  ap1 = if st.act_pend.len() > 0 then (st.act_pend.set(
+  ap1 = if st.act_pend.len() > 0 then tc_set(
+    st.act_pend,
     st.act_pend.len() - 1,
     tc_cap_add(tc_get(st.act_pend, st.act_pend.len() - 1, 0), sc.lw, max_nodes + 1),
-  )
-    else #outOfBounds -> st.act_pend) else st.act_pend;
+  ) else st.act_pend;
   has_def = sc.def_s >= 0 && sc.def_e > sc.def_s;
   existing = if has_def then tc_find_anchor(
     buf,
@@ -341,12 +345,12 @@ local tc_yaml_commit_line(
   ins_ht = if has_def && existing < 0 {
     if nao.len() * 2 >= st.a_bkt.len() { tc_rehash_anchors(buf, nao, nal, st.a_bkt.len() * 2) } else {
       slot = bitAnd(tc_hash_slice(buf, sc.def_s, sc.def_e), st.a_bkt.len() - 1);
-      (st.a_next.push(tc_get(st.a_bkt, slot, -1)), st.a_bkt.set(slot, new_id) else #outOfBounds -> st.a_bkt)
+      (st.a_next.push(tc_get(st.a_bkt, slot, -1)), tc_set(st.a_bkt, slot, new_id))
     }
   } else { (st.a_next, st.a_bkt) };
-  naw = if !has_def { st.a_weights } else if existing >= 0 {
-    st.a_weights.set(existing, cap_lw) else #outOfBounds -> st.a_weights
-  } else { st.a_weights.push(cap_lw) };
+  naw = if !has_def { st.a_weights } else if existing >= 0 { tc_set(st.a_weights, existing, cap_lw) } else {
+    st.a_weights.push(cap_lw)
+  };
   st with {
     p = np,
     nodes = st.nodes + sc.lw,
@@ -374,24 +378,7 @@ yaml_parse_safe(buf: [int], max_alias: int, max_nodes: int) -> TcfgStats
   | #yamlAliasBomb
   | #yamlUnknownAlias {
   n = buf.len();
-  init_st: TcYamlStep = {
-    p: tc_bom_off(buf),
-    docs: 1,
-    nodes: 0,
-    aliases: 0,
-    a_offs: [],
-    a_lens: [],
-    a_next: [],
-    a_bkt: for _i in 0..<32 { -1 },
-    a_weights: [],
-    act_idx: [],
-    act_ind: [],
-    act_map: [],
-    act_pend: [],
-    act_open: Map(),
-    hash: 2166136261,
-    err: 0,
-  };
+  init_st = TcYamlStep(p: tc_bom_off(buf), a_bkt: for _i in 0..<32 { -1 });
   lp = loop {
     initial .st = init_st;
     while st.p < n && st.err == 0;
@@ -437,15 +424,16 @@ yaml_parse_safe(buf: [int], max_alias: int, max_nodes: int) -> TcfgStats
       }
     };
   }.st;
-  if lp.err == 1 { #yamlSyntaxError } else if lp.err == 2 { #yamlAliasBomb } else if lp.err == 3 {
-    #yamlUnknownAlias
-  } else {
-    {
+  match lp.err {
+    1 -> #yamlSyntaxError,
+    2 -> #yamlAliasBomb,
+    3 -> #yamlUnknownAlias,
+    _ -> TcfgStats(
       records: lp.docs,
       entries: lp.nodes,
       sections: lp.a_offs.len(),
       alias_expansions: lp.aliases,
       checksum: lp.hash,
-    }
+    ),
   }
 }

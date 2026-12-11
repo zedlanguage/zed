@@ -308,7 +308,7 @@ crypto_bench_sha256_bytes(n: int) -> int {
 /// Strictly O(1) zero-allocation constant-time select & mask chain independent of `n`.
 @cryptosafe
 crypto_bench_ct_o1(n: int) -> int {
-  base: int[0..=65535] = if n >= 0 && n <= 65535 { n } else { 0 };
+  base: int[0..=65535] = if n is int[0..=65535] { n } else { 0 };
   a0: int[0..=65535] with taint(#secret) = base;
   b0: int[0..=131071] with taint(#secret) = base + 23130;
   s1: int with taint(#secret) = ct_select_i64(bitAnd(a0, 1), a0, b0);

@@ -294,7 +294,7 @@ local pk_step_containers(v: PklVm, op: int, min_sp: int, avail: int) -> PklVm {
       v with { pos = pos + 1, sp = min_sp, mp = v.mp - 1 }
     } else {
       fid = if v.sp > min_sp then pk_get(v.stack, min_sp, 0) else -1;
-      k = if op == 0x74 { 6 } else if op == 0x6C { 7 } else if op == 0x64 { 8 } else { 9 };
+      k = match op { 0x74 -> 6, 0x6C -> 7, 0x64 -> 8, _ -> 9 };
       pk_push(
         v,
         pos + 1,
@@ -339,26 +339,29 @@ pkl_decode_safe(buf: [int], max_stack: int, max_memo: int, max_ops: int, max_dep
         )
       };
     }.vm;
-    if fv.err == 1 { #pickleTruncated } else if fv.err == 2 { #pickleStackUnderflow } else if fv.err == 3 {
-      #pickleInvalidOpcode
-    } else if fv.err == 4 { #pickleLimitExceeded } else if fv.err == 5 {
-      #pickleBadMemo
-    } else if !fv.stopped { #pickleMissingStop } else {
-      {
-        protocol: fv.proto,
-        root_kind: pk_get(fv.n_kind, pk_get(fv.stack, fv.sp - 1, 0), 0),
-        total_nodes: fv.n_kind.len(),
-        ops_executed: fv.ops,
-        whitelisted_ctors: fv.wl_cnt,
-        opaque_refs: fv.opq_cnt,
-        first_opaque_mod_off: fv.opq_mo,
-        first_opaque_mod_len: fv.opq_ml,
-        first_opaque_name_off: fv.opq_no,
-        first_opaque_name_len: fv.opq_nl,
-        first_opaque_arg_off: fv.opq_ao,
-        first_opaque_arg_len: fv.opq_al,
-        checksum: fv.hash,
-      }
+    match fv.err {
+      1 -> #pickleTruncated,
+      2 -> #pickleStackUnderflow,
+      3 -> #pickleInvalidOpcode,
+      4 -> #pickleLimitExceeded,
+      5 -> #pickleBadMemo,
+      _ -> if !fv.stopped { #pickleMissingStop } else {
+        {
+          protocol: fv.proto,
+          root_kind: pk_get(fv.n_kind, pk_get(fv.stack, fv.sp - 1, 0), 0),
+          total_nodes: fv.n_kind.len(),
+          ops_executed: fv.ops,
+          whitelisted_ctors: fv.wl_cnt,
+          opaque_refs: fv.opq_cnt,
+          first_opaque_mod_off: fv.opq_mo,
+          first_opaque_mod_len: fv.opq_ml,
+          first_opaque_name_off: fv.opq_no,
+          first_opaque_name_len: fv.opq_nl,
+          first_opaque_arg_off: fv.opq_ao,
+          first_opaque_arg_len: fv.opq_al,
+          checksum: fv.hash,
+        }
+      },
     }
   }
 }

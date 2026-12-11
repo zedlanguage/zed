@@ -5,7 +5,7 @@ import crypto.{valid_octets};
 struct DerItem { tag: int, start: int, end: int }
 
 /// Constructs an element cursor.
-local der_item(tag: int, start: int, end: int) -> DerItem = { tag: tag, start: start, end: end };
+local der_item(tag: int, start: int, end: int) -> DerItem = DerItem(tag:, start:, end:);
 
 /// Parsed certificate metadata. Times are UTC integers in YYYYMMDDhhmmss form.
 struct TlsCertificate {
@@ -75,16 +75,23 @@ local der_oid(b: [int], v: DerItem) -> bool {
 local der_primitive(b: [int], v: DerItem) -> bool {
   n = der_size(v);
   first = der_at(b, v.start);
-  if v.tag == 1 { n == 1 && (first == 0 || first == 255) } else if v.tag == 2 || v.tag == 10 {
-    second = der_at(b, v.start + 1);
-    n > 0 && (n == 1 || (first != 0 || second >= 128) && (first != 255 || second < 128))
-  } else if v.tag == 3 {
-    n > 0
+  match v.tag {
+    1 -> n == 1 && first is int[0, 255],
+    (2 | 10) -> {
+      second = der_at(b, v.start + 1);
+      n > 0 && (n == 1 || (first != 0 || second >= 128) && (first != 255 || second < 128))
+    },
+    3 -> n > 0
       && first <= 7
-      && if n == 1 { first == 0 } else {
-        bitAnd(der_at(b, v.end - 1), shl(1, if first < 0 { 0 } else { first }) - 1) == 0
-      }
-  } else if v.tag == 5 { n == 0 } else if v.tag == 6 { der_oid(b, v) } else { v.tag != 16 && v.tag != 17 }
+      && (if n == 1 then first == 0 else bitAnd(
+        der_at(b, v.end - 1),
+        shl(1, if first < 0 then 0 else first) - 1,
+      )
+        == 0),
+    5 -> n == 0,
+    6 -> der_oid(b, v),
+    _ -> !(v.tag is int[16..=17]),
+  }
 }
 
 /// Checks all constructed children including optional algorithm parameters.
@@ -194,7 +201,7 @@ local der_general_name(b: [int], v: DerItem) -> bool {
       good' = der_at(b, v.start + j) is int[1..=127];
     };
     chars.good
-  } else if tag == 135 { n == 4 || n == 16 } else { tag is int[136..=136, 160..=160, 163..=165] }
+  } else if tag == 135 { n is int[4, 16] } else { tag is int[136, 160, 163..=165] }
 }
 
 /// Reads DNS GeneralNames from the octet string encapsulating SubjectAltName.
@@ -321,14 +328,14 @@ local der_certificate_body(b: [int]) -> TlsCertificate | #tlsBadCertificate {
     || key.end != spki.end { #tlsBadCertificate } else {
     match der_certificate_dns(b, spki, tbs, ver) {
       #tlsBadCertificate -> #tlsBadCertificate,
-      names -> ({
+      names -> TlsCertificate(
         cn: der_bytes(b, cn.start, cn.end),
         dns: names,
-        before: before,
-        after: after,
+        before:,
+        after:,
         algorithm: der_bytes(b, oid.start, oid.end),
         public_key: der_bytes(b, key.start + 1, key.end),
-      }),
+      ),
     }
   }
 }

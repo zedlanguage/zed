@@ -102,7 +102,13 @@ local validate_headers(headers: [Utf8String]) -> #ok(int) | #parseError(Utf8Stri
 ///
 /// ## Returns
 /// Column type tag (`0 = int`, `1 = float`, `2 = str`).
-local infer_col_type(raw_cells: [Utf8String], raw_valid: [bool], n_rows: int, n_cols: int, col: int) -> int {
+local infer_col_type(
+  raw_cells: [Utf8String],
+  raw_valid: [bool],
+  n_rows: int,
+  n_cols: int,
+  col: int,
+) -> int[0..=2] {
   st = loop r {
     initial .all_int = true;
     initial .all_f64 = true;
@@ -113,10 +119,10 @@ local infer_col_type(raw_cells: [Utf8String], raw_valid: [bool], n_rows: int, n_
       cell = get_str(raw_cells, idx, "");
       non_null' = non_null + 1;
       if all_int {
-        all_int' = match parse_int_strict(cell) { #invalidNum -> false, _ -> true };
+        all_int' = match parse_int_strict(cell) { #invalidNum -> false, (is int) -> true };
       };
       if all_f64 {
-        all_f64' = match parse_f64_strict(cell) { #invalidNum -> false, _ -> true };
+        all_f64' = match parse_f64_strict(cell) { #invalidNum -> false, (is f64) -> true };
       };
     };
   };
@@ -154,9 +160,11 @@ table_build_typed(headers: [Utf8String], raw_cells: [Utf8String], raw_valid: [bo
         src = r * n_cols + c;
         cell_v: CellVal = if !get_bool(raw_valid, src, false) { #null } else {
           raw = get_str(raw_cells, src, "");
-          if ct == 0 then #i(parse_int_strict(raw) else #invalidNum -> 0) else if ct == 1 then #f(
-            parse_f64_strict(raw) else #invalidNum -> 0.0,
-          ) else #s(raw)
+          match ct {
+            0 -> #i(parse_int_strict(raw) else #invalidNum -> 0),
+            1 -> #f(parse_f64_strict(raw) else #invalidNum -> 0.0),
+            2 -> #s(raw),
+          }
         };
         acc' = acc.push(cell_v);
       }.acc;

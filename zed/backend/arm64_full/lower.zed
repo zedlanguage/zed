@@ -109,23 +109,10 @@ local lower_val_inst(
   u1: int,
   u2: int,
   im: int,
-) -> [int] = if op <= 4 || op == 36 || op == 37 || op == 38 || op == 45 then emit_simple_op(
-  ws,
-  ra,
-  i,
-  op,
-  u0,
-  u1,
-  im,
-) else if op <= 21 then emit_int_alu(ws, ra, i, op, u0, u1, u2) else if op <= 34 then emit_fp_op(
-  ws,
-  ra,
-  i,
-  op,
-  u0,
-  u1,
-  u2,
-) else emit_intrin_op(ws, ra, i, im, u0, u1);
+) -> [int] = if op <= 4 || op is int[36..=38, 45] { emit_simple_op(ws, ra, i, op, u0, u1, im) } else if op
+  <= 21 { emit_int_alu(ws, ra, i, op, u0, u1, u2) } else if op <= 34 {
+  emit_fp_op(ws, ra, i, op, u0, u1, u2)
+} else { emit_intrin_op(ws, ra, i, im, u0, u1) };
 
 /// Applies Pass-2 fixups, builds `.rodata`, and packages the final [Arm64UnitImage].
 local finalize_unit_image(

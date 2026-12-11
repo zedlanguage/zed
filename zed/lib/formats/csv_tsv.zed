@@ -96,7 +96,7 @@ csvt_detect_delimiter(buf: [int]) -> int {
     initial .c_pip = 0;
     while p < n;
     b = ct_b(buf, p);
-    is_nl = !in_q && (b == 10 || b == 13);
+    is_nl = !in_q && b is int[10, 13];
     in_q' = if b == 34 { !in_q } else { in_q };
     c_tab' = if !in_q && b == 9 { c_tab + 1 } else { c_tab };
     c_com' = if !in_q && b == 44 { c_com + 1 } else { c_com };
@@ -117,7 +117,7 @@ local ct_needs_quote(data: [int], off: int, len: int, sep: int) -> bool {
     initial .q = false;
     while i < len && !q;
     b = ct_b(data, off + i);
-    q' = b == sep || b == 34 || b == 10 || b == 13;
+    q' = b == sep || b is int[10, 13, 34];
   };
   lp.q
 }
@@ -127,7 +127,7 @@ local ct_has_tsv_forbidden(data: [int], off: int, len: int) -> bool {
     initial .bad = false;
     while i < len && !bad;
     b = ct_b(data, off + i);
-    bad' = b == 9 || b == 10 || b == 13;
+    bad' = b is int[9..=10, 13];
   };
   lp.bad
 }
@@ -153,9 +153,13 @@ local ct_push_field(
       initial .acc = out;
       while i < len;
       b = ct_b(data, off + i);
-      acc' = if b == 9 { acc.push(92).push(116) } else if b == 10 { acc.push(92).push(110) } else if b == 13 {
-        acc.push(92).push(114)
-      } else if b == 92 { acc.push(92).push(92) } else { acc.push(b) };
+      acc' = match b {
+        9 -> acc.push(92).push(116),
+        10 -> acc.push(92).push(110),
+        13 -> acc.push(92).push(114),
+        92 -> acc.push(92).push(92),
+        _ -> acc.push(b),
+      };
     };
     lp.acc
   } else if force_quote || ct_needs_quote(data, off, len, sep) {
@@ -180,12 +184,9 @@ local ct_push_field(
 csvt_encode_table(tbl: CsvtTable, mode: int, sep: int, crlf: bool) -> [int]
   | #tsvForbiddenChar
   | #invalidConfig {
-  if mode < 0
-    || mode > 2
-    || sep < 1
-    || sep > 255
-    || sep == 10
-    || sep == 13
+  if !(mode is int[0..=2])
+    || !(sep is int[1..=255])
+    || sep is int[10, 13]
     || mode < 2 && sep != 9
     || mode == 2 && sep == 34 { #invalidConfig } else {
     enc = loop r {
@@ -228,9 +229,7 @@ local ct_decode_linear(buf: [int], escaped: bool) -> CsvtTable | #tsvInvalidEsca
     rf = if s.st == 0 then s.f_offs.len() else s.cur_r_off;
     fo = if s.st == 0 then s.data.len() else s.cur_f_off;
     s' = if s.st == 2 {
-      dec = if b == 116 { 9 } else if b == 110 { 10 } else if b == 114 { 13 } else if b == 92 { 92 } else {
-        -1
-      };
+      dec = match b { 116 -> 9, 110 -> 10, 114 -> 13, 92 -> 92, _ -> -1 };
       s with { p = s.p + 1, st = 1, err = dec < 0, data = if dec >= 0 then s.data.push(dec) else s.data }
     } else if escaped && b == 92 { s with { p = s.p + 1, st = 2, cur_f_off = fo, cur_r_off = rf } } else if b
       == 9 {
@@ -242,7 +241,7 @@ local ct_decode_linear(buf: [int], escaped: bool) -> CsvtTable | #tsvInvalidEsca
         cur_f_off = s.data.len(),
         cur_r_off = rf,
       }
-    } else if b == 10 || b == 13 {
+    } else if b is int[10, 13] {
       nf = s.f_offs.push(fo);
       s with {
         p = s.p + (if crlf then 2 else 1),
@@ -278,7 +277,7 @@ local ct_decode_quoted(buf: [int], sep: int) -> CsvtTable | #malformedCsv {
           f_lens = s.f_lens.push(s.data.len() - s.cur_f_off),
           cur_f_off = s.data.len(),
         }
-      } else if b == 10 || b == 13 {
+      } else if b is int[10, 13] {
         nf = s.f_offs.push(s.cur_f_off);
         s with {
           p = s.p + (if crlf then 2 else 1),
@@ -304,7 +303,7 @@ local ct_decode_quoted(buf: [int], sep: int) -> CsvtTable | #malformedCsv {
           cur_f_off = s.data.len(),
           cur_r_off = rf,
         }
-      } else if b == 10 || b == 13 {
+      } else if b is int[10, 13] {
         nf = s.f_offs.push(fo);
         s with {
           p = s.p + (if crlf then 2 else 1),
@@ -332,7 +331,7 @@ csvt_decode_table(buf: [int], mode: int, sep: int) -> CsvtTable
   | #invalidConfig {
   if mode == 0 && sep == 9 { ct_decode_linear(buf, false) } else if mode == 1 && sep == 9 {
     ct_decode_linear(buf, true)
-  } else if mode == 2 && sep >= 1 && sep <= 255 && sep != 34 && sep != 10 && sep != 13 {
+  } else if mode == 2 && sep is int[1..=255] && !(sep is int[10, 13, 34]) {
     ct_decode_quoted(buf, sep)
   } else { #invalidConfig }
 }

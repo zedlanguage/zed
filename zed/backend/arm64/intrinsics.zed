@@ -127,26 +127,33 @@ arm64_emit_ti_tier_dispatch_fn(neon_mask: int, crypto_mask: int) -> [int] = if n
 
 // --- 3. Tier & `@cryptosafe` `MSR DIT` Gated Emitter ---
 
-local a64t_req_mask(id: int) -> int = if id == 0
-  || id == 1
-  || id == 2
-  || id == 5
-  || id == 7
-  || id == 8
-  || id == 9 then 16384 else if id == 18 then 65536 else if id == 21 then 262144 else -1;
+local a64t_req_mask(id: int) -> int = match id {
+  (is int[0..=2, 5, 7..=9]) -> 16384,
+  18 -> 65536,
+  21 -> 262144,
+  _ -> -1,
+};
 
-local a64t_ct_safe(id: int) -> bool = id != 7 && id != 8 && id != 9;
+local a64t_ct_safe(id: int) -> bool = !(id is int[7..=9]);
 
 /// Emits native AArch64 words for intrinsic [id] iff [tier_mask] satisfies ISA bits and, under [in_cs],
 /// [ct_dit] and constant-time safety hold; returns `[]` otherwise.
 arm64_ti_emit_gated(id: int, tier_mask: int, ct_dit: bool, in_cs: bool) -> [int] {
   req = a64t_req_mask(id);
-  if req < 0 || bitAnd(tier_mask, req) != req then [] else if in_cs
-    && (!a64t_ct_safe(id) || !ct_dit) then [] else if id == 0 then arm64_emit_ti_popcnt_fn(in_cs) else if id
-    == 1 then arm64_emit_ti_clz_fn(in_cs) else if id == 2 then arm64_emit_ti_ctz_fn(in_cs) else if id
-    == 5 then arm64_emit_ti_bswap_fn(in_cs) else if id == 7 then arm64_emit_ti_fsqrt_fn() else if id
-    == 8 then arm64_emit_ti_fmadd_fn() else if id == 9 then arm64_emit_ti_fabs_fn() else if id
-    == 18 then arm64_emit_ti_aese_fn(in_cs) else if id == 21 then arm64_emit_ti_pmull_fn(in_cs) else []
+  if req < 0 || bitAnd(tier_mask, req) != req || in_cs && (!a64t_ct_safe(id) || !ct_dit) { [] } else {
+    match id {
+      0 -> arm64_emit_ti_popcnt_fn(in_cs),
+      1 -> arm64_emit_ti_clz_fn(in_cs),
+      2 -> arm64_emit_ti_ctz_fn(in_cs),
+      5 -> arm64_emit_ti_bswap_fn(in_cs),
+      7 -> arm64_emit_ti_fsqrt_fn(),
+      8 -> arm64_emit_ti_fmadd_fn(),
+      9 -> arm64_emit_ti_fabs_fn(),
+      18 -> arm64_emit_ti_aese_fn(in_cs),
+      21 -> arm64_emit_ti_pmull_fn(in_cs),
+      _ -> [],
+    }
+  }
 }
 
 /// Linear batch emitter summing emitted AArch64 byte lengths across [ids] under [tier_mask] for PMU scaling.

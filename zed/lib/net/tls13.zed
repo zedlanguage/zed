@@ -33,7 +33,7 @@ struct TlsSealed { session: TlsSession, record: [int] }
 struct TlsOpened { session: TlsSession, plaintext: [int] }
 
 /// Tests the TLSPlaintext content type.
-tls_valid_content_type(ct: int) -> bool = ct >= 20 && ct <= 23;
+tls_valid_content_type(ct: int) -> bool = ct is int[20..=23];
 
 /// Checks the legacy record version.
 tls_valid_legacy_version(ct: int, ver: int) -> bool = ver == 0x0303 || ct == 22 && ver == 0x0301;
@@ -399,7 +399,7 @@ local tls_enc_tag(c: TlsNetCap, ct: int, v: int, p: [int]) -> int = match tls_en
   #tlsInvalidVersion -> 3,
   #tlsEmptyRecord -> 4,
   #tlsRecordOverflow -> 5,
-  _ -> 0,
+  (is [int]) -> 0,
 };
 
 /// Maps a plaintext decode failure atom to a compact self-check tag (`0` on success).
@@ -410,7 +410,7 @@ local tls_dec_tag(c: TlsNetCap, f: [int]) -> int = match tls_decode_record(c, f)
   #tlsInvalidVersion -> 4,
   #tlsRecordOverflow -> 5,
   #tlsEmptyRecord -> 6,
-  _ -> 0,
+  (is TlsRecord) -> 0,
 };
 
 /// Measures plaintext framing over a deterministic payload of length [n].
@@ -455,15 +455,12 @@ tls_self_check() -> int {
   bad_neg = tls_handshake_step(s0 with { phase = -1 }, 0, [1], [])
     else #tlsUnexpectedMessage -> s0 with { phase = 99 }
     else #tlsBadRecordMac -> s0;
-  s3 = tls_step_ok(
-    tls_step_ok(tls_step_ok(s0, 1, [1, 2, 3], [], s0), 2, [4, 5, 6], [], s0),
-    3,
-    [],
-    for i in 0..<32 { i + 1 },
-    s0,
-  );
+  s1 = tls_step_ok(s0, 1, [1, 2, 3], [], s0);
+  s2 = tls_step_ok(s1, 2, [4, 5, 6], [], s0);
+  s3 = tls_step_ok(s2, 3, [], for i in 0..<32 { i + 1 }, s0);
   fin = tls_finished_verify_data(s3.s_hs_secret, s3.transcript);
-  bmv = fin.set(0, bitXor(fin[0] else #outOfBounds -> 0, 1)) else #outOfBounds -> fin;
+  bmv = if fin.len() > 0 then (fin.set(0, bitXor(fin[0] else #outOfBounds -> 0, 1))
+    else #outOfBounds -> []) else fin;
   bad_mac = tls_handshake_step(s3, 4, [20, 0, 0, 32], bmv)
     else #tlsBadRecordMac -> s0 with { phase = 88 }
     else #tlsUnexpectedMessage -> s0;

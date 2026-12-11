@@ -4,7 +4,9 @@
 
 local mo_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
-local mo_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+local mo_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
 
 local mo_push_u16(buf: Vec(int), v: int) -> Vec(int) = buf.push(v mod 256).push(v div 256 mod 256);
 

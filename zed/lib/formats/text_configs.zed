@@ -124,8 +124,9 @@ local tc_jstep_val(
 ) -> TcJsonStep = if b is int[91, 123] {
   if st.sp >= max_depth { st with { p = q, err = -2 } } else {
     k = if b == 91 then 1 else 2;
-    nst = if st.sp < st.stack.len() then (st.stack.set(st.sp, k)
-      else #outOfBounds -> st.stack) else st.stack.push(k);
+    nst = if st.sp >= 0 && st.sp < st.stack.len() { st.stack.set(st.sp, k) else #outOfBounds -> [] } else {
+      st.stack.push(k)
+    };
     st with { p = q + 1, mode = if b == 91 then 4 else 2, stack = nst, sp = st.sp + 1, toks = st.toks + 1 }
   }
 } else if b == 34 {
@@ -151,8 +152,8 @@ local tc_validate_json_line(buf: [int], s: int, e: int, max_depth: int) -> int {
     while !cur.done && cur.err == 0 && step < (e - s) * 2 + 8;
     q = tc_skip_ws(buf, cur.p, e);
     b = if q < e then tc_b(buf, q) else -1;
-    cur' = if cur.mode == 1 {
-      if cur.sp == 0 {
+    cur' = match cur.mode {
+      1 -> if cur.sp == 0 {
         if q < e then cur with { p = q, err = -1 } else cur with { p = q, done = true }
       } else {
         top = tc_get(cur.stack, cur.sp - 1, 0);
@@ -166,16 +167,15 @@ local tc_validate_json_line(buf: [int], s: int, e: int, max_depth: int) -> int {
         } else if b == close_b { cur with { p = q + 1, mode = 1, sp = cur.sp - 1 } } else {
           cur with { p = q, err = -1 }
         }
-      }
-    } else if cur.mode == 2 {
-      if b == 125 { cur with { p = q + 1, mode = 1, sp = cur.sp - 1 } } else {
+      },
+      2 -> if b == 125 { cur with { p = q + 1, mode = 1, sp = cur.sp - 1 } } else {
         ks = tc_json_str(buf, q, e);
         if ks < 0 then cur with { p = q, err = -1 } else cur with { p = ks, mode = 3 }
-      }
-    } else if cur.mode == 3 {
-      if b == 58 then cur with { p = q + 1, mode = 0 } else cur with { p = q, err = -1 }
-    } else if cur.mode == 4 && b == 93 { cur with { p = q + 1, mode = 1, sp = cur.sp - 1 } } else {
-      tc_jstep_val(buf, q, e, b, max_depth, cur)
+      },
+      3 -> if b == 58 then cur with { p = q + 1, mode = 0 } else cur with { p = q, err = -1 },
+      _ -> if cur.mode == 4 && b == 93 { cur with { p = q + 1, mode = 1, sp = cur.sp - 1 } } else {
+        tc_jstep_val(buf, q, e, b, max_depth, cur)
+      },
     };
   }.cur;
   if st.err != 0 then st.err else if !st.done || st.sp != 0 || st.toks == 0 then -1 else st.toks

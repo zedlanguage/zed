@@ -138,7 +138,7 @@ struct IrFunc {
 ///
 /// ## Returns
 /// `true` when `0 <= op <= 50`.
-ir_op_valid(op: int) -> bool = op >= 0 && op <= 50;
+ir_op_valid(op: int) -> bool = op is int[0..=50];
 
 /// Returns `true` iff IR opcode [op] produces an SSA value in a register or spill slot.
 ///
@@ -148,10 +148,8 @@ ir_op_valid(op: int) -> bool = op >= 0 && op <= 50;
 ///
 /// ## Returns
 /// `true` for value-producing ops.
-ir_op_produces_val(op: int, imm: int) -> bool = if op == 37
-  || op == 42
-  || op == 43
-  || op >= 47 then false else if op == 44 && (imm == 0 || imm == 1) then false else true;
+ir_op_produces_val(op: int, imm: int) -> bool = !(op is int[37, 42..=43, 47..])
+  && !(op == 44 && imm is int[0..=1]);
 
 /// Returns `true` iff IR opcode [op] terminates its basic block.
 ///
@@ -160,7 +158,7 @@ ir_op_produces_val(op: int, imm: int) -> bool = if op == 37
 ///
 /// ## Returns
 /// `true` for `TAIL_CALL_*`, `JMP`, `BR_IF`, `SWITCH`, and `RET`.
-ir_op_is_term(op: int) -> bool = op == 42 || op == 43 || op >= 47;
+ir_op_is_term(op: int) -> bool = op is int[42..=43, 47..];
 
 /// Returns `true` iff IR opcode [op] executes a C-ABI call clobbering caller-saved registers.
 ///
@@ -169,7 +167,7 @@ ir_op_is_term(op: int) -> bool = op == 42 || op == 43 || op >= 47;
 ///
 /// ## Returns
 /// `true` for direct/indirect calls and Perceus `zed_rt_*` runtime hooks.
-ir_op_is_call(op: int) -> bool = op == 40 || op == 41 || op == 44;
+ir_op_is_call(op: int) -> bool = op is int[40..=41, 44];
 
 /// Returns `true` iff IR opcode [op] produces a floating-point `D`-register value.
 ///
@@ -179,12 +177,7 @@ ir_op_is_call(op: int) -> bool = op == 40 || op == 41 || op == 44;
 ///
 /// ## Returns
 /// `true` iff the result belongs in the FP register bank.
-ir_op_is_fp_dst(op: int, vt: int) -> bool = vt == vty_f64()
-  || op == 1
-  || op == 3
-  || op >= 22 && op <= 28
-  || op == 31
-  || op == 33;
+ir_op_is_fp_dst(op: int, vt: int) -> bool = vt == vty_f64() || op is int[1, 3, 22..=28, 31, 33];
 
 /// Checks whether an intrinsic ID [id] is supported under [host_feats] and [cryptosafe].
 ///
@@ -195,11 +188,13 @@ ir_op_is_fp_dst(op: int, vt: int) -> bool = vt == vty_f64()
 ///
 /// ## Returns
 /// `true` iff the intrinsic is valid and supported.
-ir_intrin_allowed(id: int, host_feats: int, cryptosafe: bool) -> bool = if id < 0
-  || id > 6 then false else if id == 0 || id == 6 then !cryptosafe
-  && tier_has_features(host_feats, feat_neon()) else if id == 4 then !cryptosafe
-  && tier_has_features(host_feats, feat_crypto_pmull()) else if id == 5 then !cryptosafe
-  && tier_has_features(host_feats, feat_dotprod()) else true;
+ir_intrin_allowed(id: int, host_feats: int, cryptosafe: bool) -> bool = match id {
+  (0 | 6) -> !cryptosafe && tier_has_features(host_feats, feat_neon()),
+  4 -> !cryptosafe && tier_has_features(host_feats, feat_crypto_pmull()),
+  5 -> !cryptosafe && tier_has_features(host_feats, feat_dotprod()),
+  (is int[1..=3]) -> true,
+  _ -> false,
+};
 
 /// Checks whether [fn] has structurally valid parallel array lengths and edge/table slices.
 local check_shapes(fn: IrFunc) -> bool {
@@ -295,13 +290,13 @@ local check_call_args_struct(fn: IrFunc, start: int, cnt: int, cur_i: int, is_ta
 
 /// Checks scalar ISA feature, parameter, alignment, rodata, RC, and intrinsic bounds for [op].
 local check_inst_meta(host_feats: int, cryptosafe: bool, ro_len: int, op: int, im: int) -> bool {
-  is_fp = op == 1 || op == 3 || op >= 22 && op <= 34;
-  if is_fp && !tier_has_features(host_feats, feat_fp()) { false } else if (op == 2 || op == 3)
-    && (im < 0 || im >= 16) { false } else if (op == 36 || op == 37)
-    && (im < 0 || im mod 8 != 0 || im > 32760) { false } else if op == 39
-    && (im < 0 || im mod 8 != 0 || im div 8 >= ro_len) { false } else if op == 44 && (im < 0 || im > 3) {
-    false
-  } else if op == 35 && !ir_intrin_allowed(im, host_feats, cryptosafe) { false } else { true }
+  is_fp = op is int[1, 3, 22..=34];
+  !(is_fp && !tier_has_features(host_feats, feat_fp()))
+    && !(op is int[2..=3] && !(im is int[0..=15]))
+    && !(op is int[36..=37] && (!(im is int[0..=32760]) || im mod 8 != 0))
+    && !(op == 39 && (im < 0 || im mod 8 != 0 || im div 8 >= ro_len))
+    && !(op == 44 && !(im is int[0..=3]))
+    && !(op == 35 && !ir_intrin_allowed(im, host_feats, cryptosafe))
 }
 
 /// Checks SSA operand bounds for instruction [i].

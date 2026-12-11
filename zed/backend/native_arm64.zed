@@ -296,7 +296,7 @@ local a64_emit_body(
         insn_ldr_fp(9, ra.frame_bytes + (im - 8) * 8),
       );
       b' = a64_store_dst(b1, ra, i, 9);
-    } else if op == 2 || op == 3 || op == 4 || op == 11 || op == 12 || op == 13 {
+    } else if op is int[2..=4, 11..=13] {
       b' = a64_emit_alu_op(b, ra, i, op, u0, u1);
     } else if op == 5 {
       b1 = a64_emit_div_guard(a64_load_op(a64_load_op(b, ra, u0, 9), ra, u1, 10));

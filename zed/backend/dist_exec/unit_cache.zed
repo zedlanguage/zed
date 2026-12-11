@@ -140,7 +140,9 @@ unit_cache_insert(
       existing = unit_bucket_find(c.entries, ids, key);
       if existing >= 0 {
         ent = UnitImageHandle(image_id: existing, key:, code_bytes:, entry_offset:, grant_mask:, live: true);
-        next_entries = c.entries.set(existing, ent) else #outOfBounds -> c.entries;
+        next_entries = if existing >= 0 && existing < c.entries.len {
+          c.entries.set(existing, ent) else #outOfBounds -> []
+        } else { c.entries };
         (c with { entries = next_entries }, existing)
       } else {
         eid = c.entries.len;
@@ -187,6 +189,10 @@ unit_cache_gc_retain(c: UnitImageCache, retain_closure_hashes: [int]) -> UnitIma
 
 // --- Flat Open-Addressed O(1) Zero-Allocation Warm-Worker Lookup Table ---
 
+local uc_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
 local uc_fill_ints(n: int, v: int) -> [int] = loop {
   initial i = 0;
   initial .out = [];
@@ -217,11 +223,11 @@ local uc_insert_slot(tbl: UnitFlatTable, digest: int, h: int, tgt: int, abi: int
       && (ts[slot] else #outOfBounds -> 0) == tgt
       && (ab[slot] else #outOfBounds -> 0) == abi;
     place = cur_d == 0 || same_key;
-    ds' = if place { ds.set(slot, digest) else #outOfBounds -> ds } else { ds };
-    hs' = if place { hs.set(slot, h) else #outOfBounds -> hs } else { hs };
-    ts' = if place { ts.set(slot, tgt) else #outOfBounds -> ts } else { ts };
-    ab' = if place { ab.set(slot, abi) else #outOfBounds -> ab } else { ab };
-    vs' = if place { vs.set(slot, val) else #outOfBounds -> vs } else { vs };
+    ds' = if place then uc_set(ds, slot, digest) else ds;
+    hs' = if place then uc_set(hs, slot, h) else hs;
+    ts' = if place then uc_set(ts, slot, tgt) else ts;
+    ab' = if place then uc_set(ab, slot, abi) else ab;
+    vs' = if place then uc_set(vs, slot, val) else vs;
     slot' = bitAnd(slot + 1, tbl.mask);
     steps' = steps + 1;
     done' = place;

@@ -4,10 +4,6 @@
 
 local lt_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
-local lt_digit(d: int) -> Utf8String = if d == 0 then "0" else if d == 1 then "1" else if d
-  == 2 then "2" else if d == 3 then "3" else if d == 4 then "4" else if d == 5 then "5" else if d
-  == 6 then "6" else if d == 7 then "7" else if d == 8 then "8" else "9";
-
 local lt_int_str(val: int) -> Utf8String {
   if val == 0 { "0" } else {
     neg = val < 0;
@@ -15,8 +11,9 @@ local lt_int_str(val: int) -> Utf8String {
       initial cur = if neg then -val else val;
       initial .out: Utf8String = "";
       while cur > 0;
+      d = cur mod 10;
       cur' = cur div 10;
-      out' = lt_digit(cur mod 10) ++ out;
+      out' = from_codepoint(48 + d) ++ out;
     }.out;
     if neg then "-" ++ digits else digits
   }
@@ -45,40 +42,43 @@ local lt_join_balanced(lines: Vec(Utf8String)) -> Utf8String {
   }
 }
 
-local lt_cryptosafe_target_ok(t: int) -> bool = t >= 1 && t <= 6 || t == 8;
+local lt_cryptosafe_target_ok(t: int) -> bool = t is int[1..=6, 8];
 
-local lt_op_is_float(op: int) -> bool = op == 2 || op == 7 || op == 8 || op == 9 || op == 14;
+local lt_op_is_float(op: int) -> bool = op is int[2, 7..=9, 14];
 
-local lt_op_arity(op: int) -> int = if op == 1 || op == 2 || op == 14 then 0 else if op == 12
-  || op == 13
-  || op == 15 then 1 else if op == 9 || op == 10 || op == 11 then 3 else 2;
+local lt_op_arity(op: int) -> int = if op is int[1..=2, 14] { 0 } else if op is int[12..=13, 15] {
+  1
+} else if op is int[9..=11] { 3 } else { 2 };
 
-local lt_op_result_ty(op: int) -> int = if op == 14 || op == 16 || op == 17 then 0 else if op == 2
-  || op == 7
-  || op == 8
-  || op == 9 then 2 else 1;
+local lt_op_result_ty(
+  op: int,
+) -> int = if op is int[14, 16..=17] then 0 else if op is int[2, 7..=9] then 2 else 1;
 
-local lt_op_operand_ty(op: int) -> int = if op == 7 || op == 8 || op == 9 then 2 else 1;
+local lt_op_operand_ty(op: int) -> int = if op is int[7..=9] then 2 else 1;
 
-local lt_target_triple_str(tid: int) -> Utf8String = if tid == 1
-  || tid == 2 then "x86_64-unknown-linux-gnu" else if tid == 3
-  || tid == 4 then "aarch64-unknown-linux-gnu" else if tid == 5
-  || tid == 6 then "wasm32-unknown-wasi" else if tid == 7 then "thumbv7em-none-eabi" else if tid
-  == 8 then "riscv32-unknown-none-elf" else if tid == 9 then "firrtl-unknown-hdl" else if tid
-  == 10 then "nvptx64-nvidia-cuda" else if tid == 11 then "amdgcn-amd-amdhsa" else if tid
-  == 12 then "air64-apple-metal" else "spirv64-unknown-vulkan";
+local lt_target_triple_str(tid: int) -> Utf8String = match tid {
+  (1 | 2) -> "x86_64-unknown-linux-gnu",
+  (3 | 4) -> "aarch64-unknown-linux-gnu",
+  (5 | 6) -> "wasm32-unknown-wasi",
+  7 -> "thumbv7em-none-eabi",
+  8 -> "riscv32-unknown-none-elf",
+  9 -> "firrtl-unknown-hdl",
+  10 -> "nvptx64-nvidia-cuda",
+  11 -> "amdgcn-amd-amdhsa",
+  12 -> "air64-apple-metal",
+  _ -> "spirv64-unknown-vulkan",
+};
 
 /// Return LLVM `target datalayout` string for target IDs `1..=13` (excluding HDL target `9`).
-mlir_target_datalayout_str(tid: int) -> Utf8String = if tid == 1 || tid == 2 {
-  "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
-} else if tid == 3 || tid == 4 { "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128" } else if tid == 5
-  || tid == 6
-  || tid == 8 { "e-m:e-p:32:32-i64:64-n32:64-S128" } else if tid == 7 {
-  "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
-} else if tid == 10 { "e-i64:64-i128:128-v16:16-v32:32-n16:32:64" } else if tid == 11 {
-  "e-p:64:64-p1:64:64-p3:32:32-i64:64-v16:16-v32:32-n32:64"
-} else if tid == 12 { "e-p:64:64:64-i64:64-f32:32-v16:16-v32:32-n8:16:32:64" } else {
-  "e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024"
+mlir_target_datalayout_str(tid: int) -> Utf8String = match tid {
+  (1 | 2) -> "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128",
+  (3 | 4) -> "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+  (5 | 6 | 8) -> "e-m:e-p:32:32-i64:64-n32:64-S128",
+  7 -> "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64",
+  10 -> "e-i64:64-i128:128-v16:16-v32:32-n16:32:64",
+  11 -> "e-p:64:64-p1:64:64-p3:32:32-i64:64-v16:16-v32:32-n32:64",
+  12 -> "e-p:64:64:64-i64:64-f32:32-v16:16-v32:32-n8:16:32:64",
+  _ -> "e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024",
 };
 
 local lt_validate_zir_ops(
@@ -114,8 +114,8 @@ local lt_validate_zir_ops(
       bad_r0 = ar >= 1 && (x0 < 0 || x0 >= i || lt_op_result_ty(lt_get(ops, x0, 0)) != want_ty);
       bad_r1 = ar >= 2 && (x1 < 0 || x1 >= i || lt_op_result_ty(lt_get(ops, x1, 0)) != want_ty);
       bad_r2 = ar >= 3 && (av < 0 || av >= i || lt_op_result_ty(lt_get(ops, av, 0)) != want_ty2);
-      cs_bad = cryptosafe && (lt_op_is_float(op) || op == 6 || op == 10 || op == 15 || op == 16);
-      no_fpu = (target_id == 7 || target_id == 8) && lt_op_is_float(op);
+      cs_bad = cryptosafe && (lt_op_is_float(op) || op is int[6, 10, 15..=16]);
+      no_fpu = target_id is int[7..=8] && lt_op_is_float(op);
       metal_strict = target_id == 12 && !approx_mode && lt_op_is_float(op);
       err' = if err != 0 then err else if bad_op
         || bad_r0
@@ -192,32 +192,31 @@ local llvm_emit_fp_op(
   av: int,
   fm: Utf8String,
   ozaki: bool,
-) -> Utf8String = if op == 2 {
-  if ozaki { "  " ++ dst ++ " = call i64 @zed.ozaki2.const_f64(i64 " ++ lt_int_str(av) ++ ")\n" } else {
+) -> Utf8String = match op {
+  2 -> if ozaki { "  " ++ dst ++ " = call i64 @zed.ozaki2.const_f64(i64 " ++ lt_int_str(av) ++ ")\n" } else {
     "  " ++ dst ++ " = fadd " ++ fm ++ "double 0.0, " ++ lt_int_str(av) ++ ".0\n"
-  }
-} else if op == 7 {
-  if ozaki { "  " ++ dst ++ " = call i64 @zed.ozaki2.add_f64(i64 " ++ s0 ++ ", i64 " ++ s1 ++ ")\n" } else {
-    "  " ++ dst ++ " = fadd " ++ fm ++ "double " ++ s0 ++ ", " ++ s1 ++ "\n"
-  }
-} else if op == 8 {
-  if ozaki { "  " ++ dst ++ " = call i64 @zed.ozaki2.mul_f64(i64 " ++ s0 ++ ", i64 " ++ s1 ++ ")\n" } else {
-    "  " ++ dst ++ " = fmul " ++ fm ++ "double " ++ s0 ++ ", " ++ s1 ++ "\n"
-  }
-} else if ozaki {
-  "  " ++ dst ++ " = call i64 @zed.ozaki2.fma_f64(i64 " ++ s0 ++ ", i64 " ++ s1 ++ ", i64 " ++ s2 ++ ")\n"
-} else {
-  "  "
-    ++ dst
-    ++ " = call "
-    ++ fm
-    ++ "double @llvm.fma.f64(double "
-    ++ s0
-    ++ ", double "
-    ++ s1
-    ++ ", double "
-    ++ s2
-    ++ ")\n"
+  },
+  7 -> if ozaki {
+    "  " ++ dst ++ " = call i64 @zed.ozaki2.add_f64(i64 " ++ s0 ++ ", i64 " ++ s1 ++ ")\n"
+  } else { "  " ++ dst ++ " = fadd " ++ fm ++ "double " ++ s0 ++ ", " ++ s1 ++ "\n" },
+  8 -> if ozaki {
+    "  " ++ dst ++ " = call i64 @zed.ozaki2.mul_f64(i64 " ++ s0 ++ ", i64 " ++ s1 ++ ")\n"
+  } else { "  " ++ dst ++ " = fmul " ++ fm ++ "double " ++ s0 ++ ", " ++ s1 ++ "\n" },
+  _ -> if ozaki {
+    "  " ++ dst ++ " = call i64 @zed.ozaki2.fma_f64(i64 " ++ s0 ++ ", i64 " ++ s1 ++ ", i64 " ++ s2 ++ ")\n"
+  } else {
+    "  "
+      ++ dst
+      ++ " = call "
+      ++ fm
+      ++ "double @llvm.fma.f64(double "
+      ++ s0
+      ++ ", double "
+      ++ s1
+      ++ ", double "
+      ++ s2
+      ++ ")\n"
+  },
 };
 
 local llvm_emit_one_op(
@@ -235,15 +234,14 @@ local llvm_emit_one_op(
   s1 = "%t" ++ lt_int_str(x1);
   s2 = "%t" ++ lt_int_str(av);
   fm = if approx_mode then "contract afn " else "";
-  if op == 1 { "  " ++ dst ++ " = add i64 0, " ++ lt_int_str(av) ++ "\n" } else if op == 2
-    || op == 7
-    || op == 8
-    || op == 9 { llvm_emit_fp_op(op, dst, s0, s1, s2, av, fm, target_id == 12) } else if op == 3 {
-    lt_emit_ovf_op(id_s, dst, "sadd", s0, s1)
-  } else if op == 4 { lt_emit_ovf_op(id_s, dst, "ssub", s0, s1) } else if op == 5 {
-    lt_emit_ovf_op(id_s, dst, "smul", s0, s1)
-  } else if op == 6 { lt_emit_div_euclid(id_s, dst, s0, s1) } else if op == 10 {
-    "  %c"
+  match op {
+    1 -> "  " ++ dst ++ " = add i64 0, " ++ lt_int_str(av) ++ "\n",
+    (2 | 7 | 8 | 9) -> llvm_emit_fp_op(op, dst, s0, s1, s2, av, fm, target_id == 12),
+    3 -> lt_emit_ovf_op(id_s, dst, "sadd", s0, s1),
+    4 -> lt_emit_ovf_op(id_s, dst, "ssub", s0, s1),
+    5 -> lt_emit_ovf_op(id_s, dst, "smul", s0, s1),
+    6 -> lt_emit_div_euclid(id_s, dst, s0, s1),
+    10 -> "  %c"
       ++ id_s
       ++ " = icmp ne i64 "
       ++ s2
@@ -256,9 +254,8 @@ local llvm_emit_one_op(
       ++ s0
       ++ ", i64 "
       ++ s1
-      ++ "\n"
-  } else if op == 11 {
-    "  "
+      ++ "\n",
+    11 -> "  "
       ++ dst
       ++ " = call i64 @zed.ct.select.spectre_guard(i64 "
       ++ s2
@@ -266,16 +263,13 @@ local llvm_emit_one_op(
       ++ s0
       ++ ", i64 "
       ++ s1
-      ++ ")\n"
-  } else if op == 12 { "  " ++ dst ++ " = call i64 @zed.ct.wipe.barrier(i64 " ++ s0 ++ ")\n" } else if op
-    == 13 {
-    "  " ++ dst ++ " = call i64 @zed.scf.for_i64(i64 " ++ s0 ++ ", i64 " ++ lt_int_str(av) ++ ")\n"
-  } else if op == 14 {
-    if target_id == 12 { "  call void @zed.ozaki2.matmul_f64()\n" } else {
+      ++ ")\n",
+    12 -> "  " ++ dst ++ " = call i64 @zed.ct.wipe.barrier(i64 " ++ s0 ++ ")\n",
+    13 -> "  " ++ dst ++ " = call i64 @zed.scf.for_i64(i64 " ++ s0 ++ ", i64 " ++ lt_int_str(av) ++ ")\n",
+    14 -> if target_id == 12 { "  call void @zed.ozaki2.matmul_f64()\n" } else {
       "  call void @zed.linalg.matmul_f64()\n"
-    }
-  } else if op == 15 {
-    "  %ptr"
+    },
+    15 -> "  %ptr"
       ++ id_s
       ++ " = getelementptr inbounds i64, ptr %buf, i64 "
       ++ s0
@@ -284,9 +278,8 @@ local llvm_emit_one_op(
       ++ dst
       ++ " = load i64, ptr %ptr"
       ++ id_s
-      ++ "\n"
-  } else {
-    "  %ptr"
+      ++ "\n",
+    _ -> "  %ptr"
       ++ id_s
       ++ " = getelementptr inbounds i64, ptr %buf, i64 "
       ++ s1
@@ -295,7 +288,7 @@ local llvm_emit_one_op(
       ++ s0
       ++ ", ptr %ptr"
       ++ id_s
-      ++ "\n"
+      ++ "\n",
   }
 }
 

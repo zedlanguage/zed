@@ -33,9 +33,9 @@ target_count() -> int = 13;
 
 target_min_tau_fork_us() -> int = 30;
 
-target_is_gpu(tid: int) -> bool = tid >= 10 && tid <= 13;
+target_is_gpu(tid: int) -> bool = tid is int[10..=13];
 
-target_is_cpu(tid: int) -> bool = tid >= 1 && tid <= 4;
+target_is_cpu(tid: int) -> bool = tid is int[1..=4];
 
 local mk_target_profile(
   target_id: int,
@@ -75,82 +75,84 @@ local mk_target_profile(
 );
 
 /// Exhaustive wildcard-free `TargetProfile` lookup (`1..=13`), failing closed with `#targetBlocker`.
-target_profile_of(tid: int) -> MlirTargetProfile | #targetBlocker {
-  if tid == 1 {
-    mk_target_profile(1, 1, 256, false, true, true, false, false, true, 1, false, true, 1, 1, 30, 0)
-  } else if tid == 2 {
-    mk_target_profile(2, 2, 512, true, true, true, false, true, true, 1, false, true, 1, 1, 30, 0)
-  } else if tid == 3 {
-    mk_target_profile(3, 1, 128, false, true, true, false, true, true, 1, false, true, 2, 1, 30, 0)
-  } else if tid == 4 {
-    mk_target_profile(4, 2, 256, true, true, true, false, true, true, 1, false, true, 2, 1, 30, 0)
-  } else if tid == 5 {
-    mk_target_profile(5, 3, 128, false, true, true, false, false, true, 1, false, true, 4, 2, 60, 0)
-  } else if tid == 6 {
-    mk_target_profile(6, 3, 0, false, true, true, false, false, false, 1, false, true, 4, 2, 60, 0)
-  } else if tid == 7 {
-    mk_target_profile(7, 4, 0, false, false, false, false, false, false, 0, false, true, 4, 2, 100, 0)
-  } else if tid == 8 {
-    mk_target_profile(8, 4, 0, false, false, false, false, false, false, 0, false, true, 3, 2, 100, 0)
-  } else if tid == 9 {
-    mk_target_profile(9, 4, 0, false, false, false, false, false, false, 0, false, false, 5, 4, 100, 0)
-  } else if tid == 10 {
-    mk_target_profile(10, 2, 1024, true, true, true, false, true, true, 2, false, true, 4, 3, 50, 32)
-  } else if tid == 11 {
-    mk_target_profile(11, 2, 2048, true, true, true, false, true, true, 3, true, true, 4, 3, 50, 64)
-  } else if tid == 12 {
-    mk_target_profile(12, 2, 1024, true, true, false, true, false, true, 1, false, false, 4, 3, 50, 32)
-  } else if tid == 13 {
-    mk_target_profile(13, 2, 1024, true, true, true, false, false, true, 1, false, false, 4, 3, 50, 32)
-  } else { #targetBlocker }
-}
+target_profile_of(tid: int) -> MlirTargetProfile | #targetBlocker = match tid {
+  1 -> mk_target_profile(1, 1, 256, false, true, true, false, false, true, 1, false, true, 1, 1, 30, 0),
+  2 -> mk_target_profile(2, 2, 512, true, true, true, false, true, true, 1, false, true, 1, 1, 30, 0),
+  3 -> mk_target_profile(3, 1, 128, false, true, true, false, true, true, 1, false, true, 2, 1, 30, 0),
+  4 -> mk_target_profile(4, 2, 256, true, true, true, false, true, true, 1, false, true, 2, 1, 30, 0),
+  5 -> mk_target_profile(5, 3, 128, false, true, true, false, false, true, 1, false, true, 4, 2, 60, 0),
+  6 -> mk_target_profile(6, 3, 0, false, true, true, false, false, false, 1, false, true, 4, 2, 60, 0),
+  7 -> mk_target_profile(7, 4, 0, false, false, false, false, false, false, 0, false, true, 4, 2, 100, 0),
+  8 -> mk_target_profile(8, 4, 0, false, false, false, false, false, false, 0, false, true, 3, 2, 100, 0),
+  9 -> mk_target_profile(9, 4, 0, false, false, false, false, false, false, 0, false, false, 5, 4, 100, 0),
+  10 -> mk_target_profile(10, 2, 1024, true, true, true, false, true, true, 2, false, true, 4, 3, 50, 32),
+  11 -> mk_target_profile(11, 2, 2048, true, true, true, false, true, true, 3, true, true, 4, 3, 50, 64),
+  12 -> mk_target_profile(12, 2, 1024, true, true, false, true, false, true, 1, false, false, 4, 3, 50, 32),
+  13 -> mk_target_profile(13, 2, 1024, true, true, true, false, false, true, 1, false, false, 4, 3, 50, 32),
+  _ -> #targetBlocker,
+};
 
 /// Exhaustive per-carrier `TargetHooks` disposition: `0` = Native, `1` = VerifiedEmulation, `2` =
 /// TargetBlocker; fails closed on invalid IDs.
 target_hook_support(tid: int, carrier: int) -> int | #targetBlocker {
-  if tid < 1 || tid > 13 || carrier < 1 || carrier > 6 { #targetBlocker } else if carrier == 1
-    || carrier == 5 { 0 } else if tid <= 5 { if carrier == 4 then 1 else 0 } else if tid == 6 {
-    if carrier == 4 || carrier == 6 then 1 else 0
-  } else if tid == 7 || tid == 8 { if carrier == 6 then 1 else 2 } else if tid == 9 {
-    if carrier == 6 then 0 else 2
-  } else if tid == 10 || tid == 11 { 0 } else if tid == 12 {
-    if carrier == 2 || carrier == 4 then 1 else 0
-  } else { if carrier == 4 then 1 else 0 }
+  if !(tid is int[1..=13]) || !(carrier is int[1..=6]) { #targetBlocker } else if carrier is int[1, 5] {
+    0
+  } else {
+    match tid {
+      (1 | 2 | 3 | 4 | 5) -> if carrier == 4 then 1 else 0,
+      6 -> if carrier is int[4, 6] then 1 else 0,
+      (7 | 8) -> if carrier == 6 then 1 else 2,
+      9 -> if carrier == 6 then 0 else 2,
+      (10 | 11) -> 0,
+      12 -> if carrier is int[2, 4] then 1 else 0,
+      _ -> if carrier == 4 then 1 else 0,
+    }
+  }
 }
 
 /// Canonical target profile name for target IDs `1..=13`, or `#targetBlocker`.
-target_name(tid: int) -> Utf8String | #targetBlocker {
-  if tid == 1 { "x86_64-avx2" } else if tid == 2 { "x86_64-avx512" } else if tid == 3 {
-    "aarch64-neon"
-  } else if tid == 4 { "aarch64-sve" } else if tid == 5 { "wasm32-simd128" } else if tid == 6 {
-    "wasm32-scalar"
-  } else if tid == 7 { "mcu-cortex-m" } else if tid == 8 { "mcu-rv32im" } else if tid == 9 {
-    "hdl-systemverilog"
-  } else if tid == 10 { "gpu-cuda-ptx" } else if tid == 11 { "gpu-rocm-cdna" } else if tid == 12 {
-    "gpu-metal-msl"
-  } else if tid == 13 { "gpu-vulkan-spirv" } else { #targetBlocker }
-}
+target_name(tid: int) -> Utf8String | #targetBlocker = match tid {
+  1 -> "x86_64-avx2",
+  2 -> "x86_64-avx512",
+  3 -> "aarch64-neon",
+  4 -> "aarch64-sve",
+  5 -> "wasm32-simd128",
+  6 -> "wasm32-scalar",
+  7 -> "mcu-cortex-m",
+  8 -> "mcu-rv32im",
+  9 -> "hdl-systemverilog",
+  10 -> "gpu-cuda-ptx",
+  11 -> "gpu-rocm-cdna",
+  12 -> "gpu-metal-msl",
+  13 -> "gpu-vulkan-spirv",
+  _ -> #targetBlocker,
+};
 
 /// Canonical LLVM target triple for target IDs `1..=13`, or `#targetBlocker`.
-target_llvm_triple(tid: int) -> Utf8String | #targetBlocker {
-  if tid == 1 || tid == 2 then "x86_64-unknown-linux-gnu" else if tid == 3
-    || tid == 4 then "aarch64-unknown-linux-gnu" else if tid == 5
-    || tid == 6 then "wasm32-unknown-wasi" else if tid == 7 then "thumbv7em-none-eabi" else if tid
-    == 8 then "riscv32-unknown-none-elf" else if tid == 9 then "firrtl-unknown-hdl" else if tid
-    == 10 then "nvptx64-nvidia-cuda" else if tid == 11 then "amdgcn-amd-amdhsa" else if tid
-    == 12 then "air64-apple-metal" else if tid == 13 then "spirv64-unknown-vulkan" else #targetBlocker
-}
+target_llvm_triple(tid: int) -> Utf8String | #targetBlocker = match tid {
+  (1 | 2) -> "x86_64-unknown-linux-gnu",
+  (3 | 4) -> "aarch64-unknown-linux-gnu",
+  (5 | 6) -> "wasm32-unknown-wasi",
+  7 -> "thumbv7em-none-eabi",
+  8 -> "riscv32-unknown-none-elf",
+  9 -> "firrtl-unknown-hdl",
+  10 -> "nvptx64-nvidia-cuda",
+  11 -> "amdgcn-amd-amdhsa",
+  12 -> "air64-apple-metal",
+  13 -> "spirv64-unknown-vulkan",
+  _ -> #targetBlocker,
+};
 
 /// Port capability matrix (`0=stdio, 1=fs, 2=clock, 3=net, 4=process, 5=foreign, 6=gpu_buffer, 7=fifo_pin`).
 /// Returns `1` if admitted or `#targetBlocker` on unsupported target/port.
 target_check_port(tid: int, port_kind: int) -> int | #targetBlocker {
-  if tid < 1 || tid > 13 || port_kind < 0 || port_kind > 7 { #targetBlocker } else if tid <= 4 {
+  if !(tid is int[1..=13]) || !(port_kind is int[0..=7]) { #targetBlocker } else if tid <= 4 {
     if port_kind == 7 then #targetBlocker else 1
-  } else if tid == 5 || tid == 6 {
-    if port_kind == 4 || port_kind == 7 then #targetBlocker else 1
-  } else if tid == 7 || tid == 8 { if port_kind == 6 then #targetBlocker else 1 } else if tid == 9 {
-    if port_kind == 2 || port_kind == 7 then 1 else #targetBlocker
-  } else { if port_kind == 5 || port_kind == 6 then 1 else #targetBlocker }
+  } else if tid is int[5..=6] {
+    if port_kind is int[4, 7] then #targetBlocker else 1
+  } else if tid is int[7..=8] { if port_kind == 6 then #targetBlocker else 1 } else if tid == 9 {
+    if port_kind is int[2, 7] then 1 else #targetBlocker
+  } else { if port_kind is int[5..=6] then 1 else #targetBlocker }
 }
 
 /// Fail-closed lowering-plan pass audit (`pass_kind`: 1=ZirToLinalg, 2=TileVector, 3=LinalgToGpu, 4=HwFpu,
@@ -158,16 +160,19 @@ target_check_port(tid: int, port_kind: int) -> int | #targetBlocker {
 target_validate_pass(tid: int, pass_kind: int, is_cryptosafe: bool, is_affine: bool, est_us: int) -> int
   | #targetBlocker {
   prof = target_profile_of(tid) else #targetBlocker -> MlirTargetProfile(target_id: -1);
-  if prof.target_id < 0 || pass_kind < 1 || pass_kind > 10 then #targetBlocker else if pass_kind
-    == 10 then #targetBlocker else if is_cryptosafe
-    && (pass_kind == 8 || pass_kind == 9) then #targetBlocker else if pass_kind == 3
-    && !target_is_gpu(tid) then #targetBlocker else if pass_kind == 4
-    && !prof.has_hw_fpu then #targetBlocker else if pass_kind == 5
-    && (prof.scheduler == 2
-      || prof.scheduler == 4
-      || est_us < prof.tau_fork_us) then #targetBlocker else if pass_kind == 6
-    && !is_affine then #targetBlocker else if pass_kind == 7
-    && !prof.has_hw_swizzle_addr then #targetBlocker else prof.target_id * 16 + pass_kind
+  if prof.target_id < 0 || !(pass_kind is int[1..=9]) { #targetBlocker } else if is_cryptosafe
+    && pass_kind is int[8..=9] { #targetBlocker } else {
+    match pass_kind {
+      3 -> if !target_is_gpu(tid) then #targetBlocker else prof.target_id * 16 + pass_kind,
+      4 -> if !prof.has_hw_fpu then #targetBlocker else prof.target_id * 16 + pass_kind,
+      5 -> if prof.scheduler is int[2, 4] || est_us < prof.tau_fork_us then #targetBlocker else prof.target_id
+        * 16
+        + pass_kind,
+      6 -> if !is_affine then #targetBlocker else prof.target_id * 16 + pass_kind,
+      7 -> if !prof.has_hw_swizzle_addr then #targetBlocker else prof.target_id * 16 + pass_kind,
+      _ -> prof.target_id * 16 + pass_kind,
+    }
+  }
 }
 
 /// Constant-time O(1) zero-allocation `TargetHooks` + port + pass lookup kernel for PMU scaling.

@@ -55,6 +55,12 @@ aead_ct_eq_bytes(a: [int], b: [int]) -> int {
 
 // --- 2. ChaCha20 Quarter-Round, Block, and Stream Cipher (RFC 8439 §2.1-§2.4) ---
 
+/// Updates `st[idx]` to `val` in-place (`RC=1`) inside ChaCha20 state updates.
+@cryptosafe
+local aead_set_word(st: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < st.len() {
+  st.set(idx, val) else #outOfBounds -> []
+} else { st };
+
 /// Applies one quarter round to four ChaCha20 state words.
 @cryptosafe
 chacha20_qr(st: [int], ia: int, ib: int, ic: int, id: int) -> [int] {
@@ -72,10 +78,10 @@ chacha20_qr(st: [int], ia: int, ib: int, ic: int, id: int) -> [int] {
   c2 = aead_u32_add(c1, d2);
   b2 = aead_rotl32(bitXor(b1, c2), 7);
 
-  s1 = st.set(ia, a2) else #outOfBounds -> st;
-  s2 = s1.set(ib, b2) else #outOfBounds -> s1;
-  s3 = s2.set(ic, c2) else #outOfBounds -> s2;
-  s3.set(id, d2) else #outOfBounds -> s3
+  s1 = aead_set_word(st, ia, a2);
+  s2 = aead_set_word(s1, ib, b2);
+  s3 = aead_set_word(s2, ic, c2);
+  aead_set_word(s3, id, d2)
 }
 
 /// Applies the column round followed by the diagonal round.
@@ -182,9 +188,7 @@ local poly_limbs(block: [int]) -> PolyState {
 @cryptosafe
 local poly_clamp_bytes(key32: [int]) -> [int] = for i in 0..<16 {
   raw = bitAnd(key32[i] else #outOfBounds -> 0, 0xFF);
-  if i == 3 || i == 7 || i == 11 || i == 15 { bitAnd(raw, 0x0F) } else if i == 4 || i == 8 || i == 12 {
-    bitAnd(raw, 0xFC)
-  } else { raw }
+  if i is int[3, 7, 11, 15] then bitAnd(raw, 0x0F) else if i is int[4, 8, 12] then bitAnd(raw, 0xFC) else raw
 };
 
 /// Appends the terminal one bit to a Poly1305 message block.
@@ -380,7 +384,7 @@ aead_chacha20_poly1305_seal(key32: [int], nonce12: [int], aad: [int], plaintext:
       else (#invalidKey | #counterOverflow) -> aead_empty_bytes();
     mac_in = aead_build_mac_data(aad, ct);
     tag = poly1305_mac(otk, mac_in);
-    { ciphertext: ct, tag: tag }
+    { ciphertext: ct, tag: }
   }
 }
 
@@ -482,8 +486,7 @@ aead_self_check() -> int {
     else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
   opened = aead_chacha20_poly1305_open(k232, n232, aad, sealed.ciphertext, sealed.tag)
     else (#authFailed | #counterOverflow) -> aead_empty_bytes();
-  bad_tag = sealed.tag.set(0, bitXor(sealed.tag[0] else #outOfBounds -> 0, 1))
-    else #outOfBounds -> sealed.tag;
+  bad_tag = aead_set_word(sealed.tag, 0, bitXor(sealed.tag[0] else #outOfBounds -> 0, 1));
   tamper_res = aead_chacha20_poly1305_open(k232, n232, aad, sealed.ciphertext, bad_tag)
     else (#authFailed | #counterOverflow) -> aead_sentinel_bytes();
   aead_ok = if aead_ct_eq_bytes(opened, pt) == 1

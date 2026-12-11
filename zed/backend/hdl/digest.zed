@@ -14,6 +14,10 @@ local hdl_b3_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
   xs.set(i, v) else #outOfBounds -> []
 } else { xs };
 
+local hdl_b3_pair(a: [int], b: [int]) -> [int] = for i in 0..<16 {
+  if i < 8 then (a[i] else #outOfBounds -> 0) else (b[i - 8] else #outOfBounds -> 0)
+};
+
 local hdl_b3_u32_mask() -> int = 4294967295;
 
 local hdl_b3_add(a: int, b: int) -> int = bitAnd(a + b, hdl_b3_u32_mask());
@@ -191,7 +195,7 @@ local hdl_b3_hash_keyed(msg: [int], key_cfg: [int]) -> [int] {
           while tc mod 2 == 0 && stk.len > 0;
           top = stk.len - 1;
           left = stk[top] else #outOfBounds -> key_words;
-          blk = left.concat(cur);
+          blk = hdl_b3_pair(left, cur);
           cur' = hdl_b3_compress(key_words, blk, [0, 64, bitOr(base_flags, 4)]);
           stk' = stk.slice(0, top);
           tc' = tc div 2;
@@ -208,7 +212,7 @@ local hdl_b3_hash_keyed(msg: [int], key_cfg: [int]) -> [int] {
       initial .right = r0;
       while idx >= 0;
       left = fstk[idx] else #outOfBounds -> key_words;
-      blk = left.concat(right);
+      blk = hdl_b3_pair(left, right);
       fl = if idx == 0 then bitOr(base_flags, 12) else bitOr(base_flags, 4);
       right' = hdl_b3_compress(key_words, blk, [0, 64, fl]);
       idx' = idx - 1;

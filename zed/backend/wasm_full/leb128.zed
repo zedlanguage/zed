@@ -185,7 +185,7 @@ decode_uleb64(buf: [int], pos: int) -> LebDecoded | #lebDecodeError {
         err' = true;
       } else {
         b = get_byte(buf, cur, -1);
-        if b < 0 || b > 255 || k == 9 && b != 0 {
+        if !(b is int[0..=255]) || k == 9 && b != 0 {
           err' = true;
         } else {
           acc' = if k < 9 then acc + shl(bitAnd(b, 127), shift) else acc;
@@ -225,7 +225,7 @@ decode_sleb64(buf: [int], pos: int) -> LebDecoded | #lebDecodeError {
         err' = true;
       } else {
         b = get_byte(buf, cur, -1);
-        if b < 0 || b > 255 {
+        if !(b is int[0..=255]) {
           err' = true;
         } else if k == 9 {
           if b == 0 {

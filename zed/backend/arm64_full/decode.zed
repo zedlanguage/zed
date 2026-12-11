@@ -243,14 +243,15 @@ local dec_ctrl_sys(w: int) -> ArmInst {
 ///
 /// ## Returns
 /// Decoded canonical `ArmInst`, or `invalid_inst()` on malformed input.
-decode_word(w: int) -> ArmInst = if w < 0 || w > 4294967295 { invalid_inst() } else {
-  grp = ubits(w, 25, 4);
-  if grp == 8 || grp == 9 then dec_dp_imm(w) else if grp == 10 || grp == 11 then dec_ctrl_sys(w) else if grp
-    == 4
-    || grp == 6
-    || grp == 12
-    || grp == 14 then dec_mem(w) else if grp == 5 || grp == 13 then dec_dp_reg(w) else if grp == 7
-    || grp == 15 then dec_fp_neon(w) else invalid_inst()
+decode_word(w: int) -> ArmInst = if !(w is int[0..=4294967295]) { invalid_inst() } else {
+  match ubits(w, 25, 4) {
+    (8 | 9) -> dec_dp_imm(w),
+    (10 | 11) -> dec_ctrl_sys(w),
+    (4 | 6 | 12 | 14) -> dec_mem(w),
+    (5 | 13) -> dec_dp_reg(w),
+    (7 | 15) -> dec_fp_neon(w),
+    _ -> invalid_inst(),
+  }
 };
 
 /// Structural equality test between two `ArmInst` records.

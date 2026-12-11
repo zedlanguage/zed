@@ -60,8 +60,8 @@ mk_inst(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, shift:
 /// Encodes `ADD`/`SUB`/`ADDS`/`SUBS`/`CMP` immediate (`op in 0..=4`).
 local enc_alu_imm(inst: ArmInst) -> int {
   op = inst.op;
-  is_sub = if op == 1 || op == 3 || op == 4 then 1 else 0;
-  set_f = if op == 2 || op == 3 || op == 4 then 1 else 0;
+  is_sub = if op is int[1, 3..=4] then 1 else 0;
+  set_f = if op is int[2..=4] then 1 else 0;
   rd = if op == 4 then 31 else inst.rd;
   rd_ok = if op == 4 then inst.rd == 31 else if op == 3 then ok_r30(inst.rd) else ok_r(inst.rd);
   sh_ok = inst.shift == 0 || inst.shift == 12;
@@ -86,8 +86,8 @@ local enc_alu_imm(inst: ArmInst) -> int {
 /// Encodes shifted-register `ADD`/`SUB`/`ADDS`/`SUBS`/`CMP`/`NEG` (`op in 5..=10`).
 local enc_alu_reg(inst: ArmInst) -> int {
   op = inst.op;
-  is_sub = if op == 6 || op == 8 || op == 9 || op == 10 then 1 else 0;
-  set_f = if op == 7 || op == 8 || op == 9 then 1 else 0;
+  is_sub = if op is int[6, 8..=10] then 1 else 0;
+  set_f = if op is int[7..=9] then 1 else 0;
   rd = if op == 9 then 31 else inst.rd;
   rn = if op == 10 then 31 else inst.rn;
   rd_ok = if op == 9 then inst.rd == 31 else if op == 8 then ok_r30(inst.rd) else ok_r(inst.rd);
@@ -121,8 +121,8 @@ local enc_mul_div_logic(inst: ArmInst) -> int {
         ),
       )
     }
-  } else if op == 13 || op == 14 || op >= 18 && op <= 20 {
-    opc6 = if op == 13 then 3 else if op == 14 then 2 else if op == 18 then 8 else if op == 19 then 9 else 10;
+  } else if op is int[13..=14, 18..=20] {
+    opc6 = match op { 13 -> 3, 14 -> 2, 18 -> 8, 19 -> 9, _ -> 10 };
     bitOr(
       bf(1, 31, 1),
       bitOr(
@@ -168,8 +168,8 @@ local enc_sel_mov_adr(inst: ArmInst) -> int {
         ),
       )
     }
-  } else if op == 23 || op == 24 || op == 25 {
-    hw_ok = inst.shift == 0 || inst.shift == 16 || inst.shift == 32 || inst.shift == 48;
+  } else if op is int[23..=25] {
+    hw_ok = inst.shift is int[0, 16, 32, 48];
     if !ok_r(inst.rd) || !in_unsigned(inst.imm, 16) || !hw_ok { -1 } else {
       opc = if op == 25 then 0 else if op == 23 then 2 else 3;
       bitOr(
@@ -199,8 +199,8 @@ local enc_mem_pair(inst: ArmInst) -> int {
   op = inst.op;
   is_fp = if op == 54 || op == 55 then 1 else 0;
   opc = if is_fp == 1 then 1 else 2;
-  is_ld = if op == 35 || op == 37 || op == 55 then 1 else 0;
-  mode = if op == 34 || op == 54 then 3 else if op == 35 || op == 55 then 1 else 2;
+  is_ld = if op is int[35, 37, 55] then 1 else 0;
+  mode = if op is int[34, 54] then 3 else if op is int[35, 55] then 1 else 2;
   if !ok_r(inst.rd)
     || !ok_r(inst.ra)
     || !ok_r(inst.rn)
@@ -231,7 +231,7 @@ local enc_mem_pair(inst: ArmInst) -> int {
 /// Encodes GPR & FP load/store unsigned offset, reg-indexed, unscaled, and pair ops.
 local enc_mem(inst: ArmInst) -> int {
   op = inst.op;
-  if op == 28 || op == 29 || op == 52 || op == 53 {
+  if op is int[28..=29, 52..=53] {
     is_ld = if op == 28 || op == 52 then 1 else 0;
     is_fp = if op == 52 || op == 53 then 1 else 0;
     if !ok_r(inst.rd) || !ok_r(inst.rn) || inst.imm mod 8 != 0 || !in_unsigned(inst.imm div 8, 12) {

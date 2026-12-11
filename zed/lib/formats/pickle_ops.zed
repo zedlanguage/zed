@@ -42,7 +42,7 @@ pk_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
 
 /// Updates index [i] in [v] or appends when `i >= v.len()`.
 pk_set(v: [int], i: int, val: int) -> [int] = if i < 0 { v } else if i < v.len() {
-  v.set(i, val) else #outOfBounds -> v
+  v.set(i, val) else #outOfBounds -> []
 } else { v.push(val) };
 
 /// Mixes integer [x] into rolling checksum [h].

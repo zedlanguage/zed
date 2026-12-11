@@ -77,15 +77,14 @@ pk_val(pk: int) -> int = bitAnd(pk, 4294967295);
 pk_pos(pk: int) -> int = shr(pk, 32);
 
 /// Checks if a single-byte value type [b] is a valid Wasm 2.0 / WasmGC scalar or abstract ref type.
-is_single_valtype(b: int) -> bool = b >= 123 && b <= 127 || b >= 106 && b <= 112;
+is_single_valtype(b: int) -> bool = b is int[106..=112, 123..=127];
 
 /// Decodes one Wasm value type (or GC storage type when [allow_packed]) at [pos] within `[0..end)`.
 decode_valtype_at(bytes: [int], pos: int, end: int, allow_packed: bool) -> (int, int) = if pos >= end {
   (0, -1)
 } else {
   b = get_byte(bytes, pos, -1);
-  if is_single_valtype(b) || allow_packed && (b == 119 || b == 120) { (b, pos + 1) } else if b == 99
-    || b == 100 {
+  if is_single_valtype(b) || allow_packed && b is int[119..=120] { (b, pos + 1) } else if b is int[99..=100] {
     pk = read_u32_pk(bytes, pos + 1, end);
     if pk < 0 { (0, -1) } else {
       ti = pk_val(pk);
@@ -103,15 +102,15 @@ valtype_in_bounds(t: int, limit: int) -> bool = if t < 0 {
 /// Returns step length (`1..=4`) for a valid RFC-3629 UTF-8 sequence at [pos] in `[0..end)`, or `0`.
 local utf8_step_in(bytes: [int], pos: int, end: int) -> int {
   b0 = get_byte(bytes, pos, -1);
-  if b0 >= 0 && b0 < 128 { 1 } else {
+  if b0 is int[0..=127] { 1 } else {
     b1 = if pos + 1 < end then get_byte(bytes, pos + 1, -1) else -1;
     b2 = if pos + 2 < end then get_byte(bytes, pos + 2, -1) else -1;
     b3 = if pos + 3 < end then get_byte(bytes, pos + 3, -1) else -1;
-    c2 = b2 >= 128 && b2 <= 191;
-    c3 = b3 >= 128 && b3 <= 191;
-    (need, lo, hi) = if b0 >= 194 && b0 <= 223 { (2, 128, 191) } else if b0 >= 224 && b0 <= 239 {
+    c2 = b2 is int[128..=191];
+    c3 = b3 is int[128..=191];
+    (need, lo, hi) = if b0 is int[194..=223] { (2, 128, 191) } else if b0 is int[224..=239] {
       (3, if b0 == 224 then 160 else 128, if b0 == 237 then 159 else 191)
-    } else if b0 >= 240 && b0 <= 244 {
+    } else if b0 is int[240..=244] {
       (4, if b0 == 240 then 144 else 128, if b0 == 244 then 143 else 191)
     } else { (0, 1, 0) };
     if need > 0 && b1 >= lo && b1 <= hi && (need < 3 || c2) && (need < 4 || c3) then need else 0
@@ -160,10 +159,10 @@ valtype_compat(got: int, exp: int, m: WasmModMeta) -> bool {
     tk = if ti >= 0 && ti < ty_count(m) then ty_kind(m, ti) else -1;
     if exp < 0 { ref_ty_idx(exp) == ti && (ref_is_nonnull(got) || !ref_is_nonnull(exp)) } else if tk == 0 {
       exp == 112
-    } else if tk == 1 { exp == 110 || exp == 109 || exp == 107 } else if tk == 2 {
-      exp == 110 || exp == 109 || exp == 106
-    } else { false }
-  } else if got == 108 { exp == 110 || exp == 109 } else { false }
+    } else if tk == 1 { exp is int[107, 109..=110] } else if tk == 2 { exp is int[106, 109..=110] } else {
+      false
+    }
+  } else if got == 108 { exp is int[109..=110] } else { false }
 }
 
 /// Parses a constant initializer expression terminated by `0x0B` whose type matches [exp_ty].

@@ -44,14 +44,15 @@ local iot_read_i64(buf: Vec(int), off: int) -> int {
   if neg { 0 - mag - 1 } else { mag }
 }
 
-
 local iot_checksum(bytes: Vec(int), count: int) -> int = loop i {
   initial .h = 2166136261;
   while i < count;
   h' = bitAnd(bitXor(h, iot_gi(bytes, i, 0)) * 16777619, 4294967295);
 }.h;
 
-iot_to_columnar_wire_impl(n_rows: int, n_cols: int, dtypes: Vec(int), iv: Vec(int), valid: Vec(int)) -> Vec(int) {
+iot_to_columnar_wire_impl(n_rows: int, n_cols: int, dtypes: Vec(int), iv: Vec(int), valid: Vec(int)) -> Vec(
+  int,
+) {
   total = n_rows * n_cols;
   dt_ok = loop c {
     initial .g = 1;
@@ -155,7 +156,13 @@ iot_read_columnar_wire_impl(wire: Vec(int)) -> IotWireTable {
 }
 
 /// Imports a tagged table (`0=null,1=bool,2=int<=2^53,3=f64`), enforcing column homogeneity (`-2`).
-iot_import_tagged_table_impl(tags: Vec(int), iv: Vec(int), fv: Vec(f64), n_rows: int, n_cols: int) -> IotTable {
+iot_import_tagged_table_impl(
+  tags: Vec(int),
+  iv: Vec(int),
+  fv: Vec(f64),
+  n_rows: int,
+  n_cols: int,
+) -> IotTable {
   total = n_rows * n_cols;
   if n_rows <= 0 || n_cols <= 0 || tags.len != total || iv.len != total || fv.len != total {
     iot_err_tbl(-1)
@@ -170,7 +177,7 @@ iot_import_tagged_table_impl(tags: Vec(int), iv: Vec(int), fv: Vec(f64), n_rows:
         idx = r * n_cols + c;
         t = iot_gi(tags, idx, -1);
         vi = iot_gi(iv, idx, 0);
-        bad_b = t == 1 && vi != 0 && vi != 1;
+        bad_b = t == 1 && !(vi is int[0..=1]);
         bad_i = t == 2 && (vi > 9007199254740992 || vi < -9007199254740992);
         seen' = if t > 0 && seen < 0 { t } else { seen };
         cok' = if cok == 0 || t < 0 || t > 3 || bad_b || bad_i || t > 0 && seen > 0 && t != seen { 0 } else {
@@ -188,7 +195,7 @@ iot_import_tagged_table_impl(tags: Vec(int), iv: Vec(int), fv: Vec(f64), n_rows:
         xf = iot_gf(fv, i, 0.0);
         f_ok = t == 3 && !(xf != xf);
         ofv' = ofv.push(
-          if f_ok { xf } else if t == 1 || t == 2 { iot_int_to_f64(iot_gi(iv, i, 0)) } else { 0.0 },
+          if f_ok { xf } else if t is int[1..=2] { iot_int_to_f64(iot_gi(iv, i, 0)) } else { 0.0 },
         );
         ov' = ov.push(if t == 0 || t == 3 && !f_ok { 0 } else { 1 });
       };
@@ -198,4 +205,3 @@ iot_import_tagged_table_impl(tags: Vec(int), iv: Vec(int), fv: Vec(f64), n_rows:
 }
 
 // --- 3. Zero-Copy Numeric Matrix Bridge (to_matrix, zscore, cov/corr, matmul, Cholesky OLS) ---
-

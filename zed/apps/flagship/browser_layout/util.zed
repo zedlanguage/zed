@@ -106,7 +106,7 @@ b_str(bs: Bytes, lo: int, hi: int) -> Utf8String = if lo >= hi { "" } else {
 ///
 /// ## Returns
 /// `true` for ASCII whitespace bytes.
-is_ascii_ws(b: int[0..=255]) -> bool = b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+is_ascii_ws(b: int[0..=255]) -> bool = b is int[9..=10, 12..=13, 32];
 
 /// Returns `true` iff ASCII byte [b] is valid inside an HTML/CSS identifier (`A-Z`, `a-z`, `0-9`, `-`, `_`).
 ///
@@ -115,11 +115,7 @@ is_ascii_ws(b: int[0..=255]) -> bool = b == 32 || b == 9 || b == 10 || b == 13 |
 ///
 /// ## Returns
 /// `true` when [b] is an ASCII identifier byte.
-is_name_byte(b: int[0..=255]) -> bool = b >= 65 && b <= 90
-  || b >= 97 && b <= 122
-  || b >= 48 && b <= 57
-  || b == 45
-  || b == 95;
+is_name_byte(b: int[0..=255]) -> bool = b is int[45, 48..=57, 65..=90, 95, 97..=122];
 
 /// Finds the first byte index `>= from` in [bs] equal to [target], or `bs.len` if absent.
 ///
@@ -194,7 +190,7 @@ parse_nonneg_int(raw: Utf8String) -> int | #invalidInt {
       initial .ok = true;
       while i < n && ok;
       b = b_get(bs, i);
-      if b >= 48 && b <= 57 {
+      if b is int[48..=57] {
         nxt = acc * 10 + (b - 48);
         if nxt > 1_000_000_000 {
           ok' = false;

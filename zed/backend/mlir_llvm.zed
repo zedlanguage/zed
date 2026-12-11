@@ -10,10 +10,6 @@
 
 local mlir_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
-local mlir_digit(d: int) -> Utf8String = if d == 0 then "0" else if d == 1 then "1" else if d
-  == 2 then "2" else if d == 3 then "3" else if d == 4 then "4" else if d == 5 then "5" else if d
-  == 6 then "6" else if d == 7 then "7" else if d == 8 then "8" else "9";
-
 local mlir_int_str(val: int) -> Utf8String {
   if val == 0 { "0" } else {
     neg = val < 0;
@@ -21,8 +17,9 @@ local mlir_int_str(val: int) -> Utf8String {
       initial cur = if neg then -val else val;
       initial .out: Utf8String = "";
       while cur > 0;
+      d = cur mod 10;
       cur' = cur div 10;
-      out' = mlir_digit(cur mod 10) ++ out;
+      out' = from_codepoint(48 + d) ++ out;
     }.out;
     if neg then "-" ++ digits else digits
   }
@@ -52,30 +49,34 @@ local mlir_join_balanced(lines: Vec(Utf8String)) -> Utf8String {
   }
 }
 
-local mlir_cryptosafe_target_ok(t: int) -> bool = t >= 1 && t <= 6 || t == 8;
+local mlir_cryptosafe_target_ok(t: int) -> bool = t is int[1..=6, 8];
 
-local mlir_op_is_float(op: int) -> bool = op == 2 || op == 7 || op == 8 || op == 9 || op == 14;
+local mlir_op_is_float(op: int) -> bool = op is int[2, 7..=9, 14];
 
-local mlir_op_arity(op: int) -> int = if op == 1 || op == 2 || op == 14 then 0 else if op == 12
-  || op == 13
-  || op == 15 then 1 else if op == 9 || op == 10 || op == 11 then 3 else 2;
+local mlir_op_arity(op: int) -> int = if op is int[1..=2, 14] { 0 } else if op is int[12..=13, 15] {
+  1
+} else if op is int[9..=11] { 3 } else { 2 };
 
 // Result SSA type: 0 = void, 1 = i64, 2 = f64.
-local mlir_op_result_ty(op: int) -> int = if op == 14 || op == 16 || op == 17 then 0 else if op == 2
-  || op == 7
-  || op == 8
-  || op == 9 then 2 else 1;
+local mlir_op_result_ty(
+  op: int,
+) -> int = if op is int[14, 16..=17] then 0 else if op is int[2, 7..=9] then 2 else 1;
 
 // Required operand SSA type for operands 0 and 1 (`1 = i64`, `2 = f64`).
-local mlir_op_operand_ty(op: int) -> int = if op == 7 || op == 8 || op == 9 then 2 else 1;
+local mlir_op_operand_ty(op: int) -> int = if op is int[7..=9] then 2 else 1;
 
-local mlir_target_triple_str(tid: int) -> Utf8String = if tid == 1
-  || tid == 2 then "x86_64-unknown-linux-gnu" else if tid == 3
-  || tid == 4 then "aarch64-unknown-linux-gnu" else if tid == 5
-  || tid == 6 then "wasm32-unknown-wasi" else if tid == 7 then "thumbv7em-none-eabi" else if tid
-  == 8 then "riscv32-unknown-none-elf" else if tid == 9 then "firrtl-unknown-hdl" else if tid
-  == 10 then "nvptx64-nvidia-cuda" else if tid == 11 then "amdgcn-amd-amdhsa" else if tid
-  == 12 then "air64-apple-metal" else "spirv64-unknown-vulkan";
+local mlir_target_triple_str(tid: int) -> Utf8String = match tid {
+  (1 | 2) -> "x86_64-unknown-linux-gnu",
+  (3 | 4) -> "aarch64-unknown-linux-gnu",
+  (5 | 6) -> "wasm32-unknown-wasi",
+  7 -> "thumbv7em-none-eabi",
+  8 -> "riscv32-unknown-none-elf",
+  9 -> "firrtl-unknown-hdl",
+  10 -> "nvptx64-nvidia-cuda",
+  11 -> "amdgcn-amd-amdhsa",
+  12 -> "air64-apple-metal",
+  _ -> "spirv64-unknown-vulkan",
+};
 
 /// Validate SSA types (`i64` vs `f64` vs `void`), 3-operand aux typing, i64 literal bounds, Metal strict-f64
 /// blocking, target legality, and `@cryptosafe` constant-time invariants.
@@ -111,8 +112,8 @@ mlir_validate_zir_ops(
       bad_r0 = ar >= 1 && (x0 < 0 || x0 >= i || mlir_op_result_ty(mlir_get(ops, x0, 0)) != want_ty);
       bad_r1 = ar >= 2 && (x1 < 0 || x1 >= i || mlir_op_result_ty(mlir_get(ops, x1, 0)) != want_ty);
       bad_r2 = ar >= 3 && (av < 0 || av >= i || mlir_op_result_ty(mlir_get(ops, av, 0)) != want_ty2);
-      cs_bad = cryptosafe && (mlir_op_is_float(op) || op == 6 || op == 10 || op == 15 || op == 16);
-      no_fpu = (target_id == 7 || target_id == 8 || target_id == 9) && mlir_op_is_float(op);
+      cs_bad = cryptosafe && (mlir_op_is_float(op) || op is int[6, 10, 15..=16]);
+      no_fpu = target_id is int[7..=9] && mlir_op_is_float(op);
       metal_strict = target_id == 12 && !approx_mode && mlir_op_is_float(op);
       bad_gpu = op == 17;
       err' = if err != 0 then err else if bad_op
@@ -120,8 +121,7 @@ mlir_validate_zir_ops(
         || bad_r1
         || bad_r2 then -1 else if cs_bad then -2 else if no_fpu || metal_strict || bad_gpu then -3 else 0;
     }.err;
-    if chk == -1 then #loweringRejected else if chk == -2 then #cryptosafeViolation else if chk
-      == -3 then #targetBlocker else n
+    match chk { -1 -> #loweringRejected, -2 -> #cryptosafeViolation, -3 -> #targetBlocker, _ -> n }
   }
 }
 
@@ -135,8 +135,8 @@ local mlir_emit_fp_op(
   av: int,
   fm: Utf8String,
   ozaki: bool,
-) -> Utf8String = if op == 2 {
-  if ozaki {
+) -> Utf8String = match op {
+  2 -> if ozaki {
     "    %k"
       ++ id_s
       ++ " = arith.constant "
@@ -147,26 +147,25 @@ local mlir_emit_fp_op(
       ++ " = func.call @zed.ozaki2.const_f64(%k"
       ++ id_s
       ++ ") : (i64) -> i64\n"
-  } else { "    " ++ dst ++ " = arith.constant " ++ mlir_int_str(av) ++ ".0 : f64\n" }
-} else if op == 7 {
-  if ozaki {
+  } else { "    " ++ dst ++ " = arith.constant " ++ mlir_int_str(av) ++ ".0 : f64\n" },
+  7 -> if ozaki {
     "    " ++ dst ++ " = func.call @zed.ozaki2.add_f64(" ++ s0 ++ ", " ++ s1 ++ ") : (i64, i64) -> i64\n"
-  } else { "    " ++ dst ++ " = arith.addf " ++ s0 ++ ", " ++ s1 ++ fm ++ " : f64\n" }
-} else if op == 8 {
-  if ozaki {
+  } else { "    " ++ dst ++ " = arith.addf " ++ s0 ++ ", " ++ s1 ++ fm ++ " : f64\n" },
+  8 -> if ozaki {
     "    " ++ dst ++ " = func.call @zed.ozaki2.mul_f64(" ++ s0 ++ ", " ++ s1 ++ ") : (i64, i64) -> i64\n"
-  } else { "    " ++ dst ++ " = arith.mulf " ++ s0 ++ ", " ++ s1 ++ fm ++ " : f64\n" }
-} else if ozaki {
-  "    "
-    ++ dst
-    ++ " = func.call @zed.ozaki2.fma_f64("
-    ++ s0
-    ++ ", "
-    ++ s1
-    ++ ", "
-    ++ s2
-    ++ ") : (i64, i64, i64) -> i64\n"
-} else { "    " ++ dst ++ " = math.fma " ++ s0 ++ ", " ++ s1 ++ ", " ++ s2 ++ fm ++ " : f64\n" };
+  } else { "    " ++ dst ++ " = arith.mulf " ++ s0 ++ ", " ++ s1 ++ fm ++ " : f64\n" },
+  _ -> if ozaki {
+    "    "
+      ++ dst
+      ++ " = func.call @zed.ozaki2.fma_f64("
+      ++ s0
+      ++ ", "
+      ++ s1
+      ++ ", "
+      ++ s2
+      ++ ") : (i64, i64, i64) -> i64\n"
+  } else { "    " ++ dst ++ " = math.fma " ++ s0 ++ ", " ++ s1 ++ ", " ++ s2 ++ fm ++ " : f64\n" },
+};
 
 local mlir_emit_ctrl_mem_op(
   id_s: Utf8String,
@@ -177,12 +176,13 @@ local mlir_emit_ctrl_mem_op(
   s2: Utf8String,
   av: int,
   target_id: int,
-) -> Utf8String = if op == 10 {
-  l1 = "    %c" ++ id_s ++ " = arith.cmpi ne, " ++ s2 ++ ", %z64 : i64\n";
-  l2 = "    " ++ dst ++ " = arith.select %c" ++ id_s ++ ", " ++ s0 ++ ", " ++ s1 ++ " : i64\n";
-  l1 ++ l2
-} else if op == 11 {
-  "    "
+) -> Utf8String = match op {
+  10 -> {
+    l1 = "    %c" ++ id_s ++ " = arith.cmpi ne, " ++ s2 ++ ", %z64 : i64\n";
+    l2 = "    " ++ dst ++ " = arith.select %c" ++ id_s ++ ", " ++ s0 ++ ", " ++ s1 ++ " : i64\n";
+    l1 ++ l2
+  },
+  11 -> "    "
     ++ dst
     ++ " = func.call @zed.ct.select.spectre_guard("
     ++ s2
@@ -190,31 +190,32 @@ local mlir_emit_ctrl_mem_op(
     ++ s0
     ++ ", "
     ++ s1
-    ++ ") : (i64, i64, i64) -> i64\n"
-} else if op == 12 {
-  "    " ++ dst ++ " = func.call @zed.ct.wipe.barrier(" ++ s0 ++ ") : (i64) -> i64\n"
-} else if op == 13 {
-  l1 = "    %n" ++ id_s ++ " = arith.constant " ++ mlir_int_str(av) ++ " : index\n";
-  l2 = "    " ++ dst ++ " = scf.for %iv" ++ id_s ++ " = %c0 to %n" ++ id_s;
-  l3 = " step %c1 iter_args(%acc" ++ id_s ++ " = " ++ s0 ++ ") -> (i64) {\n";
-  l4 = "      scf.yield %acc" ++ id_s ++ " : i64\n    }\n";
-  l1 ++ l2 ++ l3 ++ l4
-} else if op == 14 {
-  if target_id == 12 {
+    ++ ") : (i64, i64, i64) -> i64\n",
+  12 -> "    " ++ dst ++ " = func.call @zed.ct.wipe.barrier(" ++ s0 ++ ") : (i64) -> i64\n",
+  13 -> {
+    l1 = "    %n" ++ id_s ++ " = arith.constant " ++ mlir_int_str(av) ++ " : index\n";
+    l2 = "    " ++ dst ++ " = scf.for %iv" ++ id_s ++ " = %c0 to %n" ++ id_s;
+    l3 = " step %c1 iter_args(%acc" ++ id_s ++ " = " ++ s0 ++ ") -> (i64) {\n";
+    l4 = "      scf.yield %acc" ++ id_s ++ " : i64\n    }\n";
+    l1 ++ l2 ++ l3 ++ l4
+  },
+  14 -> if target_id == 12 {
     "    func.call @zed.ozaki2.matmul_f64(%matA, %matB, %matC) : "
       ++ "(memref<?x?xi64>, memref<?x?xi64>, memref<?x?xi64>) -> ()\n"
   } else {
     "    linalg.matmul ins(%matA, %matB : memref<?x?xf64>, memref<?x?xf64>) "
       ++ "outs(%matC : memref<?x?xf64>)\n"
-  }
-} else if op == 15 {
-  l1 = "    %idx" ++ id_s ++ " = arith.index_cast " ++ s0 ++ " : i64 to index\n";
-  l2 = "    " ++ dst ++ " = memref.load %buf[%idx" ++ id_s ++ "] : memref<?xi64>\n";
-  l1 ++ l2
-} else {
-  l1 = "    %idx" ++ id_s ++ " = arith.index_cast " ++ s1 ++ " : i64 to index\n";
-  l2 = "    memref.store " ++ s0 ++ ", %buf[%idx" ++ id_s ++ "] : memref<?xi64>\n";
-  l1 ++ l2
+  },
+  15 -> {
+    l1 = "    %idx" ++ id_s ++ " = arith.index_cast " ++ s0 ++ " : i64 to index\n";
+    l2 = "    " ++ dst ++ " = memref.load %buf[%idx" ++ id_s ++ "] : memref<?xi64>\n";
+    l1 ++ l2
+  },
+  _ -> {
+    l1 = "    %idx" ++ id_s ++ " = arith.index_cast " ++ s1 ++ " : i64 to index\n";
+    l2 = "    memref.store " ++ s0 ++ ", %buf[%idx" ++ id_s ++ "] : memref<?xi64>\n";
+    l1 ++ l2
+  },
 };
 
 local mlir_emit_one_op(
@@ -232,18 +233,21 @@ local mlir_emit_one_op(
   s1 = "%v" ++ mlir_int_str(x1);
   s2 = "%v" ++ mlir_int_str(av);
   fm = if approx_mode then " fastmath<contract,afn>" else "";
-  if op == 1 { "    " ++ dst ++ " = arith.constant " ++ mlir_int_str(av) ++ " : i64\n" } else if op == 2
-    || op == 7
-    || op == 8
-    || op == 9 { mlir_emit_fp_op(id_s, op, dst, s0, s1, s2, av, fm, target_id == 12) } else if op == 3 {
-    "    " ++ dst ++ " = func.call @zed.int.add_ovf(" ++ s0 ++ ", " ++ s1 ++ ") : (i64, i64) -> i64\n"
-  } else if op == 4 {
-    "    " ++ dst ++ " = func.call @zed.int.sub_ovf(" ++ s0 ++ ", " ++ s1 ++ ") : (i64, i64) -> i64\n"
-  } else if op == 5 {
-    "    " ++ dst ++ " = func.call @zed.int.mul_ovf(" ++ s0 ++ ", " ++ s1 ++ ") : (i64, i64) -> i64\n"
-  } else if op == 6 {
-    "    " ++ dst ++ " = func.call @zed.int.div_euclid(" ++ s0 ++ ", " ++ s1 ++ ") : (i64, i64) -> i64\n"
-  } else { mlir_emit_ctrl_mem_op(id_s, op, dst, s0, s1, s2, av, target_id) }
+  match op {
+    1 -> "    " ++ dst ++ " = arith.constant " ++ mlir_int_str(av) ++ " : i64\n",
+    (2 | 7 | 8 | 9) -> mlir_emit_fp_op(id_s, op, dst, s0, s1, s2, av, fm, target_id == 12),
+    3 -> "    " ++ dst ++ " = func.call @zed.int.add_ovf(" ++ s0 ++ ", " ++ s1 ++ ") : (i64, i64) -> i64\n",
+    4 -> "    " ++ dst ++ " = func.call @zed.int.sub_ovf(" ++ s0 ++ ", " ++ s1 ++ ") : (i64, i64) -> i64\n",
+    5 -> "    " ++ dst ++ " = func.call @zed.int.mul_ovf(" ++ s0 ++ ", " ++ s1 ++ ") : (i64, i64) -> i64\n",
+    6 -> "    "
+      ++ dst
+      ++ " = func.call @zed.int.div_euclid("
+      ++ s0
+      ++ ", "
+      ++ s1
+      ++ ") : (i64, i64) -> i64\n",
+    _ -> mlir_emit_ctrl_mem_op(id_s, op, dst, s0, s1, s2, av, target_id),
+  }
 }
 
 local mlir_func_decls(ind: Utf8String, target_id: int) -> Utf8String {
@@ -273,6 +277,36 @@ local mlir_func_decls(ind: Utf8String, target_id: int) -> Utf8String {
     ++ "memref<?x?xi64>, memref<?x?xi64>, memref<?x?xi64>)\n" else base
 }
 
+local mlir_fn_header(target_id: int, last_ty: int) -> Utf8String {
+  mat_ty = if target_id == 12 then "memref<?x?xi64>" else "memref<?x?xf64>";
+  sig_args = "%arg0: i64, %buf: memref<?xi64>, %matA: "
+    ++ mat_ty
+    ++ ", %matB: "
+    ++ mat_ty
+    ++ ", %matC: "
+    ++ mat_ty;
+  if target_id >= 10 {
+    "  gpu.module @zed_gpu_mod {\n"
+      ++ mlir_func_decls("    ", target_id)
+      ++ "    gpu.func @zed_entry("
+      ++ sig_args
+      ++ ") kernel {\n"
+  } else {
+    ret = match last_ty { 2 -> ") -> f64 {\n", 1 -> ") -> i64 {\n", _ -> ") {\n" };
+    mlir_func_decls("  ", target_id) ++ "  func.func @zed_entry(" ++ sig_args ++ ret
+  }
+}
+
+local mlir_fn_tail(target_id: int, last_ty: int, last_idx: int) -> Utf8String = if target_id >= 10 {
+  "    gpu.return\n    }\n  }\n}\n"
+} else {
+  match last_ty {
+    2 -> "    func.return %v" ++ mlir_int_str(last_idx) ++ " : f64\n  }\n}\n",
+    1 -> "    func.return %v" ++ mlir_int_str(last_idx) ++ " : i64\n  }\n}\n",
+    _ -> "    func.return\n  }\n}\n",
+  }
+};
+
 /// Emit typed SSA textual MLIR (`func`/`arith`/`scf`/`linalg`/`gpu`/`memref`) with complete declarations,
 /// preamble constants, and defined matrix/buffer parameters.
 mlir_emit_module_text(
@@ -288,56 +322,38 @@ mlir_emit_module_text(
     else #loweringRejected -> -1
     else #cryptosafeViolation -> -2
     else #targetBlocker -> -3;
-  if ok == -1 { #loweringRejected } else if ok == -2 { #cryptosafeViolation } else if ok == -3 {
-    #targetBlocker
-  } else {
-    last_ty = mlir_op_result_ty(mlir_get(ops, ok - 1, 0));
-    mat_ty = if target_id == 12 then "memref<?x?xi64>" else "memref<?x?xf64>";
-    sig_args = "%arg0: i64, %buf: memref<?xi64>, %matA: "
-      ++ mat_ty
-      ++ ", %matB: "
-      ++ mat_ty
-      ++ ", %matC: "
-      ++ mat_ty;
-    hdr_attr = "module attributes { zed.target = \""
-      ++ mlir_target_triple_str(target_id)
-      ++ "\", zed.strict_ieee = "
-      ++ (if approx_mode then "false" else "true")
-      ++ ", zed.cryptosafe = "
-      ++ (if cryptosafe then "true" else "false")
-      ++ " } {\n";
-    fn_hdr = if target_id >= 10 then "  gpu.module @zed_gpu_mod {\n"
-      ++ mlir_func_decls("    ", target_id)
-      ++ "    gpu.func @zed_entry("
-      ++ sig_args
-      ++ ") kernel {\n" else mlir_func_decls("  ", target_id)
-      ++ (if last_ty == 2 then "  func.func @zed_entry(" ++ sig_args ++ ") -> f64 {\n" else if last_ty
-        == 1 then "  func.func @zed_entry(" ++ sig_args ++ ") -> i64 {\n" else "  func.func @zed_entry("
-        ++ sig_args
-        ++ ") {\n");
-    preamble = "    %c0 = arith.constant 0 : index\n"
-      ++ "    %c1 = arith.constant 1 : index\n"
-      ++ "    %z64 = arith.constant 0 : i64\n";
-    lines = loop i {
-      while i < ok;
-      initial .out: Vec(Utf8String) = [hdr_attr, fn_hdr, preamble];
-      line = mlir_emit_one_op(
-        i,
-        mlir_get(ops, i, 1),
-        mlir_get(a0, i, 0),
-        mlir_get(a1, i, 0),
-        mlir_get(aux, i, 0),
-        approx_mode,
-        target_id,
-      );
-      out' = out.push(line);
-    }.out;
-    tail = if target_id >= 10 then "    gpu.return\n    }\n  }\n}\n" else if last_ty
-      == 2 then "    func.return %v" ++ mlir_int_str(ok - 1) ++ " : f64\n  }\n}\n" else if last_ty
-      == 1 then "    func.return %v"
-      ++ mlir_int_str(ok - 1)
-      ++ " : i64\n  }\n}\n" else "    func.return\n  }\n}\n";
-    mlir_join_balanced(lines.push(tail))
+  match ok {
+    -1 -> #loweringRejected,
+    -2 -> #cryptosafeViolation,
+    -3 -> #targetBlocker,
+    _ -> {
+      last_ty = mlir_op_result_ty(mlir_get(ops, ok - 1, 0));
+      hdr_attr = "module attributes { zed.target = \""
+        ++ mlir_target_triple_str(target_id)
+        ++ "\", zed.strict_ieee = "
+        ++ (if approx_mode then "false" else "true")
+        ++ ", zed.cryptosafe = "
+        ++ (if cryptosafe then "true" else "false")
+        ++ " } {\n";
+      preamble = "    %c0 = arith.constant 0 : index\n"
+        ++ "    %c1 = arith.constant 1 : index\n"
+        ++ "    %z64 = arith.constant 0 : i64\n";
+      lines = loop i {
+        while i < ok;
+        initial .out: Vec(Utf8String) = [hdr_attr, mlir_fn_header(target_id, last_ty), preamble];
+        line = mlir_emit_one_op(
+          i,
+          mlir_get(ops, i, 1),
+          mlir_get(a0, i, 0),
+          mlir_get(a1, i, 0),
+          mlir_get(aux, i, 0),
+          approx_mode,
+          target_id,
+        );
+        out' = out.push(line);
+      }.out;
+      mlir_join_balanced(lines.push(mlir_fn_tail(target_id, last_ty, ok - 1)))
+    },
   }
 }
 

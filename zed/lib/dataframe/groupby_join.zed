@@ -48,7 +48,6 @@ local gj_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
 local gj_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
 
-
 local gj_sort_f64(xs: Vec(f64)) -> Vec(f64) {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -119,28 +118,61 @@ local gj_group_metrics(vals: Vec(f64), s_tot: f64) -> (f64, f64, f64, f64, f64, 
   )
 }
 
+/// Constructs an empty error [`GjGroupAgg`] with `status: -1`.
+local gj_err_group_agg() -> GjGroupAgg = GjGroupAgg(
+  status: -1,
+  n_groups: 0,
+  g_k1: [],
+  g_k2: [],
+  g_count: [],
+  g_sum: [],
+  g_mean: [],
+  g_min: [],
+  g_max: [],
+  g_var: [],
+  g_std: [],
+  g_median: [],
+  g_first: [],
+  g_last: [],
+  g_nunique: [],
+);
+
+/// Scans one contiguous `(ck1, ck2)` key run starting at [pos], returning `(next_pos, vals, sum_tot)`.
+local gj_scan_group_run(
+  perm: Vec(int),
+  k1: Vec(int),
+  k2: Vec(int),
+  fv: Vec(f64),
+  fvalid: Vec(int),
+  pos: int,
+  ck1: int,
+  ck2: int,
+) -> (int, Vec(f64), f64) {
+  m = perm.len;
+  run = loop j {
+    initial .p = pos;
+    initial .vals: Vec(f64) = [];
+    initial .sum = 0.0;
+    initial .comp = 0.0;
+    while j < m && p < m && gj_gi(k1, gj_gi(perm, p, 0), 0) == ck1 && gj_gi(k2, gj_gi(perm, p, 0), 0) == ck2;
+    row = gj_gi(perm, p, 0);
+    x = gj_gf(fv, row, 0.0);
+    if gj_gi(fvalid, row, 0) != 0 && !(x != x) {
+      t = sum + x;
+      d = if t - t != 0.0 then 0.0 else if abs(sum) >= abs(x) then sum - t + x else x - t + sum;
+      vals' = vals.push(x);
+      sum' = t;
+      comp' = comp + d;
+    };
+    p' = p + 1;
+  };
+  (run.p, run.vals, run.sum + run.comp)
+}
+
 /// Groups non-null `(k1, k2)` pairs and computes all 11 float aggregations (`status: -1` on mismatch).
 gj_groupby_agg(k1: Vec(int), k2: Vec(int), kvalid: Vec(int), fv: Vec(f64), fvalid: Vec(int)) -> GjGroupAgg {
   n = k1.len;
-  if k2.len != n || kvalid.len != n || fv.len != n || fvalid.len != n {
-    GjGroupAgg(
-      status: -1,
-      n_groups: 0,
-      g_k1: [],
-      g_k2: [],
-      g_count: [],
-      g_sum: [],
-      g_mean: [],
-      g_min: [],
-      g_max: [],
-      g_var: [],
-      g_std: [],
-      g_median: [],
-      g_first: [],
-      g_last: [],
-      g_nunique: [],
-    )
-  } else {
+  if k2.len != n || kvalid.len != n || fv.len != n || fvalid.len != n { gj_err_group_agg() } else {
     perm = gj_sort_valid_pairs(k1, k2, kvalid);
     m = perm.len;
     agg = loop step {
@@ -162,29 +194,10 @@ gj_groupby_agg(k1: Vec(int), k2: Vec(int), kvalid: Vec(int), fv: Vec(f64), fvali
       r0 = gj_gi(perm, pos, 0);
       ck1 = gj_gi(k1, r0, 0);
       ck2 = gj_gi(k2, r0, 0);
-      run = loop j {
-        initial .p = pos;
-        initial .vals: Vec(f64) = [];
-        initial .sum = 0.0;
-        initial .comp = 0.0;
-        while j < m
-          && p < m
-          && gj_gi(k1, gj_gi(perm, p, 0), 0) == ck1
-          && gj_gi(k2, gj_gi(perm, p, 0), 0) == ck2;
-        row = gj_gi(perm, p, 0);
-        x = gj_gf(fv, row, 0.0);
-        ok = gj_gi(fvalid, row, 0) != 0 && !(x != x);
-        t = if ok then sum + x else sum;
-        d = if !ok || t - t != 0.0 then 0.0 else if abs(sum) >= abs(x) then sum - t + x else x - t + sum;
-        vals' = if ok then vals.push(x) else vals;
-        sum' = t;
-        comp' = comp + d;
-        p' = p + 1;
-      };
-      cnt = run.vals.len;
-      s_tot = run.sum + run.comp;
-      mt = gj_group_metrics(run.vals, s_tot);
-      pos' = run.p;
+      (next_p, vals, s_tot) = gj_scan_group_run(perm, k1, k2, fv, fvalid, pos, ck1, ck2);
+      cnt = vals.len;
+      mt = gj_group_metrics(vals, s_tot);
+      pos' = next_p;
       gk1' = gk1.push(ck1);
       gk2' = gk2.push(ck2);
       gcnt' = gcnt.push(cnt);
@@ -195,8 +208,8 @@ gj_groupby_agg(k1: Vec(int), k2: Vec(int), kvalid: Vec(int), fv: Vec(f64), fvali
       gvar' = gvar.push(mt[3]);
       gstd' = gstd.push(mt[4]);
       gmed' = gmed.push(mt[5]);
-      gfst' = gfst.push(if cnt > 0 then gj_gf(run.vals, 0, 0.0) else 0.0);
-      glst' = glst.push(if cnt > 0 then gj_gf(run.vals, cnt - 1, 0.0) else 0.0);
+      gfst' = gfst.push(if cnt > 0 then gj_gf(vals, 0, 0.0) else 0.0);
+      glst' = glst.push(if cnt > 0 then gj_gf(vals, cnt - 1, 0.0) else 0.0);
       gnu' = gnu.push(mt[6]);
     };
     GjGroupAgg(

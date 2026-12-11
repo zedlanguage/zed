@@ -47,16 +47,13 @@ hdl_set_i(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
 } else { xs };
 
 /// Combinational logic depth cost per hardware operator (`MUL` = 2, ALU/MUX/CMP = 1, I/O/REG = 0).
-hdl_op_logic_depth(op: int) -> int | #invalidOp = if op == 0
-  || op == 1
-  || op == 11
-  || op == 12 then 0 else if op == 4 then 2 else if op >= 2 && op <= 13 then 1 else #invalidOp;
+hdl_op_logic_depth(op: int) -> int | #invalidOp = if op is int[0..=1, 11..=12] then 0 else if op
+  == 4 then 2 else if op is int[2..=13] then 1 else #invalidOp;
 
 /// Required incoming operand count for each hardware operator (`0..=3`).
-hdl_op_arity(op: int) -> int | #invalidOp = if op == 0 || op == 1 then 0 else if op == 8
-  || op == 9
-  || op == 11
-  || op == 12 then 1 else if op == 10 then 3 else if op >= 2 && op <= 13 then 2 else #invalidOp;
+hdl_op_arity(op: int) -> int
+  | #invalidOp = if op is int[0..=1] then 0 else if op is int[8..=9, 11..=12] then 1 else if op
+  == 10 then 3 else if op is int[2..=13] then 2 else #invalidOp;
 
 /// Structure-of-arrays hardware netlist with per-node opcode/width/param and directed edges carrying operand
 /// slot (`0..=2`) and explicit register delay `edge_delay`.
@@ -146,9 +143,9 @@ local hdl_graph_validate_impl(g: HdlGraph, cfg: [int]) -> int {
       w = hdl_get_i(g.node_width, u, 0);
       p = hdl_get_i(g.node_param, u, 0);
       ar = hdl_op_arity(op) else #invalidOp -> -1;
-      is_io = op == 0 || op == 12;
+      is_io = op is int[0, 12];
       io_key = p * 2 + (if op == 12 then 1 else 0);
-      bad_sh = (op == 8 || op == 9) && p < 0;
+      bad_sh = op is int[8..=9] && p < 0;
       bad_io = is_io && (p < 0 || p >= n || hdl_get_i(seen_io, io_key, 0) != 0);
       ne = if ar < 0 then 3 else if w <= 0 || w > max_w then 4 else if bad_sh || bad_io then 2 else 0;
       err' = ne;

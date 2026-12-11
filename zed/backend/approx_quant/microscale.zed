@@ -112,9 +112,7 @@ local mx_fp4_encode(x: f64) -> int {
 
 local mx_fp4_decode(code: int) -> f64 {
   neg = code >= 8;
-  mc = code mod 8;
-  mag = if mc == 0 then 0.0 else if mc == 1 then 0.5 else if mc == 2 then 1.0 else if mc
-    == 3 then 1.5 else if mc == 4 then 2.0 else if mc == 5 then 3.0 else if mc == 6 then 4.0 else 6.0;
+  mag = match code mod 8 { 0 -> 0.0, 1 -> 0.5, 2 -> 1.0, 3 -> 1.5, 4 -> 2.0, 5 -> 3.0, 6 -> 4.0, _ -> 6.0 };
   if neg then -mag else mag
 }
 
@@ -234,9 +232,7 @@ mx_fp6_e3m2_encode(x: f64) -> int {
 /// Quantizes a 32-element OCP MX v1.0 block with shared `E8M0` exponent scale (`elem_id`:
 /// `6=MXINT8, 8=MXFP4, 9=MXFP6_E2M3, 10=MXFP6_E3M2, 11=MXFP8_E4M3`).
 mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
-  if vals.len != 32 || elem_id != 6 && elem_id != 8 && elem_id != 9 && elem_id != 10 && elem_id != 11 {
-    #invalidBlock
-  } else {
+  if vals.len != 32 || !(elem_id is int[6, 8..=11]) { #invalidBlock } else {
     scan = loop i {
       while i < 32;
       initial .mx_v = 0.0;
@@ -249,7 +245,7 @@ mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
     if scan.bad { #invalidBlock } else {
       // OCP MX v1.0 shared exponent: `floor(log2(max_abs)) - elem_max_exp`. MXINT8 (`elem_id == 6`) has
       // `elem_max_exp = 0` with an implicit `2^-6` factor.
-      elem_max_exp = if elem_id == 6 then 0 else if elem_id == 10 then 4 else if elem_id == 11 then 8 else 2;
+      elem_max_exp = match elem_id { 6 -> 0, 10 -> 4, 11 -> 8, _ -> 2 };
       raw_exp = if scan.mx_v == 0.0 then 0 else mx_floor_log2(scan.mx_v) - elem_max_exp;
       clamped_exp = if raw_exp < -127 then -127 else if raw_exp > 127 then 127 else raw_exp;
       e8m0_b = clamped_exp + 127;
@@ -259,19 +255,23 @@ mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
         while i < 32;
         initial .out: Vec(int) = [];
         v = mx_get_f(vals, i) * inv_s;
-        code = if elem_id == 8 { mx_fp4_encode(v) } else if elem_id == 6 {
-          neg = v < 0.0;
-          av = if neg then -v else v;
-          q = mx_round_ties_even(av, 127);
-          cq = if q > 127 then 127 else q;
-          if neg then -cq else cq
-        } else if elem_id == 9 { mx_fp6_e2m3_encode(v) } else if elem_id == 10 {
-          mx_fp6_e3m2_encode(v)
-        } else {
-          neg = v < 0.0;
-          av = if neg then -v else v;
-          mag_b = nvfp4_encode_e4m3_scale(av) else #invalidScale -> 0;
-          if neg then 128 + mag_b else mag_b
+        code = match elem_id {
+          8 -> mx_fp4_encode(v),
+          6 -> {
+            neg = v < 0.0;
+            av = if neg then -v else v;
+            q = mx_round_ties_even(av, 127);
+            cq = if q > 127 then 127 else q;
+            if neg then -cq else cq
+          },
+          9 -> mx_fp6_e2m3_encode(v),
+          10 -> mx_fp6_e3m2_encode(v),
+          _ -> {
+            neg = v < 0.0;
+            av = if neg then -v else v;
+            mag_b = nvfp4_encode_e4m3_scale(av) else #invalidScale -> 0;
+            if neg then 128 + mag_b else mag_b
+          },
         };
         out' = out.push(code);
       }.out;
@@ -280,34 +280,27 @@ mxfp_quantize_block(elem_id: int, vals: Vec(f64)) -> MxBlock | #invalidBlock {
   }
 }
 
-local mx_dequant_one(elem_id: int, c: int, scale: f64) -> (f64, bool) = if elem_id == 8 {
-  if c < 0 || c > 15 then (0.0, true) else (mx_fp4_decode(c) * scale, false)
-} else if elem_id == 6 {
-  if c < -128 || c > 127 then (0.0, true) else (mx_int_to_f64(c) * scale * 0.015625, false)
-} else if elem_id == 9 {
-  if c < 0 || c > 63 { (0.0, true) } else {
+local mx_dequant_one(elem_id: int, c: int, scale: f64) -> (f64, bool) = match elem_id {
+  8 -> if !(c is int[0..=15]) then (0.0, true) else (mx_fp4_decode(c) * scale, false),
+  6 -> if !(c is int[-128..=127]) then (0.0, true) else (mx_int_to_f64(c) * scale * 0.015625, false),
+  9 -> if !(c is int[0..=63]) { (0.0, true) } else {
     d = mx_fp6_e2m3_decode(c) else #invalidCode -> 0.0;
     (d * scale, false)
-  }
-} else if elem_id == 10 {
-  if c < 0 || c > 63 { (0.0, true) } else {
+  },
+  10 -> if !(c is int[0..=63]) { (0.0, true) } else {
     d = mx_fp6_e3m2_decode(c) else #invalidCode -> 0.0;
     (d * scale, false)
-  }
-} else {
-  if c < 0 || c > 255 || c == 127 || c == 255 { (0.0, true) } else {
+  },
+  _ -> if !(c is int[0..=255]) || c is int[127, 255] { (0.0, true) } else {
     neg = c >= 128;
     m = nvfp4_decode_e4m3_scale(c mod 128) else #invalidScale -> 0.0;
     ((if neg then -m else m) * scale, false)
-  }
+  },
 };
 
 /// Dequantizes a 32-element `MxBlock` back to `f64`, failing closed on bad length, scale, or code.
 mxfp_dequantize_block(blk: MxBlock) -> Vec(f64) | #invalidBlock {
-  if blk.codes.len != 32
-    || blk.elem_id != 6 && blk.elem_id != 8 && blk.elem_id != 9 && blk.elem_id != 10 && blk.elem_id != 11 {
-    #invalidBlock
-  } else {
+  if blk.codes.len != 32 || !(blk.elem_id is int[6, 8..=11]) { #invalidBlock } else {
     scale = e8m0_decode_f64(blk.e8m0_scale) else #invalidScale -> -1.0;
     if !(scale >= 0.0) { #invalidBlock } else {
       dec = loop i {

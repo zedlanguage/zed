@@ -51,7 +51,7 @@ local check_sorted_pins_unique(pins: [PinRecord]) -> #ok | #err(DiamondReject) {
   loop i {
     initial .err: #ok | #err(DiamondReject) = #ok;
     initial seen_unqual = false;
-    while i < pins.len && match err { #ok -> true, _ -> false };
+    while i < pins.len && match err { #ok -> true, #err(_) -> false };
     a: PinRecord = pins[i] else #outOfBounds -> def_p;
     same_prev = i > 0 && bp_bytes_eq((pins[i - 1] else #outOfBounds -> def_p).pkg_name, a.pkg_name);
     unq_now = if same_prev then seen_unqual else false;
@@ -152,7 +152,7 @@ local check_nodes_no_prefix_collision(nodes: [DepNode]) -> #ok | #err(DiamondRej
   def_n = DepNode(node_id: -1, pkg_name: empty_bs, digest: empty_bs, is_pure: true);
   loop i {
     initial .err: #ok | #err(DiamondReject) = #ok;
-    while i + 1 < nodes.len && match err { #ok -> true, _ -> false };
+    while i + 1 < nodes.len && match err { #ok -> true, #err(_) -> false };
     a: DepNode = nodes[i] else #outOfBounds -> def_n;
     b: DepNode = nodes[i + 1] else #outOfBounds -> def_n;
     if bp_bytes_eq(a.pkg_name, b.pkg_name)
@@ -210,7 +210,7 @@ local resolve_sorted_diamond(sorted_pins: [PinRecord], sorted_nodes: [DepNode]) 
     initial .coex_pkgs = 0;
     initial .coex_nodes = 0;
     initial .err: #ok | #err(DiamondReject) = #ok;
-    while i < sorted_nodes.len && match err { #ok -> true, _ -> false };
+    while i < sorted_nodes.len && match err { #ok -> true, #err(_) -> false };
     first: DepNode = sorted_nodes[i] else #outOfBounds -> def_n;
     grp = loop {
       initial .j = i;
@@ -219,7 +219,7 @@ local resolve_sorted_diamond(sorted_pins: [PinRecord], sorted_nodes: [DepNode]) 
       initial .all_qual = true;
       initial .prev_dig: [int] = [];
       initial .g_err: #ok | #err(DiamondReject) = #ok;
-      while j < sorted_nodes.len && match g_err { #ok -> true, _ -> false };
+      while j < sorted_nodes.len && match g_err { #ok -> true, #err(_) -> false };
       cur: DepNode = sorted_nodes[j] else #outOfBounds -> def_n;
       if !bp_bytes_eq(cur.pkg_name, first.pkg_name) {
         break;
@@ -477,10 +477,10 @@ diamond_pins_self_check() -> int {
   );
   v_h8 = resolve_diamond_graph([p1 with { hash8 = p2.hash8 }], [n0], []);
   v_u8 = resolve_diamond_graph([p1], [n0 with { digest = bp_set(d1, 0, bp_get(d1, 0) + 256) }], []);
-  neg_ok = match v_neg { #err(#cyclicPinGraph(0)) -> true, _ -> false }
-    && match v_dup { #declined(#duplicatePinKey(_)) -> true, _ -> false }
-    && match v_h8 { #declined(#qualifierDigestMismatch(_)) -> true, _ -> false }
-    && match v_u8 { #declined(#digestMismatch(_)) -> true, _ -> false };
+  neg_ok = match v_neg { #err(#cyclicPinGraph(0)) -> true, (#ok | #err(_)) -> false }
+    && match v_dup { #declined(#duplicatePinKey(_)) -> true, (#certified(_) | #declined(_)) -> false }
+    && match v_h8 { #declined(#qualifierDigestMismatch(_)) -> true, (#certified(_) | #declined(_)) -> false }
+    && match v_u8 { #declined(#digestMismatch(_)) -> true, (#certified(_) | #declined(_)) -> false };
   tbl = build_pin_index_o1([p1, p2]);
   ok_o1 = lookup_pin_index_o1(tbl, pin_key_fp(pkg, 2199023255579), pin_key_fp(p2.hash8, 1099511628211)) == 1
     && lookup_pin_index_o1(tbl, 1, 2) == -1;

@@ -102,10 +102,12 @@ local tm_val_step(buf: [int], n: int, st: TmValSt) -> TmValSt {
     } else if b is int[91, 123] {
       if st.sp >= 64 { st with { err = 1 } } else {
         k = if b == 91 then 1 else 2;
-        nst = if st.sp < st.stk.len() then (st.stk.set(st.sp, k)
-          else #outOfBounds -> st.stk) else st.stk.push(k);
-        ntd = if st.sp < st.tids.len() then (st.tids.set(st.sp, st.ntid)
-          else #outOfBounds -> st.tids) else st.tids.push(st.ntid);
+        nst = if st.sp >= 0 && st.sp < st.stk.len() { st.stk.set(st.sp, k) else #outOfBounds -> [] } else {
+          st.stk.push(k)
+        };
+        ntd = if st.sp >= 0 && st.sp < st.tids.len() {
+          st.tids.set(st.sp, st.ntid) else #outOfBounds -> []
+        } else { st.tids.push(st.ntid) };
         st with {
           p = q + 1,
           mode = if b == 91 then 4 else 2,

@@ -122,27 +122,12 @@ local touch_inst_uses(fn: IrFunc, ends: [int], i: int) -> [int] {
   im = gi(fn.imm, i, 0);
   ax = gi(fn.aux, i, -1);
   e0 = if i > gi(ends, i, -1) then set_i(ends, i, i) else ends;
-  e1 = if op >= 5 && op <= 38
-    || op == 41
-    || op == 43
-    || op == 44
-    || op == 45
-    || op == 46
-    || op == 48
-    || op == 49
-    || op == 50 then touch_use(e0, u0, i) else e0;
-  e2 = if op >= 5 && op <= 14
-    || op >= 16 && op <= 25
-    || op == 27
-    || op == 29
-    || op == 30
-    || op == 37
-    || op == 38
-    || op == 45
+  e1 = if op is int[5..=38, 41, 43..=46, 48..=50] then touch_use(e0, u0, i) else e0;
+  e2 = if op is int[5..=14, 16..=25, 27, 29..=30, 37..=38, 45]
     || op == 44 && im == 3
-    || op == 35 && im >= 4 && im <= 6 then touch_use(e1, u1, i) else e1;
-  e3 = if op == 21 || op == 27 then touch_use(e2, u2, i) else e2;
-  e4 = if op == 40 || op == 41 || op == 42 || op == 43 {
+    || op == 35 && im is int[4..=6] then touch_use(e1, u1, i) else e1;
+  e3 = if op is int[21, 27] then touch_use(e2, u2, i) else e2;
+  e4 = if op is int[40..=43] {
     loop k {
       initial .ee = e3;
       while k < u1;

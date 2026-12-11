@@ -63,7 +63,7 @@ local step_ct_mem_single(s: CtState, inst: ArmInst, pc: int, nfp: int) -> CtStat
   ) else (0, s.fp_slot, s.lr_slot);
   if inst.rn == 31 && slot < 0 { s with { err = 5 } } else if sl_err != 0 {
     s with { err = sl_err }
-  } else if op == 28 || op == 30 || op == 32 {
+  } else if op is int[28, 30, 32] {
     s_sec = if inst.rn == 31 then gi(s.slot_taint, slot, 0) != 0 else s.mem_sec;
     e_ld = if s_sec && !s.dit_on then 5 else 0;
     rt1 = set_reg_sec(s.reg_taint, inst.rd, s_sec);
@@ -155,9 +155,7 @@ local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
   op = inst.op;
   if op == 17 && inst.rd == inst.rn && inst.rn == inst.rm {
     s with { reg_taint = set_reg_sec(s.reg_taint, inst.rd, false), next_pc = pc + 1 }
-  } else if (op == 18 || op == 19 || op == 20) && reg_is_sec(s.reg_taint, inst.rm) {
-    s with { err = 2 }
-  } else if op == 21 {
+  } else if op is int[18..=20] && reg_is_sec(s.reg_taint, inst.rm) { s with { err = 2 } } else if op == 21 {
     if !s.dit_on { s with { err = 5 } } else if s.flag_dirty { s with { err = 4 } } else {
       d_sec = s.flag_taint || reg_is_sec(s.reg_taint, inst.rn) || reg_is_sec(s.reg_taint, inst.rm);
       s with {
@@ -179,7 +177,7 @@ local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
       e_c = if s.flag_taint && !s.dit_on then 5 else 0;
       s with { err = e_c, reg_taint = set_reg_sec(s.reg_taint, inst.rd, s.flag_taint), next_pc = pc + 1 }
     }
-  } else if op == 23 || op == 25 || op == 26 || op == 27 {
+  } else if op is int[23, 25..=27] {
     s with { reg_taint = set_reg_sec(s.reg_taint, inst.rd, false), next_pc = pc + 1 }
   } else if op == 24 {
     e_k = if reg_is_sec(s.reg_taint, inst.rd) && !s.dit_on then 5 else 0;
@@ -195,7 +193,7 @@ local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
     s_sec = if op == 10 { reg_is_sec(s.reg_taint, inst.rm) } else if op == 12 {
       reg_is_sec(s.reg_taint, inst.rn) || reg_is_sec(s.reg_taint, inst.rm) || reg_is_sec(s.reg_taint, inst.ra)
     } else { reg_is_sec(s.reg_taint, inst.rn) || op >= 5 && op <= 20 && reg_is_sec(s.reg_taint, inst.rm) };
-    sets_f = op == 2 || op == 3 || op == 7 || op == 8;
+    sets_f = op is int[2..=3, 7..=8];
     e_op = if s_sec && !s.dit_on then 5 else 0;
     s with {
       err = e_op,

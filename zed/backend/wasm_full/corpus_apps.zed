@@ -32,8 +32,7 @@ ref_json_escape_len(bytes: [int]) -> int = if !is_valid_utf8_bytes(bytes) { -1 }
     initial .acc = 0;
     while i < bytes.len;
     b = get_byte(bytes, i, 0);
-    cost = if b == 34 || b == 92 || b == 8 || b == 9 || b == 10 || b == 12 || b == 13 { 2 } else if b >= 0
-      && b < 32 { 6 } else { 1 };
+    cost = if b is int[8..=10, 12..=13, 34, 92] { 2 } else if b is int[0..=31] { 6 } else { 1 };
     acc' = acc + cost;
   }.acc
 };
@@ -53,9 +52,7 @@ ref_i4_dot(packed_w: [int], acts: [int], n: int) -> int = loop i {
 local build_json_ascii_br_table() -> [int] = loop b {
   initial .out: [int] = [];
   while b < 128;
-  arm = if b == 34 || b == 92 || b == 8 || b == 9 || b == 10 || b == 12 || b == 13 { 0 } else if b < 32 {
-    1
-  } else { 2 };
+  arm = if b is int[8..=10, 12..=13, 34, 92] { 0 } else if b < 32 { 1 } else { 2 };
   out' = out.push(arm);
 }.out;
 

@@ -215,6 +215,24 @@ local edge_linear_scan_rec(i: int, acc: int) -> int = if i <= 0 then acc else ed
 
 edge_bench_linear_scan_neg(n: int) -> int = if n <= 0 then 0 else edge_linear_scan_rec(n, 0);
 
+local edge_adm_code(
+  r: int
+    | #invalidEdgeTarget
+    | #nonTotalRejected
+    | #dynamicAllocRejected
+    | #unboundedLoopRejected
+    | #floatOpRejected
+    | #cryptosafeViolation,
+) -> int = match r {
+  #invalidEdgeTarget -> 1,
+  #nonTotalRejected -> 2,
+  #dynamicAllocRejected -> 3,
+  #unboundedLoopRejected -> 4,
+  #floatOpRejected -> 5,
+  #cryptosafeViolation -> 6,
+  (is int) -> 0,
+};
+
 /// Standalone self-check exercising all canonical oracles, capability queries, and rejections.
 edge_tests_self_check() -> int {
   fir1 = edge_oracle_fir_mac(10, 20, 7, 15, 1);
@@ -227,26 +245,24 @@ edge_tests_self_check() -> int {
   iir = edge_oracle_iir_trace([13, 27, 1024, 65500]);
   sys = edge_oracle_systolic_trace([10, 20, 30, 40, 50, 60, 70, 80, 90], 1, 1);
   p0 = edge_o1_profile_probe(42);
-  r_nt_h = match edge_check_admissible(EDGE_TARGET_HDL_FPGA(), false, false, false, false, false, false) {
-    #nonTotalRejected -> 1,
-    _ -> 0,
-  };
-  r_nt_m = match edge_check_admissible(EDGE_TARGET_MCU_RV32IM(), false, false, false, false, false, false) {
-    #nonTotalRejected -> 1,
-    _ -> 0,
-  };
-  r_da = match edge_check_admissible(EDGE_TARGET_MCU_RV32IM(), true, true, false, false, false, false) {
-    #dynamicAllocRejected -> 1,
-    _ -> 0,
-  };
-  r_fp = match edge_check_admissible(EDGE_TARGET_MCU_M4(), true, false, false, true, false, false) {
-    #floatOpRejected -> 1,
-    _ -> 0,
-  };
-  r_cs = match edge_check_admissible(EDGE_TARGET_WASM_SIMD128(), true, false, false, false, true, true) {
-    #cryptosafeViolation -> 1,
-    _ -> 0,
-  };
+  r_nt_h = if edge_adm_code(
+    edge_check_admissible(EDGE_TARGET_HDL_FPGA(), false, false, false, false, false, false),
+  )
+    == 2 then 1 else 0;
+  r_nt_m = if edge_adm_code(
+    edge_check_admissible(EDGE_TARGET_MCU_RV32IM(), false, false, false, false, false, false),
+  )
+    == 2 then 1 else 0;
+  r_da = if edge_adm_code(
+    edge_check_admissible(EDGE_TARGET_MCU_RV32IM(), true, true, false, false, false, false),
+  )
+    == 3 then 1 else 0;
+  r_fp = if edge_adm_code(edge_check_admissible(EDGE_TARGET_MCU_M4(), true, false, false, true, false, false))
+    == 5 then 1 else 0;
+  r_cs = if edge_adm_code(
+    edge_check_admissible(EDGE_TARGET_WASM_SIMD128(), true, false, false, false, true, true),
+  )
+    == 6 then 1 else 0;
   fir1
     + fir0
     + mac

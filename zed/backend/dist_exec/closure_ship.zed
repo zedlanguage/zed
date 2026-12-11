@@ -7,11 +7,19 @@
 
 local cs_get(xs: [int], i: int, fb: int) -> int = xs[i] else #outOfBounds -> fb;
 
-local cs_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+local cs_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
 
 local cs_get_b(xs: [bool], i: int, fb: bool) -> bool = xs[i] else #outOfBounds -> fb;
 
-local cs_set_b(xs: [bool], i: int, v: bool) -> [bool] = xs.set(i, v) else #outOfBounds -> xs;
+local cs_set_b(xs: [bool], i: int, v: bool) -> [bool] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
+local cs_b3_pair(a: [int], b: [int]) -> [int] = for i in 0..<16 {
+  if i < 8 then cs_get(a, i, 0) else cs_get(b, i - 8, 0)
+};
 
 local cs_fill_ints(n: int, v: int) -> [int] = loop {
   initial i = 0;
@@ -165,7 +173,7 @@ dist_blake3_u8(msg: [int]) -> [int] {
           while tc mod 2 == 0 && s.len > 0;
           top = s.len - 1;
           left = s[top] else #outOfBounds -> iv;
-          cur' = cs_b3_compress(iv, left.concat(cur), 0, 64, 4);
+          cur' = cs_b3_compress(iv, cs_b3_pair(left, cur), 0, 64, 4);
           s' = s.slice(0, top);
           tc' = tc div 2;
         };
@@ -182,7 +190,7 @@ dist_blake3_u8(msg: [int]) -> [int] {
       while idx >= 0;
       left = fstk[idx] else #outOfBounds -> iv;
       fl = if idx == 0 then 12 else 4;
-      right' = cs_b3_compress(iv, left.concat(right), 0, 64, fl);
+      right' = cs_b3_compress(iv, cs_b3_pair(left, right), 0, 64, fl);
       idx' = idx - 1;
     }.right
   }

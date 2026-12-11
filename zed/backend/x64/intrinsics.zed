@@ -109,22 +109,41 @@ x64_emit_ti_tier_dispatch_fn(v3_mask: int, avx512_mask: int) -> [int] = if v3_ma
 
 // --- 5. Tier & `@cryptosafe` `DIT_DOIT` Gated Emitter Entry ---
 
-local x64t_req_mask(id: int) -> int = if id == 0 then 8 else if id == 1 then 16 else if id
-  == 2 then 32 else if id == 4 then 64 else if id == 5 then 0 else if id == 7 then 1 else if id
-  == 8 then 512 else if id == 18 then 2048 else if id == 21 then 8192 else -1;
+local x64t_req_mask(id: int) -> int = match id {
+  0 -> 8,
+  1 -> 16,
+  2 -> 32,
+  4 -> 64,
+  5 -> 0,
+  7 -> 1,
+  8 -> 512,
+  18 -> 2048,
+  21 -> 8192,
+  _ -> -1,
+};
 
-local x64t_ct_safe(id: int) -> bool = id != 7 && id != 8;
+local x64t_ct_safe(id: int) -> bool = !(id is int[7..=8]);
 
 /// Emits native x86-64 code for intrinsic [id] iff [tier_mask] satisfies ISA requirements and, when
 /// [in_cryptosafe] is true, [ct_dit_active] and constant-time safety hold; returns `[]` otherwise.
 x64_ti_emit_gated(id: int, tier_mask: int, ct_dit_active: bool, in_cryptosafe: bool) -> [int] {
   req = x64t_req_mask(id);
-  if req < 0 || bitAnd(tier_mask, req) != req then [] else if in_cryptosafe
-    && (!x64t_ct_safe(id) || !ct_dit_active) then [] else if id == 0 then x64_emit_ti_popcnt_fn() else if id
-    == 1 then x64_emit_ti_lzcnt_fn() else if id == 2 then x64_emit_ti_tzcnt_fn() else if id
-    == 4 then x64_emit_ti_rorx_imm_fn(7) else if id == 5 then x64_emit_ti_bswap_fn() else if id
-    == 7 then x64_emit_ti_sqrtsd_fn() else if id == 8 then x64_emit_ti_vfmadd213sd_fn() else if id
-    == 18 then x64_emit_ti_aesenc_fn() else if id == 21 then x64_emit_ti_pclmulqdq_fn() else []
+  if req < 0 || bitAnd(tier_mask, req) != req || in_cryptosafe && (!x64t_ct_safe(id) || !ct_dit_active) {
+    []
+  } else {
+    match id {
+      0 -> x64_emit_ti_popcnt_fn(),
+      1 -> x64_emit_ti_lzcnt_fn(),
+      2 -> x64_emit_ti_tzcnt_fn(),
+      4 -> x64_emit_ti_rorx_imm_fn(7),
+      5 -> x64_emit_ti_bswap_fn(),
+      7 -> x64_emit_ti_sqrtsd_fn(),
+      8 -> x64_emit_ti_vfmadd213sd_fn(),
+      18 -> x64_emit_ti_aesenc_fn(),
+      21 -> x64_emit_ti_pclmulqdq_fn(),
+      _ -> [],
+    }
+  }
 }
 
 /// Linear batch emitter summing emitted byte lengths across [ids] under [tier_mask] for PMU scaling.

@@ -410,75 +410,52 @@ kv_verify_ptx_text(ptx: Utf8String) -> int | #invalidPtxTarget | #smemLimitExcee
   }
 }
 
+local pcv_cuda_div(src: Utf8String) -> bool = match kv_verify_cuda_uniformity(src) {
+  #divergentBarrier -> true,
+  (is int) -> false,
+};
+
+local pcv_ptx_err(src: Utf8String) -> int = match kv_verify_ptx_text(src) {
+  #invalidPtxTarget -> 1,
+  #smemLimitExceeded -> 2,
+  #divergentBarrier -> 3,
+  (is int) -> 0,
+};
+
 kv_cr4_self_check() -> int {
-  b0 = match kv_verify_cuda_uniformity("void k() { if (threadIdx.x < 16) {\n __syncthreads();\n }\n}\n") {
-    #divergentBarrier -> 1,
-    _ -> 0,
-  };
+  b0 = if pcv_cuda_div("void k() { if (threadIdx.x < 16) {\n __syncthreads();\n }\n}\n") then 1 else 0;
   b1 = match kv_verify_cuda_uniformity("void k() {\n __syncthreads();\n}\n") {
     #divergentBarrier -> 0,
     n -> if n == 1 then 2 else 0,
   };
-  b2 = match kv_verify_ptx_text(
+  b2 = if pcv_ptx_err(
     ".target sm_86\n.entry k() {\n mov.u32 %r1, %tid.x;\n @%p1 bra L1;\n bar.sync 0;\n L1:\n}\n",
-  ) {
-    #divergentBarrier -> 4,
-    _ -> 0,
-  };
-  b3 = match kv_verify_ptx_text(".target sm_70\n") { #invalidPtxTarget -> 8, _ -> 0 };
-  b4 = match kv_verify_ptx_text(".target sm_86\n.entry k() {\n .shared .align 4 .f32 s[20000];\n}\n") {
-    #smemLimitExceeded -> 16,
-    _ -> 0,
-  };
+  )
+    == 3 then 4 else 0;
+  b3 = if pcv_ptx_err(".target sm_70\n") == 1 then 8 else 0;
+  b4 = if pcv_ptx_err(".target sm_86\n.entry k() {\n .shared .align 4 .f32 s[20000];\n}\n")
+    == 2 then 16 else 0;
   b5 = match kv_verify_ptx_text(
     ".target sm_86\n.entry k() {\n .shared .align 4 .f32 s[64];\n bar.sync 0;\n}\n",
   ) {
     (#invalidPtxTarget | #smemLimitExceeded | #divergentBarrier) -> 0,
     n -> if n == 1 then 32 else 0,
   };
-  // R8-6: PTX `.f64` > 48 KB SMEM overflow & `.v4 .f32` > 48 KB SMEM overflow!
-  b6 = match kv_verify_ptx_text(".target sm_86\n.entry k() {\n .shared .align 8 .f64 s[7000];\n}\n") {
-    #smemLimitExceeded -> 64,
-    _ -> 0,
-  };
-  // R8-7: PTX dummy label between `@%p1 bra L1;` and `bar.sync 0;`!
-  b7 = match kv_verify_ptx_text(
+  b6 = if pcv_ptx_err(".target sm_86\n.entry k() {\n .shared .align 8 .f64 s[7000];\n}\n")
+    == 2 then 64 else 0;
+  b7 = if pcv_ptx_err(
     ".target sm_86\n.entry k() {\n mov.u32 %r1, %tid.x;\n @%p1 bra\tL1;\n DUMMY:\n bar.sync 0;\n L1:\n}\n",
-  ) {
-    #divergentBarrier -> 128,
-    _ -> 0,
-  };
-  // R8-8: PTX divergent early `@%p1 ret;` before `bar.sync 0;`!
-  b8 = match kv_verify_ptx_text(
-    ".target sm_86\n.entry k() {\n mov.u32 %r1, %tid.x;\n @%p1 ret;\n bar.sync 0;\n}\n",
-  ) {
-    #divergentBarrier -> 256,
-    _ -> 0,
-  };
-  // R8-9: CUDA brace-less `if (threadIdx.x < 16)\n __syncthreads();`!
-  b9 = match kv_verify_cuda_uniformity("void k() {\n if (threadIdx.x < 16)\n __syncthreads();\n}\n") {
-    #divergentBarrier -> 512,
-    _ -> 0,
-  };
-  // R8-10: CUDA `else { __syncthreads(); }` after divergent `if`!
-  b10 = match kv_verify_cuda_uniformity(
+  )
+    == 3 then 128 else 0;
+  b8 = if pcv_ptx_err(".target sm_86\n.entry k() {\n mov.u32 %r1, %tid.x;\n @%p1 ret;\n bar.sync 0;\n}\n")
+    == 3 then 256 else 0;
+  b9 = if pcv_cuda_div("void k() {\n if (threadIdx.x < 16)\n __syncthreads();\n}\n") then 512 else 0;
+  b10 = if pcv_cuda_div(
     "void k() {\n if (threadIdx.x < 16) {\n x = 1;\n } else {\n __syncthreads();\n }\n}\n",
-  ) {
-    #divergentBarrier -> 1024,
-    _ -> 0,
-  };
-  // R8-11: CUDA divergent early `return;` AND divergent `for` loop around `__syncthreads()`!
-  b11a = match kv_verify_cuda_uniformity(
-    "void k() {\n if (threadIdx.x < 16) return;\n __syncthreads();\n}\n",
-  ) {
-    #divergentBarrier -> 1,
-    _ -> 0,
-  };
-  b11b = match kv_verify_cuda_uniformity(
+  ) then 1024 else 0;
+  b11a = if pcv_cuda_div("void k() {\n if (threadIdx.x < 16) return;\n __syncthreads();\n}\n") then 1 else 0;
+  b11b = if pcv_cuda_div(
     "void k() {\n for (int i = 0; i < threadIdx.x; ++i) {\n __syncthreads();\n }\n}\n",
-  ) {
-    #divergentBarrier -> 1,
-    _ -> 0,
-  };
+  ) then 1 else 0;
   b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + (if b11a + b11b == 2 then 2048 else 0)
 }

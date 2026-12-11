@@ -192,12 +192,17 @@ local np_sqrt_f64(x: f64) -> f64 = if x != x || x < 0.0 { 0.0 / 0.0 } else if x 
   root * np_pow2_f64(sc2.half_e)
 };
 
-nan_eval_stage_ieee(prev: f64, st: NanStage) -> f64 = if st.op_kind == 1 then st.arg_a
-  + st.arg_b else if st.op_kind == 2 then st.arg_a - st.arg_b else if st.op_kind == 3 then st.arg_a
-  * st.arg_b else if st.op_kind == 4 then st.arg_a / st.arg_b else if st.op_kind == 5 then np_sqrt_f64(
-  st.arg_a,
-) else if st.op_kind == 6 then nan_decode_fp8_e4m3fnuz(st.raw_code) else if st.op_kind
-  == 7 then nan_decode_fp8_e5m2fnuz(st.raw_code) else if st.op_kind == 8 then prev + st.arg_b else 0.0 / 0.0;
+nan_eval_stage_ieee(prev: f64, st: NanStage) -> f64 = match st.op_kind {
+  1 -> st.arg_a + st.arg_b,
+  2 -> st.arg_a - st.arg_b,
+  3 -> st.arg_a * st.arg_b,
+  4 -> st.arg_a / st.arg_b,
+  5 -> np_sqrt_f64(st.arg_a),
+  6 -> nan_decode_fp8_e4m3fnuz(st.raw_code),
+  7 -> nan_decode_fp8_e5m2fnuz(st.raw_code),
+  8 -> prev + st.arg_b,
+  _ -> 0.0 / 0.0,
+};
 
 /// Runs a multi-stage numerical pipeline: skips provenance capture with bit-identical IEEE output when
 /// `debug_nan_origin` is false, or latches the first stage introducing `NaN`/`±Inf` when true.
@@ -226,12 +231,8 @@ nan_run_pipeline(stages: [NanStage], debug_nan_origin: bool) -> (
     trigger = !orig.found && rkind != 0;
     orig' = if trigger {
       eff_a = if st.op_kind == 8 then cur else st.arg_a;
-      ab = if st.op_kind == 6 || st.op_kind == 7 then bitAnd(st.raw_code, 255) else nan_f64_to_ieee_bits(
-        eff_a,
-      );
-      bb = if st.op_kind == 5 || st.op_kind == 6 || st.op_kind == 7 then 0 else nan_f64_to_ieee_bits(
-        st.arg_b,
-      );
+      ab = if st.op_kind is int[6..=7] then bitAnd(st.raw_code, 255) else nan_f64_to_ieee_bits(eff_a);
+      bb = if st.op_kind is int[5..=7] then 0 else nan_f64_to_ieee_bits(st.arg_b);
       NanOriginRecord(
         found: true,
         stage_id: st.stage_id,

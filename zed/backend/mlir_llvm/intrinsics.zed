@@ -22,58 +22,59 @@ struct MlirTiLowering {
   op_name: Utf8String,
 }
 
-local mti_is_ct(id: int) -> bool = id >= 0 && id <= 6 || id >= 17 && id <= 21 || id == 24 || id == 25;
+local mti_is_ct(id: int) -> bool = id is int[0..=6, 17..=21, 24..=25];
 
-local mti_dit_req(id: int) -> bool = id != 22 && id != 23;
+local mti_dit_req(id: int) -> bool = !(id is int[22..=23]);
 
 /// Returns the canonical 25-bit ISA capability mask required for [arch] and intrinsic [id], or `-1` if
 /// unsupported.
-mlir_ti_req_mask(arch: int, id: int) -> int = if id < 0 || id >= 26 { -1 } else if arch == 0 {
-  if id == 0 then 8 else if id == 1 then 16 else if id == 2 then 32 else if id == 3
-    || id == 4
-    || id == 5
-    || id == 6 then 0 else if id == 7 || id == 9 || id == 14 || id == 15 || id == 16 then 1 else if id
-    == 8 then 512 else if id == 10 || id == 11 || id == 12 || id == 13 || id == 24 then 2 else if id
-    == 17 then 4 else if id == 18 || id == 19 then 2048 else if id == 20 then 4096 else if id
-    == 21 then 8192 else 256
-} else if arch == 1 {
-  if id >= 0 && id <= 16 || id == 22 || id == 23 || id == 24 then 16384 else if id == 17 then 32768 else if id
-    == 18
-    || id == 19 then 65536 else if id == 20 then 131072 else if id == 21 then 262144 else 524288
-} else if arch == 2 {
-  if id >= 1 && id <= 6 then 0 else if id == 0
-    || id >= 7 && id <= 16
-    || id >= 22 && id <= 25 then 16896 else -1
-} else if arch == 3 {
-  if id >= 0 && id <= 4 || id == 7 || id >= 9 && id <= 16 then 0 else if id >= 22
-    && id <= 25 then 1048576 else -1
-} else if arch == 4 {
-  if id >= 0 && id <= 6 then 4194304 else if id == 7
-    || id == 8
-    || id == 9
-    || id >= 14 && id <= 16 then 2097152 else -1
-} else { -1 };
+mlir_ti_req_mask(arch: int, id: int) -> int = if !(id is int[0..=25]) { -1 } else {
+  match arch {
+    0 -> if id == 0 then 8 else if id == 1 then 16 else if id
+      == 2 then 32 else if id is int[3..=6] then 0 else if id is int[7, 9, 14..=16] then 1 else if id
+      == 8 then 512 else if id is int[10..=13, 24] then 2 else if id
+      == 17 then 4 else if id is int[18..=19] then 2048 else if id == 20 then 4096 else if id
+      == 21 then 8192 else 256,
+    1 -> if id is int[0..=16, 22..=24] then 16384 else if id
+      == 17 then 32768 else if id is int[18..=19] then 65536 else if id == 20 then 131072 else if id
+      == 21 then 262144 else 524288,
+    2 -> if id is int[1..=6] then 0 else if id is int[0, 7..=16, 22..=25] then 16896 else -1,
+    3 -> if id is int[0..=4, 7, 9..=16] then 0 else if id is int[22..=25] then 1048576 else -1,
+    4 -> if id is int[0..=6] then 4194304 else if id is int[7..=9, 14..=16] then 2097152 else -1,
+    _ -> -1,
+  }
+};
 
 /// Returns the canonical MLIR/LLVM dialect op name for [arch] and intrinsic [id].
-mlir_ti_op_name(arch: int, id: int) -> Utf8String = if id == 0 { "llvm.ctpop.i64" } else if id == 1 {
-  "llvm.ctlz.i64"
-} else if id == 2 { "llvm.cttz.i64" } else if id == 3 { "llvm.fshl.i64" } else if id == 4 {
-  "llvm.fshr.i64"
-} else if id == 5 { "llvm.bswap.i64" } else if id == 6 { "llvm.bitreverse.i64" } else if id == 7 {
-  "math.sqrt"
-} else if id == 8 { "math.fma" } else if id == 9 { "math.absf" } else if id == 10 { "math.floor" } else if id
-  == 11 { "math.ceil" } else if id == 12 { "math.trunc" } else if id == 13 { "math.roundeven" } else if id
-  == 14 { "math.copysign" } else if id == 15 { "arith.minimumf" } else if id == 16 {
-  "arith.maximumf"
-} else if id == 17 { if arch == 1 then "llvm.aarch64.crc32cx" else "llvm.x86.sse42.crc32.64.64" } else if id
-  == 18 { if arch == 1 then "llvm.aarch64.crypto.aese" else "llvm.x86.aesni.aesenc" } else if id == 19 {
-  if arch == 1 then "llvm.aarch64.crypto.aesd" else "llvm.x86.aesni.aesdec"
-} else if id == 20 { if arch == 1 then "llvm.aarch64.crypto.sha256h" else "llvm.x86.sha256rnds2" } else if id
-  == 21 { if arch == 1 then "llvm.aarch64.crypto.pmull64" else "llvm.x86.pclmulqdq" } else if id == 22 {
-  "vector.cmpeq.i8"
-} else if id == 23 { "vector.utf8.swizzle" } else if id == 24 { "vector.swizzle.u8x16" } else if id == 25 {
-  if arch == 1 then "llvm.aarch64.neon.sdot" else "vector.dot.i8"
-} else { "" };
+mlir_ti_op_name(arch: int, id: int) -> Utf8String = match id {
+  0 -> "llvm.ctpop.i64",
+  1 -> "llvm.ctlz.i64",
+  2 -> "llvm.cttz.i64",
+  3 -> "llvm.fshl.i64",
+  4 -> "llvm.fshr.i64",
+  5 -> "llvm.bswap.i64",
+  6 -> "llvm.bitreverse.i64",
+  7 -> "math.sqrt",
+  8 -> "math.fma",
+  9 -> "math.absf",
+  10 -> "math.floor",
+  11 -> "math.ceil",
+  12 -> "math.trunc",
+  13 -> "math.roundeven",
+  14 -> "math.copysign",
+  15 -> "arith.minimumf",
+  16 -> "arith.maximumf",
+  17 -> if arch == 1 then "llvm.aarch64.crc32cx" else "llvm.x86.sse42.crc32.64.64",
+  18 -> if arch == 1 then "llvm.aarch64.crypto.aese" else "llvm.x86.aesni.aesenc",
+  19 -> if arch == 1 then "llvm.aarch64.crypto.aesd" else "llvm.x86.aesni.aesdec",
+  20 -> if arch == 1 then "llvm.aarch64.crypto.sha256h" else "llvm.x86.sha256rnds2",
+  21 -> if arch == 1 then "llvm.aarch64.crypto.pmull64" else "llvm.x86.pclmulqdq",
+  22 -> "vector.cmpeq.i8",
+  23 -> "vector.utf8.swizzle",
+  24 -> "vector.swizzle.u8x16",
+  25 -> if arch == 1 then "llvm.aarch64.neon.sdot" else "vector.dot.i8",
+  _ -> "",
+};
 
 /// Computes fail-closed [MlirTiLowering] for [arch], [tier_mask], [ct_dit_active], [id], and [in_cryptosafe].
 mlir_ti_effective_lowering(
@@ -119,61 +120,50 @@ mlir_ti_effective_lowering(
   )
 };
 
-local mti_sig_params(id: int) -> Utf8String = if id == 0
-  || id == 1
-  || id == 2
-  || id == 5
-  || id == 6 then "(%a: i64) -> i64" else if id == 3
-  || id == 4
-  || id == 17
-  || id == 21 then "(%a: i64, %b: i64) -> i64" else if id == 7
-  || id >= 9 && id <= 13 then "(%a: f64) -> f64" else if id
-  == 8 then "(%a: f64, %b: f64, %c: f64) -> f64" else if id >= 14
-  && id <= 16 then "(%a: f64, %b: f64) -> f64" else if id == 18
-  || id == 19
-  || id == 20
-  || id == 24 then "(%a: vector<16xi8>, %b: vector<16xi8>) -> vector<16xi8>" else if id
-  == 22 then "(%a: vector<16xi8>, %b: i64) -> i64" else if id
-  == 23 then "(%a: vector<16xi8>) -> i1" else "(%a: vector<16xi8>, %b: vector<16xi8>) -> i64";
+local mti_sig_params(id: int) -> Utf8String = match id {
+  (is int[0..=2, 5..=6]) -> "(%a: i64) -> i64",
+  (is int[3..=4, 17, 21]) -> "(%a: i64, %b: i64) -> i64",
+  (is int[7, 9..=13]) -> "(%a: f64) -> f64",
+  8 -> "(%a: f64, %b: f64, %c: f64) -> f64",
+  (is int[14..=16]) -> "(%a: f64, %b: f64) -> f64",
+  (is int[18..=20, 24]) -> "(%a: vector<16xi8>, %b: vector<16xi8>) -> vector<16xi8>",
+  22 -> "(%a: vector<16xi8>, %b: i64) -> i64",
+  23 -> "(%a: vector<16xi8>) -> i1",
+  _ -> "(%a: vector<16xi8>, %b: vector<16xi8>) -> i64",
+};
 
-local mti_call_sig(id: int) -> Utf8String = if id == 0
-  || id == 1
-  || id == 2
-  || id == 5
-  || id == 6 then "(%a) : (i64) -> i64" else if id == 3
-  || id == 4
-  || id == 17
-  || id == 21 then "(%a, %b) : (i64, i64) -> i64" else if id == 7
-  || id >= 9 && id <= 13 then "(%a) : (f64) -> f64" else if id
-  == 8 then "(%a, %b, %c) : (f64, f64, f64) -> f64" else if id >= 14
-  && id <= 16 then "(%a, %b) : (f64, f64) -> f64" else if id == 18
-  || id == 19
-  || id == 20
-  || id == 24 then "(%a, %b) : (vector<16xi8>, vector<16xi8>) -> vector<16xi8>" else if id
-  == 22 then "(%a, %b) : (vector<16xi8>, i64) -> i64" else if id
-  == 23 then "(%a) : (vector<16xi8>) -> i1" else "(%a, %b) : (vector<16xi8>, vector<16xi8>) -> i64";
+local mti_call_sig(id: int) -> Utf8String = match id {
+  (is int[0..=2, 5..=6]) -> "(%a) : (i64) -> i64",
+  (is int[3..=4, 17, 21]) -> "(%a, %b) : (i64, i64) -> i64",
+  (is int[7, 9..=13]) -> "(%a) : (f64) -> f64",
+  8 -> "(%a, %b, %c) : (f64, f64, f64) -> f64",
+  (is int[14..=16]) -> "(%a, %b) : (f64, f64) -> f64",
+  (is int[18..=20, 24]) -> "(%a, %b) : (vector<16xi8>, vector<16xi8>) -> vector<16xi8>",
+  22 -> "(%a, %b) : (vector<16xi8>, i64) -> i64",
+  23 -> "(%a) : (vector<16xi8>) -> i1",
+  _ -> "(%a, %b) : (vector<16xi8>, vector<16xi8>) -> i64",
+};
 
-local mti_ret_ty(id: int) -> Utf8String = if id >= 7 && id <= 16 then "f64" else if id == 18
-  || id == 19
-  || id == 20
-  || id == 24 then "vector<16xi8>" else if id == 23 then "i1" else "i64";
+local mti_ret_ty(id: int) -> Utf8String = match id {
+  (is int[7..=16]) -> "f64",
+  (is int[18..=20, 24]) -> "vector<16xi8>",
+  23 -> "i1",
+  _ -> "i64",
+};
 
-local mti_native_body(id: int, op: Utf8String) -> Utf8String = if id == 0 || id == 5 || id == 6 then "%r = "
-  ++ op
-  ++ " %a : i64" else if id == 1 || id == 2 then "%false = llvm.mlir.constant(false) : i1; %r = "
-  ++ op
-  ++ " %a, %false : i64" else if id == 3 || id == 4 then "%r = " ++ op ++ " %a, %a, %b : i64" else if id == 7
-  || id >= 9 && id <= 13 then "%r = " ++ op ++ " %a : f64" else if id == 8 then "%r = "
-  ++ op
-  ++ " %a, %b, %c : f64" else if id >= 14 && id <= 16 then "%r = " ++ op ++ " %a, %b : f64" else if id == 17
-  || id == 21 then "%r = " ++ op ++ " %a, %b : i64" else if id == 18
-  || id == 19
-  || id == 20
-  || id == 24 then "%r = " ++ op ++ " %a, %b : vector<16xi8>" else if id == 22 then "%r = "
-  ++ op
-  ++ " %a, %b : (vector<16xi8>, i64) -> i64" else if id == 23 then "%r = "
-  ++ op
-  ++ " %a : (vector<16xi8>) -> i1" else "%r = " ++ op ++ " %a, %b : (vector<16xi8>, vector<16xi8>) -> i64";
+local mti_native_body(id: int, op: Utf8String) -> Utf8String = match id {
+  (is int[0, 5..=6]) -> "%r = " ++ op ++ " %a : i64",
+  (is int[1..=2]) -> "%false = llvm.mlir.constant(false) : i1; %r = " ++ op ++ " %a, %false : i64",
+  (is int[3..=4]) -> "%r = " ++ op ++ " %a, %a, %b : i64",
+  (is int[7, 9..=13]) -> "%r = " ++ op ++ " %a : f64",
+  8 -> "%r = " ++ op ++ " %a, %b, %c : f64",
+  (is int[14..=16]) -> "%r = " ++ op ++ " %a, %b : f64",
+  (17 | 21) -> "%r = " ++ op ++ " %a, %b : i64",
+  (is int[18..=20, 24]) -> "%r = " ++ op ++ " %a, %b : vector<16xi8>",
+  22 -> "%r = " ++ op ++ " %a, %b : (vector<16xi8>, i64) -> i64",
+  23 -> "%r = " ++ op ++ " %a : (vector<16xi8>) -> i1",
+  _ -> "%r = " ++ op ++ " %a, %b : (vector<16xi8>, vector<16xi8>) -> i64",
+};
 
 /// Emits a type-accurate MLIR `func.func` for [arch], [tier_mask], [ct_dit_active], [id], and
 /// [in_cryptosafe].

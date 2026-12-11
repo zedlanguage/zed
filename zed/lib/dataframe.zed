@@ -2,7 +2,6 @@
 // O(C) pipeline validator, exact IEEE-754 decimal-to-f64 parser (Clinger + BigInt RNE), and schema-key-bound
 // JSON5/NDJSON readers & canonical RFC 8259 writers.
 
-
 import dataframe.json_num.{
   DfJsonNorm,
   df_hash_slot,
@@ -93,28 +92,29 @@ struct DfPlanSummary {
 
 struct DfJsonTable { status: int, n_rows: int, n_cols: int, fv: Vec(f64), valid: Vec(int) }
 
-
 local df_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local df_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local df_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
 
 local df_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
 
-df_dtype_valid(dt: int) -> bool = dt >= 0 && dt <= 5;
+df_dtype_valid(dt: int) -> bool = dt is int[0..=5];
 
-df_dtype_is_numeric(dt: int) -> bool = dt == 0 || dt == 1;
+df_dtype_is_numeric(dt: int) -> bool = dt is int[0..=1];
 
-df_join_mode_valid(mode: int) -> bool = mode >= 0 && mode <= 5;
+df_join_mode_valid(mode: int) -> bool = mode is int[0..=5];
 
-df_agg_mode_valid(agg: int) -> bool = agg >= 0 && agg <= 10;
+df_agg_mode_valid(agg: int) -> bool = agg is int[0..=10];
 
-df_fmt_valid(fmt: int) -> bool = fmt >= 0 && fmt <= 5;
+df_fmt_valid(fmt: int) -> bool = fmt is int[0..=5];
 
-df_dtype_info(dt: int) -> DfCatalogEntry = if dt >= 0 && dt <= 5 {
+df_dtype_info(dt: int) -> DfCatalogEntry = if dt is int[0..=5] {
   DfCatalogEntry(
     dtype_id: dt,
-    width_bytes: if dt == 2 { 1 } else { 8 },
-    numeric: dt == 0 || dt == 1,
+    width_bytes: if dt == 2 then 1 else 8,
+    numeric: dt is int[0..=1],
     nullable: true,
   )
 } else { DfCatalogEntry(dtype_id: -1, width_bytes: 0, numeric: false, nullable: false) };
@@ -192,7 +192,6 @@ df_wire_magic_ok(hdr: Vec(int)) -> bool = hdr.len >= 5
   && df_gi(hdr, 4, 0) == 1;
 
 // --- JSON5-Resilient Key-Bound `df_read_json` / `df_read_ndjson` & Canonical RFC 8259 Writers ---
-
 
 df_read_json(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
   if raw_bytes.len == 0 || exp_cols <= 0 {

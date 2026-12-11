@@ -91,7 +91,15 @@ qf_check_policy(raw_id: int, explicit_opt_in: bool, is_cryptosafe: bool, direct_
 /// Zero-allocation `O(1)` format descriptor and policy lookup for PMU scaling (`ExpectZero`).
 qf_desc_lookup_o1(n: int) -> int {
   id = (if n < 0 then -n else n) mod 16;
-  bits = match id { 0 -> 1, 1 -> 2, (2 | 6) -> 4, (7 | 8) -> 6, (13 | 14) -> 16, (4 | 5) -> 64, _ -> 8 };
+  bits = match id {
+    0 -> 1,
+    1 -> 2,
+    (2 | 6) -> 4,
+    (7 | 8) -> 6,
+    (13 | 14) -> 16,
+    (4 | 5) -> 64,
+    (3 | 9 | 10 | 11 | 12 | 15) -> 8,
+  };
   bias = match id {
     (0..=5) -> 0,
     (6 | 7) -> 1,
@@ -102,7 +110,7 @@ qf_desc_lookup_o1(n: int) -> int {
     12 -> 16,
     (14 | 15) -> 127,
   };
-  bits + bias + (if id == 11 || id == 12 then 100 else 0) + 1
+  bits + bias + (if id is int[11..=12] then 100 else 0) + 1
 }
 
 /// Safe element lookup on `[int]` with explicit `#outOfBounds` default.

@@ -229,7 +229,7 @@ local parse_int_bytes(bs: Bytes) -> int | #invalidNum {
         initial .ok = true;
         while p < hi && ok;
         b = b_get(bs, p);
-        if b >= 48 && b <= 57 {
+        if b is int[48..=57] {
           d = b - 48;
           if acc > 922337203685477580 || acc == 922337203685477580 && d > last_d {
             ok' = false;
@@ -270,7 +270,7 @@ parse_f64_strict(raw: Utf8String) -> f64 | #invalidNum {
       initial .found = -1;
       while i < n && found < 0;
       b = b_get(bs, i);
-      if b == 101 || b == 69 {
+      if b is int[69, 101] {
         found' = i;
       };
     }.found;
@@ -292,7 +292,7 @@ parse_f64_strict(raw: Utf8String) -> f64 | #invalidNum {
             initial .ok = true;
             while p < mn && ok;
             b = b_get(bs, p);
-            if b >= 48 && b <= 57 {
+            if b is int[48..=57] {
               mant' = mant * 10.0 + f64(b - 48);
               digs' = digs + 1;
               if dot {

@@ -24,7 +24,7 @@ meets_writes_gpr_rd(op: int) -> bool = op <= 3
 meets_is_prologue_op(inst: ArmInst, sp_d: int, fp_s: int, fp_set: int) -> bool {
   op = inst.op;
   scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-  is_save = inst.rd == 29 || inst.rd == 30 || inst.rd >= 19 && inst.rd <= 28;
+  is_save = inst.rd is int[19..=30];
   op == 1 && inst.rd == 31 && inst.rn == 31 && scaled > 0
     || op == 34 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm < 0 && fp_s == 0
     || op == 36 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && sp_d < 0 && fp_s == 0
@@ -47,14 +47,14 @@ meets_enters_epilogue(inst: ArmInst) -> bool {
 meets_epilogue_ok(inst: ArmInst, sp_d: int, fp_s: int) -> bool {
   op = inst.op;
   scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-  is_rest = inst.rd == 29 || inst.rd == 30 || inst.rd >= 19 && inst.rd <= 28;
+  is_rest = inst.rd is int[19..=30];
   op == 0 && inst.rd == 31 && inst.rn == 31 && scaled > 0 && sp_d + scaled <= 0
     || op == 35 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm > 0 && fp_s == 3
     || op == 37 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && sp_d < 0 && fp_s == 3
     || op == 28 && inst.rn == 31 && is_rest && sp_d < 0
     || op == 52 && inst.rn == 31 && inst.rd >= 8 && inst.rd <= 15 && sp_d < 0
     || op == 29 && inst.rn == 31 && inst.rd == 31 && sp_d < 0
-    || op == 17 && inst.rd == inst.rn && inst.rn == inst.rm && inst.rd != 29 && inst.rd != 30 && inst.rd != 31
+    || op == 17 && inst.rd == inst.rn && inst.rn == inst.rm && !(inst.rd is int[29..=31])
     || op == 74 && inst.imm == 0
     || op == 75
     || op == 72 && inst.rn == 30
@@ -95,36 +95,30 @@ local meets_check_alu_ctrl(
     if inst.rd == 31 { (0, fp_set) } else if inst.rn == 31 {
       ok_fp = op == 0 && inst.rd == 29 && ph == 0 && sp_d < 0 && fp_set == 0;
       if ok_fp then (0, 1) else (3, fp_set)
-    } else if inst.rn == 29 || inst.rd == 29 || inst.rn == 30 || inst.rd == 30 { (3, fp_set) } else {
-      (0, fp_set)
-    }
-  } else if op >= 2 && op <= 4 {
-    bad = inst.rn == 31 || inst.rn == 29 || inst.rd == 29 || inst.rn == 30 || inst.rd == 30;
+    } else if inst.rn is int[29..=30] || inst.rd is int[29..=30] { (3, fp_set) } else { (0, fp_set) }
+  } else if op is int[2..=4] {
+    bad = inst.rn is int[29..=31] || inst.rd is int[29..=30];
     (if bad then 3 else 0, fp_set)
-  } else if op >= 5 && op <= 21 || op >= 56 && op <= 58 {
-    bad = inst.rn == 29
-      || inst.rn == 30
-      || op <= 21 && (inst.rm == 29 || inst.rm == 30)
-      || op == 12 && (inst.ra == 29 || inst.ra == 30)
-      || meets_writes_gpr_rd(op) && (inst.rd == 29 || inst.rd == 30);
+  } else if op is int[5..=21, 56..=58] {
+    bad = inst.rn is int[29..=30]
+      || op <= 21 && inst.rm is int[29..=30]
+      || op == 12 && inst.ra is int[29..=30]
+      || meets_writes_gpr_rd(op) && inst.rd is int[29..=30];
     (if bad then 3 else 0, fp_set)
-  } else if op >= 22 && op <= 25 { (if inst.rd == 29 || inst.rd == 30 then 3 else 0, fp_set) } else if op
-    == 26 {
-    bad = inst.rd == 29 || inst.rd == 30 || !is_rel && !is_valid_switch_adr(words, pc, inst);
+  } else if op is int[22..=25] { (if inst.rd is int[29..=30] then 3 else 0, fp_set) } else if op == 26 {
+    bad = inst.rd is int[29..=30] || !is_rel && !is_valid_switch_adr(words, pc, inst);
     (if bad then 3 else 0, fp_set)
   } else if op == 27 {
-    bad = inst.rd == 29 || inst.rd == 30 || !is_rel;
+    bad = inst.rd is int[29..=30] || !is_rel;
     (if bad then 3 else 0, fp_set)
-  } else if op == 48 || op == 50 { (if inst.rn == 29 || inst.rn == 30 then 3 else 0, fp_set) } else if op
-    == 49
-    || op == 51
-    || op == 61 { (if inst.rd == 29 || inst.rd == 30 then 3 else 0, fp_set) } else if op == 66 {
+  } else if op is int[48, 50] {
+    (if inst.rn is int[29..=30] then 3 else 0, fp_set)
+  } else if op is int[49, 51, 61] { (if inst.rd is int[29..=30] then 3 else 0, fp_set) } else if op == 66 {
     tgt = pc + inst.imm div 4;
     rel_ok = is_rel || inst.imm != 0 && tgt >= 0 && tgt < words.len;
     (if ph == 2 || fp_s != 3 || !rel_ok then 3 else 0, fp_set)
-  } else if op == 70 { (if inst.rn == 29 || inst.rn == 30 || inst.rn == 31 then 3 else 0, fp_set) } else if op
-    == 71 {
-    bad = ph == 2 || fp_s != 3 || inst.rn == 29 || inst.rn == 30 || inst.rn == 31;
+  } else if op == 70 { (if inst.rn is int[29..=31] then 3 else 0, fp_set) } else if op == 71 {
+    bad = ph == 2 || fp_s != 3 || inst.rn is int[29..=31];
     (if bad then 3 else 0, fp_set)
   } else { (0, fp_set) }
 }

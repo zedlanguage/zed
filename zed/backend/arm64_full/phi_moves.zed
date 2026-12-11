@@ -185,18 +185,11 @@ local add_taint_edge(head: [int], enext: [int], eto: [int], src: int, dst: int) 
 /// ## Returns
 /// Triple of operand-activity booleans.
 ir_op_uses_mask(op: int, im: int) -> (bool, bool, bool) {
-  n0 = op >= 5 && op <= 38 || op == 41 || op >= 43 && op <= 46 || op >= 48;
-  n1 = op >= 5 && op <= 14
-    || op >= 16 && op <= 25
-    || op == 27
-    || op == 29
-    || op == 30
-    || op == 37
-    || op == 38
-    || op == 45
+  n0 = op is int[5..=38, 41, 43..=46, 48..];
+  n1 = op is int[5..=14, 16..=25, 27, 29..=30, 37..=38, 45]
     || op == 44 && im == 3
-    || op == 35 && im >= 4 && im <= 6;
-  (n0, n1, op == 21 || op == 27)
+    || op == 35 && im is int[4..=6];
+  (n0, n1, op is int[21, 27])
 }
 
 /// Builds the `$O(V + E)` forward taint-dependency adjacency lists including virtual memory node `n`.
@@ -227,13 +220,11 @@ local build_taint_adj(
       (hm1, xm1, tm1) = if op == 37 {
         (ha, xa, ta) = add_taint_edge(h3, x3, t3, gi(a1, i, -1), n);
         add_taint_edge(ha, xa, ta, gi(a0, i, -1), n)
-      } else if op == 36 || op == 38 { add_taint_edge(h3, x3, t3, n, i) } else if op == 40
-        || op == 41
-        || op == 44 {
+      } else if op is int[36, 38] { add_taint_edge(h3, x3, t3, n, i) } else if op is int[40..=41, 44] {
         (ha, xa, ta) = add_taint_edge(h3, x3, t3, i, n);
         add_taint_edge(ha, xa, ta, n, i)
       } else { (h3, x3, t3) };
-      if op == 40 || op == 41 || op == 42 || op == 43 {
+      if op is int[40..=43] {
         u1 = gi(a1, i, 0);
         u2 = gi(a2, i, 0);
         cg = loop k {

@@ -77,11 +77,8 @@ local tm_push_cp_utf8(out: [int], cp: int) -> [int] = if cp < 0x80 { out.push(cp
 } else if cp < 0x10000 {
   out.push(0xE0 + shr(cp, 12)).push(0x80 + bitAnd(shr(cp, 6), 63)).push(0x80 + bitAnd(cp, 63))
 } else {
-  out
-    .push(0xF0 + shr(cp, 18))
-    .push(0x80 + bitAnd(shr(cp, 12), 63))
-    .push(0x80 + bitAnd(shr(cp, 6), 63))
-    .push(0x80 + bitAnd(cp, 63))
+  p = out.push(0xF0 + shr(cp, 18)).push(0x80 + bitAnd(shr(cp, 12), 63));
+  p.push(0x80 + bitAnd(shr(cp, 6), 63)).push(0x80 + bitAnd(cp, 63))
 };
 
 // --- 1. Exact O(1) Chained Byte-Compared Hash Table ---
@@ -138,20 +135,17 @@ tm_ht_insert(ht: TmHt, tag: int, key: [int], klen: int) -> TmHt {
       while i < no.len();
       s = bitAnd(tm_hash_span(nb, tm_get(no, i, 0), tm_get(nl, i, 0)), ncap - 1);
       head = tm_get(bkt, s, -1);
-      bkt' = bkt.set(s, i) else #outOfBounds -> bkt;
+      bkt' = if s >= 0 && s < bkt.len() { bkt.set(s, i) else #outOfBounds -> [] } else { bkt };
       nxt' = nxt.push(head);
     };
     { buf: nb, offs: no, lens: nl, next: rp.nxt, bkt: rp.bkt }
   } else {
     slot = bitAnd(tm_hash_span(nb, off, len), ht.bkt.len() - 1);
     head = tm_get(ht.bkt, slot, -1);
-    {
-      buf: nb,
-      offs: no,
-      lens: nl,
-      next: ht.next.push(head),
-      bkt: ht.bkt.set(slot, id) else #outOfBounds -> ht.bkt,
-    }
+    nbkt = if slot >= 0 && slot < ht.bkt.len() { ht.bkt.set(slot, id) else #outOfBounds -> [] } else {
+      ht.bkt
+    };
+    TmHt(buf: nb, offs: no, lens: nl, next: ht.next.push(head), bkt: nbkt)
   }
 }
 
@@ -191,20 +185,25 @@ local tm_parse_hex_esc(buf: [int], p: int, digs: int, n: int) -> int {
   }
 }
 
-local tm_unescape(buf: [int], p: int, n: int, out: [int]) -> TmRes {
-  e1 = tm_b(buf, p + 1);
-  if e1 is int[34, 92] { { p: p + 2, bytes: out.push(e1), err: 0 } } else if e1 == 98 {
-    { p: p + 2, bytes: out.push(8), err: 0 }
-  } else if e1 == 102 { { p: p + 2, bytes: out.push(12), err: 0 } } else if e1 == 110 {
-    { p: p + 2, bytes: out.push(10), err: 0 }
-  } else if e1 == 114 { { p: p + 2, bytes: out.push(13), err: 0 } } else if e1 == 116 {
-    { p: p + 2, bytes: out.push(9), err: 0 }
-  } else if e1 is int[85, 117] {
-    ds = if e1 == 117 then 4 else 8;
+local tm_unescape(buf: [int], p: int, n: int, out: [int]) -> TmRes = match tm_b(buf, p + 1) {
+  34 -> TmRes(p: p + 2, bytes: out.push(34), err: 0),
+  92 -> TmRes(p: p + 2, bytes: out.push(92), err: 0),
+  98 -> TmRes(p: p + 2, bytes: out.push(8), err: 0),
+  102 -> TmRes(p: p + 2, bytes: out.push(12), err: 0),
+  110 -> TmRes(p: p + 2, bytes: out.push(10), err: 0),
+  114 -> TmRes(p: p + 2, bytes: out.push(13), err: 0),
+  116 -> TmRes(p: p + 2, bytes: out.push(9), err: 0),
+  (85 | 117) -> {
+    ds = if tm_b(buf, p + 1) == 117 then 4 else 8;
     cp = tm_parse_hex_esc(buf, p + 2, ds, n);
-    if cp < 0 then { p:, bytes: out, err: 1 } else { p: p + 2 + ds, bytes: tm_push_cp_utf8(out, cp), err: 0 }
-  } else { { p:, bytes: out, err: 1 } }
-}
+    if cp < 0 then TmRes(p:, bytes: out, err: 1) else TmRes(
+      p: p + 2 + ds,
+      bytes: tm_push_cp_utf8(out, cp),
+      err: 0,
+    )
+  },
+  _ -> TmRes(p:, bytes: out, err: 1),
+};
 
 local tm_scan_str(buf: [int], start: int, n: int, q: int, ml: bool) -> TmRes {
   p0 = if ml then tm_skip_nl(buf, start + 3, n) else start + 1;
@@ -445,11 +444,7 @@ tm_parse_scalar(buf: [int], s: int, n: int) -> TmRes {
         q' = q + 1;
       }.q
     } else { e0 };
-    if e1 <= s || !tm_is_valid_num_or_dt(buf, s, e1) then { p: s, bytes: [], err: 1 } else {
-      p: e1,
-      bytes: [],
-      err: 0,
-    }
+    if e1 <= s || !tm_is_valid_num_or_dt(buf, s, e1) then TmRes(p: s, err: 1) else TmRes(p: e1)
   }
 }
 

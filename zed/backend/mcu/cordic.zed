@@ -65,23 +65,44 @@ cordic_mul_q40(a: int, b: int) -> int {
 
 /// Exact Q40 lookup for `atan(2^-i)` (`i = 0..37`, zero heap allocation). For `i >= 14`,
 /// `round(atan(2^-i) * 2^40) == 2^(40 - i)` identically.
-cordic_atan_q40(i: int) -> int = if i >= 14 { if i <= 40 then shl(1, 40 - i) else 0 } else if i < 7 {
-  if i < 3 { if i == 0 then 863554413089 else if i == 1 then 509785937287 else 269356888665 } else if i < 5 {
-    if i == 3 then 136729762476 else 68630207382
-  } else { if i == 5 then 34348560106 else 17178471287 }
-} else if i < 11 {
-  if i < 9 { if i == 7 then 8589759836 else 4294945451 } else { if i == 9 then 2147480917 else 1073741483 }
-} else { if i == 11 then 536870869 else if i == 12 then 268435451 else 134217727 };
+cordic_atan_q40(i: int) -> int = match i {
+  0 -> 863554413089,
+  1 -> 509785937287,
+  2 -> 269356888665,
+  3 -> 136729762476,
+  4 -> 68630207382,
+  5 -> 34348560106,
+  6 -> 17178471287,
+  7 -> 8589759836,
+  8 -> 4294945451,
+  9 -> 2147480917,
+  10 -> 1073741483,
+  11 -> 536870869,
+  12 -> 268435451,
+  13 -> 134217727,
+  (k is int[14..=40]) -> shl(1, 40 - k),
+  _ -> 0,
+};
 
 /// Exact Q40 lookup for `atanh(2^-i)` (`i = 1..37`, zero heap allocation). For `i >= 14`,
 /// `round(atanh(2^-i) * 2^40) == 2^(40 - i)` identically.
-cordic_atanh_q40(i: int) -> int = if i >= 14 { if i <= 40 then shl(1, 40 - i) else 0 } else if i < 7 {
-  if i < 4 { if i == 1 then 603968492904 else if i == 2 then 280829356548 else 138161568061 } else {
-    if i == 4 then 68809165523 else if i == 5 then 34370929737 else 17181267490
-  }
-} else if i < 11 {
-  if i < 9 { if i == 7 then 8590109361 else 4294989142 } else { if i == 9 then 2147486379 else 1073742165 }
-} else { if i == 11 then 536870955 else if i == 12 then 268435461 else 134217729 };
+cordic_atanh_q40(i: int) -> int = match i {
+  1 -> 603968492904,
+  2 -> 280829356548,
+  3 -> 138161568061,
+  4 -> 68809165523,
+  5 -> 34370929737,
+  6 -> 17181267490,
+  7 -> 8590109361,
+  8 -> 4294989142,
+  9 -> 2147486379,
+  10 -> 1073742165,
+  11 -> 536870955,
+  12 -> 268435461,
+  13 -> 134217729,
+  (k is int[14..=40]) -> shl(1, 40 - k),
+  _ -> 0,
+};
 
 /// Hyperbolic step schedule (`step = 0..38`), repeating `i = 4` and `i = 13` (3k+1 rule) so the hyperbolic
 /// CORDIC convergence theorem holds across the full domain.

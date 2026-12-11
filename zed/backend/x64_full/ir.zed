@@ -291,8 +291,7 @@ ir_uses_call_args(op: int) -> bool = ir_is_call(op) || op == IR_TAIL_CALL || op 
 ///
 /// ## Returns
 /// Physical GPR index, or `-1` for stack-passed arguments (`idx >= 6`).
-ra_sysv_gpr_arg(idx: int) -> int = if idx == 0 then 7 else if idx == 1 then 6 else if idx
-  == 2 then 2 else if idx == 3 then 1 else if idx == 4 then 8 else if idx == 5 then 9 else -1;
+ra_sysv_gpr_arg(idx: int) -> int = match idx { 0 -> 7, 1 -> 6, 2 -> 2, 3 -> 1, 4 -> 8, 5 -> 9, _ -> -1 };
 
 /// Register allocation plan and SysV AMD64 stack-frame layout for one `IrFunc`.
 ///

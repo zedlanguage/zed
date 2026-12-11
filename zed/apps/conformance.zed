@@ -45,7 +45,7 @@ local ec_fail_report(
   pd: int,
   be: int,
 ) -> EcosysAuditReport = EcosysAuditReport(
-  status: status,
+  status:,
   dimensions_passed: dims,
   pillars_count: pillars,
   diamond_coexisting: diam,
@@ -57,9 +57,9 @@ local ec_fail_report(
 
 /// Fail-closed unified ecosystem sign-off requiring all five dimensions to succeed.
 ///
-/// Status codes: `0=OK`, `-201` pillars `< 6`, `-202` diamond pins, `-203` corpus `!= 31`,
-/// `-204` pushdown `< 22`, `-205` backend/ELF (`>= 1 MB` or missing traces).
-/// See [`ec_report_to_atom`] and [`ec_commit_verdicts`].
+/// Status codes: `0=OK`, `-201` pillars `< 6`, `-202` diamond pins, `-203` corpus `!= 31`, `-204` pushdown
+/// `< 22`, `-205` backend/ELF (`>= 1 MB` or missing traces). See [`ec_report_to_atom`] and
+/// [`ec_commit_verdicts`].
 ec_signoff_all(
   pillars_passed: int,
   diamond_status: int,
@@ -72,48 +72,57 @@ ec_signoff_all(
   backend_traces: int,
   elf_bytes: int,
 ) -> EcosysAuditReport {
-  if pillars_passed < 6 {
-    ec_fail_report(-201, 0, pillars_passed, 0, 0, 0, 0)
-  } else if diamond_status != 0 || diamond_coexisting < 2 {
+  if pillars_passed < 6 { ec_fail_report(-201, 0, pillars_passed, 0, 0, 0, 0) } else if diamond_status != 0
+    || diamond_coexisting < 2 {
     ec_fail_report(-202, 1, pillars_passed, diamond_coexisting, 0, 0, 0)
   } else if corpus_status != 0 || corpus_passed != 31 {
     ec_fail_report(-203, 2, pillars_passed, diamond_coexisting, corpus_passed, 0, 0)
   } else if pushdown_status != 0 || pushdown_modules < 22 {
     ec_fail_report(-204, 3, pillars_passed, diamond_coexisting, corpus_passed, pushdown_modules, 0)
   } else if backend_status != 0 || backend_traces < 1 || elf_bytes <= 0 || elf_bytes >= 1000000 {
-    ec_fail_report(-205, 4, pillars_passed, diamond_coexisting, corpus_passed, pushdown_modules, backend_traces)
-  } else {
-    c = ec_commit_verdicts([
+    ec_fail_report(
+      -205,
+      4,
       pillars_passed,
       diamond_coexisting,
       corpus_passed,
       pushdown_modules,
       backend_traces,
-      elf_bytes,
-    ]);
+    )
+  } else {
+    c = ec_commit_verdicts(
+      [pillars_passed, diamond_coexisting, corpus_passed, pushdown_modules, backend_traces, elf_bytes],
+    );
     EcosysAuditReport(
       status: 0,
       dimensions_passed: 5,
       pillars_count: pillars_passed,
-      diamond_coexisting: diamond_coexisting,
-      corpus_passed: corpus_passed,
-      pushdown_modules: pushdown_modules,
-      backend_traces: backend_traces,
+      diamond_coexisting:,
+      corpus_passed:,
+      pushdown_modules:,
+      backend_traces:,
       commitment: c,
     )
   }
 }
 
+/// Failure atoms emitted by [`ec_report_to_atom`].
+type EcReportError = #pillarFailed
+  | #diamondPinFailed
+  | #corpusRegression
+  | #pushdownAuditFailed
+  | #backendSignoffFailed;
+
 /// Maps negative sign-off status codes (`-201..-205`) from [`ec_signoff_all`] to typed failure atoms.
-ec_report_to_atom(
-  status: int,
-) -> int | #pillarFailed | #diamondPinFailed | #corpusRegression | #pushdownAuditFailed | #backendSignoffFailed =
-  if status >= 0 { status }
-  else if status == -201 { #pillarFailed }
-  else if status == -202 { #diamondPinFailed }
-  else if status == -203 { #corpusRegression }
-  else if status == -204 { #pushdownAuditFailed }
-  else { #backendSignoffFailed };
+ec_report_to_atom(status: int) -> int | EcReportError = if status >= 0 { status } else {
+  match status {
+    -201 -> #pillarFailed,
+    -202 -> #diamondPinFailed,
+    -203 -> #corpusRegression,
+    -204 -> #pushdownAuditFailed,
+    _ -> #backendSignoffFailed,
+  }
+};
 
 /// Executes the built-in positive and negative sign-off checks, returning `531` on success.
 ec_self_check() -> int {
@@ -136,15 +145,17 @@ ec_self_check() -> int {
     else #corpusRegression -> -3
     else #pushdownAuditFailed -> -4
     else #backendSignoffFailed -> -5;
-  if ok.status == 0 && ok.dimensions_passed == 5 && ok.commitment > 0
-    && b1.status == -201 && b2.status == -202 && b3.status == -203
-    && b4.status == -204 && b5.status == -205 && b6.status == -205
-    && a_ok == 0 && a_b2 == 22
-  {
-    ok.dimensions_passed * 100 + ok.corpus_passed
-  } else {
-    -1
-  }
+  if ok.status == 0
+    && ok.dimensions_passed == 5
+    && ok.commitment > 0
+    && b1.status == -201
+    && b2.status == -202
+    && b3.status == -203
+    && b4.status == -204
+    && b5.status == -205
+    && b6.status == -205
+    && a_ok == 0
+    && a_b2 == 22 { ok.dimensions_passed * 100 + ok.corpus_passed } else { -1 }
 }
 
 /// Entry point invoking [`ec_self_check`].

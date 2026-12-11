@@ -60,7 +60,7 @@ fixed_fmt_q1_7(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: 7, signed: t
 /// Validate `Fixed(m, n)` descriptor: width in `{8, 16, 32}`, valid sign/frac split, valid mode.
 fixed_fmt_valid(f: FixedFmt) -> bool {
   w = f.m_bits + f.n_bits;
-  ok_w = w == 8 || w == 16 || w == 32;
+  ok_w = w is int[8, 16, 32];
   ok_mode = f.mode >= fixed_mode_wrapping() && f.mode <= fixed_mode_checked();
   ok_bits = if f.signed then f.m_bits >= 1 && f.n_bits >= 0 && f.n_bits < w else f.m_bits >= 0
     && f.n_bits >= 0
@@ -220,11 +220,11 @@ fixed_auto_integerize_op(ir_op: int, has_fixed_annot: bool, f: FixedFmt, a: int,
 }
 
 // Zero-allocation scalar Q-format descriptors (`kind in 0..4`: Q1.30, Q16.16, Q8.8, Q1.15, Q1.7).
-fixed_qformat_width_scalar(kind: int) -> int = if kind == 0 || kind == 1 then 32 else if kind == 2
-  || kind == 3 then 16 else 8;
+fixed_qformat_width_scalar(
+  kind: int,
+) -> int = if kind is int[0..=1] then 32 else if kind is int[2..=3] then 16 else 8;
 
-fixed_qformat_frac_scalar(kind: int) -> int = if kind == 0 then 30 else if kind == 1 then 16 else if kind
-  == 2 then 8 else if kind == 3 then 15 else 7;
+fixed_qformat_frac_scalar(kind: int) -> int = match kind { 0 -> 30, 1 -> 16, 2 -> 8, 3 -> 15, _ -> 7 };
 
 /// Strictly O(1), zero-allocation Q-format descriptor and ties-to-even multiply probe.
 fixed_qformat_o1_probe(seed: int) -> int {

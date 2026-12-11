@@ -9,15 +9,14 @@ import util.{b_get, b_str, get_int, get_str, pad_cell, repeat_str};
 /// Formats a control byte `0..=31` as a 6-character JSON `\u00XX` escape sequence.
 ///
 /// ## Params
-/// - [b]: Control byte in `int[0..=255]`.
+/// - [b]: Control byte in `int[0..=31]`.
 ///
 /// ## Returns
 /// Escaped `\u00XX` string.
-local ctrl_u00_hex(b: int[0..=255]) -> Utf8String {
-  hbs = "0123456789abcdef".bytes();
-  hi = if b >= 16 then 1 else 0;
+local ctrl_u00_hex(b: int[0..=31]) -> Utf8String {
+  hi = if b >= 16 then "1" else "0";
   lo = bitAnd(b, 15);
-  "\\u00" ++ b_str(hbs, hi, hi + 1) ++ b_str(hbs, lo, lo + 1)
+  "\\u00" ++ hi ++ from_codepoint(if lo < 10 then 48 + lo else 87 + lo)
 }
 
 /// Escapes [s] for RFC-4180 CSV output, wrapping in `"` and doubling internal `"` when needed.
@@ -34,7 +33,7 @@ local csv_escape(s: Utf8String) -> Utf8String {
     initial .q = false;
     while i < n && !q;
     b = b_get(bs, i);
-    if b == 44 || b == 34 || b == 10 || b == 13 {
+    if b is int[10, 13, 34, 44] {
       q' = true;
     };
   }.q;
@@ -93,11 +92,17 @@ format_csv(t: Table) -> Utf8String {
 ///
 /// ## Returns
 /// Escape fragment or `""`.
-local json_escape_byte(b: int[0..=255]) -> Utf8String = if b == 34 { "\\\"" } else if b == 92 {
-  "\\\\"
-} else if b == 8 { "\\b" } else if b == 12 { "\\f" } else if b == 10 { "\\n" } else if b == 13 {
-  "\\r"
-} else if b == 9 { "\\t" } else if b < 32 { ctrl_u00_hex(b) } else { "" };
+local json_escape_byte(b: int[0..=255]) -> Utf8String = match b {
+  34 -> "\\\"",
+  92 -> "\\\\",
+  8 -> "\\b",
+  12 -> "\\f",
+  10 -> "\\n",
+  13 -> "\\r",
+  9 -> "\\t",
+  (c is int[0..=31]) -> ctrl_u00_hex(c),
+  _ -> "",
+};
 
 /// Escapes [s] as an RFC-8259 double-quoted JSON string literal (including all control chars `< 32`).
 ///

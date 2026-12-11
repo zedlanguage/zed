@@ -21,10 +21,18 @@ import liveness.{LiveInfo, compute_liveness};
 ///
 /// ## Returns
 /// Physical GPR index (`0..=15`), or `-1` if out of range.
-ra_gpr_pool_reg(slot: int) -> int = if slot == 0 then REG_RBX else if slot == 1 then REG_R12 else if slot
-  == 2 then REG_R13 else if slot == 3 then REG_R14 else if slot == 4 then REG_R15 else if slot
-  == 5 then REG_RDI else if slot == 6 then REG_RSI else if slot == 7 then REG_R8 else if slot
-  == 8 then REG_R9 else -1;
+ra_gpr_pool_reg(slot: int) -> int = match slot {
+  0 -> REG_RBX,
+  1 -> REG_R12,
+  2 -> REG_R13,
+  3 -> REG_R14,
+  4 -> REG_R15,
+  5 -> REG_RDI,
+  6 -> REG_RSI,
+  7 -> REG_R8,
+  8 -> REG_R9,
+  _ -> -1,
+};
 
 // --- 2. Internal Data Structures ---
 

@@ -2,13 +2,7 @@
 // CSV/TSV with BOM/CRLF/scientific floats, overflow-proof 64-bit `ZDF1` wire, tagged tables, and `zscore`,
 // `cov`, `corr`, `matmul`, Cholesky `ols_fit` (JSON5/NDJSON live in `dataframe.zed`).
 
-
-import dataframe.io_delim.{
-  IotTable,
-  iot_int_to_f64,
-  iot_read_delim_impl,
-  iot_to_delim_i_impl,
-};
+import dataframe.io_delim.{IotTable, iot_int_to_f64, iot_read_delim_impl, iot_to_delim_i_impl};
 
 import dataframe.io_wire.{
   IotWireTable,
@@ -16,7 +10,6 @@ import dataframe.io_wire.{
   iot_read_columnar_wire_impl,
   iot_to_columnar_wire_impl,
 };
-
 
 struct IotMatrix { status: int, rows: int, cols: int, data: Vec(f64) }
 
@@ -26,7 +19,9 @@ local iot_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
 local iot_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
 
-local iot_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
+local iot_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = if i >= 0 && i < v.len {
+  v.set(i, x) else #outOfBounds -> []
+} else { v };
 
 local iot_abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
 
@@ -41,7 +36,6 @@ local iot_fill_f(n: int, x: f64) -> Vec(f64) = loop i {
 local iot_err_tbl(st: int) -> IotTable = IotTable(status: st, n_rows: 0, n_cols: 0, fv: [], valid: []);
 
 local iot_err_mat(st: int) -> IotMatrix = IotMatrix(status: st, rows: 0, cols: 0, data: []);
-
 
 local iot_sqrt_f64(x: f64) -> f64 = if !(x > 0.0) { 0.0 } else {
   hi = loop s {
@@ -104,8 +98,11 @@ local iot_col_mean(data: Vec(f64), nr: int, nc: int, col: int) -> f64 {
 }
 
 /// Reads Postel CSV/TSV bytes into a dense numeric [IotTable].
-iot_read_delim(raw_bytes: Vec(int), delim: int, has_header: bool) -> IotTable =
-  iot_read_delim_impl(raw_bytes, delim, has_header);
+iot_read_delim(raw_bytes: Vec(int), delim: int, has_header: bool) -> IotTable = iot_read_delim_impl(
+  raw_bytes,
+  delim,
+  has_header,
+);
 
 /// Serializes an integer matrix with validity flags into canonical CSV/TSV bytes.
 iot_to_delim_i(
@@ -118,13 +115,9 @@ iot_to_delim_i(
 ) -> Vec(int) = iot_to_delim_i_impl(n_rows, n_cols, vals, valid, delim, with_header);
 
 /// Serializes columnar integer arrays into framed `ZDF1` binary wire bytes.
-iot_to_columnar_wire(
-  n_rows: int,
-  n_cols: int,
-  dtypes: Vec(int),
-  iv: Vec(int),
-  valid: Vec(int),
-) -> Vec(int) = iot_to_columnar_wire_impl(n_rows, n_cols, dtypes, iv, valid);
+iot_to_columnar_wire(n_rows: int, n_cols: int, dtypes: Vec(int), iv: Vec(int), valid: Vec(int)) -> Vec(
+  int,
+) = iot_to_columnar_wire_impl(n_rows, n_cols, dtypes, iv, valid);
 
 /// Decodes and checksum-validates framed `ZDF1` columnar wire bytes.
 iot_read_columnar_wire(wire: Vec(int)) -> IotWireTable = iot_read_columnar_wire_impl(wire);
@@ -249,6 +242,36 @@ iot_matmul(a: IotMatrix, b: IotMatrix) -> IotMatrix {
   }
 }
 
+/// Computes lower-triangular Cholesky factor `L` of `p x p` SPD matrix [xtx] (`ok: 0` if rank-deficient).
+local iot_cholesky_factor(xtx: Vec(f64), p: int) -> (Vec(f64), int) {
+  chol = loop i {
+    initial .l = iot_fill_f(p * p, 0.0);
+    initial .ok = 1;
+    while i < p && ok != 0;
+    row = loop j {
+      initial .ll = l;
+      initial .rok = ok;
+      while j <= i && rok != 0;
+      diff = iot_gf(xtx, i * p + j, 0.0) - iot_neumaier_dot(ll, i * p, 1, 0.0, ll, j * p, 1, 0.0, j);
+      if i == j {
+        rok' = if diff <= 1e-12 then 0 else 1;
+        if diff > 1e-12 {
+          ll' = iot_sf(ll, i * p + j, iot_sqrt_f64(diff));
+        };
+      } else {
+        dg = iot_gf(ll, j * p + j, 0.0);
+        rok' = if dg <= 1e-12 then 0 else 1;
+        if dg > 1e-12 {
+          ll' = iot_sf(ll, i * p + j, diff / dg);
+        };
+      };
+    };
+    l' = row.ll;
+    ok' = row.rok;
+  };
+  (chol.l, chol.ok)
+}
+
 /// Solves OLS normal equations `X^T X beta = X^T y` via Cholesky; returns `status: -3` if rank-deficient.
 iot_ols_fit(x: IotMatrix, y: Vec(f64)) -> IotOlsFit {
   nr = x.rows;
@@ -256,51 +279,23 @@ iot_ols_fit(x: IotMatrix, y: Vec(f64)) -> IotOlsFit {
   y_ok = loop r {
     initial .g = 1;
     while r < y.len && g != 0;
-    g' = if iot_is_finite(iot_gf(y, r, 0.0)) { 1 } else { 0 };
+    g' = if iot_is_finite(iot_gf(y, r, 0.0)) then 1 else 0;
   }.g;
   if x.status != 0 || y_ok == 0 || y.len != nr || nr < p || p <= 0 {
     IotOlsFit(status: -3, beta: [], r2: 0.0)
   } else {
-    xtx = loop idx {
-      initial .o: Vec(f64) = [];
-      while idx < p * p;
-      o' = o.push(iot_neumaier_dot(x.data, idx div p, p, 0.0, x.data, idx mod p, p, 0.0, nr));
-    }.o;
-    xty = loop ci {
-      initial .o: Vec(f64) = [];
-      while ci < p;
-      o' = o.push(iot_neumaier_dot(x.data, ci, p, 0.0, y, 0, 1, 0.0, nr));
-    }.o;
-    chol = loop i {
-      initial .l = iot_fill_f(p * p, 0.0);
-      initial .ok = 1;
-      while i < p && ok != 0;
-      row = loop j {
-        initial .ll = l;
-        initial .rok = ok;
-        while j <= i && rok != 0;
-        diff = iot_gf(xtx, i * p + j, 0.0) - iot_neumaier_dot(ll, i * p, 1, 0.0, ll, j * p, 1, 0.0, j);
-        if i == j {
-          rok' = if diff <= 1e-12 { 0 } else { 1 };
-          ll' = if diff > 1e-12 { iot_sf(ll, i * p + j, iot_sqrt_f64(diff)) } else { ll };
-        } else {
-          dg = iot_gf(ll, j * p + j, 0.0);
-          rok' = if dg <= 1e-12 { 0 } else { 1 };
-          ll' = if dg > 1e-12 { iot_sf(ll, i * p + j, diff / dg) } else { ll };
-        };
-      };
-      l' = row.ll;
-      ok' = row.rok;
-    };
-    if chol.ok == 0 { IotOlsFit(status: -3, beta: [], r2: 0.0) } else {
+    xtx = for idx in 0..<p * p { iot_neumaier_dot(x.data, idx div p, p, 0.0, x.data, idx mod p, p, 0.0, nr) };
+    xty = for ci in 0..<p { iot_neumaier_dot(x.data, ci, p, 0.0, y, 0, 1, 0.0, nr) };
+    (chol_l, chol_ok) = iot_cholesky_factor(xtx, p);
+    if chol_ok == 0 { IotOlsFit(status: -3, beta: [], r2: 0.0) } else {
       z = loop i {
         initial .zv = iot_fill_f(p, 0.0);
         while i < p;
         zv' = iot_sf(
           zv,
           i,
-          (iot_gf(xty, i, 0.0) - iot_neumaier_dot(chol.l, i * p, 1, 0.0, zv, 0, 1, 0.0, i))
-            / iot_gf(chol.l, i * p + i, 1.0),
+          (iot_gf(xty, i, 0.0) - iot_neumaier_dot(chol_l, i * p, 1, 0.0, zv, 0, 1, 0.0, i))
+            / iot_gf(chol_l, i * p + i, 1.0),
         );
       }.zv;
       beta = loop step {
@@ -311,8 +306,8 @@ iot_ols_fit(x: IotMatrix, y: Vec(f64)) -> IotOlsFit {
           bv,
           i,
           (iot_gf(z, i, 0.0)
-            - iot_neumaier_dot(chol.l, (i + 1) * p + i, p, 0.0, bv, i + 1, 1, 0.0, p - 1 - i))
-            / iot_gf(chol.l, i * p + i, 1.0),
+            - iot_neumaier_dot(chol_l, (i + 1) * p + i, p, 0.0, bv, i + 1, 1, 0.0, p - 1 - i))
+            / iot_gf(chol_l, i * p + i, 1.0),
         );
       }.bv;
       ym = iot_col_mean(y, nr, 1, 0);
@@ -326,7 +321,7 @@ iot_ols_fit(x: IotMatrix, y: Vec(f64)) -> IotOlsFit {
         ssr' = ssr + e * e;
         sst' = sst + d * d;
       };
-      r2 = if fit.sst > 1e-12 { 1.0 - fit.ssr / fit.sst } else if fit.ssr <= 1e-12 { 1.0 } else { 0.0 };
+      r2 = if fit.sst > 1e-12 then 1.0 - fit.ssr / fit.sst else if fit.ssr <= 1e-12 then 1.0 else 0.0;
       IotOlsFit(status: 0, beta:, r2:)
     }
   }

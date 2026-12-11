@@ -28,28 +28,31 @@ struct GpuTiLowering {
 // pure-Zed fallback) 2 = target lacks hardware `f64` (Metal / no-Float64 SPIR-V -> soft-FP fallback) 3 =
 // `@cryptosafe` disallowed (non-CT FP op or non-uniform wavefront) 4 = invalid target or intrinsic id
 
-local gti_is_ct(id: int) -> bool = id >= 0 && id <= 6 || id >= 17 && id <= 21 || id == 24 || id == 25;
+local gti_is_ct(id: int) -> bool = id is int[0..=6, 17..=21, 24..=25];
 
 /// Returns the target GPU hardware opcode name for [target_id] and intrinsic [id], or `""` if none.
-gpu_ti_op_name(target_id: int, id: int) -> Utf8String = if id == 0 {
-  if target_id == 10 then "popc.b64" else if target_id == 11 then "v_bcnt_u32_b32" else if target_id
-    == 12 then "popcount" else "OpBitCount"
-} else if id == 1 {
-  if target_id == 10 then "clz.b64" else if target_id == 12 then "clz" else "FindUMsb"
-} else if id == 2 {
-  if target_id == 10 then "brev+clz" else if target_id == 12 then "ctz" else "FindILsb"
-} else if id == 3 { "fshl.b64" } else if id == 4 { "fshr.b64" } else if id == 5 { "prmt.bswap" } else if id
-  == 6 { if target_id == 10 then "brev.b64" else "OpBitReverse" } else if id == 7 {
-  if target_id == 10 then "sqrt.rn.f64" else "ExtInst.Sqrt"
-} else if id == 8 { if target_id == 10 then "fma.rn.f64" else "ExtInst.Fma" } else if id == 9 {
-  "ExtInst.FAbs"
-} else if id == 10 { "ExtInst.Floor" } else if id == 11 { "ExtInst.Ceil" } else if id == 12 {
-  "ExtInst.Trunc"
-} else if id == 13 { "ExtInst.RoundEven" } else if id == 14 { "bitselect.copysign" } else if id == 15 {
-  "ExtInst.NMin"
-} else if id == 16 { "ExtInst.NMax" } else if id == 24 { "shuffle.u8x16" } else if id == 25 {
-  if target_id == 10 then "dp4a.s32.s32" else if target_id == 11 then "v_dot4_i32_i8" else "OpSDot"
-} else { "" };
+gpu_ti_op_name(target_id: int, id: int) -> Utf8String = match id {
+  0 -> match target_id { 10 -> "popc.b64", 11 -> "v_bcnt_u32_b32", 12 -> "popcount", _ -> "OpBitCount" },
+  1 -> match target_id { 10 -> "clz.b64", 12 -> "clz", _ -> "FindUMsb" },
+  2 -> match target_id { 10 -> "brev+clz", 12 -> "ctz", _ -> "FindILsb" },
+  3 -> "fshl.b64",
+  4 -> "fshr.b64",
+  5 -> "prmt.bswap",
+  6 -> if target_id == 10 then "brev.b64" else "OpBitReverse",
+  7 -> if target_id == 10 then "sqrt.rn.f64" else "ExtInst.Sqrt",
+  8 -> if target_id == 10 then "fma.rn.f64" else "ExtInst.Fma",
+  9 -> "ExtInst.FAbs",
+  10 -> "ExtInst.Floor",
+  11 -> "ExtInst.Ceil",
+  12 -> "ExtInst.Trunc",
+  13 -> "ExtInst.RoundEven",
+  14 -> "bitselect.copysign",
+  15 -> "ExtInst.NMin",
+  16 -> "ExtInst.NMax",
+  24 -> "shuffle.u8x16",
+  25 -> match target_id { 10 -> "dp4a.s32.s32", 11 -> "v_dot4_i32_i8", _ -> "OpSDot" },
+  _ -> "",
+};
 
 /// Evaluates GPU lowering disposition for [target_id], [has_f64], [warp_uniform], [id], and [in_cryptosafe].
 gpu_ti_effective_lowering(
@@ -69,9 +72,9 @@ gpu_ti_effective_lowering(
   )
 } else {
   ct = gti_is_ct(id);
-  is_fp = id >= 7 && id <= 16;
+  is_fp = id is int[7..=16];
   target_f64 = has_f64 && target_id != 12;
-  if id >= 17 && id <= 23 then GpuTiLowering(
+  if id is int[17..=23] then GpuTiLowering(
     valid: true,
     is_native: false,
     const_time_safe: ct,

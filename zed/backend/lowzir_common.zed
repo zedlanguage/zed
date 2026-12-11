@@ -176,7 +176,7 @@ lz_validate_ir(
       ret_excl = if op == 10 && u0_unwiped then 1 else 0;
       bad_op = !lz_op_is_valid(op) || op == 15;
       bad_const = op == 0 && (u2 < -9223372036854775807 - 1 || u2 > 9223372036854775807);
-      bad_param = op == 1 && (u2 < 0 || u2 > 15 || seen_non_param != 0);
+      bad_param = op == 1 && (!(u2 is int[0..=15]) || seen_non_param != 0);
       bad_call = op == 9 && u2 < 0;
       bad_crypto_div = cryptosafe && op == 5;
       bad_crypto_call = cryptosafe && op == 9 && u0_t != 0;

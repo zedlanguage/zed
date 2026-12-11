@@ -4,7 +4,9 @@
 
 local oc_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
 
-local oc_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+local oc_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
 
 local oc_fill_ints(n: int, v: int) -> [int] = loop {
   initial i = 0;
@@ -78,97 +80,40 @@ ozaki_cert_moduli_for(alphabet_id: int) -> [int] = if alphabet_id == 4 {
   [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167]
 };
 
-ozaki_cert_kmax_for(alphabet_id: int) -> int = if alphabet_id == 4 then 16384 else if alphabet_id
-  == 2 then 32768 else 65536;
+ozaki_cert_kmax_for(alphabet_id: int) -> int = match alphabet_id { 4 -> 16384, 2 -> 32768, _ -> 65536 };
 
-ozaki_cert_limbs_for(alphabet_id: int) -> int = if alphabet_id == 1 then 1 else if alphabet_id
-  == 2 then 2 else 3;
+ozaki_cert_limbs_for(alphabet_id: int) -> int = match alphabet_id { 1 -> 1, 2 -> 2, _ -> 3 };
 
-ozaki_cert_rank_for(alphabet_id: int) -> int = if alphabet_id == 1 then 1 else if alphabet_id
-  == 2 then 3 else if alphabet_id == 3 then 5 else 6;
+ozaki_cert_rank_for(alphabet_id: int) -> int = match alphabet_id { 1 -> 1, 2 -> 3, 3 -> 5, _ -> 6 };
 
 ozaki_cert_scale_for(alphabet_id: int) -> int = if alphabet_id == 3 then 6 else 1;
 
 // Row-major `dim_l x rank` factor U matching `zed_verify::BilinearCert`: 1: INT8 schoolbook (1x1, R=1, D=1)
 // 2: FP8 Karatsuba (2x3, R=3, D=1) 3: FP6 Toom-Cook 3-way (3x5, R=5, D=6) 4: FP4 Subset rank-6 (3x6, R=6,
 // D=1)
-ozaki_cert_u_for(alphabet_id: int) -> [int] = if alphabet_id == 1 then [1] else if alphabet_id == 2 then [
-  1,
-  0,
-  1,
-  0,
-  1,
-  1,
-] else if alphabet_id == 3 then [1, 1, 1, 1, 0, 0, 1, -1, -2, 0, 0, 1, 1, 4, 1] else [
-  1,
-  0,
-  0,
-  1,
-  1,
-  0,
-  0,
-  1,
-  0,
-  1,
-  0,
-  1,
-  0,
-  0,
-  1,
-  0,
-  1,
-  1,
-];
+ozaki_cert_u_for(alphabet_id: int) -> [int] = match alphabet_id {
+  1 -> [1],
+  2 -> [1, 0, 1, 0, 1, 1],
+  3 -> [1, 1, 1, 1, 0, 0, 1, -1, -2, 0, 0, 1, 1, 4, 1],
+  _ -> [1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1],
+};
 
 ozaki_cert_v_for(alphabet_id: int) -> [int] = ozaki_cert_u_for(alphabet_id);
 
 // Row-major `(2*dim_l - 1) x rank` recombination factor W.
-ozaki_cert_w_for(alphabet_id: int) -> [int] = if alphabet_id == 1 then [1] else if alphabet_id == 2 then [
-  1,
-  0,
-  0,
-  -1,
-  -1,
-  1,
-  0,
-  1,
-  0,
-] else if alphabet_id == 3 then [
-  6,
-  0,
-  0,
-  0,
-  0,
-  3,
-  2,
-  -6,
-  1,
-  -12,
-  -6,
-  3,
-  3,
-  0,
-  -6,
-  -3,
-  1,
-  3,
-  -1,
-  12,
-  0,
-  0,
-  0,
-  0,
-  6,
-] else [1, 0, 0, 0, 0, 0, -1, -1, 0, 1, 0, 0, -1, 1, -1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0];
+ozaki_cert_w_for(alphabet_id: int) -> [int] = match alphabet_id {
+  1 -> [1],
+  2 -> [1, 0, 0, -1, -1, 1, 0, 1, 0],
+  3 -> [6, 0, 0, 0, 0, 3, 2, -6, 1, -12, -6, 3, 3, 0, -6, -3, 1, 3, -1, 12, 0, 0, 0, 0, 6],
+  _ -> [1, 0, 0, 0, 0, 0, -1, -1, 0, 1, 0, 0, -1, 1, -1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0],
+};
 
 // --- Hardware Accumulator Manifest (`design/04-05 §7.2(2)`) --- SKUs: 1=Blackwell_SM100, 2=Hopper_SM90,
 // 3=Cdna4, 4=Metal_GPU, 5=Unverified. Alphabets: 1=INT8 (INT32 31-bit), 2=FP8_E4M3, 3=FP6_E2M3, 4=FP4_E2M1.
 // Hopper `sm_90` wgmma FP8 accumulates 13-14 frac bits -> `#targetBlocker` on FP8/FP6/FP4.
-ozaki_cert_hw_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker = if sku_id < 1
-  || sku_id > 5
-  || alphabet_id < 1
-  || alphabet_id > 4 then #targetBlocker else if alphabet_id == 1 then 31 else if sku_id == 1
-  || sku_id == 3 then 24 else #targetBlocker;
+ozaki_cert_hw_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker = if !(sku_id is int[1..=5])
+  || !(alphabet_id is int[1..=4]) then #targetBlocker else if alphabet_id
+  == 1 then 31 else if sku_id is int[1, 3] then 24 else #targetBlocker;
 
 /// Checks `sum_{r=0}^{rank-1} U[i,r]*V[j,r]*W[k,r] == scale * (i + j == k)` for `0 <= i,j < dim_l`.
 ozaki_cert_verify_bilinear(
@@ -270,10 +215,9 @@ ozaki_cert_compute_digest(
 
 local oc_max_modulus_for(alphabet_id: int) -> int = if alphabet_id == 4 then 83 else 251;
 
-local oc_max_limb_for(a: int) -> int = if a == 1 then 127 else if a == 2 then 8 else if a == 3 then 4 else 2;
+local oc_max_limb_for(a: int) -> int = match a { 1 -> 127, 2 -> 8, 3 -> 4, _ -> 2 };
 
-local oc_max_exact_int_for(a: int) -> int = if a == 1 then 127 else if a == 2 then 16 else if a
-  == 3 then 7 else 4;
+local oc_max_exact_int_for(a: int) -> int = match a { 1 -> 127, 2 -> 16, 3 -> 7, _ -> 4 };
 
 local oc_max_eval(dim_l: int, rank: int, fac: [int], max_limb: int) -> int = loop {
   initial r = 0;

@@ -170,7 +170,7 @@ b_str(bs: Bytes, lo: int, hi: int) -> Utf8String = if lo >= hi { "" } else {
 ///
 /// ## Returns
 /// `true` for ASCII whitespace.
-is_ws(b: int[0..=255]) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+is_ws(b: int[0..=255]) -> bool = b is int[9..=10, 13, 32];
 
 /// Skips ASCII whitespace starting at byte offset [pos] in [bs].
 ///
@@ -281,7 +281,7 @@ local parse_int_bytes(bs: Bytes) -> int | #invalidNum {
         initial .ok = true;
         while p < hi && ok;
         b = b_get(bs, p);
-        if b >= 48 && b <= 57 {
+        if b is int[48..=57] {
           d = b - 48;
           if acc > 922337203685477580 || acc == 922337203685477580 && d > last_d {
             ok' = false;
@@ -321,7 +321,7 @@ local scan_mantissa(bs: Bytes, start: int, mn: int) -> (bool, f64, int, int) {
     initial .ok = true;
     while p < mn && ok;
     b = b_get(bs, p);
-    if b >= 48 && b <= 57 {
+    if b is int[48..=57] {
       mant' = mant * 10.0 + f64(b - 48);
       digs' = digs + 1;
       if dot {
@@ -355,7 +355,7 @@ parse_f64_strict(raw: Utf8String) -> f64 | #invalidNum {
       initial .found = -1;
       while i < n && found < 0;
       b = b_get(bs, i);
-      if b == 101 || b == 69 {
+      if b is int[69, 101] {
         found' = i;
       };
     }.found;
@@ -395,19 +395,19 @@ is_valid_json_number(tok: Utf8String) -> bool {
     p0 = if b_get(bs, 0) == 45 then 1 else 0;
     b0 = b_get(bs, p0);
     b1 = b_get(bs, p0 + 1);
-    bad_lead0 = b0 == 48 && p0 + 1 < n && b1 >= 48 && b1 <= 57;
+    bad_lead0 = b0 == 48 && p0 + 1 < n && b1 is int[48..=57];
     bad_dot = loop i {
       initial .bad = false;
       while i < n && !bad;
       if b_get(bs, i) == 46 {
         nd = if i + 1 < n then b_get(bs, i + 1) else 0;
-        if nd < 48 || nd > 57 {
+        if !(nd is int[48..=57]) {
           bad' = true;
         };
       };
     }.bad;
-    if p0 >= n || b0 < 48 || b0 > 57 || bad_lead0 || bad_dot { false } else {
-      match parse_f64_strict(tok) { #invalidNum -> false, _ -> true }
+    if p0 >= n || !(b0 is int[48..=57]) || bad_lead0 || bad_dot { false } else {
+      match parse_f64_strict(tok) { #invalidNum -> false, (is f64) -> true }
     }
   }
 }

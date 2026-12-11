@@ -303,14 +303,20 @@ isa_inst_req_features(op: int) -> int = if op >= OP_ADDSD && op <= OP_XORPD then
 ///
 /// ## Returns
 /// `true` iff [op] is permitted inside strict `@cryptosafe` DOIT machine code.
-isa_inst_is_doit_safe(op: int) -> bool = if op >= OP_ADD_RR && op <= OP_NEG_R then true else if op == OP_CQO
-  || op == OP_IDIV_R then false else if op >= OP_SHL_CL && op <= OP_LOAD_SIB then true else if op == OP_XORPD
-  || op == OP_VXORPD then true else if op == OP_PCLMULQDQ || op == OP_PSHUFB then true else if op
-  == OP_VGF2P8AFFINEQB
-  || op == OP_VPERMB then true else if op == OP_RET
+isa_inst_is_doit_safe(op: int) -> bool = op >= OP_ADD_RR && op <= OP_NEG_R
+  || op >= OP_SHL_CL && op <= OP_LOAD_SIB
+  || op == OP_XORPD
+  || op == OP_VXORPD
+  || op == OP_PCLMULQDQ
+  || op == OP_PSHUFB
+  || op == OP_VGF2P8AFFINEQB
+  || op == OP_VPERMB
+  || op == OP_RET
   || op == OP_NOP
   || op == OP_JMP_REL32
-  || op == OP_JMP_REG then true else if op == OP_CALL_REL32 || op == OP_CALL_REG then true else false;
+  || op == OP_JMP_REG
+  || op == OP_CALL_REL32
+  || op == OP_CALL_REG;
 
 /// `O(1)` zero-allocation ISA tier + DOIT probe for hardware-PMU `ExpectZero` scaling benchmarks.
 ///
@@ -321,11 +327,13 @@ isa_inst_is_doit_safe(op: int) -> bool = if op >= OP_ADD_RR && op <= OP_NEG_R th
 /// Packed deterministic summary `(tier * 64 + vl_bit * 32 + zmm_bit * 16 + doit_bit * 8 + sha_bit)`.
 isa_o1_tier_doit_probe(n: int) -> int {
   k = (if n < 0 then 0 - n else n) mod 5;
-  mask = if k == 0 then TIER_BASELINE_MASK else if k == 1 then TIER_V2_PLUS_MASK else if k
-    == 2 then TIER_V3_PLUS_MASK else if k == 3 then TIER_V4_SKYLAKE_MASK else bitOr(
-    TIER_V4_PLUS_MASK,
-    FEAT_SHA,
-  );
+  mask = match k {
+    0 -> TIER_BASELINE_MASK,
+    1 -> TIER_V2_PLUS_MASK,
+    2 -> TIER_V3_PLUS_MASK,
+    3 -> TIER_V4_SKYLAKE_MASK,
+    _ -> bitOr(TIER_V4_PLUS_MASK, FEAT_SHA),
+  };
   tier = isa_select_tier(mask);
   vl = if isa_allows_evex_vl(mask) then 1 else 0;
   zmm = if isa_allows_zmm512(mask) then 1 else 0;

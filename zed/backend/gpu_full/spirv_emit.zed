@@ -344,28 +344,24 @@ spv_emit_divergent_barrier_mutation() -> Utf8String = "#version 450\n"
 spv_emit_r8_adversarial_glsl(kind: int) -> Utf8String {
   hdr = "#version 450\nlayout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;\n"
     ++ "layout(set = 0, binding = 0) buffer OutBuf { uint dst[]; };\n";
-  if kind == 5 {
-    hdr
+  match kind {
+    5 -> hdr
       ++ "void main() {\n  uint x = 0u;\n  for (uint i = 0u; i < 2u; ++i) {\n"
-      ++ "    if (x < 16u) { barrier(); }\n    x = gl_LocalInvocationID.x;\n  }\n  dst[0] = x;\n}\n"
-  } else if kind == 6 {
-    hdr
+      ++ "    if (x < 16u) { barrier(); }\n    x = gl_LocalInvocationID.x;\n  }\n  dst[0] = x;\n}\n",
+    6 -> hdr
       ++ "shared uint sm[32];\nvoid main() {\n  sm[0] = gl_LocalInvocationID.x;\n"
-      ++ "  uint v = sm[0];\n  if (v < 16u) { barrier(); }\n  dst[0] = v;\n}\n"
-  } else if kind == 7 {
-    hdr
+      ++ "  uint v = sm[0];\n  if (v < 16u) { barrier(); }\n  dst[0] = v;\n}\n",
+    7 -> hdr
       ++ "void main() {\n  switch (gl_LocalInvocationID.x & 3u) {\n"
-      ++ "    case 0u: barrier(); dst[0] = 1u; break;\n    default: dst[0] = 2u; break;\n  }\n}\n"
-  } else if kind == 8 {
-    hdr
+      ++ "    case 0u: barrier(); dst[0] = 1u; break;\n    default: dst[0] = 2u; break;\n  }\n}\n",
+    8 -> hdr
       ++ "void main() {\n  float f = abs(float(gl_LocalInvocationID.x));\n"
-      ++ "  if (f < 16.0) { barrier(); }\n  dst[0] = uint(f);\n}\n"
-  } else if kind == 9 {
-    hdr ++ "shared vec4 big[4096];\nvoid main() {\n  big[0] = vec4(1.0);\n  dst[0] = uint(big[0].x);\n}\n"
-  } else {
-    hdr
+      ++ "  if (f < 16.0) { barrier(); }\n  dst[0] = uint(f);\n}\n",
+    9 -> hdr
+      ++ "shared vec4 big[4096];\nvoid main() {\n  big[0] = vec4(1.0);\n  dst[0] = uint(big[0].x);\n}\n",
+    _ -> hdr
       ++ "void main() {\n  uint flag = 0u;\n  if (gl_LocalInvocationID.x < 16u) { flag = 1u; }\n"
-      ++ "  if (flag != 0u) { barrier(); }\n  dst[0] = flag;\n}\n"
+      ++ "  if (flag != 0u) { barrier(); }\n  dst[0] = flag;\n}\n",
   }
 }
 

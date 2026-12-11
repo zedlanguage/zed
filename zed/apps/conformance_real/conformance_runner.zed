@@ -10,6 +10,7 @@
 import blake3_pins.{
   PkgByteEntry,
   bp_all_bytes_u8,
+  bp_append_bytes,
   bp_blake3,
   bp_bytes_eq,
   bp_digest_prefix8,
@@ -183,15 +184,15 @@ evaluate_corpus_conformance(
       initial .max_clif = 0;
       initial .max_llvm = 0;
       initial .err: #ok | #err(ConformanceReject) = #ok;
-      while i < programs.len && match err { #ok -> true, _ -> false };
+      while i < programs.len && match err { #ok -> true, #err(_) -> false };
       p: ProgramConformanceInput = programs[i] else #outOfBounds -> def_p;
       match verify_program_conformance(p) {
         #err(e) -> {
           err' = #err(e);
         },
         #ok -> {
-          b1 = push_le32(buf, p.program_name.len).concat(p.program_name);
-          b2 = push_le32(b1, p.kernel_obs.stdout_bytes.len).concat(p.kernel_obs.stdout_bytes);
+          b1 = bp_append_bytes(push_le32(buf, p.program_name.len), p.program_name);
+          b2 = bp_append_bytes(push_le32(b1, p.kernel_obs.stdout_bytes.len), p.kernel_obs.stdout_bytes);
           buf' = push_le32(push_le32(b2, p.cranelift_aot_obs.elf_size_bytes), p.llvm_aot_obs.elf_size_bytes);
           max_clif' = imax(max_clif, p.cranelift_aot_obs.elf_size_bytes);
           max_llvm' = imax(max_llvm, p.llvm_aot_obs.elf_size_bytes);

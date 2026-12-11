@@ -6,20 +6,16 @@ struct IotNorm { ok: int, out: Vec(int) }
 
 struct IotTable { status: int, n_rows: int, n_cols: int, fv: Vec(f64), valid: Vec(int) }
 
-
 local iot_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
 local iot_is_finite(x: f64) -> bool = !(x != x) && !(x - x != x - x);
 
-
 local iot_err_tbl(st: int) -> IotTable = IotTable(status: st, n_rows: 0, n_cols: 0, fv: [], valid: []);
 
+local iot_is_ws(b: int) -> bool = b is int[9, 11..=13, 32];
 
-local iot_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 11 || b == 12 || b == 13;
-
-local iot_hex_val(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 {
-  b - 55
-} else if b >= 97 && b <= 102 { b - 87 } else { -1 };
+local iot_hex_val(b: int) -> int = if b is int[48..=57] then b - 48 else if b is int[65..=70] then b
+  - 55 else if b is int[97..=102] then b - 87 else -1;
 
 iot_int_to_f64(n: int) -> f64 {
   neg = n < 0;
@@ -123,7 +119,6 @@ local iot_dec_to_f64(m: int, exp10: int, sig_digs: int) -> f64 {
   }
 }
 
-
 local iot_push_int_ascii(buf: Vec(int), n: int) -> Vec(int) = if n == 0 { buf.push(48) } else {
   neg = n < 0;
   b0 = if neg { buf.push(45) } else { buf };
@@ -179,6 +174,92 @@ local iot_is_infinity_8(bs: Vec(int), s: int) -> bool = iot_gi(bs, s, 0) == 73
   && iot_gi(bs, s + 6, 0) == 116
   && iot_gi(bs, s + 7, 0) == 121;
 
+/// Parses a `0x...` hex integer token from `bs[p0+2..e]` into an [IotTok].
+local iot_parse_hex_tok(bs: Vec(int), p0: int, e: int, neg: bool) -> IotTok {
+  hx = loop st {
+    initial p = p0 + 2;
+    initial .ok = 1;
+    initial .acc = 0;
+    initial .digs = 0;
+    while st < e - (p0 + 2) && p < e && digs <= 16;
+    d = iot_hex_val(iot_gi(bs, p, 0));
+    ok' = if ok != 0 && d >= 0 then 1 else 0;
+    if d >= 0 {
+      acc' = acc * 16 + d;
+    };
+    digs' = digs + 1;
+    p' = p + 1;
+  };
+  hv = iot_dec_to_f64(hx.acc, 0, 20);
+  IotTok(
+    ok: if hx.ok != 0 && hx.digs > 0 && hx.digs <= 16 && iot_is_finite(hv) then 1 else 0,
+    is_null: 0,
+    val: if neg then 0.0 - hv else hv,
+  )
+}
+
+/// Parses an unsigned decimal/scientific float token from `bs[p0..e]` into an [IotTok].
+local iot_parse_dec_tok(bs: Vec(int), p0: int, e: int, neg: bool) -> IotTok {
+  lp = loop st {
+    initial p = p0;
+    initial .ok = if p0 < e then 1 else 0;
+    initial dot = false;
+    initial .mant = 0;
+    initial .digs = 0;
+    initial .sig_d = 0;
+    initial .frac_d = 0;
+    initial .in_e = false;
+    initial .esgn = 1;
+    initial es_seen = false;
+    initial .eval_n = 0;
+    initial .edigs = 0;
+    while st < e - p0 && p < e && ok != 0;
+    b = iot_gi(bs, p, 0);
+    if !in_e {
+      is_d = b is int[48..=57];
+      is_p = b == 46 && !dot;
+      is_e = b is int[69, 101] && digs > 0;
+      d = if is_d then b - 48 else 0;
+      nz_seen = sig_d > 0 || is_d && d != 0;
+      ndigs = if is_d then digs + 1 else digs;
+      if is_d && nz_seen {
+        mant' = mant * 10 + d;
+        sig_d' = sig_d + 1;
+      };
+      if is_d && dot {
+        frac_d' = frac_d + 1;
+      };
+      dot' = dot || is_p;
+      digs' = ndigs;
+      in_e' = is_e;
+      ok' = if ok != 0 && ndigs <= 800 && (is_d || is_p || is_e) then 1 else 0;
+    } else {
+      is_d = b is int[48..=57];
+      is_s = b is int[43, 45] && !es_seen && edigs == 0;
+      if is_s && b == 45 {
+        esgn' = -1;
+      };
+      es_seen' = es_seen || is_s;
+      if is_d && eval_n < 100000 {
+        eval_n' = eval_n * 10 + (b - 48);
+      };
+      if is_d {
+        edigs' = edigs + 1;
+      };
+      ok' = if ok != 0 && (is_d || is_s) then 1 else 0;
+    };
+    p' = p + 1;
+  };
+  exp10 = (if lp.in_e then lp.esgn * lp.eval_n else 0) - lp.frac_d;
+  valid_s = lp.ok != 0 && lp.digs > 0 && (!lp.in_e || lp.edigs > 0);
+  scaled = if valid_s then iot_dec_to_f64(lp.mant, exp10, lp.sig_d) else 1.0 / 0.0;
+  IotTok(
+    ok: if valid_s && iot_is_finite(scaled) then 1 else 0,
+    is_null: 0,
+    val: if neg then 0.0 - scaled else scaled,
+  )
+}
+
 local iot_parse_token_f64(bs: Vec(int), lo: int, hi: int) -> IotTok {
   s0 = loop s {
     initial .p = lo;
@@ -191,9 +272,9 @@ local iot_parse_token_f64(bs: Vec(int), lo: int, hi: int) -> IotTok {
     p' = p - 1;
   }.p;
   qb = iot_gi(bs, s0, 0);
-  hq = e0 - s0 >= 2 && (qb == 34 || qb == 39) && iot_gi(bs, e0 - 1, 0) == qb;
-  s = if hq { s0 + 1 } else { s0 };
-  e = if hq { e0 - 1 } else { e0 };
+  hq = e0 - s0 >= 2 && qb is int[34, 39] && iot_gi(bs, e0 - 1, 0) == qb;
+  s = if hq then s0 + 1 else s0;
+  e = if hq then e0 - 1 else e0;
   len = e - s;
   is_null = len <= 0
     || len == 4
@@ -203,88 +284,14 @@ local iot_parse_token_f64(bs: Vec(int), lo: int, hi: int) -> IotTok {
       && iot_gi(bs, s + 3, 0) == 108
     || len == 3 && iot_gi(bs, s, 0) == 78 && iot_gi(bs, s + 1, 0) == 97 && iot_gi(bs, s + 2, 0) == 78
     || len == 8 && iot_is_infinity_8(bs, s)
-    || len == 9 && (iot_gi(bs, s, 0) == 43 || iot_gi(bs, s, 0) == 45) && iot_is_infinity_8(bs, s + 1);
+    || len == 9 && iot_gi(bs, s, 0) is int[43, 45] && iot_is_infinity_8(bs, s + 1);
   if is_null { IotTok(ok: 1, is_null: 1, val: 0.0) } else {
     b0 = iot_gi(bs, s, 0);
     neg = b0 == 45;
-    p0 = if neg || b0 == 43 { s + 1 } else { s };
-    is_hex = e - p0 >= 3
-      && iot_gi(bs, p0, 0) == 48
-      && (iot_gi(bs, p0 + 1, 0) == 120 || iot_gi(bs, p0 + 1, 0) == 88);
-    if is_hex {
-      hx = loop st {
-        initial p = p0 + 2;
-        initial .ok = 1;
-        initial .acc = 0;
-        initial .digs = 0;
-        while st < e - (p0 + 2) && p < e && digs <= 16;
-        d = iot_hex_val(iot_gi(bs, p, 0));
-        ok' = if ok != 0 && d >= 0 { 1 } else { 0 };
-        acc' = if d >= 0 { acc * 16 + d } else { acc };
-        digs' = digs + 1;
-        p' = p + 1;
-      };
-      hv = iot_dec_to_f64(hx.acc, 0, 20);
-      IotTok(
-        ok: if hx.ok != 0 && hx.digs > 0 && hx.digs <= 16 && iot_is_finite(hv) { 1 } else { 0 },
-        is_null: 0,
-        val: if neg { 0.0 - hv } else { hv },
-      )
-    } else {
-      lp = loop st {
-        initial p = p0;
-        initial .ok = if p0 < e { 1 } else { 0 };
-        initial dot = false;
-        initial .mant = 0;
-        initial .digs = 0;
-        initial .sig_d = 0;
-        initial .frac_d = 0;
-        initial .in_e = false;
-        initial .esgn = 1;
-        initial es_seen = false;
-        initial .eval_n = 0;
-        initial .edigs = 0;
-        while st < e - p0 && p < e && ok != 0;
-        b = iot_gi(bs, p, 0);
-        if !in_e {
-          is_d = b >= 48 && b <= 57;
-          is_p = b == 46 && !dot;
-          is_e = (b == 101 || b == 69) && digs > 0;
-          d = if is_d { b - 48 } else { 0 };
-          nz_seen = sig_d > 0 || is_d && d != 0;
-          ndigs = if is_d { digs + 1 } else { digs };
-          mant' = if is_d && nz_seen { mant * 10 + d } else { mant };
-          sig_d' = if is_d && nz_seen { sig_d + 1 } else { sig_d };
-          frac_d' = if is_d && dot { frac_d + 1 } else { frac_d };
-          dot' = dot || is_p;
-          digs' = ndigs;
-          in_e' = is_e;
-          ok' = if ok != 0 && ndigs <= 800 && (is_d || is_p || is_e) { 1 } else { 0 };
-          p' = p + 1;
-        } else {
-          is_d = b >= 48 && b <= 57;
-          is_s = (b == 43 || b == 45) && !es_seen && edigs == 0;
-          in_e' = true;
-          esgn' = if is_s && b == 45 { -1 } else { esgn };
-          es_seen' = es_seen || is_s;
-          eval_n' = if is_d && eval_n < 100000 { eval_n * 10 + (b - 48) } else { eval_n };
-          edigs' = if is_d { edigs + 1 } else { edigs };
-          ok' = if ok != 0 && (is_d || is_s) { 1 } else { 0 };
-          p' = p + 1;
-        };
-      };
-      exp10 = if lp.in_e { lp.esgn * lp.eval_n } else { 0 } - lp.frac_d;
-      scaled = if lp.ok != 0 && lp.digs > 0 && (!lp.in_e || lp.edigs > 0) {
-        iot_dec_to_f64(lp.mant, exp10, lp.sig_d)
-      } else { 1.0 / 0.0 };
-      IotTok(
-        ok: if lp.ok != 0 && lp.digs > 0 && (!lp.in_e || lp.edigs > 0) && iot_is_finite(scaled) { 1 } else {
-          0
-        },
-        is_null: 0,
-        val: if neg { 0.0 - scaled } else { scaled },
-      )
-    }
+    p0 = if neg || b0 == 43 then s + 1 else s;
+    if e - p0 >= 3 && iot_gi(bs, p0, 0) == 48 && iot_gi(bs, p0 + 1, 0) is int[88, 120] {
+      iot_parse_hex_tok(bs, p0, e, neg)
+    } else { iot_parse_dec_tok(bs, p0, e, neg) }
   }
 }
 
@@ -404,4 +411,3 @@ iot_to_delim_i_impl(
 }
 
 // --- 2. Overflow-Proof 64-bit `ZDF1` Binary Columnar Wire & Fail-Closed Tagged Table Importer ---
-

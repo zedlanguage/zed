@@ -6,17 +6,22 @@ local de_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> de
 
 local de_get_b(xs: [bool], i: int, def: bool) -> bool = xs[i] else #outOfBounds -> def;
 
-local de_cryptosafe_target_ok(t: int) -> bool = t >= 1 && t <= 6 || t == 8;
+local de_cryptosafe_target_ok(t: int) -> bool = t is int[1..=6, 8];
 
 // --- Target Capability Catalog (Aligned with `zed/backend/mlir_llvm/targets.zed`) ---
 
 /// Target execution class classifying local CPU, edge, GPU, and cluster targets.
 type DistTargetClass = #cpuLocal | #wasm | #mcu | #hdl | #gpuRemote | #clusterRemote | #invalidTarget;
 
-dist_target_class(target_id: int) -> DistTargetClass = if target_id >= 1
-  && target_id <= 4 then #cpuLocal else if target_id == 5 || target_id == 6 then #wasm else if target_id == 7
-  || target_id == 8 then #mcu else if target_id == 9 then #hdl else if target_id >= 10
-  && target_id <= 13 then #gpuRemote else if target_id == 14 then #clusterRemote else #invalidTarget;
+dist_target_class(target_id: int) -> DistTargetClass = match target_id {
+  (1 | 2 | 3 | 4) -> #cpuLocal,
+  (5 | 6) -> #wasm,
+  (7 | 8) -> #mcu,
+  9 -> #hdl,
+  (10 | 11 | 12 | 13) -> #gpuRemote,
+  14 -> #clusterRemote,
+  _ -> #invalidTarget,
+};
 
 // Capability bitmask: 1=FS_READ, 2=FS_WRITE, 4=NET, 8=CLOCK, 16=GPU_EXEC, 32=CLUSTER_RPC.
 dist_target_default_caps(target_id: int) -> int = match dist_target_class(target_id) {
@@ -39,8 +44,14 @@ dist_export_policy_check(
   target_id: int,
 ) -> #ok | #grantEscalationDenied | #secretExportDenied {
   cls = dist_target_class(target_id);
-  valid_target = match cls { #invalidTarget -> false, _ -> true };
-  is_offload = match cls { #gpuRemote -> true, #clusterRemote -> true, _ -> false };
+  valid_target = match cls {
+    #invalidTarget -> false,
+    (#cpuLocal | #wasm | #mcu | #hdl | #gpuRemote | #clusterRemote) -> true,
+  };
+  is_offload = match cls {
+    (#gpuRemote | #clusterRemote) -> true,
+    (#cpuLocal | #wasm | #mcu | #hdl | #invalidTarget) -> false,
+  };
   if !valid_target
     || grant_mask < 0
     || grant_mask > 63
@@ -78,18 +89,22 @@ dist_worker_new(
   allowed_caps: int,
 ) -> DistWorkerState | #invalidTarget | #invalidCaps = match dist_target_class(target_profile_id) {
   #invalidTarget -> #invalidTarget,
-  _ -> if allowed_caps < 0 || allowed_caps > 63 then #invalidCaps else DistWorkerState(
-    worker_id:,
-    target_profile_id:,
-    rt_abi_hash:,
-    allowed_caps:,
-    cached_sizes: Map(),
-    cached_count: 0,
-    total_bytes_received: 0,
-    warm_hits: 0,
-    cold_misses: 0,
-    gc_evictions: 0,
-  ),
+  (#cpuLocal | #wasm | #mcu | #hdl | #gpuRemote | #clusterRemote) -> if !(allowed_caps is int[0..=63]) {
+    #invalidCaps
+  } else {
+    DistWorkerState(
+      worker_id:,
+      target_profile_id:,
+      rt_abi_hash:,
+      allowed_caps:,
+      cached_sizes: Map(),
+      cached_count: 0,
+      total_bytes_received: 0,
+      warm_hits: 0,
+      cold_misses: 0,
+      gc_evictions: 0,
+    )
+  },
 };
 
 /// Phase-1 `WantHashes`: returns indices in `closure_hashes` absent from `w.cached_sizes`.
@@ -98,7 +113,7 @@ dist_worker_phase1_want(w: DistWorkerState, closure_hashes: [int]) -> [int] = lo
   initial .out: [int] = [];
   while i < closure_hashes.len;
   h = de_get(closure_hashes, i, 0);
-  present = match w.cached_sizes.get(h) { #notFound -> false, _ -> true };
+  present = match w.cached_sizes.get(h) { #notFound -> false, (is int) -> true };
   out' = if present then out else out.push(i);
   i' = i + 1;
 }.out;
@@ -195,7 +210,7 @@ dist_worker_gc_retain(w: DistWorkerState, retain_hashes: [int]) -> DistWorkerSta
     while i < retain_hashes.len;
     h = de_get(retain_hashes, i, 0);
     present_old = match w.cached_sizes.get(h) { #notFound -> -1, sz -> sz };
-    present_new = match next_m.get(h) { #notFound -> false, _ -> true };
+    present_new = match next_m.get(h) { #notFound -> false, (is int) -> true };
     next_m' = if present_old > 0 && !present_new then next_m.set(h, present_old) else next_m;
     kept' = if present_old > 0 && !present_new then kept + 1 else kept;
     i' = i + 1;

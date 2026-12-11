@@ -289,7 +289,8 @@ x64_emit_cryptosafe_ct_fn(
   []
 } else if expected_tag >= 0 {
   // Compute `r9 = (rdi == expected_tag) ? 1 : 0`, `rdi = rsi`, `rax = default_val`.
-  b0 = x64s_mov_r8_imm([], expected_tag).concat(
+  b0 = x64s_push_bytes(
+    x64s_mov_r8_imm([], expected_tag),
     [76, 57, 199, 65, 15, 148, 193, 77, 15, 182, 201, 72, 137, 247],
   );
   b1 = x64s_mov_rax_imm(b0, default_val);
@@ -308,7 +309,7 @@ x64_emit_cryptosafe_ct_fn(
     out' = x64s_mov_r11_imm(s1, v).push(73).push(15).push(69).push(195);
   }.out;
   // Scrub caller-saved scratch registers (`r8, r9, r10, r11, rdi, rsi`) + `ret`.
-  b2.concat([77, 49, 192, 77, 49, 201, 77, 49, 210, 77, 49, 219, 72, 49, 255, 72, 49, 246, 195])
+  x64s_push_bytes(b2, [77, 49, 192, 77, 49, 201, 77, 49, 210, 77, 49, 219, 72, 49, 255, 72, 49, 246, 195])
 } else {
   b1 = x64s_mov_rax_imm([], default_val);
   n = keys.len;
@@ -323,7 +324,7 @@ x64_emit_cryptosafe_ct_fn(
     out' = x64s_mov_r11_imm(s1, v).push(73).push(15).push(68).push(195);
   }.out;
   // Scrub `r10, r11, rdi` + `ret`.
-  b2.concat([77, 49, 210, 77, 49, 219, 72, 49, 255, 195])
+  x64s_push_bytes(b2, [77, 49, 210, 77, 49, 219, 72, 49, 255, 195])
 };
 
 x64_switch_self_check() -> int {

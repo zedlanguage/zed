@@ -96,8 +96,8 @@ step_ct_var_mem(bytes: [int], op: int, p: int, st: CtBodySt) -> CtBodySt {
         ct_set_glob(s1, gd.value, tv)
       },
     }
-  } else if op >= 40 && op <= 62 {
-    if op == 42 || op == 43 || op == 56 || op == 57 { fail_ct(st) } else {
+  } else if op is int[40..=62] {
+    if op is int[42..=43, 56..=57] { fail_ct(st) } else {
       match decode_uleb32(bytes, p) {
         #lebDecodeError -> fail_ct(st),
         al -> match decode_uleb32(bytes, al.next_pos) {
@@ -133,17 +133,10 @@ step_ct_var_mem(bytes: [int], op: int, p: int, st: CtBodySt) -> CtBodySt {
 }
 
 step_ct_num(op: int, p: int, st: CtBodySt) -> CtBodySt {
-  is_div = op >= 109 && op <= 112 || op >= 127 && op <= 130;
-  is_fp = op >= 91 && op <= 102 || op >= 139 && op <= 166 || op >= 168 && op <= 171 || op >= 174 && op <= 191;
-  is_sh = op >= 116 && op <= 120 || op >= 134 && op <= 138;
-  is_un = op == 69
-    || op == 80
-    || op >= 103 && op <= 105
-    || op >= 121 && op <= 123
-    || op == 167
-    || op == 172
-    || op == 173
-    || op >= 192;
+  is_div = op is int[109..=112, 127..=130];
+  is_fp = op is int[91..=102, 139..=166, 168..=171, 174..=191];
+  is_sh = op is int[116..=120, 134..=138];
+  is_un = op is int[69, 80, 103..=105, 121..=123, 167, 172..=173, 192..];
   if is_div || is_fp { fail_ct(st) } else if is_un {
     (s1, t0) = ct_pop(st with { pos = p });
     ct_push(s1, t0)
@@ -187,14 +180,13 @@ step_ct_gc(bytes: [int], p: int, st: CtBodySt, m: WasmModMeta) -> CtBodySt = mat
   gd -> {
     sub = gd.value;
     q = gd.next_pos;
-    if sub == 6 || sub == 7 || sub >= 11 && sub <= 14 { step_ct_gc_arr(bytes, sub, q, st) } else if sub
-      == 15 {
+    if sub is int[6..=7, 11..=14] { step_ct_gc_arr(bytes, sub, q, st) } else if sub == 15 {
       (s1, rt) = ct_pop(st with { pos = q });
       if rt != 0 then fail_ct(s1) else ct_push(s1, 0)
-    } else if sub == 28 || sub == 29 || sub == 30 {
+    } else if sub is int[28..=30] {
       (s1, t0) = ct_pop(st with { pos = q });
       ct_push(s1, t0)
-    } else if sub == 0 || sub == 1 || sub == 20 || sub == 22 {
+    } else if sub is int[0..=1, 20, 22] {
       match decode_uleb32(bytes, q) {
         #lebDecodeError -> fail_ct(st),
         td -> {
@@ -244,8 +236,7 @@ step_ct_simd(bytes: [int], p: int, st: CtBodySt) -> CtBodySt = match decode_uleb
   sd -> {
     sub = sd.value;
     q = sd.next_pos;
-    if sub == 20 || sub == 33 || sub == 34 || sub >= 239 && sub <= 243 { fail_ct(st) } else if sub == 0
-      || sub == 11 {
+    if sub is int[20, 33..=34, 239..=243] { fail_ct(st) } else if sub == 0 || sub == 11 {
       match decode_uleb32(bytes, q) {
         #lebDecodeError -> fail_ct(st),
         al -> match decode_uleb32(bytes, al.next_pos) {
@@ -271,11 +262,11 @@ step_ct_simd(bytes: [int], p: int, st: CtBodySt) -> CtBodySt = match decode_uleb
       (s1, t1) = ct_pop(st with { pos = q });
       (s2, t0) = ct_pop(s1);
       if t1 != 0 then fail_ct(s2) else ct_push(s2, t0)
-    } else if sub == 78 || sub == 174 || sub == 186 {
+    } else if sub is int[78, 174, 186] {
       (s1, t1) = ct_pop(st with { pos = q });
       (s2, t0) = ct_pop(s1);
       ct_push(s2, bitOr(t0, t1))
-    } else if sub == 15 || sub == 135 || sub == 136 {
+    } else if sub is int[15, 135..=136] {
       (s1, t0) = ct_pop(st with { pos = q });
       ct_push(s1, t0)
     } else if sub == 27 {

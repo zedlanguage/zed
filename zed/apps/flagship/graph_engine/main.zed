@@ -189,18 +189,20 @@ dispatch_cli(args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) = if args
           #invalidArg -> #err("error: invalid dst vertex argument\n"),
           dst -> {
             has_dst = args.len > 6;
-            if algo == "dijkstra" { format_dijkstra(g, src, dst, has_dst) } else if algo == "scc" {
-              #ok(format_scc(g))
-            } else if algo == "topo" { #ok(format_topo(g)) } else if algo == "mst" {
-              #ok(format_mst(g))
-            } else if algo == "pagerank" { #ok(format_pagerank(g)) } else if algo == "all" {
-              match format_dijkstra(g, src, dst, has_dst) {
+            match algo {
+              "dijkstra" -> format_dijkstra(g, src, dst, has_dst),
+              "scc" -> #ok(format_scc(g)),
+              "topo" -> #ok(format_topo(g)),
+              "mst" -> #ok(format_mst(g)),
+              "pagerank" -> #ok(format_pagerank(g)),
+              "all" -> match format_dijkstra(g, src, dst, has_dst) {
                 #err(m) -> #err(m),
                 #ok(d_out) -> #ok(
                   d_out ++ format_scc(g) ++ format_topo(g) ++ format_mst(g) ++ format_pagerank(g),
                 ),
-              }
-            } else { #err("error: unknown algorithm `" ++ algo ++ "`\n") }
+              },
+              _ -> #err("error: unknown algorithm `" ++ algo ++ "`\n"),
+            }
           },
         },
       },
