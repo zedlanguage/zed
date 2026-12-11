@@ -1,0 +1,397 @@
+//! Iterative step handlers for aggregate/call and loop worklist frames in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks; called by
+//! `lower_expr.zed`'s flat worklist driver.
+
+import bytes_util.{gi};
+
+import intern.interner.{interner_resolve_or_empty};
+
+import syntax.ast.{arena_stmt};
+
+import stage1_driver.ir_build.{
+  irb_emit_br_placeholder,
+  irb_emit_jmp_placeholder,
+  irb_open_block,
+  irb_patch_jmp_phi,
+};
+
+import stage1_driver.lower_agg.{finish_call_emit, finish_field_access, finish_tuple_index};
+
+import stage1_driver.lower_ctrl.{
+  alloc_block_params,
+  bind_loop_vars,
+  build_next_loop_vregs,
+  close_loop_exit_block,
+  emit_until_split,
+};
+
+import stage1_driver.lower_frames.{
+  AggVal,
+  BlockStepFrame,
+  CallArgsFrame,
+  LoopBodyFrame,
+  LoopInitFrame,
+  LowerFrame,
+  LowerRo,
+  LowerSt,
+  LowerVal,
+  Machine,
+  RecFieldsFrame,
+  WithUpdsFrame,
+};
+
+import stage1_driver.lower_util.{expect_scalar_vreg, extract_init_target_names, pop_val};
+
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+/// Schedules Form 3 loop tail evaluation (with env restore) or pushes Form 2 exposed [ag].
+local finish_loop_tail(
+  lbf: LoopBodyFrame,
+  ex_st: LowerSt,
+  ag: AggVal,
+  frames: [LowerFrame],
+  vs: [LowerVal],
+) -> Machine = match lbf.tail {
+  #none -> Machine(st: ex_st with { env = lbf.outer_env }, frames:, vals: vs.push(#agg(ag))),
+  tid -> Machine(
+    st: ex_st,
+    frames: frames.push(#restoreEnv(lbf.outer_env)).push(#eval(tid, lbf.in_tail)),
+    vals: vs,
+  ),
+};
+
+/// Advances one call-argument evaluation step for `#callArgs`.
+local step_call_args_next(ro: LowerRo, m: Machine, cf: CallArgsFrame) -> Machine | CompileErr = if cf.idx
+  >= cf.args.len {
+  match finish_call_emit(ro, m.st, cf.callee_name, cf.args, cf.acc_vs, cf.in_tail) {
+    #err(e) -> #err(e),
+    (st2, rv) -> m with { st = st2, vals = m.vals.push(rv) },
+  }
+} else {
+  match cf.args[cf.idx] {
+    #outOfBounds -> err_lower("call arg out of bounds"),
+    arg -> match arg.value {
+      #none -> match arg.label {
+        #none -> err_lower("rest call argument not supported in stage1"),
+        lsym -> {
+          nm = interner_resolve_or_empty(ro.it, lsym);
+          match m.st.env.get(nm) {
+            #val(v) -> m with {
+              frames = m.frames.push(#callArgs(cf with { idx = cf.idx + 1, acc_vs = cf.acc_vs.push(v) })),
+            },
+            _ -> err_check("unresolved punned argument `" ++ nm ++ "`"),
+          }
+        },
+      },
+      eid -> m with {
+        frames = m.frames.push(#callPush(cf with { idx = cf.idx + 1 })).push(#eval(eid, false)),
+      },
+    },
+  }
+};
+
+/// Advances one record-field evaluation step for `#recFields`.
+local step_rec_fields_next(ro: LowerRo, m: Machine, rf: RecFieldsFrame) -> Machine | CompileErr = if rf.idx
+  >= rf.rfields.len { m with { vals = m.vals.push(#agg(AggVal(fields: rf.fm, slots: rf.sl))) } } else {
+  match rf.rfields[rf.idx] {
+    #outOfBounds -> err_lower("record field out of bounds"),
+    entry -> {
+      fnm = interner_resolve_or_empty(ro.it, entry.name);
+      nxt = rf with { idx = rf.idx + 1 };
+      match entry.value {
+        #none -> match m.st.env.get(fnm) {
+          #val(v) -> m with {
+            frames = m.frames.push(#recFields(nxt with { fm = rf.fm.set(fnm, v), sl = rf.sl.push(v) })),
+          },
+          _ -> err_check("unresolved punned record field `" ++ fnm ++ "`"),
+        },
+        eid -> m with { frames = m.frames.push(#recPush(nxt, fnm)).push(#eval(eid, false)) },
+      }
+    },
+  }
+};
+
+/// Steps `with` updates, field access, and tuple index frames.
+local step_with_and_proj(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+  #withBase(upds) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, bv) -> match bv {
+      #agg(ag) -> m with {
+        vals = vs,
+        frames = m.frames.push(#withUpds(WithUpdsFrame(updates: upds, idx: 0, base_ag: ag))),
+      },
+      _ -> err_lower("`with` update requires struct or record receiver"),
+    },
+  },
+  #withUpds(wf) -> if wf.idx >= wf.updates.len { m with { vals = m.vals.push(#agg(wf.base_ag)) } } else {
+    match wf.updates[wf.idx] {
+      #outOfBounds -> err_lower("with update out of bounds"),
+      upd -> if upd.path.len != 1 { err_lower("nested `with` path not supported in stage1") } else {
+        fnm = match upd.path[0] { #outOfBounds -> "", s -> interner_resolve_or_empty(ro.it, s) };
+        m with {
+          frames = m.frames.push(#withPush(wf with { idx = wf.idx + 1 }, fnm)).push(#eval(upd.value, false)),
+        }
+      },
+    }
+  },
+  #withPush(wf, fnm) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> match expect_scalar_vreg(lv, "with update") {
+      #err(e) -> #err(e),
+      v -> {
+        ag2 = wf.base_ag with { fields = wf.base_ag.fields.set(fnm, v) };
+        m with { vals = vs, frames = m.frames.push(#withUpds(wf with { base_ag = ag2 })) }
+      },
+    },
+  },
+  #field(fsym) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> match finish_field_access(ro, lv, fsym) {
+      #err(e) -> #err(e),
+      rv -> m with { vals = vs.push(rv) },
+    },
+  },
+  #index(ix_eid) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> match finish_tuple_index(ro, lv, ix_eid) {
+      #err(e) -> #err(e),
+      rv -> m with { vals = vs.push(rv) },
+    },
+  },
+  _ -> err_lower("internal with/proj dispatch error"),
+};
+
+/// Steps call, tuple, record, `with`, field, and index frames.
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [m]: Active [Machine].
+/// - [frame]: Popped aggregate/call [LowerFrame].
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_agg_call_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+  #callArgs(cf) -> step_call_args_next(ro, m, cf),
+  #callPush(cf) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> match expect_scalar_vreg(lv, "call argument") {
+      #err(e) -> #err(e),
+      v -> m with { vals = vs, frames = m.frames.push(#callArgs(cf with { acc_vs = cf.acc_vs.push(v) })) },
+    },
+  },
+  #tupElems(tf) -> if tf.idx >= tf.elems.len {
+    m with { vals = m.vals.push(#agg(AggVal(fields: Map(), slots: tf.acc_vs))) }
+  } else {
+    eid = gi(tf.elems, tf.idx, -1);
+    m with { frames = m.frames.push(#tupPush(tf with { idx = tf.idx + 1 })).push(#eval(eid, false)) }
+  },
+  #tupPush(tf) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> match expect_scalar_vreg(lv, "tuple element") {
+      #err(e) -> #err(e),
+      v -> m with { vals = vs, frames = m.frames.push(#tupElems(tf with { acc_vs = tf.acc_vs.push(v) })) },
+    },
+  },
+  #recFields(rf) -> step_rec_fields_next(ro, m, rf),
+  #recPush(rf, fnm) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> match expect_scalar_vreg(lv, "record field") {
+      #err(e) -> #err(e),
+      v -> m with {
+        vals = vs,
+        frames = m.frames.push(#recFields(rf with { fm = rf.fm.set(fnm, v), sl = rf.sl.push(v) })),
+      },
+    },
+  },
+  _ -> step_with_and_proj(ro, m, frame),
+};
+
+/// Advances `#loopInit` (evaluating `initial` statements or opening `header_blk`).
+local step_loop_init_frame(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine | CompileErr = if lif.idx
+  >= lif.parts.init_stmts.len {
+  (b1, entry_jmp) = irb_emit_jmp_placeholder(m.st.b);
+  (b2, hdr_blk) = irb_open_block(b1);
+  (b3, hdr_vs) = alloc_block_params(b2, lif.names.len);
+  b4 = irb_patch_jmp_phi(b3, entry_jmp, hdr_blk, hdr_vs, lif.init_vs);
+  lbf = LoopBodyFrame(
+    outer_env: m.st.env,
+    outer_primed: m.st.primed,
+    outer_lvs: m.st.loop_vars,
+    outer_bjs: m.st.break_jmps,
+    outer_bsn: m.st.break_snaps,
+    parts: lif.parts,
+    names: lif.names,
+    hdr_blk:,
+    hdr_vs:,
+    while_br: -1,
+    has_step: lif.has_step,
+    tail: lif.tail,
+    in_tail: lif.in_tail,
+  );
+  hdr_st = LowerSt(
+    b: b4,
+    env: bind_loop_vars(m.st.env, lif.names, hdr_vs),
+    primed: Map(),
+    loop_vars: lif.names,
+    break_jmps: [],
+    break_snaps: [],
+    terminated: false,
+  );
+  match lif.parts.while_cond {
+    #none -> {
+      bf = BlockStepFrame(
+        stmts: lif.parts.body_stmts,
+        idx: 0,
+        exposed: Map(),
+        exp_slots: [],
+        tail: #none,
+        in_tail: false,
+      );
+      m with { st = hdr_st, frames = m.frames.push(#loopBodyDone(lbf)).push(#blockStep(bf)) }
+    },
+    wc -> m with { st = hdr_st, frames = m.frames.push(#loopWhile(lbf)).push(#eval(wc, false)) },
+  }
+} else {
+  sid = gi(lif.parts.init_stmts, lif.idx, -1);
+  nxt = lif with { idx = lif.idx + 1 };
+  match arena_stmt(ro.arena, sid) {
+    #initial(si) -> match extract_init_target_names(ro.it, si.target) {
+      #err(e) -> #err(e),
+      tnames -> m with { frames = m.frames.push(#loopInitPush(nxt, tnames)).push(#eval(si.value, false)) },
+    },
+    _ -> m with { frames = m.frames.push(#loopInit(nxt)) },
+  }
+};
+
+/// Completes `#loopBodyDone` (emitting back-edge or scheduling `until` condition evaluation).
+local step_loop_body_done(m: Machine, lbf: LoopBodyFrame) -> Machine | CompileErr = match pop_val(m) {
+  #err(e) -> #err(e),
+  (vs, _bv) -> {
+    (st_nx, next_vs) = build_next_loop_vregs(m.st, lbf.names, lbf.hdr_vs, lbf.has_step);
+    if st_nx.terminated {
+      (ex_st, _fvs, ag) = close_loop_exit_block(
+        lbf,
+        st_nx.b,
+        -1,
+        next_vs,
+        st_nx.break_jmps,
+        st_nx.break_snaps,
+      );
+      finish_loop_tail(lbf, ex_st, ag, m.frames, vs)
+    } else {
+      match lbf.parts.until_cond {
+        #none -> {
+          (b1, bj) = irb_emit_jmp_placeholder(st_nx.b);
+          b2 = irb_patch_jmp_phi(b1, bj, lbf.hdr_blk, lbf.hdr_vs, next_vs);
+          (ex_st, _fvs, ag) = close_loop_exit_block(
+            lbf,
+            b2,
+            -1,
+            next_vs,
+            st_nx.break_jmps,
+            st_nx.break_snaps,
+          );
+          finish_loop_tail(lbf, ex_st, ag, m.frames, vs)
+        },
+        uc -> {
+          u_st = st_nx with { env = bind_loop_vars(lbf.outer_env, lbf.names, next_vs) };
+          m with {
+            st = u_st,
+            vals = vs,
+            frames = m.frames.push(#loopUntilDone(lbf, next_vs)).push(#eval(uc, false)),
+          }
+        },
+      }
+    }
+  },
+};
+
+/// Steps `loop` lifecycle frames (`#loopInit`, `#loopInitPush`, `#loopWhile`, `#loopBodyDone`,
+/// `#loopUntilDone`).
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [m]: Active [Machine].
+/// - [frame]: Popped loop [LowerFrame].
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_loop_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+  #loopInit(lif) -> step_loop_init_frame(ro, m, lif),
+  #loopInitPush(lif, tnames) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, iv) -> if tnames.len == 1 {
+      match iv {
+        #val(v) -> {
+          nm = tnames[0] else #outOfBounds -> "";
+          lif2 = lif with { names = lif.names.push(nm), init_vs = lif.init_vs.push(v) };
+          m with { vals = vs, frames = m.frames.push(#loopInit(lif2)) }
+        },
+        _ -> err_lower("loop initial value must be scalar"),
+      }
+    } else {
+      match iv {
+        #agg(ag) -> if ag.slots.len < tnames.len { err_lower("multi-initial tuple arity mismatch") } else {
+          app = loop j {
+            initial .ns = lif.names;
+            initial .iv_acc = lif.init_vs;
+            while j < tnames.len;
+            ns' = ns.push(tnames[j] else #outOfBounds -> "");
+            iv_acc' = iv_acc.push(gi(ag.slots, j, 0));
+          };
+          m with {
+            vals = vs,
+            frames = m.frames.push(#loopInit(lif with { names = app.ns, init_vs = app.iv_acc })),
+          }
+        },
+        _ -> err_lower("multi-initial requires tuple initializer"),
+      }
+    },
+  },
+  #loopWhile(lbf) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, wv) -> match expect_scalar_vreg(wv, "while condition") {
+      #err(e) -> #err(e),
+      vc -> {
+        body_blk = m.st.b.block_start.len;
+        (bw1, wbr) = irb_emit_br_placeholder(m.st.b, vc, body_blk);
+        (bw2, _bb) = irb_open_block(bw1);
+        bf = BlockStepFrame(
+          stmts: lbf.parts.body_stmts,
+          idx: 0,
+          exposed: Map(),
+          exp_slots: [],
+          tail: #none,
+          in_tail: false,
+        );
+        m with {
+          st = m.st with { b = bw2 },
+          vals = vs,
+          frames = m.frames.push(#loopBodyDone(lbf with { while_br = wbr })).push(#blockStep(bf)),
+        }
+      },
+    },
+  },
+  #loopBodyDone(lbf) -> step_loop_body_done(m, lbf),
+  #loopUntilDone(lbf, next_vs) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, uv) -> match expect_scalar_vreg(uv, "until condition") {
+      #err(e) -> #err(e),
+      v_stop -> {
+        (b_after, u_jmp) = emit_until_split(m.st.b, v_stop, lbf.hdr_blk, lbf.hdr_vs, next_vs);
+        (ex_st, _fvs, ag) = close_loop_exit_block(
+          lbf,
+          b_after,
+          u_jmp,
+          next_vs,
+          m.st.break_jmps,
+          m.st.break_snaps,
+        );
+        finish_loop_tail(lbf, ex_st, ag, m.frames, vs)
+      },
+    },
+  },
+  #restoreEnv(saved_env) -> m with { st = m.st with { env = saved_env } },
+  _ -> err_lower("internal loop dispatch error"),
+};

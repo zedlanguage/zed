@@ -1,0 +1,255 @@
+//! Operator tables, `@cryptosafe` purity predicates, and binding/lookup helpers for iterative AST-to-Low-ZIR
+//! lowering in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
+
+import bytes_util.{gi};
+
+import inst.{CC_E, CC_G, CC_GE, CC_L, CC_LE, CC_NE};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import ir.{IR_ADD, IR_DIV, IR_MOD, IR_MUL, IR_SUB};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{BinOp, CallArg};
+
+import syntax.ast.gen.{primed_base_of};
+
+import syntax.ast.gen_keys.{InitTarget};
+
+import syntax.ast.ids.{ExprId};
+
+import stage1_driver.lower_frames.{LowerRo, LowerSt, LowerVal, Machine};
+
+import stage1_driver.types.{CompileErr, err_lower};
+
+/// Pops the top [LowerVal] from [m], returning `(rest_vals, val)` or `#err`.
+///
+/// ## Params
+/// - [m]: Active [Machine].
+///
+/// ## Returns
+/// `(remaining_vals, popped_val)` or fail-closed [CompileErr].
+pop_val(m: Machine) -> ([LowerVal], LowerVal) | CompileErr = match m.vals.pop() {
+  #empty -> err_lower("internal value stack underflow"),
+  pair -> pair,
+};
+
+/// Extracts the scalar vreg ID from [val], failing closed on aggregates or `#term`.
+///
+/// ## Params
+/// - [val]: Candidate [LowerVal].
+/// - [ctx_msg]: Context label included in diagnostics.
+///
+/// ## Returns
+/// Scalar SSA vreg ID or [CompileErr].
+expect_scalar_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match val {
+  #val(v) -> v,
+  #agg(_) -> err_lower("expected scalar value in " ++ ctx_msg),
+  #term -> err_lower("unexpected terminated branch value in " ++ ctx_msg),
+};
+
+/// Maps an integer arithmetic `BinOp` to its Low-ZIR opcode, or `-1` if not arithmetic.
+///
+/// ## Params
+/// - [op]: Surface binary operator.
+///
+/// ## Returns
+/// Low-ZIR opcode (`IR_ADD..IR_MOD`) or `-1`.
+bin_op_to_arith_ir(op: BinOp) -> int = match op {
+  #add -> IR_ADD,
+  #sub -> IR_SUB,
+  #mul -> IR_MUL,
+  #div -> IR_DIV,
+  #intDiv -> IR_DIV,
+  #mod -> IR_MOD,
+  _ -> -1,
+};
+
+/// Maps a comparison `BinOp` to its x86-64 condition code (`CC_*`), or `-1` if not a comparison.
+///
+/// ## Params
+/// - [op]: Surface binary operator.
+///
+/// ## Returns
+/// Condition code (`CC_E..CC_GE`) or `-1`.
+bin_op_to_cmp_cc(op: BinOp) -> int = match op {
+  #eq -> CC_E,
+  #ne -> CC_NE,
+  #lt -> CC_L,
+  #le -> CC_LE,
+  #gt -> CC_G,
+  #ge -> CC_GE,
+  _ -> -1,
+};
+
+/// Returns `true` iff builtin call [name] is a pure constant-time bitwise operator.
+///
+/// ## Params
+/// - [name]: Surface callee name.
+///
+/// ## Returns
+/// `true` iff [name] lowers directly to a single DOIT-safe bitwise Low-ZIR instruction.
+is_pure_bitwise_builtin(name: Utf8String) -> bool = name == "bitAnd"
+  || name == "bitOr"
+  || name == "bitXor"
+  || name == "shl"
+  || name == "shr";
+
+/// Pushes all value expressions of [args] onto worklist [stack].
+local push_call_arg_exprs(stack: [ExprId], args: [CallArg]) -> [ExprId] = loop k {
+  initial .s = stack;
+  while k < args.len;
+  s' = match args[k] { #outOfBounds -> s, arg -> match arg.value { #none -> s, v -> s.push(v) } };
+}.s;
+
+/// Iteratively checks whether expression [root] is strictly pure, call-free, loop-free, and div-free so that
+/// a `@cryptosafe` `if` expression may safely flatten into branchless `IR_SELECT` (`cmovne`).
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner for callee names.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// `true` iff [root] contains only pure constant-time scalar operations.
+is_pure_ct_expr(arena: AstArena, it: StringInterner, root: ExprId) -> bool = loop {
+  initial stack: [ExprId] = [root];
+  initial .ok = true;
+  while stack.len > 0 && ok;
+  popped = stack.pop();
+  step = match popped {
+    #empty -> (stack, ok),
+    (rest, eid) -> match arena_expr(arena, eid) {
+      #int(_) -> (rest, ok),
+      #bool(_) -> (rest, ok),
+      #name(_) -> (rest, ok),
+      #unary(u) -> (rest.push(u.operand), ok),
+      #binary(bin) -> {
+        bad_div = match bin.op { #div -> true, #intDiv -> true, #mod -> true, #pow -> true, _ -> false };
+        if bad_div then (rest, false) else (rest.push(bin.lhs).push(bin.rhs), ok)
+      },
+      #if(ife) -> match ife.else_branch {
+        #none -> (rest, false),
+        eb -> (rest.push(ife.cond).push(ife.then_branch).push(eb), ok),
+      },
+      #block(blk) -> if blk.stmts.len == 0 {
+        match blk.tail { #none -> (rest, false), tid -> (rest.push(tid), ok) }
+      } else { (rest, false) },
+      #call(c) -> match arena_expr(arena, c.callee) {
+        #name(sym) -> if is_pure_bitwise_builtin(interner_resolve_or_empty(it, sym)) && c.args.len == 2 {
+          (push_call_arg_exprs(rest, c.args), ok)
+        } else { (rest, false) },
+        _ -> (rest, false),
+      },
+      #field(f) -> (rest.push(f.receiver), ok),
+      #index(ix) -> (rest.push(ix.receiver).push(ix.index), ok),
+      _ -> (rest, false),
+    },
+  };
+  (stack', ok') = step;
+}.ok;
+
+/// Looks up the current vreg of loop variable [name] (pending primed update first, else lexical env).
+///
+/// ## Params
+/// - [env]: Lexical environment.
+/// - [primed]: Pending primed-update map.
+/// - [name]: Unprimed loop state variable name.
+///
+/// ## Returns
+/// Current SSA vreg ID for [name], or `-1` if missing.
+lookup_loop_var(
+  env: Map(Utf8String, LowerVal),
+  primed: Map(Utf8String, int),
+  name: Utf8String,
+) -> int = match primed.get(name) { #notFound -> match env.get(name) { #val(v) -> v, _ -> -1 }, v -> v };
+
+/// Snapshots the current vreg ID of every variable in `st.loop_vars` in deterministic order.
+///
+/// ## Params
+/// - [st]: Active [LowerSt].
+///
+/// ## Returns
+/// Ordered vreg vector matching `st.loop_vars`.
+snapshot_loop_vars(st: LowerSt) -> [int] = loop k {
+  initial .out: [int] = [];
+  while k < st.loop_vars.len;
+  lv = st.loop_vars[k] else #outOfBounds -> "";
+  out' = out.push(lookup_loop_var(st.env, st.primed, lv));
+}.out;
+
+/// Binds statement binding [targets] against lowered [val], routing `x'` into `st.primed`.
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [st]: Active [LowerSt].
+/// - [targets]: Binding target list.
+/// - [val]: Lowered initializer [LowerVal].
+///
+/// ## Returns
+/// Updated [LowerSt] or [CompileErr].
+bind_stmt_targets(ro: LowerRo, st: LowerSt, targets: [BindTarget], val: LowerVal) -> LowerSt | CompileErr {
+  if targets.len == 1 {
+    match targets[0] {
+      #outOfBounds -> st,
+      #wild -> st,
+      #name(sym) -> {
+        nm = interner_resolve_or_empty(ro.it, sym);
+        match primed_base_of(nm) {
+          #none -> st with { env = st.env.set(nm, val) },
+          base -> match val {
+            #val(v) -> st with { primed = st.primed.set(base, v) },
+            _ -> err_lower("primed update `" ++ nm ++ "` requires scalar value"),
+          },
+        }
+      },
+    }
+  } else {
+    match val {
+      #agg(ag) -> if ag.slots.len < targets.len { err_lower("tuple destructuring arity mismatch") } else {
+        loop k {
+          initial .cur = st;
+          while k < targets.len;
+          v = gi(ag.slots, k, 0);
+          cur' = match targets[k] {
+            #outOfBounds -> cur,
+            #wild -> cur,
+            #name(sym) -> {
+              nm = interner_resolve_or_empty(ro.it, sym);
+              match primed_base_of(nm) {
+                #none -> cur with { env = cur.env.set(nm, #val(v)) },
+                base -> cur with { primed = cur.primed.set(base, v) },
+              }
+            },
+          };
+        }.cur
+      },
+      _ -> err_lower("multi-target binding requires tuple/aggregate value"),
+    }
+  }
+}
+
+/// Extracts single-variable or multi-variable `initial` target names from [target].
+///
+/// ## Params
+/// - [it]: Interner for target names.
+/// - [target]: Parsed `InitTarget`.
+///
+/// ## Returns
+/// Ordered variable names or [CompileErr] for unsupported keyed boundaries.
+extract_init_target_names(it: StringInterner, target: InitTarget) -> [Utf8String]
+  | CompileErr = match target {
+  #typed(t) -> [interner_resolve_or_empty(it, t.name)],
+  #names(ns) -> loop k {
+    initial .out: [Utf8String] = [];
+    while k < ns.len;
+    out' = match ns[k] { #outOfBounds -> out, sym -> out.push(interner_resolve_or_empty(it, sym)) };
+  }.out,
+  #frameBoundary(_) -> err_lower("negative frame boundaries are not supported in stage1"),
+  #indexed(_) -> err_lower("indexed initial boundaries are not supported in stage1"),
+};

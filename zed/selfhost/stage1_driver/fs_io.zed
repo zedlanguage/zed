@@ -1,0 +1,162 @@
+//! Operating-system file I/O boundary for `zed/selfhost/stage1_driver/`: UTF-8 source reading via Zed's
+//! `port(Fs)` `readFile` and raw binary ELF64 `.o` emission via ISO C11/POSIX `libc` (`@foreign("c")`).
+//!
+//! Isolated impure boundary (`grants`: `fs, foreign(c)`). Every allocated C buffer and file descriptor is
+//! deterministically released on both success and failure paths.
+
+@foreign("c", "malloc")
+c_malloc: (n: i64) -> i64 | #lost;
+
+@foreign("c", "free")
+c_free: (p: i64) -> () | #lost;
+
+@foreign("c", "memset")
+c_memset: (dst: i64, val: i32, n: i64) -> i64 | #lost;
+
+@foreign("c", "creat")
+c_creat: (path: i64, mode: i32) -> i32 | #lost;
+
+@foreign("c", "write")
+c_write: (fd: i32, buf: i64, count: i64) -> i64 | #lost;
+
+@foreign("c", "close")
+c_close: (fd: i32) -> i32 | #lost;
+
+/// Reads a UTF-8 `.zed` source file at [path] using Zed's capability-gated `port(Fs)` (`readFile`).
+///
+/// ## Params
+/// - [path]: Filesystem path to read.
+///
+/// ## Returns
+/// UTF-8 file contents, or `#ioErr(reason)` fail-closed.
+read_source_file(path: Utf8String) -> Utf8String | #ioErr(Utf8String) = match readFile(path) {
+  #notFound -> #ioErr("file not found: " ++ path),
+  #permissionDenied -> #ioErr("permission denied reading: " ++ path),
+  #invalidUtf8 -> #ioErr("invalid UTF-8 in source file: " ++ path),
+  #ioError -> #ioErr("I/O error reading: " ++ path),
+  #timeout -> #ioErr("timed out reading: " ++ path),
+  text -> text,
+};
+
+/// Returns `true` iff [path] is non-empty and contains no interior NUL byte (`0`).
+local path_is_c_safe(path: Utf8String) -> bool {
+  blen = path.byte_len;
+  if blen <= 0 { false } else {
+    loop i {
+      initial .ok = true;
+      while i < blen && ok;
+      b = path.byte_at(i) else #outOfBounds -> 0;
+      if b == 0 {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Narrows an arbitrary `int` [x] into the C11 signed 64-bit integer range (`i64`).
+///
+/// ## Params
+/// - [x]: Candidate integer value.
+///
+/// ## Returns
+/// [x] narrowed to `i64`, or `0` if out of range.
+local clamp_i64(x: int) -> i64 = if x >= -9223372036854775807 && x <= 9223372036854775807 then x else 0;
+
+/// Allocates a NUL-terminated C string copy of [path] in heap memory (`0` on allocation failure).
+local alloc_c_string(path: Utf8String) -> i64 {
+  blen = path.byte_len;
+  sz = clamp_i64(blen + 1);
+  if sz <= 0 { 0 } else {
+    ptr = c_malloc(sz) else #lost -> 0;
+    if ptr == 0 { 0 } else {
+      st = loop i {
+        initial .ok = true;
+        while i < blen && ok;
+        b = path.byte_at(i) else #outOfBounds -> 0;
+        dst = clamp_i64(ptr + i);
+        r = c_memset(dst, b, 1) else #lost -> 0;
+        if r == 0 {
+          ok' = false;
+        };
+      };
+      if !st.ok {
+        _ = c_free(ptr) else #lost -> ();
+        0
+      } else {
+        nul_dst = clamp_i64(ptr + blen);
+        _ = c_memset(nul_dst, 0, 1) else #lost -> 0;
+        ptr
+      }
+    }
+  }
+}
+
+/// Allocates a contiguous C byte buffer initialized from [bytes] (`0` on allocation failure).
+local alloc_c_bytes(bytes: [int[0..=255]]) -> i64 {
+  n = bytes.len;
+  sz = clamp_i64(if n > 0 then n else 1);
+  if sz <= 0 { 0 } else {
+    ptr = c_malloc(sz) else #lost -> 0;
+    if ptr == 0 { 0 } else {
+      st = loop i {
+        initial .ok = true;
+        while i < n && ok;
+        b = bytes[i] else #outOfBounds -> 0;
+        dst = clamp_i64(ptr + i);
+        r = c_memset(dst, b, 1) else #lost -> 0;
+        if r == 0 {
+          ok' = false;
+        };
+      };
+      if !st.ok {
+        _ = c_free(ptr) else #lost -> ();
+        0
+      } else { ptr }
+    }
+  }
+}
+
+/// Writes all [len] bytes from C buffer [buf_ptr] into POSIX descriptor [fd], handling short writes.
+local write_all_fd(fd: i32, buf_ptr: i64, len: int) -> bool = loop {
+  initial off = 0;
+  initial .ok = true;
+  while off < len && ok;
+  src = clamp_i64(buf_ptr + off);
+  rem = clamp_i64(len - off);
+  nw = c_write(fd, src, rem) else #lost -> -1;
+  if nw <= 0 {
+    ok' = false;
+  } else {
+    off' = off + nw;
+  };
+}.ok;
+
+/// Writes raw binary bytes [bytes] (such as an ELF64 `.o` file) to [path] with mode `0644`.
+///
+/// ## Params
+/// - [path]: Destination filesystem path.
+/// - [bytes]: Raw byte payload (`0..=255`).
+///
+/// ## Returns
+/// `#ok` on full durable write and clean `close`, or `#ioErr(reason)` fail-closed.
+write_binary_file(path: Utf8String, bytes: [int[0..=255]]) -> #ok | #ioErr(Utf8String) {
+  if !path_is_c_safe(path) { #ioErr("invalid output path") } else {
+    pbuf = alloc_c_string(path);
+    if pbuf == 0 { #ioErr("failed to allocate output path buffer") } else {
+      fd = c_creat(pbuf, 420) else #lost -> -1;
+      _ = c_free(pbuf) else #lost -> ();
+      if fd < 0 { #ioErr("failed to create output file: " ++ path) } else {
+        dbuf = alloc_c_bytes(bytes);
+        if dbuf == 0 {
+          _ = c_close(fd) else #lost -> -1;
+          #ioErr("failed to allocate output data buffer")
+        } else {
+          wrote = write_all_fd(fd, dbuf, bytes.len);
+          _ = c_free(dbuf) else #lost -> ();
+          closed = c_close(fd) else #lost -> -1;
+          if wrote && closed == 0 { #ok } else { #ioErr("failed writing output file: " ++ path) }
+        }
+      }
+    }
+  }
+}

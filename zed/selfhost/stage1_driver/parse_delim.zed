@@ -1,0 +1,228 @@
+//! Iterative parser step handlers for operators, parentheses/tuples, arrays, records, calls, indexing, and
+//! `with` updates in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
+
+import span.types.{Span};
+
+import syntax.ast.expr.{ExprBinary, ExprCall, ExprIndex, ExprUnary, ExprWith};
+
+import syntax.ast.expr_ops.{CallArg, FieldUpdate, RecordField};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.token.{tok_describe};
+
+import stage1_driver.parse_core.{fp_bump, fp_cur, fp_merge, fp_span, fp_tok_at};
+
+import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, pop_expr};
+
+import stage1_driver.types.{CompileErr, err_parse};
+
+/// Steps `#mkIndex`, `#withNext`, and `#withPush` frames.
+local step_with_index(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
+  #mkIndex(recv, sp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, ix) -> match fp_cur(m.p) {
+      #rBracket -> emit_expr(
+        m with { p = fp_bump(m.p), exprs = es },
+        #index(ExprIndex(receiver: recv, index: ix)),
+        fp_merge(sp, fp_span(m.p)),
+      ),
+      k -> err_parse("expected `]` after index, found `" ++ tok_describe(k) ++ "`"),
+    },
+  },
+  #withNext(recv, sp, acc) -> match fp_cur(m.p) {
+    #rBrace -> emit_expr(
+      m with { p = fp_bump(m.p) },
+      #with(ExprWith(base: recv, updates: acc)),
+      fp_merge(sp, fp_span(m.p)),
+    ),
+    #ident(fnm) -> {
+      p1 = fp_bump(m.p);
+      match fp_cur(p1) {
+        #eq -> m with {
+          p = fp_bump(p1),
+          frames = m.frames.push(#withPush(recv, sp, acc, fnm)).push(#expr(1, false)),
+        },
+        k -> err_parse("expected `=` in `with` update, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+    k -> err_parse("expected field name or `}` in `with`, found `" ++ tok_describe(k) ++ "`"),
+  },
+  #withPush(recv, sp, acc, fnm) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, uv) -> {
+      acc2 = acc.push(FieldUpdate(path: [fnm], value: uv, span: sp));
+      p1 = match fp_cur(m.p) { #comma -> fp_bump(m.p), _ -> m.p };
+      m with { p = p1, exprs = es, frames = m.frames.push(#withNext(recv, sp, acc2)) }
+    },
+  },
+  _ -> err_parse("internal parser call/with dispatch error"),
+};
+
+/// Steps `#callNext`, `#callPush`, `#mkIndex`, `#withNext`, and `#withPush` frames.
+local step_call_and_with(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
+  #callNext(recv, sp, acc) -> match fp_cur(m.p) {
+    #rParen -> emit_expr(
+      m with { p = fp_bump(m.p) },
+      #call(ExprCall(callee: recv, args: acc)),
+      fp_merge(sp, fp_span(m.p)),
+    ),
+    #ident(lsym) -> if match fp_tok_at(m.p, 1).kind { #colon -> true, _ -> false } {
+      asp = fp_span(m.p);
+      p2 = fp_bump(fp_bump(m.p));
+      match fp_cur(p2) {
+        #comma -> m with {
+          p = fp_bump(p2),
+          frames = m.frames.push(
+            #callNext(recv, sp, acc.push(CallArg(label: lsym, value: #none, span: asp))),
+          ),
+        },
+        #rParen -> emit_expr(
+          m with { p = fp_bump(p2) },
+          #call(ExprCall(callee: recv, args: acc.push(CallArg(label: lsym, value: #none, span: asp)))),
+          fp_merge(sp, fp_span(p2)),
+        ),
+        _ -> m with {
+          p = p2,
+          frames = m.frames.push(#callPush(recv, sp, acc, lsym, asp)).push(#expr(1, false)),
+        },
+      }
+    } else {
+      m with { frames = m.frames.push(#callPush(recv, sp, acc, #none, fp_span(m.p))).push(#expr(1, false)) }
+    },
+    _ -> m with {
+      frames = m.frames.push(#callPush(recv, sp, acc, #none, fp_span(m.p))).push(#expr(1, false)),
+    },
+  },
+  #callPush(recv, sp, acc, lbl, asp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, av) -> {
+      acc2 = acc.push(CallArg(label: lbl, value: av, span: asp));
+      match fp_cur(m.p) {
+        #comma -> m with { p = fp_bump(m.p), exprs = es, frames = m.frames.push(#callNext(recv, sp, acc2)) },
+        #rParen -> emit_expr(
+          m with { p = fp_bump(m.p), exprs = es },
+          #call(ExprCall(callee: recv, args: acc2)),
+          fp_merge(sp, fp_span(m.p)),
+        ),
+        k -> err_parse("expected `,` or `)` in call, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+  },
+  _ -> step_with_index(m, frame),
+};
+
+/// Steps `#recNext` and `#recPush` record-literal frames.
+local step_rec_frames(m: PMach, sp: Span, acc: [RecordField]) -> PMach | CompileErr = match fp_cur(m.p) {
+  #rBrace -> emit_expr(m with { p = fp_bump(m.p) }, #record(acc), fp_merge(sp, fp_span(m.p))),
+  #ident(fnm) -> {
+    fsp = fp_span(m.p);
+    p1 = fp_bump(m.p);
+    match fp_cur(p1) {
+      #colon -> {
+        p2 = fp_bump(p1);
+        match fp_cur(p2) {
+          #comma -> m with {
+            p = fp_bump(p2),
+            frames = m.frames.push(#recNext(sp, acc.push(RecordField(name: fnm, value: #none, span: fsp)))),
+          },
+          #rBrace -> emit_expr(
+            m with { p = fp_bump(p2) },
+            #record(acc.push(RecordField(name: fnm, value: #none, span: fsp))),
+            fp_merge(sp, fp_span(p2)),
+          ),
+          _ -> m with { p = p2, frames = m.frames.push(#recPush(sp, acc, fnm, fsp)).push(#expr(1, false)) },
+        }
+      },
+      k -> err_parse("expected `:` after record field, found `" ++ tok_describe(k) ++ "`"),
+    }
+  },
+  k -> err_parse("expected record field or `}`, found `" ++ tok_describe(k) ++ "`"),
+};
+
+/// Steps operator, tuple, array, record, call, index, and `with` accumulation frames.
+///
+/// ## Params
+/// - [m]: Active [PMach].
+/// - [frame]: Popped delimiter/operator [PFrame].
+///
+/// ## Returns
+/// Updated [PMach] or fail-closed [CompileErr].
+step_delim_frames(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
+  #mkUnary(op, sp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, opnd) -> emit_expr(m with { exprs = es }, #unary(ExprUnary(op:, operand: opnd)), sp),
+  },
+  #mkBin(op, lhs, sp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, rhs) -> emit_expr(m with { exprs = es }, #binary(ExprBinary(op:, lhs:, rhs:)), sp),
+  },
+  #parenItem(sp, acc, saw_comma) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, elem) -> {
+      acc2 = acc.push(elem);
+      match fp_cur(m.p) {
+        #comma -> {
+          p1 = fp_bump(m.p);
+          match fp_cur(p1) {
+            #rParen -> emit_expr(
+              m with { p = fp_bump(p1), exprs = es },
+              #tuple(acc2),
+              fp_merge(sp, fp_span(p1)),
+            ),
+            _ -> m with {
+              p = p1,
+              exprs = es,
+              frames = m.frames.push(#parenItem(sp, acc2, true)).push(#expr(1, false)),
+            },
+          }
+        },
+        #rParen -> if saw_comma {
+          emit_expr(m with { p = fp_bump(m.p), exprs = es }, #tuple(acc2), fp_merge(sp, fp_span(m.p)))
+        } else { m with { p = fp_bump(m.p), exprs = es.push(elem) } },
+        k -> err_parse("expected `,` or `)`, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+  },
+  #arrItem(sp, acc) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, elem) -> {
+      acc2 = acc.push(elem);
+      match fp_cur(m.p) {
+        #comma -> {
+          p1 = fp_bump(m.p);
+          match fp_cur(p1) {
+            #rBracket -> emit_expr(
+              m with { p = fp_bump(p1), exprs = es },
+              #array(acc2),
+              fp_merge(sp, fp_span(p1)),
+            ),
+            _ -> m with {
+              p = p1,
+              exprs = es,
+              frames = m.frames.push(#arrItem(sp, acc2)).push(#expr(1, false)),
+            },
+          }
+        },
+        #rBracket -> emit_expr(
+          m with { p = fp_bump(m.p), exprs = es },
+          #array(acc2),
+          fp_merge(sp, fp_span(m.p)),
+        ),
+        k -> err_parse("expected `,` or `]`, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+  },
+  #recNext(sp, acc) -> step_rec_frames(m, sp, acc),
+  #recPush(sp, acc, fnm, fsp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, fv) -> {
+      acc2 = acc.push(RecordField(name: fnm, value: fv, span: fsp));
+      p1 = match fp_cur(m.p) { #comma -> fp_bump(m.p), _ -> m.p };
+      m with { p = p1, exprs = es, frames = m.frames.push(#recNext(sp, acc2)) }
+    },
+  },
+  _ -> step_call_and_with(m, frame),
+};

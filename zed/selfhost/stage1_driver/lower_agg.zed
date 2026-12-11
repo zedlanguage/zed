@@ -1,0 +1,166 @@
+//! Strictly non-recursive leaf helpers for scalarized structs, records, tuples, field access, and
+//! direct/tail/bitwise call emission in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks; invoked by the
+//! iterative worklist machine in `lower_expr.zed`.
+
+import bytes_util.{gi};
+
+import intern.interner.{SymId, interner_resolve_or_empty};
+
+import ir.{IR_AND, IR_CALL, IR_OR, IR_SAR, IR_SHL, IR_TAIL_CALL, IR_XOR, TY_I64};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import stage1_driver.ir_build.{irb_close_block, irb_emit, irb_push_call_args};
+
+import stage1_driver.lower_frames.{AggVal, LowerRo, LowerSt, LowerVal};
+
+import stage1_driver.lower_util.{is_pure_bitwise_builtin};
+
+import stage1_driver.types.{
+  CompileErr,
+  StructLayout,
+  empty_fn_sig,
+  empty_struct_layout,
+  err_check,
+  err_lower,
+  parse_int_lit,
+};
+
+/// Finishes a struct constructor call `StructName(...)` from evaluated argument vregs [vals].
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [sl]: Resolved [StructLayout].
+/// - [args]: Parsed call arguments.
+/// - [vals]: Evaluated scalar vreg IDs matching [args].
+///
+/// ## Returns
+/// Scalarized `#agg(...)` or fail-closed [CompileErr].
+finish_struct_ctor(ro: LowerRo, sl: StructLayout, args: [CallArg], vals: [int]) -> LowerVal | CompileErr {
+  if args.len != sl.fields.len { err_check("wrong field count constructing `" ++ sl.name ++ "`") } else {
+    built = loop k {
+      initial .fm: Map(Utf8String, int) = Map();
+      initial .err: CompileErr | #none = #none;
+      while k < args.len && match err { #none -> true, _ -> false };
+      v = gi(vals, k, 0);
+      fname = match args[k] {
+        #outOfBounds -> "",
+        a -> match a.label {
+          #none -> sl.fields[k] else #outOfBounds -> "",
+          lsym -> interner_resolve_or_empty(ro.it, lsym),
+        },
+      };
+      if !sl.field_index.contains(fname) {
+        err' = err_check("unknown field `" ++ fname ++ "` on struct `" ++ sl.name ++ "`");
+      } else {
+        fm' = fm.set(fname, v);
+      };
+    };
+    match built.err {
+      #none -> {
+        ordered = loop k {
+          initial .out: [int] = [];
+          while k < sl.fields.len;
+          fnm = sl.fields[k] else #outOfBounds -> "";
+          out' = out.push(built.fm.get(fnm) else #notFound -> 0);
+        }.out;
+        #agg(AggVal(fields: built.fm, slots: ordered))
+      },
+      e -> e,
+    }
+  }
+}
+
+/// Completes a direct function call, tail call (`IR_TAIL_CALL`), bitwise builtin, or struct constructor once
+/// all argument vregs [avs] have been evaluated.
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [st]: Active [LowerSt].
+/// - [cname]: Surface callee name.
+/// - [args]: Original `CallArg` list (for struct field labels).
+/// - [avs]: Evaluated scalar argument vregs.
+/// - [in_tail]: `true` when in strict function tail-return position.
+///
+/// ## Returns
+/// Pair `(updated_st, call_result_val)` or fail-closed [CompileErr].
+finish_call_emit(ro: LowerRo, st: LowerSt, cname: Utf8String, args: [CallArg], avs: [int], in_tail: bool) -> (
+  LowerSt,
+  LowerVal,
+)
+  | CompileErr = if is_pure_bitwise_builtin(cname) {
+  if avs.len != 2 { err_check("bitwise builtin `" ++ cname ++ "` expects 2 arguments") } else {
+    op = if cname == "bitAnd" then IR_AND else if cname == "bitOr" then IR_OR else if cname
+      == "bitXor" then IR_XOR else if cname == "shl" then IR_SHL else IR_SAR;
+    (b1, out) = irb_emit(st.b, op, TY_I64, gi(avs, 0, 0), gi(avs, 1, 0), 0, 0, 0);
+    (st with { b = b1 }, #val(out))
+  }
+} else {
+  match ro.mod_env.struct_by_name.get(cname) {
+    #notFound -> match ro.mod_env.fn_by_name.get(cname) {
+      #notFound -> err_check("unresolved function `" ++ cname ++ "`"),
+      fidx -> {
+        sig = ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig();
+        if avs.len != sig.arity { err_check("wrong arity calling `" ++ cname ++ "`") } else {
+          (b1, astart, alen) = irb_push_call_args(st.b, avs);
+          if in_tail && !ro.is_cryptosafe && alen <= 6 {
+            (b2, _tid) = irb_emit(b1, IR_TAIL_CALL, TY_I64, fidx, astart, alen, 0, 0);
+            (st with { b = irb_close_block(b2), terminated = true }, #term)
+          } else {
+            (b2, cid) = irb_emit(b1, IR_CALL, TY_I64, fidx, astart, alen, 0, 0);
+            (st with { b = b2 }, #val(cid))
+          }
+        }
+      },
+    },
+    sidx -> {
+      sl = ro.mod_env.structs[sidx] else #outOfBounds -> empty_struct_layout();
+      match finish_struct_ctor(ro, sl, args, avs) { #err(e) -> #err(e), av -> (st, av) }
+    },
+  }
+};
+
+/// Projects named field [field_sym] from scalarized aggregate [lv].
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [lv]: Evaluated receiver [LowerVal].
+/// - [field_sym]: Field name `SymId`.
+///
+/// ## Returns
+/// `#val(field_vreg)` or fail-closed [CompileErr].
+finish_field_access(ro: LowerRo, lv: LowerVal, field_sym: SymId) -> LowerVal | CompileErr = match lv {
+  #agg(ag) -> {
+    fnm = interner_resolve_or_empty(ro.it, field_sym);
+    match ag.fields.get(fnm) { #notFound -> err_check("unknown field `" ++ fnm ++ "`"), v -> #val(v) }
+  },
+  _ -> err_lower("field access requires struct, record, or loop result"),
+};
+
+/// Projects constant integer slot [index_eid] from scalarized tuple [lv].
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [lv]: Evaluated tuple receiver [LowerVal].
+/// - [index_eid]: Constant integer index expression handle.
+///
+/// ## Returns
+/// `#val(slot_vreg)` or fail-closed [CompileErr].
+finish_tuple_index(ro: LowerRo, lv: LowerVal, index_eid: ExprId) -> LowerVal | CompileErr = match lv {
+  #agg(ag) -> match arena_expr(ro.arena, index_eid) {
+    #int(sym) -> match parse_int_lit(interner_resolve_or_empty(ro.it, sym)) {
+      #badInt -> err_lower("invalid tuple index literal"),
+      idx -> if idx < 0 || idx >= ag.slots.len { err_check("tuple index out of bounds") } else {
+        #val(gi(ag.slots, idx, 0))
+      },
+    },
+    _ -> err_lower("stage1 tuple index must be an integer literal"),
+  },
+  _ -> err_lower("indexing requires tuple value in stage1"),
+};

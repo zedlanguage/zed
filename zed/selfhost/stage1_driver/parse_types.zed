@@ -1,0 +1,416 @@
+//! Non-recursive type, `with` facet, annotation, parameter-list, and `struct` declaration parsers populating
+//! `syntax.ast.AstArena` for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
+
+import span.types.{Span};
+
+import syntax.ast.{arena_alloc_decl, arena_alloc_expr, arena_alloc_type};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{DeclStruct, StructField, StructFieldTyped};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, TypeId};
+
+import syntax.ast.side.{arena_set_type_facets};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+import syntax.token.{tok_describe};
+
+import stage1_driver.parse_core.{FastP, fp_bump, fp_cur, fp_find_close, fp_intern_span, fp_merge, fp_span};
+
+import stage1_driver.types.{CompileErr, err_parse};
+
+/// Skips balanced brackets `( ... )`, `[ ... ]`, or `{ ... }` starting at `p.pos`.
+local fp_skip_delim(p: FastP) -> FastP | CompileErr {
+  cl = fp_find_close(p.tokens, p.pos);
+  if cl < 0 then err_parse("unclosed delimiter in type") else p with { pos = cl + 1 }
+}
+
+/// Parses one simple facet/annotation argument (`#atom`, `#ident`, `#intLit`, or `#stringLit`).
+local fp_parse_simple_arg(p: FastP) -> (FastP, CallArg) | CompileErr {
+  sp = fp_span(p);
+  match fp_cur(p) {
+    #atom(sym) -> {
+      (a2, eid) = arena_alloc_expr(p.arena, #atom(sym), sp);
+      (fp_bump(p with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
+    },
+    #ident(sym) -> {
+      (a2, eid) = arena_alloc_expr(p.arena, #name(sym), sp);
+      (fp_bump(p with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
+    },
+    #intLit -> {
+      (p1, sym) = fp_intern_span(p, sp);
+      (a2, eid) = arena_alloc_expr(p1.arena, #int(sym), sp);
+      (fp_bump(p1 with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
+    },
+    #stringLit -> {
+      (p1, sym) = fp_intern_span(p, sp);
+      (a2, eid) = arena_alloc_expr(p1.arena, #string(sym), sp);
+      (fp_bump(p1 with { arena = a2 }), CallArg(label: #none, value: eid, span: sp))
+    },
+    k -> err_parse("unexpected token `" ++ tok_describe(k) ++ "` in facet/annotation argument"),
+  }
+}
+
+/// Parses a parenthesized list of simple arguments `(a1, a2, ...)` for annotations and type facets.
+local fp_parse_simple_arg_list(p: FastP) -> (FastP, [CallArg]) | CompileErr {
+  p1 = fp_bump(p);
+  st = loop {
+    initial .cur = p1;
+    initial .args: [CallArg] = [];
+    initial .err: CompileErr | #none = #none;
+    initial done = false;
+    while !done && match err { #none -> true, _ -> false };
+    match fp_cur(cur) {
+      #rParen -> {
+        cur' = fp_bump(cur);
+        done' = true;
+      },
+      #eof -> {
+        err' = err_parse("unclosed `(` in argument list");
+      },
+      _ -> {
+        ar = fp_parse_simple_arg(cur);
+        match ar {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          pair -> {
+            (p2, arg) = pair;
+            args' = args.push(arg);
+            cur' = match fp_cur(p2) { #comma -> fp_bump(p2), _ -> p2 };
+          },
+        };
+      },
+    };
+  };
+  match st.err { #none -> (st.cur, st.args), e -> e }
+}
+
+/// Parses trailing `with facet(args...)` clauses on type [tid].
+local fp_parse_type_facets(p: FastP, tid: TypeId) -> (FastP, TypeId) | CompileErr {
+  ft = loop {
+    initial .cur = p;
+    initial .facets: [TypeFacet] = [];
+    initial .err: CompileErr | #none = #none;
+    initial done = false;
+    while !done && match err { #none -> true, _ -> false };
+    match fp_cur(cur) {
+      #kw(#with) -> {
+        wsp = fp_span(cur);
+        p1 = fp_bump(cur);
+        match fp_cur(p1) {
+          #ident(fsym) -> {
+            p2 = fp_bump(p1);
+            ar = match fp_cur(p2) { #lParen -> fp_parse_simple_arg_list(p2), _ -> (p2, []) };
+            match ar {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              pair -> {
+                (p3, fargs) = pair;
+                facets' = facets.push(TypeFacet(facet: fsym, args: fargs, span: wsp));
+                cur' = p3;
+              },
+            };
+          },
+          k -> {
+            err' = err_parse("expected facet name after `with`, found `" ++ tok_describe(k) ++ "`");
+          },
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match ft.err {
+    #none -> if ft.facets.len > 0 {
+      (ft.cur with { arena = arena_set_type_facets(ft.cur.arena, tid, ft.facets) }, tid)
+    } else { (ft.cur, tid) },
+    e -> e,
+  }
+}
+
+/// Parses one non-union atomic type plus optional `with facet(...)` clauses.
+local fp_parse_atom_type(p: FastP) -> (FastP, TypeId) | CompileErr {
+  sp = fp_span(p);
+  base_res = match fp_cur(p) {
+    #ident(sym) -> {
+      p1 = fp_bump(p);
+      p2 = match fp_cur(p1) { #lBracket -> fp_skip_delim(p1), #lParen -> fp_skip_delim(p1), _ -> p1 };
+      match p2 {
+        #err(e) -> #err(e),
+        p3 -> {
+          (a2, tid) = arena_alloc_type(p3.arena, #name([sym]), sp);
+          (p3 with { arena = a2 }, tid)
+        },
+      }
+    },
+    #atom(sym) -> {
+      p1 = fp_bump(p);
+      p2 = match fp_cur(p1) { #lParen -> fp_skip_delim(p1), _ -> p1 };
+      match p2 {
+        #err(e) -> #err(e),
+        p3 -> {
+          (a2, tid) = arena_alloc_type(p3.arena, #atom(sym), sp);
+          (p3 with { arena = a2 }, tid)
+        },
+      }
+    },
+    #underscore -> {
+      (a2, tid) = arena_alloc_type(p.arena, #infer, sp);
+      (fp_bump(p with { arena = a2 }), tid)
+    },
+    #lBracket -> match fp_skip_delim(p) {
+      #err(e) -> #err(e),
+      p2 -> {
+        (a1, inner) = arena_alloc_type(p2.arena, #infer, sp);
+        (a2, tid) = arena_alloc_type(a1, #array(inner), sp);
+        (p2 with { arena = a2 }, tid)
+      },
+    },
+    #lParen -> match fp_skip_delim(p) {
+      #err(e) -> #err(e),
+      p2 -> {
+        (a2, tid) = arena_alloc_type(p2.arena, #tuple([]), sp);
+        (p2 with { arena = a2 }, tid)
+      },
+    },
+    #lBrace -> match fp_skip_delim(p) {
+      #err(e) -> #err(e),
+      p2 -> {
+        (a2, tid) = arena_alloc_type(p2.arena, #record([]), sp);
+        (p2 with { arena = a2 }, tid)
+      },
+    },
+    k -> err_parse("expected type, found `" ++ tok_describe(k) ++ "`"),
+  };
+  match base_res { #err(e) -> #err(e), (pb, tid) -> fp_parse_type_facets(pb, tid) }
+}
+
+/// Parses a surface Zed type expression (including `with taint(#secret)` facets and `|` unions).
+///
+/// ## Params
+/// - [p]: Active [FastP].
+///
+/// ## Returns
+/// Pair `(updated_parser, TypeId)` or fail-closed [CompileErr].
+fp_parse_type(p: FastP) -> (FastP, TypeId) | CompileErr {
+  sp = fp_span(p);
+  match fp_parse_atom_type(p) {
+    #err(e) -> #err(e),
+    (p1, t0) -> {
+      st = loop {
+        initial .cur = p1;
+        initial .members: [TypeId] = [t0];
+        initial .err: CompileErr | #none = #none;
+        initial done = false;
+        while !done && match err { #none -> true, _ -> false };
+        match fp_cur(cur) {
+          #pipe -> {
+            r = fp_parse_atom_type(fp_bump(cur));
+            match r {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              pair -> {
+                (p2, ti) = pair;
+                cur' = p2;
+                members' = members.push(ti);
+              },
+            };
+          },
+          _ -> {
+            done' = true;
+          },
+        };
+      };
+      match st.err {
+        #none -> if st.members.len == 1 { (st.cur, t0) } else {
+          (a2, ut) = arena_alloc_type(st.cur.arena, #or(st.members), sp);
+          (st.cur with { arena = a2 }, ut)
+        },
+        e -> e,
+      }
+    },
+  }
+}
+
+/// Parses zero or more leading `@name[(args...)]` annotations.
+///
+/// ## Params
+/// - [p]: Active [FastP].
+///
+/// ## Returns
+/// Pair `(updated_parser, annots)` or fail-closed [CompileErr].
+fp_parse_annots(p: FastP) -> (FastP, [Annot]) | CompileErr {
+  st = loop {
+    initial .cur = p;
+    initial .out: [Annot] = [];
+    initial .err: CompileErr | #none = #none;
+    initial done = false;
+    while !done && match err { #none -> true, _ -> false };
+    match fp_cur(cur) {
+      #annot(sym) -> {
+        sp = fp_span(cur);
+        p1 = fp_bump(cur);
+        match fp_cur(p1) {
+          #lParen -> {
+            ar = fp_parse_simple_arg_list(p1);
+            match ar {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              pair -> {
+                (p2, args) = pair;
+                out' = out.push(Annot(name: sym, args:, has_parens: true, span: sp));
+                cur' = p2;
+              },
+            };
+          },
+          _ -> {
+            out' = out.push(Annot(name: sym, args: [], has_parens: false, span: sp));
+            cur' = p1;
+          },
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match st.err { #none -> (st.cur, st.out), e -> e }
+}
+
+/// Parses a function parameter list `(p1: T1, p2: T2, ...)`.
+///
+/// ## Params
+/// - [p]: Active [FastP] positioned at `#lParen`.
+///
+/// ## Returns
+/// Pair `(updated_parser, params)` or fail-closed [CompileErr].
+fp_parse_params(p: FastP) -> (FastP, [Param]) | CompileErr {
+  p0 = fp_bump(p);
+  st = loop {
+    initial .cur = p0;
+    initial .ps: [Param] = [];
+    initial .err: CompileErr | #none = #none;
+    initial done = false;
+    while !done && match err { #none -> true, _ -> false };
+    match fp_cur(cur) {
+      #rParen -> {
+        cur' = fp_bump(cur);
+        done' = true;
+      },
+      #ident(sym) -> {
+        sp = fp_span(cur);
+        p1 = fp_bump(cur);
+        ty_res = match fp_cur(p1) { #colon -> fp_parse_type(fp_bump(p1)), _ -> (p1, -1) };
+        match ty_res {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          pair -> {
+            (p2, tid) = pair;
+            ty_opt: TypeId | #none = if tid >= 0 then tid else #none;
+            ps' = ps.push(Param(name: sym, ty: ty_opt, default: #none, span: sp));
+            cur' = match fp_cur(p2) { #comma -> fp_bump(p2), _ -> p2 };
+          },
+        };
+      },
+      k -> {
+        err' = err_parse("expected parameter name or `)`, found `" ++ tok_describe(k) ++ "`");
+      },
+    };
+  };
+  match st.err { #none -> (st.cur, st.ps), e -> e }
+}
+
+/// Parses one struct field `[local] name: Type[,]`.
+local fp_parse_one_struct_field(p: FastP) -> (FastP, StructField) | CompileErr {
+  (floc, pf0) = match fp_cur(p) { #kw(#local) -> (true, fp_bump(p)), _ -> (false, p) };
+  match fp_cur(pf0) {
+    #ident(fsym) -> {
+      fsp = fp_span(pf0);
+      pf1 = fp_bump(pf0);
+      match fp_cur(pf1) {
+        #colon -> match fp_parse_type(fp_bump(pf1)) {
+          #err(e) -> #err(e),
+          (pf2, fty) -> {
+            sf = #typed(StructFieldTyped(is_local: floc, name: fsym, ty: fty, default: #none, span: fsp));
+            (match fp_cur(pf2) { #comma -> fp_bump(pf2), _ -> pf2 }, sf)
+          },
+        },
+        k -> err_parse("expected `:` after struct field, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+    k -> err_parse("expected struct field name, found `" ++ tok_describe(k) ++ "`"),
+  }
+}
+
+/// Parses a top-level `struct Name { [local] f1: T1, ... }` declaration.
+///
+/// ## Params
+/// - [p]: Active [FastP] positioned at `#kw(#struct)`.
+/// - [is_local]: Whether preceded by `local`.
+/// - [start_sp]: Starting declaration span.
+///
+/// ## Returns
+/// Pair `(updated_parser, DeclId)` or fail-closed [CompileErr].
+fp_parse_struct_decl(p: FastP, is_local: bool, start_sp: Span) -> (FastP, DeclId) | CompileErr {
+  p1 = fp_bump(p);
+  match fp_cur(p1) {
+    #ident(sname) -> {
+      p2 = fp_bump(p1);
+      match fp_cur(p2) {
+        #lBrace -> {
+          st = loop {
+            initial .cur = fp_bump(p2);
+            initial .fields: [StructField] = [];
+            initial .err: CompileErr | #none = #none;
+            initial done = false;
+            while !done && match err { #none -> true, _ -> false };
+            match fp_cur(cur) {
+              #rBrace -> {
+                cur' = fp_bump(cur);
+                done' = true;
+              },
+              #eof -> {
+                err' = err_parse("unclosed `{` in struct declaration");
+              },
+              _ -> {
+                fr = fp_parse_one_struct_field(cur);
+                match fr {
+                  #err(e) -> {
+                    err' = #err(e);
+                  },
+                  pair -> {
+                    (pn, sf) = pair;
+                    cur' = pn;
+                    fields' = fields.push(sf);
+                  },
+                };
+              },
+            };
+          };
+          match st.err {
+            #none -> {
+              decl = #struct(DeclStruct(is_local:, name: sname, type_params: [], fields: st.fields));
+              (a2, did) = arena_alloc_decl(st.cur.arena, decl, fp_merge(start_sp, fp_span(st.cur)));
+              (st.cur with { arena = a2 }, did)
+            },
+            e -> e,
+          }
+        },
+        k -> err_parse("expected `{` after struct name, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+    k -> err_parse("expected struct name, found `" ++ tok_describe(k) ++ "`"),
+  }
+}

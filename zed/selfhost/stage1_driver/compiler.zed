@@ -1,0 +1,248 @@
+//! Pure end-to-end `stage1` compiler pipeline (`PortCaps = []`) bridging `zed/selfhost/syntax/` into
+//! `zed/backend/x64_full/{ir,pipeline,elf64}.zed` to emit verified Linux x86-64 ELF64 `.o` bytes.
+//!
+//! Pure module (`PortCaps = []`). Exposes [compile_source_to_elf64_obj], [check_source],
+//! [bench_compile_source_elf_len], and [stage1_pure_self_check] with zero ambient host capabilities.
+
+import bytes_util.{gi};
+
+import elf64.{Elf64Input, compose_units, elf64_emit_object};
+
+import intern.interner.{StringInterner};
+
+import ir.{IrFunc};
+
+import ir_validate.{ir_validate};
+
+import lower.{UnitImage};
+
+import pipeline.{compile_and_verify_fn};
+
+import syntax.ast.{AstArena};
+
+import stage1_driver.check.{build_module_env};
+
+import stage1_driver.classify.{bench_o1_classify_probe};
+
+import stage1_driver.lower_expr.{lower_fn_to_ir};
+
+import stage1_driver.parse_decl.{parse_stage1_module};
+
+import stage1_driver.types.{
+  CheckSummary,
+  CompileErr,
+  FnSig,
+  ModuleEnv,
+  empty_fn_sig,
+  err_backend,
+  err_crypto,
+};
+
+/// Lowers every function in [mod_env] to Low-ZIR `IrFunc` values in source order.
+local lower_all_fns(arena: AstArena, it: StringInterner, mod_env: ModuleEnv) -> [IrFunc] | CompileErr {
+  st = loop i {
+    initial .irs: [IrFunc] = [];
+    initial .err: CompileErr | #none = #none;
+    while i < mod_env.fns.len && match err { #none -> true, _ -> false };
+    sig = mod_env.fns[i] else #outOfBounds -> empty_fn_sig();
+    r = lower_fn_to_ir(arena, it, mod_env, sig);
+    match r {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      irf -> {
+        irs' = irs.push(irf);
+      },
+    };
+  };
+  match st.err { #none -> st.irs, e -> e }
+}
+
+/// Compiles and independently verifies one lowered `IrFunc` via `x64_full`'s `compile_and_verify_fn`.
+local compile_one_verified(irf: IrFunc, sig: FnSig) -> UnitImage | CompileErr = match compile_and_verify_fn(
+  irf,
+  5,
+  4,
+  13,
+  sig.init_sec_gpr,
+  0,
+) {
+  #invalidIr -> err_backend("invalid Low-ZIR for `" ++ sig.name ++ "`"),
+  #cryptoViolation -> err_crypto("ir_validate rejected @cryptosafe violation in `" ++ sig.name ++ "`"),
+  #decodeError -> err_backend("post-emit decode failed for `" ++ sig.name ++ "`"),
+  #isaViolation -> err_backend("ISA tier violation in `" ++ sig.name ++ "`"),
+  #meetsViolation -> err_backend("Meets safety check failed in `" ++ sig.name ++ "`"),
+  #ctViolation -> err_crypto("mop_verify rejected @cryptosafe CT violation in `" ++ sig.name ++ "`"),
+  cert -> cert.unit,
+};
+
+/// Narrows validated `0..=255` integer bytes into `[int[0..=255]]`.
+local to_u8_bytes(raw: [int]) -> [int[0..=255]] = loop i {
+  initial .out: [int[0..=255]] = [];
+  while i < raw.len;
+  b = gi(raw, i, 0);
+  clamped = if b >= 0 && b <= 255 then b else 0;
+  out' = out.push(clamped);
+}.out;
+
+/// Compiles all lowered `IrFunc`s in [irs], composes them, and emits one relocatable ELF64 `.o`.
+local emit_units_elf64(mod_env: ModuleEnv, irs: [IrFunc]) -> [int[0..=255]] | CompileErr {
+  compiled = loop i {
+    initial .units: [UnitImage] = [];
+    initial .names: [Utf8String] = [];
+    initial .err: CompileErr | #none = #none;
+    while i < irs.len && match err { #none -> true, _ -> false };
+    sig = mod_env.fns[i] else #outOfBounds -> empty_fn_sig();
+    match irs[i] {
+      #outOfBounds -> {
+        err' = err_backend("missing lowered IR function");
+      },
+      irf -> {
+        cu = compile_one_verified(irf, sig);
+        match cu {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          u -> {
+            units' = units.push(u);
+            names' = names.push(sig.export_name);
+          },
+        };
+      },
+    };
+  };
+  match compiled.err {
+    #none -> {
+      comp = compose_units(compiled.units);
+      inp = Elf64Input(
+        code: comp.code,
+        rodata: [],
+        fn_offs: comp.fn_offs,
+        fn_lens: comp.fn_lens,
+        fn_names: compiled.names,
+        ext_names: [],
+        ro_sym_names: [],
+        ro_sym_offs: [],
+        ro_sym_lens: [],
+        reloc_offs: comp.reloc_offs,
+        reloc_kinds: comp.reloc_kinds,
+        reloc_syms: comp.reloc_syms,
+        reloc_addends: comp.reloc_addends,
+      );
+      match elf64_emit_object(inp) {
+        #elfError -> err_backend("elf64_emit_object rejected composed object"),
+        elf -> to_u8_bytes(elf),
+      }
+    },
+    e -> e,
+  }
+}
+
+/// Compiles UTF-8 Zed source [src] end-to-end through `syntax.lexer`, real `AstArena` parsing, semantic
+/// checks, iterative AST-to-Low-ZIR lowering, `x64_full` regalloc/codegen/`mop_verify`, and
+/// `elf64_emit_object`.
+///
+/// ## Params
+/// - [src]: UTF-8 Zed source text (`DotAssign`).
+///
+/// ## Returns
+/// Linkable Linux x86-64 ELF64 `.o` bytes (`[int[0..=255]]`) or fail-closed [CompileErr].
+compile_source_to_elf64_obj(src: Utf8String) -> [int[0..=255]] | CompileErr = match parse_stage1_module(src) {
+  #err(e) -> #err(e),
+  (it, arena, top_decls) -> match build_module_env(arena, it, top_decls) {
+    #err(e) -> #err(e),
+    mod_env -> match lower_all_fns(arena, it, mod_env) {
+      #err(e) -> #err(e),
+      irs -> emit_units_elf64(mod_env, irs),
+    },
+  },
+};
+
+/// Parses, semantically checks, lowers, and validates Low-ZIR (`ir_validate`) for every function in [src].
+///
+/// ## Params
+/// - [src]: UTF-8 Zed source text (`DotAssign`).
+///
+/// ## Returns
+/// Populated [CheckSummary] or fail-closed [CompileErr].
+check_source(src: Utf8String) -> CheckSummary | CompileErr = match parse_stage1_module(src) {
+  #err(e) -> #err(e),
+  (it, arena, top_decls) -> match build_module_env(arena, it, top_decls) {
+    #err(e) -> #err(e),
+    mod_env -> match lower_all_fns(arena, it, mod_env) {
+      #err(e) -> #err(e),
+      irs -> {
+        val_st = loop i {
+          initial .blks = 0;
+          initial .insts = 0;
+          initial .cs = 0;
+          initial .err: CompileErr | #none = #none;
+          while i < irs.len && match err { #none -> true, _ -> false };
+          sig = mod_env.fns[i] else #outOfBounds -> empty_fn_sig();
+          step = match irs[i] {
+            #outOfBounds -> (blks, insts, cs, err),
+            irf -> match ir_validate(irf) {
+              #invalidIr -> (blks, insts, cs, err_backend("invalid Low-ZIR in `" ++ sig.name ++ "`")),
+              #cryptoViolation -> (
+                blks,
+                insts,
+                cs,
+                err_crypto("@cryptosafe violation in `" ++ sig.name ++ "`"),
+              ),
+              _taint -> (
+                blks + irf.num_blocks,
+                insts + irf.ops.len,
+                cs + (if sig.is_cryptosafe then 1 else 0),
+                err,
+              ),
+            },
+          };
+          (blks', insts', cs', err') = step;
+        };
+        match val_st.err {
+          #none -> CheckSummary(
+            fn_count: mod_env.fns.len,
+            struct_count: mod_env.structs.len,
+            const_count: mod_env.consts.len,
+            total_blocks: val_st.blks,
+            total_insts: val_st.insts,
+            cryptosafe_count: val_st.cs,
+            has_main: mod_env.fn_by_name.contains("main"),
+          ),
+          e -> e,
+        }
+      },
+    },
+  },
+};
+
+/// Pure benchmark helper compiling [src] into an ELF64 `.o` and returning its byte length (or negative on
+/// error).
+///
+/// ## Params
+/// - [src]: UTF-8 Zed source text.
+///
+/// ## Returns
+/// Emitted ELF64 `.o` byte length (`> 0`), or negative error code on failure.
+bench_compile_source_elf_len(src: Utf8String) -> int = match compile_source_to_elf64_obj(src) {
+  #err(d) -> match d.kind {
+    #parse -> -1,
+    #check -> -2,
+    #lower -> -3,
+    #backend -> -4,
+    #crypto -> -5,
+    #format -> -6,
+  },
+  elf -> elf.len,
+};
+
+/// Deterministic pure self-check digest exercising parsing, lowering, `x64_full`, ELF64, and `O(1)` probes.
+///
+/// ## Returns
+/// Deterministic positive checksum verifying all pure `stage1_driver` stages.
+stage1_pure_self_check() -> int {
+  src = "add2(a: int, b: int) -> int = a + b * 2;\nmain() -> int = add2(10, 16);\n";
+  elf_len = bench_compile_source_elf_len(src);
+  o1 = bench_o1_classify_probe(7);
+  if elf_len > 256 then elf_len * 10000 + o1 else -1
+}

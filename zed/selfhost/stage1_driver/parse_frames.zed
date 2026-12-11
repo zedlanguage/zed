@@ -1,0 +1,121 @@
+//! Worklist frame union [PFrame], iterative parser machine [PMach], and shared allocation helpers for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Shared by `parse_delim`, `parse_ctrl`, and `parse_expr`.
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_alloc_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, FieldUpdate, RecordField, UnaryOp};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import syntax.token.{tok_describe};
+
+import stage1_driver.parse_core.{FastP, fp_bump, fp_cur};
+
+import stage1_driver.parse_stmt_lhs.{ParsedBindLhs, ParsedInitLhs};
+
+import stage1_driver.types.{CompileErr, err_parse};
+
+/// Explicit worklist frame for 100% iterative expression and block parsing.
+///
+/// ## Variants
+/// - `#expr`, `#afterAtom`: Primary/prefix entry and postfix/binary precedence loop.
+/// - `#mkUnary`, `#mkBin`: Operator node constructors.
+/// - `#parenItem`, `#arrItem`, `#recNext`, `#recPush`, `#callNext`, `#callPush`, `#mkIndex`, `#withNext`,
+///   `#withPush`: Delimiter and aggregate builders.
+/// - `#ifCond`, `#ifThen`, `#mkIf`, `#mkLoop`: Conditional and loop frames.
+/// - `#blockNext`, `#afterBlockExpr`, `#mkBind`, `#mkInit`, `#mkWhile`, `#mkUntil`, `#mkRet`: Block statement
+///   frames.
+type PFrame = #expr(int, bool)
+  | #afterAtom(int, bool)
+  | #mkUnary(UnaryOp, Span)
+  | #mkBin(BinOp, ExprId, Span)
+  | #parenItem(Span, [ExprId], bool)
+  | #arrItem(Span, [ExprId])
+  | #recNext(Span, [RecordField])
+  | #recPush(Span, [RecordField], SymId, Span)
+  | #callNext(ExprId, Span, [CallArg])
+  | #callPush(ExprId, Span, [CallArg], SymId | #none, Span)
+  | #mkIndex(ExprId, Span)
+  | #withNext(ExprId, Span, [FieldUpdate])
+  | #withPush(ExprId, Span, [FieldUpdate], SymId)
+  | #ifCond(Span, int, bool)
+  | #ifThen(Span, ExprId, bool)
+  | #mkIf(Span, ExprId, ExprId, bool)
+  | #mkLoop(Span, SymId | #none)
+  | #blockNext(Span, [StmtId])
+  | #afterBlockExpr(Span, [StmtId])
+  | #mkBind(Span, [StmtId], ParsedBindLhs, Span)
+  | #mkInit(Span, [StmtId], ParsedInitLhs, Span)
+  | #mkWhile(Span, [StmtId], Span)
+  | #mkUntil(Span, [StmtId], Span)
+  | #mkRet(Span, [StmtId], Span);
+
+/// Iterative parser machine holding [FastP], worklist [frames], and expression stack [exprs].
+///
+/// ## Fields
+/// - [p]: Linear token cursor and `AstArena`.
+/// - [frames]: LIFO stack of pending [PFrame]s.
+/// - [exprs]: LIFO stack of allocated `ExprId` handles.
+struct PMach { p: FastP, frames: [PFrame], exprs: [ExprId] }
+
+/// Pops the top `ExprId` from [m].
+///
+/// ## Params
+/// - [m]: Active [PMach].
+///
+/// ## Returns
+/// `(remaining_exprs, popped_expr_id)` or [CompileErr].
+pop_expr(m: PMach) -> ([ExprId], ExprId) | CompileErr = match m.exprs.pop() {
+  #empty -> err_parse("internal parser expression stack underflow"),
+  pair -> pair,
+};
+
+/// Allocates expression [node] in `m.p.arena` at span [sp] and pushes its handle onto `m.exprs`.
+///
+/// ## Params
+/// - [m]: Active [PMach].
+/// - [node]: `Expr` variant to allocate.
+/// - [sp]: Source byte span.
+///
+/// ## Returns
+/// Updated [PMach].
+emit_expr(m: PMach, node: Expr, sp: Span) -> PMach {
+  (a2, eid) = arena_alloc_expr(m.p.arena, node, sp);
+  m with { p = m.p with { arena = a2 }, exprs = m.exprs.push(eid) }
+}
+
+/// Expects and consumes a semicolon `;` after [what].
+///
+/// ## Params
+/// - [p]: Active [FastP].
+/// - [what]: Statement description for error reporting.
+///
+/// ## Returns
+/// Parser after `;`, or fail-closed [CompileErr].
+expect_semi(p: FastP, what: Utf8String) -> FastP | CompileErr = match fp_cur(p) {
+  #semi -> fp_bump(p),
+  k -> err_parse("expected `;` after " ++ what ++ ", found `" ++ tok_describe(k) ++ "`"),
+};
+
+/// Returns `true` iff any boolean in [flags] is `true`.
+///
+/// ## Params
+/// - [flags]: Boolean flag array.
+///
+/// ## Returns
+/// `true` when at least one element is `true`.
+any_true(flags: [bool]) -> bool = loop k {
+  initial .yes = false;
+  while k < flags.len && !yes;
+  if flags[k] else #outOfBounds -> false {
+    yes' = true;
+  };
+}.yes;

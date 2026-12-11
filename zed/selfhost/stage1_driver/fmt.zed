@@ -1,0 +1,24 @@
+//! Pure canonical formatter facade (`PortCaps = []`) wiring `zed/selfhost/syntax/lexer.zed` +
+//! `parse_stage1_module` into `zed/selfhost/syntax/format.zed` (`format_module_with_mode`).
+//!
+//! Pure module (`PortCaps = []`). Formats real `syntax.ast.AstArena` modules losslessly with minimal
+//! parentheses under `SyntaxMode::DotAssign`.
+
+import syntax.format.{format_module_with_mode};
+
+import stage1_driver.parse_decl.{parse_stage1_module};
+
+import stage1_driver.types.{CompileErr};
+
+/// Parses [src] into a real `syntax.ast.AstArena` and formats it canonically under `SyntaxMode::DotAssign`
+/// using `zed/selfhost/syntax/format.zed` (`format_module_with_mode`).
+///
+/// ## Params
+/// - [src]: Raw UTF-8 Zed source text.
+///
+/// ## Returns
+/// Formatted canonical UTF-8 source text, or fail-closed [CompileErr].
+format_source_canon(src: Utf8String) -> Utf8String | CompileErr = match parse_stage1_module(src) {
+  #err(e) -> #err(e),
+  (it, arena, top_decls) -> format_module_with_mode(arena, it, top_decls, #dotAssign),
+};

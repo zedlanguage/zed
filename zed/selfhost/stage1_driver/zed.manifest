@@ -1,0 +1,7 @@
+// Package manifest for the real Pure-Zed stage1 compiler driver (`zed/selfhost/stage1_driver/`).
+// All compiler passes (`types`, `classify`, `check`, `ir_build`, `lower_util`, `lower_ctrl`,
+// `lower_expr`, `compiler`, `fmt`) stay pure (`PortCaps = []`). Only `main` and `fs_io` hold OS grants.
+
+version = "0.1.0";
+compiler = "0.1.0";
+grants = "stage1_driver.main: stdio, fs, port(MainArgs), foreign(c); stage1_driver.fs_io: fs, foreign(c);";

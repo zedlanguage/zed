@@ -1,0 +1,274 @@
+//! Linear token cursor and `O(1)`-depth lookahead helpers over real `syntax.lexer` tokens populating
+//! `syntax.ast.AstArena` (`zed/selfhost/stage1_driver/`).
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve_or_empty};
+
+import span.source_file.{utf8_byte_slice};
+
+import span.types.{Span, span_new, span_synthetic};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.token.{Token, TokenKind};
+
+/// Linear cursor state over a lexed `[Token]` stream building a real `syntax.ast.AstArena`.
+///
+/// ## Fields
+/// - [source]: Raw UTF-8 source text for slicing numeric/string lexemes.
+/// - [tokens]: Complete token stream ending in `#eof`.
+/// - [pos]: Current token cursor index (`0 <= pos < tokens.len`).
+/// - [arena]: Flat owning `AstArena` under construction.
+/// - [it]: Symbol interner shared with `syntax.lexer`.
+struct FastP { source: Utf8String, tokens: [Token], pos: int, arena: AstArena, it: StringInterner }
+
+/// Returns the token at offset `p.pos + off`, or `#eof` when out of bounds.
+///
+/// ## Params
+/// - [p]: Active [FastP].
+/// - [off]: Relative signed token offset.
+///
+/// ## Returns
+/// `Token` at `p.pos + off` or synthetic `#eof` token.
+fp_tok_at(p: FastP, off: int) -> Token {
+  idx = p.pos + off;
+  p.tokens[idx] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())
+}
+
+/// Returns the current `TokenKind` at `p.pos`.
+///
+/// ## Params
+/// - [p]: Active [FastP].
+///
+/// ## Returns
+/// Current `TokenKind`.
+fp_cur(p: FastP) -> TokenKind = fp_tok_at(p, 0).kind;
+
+/// Returns the current token `Span` at `p.pos`.
+///
+/// ## Params
+/// - [p]: Active [FastP].
+///
+/// ## Returns
+/// Current token `Span`.
+fp_span(p: FastP) -> Span = fp_tok_at(p, 0).span;
+
+/// Returns `true` iff the parser cursor has reached `#eof`.
+///
+/// ## Params
+/// - [p]: Active [FastP].
+///
+/// ## Returns
+/// `true` at end of token stream.
+fp_at_eof(p: FastP) -> bool = match fp_cur(p) { #eof -> true, _ -> false };
+
+/// Advances the token cursor by one position (clamped before EOF overflow).
+///
+/// ## Params
+/// - [p]: Active [FastP].
+///
+/// ## Returns
+/// Updated [FastP].
+fp_bump(p: FastP) -> FastP = if p.pos + 1 < p.tokens.len then p with { pos = p.pos + 1 } else p;
+
+/// Merges two source spans from [a] start to [b] end.
+///
+/// ## Params
+/// - [a]: Starting `Span`.
+/// - [b]: Ending `Span`.
+///
+/// ## Returns
+/// Merged `Span`.
+fp_merge(a: Span, b: Span) -> Span = span_new(a.file, a.start, b.end);
+
+/// Extracts the exact source slice of span [sp] and interns it into `p.it`.
+///
+/// ## Params
+/// - [p]: Active [FastP].
+/// - [sp]: Source byte span.
+///
+/// ## Returns
+/// Pair `(updated_parser, interned_sym_id)`.
+fp_intern_span(p: FastP, sp: Span) -> (FastP, SymId) {
+  txt = utf8_byte_slice(p.source, sp.start.raw, sp.end.raw) else #none -> "";
+  (it2, sym) = interner_intern(p.it, txt);
+  (p with { it = it2 }, sym)
+}
+
+/// Returns `true` iff the current token is an `#ident` matching position-sensitive word [word].
+///
+/// ## Params
+/// - [p]: Active [FastP].
+/// - [word]: Expected identifier text (e.g. `"then"`).
+///
+/// ## Returns
+/// `true` iff current token spells [word].
+fp_is_word(p: FastP, word: Utf8String) -> bool = match fp_cur(p) {
+  #ident(sym) -> interner_resolve_or_empty(p.it, sym) == word,
+  _ -> false,
+};
+
+/// Maps a binary operator `TokenKind` to `(BinOp, precedence)` (`1..=5`), or `#none`.
+///
+/// ## Params
+/// - [k]: Candidate `TokenKind`.
+///
+/// ## Returns
+/// `(BinOp, precedence)` or `#none`.
+fp_tok_binop(k: TokenKind) -> (BinOp, int) | #none = match k {
+  #pipePipe -> (#or, 1),
+  #ampAmp -> (#and, 2),
+  #eqEq -> (#eq, 3),
+  #notEq -> (#ne, 3),
+  #lt -> (#lt, 3),
+  #le -> (#le, 3),
+  #gt -> (#gt, 3),
+  #ge -> (#ge, 3),
+  #plus -> (#add, 4),
+  #minus -> (#sub, 4),
+  #plusPlus -> (#concat, 4),
+  #star -> (#mul, 5),
+  #slash -> (#div, 5),
+  #kw(#div) -> (#intDiv, 5),
+  #kw(#mod) -> (#mod, 5),
+  _ -> #none,
+};
+
+/// Finds the matching closing delimiter index for an opening `(`, `[`, or `{` at [open_pos].
+///
+/// ## Params
+/// - [tokens]: Token stream.
+/// - [open_pos]: Index of opening delimiter.
+///
+/// ## Returns
+/// Matching closing delimiter index, or `-1` if unclosed.
+fp_find_close(tokens: [Token], open_pos: int) -> int = loop {
+  initial i = open_pos;
+  initial depth = 0;
+  initial .found = -1;
+  while i < tokens.len && found < 0;
+  k = (tokens[i] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
+  delta = match k {
+    #lParen -> 1,
+    #lBracket -> 1,
+    #lBrace -> 1,
+    #rParen -> -1,
+    #rBracket -> -1,
+    #rBrace -> -1,
+    _ -> 0,
+  };
+  nd = depth + delta;
+  if nd == 0 && delta < 0 {
+    found' = i;
+  } else {
+    depth' = nd;
+    i' = i + 1;
+  };
+}.found;
+
+/// Classifies whether `{ ... }` at `p.pos` is a statement/expression block (`true`) or a record literal
+/// (`false`).
+///
+/// ## Params
+/// - [p]: Active [FastP] positioned at `#lBrace`.
+///
+/// ## Returns
+/// `true` when `{ ... }` should parse as a block, `false` for a record literal `{ x: 1, y: }`.
+fp_looks_like_block(p: FastP) -> bool {
+  close = fp_find_close(p.tokens, p.pos);
+  if close < 0 || close == p.pos + 1 { true } else {
+    k1 = fp_tok_at(p, 1).kind;
+    k2 = fp_tok_at(p, 2).kind;
+    is_rec = match k1 {
+      #ident(_) -> match k2 {
+        #colon -> {
+          loop {
+            initial j = p.pos + 3;
+            initial d = 0;
+            initial .saw_eq = false;
+            initial done = false;
+            while j < close && !done;
+            tk = (p.tokens[j] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
+            delta = match tk {
+              #lParen -> 1,
+              #lBracket -> 1,
+              #lBrace -> 1,
+              #rParen -> -1,
+              #rBracket -> -1,
+              #rBrace -> -1,
+              _ -> 0,
+            };
+            if d == 0 && match tk { #eq -> true, #semi -> true, _ -> false } {
+              saw_eq' = true;
+              done' = true;
+            } else if d == 0 && match tk { #comma -> true, _ -> false } {
+              done' = true;
+            } else {
+              d' = d + delta;
+              j' = j + 1;
+            };
+          }.saw_eq
+            == false
+        },
+        _ -> false,
+      },
+      _ -> false,
+    };
+    !is_rec
+  }
+}
+
+/// Returns `true` iff the statement starting at `p.pos` is a binding (`[.]x [: T] =`, `([.]a, [.]b) =`,
+/// `a, b =`, or `_ =`).
+///
+/// ## Params
+/// - [p]: Active [FastP] at statement start inside a block.
+///
+/// ## Returns
+/// `true` when the statement begins with a binding LHS followed by `=`.
+fp_looks_like_bind(p: FastP) -> bool = match fp_cur(p) {
+  #dot -> true,
+  #underscore -> match fp_tok_at(p, 1).kind { #eq -> true, #comma -> true, _ -> false },
+  #lParen -> {
+    cl = fp_find_close(p.tokens, p.pos);
+    if cl < 0 { false } else {
+      nxt = (p.tokens[cl + 1] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
+      match nxt { #eq -> true, #colon -> true, _ -> false }
+    }
+  },
+  #ident(_) -> match fp_tok_at(p, 1).kind {
+    #eq -> true,
+    #comma -> true,
+    #colon -> loop {
+      initial j = p.pos + 2;
+      initial d = 0;
+      initial .hit = false;
+      initial done = false;
+      while j < p.tokens.len && !done;
+      tk = (p.tokens[j] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
+      delta = match tk {
+        #lParen -> 1,
+        #lBracket -> 1,
+        #lBrace -> 1,
+        #rParen -> -1,
+        #rBracket -> -1,
+        #rBrace -> -1,
+        _ -> 0,
+      };
+      if d == 0 && match tk { #eq -> true, _ -> false } {
+        hit' = true;
+        done' = true;
+      } else if d == 0 && match tk { #semi -> true, #rBrace -> true, #eof -> true, _ -> false } {
+        done' = true;
+      } else {
+        d' = d + delta;
+        j' = j + 1;
+      };
+    }.hit,
+    _ -> false,
+  },
+  _ -> false,
+};

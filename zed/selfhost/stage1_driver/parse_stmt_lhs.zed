@@ -1,0 +1,239 @@
+//! Non-recursive statement left-hand-side parsers (`[.]x [: T] =`, `([.]a, [.]b) =`, `initial [.]x =`)
+//! populating `DotBindMeta` and `InitTarget` for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
+
+import intern.interner.{SymId};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen_keys.{InitTarget, InitTargetTyped};
+
+import syntax.ast.ids.{TypeId};
+
+import syntax.token.{tok_describe};
+
+import stage1_driver.parse_core.{FastP, fp_bump, fp_cur};
+
+import stage1_driver.parse_types.{fp_parse_type};
+
+import stage1_driver.types.{CompileErr, err_parse};
+
+/// Parsed left-hand side of a block binding statement before `= expr;`.
+///
+/// ## Fields
+/// - [targets]: Binding targets (`#name` or `#wild`).
+/// - [exposed]: Per-target leading-dot exposure flags.
+/// - [is_tuple]: `true` for parenthesized tuple destructuring `(a, b) = e;`.
+/// - [ty]: Optional declared type annotation.
+struct ParsedBindLhs { targets: [BindTarget], exposed: [bool], is_tuple: bool, ty: TypeId | #none }
+
+/// Parsed left-hand side of a `loop` `initial` statement before `= expr;`.
+///
+/// ## Fields
+/// - [target]: Parsed `InitTarget` (`#typed` or `#names`).
+/// - [exposed]: Per-target leading-dot exposure flags.
+struct ParsedInitLhs { target: InitTarget, exposed: [bool] }
+
+/// Parses one bind target `[.]name` or `_`, rejecting `._`.
+local parse_one_target(p: FastP) -> (FastP, BindTarget, bool) | CompileErr {
+  (p1, dot) = match fp_cur(p) { #dot -> (fp_bump(p), true), _ -> (p, false) };
+  match fp_cur(p1) {
+    #ident(sym) -> (fp_bump(p1), #name(sym), dot),
+    #underscore -> if dot then err_parse("dot-exposed wildcard `._` is forbidden") else (
+      fp_bump(p1),
+      #wild,
+      false,
+    ),
+    k -> err_parse("expected binding target, found `" ++ tok_describe(k) ++ "`"),
+  }
+}
+
+/// Parses parenthesized tuple destructuring `([.]a, [.]b, ...) [: T] =`.
+local parse_tuple_bind_lhs(p: FastP) -> (FastP, ParsedBindLhs) | CompileErr {
+  p0 = fp_bump(p);
+  st = loop {
+    initial .cur = p0;
+    initial .tgts: [BindTarget] = [];
+    initial .exps: [bool] = [];
+    initial .err: CompileErr | #none = #none;
+    initial done = false;
+    while !done && match err { #none -> true, _ -> false };
+    match fp_cur(cur) {
+      #rParen -> {
+        cur' = fp_bump(cur);
+        done' = true;
+      },
+      _ -> {
+        tr = parse_one_target(cur);
+        match tr {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          tup -> {
+            (p1, bt, ex) = tup;
+            tgts' = tgts.push(bt);
+            exps' = exps.push(ex);
+            cur' = match fp_cur(p1) { #comma -> fp_bump(p1), _ -> p1 };
+          },
+        };
+      },
+    };
+  };
+  match st.err {
+    #none -> {
+      ty_res = match fp_cur(st.cur) { #colon -> fp_parse_type(fp_bump(st.cur)), _ -> (st.cur, -1) };
+      match ty_res {
+        #err(e) -> #err(e),
+        (p2, tid) -> match fp_cur(p2) {
+          #eq -> (
+            fp_bump(p2),
+            ParsedBindLhs(
+              targets: st.tgts,
+              exposed: st.exps,
+              is_tuple: true,
+              ty: if tid >= 0 then tid else #none,
+            ),
+          ),
+          k -> err_parse("expected `=` in tuple destructuring, found `" ++ tok_describe(k) ++ "`"),
+        },
+      }
+    },
+    e -> e,
+  }
+}
+
+/// Parses a block binding LHS (`[.]x [: T] =`, `[.]a, [.]b =`, `([.]a, [.]b) =`, or `_ =`) consuming `=`.
+///
+/// ## Params
+/// - [p]: Active [FastP] at statement start.
+///
+/// ## Returns
+/// `(parser_after_eq, ParsedBindLhs)` or fail-closed [CompileErr].
+fp_parse_bind_lhs(p: FastP) -> (FastP, ParsedBindLhs) | CompileErr = match fp_cur(p) {
+  #lParen -> parse_tuple_bind_lhs(p),
+  _ -> match parse_one_target(p) {
+    #err(e) -> #err(e),
+    (p1, t0, e0) -> match fp_cur(p1) {
+      #colon -> match fp_parse_type(fp_bump(p1)) {
+        #err(e) -> #err(e),
+        (p2, tid) -> match fp_cur(p2) {
+          #eq -> (fp_bump(p2), ParsedBindLhs(targets: [t0], exposed: [e0], is_tuple: false, ty: tid)),
+          k -> err_parse("expected `=` after typed binding, found `" ++ tok_describe(k) ++ "`"),
+        },
+      },
+      #comma -> {
+        st = loop {
+          initial .cur = p1;
+          initial .tgts: [BindTarget] = [t0];
+          initial .exps: [bool] = [e0];
+          initial .err: CompileErr | #none = #none;
+          initial done = false;
+          while !done && match err { #none -> true, _ -> false };
+          match fp_cur(cur) {
+            #comma -> {
+              tr = parse_one_target(fp_bump(cur));
+              match tr {
+                #err(e) -> {
+                  err' = #err(e);
+                },
+                tup -> {
+                  (pn, bt, ex) = tup;
+                  cur' = pn;
+                  tgts' = tgts.push(bt);
+                  exps' = exps.push(ex);
+                },
+              };
+            },
+            _ -> {
+              done' = true;
+            },
+          };
+        };
+        match st.err {
+          #none -> match fp_cur(st.cur) {
+            #eq -> (
+              fp_bump(st.cur),
+              ParsedBindLhs(targets: st.tgts, exposed: st.exps, is_tuple: false, ty: #none),
+            ),
+            k -> err_parse("expected `=` after multi-target binding, found `" ++ tok_describe(k) ++ "`"),
+          },
+          e -> e,
+        }
+      },
+      #eq -> (fp_bump(p1), ParsedBindLhs(targets: [t0], exposed: [e0], is_tuple: false, ty: #none)),
+      k -> err_parse("expected `=` in binding, found `" ++ tok_describe(k) ++ "`"),
+    },
+  },
+};
+
+/// Parses a `loop` `initial` LHS (`initial [.]x [: T] =` or `initial [.]a, [.]b =`), consuming `=`.
+///
+/// ## Params
+/// - [p]: Active [FastP] immediately after `#kw(#initial)`.
+///
+/// ## Returns
+/// `(parser_after_eq, ParsedInitLhs)` or fail-closed [CompileErr].
+fp_parse_init_lhs(p: FastP) -> (FastP, ParsedInitLhs) | CompileErr {
+  (p1, d0) = match fp_cur(p) { #dot -> (fp_bump(p), true), _ -> (p, false) };
+  match fp_cur(p1) {
+    #ident(s0) -> {
+      p2 = fp_bump(p1);
+      match fp_cur(p2) {
+        #colon -> match fp_parse_type(fp_bump(p2)) {
+          #err(e) -> #err(e),
+          (p3, tid) -> match fp_cur(p3) {
+            #eq -> (
+              fp_bump(p3),
+              ParsedInitLhs(target: #typed(InitTargetTyped(name: s0, ty: tid)), exposed: [d0]),
+            ),
+            k -> err_parse("expected `=` in typed initial, found `" ++ tok_describe(k) ++ "`"),
+          },
+        },
+        #comma -> {
+          st = loop {
+            initial .cur = p2;
+            initial .syms: [SymId] = [s0];
+            initial .exps: [bool] = [d0];
+            initial .err: CompileErr | #none = #none;
+            initial done = false;
+            while !done && match err { #none -> true, _ -> false };
+            match fp_cur(cur) {
+              #comma -> {
+                (pn0, dn) = match fp_cur(fp_bump(cur)) {
+                  #dot -> (fp_bump(fp_bump(cur)), true),
+                  _ -> (fp_bump(cur), false),
+                };
+                match fp_cur(pn0) {
+                  #ident(sn) -> {
+                    cur' = fp_bump(pn0);
+                    syms' = syms.push(sn);
+                    exps' = exps.push(dn);
+                  },
+                  k -> {
+                    err' = err_parse(
+                      "expected identifier in initial list, found `" ++ tok_describe(k) ++ "`",
+                    );
+                  },
+                };
+              },
+              _ -> {
+                done' = true;
+              },
+            };
+          };
+          match st.err {
+            #none -> match fp_cur(st.cur) {
+              #eq -> (fp_bump(st.cur), ParsedInitLhs(target: #names(st.syms), exposed: st.exps)),
+              k -> err_parse("expected `=` in initial statement, found `" ++ tok_describe(k) ++ "`"),
+            },
+            e -> e,
+          }
+        },
+        #eq -> (fp_bump(p2), ParsedInitLhs(target: #names([s0]), exposed: [d0])),
+        k -> err_parse("expected `=` in initial statement, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+    k -> err_parse("expected variable name after `initial`, found `" ++ tok_describe(k) ++ "`"),
+  }
+}

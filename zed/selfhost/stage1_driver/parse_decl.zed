@@ -1,0 +1,189 @@
+//! Top-level module parser wiring `zed/selfhost/syntax/lexer.zed` into `parse_core` and `parse_expr` to
+//! populate a real `syntax.ast.AstArena` in strictly linear `O(N)` time (`zed/selfhost/stage1_driver/`).
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order function pointers.
+
+import intern.interner.{StringInterner, SymId, interner_new};
+
+import span.types.{Span, file_id_new};
+
+import syntax.ast.{AstArena, arena_alloc_decl, arena_new};
+
+import syntax.ast.decl_item.{DeclAnnotated, DeclBind, DeclFunction, DeclTypeAlias};
+
+import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
+
+import syntax.ast.ids.{DeclId, TypeId};
+
+import syntax.error.{syntax_error_display};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.token.{tok_describe};
+
+import stage1_driver.parse_core.{FastP, fp_at_eof, fp_bump, fp_cur, fp_merge, fp_span};
+
+import stage1_driver.parse_types.{fp_parse_annots, fp_parse_params, fp_parse_struct_decl, fp_parse_type};
+
+import stage1_driver.parse_expr.{parse_expr_iter};
+
+import stage1_driver.types.{CompileErr, err_parse};
+
+/// Parses a top-level `type Name = Type;` alias declaration.
+local parse_type_alias_decl(p: FastP, is_local: bool, start_sp: Span) -> (FastP, DeclId) | CompileErr {
+  p1 = fp_bump(p);
+  match fp_cur(p1) {
+    #ident(tname) -> {
+      p2 = fp_bump(p1);
+      match fp_cur(p2) {
+        #eq -> match fp_parse_type(fp_bump(p2)) {
+          #err(e) -> #err(e),
+          (p3, tid) -> match fp_cur(p3) {
+            #semi -> {
+              p4 = fp_bump(p3);
+              decl = #typeAlias(DeclTypeAlias(is_local:, name: tname, type_params: [], ty: tid));
+              (a2, did) = arena_alloc_decl(p4.arena, decl, fp_merge(start_sp, fp_span(p3)));
+              (p4 with { arena = a2 }, did)
+            },
+            k -> err_parse("expected `;` after type alias, found `" ++ tok_describe(k) ++ "`"),
+          },
+        },
+        k -> err_parse("expected `=` in type alias, found `" ++ tok_describe(k) ++ "`"),
+      }
+    },
+    k -> err_parse("expected type name after `type`, found `" ++ tok_describe(k) ++ "`"),
+  }
+}
+
+/// Parses a top-level function declaration `name(params) [-> Ret] (= expr; | { ... })`.
+local parse_fn_decl(p: FastP, is_local: bool, fname: SymId, start_sp: Span) -> (FastP, DeclId)
+  | CompileErr = match fp_parse_params(p) {
+  #err(e) -> #err(e),
+  (p1, params) -> {
+    ret_res = match fp_cur(p1) { #arrow -> fp_parse_type(fp_bump(p1)), _ -> (p1, -1) };
+    match ret_res {
+      #err(e) -> #err(e),
+      (p2, rtid) -> {
+        ret_ty: TypeId | #none = if rtid >= 0 then rtid else #none;
+        match fp_cur(p2) {
+          #eq -> match parse_expr_iter(fp_bump(p2)) {
+            #err(e) -> #err(e),
+            (p3, body) -> match fp_cur(p3) {
+              #semi -> {
+                p4 = fp_bump(p3);
+                decl = #function(DeclFunction(is_local:, name: fname, params:, ret_ty:, body:, tests: []));
+                (a2, did) = arena_alloc_decl(p4.arena, decl, fp_merge(start_sp, fp_span(p3)));
+                (p4 with { arena = a2 }, did)
+              },
+              k -> err_parse("expected `;` after function equation, found `" ++ tok_describe(k) ++ "`"),
+            },
+          },
+          #lBrace -> match parse_expr_iter(p2) {
+            #err(e) -> #err(e),
+            (p3, body) -> {
+              decl = #function(DeclFunction(is_local:, name: fname, params:, ret_ty:, body:, tests: []));
+              (a2, did) = arena_alloc_decl(p3.arena, decl, fp_merge(start_sp, fp_span(p3)));
+              (p3 with { arena = a2 }, did)
+            },
+          },
+          k -> err_parse("expected `=` or `{` for function body, found `" ++ tok_describe(k) ++ "`"),
+        }
+      },
+    }
+  },
+};
+
+/// Parses a top-level constant binding `NAME [: Type] = expr;`.
+local parse_top_bind(p: FastP, is_local: bool, bname: SymId, start_sp: Span) -> (FastP, DeclId) | CompileErr {
+  ty_res = match fp_cur(p) { #colon -> fp_parse_type(fp_bump(p)), _ -> (p, -1) };
+  match ty_res {
+    #err(e) -> #err(e),
+    (p1, tid) -> match fp_cur(p1) {
+      #eq -> match parse_expr_iter(fp_bump(p1)) {
+        #err(e) -> #err(e),
+        (p2, val) -> match fp_cur(p2) {
+          #semi -> {
+            p3 = fp_bump(p2);
+            ty_opt: TypeId | #none = if tid >= 0 then tid else #none;
+            decl = #bind(DeclBind(is_local:, targets: [#name(bname)], ty: ty_opt, value: val));
+            (a2, did) = arena_alloc_decl(p3.arena, decl, fp_merge(start_sp, fp_span(p2)));
+            (p3 with { arena = a2 }, did)
+          },
+          k -> err_parse("expected `;` after top-level binding, found `" ++ tok_describe(k) ++ "`"),
+        },
+      },
+      k -> err_parse("expected `=` in top-level binding, found `" ++ tok_describe(k) ++ "`"),
+    },
+  }
+}
+
+/// Parses one top-level declaration (with optional leading `@annots` and `local`).
+local parse_one_top_decl(p: FastP) -> (FastP, DeclId) | CompileErr {
+  start_sp = fp_span(p);
+  match fp_parse_annots(p) {
+    #err(e) -> #err(e),
+    (p1, annots) -> {
+      (is_local, p2) = match fp_cur(p1) { #kw(#local) -> (true, fp_bump(p1)), _ -> (false, p1) };
+      inner_res = match fp_cur(p2) {
+        #kw(#struct) -> fp_parse_struct_decl(p2, is_local, start_sp),
+        #kw(#type) -> parse_type_alias_decl(p2, is_local, start_sp),
+        #ident(sym) -> {
+          p3 = fp_bump(p2);
+          match fp_cur(p3) {
+            #lParen -> parse_fn_decl(p3, is_local, sym, start_sp),
+            _ -> parse_top_bind(p3, is_local, sym, start_sp),
+          }
+        },
+        #dot -> err_parse("top-level dot-exposed binding is forbidden"),
+        k -> err_parse("unexpected top-level token `" ++ tok_describe(k) ++ "`"),
+      };
+      match inner_res {
+        #err(e) -> #err(e),
+        (p_end, did) -> if annots.len > 0 {
+          (a2, wrap_id) = arena_alloc_decl(
+            p_end.arena,
+            #annotated(DeclAnnotated(annots:, decl: did)),
+            fp_merge(start_sp, fp_span(p_end)),
+          );
+          (p_end with { arena = a2 }, wrap_id)
+        } else { (p_end, did) },
+      }
+    },
+  }
+}
+
+/// Lexes [src] using `syntax.lexer.lex_recovering` and parses all top-level declarations into a real
+/// `syntax.ast.AstArena` in `SyntaxMode::DotAssign`.
+///
+/// ## Params
+/// - [src]: UTF-8 Zed source text.
+///
+/// ## Returns
+/// Triple `(interner, arena, top_decls)` or fail-closed [CompileErr].
+parse_stage1_module(src: Utf8String) -> (StringInterner, AstArena, [DeclId]) | CompileErr {
+  (it1, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+  if lexed.errors.len > 0 {
+    msg = match lexed.errors[0] { #outOfBounds -> "lexical error", se -> syntax_error_display(se) };
+    err_parse(msg)
+  } else {
+    a0 = arena_set_syntax_mode(arena_new(), #dotAssign);
+    st = loop {
+      initial .cur = FastP(source: src, tokens: lexed.tokens, pos: 0, arena: a0, it: it1);
+      initial .decls: [DeclId] = [];
+      initial .err: CompileErr | #none = #none;
+      while !fp_at_eof(cur) && match err { #none -> true, _ -> false };
+      step = parse_one_top_decl(cur);
+      match step {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        pair -> {
+          (p2, did) = pair;
+          cur' = p2;
+          decls' = decls.push(did);
+        },
+      };
+    };
+    match st.err { #none -> (st.cur.it, st.cur.arena, st.decls), e -> e }
+  }
+}

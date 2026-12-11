@@ -1,0 +1,322 @@
+//! Flat-arena Low-ZIR SSA CFG builder producing validated `IrFunc` values for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Constructs contiguous basic blocks, `O(1)` in-place branch/jump target
+//! patching via `bytes_util.si`, parallel phi edge slices, and SysV call argument slices strictly in `O(N)`
+//! time and memory.
+
+import bytes_util.{gi, si};
+
+import ir.{IR_BLOCK_PARAM, IR_BR_IF, IR_CONST_I64, IR_JMP, IR_PARAM, IR_RET, IR_WIPE, IrFunc, TY_I64};
+
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+
+/// Mutable flat-arena SSA CFG builder threaded purely through lowering passes.
+///
+/// ## Fields
+/// - [cryptosafe]: Enables strict `@cryptosafe` DOIT and zeroization enforcement.
+/// - [host_features]: Active Lemire x86-64 ISA capability bitmask.
+/// - [block_start]: Starting instruction index per opened block.
+/// - [block_len]: Instruction count per block (`0` until closed).
+/// - [cur_block]: Currently open block index (`>= 0`).
+/// - [ops]: Flat instruction opcode array.
+/// - [types]: Flat value type array (`TY_I64`, `TY_F64`, `TY_WORD_PTR`).
+/// - [a0]: First operand array.
+/// - [a1]: Second operand array.
+/// - [a2]: Third operand array.
+/// - [imm]: Immediate / parameter index / symbol array.
+/// - [secret]: Per-instruction `#secret` taint bit (`0` or `1`).
+/// - [call_args]: Flattened argument vreg pool for calls and tail calls.
+/// - [phi_dsts]: Flattened destination `IR_BLOCK_PARAM` vreg IDs for `IR_JMP`.
+/// - [phi_srcs]: Flattened source vreg IDs for `IR_JMP`.
+struct IrBuilder {
+  cryptosafe: bool,
+  host_features: int,
+  block_start: [int],
+  block_len: [int],
+  cur_block: int,
+  ops: [int],
+  types: [int],
+  a0: [int],
+  a1: [int],
+  a2: [int],
+  imm: [int],
+  secret: [int],
+  call_args: [int],
+  phi_dsts: [int],
+  phi_srcs: [int],
+}
+
+/// Creates a fresh [IrBuilder] with entry block `0` open and ready for instructions.
+///
+/// ## Params
+/// - [cryptosafe]: `true` when compiling a `@cryptosafe` function.
+///
+/// ## Returns
+/// Initialized [IrBuilder].
+irb_new(cryptosafe: bool) -> IrBuilder = IrBuilder(
+  cryptosafe:,
+  host_features: if cryptosafe then TIER_V3_PLUS_MASK else TIER_BASELINE_MASK,
+  block_start: [0],
+  block_len: [0],
+  cur_block: 0,
+  ops: [],
+  types: [],
+  a0: [],
+  a1: [],
+  a2: [],
+  imm: [],
+  secret: [],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Appends one instruction to the currently open block and returns `(updated_builder, vreg_id)`.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [op]: Low-ZIR opcode constant (`0..=47`).
+/// - [ty]: Result value type (`TY_I64`, `TY_F64`, `TY_WORD_PTR`).
+/// - [u0]: First operand.
+/// - [u1]: Second operand.
+/// - [u2]: Third operand.
+/// - [im]: Immediate / index / symbol field.
+/// - [sec]: Initial `#secret` taint flag (`0` or `1`).
+///
+/// ## Returns
+/// Pair `(updated_builder, new_vreg_id)`.
+irb_emit(b: IrBuilder, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sec: int) -> (IrBuilder, int) {
+  id = b.ops.len;
+  b2 = b with {
+    ops = b.ops.push(op),
+    types = b.types.push(ty),
+    a0 = b.a0.push(u0),
+    a1 = b.a1.push(u1),
+    a2 = b.a2.push(u2),
+    imm = b.imm.push(im),
+    secret = b.secret.push(sec),
+  };
+  (b2, id)
+}
+
+/// Emits a 64-bit integer constant `IR_CONST_I64` into the current block.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [val]: Signed 64-bit integer constant.
+///
+/// ## Returns
+/// Pair `(updated_builder, vreg_id)`.
+irb_const_i64(b: IrBuilder, val: int) -> (IrBuilder, int) = irb_emit(
+  b,
+  IR_CONST_I64,
+  TY_I64,
+  0,
+  0,
+  0,
+  val,
+  0,
+);
+
+/// Emits an incoming SysV function parameter `IR_PARAM` in block `0`.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder] (must be in block `0`).
+/// - [param_idx]: Zero-based parameter index.
+/// - [sec]: `#secret` taint flag (`0` or `1`).
+///
+/// ## Returns
+/// Pair `(updated_builder, vreg_id)`.
+irb_param(b: IrBuilder, param_idx: int, sec: int) -> (IrBuilder, int) = irb_emit(
+  b,
+  IR_PARAM,
+  TY_I64,
+  0,
+  0,
+  0,
+  param_idx,
+  sec,
+);
+
+/// Emits an `IR_BLOCK_PARAM` at the start of the currently open block.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+///
+/// ## Returns
+/// Pair `(updated_builder, vreg_id)`.
+irb_block_param(b: IrBuilder) -> (IrBuilder, int) = irb_emit(b, IR_BLOCK_PARAM, TY_I64, 0, 0, 0, 0, 0);
+
+/// Closes the currently open basic block by recording its exact instruction length in `O(1)`.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder] whose current block ends with a terminator.
+///
+/// ## Returns
+/// Updated [IrBuilder].
+irb_close_block(b: IrBuilder) -> IrBuilder {
+  cur = b.cur_block;
+  start = gi(b.block_start, cur, 0);
+  len = b.ops.len - start;
+  b with { block_len = si(b.block_len, cur, len) }
+}
+
+/// Opens a new sequential basic block immediately following the previously closed block.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder] (previous block must already be closed).
+///
+/// ## Returns
+/// Pair `(updated_builder, new_block_id)`.
+irb_open_block(b: IrBuilder) -> (IrBuilder, int) {
+  bid = b.block_start.len;
+  b2 = b with {
+    block_start = b.block_start.push(b.ops.len),
+    block_len = b.block_len.push(0),
+    cur_block = bid,
+  };
+  (b2, bid)
+}
+
+/// Emits a placeholder `IR_BR_IF(cond, then_blk, -1)`, closes the current block, and returns the branch
+/// instruction index for later `else_blk` patching.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [cond_vreg]: Condition vreg (`!= 0` branches to [then_blk]).
+/// - [then_blk]: Target block ID when condition is truthy.
+///
+/// ## Returns
+/// Pair `(closed_builder, br_inst_idx)`.
+irb_emit_br_placeholder(b: IrBuilder, cond_vreg: int, then_blk: int) -> (IrBuilder, int) {
+  (b1, idx) = irb_emit(b, IR_BR_IF, TY_I64, cond_vreg, then_blk, -1, 0, 0);
+  (irb_close_block(b1), idx)
+}
+
+/// Patches the false-target block [else_blk] of a previously emitted `IR_BR_IF` instruction [br_idx] in
+/// `O(1)`.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [br_idx]: Instruction index of the `IR_BR_IF`.
+/// - [else_blk]: Target block ID when condition is falsy.
+///
+/// ## Returns
+/// Updated [IrBuilder].
+irb_patch_br_else(b: IrBuilder, br_idx: int, else_blk: int) -> IrBuilder = b with {
+  a2 = si(b.a2, br_idx, else_blk),
+};
+
+/// Emits a placeholder `IR_JMP(-1, 0, 0)`, closes the current block, and returns the jump instruction index
+/// for later target and phi-slice patching.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+///
+/// ## Returns
+/// Pair `(closed_builder, jmp_inst_idx)`.
+irb_emit_jmp_placeholder(b: IrBuilder) -> (IrBuilder, int) {
+  (b1, idx) = irb_emit(b, IR_JMP, TY_I64, -1, 0, 0, 0, 0);
+  (irb_close_block(b1), idx)
+}
+
+/// Appends parallel phi edges `(dsts[k] <- srcs[k])` and patches `IR_JMP` instruction [jmp_idx] to target
+/// [tgt_blk] in `O(dsts.len)`.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [jmp_idx]: Instruction index of the `IR_JMP`.
+/// - [tgt_blk]: Target block ID.
+/// - [dsts]: Destination `IR_BLOCK_PARAM` vreg IDs in [tgt_blk].
+/// - [srcs]: Source vreg IDs live at [jmp_idx].
+///
+/// ## Returns
+/// Updated [IrBuilder].
+irb_patch_jmp_phi(b: IrBuilder, jmp_idx: int, tgt_blk: int, dsts: [int], srcs: [int]) -> IrBuilder {
+  pstart = b.phi_dsts.len;
+  plen = dsts.len;
+  app = loop k {
+    initial .pd = b.phi_dsts;
+    initial .ps = b.phi_srcs;
+    while k < plen;
+    pd' = pd.push(gi(dsts, k, 0));
+    ps' = ps.push(gi(srcs, k, 0));
+  };
+  b with {
+    a0 = si(b.a0, jmp_idx, tgt_blk),
+    a1 = si(b.a1, jmp_idx, pstart),
+    a2 = si(b.a2, jmp_idx, plen),
+    phi_dsts = app.pd,
+    phi_srcs = app.ps,
+  }
+}
+
+/// Appends [args] onto the flat `call_args` pool and returns `(updated_builder, start, len)`.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [args]: Argument vreg IDs in call order.
+///
+/// ## Returns
+/// Triple `(updated_builder, slice_start, slice_len)`.
+irb_push_call_args(b: IrBuilder, args: [int]) -> (IrBuilder, int, int) {
+  start = b.call_args.len;
+  ca = loop k {
+    initial .out = b.call_args;
+    while k < args.len;
+    out' = out.push(gi(args, k, 0));
+  }.out;
+  (b with { call_args = ca }, start, args.len)
+}
+
+/// Emits `IR_WIPE` for every secret parameter vreg in [wipe_vregs], then emits `IR_RET(ret_vreg)` and closes
+/// the current block.
+///
+/// ## Params
+/// - [b]: Active [IrBuilder].
+/// - [ret_vreg]: Return scalar vreg ID.
+/// - [wipe_vregs]: Secret parameter vreg IDs to wipe when `b.cryptosafe` is `true`.
+///
+/// ## Returns
+/// Closed [IrBuilder].
+irb_emit_ret_checked(b: IrBuilder, ret_vreg: int, wipe_vregs: [int]) -> IrBuilder {
+  b1 = if b.cryptosafe {
+    loop k {
+      initial .cur = b;
+      while k < wipe_vregs.len;
+      w = gi(wipe_vregs, k, -1);
+      if w >= 0 {
+        em = irb_emit(cur, IR_WIPE, TY_I64, w, 0, 0, 0, 0);
+        (nxt, _wid) = em;
+        cur' = nxt;
+      };
+    }.cur
+  } else { b };
+  (b2, _rid) = irb_emit(b1, IR_RET, TY_I64, ret_vreg, 0, 0, 0, 0);
+  irb_close_block(b2)
+}
+
+/// Finalizes [b] into an immutable `IrFunc` ready for `x64_full`'s `compile_and_verify_fn`.
+///
+/// ## Params
+/// - [b]: Completed [IrBuilder] with all blocks closed and patched.
+///
+/// ## Returns
+/// Finalized `IrFunc`.
+irb_finish(b: IrBuilder) -> IrFunc = IrFunc(
+  cryptosafe: b.cryptosafe,
+  host_features: b.host_features,
+  num_blocks: b.block_start.len,
+  block_start: b.block_start,
+  block_len: b.block_len,
+  ops: b.ops,
+  types: b.types,
+  a0: b.a0,
+  a1: b.a1,
+  a2: b.a2,
+  imm: b.imm,
+  secret: b.secret,
+  call_args: b.call_args,
+  phi_dsts: b.phi_dsts,
+  phi_srcs: b.phi_srcs,
+);
