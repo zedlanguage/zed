@@ -42,6 +42,7 @@ import mop_checks.{
   ct_fp_mop_ok,
   ct_inst_ok,
   decode_with_pcs,
+  is_fp_reg,
   meets_inst_ok,
   step_rsp_delta,
   verify_branch_targets,
@@ -91,6 +92,7 @@ local struct VerifySt {
   rsp_delta: int,
   frame_depth: int,
   frame_locked: bool,
+  rbp_pushed: bool,
   rbp_set: bool,
   rbp_popped: bool,
   seen_term: bool,
@@ -99,6 +101,7 @@ local struct VerifySt {
   gpr_sec: int,
   xmm_sec: int,
   flags_sec: bool,
+  flags_fp: bool,
   mem_sec: bool,
   any_slot_sec: bool,
   slot_sec: Map(int, int),
@@ -112,12 +115,31 @@ local struct VerifySt {
   idiv_count: int,
 }
 
+/// Updates `#secret` taint and saved-`RBP`/return-address read guards for one `MOP_LOAD`.
+local step_ct_load(st: VerifySt, op: int, m: MOp, local_f: int) -> VerifySt {
+  bad_addr = bit_is_set(st.gpr_sec, m.src1) || bit_is_set(st.gpr_sec, m.src2);
+  bad_fp_ld = m.src1 == REG_RBP && m.disp > -8 && m.disp < 16
+    || m.src1 == REG_RSP && op != OP_POP_R && m.disp + 8 > local_f && m.disp < local_f + 16;
+  is_slot = m.src1 == REG_RBP && m.src2 < 0 && bitAnd(m.disp, 7) == 0;
+  t = if is_slot { (st.slot_sec.get(m.disp) else #notFound -> 0) != 0 || st.mem_sec } else if m.src1 < 0
+    && m.src2 < 0 { false } else { st.mem_sec || st.any_slot_sec };
+  st1 = st with { ok_ct = st.ok_ct && !bad_addr && !bad_fp_ld };
+  if m.is_xmm { st1 with { xmm_sec = bit_set(st1.xmm_sec, m.dst, t) } } else {
+    st1 with { gpr_sec = bit_set(st1.gpr_sec, m.dst, t) }
+  }
+}
+
 /// Updates spill dirtiness and memory/slot `#secret` taint for one `MOP_STORE`.
-local step_ct_store(st: VerifySt, m: MOp) -> VerifySt {
+local step_ct_store(st: VerifySt, op: int, m: MOp) -> VerifySt {
   bad_addr = bit_is_set(st.gpr_sec, m.src1);
   vt = m.flag != 1 && (if m.is_xmm then bit_is_set(st.xmm_sec, m.src2) else bit_is_set(st.gpr_sec, m.src2));
   is_slot = m.src1 == REG_RBP && bitAnd(m.disp, 7) == 0;
-  bad_stack = m.src1 == REG_RBP && m.disp >= 0 || vt && (m.src1 == REG_RSP || m.src1 == REG_RBP && !is_slot);
+  local_frame = -st.rsp_delta - (if st.rbp_pushed then 8 else 0);
+  bad_rbp_st = m.src1 == REG_RBP && (m.disp > -8 || m.disp < -local_frame || !is_slot);
+  bad_rsp_st = m.src1 == REG_RSP
+    && op != OP_PUSH_R
+    && (m.disp < 0 || bitAnd(m.disp, 7) != 0 || m.disp + 8 > local_frame);
+  bad_stack = bad_rbp_st || bad_rsp_st || vt && m.src1 == REG_RSP;
   st0 = if is_slot {
     st with { slot_sec = st.slot_sec.set(m.disp, if vt then 1 else 0), any_slot_sec = st.any_slot_sec || vt }
   } else { st with { mem_sec = st.mem_sec || vt } };
@@ -146,7 +168,10 @@ local step_ct_set_reg(st: VerifySt, m: MOp) -> VerifySt {
       st with { gpr_sec = bit_set(st.gpr_sec, m.dst, false) }
     }
   } else if m.flag == 2 {
-    st with { gpr_sec = bit_set(st.gpr_sec, m.dst, st.flags_sec || bit_is_set(st.gpr_sec, m.src1)) }
+    st with {
+      ok_ct = st.ok_ct && !st.flags_fp,
+      gpr_sec = bit_set(st.gpr_sec, m.dst, st.flags_sec || bit_is_set(st.gpr_sec, m.src1)),
+    }
   } else if m.flag == 5 {
     bad_cnt = bit_is_set(st.gpr_sec, m.src2);
     t = bit_is_set(st.gpr_sec, m.src1) || bad_cnt;
@@ -179,21 +204,20 @@ local step_ct_mop(
   bad_rsp = writes_gpr && !m.is_xmm && m.dst == REG_RSP && !allow_rsp_mop(op, inst_dst, m);
   bad_rbp_m = writes_gpr && !m.is_xmm && m.dst == REG_RBP && !(fl.rbp_init || fl.rbp_pop_m);
   bad_rbp_c = writes_gpr && !m.is_xmm && m.dst == REG_RBP && !(fl.rbp_init || allow_rbp_pop_ct);
-  st_m = if bad_rsp || bad_rbp_m { st with { ok_meets = false } } else { st };
+  local_f = -st.rsp_delta - (if st.rbp_pushed then 8 else 0);
+  bad_fst_m = !cryptosafe
+    && m.kind == MOP_STORE
+    && (m.src1 == REG_RBP && (m.disp > -8 || m.disp < -local_f || bitAnd(m.disp, 7) != 0)
+      || m.src1 == REG_RSP
+        && op != OP_PUSH_R
+        && (m.disp < 0 || bitAnd(m.disp, 7) != 0 || m.disp + 8 > local_f));
+  st_m = if bad_rsp || bad_rbp_m || bad_fst_m { st with { ok_meets = false } } else { st };
   if !cryptosafe { st_m } else {
     fp_ok = ct_fp_mop_ok(op, inst_dst, m, fl, prev_rbp_set, prev_rbp_popped);
     st_r = if bad_rbp_c || !fp_ok { st_m with { ok_ct = false } } else { st_m };
     if m.kind == MOP_BRANCH && m.flag == 1 { st_r with { ok_ct = false } } else if m.kind == MOP_LOAD {
-      bad_addr = bit_is_set(st_r.gpr_sec, m.src1) || bit_is_set(st_r.gpr_sec, m.src2);
-      is_slot = m.src1 == REG_RBP && m.src2 < 0 && bitAnd(m.disp, 7) == 0;
-      t = if is_slot { (st_r.slot_sec.get(m.disp) else #notFound -> 0) != 0 || st_r.mem_sec } else if m.src1
-        < 0
-        && m.src2 < 0 { false } else { st_r.mem_sec || st_r.any_slot_sec };
-      st1 = st_r with { ok_ct = st_r.ok_ct && !bad_addr };
-      if m.is_xmm { st1 with { xmm_sec = bit_set(st1.xmm_sec, m.dst, t) } } else {
-        st1 with { gpr_sec = bit_set(st1.gpr_sec, m.dst, t) }
-      }
-    } else if m.kind == MOP_STORE { step_ct_store(st_r, m) } else if m.kind == MOP_OPAQUE {
+      step_ct_load(st_r, op, m, local_f)
+    } else if m.kind == MOP_STORE { step_ct_store(st_r, op, m) } else if m.kind == MOP_OPAQUE {
       sm = if m.is_xmm then st_r.xmm_sec else st_r.gpr_sec;
       bad_ctrl = m.flag == 1 && bit_is_set(sm, m.src1);
       t = bit_is_set(sm, m.dst) || bit_is_set(sm, m.src1) || bit_is_set(sm, m.src2);
@@ -203,11 +227,15 @@ local step_ct_mop(
       }
     } else if m.kind == MOP_FLAGS {
       sm = if m.is_xmm then st_r.xmm_sec else st_r.gpr_sec;
-      f_t = bit_is_set(sm, m.src1) || bit_is_set(sm, m.src2);
-      st_r with { flags_sec = if m.flag == 1 then st_r.flags_sec || f_t else f_t }
+      fp_f = !m.is_xmm && (is_fp_reg(m.src1) || is_fp_reg(m.src2));
+      f_t = bit_is_set(sm, m.src1) || bit_is_set(sm, m.src2) || fp_f;
+      st_r with {
+        flags_sec = if m.flag == 1 then st_r.flags_sec || f_t else f_t,
+        flags_fp = if m.flag == 1 then st_r.flags_fp || fp_f else fp_f,
+      }
     } else if m.kind == MOP_ITE {
       t = st_r.flags_sec || bit_is_set(st_r.gpr_sec, m.dst) || bit_is_set(st_r.gpr_sec, m.src1);
-      st_r with { gpr_sec = bit_set(st_r.gpr_sec, m.dst, t) }
+      st_r with { ok_ct = st_r.ok_ct && !st_r.flags_fp, gpr_sec = bit_set(st_r.gpr_sec, m.dst, t) }
     } else if m.kind == MOP_SET_REG { step_ct_set_reg(st_r, m) } else if m.kind == MOP_SYS
       && (m.flag == 0 || m.flag == 1) {
       ok1 = st_r.ok_ct && (m.flag == 0 || !bit_is_set(st_r.gpr_sec, m.src1));
@@ -216,6 +244,7 @@ local step_ct_mop(
         gpr_sec = bitOr(st_r.gpr_sec, 4039),
         xmm_sec = bitOr(st_r.xmm_sec, 65535),
         flags_sec = true,
+        flags_fp = false,
         mem_sec = true,
       }
     } else if m.kind == MOP_SYS && m.flag == 3 {
@@ -268,8 +297,9 @@ local update_inst_st(
     rsp_delta = if fl.is_term && fl.f_locked then fl.f_depth else fl.new_rsp,
     frame_depth = fl.f_depth,
     frame_locked = fl.f_locked,
+    rbp_pushed = st.rbp_pushed || fl.push_rbp,
     rbp_set = st.rbp_set || fl.rbp_init,
-    rbp_popped = if fl.is_term && !cryptosafe then false else st.rbp_popped || fl.rbp_pop_m,
+    rbp_popped = if fl.is_term then false else st.rbp_popped || fl.rbp_pop_m,
     seen_term = st.seen_term || fl.is_term,
     in_epilogue = if fl.is_term then false else fl.in_ep,
     entry_ok = e_ok,
@@ -313,16 +343,67 @@ local step_verify_inst(
     new_rsp:,
     f_depth: if lock_now then st.rsp_delta else st.frame_depth,
     f_locked: st.frame_locked || lock_now,
-    rbp_init: pre_frame && st.rsp_delta == -8 && st.dirty_count == 0 && !st.any_slot_sec && is_rbp_setup,
-    rbp_pop_m: in_ep && op == OP_POP_R && inst.dst == REG_RBP && new_rsp == 0,
-    push_rbp: pre_frame && op == OP_PUSH_R && inst.src == REG_RBP && st.rsp_delta == 0,
+    rbp_init: pre_frame
+      && st.rbp_pushed
+      && st.rsp_delta == -8
+      && st.dirty_count == 0
+      && !st.any_slot_sec
+      && is_rbp_setup,
+    rbp_pop_m: in_ep
+      && st.rbp_pushed
+      && !st.rbp_popped
+      && op == OP_POP_R
+      && inst.dst == REG_RBP
+      && new_rsp == 0,
+    push_rbp: pre_frame && !st.rbp_pushed && op == OP_PUSH_R && inst.src == REG_RBP && st.rsp_delta == 0,
   );
-  m_ok = meets_inst_ok(st.frame_locked, st.guard_count, inst, next_pc, pc_set, fl);
+  m_ok = meets_inst_ok(
+    st.frame_locked,
+    st.guard_count,
+    st.rbp_pushed,
+    st.rbp_set,
+    st.rbp_popped,
+    inst,
+    next_pc,
+    pc_set,
+    fl,
+  );
   ct_ok = ct_inst_ok(st.seen_term, st.in_epilogue, st.dirty_count, inst, fl, cryptosafe);
   st1 = update_inst_st(st, inst, pc, mops.len, fl, isa_ok, m_ok, ct_ok, cryptosafe);
   pop_c = fl.rbp_pop_m && st.dirty_count == 0;
   run_mops(st1, op, inst.dst, mops, fl, cryptosafe, pop_c, st.rbp_set, st.rbp_popped)
 }
+
+/// Constructs the initial empty [VerifySt] seeded with caller `#secret` GPR/XMM masks.
+local mk_init_st(init_secret_gpr_mask: int, init_secret_xmm_mask: int) -> VerifySt = VerifySt(
+  ok_isa: true,
+  ok_meets: true,
+  ok_ct: true,
+  rsp_delta: 0,
+  frame_depth: 0,
+  frame_locked: false,
+  rbp_pushed: false,
+  rbp_set: false,
+  rbp_popped: false,
+  seen_term: false,
+  in_epilogue: false,
+  entry_ok: Map(),
+  gpr_sec: init_secret_gpr_mask,
+  xmm_sec: init_secret_xmm_mask,
+  flags_sec: false,
+  flags_fp: false,
+  mem_sec: false,
+  any_slot_sec: false,
+  slot_sec: Map(),
+  dirty_spills: Map(),
+  dirty_count: 0,
+  mop_count: 0,
+  cmov_count: 0,
+  wipe_count: 0,
+  branch_count: 0,
+  guard_count: 0,
+  idiv_count: 0,
+);
 
 /// Verifies raw emitted x86-64 machine code [code] via canonical decoding, `MOp` lowering, unary safety
 /// `Meets`, Lemire ISA gating, and 1-bit `#secret` constant-time verification.
@@ -354,33 +435,7 @@ verify_machine_code(
         while k < reloc_offs.len;
         m' = m.set(gi(reloc_offs, k, -1), 1);
       }.m;
-      st0 = VerifySt(
-        ok_isa: true,
-        ok_meets: true,
-        ok_ct: true,
-        rsp_delta: 0,
-        frame_depth: 0,
-        frame_locked: false,
-        rbp_set: false,
-        rbp_popped: false,
-        seen_term: false,
-        in_epilogue: false,
-        entry_ok: Map(),
-        gpr_sec: init_secret_gpr_mask,
-        xmm_sec: init_secret_xmm_mask,
-        flags_sec: false,
-        mem_sec: false,
-        any_slot_sec: false,
-        slot_sec: Map(),
-        dirty_spills: Map(),
-        dirty_count: 0,
-        mop_count: 0,
-        cmov_count: 0,
-        wipe_count: 0,
-        branch_count: 0,
-        guard_count: 0,
-        idiv_count: 0,
-      );
+      st0 = mk_init_st(init_secret_gpr_mask, init_secret_xmm_mask);
       empty_i = X64Inst(op: OP_NOP, dst: 0, src: 0, src2: 0, scale: 0, cc: 0, disp: 0, imm: 0);
       fin = loop k {
         initial .st = st0;

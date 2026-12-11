@@ -181,10 +181,13 @@ step_rsp_delta(cur_rsp: int, inst: X64Inst) -> int {
   } else { cur_rsp }
 }
 
-/// Evaluates instruction-level `Meets` stack-balance, alignment, relocation, branch, and guard safety.
+/// Evaluates instruction-level `Meets` stack, `RBP` integrity, alignment, relocation, and guard safety.
 meets_inst_ok(
   frame_locked: bool,
   guard_count: int,
+  rbp_pushed: bool,
+  rbp_set: bool,
+  rbp_popped: bool,
   inst: X64Inst,
   next_pc: int,
   pc_set: Map(int, int),
@@ -193,26 +196,31 @@ meets_inst_ok(
   op = inst.op;
   imm_rsp_ok = op != OP_SUB_RI && op != OP_ADD_RI || inst.dst != REG_RSP || inst.imm > 0;
   grow_ok = !frame_locked || op != OP_PUSH_R && !(op == OP_SUB_RI && inst.dst == REG_RSP);
-  is_intra = op == OP_JCC_REL32
-    || op == OP_JMP_REL32 && !fl.is_rel_jmp
-    || op == OP_CALL_REL32 && !fl.is_rel_call;
+  is_intra = op == OP_JCC_REL32 || op == OP_JMP_REL32 && !fl.is_rel_jmp;
   br_ok = !is_intra
     || !fl.in_ep
       && fl.f_locked
       && fl.new_rsp == fl.f_depth
       && (pc_set.get(next_pc + inst.disp) else #notFound -> 0) != 0;
-  call_ok = op != OP_CALL_REL32 && op != OP_CALL_REG || !fl.in_ep && bitAnd(fl.new_rsp + 8, 15) == 0;
+  call_ok = op != OP_CALL_REL32 && op != OP_CALL_REG
+    || !fl.in_ep && bitAnd(fl.new_rsp + 8, 15) == 0 && (op != OP_CALL_REL32 || fl.is_rel_call);
+  rbp_slot_ok = !(rbp_pushed && !rbp_popped && !fl.rbp_pop_m) || fl.new_rsp <= -8;
+  post_pushed = rbp_pushed || fl.push_rbp;
+  post_set = rbp_set || fl.rbp_init;
+  post_popped = rbp_popped || fl.rbp_pop_m;
+  term_ok = !fl.is_term || fl.new_rsp == 0 && (!post_pushed && !post_set || post_popped);
   fl.new_rsp <= 0
     && imm_rsp_ok
     && grow_ok
     && br_ok
     && call_ok
-    && (!fl.is_term || fl.new_rsp == 0)
+    && rbp_slot_ok
+    && term_ok
     && (op != OP_LEA_RIP || fl.is_rel_lea)
     && (op != OP_IDIV_R || guard_count > 0)
 }
 
-/// Verifies every intra-function branch/call target lands on a valid body PC with consistent `frame_depth`.
+/// Verifies every intra-function branch target lands on a valid body PC with consistent `frame_depth`.
 ///
 /// ## Params
 /// - [ds]: Decoded instruction stream.
@@ -220,7 +228,7 @@ meets_inst_ok(
 /// - [entry_ok]: Map from valid steady-state body PC to `1`.
 ///
 /// ## Returns
-/// `true` iff every intra-function `jcc`/`jmp`/`call` target lands at a valid steady-state body PC.
+/// `true` iff every intra-function `jcc`/`jmp` target lands at a valid steady-state body PC.
 verify_branch_targets(ds: DecodedStream, rel_set: Map(int, int), entry_ok: Map(int, int)) -> bool {
   empty_i = X64Inst(op: OP_NOP, dst: 0, src: 0, src2: 0, scale: 0, cc: 0, disp: 0, imm: 0);
   loop k {
@@ -230,7 +238,7 @@ verify_branch_targets(ds: DecodedStream, rel_set: Map(int, int), entry_ok: Map(i
     op = inst.op;
     npc = gi(ds.next_pcs, k, 0);
     is_rel = (rel_set.get(npc - 4) else #notFound -> 0) != 0;
-    is_intra = op == OP_JCC_REL32 || (op == OP_JMP_REL32 || op == OP_CALL_REL32) && !is_rel;
+    is_intra = op == OP_JCC_REL32 || op == OP_JMP_REL32 && !is_rel;
     if is_intra && (entry_ok.get(npc + inst.disp) else #notFound -> 0) == 0 {
       ok' = false;
     };

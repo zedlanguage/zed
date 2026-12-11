@@ -1,8 +1,10 @@
-//! CFG reachability, Cooper-Harvey-Kennedy immediate dominators, `O(1)` Euler-tour SSA dominance queries, and
-//! opcode GPR-vs-XMM type-class validation for `IrFunc` in `zed/backend/x64_full/`.
+//! CFG reachability, iterative Lengauer-Tarjan immediate dominators (`O((B + E) log B)` worst-case),
+//! canonical reducible RPO validation, `O(1)` Euler-tour SSA dominance queries, and opcode GPR-vs-XMM
+//! type-class validation for `IrFunc` in `zed/backend/x64_full/`.
 //!
-//! Pure module (`PortCaps = []`). Enforces strict register-class agreement (`R4-B5`) and true CFG SSA
-//! dominance over reachable blocks (`R4-B6`) in linear `O(N + B)` time with zero recursion.
+//! Pure module (`PortCaps = []`). Enforces strict register-class agreement (`R4-B5`), worst-case
+//! `O((B + E) log B)` Lengauer-Tarjan SSA dominance (`R4-B6`, `R5-B3`), and canonical reducible RPO block
+//! layout (`R5-B4`) with zero recursion.
 
 import bytes_util.{fill_ints, gi, si};
 
@@ -140,32 +142,51 @@ local cfg_succs(fn: IrFunc) -> CfgSuccs | #invalidIr {
   if st.ok then CfgSuccs(s0: st.s0, s1: st.s1) else #invalidIr
 }
 
-/// Computes iterative DFS postorder from entry block `0`, failing closed if any block is unreachable.
-local cfg_postorder(nb: int, s0: [int], s1: [int]) -> [int] | #invalidIr {
+/// 1-indexed DFS numbering tables for iterative Lengauer-Tarjan dominators.
+local struct DfsNum { dfn: [int], ver: [int], par: [int] }
+
+/// Iterative DFS traversal state threaded through [cfg_dfs_num].
+local struct DfsSt { stk_b: [int], stk_i: [int], dfn: [int], ver: [int], par: [int], sp: int, timer: int }
+
+/// Executes one iterative DFS stack transition over block successors `(s0, s1)`.
+local step_dfs(st: DfsSt, s0: [int], s1: [int]) -> DfsSt {
+  u = gi(st.stk_b, st.sp - 1, 0);
+  idx = gi(st.stk_i, st.sp - 1, 0);
+  if idx >= 2 { st with { sp = st.sp - 1 } } else {
+    v = if idx == 0 then gi(s0, u, -1) else gi(s1, u, -1);
+    si_u = si(st.stk_i, st.sp - 1, idx + 1);
+    if v >= 0 && gi(st.dfn, v, 1) == 0 {
+      nt = st.timer + 1;
+      DfsSt(
+        stk_b: si(st.stk_b, st.sp, v),
+        stk_i: si(si_u, st.sp, 0),
+        dfn: si(st.dfn, v, nt),
+        ver: si(st.ver, nt, v),
+        par: si(st.par, nt, gi(st.dfn, u, 1)),
+        sp: st.sp + 1,
+        timer: nt,
+      )
+    } else { st with { stk_i = si_u } }
+  }
+}
+
+/// Computes iterative DFS numbering from entry block `0`, failing closed if any block is unreachable.
+local cfg_dfs_num(nb: int, s0: [int], s1: [int]) -> DfsNum | #invalidIr {
+  init = DfsSt(
+    stk_b: fill_ints(nb, 0),
+    stk_i: fill_ints(nb, 0),
+    dfn: si(fill_ints(nb, 0), 0, 1),
+    ver: si(fill_ints(nb + 1, 0), 1, 0),
+    par: fill_ints(nb + 1, 0),
+    sp: 1,
+    timer: 1,
+  );
   res = loop {
-    initial stk_b = si(fill_ints(nb, 0), 0, 0);
-    initial stk_i = fill_ints(nb, 0);
-    initial seen = si(fill_ints(nb, 0), 0, 1);
-    initial sp = 1;
-    initial .post: [int] = [];
-    while sp > 0;
-    u = gi(stk_b, sp - 1, 0);
-    st = gi(stk_i, sp - 1, 0);
-    if st == 0 || st == 1 {
-      nxt_st = st + 1;
-      v = if st == 0 then gi(s0, u, -1) else gi(s1, u, -1);
-      push_v = v >= 0 && gi(seen, v, 1) == 0;
-      si_u = si(stk_i, sp - 1, nxt_st);
-      seen' = if push_v then si(seen, v, 1) else seen;
-      stk_b' = if push_v then si(stk_b, sp, v) else stk_b;
-      stk_i' = if push_v then si(si_u, sp, 0) else si_u;
-      sp' = if push_v then sp + 1 else sp;
-    } else {
-      post' = post.push(u);
-      sp' = sp - 1;
-    };
-  }.post;
-  if res.len == nb then res else #invalidIr
+    initial .st = init;
+    while st.sp > 0;
+    st' = step_dfs(st, s0, s1);
+  }.st;
+  if res.timer == nb then DfsNum(dfn: res.dfn, ver: res.ver, par: res.par) else #invalidIr
 }
 
 /// Builds CSR predecessor lists `(offs, csr)` from block successor arrays `(s0, s1)`.
@@ -200,68 +221,115 @@ local cfg_preds_csr(nb: int, s0: [int], s1: [int]) -> ([int], [int]) {
   (offs, csr)
 }
 
-/// Cooper-Harvey-Kennedy dominator-tree intersection using RPO rank [rpo_pos].
-local chk_intersect(idom: [int], rpo_pos: [int], a: int, b: int) -> int = loop {
-  initial .f1 = a;
-  initial f2 = b;
-  while f1 != f2;
-  if gi(rpo_pos, f1, 0) > gi(rpo_pos, f2, 0) {
-    f1' = gi(idom, f1, 0);
-  } else {
-    f2' = gi(idom, f2, 0);
-  };
-}.f1;
+/// Path-compressing union-find state for Lengauer-Tarjan `eval`/`link`.
+local struct LtSt { dsu: [int], label: [int], semi: [int] }
 
-/// Folds immediate dominator candidate for block [b] across all processed predecessors.
-local cfg_step_idom_block(cur: [int], rpo_pos: [int], p_off: [int], p_csr: [int], b: int) -> int {
-  lo = gi(p_off, b, 0);
-  hi = gi(p_off, b + 1, lo);
-  loop j {
-    initial .acc = -1;
+/// Iteratively compresses the ancestor chain from DFS node [v] up to its forest root.
+local lt_compress(st: LtSt, v: int) -> LtSt {
+  walk = loop {
+    initial .cur = v;
+    initial .path: [int] = [];
+    while gi(st.dsu, cur, 0) != 0;
+    path' = path.push(cur);
+    cur' = gi(st.dsu, cur, 0);
+  };
+  root = walk.cur;
+  plen = walk.path.len;
+  fin = loop idx {
+    initial .dsu = st.dsu;
+    initial .label = st.label;
+    while idx + 1 < plen;
+    u = gi(walk.path, plen - 2 - idx, 0);
+    p = gi(dsu, u, 0);
+    lu = gi(label, u, u);
+    lp = gi(label, p, p);
+    label' = if gi(st.semi, lp, lp) < gi(st.semi, lu, lu) then si(label, u, lp) else label;
+    dsu' = si(dsu, u, root);
+  };
+  st with { dsu = fin.dsu, label = fin.label }
+}
+
+/// Evaluates Lengauer-Tarjan `eval(v)` with zero-allocation fast paths for forest depth `<= 1`.
+local lt_eval(st: LtSt, v: int) -> (LtSt, int) {
+  p = gi(st.dsu, v, 0);
+  if p == 0 { (st, v) } else if gi(st.dsu, p, 0) == 0 { (st, gi(st.label, v, v)) } else {
+    st2 = lt_compress(st, v);
+    (st2, gi(st2.label, v, v))
+  }
+}
+
+/// State carried across the backward Lengauer-Tarjan sweep (`w = nb` down to `2`).
+local struct LtLoop { lt: LtSt, b_head: [int], b_next: [int], dom_t: [int] }
+
+/// Runs one backward Lengauer-Tarjan step for DFS vertex [w] (`2..=nb`).
+local lt_step_w(st: LtLoop, w: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> LtLoop {
+  u_blk = gi(dn.ver, w, 0);
+  lo = gi(p_off, u_blk, 0);
+  hi = gi(p_off, u_blk + 1, lo);
+  lt_p = loop j {
+    initial .lt = st.lt;
     while lo + j < hi;
-    p = gi(p_csr, lo + j, -1);
-    if p >= 0 && gi(cur, p, -1) != -1 {
-      acc' = if acc == -1 then p else chk_intersect(cur, rpo_pos, p, acc);
-    };
-  }.acc
-}
-
-/// Result of one Cooper-Harvey-Kennedy immediate-dominator relaxation sweep.
-local struct IdomStep { cur: [int], ch: bool }
-
-/// Runs one RPO relaxation sweep over blocks `1..<nb`.
-local cfg_idom_pass(
-  nb: int,
-  idom: [int],
-  rpo: [int],
-  rpo_pos: [int],
-  p_off: [int],
-  p_csr: [int],
-) -> IdomStep {
-  st = loop k {
-    initial .cur = idom;
-    initial .ch = false;
-    while k < nb;
-    if k > 0 {
-      b = gi(rpo, k, 0);
-      ni = cfg_step_idom_block(cur, rpo_pos, p_off, p_csr, b);
-      upd = ni != -1 && ni != gi(cur, b, -1);
-      cur' = if upd then si(cur, b, ni) else cur;
-      ch' = ch || upd;
-    };
+    v_dfn = gi(dn.dfn, gi(p_csr, lo + j, 0), 0);
+    (lt1, ev) = lt_eval(lt, v_dfn);
+    se = gi(lt1.semi, ev, ev);
+    sw = gi(lt1.semi, w, w);
+    lt' = if se < sw then lt1 with { semi = si(lt1.semi, w, se) } else lt1;
+  }.lt;
+  sw = gi(lt_p.semi, w, w);
+  bn1 = si(st.b_next, w, gi(st.b_head, sw, 0));
+  bh1 = si(st.b_head, sw, w);
+  p = gi(dn.par, w, 1);
+  lt_l = lt_p with { dsu = si(lt_p.dsu, w, p) };
+  v0 = gi(bh1, p, 0);
+  bh2 = si(bh1, p, 0);
+  fl = loop {
+    initial v = v0;
+    initial .lt = lt_l;
+    initial .dt = st.dom_t;
+    while v != 0;
+    (lt2, u_min) = lt_eval(lt, v);
+    dval = if gi(lt2.semi, u_min, u_min) < gi(lt2.semi, v, v) then u_min else p;
+    dt' = si(dt, v, dval);
+    lt' = lt2;
+    v' = gi(bn1, v, 0);
   };
-  IdomStep(cur: st.cur, ch: st.ch)
+  LtLoop(lt: fl.lt, b_head: bh2, b_next: bn1, dom_t: fl.dt)
 }
 
-/// Computes exact Cooper-Harvey-Kennedy immediate dominators `idom[0..nb]`.
-local cfg_compute_idom(nb: int, rpo: [int], rpo_pos: [int], p_off: [int], p_csr: [int]) -> [int] = loop {
-  initial .idom = si(fill_ints(nb, -1), 0, 0);
-  initial changed = true;
-  while changed;
-  step = cfg_idom_pass(nb, idom, rpo, rpo_pos, p_off, p_csr);
-  idom' = step.cur;
-  changed' = step.ch;
-}.idom;
+/// Computes exact Lengauer-Tarjan immediate dominators `idom[0..nb]` in `O((B + E) log B)` worst-case time.
+local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [int] {
+  init_id = loop i {
+    initial .a = fill_ints(nb + 1, 0);
+    while i <= nb;
+    a' = si(a, i, i);
+  }.a;
+  st0 = LtLoop(
+    lt: LtSt(dsu: fill_ints(nb + 1, 0), label: init_id, semi: init_id),
+    b_head: fill_ints(nb + 1, 0),
+    b_next: fill_ints(nb + 1, 0),
+    dom_t: fill_ints(nb + 1, 0),
+  );
+  bwd = loop k {
+    initial .st = st0;
+    while k + 1 < nb;
+    st' = lt_step_w(st, nb - k, dn, p_off, p_csr);
+  }.st;
+  dt = loop w {
+    initial .d = bwd.dom_t;
+    while w <= nb;
+    if w >= 2 {
+      dw = gi(d, w, 0);
+      d' = if dw != gi(bwd.lt.semi, w, 0) then si(d, w, gi(d, dw, 0)) else d;
+    };
+  }.d;
+  loop w {
+    initial .idom = fill_ints(nb, 0);
+    while w <= nb;
+    if w >= 2 {
+      idom' = si(idom, gi(dn.ver, w, 0), gi(dn.ver, gi(dt, w, 1), 0));
+    };
+  }.idom
+}
 
 /// Builds Euler-tour `(tin, tout)` over the `idom` tree in exact `O(B)` time with zero recursion.
 local idom_euler_tour(nb: int, idom: [int]) -> DomTree {
@@ -315,35 +383,35 @@ local idom_euler_tour(nb: int, idom: [int]) -> DomTree {
   DomTree(tin: res.tin, tout: res.tout)
 }
 
-/// Builds [DomTree] from validated DFS postorder [post] and block successors `(s0, s1)`.
-local cfg_build_from_post(nb: int, s0: [int], s1: [int], post: [int]) -> DomTree {
-  rpo_st = loop k {
-    initial .r = fill_ints(nb, 0);
-    initial .rp = fill_ints(nb, 0);
-    while k < nb;
-    b = gi(post, nb - 1 - k, 0);
-    r' = si(r, k, b);
-    rp' = si(rp, b, k);
-  };
-  p_off, p_csr = cfg_preds_csr(nb, s0, s1);
-  idom = cfg_compute_idom(nb, rpo_st.r, rpo_st.rp, p_off, p_csr);
-  idom_euler_tour(nb, idom)
-}
+/// Verifies every CFG edge `u -> v` is either forward (`v > u`) or a dominated loop back-edge (`v dom u`).
+local cfg_edges_rpo_reducible(nb: int, s0: [int], s1: [int], dom: DomTree) -> bool = loop u {
+  initial .ok = true;
+  while u < nb && ok;
+  t0 = gi(s0, u, -1);
+  t1 = gi(s1, u, -1);
+  ok0 = t0 < 0 || t0 > u || ir_dom_dominates(dom, t0, u);
+  ok1 = t1 < 0 || t1 > u || ir_dom_dominates(dom, t1, u);
+  ok' = ok0 && ok1;
+}.ok;
 
-/// Validates CFG reachability from block `0` and builds the `O(1)` Euler-tour [DomTree].
+/// Validates CFG reachability, canonical reducible RPO layout, and builds the `O(1)` Euler-tour [DomTree].
 ///
 /// ## Params
 /// - [fn]: Candidate `IrFunc` whose block boundaries have already been validated.
 ///
 /// ## Returns
-/// [DomTree] for `O(1)` dominance queries, or `#invalidIr` if any edge is OOB or any block is unreachable.
+/// [DomTree] for `O(1)` dominance queries, or `#invalidIr` if any edge is OOB, unreachable, or non-RPO.
 ir_build_dom_tree(fn: IrFunc) -> DomTree | #invalidIr {
   nb = fn.num_blocks;
   match cfg_succs(fn) {
     #invalidIr -> #invalidIr,
-    succ -> match cfg_postorder(nb, succ.s0, succ.s1) {
+    succ -> match cfg_dfs_num(nb, succ.s0, succ.s1) {
       #invalidIr -> #invalidIr,
-      post -> cfg_build_from_post(nb, succ.s0, succ.s1, post),
+      dn -> {
+        (p_off, p_csr) = cfg_preds_csr(nb, succ.s0, succ.s1);
+        dom = idom_euler_tour(nb, cfg_compute_idom_lt(nb, dn, p_off, p_csr));
+        if cfg_edges_rpo_reducible(nb, succ.s0, succ.s1, dom) then dom else #invalidIr
+      },
     },
   }
 }

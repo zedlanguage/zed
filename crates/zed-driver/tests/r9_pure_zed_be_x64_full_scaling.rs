@@ -285,8 +285,9 @@ fn invoke_prebuilt(
 fn r9_pure_zed_be_x64_full_pmu_scaling_and_negative_controls() -> TestRes {
     let driver = r#"
 import inst.{X64Inst};
-import ir.{IrFunc};
-import isa_tiers.{isa_o1_tier_doit_probe};
+import ir.{IR_BR_IF, IR_CONST_I64, IR_JMP, IR_PARAM, IR_RET, IrFunc};
+import ir_validate.{ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK, isa_o1_tier_doit_probe};
 import pipeline.{build_scaling_cfg, compile_cfg_to_elf_len};
 import samples.{all_opcode_samples, bench_encode_decode_samples};
 
@@ -295,8 +296,116 @@ run_enc_dec_samples(samples: [X64Inst], n: int) -> int = bench_encode_decode_sam
 make_cfg_fixture(n: int) -> IrFunc = build_scaling_cfg(n);
 run_compile_cfg_elf(fn: IrFunc) -> int = compile_cfg_to_elf_len(fn);
 run_o1_tier(n: int) -> int = isa_o1_tier_doit_probe(n);
+
+// Valid acyclic 2-arm parallel diamond ladder (B = 3*m + 3; previously Theta(B^2) = 42.30x under CHK).
+make_diamond_ladder_cfg(m: int) -> IrFunc {
+  nb = 3 * m + 3;
+  // Block layout (strictly RPO): 0 -> (1, 2); for k in 0..<m:
+  // a_k = 1 + 3*k -> (a_{k+1}, u_k), b_k = 2 + 3*k -> (b_{k+1}, u_k), u_k = 3 + 3*k -> ret
+  // Final leaves: a_m = 1 + 3*m -> ret, b_m = 2 + 3*m -> ret
+  st = loop b {
+    initial .bs: [int] = [];
+    initial .bl: [int] = [];
+    initial .ops: [int] = [];
+    initial .tys: [int] = [];
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .a2: [int] = [];
+    initial .im: [int] = [];
+    initial .sec: [int] = [];
+    while b < nb;
+    if b == 0 {
+      bs' = bs.push(0); bl' = bl.push(2);
+      ops' = ops.push(IR_PARAM).push(IR_BR_IF);
+      tys' = tys.push(0).push(0);
+      a0' = a0.push(0).push(0); a1' = a1.push(0).push(1); a2' = a2.push(0).push(2);
+      im' = im.push(0).push(0); sec' = sec.push(0).push(0);
+    } else {
+      rem = (b - 1) mod 3;
+      k = (b - 1) div 3;
+      bs' = bs.push(ops.len); bl' = bl.push(1);
+      tys' = tys.push(0); im' = im.push(0); sec' = sec.push(0);
+      if k < m && (rem == 0 || rem == 1) {
+        ops' = ops.push(IR_BR_IF);
+        a0' = a0.push(0);
+        a1' = a1.push(b + 3);
+        a2' = a2.push(3 + 3 * k);
+      } else {
+        ops' = ops.push(IR_RET);
+        a0' = a0.push(0); a1' = a1.push(0); a2' = a2.push(0);
+      };
+    };
+  };
+  IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: nb,
+    block_start: st.bs, block_len: st.bl, ops: st.ops, types: st.tys,
+    a0: st.a0, a1: st.a1, a2: st.a2, imm: st.im, secret: st.sec,
+    call_args: [], phi_dsts: [], phi_srcs: [],
+  )
+}
+
+// Valid deg<=2 shifted comb DAG (B = 2*m + 2; previously Theta(B^2) = 38.54x under CHK).
+make_comb_dag_cfg(m: int) -> IrFunc {
+  nb = 2 * m + 2;
+  // RPO layout: 0 -> (1, m+1); Spine A: i in 1..<m -> (i+1, m+i), m -> 2*m+1; Spine B: m+1..2*m -> +1, 2*m+1 -> ret
+  st = loop b {
+    initial .bs: [int] = [];
+    initial .bl: [int] = [];
+    initial .ops: [int] = [];
+    initial .tys: [int] = [];
+    initial .a0: [int] = [];
+    initial .a1: [int] = [];
+    initial .a2: [int] = [];
+    initial .im: [int] = [];
+    initial .sec: [int] = [];
+    while b < nb;
+    if b == 0 {
+      bs' = bs.push(0); bl' = bl.push(2);
+      ops' = ops.push(IR_PARAM).push(IR_BR_IF);
+      tys' = tys.push(0).push(0);
+      a0' = a0.push(0).push(0); a1' = a1.push(0).push(1); a2' = a2.push(0).push(m + 1);
+      im' = im.push(0).push(0); sec' = sec.push(0).push(0);
+    } else if b < m {
+      bs' = bs.push(ops.len); bl' = bl.push(1);
+      ops' = ops.push(IR_BR_IF); tys' = tys.push(0);
+      a0' = a0.push(0); a1' = a1.push(b + 1); a2' = a2.push(m + b);
+      im' = im.push(0); sec' = sec.push(0);
+    } else if b == m {
+      bs' = bs.push(ops.len); bl' = bl.push(1);
+      ops' = ops.push(IR_JMP); tys' = tys.push(0);
+      a0' = a0.push(nb - 1); a1' = a1.push(0); a2' = a2.push(0);
+      im' = im.push(0); sec' = sec.push(0);
+    } else if b + 1 < nb {
+      bs' = bs.push(ops.len); bl' = bl.push(1);
+      ops' = ops.push(IR_JMP); tys' = tys.push(0);
+      a0' = a0.push(b + 1); a1' = a1.push(0); a2' = a2.push(0);
+      im' = im.push(0); sec' = sec.push(0);
+    } else {
+      bs' = bs.push(ops.len); bl' = bl.push(2);
+      ops' = ops.push(IR_CONST_I64).push(IR_RET);
+      tys' = tys.push(0).push(0);
+      a0' = a0.push(0).push(ops.len); a1' = a1.push(0).push(0); a2' = a2.push(0).push(0);
+      im' = im.push(1).push(0); sec' = sec.push(0).push(0);
+    };
+  };
+  IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: nb,
+    block_start: st.bs, block_len: st.bl, ops: st.ops, types: st.tys,
+    a0: st.a0, a1: st.a1, a2: st.a2, imm: st.im, secret: st.sec,
+    call_args: [], phi_dsts: [], phi_srcs: [],
+  )
+}
+
+run_validate_dag(fn: IrFunc) -> int = match ir_validate(fn) {
+  #invalidIr -> -1,
+  #cryptoViolation -> -2,
+  vblk -> vblk.len,
+};
+
 main() -> int = run_enc_dec_samples(make_samples(), 16)
   + run_compile_cfg_elf(make_cfg_fixture(8))
+  + run_validate_dag(make_diamond_ladder_cfg(4))
+  + run_validate_dag(make_comb_dag_cfg(4))
   + run_o1_tier(3);
 "#;
     let be = CompiledBackendJit::build(driver)?;
@@ -337,6 +446,40 @@ main() -> int = run_enc_dec_samples(make_samples(), 16)
         BytesExpectation::MustAllocate,
         LINEAR_WORK_CAP,
         PREFERRED_RATIO,
+    )?;
+
+    // (b2) R5-B3 Lengauer-Tarjan worst-case O(B log B) DAG benchmarks (previously Theta(B^2) = 38-47x!):
+    let sym_make_dia = be.sym("make_diamond_ladder_cfg")?;
+    let sym_make_comb = be.sym("make_comb_dag_cfg")?;
+    let sym_val_dag = be.sym("run_validate_dag")?;
+    let r_dia = check_scaling(
+        "x64_full_ir_dom_diamond_ladder_64_to_512",
+        64,
+        3,
+        |n| PrebuiltFixture::build(&be.jit, sym_make_dia, &[OwnedWord::int(n as i64)], n),
+        |fx| invoke_prebuilt(&be.jit, sym_val_dag, fx, false, 100),
+    )?;
+    r_dia.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    assert_report(
+        &r_dia,
+        BytesExpectation::MustAllocate,
+        HARD_LIMIT_RATIO,
+        HARD_LIMIT_RATIO,
+    )?;
+
+    let r_comb = check_scaling(
+        "x64_full_ir_dom_comb_dag_64_to_512",
+        64,
+        3,
+        |n| PrebuiltFixture::build(&be.jit, sym_make_comb, &[OwnedWord::int(n as i64)], n),
+        |fx| invoke_prebuilt(&be.jit, sym_val_dag, fx, false, 100),
+    )?;
+    r_comb.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    assert_report(
+        &r_comb,
+        BytesExpectation::MustAllocate,
+        HARD_LIMIT_RATIO,
+        HARD_LIMIT_RATIO,
     )?;
 
     // (c) O(1) zero-allocation Lemire ISA tier + DOIT lookup (`1050 -> 8400`, 256 calls/sample).
