@@ -18,7 +18,13 @@ const HANDLE_TABLE: &str = concat!(
 fn unoptimized() -> crate::CompiledUnit {
     let src = std::fs::read_to_string(HANDLE_TABLE).unwrap();
     let cfg = CompileConfig::at(MiddleEndLevel::Off);
-    let mut unit = crate::compile_source("handle_table.zed", &src, cfg).unwrap();
+    let mut unit = crate::compile_source_with_mode(
+        "handle_table.zed",
+        &src,
+        cfg,
+        zed_syntax::SyntaxMode::DotAssign,
+    )
+    .unwrap();
     assert!(!unit.has_errors());
     let res = unit.staged.residual.as_mut().unwrap();
     assert_eq!(unsupported_table(&res.residual_module), Some("ddg_ranks"));
@@ -187,20 +193,27 @@ const PARENT_CHAIN: [&str; 2] = [
 
 #[test]
 fn release_output_has_no_multi_use_unique_values() {
-    let mut cases: Vec<String> = PARENT_CHAIN
+    let mut cases: Vec<(String, zed_syntax::SyntaxMode)> = PARENT_CHAIN
         .iter()
         .map(|body| {
-            format!(
-                "up(par: Vec(int), v: int) -> int = par[v] else #outOfBounds -> v;\n\
-                 walk(par: Vec(int), v: int) -> int = {body};\n\
-                 main() -> int = walk([0, 0, 1, 2, 1, 5, 5, 6, 7], 3);\n"
+            (
+                format!(
+                    "up(par: Vec(int), v: int) -> int = par[v] else #outOfBounds -> v;\n\
+                     walk(par: Vec(int), v: int) -> int = {body};\n\
+                     main() -> int = walk([0, 0, 1, 2, 1, 5, 5, 6, 7], 3);\n"
+                ),
+                zed_syntax::SyntaxMode::Legacy,
             )
         })
         .collect();
-    cases.push(std::fs::read_to_string(HANDLE_TABLE).unwrap());
-    for (idx, src) in cases.iter().enumerate() {
+    cases.push((
+        std::fs::read_to_string(HANDLE_TABLE).unwrap(),
+        zed_syntax::SyntaxMode::DotAssign,
+    ));
+    for (idx, (src, mode)) in cases.iter().enumerate() {
         let tag = format!("case{idx}.zed");
-        let unit = crate::compile_source(&tag, src, CompileConfig::default()).unwrap();
+        let unit =
+            crate::compile_source_with_mode(&tag, src, CompileConfig::default(), *mode).unwrap();
         assert!(unit.middle_end.unwrap().applied, "{tag}");
         let mut m = residual_of(&unit);
         m.ddg_ranks.clear();

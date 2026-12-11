@@ -181,8 +181,8 @@ pub use interleave_rt::{
 pub use intrinsics_driver::{
     MultiTierCompileOutput, MultiTierOracleReport, TierParityEntry, build_aot_with_cpu_tiers,
     build_aot_with_cpu_tiers_and_config, compile_source_with_cpu_tiers,
-    inspect_file_with_cpu_tiers, inspect_source_with_cpu_tiers, parse_cpu_tiers_flag,
-    verify_multi_tier_differential,
+    compile_source_with_cpu_tiers_with_mode, inspect_file_with_cpu_tiers,
+    inspect_source_with_cpu_tiers, parse_cpu_tiers_flag, verify_multi_tier_differential,
 };
 pub use live_debug::{
     DebugCheckpoint, FloatClass, LiveDebugConfig, LiveDebugError, LiveDebugSession,
@@ -478,25 +478,20 @@ pub fn optimize_verify_and_run_i64(
 }
 
 #[cfg(test)]
-#[path = "lib_smoke_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[path = "coverage_unit_tests.rs"]
 mod cov_tests;
-
 #[cfg(test)]
 #[path = "coverage_ext_tests.rs"]
 mod cov_tests_ext;
-
 #[cfg(test)]
 #[path = "coverage_final_tests.rs"]
 mod cov_tests_final;
-
 #[cfg(test)]
 #[path = "coverage_final2_tests.rs"]
 mod cov_tests_final2;
-
 #[cfg(test)]
 #[path = "coverage_final3_tests.rs"]
 mod cov_tests_final3;
+#[cfg(test)]
+#[path = "lib_smoke_tests.rs"]
+mod tests;

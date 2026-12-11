@@ -13,9 +13,10 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{OwnedWord, RtContext};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -61,31 +62,31 @@ struct BenchLinearFixture {
 }
 
 local bench_make_zir(base_z: LeZirModule, k: int) -> LeZirModule = {
-    local ops = [le_op_const_int(), le_op_param(), le_op_add(), le_op_ret()];
-    local aa = [k, 0, 0, 2];
-    local ab = [0, 0, 1, 0];
-    local ac = [0, 0, 0, 0];
-    local ah = le_hash_tape(ops, aa, ab, ac, 1, le_ty_int());
+    ops = [le_op_const_int(), le_op_param(), le_op_add(), le_op_ret()];
+    aa = [k, 0, 0, 2];
+    ab = [0, 0, 1, 0];
+    ac = [0, 0, 0, 0];
+    ah = le_hash_tape(ops, aa, ab, ac, 1, le_ty_int());
     base_z with { ops = ops, arg_a = aa, arg_b = ab, arg_c = ac, alpha_hash = ah, node_ranks = [0, 0, 1, 2], rank_from = [0, 1, 2], rank_to = [2, 2, 3] }
 };
 
 bench_build_linear_fixture(n: int) -> BenchLinearFixture = {
-    local cap = LeEvalCap(granted_caps: 255, allow_untrusted: false, allow_secret: false, max_ops: 64, max_memory_bytes: 65536);
-    local pcap = LeLivePatchCap(eval_cap: cap, allow_native: true, allow_table_mutation: true);
-    local base_z = le_compile_source_to_zir(cap, [120, 32, 43, 32, 49], 1, 0, le_taint_clean());
-    local lcap = LpCap(granted_mask: 2047, allow_splice: true);
-    local p1 = loop {
-        initial i = 0; initial t = le_table_new(le_profile_balanced(), 0); initial zs: [LeZirModule] = [];
-        initial lpt = lp_table_new(); initial cells: [LpMemoCell] = []; initial cbs: [int] = [];
-        initial scs: [int] = []; initial scl: [int] = [];
-        initial ofields: [LpRecordFieldVal] = []; initial schema: [LpSchemaField] = [];
-        initial frames: [LpLiveFrame] = [];
+    cap = LeEvalCap(granted_caps: 255, allow_untrusted: false, allow_secret: false, max_ops: 64, max_memory_bytes: 65536);
+    pcap = LeLivePatchCap(eval_cap: cap, allow_native: true, allow_table_mutation: true);
+    base_z = le_compile_source_to_zir(cap, [120, 32, 43, 32, 49], 1, 0, le_taint_clean());
+    lcap = LpCap(granted_mask: 2047, allow_splice: true);
+    p1 = loop {
+        initial i = 0; initial .t = le_table_new(le_profile_balanced(), 0); initial .zs: [LeZirModule] = [];
+        initial .lpt = lp_table_new(); initial .cells: [LpMemoCell] = []; initial .cbs: [int] = [];
+        initial .scs: [int] = []; initial .scl: [int] = [];
+        initial .ofields: [LpRecordFieldVal] = []; initial .schema: [LpSchemaField] = [];
+        initial .frames: [LpLiveFrame] = [];
         while i < n;
-        local z0 = bench_make_zir(base_z, i + 1);
-        local z1 = bench_make_zir(base_z, n + i + 17);
+        z0 = bench_make_zir(base_z, i + 1);
+        z1 = bench_make_zir(base_z, n + i + 17);
         t' = le_table_add(pcap, z0, le_tier_native(), t).table;
         zs' = zs.push(z1);
-        local callers = if i + 1 < n { [i + 1] } else { [] };
+        callers = if i + 1 < n { [i + 1] } else { [] };
         lpt' = lp_table_add_fn(lcap, lpt, 1000 + i, 2000 + i, 0, callers)[2];
         cells' = cells.push(LpMemoCell(val_id: i, producer_slot: i, val_digest: i + 100, rc_alive: true));
         cbs' = cbs.push(i); scs' = scs.push(i); scl' = scl.push(1);
@@ -94,10 +95,10 @@ bench_build_linear_fixture(n: int) -> BenchLinearFixture = {
         frames' = frames.push(LpLiveFrame(fn_slot: i, pinned_epoch: 1, zir_pc: 2, port_log_cursor: 0, has_osr_proof: true, osr_skeleton_ok: true, osr_handles_ok: true, osr_local_ty_ok: true, osr_target_pc: 5, write_start: 0, write_len: 0));
         i' = i + 1;
     };
-    local p2 = loop {
-        initial i = 0; initial ops: [IdempOpNode] = []; initial ast: [IdempAstStep] = [];
-        initial fws: [IdempFrameWrite] = []; initial sites: [R6gErasedSite] = [];
-        initial defs: [R6gStructDefault] = []; initial tsteps: [R6gTaintStep] = [];
+    p2 = loop {
+        initial i = 0; initial .ops: [IdempOpNode] = []; initial .ast: [IdempAstStep] = [];
+        initial .fws: [IdempFrameWrite] = []; initial .sites: [R6gErasedSite] = [];
+        initial .defs: [R6gStructDefault] = []; initial .tsteps: [R6gTaintStep] = [];
         while i < n;
         ops' = ops.push(IdempOpNode(op_id: 1, port_id: 1, has_key: true, key_id: i, has_arg_digest: true, arg_digest: i + 10, is_read: false, is_order_independent_read: false, is_write: true, op_idempotent_write: true, is_resource_close: false, args_depend_on_prior_read: false, args_deterministic: true, has_distinct_keys_proof: true, has_verified_contract: false, is_barrier: false));
         ast' = ast.push(IdempAstStep(kind: 2, sym_or_op: 1, port_id: 1, src_a: -1, src_b: -1, flag_a: true, flag_b: false));
@@ -107,7 +108,7 @@ bench_build_linear_fixture(n: int) -> BenchLinearFixture = {
         tsteps' = tsteps.push(R6gTaintStep(kind: 0, dst_a: i, dst_b: -1, src_a: 0, src_b: -1, extra: 0));
         i' = i + 1;
     };
-    local st0 = LpValueStore(cells: p1.cells, slot_cell_start: p1.scs, slot_cell_len: p1.scl, cells_by_slot: p1.cbs, live_rc_objects: n, reused_clean: 0, recomputed_dirty: 0, early_cutoffs: 0);
+    st0 = LpValueStore(cells: p1.cells, slot_cell_start: p1.scs, slot_cell_len: p1.scl, cells_by_slot: p1.cbs, live_rc_objects: n, reused_clean: 0, recomputed_dirty: 0, early_cutoffs: 0);
     BenchLinearFixture(
         n: n, le_cap: cap, le_pcap: pcap, le_tbl: p1.t, le_zirs: p1.zs,
         lp_cap: lcap, lp_tbl: p1.lpt, lp_edits: [LpEditSpec(slot_id: 0, sig_hash: 999999, alpha_hash: 888888, required_caps: 0)],
@@ -118,41 +119,41 @@ bench_build_linear_fixture(n: int) -> BenchLinearFixture = {
 };
 
 bench_run_linear_ports(fx: BenchLinearFixture) -> int = {
-    local dummy_z = le_empty_zir(0);
+    dummy_z = le_empty_zir(0);
     // 1. Amortized O(1) per-swap `le_table_swap` + `le_interpret_zir` across all `n` slots.
-    local le_lp = loop {
-        initial i = 0; initial t = fx.le_tbl; initial acc = 0;
+    le_lp = loop {
+        initial i = 0; initial .t = fx.le_tbl; initial .acc = 0;
         while i < fx.n;
-        local z = fx.le_zirs[i] else #outOfBounds -> dummy_z;
-        local sw = le_table_swap(fx.le_pcap, i, z, le_tier_native(), t);
-        local ev = le_interpret_zir(fx.le_cap, z, i, 0);
+        z = fx.le_zirs[i] else #outOfBounds -> dummy_z;
+        sw = le_table_swap(fx.le_pcap, i, z, le_tier_native(), t);
+        ev = le_interpret_zir(fx.le_cap, z, i, 0);
         t' = sw.table; acc' = acc + ev.val; i' = i + 1;
     };
     // 2. LivePatch reactive BFS diff + O(|dirty|) reconcile + O(F) schema migrate + O(|frames|+|dirty|) stack recovery.
-    local diff = lp_apply_reactive_diff(fx.lp_cap, fx.lp_tbl, fx.lp_edits);
-    local st1 = lp_reconcile_dirty_cone(fx.lp_store, diff.dirty_slots, 7);
-    local st2 = lp_shutdown_store(st1);
-    local mig = lp_migrate_record(fx.lp_old_fields, fx.lp_schema, fx.n);
-    local rec = lp_recover_paused_stack(diff.table, fx.lp_frames, diff.dirty_slots, [], [], 0, 0, lp_policy_defer_boundary(), false);
+    diff = lp_apply_reactive_diff(fx.lp_cap, fx.lp_tbl, fx.lp_edits);
+    st1 = lp_reconcile_dirty_cone(fx.lp_store, diff.dirty_slots, 7);
+    st2 = lp_shutdown_store(st1);
+    mig = lp_migrate_record(fx.lp_old_fields, fx.lp_schema, fx.n);
+    rec = lp_recover_paused_stack(diff.table, fx.lp_frames, diff.dirty_slots, [], [], 0, 0, lp_policy_defer_boundary(), false);
     // 3. Idempotent Rule-2 compose + AST walk + coalesce + rewind + O(S+D) R6 erased & taint.
-    local comp = idemp_compose_sequence(fx.id_ops);
-    local ast_r = idemp_analyze_ast(fx.id_ast, true, false);
-    local coal = idemp_plan_adjacent_coalesce(fx.id_ops);
-    local rwd = idemp_can_promote_rewind(fx.id_fws, fx.id_fws);
-    local r6e = r6g_check_erased_purity(fx.r6_sites, fx.r6_defs);
-    local r6t = r6g_propagate_taint(fx.n + 1, [r6g_taint_secret()], fx.r6_tsteps, fx.r6_defs);
+    comp = idemp_compose_sequence(fx.id_ops);
+    ast_r = idemp_analyze_ast(fx.id_ast, true, false);
+    coal = idemp_plan_adjacent_coalesce(fx.id_ops);
+    rwd = idemp_can_promote_rewind(fx.id_fws, fx.id_fws);
+    r6e = r6g_check_erased_purity(fx.r6_sites, fx.r6_defs);
+    r6t = r6g_propagate_taint(fx.n + 1, [r6g_taint_secret()], fx.r6_tsteps, fx.r6_defs);
     // 4. Universal Perceus resource `n`-deep chain acquire + constant-stack iterative drop.
-    local sp = res_default_spec(1);
-    local a0 = res_acquire(res_pool_new(), sp, 1);
-    local res_lp = loop {
-        initial i = 1; initial p = a0[0]; initial tip = a0[1];
+    sp = res_default_spec(1);
+    a0 = res_acquire(res_pool_new(), sp, 1);
+    res_lp = loop {
+        initial i = 1; initial .p = a0[0]; initial .tip = a0[1];
         while i < fx.n;
-        local nxt = res_acquire_with_deps(p, sp, i + 1, [tip]);
+        nxt = res_acquire_with_deps(p, sp, i + 1, [tip]);
         p' = res_release(nxt[0], tip); tip' = nxt[1]; i' = i + 1;
     };
-    local p_fin = res_release(res_lp.p, res_lp.tip);
+    p_fin = res_release(res_lp.p, res_lp.tip);
     if diff.ok && mig.ok && rec.ok && comp.idempotent_write && ast_r.writes_external && rwd.tier == idemp_tier2_rewind() && r6e == r6g_ok() && r6t.ok && res_is_conserved(p_fin) && st2.live_rc_objects == 0 {
-        le_lp.acc + st1.recomputed_dirty + mig.fields.len + coal.kept_count + p_fin.tracker.physical_close_count
+        le_lp.acc + le_lp.t.slots.len + st1.recomputed_dirty + mig.fields.len + coal.kept_count + p_fin.tracker.physical_close_count
     } else { -1 }
 };
 "#;
@@ -172,20 +173,20 @@ struct BenchO1Fixture {
 }
 
 bench_build_o1_fixture(n: int) -> BenchO1Fixture = {
-    local cap = LeEvalCap(granted_caps: 255, allow_untrusted: false, allow_secret: false, max_ops: 64, max_memory_bytes: 65536);
-    local pcap = LeLivePatchCap(eval_cap: cap, allow_native: true, allow_table_mutation: true);
-    local base_z = le_compile_source_to_zir(cap, [120, 32, 43, 32, 49], 1, 0, le_taint_clean());
-    local lcap = LpCap(granted_mask: 2047, allow_splice: true);
-    local sp = res_default_spec(1);
-    local mid = n div 2;
-    local lp = loop {
-        initial i = 0; initial letbl = le_table_new(le_profile_balanced(), 0);
-        initial lptbl = lp_table_new(); initial rpool = res_pool_new(); initial target_ah = 0;
+    cap = LeEvalCap(granted_caps: 255, allow_untrusted: false, allow_secret: false, max_ops: 64, max_memory_bytes: 65536);
+    pcap = LeLivePatchCap(eval_cap: cap, allow_native: true, allow_table_mutation: true);
+    base_z = le_compile_source_to_zir(cap, [120, 32, 43, 32, 49], 1, 0, le_taint_clean());
+    lcap = LpCap(granted_mask: 2047, allow_splice: true);
+    sp = res_default_spec(1);
+    mid = n div 2;
+    lp = loop {
+        initial i = 0; initial .letbl = le_table_new(le_profile_balanced(), 0);
+        initial .lptbl = lp_table_new(); initial .rpool = res_pool_new(); initial .target_ah = 0;
         while i < n;
-        local z = bench_make_zir(base_z, i + 1);
+        z = bench_make_zir(base_z, i + 1);
         letbl' = le_table_add(pcap, z, le_tier_native(), letbl).table;
         lptbl' = lp_table_add_fn(lcap, lptbl, 1000 + i, 2000 + i, 0, [])[2];
-        local acq = res_acquire(rpool, sp, i);
+        acq = res_acquire(rpool, sp, i);
         rpool' = res_close_once(acq[0], acq[1])[0];
         target_ah' = if i == mid { z.alpha_hash } else { target_ah };
         i' = i + 1;
@@ -203,14 +204,14 @@ bench_build_o1_fixture(n: int) -> BenchO1Fixture = {
 local bench_o1_step(fx: BenchO1Fixture, rem: int, acc: int) -> int =
     if rem <= 0 { acc }
     else {
-        local idx = fx.target_idx;
-        local p = le_lookup_slot_o1(fx.le_slots, idx);
-        local sl = le_lookup_alpha_o1(fx.alpha_keys, fx.alpha_vals, fx.alpha_mask, fx.target_ahash);
-        local cut = if lp_is_alpha_cutoff_o1(fx.lp_slots, idx, 1000 + idx, 2000 + idx) { 1 } else { 0 };
-        local safe = lp_poll_safepoint_o1(true, 7);
-        local cl = if res_is_closed_o1(fx.res_nodes, idx) { 1 } else { 0 };
-        local pol = if res_policy_allows_retry_o1(fx.res_pol) { 1 } else { 0 };
-        local cls = idemp_classify_o1(fx.idemp_sum);
+        idx = fx.target_idx;
+        p = le_lookup_slot_o1(fx.le_slots, idx);
+        sl = le_lookup_alpha_o1(fx.alpha_keys, fx.alpha_vals, fx.alpha_mask, fx.target_ahash);
+        cut = if lp_is_alpha_cutoff_o1(fx.lp_slots, idx, 1000 + idx, 2000 + idx) { 1 } else { 0 };
+        safe = lp_poll_safepoint_o1(true, 7);
+        cl = if res_is_closed_o1(fx.res_nodes, idx) { 1 } else { 0 };
+        pol = if res_policy_allows_retry_o1(fx.res_pol) { 1 } else { 0 };
+        cls = idemp_classify_o1(fx.idemp_sum);
         bench_o1_step(fx, rem - 1, acc + p + sl + cut + safe + cl + pol + cls)
     };
 
@@ -240,7 +241,12 @@ struct CompiledPortBench {
 impl CompiledPortBench {
     fn compile() -> Result<Self, Box<dyn Error>> {
         let src = load_ported_with_drivers()?;
-        let unit = compile_source("r9_port_scaling.zed", &src, CompileConfig::default())?;
+        let unit = compile_source_with_mode(
+            "r9_port_scaling.zed",
+            &src,
+            CompileConfig::default(),
+            SyntaxMode::DotAssign,
+        )?;
         assert!(
             !unit.has_errors() && unit.diagnostics.is_empty(),
             "scaling driver diagnostics:\n{}",

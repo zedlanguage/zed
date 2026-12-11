@@ -108,8 +108,8 @@ fn build_and_run(
 #[test]
 fn zedc_build_reports_real_rewrites_and_matches_debug_build() -> TestRes {
     let file = disk(PROGRAM);
-    let release = build_and_run(&file, "release", &["--strip"], "Release")?;
-    let debug = build_and_run(&file, "debug", &["--debug"], "Debug")?;
+    let release = build_and_run(&file, "release", &["--strip", "--dot-assign"], "Release")?;
+    let debug = build_and_run(&file, "debug", &["--debug", "--dot-assign"], "Debug")?;
     assert!(!release.is_empty());
     assert_eq!(release, debug);
     let span = staged_span_entry()?;
@@ -123,7 +123,10 @@ fn zedc_build_reports_real_rewrites_and_matches_debug_build() -> TestRes {
 #[test]
 fn zedc_run_prints_middle_end_line_only_with_opt_remarks() -> TestRes {
     let span = staged_span_entry()?;
-    for (file, mode) in [(disk(PROGRAM), &[][..]), (span, &["--dot-assign"][..])] {
+    for (file, mode) in [
+        (disk(PROGRAM), &["--dot-assign"][..]),
+        (span, &["--dot-assign"][..]),
+    ] {
         let quiet = zedc(&[&["run"][..], mode].concat(), &file)?;
         assert_eq!(middle_end_line(&quiet.stderr), "");
         for remarks in ["--remarks=opt", "--remarks=all"] {
@@ -137,7 +140,10 @@ fn zedc_run_prints_middle_end_line_only_with_opt_remarks() -> TestRes {
             assert_eq!(out.stdout, quiet.stdout);
         }
     }
-    let crypto = zedc(&["run", "--remarks=opt"], &disk("lib/crypto/x25519.zed"))?;
+    let crypto = zedc(
+        &["run", "--dot-assign", "--remarks=opt"],
+        &disk("lib/crypto/x25519.zed"),
+    )?;
     assert!(middle_end_line(&crypto.stderr).ends_with(" skipped=cryptosafe_funcs"));
     Ok(())
 }
@@ -145,7 +151,10 @@ fn zedc_run_prints_middle_end_line_only_with_opt_remarks() -> TestRes {
 #[test]
 fn zedc_opt_flag_controls_middle_end_and_cpu_tiers_remarks_match_linked_unit() -> TestRes {
     let file = disk(PROGRAM);
-    let baseline = zedc(&["run", "--opt", "off", "--remarks=opt"], &file)?;
+    let baseline = zedc(
+        &["run", "--dot-assign", "--opt", "off", "--remarks=opt"],
+        &file,
+    )?;
     let off_line = middle_end_line(&baseline.stderr);
     assert!(
         off_line.starts_with("middle-end: level=Off applied=false"),
@@ -159,7 +168,10 @@ fn zedc_opt_flag_controls_middle_end_and_cpu_tiers_remarks_match_linked_unit() -
         ("release", "Release"),
         ("speed", "Release"),
     ] {
-        let out = zedc(&["run", "--opt", opt_flag, "--remarks=opt"], &file)?;
+        let out = zedc(
+            &["run", "--dot-assign", "--opt", opt_flag, "--remarks=opt"],
+            &file,
+        )?;
         let line = middle_end_line(&out.stderr);
         assert!(
             line.starts_with(&format!("middle-end: level={expected_level} applied=true")),
@@ -173,6 +185,7 @@ fn zedc_opt_flag_controls_middle_end_and_cpu_tiers_remarks_match_linked_unit() -
     let out_off = zedc(
         &[
             "build",
+            "--dot-assign",
             "--opt",
             "off",
             "--remarks=opt",
@@ -195,6 +208,7 @@ fn zedc_opt_flag_controls_middle_end_and_cpu_tiers_remarks_match_linked_unit() -
     let out_tier = zedc(
         &[
             "build",
+            "--dot-assign",
             "--cpu-tiers",
             "baseline",
             "--strip",
@@ -219,6 +233,7 @@ fn zedc_opt_flag_controls_middle_end_and_cpu_tiers_remarks_match_linked_unit() -
     let out_tier_off = zedc(
         &[
             "build",
+            "--dot-assign",
             "--cpu-tiers",
             "baseline",
             "--opt",
@@ -241,6 +256,7 @@ fn zedc_opt_flag_controls_middle_end_and_cpu_tiers_remarks_match_linked_unit() -
     let out_tier_cs = zedc(
         &[
             "build",
+            "--dot-assign",
             "--cpu-tiers",
             "baseline",
             "--strip",
@@ -302,7 +318,7 @@ fn zedc_opt_flag_controls_middle_end_and_cpu_tiers_remarks_match_linked_unit() -
         .output()?;
     assert!(!bad_interp.status.success());
     let fix_ok = Command::new(env!("CARGO_BIN_EXE_zedc"))
-        .args(["check", "--fix-plan"])
+        .args(["check", "--dot-assign", "--fix-plan"])
         .arg(&file)
         .output()?;
     assert!(fix_ok.status.success());
@@ -352,7 +368,7 @@ fn zedc_opt_flag_controls_middle_end_and_cpu_tiers_remarks_match_linked_unit() -
         assert!(!out.status.success(), "expected failure for {bad_args:?}");
     }
     let with_extra_arg = Command::new(env!("CARGO_BIN_EXE_zedc"))
-        .arg("run")
+        .args(["run", "--dot-assign"])
         .arg(&file)
         .args(["--", "extra_arg"])
         .output()?;

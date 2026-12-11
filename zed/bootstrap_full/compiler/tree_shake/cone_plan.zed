@@ -1,222 +1,228 @@
-// Standalone self-hosted mirror of sparse `O(V_live + E_live)` cone reachability,
-// multi-stage remap composition/inversion algebra, and live ELF symbol planning
-// (`zed/bootstrap_full/compiler/tree_shake/cone_plan.zed`).
-//
-// Zero-import bootstrap mirror matching `zed/compiler/tree_shake/{cone,compact}.zed`
-// and `zed/compiler/tree_shake.zed` (`ts_trace_live_cone`, `ts_compose_func_remap`,
-// `ts_invert_func_remap`, `ts_plan_live_elf_symbols`).
+//! Standalone self-hosted mirror of sparse `O(V_live + E_live)` cone reachability,
+//! multi-stage remap composition/inversion algebra, and live ELF symbol planning
+//! (`zed/bootstrap_full/compiler/tree_shake/cone_plan.zed`).
+//!
+//! Zero-import bootstrap mirror matching `zed/compiler/tree_shake/{cone,compact}.zed`
+//! and `zed/compiler/tree_shake.zed` (`ts_trace_live_cone`, `ts_compose_func_remap`,
+//! `ts_invert_func_remap`, `ts_plan_live_elf_symbols`).
 
+/// Data record for the bootstrap live-cone (`BsConeGraph`).
 struct BsConeGraph {
-    func_count: int,
-    name_ids: [int],
-    edge_off: [int],
-    edge_dst: [int],
-    edge_dead: [bool],
-    func_crypto: [bool],
+  func_count: int,
+  name_ids: [int],
+  edge_off: [int],
+  edge_dst: [int],
+  edge_dead: [bool],
+  func_crypto: [bool],
 }
 
+/// Data record for the bootstrap live-cone (`BsConeOut`).
 struct BsConeOut {
-    ok: bool,
-    err_code: int,
-    live_funcs: [int],
-    live_symbol_ids: [int],
-    dead_symbols_eliminated: int,
+  ok: bool,
+  err_code: int,
+  live_funcs: [int],
+  live_symbol_ids: [int],
+  dead_symbols_eliminated: int,
 }
 
+/// Data record for the bootstrap integer set carrying bs int set (`keys`, `cap`, `count`, `xs`).
 struct BsIntSet {
-    keys: [int],
-    cap: int,
-    count: int,
+  keys: [int],
+  cap: int,
+  count: int,
 }
 
 local bcp_gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> d;
 local bcp_gb(xs: [bool], i: int, d: bool) -> bool = xs[i] else #outOfBounds -> d;
 
 local bcp_fill_i(n: int, v: int) -> [int] =
-    loop i { while i < n; initial out: [int] = []; out' = out.push(v); }.out;
+  loop i { while i < n; initial .out: [int] = []; out' = out.push(v); }.out;
 
 local bcp_si(xs: [int], i: int, v: int) -> [int] =
-    if i >= 0 && i < xs.len {
-        xs.set(i, v) else #outOfBounds -> bcp_fill_i(0, 0)
-    } else {
-        xs
-    };
+  if i >= 0 && i < xs.len {
+    xs.set(i, v) else #outOfBounds -> bcp_fill_i(0, 0)
+  } else {
+    xs
+  };
 
 // --- Multi-Stage Remap Algebra (`O(N)` Compose & Invert, `O(1)` Queries) ---
 
+/// Executes `func remap` on [first], [second] in the bootstrap IR remap composition returning `[int]`.
 bs_compose_func_remap(first: [int], second: [int]) -> [int] =
-    loop i {
-        while i < first.len;
-        initial out: [int] = [];
-        local mid = bcp_gi(first, i, -1);
-        local dst = if mid >= 0 && mid < second.len { bcp_gi(second, mid, -1) } else { -1 };
-        out' = out.push(dst);
-    }.out;
+  loop i {
+    while i < first.len;
+    initial .out: [int] = [];
+    mid = bcp_gi(first, i, -1);
+    dst = if mid >= 0 && mid < second.len { bcp_gi(second, mid, -1) } else { -1 };
+    out' = out.push(dst);
+  }.out;
 
+/// Executes `func remap` on [func_remap], [new_len] in the bootstrap IR remap inversion returning `[int]`.
 bs_invert_func_remap(func_remap: [int], new_len: int) -> [int] = {
-    local safe_len = if new_len < 0 { 0 } else { new_len };
-    loop i {
-        while i < func_remap.len;
-        initial inv = bcp_fill_i(safe_len, -1);
-        local dst = bcp_gi(func_remap, i, -1);
-        inv' = if dst >= 0 && dst < safe_len { bcp_si(inv, dst, i) } else { inv };
-    }.inv
+  safe_len = if new_len < 0 { 0 } else { new_len };
+  loop i {
+    while i < func_remap.len;
+    initial .inv = bcp_fill_i(safe_len, -1);
+    dst = bcp_gi(func_remap, i, -1);
+    inv' = if dst >= 0 && dst < safe_len { bcp_si(inv, dst, i) } else { inv };
+  }.inv
 };
 
 // --- Sparse Open-Addressed Hash Set (`O(V_live)` Space, Amortized `O(1)` Insert) ---
 
 local bcp_set_new() -> BsIntSet =
-    BsIntSet(keys: bcp_fill_i(32, -1), cap: 32, count: 0);
+  BsIntSet(keys: bcp_fill_i(32, -1), cap: 32, count: 0);
 
 local bcp_set_rehash(s: BsIntSet) -> BsIntSet = {
-    local new_cap = s.cap * 2;
-    local mask = new_cap - 1;
-    local ks = loop i {
-        while i < s.cap;
-        initial out = bcp_fill_i(new_cap, -1);
-        local k = bcp_gi(s.keys, i, -1);
-        out' = if k < 0 {
-            out
-        } else {
-            local slot = loop step {
-                initial idx = bitAnd(k * 2654435761, mask);
-                initial pos = -1;
-                while step < new_cap && pos < 0;
-                pos' = if bcp_gi(out, idx, -1) == -1 { idx } else { -1 };
-                idx' = bitAnd(idx + 1, mask);
-            }.pos;
-            bcp_si(out, slot, k)
-        };
-    }.out;
-    BsIntSet(keys: ks, cap: new_cap, count: s.count)
+  new_cap = s.cap * 2;
+  mask = new_cap - 1;
+  ks = loop i {
+    while i < s.cap;
+    initial .out = bcp_fill_i(new_cap, -1);
+    k = bcp_gi(s.keys, i, -1);
+    out' = if k < 0 {
+      out
+    } else {
+      slot = loop step {
+        initial idx = bitAnd(k * 2654435761, mask);
+        initial .pos = -1;
+        while step < new_cap && pos < 0;
+        pos' = if bcp_gi(out, idx, -1) == -1 { idx } else { -1 };
+        idx' = bitAnd(idx + 1, mask);
+      }.pos;
+      bcp_si(out, slot, k)
+    };
+  }.out;
+  BsIntSet(keys: ks, cap: new_cap, count: s.count)
 };
 
 local bcp_set_insert(s0: BsIntSet, key: int) -> (BsIntSet, bool) = {
-    local s = if (s0.count + 1) * 2 >= s0.cap { bcp_set_rehash(s0) } else { s0 };
-    local mask = s.cap - 1;
-    local lp = loop step {
-        initial idx = bitAnd(key * 2654435761, mask);
-        initial found = false;
-        initial done = false;
-        initial slot = -1;
-        while step < s.cap && !done;
-        local cur = bcp_gi(s.keys, idx, -1);
-        found' = cur == key;
-        done' = cur == key || cur == -1;
-        slot' = if cur == -1 { idx } else { slot };
-        idx' = bitAnd(idx + 1, mask);
-    };
-    if lp.found {
-        (s, false)
-    } else {
-        (BsIntSet(keys: bcp_si(s.keys, lp.slot, key), cap: s.cap, count: s.count + 1), true)
-    }
+  s = if (s0.count + 1) * 2 >= s0.cap { bcp_set_rehash(s0) } else { s0 };
+  mask = s.cap - 1;
+  lp = loop step {
+    initial .idx = bitAnd(key * 2654435761, mask);
+    initial .found = false;
+    initial .done = false;
+    initial .slot = -1;
+    while step < s.cap && !done;
+    cur = bcp_gi(s.keys, idx, -1);
+    found' = cur == key;
+    done' = cur == key || cur == -1;
+    slot' = if cur == -1 { idx } else { slot };
+    idx' = bitAnd(idx + 1, mask);
+  };
+  if lp.found {
+    (s, false)
+  } else {
+    (BsIntSet(keys: bcp_si(s.keys, lp.slot, key), cap: s.cap, count: s.count + 1), true)
+  }
 };
 
-// Strictly `O(V_live + E_live)` root-seeded live-cone planner with `@cryptosafe`
-// dead-edge override and zero `O(V_total)` scan over disconnected dead functions.
+/// Strictly `O(V_live + E_live)` root-seeded live-cone planner with `@cryptosafe`
+/// dead-edge override and zero `O(V_total)` scan over disconnected dead functions.
 bs_plan_live_cone(g: BsConeGraph, roots: [int]) -> BsConeOut =
-    if g.func_count < 0
-        || g.edge_off.len != g.func_count + 1
-        || (g.edge_dead.len != 0 && g.edge_dead.len != g.edge_dst.len)
-        || (g.func_crypto.len != 0 && g.func_crypto.len != g.func_count)
-        || (g.name_ids.len != 0 && g.name_ids.len != g.func_count)
-    {
-        BsConeOut(
-            ok: false, err_code: 8, live_funcs: [],
-            live_symbol_ids: [], dead_symbols_eliminated: 0,
-        )
-    } else {
-        local seed = loop i {
-            initial err = 0;
-            initial seen = bcp_set_new();
-            initial q: [int] = [];
-            while i < roots.len && err == 0;
-            local r = bcp_gi(roots, i, -1);
-            local step = if r < 0 || r >= g.func_count {
-                (2, seen, q)
-            } else {
-                local ins = bcp_set_insert(seen, r);
-                (0, ins[0], if ins[1] { q.push(r) } else { q })
-            };
-            err' = step[0]; seen' = step[1]; q' = step[2];
-        };
-        local fin = loop {
-            initial err = seed.err;
-            initial seen = seed.seen;
-            initial q = seed.q;
-            initial head = 0;
-            while err == 0 && head < q.len;
-            local u = bcp_gi(q, head, -1);
-            local lo = bcp_gi(g.edge_off, u, 0);
-            local hi = bcp_gi(g.edge_off, u + 1, lo);
-            local is_crypto = bcp_gb(g.func_crypto, u, false);
-            local inner = if lo < 0 || hi < lo || hi > g.edge_dst.len {
-                (8, seen, q)
-            } else {
-                local lp = loop {
-                    initial ei = lo;
-                    initial ce = 0;
-                    initial cs = seen;
-                    initial cq = q;
-                    while ce == 0 && ei < hi;
-                    local dead = g.edge_dead.len == g.edge_dst.len && bcp_gb(g.edge_dead, ei, false);
-                    local v = bcp_gi(g.edge_dst, ei, -1);
-                    local st = if dead && !is_crypto {
-                        (0, cs, cq)
-                    } else if v < 0 || v >= g.func_count {
-                        (2, cs, cq)
-                    } else {
-                        local ins = bcp_set_insert(cs, v);
-                        (0, ins[0], if ins[1] { cq.push(v) } else { cq })
-                    };
-                    ce' = st[0]; cs' = st[1]; cq' = st[2]; ei' = ei + 1;
-                };
-                (lp.ce, lp.cs, lp.cq)
-            };
-            err' = inner[0]; seen' = inner[1]; q' = inner[2]; head' = head + 1;
-        };
-        if fin.err != 0 {
-            BsConeOut(
-                ok: false, err_code: fin.err, live_funcs: [],
-                live_symbol_ids: [], dead_symbols_eliminated: 0,
-            )
-        } else {
-            local syms = loop i {
-                while i < fin.q.len;
-                initial out: [int] = [];
-                local fid = bcp_gi(fin.q, i, 0);
-                out' = out.push(bcp_gi(g.name_ids, fid, fid));
-            }.out;
-            BsConeOut(
-                ok: true, err_code: 0, live_funcs: fin.q, live_symbol_ids: syms,
-                dead_symbols_eliminated: g.func_count - fin.q.len,
-            )
-        }
+  if g.func_count < 0
+    || g.edge_off.len != g.func_count + 1
+    || (g.edge_dead.len != 0 && g.edge_dead.len != g.edge_dst.len)
+    || (g.func_crypto.len != 0 && g.func_crypto.len != g.func_count)
+    || (g.name_ids.len != 0 && g.name_ids.len != g.func_count)
+  {
+    BsConeOut(
+      ok: false, err_code: 8, live_funcs: [],
+      live_symbol_ids: [], dead_symbols_eliminated: 0,
+    )
+  } else {
+    seed = loop i {
+      initial .err = 0;
+      initial .seen = bcp_set_new();
+      initial .q: [int] = [];
+      while i < roots.len && err == 0;
+      r = bcp_gi(roots, i, -1);
+      step = if r < 0 || r >= g.func_count {
+        (2, seen, q)
+      } else {
+        ins = bcp_set_insert(seen, r);
+        (0, ins[0], if ins[1] { q.push(r) } else { q })
+      };
+      err' = step[0]; seen' = step[1]; q' = step[2];
     };
+    fin = loop {
+      initial .err = seed.err;
+      initial .seen = seed.seen;
+      initial .q = seed.q;
+      initial .head = 0;
+      while err == 0 && head < q.len;
+      u = bcp_gi(q, head, -1);
+      lo = bcp_gi(g.edge_off, u, 0);
+      hi = bcp_gi(g.edge_off, u + 1, lo);
+      is_crypto = bcp_gb(g.func_crypto, u, false);
+      inner = if lo < 0 || hi < lo || hi > g.edge_dst.len {
+        (8, seen, q)
+      } else {
+        lp = loop {
+          initial .ei = lo;
+          initial .ce = 0;
+          initial .cs = seen;
+          initial .cq = q;
+          while ce == 0 && ei < hi;
+          dead = g.edge_dead.len == g.edge_dst.len && bcp_gb(g.edge_dead, ei, false);
+          v = bcp_gi(g.edge_dst, ei, -1);
+          st = if dead && !is_crypto {
+            (0, cs, cq)
+          } else if v < 0 || v >= g.func_count {
+            (2, cs, cq)
+          } else {
+            ins = bcp_set_insert(cs, v);
+            (0, ins[0], if ins[1] { cq.push(v) } else { cq })
+          };
+          ce' = st[0]; cs' = st[1]; cq' = st[2]; ei' = ei + 1;
+        };
+        (lp.ce, lp.cs, lp.cq)
+      };
+      err' = inner[0]; seen' = inner[1]; q' = inner[2]; head' = head + 1;
+    };
+    if fin.err != 0 {
+      BsConeOut(
+        ok: false, err_code: fin.err, live_funcs: [],
+        live_symbol_ids: [], dead_symbols_eliminated: 0,
+      )
+    } else {
+      syms = loop i {
+        while i < fin.q.len;
+        initial .out: [int] = [];
+        fid = bcp_gi(fin.q, i, 0);
+        out' = out.push(bcp_gi(g.name_ids, fid, fid));
+      }.out;
+      BsConeOut(
+        ok: true, err_code: 0, live_funcs: fin.q, live_symbol_ids: syms,
+        dead_symbols_eliminated: g.func_count - fin.q.len,
+      )
+    }
+  };
 
+/// Runs the standalone self-check suite for the bootstrap IR tree-shaker returning `int`.
 bs_ts_cone_plan_self_check() -> int = {
-    local g = BsConeGraph(
-        func_count: 6,
-        name_ids: [100, 101, 102, 103, 104, 105],
-        edge_off: [0, 2, 3, 3, 3, 4, 5],
-        edge_dst: [1, 2, 3, 5, 4],
-        edge_dead: [false, true, true, false, false],
-        func_crypto: [false, true, false, false, false, false],
-    );
-    local out = bs_plan_live_cone(g, [0]);
-    local bad = bs_plan_live_cone(g, [42]);
-    local comp = bs_compose_func_remap([0, -1, 1, 2], [0, -1, 1]);
-    local inv = bs_invert_func_remap(comp, 2);
-    local ok = out.ok
-        && out.live_funcs.len == 3
-        && out.dead_symbols_eliminated == 3
-        && bcp_gi(out.live_symbol_ids, 0, -1) == 100
-        && bcp_gi(out.live_symbol_ids, 1, -1) == 101
-        && bcp_gi(out.live_symbol_ids, 2, -1) == 103
-        && !bad.ok && bad.err_code == 2
-        && bcp_gi(comp, 0, -1) == 0 && bcp_gi(comp, 1, -1) == -1
-        && bcp_gi(comp, 2, -1) == -1 && bcp_gi(comp, 3, -1) == 1
-        && bcp_gi(inv, 0, -1) == 0 && bcp_gi(inv, 1, -1) == 3;
-    if ok { 1 } else { 0 }
+  g = BsConeGraph(
+    func_count: 6,
+    name_ids: [100, 101, 102, 103, 104, 105],
+    edge_off: [0, 2, 3, 3, 3, 4, 5],
+    edge_dst: [1, 2, 3, 5, 4],
+    edge_dead: [false, true, true, false, false],
+    func_crypto: [false, true, false, false, false, false],
+  );
+  out = bs_plan_live_cone(g, [0]);
+  bad = bs_plan_live_cone(g, [42]);
+  comp = bs_compose_func_remap([0, -1, 1, 2], [0, -1, 1]);
+  inv = bs_invert_func_remap(comp, 2);
+  ok = out.ok
+    && out.live_funcs.len == 3
+    && out.dead_symbols_eliminated == 3
+    && bcp_gi(out.live_symbol_ids, 0, -1) == 100
+    && bcp_gi(out.live_symbol_ids, 1, -1) == 101
+    && bcp_gi(out.live_symbol_ids, 2, -1) == 103
+    && !bad.ok && bad.err_code == 2
+    && bcp_gi(comp, 0, -1) == 0 && bcp_gi(comp, 1, -1) == -1
+    && bcp_gi(comp, 2, -1) == -1 && bcp_gi(comp, 3, -1) == 1
+    && bcp_gi(inv, 0, -1) == 0 && bcp_gi(inv, 1, -1) == 3;
+  if ok { 1 } else { 0 }
 };

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MiddleEndLevel, NanOriginConfig,
     OptLevel, OracleConfig, PackageConfig, RemarkFilter, RepairSafety, RuntimePolicy, SyntaxMode,
-    build_aot, compile_source_with_cpu_tiers, compile_workspace_file, default_cli_caps,
+    build_aot, compile_source_with_cpu_tiers_with_mode, compile_workspace_file, default_cli_caps,
     entry_arity, fix_plan_workspace, format_word_surface, inspect_nan_origin_unit, kernel_to_word,
     parse_cpu_tiers_flag, parse_max_safety, pin_workspace, render_target_blocker,
     render_unit_opt_remarks, render_workspace_diagnostics_with_remarks, validate_target_request,
@@ -394,8 +394,13 @@ fn build_cpu_tiers_pkg(
 ) -> Result<(zed_driver::BuildOutput, String)> {
     let tiers = parse_cpu_tiers_flag(tier_spec)?;
     let (fname, src) = read_source(args.file)?;
-    let compiled =
-        compile_source_with_cpu_tiers(&fname, &src, &tiers, CompileConfig::at(args.middle_end))?;
+    let compiled = compile_source_with_cpu_tiers_with_mode(
+        &fname,
+        &src,
+        &tiers,
+        CompileConfig::at(args.middle_end),
+        args.syntax_mode,
+    )?;
     if compiled.unit.has_errors() || (deny_warns && compiled.unit.diagnostics.warning_count() > 0) {
         bail!("{}", compiled.unit.render_diagnostics(diag_fmt));
     }

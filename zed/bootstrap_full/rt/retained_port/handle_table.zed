@@ -1,125 +1,112 @@
-// Generation-checked O(1) handle slot table (`zed/bootstrap_full/rt/retained_port/handle_table.zed`,
-// `PortCaps = []`; ports `crates/zed-rt/src/retained_port/handle_table.rs`). Packs `(gen << 32) | idx`
-// and distinguishes stale (`-2`) from unknown/zero/future (`-1`) handle IDs.
+//! Generation-checked O(1) handle slot table (`zed/bootstrap_full/rt/retained_port/handle_table.zed`,
+//! `PortCaps = []`; ports `crates/zed-rt/src/retained_port/handle_table.rs`). Packs `(gen << 32) | idx` and
+//! distinguishes stale (`-2`) from unknown/zero/future (`-1`) handle IDs.
 
-struct RportHandleTable {
-    gens: Vec(int),
-    occupied: Vec(int),
-    free: Vec(int),
-    live: int,
-}
+/// Data record for the retained-port carrying rport handle table (`gens`, `occupied`, `free`, `live`).
+struct RportHandleTable { gens: Vec(int), occupied: Vec(int), free: Vec(int), live: int }
 
-struct RportHtAlloc {
-    table: RportHandleTable,
-    slot_idx: int,
-    handle_id: int,
-    reused: int,
-    status: int,
-}
+/// Data record for the handle table carrying rport ht alloc (`table`, `slot_idx`, `handle_id`, `reused`).
+struct RportHtAlloc { table: RportHandleTable, slot_idx: int, handle_id: int, reused: int, status: int }
 
-struct RportHtCheck {
-    status: int,
-    slot_idx: int,
-}
+/// Data record for the handle table carrying rport ht check (`status`, `slot_idx`, `table`, `status`).
+struct RportHtCheck { status: int, slot_idx: int }
 
-struct RportHtRel {
-    table: RportHandleTable,
-    status: int,
-    slot_idx: int,
-}
+/// Data record for the handle table carrying rport ht rel (`table`, `status`, `slot_idx`, `v`).
+struct RportHtRel { table: RportHandleTable, status: int, slot_idx: int }
 
 local rpht_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
 local rpht_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+
 local rpht_pop(v: Vec(int)) -> Vec(int) = match v.pop() { (r, _) -> r, #empty -> v };
 
+/// Success status code (`0`) for the generation-checked O(1) handle table.
 rport_ht_ok() -> int = 0;
+
+/// Error status code (`-1`) indicating `unknown` in the generation-checked O(1) handle table.
 rport_ht_err_unknown() -> int = -1;
+
+/// Error status code (`-2`) indicating `released` in the generation-checked O(1) handle table.
 rport_ht_err_released() -> int = -2;
+
+/// Error status code (`-3`) indicating `overflow` in the generation-checked O(1) handle table.
 rport_ht_err_overflow() -> int = -3;
 
+/// Executes `new` in the generation-checked O(1) handle table returning [RportHandleTable].
 rport_ht_new() -> RportHandleTable = RportHandleTable(gens: [], occupied: [], free: [], live: 0);
 
 /// Packs 32-bit generation and slot index into `(gen << 32) | idx`; `gen == 0` is reserved as invalid.
-rport_ht_pack(gen: int, idx: int) -> int =
-    bitOr(shl(bitAnd(gen, 4294967295), 32), bitAnd(idx, 4294967295));
+rport_ht_pack(gen: int, idx: int) -> int = bitOr(shl(bitAnd(gen, 4294967295), 32), bitAnd(idx, 4294967295));
 
+/// Executes `unpack gen` on [id] in the generation-checked O(1) handle table returning `int`.
 rport_ht_unpack_gen(id: int) -> int = bitAnd(shr(id, 32), 4294967295);
+
+/// Executes `unpack idx` on [id] in the generation-checked O(1) handle table returning `int`.
 rport_ht_unpack_idx(id: int) -> int = bitAnd(id, 4294967295);
 
 /// Allocates a handle in O(1), reusing the LIFO free stack when non-empty; returns `status=-3` on overflow.
-rport_ht_alloc(t: RportHandleTable) -> RportHtAlloc =
-    if t.free.len > 0 {
-        local slot_idx = rpht_gi(t.free, t.free.len - 1, 0);
-        local gen = rpht_gi(t.gens, slot_idx, 1);
-        local nt = t with {
-            occupied = rpht_si(t.occupied, slot_idx, 1),
-            free = rpht_pop(t.free),
-            live = t.live + 1,
-        };
-        RportHtAlloc(table: nt, slot_idx: slot_idx, handle_id: rport_ht_pack(gen, slot_idx), reused: 1, status: 0)
-    } else if t.gens.len >= 4294967295 {
-        RportHtAlloc(table: t, slot_idx: -1, handle_id: 0, reused: 0, status: -3)
-    } else {
-        local idx = t.gens.len;
-        local nt = t with {
-            gens = t.gens.push(1),
-            occupied = t.occupied.push(1),
-            live = t.live + 1,
-        };
-        RportHtAlloc(table: nt, slot_idx: idx, handle_id: rport_ht_pack(1, idx), reused: 0, status: 0)
-    };
+rport_ht_alloc(t: RportHandleTable) -> RportHtAlloc = if t.free.len > 0 {
+  slot_idx = rpht_gi(t.free, t.free.len - 1, 0);
+  gen = rpht_gi(t.gens, slot_idx, 1);
+  nt = t with { occupied = rpht_si(t.occupied, slot_idx, 1), free = rpht_pop(t.free), live = t.live + 1 };
+  RportHtAlloc(table: nt, slot_idx:, handle_id: rport_ht_pack(gen, slot_idx), reused: 1, status: 0)
+} else if t.gens.len >= 4294967295 {
+  RportHtAlloc(table: t, slot_idx: -1, handle_id: 0, reused: 0, status: -3)
+} else {
+  idx = t.gens.len;
+  nt = t with { gens = t.gens.push(1), occupied = t.occupied.push(1), live = t.live + 1 };
+  RportHtAlloc(table: nt, slot_idx: idx, handle_id: rport_ht_pack(1, idx), reused: 0, status: 0)
+};
 
 /// Validates `id` against slot occupancy and generation: `0=live`, `-2=stale/released`, `-1=unknown`.
-rport_ht_check_live(t: RportHandleTable, id: int) -> RportHtCheck = {
-    local req_gen = rport_ht_unpack_gen(id);
-    local idx = rport_ht_unpack_idx(id);
-    if req_gen == 0 || idx < 0 || idx >= t.gens.len {
-        RportHtCheck(status: -1, slot_idx: -1)
-    } else {
-        local slot_gen = rpht_gi(t.gens, idx, 0);
-        local occ = rpht_gi(t.occupied, idx, 0);
-        if occ != 0 && slot_gen == req_gen {
-            RportHtCheck(status: 0, slot_idx: idx)
-        } else if slot_gen > req_gen {
-            RportHtCheck(status: -2, slot_idx: -1)
-        } else {
-            RportHtCheck(status: -1, slot_idx: -1)
-        }
-    }
-};
+rport_ht_check_live(t: RportHandleTable, id: int) -> RportHtCheck {
+  req_gen = rport_ht_unpack_gen(id);
+  idx = rport_ht_unpack_idx(id);
+  if req_gen == 0 || idx < 0 || idx >= t.gens.len { RportHtCheck(status: -1, slot_idx: -1) } else {
+    slot_gen = rpht_gi(t.gens, idx, 0);
+    occ = rpht_gi(t.occupied, idx, 0);
+    if occ != 0 && slot_gen == req_gen { RportHtCheck(status: 0, slot_idx: idx) } else if slot_gen > req_gen {
+      RportHtCheck(status: -2, slot_idx: -1)
+    } else { RportHtCheck(status: -1, slot_idx: -1) }
+  }
+}
 
 /// Releases a live handle, advancing its 32-bit generation (skipping 0 on wrap) and pushing onto `free`.
-rport_ht_release(t: RportHandleTable, id: int) -> RportHtRel = {
-    local chk = rport_ht_check_live(t, id);
-    if chk.status != 0 {
-        RportHtRel(table: t, status: chk.status, slot_idx: -1)
-    } else {
-        local idx = chk.slot_idx;
-        local cur_gen = rpht_gi(t.gens, idx, 1);
-        local wrapped = bitAnd(cur_gen + 1, 4294967295);
-        local next_gen = if wrapped == 0 { 1 } else { wrapped };
-        local nt = t with {
-            occupied = rpht_si(t.occupied, idx, 0),
-            gens = rpht_si(t.gens, idx, next_gen),
-            free = t.free.push(idx),
-            live = if t.live > 0 { t.live - 1 } else { 0 },
-        };
-        RportHtRel(table: nt, status: 0, slot_idx: idx)
-    }
-};
+rport_ht_release(t: RportHandleTable, id: int) -> RportHtRel {
+  chk = rport_ht_check_live(t, id);
+  if chk.status != 0 { RportHtRel(table: t, status: chk.status, slot_idx: -1) } else {
+    idx = chk.slot_idx;
+    cur_gen = rpht_gi(t.gens, idx, 1);
+    wrapped = bitAnd(cur_gen + 1, 4294967295);
+    next_gen = if wrapped == 0 { 1 } else { wrapped };
+    nt = t with {
+      occupied = rpht_si(t.occupied, idx, 0),
+      gens = rpht_si(t.gens, idx, next_gen),
+      free = t.free.push(idx),
+      live = if t.live > 0 { t.live - 1 } else { 0 },
+    };
+    RportHtRel(table: nt, status: 0, slot_idx: idx)
+  }
+}
 
-main() -> int = {
-    local t0 = rport_ht_new();
-    local a1 = rport_ht_alloc(t0);
-    local a2 = rport_ht_alloc(a1.table);
-    local r1 = rport_ht_release(a2.table, a1.handle_id);
-    local stale = rport_ht_check_live(r1.table, a1.handle_id);
-    local zero = rport_ht_check_live(r1.table, rport_ht_pack(0, 0));
-    local future = rport_ht_check_live(r1.table, rport_ht_pack(9, 0));
-    local a3 = rport_ht_alloc(r1.table);
-    local ok = a1.status == 0 && a2.status == 0 && r1.status == 0
-        && stale.status == -2 && zero.status == -1 && future.status == -1
-        && a3.reused == 1 && a3.slot_idx == a1.slot_idx && rport_ht_unpack_gen(a3.handle_id) == 2
-        && a3.table.live == 2;
-    if ok { 42 } else { 0 }
-};
+main() -> int {
+  t0 = rport_ht_new();
+  a1 = rport_ht_alloc(t0);
+  a2 = rport_ht_alloc(a1.table);
+  r1 = rport_ht_release(a2.table, a1.handle_id);
+  stale = rport_ht_check_live(r1.table, a1.handle_id);
+  zero = rport_ht_check_live(r1.table, rport_ht_pack(0, 0));
+  future = rport_ht_check_live(r1.table, rport_ht_pack(9, 0));
+  a3 = rport_ht_alloc(r1.table);
+  ok = a1.status == 0
+    && a2.status == 0
+    && r1.status == 0
+    && stale.status == -2
+    && zero.status == -1
+    && future.status == -1
+    && a3.reused == 1
+    && a3.slot_idx == a1.slot_idx
+    && rport_ht_unpack_gen(a3.handle_id) == 2
+    && a3.table.live == 2;
+  if ok { 42 } else { 0 }
+}

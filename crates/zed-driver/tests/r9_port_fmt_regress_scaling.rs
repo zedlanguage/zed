@@ -14,9 +14,10 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, black_box, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext, Word};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -51,7 +52,8 @@ struct CompiledBench {
 
 impl CompiledBench {
     fn compile(tag: &str, src: &str, build_fn: &str, run_fn: &str) -> Result<Self, Box<dyn Error>> {
-        let mut unit = compile_source(tag, src, CompileConfig::default())?;
+        let mut unit =
+            compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(
             !unit.has_errors(),
             "{tag}:\n{}",
@@ -157,13 +159,13 @@ fn bench_fmt_canonical_prebuild(ctx: &mut RtContext) -> Result<ScalingReport, Bo
         r#"
 fmt_build_decls(n: int) -> Vec(int) =
     loop i {
-        initial s: Vec(int) = [];
+        initial .s: Vec(int) = [];
         while i < n;
         s' = s.push(102).push(40).push(41).push(32).push(45).push(62).push(32)
               .push(105).push(110).push(116).push(32).push(61).push(32).push(49).push(59).push(10);
     }.s;
 fmt_run_canonical(src: Vec(int)) -> int = {
-    local r = fmt_format_canonical(src);
+    r = fmt_format_canonical(src);
     if r.status == 0 { r.out.len } else { -1 }
 };
 main() -> int = 0;
@@ -198,14 +200,14 @@ fn bench_fdoc_render_prebuild(ctx: &mut RtContext) -> BenchRes {
         r#"
 struct FdocFx { arena: FdocArena, root: int }
 fdoc_build_large(n: int) -> FdocFx = {
-    local a0 = fdoc_new_arena();
-    local tx = fdoc_text_bytes(a0, [97, 98]);
-    local items = loop i {
-        initial v: Vec(int) = [];
+    a0 = fdoc_new_arena();
+    tx = fdoc_text_bytes(a0, [97, 98]);
+    items = loop i {
+        initial .v: Vec(int) = [];
         while i < n;
         v' = v.push(tx.id).push(fdoc_hardline_id());
     }.v;
-    local cat = fdoc_concat(tx.arena, items);
+    cat = fdoc_concat(tx.arena, items);
     FdocFx(arena: cat.arena, root: cat.id)
 };
 fdoc_run_render(fx: FdocFx) -> int = fdoc_render(fx.arena, fx.root, 80).len;

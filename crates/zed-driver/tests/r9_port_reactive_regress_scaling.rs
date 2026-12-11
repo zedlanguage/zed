@@ -15,9 +15,10 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, black_box, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext, Word};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -51,7 +52,8 @@ struct JitBench {
 
 impl JitBench {
     fn compile(tag: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let mut unit = compile_source(tag, src, CompileConfig::default())?;
+        let mut unit =
+            compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(
             !unit.has_errors(),
             "{tag}:\n{}",
@@ -116,14 +118,14 @@ fn bench_pinned_drain(ctx: &mut RtContext) -> BenchRes {
         strip_main(&load_zed("zed/bootstrap_full/compiler/live_patch.zed")?),
         r#"
 bench_lp_pinned_drain(n: int) -> int = {
-    local cap = LpCap(granted_mask: 255, allow_splice: true);
-    local s0 = lp_compute_sig_hash(1, 1, 0, 0, 0, 0);
-    local a0 = lp_table_add_fn(cap, lp_table_new(), s0, 1, 0, []);
-    local t_pin = lp_pin_epoch(a0[2], 1);
-    local built = loop i {
-        initial t = t_pin;
+    cap = LpCap(granted_mask: 255, allow_splice: true);
+    s0 = lp_compute_sig_hash(1, 1, 0, 0, 0, 0);
+    a0 = lp_table_add_fn(cap, lp_table_new(), s0, 1, 0, []);
+    t_pin = lp_pin_epoch(a0[2], 1);
+    built = loop i {
+        initial .t = t_pin;
         while i < n;
-        local sw = lp_apply_reactive_diff(cap, t, [LpEditSpec(slot_id: 0, sig_hash: s0, alpha_hash: i + 2, required_caps: 0)]);
+        sw = lp_apply_reactive_diff(cap, t, [LpEditSpec(slot_id: 0, sig_hash: s0, alpha_hash: i + 2, required_caps: 0)]);
         t' = lp_drain_retired_pages(sw.table)[0];
     };
     lp_drain_retired_pages(lp_unpin_epoch(built.t, 1))[1]
@@ -211,23 +213,23 @@ fn bench_rdag_memo_hit_o1(ctx: &mut RtContext) -> BenchRes {
         r#"
 struct MemoHitFx { m: RdagMemo, sp_in: Vec(int), ct: Vec(int), cd: Vec(int), hs: Vec(int) }
 build_memo_hit_fx(n: int) -> MemoHitFx = {
-    local m = loop i {
-        initial cur = rdag_memo_new(4);
+    m = loop i {
+        initial .cur = rdag_memo_new(4);
         while i < n;
-        local k = bitAnd(bitXor(1 * 1000003, i * 2654435761) + 17, 4398046511103);
+        k = bitAnd(bitXor(1 * 1000003, i * 2654435761) + 17, 4398046511103);
         cur' = rdag_memo_insert_bounded(cur, 1, k, [1, i], RdagVal(tag: 1, data: i * 3), 0, 16384, 80, 4194304, 16384)[0];
     }.cur;
-    local sp_in = loop i { initial o: Vec(int) = []; while i < 64; o' = o.push(i); }.o;
-    local ct = loop i { initial o: Vec(int) = []; while i < 64; o' = o.push(1); }.o;
-    local cd = loop i { initial o: Vec(int) = []; while i < 64; o' = o.push(i); }.o;
-    local hs = loop i { initial o: Vec(int) = []; while i < 64; o' = o.push(bitAnd(bitXor(1 * 1000003, i * 2654435761) + 17, 4398046511103)); }.o;
+    sp_in = loop i { initial .o: Vec(int) = []; while i < 64; o' = o.push(i); }.o;
+    ct = loop i { initial .o: Vec(int) = []; while i < 64; o' = o.push(1); }.o;
+    cd = loop i { initial .o: Vec(int) = []; while i < 64; o' = o.push(i); }.o;
+    hs = loop i { initial .o: Vec(int) = []; while i < 64; o' = o.push(bitAnd(bitXor(1 * 1000003, i * 2654435761) + 17, 4398046511103)); }.o;
     MemoHitFx(m: m, sp_in: sp_in, ct: ct, cd: cd, hs: hs)
 };
 local probe_memo_hit_tail(fx: MemoHitFx, i: int, acc: int) -> int =
     if i >= 64 { acc } else {
-        local k = fx.hs[i] else #outOfBounds -> 0;
-        local idx = rdag_ht_find_inputs(fx.m, 1, k, fx.sp_in, i, 1, fx.ct, fx.cd);
-        local v = if idx >= 0 { fx.m.data[idx] else #outOfBounds -> 0 } else { -1 };
+        k = fx.hs[i] else #outOfBounds -> 0;
+        idx = rdag_ht_find_inputs(fx.m, 1, k, fx.sp_in, i, 1, fx.ct, fx.cd);
+        v = if idx >= 0 { fx.m.data[idx] else #outOfBounds -> 0 } else { -1 };
         probe_memo_hit_tail(fx, i + 1, acc + v)
     };
 probe_memo_hit_o1(fx: MemoHitFx) -> int = probe_memo_hit_tail(fx, 0, 0);

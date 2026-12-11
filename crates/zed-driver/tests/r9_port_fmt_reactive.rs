@@ -25,7 +25,8 @@ use zed_codegen::{
 };
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, inspect_elf64, verify_differential,
+    compile_source_with_mode, format_source_with_mode, inspect_elf64,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_opt::hoist::hoist_invariant_subgraphs;
@@ -43,7 +44,7 @@ use zed_syntax::format::{
     CANON_INDENT_WIDTH, CANON_LINE_WIDTH, CanonicalFormatError, DocArena, format_source_canonical,
     infix_operand_needs_parens, verify_formatted_ast_equality,
 };
-use zed_syntax::{parse_expr, parse_module};
+use zed_syntax::{SyntaxMode, parse_expr, parse_module_with_mode};
 
 use rt_bridge::{rust_rdag_edge_parity, rust_reactive_dag_trace};
 use zir_bridge::{build_rich_zir, enc_act, enc_reason, enc_stratum, serialize_zir_driver};
@@ -164,11 +165,15 @@ fn strip_main(src: &str) -> String {
 fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
     assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
     assert!(parsed.errors.is_empty(), "[{name}] {:?}", parsed.errors);
-    let f1 = format_source(name, src)?;
-    assert_eq!(f1.formatted, format_source(name, &f1.formatted)?.formatted);
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let f1 = format_source_with_mode(name, src, SyntaxMode::DotAssign)?;
+    assert_eq!(
+        f1.formatted,
+        format_source_with_mode(name, &f1.formatted, SyntaxMode::DotAssign)?.formatted
+    );
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
         "{}",
@@ -250,7 +255,8 @@ fn bytes_lit(txt: &str) -> String {
 
 fn verify_four_way_and_elf(tag: &str, src: &str) -> TestRes {
     let unit = compile_checked(&format!("{tag}.zed"), src)?;
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.max_check_executions, 1);
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
@@ -314,10 +320,14 @@ fn all_eleven_modules_parse_format_check_compose_and_4way_elf_parity() -> TestRe
             verify_four_way_and_elf(tag, &src)?;
         } else {
             let mut interner = Interner::new();
-            let parsed = parse_module(FileId(0), &src, &mut interner);
+            let parsed =
+                parse_module_with_mode(FileId(0), &src, &mut interner, SyntaxMode::DotAssign);
             assert!(parsed.errors.is_empty(), "[{tag}] {:?}", parsed.errors);
-            let f1 = format_source(tag, &src)?;
-            assert_eq!(f1.formatted, format_source(tag, &f1.formatted)?.formatted);
+            let f1 = format_source_with_mode(tag, &src, SyntaxMode::DotAssign)?;
+            assert_eq!(
+                f1.formatted,
+                format_source_with_mode(tag, &f1.formatted, SyntaxMode::DotAssign)?.formatted
+            );
             verify_four_way_and_elf(tag, &format!("{memo_src}\n{src}"))?;
         }
         merged.push_str(&strip_main(&src));
@@ -357,24 +367,24 @@ fn check_doc_engine_parity() -> TestRes {
     let mut doc_src = strip_main(&read_zed("zed/bootstrap_full/compiler/format/doc.zed")?);
     writeln!(
         doc_src,
-        "test_doc(w: int) -> Vec(int) = {{\n  local r0 = fdoc_text_bytes(fdoc_new_arena(), {});",
+        "test_doc(w: int) -> Vec(int) = {{\n  r0 = fdoc_text_bytes(fdoc_new_arena(), {});",
         bytes_lit(pcs[0])
     )?;
     for (i, p) in pcs.iter().enumerate().skip(1) {
         writeln!(
             doc_src,
-            "  local r{i} = fdoc_text_bytes(r{}.arena, {});",
+            "  r{i} = fdoc_text_bytes(r{}.arena, {});",
             i - 1,
             bytes_lit(p)
         )?;
     }
-    doc_src.push_str(r#"  local r8 = fdoc_if_break(r7.arena, r7.id, fdoc_empty_id());
-  local r9 = fdoc_concat(r8.arena, [fdoc_softline_id(), r1.id, fdoc_line_id(), r2.id, r7.id, fdoc_line_id(), r3.id, r8.id]);
-  local r10 = fdoc_nest(r9.arena, 2, r9.id); local r11 = fdoc_concat(r10.arena, [r0.id, r10.id, fdoc_softline_id(), r4.id]);
-  local r12 = fdoc_group(r11.arena, r11.id); local r13 = fdoc_concat(r12.arena, [fdoc_line_id(), r5.id]);
-  local r14 = fdoc_nest(r13.arena, 2, r13.id);
-  local r15 = fdoc_concat(r14.arena, [r12.id, r14.id, fdoc_line_id(), r6.id, fdoc_blankline_id(), fdoc_blankline_id(), r6.id]);
-  local r16 = fdoc_group(r15.arena, r15.id); fdoc_render(r16.arena, r16.id, w)
+    doc_src.push_str(r#"  r8 = fdoc_if_break(r7.arena, r7.id, fdoc_empty_id());
+  r9 = fdoc_concat(r8.arena, [fdoc_softline_id(), r1.id, fdoc_line_id(), r2.id, r7.id, fdoc_line_id(), r3.id, r8.id]);
+  r10 = fdoc_nest(r9.arena, 2, r9.id); r11 = fdoc_concat(r10.arena, [r0.id, r10.id, fdoc_softline_id(), r4.id]);
+  r12 = fdoc_group(r11.arena, r11.id); r13 = fdoc_concat(r12.arena, [fdoc_line_id(), r5.id]);
+  r14 = fdoc_nest(r13.arena, 2, r13.id);
+  r15 = fdoc_concat(r14.arena, [r12.id, r14.id, fdoc_line_id(), r6.id, fdoc_blankline_id(), fdoc_blankline_id(), r6.id]);
+  r16 = fdoc_group(r15.arena, r15.id); fdoc_render(r16.arena, r16.id, w)
 };
 main() -> int = 0;"#);
     let mut doc_jit = JitRunner::compile("test_doc_parity.zed", &doc_src)?;
@@ -417,7 +427,7 @@ fn check_prec_and_canonical_parity() -> TestRes {
     )?;
     writeln!(
         prec_src,
-        "test_triv() -> Vec(int) = {{ local tr = fprec_extract_trivia({triv}, [32], [58], [0]); [tr.starts.len, tr.is_line[0] else #outOfBounds -> -1, tr.trailing_same_line[1] else #outOfBounds -> -1, b2i(fprec_has_blank_line_between(tr, 0, 32)), b2i(fprec_same_line(tr, 32, 62))] }};\nmain() -> int = 0;"
+        "test_triv() -> Vec(int) = {{ tr = fprec_extract_trivia({triv}, [32], [58], [0]); [tr.starts.len, tr.is_line[0] else #outOfBounds -> -1, tr.trailing_same_line[1] else #outOfBounds -> -1, b2i(fprec_has_blank_line_between(tr, 0, 32)), b2i(fprec_same_line(tr, 32, 62))] }};\nmain() -> int = 0;"
     )?;
     let mut prec_jit = JitRunner::compile("test_prec_parity.zed", &prec_src)?;
     assert_eq!(prec_jit.ints("test_prec", &[])?, rust_prec);
@@ -464,7 +474,7 @@ fn check_prec_and_canonical_parity() -> TestRes {
     )?;
     writeln!(
         fmt_src,
-        "test_meta() -> Vec(int) = {{ local r1 = fmt_format_canonical({bm}); local r2 = fmt_format_canonical(r1.out); local bad = fmt_format_canonical({bb}); local unc = fmt_format_canonical({bu}); local m = fmt_verify_ast_eq({ba}, {bc}); local ms1 = fmt_verify_ast_eq({bs1}, {bs2}); local ms2 = fmt_verify_ast_eq({bs1}, {bs3}); local tr = fmt_format_tree({bt}, [0, {s1}, {s2}], [{s1}, {s2}, {s3}]); [r1.status, r1.changed, r2.status, r2.changed, bad.status, unc.status, m, ms1, ms2, tr.files_ok, tr.files_failed] }};\nmain() -> int = 0;"
+        "test_meta() -> Vec(int) = {{ r1 = fmt_format_canonical({bm}); r2 = fmt_format_canonical(r1.out); bad = fmt_format_canonical({bb}); unc = fmt_format_canonical({bu}); m = fmt_verify_ast_eq({ba}, {bc}); ms1 = fmt_verify_ast_eq({bs1}, {bs2}); ms2 = fmt_verify_ast_eq({bs1}, {bs3}); tr = fmt_format_tree({bt}, [0, {s1}, {s2}], [{s1}, {s2}, {s3}]); [r1.status, r1.changed, r2.status, r2.changed, bad.status, unc.status, m, ms1, ms2, tr.files_ok, tr.files_failed] }};\nmain() -> int = 0;"
     )?;
     let mut fmt_jit = JitRunner::compile("test_fmt_parity.zed", &fmt_src)?;
     assert_eq!(fmt_jit.bytes_str("test_out", &[])?, rc1.formatted);
@@ -562,23 +572,23 @@ fn live_rust_vs_zed_reactive_dag_runtime_parity() -> TestRes {
         strip_main(&read_zed("zed/bootstrap_full/rt/reactive_dag/memo.zed")?),
         strip_main(&read_zed("zed/bootstrap_full/rt/reactive_dag.zed")?),
         r#"test_waves() -> Vec(int) = {
-  local sp = RdagSpec(n_len: 10, node_id: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], stratum: [0, 0, 0, 1, 1, 2, 2, 2, 2, 2], action: [0, 0, 0, 2, 2, 4, 1, 4, 3, 4], max_entries: [0, 0, 0, 0, 0, 0, 0, 0, 16, 0], op: [0, 0, 7, 3, 5, 3, 4, 5, 22, 21], imm: [10, 5, 0, 0, 0, 1, 0, 0, 500, 0], lut_s: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], lut_l: [0, 0, 0, 0, 0, 0, 4, 0, 0, 0], lut_data: [100, 200, 300, 900], in_s: [0, 0, 0, 2, 2, 4, 4, 5, 7, 8], in_l: [0, 0, 2, 0, 2, 0, 1, 2, 1, 3], inputs: [0, 1, 3, 2, 5, 4, 6, 7, 8, 2, 0], is_untrusted: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], is_secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], outputs: [7, 9], memo_budget_bytes: 4194304, max_untrusted_entries: 1024, entry_overhead_bytes: 80);
-  local w0 = rdag_eval_wave(rdag_compile(sp), [0, 1], [1, 1], [7, 0]); local w1 = rdag_eval_wave(w0.state, [1], [1], [1]);
-  local w2 = rdag_eval_wave(w1.state, [1], [1], [3]); local w3 = rdag_eval_wave(w2.state, [0], [1], [99]);
+  sp = RdagSpec(n_len: 10, node_id: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], stratum: [0, 0, 0, 1, 1, 2, 2, 2, 2, 2], action: [0, 0, 0, 2, 2, 4, 1, 4, 3, 4], max_entries: [0, 0, 0, 0, 0, 0, 0, 0, 16, 0], op: [0, 0, 7, 3, 5, 3, 4, 5, 22, 21], imm: [10, 5, 0, 0, 0, 1, 0, 0, 500, 0], lut_s: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], lut_l: [0, 0, 0, 0, 0, 0, 4, 0, 0, 0], lut_data: [100, 200, 300, 900], in_s: [0, 0, 0, 2, 2, 4, 4, 5, 7, 8], in_l: [0, 0, 2, 0, 2, 0, 1, 2, 1, 3], inputs: [0, 1, 3, 2, 5, 4, 6, 7, 8, 2, 0], is_untrusted: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], is_secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], outputs: [7, 9], memo_budget_bytes: 4194304, max_untrusted_entries: 1024, entry_overhead_bytes: 80);
+  w0 = rdag_eval_wave(rdag_compile(sp), [0, 1], [1, 1], [7, 0]); w1 = rdag_eval_wave(w0.state, [1], [1], [1]);
+  w2 = rdag_eval_wave(w1.state, [1], [1], [3]); w3 = rdag_eval_wave(w2.state, [0], [1], [99]);
   [w0.out_vals[0] else #outOfBounds -> -1, w0.out_vals[1] else #outOfBounds -> -1, w0.static_folded, w0.init_once_computed, w0.init_once_reused, w0.hot_visited, w0.early_cutoffs, w0.recomputed, w1.out_vals[0] else #outOfBounds -> -1, w1.out_vals[1] else #outOfBounds -> -1, w1.static_folded, w1.init_once_computed, w1.init_once_reused, w1.hot_visited, w1.early_cutoffs, w1.recomputed, w2.out_vals[0] else #outOfBounds -> -1, w2.out_vals[1] else #outOfBounds -> -1, w2.static_folded, w2.init_once_computed, w2.init_once_reused, w2.hot_visited, w2.early_cutoffs, w2.recomputed, w3.err]
 };
 test_edges() -> Vec(int) = {
-  local sp1 = RdagSpec(n_len: 5, node_id: [0, 1, 2, 3, 4], stratum: [1, 2, 2, 2, 2], action: [2, 4, 4, 4, 4], max_entries: [0, 0, 0, 0, 0], op: [3, 3, 3, 5, 5], imm: [100, 40, 40, 0, 0], lut_s: [0, 0, 0, 0, 0], lut_l: [0, 0, 0, 0, 0], lut_data: [], in_s: [0, 0, 0, 0, 2], in_l: [0, 0, 0, 2, 2], inputs: [1, 2, 3, 0], is_untrusted: [0, 0, 0, 0, 0], is_secret: [0, 0, 0, 0, 0], outputs: [4], memo_budget_bytes: 4096, max_untrusted_entries: 16, entry_overhead_bytes: 80);
-  local a0 = rdag_eval_wave(rdag_compile(sp1), [100, 40], [1, 1], [5, 10]);
-  local a1 = rdag_eval_wave(a0.state, [40], [1], [12]);
-  local a2 = rdag_eval_wave(a1.state, [100], [1], [9]);
-  local sp2 = RdagSpec(n_len: 4, node_id: [0, 1, 2, 3], stratum: [2, 2, 2, 2], action: [4, 4, 3, 3], max_entries: [0, 0, 4, 4], op: [3, 3, 5, 5], imm: [40, 41, 0, 0], lut_s: [0, 0, 0, 0], lut_l: [0, 0, 0, 0], lut_data: [], in_s: [0, 0, 0, 2], in_l: [0, 0, 2, 2], inputs: [0, 0, 1, 2], is_untrusted: [0, 0, 0, 1], is_secret: [0, 0, 0, 0], outputs: [2, 3], memo_budget_bytes: 160, max_untrusted_entries: 4, entry_overhead_bytes: 80);
-  local m0 = rdag_eval_wave(rdag_compile(sp2), [40, 41], [1, 1], [10, 20]);
-  local m1 = rdag_eval_wave(m0.state, [40], [1], [11]);
-  local m2 = rdag_eval_wave(m1.state, [40], [1], [10]);
+  sp1 = RdagSpec(n_len: 5, node_id: [0, 1, 2, 3, 4], stratum: [1, 2, 2, 2, 2], action: [2, 4, 4, 4, 4], max_entries: [0, 0, 0, 0, 0], op: [3, 3, 3, 5, 5], imm: [100, 40, 40, 0, 0], lut_s: [0, 0, 0, 0, 0], lut_l: [0, 0, 0, 0, 0], lut_data: [], in_s: [0, 0, 0, 0, 2], in_l: [0, 0, 0, 2, 2], inputs: [1, 2, 3, 0], is_untrusted: [0, 0, 0, 0, 0], is_secret: [0, 0, 0, 0, 0], outputs: [4], memo_budget_bytes: 4096, max_untrusted_entries: 16, entry_overhead_bytes: 80);
+  a0 = rdag_eval_wave(rdag_compile(sp1), [100, 40], [1, 1], [5, 10]);
+  a1 = rdag_eval_wave(a0.state, [40], [1], [12]);
+  a2 = rdag_eval_wave(a1.state, [100], [1], [9]);
+  sp2 = RdagSpec(n_len: 4, node_id: [0, 1, 2, 3], stratum: [2, 2, 2, 2], action: [4, 4, 3, 3], max_entries: [0, 0, 4, 4], op: [3, 3, 5, 5], imm: [40, 41, 0, 0], lut_s: [0, 0, 0, 0], lut_l: [0, 0, 0, 0], lut_data: [], in_s: [0, 0, 0, 2], in_l: [0, 0, 2, 2], inputs: [0, 0, 1, 2], is_untrusted: [0, 0, 0, 1], is_secret: [0, 0, 0, 0], outputs: [2, 3], memo_budget_bytes: 160, max_untrusted_entries: 4, entry_overhead_bytes: 80);
+  m0 = rdag_eval_wave(rdag_compile(sp2), [40, 41], [1, 1], [10, 20]);
+  m1 = rdag_eval_wave(m0.state, [40], [1], [11]);
+  m2 = rdag_eval_wave(m1.state, [40], [1], [10]);
   [a0.out_vals[0] else #outOfBounds -> -1, a1.out_vals[0] else #outOfBounds -> -1, if a2.err == 7 { 1 } else { 0 }, m1.memo_evictions, m2.memo_hits]
 };
-test_euc() -> Vec(int) = { local xs = [-7, -7, 7, 7, -6, 13]; local ys = [3, -3, -3, 0, -3, 5]; loop i { initial o: Vec(int) = []; while i < 6; local q = rdag_div_euclid(xs[i] else #outOfBounds -> 0, ys[i] else #outOfBounds -> 0); local r = rdag_rem_euclid(xs[i] else #outOfBounds -> 0, ys[i] else #outOfBounds -> 0); o' = o.push(q.tag).push(q.data).push(r.tag).push(r.data); }.o };
+test_euc() -> Vec(int) = { xs = [-7, -7, 7, 7, -6, 13]; ys = [3, -3, -3, 0, -3, 5]; loop i { initial .o: Vec(int) = []; while i < 6; q = rdag_div_euclid(xs[i] else #outOfBounds -> 0, ys[i] else #outOfBounds -> 0); r = rdag_rem_euclid(xs[i] else #outOfBounds -> 0, ys[i] else #outOfBounds -> 0); o' = o.push(q.tag).push(q.data).push(r.tag).push(r.data); }.o };
 test_guards() -> Vec(int) = [
   rdag_compile(RdagSpec(n_len: 1, node_id: [0], stratum: [2], action: [3], max_entries: [8], op: [0], imm: [1], lut_s: [0], lut_l: [0], lut_data: [], in_s: [0], in_l: [0], inputs: [], is_untrusted: [0], is_secret: [1], outputs: [0], memo_budget_bytes: 1024, max_untrusted_entries: 8, entry_overhead_bytes: 80)).err,
   rdag_compile(RdagSpec(n_len: 2, node_id: [0, 1], stratum: [2, 2], action: [4, 4], max_entries: [0, 0], op: [5, 5], imm: [0, 0], lut_s: [0, 0], lut_l: [0, 0], lut_data: [], in_s: [0, 2], in_l: [2, 2], inputs: [1, 1, 0, 0], is_untrusted: [0, 0], is_secret: [0, 0], outputs: [0], memo_budget_bytes: 1024, max_untrusted_entries: 8, entry_overhead_bytes: 80)).err,
@@ -651,9 +661,9 @@ fn check_retained_pool_parity() -> TestRes {
         )?),
         strip_main(&read_zed("zed/bootstrap_full/rt/retained_port/pool.zed")?),
         r#"mk_c(s: int, p: int, v: int, st: int, sf: int, ci: int, cr: int, rc: int) -> RpknCand = RpknCand(site_id: s, port_id: p, adapter_verified: v, static_stratum: rpkn_stratum(st, 0), dynamic_stratum: rpkn_stratum(3, 0), hot_stratum: rpkn_stratum(4, 0), safety: sf, expected_waves: 64, change_prob_ppm: 500000, cost_immediate: ci, cost_retain: cr, cost_patch: 30, cost_invoke: 15, resource_cost: rc);
-test_rule6(pid: int) -> Vec(int) = { local cs = [mk_c(1, 1, 1, 0, 0, 800, 400, 512), mk_c(2, 1, 1, 1, 2, 900, 200, 128), mk_c(3, 1, 0, 0, 0, 800, 100, 128), mk_c(4, 1, 1, 2, 1, 1200, 300, 768), mk_c(5, 2, 1, 3, 0, 800, 100, 128)]; local pl = rpkn_plan_retention(cs, rpkn_profile_by_id(pid)); (loop i { initial o: Vec(int) = []; while i < 5; o' = o.push(pl.actions[i] else #outOfBounds -> -1).push(pl.rejects[i] else #outOfBounds -> -1).push(pl.net_saved[i] else #outOfBounds -> -1).push(pl.res_alloc[i] else #outOfBounds -> -1); }.o).push(pl.total_resources).push(pl.retained_count) };
-test_lru() -> Vec(int) = { local p0 = rpool_new(RpoolProfile(kind: 4, port_resource_budget: 200, mem_weight: 1, max_untrusted_handles: 1)); local d1 = rpool_dispatch(p0, 10, 1, 100, 0, 0, 1); local d2 = rpool_dispatch(d1.pool, 10, 1, 100, 0, 0, 1); local d3 = rpool_dispatch(d2.pool, 20, 2, 100, 0, 0, 1); local d4 = rpool_dispatch(d3.pool, 30, 3, 100, 0, 0, 1); local d5 = rpool_dispatch(d4.pool, 40, 4, 100, 2, 0, 1); local fin = rpool_release_all(d5.pool); [d1.kind, d2.kind, d3.kind, d4.kind, d5.kind, fin.evict_cnt, fin.cutoff_cnt, fin.imm_cnt, fin.live_cnt, rpool_retain_secret_check(2)] };
-test_no_pre_evict() -> Vec(int) = { local p0 = rpool_new(RpoolProfile(kind: 4, port_resource_budget: 304, mem_weight: 1, max_untrusted_handles: 4)); local d1 = rpool_dispatch(p0, 1, 1, 160, 0, 0, 1); local d2 = rpool_dispatch(d1.pool, 2, 1, 64, 1, 0, 1); local d3 = rpool_dispatch(d2.pool, 3, 1, 64, 1, 0, 1); local d4 = rpool_dispatch(d3.pool, 4, 1, 160, 1, 0, 1); local d5 = rpool_dispatch(d4.pool, 2, 1, 64, 1, 0, 1); local d6 = rpool_dispatch(d5.pool, 3, 1, 64, 1, 0, 1); local fin = rpool_release_all(d6.pool); [d4.kind, d4.pool.evict_cnt, d5.kind, d6.kind, fin.live_cnt] };
+test_rule6(pid: int) -> Vec(int) = { cs = [mk_c(1, 1, 1, 0, 0, 800, 400, 512), mk_c(2, 1, 1, 1, 2, 900, 200, 128), mk_c(3, 1, 0, 0, 0, 800, 100, 128), mk_c(4, 1, 1, 2, 1, 1200, 300, 768), mk_c(5, 2, 1, 3, 0, 800, 100, 128)]; pl = rpkn_plan_retention(cs, rpkn_profile_by_id(pid)); (loop i { initial .o: Vec(int) = []; while i < 5; o' = o.push(pl.actions[i] else #outOfBounds -> -1).push(pl.rejects[i] else #outOfBounds -> -1).push(pl.net_saved[i] else #outOfBounds -> -1).push(pl.res_alloc[i] else #outOfBounds -> -1); }.o).push(pl.total_resources).push(pl.retained_count) };
+test_lru() -> Vec(int) = { p0 = rpool_new(RpoolProfile(kind: 4, port_resource_budget: 200, mem_weight: 1, max_untrusted_handles: 1)); d1 = rpool_dispatch(p0, 10, 1, 100, 0, 0, 1); d2 = rpool_dispatch(d1.pool, 10, 1, 100, 0, 0, 1); d3 = rpool_dispatch(d2.pool, 20, 2, 100, 0, 0, 1); d4 = rpool_dispatch(d3.pool, 30, 3, 100, 0, 0, 1); d5 = rpool_dispatch(d4.pool, 40, 4, 100, 2, 0, 1); fin = rpool_release_all(d5.pool); [d1.kind, d2.kind, d3.kind, d4.kind, d5.kind, fin.evict_cnt, fin.cutoff_cnt, fin.imm_cnt, fin.live_cnt, rpool_retain_secret_check(2)] };
+test_no_pre_evict() -> Vec(int) = { p0 = rpool_new(RpoolProfile(kind: 4, port_resource_budget: 304, mem_weight: 1, max_untrusted_handles: 4)); d1 = rpool_dispatch(p0, 1, 1, 160, 0, 0, 1); d2 = rpool_dispatch(d1.pool, 2, 1, 64, 1, 0, 1); d3 = rpool_dispatch(d2.pool, 3, 1, 64, 1, 0, 1); d4 = rpool_dispatch(d3.pool, 4, 1, 160, 1, 0, 1); d5 = rpool_dispatch(d4.pool, 2, 1, 64, 1, 0, 1); d6 = rpool_dispatch(d5.pool, 3, 1, 64, 1, 0, 1); fin = rpool_release_all(d6.pool); [d4.kind, d4.pool.evict_cnt, d5.kind, d6.kind, fin.live_cnt] };
 main() -> int = 0;"#,
     );
     let mut pool_jit = JitRunner::compile("test_rpool_parity.zed", &pool_src)?;
@@ -833,12 +843,12 @@ fn check_port_adapters_commutation_parity() -> TestRes {
         "{}\n{}",
         strip_main(&read_zed("zed/bootstrap_full/rt/retained_port.zed")?),
         r#"test_comm() -> Vec(int) = {
-  local fx = rport_build_o1_fixture(16);
-  local gen = loop i { initial dt: Vec(int) = []; initial dw: Vec(int) = []; initial dh: Vec(int) = []; initial ds: Vec(int) = []; initial gx: Vec(int) = []; initial gy: Vec(int) = []; initial gz: Vec(int) = []; initial sw: Vec(int) = []; while i < 16; dt' = dt.push(1); dw' = dw.push(10 + (i mod 8)); dh' = dh.push(6 + (i mod 4)); ds' = ds.push(i * 13); gx' = gx.push(i + 1); gy' = gy.push((i mod 9) - 4); gz' = gz.push((i mod 5) + 2); sw' = sw.push((i mod 7) + 1); };
-  local dr = rport_dom_invoke(rport_dom_patch(fx.dom, 3, 12, 7), 15, 9, 3); local di = rport_dom_immediate(1, gen.dt, gen.dw, gen.dh, gen.ds, 3, 12, 7, 15, 9, 3);
-  local gr = rport_gpu_invoke(rport_gpu_patch(fx.gpu, 2, 3, 4, 10, -5, 1, 9), 77, 8, 12); local gi = rport_gpu_immediate(2, gen.gx, gen.gy, gen.gz, 2, 3, 4, 10, -5, 1, 9, 77, 8, 12);
-  local sr = rport_sql_invoke(rport_sql_patch(fx.sql, 4, 25, 3), 10, 2, 99); local si = rport_sql_immediate(3, gen.sw, 5, 4, 25, 3, 10, 2, 99);
-  local comm = if dr.viewport_area == di.viewport_area && dr.hit_node == di.hit_node && dr.layout_checksum == di.layout_checksum && gr.tx_sum == gi.tx_sum && gr.ty_sum == gi.ty_sum && gr.tz_sum == gi.tz_sum && gr.draw_checksum == gi.draw_checksum && sr.row_count == si.row_count && sr.aggregate_score == si.aggregate_score && sr.plan_checksum == si.plan_checksum { 1 } else { 0 };
+  fx = rport_build_o1_fixture(16);
+  gen = loop i { initial .dt: Vec(int) = []; initial .dw: Vec(int) = []; initial .dh: Vec(int) = []; initial .ds: Vec(int) = []; initial .gx: Vec(int) = []; initial .gy: Vec(int) = []; initial .gz: Vec(int) = []; initial .sw: Vec(int) = []; while i < 16; dt' = dt.push(1); dw' = dw.push(10 + (i mod 8)); dh' = dh.push(6 + (i mod 4)); ds' = ds.push(i * 13); gx' = gx.push(i + 1); gy' = gy.push((i mod 9) - 4); gz' = gz.push((i mod 5) + 2); sw' = sw.push((i mod 7) + 1); };
+  dr = rport_dom_invoke(rport_dom_patch(fx.dom, 3, 12, 7), 15, 9, 3); di = rport_dom_immediate(1, gen.dt, gen.dw, gen.dh, gen.ds, 3, 12, 7, 15, 9, 3);
+  gr = rport_gpu_invoke(rport_gpu_patch(fx.gpu, 2, 3, 4, 10, -5, 1, 9), 77, 8, 12); gi = rport_gpu_immediate(2, gen.gx, gen.gy, gen.gz, 2, 3, 4, 10, -5, 1, 9, 77, 8, 12);
+  sr = rport_sql_invoke(rport_sql_patch(fx.sql, 4, 25, 3), 10, 2, 99); si = rport_sql_immediate(3, gen.sw, 5, 4, 25, 3, 10, 2, 99);
+  comm = if dr.viewport_area == di.viewport_area && dr.hit_node == di.hit_node && dr.layout_checksum == di.layout_checksum && gr.tx_sum == gi.tx_sum && gr.ty_sum == gi.ty_sum && gr.tz_sum == gi.tz_sum && gr.draw_checksum == gi.draw_checksum && sr.row_count == si.row_count && sr.aggregate_score == si.aggregate_score && sr.plan_checksum == si.plan_checksum { 1 } else { 0 };
   [comm, dr.viewport_area, dr.hit_node, dr.layout_checksum, gr.tx_sum, gr.ty_sum, gr.tz_sum, gr.draw_checksum, sr.row_count, sr.aggregate_score, sr.plan_checksum]
 };
 main() -> int = 0;"#,

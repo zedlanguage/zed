@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 
@@ -25,7 +25,8 @@ struct CompiledJit {
 
 impl CompiledJit {
     fn compile(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_source(name, src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(
             !unit.has_errors(),
             "compile errors in `{name}`:\n{}",
@@ -91,13 +92,13 @@ fn pvec_to_ints(ctx: &RtContext, word: &OwnedWord) -> Result<Vec<i64>, Box<dyn E
 
 const B19_TSV_DRIVER: &str = r#"
 b19_dec_meta(src: Vec(int), mode: int) -> Vec(int) = {
-    local r = tsv_decode(src, mode, 0, 16777216, 65536);
-    local f0_len = r.field_lens[0] else #outOfBounds -> -1;
+    r = tsv_decode(src, mode, 0, 16777216, 65536);
+    f0_len = r.field_lens[0] else #outOfBounds -> -1;
     [r.err, r.err_offset, r.err_line, r.err_col, r.row_offsets.len, r.field_lens.len, f0_len]
 };
 
 b19_enc_meta(fb: Vec(int), offs: Vec(int), lens: Vec(int), mode: int) -> Vec(int) = {
-    local r = tsv_encode_row(fb, offs, lens, mode, tsv_nl_lf(), 4096, 16);
+    r = tsv_encode_row(fb, offs, lens, mode, tsv_nl_lf(), 4096, 16);
     [r.err, r.err_offset, r.err_line, r.err_col, r.bytes.len]
 };
 

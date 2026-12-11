@@ -13,12 +13,13 @@ use std::fs;
 use std::path::PathBuf;
 
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, compile_source_with_mode};
 use zed_rt::retained_port::{
     DomDynamicAttrs, DomPortAdapter, DomStaticNode, DomTemplate, HandleId, PortId,
     RetainedPortAdapter, RetainedPortError,
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, RtContext};
+use zed_syntax::SyntaxMode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -37,7 +38,8 @@ fn strip_main(src: &str) -> String {
 }
 
 fn run_zed_ints(tag: &str, src: &str, fn_name: &str) -> Result<Vec<i64>, Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "{tag}:\n{}",
@@ -87,18 +89,18 @@ fn p0_3_reactive_dag_memo_collision_exact_equality() -> TestRes {
 test_p0_3() -> Vec(int) = {
     // Input 0 -> memoized node 1 (add input0 + 0). Two colliding values: `1` and `1 + 2^42`
     // produce identical 42-bit FNV hashes under the old key-only table, which would return `1`!
-    local sp = RdagSpec(
+    sp = RdagSpec(
         n_len: 2, node_id: [0, 1], stratum: [2, 2], action: [4, 3], max_entries: [0, 8],
         op: [3, 5], imm: [0, 0], lut_s: [0, 0], lut_l: [0, 0], lut_data: [],
         in_s: [0, 0], in_l: [0, 2], inputs: [0, 0],
         is_untrusted: [0, 0], is_secret: [0, 0], outputs: [1],
         memo_budget_bytes: 4096, max_untrusted_entries: 16, entry_overhead_bytes: 80
     );
-    local st0 = rdag_compile(sp);
-    local k_col = 1 + 4398046511104;
-    local w1 = rdag_eval_wave(st0, [0], [1], [1]);
-    local w2 = rdag_eval_wave(w1.state, [0], [1], [k_col]);
-    local w3 = rdag_eval_wave(w2.state, [0], [1], [1]);
+    st0 = rdag_compile(sp);
+    k_col = 1 + 4398046511104;
+    w1 = rdag_eval_wave(st0, [0], [1], [1]);
+    w2 = rdag_eval_wave(w1.state, [0], [1], [k_col]);
+    w3 = rdag_eval_wave(w2.state, [0], [1], [1]);
     [
         w1.out_vals[0] else #outOfBounds -> -1,
         w2.out_vals[0] else #outOfBounds -> -1,
@@ -126,36 +128,36 @@ test_p0_3_compact() -> Vec(int) = {
     // Grow iv.len to 80 (> 64), evict slots 0..29 (iv_live = 20 < 40), then recycle ALL 30
     // free slots with same-length 2-int tuples so compaction runs AND reuses both OOB and
     // formerly-in-bounds stale offsets.
-    local m1 = loop i {
-        initial m = rdag_memo_new(4);
+    m1 = loop i {
+        initial .m = rdag_memo_new(4);
         while i < 40;
         m' = rdag_memo_insert_bounded(m, 0, i + 1, [1, 100 + i], RdagVal(tag: 1, data: 1000 + i), 0, 64, 80, 8192, 64)[0];
     }.m;
-    local m2 = loop i {
-        initial m = m1;
+    m2 = loop i {
+        initial .m = m1;
         while i < 30;
         m' = rdag_memo_evict(m, i, 80);
     }.m;
-    local m3 = loop j {
-        initial m = m2;
+    m3 = loop j {
+        initial .m = m2;
         while j < 30;
         m' = rdag_memo_insert_bounded(m, 0, 500 + j, [1, 5000 + j], RdagVal(tag: 1, data: 9000 + j), 0, 64, 80, 8192, 64)[0];
     }.m;
-    local surv = loop i {
-        initial ok = 0;
+    surv = loop i {
+        initial .ok = 0;
         while i < 10;
-        local k = 30 + i;
-        local sl = rdag_ht_find(m3, 0, k + 1, [1, 100 + k]);
-        local bad = rdag_ht_find(m3, 0, k + 1, [1, 9999]);
-        local val_ok = sl >= 0 && (m3.data[sl] else #outOfBounds -> -1) == 1000 + k && bad < 0;
+        k = 30 + i;
+        sl = rdag_ht_find(m3, 0, k + 1, [1, 100 + k]);
+        bad = rdag_ht_find(m3, 0, k + 1, [1, 9999]);
+        val_ok = sl >= 0 && (m3.data[sl] else #outOfBounds -> -1) == 1000 + k && bad < 0;
         ok' = if val_ok { ok + 1 } else { ok };
     }.ok;
-    local rec = loop j {
-        initial ok = 0;
+    rec = loop j {
+        initial .ok = 0;
         while j < 30;
-        local sl = rdag_ht_find(m3, 0, 500 + j, [1, 5000 + j]);
-        local bad_z = rdag_ht_find(m3, 0, 500 + j, [0, 0]);
-        local val_ok = sl >= 0 && (m3.data[sl] else #outOfBounds -> -1) == 9000 + j && bad_z < 0;
+        sl = rdag_ht_find(m3, 0, 500 + j, [1, 5000 + j]);
+        bad_z = rdag_ht_find(m3, 0, 500 + j, [0, 0]);
+        val_ok = sl >= 0 && (m3.data[sl] else #outOfBounds -> -1) == 9000 + j && bad_z < 0;
         ok' = if val_ok { ok + 1 } else { ok };
     }.ok;
     [surv, rec, m3.live_cnt]
@@ -226,15 +228,15 @@ fn p1_8_handle_table_parity_with_rust_slot_table_core() -> TestRes {
         )?),
         r#"
 test_p1_8() -> Vec(int) = {
-    local a1 = rport_ht_alloc(rport_ht_new());
-    local a2 = rport_ht_alloc(a1.table);
-    local r1 = rport_ht_release(a2.table, a1.handle_id);
-    local d1 = rport_ht_release(r1.table, a1.handle_id);
-    local a3 = rport_ht_alloc(r1.table);
-    local c_stale = rport_ht_check_live(a3.table, a1.handle_id);
-    local c_unk = rport_ht_check_live(a3.table, 9999);
-    local c2 = rport_ht_check_live(a3.table, a2.handle_id);
-    local c3 = rport_ht_check_live(a3.table, a3.handle_id);
+    a1 = rport_ht_alloc(rport_ht_new());
+    a2 = rport_ht_alloc(a1.table);
+    r1 = rport_ht_release(a2.table, a1.handle_id);
+    d1 = rport_ht_release(r1.table, a1.handle_id);
+    a3 = rport_ht_alloc(r1.table);
+    c_stale = rport_ht_check_live(a3.table, a1.handle_id);
+    c_unk = rport_ht_check_live(a3.table, 9999);
+    c2 = rport_ht_check_live(a3.table, a2.handle_id);
+    c3 = rport_ht_check_live(a3.table, a3.handle_id);
     [
         a1.handle_id, a2.handle_id, a3.handle_id,
         if r1.status == 0 { 1 } else { 0 },
@@ -261,26 +263,26 @@ fn p0_5_live_patch_dirty_union_and_p1_11_pinned_drain() -> TestRes {
         strip_main(&load_zed("zed/bootstrap_full/compiler/live_patch.zed")?),
         r#"
 test_p0_5_p1_11() -> Vec(int) = {
-    local cap = LpCap(granted_mask: 255, allow_splice: true);
-    local s0 = lp_compute_sig_hash(1, 1, 0, 0, 0, 0);
-    local s1 = lp_compute_sig_hash(1, 2, 0, 0, 0, 0);
-    local a0 = lp_table_add_fn(cap, lp_table_new(), s0, 10, 0, []);
-    local a1 = lp_table_add_fn(cap, a0[2], s0, 20, 0, [2]);
-    local a2 = lp_table_add_fn(cap, a1[2], s0, 30, 0, []);
+    cap = LpCap(granted_mask: 255, allow_splice: true);
+    s0 = lp_compute_sig_hash(1, 1, 0, 0, 0, 0);
+    s1 = lp_compute_sig_hash(1, 2, 0, 0, 0, 0);
+    a0 = lp_table_add_fn(cap, lp_table_new(), s0, 10, 0, []);
+    a1 = lp_table_add_fn(cap, a0[2], s0, 20, 0, [2]);
+    a2 = lp_table_add_fn(cap, a1[2], s0, 30, 0, []);
     // Mixed batch: slot 0 body-only edit + slot 1 signature edit (dirty cone [1, 2]).
     // Result dirty_slots MUST include ALL THREE slots {0, 1, 2}!
-    local d = lp_apply_reactive_diff(cap, a2[2], [
+    d = lp_apply_reactive_diff(cap, a2[2], [
         LpEditSpec(slot_id: 0, sig_hash: s0, alpha_hash: 11, required_caps: 0),
         LpEditSpec(slot_id: 1, sig_hash: s1, alpha_hash: 21, required_caps: 0)
     ]);
-    local has0 = loop i { initial f = 0; while i < d.dirty_slots.len; f' = if (d.dirty_slots[i] else #outOfBounds -> -1) == 0 { 1 } else { f }; }.f;
-    local has1 = loop i { initial f = 0; while i < d.dirty_slots.len; f' = if (d.dirty_slots[i] else #outOfBounds -> -1) == 1 { 1 } else { f }; }.f;
-    local has2 = loop i { initial f = 0; while i < d.dirty_slots.len; f' = if (d.dirty_slots[i] else #outOfBounds -> -1) == 2 { 1 } else { f }; }.f;
+    has0 = loop i { initial .f = 0; while i < d.dirty_slots.len; f' = if (d.dirty_slots[i] else #outOfBounds -> -1) == 0 { 1 } else { f }; }.f;
+    has1 = loop i { initial .f = 0; while i < d.dirty_slots.len; f' = if (d.dirty_slots[i] else #outOfBounds -> -1) == 1 { 1 } else { f }; }.f;
+    has2 = loop i { initial .f = 0; while i < d.dirty_slots.len; f' = if (d.dirty_slots[i] else #outOfBounds -> -1) == 2 { 1 } else { f }; }.f;
     // P1-11: pin epoch 1, retire pages, verify drain keeps them while pinned, then reclaims all once unpinned!
-    local t_pin = lp_pin_epoch(d.table, 1);
-    local dr_pin = lp_drain_retired_pages(t_pin);
-    local t_unp = lp_unpin_epoch(dr_pin[0], 1);
-    local dr_unp = lp_drain_retired_pages(t_unp);
+    t_pin = lp_pin_epoch(d.table, 1);
+    dr_pin = lp_drain_retired_pages(t_pin);
+    t_unp = lp_unpin_epoch(dr_pin[0], 1);
+    dr_unp = lp_drain_retired_pages(t_unp);
     [d.dirty_slots.len, has0, has1, has2, dr_pin[1], dr_unp[1], dr_unp[0].retired.len - dr_unp[0].retired_head]
 };
 main() -> int = 0;
@@ -304,28 +306,28 @@ fn p0_4_live_eval_tamper_rejected_and_p1_3_inventory_40_collisions() -> TestRes 
         )?),
         r#"
 test_p0_4() -> Vec(int) = {
-    local cap = LeEvalCap(granted_caps: 255, allow_untrusted: false, allow_secret: true, max_ops: 256, max_memory_bytes: 65536);
+    cap = LeEvalCap(granted_caps: 255, allow_untrusted: false, allow_secret: true, max_ops: 256, max_memory_bytes: 65536);
     // Construct a real ZIR bytecode tape containing [attr_cryptosafe, secret_param, const(2), div, ret],
     // with valid alpha_hash and valid sig_hash for cryptosafe=false, while tampering metadata
     // (`cryptosafe: false, reads_secret: false`). Verifier MUST derive both from the tape and return -3!
-    local ops = [le_op_attr_cryptosafe(), le_op_secret_param(), le_op_const_int(), le_op_div(), le_op_ret()];
-    local aa = [1, 0, 2, 1, 3];
-    local ab = [0, 0, 0, 2, 0];
-    local ac = [0, 0, 0, 0, 0];
-    local ah = le_hash_tape(ops, aa, ab, ac, 1, le_ty_int());
-    local forged_sh = le_compute_sig_hash(1, le_ty_int(), 0, false);
-    local forged = LeZirModule(
+    ops = [le_op_attr_cryptosafe(), le_op_secret_param(), le_op_const_int(), le_op_div(), le_op_ret()];
+    aa = [1, 0, 2, 1, 3];
+    ab = [0, 0, 0, 2, 0];
+    ac = [0, 0, 0, 0, 0];
+    ah = le_hash_tape(ops, aa, ab, ac, 1, le_ty_int());
+    forged_sh = le_compute_sig_hash(1, le_ty_int(), 0, false);
+    forged = LeZirModule(
         ops: ops, arg_a: aa, arg_b: ab, arg_c: ac,
         param_count: 1, ret_ty: le_ty_int(), sig_hash: forged_sh, alpha_hash: ah,
         required_caps: 0, taint_level: le_taint_clean(),
         reads_secret: false, cryptosafe: false, rc_allocs: 1, rc_live_out: 1,
         node_ranks: [0, 1, 2, 3, 4], rank_from: [1, 2, 3], rank_to: [3, 3, 4], parse_err: 0
     );
-    local v1 = le_verify_zir(cap, forged);
+    v1 = le_verify_zir(cap, forged);
     // Also tamper a clean module's `sig_hash` -> must fail verification (-2), untampered passes (0)!
-    local z_ok = le_compile_source_to_zir(cap, [120, 32, 43, 32, 49], 1, 0, le_taint_clean());
-    local v2 = le_verify_zir(cap, z_ok with { sig_hash = z_ok.sig_hash + 1 });
-    local v3 = le_verify_zir(cap, z_ok);
+    z_ok = le_compile_source_to_zir(cap, [120, 32, 43, 32, 49], 1, 0, le_taint_clean());
+    v2 = le_verify_zir(cap, z_ok with { sig_hash = z_ok.sig_hash + 1 });
+    v3 = le_verify_zir(cap, z_ok);
     [v1, v2, v3]
 };
 main() -> int = 0;
@@ -340,18 +342,18 @@ main() -> int = 0;
         strip_main(&load_zed("zed/bootstrap_full/inventory.zed")?),
         r#"
 test_p1_3() -> Vec(int) = {
-    local raw = loop i { initial ks: Vec(int) = []; while i < 40; ks' = ks.push(i * 64 + 1); }.ks;
-    local built = inv_hash_table_build_raw(64, raw);
-    local found = loop i {
-        initial ok = 0;
+    raw = loop i { initial .ks: Vec(int) = []; while i < 40; ks' = ks.push(i * 64 + 1); }.ks;
+    built = inv_hash_table_build_raw(64, raw);
+    found = loop i {
+        initial .ok = 0;
         while i < 40;
-        local v = inv_hash_table_lookup_raw(built[0], built[1], built[2], i * 64 + 1);
+        v = inv_hash_table_lookup_raw(built[0], built[1], built[2], i * 64 + 1);
         ok' = if v == i + 1 { ok + 1 } else { ok };
     }.ok;
-    local miss = inv_hash_table_lookup_raw(built[0], built[1], built[2], 999999);
+    miss = inv_hash_table_lookup_raw(built[0], built[1], built[2], 999999);
     // Full table overflow check: 9 keys into cap 8 must fail closed with mask == -1.
-    local full_ks = [1, 2, 3, 4, 5, 6, 7, 8, 9];
-    local ovf = inv_hash_table_build_raw(8, full_ks);
+    full_ks = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    ovf = inv_hash_table_build_raw(8, full_ks);
     [built[2], found, miss, ovf[2]]
 };
 main() -> int = 0;

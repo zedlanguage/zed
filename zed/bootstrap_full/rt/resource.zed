@@ -1,88 +1,108 @@
-// Perceus-managed resource lifecycle & idempotency-checked resilience policies
-// (`zed/bootstrap_full/rt/resource.zed`, `PortCaps = []`; ports `zed-rt/src/{resource*,port_policy*}`).
-// Implements `init`/`on_error`/`close_once` with borrow-deferred close, an O(1)-stack iterative
-// DropQueue, and retry/hedge policies rejecting unkeyed non-idempotent external writes.
+//! Perceus-managed resource lifecycle & idempotency-checked resilience policies
+//! (`zed/bootstrap_full/rt/resource.zed`, `PortCaps = []`; ports `zed-rt/src/{resource*,port_policy*}`).
+//! Implements `init`/`on_error`/`close_once` with borrow-deferred close, an O(1)-stack iterative
+//! DropQueue, and retry/hedge policies rejecting unkeyed non-idempotent external writes.
 
 // --- 1. Status, Failure Atom & Policy Constants ---
 
+/// Success status code (`0`) for the linear resource and retry/hedge policy runtime.
 res_ok() -> int = 0;
+/// Error status code (`-1`) indicating `closed` in the linear resource and retry/hedge policy runtime.
 res_err_closed() -> int = -1;
+/// Error status code (`-2`) indicating `invalid id` in the linear resource and retry/hedge policy runtime.
 res_err_invalid_id() -> int = -2;
+/// Constant `err_non_idempotent_retry` (`-3`) for the linear resource and retry/hedge policy runtime.
 res_err_non_idempotent_retry() -> int = -3;
+/// Constant `err_non_idempotent_hedge` (`-4`) for the linear resource and retry/hedge policy runtime.
 res_err_non_idempotent_hedge() -> int = -4;
+/// Error status code (`-5`) indicating `timeout` in the linear resource and retry/hedge policy runtime.
 res_err_timeout() -> int = -5;
+/// Error status code (`-6`) indicating `exhausted` in the linear resource and retry/hedge policy runtime.
 res_err_exhausted() -> int = -6;
+/// Constant `err_non_retryable` (`-7`) for the linear resource and retry/hedge policy runtime.
 res_err_non_retryable() -> int = -7;
 
+/// Returns constant `atom timeout` (`101`) for the linear resource and retry/hedge policy runtime.
 res_atom_timeout() -> int = 101;
+/// Returns constant `atom io lost` (`102`) for the linear resource and retry/hedge policy runtime.
 res_atom_io_lost() -> int = 102;
+/// Constant `atom_contract_mismatch` (`103`) for the linear resource and retry/hedge policy runtime.
 res_atom_contract_mismatch() -> int = 103;
 
+/// Returns constant `winner primary` (`1`) for the linear resource and retry/hedge policy runtime.
 res_winner_primary() -> int = 1;
+/// Returns constant `winner secondary` (`2`) for the linear resource and retry/hedge policy runtime.
 res_winner_secondary() -> int = 2;
 
 // --- 2. Core Data Types ---
 
+/// Data record for the linear resource policy (`ResSpec`).
 struct ResSpec {
-    type_id: int,
-    on_error_closes: bool,
-    close_idempotent_write: bool,
+  type_id: int,
+  on_error_closes: bool,
+  close_idempotent_write: bool,
 }
 
+/// Data record for the linear resource policy carrying res node (`id`, `type_id`, `rc`, `closed`).
 struct ResNode {
-    id: int,
-    type_id: int,
-    rc: int,
-    closed: bool,
-    physical_closed: bool,
-    active_borrows: int,
-    on_error_closes: bool,
-    error_count: int,
-    dep_start: int,
-    dep_len: int,
-    payload: int,
+  id: int,
+  type_id: int,
+  rc: int,
+  closed: bool,
+  physical_closed: bool,
+  active_borrows: int,
+  on_error_closes: bool,
+  error_count: int,
+  dep_start: int,
+  dep_len: int,
+  payload: int,
 }
 
+/// Data record for the linear resource policy (`ResTracker`).
 struct ResTracker {
-    init_count: int,
-    open_resources: int,
-    physical_close_count: int,
-    noop_close_count: int,
-    on_error_count: int,
-    on_error_close_count: int,
-    drained_count: int,
-    max_queue_depth: int,
+  init_count: int,
+  open_resources: int,
+  physical_close_count: int,
+  noop_close_count: int,
+  on_error_count: int,
+  on_error_close_count: int,
+  drained_count: int,
+  max_queue_depth: int,
 }
 
+/// Data record for the linear resource policy (`ResPool`).
 struct ResPool {
-    nodes: [ResNode],
-    deps_flat: [int],
-    tracker: ResTracker,
-    close_order: [int],
+  nodes: [ResNode],
+  deps_flat: [int],
+  tracker: ResTracker,
+  close_order: [int],
 }
 
+/// Data record for the linear resource policy (`ResWritePolicy`).
 struct ResWritePolicy {
-    writes_external: bool,
-    idempotent_write: bool,
-    has_idempotency_key: bool,
+  writes_external: bool,
+  idempotent_write: bool,
+  has_idempotency_key: bool,
 }
 
+/// Data record for the linear resource policy carrying res retry outcome (`ok`, `err`, `val`, `attempts`).
 struct ResRetryOutcome {
-    ok: bool,
-    err: int,
-    val: int,
-    attempts: int,
-    elapsed_ns: int,
+  ok: bool,
+  err: int,
+  val: int,
+  attempts: int,
+  elapsed_ns: int,
 }
 
+/// Data record for the linear resource policy carrying res hedge outcome (`ok`, `err`, `val`, `winner`).
 struct ResHedgeOutcome {
-    ok: bool,
-    err: int,
-    val: int,
-    winner: int,
-    secondary_launched: bool,
-    cancelled_loser: bool,
-    elapsed_ns: int,
+  ok: bool,
+  err: int,
+  val: int,
+  winner: int,
+  secondary_launched: bool,
+  cancelled_loser: bool,
+  elapsed_ns: int,
 }
 
 // --- 3. Constructors & Safe Array Helpers ---
@@ -91,338 +111,372 @@ local res_empty_ints() -> [int] = [];
 local res_empty_nodes() -> [ResNode] = [];
 
 local res_get_int(xs: [int], i: int, dflt: int) -> int =
-    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+  if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
 
 local res_dummy_node() -> ResNode = ResNode(
-    id: -1, type_id: 0, rc: 0, closed: true, physical_closed: true,
-    active_borrows: 0, on_error_closes: false, error_count: 0,
-    dep_start: 0, dep_len: 0, payload: 0,
+  id: -1, type_id: 0, rc: 0, closed: true, physical_closed: true,
+  active_borrows: 0, on_error_closes: false, error_count: 0,
+  dep_start: 0, dep_len: 0, payload: 0,
 );
 
 local res_get_node(nodes: [ResNode], id: int) -> ResNode =
-    if id < 0 || id >= nodes.len { res_dummy_node() }
-    else { nodes[id] else #outOfBounds -> res_dummy_node() };
+  if id < 0 || id >= nodes.len { res_dummy_node() }
+  else { nodes[id] else #outOfBounds -> res_dummy_node() };
 
+/// Executes `default spec` in the linear resource and retry/hedge policy runtime returning [ResSpec].
 res_default_spec(type_id: int) -> ResSpec = ResSpec(
-    type_id: type_id, on_error_closes: false, close_idempotent_write: true,
+  type_id:, on_error_closes: false, close_idempotent_write: true,
 );
 
+/// Executes `closing error spec` in the linear resource and retry/hedge policy runtime returning [ResSpec].
 res_closing_error_spec(type_id: int) -> ResSpec = ResSpec(
-    type_id: type_id, on_error_closes: true, close_idempotent_write: true,
+  type_id:, on_error_closes: true, close_idempotent_write: true,
 );
 
+/// Executes `pool new` in the linear resource and retry/hedge policy runtime returning [ResPool].
 res_pool_new() -> ResPool = ResPool(
-    nodes: res_empty_nodes(),
-    deps_flat: res_empty_ints(),
-    tracker: ResTracker(
-        init_count: 0, open_resources: 0, physical_close_count: 0,
-        noop_close_count: 0, on_error_count: 0, on_error_close_count: 0,
-        drained_count: 0, max_queue_depth: 0,
-    ),
-    close_order: res_empty_ints(),
+  nodes: res_empty_nodes(),
+  deps_flat: res_empty_ints(),
+  tracker: ResTracker(
+    init_count: 0, open_resources: 0, physical_close_count: 0,
+    noop_close_count: 0, on_error_count: 0, on_error_close_count: 0,
+    drained_count: 0, max_queue_depth: 0,
+  ),
+  close_order: res_empty_ints(),
 );
 
+/// Executes `is conserved` on [p] in the linear resource and retry/hedge policy runtime returning `bool`.
 res_is_conserved(p: ResPool) -> bool =
-    p.tracker.open_resources == 0 && p.tracker.physical_close_count == p.tracker.init_count;
+  p.tracker.open_resources == 0 && p.tracker.physical_close_count == p.tracker.init_count;
 
 // --- 4. Perceus Acquire, Clone, Re-Entrant Borrow, on_error & Idempotent close_once ---
 
 /// Acquires a new resource (`rc = 1`) and increments `rc` on each valid live dependency in `dep_ids`.
 res_acquire_with_deps(p: ResPool, spec: ResSpec, payload: int, dep_ids: [int]) -> (ResPool, int) = {
-    local nid = p.nodes.len;
-    local dstart = p.deps_flat.len;
-    local lp = loop {
-        initial i = 0; initial nodes = p.nodes; initial dflat = p.deps_flat;
-        while i < dep_ids.len;
-        local did = res_get_int(dep_ids, i, -1);
-        local dnode = res_get_node(nodes, did);
-        local valid = dnode.id >= 0 && dnode.rc > 0;
-        nodes' = if valid {
-            nodes.set(did, dnode with { rc = dnode.rc + 1 }) else #outOfBounds -> nodes
-        } else { nodes };
-        dflat' = if valid { dflat.push(did) } else { dflat };
-        i' = i + 1;
-    };
-    local node = ResNode(
-        id: nid, type_id: spec.type_id, rc: 1, closed: false, physical_closed: false,
-        active_borrows: 0, on_error_closes: spec.on_error_closes, error_count: 0,
-        dep_start: dstart, dep_len: lp.dflat.len - dstart, payload: payload,
-    );
-    local tr = p.tracker with {
-        init_count = p.tracker.init_count + 1,
-        open_resources = p.tracker.open_resources + 1,
-    };
-    (p with { nodes = lp.nodes.push(node), deps_flat = lp.dflat, tracker = tr }, nid)
+  nid = p.nodes.len;
+  dstart = p.deps_flat.len;
+  lp = loop {
+    initial .i = 0; initial .nodes = p.nodes; initial .dflat = p.deps_flat;
+    while i < dep_ids.len;
+    did = res_get_int(dep_ids, i, -1);
+    dnode = res_get_node(nodes, did);
+    valid = dnode.id >= 0 && dnode.rc > 0;
+    nodes' = if valid {
+      nodes.set(did, dnode with { rc = dnode.rc + 1 }) else #outOfBounds -> nodes
+    } else { nodes };
+    dflat' = if valid { dflat.push(did) } else { dflat };
+    i' = i + 1;
+  };
+  node = ResNode(
+    id: nid, type_id: spec.type_id, rc: 1, closed: false, physical_closed: false,
+    active_borrows: 0, on_error_closes: spec.on_error_closes, error_count: 0,
+    dep_start: dstart, dep_len: lp.dflat.len - dstart, payload:,
+  );
+  tr = p.tracker with {
+    init_count = p.tracker.init_count + 1,
+    open_resources = p.tracker.open_resources + 1,
+  };
+  (p with { nodes = lp.nodes.push(node), deps_flat = lp.dflat, tracker = tr }, nid)
 };
 
+/// Executes `acquire` in the linear resource and retry/hedge policy runtime returning `(ResPool, int)`.
 res_acquire(p: ResPool, spec: ResSpec, payload: int) -> (ResPool, int) =
-    res_acquire_with_deps(p, spec, payload, res_empty_ints());
+  res_acquire_with_deps(p, spec, payload, res_empty_ints());
 
+/// Executes `clone` in the linear resource and retry/hedge policy runtime returning `(ResPool, bool)`.
 res_clone(p: ResPool, id: int) -> (ResPool, bool) = {
-    local n = res_get_node(p.nodes, id);
-    if n.id < 0 || n.rc <= 0 { (p, false) }
-    else {
-        local nn = p.nodes.set(id, n with { rc = n.rc + 1 }) else #outOfBounds -> p.nodes;
-        (p with { nodes = nn }, true)
-    }
+  n = res_get_node(p.nodes, id);
+  if n.id < 0 || n.rc <= 0 { (p, false) }
+  else {
+    nn = p.nodes.set(id, n with { rc = n.rc + 1 }) else #outOfBounds -> p.nodes;
+    (p with { nodes = nn }, true)
+  }
 };
 
 local res_try_finalize_physical(p: ResPool, id: int) -> (ResPool, bool) = {
-    local n = res_get_node(p.nodes, id);
-    if n.id < 0 || !n.closed || n.physical_closed || n.active_borrows > 0 {
-        (p, false)
-    } else {
-        local nn = p.nodes.set(id, n with { physical_closed = true }) else #outOfBounds -> p.nodes;
-        local tr = p.tracker with {
-            open_resources = p.tracker.open_resources - 1,
-            physical_close_count = p.tracker.physical_close_count + 1,
-        };
-        (p with { nodes = nn, tracker = tr, close_order = p.close_order.push(id) }, true)
-    }
+  n = res_get_node(p.nodes, id);
+  if n.id < 0 || !n.closed || n.physical_closed || n.active_borrows > 0 {
+    (p, false)
+  } else {
+    nn = p.nodes.set(id, n with { physical_closed = true }) else #outOfBounds -> p.nodes;
+    tr = p.tracker with {
+      open_resources = p.tracker.open_resources - 1,
+      physical_close_count = p.tracker.physical_close_count + 1,
+    };
+    (p with { nodes = nn, tracker = tr, close_order = p.close_order.push(id) }, true)
+  }
 };
 
 /// Latches `closed = true` once; physically closes immediately if `active_borrows == 0`, else defers
 /// finalization until the last `res_end_borrow`. Returns `(pool, true)` only on the first close.
 res_close_once(p: ResPool, id: int) -> (ResPool, bool) = {
-    local n = res_get_node(p.nodes, id);
-    if n.id < 0 {
-        (p, false)
-    } else if n.closed {
-        local tr = p.tracker with { noop_close_count = p.tracker.noop_close_count + 1 };
-        (p with { tracker = tr }, false)
-    } else {
-        local nn = p.nodes.set(id, n with { closed = true }) else #outOfBounds -> p.nodes;
-        local p1 = p with { nodes = nn };
-        local fin = res_try_finalize_physical(p1, id);
-        (fin[0], true)
-    }
+  n = res_get_node(p.nodes, id);
+  if n.id < 0 {
+    (p, false)
+  } else if n.closed {
+    tr = p.tracker with { noop_close_count = p.tracker.noop_close_count + 1 };
+    (p with { tracker = tr }, false)
+  } else {
+    nn = p.nodes.set(id, n with { closed = true }) else #outOfBounds -> p.nodes;
+    p1 = p with { nodes = nn };
+    fin = res_try_finalize_physical(p1, id);
+    (fin[0], true)
+  }
 };
 
+/// Implements `res_begin_borrow` for the linear resource and retry/hedge policy runtime.
 res_begin_borrow(p: ResPool, id: int) -> (ResPool, int, int) = {
-    local n = res_get_node(p.nodes, id);
-    if n.id < 0 { (p, res_err_invalid_id(), 0) }
-    else if n.closed || n.physical_closed { (p, res_err_closed(), 0) }
-    else {
-        local nn = p.nodes.set(id, n with { active_borrows = n.active_borrows + 1 }) else #outOfBounds -> p.nodes;
-        (p with { nodes = nn }, res_ok(), n.payload)
-    }
+  n = res_get_node(p.nodes, id);
+  if n.id < 0 { (p, res_err_invalid_id(), 0) }
+  else if n.closed || n.physical_closed { (p, res_err_closed(), 0) }
+  else {
+    nn = p.nodes.set(id, n with { active_borrows = n.active_borrows + 1 }) else #outOfBounds -> p.nodes;
+    (p with { nodes = nn }, res_ok(), n.payload)
+  }
 };
 
+/// Executes `end borrow` in the linear resource and retry/hedge policy runtime returning [ResPool].
 res_end_borrow(p: ResPool, id: int) -> ResPool = {
-    local n = res_get_node(p.nodes, id);
-    if n.id < 0 || n.active_borrows <= 0 { p }
-    else {
-        local nb = n.active_borrows - 1;
-        local nn = p.nodes.set(id, n with { active_borrows = nb }) else #outOfBounds -> p.nodes;
-        local p1 = p with { nodes = nn };
-        if nb == 0 && n.closed && !n.physical_closed { res_try_finalize_physical(p1, id)[0] }
-        else { p1 }
-    }
+  n = res_get_node(p.nodes, id);
+  if n.id < 0 || n.active_borrows <= 0 { p }
+  else {
+    nb = n.active_borrows - 1;
+    nn = p.nodes.set(id, n with { active_borrows = nb }) else #outOfBounds -> p.nodes;
+    p1 = p with { nodes = nn };
+    if nb == 0 && n.closed && !n.physical_closed { res_try_finalize_physical(p1, id)[0] }
+    else { p1 }
+  }
 };
 
+/// Implements `res_notify_error` for the linear resource and retry/hedge policy runtime.
 res_notify_error(p: ResPool, id: int, atom: int) -> (ResPool, bool) = {
-    local br = res_begin_borrow(p, id);
-    if br[1] != res_ok() {
-        (p, false)
-    } else {
-        local p1 = br[0];
-        local n = res_get_node(p1.nodes, id);
-        local nn = p1.nodes.set(id, n with { error_count = n.error_count + 1 }) else #outOfBounds -> p1.nodes;
-        local tr = p1.tracker with { on_error_count = p1.tracker.on_error_count + 1 };
-        local p2 = res_end_borrow(p1 with { nodes = nn, tracker = tr }, id);
-        local dummy_atom = atom;
-        if n.on_error_closes && dummy_atom >= 0 {
-            local cl = res_close_once(p2, id);
-            local tr2 = if cl[1] {
-                cl[0].tracker with { on_error_close_count = cl[0].tracker.on_error_close_count + 1 }
-            } else { cl[0].tracker };
-            (cl[0] with { tracker = tr2 }, cl[1])
-        } else { (p2, false) }
-    }
+  br = res_begin_borrow(p, id);
+  if br[1] != res_ok() {
+    (p, false)
+  } else {
+    p1 = br[0];
+    n = res_get_node(p1.nodes, id);
+    nn = p1.nodes.set(id, n with { error_count = n.error_count + 1 }) else #outOfBounds -> p1.nodes;
+    tr = p1.tracker with { on_error_count = p1.tracker.on_error_count + 1 };
+    p2 = res_end_borrow(p1 with { nodes = nn, tracker = tr }, id);
+    dummy_atom = atom;
+    if n.on_error_closes && dummy_atom >= 0 {
+      cl = res_close_once(p2, id);
+      tr2 = if cl[1] {
+        cl[0].tracker with { on_error_close_count = cl[0].tracker.on_error_close_count + 1 }
+      } else { cl[0].tracker };
+      (cl[0] with { tracker = tr2 }, cl[1])
+    } else { (p2, false) }
+  }
 };
 
 // --- 5. Constant-Stack O(V + E) Iterative Perceus DropQueue ---
 
 local res_stack_push(stack: [int], sp: int, val: int) -> ([int], int) =
-    if sp < stack.len {
-        (stack.set(sp, val) else #outOfBounds -> stack, sp + 1)
-    } else {
-        (stack.push(val), sp + 1)
-    };
+  if sp < stack.len {
+    (stack.set(sp, val) else #outOfBounds -> stack, sp + 1)
+  } else {
+    (stack.push(val), sp + 1)
+  };
 
 /// Decrements `rc` for `id`; when `rc` reaches 0, iteratively drains all newly zero-refcount
 /// dependencies via an explicit heap stack in O(V + E) time and O(1) call-stack depth.
 res_release(p: ResPool, id: int) -> ResPool = {
-    local n0 = res_get_node(p.nodes, id);
-    if n0.id < 0 || n0.rc <= 0 {
-        p
-    } else if n0.rc > 1 {
-        local nn = p.nodes.set(id, n0 with { rc = n0.rc - 1 }) else #outOfBounds -> p.nodes;
-        p with { nodes = nn }
-    } else {
-        local nn0 = p.nodes.set(id, n0 with { rc = 0 }) else #outOfBounds -> p.nodes;
-        local p0 = p with { nodes = nn0 };
-        loop {
-            initial pool = p0; initial stack = [id]; initial sp = 1;
-            while sp > 0;
-            local qd = if sp > pool.tracker.max_queue_depth { sp } else { pool.tracker.max_queue_depth };
-            local cur_id = res_get_int(stack, sp - 1, -1);
-            local cl = res_close_once(pool, cur_id);
-            local p1 = cl[0];
-            local cn = res_get_node(p1.nodes, cur_id);
-            local dep_lp = loop {
-                initial j = cn.dep_len - 1; initial p_in = p1; initial st_in = stack; initial sp_in = sp - 1;
-                while j >= 0;
-                local did = res_get_int(p_in.deps_flat, cn.dep_start + j, -1);
-                local dn = res_get_node(p_in.nodes, did);
-                local next_rc = if dn.rc > 0 { dn.rc - 1 } else { 0 };
-                local p_upd = if dn.id >= 0 && dn.rc > 0 {
-                    p_in with { nodes = p_in.nodes.set(did, dn with { rc = next_rc }) else #outOfBounds -> p_in.nodes }
-                } else { p_in };
-                local pushed = if dn.id >= 0 && dn.rc == 1 {
-                    res_stack_push(st_in, sp_in, did)
-                } else { (st_in, sp_in) };
-                p_in' = p_upd; st_in' = pushed[0]; sp_in' = pushed[1]; j' = j - 1;
-            };
-            local tr2 = dep_lp.p_in.tracker with {
-                drained_count = dep_lp.p_in.tracker.drained_count + 1,
-                max_queue_depth = qd,
-            };
-            pool' = dep_lp.p_in with { tracker = tr2 };
-            stack' = dep_lp.st_in;
-            sp' = dep_lp.sp_in;
-        }.pool
-    }
+  n0 = res_get_node(p.nodes, id);
+  if n0.id < 0 || n0.rc <= 0 {
+    p
+  } else if n0.rc > 1 {
+    nn = p.nodes.set(id, n0 with { rc = n0.rc - 1 }) else #outOfBounds -> p.nodes;
+    p with { nodes = nn }
+  } else {
+    nn0 = p.nodes.set(id, n0 with { rc = 0 }) else #outOfBounds -> p.nodes;
+    p0 = p with { nodes = nn0 };
+    loop {
+      initial .pool = p0; initial stack = [id]; initial sp = 1;
+      while sp > 0;
+      qd = if sp > pool.tracker.max_queue_depth { sp } else { pool.tracker.max_queue_depth };
+      cur_id = res_get_int(stack, sp - 1, -1);
+      cl = res_close_once(pool, cur_id);
+      p1 = cl[0];
+      cn = res_get_node(p1.nodes, cur_id);
+      dep_lp = loop {
+        initial .j = cn.dep_len - 1; initial .p_in = p1; initial .st_in = stack; initial .sp_in = sp - 1;
+        while j >= 0;
+        did = res_get_int(p_in.deps_flat, cn.dep_start + j, -1);
+        dn = res_get_node(p_in.nodes, did);
+        next_rc = if dn.rc > 0 { dn.rc - 1 } else { 0 };
+        p_upd = if dn.id >= 0 && dn.rc > 0 {
+          p_in with { nodes = p_in.nodes.set(did, dn with { rc = next_rc }) else #outOfBounds -> p_in.nodes }
+        } else { p_in };
+        pushed = if dn.id >= 0 && dn.rc == 1 {
+          res_stack_push(st_in, sp_in, did)
+        } else { (st_in, sp_in) };
+        p_in' = p_upd; st_in' = pushed[0]; sp_in' = pushed[1]; j' = j - 1;
+      };
+      tr2 = dep_lp.p_in.tracker with {
+        drained_count = dep_lp.p_in.tracker.drained_count + 1,
+        max_queue_depth = qd,
+      };
+      pool' = dep_lp.p_in with { tracker = tr2 };
+      stack' = dep_lp.st_in;
+      sp' = dep_lp.sp_in;
+    }.pool
+  }
 };
 
 // --- 6. Zero-Alloc O(1) Status & WriteIdempotencyPolicy Checks ---
 
-res_policy_pure() -> ResWritePolicy = ResWritePolicy(writes_external: false, idempotent_write: true, has_idempotency_key: false);
-res_policy_idempotent() -> ResWritePolicy = ResWritePolicy(writes_external: true, idempotent_write: true, has_idempotency_key: false);
-res_policy_non_idempotent() -> ResWritePolicy = ResWritePolicy(writes_external: true, idempotent_write: false, has_idempotency_key: false);
+/// Executes `policy pure` in the linear resource and retry/hedge policy runtime returning [ResWritePolicy].
+res_policy_pure() -> ResWritePolicy = ResWritePolicy(writes_external: false, idempotent_write: true,
+  has_idempotency_key: false);
+/// Implements `res_policy_idempotent` for the linear resource and retry/hedge policy runtime.
+res_policy_idempotent() -> ResWritePolicy = ResWritePolicy(writes_external: true, idempotent_write: true,
+  has_idempotency_key: false);
+/// Implements `res_policy_non_idempotent` for the linear resource and retry/hedge policy runtime.
+res_policy_non_idempotent() -> ResWritePolicy = ResWritePolicy(writes_external: true, idempotent_write: false,
+  has_idempotency_key: false);
 
+/// Implements `res_policy_with_key` for the linear resource and retry/hedge policy runtime.
 res_policy_with_key(pol: ResWritePolicy) -> ResWritePolicy = pol with { has_idempotency_key = true };
 
+/// Implements `res_policy_allows_retry_o1` for the linear resource and retry/hedge policy runtime.
 res_policy_allows_retry_o1(pol: ResWritePolicy) -> bool =
-    !pol.writes_external || pol.idempotent_write || pol.has_idempotency_key;
+  !pol.writes_external || pol.idempotent_write || pol.has_idempotency_key;
 
+/// Executes `is closed o1` in the linear resource and retry/hedge policy runtime returning `bool`.
 res_is_closed_o1(nodes: [ResNode], id: int) -> bool =
-    if id < 0 || id >= nodes.len { true }
-    else { (nodes[id] else #outOfBounds -> res_dummy_node()).closed };
+  if id < 0 || id >= nodes.len { true }
+  else { (nodes[id] else #outOfBounds -> res_dummy_node()).closed };
 
 // --- 7. Idempotency-Checked Retry & Hedge Policies ---
 
+/// Returns constant `backoff constant` (`0`) for the linear resource and retry/hedge policy runtime.
 res_backoff_constant() -> int = 0;
+/// Returns constant `backoff linear` (`1`) for the linear resource and retry/hedge policy runtime.
 res_backoff_linear() -> int = 1;
+/// Returns constant `backoff exponential` (`2`) for the linear resource and retry/hedge policy runtime.
 res_backoff_exponential() -> int = 2;
 
 local res_backoff_delay(kind: int, base_ns: int, step_ns: int, cap_ns: int, retry_idx: int) -> int =
-    if base_ns <= 0 { 0 }
-    else if kind == res_backoff_constant() { base_ns }
-    else if kind == res_backoff_linear() {
-        local raw = base_ns + retry_idx * step_ns;
-        if cap_ns > 0 && raw > cap_ns { cap_ns } else { raw }
-    } else {
-        local sh = if retry_idx < 0 { 0 } else if retry_idx > 30 { 30 } else { retry_idx };
-        local raw = shl(base_ns, sh);
-        if cap_ns > 0 && raw > cap_ns { cap_ns } else { raw }
-    };
+  if base_ns <= 0 { 0 }
+  else if kind == res_backoff_constant() { base_ns }
+  else if kind == res_backoff_linear() {
+    raw = base_ns + retry_idx * step_ns;
+    if cap_ns > 0 && raw > cap_ns { cap_ns } else { raw }
+  } else {
+    sh = if retry_idx < 0 { 0 } else if retry_idx > 30 { 30 } else { retry_idx };
+    raw = shl(base_ns, sh);
+    if cap_ns > 0 && raw > cap_ns { cap_ns } else { raw }
+  };
 
 /// Evaluates a bounded retry schedule against `attempt_codes`; fails closed with
 /// `res_err_non_idempotent_retry()` when `pol` forbids retrying an unkeyed external write.
 res_retry_checked(
-    pol: ResWritePolicy,
-    max_attempts: int,
-    backoff_kind: int,
-    base_backoff_ns: int,
-    step_ns: int,
-    cap_ns: int,
-    deadline_ns: int,
-    attempt_codes: [int],
-    attempt_vals: [int],
+  pol: ResWritePolicy,
+  max_attempts: int,
+  backoff_kind: int,
+  base_backoff_ns: int,
+  step_ns: int,
+  cap_ns: int,
+  deadline_ns: int,
+  attempt_codes: [int],
+  attempt_vals: [int],
 ) -> ResRetryOutcome =
-    if !res_policy_allows_retry_o1(pol) {
-        ResRetryOutcome(ok: false, err: res_err_non_idempotent_retry(), val: 0, attempts: 0, elapsed_ns: 0)
-    } else {
-        local limit = if max_attempts < 1 { 1 } else { max_attempts };
-        local lp = loop {
-            initial a = 0; initial elapsed = 0; initial done = false;
-            initial ok = false; initial err = res_err_exhausted(); initial val = 0;
-            while !done && a < limit;
-            local code = res_get_int(attempt_codes, a, res_err_exhausted());
-            local av = res_get_int(attempt_vals, a, 0);
-            local retryable = code == res_atom_timeout() || code == res_atom_io_lost();
-            local next_wait = res_backoff_delay(backoff_kind, base_backoff_ns, step_ns, cap_ns, a);
-            local over_dl = deadline_ns > 0 && elapsed + next_wait >= deadline_ns;
-            ok' = code == res_ok();
-            val' = if code == res_ok() { av } else { val };
-            err' = if code == res_ok() { res_ok() }
-                else if !retryable { res_err_non_retryable() }
-                else if a + 1 >= limit { res_err_exhausted() }
-                else if over_dl { res_err_timeout() }
-                else { err };
-            done' = code == res_ok() || !retryable || a + 1 >= limit || over_dl;
-            elapsed' = if code == res_ok() || !retryable || a + 1 >= limit { elapsed }
-                else if over_dl { deadline_ns }
-                else { elapsed + next_wait };
-            a' = a + 1;
-        };
-        ResRetryOutcome(ok: lp.ok, err: lp.err, val: lp.val, attempts: lp.a, elapsed_ns: lp.elapsed)
+  if !res_policy_allows_retry_o1(pol) {
+    ResRetryOutcome(ok: false, err: res_err_non_idempotent_retry(), val: 0, attempts: 0, elapsed_ns: 0)
+  } else {
+    limit = if max_attempts < 1 { 1 } else { max_attempts };
+    lp = loop {
+      initial .a = 0; initial .elapsed = 0; initial .done = false;
+      initial .ok = false; initial .err = res_err_exhausted(); initial .val = 0;
+      while !done && a < limit;
+      code = res_get_int(attempt_codes, a, res_err_exhausted());
+      av = res_get_int(attempt_vals, a, 0);
+      retryable = code == res_atom_timeout() || code == res_atom_io_lost();
+      next_wait = res_backoff_delay(backoff_kind, base_backoff_ns, step_ns, cap_ns, a);
+      over_dl = deadline_ns > 0 && elapsed + next_wait >= deadline_ns;
+      ok' = code == res_ok();
+      val' = if code == res_ok() { av } else { val };
+      err' = if code == res_ok() { res_ok() }
+        else if !retryable { res_err_non_retryable() }
+        else if a + 1 >= limit { res_err_exhausted() }
+        else if over_dl { res_err_timeout() }
+        else { err };
+      done' = code == res_ok() || !retryable || a + 1 >= limit || over_dl;
+      elapsed' = if code == res_ok() || !retryable || a + 1 >= limit { elapsed }
+        else if over_dl { deadline_ns }
+        else { elapsed + next_wait };
+      a' = a + 1;
     };
+    ResRetryOutcome(ok: lp.ok, err: lp.err, val: lp.val, attempts: lp.a, elapsed_ns: lp.elapsed)
+  };
 
 /// Evaluates a hedged primary/secondary race with deadline enforcement and loser cancellation;
 /// fails closed with `res_err_non_idempotent_hedge()` on unkeyed non-idempotent external writes.
 res_hedge_checked(
-    pol: ResWritePolicy,
-    hedge_after_ns: int,
-    deadline_ns: int,
-    p_ok: bool,
-    p_retryable: bool,
-    p_dur_ns: int,
-    p_val: int,
-    s_ok: bool,
-    s_dur_ns: int,
-    s_val: int,
+  pol: ResWritePolicy,
+  hedge_after_ns: int,
+  deadline_ns: int,
+  p_ok: bool,
+  p_retryable: bool,
+  p_dur_ns: int,
+  p_val: int,
+  s_ok: bool,
+  s_dur_ns: int,
+  s_val: int,
 ) -> ResHedgeOutcome =
-    if !res_policy_allows_retry_o1(pol) {
-        ResHedgeOutcome(ok: false, err: res_err_non_idempotent_hedge(), val: 0, winner: 0, secondary_launched: false, cancelled_loser: false, elapsed_ns: 0)
-    } else if p_dur_ns <= hedge_after_ns && (p_ok || !p_retryable) {
-        if deadline_ns > 0 && p_dur_ns >= deadline_ns {
-            ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: false, cancelled_loser: false, elapsed_ns: deadline_ns)
-        } else {
-            ResHedgeOutcome(ok: p_ok, err: if p_ok { res_ok() } else { res_err_non_retryable() }, val: p_val, winner: res_winner_primary(), secondary_launched: false, cancelled_loser: false, elapsed_ns: p_dur_ns)
-        }
+  if !res_policy_allows_retry_o1(pol) {
+    ResHedgeOutcome(ok: false, err: res_err_non_idempotent_hedge(), val: 0, winner: 0,
+      secondary_launched: false, cancelled_loser: false, elapsed_ns: 0)
+  } else if p_dur_ns <= hedge_after_ns && (p_ok || !p_retryable) {
+    if deadline_ns > 0 && p_dur_ns >= deadline_ns {
+      ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: false,
+        cancelled_loser: false, elapsed_ns: deadline_ns)
     } else {
-        local sec_off = if p_dur_ns <= hedge_after_ns { p_dur_ns } else { hedge_after_ns };
-        local sec_fin = sec_off + s_dur_ns;
-        if deadline_ns > 0 && sec_off >= deadline_ns {
-            ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: false, cancelled_loser: false, elapsed_ns: deadline_ns)
-        } else if p_ok && s_ok {
-            local p_wins = p_dur_ns <= sec_fin;
-            local el = if p_wins { p_dur_ns } else { sec_fin };
-            if deadline_ns > 0 && el >= deadline_ns {
-                ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: true, cancelled_loser: true, elapsed_ns: deadline_ns)
-            } else {
-                ResHedgeOutcome(ok: true, err: res_ok(), val: if p_wins { p_val } else { s_val }, winner: if p_wins { res_winner_primary() } else { res_winner_secondary() }, secondary_launched: true, cancelled_loser: true, elapsed_ns: el)
-            }
-        } else if p_ok {
-            if deadline_ns > 0 && p_dur_ns >= deadline_ns {
-                ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: true, cancelled_loser: sec_fin > p_dur_ns, elapsed_ns: deadline_ns)
-            } else {
-                ResHedgeOutcome(ok: true, err: res_ok(), val: p_val, winner: res_winner_primary(), secondary_launched: true, cancelled_loser: sec_fin > p_dur_ns, elapsed_ns: p_dur_ns)
-            }
-        } else if s_ok {
-            if deadline_ns > 0 && sec_fin >= deadline_ns {
-                ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: true, cancelled_loser: p_dur_ns > sec_fin, elapsed_ns: deadline_ns)
-            } else {
-                ResHedgeOutcome(ok: true, err: res_ok(), val: s_val, winner: res_winner_secondary(), secondary_launched: true, cancelled_loser: p_dur_ns > sec_fin, elapsed_ns: sec_fin)
-            }
-        } else {
-            local el = if p_dur_ns >= sec_fin { p_dur_ns } else { sec_fin };
-            if deadline_ns > 0 && el >= deadline_ns {
-                ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: true, cancelled_loser: false, elapsed_ns: deadline_ns)
-            } else {
-                ResHedgeOutcome(ok: false, err: res_err_exhausted(), val: 0, winner: 0, secondary_launched: true, cancelled_loser: false, elapsed_ns: el)
-            }
-        }
-    };
+      ResHedgeOutcome(ok: p_ok, err: if p_ok { res_ok() } else { res_err_non_retryable() }, val: p_val,
+        winner: res_winner_primary(), secondary_launched: false, cancelled_loser: false, elapsed_ns: p_dur_ns)
+    }
+  } else {
+    sec_off = if p_dur_ns <= hedge_after_ns { p_dur_ns } else { hedge_after_ns };
+    sec_fin = sec_off + s_dur_ns;
+    if deadline_ns > 0 && sec_off >= deadline_ns {
+      ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: false,
+        cancelled_loser: false, elapsed_ns: deadline_ns)
+    } else if p_ok && s_ok {
+      p_wins = p_dur_ns <= sec_fin;
+      el = if p_wins { p_dur_ns } else { sec_fin };
+      if deadline_ns > 0 && el >= deadline_ns {
+        ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: true,
+          cancelled_loser: true, elapsed_ns: deadline_ns)
+      } else {
+        ResHedgeOutcome(ok: true, err: res_ok(), val: if p_wins { p_val } else { s_val },
+          winner: if p_wins { res_winner_primary() } else { res_winner_secondary() },
+          secondary_launched: true, cancelled_loser: true, elapsed_ns: el)
+      }
+    } else if p_ok {
+      if deadline_ns > 0 && p_dur_ns >= deadline_ns {
+        ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: true,
+          cancelled_loser: sec_fin > p_dur_ns, elapsed_ns: deadline_ns)
+      } else {
+        ResHedgeOutcome(ok: true, err: res_ok(), val: p_val, winner: res_winner_primary(),
+          secondary_launched: true, cancelled_loser: sec_fin > p_dur_ns, elapsed_ns: p_dur_ns)
+      }
+    } else if s_ok {
+      if deadline_ns > 0 && sec_fin >= deadline_ns {
+        ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: true,
+          cancelled_loser: p_dur_ns > sec_fin, elapsed_ns: deadline_ns)
+      } else {
+        ResHedgeOutcome(ok: true, err: res_ok(), val: s_val, winner: res_winner_secondary(),
+          secondary_launched: true, cancelled_loser: p_dur_ns > sec_fin, elapsed_ns: sec_fin)
+      }
+    } else {
+      el = if p_dur_ns >= sec_fin { p_dur_ns } else { sec_fin };
+      if deadline_ns > 0 && el >= deadline_ns {
+        ResHedgeOutcome(ok: false, err: res_err_timeout(), val: 0, winner: 0, secondary_launched: true,
+          cancelled_loser: false, elapsed_ns: deadline_ns)
+      } else {
+        ResHedgeOutcome(ok: false, err: res_err_exhausted(), val: 0, winner: 0, secondary_launched: true,
+          cancelled_loser: false, elapsed_ns: el)
+      }
+    }
+  };

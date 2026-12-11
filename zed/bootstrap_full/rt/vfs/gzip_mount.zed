@@ -1,90 +1,83 @@
-// Composed VFS `.tar.gz` opener (`zed/bootstrap_full/rt/vfs/gzip_mount.zed`, `PortCaps = []`).
-// Composes `codec_archive/crc_deflate.zed`, `vfs/cache_budget.zed`, `vfs/slice.zed`, and
-// `vfs/tar_view.zed`, matching `crates/zed-rt/src/vfs/{container,budget}.rs`.
+//! Composed VFS `.tar.gz` opener (`zed/bootstrap_full/rt/vfs/gzip_mount.zed`, `PortCaps = []`). Composes
+//! `codec_archive/crc_deflate.zed`, `vfs/cache_budget.zed`, `vfs/slice.zed`, and `vfs/tar_view.zed`, matching
+//! `crates/zed-rt/src/vfs/{container,budget}.rs`.
 
-struct VfsGzipBudgetRes {
-    err: int,
-    slice: VfsSlice,
-    allowance: VfsAllowance,
-    tracker: VfsTracker,
+/// Data record for the VFS carrying vfs gzip budget res (`err`, `slice`, `allowance`, `tracker`).
+struct VfsGzipBudgetRes { err: int, slice: VfsSlice, allowance: VfsAllowance, tracker: VfsTracker }
+
+local vfg_open_core(root: VfsSlice, target: Vec(int), a: VfsAllowance, max_entries: int) -> (
+  int,
+  VfsSlice,
+  VfsAllowance,
+  bool,
+) = if root.closed { (vfs_err_closed(), root, a, false) } else if vfs_detect_slice_format(root)
+  != vfs_fmt_gzip() { (vfs_err_unsupported(), root, a, false) } else {
+  ent = vfsc_enter_nested(a);
+  if ent[0] != 0 { (vfs_err_budget_depth(), root, a, false) } else {
+    rd = vfs_slice_read_exact(root, 0, root.len);
+    if rd[0] != 0 { (rd[0], root, a, false) } else {
+      rem = ent[1].cfg.max_total_inflated_bytes - ent[1].total_inflated_bytes;
+      if rem < 0 { (vfs_err_budget_inflated(), root, a, false) } else {
+        gz = arc_cd_gzip_decode(rd[1], rem, ent[1].cfg.max_compression_ratio);
+        if gz.err != 0 {
+          ge = if gz.err == arc_cd_err_output_limit() { vfs_err_budget_inflated() } else if gz.err
+            == arc_cd_err_ratio() { vfs_err_budget_ratio() } else if gz.err == arc_cd_err_truncated() {
+            vfs_err_truncated()
+          } else { vfs_err_corrupt() };
+          (ge, root, a, false)
+        } else {
+          resv = vfsc_reserve_inflated(ent[1], gz.out.len, 0, rd[1].len);
+          if resv[0] != 0 {
+            be = if resv[0] == vfsc_err_budget_ratio() { vfs_err_budget_ratio() } else {
+              vfs_err_budget_inflated()
+            };
+            (be, root, a, false)
+          } else {
+            tar_slice = vfs_slice_from_bytes(gz.out, root.backing_id * 31 + 7);
+            opened = vfs_tar_open_entry(tar_slice, target, max_entries);
+            (opened[0], opened[1], resv[1], true)
+          }
+        }
+      }
+    }
+  }
+};
+
+/// Opens `target` inside a gzip-wrapped `.tar.gz` `VfsSlice`, enforcing the tracker's nesting depth,
+/// remaining total inflated bytes, and ratio budgets.
+vfs_open_tar_gz_entry_budgeted(
+  root: VfsSlice,
+  target: Vec(int),
+  a: VfsAllowance,
+  tr: VfsTracker,
+  max_entries: int,
+) -> VfsGzipBudgetRes {
+  r = vfg_open_core(root, target, a, max_entries);
+  tr2 = if r[3] { tr with { decompression_count = tr.decompression_count + 1 } } else { tr };
+  VfsGzipBudgetRes(err: r[0], slice: r[1], allowance: r[2], tracker: tr2)
 }
 
-local vfg_open_core(
-    root: VfsSlice, target: Vec(int), a: VfsAllowance, max_entries: int,
-) -> (int, VfsSlice, VfsAllowance, bool) =
-    if root.closed {
-        (vfs_err_closed(), root, a, false)
-    } else if vfs_detect_slice_format(root) != vfs_fmt_gzip() {
-        (vfs_err_unsupported(), root, a, false)
-    } else {
-        local ent = vfsc_enter_nested(a);
-        if ent[0] != 0 {
-            (vfs_err_budget_depth(), root, a, false)
-        } else {
-            local rd = vfs_slice_read_exact(root, 0, root.len);
-            if rd[0] != 0 {
-                (rd[0], root, a, false)
-            } else {
-                local rem = ent[1].cfg.max_total_inflated_bytes - ent[1].total_inflated_bytes;
-                if rem < 0 {
-                    (vfs_err_budget_inflated(), root, a, false)
-                } else {
-                    local gz = arc_cd_gzip_decode(rd[1], rem, ent[1].cfg.max_compression_ratio);
-                    if gz.err != 0 {
-                        local ge = if gz.err == arc_cd_err_output_limit() { vfs_err_budget_inflated() }
-                            else if gz.err == arc_cd_err_ratio() { vfs_err_budget_ratio() }
-                            else if gz.err == arc_cd_err_truncated() { vfs_err_truncated() }
-                            else { vfs_err_corrupt() };
-                        (ge, root, a, false)
-                    } else {
-                        local resv = vfsc_reserve_inflated(ent[1], gz.out.len, 0, rd[1].len);
-                        if resv[0] != 0 {
-                            local be = if resv[0] == vfsc_err_budget_ratio() {
-                                vfs_err_budget_ratio()
-                            } else {
-                                vfs_err_budget_inflated()
-                            };
-                            (be, root, a, false)
-                        } else {
-                            local tar_slice = vfs_slice_from_bytes(gz.out, root.backing_id * 31 + 7);
-                            local opened = vfs_tar_open_entry(tar_slice, target, max_entries);
-                            (opened[0], opened[1], resv[1], true)
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-/// Opens `target` inside a gzip-wrapped `.tar.gz` `VfsSlice`, enforcing the
-/// tracker's nesting depth, remaining total inflated bytes, and ratio budgets.
-vfs_open_tar_gz_entry_budgeted(
-    root: VfsSlice, target: Vec(int), a: VfsAllowance, tr: VfsTracker, max_entries: int,
-) -> VfsGzipBudgetRes = {
-    local r = vfg_open_core(root, target, a, max_entries);
-    local tr2 = if r[3] { tr with { decompression_count = tr.decompression_count + 1 } } else { tr };
-    VfsGzipBudgetRes(err: r[0], slice: r[1], allowance: r[2], tracker: tr2)
-};
-
 /// Opens `target` inside a gzip-wrapped `.tar.gz` `VfsSlice` under inflation limits.
-vfs_open_tar_gz_entry(
-    root: VfsSlice, target: Vec(int), max_out: int, max_entries: int, max_ratio: int,
-) -> (int, VfsSlice) = {
-    local cfg = VfsBudgetConfig(
-        max_total_inflated_bytes: max_out,
-        max_compression_ratio: max_ratio,
-        max_nesting_depth: 16,
-        max_open_fds: 256,
-        max_entries_per_container: max_entries,
-    );
-    local r = vfg_open_core(root, target, vfsc_allowance_new(cfg), max_entries);
-    (r[0], r[1])
-};
+vfs_open_tar_gz_entry(root: VfsSlice, target: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> (
+  int,
+  VfsSlice,
+) {
+  cfg = VfsBudgetConfig(
+    max_total_inflated_bytes: max_out,
+    max_compression_ratio: max_ratio,
+    max_nesting_depth: 16,
+    max_open_fds: 256,
+    max_entries_per_container: max_entries,
+  );
+  r = vfg_open_core(root, target, vfsc_allowance_new(cfg), max_entries);
+  (r[0], r[1])
+}
 
-vfs_gzip_mount_self_check() -> int = {
-    local bad = vfs_slice_from_bytes([1, 2, 3, 4], 5);
-    local r_bad = vfs_open_tar_gz_entry(bad, [97], 65536, 16, 100);
-    local gz_empty = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 1, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
-    local r_nf = vfs_open_tar_gz_entry(vfs_slice_from_bytes(gz_empty, 6), [97], 65536, 16, 100);
-    if r_bad[0] == vfs_err_unsupported() && r_nf[0] == vfs_err_not_found() { 42 } else { 0 }
-};
+/// Implements `vfs_gzip_mount_self_check` for the virtual filesystem mount and zero-copy slice runtime.
+vfs_gzip_mount_self_check() -> int {
+  bad = vfs_slice_from_bytes([1, 2, 3, 4], 5);
+  r_bad = vfs_open_tar_gz_entry(bad, [97], 65536, 16, 100);
+  gz_empty = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 1, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+  r_nf = vfs_open_tar_gz_entry(vfs_slice_from_bytes(gz_empty, 6), [97], 65536, 16, 100);
+  if r_bad[0] == vfs_err_unsupported() && r_nf[0] == vfs_err_not_found() { 42 } else { 0 }
+}

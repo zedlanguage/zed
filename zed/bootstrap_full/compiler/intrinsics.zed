@@ -1,177 +1,168 @@
-// Standalone zero-import bootstrap mirror of the self-hosted `@intrinsic`
-// compiler pipeline (`zed/bootstrap_full/compiler/intrinsics.zed`,
-// `R9-04b/target-intrinsics-selfhost`, `design/05-04 §5b.1–§5b.5`).
-// Mirrors `zed/compiler/intrinsics/{catalog,query_check,stage}.zed` standalone.
+//! Standalone zero-import bootstrap mirror of the self-hosted `@intrinsic` compiler pipeline
+//! (`zed/bootstrap_full/compiler/intrinsics.zed`, `R9-04b/target-intrinsics-selfhost`,
+//! `design/05-04 §5b.1–§5b.5`). Mirrors `zed/compiler/intrinsics/{catalog,query_check,stage}.zed` standalone.
 
 local bti_gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> d;
 
-local bti_pop(xs: [int], d: int) -> ([int], int) = {
-    local emp: [int] = [];
-    xs.pop() else #empty -> (emp, d)
-};
+local bti_pop(xs: [int], d: int) -> ([int], int) {
+  emp: [int] = [];
+  xs.pop() else #empty -> (emp, d)
+}
 
-// Exhaustive 5-arch x 26-id required ISA capability bitmask (`-1` = fallback only).
-bs_ti_req_mask(arch: int, id: int) -> int =
-    if id < 0 || id >= 26 { -1 }
-    else if arch == 0 {
-        if id == 0 { 8 } else if id == 1 { 16 } else if id == 2 { 32 }
-        else if id == 3 || id == 4 || id == 5 || id == 6 { 0 }
-        else if id == 7 || id == 9 || id == 14 || id == 15 || id == 16 { 1 }
-        else if id == 8 { 512 }
-        else if id == 10 || id == 11 || id == 12 || id == 13 || id == 24 { 2 }
-        else if id == 17 { 4 } else if id == 18 || id == 19 { 2048 }
-        else if id == 20 { 4096 } else if id == 21 { 8192 } else { 256 }
-    } else if arch == 1 {
-        if (id >= 0 && id <= 16) || id == 22 || id == 23 || id == 24 { 16384 }
-        else if id == 17 { 32768 } else if id == 18 || id == 19 { 65536 }
-        else if id == 20 { 131072 } else if id == 21 { 262144 } else { 524288 }
-    } else if arch == 2 {
-        if id >= 1 && id <= 6 { 0 }
-        else if id == 0 || (id >= 7 && id <= 16) || (id >= 22 && id <= 25) { 16896 }
-        else { -1 }
-    } else if arch == 3 {
-        if (id >= 0 && id <= 4) || id == 7 || (id >= 9 && id <= 16) { 0 }
-        else if id >= 22 && id <= 25 { 1048576 } else { -1 }
-    } else if arch == 4 {
-        if id >= 0 && id <= 6 { 4194304 }
-        else if id == 7 || id == 8 || id == 9 || id == 14 || id == 15 || id == 16 { 2097152 }
-        else { -1 }
-    } else {
-        -1
-    };
+/// Exhaustive 5-arch x 26-id required ISA capability bitmask (`-1` = fallback only).
+bs_ti_req_mask(arch: int, id: int) -> int = if id < 0 || id >= 26 { -1 } else if arch == 0 {
+  if id == 0 { 8 } else if id == 1 { 16 } else if id == 2 { 32 } else if id == 3
+    || id == 4
+    || id == 5
+    || id == 6 { 0 } else if id == 7 || id == 9 || id == 14 || id == 15 || id == 16 { 1 } else if id == 8 {
+    512
+  } else if id == 10 || id == 11 || id == 12 || id == 13 || id == 24 { 2 } else if id == 17 { 4 } else if id
+    == 18
+    || id == 19 { 2048 } else if id == 20 { 4096 } else if id == 21 { 8192 } else { 256 }
+} else if arch == 1 {
+  if id >= 0 && id <= 16 || id == 22 || id == 23 || id == 24 { 16384 } else if id == 17 { 32768 } else if id
+    == 18
+    || id == 19 { 65536 } else if id == 20 { 131072 } else if id == 21 { 262144 } else { 524288 }
+} else if arch == 2 {
+  if id >= 1 && id <= 6 { 0 } else if id == 0 || id >= 7 && id <= 16 || id >= 22 && id <= 25 { 16896 } else {
+    -1
+  }
+} else if arch == 3 {
+  if id >= 0 && id <= 4 || id == 7 || id >= 9 && id <= 16 { 0 } else if id >= 22 && id <= 25 {
+    1048576
+  } else { -1 }
+} else if arch == 4 {
+  if id >= 0 && id <= 6 { 4194304 } else if id == 7
+    || id == 8
+    || id == 9
+    || id == 14
+    || id == 15
+    || id == 16 { 2097152 } else { -1 }
+} else { -1 };
 
-bs_ti_is_ct_safe(id: int) -> bool =
-    (id >= 0 && id <= 6) || (id >= 17 && id <= 21) || id == 24 || id == 25;
+/// Executes `is ct safe` on [id] in the bootstrap target-intrinsic tier selector returning `bool`.
+bs_ti_is_ct_safe(id: int) -> bool = id >= 0 && id <= 6 || id >= 17 && id <= 21 || id == 24 || id == 25;
 
+/// Executes `dit required` on [id] in the bootstrap target-intrinsic tier selector returning `bool`.
 bs_ti_dit_required(id: int) -> bool = id != 22 && id != 23;
 
-// Mirrors `effective_intrinsic_lowering` with `@cryptosafe` `DIT_DOIT` check.
-bs_ti_effective_native(
-    arch: int, tier_mask: int, ct_dit: bool, id: int, in_cs: bool,
-) -> bool = {
-    local req = bs_ti_req_mask(arch, id);
-    if req < 0 || bitAnd(tier_mask, req) != req {
-        false
-    } else if in_cs && (!bs_ti_is_ct_safe(id) || (bs_ti_dit_required(id) && !ct_dit)) {
-        false
-    } else {
-        true
-    }
+/// Mirrors `effective_intrinsic_lowering` with `@cryptosafe` `DIT_DOIT` check.
+bs_ti_effective_native(arch: int, tier_mask: int, ct_dit: bool, id: int, in_cs: bool) -> bool {
+  req = bs_ti_req_mask(arch, id);
+  if req < 0 || bitAnd(tier_mask, req) != req { false } else if in_cs
+    && (!bs_ti_is_ct_safe(id) || bs_ti_dit_required(id) && !ct_dit) { false } else { true }
+}
+
+/// Executes `select tier` in the bootstrap target-intrinsic tier selector returning `int`.
+bs_ti_select_tier(host_mask: int, reqs: [int]) -> int = loop i {
+  while i < reqs.len;
+  initial .best = 0;
+  r = bti_gi(reqs, i, 0);
+  best' = if bitAnd(host_mask, r) == r { i } else { best };
+}.best;
+
+/// Bounded unwrap of stacked `annot_equiv (1)`, `annot_other (2)`, and single-tail empty `block (11)`
+/// (`cb < 0 && ca >= 0`) under `@equivalent`. Returns `-2` on cycle.
+local bti_unwrap_equiv(kinds: [int], a_ch: [int], b_ch: [int], start: int) -> int = if start < 0
+  || start >= kinds.len { -1 } else {
+  cap = kinds.len + 1;
+  r = loop {
+    initial .cur = start;
+    initial .steps = 0;
+    initial .done = false;
+    while !done && steps < cap;
+    ok = cur >= 0 && cur < kinds.len;
+    k = if ok { bti_gi(kinds, cur, 0) } else { 0 };
+    ca = if ok { bti_gi(a_ch, cur, -1) } else { -1 };
+    cb = if ok { bti_gi(b_ch, cur, -1) } else { -1 };
+    peel = ok && (k == 1 || k == 2 || k == 11 && ca >= 0 && cb < 0);
+    cur' = if peel { ca } else { cur };
+    steps' = steps + 1;
+    done' = !peel;
+  };
+  if r.done { r.cur } else { -2 }
 };
 
-bs_ti_select_tier(host_mask: int, reqs: [int]) -> int =
-    loop i {
-        while i < reqs.len;
-        initial best = 0;
-        local r = bti_gi(reqs, i, 0);
-        best' = if bitAnd(host_mask, r) == r { i } else { best };
-    }.best;
-
-// Bounded unwrap of stacked `annot_equiv (1)`, `annot_other (2)`, and single-tail empty
-// `block (11)` (`cb < 0 && ca >= 0`) under `@equivalent`. Returns `-2` on cycle.
-local bti_unwrap_equiv(kinds: [int], a_ch: [int], b_ch: [int], start: int) -> int =
-    if start < 0 || start >= kinds.len {
-        -1
-    } else {
-        local cap = kinds.len + 1;
-        local r = loop {
-            initial cur = start; initial steps = 0; initial done = false;
-            while !done && steps < cap;
-            local ok = cur >= 0 && cur < kinds.len;
-            local k = if ok { bti_gi(kinds, cur, 0) } else { 0 };
-            local ca = if ok { bti_gi(a_ch, cur, -1) } else { -1 };
-            local cb = if ok { bti_gi(b_ch, cur, -1) } else { -1 };
-            local peel = ok && (k == 1 || k == 2 || (k == 11 && ca >= 0 && cb < 0));
-            cur' = if peel { ca } else { cur };
-            steps' = steps + 1;
-            done' = !peel;
-        };
-        if r.done { r.cur } else { -2 }
+/// Standalone `@equivalent` query check (`0=ok`, `>0=error count`), mirroring `query_check.zed`: unwraps
+/// stacked annotations & single-tail blocks, supports `match_arm (20)` guard/body, and preserves `eq` across
+/// `annot_other (2)`, `not (5)`, and `and/or (7)`.
+bs_ti_check_query(kinds: [int], a_ch: [int], b_ch: [int], imms: [int], root: int) -> int = if root < 0
+  || root >= kinds.len { 0 } else {
+  budget = kinds.len * 8 + 16;
+  st = loop {
+    initial .se: [int] = [root];
+    initial .sg: [int] = [0];
+    initial .errs = 0;
+    initial .steps = 0;
+    while se.len > 0 && steps < budget;
+    pe = bti_pop(se, -1);
+    pg = bti_pop(sg, 0);
+    id = pe[1];
+    eq = pg[1] != 0;
+    ok_id = id >= 0 && id < kinds.len;
+    k = if ok_id { bti_gi(kinds, id, 0) } else { 0 };
+    ca = if ok_id { bti_gi(a_ch, id, -1) } else { -1 };
+    cb = if ok_id { bti_gi(b_ch, id, -1) } else { -1 };
+    is_q = ok_id && (k == 3 || k == 4);
+    bad_eq = is_q && !eq;
+    bad_id = ok_id && k == 3 && (bti_gi(imms, id, -1) < 0 || bti_gi(imms, id, -1) >= 26);
+    tgt = if ok_id && k == 1 { bti_unwrap_equiv(kinds, a_ch, b_ch, ca) } else { -1 };
+    cyc = ok_id && k == 1 && tgt == -2;
+    ik = if tgt >= 0 && tgt < kinds.len { bti_gi(kinds, tgt, 0) } else { 0 };
+    wrap_if = ok_id && k == 1 && tgt >= 0 && ik == 9;
+    wrap_m = ok_id && k == 1 && tgt >= 0 && ik == 10;
+    ta = if tgt >= 0 { bti_gi(a_ch, tgt, -1) } else { -1 };
+    tb = if tgt >= 0 { bti_gi(b_ch, tgt, -1) } else { -1 };
+    tb_is_arm = wrap_m && tb >= 0 && tb < kinds.len && bti_gi(kinds, tb, 0) == 20;
+    arm_g = if tb_is_arm { bti_gi(a_ch, tb, -1) } else { -1 };
+    arm_b = if tb_is_arm { bti_gi(b_ch, tb, -1) } else { tb };
+    n_se = if !ok_id || is_q || cyc { pe[0] } else if wrap_if {
+      s1 = if ta >= 0 { pe[0].push(ta) } else { pe[0] };
+      if tb >= 0 { s1.push(tb) } else { s1 }
+    } else if wrap_m {
+      s1 = if ta >= 0 { pe[0].push(ta) } else { pe[0] };
+      s2 = if arm_g >= 0 { s1.push(arm_g) } else { s1 };
+      if arm_b >= 0 { s2.push(arm_b) } else { s2 }
+    } else if k == 1 { if tgt >= 0 { pe[0].push(tgt) } else { pe[0] } } else {
+      s1 = if ca >= 0 { pe[0].push(ca) } else { pe[0] };
+      if cb >= 0 { s1.push(cb) } else { s1 }
     };
-
-// Standalone `@equivalent` query check (`0=ok`, `>0=error count`), mirroring `query_check.zed`:
-// unwraps stacked annotations & single-tail blocks, supports `match_arm (20)` guard/body,
-// and preserves `eq` across `annot_other (2)`, `not (5)`, and `and/or (7)`.
-bs_ti_check_query(
-    kinds: [int], a_ch: [int], b_ch: [int], imms: [int], root: int,
-) -> int =
-    if root < 0 || root >= kinds.len { 0 } else {
-        local budget = kinds.len * 8 + 16;
-        local st = loop {
-            initial se: [int] = [root]; initial sg: [int] = [0];
-            initial errs = 0; initial steps = 0;
-            while se.len > 0 && steps < budget;
-            local pe = bti_pop(se, -1); local pg = bti_pop(sg, 0);
-            local id = pe[1]; local eq = pg[1] != 0;
-            local ok_id = id >= 0 && id < kinds.len;
-            local k = if ok_id { bti_gi(kinds, id, 0) } else { 0 };
-            local ca = if ok_id { bti_gi(a_ch, id, -1) } else { -1 };
-            local cb = if ok_id { bti_gi(b_ch, id, -1) } else { -1 };
-            local is_q = ok_id && (k == 3 || k == 4);
-            local bad_eq = is_q && !eq;
-            local bad_id = ok_id && k == 3
-                && (bti_gi(imms, id, -1) < 0 || bti_gi(imms, id, -1) >= 26);
-            local tgt = if ok_id && k == 1 { bti_unwrap_equiv(kinds, a_ch, b_ch, ca) } else { -1 };
-            local cyc = ok_id && k == 1 && tgt == -2;
-            local ik = if tgt >= 0 && tgt < kinds.len { bti_gi(kinds, tgt, 0) } else { 0 };
-            local wrap_if = ok_id && k == 1 && tgt >= 0 && ik == 9;
-            local wrap_m = ok_id && k == 1 && tgt >= 0 && ik == 10;
-            local ta = if tgt >= 0 { bti_gi(a_ch, tgt, -1) } else { -1 };
-            local tb = if tgt >= 0 { bti_gi(b_ch, tgt, -1) } else { -1 };
-            local tb_is_arm = wrap_m && tb >= 0 && tb < kinds.len && bti_gi(kinds, tb, 0) == 20;
-            local arm_g = if tb_is_arm { bti_gi(a_ch, tb, -1) } else { -1 };
-            local arm_b = if tb_is_arm { bti_gi(b_ch, tb, -1) } else { tb };
-            local n_se = if !ok_id || is_q || cyc { pe[0] }
-                else if wrap_if {
-                    local s1 = if ta >= 0 { pe[0].push(ta) } else { pe[0] };
-                    if tb >= 0 { s1.push(tb) } else { s1 }
-                } else if wrap_m {
-                    local s1 = if ta >= 0 { pe[0].push(ta) } else { pe[0] };
-                    local s2 = if arm_g >= 0 { s1.push(arm_g) } else { s1 };
-                    if arm_b >= 0 { s2.push(arm_b) } else { s2 }
-                } else if k == 1 {
-                    if tgt >= 0 { pe[0].push(tgt) } else { pe[0] }
-                } else {
-                    local s1 = if ca >= 0 { pe[0].push(ca) } else { pe[0] };
-                    if cb >= 0 { s1.push(cb) } else { s1 }
-                };
-            local ga = if (k == 2 || k == 5 || k == 7 || (k == 11 && cb < 0)) && eq { 1 } else { 0 };
-            local gb = if k == 7 && eq { 1 } else { 0 };
-            local n_sg = if !ok_id || is_q || cyc { pg[0] }
-                else if wrap_if {
-                    local g1 = if ta >= 0 { pg[0].push(1) } else { pg[0] };
-                    if tb >= 0 { g1.push(0) } else { g1 }
-                } else if wrap_m {
-                    local g1 = if ta >= 0 { pg[0].push(1) } else { pg[0] };
-                    local g2 = if arm_g >= 0 { g1.push(1) } else { g1 };
-                    if arm_b >= 0 { g2.push(0) } else { g2 }
-                } else if k == 1 {
-                    if tgt >= 0 { pg[0].push(0) } else { pg[0] }
-                } else {
-                    local g1 = if ca >= 0 { pg[0].push(ga) } else { pg[0] };
-                    if cb >= 0 { g1.push(gb) } else { g1 }
-                };
-            se' = n_se; sg' = n_sg;
-            errs' = errs + (if bad_eq || bad_id || cyc { 1 } else { 0 });
-            steps' = steps + 1;
-        };
-        st.errs + (if st.se.len > 0 { 1 } else { 0 })
+    ga = if (k == 2 || k == 5 || k == 7 || k == 11 && cb < 0) && eq { 1 } else { 0 };
+    gb = if k == 7 && eq { 1 } else { 0 };
+    n_sg = if !ok_id || is_q || cyc { pg[0] } else if wrap_if {
+      g1 = if ta >= 0 { pg[0].push(1) } else { pg[0] };
+      if tb >= 0 { g1.push(0) } else { g1 }
+    } else if wrap_m {
+      g1 = if ta >= 0 { pg[0].push(1) } else { pg[0] };
+      g2 = if arm_g >= 0 { g1.push(1) } else { g1 };
+      if arm_b >= 0 { g2.push(0) } else { g2 }
+    } else if k == 1 { if tgt >= 0 { pg[0].push(0) } else { pg[0] } } else {
+      g1 = if ca >= 0 { pg[0].push(ga) } else { pg[0] };
+      if cb >= 0 { g1.push(gb) } else { g1 }
     };
-
-bs_ti_self_check() -> int = {
-    local ok_m = bs_ti_effective_native(0, 1023, true, 0, true)
-        && !bs_ti_effective_native(0, 1023, false, 0, true)
-        && !bs_ti_effective_native(0, 1023, true, 7, true)
-        && !bs_ti_effective_native(0, 1, true, 0, false)
-        && bs_ti_effective_native(1, 1032192, true, 18, true)
-        && !bs_ti_effective_native(2, 0, true, 7, false)
-        && bs_ti_effective_native(3, 0, true, 0, true)
-        && !bs_ti_effective_native(3, 0, true, 24, false)
-        && bs_ti_effective_native(3, 1048576, true, 24, true)
-        && bs_ti_effective_native(4, 31457280, true, 0, true)
-        && bs_ti_select_tier(1023, [1, 1023, 16383]) == 1;
-    // Query inside `@equivalent if` cond -> 0 errs; query inside branch -> 1 err.
-    local ok_q = bs_ti_check_query([1, 9, 3, 0], [1, 2, -1, -1], [-1, 3, -1, -1], [-1, -1, 0, -1], 0) == 0
-        && bs_ti_check_query([1, 9, 0, 3], [1, 2, -1, -1], [-1, 3, -1, -1], [-1, -1, -1, 0], 0) == 1;
-    if ok_m && ok_q { 1 } else { 0 }
+    se' = n_se;
+    sg' = n_sg;
+    errs' = errs + if bad_eq || bad_id || cyc { 1 } else { 0 };
+    steps' = steps + 1;
+  };
+  st.errs + if st.se.len > 0 { 1 } else { 0 }
 };
+
+/// Runs the standalone self-check suite for the bootstrap target-intrinsic tier selector returning `int`.
+bs_ti_self_check() -> int {
+  ok_m = bs_ti_effective_native(0, 1023, true, 0, true)
+    && !bs_ti_effective_native(0, 1023, false, 0, true)
+    && !bs_ti_effective_native(0, 1023, true, 7, true)
+    && !bs_ti_effective_native(0, 1, true, 0, false)
+    && bs_ti_effective_native(1, 1032192, true, 18, true)
+    && !bs_ti_effective_native(2, 0, true, 7, false)
+    && bs_ti_effective_native(3, 0, true, 0, true)
+    && !bs_ti_effective_native(3, 0, true, 24, false)
+    && bs_ti_effective_native(3, 1048576, true, 24, true)
+    && bs_ti_effective_native(4, 31457280, true, 0, true)
+    && bs_ti_select_tier(1023, [1, 1023, 16383]) == 1;
+  // Query inside `@equivalent if` cond -> 0 errs; query inside branch -> 1 err.
+  ok_q = bs_ti_check_query([1, 9, 3, 0], [1, 2, -1, -1], [-1, 3, -1, -1], [-1, -1, 0, -1], 0) == 0
+    && bs_ti_check_query([1, 9, 0, 3], [1, 2, -1, -1], [-1, 3, -1, -1], [-1, -1, -1, 0], 0) == 1;
+  if ok_m && ok_q { 1 } else { 0 }
+}

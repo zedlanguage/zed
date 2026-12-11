@@ -16,15 +16,15 @@ use std::sync::Barrier;
 use std::time::Instant;
 
 use harness::{
-    FullTreeSnapshot, JsonVal, TestRes, assert_4way, audit_elf_strict, digest_bytes, jfield,
-    parse_canon_str_json, read_rel, repo_root, scan_full_parallel_tree, temp_dir,
-    verify_ledger_zero_gap_manifest, verify_one_zed_file, walk_ext, zed_dig_expr,
-    zed_packed_bytes7_expr,
+    FullTreeSnapshot, JsonVal, TestRes, assert_4way, audit_elf_strict, check_config_for,
+    detect_mode, digest_bytes, jfield, parse_canon_str_json, read_rel, repo_root,
+    scan_full_parallel_tree, stage_as_dot_assign, temp_dir, verify_ledger_zero_gap_manifest,
+    verify_one_zed_file, walk_ext, zed_dig_expr, zed_packed_bytes7_expr,
 };
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_driver::{
-    BuildConfig, CompileConfig, PackageConfig, RunConfig, build_workspace_aot, compile_source,
-    run_workspace_jit, verify_compiled_trace_order,
+    BuildConfig, CompileConfig, PackageConfig, RunConfig, SyntaxMode, build_workspace_aot,
+    compile_source_with_mode, run_workspace_jit, verify_compiled_trace_order,
 };
 use zed_hash::{Digest, Hasher};
 use zed_intern::Interner;
@@ -85,7 +85,7 @@ fn r9_full_parallel_filesystem_zero_gap_format_check_and_trace_cert() -> TestRes
         "zed/bootstrap/manifest.zed",
         "zed/bootstrap_full/inventory.zed",
     ] {
-        composed.push_str(&read_rel(rel)?);
+        composed.push_str(&stage_as_dot_assign(&read_rel(rel)?));
         composed.push('\n');
     }
     for &rel in NEW_FULL_BOOTSTRAP_FILES {
@@ -94,7 +94,7 @@ fn r9_full_parallel_filesystem_zero_gap_format_check_and_trace_cert() -> TestRes
     }
     let mut ci = Interner::new();
     let (pc, rc, tc) =
-        check_module_source_with_config(FileId(9), &composed, &mut ci, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(9), &composed, &mut ci, CheckConfig::DOT_ASSIGN);
     assert!(
         pc.errors.is_empty() && rc.errors.is_empty() && tc.diags.is_empty(),
         "full bootstrap composition failed: {:?} {:?} {:?}",
@@ -106,7 +106,12 @@ fn r9_full_parallel_filesystem_zero_gap_format_check_and_trace_cert() -> TestRes
         "{}\nmain() -> int = fp_o1_verify_parity_slot(fpf_build_parity_index(4), 0, FpfDigest256(d0: 0, d1: 0, d2: 0, d3: 0), 0);\n",
         read_rel("zed/bootstrap_full/fixpoint_full.zed")?,
     );
-    let unit = compile_source("fpf_trace_order", &fpf_src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "fpf_trace_order",
+        &fpf_src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     let pre = verify_compiled_trace_order(&unit, false)?;
     let res = verify_compiled_trace_order(&unit, true)?;
     assert_eq!(pre.grade, Grade::Proved);
@@ -136,16 +141,16 @@ local flip_l(d: FpfDigest256, w: int) -> FpfDigest256 =
     else if w == 2 { d with { d2 = bitXor(d.d2, 1) } }
     else { d with { d3 = bitXor(d.d3, 1) } };
 main() -> int = {
-    local dr = mk_d(11, 22, 33, 44);
-    local dz = mk_d(55, 66, 77, 88);
-    local d0 = mk_d(101, 202, 303, 404);
-    local d1 = mk_d(111, 222, 333, 444);
-    local d2 = mk_d(505, 606, 707, 808);
-    local da = mk_d(909, 1010, 1111, 1212);
-    local s1 = mk_st(1, 610000, d1, da, d0);
-    local s2 = mk_st(2, 612000, d2, da, d1);
-    local s3 = mk_st(3, 612000, d2, da, d2);
-    local b = FpfFullBundle(
+    dr = mk_d(11, 22, 33, 44);
+    dz = mk_d(55, 66, 77, 88);
+    d0 = mk_d(101, 202, 303, 404);
+    d1 = mk_d(111, 222, 333, 444);
+    d2 = mk_d(505, 606, 707, 808);
+    da = mk_d(909, 1010, 1111, 1212);
+    s1 = mk_st(1, 610000, d1, da, d0);
+    s2 = mk_st(2, 612000, d2, da, d1);
+    s3 = mk_st(3, 612000, d2, da, d2);
+    b = FpfFullBundle(
         crate_mask: fpf_all_22_crates_mask(), rust_prod_files: 2297, zed_total_files: 261, libzed_files: 46,
         unported_rust_gap: 0, post_r8_subsystem_mask: fpf_all_12_subsystems_mask(),
         r7_reconciled_mask: fpf_all_5_r7_mask(), r6_backpatch_ported: true,
@@ -153,16 +158,16 @@ main() -> int = {
         stage1_full: s1, stage2_full: s2, stage3_full: s3, cross_dir_digest: d2,
         corpus_passed: 31, scale_1c_us: 90000, scale_16c_us: 18000, scale_digest_invariant: true,
     );
-    local v0 = fpf_verify_full_fixpoint(b);
-    local fp_limbs = fpf_verify_full_fixpoint(b with { stage3_full = s3 with { elf_digest = flip_l(d2, 0) } }).error_code == 6
+    v0 = fpf_verify_full_fixpoint(b);
+    fp_limbs = fpf_verify_full_fixpoint(b with { stage3_full = s3 with { elf_digest = flip_l(d2, 0) } }).error_code == 6
         && fpf_verify_full_fixpoint(b with { stage3_full = s3 with { elf_digest = flip_l(d2, 1) } }).error_code == 6
         && fpf_verify_full_fixpoint(b with { stage3_full = s3 with { elf_digest = flip_l(d2, 2) } }).error_code == 6
         && fpf_verify_full_fixpoint(b with { stage3_full = s3 with { elf_digest = flip_l(d2, 3) } }).error_code == 6;
-    local cd_limbs = fpf_verify_full_fixpoint(b with { cross_dir_digest = flip_l(d2, 0) }).error_code == 7
+    cd_limbs = fpf_verify_full_fixpoint(b with { cross_dir_digest = flip_l(d2, 0) }).error_code == 7
         && fpf_verify_full_fixpoint(b with { cross_dir_digest = flip_l(d2, 1) }).error_code == 7
         && fpf_verify_full_fixpoint(b with { cross_dir_digest = flip_l(d2, 2) }).error_code == 7
         && fpf_verify_full_fixpoint(b with { cross_dir_digest = flip_l(d2, 3) }).error_code == 7;
-    local negs = fpf_verify_full_fixpoint(b with { crate_mask = 1023 }).error_code == 1
+    negs = fpf_verify_full_fixpoint(b with { crate_mask = 1023 }).error_code == 1
         && fpf_verify_full_fixpoint(b with { unported_rust_gap = 1 }).error_code == 2
         && fpf_verify_full_fixpoint(b with { post_r8_subsystem_mask = 2047 }).error_code == 3
         && fpf_verify_full_fixpoint(b with { r7_reconciled_mask = 15 }).error_code == 3
@@ -175,19 +180,19 @@ main() -> int = {
         && fpf_verify_full_fixpoint(b with { stage2_full = s2 with { hermetic_ok = false } }).error_code == 5
         && fpf_verify_full_fixpoint(b with { corpus_passed = 30 }).error_code == 8
         && fpf_verify_full_fixpoint(b with { scale_digest_invariant = false }).error_code == 9;
-    local tbl = fpf_build_parity_index(8);
-    local exp_d = mk_d(tbl.w0[5] else #outOfBounds -> 0, tbl.w1[5] else #outOfBounds -> 0, tbl.w2[5] else #outOfBounds -> 0, tbl.w3[5] else #outOfBounds -> 0);
-    local exp_c = tbl.crate_ids[5] else #outOfBounds -> 0;
-    local o1_ok = fp_o1_verify_parity_slot(tbl, 5, exp_d, exp_c) == 0
+    tbl = fpf_build_parity_index(8);
+    exp_d = mk_d(tbl.w0[5] else #outOfBounds -> 0, tbl.w1[5] else #outOfBounds -> 0, tbl.w2[5] else #outOfBounds -> 0, tbl.w3[5] else #outOfBounds -> 0);
+    exp_c = tbl.crate_ids[5] else #outOfBounds -> 0;
+    o1_ok = fp_o1_verify_parity_slot(tbl, 5, exp_d, exp_c) == 0
         && fp_o1_verify_parity_slot(tbl, 5, flip_l(exp_d, 0), exp_c) == 1
         && fp_o1_verify_parity_slot(tbl, 5, flip_l(exp_d, 1), exp_c) == 1
         && fp_o1_verify_parity_slot(tbl, 5, flip_l(exp_d, 2), exp_c) == 1
         && fp_o1_verify_parity_slot(tbl, 5, flip_l(exp_d, 3), exp_c) == 1
         && fp_o1_verify_parity_slot(tbl, 8, exp_d, exp_c) == -1;
-    local r_ok = fpf_verify_parity_batch([FpfParityRecord(crate_id: 0, rust_digest: dr, zed_digest: dz, ported_ok: true, gap_count: 0)], d0);
-    local r_bad = fpf_verify_parity_batch([FpfParityRecord(crate_id: 0, rust_digest: dr, zed_digest: dz, ported_ok: true, gap_count: 1)], d0);
-    local min_i = -9223372036854775807 - 1;
-    local fmt_ok = fpf_int_to_dec(min_i) == "-9223372036854775808"
+    r_ok = fpf_verify_parity_batch([FpfParityRecord(crate_id: 0, rust_digest: dr, zed_digest: dz, ported_ok: true, gap_count: 0)], d0);
+    r_bad = fpf_verify_parity_batch([FpfParityRecord(crate_id: 0, rust_digest: dr, zed_digest: dz, ported_ok: true, gap_count: 1)], d0);
+    min_i = -9223372036854775807 - 1;
+    fmt_ok = fpf_int_to_dec(min_i) == "-9223372036854775808"
         && fpf_dig_to_hex(mk_d(min_i, 0, 0, -1)) == "000000000000008000000000000000000000000000000000ffffffffffffffff"
         && fpf_json_escape_bytes(Bytes(34, 92, 10, 1)) == "\\\"\\\\\\n\\u0001"
         && fp_render_full_fixpoint_json(v0).len > 500;
@@ -225,7 +230,9 @@ struct ScaleBaseline {
     digest: Digest,
 }
 
-fn collect_parallel_zed_units() -> Result<Vec<(String, String)>, Box<dyn Error>> {
+type ParallelZedUnit = (String, String, SyntaxMode);
+
+fn collect_parallel_zed_units() -> Result<Vec<ParallelZedUnit>, Box<dyn Error>> {
     let root = repo_root();
     let mut paths = Vec::new();
     for dir in [
@@ -241,11 +248,12 @@ fn collect_parallel_zed_units() -> Result<Vec<(String, String)>, Box<dyn Error>>
     let mut units = Vec::new();
     for rel in paths {
         let src = fs::read_to_string(root.join(&rel))?;
+        let mode = detect_mode(&src);
         let mut ci = Interner::new();
         let (pc, rc, tc) =
-            check_module_source_with_config(FileId(0), &src, &mut ci, CheckConfig::UNIFORM_BLOCKS);
+            check_module_source_with_config(FileId(0), &src, &mut ci, check_config_for(mode));
         if pc.errors.is_empty() && rc.errors.is_empty() && tc.diags.is_empty() {
-            units.push((rel, src));
+            units.push((rel, src, mode));
             if units.len() == 64 {
                 break;
             }
@@ -258,7 +266,7 @@ fn collect_parallel_zed_units() -> Result<Vec<(String, String)>, Box<dyn Error>>
     Ok(units)
 }
 
-fn run_parallel_check_pass(units: &[(String, String)], threads: usize) -> Digest {
+fn run_parallel_check_pass(units: &[(String, String, SyntaxMode)], threads: usize) -> Digest {
     let n = units.len();
     let chunk = n.div_ceil(threads);
     let barrier = Barrier::new(threads);
@@ -272,13 +280,13 @@ fn run_parallel_check_pass(units: &[(String, String)], threads: usize) -> Digest
             handles.push(s.spawn(move || {
                 b.wait();
                 let mut local = Vec::with_capacity(slice.len());
-                for (off, (rel, src)) in slice.iter().enumerate() {
+                for (off, (rel, src, mode)) in slice.iter().enumerate() {
                     let mut ci = Interner::new();
                     let (pc, rc, tc) = check_module_source_with_config(
                         FileId((start + off) as u32),
                         src,
                         &mut ci,
-                        CheckConfig::UNIFORM_BLOCKS,
+                        check_config_for(*mode),
                     );
                     assert!(pc.errors.is_empty() && rc.errors.is_empty() && tc.diags.is_empty());
                     let mut h = Hasher::with_domain("fpf.unit.v1");
@@ -350,16 +358,16 @@ import backend.{
 import fixpoint_full.{FpfDigest256, fpf_int_to_dec, fpf_json_escape_bytes, fpf_seal_combine};
 
 local compile_one(src: Bytes) -> (bool, int, int, [int]) = {
-    local fe = s1_frontend_compile(src);
+    fe = s1_frontend_compile(src);
     if !fe.ok { (false, 0, 0, []) }
     else {
-        local z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
+        z0 = s1_elab_to_zir(fe.fn_count, fe.fn_meta, fe.ast_flat, fe.main_fn_id);
         if s1_validate_zir(z0) != 0 { (false, 0, 0, []) }
         else {
-            local z1 = s1_opt_zir(z0);
-            local obls = s1_verify_zir_cert(z1);
-            local cg = s1_codegen_clif_and_elf(z1, 0, 0);
-            local ev = s1_eval_zir(z1);
+            z1 = s1_opt_zir(z0);
+            obls = s1_verify_zir_cert(z1);
+            cg = s1_codegen_clif_and_elf(z1, 0, 0);
+            ev = s1_eval_zir(z1);
             if obls > 0 && cg.ok && ev[0] { (true, ev[1], obls, cg.artifact_bytes) }
             else { (false, 0, obls, cg.artifact_bytes) }
         }
@@ -367,19 +375,19 @@ local compile_one(src: Bytes) -> (bool, int, int, [int]) = {
 };
 
 main() -> Utf8String = {
-    local r1 = compile_one(__P_FACT__);
-    local r2 = compile_one(__P_FIB__);
-    local tree_tag = fpf_seal_combine(__DR__, __DZ__);
-    local payload = r1[3] ++ r2[3] ++ [
+    r1 = compile_one(__P_FACT__);
+    r2 = compile_one(__P_FIB__);
+    tree_tag = fpf_seal_combine(__DR__, __DZ__);
+    payload = r1[3] ++ r2[3] ++ [
         bitAnd(tree_tag.d0, 255), bitAnd(tree_tag.d1, 255),
         bitAnd(tree_tag.d2, 255), bitAnd(tree_tag.d3, 255),
         bitAnd(r1[1], 255), bitAnd(r2[1], 255),
     ];
-    local cur_hex = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(payload));
-    local prev_hex = __PREV_HEX__;
-    local seed_match = prev_hex.len == 64 && prev_hex == cur_hex;
-    local comp_ok = r1[0] && r2[0] && r1[1] == 120 && r2[1] == 13 && (r1[2] + r2[2]) > 0;
-    local stage_ok = comp_ok && (prev_hex.len == 0 || seed_match);
+    cur_hex = s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(payload));
+    prev_hex = __PREV_HEX__;
+    seed_match = prev_hex.len == 64 && prev_hex == cur_hex;
+    comp_ok = r1[0] && r2[0] && r1[1] == 120 && r2[1] == 13 && (r1[2] + r2[2]) > 0;
+    stage_ok = comp_ok && (prev_hex.len == 0 || seed_match);
     "{\"ok\":" ++ (if stage_ok { "true" } else { "false" })
         ++ ",\"seed_match\":" ++ (if seed_match { "true" } else { "false" })
         ++ ",\"eval_fact\":" ++ fpf_int_to_dec(r1[1])
@@ -391,6 +399,13 @@ main() -> Utf8String = {
 "#;
 
 type StageRunOut = (Vec<u8>, Digest, String, JsonVal);
+
+fn dot_pkg_cfg() -> PackageConfig {
+    PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    }
+}
 
 fn build_run_hermetic_stage_full(
     dir: &Path,
@@ -407,7 +422,7 @@ fn build_run_hermetic_stage_full(
         ("backend.zed", "zed/bootstrap/stage1/backend.zed"),
         ("fixpoint_full.zed", "zed/bootstrap_full/fixpoint_full.zed"),
     ] {
-        fs::write(dir.join(name), read_rel(rel)?)?;
+        fs::write(dir.join(name), stage_as_dot_assign(&read_rel(rel)?))?;
     }
     let prev_expr = match prev_hex {
         Some(h) => zed_packed_bytes7_expr(h.as_bytes()),
@@ -422,12 +437,7 @@ fn build_run_hermetic_stage_full(
     let main_path = dir.join("main.zed");
     fs::write(&main_path, main_src)?;
     let jit_canon = if check_jit {
-        let jit = run_workspace_jit(
-            &main_path,
-            PackageConfig::default(),
-            &RunConfig::default(),
-            None,
-        )?;
+        let jit = run_workspace_jit(&main_path, dot_pkg_cfg(), &RunConfig::default(), None)?;
         assert_eq!(jit.live_objects, 0);
         Some(jit.canonical)
     } else {
@@ -435,7 +445,7 @@ fn build_run_hermetic_stage_full(
     };
     let built = build_workspace_aot(
         &main_path,
-        PackageConfig::default(),
+        dot_pkg_cfg(),
         &BuildConfig::new(dir.join(bin_name)),
     )?;
     let elf = fs::read(&built.binary.path)?;
@@ -474,11 +484,11 @@ fn render_final_seal_main(s: &SealSpec<'_>) -> String {
     format!(
         "import fixpoint_full.{{FpfDigest256, FpfFullBundle, FpfStageLink, fp_render_full_fixpoint_json, fpf_all_12_subsystems_mask, fpf_all_22_crates_mask, fpf_all_5_r7_mask, fpf_verify_full_fixpoint}};\n\
          main() -> Utf8String = {{\n\
-             local dr = {}; local dz = {}; local d0 = {}; local d1 = {}; local d2 = {}; local da = {};\n\
-             local s1 = FpfStageLink(stage_id: 1, elf_bytes: {}, elf_digest: d1, artifact_digest: da, parent_digest: d0, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, path_leaks: 0, live_objects: 0, hermetic_ok: true);\n\
-             local s2 = FpfStageLink(stage_id: 2, elf_bytes: {}, elf_digest: d2, artifact_digest: da, parent_digest: d1, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, path_leaks: 0, live_objects: 0, hermetic_ok: true);\n\
-             local s3 = FpfStageLink(stage_id: 3, elf_bytes: {}, elf_digest: d2, artifact_digest: da, parent_digest: d2, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, path_leaks: 0, live_objects: 0, hermetic_ok: true);\n\
-             local b = FpfFullBundle(\n\
+             dr = {}; dz = {}; d0 = {}; d1 = {}; d2 = {}; da = {};\n\
+             s1 = FpfStageLink(stage_id: 1, elf_bytes: {}, elf_digest: d1, artifact_digest: da, parent_digest: d0, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, path_leaks: 0, live_objects: 0, hermetic_ok: true);\n\
+             s2 = FpfStageLink(stage_id: 2, elf_bytes: {}, elf_digest: d2, artifact_digest: da, parent_digest: d1, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, path_leaks: 0, live_objects: 0, hermetic_ok: true);\n\
+             s3 = FpfStageLink(stage_id: 3, elf_bytes: {}, elf_digest: d2, artifact_digest: da, parent_digest: d2, compiler_syms: 0, host_rpaths: 0, debug_bytes: 0, path_leaks: 0, live_objects: 0, hermetic_ok: true);\n\
+             b = FpfFullBundle(\n\
                  crate_mask: fpf_all_22_crates_mask(), rust_prod_files: {}, zed_total_files: {}, libzed_files: {},\n\
                  unported_rust_gap: 0, post_r8_subsystem_mask: fpf_all_12_subsystems_mask(),\n\
                  r7_reconciled_mask: fpf_all_5_r7_mask(), r6_backpatch_ported: true,\n\
@@ -558,16 +568,11 @@ fn verify_final_full_seal_json(s: &SealSpec<'_>) -> TestRes {
     )?;
     let main_path = dir.0.join("main.zed");
     fs::write(&main_path, render_final_seal_main(s))?;
-    let jit = run_workspace_jit(
-        &main_path,
-        PackageConfig::default(),
-        &RunConfig::default(),
-        None,
-    )?;
+    let jit = run_workspace_jit(&main_path, dot_pkg_cfg(), &RunConfig::default(), None)?;
     assert_eq!(jit.live_objects, 0);
     let built = build_workspace_aot(
         &main_path,
-        PackageConfig::default(),
+        dot_pkg_cfg(),
         &BuildConfig::new(dir.0.join("full_seal_bin")),
     )?;
     audit_elf_strict("full_seal_bin", &fs::read(&built.binary.path)?)?;

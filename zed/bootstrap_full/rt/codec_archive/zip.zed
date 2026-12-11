@@ -1,389 +1,417 @@
-// PKZIP archive container codec (`zed/bootstrap_full/rt/codec_archive/zip.zed`, `PortCaps = []`):
-// EOCD + ZIP64 locator/extra (`0x0001`), Central Directory & LFH validation, Stored (0) decode/encode,
-// DEFLATE (8) range extraction for `zip_deflate.zed`, ZipSlip rejection, and anti-bomb caps.
+//! PKZIP archive container codec (`zed/bootstrap_full/rt/codec_archive/zip.zed`, `PortCaps = []`):
+//! EOCD + ZIP64 locator/extra (`0x0001`), Central Directory & LFH validation, Stored (0) decode/encode,
+//! DEFLATE (8) range extraction for `zip_deflate.zed`, ZipSlip rejection, and anti-bomb caps.
 
+/// Error status code (`0`) indicating `ok` in the ZIP archive codec.
 arc_zip_err_ok() -> int = 0;
+/// Error status code (`1`) indicating `corrupt` in the ZIP archive codec.
 arc_zip_err_corrupt() -> int = 1;
+/// Error status code (`2`) indicating `truncated` in the ZIP archive codec.
 arc_zip_err_truncated() -> int = 2;
+/// Error status code (`3`) indicating `checksum` in the ZIP archive codec.
 arc_zip_err_checksum() -> int = 3;
+/// Error status code (`4`) indicating `output limit` in the ZIP archive codec.
 arc_zip_err_output_limit() -> int = 4;
+/// Error status code (`5`) indicating `ratio` in the ZIP archive codec.
 arc_zip_err_ratio() -> int = 5;
+/// Error status code (`6`) indicating `entry limit` in the ZIP archive codec.
 arc_zip_err_entry_limit() -> int = 6;
+/// Error status code (`7`) indicating `unsafe path` in the ZIP archive codec.
 arc_zip_err_unsafe_path() -> int = 7;
+/// Error status code (`8`) indicating `encrypted` in the ZIP archive codec.
 arc_zip_err_encrypted() -> int = 8;
+/// Error status code (`9`) indicating `unsupported` in the ZIP archive codec.
 arc_zip_err_unsupported() -> int = 9;
 
-struct ArcZipMeta { path: Vec(int), kind: int, method: int, crc32: int, data_start: int, comp_size: int, uncomp_size: int }
+/// Data record for the ZIP archive carrying arc zip meta (`path`, `kind`, `method`, `crc32`).
+struct ArcZipMeta { path: Vec(int), kind: int, method: int, crc32: int, data_start: int, comp_size: int,
+  uncomp_size: int }
+/// Data record for the ZIP archive carrying arc zip parsed (`err`, `entries`, `path`, `kind`).
 struct ArcZipParsed { err: int, entries: Vec(ArcZipMeta) }
+/// Data record for the ZIP archive carrying arc zip entry (`path`, `kind`, `data`, `err`).
 struct ArcZipEntry { path: Vec(int), kind: int, data: Vec(int) }
+/// Data record for the ZIP archive carrying arc zip res (`err`, `entries`, `err`, `pos`).
 struct ArcZipRes { err: int, entries: Vec(ArcZipEntry) }
+/// Data record for the ZIP archive carrying arc zip eocd (`err`, `pos`, `cd_entries`, `cd_size`).
 struct ArcZipEocd { err: int, pos: int, cd_entries: int, cd_size: int, cd_off: int }
+/// Data record for the ZIP archive carrying arc zip z64 (`err`, `uncomp`, `comp`, `local_off`).
 struct ArcZipZ64 { err: int, uncomp: int, comp: int, local_off: int }
+/// Data record for the ZIP archive carrying arc zip cd step (`err`, `meta`, `next_pos`, `v`).
 struct ArcZipCdStep { err: int, meta: ArcZipMeta, next_pos: int }
 
 local zp_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+  if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
 
 local zp_slice(v: Vec(int), s: int, e: int) -> Vec(int) =
-    loop i { while i < e - s; initial o: Vec(int) = []; o' = o.push(zp_get(v, s + i, 0)); }.o;
+  loop i { while i < e - s; initial .o: Vec(int) = []; o' = o.push(zp_get(v, s + i, 0)); }.o;
 
 local zp_append(a: Vec(int), b: Vec(int)) -> Vec(int) =
-    loop i { while i < b.len; initial o = a; o' = o.push(zp_get(b, i, 0)); }.o;
+  loop i { while i < b.len; initial .o = a; o' = o.push(zp_get(b, i, 0)); }.o;
 
 local zp_u16(d: Vec(int), off: int) -> int = zp_get(d, off, 0) + zp_get(d, off + 1, 0) * 256;
 
 local zp_u32(d: Vec(int), off: int) -> int =
-    zp_get(d, off, 0) + zp_get(d, off + 1, 0) * 256 + zp_get(d, off + 2, 0) * 65536 + zp_get(d, off + 3, 0) * 16777216;
+  zp_get(d, off, 0) + zp_get(d, off + 1, 0) * 256 + zp_get(d, off + 2, 0) * 65536 + zp_get(d, off + 3,
+    0) * 16777216;
 
 local zp_u64_safe(d: Vec(int), off: int) -> (bool, int) = {
-    local b7 = zp_get(d, off + 7, 128);
-    if b7 >= 128 {
-        (false, 0)
-    } else {
-        local lo = zp_u32(d, off);
-        local hi = zp_get(d, off + 4, 0) + zp_get(d, off + 5, 0) * 256 + zp_get(d, off + 6, 0) * 65536 + b7 * 16777216;
-        (true, hi * 4294967296 + lo)
-    }
+  b7 = zp_get(d, off + 7, 128);
+  if b7 >= 128 {
+    (false, 0)
+  } else {
+    lo = zp_u32(d, off);
+    hi = zp_get(d, off + 4, 0) + zp_get(d, off + 5, 0) * 256 + zp_get(d, off + 6, 0) * 65536 + b7 * 16777216;
+    (true, hi * 4294967296 + lo)
+  }
 };
 
 local zp_push_u16(o: Vec(int), v: int) -> Vec(int) = o.push(bitAnd(v, 255)).push(bitAnd(v div 256, 255));
 
 local zp_push_u32(o: Vec(int), v: int) -> Vec(int) =
-    o.push(bitAnd(v, 255)).push(bitAnd(v div 256, 255)).push(bitAnd(v div 65536, 255)).push(bitAnd(v div 16777216, 255));
+  o.push(bitAnd(v, 255)).push(bitAnd(v div 256, 255)).push(bitAnd(v div 65536,
+    255)).push(bitAnd(v div 16777216, 255));
 
 local zp_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int =
-    if out_len < 0 || out_len > max_out { arc_zip_err_output_limit() }
-    else if max_ratio > 0 && out_len > 16384 {
-        local d = if in_len > 0 { in_len } else { 1 };
-        local cap_d = 9223372036854775807 div max_ratio;
-        if d <= cap_d && out_len > d * max_ratio { arc_zip_err_ratio() } else { 0 }
-    } else { 0 };
+  if out_len < 0 || out_len > max_out { arc_zip_err_output_limit() }
+  else if max_ratio > 0 && out_len > 16384 {
+    d = if in_len > 0 { in_len } else { 1 };
+    cap_d = 9223372036854775807 div max_ratio;
+    if d <= cap_d && out_len > d * max_ratio { arc_zip_err_ratio() } else { 0 }
+  } else { 0 };
 
 local zp_crc32(data: Vec(int)) -> int = {
-    local tbl = loop i {
-        while i < 256;
-        initial t: Vec(int) = [];
-        local c = loop j {
-            while j < 8;
-            initial v = i;
-            v' = if bitAnd(v, 1) != 0 { bitXor(3988292384, v div 2) } else { v div 2 };
-        }.v;
-        t' = t.push(c);
-    }.t;
-    local raw = loop i {
-        while i < data.len;
-        initial crc = 4294967295;
-        local idx = bitAnd(bitXor(crc, zp_get(data, i, 0)), 255);
-        crc' = bitXor(zp_get(tbl, idx, 0), crc div 256);
-    }.crc;
-    bitXor(raw, 4294967295)
+  tbl = loop i {
+    while i < 256;
+    initial .t: Vec(int) = [];
+    c = loop j {
+      while j < 8;
+      initial .v = i;
+      v' = if bitAnd(v, 1) != 0 { bitXor(3988292384, v div 2) } else { v div 2 };
+    }.v;
+    t' = t.push(c);
+  }.t;
+  raw = loop i {
+    while i < data.len;
+    initial .crc = 4294967295;
+    idx = bitAnd(bitXor(crc, zp_get(data, i, 0)), 255);
+    crc' = bitXor(zp_get(tbl, idx, 0), crc div 256);
+  }.crc;
+  bitXor(raw, 4294967295)
 };
 
 local zp_is_alpha(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
 
 local zp_normalize_path(raw: Vec(int)) -> (int, Vec(int)) = {
-    local bad0 = raw.len == 0 || zp_get(raw, 0, 0) == 47;
-    local bad_ch = loop i {
-        while i < raw.len;
-        initial b = bad0;
-        local c = zp_get(raw, i, 0);
-        b' = b || c == 0 || c == 92;
-    }.b;
-    if bad_ch { (arc_zip_err_unsafe_path(), []) } else {
-        local lp = loop {
-            initial pos = 0; initial out: Vec(int) = []; initial parts = 0; initial err = 0;
-            while pos < raw.len && err == 0;
-            local nxt = loop { initial k = pos; while k < raw.len && zp_get(raw, k, 0) != 47; k' = k + 1; }.k;
-            local slen = nxt - pos;
-            local is_dot = slen == 1 && zp_get(raw, pos, 0) == 46;
-            local is_dd = slen == 2 && zp_get(raw, pos, 0) == 46 && zp_get(raw, pos + 1, 0) == 46;
-            local is_drv = parts == 0 && slen >= 2
-                && zp_is_alpha(zp_get(raw, pos, 0)) && zp_get(raw, pos + 1, 0) == 58;
-            if is_dd || is_drv {
-                pos' = raw.len; out' = out; parts' = parts; err' = arc_zip_err_unsafe_path();
-            }
-            else if slen == 0 || is_dot { pos' = nxt + 1; out' = out; parts' = parts; err' = 0; }
-            else {
-                local o1 = if parts > 0 { out.push(47) } else { out };
-                local o2 = loop k { while k < slen; initial t = o1; t' = t.push(zp_get(raw, pos + k, 0)); }.t;
-                pos' = nxt + 1; out' = o2; parts' = parts + 1; err' = 0;
-            }
-        };
-        if lp.err != 0 || lp.parts == 0 { (arc_zip_err_unsafe_path(), []) } else { (0, lp.out) }
-    }
+  bad0 = raw.len == 0 || zp_get(raw, 0, 0) == 47;
+  bad_ch = loop i {
+    while i < raw.len;
+    initial .b = bad0;
+    c = zp_get(raw, i, 0);
+    b' = b || c == 0 || c == 92;
+  }.b;
+  if bad_ch { (arc_zip_err_unsafe_path(), []) } else {
+    lp = loop {
+      initial .pos = 0; initial .out: Vec(int) = []; initial .parts = 0; initial .err = 0;
+      while pos < raw.len && err == 0;
+      nxt = loop { initial .k = pos; while k < raw.len && zp_get(raw, k, 0) != 47; k' = k + 1; }.k;
+      slen = nxt - pos;
+      is_dot = slen == 1 && zp_get(raw, pos, 0) == 46;
+      is_dd = slen == 2 && zp_get(raw, pos, 0) == 46 && zp_get(raw, pos + 1, 0) == 46;
+      is_drv = parts == 0 && slen >= 2
+        && zp_is_alpha(zp_get(raw, pos, 0)) && zp_get(raw, pos + 1, 0) == 58;
+      if is_dd || is_drv {
+        pos' = raw.len; err' = arc_zip_err_unsafe_path();
+      }
+      else if slen == 0 || is_dot { pos' = nxt + 1; err' = 0; }
+      else {
+        o1 = if parts > 0 { out.push(47) } else { out };
+        o2 = loop k { while k < slen; initial .t = o1; t' = t.push(zp_get(raw, pos + k, 0)); }.t;
+        pos' = nxt + 1; out' = o2; parts' = parts + 1; err' = 0;
+      }
+    };
+    if lp.err != 0 || lp.parts == 0 { (arc_zip_err_unsafe_path(), []) } else { (0, lp.out) }
+  }
 };
 
 // --- 1. EOCD, ZIP64 Extra, Central Directory & Local File Header Parsing ---
 
 local zp_locate_eocd(data: Vec(int)) -> ArcZipEocd =
-    if data.len < 22 {
-        ArcZipEocd(err: arc_zip_err_truncated(), pos: 0, cd_entries: 0, cd_size: 0, cd_off: 0)
+  if data.len < 22 {
+    ArcZipEocd(err: arc_zip_err_truncated(), pos: 0, cd_entries: 0, cd_size: 0, cd_off: 0)
+  } else {
+    min_s = if data.len > 65557 { data.len - 65557 } else { 0 };
+    find = loop {
+      initial p = data.len - 22; initial .found = -1;
+      while p >= min_s && found < 0;
+      hit = zp_u32(data, p) == 101010256 && p + 22 + zp_u16(data, p + 20) == data.len;
+      found' = if hit { p } else { -1 }; p' = p - 1;
+    }.found;
+    if find < 0 {
+      ArcZipEocd(err: arc_zip_err_corrupt(), pos: 0, cd_entries: 0, cd_size: 0, cd_off: 0)
     } else {
-        local min_s = if data.len > 65557 { data.len - 65557 } else { 0 };
-        local find = loop {
-            initial p = data.len - 22; initial found = -1;
-            while p >= min_s && found < 0;
-            local hit = zp_u32(data, p) == 101010256 && p + 22 + zp_u16(data, p + 20) == data.len;
-            found' = if hit { p } else { -1 }; p' = p - 1;
-        }.found;
-        if find < 0 {
-            ArcZipEocd(err: arc_zip_err_corrupt(), pos: 0, cd_entries: 0, cd_size: 0, cd_off: 0)
+      ce0 = zp_u16(data, find + 10);
+      cs0 = zp_u32(data, find + 12);
+      co0 = zp_u32(data, find + 16);
+      if find >= 20 && zp_u32(data, find - 20) == 117853008 {
+        zoff = zp_u64_safe(data, find - 12);
+        if !zoff[0] || zoff[1] < 0 || zoff[1] > data.len || 56 > data.len - zoff[1] || zp_u32(data,
+          zoff[1]) != 101075792 {
+          ArcZipEocd(err: arc_zip_err_corrupt(), pos: find, cd_entries: 0, cd_size: 0, cd_off: 0)
         } else {
-            local ce0 = zp_u16(data, find + 10);
-            local cs0 = zp_u32(data, find + 12);
-            local co0 = zp_u32(data, find + 16);
-            if find >= 20 && zp_u32(data, find - 20) == 117853008 {
-                local zoff = zp_u64_safe(data, find - 12);
-                if !zoff[0] || zoff[1] < 0 || zoff[1] > data.len || 56 > data.len - zoff[1] || zp_u32(data, zoff[1]) != 101075792 {
-                    ArcZipEocd(err: arc_zip_err_corrupt(), pos: find, cd_entries: 0, cd_size: 0, cd_off: 0)
-                } else {
-                    local e64 = zp_u64_safe(data, zoff[1] + 32);
-                    local s64 = zp_u64_safe(data, zoff[1] + 40);
-                    local o64 = zp_u64_safe(data, zoff[1] + 48);
-                    if !e64[0] || !s64[0] || !o64[0] {
-                        ArcZipEocd(err: arc_zip_err_corrupt(), pos: find, cd_entries: 0, cd_size: 0, cd_off: 0)
-                    } else {
-                        ArcZipEocd(err: 0, pos: find, cd_entries: e64[1], cd_size: s64[1], cd_off: o64[1])
-                    }
-                }
-            } else if ce0 == 65535 || cs0 == 4294967295 || co0 == 4294967295 {
-                ArcZipEocd(err: arc_zip_err_corrupt(), pos: find, cd_entries: 0, cd_size: 0, cd_off: 0)
-            } else {
-                ArcZipEocd(err: 0, pos: find, cd_entries: ce0, cd_size: cs0, cd_off: co0)
-            }
+          e64 = zp_u64_safe(data, zoff[1] + 32);
+          s64 = zp_u64_safe(data, zoff[1] + 40);
+          o64 = zp_u64_safe(data, zoff[1] + 48);
+          if !e64[0] || !s64[0] || !o64[0] {
+            ArcZipEocd(err: arc_zip_err_corrupt(), pos: find, cd_entries: 0, cd_size: 0, cd_off: 0)
+          } else {
+            ArcZipEocd(err: 0, pos: find, cd_entries: e64[1], cd_size: s64[1], cd_off: o64[1])
+          }
         }
-    };
+      } else if ce0 == 65535 || cs0 == 4294967295 || co0 == 4294967295 {
+        ArcZipEocd(err: arc_zip_err_corrupt(), pos: find, cd_entries: 0, cd_size: 0, cd_off: 0)
+      } else {
+        ArcZipEocd(err: 0, pos: find, cd_entries: ce0, cd_size: cs0, cd_off: co0)
+      }
+    }
+  };
 
 local zp_apply_z64_extra(data: Vec(int), ex_s: int, ex_e: int, u0: int, c0: int, o0: int) -> ArcZipZ64 = {
-    local lp = loop {
-        initial p = ex_s; initial nu = u0 == 4294967295; initial nc = c0 == 4294967295; initial no = o0 == 4294967295;
-        initial u = u0; initial c = c0; initial o = o0; initial done = false; initial err = 0;
-        while p + 4 <= ex_e && !done && err == 0;
-        local tag = zp_u16(data, p);
-        local sz = zp_u16(data, p + 2);
-        local bs = p + 4;
-        local be = bs + sz;
-        if be > ex_e {
-            p' = ex_e; nu' = nu; nc' = nc; no' = no; u' = u; c' = c; o' = o; done' = true; err' = arc_zip_err_truncated();
-        } else if tag == 1 {
-            local ru = if nu && bs + 8 <= be { zp_u64_safe(data, bs) } else { (true, u) };
-            local p1 = if nu && bs + 8 <= be { bs + 8 } else { bs };
-            local nu1 = if nu && bs + 8 <= be { false } else { nu };
-            local rc = if nc && p1 + 8 <= be { zp_u64_safe(data, p1) } else { (true, c) };
-            local p2 = if nc && p1 + 8 <= be { p1 + 8 } else { p1 };
-            local nc1 = if nc && p1 + 8 <= be { false } else { nc };
-            local ro = if no && p2 + 8 <= be { zp_u64_safe(data, p2) } else { (true, o) };
-            local no1 = if no && p2 + 8 <= be { false } else { no };
-            local ok = ru[0] && rc[0] && ro[0];
-            p' = be; nu' = nu1; nc' = nc1; no' = no1; u' = ru[1]; c' = rc[1]; o' = ro[1];
-            done' = true; err' = if ok { 0 } else { arc_zip_err_corrupt() };
-        } else {
-            p' = be; nu' = nu; nc' = nc; no' = no; u' = u; c' = c; o' = o; done' = false; err' = 0;
-        }
-    };
-    local ferr = if lp.err != 0 { lp.err } else if lp.nu || lp.nc || lp.no { arc_zip_err_corrupt() } else { 0 };
-    ArcZipZ64(err: ferr, uncomp: lp.u, comp: lp.c, local_off: lp.o)
+  lp = loop {
+    initial .p = ex_s; initial .nu = u0 == 4294967295; initial .nc = c0 == 4294967295;
+    initial .no = o0 == 4294967295;
+    initial .u = u0; initial .c = c0; initial .o = o0; initial .done = false; initial .err = 0;
+    while p + 4 <= ex_e && !done && err == 0;
+    tag = zp_u16(data, p);
+    sz = zp_u16(data, p + 2);
+    bs = p + 4;
+    be = bs + sz;
+    if be > ex_e {
+      p' = ex_e; done' = true; err' = arc_zip_err_truncated();
+    } else if tag == 1 {
+      ru = if nu && bs + 8 <= be { zp_u64_safe(data, bs) } else { (true, u) };
+      p1 = if nu && bs + 8 <= be { bs + 8 } else { bs };
+      nu1 = if nu && bs + 8 <= be { false } else { nu };
+      rc = if nc && p1 + 8 <= be { zp_u64_safe(data, p1) } else { (true, c) };
+      p2 = if nc && p1 + 8 <= be { p1 + 8 } else { p1 };
+      nc1 = if nc && p1 + 8 <= be { false } else { nc };
+      ro = if no && p2 + 8 <= be { zp_u64_safe(data, p2) } else { (true, o) };
+      no1 = if no && p2 + 8 <= be { false } else { no };
+      ok = ru[0] && rc[0] && ro[0];
+      p' = be; nu' = nu1; nc' = nc1; no' = no1; u' = ru[1]; c' = rc[1]; o' = ro[1];
+      done' = true; err' = if ok { 0 } else { arc_zip_err_corrupt() };
+    } else {
+      p' = be; done' = false; err' = 0;
+    }
+  };
+  ferr = if lp.err != 0 { lp.err } else if lp.nu || lp.nc || lp.no { arc_zip_err_corrupt() } else { 0 };
+  ArcZipZ64(err: ferr, uncomp: lp.u, comp: lp.c, local_off: lp.o)
 };
 
 local zp_empty_meta() -> ArcZipMeta =
-    ArcZipMeta(path: [], kind: 0, method: 0, crc32: 0, data_start: 0, comp_size: 0, uncomp_size: 0);
+  ArcZipMeta(path: [], kind: 0, method: 0, crc32: 0, data_start: 0, comp_size: 0, uncomp_size: 0);
 
 local zp_parse_cd_and_lfh(data: Vec(int), pos: int, cd_end: int) -> ArcZipCdStep =
-    if pos + 46 > cd_end || zp_u32(data, pos) != 33639248 {
-        ArcZipCdStep(err: arc_zip_err_corrupt(), meta: zp_empty_meta(), next_pos: cd_end)
-    } else if bitAnd(zp_u16(data, pos + 8), 65) != 0 {
-        ArcZipCdStep(err: arc_zip_err_encrypted(), meta: zp_empty_meta(), next_pos: cd_end)
+  if pos + 46 > cd_end || zp_u32(data, pos) != 33639248 {
+    ArcZipCdStep(err: arc_zip_err_corrupt(), meta: zp_empty_meta(), next_pos: cd_end)
+  } else if bitAnd(zp_u16(data, pos + 8), 65) != 0 {
+    ArcZipCdStep(err: arc_zip_err_encrypted(), meta: zp_empty_meta(), next_pos: cd_end)
+  } else {
+    method = zp_u16(data, pos + 10);
+    crc = zp_u32(data, pos + 16);
+    nlen = zp_u16(data, pos + 28);
+    elen = zp_u16(data, pos + 30);
+    clen = zp_u16(data, pos + 32);
+    ns = pos + 46;
+    ne = ns + nlen;
+    ee = ne + elen;
+    nxt = ee + clen;
+    if nxt > cd_end {
+      ArcZipCdStep(err: arc_zip_err_truncated(), meta: zp_empty_meta(), next_pos: cd_end)
     } else {
-        local method = zp_u16(data, pos + 10);
-        local crc = zp_u32(data, pos + 16);
-        local nlen = zp_u16(data, pos + 28);
-        local elen = zp_u16(data, pos + 30);
-        local clen = zp_u16(data, pos + 32);
-        local ns = pos + 46;
-        local ne = ns + nlen;
-        local ee = ne + elen;
-        local nxt = ee + clen;
-        if nxt > cd_end {
-            ArcZipCdStep(err: arc_zip_err_truncated(), meta: zp_empty_meta(), next_pos: cd_end)
+      z64 = zp_apply_z64_extra(data, ne, ee, zp_u32(data, pos + 24), zp_u32(data, pos + 20), zp_u32(data,
+        pos + 42));
+      raw_n = zp_slice(data, ns, ne);
+      is_dir = raw_n.len > 0 && zp_get(raw_n, raw_n.len - 1, 0) == 47;
+      np = zp_normalize_path(raw_n);
+      if z64.err != 0 || np[0] != 0 {
+        ArcZipCdStep(err: if z64.err != 0 { z64.err } else { np[0] }, meta: zp_empty_meta(), next_pos: nxt)
+      } else if is_dir {
+        m = ArcZipMeta(path: np[1], kind: 1, method:, crc32: crc, data_start: 0, comp_size: 0,
+          uncomp_size: 0);
+        ArcZipCdStep(err: 0, meta: m, next_pos: nxt)
+      } else {
+        loff = z64.local_off;
+        if loff < 0 || loff > data.len || 30 > data.len - loff || zp_u32(data, loff) != 67324752 {
+          ArcZipCdStep(err: arc_zip_err_corrupt(), meta: zp_empty_meta(), next_pos: nxt)
+        } else if bitAnd(zp_u16(data, loff + 6), 65) != 0 {
+          ArcZipCdStep(err: arc_zip_err_encrypted(), meta: zp_empty_meta(), next_pos: nxt)
         } else {
-            local z64 = zp_apply_z64_extra(data, ne, ee, zp_u32(data, pos + 24), zp_u32(data, pos + 20), zp_u32(data, pos + 42));
-            local raw_n = zp_slice(data, ns, ne);
-            local is_dir = raw_n.len > 0 && zp_get(raw_n, raw_n.len - 1, 0) == 47;
-            local np = zp_normalize_path(raw_n);
-            if z64.err != 0 || np[0] != 0 {
-                ArcZipCdStep(err: if z64.err != 0 { z64.err } else { np[0] }, meta: zp_empty_meta(), next_pos: nxt)
-            } else if is_dir {
-                local m = ArcZipMeta(path: np[1], kind: 1, method: method, crc32: crc, data_start: 0, comp_size: 0, uncomp_size: 0);
-                ArcZipCdStep(err: 0, meta: m, next_pos: nxt)
-            } else {
-                local loff = z64.local_off;
-                if loff < 0 || loff > data.len || 30 > data.len - loff || zp_u32(data, loff) != 67324752 {
-                    ArcZipCdStep(err: arc_zip_err_corrupt(), meta: zp_empty_meta(), next_pos: nxt)
-                } else if bitAnd(zp_u16(data, loff + 6), 65) != 0 {
-                    ArcZipCdStep(err: arc_zip_err_encrypted(), meta: zp_empty_meta(), next_pos: nxt)
-                } else {
-                    local hdr_ex = 30 + zp_u16(data, loff + 26) + zp_u16(data, loff + 28);
-                    if hdr_ex > data.len - loff || z64.comp < 0 || z64.comp > data.len - (loff + hdr_ex) {
-                        ArcZipCdStep(err: arc_zip_err_truncated(), meta: zp_empty_meta(), next_pos: nxt)
-                    } else {
-                        local ds = loff + hdr_ex;
-                        local m = ArcZipMeta(path: np[1], kind: 0, method: method, crc32: crc, data_start: ds, comp_size: z64.comp, uncomp_size: z64.uncomp);
-                        ArcZipCdStep(err: 0, meta: m, next_pos: nxt)
-                    }
-                }
-            }
+          hdr_ex = 30 + zp_u16(data, loff + 26) + zp_u16(data, loff + 28);
+          if hdr_ex > data.len - loff || z64.comp < 0 || z64.comp > data.len - (loff + hdr_ex) {
+            ArcZipCdStep(err: arc_zip_err_truncated(), meta: zp_empty_meta(), next_pos: nxt)
+          } else {
+            ds = loff + hdr_ex;
+            m = ArcZipMeta(path: np[1], kind: 0, method:, crc32: crc, data_start: ds, comp_size: z64.comp,
+              uncomp_size: z64.uncomp);
+            ArcZipCdStep(err: 0, meta: m, next_pos: nxt)
+          }
         }
-    };
+      }
+    }
+  };
 
 // --- 2. Public ZIP Metadata Parser, Stored Decoder & Canonical Encoder ---
 
 /// Parses EOCD/ZIP64 + Central Directory + LFHs, enforcing encryption, ZipSlip, entry, and ratio caps.
 arc_zip_parse_entries(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcZipParsed = {
-    local empty: Vec(ArcZipMeta) = [];
-    local eo = zp_locate_eocd(data);
-    if eo.err != 0 {
-        ArcZipParsed(err: eo.err, entries: empty)
-    } else if eo.cd_entries < 0 || eo.cd_entries > max_entries {
-        ArcZipParsed(err: arc_zip_err_entry_limit(), entries: empty)
-    } else if eo.cd_off < 0 || eo.cd_size < 0 || eo.cd_off > eo.pos || eo.cd_size > eo.pos - eo.cd_off {
-        ArcZipParsed(err: arc_zip_err_corrupt(), entries: empty)
-    } else {
-        local cd_end = eo.cd_off + eo.cd_size;
-        local lp = loop i {
-            while i < eo.cd_entries;
-            initial pos = eo.cd_off; initial out = empty; initial tot = 0; initial err = 0;
-            if err != 0 {
-                pos' = pos; out' = out; tot' = tot; err' = err;
-            } else {
-                local step = zp_parse_cd_and_lfh(data, pos, cd_end);
-                local ce = if step.err != 0 { step.err }
-                    else if step.meta.uncomp_size < 0 || step.meta.uncomp_size > max_out - tot { arc_zip_err_output_limit() }
-                    else {
-                        local e1 = zp_check_out(step.meta.comp_size, step.meta.uncomp_size, max_out - tot, max_ratio);
-                        if e1 != 0 { e1 } else { zp_check_out(data.len, tot + step.meta.uncomp_size, max_out, max_ratio) }
-                    };
-                local nt = if ce == 0 { tot + step.meta.uncomp_size } else { tot };
-                pos' = step.next_pos;
-                out' = if ce == 0 { out.push(step.meta) } else { out };
-                tot' = nt; err' = ce;
-            }
-        };
-        local ferr = if lp.err != 0 { lp.err } else if lp.pos != cd_end { arc_zip_err_corrupt() } else { 0 };
-        ArcZipParsed(err: ferr, entries: if ferr == 0 { lp.out } else { empty })
-    }
+  empty: Vec(ArcZipMeta) = [];
+  eo = zp_locate_eocd(data);
+  if eo.err != 0 {
+    ArcZipParsed(err: eo.err, entries: empty)
+  } else if eo.cd_entries < 0 || eo.cd_entries > max_entries {
+    ArcZipParsed(err: arc_zip_err_entry_limit(), entries: empty)
+  } else if eo.cd_off < 0 || eo.cd_size < 0 || eo.cd_off > eo.pos || eo.cd_size > eo.pos - eo.cd_off {
+    ArcZipParsed(err: arc_zip_err_corrupt(), entries: empty)
+  } else {
+    cd_end = eo.cd_off + eo.cd_size;
+    lp = loop i {
+      while i < eo.cd_entries;
+      initial .pos = eo.cd_off; initial .out = empty; initial .tot = 0; initial .err = 0;
+      if err == 0 {
+        step = zp_parse_cd_and_lfh(data, pos, cd_end);
+        ce = if step.err != 0 { step.err }
+          else if step.meta.uncomp_size < 0
+            || step.meta.uncomp_size > max_out - tot { arc_zip_err_output_limit() }
+          else {
+            e1 = zp_check_out(step.meta.comp_size, step.meta.uncomp_size, max_out - tot, max_ratio);
+            if e1 != 0 { e1 } else { zp_check_out(data.len, tot + step.meta.uncomp_size, max_out, max_ratio) }
+          };
+        nt = if ce == 0 { tot + step.meta.uncomp_size } else { tot };
+        pos' = step.next_pos;
+        out' = if ce == 0 { out.push(step.meta) } else { out };
+        tot' = nt; err' = ce;
+      }
+    };
+    ferr = if lp.err != 0 { lp.err } else if lp.pos != cd_end { arc_zip_err_corrupt() } else { 0 };
+    ArcZipParsed(err: ferr, entries: if ferr == 0 { lp.out } else { empty })
+  }
 };
 
 /// Extracts Stored (method 0) ZIP entries, verifying exact sizes and IEEE CRC-32 checksums.
 arc_zip_decode_stored(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcZipRes = {
-    local empty: Vec(ArcZipEntry) = [];
-    local p = arc_zip_parse_entries(data, max_out, max_entries, max_ratio);
-    if p.err != 0 {
-        ArcZipRes(err: p.err, entries: empty)
-    } else {
-        local lp = loop i {
-            while i < p.entries.len;
-            initial out = empty; initial err = 0;
-            if err != 0 {
-                out' = out; err' = err;
-            } else {
-                local m = p.entries[i] else #outOfBounds -> zp_empty_meta();
-                if m.kind == 1 {
-                    out' = out.push(ArcZipEntry(path: m.path, kind: 1, data: [])); err' = 0;
-                } else if m.method != 0 {
-                    out' = out; err' = arc_zip_err_unsupported();
-                } else if m.comp_size != m.uncomp_size {
-                    out' = out; err' = arc_zip_err_corrupt();
-                } else {
-                    local body = zp_slice(data, m.data_start, m.data_start + m.comp_size);
-                    if zp_crc32(body) != m.crc32 {
-                        out' = out; err' = arc_zip_err_checksum();
-                    } else {
-                        out' = out.push(ArcZipEntry(path: m.path, kind: 0, data: body)); err' = 0;
-                    }
-                }
-            }
-        };
-        ArcZipRes(err: lp.err, entries: if lp.err == 0 { lp.out } else { empty })
-    }
-};
-
-local zp_write_lfh(out: Vec(int), wname: Vec(int), meth: int, crc: int, clen: int, rlen: int, body: Vec(int)) -> Vec(int) = {
-    local o1 = zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(out, 67324752), 20), 2048), meth);
-    local o2 = zp_push_u16(zp_push_u16(zp_push_u32(zp_push_u32(zp_push_u32(zp_push_u32(o1, 0), crc), clen), rlen), wname.len), 0);
-    zp_append(zp_append(o2, wname), body)
-};
-
-local zp_write_cd(cd: Vec(int), wname: Vec(int), meth: int, crc: int, clen: int, rlen: int, loff: int) -> Vec(int) = {
-    local c1 = zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(cd, 33639248), 20), 20), 2048), meth);
-    local c2 = zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(zp_push_u32(zp_push_u32(zp_push_u32(c1, 0), crc), clen), rlen), wname.len), 0), 0);
-    local c3 = zp_push_u32(zp_push_u32(zp_push_u16(zp_push_u16(c2, 0), 0), 0), loff);
-    zp_append(c3, wname)
-};
-
-arc_zip_encode_with_payloads(
-    paths: Vec(Vec(int)), kinds: Vec(int), methods: Vec(int), raw_lens: Vec(int), crcs: Vec(int), payloads: Vec(Vec(int)),
-) -> (int, Vec(int)) = {
-    local empty: Vec(int) = [];
-    if paths.len > 65535 {
-        (arc_zip_err_corrupt(), empty)
-    } else {
-        local lp = loop i {
-            while i < paths.len;
-            initial out = empty; initial cd = empty; initial err = 0;
-            if err != 0 {
-                out' = out; cd' = cd; err' = err;
-            } else {
-                local rp = paths[i] else #outOfBounds -> empty;
-                local k = zp_get(kinds, i, 0);
-                local np = zp_normalize_path(rp);
-                if np[0] != 0 {
-                    out' = out; cd' = cd; err' = np[0];
-                } else {
-                    local wname = if k == 1 { np[1].push(47) } else { np[1] };
-                    if wname.len > 65535 {
-                        out' = out; cd' = cd; err' = arc_zip_err_corrupt();
-                    } else {
-                        local pl = if k == 0 { payloads[i] else #outOfBounds -> empty } else { empty };
-                        local meth = if k == 1 { 0 } else { zp_get(methods, i, 0) };
-                        local rlen = if k == 1 { 0 } else { zp_get(raw_lens, i, pl.len) };
-                        local crc = if k == 1 { 0 } else { zp_get(crcs, i, 0) };
-                        local loff = out.len;
-                        out' = zp_write_lfh(out, wname, meth, crc, pl.len, rlen, pl);
-                        cd' = zp_write_cd(cd, wname, meth, crc, pl.len, rlen, loff);
-                        err' = 0;
-                    }
-                }
-            }
-        };
-        if lp.err != 0 {
-            (lp.err, empty)
+  empty: Vec(ArcZipEntry) = [];
+  p = arc_zip_parse_entries(data, max_out, max_entries, max_ratio);
+  if p.err != 0 {
+    ArcZipRes(err: p.err, entries: empty)
+  } else {
+    lp = loop i {
+      while i < p.entries.len;
+      initial .out = empty; initial .err = 0;
+      if err == 0 {
+        m = p.entries[i] else #outOfBounds -> zp_empty_meta();
+        if m.kind == 1 {
+          out' = out.push(ArcZipEntry(path: m.path, kind: 1, data: [])); err' = 0;
+        } else if m.method != 0 {
+          err' = arc_zip_err_unsupported();
+        } else if m.comp_size != m.uncomp_size {
+          err' = arc_zip_err_corrupt();
         } else {
-            local cd_off = lp.out.len;
-            local cd_sz = lp.cd.len;
-            local o1 = zp_append(lp.out, lp.cd);
-            local o2 = zp_push_u16(zp_push_u32(zp_push_u32(zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(o1, 101010256), 0), 0), paths.len), paths.len), cd_sz), cd_off), 0);
-            (0, o2)
+          body = zp_slice(data, m.data_start, m.data_start + m.comp_size);
+          if zp_crc32(body) != m.crc32 {
+            err' = arc_zip_err_checksum();
+          } else {
+            out' = out.push(ArcZipEntry(path: m.path, kind: 0, data: body)); err' = 0;
+          }
         }
+      }
+    };
+    ArcZipRes(err: lp.err, entries: if lp.err == 0 { lp.out } else { empty })
+  }
+};
+
+local zp_write_lfh(out: Vec(int), wname: Vec(int), meth: int, crc: int, clen: int, rlen: int,
+  body: Vec(int)) -> Vec(int) = {
+  o1 = zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(out, 67324752), 20), 2048), meth);
+  o2 = zp_push_u16(zp_push_u16(zp_push_u32(zp_push_u32(zp_push_u32(zp_push_u32(o1, 0), crc), clen), rlen),
+    wname.len), 0);
+  zp_append(zp_append(o2, wname), body)
+};
+
+local zp_write_cd(cd: Vec(int), wname: Vec(int), meth: int, crc: int, clen: int, rlen: int,
+  loff: int) -> Vec(int) = {
+  c1 = zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(cd, 33639248), 20), 20), 2048), meth);
+  c2 = zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(zp_push_u32(zp_push_u32(zp_push_u32(c1, 0), crc),
+    clen), rlen), wname.len), 0), 0);
+  c3 = zp_push_u32(zp_push_u32(zp_push_u16(zp_push_u16(c2, 0), 0), 0), loff);
+  zp_append(c3, wname)
+};
+
+/// Executes `encode with payloads` on [paths] in the ZIP archive codec.
+arc_zip_encode_with_payloads(
+  paths: Vec(Vec(int)), kinds: Vec(int), methods: Vec(int), raw_lens: Vec(int), crcs: Vec(int),
+    payloads: Vec(Vec(int)),
+) -> (int, Vec(int)) = {
+  empty: Vec(int) = [];
+  if paths.len > 65535 {
+    (arc_zip_err_corrupt(), empty)
+  } else {
+    lp = loop i {
+      while i < paths.len;
+      initial .out = empty; initial .cd = empty; initial .err = 0;
+      if err == 0 {
+        rp = paths[i] else #outOfBounds -> empty;
+        k = zp_get(kinds, i, 0);
+        np = zp_normalize_path(rp);
+        if np[0] != 0 {
+          err' = np[0];
+        } else {
+          wname = if k == 1 { np[1].push(47) } else { np[1] };
+          if wname.len > 65535 {
+            err' = arc_zip_err_corrupt();
+          } else {
+            pl = if k == 0 { payloads[i] else #outOfBounds -> empty } else { empty };
+            meth = if k == 1 { 0 } else { zp_get(methods, i, 0) };
+            rlen = if k == 1 { 0 } else { zp_get(raw_lens, i, pl.len) };
+            crc = if k == 1 { 0 } else { zp_get(crcs, i, 0) };
+            loff = out.len;
+            out' = zp_write_lfh(out, wname, meth, crc, pl.len, rlen, pl);
+            cd' = zp_write_cd(cd, wname, meth, crc, pl.len, rlen, loff);
+            err' = 0;
+          }
+        }
+      }
+    };
+    if lp.err != 0 {
+      (lp.err, empty)
+    } else {
+      cd_off = lp.out.len;
+      cd_sz = lp.cd.len;
+      o1 = zp_append(lp.out, lp.cd);
+      o2 = zp_push_u16(zp_push_u32(zp_push_u32(zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(o1,
+        101010256), 0), 0), paths.len), paths.len), cd_sz), cd_off), 0);
+      (0, o2)
     }
+  }
 };
 
 /// Encodes canonical Stored (method 0) PKZIP archive (`kinds`: `0=file, 1=dir`) with ZipSlip checks.
 arc_zip_encode_stored(paths: Vec(Vec(int)), kinds: Vec(int), payloads: Vec(Vec(int))) -> (int, Vec(int)) = {
-    local empty: Vec(int) = [];
-    local meta = loop i {
-        while i < paths.len;
-        initial ms = empty; initial rls = empty; initial crcs = empty;
-        local k = zp_get(kinds, i, 0);
-        local pl = if k == 0 { payloads[i] else #outOfBounds -> empty } else { empty };
-        ms' = ms.push(0); rls' = rls.push(pl.len); crcs' = crcs.push(zp_crc32(pl));
-    };
-    arc_zip_encode_with_payloads(paths, kinds, meta.ms, meta.rls, meta.crcs, payloads)
+  empty: Vec(int) = [];
+  meta = loop i {
+    while i < paths.len;
+    initial .ms = empty; initial .rls = empty; initial .crcs = empty;
+    k = zp_get(kinds, i, 0);
+    pl = if k == 0 { payloads[i] else #outOfBounds -> empty } else { empty };
+    ms' = ms.push(0); rls' = rls.push(pl.len); crcs' = crcs.push(zp_crc32(pl));
+  };
+  arc_zip_encode_with_payloads(paths, kinds, meta.ms, meta.rls, meta.crcs, payloads)
 };
 
+/// Runs the standalone self-check suite for the ZIP archive codec returning `int`.
 arc_zip_self_check() -> int = {
-    local p = [97, 47, 98, 46, 116, 120, 116];
-    local d = [122, 105, 112, 33];
-    local enc = arc_zip_encode_stored([p], [0], [d]);
-    local dec = arc_zip_decode_stored(enc[1], 65536, 16, 100);
-    if enc[0] == 0 && dec.err == 0 && dec.entries.len == 1 { 42 } else { 0 }
+  p = [97, 47, 98, 46, 116, 120, 116];
+  d = [122, 105, 112, 33];
+  enc = arc_zip_encode_stored([p], [0], [d]);
+  dec = arc_zip_decode_stored(enc[1], 65536, 16, 100);
+  if enc[0] == 0 && dec.err == 0 && dec.entries.len == 1 { 42 } else { 0 }
 };

@@ -13,7 +13,7 @@ use zed_benchkit::{
     WorkExpectation, WorkMetric, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::codec_archive::{ArchiveEntry, tar_encode};
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
@@ -29,32 +29,32 @@ const LINEAR_WORK_CAP: f64 = PREFERRED_RATIO;
 
 const SCALING_DRIVERS: &str = r#"
 bench_tsv_decode_n(s0: Vec(int), s1: Vec(int), s2: Vec(int)) -> int = {
-    local r0 = tsv_decode(s0, tsv_mode_iana_strict(), 0, 16777216, 16);
-    local r1 = tsv_decode(s1, tsv_mode_iana_escaped(), 0, 16777216, 16);
-    local r2 = tsv_decode(s2, tsv_mode_quoted_rfc4180(), 0, 16777216, 16);
+    r0 = tsv_decode(s0, tsv_mode_iana_strict(), 0, 16777216, 16);
+    r1 = tsv_decode(s1, tsv_mode_iana_escaped(), 0, 16777216, 16);
+    r2 = tsv_decode(s2, tsv_mode_quoted_rfc4180(), 0, 16777216, 16);
     if r0.err == 0 && r1.err == 0 && r2.err == 0 { r0.field_lens.len + r1.field_lens.len + r2.field_lens.len } else { -1 }
 };
 bench_archive_roundtrip_n(p: Vec(Vec(int)), k: Vec(int), d: Vec(Vec(int)), gz: Vec(int)) -> int = {
-    local te = arc_tar_encode(p, k, d);
-    local td = arc_tar_decode_raw(te[1], 1048576, 2048, 100);
-    local ze = arc_zip_encode_stored(p, k, d);
-    local zd = arc_zip_decode_stored(ze[1], 1048576, 2048, 100);
-    local gd = arc_cd_gzip_decode(arc_cd_gzip_encode(gz), 1048576, 100);
+    te = arc_tar_encode(p, k, d);
+    td = arc_tar_decode_raw(te[1], 1048576, 2048, 100);
+    ze = arc_zip_encode_stored(p, k, d);
+    zd = arc_zip_decode_stored(ze[1], 1048576, 2048, 100);
+    gd = arc_cd_gzip_decode(arc_cd_gzip_encode(gz), 1048576, 100);
     if te[0] == 0 && td.err == 0 && ze[0] == 0 && zd.err == 0 && gd.err == 0 { td.entries.len + zd.entries.len + gd.out.len } else { -1 }
 };
 bench_vfs_tar_walk_n(tb: Vec(int), ln: Vec(int)) -> int = {
-    local r = vfs_tar_open_entry(vfs_slice_from_bytes(tb, 3), ln, 2048);
+    r = vfs_tar_open_entry(vfs_slice_from_bytes(tb, 3), ln, 2048);
     if r[0] == 0 { r[1].len + r[1].offset + 1 } else { -1 }
 };
 bench_build_arc_index(n: int) -> ArcIndex = {
-    local paths = loop i {
-        while i < n; initial o: Vec(Vec(int)) = [];
+    paths = loop i {
+        while i < n; initial .o: Vec(Vec(int)) = [];
         o' = o.push([101, 47, 48 + ((i div 1000) mod 10), 48 + ((i div 100) mod 10), 48 + ((i div 10) mod 10), 48 + (i mod 10), 46, 116, 120, 116]);
     }.o;
     arc_index_build(paths)
 };
 bench_build_vfs_slice(n: int) -> VfsSlice =
-    vfs_slice_from_bytes(loop i { while i < n; initial o: Vec(int) = []; o' = o.push(bitAnd(i * 13 + 7, 255)); }.o, 42);
+    vfs_slice_from_bytes(loop i { while i < n; initial .o: Vec(int) = []; o' = o.push(bitAnd(i * 13 + 7, 255)); }.o, 42);
 main() -> int = 0;
 "#;
 
@@ -85,7 +85,12 @@ impl CompiledScalingJit {
             src.push('\n');
         }
         src.push_str(SCALING_DRIVERS);
-        let unit = compile_source("r9_codecs_vfs_scaling.zed", &src, CompileConfig::default())?;
+        let unit = compile_source_with_mode(
+            "r9_codecs_vfs_scaling.zed",
+            &src,
+            CompileConfig::default(),
+            SyntaxMode::DotAssign,
+        )?;
         assert!(
             !unit.has_errors(),
             "compile errors:\n{}",

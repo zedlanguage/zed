@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::codec_archive::{
     ArchiveEntry, ArchiveError, ArchiveIndex, ArchiveLimits, RarMethod, ZipMethod, crc32_ieee,
@@ -46,7 +46,8 @@ struct CompiledJit {
 
 impl CompiledJit {
     fn compile(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_source(name, src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(
             !unit.has_errors(),
             "compile errors in `{name}`:\n{}",
@@ -158,41 +159,41 @@ fn call_err_cnt_bytes_triple(
 
 const B19_ARC_DRIVER: &str = r#"
 b19_norm(raw: Vec(int)) -> (int, Vec(int)) = {
-    local r = arc_normalize_path(raw);
+    r = arc_normalize_path(raw);
     (r.err, r.path)
 };
 
 b19_tar_dec(blob: Vec(int)) -> (int, int, Vec(int)) = {
-    local empty: Vec(int) = [];
-    local r = arc_tar_decode_raw(blob, 1048576, 64, 100);
-    local dflt = ArcTarEntry(path: empty, kind: 0, data_start: 0, data_len: 0, data: empty);
-    local out = if r.entries.len > 0 { (r.entries[0] else #outOfBounds -> dflt).data } else { empty };
+    empty: Vec(int) = [];
+    r = arc_tar_decode_raw(blob, 1048576, 64, 100);
+    dflt = ArcTarEntry(path: empty, kind: 0, data_start: 0, data_len: 0, data: empty);
+    out = if r.entries.len > 0 { (r.entries[0] else #outOfBounds -> dflt).data } else { empty };
     (r.err, r.entries.len, out)
 };
 
 b19_zip_dec(blob: Vec(int)) -> (int, int, Vec(int)) = {
-    local empty: Vec(int) = [];
-    local r = arc_zip_decode(blob, 1048576, 64, 100);
-    local dflt = ArcZipEntry(path: empty, kind: 0, data: empty);
-    local out = if r.entries.len > 0 { (r.entries[0] else #outOfBounds -> dflt).data } else { empty };
+    empty: Vec(int) = [];
+    r = arc_zip_decode(blob, 1048576, 64, 100);
+    dflt = ArcZipEntry(path: empty, kind: 0, data: empty);
+    out = if r.entries.len > 0 { (r.entries[0] else #outOfBounds -> dflt).data } else { empty };
     (r.err, r.entries.len, out)
 };
 
 b19_rar_dec(blob: Vec(int)) -> (int, int, Vec(int)) = {
-    local empty: Vec(int) = [];
-    local r = arc_rar_decode(blob, 1048576, 64, 100);
-    local dflt = ArcRarEntry(path: empty, kind: 0, data: empty);
-    local out = if r.entries.len > 0 { (r.entries[0] else #outOfBounds -> dflt).data } else { empty };
+    empty: Vec(int) = [];
+    r = arc_rar_decode(blob, 1048576, 64, 100);
+    dflt = ArcRarEntry(path: empty, kind: 0, data: empty);
+    out = if r.entries.len > 0 { (r.entries[0] else #outOfBounds -> dflt).data } else { empty };
     (r.err, r.entries.len, out)
 };
 
 b19_gzip_dec(blob: Vec(int)) -> (int, Vec(int)) = {
-    local r = arc_cd_gzip_decode(blob, 1048576, 100);
+    r = arc_cd_gzip_decode(blob, 1048576, 100);
     (r.err, r.out)
 };
 
 b19_index_last_wins(paths: Vec(Vec(int)), q: Vec(int), q_miss: Vec(int)) -> Vec(int) = {
-    local idx = arc_index_build(paths);
+    idx = arc_index_build(paths);
     [arc_index_lookup_o1(idx, q), arc_index_lookup_o1(idx, q_miss)]
 };
 

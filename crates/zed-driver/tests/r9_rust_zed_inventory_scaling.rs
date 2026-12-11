@@ -31,8 +31,9 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, black_box, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
+use zed_syntax::SyntaxMode;
 use zed_zir::FuncId;
 
 #[global_allocator]
@@ -115,7 +116,12 @@ fn compile_harness() -> Result<CompiledHarness, Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let inv_src = fs::read_to_string(root.join("zed/bootstrap_full/inventory.zed"))?;
     let src = format!("{inv_src}\n\n{BENCH_WRAPPERS}\n");
-    let mut unit = compile_source("r9_inventory_bench.zed", &src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "r9_inventory_bench.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",

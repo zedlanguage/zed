@@ -1,89 +1,103 @@
-// Pure-Zed R7-03b Grammar Specialization & `@decides` Dual-Provider Verifier
-// (`zed/bootstrap_full/compiler/stage_r7_ext.zed`).
-// Reconciles `crates/zed-stage/src/{grammar_mix,decides}*`.
+//! Pure-Zed R7-03b Grammar Specialization & `@decides` Dual-Provider Verifier
+//! (`zed/bootstrap_full/compiler/stage_r7_ext.zed`).
+//! Reconciles `crates/zed-stage/src/{grammar_mix,decides}*`.
 
+/// Data record for the R7 grammar-mix/decides (`Sr7GrammarMixUnit`).
 struct Sr7GrammarMixUnit {
-    rule_count: int,
-    max_budget: int,
-    static_known: bool,
-    secret_input: bool,
-    memo_enabled: bool,
+  rule_count: int,
+  max_budget: int,
+  static_known: bool,
+  secret_input: bool,
+  memo_enabled: bool,
 }
 
+/// Data record for the R7 grammar-mix/decides (`Sr7DecidesSite`).
 struct Sr7DecidesSite {
-    prover_a_verdict: int,
-    prover_b_verdict: int,
-    cert_proved: bool,
-    is_secret_query: bool,
-    witness_digest: int,
+  prover_a_verdict: int,
+  prover_b_verdict: int,
+  cert_proved: bool,
+  is_secret_query: bool,
+  witness_digest: int,
 }
 
-// Plans grammar specialization under rule-count budget and `#secret` safety:
-// 0=specialize static grammar, 1=keep dynamic (non-static or budget exceeded),
-// 2=fail closed (secret input forbids static grammar LUT specialization), 3=invalid input.
+/// Plans grammar specialization under rule-count budget and `#secret` safety:
+/// 0=specialize static grammar, 1=keep dynamic (non-static or budget exceeded),
+/// 2=fail closed (secret input forbids static grammar LUT specialization), 3=invalid input.
 sr7_plan_grammar_mix(u: Sr7GrammarMixUnit) -> int =
-    if u.rule_count <= 0 || u.max_budget <= 0 { 3 }
-    else if u.secret_input && u.static_known { 2 }
-    else if u.static_known && u.rule_count <= u.max_budget && u.memo_enabled { 0 }
-    else { 1 };
+  if u.rule_count <= 0 || u.max_budget <= 0 { 3 }
+  else if u.secret_input && u.static_known { 2 }
+  else if u.static_known && u.rule_count <= u.max_budget && u.memo_enabled { 0 }
+  else { 1 };
 
-// Verifies `@decides` dual-provider proof boundary across a batch of sites:
-// Verdict codes: 0=Unknown, 1=Valid, 2=Refuted.
-// Returns `(ok, error_code, proved_count, digest)`:
-// 0=OK, 1=empty batch, 2=dual-provider disagreement, 3=uncertified proof claim,
-// 4=secret query leaked to non-constant-time solver, 5=zero witness digest,
-// 6=unknown/out-of-range verdict code.
+/// Verifies `@decides` dual-provider proof boundary across a batch of sites:
+/// Verdict codes: 0=Unknown, 1=Valid, 2=Refuted.
+/// Returns `(ok, error_code, proved_count, digest)`:
+/// 0=OK, 1=empty batch, 2=dual-provider disagreement, 3=uncertified proof claim,
+/// 4=secret query leaked to non-constant-time solver, 5=zero witness digest,
+/// 6=unknown/out-of-range verdict code.
 sr7_verify_decides_batch(sites: [Sr7DecidesSite]) -> (bool, int, int, int) =
-    if sites.len <= 0 { (false, 1, 0, 0) }
-    else {
-        local dflt = Sr7DecidesSite(prover_a_verdict: 0, prover_b_verdict: 0, cert_proved: false, is_secret_query: false, witness_digest: 0);
-        local lp = loop i {
-            while i < sites.len;
-            initial err = 0;
-            initial proved = 0;
-            initial acc = 1469598103;
-            local s = sites[i] else #outOfBounds -> dflt;
-            local bad_v = s.prover_a_verdict < 0 || s.prover_a_verdict > 2
-                || s.prover_b_verdict < 0 || s.prover_b_verdict > 2;
-            local disagree = s.prover_a_verdict != s.prover_b_verdict;
-            local bad_cert = s.prover_a_verdict == 1 && !s.cert_proved;
-            local bad_dig = s.prover_a_verdict == 1 && s.witness_digest <= 0;
-            local step_err = if s.is_secret_query { 4 }
-                else if bad_v { 6 }
-                else if disagree { 2 }
-                else if bad_cert { 3 }
-                else if bad_dig { 5 }
-                else { 0 };
-            local mix_in = bitAnd(bitXor(acc, bitAnd(s.witness_digest, 2147483647) + bitAnd(s.prover_a_verdict, 7) * 31), 2147483647);
-            err' = if err == 0 { step_err } else { err };
-            proved' = if step_err == 0 && s.prover_a_verdict == 1 { proved + 1 } else { proved };
-            acc' = bitAnd(mix_in * 16777619, 2147483647);
-        };
-        (lp.err == 0, lp.err, lp.proved, lp.acc)
+  if sites.len <= 0 { (false, 1, 0, 0) }
+  else {
+    dflt = Sr7DecidesSite(prover_a_verdict: 0, prover_b_verdict: 0, cert_proved: false,
+      is_secret_query: false, witness_digest: 0);
+    lp = loop i {
+      while i < sites.len;
+      initial .err = 0;
+      initial .proved = 0;
+      initial .acc = 1469598103;
+      s = sites[i] else #outOfBounds -> dflt;
+      bad_v = s.prover_a_verdict < 0 || s.prover_a_verdict > 2
+        || s.prover_b_verdict < 0 || s.prover_b_verdict > 2;
+      disagree = s.prover_a_verdict != s.prover_b_verdict;
+      bad_cert = s.prover_a_verdict == 1 && !s.cert_proved;
+      bad_dig = s.prover_a_verdict == 1 && s.witness_digest <= 0;
+      step_err = if s.is_secret_query { 4 }
+        else if bad_v { 6 }
+        else if disagree { 2 }
+        else if bad_cert { 3 }
+        else if bad_dig { 5 }
+        else { 0 };
+      mix_in = bitAnd(bitXor(acc, bitAnd(s.witness_digest, 2147483647) + bitAnd(s.prover_a_verdict, 7) * 31),
+        2147483647);
+      err' = if err == 0 { step_err } else { err };
+      proved' = if step_err == 0 && s.prover_a_verdict == 1 { proved + 1 } else { proved };
+      acc' = bitAnd(mix_in * 16777619, 2147483647);
     };
+    (lp.err == 0, lp.err, lp.proved, lp.acc)
+  };
 
+/// Runs the standalone self-check suite for the R7 grammar-mix and decides batch verifier returning `int`.
 sr7_self_check() -> int = {
-    local m_ok = Sr7GrammarMixUnit(rule_count: 12, max_budget: 64, static_known: true, secret_input: false, memo_enabled: true);
-    local m_dyn = Sr7GrammarMixUnit(rule_count: 80, max_budget: 64, static_known: true, secret_input: false, memo_enabled: true);
-    local m_sec = Sr7GrammarMixUnit(rule_count: 8, max_budget: 64, static_known: true, secret_input: true, memo_enabled: true);
-    local s1 = Sr7DecidesSite(prover_a_verdict: 1, prover_b_verdict: 1, cert_proved: true, is_secret_query: false, witness_digest: 9000000000000000000);
-    local s2 = Sr7DecidesSite(prover_a_verdict: 2, prover_b_verdict: 2, cert_proved: false, is_secret_query: false, witness_digest: 4411);
-    local s_dis = Sr7DecidesSite(prover_a_verdict: 1, prover_b_verdict: 2, cert_proved: true, is_secret_query: false, witness_digest: 9127);
-    local s_noc = Sr7DecidesSite(prover_a_verdict: 1, prover_b_verdict: 1, cert_proved: false, is_secret_query: false, witness_digest: 9127);
-    local s_sec = Sr7DecidesSite(prover_a_verdict: 1, prover_b_verdict: 1, cert_proved: true, is_secret_query: true, witness_digest: 9127);
-    local s_unk = Sr7DecidesSite(prover_a_verdict: 99, prover_b_verdict: 99, cert_proved: true, is_secret_query: false, witness_digest: 9127);
-    local r_ok = sr7_verify_decides_batch([s1, s2]);
-    local r_dis = sr7_verify_decides_batch([s1, s_dis]);
-    local r_noc = sr7_verify_decides_batch([s_noc]);
-    local r_sec = sr7_verify_decides_batch([s_sec]);
-    local r_unk = sr7_verify_decides_batch([s_unk]);
-    local ok = sr7_plan_grammar_mix(m_ok) == 0
-        && sr7_plan_grammar_mix(m_dyn) == 1
-        && sr7_plan_grammar_mix(m_sec) == 2
-        && r_ok[0] && r_ok[1] == 0 && r_ok[2] == 1 && r_ok[3] > 0
-        && !r_dis[0] && r_dis[1] == 2
-        && !r_noc[0] && r_noc[1] == 3
-        && !r_sec[0] && r_sec[1] == 4
-        && !r_unk[0] && r_unk[1] == 6;
-    if ok { 1 } else { 0 }
+  m_ok = Sr7GrammarMixUnit(rule_count: 12, max_budget: 64, static_known: true, secret_input: false,
+    memo_enabled: true);
+  m_dyn = Sr7GrammarMixUnit(rule_count: 80, max_budget: 64, static_known: true, secret_input: false,
+    memo_enabled: true);
+  m_sec = Sr7GrammarMixUnit(rule_count: 8, max_budget: 64, static_known: true, secret_input: true,
+    memo_enabled: true);
+  s1 = Sr7DecidesSite(prover_a_verdict: 1, prover_b_verdict: 1, cert_proved: true, is_secret_query: false,
+    witness_digest: 9000000000000000000);
+  s2 = Sr7DecidesSite(prover_a_verdict: 2, prover_b_verdict: 2, cert_proved: false, is_secret_query: false,
+    witness_digest: 4411);
+  s_dis = Sr7DecidesSite(prover_a_verdict: 1, prover_b_verdict: 2, cert_proved: true, is_secret_query: false,
+    witness_digest: 9127);
+  s_noc = Sr7DecidesSite(prover_a_verdict: 1, prover_b_verdict: 1, cert_proved: false, is_secret_query: false,
+    witness_digest: 9127);
+  s_sec = Sr7DecidesSite(prover_a_verdict: 1, prover_b_verdict: 1, cert_proved: true, is_secret_query: true,
+    witness_digest: 9127);
+  s_unk = Sr7DecidesSite(prover_a_verdict: 99, prover_b_verdict: 99, cert_proved: true,
+    is_secret_query: false, witness_digest: 9127);
+  r_ok = sr7_verify_decides_batch([s1, s2]);
+  r_dis = sr7_verify_decides_batch([s1, s_dis]);
+  r_noc = sr7_verify_decides_batch([s_noc]);
+  r_sec = sr7_verify_decides_batch([s_sec]);
+  r_unk = sr7_verify_decides_batch([s_unk]);
+  ok = sr7_plan_grammar_mix(m_ok) == 0
+    && sr7_plan_grammar_mix(m_dyn) == 1
+    && sr7_plan_grammar_mix(m_sec) == 2
+    && r_ok[0] && r_ok[1] == 0 && r_ok[2] == 1 && r_ok[3] > 0
+    && !r_dis[0] && r_dis[1] == 2
+    && !r_noc[0] && r_noc[1] == 3
+    && !r_sec[0] && r_sec[1] == 4
+    && !r_unk[0] && r_unk[1] == 6;
+  if ok { 1 } else { 0 }
 };

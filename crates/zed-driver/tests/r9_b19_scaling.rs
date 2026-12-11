@@ -17,7 +17,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::codec_archive::limits::fnv1a_64_str;
 use zed_rt::codec_archive::{
@@ -41,15 +41,15 @@ const SCALING_ZED_MODS: &[&str] = &[
 
 const B19_SCALING_DRIVER: &str = r#"
 b19_vfs_tar_open_last(blob: Vec(int), target: Vec(int)) -> int = {
-    local op = vfs_tar_open_entry(vfs_slice_from_bytes(blob, 1), target, 8192);
+    op = vfs_tar_open_entry(vfs_slice_from_bytes(blob, 1), target, 8192);
     if op[0] == 0 { op[1].len + 1 } else { -1 }
 };
 b19_rar5_decode_ok(blob: Vec(int)) -> int = {
-    local r = arc_rar_decode(blob, 1048576, 8192, 100);
+    r = arc_rar_decode(blob, 1048576, 8192, 100);
     if r.err == 0 { r.entries.len + 1 } else { -1 }
 };
 b19_inflate_ok(blob: Vec(int)) -> int = {
-    local r = arc_cd_inflate_slice(blob, 0, blob.len, 1048576, 100);
+    r = arc_cd_inflate_slice(blob, 0, blob.len, 1048576, 100);
     if r.err == 0 { r.out.len + 1 } else { -1 }
 };
 main() -> int = 0;
@@ -69,7 +69,8 @@ impl CompiledJit {
             src.push('\n');
         }
         src.push_str(trailer);
-        let unit = compile_source(name, &src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(name, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(
             !unit.has_errors(),
             "{}",

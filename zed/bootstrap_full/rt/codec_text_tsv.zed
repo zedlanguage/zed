@@ -1,499 +1,497 @@
-// Pure-Zed 3-mode Postel TSV codec (`zed/bootstrap_full/rt/codec_text_tsv.zed`, `PortCaps = []`).
-// Supports `IanaStrict`, `IanaEscaped`, and `QuotedRfc4180` matching `crates/zed-rt/src/codec_text/tsv.rs`
-// and `zed/prelude/codec_text.zed` with exact UTF-8 scalar `(offset, line, col)` error reporting.
+//! Pure-Zed 3-mode Postel TSV codec (`zed/bootstrap_full/rt/codec_text_tsv.zed`, `PortCaps = []`).
+//! Supports `IanaStrict`, `IanaEscaped`, and `QuotedRfc4180` matching `crates/zed-rt/src/codec_text/tsv.rs`
+//! and `zed/prelude/codec_text.zed` with exact UTF-8 scalar `(offset, line, col)` error reporting.
+/// Symbolic constant (`0`) for `mode iana strict` in the 3-mode Postel TSV codec.
 tsv_mode_iana_strict() -> int = 0;
+/// Symbolic constant (`1`) for `mode iana escaped` in the 3-mode Postel TSV codec.
 tsv_mode_iana_escaped() -> int = 1;
+/// Symbolic constant (`2`) for `mode quoted rfc4180` in the 3-mode Postel TSV codec.
 tsv_mode_quoted_rfc4180() -> int = 2;
+/// Symbolic constant (`0`) for `nl lf` in the 3-mode Postel TSV codec.
 tsv_nl_lf() -> int = 0;
+/// Symbolic constant (`1`) for `nl crlf` in the 3-mode Postel TSV codec.
 tsv_nl_crlf() -> int = 1;
+/// Error status code (`0`) indicating `ok` in the 3-mode Postel TSV codec.
 tsv_err_ok() -> int = 0;
+/// Error status code (`1`) indicating `invalid config` in the 3-mode Postel TSV codec.
 tsv_err_invalid_config() -> int = 1;
+/// Error status code (`2`) indicating `bad encoding` in the 3-mode Postel TSV codec.
 tsv_err_bad_encoding() -> int = 2;
+/// Error status code (`3`) indicating `invalid escape` in the 3-mode Postel TSV codec.
 tsv_err_invalid_escape() -> int = 3;
+/// Error status code (`4`) indicating `malformed` in the 3-mode Postel TSV codec.
 tsv_err_malformed() -> int = 4;
+/// Error status code (`5`) indicating `budget` in the 3-mode Postel TSV codec.
 tsv_err_budget() -> int = 5;
 
+/// Executes `prelude forbidden strict` on [cp] in the 3-mode Postel TSV codec returning `bool`.
 tsv_prelude_forbidden_strict(cp: int) -> bool = cp == 9 || cp == 10 || cp == 13;
+/// Executes `prelude needs quote` on [cp] in the 3-mode Postel TSV codec returning `bool`.
 tsv_prelude_needs_quote(cp: int) -> bool = cp == 9 || cp == 34 || cp == 10 || cp == 13;
 
-struct TsvPos {
-    byte_offset: int,
-    line: int,
-    col: int,
-    prev_cr: bool,
-}
-
-struct TsvEncodeOut {
-    err: int,
-    err_offset: int,
-    err_line: int,
-    err_col: int,
-    bytes: Vec(int),
-}
-
+/// Tracks exact UTF-8 byte offset, 1-based line, 1-based column, and trailing CR state.
+struct TsvPos { byte_offset: int, line: int, col: int, prev_cr: bool }
+/// Output record returned by [tsv_encode_row] containing status, error coordinates, and UTF-8 bytes.
+struct TsvEncodeOut { err: int, err_offset: int, err_line: int, err_col: int, bytes: Vec(int) }
+/// Flat-CSR decoded TSV table returned by [tsv_decode] with row/field offsets and payload bytes.
 struct TsvDecodeOut {
-    err: int,
-    err_offset: int,
-    err_line: int,
-    err_col: int,
-    row_offsets: Vec(int),
-    row_lines: Vec(int),
-    row_field_start: Vec(int),
-    row_field_count: Vec(int),
-    field_offsets: Vec(int),
-    field_lens: Vec(int),
-    data: Vec(int),
+  err: int, err_offset: int, err_line: int, err_col: int, row_offsets: Vec(int), row_lines: Vec(int),
+  row_field_start: Vec(int), row_field_count: Vec(int), field_offsets: Vec(int), field_lens: Vec(int),
+  data: Vec(int),
 }
-
+/// Streaming state machine snapshot maintained across bytes during TSV decoding.
 struct TsvDecState {
-    err: int,
-    err_off: int,
-    err_line: int,
-    err_col: int,
-    pos: TsvPos,
-    state: int,
-    swallow_lf: bool,
-    row_off: int,
-    row_line: int,
-    open_off: int,
-    open_line: int,
-    open_col: int,
-    rec_bytes: int,
-    cur_f_start: int,
-    cur_r_fstart: int,
-    cur_r_fcount: int,
-    row_offs: Vec(int),
-    row_lines: Vec(int),
-    row_fstart: Vec(int),
-    row_fcount: Vec(int),
-    f_offs: Vec(int),
-    f_lens: Vec(int),
-    data: Vec(int),
+  err: int, err_off: int, err_line: int, err_col: int, pos: TsvPos, state: int, swallow_lf: bool,
+  row_off: int, row_line: int, open_off: int, open_line: int, open_col: int, rec_bytes: int,
+  cur_f_start: int, cur_r_fstart: int, cur_r_fcount: int, row_offs: Vec(int), row_lines: Vec(int),
+  row_fstart: Vec(int), row_fcount: Vec(int), f_offs: Vec(int), f_lens: Vec(int), data: Vec(int),
 }
 
 // --- Primitive Helpers ---
 
 local tv_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+  if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
 
-// Validates one UTF-8 scalar at `v[i..end)` (RFC 3629); returns byte length or `-1`.
+/// Validates one UTF-8 scalar at `v[i..end)` (RFC 3629); returns byte length or `-1`.
 local tv_utf8_scan(v: Vec(int), i: int, end: int) -> int = {
-    local b = tv_get(v, i, -1);
-    local n = if b >= 0 && b < 128 { 1 } else if b >= 194 && b <= 223 { 2 }
-        else if b >= 224 && b <= 239 { 3 } else if b >= 240 && b <= 244 { 4 } else { 0 };
-    local b1 = tv_get(v, i + 1, -1);
-    local lo1 = if b == 224 { 160 } else if b == 240 { 144 } else { 128 };
-    local hi1 = if b == 237 { 159 } else if b == 244 { 143 } else { 191 };
-    local b2 = tv_get(v, i + 2, -1);
-    local b3 = tv_get(v, i + 3, -1);
-    local ok = n == 1 || (n > 1 && i + n <= end && b1 >= lo1 && b1 <= hi1
-        && (n < 3 || (b2 >= 128 && b2 <= 191)) && (n < 4 || (b3 >= 128 && b3 <= 191)));
-    if ok { n } else { -1 }
+  b = tv_get(v, i, -1);
+  n = if b >= 0 && b < 128 { 1 } else if b >= 194 && b <= 223 { 2 }
+    else if b >= 224 && b <= 239 { 3 } else if b >= 240 && b <= 244 { 4 } else { 0 };
+  b1 = tv_get(v, i + 1, -1);
+  lo1 = if b == 224 { 160 } else if b == 240 { 144 } else { 128 };
+  hi1 = if b == 237 { 159 } else if b == 244 { 143 } else { 191 };
+  b2 = tv_get(v, i + 2, -1);
+  b3 = tv_get(v, i + 3, -1);
+  ok = n == 1 || (n > 1 && i + n <= end && b1 >= lo1 && b1 <= hi1
+    && (n < 3 || (b2 >= 128 && b2 <= 191)) && (n < 4 || (b3 >= 128 && b3 <= 191)));
+  if ok { n } else { -1 }
 };
 
 local tv_advance(p: TsvPos, b0: int, raw_len: int) -> TsvPos = {
-    local nb = p.byte_offset + raw_len;
-    if b0 == 13 {
-        TsvPos(byte_offset: nb, line: p.line + 1, col: 1, prev_cr: true)
-    } else if b0 == 10 {
-        if p.prev_cr { TsvPos(byte_offset: nb, line: p.line, col: p.col, prev_cr: false) }
-        else { TsvPos(byte_offset: nb, line: p.line + 1, col: 1, prev_cr: false) }
-    } else {
-        TsvPos(byte_offset: nb, line: p.line, col: p.col + 1, prev_cr: false)
-    }
+  nb = p.byte_offset + raw_len;
+  if b0 == 13 {
+    TsvPos(byte_offset: nb, line: p.line + 1, col: 1, prev_cr: true)
+  } else if b0 == 10 {
+    if p.prev_cr { TsvPos(byte_offset: nb, line: p.line, col: p.col, prev_cr: false) }
+    else { TsvPos(byte_offset: nb, line: p.line + 1, col: 1, prev_cr: false) }
+  } else {
+    TsvPos(byte_offset: nb, line: p.line, col: p.col + 1, prev_cr: false)
+  }
 };
 
 local tv_empty_out(err: int, off: int, line: int, col: int) -> TsvDecodeOut = {
-    local e: Vec(int) = [];
-    TsvDecodeOut(
-        err: err, err_offset: off, err_line: line, err_col: col,
-        row_offsets: e, row_lines: e, row_field_start: e, row_field_count: e,
-        field_offsets: e, field_lens: e, data: e,
-    )
+  e: Vec(int) = [];
+  TsvDecodeOut(
+    err:, err_offset: off, err_line: line, err_col: col,
+    row_offsets: e, row_lines: e, row_field_start: e, row_field_count: e,
+    field_offsets: e, field_lens: e, data: e,
+  )
 };
 
 local tv_slice_eq(a: Vec(int), ao: int, al: int, b: Vec(int), bo: int, bl: int) -> bool =
-    if al != bl { false }
-    else {
-        loop i {
-            while i < al;
-            initial ok = true;
-            ok' = ok && tv_get(a, ao + i, -1) == tv_get(b, bo + i, -2);
-        }.ok
-    };
+  if al != bl { false }
+  else {
+    loop i {
+      while i < al;
+      initial .ok = true;
+      ok' = ok && tv_get(a, ao + i, -1) == tv_get(b, bo + i, -2);
+    }.ok
+  };
 
 local tv_push_slice(dst: Vec(int), src: Vec(int), off: int, n: int) -> Vec(int) =
-    loop i {
-        while i < n;
-        initial out = dst;
-        out' = out.push(tv_get(src, off + i, 0));
-    }.out;
+  loop i {
+    while i < n;
+    initial .out = dst;
+    out' = out.push(tv_get(src, off + i, 0));
+  }.out;
 
 // --- 1. Canonical 3-Mode TSV Encoder (`IanaStrict`, `IanaEscaped`, `QuotedRfc4180`) ---
 
 local tv_check_strict_row(
-    f_bytes: Vec(int), f_offs: Vec(int), f_lens: Vec(int), strict: bool,
+  f_bytes: Vec(int), f_offs: Vec(int), f_lens: Vec(int), strict: bool,
 ) -> (int, int, int, int) = {
-    local st = loop idx {
-        while idx < f_offs.len;
-        initial err = 0; initial off = 0; initial e_off = 0; initial e_line = 0; initial e_col = 0;
-        local fo = tv_get(f_offs, idx, 0);
-        local fl = tv_get(f_lens, idx, 0);
-        local inner = loop {
-            initial p = 0;
-            initial col = 1;
-            initial cur_off = off;
-            initial bad = false;
-            initial bo = 0;
-            initial bc = 0;
-            while p < fl && !bad && err == 0;
-            local b = tv_get(f_bytes, fo + p, -1);
-            local clen = tv_utf8_scan(f_bytes, fo + p, fo + fl);
-            local forb = clen < 0 || (strict && tsv_prelude_forbidden_strict(b));
-            local step = if clen > 0 { clen } else { 1 };
-            bad' = forb;
-            bo' = if forb { cur_off } else { bo };
-            bc' = if forb { col } else { bc };
-            cur_off' = cur_off + step;
-            col' = col + 1;
-            p' = p + step;
-        };
-        err' = if err != 0 { err } else if inner.bad { tsv_err_bad_encoding() } else { 0 };
-        e_off' = if err == 0 && inner.bad { inner.bo } else { e_off };
-        e_line' = if err == 0 && inner.bad { idx + 1 } else { e_line };
-        e_col' = if err == 0 && inner.bad { inner.bc } else { e_col };
-        off' = inner.cur_off + 1;
+  st = loop idx {
+    while idx < f_offs.len;
+    initial .err = 0; initial .off = 0; initial .e_off = 0; initial .e_line = 0; initial .e_col = 0;
+    fo = tv_get(f_offs, idx, 0);
+    fl = tv_get(f_lens, idx, 0);
+    inner = loop {
+      initial .p = 0;
+      initial .col = 1;
+      initial .cur_off = off;
+      initial .bad = false;
+      initial .bo = 0;
+      initial .bc = 0;
+      while p < fl && !bad && err == 0;
+      b = tv_get(f_bytes, fo + p, -1);
+      clen = tv_utf8_scan(f_bytes, fo + p, fo + fl);
+      forb = clen < 0 || (strict && tsv_prelude_forbidden_strict(b));
+      step = if clen > 0 { clen } else { 1 };
+      bad' = forb;
+      bo' = if forb { cur_off } else { bo };
+      bc' = if forb { col } else { bc };
+      cur_off' = cur_off + step;
+      col' = col + 1;
+      p' = p + step;
     };
-    (st.err, st.e_off, st.e_line, st.e_col)
+    err' = if err != 0 { err } else if inner.bad { tsv_err_bad_encoding() } else { 0 };
+    e_off' = if err == 0 && inner.bad { inner.bo } else { e_off };
+    e_line' = if err == 0 && inner.bad { idx + 1 } else { e_line };
+    e_col' = if err == 0 && inner.bad { inner.bc } else { e_col };
+    off' = inner.cur_off + 1;
+  };
+  (st.err, st.e_off, st.e_line, st.e_col)
 };
 
 local tv_field_needs_quote(f_bytes: Vec(int), fo: int, fl: int) -> bool =
-    loop i {
-        while i < fl;
-        initial q = false;
-        q' = q || tsv_prelude_needs_quote(tv_get(f_bytes, fo + i, 0));
-    }.q;
+  loop i {
+    while i < fl;
+    initial .q = false;
+    q' = q || tsv_prelude_needs_quote(tv_get(f_bytes, fo + i, 0));
+  }.q;
 
 local tv_emit_field_escaped(out: Vec(int), f_bytes: Vec(int), fo: int, fl: int) -> Vec(int) =
-    loop i {
-        while i < fl;
-        initial dst = out;
-        local b = tv_get(f_bytes, fo + i, 0);
-        dst' = if b == 9 { dst.push(92).push(116) }
-            else if b == 10 { dst.push(92).push(110) }
-            else if b == 13 { dst.push(92).push(114) }
-            else if b == 92 { dst.push(92).push(92) }
-            else { dst.push(b) };
-    }.dst;
+  loop i {
+    while i < fl;
+    initial .dst = out;
+    b = tv_get(f_bytes, fo + i, 0);
+    dst' = if b == 9 { dst.push(92).push(116) }
+      else if b == 10 { dst.push(92).push(110) }
+      else if b == 13 { dst.push(92).push(114) }
+      else if b == 92 { dst.push(92).push(92) }
+      else { dst.push(b) };
+  }.dst;
 
 local tv_emit_field_quoted(out: Vec(int), f_bytes: Vec(int), fo: int, fl: int, force_q: bool) -> Vec(int) =
-    if force_q || tv_field_needs_quote(f_bytes, fo, fl) {
-        local mid = loop i {
-            while i < fl;
-            initial dst = out.push(34);
-            local b = tv_get(f_bytes, fo + i, 0);
-            dst' = if b == 34 { dst.push(34).push(34) } else { dst.push(b) };
-        }.dst;
-        mid.push(34)
-    } else {
-        tv_push_slice(out, f_bytes, fo, fl)
-    };
+  if force_q || tv_field_needs_quote(f_bytes, fo, fl) {
+    mid = loop i {
+      while i < fl;
+      initial .dst = out.push(34);
+      b = tv_get(f_bytes, fo + i, 0);
+      dst' = if b == 34 { dst.push(34).push(34) } else { dst.push(b) };
+    }.dst;
+    mid.push(34)
+  } else {
+    tv_push_slice(out, f_bytes, fo, fl)
+  };
 
+/// Executes `encode row` on [f_bytes] in the 3-mode Postel TSV codec.
 tsv_encode_row(
-    f_bytes: Vec(int), f_offs: Vec(int), f_lens: Vec(int),
-    mode: int, nl_mode: int, max_rec: int, max_fields: int,
+  f_bytes: Vec(int), f_offs: Vec(int), f_lens: Vec(int),
+  mode: int, nl_mode: int, max_rec: int, max_fields: int,
 ) -> TsvEncodeOut = {
-    local empty: Vec(int) = [];
-    if max_rec <= 0 || max_fields <= 0 || mode < 0 || mode > 2 || nl_mode < 0 || nl_mode > 1
-        || f_offs.len == 0 || f_offs.len != f_lens.len
-    {
-        TsvEncodeOut(err: tsv_err_invalid_config(), err_offset: 0, err_line: 1, err_col: 1, bytes: empty)
+  empty: Vec(int) = [];
+  if max_rec <= 0 || max_fields <= 0 || mode < 0 || mode > 2 || nl_mode < 0 || nl_mode > 1
+    || f_offs.len == 0 || f_offs.len != f_lens.len
+  {
+    TsvEncodeOut(err: tsv_err_invalid_config(), err_offset: 0, err_line: 1, err_col: 1, bytes: empty)
+  } else {
+    chk = tv_check_strict_row(f_bytes, f_offs, f_lens, mode == 0);
+    if chk[0] != 0 {
+      TsvEncodeOut(err: chk[0], err_offset: chk[1], err_line: chk[2], err_col: chk[3], bytes: empty)
+    } else if mode == 0 {
+      body = loop idx {
+        while idx < f_offs.len;
+        initial .dst = empty;
+        d1 = if idx > 0 { dst.push(9) } else { dst };
+        dst' = tv_push_slice(d1, f_bytes, tv_get(f_offs, idx, 0), tv_get(f_lens, idx, 0));
+      }.dst;
+      fin = if nl_mode == 1 { body.push(13).push(10) } else { body.push(10) };
+      TsvEncodeOut(err: 0, err_offset: 0, err_line: 0, err_col: 0, bytes: fin)
     } else {
-        local chk = tv_check_strict_row(f_bytes, f_offs, f_lens, mode == 0);
-        if chk[0] != 0 {
-            TsvEncodeOut(err: chk[0], err_offset: chk[1], err_line: chk[2], err_col: chk[3], bytes: empty)
-        } else if mode == 0 {
-            local body = loop idx {
-                while idx < f_offs.len;
-                initial dst = empty;
-                local d1 = if idx > 0 { dst.push(9) } else { dst };
-                dst' = tv_push_slice(d1, f_bytes, tv_get(f_offs, idx, 0), tv_get(f_lens, idx, 0));
-            }.dst;
-            local fin = if nl_mode == 1 { body.push(13).push(10) } else { body.push(10) };
-            TsvEncodeOut(err: 0, err_offset: 0, err_line: 0, err_col: 0, bytes: fin)
-        } else {
-            local single_empty = mode == 2 && f_offs.len == 1 && tv_get(f_lens, 0, 0) == 0;
-            local body = loop idx {
-                while idx < f_offs.len;
-                initial dst = empty;
-                local d1 = if idx > 0 { dst.push(9) } else { dst };
-                local fo = tv_get(f_offs, idx, 0);
-                local fl = tv_get(f_lens, idx, 0);
-                dst' = if mode == 1 { tv_emit_field_escaped(d1, f_bytes, fo, fl) }
-                    else { tv_emit_field_quoted(d1, f_bytes, fo, fl, single_empty) };
-            }.dst;
-            local fin = if nl_mode == 1 { body.push(13).push(10) } else { body.push(10) };
-            TsvEncodeOut(err: 0, err_offset: 0, err_line: 0, err_col: 0, bytes: fin)
-        }
+      single_empty = mode == 2 && f_offs.len == 1 && tv_get(f_lens, 0, 0) == 0;
+      body = loop idx {
+        while idx < f_offs.len;
+        initial .dst = empty;
+        d1 = if idx > 0 { dst.push(9) } else { dst };
+        fo = tv_get(f_offs, idx, 0);
+        fl = tv_get(f_lens, idx, 0);
+        dst' = if mode == 1 { tv_emit_field_escaped(d1, f_bytes, fo, fl) }
+          else { tv_emit_field_quoted(d1, f_bytes, fo, fl, single_empty) };
+      }.dst;
+      fin = if nl_mode == 1 { body.push(13).push(10) } else { body.push(10) };
+      TsvEncodeOut(err: 0, err_offset: 0, err_line: 0, err_col: 0, bytes: fin)
     }
+  }
 };
 
 // --- 2. State-Machine Helpers for Bounded Streaming 3-Mode TSV Decoder ---
 
 local tv_fail(st: TsvDecState, code: int, off: int, line: int, col: int) -> TsvDecState =
-    st with { err = code, err_off = off, err_line = line, err_col = col };
+  st with { err = code, err_off = off, err_line = line, err_col = col };
 
 local tv_push_ch(st: TsvDecState, src: Vec(int), idx: int, clen: int, max_rec: int) -> TsvDecState = {
-    local next_rb = st.rec_bytes + clen;
-    if next_rb > max_rec {
-        tv_fail(st, tsv_err_budget(), st.pos.byte_offset, st.pos.line, st.pos.col)
-    } else {
-        st with { rec_bytes = next_rb, data = tv_push_slice(st.data, src, idx, clen) }
-    }
+  next_rb = st.rec_bytes + clen;
+  if next_rb > max_rec {
+    tv_fail(st, tsv_err_budget(), st.pos.byte_offset, st.pos.line, st.pos.col)
+  } else {
+    st with { rec_bytes = next_rb, data = tv_push_slice(st.data, src, idx, clen) }
+  }
 };
 
 local tv_push_one(st: TsvDecState, byte_val: int, max_rec: int) -> TsvDecState = {
-    local next_rb = st.rec_bytes + 1;
-    if next_rb > max_rec {
-        tv_fail(st, tsv_err_budget(), st.pos.byte_offset, st.pos.line, st.pos.col)
-    } else {
-        st with { rec_bytes = next_rb, data = st.data.push(byte_val) }
-    }
+  next_rb = st.rec_bytes + 1;
+  if next_rb > max_rec {
+    tv_fail(st, tsv_err_budget(), st.pos.byte_offset, st.pos.line, st.pos.col)
+  } else {
+    st with { rec_bytes = next_rb, data = st.data.push(byte_val) }
+  }
 };
 
 local tv_finish_field(st: TsvDecState, max_fields: int) -> TsvDecState =
-    if st.cur_r_fcount >= max_fields {
-        tv_fail(st, tsv_err_budget(), st.pos.byte_offset, st.pos.line, st.pos.col)
-    } else {
-        local flen = st.data.len - st.cur_f_start;
-        st with {
-            f_offs = st.f_offs.push(st.cur_f_start),
-            f_lens = st.f_lens.push(flen),
-            cur_f_start = st.data.len,
-            cur_r_fcount = st.cur_r_fcount + 1,
-        }
-    };
+  if st.cur_r_fcount >= max_fields {
+    tv_fail(st, tsv_err_budget(), st.pos.byte_offset, st.pos.line, st.pos.col)
+  } else {
+    flen = st.data.len - st.cur_f_start;
+    st with {
+      f_offs = st.f_offs.push(st.cur_f_start),
+      f_lens = st.f_lens.push(flen),
+      cur_f_start = st.data.len,
+      cur_r_fcount = st.cur_r_fcount + 1,
+    }
+  };
 
 local tv_emit_row(st: TsvDecState) -> TsvDecState =
-    st with {
-        row_offs = st.row_offs.push(st.row_off),
-        row_lines = st.row_lines.push(st.row_line),
-        row_fstart = st.row_fstart.push(st.cur_r_fstart),
-        row_fcount = st.row_fcount.push(st.cur_r_fcount),
-        cur_r_fstart = st.f_offs.len,
-        cur_r_fcount = 0,
-        rec_bytes = 0,
-        state = 0,
-    };
+  st with {
+    row_offs = st.row_offs.push(st.row_off),
+    row_lines = st.row_lines.push(st.row_line),
+    row_fstart = st.row_fstart.push(st.cur_r_fstart),
+    row_fcount = st.row_fcount.push(st.cur_r_fcount),
+    cur_r_fstart = st.f_offs.len,
+    cur_r_fcount = 0,
+    rec_bytes = 0,
+    state = 0,
+  };
 
-// Linear states (`IanaStrict` / `IanaEscaped`): 0=RecordStart, 1=InField, 2=InEscape.
-local tv_step_linear(st: TsvDecState, src: Vec(int), i: int, clen: int, mode: int, max_rec: int, max_f: int) -> TsvDecState = {
-    local b0 = tv_get(src, i, 0);
-    if st.state == 0 && st.swallow_lf && b0 == 10 {
-        st with { swallow_lf = false, pos = tv_advance(st.pos, 10, 1) }
+/// Linear states (`IanaStrict` / `IanaEscaped`): 0=RecordStart, 1=InField, 2=InEscape.
+local tv_step_linear(st: TsvDecState, src: Vec(int), i: int, clen: int, mode: int, max_rec: int,
+  max_f: int) -> TsvDecState = {
+  b0 = tv_get(src, i, 0);
+  if st.state == 0 && st.swallow_lf && b0 == 10 {
+    st with { swallow_lf = false, pos = tv_advance(st.pos, 10, 1) }
+  } else {
+    s0 = if st.state == 0 && st.swallow_lf { st with { swallow_lf = false } } else { st };
+    s1 = if s0.state == 2 {
+      dec = if b0 == 116 { 9 } else if b0 == 110 { 10 } else if b0 == 114 { 13 } else if b0 == 92 { 92 }
+        else { -1 };
+      if dec < 0 { tv_fail(s0, tsv_err_invalid_escape(), s0.open_off, s0.open_line, s0.open_col) }
+      else { tv_push_one(s0, dec, max_rec) with { state = 1 } }
     } else {
-        local s0 = if st.state == 0 && st.swallow_lf { st with { swallow_lf = false } } else { st };
-        local s1 = if s0.state == 2 {
-            local dec = if b0 == 116 { 9 } else if b0 == 110 { 10 } else if b0 == 114 { 13 } else if b0 == 92 { 92 } else { -1 };
-            if dec < 0 { tv_fail(s0, tsv_err_invalid_escape(), s0.open_off, s0.open_line, s0.open_col) }
-            else { tv_push_one(s0, dec, max_rec) with { state = 1 } }
-        } else {
-            local s_r = if s0.state == 0 { s0 with { row_off = s0.pos.byte_offset, row_line = s0.pos.line } } else { s0 };
-            if mode == 1 && b0 == 92 {
-                s_r with { state = 2, open_off = s_r.pos.byte_offset, open_line = s_r.pos.line, open_col = s_r.pos.col }
-            } else if b0 == 9 {
-                local sf = tv_finish_field(s_r, max_f);
-                if sf.err != 0 { sf } else { sf with { state = 1 } }
-            } else if b0 == 13 || b0 == 10 {
-                local sf = tv_finish_field(s_r, max_f);
-                if sf.err != 0 { sf } else { tv_emit_row(sf) with { swallow_lf = b0 == 13 } }
-            } else {
-                local sp = tv_push_ch(s_r, src, i, clen, max_rec);
-                if sp.err != 0 { sp } else { sp with { state = 1 } }
-            }
-        };
-        if s1.err != 0 { s1 } else { s1 with { pos = tv_advance(s1.pos, b0, clen) } }
-    }
-};
-
-// Quoted states (`QuotedRfc4180`): 0=RecordStart, 1=FieldStart, 2=InUnquoted, 3=InQuoted, 4=AfterQuote.
-local tv_step_q_start(s0: TsvDecState, src: Vec(int), i: int, clen: int, max_rec: int, max_f: int) -> TsvDecState = {
-    local b0 = tv_get(src, i, 0);
-    if b0 == 34 {
-        s0 with { state = 3, open_off = s0.pos.byte_offset, open_line = s0.pos.line, open_col = s0.pos.col }
-    } else if b0 == 9 {
-        local sf = tv_finish_field(s0, max_f);
+      s_r = if s0.state == 0 { s0 with { row_off = s0.pos.byte_offset, row_line = s0.pos.line } } else { s0 };
+      if mode == 1 && b0 == 92 {
+        s_r with { state = 2, open_off = s_r.pos.byte_offset, open_line = s_r.pos.line,
+          open_col = s_r.pos.col }
+      } else if b0 == 9 {
+        sf = tv_finish_field(s_r, max_f);
         if sf.err != 0 { sf } else { sf with { state = 1 } }
-    } else if b0 == 13 || b0 == 10 {
-        local sf = tv_finish_field(s0, max_f);
+      } else if b0 == 13 || b0 == 10 {
+        sf = tv_finish_field(s_r, max_f);
         if sf.err != 0 { sf } else { tv_emit_row(sf) with { swallow_lf = b0 == 13 } }
-    } else {
-        local sp = tv_push_ch(s0, src, i, clen, max_rec);
-        if sp.err != 0 { sp } else { sp with { state = 2 } }
-    }
+      } else {
+        sp = tv_push_ch(s_r, src, i, clen, max_rec);
+        if sp.err != 0 { sp } else { sp with { state = 1 } }
+      }
+    };
+    if s1.err != 0 { s1 } else { s1 with { pos = tv_advance(s1.pos, b0, clen) } }
+  }
 };
 
-local tv_step_quoted(st: TsvDecState, src: Vec(int), i: int, clen: int, max_rec: int, max_f: int) -> TsvDecState = {
-    local b0 = tv_get(src, i, 0);
-    if st.state == 0 && st.swallow_lf && b0 == 10 {
-        st with { swallow_lf = false, pos = tv_advance(st.pos, 10, 1) }
+/// Quoted states (`QuotedRfc4180`): 0=RecordStart, 1=FieldStart, 2=InUnquoted, 3=InQuoted, 4=AfterQuote.
+local tv_step_q_start(s0: TsvDecState, src: Vec(int), i: int, clen: int, max_rec: int,
+  max_f: int) -> TsvDecState = {
+  b0 = tv_get(src, i, 0);
+  if b0 == 34 {
+    s0 with { state = 3, open_off = s0.pos.byte_offset, open_line = s0.pos.line, open_col = s0.pos.col }
+  } else if b0 == 9 {
+    sf = tv_finish_field(s0, max_f);
+    if sf.err != 0 { sf } else { sf with { state = 1 } }
+  } else if b0 == 13 || b0 == 10 {
+    sf = tv_finish_field(s0, max_f);
+    if sf.err != 0 { sf } else { tv_emit_row(sf) with { swallow_lf = b0 == 13 } }
+  } else {
+    sp = tv_push_ch(s0, src, i, clen, max_rec);
+    if sp.err != 0 { sp } else { sp with { state = 2 } }
+  }
+};
+
+local tv_step_quoted(st: TsvDecState, src: Vec(int), i: int, clen: int, max_rec: int,
+  max_f: int) -> TsvDecState = {
+  b0 = tv_get(src, i, 0);
+  if st.state == 0 && st.swallow_lf && b0 == 10 {
+    st with { swallow_lf = false, pos = tv_advance(st.pos, 10, 1) }
+  } else {
+    s0 = if st.state == 0 && st.swallow_lf { st with { swallow_lf = false } } else { st };
+    s1 = if s0.state == 0 {
+      tv_step_q_start(s0 with { row_off = s0.pos.byte_offset, row_line = s0.pos.line }, src, i, clen, max_rec,
+        max_f)
+    } else if s0.state == 1 {
+      tv_step_q_start(s0, src, i, clen, max_rec, max_f)
+    } else if s0.state == 2 {
+      if b0 == 34 { tv_fail(s0, tsv_err_malformed(), s0.pos.byte_offset, s0.pos.line, s0.pos.col) }
+      else if b0 == 9 { sf = tv_finish_field(s0, max_f);
+      if sf.err != 0 { sf } else { sf with { state = 1 } } }
+      else if b0 == 13 || b0 == 10 { sf = tv_finish_field(s0, max_f);
+      if sf.err != 0 { sf } else { tv_emit_row(sf) with { swallow_lf = b0 == 13 } } }
+      else { tv_push_ch(s0, src, i, clen, max_rec) }
+    } else if s0.state == 3 {
+      if b0 == 34 { s0 with { state = 4 } } else { tv_push_ch(s0, src, i, clen, max_rec) }
     } else {
-        local s0 = if st.state == 0 && st.swallow_lf { st with { swallow_lf = false } } else { st };
-        local s1 = if s0.state == 0 {
-            tv_step_q_start(s0 with { row_off = s0.pos.byte_offset, row_line = s0.pos.line }, src, i, clen, max_rec, max_f)
-        } else if s0.state == 1 {
-            tv_step_q_start(s0, src, i, clen, max_rec, max_f)
-        } else if s0.state == 2 {
-            if b0 == 34 { tv_fail(s0, tsv_err_malformed(), s0.pos.byte_offset, s0.pos.line, s0.pos.col) }
-            else if b0 == 9 { local sf = tv_finish_field(s0, max_f); if sf.err != 0 { sf } else { sf with { state = 1 } } }
-            else if b0 == 13 || b0 == 10 { local sf = tv_finish_field(s0, max_f); if sf.err != 0 { sf } else { tv_emit_row(sf) with { swallow_lf = b0 == 13 } } }
-            else { tv_push_ch(s0, src, i, clen, max_rec) }
-        } else if s0.state == 3 {
-            if b0 == 34 { s0 with { state = 4 } } else { tv_push_ch(s0, src, i, clen, max_rec) }
-        } else {
-            if b0 == 34 { local sp = tv_push_one(s0, 34, max_rec); if sp.err != 0 { sp } else { sp with { state = 3 } } }
-            else if b0 == 9 { local sf = tv_finish_field(s0, max_f); if sf.err != 0 { sf } else { sf with { state = 1 } } }
-            else if b0 == 13 || b0 == 10 { local sf = tv_finish_field(s0, max_f); if sf.err != 0 { sf } else { tv_emit_row(sf) with { swallow_lf = b0 == 13 } } }
-            else { tv_fail(s0, tsv_err_malformed(), s0.pos.byte_offset, s0.pos.line, s0.pos.col) }
-        };
-        if s1.err != 0 { s1 } else { s1 with { pos = tv_advance(s1.pos, b0, clen) } }
-    }
+      if b0 == 34 { sp = tv_push_one(s0, 34, max_rec); if sp.err != 0 { sp } else { sp with { state = 3 } } }
+      else if b0 == 9 { sf = tv_finish_field(s0, max_f);
+      if sf.err != 0 { sf } else { sf with { state = 1 } } }
+      else if b0 == 13 || b0 == 10 { sf = tv_finish_field(s0, max_f);
+      if sf.err != 0 { sf } else { tv_emit_row(sf) with { swallow_lf = b0 == 13 } } }
+      else { tv_fail(s0, tsv_err_malformed(), s0.pos.byte_offset, s0.pos.line, s0.pos.col) }
+    };
+    if s1.err != 0 { s1 } else { s1 with { pos = tv_advance(s1.pos, b0, clen) } }
+  }
 };
 
 // --- 3. Public TSV Decode, Header-Schema Validation & Zero-Alloc Strict Scanner ---
 
+/// Executes `decode` on [src] in the 3-mode Postel TSV codec.
 tsv_decode(src: Vec(int), mode: int, base_off: int, max_rec: int, max_fields: int) -> TsvDecodeOut =
-    if max_rec <= 0 || max_fields <= 0 || mode < 0 || mode > 2 {
-        tv_empty_out(tsv_err_invalid_config(), base_off, 1, 1)
+  if max_rec <= 0 || max_fields <= 0 || mode < 0 || mode > 2 {
+    tv_empty_out(tsv_err_invalid_config(), base_off, 1, 1)
+  } else {
+    has_bom = src.len >= 3 && tv_get(src, 0, 0) == 239 && tv_get(src, 1, 0) == 187 && tv_get(src, 2,
+      0) == 191;
+    start_i = if has_bom { 3 } else { 0 };
+    eff_base = base_off + start_i;
+    e: Vec(int) = [];
+    init_st = TsvDecState(
+      err: 0, err_off: 0, err_line: 0, err_col: 0,
+      pos: TsvPos(byte_offset: eff_base, line: 1, col: 1, prev_cr: false),
+      state: 0, swallow_lf: false, row_off: eff_base, row_line: 1,
+      open_off: 0, open_line: 0, open_col: 0, rec_bytes: 0,
+      cur_f_start: 0, cur_r_fstart: 0, cur_r_fcount: 0,
+      row_offs: e, row_lines: e, row_fstart: e, row_fcount: e, f_offs: e, f_lens: e, data: e,
+    );
+    ran = loop {
+      initial i = start_i;
+      initial .st = init_st;
+      while i < src.len && st.err == 0;
+      clen = tv_utf8_scan(src, i, src.len);
+      st' = if clen < 0 {
+        tv_fail(st, tsv_err_bad_encoding(), st.pos.byte_offset, st.pos.line, st.pos.col)
+      }
+        else if mode == 2 { tv_step_quoted(st, src, i, clen, max_rec, max_fields) }
+        else { tv_step_linear(st, src, i, clen, mode, max_rec, max_fields) };
+      i' = if clen < 0 { i } else { i + clen };
+    }.st;
+    fin = if ran.err != 0 { ran }
+      else if mode == 2 && ran.state == 3 { tv_fail(ran, tsv_err_malformed(), ran.open_off, ran.open_line,
+        ran.open_col) }
+      else if mode != 2 && ran.state == 2 { tv_fail(ran, tsv_err_invalid_escape(), ran.open_off,
+        ran.open_line, ran.open_col) }
+      else if ran.state != 0 {
+        sf = tv_finish_field(ran, max_fields);
+        if sf.err != 0 { sf } else { tv_emit_row(sf) }
+      } else { ran };
+    if fin.err != 0 {
+      tv_empty_out(fin.err, fin.err_off, fin.err_line, fin.err_col)
     } else {
-        local has_bom = src.len >= 3 && tv_get(src, 0, 0) == 239 && tv_get(src, 1, 0) == 187 && tv_get(src, 2, 0) == 191;
-        local start_i = if has_bom { 3 } else { 0 };
-        local eff_base = base_off + start_i;
-        local e: Vec(int) = [];
-        local init_st = TsvDecState(
-            err: 0, err_off: 0, err_line: 0, err_col: 0,
-            pos: TsvPos(byte_offset: eff_base, line: 1, col: 1, prev_cr: false),
-            state: 0, swallow_lf: false, row_off: eff_base, row_line: 1,
-            open_off: 0, open_line: 0, open_col: 0, rec_bytes: 0,
-            cur_f_start: 0, cur_r_fstart: 0, cur_r_fcount: 0,
-            row_offs: e, row_lines: e, row_fstart: e, row_fcount: e, f_offs: e, f_lens: e, data: e,
-        );
-        local ran = loop {
-            initial i = start_i;
-            initial st = init_st;
-            while i < src.len && st.err == 0;
-            local clen = tv_utf8_scan(src, i, src.len);
-            st' = if clen < 0 {
-                tv_fail(st, tsv_err_bad_encoding(), st.pos.byte_offset, st.pos.line, st.pos.col)
-            }
-                else if mode == 2 { tv_step_quoted(st, src, i, clen, max_rec, max_fields) }
-                else { tv_step_linear(st, src, i, clen, mode, max_rec, max_fields) };
-            i' = if clen < 0 { i } else { i + clen };
-        }.st;
-        local fin = if ran.err != 0 { ran }
-            else if mode == 2 && ran.state == 3 { tv_fail(ran, tsv_err_malformed(), ran.open_off, ran.open_line, ran.open_col) }
-            else if mode != 2 && ran.state == 2 { tv_fail(ran, tsv_err_invalid_escape(), ran.open_off, ran.open_line, ran.open_col) }
-            else if ran.state != 0 {
-                local sf = tv_finish_field(ran, max_fields);
-                if sf.err != 0 { sf } else { tv_emit_row(sf) }
-            } else { ran };
-        if fin.err != 0 {
-            tv_empty_out(fin.err, fin.err_off, fin.err_line, fin.err_col)
-        } else {
-            TsvDecodeOut(
-                err: 0, err_offset: 0, err_line: 0, err_col: 0,
-                row_offsets: fin.row_offs, row_lines: fin.row_lines,
-                row_field_start: fin.row_fstart, row_field_count: fin.row_fcount,
-                field_offsets: fin.f_offs, field_lens: fin.f_lens, data: fin.data,
-            )
-        }
-    };
+      TsvDecodeOut(
+        err: 0, err_offset: 0, err_line: 0, err_col: 0,
+        row_offsets: fin.row_offs, row_lines: fin.row_lines,
+        row_field_start: fin.row_fstart, row_field_count: fin.row_fcount,
+        field_offsets: fin.f_offs, field_lens: fin.f_lens, data: fin.data,
+      )
+    }
+  };
 
+/// Executes `decode with headers` on [src] in the 3-mode Postel TSV codec.
 tsv_decode_with_headers(
-    src: Vec(int), sch_bytes: Vec(int), sch_offs: Vec(int), sch_lens: Vec(int),
-    mode: int, base_off: int, max_rec: int, max_fields: int,
+  src: Vec(int), sch_bytes: Vec(int), sch_offs: Vec(int), sch_lens: Vec(int),
+  mode: int, base_off: int, max_rec: int, max_fields: int,
 ) -> TsvDecodeOut =
-    if sch_offs.len == 0 || sch_offs.len != sch_lens.len {
-        tv_empty_out(tsv_err_invalid_config(), base_off, 1, 1)
-    } else {
-        local dec = tsv_decode(src, mode, base_off, max_rec, max_fields);
-        if dec.err != 0 { dec }
-        else if dec.row_offsets.len == 0 { tv_empty_out(tsv_err_malformed(), base_off, 1, 1) }
-        else {
-            local hdr_cnt = tv_get(dec.row_field_count, 0, 0);
-            local hdr_off = tv_get(dec.row_offsets, 0, base_off);
-            local hdr_line = tv_get(dec.row_lines, 0, 1);
-            local hdr_f0 = tv_get(dec.row_field_start, 0, 0);
-            local want = sch_offs.len;
-            local names_ok = hdr_cnt == want && loop k {
-                while k < want;
-                initial ok = true;
-                local fi = hdr_f0 + k;
-                ok' = ok && tv_slice_eq(
-                    dec.data, tv_get(dec.field_offsets, fi, 0), tv_get(dec.field_lens, fi, 0),
-                    sch_bytes, tv_get(sch_offs, k, 0), tv_get(sch_lens, k, 0),
-                );
-            }.ok;
-            if !names_ok { tv_empty_out(tsv_err_malformed(), hdr_off, hdr_line, 1) }
-            else {
-                local bad_r = loop r {
-                    while r < dec.row_offsets.len;
-                    initial bad = -1;
-                    local mismatch = r > 0 && tv_get(dec.row_field_count, r, 0) != want;
-                    bad' = if bad >= 0 { bad } else if mismatch { r } else { -1 };
-                }.bad;
-                if bad_r >= 0 {
-                    tv_empty_out(tsv_err_malformed(), tv_get(dec.row_offsets, bad_r, 0), tv_get(dec.row_lines, bad_r, 1), 1)
-                } else {
-                    local e: Vec(int) = [];
-                    local dr = loop r {
-                        while r + 1 < dec.row_offsets.len;
-                        initial ro = e; initial rl = e; initial rfs = e; initial rfc = e;
-                        ro' = ro.push(tv_get(dec.row_offsets, r + 1, 0));
-                        rl' = rl.push(tv_get(dec.row_lines, r + 1, 0));
-                        rfs' = rfs.push(tv_get(dec.row_field_start, r + 1, 0) - want);
-                        rfc' = rfc.push(tv_get(dec.row_field_count, r + 1, 0));
-                    };
-                    local df = loop f {
-                        while want + f < dec.field_lens.len;
-                        initial fo = e; initial fl = e;
-                        fo' = fo.push(tv_get(dec.field_offsets, want + f, 0));
-                        fl' = fl.push(tv_get(dec.field_lens, want + f, 0));
-                    };
-                    dec with { row_offsets = dr.ro, row_lines = dr.rl, row_field_start = dr.rfs, row_field_count = dr.rfc, field_offsets = df.fo, field_lens = df.fl }
-                }
-            }
+  if sch_offs.len == 0 || sch_offs.len != sch_lens.len {
+    tv_empty_out(tsv_err_invalid_config(), base_off, 1, 1)
+  } else {
+    dec = tsv_decode(src, mode, base_off, max_rec, max_fields);
+    if dec.err != 0 { dec }
+    else if dec.row_offsets.len == 0 { tv_empty_out(tsv_err_malformed(), base_off, 1, 1) }
+    else {
+      hdr_cnt = tv_get(dec.row_field_count, 0, 0);
+      hdr_off = tv_get(dec.row_offsets, 0, base_off);
+      hdr_line = tv_get(dec.row_lines, 0, 1);
+      hdr_f0 = tv_get(dec.row_field_start, 0, 0);
+      want = sch_offs.len;
+      names_ok = hdr_cnt == want && loop k {
+        while k < want;
+        initial .ok = true;
+        fi = hdr_f0 + k;
+        ok' = ok && tv_slice_eq(
+          dec.data, tv_get(dec.field_offsets, fi, 0), tv_get(dec.field_lens, fi, 0),
+          sch_bytes, tv_get(sch_offs, k, 0), tv_get(sch_lens, k, 0),
+        );
+      }.ok;
+      if !names_ok { tv_empty_out(tsv_err_malformed(), hdr_off, hdr_line, 1) }
+      else {
+        bad_r = loop r {
+          while r < dec.row_offsets.len;
+          initial .bad = -1;
+          mismatch = r > 0 && tv_get(dec.row_field_count, r, 0) != want;
+          bad' = if bad >= 0 { bad } else if mismatch { r } else { -1 };
+        }.bad;
+        if bad_r >= 0 {
+          tv_empty_out(tsv_err_malformed(), tv_get(dec.row_offsets, bad_r, 0), tv_get(dec.row_lines, bad_r,
+            1), 1)
+        } else {
+          e: Vec(int) = [];
+          dr = loop r {
+            while r + 1 < dec.row_offsets.len;
+            initial .ro = e; initial .rl = e; initial .rfs = e; initial .rfc = e;
+            ro' = ro.push(tv_get(dec.row_offsets, r + 1, 0));
+            rl' = rl.push(tv_get(dec.row_lines, r + 1, 0));
+            rfs' = rfs.push(tv_get(dec.row_field_start, r + 1, 0) - want);
+            rfc' = rfc.push(tv_get(dec.row_field_count, r + 1, 0));
+          };
+          df = loop f {
+            while want + f < dec.field_lens.len;
+            initial .fo = e; initial .fl = e;
+            fo' = fo.push(tv_get(dec.field_offsets, want + f, 0));
+            fl' = fl.push(tv_get(dec.field_lens, want + f, 0));
+          };
+          dec with { row_offsets = dr.ro, row_lines = dr.rl, row_field_start = dr.rfs,
+            row_field_count = dr.rfc, field_offsets = df.fo, field_lens = df.fl }
         }
-    };
+      }
+    }
+  };
 
 local tv_scan_strict_step(src: Vec(int), i: int, n: int, fields: int) -> int =
-    if i >= n { fields }
-    else {
-        local b = tv_get(src, i, 0);
-        local inc = if b == 9 || b == 10 { 1 } else { 0 };
-        tv_scan_strict_step(src, i + 1, n, fields + inc)
-    };
+  if i >= n { fields }
+  else {
+    b = tv_get(src, i, 0);
+    inc = if b == 9 || b == 10 { 1 } else { 0 };
+    tv_scan_strict_step(src, i + 1, n, fields + inc)
+  };
 
+/// Benchmark entrypoint exercising `bench strict scan zero alloc` on [src] in the 3-mode Postel TSV codec.
 tsv_bench_strict_scan_zero_alloc(src: Vec(int)) -> int =
-    if src.len <= 0 { -1 } else { tv_scan_strict_step(src, 0, src.len, 1) };
+  if src.len <= 0 { -1 } else { tv_scan_strict_step(src, 0, src.len, 1) };
 
+/// Benchmark entrypoint exercising `bench decode linear` on [src] in the 3-mode Postel TSV codec.
 tsv_bench_decode_linear(src: Vec(int), mode: int) -> int = {
-    local dec = tsv_decode(src, mode, 0, 65536, 1024);
-    if dec.err == 0 && dec.row_offsets.len > 0 { dec.row_offsets.len * 1000 + dec.field_offsets.len } else { -1 }
+  dec = tsv_decode(src, mode, 0, 65536, 1024);
+  if dec.err == 0 && dec.row_offsets.len > 0 { dec.row_offsets.len * 1000 + dec.field_offsets.len }
+    else { -1 }
 };
 
+/// Runs the standalone self-check suite for the 3-mode Postel TSV codec returning `int`.
 tsv_self_check() -> int = {
-    // Round-trip `a\tb\nc\td\n` + BOM + escaped `\t`/`\n` + quoted `"x\ty"`.
-    local s_strict = [239, 187, 191, 97, 9, 98, 13, 10, 99, 9, 100, 10];
-    local d1 = tsv_decode(s_strict, 0, 0, 4096, 64);
-    local e_bad = tsv_encode_row([97, 9, 98], [0], [3], 0, 0, 4096, 64);
-    local e_esc = tsv_encode_row([97, 9, 10, 92], [0], [4], 1, 0, 4096, 64);
-    local d_esc = tsv_decode(e_esc.bytes, 1, 0, 4096, 64);
-    local e_q = tsv_encode_row([120, 9, 34, 121], [0], [4], 2, 0, 4096, 64);
-    local d_q = tsv_decode(e_q.bytes, 2, 0, 4096, 64);
-    local ok = d1.err == 0 && d1.row_offsets.len == 2 && tv_get(d1.row_offsets, 0, 0) == 3
-        && e_bad.err == tsv_err_bad_encoding() && e_bad.err_offset == 1 && e_bad.err_col == 2
-        && e_esc.err == 0 && d_esc.err == 0 && d_esc.data.len == 4
-        && e_q.err == 0 && d_q.err == 0 && d_q.data.len == 4;
-    if ok { 42 } else { 0 }
+  // Round-trip `a\tb\nc\td\n` + BOM + escaped `\t`/`\n` + quoted `"x\ty"`.
+  s_strict = [239, 187, 191, 97, 9, 98, 13, 10, 99, 9, 100, 10];
+  d1 = tsv_decode(s_strict, 0, 0, 4096, 64);
+  e_bad = tsv_encode_row([97, 9, 98], [0], [3], 0, 0, 4096, 64);
+  e_esc = tsv_encode_row([97, 9, 10, 92], [0], [4], 1, 0, 4096, 64);
+  d_esc = tsv_decode(e_esc.bytes, 1, 0, 4096, 64);
+  e_q = tsv_encode_row([120, 9, 34, 121], [0], [4], 2, 0, 4096, 64);
+  d_q = tsv_decode(e_q.bytes, 2, 0, 4096, 64);
+  ok = d1.err == 0 && d1.row_offsets.len == 2 && tv_get(d1.row_offsets, 0, 0) == 3
+    && e_bad.err == tsv_err_bad_encoding() && e_bad.err_offset == 1 && e_bad.err_col == 2
+    && e_esc.err == 0 && d_esc.err == 0 && d_esc.data.len == 4
+    && e_q.err == 0 && d_q.err == 0 && d_q.data.len == 4;
+  if ok { 42 } else { 0 }
 };

@@ -1,153 +1,158 @@
-// Composed wrapping compression & archive auto-unwrap codecs (`arc_xz_decode`, `arc_unwrap_compressed`,
-// `arc_tar_decode_auto`) (`zed/bootstrap_full/rt/codec_archive/wrap.zed`, `PortCaps = []`), composing
-// `codec_archive.zed`, `crc_deflate.zed`, `bzip2.zed`, `lzma2.zed`, `xz.zed`, and `tar.zed`.
+//! Composed wrapping compression & archive auto-unwrap codecs (`arc_xz_decode`, `arc_unwrap_compressed`,
+//! `arc_tar_decode_auto`) (`zed/bootstrap_full/rt/codec_archive/wrap.zed`, `PortCaps = []`), composing
+//! `codec_archive.zed`, `crc_deflate.zed`, `bzip2.zed`, `lzma2.zed`, `xz.zed`, and `tar.zed`.
 
 local wr_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+  if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
 
 local wr_slice(v: Vec(int), s: int, e: int) -> Vec(int) =
-    loop i { while i < e - s; initial o: Vec(int) = []; o' = o.push(wr_get(v, s + i, 0)); }.o;
+  loop i { while i < e - s; initial .o: Vec(int) = []; o' = o.push(wr_get(v, s + i, 0)); }.o;
 
 local wr_append(a: Vec(int), b: Vec(int)) -> Vec(int) =
-    loop i { while i < b.len; initial o = a; o' = o.push(wr_get(b, i, 0)); }.o;
+  loop i { while i < b.len; initial .o = a; o' = o.push(wr_get(b, i, 0)); }.o;
 
 local wr_u32_le(d: Vec(int), off: int) -> int =
-    wr_get(d, off, 0) + wr_get(d, off + 1, 0) * 256
-        + wr_get(d, off + 2, 0) * 65536 + wr_get(d, off + 3, 0) * 16777216;
+  wr_get(d, off, 0) + wr_get(d, off + 1, 0) * 256
+    + wr_get(d, off + 2, 0) * 65536 + wr_get(d, off + 3, 0) * 16777216;
 
 local wr_check_cum(total_in: int, cum_out: int, max_out: int, max_ratio: int) -> int =
-    if cum_out < 0 || cum_out > max_out { arc_xz_err_output_limit() }
-    else if max_ratio > 0 && cum_out > 16384 {
-        local d = if total_in > 0 { total_in } else { 1 };
-        local cap_d = 9223372036854775807 div max_ratio;
-        if d <= cap_d && cum_out > d * max_ratio { arc_xz_err_ratio() } else { 0 }
-    } else { 0 };
+  if cum_out < 0 || cum_out > max_out { arc_xz_err_output_limit() }
+  else if max_ratio > 0 && cum_out > 16384 {
+    d = if total_in > 0 { total_in } else { 1 };
+    cap_d = 9223372036854775807 div max_ratio;
+    if d <= cap_d && cum_out > d * max_ratio { arc_xz_err_ratio() } else { 0 }
+  } else { 0 };
 
 local wr_skip_xz_pad(data: Vec(int), start: int) -> int =
-    loop {
-        initial q = start;
-        while q + 4 <= data.len
-            && wr_get(data, q, 1) == 0 && wr_get(data, q + 1, 1) == 0
-            && wr_get(data, q + 2, 1) == 0 && wr_get(data, q + 3, 1) == 0;
-        q' = q + 4;
-    }.q;
+  loop {
+    initial .q = start;
+    while q + 4 <= data.len
+      && wr_get(data, q, 1) == 0 && wr_get(data, q + 1, 1) == 0
+      && wr_get(data, q + 2, 1) == 0 && wr_get(data, q + 3, 1) == 0;
+    q' = q + 4;
+  }.q;
 
 local wr_decode_xz_stream(
-    data: Vec(int), pos: int, out0: Vec(int), max_out: int, max_ratio: int,
+  data: Vec(int), pos: int, out0: Vec(int), max_out: int, max_ratio: int,
 ) -> (int, int, Vec(int)) = {
-    local empty: Vec(int) = [];
-    if data.len - pos < 12 { (arc_xz_err_truncated(), data.len, out0) }
-    else if wr_get(data, pos, 0) != 253 || wr_get(data, pos + 1, 0) != 55
-        || wr_get(data, pos + 2, 0) != 122 || wr_get(data, pos + 3, 0) != 88
-        || wr_get(data, pos + 4, 0) != 90 || wr_get(data, pos + 5, 0) != 0
-    { (arc_xz_err_corrupt(), data.len, out0) }
-    else {
-        local f0 = wr_get(data, pos + 6, 0);
-        local f1 = wr_get(data, pos + 7, 0);
-        local ct = bitAnd(f1, 15);
-        local csz = arc_xz_check_size(ct);
-        if arc_cd_crc32_ieee(wr_slice(data, pos + 6, pos + 8)) != wr_u32_le(data, pos + 8) {
-            (arc_xz_err_checksum(), data.len, out0)
-        } else if f0 != 0 || bitAnd(f1, 240) != 0 {
-            (arc_xz_err_corrupt(), data.len, out0)
-        } else if csz < 0 {
-            (arc_xz_err_unsupported(), data.len, out0)
-        } else {
-            local bl = loop {
-                initial p = pos + 12; initial acc = out0; initial ru = empty; initial ruc = empty; initial done = false; initial be = 0;
-                while !done && be == 0;
-                if p >= data.len { p' = p; acc' = acc; ru' = ru; ruc' = ruc; done' = true; be' = arc_xz_err_truncated(); }
-                else if wr_get(data, p, 0) == 0 { p' = p; acc' = acc; ru' = ru; ruc' = ruc; done' = true; be' = 0; }
-                else {
-                    local bh = arc_xz_parse_block_hdr(data, p);
-                    if bh.err != 0 { p' = p; acc' = acc; ru' = ru; ruc' = ruc; done' = true; be' = bh.err; }
-                    else {
-                        local lz = arc_lz_decode_slice(data, p + bh.hdr_size, data.len, max_out - acc.len, max_ratio);
-                        local comp_len = lz.consumed;
-                        local lz_end = p + bh.hdr_size + comp_len;
-                        local pad = bitAnd(4 - bitAnd(comp_len, 3), 3);
-                        local c_start = lz_end + pad;
-                        local pad_nz = loop k { while k < pad; initial nz = false; nz' = nz || wr_get(data, lz_end + k, 1) != 0; }.nz;
-                        local bad_sz = (bh.has_comp && comp_len != bh.dec_comp) || (bh.has_uncomp && lz.out.len != bh.dec_uncomp);
-                        local cum_e = wr_check_cum(data.len, acc.len + lz.out.len, max_out, max_ratio);
-                        local ce = if lz.err != 0 { lz.err }
-                            else if bad_sz || (c_start <= data.len && pad_nz) { arc_xz_err_corrupt() }
-                            else if c_start > data.len || csz > data.len - c_start { arc_xz_err_truncated() }
-                            else {
-                                local ve = arc_xz_verify_check(ct, lz.out, data, c_start);
-                                if ve != 0 { ve } else { cum_e }
-                            };
-                        p' = c_start + csz;
-                        acc' = if ce == 0 { wr_append(acc, lz.out) } else { acc };
-                        ru' = if ce == 0 { ru.push(bh.hdr_size + comp_len + csz) } else { ru };
-                        ruc' = if ce == 0 { ruc.push(lz.out.len) } else { ruc };
-                        done' = ce != 0; be' = ce;
-                    }
-                }
-            };
-            if bl.be != 0 { (bl.be, data.len, bl.acc) }
-            else {
-                local foot = arc_xz_verify_index_footer(data, bl.p, f0, f1, bl.ru, bl.ruc);
-                local next_p = if foot[0] == 0 { wr_skip_xz_pad(data, foot[1]) } else { data.len };
-                (foot[0], next_p, bl.acc)
-            }
+  empty: Vec(int) = [];
+  if data.len - pos < 12 { (arc_xz_err_truncated(), data.len, out0) }
+  else if wr_get(data, pos, 0) != 253 || wr_get(data, pos + 1, 0) != 55
+    || wr_get(data, pos + 2, 0) != 122 || wr_get(data, pos + 3, 0) != 88
+    || wr_get(data, pos + 4, 0) != 90 || wr_get(data, pos + 5, 0) != 0
+  { (arc_xz_err_corrupt(), data.len, out0) }
+  else {
+    f0 = wr_get(data, pos + 6, 0);
+    f1 = wr_get(data, pos + 7, 0);
+    ct = bitAnd(f1, 15);
+    csz = arc_xz_check_size(ct);
+    if arc_cd_crc32_ieee(wr_slice(data, pos + 6, pos + 8)) != wr_u32_le(data, pos + 8) {
+      (arc_xz_err_checksum(), data.len, out0)
+    } else if f0 != 0 || bitAnd(f1, 240) != 0 {
+      (arc_xz_err_corrupt(), data.len, out0)
+    } else if csz < 0 {
+      (arc_xz_err_unsupported(), data.len, out0)
+    } else {
+      bl = loop {
+        initial .p = pos + 12; initial .acc = out0; initial .ru = empty; initial .ruc = empty;
+        initial .done = false; initial .be = 0;
+        while !done && be == 0;
+        if p >= data.len { done' = true; be' = arc_xz_err_truncated(); }
+        else if wr_get(data, p, 0) == 0 { done' = true; be' = 0; }
+        else {
+          bh = arc_xz_parse_block_hdr(data, p);
+          if bh.err != 0 { done' = true; be' = bh.err; }
+          else {
+            lz = arc_lz_decode_slice(data, p + bh.hdr_size, data.len, max_out - acc.len, max_ratio);
+            comp_len = lz.consumed;
+            lz_end = p + bh.hdr_size + comp_len;
+            pad = bitAnd(4 - bitAnd(comp_len, 3), 3);
+            c_start = lz_end + pad;
+            pad_nz = loop k { while k < pad; initial .nz = false;
+            nz' = nz || wr_get(data, lz_end + k, 1) != 0; }.nz;
+            bad_sz = (bh.has_comp && comp_len != bh.dec_comp) || (bh.has_uncomp
+              && lz.out.len != bh.dec_uncomp);
+            cum_e = wr_check_cum(data.len, acc.len + lz.out.len, max_out, max_ratio);
+            ce = if lz.err != 0 { lz.err }
+              else if bad_sz || (c_start <= data.len && pad_nz) { arc_xz_err_corrupt() }
+              else if c_start > data.len || csz > data.len - c_start { arc_xz_err_truncated() }
+              else {
+                ve = arc_xz_verify_check(ct, lz.out, data, c_start);
+                if ve != 0 { ve } else { cum_e }
+              };
+            p' = c_start + csz;
+            acc' = if ce == 0 { wr_append(acc, lz.out) } else { acc };
+            ru' = if ce == 0 { ru.push(bh.hdr_size + comp_len + csz) } else { ru };
+            ruc' = if ce == 0 { ruc.push(lz.out.len) } else { ruc };
+            done' = ce != 0; be' = ce;
+          }
         }
+      };
+      if bl.be != 0 { (bl.be, data.len, bl.acc) }
+      else {
+        foot = arc_xz_verify_index_footer(data, bl.p, f0, f1, bl.ru, bl.ruc);
+        next_p = if foot[0] == 0 { wr_skip_xz_pad(data, foot[1]) } else { data.len };
+        (foot[0], next_p, bl.acc)
+      }
     }
+  }
 };
 
 /// Decodes multi-stream `.xz` v1.0.4 streams with 4-byte zero padding, Check verification, and caps.
 arc_xz_decode(data: Vec(int), max_out: int, max_ratio: int) -> ArcXzOut = {
-    local empty: Vec(int) = [];
-    if data.len == 0 {
-        ArcXzOut(err: arc_xz_err_truncated(), out: empty)
-    } else {
-        local st = loop {
-            initial pos = 0; initial out = empty; initial err = 0;
-            while pos < data.len && err == 0;
-            local step = wr_decode_xz_stream(data, pos, out, max_out, max_ratio);
-            err' = step[0]; pos' = step[1]; out' = step[2];
-        };
-        ArcXzOut(err: st.err, out: if st.err == 0 { st.out } else { empty })
-    }
+  empty: Vec(int) = [];
+  if data.len == 0 {
+    ArcXzOut(err: arc_xz_err_truncated(), out: empty)
+  } else {
+    st = loop {
+      initial .pos = 0; initial .out = empty; initial .err = 0;
+      while pos < data.len && err == 0;
+      step = wr_decode_xz_stream(data, pos, out, max_out, max_ratio);
+      err' = step[0]; pos' = step[1]; out' = step[2];
+    };
+    ArcXzOut(err: st.err, out: if st.err == 0 { st.out } else { empty })
+  }
 };
 
 /// Auto-detects and decompresses `gzip`, `bzip2`, or `xz` streams under `max_out` and `max_ratio`.
 arc_unwrap_compressed(data: Vec(int), max_out: int, max_ratio: int) -> (int, Vec(int)) = {
-    local ck = arc_detect_compression(data);
-    if ck == arc_comp_gzip() {
-        local g = arc_cd_gzip_decode(data, max_out, max_ratio);
-        (g.err, g.out)
-    } else if ck == arc_comp_bzip2() {
-        local b = arc_bz_decode(data, max_out, max_ratio);
-        (b.err, b.out)
-    } else if ck == arc_comp_xz() {
-        local x = arc_xz_decode(data, max_out, max_ratio);
-        (x.err, x.out)
-    } else {
-        local lim = ArcLimits(max_uncompressed_bytes: max_out, max_entry_count: 65536, max_compression_ratio: max_ratio);
-        local ce = arc_check_output(lim, data.len, data.len);
-        if ce != 0 { (ce, []) } else { (0, data) }
-    }
+  ck = arc_detect_compression(data);
+  if ck == arc_comp_gzip() {
+    g = arc_cd_gzip_decode(data, max_out, max_ratio);
+    (g.err, g.out)
+  } else if ck == arc_comp_bzip2() {
+    b = arc_bz_decode(data, max_out, max_ratio);
+    (b.err, b.out)
+  } else if ck == arc_comp_xz() {
+    x = arc_xz_decode(data, max_out, max_ratio);
+    (x.err, x.out)
+  } else {
+    lim = ArcLimits(max_uncompressed_bytes: max_out, max_entry_count: 65536,
+      max_compression_ratio: max_ratio);
+    ce = arc_check_output(lim, data.len, data.len);
+    if ce != 0 { (ce, []) } else { (0, data) }
+  }
 };
 
 /// Auto-unwraps raw `.tar`, `.tar.gz`, `.tar.bz2`, or `.tar.xz` archives under entry/output/ratio caps.
 arc_tar_decode_auto(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcTarRes = {
-    local empty: Vec(ArcTarEntry) = [];
-    local raw = arc_unwrap_compressed(data, max_out, max_ratio);
-    if raw[0] != 0 {
-        ArcTarRes(err: raw[0], entries: empty)
-    } else {
-        arc_tar_decode_raw(raw[1], max_out, max_entries, max_ratio)
-    }
+  empty: Vec(ArcTarEntry) = [];
+  raw = arc_unwrap_compressed(data, max_out, max_ratio);
+  if raw[0] != 0 {
+    ArcTarRes(err: raw[0], entries: empty)
+  } else {
+    arc_tar_decode_raw(raw[1], max_out, max_entries, max_ratio)
+  }
 };
 
+/// Runs the standalone self-check suite for the outer compression wrapper codec returning `int`.
 arc_wrap_self_check() -> int = {
-    local p = [100, 47, 97, 46, 116, 120, 116];
-    local d = [119, 114, 97, 112, 45, 111, 107];
-    local tar = arc_tar_encode([p], [0], [d]);
-    local tgz = arc_cd_gzip_encode(tar[1]);
-    local txz = arc_xz_encode(tar[1]);
-    local r1 = arc_tar_decode_auto(tgz, 65536, 16, 100);
-    local r2 = arc_tar_decode_auto(txz, 65536, 16, 100);
-    if tar[0] == 0 && r1.err == 0 && r1.entries.len == 1 && r2.err == 0 && r2.entries.len == 1 { 42 } else { 0 }
+  p = [100, 47, 97, 46, 116, 120, 116];
+  d = [119, 114, 97, 112, 45, 111, 107];
+  tar = arc_tar_encode([p], [0], [d]);
+  tgz = arc_cd_gzip_encode(tar[1]);
+  txz = arc_xz_encode(tar[1]);
+  r1 = arc_tar_decode_auto(tgz, 65536, 16, 100);
+  r2 = arc_tar_decode_auto(txz, 65536, 16, 100);
+  if tar[0] == 0 && r1.err == 0 && r1.entries.len == 1 && r2.err == 0 && r2.entries.len == 1 { 42 } else { 0 }
 };

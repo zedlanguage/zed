@@ -1,80 +1,91 @@
-// Pure-Zed R7-03b Auto-Split RPC Keypath Cut & Loopback Equivalence Verifier
-// (`zed/bootstrap_full/compiler/rpc_split.zed`).
-// Reconciles `crates/zed-driver/src/rpc_split*`.
+//! Pure-Zed R7-03b Auto-Split RPC Keypath Cut & Loopback Equivalence Verifier
+//! (`zed/bootstrap_full/compiler/rpc_split.zed`).
+//! Reconciles `crates/zed-driver/src/rpc_split*`.
 
 local rpc7_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> -1;
 
 local rpc7_contains(xs: [int], v: int) -> bool = {
-    local lp = loop i {
-        while i < xs.len;
-        initial hit = false;
-        hit' = hit || rpc7_g(xs, i) == v;
-    };
-    lp.hit
+  lp = loop i {
+    while i < xs.len;
+    initial .hit = false;
+    hit' = hit || rpc7_g(xs, i) == v;
+  };
+  lp.hit
 };
 
+/// Data record for the RPC cut-plan (`Rpc7Endpoint`).
 struct Rpc7Endpoint {
-    endpoint_id: int,
-    keypath_hash: int,
-    has_secret_payload: bool,
-    sanitized: bool,
-    local_result_hash: int,
-    remote_result_hash: int,
-    frame_bytes: int,
+  endpoint_id: int,
+  keypath_hash: int,
+  has_secret_payload: bool,
+  sanitized: bool,
+  local_result_hash: int,
+  remote_result_hash: int,
+  frame_bytes: int,
 }
 
-// Fail-closed auto-split RPC cut & loopback parity verifier:
-// 0=OK, 1=empty endpoint table, 2=zero/negative/duplicate endpoint_id or keypath_hash,
-// 3=unsanitized `#secret` payload crossing client/server cut,
-// 4=client-server loopback divergence (`local != remote`), 5=frame budget overflow.
+/// Fail-closed auto-split RPC cut & loopback parity verifier:
+/// 0=OK, 1=empty endpoint table, 2=zero/negative/duplicate endpoint_id or keypath_hash,
+/// 3=unsanitized `#secret` payload crossing client/server cut,
+/// 4=client-server loopback divergence (`local != remote`), 5=frame budget overflow.
 rpc7_verify_cut_plan(eps: [Rpc7Endpoint], max_frame_bytes: int) -> (bool, int, int) =
-    if eps.len <= 0 || max_frame_bytes <= 0 { (false, 1, 0) }
-    else {
-        local dflt = Rpc7Endpoint(
-            endpoint_id: -1, keypath_hash: 0, has_secret_payload: false, sanitized: false,
-            local_result_hash: 0, remote_result_hash: 0, frame_bytes: 0,
-        );
-        local lp = loop i {
-            while i < eps.len;
-            initial err = 0;
-            initial acc = 2166136261;
-            initial seen_ids: [int] = [];
-            initial seen_kps: [int] = [];
-            local e = eps[i] else #outOfBounds -> dflt;
-            local dup = rpc7_contains(seen_ids, e.endpoint_id) || rpc7_contains(seen_kps, e.keypath_hash);
-            local step_err = if e.endpoint_id < 0 || e.keypath_hash <= 0 || dup { 2 }
-                else if e.has_secret_payload && !e.sanitized { 3 }
-                else if e.local_result_hash != e.remote_result_hash { 4 }
-                else if e.frame_bytes <= 0 || e.frame_bytes > max_frame_bytes { 5 }
-                else { 0 };
-            local mix_in = bitAnd(bitXor(acc, bitAnd(e.keypath_hash, 2147483647) + bitAnd(e.local_result_hash, 2147483647)), 2147483647);
-            err' = if err == 0 { step_err } else { err };
-            seen_ids' = if err == 0 && step_err == 0 { seen_ids.push(e.endpoint_id) } else { seen_ids };
-            seen_kps' = if err == 0 && step_err == 0 { seen_kps.push(e.keypath_hash) } else { seen_kps };
-            acc' = bitAnd(mix_in * 16777619, 2147483647);
-        };
-        (lp.err == 0, lp.err, lp.acc)
+  if eps.len <= 0 || max_frame_bytes <= 0 { (false, 1, 0) }
+  else {
+    dflt = Rpc7Endpoint(
+      endpoint_id: -1, keypath_hash: 0, has_secret_payload: false, sanitized: false,
+      local_result_hash: 0, remote_result_hash: 0, frame_bytes: 0,
+    );
+    lp = loop i {
+      while i < eps.len;
+      initial .err = 0;
+      initial .acc = 2166136261;
+      initial .seen_ids: [int] = [];
+      initial .seen_kps: [int] = [];
+      e = eps[i] else #outOfBounds -> dflt;
+      dup = rpc7_contains(seen_ids, e.endpoint_id) || rpc7_contains(seen_kps, e.keypath_hash);
+      step_err = if e.endpoint_id < 0 || e.keypath_hash <= 0 || dup { 2 }
+        else if e.has_secret_payload && !e.sanitized { 3 }
+        else if e.local_result_hash != e.remote_result_hash { 4 }
+        else if e.frame_bytes <= 0 || e.frame_bytes > max_frame_bytes { 5 }
+        else { 0 };
+      mix_in = bitAnd(bitXor(acc, bitAnd(e.keypath_hash, 2147483647) + bitAnd(e.local_result_hash,
+        2147483647)), 2147483647);
+      err' = if err == 0 { step_err } else { err };
+      seen_ids' = if err == 0 && step_err == 0 { seen_ids.push(e.endpoint_id) } else { seen_ids };
+      seen_kps' = if err == 0 && step_err == 0 { seen_kps.push(e.keypath_hash) } else { seen_kps };
+      acc' = bitAnd(mix_in * 16777619, 2147483647);
     };
+    (lp.err == 0, lp.err, lp.acc)
+  };
 
+/// Runs the standalone self-check suite for the RPC partition and cut-plan verifier returning `int`.
 rpc7_self_check() -> int = {
-    local e0 = Rpc7Endpoint(endpoint_id: 1, keypath_hash: 7101, has_secret_payload: false, sanitized: true, local_result_hash: 4242, remote_result_hash: 4242, frame_bytes: 128);
-    local e1 = Rpc7Endpoint(endpoint_id: 2, keypath_hash: 9000000000000000000, has_secret_payload: true, sanitized: true, local_result_hash: 8000000000000000000, remote_result_hash: 8000000000000000000, frame_bytes: 256);
-    local e_dupid = Rpc7Endpoint(endpoint_id: 1, keypath_hash: 7299, has_secret_payload: false, sanitized: true, local_result_hash: 11, remote_result_hash: 11, frame_bytes: 64);
-    local e_dupkp = Rpc7Endpoint(endpoint_id: 9, keypath_hash: 7101, has_secret_payload: false, sanitized: true, local_result_hash: 11, remote_result_hash: 11, frame_bytes: 64);
-    local e_sec = Rpc7Endpoint(endpoint_id: 3, keypath_hash: 7303, has_secret_payload: true, sanitized: false, local_result_hash: 11, remote_result_hash: 11, frame_bytes: 64);
-    local e_div = Rpc7Endpoint(endpoint_id: 4, keypath_hash: 7404, has_secret_payload: false, sanitized: true, local_result_hash: 11, remote_result_hash: 12, frame_bytes: 64);
-    local e_big = Rpc7Endpoint(endpoint_id: 5, keypath_hash: 7505, has_secret_payload: false, sanitized: true, local_result_hash: 11, remote_result_hash: 11, frame_bytes: 9999);
-    local r0 = rpc7_verify_cut_plan([e0, e1], 4096);
-    local r_dup_id = rpc7_verify_cut_plan([e0, e_dupid], 4096);
-    local r_dup_kp = rpc7_verify_cut_plan([e0, e_dupkp], 4096);
-    local r_sec = rpc7_verify_cut_plan([e0, e_sec], 4096);
-    local r_div = rpc7_verify_cut_plan([e0, e_div], 4096);
-    local r_big = rpc7_verify_cut_plan([e0, e_big], 4096);
-    local ok = r0[0] && r0[1] == 0 && r0[2] > 0
-        && !r_dup_id[0] && r_dup_id[1] == 2
-        && !r_dup_kp[0] && r_dup_kp[1] == 2
-        && !r_sec[0] && r_sec[1] == 3
-        && !r_div[0] && r_div[1] == 4
-        && !r_big[0] && r_big[1] == 5;
-    if ok { 1 } else { 0 }
+  e0 = Rpc7Endpoint(endpoint_id: 1, keypath_hash: 7101, has_secret_payload: false, sanitized: true,
+    local_result_hash: 4242, remote_result_hash: 4242, frame_bytes: 128);
+  e1 = Rpc7Endpoint(endpoint_id: 2, keypath_hash: 9000000000000000000, has_secret_payload: true,
+    sanitized: true, local_result_hash: 8000000000000000000, remote_result_hash: 8000000000000000000,
+    frame_bytes: 256);
+  e_dupid = Rpc7Endpoint(endpoint_id: 1, keypath_hash: 7299, has_secret_payload: false, sanitized: true,
+    local_result_hash: 11, remote_result_hash: 11, frame_bytes: 64);
+  e_dupkp = Rpc7Endpoint(endpoint_id: 9, keypath_hash: 7101, has_secret_payload: false, sanitized: true,
+    local_result_hash: 11, remote_result_hash: 11, frame_bytes: 64);
+  e_sec = Rpc7Endpoint(endpoint_id: 3, keypath_hash: 7303, has_secret_payload: true, sanitized: false,
+    local_result_hash: 11, remote_result_hash: 11, frame_bytes: 64);
+  e_div = Rpc7Endpoint(endpoint_id: 4, keypath_hash: 7404, has_secret_payload: false, sanitized: true,
+    local_result_hash: 11, remote_result_hash: 12, frame_bytes: 64);
+  e_big = Rpc7Endpoint(endpoint_id: 5, keypath_hash: 7505, has_secret_payload: false, sanitized: true,
+    local_result_hash: 11, remote_result_hash: 11, frame_bytes: 9999);
+  r0 = rpc7_verify_cut_plan([e0, e1], 4096);
+  r_dup_id = rpc7_verify_cut_plan([e0, e_dupid], 4096);
+  r_dup_kp = rpc7_verify_cut_plan([e0, e_dupkp], 4096);
+  r_sec = rpc7_verify_cut_plan([e0, e_sec], 4096);
+  r_div = rpc7_verify_cut_plan([e0, e_div], 4096);
+  r_big = rpc7_verify_cut_plan([e0, e_big], 4096);
+  ok = r0[0] && r0[1] == 0 && r0[2] > 0
+    && !r_dup_id[0] && r_dup_id[1] == 2
+    && !r_dup_kp[0] && r_dup_kp[1] == 2
+    && !r_sec[0] && r_sec[1] == 3
+    && !r_div[0] && r_div[1] == 4
+    && !r_big[0] && r_big[1] == 5;
+  if ok { 1 } else { 0 }
 };

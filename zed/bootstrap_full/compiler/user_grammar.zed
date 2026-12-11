@@ -1,116 +1,150 @@
-// Pure-Zed R7-03b User Grammar, Binary Bitfield & Packrat Memoization Verifier
-// (`zed/bootstrap_full/compiler/user_grammar.zed`).
-// Reconciles `crates/zed-syntax/src/user_grammar*` alongside `libzed/src/peg.zed`.
+//! Pure-Zed R7-03b User Grammar, Binary Bitfield & Packrat Memoization Verifier
+//! (`zed/bootstrap_full/compiler/user_grammar.zed`). Reconciles `crates/zed-syntax/src/user_grammar*`
+//! alongside `libzed/src/peg.zed`.
 
 local ug_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 
+/// Data record for the user-grammar (`UgChoiceArm`).
 struct UgChoiceArm {
-    first_mask: int,
-    nullable: bool,
-    skip_ws: bool,
-    has_ident_then_lit: bool,
-    hint_disjoint: bool,
+  first_mask: int,
+  nullable: bool,
+  skip_ws: bool,
+  has_ident_then_lit: bool,
+  hint_disjoint: bool,
 }
 
-struct UgBitFieldSpec {
-    width: int,
-    signed: bool,
+/// Data record for the user-grammar carrying ug bit field spec (`width`, `signed`, `arms`, `first_mask`).
+struct UgBitFieldSpec { width: int, signed: bool }
+
+/// Verifies ordered choice disjointness (fail-closed): 0=OK, 1=invalid width/arm count, 2=nullable earlier
+/// arm
+/// shadows later arm, 3=overlapping first-sets without verified structural disjointness,
+/// 4=whitespace-skipping
+/// token-then-literal ambiguity.
+ug_verify_choice_disjoint(arms: [UgChoiceArm]) -> int = if arms.len <= 0 { 1 } else {
+  dflt = UgChoiceArm(
+    first_mask: 0,
+    nullable: false,
+    skip_ws: false,
+    has_ident_then_lit: false,
+    hint_disjoint: false,
+  );
+  lp = loop i {
+    while i < arms.len;
+    initial .err = 0;
+    initial .seen_mask = 0;
+    initial .seen_ws_ident = false;
+    initial .seen_nullable = false;
+    a = arms[i] else #outOfBounds -> dflt;
+    overlap = bitAnd(seen_mask, a.first_mask) != 0;
+    ws_clash = seen_ws_ident && a.skip_ws && a.has_ident_then_lit && !a.hint_disjoint;
+    step_err = if seen_nullable { 2 } else if ws_clash { 4 } else if overlap && !a.hint_disjoint { 3 } else {
+      0
+    };
+    err' = if err == 0 { step_err } else { err };
+    seen_mask' = bitOr(seen_mask, a.first_mask);
+    seen_ws_ident' = seen_ws_ident || a.skip_ws && a.has_ident_then_lit;
+    seen_nullable' = seen_nullable || a.nullable;
+  };
+  lp.err
+};
+
+/// Two's-complement bitfield bounds check & encoding (`1 <= width <= 31`). Returns `(ok, encoded_raw)`.
+ug_encode_bits(spec: UgBitFieldSpec, val: int) -> (bool, int) = if spec.width <= 0 || spec.width > 31 {
+  (false, 0)
+} else if spec.signed {
+  half = shl(1, abs(spec.width - 1));
+  mask = shl(1, abs(spec.width)) - 1;
+  if val < 0 - half || val >= half { (false, 0) } else { (true, bitAnd(val, mask)) }
+} else {
+  lim = shl(1, abs(spec.width));
+  if val < 0 || val >= lim { (false, 0) } else { (true, val) }
+};
+
+/// Exact two's-complement sign-extending bitfield decoder (`1 <= width <= 31`).
+ug_decode_bits(spec: UgBitFieldSpec, raw: int) -> (bool, int) = if spec.width <= 0 || spec.width > 31 {
+  (false, 0)
+} else {
+  mask = shl(1, abs(spec.width)) - 1;
+  v = bitAnd(raw, mask);
+  if !spec.signed { (true, v) } else {
+    sign_bit = shl(1, abs(spec.width - 1));
+    if bitAnd(v, sign_bit) != 0 { (true, v - shl(1, abs(spec.width))) } else { (true, v) }
+  }
+};
+
+/// Enforces Packrat memoization on recursive ZeroOrMore/OneOrMore/Sep repetitions to eliminate exponential
+/// backtracking (`0=OK`, `1=unmemoized recursive repetition`).
+ug_verify_packrat_memo(is_repeat: [int], is_recursive: [int], use_memo: [int]) -> int {
+  n = is_repeat.len;
+  if is_recursive.len != n || use_memo.len != n { 2 } else {
+    lp = loop i {
+      while i < n;
+      initial .err = 0;
+      bad = ug_g(is_repeat, i) != 0 && ug_g(is_recursive, i) != 0 && ug_g(use_memo, i) == 0;
+      err' = if err == 0 && bad { 1 } else { err };
+    };
+    lp.err
+  }
 }
 
-// Verifies ordered choice disjointness (fail-closed):
-// 0=OK, 1=invalid width/arm count, 2=nullable earlier arm shadows later arm,
-// 3=overlapping first-sets without verified structural disjointness,
-// 4=whitespace-skipping token-then-literal ambiguity.
-ug_verify_choice_disjoint(arms: [UgChoiceArm]) -> int =
-    if arms.len <= 0 { 1 }
-    else {
-        local dflt = UgChoiceArm(first_mask: 0, nullable: false, skip_ws: false, has_ident_then_lit: false, hint_disjoint: false);
-        local lp = loop i {
-            while i < arms.len;
-            initial err = 0;
-            initial seen_mask = 0;
-            initial seen_ws_ident = false;
-            initial seen_nullable = false;
-            local a = arms[i] else #outOfBounds -> dflt;
-            local overlap = bitAnd(seen_mask, a.first_mask) != 0;
-            local ws_clash = seen_ws_ident && a.skip_ws && a.has_ident_then_lit && !a.hint_disjoint;
-            local step_err = if seen_nullable { 2 }
-                else if ws_clash { 4 }
-                else if overlap && !a.hint_disjoint { 3 }
-                else { 0 };
-            err' = if err == 0 { step_err } else { err };
-            seen_mask' = bitOr(seen_mask, a.first_mask);
-            seen_ws_ident' = seen_ws_ident || (a.skip_ws && a.has_ident_then_lit);
-            seen_nullable' = seen_nullable || a.nullable;
-        };
-        lp.err
-    };
-
-// Two's-complement bitfield bounds check & encoding (`1 <= width <= 31`).
-// Returns `(ok, encoded_raw)`.
-ug_encode_bits(spec: UgBitFieldSpec, val: int) -> (bool, int) =
-    if spec.width <= 0 || spec.width > 31 { (false, 0) }
-    else if spec.signed {
-        local half = shl(1, abs(spec.width - 1));
-        local mask = shl(1, abs(spec.width)) - 1;
-        if val < 0 - half || val >= half { (false, 0) }
-        else { (true, bitAnd(val, mask)) }
-    } else {
-        local lim = shl(1, abs(spec.width));
-        if val < 0 || val >= lim { (false, 0) }
-        else { (true, val) }
-    };
-
-// Exact two's-complement sign-extending bitfield decoder (`1 <= width <= 31`).
-ug_decode_bits(spec: UgBitFieldSpec, raw: int) -> (bool, int) =
-    if spec.width <= 0 || spec.width > 31 { (false, 0) }
-    else {
-        local mask = shl(1, abs(spec.width)) - 1;
-        local v = bitAnd(raw, mask);
-        if !spec.signed { (true, v) }
-        else {
-            local sign_bit = shl(1, abs(spec.width - 1));
-            if bitAnd(v, sign_bit) != 0 { (true, v - shl(1, abs(spec.width))) }
-            else { (true, v) }
-        }
-    };
-
-// Enforces Packrat memoization on recursive ZeroOrMore/OneOrMore/Sep repetitions
-// to eliminate exponential backtracking (`0=OK`, `1=unmemoized recursive repetition`).
-ug_verify_packrat_memo(is_repeat: [int], is_recursive: [int], use_memo: [int]) -> int = {
-    local n = is_repeat.len;
-    if is_recursive.len != n || use_memo.len != n { 2 }
-    else {
-        local lp = loop i {
-            while i < n;
-            initial err = 0;
-            local bad = ug_g(is_repeat, i) != 0 && ug_g(is_recursive, i) != 0 && ug_g(use_memo, i) == 0;
-            err' = if err == 0 && bad { 1 } else { err };
-        };
-        lp.err
-    }
-};
-
-ug_self_check() -> int = {
-    local a0 = UgChoiceArm(first_mask: 3, nullable: false, skip_ws: true, has_ident_then_lit: false, hint_disjoint: false);
-    local a1 = UgChoiceArm(first_mask: 12, nullable: false, skip_ws: true, has_ident_then_lit: false, hint_disjoint: false);
-    local a_null = UgChoiceArm(first_mask: 1, nullable: true, skip_ws: false, has_ident_then_lit: false, hint_disjoint: false);
-    local a_ov = UgChoiceArm(first_mask: 2, nullable: false, skip_ws: false, has_ident_then_lit: false, hint_disjoint: false);
-    local a_ws = UgChoiceArm(first_mask: 16, nullable: false, skip_ws: true, has_ident_then_lit: true, hint_disjoint: false);
-    local s8 = UgBitFieldSpec(width: 8, signed: true);
-    local u4 = UgBitFieldSpec(width: 4, signed: false);
-    local enc_neg = ug_encode_bits(s8, -1);
-    local dec_neg = ug_decode_bits(s8, enc_neg[1]);
-    local enc_oob = ug_encode_bits(s8, 128);
-    local enc_u = ug_encode_bits(u4, 15);
-    local dec_u = ug_decode_bits(u4, enc_u[1]);
-    local ok = ug_verify_choice_disjoint([a0, a1]) == 0
-        && ug_verify_choice_disjoint([a_null, a1]) == 2
-        && ug_verify_choice_disjoint([a0, a_ov]) == 3
-        && ug_verify_choice_disjoint([a_ws, a_ws]) == 4
-        && enc_neg[0] && enc_neg[1] == 255 && dec_neg[0] && dec_neg[1] == -1
-        && !enc_oob[0] && enc_u[0] && dec_u[0] && dec_u[1] == 15
-        && ug_verify_packrat_memo([1, 0, 1], [1, 1, 0], [1, 0, 0]) == 0
-        && ug_verify_packrat_memo([1, 1], [1, 1], [1, 0]) == 1;
-    if ok { 1 } else { 0 }
-};
+/// Executes `self check` in the user-grammar PEG disjointness and bitfield codec returning `int`.
+ug_self_check() -> int {
+  a0 = UgChoiceArm(
+    first_mask: 3,
+    nullable: false,
+    skip_ws: true,
+    has_ident_then_lit: false,
+    hint_disjoint: false,
+  );
+  a1 = UgChoiceArm(
+    first_mask: 12,
+    nullable: false,
+    skip_ws: true,
+    has_ident_then_lit: false,
+    hint_disjoint: false,
+  );
+  a_null = UgChoiceArm(
+    first_mask: 1,
+    nullable: true,
+    skip_ws: false,
+    has_ident_then_lit: false,
+    hint_disjoint: false,
+  );
+  a_ov = UgChoiceArm(
+    first_mask: 2,
+    nullable: false,
+    skip_ws: false,
+    has_ident_then_lit: false,
+    hint_disjoint: false,
+  );
+  a_ws = UgChoiceArm(
+    first_mask: 16,
+    nullable: false,
+    skip_ws: true,
+    has_ident_then_lit: true,
+    hint_disjoint: false,
+  );
+  s8 = UgBitFieldSpec(width: 8, signed: true);
+  u4 = UgBitFieldSpec(width: 4, signed: false);
+  enc_neg = ug_encode_bits(s8, -1);
+  dec_neg = ug_decode_bits(s8, enc_neg[1]);
+  enc_oob = ug_encode_bits(s8, 128);
+  enc_u = ug_encode_bits(u4, 15);
+  dec_u = ug_decode_bits(u4, enc_u[1]);
+  ok = ug_verify_choice_disjoint([a0, a1]) == 0
+    && ug_verify_choice_disjoint([a_null, a1]) == 2
+    && ug_verify_choice_disjoint([a0, a_ov]) == 3
+    && ug_verify_choice_disjoint([a_ws, a_ws]) == 4
+    && enc_neg[0]
+    && enc_neg[1] == 255
+    && dec_neg[0]
+    && dec_neg[1] == -1
+    && !enc_oob[0]
+    && enc_u[0]
+    && dec_u[0]
+    && dec_u[1] == 15
+    && ug_verify_packrat_memo([1, 0, 1], [1, 1, 0], [1, 0, 0]) == 0
+    && ug_verify_packrat_memo([1, 1], [1, 1], [1, 0]) == 1;
+  if ok { 1 } else { 0 }
+}

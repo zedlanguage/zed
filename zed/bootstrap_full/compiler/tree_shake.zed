@@ -1,489 +1,500 @@
-// Standalone zero-import mirror of iterative `O(V + E)` post-specialization
-// IR tree-shaking (`zed/bootstrap_full/compiler/tree_shake.zed`) matching
-// `zed/compiler/tree_shake.zed` and Rust `zed-{zir,check,stage,codegen}`.
-// Policies: 0=EntryAndExported, 1=EntryAndExplicitExports, 2=Explicit.
-// Kinds: 0=Const, 1=Str, 2=Prim, 3=ApplyDirect, 6=Gamma, 9=ParBool,
-// 12=PatchDynamic, 13=EquivDispatch, 15=Return.
-// Errors: 0=ok, 1=entry, 2=func, 3=region, 4=node, 5=const, 6=str, 7=equiv, 8=pool, 9=policy.
-
+//! Standalone zero-import mirror of iterative `O(V + E)` post-specialization
+//! IR tree-shaking (`zed/bootstrap_full/compiler/tree_shake.zed`) matching
+//! `zed/compiler/tree_shake.zed` and Rust `zed-{zir,check,stage,codegen}`.
+//! Policies: 0=EntryAndExported, 1=EntryAndExplicitExports, 2=Explicit.
+//! Kinds: 0=Const, 1=Str, 2=Prim, 3=ApplyDirect, 6=Gamma, 9=ParBool,
+//! 12=PatchDynamic, 13=EquivDispatch, 15=Return.
+//! Errors: 0=ok, 1=entry, 2=func, 3=region, 4=node, 5=const, 6=str, 7=equiv, 8=pool, 9=policy.
+/// Data record for the bootstrap IR tree-shaker (`BsTsFunc`).
 struct BsTsFunc {
-    name_id: int, body_region: int, exported: bool,
-    explicit_export: bool, cryptosafe: bool, is_spec_clone: bool,
+  name_id: int, body_region: int, exported: bool,
+  explicit_export: bool, cryptosafe: bool, is_spec_clone: bool,
 }
+/// Data record for the bootstrap IR tree-shaker (`BsTsRegion`).
 struct BsTsRegion { kind: int, node_start: int, node_end: int, pruned_branch: bool }
+/// Data record for the bootstrap IR tree-shaker (`BsTsNode`).
 struct BsTsNode {
-    region: int, kind: int, target: int, child_start: int, child_len: int, full_scan: bool,
+  region: int, kind: int, target: int, child_start: int, child_len: int, full_scan: bool,
 }
+/// Data record for the bootstrap IR tree-shaker (`BsTsEquivArm`).
 struct BsTsEquivArm { equiv_id: int, arm_func: int, live_selected: bool }
+/// Data record for the bootstrap IR tree-shaker (`BsTsModule`).
 struct BsTsModule {
-    entry: int, funcs: [BsTsFunc], regions: [BsTsRegion], nodes: [BsTsNode],
-    child_regions: [int], child_dead: [bool], const_pool: [int], str_pool: [int],
-    equiv_off: [int], equiv_arms: [BsTsEquivArm],
+  entry: int, funcs: [BsTsFunc], regions: [BsTsRegion], nodes: [BsTsNode],
+  child_regions: [int], child_dead: [bool], const_pool: [int], str_pool: [int],
+  equiv_off: [int], equiv_arms: [BsTsEquivArm],
 }
+/// Data record for the bootstrap IR tree-shaker (`BsTsStats`).
 struct BsTsStats {
-    funcs_before: int, funcs_after: int, funcs_removed: int, regions_removed: int,
-    nodes_removed: int, consts_removed: int, strs_removed: int, equivs_removed: int,
-    kept_all_fallback: bool, func_remap: [int], region_remap: [int], node_remap: [int],
-    const_remap: [int], str_remap: [int], equiv_remap: [int],
+  funcs_before: int, funcs_after: int, funcs_removed: int, regions_removed: int,
+  nodes_removed: int, consts_removed: int, strs_removed: int, equivs_removed: int,
+  kept_all_fallback: bool, func_remap: [int], region_remap: [int], node_remap: [int],
+  const_remap: [int], str_remap: [int], equiv_remap: [int],
 }
+/// Data record for the bootstrap IR tree-shaker (`BsTsShakeResult`).
 struct BsTsShakeResult {
-    ok: bool, err_code: int, bad_id: int, module: BsTsModule, stats: BsTsStats, digest: int,
+  ok: bool, err_code: int, bad_id: int, module: BsTsModule, stats: BsTsStats, digest: int,
 }
+/// Data record for the bootstrap IR tree-shaker (`BsTsWork`).
 struct BsTsWork {
-    err_code: int, bad_id: int, f_live: [bool], r_live: [bool], n_live: [bool],
-    c_live: [bool], s_live: [bool], eg_live: [bool], e_live: [bool],
-    live_f: int, live_r: int, live_n: int, live_c: int, live_s: int,
-    live_eg: int, live_e: int, skip_dead: int, saw_pruned: bool, f_q: [int], f_head: int,
+  err_code: int, bad_id: int, f_live: [bool], r_live: [bool], n_live: [bool],
+  c_live: [bool], s_live: [bool], eg_live: [bool], e_live: [bool],
+  live_f: int, live_r: int, live_n: int, live_c: int, live_s: int,
+  live_eg: int, live_e: int, skip_dead: int, saw_pruned: bool, f_q: [int], f_head: int,
 }
-
 // --- Perceus-Unique Standalone Array & Sentinel Helpers ---
-
 local bts_gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> d;
 local bts_gb(xs: [bool], i: int, d: bool) -> bool = xs[i] else #outOfBounds -> d;
 local bts_fill_b(n: int, v: bool) -> [bool] =
-    loop i { while i < n; initial o: [bool] = []; o' = o.push(v); }.o;
-local bts_iota(n: int) -> [int] = loop i { while i < n; initial o: [int] = []; o' = o.push(i); }.o;
+  loop i { while i < n; initial .o: [bool] = []; o' = o.push(v); }.o;
+local bts_iota(n: int) -> [int] = loop i { while i < n; initial .o: [int] = []; o' = o.push(i); }.o;
 local bts_sb(xs: [bool], i: int, v: bool) -> [bool] =
-    if i >= 0 && i < xs.len { xs.set(i, v) else #outOfBounds -> bts_fill_b(0, false) } else { xs };
+  if i >= 0 && i < xs.len { xs.set(i, v) else #outOfBounds -> bts_fill_b(0, false) } else { xs };
 local bts_mix(h: int, x: int) -> int =
-    bitAnd((bitXor(h, x) * 16777619) + 1469598103, 2147483647);
-
+  bitAnd((bitXor(h, x) * 16777619) + 1469598103, 2147483647);
 local bts_efn() -> BsTsFunc = BsTsFunc(
-    name_id: -1, body_region: -1, exported: false,
-    explicit_export: false, cryptosafe: false, is_spec_clone: false,
+  name_id: -1, body_region: -1, exported: false,
+  explicit_export: false, cryptosafe: false, is_spec_clone: false,
 );
 local bts_ereg() -> BsTsRegion = BsTsRegion(kind: 0, node_start: 0, node_end: 0, pruned_branch: false);
 local bts_end() -> BsTsNode =
-    BsTsNode(region: -1, kind: 2, target: -1, child_start: 0, child_len: 0, full_scan: false);
+  BsTsNode(region: -1, kind: 2, target: -1, child_start: 0, child_len: 0, full_scan: false);
 local bts_eeq() -> BsTsEquivArm = BsTsEquivArm(equiv_id: -1, arm_func: -1, live_selected: false);
 local bts_emod() -> BsTsModule = BsTsModule(
-    entry: -1, funcs: [], regions: [], nodes: [], child_regions: [],
-    child_dead: [], const_pool: [], str_pool: [], equiv_off: [], equiv_arms: [],
+  entry: -1, funcs: [], regions: [], nodes: [], child_regions: [],
+  child_dead: [], const_pool: [], str_pool: [], equiv_off: [], equiv_arms: [],
 );
 local bts_gcount(m: BsTsModule) -> int = if m.equiv_off.len > 1 { m.equiv_off.len - 1 } else { 0 };
 
 // --- O(1) Queries, Structural Digest & Independent Validation ---
 
+/// Executes `is reachable` on [func_remap], [fid] in the bootstrap IR tree-shaker returning `bool`.
 bs_ts_is_reachable(func_remap: [int], fid: int) -> bool =
-    fid >= 0 && fid < func_remap.len && bts_gi(func_remap, fid, -1) >= 0;
+  fid >= 0 && fid < func_remap.len && bts_gi(func_remap, fid, -1) >= 0;
+/// Executes `remapped func` on [func_remap], [fid] in the bootstrap IR tree-shaker returning `int`.
 bs_ts_remapped_func(func_remap: [int], fid: int) -> int =
-    if fid < 0 || fid >= func_remap.len { -1 } else { bts_gi(func_remap, fid, -1) };
+  if fid < 0 || fid >= func_remap.len { -1 } else { bts_gi(func_remap, fid, -1) };
 
 local bts_id_stats(m: BsTsModule, kept_fb: bool) -> BsTsStats = BsTsStats(
-    funcs_before: m.funcs.len, funcs_after: m.funcs.len, funcs_removed: 0, regions_removed: 0,
-    nodes_removed: 0, consts_removed: 0, strs_removed: 0, equivs_removed: 0,
-    kept_all_fallback: kept_fb, func_remap: bts_iota(m.funcs.len),
-    region_remap: bts_iota(m.regions.len), node_remap: bts_iota(m.nodes.len),
-    const_remap: bts_iota(m.const_pool.len), str_remap: bts_iota(m.str_pool.len),
-    equiv_remap: bts_iota(m.equiv_arms.len),
+  funcs_before: m.funcs.len, funcs_after: m.funcs.len, funcs_removed: 0, regions_removed: 0,
+  nodes_removed: 0, consts_removed: 0, strs_removed: 0, equivs_removed: 0,
+  kept_all_fallback: kept_fb, func_remap: bts_iota(m.funcs.len),
+  region_remap: bts_iota(m.regions.len), node_remap: bts_iota(m.nodes.len),
+  const_remap: bts_iota(m.const_pool.len), str_remap: bts_iota(m.str_pool.len),
+  equiv_remap: bts_iota(m.equiv_arms.len),
 );
 
 local bts_err_res(code: int, bad: int) -> BsTsShakeResult = BsTsShakeResult(
-    ok: false, err_code: code, bad_id: bad,
-    module: bts_emod(), stats: bts_id_stats(bts_emod(), false), digest: 0,
+  ok: false, err_code: code, bad_id: bad,
+  module: bts_emod(), stats: bts_id_stats(bts_emod(), false), digest: 0,
 );
 
+/// Executes `module digest` on [m] in the bootstrap IR tree-shaker returning `int`.
 bs_ts_module_digest(m: BsTsModule) -> int = {
-    local h1 = loop i {
-        while i < m.funcs.len;
-        initial h = bts_mix(bts_mix(216613626, m.entry + 17), m.funcs.len);
-        local f = m.funcs[i] else #outOfBounds -> bts_efn();
-        local fl = (if f.exported { 1 } else { 0 }) + (if f.explicit_export { 2 } else { 0 })
-            + (if f.cryptosafe { 4 } else { 0 }) + (if f.is_spec_clone { 8 } else { 0 });
-        h' = bts_mix(bts_mix(bts_mix(h, f.name_id), f.body_region), fl);
-    }.h;
-    local h2 = loop i {
-        while i < m.nodes.len; initial h = bts_mix(h1, m.nodes.len);
-        local n = m.nodes[i] else #outOfBounds -> bts_end();
-        h' = bts_mix(bts_mix(bts_mix(h, n.region), n.kind), n.target);
-    }.h;
-    local h3 = loop i { while i < m.const_pool.len; initial h = bts_mix(h2, m.const_pool.len);
-        h' = bts_mix(h, bts_gi(m.const_pool, i, 0)); }.h;
-    local h4 = loop i { while i < m.str_pool.len; initial h = bts_mix(h3, m.str_pool.len);
-        h' = bts_mix(h, bts_gi(m.str_pool, i, 0)); }.h;
-    loop i { while i < m.equiv_arms.len; initial h = bts_mix(h4, m.equiv_arms.len);
-        local ea = m.equiv_arms[i] else #outOfBounds -> bts_eeq();
-        h' = bts_mix(bts_mix(h, ea.equiv_id), ea.arm_func); }.h
+  h1 = loop i {
+    while i < m.funcs.len;
+    initial .h = bts_mix(bts_mix(216613626, m.entry + 17), m.funcs.len);
+    f = m.funcs[i] else #outOfBounds -> bts_efn();
+    fl = (if f.exported { 1 } else { 0 }) + (if f.explicit_export { 2 } else { 0 })
+      + (if f.cryptosafe { 4 } else { 0 }) + (if f.is_spec_clone { 8 } else { 0 });
+    h' = bts_mix(bts_mix(bts_mix(h, f.name_id), f.body_region), fl);
+  }.h;
+  h2 = loop i {
+    while i < m.nodes.len; initial .h = bts_mix(h1, m.nodes.len);
+    n = m.nodes[i] else #outOfBounds -> bts_end();
+    h' = bts_mix(bts_mix(bts_mix(h, n.region), n.kind), n.target);
+  }.h;
+  h3 = loop i { while i < m.const_pool.len; initial .h = bts_mix(h2, m.const_pool.len);
+    h' = bts_mix(h, bts_gi(m.const_pool, i, 0)); }.h;
+  h4 = loop i { while i < m.str_pool.len; initial .h = bts_mix(h3, m.str_pool.len);
+    h' = bts_mix(h, bts_gi(m.str_pool, i, 0)); }.h;
+  loop i { while i < m.equiv_arms.len; initial .h = bts_mix(h4, m.equiv_arms.len);
+    ea = m.equiv_arms[i] else #outOfBounds -> bts_eeq();
+    h' = bts_mix(bts_mix(h, ea.equiv_id), ea.arm_func); }.h
 };
 
 local bts_top_bounds(m: BsTsModule) -> (int, int) =
-    if m.entry != -1 && (m.entry < 0 || m.entry >= m.funcs.len) { (1, m.entry) }
-    else if m.child_dead.len != 0 && m.child_dead.len != m.child_regions.len { (8, m.child_dead.len) }
-    else if (m.equiv_off.len == 0 || m.equiv_off.len == 1) && m.equiv_arms.len != 0 {
-        (7, m.equiv_arms.len)
-    } else if m.equiv_off.len > 0 && (bts_gi(m.equiv_off, 0, -1) != 0
-        || bts_gi(m.equiv_off, m.equiv_off.len - 1, -1) != m.equiv_arms.len)
-    { (7, m.equiv_off.len) } else { (0, -1) };
+  if m.entry != -1 && (m.entry < 0 || m.entry >= m.funcs.len) { (1, m.entry) }
+  else if m.child_dead.len != 0 && m.child_dead.len != m.child_regions.len { (8, m.child_dead.len) }
+  else if (m.equiv_off.len == 0 || m.equiv_off.len == 1) && m.equiv_arms.len != 0 {
+    (7, m.equiv_arms.len)
+  } else if m.equiv_off.len > 0 && (bts_gi(m.equiv_off, 0, -1) != 0
+    || bts_gi(m.equiv_off, m.equiv_off.len - 1, -1) != m.equiv_arms.len)
+  { (7, m.equiv_off.len) } else { (0, -1) };
 
 local bts_val_nodes(m: BsTsModule) -> int = {
-    local gc = bts_gcount(m);
-    local e1 = loop i {
-        initial e = 0; while i < m.nodes.len && e == 0;
-        local n = m.nodes[i] else #outOfBounds -> bts_end();
-        local bc = n.child_start < 0 || n.child_len < 0
-            || n.child_start + n.child_len > m.child_regions.len;
-        local te = if n.kind == 3 || n.kind == 12 {
-            if n.target < 0 || n.target >= m.funcs.len { 2 } else { 0 }
-        } else if n.kind == 0 { if n.target < 0 || n.target >= m.const_pool.len { 5 } else { 0 } }
-        else if n.kind == 1 { if n.target < 0 || n.target >= m.str_pool.len { 6 } else { 0 } }
-        else if n.kind == 13 { if n.target < 0 || n.target >= gc { 7 } else { 0 } } else { 0 };
-        e' = if n.region < 0 || n.region >= m.regions.len { 3 } else if bc { 8 } else { te };
-    }.e;
-    local e2 = if e1 != 0 { e1 } else { loop i {
-        initial e = 0; while i < m.child_regions.len && e == 0;
-        local cr = bts_gi(m.child_regions, i, -1);
-        e' = if cr < 0 || cr >= m.regions.len { 3 } else { 0 };
-    }.e };
-    local e3 = if e2 != 0 { e2 } else { loop i {
-        initial e = 0; while i + 1 < m.equiv_off.len && e == 0;
-        local a = bts_gi(m.equiv_off, i, -1); local b = bts_gi(m.equiv_off, i + 1, -1);
-        e' = if a < 0 || b <= a || b > m.equiv_arms.len { 7 } else { 0 };
-    }.e };
-    if e3 != 0 { e3 } else { loop i {
-        initial e = 0; while i < m.equiv_arms.len && e == 0;
-        local ea = m.equiv_arms[i] else #outOfBounds -> bts_eeq();
-        e' = if ea.arm_func < 0 || ea.arm_func >= m.funcs.len { 7 } else { 0 };
-    }.e }
+  gc = bts_gcount(m);
+  e1 = loop i {
+    initial .e = 0; while i < m.nodes.len && e == 0;
+    n = m.nodes[i] else #outOfBounds -> bts_end();
+    bc = n.child_start < 0 || n.child_len < 0
+      || n.child_start + n.child_len > m.child_regions.len;
+    te = if n.kind == 3 || n.kind == 12 {
+      if n.target < 0 || n.target >= m.funcs.len { 2 } else { 0 }
+    } else if n.kind == 0 { if n.target < 0 || n.target >= m.const_pool.len { 5 } else { 0 } }
+    else if n.kind == 1 { if n.target < 0 || n.target >= m.str_pool.len { 6 } else { 0 } }
+    else if n.kind == 13 { if n.target < 0 || n.target >= gc { 7 } else { 0 } } else { 0 };
+    e' = if n.region < 0 || n.region >= m.regions.len { 3 } else if bc { 8 } else { te };
+  }.e;
+  e2 = if e1 != 0 { e1 } else { loop i {
+    initial .e = 0; while i < m.child_regions.len && e == 0;
+    cr = bts_gi(m.child_regions, i, -1);
+    e' = if cr < 0 || cr >= m.regions.len { 3 } else { 0 };
+  }.e };
+  e3 = if e2 != 0 { e2 } else { loop i {
+    initial .e = 0; while i + 1 < m.equiv_off.len && e == 0;
+    a = bts_gi(m.equiv_off, i, -1); b = bts_gi(m.equiv_off, i + 1, -1);
+    e' = if a < 0 || b <= a || b > m.equiv_arms.len { 7 } else { 0 };
+  }.e };
+  if e3 != 0 { e3 } else { loop i {
+    initial .e = 0; while i < m.equiv_arms.len && e == 0;
+    ea = m.equiv_arms[i] else #outOfBounds -> bts_eeq();
+    e' = if ea.arm_func < 0 || ea.arm_func >= m.funcs.len { 7 } else { 0 };
+  }.e }
 };
 
+/// Executes `check valid` on [m] in the bootstrap IR tree-shaker returning `int`.
 bs_ts_check_valid(m: BsTsModule) -> int = {
-    local tb = bts_top_bounds(m);
-    local fe = if tb[0] != 0 { tb[0] } else { loop i {
-        initial e = 0; while i < m.funcs.len && e == 0;
-        local f = m.funcs[i] else #outOfBounds -> bts_efn();
-        e' = if f.body_region < 0 || f.body_region >= m.regions.len { 3 } else { 0 };
-    }.e };
-    local re = if fe != 0 { fe } else { loop i {
-        initial e = 0; while i < m.regions.len && e == 0;
-        local r = m.regions[i] else #outOfBounds -> bts_ereg();
-        e' = if r.node_start < 0 || r.node_end < r.node_start || r.node_end > m.nodes.len { 4 }
-        else { loop {
-            initial nid = r.node_start; initial oe = 0; while nid < r.node_end && oe == 0;
-            local nd = m.nodes[nid] else #outOfBounds -> bts_end();
-            oe' = if nd.region != i { 3 } else { 0 }; nid' = nid + 1;
-        }.oe };
-    }.e };
-    if re != 0 { re } else { bts_val_nodes(m) }
+  tb = bts_top_bounds(m);
+  fe = if tb[0] != 0 { tb[0] } else { loop i {
+    initial .e = 0; while i < m.funcs.len && e == 0;
+    f = m.funcs[i] else #outOfBounds -> bts_efn();
+    e' = if f.body_region < 0 || f.body_region >= m.regions.len { 3 } else { 0 };
+  }.e };
+  re = if fe != 0 { fe } else { loop i {
+    initial .e = 0; while i < m.regions.len && e == 0;
+    r = m.regions[i] else #outOfBounds -> bts_ereg();
+    e' = if r.node_start < 0 || r.node_end < r.node_start || r.node_end > m.nodes.len { 4 }
+    else { loop {
+      initial nid = r.node_start; initial .oe = 0; while nid < r.node_end && oe == 0;
+      nd = m.nodes[nid] else #outOfBounds -> bts_end();
+      oe' = if nd.region != i { 3 } else { 0 }; nid' = nid + 1;
+    }.oe };
+  }.e };
+  if re != 0 { re } else { bts_val_nodes(m) }
 };
 
 // --- Iterative O(V + E) Reachability Pass ---
 
 local bts_mark_fn(st: BsTsWork, fid: int, fc: int) -> BsTsWork =
-    if st.err_code != 0 { st }
-    else if fid < 0 || fid >= fc { st with { err_code = 2, bad_id = fid } }
-    else if bts_gb(st.f_live, fid, false) { st }
-    else {
-        st with { f_live = bts_sb(st.f_live, fid, true), live_f = st.live_f + 1, f_q = st.f_q.push(fid) }
-    };
+  if st.err_code != 0 { st }
+  else if fid < 0 || fid >= fc { st with { err_code = 2, bad_id = fid } }
+  else if bts_gb(st.f_live, fid, false) { st }
+  else {
+    st with { f_live = bts_sb(st.f_live, fid, true), live_f = st.live_f + 1, f_q = st.f_q.push(fid) }
+  };
 
 local bts_seed(
-    m: BsTsModule, policy: int, roots: [int], strict: bool, st0: BsTsWork,
+  m: BsTsModule, policy: int, roots: [int], strict: bool, st0: BsTsWork,
 ) -> (BsTsWork, bool) = {
-    local fc = m.funcs.len;
-    if policy == 2 {
-        (loop i {
-            initial st = st0; while i < roots.len && st.err_code == 0;
-            st' = bts_mark_fn(st, bts_gi(roots, i, -1), fc);
-        }.st, false)
-    } else if policy == 0 || policy == 1 {
-        local s1 = if m.entry >= 0 { bts_mark_fn(st0, m.entry, fc) } else { st0 };
-        local s2 = loop i {
-            initial st = s1; while i < fc && st.err_code == 0;
-            local fd = m.funcs[i] else #outOfBounds -> bts_efn();
-            local keep = if policy == 1 { fd.explicit_export || (m.entry < 0 && fd.exported) }
-            else { fd.exported };
-            st' = if keep { bts_mark_fn(st, i, fc) } else { st };
-        }.st;
-        if s2.err_code == 0 && s2.live_f == 0 && !strict && fc > 0 {
-            (loop i {
-                initial st = s2; while i < fc && st.err_code == 0;
-                st' = bts_mark_fn(st, i, fc);
-            }.st, true)
-        } else { (s2, false) }
-    } else { (st0 with { err_code = 9, bad_id = policy }, false) }
+  fc = m.funcs.len;
+  if policy == 2 {
+    (loop i {
+      initial .st = st0; while i < roots.len && st.err_code == 0;
+      st' = bts_mark_fn(st, bts_gi(roots, i, -1), fc);
+    }.st, false)
+  } else if policy == 0 || policy == 1 {
+    s1 = if m.entry >= 0 { bts_mark_fn(st0, m.entry, fc) } else { st0 };
+    s2 = loop i {
+      initial .st = s1; while i < fc && st.err_code == 0;
+      fd = m.funcs[i] else #outOfBounds -> bts_efn();
+      keep = if policy == 1 { fd.explicit_export || (m.entry < 0 && fd.exported) }
+      else { fd.exported };
+      st' = if keep { bts_mark_fn(st, i, fc) } else { st };
+    }.st;
+    if s2.err_code == 0 && s2.live_f == 0 && !strict && fc > 0 {
+      (loop i {
+        initial .st = s2; while i < fc && st.err_code == 0;
+        st' = bts_mark_fn(st, i, fc);
+      }.st, true)
+    } else { (s2, false) }
+  } else { (st0 with { err_code = 9, bad_id = policy }, false) }
 };
 
 local bts_mark_equiv(m: BsTsModule, gid: int, all: bool, st0: BsTsWork) -> BsTsWork = {
-    local gc = bts_gcount(m);
-    if gid < 0 || gid >= gc { st0 with { err_code = 7, bad_id = gid } }
+  gc = bts_gcount(m);
+  if gid < 0 || gid >= gc { st0 with { err_code = 7, bad_id = gid } }
+  else {
+    lo = bts_gi(m.equiv_off, gid, -1); hi = bts_gi(m.equiv_off, gid + 1, -1);
+    if lo < 0 || hi <= lo || hi > m.equiv_arms.len { st0 with { err_code = 7, bad_id = gid } }
     else {
-        local lo = bts_gi(m.equiv_off, gid, -1); local hi = bts_gi(m.equiv_off, gid + 1, -1);
-        if lo < 0 || hi <= lo || hi > m.equiv_arms.len { st0 with { err_code = 7, bad_id = gid } }
-        else {
-            local s0 = if bts_gb(st0.eg_live, gid, false) { st0 }
-            else { st0 with { eg_live = bts_sb(st0.eg_live, gid, true), live_eg = st0.live_eg + 1 } };
-            local lp = loop {
-                initial idx = lo; initial st = s0; initial taken = false;
-                while idx < hi && st.err_code == 0;
-                local a = m.equiv_arms[idx] else #outOfBounds -> bts_eeq();
-                local take = all || a.live_selected; taken' = taken || take;
-                local s1 = if take && !bts_gb(st.e_live, idx, false) {
-                    st with { e_live = bts_sb(st.e_live, idx, true), live_e = st.live_e + 1 }
-                } else { st };
-                st' = if take { bts_mark_fn(s1, a.arm_func, m.funcs.len) } else { s1 };
-                idx' = idx + 1;
-            };
-            if lp.st.err_code == 0 && !lp.taken { lp.st with { err_code = 7, bad_id = gid } }
-            else { lp.st }
-        }
+      s0 = if bts_gb(st0.eg_live, gid, false) { st0 }
+      else { st0 with { eg_live = bts_sb(st0.eg_live, gid, true), live_eg = st0.live_eg + 1 } };
+      lp = loop {
+        initial .idx = lo; initial .st = s0; initial .taken = false;
+        while idx < hi && st.err_code == 0;
+        a = m.equiv_arms[idx] else #outOfBounds -> bts_eeq();
+        take = all || a.live_selected; taken' = taken || take;
+        s1 = if take && !bts_gb(st.e_live, idx, false) {
+          st with { e_live = bts_sb(st.e_live, idx, true), live_e = st.live_e + 1 }
+        } else { st };
+        st' = if take { bts_mark_fn(s1, a.arm_func, m.funcs.len) } else { s1 };
+        idx' = idx + 1;
+      };
+      if lp.st.err_code == 0 && !lp.taken { lp.st with { err_code = 7, bad_id = gid } }
+      else { lp.st }
     }
+  }
 };
 
 local bts_visit_node(
-    m: BsTsModule, owner_rid: int, nid: int, pres: bool, st0: BsTsWork, rs0: [int], rp0: [bool],
+  m: BsTsModule, owner_rid: int, nid: int, pres: bool, st0: BsTsWork, rs0: [int], rp0: [bool],
 ) -> (BsTsWork, [int], [bool]) = {
-    local nd = m.nodes[nid] else #outOfBounds -> bts_end();
-    if nd.region != owner_rid { (st0 with { err_code = 3, bad_id = nd.region }, rs0, rp0) }
+  nd = m.nodes[nid] else #outOfBounds -> bts_end();
+  if nd.region != owner_rid { (st0 with { err_code = 3, bad_id = nd.region }, rs0, rp0) }
+  else {
+    s1 = if bts_gb(st0.n_live, nid, false) { st0 }
+    else { st0 with { n_live = bts_sb(st0.n_live, nid, true), live_n = st0.live_n + 1 } };
+    next_p = pres || nd.full_scan;
+    s2 = if nd.kind == 3 || nd.kind == 12 { bts_mark_fn(s1, nd.target, m.funcs.len) }
+    else if nd.kind == 0 {
+      if nd.target < 0 || nd.target >= m.const_pool.len { s1 with { err_code = 5, bad_id = nd.target } }
+      else if bts_gb(s1.c_live, nd.target, false) { s1 }
+      else { s1 with { c_live = bts_sb(s1.c_live, nd.target, true), live_c = s1.live_c + 1 } }
+    } else if nd.kind == 1 {
+      if nd.target < 0 || nd.target >= m.str_pool.len { s1 with { err_code = 6, bad_id = nd.target } }
+      else if bts_gb(s1.s_live, nd.target, false) { s1 }
+      else { s1 with { s_live = bts_sb(s1.s_live, nd.target, true), live_s = s1.live_s + 1 } }
+    } else if nd.kind == 13 { bts_mark_equiv(m, nd.target, next_p, s1) } else { s1 };
+    if s2.err_code != 0 || nd.child_len == 0 { (s2, rs0, rp0) }
+    else if nd.child_start < 0 || nd.child_len < 0
+      || nd.child_start + nd.child_len > m.child_regions.len
+    { (s2 with { err_code = 8, bad_id = nd.child_start }, rs0, rp0) }
     else {
-        local s1 = if bts_gb(st0.n_live, nid, false) { st0 }
-        else { st0 with { n_live = bts_sb(st0.n_live, nid, true), live_n = st0.live_n + 1 } };
-        local next_p = pres || nd.full_scan;
-        local s2 = if nd.kind == 3 || nd.kind == 12 { bts_mark_fn(s1, nd.target, m.funcs.len) }
-        else if nd.kind == 0 {
-            if nd.target < 0 || nd.target >= m.const_pool.len { s1 with { err_code = 5, bad_id = nd.target } }
-            else if bts_gb(s1.c_live, nd.target, false) { s1 }
-            else { s1 with { c_live = bts_sb(s1.c_live, nd.target, true), live_c = s1.live_c + 1 } }
-        } else if nd.kind == 1 {
-            if nd.target < 0 || nd.target >= m.str_pool.len { s1 with { err_code = 6, bad_id = nd.target } }
-            else if bts_gb(s1.s_live, nd.target, false) { s1 }
-            else { s1 with { s_live = bts_sb(s1.s_live, nd.target, true), live_s = s1.live_s + 1 } }
-        } else if nd.kind == 13 { bts_mark_equiv(m, nd.target, next_p, s1) } else { s1 };
-        if s2.err_code != 0 || nd.child_len == 0 { (s2, rs0, rp0) }
-        else if nd.child_start < 0 || nd.child_len < 0
-            || nd.child_start + nd.child_len > m.child_regions.len
-        { (s2 with { err_code = 8, bad_id = nd.child_start }, rs0, rp0) }
-        else {
-            local pl = m.child_regions.len;
-            local ch = loop off {
-                while off < nd.child_len; initial rs = rs0; initial rp = rp0; initial sk = 0;
-                local idx = nd.child_start + off;
-                local dead = m.child_dead.len == pl && bts_gb(m.child_dead, idx, false);
-                local keep = next_p || !dead;
-                rs' = if keep { rs.push(bts_gi(m.child_regions, idx, -1)) } else { rs };
-                rp' = if keep { rp.push(next_p) } else { rp };
-                sk' = if keep { sk } else { sk + 1 };
-            };
-            (if ch.sk > 0 { s2 with { skip_dead = s2.skip_dead + ch.sk } } else { s2 }, ch.rs, ch.rp)
-        }
+      pl = m.child_regions.len;
+      ch = loop off {
+        while off < nd.child_len; initial .rs = rs0; initial .rp = rp0; initial .sk = 0;
+        idx = nd.child_start + off;
+        dead = m.child_dead.len == pl && bts_gb(m.child_dead, idx, false);
+        keep = next_p || !dead;
+        rs' = if keep { rs.push(bts_gi(m.child_regions, idx, -1)) } else { rs };
+        rp' = if keep { rp.push(next_p) } else { rp };
+        sk' = if keep { sk } else { sk + 1 };
+      };
+      (if ch.sk > 0 { s2 with { skip_dead = s2.skip_dead + ch.sk } } else { s2 }, ch.rs, ch.rp)
     }
+  }
 };
 
 local bts_walk_regs(m: BsTsModule, body: int, crypto: bool, st0: BsTsWork) -> BsTsWork =
-    loop {
-        initial st = st0; initial rs: [int] = [body]; initial rp: [bool] = [crypto]; initial rh = 0;
-        while st.err_code == 0 && rh < rs.len;
-        local rid = bts_gi(rs, rh, -1); local cur_p = bts_gb(rp, rh, crypto);
-        local step = if rid < 0 || rid >= m.regions.len {
-            (st with { err_code = 3, bad_id = rid }, rs, rp)
-        } else if bts_gb(st.r_live, rid, false) { (st, rs, rp) }
-        else {
-            local rg = m.regions[rid] else #outOfBounds -> bts_ereg();
-            if rg.pruned_branch && !cur_p { (st with { skip_dead = st.skip_dead + 1 }, rs, rp) }
-            else if rg.node_start < 0 || rg.node_end < rg.node_start || rg.node_end > m.nodes.len {
-                (st with { err_code = 4, bad_id = rg.node_start }, rs, rp)
-            } else {
-                local s1 = st with {
-                    r_live = bts_sb(st.r_live, rid, true), live_r = st.live_r + 1,
-                    saw_pruned = st.saw_pruned || rg.pruned_branch,
-                };
-                local w = loop {
-                    initial nid = rg.node_start; initial cs = s1; initial crs = rs; initial crp = rp;
-                    while cs.err_code == 0 && nid < rg.node_end;
-                    local v = bts_visit_node(m, rid, nid, cur_p, cs, crs, crp);
-                    cs' = v[0]; crs' = v[1]; crp' = v[2]; nid' = nid + 1;
-                };
-                (w.cs, w.crs, w.crp)
-            }
+  loop {
+    initial .st = st0; initial rs: [int] = [body]; initial rp: [bool] = [crypto]; initial rh = 0;
+    while st.err_code == 0 && rh < rs.len;
+    rid = bts_gi(rs, rh, -1); cur_p = bts_gb(rp, rh, crypto);
+    step = if rid < 0 || rid >= m.regions.len {
+      (st with { err_code = 3, bad_id = rid }, rs, rp)
+    } else if bts_gb(st.r_live, rid, false) { (st, rs, rp) }
+    else {
+      rg = m.regions[rid] else #outOfBounds -> bts_ereg();
+      if rg.pruned_branch && !cur_p { (st with { skip_dead = st.skip_dead + 1 }, rs, rp) }
+      else if rg.node_start < 0 || rg.node_end < rg.node_start || rg.node_end > m.nodes.len {
+        (st with { err_code = 4, bad_id = rg.node_start }, rs, rp)
+      } else {
+        s1 = st with {
+          r_live = bts_sb(st.r_live, rid, true), live_r = st.live_r + 1,
+          saw_pruned = st.saw_pruned || rg.pruned_branch,
         };
-        rh' = rh + 1; st' = step[0]; rs' = step[1]; rp' = step[2];
-    }.st;
+        w = loop {
+          initial .nid = rg.node_start; initial .cs = s1; initial .crs = rs; initial .crp = rp;
+          while cs.err_code == 0 && nid < rg.node_end;
+          v = bts_visit_node(m, rid, nid, cur_p, cs, crs, crp);
+          cs' = v[0]; crs' = v[1]; crp' = v[2]; nid' = nid + 1;
+        };
+        (w.cs, w.crs, w.crp)
+      }
+    };
+    rh' = rh + 1; st' = step[0]; rs' = step[1]; rp' = step[2];
+  }.st;
 
 // --- Dense Arena Compaction & Public Entrypoints ---
 
 local bts_remap(live: [bool]) -> [int] = loop i {
-    while i < live.len; initial out: [int] = []; initial nxt = 0;
-    local k = bts_gb(live, i, false);
-    out' = out.push(if k { nxt } else { -1 }); nxt' = if k { nxt + 1 } else { nxt };
+  while i < live.len; initial .out: [int] = []; initial nxt = 0;
+  k = bts_gb(live, i, false);
+  out' = out.push(if k { nxt } else { -1 }); nxt' = if k { nxt + 1 } else { nxt };
 }.out;
 
 local bts_compact_nodes(
-    m: BsTsModule, fr: [int], rr: [int], nr: [int], cr: [int], sr: [int], egr: [int],
+  m: BsTsModule, fr: [int], rr: [int], nr: [int], cr: [int], sr: [int], egr: [int],
 ) -> ([BsTsNode], [int], [bool]) = {
-    local nc = loop i {
-        while i < m.nodes.len;
-        initial on: [BsTsNode] = []; initial oc: [int] = []; initial od: [bool] = [];
-        local st = if bts_gi(nr, i, -1) < 0 { (on, oc, od) } else {
-            local nd = m.nodes[i] else #outOfBounds -> bts_end();
-            local nt = if nd.kind == 3 || nd.kind == 12 { bts_gi(fr, nd.target, -1) }
-            else if nd.kind == 0 { bts_gi(cr, nd.target, -1) }
-            else if nd.kind == 1 { bts_gi(sr, nd.target, -1) }
-            else if nd.kind == 13 { bts_gi(egr, nd.target, -1) } else { nd.target };
-            local cs = oc.len;
-            local cp = loop off {
-                while off < nd.child_len; initial chs = oc; initial cds = od;
-                local mr = bts_gi(rr, bts_gi(m.child_regions, nd.child_start + off, -1), -1);
-                chs' = if mr >= 0 { chs.push(mr) } else { chs };
-                cds' = if mr >= 0 { cds.push(false) } else { cds };
-            };
-            (on.push(BsTsNode(
-                region: bts_gi(rr, nd.region, -1), kind: nd.kind, target: nt,
-                child_start: cs, child_len: cp.chs.len - cs, full_scan: nd.full_scan,
-            )), cp.chs, cp.cds)
-        };
-        on' = st[0]; oc' = st[1]; od' = st[2];
+  nc = loop i {
+    while i < m.nodes.len;
+    initial .on: [BsTsNode] = []; initial .oc: [int] = []; initial .od: [bool] = [];
+    st = if bts_gi(nr, i, -1) < 0 { (on, oc, od) } else {
+      nd = m.nodes[i] else #outOfBounds -> bts_end();
+      nt = if nd.kind == 3 || nd.kind == 12 { bts_gi(fr, nd.target, -1) }
+      else if nd.kind == 0 { bts_gi(cr, nd.target, -1) }
+      else if nd.kind == 1 { bts_gi(sr, nd.target, -1) }
+      else if nd.kind == 13 { bts_gi(egr, nd.target, -1) } else { nd.target };
+      cs = oc.len;
+      cp = loop off {
+        while off < nd.child_len; initial .chs = oc; initial .cds = od;
+        mr = bts_gi(rr, bts_gi(m.child_regions, nd.child_start + off, -1), -1);
+        chs' = if mr >= 0 { chs.push(mr) } else { chs };
+        cds' = if mr >= 0 { cds.push(false) } else { cds };
+      };
+      (on.push(BsTsNode(
+        region: bts_gi(rr, nd.region, -1), kind: nd.kind, target: nt,
+        child_start: cs, child_len: cp.chs.len - cs, full_scan: nd.full_scan,
+      )), cp.chs, cp.cds)
     };
-    (nc.on, nc.oc, nc.od)
+    on' = st[0]; oc' = st[1]; od' = st[2];
+  };
+  (nc.on, nc.oc, nc.od)
 };
 
 local bts_pool_filter(pool: [int], rm: [int]) -> [int] = loop i {
-    while i < pool.len; initial o: [int] = [];
-    o' = if bts_gi(rm, i, -1) >= 0 { o.push(bts_gi(pool, i, 0)) } else { o };
+  while i < pool.len; initial .o: [int] = [];
+  o' = if bts_gi(rm, i, -1) >= 0 { o.push(bts_gi(pool, i, 0)) } else { o };
 }.o;
 
 local bts_rebuild_equiv_csr(m: BsTsModule, egr: [int], er: [int], fr: [int]) -> ([int], [BsTsEquivArm]) = {
-    local gc = bts_gcount(m);
-    if gc == 0 { ([], []) } else {
-        local b = loop g {
-            while g < gc; initial offs: [int] = [0]; initial arms: [BsTsEquivArm] = [];
-            local ng = bts_gi(egr, g, -1);
-            local st = if ng < 0 { (offs, arms) } else {
-                local lo = bts_gi(m.equiv_off, g, 0); local hi = bts_gi(m.equiv_off, g + 1, lo);
-                local add = loop {
-                    initial idx = lo; initial ca = arms; while idx < hi;
-                    local ea = m.equiv_arms[idx] else #outOfBounds -> bts_eeq();
-                    ca' = if bts_gi(er, idx, -1) >= 0 {
-                        ca.push(BsTsEquivArm(
-                            equiv_id: ng, arm_func: bts_gi(fr, ea.arm_func, -1),
-                            live_selected: ea.live_selected,
-                        ))
-                    } else { ca };
-                    idx' = idx + 1;
-                }.ca;
-                (offs.push(add.len), add)
-            };
-            offs' = st[0]; arms' = st[1];
-        };
-        if b.arms.len == 0 { ([], []) } else { (b.offs, b.arms) }
-    }
+  gc = bts_gcount(m);
+  if gc == 0 { ([], []) } else {
+    b = loop g {
+      while g < gc; initial .offs: [int] = [0]; initial .arms: [BsTsEquivArm] = [];
+      ng = bts_gi(egr, g, -1);
+      st = if ng < 0 { (offs, arms) } else {
+        lo = bts_gi(m.equiv_off, g, 0); hi = bts_gi(m.equiv_off, g + 1, lo);
+        add = loop {
+          initial idx = lo; initial .ca = arms; while idx < hi;
+          ea = m.equiv_arms[idx] else #outOfBounds -> bts_eeq();
+          ca' = if bts_gi(er, idx, -1) >= 0 {
+            ca.push(BsTsEquivArm(
+              equiv_id: ng, arm_func: bts_gi(fr, ea.arm_func, -1),
+              live_selected: ea.live_selected,
+            ))
+          } else { ca };
+          idx' = idx + 1;
+        }.ca;
+        (offs.push(add.len), add)
+      };
+      offs' = st[0]; arms' = st[1];
+    };
+    if b.arms.len == 0 { ([], []) } else { (b.offs, b.arms) }
+  }
 };
 
 local bts_compact_body(m: BsTsModule, w: BsTsWork, kept_fb: bool) -> BsTsShakeResult = {
-    local fr = bts_remap(w.f_live); local rr = bts_remap(w.r_live); local nr = bts_remap(w.n_live);
-    local cr = bts_remap(w.c_live); local sr = bts_remap(w.s_live);
-    local egr = bts_remap(w.eg_live); local er = bts_remap(w.e_live);
-    local nfs = loop i {
-        while i < m.funcs.len; initial o: [BsTsFunc] = [];
-        local f = m.funcs[i] else #outOfBounds -> bts_efn();
-        o' = if bts_gi(fr, i, -1) >= 0 { o.push(f with { body_region = bts_gi(rr, f.body_region, -1) }) }
-        else { o };
-    }.o;
-    local nrs = loop i {
-        while i < m.regions.len; initial o: [BsTsRegion] = [];
-        local r = m.regions[i] else #outOfBounds -> bts_ereg();
-        local sl = r.node_end - r.node_start;
-        local ns = if sl > 0 { bts_gi(nr, r.node_start, 0) } else { 0 };
-        o' = if bts_gi(rr, i, -1) >= 0 {
-            o.push(r with { node_start = ns, node_end = ns + sl, pruned_branch = false })
-        } else { o };
-    }.o;
-    local nc = bts_compact_nodes(m, fr, rr, nr, cr, sr, egr);
-    local eq = bts_rebuild_equiv_csr(m, egr, er, fr);
-    local sh = BsTsModule(
-        entry: if m.entry >= 0 { bts_gi(fr, m.entry, -1) } else { -1 },
-        funcs: nfs, regions: nrs, nodes: nc[0], child_regions: nc[1], child_dead: nc[2],
-        const_pool: bts_pool_filter(m.const_pool, cr), str_pool: bts_pool_filter(m.str_pool, sr),
-        equiv_off: eq[0], equiv_arms: eq[1],
-    );
-    local ve = bs_ts_check_valid(sh);
-    BsTsShakeResult(
-        ok: ve == 0, err_code: ve, bad_id: -1, module: sh,
-        stats: BsTsStats(
-            funcs_before: m.funcs.len, funcs_after: sh.funcs.len,
-            funcs_removed: m.funcs.len - sh.funcs.len, regions_removed: m.regions.len - sh.regions.len,
-            nodes_removed: m.nodes.len - sh.nodes.len, consts_removed: m.const_pool.len - sh.const_pool.len,
-            strs_removed: m.str_pool.len - sh.str_pool.len,
-            equivs_removed: m.equiv_arms.len - sh.equiv_arms.len,
-            kept_all_fallback: kept_fb, func_remap: fr, region_remap: rr,
-            node_remap: nr, const_remap: cr, str_remap: sr, equiv_remap: er,
-        ),
-        digest: if ve == 0 { bs_ts_module_digest(sh) } else { 0 },
-    )
+  fr = bts_remap(w.f_live); rr = bts_remap(w.r_live); nr = bts_remap(w.n_live);
+  cr = bts_remap(w.c_live); sr = bts_remap(w.s_live);
+  egr = bts_remap(w.eg_live); er = bts_remap(w.e_live);
+  nfs = loop i {
+    while i < m.funcs.len; initial .o: [BsTsFunc] = [];
+    f = m.funcs[i] else #outOfBounds -> bts_efn();
+    o' = if bts_gi(fr, i, -1) >= 0 { o.push(f with { body_region = bts_gi(rr, f.body_region, -1) }) }
+    else { o };
+  }.o;
+  nrs = loop i {
+    while i < m.regions.len; initial .o: [BsTsRegion] = [];
+    r = m.regions[i] else #outOfBounds -> bts_ereg();
+    sl = r.node_end - r.node_start;
+    ns = if sl > 0 { bts_gi(nr, r.node_start, 0) } else { 0 };
+    o' = if bts_gi(rr, i, -1) >= 0 {
+      o.push(r with { node_start = ns, node_end = ns + sl, pruned_branch = false })
+    } else { o };
+  }.o;
+  nc = bts_compact_nodes(m, fr, rr, nr, cr, sr, egr);
+  eq = bts_rebuild_equiv_csr(m, egr, er, fr);
+  sh = BsTsModule(
+    entry: if m.entry >= 0 { bts_gi(fr, m.entry, -1) } else { -1 },
+    funcs: nfs, regions: nrs, nodes: nc[0], child_regions: nc[1], child_dead: nc[2],
+    const_pool: bts_pool_filter(m.const_pool, cr), str_pool: bts_pool_filter(m.str_pool, sr),
+    equiv_off: eq[0], equiv_arms: eq[1],
+  );
+  ve = bs_ts_check_valid(sh);
+  BsTsShakeResult(
+    ok: ve == 0, err_code: ve, bad_id: -1, module: sh,
+    stats: BsTsStats(
+      funcs_before: m.funcs.len, funcs_after: sh.funcs.len,
+      funcs_removed: m.funcs.len - sh.funcs.len, regions_removed: m.regions.len - sh.regions.len,
+      nodes_removed: m.nodes.len - sh.nodes.len, consts_removed: m.const_pool.len - sh.const_pool.len,
+      strs_removed: m.str_pool.len - sh.str_pool.len,
+      equivs_removed: m.equiv_arms.len - sh.equiv_arms.len,
+      kept_all_fallback: kept_fb, func_remap: fr, region_remap: rr,
+      node_remap: nr, const_remap: cr, str_remap: sr, equiv_remap: er,
+    ),
+    digest: if ve == 0 { bs_ts_module_digest(sh) } else { 0 },
+  )
 };
 
+/// Executes `bs tree shake module` on [m], [policy] in the bootstrap module returning [BsTsShakeResult].
 bs_tree_shake_module(
-    m: BsTsModule, policy: int, explicit_roots: [int], strict_roots: bool,
+  m: BsTsModule, policy: int, explicit_roots: [int], strict_roots: bool,
 ) -> BsTsShakeResult = {
-    local tb = bts_top_bounds(m);
-    if tb[0] != 0 { bts_err_res(tb[0], tb[1]) } else {
-        local gc = bts_gcount(m);
-        local w0 = BsTsWork(
-            err_code: 0, bad_id: -1,
-            f_live: bts_fill_b(m.funcs.len, false), r_live: bts_fill_b(m.regions.len, false),
-            n_live: bts_fill_b(m.nodes.len, false), c_live: bts_fill_b(m.const_pool.len, false),
-            s_live: bts_fill_b(m.str_pool.len, false), eg_live: bts_fill_b(gc, false),
-            e_live: bts_fill_b(m.equiv_arms.len, false), live_f: 0, live_r: 0, live_n: 0,
-            live_c: 0, live_s: 0, live_eg: 0, live_e: 0, skip_dead: 0, saw_pruned: false,
-            f_q: [], f_head: 0,
-        );
-        local sd = bts_seed(m, policy, explicit_roots, strict_roots, w0);
-        local fin = loop {
-            initial st = sd[0]; while st.err_code == 0 && st.f_head < st.f_q.len;
-            local fid = bts_gi(st.f_q, st.f_head, -1);
-            local fd = m.funcs[fid] else #outOfBounds -> bts_efn();
-            st' = bts_walk_regs(m, fd.body_region, fd.cryptosafe, st with { f_head = st.f_head + 1 });
-        }.st;
-        if fin.err_code != 0 { bts_err_res(fin.err_code, fin.bad_id) }
-        else if fin.live_f == m.funcs.len && fin.live_r == m.regions.len
-            && fin.live_n == m.nodes.len && fin.live_c == m.const_pool.len
-            && fin.live_s == m.str_pool.len && fin.live_eg == gc
-            && fin.live_e == m.equiv_arms.len && fin.skip_dead == 0 && !fin.saw_pruned
-        {
-            local ve = bs_ts_check_valid(m);
-            BsTsShakeResult(
-                ok: ve == 0, err_code: ve, bad_id: -1, module: m, stats: bts_id_stats(m, sd[1]),
-                digest: if ve == 0 { bs_ts_module_digest(m) } else { 0 },
-            )
-        } else { bts_compact_body(m, fin, sd[1]) }
-    }
+  tb = bts_top_bounds(m);
+  if tb[0] != 0 { bts_err_res(tb[0], tb[1]) } else {
+    gc = bts_gcount(m);
+    w0 = BsTsWork(
+      err_code: 0, bad_id: -1,
+      f_live: bts_fill_b(m.funcs.len, false), r_live: bts_fill_b(m.regions.len, false),
+      n_live: bts_fill_b(m.nodes.len, false), c_live: bts_fill_b(m.const_pool.len, false),
+      s_live: bts_fill_b(m.str_pool.len, false), eg_live: bts_fill_b(gc, false),
+      e_live: bts_fill_b(m.equiv_arms.len, false), live_f: 0, live_r: 0, live_n: 0,
+      live_c: 0, live_s: 0, live_eg: 0, live_e: 0, skip_dead: 0, saw_pruned: false,
+      f_q: [], f_head: 0,
+    );
+    sd = bts_seed(m, policy, explicit_roots, strict_roots, w0);
+    fin = loop {
+      initial .st = sd[0]; while st.err_code == 0 && st.f_head < st.f_q.len;
+      fid = bts_gi(st.f_q, st.f_head, -1);
+      fd = m.funcs[fid] else #outOfBounds -> bts_efn();
+      st' = bts_walk_regs(m, fd.body_region, fd.cryptosafe, st with { f_head = st.f_head + 1 });
+    }.st;
+    if fin.err_code != 0 { bts_err_res(fin.err_code, fin.bad_id) }
+    else if fin.live_f == m.funcs.len && fin.live_r == m.regions.len
+      && fin.live_n == m.nodes.len && fin.live_c == m.const_pool.len
+      && fin.live_s == m.str_pool.len && fin.live_eg == gc
+      && fin.live_e == m.equiv_arms.len && fin.skip_dead == 0 && !fin.saw_pruned
+    {
+      ve = bs_ts_check_valid(m);
+      BsTsShakeResult(
+        ok: ve == 0, err_code: ve, bad_id: -1, module: m, stats: bts_id_stats(m, sd[1]),
+        digest: if ve == 0 { bs_ts_module_digest(m) } else { 0 },
+      )
+    } else { bts_compact_body(m, fin, sd[1]) }
+  }
 };
 
+/// Executes `bs defensive codegen shake` on [m] in the bootstrap module returning [BsTsShakeResult].
 bs_defensive_codegen_shake(m: BsTsModule) -> BsTsShakeResult = bs_tree_shake_module(m, 0, [], false);
 
 local bts_mk_f(n: int, b: int, ex: bool, xex: bool, cr: bool, sc: bool) -> BsTsFunc = BsTsFunc(
-    name_id: n, body_region: b, exported: ex, explicit_export: xex, cryptosafe: cr, is_spec_clone: sc,
+  name_id: n, body_region: b, exported: ex, explicit_export: xex, cryptosafe: cr, is_spec_clone: sc,
 );
 local bts_mk_r(k: int, s: int, e: int, p: bool) -> BsTsRegion =
-    BsTsRegion(kind: k, node_start: s, node_end: e, pruned_branch: p);
+  BsTsRegion(kind: k, node_start: s, node_end: e, pruned_branch: p);
 local bts_mk_n(r: int, k: int, t: int, cs: int, cl: int, fs: bool) -> BsTsNode =
-    BsTsNode(region: r, kind: k, target: t, child_start: cs, child_len: cl, full_scan: fs);
+  BsTsNode(region: r, kind: k, target: t, child_start: cs, child_len: cl, full_scan: fs);
 
+/// Runs the standalone self-check suite for the bootstrap IR tree-shaker returning `int`.
 bs_ts_self_check() -> int = {
-    local m = BsTsModule(
-        entry: 0,
-        funcs: [bts_mk_f(10, 0, true, true, false, false), bts_mk_f(11, 1, false, false, false, true),
-            bts_mk_f(12, 2, false, false, false, false), bts_mk_f(13, 3, false, false, false, false),
-            bts_mk_f(14, 4, false, false, false, false), bts_mk_f(15, 5, false, false, false, false),
-            bts_mk_f(16, 6, false, false, false, false)],
-        regions: [bts_mk_r(0, 0, 3, false), bts_mk_r(0, 3, 5, false), bts_mk_r(0, 5, 6, false),
-            bts_mk_r(0, 6, 8, false), bts_mk_r(0, 8, 9, false), bts_mk_r(0, 9, 10, false),
-            bts_mk_r(0, 10, 11, false), bts_mk_r(1, 11, 12, true), bts_mk_r(4, 12, 13, true)],
-        nodes: [bts_mk_n(0, 6, -1, 0, 1, false), bts_mk_n(0, 3, 1, 0, 0, false),
-            bts_mk_n(0, 3, 3, 0, 0, false), bts_mk_n(1, 0, 0, 0, 0, false),
-            bts_mk_n(1, 13, 0, 0, 0, false), bts_mk_n(2, 0, 1, 0, 0, false),
-            bts_mk_n(3, 9, -1, 1, 1, true), bts_mk_n(3, 1, 0, 0, 0, false),
-            bts_mk_n(4, 15, -1, 0, 0, false), bts_mk_n(5, 3, 6, 0, 0, false),
-            bts_mk_n(6, 3, 5, 0, 0, false), bts_mk_n(7, 3, 2, 0, 0, false),
-            bts_mk_n(8, 3, 4, 0, 0, false)],
-        child_regions: [7, 8], child_dead: [true, true], const_pool: [42, 999], str_pool: [77, 88],
-        equiv_off: [0, 2],
-        equiv_arms: [BsTsEquivArm(equiv_id: 0, arm_func: 1, live_selected: true),
-            BsTsEquivArm(equiv_id: 0, arm_func: 2, live_selected: false)],
-    );
-    local res = bs_tree_shake_module(m, 0, [], false);
-    local bad = bs_tree_shake_module(m, 2, [99], true);
-    local ok = res.ok && res.stats.funcs_after == 4 && res.stats.funcs_removed == 3
-        && res.stats.consts_removed == 1 && res.stats.strs_removed == 1
-        && res.stats.equivs_removed == 1 && bs_ts_is_reachable(res.stats.func_remap, 4)
-        && !bs_ts_is_reachable(res.stats.func_remap, 2) && !bad.ok && bad.err_code == 2;
-    if ok { 1 } else { 0 }
+  m = BsTsModule(
+    entry: 0,
+    funcs: [bts_mk_f(10, 0, true, true, false, false), bts_mk_f(11, 1, false, false, false, true),
+      bts_mk_f(12, 2, false, false, false, false), bts_mk_f(13, 3, false, false, false, false),
+      bts_mk_f(14, 4, false, false, false, false), bts_mk_f(15, 5, false, false, false, false),
+      bts_mk_f(16, 6, false, false, false, false)],
+    regions: [bts_mk_r(0, 0, 3, false), bts_mk_r(0, 3, 5, false), bts_mk_r(0, 5, 6, false),
+      bts_mk_r(0, 6, 8, false), bts_mk_r(0, 8, 9, false), bts_mk_r(0, 9, 10, false),
+      bts_mk_r(0, 10, 11, false), bts_mk_r(1, 11, 12, true), bts_mk_r(4, 12, 13, true)],
+    nodes: [bts_mk_n(0, 6, -1, 0, 1, false), bts_mk_n(0, 3, 1, 0, 0, false),
+      bts_mk_n(0, 3, 3, 0, 0, false), bts_mk_n(1, 0, 0, 0, 0, false),
+      bts_mk_n(1, 13, 0, 0, 0, false), bts_mk_n(2, 0, 1, 0, 0, false),
+      bts_mk_n(3, 9, -1, 1, 1, true), bts_mk_n(3, 1, 0, 0, 0, false),
+      bts_mk_n(4, 15, -1, 0, 0, false), bts_mk_n(5, 3, 6, 0, 0, false),
+      bts_mk_n(6, 3, 5, 0, 0, false), bts_mk_n(7, 3, 2, 0, 0, false),
+      bts_mk_n(8, 3, 4, 0, 0, false)],
+    child_regions: [7, 8], child_dead: [true, true], const_pool: [42, 999], str_pool: [77, 88],
+    equiv_off: [0, 2],
+    equiv_arms: [BsTsEquivArm(equiv_id: 0, arm_func: 1, live_selected: true),
+      BsTsEquivArm(equiv_id: 0, arm_func: 2, live_selected: false)],
+  );
+  res = bs_tree_shake_module(m, 0, [], false);
+  bad = bs_tree_shake_module(m, 2, [99], true);
+  ok = res.ok && res.stats.funcs_after == 4 && res.stats.funcs_removed == 3
+    && res.stats.consts_removed == 1 && res.stats.strs_removed == 1
+    && res.stats.equivs_removed == 1 && bs_ts_is_reachable(res.stats.func_remap, 4)
+    && !bs_ts_is_reachable(res.stats.func_remap, 2) && !bad.ok && bad.err_code == 2;
+  if ok { 1 } else { 0 }
 };

@@ -1,97 +1,149 @@
-// RFC 1952 multi-member gzip decoder (`zed/bootstrap_full/rt/codec_archive/gzip_dec.zed`,
-// `PortCaps = []`), composing atop `codec_archive/crc_deflate.zed` with CRC-32/ISIZE/ratio checks.
+//! RFC 1952 multi-member gzip decoder (`zed/bootstrap_full/rt/codec_archive/gzip_dec.zed`, `PortCaps = []`),
+//! composing atop `codec_archive/crc_deflate.zed` with CRC-32/ISIZE/ratio checks.
 
-local gz_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
-
-local gz_u16_le(data: Vec(int), off: int) -> int =
-    gz_get(data, off, 0) + gz_get(data, off + 1, 0) * 256;
-
-local gz_u32_le(data: Vec(int), off: int) -> int =
-    gz_get(data, off, 0) + gz_get(data, off + 1, 0) * 256
-        + gz_get(data, off + 2, 0) * 65536 + gz_get(data, off + 3, 0) * 16777216;
-
-local gz_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int =
-    if out_len < 0 || out_len > max_out { arc_cd_err_output_limit() }
-    else if max_ratio > 0 && out_len > 16384 {
-        local d = if in_len > 0 { in_len } else { 1 };
-        local cap_d = 9223372036854775807 div max_ratio;
-        if d <= cap_d && out_len > d * max_ratio { arc_cd_err_ratio() } else { 0 }
-    } else { 0 };
-
-local gz_skip_cstr(data: Vec(int), pos: int) -> int = {
-    local st = loop {
-        initial p = pos; initial hit = false;
-        while p < data.len && !hit;
-        hit' = gz_get(data, p, -1) == 0; p' = p + 1;
-    };
-    if st.hit { st.p } else { -1 }
+local gz_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
+  v[i] else #outOfBounds -> fb
 };
 
-// Parses a 10+ byte RFC 1952 member header (FEXTRA, FNAME, FCOMMENT, FHCRC; rejects reserved FLG bits).
-local gz_parse_hdr(data: Vec(int), start: int) -> (int, int) =
-    if data.len - start < 10 { (arc_cd_err_truncated(), start) }
-    else if gz_get(data, start, 0) != 31 || gz_get(data, start + 1, 0) != 139 { (arc_cd_err_corrupt(), start) }
-    else if gz_get(data, start + 2, 0) != 8 { (arc_cd_err_unsupported(), start) }
-    else {
-        local flg = gz_get(data, start + 3, 0);
-        if bitAnd(flg, 224) != 0 { (arc_cd_err_corrupt(), start) }
-        else {
-            local p1 = if bitAnd(flg, 4) != 0 {
-                if start + 12 > data.len { -1 }
-                else { local nx = start + 12 + gz_u16_le(data, start + 10); if nx > data.len { -1 } else { nx } }
-            } else { start + 10 };
-            local p2 = if p1 < 0 { -1 } else if bitAnd(flg, 8) != 0 { gz_skip_cstr(data, p1) } else { p1 };
-            local p3 = if p2 < 0 { -1 } else if bitAnd(flg, 16) != 0 { gz_skip_cstr(data, p2) } else { p2 };
-            if p3 < 0 { (arc_cd_err_truncated(), start) }
-            else if bitAnd(flg, 2) != 0 {
-                if p3 + 2 > data.len { (arc_cd_err_truncated(), p3) }
-                else {
-                    local sub = loop i { while i < p3 - start; initial o: Vec(int) = []; o' = o.push(gz_get(data, start + i, 0)); }.o;
-                    if bitAnd(arc_cd_crc32_ieee(sub), 65535) != gz_u16_le(data, p3) { (arc_cd_err_checksum(), p3) }
-                    else { (0, p3 + 2) }
-                }
-            } else { (0, p3) }
+local gz_u16_le(data: Vec(int), off: int) -> int = gz_get(data, off, 0) + gz_get(data, off + 1, 0) * 256;
+
+local gz_u32_le(data: Vec(int), off: int) -> int = gz_get(data, off, 0)
+  + gz_get(data, off + 1, 0) * 256
+  + gz_get(data, off + 2, 0) * 65536
+  + gz_get(data, off + 3, 0) * 16777216;
+
+local gz_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int = if out_len < 0
+  || out_len > max_out { arc_cd_err_output_limit() } else if max_ratio > 0 && out_len > 16384 {
+  d = if in_len > 0 { in_len } else { 1 };
+  cap_d = 9223372036854775807 div max_ratio;
+  if d <= cap_d && out_len > d * max_ratio { arc_cd_err_ratio() } else { 0 }
+} else { 0 };
+
+local gz_skip_cstr(data: Vec(int), pos: int) -> int {
+  st = loop {
+    initial .p = pos;
+    initial .hit = false;
+    while p < data.len && !hit;
+    hit' = gz_get(data, p, -1) == 0;
+    p' = p + 1;
+  };
+  if st.hit { st.p } else { -1 }
+}
+
+/// Parses a 10+ byte RFC 1952 member header (FEXTRA, FNAME, FCOMMENT, FHCRC; rejects reserved FLG bits).
+local gz_parse_hdr(data: Vec(int), start: int) -> (int, int) = if data.len - start < 10 {
+  (arc_cd_err_truncated(), start)
+} else if gz_get(data, start, 0) != 31 || gz_get(data, start + 1, 0) != 139 {
+  (arc_cd_err_corrupt(), start)
+} else if gz_get(data, start + 2, 0) != 8 { (arc_cd_err_unsupported(), start) } else {
+  flg = gz_get(data, start + 3, 0);
+  if bitAnd(flg, 224) != 0 { (arc_cd_err_corrupt(), start) } else {
+    p1 = if bitAnd(flg, 4) != 0 {
+      if start + 12 > data.len { -1 } else {
+        nx = start + 12 + gz_u16_le(data, start + 10);
+        if nx > data.len { -1 } else { nx }
+      }
+    } else { start + 10 };
+    p2 = if p1 < 0 { -1 } else if bitAnd(flg, 8) != 0 { gz_skip_cstr(data, p1) } else { p1 };
+    p3 = if p2 < 0 { -1 } else if bitAnd(flg, 16) != 0 { gz_skip_cstr(data, p2) } else { p2 };
+    if p3 < 0 { (arc_cd_err_truncated(), start) } else if bitAnd(flg, 2) != 0 {
+      if p3 + 2 > data.len { (arc_cd_err_truncated(), p3) } else {
+        sub = loop i {
+          while i < p3 - start;
+          initial .o: Vec(int) = [];
+          o' = o.push(gz_get(data, start + i, 0));
+        }.o;
+        if bitAnd(arc_cd_crc32_ieee(sub), 65535) != gz_u16_le(data, p3) { (arc_cd_err_checksum(), p3) } else {
+          (0, p3 + 2)
         }
-    };
+      }
+    } else { (0, p3) }
+  }
+};
 
 /// Decodes one or more concatenated RFC 1952 gzip members, checking CRC-32, ISIZE, and output/ratio caps.
-arc_cd_gzip_decode(data: Vec(int), max_out: int, max_ratio: int) -> ArcCdInflateOut = {
-    local empty: Vec(int) = [];
-    if data.len == 0 {
-        ArcCdInflateOut(err: arc_cd_err_truncated(), consumed: 0, out: empty)
-    } else {
-        local lp = loop {
-            initial pos = 0; initial out = empty; initial err = 0;
-            while pos < data.len && err == 0;
-            local hdr = gz_parse_hdr(data, pos);
-            if hdr[0] != 0 {
-                pos' = data.len; out' = out; err' = hdr[0];
-            } else {
-                local rem = max_out - out.len;
-                local inf = arc_cd_inflate_slice(data, hdr[1], data.len, rem, max_ratio);
-                local tr = hdr[1] + inf.consumed;
-                if inf.err != 0 {
-                    pos' = data.len; out' = out; err' = inf.err;
-                } else if tr + 8 > data.len {
-                    pos' = data.len; out' = out; err' = arc_cd_err_truncated();
-                } else if arc_cd_crc32_ieee(inf.out) != gz_u32_le(data, tr) {
-                    pos' = data.len; out' = out; err' = arc_cd_err_checksum();
-                } else if bitAnd(inf.out.len, 4294967295) != gz_u32_le(data, tr + 4) {
-                    pos' = data.len; out' = out; err' = arc_cd_err_corrupt();
-                } else {
-                    local ce = gz_check_out(data.len, out.len + inf.out.len, max_out, max_ratio);
-                    out' = if ce == 0 { loop k { while k < inf.out.len; initial o = out; o' = o.push(gz_get(inf.out, k, 0)); }.o } else { out };
-                    pos' = tr + 8; err' = ce;
-                }
-            }
-        };
-        ArcCdInflateOut(err: lp.err, consumed: lp.pos, out: if lp.err == 0 { lp.out } else { empty })
-    }
-};
+arc_cd_gzip_decode(data: Vec(int), max_out: int, max_ratio: int) -> ArcCdInflateOut {
+  empty: Vec(int) = [];
+  if data.len == 0 { ArcCdInflateOut(err: arc_cd_err_truncated(), consumed: 0, out: empty) } else {
+    lp = loop {
+      initial .pos = 0;
+      initial .out = empty;
+      initial .err = 0;
+      while pos < data.len && err == 0;
+      hdr = gz_parse_hdr(data, pos);
+      if hdr[0] != 0 {
+        pos' = data.len;
+        err' = hdr[0];
+      } else {
+        rem = max_out - out.len;
+        inf = arc_cd_inflate_slice(data, hdr[1], data.len, rem, max_ratio);
+        tr = hdr[1] + inf.consumed;
+        if inf.err != 0 {
+          pos' = data.len;
+          err' = inf.err;
+        } else if tr + 8 > data.len {
+          pos' = data.len;
+          err' = arc_cd_err_truncated();
+        } else if arc_cd_crc32_ieee(inf.out) != gz_u32_le(data, tr) {
+          pos' = data.len;
+          err' = arc_cd_err_checksum();
+        } else if bitAnd(inf.out.len, 4294967295) != gz_u32_le(data, tr + 4) {
+          pos' = data.len;
+          err' = arc_cd_err_corrupt();
+        } else {
+          ce = gz_check_out(data.len, out.len + inf.out.len, max_out, max_ratio);
+          out' = if ce == 0 {
+            loop k {
+              while k < inf.out.len;
+              initial .o = out;
+              o' = o.push(gz_get(inf.out, k, 0));
+            }.o
+          } else { out };
+          pos' = tr + 8;
+          err' = ce;
+        }
+      }
+    };
+    ArcCdInflateOut(err: lp.err, consumed: lp.pos, out: if lp.err == 0 { lp.out } else { empty })
+  }
+}
 
-arc_gzip_dec_self_check() -> int = {
-    local gz = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 1, 9, 0, 246, 255, 49, 50, 51, 52, 53, 54, 55, 56, 57, 38, 57, 244, 203, 9, 0, 0, 0];
-    local dec = arc_cd_gzip_decode(gz, 4096, 100);
-    if dec.err == 0 && dec.out.len == 9 { 42 } else { 0 }
-};
+/// Runs the standalone self-check suite for the gzip stream decoder returning `int`.
+arc_gzip_dec_self_check() -> int {
+  gz = [
+    31,
+    139,
+    8,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    255,
+    1,
+    9,
+    0,
+    246,
+    255,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    38,
+    57,
+    244,
+    203,
+    9,
+    0,
+    0,
+    0,
+  ];
+  dec = arc_cd_gzip_decode(gz, 4096, 100);
+  if dec.err == 0 && dec.out.len == 9 { 42 } else { 0 }
+}

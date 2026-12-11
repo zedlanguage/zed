@@ -15,7 +15,7 @@ use zed_benchkit::{
     WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -37,7 +37,8 @@ fn compile_zed_jit_named(
     src: &str,
     names: &[&str],
 ) -> Result<(JitModule, Vec<FuncId>), Box<dyn Error>> {
-    let mut unit = compile_source(tag, src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "bench compile error for {tag}:\n{}",
@@ -129,25 +130,25 @@ struct FpfLinearInput {
 }
 
 setup_fpf_linear(n: int) -> FpfLinearInput = {
-    local anc = FpfDigest256(d0: 101, d1: 202, d2: 303, d3: 404);
-    local lp = loop i {
+    anc = FpfDigest256(d0: 101, d1: 202, d2: 303, d3: 404);
+    lp = loop i {
         while i < n;
-        initial acc: [FpfParityRecord] = [];
-        local dr = FpfDigest256(d0: i + 11, d1: i + 23, d2: i + 37, d3: i + 53);
-        local dz = FpfDigest256(d0: i + 71, d1: i + 89, d2: i + 97, d3: i + 109);
+        initial .acc: [FpfParityRecord] = [];
+        dr = FpfDigest256(d0: i + 11, d1: i + 23, d2: i + 37, d3: i + 53);
+        dz = FpfDigest256(d0: i + 71, d1: i + 89, d2: i + 97, d3: i + 109);
         acc' = acc.push(FpfParityRecord(crate_id: i mod 22, rust_digest: dr, zed_digest: dz, ported_ok: true, gap_count: 0));
     };
     FpfLinearInput(anchor: anc, recs: lp.acc)
 };
 
 run_fpf_linear(inp: FpfLinearInput) -> int = {
-    local res = fpf_verify_parity_batch(inp.recs, inp.anchor);
-    local dflt = FpfParityRecord(crate_id: 0, rust_digest: inp.anchor, zed_digest: inp.anchor, ported_ok: true, gap_count: 0);
-    local lp = loop i {
+    res = fpf_verify_parity_batch(inp.recs, inp.anchor);
+    dflt = FpfParityRecord(crate_id: 0, rust_digest: inp.anchor, zed_digest: inp.anchor, ported_ok: true, gap_count: 0);
+    lp = loop i {
         while i < inp.recs.len;
-        initial bytes_tot = 0;
-        local r = inp.recs[i] else #outOfBounds -> dflt;
-        local js = fp_render_full_fixpoint_json(FpfFullVerdict(
+        initial .bytes_tot = 0;
+        r = inp.recs[i] else #outOfBounds -> dflt;
+        js = fp_render_full_fixpoint_json(FpfFullVerdict(
             ok: res[0], error_code: res[1], all_22_crates_accounted: true, zero_unported_gap: true,
             post_r8_01_subsystems_ported: true, chain_linked: true, hygiene_clean: true,
             fixpoint_equal: true, path_invariant: true, corpus_complete: true, scaling_valid: true,
@@ -173,9 +174,9 @@ struct FpfO1Pack {
 }
 
 setup_fpf_o1(n: int) -> FpfO1Pack = {
-    local t = fpf_build_parity_index(n);
-    local idx = n - 1;
-    local e = FpfDigest256(
+    t = fpf_build_parity_index(n);
+    idx = n - 1;
+    e = FpfDigest256(
         d0: t.w0[idx] else #outOfBounds -> 0,
         d1: t.w1[idx] else #outOfBounds -> 0,
         d2: t.w2[idx] else #outOfBounds -> 0,

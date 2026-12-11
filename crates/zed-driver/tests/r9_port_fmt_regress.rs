@@ -12,8 +12,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, compile_source_with_mode};
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext, Word};
+use zed_syntax::SyntaxMode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -38,7 +39,8 @@ struct JitLib {
 
 impl JitLib {
     fn compile(tag: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let mut unit = compile_source(tag, src, CompileConfig::default())?;
+        let mut unit =
+            compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(
             !unit.has_errors(),
             "{tag} compile errors:\n{}",
@@ -109,15 +111,15 @@ fn p0_1_comment_loss_and_p1_16_if_paren_and_p0_2_unbounded_decls() -> TestRes {
         strip_main(&load_zed("zed/bootstrap_full/compiler/format.zed")?),
         r#"
 run_fmt_status(src: Vec(int)) -> Vec(int) = {
-    local r = fmt_format_canonical(src);
+    r = fmt_format_canonical(src);
     [r.status, r.changed, r.out.len]
 };
 run_fmt_out(src: Vec(int)) -> Vec(int) = {
-    local r = fmt_format_canonical(src);
+    r = fmt_format_canonical(src);
     r.out
 };
 run_parse_decls(src: Vec(int)) -> Vec(int) = {
-    local a = fmt_parse_module(src);
+    a = fmt_parse_module(src);
     [a.err, a.decls.len]
 };
 main() -> int = 0;
@@ -185,15 +187,15 @@ fn p1_7_unbounded_fdoc_render_beyond_262144_steps() -> TestRes {
         strip_main(&load_zed("zed/bootstrap_full/compiler/format/doc.zed")?),
         r#"
 run_large_doc(n: int) -> Vec(int) = {
-    local a0 = fdoc_new_arena();
-    local tx = fdoc_text_bytes(a0, [97, 98]);
-    local built = loop i {
-        initial items: Vec(int) = [];
+    a0 = fdoc_new_arena();
+    tx = fdoc_text_bytes(a0, [97, 98]);
+    built = loop i {
+        initial .items: Vec(int) = [];
         while i < n;
         items' = items.push(tx.id).push(fdoc_hardline_id());
     };
-    local cat = fdoc_concat(tx.arena, built.items);
-    local out = fdoc_render(cat.arena, cat.id, 80);
+    cat = fdoc_concat(tx.arena, built.items);
+    out = fdoc_render(cat.arena, cat.id, 80);
     [out.len, out[out.len - 1] else #outOfBounds -> -1]
 };
 main() -> int = 0;

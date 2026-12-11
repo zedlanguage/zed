@@ -15,9 +15,10 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -43,7 +44,8 @@ impl CompiledJit {
             }
             src.push('\n');
         }
-        let unit = compile_source(name, &src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(name, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         if unit.has_errors() {
             return Err(unit.render_diagnostics(DiagFormat::Plain).into());
         }

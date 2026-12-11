@@ -476,7 +476,7 @@ fn emit_plan_and_hoist(
     let (nl, rl) = (f.nl, f.rl);
     write!(
         o,
-        "run_plan(pid: int) -> Vec(int) = {{ local g = mk_g(); local lat = rlat_analyze(g); local nd = loop i {{ initial o: Vec(int) = []; while i < {nl}; o' = o.push(lat.loop_depth[g.node_region[i] else #outOfBounds -> 0] else #outOfBounds -> 0); }}.o; local ic = loop i {{ initial o: Vec(int) = []; while i < {nl}; o' = o.push(lat.in_cond[g.node_region[i] else #outOfBounds -> 0] else #outOfBounds -> 0); }}.o; local out = rplan_solve(RplanInput(n_len: {nl}, r_len: {rl}, wave_depth: 0, has_wave_roots: 1, strata: lat.node_strata, is_secret: lat.node_secret, is_impure: lat.node_impure, is_untrusted: lat.node_untrusted, node_region: g.node_region, reg_parent: g.reg_parent, enclosing_theta: lat.enclosing_theta, reg_loop_depth: lat.loop_depth, node_depth: nd, in_cond: ic, down_cost: lat.downstream_costs"
+        "run_plan(pid: int) -> Vec(int) = {{ g = mk_g(); lat = rlat_analyze(g); nd = loop i {{ initial .o: Vec(int) = []; while i < {nl}; o' = o.push(lat.loop_depth[g.node_region[i] else #outOfBounds -> 0] else #outOfBounds -> 0); }}.o; ic = loop i {{ initial .o: Vec(int) = []; while i < {nl}; o' = o.push(lat.in_cond[g.node_region[i] else #outOfBounds -> 0] else #outOfBounds -> 0); }}.o; out = rplan_solve(RplanInput(n_len: {nl}, r_len: {rl}, wave_depth: 0, has_wave_roots: 1, strata: lat.node_strata, is_secret: lat.node_secret, is_impure: lat.node_impure, is_untrusted: lat.node_untrusted, node_region: g.node_region, reg_parent: g.reg_parent, enclosing_theta: lat.enclosing_theta, reg_loop_depth: lat.loop_depth, node_depth: nd, in_cond: ic, down_cost: lat.downstream_costs"
     )?;
     wfs(
         o,
@@ -504,11 +504,11 @@ fn emit_plan_and_hoist(
     );
     writeln!(
         o,
-        "), rplan_profile_by_id(pid)); (loop i {{ initial o: Vec(int) = []; while i < {nl}; o' = o.push(lat.node_strata[i] else #outOfBounds -> 0).push(out.actions[i] else #outOfBounds -> 0).push(out.reasons[i] else #outOfBounds -> 0); }}.o).push(out.compile_work_used).push(out.lut_bytes_used).push(out.memo_bytes_used) }};"
+        "), rplan_profile_by_id(pid)); (loop i {{ initial .o: Vec(int) = []; while i < {nl}; o' = o.push(lat.node_strata[i] else #outOfBounds -> 0).push(out.actions[i] else #outOfBounds -> 0).push(out.reasons[i] else #outOfBounds -> 0); }}.o).push(out.compile_work_used).push(out.lut_bytes_used).push(out.memo_bytes_used) }};"
     )?;
     write!(
         o,
-        "run_hoist(lg_flag: int) -> Vec(int) = {{ local g = mk_g(); local lat = rlat_analyze(g); local ho = rhoist_pass(RhoistInput(n_len: {nl}, r_len: {rl}, reg_kind: g.reg_kind, reg_parent: g.reg_parent, reg_owner: g.reg_owner, loop_depth: lat.loop_depth, in_cond: lat.in_cond, node_kind: g.node_kind, node_region: g.node_region, in_s: g.in_s, in_l: g.in_l, node_in: g.node_in, out_s: g.out_s, out_l: g.out_l, node_out: g.node_out, dir_lazy: [0, 0, lg_flag, 0, 0, 0, 0, 0]"
+        "run_hoist(lg_flag: int) -> Vec(int) = {{ g = mk_g(); lat = rlat_analyze(g); ho = rhoist_pass(RhoistInput(n_len: {nl}, r_len: {rl}, reg_kind: g.reg_kind, reg_parent: g.reg_parent, reg_owner: g.reg_owner, loop_depth: lat.loop_depth, in_cond: lat.in_cond, node_kind: g.node_kind, node_region: g.node_region, in_s: g.in_s, in_l: g.in_l, node_in: g.node_in, out_s: g.out_s, out_l: g.out_l, node_out: g.node_out, dir_lazy: [0, 0, lg_flag, 0, 0, 0, 0, 0]"
     )?;
     wfs(
         o,
@@ -543,7 +543,7 @@ fn emit_plan_and_hoist(
     );
     writeln!(
         o,
-        ")); local w1 = loop i {{ initial o = [ho.hoisted_init_once, ho.hoisted_loop_inv, ho.w_node.len, ho.r_node.len, ho.lazy_nodes.len]; while i < ho.w_node.len; o' = o.push(ho.w_node[i] else #outOfBounds -> -1).push(ho.w_to_reg[i] else #outOfBounds -> -1).push(ho.w_remapped[i] else #outOfBounds -> 0); }}.o; loop i {{ initial o = w1; while i < ho.r_node.len; o' = o.push(ho.r_node[i] else #outOfBounds -> -1).push(ho.r_reason[i] else #outOfBounds -> -1); }}.o }};\nmain() -> int = 0;"
+        ")); w1 = loop i {{ initial .o = [ho.hoisted_init_once, ho.hoisted_loop_inv, ho.w_node.len, ho.r_node.len, ho.lazy_nodes.len]; while i < ho.w_node.len; o' = o.push(ho.w_node[i] else #outOfBounds -> -1).push(ho.w_to_reg[i] else #outOfBounds -> -1).push(ho.w_remapped[i] else #outOfBounds -> 0); }}.o; loop i {{ initial .o = w1; while i < ho.r_node.len; o' = o.push(ho.r_node[i] else #outOfBounds -> -1).push(ho.r_reason[i] else #outOfBounds -> -1); }}.o }};\nmain() -> int = 0;"
     )?;
     Ok(())
 }

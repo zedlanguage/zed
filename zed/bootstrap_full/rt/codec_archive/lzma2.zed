@@ -1,20 +1,27 @@
-// LZMA1/LZMA2 range decoder (`zed/bootstrap_full/rt/codec_archive/lzma2.zed`, `PortCaps = []`),
-// matching `crates/zed-rt/src/codec_archive/lzma.rs`: validates `props < 225` and `lc + lp <= 4`
-// before `lit_probs` alloc, enforces `code == 0 && pos == comp_end`, and caps output/ratio live.
+//! LZMA1/LZMA2 range decoder (`zed/bootstrap_full/rt/codec_archive/lzma2.zed`, `PortCaps = []`),
+//! matching `crates/zed-rt/src/codec_archive/lzma.rs`: validates `props < 225` and `lc + lp <= 4`
+//! before `lit_probs` alloc, enforces `code == 0 && pos == comp_end`, and caps output/ratio live.
 
+/// Error status code (`0`) indicating `ok` in the LZMA2 stream decoder.
 arc_lz_err_ok() -> int = 0;
+/// Error status code (`1`) indicating `corrupt` in the LZMA2 stream decoder.
 arc_lz_err_corrupt() -> int = 1;
+/// Error status code (`2`) indicating `truncated` in the LZMA2 stream decoder.
 arc_lz_err_truncated() -> int = 2;
+/// Error status code (`4`) indicating `output limit` in the LZMA2 stream decoder.
 arc_lz_err_output_limit() -> int = 4;
+/// Error status code (`5`) indicating `ratio` in the LZMA2 stream decoder.
 arc_lz_err_ratio() -> int = 5;
 
+/// Data record for the LZMA2 decoder carrying arc lz rc (`pos`, `range`, `code`, `err`).
 struct ArcLzRc { pos: int, range: int, code: int, err: int, bit: int }
 
+/// Data record for the LZMA2 decoder carrying arc lz state (`lc`, `lp`, `pb`, `state`).
 struct ArcLzState {
-    lc: int, lp: int, pb: int, state: int,
-    rep0: int, rep1: int, rep2: int, rep3: int,
-    probs: Vec(int),
-    lit_probs: Vec(int),
+  lc: int, lp: int, pb: int, state: int,
+  rep0: int, rep1: int, rep2: int, rep3: int,
+  probs: Vec(int),
+  lit_probs: Vec(int),
 }
 // Flat `probs` layout (total 192 + 12*4 + 192 + 256 + 115 + 16 + 2*514 = 1847):
 //   0..192   : is_match[12*16]
@@ -29,322 +36,338 @@ struct ArcLzState {
 //   819..1333: len_dec (choice=819, choice2=820, low=821..949, mid=949..1077, high=1077..1333)
 //   1333..1847: rep_len_dec (same 514-slot layout starting at 1333)
 
+/// Data record for the LZMA2 decoder carrying arc lz out (`err`, `consumed`, `out`, `rc`).
 struct ArcLzOut { err: int, consumed: int, out: Vec(int) }
+/// Data record for the LZMA2 decoder carrying arc lz step (`rc`, `probs`, `val`, `v`).
 struct ArcLzStep { rc: ArcLzRc, probs: Vec(int), val: int }
 
 local lz_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+  if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
 local lz_set(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
 local lz_fill(n: int, val: int) -> Vec(int) =
-    loop i { while i < n; initial o: Vec(int) = []; o' = o.push(val); }.o;
-local lz_pow2(n: int) -> int = loop i { while i < n; initial p = 1; p' = p * 2; }.p;
+  loop i { while i < n; initial .o: Vec(int) = []; o' = o.push(val); }.o;
+local lz_pow2(n: int) -> int = loop i { while i < n; initial .p = 1; p' = p * 2; }.p;
 
 local lz_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int =
-    if out_len > max_out { arc_lz_err_output_limit() }
-    else if max_ratio > 0 && out_len > 16384 {
-        local d = if in_len > 0 { in_len } else { 1 };
-        if out_len > d * max_ratio { arc_lz_err_ratio() } else { 0 }
-    } else { 0 };
+  if out_len > max_out { arc_lz_err_output_limit() }
+  else if max_ratio > 0 && out_len > 16384 {
+    d = if in_len > 0 { in_len } else { 1 };
+    if out_len > d * max_ratio { arc_lz_err_ratio() } else { 0 }
+  } else { 0 };
 
 // --- 1. Exact 32-Bit Range Decoder ---
 
 local lz_rc_new(data: Vec(int), start: int, end_pos: int) -> ArcLzRc =
-    if end_pos - start < 5 { ArcLzRc(pos: start, range: 0, code: 0, err: arc_lz_err_truncated(), bit: 0) }
-    else if lz_get(data, start, -1) != 0 { ArcLzRc(pos: start, range: 0, code: 0, err: arc_lz_err_corrupt(), bit: 0) }
-    else {
-        local c = lz_get(data, start + 1, 0) * 16777216 + lz_get(data, start + 2, 0) * 65536
-            + lz_get(data, start + 3, 0) * 256 + lz_get(data, start + 4, 0);
-        ArcLzRc(pos: start + 5, range: 4294967295, code: c, err: 0, bit: 0)
-    };
+  if end_pos - start < 5 { ArcLzRc(pos: start, range: 0, code: 0, err: arc_lz_err_truncated(), bit: 0) }
+  else if lz_get(data, start, -1) != 0 { ArcLzRc(pos: start, range: 0, code: 0, err: arc_lz_err_corrupt(),
+    bit: 0) }
+  else {
+    c = lz_get(data, start + 1, 0) * 16777216 + lz_get(data, start + 2, 0) * 65536
+      + lz_get(data, start + 3, 0) * 256 + lz_get(data, start + 4, 0);
+    ArcLzRc(pos: start + 5, range: 4294967295, code: c, err: 0, bit: 0)
+  };
 
 local lz_rc_norm(data: Vec(int), end_pos: int, rc: ArcLzRc) -> ArcLzRc =
-    if rc.err != 0 || rc.range >= 16777216 { rc }
-    else if rc.pos >= end_pos { rc with { err = arc_lz_err_truncated() } }
-    else {
-        local b = lz_get(data, rc.pos, 0);
-        rc with {
-            pos = rc.pos + 1,
-            range = bitAnd(rc.range * 256, 4294967295),
-            code = bitAnd(rc.code * 256 + b, 4294967295),
-        }
-    };
+  if rc.err != 0 || rc.range >= 16777216 { rc }
+  else if rc.pos >= end_pos { rc with { err = arc_lz_err_truncated() } }
+  else {
+    b = lz_get(data, rc.pos, 0);
+    rc with {
+      pos = rc.pos + 1,
+      range = bitAnd(rc.range * 256, 4294967295),
+      code = bitAnd(rc.code * 256 + b, 4294967295),
+    }
+  };
 
 local lz_dec_bit(data: Vec(int), end_pos: int, rc: ArcLzRc, probs: Vec(int), pidx: int) -> ArcLzStep =
-    if rc.err != 0 {
-        ArcLzStep(rc: rc, probs: probs, val: 0)
+  if rc.err != 0 {
+    ArcLzStep(rc:, probs:, val: 0)
+  } else {
+    p = lz_get(probs, pidx, 1024);
+    bound = (rc.range div 2048) * p;
+    if rc.code < bound {
+      np = p + ((2048 - p) div 32);
+      nrc = lz_rc_norm(data, end_pos, rc with { range = bound, bit = 0 });
+      ArcLzStep(rc: nrc, probs: lz_set(probs, pidx, np), val: 0)
     } else {
-        local p = lz_get(probs, pidx, 1024);
-        local bound = (rc.range div 2048) * p;
-        if rc.code < bound {
-            local np = p + ((2048 - p) div 32);
-            local nrc = lz_rc_norm(data, end_pos, rc with { range = bound, bit = 0 });
-            ArcLzStep(rc: nrc, probs: lz_set(probs, pidx, np), val: 0)
-        } else {
-            local np = p - (p div 32);
-            local nrc = lz_rc_norm(data, end_pos, rc with { range = rc.range - bound, code = rc.code - bound, bit = 1 });
-            ArcLzStep(rc: nrc, probs: lz_set(probs, pidx, np), val: 1)
-        }
-    };
+      np = p - (p div 32);
+      nrc = lz_rc_norm(data, end_pos, rc with { range = rc.range - bound, code = rc.code - bound, bit = 1 });
+      ArcLzStep(rc: nrc, probs: lz_set(probs, pidx, np), val: 1)
+    }
+  };
 
-local lz_dec_tree(data: Vec(int), end_pos: int, rc0: ArcLzRc, probs0: Vec(int), base: int, bits: int) -> ArcLzStep = {
-    local lp = loop i {
-        while i < bits;
-        initial rc = rc0; initial ps = probs0; initial m = 1;
-        local st = lz_dec_bit(data, end_pos, rc, ps, base + m);
-        rc' = st.rc; ps' = st.probs; m' = m * 2 + st.val;
-    };
-    ArcLzStep(rc: lp.rc, probs: lp.ps, val: lp.m - lz_pow2(bits))
+local lz_dec_tree(data: Vec(int), end_pos: int, rc0: ArcLzRc, probs0: Vec(int), base: int,
+  bits: int) -> ArcLzStep = {
+  lp = loop i {
+    while i < bits;
+    initial .rc = rc0; initial .ps = probs0; initial .m = 1;
+    st = lz_dec_bit(data, end_pos, rc, ps, base + m);
+    rc' = st.rc; ps' = st.probs; m' = m * 2 + st.val;
+  };
+  ArcLzStep(rc: lp.rc, probs: lp.ps, val: lp.m - lz_pow2(bits))
 };
 
-local lz_dec_rev_tree(data: Vec(int), end_pos: int, rc0: ArcLzRc, probs0: Vec(int), base: int, bits: int) -> ArcLzStep = {
-    local lp = loop i {
-        while i < bits;
-        initial rc = rc0; initial ps = probs0; initial m = 1; initial sym = 0;
-        local st = lz_dec_bit(data, end_pos, rc, ps, base + m - 1);
-        rc' = st.rc; ps' = st.probs; m' = m * 2 + st.val; sym' = sym + st.val * lz_pow2(i);
-    };
-    ArcLzStep(rc: lp.rc, probs: lp.ps, val: lp.sym)
+local lz_dec_rev_tree(data: Vec(int), end_pos: int, rc0: ArcLzRc, probs0: Vec(int), base: int,
+  bits: int) -> ArcLzStep = {
+  lp = loop i {
+    while i < bits;
+    initial .rc = rc0; initial .ps = probs0; initial .m = 1; initial .sym = 0;
+    st = lz_dec_bit(data, end_pos, rc, ps, base + m - 1);
+    rc' = st.rc; ps' = st.probs; m' = m * 2 + st.val; sym' = sym + st.val * lz_pow2(i);
+  };
+  ArcLzStep(rc: lp.rc, probs: lp.ps, val: lp.sym)
 };
 
 local lz_dec_direct(data: Vec(int), end_pos: int, rc0: ArcLzRc, bits: int) -> ArcLzRc = {
-    local lp = loop i {
-        while i < bits;
-        initial rc = rc0; initial res = 0;
-        local r1 = if rc.err == 0 {
-            local nr = rc.range div 2;
-            local b = if rc.code >= nr { 1 } else { 0 };
-            local nc = if b == 1 { rc.code - nr } else { rc.code };
-            lz_rc_norm(data, end_pos, rc with { range = nr, code = nc, bit = b })
-        } else { rc };
-        rc' = r1; res' = res * 2 + r1.bit;
-    };
-    lp.rc with { bit = lp.res }
+  lp = loop i {
+    while i < bits;
+    initial .rc = rc0; initial .res = 0;
+    r1 = if rc.err == 0 {
+      nr = rc.range div 2;
+      b = if rc.code >= nr { 1 } else { 0 };
+      nc = if b == 1 { rc.code - nr } else { rc.code };
+      lz_rc_norm(data, end_pos, rc with { range = nr, code = nc, bit = b })
+    } else { rc };
+    rc' = r1; res' = res * 2 + r1.bit;
+  };
+  lp.rc with { bit = lp.res }
 };
 
-local lz_dec_len(data: Vec(int), end_pos: int, rc0: ArcLzRc, probs0: Vec(int), lbase: int, ps: int) -> ArcLzStep = {
-    local c1 = lz_dec_bit(data, end_pos, rc0, probs0, lbase);
-    if c1.rc.err != 0 { c1 }
-    else if c1.val == 0 {
-        lz_dec_tree(data, end_pos, c1.rc, c1.probs, lbase + 2 + ps * 8, 3)
+local lz_dec_len(data: Vec(int), end_pos: int, rc0: ArcLzRc, probs0: Vec(int), lbase: int,
+  ps: int) -> ArcLzStep = {
+  c1 = lz_dec_bit(data, end_pos, rc0, probs0, lbase);
+  if c1.rc.err != 0 { c1 }
+  else if c1.val == 0 {
+    lz_dec_tree(data, end_pos, c1.rc, c1.probs, lbase + 2 + ps * 8, 3)
+  } else {
+    c2 = lz_dec_bit(data, end_pos, c1.rc, c1.probs, lbase + 1);
+    if c2.rc.err != 0 { c2 }
+    else if c2.val == 0 {
+      t = lz_dec_tree(data, end_pos, c2.rc, c2.probs, lbase + 130 + ps * 8, 3);
+      t with { val = t.val + 8 }
     } else {
-        local c2 = lz_dec_bit(data, end_pos, c1.rc, c1.probs, lbase + 1);
-        if c2.rc.err != 0 { c2 }
-        else if c2.val == 0 {
-            local t = lz_dec_tree(data, end_pos, c2.rc, c2.probs, lbase + 130 + ps * 8, 3);
-            t with { val = t.val + 8 }
-        } else {
-            local t = lz_dec_tree(data, end_pos, c2.rc, c2.probs, lbase + 258, 8);
-            t with { val = t.val + 16 }
-        }
+      t = lz_dec_tree(data, end_pos, c2.rc, c2.probs, lbase + 258, 8);
+      t with { val = t.val + 16 }
     }
+  }
 };
 
 // --- 2. LZMA State, Literal, Distance & Rep Decoders ---
 
 local lz_state_new(lc: int, lp: int, pb: int) -> ArcLzState =
-    ArcLzState(
-        lc: lc, lp: lp, pb: pb, state: 0, rep0: 0, rep1: 0, rep2: 0, rep3: 0,
-        probs: lz_fill(1847, 1024), lit_probs: lz_fill(768 * lz_pow2(lc + lp), 1024),
-    );
+  ArcLzState(
+    lc:, lp:, pb:, state: 0, rep0: 0, rep1: 0, rep2: 0, rep3: 0,
+    probs: lz_fill(1847, 1024), lit_probs: lz_fill(768 * lz_pow2(lc + lp), 1024),
+  );
 
 local lz_state_reset(s: ArcLzState) -> ArcLzState =
-    s with {
-        state = 0, rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0,
-        probs = lz_fill(1847, 1024), lit_probs = lz_fill(s.lit_probs.len, 1024),
-    };
+  s with {
+    state = 0, rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0,
+    probs = lz_fill(1847, 1024), lit_probs = lz_fill(s.lit_probs.len, 1024),
+  };
 
-local lz_dec_lit(data: Vec(int), end_pos: int, rc0: ArcLzRc, st: ArcLzState, out: Vec(int), dict_start: int) -> (ArcLzRc, ArcLzState, int) = {
-    local lpos = out.len - dict_start;
-    local prev = if lpos > 0 { lz_get(out, out.len - 1, 0) } else { 0 };
-    local lp_mask = lz_pow2(st.lp) - 1;
-    local lit_idx = bitAnd(lpos, lp_mask) * lz_pow2(st.lc) + ((prev div lz_pow2(8 - st.lc)) else #divByZero -> 0);
-    local lbase = lit_idx * 768;
-    local dist = st.rep0 + 1;
-    local mb0 = if st.state >= 7 && dist <= lpos { lz_get(out, out.len - dist, 0) } else { 0 };
-    local m1 = if st.state >= 7 {
-        loop {
-            initial rc = rc0; initial lps = st.lit_probs; initial sym = 1; initial mb = mb0; initial matched = true;
-            while sym < 256 && matched && rc.err == 0;
-            local mbit = bitAnd(mb div 128, 1);
-            local step = lz_dec_bit(data, end_pos, rc, lps, lbase + (1 + mbit) * 256 + sym);
-            rc' = step.rc; lps' = step.probs; sym' = sym * 2 + step.val;
-            mb' = bitAnd(mb * 2, 255); matched' = mbit == step.val;
-        }
-    } else {
-        loop { initial rc = rc0; initial lps = st.lit_probs; initial sym = 1; initial mb = 0; initial matched = false; while false; rc' = rc; lps' = lps; sym' = sym; mb' = mb; matched' = matched; }
-    };
-    local m2 = loop {
-        initial rc = m1.rc; initial lps = m1.lps; initial sym = m1.sym;
-        while sym < 256 && rc.err == 0;
-        local step = lz_dec_bit(data, end_pos, rc, lps, lbase + sym);
-        rc' = step.rc; lps' = step.probs; sym' = sym * 2 + step.val;
-    };
-    local nst = if st.state < 4 { 0 } else if st.state < 10 { st.state - 3 } else { st.state - 6 };
-    (m2.rc, st with { state = nst, lit_probs = m2.lps }, m2.sym - 256)
+local lz_dec_lit(data: Vec(int), end_pos: int, rc0: ArcLzRc, st: ArcLzState, out: Vec(int),
+  dict_start: int) -> (ArcLzRc, ArcLzState, int) = {
+  lpos = out.len - dict_start;
+  prev = if lpos > 0 { lz_get(out, out.len - 1, 0) } else { 0 };
+  lp_mask = lz_pow2(st.lp) - 1;
+  lit_idx = bitAnd(lpos, lp_mask) * lz_pow2(st.lc) + ((prev div lz_pow2(8 - st.lc)) else #divByZero -> 0);
+  lbase = lit_idx * 768;
+  dist = st.rep0 + 1;
+  mb0 = if st.state >= 7 && dist <= lpos { lz_get(out, out.len - dist, 0) } else { 0 };
+  m1 = if st.state >= 7 {
+    loop {
+      initial .rc = rc0; initial .lps = st.lit_probs; initial .sym = 1; initial .mb = mb0;
+      initial .matched = true;
+      while sym < 256 && matched && rc.err == 0;
+      mbit = bitAnd(mb div 128, 1);
+      step = lz_dec_bit(data, end_pos, rc, lps, lbase + (1 + mbit) * 256 + sym);
+      rc' = step.rc; lps' = step.probs; sym' = sym * 2 + step.val;
+      mb' = bitAnd(mb * 2, 255); matched' = mbit == step.val;
+    }
+  } else {
+    { rc: rc0, lps: st.lit_probs, sym: 1, mb: 0, matched: false }
+  };
+  m2 = loop {
+    initial .rc = m1.rc; initial .lps = m1.lps; initial .sym = m1.sym;
+    while sym < 256 && rc.err == 0;
+    step = lz_dec_bit(data, end_pos, rc, lps, lbase + sym);
+    rc' = step.rc; lps' = step.probs; sym' = sym * 2 + step.val;
+  };
+  nst = if st.state < 4 { 0 } else if st.state < 10 { st.state - 3 } else { st.state - 6 };
+  (m2.rc, st with { state = nst, lit_probs = m2.lps }, m2.sym - 256)
 };
 
 local lz_dec_dist(data: Vec(int), end_pos: int, rc0: ArcLzRc, probs0: Vec(int), mlen: int) -> ArcLzStep = {
-    local lps = if mlen - 2 < 3 { mlen - 2 } else { 3 };
-    local sl = lz_dec_tree(data, end_pos, rc0, probs0, 432 + lps * 64, 6);
-    if sl.rc.err != 0 || sl.val < 4 { sl }
-    else {
-        local slot = sl.val;
-        local ndir = (slot div 2) - 1;
-        local base_d = (2 + bitAnd(slot, 1)) * lz_pow2(ndir);
-        if slot < 14 {
-            local rt = lz_dec_rev_tree(data, end_pos, sl.rc, sl.probs, 688 + (base_d - slot), ndir);
-            rt with { val = base_d + rt.val }
-        } else {
-            local dr = lz_dec_direct(data, end_pos, sl.rc, ndir - 4);
-            local al = lz_dec_rev_tree(data, end_pos, dr, sl.probs, 803, 4);
-            al with { val = base_d + dr.bit * 16 + al.val }
-        }
+  lps = if mlen - 2 < 3 { mlen - 2 } else { 3 };
+  sl = lz_dec_tree(data, end_pos, rc0, probs0, 432 + lps * 64, 6);
+  if sl.rc.err != 0 || sl.val < 4 { sl }
+  else {
+    slot = sl.val;
+    ndir = (slot div 2) - 1;
+    base_d = (2 + bitAnd(slot, 1)) * lz_pow2(ndir);
+    if slot < 14 {
+      rt = lz_dec_rev_tree(data, end_pos, sl.rc, sl.probs, 688 + (base_d - slot), ndir);
+      rt with { val = base_d + rt.val }
+    } else {
+      dr = lz_dec_direct(data, end_pos, sl.rc, ndir - 4);
+      al = lz_dec_rev_tree(data, end_pos, dr, sl.probs, 803, 4);
+      al with { val = base_d + dr.bit * 16 + al.val }
     }
+  }
 };
 
 local lz_decode_chunk(
-    data: Vec(int), c_start: int, c_end: int, uncomp_sz: int, dict_start: int,
-    st0: ArcLzState, out0: Vec(int), total_in: int, max_out: int, max_ratio: int,
+  data: Vec(int), c_start: int, c_end: int, uncomp_sz: int, dict_start: int,
+  st0: ArcLzState, out0: Vec(int), total_in: int, max_out: int, max_ratio: int,
 ) -> (int, ArcLzState, Vec(int)) = {
-    local rc0 = lz_rc_new(data, c_start, c_end);
-    local target = out0.len + uncomp_sz;
-    local pb_mask = lz_pow2(st0.pb) - 1;
-    local lp = loop {
-        initial rc = rc0; initial st = st0; initial out = out0; initial err = rc0.err;
-        while out.len < target && err == 0;
-        local ps = bitAnd(out.len - dict_start, pb_mask);
-        local im = lz_dec_bit(data, c_end, rc, st.probs, st.state * 16 + ps);
-        if im.rc.err != 0 {
-            rc' = im.rc; st' = st; out' = out; err' = im.rc.err;
-        } else if im.val == 0 {
-            local ce = lz_check_out(total_in, out.len + 1, max_out, max_ratio);
-            if ce != 0 { rc' = im.rc; st' = st; out' = out; err' = ce; }
-            else {
-                local lit = lz_dec_lit(data, c_end, im.rc, st with { probs = im.probs }, out, dict_start);
-                rc' = lit[0]; st' = lit[1]; out' = out.push(lit[2]); err' = lit[0].err;
+  rc0 = lz_rc_new(data, c_start, c_end);
+  target = out0.len + uncomp_sz;
+  pb_mask = lz_pow2(st0.pb) - 1;
+  lp = loop {
+    initial .rc = rc0; initial .st = st0; initial .out = out0; initial .err = rc0.err;
+    while out.len < target && err == 0;
+    ps = bitAnd(out.len - dict_start, pb_mask);
+    im = lz_dec_bit(data, c_end, rc, st.probs, st.state * 16 + ps);
+    if im.rc.err != 0 {
+      rc' = im.rc; err' = im.rc.err;
+    } else if im.val == 0 {
+      ce = lz_check_out(total_in, out.len + 1, max_out, max_ratio);
+      if ce != 0 { rc' = im.rc; err' = ce; }
+      else {
+        lit = lz_dec_lit(data, c_end, im.rc, st with { probs = im.probs }, out, dict_start);
+        rc' = lit[0]; st' = lit[1]; out' = out.push(lit[2]); err' = lit[0].err;
+      }
+    } else {
+      ir = lz_dec_bit(data, c_end, im.rc, im.probs, 192 + st.state);
+      if ir.rc.err != 0 { rc' = ir.rc; err' = ir.rc.err; }
+      else {
+        mr = if ir.val == 1 {
+          g0 = lz_dec_bit(data, c_end, ir.rc, ir.probs, 204 + st.state);
+          if g0.val == 0 {
+            rl = lz_dec_bit(data, c_end, g0.rc, g0.probs, 240 + st.state * 16 + ps);
+            if rl.val == 0 {
+              (rl.rc, st with { probs = rl.probs, state = if st.state < 7 { 9 } else { 11 } }, 1)
+            } else {
+              dl = lz_dec_len(data, c_end, rl.rc, rl.probs, 1333, ps);
+              (dl.rc, st with { probs = dl.probs, state = if st.state < 7 { 8 } else { 11 } }, dl.val + 2)
             }
+          } else {
+            g1 = lz_dec_bit(data, c_end, g0.rc, g0.probs, 216 + st.state);
+            rp = if g1.val == 0 {
+              (g1.rc, g1.probs, st.rep1, st.rep0, st.rep2, st.rep3)
+            } else {
+              g2 = lz_dec_bit(data, c_end, g1.rc, g1.probs, 228 + st.state);
+              if g2.val == 0 { (g2.rc, g2.probs, st.rep2, st.rep0, st.rep1, st.rep3) }
+              else { (g2.rc, g2.probs, st.rep3, st.rep0, st.rep1, st.rep2) }
+            };
+            dl = lz_dec_len(data, c_end, rp[0], rp[1], 1333, ps);
+            (dl.rc, st with { probs = dl.probs, rep0 = rp[2], rep1 = rp[3], rep2 = rp[4], rep3 = rp[5],
+              state = if st.state < 7 { 8 } else { 11 } }, dl.val + 2)
+          }
         } else {
-            local ir = lz_dec_bit(data, c_end, im.rc, im.probs, 192 + st.state);
-            if ir.rc.err != 0 { rc' = ir.rc; st' = st; out' = out; err' = ir.rc.err; }
-            else {
-                local mr = if ir.val == 1 {
-                    local g0 = lz_dec_bit(data, c_end, ir.rc, ir.probs, 204 + st.state);
-                    if g0.val == 0 {
-                        local rl = lz_dec_bit(data, c_end, g0.rc, g0.probs, 240 + st.state * 16 + ps);
-                        if rl.val == 0 {
-                            (rl.rc, st with { probs = rl.probs, state = if st.state < 7 { 9 } else { 11 } }, 1)
-                        } else {
-                            local dl = lz_dec_len(data, c_end, rl.rc, rl.probs, 1333, ps);
-                            (dl.rc, st with { probs = dl.probs, state = if st.state < 7 { 8 } else { 11 } }, dl.val + 2)
-                        }
-                    } else {
-                        local g1 = lz_dec_bit(data, c_end, g0.rc, g0.probs, 216 + st.state);
-                        local rp = if g1.val == 0 {
-                            (g1.rc, g1.probs, st.rep1, st.rep0, st.rep2, st.rep3)
-                        } else {
-                            local g2 = lz_dec_bit(data, c_end, g1.rc, g1.probs, 228 + st.state);
-                            if g2.val == 0 { (g2.rc, g2.probs, st.rep2, st.rep0, st.rep1, st.rep3) }
-                            else { (g2.rc, g2.probs, st.rep3, st.rep0, st.rep1, st.rep2) }
-                        };
-                        local dl = lz_dec_len(data, c_end, rp[0], rp[1], 1333, ps);
-                        (dl.rc, st with { probs = dl.probs, rep0 = rp[2], rep1 = rp[3], rep2 = rp[4], rep3 = rp[5], state = if st.state < 7 { 8 } else { 11 } }, dl.val + 2)
-                    }
-                } else {
-                    local dl = lz_dec_len(data, c_end, ir.rc, ir.probs, 819, ps);
-                    local dd = lz_dec_dist(data, c_end, dl.rc, dl.probs, dl.val + 2);
-                    (dd.rc, st with { probs = dd.probs, rep3 = st.rep2, rep2 = st.rep1, rep1 = st.rep0, rep0 = dd.val, state = if st.state < 7 { 7 } else { 10 } }, dl.val + 2)
-                };
-                local nst = mr[1];
-                local mlen = mr[2];
-                local dist = nst.rep0 + 1;
-                local ce = if mr[0].err != 0 { mr[0].err }
-                    else if dist <= 0 || dist > out.len - dict_start || out.len + mlen > target { arc_lz_err_corrupt() }
-                    else { lz_check_out(total_in, out.len + mlen, max_out, max_ratio) };
-                rc' = mr[0]; st' = nst;
-                out' = if ce == 0 { loop k { while k < mlen; initial o = out; o' = o.push(lz_get(o, o.len - dist, 0)); }.o } else { out };
-                err' = ce;
-            }
-        }
-    };
-    local ferr = if lp.err != 0 { lp.err } else if lp.rc.code != 0 || lp.rc.pos != c_end { arc_lz_err_corrupt() } else { 0 };
-    (ferr, lp.st, lp.out)
+          dl = lz_dec_len(data, c_end, ir.rc, ir.probs, 819, ps);
+          dd = lz_dec_dist(data, c_end, dl.rc, dl.probs, dl.val + 2);
+          (dd.rc, st with { probs = dd.probs, rep3 = st.rep2, rep2 = st.rep1, rep1 = st.rep0, rep0 = dd.val,
+            state = if st.state < 7 { 7 } else { 10 } }, dl.val + 2)
+        };
+        nst = mr[1];
+        mlen = mr[2];
+        dist = nst.rep0 + 1;
+        ce = if mr[0].err != 0 { mr[0].err }
+          else if dist <= 0 || dist > out.len - dict_start || out.len + mlen > target { arc_lz_err_corrupt() }
+          else { lz_check_out(total_in, out.len + mlen, max_out, max_ratio) };
+        rc' = mr[0]; st' = nst;
+        out' = if ce == 0 { loop k { while k < mlen; initial .o = out;
+        o' = o.push(lz_get(o, o.len - dist, 0)); }.o } else { out };
+        err' = ce;
+      }
+    }
+  };
+  ferr = if lp.err != 0 { lp.err } else if lp.rc.code != 0 || lp.rc.pos != c_end { arc_lz_err_corrupt() }
+    else { 0 };
+  (ferr, lp.st, lp.out)
 };
 
 // --- 3. Public LZMA2 Stream Decoder (`0x00`, `0x01`/`0x02`, `>= 0x80` with `lc+lp <= 4`) ---
 
 /// Decodes an LZMA2 stream from `data[start..)` up to EOPM (`0x00`), enforcing output/ratio caps.
 arc_lz_decode_slice(data: Vec(int), start: int, total_in: int, max_out: int, max_ratio: int) -> ArcLzOut = {
-    local empty: Vec(int) = [];
-    if start < 0 || start > data.len || max_out < 0 {
-        ArcLzOut(err: arc_lz_err_corrupt(), consumed: 0, out: empty)
-    } else {
-        local lp = loop {
-            initial pos = start; initial dict_s = 0; initial has_p = false; initial need_r = true;
-            initial st = lz_state_new(3, 0, 2); initial out = empty; initial done = false; initial err = 0;
-            while !done && err == 0;
-            if pos >= data.len {
-                pos' = pos; dict_s' = dict_s; has_p' = has_p; need_r' = need_r; st' = st; out' = out; done' = true; err' = arc_lz_err_truncated();
-            } else {
-                local ctrl = lz_get(data, pos, 0);
-                if ctrl == 0 {
-                    pos' = pos + 1; dict_s' = dict_s; has_p' = has_p; need_r' = need_r; st' = st; out' = out; done' = true; err' = 0;
-                } else if ctrl == 1 || ctrl == 2 {
-                    if ctrl == 2 && need_r {
-                        pos' = pos + 1; dict_s' = dict_s; has_p' = has_p; need_r' = need_r; st' = st; out' = out; done' = true; err' = arc_lz_err_corrupt();
-                    } else if pos + 3 > data.len {
-                        pos' = pos + 1; dict_s' = dict_s; has_p' = has_p; need_r' = need_r; st' = st; out' = out; done' = true; err' = arc_lz_err_truncated();
-                    } else {
-                        local ulen = lz_get(data, pos + 1, 0) * 256 + lz_get(data, pos + 2, 0) + 1;
-                        local uend = pos + 3 + ulen;
-                        local ce = if uend > data.len { arc_lz_err_truncated() } else { lz_check_out(total_in, out.len + ulen, max_out, max_ratio) };
-                        pos' = uend; dict_s' = if ctrl == 1 { out.len } else { dict_s }; has_p' = has_p; need_r' = false; st' = st;
-                        out' = if ce == 0 { loop k { while k < ulen; initial o = out; o' = o.push(lz_get(data, pos + 3 + k, 0)); }.o } else { out };
-                        done' = ce != 0; err' = ce;
-                    }
-                } else if ctrl < 128 {
-                    pos' = pos + 1; dict_s' = dict_s; has_p' = has_p; need_r' = need_r; st' = st; out' = out; done' = true; err' = arc_lz_err_corrupt();
-                } else if pos + 5 > data.len {
-                    pos' = pos + 1; dict_s' = dict_s; has_p' = has_p; need_r' = need_r; st' = st; out' = out; done' = true; err' = arc_lz_err_truncated();
-                } else {
-                    local usz = bitAnd(ctrl, 31) * 65536 + lz_get(data, pos + 1, 0) * 256 + lz_get(data, pos + 2, 0) + 1;
-                    local csz = lz_get(data, pos + 3, 0) * 256 + lz_get(data, pos + 4, 0) + 1;
-                    local rlvl = bitAnd(ctrl div 32, 3);
-                    local nds = if rlvl == 3 { out.len } else { dict_s };
-                    local nnr = if rlvl == 3 { false } else { need_r };
-                    local p_off = pos + 5;
-                    local need_prop = rlvl >= 2;
-                    local prop_b = if need_prop { lz_get(data, p_off, 255) } else { 0 };
-                    local plc = prop_b mod 9;
-                    local prem = prop_b div 9;
-                    local plp = prem mod 5;
-                    local ppb = prem div 5;
-                    local bad_hdr = (rlvl != 3 && need_r) || (!need_prop && !has_p)
-                        || (need_prop && (p_off >= data.len || prop_b >= 225 || plc + plp > 4));
-                    local c_start = p_off + if need_prop { 1 } else { 0 };
-                    local c_end = c_start + csz;
-                    if bad_hdr {
-                        pos' = c_start; dict_s' = nds; has_p' = has_p; need_r' = nnr; st' = st; out' = out; done' = true;
-                        err' = if need_prop && p_off >= data.len { arc_lz_err_truncated() } else { arc_lz_err_corrupt() };
-                    } else if c_end > data.len {
-                        pos' = c_start; dict_s' = nds; has_p' = has_p; need_r' = nnr; st' = st; out' = out; done' = true; err' = arc_lz_err_truncated();
-                    } else {
-                        local st1 = if need_prop { lz_state_new(plc, plp, ppb) } else if rlvl == 1 { lz_state_reset(st) } else { st };
-                        local dc = lz_decode_chunk(data, c_start, c_end, usz, nds, st1, out, total_in, max_out, max_ratio);
-                        pos' = c_end; dict_s' = nds; has_p' = has_p || need_prop; need_r' = nnr;
-                        st' = dc[1]; out' = dc[2]; done' = dc[0] != 0; err' = dc[0];
-                    }
-                }
-            }
-        };
-        ArcLzOut(err: lp.err, consumed: lp.pos - start, out: if lp.err == 0 { lp.out } else { empty })
-    }
+  empty: Vec(int) = [];
+  if start < 0 || start > data.len || max_out < 0 {
+    ArcLzOut(err: arc_lz_err_corrupt(), consumed: 0, out: empty)
+  } else {
+    lp = loop {
+      initial .pos = start; initial .dict_s = 0; initial .has_p = false; initial .need_r = true;
+      initial .st = lz_state_new(3, 0, 2); initial .out = empty; initial .done = false; initial .err = 0;
+      while !done && err == 0;
+      if pos >= data.len {
+        done' = true; err' = arc_lz_err_truncated();
+      } else {
+        ctrl = lz_get(data, pos, 0);
+        if ctrl == 0 {
+          pos' = pos + 1; done' = true; err' = 0;
+        } else if ctrl == 1 || ctrl == 2 {
+          if ctrl == 2 && need_r {
+            pos' = pos + 1; done' = true; err' = arc_lz_err_corrupt();
+          } else if pos + 3 > data.len {
+            pos' = pos + 1; done' = true; err' = arc_lz_err_truncated();
+          } else {
+            ulen = lz_get(data, pos + 1, 0) * 256 + lz_get(data, pos + 2, 0) + 1;
+            uend = pos + 3 + ulen;
+            ce = if uend > data.len { arc_lz_err_truncated() } else { lz_check_out(total_in, out.len + ulen,
+              max_out, max_ratio) };
+            pos' = uend; dict_s' = if ctrl == 1 { out.len } else { dict_s }; need_r' = false;
+            out' = if ce == 0 { loop k { while k < ulen; initial .o = out;
+            o' = o.push(lz_get(data, pos + 3 + k, 0)); }.o } else { out };
+            done' = ce != 0; err' = ce;
+          }
+        } else if ctrl < 128 {
+          pos' = pos + 1; done' = true; err' = arc_lz_err_corrupt();
+        } else if pos + 5 > data.len {
+          pos' = pos + 1; done' = true; err' = arc_lz_err_truncated();
+        } else {
+          usz = bitAnd(ctrl, 31) * 65536 + lz_get(data, pos + 1, 0) * 256 + lz_get(data, pos + 2, 0) + 1;
+          csz = lz_get(data, pos + 3, 0) * 256 + lz_get(data, pos + 4, 0) + 1;
+          rlvl = bitAnd(ctrl div 32, 3);
+          nds = if rlvl == 3 { out.len } else { dict_s };
+          nnr = if rlvl == 3 { false } else { need_r };
+          p_off = pos + 5;
+          need_prop = rlvl >= 2;
+          prop_b = if need_prop { lz_get(data, p_off, 255) } else { 0 };
+          plc = prop_b mod 9;
+          prem = prop_b div 9;
+          plp = prem mod 5;
+          ppb = prem div 5;
+          bad_hdr = (rlvl != 3 && need_r) || (!need_prop && !has_p)
+            || (need_prop && (p_off >= data.len || prop_b >= 225 || plc + plp > 4));
+          c_start = p_off + if need_prop { 1 } else { 0 };
+          c_end = c_start + csz;
+          if bad_hdr {
+            pos' = c_start; dict_s' = nds; need_r' = nnr; done' = true;
+            err' = if need_prop && p_off >= data.len { arc_lz_err_truncated() } else { arc_lz_err_corrupt() };
+          } else if c_end > data.len {
+            pos' = c_start; dict_s' = nds; need_r' = nnr; done' = true; err' = arc_lz_err_truncated();
+          } else {
+            st1 = if need_prop { lz_state_new(plc, plp,
+              ppb) } else if rlvl == 1 { lz_state_reset(st) } else { st };
+            dc = lz_decode_chunk(data, c_start, c_end, usz, nds, st1, out, total_in, max_out, max_ratio);
+            pos' = c_end; dict_s' = nds; has_p' = has_p || need_prop; need_r' = nnr;
+            st' = dc[1]; out' = dc[2]; done' = dc[0] != 0; err' = dc[0];
+          }
+        }
+      }
+    };
+    ArcLzOut(err: lp.err, consumed: lp.pos - start, out: if lp.err == 0 { lp.out } else { empty })
+  }
 };
 
+/// Runs the standalone self-check suite for the LZMA2 stream decoder returning `int`.
 arc_lz_self_check() -> int = {
-    // Uncompressed chunk (`0x01`, len-1=3, "Zed!") + EOPM (`0x00`), plus `lc+lp > 4` refusal (props=44).
-    local ok_s = [1, 0, 3, 90, 101, 100, 33, 0];
-    local d1 = arc_lz_decode_slice(ok_s, 0, ok_s.len, 1024, 100);
-    local bad_p = [224, 0, 0, 0, 5, 44, 0, 0, 0, 0, 0, 0];
-    local d2 = arc_lz_decode_slice(bad_p, 0, bad_p.len, 16, 100);
-    if d1.err == 0 && d1.out.len == 4 && d1.consumed == 8 && d2.err == arc_lz_err_corrupt() { 42 } else { 0 }
+  // Uncompressed chunk (`0x01`, len-1=3, "Zed!") + EOPM (`0x00`), plus `lc+lp > 4` refusal (props=44).
+  ok_s = [1, 0, 3, 90, 101, 100, 33, 0];
+  d1 = arc_lz_decode_slice(ok_s, 0, ok_s.len, 1024, 100);
+  bad_p = [224, 0, 0, 0, 5, 44, 0, 0, 0, 0, 0, 0];
+  d2 = arc_lz_decode_slice(bad_p, 0, bad_p.len, 16, 100);
+  if d1.err == 0 && d1.out.len == 4 && d1.consumed == 8 && d2.err == arc_lz_err_corrupt() { 42 } else { 0 }
 };

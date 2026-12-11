@@ -47,8 +47,8 @@ use zed_driver::live_patch::{
 };
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source_verified, format_word_surface, inspect_elf64,
-    verify_differential,
+    compile_source_with_mode, format_source_verified_with_mode, format_word_surface, inspect_elf64,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_kernel::Value;
@@ -59,7 +59,7 @@ use zed_rt::{
     RtContext, WriteIdempotencyPolicy,
 };
 use zed_span::{BytePos, FileId, Span};
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -117,7 +117,8 @@ fn read_zed_group(rels: &[&str]) -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.is_empty(),
         "zed-check diagnostics in `{name}`:\n{}",
@@ -149,7 +150,12 @@ fn run_jit_surface(name: &str, src: &str) -> Result<String, Box<dyn Error>> {
 
 fn assert_4way_and_elf_audit(tag: &str, full_src: &str, expected: &str) -> TestRes {
     let unit = compile_checked(&format!("{tag}.zed"), full_src)?;
-    let rep = verify_differential(tag, full_src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag,
+        full_src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -212,36 +218,36 @@ fn ascii_array_lit(s: &str) -> String {
 
 const LP_4WAY_MAIN: &str = r#"
 main() -> int = {
-    local cap = LpCap(granted_mask: 2047, allow_splice: true);
-    local t0 = lp_table_new();
-    local a0 = lp_table_add_fn(cap, t0, 111, 222, 0, []);
-    local cut = lp_is_alpha_cutoff_o1(a0[2].slots, 0, 111, 222);
-    local d1 = lp_apply_reactive_diff(cap, a0[2], [LpEditSpec(slot_id: 0, sig_hash: 111, alpha_hash: 333, required_caps: 0)]);
+    cap = LpCap(granted_mask: 2047, allow_splice: true);
+    t0 = lp_table_new();
+    a0 = lp_table_add_fn(cap, t0, 111, 222, 0, []);
+    cut = lp_is_alpha_cutoff_o1(a0[2].slots, 0, 111, 222);
+    d1 = lp_apply_reactive_diff(cap, a0[2], [LpEditSpec(slot_id: 0, sig_hash: 111, alpha_hash: 333, required_caps: 0)]);
     if cut && d1.ok && d1.checkpoint == lp_cp_body_only_cutoff() && d1.swapped_count == 1 { 202 } else { -1 }
 };
 "#;
 
 const IDEMP_R6_4WAY_MAIN: &str = r#"
 main() -> int = {
-    local w1 = IdempOpNode(op_id: 1, port_id: 1, has_key: true, key_id: 1, has_arg_digest: true, arg_digest: 11, is_read: false, is_order_independent_read: false, is_write: true, op_idempotent_write: true, is_resource_close: false, args_depend_on_prior_read: false, args_deterministic: true, has_distinct_keys_proof: true, has_verified_contract: false, is_barrier: false);
-    local w2 = w1 with { key_id = 2, arg_digest = 22 };
-    local s = idemp_compose_sequence([w1, w2]);
-    local spec_err = idemp_check_speculation(s);
-    local dce = idemp_check_dce(s);
-    local r6 = r6g_check_erased_purity([R6gErasedSite(is_erased: true, direct_impure: false, struct_id: 1, supplied_mask: 0, callee_impure: false)], [R6gStructDefault(struct_id: 1, field_idx: 0, default_impure: true, default_taint: 0, default_sink_forbid_mask: 0)]);
+    w1 = IdempOpNode(op_id: 1, port_id: 1, has_key: true, key_id: 1, has_arg_digest: true, arg_digest: 11, is_read: false, is_order_independent_read: false, is_write: true, op_idempotent_write: true, is_resource_close: false, args_depend_on_prior_read: false, args_deterministic: true, has_distinct_keys_proof: true, has_verified_contract: false, is_barrier: false);
+    w2 = w1 with { key_id = 2, arg_digest = 22 };
+    s = idemp_compose_sequence([w1, w2]);
+    spec_err = idemp_check_speculation(s);
+    dce = idemp_check_dce(s);
+    r6 = r6g_check_erased_purity([R6gErasedSite(is_erased: true, direct_impure: false, struct_id: 1, supplied_mask: 0, callee_impure: false)], [R6gStructDefault(struct_id: 1, field_idx: 0, default_impure: true, default_taint: 0, default_sink_forbid_mask: 0)]);
     if s.idempotent_write && spec_err == idemp_err_speculation() && dce == idemp_dce_keep_effectful() && r6 == r6g_err_erased_impure_default() { 303 } else { -1 }
 };
 "#;
 
 const RES_4WAY_MAIN: &str = r#"
 main() -> int = {
-    local p0 = res_pool_new();
-    local sp = res_default_spec(1);
-    local a0 = res_acquire(p0, sp, 77);
-    local a1 = res_acquire_with_deps(a0[0], sp, 88, [a0[1]]);
-    local p1 = res_release(a1[0], a0[1]);
-    local ne = res_notify_error(p1, a1[1], res_atom_timeout());
-    local p2 = res_release(ne[0], a1[1]);
+    p0 = res_pool_new();
+    sp = res_default_spec(1);
+    a0 = res_acquire(p0, sp, 77);
+    a1 = res_acquire_with_deps(a0[0], sp, 88, [a0[1]]);
+    p1 = res_release(a1[0], a0[1]);
+    ne = res_notify_error(p1, a1[1], res_atom_timeout());
+    p2 = res_release(ne[0], a1[1]);
     if !ne[1] && res_is_conserved(p2) && p2.tracker.physical_close_count == 2 { 404 } else { -1 }
 };
 "#;
@@ -251,8 +257,8 @@ fn r9_port_format_check_merge_and_4way_elf_audit() -> TestRes {
     let root = repo_root();
     for rel in PORTED_ZED_FILES {
         let src = fs::read_to_string(root.join(rel))?;
-        let fmt1 = format_source_verified(rel, &src)?;
-        let fmt2 = format_source_verified(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_verified_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_verified_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(fmt1.formatted, fmt2.formatted, "not idempotent: `{rel}`");
     }
     let mut merged = read_zed_group(PORTED_ZED_FILES)?;
@@ -264,15 +270,15 @@ fn r9_port_format_check_merge_and_4way_elf_audit() -> TestRes {
     le_src.push_str(&format!(
         r#"
 main() -> int = {{
-    local cap = LeEvalCap(granted_caps: 255, allow_untrusted: false, allow_secret: true, max_ops: 256, max_memory_bytes: 65536);
-    local pcap = LeLivePatchCap(eval_cap: cap, allow_native: true, allow_table_mutation: true);
-    local e1 = {};
-    local r_m1 = le_interpret_source(cap, e1, 1, 0, 0);
-    local r_m1b = le_interpret_source(cap, e1, 1, 6, 0);
-    local z = le_compile_source_to_zir(cap, e1, 1, 0, le_taint_clean());
-    local t0 = le_table_new(le_profile_balanced(), 0);
-    local added = le_compile_zir_to_native(pcap, z, t0);
-    local r_m4 = le_run_native_handle(cap, added.table, added.handle, 6, 0);
+    cap = LeEvalCap(granted_caps: 255, allow_untrusted: false, allow_secret: true, max_ops: 256, max_memory_bytes: 65536);
+    pcap = LeLivePatchCap(eval_cap: cap, allow_native: true, allow_table_mutation: true);
+    e1 = {};
+    r_m1 = le_interpret_source(cap, e1, 1, 0, 0);
+    r_m1b = le_interpret_source(cap, e1, 1, 6, 0);
+    z = le_compile_source_to_zir(cap, e1, 1, 0, le_taint_clean());
+    t0 = le_table_new(le_profile_balanced(), 0);
+    added = le_compile_zir_to_native(pcap, z, t0);
+    r_m4 = le_run_native_handle(cap, added.table, added.handle, 6, 0);
     if r_m1.ok && r_m1.val == 0 && r_m1b.ok && r_m1b.val == 7 && r_m4.ok && r_m4.val == 7 {{ 100 + r_m4.val }} else {{ -1 }}
 }};
 "#,
@@ -373,34 +379,34 @@ fn r9_port_live_rust_vs_zed_live_eval_parity() -> TestRes {
     zed_src.push_str(&format!(
         r#"
 main() -> (int, int, int, int, int, bool, int, int, int, int, int, int, bool, bool, int, int, bool) = {{
-    local cap = LeEvalCap(granted_caps: 255, allow_untrusted: false, allow_secret: true, max_ops: 256, max_memory_bytes: 65536);
-    local pcap = LeLivePatchCap(eval_cap: cap, allow_native: true, allow_table_mutation: true);
-    local s_arith = {};
-    local m1 = le_interpret_source(cap, s_arith, 2, 4, 5);
-    local z1 = le_compile_source_to_zir(cap, s_arith, 2, 0, le_taint_clean());
-    local m3 = le_interpret_zir(cap, z1, 4, 5);
-    local t0 = le_table_new(le_profile_balanced(), 0);
-    local add1 = le_compile_zir_to_native(pcap, z1, t0);
-    local m4 = le_run_native_handle(cap, add1.table, add1.handle, 4, 5);
-    local s_lazy = {};
-    local lz0 = le_interpret_source(cap, s_lazy, 1, 0, 0);
-    local lz6 = le_interpret_source(cap, s_lazy, 1, 6, 0);
-    local trap = le_interpret_source(cap, {}, 1, 0, 0);
-    local cs_bad = le_compile_source_to_zir(cap, {}, 1, 0, le_taint_clean());
-    local neg_d = le_interpret_source(cap, {}, 2, -7, -2);
-    local pos_m = le_interpret_source(cap, {}, 2, -7, 2);
-    local neg_m = le_interpret_source(cap, {}, 2, -7, -2);
-    local ovf_neg = le_interpret_source(cap, {}, 1, -9223372036854775807 - 1, 0);
-    local ovf_div = le_interpret_source(cap, {}, 2, -9223372036854775807 - 1, -1);
-    local pin = le_table_pin_epoch(add1.table);
-    local z2 = le_compile_source_to_zir(cap, {}, 2, 0, le_taint_clean());
-    local sw = le_table_swap(pcap, add1.handle.slot_id, z2, le_tier_native(), pin[0]);
-    local sw_idx_ok = le_lookup_alpha_o1(sw.table.alpha_keys, sw.table.alpha_vals, sw.table.alpha_mask, z2.alpha_hash) == add1.handle.slot_id
+    cap = LeEvalCap(granted_caps: 255, allow_untrusted: false, allow_secret: true, max_ops: 256, max_memory_bytes: 65536);
+    pcap = LeLivePatchCap(eval_cap: cap, allow_native: true, allow_table_mutation: true);
+    s_arith = {};
+    m1 = le_interpret_source(cap, s_arith, 2, 4, 5);
+    z1 = le_compile_source_to_zir(cap, s_arith, 2, 0, le_taint_clean());
+    m3 = le_interpret_zir(cap, z1, 4, 5);
+    t0 = le_table_new(le_profile_balanced(), 0);
+    add1 = le_compile_zir_to_native(pcap, z1, t0);
+    m4 = le_run_native_handle(cap, add1.table, add1.handle, 4, 5);
+    s_lazy = {};
+    lz0 = le_interpret_source(cap, s_lazy, 1, 0, 0);
+    lz6 = le_interpret_source(cap, s_lazy, 1, 6, 0);
+    trap = le_interpret_source(cap, {}, 1, 0, 0);
+    cs_bad = le_compile_source_to_zir(cap, {}, 1, 0, le_taint_clean());
+    neg_d = le_interpret_source(cap, {}, 2, -7, -2);
+    pos_m = le_interpret_source(cap, {}, 2, -7, 2);
+    neg_m = le_interpret_source(cap, {}, 2, -7, -2);
+    ovf_neg = le_interpret_source(cap, {}, 1, -9223372036854775807 - 1, 0);
+    ovf_div = le_interpret_source(cap, {}, 2, -9223372036854775807 - 1, -1);
+    pin = le_table_pin_epoch(add1.table);
+    z2 = le_compile_source_to_zir(cap, {}, 2, 0, le_taint_clean());
+    sw = le_table_swap(pcap, add1.handle.slot_id, z2, le_tier_native(), pin[0]);
+    sw_idx_ok = le_lookup_alpha_o1(sw.table.alpha_keys, sw.table.alpha_vals, sw.table.alpha_mask, z2.alpha_hash) == add1.handle.slot_id
         && le_lookup_alpha_o1(sw.table.alpha_keys, sw.table.alpha_vals, sw.table.alpha_mask, z1.alpha_hash) < 0;
-    local t_unp = le_table_unpin_epoch(sw.table, pin[1]);
-    local dr = le_table_drain_retired(t_unp);
-    local rm = le_table_remove(pcap, add1.handle.slot_id, dr[0]);
-    local after_rm = le_run_native_handle(cap, rm.table, add1.handle, 1, 2);
+    t_unp = le_table_unpin_epoch(sw.table, pin[1]);
+    dr = le_table_drain_retired(t_unp);
+    rm = le_table_remove(pcap, add1.handle.slot_id, dr[0]);
+    after_rm = le_run_native_handle(cap, rm.table, add1.handle, 1, 2);
     (
         m1.val, m3.val, m4.val, lz0.val, lz6.val, !trap.ok && trap.err == le_err_div_by_zero(),
         le_break_even_threshold(le_profile_tiny(), 100, 30, 10),
@@ -435,36 +441,36 @@ main() -> (int, int, int, int, int, bool, int, int, int, int, int, int, bool, bo
 
 const LP_PARITY_MAIN: &str = r#"
 main() -> (int, int, int, bool, bool, bool, int, int, int, int, int, bool) = {
-    local cap = LpCap(granted_mask: lp_cap_stdout(), allow_splice: true);
-    local t0 = lp_table_new();
-    local s_leaf = lp_compute_sig_hash(1, 1, 0, 0, 0, 0);
-    local s_mid = lp_compute_sig_hash(1, 1, 0, 0, 0, 0);
-    local a0 = lp_table_add_fn(cap, t0, s_leaf, 1001, 0, [1]);
-    local a1 = lp_table_add_fn(cap, a0[2], s_mid, 2001, 0, []);
-    local d1 = lp_apply_reactive_diff(cap, a1[2], [LpEditSpec(slot_id: 0, sig_hash: s_leaf, alpha_hash: 1001, required_caps: 0)]);
-    local d2 = lp_apply_reactive_diff(cap, d1.table, [LpEditSpec(slot_id: 0, sig_hash: s_leaf, alpha_hash: 1002, required_caps: 0)]);
-    local s_leaf_v2 = lp_compute_sig_hash(1, 2, 0, 0, 0, 0);
-    local d3 = lp_apply_reactive_diff(cap, d2.table, [LpEditSpec(slot_id: 0, sig_hash: s_leaf_v2, alpha_hash: 1003, required_caps: 0)]);
-    local esc_ok = !lp_cap_contains(cap, lp_cap_net_connect());
-    local rf0 = [LpRecordFieldVal(field_id: 1, ty_tag: lp_ty_int(), union_mask: 0, val_int: 10), LpRecordFieldVal(field_id: 2, ty_tag: lp_ty_int(), union_mask: 0, val_int: 20)];
-    local m_ok = lp_migrate_record(rf0, [LpSchemaField(field_id: 3, ty_tag: lp_ty_int(), union_mask: 0, has_default_int: true, default_int: 99), LpSchemaField(field_id: 1, ty_tag: lp_ty_int(), union_mask: 0, has_default_int: false, default_int: 0)], 2);
-    local m_dup = lp_migrate_record(m_ok.fields, [LpSchemaField(field_id: 1, ty_tag: lp_ty_int(), union_mask: 0, has_default_int: false, default_int: 0), LpSchemaField(field_id: 1, ty_tag: lp_ty_int(), union_mask: 0, has_default_int: false, default_int: 0)], 2);
-    local m_nar = lp_migrate_record(m_ok.fields, [LpSchemaField(field_id: 1, ty_tag: lp_ty_str(), union_mask: 0, has_default_int: false, default_int: 0)], 2);
-    local f_clean = LpLiveFrame(fn_slot: 1, pinned_epoch: 1, zir_pc: 4, port_log_cursor: 0, has_osr_proof: false, osr_skeleton_ok: false, osr_handles_ok: false, osr_local_ty_ok: false, osr_target_pc: 0, write_start: 0, write_len: 0);
-    local r_t0 = lp_recover_paused_stack(d2.table, [f_clean], [0], [], [], 0, 0, lp_policy_defer_boundary(), false);
-    local f_osr = LpLiveFrame(fn_slot: 0, pinned_epoch: 1, zir_pc: 4, port_log_cursor: 0, has_osr_proof: true, osr_skeleton_ok: true, osr_handles_ok: true, osr_local_ty_ok: true, osr_target_pc: 9, write_start: 0, write_len: 0);
-    local r_t1 = lp_recover_paused_stack(d2.table, [f_osr], [0], [], [], 0, 0, lp_policy_defer_boundary(), false);
-    local fw_id = LpFrameWrite(op_id: 1, arg_digest: 11, idempotent_write: true, has_key: true, key_id: 1, has_distinct_keys_proof: true);
-    local fw_other = LpFrameWrite(op_id: 2, arg_digest: 22, idempotent_write: true, has_key: true, key_id: 2, has_distinct_keys_proof: true);
-    local fw_conf = LpFrameWrite(op_id: 1, arg_digest: 99, idempotent_write: true, has_key: true, key_id: 1, has_distinct_keys_proof: true);
-    local f_t2 = f_osr with { has_osr_proof = false, write_start = 0, write_len = 1 };
-    local r_t2 = lp_recover_paused_stack(d2.table, [f_t2], [0], [fw_id], [fw_id, fw_other], 0, 0, lp_policy_defer_boundary(), false);
+    cap = LpCap(granted_mask: lp_cap_stdout(), allow_splice: true);
+    t0 = lp_table_new();
+    s_leaf = lp_compute_sig_hash(1, 1, 0, 0, 0, 0);
+    s_mid = lp_compute_sig_hash(1, 1, 0, 0, 0, 0);
+    a0 = lp_table_add_fn(cap, t0, s_leaf, 1001, 0, [1]);
+    a1 = lp_table_add_fn(cap, a0[2], s_mid, 2001, 0, []);
+    d1 = lp_apply_reactive_diff(cap, a1[2], [LpEditSpec(slot_id: 0, sig_hash: s_leaf, alpha_hash: 1001, required_caps: 0)]);
+    d2 = lp_apply_reactive_diff(cap, d1.table, [LpEditSpec(slot_id: 0, sig_hash: s_leaf, alpha_hash: 1002, required_caps: 0)]);
+    s_leaf_v2 = lp_compute_sig_hash(1, 2, 0, 0, 0, 0);
+    d3 = lp_apply_reactive_diff(cap, d2.table, [LpEditSpec(slot_id: 0, sig_hash: s_leaf_v2, alpha_hash: 1003, required_caps: 0)]);
+    esc_ok = !lp_cap_contains(cap, lp_cap_net_connect());
+    rf0 = [LpRecordFieldVal(field_id: 1, ty_tag: lp_ty_int(), union_mask: 0, val_int: 10), LpRecordFieldVal(field_id: 2, ty_tag: lp_ty_int(), union_mask: 0, val_int: 20)];
+    m_ok = lp_migrate_record(rf0, [LpSchemaField(field_id: 3, ty_tag: lp_ty_int(), union_mask: 0, has_default_int: true, default_int: 99), LpSchemaField(field_id: 1, ty_tag: lp_ty_int(), union_mask: 0, has_default_int: false, default_int: 0)], 2);
+    m_dup = lp_migrate_record(m_ok.fields, [LpSchemaField(field_id: 1, ty_tag: lp_ty_int(), union_mask: 0, has_default_int: false, default_int: 0), LpSchemaField(field_id: 1, ty_tag: lp_ty_int(), union_mask: 0, has_default_int: false, default_int: 0)], 2);
+    m_nar = lp_migrate_record(m_ok.fields, [LpSchemaField(field_id: 1, ty_tag: lp_ty_str(), union_mask: 0, has_default_int: false, default_int: 0)], 2);
+    f_clean = LpLiveFrame(fn_slot: 1, pinned_epoch: 1, zir_pc: 4, port_log_cursor: 0, has_osr_proof: false, osr_skeleton_ok: false, osr_handles_ok: false, osr_local_ty_ok: false, osr_target_pc: 0, write_start: 0, write_len: 0);
+    r_t0 = lp_recover_paused_stack(d2.table, [f_clean], [0], [], [], 0, 0, lp_policy_defer_boundary(), false);
+    f_osr = LpLiveFrame(fn_slot: 0, pinned_epoch: 1, zir_pc: 4, port_log_cursor: 0, has_osr_proof: true, osr_skeleton_ok: true, osr_handles_ok: true, osr_local_ty_ok: true, osr_target_pc: 9, write_start: 0, write_len: 0);
+    r_t1 = lp_recover_paused_stack(d2.table, [f_osr], [0], [], [], 0, 0, lp_policy_defer_boundary(), false);
+    fw_id = LpFrameWrite(op_id: 1, arg_digest: 11, idempotent_write: true, has_key: true, key_id: 1, has_distinct_keys_proof: true);
+    fw_other = LpFrameWrite(op_id: 2, arg_digest: 22, idempotent_write: true, has_key: true, key_id: 2, has_distinct_keys_proof: true);
+    fw_conf = LpFrameWrite(op_id: 1, arg_digest: 99, idempotent_write: true, has_key: true, key_id: 1, has_distinct_keys_proof: true);
+    f_t2 = f_osr with { has_osr_proof = false, write_start = 0, write_len = 1 };
+    r_t2 = lp_recover_paused_stack(d2.table, [f_t2], [0], [fw_id], [fw_id, fw_other], 0, 0, lp_policy_defer_boundary(), false);
     // Multi-epoch Policy-A regression: d3.table has current_epoch=3 and retired pages at epochs 1 & 2; frame pinned_epoch=1 MUST keep BOTH pages retained!
-    local f_t3 = f_osr with { has_osr_proof = false, pinned_epoch = 1, write_start = 0, write_len = 3 };
-    local r_t3 = lp_recover_paused_stack(d3.table, [f_t3], [0], [fw_id, fw_other, fw_conf], [fw_id, fw_other, fw_conf], 0, 0, lp_policy_defer_boundary(), false);
+    f_t3 = f_osr with { has_osr_proof = false, pinned_epoch = 1, write_start = 0, write_len = 3 };
+    r_t3 = lp_recover_paused_stack(d3.table, [f_t3], [0], [fw_id, fw_other, fw_conf], [fw_id, fw_other, fw_conf], 0, 0, lp_policy_defer_boundary(), false);
     // Duplicate-slot edit batch deduplicates `dirty_slots` to length 1.
-    local d_dup = lp_apply_reactive_diff(cap, d2.table, [LpEditSpec(slot_id: 0, sig_hash: s_leaf, alpha_hash: 1004, required_caps: 0), LpEditSpec(slot_id: 0, sig_hash: s_leaf, alpha_hash: 1005, required_caps: 0)]);
-    local r_pb = lp_recover_paused_stack(d2.table, [f_t3], [0], [fw_id, fw_other, fw_conf], [fw_id, fw_other, fw_conf], 0, 0, lp_policy_wave_checkpoint(), false);
+    d_dup = lp_apply_reactive_diff(cap, d2.table, [LpEditSpec(slot_id: 0, sig_hash: s_leaf, alpha_hash: 1004, required_caps: 0), LpEditSpec(slot_id: 0, sig_hash: s_leaf, alpha_hash: 1005, required_caps: 0)]);
+    r_pb = lp_recover_paused_stack(d2.table, [f_t3], [0], [fw_id, fw_other, fw_conf], [fw_id, fw_other, fw_conf], 0, 0, lp_policy_wave_checkpoint(), false);
     (
         d1.checkpoint, d2.checkpoint, d3.checkpoint,
         esc_ok && d3.dirty_slots.len == 2 && d_dup.dirty_slots.len == 1,
@@ -598,12 +604,12 @@ impl ResourceSpec<ParityRes, Arc<AtomicU64>, ()> for ParityDefaultSpec {
 
 const IDEMP_R6_RES_PARITY_MAIN: &str = r#"
 main() -> (bool, bool, bool, bool, bool, int, int, int, int, int, int) = {
-    local w1 = IdempOpNode(op_id: 1, port_id: 1, has_key: true, key_id: 1, has_arg_digest: true, arg_digest: 11, is_read: false, is_order_independent_read: false, is_write: true, op_idempotent_write: true, is_resource_close: false, args_depend_on_prior_read: false, args_deterministic: true, has_distinct_keys_proof: true, has_verified_contract: false, is_barrier: false);
-    local w2 = w1 with { key_id = 2, arg_digest = 22 };
-    local rd = w1 with { is_read = true, is_write = false };
-    local s_disj = idemp_compose_sequence([w1, w2]);
-    local s_rmw = idemp_compose_sequence([rd, w1]);
-    local idemp_ok_all = s_disj.idempotent_write && !s_rmw.idempotent_write
+    w1 = IdempOpNode(op_id: 1, port_id: 1, has_key: true, key_id: 1, has_arg_digest: true, arg_digest: 11, is_read: false, is_order_independent_read: false, is_write: true, op_idempotent_write: true, is_resource_close: false, args_depend_on_prior_read: false, args_deterministic: true, has_distinct_keys_proof: true, has_verified_contract: false, is_barrier: false);
+    w2 = w1 with { key_id = 2, arg_digest = 22 };
+    rd = w1 with { is_read = true, is_write = false };
+    s_disj = idemp_compose_sequence([w1, w2]);
+    s_rmw = idemp_compose_sequence([rd, w1]);
+    idemp_ok_all = s_disj.idempotent_write && !s_rmw.idempotent_write
         && idemp_check_speculation(s_disj) == idemp_err_speculation()
         && idemp_check_dce(s_disj) == idemp_dce_keep_effectful()
         && idemp_check_loop_hoist(s_disj, 0, true, false, true) == idemp_err_zero_trip_hoist()
@@ -611,50 +617,50 @@ main() -> (bool, bool, bool, bool, bool, int, int, int, int, int, int) = {
         && idemp_check_concurrent(1, idemp_commutes_none(), true, 1, 1, idemp_commutes_none(), true, 1) == idemp_err_concurrent_conflict()
         && idemp_check_retry_or_hedge(IdempSummary(writes_external: true, idempotent_write: false, reason: 5), false, false) == idemp_err_non_idemp_retry()
         && idemp_certify_recovery(w1, w1)[0] && !idemp_certify_recovery(w1 with { args_deterministic = false }, w1)[0];
-    local fw1 = IdempFrameWrite(op_id: 1, arg_digest: 11, idempotent_write: true, has_key: true, key_id: 1, has_distinct_keys_proof: true);
-    local fw_non = IdempFrameWrite(op_id: 2, arg_digest: 99, idempotent_write: false, has_key: false, key_id: 0, has_distinct_keys_proof: false);
-    local rw_ins = idemp_can_promote_rewind([fw1], [fw_non, fw1]);
-    local coal = idemp_plan_adjacent_coalesce([w1, w1]);
-    local ast_loop = idemp_analyze_ast([
+    fw1 = IdempFrameWrite(op_id: 1, arg_digest: 11, idempotent_write: true, has_key: true, key_id: 1, has_distinct_keys_proof: true);
+    fw_non = IdempFrameWrite(op_id: 2, arg_digest: 99, idempotent_write: false, has_key: false, key_id: 0, has_distinct_keys_proof: false);
+    rw_ins = idemp_can_promote_rewind([fw1], [fw_non, fw1]);
+    coal = idemp_plan_adjacent_coalesce([w1, w1]);
+    ast_loop = idemp_analyze_ast([
         IdempAstStep(kind: 5, sym_or_op: 0, port_id: 0, src_a: -1, src_b: -1, flag_a: false, flag_b: false),
         IdempAstStep(kind: 2, sym_or_op: 1, port_id: 1, src_a: -1, src_b: -1, flag_a: true, flag_b: false),
         IdempAstStep(kind: 6, sym_or_op: 0, port_id: 0, src_a: -1, src_b: -1, flag_a: false, flag_b: false),
     ], true, false);
-    local r6_defs = [
+    r6_defs = [
         R6gStructDefault(struct_id: 1, field_idx: 0, default_impure: true, default_taint: r6g_taint_secret(), default_sink_forbid_mask: 0),
         R6gStructDefault(struct_id: 2, field_idx: 30, default_impure: true, default_taint: r6g_taint_secret(), default_sink_forbid_mask: 0),
     ];
-    local r6_bad = r6g_check_erased_purity([R6gErasedSite(is_erased: true, direct_impure: false, struct_id: 1, supplied_mask: 0, callee_impure: false)], r6_defs);
-    local r6_sup = r6g_check_erased_purity([R6gErasedSite(is_erased: true, direct_impure: false, struct_id: 1, supplied_mask: 1, callee_impure: false)], r6_defs);
+    r6_bad = r6g_check_erased_purity([R6gErasedSite(is_erased: true, direct_impure: false, struct_id: 1, supplied_mask: 0, callee_impure: false)], r6_defs);
+    r6_sup = r6g_check_erased_purity([R6gErasedSite(is_erased: true, direct_impure: false, struct_id: 1, supplied_mask: 1, callee_impure: false)], r6_defs);
     // Field 30 impure default MUST NOT be masked by supplying field 0 (`supplied_mask = 1`)!
-    local r6_f30 = r6g_check_erased_purity([R6gErasedSite(is_erased: true, direct_impure: false, struct_id: 2, supplied_mask: 1, callee_impure: false)], r6_defs);
-    local h_dir = r6g_call_loc_hash(R6gCallSite(kind: r6g_loc_direct(), file_id: 0, span_start: 10, span_end: 20, callee_id: 1, callback_param_idx: -1, struct_id: -1, field_idx: -1));
-    local h_hof = r6g_call_loc_hash(R6gCallSite(kind: r6g_loc_hof_callback(), file_id: 0, span_start: 10, span_end: 20, callee_id: 1, callback_param_idx: 0, struct_id: -1, field_idx: -1));
-    local t_rep = r6g_propagate_taint(4, [r6g_taint_secret(), 0, 0, 0], [
+    r6_f30 = r6g_check_erased_purity([R6gErasedSite(is_erased: true, direct_impure: false, struct_id: 2, supplied_mask: 1, callee_impure: false)], r6_defs);
+    h_dir = r6g_call_loc_hash(R6gCallSite(kind: r6g_loc_direct(), file_id: 0, span_start: 10, span_end: 20, callee_id: 1, callback_param_idx: -1, struct_id: -1, field_idx: -1));
+    h_hof = r6g_call_loc_hash(R6gCallSite(kind: r6g_loc_hof_callback(), file_id: 0, span_start: 10, span_end: 20, callee_id: 1, callback_param_idx: 0, struct_id: -1, field_idx: -1));
+    t_rep = r6g_propagate_taint(4, [r6g_taint_secret(), 0, 0, 0], [
         R6gTaintStep(kind: 1, dst_a: 1, dst_b: 2, src_a: 0, src_b: 3, extra: 0),
         R6gTaintStep(kind: 5, dst_a: 0, dst_b: 0, src_a: 2, src_b: -1, extra: r6g_taint_secret()),
     ], r6_defs);
-    local r6_ok_all = r6_bad == r6g_err_erased_impure_default() && r6_sup == r6g_ok() && r6_f30 == r6g_err_erased_impure_default() && h_dir != h_hof && !t_rep.ok && t_rep.violations == 1;
-    local sp = res_default_spec(1);
-    local a0 = res_acquire(res_pool_new(), sp, 1);
-    local built = loop {
-        initial i = 1; initial p = a0[0]; initial tip = a0[1];
+    r6_ok_all = r6_bad == r6g_err_erased_impure_default() && r6_sup == r6g_ok() && r6_f30 == r6g_err_erased_impure_default() && h_dir != h_hof && !t_rep.ok && t_rep.violations == 1;
+    sp = res_default_spec(1);
+    a0 = res_acquire(res_pool_new(), sp, 1);
+    built = loop {
+        initial i = 1; initial .p = a0[0]; initial .tip = a0[1];
         while i < 64;
-        local nxt = res_acquire_with_deps(p, sp, i + 1, [tip]);
+        nxt = res_acquire_with_deps(p, sp, i + 1, [tip]);
         p' = res_release(nxt[0], tip);
         tip' = nxt[1];
         i' = i + 1;
     };
-    local ne = res_notify_error(built.p, built.tip, res_atom_timeout());
-    local br = res_begin_borrow(ne[0], built.tip);
-    local cl_in_br = res_close_once(br[0], built.tip);
-    local closed_early_phys = cl_in_br[0].tracker.physical_close_count;
-    local after_br = res_end_borrow(cl_in_br[0], built.tip);
-    local p_done = res_release(after_br, built.tip);
-    local ret_rej = res_retry_checked(res_policy_non_idempotent(), 3, res_backoff_constant(), 10, 0, 0, 0, [res_ok()], [1]);
-    local ret_ok = res_retry_checked(res_policy_idempotent(), 3, res_backoff_constant(), 10, 0, 0, 0, [res_atom_io_lost(), res_atom_io_lost(), res_ok()], [0, 0, 42]);
-    local hdg_ok = res_hedge_checked(res_policy_pure(), 10, 0, true, true, 50, 10, true, 5, 20);
-    local hdg_dl = res_hedge_checked(res_policy_pure(), 10, 100, false, true, 200, 0, true, 500, 99);
+    ne = res_notify_error(built.p, built.tip, res_atom_timeout());
+    br = res_begin_borrow(ne[0], built.tip);
+    cl_in_br = res_close_once(br[0], built.tip);
+    closed_early_phys = cl_in_br[0].tracker.physical_close_count;
+    after_br = res_end_borrow(cl_in_br[0], built.tip);
+    p_done = res_release(after_br, built.tip);
+    ret_rej = res_retry_checked(res_policy_non_idempotent(), 3, res_backoff_constant(), 10, 0, 0, 0, [res_ok()], [1]);
+    ret_ok = res_retry_checked(res_policy_idempotent(), 3, res_backoff_constant(), 10, 0, 0, 0, [res_atom_io_lost(), res_atom_io_lost(), res_ok()], [0, 0, 42]);
+    hdg_ok = res_hedge_checked(res_policy_pure(), 10, 0, true, true, 50, 10, true, 5, 20);
+    hdg_dl = res_hedge_checked(res_policy_pure(), 10, 100, false, true, 200, 0, true, 500, 99);
     (
         idemp_ok_all,
         rw_ins.tier == idemp_tier3_order_changed() && coal.kept_count == 1 && coal.coalesced_count == 1 && !ast_loop.idempotent_write,

@@ -10,16 +10,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_codegen::ffi_call::{extract_elf_dt_needed, extract_elf_rpaths};
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
-use zed_driver::oracle::{MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_differential};
+use zed_driver::oracle::{MAX_STANDALONE_AOT_BYTES, OracleConfig};
 use zed_driver::{
-    BuildConfig, CompileConfig, build_aot, compile_source, format_source, inspect_elf64,
+    BuildConfig, CompileConfig, SyntaxMode, build_aot, compile_source_with_mode,
+    format_source_with_mode, inspect_elf64, verify_differential_with_mode,
 };
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::ast_eq::check_modules_structurally_equal;
+use zed_syntax::ast::{BindTarget, Decl, Expr, ExprId, InitTarget, Stmt};
+use zed_syntax::ast_eq::check_modules_structurally_equal_with_mode;
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, load_corpus};
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 pub type TestRes = Result<(), Box<dyn Error>>;
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -159,14 +161,159 @@ pub fn audit_elf_strict(tag: &str, elf: &[u8]) -> TestRes {
     Ok(())
 }
 
+pub fn detect_mode(src: &str) -> SyntaxMode {
+    let mut interner = Interner::new();
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
+    if parsed.errors.is_empty() {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    }
+}
+
+pub fn check_config_for(mode: SyntaxMode) -> CheckConfig {
+    match mode {
+        SyntaxMode::DotAssign => CheckConfig::DOT_ASSIGN,
+        SyntaxMode::Legacy => CheckConfig::UNIFORM_BLOCKS,
+    }
+}
+
+/// Converts a staged copy of a still-Legacy `zed/bootstrap/` unit to `DotAssign`
+/// when linking alongside migrated `zed/bootstrap_full/` modules; no-op once migrated.
+pub fn stage_as_dot_assign(src: &str) -> String {
+    if detect_mode(src) == SyntaxMode::DotAssign {
+        return src.to_owned();
+    }
+    let mut interner = Interner::new();
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::Legacy);
+    let arena = &parsed.arena;
+    let bytes = src.as_bytes();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let push_dots = |start: usize, end: usize, edits: &mut Vec<(usize, usize, String)>| {
+        let lim = end.min(bytes.len());
+        let mut i = start;
+        loop {
+            while i < lim && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= lim || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                break;
+            }
+            let id_s = i;
+            while i < lim && is_id(bytes[i]) {
+                i += 1;
+            }
+            if &src[id_s..i] != "_" && bytes.get(i) != Some(&b'\'') {
+                edits.push((id_s, id_s, ".".to_owned()));
+            }
+            while i < lim && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < lim && bytes[i] == b',' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    };
+    for raw in 0..u32::try_from(arena.expr_count()).unwrap_or(u32::MAX) {
+        let Some(Expr::Block { stmts, tail }) = arena.expr(ExprId(raw)) else {
+            continue;
+        };
+        for &stmt in stmts {
+            match arena.stmt(stmt) {
+                Some(Stmt::Bind { local: true, .. }) => {
+                    if let Some(sp) = arena.stmt_span(stmt) {
+                        let s = sp.start.as_usize();
+                        if src.get(s..s + 5) == Some("local")
+                            && bytes.get(s + 5).is_some_and(u8::is_ascii_whitespace)
+                        {
+                            let mut e = s + 5;
+                            while bytes.get(e).is_some_and(u8::is_ascii_whitespace) {
+                                e += 1;
+                            }
+                            edits.push((s, e, String::new()));
+                        }
+                    }
+                }
+                Some(Stmt::Bind {
+                    local: false,
+                    targets,
+                    ..
+                }) if tail.is_none() && !matches!(targets.as_slice(), [BindTarget::Wild]) => {
+                    if let Some(sp) = arena.stmt_span(stmt) {
+                        push_dots(sp.start.as_usize(), sp.end.as_usize(), &mut edits);
+                    }
+                }
+                Some(Stmt::Initial {
+                    target: InitTarget::Typed { .. } | InitTarget::Names(_),
+                    ..
+                }) => {
+                    if let Some(sp) = arena.stmt_span(stmt) {
+                        let s = sp.start.as_usize();
+                        if src.get(s..s + 7) == Some("initial") {
+                            push_dots(s + 7, sp.end.as_usize(), &mut edits);
+                        }
+                    }
+                }
+                Some(&Stmt::Decl(mut did)) => {
+                    while let Some(Decl::Annotated { decl, .. }) = arena.decl(did) {
+                        did = *decl;
+                    }
+                    let is_loc = matches!(
+                        arena.decl(did),
+                        Some(
+                            Decl::Bind { local: true, .. }
+                                | Decl::Function { local: true, .. }
+                                | Decl::Method { local: true, .. }
+                                | Decl::TypeAlias { local: true, .. }
+                                | Decl::Struct { local: true, .. }
+                        )
+                    );
+                    if is_loc
+                        && let Some(sp) = arena.stmt_span(stmt).or_else(|| arena.decl_span(did))
+                    {
+                        let s = sp.start.as_usize();
+                        if src.get(s..s + 5) == Some("local")
+                            && bytes.get(s + 5).is_some_and(u8::is_ascii_whitespace)
+                        {
+                            let mut e = s + 5;
+                            while bytes.get(e).is_some_and(u8::is_ascii_whitespace) {
+                                e += 1;
+                            }
+                            edits.push((s, e, String::new()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    edits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut cur = 0;
+    for (s, e, rep) in edits {
+        if s < cur {
+            continue;
+        }
+        out.push_str(&src[cur..s]);
+        out.push_str(&rep);
+        cur = e;
+    }
+    out.push_str(&src[cur..]);
+    out
+}
+
 pub fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
     assert_eq!(rep.aot_canonical, want, "[{tag}] unexpected result");
     assert!(rep.max_check_executions <= 1 && rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     let dir = temp_dir(tag)?;
     let built = build_aot(&unit, &BuildConfig::new(dir.0.join("aot_bin")))?;
     audit_elf_strict(tag, &fs::read(&built.binary.path)?)
@@ -452,17 +599,25 @@ pub fn verify_ledger_zero_gap_manifest() -> Result<usize, Box<dyn Error>> {
 pub fn verify_one_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {
     let src = read_rel(rel)?;
     assert!(src.lines().count() <= 500, "{rel} exceeds 500 LOC");
-    let f1 = format_source(rel, &src)?;
-    let f2 = format_source(rel, &f1.formatted)?;
+    let f1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+    let f2 = format_source_with_mode(rel, &f1.formatted, SyntaxMode::DotAssign)?;
     assert_eq!(f1.formatted, f2.formatted, "non-idempotent format: {rel}");
     let (mut i1, mut i2) = (Interner::new(), Interner::new());
-    let p1 = parse_module(FileId(0), &src, &mut i1);
-    let p2 = parse_module(FileId(1), &f1.formatted, &mut i2);
+    let p1 = parse_module_with_mode(FileId(0), &src, &mut i1, SyntaxMode::DotAssign);
+    let p2 = parse_module_with_mode(FileId(1), &f1.formatted, &mut i2, SyntaxMode::DotAssign);
     assert!(p1.errors.is_empty() && p2.errors.is_empty());
-    check_modules_structurally_equal(&p1.arena, &i1, &p1.top_decls, &p2.arena, &i2, &p2.top_decls)?;
+    check_modules_structurally_equal_with_mode(
+        &p1.arena,
+        &i1,
+        &p1.top_decls,
+        &p2.arena,
+        &i2,
+        &p2.top_decls,
+        SyntaxMode::DotAssign,
+    )?;
     let mut ci = Interner::new();
     let (pc, rc, tc) =
-        check_module_source_with_config(FileId(0), &src, &mut ci, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(0), &src, &mut ci, CheckConfig::DOT_ASSIGN);
     assert!(
         pc.errors.is_empty() && rc.errors.is_empty() && tc.diags.is_empty(),
         "check failed on {rel}: {:?} {:?} {:?}",

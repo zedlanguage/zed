@@ -19,9 +19,10 @@ use zed_opt::{SimdElemKind, TierVectorPlan, plan_multi_tier_vectorization};
 use zed_rt::{CpuFeatureOverride, DEFAULT_STACK_LIMIT, host_cpu_feature_mask};
 use zed_span::SourceMap;
 use zed_stage::{
-    IntrinsicStageReport, StagedUnit, compile_unit_interleaved_with_intrinsics,
+    IntrinsicStageReport, StagedUnit, compile_unit_interleaved_with_mode,
     stage_intrinsics_multi_tier, stage_intrinsics_single_target,
 };
+use zed_syntax::SyntaxMode;
 use zed_verify::TraceOrderCert;
 use zed_zir::{CpuTierSpec, NodeKind, PrimOp, TargetArch, ZirModule};
 
@@ -33,7 +34,7 @@ use crate::oracle::{
 use crate::pipeline::{
     BuildConfig, BuildOutput, CompileConfig, CompiledUnit, RunConfig, build_aot, run_jit,
 };
-use crate::prelude::prepare_source_with_prelude;
+use crate::prelude::prepare_source_with_mode;
 use crate::remarks::inspect_compiled_unit;
 use crate::{DriverError, io_err};
 
@@ -197,16 +198,27 @@ fn stage_and_plan_tiers(
     })
 }
 
-/// Compiles `source` for explicit `tiers`, running stage-time `TargetHasIntrinsic`
-/// pruning, multi-tier specialization (`fn__tierK`), fallback-body tree-shaking,
-/// and per-tier vectorization planning (`zed-opt::intrinsic_vec`).
+/// Compiles `source` for explicit `tiers` under [`SyntaxMode::Legacy`].
 pub fn compile_source_with_cpu_tiers(
     file_name: &str,
     source: &str,
     tiers: &[CpuTierSpec],
     config: CompileConfig,
 ) -> Result<MultiTierCompileOutput, DriverError> {
-    let prepared = prepare_source_with_prelude(source, config.use_prelude);
+    compile_source_with_cpu_tiers_with_mode(file_name, source, tiers, config, SyntaxMode::Legacy)
+}
+
+/// Compiles `source` for explicit `tiers` under an explicit [`SyntaxMode`], running
+/// stage-time `TargetHasIntrinsic` pruning, multi-tier specialization (`fn__tierK`),
+/// fallback-body tree-shaking, and per-tier vectorization planning (`zed-opt::intrinsic_vec`).
+pub fn compile_source_with_cpu_tiers_with_mode(
+    file_name: &str,
+    source: &str,
+    tiers: &[CpuTierSpec],
+    config: CompileConfig,
+    mode: SyntaxMode,
+) -> Result<MultiTierCompileOutput, DriverError> {
+    let prepared = prepare_source_with_mode(source, config.use_prelude, mode);
     let effective = prepared.source.as_ref();
     let mut sources = SourceMap::new();
     let file_id = sources.add_file_raw(file_name, effective).map_err(io_err)?;
@@ -217,12 +229,13 @@ pub fn compile_source_with_cpu_tiers(
         allow_intrinsic_decls: false,
         trusted_prelude_start: prepared.trusted_prelude_start,
     };
-    let mut staged = compile_unit_interleaved_with_intrinsics(
+    let mut staged = compile_unit_interleaved_with_mode(
         file_id,
         effective,
         icfg,
         &mut interner,
         config.stage_limits,
+        mode,
     )?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
     let effective_tiers = if tiers.is_empty() {

@@ -69,7 +69,7 @@ fn legacy(rel: &str) -> Result<Program, Box<dyn Error>> {
     Ok(Program {
         tag: rel.replace(['/', '.'], "_"),
         src: fs::read_to_string(disk(rel))?,
-        mode: SyntaxMode::Legacy,
+        mode: SyntaxMode::DotAssign,
     })
 }
 
@@ -373,7 +373,7 @@ fn t06_workspace_loader_carries_level() -> TestRes {
     let legacy_path = disk("bootstrap_full/rt/retained_port/handle_table.zed");
     let dot_path = stage_selfhost("span_ws", &["span"], SPAN_ENTRY)?;
     for (path, mode) in [
-        (legacy_path, SyntaxMode::Legacy),
+        (legacy_path, SyntaxMode::DotAssign),
         (dot_path, SyntaxMode::DotAssign),
     ] {
         let mut seen = Vec::new();

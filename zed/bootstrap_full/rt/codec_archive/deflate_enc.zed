@@ -1,90 +1,109 @@
-// Canonical RFC 1951 DEFLATE (fixed Huffman) & RFC 1952 gzip encoder
-// (`zed/bootstrap_full/rt/codec_archive/deflate_enc.zed`, `PortCaps = []`). Pure, zero I/O.
+//! Canonical RFC 1951 DEFLATE (fixed Huffman) & RFC 1952 gzip encoder
+//! (`zed/bootstrap_full/rt/codec_archive/deflate_enc.zed`, `PortCaps = []`). Pure, zero I/O.
 
+/// Data record for the DEFLATE/CRC-32 carrying arc cd bw (`out`, `buf`, `cnt`, `v`).
 struct ArcCdBw { out: Vec(int), buf: int, cnt: int }
 
-local de_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
-
-local de_pow2(n: int) -> int =
-    loop i { while i < n; initial p = 1; p' = p * 2; }.p;
-
-local de_crc32(data: Vec(int)) -> int = {
-    local tbl = loop i {
-        while i < 256;
-        initial t: Vec(int) = [];
-        local c = loop j {
-            while j < 8;
-            initial v = i;
-            v' = if bitAnd(v, 1) != 0 { bitXor(3988292384, v div 2) } else { v div 2 };
-        }.v;
-        t' = t.push(c);
-    }.t;
-    local raw = loop i {
-        while i < data.len;
-        initial crc = 4294967295;
-        local idx = bitAnd(bitXor(crc, de_get(data, i, 0)), 255);
-        crc' = bitXor(de_get(tbl, idx, 0), crc div 256);
-    }.crc;
-    bitXor(raw, 4294967295)
+local de_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
+  v[i] else #outOfBounds -> fb
 };
 
-local de_bw_write(bw: ArcCdBw, val: int, n: int) -> ArcCdBw = {
-    local b1 = bw.buf + val * de_pow2(bw.cnt);
-    local c1 = bw.cnt + n;
-    local fl = loop {
-        initial o = bw.out; initial b = b1; initial c = c1;
-        while c >= 8;
-        o' = o.push(bitAnd(b, 255));
-        b' = b div 256; c' = c - 8;
-    };
-    ArcCdBw(out: fl.o, buf: fl.b, cnt: fl.c)
-};
+local de_pow2(n: int) -> int = loop i {
+  while i < n;
+  initial .p = 1;
+  p' = p * 2;
+}.p;
 
-local de_rev_bits(code: int, bits: int) -> int =
-    loop i {
-        while i < bits;
-        initial v = code; initial r = 0;
-        r' = r * 2 + bitAnd(v, 1);
-        v' = v div 2;
-    }.r;
+local de_crc32(data: Vec(int)) -> int {
+  tbl = loop i {
+    while i < 256;
+    initial .t: Vec(int) = [];
+    c = loop j {
+      while j < 8;
+      initial .v = i;
+      v' = if bitAnd(v, 1) != 0 { bitXor(3988292384, v div 2) } else { v div 2 };
+    }.v;
+    t' = t.push(c);
+  }.t;
+  raw = loop i {
+    while i < data.len;
+    initial .crc = 4294967295;
+    idx = bitAnd(bitXor(crc, de_get(data, i, 0)), 255);
+    crc' = bitXor(de_get(tbl, idx, 0), crc div 256);
+  }.crc;
+  bitXor(raw, 4294967295)
+}
 
-local de_bw_fixed_lit(bw: ArcCdBw, sym: int) -> ArcCdBw =
-    if sym <= 143 { de_bw_write(bw, de_rev_bits(48 + sym, 8), 8) }
-    else if sym <= 255 { de_bw_write(bw, de_rev_bits(400 + (sym - 144), 9), 9) }
-    else if sym <= 279 { de_bw_write(bw, de_rev_bits(sym - 256, 7), 7) }
-    else { de_bw_write(bw, de_rev_bits(192 + (sym - 280), 8), 8) };
+local de_bw_write(bw: ArcCdBw, val: int, n: int) -> ArcCdBw {
+  b1 = bw.buf + val * de_pow2(bw.cnt);
+  c1 = bw.cnt + n;
+  fl = loop {
+    initial .o = bw.out;
+    initial .b = b1;
+    initial .c = c1;
+    while c >= 8;
+    o' = o.push(bitAnd(b, 255));
+    b' = b div 256;
+    c' = c - 8;
+  };
+  ArcCdBw(out: fl.o, buf: fl.b, cnt: fl.c)
+}
+
+local de_rev_bits(code: int, bits: int) -> int = loop i {
+  while i < bits;
+  initial v = code;
+  initial .r = 0;
+  r' = r * 2 + bitAnd(v, 1);
+  v' = v div 2;
+}.r;
+
+local de_bw_fixed_lit(bw: ArcCdBw, sym: int) -> ArcCdBw = if sym <= 143 {
+  de_bw_write(bw, de_rev_bits(48 + sym, 8), 8)
+} else if sym <= 255 { de_bw_write(bw, de_rev_bits(400 + (sym - 144), 9), 9) } else if sym <= 279 {
+  de_bw_write(bw, de_rev_bits(sym - 256, 7), 7)
+} else { de_bw_write(bw, de_rev_bits(192 + (sym - 280), 8), 8) };
 
 /// Encodes `raw` as a single final RFC 1951 fixed-Huffman DEFLATE block (`BFINAL=1, BTYPE=1`).
-arc_cd_deflate_raw(raw: Vec(int)) -> Vec(int) = {
-    local bw0 = de_bw_write(de_bw_write(ArcCdBw(out: [], buf: 0, cnt: 0), 1, 1), 1, 2);
-    local bw1 = loop i {
-        while i < raw.len;
-        initial bw = bw0;
-        bw' = de_bw_fixed_lit(bw, de_get(raw, i, 0));
-    }.bw;
-    local bw2 = de_bw_fixed_lit(bw1, 256);
-    if bw2.cnt > 0 { bw2.out.push(bitAnd(bw2.buf, 255)) } else { bw2.out }
-};
+arc_cd_deflate_raw(raw: Vec(int)) -> Vec(int) {
+  bw0 = de_bw_write(de_bw_write(ArcCdBw(out: [], buf: 0, cnt: 0), 1, 1), 1, 2);
+  bw1 = loop i {
+    while i < raw.len;
+    initial .bw = bw0;
+    bw' = de_bw_fixed_lit(bw, de_get(raw, i, 0));
+  }.bw;
+  bw2 = de_bw_fixed_lit(bw1, 256);
+  if bw2.cnt > 0 { bw2.out.push(bitAnd(bw2.buf, 255)) } else { bw2.out }
+}
 
 /// Wraps `raw` in a canonical RFC 1952 gzip member (10-B header + DEFLATE + LE CRC-32 & ISIZE).
-arc_cd_gzip_encode(raw: Vec(int)) -> Vec(int) = {
-    local defl = arc_cd_deflate_raw(raw);
-    local crc = de_crc32(raw);
-    local hdr = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255];
-    local mid = loop i { while i < defl.len; initial o = hdr; o' = o.push(de_get(defl, i, 0)); }.o;
-    local sz = bitAnd(raw.len, 4294967295);
-    mid.push(bitAnd(crc, 255)).push(bitAnd(crc div 256, 255))
-        .push(bitAnd(crc div 65536, 255)).push(bitAnd(crc div 16777216, 255))
-        .push(bitAnd(sz, 255)).push(bitAnd(sz div 256, 255))
-        .push(bitAnd(sz div 65536, 255)).push(bitAnd(sz div 16777216, 255))
-};
+arc_cd_gzip_encode(raw: Vec(int)) -> Vec(int) {
+  defl = arc_cd_deflate_raw(raw);
+  crc = de_crc32(raw);
+  hdr = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255];
+  mid = loop i {
+    while i < defl.len;
+    initial .o = hdr;
+    o' = o.push(de_get(defl, i, 0));
+  }.o;
+  sz = bitAnd(raw.len, 4294967295);
+  mid
+    .push(bitAnd(crc, 255))
+    .push(bitAnd(crc div 256, 255))
+    .push(bitAnd(crc div 65536, 255))
+    .push(bitAnd(crc div 16777216, 255))
+    .push(bitAnd(sz, 255))
+    .push(bitAnd(sz div 256, 255))
+    .push(bitAnd(sz div 65536, 255))
+    .push(bitAnd(sz div 16777216, 255))
+}
 
+/// Executes `enc crc32` on [raw] in the CRC-32 and raw DEFLATE codec.
 arc_cd_enc_crc32(raw: Vec(int)) -> int = de_crc32(raw);
 
-arc_cd_enc_self_check() -> int = {
-    local gz = arc_cd_gzip_encode([49, 50, 51, 52, 53, 54, 55, 56, 57]);
-    local ok_hdr = gz.len > 18 && de_get(gz, 0, 0) == 31 && de_get(gz, 1, 0) == 139;
-    local ok_crc = de_get(gz, gz.len - 8, 0) == 38 && de_get(gz, gz.len - 5, 0) == 203;
-    if ok_hdr && ok_crc { 42 } else { 0 }
-};
+/// Runs the standalone self-check suite for the CRC-32 and raw DEFLATE codec returning `int`.
+arc_cd_enc_self_check() -> int {
+  gz = arc_cd_gzip_encode([49, 50, 51, 52, 53, 54, 55, 56, 57]);
+  ok_hdr = gz.len > 18 && de_get(gz, 0, 0) == 31 && de_get(gz, 1, 0) == 139;
+  ok_crc = de_get(gz, gz.len - 8, 0) == 38 && de_get(gz, gz.len - 5, 0) == 203;
+  if ok_hdr && ok_crc { 42 } else { 0 }
+}

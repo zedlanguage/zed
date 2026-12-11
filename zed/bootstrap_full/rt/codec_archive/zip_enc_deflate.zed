@@ -1,29 +1,34 @@
-// Composed PKZIP RFC 1951 DEFLATE encoder (`zed/bootstrap_full/rt/codec_archive/zip_enc_deflate.zed`,
-// `PortCaps = []`), composing `codec_archive/zip.zed` with `codec_archive/deflate_enc.zed`.
+//! Composed PKZIP RFC 1951 DEFLATE encoder (`zed/bootstrap_full/rt/codec_archive/zip_enc_deflate.zed`,
+//! `PortCaps = []`), composing `codec_archive/zip.zed` with `codec_archive/deflate_enc.zed`.
 
-local ze_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+local ze_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
+  v[i] else #outOfBounds -> fb
+};
 
 /// Encodes canonical PKZIP entries (`kinds`: `0=file, 1=dir`) using RFC 1951 DEFLATE (method 8) for files.
-arc_zip_encode_deflate(paths: Vec(Vec(int)), kinds: Vec(int), raws: Vec(Vec(int))) -> (int, Vec(int)) = {
-    local empty: Vec(int) = [];
-    local prep = loop i {
-        while i < paths.len;
-        initial ms = empty; initial rls = empty; initial crcs = empty; initial pls: Vec(Vec(int)) = [];
-        local k = ze_get(kinds, i, 0);
-        local raw = raws[i] else #outOfBounds -> empty;
-        ms' = ms.push(if k == 1 { 0 } else { 8 });
-        rls' = rls.push(if k == 1 { 0 } else { raw.len });
-        crcs' = crcs.push(if k == 1 { 0 } else { arc_cd_enc_crc32(raw) });
-        pls' = pls.push(if k == 1 { empty } else { arc_cd_deflate_raw(raw) });
-    };
-    arc_zip_encode_with_payloads(paths, kinds, prep.ms, prep.rls, prep.crcs, prep.pls)
-};
+arc_zip_encode_deflate(paths: Vec(Vec(int)), kinds: Vec(int), raws: Vec(Vec(int))) -> (int, Vec(int)) {
+  empty: Vec(int) = [];
+  prep = loop i {
+    while i < paths.len;
+    initial .ms = empty;
+    initial .rls = empty;
+    initial .crcs = empty;
+    initial .pls: Vec(Vec(int)) = [];
+    k = ze_get(kinds, i, 0);
+    raw = raws[i] else #outOfBounds -> empty;
+    ms' = ms.push(if k == 1 { 0 } else { 8 });
+    rls' = rls.push(if k == 1 { 0 } else { raw.len });
+    crcs' = crcs.push(if k == 1 { 0 } else { arc_cd_enc_crc32(raw) });
+    pls' = pls.push(if k == 1 { empty } else { arc_cd_deflate_raw(raw) });
+  };
+  arc_zip_encode_with_payloads(paths, kinds, prep.ms, prep.rls, prep.crcs, prep.pls)
+}
 
-arc_zip_enc_deflate_self_check() -> int = {
-    local p = [100, 47, 102, 46, 116, 120, 116];
-    local d = [122, 105, 112, 45, 100, 101, 102, 108, 97, 116, 101];
-    local enc = arc_zip_encode_deflate([p], [0], [d]);
-    local prs = arc_zip_parse_entries(enc[1], 65536, 16, 100);
-    if enc[0] == 0 && prs.err == 0 && prs.entries.len == 1 { 42 } else { 0 }
-};
+/// Runs the standalone self-check suite for the ZIP archive codec returning `int`.
+arc_zip_enc_deflate_self_check() -> int {
+  p = [100, 47, 102, 46, 116, 120, 116];
+  d = [122, 105, 112, 45, 100, 101, 102, 108, 97, 116, 101];
+  enc = arc_zip_encode_deflate([p], [0], [d]);
+  prs = arc_zip_parse_entries(enc[1], 65536, 16, 100);
+  if enc[0] == 0 && prs.err == 0 && prs.entries.len == 1 { 42 } else { 0 }
+}

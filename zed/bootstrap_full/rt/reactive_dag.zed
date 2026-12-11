@@ -1,471 +1,496 @@
-// Adapton early-cutoff reactive wave runtime (`zed/bootstrap_full/rt/reactive_dag.zed`, `PortCaps = []`;
-// paired with `reactive_dag/memo.zed`, porting `zed-rt/src/reactive_dag/{model,validate,ops,engine}.rs`).
-// Validates strata/acyclicity (Kahn O(V+E))/@cryptosafe, pre-evaluates static strata, enforces one-shot
-// InitOnce slots, and propagates dirty cones via a topo-rank min-heap with early value-equality cutoff.
-
+//! Adapton early-cutoff reactive wave runtime (`zed/bootstrap_full/rt/reactive_dag.zed`, `PortCaps = []`;
+//! paired with `reactive_dag/memo.zed`). Validates strata/acyclicity (Kahn `O(V+E)`), enforces one-shot
+//! InitOnce slots, and propagates dirty cones via a topo-rank min-heap with early value-equality cutoff.
+/// Graph specification for a compiled reactive DAG with CSR inputs, LUTs, and memo budgets.
 struct RdagSpec {
-    n_len: int, node_id: Vec(int), stratum: Vec(int), action: Vec(int), max_entries: Vec(int),
-    op: Vec(int), imm: Vec(int), lut_s: Vec(int), lut_l: Vec(int), lut_data: Vec(int),
-    in_s: Vec(int), in_l: Vec(int), inputs: Vec(int), is_untrusted: Vec(int), is_secret: Vec(int),
-    outputs: Vec(int), memo_budget_bytes: int, max_untrusted_entries: int, entry_overhead_bytes: int,
+  n_len: int, node_id: Vec(int), stratum: Vec(int), action: Vec(int), max_entries: Vec(int),
+  op: Vec(int), imm: Vec(int), lut_s: Vec(int), lut_l: Vec(int), lut_data: Vec(int),
+  in_s: Vec(int), in_l: Vec(int), inputs: Vec(int), is_untrusted: Vec(int), is_secret: Vec(int),
+  outputs: Vec(int), memo_budget_bytes: int, max_untrusted_entries: int, entry_overhead_bytes: int,
 }
-struct RdagTopo { ok: int, order: Vec(int), rank: Vec(int), dep_s: Vec(int), dep_l: Vec(int), dep_nodes: Vec(int) }
+/// Kahn topological ordering, node ranks, and reverse-dependent CSR index for a DAG.
+struct RdagTopo {
+  ok: int, order: Vec(int), rank: Vec(int), dep_s: Vec(int), dep_l: Vec(int), dep_nodes: Vec(int),
+}
+/// Open-addressed input-slot index mapping external slot IDs to dependent DAG nodes.
 struct RdagSlots {
-    ids: Vec(int), ht: Vec(int), is_io: Vec(int),
-    dep_s: Vec(int), dep_l: Vec(int), dep_nodes: Vec(int), node_si: Vec(int),
+  ids: Vec(int), ht: Vec(int), is_io: Vec(int), dep_s: Vec(int), dep_l: Vec(int),
+  dep_nodes: Vec(int), node_si: Vec(int),
 }
+/// Persistent runtime state of a compiled reactive DAG across incremental waves.
 struct RdagState {
-    err: int, spec: RdagSpec, topo_order: Vec(int), topo_rank: Vec(int),
-    dep_s: Vec(int), dep_l: Vec(int), dep_nodes: Vec(int),
-    slots: RdagSlots, slot_val_tag: Vec(int), slot_val_data: Vec(int),
-    cur_tag: Vec(int), cur_data: Vec(int), dirty_epoch: Vec(int),
-    memo: RdagMemo, wave_id: int, initialized: int, static_cnt: int, init_once_cnt: int,
+  err: int, spec: RdagSpec, topo_order: Vec(int), topo_rank: Vec(int), dep_s: Vec(int), dep_l: Vec(int),
+  dep_nodes: Vec(int), slots: RdagSlots, slot_val_tag: Vec(int), slot_val_data: Vec(int),
+  cur_tag: Vec(int), cur_data: Vec(int), dirty_epoch: Vec(int), memo: RdagMemo, wave_id: int,
+  initialized: int, static_cnt: int, init_once_cnt: int,
 }
+/// Wave evaluation result returned by [rdag_eval_wave] with output values and cutoff telemetry.
 struct RdagWaveRes {
-    err: int, state: RdagState, out_tags: Vec(int), out_vals: Vec(int),
-    static_folded: int, init_once_computed: int, init_once_reused: int,
-    hot_visited: int, memo_hits: int, early_cutoffs: int, recomputed: int,
-    memo_bytes_used: int, memo_evictions: int,
+  err: int, state: RdagState, out_tags: Vec(int), out_vals: Vec(int), static_folded: int,
+  init_once_computed: int, init_once_reused: int, hot_visited: int, memo_hits: int,
+  early_cutoffs: int, recomputed: int, memo_bytes_used: int, memo_evictions: int,
 }
 
 local rdag_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 local rdag_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
 local rdag_fill(n: int, x: int) -> Vec(int) =
-    loop i { initial o: Vec(int) = []; while i < n; o' = o.push(x); }.o;
+  loop i { initial .o: Vec(int) = []; while i < n; o' = o.push(x); }.o;
 local rdag_pop(v: Vec(int)) -> Vec(int) = match v.pop() { (r, _) -> r, #empty -> v };
 local rdag_pow2(min_cap: int) -> int =
-    loop i { initial c = 16; while i < 30 && c < min_cap; c' = c * 2; }.c;
+  loop i { initial .c = 16; while i < 30 && c < min_cap; c' = c * 2; }.c;
 
 /// Euclidean integer division returning a tagged error (`tag=3, data=1`) on division by zero or overflow.
 rdag_div_euclid(x: int, y: int) -> RdagVal =
-    if y == 0 { RdagVal(tag: 3, data: 1) }
-    else if y > 0 { local q = x div y; RdagVal(tag: 1, data: if x - q * y < 0 { q - 1 } else { q }) }
-    else {
-        local ay = 0 - y;
-        if ay <= 0 { RdagVal(tag: 3, data: 1) }
-        else { local q = x div ay; RdagVal(tag: 1, data: 0 - (if x - q * ay < 0 { q - 1 } else { q })) }
-    };
+  if y == 0 { RdagVal(tag: 3, data: 1) }
+  else if y > 0 { q = x div y; RdagVal(tag: 1, data: if x - q * y < 0 { q - 1 } else { q }) }
+  else {
+    ay = 0 - y;
+    if ay <= 0 { RdagVal(tag: 3, data: 1) }
+    else { q = x div ay; RdagVal(tag: 1, data: 0 - (if x - q * ay < 0 { q - 1 } else { q })) }
+  };
 
 /// Euclidean remainder (`0 <= r < y`), returning error (`tag=3, data=1`) when `y <= 0`.
 rdag_rem_euclid(x: int, y: int) -> RdagVal =
-    if y <= 0 { RdagVal(tag: 3, data: 1) }
-    else { local r = x mod y; RdagVal(tag: 1, data: if r < 0 { r + y } else { r }) };
+  if y <= 0 { RdagVal(tag: 3, data: 1) }
+  else { r = x mod y; RdagVal(tag: 1, data: if r < 0 { r + y } else { r }) };
 
 local rdag_hash_mix(x: int, rounds: int) -> int = {
-    local r1 = if rounds < 1 { 1 } else { rounds }; local m42 = 4398046511103;
-    loop k {
-        initial s = bitAnd(bitXor(x, 2199023255579), m42); while k < r1;
-        local s1 = bitAnd(s * 1000003 + 1469598103, m42);
-        s' = bitAnd(bitXor(s1, shr(s1, 17)), m42);
-    }.s
+  r1 = if rounds < 1 { 1 } else { rounds }; m42 = 4398046511103;
+  loop k {
+    initial .s = bitAnd(bitXor(x, 2199023255579), m42); while k < r1;
+    s1 = bitAnd(s * 1000003 + 1469598103, m42);
+    s' = bitAnd(bitXor(s1, shr(s1, 17)), m42);
+  }.s
 };
 
 local rdag_eval_arith(op: int, t0: int, d0: int, t1: int, d1: int) -> RdagVal =
-    if t0 == 3 { RdagVal(tag: 3, data: d0) } else if t1 == 3 { RdagVal(tag: 3, data: d1) }
-    else if t0 != 1 || t1 != 1 { RdagVal(tag: 3, data: 3) }
-    else if op == 5 { RdagVal(tag: 1, data: d0 + d1) } else if op == 6 { RdagVal(tag: 1, data: d0 - d1) }
-    else if op == 7 { RdagVal(tag: 1, data: d0 * d1) } else if op == 8 { rdag_div_euclid(d0, d1) }
-    else { rdag_rem_euclid(d0, d1) };
+  if t0 == 3 { RdagVal(tag: 3, data: d0) } else if t1 == 3 { RdagVal(tag: 3, data: d1) }
+  else if t0 != 1 || t1 != 1 { RdagVal(tag: 3, data: 3) }
+  else if op == 5 { RdagVal(tag: 1, data: d0 + d1) } else if op == 6 { RdagVal(tag: 1, data: d0 - d1) }
+  else if op == 7 { RdagVal(tag: 1, data: d0 * d1) } else if op == 8 { rdag_div_euclid(d0, d1) }
+  else { rdag_rem_euclid(d0, d1) };
 
-local rdag_eval_op(sp: RdagSpec, nid: int, nsi: Vec(int), ct: Vec(int), cd: Vec(int), st: Vec(int), sd: Vec(int)) -> RdagVal = {
-    local op = rdag_gi(sp.op, nid, 0); local imm = rdag_gi(sp.imm, nid, 0);
-    local is0 = rdag_gi(sp.in_s, nid, 0); local il = rdag_gi(sp.in_l, nid, 0);
-    local i0 = if il >= 1 { rdag_gi(sp.inputs, is0, 0) } else { 0 };
-    local i1 = if il >= 2 { rdag_gi(sp.inputs, is0 + 1, 0) } else { 0 };
-    local i2 = if il >= 3 { rdag_gi(sp.inputs, is0 + 2, 0) } else { 0 };
-    local t0 = rdag_gi(ct, i0, 0); local d0 = rdag_gi(cd, i0, 0);
-    local t1 = rdag_gi(ct, i1, 0); local d1 = rdag_gi(cd, i1, 0);
-    if op == 0 { RdagVal(tag: 1, data: imm) }
-    else if op == 1 { RdagVal(tag: 2, data: if imm != 0 { 1 } else { 0 }) }
-    else if op == 2 { RdagVal(tag: 3, data: imm) }
-    else if op == 3 { local si = rdag_gi(nsi, nid, -1); RdagVal(tag: rdag_gi(st, si, 0), data: rdag_gi(sd, si, 0)) }
-    else if op == 4 {
-        if t0 != 1 { RdagVal(tag: 3, data: 3) }
-        else if d0 < 0 || d0 >= rdag_gi(sp.lut_l, nid, 0) { RdagVal(tag: 3, data: 2) }
-        else { RdagVal(tag: 1, data: rdag_gi(sp.lut_data, rdag_gi(sp.lut_s, nid, 0) + d0, 0)) }
-    } else if op >= 5 && op <= 9 { rdag_eval_arith(op, t0, d0, t1, d1) }
-    else if op == 10 || op == 11 {
-        if t0 == 3 { RdagVal(tag: 3, data: d0) } else if t0 != 1 { RdagVal(tag: 3, data: 3) }
-        else if op == 10 { RdagVal(tag: 1, data: 0 - d0) } else { RdagVal(tag: 1, data: if d0 < 0 { 0 - d0 } else { d0 }) }
-    } else if op == 12 || op == 13 {
-        local eq = t0 == t1 && d0 == d1;
-        RdagVal(tag: 2, data: if (op == 12 && eq) || (op == 13 && !eq) { 1 } else { 0 })
-    } else if op >= 14 && op <= 17 {
-        if t0 != 1 || t1 != 1 { RdagVal(tag: 3, data: 3) }
-        else if op == 14 { RdagVal(tag: 2, data: if d0 < d1 { 1 } else { 0 }) }
-        else if op == 15 { RdagVal(tag: 2, data: if d0 <= d1 { 1 } else { 0 }) }
-        else if op == 16 { RdagVal(tag: 2, data: if d0 > d1 { 1 } else { 0 }) }
-        else { RdagVal(tag: 2, data: if d0 >= d1 { 1 } else { 0 }) }
-    } else if op == 18 || op == 19 {
-        if t0 != 2 || t1 != 2 { RdagVal(tag: 3, data: 3) }
-        else if op == 18 { RdagVal(tag: 2, data: if d0 != 0 && d1 != 0 { 1 } else { 0 }) }
-        else { RdagVal(tag: 2, data: if d0 != 0 || d1 != 0 { 1 } else { 0 }) }
-    } else if op == 20 { if t0 != 2 { RdagVal(tag: 3, data: 3) } else { RdagVal(tag: 2, data: if d0 == 0 { 1 } else { 0 }) } }
-    else if op == 21 {
-        if t0 != 2 { RdagVal(tag: 3, data: 3) } else if d0 != 0 { RdagVal(tag: t1, data: d1) } else { RdagVal(tag: rdag_gi(ct, i2, 0), data: rdag_gi(cd, i2, 0)) }
-    } else if op == 22 { if t0 != 1 { RdagVal(tag: 3, data: 3) } else { RdagVal(tag: 2, data: if d0 > imm { 1 } else { 0 }) } }
-    else if op == 23 { if t0 != 1 { RdagVal(tag: 3, data: 3) } else { rdag_rem_euclid(d0, imm) } }
-    else { if t0 != 1 { RdagVal(tag: 3, data: 3) } else { RdagVal(tag: 1, data: rdag_hash_mix(d0, imm)) } }
+local rdag_eval_op(sp: RdagSpec, nid: int, nsi: Vec(int), ct: Vec(int), cd: Vec(int), st: Vec(int),
+  sd: Vec(int)) -> RdagVal = {
+  op = rdag_gi(sp.op, nid, 0); imm = rdag_gi(sp.imm, nid, 0);
+  is0 = rdag_gi(sp.in_s, nid, 0); il = rdag_gi(sp.in_l, nid, 0);
+  i0 = if il >= 1 { rdag_gi(sp.inputs, is0, 0) } else { 0 };
+  i1 = if il >= 2 { rdag_gi(sp.inputs, is0 + 1, 0) } else { 0 };
+  i2 = if il >= 3 { rdag_gi(sp.inputs, is0 + 2, 0) } else { 0 };
+  t0 = rdag_gi(ct, i0, 0); d0 = rdag_gi(cd, i0, 0);
+  t1 = rdag_gi(ct, i1, 0); d1 = rdag_gi(cd, i1, 0);
+  if op == 0 { RdagVal(tag: 1, data: imm) }
+  else if op == 1 { RdagVal(tag: 2, data: if imm != 0 { 1 } else { 0 }) }
+  else if op == 2 { RdagVal(tag: 3, data: imm) }
+  else if op == 3 { si = rdag_gi(nsi, nid, -1); RdagVal(tag: rdag_gi(st, si, 0), data: rdag_gi(sd, si, 0)) }
+  else if op == 4 {
+    if t0 != 1 { RdagVal(tag: 3, data: 3) }
+    else if d0 < 0 || d0 >= rdag_gi(sp.lut_l, nid, 0) { RdagVal(tag: 3, data: 2) }
+    else { RdagVal(tag: 1, data: rdag_gi(sp.lut_data, rdag_gi(sp.lut_s, nid, 0) + d0, 0)) }
+  } else if op >= 5 && op <= 9 { rdag_eval_arith(op, t0, d0, t1, d1) }
+  else if op == 10 || op == 11 {
+    if t0 == 3 { RdagVal(tag: 3, data: d0) } else if t0 != 1 { RdagVal(tag: 3, data: 3) }
+    else if op == 10 { RdagVal(tag: 1, data: 0 - d0) } else { RdagVal(tag: 1,
+      data: if d0 < 0 { 0 - d0 } else { d0 }) }
+  } else if op == 12 || op == 13 {
+    eq = t0 == t1 && d0 == d1;
+    RdagVal(tag: 2, data: if (op == 12 && eq) || (op == 13 && !eq) { 1 } else { 0 })
+  } else if op >= 14 && op <= 17 {
+    if t0 != 1 || t1 != 1 { RdagVal(tag: 3, data: 3) }
+    else if op == 14 { RdagVal(tag: 2, data: if d0 < d1 { 1 } else { 0 }) }
+    else if op == 15 { RdagVal(tag: 2, data: if d0 <= d1 { 1 } else { 0 }) }
+    else if op == 16 { RdagVal(tag: 2, data: if d0 > d1 { 1 } else { 0 }) }
+    else { RdagVal(tag: 2, data: if d0 >= d1 { 1 } else { 0 }) }
+  } else if op == 18 || op == 19 {
+    if t0 != 2 || t1 != 2 { RdagVal(tag: 3, data: 3) }
+    else if op == 18 { RdagVal(tag: 2, data: if d0 != 0 && d1 != 0 { 1 } else { 0 }) }
+    else { RdagVal(tag: 2, data: if d0 != 0 || d1 != 0 { 1 } else { 0 }) }
+  } else if op == 20 { if t0 != 2 { RdagVal(tag: 3, data: 3) } else { RdagVal(tag: 2,
+    data: if d0 == 0 { 1 } else { 0 }) } }
+  else if op == 21 {
+    if t0 != 2 { RdagVal(tag: 3, data: 3) } else if d0 != 0 { RdagVal(tag: t1,
+      data: d1) } else { RdagVal(tag: rdag_gi(ct, i2, 0), data: rdag_gi(cd, i2, 0)) }
+  } else if op == 22 { if t0 != 1 { RdagVal(tag: 3, data: 3) } else { RdagVal(tag: 2,
+    data: if d0 > imm { 1 } else { 0 }) } }
+  else if op == 23 { if t0 != 1 { RdagVal(tag: 3, data: 3) } else { rdag_rem_euclid(d0, imm) } }
+  else { if t0 != 1 { RdagVal(tag: 3, data: 3) } else { RdagVal(tag: 1, data: rdag_hash_mix(d0, imm)) } }
 };
 
-// Validates graph: 0=ok, 1=empty, 2=non-dense id, 3=OOB ref, 5=secret leak, 6=stratum/slot.
+/// Validates graph: 0=ok, 1=empty, 2=non-dense id, 3=OOB ref, 5=secret leak, 6=stratum/slot.
 local rdag_validate_spec(sp: RdagSpec) -> int =
-    if sp.n_len <= 0 { 1 } else {
-        local n = sp.n_len;
-        local e1 = loop i {
-            initial err = 0; while i < n && err == 0;
-            local st = rdag_gi(sp.stratum, i, 0); local act = rdag_gi(sp.action, i, 0);
-            local op = rdag_gi(sp.op, i, 0); local sec = rdag_gi(sp.is_secret, i, 0);
-            if rdag_gi(sp.node_id, i, -1) != i { err' = 2; }
-            else if sec != 0 && (act == 1 || act == 3 || op == 4) { err' = 5; }
-            else if op == 3 && (act == 3 || st == 0 || rdag_gi(sp.imm, i, -1) < 0) { err' = 6; }
-            else {
-                local is0 = rdag_gi(sp.in_s, i, 0); local il = rdag_gi(sp.in_l, i, 0);
-                err' = loop j {
-                    initial ie = 0; while j < il && ie == 0;
-                    local dep = rdag_gi(sp.inputs, is0 + j, -1);
-                    if dep < 0 || dep >= n { ie' = 3; }
-                    else if rdag_gi(sp.stratum, dep, 0) > st { ie' = 6; }
-                    else if rdag_gi(sp.is_secret, dep, 0) != 0 && sec == 0 { ie' = 5; }
-                    else { ie' = 0; };
-                }.ie;
-            };
-        }.err;
-        if e1 != 0 { e1 } else {
-            loop k {
-                initial err = 0; while k < sp.outputs.len && err == 0;
-                local oid = rdag_gi(sp.outputs, k, -1);
-                err' = if oid < 0 || oid >= n { 3 } else { 0 };
-            }.err
-        }
-    };
+  if sp.n_len <= 0 { 1 } else {
+    n = sp.n_len;
+    e1 = loop i {
+      initial .err = 0; while i < n && err == 0;
+      st = rdag_gi(sp.stratum, i, 0); act = rdag_gi(sp.action, i, 0);
+      op = rdag_gi(sp.op, i, 0); sec = rdag_gi(sp.is_secret, i, 0);
+      if rdag_gi(sp.node_id, i, -1) != i { err' = 2; }
+      else if sec != 0 && (act == 1 || act == 3 || op == 4) { err' = 5; }
+      else if op == 3 && (act == 3 || st == 0 || rdag_gi(sp.imm, i, -1) < 0) { err' = 6; }
+      else {
+        is0 = rdag_gi(sp.in_s, i, 0); il = rdag_gi(sp.in_l, i, 0);
+        err' = loop j {
+          initial .ie = 0; while j < il && ie == 0;
+          dep = rdag_gi(sp.inputs, is0 + j, -1);
+          if dep < 0 || dep >= n { ie' = 3; }
+          else if rdag_gi(sp.stratum, dep, 0) > st { ie' = 6; }
+          else if rdag_gi(sp.is_secret, dep, 0) != 0 && sec == 0 { ie' = 5; }
+          else { ie' = 0; };
+        }.ie;
+      };
+    }.err;
+    if e1 != 0 { e1 } else {
+      loop k {
+        initial .err = 0; while k < sp.outputs.len && err == 0;
+        oid = rdag_gi(sp.outputs, k, -1);
+        err' = if oid < 0 || oid >= n { 3 } else { 0 };
+      }.err
+    }
+  };
 
 local rdag_build_topo(sp: RdagSpec) -> RdagTopo = {
-    local n = sp.n_len;
-    local cnts = loop i {
-        initial dc = rdag_fill(n, 0); initial ind = rdag_fill(n, 0); while i < n;
-        local il = rdag_gi(sp.in_l, i, 0); local is0 = rdag_gi(sp.in_s, i, 0);
-        ind' = rdag_si(ind, i, il);
-        dc' = loop j { initial a = dc; while j < il; local u = rdag_gi(sp.inputs, is0 + j, 0); a' = rdag_si(a, u, rdag_gi(a, u, 0) + 1); }.a;
+  n = sp.n_len;
+  cnts = loop i {
+    initial .dc = rdag_fill(n, 0); initial .ind = rdag_fill(n, 0); while i < n;
+    il = rdag_gi(sp.in_l, i, 0); is0 = rdag_gi(sp.in_s, i, 0);
+    ind' = rdag_si(ind, i, il);
+    dc' = loop j { initial .a = dc; while j < il; u = rdag_gi(sp.inputs, is0 + j, 0);
+    a' = rdag_si(a, u, rdag_gi(a, u, 0) + 1); }.a;
+  };
+  offs = loop i { initial .s: Vec(int) = []; initial .tot = 0; while i < n; s' = s.push(tot);
+  tot' = tot + rdag_gi(cnts.dc, i, 0); };
+  csr = loop i {
+    initial .cur = offs.s; initial .dn = rdag_fill(offs.tot, 0); while i < n;
+    il = rdag_gi(sp.in_l, i, 0); is0 = rdag_gi(sp.in_s, i, 0);
+    inner = loop j {
+      initial .c = cur; initial .d = dn; while j < il;
+      u = rdag_gi(sp.inputs, is0 + j, 0); pos = rdag_gi(c, u, 0);
+      d' = rdag_si(d, pos, i); c' = rdag_si(c, u, pos + 1);
     };
-    local offs = loop i { initial s: Vec(int) = []; initial tot = 0; while i < n; s' = s.push(tot); tot' = tot + rdag_gi(cnts.dc, i, 0); };
-    local csr = loop i {
-        initial cur = offs.s; initial dn = rdag_fill(offs.tot, 0); while i < n;
-        local il = rdag_gi(sp.in_l, i, 0); local is0 = rdag_gi(sp.in_s, i, 0);
-        local inner = loop j {
-            initial c = cur; initial d = dn; while j < il;
-            local u = rdag_gi(sp.inputs, is0 + j, 0); local pos = rdag_gi(c, u, 0);
-            d' = rdag_si(d, pos, i); c' = rdag_si(c, u, pos + 1);
-        };
-        cur' = inner.c; dn' = inner.d;
+    cur' = inner.c; dn' = inner.d;
+  };
+  q0 = loop i { initial .q: Vec(int) = []; while i < n;
+  q' = if rdag_gi(cnts.ind, i, 0) == 0 { q.push(i) } else { q }; }.q;
+  kahn = loop step {
+    initial .q = q0; initial .qh = 0; initial .ind = cnts.ind; initial .ord: Vec(int) = [];
+    initial .rnk = rdag_fill(n, 0);
+    while step < n + 1 && qh < q.len;
+    u = rdag_gi(q, qh, 0); ds = rdag_gi(offs.s, u, 0); dl = rdag_gi(cnts.dc, u, 0);
+    nx = loop j {
+      initial .q1 = q; initial .i1 = ind; while j < dl;
+      v = rdag_gi(csr.dn, ds + j, 0); nv = rdag_gi(i1, v, 0) - 1;
+      i1' = rdag_si(i1, v, nv); q1' = if nv == 0 { q1.push(v) } else { q1 };
     };
-    local q0 = loop i { initial q: Vec(int) = []; while i < n; q' = if rdag_gi(cnts.ind, i, 0) == 0 { q.push(i) } else { q }; }.q;
-    local kahn = loop step {
-        initial q = q0; initial qh = 0; initial ind = cnts.ind; initial ord: Vec(int) = []; initial rnk = rdag_fill(n, 0);
-        while step < n + 1 && qh < q.len;
-        local u = rdag_gi(q, qh, 0); local ds = rdag_gi(offs.s, u, 0); local dl = rdag_gi(cnts.dc, u, 0);
-        local nx = loop j {
-            initial q1 = q; initial i1 = ind; while j < dl;
-            local v = rdag_gi(csr.dn, ds + j, 0); local nv = rdag_gi(i1, v, 0) - 1;
-            i1' = rdag_si(i1, v, nv); q1' = if nv == 0 { q1.push(v) } else { q1 };
-        };
-        q' = nx.q1; qh' = qh + 1; ind' = nx.i1; ord' = ord.push(u); rnk' = rdag_si(rnk, u, ord.len);
-    };
-    RdagTopo(ok: if kahn.ord.len == n { 1 } else { 0 }, order: kahn.ord, rank: kahn.rnk, dep_s: offs.s, dep_l: cnts.dc, dep_nodes: csr.dn)
+    q' = nx.q1; qh' = qh + 1; ind' = nx.i1; ord' = ord.push(u); rnk' = rdag_si(rnk, u, ord.len);
+  };
+  RdagTopo(ok: if kahn.ord.len == n { 1 } else { 0 }, order: kahn.ord, rank: kahn.rnk, dep_s: offs.s,
+    dep_l: cnts.dc, dep_nodes: csr.dn)
 };
 
 local rdag_slot_find(ids: Vec(int), ht: Vec(int), sl: int) -> int =
-    if ht.len == 0 { -1 } else {
-        local mask = ht.len - 1;
-        loop k {
-            initial pos = bitAnd(bitAnd(sl, 4398046511103) * 2654435761, mask); initial res = -1; initial stop = 0;
-            while k < ht.len && stop == 0;
-            local idx = rdag_gi(ht, pos, -1);
-            if idx < 0 { pos' = pos; res' = -1; stop' = 1; }
-            else if rdag_gi(ids, idx, -1) == sl { pos' = pos; res' = idx; stop' = 1; }
-            else { pos' = bitAnd(pos + 1, mask); res' = -1; stop' = 0; };
-        }.res
-    };
+  if ht.len == 0 { -1 } else {
+    mask = ht.len - 1;
+    loop k {
+      initial pos = bitAnd(bitAnd(sl, 4398046511103) * 2654435761, mask); initial .res = -1; initial stop = 0;
+      while k < ht.len && stop == 0;
+      idx = rdag_gi(ht, pos, -1);
+      if idx < 0 { res' = -1; stop' = 1; }
+      else if rdag_gi(ids, idx, -1) == sl { res' = idx; stop' = 1; }
+      else { pos' = bitAnd(pos + 1, mask); res' = -1; stop' = 0; };
+    }.res
+  };
 
 local rdag_build_slots(sp: RdagSpec) -> RdagSlots = {
-    local n = sp.n_len;
-    local in_cnt = loop i { initial c = 0; while i < n; c' = c + (if rdag_gi(sp.op, i, 0) == 3 { 1 } else { 0 }); }.c;
-    local cap = rdag_pow2(in_cnt * 4 + 16); local mask = cap - 1;
-    local reg = loop i {
-        initial ids: Vec(int) = []; initial ht = rdag_fill(cap, -1); initial sio: Vec(int) = [];
-        initial dcnt: Vec(int) = []; initial nsi = rdag_fill(n, -1);
-        while i < n;
-        if rdag_gi(sp.op, i, 0) == 3 {
-            local sl = rdag_gi(sp.imm, i, 0); local is_io = if rdag_gi(sp.stratum, i, 0) == 1 { 1 } else { 0 };
-            local found = rdag_slot_find(ids, ht, sl);
-            if found >= 0 {
-                ids' = ids; ht' = ht;
-                sio' = if is_io != 0 { rdag_si(sio, found, 1) } else { sio };
-                dcnt' = rdag_si(dcnt, found, rdag_gi(dcnt, found, 0) + 1);
-                nsi' = rdag_si(nsi, i, found);
-            } else {
-                local si = ids.len;
-                local bkt = loop k {
-                    initial p = bitAnd(bitAnd(sl, 4398046511103) * 2654435761, mask);
-                    while k < cap && rdag_gi(ht, p, -1) >= 0; p' = bitAnd(p + 1, mask);
-                }.p;
-                ids' = ids.push(sl); ht' = rdag_si(ht, bkt, si); sio' = sio.push(is_io);
-                dcnt' = dcnt.push(1); nsi' = rdag_si(nsi, i, si);
-            };
-        } else { ids' = ids; ht' = ht; sio' = sio; dcnt' = dcnt; nsi' = nsi; };
+  n = sp.n_len;
+  in_cnt = loop i { initial .c = 0; while i < n;
+    c' = c + (if rdag_gi(sp.op, i, 0) == 3 { 1 } else { 0 }); }.c;
+  cap = rdag_pow2(in_cnt * 4 + 16); mask = cap - 1;
+  reg = loop i {
+    initial .ids: Vec(int) = []; initial .ht = rdag_fill(cap, -1); initial .sio: Vec(int) = [];
+    initial .dcnt: Vec(int) = []; initial .nsi = rdag_fill(n, -1); while i < n;
+    if rdag_gi(sp.op, i, 0) == 3 {
+      sl = rdag_gi(sp.imm, i, 0); is_io = if rdag_gi(sp.stratum, i, 0) == 1 { 1 } else { 0 };
+      found = rdag_slot_find(ids, ht, sl);
+      if found >= 0 {
+        sio' = if is_io != 0 { rdag_si(sio, found, 1) } else { sio };
+        dcnt' = rdag_si(dcnt, found, rdag_gi(dcnt, found, 0) + 1); nsi' = rdag_si(nsi, i, found);
+      } else {
+        si = ids.len;
+        bkt = loop k {
+          initial .p = bitAnd(bitAnd(sl, 4398046511103) * 2654435761, mask);
+          while k < cap && rdag_gi(ht, p, -1) >= 0; p' = bitAnd(p + 1, mask);
+        }.p;
+        ids' = ids.push(sl); ht' = rdag_si(ht, bkt, si); sio' = sio.push(is_io);
+        dcnt' = dcnt.push(1); nsi' = rdag_si(nsi, i, si);
+      };
     };
-    local offs = loop i { initial s: Vec(int) = []; initial tot = 0; while i < reg.ids.len; s' = s.push(tot); tot' = tot + rdag_gi(reg.dcnt, i, 0); };
-    local fill_d = loop i {
-        initial cur = offs.s; initial dn = rdag_fill(offs.tot, 0); while i < n;
-        local si = rdag_gi(reg.nsi, i, -1);
-        if si >= 0 { local p = rdag_gi(cur, si, 0); cur' = rdag_si(cur, si, p + 1); dn' = rdag_si(dn, p, i); }
-        else { cur' = cur; dn' = dn; };
-    };
-    RdagSlots(ids: reg.ids, ht: reg.ht, is_io: reg.sio, dep_s: offs.s, dep_l: reg.dcnt, dep_nodes: fill_d.dn, node_si: reg.nsi)
+  };
+  offs = loop i { initial .s: Vec(int) = []; initial .tot = 0; while i < reg.ids.len; s' = s.push(tot);
+    tot' = tot + rdag_gi(reg.dcnt, i, 0); };
+  fill_d = loop i {
+    initial .cur = offs.s; initial .dn = rdag_fill(offs.tot, 0); while i < n;
+    si = rdag_gi(reg.nsi, i, -1);
+    if si >= 0 { p = rdag_gi(cur, si, 0); cur' = rdag_si(cur, si, p + 1); dn' = rdag_si(dn, p, i); };
+  };
+  RdagSlots(ids: reg.ids, ht: reg.ht, is_io: reg.sio, dep_s: offs.s, dep_l: reg.dcnt, dep_nodes: fill_d.dn,
+    node_si: reg.nsi)
 };
-
-/// Validates `sp`, topologically sorts via Kahn's algorithm (`err=4` on cycle), builds slot fanout CSRs,
-/// and pre-evaluates all stratum-0 (Static) nodes before returning the initial `RdagState`.
+/// Validates [sp], topologically sorts via Kahn's algorithm (`err=4` on cycle), builds slot fanout CSRs,
+/// and pre-evaluates all stratum-0 (Static) nodes before returning the initial [RdagState].
 rdag_compile(sp: RdagSpec) -> RdagState = {
-    local v_err = rdag_validate_spec(sp);
-    local sl0 = RdagSlots(ids: [], ht: [], is_io: [], dep_s: [], dep_l: [], dep_nodes: [], node_si: []);
-    local empty_s = RdagState(
-        err: v_err, spec: sp, topo_order: [], topo_rank: [], dep_s: [], dep_l: [], dep_nodes: [],
-        slots: sl0, slot_val_tag: [], slot_val_data: [],
-        cur_tag: rdag_fill(sp.n_len, 0), cur_data: rdag_fill(sp.n_len, 0), dirty_epoch: rdag_fill(sp.n_len, 0),
-        memo: rdag_memo_new(if sp.n_len > 0 { sp.n_len } else { 0 }),
-        wave_id: 0, initialized: 0, static_cnt: 0, init_once_cnt: 0,
-    );
-    if v_err != 0 { empty_s } else {
-        local tp = rdag_build_topo(sp);
-        if tp.ok == 0 { empty_s with { err = 4 } } else {
-            local slots = rdag_build_slots(sp);
-            local svt = rdag_fill(slots.ids.len, 0); local svd = rdag_fill(slots.ids.len, 0);
-            local pre = loop k {
-                initial ct = rdag_fill(sp.n_len, 0); initial cd = rdag_fill(sp.n_len, 0); initial sc = 0; initial ic = 0;
-                while k < tp.order.len;
-                local nid = rdag_gi(tp.order, k, 0); local st = rdag_gi(sp.stratum, nid, 0);
-                if st == 0 {
-                    local v = rdag_eval_op(sp, nid, slots.node_si, ct, cd, svt, svd);
-                    ct' = rdag_si(ct, nid, v.tag); cd' = rdag_si(cd, nid, v.data); sc' = sc + 1; ic' = ic;
-                } else { ct' = ct; cd' = cd; sc' = sc; ic' = ic + (if st == 1 { 1 } else { 0 }); };
-            };
-            empty_s with {
-                topo_order = tp.order, topo_rank = tp.rank, dep_s = tp.dep_s, dep_l = tp.dep_l, dep_nodes = tp.dep_nodes,
-                slots = slots, slot_val_tag = svt, slot_val_data = svd,
-                cur_tag = pre.ct, cur_data = pre.cd, static_cnt = pre.sc, init_once_cnt = pre.ic,
-            }
-        }
+  v_err = rdag_validate_spec(sp);
+  sl0 = RdagSlots(ids: [], ht: [], is_io: [], dep_s: [], dep_l: [], dep_nodes: [], node_si: []);
+  empty_s = RdagState(
+    err: v_err, spec: sp, topo_order: [], topo_rank: [], dep_s: [], dep_l: [], dep_nodes: [],
+    slots: sl0, slot_val_tag: [], slot_val_data: [], cur_tag: rdag_fill(sp.n_len, 0),
+    cur_data: rdag_fill(sp.n_len, 0), dirty_epoch: rdag_fill(sp.n_len, 0),
+    memo: rdag_memo_new(if sp.n_len > 0 { sp.n_len } else { 0 }),
+    wave_id: 0, initialized: 0, static_cnt: 0, init_once_cnt: 0,
+  );
+  if v_err != 0 { empty_s } else {
+    tp = rdag_build_topo(sp);
+    if tp.ok == 0 { empty_s with { err = 4 } } else {
+      slots = rdag_build_slots(sp); svt = rdag_fill(slots.ids.len, 0); svd = rdag_fill(slots.ids.len, 0);
+      pre = loop k {
+        initial .ct = rdag_fill(sp.n_len, 0); initial .cd = rdag_fill(sp.n_len, 0);
+        initial .sc = 0; initial .ic = 0; while k < tp.order.len;
+        nid = rdag_gi(tp.order, k, 0); st = rdag_gi(sp.stratum, nid, 0);
+        if st == 0 {
+          v = rdag_eval_op(sp, nid, slots.node_si, ct, cd, svt, svd);
+          ct' = rdag_si(ct, nid, v.tag); cd' = rdag_si(cd, nid, v.data); sc' = sc + 1;
+        } else { ic' = ic + (if st == 1 { 1 } else { 0 }); };
+      };
+      empty_s with {
+        topo_order = tp.order, topo_rank = tp.rank, dep_s = tp.dep_s, dep_l = tp.dep_l,
+        dep_nodes = tp.dep_nodes, slots = slots, slot_val_tag = svt, slot_val_data = svd,
+        cur_tag = pre.ct, cur_data = pre.cd, static_cnt = pre.sc, init_once_cnt = pre.ic,
+      }
     }
+  }
 };
-
 local rdag_input_key(sp: RdagSpec, nid: int, ct: Vec(int), cd: Vec(int)) -> int = {
-    local is0 = rdag_gi(sp.in_s, nid, 0); local il = rdag_gi(sp.in_l, nid, 0); local m42 = 4398046511103;
-    loop j {
-        initial h = bitAnd(nid * 1000003 + il * 31 + 17, m42); while j < il;
-        local inp = rdag_gi(sp.inputs, is0 + j, 0);
-        h' = bitAnd(bitXor(h, rdag_gi(ct, inp, 0) * 65537 + bitAnd(rdag_gi(cd, inp, 0), m42)) * 1000003, m42);
-    }.h
+  is0 = rdag_gi(sp.in_s, nid, 0); il = rdag_gi(sp.in_l, nid, 0); m42 = 4398046511103;
+  loop j {
+    initial .h = bitAnd(nid * 1000003 + il * 31 + 17, m42); while j < il;
+    inp = rdag_gi(sp.inputs, is0 + j, 0);
+    h' = bitAnd(bitXor(h, rdag_gi(ct, inp, 0) * 65537 + bitAnd(rdag_gi(cd, inp, 0), m42)) * 1000003, m42);
+  }.h
 };
-
 local rdag_build_input_tup(sp: RdagSpec, nid: int, ct: Vec(int), cd: Vec(int)) -> Vec(int) = {
-    local is0 = rdag_gi(sp.in_s, nid, 0); local il = rdag_gi(sp.in_l, nid, 0);
-    loop j {
-        initial o: Vec(int) = []; while j < il;
-        local inp = rdag_gi(sp.inputs, is0 + j, 0);
-        o' = o.push(rdag_gi(ct, inp, 0)).push(rdag_gi(cd, inp, 0));
-    }.o
+  is0 = rdag_gi(sp.in_s, nid, 0); il = rdag_gi(sp.in_l, nid, 0);
+  loop j { initial .o: Vec(int) = []; while j < il; inp = rdag_gi(sp.inputs, is0 + j, 0);
+    o' = o.push(rdag_gi(ct, inp, 0)).push(rdag_gi(cd, inp, 0)); }.o
 };
-
 local rdag_eval_dirty_one(st: RdagState, nid: int) -> (RdagState, int, int, int, int, int) = {
-    local is_cp = rdag_gi(st.spec.action, nid, 4) == 3;
-    local step = if is_cp {
-        local key = rdag_input_key(st.spec, nid, st.cur_tag, st.cur_data);
-        local is0 = rdag_gi(st.spec.in_s, nid, 0); local il = rdag_gi(st.spec.in_l, nid, 0);
-        local hit = rdag_ht_find_inputs(st.memo, nid, key, st.spec.inputs, is0, il, st.cur_tag, st.cur_data);
-        if hit >= 0 { (st, RdagVal(tag: rdag_gi(st.memo.tag, hit, 0), data: rdag_gi(st.memo.data, hit, 0)), 1, 0, 0) }
-        else {
-            local nv = rdag_eval_op(st.spec, nid, st.slots.node_si, st.cur_tag, st.cur_data, st.slot_val_tag, st.slot_val_data);
-            local tup = rdag_build_input_tup(st.spec, nid, st.cur_tag, st.cur_data);
-            local ins = rdag_memo_insert_bounded(
-                st.memo, nid, key, tup, nv, rdag_gi(st.spec.is_untrusted, nid, 0),
-                rdag_gi(st.spec.max_entries, nid, 0), st.spec.entry_overhead_bytes,
-                st.spec.memo_budget_bytes, st.spec.max_untrusted_entries,
-            );
-            (st with { memo = ins[0] }, nv, 0, 1, ins[1])
-        }
-    } else { (st, rdag_eval_op(st.spec, nid, st.slots.node_si, st.cur_tag, st.cur_data, st.slot_val_tag, st.slot_val_data), 0, 1, 0) };
-    local s1 = step[0]; local nv = step[1];
-    local old_t = rdag_gi(s1.cur_tag, nid, 0); local old_d = rdag_gi(s1.cur_data, nid, 0);
-    if is_cp && old_t != 0 && old_t == nv.tag && old_d == nv.data { (s1, 0, step[2], step[3], 1, step[4]) }
-    else { (s1 with { cur_tag = rdag_si(s1.cur_tag, nid, nv.tag), cur_data = rdag_si(s1.cur_data, nid, nv.data) }, 1, step[2], step[3], 0, step[4]) }
-};
-
-local rdag_collect_res(st: RdagState, err: int, ioc: int, ior: int, hv: int, mh: int, ec: int, rec: int, ev: int) -> RdagWaveRes = {
-    local outs = loop k {
-        initial ot: Vec(int) = []; initial od: Vec(int) = []; while k < st.spec.outputs.len;
-        local oid = rdag_gi(st.spec.outputs, k, 0);
-        ot' = ot.push(rdag_gi(st.cur_tag, oid, 0)); od' = od.push(rdag_gi(st.cur_data, oid, 0));
-    };
-    RdagWaveRes(
-        err: err, state: st, out_tags: outs.ot, out_vals: outs.od,
-        static_folded: st.static_cnt, init_once_computed: ioc, init_once_reused: ior,
-        hot_visited: hv, memo_hits: mh, early_cutoffs: ec, recomputed: rec,
-        memo_bytes_used: st.memo.bytes, memo_evictions: ev,
-    )
-};
-
-local rdag_eval_initial(st0: RdagState, chg_slots: Vec(int), chg_tags: Vec(int), chg_vals: Vec(int)) -> RdagWaveRes = {
-    local s_in = loop i {
-        initial st = st0.slot_val_tag; initial sd = st0.slot_val_data; while i < chg_slots.len;
-        local si = rdag_slot_find(st0.slots.ids, st0.slots.ht, rdag_gi(chg_slots, i, 0));
-        if si >= 0 { st' = rdag_si(st, si, rdag_gi(chg_tags, i, 1)); sd' = rdag_si(sd, si, rdag_gi(chg_vals, i, 0)); }
-        else { st' = st; sd' = sd; };
-    };
-    local run = loop k {
-        initial s = st0 with { slot_val_tag = s_in.st, slot_val_data = s_in.sd };
-        initial ioc = 0; initial hv = 0; initial mh = 0; initial ec = 0; initial rec = 0; initial ev = 0;
-        while k < st0.topo_order.len;
-        local nid = rdag_gi(st0.topo_order, k, 0); local str = rdag_gi(st0.spec.stratum, nid, 0);
-        if str == 0 { s' = s; ioc' = ioc; hv' = hv; mh' = mh; ec' = ec; rec' = rec; ev' = ev; }
-        else if str == 1 {
-            local v = rdag_eval_op(s.spec, nid, s.slots.node_si, s.cur_tag, s.cur_data, s.slot_val_tag, s.slot_val_data);
-            s' = s with { cur_tag = rdag_si(s.cur_tag, nid, v.tag), cur_data = rdag_si(s.cur_data, nid, v.data) };
-            ioc' = ioc + 1; hv' = hv; mh' = mh; ec' = ec; rec' = rec + 1; ev' = ev;
-        } else {
-            local d = rdag_eval_dirty_one(s, nid);
-            s' = d[0]; ioc' = ioc; hv' = hv + 1; mh' = mh + d[2]; ec' = ec + d[4]; rec' = rec + d[3]; ev' = ev + d[5];
-        };
-    };
-    rdag_collect_res(run.s with { initialized = 1 }, 0, run.ioc, 0, run.hv, run.mh, run.ec, run.rec, run.ev)
-};
-
-local rdag_heap_push(h: Vec(int), rank: Vec(int), nid: int) -> Vec(int) = {
-    local h1 = h.push(nid);
-    loop st {
-        initial a = h1; initial idx = h1.len - 1; while st < 32 && idx > 0;
-        local par = (idx - 1) div 2; local u = rdag_gi(a, idx, 0); local p = rdag_gi(a, par, 0);
-        local ru = rdag_gi(rank, u, 0); local rp = rdag_gi(rank, p, 0);
-        if ru < rp || (ru == rp && u < p) { a' = rdag_si(rdag_si(a, idx, p), par, u); idx' = par; } else { a' = a; idx' = 0; };
-    }.a
-};
-
-local rdag_heap_pop(h: Vec(int), rank: Vec(int)) -> (int, Vec(int)) = {
-    local top = rdag_gi(h, 0, 0); local h1 = rdag_pop(rdag_si(h, 0, rdag_gi(h, h.len - 1, 0)));
-    local sifted = loop st {
-        initial a = h1; initial idx = 0; while st < 32 && idx * 2 + 1 < a.len;
-        local l = idx * 2 + 1; local r = l + 1; local u = rdag_gi(a, idx, 0); local ru = rdag_gi(rank, u, 0);
-        local bl = rdag_gi(a, l, 0); local rbl = rdag_gi(rank, bl, 0);
-        local best = if r < a.len {
-            local br = rdag_gi(a, r, 0); local rbr = rdag_gi(rank, br, 0);
-            if rbr < rbl || (rbr == rbl && br < bl) { r } else { l }
-        } else { l };
-        local bv = rdag_gi(a, best, 0); local rbv = rdag_gi(rank, bv, 0);
-        if rbv < ru || (rbv == ru && bv < u) { a' = rdag_si(rdag_si(a, idx, bv), best, u); idx' = best; } else { a' = a; idx' = a.len; };
-    }.a;
-    (top, sifted)
-};
-
-local rdag_eval_incr(st0: RdagState, chg_slots: Vec(int), chg_tags: Vec(int), chg_vals: Vec(int)) -> RdagWaveRes = {
-    local bad_io = loop i {
-        initial bad = 0; while i < chg_slots.len && bad == 0;
-        local si = rdag_slot_find(st0.slots.ids, st0.slots.ht, rdag_gi(chg_slots, i, 0));
-        local chg = si >= 0 && (rdag_gi(st0.slot_val_tag, si, 0) != rdag_gi(chg_tags, i, 1) || rdag_gi(st0.slot_val_data, si, 0) != rdag_gi(chg_vals, i, 0));
-        bad' = if chg && rdag_gi(st0.slots.is_io, si, 0) != 0 { 1 } else { 0 };
-    }.bad;
-    if bad_io != 0 { rdag_collect_res(st0, 7, 0, 0, 0, 0, 0, 0, 0) } else {
-        local wid = st0.wave_id + 1;
-        local app = loop i {
-            initial st = st0.slot_val_tag; initial sd = st0.slot_val_data; initial ep = st0.dirty_epoch; initial q: Vec(int) = [];
-            while i < chg_slots.len;
-            local si = rdag_slot_find(st0.slots.ids, st0.slots.ht, rdag_gi(chg_slots, i, 0));
-            local nt = rdag_gi(chg_tags, i, 1); local nd = rdag_gi(chg_vals, i, 0);
-            if si >= 0 {
-                local chg = rdag_gi(st, si, 0) != nt || rdag_gi(sd, si, 0) != nd;
-                st' = rdag_si(st, si, nt); sd' = rdag_si(sd, si, nd);
-                if chg {
-                    local ds = rdag_gi(st0.slots.dep_s, si, 0); local dl = rdag_gi(st0.slots.dep_l, si, 0);
-                    local enq = loop j {
-                        initial e1 = ep; initial q1 = q; while j < dl;
-                        local sn = rdag_gi(st0.slots.dep_nodes, ds + j, 0);
-                        if rdag_gi(e1, sn, 0) != wid { e1' = rdag_si(e1, sn, wid); q1' = rdag_heap_push(q1, st0.topo_rank, sn); }
-                        else { e1' = e1; q1' = q1; };
-                    };
-                    ep' = enq.e1; q' = enq.q1;
-                } else { ep' = ep; q' = q; };
-            } else { st' = st; sd' = sd; ep' = ep; q' = q; };
-        };
-        local prop = loop step {
-            initial s = st0 with { slot_val_tag = app.st, slot_val_data = app.sd, dirty_epoch = app.ep, wave_id = wid };
-            initial q = app.q; initial hv = 0; initial mh = 0; initial ec = 0; initial rec = 0; initial ev = 0;
-            while step < st0.spec.n_len + 1 && q.len > 0;
-            local popped = rdag_heap_pop(q, s.topo_rank); local nid = popped[0]; local q1 = popped[1];
-            local d = rdag_eval_dirty_one(s, nid);
-            if d[1] != 0 {
-                local ds = rdag_gi(s.dep_s, nid, 0); local dl = rdag_gi(s.dep_l, nid, 0);
-                local enq = loop j {
-                    initial e1 = d[0].dirty_epoch; initial q2 = q1; while j < dl;
-                    local dep = rdag_gi(s.dep_nodes, ds + j, 0);
-                    if rdag_gi(e1, dep, 0) != wid { e1' = rdag_si(e1, dep, wid); q2' = rdag_heap_push(q2, s.topo_rank, dep); } else { e1' = e1; q2' = q2; };
-                };
-                s' = d[0] with { dirty_epoch = enq.e1 }; q' = enq.q2;
-            } else { s' = d[0]; q' = q1; };
-            hv' = hv + 1; mh' = mh + d[2]; ec' = ec + d[4]; rec' = rec + d[3]; ev' = ev + d[5];
-        };
-        rdag_collect_res(prop.s, 0, 0, st0.init_once_cnt, prop.hv, prop.mh, prop.ec, prop.rec, prop.ev)
+  is_cp = rdag_gi(st.spec.action, nid, 4) == 3;
+  step = if is_cp {
+    key = rdag_input_key(st.spec, nid, st.cur_tag, st.cur_data);
+    is0 = rdag_gi(st.spec.in_s, nid, 0); il = rdag_gi(st.spec.in_l, nid, 0);
+    hit = rdag_ht_find_inputs(st.memo, nid, key, st.spec.inputs, is0, il, st.cur_tag, st.cur_data);
+    if hit >= 0 {
+      (st, RdagVal(tag: rdag_gi(st.memo.tag, hit, 0), data: rdag_gi(st.memo.data, hit, 0)), 1, 0, 0)
+    } else {
+      nv = rdag_eval_op(st.spec, nid, st.slots.node_si, st.cur_tag, st.cur_data, st.slot_val_tag,
+        st.slot_val_data);
+      tup = rdag_build_input_tup(st.spec, nid, st.cur_tag, st.cur_data);
+      ins = rdag_memo_insert_bounded(
+        st.memo, nid, key, tup, nv, rdag_gi(st.spec.is_untrusted, nid, 0),
+        rdag_gi(st.spec.max_entries, nid, 0), st.spec.entry_overhead_bytes,
+        st.spec.memo_budget_bytes, st.spec.max_untrusted_entries,
+      );
+      (st with { memo = ins[0] }, nv, 0, 1, ins[1])
     }
+  } else {
+    nv = rdag_eval_op(st.spec, nid, st.slots.node_si, st.cur_tag, st.cur_data, st.slot_val_tag,
+      st.slot_val_data);
+    (st, nv, 0, 1, 0)
+  };
+  s1 = step[0]; nv = step[1];
+  old_t = rdag_gi(s1.cur_tag, nid, 0); old_d = rdag_gi(s1.cur_data, nid, 0);
+  if is_cp && old_t != 0 && old_t == nv.tag && old_d == nv.data { (s1, 0, step[2], step[3], 1, step[4]) }
+  else {
+    s2 = s1 with {
+      cur_tag = rdag_si(s1.cur_tag, nid, nv.tag), cur_data = rdag_si(s1.cur_data, nid, nv.data),
+    };
+    (s2, 1, step[2], step[3], 0, step[4])
+  }
+};
+local rdag_collect_res(st: RdagState, err: int, ioc: int, ior: int, hv: int, mh: int, ec: int, rec: int,
+  ev: int) -> RdagWaveRes = {
+  outs = loop k {
+    initial .ot: Vec(int) = []; initial .od: Vec(int) = []; while k < st.spec.outputs.len;
+    oid = rdag_gi(st.spec.outputs, k, 0);
+    ot' = ot.push(rdag_gi(st.cur_tag, oid, 0)); od' = od.push(rdag_gi(st.cur_data, oid, 0));
+  };
+  RdagWaveRes(
+    err:, state: st, out_tags: outs.ot, out_vals: outs.od, static_folded: st.static_cnt,
+    init_once_computed: ioc, init_once_reused: ior, hot_visited: hv, memo_hits: mh, early_cutoffs: ec,
+    recomputed: rec, memo_bytes_used: st.memo.bytes, memo_evictions: ev,
+  )
+};
+local rdag_eval_initial(st0: RdagState, chg_slots: Vec(int), chg_tags: Vec(int),
+  chg_vals: Vec(int)) -> RdagWaveRes = {
+  s_in = loop i {
+    initial .st = st0.slot_val_tag; initial .sd = st0.slot_val_data; while i < chg_slots.len;
+    si = rdag_slot_find(st0.slots.ids, st0.slots.ht, rdag_gi(chg_slots, i, 0));
+    if si >= 0 { st' = rdag_si(st, si, rdag_gi(chg_tags, i, 1));
+      sd' = rdag_si(sd, si, rdag_gi(chg_vals, i, 0)); };
+  };
+  run = loop k {
+    initial .s = st0 with { slot_val_tag = s_in.st, slot_val_data = s_in.sd };
+    initial .ioc = 0; initial .hv = 0; initial .mh = 0; initial .ec = 0; initial .rec = 0; initial .ev = 0;
+    while k < st0.topo_order.len;
+    nid = rdag_gi(st0.topo_order, k, 0); str = rdag_gi(st0.spec.stratum, nid, 0);
+    if str == 1 {
+      v = rdag_eval_op(s.spec, nid, s.slots.node_si, s.cur_tag, s.cur_data, s.slot_val_tag, s.slot_val_data);
+      s' = s with { cur_tag = rdag_si(s.cur_tag, nid, v.tag), cur_data = rdag_si(s.cur_data, nid, v.data) };
+      ioc' = ioc + 1; rec' = rec + 1;
+    } else if str != 0 {
+      d = rdag_eval_dirty_one(s, nid);
+      s' = d[0]; hv' = hv + 1; mh' = mh + d[2]; ec' = ec + d[4]; rec' = rec + d[3]; ev' = ev + d[5];
+    };
+  };
+  rdag_collect_res(run.s with { initialized = 1 }, 0, run.ioc, 0, run.hv, run.mh, run.ec, run.rec, run.ev)
+};
+local rdag_heap_push(h: Vec(int), rank: Vec(int), nid: int) -> Vec(int) = {
+  h1 = h.push(nid);
+  loop st {
+    initial .a = h1; initial idx = h1.len - 1; while st < 32 && idx > 0;
+    par = (idx - 1) div 2; u = rdag_gi(a, idx, 0); p = rdag_gi(a, par, 0);
+    ru = rdag_gi(rank, u, 0); rp = rdag_gi(rank, p, 0);
+    if ru < rp || (ru == rp && u < p) { a' = rdag_si(rdag_si(a, idx, p), par, u); idx' = par; }
+    else { idx' = 0; };
+  }.a
+};
+local rdag_heap_pop(h: Vec(int), rank: Vec(int)) -> (int, Vec(int)) = {
+  top = rdag_gi(h, 0, 0); h1 = rdag_pop(rdag_si(h, 0, rdag_gi(h, h.len - 1, 0)));
+  sifted = loop st {
+    initial .a = h1; initial idx = 0; while st < 32 && idx * 2 + 1 < a.len;
+    l = idx * 2 + 1; r = l + 1; u = rdag_gi(a, idx, 0); ru = rdag_gi(rank, u, 0);
+    bl = rdag_gi(a, l, 0); rbl = rdag_gi(rank, bl, 0);
+    best = if r < a.len {
+      br = rdag_gi(a, r, 0); rbr = rdag_gi(rank, br, 0);
+      if rbr < rbl || (rbr == rbl && br < bl) { r } else { l }
+    } else { l };
+    bv = rdag_gi(a, best, 0); rbv = rdag_gi(rank, bv, 0);
+    if rbv < ru || (rbv == ru && bv < u) { a' = rdag_si(rdag_si(a, idx, bv), best, u); idx' = best; }
+    else { idx' = a.len; };
+  }.a;
+  (top, sifted)
+};
+local rdag_eval_incr(st0: RdagState, chg_slots: Vec(int), chg_tags: Vec(int),
+  chg_vals: Vec(int)) -> RdagWaveRes = {
+  bad_io = loop i {
+    initial .bad = 0; while i < chg_slots.len && bad == 0;
+    si = rdag_slot_find(st0.slots.ids, st0.slots.ht, rdag_gi(chg_slots, i, 0));
+    t_ch = rdag_gi(st0.slot_val_tag, si, 0) != rdag_gi(chg_tags, i, 1);
+    d_ch = rdag_gi(st0.slot_val_data, si, 0) != rdag_gi(chg_vals, i, 0);
+    bad' = if si >= 0 && (t_ch || d_ch) && rdag_gi(st0.slots.is_io, si, 0) != 0 { 1 } else { 0 };
+  }.bad;
+  if bad_io != 0 { rdag_collect_res(st0, 7, 0, 0, 0, 0, 0, 0, 0) } else {
+    wid = st0.wave_id + 1;
+    app = loop i {
+      initial .st = st0.slot_val_tag; initial .sd = st0.slot_val_data; initial .ep = st0.dirty_epoch;
+      initial .q: Vec(int) = []; while i < chg_slots.len;
+      si = rdag_slot_find(st0.slots.ids, st0.slots.ht, rdag_gi(chg_slots, i, 0));
+      nt = rdag_gi(chg_tags, i, 1); nd = rdag_gi(chg_vals, i, 0);
+      if si >= 0 {
+        chg = rdag_gi(st, si, 0) != nt || rdag_gi(sd, si, 0) != nd;
+        st' = rdag_si(st, si, nt); sd' = rdag_si(sd, si, nd);
+        if chg {
+          ds = rdag_gi(st0.slots.dep_s, si, 0); dl = rdag_gi(st0.slots.dep_l, si, 0);
+          enq = loop j {
+            initial .e1 = ep; initial .q1 = q; while j < dl;
+            sn = rdag_gi(st0.slots.dep_nodes, ds + j, 0);
+            if rdag_gi(e1, sn, 0) != wid { e1' = rdag_si(e1, sn, wid);
+              q1' = rdag_heap_push(q1, st0.topo_rank, sn); };
+          };
+          ep' = enq.e1; q' = enq.q1;
+        };
+      };
+    };
+    prop = loop step {
+      initial .s = st0 with { slot_val_tag = app.st, slot_val_data = app.sd, dirty_epoch = app.ep,
+        wave_id = wid };
+      initial .q = app.q; initial .hv = 0; initial .mh = 0; initial .ec = 0; initial .rec = 0;
+      initial .ev = 0; while step < st0.spec.n_len + 1 && q.len > 0;
+      popped = rdag_heap_pop(q, s.topo_rank); nid = popped[0]; q1 = popped[1];
+      d = rdag_eval_dirty_one(s, nid);
+      if d[1] != 0 {
+        ds = rdag_gi(s.dep_s, nid, 0); dl = rdag_gi(s.dep_l, nid, 0);
+        enq = loop j {
+          initial .e1 = d[0].dirty_epoch; initial .q2 = q1; while j < dl;
+          dep = rdag_gi(s.dep_nodes, ds + j, 0);
+          if rdag_gi(e1, dep, 0) != wid { e1' = rdag_si(e1, dep, wid);
+            q2' = rdag_heap_push(q2, s.topo_rank, dep); };
+        };
+        s' = d[0] with { dirty_epoch = enq.e1 }; q' = enq.q2;
+      } else { s' = d[0]; q' = q1; };
+      hv' = hv + 1; mh' = mh + d[2]; ec' = ec + d[4]; rec' = rec + d[3]; ev' = ev + d[5];
+    };
+    rdag_collect_res(prop.s, 0, 0, st0.init_once_cnt, prop.hv, prop.mh, prop.ec, prop.rec, prop.ev)
+  }
 };
 
 /// Evaluates one reactive wave: performs full topo evaluation on wave 0, then O(|dirty_cone|) min-heap
 /// propagation with value-equality early cutoff on incremental waves (`err=7` if an InitOnce slot mutates).
 rdag_eval_wave(st0: RdagState, chg_slots: Vec(int), chg_tags: Vec(int), chg_vals: Vec(int)) -> RdagWaveRes =
-    if st0.err != 0 { rdag_collect_res(st0, st0.err, 0, 0, 0, 0, 0, 0, 0) }
-    else if st0.initialized == 0 { rdag_eval_initial(st0, chg_slots, chg_tags, chg_vals) }
-    else { rdag_eval_incr(st0, chg_slots, chg_tags, chg_vals) };
+  if st0.err != 0 { rdag_collect_res(st0, st0.err, 0, 0, 0, 0, 0, 0, 0) }
+  else if st0.initialized == 0 { rdag_eval_initial(st0, chg_slots, chg_tags, chg_vals) }
+  else { rdag_eval_incr(st0, chg_slots, chg_tags, chg_vals) };
 
+/// Builds an [n]-node chain fixture for verifying `O(1)` early cutoff via [rdag_bench_o1_cutoff].
 rdag_build_o1_fixture(n: int) -> RdagState = {
-    local tot = n + 2;
-    local lp = loop i {
-        initial nid: Vec(int) = []; initial str: Vec(int) = []; initial act: Vec(int) = [];
-        initial me: Vec(int) = []; initial op: Vec(int) = []; initial imm: Vec(int) = [];
-        initial is0: Vec(int) = []; initial il: Vec(int) = []; initial ins: Vec(int) = [];
-        while i < tot;
-        nid' = nid.push(i); str' = str.push(2);
-        if i == 0 { act' = act.push(4); me' = me.push(0); op' = op.push(3); imm' = imm.push(0); is0' = is0.push(ins.len); il' = il.push(0); ins' = ins; }
-        else if i == 1 { act' = act.push(3); me' = me.push(32); op' = op.push(22); imm' = imm.push(1000); is0' = is0.push(ins.len); il' = il.push(1); ins' = ins.push(0); }
-        else { act' = act.push(4); me' = me.push(0); op' = op.push(20); imm' = imm.push(0); is0' = is0.push(ins.len); il' = il.push(1); ins' = ins.push(i - 1); };
+  tot = n + 2;
+  lp = loop i {
+    initial .nid: Vec(int) = []; initial .str: Vec(int) = []; initial .act: Vec(int) = [];
+    initial .me: Vec(int) = []; initial .op: Vec(int) = []; initial .imm: Vec(int) = [];
+    initial .is0: Vec(int) = []; initial .il: Vec(int) = []; initial .ins: Vec(int) = [];
+    while i < tot;
+    nid' = nid.push(i); str' = str.push(2);
+    if i == 0 {
+      act' = act.push(4); me' = me.push(0); op' = op.push(3); imm' = imm.push(0);
+      is0' = is0.push(ins.len); il' = il.push(0);
+    } else if i == 1 {
+      act' = act.push(3); me' = me.push(32); op' = op.push(22); imm' = imm.push(1000);
+      is0' = is0.push(ins.len); il' = il.push(1); ins' = ins.push(0);
+    } else {
+      act' = act.push(4); me' = me.push(0); op' = op.push(20); imm' = imm.push(0);
+      is0' = is0.push(ins.len); il' = il.push(1); ins' = ins.push(i - 1);
     };
-    local sp = RdagSpec(
-        n_len: tot, node_id: lp.nid, stratum: lp.str, action: lp.act, max_entries: lp.me, op: lp.op, imm: lp.imm,
-        lut_s: rdag_fill(tot, 0), lut_l: rdag_fill(tot, 0), lut_data: [], in_s: lp.is0, in_l: lp.il, inputs: lp.ins,
-        is_untrusted: rdag_fill(tot, 0), is_secret: rdag_fill(tot, 0), outputs: [tot - 1],
-        memo_budget_bytes: 65536, max_untrusted_entries: 64, entry_overhead_bytes: 80,
-    );
-    rdag_eval_wave(rdag_compile(sp), [0], [1], [10]).state
+  };
+  sp = RdagSpec(
+    n_len: tot, node_id: lp.nid, stratum: lp.str, action: lp.act, max_entries: lp.me, op: lp.op,
+    imm: lp.imm, lut_s: rdag_fill(tot, 0), lut_l: rdag_fill(tot, 0), lut_data: [], in_s: lp.is0,
+    in_l: lp.il, inputs: lp.ins, is_untrusted: rdag_fill(tot, 0), is_secret: rdag_fill(tot, 0),
+    outputs: [tot - 1], memo_budget_bytes: 65536, max_untrusted_entries: 64, entry_overhead_bytes: 80,
+  );
+  rdag_eval_wave(rdag_compile(sp), [0], [1], [10]).state
 };
-
+/// Runs a single early-cutoff wave on [st] with input [x], returning `1001` on `O(1)` cutoff.
 rdag_bench_o1_cutoff(st: RdagState, x: int) -> int = {
-    local r = rdag_eval_wave(st, [0], [1], [x]);
-    if r.err == 0 && r.early_cutoffs == 1 && r.hot_visited == 2 { 1000 + r.early_cutoffs } else { -1 }
+  r = rdag_eval_wave(st, [0], [1], [x]);
+  if r.err == 0 && r.early_cutoffs == 1 && r.hot_visited == 2 { 1000 + r.early_cutoffs } else { -1 }
 };
-
+/// Builds a bounded-memo churn fixture with capacity [cap_entries] for [rdag_bench_memo_churn].
 rdag_build_churn_fixture(cap_entries: int) -> RdagState = {
-    local sp = RdagSpec(
-        n_len: 3, node_id: [0, 1, 2], stratum: [2, 2, 2], action: [4, 3, 3], max_entries: [0, cap_entries, cap_entries],
-        op: [3, 24, 24], imm: [40, 2, 2], lut_s: [0, 0, 0], lut_l: [0, 0, 0], lut_data: [],
-        in_s: [0, 0, 1], in_l: [0, 1, 1], inputs: [0, 0], is_untrusted: [0, 1, 0], is_secret: [0, 0, 0],
-        outputs: [1, 2], memo_budget_bytes: cap_entries * 80, max_untrusted_entries: cap_entries div 2, entry_overhead_bytes: 80,
-    );
-    rdag_eval_wave(rdag_compile(sp), [40], [1], [1]).state
+  sp = RdagSpec(
+    n_len: 3, node_id: [0, 1, 2], stratum: [2, 2, 2], action: [4, 3, 3],
+    max_entries: [0, cap_entries, cap_entries], op: [3, 24, 24], imm: [40, 2, 2],
+    lut_s: [0, 0, 0], lut_l: [0, 0, 0], lut_data: [], in_s: [0, 0, 1], in_l: [0, 1, 1],
+    inputs: [0, 0], is_untrusted: [0, 1, 0], is_secret: [0, 0, 0], outputs: [1, 2],
+    memo_budget_bytes: cap_entries * 80, max_untrusted_entries: cap_entries div 2,
+    entry_overhead_bytes: 80,
+  );
+  rdag_eval_wave(rdag_compile(sp), [40], [1], [1]).state
 };
-
+/// Drives [waves] distinct updates through [st0] to verify bounded memo eviction under churn.
 rdag_bench_memo_churn(st0: RdagState, waves: int) -> int = {
-    local r = loop i {
-        initial s = st0; initial ev = 0; while i < waves;
-        local w = rdag_eval_wave(s, [40], [1], [i + 2]);
-        s' = w.state; ev' = ev + w.memo_evictions;
-    };
-    if r.s.memo.nid.len <= 16 && r.ev > 0 { r.ev + r.s.memo.live_cnt } else { -1 }
+  r = loop i {
+    initial .s = st0; initial .ev = 0; while i < waves;
+    w = rdag_eval_wave(s, [40], [1], [i + 2]); s' = w.state; ev' = ev + w.memo_evictions;
+  };
+  if r.s.memo.nid.len <= 16 && r.ev > 0 { r.ev + r.s.memo.live_cnt } else { -1 }
 };
 
 main() -> int = rdag_bench_o1_cutoff(rdag_build_o1_fixture(16), 42);

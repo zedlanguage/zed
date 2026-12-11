@@ -1,373 +1,381 @@
-// Standalone zero-import mirror of self-hosted pattern-match switch planning,
-// `.rodata` LUT packing, jump-table planning, and iterative balanced `O(log K)`
-// binary-search lowering (`zed/bootstrap_full/compiler/match_switch.zed`).
-// Strategies: 0=ConstLut, 1=JumpTable, 2=BinarySearch, 3=LinearChain, 4=BranchlessCt.
-// LUT kinds: -1=None, 0=Scalar8, 1=Boxed16, 2=Utf8Str.
-// Errors: 0=ok, 1=pat_kind, 2=range_empty, 3=range_wide, 4=too_many, 5=arm_oob,
-// 6=str_slice, 7=scrut_kind, 8=empty.
+//! Standalone zero-import mirror of self-hosted pattern-match switch planning,
+//! `.rodata` LUT packing, jump-table planning, and iterative balanced `O(log K)`
+//! binary-search lowering (`zed/bootstrap_full/compiler/match_switch.zed`).
+//! Strategies: 0=ConstLut, 1=JumpTable, 2=BinarySearch, 3=LinearChain, 4=BranchlessCt.
+//! LUT kinds: -1=None, 0=Scalar8, 1=Boxed16, 2=Utf8Str.
+//! Errors: 0=ok, 1=pat_kind, 2=range_empty, 3=range_wide, 4=too_many, 5=arm_oob,
+//! 6=str_slice, 7=scrut_kind, 8=empty.
 
+/// Data record for the bootstrap match-switch carrying bs ms pat (`kind`, `arm_idx`, `lo`, `hi`).
 struct BsMsPat { kind: int, arm_idx: int, lo: int, hi: int }
+/// Data record for the bootstrap match-switch (`BsMsArm`).
 struct BsMsArm {
-    arm_idx: int, is_const: bool, val_kind: int, val_tag: int,
-    val_payload: int, str_off: int, str_len: int, rc_sig: int,
+  arm_idx: int, is_const: bool, val_kind: int, val_tag: int,
+  val_payload: int, str_off: int, str_len: int, rc_sig: int,
 }
+/// Data record for the bootstrap match-switch (`BsMsInput`).
 struct BsMsInput {
-    scrut_kind: int, scrut_boxed: bool, cryptosafe: bool, secret_scrut: bool,
-    out_boxed: bool, patterns: [BsMsPat], arms: [BsMsArm],
-    default_arm: BsMsArm, str_blob: [int],
+  scrut_kind: int, scrut_boxed: bool, cryptosafe: bool, secret_scrut: bool,
+  out_boxed: bool, patterns: [BsMsPat], arms: [BsMsArm],
+  default_arm: BsMsArm, str_blob: [int],
 }
+/// Data record for the bootstrap match-switch carrying bs ms plan (`ok`, `err_code`, `bad_id`, `strategy`).
 struct BsMsPlan {
-    ok: bool, err_code: int, bad_id: int, strategy: int, lut_kind: int,
-    needs_tag_guard: bool, expected_tag: int, lo: int, span: int, block_count: int,
-    case_keys: [int], case_arms: [int], lut_u64: [int], lut_tags: [int],
-    lut_str_blob: [int], default_desc: int, default_tag: int, default_payload: int,
-    jt_targets: [int], bsearch_flat: [int], bsearch_root: int, digest: int,
+  ok: bool, err_code: int, bad_id: int, strategy: int, lut_kind: int,
+  needs_tag_guard: bool, expected_tag: int, lo: int, span: int, block_count: int,
+  case_keys: [int], case_arms: [int], lut_u64: [int], lut_tags: [int],
+  lut_str_blob: [int], default_desc: int, default_tag: int, default_payload: int,
+  jt_targets: [int], bsearch_flat: [int], bsearch_root: int, digest: int,
 }
 
 local bms_gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> d;
 local bms_fill(n: int, v: int) -> [int] =
-    loop i { while i < n; initial o: [int] = []; o' = o.push(v); }.o;
+  loop i { while i < n; initial .o: [int] = []; o' = o.push(v); }.o;
 local bms_si(xs: [int], i: int, v: int) -> [int] =
-    if i >= 0 && i < xs.len { xs.set(i, v) else #outOfBounds -> [] } else { xs };
+  if i >= 0 && i < xs.len { xs.set(i, v) else #outOfBounds -> [] } else { xs };
 local bms_mix(h: int, x: int) -> int =
-    bitAnd((bitXor(h, x) * 16777619) + 1469598103, 2147483647);
+  bitAnd((bitXor(h, x) * 16777619) + 1469598103, 2147483647);
 
 local bms_epat() -> BsMsPat = BsMsPat(kind: -1, arm_idx: -1, lo: 0, hi: 0);
 local bms_earm() -> BsMsArm = BsMsArm(
-    arm_idx: -1, is_const: false, val_kind: 5, val_tag: 0,
-    val_payload: 0, str_off: 0, str_len: 0, rc_sig: 0,
+  arm_idx: -1, is_const: false, val_kind: 5, val_tag: 0,
+  val_payload: 0, str_off: 0, str_len: 0, rc_sig: 0,
 );
 local bms_fail(code: int, bad: int) -> BsMsPlan = BsMsPlan(
-    ok: false, err_code: code, bad_id: bad, strategy: 3, lut_kind: -1,
-    needs_tag_guard: false, expected_tag: -1, lo: 0, span: 0, block_count: 0,
-    case_keys: [], case_arms: [], lut_u64: [], lut_tags: [], lut_str_blob: [],
-    default_desc: 0, default_tag: 0, default_payload: 0,
-    jt_targets: [], bsearch_flat: [], bsearch_root: -1, digest: 0,
+  ok: false, err_code: code, bad_id: bad, strategy: 3, lut_kind: -1,
+  needs_tag_guard: false, expected_tag: -1, lo: 0, span: 0, block_count: 0,
+  case_keys: [], case_arms: [], lut_u64: [], lut_tags: [], lut_str_blob: [],
+  default_desc: 0, default_tag: 0, default_payload: 0,
+  jt_targets: [], bsearch_flat: [], bsearch_root: -1, digest: 0,
 );
 
 local bms_span_le(lo: int, hi: int, max_s: int) -> int =
-    if max_s <= 0 || lo > hi { -1 } else {
-        local md = max_s - 1;
-        if lo < 0 && hi >= 0 {
-            if hi <= md && lo >= hi - md { (hi - lo) + 1 } else { -1 }
-        } else {
-            local d = hi - lo;
-            if d >= 0 && d <= md { d + 1 } else { -1 }
-        }
-    };
+  if max_s <= 0 || lo > hi { -1 } else {
+    md = max_s - 1;
+    if lo < 0 && hi >= 0 {
+      if hi <= md && lo >= hi - md { (hi - lo) + 1 } else { -1 }
+    } else {
+      d = hi - lo;
+      if d >= 0 && d <= md { d + 1 } else { -1 }
+    }
+  };
 
 local bms_arm_tag(a: BsMsArm) -> int =
-    if a.val_kind == 0 { 2 } else if a.val_kind == 1 { 1 }
-    else if a.val_kind == 2 { 4 } else if a.val_kind == 3 { 3 } else { a.val_tag };
+  if a.val_kind == 0 { 2 } else if a.val_kind == 1 { 1 }
+  else if a.val_kind == 2 { 4 } else if a.val_kind == 3 { 3 } else { a.val_tag };
 
 local bms_expand(inp: BsMsInput) -> (int, int, [int], [int], bool, int, int) = {
-    local np = inp.patterns.len; local na = inp.arms.len;
-    local lp = loop i {
-        initial err = 0; initial bad = -1; initial ks: [int] = []; initial as_: [int] = [];
-        initial mono = true; initial min_k = 0; initial max_v = 0;
-        while i < np && err == 0;
-        local p = inp.patterns[i] else #outOfBounds -> bms_epat();
-        local st = if p.arm_idx < 0 || p.arm_idx >= na {
-            (5, p.arm_idx, ks, as_, mono, min_k, max_v)
-        } else if p.kind == 0 {
-            if ks.len >= 4096 { (4, ks.len + 1, ks, as_, mono, min_k, max_v) } else {
-                local f = ks.len == 0; local pr = if f { p.lo } else { bms_gi(ks, ks.len - 1, p.lo) };
-                (0, -1, ks.push(p.lo), as_.push(p.arm_idx), mono && (f || p.lo >= pr),
-                    if f || p.lo < min_k { p.lo } else { min_k },
-                    if f || p.lo > max_v { p.lo } else { max_v })
-            }
-        } else if p.kind == 1 || p.kind == 2 {
-            local emp_r = if p.kind == 2 { p.hi <= p.lo } else { p.hi < p.lo };
-            if emp_r { (2, i, ks, as_, mono, min_k, max_v) } else {
-                local he = if p.kind == 2 { p.hi - 1 } else { p.hi };
-                local w = bms_span_le(p.lo, he, 256);
-                if w < 0 { (3, i, ks, as_, mono, min_k, max_v) }
-                else if ks.len + w > 4096 { (4, ks.len + w, ks, as_, mono, min_k, max_v) }
-                else {
-                    local f = ks.len == 0; local pr = if f { p.lo } else { bms_gi(ks, ks.len - 1, p.lo) };
-                    local ex = loop off {
-                        while off < w; initial cks = ks; initial cas = as_;
-                        cks' = cks.push(p.lo + off); cas' = cas.push(p.arm_idx);
-                    };
-                    (0, -1, ex.cks, ex.cas, mono && (f || p.lo >= pr),
-                        if f || p.lo < min_k { p.lo } else { min_k },
-                        if f || he > max_v { he } else { max_v })
-                }
-            }
-        } else { (1, p.kind, ks, as_, mono, min_k, max_v) };
-        err' = st[0]; bad' = st[1]; ks' = st[2]; as_' = st[3];
-        mono' = st[4]; min_k' = st[5]; max_v' = st[6];
-    };
-    (lp.err, lp.bad, lp.ks, lp.as_, lp.mono, lp.min_k, lp.max_v)
+  np = inp.patterns.len; na = inp.arms.len;
+  lp = loop i {
+    initial .err = 0; initial .bad = -1; initial .ks: [int] = []; initial .as_: [int] = [];
+    initial .mono = true; initial .min_k = 0; initial .max_v = 0;
+    while i < np && err == 0;
+    p = inp.patterns[i] else #outOfBounds -> bms_epat();
+    st = if p.arm_idx < 0 || p.arm_idx >= na {
+      (5, p.arm_idx, ks, as_, mono, min_k, max_v)
+    } else if p.kind == 0 {
+      if ks.len >= 4096 { (4, ks.len + 1, ks, as_, mono, min_k, max_v) } else {
+        f = ks.len == 0; pr = if f { p.lo } else { bms_gi(ks, ks.len - 1, p.lo) };
+        (0, -1, ks.push(p.lo), as_.push(p.arm_idx), mono && (f || p.lo >= pr),
+          if f || p.lo < min_k { p.lo } else { min_k },
+          if f || p.lo > max_v { p.lo } else { max_v })
+      }
+    } else if p.kind == 1 || p.kind == 2 {
+      emp_r = if p.kind == 2 { p.hi <= p.lo } else { p.hi < p.lo };
+      if emp_r { (2, i, ks, as_, mono, min_k, max_v) } else {
+        he = if p.kind == 2 { p.hi - 1 } else { p.hi };
+        w = bms_span_le(p.lo, he, 256);
+        if w < 0 { (3, i, ks, as_, mono, min_k, max_v) }
+        else if ks.len + w > 4096 { (4, ks.len + w, ks, as_, mono, min_k, max_v) }
+        else {
+          f = ks.len == 0; pr = if f { p.lo } else { bms_gi(ks, ks.len - 1, p.lo) };
+          ex = loop off {
+            while off < w; initial .cks = ks; initial .cas = as_;
+            cks' = cks.push(p.lo + off); cas' = cas.push(p.arm_idx);
+          };
+          (0, -1, ex.cks, ex.cas, mono && (f || p.lo >= pr),
+            if f || p.lo < min_k { p.lo } else { min_k },
+            if f || he > max_v { he } else { max_v })
+        }
+      }
+    } else { (1, p.kind, ks, as_, mono, min_k, max_v) };
+    err' = st[0]; bad' = st[1]; ks' = st[2]; as_' = st[3];
+    mono' = st[4]; min_k' = st[5]; max_v' = st[6];
+  };
+  (lp.err, lp.bad, lp.ks, lp.as_, lp.mono, lp.min_k, lp.max_v)
 };
 
 local bms_dedup(ks: [int], as_: [int]) -> ([int], [int]) = {
-    local lp = loop i {
-        while i < ks.len; initial ok: [int] = []; initial oa: [int] = [];
-        local k = bms_gi(ks, i, 0); local a = bms_gi(as_, i, -1);
-        local dup = ok.len > 0 && bms_gi(ok, ok.len - 1, 0) == k;
-        ok' = if dup { ok } else { ok.push(k) }; oa' = if dup { oa } else { oa.push(a) };
-    };
-    (lp.ok, lp.oa)
+  lp = loop i {
+    while i < ks.len; initial .ok: [int] = []; initial .oa: [int] = [];
+    k = bms_gi(ks, i, 0); a = bms_gi(as_, i, -1);
+    dup = ok.len > 0 && bms_gi(ok, ok.len - 1, 0) == k;
+    ok' = if dup { ok } else { ok.push(k) }; oa' = if dup { oa } else { oa.push(a) };
+  };
+  (lp.ok, lp.oa)
 };
 
 local bms_bucket(ks: [int], as_: [int], lo: int, span: int) -> ([int], [int]) = {
-    local sl = loop i {
-        while i < ks.len; initial t = bms_fill(span, -1);
-        local off = bms_gi(ks, i, lo) - lo;
-        t' = if bms_gi(t, off, -1) < 0 { bms_si(t, off, bms_gi(as_, i, -1)) } else { t };
-    }.t;
-    local lp = loop off {
-        while off < span; initial ok: [int] = []; initial oa: [int] = [];
-        local a = bms_gi(sl, off, -1);
-        ok' = if a >= 0 { ok.push(lo + off) } else { ok };
-        oa' = if a >= 0 { oa.push(a) } else { oa };
-    };
-    (lp.ok, lp.oa)
+  sl = loop i {
+    while i < ks.len; initial .t = bms_fill(span, -1);
+    off = bms_gi(ks, i, lo) - lo;
+    t' = if bms_gi(t, off, -1) < 0 { bms_si(t, off, bms_gi(as_, i, -1)) } else { t };
+  }.t;
+  lp = loop off {
+    while off < span; initial .ok: [int] = []; initial .oa: [int] = [];
+    a = bms_gi(sl, off, -1);
+    ok' = if a >= 0 { ok.push(lo + off) } else { ok };
+    oa' = if a >= 0 { oa.push(a) } else { oa };
+  };
+  (lp.ok, lp.oa)
 };
 
 local bms_sort_dedup(ks0: [int], as0: [int]) -> ([int], [int]) = {
-    local n = ks0.len;
-    local sr = loop {
-        initial w = 1; initial ks = ks0; initial as_ = as0; while w < n;
-        local p = loop {
-            initial lf = 0; initial ok: [int] = []; initial oa: [int] = []; while lf < n;
-            local mid = if lf + w < n { lf + w } else { n };
-            local rt = if lf + w * 2 < n { lf + w * 2 } else { n };
-            local m = loop {
-                initial l = lf; initial r = mid; initial ck = ok; initial ca = oa;
-                while l < mid || r < rt;
-                local tl = if l >= mid { false } else if r >= rt { true }
-                    else { bms_gi(ks, l, 0) <= bms_gi(ks, r, 0) };
-                ck' = ck.push(if tl { bms_gi(ks, l, 0) } else { bms_gi(ks, r, 0) });
-                ca' = ca.push(if tl { bms_gi(as_, l, -1) } else { bms_gi(as_, r, -1) });
-                l' = if tl { l + 1 } else { l }; r' = if tl { r } else { r + 1 };
-            };
-            ok' = m.ck; oa' = m.ca; lf' = rt;
-        };
-        ks' = p.ok; as_' = p.oa; w' = w * 2;
+  n = ks0.len;
+  sr = loop {
+    initial .w = 1; initial .ks = ks0; initial .as_ = as0; while w < n;
+    p = loop {
+      initial .lf = 0; initial .ok: [int] = []; initial .oa: [int] = []; while lf < n;
+      mid = if lf + w < n { lf + w } else { n };
+      rt = if lf + w * 2 < n { lf + w * 2 } else { n };
+      m = loop {
+        initial .l = lf; initial .r = mid; initial .ck = ok; initial .ca = oa;
+        while l < mid || r < rt;
+        tl = if l >= mid { false } else if r >= rt { true }
+          else { bms_gi(ks, l, 0) <= bms_gi(ks, r, 0) };
+        ck' = ck.push(if tl { bms_gi(ks, l, 0) } else { bms_gi(ks, r, 0) });
+        ca' = ca.push(if tl { bms_gi(as_, l, -1) } else { bms_gi(as_, r, -1) });
+        l' = if tl { l + 1 } else { l }; r' = if tl { r } else { r + 1 };
+      };
+      ok' = m.ck; oa' = m.ca; lf' = rt;
     };
-    bms_dedup(sr.ks, sr.as_)
+    ks' = p.ok; as_' = p.oa; w' = w * 2;
+  };
+  bms_dedup(sr.ks, sr.as_)
 };
 
 local bms_beq(a: [int], ao: int, b: [int], bo: int, len: int) -> bool =
-    loop i { initial eq = true; while i < len && eq;
-        eq' = bms_gi(a, ao + i, -1) == bms_gi(b, bo + i, -2); }.eq;
+  loop i { initial .eq = true; while i < len && eq;
+    eq' = bms_gi(a, ao + i, -1) == bms_gi(b, bo + i, -2); }.eq;
 
 local bms_intern(src: [int], off: int, len: int, blob: [int], ht: [int], cap: int) -> (int, [int], [int]) = {
-    local h = loop i { while i < len; initial x = 216613626;
-        x' = bms_mix(x, bms_gi(src, off + i, 0)); }.x;
-    local mask = cap - 1;
-    local lp = loop step {
-        initial idx = bitAnd(h * 2654435761, mask); initial fd = -1; initial sl = -1; initial dn = false;
-        while step < cap && !dn;
-        local c = bms_gi(ht, idx, -1);
-        local hit = c >= 0 && (c mod 4294967296) == len && bms_beq(blob, c div 4294967296, src, off, len);
-        fd' = if hit { c } else { fd }; sl' = if c < 0 { idx } else { sl };
-        dn' = hit || c < 0; idx' = bitAnd(idx + 1, mask);
-    };
-    if lp.fd >= 0 { (lp.fd, blob, ht) } else {
-        local sd = blob.len * 4294967296 + len;
-        local nb = loop i { while i < len; initial b = blob; b' = b.push(bms_gi(src, off + i, 0)); }.b;
-        (sd, nb, if lp.sl >= 0 { bms_si(ht, lp.sl, sd) } else { ht })
-    }
+  h = loop i { while i < len; initial .x = 216613626;
+    x' = bms_mix(x, bms_gi(src, off + i, 0)); }.x;
+  mask = cap - 1;
+  lp = loop step {
+    initial .idx = bitAnd(h * 2654435761, mask); initial .fd = -1; initial .sl = -1; initial .dn = false;
+    while step < cap && !dn;
+    c = bms_gi(ht, idx, -1);
+    hit = c >= 0 && (c mod 4294967296) == len && bms_beq(blob, c div 4294967296, src, off, len);
+    fd' = if hit { c } else { fd }; sl' = if c < 0 { idx } else { sl };
+    dn' = hit || c < 0; idx' = bitAnd(idx + 1, mask);
+  };
+  if lp.fd >= 0 { (lp.fd, blob, ht) } else {
+    sd = blob.len * 4294967296 + len;
+    nb = loop i { while i < len; initial .b = blob; b' = b.push(bms_gi(src, off + i, 0)); }.b;
+    (sd, nb, if lp.sl >= 0 { bms_si(ht, lp.sl, sd) } else { ht })
+  }
 };
 
 local bms_pack_lut(
-    inp: BsMsInput, ks: [int], as_: [int], lo: int, span: int,
+  inp: BsMsInput, ks: [int], as_: [int], lo: int, span: int,
 ) -> (int, int, int, [int], [int], [int], int, int, int) = {
-    local def = inp.default_arm; local na = inp.arms.len;
-    local bad_d = def.val_kind == 4
-        && (def.str_off < 0 || def.str_len < 0 || def.str_off + def.str_len > inp.str_blob.len);
-    if bad_d {
-        (6, -1, -1, [], [], [], 0, 0, 0)
-    } else if !def.is_const || def.val_kind == 5 { (0, -1, -1, [], [], [], 0, 0, 0) }
-    else {
-        local c = loop i {
-            initial ok = true; initial err = 0; initial bad = -1; initial same = true;
-            initial any_s = def.val_kind == 4; initial all_s = def.val_kind == 4;
-            while i < ks.len && ok && err == 0;
-            local aid = bms_gi(as_, i, -1);
-            local a = inp.arms[aid] else #outOfBounds -> bms_earm();
-            local bs = a.val_kind == 4
-                && (a.str_off < 0 || a.str_len < 0 || a.str_off + a.str_len > inp.str_blob.len);
-            err' = if bs { 6 } else { 0 }; bad' = if bs { aid } else { -1 };
-            ok' = a.is_const && a.val_kind != 5 && a.rc_sig == def.rc_sig;
-            same' = same && a.val_kind == def.val_kind;
-            any_s' = any_s || a.val_kind == 4; all_s' = all_s && a.val_kind == 4;
-        };
-        if c.err != 0 { (c.err, c.bad, -1, [], [], [], 0, 0, 0) }
-        else if !c.ok { (0, -1, -1, [], [], [], 0, 0, 0) }
-        else if c.all_s && inp.out_boxed {
-            local cap = loop { initial p = 16; while p < (na + 2) * 4; p' = p * 2; }.p;
-            local di = bms_intern(inp.str_blob, def.str_off, def.str_len, [], bms_fill(cap, -1), cap);
-            local ad = loop i {
-                while i < na; initial ds: [int] = []; initial bl = di[1]; initial ht = di[2];
-                local a = inp.arms[i] else #outOfBounds -> bms_earm();
-                local st = if a.is_const && a.val_kind == 4 && a.str_off >= 0 && a.str_len >= 0
-                    && a.str_off + a.str_len <= inp.str_blob.len
-                { bms_intern(inp.str_blob, a.str_off, a.str_len, bl, ht, cap) } else { (di[0], bl, ht) };
-                ds' = ds.push(st[0]); bl' = st[1]; ht' = st[2];
-            };
-            local tbl = loop i {
-                while i < ks.len; initial t = bms_fill(span, di[0]);
-                t' = bms_si(t, bms_gi(ks, i, lo) - lo, bms_gi(ad.ds, bms_gi(as_, i, 0), di[0]));
-            }.t;
-            (0, -1, 2, tbl, [], ad.bl, di[0], 0, di[0])
-        } else if c.same && !c.any_s {
-            local tbl = loop i {
-                while i < ks.len; initial t = bms_fill(span, def.val_payload);
-                local a = inp.arms[bms_gi(as_, i, 0)] else #outOfBounds -> bms_earm();
-                t' = bms_si(t, bms_gi(ks, i, lo) - lo, a.val_payload);
-            }.t;
-            (0, -1, 0, tbl, [], [], 0, bms_arm_tag(def), def.val_payload)
-        } else if inp.out_boxed && !c.any_s {
-            local dt = bms_arm_tag(def);
-            local lp = loop i {
-                while i < ks.len;
-                initial ts = bms_fill(span, dt);
-                initial ps = bms_fill(span, def.val_payload);
-                local off = bms_gi(ks, i, lo) - lo;
-                local a = inp.arms[bms_gi(as_, i, 0)] else #outOfBounds -> bms_earm();
-                ts' = bms_si(ts, off, bms_arm_tag(a)); ps' = bms_si(ps, off, a.val_payload);
-            };
-            (0, -1, 1, lp.ps, lp.ts, [], 0, dt, def.val_payload)
-        } else { (0, -1, -1, [], [], [], 0, 0, 0) }
-    }
+  def = inp.default_arm; na = inp.arms.len;
+  bad_d = def.val_kind == 4
+    && (def.str_off < 0 || def.str_len < 0 || def.str_off + def.str_len > inp.str_blob.len);
+  if bad_d {
+    (6, -1, -1, [], [], [], 0, 0, 0)
+  } else if !def.is_const || def.val_kind == 5 { (0, -1, -1, [], [], [], 0, 0, 0) }
+  else {
+    c = loop i {
+      initial .ok = true; initial .err = 0; initial .bad = -1; initial .same = true;
+      initial .any_s = def.val_kind == 4; initial .all_s = def.val_kind == 4;
+      while i < ks.len && ok && err == 0;
+      aid = bms_gi(as_, i, -1);
+      a = inp.arms[aid] else #outOfBounds -> bms_earm();
+      bs = a.val_kind == 4
+        && (a.str_off < 0 || a.str_len < 0 || a.str_off + a.str_len > inp.str_blob.len);
+      err' = if bs { 6 } else { 0 }; bad' = if bs { aid } else { -1 };
+      ok' = a.is_const && a.val_kind != 5 && a.rc_sig == def.rc_sig;
+      same' = same && a.val_kind == def.val_kind;
+      any_s' = any_s || a.val_kind == 4; all_s' = all_s && a.val_kind == 4;
+    };
+    if c.err != 0 { (c.err, c.bad, -1, [], [], [], 0, 0, 0) }
+    else if !c.ok { (0, -1, -1, [], [], [], 0, 0, 0) }
+    else if c.all_s && inp.out_boxed {
+      cap = loop { initial .p = 16; while p < (na + 2) * 4; p' = p * 2; }.p;
+      di = bms_intern(inp.str_blob, def.str_off, def.str_len, [], bms_fill(cap, -1), cap);
+      ad = loop i {
+        while i < na; initial .ds: [int] = []; initial .bl = di[1]; initial .ht = di[2];
+        a = inp.arms[i] else #outOfBounds -> bms_earm();
+        st = if a.is_const && a.val_kind == 4 && a.str_off >= 0 && a.str_len >= 0
+          && a.str_off + a.str_len <= inp.str_blob.len
+        { bms_intern(inp.str_blob, a.str_off, a.str_len, bl, ht, cap) } else { (di[0], bl, ht) };
+        ds' = ds.push(st[0]); bl' = st[1]; ht' = st[2];
+      };
+      tbl = loop i {
+        while i < ks.len; initial .t = bms_fill(span, di[0]);
+        t' = bms_si(t, bms_gi(ks, i, lo) - lo, bms_gi(ad.ds, bms_gi(as_, i, 0), di[0]));
+      }.t;
+      (0, -1, 2, tbl, [], ad.bl, di[0], 0, di[0])
+    } else if c.same && !c.any_s {
+      tbl = loop i {
+        while i < ks.len; initial .t = bms_fill(span, def.val_payload);
+        a = inp.arms[bms_gi(as_, i, 0)] else #outOfBounds -> bms_earm();
+        t' = bms_si(t, bms_gi(ks, i, lo) - lo, a.val_payload);
+      }.t;
+      (0, -1, 0, tbl, [], [], 0, bms_arm_tag(def), def.val_payload)
+    } else if inp.out_boxed && !c.any_s {
+      dt = bms_arm_tag(def);
+      lp = loop i {
+        while i < ks.len;
+        initial .ts = bms_fill(span, dt);
+        initial .ps = bms_fill(span, def.val_payload);
+        off = bms_gi(ks, i, lo) - lo;
+        a = inp.arms[bms_gi(as_, i, 0)] else #outOfBounds -> bms_earm();
+        ts' = bms_si(ts, off, bms_arm_tag(a)); ps' = bms_si(ps, off, a.val_payload);
+      };
+      (0, -1, 1, lp.ps, lp.ts, [], 0, dt, def.val_payload)
+    } else { (0, -1, -1, [], [], [], 0, 0, 0) }
+  }
 };
 
 local bms_bsearch(ks: [int], as_: [int]) -> ([int], int) =
-    if ks.len == 0 { ([], -1) } else {
-        local lp = loop {
-            initial fl: [int] = []; initial slo: [int] = [0]; initial shi: [int] = [ks.len];
-            initial spar: [int] = [-1]; initial srhs: [bool] = [false]; initial hd = 0;
-            while hd < slo.len;
-            local lo = bms_gi(slo, hd, 0); local hi = bms_gi(shi, hd, 0);
-            local par = bms_gi(spar, hd, -1); local ir = srhs[hd] else #outOfBounds -> false;
-            local id = fl.len div 4; local cnt = hi - lo;
-            local f1 = if cnt <= 1 {
-                fl.push(bms_gi(ks, lo, 0)).push(bms_gi(as_, lo, -1)).push(-1).push(-1)
-            } else {
-                fl.push(bms_gi(ks, lo + (cnt div 2), 0)).push(-1).push(-1).push(-1)
-            };
-            local f2 = if par >= 0 { bms_si(f1, par * 4 + (if ir { 3 } else { 2 }), id) } else { f1 };
-            local st = if cnt <= 1 { (slo, shi, spar, srhs) } else {
-                local mid = lo + (cnt div 2);
-                (slo.push(lo).push(mid), shi.push(mid).push(hi),
-                    spar.push(id).push(id), srhs.push(false).push(true))
-            };
-            fl' = f2; slo' = st[0]; shi' = st[1]; spar' = st[2]; srhs' = st[3]; hd' = hd + 1;
-        };
-        (lp.fl, 0)
+  if ks.len == 0 { ([], -1) } else {
+    lp = loop {
+      initial .fl: [int] = []; initial .slo: [int] = [0]; initial .shi: [int] = [ks.len];
+      initial .spar: [int] = [-1]; initial .srhs: [bool] = [false]; initial .hd = 0;
+      while hd < slo.len;
+      lo = bms_gi(slo, hd, 0); hi = bms_gi(shi, hd, 0);
+      par = bms_gi(spar, hd, -1); ir = srhs[hd] else #outOfBounds -> false;
+      id = fl.len div 4; cnt = hi - lo;
+      f1 = if cnt <= 1 {
+        fl.push(bms_gi(ks, lo, 0)).push(bms_gi(as_, lo, -1)).push(-1).push(-1)
+      } else {
+        fl.push(bms_gi(ks, lo + (cnt div 2), 0)).push(-1).push(-1).push(-1)
+      };
+      f2 = if par >= 0 { bms_si(f1, par * 4 + (if ir { 3 } else { 2 }), id) } else { f1 };
+      st = if cnt <= 1 { (slo, shi, spar, srhs) } else {
+        mid = lo + (cnt div 2);
+        (slo.push(lo).push(mid), shi.push(mid).push(hi),
+          spar.push(id).push(id), srhs.push(false).push(true))
+      };
+      fl' = f2; slo' = st[0]; shi' = st[1]; spar' = st[2]; srhs' = st[3]; hd' = hd + 1;
     };
+    (lp.fl, 0)
+  };
 
 local bms_dig(st: int, lk: int, g: bool, lo: int, sp: int, ks: [int], as_: [int]) -> int = {
-    local h0 = bms_mix(bms_mix(bms_mix(bms_mix(216613626, st), lk), if g { 1 } else { 0 }), bms_mix(lo, sp));
-    loop i { while i < ks.len; initial h = bms_mix(h0, ks.len);
-        h' = bms_mix(bms_mix(h, bms_gi(ks, i, 0)), bms_gi(as_, i, -1)); }.h
+  h0 = bms_mix(bms_mix(bms_mix(bms_mix(216613626, st), lk), if g { 1 } else { 0 }), bms_mix(lo, sp));
+  loop i { while i < ks.len; initial .h = bms_mix(h0, ks.len);
+    h' = bms_mix(bms_mix(h, bms_gi(ks, i, 0)), bms_gi(as_, i, -1)); }.h
 };
 
+/// Executes `switch` on [inp] in the bootstrap live-cone planner returning [BsMsPlan].
 bs_plan_switch(inp: BsMsInput) -> BsMsPlan =
-    if inp.scrut_kind != 0 && inp.scrut_kind != 1 { bms_fail(7, inp.scrut_kind) }
-    else if inp.patterns.len == 0 { bms_fail(8, 0) }
-    else {
-        local ex = bms_expand(inp);
-        if ex[0] != 0 { bms_fail(ex[0], ex[1]) } else {
-            local sp_all = bms_span_le(ex[5], ex[6], 4096);
-            local ded = if ex[4] { bms_dedup(ex[2], ex[3]) }
-                else if sp_all > 0 { bms_bucket(ex[2], ex[3], ex[5], sp_all) }
-                else { bms_sort_dedup(ex[2], ex[3]) };
-            local ks = ded[0]; local as_ = ded[1]; local kc = ks.len;
-            local lo = bms_gi(ks, 0, 0); local hi = bms_gi(ks, kc - 1, 0);
-            local g = inp.scrut_boxed;
-            local et = if g { if inp.scrut_kind == 0 { 2 } else { 4 } } else { -1 };
-            local def = inp.default_arm; local dt = bms_arm_tag(def);
-            if inp.cryptosafe || inp.secret_scrut {
-                BsMsPlan(ok: true, err_code: 0, bad_id: -1, strategy: 4, lut_kind: -1,
-                    needs_tag_guard: g, expected_tag: et, lo: lo, span: 0, block_count: 1,
-                    case_keys: ks, case_arms: as_, lut_u64: [], lut_tags: [], lut_str_blob: [],
-                    default_desc: 0, default_tag: dt, default_payload: def.val_payload,
-                    jt_targets: [], bsearch_flat: [], bsearch_root: -1,
-                    digest: bms_dig(4, -1, g, lo, 0, ks, as_))
-            } else {
-                local ds0 = if kc >= 3 { bms_span_le(lo, hi, 4096) } else { -1 };
-                local ds = if ds0 > 0 && (kc * 4 >= ds0 || ds0 <= 16) { ds0 } else { -1 };
-                if ds > 0 {
-                    local lt = bms_pack_lut(inp, ks, as_, lo, ds);
-                    if lt[0] != 0 { bms_fail(lt[0], lt[1]) }
-                    else if lt[2] != -1 {
-                        BsMsPlan(ok: true, err_code: 0, bad_id: -1, strategy: 0, lut_kind: lt[2],
-                            needs_tag_guard: g, expected_tag: et, lo: lo, span: ds, block_count: 4,
-                            case_keys: ks, case_arms: as_, lut_u64: lt[3], lut_tags: lt[4],
-                            lut_str_blob: lt[5], default_desc: lt[6], default_tag: lt[7],
-                            default_payload: lt[8], jt_targets: [], bsearch_flat: [],
-                            bsearch_root: -1, digest: bms_dig(0, lt[2], g, lo, ds, ks, as_))
-                    } else {
-                        local jt = loop i { while i < ks.len; initial j = bms_fill(ds, -1);
-                            j' = bms_si(j, bms_gi(ks, i, lo) - lo, bms_gi(as_, i, -1)); }.j;
-                        BsMsPlan(ok: true, err_code: 0, bad_id: -1, strategy: 1, lut_kind: -1,
-                            needs_tag_guard: g, expected_tag: et, lo: lo, span: ds,
-                            block_count: 3 + inp.arms.len, case_keys: ks, case_arms: as_,
-                            lut_u64: [], lut_tags: [], lut_str_blob: [], default_desc: 0,
-                            default_tag: dt, default_payload: def.val_payload, jt_targets: jt,
-                            bsearch_flat: [], bsearch_root: -1, digest: bms_dig(1, -1, g, lo, ds, ks, as_))
-                    }
-                } else if kc > 4 {
-                    local bs = bms_bsearch(ks, as_);
-                    BsMsPlan(ok: true, err_code: 0, bad_id: -1, strategy: 2, lut_kind: -1,
-                        needs_tag_guard: g, expected_tag: et, lo: lo, span: 0,
-                        block_count: (bs[0].len div 4) + 2, case_keys: ks, case_arms: as_,
-                        lut_u64: [], lut_tags: [], lut_str_blob: [], default_desc: 0,
-                        default_tag: dt, default_payload: def.val_payload, jt_targets: [],
-                        bsearch_flat: bs[0], bsearch_root: bs[1], digest: bms_dig(2, -1, g, lo, 0, ks, as_))
-                } else {
-                    BsMsPlan(ok: true, err_code: 0, bad_id: -1, strategy: 3, lut_kind: -1,
-                        needs_tag_guard: g, expected_tag: et, lo: lo, span: 0,
-                        block_count: kc * 2 + 2, case_keys: ks, case_arms: as_,
-                        lut_u64: [], lut_tags: [], lut_str_blob: [], default_desc: 0,
-                        default_tag: dt, default_payload: def.val_payload, jt_targets: [],
-                        bsearch_flat: [], bsearch_root: -1, digest: bms_dig(3, -1, g, lo, 0, ks, as_))
-                }
-            }
+  if inp.scrut_kind != 0 && inp.scrut_kind != 1 { bms_fail(7, inp.scrut_kind) }
+  else if inp.patterns.len == 0 { bms_fail(8, 0) }
+  else {
+    ex = bms_expand(inp);
+    if ex[0] != 0 { bms_fail(ex[0], ex[1]) } else {
+      sp_all = bms_span_le(ex[5], ex[6], 4096);
+      ded = if ex[4] { bms_dedup(ex[2], ex[3]) }
+        else if sp_all > 0 { bms_bucket(ex[2], ex[3], ex[5], sp_all) }
+        else { bms_sort_dedup(ex[2], ex[3]) };
+      ks = ded[0]; as_ = ded[1]; kc = ks.len;
+      lo = bms_gi(ks, 0, 0); hi = bms_gi(ks, kc - 1, 0);
+      g = inp.scrut_boxed;
+      et = if g { if inp.scrut_kind == 0 { 2 } else { 4 } } else { -1 };
+      def = inp.default_arm; dt = bms_arm_tag(def);
+      if inp.cryptosafe || inp.secret_scrut {
+        BsMsPlan(ok: true, err_code: 0, bad_id: -1, strategy: 4, lut_kind: -1,
+          needs_tag_guard: g, expected_tag: et, lo:, span: 0, block_count: 1,
+          case_keys: ks, case_arms: as_, lut_u64: [], lut_tags: [], lut_str_blob: [],
+          default_desc: 0, default_tag: dt, default_payload: def.val_payload,
+          jt_targets: [], bsearch_flat: [], bsearch_root: -1,
+          digest: bms_dig(4, -1, g, lo, 0, ks, as_))
+      } else {
+        ds0 = if kc >= 3 { bms_span_le(lo, hi, 4096) } else { -1 };
+        ds = if ds0 > 0 && (kc * 4 >= ds0 || ds0 <= 16) { ds0 } else { -1 };
+        if ds > 0 {
+          lt = bms_pack_lut(inp, ks, as_, lo, ds);
+          if lt[0] != 0 { bms_fail(lt[0], lt[1]) }
+          else if lt[2] != -1 {
+            BsMsPlan(ok: true, err_code: 0, bad_id: -1, strategy: 0, lut_kind: lt[2],
+              needs_tag_guard: g, expected_tag: et, lo:, span: ds, block_count: 4,
+              case_keys: ks, case_arms: as_, lut_u64: lt[3], lut_tags: lt[4],
+              lut_str_blob: lt[5], default_desc: lt[6], default_tag: lt[7],
+              default_payload: lt[8], jt_targets: [], bsearch_flat: [],
+              bsearch_root: -1, digest: bms_dig(0, lt[2], g, lo, ds, ks, as_))
+          } else {
+            jt = loop i { while i < ks.len; initial .j = bms_fill(ds, -1);
+              j' = bms_si(j, bms_gi(ks, i, lo) - lo, bms_gi(as_, i, -1)); }.j;
+            BsMsPlan(ok: true, err_code: 0, bad_id: -1, strategy: 1, lut_kind: -1,
+              needs_tag_guard: g, expected_tag: et, lo:, span: ds,
+              block_count: 3 + inp.arms.len, case_keys: ks, case_arms: as_,
+              lut_u64: [], lut_tags: [], lut_str_blob: [], default_desc: 0,
+              default_tag: dt, default_payload: def.val_payload, jt_targets: jt,
+              bsearch_flat: [], bsearch_root: -1, digest: bms_dig(1, -1, g, lo, ds, ks, as_))
+          }
+        } else if kc > 4 {
+          bs = bms_bsearch(ks, as_);
+          BsMsPlan(ok: true, err_code: 0, bad_id: -1, strategy: 2, lut_kind: -1,
+            needs_tag_guard: g, expected_tag: et, lo:, span: 0,
+            block_count: (bs[0].len div 4) + 2, case_keys: ks, case_arms: as_,
+            lut_u64: [], lut_tags: [], lut_str_blob: [], default_desc: 0,
+            default_tag: dt, default_payload: def.val_payload, jt_targets: [],
+            bsearch_flat: bs[0], bsearch_root: bs[1], digest: bms_dig(2, -1, g, lo, 0, ks, as_))
+        } else {
+          BsMsPlan(ok: true, err_code: 0, bad_id: -1, strategy: 3, lut_kind: -1,
+            needs_tag_guard: g, expected_tag: et, lo:, span: 0,
+            block_count: kc * 2 + 2, case_keys: ks, case_arms: as_,
+            lut_u64: [], lut_tags: [], lut_str_blob: [], default_desc: 0,
+            default_tag: dt, default_payload: def.val_payload, jt_targets: [],
+            bsearch_flat: [], bsearch_root: -1, digest: bms_dig(3, -1, g, lo, 0, ks, as_))
         }
-    };
+      }
+    }
+  };
 
+/// Executes `bs eval lut o1` on [p], [tag] in the bootstrap module returning `int`.
 bs_eval_lut_o1(p: BsMsPlan, tag: int, val: int) -> int =
-    if p.needs_tag_guard && tag != p.expected_tag { p.default_payload }
-    else if p.span > 0 && val >= p.lo && val <= p.lo + (p.span - 1) {
-        bms_gi(p.lut_u64, val - p.lo, p.default_payload)
-    } else { p.default_payload };
+  if p.needs_tag_guard && tag != p.expected_tag { p.default_payload }
+  else if p.span > 0 && val >= p.lo && val <= p.lo + (p.span - 1) {
+    bms_gi(p.lut_u64, val - p.lo, p.default_payload)
+  } else { p.default_payload };
 
+/// Executes `bs eval bsearch` on [p], [tag] in the bootstrap module returning `int`.
 bs_eval_bsearch(p: BsMsPlan, tag: int, val: int) -> int =
-    if (p.needs_tag_guard && tag != p.expected_tag) || p.bsearch_root < 0 { -1 } else {
-        local fl = p.bsearch_flat; local nn = fl.len div 4;
-        loop {
-            initial cur = p.bsearch_root; initial ans = -1; while cur >= 0 && cur < nn;
-            local base = cur * 4; local lf = bms_gi(fl, base + 2, -1);
-            local pv = bms_gi(fl, base, 0);
-            cur' = if lf < 0 { -1 } else if val < pv { lf } else { bms_gi(fl, base + 3, -1) };
-            ans' = if lf < 0 && val == pv { bms_gi(fl, base + 1, -1) } else { ans };
-        }.ans
-    };
+  if (p.needs_tag_guard && tag != p.expected_tag) || p.bsearch_root < 0 { -1 } else {
+    fl = p.bsearch_flat; nn = fl.len div 4;
+    loop {
+      initial cur = p.bsearch_root; initial .ans = -1; while cur >= 0 && cur < nn;
+      base = cur * 4; lf = bms_gi(fl, base + 2, -1);
+      pv = bms_gi(fl, base, 0);
+      cur' = if lf < 0 { -1 } else if val < pv { lf } else { bms_gi(fl, base + 3, -1) };
+      ans' = if lf < 0 && val == pv { bms_gi(fl, base + 1, -1) } else { ans };
+    }.ans
+  };
 
 local bms_mk_a(id: int, pay: int) -> BsMsArm = BsMsArm(
-    arm_idx: id, is_const: true, val_kind: 0, val_tag: 2,
-    val_payload: pay, str_off: 0, str_len: 0, rc_sig: 0,
+  arm_idx: id, is_const: true, val_kind: 0, val_tag: 2,
+  val_payload: pay, str_off: 0, str_len: 0, rc_sig: 0,
 );
 
+/// Runs the standalone self-check suite for the bootstrap match-switch LUT planner returning `int`.
 bs_ms_self_check() -> int = {
-    local inp = BsMsInput(
-        scrut_kind: 0, scrut_boxed: true, cryptosafe: false, secret_scrut: false, out_boxed: false,
-        patterns: [BsMsPat(kind: 1, arm_idx: 0, lo: 0, hi: 5), BsMsPat(kind: 1, arm_idx: 1, lo: 3, hi: 8)],
-        arms: [bms_mk_a(0, 10), bms_mk_a(1, 20)],
-        default_arm: bms_mk_a(-1, -1),
-        str_blob: [],
-    );
-    local p = bs_plan_switch(inp);
-    local cs = bs_plan_switch(inp with { cryptosafe = true });
-    local bad = bs_plan_switch(inp with { patterns = [BsMsPat(kind: 1, arm_idx: 0, lo: 0, hi: 500)] });
-    local ok = p.ok && p.strategy == 0 && p.block_count == 4 && bs_eval_lut_o1(p, 2, 4) == 10
-        && bs_eval_lut_o1(p, 2, 7) == 20 && bs_eval_lut_o1(p, 1, 4) == -1
-        && cs.ok && cs.strategy == 4 && !bad.ok && bad.err_code == 3;
-    if ok { 1 } else { 0 }
+  inp = BsMsInput(
+    scrut_kind: 0, scrut_boxed: true, cryptosafe: false, secret_scrut: false, out_boxed: false,
+    patterns: [BsMsPat(kind: 1, arm_idx: 0, lo: 0, hi: 5), BsMsPat(kind: 1, arm_idx: 1, lo: 3, hi: 8)],
+    arms: [bms_mk_a(0, 10), bms_mk_a(1, 20)],
+    default_arm: bms_mk_a(-1, -1),
+    str_blob: [],
+  );
+  p = bs_plan_switch(inp);
+  cs = bs_plan_switch(inp with { cryptosafe = true });
+  bad = bs_plan_switch(inp with { patterns = [BsMsPat(kind: 1, arm_idx: 0, lo: 0, hi: 500)] });
+  ok = p.ok && p.strategy == 0 && p.block_count == 4 && bs_eval_lut_o1(p, 2, 4) == 10
+    && bs_eval_lut_o1(p, 2, 7) == 20 && bs_eval_lut_o1(p, 1, 4) == -1
+    && cs.ok && cs.strategy == 4 && !bad.ok && bad.err_code == 3;
+  if ok { 1 } else { 0 }
 };

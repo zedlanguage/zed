@@ -1,334 +1,356 @@
-// Self-hosted pure-Zed Epoch-Reclaimed W^X LiveCodeTable & Zero-Alloc O(1)
-// Slot/Alpha Lookup (`zed/bootstrap_full/compiler/live_eval/table.zed`).
-//
-// Complements `live_eval.zed`, porting `crates/zed-driver/src/live_eval/{table,wx_page}.rs`:
-// - Immutable sealed W^X page lifecycle with QSBR epoch pinning (`retired_at` set
-//   before `current_epoch + 1`), tombstoning (`#fnRemoved`), dynamic power-of-2
-//   alpha-hash index rebuilding, and zero-allocation tail-recursive O(1) lookups.
+//! Self-hosted pure-Zed Epoch-Reclaimed W^X LiveCodeTable & Zero-Alloc O(1)
+//! Slot/Alpha Lookup (`zed/bootstrap_full/compiler/live_eval/table.zed`).
+//!
+//! Complements `live_eval.zed`, porting `crates/zed-driver/src/live_eval/{table,wx_page}.rs`:
+//! - Immutable sealed W^X page lifecycle with QSBR epoch pinning (`retired_at` set
+//!   before `current_epoch + 1`), tombstoning (`#fnRemoved`), dynamic power-of-2
+//!   alpha-hash index rebuilding, and zero-allocation tail-recursive O(1) lookups.
 
+/// Data record for the live-eval carrying le slot (`defined`, `tombstoned`, `tier`, `page_id`).
 struct LeSlot {
-    defined: bool,
-    tombstoned: bool,
-    tier: int,
-    page_id: int,
-    epoch: int,
-    sig_hash: int,
-    alpha_hash: int,
-    call_count: int,
-    zir: LeZirModule,
+  defined: bool,
+  tombstoned: bool,
+  tier: int,
+  page_id: int,
+  epoch: int,
+  sig_hash: int,
+  alpha_hash: int,
+  call_count: int,
+  zir: LeZirModule,
 }
 
+/// Data record for the live-eval (`LeRetiredPage`).
 struct LeRetiredPage {
-    page_id: int,
-    retired_at: int,
+  page_id: int,
+  retired_at: int,
 }
 
+/// Data record for the live-eval (`LeLiveCodeTable`).
 struct LeLiveCodeTable {
-    profile: int,
-    jit_threshold: int,
-    current_epoch: int,
-    next_page_id: int,
-    native_compiles: int,
-    reclaimed_pages: int,
-    pinned_epochs: [int],
-    slots: [LeSlot],
-    retired: [LeRetiredPage],
-    retired_head: int,
-    alpha_keys: [int],
-    alpha_vals: [int],
-    alpha_mask: int,
-    alpha_live: int,
-    alpha_tomb: int,
+  profile: int,
+  jit_threshold: int,
+  current_epoch: int,
+  next_page_id: int,
+  native_compiles: int,
+  reclaimed_pages: int,
+  pinned_epochs: [int],
+  slots: [LeSlot],
+  retired: [LeRetiredPage],
+  retired_head: int,
+  alpha_keys: [int],
+  alpha_vals: [int],
+  alpha_mask: int,
+  alpha_live: int,
+  alpha_tomb: int,
 }
 
+/// Data record for the live-eval carrying le handle (`slot_id`, `page_id`, `sig_hash`, `alpha_hash`).
 struct LeHandle {
-    slot_id: int,
-    page_id: int,
-    sig_hash: int,
-    alpha_hash: int,
+  slot_id: int,
+  page_id: int,
+  sig_hash: int,
+  alpha_hash: int,
 }
 
+/// Data record for the live-eval carrying le table out (`ok`, `err`, `table`, `handle`).
 struct LeTableOut {
-    ok: bool,
-    err: int,
-    table: LeLiveCodeTable,
-    handle: LeHandle,
-    reclaimed: int,
+  ok: bool,
+  err: int,
+  table: LeLiveCodeTable,
+  handle: LeHandle,
+  reclaimed: int,
 }
 
 local le_empty_slots() -> [LeSlot] = [];
 local le_empty_retired() -> [LeRetiredPage] = [];
 
 local le_empty_slot() -> LeSlot = LeSlot(
-    defined: false, tombstoned: false, tier: le_tier_interp(),
-    page_id: 0, epoch: 0, sig_hash: 0, alpha_hash: 0, call_count: 0,
-    zir: le_empty_zir(le_err_invalid_slot()),
+  defined: false, tombstoned: false, tier: le_tier_interp(),
+  page_id: 0, epoch: 0, sig_hash: 0, alpha_hash: 0, call_count: 0,
+  zir: le_empty_zir(le_err_invalid_slot()),
 );
 
 local le_get_slot(slots: [LeSlot], idx: int) -> LeSlot =
-    if idx < 0 || idx >= slots.len { le_empty_slot() }
-    else { slots[idx] else #outOfBounds -> le_empty_slot() };
+  if idx < 0 || idx >= slots.len { le_empty_slot() }
+  else { slots[idx] else #outOfBounds -> le_empty_slot() };
 
+/// Implements `le_table_new` for the live-eval bytecode/ZIR interpreter and code table.
 le_table_new(profile: int, jit_threshold_override: int) -> LeLiveCodeTable = {
-    local thresh = if jit_threshold_override > 0 { jit_threshold_override } else { le_default_jit_threshold(profile) };
-    LeLiveCodeTable(
-        profile: profile, jit_threshold: thresh, current_epoch: 1, next_page_id: 1,
-        native_compiles: 0, reclaimed_pages: 0, pinned_epochs: le_empty_ints(),
-        slots: le_empty_slots(), retired: le_empty_retired(), retired_head: 0,
-        alpha_keys: le_fill_ints(8, 0), alpha_vals: le_fill_ints(8, -1), alpha_mask: 7,
-        alpha_live: 0, alpha_tomb: 0,
-    )
+  thresh = if jit_threshold_override > 0 { jit_threshold_override }
+    else { le_default_jit_threshold(profile) };
+  LeLiveCodeTable(
+    profile:, jit_threshold: thresh, current_epoch: 1, next_page_id: 1,
+    native_compiles: 0, reclaimed_pages: 0, pinned_epochs: le_empty_ints(),
+    slots: le_empty_slots(), retired: le_empty_retired(), retired_head: 0,
+    alpha_keys: le_fill_ints(8, 0), alpha_vals: le_fill_ints(8, -1), alpha_mask: 7,
+    alpha_live: 0, alpha_tomb: 0,
+  )
 };
 
 local le_alpha_tomb_key() -> int = -2;
 
-local le_alpha_insert_raw(keys: [int], vals: [int], mask: int, ahash: int, slot_id: int) -> ([int], [int], int, int) = {
-    local st = loop {
-        initial p = bitAnd(ahash, mask); initial steps = 0; initial done = false;
-        initial first_tomb = -1; initial existed = false;
-        while !done && steps <= mask;
-        local cur = le_get_int(keys, p, 0);
-        first_tomb' = if first_tomb < 0 && cur == le_alpha_tomb_key() { p } else { first_tomb };
-        done' = cur == 0 || cur == ahash;
-        existed' = cur == ahash;
-        p' = if cur == 0 || cur == ahash { p } else { bitAnd(p + 1, mask) };
-        steps' = steps + 1;
-    };
-    local dst = if st.existed || st.first_tomb < 0 { st.p } else { st.first_tomb };
-    local reused_tomb = !st.existed && st.first_tomb >= 0;
-    local nk = keys.set(dst, ahash) else #outOfBounds -> keys;
-    local nv = vals.set(dst, slot_id) else #outOfBounds -> vals;
-    (nk, nv, if st.existed { 0 } else { 1 }, if reused_tomb { -1 } else { 0 })
+local le_alpha_insert_raw(keys: [int], vals: [int], mask: int, ahash: int, slot_id: int) -> ([int], [int],
+  int, int) = {
+  st = loop {
+    initial .p = bitAnd(ahash, mask); initial .steps = 0; initial .done = false;
+    initial .first_tomb = -1; initial .existed = false;
+    while !done && steps <= mask;
+    cur = le_get_int(keys, p, 0);
+    first_tomb' = if first_tomb < 0 && cur == le_alpha_tomb_key() { p } else { first_tomb };
+    done' = cur == 0 || cur == ahash;
+    existed' = cur == ahash;
+    p' = if cur == 0 || cur == ahash { p } else { bitAnd(p + 1, mask) };
+    steps' = steps + 1;
+  };
+  dst = if st.existed || st.first_tomb < 0 { st.p } else { st.first_tomb };
+  reused_tomb = !st.existed && st.first_tomb >= 0;
+  nk = keys.set(dst, ahash) else #outOfBounds -> keys;
+  nv = vals.set(dst, slot_id) else #outOfBounds -> vals;
+  (nk, nv, if st.existed { 0 } else { 1 }, if reused_tomb { -1 } else { 0 })
 };
 
-local le_alpha_delete_raw(keys: [int], vals: [int], mask: int, ahash: int, slot_id: int) -> ([int], [int], bool) = {
-    local st = loop {
-        initial p = bitAnd(ahash, mask); initial steps = 0; initial done = false; initial found = false;
-        while !done && steps <= mask;
-        local cur = le_get_int(keys, p, 0);
-        local hit = cur == ahash && le_get_int(vals, p, -1) == slot_id;
-        done' = cur == 0 || hit;
-        found' = hit;
-        p' = if cur == 0 || hit { p } else { bitAnd(p + 1, mask) };
-        steps' = steps + 1;
-    };
-    if st.found {
-        local nk = keys.set(st.p, le_alpha_tomb_key()) else #outOfBounds -> keys;
-        local nv = vals.set(st.p, -1) else #outOfBounds -> vals;
-        (nk, nv, true)
-    } else {
-        (keys, vals, false)
-    }
+local le_alpha_delete_raw(keys: [int], vals: [int], mask: int, ahash: int, slot_id: int) -> ([int], [int],
+  bool) = {
+  st = loop {
+    initial .p = bitAnd(ahash, mask); initial .steps = 0; initial .done = false; initial .found = false;
+    while !done && steps <= mask;
+    cur = le_get_int(keys, p, 0);
+    hit = cur == ahash && le_get_int(vals, p, -1) == slot_id;
+    done' = cur == 0 || hit;
+    found' = hit;
+    p' = if cur == 0 || hit { p } else { bitAnd(p + 1, mask) };
+    steps' = steps + 1;
+  };
+  if st.found {
+    nk = keys.set(st.p, le_alpha_tomb_key()) else #outOfBounds -> keys;
+    nv = vals.set(st.p, -1) else #outOfBounds -> vals;
+    (nk, nv, true)
+  } else {
+    (keys, vals, false)
+  }
 };
 
 local le_rebuild_alpha_index(slots: [LeSlot]) -> ([int], [int], int, int) = {
-    local cap = le_next_pow2(slots.len * 2 + 4);
-    local mask = cap - 1;
-    local lp = loop {
-        initial i = 0; initial ks = le_fill_ints(cap, 0); initial vs = le_fill_ints(cap, -1); initial live = 0;
-        while i < slots.len;
-        local s = le_get_slot(slots, i);
-        local ins = if s.defined && !s.tombstoned && s.alpha_hash > 0 {
-            le_alpha_insert_raw(ks, vs, mask, s.alpha_hash, i)
-        } else { (ks, vs, 0, 0) };
-        ks' = ins[0]; vs' = ins[1]; live' = live + ins[2]; i' = i + 1;
-    };
-    (lp.ks, lp.vs, mask, lp.live)
+  cap = le_next_pow2(slots.len * 2 + 4);
+  mask = cap - 1;
+  lp = loop {
+    initial .i = 0; initial .ks = le_fill_ints(cap, 0); initial .vs = le_fill_ints(cap, -1);
+    initial .live = 0;
+    while i < slots.len;
+    s = le_get_slot(slots, i);
+    ins = if s.defined && !s.tombstoned && s.alpha_hash > 0 {
+      le_alpha_insert_raw(ks, vs, mask, s.alpha_hash, i)
+    } else { (ks, vs, 0, 0) };
+    ks' = ins[0]; vs' = ins[1]; live' = live + ins[2]; i' = i + 1;
+  };
+  (lp.ks, lp.vs, mask, lp.live)
 };
 
+/// Executes `table pin epoch` on [t] in the live-eval bytecode/ZIR interpreter and code table.
 le_table_pin_epoch(t: LeLiveCodeTable) -> (LeLiveCodeTable, int) = {
-    local ep = t.current_epoch;
-    (t with { pinned_epochs = t.pinned_epochs.push(ep) }, ep)
+  ep = t.current_epoch;
+  (t with { pinned_epochs = t.pinned_epochs.push(ep) }, ep)
 };
 
+/// Implements `le_table_unpin_epoch` for the live-eval bytecode/ZIR interpreter and code table.
 le_table_unpin_epoch(t: LeLiveCodeTable, ep: int) -> LeLiveCodeTable = {
-    local lp = loop {
-        initial i = 0; initial dropped = false; initial out = le_empty_ints();
-        while i < t.pinned_epochs.len;
-        local cur = le_get_int(t.pinned_epochs, i, 0);
-        local skip = !dropped && cur == ep;
-        dropped' = dropped || skip;
-        out' = if skip { out } else { out.push(cur) };
-        i' = i + 1;
-    };
-    t with { pinned_epochs = lp.out }
+  lp = loop {
+    initial .i = 0; initial .dropped = false; initial .out = le_empty_ints();
+    while i < t.pinned_epochs.len;
+    cur = le_get_int(t.pinned_epochs, i, 0);
+    skip = !dropped && cur == ep;
+    dropped' = dropped || skip;
+    out' = if skip { out } else { out.push(cur) };
+    i' = i + 1;
+  };
+  t with { pinned_epochs = lp.out }
 };
 
+/// Executes `table drain retired` on [t] in the live-eval bytecode/ZIR interpreter and code table.
 le_table_drain_retired(t: LeLiveCodeTable) -> (LeLiveCodeTable, int) = {
-    local min_ep = if t.pinned_epochs.len == 0 {
-        9223372036854775807
-    } else {
-        loop {
-            initial i = 0; initial m = 9223372036854775807;
-            while i < t.pinned_epochs.len;
-            local cur = le_get_int(t.pinned_epochs, i, m);
-            m' = if cur < m { cur } else { m };
-            i' = i + 1;
-        }.m
-    };
-    local adv = loop {
-        initial h = t.retired_head;
-        while h < t.retired.len
-            && (t.retired[h] else #outOfBounds -> LeRetiredPage(page_id: 0, retired_at: min_ep)).retired_at < min_ep;
-        h' = h + 1;
-    }.h;
-    local freed = adv - t.retired_head;
-    local need_compact = adv > 0 && adv * 2 >= t.retired.len;
-    local kept = if need_compact {
-        loop {
-            initial j = adv; initial out = le_empty_retired();
-            while j < t.retired.len;
-            out' = out.push(t.retired[j] else #outOfBounds -> LeRetiredPage(page_id: 0, retired_at: 0));
-            j' = j + 1;
-        }.out
-    } else { t.retired };
-    local nhead = if need_compact { 0 } else { adv };
-    (t with { retired = kept, retired_head = nhead, reclaimed_pages = t.reclaimed_pages + freed }, freed)
+  min_ep = if t.pinned_epochs.len == 0 {
+    9223372036854775807
+  } else {
+    loop {
+      initial i = 0; initial .m = 9223372036854775807;
+      while i < t.pinned_epochs.len;
+      cur = le_get_int(t.pinned_epochs, i, m);
+      m' = if cur < m { cur } else { m };
+      i' = i + 1;
+    }.m
+  };
+  adv = loop {
+    initial .h = t.retired_head;
+    while h < t.retired.len
+      && (t.retired[h] else #outOfBounds -> LeRetiredPage(page_id: 0,
+        retired_at: min_ep)).retired_at < min_ep;
+    h' = h + 1;
+  }.h;
+  freed = adv - t.retired_head;
+  need_compact = adv > 0 && adv * 2 >= t.retired.len;
+  kept = if need_compact {
+    loop {
+      initial j = adv; initial .out = le_empty_retired();
+      while j < t.retired.len;
+      out' = out.push(t.retired[j] else #outOfBounds -> LeRetiredPage(page_id: 0, retired_at: 0));
+      j' = j + 1;
+    }.out
+  } else { t.retired };
+  nhead = if need_compact { 0 } else { adv };
+  (t with { retired = kept, retired_head = nhead, reclaimed_pages = t.reclaimed_pages + freed }, freed)
 };
 
+/// Executes `table add` in the live-eval bytecode/ZIR interpreter and code table returning [LeTableOut].
 le_table_add(cap: LeLivePatchCap, m: LeZirModule, tier: int, t: LeLiveCodeTable) -> LeTableOut = {
-    local empty_h = LeHandle(slot_id: -1, page_id: 0, sig_hash: 0, alpha_hash: 0);
-    local v_err = le_verify_zir(cap.eval_cap, m);
-    if v_err != le_ok() {
-        LeTableOut(ok: false, err: v_err, table: t, handle: empty_h, reclaimed: 0)
-    } else if !cap.allow_table_mutation || (tier == le_tier_native() && !cap.allow_native) {
-        LeTableOut(ok: false, err: le_err_cap_denied(), table: t, handle: empty_h, reclaimed: 0)
+  empty_h = LeHandle(slot_id: -1, page_id: 0, sig_hash: 0, alpha_hash: 0);
+  v_err = le_verify_zir(cap.eval_cap, m);
+  if v_err != le_ok() {
+    LeTableOut(ok: false, err: v_err, table: t, handle: empty_h, reclaimed: 0)
+  } else if !cap.allow_table_mutation || (tier == le_tier_native() && !cap.allow_native) {
+    LeTableOut(ok: false, err: le_err_cap_denied(), table: t, handle: empty_h, reclaimed: 0)
+  } else {
+    sid = t.slots.len;
+    pid = if tier == le_tier_native() { t.next_page_id } else { 0 };
+    next_pid = if tier == le_tier_native() { t.next_page_id + 1 } else { t.next_page_id };
+    nc = if tier == le_tier_native() { t.native_compiles + 1 } else { t.native_compiles };
+    sl = LeSlot(
+      defined: true, tombstoned: false, tier:, page_id: pid, epoch: t.current_epoch,
+      sig_hash: m.sig_hash, alpha_hash: m.alpha_hash, call_count: 0, zir: m,
+    );
+    nslots = t.slots.push(sl);
+    need_rehash = ((t.alpha_live + t.alpha_tomb + 1) * 2) >= (t.alpha_mask + 1);
+    idx = if need_rehash {
+      rb = le_rebuild_alpha_index(nslots);
+      (rb[0], rb[1], rb[2], rb[3], 0)
     } else {
-        local sid = t.slots.len;
-        local pid = if tier == le_tier_native() { t.next_page_id } else { 0 };
-        local next_pid = if tier == le_tier_native() { t.next_page_id + 1 } else { t.next_page_id };
-        local nc = if tier == le_tier_native() { t.native_compiles + 1 } else { t.native_compiles };
-        local sl = LeSlot(
-            defined: true, tombstoned: false, tier: tier, page_id: pid, epoch: t.current_epoch,
-            sig_hash: m.sig_hash, alpha_hash: m.alpha_hash, call_count: 0, zir: m,
-        );
-        local nslots = t.slots.push(sl);
-        local need_rehash = ((t.alpha_live + t.alpha_tomb + 1) * 2) >= (t.alpha_mask + 1);
-        local idx = if need_rehash {
-            local rb = le_rebuild_alpha_index(nslots);
-            (rb[0], rb[1], rb[2], rb[3], 0)
-        } else {
-            local ins = le_alpha_insert_raw(t.alpha_keys, t.alpha_vals, t.alpha_mask, m.alpha_hash, sid);
-            (ins[0], ins[1], t.alpha_mask, t.alpha_live + ins[2], t.alpha_tomb + ins[3])
-        };
-        local nt = t with {
-            next_page_id = next_pid, native_compiles = nc, slots = nslots,
-            alpha_keys = idx[0], alpha_vals = idx[1], alpha_mask = idx[2],
-            alpha_live = idx[3], alpha_tomb = idx[4],
-        };
-        local h = LeHandle(slot_id: sid, page_id: pid, sig_hash: m.sig_hash, alpha_hash: m.alpha_hash);
-        LeTableOut(ok: true, err: le_ok(), table: nt, handle: h, reclaimed: 0)
-    }
+      ins = le_alpha_insert_raw(t.alpha_keys, t.alpha_vals, t.alpha_mask, m.alpha_hash, sid);
+      (ins[0], ins[1], t.alpha_mask, t.alpha_live + ins[2], t.alpha_tomb + ins[3])
+    };
+    nt = t with {
+      next_page_id = next_pid, native_compiles = nc, slots = nslots,
+      alpha_keys = idx[0], alpha_vals = idx[1], alpha_mask = idx[2],
+      alpha_live = idx[3], alpha_tomb = idx[4],
+    };
+    h = LeHandle(slot_id: sid, page_id: pid, sig_hash: m.sig_hash, alpha_hash: m.alpha_hash);
+    LeTableOut(ok: true, err: le_ok(), table: nt, handle: h, reclaimed: 0)
+  }
 };
 
-le_table_swap(cap: LeLivePatchCap, slot_id: int, m: LeZirModule, tier: int, t: LeLiveCodeTable) -> LeTableOut = {
-    local empty_h = LeHandle(slot_id: -1, page_id: 0, sig_hash: 0, alpha_hash: 0);
-    local v_err = le_verify_zir(cap.eval_cap, m);
-    local old = le_get_slot(t.slots, slot_id);
-    if v_err != le_ok() {
-        LeTableOut(ok: false, err: v_err, table: t, handle: empty_h, reclaimed: 0)
-    } else if !cap.allow_table_mutation || (tier == le_tier_native() && !cap.allow_native) {
-        LeTableOut(ok: false, err: le_err_cap_denied(), table: t, handle: empty_h, reclaimed: 0)
-    } else if !old.defined || old.tombstoned {
-        LeTableOut(ok: false, err: if old.tombstoned { le_err_fn_removed() } else { le_err_invalid_slot() }, table: t, handle: empty_h, reclaimed: 0)
+/// Executes `table swap` in the live-eval bytecode/ZIR interpreter and code table returning [LeTableOut].
+le_table_swap(cap: LeLivePatchCap, slot_id: int, m: LeZirModule, tier: int,
+  t: LeLiveCodeTable) -> LeTableOut = {
+  empty_h = LeHandle(slot_id: -1, page_id: 0, sig_hash: 0, alpha_hash: 0);
+  v_err = le_verify_zir(cap.eval_cap, m);
+  old = le_get_slot(t.slots, slot_id);
+  if v_err != le_ok() {
+    LeTableOut(ok: false, err: v_err, table: t, handle: empty_h, reclaimed: 0)
+  } else if !cap.allow_table_mutation || (tier == le_tier_native() && !cap.allow_native) {
+    LeTableOut(ok: false, err: le_err_cap_denied(), table: t, handle: empty_h, reclaimed: 0)
+  } else if !old.defined || old.tombstoned {
+    LeTableOut(ok: false, err: if old.tombstoned { le_err_fn_removed() } else { le_err_invalid_slot() },
+      table: t, handle: empty_h, reclaimed: 0)
+  } else {
+    retired_at = t.current_epoch;
+    next_ep = t.current_epoch + 1;
+    nret = if old.page_id > 0 {
+      t.retired.push(LeRetiredPage(page_id: old.page_id, retired_at:))
+    } else { t.retired };
+    pid = if tier == le_tier_native() { t.next_page_id } else { 0 };
+    next_pid = if tier == le_tier_native() { t.next_page_id + 1 } else { t.next_page_id };
+    nc = if tier == le_tier_native() { t.native_compiles + 1 } else { t.native_compiles };
+    upd = LeSlot(
+      defined: true, tombstoned: false, tier:, page_id: pid, epoch: next_ep,
+      sig_hash: m.sig_hash, alpha_hash: m.alpha_hash, call_count: old.call_count, zir: m,
+    );
+    nslots = t.slots.set(slot_id, upd) else #outOfBounds -> t.slots;
+    del = if old.alpha_hash != m.alpha_hash && old.alpha_hash > 0 {
+      le_alpha_delete_raw(t.alpha_keys, t.alpha_vals, t.alpha_mask, old.alpha_hash, slot_id)
+    } else { (t.alpha_keys, t.alpha_vals, false) };
+    lv1 = if del[2] && t.alpha_live > 0 { t.alpha_live - 1 } else { t.alpha_live };
+    tb1 = if del[2] { t.alpha_tomb + 1 } else { t.alpha_tomb };
+    need_rehash = ((lv1 + tb1 + 1) * 2) >= (t.alpha_mask + 1);
+    idx = if need_rehash {
+      rb = le_rebuild_alpha_index(nslots);
+      (rb[0], rb[1], rb[2], rb[3], 0)
     } else {
-        local retired_at = t.current_epoch;
-        local next_ep = t.current_epoch + 1;
-        local nret = if old.page_id > 0 {
-            t.retired.push(LeRetiredPage(page_id: old.page_id, retired_at: retired_at))
-        } else { t.retired };
-        local pid = if tier == le_tier_native() { t.next_page_id } else { 0 };
-        local next_pid = if tier == le_tier_native() { t.next_page_id + 1 } else { t.next_page_id };
-        local nc = if tier == le_tier_native() { t.native_compiles + 1 } else { t.native_compiles };
-        local upd = LeSlot(
-            defined: true, tombstoned: false, tier: tier, page_id: pid, epoch: next_ep,
-            sig_hash: m.sig_hash, alpha_hash: m.alpha_hash, call_count: old.call_count, zir: m,
-        );
-        local nslots = t.slots.set(slot_id, upd) else #outOfBounds -> t.slots;
-        local del = if old.alpha_hash != m.alpha_hash && old.alpha_hash > 0 {
-            le_alpha_delete_raw(t.alpha_keys, t.alpha_vals, t.alpha_mask, old.alpha_hash, slot_id)
-        } else { (t.alpha_keys, t.alpha_vals, false) };
-        local lv1 = if del[2] && t.alpha_live > 0 { t.alpha_live - 1 } else { t.alpha_live };
-        local tb1 = if del[2] { t.alpha_tomb + 1 } else { t.alpha_tomb };
-        local need_rehash = ((lv1 + tb1 + 1) * 2) >= (t.alpha_mask + 1);
-        local idx = if need_rehash {
-            local rb = le_rebuild_alpha_index(nslots);
-            (rb[0], rb[1], rb[2], rb[3], 0)
-        } else {
-            local ins = le_alpha_insert_raw(del[0], del[1], t.alpha_mask, m.alpha_hash, slot_id);
-            (ins[0], ins[1], t.alpha_mask, lv1 + ins[2], tb1 + ins[3])
-        };
-        local t1 = t with {
-            current_epoch = next_ep, next_page_id = next_pid, native_compiles = nc,
-            slots = nslots, retired = nret,
-            alpha_keys = idx[0], alpha_vals = idx[1], alpha_mask = idx[2],
-            alpha_live = idx[3], alpha_tomb = idx[4],
-        };
-        local drained = le_table_drain_retired(t1);
-        local h = LeHandle(slot_id: slot_id, page_id: pid, sig_hash: m.sig_hash, alpha_hash: m.alpha_hash);
-        LeTableOut(ok: true, err: le_ok(), table: drained[0], handle: h, reclaimed: drained[1])
-    }
+      ins = le_alpha_insert_raw(del[0], del[1], t.alpha_mask, m.alpha_hash, slot_id);
+      (ins[0], ins[1], t.alpha_mask, lv1 + ins[2], tb1 + ins[3])
+    };
+    t1 = t with {
+      current_epoch = next_ep, next_page_id = next_pid, native_compiles = nc,
+      slots = nslots, retired = nret,
+      alpha_keys = idx[0], alpha_vals = idx[1], alpha_mask = idx[2],
+      alpha_live = idx[3], alpha_tomb = idx[4],
+    };
+    drained = le_table_drain_retired(t1);
+    h = LeHandle(slot_id:, page_id: pid, sig_hash: m.sig_hash, alpha_hash: m.alpha_hash);
+    LeTableOut(ok: true, err: le_ok(), table: drained[0], handle: h, reclaimed: drained[1])
+  }
 };
 
+/// Executes `table remove` in the live-eval bytecode/ZIR interpreter and code table returning [LeTableOut].
 le_table_remove(cap: LeLivePatchCap, slot_id: int, t: LeLiveCodeTable) -> LeTableOut = {
-    local empty_h = LeHandle(slot_id: slot_id, page_id: 0, sig_hash: 0, alpha_hash: 0);
-    local old = le_get_slot(t.slots, slot_id);
-    if !cap.allow_table_mutation {
-        LeTableOut(ok: false, err: le_err_cap_denied(), table: t, handle: empty_h, reclaimed: 0)
-    } else if !old.defined || old.tombstoned {
-        LeTableOut(ok: false, err: if old.tombstoned { le_err_fn_removed() } else { le_err_invalid_slot() }, table: t, handle: empty_h, reclaimed: 0)
-    } else {
-        local retired_at = t.current_epoch;
-        local next_ep = t.current_epoch + 1;
-        local nret = if old.page_id > 0 {
-            t.retired.push(LeRetiredPage(page_id: old.page_id, retired_at: retired_at))
-        } else { t.retired };
-        local tomb = old with { tombstoned = true, page_id = 0, epoch = next_ep };
-        local nslots = t.slots.set(slot_id, tomb) else #outOfBounds -> t.slots;
-        local del = if old.alpha_hash > 0 {
-            le_alpha_delete_raw(t.alpha_keys, t.alpha_vals, t.alpha_mask, old.alpha_hash, slot_id)
-        } else { (t.alpha_keys, t.alpha_vals, false) };
-        local lv1 = if del[2] && t.alpha_live > 0 { t.alpha_live - 1 } else { t.alpha_live };
-        local tb1 = if del[2] { t.alpha_tomb + 1 } else { t.alpha_tomb };
-        local need_rehash = ((lv1 + tb1) * 2) >= (t.alpha_mask + 1) && tb1 > lv1;
-        local idx = if need_rehash {
-            local rb = le_rebuild_alpha_index(nslots);
-            (rb[0], rb[1], rb[2], rb[3], 0)
-        } else { (del[0], del[1], t.alpha_mask, lv1, tb1) };
-        local t1 = t with {
-            current_epoch = next_ep, slots = nslots, retired = nret,
-            alpha_keys = idx[0], alpha_vals = idx[1], alpha_mask = idx[2],
-            alpha_live = idx[3], alpha_tomb = idx[4],
-        };
-        local drained = le_table_drain_retired(t1);
-        LeTableOut(ok: true, err: le_ok(), table: drained[0], handle: empty_h, reclaimed: drained[1])
-    }
+  empty_h = LeHandle(slot_id:, page_id: 0, sig_hash: 0, alpha_hash: 0);
+  old = le_get_slot(t.slots, slot_id);
+  if !cap.allow_table_mutation {
+    LeTableOut(ok: false, err: le_err_cap_denied(), table: t, handle: empty_h, reclaimed: 0)
+  } else if !old.defined || old.tombstoned {
+    LeTableOut(ok: false, err: if old.tombstoned { le_err_fn_removed() } else { le_err_invalid_slot() },
+      table: t, handle: empty_h, reclaimed: 0)
+  } else {
+    retired_at = t.current_epoch;
+    next_ep = t.current_epoch + 1;
+    nret = if old.page_id > 0 {
+      t.retired.push(LeRetiredPage(page_id: old.page_id, retired_at:))
+    } else { t.retired };
+    tomb = old with { tombstoned = true, page_id = 0, epoch = next_ep };
+    nslots = t.slots.set(slot_id, tomb) else #outOfBounds -> t.slots;
+    del = if old.alpha_hash > 0 {
+      le_alpha_delete_raw(t.alpha_keys, t.alpha_vals, t.alpha_mask, old.alpha_hash, slot_id)
+    } else { (t.alpha_keys, t.alpha_vals, false) };
+    lv1 = if del[2] && t.alpha_live > 0 { t.alpha_live - 1 } else { t.alpha_live };
+    tb1 = if del[2] { t.alpha_tomb + 1 } else { t.alpha_tomb };
+    need_rehash = ((lv1 + tb1) * 2) >= (t.alpha_mask + 1) && tb1 > lv1;
+    idx = if need_rehash {
+      rb = le_rebuild_alpha_index(nslots);
+      (rb[0], rb[1], rb[2], rb[3], 0)
+    } else { (del[0], del[1], t.alpha_mask, lv1, tb1) };
+    t1 = t with {
+      current_epoch = next_ep, slots = nslots, retired = nret,
+      alpha_keys = idx[0], alpha_vals = idx[1], alpha_mask = idx[2],
+      alpha_live = idx[3], alpha_tomb = idx[4],
+    };
+    drained = le_table_drain_retired(t1);
+    LeTableOut(ok: true, err: le_ok(), table: drained[0], handle: empty_h, reclaimed: drained[1])
+  }
 };
 
 // Strictly O(1), zero-allocation tail-recursive lookup helpers.
 
+/// Executes `lookup slot o1` in the live-eval bytecode/ZIR interpreter and code table returning `int`.
 le_lookup_slot_o1(slots: [LeSlot], slot_id: int) -> int =
-    if slot_id < 0 || slot_id >= slots.len {
-        le_err_invalid_slot()
-    } else {
-        local s = slots[slot_id] else #outOfBounds -> le_empty_slot();
-        if !s.defined { le_err_invalid_slot() }
-        else if s.tombstoned { le_err_fn_removed() }
-        else { s.page_id }
-    };
+  if slot_id < 0 || slot_id >= slots.len {
+    le_err_invalid_slot()
+  } else {
+    s = slots[slot_id] else #outOfBounds -> le_empty_slot();
+    if !s.defined { le_err_invalid_slot() }
+    else if s.tombstoned { le_err_fn_removed() }
+    else { s.page_id }
+  };
 
 local le_probe_alpha_step(keys: [int], vals: [int], mask: int, target: int, p: int, steps: int) -> int =
-    if steps > mask { -1 }
-    else {
-        local k = le_get_int(keys, p, 0);
-        if k == 0 { -1 }
-        else if k == target { le_get_int(vals, p, -1) }
-        else { le_probe_alpha_step(keys, vals, mask, target, bitAnd(p + 1, mask), steps + 1) }
-    };
+  if steps > mask { -1 }
+  else {
+    k = le_get_int(keys, p, 0);
+    if k == 0 { -1 }
+    else if k == target { le_get_int(vals, p, -1) }
+    else { le_probe_alpha_step(keys, vals, mask, target, bitAnd(p + 1, mask), steps + 1) }
+  };
 
+/// Executes `lookup alpha o1` in the live-eval bytecode/ZIR interpreter and code table returning `int`.
 le_lookup_alpha_o1(keys: [int], vals: [int], mask: int, ahash: int) -> int =
-    if mask < 1 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 {
-        -2
-    } else {
-        le_probe_alpha_step(keys, vals, mask, ahash, bitAnd(ahash, mask), 0)
-    };
+  if mask < 1 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 {
+    -2
+  } else {
+    le_probe_alpha_step(keys, vals, mask, ahash, bitAnd(ahash, mask), 0)
+  };

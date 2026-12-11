@@ -133,14 +133,14 @@ use zed_codegen::{
 };
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, format_source_verified, format_word_surface, inspect_elf64,
-    verify_differential,
+    compile_source_with_mode, format_source_verified_with_mode, format_source_with_mode,
+    format_word_surface, inspect_elf64, verify_differential_with_mode,
 };
 use zed_hash::Hasher;
 use zed_intern::Interner;
 use zed_rt::{OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -387,7 +387,8 @@ fn parse_rfc8259(input: &str) -> Result<JVal, Box<dyn Error>> {
 }
 
 fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "zed-check errors in `{name}`:\n{}",
@@ -447,7 +448,12 @@ fn unquote_zed_string(surface: &str) -> Result<String, Box<dyn Error>> {
 
 fn assert_4way_and_elf_audit(tag: &str, full_src: &str, expected: &str) -> TestRes {
     let unit = compile_checked(&format!("{tag}.zed"), full_src)?;
-    let rep = verify_differential(tag, full_src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag,
+        full_src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -625,14 +631,14 @@ fn r9_inventory_zed_module_parse_format_4way_parity_and_elf_audit() -> TestRes {
     assert!(loc <= 500, "`{inv_rel}` has {loc} LOC (> 500 cap)");
 
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(1), &inv_src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(1), &inv_src, &mut interner, SyntaxMode::DotAssign);
     assert!(
         parsed.errors.is_empty(),
         "parse errors in `{inv_rel}`: {:?}",
         parsed.errors
     );
-    let fmt1 = format_source_verified(inv_rel, &inv_src)?;
-    let fmt2 = format_source(inv_rel, &fmt1.formatted)?;
+    let fmt1 = format_source_verified_with_mode(inv_rel, &inv_src, SyntaxMode::DotAssign)?;
+    let fmt2 = format_source_with_mode(inv_rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
     assert_eq!(fmt1.formatted, fmt2.formatted);
 
     assert_4way_and_elf_audit(
@@ -708,20 +714,20 @@ fn r9_inventory_live_rust_to_zed_bridge_and_rfc8259_json() -> TestRes {
 
     let driver = format!(
         "{inv_src}\n\nmain() -> Utf8String = {{\n\
-         local es = {entries_lit};\n\
-         local r0 = inv_audit_ledger(es, inv_all_22_crates_mask());\n\
-         local gids = {gap_ids_lit};\n\
-         local closed = loop {{\n\
-           initial i = 0; initial cur = es; initial ok = true;\n\
+         es = {entries_lit};\n\
+         r0 = inv_audit_ledger(es, inv_all_22_crates_mask());\n\
+         gids = {gap_ids_lit};\n\
+         closed = loop {{\n\
+           initial i = 0; initial .cur = es; initial .ok = true;\n\
            while ok && i < gids.len;\n\
-           local gid = gids[i] else #outOfBounds -> -1;\n\
-           local t1 = inv_transition_status(cur, gid, inv_port_ported());\n\
-           local t2 = inv_transition_status(t1.entries, gid, inv_port_verified());\n\
+           gid = gids[i] else #outOfBounds -> -1;\n\
+           t1 = inv_transition_status(cur, gid, inv_port_ported());\n\
+           t2 = inv_transition_status(t1.entries, gid, inv_port_verified());\n\
            ok' = t1.ok && t2.ok;\n\
            cur' = t2.entries;\n\
            i' = i + 1;\n\
          }};\n\
-         local r1 = inv_audit_ledger(closed.cur, inv_all_22_crates_mask());\n\
+         r1 = inv_audit_ledger(closed.cur, inv_all_22_crates_mask());\n\
          if r0.ok && r0.remaining_gap == {} && !inv_verify_zero_gap(r0) && closed.ok && inv_verify_zero_gap(r1) {{\n\
            inv_report_to_json(r1)\n\
          }} else {{ \"FAIL\" }}\n}};\n",

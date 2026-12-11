@@ -1,259 +1,272 @@
-// Bounded reactive memo store (`zed/bootstrap_full/rt/reactive_dag/memo.zed`, `PortCaps = []`;
-// ports `crates/zed-rt/src/reactive_dag/memo.rs`). Uses backward-shift hashing (zero tombstones),
-// recycled free slots, and intrusive FIFO queues evicting #untrusted entries before trusted ones.
+//! Bounded reactive memo store (`zed/bootstrap_full/rt/reactive_dag/memo.zed`, `PortCaps = []`;
+//! ports `crates/zed-rt/src/reactive_dag/memo.rs`). Uses backward-shift hashing (zero tombstones),
+//! recycled free slots, and intrusive FIFO queues evicting #untrusted entries before trusted ones.
 
+/// Data record for the reactive DAG carrying rdag val (`tag`, `data`, `ht`, `nid`).
 struct RdagVal { tag: int, data: int }
 
+/// Data record for the reactive DAG carrying rdag memo (`ht`, `nid`, `key`, `tag`).
 struct RdagMemo {
-    ht: Vec(int), nid: Vec(int), key: Vec(int), tag: Vec(int), data: Vec(int), unt: Vec(int),
-    iv: Vec(int), ioff: Vec(int), ilen: Vec(int), iv_live: int,
-    gp: Vec(int), gn: Vec(int), np: Vec(int), nn: Vec(int),
-    nh: Vec(int), nt: Vec(int), nc: Vec(int), free: Vec(int),
-    uh: int, ut: int, th: int, tt: int, bytes: int, unt_cnt: int, live_cnt: int,
+  ht: Vec(int), nid: Vec(int), key: Vec(int), tag: Vec(int), data: Vec(int), unt: Vec(int),
+  iv: Vec(int), ioff: Vec(int), ilen: Vec(int), iv_live: int,
+  gp: Vec(int), gn: Vec(int), np: Vec(int), nn: Vec(int),
+  nh: Vec(int), nt: Vec(int), nc: Vec(int), free: Vec(int),
+  uh: int, ut: int, th: int, tt: int, bytes: int, unt_cnt: int, live_cnt: int,
 }
 
 local rmem_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 local rmem_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
 local rmem_fill(n: int, x: int) -> Vec(int) =
-    loop i { initial o: Vec(int) = []; while i < n; o' = o.push(x); }.o;
+  loop i { initial .o: Vec(int) = []; while i < n; o' = o.push(x); }.o;
 local rmem_pop(v: Vec(int)) -> Vec(int) = match v.pop() { (r, _) -> r, #empty -> v };
 local rmem_hash(nid: int, key: int) -> int =
-    bitAnd(bitXor(bitAnd(nid, 4398046511103) * 2654435761, bitAnd(key, 4398046511103) * 1000003), 4398046511103);
+  bitAnd(bitXor(bitAnd(nid, 4398046511103) * 2654435761, bitAnd(key, 4398046511103) * 1000003),
+    4398046511103);
 
 /// Allocates an empty memo store sized for `n_len` DAG nodes with a 16-bucket open-addressed table.
 rdag_memo_new(n_len: int) -> RdagMemo = RdagMemo(
-    ht: rmem_fill(16, -1), nid: [], key: [], tag: [], data: [], unt: [],
-    iv: [], ioff: [], ilen: [], iv_live: 0,
-    gp: [], gn: [], np: [], nn: [], nh: rmem_fill(n_len, -1), nt: rmem_fill(n_len, -1),
-    nc: rmem_fill(n_len, 0), free: [], uh: -1, ut: -1, th: -1, tt: -1, bytes: 0, unt_cnt: 0, live_cnt: 0,
+  ht: rmem_fill(16, -1), nid: [], key: [], tag: [], data: [], unt: [],
+  iv: [], ioff: [], ilen: [], iv_live: 0,
+  gp: [], gn: [], np: [], nn: [], nh: rmem_fill(n_len, -1), nt: rmem_fill(n_len, -1),
+  nc: rmem_fill(n_len, 0), free: [], uh: -1, ut: -1, th: -1, tt: -1, bytes: 0, unt_cnt: 0, live_cnt: 0,
 );
 
 local rmem_tup_eq_vec(iv: Vec(int), off: int, ln: int, tup: Vec(int)) -> bool =
-    if ln != tup.len { false } else {
-        loop j { initial ok = true; while j < ln && ok; ok' = rmem_gi(iv, off + j, 0) == rmem_gi(tup, j, 0); }.ok
-    };
+  if ln != tup.len { false } else {
+    loop j { initial .ok = true; while j < ln && ok; ok' = rmem_gi(iv, off + j, 0) == rmem_gi(tup, j, 0); }.ok
+  };
 
 local rmem_tup_eq_in_tail(
-    iv: Vec(int), off: int, sp_inputs: Vec(int), is0: int, il: int, ct: Vec(int), cd: Vec(int), j: int,
+  iv: Vec(int), off: int, sp_inputs: Vec(int), is0: int, il: int, ct: Vec(int), cd: Vec(int), j: int,
 ) -> bool =
-    if j >= il { true } else {
-        local inp = rmem_gi(sp_inputs, is0 + j, 0);
-        if rmem_gi(iv, off + j * 2, 0) != rmem_gi(ct, inp, 0)
-            || rmem_gi(iv, off + j * 2 + 1, 0) != rmem_gi(cd, inp, 0) { false }
-        else { rmem_tup_eq_in_tail(iv, off, sp_inputs, is0, il, ct, cd, j + 1) }
-    };
+  if j >= il { true } else {
+    inp = rmem_gi(sp_inputs, is0 + j, 0);
+    if rmem_gi(iv, off + j * 2, 0) != rmem_gi(ct, inp, 0)
+      || rmem_gi(iv, off + j * 2 + 1, 0) != rmem_gi(cd, inp, 0) { false }
+    else { rmem_tup_eq_in_tail(iv, off, sp_inputs, is0, il, ct, cd, j + 1) }
+  };
 
 local rmem_tup_eq_inputs(
-    iv: Vec(int), off: int, ln: int, sp_inputs: Vec(int), is0: int, il: int, ct: Vec(int), cd: Vec(int),
+  iv: Vec(int), off: int, ln: int, sp_inputs: Vec(int), is0: int, il: int, ct: Vec(int), cd: Vec(int),
 ) -> bool =
-    if ln != il * 2 { false } else { rmem_tup_eq_in_tail(iv, off, sp_inputs, is0, il, ct, cd, 0) };
+  if ln != il * 2 { false } else { rmem_tup_eq_in_tail(iv, off, sp_inputs, is0, il, ct, cd, 0) };
 
 /// Looks up `(nid, key)` verifying full input-tuple equality; returns slot index or `-1`.
 rdag_ht_find(m: RdagMemo, nid: int, key: int, tup: Vec(int)) -> int = {
-    local mask = m.ht.len - 1;
-    loop k {
-        initial pos = bitAnd(rmem_hash(nid, key), mask); initial res = -1; initial stop = 0;
-        while k < m.ht.len && stop == 0;
-        local sl = rmem_gi(m.ht, pos, -1);
-        if sl < 0 { pos' = pos; res' = -1; stop' = 1; }
-        else if rmem_gi(m.nid, sl, -1) == nid && rmem_gi(m.key, sl, -1) == key
-            && rmem_tup_eq_vec(m.iv, rmem_gi(m.ioff, sl, 0), rmem_gi(m.ilen, sl, 0), tup) {
-            pos' = pos; res' = sl; stop' = 1;
-        } else { pos' = bitAnd(pos + 1, mask); res' = -1; stop' = 0; };
-    }.res
+  mask = m.ht.len - 1;
+  loop k {
+    initial pos = bitAnd(rmem_hash(nid, key), mask); initial .res = -1; initial stop = 0;
+    while k < m.ht.len && stop == 0;
+    sl = rmem_gi(m.ht, pos, -1);
+    if sl < 0 { res' = -1; stop' = 1; }
+    else if rmem_gi(m.nid, sl, -1) == nid && rmem_gi(m.key, sl, -1) == key
+      && rmem_tup_eq_vec(m.iv, rmem_gi(m.ioff, sl, 0), rmem_gi(m.ilen, sl, 0), tup) {
+      res' = sl; stop' = 1;
+    } else { pos' = bitAnd(pos + 1, mask); res' = -1; stop' = 0; };
+  }.res
 };
 
 local rmem_ht_find_in_tail(
-    m: RdagMemo, nid: int, key: int, sp_inputs: Vec(int), is0: int, il: int,
-    ct: Vec(int), cd: Vec(int), mask: int, pos: int, rem: int,
+  m: RdagMemo, nid: int, key: int, sp_inputs: Vec(int), is0: int, il: int,
+  ct: Vec(int), cd: Vec(int), mask: int, pos: int, rem: int,
 ) -> int =
-    if rem <= 0 { -1 } else {
-        local sl = rmem_gi(m.ht, pos, -1);
-        if sl < 0 { -1 }
-        else if rmem_gi(m.nid, sl, -1) == nid && rmem_gi(m.key, sl, -1) == key
-            && rmem_tup_eq_inputs(m.iv, rmem_gi(m.ioff, sl, 0), rmem_gi(m.ilen, sl, 0), sp_inputs, is0, il, ct, cd) {
-            sl
-        } else {
-            rmem_ht_find_in_tail(m, nid, key, sp_inputs, is0, il, ct, cd, mask, bitAnd(pos + 1, mask), rem - 1)
-        }
-    };
+  if rem <= 0 { -1 } else {
+    sl = rmem_gi(m.ht, pos, -1);
+    if sl < 0 { -1 }
+    else if rmem_gi(m.nid, sl, -1) == nid && rmem_gi(m.key, sl, -1) == key
+      && rmem_tup_eq_inputs(m.iv, rmem_gi(m.ioff, sl, 0), rmem_gi(m.ilen, sl, 0), sp_inputs, is0, il, ct,
+        cd) {
+      sl
+    } else {
+      rmem_ht_find_in_tail(m, nid, key, sp_inputs, is0, il, ct, cd, mask, bitAnd(pos + 1, mask), rem - 1)
+    }
+  };
 
 /// Zero-allocation exact-tuple lookup against live node input arrays (`ExpectZero` on hit).
 rdag_ht_find_inputs(
-    m: RdagMemo, nid: int, key: int, sp_inputs: Vec(int), is0: int, il: int, ct: Vec(int), cd: Vec(int),
+  m: RdagMemo, nid: int, key: int, sp_inputs: Vec(int), is0: int, il: int, ct: Vec(int), cd: Vec(int),
 ) -> int = {
-    local mask = m.ht.len - 1;
-    rmem_ht_find_in_tail(m, nid, key, sp_inputs, is0, il, ct, cd, mask, bitAnd(rmem_hash(nid, key), mask), m.ht.len)
+  mask = m.ht.len - 1;
+  rmem_ht_find_in_tail(m, nid, key, sp_inputs, is0, il, ct, cd, mask, bitAnd(rmem_hash(nid, key), mask),
+    m.ht.len)
 };
 
 local rmem_ht_put(ht: Vec(int), nid: int, key: int, sl: int) -> Vec(int) = {
-    local mask = ht.len - 1;
-    local p = loop k {
-        initial pos = bitAnd(rmem_hash(nid, key), mask);
-        while k < ht.len && rmem_gi(ht, pos, -1) >= 0; pos' = bitAnd(pos + 1, mask);
-    }.pos;
-    rmem_si(ht, p, sl)
+  mask = ht.len - 1;
+  p = loop k {
+    initial .pos = bitAnd(rmem_hash(nid, key), mask);
+    while k < ht.len && rmem_gi(ht, pos, -1) >= 0; pos' = bitAnd(pos + 1, mask);
+  }.pos;
+  rmem_si(ht, p, sl)
 };
 
 local rmem_ht_rehash(m: RdagMemo, new_cap: int) -> Vec(int) =
-    loop i {
-        initial ht = rmem_fill(new_cap, -1); while i < m.nid.len;
-        local u = rmem_gi(m.nid, i, -1);
-        ht' = if u >= 0 { rmem_ht_put(ht, u, rmem_gi(m.key, i, 0), i) } else { ht };
-    }.ht;
+  loop i {
+    initial .ht = rmem_fill(new_cap, -1); while i < m.nid.len;
+    u = rmem_gi(m.nid, i, -1);
+    ht' = if u >= 0 { rmem_ht_put(ht, u, rmem_gi(m.key, i, 0), i) } else { ht };
+  }.ht;
 
 local rmem_ht_del(m: RdagMemo, sl: int) -> Vec(int) = {
-    local cap = m.ht.len; local mask = cap - 1;
-    local h0 = bitAnd(rmem_hash(rmem_gi(m.nid, sl, 0), rmem_gi(m.key, sl, 0)), mask);
-    local loc = loop k {
-        initial p = h0; initial found = -1; initial stop = 0; while k < cap && stop == 0;
-        local v = rmem_gi(m.ht, p, -1);
-        if v < 0 { p' = p; found' = -1; stop' = 1; }
-        else if v == sl { p' = p; found' = p; stop' = 1; }
-        else { p' = bitAnd(p + 1, mask); found' = -1; stop' = 0; };
-    }.found;
-    if loc < 0 { m.ht } else {
-        loop step {
-            initial ht = rmem_si(m.ht, loc, -1); initial hole = loc; initial j = bitAnd(loc + 1, mask); initial stop = 0;
-            while step < cap && stop == 0;
-            local cur = rmem_gi(ht, j, -1);
-            if cur < 0 { ht' = ht; hole' = hole; j' = j; stop' = 1; } else {
-                local home = bitAnd(rmem_hash(rmem_gi(m.nid, cur, 0), rmem_gi(m.key, cur, 0)), mask);
-                // Shift `cur` back into `hole` whenever its probe distance from `home` covers `hole`.
-                if bitAnd(j + cap - home, mask) >= bitAnd(j + cap - hole, mask) {
-                    ht' = rmem_si(rmem_si(ht, hole, cur), j, -1); hole' = j; j' = bitAnd(j + 1, mask); stop' = 0;
-                } else { ht' = ht; hole' = hole; j' = bitAnd(j + 1, mask); stop' = 0; };
-            };
-        }.ht
-    }
+  cap = m.ht.len; mask = cap - 1;
+  h0 = bitAnd(rmem_hash(rmem_gi(m.nid, sl, 0), rmem_gi(m.key, sl, 0)), mask);
+  loc = loop k {
+    initial p = h0; initial .found = -1; initial stop = 0; while k < cap && stop == 0;
+    v = rmem_gi(m.ht, p, -1);
+    if v < 0 { found' = -1; stop' = 1; }
+    else if v == sl { found' = p; stop' = 1; }
+    else { p' = bitAnd(p + 1, mask); found' = -1; stop' = 0; };
+  }.found;
+  if loc < 0 { m.ht } else {
+    loop step {
+      initial .ht = rmem_si(m.ht, loc, -1); initial hole = loc; initial j = bitAnd(loc + 1, mask);
+      initial stop = 0;
+      while step < cap && stop == 0;
+      cur = rmem_gi(ht, j, -1);
+      if cur < 0 { stop' = 1; } else {
+        home = bitAnd(rmem_hash(rmem_gi(m.nid, cur, 0), rmem_gi(m.key, cur, 0)), mask);
+        // Shift `cur` back into `hole` whenever its probe distance from `home` covers `hole`.
+        if bitAnd(j + cap - home, mask) >= bitAnd(j + cap - hole, mask) {
+          ht' = rmem_si(rmem_si(ht, hole, cur), j, -1); hole' = j; j' = bitAnd(j + 1, mask); stop' = 0;
+        } else { j' = bitAnd(j + 1, mask); stop' = 0; };
+      };
+    }.ht
+  }
 };
 
 /// Unlinks slot `sl` from global/per-node FIFO lists, deletes it via backward-shift, and recycles `sl`.
 rdag_memo_evict(m: RdagMemo, sl: int, ov: int) -> RdagMemo = {
-    local nid = rmem_gi(m.nid, sl, -1); local unt = rmem_gi(m.unt, sl, 0);
-    local gp = rmem_gi(m.gp, sl, -1); local gn = rmem_gi(m.gn, sl, -1);
-    local np = rmem_gi(m.np, sl, -1); local nn = rmem_gi(m.nn, sl, -1);
-    local gn1 = if gp >= 0 { rmem_si(m.gn, gp, gn) } else { m.gn };
-    local gp1 = if gn >= 0 { rmem_si(m.gp, gn, gp) } else { m.gp };
-    local uh1 = if gp < 0 && unt != 0 { gn } else { m.uh };
-    local ut1 = if gn < 0 && unt != 0 { gp } else { m.ut };
-    local th1 = if gp < 0 && unt == 0 { gn } else { m.th };
-    local tt1 = if gn < 0 && unt == 0 { gp } else { m.tt };
-    local nn1 = if np >= 0 { rmem_si(m.nn, np, nn) } else { m.nn };
-    local np1 = if nn >= 0 { rmem_si(m.np, nn, np) } else { m.np };
-    local nh1 = if np < 0 { rmem_si(m.nh, nid, nn) } else { m.nh };
-    local nt1 = if nn < 0 { rmem_si(m.nt, nid, np) } else { m.nt };
-    local ht1 = rmem_ht_del(m, sl);
-    local old_il = rmem_gi(m.ilen, sl, 0);
-    m with {
-        ht = ht1, nid = rmem_si(m.nid, sl, -1), unt = rmem_si(m.unt, sl, 0),
-        iv_live = m.iv_live - old_il,
-        gp = gp1, gn = gn1, np = np1, nn = nn1, nh = nh1, nt = nt1,
-        nc = rmem_si(m.nc, nid, rmem_gi(m.nc, nid, 1) - 1), free = m.free.push(sl),
-        uh = uh1, ut = ut1, th = th1, tt = tt1,
-        bytes = m.bytes - ov, unt_cnt = m.unt_cnt - (if unt != 0 { 1 } else { 0 }), live_cnt = m.live_cnt - 1,
-    }
+  nid = rmem_gi(m.nid, sl, -1); unt = rmem_gi(m.unt, sl, 0);
+  gp = rmem_gi(m.gp, sl, -1); gn = rmem_gi(m.gn, sl, -1);
+  np = rmem_gi(m.np, sl, -1); nn = rmem_gi(m.nn, sl, -1);
+  gn1 = if gp >= 0 { rmem_si(m.gn, gp, gn) } else { m.gn };
+  gp1 = if gn >= 0 { rmem_si(m.gp, gn, gp) } else { m.gp };
+  uh1 = if gp < 0 && unt != 0 { gn } else { m.uh };
+  ut1 = if gn < 0 && unt != 0 { gp } else { m.ut };
+  th1 = if gp < 0 && unt == 0 { gn } else { m.th };
+  tt1 = if gn < 0 && unt == 0 { gp } else { m.tt };
+  nn1 = if np >= 0 { rmem_si(m.nn, np, nn) } else { m.nn };
+  np1 = if nn >= 0 { rmem_si(m.np, nn, np) } else { m.np };
+  nh1 = if np < 0 { rmem_si(m.nh, nid, nn) } else { m.nh };
+  nt1 = if nn < 0 { rmem_si(m.nt, nid, np) } else { m.nt };
+  ht1 = rmem_ht_del(m, sl);
+  old_il = rmem_gi(m.ilen, sl, 0);
+  m with {
+    ht = ht1, nid = rmem_si(m.nid, sl, -1), unt = rmem_si(m.unt, sl, 0),
+    iv_live = m.iv_live - old_il,
+    gp = gp1, gn = gn1, np = np1, nn = nn1, nh = nh1, nt = nt1,
+    nc = rmem_si(m.nc, nid, rmem_gi(m.nc, nid, 1) - 1), free = m.free.push(sl),
+    uh = uh1, ut = ut1, th = th1, tt = tt1,
+    bytes = m.bytes - ov, unt_cnt = m.unt_cnt - (if unt != 0 { 1 } else { 0 }), live_cnt = m.live_cnt - 1,
+  }
 };
 
 local rmem_compact_iv(m: RdagMemo) -> RdagMemo = {
-    local lp = loop sl {
-        initial niv: Vec(int) = []; initial nio = m.ioff;
-        while sl < m.nid.len;
-        if rmem_gi(m.nid, sl, -1) >= 0 {
-            local off = rmem_gi(m.ioff, sl, 0); local ln = rmem_gi(m.ilen, sl, 0);
-            local base = niv.len;
-            local cp = loop j { initial o = niv; while j < ln; o' = o.push(rmem_gi(m.iv, off + j, 0)); }.o;
-            niv' = cp; nio' = rmem_si(nio, sl, base);
-        } else { niv' = niv; nio' = rmem_si(nio, sl, -1); };
-    };
-    m with { iv = lp.niv, ioff = lp.nio }
+  lp = loop sl {
+    initial .niv: Vec(int) = []; initial .nio = m.ioff;
+    while sl < m.nid.len;
+    if rmem_gi(m.nid, sl, -1) >= 0 {
+      off = rmem_gi(m.ioff, sl, 0); ln = rmem_gi(m.ilen, sl, 0);
+      base = niv.len;
+      cp = loop j { initial .o = niv; while j < ln; o' = o.push(rmem_gi(m.iv, off + j, 0)); }.o;
+      niv' = cp; nio' = rmem_si(nio, sl, base);
+    } else { nio' = rmem_si(nio, sl, -1); };
+  };
+  m with { iv = lp.niv, ioff = lp.nio }
 };
 
 local rmem_store_tup(m: RdagMemo, tup: Vec(int), use_free: bool, sl: int) -> (Vec(int), int) = {
-    local off = rmem_gi(m.ioff, sl, -1);
-    local reuse_iv = use_free && rmem_gi(m.ilen, sl, -1) == tup.len && off >= 0 && off + tup.len <= m.iv.len;
-    if reuse_iv {
-        local wr = loop j { initial o = m.iv; while j < tup.len; o' = rmem_si(o, off + j, rmem_gi(tup, j, 0)); }.o;
-        (wr, off)
-    } else {
-        local base = m.iv.len;
-        local app = loop j { initial o = m.iv; while j < tup.len; o' = o.push(rmem_gi(tup, j, 0)); }.o;
-        (app, base)
-    }
+  off = rmem_gi(m.ioff, sl, -1);
+  reuse_iv = use_free && rmem_gi(m.ilen, sl, -1) == tup.len && off >= 0 && off + tup.len <= m.iv.len;
+  if reuse_iv {
+    wr = loop j { initial .o = m.iv; while j < tup.len; o' = rmem_si(o, off + j, rmem_gi(tup, j, 0)); }.o;
+    (wr, off)
+  } else {
+    base = m.iv.len;
+    app = loop j { initial .o = m.iv; while j < tup.len; o' = o.push(rmem_gi(tup, j, 0)); }.o;
+    (app, base)
+  }
 };
 
-local rmem_link(m_in: RdagMemo, nid: int, key: int, tup: Vec(int), v: RdagVal, unt: int, ov: int) -> RdagMemo = {
-    local m0 = if m_in.iv.len > 64 && m_in.iv_live * 2 < m_in.iv.len { rmem_compact_iv(m_in) } else { m_in };
-    local prev_g = if unt != 0 { m0.ut } else { m0.tt };
-    local prev_n = rmem_gi(m0.nt, nid, -1);
-    local use_free = m0.free.len > 0;
-    local sl = if use_free { rmem_gi(m0.free, m0.free.len - 1, 0) } else { m0.nid.len };
-    local st_iv = rmem_store_tup(m0, tup, use_free, sl);
-    local m1 = if use_free {
-        m0 with {
-            nid = rmem_si(m0.nid, sl, nid), key = rmem_si(m0.key, sl, key), tag = rmem_si(m0.tag, sl, v.tag),
-            data = rmem_si(m0.data, sl, v.data), unt = rmem_si(m0.unt, sl, unt),
-            iv = st_iv[0], ioff = rmem_si(m0.ioff, sl, st_iv[1]), ilen = rmem_si(m0.ilen, sl, tup.len),
-            iv_live = m0.iv_live + tup.len,
-            gp = rmem_si(m0.gp, sl, prev_g), gn = rmem_si(m0.gn, sl, -1),
-            np = rmem_si(m0.np, sl, prev_n), nn = rmem_si(m0.nn, sl, -1), free = rmem_pop(m0.free),
-        }
-    } else {
-        m0 with {
-            nid = m0.nid.push(nid), key = m0.key.push(key), tag = m0.tag.push(v.tag), data = m0.data.push(v.data),
-            unt = m0.unt.push(unt), iv = st_iv[0], ioff = m0.ioff.push(st_iv[1]), ilen = m0.ilen.push(tup.len),
-            iv_live = m0.iv_live + tup.len,
-            gp = m0.gp.push(prev_g), gn = m0.gn.push(-1), np = m0.np.push(prev_n), nn = m0.nn.push(-1),
-        }
-    };
-    local gn1 = if prev_g >= 0 { rmem_si(m1.gn, prev_g, sl) } else { m1.gn };
-    local nn1 = if prev_n >= 0 { rmem_si(m1.nn, prev_n, sl) } else { m1.nn };
-    local m2 = m1 with {
-        gn = gn1, nn = nn1,
-        uh = if prev_g < 0 && unt != 0 { sl } else { m1.uh }, ut = if unt != 0 { sl } else { m1.ut },
-        th = if prev_g < 0 && unt == 0 { sl } else { m1.th }, tt = if unt == 0 { sl } else { m1.tt },
-        nh = if prev_n < 0 { rmem_si(m1.nh, nid, sl) } else { m1.nh }, nt = rmem_si(m1.nt, nid, sl),
-        nc = rmem_si(m1.nc, nid, rmem_gi(m1.nc, nid, 0) + 1),
-        bytes = m1.bytes + ov, unt_cnt = m1.unt_cnt + (if unt != 0 { 1 } else { 0 }), live_cnt = m1.live_cnt + 1,
-    };
-    local ht1 = if m2.live_cnt * 2 >= m2.ht.len { rmem_ht_rehash(m2, m2.ht.len * 2) } else { rmem_ht_put(m2.ht, nid, key, sl) };
-    m2 with { ht = ht1 }
+local rmem_link(m_in: RdagMemo, nid: int, key: int, tup: Vec(int), v: RdagVal, unt: int,
+  ov: int) -> RdagMemo = {
+  m0 = if m_in.iv.len > 64 && m_in.iv_live * 2 < m_in.iv.len { rmem_compact_iv(m_in) } else { m_in };
+  prev_g = if unt != 0 { m0.ut } else { m0.tt };
+  prev_n = rmem_gi(m0.nt, nid, -1);
+  use_free = m0.free.len > 0;
+  sl = if use_free { rmem_gi(m0.free, m0.free.len - 1, 0) } else { m0.nid.len };
+  st_iv = rmem_store_tup(m0, tup, use_free, sl);
+  m1 = if use_free {
+    m0 with {
+      nid = rmem_si(m0.nid, sl, nid), key = rmem_si(m0.key, sl, key), tag = rmem_si(m0.tag, sl, v.tag),
+      data = rmem_si(m0.data, sl, v.data), unt = rmem_si(m0.unt, sl, unt),
+      iv = st_iv[0], ioff = rmem_si(m0.ioff, sl, st_iv[1]), ilen = rmem_si(m0.ilen, sl, tup.len),
+      iv_live = m0.iv_live + tup.len,
+      gp = rmem_si(m0.gp, sl, prev_g), gn = rmem_si(m0.gn, sl, -1),
+      np = rmem_si(m0.np, sl, prev_n), nn = rmem_si(m0.nn, sl, -1), free = rmem_pop(m0.free),
+    }
+  } else {
+    m0 with {
+      nid = m0.nid.push(nid), key = m0.key.push(key), tag = m0.tag.push(v.tag), data = m0.data.push(v.data),
+      unt = m0.unt.push(unt), iv = st_iv[0], ioff = m0.ioff.push(st_iv[1]), ilen = m0.ilen.push(tup.len),
+      iv_live = m0.iv_live + tup.len,
+      gp = m0.gp.push(prev_g), gn = m0.gn.push(-1), np = m0.np.push(prev_n), nn = m0.nn.push(-1),
+    }
+  };
+  gn1 = if prev_g >= 0 { rmem_si(m1.gn, prev_g, sl) } else { m1.gn };
+  nn1 = if prev_n >= 0 { rmem_si(m1.nn, prev_n, sl) } else { m1.nn };
+  m2 = m1 with {
+    gn = gn1, nn = nn1,
+    uh = if prev_g < 0 && unt != 0 { sl } else { m1.uh }, ut = if unt != 0 { sl } else { m1.ut },
+    th = if prev_g < 0 && unt == 0 { sl } else { m1.th }, tt = if unt == 0 { sl } else { m1.tt },
+    nh = if prev_n < 0 { rmem_si(m1.nh, nid, sl) } else { m1.nh }, nt = rmem_si(m1.nt, nid, sl),
+    nc = rmem_si(m1.nc, nid, rmem_gi(m1.nc, nid, 0) + 1),
+    bytes = m1.bytes + ov, unt_cnt = m1.unt_cnt + (if unt != 0 { 1 } else { 0 }), live_cnt = m1.live_cnt + 1,
+  };
+  ht1 = if m2.live_cnt * 2 >= m2.ht.len { rmem_ht_rehash(m2, m2.ht.len * 2) } else { rmem_ht_put(m2.ht, nid,
+    key, sl) };
+  m2 with { ht = ht1 }
 };
 
 /// Inserts `(nid, key, tup) -> v` enforcing untrusted cap, per-node cap, and global byte budget;
 /// never allows an untrusted insert (`unt != 0`) to evict trusted entries. Returns `(memo, evictions)`.
 rdag_memo_insert_bounded(
-    m0: RdagMemo, nid: int, key: int, tup: Vec(int), v: RdagVal, unt: int, cap: int, ov0: int, budget: int, max_unt: int,
+  m0: RdagMemo, nid: int, key: int, tup: Vec(int), v: RdagVal, unt: int, cap: int, ov0: int, budget: int,
+    max_unt: int,
 ) -> (RdagMemo, int) = {
-    local ov = if ov0 < 1 { 1 } else { ov0 };
-    if budget < ov || cap <= 0 || (unt != 0 && max_unt <= 0) { (m0, 0) }
-    else {
-        local ex = rdag_ht_find(m0, nid, key, tup);
-        local m_pre = if ex >= 0 { rdag_memo_evict(m0, ex, ov) } else { m0 };
-        local p1 = loop step {
-            initial m = m_pre; initial ev = 0; while step <= m_pre.live_cnt && unt != 0 && m.unt_cnt >= max_unt && m.uh >= 0;
-            m' = rdag_memo_evict(m, m.uh, ov); ev' = ev + 1;
-        };
-        local p2 = loop step {
-            initial m = p1.m; initial ev = p1.ev; while step <= m_pre.live_cnt && rmem_gi(m.nc, nid, 0) >= cap && rmem_gi(m.nh, nid, -1) >= 0;
-            m' = rdag_memo_evict(m, rmem_gi(m.nh, nid, 0), ov); ev' = ev + 1;
-        };
-        local p3 = loop step {
-            initial m = p2.m; initial ev = p2.ev; initial stop = 0;
-            while step <= m_pre.live_cnt && stop == 0 && m.bytes + ov > budget;
-            local vic = if unt != 0 { m.uh } else if m.uh >= 0 { m.uh } else { m.th };
-            if vic < 0 { m' = m; ev' = ev; stop' = 1; } else { m' = rdag_memo_evict(m, vic, ov); ev' = ev + 1; stop' = 0; };
-        };
-        if p3.m.bytes + ov > budget { (p3.m, p3.ev) }
-        else { (rmem_link(p3.m, nid, key, tup, v, unt, ov), p3.ev) }
-    }
+  ov = if ov0 < 1 { 1 } else { ov0 };
+  if budget < ov || cap <= 0 || (unt != 0 && max_unt <= 0) { (m0, 0) }
+  else {
+    ex = rdag_ht_find(m0, nid, key, tup);
+    m_pre = if ex >= 0 { rdag_memo_evict(m0, ex, ov) } else { m0 };
+    p1 = loop step {
+      initial .m = m_pre; initial .ev = 0;
+      while step <= m_pre.live_cnt && unt != 0 && m.unt_cnt >= max_unt && m.uh >= 0;
+      m' = rdag_memo_evict(m, m.uh, ov); ev' = ev + 1;
+    };
+    p2 = loop step {
+      initial .m = p1.m; initial .ev = p1.ev;
+      while step <= m_pre.live_cnt && rmem_gi(m.nc, nid, 0) >= cap && rmem_gi(m.nh, nid, -1) >= 0;
+      m' = rdag_memo_evict(m, rmem_gi(m.nh, nid, 0), ov); ev' = ev + 1;
+    };
+    p3 = loop step {
+      initial .m = p2.m; initial .ev = p2.ev; initial .stop = 0;
+      while step <= m_pre.live_cnt && stop == 0 && m.bytes + ov > budget;
+      vic = if unt != 0 { m.uh } else if m.uh >= 0 { m.uh } else { m.th };
+      if vic < 0 { stop' = 1; } else { m' = rdag_memo_evict(m, vic, ov); ev' = ev + 1; stop' = 0; };
+    };
+    if p3.m.bytes + ov > budget { (p3.m, p3.ev) }
+    else { (rmem_link(p3.m, nid, key, tup, v, unt, ov), p3.ev) }
+  }
 };
 
 main() -> int = {
-    // Verify trusted-before-untrusted eviction order & exact input-tuple collision immunity!
-    local m1 = rdag_memo_insert_bounded(rdag_memo_new(4), 0, 1, [1, 10], RdagVal(tag: 1, data: 10), 0, 4, 80, 160, 4)[0];
-    local m2 = rdag_memo_insert_bounded(m1, 1, 2, [1, 20], RdagVal(tag: 1, data: 20), 1, 4, 80, 160, 4)[0];
-    local m3 = rdag_memo_insert_bounded(m2, 0, 3, [1, 30], RdagVal(tag: 1, data: 30), 0, 4, 80, 160, 4)[0];
-    if rdag_ht_find(m3, 0, 1, [1, 10]) >= 0 && rdag_ht_find(m3, 0, 1, [1, 99]) < 0
-        && rdag_ht_find(m3, 1, 2, [1, 20]) < 0 && rdag_ht_find(m3, 0, 3, [1, 30]) >= 0 && m3.nid.len == 2 { 1 } else { -1 }
+  // Verify trusted-before-untrusted eviction order & exact input-tuple collision immunity!
+  m1 = rdag_memo_insert_bounded(rdag_memo_new(4), 0, 1, [1, 10], RdagVal(tag: 1, data: 10), 0, 4, 80, 160,
+    4)[0];
+  m2 = rdag_memo_insert_bounded(m1, 1, 2, [1, 20], RdagVal(tag: 1, data: 20), 1, 4, 80, 160, 4)[0];
+  m3 = rdag_memo_insert_bounded(m2, 0, 3, [1, 30], RdagVal(tag: 1, data: 30), 0, 4, 80, 160, 4)[0];
+  if rdag_ht_find(m3, 0, 1, [1, 10]) >= 0 && rdag_ht_find(m3, 0, 1, [1, 99]) < 0
+    && rdag_ht_find(m3, 1, 2, [1, 20]) < 0 && rdag_ht_find(m3, 0, 3, [1,
+      30]) >= 0 && m3.nid.len == 2 { 1 } else { -1 }
 };

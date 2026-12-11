@@ -2187,7 +2187,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/reactive_dag/validate.rs` | 224 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/record.rs` | 272 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/replay.rs` | 344 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/replay/merkle.rs` | 495 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/tooling/agent_review/replay_merkle.zed (ZEDRLOG3 Merkle chain) | `r9-02c-merkle` |
+| `zed-rt` | `crates/zed-rt/src/replay/merkle.rs` | 495 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/tooling/agent_review/merkle_replay.zed (ZEDRLOG3 Merkle chain) | `r9-02c-merkle` |
 | `zed-rt` | `crates/zed-rt/src/replay_codec.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/replay_err.rs` | 154 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/replay_ext.rs` | 387 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/rt/libzed.zed (queued for selfhost port) | `queued` |

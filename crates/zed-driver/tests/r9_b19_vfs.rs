@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::codec_archive::{ArchiveEntry, ZipMethod, gzip_encode, tar_encode, zip_encode};
 use zed_rt::vfs::{TarView, VfsSlice, ZipView};
@@ -35,7 +35,8 @@ struct CompiledJit {
 
 impl CompiledJit {
     fn compile(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_source(name, src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(
             !unit.has_errors(),
             "compile errors in `{name}`:\n{}",
@@ -130,14 +131,14 @@ fn call_err_bytes_tuple(
 
 const B19_VFS_DRIVER: &str = r#"
 b19_tar_open(blob: Vec(int), target: Vec(int)) -> (int, Vec(int)) = {
-    local empty: Vec(int) = [];
-    local op = vfs_tar_open_entry(vfs_slice_from_bytes(blob, 1), target, 64);
+    empty: Vec(int) = [];
+    op = vfs_tar_open_entry(vfs_slice_from_bytes(blob, 1), target, 64);
     if op[0] != 0 { (op[0], empty) } else { vfs_slice_read_exact(op[1], 0, op[1].len) }
 };
 
 b19_zip_open(blob: Vec(int), target: Vec(int)) -> (int, Vec(int)) = {
-    local empty: Vec(int) = [];
-    local op = vfs_zip_open_stored_entry(vfs_slice_from_bytes(blob, 2), target, 64);
+    empty: Vec(int) = [];
+    op = vfs_zip_open_stored_entry(vfs_slice_from_bytes(blob, 2), target, 64);
     if op[0] != 0 { (op[0], empty) } else { vfs_slice_read_exact(op[1], 0, op[1].len) }
 };
 
@@ -145,29 +146,29 @@ b19_gz_open(blob: Vec(int), target: Vec(int), max_out: int, max_ratio: int) -> i
     vfs_open_tar_gz_entry(vfs_slice_from_bytes(blob, 3), target, max_out, 64, max_ratio)[0];
 
 b19_gz_budgeted(blob: Vec(int), target: Vec(int), max_tot: int, used_tot: int) -> Vec(int) = {
-    local cfg = VfsBudgetConfig(
+    cfg = VfsBudgetConfig(
         max_total_inflated_bytes: max_tot,
         max_compression_ratio: 1000,
         max_nesting_depth: 16,
         max_open_fds: 256,
         max_entries_per_container: 64,
     );
-    local a0 = VfsAllowance(cfg: cfg, depth: 0, total_inflated_bytes: used_tot);
-    local tr0 = vfsc_tracker_new();
-    local r = vfs_open_tar_gz_entry_budgeted(vfs_slice_from_bytes(blob, 4), target, a0, tr0, 64);
+    a0 = VfsAllowance(cfg:, depth: 0, total_inflated_bytes: used_tot);
+    tr0 = vfsc_tracker_new();
+    r = vfs_open_tar_gz_entry_budgeted(vfs_slice_from_bytes(blob, 4), target, a0, tr0, 64);
     [r.err, r.tracker.decompression_count, r.allowance.total_inflated_bytes]
 };
 
 b19_tracker_rc_regress() -> Vec(int) = {
-    local tr0 = vfsc_tracker_new();
-    local sp = vfsc_open_spill(tr0, true, 4, 4096, 512, 7);
-    local dup_id = vfsc_open_fd(sp[1], 4, 64, 7);
-    local cl = vfsc_clone_handle(sp[1], sp[2]);
-    local r1 = vfsc_release_handle(cl.tr, sp[2]);
-    local r2 = vfsc_release_handle(r1[0], cl.h);
-    local r3 = vfsc_release_handle(r2[0], r2[1]);
-    local fd1 = vfsc_open_fd(r3[0], 1, 64, 8);
-    local fd2 = vfsc_open_fd(fd1[1], 1, 64, 9);
+    tr0 = vfsc_tracker_new();
+    sp = vfsc_open_spill(tr0, true, 4, 4096, 512, 7);
+    dup_id = vfsc_open_fd(sp[1], 4, 64, 7);
+    cl = vfsc_clone_handle(sp[1], sp[2]);
+    r1 = vfsc_release_handle(cl.tr, sp[2]);
+    r2 = vfsc_release_handle(r1[0], cl.h);
+    r3 = vfsc_release_handle(r2[0], r2[1]);
+    fd1 = vfsc_open_fd(r3[0], 1, 64, 8);
+    fd2 = vfsc_open_fd(fd1[1], 1, 64, 9);
     [
         dup_id[0],
         r3[0].open_fds,

@@ -1,329 +1,351 @@
-// Pure-Zed Trap-Safe RVSDG InitOnce & Nested-Theta Loop-Invariant Hoister
-// (`zed/bootstrap_full/compiler/hoist.zed`).
-//
-// Exact iterative O(V + E) port of `crates/zed-opt/src/hoist/{model,region,pass}.rs`:
-// - Directive indexing with out-of-bounds & duplicate-directive refusal in directive order
-// - Region-tree preorder DFS + intra-region Kahn O(V + E) topological execution order
-// - Independent safety re-verification (secret/@cryptosafe, impurity, conditional region, kind)
-// - Multi-level nested-Theta trap safety across ALL crossed Theta loops (FallibleInZeroTripLoop
-//   refusal vs LazyGuarded retention) & invariant-parameter remapping with region dominance check.
+//! Pure-Zed Trap-Safe RVSDG InitOnce & Nested-Theta Loop-Invariant Hoister
+//! (`zed/bootstrap_full/compiler/hoist.zed`).
+//!
+//! Exact iterative O(V + E) port of `crates/zed-opt/src/hoist/{model,region,pass}.rs`:
+//! - Directive indexing with out-of-bounds & duplicate-directive refusal in directive order
+//! - Region-tree preorder DFS + intra-region Kahn O(V + E) topological execution order
+//! - Independent safety re-verification (secret/@cryptosafe, impurity, conditional region, kind)
+//! - Multi-level nested-Theta trap safety across ALL crossed Theta loops (FallibleInZeroTripLoop
+//!   refusal vs LazyGuarded retention) & invariant-parameter remapping with region dominance check.
 
+/// Data record for the RVSDG hoisting carrying rhoist input (`n_len`, `r_len`, `reg_kind`, `reg_parent`).
 struct RhoistInput {
-    n_len: int, r_len: int,
-    reg_kind: Vec(int), reg_parent: Vec(int), reg_owner: Vec(int),
-    loop_depth: Vec(int), in_cond: Vec(int), in_crypto: Vec(int),
-    node_kind: Vec(int), node_region: Vec(int),
-    node_secret: Vec(int), node_impure: Vec(int),
-    node_fallible: Vec(int), node_discharged: Vec(int),
-    theta_nonzero: Vec(int),
-    in_s: Vec(int), in_l: Vec(int), node_in: Vec(int),
-    out_s: Vec(int), out_l: Vec(int), node_out: Vec(int),
-    val_region: Vec(int), inv_param_map: Vec(int),
-    dir_node: Vec(int), dir_kind: Vec(int), dir_tdepth: Vec(int), dir_lazy: Vec(int),
+  n_len: int, r_len: int,
+  reg_kind: Vec(int), reg_parent: Vec(int), reg_owner: Vec(int),
+  loop_depth: Vec(int), in_cond: Vec(int), in_crypto: Vec(int),
+  node_kind: Vec(int), node_region: Vec(int),
+  node_secret: Vec(int), node_impure: Vec(int),
+  node_fallible: Vec(int), node_discharged: Vec(int),
+  theta_nonzero: Vec(int),
+  in_s: Vec(int), in_l: Vec(int), node_in: Vec(int),
+  out_s: Vec(int), out_l: Vec(int), node_out: Vec(int),
+  val_region: Vec(int), inv_param_map: Vec(int),
+  dir_node: Vec(int), dir_kind: Vec(int), dir_tdepth: Vec(int), dir_lazy: Vec(int),
 }
 
+/// Data record for the RVSDG hoisting (`RhoistOut`).
 struct RhoistOut {
-    w_node: Vec(int), w_from_reg: Vec(int), w_to_reg: Vec(int),
-    w_from_depth: Vec(int), w_to_depth: Vec(int), w_remapped: Vec(int),
-    r_node: Vec(int), r_reason: Vec(int), lazy_nodes: Vec(int),
-    hoisted_init_once: int, hoisted_loop_inv: int, node_region_out: Vec(int),
+  w_node: Vec(int), w_from_reg: Vec(int), w_to_reg: Vec(int),
+  w_from_depth: Vec(int), w_to_depth: Vec(int), w_remapped: Vec(int),
+  r_node: Vec(int), r_reason: Vec(int), lazy_nodes: Vec(int),
+  hoisted_init_once: int, hoisted_loop_inv: int, node_region_out: Vec(int),
 }
 
-struct RhoistTarget { ok: int, target_reg: int, anchor_theta: int, crossed_thetas: Vec(int), crossed_regs: Vec(int) }
+/// Data record for the RVSDG hoisting (`RhoistTarget`).
+struct RhoistTarget { ok: int, target_reg: int, anchor_theta: int, crossed_thetas: Vec(int),
+  crossed_regs: Vec(int) }
+/// Data record for the RVSDG hoisting (`RhoistRemapRes`).
 struct RhoistRemapRes { ok: int, remapped_count: int }
-struct RhoistDecision { status: int, reason: int, from_reg: int, to_reg: int, from_depth: int, to_depth: int, remapped: int }
+/// Data record for the RVSDG hoisting carrying rhoist decision (`status`, `reason`, `from_reg`, `to_reg`).
+struct RhoistDecision { status: int, reason: int, from_reg: int, to_reg: int, from_depth: int, to_depth: int,
+  remapped: int }
+/// Data record for the RVSDG hoisting carrying rhoist dir idx (`node_dir`, `r_node`, `r_reason`, `v`).
 struct RhoistDirIdx { node_dir: Vec(int), r_node: Vec(int), r_reason: Vec(int) }
 
-// Refusal codes matching `HoistRefusalReason`: 0=NodeOutOfBounds, 1=DuplicateDirective, 2=NotInLoop,
-// 3=TargetDepthNotShallower, 4=ImpureNode, 5=SecretOrCryptosafe, 6=ConditionalRegion,
-// 7=FallibleInZeroTripLoop, 8=LoopVariantDependency, 9=UnsupportedNodeKind.
+/// Refusal codes matching `HoistRefusalReason`: 0=NodeOutOfBounds, 1=DuplicateDirective, 2=NotInLoop,
+/// 3=TargetDepthNotShallower, 4=ImpureNode, 5=SecretOrCryptosafe, 6=ConditionalRegion,
+/// 7=FallibleInZeroTripLoop, 8=LoopVariantDependency, 9=UnsupportedNodeKind.
 local rhoist_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 local rhoist_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
 local rhoist_fill(n: int, x: int) -> Vec(int) =
-    loop i { initial o: Vec(int) = []; while i < n; o' = o.push(x); }.o;
+  loop i { initial .o: Vec(int) = []; while i < n; o' = o.push(x); }.o;
 local rhoist_pop(v: Vec(int)) -> Vec(int) = match v.pop() { (r, _) -> r, #empty -> v };
 
 local rhoist_region_dominates(anc: int, desc_r: int, reg_parent: Vec(int), r_len: int) -> bool =
-    loop step {
-        initial cur = desc_r; initial found = false;
-        while step < r_len + 1 && cur >= 0 && !found;
-        found' = cur == anc; cur' = rhoist_gi(reg_parent, cur, -1);
-    }.found;
+  loop step {
+    initial cur = desc_r; initial .found = false;
+    while step < r_len + 1 && cur >= 0 && !found;
+    found' = cur == anc; cur' = rhoist_gi(reg_parent, cur, -1);
+  }.found;
 
 local rhoist_in_vec(v: Vec(int), x: int) -> bool =
-    loop i { initial found = false; while i < v.len && !found; found' = rhoist_gi(v, i, -999) == x; }.found;
+  loop i { initial .found = false; while i < v.len && !found; found' = rhoist_gi(v, i, -999) == x; }.found;
 
 local rhoist_find_target(
-    from_reg: int, target_depth: int, r_len: int,
-    reg_kind: Vec(int), reg_parent: Vec(int), reg_owner: Vec(int), loop_depth: Vec(int),
+  from_reg: int, target_depth: int, r_len: int,
+  reg_kind: Vec(int), reg_parent: Vec(int), reg_owner: Vec(int), loop_depth: Vec(int),
 ) -> RhoistTarget = {
-    local lp = loop step {
-        initial cur = from_reg; initial c_th: Vec(int) = []; initial c_rg: Vec(int) = [];
-        initial anc = -1; initial bad = 0;
-        while step < r_len + 1 && bad == 0 && rhoist_gi(loop_depth, cur, 0) > target_depth;
-        if rhoist_gi(reg_kind, cur, 0) != 2 {
-            cur' = cur; c_th' = c_th; c_rg' = c_rg; anc' = anc; bad' = 1;
-        } else {
-            local ow = rhoist_gi(reg_owner, cur, -1); local pa = rhoist_gi(reg_parent, cur, -1);
-            if ow < 0 || pa < 0 { cur' = cur; c_th' = c_th; c_rg' = c_rg; anc' = anc; bad' = 1; }
-            else { cur' = pa; c_th' = c_th.push(ow); c_rg' = c_rg.push(cur); anc' = ow; bad' = 0; };
-        };
-    };
-    if lp.bad != 0 || lp.anc < 0 {
-        RhoistTarget(ok: 0, target_reg: -1, anchor_theta: -1, crossed_thetas: [], crossed_regs: [])
+  lp = loop step {
+    initial .cur = from_reg; initial .c_th: Vec(int) = []; initial .c_rg: Vec(int) = [];
+    initial .anc = -1; initial .bad = 0;
+    while step < r_len + 1 && bad == 0 && rhoist_gi(loop_depth, cur, 0) > target_depth;
+    if rhoist_gi(reg_kind, cur, 0) != 2 {
+      bad' = 1;
     } else {
-        RhoistTarget(ok: 1, target_reg: lp.cur, anchor_theta: lp.anc, crossed_thetas: lp.c_th, crossed_regs: lp.c_rg)
-    }
+      ow = rhoist_gi(reg_owner, cur, -1); pa = rhoist_gi(reg_parent, cur, -1);
+      if ow < 0 || pa < 0 { bad' = 1; }
+      else { cur' = pa; c_th' = c_th.push(ow); c_rg' = c_rg.push(cur); anc' = ow; bad' = 0; };
+    };
+  };
+  if lp.bad != 0 || lp.anc < 0 {
+    RhoistTarget(ok: 0, target_reg: -1, anchor_theta: -1, crossed_thetas: [], crossed_regs: [])
+  } else {
+    RhoistTarget(ok: 1, target_reg: lp.cur, anchor_theta: lp.anc, crossed_thetas: lp.c_th,
+      crossed_regs: lp.c_rg)
+  }
 };
 
 local rhoist_check_remap(
-    in_start: int, in_len: int, node_in: Vec(int), target_reg: int,
-    crossed_regs: Vec(int), val_reg: Vec(int), inv_param_map: Vec(int),
-    reg_parent: Vec(int), r_len: int,
+  in_start: int, in_len: int, node_in: Vec(int), target_reg: int,
+  crossed_regs: Vec(int), val_reg: Vec(int), inv_param_map: Vec(int),
+  reg_parent: Vec(int), r_len: int,
 ) -> RhoistRemapRes = {
-    local lp = loop i {
-        initial ok = 1; initial cnt = 0; while i < in_len && ok != 0;
-        local inp = rhoist_gi(node_in, in_start + i, 0);
-        local walk = loop st {
-            initial cur = inp; initial good = 1;
-            while st < r_len + 1 && good != 0 && rhoist_in_vec(crossed_regs, rhoist_gi(val_reg, cur, -1));
-            local outer = rhoist_gi(inv_param_map, cur, -1);
-            if outer < 0 { cur' = cur; good' = 0; } else { cur' = outer; good' = 1; };
-        };
-        local def_r = rhoist_gi(val_reg, walk.cur, -1);
-        local dom = walk.good != 0 && def_r >= 0 && rhoist_region_dominates(def_r, target_reg, reg_parent, r_len);
-        ok' = if dom { 1 } else { 0 };
-        cnt' = if dom && walk.cur != inp { cnt + 1 } else { cnt };
+  lp = loop i {
+    initial .ok = 1; initial .cnt = 0; while i < in_len && ok != 0;
+    inp = rhoist_gi(node_in, in_start + i, 0);
+    walk = loop st {
+      initial .cur = inp; initial .good = 1;
+      while st < r_len + 1 && good != 0 && rhoist_in_vec(crossed_regs, rhoist_gi(val_reg, cur, -1));
+      outer = rhoist_gi(inv_param_map, cur, -1);
+      if outer < 0 { good' = 0; } else { cur' = outer; good' = 1; };
     };
-    RhoistRemapRes(ok: lp.ok, remapped_count: lp.cnt)
+    def_r = rhoist_gi(val_reg, walk.cur, -1);
+    dom = walk.good != 0 && def_r >= 0 && rhoist_region_dominates(def_r, target_reg, reg_parent, r_len);
+    ok' = if dom { 1 } else { 0 };
+    cnt' = if dom && walk.cur != inp { cnt + 1 } else { cnt };
+  };
+  RhoistRemapRes(ok: lp.ok, remapped_count: lp.cnt)
 };
 
 local rhoist_refuse(reason: int) -> RhoistDecision =
-    RhoistDecision(status: 2, reason: reason, from_reg: -1, to_reg: -1, from_depth: 0, to_depth: 0, remapped: 0);
+  RhoistDecision(status: 2, reason:, from_reg: -1, to_reg: -1, from_depth: 0, to_depth: 0, remapped: 0);
 
-local rhoist_eval_one(inp: RhoistInput, nr: Vec(int), vr: Vec(int), nid: int, td: int, lg: int) -> RhoistDecision = {
-    local fr = rhoist_gi(nr, nid, 0); local fd = rhoist_gi(inp.loop_depth, fr, 0); local nk = rhoist_gi(inp.node_kind, nid, 99);
-    if fd == 0 { rhoist_refuse(2) }
-    else if td >= fd { rhoist_refuse(3) }
-    else if rhoist_gi(inp.node_secret, nid, 0) != 0 || rhoist_gi(inp.in_crypto, fr, 0) != 0 { rhoist_refuse(5) }
-    else if nk == 3 || rhoist_gi(inp.node_impure, nid, 0) != 0 { rhoist_refuse(4) }
-    else if rhoist_gi(inp.in_cond, fr, 0) != 0 { rhoist_refuse(6) }
-    else if nk != 0 && nk != 1 { rhoist_refuse(9) }
-    else {
-        local tgt = rhoist_find_target(fr, td, inp.r_len, inp.reg_kind, inp.reg_parent, inp.reg_owner, inp.loop_depth);
-        if tgt.ok == 0 { rhoist_refuse(6) } else {
-            local fall = rhoist_gi(inp.node_fallible, nid, 0) != 0 && rhoist_gi(inp.node_discharged, nid, 0) == 0;
-            local any_zero = if !fall { false } else {
-                loop ti {
-                    initial z = false; while ti < tgt.crossed_thetas.len && !z;
-                    z' = rhoist_gi(inp.theta_nonzero, rhoist_gi(tgt.crossed_thetas, ti, 0), 0) == 0;
-                }.z
-            };
-            if any_zero && lg != 0 {
-                RhoistDecision(status: 1, reason: 0, from_reg: fr, to_reg: tgt.target_reg, from_depth: fd, to_depth: td, remapped: 0)
-            } else if any_zero { rhoist_refuse(7) } else {
-                local rm = rhoist_check_remap(
-                    rhoist_gi(inp.in_s, nid, 0), rhoist_gi(inp.in_l, nid, 0), inp.node_in,
-                    tgt.target_reg, tgt.crossed_regs, vr, inp.inv_param_map, inp.reg_parent, inp.r_len,
-                );
-                if rm.ok == 0 { rhoist_refuse(8) }
-                else { RhoistDecision(status: 0, reason: 0, from_reg: fr, to_reg: tgt.target_reg, from_depth: fd, to_depth: td, remapped: rm.remapped_count) }
-            }
-        }
+local rhoist_eval_one(inp: RhoistInput, nr: Vec(int), vr: Vec(int), nid: int, td: int,
+  lg: int) -> RhoistDecision = {
+  fr = rhoist_gi(nr, nid, 0); fd = rhoist_gi(inp.loop_depth, fr, 0); nk = rhoist_gi(inp.node_kind, nid, 99);
+  if fd == 0 { rhoist_refuse(2) }
+  else if td >= fd { rhoist_refuse(3) }
+  else if rhoist_gi(inp.node_secret, nid, 0) != 0 || rhoist_gi(inp.in_crypto, fr, 0) != 0 { rhoist_refuse(5) }
+  else if nk == 3 || rhoist_gi(inp.node_impure, nid, 0) != 0 { rhoist_refuse(4) }
+  else if rhoist_gi(inp.in_cond, fr, 0) != 0 { rhoist_refuse(6) }
+  else if nk != 0 && nk != 1 { rhoist_refuse(9) }
+  else {
+    tgt = rhoist_find_target(fr, td, inp.r_len, inp.reg_kind, inp.reg_parent, inp.reg_owner, inp.loop_depth);
+    if tgt.ok == 0 { rhoist_refuse(6) } else {
+      fall = rhoist_gi(inp.node_fallible, nid, 0) != 0 && rhoist_gi(inp.node_discharged, nid, 0) == 0;
+      any_zero = if !fall { false } else {
+        loop ti {
+          initial .z = false; while ti < tgt.crossed_thetas.len && !z;
+          z' = rhoist_gi(inp.theta_nonzero, rhoist_gi(tgt.crossed_thetas, ti, 0), 0) == 0;
+        }.z
+      };
+      if any_zero && lg != 0 {
+        RhoistDecision(status: 1, reason: 0, from_reg: fr, to_reg: tgt.target_reg, from_depth: fd,
+          to_depth: td, remapped: 0)
+      } else if any_zero { rhoist_refuse(7) } else {
+        rm = rhoist_check_remap(
+          rhoist_gi(inp.in_s, nid, 0), rhoist_gi(inp.in_l, nid, 0), inp.node_in,
+          tgt.target_reg, tgt.crossed_regs, vr, inp.inv_param_map, inp.reg_parent, inp.r_len,
+        );
+        if rm.ok == 0 { rhoist_refuse(8) }
+        else { RhoistDecision(status: 0, reason: 0, from_reg: fr, to_reg: tgt.target_reg, from_depth: fd,
+          to_depth: td, remapped: rm.remapped_count) }
+      }
     }
+  }
 };
 
 local rhoist_index_dirs(inp: RhoistInput) -> RhoistDirIdx = {
-    local lp = loop di {
-        initial nd = rhoist_fill(inp.n_len, -1); initial rn: Vec(int) = []; initial rr: Vec(int) = [];
-        while di < inp.dir_node.len;
-        local nid = rhoist_gi(inp.dir_node, di, -1);
-        if nid < 0 || nid >= inp.n_len { nd' = nd; rn' = rn.push(nid); rr' = rr.push(0); }
-        else if rhoist_gi(nd, nid, -1) >= 0 { nd' = nd; rn' = rn.push(nid); rr' = rr.push(1); }
-        else { nd' = rhoist_si(nd, nid, di); rn' = rn; rr' = rr; };
-    };
-    RhoistDirIdx(node_dir: lp.nd, r_node: lp.rn, r_reason: lp.rr)
+  lp = loop di {
+    initial .nd = rhoist_fill(inp.n_len, -1); initial .rn: Vec(int) = []; initial .rr: Vec(int) = [];
+    while di < inp.dir_node.len;
+    nid = rhoist_gi(inp.dir_node, di, -1);
+    if nid < 0 || nid >= inp.n_len { rn' = rn.push(nid); rr' = rr.push(0); }
+    else if rhoist_gi(nd, nid, -1) >= 0 { rn' = rn.push(nid); rr' = rr.push(1); }
+    else { nd' = rhoist_si(nd, nid, di); };
+  };
+  RhoistDirIdx(node_dir: lp.nd, r_node: lp.rn, r_reason: lp.rr)
 };
 
 local rhoist_reg_preorder(reg_parent: Vec(int), r_len: int) -> Vec(int) = {
-    local cnt = loop r {
-        initial c = rhoist_fill(r_len, 0); while r < r_len;
-        local p = rhoist_gi(reg_parent, r, -1);
-        c' = if p >= 0 && p < r_len { rhoist_si(c, p, rhoist_gi(c, p, 0) + 1) } else { c };
-    }.c;
-    local offs = loop r { initial s: Vec(int) = []; initial tot = 0; while r < r_len; s' = s.push(tot); tot' = tot + rhoist_gi(cnt, r, 0); };
-    local kids = loop r {
-        initial cur = offs.s; initial d = rhoist_fill(offs.tot, 0); while r < r_len;
-        local p = rhoist_gi(reg_parent, r, -1);
-        if p >= 0 && p < r_len { local pos = rhoist_gi(cur, p, 0); cur' = rhoist_si(cur, p, pos + 1); d' = rhoist_si(d, pos, r); }
-        else { cur' = cur; d' = d; };
-    }.d;
-    local stk0 = loop k {
-        initial s: Vec(int) = []; while k < r_len;
-        local r = r_len - 1 - k;
-        s' = if rhoist_gi(reg_parent, r, -1) < 0 { s.push(r) } else { s };
-    }.s;
-    loop step {
-        initial stk = stk0; initial pre: Vec(int) = []; while step < r_len + 1 && stk.len > 0;
-        local r = rhoist_gi(stk, stk.len - 1, 0); local s1 = rhoist_pop(stk);
-        local cs = rhoist_gi(offs.s, r, 0); local cl = rhoist_gi(cnt, r, 0);
-        stk' = loop j { initial a = s1; while j < cl; a' = a.push(rhoist_gi(kids, cs + cl - 1 - j, 0)); }.a;
-        pre' = pre.push(r);
-    }.pre
+  cnt = loop r {
+    initial .c = rhoist_fill(r_len, 0); while r < r_len;
+    p = rhoist_gi(reg_parent, r, -1);
+    c' = if p >= 0 && p < r_len { rhoist_si(c, p, rhoist_gi(c, p, 0) + 1) } else { c };
+  }.c;
+  offs = loop r { initial .s: Vec(int) = []; initial .tot = 0; while r < r_len; s' = s.push(tot);
+  tot' = tot + rhoist_gi(cnt, r, 0); };
+  kids = loop r {
+    initial cur = offs.s; initial .d = rhoist_fill(offs.tot, 0); while r < r_len;
+    p = rhoist_gi(reg_parent, r, -1);
+    if p >= 0 && p < r_len { pos = rhoist_gi(cur, p, 0); cur' = rhoist_si(cur, p, pos + 1);
+    d' = rhoist_si(d, pos, r); };
+  }.d;
+  stk0 = loop k {
+    initial .s: Vec(int) = []; while k < r_len;
+    r = r_len - 1 - k;
+    s' = if rhoist_gi(reg_parent, r, -1) < 0 { s.push(r) } else { s };
+  }.s;
+  loop step {
+    initial stk = stk0; initial .pre: Vec(int) = []; while step < r_len + 1 && stk.len > 0;
+    r = rhoist_gi(stk, stk.len - 1, 0); s1 = rhoist_pop(stk);
+    cs = rhoist_gi(offs.s, r, 0); cl = rhoist_gi(cnt, r, 0);
+    stk' = loop j { initial .a = s1; while j < cl; a' = a.push(rhoist_gi(kids, cs + cl - 1 - j, 0)); }.a;
+    pre' = pre.push(r);
+  }.pre
 };
 
-// Region-tree preorder + intra-region Kahn O(V + E) topological order matching `hoist/pass.rs:44-45`.
+/// Region-tree preorder + intra-region Kahn O(V + E) topological order matching `hoist/pass.rs:44-45`.
 local rhoist_build_order(inp: RhoistInput) -> Vec(int) = {
-    local n = inp.n_len; local rl = inp.r_len;
-    local vdef = loop i {
-        initial dm = rhoist_fill(inp.val_region.len, -1); while i < n;
-        local os = rhoist_gi(inp.out_s, i, 0); local ol = rhoist_gi(inp.out_l, i, 0);
-        dm' = loop j { initial a = dm; while j < ol; a' = rhoist_si(a, rhoist_gi(inp.node_out, os + j, 0), i); }.a;
-    }.dm;
-    local rcnt = loop i {
-        initial c = rhoist_fill(rl, 0); while i < n; local r = rhoist_gi(inp.node_region, i, 0);
-        c' = if r >= 0 && r < rl { rhoist_si(c, r, rhoist_gi(c, r, 0) + 1) } else { c };
-    }.c;
-    local roffs = loop r { initial s: Vec(int) = []; initial tot = 0; while r < rl; s' = s.push(tot); tot' = tot + rhoist_gi(rcnt, r, 0); };
-    local rnodes = loop i {
-        initial cur = roffs.s; initial d = rhoist_fill(roffs.tot, 0); while i < n;
-        local r = rhoist_gi(inp.node_region, i, 0);
-        if r >= 0 && r < rl { local p = rhoist_gi(cur, r, 0); cur' = rhoist_si(cur, r, p + 1); d' = rhoist_si(d, p, i); }
-        else { cur' = cur; d' = d; };
-    }.d;
-    local dcnts = loop i {
-        initial dc = rhoist_fill(n, 0); initial ind = rhoist_fill(n, 0); while i < n;
-        local nr = rhoist_gi(inp.node_region, i, -1); local is0 = rhoist_gi(inp.in_s, i, 0); local il = rhoist_gi(inp.in_l, i, 0);
-        local inner = loop j {
-            initial a = dc; initial d0 = 0; while j < il;
-            local u = rhoist_gi(vdef, rhoist_gi(inp.node_in, is0 + j, 0), -1);
-            if u >= 0 && u != i && rhoist_gi(inp.node_region, u, -2) == nr { a' = rhoist_si(a, u, rhoist_gi(a, u, 0) + 1); d0' = d0 + 1; }
-            else { a' = a; d0' = d0; };
-        };
-        dc' = inner.a; ind' = rhoist_si(ind, i, inner.d0);
+  n = inp.n_len; rl = inp.r_len;
+  vdef = loop i {
+    initial .dm = rhoist_fill(inp.val_region.len, -1); while i < n;
+    os = rhoist_gi(inp.out_s, i, 0); ol = rhoist_gi(inp.out_l, i, 0);
+    dm' = loop j { initial .a = dm; while j < ol; a' = rhoist_si(a, rhoist_gi(inp.node_out, os + j, 0), i);
+    }.a;
+  }.dm;
+  rcnt = loop i {
+    initial .c = rhoist_fill(rl, 0); while i < n; r = rhoist_gi(inp.node_region, i, 0);
+    c' = if r >= 0 && r < rl { rhoist_si(c, r, rhoist_gi(c, r, 0) + 1) } else { c };
+  }.c;
+  roffs = loop r { initial .s: Vec(int) = []; initial .tot = 0; while r < rl; s' = s.push(tot);
+  tot' = tot + rhoist_gi(rcnt, r, 0); };
+  rnodes = loop i {
+    initial cur = roffs.s; initial .d = rhoist_fill(roffs.tot, 0); while i < n;
+    r = rhoist_gi(inp.node_region, i, 0);
+    if r >= 0 && r < rl { p = rhoist_gi(cur, r, 0); cur' = rhoist_si(cur, r, p + 1); d' = rhoist_si(d, p, i);
     };
-    local doffs = loop i { initial s: Vec(int) = []; initial tot = 0; while i < n; s' = s.push(tot); tot' = tot + rhoist_gi(dcnts.dc, i, 0); };
-    local dcsr = loop i {
-        initial cur = doffs.s; initial dt = rhoist_fill(doffs.tot, 0); while i < n;
-        local nr = rhoist_gi(inp.node_region, i, -1); local is0 = rhoist_gi(inp.in_s, i, 0); local il = rhoist_gi(inp.in_l, i, 0);
-        local inner = loop j {
-            initial c = cur; initial d = dt; while j < il;
-            local u = rhoist_gi(vdef, rhoist_gi(inp.node_in, is0 + j, 0), -1);
-            if u >= 0 && u != i && rhoist_gi(inp.node_region, u, -2) == nr {
-                local pos = rhoist_gi(c, u, 0); c' = rhoist_si(c, u, pos + 1); d' = rhoist_si(d, pos, i);
-            } else { c' = c; d' = d; };
-        };
-        cur' = inner.c; dt' = inner.d;
-    }.dt;
-    local pre = rhoist_reg_preorder(inp.reg_parent, rl);
-    loop pi {
-        initial ord: Vec(int) = []; initial ind = dcnts.ind; while pi < pre.len;
-        local rid = rhoist_gi(pre, pi, 0); local rs = rhoist_gi(roffs.s, rid, 0); local rn_l = rhoist_gi(rcnt, rid, 0);
-        local q0 = loop j {
-            initial q: Vec(int) = []; while j < rn_l; local u = rhoist_gi(rnodes, rs + j, 0);
-            q' = if rhoist_gi(ind, u, 0) == 0 { q.push(u) } else { q };
-        }.q;
-        local kahn = loop step {
-            initial q = q0; initial qh = 0; initial ind1 = ind; initial o1 = ord;
-            while step < rn_l + 1 && qh < q.len;
-            local u = rhoist_gi(q, qh, 0); local ds = rhoist_gi(doffs.s, u, 0); local dl = rhoist_gi(dcnts.dc, u, 0);
-            local nx = loop j {
-                initial q2 = q; initial i2 = ind1; while j < dl;
-                local v = rhoist_gi(dcsr, ds + j, 0); local nv = rhoist_gi(i2, v, 1) - 1;
-                i2' = rhoist_si(i2, v, nv); q2' = if nv == 0 { q2.push(v) } else { q2 };
-            };
-            q' = nx.q2; qh' = qh + 1; ind1' = nx.i2; o1' = o1.push(u);
-        };
-        ord' = kahn.o1; ind' = kahn.ind1;
-    }.ord
+  }.d;
+  dcnts = loop i {
+    initial .dc = rhoist_fill(n, 0); initial .ind = rhoist_fill(n, 0); while i < n;
+    nr = rhoist_gi(inp.node_region, i, -1); is0 = rhoist_gi(inp.in_s, i, 0); il = rhoist_gi(inp.in_l, i, 0);
+    inner = loop j {
+      initial .a = dc; initial .d0 = 0; while j < il;
+      u = rhoist_gi(vdef, rhoist_gi(inp.node_in, is0 + j, 0), -1);
+      if u >= 0 && u != i && rhoist_gi(inp.node_region, u, -2) == nr { a' = rhoist_si(a, u, rhoist_gi(a, u,
+        0) + 1); d0' = d0 + 1; };
+    };
+    dc' = inner.a; ind' = rhoist_si(ind, i, inner.d0);
+  };
+  doffs = loop i { initial .s: Vec(int) = []; initial .tot = 0; while i < n; s' = s.push(tot);
+  tot' = tot + rhoist_gi(dcnts.dc, i, 0); };
+  dcsr = loop i {
+    initial cur = doffs.s; initial .dt = rhoist_fill(doffs.tot, 0); while i < n;
+    nr = rhoist_gi(inp.node_region, i, -1); is0 = rhoist_gi(inp.in_s, i, 0); il = rhoist_gi(inp.in_l, i, 0);
+    inner = loop j {
+      initial .c = cur; initial .d = dt; while j < il;
+      u = rhoist_gi(vdef, rhoist_gi(inp.node_in, is0 + j, 0), -1);
+      if u >= 0 && u != i && rhoist_gi(inp.node_region, u, -2) == nr {
+        pos = rhoist_gi(c, u, 0); c' = rhoist_si(c, u, pos + 1); d' = rhoist_si(d, pos, i);
+      };
+    };
+    cur' = inner.c; dt' = inner.d;
+  }.dt;
+  pre = rhoist_reg_preorder(inp.reg_parent, rl);
+  loop pi {
+    initial .ord: Vec(int) = []; initial ind = dcnts.ind; while pi < pre.len;
+    rid = rhoist_gi(pre, pi, 0); rs = rhoist_gi(roffs.s, rid, 0); rn_l = rhoist_gi(rcnt, rid, 0);
+    q0 = loop j {
+      initial .q: Vec(int) = []; while j < rn_l; u = rhoist_gi(rnodes, rs + j, 0);
+      q' = if rhoist_gi(ind, u, 0) == 0 { q.push(u) } else { q };
+    }.q;
+    kahn = loop step {
+      initial .q = q0; initial .qh = 0; initial .ind1 = ind; initial .o1 = ord;
+      while step < rn_l + 1 && qh < q.len;
+      u = rhoist_gi(q, qh, 0); ds = rhoist_gi(doffs.s, u, 0); dl = rhoist_gi(dcnts.dc, u, 0);
+      nx = loop j {
+        initial .q2 = q; initial .i2 = ind1; while j < dl;
+        v = rhoist_gi(dcsr, ds + j, 0); nv = rhoist_gi(i2, v, 1) - 1;
+        i2' = rhoist_si(i2, v, nv); q2' = if nv == 0 { q2.push(v) } else { q2 };
+      };
+      q' = nx.q2; qh' = qh + 1; ind1' = nx.i2; o1' = o1.push(u);
+    };
+    ord' = kahn.o1; ind' = kahn.ind1;
+  }.ord
 };
 
+/// Executes `pass` on [inp] in the RVSDG loop-invariant/init-once hoisting pass returning [RhoistOut].
 rhoist_pass(inp: RhoistInput) -> RhoistOut = {
-    local idx = rhoist_index_dirs(inp);
-    local ord = rhoist_build_order(inp);
-    local lp = loop oi {
-        initial nr = inp.node_region; initial vr = inp.val_region;
-        initial wn: Vec(int) = []; initial wfr: Vec(int) = []; initial wtr: Vec(int) = [];
-        initial wfd: Vec(int) = []; initial wtd: Vec(int) = []; initial wrm: Vec(int) = [];
-        initial rn = idx.r_node; initial rr = idx.r_reason; initial lz: Vec(int) = [];
-        initial h_io = 0; initial h_li = 0;
-        while oi < ord.len;
-        local nid = rhoist_gi(ord, oi, 0); local di = rhoist_gi(idx.node_dir, nid, -1);
-        if di < 0 {
-            nr' = nr; vr' = vr; wn' = wn; wfr' = wfr; wtr' = wtr; wfd' = wfd; wtd' = wtd; wrm' = wrm;
-            rn' = rn; rr' = rr; lz' = lz; h_io' = h_io; h_li' = h_li;
-        } else {
-            local dk = rhoist_gi(inp.dir_kind, di, 0);
-            local td = if dk == 0 { 0 } else { rhoist_gi(inp.dir_tdepth, di, 0) };
-            local lg = if dk == 0 { 0 } else { rhoist_gi(inp.dir_lazy, di, 0) };
-            local dec = rhoist_eval_one(inp, nr, vr, nid, td, lg);
-            if dec.status == 0 {
-                local os = rhoist_gi(inp.out_s, nid, 0); local ol = rhoist_gi(inp.out_l, nid, 0);
-                local vr1 = loop j { initial a = vr; while j < ol; a' = rhoist_si(a, rhoist_gi(inp.node_out, os + j, 0), dec.to_reg); }.a;
-                nr' = rhoist_si(nr, nid, dec.to_reg); vr' = vr1;
-                wn' = wn.push(nid); wfr' = wfr.push(dec.from_reg); wtr' = wtr.push(dec.to_reg);
-                wfd' = wfd.push(dec.from_depth); wtd' = wtd.push(dec.to_depth); wrm' = wrm.push(dec.remapped);
-                rn' = rn; rr' = rr; lz' = lz;
-                h_io' = h_io + (if dk == 0 { 1 } else { 0 }); h_li' = h_li + (if dk != 0 { 1 } else { 0 });
-            } else if dec.status == 1 {
-                nr' = nr; vr' = vr; wn' = wn; wfr' = wfr; wtr' = wtr; wfd' = wfd; wtd' = wtd; wrm' = wrm;
-                rn' = rn; rr' = rr; lz' = lz.push(nid); h_io' = h_io; h_li' = h_li;
-            } else {
-                nr' = nr; vr' = vr; wn' = wn; wfr' = wfr; wtr' = wtr; wfd' = wfd; wtd' = wtd; wrm' = wrm;
-                rn' = rn.push(nid); rr' = rr.push(dec.reason); lz' = lz; h_io' = h_io; h_li' = h_li;
-            };
-        };
+  idx = rhoist_index_dirs(inp);
+  ord = rhoist_build_order(inp);
+  lp = loop oi {
+    initial .nr = inp.node_region; initial .vr = inp.val_region;
+    initial .wn: Vec(int) = []; initial .wfr: Vec(int) = []; initial .wtr: Vec(int) = [];
+    initial .wfd: Vec(int) = []; initial .wtd: Vec(int) = []; initial .wrm: Vec(int) = [];
+    initial .rn = idx.r_node; initial .rr = idx.r_reason; initial .lz: Vec(int) = [];
+    initial .h_io = 0; initial .h_li = 0;
+    while oi < ord.len;
+    nid = rhoist_gi(ord, oi, 0); di = rhoist_gi(idx.node_dir, nid, -1);
+    if di >= 0 {
+      dk = rhoist_gi(inp.dir_kind, di, 0);
+      td = if dk == 0 { 0 } else { rhoist_gi(inp.dir_tdepth, di, 0) };
+      lg = if dk == 0 { 0 } else { rhoist_gi(inp.dir_lazy, di, 0) };
+      dec = rhoist_eval_one(inp, nr, vr, nid, td, lg);
+      if dec.status == 0 {
+        os = rhoist_gi(inp.out_s, nid, 0); ol = rhoist_gi(inp.out_l, nid, 0);
+        vr1 = loop j { initial .a = vr; while j < ol;
+        a' = rhoist_si(a, rhoist_gi(inp.node_out, os + j, 0), dec.to_reg); }.a;
+        nr' = rhoist_si(nr, nid, dec.to_reg); vr' = vr1;
+        wn' = wn.push(nid); wfr' = wfr.push(dec.from_reg); wtr' = wtr.push(dec.to_reg);
+        wfd' = wfd.push(dec.from_depth); wtd' = wtd.push(dec.to_depth); wrm' = wrm.push(dec.remapped);
+
+        h_io' = h_io + (if dk == 0 { 1 } else { 0 }); h_li' = h_li + (if dk != 0 { 1 } else { 0 });
+      } else if dec.status == 1 {
+
+        lz' = lz.push(nid);
+      } else {
+
+        rn' = rn.push(nid); rr' = rr.push(dec.reason);
+      };
     };
-    RhoistOut(
-        w_node: lp.wn, w_from_reg: lp.wfr, w_to_reg: lp.wtr, w_from_depth: lp.wfd, w_to_depth: lp.wtd,
-        w_remapped: lp.wrm, r_node: lp.rn, r_reason: lp.rr, lazy_nodes: lp.lz,
-        hoisted_init_once: lp.h_io, hoisted_loop_inv: lp.h_li, node_region_out: lp.nr,
-    )
+  };
+  RhoistOut(
+    w_node: lp.wn, w_from_reg: lp.wfr, w_to_reg: lp.wtr, w_from_depth: lp.wfd, w_to_depth: lp.wtd,
+    w_remapped: lp.wrm, r_node: lp.rn, r_reason: lp.rr, lazy_nodes: lp.lz,
+    hoisted_init_once: lp.h_io, hoisted_loop_inv: lp.h_li, node_region_out: lp.nr,
+  )
 };
 
-// Pre-built real N-node nested-Theta RVSDG fixture with reverse-order directives `[n-1..0]`.
+/// Pre-built real N-node nested-Theta RVSDG fixture with reverse-order directives `[n-1..0]`.
 rhoist_build_bench_input(n: int) -> RhoistInput = {
-    local tot = n + 2; // node 0 = outer Theta, node 1 = inner Theta, nodes 2..n+1 = invariant chain in reg 2
-    local v_len = n + 3; // val 0 = outer param (reg 0), val 1 = mid inv param (reg 1), val 2 = inner inv param (reg 2), val 3..n+2 = node outputs
-    local lp = loop i {
-        initial nk: Vec(int) = []; initial nr: Vec(int) = [];
-        initial ins: Vec(int) = []; initial inl: Vec(int) = []; initial nin: Vec(int) = [];
-        initial ous: Vec(int) = []; initial oul: Vec(int) = []; initial nou: Vec(int) = [];
-        while i < tot;
-        if i == 0 {
-            nk' = nk.push(5); nr' = nr.push(0); ins' = ins.push(nin.len); inl' = inl.push(0); nin' = nin;
-            ous' = ous.push(nou.len); oul' = oul.push(0); nou' = nou;
-        } else if i == 1 {
-            nk' = nk.push(5); nr' = nr.push(1); ins' = ins.push(nin.len); inl' = inl.push(0); nin' = nin;
-            ous' = ous.push(nou.len); oul' = oul.push(0); nou' = nou;
-        } else {
-            local prev_v = if i == 2 { 2 } else { i };
-            nk' = nk.push(1); nr' = nr.push(2);
-            ins' = ins.push(nin.len); inl' = inl.push(2); nin' = nin.push(prev_v).push(2);
-            ous' = ous.push(nou.len); oul' = oul.push(1); nou' = nou.push(i + 1);
-        };
+  tot = n + 2; // node 0 = outer Theta, node 1 = inner Theta, nodes 2..n+1 = invariant chain in reg 2
+  v_len = n + 3;
+  // val 0 = outer param (reg 0), val 1 = mid inv param (reg 1), val 2 = inner inv param (reg 2),
+  // val 3..n+2 = node outputs.
+  lp = loop i {
+    initial .nk: Vec(int) = []; initial .nr: Vec(int) = [];
+    initial .ins: Vec(int) = []; initial .inl: Vec(int) = []; initial .nin: Vec(int) = [];
+    initial .ous: Vec(int) = []; initial .oul: Vec(int) = []; initial .nou: Vec(int) = [];
+    while i < tot;
+    if i == 0 {
+      nk' = nk.push(5); nr' = nr.push(0); ins' = ins.push(nin.len); inl' = inl.push(0);
+      ous' = ous.push(nou.len); oul' = oul.push(0);
+    } else if i == 1 {
+      nk' = nk.push(5); nr' = nr.push(1); ins' = ins.push(nin.len); inl' = inl.push(0);
+      ous' = ous.push(nou.len); oul' = oul.push(0);
+    } else {
+      prev_v = if i == 2 { 2 } else { i };
+      nk' = nk.push(1); nr' = nr.push(2);
+      ins' = ins.push(nin.len); inl' = inl.push(2); nin' = nin.push(prev_v).push(2);
+      ous' = ous.push(nou.len); oul' = oul.push(1); nou' = nou.push(i + 1);
     };
-    local vreg = loop v { initial a: Vec(int) = []; while v < v_len; a' = a.push(if v == 0 { 0 } else if v == 1 { 1 } else { 2 }); }.a;
-    local invm = rhoist_si(rhoist_si(rhoist_fill(v_len, -1), 1, 0), 2, 1);
-    local dirs = loop k {
-        initial dn: Vec(int) = []; initial dk: Vec(int) = []; initial dt: Vec(int) = []; initial dl: Vec(int) = [];
-        while k < n;
-        dn' = dn.push(tot - 1 - k); dk' = dk.push(0); dt' = dt.push(0); dl' = dl.push(0);
-    };
-    RhoistInput(
-        n_len: tot, r_len: 3, reg_kind: [0, 2, 2], reg_parent: [-1, 0, 1], reg_owner: [-1, 0, 1],
-        loop_depth: [0, 1, 2], in_cond: [0, 0, 0], in_crypto: [0, 0, 0],
-        node_kind: lp.nk, node_region: lp.nr, node_secret: rhoist_fill(tot, 0), node_impure: rhoist_fill(tot, 0),
-        node_fallible: rhoist_fill(tot, 0), node_discharged: rhoist_fill(tot, 0), theta_nonzero: rhoist_fill(tot, 1),
-        in_s: lp.ins, in_l: lp.inl, node_in: lp.nin, out_s: lp.ous, out_l: lp.oul, node_out: lp.nou,
-        val_region: vreg, inv_param_map: invm, dir_node: dirs.dn, dir_kind: dirs.dk, dir_tdepth: dirs.dt, dir_lazy: dirs.dl,
-    )
+  };
+  vreg = loop v { initial .a: Vec(int) = []; while v < v_len;
+  a' = a.push(if v == 0 { 0 } else if v == 1 { 1 } else { 2 }); }.a;
+  invm = rhoist_si(rhoist_si(rhoist_fill(v_len, -1), 1, 0), 2, 1);
+  dirs = loop k {
+    initial .dn: Vec(int) = []; initial .dk: Vec(int) = []; initial .dt: Vec(int) = [];
+    initial .dl: Vec(int) = [];
+    while k < n;
+    dn' = dn.push(tot - 1 - k); dk' = dk.push(0); dt' = dt.push(0); dl' = dl.push(0);
+  };
+  RhoistInput(
+    n_len: tot, r_len: 3, reg_kind: [0, 2, 2], reg_parent: [-1, 0, 1], reg_owner: [-1, 0, 1],
+    loop_depth: [0, 1, 2], in_cond: [0, 0, 0], in_crypto: [0, 0, 0],
+    node_kind: lp.nk, node_region: lp.nr, node_secret: rhoist_fill(tot, 0), node_impure: rhoist_fill(tot, 0),
+    node_fallible: rhoist_fill(tot, 0), node_discharged: rhoist_fill(tot, 0), theta_nonzero: rhoist_fill(tot,
+      1),
+    in_s: lp.ins, in_l: lp.inl, node_in: lp.nin, out_s: lp.ous, out_l: lp.oul, node_out: lp.nou,
+    val_region: vreg, inv_param_map: invm, dir_node: dirs.dn, dir_kind: dirs.dk, dir_tdepth: dirs.dt,
+      dir_lazy: dirs.dl,
+  )
 };
 
-// Executes the REAL `rhoist_pass` end-to-end (region preorder + Kahn topo + hoisting) on prebuilt fixture.
+/// Executes the REAL `rhoist_pass` end-to-end (region preorder + Kahn topo + hoisting) on prebuilt fixture.
 rhoist_bench_pass(inp: RhoistInput) -> int = {
-    local out = rhoist_pass(inp);
-    if out.hoisted_init_once == inp.dir_node.len && out.r_node.len == 0 { out.hoisted_init_once + out.w_node.len } else { -1 }
+  out = rhoist_pass(inp);
+  if out.hoisted_init_once == inp.dir_node.len
+    && out.r_node.len == 0 { out.hoisted_init_once + out.w_node.len } else { -1 }
 };
 
 main() -> int = rhoist_bench_pass(rhoist_build_bench_input(16));

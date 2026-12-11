@@ -1,252 +1,340 @@
-// Archive limits, error taxonomy, ZipSlip path normalizer, O(1) magic detectors, exact 64-bit
-// FNV-1a / ECMA-182 CRC-64, and O(log K) Map `ArchiveIndex` (`zed/bootstrap_full/rt/codec_archive.zed`,
-// `PortCaps = []`), matching `crates/zed-rt/src/codec_archive.rs`.
+//! Archive limits, error taxonomy, ZipSlip path normalizer, O(1) magic detectors, exact 64-bit FNV-1a /
+//! ECMA-182 CRC-64, and O(log K) Map `ArchiveIndex` (`zed/bootstrap_full/rt/codec_archive.zed`,
+//! `PortCaps = []`), matching `crates/zed-rt/src/codec_archive.rs`.
 
+/// Error status code (`0`) indicating `ok` in the unified archive codec facade.
 arc_err_ok() -> int = 0;
+
+/// Error status code (`1`) indicating `corrupt` in the unified archive codec facade.
 arc_err_corrupt() -> int = 1;
+
+/// Error status code (`2`) indicating `truncated` in the unified archive codec facade.
 arc_err_truncated() -> int = 2;
+
+/// Error status code (`3`) indicating `checksum` in the unified archive codec facade.
 arc_err_checksum() -> int = 3;
+
+/// Error status code (`4`) indicating `output limit` in the unified archive codec facade.
 arc_err_output_limit() -> int = 4;
+
+/// Error status code (`5`) indicating `ratio` in the unified archive codec facade.
 arc_err_ratio() -> int = 5;
+
+/// Error status code (`6`) indicating `entry limit` in the unified archive codec facade.
 arc_err_entry_limit() -> int = 6;
+
+/// Error status code (`7`) indicating `unsafe path` in the unified archive codec facade.
 arc_err_unsafe_path() -> int = 7;
+
+/// Error status code (`8`) indicating `encrypted` in the unified archive codec facade.
 arc_err_encrypted() -> int = 8;
+
+/// Error status code (`9`) indicating `unsupported` in the unified archive codec facade.
 arc_err_unsupported() -> int = 9;
+
+/// Error status code (`10`) indicating `not found` in the unified archive codec facade.
 arc_err_not_found() -> int = 10;
 
+/// Returns constant `comp none` (`0`) for the unified archive codec facade.
 arc_comp_none() -> int = 0;
+
+/// Returns constant `comp gzip` (`1`) for the unified archive codec facade.
 arc_comp_gzip() -> int = 1;
+
+/// Returns constant `comp bzip2` (`2`) for the unified archive codec facade.
 arc_comp_bzip2() -> int = 2;
+
+/// Returns constant `comp xz` (`3`) for the unified archive codec facade.
 arc_comp_xz() -> int = 3;
 
+/// Symbolic constant (`0`) for `fmt unknown` in the unified archive codec facade.
 arc_fmt_unknown() -> int = 0;
+
+/// Symbolic constant (`1`) for `fmt tar` in the unified archive codec facade.
 arc_fmt_tar() -> int = 1;
+
+/// Symbolic constant (`2`) for `fmt zip` in the unified archive codec facade.
 arc_fmt_zip() -> int = 2;
+
+/// Symbolic constant (`3`) for `fmt rar4` in the unified archive codec facade.
 arc_fmt_rar4() -> int = 3;
+
+/// Symbolic constant (`4`) for `fmt rar5` in the unified archive codec facade.
 arc_fmt_rar5() -> int = 4;
+
+/// Symbolic constant (`5`) for `fmt tar gzip` in the unified archive codec facade.
 arc_fmt_tar_gzip() -> int = 5;
+
+/// Symbolic constant (`6`) for `fmt tar bzip2` in the unified archive codec facade.
 arc_fmt_tar_bzip2() -> int = 6;
+
+/// Symbolic constant (`7`) for `fmt tar xz` in the unified archive codec facade.
 arc_fmt_tar_xz() -> int = 7;
 
+/// Data record for the archive codec (`ArcLimits`).
 struct ArcLimits { max_uncompressed_bytes: int, max_entry_count: int, max_compression_ratio: int }
+
+/// Data record for the archive codec carrying arc hash64 (`lo`, `hi`, `lo`, `hi`).
 struct ArcHash64 { lo: int, hi: int }
+
+/// Data record for the DEFLATE/CRC-32 carrying arc cd crc64 (`lo`, `hi`, `err`, `path`).
 struct ArcCdCrc64 { lo: int, hi: int }
+
+/// Data record for the archive codec carrying arc norm path (`err`, `path`, `mask`, `entries`).
 struct ArcNormPath { err: int, path: Vec(int) }
-struct ArcIndex {
-    mask: int,
-    entries: Map(Vec(int), int),
-}
 
-local ar_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+/// Data record for the archive codec carrying arc index (`mask`, `entries`, `v`, `i`).
+struct ArcIndex { mask: int, entries: Map(Vec(int), int) }
 
-local ar_is_alpha(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+local ar_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
+  v[i] else #outOfBounds -> fb
+};
 
-arc_limits_default() -> ArcLimits =
-    ArcLimits(max_uncompressed_bytes: 67108864, max_entry_count: 65536, max_compression_ratio: 100);
+local ar_is_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+
+/// Initializes a fresh `limits default` state for the unified archive codec facade returning [ArcLimits].
+arc_limits_default() -> ArcLimits = ArcLimits(
+  max_uncompressed_bytes: 67108864,
+  max_entry_count: 65536,
+  max_compression_ratio: 100,
+);
 
 /// Enforces `max_uncompressed_bytes` and `max_compression_ratio` (applied above 16 KiB); `0` = ok.
-arc_check_output(lim: ArcLimits, comp_len: int, uncomp_len: int) -> int =
-    if uncomp_len > lim.max_uncompressed_bytes {
-        arc_err_output_limit()
-    } else if lim.max_compression_ratio > 0 && uncomp_len > 16384 {
-        local d = if comp_len > 0 { comp_len } else { 1 };
-        local cap_d = (9223372036854775807 div lim.max_compression_ratio) else #divByZero -> 0;
-        if d <= cap_d && uncomp_len > d * lim.max_compression_ratio { arc_err_ratio() } else { 0 }
-    } else { 0 };
+arc_check_output(lim: ArcLimits, comp_len: int, uncomp_len: int) -> int = if uncomp_len
+  > lim.max_uncompressed_bytes { arc_err_output_limit() } else if lim.max_compression_ratio > 0
+  && uncomp_len > 16384 {
+  d = if comp_len > 0 { comp_len } else { 1 };
+  cap_d = 9223372036854775807 div lim.max_compression_ratio else #divByZero -> 0;
+  if d <= cap_d && uncomp_len > d * lim.max_compression_ratio { arc_err_ratio() } else { 0 }
+} else { 0 };
 
-arc_check_entries(lim: ArcLimits, count: int) -> int =
-    if count > lim.max_entry_count { arc_err_entry_limit() } else { 0 };
+/// Executes `check entries` on [lim], [count] in the unified archive codec facade returning `int`.
+arc_check_entries(lim: ArcLimits, count: int) -> int = if count > lim.max_entry_count {
+  arc_err_entry_limit()
+} else { 0 };
 
 // --- 1. ZipSlip Path Normalization & Exact 64-Bit FNV-1a ---
 
 /// ZipSlip path normalizer: rejects empty, leading `/`, NUL, `\`, `..`, and Windows drive prefixes.
-arc_normalize_path(raw: Vec(int)) -> ArcNormPath = {
-    local bad0 = raw.len == 0 || ar_get(raw, 0, 0) == 47;
-    local bad_ch = loop i {
-        while i < raw.len;
-        initial b = bad0;
-        local c = ar_get(raw, i, 0);
-        b' = b || c == 0 || c == 92;
-    }.b;
-    if bad_ch { ArcNormPath(err: arc_err_unsafe_path(), path: []) } else {
-        local lp = loop {
-            initial pos = 0; initial out: Vec(int) = []; initial parts = 0; initial err = 0;
-            while pos < raw.len && err == 0;
-            local nxt = loop { initial k = pos; while k < raw.len && ar_get(raw, k, 0) != 47; k' = k + 1; }.k;
-            local slen = nxt - pos;
-            local is_dot = slen == 1 && ar_get(raw, pos, 0) == 46;
-            local is_dd = slen == 2 && ar_get(raw, pos, 0) == 46 && ar_get(raw, pos + 1, 0) == 46;
-            local is_drv = parts == 0 && slen >= 2
-                && ar_is_alpha(ar_get(raw, pos, 0)) && ar_get(raw, pos + 1, 0) == 58;
-            if is_dd || is_drv { pos' = raw.len; out' = out; parts' = parts; err' = arc_err_unsafe_path(); }
-            else if slen == 0 || is_dot { pos' = nxt + 1; out' = out; parts' = parts; err' = 0; }
-            else {
-                local o1 = if parts > 0 { out.push(47) } else { out };
-                local o2 = loop k { while k < slen; initial t = o1; t' = t.push(ar_get(raw, pos + k, 0)); }.t;
-                pos' = nxt + 1; out' = o2; parts' = parts + 1; err' = 0;
-            }
-        };
-        if lp.err != 0 || lp.parts == 0 {
-            ArcNormPath(err: arc_err_unsafe_path(), path: [])
-        } else {
-            ArcNormPath(err: 0, path: lp.out)
-        }
+arc_normalize_path(raw: Vec(int)) -> ArcNormPath {
+  bad0 = raw.len == 0 || ar_get(raw, 0, 0) == 47;
+  bad_ch = loop i {
+    while i < raw.len;
+    initial .b = bad0;
+    c = ar_get(raw, i, 0);
+    b' = b || c == 0 || c == 92;
+  }.b;
+  if bad_ch { ArcNormPath(err: arc_err_unsafe_path(), path: []) } else {
+    lp = loop {
+      initial .pos = 0;
+      initial .out: Vec(int) = [];
+      initial .parts = 0;
+      initial .err = 0;
+      while pos < raw.len && err == 0;
+      nxt = loop {
+        initial .k = pos;
+        while k < raw.len && ar_get(raw, k, 0) != 47;
+        k' = k + 1;
+      }.k;
+      slen = nxt - pos;
+      is_dot = slen == 1 && ar_get(raw, pos, 0) == 46;
+      is_dd = slen == 2 && ar_get(raw, pos, 0) == 46 && ar_get(raw, pos + 1, 0) == 46;
+      is_drv = parts == 0 && slen >= 2 && ar_is_alpha(ar_get(raw, pos, 0)) && ar_get(raw, pos + 1, 0) == 58;
+      if is_dd || is_drv {
+        pos' = raw.len;
+        err' = arc_err_unsafe_path();
+      } else if slen == 0 || is_dot {
+        pos' = nxt + 1;
+        err' = 0;
+      } else {
+        o1 = if parts > 0 { out.push(47) } else { out };
+        o2 = loop k {
+          while k < slen;
+          initial .t = o1;
+          t' = t.push(ar_get(raw, pos + k, 0));
+        }.t;
+        pos' = nxt + 1;
+        out' = o2;
+        parts' = parts + 1;
+        err' = 0;
+      }
+    };
+    if lp.err != 0 || lp.parts == 0 { ArcNormPath(err: arc_err_unsafe_path(), path: []) } else {
+      ArcNormPath(err: 0, path: lp.out)
     }
-};
+  }
+}
 
-// Overflow-free exact 64-bit FNV-1a (`0xcbf29ce484222325`, prime `0x0100000001b3`).
-arc_fnv1a_64(bytes: Vec(int)) -> ArcHash64 = {
-    local fin = loop i {
-        while i < bytes.len;
-        initial lo = 2216829733; initial hi = 3421674724;
-        local lx = bitXor(lo, ar_get(bytes, i, 0));
-        local lr = lx * 435;
-        local nlo = bitAnd(lr, 4294967295);
-        local carry = lr div 4294967296;
-        local hr = hi * 435 + carry + bitAnd(lx, 16777215) * 256;
-        lo' = nlo; hi' = bitAnd(hr, 4294967295);
-    };
-    ArcHash64(lo: fin.lo, hi: fin.hi)
-};
+/// Overflow-free exact 64-bit FNV-1a (`0xcbf29ce484222325`, prime `0x0100000001b3`).
+arc_fnv1a_64(bytes: Vec(int)) -> ArcHash64 {
+  fin = loop i {
+    while i < bytes.len;
+    initial .lo = 2216829733;
+    initial .hi = 3421674724;
+    lx = bitXor(lo, ar_get(bytes, i, 0));
+    lr = lx * 435;
+    nlo = bitAnd(lr, 4294967295);
+    carry = lr div 4294967296;
+    hr = hi * 435 + carry + bitAnd(lx, 16777215) * 256;
+    lo' = nlo;
+    hi' = bitAnd(hr, 4294967295);
+  };
+  ArcHash64(lo: fin.lo, hi: fin.hi)
+}
 
-// Exact ECMA-182 reflected CRC-64 (poly 0xC96C5795D7870F42 => hi=3379320725, lo=3615952706).
-arc_cd_crc64_xz(data: Vec(int)) -> ArcCdCrc64 = {
-    local tbl = loop i {
-        while i < 256;
-        initial tlo: Vec(int) = [];
-        initial thi: Vec(int) = [];
-        local c = loop j {
-            while j < 8;
-            initial lo = i;
-            initial hi = 0;
-            local odd = bitAnd(lo, 1) != 0;
-            local nlo = (lo div 2) + bitAnd(hi, 1) * 2147483648;
-            local nhi = hi div 2;
-            lo' = if odd { bitXor(nlo, 3615952706) } else { nlo };
-            hi' = if odd { bitXor(nhi, 3379320725) } else { nhi };
-        };
-        tlo' = tlo.push(c.lo);
-        thi' = thi.push(c.hi);
+/// Exact ECMA-182 reflected CRC-64 (poly 0xC96C5795D7870F42 => hi=3379320725, lo=3615952706).
+arc_cd_crc64_xz(data: Vec(int)) -> ArcCdCrc64 {
+  tbl = loop i {
+    while i < 256;
+    initial .tlo: Vec(int) = [];
+    initial .thi: Vec(int) = [];
+    c = loop j {
+      while j < 8;
+      initial .lo = i;
+      initial .hi = 0;
+      odd = bitAnd(lo, 1) != 0;
+      nlo = lo div 2 + bitAnd(hi, 1) * 2147483648;
+      nhi = hi div 2;
+      lo' = if odd { bitXor(nlo, 3615952706) } else { nlo };
+      hi' = if odd { bitXor(nhi, 3379320725) } else { nhi };
     };
-    local fin = loop i {
-        while i < data.len;
-        initial lo = 4294967295;
-        initial hi = 4294967295;
-        local idx = bitAnd(bitXor(lo, ar_get(data, i, 0)), 255);
-        local slo = (lo div 256) + bitAnd(hi, 255) * 16777216;
-        local shi = hi div 256;
-        lo' = bitXor(ar_get(tbl.tlo, idx, 0), slo);
-        hi' = bitXor(ar_get(tbl.thi, idx, 0), shi);
-    };
-    ArcCdCrc64(lo: bitXor(fin.lo, 4294967295), hi: bitXor(fin.hi, 4294967295))
-};
+    tlo' = tlo.push(c.lo);
+    thi' = thi.push(c.hi);
+  };
+  fin = loop i {
+    while i < data.len;
+    initial .lo = 4294967295;
+    initial .hi = 4294967295;
+    idx = bitAnd(bitXor(lo, ar_get(data, i, 0)), 255);
+    slo = lo div 256 + bitAnd(hi, 255) * 16777216;
+    shi = hi div 256;
+    lo' = bitXor(ar_get(tbl.tlo, idx, 0), slo);
+    hi' = bitXor(ar_get(tbl.thi, idx, 0), shi);
+  };
+  ArcCdCrc64(lo: bitXor(fin.lo, 4294967295), hi: bitXor(fin.hi, 4294967295))
+}
 
 // --- 2. O(1) Zero-Alloc Magic Detectors ---
 
 /// O(1) zero-alloc compression magic sniffer returning `0=none, 1=gzip, 2=bzip2, 3=xz`.
-arc_detect_compression(data: Vec(int)) -> int =
-    if data.len >= 2 && ar_get(data, 0, 0) == 31 && ar_get(data, 1, 0) == 139 {
-        arc_comp_gzip()
-    } else if data.len >= 4 && ar_get(data, 0, 0) == 66 && ar_get(data, 1, 0) == 90
-        && ar_get(data, 2, 0) == 104 && ar_get(data, 3, 0) >= 49 && ar_get(data, 3, 0) <= 57
-    {
-        arc_comp_bzip2()
-    } else if data.len >= 6 && ar_get(data, 0, 0) == 253 && ar_get(data, 1, 0) == 55
-        && ar_get(data, 2, 0) == 122 && ar_get(data, 3, 0) == 88 && ar_get(data, 4, 0) == 90 && ar_get(data, 5, 0) == 0
-    {
-        arc_comp_xz()
-    } else {
-        arc_comp_none()
-    };
+arc_detect_compression(data: Vec(int)) -> int = if data.len >= 2
+  && ar_get(data, 0, 0) == 31
+  && ar_get(data, 1, 0) == 139 { arc_comp_gzip() } else if data.len >= 4
+  && ar_get(data, 0, 0) == 66
+  && ar_get(data, 1, 0) == 90
+  && ar_get(data, 2, 0) == 104
+  && ar_get(data, 3, 0) >= 49
+  && ar_get(data, 3, 0) <= 57 { arc_comp_bzip2() } else if data.len >= 6
+  && ar_get(data, 0, 0) == 253
+  && ar_get(data, 1, 0) == 55
+  && ar_get(data, 2, 0) == 122
+  && ar_get(data, 3, 0) == 88
+  && ar_get(data, 4, 0) == 90
+  && ar_get(data, 5, 0) == 0 { arc_comp_xz() } else { arc_comp_none() };
 
 /// O(1) zero-alloc archive/wrapper sniffer (`0=unknown, 1=tar, 2=zip, 3=rar4, 4=rar5, 5..7=tar.*`).
-arc_detect_archive(data: Vec(int)) -> int =
-    if data.len >= 8 && ar_get(data, 0, 0) == 82 && ar_get(data, 1, 0) == 97 && ar_get(data, 2, 0) == 114
-        && ar_get(data, 3, 0) == 33 && ar_get(data, 4, 0) == 26 && ar_get(data, 5, 0) == 7
-        && ar_get(data, 6, 0) == 1 && ar_get(data, 7, 0) == 0
-    {
-        arc_fmt_rar5()
-    } else if data.len >= 7 && ar_get(data, 0, 0) == 82 && ar_get(data, 1, 0) == 97 && ar_get(data, 2, 0) == 114
-        && ar_get(data, 3, 0) == 33 && ar_get(data, 4, 0) == 26 && ar_get(data, 5, 0) == 7 && ar_get(data, 6, 0) == 0
-    {
-        arc_fmt_rar4()
-    } else if data.len >= 4 && ar_get(data, 0, 0) == 80 && ar_get(data, 1, 0) == 75
-        && ((ar_get(data, 2, 0) == 3 && ar_get(data, 3, 0) == 4)
-            || (ar_get(data, 2, 0) == 5 && ar_get(data, 3, 0) == 6))
-    {
-        arc_fmt_zip()
-    } else {
-        local ck = arc_detect_compression(data);
-        if ck == arc_comp_gzip() {
-            arc_fmt_tar_gzip()
-        } else if ck == arc_comp_bzip2() {
-            arc_fmt_tar_bzip2()
-        } else if ck == arc_comp_xz() {
-            arc_fmt_tar_xz()
-        } else if data.len >= 512 && ar_get(data, 257, 0) == 117 && ar_get(data, 258, 0) == 115
-            && ar_get(data, 259, 0) == 116 && ar_get(data, 260, 0) == 97 && ar_get(data, 261, 0) == 114
-        {
-            arc_fmt_tar()
-        } else {
-            arc_fmt_unknown()
-        }
-    };
+arc_detect_archive(data: Vec(int)) -> int = if data.len >= 8
+  && ar_get(data, 0, 0) == 82
+  && ar_get(data, 1, 0) == 97
+  && ar_get(data, 2, 0) == 114
+  && ar_get(data, 3, 0) == 33
+  && ar_get(data, 4, 0) == 26
+  && ar_get(data, 5, 0) == 7
+  && ar_get(data, 6, 0) == 1
+  && ar_get(data, 7, 0) == 0 { arc_fmt_rar5() } else if data.len >= 7
+  && ar_get(data, 0, 0) == 82
+  && ar_get(data, 1, 0) == 97
+  && ar_get(data, 2, 0) == 114
+  && ar_get(data, 3, 0) == 33
+  && ar_get(data, 4, 0) == 26
+  && ar_get(data, 5, 0) == 7
+  && ar_get(data, 6, 0) == 0 { arc_fmt_rar4() } else if data.len >= 4
+  && ar_get(data, 0, 0) == 80
+  && ar_get(data, 1, 0) == 75
+  && (ar_get(data, 2, 0) == 3 && ar_get(data, 3, 0) == 4
+    || ar_get(data, 2, 0) == 5 && ar_get(data, 3, 0) == 6) { arc_fmt_zip() } else {
+  ck = arc_detect_compression(data);
+  if ck == arc_comp_gzip() { arc_fmt_tar_gzip() } else if ck == arc_comp_bzip2() {
+    arc_fmt_tar_bzip2()
+  } else if ck == arc_comp_xz() { arc_fmt_tar_xz() } else if data.len >= 512
+    && ar_get(data, 257, 0) == 117
+    && ar_get(data, 258, 0) == 115
+    && ar_get(data, 259, 0) == 116
+    && ar_get(data, 260, 0) == 97
+    && ar_get(data, 261, 0) == 114 { arc_fmt_tar() } else { arc_fmt_unknown() }
+};
 
 // --- 3. Collision-Proof O(log K) Persistent-Map `ArchiveIndex` ---
 
-arc_index_build(paths: Vec(Vec(int))) -> ArcIndex = {
-    local empty_v: Vec(int) = [];
-    local empty_m: Map(Vec(int), int) = Map();
-    local m = loop i {
-        while i < paths.len;
-        initial cur = empty_m;
-        local raw = paths[i] else #outOfBounds -> empty_v;
-        cur' = cur.set(raw, i + 1);
-    }.cur;
-    ArcIndex(mask: 1, entries: m)
+/// Executes `index build` on [paths] in the unified archive codec facade.
+arc_index_build(paths: Vec(Vec(int))) -> ArcIndex {
+  empty_v: Vec(int) = [];
+  empty_m: Map(Vec(int), int) = Map();
+  m = loop i {
+    while i < paths.len;
+    initial .cur = empty_m;
+    raw = paths[i] else #outOfBounds -> empty_v;
+    cur' = cur.set(raw, i + 1);
+  }.cur;
+  ArcIndex(mask: 1, entries: m)
+}
+
+/// Strictly zero-alloc exact-match O(log K) lookup (adversarial-flood proof). Returns entry index + 1 (`>=
+/// 1`)
+/// on exact hit, `0` on miss, `-2` on invalid sentinel.
+arc_index_lookup_o1(idx: ArcIndex, query: Vec(int)) -> int = if idx.mask != 1 { -2 } else {
+  idx.entries[query] else #notFound -> 0
 };
 
-// Strictly zero-alloc exact-match O(log K) lookup (adversarial-flood proof).
-// Returns entry index + 1 (`>= 1`) on exact hit, `0` on miss, `-2` on invalid sentinel.
-arc_index_lookup_o1(idx: ArcIndex, query: Vec(int)) -> int =
-    if idx.mask != 1 { -2 } else { idx.entries[query] else #notFound -> 0 };
-
-// Tail-recursive O(log K) batch lookup harness for hardware-PMU scaling.
+/// Tail-recursive O(log K) batch lookup harness for hardware-PMU scaling.
 local ar_bench_lookup_step(
-    idx: ArcIndex, q_a: Vec(int), q_b: Vec(int), q_miss: Vec(int), rem: int, acc: int,
-) -> int =
-    if rem <= 0 {
-        acc
-    } else {
-        local h1 = arc_index_lookup_o1(idx, q_a);
-        local h2 = arc_index_lookup_o1(idx, q_b);
-        local h3 = arc_index_lookup_o1(idx, q_miss);
-        ar_bench_lookup_step(idx, q_a, q_b, q_miss, rem - 1, acc + h1 + h2 + h3)
-    };
+  idx: ArcIndex,
+  q_a: Vec(int),
+  q_b: Vec(int),
+  q_miss: Vec(int),
+  rem: int,
+  acc: int,
+) -> int = if rem <= 0 { acc } else {
+  h1 = arc_index_lookup_o1(idx, q_a);
+  h2 = arc_index_lookup_o1(idx, q_b);
+  h3 = arc_index_lookup_o1(idx, q_miss);
+  ar_bench_lookup_step(idx, q_a, q_b, q_miss, rem - 1, acc + h1 + h2 + h3)
+};
 
+/// Benchmark entrypoint exercising `bench index lookup o1` on [idx] in the unified archive codec facade.
 arc_bench_index_lookup_o1(
-    idx: ArcIndex, q_a: Vec(int), q_b: Vec(int), q_miss: Vec(int), reps: int,
+  idx: ArcIndex,
+  q_a: Vec(int),
+  q_b: Vec(int),
+  q_miss: Vec(int),
+  reps: int,
 ) -> int = ar_bench_lookup_step(idx, q_a, q_b, q_miss, reps, 0);
 
-arc_self_check() -> int = {
-    local p1 = [100, 105, 114, 47, 97, 46, 116, 120, 116];
-    local p2 = [100, 105, 114, 47, 98, 46, 116, 120, 116];
-    local p3 = [109, 105, 115, 115, 105, 110, 103];
-    local idx = arc_index_build([p1, p2]);
-    local r1 = arc_index_lookup_o1(idx, p1);
-    local r2 = arc_index_lookup_o1(idx, p2);
-    local r3 = arc_index_lookup_o1(idx, p3);
-    local n1 = arc_normalize_path([46, 47, 97, 47, 98, 47]);
-    local n_bad = arc_normalize_path([46, 46, 47, 97]);
-    local d_gz = arc_detect_compression([31, 139, 8, 0]);
-    local d_tgz = arc_detect_archive([31, 139, 8, 0]);
-    local d_zip = arc_detect_archive([80, 75, 3, 4, 20]);
-    local d_bad_zip = arc_detect_archive([80, 75, 7, 8, 20]);
-    local c64 = arc_cd_crc64_xz([49, 50, 51, 52, 53, 54, 55, 56, 57]);
-    if r1 == 1 && r2 == 2 && r3 == 0 && n1.err == 0 && n_bad.err == arc_err_unsafe_path()
-        && d_gz == arc_comp_gzip() && d_tgz == arc_fmt_tar_gzip()
-        && d_zip == arc_fmt_zip() && d_bad_zip == arc_fmt_unknown()
-        && c64.hi == 2573060539 && c64.lo == 3742972410
-    { 42 } else { 0 }
-};
+/// Runs the standalone self-check suite for the unified archive codec facade returning `int`.
+arc_self_check() -> int {
+  p1 = [100, 105, 114, 47, 97, 46, 116, 120, 116];
+  p2 = [100, 105, 114, 47, 98, 46, 116, 120, 116];
+  p3 = [109, 105, 115, 115, 105, 110, 103];
+  idx = arc_index_build([p1, p2]);
+  r1 = arc_index_lookup_o1(idx, p1);
+  r2 = arc_index_lookup_o1(idx, p2);
+  r3 = arc_index_lookup_o1(idx, p3);
+  n1 = arc_normalize_path([46, 47, 97, 47, 98, 47]);
+  n_bad = arc_normalize_path([46, 46, 47, 97]);
+  d_gz = arc_detect_compression([31, 139, 8, 0]);
+  d_tgz = arc_detect_archive([31, 139, 8, 0]);
+  d_zip = arc_detect_archive([80, 75, 3, 4, 20]);
+  d_bad_zip = arc_detect_archive([80, 75, 7, 8, 20]);
+  c64 = arc_cd_crc64_xz([49, 50, 51, 52, 53, 54, 55, 56, 57]);
+  if r1 == 1
+    && r2 == 2
+    && r3 == 0
+    && n1.err == 0
+    && n_bad.err == arc_err_unsafe_path()
+    && d_gz == arc_comp_gzip()
+    && d_tgz == arc_fmt_tar_gzip()
+    && d_zip == arc_fmt_zip()
+    && d_bad_zip == arc_fmt_unknown()
+    && c64.hi == 2573060539
+    && c64.lo == 3742972410 { 42 } else { 0 }
+}

@@ -16,13 +16,14 @@ use zed_codegen::{
     emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, format_source_verified, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, format_source_verified_with_mode, format_source_with_mode,
+    inspect_elf64, verify_differential_with_mode,
 };
 use zed_intern::{Interner, SymId};
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 pub type TestRes = Result<(), Box<dyn Error>>;
 
@@ -145,16 +146,16 @@ pub fn verify_zed_parse_and_format(label: &str, src: &str, check_loc: bool) -> T
         assert!(loc <= 500, "`{label}` has {loc} LOC (> 500 limit)");
     }
     let mut p_int = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut p_int);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut p_int, SyntaxMode::DotAssign);
     assert!(
         parsed.errors.is_empty(),
         "parse errors in `{label}`: {:?}",
         parsed.errors
     );
-    let fmt1 = format_source_verified(label, src)
+    let fmt1 = format_source_verified_with_mode(label, src, SyntaxMode::DotAssign)
         .map_err(|e| format!("format_source_verified failed for `{label}`: {e}"))?
         .formatted;
-    let fmt2 = format_source(label, &fmt1)
+    let fmt2 = format_source_with_mode(label, &fmt1, SyntaxMode::DotAssign)
         .map_err(|e| format!("second format_source failed for `{label}`: {e}"))?
         .formatted;
     assert_eq!(fmt1, fmt2, "formatter not idempotent on `{label}`");
@@ -164,9 +165,8 @@ pub fn verify_zed_parse_and_format(label: &str, src: &str, check_loc: bool) -> T
 pub fn verify_zed_source_clean(label: &str, src: &str, check_loc: bool) -> TestRes {
     verify_zed_parse_and_format(label, src, check_loc)?;
     let mut c_int = Interner::new();
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
     let checked =
-        check_module_source_with_config(FileId(0), src, &mut c_int, CheckConfig::UNIFORM_BLOCKS);
+        check_module_source_with_config(FileId(0), src, &mut c_int, CheckConfig::DOT_ASSIGN);
     assert!(
         checked.2.diags.is_empty(),
         "zed-check diagnostics in `{label}`: {:?}",
@@ -176,7 +176,8 @@ pub fn verify_zed_source_clean(label: &str, src: &str, check_loc: bool) -> TestR
 }
 
 pub fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "compile errors in `{name}`:\n{}",
@@ -306,7 +307,7 @@ pub fn assert_4way_and_elf_audit(
         strip_aot: enforce_1mb,
         ..OracleConfig::default()
     };
-    let rep = verify_differential(tag, full_src, &cfg)?;
+    let rep = verify_differential_with_mode(tag, full_src, &cfg, SyntaxMode::DotAssign)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);

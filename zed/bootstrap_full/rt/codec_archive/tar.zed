@@ -1,43 +1,56 @@
-// POSIX `ustar` / PAX (`x`/`g`) / GNU (`L`) / legacy V7 TAR container codec
-// (`zed/bootstrap_full/rt/codec_archive/tar.zed`, `PortCaps = []`): unsigned/signed header checksums,
-// 63-bit base-256 & octal sizes, strict PAX `len key=value\n`, ZipSlip, and truncation rejection.
+//! POSIX `ustar` / PAX (`x`/`g`) / GNU (`L`) / legacy V7 TAR container codec
+//! (`zed/bootstrap_full/rt/codec_archive/tar.zed`, `PortCaps = []`): unsigned/signed header checksums,
+//! 63-bit base-256 & octal sizes, strict PAX `len key=value\n`, ZipSlip, and truncation rejection.
 
+/// Error status code (`0`) indicating `ok` in the POSIX/PAX tar archive codec.
 arc_tar_err_ok() -> int = 0;
+/// Error status code (`1`) indicating `corrupt` in the POSIX/PAX tar archive codec.
 arc_tar_err_corrupt() -> int = 1;
+/// Error status code (`2`) indicating `truncated` in the POSIX/PAX tar archive codec.
 arc_tar_err_truncated() -> int = 2;
+/// Error status code (`3`) indicating `checksum` in the POSIX/PAX tar archive codec.
 arc_tar_err_checksum() -> int = 3;
+/// Error status code (`4`) indicating `output limit` in the POSIX/PAX tar archive codec.
 arc_tar_err_output_limit() -> int = 4;
+/// Error status code (`5`) indicating `ratio` in the POSIX/PAX tar archive codec.
 arc_tar_err_ratio() -> int = 5;
+/// Error status code (`6`) indicating `entry limit` in the POSIX/PAX tar archive codec.
 arc_tar_err_entry_limit() -> int = 6;
+/// Error status code (`7`) indicating `unsafe path` in the POSIX/PAX tar archive codec.
 arc_tar_err_unsafe_path() -> int = 7;
 
+/// Data record for the TAR archive carrying arc tar entry (`path`, `kind`, `data_start`, `data_len`).
 struct ArcTarEntry { path: Vec(int), kind: int, data_start: int, data_len: int, data: Vec(int) }
+/// Data record for the TAR archive carrying arc tar res (`err`, `entries`, `err`, `val`).
 struct ArcTarRes { err: int, entries: Vec(ArcTarEntry) }
+/// Data record for the TAR archive carrying arc tar num (`err`, `val`, `err`, `path`).
 struct ArcTarNum { err: int, val: int }
+/// Data record for the TAR archive carrying arc tar path (`err`, `path`, `err`, `has_path`).
 struct ArcTarPath { err: int, path: Vec(int) }
+/// Data record for the TAR archive carrying arc tar pax (`err`, `has_path`, `path`, `has_size`).
 struct ArcTarPax { err: int, has_path: bool, path: Vec(int), has_size: bool, size: int }
 
 local tar_get(v: Vec(int), i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
+  if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
 
 local tar_set(v: Vec(int), i: int, val: int) -> Vec(int) =
-    v.set(i, val) else #outOfBounds -> v;
+  v.set(i, val) else #outOfBounds -> v;
 
 local tar_fill(n: int, val: int) -> Vec(int) =
-    loop i { while i < n; initial o: Vec(int) = []; o' = o.push(val); }.o;
+  loop i { while i < n; initial .o: Vec(int) = []; o' = o.push(val); }.o;
 
 local tar_slice(v: Vec(int), s: int, e: int) -> Vec(int) =
-    loop i { while i < e - s; initial o: Vec(int) = []; o' = o.push(tar_get(v, s + i, 0)); }.o;
+  loop i { while i < e - s; initial .o: Vec(int) = []; o' = o.push(tar_get(v, s + i, 0)); }.o;
 
 local tar_append(a: Vec(int), b: Vec(int)) -> Vec(int) =
-    loop i { while i < b.len; initial o = a; o' = o.push(tar_get(b, i, 0)); }.o;
+  loop i { while i < b.len; initial .o = a; o' = o.push(tar_get(b, i, 0)); }.o;
 
 local tar_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int =
-    if out_len > max_out { arc_tar_err_output_limit() }
-    else if max_ratio > 0 && out_len > 16384 {
-        local d = if in_len > 0 { in_len } else { 1 };
-        if out_len > d * max_ratio { arc_tar_err_ratio() } else { 0 }
-    } else { 0 };
+  if out_len > max_out { arc_tar_err_output_limit() }
+  else if max_ratio > 0 && out_len > 16384 {
+    d = if in_len > 0 { in_len } else { 1 };
+    if out_len > d * max_ratio { arc_tar_err_ratio() } else { 0 }
+  } else { 0 };
 
 local tar_is_alpha(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
 
@@ -46,346 +59,359 @@ local tar_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
 // --- 1. ZipSlip Path Normalization & TAR Numeric/Checksum Parsers ---
 
 local tar_normalize_path(raw: Vec(int)) -> ArcTarPath = {
-    local bad0 = raw.len == 0 || tar_get(raw, 0, 0) == 47;
-    local bad_ch = loop i {
-        while i < raw.len;
-        initial b = bad0;
-        local c = tar_get(raw, i, 0);
-        b' = b || c == 0 || c == 92;
-    }.b;
-    if bad_ch {
-        ArcTarPath(err: arc_tar_err_unsafe_path(), path: [])
+  bad0 = raw.len == 0 || tar_get(raw, 0, 0) == 47;
+  bad_ch = loop i {
+    while i < raw.len;
+    initial .b = bad0;
+    c = tar_get(raw, i, 0);
+    b' = b || c == 0 || c == 92;
+  }.b;
+  if bad_ch {
+    ArcTarPath(err: arc_tar_err_unsafe_path(), path: [])
+  } else {
+    lp = loop {
+      initial .pos = 0; initial .out: Vec(int) = []; initial .parts = 0; initial .err = 0;
+      while pos < raw.len && err == 0;
+      nxt = loop { initial .k = pos; while k < raw.len && tar_get(raw, k, 0) != 47; k' = k + 1; }.k;
+      slen = nxt - pos;
+      is_dot = slen == 1 && tar_get(raw, pos, 0) == 46;
+      is_dotdot = slen == 2 && tar_get(raw, pos, 0) == 46 && tar_get(raw, pos + 1, 0) == 46;
+      is_drv = parts == 0 && slen >= 2
+        && tar_is_alpha(tar_get(raw, pos, 0)) && tar_get(raw, pos + 1, 0) == 58;
+      if is_dotdot || is_drv {
+        pos' = raw.len; err' = arc_tar_err_unsafe_path();
+      } else if slen == 0 || is_dot {
+        pos' = nxt + 1; err' = 0;
+      } else {
+        o1 = if parts > 0 { out.push(47) } else { out };
+        o2 = loop k { while k < slen; initial .t = o1; t' = t.push(tar_get(raw, pos + k, 0)); }.t;
+        pos' = nxt + 1; out' = o2; parts' = parts + 1; err' = 0;
+      }
+    };
+    if lp.err != 0 || lp.parts == 0 {
+      ArcTarPath(err: arc_tar_err_unsafe_path(), path: [])
     } else {
-        local lp = loop {
-            initial pos = 0; initial out: Vec(int) = []; initial parts = 0; initial err = 0;
-            while pos < raw.len && err == 0;
-            local nxt = loop { initial k = pos; while k < raw.len && tar_get(raw, k, 0) != 47; k' = k + 1; }.k;
-            local slen = nxt - pos;
-            local is_dot = slen == 1 && tar_get(raw, pos, 0) == 46;
-            local is_dotdot = slen == 2 && tar_get(raw, pos, 0) == 46 && tar_get(raw, pos + 1, 0) == 46;
-            local is_drv = parts == 0 && slen >= 2
-                && tar_is_alpha(tar_get(raw, pos, 0)) && tar_get(raw, pos + 1, 0) == 58;
-            if is_dotdot || is_drv {
-                pos' = raw.len; out' = out; parts' = parts; err' = arc_tar_err_unsafe_path();
-            } else if slen == 0 || is_dot {
-                pos' = nxt + 1; out' = out; parts' = parts; err' = 0;
-            } else {
-                local o1 = if parts > 0 { out.push(47) } else { out };
-                local o2 = loop k { while k < slen; initial t = o1; t' = t.push(tar_get(raw, pos + k, 0)); }.t;
-                pos' = nxt + 1; out' = o2; parts' = parts + 1; err' = 0;
-            }
-        };
-        if lp.err != 0 || lp.parts == 0 {
-            ArcTarPath(err: arc_tar_err_unsafe_path(), path: [])
-        } else {
-            ArcTarPath(err: 0, path: lp.out)
-        }
+      ArcTarPath(err: 0, path: lp.out)
     }
+  }
 };
 
 local tar_parse_num(data: Vec(int), off: int, len: int) -> ArcTarNum = {
-    local b0 = tar_get(data, off, 0);
-    if bitAnd(b0, 128) != 0 {
-        local hi_end = if len > 8 { len - 8 } else { 1 };
-        local bad_hi = loop i {
-            while i < hi_end;
-            initial bad = b0 != 128;
-            bad' = bad || (i >= 1 && tar_get(data, off + i, 0) != 0);
-        }.bad;
-        local msb = tar_get(data, off + hi_end, 0);
-        if bad_hi || (len - hi_end >= 8 && bitAnd(msb, 128) != 0) {
-            ArcTarNum(err: arc_tar_err_corrupt(), val: 0)
-        } else {
-            local v = loop i {
-                while i < len - hi_end;
-                initial acc = 0;
-                acc' = acc * 256 + tar_get(data, off + hi_end + i, 0);
-            }.acc;
-            ArcTarNum(err: 0, val: v)
-        }
+  b0 = tar_get(data, off, 0);
+  if bitAnd(b0, 128) != 0 {
+    hi_end = if len > 8 { len - 8 } else { 1 };
+    bad_hi = loop i {
+      while i < hi_end;
+      initial .bad = b0 != 128;
+      bad' = bad || (i >= 1 && tar_get(data, off + i, 0) != 0);
+    }.bad;
+    msb = tar_get(data, off + hi_end, 0);
+    if bad_hi || (len - hi_end >= 8 && bitAnd(msb, 128) != 0) {
+      ArcTarNum(err: arc_tar_err_corrupt(), val: 0)
     } else {
-        local nul = loop { initial k = 0; while k < len && tar_get(data, off + k, 0) != 0; k' = k + 1; }.k;
-        local s0 = loop { initial k = 0; while k < nul && tar_is_ws(tar_get(data, off + k, 0)); k' = k + 1; }.k;
-        local e0 = loop { initial k = nul; while k > s0 && tar_is_ws(tar_get(data, off + k - 1, 0)); k' = k - 1; }.k;
-        if s0 >= e0 {
-            ArcTarNum(err: 0, val: 0)
-        } else {
-            local st = loop i {
-                while i < e0 - s0;
-                initial acc = 0; initial err = 0;
-                local c = tar_get(data, off + s0 + i, 0);
-                local ok = c >= 48 && c <= 55 && acc <= 1152921504606846975;
-                acc' = if err == 0 && ok { acc * 8 + (c - 48) } else { acc };
-                err' = if err != 0 { err } else if !ok { arc_tar_err_corrupt() } else { 0 };
-            };
-            ArcTarNum(err: st.err, val: st.acc)
-        }
+      v = loop i {
+        while i < len - hi_end;
+        initial .acc = 0;
+        acc' = acc * 256 + tar_get(data, off + hi_end + i, 0);
+      }.acc;
+      ArcTarNum(err: 0, val: v)
     }
+  } else {
+    nul = loop { initial .k = 0; while k < len && tar_get(data, off + k, 0) != 0; k' = k + 1; }.k;
+    s0 = loop { initial .k = 0; while k < nul && tar_is_ws(tar_get(data, off + k, 0)); k' = k + 1; }.k;
+    e0 = loop { initial .k = nul; while k > s0 && tar_is_ws(tar_get(data, off + k - 1, 0)); k' = k - 1; }.k;
+    if s0 >= e0 {
+      ArcTarNum(err: 0, val: 0)
+    } else {
+      st = loop i {
+        while i < e0 - s0;
+        initial .acc = 0; initial .err = 0;
+        c = tar_get(data, off + s0 + i, 0);
+        ok = c >= 48 && c <= 55 && acc <= 1152921504606846975;
+        acc' = if err == 0 && ok { acc * 8 + (c - 48) } else { acc };
+        err' = if err != 0 { err } else if !ok { arc_tar_err_corrupt() } else { 0 };
+      };
+      ArcTarNum(err: st.err, val: st.acc)
+    }
+  }
 };
 
 local tar_verify_checksum(data: Vec(int), pos: int) -> int = {
-    local exp = tar_parse_num(data, pos + 148, 8);
-    if exp.err != 0 {
-        exp.err
-    } else {
-        local sums = loop i {
-            while i < 512;
-            initial us = 0; initial ss = 0;
-            local b = if i >= 148 && i < 156 { 32 } else { tar_get(data, pos + i, 0) };
-            us' = us + b;
-            ss' = ss + if b >= 128 { b - 256 } else { b };
-        };
-        if exp.val == sums.us || (sums.ss >= 0 && exp.val == sums.ss) { 0 } else { arc_tar_err_checksum() }
-    }
+  exp = tar_parse_num(data, pos + 148, 8);
+  if exp.err != 0 {
+    exp.err
+  } else {
+    sums = loop i {
+      while i < 512;
+      initial .us = 0; initial .ss = 0;
+      b = if i >= 148 && i < 156 { 32 } else { tar_get(data, pos + i, 0) };
+      us' = us + b;
+      ss' = ss + if b >= 128 { b - 256 } else { b };
+    };
+    if exp.val == sums.us || (sums.ss >= 0 && exp.val == sums.ss) { 0 } else { arc_tar_err_checksum() }
+  }
 };
 
 local tar_read_cstr(data: Vec(int), off: int, max_len: int) -> Vec(int) = {
-    local end = loop { initial k = 0; while k < max_len && tar_get(data, off + k, 0) != 0; k' = k + 1; }.k;
-    tar_slice(data, off, off + end)
+  end = loop { initial .k = 0; while k < max_len && tar_get(data, off + k, 0) != 0; k' = k + 1; }.k;
+  tar_slice(data, off, off + end)
 };
 
 local tar_eq_bytes(data: Vec(int), off: int, len: int, lit: Vec(int)) -> bool =
-    if len != lit.len { false } else {
-        loop i { while i < len; initial ok = true; ok' = ok && tar_get(data, off + i, -1) == tar_get(lit, i, -2); }.ok
-    };
+  if len != lit.len { false } else {
+    loop i { while i < len; initial .ok = true; ok' = ok && tar_get(data, off + i, -1) == tar_get(lit, i, -2);
+    }.ok
+  };
 
 local tar_parse_dec(data: Vec(int), off: int, len: int) -> ArcTarNum =
-    if len <= 0 { ArcTarNum(err: arc_tar_err_corrupt(), val: 0) }
-    else {
-        local st = loop i {
-            while i < len;
-            initial acc = 0; initial err = 0;
-            local c = tar_get(data, off + i, 0);
-            local ok = c >= 48 && c <= 57 && acc <= 922337203685477580;
-            local na = acc * 10 + (c - 48);
-            local ok2 = ok && na >= 0;
-            acc' = if err == 0 && ok2 { na } else { acc };
-            err' = if err != 0 { err } else if !ok2 { arc_tar_err_corrupt() } else { 0 };
-        };
-        ArcTarNum(err: st.err, val: st.acc)
+  if len <= 0 { ArcTarNum(err: arc_tar_err_corrupt(), val: 0) }
+  else {
+    st = loop i {
+      while i < len;
+      initial .acc = 0; initial .err = 0;
+      c = tar_get(data, off + i, 0);
+      ok = c >= 48 && c <= 57 && acc <= 922337203685477580;
+      na = acc * 10 + (c - 48);
+      ok2 = ok && na >= 0;
+      acc' = if err == 0 && ok2 { na } else { acc };
+      err' = if err != 0 { err } else if !ok2 { arc_tar_err_corrupt() } else { 0 };
     };
+    ArcTarNum(err: st.err, val: st.acc)
+  };
 
 // --- 2. Strict PAX (`x`/`g`) Parser & Header Resolution ---
 
 local tar_parse_pax(data: Vec(int), p_off: int, p_len: int, prev: ArcTarPax) -> ArcTarPax = {
-    local p_end = p_off + p_len;
-    local lp = loop {
-        initial pos = p_off; initial hp = prev.has_path; initial pv = prev.path;
-        initial hs = prev.has_size; initial sv = prev.size; initial err = 0;
-        while pos < p_end && err == 0;
-        local sp = loop { initial k = pos; while k < p_end && tar_get(data, k, 0) != 32; k' = k + 1; }.k;
-        local rlen = if sp < p_end { tar_parse_dec(data, pos, sp - pos) } else { ArcTarNum(err: arc_tar_err_corrupt(), val: 0) };
-        local rec_end = pos + rlen.val;
-        local body_s = sp + 1;
-        if rlen.err != 0 || rlen.val <= 0 || rec_end > p_end || body_s >= rec_end || tar_get(data, rec_end - 1, 0) != 10 {
-            pos' = p_end; hp' = hp; pv' = pv; hs' = hs; sv' = sv; err' = arc_tar_err_corrupt();
+  p_end = p_off + p_len;
+  lp = loop {
+    initial .pos = p_off; initial .hp = prev.has_path; initial .pv = prev.path;
+    initial .hs = prev.has_size; initial .sv = prev.size; initial .err = 0;
+    while pos < p_end && err == 0;
+    sp = loop { initial .k = pos; while k < p_end && tar_get(data, k, 0) != 32; k' = k + 1; }.k;
+    rlen = if sp < p_end { tar_parse_dec(data, pos, sp - pos) } else { ArcTarNum(err: arc_tar_err_corrupt(),
+      val: 0) };
+    rec_end = pos + rlen.val;
+    body_s = sp + 1;
+    if rlen.err != 0 || rlen.val <= 0 || rec_end > p_end || body_s >= rec_end || tar_get(data, rec_end - 1,
+      0) != 10 {
+      pos' = p_end; err' = arc_tar_err_corrupt();
+    } else {
+      eq = loop { initial .k = body_s; while k < rec_end - 1 && tar_get(data, k, 0) != 61; k' = k + 1; }.k;
+      if eq >= rec_end - 1 {
+        pos' = p_end; err' = arc_tar_err_corrupt();
+      } else {
+        klen = eq - body_s;
+        vs = eq + 1;
+        vlen = rec_end - 1 - vs;
+        if tar_eq_bytes(data, body_s, klen, [112, 97, 116, 104]) {
+          pos' = rec_end; hp' = true; pv' = tar_slice(data, vs, vs + vlen); err' = 0;
+        } else if tar_eq_bytes(data, body_s, klen, [115, 105, 122, 101]) {
+          ps = tar_parse_dec(data, vs, vlen);
+          pos' = rec_end; hs' = ps.err == 0; sv' = ps.val; err' = ps.err;
         } else {
-            local eq = loop { initial k = body_s; while k < rec_end - 1 && tar_get(data, k, 0) != 61; k' = k + 1; }.k;
-            if eq >= rec_end - 1 {
-                pos' = p_end; hp' = hp; pv' = pv; hs' = hs; sv' = sv; err' = arc_tar_err_corrupt();
-            } else {
-                local klen = eq - body_s;
-                local vs = eq + 1;
-                local vlen = rec_end - 1 - vs;
-                if tar_eq_bytes(data, body_s, klen, [112, 97, 116, 104]) {
-                    pos' = rec_end; hp' = true; pv' = tar_slice(data, vs, vs + vlen); hs' = hs; sv' = sv; err' = 0;
-                } else if tar_eq_bytes(data, body_s, klen, [115, 105, 122, 101]) {
-                    local ps = tar_parse_dec(data, vs, vlen);
-                    pos' = rec_end; hp' = hp; pv' = pv; hs' = ps.err == 0; sv' = ps.val; err' = ps.err;
-                } else {
-                    pos' = rec_end; hp' = hp; pv' = pv; hs' = hs; sv' = sv; err' = 0;
-                }
-            }
+          pos' = rec_end; err' = 0;
         }
-    };
-    ArcTarPax(err: lp.err, has_path: lp.hp, path: lp.pv, has_size: lp.hs, size: lp.sv)
+      }
+    }
+  };
+  ArcTarPax(err: lp.err, has_path: lp.hp, path: lp.pv, has_size: lp.hs, size: lp.sv)
 };
 
-local tar_resolve_name(data: Vec(int), pos: int, pax: ArcTarPax, has_gnu: bool, gnu: Vec(int), glob: ArcTarPax) -> Vec(int) =
-    if pax.has_path { pax.path }
-    else if has_gnu { gnu }
-    else if glob.has_path { glob.path }
-    else {
-        local empty_v: Vec(int) = [];
-        local name = tar_read_cstr(data, pos, 100);
-        local is_ustar = tar_eq_bytes(data, pos + 257, 5, [117, 115, 116, 97, 114]);
-        local pref = if is_ustar { tar_read_cstr(data, pos + 345, 155) } else { empty_v };
-        if pref.len == 0 { name } else { tar_append(pref.push(47), name) }
-    };
+local tar_resolve_name(data: Vec(int), pos: int, pax: ArcTarPax, has_gnu: bool, gnu: Vec(int),
+  glob: ArcTarPax) -> Vec(int) =
+  if pax.has_path { pax.path }
+  else if has_gnu { gnu }
+  else if glob.has_path { glob.path }
+  else {
+    empty_v: Vec(int) = [];
+    name = tar_read_cstr(data, pos, 100);
+    is_ustar = tar_eq_bytes(data, pos + 257, 5, [117, 115, 116, 97, 114]);
+    pref = if is_ustar { tar_read_cstr(data, pos + 345, 155) } else { empty_v };
+    if pref.len == 0 { name } else { tar_append(pref.push(47), name) }
+  };
 
 local tar_is_zero_block(data: Vec(int), pos: int) -> bool =
-    loop i { while i < 512; initial z = true; z' = z && tar_get(data, pos + i, 1) == 0; }.z;
+  loop i { while i < 512; initial .z = true; z' = z && tar_get(data, pos + i, 1) == 0; }.z;
 
 local tar_is_dot_dir(raw: Vec(int)) -> bool =
-    (raw.len == 1 && tar_get(raw, 0, 0) == 46)
-    || (raw.len == 2 && tar_get(raw, 0, 0) == 46 && tar_get(raw, 1, 0) == 47);
+  (raw.len == 1 && tar_get(raw, 0, 0) == 46)
+  || (raw.len == 2 && tar_get(raw, 0, 0) == 46 && tar_get(raw, 1, 0) == 47);
 
 // --- 3. Public TAR Decoder & Canonical `ustar` Encoder ---
 
+/// Data record for the TAR archive carrying arc tar dec st (`pos`, `entries`, `total_uncomp`, `has_gnu`).
 struct ArcTarDecSt {
-    pos: int, entries: Vec(ArcTarEntry), total_uncomp: int,
-    has_gnu: bool, gnu: Vec(int), pax: ArcTarPax, glob: ArcTarPax, saw_eof: bool, err: int,
+  pos: int, entries: Vec(ArcTarEntry), total_uncomp: int,
+  has_gnu: bool, gnu: Vec(int), pax: ArcTarPax, glob: ArcTarPax, saw_eof: bool, err: int,
 }
 
-local tar_step_entry(data: Vec(int), st: ArcTarDecSt, max_out: int, max_entries: int, max_ratio: int) -> ArcTarDecSt = {
-    local pos = st.pos;
-    if tar_is_zero_block(data, pos) {
-        st with { saw_eof = true }
+local tar_step_entry(data: Vec(int), st: ArcTarDecSt, max_out: int, max_entries: int,
+  max_ratio: int) -> ArcTarDecSt = {
+  pos = st.pos;
+  if tar_is_zero_block(data, pos) {
+    st with { saw_eof = true }
+  } else {
+    ce = tar_verify_checksum(data, pos);
+    tf = tar_get(data, pos + 156, 0);
+    is_meta = tf == 76 || tf == 120 || tf == 103;
+    sz_r = if ce != 0 { ArcTarNum(err: ce, val: 0) }
+      else if !is_meta && st.pax.has_size { ArcTarNum(err: 0, val: st.pax.size) }
+      else if !is_meta && (tf == 48 || tf == 0) && st.glob.has_size { ArcTarNum(err: 0, val: st.glob.size) }
+      else { tar_parse_num(data, pos + 124, 12) };
+    ds = pos + 512;
+    mo_err = if sz_r.err != 0 { sz_r.err } else { tar_check_out(data.len, sz_r.val, max_out, max_ratio) };
+    if mo_err != 0 {
+      st with { err = mo_err }
+    } else if sz_r.val > data.len - ds {
+      st with { err = arc_tar_err_truncated() }
     } else {
-        local ce = tar_verify_checksum(data, pos);
-        local tf = tar_get(data, pos + 156, 0);
-        local is_meta = tf == 76 || tf == 120 || tf == 103;
-        local sz_r = if ce != 0 { ArcTarNum(err: ce, val: 0) }
-            else if !is_meta && st.pax.has_size { ArcTarNum(err: 0, val: st.pax.size) }
-            else if !is_meta && (tf == 48 || tf == 0) && st.glob.has_size { ArcTarNum(err: 0, val: st.glob.size) }
-            else { tar_parse_num(data, pos + 124, 12) };
-        local ds = pos + 512;
-        local mo_err = if sz_r.err != 0 { sz_r.err } else { tar_check_out(data.len, sz_r.val, max_out, max_ratio) };
-        if mo_err != 0 {
-            st with { err = mo_err }
-        } else if sz_r.val > data.len - ds {
-            st with { err = arc_tar_err_truncated() }
+      blocks = (sz_r.val + 511) div 512;
+      nxt = ds + blocks * 512;
+      if tf == 76 {
+        st with { pos = nxt, has_gnu = true, gnu = tar_read_cstr(data, ds, sz_r.val) }
+      } else if tf == 120 {
+        np = tar_parse_pax(data, ds, sz_r.val, st.pax);
+        st with { pos = nxt, pax = np, err = np.err }
+      } else if tf == 103 {
+        ng = tar_parse_pax(data, ds, sz_r.val, st.glob);
+        st with { pos = nxt, glob = ng, err = ng.err }
+      } else {
+        raw_name = tar_resolve_name(data, pos, st.pax, st.has_gnu, st.gnu, st.glob);
+        clear_pax = ArcTarPax(err: 0, has_path: false, path: [], has_size: false, size: 0);
+        base_st = st with { pos = nxt, has_gnu = false, gnu = [], pax = clear_pax };
+        if tf != 48 && tf != 0 && tf != 53 {
+          base_st
+        } else if tf == 53 && tar_is_dot_dir(raw_name) {
+          base_st
         } else {
-            local blocks = (sz_r.val + 511) div 512;
-            local nxt = ds + blocks * 512;
-            if tf == 76 {
-                st with { pos = nxt, has_gnu = true, gnu = tar_read_cstr(data, ds, sz_r.val) }
-            } else if tf == 120 {
-                local np = tar_parse_pax(data, ds, sz_r.val, st.pax);
-                st with { pos = nxt, pax = np, err = np.err }
-            } else if tf == 103 {
-                local ng = tar_parse_pax(data, ds, sz_r.val, st.glob);
-                st with { pos = nxt, glob = ng, err = ng.err }
-            } else {
-                local raw_name = tar_resolve_name(data, pos, st.pax, st.has_gnu, st.gnu, st.glob);
-                local clear_pax = ArcTarPax(err: 0, has_path: false, path: [], has_size: false, size: 0);
-                local base_st = st with { pos = nxt, has_gnu = false, gnu = [], pax = clear_pax };
-                if tf != 48 && tf != 0 && tf != 53 {
-                    base_st
-                } else if tf == 53 && tar_is_dot_dir(raw_name) {
-                    base_st
-                } else {
-                    local np = tar_normalize_path(raw_name);
-                    local is_dir = tf == 53;
-                    local body_len = if is_dir { 0 } else { sz_r.val };
-                    local nu = st.total_uncomp + body_len;
-                    local ee = if np.err != 0 { np.err }
-                        else if st.entries.len + 1 > max_entries { arc_tar_err_entry_limit() }
-                        else { tar_check_out(data.len, nu, max_out, max_ratio) };
-                    if ee != 0 {
-                        base_st with { err = ee }
-                    } else {
-                        local body = if is_dir { [] } else { tar_slice(data, ds, ds + sz_r.val) };
-                        local ent = ArcTarEntry(path: np.path, kind: if is_dir { 1 } else { 0 }, data_start: ds, data_len: body_len, data: body);
-                        base_st with { entries = st.entries.push(ent), total_uncomp = nu }
-                    }
-                }
-            }
+          np = tar_normalize_path(raw_name);
+          is_dir = tf == 53;
+          body_len = if is_dir { 0 } else { sz_r.val };
+          nu = st.total_uncomp + body_len;
+          ee = if np.err != 0 { np.err }
+            else if st.entries.len + 1 > max_entries { arc_tar_err_entry_limit() }
+            else { tar_check_out(data.len, nu, max_out, max_ratio) };
+          if ee != 0 {
+            base_st with { err = ee }
+          } else {
+            body = if is_dir { [] } else { tar_slice(data, ds, ds + sz_r.val) };
+            ent = ArcTarEntry(path: np.path, kind: if is_dir { 1 } else { 0 }, data_start: ds,
+              data_len: body_len, data: body);
+            base_st with { entries = st.entries.push(ent), total_uncomp = nu }
+          }
         }
+      }
     }
+  }
 };
 
 /// Decodes an uncompressed TAR archive (V7/`ustar`/PAX/GNU), rejecting dangling metadata and truncation.
 arc_tar_decode_raw(data: Vec(int), max_out: int, max_entries: int, max_ratio: int) -> ArcTarRes = {
-    local empty_p = ArcTarPax(err: 0, has_path: false, path: [], has_size: false, size: 0);
-    local empty_e: Vec(ArcTarEntry) = [];
-    local st0 = ArcTarDecSt(
-        pos: 0, entries: empty_e, total_uncomp: 0,
-        has_gnu: false, gnu: [], pax: empty_p, glob: empty_p, saw_eof: false, err: 0,
-    );
-    local fin = loop {
-        initial s = st0;
-        while s.pos + 512 <= data.len && !s.saw_eof && s.err == 0;
-        s' = tar_step_entry(data, s, max_out, max_entries, max_ratio);
-    }.s;
-    local tail_nz = if !fin.saw_eof && fin.pos < data.len {
-        loop i { while i < data.len - fin.pos; initial nz = false; nz' = nz || tar_get(data, fin.pos + i, 0) != 0; }.nz
-    } else { false };
-    local dangling = fin.has_gnu || fin.pax.has_path || fin.pax.has_size;
-    local ferr = if fin.err != 0 { fin.err } else if tail_nz || dangling { arc_tar_err_truncated() } else { 0 };
-    ArcTarRes(err: ferr, entries: if ferr == 0 { fin.entries } else { empty_e })
+  empty_p = ArcTarPax(err: 0, has_path: false, path: [], has_size: false, size: 0);
+  empty_e: Vec(ArcTarEntry) = [];
+  st0 = ArcTarDecSt(
+    pos: 0, entries: empty_e, total_uncomp: 0,
+    has_gnu: false, gnu: [], pax: empty_p, glob: empty_p, saw_eof: false, err: 0,
+  );
+  fin = loop {
+    initial .s = st0;
+    while s.pos + 512 <= data.len && !s.saw_eof && s.err == 0;
+    s' = tar_step_entry(data, s, max_out, max_entries, max_ratio);
+  }.s;
+  tail_nz = if !fin.saw_eof && fin.pos < data.len {
+    loop i { while i < data.len - fin.pos; initial .nz = false;
+    nz' = nz || tar_get(data, fin.pos + i, 0) != 0; }.nz
+  } else { false };
+  dangling = fin.has_gnu || fin.pax.has_path || fin.pax.has_size;
+  ferr = if fin.err != 0 { fin.err } else if tail_nz || dangling { arc_tar_err_truncated() } else { 0 };
+  ArcTarRes(err: ferr, entries: if ferr == 0 { fin.entries } else { empty_e })
 };
 
 local tar_write_octal(hdr: Vec(int), off: int, len: int, val: int) -> Vec(int) = {
-    local w = len - 1;
-    local lp = loop i {
-        while i < w;
-        initial h = hdr; initial v = val;
-        local idx = off + w - 1 - i;
-        h' = tar_set(h, idx, 48 + bitAnd(v, 7));
-        v' = v div 8;
-    };
-    tar_set(lp.h, off + w, 0)
+  w = len - 1;
+  lp = loop i {
+    while i < w;
+    initial .h = hdr; initial .v = val;
+    idx = off + w - 1 - i;
+    h' = tar_set(h, idx, 48 + bitAnd(v, 7));
+    v' = v div 8;
+  };
+  tar_set(lp.h, off + w, 0)
 };
 
 local tar_write_hdr(out: Vec(int), name: Vec(int), tf: int, sz: int) -> Vec(int) = {
-    local h0 = tar_fill(512, 0);
-    local clen = if name.len < 100 { name.len } else { 100 };
-    local h1 = loop i { while i < clen; initial h = h0; h' = tar_set(h, i, tar_get(name, i, 0)); }.h;
-    local mode = if tf == 53 { 493 } else { 420 };
-    local h2 = tar_write_octal(tar_write_octal(tar_write_octal(tar_write_octal(tar_write_octal(h1, 100, 8, mode), 108, 8, 0), 116, 8, 0), 124, 12, sz), 136, 12, 0);
-    local h3 = loop i { while i < 8; initial h = h2; h' = tar_set(h, 148 + i, 32); }.h;
-    local h4 = tar_set(tar_set(tar_set(tar_set(tar_set(tar_set(tar_set(tar_set(tar_set(h3, 156, tf), 257, 117), 258, 115), 259, 116), 260, 97), 261, 114), 262, 0), 263, 48), 264, 48);
-    local csum = loop i { while i < 512; initial s = 0; s' = s + tar_get(h4, i, 0); }.s;
-    local h5 = tar_set(tar_write_octal(h4, 148, 7, csum), 155, 32);
-    tar_append(out, h5)
+  h0 = tar_fill(512, 0);
+  clen = if name.len < 100 { name.len } else { 100 };
+  h1 = loop i { while i < clen; initial .h = h0; h' = tar_set(h, i, tar_get(name, i, 0)); }.h;
+  mode = if tf == 53 { 493 } else { 420 };
+  h2 = tar_write_octal(tar_write_octal(tar_write_octal(tar_write_octal(tar_write_octal(h1, 100, 8, mode), 108,
+    8, 0), 116, 8, 0), 124, 12, sz), 136, 12, 0);
+  h3 = loop i { while i < 8; initial .h = h2; h' = tar_set(h, 148 + i, 32); }.h;
+  h4 = tar_set(tar_set(tar_set(tar_set(tar_set(tar_set(tar_set(tar_set(tar_set(h3, 156, tf), 257, 117), 258,
+    115), 259, 116), 260, 97), 261, 114), 262, 0), 263, 48), 264, 48);
+  csum = loop i { while i < 512; initial .s = 0; s' = s + tar_get(h4, i, 0); }.s;
+  h5 = tar_set(tar_write_octal(h4, 148, 7, csum), 155, 32);
+  tar_append(out, h5)
 };
 
 local tar_encode_dec(n: int) -> Vec(int) =
-    if n == 0 { [48] } else {
-        local rev = loop { initial v = n; initial o: Vec(int) = []; while v > 0; o' = o.push(48 + (v mod 10)); v' = v div 10; }.o;
-        loop i { while i < rev.len; initial o: Vec(int) = []; o' = o.push(tar_get(rev, rev.len - 1 - i, 48)); }.o
-    };
+  if n == 0 { [48] } else {
+    rev = loop { initial v = n; initial .o: Vec(int) = []; while v > 0; o' = o.push(48 + (v mod 10));
+    v' = v div 10; }.o;
+    loop i { while i < rev.len; initial .o: Vec(int) = []; o' = o.push(tar_get(rev, rev.len - 1 - i, 48)); }.o
+  };
 
 local tar_encode_pax_path(wname: Vec(int)) -> Vec(int) = {
-    local tail = tar_append(tar_append([32, 112, 97, 116, 104, 61], wname), [10]);
-    local tot = loop {
-        initial t = tail.len + 1; initial done = false;
-        while !done;
-        local dl = tar_encode_dec(t).len + tail.len;
-        done' = dl == t; t' = dl;
-    }.t;
-    tar_append(tar_encode_dec(tot), tail)
+  tail = tar_append(tar_append([32, 112, 97, 116, 104, 61], wname), [10]);
+  tot = loop {
+    initial .t = tail.len + 1; initial done = false;
+    while !done;
+    dl = tar_encode_dec(t).len + tail.len;
+    done' = dl == t; t' = dl;
+  }.t;
+  tar_append(tar_encode_dec(tot), tail)
 };
 
 local tar_pad512(out: Vec(int), sz: int) -> Vec(int) = {
-    local rem = sz mod 512;
-    local pad = if rem == 0 { 0 } else { 512 - rem };
-    loop i { while i < pad; initial o = out; o' = o.push(0); }.o
+  rem = sz mod 512;
+  pad = if rem == 0 { 0 } else { 512 - rem };
+  loop i { while i < pad; initial .o = out; o' = o.push(0); }.o
 };
 
 /// Encodes canonical `ustar` TAR (`kinds`: `0=file, 1=dir`), emitting PAX `x` headers for paths > 100 B.
 arc_tar_encode(paths: Vec(Vec(int)), kinds: Vec(int), payloads: Vec(Vec(int))) -> (int, Vec(int)) = {
-    local empty: Vec(int) = [];
-    local lp = loop i {
-        while i < paths.len;
-        initial out = empty; initial err = 0;
-        local rp = paths[i] else #outOfBounds -> empty;
-        local k = tar_get(kinds, i, 0);
-        local pl = if k == 0 { payloads[i] else #outOfBounds -> empty } else { empty };
-        local np = tar_normalize_path(rp);
-        if err != 0 || np.err != 0 {
-            out' = out; err' = if err != 0 { err } else { np.err };
-        } else {
-            local wname = if k == 1 { np.path.push(47) } else { np.path };
-            local tf = if k == 1 { 53 } else { 48 };
-            local o1 = if wname.len > 100 {
-                local px = tar_encode_pax_path(wname);
-                local px_n = [80, 97, 120, 72, 101, 97, 100, 101, 114, 115, 46, 48, 47, 112, 97, 120];
-                tar_pad512(tar_append(tar_write_hdr(out, px_n, 120, px.len), px), px.len)
-            } else { out };
-            local o2 = tar_pad512(tar_append(tar_write_hdr(o1, wname, tf, pl.len), pl), pl.len);
-            out' = o2; err' = 0;
-        }
-    };
-    if lp.err != 0 { (lp.err, empty) } else { (0, tar_append(lp.out, tar_fill(1024, 0))) }
+  empty: Vec(int) = [];
+  lp = loop i {
+    while i < paths.len;
+    initial .out = empty; initial .err = 0;
+    rp = paths[i] else #outOfBounds -> empty;
+    k = tar_get(kinds, i, 0);
+    pl = if k == 0 { payloads[i] else #outOfBounds -> empty } else { empty };
+    np = tar_normalize_path(rp);
+    if err != 0 || np.err != 0 {
+      err' = if err != 0 { err } else { np.err };
+    } else {
+      wname = if k == 1 { np.path.push(47) } else { np.path };
+      tf = if k == 1 { 53 } else { 48 };
+      o1 = if wname.len > 100 {
+        px = tar_encode_pax_path(wname);
+        px_n = [80, 97, 120, 72, 101, 97, 100, 101, 114, 115, 46, 48, 47, 112, 97, 120];
+        tar_pad512(tar_append(tar_write_hdr(out, px_n, 120, px.len), px), px.len)
+      } else { out };
+      o2 = tar_pad512(tar_append(tar_write_hdr(o1, wname, tf, pl.len), pl), pl.len);
+      out' = o2; err' = 0;
+    }
+  };
+  if lp.err != 0 { (lp.err, empty) } else { (0, tar_append(lp.out, tar_fill(1024, 0))) }
 };
 
+/// Runs the standalone self-check suite for the POSIX/PAX tar archive codec returning `int`.
 arc_tar_self_check() -> int = {
-    local p1 = [100, 105, 114, 47, 104, 105, 46, 116, 120, 116];
-    local d1 = [104, 101, 108, 108, 111];
-    local enc = arc_tar_encode([p1], [0], [d1]);
-    local dec = arc_tar_decode_raw(enc[1], 65536, 16, 100);
-    local bad = arc_tar_encode([[46, 46, 47, 101, 116, 99]], [0], [[]]);
-    if enc[0] == 0 && dec.err == 0 && dec.entries.len == 1 && bad[0] == arc_tar_err_unsafe_path() { 42 } else { 0 }
+  p1 = [100, 105, 114, 47, 104, 105, 46, 116, 120, 116];
+  d1 = [104, 101, 108, 108, 111];
+  enc = arc_tar_encode([p1], [0], [d1]);
+  dec = arc_tar_decode_raw(enc[1], 65536, 16, 100);
+  bad = arc_tar_encode([[46, 46, 47, 101, 116, 99]], [0], [[]]);
+  if enc[0] == 0 && dec.err == 0 && dec.entries.len == 1 && bad[0] == arc_tar_err_unsafe_path() { 42 }
+    else { 0 }
 };

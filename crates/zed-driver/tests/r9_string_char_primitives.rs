@@ -22,10 +22,13 @@ use std::path::PathBuf;
 
 use zed_driver::{
     CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig, compile_source,
-    compile_source_with_mode, embedded_prelude_exports, format_source_verified,
-    might_reference_embedded_prelude, prepare_source_with_prelude, run_jit, verify_differential,
+    compile_source_with_mode, embedded_prelude_exports, format_source_verified_with_mode,
+    might_reference_embedded_prelude, prepare_source_with_prelude, run_jit,
+    verify_differential_with_mode,
 };
-use zed_syntax::SyntaxMode;
+use zed_intern::Interner;
+use zed_span::FileId;
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -36,8 +39,25 @@ fn repo_root() -> PathBuf {
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
+fn detect_external_mode(src: &str) -> SyntaxMode {
+    if src.contains("initial .") {
+        return SyntaxMode::DotAssign;
+    }
+    let mut i = Interner::new();
+    let p = parse_module_with_mode(FileId(0), src, &mut i, SyntaxMode::DotAssign);
+    if p.errors.is_empty() && !src.contains("\n    local ") && !src.contains("\n  local ") {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    }
+}
+
 fn assert_4way(name: &str, src: &str, expect_exact: &str) -> TestRes {
-    let rep = verify_differential(name, src, &OracleConfig::default())?;
+    assert_4way_with_mode(name, src, expect_exact, SyntaxMode::Legacy)
+}
+
+fn assert_4way_with_mode(name: &str, src: &str, expect_exact: &str, mode: SyntaxMode) -> TestRes {
+    let rep = verify_differential_with_mode(name, src, &OracleConfig::default(), mode)?;
     assert_eq!(rep.max_check_executions, 1);
     assert!(
         rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
@@ -349,9 +369,10 @@ fn pure_zed_selfhost_mirrors_format_and_pass_4way_parity() -> TestRes {
                 line.chars().count()
             );
         }
-        let _ = format_source_verified(rel, &src)?;
+        let mode = detect_external_mode(&src);
+        let _ = format_source_verified_with_mode(rel, &src, mode)?;
         let combined = format!("{src}\n{entry_call}");
-        assert_4way(label, &combined, "int:1")?;
+        assert_4way_with_mode(label, &combined, "int:1", mode)?;
     }
     Ok(())
 }
