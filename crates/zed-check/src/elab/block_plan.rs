@@ -9,49 +9,81 @@ use crate::env::TypedUnit;
 use crate::infer_ctrl::wild::has_explicit_loose_atoms;
 
 /// Returns `true` when evaluating `root` is guaranteed to exit via `return`
-/// on every control-flow path (checked iteratively without recursion).
+/// on every control-flow path (strictly iterative `O(N)` with zero recursion).
 #[must_use]
 pub(crate) fn expr_always_returns(ast: &AstArena, root: ExprId) -> bool {
-    let mut stack = vec![root];
-    while let Some(eid) = stack.pop() {
-        let Some(expr) = ast.expr(eid) else {
-            return false;
-        };
-        match expr {
-            Expr::Block { stmts, tail } => {
-                let mut found_div = false;
-                for &sid in stmts {
-                    match ast.stmt(sid) {
-                        Some(Stmt::Return(_)) => {
-                            found_div = true;
-                            break;
+    enum Frame {
+        /// Evaluate whether `expr` always returns; result feeds top combinator.
+        Eval(ExprId),
+        /// Block OR-combinator: returns `true` as soon as any child returns `true`.
+        Or(Vec<ExprId>),
+        /// `if`/`else` AND-combinator: returns `true` iff both branches return `true`.
+        And(ExprId),
+    }
+    let mut stack = vec![Frame::Eval(root)];
+    let mut cur_res = false;
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Eval(eid) => match ast.expr(eid) {
+                Some(Expr::Block { stmts, tail }) => {
+                    let mut alts = Vec::new();
+                    let mut has_ret = false;
+                    for &sid in stmts {
+                        match ast.stmt(sid) {
+                            Some(Stmt::Return(_)) => {
+                                has_ret = true;
+                                break;
+                            }
+                            Some(Stmt::Expr(sub)) => alts.push(*sub),
+                            _ => {}
                         }
-                        Some(Stmt::Expr(sub)) if expr_always_returns(ast, *sub) => {
-                            found_div = true;
-                            break;
+                    }
+                    if has_ret {
+                        cur_res = true;
+                    } else {
+                        if let Some(t) = tail {
+                            alts.push(*t);
                         }
-                        _ => {}
+                        if alts.is_empty() {
+                            cur_res = false;
+                        } else {
+                            alts.reverse();
+                            let first = alts.pop();
+                            if !alts.is_empty() {
+                                stack.push(Frame::Or(alts));
+                            }
+                            if let Some(e) = first {
+                                stack.push(Frame::Eval(e));
+                            }
+                        }
                     }
                 }
-                if !found_div {
-                    let Some(t) = tail else {
-                        return false;
-                    };
-                    stack.push(*t);
+                Some(Expr::If {
+                    then_branch,
+                    else_branch: Some(eb),
+                    ..
+                }) => {
+                    stack.push(Frame::And(*eb));
+                    stack.push(Frame::Eval(*then_branch));
+                }
+                _ => cur_res = false,
+            },
+            Frame::Or(mut rest) => {
+                if !cur_res && let Some(next) = rest.pop() {
+                    if !rest.is_empty() {
+                        stack.push(Frame::Or(rest));
+                    }
+                    stack.push(Frame::Eval(next));
                 }
             }
-            Expr::If {
-                then_branch,
-                else_branch: Some(eb),
-                ..
-            } => {
-                stack.push(*then_branch);
-                stack.push(*eb);
+            Frame::And(eb) => {
+                if cur_res {
+                    stack.push(Frame::Eval(eb));
+                }
             }
-            _ => return false,
         }
     }
-    true
+    cur_res
 }
 
 /// Zero-copy slice handle into an [`Expr::Block`]'s statement list in [`AstArena`].

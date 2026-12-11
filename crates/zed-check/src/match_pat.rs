@@ -14,7 +14,10 @@ use zed_types::{
     project_tuple_elem,
 };
 
-use crate::atom_fields::{AtomFieldSlotPlan, build_atom_slot_pat_payload, project_atom_field_ty};
+use crate::atom_fields::{
+    AtomFieldSlotPlan, build_atom_slot_pat_payload, pat_has_named_atom_fields,
+    project_atom_field_ty,
+};
 use crate::diag::{E_DUPLICATE_FIELD, E_INVALID_RANGE, E_UNKNOWN_FIELD};
 use crate::elab::lower_ty::parse_rat_lit;
 use crate::env::TypeEnv;
@@ -65,7 +68,12 @@ pub(crate) fn lower_ast_pat(
     root_ty: TypeId,
 ) -> LoweredArmPat {
     let mut ast_to_pat = FastHashMap::default();
-    let mut work = vec![LowerPatStep::Enter(root_pid, root_ty)];
+    let eff_ty = if pat_has_named_atom_fields(inputs.ast, root_pid) {
+        root_ty
+    } else {
+        env.arena.any
+    };
+    let mut work = vec![LowerPatStep::Enter(root_pid, eff_ty)];
     let mut vals: Vec<PatIdx> = Vec::new();
     while let Some(step) = work.pop() {
         match step {
@@ -269,26 +277,23 @@ fn enter_compound_pat(
                 len: items.len(),
             });
             for (i, &sub) in items.iter().enumerate().rev() {
-                let ety = project_tuple_elem(&mut env.arena, cur_ty, items.len(), i);
+                let ety = if cur_ty != env.arena.any {
+                    project_tuple_elem(&mut env.arena, cur_ty, items.len(), i)
+                } else {
+                    env.arena.any
+                };
                 work.push(LowerPatStep::Enter(sub, ety));
             }
         }
-        Pat::Record(fields) => {
-            check_dup_pat_fields(env, inputs.interner, fields);
-            let names: Vec<SymId> = fields.iter().map(|f| f.name).collect();
-            work.push(LowerPatStep::FinishRecord {
-                pid,
-                struct_ty: None,
-                names,
-            });
-            for f in fields.iter().rev() {
-                let fty = project_record_field(&mut env.arena, cur_ty, f.name);
-                push_field_pat_lower(f, fty, work);
-            }
-        }
-        Pat::Ctor { path, fields } => {
-            let struct_ty = resolve_ctor_pat_struct(env, inputs, pid, path, fields);
-            let names: Vec<SymId> = fields.iter().map(|f| f.name).collect();
+        Pat::Record(fields) | Pat::Ctor { fields, .. } => {
+            let struct_ty = match pat {
+                Pat::Ctor { path, .. } => resolve_ctor_pat_struct(env, inputs, pid, path, fields),
+                _ => {
+                    check_dup_pat_fields(env, inputs.interner, fields);
+                    None
+                }
+            };
+            let names = fields.iter().map(|f| f.name).collect();
             work.push(LowerPatStep::FinishRecord {
                 pid,
                 struct_ty,
@@ -296,7 +301,11 @@ fn enter_compound_pat(
             });
             let rec_ty = struct_ty.unwrap_or(cur_ty);
             for f in fields.iter().rev() {
-                let fty = project_record_field(&mut env.arena, rec_ty, f.name);
+                let fty = if f.pat.is_some() && rec_ty != env.arena.any {
+                    project_record_field(&mut env.arena, rec_ty, f.name)
+                } else {
+                    env.arena.any
+                };
                 push_field_pat_lower(f, fty, work);
             }
         }
@@ -411,10 +420,7 @@ fn lower_range_pat(
         _ => Bound::PosInf,
     };
     let lo_bound = Bound::Finite(lo_int);
-    if let Bound::Finite(ref hi) = hi_bound
-        && let Bound::Finite(ref lo) = lo_bound
-        && hi < lo
-    {
+    if matches!((&hi_bound, &lo_bound), (Bound::Finite(hi), Bound::Finite(lo)) if hi < lo) {
         env.push_diag(DiagDoc::error(
             E_INVALID_RANGE,
             span,
@@ -422,8 +428,7 @@ fn lower_range_pat(
         ));
         return PatNode::Exact(env.arena.never);
     }
-    let iv = Interval::closed(lo_bound, hi_bound);
-    PatNode::Exact(env.arena.int_interval(iv))
+    PatNode::Exact(env.arena.int_interval(Interval::closed(lo_bound, hi_bound)))
 }
 
 fn extract_int_pat(ast: &AstArena, interner: &Interner, pid: PatId) -> Option<Int> {
@@ -461,19 +466,18 @@ fn resolve_ctor_pat_struct(
     for f in fields {
         if !info.field_index.contains_key(&f.name) {
             let fname = inputs.interner.resolve(f.name).unwrap_or("?");
-            let repairs = suggest_field_typo_repairs(
+            let mut doc = DiagDoc::error(
+                E_UNKNOWN_FIELD,
+                f.span,
+                format!("unknown field `{fname}` in pattern for struct `{struct_name}`"),
+            );
+            doc.repairs = suggest_field_typo_repairs(
                 inputs.interner,
                 inputs.source,
                 f.name,
                 f.span,
                 &all_field_names,
             );
-            let mut doc = DiagDoc::error(
-                E_UNKNOWN_FIELD,
-                f.span,
-                format!("unknown field `{fname}` in pattern for struct `{struct_name}`"),
-            );
-            doc.repairs = repairs;
             env.push_diag(doc);
         }
     }

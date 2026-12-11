@@ -53,7 +53,8 @@ use zed_syntax::ast::{AstArena, DeclId, ExprId};
 use crate::effects::{EffectTable, FactSummary};
 use crate::env::TypedUnit;
 
-pub use self::analyze::{analyze_unit_taint, analyze_unit_taint_with_config};
+pub use self::analyze::analyze_unit_taint;
+pub(crate) use self::analyze::analyze_unit_taint_full;
 pub use self::lattice::{
     MAX_TAINT_LABELS, TaintLabelId, TaintLattice, TaintLatticeError, TaintSet,
 };
@@ -312,6 +313,29 @@ impl TaintTable {
     }
 }
 
+/// Runs dead-branch-excluded `O(|AST| + V + E)` taint analysis over a unit with
+/// explicit [`TaintConfig`].
+#[must_use]
+pub fn analyze_unit_taint_with_config(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    selected_calls: Option<&DenseMap<u32, DefId>>,
+    effects: &EffectTable,
+    interner: &Interner,
+    config: &TaintConfig,
+) -> TaintTable {
+    analyze_unit_taint_full(
+        ast,
+        top_decls,
+        resolved,
+        (selected_calls, None),
+        effects,
+        interner,
+        config,
+    )
+}
+
 /// Convenience entry point running dead-branch-excluded taint analysis directly
 /// on a checked [`TypedUnit`] using [`TaintConfig::standard`].
 #[must_use]
@@ -322,13 +346,17 @@ pub fn check_typed_unit_taint(
     typed: &TypedUnit,
     interner: &Interner,
 ) -> TaintTable {
-    analyze_unit_taint(
+    analyze::analyze_unit_taint_full(
         ast,
         top_decls,
         resolved,
-        Some(&typed.selected_calls),
+        (
+            Some(&typed.selected_calls),
+            Some(&typed.indirect_call_arg_order),
+        ),
         &typed.effects,
         interner,
+        &TaintConfig::standard(),
     )
 }
 

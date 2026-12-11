@@ -63,28 +63,57 @@ pub(crate) fn push_disjoint_default_prefix_arrows(
     }
 }
 
-fn match_ufcs_sig_by_recv<'a>(
-    env: &'a TypeEnv,
+fn match_ufcs_sig_by_recv(
+    env: &mut TypeEnv,
     resolved: &ResolvedUnit,
     set_id: OverloadSetId,
     recv_ty: Option<TypeId>,
-) -> Option<&'a FnSig> {
+) -> Option<DefId> {
     let cands = resolved.overload_candidates(set_id);
     if let Some(d) = cands.single() {
-        return env.fn_sigs.get(&d);
+        return env.fn_sigs.contains_key(&d).then_some(d);
     }
     let rty = recv_ty?;
+    let mut narrowed = Vec::new();
+    let use_narrowed = if let Some((first, second)) = resolved.overload_chains(set_id) {
+        let ok1 = super::narrow_chain_for_arg0(env, first.0, first.1, rty, &mut narrowed);
+        let ok2 =
+            second.is_none_or(|s| super::narrow_chain_for_arg0(env, s.0, s.1, rty, &mut narrowed));
+        if ok1 && ok2 {
+            narrowed.sort_unstable();
+            narrowed.dedup();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let mut hit = None;
-    for &d in cands {
+    let check_def = |hit: &mut Option<DefId>, d: DefId| -> bool {
         if let Some(s) = env.fn_sigs.get(&d)
             && s.params
                 .first()
                 .is_some_and(|p0| is_subtype(&env.arena, rty, p0.ty).unwrap_or(false))
         {
             if hit.is_some() {
+                return false;
+            }
+            *hit = Some(d);
+        }
+        true
+    };
+    if use_narrowed {
+        for d in narrowed {
+            if !check_def(&mut hit, d) {
                 return None;
             }
-            hit = Some(s);
+        }
+    } else {
+        for &d in resolved.overload_candidates(set_id) {
+            if !check_def(&mut hit, d) {
+                return None;
+            }
         }
     }
     hit
@@ -93,7 +122,7 @@ fn match_ufcs_sig_by_recv<'a>(
 /// Computes expected parameter types for method/UFCS arguments, filtering
 /// overloaded candidates by `recv_ty` when available.
 pub(crate) fn expected_method_arg_types(
-    env: &TypeEnv,
+    env: &mut TypeEnv,
     resolved: &ResolvedUnit,
     call_id: ExprId,
     recv_ty: Option<TypeId>,
@@ -103,7 +132,7 @@ pub(crate) fn expected_method_arg_types(
 }
 
 fn expected_arg_types_inner(
-    env: &TypeEnv,
+    env: &mut TypeEnv,
     resolved: &ResolvedUnit,
     call_id: ExprId,
     callee_ty: Option<TypeId>,
@@ -111,15 +140,20 @@ fn expected_arg_types_inner(
     args: &[CallArg],
     is_method: bool,
 ) -> Option<Vec<TypeId>> {
+    if args.is_empty() {
+        return None;
+    }
     if is_method || args.iter().any(|a| a.label.is_some()) {
-        let sig = match resolved.expr_resolution(call_id) {
-            Some(Resolution::Single(d)) => env.fn_sigs.get(d),
+        let sig_def = match resolved.expr_resolution(call_id) {
+            Some(Resolution::Single(d)) => env.fn_sigs.contains_key(d).then_some(*d),
             Some(Resolution::Ufcs { candidates, .. }) => {
                 match_ufcs_sig_by_recv(env, resolved, *candidates, recv_ty)
             }
             _ => None,
         };
-        if let Some(sig) = sig {
+        if let Some(def_id) = sig_def
+            && let Some(sig) = env.fn_sigs.get(&def_id)
+        {
             let params = sig.params.get(usize::from(is_method)..)?;
             return Some(crate::arrow_names::dispatch::match_labeled_sig_arg_types(
                 params,
@@ -133,7 +167,7 @@ fn expected_arg_types_inner(
 
 /// Computes expected parameter types for call arguments without a receiver type.
 pub(crate) fn expected_call_arg_types_labeled(
-    env: &TypeEnv,
+    env: &mut TypeEnv,
     resolved: &ResolvedUnit,
     call_id: ExprId,
     callee_ty: Option<TypeId>,

@@ -266,28 +266,216 @@ fn kernel_to_store_scalar(val: &Value, none_sym: SymId) -> Option<RtStoreVal> {
     }
 }
 
-fn store_val_to_kernel(val: &RtStoreVal, syms: &StoreSymTable, atoms: BuiltinAtoms) -> Value {
-    match val {
-        RtStoreVal::Int(n) => Value::Int(Int::from(*n)),
-        RtStoreVal::Bool(b) => Value::Bool(*b),
-        RtStoreVal::F64(f) => Value::F64(CanonF64::new(*f)),
-        RtStoreVal::Str(s) => Value::Str(s.clone()),
-        RtStoreVal::Bytes(b) => Value::Bytes(b.clone()),
-        RtStoreVal::Atom(kind) => Value::atom(match kind {
-            StoreAtomKind::Ok => SymId(syms.ok_sym),
-            StoreAtomKind::NotFound => atoms.not_found,
-            StoreAtomKind::Collision => atoms.collision,
-            StoreAtomKind::IoError => atoms.io_error,
-            StoreAtomKind::ContractMismatch => SymId(syms.contract_mismatch_sym),
-            StoreAtomKind::Invalid => atoms.invalid,
-            StoreAtomKind::NoneAtom => atoms.none,
-        }),
-        RtStoreVal::Record(fields) => {
-            let mut map = BTreeMap::new();
-            for (sym, fv) in fields {
-                map.insert(SymId(*sym), store_val_to_kernel(fv, syms, atoms));
+enum StoreToKTask<'a> {
+    Enter(&'a RtStoreVal),
+    FinishRecord(Vec<SymId>),
+}
+
+fn store_val_to_kernel(root: &RtStoreVal, syms: &StoreSymTable, atoms: BuiltinAtoms) -> Value {
+    let mut work = vec![StoreToKTask::Enter(root)];
+    let mut vals: Vec<Value> = Vec::new();
+    while let Some(task) = work.pop() {
+        match task {
+            StoreToKTask::Enter(val) => match val {
+                RtStoreVal::Int(n) => vals.push(Value::Int(Int::from(*n))),
+                RtStoreVal::Bool(b) => vals.push(Value::Bool(*b)),
+                RtStoreVal::F64(f) => vals.push(Value::F64(CanonF64::new(*f))),
+                RtStoreVal::Str(s) => vals.push(Value::Str(s.clone())),
+                RtStoreVal::Bytes(b) => vals.push(Value::Bytes(b.clone())),
+                RtStoreVal::Atom(kind) => vals.push(Value::atom(match kind {
+                    StoreAtomKind::Ok => SymId(syms.ok_sym),
+                    StoreAtomKind::NotFound => atoms.not_found,
+                    StoreAtomKind::Collision => atoms.collision,
+                    StoreAtomKind::IoError => atoms.io_error,
+                    StoreAtomKind::ContractMismatch => SymId(syms.contract_mismatch_sym),
+                    StoreAtomKind::Invalid => atoms.invalid,
+                    StoreAtomKind::NoneAtom => atoms.none,
+                })),
+                RtStoreVal::Record(fields) => {
+                    let keys: Vec<SymId> = fields.iter().map(|(s, _)| SymId(*s)).collect();
+                    work.push(StoreToKTask::FinishRecord(keys));
+                    for (_, fv) in fields.iter().rev() {
+                        work.push(StoreToKTask::Enter(fv));
+                    }
+                }
+            },
+            StoreToKTask::FinishRecord(keys) => {
+                let start = vals.len().saturating_sub(keys.len());
+                let map = keys.into_iter().zip(vals.drain(start..)).collect();
+                vals.push(Value::Record(map));
             }
-            Value::Record(map)
+        }
+    }
+    vals.pop().unwrap_or(Value::Unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_rt::ZUG1_MAGIC;
+
+    fn tiny_text_zug1(none_sym: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(ZUG1_MAGIC);
+        b.push(0); // Text mode
+        for sym in [10u32, 11, 12, none_sym] {
+            b.extend_from_slice(&sym.to_le_bytes());
+        }
+        b.extend_from_slice(&1u32.to_le_bytes()); // 1 rule
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.push(b'T');
+        b.push(2); // Token
+        b.push(0);
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes()); // 1 expr
+        b.push(0); // Literal "ok"
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(b"ok");
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn eval_grammar_and_store_cover_all_scalars_nested_records_and_invalid_guards() {
+        let mut interner = Interner::new();
+        let atoms = BuiltinAtoms::from_interner(&mut interner);
+        assert_eq!(
+            eval_grammar(0, b"bad", 0, vec![], atoms),
+            Value::atom(atoms.invalid)
+        );
+        let blob = tiny_text_zug1(atoms.none.0);
+        assert_eq!(
+            eval_grammar(0, &blob, 0, vec![], atoms),
+            Value::atom(atoms.invalid)
+        );
+        assert_eq!(
+            eval_grammar(0, &blob, 0, vec![Value::Bytes(vec![1])], atoms),
+            Value::atom(atoms.invalid)
+        );
+        assert_eq!(
+            eval_grammar(1, &blob, 0, vec![], atoms),
+            Value::atom(atoms.invalid)
+        );
+        assert_eq!(
+            eval_grammar(1, &blob, 0, vec![Value::Unit], atoms),
+            Value::atom(atoms.invalid)
+        );
+        assert_eq!(
+            eval_grammar(2, &blob, 0, vec![Value::Str("a".into())], atoms),
+            Value::atom(atoms.invalid)
+        );
+        assert_eq!(
+            eval_grammar(
+                2,
+                &blob,
+                0,
+                vec![Value::Bool(true), Value::Str(",".into())],
+                atoms
+            ),
+            Value::atom(atoms.invalid)
+        );
+        assert_eq!(
+            eval_grammar(
+                2,
+                &blob,
+                99,
+                vec![Value::Str("a".into()), Value::Str(",".into())],
+                atoms
+            ),
+            Value::atom(atoms.invalid)
+        );
+        assert_eq!(
+            eval_grammar(9, &blob, 0, vec![], atoms),
+            Value::atom(atoms.invalid)
+        );
+
+        let prog = decode_zug1(&blob);
+        assert!(prog.is_some());
+        let rec = RtGrammarVal::Record(vec![
+            (1, RtGrammarVal::F64(1.5)),
+            (2, RtGrammarVal::Bool(true)),
+            (3, RtGrammarVal::NoneAtom),
+            (4, RtGrammarVal::Bytes(vec![9])),
+            (
+                5,
+                RtGrammarVal::List(vec![RtGrammarVal::Int(7), RtGrammarVal::Str("x".into())]),
+            ),
+        ]);
+        let kv = grammar_val_to_kernel_iter(&rec, atoms.none.0);
+        assert_eq!(kernel_to_grammar_val(&kv, atoms.none.0), Some(rec));
+        assert!(kernel_to_grammar_val(&Value::Unit, atoms.none.0).is_none());
+        let huge = Value::Int(Int::from(1i128 << 100));
+        assert!(kernel_to_grammar_val(&huge, atoms.none.0).is_none());
+        assert!(kernel_to_store_val(&huge, atoms.none).is_none());
+        assert!(kernel_to_store_scalar(&huge, atoms.none).is_none());
+        let mut bad_rec = BTreeMap::new();
+        bad_rec.insert(SymId(1), Value::Unit);
+        assert!(kernel_to_store_val(&Value::Record(bad_rec), atoms.none).is_none());
+        if let Some(p) = &prog {
+            assert_eq!(
+                grammar_outcome_to_kernel(p, RtGrammarOutcome::Invalid, atoms.invalid),
+                Value::atom(atoms.invalid)
+            );
+        }
+
+        let mut st: Option<Box<dyn Any>> = None;
+        assert_eq!(
+            eval_store(&mut st, 99, &[], vec![], atoms, None),
+            Value::atom(atoms.invalid)
+        );
+        assert_eq!(
+            eval_store(&mut st, 1, b"bad", vec![], atoms, None),
+            Value::atom(atoms.invalid)
+        );
+        assert_eq!(
+            eval_store(&mut st, 1, &[], vec![Value::Unit], atoms, None),
+            Value::atom(atoms.invalid)
+        );
+        let mut wrong_st: Option<Box<dyn Any>> = Some(Box::new(42u32));
+        assert_eq!(
+            eval_store(&mut wrong_st, 1, &[], vec![], atoms, None),
+            Value::atom(atoms.invalid)
+        );
+
+        let syms = StoreSymTable::default();
+        let mut inner = BTreeMap::new();
+        inner.insert(SymId(1), Value::Int(Int::from(3)));
+        inner.insert(SymId(2), Value::Bool(false));
+        inner.insert(SymId(3), Value::F64(CanonF64::new(2.5)));
+        inner.insert(SymId(4), Value::Str("hi".into()));
+        inner.insert(SymId(5), Value::Bytes(vec![1, 2]));
+        inner.insert(SymId(6), Value::atom(atoms.none));
+        let r_val = kernel_to_store_val(&Value::Record(inner), atoms.none);
+        assert!(r_val.is_some());
+        if let Some(rv) = r_val {
+            assert!(matches!(
+                store_val_to_kernel(&rv, &syms, atoms),
+                Value::Record(_)
+            ));
+        }
+        assert!(kernel_to_store_val(&Value::Bool(true), atoms.none).is_some());
+        assert!(kernel_to_store_val(&Value::F64(CanonF64::new(1.0)), atoms.none).is_some());
+        assert!(kernel_to_store_val(&Value::Bytes(vec![7]), atoms.none).is_some());
+        assert!(kernel_to_store_val(&Value::atom(atoms.none), atoms.none).is_some());
+        assert!(kernel_to_store_scalar(&Value::Unit, atoms.none).is_none());
+        for (kind, expect) in [
+            (StoreAtomKind::Ok, SymId(syms.ok_sym)),
+            (StoreAtomKind::NotFound, atoms.not_found),
+            (StoreAtomKind::Collision, atoms.collision),
+            (StoreAtomKind::IoError, atoms.io_error),
+            (
+                StoreAtomKind::ContractMismatch,
+                SymId(syms.contract_mismatch_sym),
+            ),
+            (StoreAtomKind::Invalid, atoms.invalid),
+            (StoreAtomKind::NoneAtom, atoms.none),
+        ] {
+            assert_eq!(
+                store_val_to_kernel(&RtStoreVal::Atom(kind), &syms, atoms),
+                Value::atom(expect)
+            );
         }
     }
 }

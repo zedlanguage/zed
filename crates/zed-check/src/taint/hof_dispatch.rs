@@ -19,8 +19,7 @@ use super::outer_calls::CallChainMap;
 use super::param_flow::{ParamPathBind, make_param_sink_violation};
 use super::param_mask::{OuterCaptures, ParamMask};
 use super::sink_demand::{
-    is_method_meta, map_call_arg_param_indices_mode, map_labels_to_meta_indices,
-    map_sink_or_meta_slots, sink_slot_demands_clean,
+    is_method_meta, map_labels_to_meta_indices, map_sink_or_meta_slots, sink_slot_demands_clean,
 };
 use super::sink_unresolved::ResolvedCallArg;
 use super::sinks::{TaintSinkRule, TaintViolation, make_param_violation};
@@ -241,7 +240,7 @@ impl TaintBuilder<'_> {
             }
             self.check_single_param_bound(nid, idx, tv.effective(), recv_span, violations);
         }
-        let param_indices = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+        let param_indices = self.call_arg_param_indices(meta, args, param_offset, positional);
         for (pos, arg) in args.iter().enumerate() {
             let pidx = param_indices[pos];
             let tv = arg_vals.get(pos + param_offset).unwrap_or(&TaintVal::CLEAN);

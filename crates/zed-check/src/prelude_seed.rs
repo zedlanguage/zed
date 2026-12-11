@@ -144,6 +144,18 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
 
 pub(crate) fn index_resolved_defs(env: &mut TypeEnv, resolved: &ResolvedUnit, interner: &Interner) {
     let mut used = vec![false; resolved.defs.len()];
+    let mut seen_chain_prefix: zed_hash::FastHashMap<u32, usize> = zed_hash::FastHashMap::default();
+    let mut mark_chain = |used: &mut [bool], chain_id: u32, slice: &[DefId]| {
+        let entry = seen_chain_prefix.entry(chain_id).or_insert(0);
+        if *entry < slice.len() {
+            for &d in &slice[*entry..] {
+                if let Some(slot) = used.get_mut(d.0 as usize) {
+                    *slot = true;
+                }
+            }
+            *entry = slice.len();
+        }
+    };
     for (_, res) in resolved.expr_resolutions() {
         match *res {
             Resolution::Single(d) => {
@@ -152,9 +164,10 @@ pub(crate) fn index_resolved_defs(env: &mut TypeEnv, resolved: &ResolvedUnit, in
                 }
             }
             Resolution::Overload(os) | Resolution::Ufcs { candidates: os, .. } => {
-                for d in resolved.overload_candidates(os) {
-                    if let Some(slot) = used.get_mut(d.0 as usize) {
-                        *slot = true;
+                if let Some((first, second)) = resolved.overload_chains(os) {
+                    mark_chain(&mut used, first.0, first.1);
+                    if let Some((sid, sslice)) = second {
+                        mark_chain(&mut used, sid, sslice);
                     }
                 }
             }
@@ -189,67 +202,79 @@ pub(crate) fn seed_prelude_func(
     let a = &mut env.arena;
     let (int_ty, f64_ty, f32_ty, str_ty, any_ty, unit_ty) =
         (a.int_ty, a.f64_ty, a.f32_ty, a.str_ty, a.any, a.unit);
-    let non_neg_int = a.int_interval(Interval::at_least(Int::zero()));
-    let pos_int = a.int_interval(Interval::at_least(Int::from(1)));
-    let low_scalar = a.int_interval(Interval::from_i64(0, 0xD7FF));
-    let high_scalar = a.int_interval(Interval::from_i64(0xE000, 0x10_FFFF));
-    let unicode_scalar_ty = a.union([low_scalar, high_scalar]);
-    let str_or_bad_enc = a.union([str_ty, env.bad_encoding_ty]);
-    let int_cast_ret = a.union([int_ty, env.not_finite_ty, env.remaps.invalid_ty]);
-    let f64_cast_ret = a.union([f64_ty, env.remaps.invalid_ty]);
-    let pmu_unavail_ty = interner
-        .get("pmuUnavailable")
-        .map_or(a.any_atom, |s| a.atom(s));
-    let pmu_mux_ty = interner
-        .get("pmuMultiplexed")
-        .map_or(a.any_atom, |s| a.atom(s));
-    let pmu_handle_res = a.union([pos_int, pmu_unavail_ty]);
-    let pmu_unit_res = a.union([unit_ty, pmu_unavail_ty]);
-    let pmu_read_res = a.union([non_neg_int, pmu_unavail_ty, pmu_mux_ty]);
-    let heap_stat_res = a.union([non_neg_int, pmu_unavail_ty]);
-    let num_ty = a.union([int_ty, a.rat_ty, f64_ty, f32_ty]);
-    let num_or_str = a.union([num_ty, str_ty]);
-    let str_cast_arg = a.union([int_ty, a.rat_ty, f64_ty, f32_ty, a.bool_ty, str_ty]);
-    let (arr_any, set_any, map_any, rng_any) = (
-        a.array(any_ty),
-        a.set(any_ty),
-        a.map(any_ty, any_ty),
-        a.range(any_ty),
-    );
-    let len_arg = a.union([
-        arr_any,
-        set_any,
-        map_any,
-        rng_any,
-        str_ty,
-        a.bytes_ty,
-        env.interval_set_ty,
-    ]);
+    let non_neg = |a: &mut TypeArena| a.int_interval(Interval::at_least(Int::zero()));
+    let pmu_atom =
+        |a: &mut TypeArena, tag: &str| interner.get(tag).map_or(a.any_atom, |s| a.atom(s));
 
     let (param_tys, ret_ty): (Vec<TypeId>, TypeId) = match name {
-        "abs" => (vec![int_ty], non_neg_int),
+        "abs" => (vec![int_ty], non_neg(a)),
         "min" | "max" | "bitXor" | "bitAnd" | "bitOr" => (vec![int_ty, int_ty], int_ty),
-        "shl" | "shr" => (vec![int_ty, non_neg_int], int_ty),
-        "len" => (vec![len_arg], non_neg_int),
+        "shl" | "shr" => (vec![int_ty, non_neg(a)], int_ty),
+        "len" => {
+            let (ar, st, mp, rn) = (
+                a.array(any_ty),
+                a.set(any_ty),
+                a.map(any_ty, any_ty),
+                a.range(any_ty),
+            );
+            let arg = a.union([ar, st, mp, rn, str_ty, a.bytes_ty, env.interval_set_ty]);
+            (vec![arg], non_neg(a))
+        }
         "round" | "floor" | "ceil" | "trunc" => (vec![f64_ty], int_ty),
         "show" => (vec![any_ty], str_ty),
         "print" => (vec![any_ty], unit_ty),
-        "int" => (vec![num_or_str], int_cast_ret),
-        "f64" => (vec![num_or_str], f64_cast_ret),
-        "f32" => (vec![num_ty], f32_ty),
-        "Utf8String" => (vec![str_cast_arg], str_ty),
-        "from_codepoint" => (vec![unicode_scalar_ty], str_ty),
+        "int" => {
+            let num = a.union([int_ty, a.rat_ty, f64_ty, f32_ty, str_ty]);
+            let ret = a.union([int_ty, env.not_finite_ty, env.remaps.invalid_ty]);
+            (vec![num], ret)
+        }
+        "f64" => {
+            let num = a.union([int_ty, a.rat_ty, f64_ty, f32_ty, str_ty]);
+            let ret = a.union([f64_ty, env.remaps.invalid_ty]);
+            (vec![num], ret)
+        }
+        "f32" => (vec![a.union([int_ty, a.rat_ty, f64_ty, f32_ty])], f32_ty),
+        "Utf8String" => (
+            vec![a.union([int_ty, a.rat_ty, f64_ty, f32_ty, a.bool_ty, str_ty])],
+            str_ty,
+        ),
+        "from_codepoint" => {
+            let lo = a.int_interval(Interval::from_i64(0, 0xD7FF));
+            let hi = a.int_interval(Interval::from_i64(0xE000, 0x10_FFFF));
+            (vec![a.union([lo, hi])], str_ty)
+        }
         "codec_apply" => (vec![int_ty, int_ty, any_ty], any_ty),
-        "str_from_bytes" => (vec![a.bytes_ty], str_or_bad_enc),
-        "pmu_open" => (vec![], pmu_handle_res),
-        "pmu_start" | "pmu_close" => (vec![int_ty], pmu_unit_res),
-        "pmu_stop_read" => (vec![int_ty], pmu_read_res),
-        "heap_alloc_bytes" | "heap_live_objects" => (vec![], heap_stat_res),
+        "str_from_bytes" => (vec![a.bytes_ty], a.union([str_ty, env.bad_encoding_ty])),
+        "pmu_open" => {
+            let pos = a.int_interval(Interval::at_least(Int::from(1)));
+            let unavail = pmu_atom(a, "pmuUnavailable");
+            (vec![], a.union([pos, unavail]))
+        }
+        "pmu_start" | "pmu_close" => {
+            let unavail = pmu_atom(a, "pmuUnavailable");
+            (vec![int_ty], a.union([unit_ty, unavail]))
+        }
+        "pmu_stop_read" => {
+            let nn = non_neg(a);
+            let u = pmu_atom(a, "pmuUnavailable");
+            let m = pmu_atom(a, "pmuMultiplexed");
+            (vec![int_ty], a.union([nn, u, m]))
+        }
+        "heap_alloc_bytes" | "heap_live_objects" => {
+            let nn = non_neg(a);
+            let u = pmu_atom(a, "pmuUnavailable");
+            (vec![], a.union([nn, u]))
+        }
         "keypath_shard" => (vec![any_ty, int_ty, int_ty], int_ty),
         "keypaths" => {
-            let coll = a.union([arr_any, set_any, map_any, rng_any]);
-            let str_arr = a.array(str_ty);
-            (vec![coll], str_arr)
+            let (ar, st, mp, rn) = (
+                a.array(any_ty),
+                a.set(any_ty),
+                a.map(any_ty, any_ty),
+                a.range(any_ty),
+            );
+            let coll = a.union([ar, st, mp, rn]);
+            (vec![coll], a.array(str_ty))
         }
         _ => {
             if !referenced {

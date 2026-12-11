@@ -58,6 +58,7 @@ impl TaintBuilder<'_> {
         call_chains: &mut CallChainMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
+        let prev_call = self.cur_call_eid.replace(call_eid);
         let callee_val = self.live_val(callee, expr_vals);
         let arg_vals = self.collect_arg_vals(call_eid, args, locals, expr_vals);
         let joined_args = arg_vals
@@ -78,6 +79,7 @@ impl TaintBuilder<'_> {
                 violations.is_some(),
             )
         {
+            self.cur_call_eid = prev_call;
             return val;
         }
         let call_span = self.ast.expr_span(call_eid).unwrap_or_else(Span::synthetic);
@@ -121,6 +123,7 @@ impl TaintBuilder<'_> {
             violations,
         );
         tv.param_mask.union_assign(&extra_pmask);
+        self.cur_call_eid = prev_call;
         tv
     }
 
@@ -203,6 +206,7 @@ impl TaintBuilder<'_> {
         call_chains: &CallChainMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
+        let prev_call = self.cur_call_eid.replace(call_eid);
         let recv_val = self.live_val(receiver, expr_vals);
         let arg_vals = self.collect_arg_vals(call_eid, args, locals, expr_vals);
         let mname = self.interner.resolve(method).unwrap_or("");
@@ -226,12 +230,12 @@ impl TaintBuilder<'_> {
             violations.as_deref_mut(),
         );
 
-        if !targets.is_empty() {
+        let res = if !targets.is_empty() {
             let mut full_args = Vec::with_capacity(arg_vals.len() + 1);
             full_args.push(recv_val);
             full_args.extend(arg_vals);
             let recv_sp = self.ast.expr_span(receiver).unwrap_or_else(Span::synthetic);
-            return self.apply_resolved_callees(
+            self.apply_resolved_callees(
                 call_eid,
                 None,
                 &TaintVal::CLEAN,
@@ -249,24 +253,26 @@ impl TaintBuilder<'_> {
                 expr_vals,
                 closure_envs,
                 violations,
-            );
-        }
-
-        self.eval_unresolved_method_taint(
-            call_eid,
-            mname,
-            receiver,
-            &recv_val,
-            args,
-            &arg_vals,
-            in_cs,
-            summaries,
-            param_paths,
-            call_chains,
-            expr_vals,
-            closure_envs,
-            violations,
-        )
+            )
+        } else {
+            self.eval_unresolved_method_taint(
+                call_eid,
+                mname,
+                receiver,
+                &recv_val,
+                args,
+                &arg_vals,
+                in_cs,
+                summaries,
+                param_paths,
+                call_chains,
+                expr_vals,
+                closure_envs,
+                violations,
+            )
+        };
+        self.cur_call_eid = prev_call;
+        res
     }
 
     #[expect(

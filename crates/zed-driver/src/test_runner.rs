@@ -10,9 +10,9 @@ use zed_codegen::{JitConfig, JitModule};
 use zed_intern::{Interner, SymId};
 use zed_rt::RtContext;
 use zed_syntax::ast::{AstArena, Decl, Expr, ExprId};
-use zed_syntax::format::format_expr;
+use zed_syntax::{SyntaxMode, format_expr_with_mode};
 
-use crate::pipeline::{CompileConfig, RunConfig, compile_source};
+use crate::pipeline::{CompileConfig, RunConfig, compile_source_with_mode};
 use crate::unit_link::{compile_workspace_file, compile_workspace_with_overlays_opts};
 use crate::value_codec::surface_eq_and_format_owned;
 use crate::workspace_fs::{discover_package_root, source_has_imports};
@@ -54,22 +54,37 @@ struct PlannedTest {
 /// all inline `test { ... }` tables (on functions and methods) and `test_*`
 /// functions natively via Cranelift JIT.
 pub fn run_tests_file(path: &Path, config: &RunConfig) -> Result<TestSuiteReport, DriverError> {
+    run_tests_file_with_mode(path, config, SyntaxMode::Legacy)
+}
+
+/// Like [`run_tests_file`], parsing under an explicit [`SyntaxMode`].
+pub fn run_tests_file_with_mode(
+    path: &Path,
+    config: &RunConfig,
+    mode: SyntaxMode,
+) -> Result<TestSuiteReport, DriverError> {
     let source = fs::read_to_string(path).map_err(io_err)?;
     let label = path.display().to_string();
     if discover_package_root(path).is_none() && !source_has_imports(&source) {
-        return run_tests_source(&label, &source, config);
+        return run_tests_source_with_mode(&label, &source, config, mode);
     }
-    let ws = compile_workspace_file(path, PackageConfig::default())?;
+    let pkg_cfg = PackageConfig {
+        syntax_mode: mode,
+        ..PackageConfig::default()
+    };
+    let ws = compile_workspace_file(path, pkg_cfg)?;
     let _ = ws.require_compiled()?;
     let Some(loaded) = ws.workspace.as_ref() else {
         return Err(DriverError::MissingEntry);
     };
+    let effective_mode = loaded.syntax_mode;
     let entry_u = &loaded.units[loaded.entry_unit.index()];
     let (harness_src, planned) = build_test_harness(
         &entry_u.source,
         &entry_u.parsed.arena,
         &entry_u.parsed.top_decls,
         &loaded.interner,
+        effective_mode,
     );
     if planned.is_empty() {
         return Ok(TestSuiteReport {
@@ -81,20 +96,12 @@ pub fn run_tests_file(path: &Path, config: &RunConfig) -> Result<TestSuiteReport
     let canon = fs::canonicalize(path).map_err(io_err)?;
     let mut overlays = BTreeMap::new();
     overlays.insert(canon, harness_src);
-    let (ws_harness, _) =
-        compile_workspace_with_overlays_opts(path, PackageConfig::default(), &overlays, true)?;
-    let compiled = ws_harness.require_compiled()?;
-    let res = compiled.residual().ok_or(DriverError::MissingEntry)?;
-    let jit = JitModule::compile(
-        &res.residual_module,
-        &res.residual_rc_plan,
-        JitConfig {
-            opt_level: config.opt_level,
-            enable_proof_opts: config.enable_proof_opts,
-            atoms: compiled.atoms,
-        },
-    )?;
-    execute_planned_tests(&jit, &compiled.interner, &planned, config.stack_limit)
+    let harness_pkg = PackageConfig {
+        syntax_mode: effective_mode,
+        ..PackageConfig::default()
+    };
+    let (ws_harness, _) = compile_workspace_with_overlays_opts(path, harness_pkg, &overlays, true)?;
+    run_compiled_planned(ws_harness.require_compiled()?, &planned, config)
 }
 
 /// Compiles `source` and runs all inline `test { input -> expected }` rows (on
@@ -105,19 +112,29 @@ pub fn run_tests_source(
     source: &str,
     config: &RunConfig,
 ) -> Result<TestSuiteReport, DriverError> {
-    let base = compile_source(file_name, source, CompileConfig::default())?;
+    run_tests_source_with_mode(file_name, source, config, SyntaxMode::Legacy)
+}
+
+/// Like [`run_tests_source`], parsing under an explicit [`SyntaxMode`].
+pub fn run_tests_source_with_mode(
+    file_name: &str,
+    source: &str,
+    config: &RunConfig,
+    mode: SyntaxMode,
+) -> Result<TestSuiteReport, DriverError> {
+    let base = compile_source_with_mode(file_name, source, CompileConfig::default(), mode)?;
     if base.has_errors() {
         return Err(DriverError::CompileFailed {
             error_count: base.diagnostics.error_count(),
             rendered: base.render_diagnostics(crate::DiagFormat::Plain),
         });
     }
-
     let (harness_src, planned) = build_test_harness(
         source,
         &base.staged.parsed.arena,
         &base.staged.parsed.top_decls,
         &base.interner,
+        mode,
     );
     if planned.is_empty() {
         return Ok(TestSuiteReport {
@@ -126,14 +143,22 @@ pub fn run_tests_source(
             failed: 0,
         });
     }
-
-    let compiled = compile_source(file_name, &harness_src, CompileConfig::default())?;
+    let compiled =
+        compile_source_with_mode(file_name, &harness_src, CompileConfig::default(), mode)?;
     if compiled.has_errors() {
         return Err(DriverError::CompileFailed {
             error_count: compiled.diagnostics.error_count(),
             rendered: compiled.render_diagnostics(crate::DiagFormat::Plain),
         });
     }
+    run_compiled_planned(&compiled, &planned, config)
+}
+
+fn run_compiled_planned(
+    compiled: &crate::pipeline::CompiledUnit,
+    planned: &[PlannedTest],
+    config: &RunConfig,
+) -> Result<TestSuiteReport, DriverError> {
     let res = compiled.residual().ok_or(DriverError::MissingEntry)?;
     let jit = JitModule::compile(
         &res.residual_module,
@@ -144,8 +169,7 @@ pub fn run_tests_source(
             atoms: compiled.atoms,
         },
     )?;
-
-    execute_planned_tests(&jit, &compiled.interner, &planned, config.stack_limit)
+    execute_planned_tests(&jit, &compiled.interner, planned, config.stack_limit)
 }
 
 fn build_test_harness(
@@ -153,6 +177,7 @@ fn build_test_harness(
     ast: &AstArena,
     top_decls: &[zed_syntax::ast::DeclId],
     interner: &Interner,
+    mode: SyntaxMode,
 ) -> (String, Vec<PlannedTest>) {
     let mut harness = String::from(source);
     if !harness.ends_with('\n') {
@@ -172,7 +197,15 @@ fn build_test_harness(
         while let Some(Decl::Annotated { decl, .. }) = ast.decl(id) {
             id = *decl;
         }
-        append_decl_tests(ast, id, interner, &mut harness, &mut planned, &mut idx);
+        append_decl_tests(
+            ast,
+            id,
+            interner,
+            mode,
+            &mut harness,
+            &mut planned,
+            &mut idx,
+        );
     }
     (harness, planned)
 }
@@ -181,6 +214,7 @@ fn append_decl_tests(
     ast: &AstArena,
     id: zed_syntax::ast::DeclId,
     interner: &Interner,
+    mode: SyntaxMode,
     harness: &mut String,
     planned: &mut Vec<PlannedTest>,
     idx: &mut usize,
@@ -197,8 +231,8 @@ fn append_decl_tests(
             };
             if !tests.is_empty() {
                 for (row_idx, case) in tests.iter().enumerate() {
-                    let call_args = format_test_args(ast, interner, case.input, params.len());
-                    let exp_text = format_expr(ast, interner, case.expected);
+                    let call_args = format_test_args(ast, interner, case.input, params.len(), mode);
+                    let exp_text = format_expr_with_mode(ast, interner, case.expected, mode);
                     let (actual_fn, expect_fn) = next_fresh_test_pair(interner, idx);
                     let _ = writeln!(harness, "{actual_fn}() = {fname}({call_args});");
                     let _ = writeln!(harness, "{expect_fn}() = {exp_text};");
@@ -232,8 +266,8 @@ fn append_decl_tests(
             };
             for (row_idx, case) in tests.iter().enumerate() {
                 let call_expr =
-                    format_method_test_call(ast, interner, mname, case.input, params.len());
-                let exp_text = format_expr(ast, interner, case.expected);
+                    format_method_test_call(ast, interner, mname, case.input, params.len(), mode);
+                let exp_text = format_expr_with_mode(ast, interner, case.expected, mode);
                 let (actual_fn, expect_fn) = next_fresh_test_pair(interner, idx);
                 let _ = writeln!(harness, "{actual_fn}() = {call_expr};");
                 let _ = writeln!(harness, "{expect_fn}() = {exp_text};");
@@ -266,23 +300,24 @@ fn format_method_test_call(
     mname: &str,
     input: ExprId,
     extra_param_count: usize,
+    mode: SyntaxMode,
 ) -> String {
     if extra_param_count == 0 {
-        let recv = format_expr(ast, interner, input);
+        let recv = format_expr_with_mode(ast, interner, input, mode);
         return format!("({recv}).{mname}()");
     }
     if let Some(Expr::Tuple(items)) = ast.expr(input)
         && items.len() == extra_param_count + 1
     {
-        let recv = format_expr(ast, interner, items[0]);
+        let recv = format_expr_with_mode(ast, interner, items[0], mode);
         let rest = items[1..]
             .iter()
-            .map(|&e| format_expr(ast, interner, e))
+            .map(|&e| format_expr_with_mode(ast, interner, e, mode))
             .collect::<Vec<_>>()
             .join(", ");
         return format!("({recv}).{mname}({rest})");
     }
-    let recv = format_expr(ast, interner, input);
+    let recv = format_expr_with_mode(ast, interner, input, mode);
     format!("({recv}).{mname}()")
 }
 
@@ -291,6 +326,7 @@ fn format_test_args(
     interner: &Interner,
     input: ExprId,
     param_count: usize,
+    mode: SyntaxMode,
 ) -> String {
     if param_count == 0 {
         return String::new();
@@ -301,11 +337,11 @@ fn format_test_args(
     {
         return items
             .iter()
-            .map(|&e| format_expr(ast, interner, e))
+            .map(|&e| format_expr_with_mode(ast, interner, e, mode))
             .collect::<Vec<_>>()
             .join(", ");
     }
-    format_expr(ast, interner, input)
+    format_expr_with_mode(ast, interner, input, mode)
 }
 
 fn execute_planned_tests(
@@ -386,10 +422,11 @@ mod tests {
         .unwrap();
         assert_eq!((rep.passed, rep.failed), (1, 1));
 
-        let unit = compile_source(
+        let unit = compile_source_with_mode(
             "unit.zed",
             "id(x: int) -> int = x;\nok() -> int = 1;\nheap_ok() -> (int, int) = (1, 2);\n",
             CompileConfig::default(),
+            SyntaxMode::Legacy,
         )
         .unwrap();
         let res = unit.residual().unwrap();
@@ -403,33 +440,19 @@ mod tests {
         )
         .unwrap();
 
-        let missing_actual = [PlannedTest {
-            label: "m1".to_owned(),
-            actual_fn: "no_such_actual".to_owned(),
-            expect_fn: "ok".to_owned(),
-        }];
-        assert!(execute_planned_tests(&jit, &unit.interner, &missing_actual, 64).is_err());
-
-        let missing_expect = [PlannedTest {
-            label: "m2".to_owned(),
-            actual_fn: "ok".to_owned(),
-            expect_fn: "no_such_expect".to_owned(),
-        }];
-        assert!(execute_planned_tests(&jit, &unit.interner, &missing_expect, 64).is_err());
-
-        let bad_actual_arity = [PlannedTest {
-            label: "m3".to_owned(),
-            actual_fn: "id".to_owned(),
-            expect_fn: "ok".to_owned(),
-        }];
-        assert!(execute_planned_tests(&jit, &unit.interner, &bad_actual_arity, 64).is_err());
-
-        let bad_expect_arity = [PlannedTest {
-            label: "m4".to_owned(),
-            actual_fn: "ok".to_owned(),
-            expect_fn: "id".to_owned(),
-        }];
-        assert!(execute_planned_tests(&jit, &unit.interner, &bad_expect_arity, 64).is_err());
+        for (label, actual_fn, expect_fn) in [
+            ("m1", "no_such_actual", "ok"),
+            ("m2", "ok", "no_such_expect"),
+            ("m3", "id", "ok"),
+            ("m4", "ok", "id"),
+        ] {
+            let plan = [PlannedTest {
+                label: label.to_owned(),
+                actual_fn: actual_fn.to_owned(),
+                expect_fn: expect_fn.to_owned(),
+            }];
+            assert!(execute_planned_tests(&jit, &unit.interner, &plan, 64).is_err());
+        }
 
         // Regression: error evaluating `expect_sym` releases heap-allocated `actual_w` cleanly.
         let heap_sym = unit.interner.get("heap_ok").unwrap();
@@ -440,21 +463,20 @@ mod tests {
         assert_eq!(leak_rt.heap.live_objects(), 0);
 
         // Exercise defensive `interner.resolve(...) == None` guards in `append_decl_tests`.
-        let parsed = compile_source(
+        let parsed = compile_source_with_mode(
             "m_cov.zed",
             "struct Pt { x: int }\nf(x: int) -> int = x\ntest { 1 -> 1 }\nPt.add(k: int) -> int = this.x + k\ntest { (Pt(x: 1), 2) -> 3 }\n",
             CompileConfig::default(),
+            SyntaxMode::Legacy,
         )
         .unwrap();
-        let empty = Interner::new();
-        let mut h = String::new();
-        let mut pl = Vec::new();
-        let mut idx = 0;
+        let (empty, mut h, mut pl, mut idx) = (Interner::new(), String::new(), Vec::new(), 0);
         for &d in &parsed.staged.parsed.top_decls {
             append_decl_tests(
                 &parsed.staged.parsed.arena,
                 d,
                 &empty,
+                SyntaxMode::Legacy,
                 &mut h,
                 &mut pl,
                 &mut idx,

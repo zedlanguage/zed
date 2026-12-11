@@ -1,8 +1,8 @@
-//! Type-directed conversion from `zed-kernel` [`Value`] to standalone `zed-rt`
-//! [`Word`] preserving exact runtime container tags (`PSet` vs `PMap`,
-//! `PVecRoot` vs `Tuple`) for canonical differential oracle parity.
+//! Type-directed iterative conversion from `zed-kernel` [`Value`] to standalone
+//! `zed-rt` [`OwnedWord`] preserving exact runtime container tags (`PSet` vs
+//! `PMap`, `PVecRoot` vs `Tuple`) for canonical differential oracle parity.
 
-use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use zed_codegen::rt_owned;
 use zed_intern::SymId;
@@ -13,10 +13,21 @@ use zed_types::{TypeArena, TypeId, TypeNode};
 use crate::value_codec::kernel_to_word;
 use crate::{DriverError, rt_err};
 
+enum TypedFinish {
+    Seq { is_array: bool, len: usize },
+    Set(usize),
+    Map(usize),
+    Record(Vec<u32>),
+    Atom(u32, usize),
+}
+
+enum TypedTask<'a> {
+    Enter(&'a Value, Option<TypeId>),
+    Finish(TypedFinish),
+}
+
 /// Converts `val` into a linear [`OwnedWord`] handle guided by its checked semantic
-/// type `ty` inside `arena`. Returns `(word, exact_tags)` where `exact_tags` is
-/// `true` iff every container carrier (`Set` vs `Map`, `Array` vs `Tuple`) was
-/// uniquely determined by `ty`.
+/// type `ty` inside `arena`, using a strictly iterative explicit stack.
 pub(crate) fn kernel_to_word_typed(
     ctx: &mut RtContext,
     val: &Value,
@@ -24,24 +35,146 @@ pub(crate) fn kernel_to_word_typed(
     arena: &TypeArena,
 ) -> Result<(OwnedWord, bool), DriverError> {
     let mut exact = true;
-    let word = convert_val(ctx, val, ty, arena, &mut exact)?;
-    Ok((word, exact))
+    let mut work = vec![TypedTask::Enter(val, ty)];
+    let mut vals: Vec<OwnedWord> = Vec::new();
+    while let Some(task) = work.pop() {
+        let step = match task {
+            TypedTask::Enter(v, tid) => {
+                enter_typed(ctx, v, tid, arena, &mut exact, &mut work, &mut vals)
+            }
+            TypedTask::Finish(fin) => finish_typed(ctx, fin, &mut vals),
+        };
+        if let Err(err) = step {
+            release_words(ctx, vals);
+            return Err(err);
+        }
+    }
+    Ok((vals.pop().unwrap_or_else(OwnedWord::unit), exact))
 }
 
-fn convert_val(
+fn enter_typed<'a>(
     ctx: &mut RtContext,
-    val: &Value,
+    val: &'a Value,
     ty: Option<TypeId>,
     arena: &TypeArena,
     exact: &mut bool,
-) -> Result<OwnedWord, DriverError> {
+    work: &mut Vec<TypedTask<'a>>,
+    vals: &mut Vec<OwnedWord>,
+) -> Result<(), DriverError> {
     match val {
-        Value::Tuple(xs) => convert_seq(ctx, xs, ty, arena, exact),
-        Value::Family(entries) => convert_family(ctx, entries, ty, arena, exact),
-        Value::Record(fields) => convert_record(ctx, fields, ty, arena, exact),
-        Value::Atom { name, payload } => convert_atom(ctx, *name, payload, ty, arena, exact),
-        _ => kernel_to_word(ctx, val),
+        Value::Tuple(xs) => {
+            let (is_array, elem_tys) = match classify_seq_type(ty, Some(xs.len()), arena) {
+                SeqKind::Array(elem_ty) => (true, vec![elem_ty; xs.len()]),
+                SeqKind::Tuple(elems) => (false, elems),
+                SeqKind::Ambiguous => {
+                    *exact = false;
+                    (false, vec![None; xs.len()])
+                }
+            };
+            work.push(TypedTask::Finish(TypedFinish::Seq {
+                is_array,
+                len: xs.len(),
+            }));
+            for (v, ety) in xs.iter().zip(elem_tys).rev() {
+                work.push(TypedTask::Enter(v, ety));
+            }
+        }
+        Value::Family(entries) => match classify_family_type(ty, arena) {
+            FamilyKind::Set(elem_ty) if !entries.iter().any(|(k, v)| v.is_atom() && k != v) => {
+                work.push(TypedTask::Finish(TypedFinish::Set(entries.len())));
+                for k in entries.keys().rev() {
+                    work.push(TypedTask::Enter(k, elem_ty));
+                }
+            }
+            kind => {
+                let (k_ty, v_ty) = match kind {
+                    FamilyKind::Set(e) => (e, None),
+                    FamilyKind::Map(k, v) => (k, v),
+                    FamilyKind::Ambiguous => {
+                        *exact = false;
+                        (None, None)
+                    }
+                };
+                work.push(TypedTask::Finish(TypedFinish::Map(entries.len())));
+                for (k, v) in entries.iter().rev() {
+                    work.push(TypedTask::Enter(v, v_ty));
+                    work.push(TypedTask::Enter(k, k_ty));
+                }
+            }
+        },
+        Value::Record(fields) => {
+            let keys: Vec<u32> = fields.keys().map(|k| k.0).collect();
+            work.push(TypedTask::Finish(TypedFinish::Record(keys)));
+            for (&k, v) in fields.iter().rev() {
+                let fty = ty.and_then(|t| lookup_record_field_ty(arena, t, k));
+                work.push(TypedTask::Enter(v, fty));
+            }
+        }
+        Value::Atom { name, payload } if !payload.is_empty() => {
+            let pty = ty.and_then(|t| lookup_atom_payload_ty(arena, t, *name));
+            let elem_tys: Vec<Option<TypeId>> = if payload.len() == 1 {
+                vec![pty]
+            } else {
+                match classify_seq_type(pty, Some(payload.len()), arena) {
+                    SeqKind::Tuple(elems) => elems,
+                    _ => vec![None; payload.len()],
+                }
+            };
+            work.push(TypedTask::Finish(TypedFinish::Atom(name.0, payload.len())));
+            for (v, ety) in payload.iter().zip(elem_tys).rev() {
+                work.push(TypedTask::Enter(v, ety));
+            }
+        }
+        _ => vals.push(kernel_to_word(ctx, val)?),
     }
+    Ok(())
+}
+
+fn finish_typed(
+    ctx: &mut RtContext,
+    fin: TypedFinish,
+    vals: &mut Vec<OwnedWord>,
+) -> Result<(), DriverError> {
+    let n = match &fin {
+        TypedFinish::Seq { len, .. } | TypedFinish::Set(len) | TypedFinish::Atom(_, len) => *len,
+        TypedFinish::Map(p) => p.saturating_mul(2),
+        TypedFinish::Record(k) => k.len(),
+    };
+    let items: Vec<OwnedWord> = vals.drain(vals.len().saturating_sub(n)..).collect();
+    let out = match fin {
+        TypedFinish::Seq { is_array, .. } => {
+            let refs: Vec<_> = items.iter().collect();
+            if is_array {
+                ctx.heap.alloc_pvec_owned(&refs)
+            } else {
+                ctx.heap.alloc_tuple_owned(&refs)
+            }
+        }
+        TypedFinish::Set(_) => {
+            let refs: Vec<_> = items.iter().collect();
+            ctx.heap.alloc_pset_owned(&refs)
+        }
+        TypedFinish::Map(_) => {
+            let refs: Vec<_> = items
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[k, v]| (k, v))
+                .collect();
+            ctx.heap.alloc_pmap_owned(&refs)
+        }
+        TypedFinish::Record(keys) => {
+            let refs: Vec<_> = keys.iter().copied().zip(items.iter()).collect();
+            ctx.heap.alloc_record_owned(&refs)
+        }
+        TypedFinish::Atom(tag, _) => {
+            let refs: Vec<_> = items.iter().collect();
+            rt_owned::encode_atom_payload_owned(ctx, tag, &refs)
+        }
+    };
+    release_words(ctx, items);
+    vals.push(out.map_err(rt_err)?);
+    Ok(())
 }
 
 pub(crate) enum SeqKind {
@@ -156,42 +289,6 @@ pub(crate) fn type_contains_any(ty: Option<TypeId>, arena: &TypeArena) -> bool {
     found
 }
 
-fn convert_seq(
-    ctx: &mut RtContext,
-    xs: &[Value],
-    ty: Option<TypeId>,
-    arena: &TypeArena,
-    exact: &mut bool,
-) -> Result<OwnedWord, DriverError> {
-    let kind = classify_seq_type(ty, Some(xs.len()), arena);
-    let (is_array, elem_tys) = match kind {
-        SeqKind::Array(elem_ty) => (true, vec![elem_ty; xs.len()]),
-        SeqKind::Tuple(elems) => (false, elems),
-        SeqKind::Ambiguous => {
-            *exact = false;
-            (false, vec![None; xs.len()])
-        }
-    };
-    let mut items = Vec::with_capacity(xs.len());
-    for (v, ety) in xs.iter().zip(elem_tys) {
-        match convert_val(ctx, v, ety, arena, exact) {
-            Ok(w) => items.push(w),
-            Err(err) => {
-                release_words(ctx, items);
-                return Err(err);
-            }
-        }
-    }
-    let refs: Vec<&OwnedWord> = items.iter().collect();
-    let out = if is_array {
-        ctx.heap.alloc_pvec_owned(&refs)
-    } else {
-        ctx.heap.alloc_tuple_owned(&refs)
-    };
-    release_words(ctx, items);
-    out.map_err(rt_err)
-}
-
 pub(crate) enum FamilyKind {
     Set(Option<TypeId>),
     Map(Option<TypeId>, Option<TypeId>),
@@ -230,74 +327,6 @@ pub(crate) fn classify_family_type(ty: Option<TypeId>, arena: &TypeArena) -> Fam
     } else {
         FamilyKind::Map(map_k.flatten(), map_v.flatten())
     }
-}
-
-fn convert_family(
-    ctx: &mut RtContext,
-    entries: &BTreeMap<Value, Value>,
-    ty: Option<TypeId>,
-    arena: &TypeArena,
-    exact: &mut bool,
-) -> Result<OwnedWord, DriverError> {
-    match classify_family_type(ty, arena) {
-        FamilyKind::Set(elem_ty) => {
-            if entries.iter().any(|(k, v)| v.is_atom() && k != v) {
-                return convert_map_entries(ctx, entries, elem_ty, None, arena, exact);
-            }
-            let mut items = Vec::with_capacity(entries.len());
-            for k in entries.keys() {
-                match convert_val(ctx, k, elem_ty, arena, exact) {
-                    Ok(w) => items.push(w),
-                    Err(err) => {
-                        release_words(ctx, items);
-                        return Err(err);
-                    }
-                }
-            }
-            let refs: Vec<&OwnedWord> = items.iter().collect();
-            let out = ctx.heap.alloc_pset_owned(&refs);
-            release_words(ctx, items);
-            out.map_err(rt_err)
-        }
-        FamilyKind::Map(k_ty, v_ty) => convert_map_entries(ctx, entries, k_ty, v_ty, arena, exact),
-        FamilyKind::Ambiguous => {
-            *exact = false;
-            convert_map_entries(ctx, entries, None, None, arena, exact)
-        }
-    }
-}
-
-fn convert_map_entries(
-    ctx: &mut RtContext,
-    entries: &BTreeMap<Value, Value>,
-    k_ty: Option<TypeId>,
-    v_ty: Option<TypeId>,
-    arena: &TypeArena,
-    exact: &mut bool,
-) -> Result<OwnedWord, DriverError> {
-    let mut pairs = Vec::with_capacity(entries.len());
-    for (k, v) in entries {
-        let kw = match convert_val(ctx, k, k_ty, arena, exact) {
-            Ok(w) => w,
-            Err(err) => {
-                release_pairs(ctx, pairs);
-                return Err(err);
-            }
-        };
-        let vw = match convert_val(ctx, v, v_ty, arena, exact) {
-            Ok(w) => w,
-            Err(err) => {
-                let _ = ctx.heap.release(kw);
-                release_pairs(ctx, pairs);
-                return Err(err);
-            }
-        };
-        pairs.push((kw, vw));
-    }
-    let refs: Vec<(&OwnedWord, &OwnedWord)> = pairs.iter().map(|(k, v)| (k, v)).collect();
-    let out = ctx.heap.alloc_pmap_owned(&refs);
-    release_pairs(ctx, pairs);
-    out.map_err(rt_err)
 }
 
 pub(crate) fn lookup_record_field_ty(
@@ -353,127 +382,72 @@ pub(crate) fn lookup_atom_payload_ty(
     (!conflict).then_some(found).flatten()
 }
 
-fn convert_record(
-    ctx: &mut RtContext,
-    fields: &BTreeMap<SymId, Value>,
-    ty: Option<TypeId>,
-    arena: &TypeArena,
-    exact: &mut bool,
-) -> Result<OwnedWord, DriverError> {
-    let mut pairs = Vec::with_capacity(fields.len());
-    for (&k, v) in fields {
-        let fty = ty.and_then(|t| lookup_record_field_ty(arena, t, k));
-        match convert_val(ctx, v, fty, arena, exact) {
-            Ok(w) => pairs.push((k.0, w)),
-            Err(err) => {
-                for (_, prev) in pairs {
-                    let _ = ctx.heap.release(prev);
-                }
-                return Err(err);
-            }
-        }
-    }
-    let refs: Vec<(u32, &OwnedWord)> = pairs.iter().map(|(k, v)| (*k, v)).collect();
-    let out = ctx.heap.alloc_record_owned(&refs);
-    for (_, w) in pairs {
-        let _ = ctx.heap.release(w);
-    }
-    out.map_err(rt_err)
-}
-
-fn convert_atom(
-    ctx: &mut RtContext,
-    name: SymId,
-    payload: &[Value],
-    ty: Option<TypeId>,
-    arena: &TypeArena,
-    exact: &mut bool,
-) -> Result<OwnedWord, DriverError> {
-    if payload.is_empty() {
-        return Ok(OwnedWord::atom(name.0));
-    }
-    let pty = ty.and_then(|t| lookup_atom_payload_ty(arena, t, name));
-    let mut items = Vec::with_capacity(payload.len());
-    let elem_tys: Vec<Option<TypeId>> = if payload.len() == 1 {
-        vec![pty]
-    } else {
-        match classify_seq_type(pty, Some(payload.len()), arena) {
-            SeqKind::Tuple(elems) => elems,
-            _ => vec![None; payload.len()],
-        }
-    };
-    for (v, ety) in payload.iter().zip(elem_tys) {
-        match convert_val(ctx, v, ety, arena, exact) {
-            Ok(w) => items.push(w),
-            Err(err) => {
-                release_words(ctx, items);
-                return Err(err);
-            }
-        }
-    }
-    let refs: Vec<&OwnedWord> = items.iter().collect();
-    let out = rt_owned::encode_atom_payload_owned(ctx, name.0, &refs);
-    release_words(ctx, items);
-    out.map_err(rt_err)
-}
-
 fn release_words(ctx: &mut RtContext, words: Vec<OwnedWord>) {
     for w in words {
         let _ = ctx.heap.release(w);
     }
 }
 
-fn release_pairs(ctx: &mut RtContext, pairs: Vec<(OwnedWord, OwnedWord)>) {
-    for (k, v) in pairs {
-        let _ = ctx.heap.release(k);
-        let _ = ctx.heap.release(v);
-    }
-}
-
-fn values_all_identical(xs: &[Value], ys: &[Value]) -> bool {
-    xs.len() == ys.len()
-        && xs
-            .iter()
-            .zip(ys.iter())
-            .all(|(x, y)| values_bit_identical(x, y))
-}
-
-/// Returns `true` iff two [`Value`]s are bit-for-bit identical, checking exact
-/// IEEE-754 `f64::to_bits()` (`-0.0 != +0.0`, canonical `NaN == NaN`).
+/// Returns `true` iff two [`Value`]s are bit-for-bit identical (`-0.0 != +0.0`,
+/// canonical `NaN == NaN`), using a strictly iterative explicit worklist.
 #[must_use]
 pub fn values_bit_identical(lhs: &Value, rhs: &Value) -> bool {
-    match (lhs, rhs) {
-        (Value::F64(a), Value::F64(b)) => a.get().to_bits() == b.get().to_bits(),
-        (Value::Tuple(xs), Value::Tuple(ys)) => values_all_identical(xs, ys),
-        (Value::Record(xs), Value::Record(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys.iter())
-                    .all(|((kx, vx), (ky, vy))| kx == ky && values_bit_identical(vx, vy))
+    let mut stack = vec![(lhs, rhs)];
+    while let Some((a, b)) = stack.pop() {
+        let ok = match (a, b) {
+            (Value::F64(x), Value::F64(y)) => x.get().to_bits() == y.get().to_bits(),
+            (Value::Tuple(xs), Value::Tuple(ys)) => push_pair_slice(&mut stack, xs, ys),
+            (
+                Value::Atom {
+                    name: na,
+                    payload: pa,
+                },
+                Value::Atom {
+                    name: nb,
+                    payload: pb,
+                },
+            ) => na == nb && push_pair_slice(&mut stack, pa, pb),
+            (Value::Record(xs), Value::Record(ys)) => {
+                xs.len() == ys.len()
+                    && xs.iter().zip(ys.iter()).all(|((kx, vx), (ky, vy))| {
+                        let same = kx == ky;
+                        if same {
+                            stack.push((vx, vy));
+                        }
+                        same
+                    })
+            }
+            (Value::Family(xs), Value::Family(ys)) => {
+                xs.len() == ys.len() && {
+                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
+                        stack.push((kx, ky));
+                        stack.push((vx, vy));
+                    }
+                    true
+                }
+            }
+            _ => a == b,
+        };
+        if !ok {
+            return false;
         }
-        (Value::Family(xs), Value::Family(ys)) => {
-            xs.len() == ys.len()
-                && xs.iter().zip(ys.iter()).all(|((kx, vx), (ky, vy))| {
-                    values_bit_identical(kx, ky) && values_bit_identical(vx, vy)
-                })
-        }
-        (
-            Value::Atom {
-                name: na,
-                payload: pa,
-            },
-            Value::Atom {
-                name: nb,
-                payload: pb,
-            },
-        ) => na == nb && values_all_identical(pa, pb),
-        _ => lhs == rhs,
     }
+    true
+}
+
+fn push_pair_slice<'a>(
+    stack: &mut Vec<(&'a Value, &'a Value)>,
+    xs: &'a [Value],
+    ys: &'a [Value],
+) -> bool {
+    if xs.len() != ys.len() {
+        return false;
+    }
+    stack.extend(xs.iter().zip(ys.iter()));
+    true
 }
 
 pub(crate) fn write_interval_set_surface(ivs: &[zed_rt::RtInterval], out: &mut String) {
-    use std::fmt::Write as _;
     out.push_str("IntervalSet([");
     for (i, iv) in ivs.iter().enumerate() {
         if i > 0 {
@@ -485,7 +459,6 @@ pub(crate) fn write_interval_set_surface(ivs: &[zed_rt::RtInterval], out: &mut S
 }
 
 pub(crate) fn write_bytes_surface(bytes: &[u8], out: &mut String) {
-    use std::fmt::Write as _;
     out.push_str("Bytes(");
     for (i, &b) in bytes.iter().enumerate() {
         if i > 0 {
@@ -494,4 +467,34 @@ pub(crate) fn write_bytes_surface(bytes: &[u8], out: &mut String) {
         let _ = write!(out, "{b}");
     }
     out.push(')');
+}
+
+pub(crate) fn write_range_surface(b: zed_rt::RangeBody, out: &mut String) {
+    let _ = if (b.flags & zed_rt::RANGE_FLAG_OPEN) != 0 {
+        write!(out, "{}..", b.start)
+    } else if (b.flags & zed_rt::RANGE_FLAG_INCLUSIVE) != 0 {
+        write!(out, "{}..={}", b.start, b.end)
+    } else {
+        write!(out, "{}..<{}", b.start, b.end)
+    };
+    if b.step != 1 {
+        let _ = write!(out, " by {}", b.step);
+    }
+}
+
+pub(crate) fn decode_range_body(b: zed_rt::RangeBody) -> Result<zed_kernel::IntRange, DriverError> {
+    if b.step != 1 {
+        return Err(DriverError::Runtime(format!(
+            "cannot decode stepped runtime range (step={}) into unit-step kernel IntRange",
+            b.step
+        )));
+    }
+    let s = zed_num::Int::from(b.start);
+    Ok(if (b.flags & zed_rt::RANGE_FLAG_OPEN) != 0 {
+        zed_kernel::IntRange::open(s)
+    } else if (b.flags & zed_rt::RANGE_FLAG_INCLUSIVE) != 0 {
+        zed_kernel::IntRange::closed(s, zed_num::Int::from(b.end))
+    } else {
+        zed_kernel::IntRange::half_open(s, zed_num::Int::from(b.end))
+    })
 }

@@ -20,6 +20,19 @@ fn mk_tmp(tag: &str) -> PathBuf {
     dir
 }
 
+fn attach_libzed_sibling(base: &Path) {
+    let cand = std::env::var_os("ZED_LIBZED_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.join("zed.manifest").is_file())
+        .or_else(|| {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../libzed");
+            root.join("zed.manifest").is_file().then_some(root)
+        });
+    if let Some(target) = cand {
+        let _ = symlink(target, base.join(LIBZED_PKG_NAME));
+    }
+}
+
 #[test]
 fn canonicalizes_external_and_nested_libzed_paths() {
     let local = vec!["ds".to_owned()];
@@ -128,6 +141,7 @@ fn prunes_unreachable_non_entry_libzed_decls_and_enforces_external_grants() {
     use crate::workspace_loader::{PackageConfig, load_workspace_from_file};
 
     let base = mk_tmp("prune_grant");
+    attach_libzed_sibling(&base);
     let pkg = base.join("app");
     let _ = fs::create_dir_all(&pkg);
     let _ = fs::write(pkg.join("zed.manifest"), "version = \"0.1.0\";\n");
@@ -187,6 +201,7 @@ fn covers_pruning_edges_punning_overloads_and_empty_erased_paths() {
     use crate::workspace_loader::{PackageConfig, load_workspace_from_file};
 
     let base = mk_tmp("edges");
+    attach_libzed_sibling(&base);
     let pkg = base.join("app");
     let _ = fs::create_dir_all(&pkg);
     let _ = fs::write(pkg.join("zed.manifest"), "version = \"0.1.0\";\n");
@@ -348,11 +363,12 @@ fn enforces_in_tree_libzed_capability_grants_under_root_pkg() {
 
 #[test]
 fn pruning_skips_unreachable_overloads_interp_and_ufcs_without_dangling_shims() {
-    use crate::pipeline::{CompileConfig, RunConfig, compile_source, run_jit};
+    use crate::pipeline::{CompileConfig, RunConfig, compile_source_with_mode, run_jit};
     use crate::unit_link::link_workspace_to_source;
     use crate::workspace_loader::{PackageConfig, load_workspace_from_file};
 
     let base = mk_tmp("prune_no_dangling_shims");
+    attach_libzed_sibling(&base);
     let pkg = base.join("app");
     let _ = fs::create_dir_all(&pkg);
     let _ = fs::write(pkg.join("zed.manifest"), "version = \"0.1.0\";\n");
@@ -387,7 +403,12 @@ fn pruning_skips_unreachable_overloads_interp_and_ufcs_without_dangling_shims() 
             !linked.contains("dead_caller"),
             "unreachable decl retained:\n{linked}"
         );
-        let cu = compile_source("prune_shims", &linked, CompileConfig::default());
+        let cu = compile_source_with_mode(
+            "prune_shims",
+            &linked,
+            CompileConfig::default(),
+            ws.syntax_mode,
+        );
         assert!(cu.is_ok(), "compile error: {cu:?}");
         if let Ok(cu) = cu {
             assert!(!cu.has_errors(), "compile diags: {:?}", cu.diagnostics);
@@ -406,5 +427,41 @@ fn pruning_skips_unreachable_overloads_interp_and_ufcs_without_dangling_shims() 
     assert!(!span_in_erased(&erased, 20, 20));
     assert!(!span_in_erased(&erased, 20, 25));
     assert!(span_in_erased(&erased, 30, 35));
+
+    // Cover `workspace_fs` `libzed` compat parsing fallback and block-local `Stmt::Decl` stripping.
+    let mut interner = Interner::new();
+    let leg = crate::workspace_fs::parse_unit_with_libzed_compat(
+        FileId(0),
+        "f() -> int = { local x = 1; x };\n",
+        zed_syntax::SyntaxMode::Legacy,
+        true,
+        &mut interner,
+    );
+    assert!(leg.errors.is_empty());
+    assert_eq!(leg.arena.syntax_mode(), zed_syntax::SyntaxMode::Legacy);
+    let bad_both = crate::workspace_fs::parse_unit_with_libzed_compat(
+        FileId(0),
+        "f() = @@@;\n",
+        zed_syntax::SyntaxMode::Legacy,
+        true,
+        &mut interner,
+    );
+    assert!(!bad_both.errors.is_empty());
+    let src_decl = "f() -> int = { @pure local g(x: int) -> int = x; local y = g(1); y + 0 };\n";
+    let p_decl = zed_syntax::parse_module_with_mode(
+        FileId(0),
+        src_decl,
+        &mut interner,
+        zed_syntax::SyntaxMode::Legacy,
+    );
+    let mut edits = Vec::new();
+    crate::workspace_fs::collect_legacy_block_local_strip_edits(
+        src_decl,
+        &p_decl.arena,
+        &mut edits,
+    );
+    assert!(edits.len() >= 2);
+    let stripped = crate::workspace_fs::apply_non_overlapping_edits(src_decl, edits);
+    assert!(!stripped.contains("local "));
     let _ = fs::remove_dir_all(&base);
 }

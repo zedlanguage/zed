@@ -342,6 +342,118 @@ pub(crate) fn apply_non_overlapping_edits(
     out
 }
 
+use zed_syntax::ast::{AstArena, Decl, Expr, ExprId, Stmt};
+use zed_syntax::{ParseOutput, SyntaxMode, parse_module_with_mode};
+
+/// Parses a workspace unit under `mode`, automatically adopting
+/// [`SyntaxMode::DotAssign`] for `libzed` units when `mode == SyntaxMode::Legacy`
+/// and `DotAssign` parses cleanly (or with strictly fewer syntax errors).
+#[must_use]
+pub(crate) fn parse_unit_with_libzed_compat(
+    file_id: FileId,
+    source: &str,
+    mode: SyntaxMode,
+    is_libzed_unit: bool,
+    interner: &mut zed_intern::Interner,
+) -> ParseOutput {
+    if mode == SyntaxMode::DotAssign {
+        return parse_module_with_mode(file_id, source, interner, SyntaxMode::DotAssign);
+    }
+    if is_libzed_unit {
+        let dot = parse_module_with_mode(file_id, source, interner, SyntaxMode::DotAssign);
+        if dot.errors.is_empty() {
+            return dot;
+        }
+        let legacy = parse_module_with_mode(file_id, source, interner, SyntaxMode::Legacy);
+        return if legacy.errors.len() < dot.errors.len() {
+            legacy
+        } else {
+            dot
+        };
+    }
+    parse_module_with_mode(file_id, source, interner, SyntaxMode::Legacy)
+}
+
+/// Strips retired block-nested `local ` prefixes from a `Legacy`-parsed unit
+/// when linking it into a [`SyntaxMode::DotAssign`] workspace alongside
+/// external `DotAssign` `libzed` modules (`O(|AST|)` iterative).
+pub(crate) fn collect_legacy_block_local_strip_edits(
+    source: &str,
+    arena: &AstArena,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let bytes = source.as_bytes();
+    for raw in 0..u32::try_from(arena.expr_count()).unwrap_or(u32::MAX) {
+        let Some(Expr::Block { stmts, .. }) = arena.expr(ExprId(raw)) else {
+            continue;
+        };
+        for stmt in stmts {
+            let (is_local, decl_span) = match arena.stmt(*stmt) {
+                Some(Stmt::Bind { local: true, .. }) => (true, None),
+                Some(&Stmt::Decl(mut did)) => {
+                    while let Some(Decl::Annotated { decl, .. }) = arena.decl(did) {
+                        did = *decl;
+                    }
+                    let loc = matches!(
+                        arena.decl(did),
+                        Some(
+                            Decl::Bind { local: true, .. }
+                                | Decl::Function { local: true, .. }
+                                | Decl::Method { local: true, .. }
+                                | Decl::TypeAlias { local: true, .. }
+                                | Decl::Struct { local: true, .. }
+                        )
+                    );
+                    (loc, arena.decl_span(did))
+                }
+                _ => (false, None),
+            };
+            if !is_local {
+                continue;
+            }
+            let s = arena
+                .stmt_span(*stmt)
+                .or(decl_span)
+                .map_or(usize::MAX, |sp| sp.start.as_usize());
+            let mut probe = s;
+            if source.get(probe..probe.saturating_add(5)) != Some("local")
+                && let Some(dsp) = decl_span
+                && let Some(slice) = source.get(s..dsp.end.as_usize())
+                && let Some(rel) = find_ident_offset(slice, "local")
+            {
+                probe = s + rel;
+            }
+            if source.get(probe..probe.saturating_add(5)) == Some("local")
+                && bytes.get(probe + 5).is_some_and(u8::is_ascii_whitespace)
+            {
+                let mut end = probe + 5;
+                while bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
+                    end += 1;
+                }
+                push_valid_edit(source, probe, end, String::new(), edits);
+            }
+        }
+    }
+}
+
+/// Derives the workspace-wide [`SyntaxMode`]: `DotAssign` if requested or if
+/// any loaded unit parsed under `DotAssign`, otherwise `Legacy`.
+#[must_use]
+pub(crate) fn effective_workspace_mode(
+    configured: SyntaxMode,
+    units: &[crate::workspace_loader::LoadedUnit],
+) -> SyntaxMode {
+    if configured == SyntaxMode::DotAssign
+        || units
+            .iter()
+            .any(|u| u.parsed.arena.syntax_mode() == SyntaxMode::DotAssign)
+    {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    }
+}
+
 pub(crate) fn source_has_imports(source: &str) -> bool {
     let mut interner = zed_intern::Interner::new();
     let parsed = zed_syntax::parse_module(FileId(0), source, &mut interner);

@@ -135,74 +135,6 @@ type LrDecl = (usize, Option<usize>, FuncId, RegionId, Vec<ValueId>);
 type LrSccGroup = (usize, Vec<LrDecl>);
 type LrSlotMap<'a> = BTreeMap<&'a str, (Option<usize>, FuncId)>;
 
-fn compute_scc_heads(
-    spec: &UserGrammarSpec,
-    report: &GrammarVerifyReport,
-    members: &[usize],
-) -> (Vec<Option<usize>>, usize) {
-    let m = members.len();
-    let idx: BTreeMap<&str, usize> = members
-        .iter()
-        .enumerate()
-        .map(|(j, &ri)| (spec.sym_str(spec.rules[ri].name), j))
-        .collect();
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); m];
-    for (u, &ri) in members.iter().enumerate() {
-        let mut stack = vec![spec.rules[ri].body];
-        while let Some(id) = stack.pop() {
-            match spec.exprs[id.0 as usize] {
-                GExpr::Choice { start, len } => {
-                    stack.extend_from_slice(spec.child_slice(start, len))
-                }
-                GExpr::Seq { start, len } => {
-                    for &c in spec.child_slice(start, len) {
-                        stack.push(c);
-                        if !report.expr_nullable[c.0 as usize] {
-                            break;
-                        }
-                    }
-                }
-                GExpr::Item { primary, .. } => stack.push(primary),
-                GExpr::RuleRef(sym) => {
-                    if let Some(&v) = idx.get(spec.sym_str(sym)) {
-                        adj[u].insert(v);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let (mut rem, mut slots, mut hc) = ((0..m).collect::<BTreeSet<_>>(), vec![None; m], 0usize);
-    loop {
-        while let Some(&u) = rem.iter().find(|&&u| {
-            !adj[u].contains(&u)
-                && (!adj[u].iter().any(|v| rem.contains(v))
-                    || !rem.iter().any(|&p| adj[p].contains(&u)))
-        }) {
-            rem.remove(&u);
-        }
-        let Some(&pick) = rem.iter().max_by_key(|&&u| {
-            let s = usize::from(adj[u].contains(&u));
-            let is_ch = usize::from(matches!(
-                spec.exprs[spec.rules[members[u]].body.0 as usize],
-                GExpr::Choice { len, .. } if len >= 2
-            ));
-            let deg = adj[u].iter().filter(|v| rem.contains(v)).count()
-                + rem.iter().filter(|&&p| adj[p].contains(&u)).count();
-            let union_b = usize::from(
-                report.rules[members[u]].kind == zed_syntax::user_grammar::RuleKind::Union,
-            );
-            (s, is_ch, deg, union_b, m - u)
-        }) else {
-            break;
-        };
-        slots[pick] = Some(hc);
-        hc += 1;
-        rem.remove(&pick);
-    }
-    (slots, hc)
-}
-
 fn declare_lr_sccs<'a>(
     parser_b: &mut ModuleBuilder,
     interner: &mut Interner,
@@ -219,7 +151,7 @@ fn declare_lr_sccs<'a>(
     }
     let (mut lr_decls, mut lr_slot_maps) = (Vec::new(), Vec::new());
     for members in &scc_members {
-        let (head_slots, head_count) = compute_scc_heads(spec, report, members);
+        let (head_slots, head_count) = crate::grammar_mix::compute_scc_heads(spec, report, members);
         let lr_ps = bytes_plus_ints(4 + head_count);
         let (mut decls, mut slots) = (Vec::with_capacity(members.len()), BTreeMap::new());
         for (j, &ri) in members.iter().enumerate() {

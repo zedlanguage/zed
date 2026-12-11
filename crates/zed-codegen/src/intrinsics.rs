@@ -341,25 +341,12 @@ pub(crate) fn isa_for_module(
     isa_for_tiers(opt, is_pic, &zir.cpu_tiers, cap_to_host)
 }
 
-/// Returns the tier index (`0` for baseline/dispatchers/tier-invariant functions,
-/// `k > 0` for specialized `fn__tierK` variants).
-#[must_use]
-pub(crate) fn func_tier_index(zir: &ZirModule, fid: FuncId) -> usize {
-    zir.tier_variants
-        .iter()
-        .find(|tv| tv.variant_func == fid)
-        .map_or(0, |tv| usize::from(tv.tier_idx))
-}
-
-/// Builds a per-tier [`OwnedTargetIsa`] for higher-tier variants (`tier_idx > 0`),
-/// returning `Ok(None)` for baseline `fn__tier0`, dispatchers, `main`, and
-/// tier-invariant functions so they compile strictly with the baseline module ISA.
-pub(crate) fn tier_isa_override(
+/// Builds a per-tier [`OwnedTargetIsa`] for explicit `tier_idx > 0`.
+pub(crate) fn tier_isa_override_for_idx(
     base_isa: &dyn isa::TargetIsa,
     zir: &ZirModule,
-    fid: FuncId,
+    tier_idx: usize,
 ) -> Result<Option<OwnedTargetIsa>, CodegenError> {
-    let tier_idx = func_tier_index(zir, fid);
     if tier_idx == 0 {
         return Ok(None);
     }
@@ -370,8 +357,7 @@ pub(crate) fn tier_isa_override(
         settings::OptLevel::None => OptLevel::Fast,
         _ => OptLevel::Speed,
     };
-    let is_pic = base_isa.flags().is_pic();
-    build_host_isa_for_mask(opt, is_pic, tier.req_mask).map(Some)
+    build_host_isa_for_mask(opt, base_isa.flags().is_pic(), tier.req_mask).map(Some)
 }
 
 pub(crate) fn build_native_host_isa(
@@ -459,19 +445,17 @@ fn apply_x86_64_mask_flags(
     Ok(())
 }
 
-/// Compiles and defines `clif_id` inside `clif`, using a per-tier ISA override
-/// when `zir_id` is a higher-tier variant (`tier_idx > 0`) so baseline/shared
-/// code never inherits non-baseline ISA extensions.
-pub(crate) fn define_func_for_tier<M: cranelift_module::Module>(
+/// Compiles and defines `clif_id` inside `clif` using an optional pre-built
+/// per-tier ISA override (`O(1)` when cached in `TierVariantIndex`).
+pub(crate) fn define_func_with_tier_isa<M: cranelift_module::Module>(
     clif: &mut M,
-    zir: &ZirModule,
-    zir_id: FuncId,
     clif_id: cranelift_module::FuncId,
+    tier_isa: Option<&dyn isa::TargetIsa>,
     ctx: &mut cranelift_codegen::Context,
 ) -> Result<(), CodegenError> {
-    if let Some(tier_isa) = tier_isa_override(clif.isa(), zir, zir_id)? {
+    if let Some(isa) = tier_isa {
         let mut ctrl = cranelift_codegen::control::ControlPlane::default();
-        let alignment = match ctx.compile(&*tier_isa, &mut ctrl) {
+        let alignment = match ctx.compile(isa, &mut ctrl) {
             Ok(res) => u64::from(res.buffer.min_alignment),
             Err(e) => return Err(cranelift_module::ModuleError::Compilation(e.inner).into()),
         };

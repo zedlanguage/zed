@@ -466,3 +466,185 @@ main() -> int = 0;
     let _ = ExprId(0);
     Ok(())
 }
+
+#[test]
+fn phase_c_atom_fields_table_rank_and_slot_payload_edges() {
+    use crate::atom_fields::{
+        AtomFieldSlotPlan, AtomFieldTable, PayloadShape, build_atom_slot_pat_payload,
+        compatibility_rank, inspect_payload_shape, pat_has_named_atom_fields,
+        project_atom_field_ty,
+    };
+    use crate::calls::ResolvedCallArg;
+    use zed_syntax::ast::{PatField, PatId};
+    use zed_types::{PatArena, TypeArena};
+
+    let (mut i, mut a, mut pa, sp) = (
+        Interner::new(),
+        TypeArena::new(),
+        PatArena::new(),
+        Span::synthetic(),
+    );
+    let mut tbl = AtomFieldTable::new(&mut i);
+    let (tag, fa, fb) = (i.intern("dup"), i.intern("a"), i.intern("b"));
+    tbl.register_type_fields(tag, &[Some(fa), Some(fa)]);
+    let arg = ResolvedCallArg {
+        label: Some(fa),
+        ty: a.int_ty,
+        span: sp,
+    };
+    assert!(
+        tbl.canonicalize_ctor_args(&a, ExprId(0), tag, &[arg, arg])
+            .is_none()
+    );
+    assert!(
+        tbl.resolve_pat_slot_plan(&a, PatId(0), tag, &[], a.int_ty)
+            .is_none()
+    );
+    let pfa = PatField {
+        name: fa,
+        pat: None,
+        span: sp,
+    };
+    let se = i.intern("syntaxError");
+    let pf_pos = PatField {
+        name: i.intern("pos"),
+        pat: None,
+        span: sp,
+    };
+    let tup_se = a.tuple([a.int_ty, a.str_ty, a.int_ty]);
+    let tup1 = a.tuple([a.int_ty]);
+    let u_se = a.union([tup_se, tup1]);
+    assert!(
+        tbl.resolve_pat_slot_plan(&a, PatId(1), se, &[pf_pos], u_se)
+            .is_some()
+    );
+    assert!(
+        tbl.resolve_pat_slot_plan(&a, PatId(2), se, &[pf_pos, pf_pos], a.any)
+            .is_none()
+    );
+    let plan2 = AtomFieldSlotPlan {
+        total_arity: 2,
+        field_slots: vec![0, 1],
+    };
+    let (int_ty, any_ty) = (a.int_ty, a.any);
+    assert_eq!(
+        project_atom_field_ty(&mut a, int_ty, fb, 9, Some(&plan2)),
+        any_ty
+    );
+    assert!(
+        build_atom_slot_pat_payload(
+            &mut pa,
+            vec![],
+            AtomFieldSlotPlan {
+                total_arity: 0,
+                field_slots: vec![],
+            },
+        )
+        .is_none()
+    );
+    assert!(
+        build_atom_slot_pat_payload(
+            &mut pa,
+            vec![],
+            AtomFieldSlotPlan {
+                total_arity: 1,
+                field_slots: vec![0],
+            },
+        )
+        .is_some()
+    );
+    let _ = inspect_payload_shape(&a, a.never, &[pfa]);
+    let s1 = PayloadShape {
+        is_any: false,
+        tuple_arities: vec![1],
+        has_non_tuple: false,
+        has_record: false,
+    };
+    let s0 = PayloadShape {
+        is_any: false,
+        tuple_arities: vec![],
+        has_non_tuple: false,
+        has_record: false,
+    };
+    assert_eq!(
+        (
+            compatibility_rank(1, 1, &s1),
+            compatibility_rank(1, 1, &s0),
+            compatibility_rank(0, 0, &s0),
+        ),
+        (Some(3), Some(1), None)
+    );
+    assert!(!pat_has_named_atom_fields(&AstArena::new(), PatId(99)));
+
+    // Cover `keypath_check` defensive missing-ExprId / non-ReadFacet / None-facet / `Expr::ReadFacet(missing)` edges.
+    let mut kast = AstArena::new();
+    let origin_sym = i.intern("origin");
+    let rf_missing = kast.alloc_expr(
+        zed_syntax::ast::Expr::ReadFacet {
+            receiver: ExprId(999),
+            facet: origin_sym,
+        },
+        sp,
+    );
+    let empty_res = resolve_unit(&kast, &[], &i, &PreludeConfig::default());
+    let mut kenv = TypeEnv::new(&empty_res, &mut i);
+    let extra_sym = i.intern("extra");
+    let int_t = kenv.arena.int_ty;
+    let extra_rec = kenv.arena.record([(extra_sym, int_t)]);
+    let orig_t = kenv.remaps.wire.origin_ty;
+    let inter_orig = kenv.arena.inter([orig_t, extra_rec]);
+    assert!(crate::keypath_check::is_origin_ty(&mut kenv, inter_orig));
+    let kinputs = crate::infer::CheckInputs {
+        ast: &kast,
+        resolved: &empty_res,
+        interner: &i,
+        source: None,
+    };
+    assert!(
+        crate::keypath_check::try_check_origin_field(
+            &mut kenv,
+            &kinputs,
+            ExprId(999),
+            extra_sym,
+            orig_t,
+            sp,
+        )
+        .is_none()
+    );
+    assert!(
+        crate::keypath_check::try_check_keypath_read_facet(
+            &mut kenv,
+            &kinputs,
+            ExprId(999),
+            orig_t,
+            None,
+        )
+        .is_none()
+    );
+    assert!(
+        crate::keypath_check::try_check_keypath_read_facet(
+            &mut kenv,
+            &kinputs,
+            ExprId(999),
+            orig_t,
+            Some(origin_sym),
+        )
+        .is_none()
+    );
+    assert!(
+        crate::keypath_check::try_check_keypath_read_facet(
+            &mut kenv,
+            &kinputs,
+            rf_missing,
+            orig_t,
+            Some(origin_sym),
+        )
+        .is_some()
+    );
+    crate::keypath_check::propagate_def_level_names(
+        &mut kenv,
+        &kinputs,
+        zed_resolve::DefId(0),
+        ExprId(999),
+    );
+}

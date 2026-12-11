@@ -360,27 +360,27 @@ k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x 
         "J7: pos 0 (`g: imp`) binds `f`, so `@erased f()` must be refused"
     );
 
-    let j2_bad = format!(
-        "{HDR}
-k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x = f(); 0 }})(g: imp, f: pure_helper);
-"
-    );
-    assert_type_valid("j2_bad", &j2_bad);
-    assert!(
-        count_erased_code(&check_erased_src(&j2_bad), E_ERASED_IMPURE_EXPR) >= 1,
-        "J2: pos 0 (`g: imp`) binds `f`, so `@erased f()` must be refused"
-    );
-
     let j2_clean = format!(
         "{HDR}
-k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x = g(); 0 }})(g: imp, f: pure_helper);
+k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x = f(); 0 }})(g: imp, f: pure_helper);
 "
     );
     assert_type_valid("j2_clean", &j2_clean);
     assert_eq!(
         count_erased_code(&check_erased_src(&j2_clean), E_ERASED_IMPURE_EXPR),
         0,
-        "J2 clean control: pos 1 (`f: pure_helper`) binds `g`, so `@erased g()` must be pure"
+        "J2 A7 clean control: named arg `f: pure_helper` binds `f`, so `@erased f()` is pure"
+    );
+
+    let j2_bad = format!(
+        "{HDR}
+k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x = g(); 0 }})(g: imp, f: pure_helper);
+"
+    );
+    assert_type_valid("j2_bad", &j2_bad);
+    assert!(
+        count_erased_code(&check_erased_src(&j2_bad), E_ERASED_IMPURE_EXPR) >= 1,
+        "J2 A7 soundness: named arg `g: imp` binds `g`, so `@erased g()` must be refused"
     );
 
     // `M01` / `U1a`: DirectFirst field order (direct field `x` at pos 0 before imported `s` at pos 1).
@@ -449,23 +449,23 @@ f() -> int = {{
     assert!(count_erased_code(&check_erased_src(&m06_list), E_ERASED_IMPURE_EXPR) >= 1);
     assert!(count_erased_code(&check_erased_src(&m07_map), E_ERASED_IMPURE_EXPR) >= 1);
 
-    // `M12` / `U3a`: positional IIFE in `call_loc_hash` digest.
-    let m12_a = format!(
+    // `M12` / `U3a`: A7 named-argument IIFE in `call_loc_hash` digest.
+    let m12_pure = format!(
         "{HDR}\nf() -> int = {{ log(((a: () -> int = pure_helper, b: () -> int = pure_helper) -> a())(b: impure_helper, a: pure_helper)); 0 }};\n"
     );
     let m12_b = format!("{HDR}\nf() -> int = 0;\n");
-    assert_ne!(
-        digest_src(&m12_a),
-        digest_src(&m12_b),
-        "M12: pos 0 (`b: impure_helper`) binds `a`, so `a()` inside log(...) must NOT erase"
-    );
-    let m12_pure = format!(
-        "{HDR}\nf() -> int = {{ log(((a: () -> int = pure_helper, b: () -> int = pure_helper) -> b())(b: impure_helper, a: pure_helper)); 0 }};\n"
-    );
     assert_eq!(
         digest_src(&m12_pure),
         digest_src(&m12_b),
-        "M12 clean control: pos 1 (`a: pure_helper`) binds `b`, so `b()` erases"
+        "M12 A7 clean control: named arg `a: pure_helper` binds `a`, so `a()` inside log(...) erases"
+    );
+    let m12_impure = format!(
+        "{HDR}\nf() -> int = {{ log(((a: () -> int = pure_helper, b: () -> int = pure_helper) -> b())(b: impure_helper, a: pure_helper)); 0 }};\n"
+    );
+    assert_ne!(
+        digest_src(&m12_impure),
+        digest_src(&m12_b),
+        "M12 A7 soundness: named arg `b: impure_helper` binds `b`, so `b()` inside log(...) must NOT erase"
     );
 
     // `M13` / `U3b`: helper fn containing `[1].map(match b.cb { q -> q })` called from `@diagnostic` & `log(...)`.

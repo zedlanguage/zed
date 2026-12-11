@@ -87,7 +87,7 @@ impl TaintBuilder<'_> {
         arg_vals: &[TaintVal],
         call_chains: &mut CallChainMap,
     ) {
-        let step = build_param_call_args(args.len(), arg_vals);
+        let step = self.scatter_cur_call_args(build_param_call_args(args.len(), arg_vals));
         call_chains.expr_chain.insert(
             call_eid.0,
             ParamCallChain {
@@ -107,7 +107,7 @@ impl TaintBuilder<'_> {
         arg_vals: &[TaintVal],
         call_chains: &mut CallChainMap,
     ) -> ParamMask {
-        let next_step = build_param_call_args(args.len(), arg_vals);
+        let next_step = self.scatter_cur_call_args(build_param_call_args(args.len(), arg_vals));
         let first_step = chain.prior_steps.first().cloned().unwrap_or_default();
         let mut chained_args: Vec<Vec<ParamFnCallArg>> =
             chain.prior_steps.iter().skip(1).cloned().collect();
@@ -439,6 +439,41 @@ impl TaintBuilder<'_> {
                 flows_ret,
             });
         }
+    }
+}
+
+impl TaintBuilder<'_> {
+    pub(super) fn cur_call_indirect_perm(&self, arg_len: usize) -> Option<&[usize]> {
+        self.indirect_arg_orders?
+            .get(&self.cur_call_eid?)
+            .filter(|p| p.len() == arg_len)
+            .map(Vec::as_slice)
+    }
+
+    pub(super) fn call_arg_param_indices(
+        &self,
+        meta: &super::analyze::CallableMeta,
+        args: &[CallArg],
+        param_offset: usize,
+        positional: bool,
+    ) -> Vec<usize> {
+        if let Some(perm) = self.cur_call_indirect_perm(args.len()) {
+            return perm.iter().map(|&slot| param_offset + slot).collect();
+        }
+        super::sink_demand::map_call_arg_param_indices_mode(meta, args, param_offset, positional)
+    }
+
+    pub(super) fn scatter_cur_call_args<T: Clone>(&self, items: Vec<T>) -> Vec<T> {
+        let Some(perm) = self.cur_call_indirect_perm(items.len()) else {
+            return items;
+        };
+        let mut ordered = items.clone();
+        for (&slot, item) in perm.iter().zip(items) {
+            if let Some(dst) = ordered.get_mut(slot) {
+                *dst = item;
+            }
+        }
+        ordered
     }
 }
 

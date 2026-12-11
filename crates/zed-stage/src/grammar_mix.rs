@@ -13,6 +13,8 @@ mod lower_scan_bin;
 mod lower_scan_leaf;
 mod lower_scan_loop;
 
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+
 use thiserror::Error;
 use zed_hash::{Digest, FastHashMap};
 use zed_intern::Interner;
@@ -315,4 +317,164 @@ pub fn stage_user_grammar_cached(
     let summary = plan.summary;
     cache.entries.insert(spec_digest, summary.clone());
     Ok(summary)
+}
+
+type SccHeadKey = (u8, u8, usize, u8, usize);
+
+struct SccHeadState {
+    adj: Vec<BTreeSet<usize>>,
+    rev: Vec<Vec<usize>>,
+    has_self: Vec<u8>,
+    is_ch: Vec<u8>,
+    union_b: Vec<u8>,
+    out_deg: Vec<usize>,
+    in_deg: Vec<usize>,
+    alive: Vec<bool>,
+    zero_q: VecDeque<usize>,
+    heap: BinaryHeap<(SccHeadKey, usize)>,
+}
+
+impl SccHeadState {
+    fn key(&self, u: usize) -> SccHeadKey {
+        (
+            self.has_self[u],
+            self.is_ch[u],
+            self.out_deg[u] + self.in_deg[u],
+            self.union_b[u],
+            self.alive.len() - u,
+        )
+    }
+
+    fn remove(&mut self, u: usize) {
+        if !self.alive[u] {
+            return;
+        }
+        self.alive[u] = false;
+        let outs: Vec<usize> = self.adj[u].iter().copied().collect();
+        for v in outs {
+            if self.alive[v] {
+                self.in_deg[v] -= 1;
+                if self.has_self[v] == 0 && self.in_deg[v] == 0 {
+                    self.zero_q.push_back(v);
+                } else {
+                    self.heap.push((self.key(v), v));
+                }
+            }
+        }
+        let ins = std::mem::take(&mut self.rev[u]);
+        for p in ins {
+            if self.alive[p] {
+                self.out_deg[p] -= 1;
+                if self.has_self[p] == 0 && self.out_deg[p] == 0 {
+                    self.zero_q.push_back(p);
+                } else {
+                    self.heap.push((self.key(p), p));
+                }
+            }
+        }
+    }
+}
+
+fn build_scc_head_state(
+    spec: &UserGrammarSpec,
+    report: &GrammarVerifyReport,
+    members: &[usize],
+) -> SccHeadState {
+    use zed_syntax::user_grammar::GExpr;
+    let m = members.len();
+    let idx: BTreeMap<&str, usize> = members
+        .iter()
+        .enumerate()
+        .map(|(j, &ri)| (spec.sym_str(spec.rules[ri].name), j))
+        .collect();
+    let (mut adj, mut rev) = (vec![BTreeSet::new(); m], vec![Vec::new(); m]);
+    for (u, &ri) in members.iter().enumerate() {
+        let mut stack = vec![spec.rules[ri].body];
+        while let Some(id) = stack.pop() {
+            match spec.exprs[id.0 as usize] {
+                GExpr::Choice { start, len } => {
+                    stack.extend_from_slice(spec.child_slice(start, len));
+                }
+                GExpr::Seq { start, len } => {
+                    for &c in spec.child_slice(start, len) {
+                        stack.push(c);
+                        if !report.expr_nullable[c.0 as usize] {
+                            break;
+                        }
+                    }
+                }
+                GExpr::Item { primary, .. } => stack.push(primary),
+                GExpr::RuleRef(sym) => {
+                    if let Some(&v) = idx.get(spec.sym_str(sym))
+                        && adj[u].insert(v)
+                    {
+                        rev[v].push(u);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let has_self: Vec<u8> = (0..m).map(|u| u8::from(adj[u].contains(&u))).collect();
+    let is_ch: Vec<u8> = (0..m)
+        .map(|u| {
+            u8::from(matches!(
+                spec.exprs[spec.rules[members[u]].body.0 as usize],
+                GExpr::Choice { len, .. } if len >= 2
+            ))
+        })
+        .collect();
+    let union_b: Vec<u8> = (0..m)
+        .map(|u| u8::from(report.rules[members[u]].kind == RuleKind::Union))
+        .collect();
+    let (out_deg, in_deg) = (
+        (0..m).map(|u| adj[u].len()).collect(),
+        (0..m).map(|u| rev[u].len()).collect(),
+    );
+    let mut st = SccHeadState {
+        adj,
+        rev,
+        has_self,
+        is_ch,
+        union_b,
+        out_deg,
+        in_deg,
+        alive: vec![true; m],
+        zero_q: VecDeque::new(),
+        heap: BinaryHeap::with_capacity(m),
+    };
+    for u in 0..m {
+        if st.has_self[u] == 0 && (st.out_deg[u] == 0 || st.in_deg[u] == 0) {
+            st.zero_q.push_back(u);
+        } else {
+            st.heap.push((st.key(u), u));
+        }
+    }
+    st
+}
+
+/// Computes minimal feedback-vertex head slots for a left-recursive SCC in
+/// `O((V + E) log V)` time via incremental degree pruning and a lazy max-heap.
+pub(crate) fn compute_scc_heads(
+    spec: &UserGrammarSpec,
+    report: &GrammarVerifyReport,
+    members: &[usize],
+) -> (Vec<Option<usize>>, usize) {
+    let mut st = build_scc_head_state(spec, report, members);
+    let (mut slots, mut hc) = (vec![None; members.len()], 0usize);
+    loop {
+        while let Some(u) = st.zero_q.pop_front() {
+            st.remove(u);
+        }
+        let Some(pick) = std::iter::from_fn(|| st.heap.pop())
+            .find(|&((_, _, d, _, _), u)| st.alive[u] && d == st.out_deg[u] + st.in_deg[u])
+            .map(|(_, u)| u)
+        else {
+            break;
+        };
+        slots[pick] = Some(hc);
+        hc += 1;
+        st.remove(pick);
+    }
+    (slots, hc)
 }

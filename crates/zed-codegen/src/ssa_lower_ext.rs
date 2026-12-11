@@ -11,7 +11,8 @@ use zed_zir::{FuncId, ModuleRcPlan, NodeId, RegionId, RegionKind, ValueId, ZirMo
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr};
 use crate::closure_gen::emit_lambda_alloc;
-use crate::intrinsics::define_func_for_tier;
+use crate::intrinsics::define_func_with_tier_isa;
+use crate::intrinsics_emit::TierVariantIndex;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_ctrl_branch::emit_theta_cond_branch;
 use crate::ssa_entry::{
@@ -47,6 +48,7 @@ pub(crate) struct LowerExtState {
     pub(crate) tail_borrow: TailBorrowPlan,
     pub(crate) active_memo: Option<crate::ssa_memo::FuncMemoState>,
     pub(crate) par_fork_policy: crate::ssa_par_fork::ParForkPolicyState,
+    pub(crate) tier_index: TierVariantIndex,
 }
 
 impl LowerExtState {
@@ -64,6 +66,7 @@ impl LowerExtState {
         let fl = &fuel_limits;
         let fueled_workers = declare_fueled_workers(zir, opt, fl, &tail_borrow, clif)?;
         let fueled_rest_workers = declare_fueled_rest_workers(zir, opt, rest_funcs, fl, clif)?;
+        let tier_index = TierVariantIndex::build(zir, clif.isa())?;
         Ok(Self {
             frame_index: FrameLowerIndex::build(zir, rc, opt, &fuel_scc, &tail_borrow),
             active_frame_slots: FuncFrameSlots::default(),
@@ -76,6 +79,7 @@ impl LowerExtState {
             tail_borrow,
             active_memo: None,
             par_fork_policy: Default::default(),
+            tier_index,
         })
     }
 
@@ -420,7 +424,8 @@ pub(crate) fn finish_top_func_define<M: Module>(
     mctx.ext.clear_func();
     if let Some(worker_id) = fuel_worker {
         let limit = mctx.ext.fuel_limits.limit_of(meta.zir_id).unwrap_or(0);
-        define_func_for_tier(mctx.clif, mctx.zir, meta.zir_id, worker_id, ctx)?;
+        let tier_isa = mctx.ext.tier_index.tier_isa_for_func(meta.zir_id);
+        define_func_with_tier_isa(mctx.clif, worker_id, tier_isa, ctx)?;
         mctx.clif.clear_context(ctx);
         let sig = func_tail_sig(
             mctx.zir,

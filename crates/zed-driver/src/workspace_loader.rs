@@ -15,7 +15,7 @@ use zed_resolve::{
 };
 use zed_span::{FileId, SourceMap, Span};
 use zed_stage::StageLimits;
-use zed_syntax::{ParseOutput, SyntaxMode, parse_module_with_mode};
+use zed_syntax::{ParseOutput, SyntaxMode};
 
 use crate::diag_bridge::{resolve_errors_to_docs, syntax_errors_to_docs};
 use crate::pin_ops::verify_loaded_unit_pins;
@@ -24,12 +24,12 @@ use crate::workspace_diags::{
     missing_unit_file_doc,
 };
 use crate::workspace_ext::{
-    WorkspaceGrantCtx, canonicalize_import_segs, check_workspace_all_grants, expected_dep_display,
-    resolve_dep_unit_file, rewrite_import_spec,
+    LIBZED_PKG_NAME, WorkspaceGrantCtx, canonicalize_import_segs, check_workspace_all_grants,
+    expected_dep_display, resolve_dep_unit_file, rewrite_import_spec,
 };
 use crate::workspace_fs::{
-    compute_entry_unit_path, discover_all_zed_units, load_root_manifest,
-    record_dependency_package_with_ext,
+    compute_entry_unit_path, discover_all_zed_units, effective_workspace_mode, load_root_manifest,
+    parse_unit_with_libzed_compat, record_dependency_package_with_ext,
 };
 pub use crate::workspace_fs::{discover_package_root, resolve_unit_file, unit_path_from_file};
 use crate::{DriverError, io_err};
@@ -149,6 +149,7 @@ struct LoaderState<'a> {
     overlays: &'a BTreeMap<PathBuf, String>,
     allow_test_harness: bool,
     syntax_mode: SyntaxMode,
+    root_is_libzed: bool,
 }
 
 /// Loads `entry_file` and all transitively imported units, verifying manifest
@@ -175,6 +176,8 @@ pub(crate) fn load_workspace_with_overlays_opts(
         &mut st.sources,
         &mut st.diagnostics,
     )?;
+    st.root_is_libzed =
+        manifest.as_ref().and_then(|m| m.cprefix.as_deref()) == Some(LIBZED_PKG_NAME);
 
     let entry_path = compute_entry_unit_path(st.package_root.as_deref(), &abs_entry);
     let entry_unit = register_and_load_unit(&entry_path, &abs_entry, false, &mut st)?;
@@ -184,10 +187,8 @@ pub(crate) fn load_workspace_with_overlays_opts(
     let cycle_graph = populate_import_graphs(&mut st, entry_unit);
 
     let cycles = canonical_import_cycles(&cycle_graph, &st.interner);
-    for report in &cycles {
-        st.diagnostics
-            .push(import_cycle_to_doc(report, &st.interner));
-    }
+    st.diagnostics
+        .extend_docs(cycles.iter().map(|r| import_cycle_to_doc(r, &st.interner)));
     let (resolved, compile_order) = if cycles.is_empty() && missing_count == 0 {
         resolve_and_check_grants(
             entry_unit,
@@ -211,6 +212,7 @@ pub(crate) fn load_workspace_with_overlays_opts(
         &mut st.diagnostics,
     )?;
     st.diagnostics.sort_and_dedup();
+    let syntax_mode = effective_workspace_mode(st.syntax_mode, &st.units);
     Ok(LoadedWorkspace {
         package_root: st.package_root,
         manifest,
@@ -226,7 +228,7 @@ pub(crate) fn load_workspace_with_overlays_opts(
         resolved,
         compile_order,
         pin_mismatches,
-        syntax_mode: st.syntax_mode,
+        syntax_mode,
         diagnostics: st.diagnostics,
     })
 }
@@ -250,6 +252,7 @@ fn new_loader_state<'a>(
         overlays,
         allow_test_harness,
         syntax_mode: config.syntax_mode,
+        root_is_libzed: false,
     }
 }
 
@@ -403,10 +406,8 @@ fn resolve_and_check_grants(
         &prelude_units,
     );
     let compile_order = ws_res.compile_order.clone();
-    for doc in resolve_errors_to_docs(&ws_res.errors, &st.interner) {
-        st.diagnostics.push(doc);
-    }
-
+    st.diagnostics
+        .extend_docs(resolve_errors_to_docs(&ws_res.errors, &st.interner));
     if let Some(root_pkg) = st.package_root.as_deref() {
         let violations = check_workspace_all_grants(&WorkspaceGrantCtx {
             entry_unit,
@@ -419,14 +420,11 @@ fn resolve_and_check_grants(
             dep_manifests: &st.dep_manifests,
             interner: &st.interner,
         });
-        for v in &violations {
-            st.diagnostics.push(grant_violation_to_doc(
-                v,
-                manifest,
-                manifest_file_id,
-                manifest_source,
-            ));
-        }
+        st.diagnostics.extend_docs(
+            violations
+                .iter()
+                .map(|v| grant_violation_to_doc(v, manifest, manifest_file_id, manifest_source)),
+        );
     }
     (Some(ws_res), compile_order)
 }
@@ -450,10 +448,11 @@ fn register_and_load_unit(
         .sources
         .add_file_raw(disk_path.display().to_string(), &source)
         .map_err(io_err)?;
-    let parsed = parse_module_with_mode(file_id, &source, &mut st.interner, st.syntax_mode);
-    for doc in syntax_errors_to_docs(&parsed.errors) {
-        st.diagnostics.push(doc);
-    }
+    let is_lz = st.root_is_libzed || segs.first().map(String::as_str) == Some(LIBZED_PKG_NAME);
+    let parsed =
+        parse_unit_with_libzed_compat(file_id, &source, st.syntax_mode, is_lz, &mut st.interner);
+    st.diagnostics
+        .extend_docs(syntax_errors_to_docs(&parsed.errors));
     let export_address =
         compute_unit_export_address(&parsed.arena, &parsed.top_decls, &st.interner);
     let sym_path: Vec<SymId> = segs.iter().map(|s| st.interner.intern(s)).collect();

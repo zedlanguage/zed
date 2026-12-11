@@ -20,7 +20,7 @@ use super::call_loc_nested::{
 };
 
 /// Plans an immediately-invoked lambda call (`((params) -> body)(args)`) with
-/// positional argument binding (`R6-R7-U6`) and sequential sibling-default
+/// A7 named-and-positional argument binding and sequential sibling-default
 /// evaluation (`R6-R7-U4`), skipping unapplied-closure re-walking (`C-B4`).
 pub(super) fn push_iife_call_tasks(
     ctx: &mut WalkCtx<'_>,
@@ -30,6 +30,7 @@ pub(super) fn push_iife_call_tasks(
     args: &[CallArg],
     role: UseRole,
 ) {
+    let param_to_arg = crate::obligations::call_loc_nested::map_iife_param_to_arg(params, args);
     let arg_binds: Vec<(bool, bool, bool)> = args
         .iter()
         .map(|arg| {
@@ -53,7 +54,8 @@ pub(super) fn push_iife_call_tasks(
     stack.push(Task::PopScope);
     stack.push(Task::Expr(body, role.into_value_role()));
     for (idx, p) in params.iter().enumerate().rev() {
-        if let Some(&(tainted, imp, unk)) = arg_binds.get(idx) {
+        if let Some(ai) = param_to_arg[idx] {
+            let (tainted, imp, unk) = arg_binds[ai];
             stack.push(Task::BindLocal(p.name, tainted, imp, unk));
         } else if let Some(def) = p.default {
             if ctx.is_direct_call_loc_expr(def) {

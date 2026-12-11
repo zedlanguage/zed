@@ -10,7 +10,7 @@ use zed_intern::{Interner, SymId};
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId};
-use zed_types::{TypeArena, TypeId, TypeNode, extract_atoms, is_subtype, without_atoms};
+use zed_types::{Carrier, TypeArena, TypeId, TypeNode, extract_atoms, is_subtype, without_atoms};
 
 use crate::env::TypeEnv;
 use crate::group::peel_morphism_levels;
@@ -48,7 +48,7 @@ pub enum KeypathQuery {
     },
     /// `target::origin` -> opaque runtime `Origin` tuple `(show_str, keypath_str)`.
     Origin {
-        /// Evaluated target expression (inspected at runtime for loose failure atoms).
+        /// Evaluated target expression.
         target: ExprId,
         /// Deterministic 12-hex-char BLAKE3 static provenance anchor.
         anchor: String,
@@ -57,11 +57,11 @@ pub enum KeypathQuery {
         /// Ordered coordinate steps from root to target.
         steps: Vec<KeypathStepAst>,
     },
-    /// `origin.show` -> `O(1)` diagnostic string extraction (`PrimOp::KeypathOriginShow`).
+    /// `origin.show` -> `O(1)` diagnostic string extraction.
     OriginShow(ExprId),
-    /// `origin.keypath` -> `O(1)` formatted keypath extraction (`TupleGet(1)`).
+    /// `origin.keypath` -> `O(1)` formatted keypath extraction.
     OriginKeypath(ExprId),
-    /// `coll::keypaths` -> sorted array of canonical entry keypath strings (`PrimOp::KeypathEntries`).
+    /// `coll::keypaths` -> sorted array of canonical entry keypath strings.
     Entries(ExprId),
     /// `x::names` -> compile-time tuple of propagated level and leaf names (`§6.3`).
     LevelNames(Vec<String>),
@@ -73,6 +73,8 @@ pub enum KeypathQuery {
 pub struct RemapWireTable {
     /// Pre-interned opaque `Origin` branded record type.
     pub origin_ty: TypeId,
+    /// Pre-interned brand field symbol [`ORIGIN_BRAND_FIELD`].
+    pub(crate) origin_field: SymId,
     /// Checked keypath/origin/names query plans keyed by expression handle.
     pub keypath_queries: FastHashMap<ExprId, KeypathQuery>,
     /// Checked calculus-register `Expr::Remap` plans keyed by expression handle.
@@ -89,6 +91,7 @@ impl RemapWireTable {
     pub fn new(arena: &mut TypeArena, interner: &mut Interner) -> Self {
         Self {
             origin_ty: make_origin_type(arena, interner),
+            origin_field: interner.intern(ORIGIN_BRAND_FIELD),
             keypath_queries: FastHashMap::default(),
             remap_exprs: FastHashMap::default(),
             expr_level_names: FastHashMap::default(),
@@ -101,28 +104,40 @@ impl RemapWireTable {
 #[must_use]
 pub fn make_origin_type(arena: &mut TypeArena, interner: &mut Interner) -> TypeId {
     let field = interner.intern(ORIGIN_BRAND_FIELD);
-    let tag = interner.intern(ORIGIN_BRAND_ATOM);
-    let tag_ty = arena.atom(tag);
+    let tag_ty = arena.atom(interner.intern(ORIGIN_BRAND_ATOM));
     arena.record([(field, tag_ty)])
 }
 
-/// Returns `true` iff `ty` (after stripping failure atoms) contains the opaque
-/// `Origin` handle type (excluding unconstrained `any` and ordinary records).
+/// Returns `true` iff `ty` (ignoring failure atoms) contains the opaque
+/// `Origin` handle type in `O(1)` / `O(log |fields|)` without allocating.
 #[must_use]
 pub fn is_origin_ty(env: &mut TypeEnv, ty: TypeId) -> bool {
-    let origin = env.remaps.wire.origin_ty;
-    let pure = without_atoms(&mut env.arena, ty);
-    let mut stack = vec![pure];
+    let (origin, brand) = (env.remaps.wire.origin_ty, env.remaps.wire.origin_field);
+    if ty == origin {
+        return true;
+    }
+    if !env.arena.carriers(ty).contains(Carrier::Struct) {
+        return false;
+    }
+    let mut stack = vec![ty];
     while let Some(cur) = stack.pop() {
-        if cur == env.arena.never || cur == env.arena.any {
-            continue;
-        }
-        if let Some(TypeNode::Union(arms)) = env.arena.get(cur) {
-            stack.extend(arms.iter().copied());
-            continue;
-        }
-        if is_subtype(&env.arena, cur, origin).unwrap_or(false) {
+        if cur == origin {
             return true;
+        }
+        if !env.arena.carriers(cur).contains(Carrier::Struct) {
+            continue;
+        }
+        match env.arena.get(cur) {
+            Some(TypeNode::Union(arms)) => stack.extend(arms.iter().copied()),
+            Some(TypeNode::Record(rec))
+                if rec.fields.binary_search_by_key(&brand, |f| f.name).is_ok()
+                    && is_subtype(&env.arena, cur, origin).unwrap_or(false) =>
+            {
+                return true;
+            }
+            Some(TypeNode::Record(_) | TypeNode::Any) => {}
+            _ if is_subtype(&env.arena, cur, origin).unwrap_or(false) => return true,
+            _ => {}
         }
     }
     false
@@ -162,14 +177,14 @@ pub(crate) fn check_origin_not_compared(
         return false;
     }
     let sym = op.as_str();
-    let diag = DiagDoc::error(
-        E_ORIGIN_OPAQUE,
-        span,
-        format!(
-            "opaque `Origin` handles do not support `{sym}`; use `.show` or `.keypath` for diagnostics (`design/03-02 §2.2`)"
-        ),
+    let msg = format!(
+        "opaque `Origin` handles do not support `{sym}`; use `.show` or `.keypath` for diagnostics (`design/03-02 §2.2`)"
     );
-    crate::diag_constraints::push_constrained_diag(env, interner, diag);
+    crate::diag_constraints::push_constrained_diag(
+        env,
+        interner,
+        DiagDoc::error(E_ORIGIN_OPAQUE, span, msg),
+    );
     true
 }
 
@@ -212,33 +227,24 @@ pub(crate) fn try_check_origin_field(
         _ => return None,
     };
     let fname = inputs.interner.resolve(field).unwrap_or("");
-    match fname {
-        "show" => {
-            env.remaps
-                .wire
-                .keypath_queries
-                .insert(id, KeypathQuery::OriginShow(recv_expr));
-            Some(wrap_atoms(env, env.arena.str_ty, atoms))
-        }
-        "keypath" => {
-            env.remaps
-                .wire
-                .keypath_queries
-                .insert(id, KeypathQuery::OriginKeypath(recv_expr));
-            Some(wrap_atoms(env, env.arena.str_ty, atoms))
-        }
-        _ => {
-            let diag = DiagDoc::error(
-                E_ORIGIN_OPAQUE,
-                span,
-                format!(
-                    "opaque `Origin` exposes only `.show` and `.keypath`, not `.{fname}` (`design/03-02 §2.2`)"
-                ),
-            );
-            crate::diag_constraints::push_constrained_diag(env, inputs.interner, diag);
-            Some(wrap_atoms(env, env.arena.str_ty, atoms))
-        }
+    let q = match fname {
+        "show" => Some(KeypathQuery::OriginShow(recv_expr)),
+        "keypath" => Some(KeypathQuery::OriginKeypath(recv_expr)),
+        _ => None,
+    };
+    if let Some(query) = q {
+        env.remaps.wire.keypath_queries.insert(id, query);
+    } else {
+        let msg = format!(
+            "opaque `Origin` exposes only `.show` and `.keypath`, not `.{fname}` (`design/03-02 §2.2`)"
+        );
+        crate::diag_constraints::push_constrained_diag(
+            env,
+            inputs.interner,
+            DiagDoc::error(E_ORIGIN_OPAQUE, span, msg),
+        );
     }
+    Some(wrap_atoms(env, env.arena.str_ty, atoms))
 }
 
 /// Typechecks `v::keypath`, `v::origin`, `m::keypaths`, and `x::names` facet
@@ -285,11 +291,10 @@ pub(crate) fn try_check_keypath_read_facet(
         "keypaths" => Some(check_keypaths_facet(env, inputs, id, receiver, base_ty)),
         "names" => {
             let names = resolve_expr_level_names(env, inputs, receiver, base_ty);
-            let str_ty = env.arena.str_ty;
             let tup_ty = if names.is_empty() {
                 env.arena.unit
             } else {
-                env.arena.tuple(vec![str_ty; names.len()])
+                env.arena.tuple(vec![env.arena.str_ty; names.len()])
             };
             env.remaps
                 .wire
@@ -312,7 +317,7 @@ fn check_keypaths_facet(
     let pure = without_atoms(&mut env.arena, base_ty);
     let is_open_range = matches!(
         env.arena.get(pure),
-        Some(zed_types::TypeNode::Range { finite: false, .. })
+        Some(TypeNode::Range { finite: false, .. })
     );
     if pure != env.arena.never
         && pure != env.arena.any
@@ -463,38 +468,33 @@ fn compute_static_origin_anchor(
     h.write_tag(0xA7);
     h.write_str(kind);
     let mut cur = expr;
-    let mut hops = 0u32;
-    while let Some(e) = ast.expr(cur) {
-        hops += 1;
-        if hops > 32 {
-            break;
-        }
-        match e {
-            Expr::Name(sym) => {
+    for _ in 0..32 {
+        match ast.expr(cur) {
+            Some(Expr::Name(sym)) => {
                 h.write_tag(1);
                 h.write_str(interner.resolve_or_empty(*sym));
                 break;
             }
-            Expr::Index { receiver, .. } => {
+            Some(Expr::Index { receiver, .. }) => {
                 h.write_tag(2);
                 cur = *receiver;
             }
-            Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
+            Some(Expr::Field { receiver, field } | Expr::SafeField { receiver, field }) => {
                 h.write_tag(3);
                 h.write_str(interner.resolve_or_empty(*field));
                 cur = *receiver;
             }
-            Expr::Remap(_) => {
+            Some(Expr::Remap(_)) => {
                 h.write_tag(4);
                 break;
             }
-            _ => {
+            Some(_) => {
                 h.write_tag(5);
                 h.write_u64(u64::from(cur.0));
                 break;
             }
+            None => break,
         }
     }
-    let hex = h.finish().to_hex();
-    format!("kp:{}", &hex[..12])
+    format!("kp:{}", &h.finish().to_hex()[..12])
 }

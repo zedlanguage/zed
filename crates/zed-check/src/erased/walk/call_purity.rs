@@ -122,6 +122,38 @@ pub(in super::super) fn step_call(
     }
 }
 
+fn map_iife_arg_slots(
+    params: &[Param],
+    args: &[CallArg],
+) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    let mut param_to_arg = vec![None; params.len()];
+    let mut arg_to_param = vec![None; args.len()];
+    for (ai, arg) in args.iter().enumerate() {
+        if let Some(lbl) = arg.label
+            && let Some(pi) = params.iter().position(|p| p.name == lbl)
+            && param_to_arg[pi].is_none()
+        {
+            param_to_arg[pi] = Some(ai);
+            arg_to_param[ai] = Some(pi);
+        }
+    }
+    let mut next_p = 0usize;
+    for (ai, arg) in args.iter().enumerate() {
+        if arg.label.is_some() {
+            continue;
+        }
+        while next_p < params.len() && param_to_arg[next_p].is_some() {
+            next_p += 1;
+        }
+        if next_p < params.len() {
+            param_to_arg[next_p] = Some(ai);
+            arg_to_param[ai] = Some(next_p);
+            next_p += 1;
+        }
+    }
+    (param_to_arg, arg_to_param)
+}
+
 fn step_iife_call(
     state: &mut WalkState<'_>,
     stack: &mut Vec<WalkTask>,
@@ -130,10 +162,10 @@ fn step_iife_call(
     args: &[CallArg],
     ctx: SpecContext,
 ) {
-    // Runtime and typechecker bind lambda-call arguments strictly by position
-    // (`R6-R7-U6`), and evaluate omitted defaults left-to-right with earlier
-    // parameters already bound (`R6-R7-U3`).
-    check_param_arg_coercions(state, params, args, true, true, ctx);
+    // Under A7 universal calls, lambda invocations accept named arguments in any
+    // order alongside positional prefixes, evaluating omitted defaults left-to-right.
+    check_param_arg_coercions(state, params, args, true, false, ctx);
+    let (param_to_arg, arg_to_param) = map_iife_arg_slots(params, args);
     let arg_origins: Vec<CallableOrigin> = args
         .iter()
         .map(|arg| {
@@ -158,8 +190,8 @@ fn step_iife_call(
             resolve_type_kind_in(state.ast, state.index, Some(&state.type_scope), None, t)
         });
         let erased = state.ast.is_erased_param(p);
-        if let Some(&orig) = arg_origins.get(idx) {
-            stack.push(WalkTask::BindLocal(p.name, p_kind, erased, orig));
+        if let Some(ai) = param_to_arg[idx] {
+            stack.push(WalkTask::BindLocal(p.name, p_kind, erased, arg_origins[ai]));
         } else if let Some(def) = p.default {
             let p_struct = match p_kind {
                 Some(RecvKind::Struct(d)) => Some(d),
@@ -178,7 +210,10 @@ fn step_iife_call(
     stack.push(WalkTask::EnterScope);
     stack.push(WalkTask::SetFnCtx(ctx, None, None));
     for (i, arg) in args.iter().enumerate().rev() {
-        let arg_ctx = if params.get(i).is_some_and(|p| state.ast.is_erased_param(p)) {
+        let arg_ctx = if arg_to_param[i]
+            .and_then(|pi| params.get(pi))
+            .is_some_and(|p| state.ast.is_erased_param(p))
+        {
             SpecContext::ErasedExpr
         } else {
             ctx

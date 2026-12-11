@@ -253,7 +253,7 @@ impl TaintBuilder<'_> {
             return;
         };
         let is_lam = matches!(self.nodes[cur_nid as usize].key, TaintNodeKey::Lambda(_));
-        let call_args: Vec<OuterParamFnCallArg> = args
+        let raw_args: Vec<OuterParamFnCallArg> = args
             .iter()
             .enumerate()
             .map(|(pos, arg)| {
@@ -271,6 +271,7 @@ impl TaintBuilder<'_> {
                 }
             })
             .collect();
+        let call_args = self.scatter_cur_call_args(raw_args);
         self.push_outer_param_fn_call(
             cur_nid as usize,
             OuterParamFnCall {

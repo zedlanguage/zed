@@ -1,14 +1,76 @@
-//! Binary wire parser and canonical serializer for `ZUG1` binary grammars.
+//! Strictly iterative binary wire parser and canonical serializer for `ZUG1`
+//! binary grammars (zero host-stack recursion, cyclic-item & zero-width DoS guards).
 
 #![forbid(unsafe_code)]
 
-use crate::word::CANON_NAN_BITS;
+use std::collections::BTreeSet;
 
+use super::decode::{decode_bin_scalar, encode_bin_scalar};
 use super::print::lookup_field;
 use super::{
     RtEndian, RtGExpr, RtGrammarOutcome, RtGrammarProgram, RtGrammarSyntaxError, RtGrammarVal,
-    RtRepeatKind, RtScalarType,
+    RtRepeatKind,
 };
+
+#[derive(Clone, Copy)]
+enum RuleChildren {
+    Slice(usize, usize),
+    Single(u32),
+}
+
+impl RuleChildren {
+    fn for_rule(prog: &RtGrammarProgram, rule_idx: u32) -> Self {
+        let root = prog.rules[rule_idx as usize].root_expr;
+        match prog.exprs[root as usize] {
+            RtGExpr::Seq { start, len } => Self::Slice(start as usize, usize::from(len)),
+            _ => Self::Single(root),
+        }
+    }
+
+    const fn len(self) -> usize {
+        match self {
+            Self::Slice(_, len) => len,
+            Self::Single(_) => 1,
+        }
+    }
+
+    fn get(self, prog: &RtGrammarProgram, idx: usize) -> Option<u32> {
+        match self {
+            Self::Slice(start, len) if idx < len => Some(prog.children[start + idx]),
+            Self::Single(e) if idx == 0 => Some(e),
+            _ => None,
+        }
+    }
+}
+
+enum ParseFrame {
+    Rule {
+        rule_idx: u32,
+        start_pos: usize,
+        children: RuleChildren,
+        idx: usize,
+        fields: Vec<(u32, RtGrammarVal)>,
+        active_cap: Option<u32>,
+    },
+    Repeat {
+        primary: u32,
+        endian: RtEndian,
+        remaining: usize,
+        last_pos: usize,
+        items: Vec<RtGrammarVal>,
+    },
+}
+
+enum PrimaryStep {
+    Value(RtGrammarVal),
+    EnterRule(u32),
+}
+
+enum ItemPush {
+    None,
+    Rule(u32),
+    Repeat(ParseFrame),
+}
 
 pub(super) fn parse_bytes_impl(
     prog: &RtGrammarProgram,
@@ -19,7 +81,7 @@ pub(super) fn parse_bytes_impl(
         return RtGrammarOutcome::Invalid;
     }
     let mut pos = 0usize;
-    match parse_bin_rule(prog, rule_idx, input, &mut pos, 0) {
+    match parse_bin_iter(prog, rule_idx, input, &mut pos) {
         Ok(val) if pos == input.len() => RtGrammarOutcome::Ok(val),
         Ok(_) => RtGrammarOutcome::SyntaxError(RtGrammarSyntaxError {
             pos: pos as i64,
@@ -32,39 +94,142 @@ pub(super) fn parse_bytes_impl(
     }
 }
 
-fn parse_bin_rule(
+fn push_rule_frame(
     prog: &RtGrammarProgram,
     rule_idx: u32,
-    input: &[u8],
-    pos: &mut usize,
-    depth: u32,
-) -> Result<RtGrammarVal, (usize, String)> {
-    if depth > 64 {
-        return Err((*pos, "binary depth limit".to_owned()));
+    pos: usize,
+    frames: &mut Vec<ParseFrame>,
+    active_rules: &mut BTreeSet<(u32, usize)>,
+) -> Result<(), (usize, String)> {
+    if !active_rules.insert((rule_idx, pos)) {
+        return Err((pos, "cyclic binary rule".to_owned()));
     }
-    let rule = &prog.rules[rule_idx as usize];
-    let mut fields: Vec<(u32, RtGrammarVal)> = Vec::new();
-    let seq_children = match prog.exprs[rule.root_expr as usize] {
-        RtGExpr::Seq { start, len } => {
-            &prog.children[start as usize..start as usize + usize::from(len)]
-        }
-        _ => std::slice::from_ref(&rule.root_expr),
-    };
-    for &item_idx in seq_children {
-        parse_bin_item(prog, item_idx, input, pos, &mut fields, depth + 1)?;
-    }
-    fields.sort_by_key(|(k, _)| *k);
-    Ok(RtGrammarVal::Record(fields))
+    frames.push(ParseFrame::Rule {
+        rule_idx,
+        start_pos: pos,
+        children: RuleChildren::for_rule(prog, rule_idx),
+        idx: 0,
+        fields: Vec::new(),
+        active_cap: None,
+    });
+    Ok(())
 }
 
-fn parse_bin_item(
+fn deliver_parsed_val(
+    val: RtGrammarVal,
+    pos: usize,
+    frames: &mut [ParseFrame],
+) -> Result<Option<RtGrammarVal>, (usize, String)> {
+    let Some(parent) = frames.last_mut() else {
+        return Ok(Some(val));
+    };
+    match parent {
+        ParseFrame::Rule {
+            fields, active_cap, ..
+        } => {
+            if let Some(sym) = active_cap.take() {
+                fields.push((sym, val));
+            }
+        }
+        ParseFrame::Repeat {
+            remaining,
+            last_pos,
+            items,
+            ..
+        } => {
+            items.push(val);
+            if *remaining > 0 && pos == *last_pos {
+                return Err((pos, "zero-width binary repetition".to_owned()));
+            }
+            *last_pos = pos;
+        }
+    }
+    Ok(None)
+}
+
+fn parse_bin_iter(
+    prog: &RtGrammarProgram,
+    root_rule: u32,
+    input: &[u8],
+    pos: &mut usize,
+) -> Result<RtGrammarVal, (usize, String)> {
+    let (mut frames, mut active_rules) = (Vec::new(), BTreeSet::new());
+    push_rule_frame(prog, root_rule, *pos, &mut frames, &mut active_rules)?;
+    while let Some(top) = frames.last_mut() {
+        let pending = match top {
+            ParseFrame::Rule {
+                rule_idx,
+                start_pos,
+                children,
+                idx,
+                fields,
+                active_cap,
+            } => {
+                if let Some(item_idx) = children.get(prog, *idx) {
+                    *idx += 1;
+                    step_parse_item(prog, item_idx, input, pos, fields, active_cap)?
+                } else {
+                    let key = (*rule_idx, *start_pos);
+                    let mut out_fields = std::mem::take(fields);
+                    out_fields.sort_by_key(|(k, _)| *k);
+                    active_rules.remove(&key);
+                    frames.pop();
+                    if let Some(done) =
+                        deliver_parsed_val(RtGrammarVal::Record(out_fields), *pos, &mut frames)?
+                    {
+                        return Ok(done);
+                    }
+                    ItemPush::None
+                }
+            }
+            ParseFrame::Repeat {
+                primary,
+                endian,
+                remaining,
+                last_pos,
+                items,
+            } => {
+                if *remaining == 0 {
+                    let out = RtGrammarVal::List(std::mem::take(items));
+                    frames.pop();
+                    if let Some(done) = deliver_parsed_val(out, *pos, &mut frames)? {
+                        return Ok(done);
+                    }
+                    ItemPush::None
+                } else {
+                    let (p, e) = (*primary, *endian);
+                    *remaining -= 1;
+                    match eval_bin_primary(prog, p, e, input, pos)? {
+                        PrimaryStep::Value(v) => {
+                            items.push(v);
+                            if *remaining > 0 && *pos == *last_pos {
+                                return Err((*pos, "zero-width binary repetition".to_owned()));
+                            }
+                            *last_pos = *pos;
+                            ItemPush::None
+                        }
+                        PrimaryStep::EnterRule(ri) => ItemPush::Rule(ri),
+                    }
+                }
+            }
+        };
+        match pending {
+            ItemPush::None => {}
+            ItemPush::Rule(ri) => push_rule_frame(prog, ri, *pos, &mut frames, &mut active_rules)?,
+            ItemPush::Repeat(frame) => frames.push(frame),
+        }
+    }
+    Err((*pos, "binary rule".to_owned()))
+}
+
+fn step_parse_item(
     prog: &RtGrammarProgram,
     expr_idx: u32,
     input: &[u8],
     pos: &mut usize,
     fields: &mut Vec<(u32, RtGrammarVal)>,
-    depth: u32,
-) -> Result<(), (usize, String)> {
+    active_cap: &mut Option<u32>,
+) -> Result<ItemPush, (usize, String)> {
     let RtGExpr::Item {
         capture_sym,
         primary,
@@ -77,19 +242,31 @@ fn parse_bin_item(
         ..
     } = prog.exprs[expr_idx as usize]
     else {
-        let _ = parse_bin_primary(prog, expr_idx, RtEndian::None, input, pos, depth)?;
-        return Ok(());
+        return match eval_bin_primary(prog, expr_idx, RtEndian::None, input, pos)? {
+            PrimaryStep::Value(_) => Ok(ItemPush::None),
+            PrimaryStep::EnterRule(ri) => Ok(ItemPush::Rule(ri)),
+        };
     };
-    let val = if let Some(len_sym) = length_field_sym {
+    if let Some(len_sym) = length_field_sym {
         let count =
             find_int_field(fields, len_sym).ok_or_else(|| (*pos, "length field".to_owned()))?;
         let n = usize::try_from(count).map_err(|_| (*pos, "non-negative length".to_owned()))?;
-        let mut items = Vec::with_capacity(n.min(65_536));
-        for _ in 0..n {
-            items.push(parse_bin_primary(prog, primary, endian, input, pos, depth)?);
+        if n == 0 {
+            if let Some(sym) = capture_sym {
+                fields.push((sym, RtGrammarVal::List(Vec::new())));
+            }
+            return Ok(ItemPush::None);
         }
-        RtGrammarVal::List(items)
-    } else if let Some(tag_sym) = tagged_field_sym {
+        *active_cap = capture_sym;
+        return Ok(ItemPush::Repeat(ParseFrame::Repeat {
+            primary,
+            endian,
+            remaining: n,
+            last_pos: *pos,
+            items: Vec::with_capacity(n.min(65_536)),
+        }));
+    }
+    let target = if let Some(tag_sym) = tagged_field_sym {
         let tag_val =
             find_int_field(fields, tag_sym).ok_or_else(|| (*pos, "tag field".to_owned()))?;
         let tags = &prog.tags[tags_start as usize..tags_start as usize + usize::from(tags_len)];
@@ -97,128 +274,74 @@ fn parse_bin_item(
             .iter()
             .position(|&t| t == tag_val)
             .ok_or_else(|| (*pos, "valid union tag".to_owned()))?;
-        let alt_expr = select_choice_arm(prog, primary, arm_idx)
-            .ok_or_else(|| (*pos, "tagged choice arm".to_owned()))?;
-        parse_bin_primary(prog, alt_expr, endian, input, pos, depth)?
+        select_choice_arm(prog, primary, arm_idx)
+            .ok_or_else(|| (*pos, "tagged choice arm".to_owned()))?
     } else if repeat == RtRepeatKind::Once {
-        parse_bin_primary(prog, primary, endian, input, pos, depth)?
+        primary
     } else {
         return Err((*pos, "bounded binary repetition".to_owned()));
     };
-    if let Some(sym) = capture_sym {
-        fields.push((sym, val));
+    match eval_bin_primary(prog, target, endian, input, pos)? {
+        PrimaryStep::Value(v) => {
+            if let Some(sym) = capture_sym {
+                fields.push((sym, v));
+            }
+            Ok(ItemPush::None)
+        }
+        PrimaryStep::EnterRule(ri) => {
+            *active_cap = capture_sym;
+            Ok(ItemPush::Rule(ri))
+        }
     }
-    Ok(())
 }
 
-fn parse_bin_primary(
+fn unwrap_bin_primary(
+    prog: &RtGrammarProgram,
+    mut expr_idx: u32,
+    mut endian: RtEndian,
+) -> Option<(u32, RtEndian)> {
+    for _ in 0..=prog.exprs.len() {
+        let RtGExpr::Item {
+            primary,
+            endian: ie,
+            ..
+        } = prog.exprs[expr_idx as usize]
+        else {
+            return Some((expr_idx, endian));
+        };
+        if ie != RtEndian::None {
+            endian = ie;
+        }
+        expr_idx = primary;
+    }
+    None
+}
+
+fn eval_bin_primary(
     prog: &RtGrammarProgram,
     expr_idx: u32,
     endian: RtEndian,
     input: &[u8],
     pos: &mut usize,
-    depth: u32,
-) -> Result<RtGrammarVal, (usize, String)> {
-    match &prog.exprs[expr_idx as usize] {
-        RtGExpr::BytesLit(lit) => {
-            if input.get(*pos..).is_some_and(|r| r.starts_with(lit)) {
-                *pos += lit.len();
-                Ok(RtGrammarVal::Bytes(lit.clone()))
-            } else {
-                Err((*pos, "bytes literal".to_owned()))
-            }
+) -> Result<PrimaryStep, (usize, String)> {
+    let (leaf_idx, eff) = unwrap_bin_primary(prog, expr_idx, endian)
+        .ok_or_else(|| (*pos, "cyclic binary item".to_owned()))?;
+    match &prog.exprs[leaf_idx as usize] {
+        RtGExpr::BytesLit(lit) if input.get(*pos..).is_some_and(|r| r.starts_with(lit)) => {
+            *pos += lit.len();
+            Ok(PrimaryStep::Value(RtGrammarVal::Bytes(lit.clone())))
         }
-        RtGExpr::Scalar(sc) => decode_bin_scalar(*sc, endian, input, pos),
-        RtGExpr::RuleRef(ri) => parse_bin_rule(prog, *ri, input, pos, depth + 1),
-        RtGExpr::Item {
-            primary,
-            endian: ie,
-            ..
-        } => {
-            let eff = if *ie == RtEndian::None { endian } else { *ie };
-            parse_bin_primary(prog, *primary, eff, input, pos, depth)
-        }
+        RtGExpr::BytesLit(_) => Err((*pos, "bytes literal".to_owned())),
+        RtGExpr::Scalar(sc) => decode_bin_scalar(*sc, eff, input, pos).map(PrimaryStep::Value),
+        RtGExpr::RuleRef(ri) => Ok(PrimaryStep::EnterRule(*ri)),
         _ => Err((*pos, "binary primary".to_owned())),
     }
 }
 
-fn take_bytes<'a>(input: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], (usize, String)> {
-    let end = pos
-        .checked_add(n)
-        .ok_or_else(|| (*pos, "scalar bytes".to_owned()))?;
-    let s = input
-        .get(*pos..end)
-        .ok_or_else(|| (*pos, "scalar bytes".to_owned()))?;
-    *pos = end;
-    Ok(s)
-}
-
-fn decode_bin_scalar(
-    sc: RtScalarType,
-    endian: RtEndian,
-    input: &[u8],
-    pos: &mut usize,
-) -> Result<RtGrammarVal, (usize, String)> {
-    let big = endian != RtEndian::Little;
-    Ok(match sc {
-        RtScalarType::U8 => RtGrammarVal::Int(i64::from(take_bytes(input, pos, 1)?[0])),
-        RtScalarType::I8 => RtGrammarVal::Int(i64::from(take_bytes(input, pos, 1)?[0] as i8)),
-        RtScalarType::Bool => match take_bytes(input, pos, 1)?[0] {
-            0 => RtGrammarVal::Bool(false),
-            1 => RtGrammarVal::Bool(true),
-            _ => return Err((pos.saturating_sub(1), "bool byte 0 or 1".to_owned())),
-        },
-        RtScalarType::U16 | RtScalarType::I16 => {
-            let b = take_bytes(input, pos, 2)?;
-            let u = if big {
-                u16::from_be_bytes([b[0], b[1]])
-            } else {
-                u16::from_le_bytes([b[0], b[1]])
-            };
-            let v = if sc == RtScalarType::U16 {
-                i64::from(u)
-            } else {
-                i64::from(u as i16)
-            };
-            RtGrammarVal::Int(v)
-        }
-        RtScalarType::U32 | RtScalarType::I32 | RtScalarType::F32 => {
-            let b = take_bytes(input, pos, 4)?;
-            let a = [b[0], b[1], b[2], b[3]];
-            let u = if big {
-                u32::from_be_bytes(a)
-            } else {
-                u32::from_le_bytes(a)
-            };
-            match sc {
-                RtScalarType::U32 => RtGrammarVal::Int(i64::from(u)),
-                RtScalarType::I32 => RtGrammarVal::Int(i64::from(u as i32)),
-                _ => canon_f64_val(f64::from(f32::from_bits(u))),
-            }
-        }
-        RtScalarType::I64 | RtScalarType::Int | RtScalarType::U64 | RtScalarType::F64 => {
-            let b = take_bytes(input, pos, 8)?;
-            let a = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
-            let u = if big {
-                u64::from_be_bytes(a)
-            } else {
-                u64::from_le_bytes(a)
-            };
-            if sc == RtScalarType::F64 {
-                canon_f64_val(f64::from_bits(u))
-            } else {
-                RtGrammarVal::Int(u.cast_signed())
-            }
-        }
-    })
-}
-
-fn canon_f64_val(f: f64) -> RtGrammarVal {
-    RtGrammarVal::F64(if f.is_nan() {
-        f64::from_bits(CANON_NAN_BITS)
-    } else {
-        f
-    })
+enum EncodeTask<'a> {
+    Rule(u32, &'a RtGrammarVal),
+    Item(u32, &'a [(u32, RtGrammarVal)]),
+    Primary(u32, RtEndian, &'a RtGrammarVal),
 }
 
 pub(super) fn serialize_bytes_impl(
@@ -230,44 +353,59 @@ pub(super) fn serialize_bytes_impl(
         return RtGrammarOutcome::Invalid;
     }
     let mut out = Vec::new();
-    if encode_bin_rule(prog, rule_idx, val, &mut out, 0) {
+    if encode_bin_iter(prog, rule_idx, val, &mut out) {
         RtGrammarOutcome::Ok(RtGrammarVal::Bytes(out))
     } else {
         RtGrammarOutcome::Invalid
     }
 }
 
-fn encode_bin_rule(
+fn encode_bin_iter(
     prog: &RtGrammarProgram,
-    rule_idx: u32,
-    val: &RtGrammarVal,
+    root_rule: u32,
+    root_val: &RtGrammarVal,
     out: &mut Vec<u8>,
-    depth: u32,
 ) -> bool {
-    if depth > 64 {
-        return false;
-    }
-    let RtGrammarVal::Record(fields) = val else {
-        return false;
-    };
-    let rule = &prog.rules[rule_idx as usize];
-    let seq_children = match prog.exprs[rule.root_expr as usize] {
-        RtGExpr::Seq { start, len } => {
-            &prog.children[start as usize..start as usize + usize::from(len)]
+    let mut work = vec![EncodeTask::Rule(root_rule, root_val)];
+    while let Some(task) = work.pop() {
+        match task {
+            EncodeTask::Rule(rule_idx, val) => {
+                let RtGrammarVal::Record(fields) = val else {
+                    return false;
+                };
+                let ch = RuleChildren::for_rule(prog, rule_idx);
+                for i in (0..ch.len()).rev() {
+                    if let Some(expr_idx) = ch.get(prog, i) {
+                        work.push(EncodeTask::Item(expr_idx, fields));
+                    }
+                }
+            }
+            EncodeTask::Item(expr_idx, fields) => {
+                if !push_encode_item(prog, expr_idx, fields, out, &mut work) {
+                    return false;
+                }
+            }
+            EncodeTask::Primary(expr_idx, endian, val) => {
+                let Some((leaf_idx, eff)) = unwrap_bin_primary(prog, expr_idx, endian) else {
+                    return false;
+                };
+                match &prog.exprs[leaf_idx as usize] {
+                    RtGExpr::Scalar(sc) if encode_bin_scalar(*sc, eff, val, out) => {}
+                    RtGExpr::RuleRef(ri) => work.push(EncodeTask::Rule(*ri, val)),
+                    _ => return false,
+                }
+            }
         }
-        _ => std::slice::from_ref(&rule.root_expr),
-    };
-    seq_children
-        .iter()
-        .all(|&item_idx| encode_bin_item(prog, item_idx, fields, out, depth + 1))
+    }
+    true
 }
 
-fn encode_bin_item(
+fn push_encode_item<'a>(
     prog: &RtGrammarProgram,
     expr_idx: u32,
-    fields: &[(u32, RtGrammarVal)],
+    fields: &'a [(u32, RtGrammarVal)],
     out: &mut Vec<u8>,
-    depth: u32,
+    work: &mut Vec<EncodeTask<'a>>,
 ) -> bool {
     let RtGExpr::Item {
         capture_sym,
@@ -289,18 +427,20 @@ fn encode_bin_item(
         return false;
     };
     if let Some(len_sym) = length_field_sym {
-        let Some(expected_len) = find_int_field(fields, len_sym) else {
+        let (Some(expected_len), RtGrammarVal::List(items)) =
+            (find_int_field(fields, len_sym), fval)
+        else {
             return false;
         };
-        let RtGrammarVal::List(items) = fval else {
+        if items.len() as i64 != expected_len {
             return false;
-        };
-        return items.len() as i64 == expected_len
-            && items
-                .iter()
-                .all(|it| encode_bin_primary(prog, primary, endian, it, out, depth));
+        }
+        for it in items.iter().rev() {
+            work.push(EncodeTask::Primary(primary, endian, it));
+        }
+        return true;
     }
-    if let Some(tag_sym) = tagged_field_sym {
+    let target = if let Some(tag_sym) = tagged_field_sym {
         let Some(tag_val) = find_int_field(fields, tag_sym) else {
             return false;
         };
@@ -311,9 +451,12 @@ fn encode_bin_item(
         let Some(alt_expr) = select_choice_arm(prog, primary, arm_idx) else {
             return false;
         };
-        return encode_bin_primary(prog, alt_expr, endian, fval, out, depth);
-    }
-    encode_bin_primary(prog, primary, endian, fval, out, depth)
+        alt_expr
+    } else {
+        primary
+    };
+    work.push(EncodeTask::Primary(target, endian, fval));
+    true
 }
 
 fn emit_bytes_lit(expr: &RtGExpr, out: &mut Vec<u8>) -> bool {
@@ -324,105 +467,6 @@ fn emit_bytes_lit(expr: &RtGExpr, out: &mut Vec<u8>) -> bool {
     true
 }
 
-fn encode_bin_primary(
-    prog: &RtGrammarProgram,
-    expr_idx: u32,
-    endian: RtEndian,
-    val: &RtGrammarVal,
-    out: &mut Vec<u8>,
-    depth: u32,
-) -> bool {
-    match &prog.exprs[expr_idx as usize] {
-        RtGExpr::Scalar(sc) => encode_bin_scalar(*sc, endian, val, out),
-        RtGExpr::RuleRef(ri) => encode_bin_rule(prog, *ri, val, out, depth + 1),
-        RtGExpr::Item {
-            primary,
-            endian: ie,
-            ..
-        } => {
-            let eff = if *ie == RtEndian::None { endian } else { *ie };
-            encode_bin_primary(prog, *primary, eff, val, out, depth)
-        }
-        _ => false,
-    }
-}
-
-fn push_u16_end(out: &mut Vec<u8>, v: u16, big: bool) {
-    out.extend_from_slice(&if big {
-        v.to_be_bytes()
-    } else {
-        v.to_le_bytes()
-    });
-}
-
-fn push_u32_end(out: &mut Vec<u8>, v: u32, big: bool) {
-    out.extend_from_slice(&if big {
-        v.to_be_bytes()
-    } else {
-        v.to_le_bytes()
-    });
-}
-
-fn push_u64_end(out: &mut Vec<u8>, v: u64, big: bool) {
-    out.extend_from_slice(&if big {
-        v.to_be_bytes()
-    } else {
-        v.to_le_bytes()
-    });
-}
-
-fn encode_bin_scalar(
-    sc: RtScalarType,
-    endian: RtEndian,
-    val: &RtGrammarVal,
-    out: &mut Vec<u8>,
-) -> bool {
-    let big = endian != RtEndian::Little;
-    match (sc, val) {
-        (RtScalarType::U8, RtGrammarVal::Int(n)) => u8::try_from(*n).is_ok_and(|v| {
-            out.push(v);
-            true
-        }),
-        (RtScalarType::I8, RtGrammarVal::Int(n)) => i8::try_from(*n).is_ok_and(|v| {
-            out.push(v as u8);
-            true
-        }),
-        (RtScalarType::Bool, RtGrammarVal::Bool(b)) => {
-            out.push(u8::from(*b));
-            true
-        }
-        (RtScalarType::U16, RtGrammarVal::Int(n)) => u16::try_from(*n).is_ok_and(|v| {
-            push_u16_end(out, v, big);
-            true
-        }),
-        (RtScalarType::I16, RtGrammarVal::Int(n)) => i16::try_from(*n).is_ok_and(|v| {
-            push_u16_end(out, v as u16, big);
-            true
-        }),
-        (RtScalarType::U32, RtGrammarVal::Int(n)) => u32::try_from(*n).is_ok_and(|v| {
-            push_u32_end(out, v, big);
-            true
-        }),
-        (RtScalarType::I32, RtGrammarVal::Int(n)) => i32::try_from(*n).is_ok_and(|v| {
-            push_u32_end(out, v as u32, big);
-            true
-        }),
-        (RtScalarType::I64 | RtScalarType::Int | RtScalarType::U64, RtGrammarVal::Int(n)) => {
-            push_u64_end(out, n.cast_unsigned(), big);
-            true
-        }
-        (RtScalarType::F32, RtGrammarVal::F64(f)) => {
-            push_u32_end(out, (*f as f32).to_bits(), big);
-            true
-        }
-        (RtScalarType::F64, RtGrammarVal::F64(f)) => {
-            push_u64_end(out, f.to_bits(), big);
-            true
-        }
-        _ => false,
-    }
-}
-
 fn find_int_field(fields: &[(u32, RtGrammarVal)], sym: u32) -> Option<i64> {
     fields.iter().find_map(|(k, v)| match (*k == sym, v) {
         (true, RtGrammarVal::Int(n)) => Some(*n),
@@ -431,11 +475,11 @@ fn find_int_field(fields: &[(u32, RtGrammarVal)], sym: u32) -> Option<i64> {
 }
 
 fn select_choice_arm(prog: &RtGrammarProgram, expr_idx: u32, arm_idx: usize) -> Option<u32> {
-    match prog.exprs[expr_idx as usize] {
+    let (leaf, _) = unwrap_bin_primary(prog, expr_idx, RtEndian::None)?;
+    match prog.exprs[leaf as usize] {
         RtGExpr::Choice { start, len } if arm_idx < usize::from(len) => {
             Some(prog.children[start as usize + arm_idx])
         }
-        RtGExpr::Item { primary, .. } => select_choice_arm(prog, primary, arm_idx),
         _ => None,
     }
 }

@@ -60,23 +60,22 @@ fn verify_decl_injective_body(
 }
 
 /// Verifies an `@injective` or `@bijective` obligation purely from the surface AST
-/// (for `obligations::check_unit_obligations`).
-pub(crate) fn verify_ast_injective_claim(
+/// reusing caller-owned scratch `(empty_resolved, arena)` (`O(1)` amortized per decl).
+pub(crate) fn verify_ast_injective_claim_with(
     ast: &AstArena,
     params: &[Param],
     body: ExprId,
     interner: &Interner,
     require_bijective: bool,
+    empty_resolved: &ResolvedUnit,
+    arena: &mut TypeArena,
 ) -> BodyInjectiveVerdict {
-    let empty_resolved =
-        zed_resolve::resolve_unit(ast, &[], interner, &zed_resolve::PreludeConfig::default());
-    let mut arena = TypeArena::new();
     let target = BodyTarget {
         params,
         body,
         require_bijective,
     };
-    verify_body_impl(ast, target, &empty_resolved, interner, None, &mut arena)
+    verify_body_impl(ast, target, empty_resolved, interner, None, arena)
 }
 
 fn verify_body_impl(

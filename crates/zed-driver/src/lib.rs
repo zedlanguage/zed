@@ -301,7 +301,10 @@ pub use skills::{
     ACTIVE_RING, DocFence, DocFenceMode, EMBEDDED_SKILLS, SkillSlice, SkillTopic,
     extract_doc_fences, find_skill_topic, get_skill_topic, render_skill_slice, render_skills_list,
 };
-pub use test_runner::{TestCaseOutcome, TestSuiteReport, run_tests_file, run_tests_source};
+pub use test_runner::{
+    TestCaseOutcome, TestSuiteReport, run_tests_file, run_tests_file_with_mode, run_tests_source,
+    run_tests_source_with_mode,
+};
 pub use unit_link::{
     CompiledWorkspace, build_workspace_aot, compile_workspace_file, link_workspace_to_source,
     run_workspace_jit,

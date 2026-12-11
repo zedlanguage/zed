@@ -136,7 +136,8 @@ pub(crate) fn define_and_capture_top<M: Module>(
         }
         (want_vcode, ctx.func.display().to_string())
     });
-    crate::intrinsics::define_func_for_tier(mctx.clif, mctx.zir, meta.zir_id, meta.clif_id, ctx)?;
+    let tier_isa = mctx.ext.tier_index.tier_isa_for_func(meta.zir_id);
+    crate::intrinsics::define_func_with_tier_isa(mctx.clif, meta.clif_id, tier_isa, ctx)?;
     let dbg_name = mctx.func_debug_name(meta);
     if let (Some((want_vcode, clif)), Some(cap), Some(cc)) = (
         captured_clif,

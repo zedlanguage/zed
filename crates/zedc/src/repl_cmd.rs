@@ -108,13 +108,14 @@ impl MultiLineBuffer {
         }
         self.buf.push_str(raw_line);
         self.scan_line_delimiters(raw_line.as_bytes());
-        if self.paren_depth == 0
+        let complete = self.brace_depth == 0
             && self.bracket_depth == 0
-            && self.brace_depth == 0
             && self.block_comment_depth == 0
             && !self.in_triple_str
-        {
+            && (self.paren_depth == 0 || trimmed.ends_with(';'));
+        if complete {
             let completed = std::mem::take(&mut self.buf);
+            *self = Self::default();
             MultiLineStatus::Complete(completed.trim().to_owned())
         } else {
             MultiLineStatus::Incomplete

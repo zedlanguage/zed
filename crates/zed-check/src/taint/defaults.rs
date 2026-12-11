@@ -19,7 +19,7 @@ use super::lattice::TaintSet;
 use super::outer_calls::CallChainMap;
 use super::param_flow::ParamPathBind;
 use super::param_mask::{OuterCaptures, ParamMask};
-use super::sink_demand::{map_call_arg_param_indices, map_call_arg_param_indices_mode};
+use super::sink_demand::map_call_arg_param_indices;
 use super::sinks::{TaintViolation, make_param_violation};
 use super::transfer::{
     TaintVal, collect_pat_binders, extract_ast_type_taint, extract_secret_subset,
@@ -252,7 +252,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
     ) -> (TaintVal, Vec<TaintSet>) {
         let meta = &self.nodes[nid];
-        let param_indices = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+        let param_indices = self.call_arg_param_indices(meta, args, param_offset, positional);
         let max_idx = param_indices.iter().copied().max().map_or(0, |m| m + 1);
         let slot_count = meta.params.len().max(arg_vals.len()).max(max_idx);
         let mut supplied = vec![false; slot_count];

@@ -1,18 +1,8 @@
 //! Sound refinements of the forward `BoxedWord` taint analysis in
-//! [`super::analyze_taint_and_calls`]:
-//!
-//! - **Pure short-circuit `ParBool`:** a temporal `&&&` / `|||` node whose every
-//!   branch is a call-free, loop-free, pure, atom-free region producing a static
-//!   `Bool` cannot yield a failure atom or diverge, so its output is not seeded
-//!   as `BoxedWord` and SSA lowering evaluates it inline in registers.
-//! - **Per-value typed-atom bitmasks & exhaustive `ElseHandle`:** tracked named
-//!   failure atoms from unguarded callees occupy distinct bits `1..=63` while
-//!   bit `0` (`UNTRACKED_BIT`) reserves untracked runtime atoms (`#stackOverflow`,
-//!   ports, indirect calls, anonymous atoms, or >63 distinct atoms). A
-//!   default-free `ElseHandle` strips only the named bits caught by its arms
-//!   when `UNTRACKED_BIT` is absent, keeping exhaustive single and nested
-//!   arm-only `else` outputs unboxed without unrelated module functions
-//!   polluting them.
+//! [`super::analyze_taint_and_calls`]: pure short-circuit `ParBool` register
+//! lowering, per-value 63-bit typed failure-atom tracking (`UNTRACKED_BIT` =
+//! bit 0), exhaustive default-free `ElseHandle` unboxing, and straight-line
+//! hardware scalar `@intrinsic` exemption.
 
 #![forbid(unsafe_code)]
 
@@ -24,9 +14,7 @@ use zed_zir::{
     RegionId, ValueId, ZirModule, ZirType,
 };
 
-use crate::intrinsics::{
-    TargetIntrinsicLowering, active_tier_for_func, effective_intrinsic_lowering, func_tier_index,
-};
+use crate::intrinsics::{TargetIntrinsicLowering, effective_intrinsic_lowering, host_active_tier};
 use crate::proof_fold::domain_fits_signed_i64;
 use crate::ssa_restitute::collect_needed_restitute_funcs;
 use crate::tail_call::tail_borrow::TailBorrowPlan;
@@ -168,14 +156,19 @@ fn fact_matches_scalar_intrinsic(fact: Option<&EdgeFact>, is_math: bool) -> bool
 fn caller_lowers_intrinsic_natively(
     module: &ZirModule,
     caller_fid: FuncId,
+    tier_idx: u16,
     id: IntrinsicId,
 ) -> bool {
-    let tier = active_tier_for_func(module, caller_fid);
+    let tier = module
+        .cpu_tiers
+        .get(usize::from(tier_idx))
+        .or_else(|| module.cpu_tiers.first())
+        .cloned()
+        .unwrap_or_else(host_active_tier);
     let in_cs = module.is_cryptosafe_func(caller_fid);
     match effective_intrinsic_lowering(tier.arch, &tier, id, in_cs) {
         TargetIntrinsicLowering::NativeInst { req_mask, .. } => {
-            func_tier_index(module, caller_fid) > 0
-                || (zed_rt::host_cpu_feature_mask() & req_mask) == req_mask
+            tier_idx > 0 || (zed_rt::host_cpu_feature_mask() & req_mask) == req_mask
         }
         TargetIntrinsicLowering::FallbackToZedBody => false,
     }
@@ -188,6 +181,12 @@ pub(super) fn compute_native_intrinsic_calls(module: &ZirModule) -> Vec<bool> {
     let mut exempt = vec![false; module.nodes.len()];
     if module.intrinsics.is_empty() {
         return exempt;
+    }
+    let mut tier_by_func = vec![0u16; module.funcs.len()];
+    for tv in &module.tier_variants {
+        if let Some(slot) = tier_by_func.get_mut(tv.variant_func.index()) {
+            *slot = tv.tier_idx;
+        }
     }
     let owners = compute_region_direct_func_owner(module);
     for (nid, node) in module.nodes.iter_enumerated() {
@@ -206,7 +205,8 @@ pub(super) fn compute_native_intrinsic_calls(module: &ZirModule) -> Vec<bool> {
         let Some(caller_fid) = owners.get(node.region.index()).copied().flatten() else {
             continue;
         };
-        if !caller_lowers_intrinsic_natively(module, caller_fid, id) {
+        let tier_idx = tier_by_func.get(caller_fid.index()).copied().unwrap_or(0);
+        if !caller_lowers_intrinsic_natively(module, caller_fid, tier_idx, id) {
             continue;
         }
         let ins = module.node_inputs(nid).unwrap_or(&[]);

@@ -220,8 +220,9 @@ fn push_iife_frames(
     in_loop: bool,
     frames: &mut Vec<EffFrame>,
 ) {
-    // Bind lambda-call arguments strictly by position (`R6-R7-U6`) and classify
+    // Bind lambda-call arguments by A7 named-or-positional slot order and classify
     // omitted defaults sequentially after preceding parameters are bound (`R6-R7-U4`).
+    let param_to_arg = crate::obligations::call_loc_nested::map_iife_param_to_arg(params, args);
     let arg_flags: Vec<(bool, bool)> = args
         .iter()
         .map(|arg| {
@@ -238,7 +239,7 @@ fn push_iife_frames(
     let omitted_defaults = params
         .iter()
         .enumerate()
-        .filter(|(idx, p)| args.get(*idx).is_none() && p.default.is_some())
+        .filter(|(idx, p)| param_to_arg[*idx].is_none() && p.default.is_some())
         .count();
     frames.push(EffFrame::Finish {
         eid: call_eid,
@@ -254,7 +255,8 @@ fn push_iife_frames(
         in_loop: false,
     });
     for (idx, p) in params.iter().enumerate().rev() {
-        if let Some(&(imp, unk)) = arg_flags.get(idx) {
+        if let Some(ai) = param_to_arg[idx] {
+            let (imp, unk) = arg_flags[ai];
             frames.push(EffFrame::BindLocalFlags(p.name, imp, unk));
         } else if let Some(def) = p.default {
             frames.push(EffFrame::BindLocalFromExpr(p.name, def));

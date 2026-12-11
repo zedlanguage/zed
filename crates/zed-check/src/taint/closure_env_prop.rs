@@ -384,7 +384,8 @@ impl<'a> TaintBuilder<'a> {
             return false;
         }
         if !matches!(self.ast.expr(callee), Some(Expr::Name(_))) {
-            return true;
+            return !(self.indirect_arg_orders.is_none()
+                && matches!(self.ast.expr(callee), Some(Expr::Lambda { .. })));
         }
         match self.resolved.expr_resolution(callee) {
             Some(Resolution::Single(def_id)) => self.resolved.def(*def_id).is_none_or(|info| {

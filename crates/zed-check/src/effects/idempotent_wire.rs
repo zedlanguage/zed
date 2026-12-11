@@ -329,25 +329,27 @@ fn check_resilience_call(
 fn expr_idempotency_summary(
     env: &TypeEnv,
     ast: &AstArena,
-    eid: ExprId,
+    mut eid: ExprId,
     resolved: &ResolvedUnit,
 ) -> IdempotentWriteSummary {
-    let eff = env.effects.expr_effects(eid);
-    if !eff.writes_external {
-        return IdempotentWriteSummary::pure();
-    }
-    match ast.expr(eid) {
-        Some(Expr::Call { callee, .. }) => {
-            if let Some(Resolution::Single(def_id)) = resolved.expr_resolution(*callee) {
-                return env.effects.def_idempotency_summary(*def_id).clone();
-            }
-            IdempotentWriteSummary::unknown_non_idempotent()
+    loop {
+        if !env.effects.expr_effects(eid).writes_external {
+            return IdempotentWriteSummary::pure();
         }
-        Some(Expr::Lambda { body, .. }) => expr_idempotency_summary(env, ast, *body, resolved),
-        Some(Expr::Block { stmts, tail }) if stmts.is_empty() => tail
-            .map(|t| expr_idempotency_summary(env, ast, t, resolved))
-            .unwrap_or_else(IdempotentWriteSummary::pure),
-        _ => IdempotentWriteSummary::unknown_non_idempotent(),
+        match ast.expr(eid) {
+            Some(Expr::Call { callee, .. }) => {
+                if let Some(Resolution::Single(def_id)) = resolved.expr_resolution(*callee) {
+                    return env.effects.def_idempotency_summary(*def_id).clone();
+                }
+                return IdempotentWriteSummary::unknown_non_idempotent();
+            }
+            Some(Expr::Lambda { body, .. }) => eid = *body,
+            Some(Expr::Block { stmts, tail }) if stmts.is_empty() => match tail {
+                Some(t) => eid = *t,
+                None => return IdempotentWriteSummary::pure(),
+            },
+            _ => return IdempotentWriteSummary::unknown_non_idempotent(),
+        }
     }
 }
 

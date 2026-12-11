@@ -274,68 +274,112 @@ fn apply_field_facets(
     Ok(())
 }
 
-pub(super) fn lower_surface_to_c_checked(
-    ctx: &mut LowerSpecCtx<'_>,
-    tid: AstTypeId,
-    allow_arena: bool,
-) -> Result<CTypeId> {
-    match ctx.ast.ty(tid) {
-        Some(AstType::Name(path)) => {
-            let name = path
-                .last()
-                .map_or("", |s| ctx.interner.resolve_or_empty(*s));
-            if let Some(&sid) = ctx.structs.get(name) {
-                return Ok(sid);
-            }
-            match name {
-                "bool" => Ok(ctx.arena.prim(CPrim::Bool)),
-                "i8" => Ok(ctx.arena.prim(CPrim::I8)),
-                "u8" => Ok(ctx.arena.prim(CPrim::U8)),
-                "i16" => Ok(ctx.arena.prim(CPrim::I16)),
-                "u16" => Ok(ctx.arena.prim(CPrim::U16)),
-                "i32" | "Fd" => Ok(ctx.arena.prim(CPrim::I32)),
-                "u32" => Ok(ctx.arena.prim(CPrim::U32)),
-                "i64" => Ok(ctx.arena.prim(CPrim::I64)),
-                "u64" => Ok(ctx.arena.prim(CPrim::U64)),
-                "isize" => Ok(ctx.arena.prim(CPrim::SSizeT)),
-                "usize" => Ok(ctx.arena.prim(CPrim::SizeT)),
-                "f32" => Ok(ctx.arena.prim(CPrim::F32)),
-                "f64" => Ok(ctx.arena.prim(CPrim::F64)),
-                "Unit" => Ok(ctx.arena.prim(CPrim::Void)),
-                "Utf8String" if allow_arena => Ok(ctx.ensure_str_struct()),
-                "int" => {
-                    bail!("unbounded `int` has no fixed C ABI width; use `i32`/`i64`/`u32`/`u64`")
-                }
-                other => bail!("type `{other}` is not a valid C ABI type"),
-            }
-        }
-        Some(AstType::Apply { path, args }) => {
-            let head = path
-                .last()
-                .and_then(|&s| ctx.interner.resolve(s))
-                .unwrap_or("");
-            if head == "Ptr"
-                && let [a0] = args.as_slice()
-            {
-                let pointee = lower_surface_to_c_checked(ctx, a0.ty, false)?;
-                return Ok(ctx.arena.ptr(pointee, false, false));
-            }
-            bail!("generic type `{head}(...)` is not a valid C ABI type")
-        }
-        Some(AstType::Array(elem)) => {
-            let Some(len) = extract_fixed_array_len(ctx.ast, tid, ctx.interner) else {
-                bail!("dynamic `[T]` array requires constant length `[T; N]` for raw C ABI");
-            };
-            let elem_c = lower_surface_to_c_checked(ctx, *elem, false)?;
-            Ok(ctx.arena.array(elem_c, len))
-        }
-        Some(AstType::Tuple(items)) if items.is_empty() => Ok(ctx.arena.prim(CPrim::Void)),
-        Some(AstType::Or(arms)) => lower_or_to_c(ctx, arms),
-        _ => bail!("surface type is not C ABI representable"),
-    }
+enum CWrap {
+    Ptr,
+    Array(u64),
+    NullablePtr,
 }
 
-fn lower_or_to_c(ctx: &mut LowerSpecCtx<'_>, arms: &[AstTypeId]) -> Result<CTypeId> {
+pub(super) fn lower_surface_to_c_checked(
+    ctx: &mut LowerSpecCtx<'_>,
+    root: AstTypeId,
+    allow_arena: bool,
+) -> Result<CTypeId> {
+    let mut wrappers = Vec::new();
+    let mut cur = root;
+    let mut arena_ok = allow_arena;
+    let mut cty = loop {
+        match ctx.ast.ty(cur) {
+            Some(AstType::Name(path)) => {
+                let name = path
+                    .last()
+                    .map_or("", |s| ctx.interner.resolve_or_empty(*s));
+                break lower_named_c_type(ctx, name, arena_ok)?;
+            }
+            Some(AstType::Apply { path, args }) => {
+                let head = path
+                    .last()
+                    .and_then(|&s| ctx.interner.resolve(s))
+                    .unwrap_or("");
+                if head == "Ptr"
+                    && let [a0] = args.as_slice()
+                {
+                    wrappers.push(CWrap::Ptr);
+                    cur = a0.ty;
+                    arena_ok = false;
+                    continue;
+                }
+                bail!("generic type `{head}(...)` is not a valid C ABI type");
+            }
+            Some(AstType::Array(elem)) => {
+                let Some(len) = extract_fixed_array_len(ctx.ast, cur, ctx.interner) else {
+                    bail!("dynamic `[T]` array requires constant length `[T; N]` for raw C ABI");
+                };
+                wrappers.push(CWrap::Array(len));
+                cur = *elem;
+                arena_ok = false;
+            }
+            Some(AstType::Tuple(items)) if items.is_empty() => break ctx.arena.prim(CPrim::Void),
+            Some(AstType::Or(arms)) => match peel_or_to_c(ctx, arms)? {
+                Some(inner) => {
+                    wrappers.push(CWrap::NullablePtr);
+                    cur = inner;
+                    arena_ok = false;
+                }
+                None => break ctx.arena.prim(CPrim::I32),
+            },
+            _ => bail!("surface type is not C ABI representable"),
+        }
+    };
+    while let Some(w) = wrappers.pop() {
+        cty = match w {
+            CWrap::Ptr => ctx.arena.ptr(cty, false, false),
+            CWrap::Array(len) => ctx.arena.array(cty, len),
+            CWrap::NullablePtr => {
+                if let Some(&CType::Pointer {
+                    pointee, is_const, ..
+                }) = ctx.arena.get(cty)
+                {
+                    ctx.arena.ptr(pointee, is_const, true)
+                } else {
+                    bail!("untagged union has no unambiguous raw C11 ABI layout");
+                }
+            }
+        };
+    }
+    Ok(cty)
+}
+
+fn lower_named_c_type(
+    ctx: &mut LowerSpecCtx<'_>,
+    name: &str,
+    allow_arena: bool,
+) -> Result<CTypeId> {
+    if let Some(&sid) = ctx.structs.get(name) {
+        return Ok(sid);
+    }
+    Ok(match name {
+        "bool" => ctx.arena.prim(CPrim::Bool),
+        "i8" => ctx.arena.prim(CPrim::I8),
+        "u8" => ctx.arena.prim(CPrim::U8),
+        "i16" => ctx.arena.prim(CPrim::I16),
+        "u16" => ctx.arena.prim(CPrim::U16),
+        "i32" | "Fd" => ctx.arena.prim(CPrim::I32),
+        "u32" => ctx.arena.prim(CPrim::U32),
+        "i64" => ctx.arena.prim(CPrim::I64),
+        "u64" => ctx.arena.prim(CPrim::U64),
+        "isize" => ctx.arena.prim(CPrim::SSizeT),
+        "usize" => ctx.arena.prim(CPrim::SizeT),
+        "f32" => ctx.arena.prim(CPrim::F32),
+        "f64" => ctx.arena.prim(CPrim::F64),
+        "Unit" => ctx.arena.prim(CPrim::Void),
+        "Utf8String" if allow_arena => ctx.ensure_str_struct(),
+        "int" => bail!("unbounded `int` has no fixed C ABI width; use `i32`/`i64`/`u32`/`u64`"),
+        other => bail!("type `{other}` is not a valid C ABI type"),
+    })
+}
+
+fn peel_or_to_c(ctx: &LowerSpecCtx<'_>, arms: &[AstTypeId]) -> Result<Option<AstTypeId>> {
     let mut non_atoms = Vec::new();
     let mut atoms = Vec::new();
     let mut stack: Vec<AstTypeId> = arms.iter().rev().copied().collect();
@@ -347,16 +391,10 @@ fn lower_or_to_c(ctx: &mut LowerSpecCtx<'_>, arms: &[AstTypeId]) -> Result<CType
         }
     }
     if non_atoms.is_empty() {
-        return Ok(ctx.arena.prim(CPrim::I32));
+        return Ok(None);
     }
     if non_atoms.len() == 1 && atoms.as_slice() == ["none"] {
-        let inner = lower_surface_to_c_checked(ctx, non_atoms[0], false)?;
-        if let Some(&CType::Pointer {
-            pointee, is_const, ..
-        }) = ctx.arena.get(inner)
-        {
-            return Ok(ctx.arena.ptr(pointee, is_const, true));
-        }
+        return Ok(Some(non_atoms[0]));
     }
     bail!("untagged union has no unambiguous raw C11 ABI layout")
 }

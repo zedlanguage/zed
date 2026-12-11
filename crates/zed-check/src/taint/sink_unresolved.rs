@@ -13,7 +13,6 @@ use zed_syntax::ast::{CallArg, DisplayExpr, Expr, ExprId, Stmt};
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::closure_env::ClosureEnvMap;
 use super::closure_env_map::{ClosureEnvArena, EnvId, SlotSetId};
-use super::sink_demand::map_call_arg_param_indices_mode;
 use super::sink_nested::ExprFlowVal;
 pub(super) use super::sink_val::{expr_may_name_direct_sink, resolve_pun_def};
 use super::sinks::TaintViolation;
@@ -325,7 +324,7 @@ impl TaintBuilder<'_> {
     ) -> (SlotSetId, Vec<bool>) {
         let meta = &self.nodes[callee_nid];
         let call_span = self.ast.expr_span(call_eid).unwrap_or(recv_span);
-        let param_indices = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
+        let param_indices = self.call_arg_param_indices(meta, args, param_offset, positional);
         let max_idx = param_indices.iter().copied().max().map_or(0, |m| m + 1);
         let slot_count = meta.params.len().max(arg_vals.len()).max(max_idx);
         let mut supplied = vec![false; slot_count];

@@ -880,12 +880,70 @@ fn_scalar(x: i32) -> i32 | #bad = x;
 @export("c")
 fn_unit_ty(b: Boxed) -> Unit = ();
 
+@export("c")
+fn_deep_ptr(p: Ptr(Ptr(u8)), a: [[u8; 2]; 2]) -> Ptr(u8) | #none = #none;
+
+@erased(ghost, 123)
+struct WithGhost {
+    ghost: u64,
+    real: u32,
+}
+
+struct InnerImp { x: u32 }
+struct OuterImp { import InnerImp, y: u32 }
+struct DiaA { v: u32 }
+struct DiaB { a: DiaA }
+struct DiaC { a: DiaA }
+struct DiaD { b: DiaB, c: DiaC }
+
+@export("c")
+fn_ghost(g: WithGhost, o: OuterImp, d: DiaD) -> u32 = g.real + o.y + d.b.a.v;
+
 @export("rust")
 ignored_rust(x: int) -> int = x;
 "#;
     assert_eq!(
         parse_spec(ok_src, true).map(|s| s.functions.len()).ok(),
-        Some(6)
+        Some(8)
+    );
+    assert!(parse_spec("@export(\"c\") bad_dim(a: [u8; 0]) -> i32 = 0;", true).is_err());
+    assert!(parse_spec("@export(\"c\") bad_dyn(a: [u8; _]) -> i32 = 0;", true).is_err());
+    assert!(parse_spec("@export(\"c\") bad_2d(a: [u8; 2, 2]) -> i32 = 0;", true).is_err());
+    assert!(
+        parse_spec(
+            "@export(\"c\") bad_ovf(a: [u8; 99999999999999999999999999999]) -> i32 = 0;",
+            true
+        )
+        .is_err()
+    );
+    assert!(parse_spec("@export(\"c\") bad_none(x: u32 | #none) -> i32 = 0;", true).is_err());
+    assert!(
+        parse_spec(
+            "struct BadF { x: int }\n@export(\"c\") f(a: BadF) -> i32 = 0;",
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        parse_spec(
+            "@packed(3)\nstruct BadP { x: u8 }\n@export(\"c\") f(a: BadP) -> i32 = 0;",
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        parse_spec(
+            "@align(3)\nstruct BadA { x: u8 }\n@export(\"c\") f(a: BadA) -> i32 = 0;",
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        parse_spec(
+            "struct BadAt { x: u32 with at(\"x\") }\n@export(\"c\") f(a: BadAt) -> i32 = 0;",
+            true
+        )
+        .is_err()
     );
 
     let fail_cases = [

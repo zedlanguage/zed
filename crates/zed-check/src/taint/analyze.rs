@@ -65,6 +65,8 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) ast: &'a AstArena,
     pub(super) resolved: &'a ResolvedUnit,
     pub(super) selected_calls: Option<&'a DenseMap<u32, DefId>>,
+    pub(super) indirect_arg_orders: Option<&'a FastHashMap<ExprId, Vec<usize>>>,
+    pub(super) cur_call_eid: Option<ExprId>,
     pub(super) effects: &'a EffectTable,
     pub(super) interner: &'a Interner,
     pub(super) config: &'a TaintConfig,
@@ -120,30 +122,32 @@ pub fn analyze_unit_taint(
     effects: &EffectTable,
     interner: &Interner,
 ) -> TaintTable {
-    analyze_unit_taint_with_config(
+    analyze_unit_taint_full(
         ast,
         top_decls,
         resolved,
-        selected_calls,
+        (selected_calls, None),
         effects,
         interner,
         &TaintConfig::standard(),
     )
 }
 
-/// Runs dead-branch-excluded `O(|AST| + V + E)` taint analysis over a unit with
-/// explicit [`TaintConfig`].
-#[must_use]
-pub fn analyze_unit_taint_with_config(
+pub(crate) type TypedCallMaps<'a> = (
+    Option<&'a DenseMap<u32, DefId>>,
+    Option<&'a FastHashMap<ExprId, Vec<usize>>>,
+);
+
+pub(crate) fn analyze_unit_taint_full(
     ast: &AstArena,
     top_decls: &[DeclId],
     resolved: &ResolvedUnit,
-    selected_calls: Option<&DenseMap<u32, DefId>>,
+    typed_maps: TypedCallMaps<'_>,
     effects: &EffectTable,
     interner: &Interner,
     config: &TaintConfig,
 ) -> TaintTable {
-    let mut b = TaintBuilder::new(ast, resolved, selected_calls, effects, interner, config);
+    let mut b = TaintBuilder::new(ast, resolved, typed_maps, effects, interner, config);
     b.collect_unit(top_decls);
     b.resolve_collected_aliases();
     let (graph, summaries) = b.solve_callable_sccs();
@@ -173,11 +177,12 @@ impl<'a> TaintBuilder<'a> {
     fn new(
         ast: &'a AstArena,
         resolved: &'a ResolvedUnit,
-        selected_calls: Option<&'a DenseMap<u32, DefId>>,
+        typed_maps: TypedCallMaps<'a>,
         effects: &'a EffectTable,
         interner: &'a Interner,
         config: &'a TaintConfig,
     ) -> Self {
+        let (selected_calls, indirect_arg_orders) = typed_maps;
         let mut binder_defs = FastHashMap::default();
         for (id, info) in resolved.defs.iter_enumerated() {
             if matches!(info.kind, DefKind::Param | DefKind::Local | DefKind::Value) {
@@ -188,6 +193,8 @@ impl<'a> TaintBuilder<'a> {
             ast,
             resolved,
             selected_calls,
+            indirect_arg_orders,
+            cur_call_eid: None,
             effects,
             interner,
             config,

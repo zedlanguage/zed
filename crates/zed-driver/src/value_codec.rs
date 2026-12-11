@@ -1,4 +1,4 @@
-//! Shared, zero-duplication conversion and canonical formatting between
+//! Shared, zero-duplication iterative conversion and canonical formatting between
 //! `zed-kernel` [`Value`]s and standalone `zed-rt` [`OwnedWord`]s.
 
 use std::collections::BTreeMap;
@@ -7,90 +7,130 @@ use std::fmt::Write as _;
 use zed_codegen::rt_owned;
 use zed_intern::{Interner, SymId};
 use zed_kernel::{IntRange, Value};
-use zed_num::{CanonF64, Int};
-use zed_rt::{ObjTag, OwnedWord, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, WordRef};
+use zed_num::CanonF64;
+use zed_rt::{ObjTag, OwnedWord, RtContext, WordRef};
 
 use crate::{DriverError, rt_err};
 
-/// Converts a reference-kernel [`Value`] into a linear [`OwnedWord`] handle in `ctx`.
+enum ToWordFinish {
+    Atom(u32, usize),
+    Tuple(usize),
+    Record(Vec<u32>),
+    Family(usize),
+}
+
+enum ToWordTask<'a> {
+    Enter(&'a Value),
+    Finish(ToWordFinish),
+}
+
+/// Converts a reference-kernel [`Value`] into a linear [`OwnedWord`] handle in `ctx`
+/// using a strictly iterative explicit stack (stack-safe and leak-free on error).
 ///
 /// Caller is responsible for releasing the returned handle via `ctx.heap.release`.
-pub fn kernel_to_word(ctx: &mut RtContext, val: &Value) -> Result<OwnedWord, DriverError> {
+pub fn kernel_to_word(ctx: &mut RtContext, root: &Value) -> Result<OwnedWord, DriverError> {
+    let mut work = vec![ToWordTask::Enter(root)];
+    let mut vals: Vec<OwnedWord> = Vec::new();
+    while let Some(task) = work.pop() {
+        let step = match task {
+            ToWordTask::Enter(val) => enter_kernel_to_word(ctx, val, &mut work, &mut vals),
+            ToWordTask::Finish(fin) => finish_kernel_to_word(ctx, fin, &mut vals),
+        };
+        if let Err(err) = step {
+            release_owned_words(ctx, vals);
+            return Err(err);
+        }
+    }
+    Ok(vals.pop().unwrap_or_else(OwnedWord::unit))
+}
+
+fn enter_kernel_to_word<'a>(
+    ctx: &mut RtContext,
+    val: &'a Value,
+    work: &mut Vec<ToWordTask<'a>>,
+    vals: &mut Vec<OwnedWord>,
+) -> Result<(), DriverError> {
     match val {
-        Value::Unit => Ok(OwnedWord::unit()),
-        Value::Bool(b) => Ok(OwnedWord::bool(*b)),
-        Value::Int(n) => rt_owned::try_int_to_owned_word(ctx, n).map_err(rt_err),
-        Value::Rat(r) => rt_owned::try_rat_to_owned_word(ctx, r).map_err(rt_err),
-        Value::F64(f) => Ok(OwnedWord::f64(f.get())),
-        Value::Str(s) => ctx.heap.alloc_rope_str_owned(s).map_err(rt_err),
-        Value::Bytes(raw) => ctx.heap.alloc_bytes_owned(raw).map_err(rt_err),
-        Value::Atom { name, payload } => atom_to_word(ctx, *name, payload),
-        Value::Tuple(xs) => seq_to_tuple_word(ctx, xs),
-        Value::Record(fields) => record_to_word(ctx, fields),
-        Value::Range(r) => range_to_word(ctx, r),
-        Value::IntervalSet(ivs) => ctx.heap.alloc_interval_set_owned(ivs).map_err(rt_err),
-        Value::Family(entries) => family_to_word(ctx, entries),
-        other => Err(DriverError::Runtime(format!(
-            "unsupported kernel value conversion: {other:?}"
-        ))),
-    }
-}
-
-fn convert_val_slice(ctx: &mut RtContext, xs: &[Value]) -> Result<Vec<OwnedWord>, DriverError> {
-    let mut items = Vec::with_capacity(xs.len());
-    for v in xs {
-        match kernel_to_word(ctx, v) {
-            Ok(w) => items.push(w),
-            Err(err) => {
-                release_owned_words(ctx, items);
-                return Err(err);
+        Value::Unit => vals.push(OwnedWord::unit()),
+        Value::Bool(b) => vals.push(OwnedWord::bool(*b)),
+        Value::Int(n) => vals.push(rt_owned::try_int_to_owned_word(ctx, n).map_err(rt_err)?),
+        Value::Rat(r) => vals.push(rt_owned::try_rat_to_owned_word(ctx, r).map_err(rt_err)?),
+        Value::F64(f) => vals.push(OwnedWord::f64(f.get())),
+        Value::Str(s) => vals.push(ctx.heap.alloc_rope_str_owned(s).map_err(rt_err)?),
+        Value::Bytes(raw) => vals.push(ctx.heap.alloc_bytes_owned(raw).map_err(rt_err)?),
+        Value::Range(r) => vals.push(range_to_word(ctx, r)?),
+        Value::IntervalSet(ivs) => {
+            vals.push(ctx.heap.alloc_interval_set_owned(ivs).map_err(rt_err)?)
+        }
+        Value::Atom { name, payload } if payload.is_empty() => vals.push(OwnedWord::atom(name.0)),
+        Value::Atom { name, payload } => {
+            work.push(ToWordTask::Finish(ToWordFinish::Atom(
+                name.0,
+                payload.len(),
+            )));
+            work.extend(payload.iter().rev().map(ToWordTask::Enter));
+        }
+        Value::Tuple(xs) => {
+            work.push(ToWordTask::Finish(ToWordFinish::Tuple(xs.len())));
+            work.extend(xs.iter().rev().map(ToWordTask::Enter));
+        }
+        Value::Record(fields) => {
+            let keys: Vec<u32> = fields.keys().map(|k| k.0).collect();
+            work.push(ToWordTask::Finish(ToWordFinish::Record(keys)));
+            work.extend(fields.values().rev().map(ToWordTask::Enter));
+        }
+        Value::Family(entries) => {
+            work.push(ToWordTask::Finish(ToWordFinish::Family(entries.len())));
+            for (k, v) in entries.iter().rev() {
+                work.extend([ToWordTask::Enter(v), ToWordTask::Enter(k)]);
             }
         }
-    }
-    Ok(items)
-}
-
-fn atom_to_word(
-    ctx: &mut RtContext,
-    name: SymId,
-    payload: &[Value],
-) -> Result<OwnedWord, DriverError> {
-    if payload.is_empty() {
-        return Ok(OwnedWord::atom(name.0));
-    }
-    let items = convert_val_slice(ctx, payload)?;
-    let refs: Vec<&OwnedWord> = items.iter().collect();
-    let out = rt_owned::encode_atom_payload_owned(ctx, name.0, &refs);
-    release_owned_words(ctx, items);
-    out.map_err(rt_err)
-}
-
-fn seq_to_tuple_word(ctx: &mut RtContext, xs: &[Value]) -> Result<OwnedWord, DriverError> {
-    let items = convert_val_slice(ctx, xs)?;
-    let refs: Vec<&OwnedWord> = items.iter().collect();
-    let out = ctx.heap.alloc_tuple_owned(&refs);
-    release_owned_words(ctx, items);
-    out.map_err(rt_err)
-}
-
-fn record_to_word(
-    ctx: &mut RtContext,
-    fields: &BTreeMap<SymId, Value>,
-) -> Result<OwnedWord, DriverError> {
-    let mut pairs: Vec<(u32, OwnedWord)> = Vec::with_capacity(fields.len());
-    for (&k, v) in fields {
-        match kernel_to_word(ctx, v) {
-            Ok(w) => pairs.push((k.0, w)),
-            Err(err) => {
-                release_owned_words(ctx, pairs.into_iter().map(|(_, w)| w).collect());
-                return Err(err);
-            }
+        other => {
+            return Err(DriverError::Runtime(format!(
+                "unsupported kernel value conversion: {other:?}"
+            )));
         }
     }
-    let refs: Vec<(u32, &OwnedWord)> = pairs.iter().map(|(k, v)| (*k, v)).collect();
-    let out = ctx.heap.alloc_record_owned(&refs);
-    release_owned_words(ctx, pairs.into_iter().map(|(_, w)| w).collect());
-    out.map_err(rt_err)
+    Ok(())
+}
+
+fn finish_kernel_to_word(
+    ctx: &mut RtContext,
+    fin: ToWordFinish,
+    vals: &mut Vec<OwnedWord>,
+) -> Result<(), DriverError> {
+    let n = match &fin {
+        ToWordFinish::Atom(_, l) | ToWordFinish::Tuple(l) => *l,
+        ToWordFinish::Record(k) => k.len(),
+        ToWordFinish::Family(p) => p.saturating_mul(2),
+    };
+    let items: Vec<OwnedWord> = vals.drain(vals.len().saturating_sub(n)..).collect();
+    let out = match fin {
+        ToWordFinish::Atom(tag, _) => {
+            let refs: Vec<_> = items.iter().collect();
+            rt_owned::encode_atom_payload_owned(ctx, tag, &refs)
+        }
+        ToWordFinish::Tuple(_) => {
+            let refs: Vec<_> = items.iter().collect();
+            ctx.heap.alloc_tuple_owned(&refs)
+        }
+        ToWordFinish::Record(keys) => {
+            let refs: Vec<_> = keys.iter().copied().zip(items.iter()).collect();
+            ctx.heap.alloc_record_owned(&refs)
+        }
+        ToWordFinish::Family(_) => {
+            let refs: Vec<_> = items
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[k, v]| (k, v))
+                .collect();
+            ctx.heap.alloc_pmap_owned(&refs)
+        }
+    };
+    release_owned_words(ctx, items);
+    vals.push(out.map_err(rt_err)?);
+    Ok(())
 }
 
 fn range_to_word(ctx: &mut RtContext, r: &IntRange) -> Result<OwnedWord, DriverError> {
@@ -100,185 +140,170 @@ fn range_to_word(ctx: &mut RtContext, r: &IntRange) -> Result<OwnedWord, DriverE
         .ok_or_else(|| DriverError::Runtime("range start exceeds i64".to_owned()))?;
     match &r.end {
         None => ctx.heap.alloc_range_open_owned(start, 1).map_err(rt_err),
-        Some(end_i) => {
-            let end = end_i
-                .to_i64()
-                .ok_or_else(|| DriverError::Runtime("range end exceeds i64".to_owned()))?;
-            ctx.heap
-                .alloc_range_owned(start, end, 1, r.inclusive)
-                .map_err(rt_err)
-        }
+        Some(e) => ctx
+            .heap
+            .alloc_range_owned(
+                start,
+                e.to_i64()
+                    .ok_or_else(|| DriverError::Runtime("range end exceeds i64".to_owned()))?,
+                1,
+                r.inclusive,
+            )
+            .map_err(rt_err),
     }
-}
-
-fn family_to_word(
-    ctx: &mut RtContext,
-    entries: &BTreeMap<Value, Value>,
-) -> Result<OwnedWord, DriverError> {
-    let mut pairs: Vec<(OwnedWord, OwnedWord)> = Vec::with_capacity(entries.len());
-    for (k, v) in entries {
-        let kw = match kernel_to_word(ctx, k) {
-            Ok(w) => w,
-            Err(err) => {
-                release_word_pairs(ctx, pairs);
-                return Err(err);
-            }
-        };
-        let vw = match kernel_to_word(ctx, v) {
-            Ok(w) => w,
-            Err(err) => {
-                let _ = ctx.heap.release(kw);
-                release_word_pairs(ctx, pairs);
-                return Err(err);
-            }
-        };
-        pairs.push((kw, vw));
-    }
-    let refs: Vec<(&OwnedWord, &OwnedWord)> = pairs.iter().map(|(k, v)| (k, v)).collect();
-    let out = ctx.heap.alloc_pmap_owned(&refs);
-    release_word_pairs(ctx, pairs);
-    out.map_err(rt_err)
 }
 
 fn release_owned_words(ctx: &mut RtContext, words: Vec<OwnedWord>) {
-    for w in words {
-        let _ = ctx.heap.release(w);
-    }
+    words.into_iter().for_each(|w| _ = ctx.heap.release(w));
 }
 
-fn release_word_pairs(ctx: &mut RtContext, pairs: Vec<(OwnedWord, OwnedWord)>) {
-    for (k, v) in pairs {
-        let _ = ctx.heap.release(k);
-        let _ = ctx.heap.release(v);
-    }
+enum FromWordTask<'a> {
+    Enter(WordRef<'a>),
+    FinishAtom(u32, usize),
+    FinishSeq(usize),
+    FinishRecord(Vec<u32>),
+    FinishPMap(usize),
+    FinishPSet(usize),
 }
 
 /// Converts a borrowed live [`WordRef`] back into a [`zed_kernel::Value`] without
-/// altering reference counts.
-pub fn word_to_kernel<'a>(ctx: &'a RtContext, word: WordRef<'a>) -> Result<Value, DriverError> {
-    if word.is_unit() {
-        return Ok(Value::Unit);
-    }
-    if let Some(b) = word.as_bool() {
-        return Ok(Value::Bool(b));
-    }
-    if let Some(n) = rt_owned::word_ref_to_int(ctx, word) {
-        return Ok(Value::Int(n));
-    }
-    if let Some(f) = word.as_f64() {
-        return Ok(Value::F64(CanonF64::new(f)));
-    }
-    if let Some(r) = rt_owned::word_ref_to_rat(ctx, word) {
-        return Ok(Value::Rat(r));
-    }
-    if let Some((id, payloads)) = rt_owned::decode_atom_payload_ref(ctx, word) {
-        let mut decoded = Vec::with_capacity(payloads.len());
-        for pw in payloads {
-            decoded.push(word_to_kernel(ctx, pw)?);
+/// altering reference counts (strictly iterative, stack-safe on deep graphs).
+pub fn word_to_kernel<'a>(ctx: &'a RtContext, root: WordRef<'a>) -> Result<Value, DriverError> {
+    let mut work = vec![FromWordTask::Enter(root)];
+    let mut vals: Vec<Value> = Vec::new();
+    while let Some(task) = work.pop() {
+        match task {
+            FromWordTask::Enter(word) => enter_word_to_kernel(ctx, word, &mut work, &mut vals)?,
+            FromWordTask::FinishAtom(id, len) => {
+                let payload = vals.drain(vals.len().saturating_sub(len)..).collect();
+                vals.push(Value::Atom {
+                    name: SymId(id),
+                    payload,
+                });
+            }
+            FromWordTask::FinishSeq(len) => {
+                let items = vals.drain(vals.len().saturating_sub(len)..).collect();
+                vals.push(Value::Tuple(items));
+            }
+            FromWordTask::FinishRecord(keys) => {
+                let start = vals.len().saturating_sub(keys.len());
+                let map = keys
+                    .into_iter()
+                    .map(SymId)
+                    .zip(vals.drain(start..))
+                    .collect();
+                vals.push(Value::Record(map));
+            }
+            FromWordTask::FinishPMap(pairs) => {
+                let start = vals.len().saturating_sub(pairs.saturating_mul(2));
+                let mut map = BTreeMap::new();
+                let mut flat = vals.drain(start..);
+                while let (Some(k), Some(v)) = (flat.next(), flat.next()) {
+                    map.insert(k, v);
+                }
+                drop(flat);
+                vals.push(Value::Family(map));
+            }
+            FromWordTask::FinishPSet(len) => {
+                let start = vals.len().saturating_sub(len);
+                let map = vals.drain(start..).map(|v| (v.clone(), v)).collect();
+                vals.push(Value::Family(map));
+            }
         }
-        return Ok(Value::Atom {
-            name: SymId(id),
-            payload: decoded,
-        });
     }
-    heap_word_to_kernel(ctx, word)
+    Ok(vals.pop().unwrap_or(Value::Unit))
 }
 
-fn heap_word_to_kernel<'a>(ctx: &'a RtContext, word: WordRef<'a>) -> Result<Value, DriverError> {
+fn enter_word_to_kernel<'a>(
+    ctx: &'a RtContext,
+    word: WordRef<'a>,
+    work: &mut Vec<FromWordTask<'a>>,
+    vals: &mut Vec<Value>,
+) -> Result<(), DriverError> {
+    if word.is_unit() {
+        vals.push(Value::Unit);
+    } else if let Some(b) = word.as_bool() {
+        vals.push(Value::Bool(b));
+    } else if let Some(n) = rt_owned::word_ref_to_int(ctx, word) {
+        vals.push(Value::Int(n));
+    } else if let Some(f) = word.as_f64() {
+        vals.push(Value::F64(CanonF64::new(f)));
+    } else if let Some(r) = rt_owned::word_ref_to_rat(ctx, word) {
+        vals.push(Value::Rat(r));
+    } else if let Some((id, payloads)) = rt_owned::decode_atom_payload_ref(ctx, word) {
+        work.push(FromWordTask::FinishAtom(id, payloads.len()));
+        work.extend(payloads.into_iter().rev().map(FromWordTask::Enter));
+    } else {
+        return enter_heap_word_to_kernel(ctx, word, work, vals);
+    }
+    Ok(())
+}
+
+fn enter_heap_word_to_kernel<'a>(
+    ctx: &'a RtContext,
+    word: WordRef<'a>,
+    work: &mut Vec<FromWordTask<'a>>,
+    vals: &mut Vec<Value>,
+) -> Result<(), DriverError> {
     let hdr = ctx.heap.inspect_header(word).map_err(rt_err)?;
     match hdr.tag {
-        ObjTag::RopeLeaf | ObjTag::RopeConcat => ctx
-            .heap
-            .inspect_rope_to_string(word)
-            .map(Value::Str)
-            .map_err(rt_err),
-        ObjTag::Tuple => decode_word_seq(ctx, &ctx.heap.inspect_tuple_items(word).map_err(rt_err)?),
-        ObjTag::Array => decode_word_seq(ctx, &ctx.heap.inspect_array_items(word).map_err(rt_err)?),
-        ObjTag::PVecRoot => {
-            decode_word_seq(ctx, &ctx.heap.inspect_pvec_items(word).map_err(rt_err)?)
+        ObjTag::RopeLeaf | ObjTag::RopeConcat => {
+            vals.push(Value::Str(
+                ctx.heap.inspect_rope_to_string(word).map_err(rt_err)?,
+            ));
         }
-        ObjTag::PamSeq => {
-            decode_word_seq(ctx, &ctx.heap.inspect_pam_seq_items(word).map_err(rt_err)?)
-        }
-        ObjTag::BytesSlice => Ok(Value::Bytes(
-            ctx.heap.inspect_bytes(word).map_err(rt_err)?.to_vec(),
-        )),
-        ObjTag::Record => {
-            decode_record_fields(ctx, &ctx.heap.inspect_record_fields(word).map_err(rt_err)?)
-        }
-        ObjTag::PMap => decode_pmap(ctx, &ctx.heap.inspect_pmap_entries(word).map_err(rt_err)?),
-        ObjTag::PSet => decode_pset(ctx, &ctx.heap.inspect_pset_items(word).map_err(rt_err)?),
-        ObjTag::Range => {
-            let b = ctx.heap.inspect_range(word).map_err(rt_err)?;
-            if b.step != 1 {
-                return Err(DriverError::Runtime(format!(
-                    "cannot decode stepped runtime range (step={}) into unit-step kernel IntRange",
-                    b.step
-                )));
-            }
-            let start = Int::from(b.start);
-            let rng = if (b.flags & RANGE_FLAG_OPEN) != 0 {
-                IntRange::open(start)
-            } else if (b.flags & RANGE_FLAG_INCLUSIVE) != 0 {
-                IntRange::closed(start, Int::from(b.end))
-            } else {
-                IntRange::half_open(start, Int::from(b.end))
+        ObjTag::Tuple | ObjTag::Array | ObjTag::PVecRoot | ObjTag::PamSeq => {
+            let xs = match hdr.tag {
+                ObjTag::Tuple => ctx.heap.inspect_tuple_items(word).map_err(rt_err)?,
+                ObjTag::Array => ctx.heap.inspect_array_items(word).map_err(rt_err)?,
+                ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(word).map_err(rt_err)?,
+                _ => ctx.heap.inspect_pam_seq_items(word).map_err(rt_err)?,
             };
-            Ok(Value::Range(rng))
+            work.push(FromWordTask::FinishSeq(xs.len()));
+            work.extend(xs.into_iter().rev().map(FromWordTask::Enter));
         }
-        ObjTag::IntervalSet => Ok(Value::IntervalSet(
-            ctx.heap
-                .inspect_interval_set(word)
-                .map_err(rt_err)?
-                .iter()
-                .map(|iv| (iv.lo, iv.hi))
-                .collect(),
-        )),
-        other => Err(DriverError::Runtime(format!(
-            "cannot decode runtime heap tag {other:?} into kernel value"
-        ))),
+        ObjTag::BytesSlice => {
+            vals.push(Value::Bytes(
+                ctx.heap.inspect_bytes(word).map_err(rt_err)?.to_vec(),
+            ));
+        }
+        ObjTag::Record => {
+            let fs = ctx.heap.inspect_record_fields(word).map_err(rt_err)?;
+            work.push(FromWordTask::FinishRecord(
+                fs.iter().map(|&(k, _)| k).collect(),
+            ));
+            work.extend(fs.into_iter().rev().map(|(_, v)| FromWordTask::Enter(v)));
+        }
+        ObjTag::PMap => {
+            let es = ctx.heap.inspect_pmap_entries(word).map_err(rt_err)?;
+            work.push(FromWordTask::FinishPMap(es.len()));
+            for (k, v) in es.into_iter().rev() {
+                work.extend([FromWordTask::Enter(v), FromWordTask::Enter(k)]);
+            }
+        }
+        ObjTag::PSet => {
+            let items = ctx.heap.inspect_pset_items(word).map_err(rt_err)?;
+            work.push(FromWordTask::FinishPSet(items.len()));
+            work.extend(items.into_iter().rev().map(FromWordTask::Enter));
+        }
+        ObjTag::Range => {
+            vals.push(Value::Range(crate::value_codec_typed::decode_range_body(
+                ctx.heap.inspect_range(word).map_err(rt_err)?,
+            )?));
+        }
+        ObjTag::IntervalSet => {
+            let ivs = ctx.heap.inspect_interval_set(word).map_err(rt_err)?;
+            vals.push(Value::IntervalSet(
+                ivs.iter().map(|iv| (iv.lo, iv.hi)).collect(),
+            ));
+        }
+        other => {
+            return Err(DriverError::Runtime(format!(
+                "cannot decode runtime heap tag {other:?} into kernel value"
+            )));
+        }
     }
-}
-
-fn decode_pmap<'a>(
-    ctx: &'a RtContext,
-    entries: &[(WordRef<'a>, WordRef<'a>)],
-) -> Result<Value, DriverError> {
-    let map = entries
-        .iter()
-        .map(|&(k, v)| Ok((word_to_kernel(ctx, k)?, word_to_kernel(ctx, v)?)))
-        .collect::<Result<BTreeMap<_, _>, DriverError>>()?;
-    Ok(Value::Family(map))
-}
-
-fn decode_pset<'a>(ctx: &'a RtContext, items: &[WordRef<'a>]) -> Result<Value, DriverError> {
-    let map = items
-        .iter()
-        .map(|&w| {
-            let v = word_to_kernel(ctx, w)?;
-            Ok((v.clone(), v))
-        })
-        .collect::<Result<BTreeMap<_, _>, DriverError>>()?;
-    Ok(Value::Family(map))
-}
-
-fn decode_word_seq<'a>(ctx: &'a RtContext, xs: &[WordRef<'a>]) -> Result<Value, DriverError> {
-    Ok(Value::Tuple(
-        xs.iter()
-            .map(|&w| word_to_kernel(ctx, w))
-            .collect::<Result<Vec<_>, _>>()?,
-    ))
-}
-
-fn decode_record_fields<'a>(
-    ctx: &'a RtContext,
-    fields: &[(u32, WordRef<'a>)],
-) -> Result<Value, DriverError> {
-    let map = fields
-        .iter()
-        .map(|&(key, val)| Ok((SymId(key), word_to_kernel(ctx, val)?)))
-        .collect::<Result<BTreeMap<_, _>, DriverError>>()?;
-    Ok(Value::Record(map))
+    Ok(())
 }
 
 /// Formats `word` in the exact canonical wire representation shared with AOT
@@ -307,14 +332,21 @@ pub(crate) fn surface_eq_and_format_owned(
         let bad = "<invalid-heap-word>".to_owned();
         return (false, bad.clone(), bad);
     };
-    let ok = rt_owned::word_ref_surface_eq(ctx, lr, rr).unwrap_or(false);
-    let ls = format_word_surface(ctx, lr, interner);
-    let rs = format_word_surface(ctx, rr, interner);
-    (ok, ls, rs)
+    (
+        rt_owned::word_ref_surface_eq(ctx, lr, rr).unwrap_or(false),
+        format_word_surface(ctx, lr, interner),
+        format_word_surface(ctx, rr, interner),
+    )
+}
+
+enum FmtTask<'a> {
+    Word(WordRef<'a>),
+    Lit(&'static str),
+    FieldKey(u32),
 }
 
 /// Formats `word` into human-readable Zed surface syntax using `interner` for
-/// atom names (`#name`).
+/// atom names (`#name`), using a strictly iterative explicit task stack.
 #[must_use]
 pub fn format_word_surface<'a>(
     ctx: &'a RtContext,
@@ -322,15 +354,28 @@ pub fn format_word_surface<'a>(
     interner: &Interner,
 ) -> String {
     let mut out = String::new();
-    write_word_surface(ctx, word, interner, &mut out);
+    let mut stack = vec![FmtTask::Word(word)];
+    while let Some(task) = stack.pop() {
+        match task {
+            FmtTask::Lit(s) => out.push_str(s),
+            FmtTask::FieldKey(key) => {
+                let _ = match interner.resolve(SymId(key)) {
+                    Some(name) => write!(out, "{name}: "),
+                    None => write!(out, "f{key}: "),
+                };
+            }
+            FmtTask::Word(w) => format_word_step(ctx, w, interner, &mut out, &mut stack),
+        }
+    }
     out
 }
 
-fn write_word_surface<'a>(
+fn format_word_step<'a>(
     ctx: &'a RtContext,
     word: WordRef<'a>,
     interner: &Interner,
     out: &mut String,
+    stack: &mut Vec<FmtTask<'a>>,
 ) {
     if word.is_unit() {
         out.push_str("()");
@@ -343,22 +388,45 @@ fn write_word_surface<'a>(
     } else if let Some(r) = rt_owned::word_ref_to_rat(ctx, word) {
         let _ = write!(out, "{}/{}r", r.num(), r.den());
     } else if let Some(id) = word.as_atom() {
-        write_atom_name(interner, id, out);
+        let _ = match interner.resolve(SymId(id)) {
+            Some(name) => write!(out, "#{name}"),
+            None => write!(out, "#{id}"),
+        };
     } else {
-        write_heap_surface(ctx, word, interner, out);
+        format_heap_step(ctx, word, interner, out, stack);
     }
 }
 
-fn write_heap_surface<'a>(
+fn push_seq_tasks<'a>(
+    items: &[WordRef<'a>],
+    open: &'static str,
+    close: &'static str,
+    stack: &mut Vec<FmtTask<'a>>,
+) {
+    stack.push(FmtTask::Lit(close));
+    for (idx, &item) in items.iter().enumerate().rev() {
+        stack.push(FmtTask::Word(item));
+        if idx > 0 {
+            stack.push(FmtTask::Lit(", "));
+        }
+    }
+    stack.push(FmtTask::Lit(open));
+}
+
+fn format_heap_step<'a>(
     ctx: &'a RtContext,
     word: WordRef<'a>,
     interner: &Interner,
     out: &mut String,
+    stack: &mut Vec<FmtTask<'a>>,
 ) {
     if let Some((id, payloads)) = rt_owned::decode_atom_payload_ref(ctx, word) {
-        write_atom_name(interner, id, out);
+        let _ = match interner.resolve(SymId(id)) {
+            Some(name) => write!(out, "#{name}"),
+            None => write!(out, "#{id}"),
+        };
         if !payloads.is_empty() {
-            write_seq_surface(ctx, &payloads, '(', ')', interner, out);
+            push_seq_tasks(&payloads, "(", ")", stack);
         }
         return;
     }
@@ -372,117 +440,51 @@ fn write_heap_surface<'a>(
         return;
     }
     if let Ok(items) = ctx.heap.inspect_tuple_items(word) {
-        write_seq_surface(ctx, &items, '(', ')', interner, out);
-        return;
-    }
-    if let Ok(items) = ctx
+        push_seq_tasks(&items, "(", ")", stack);
+    } else if let Ok(items) = ctx
         .heap
         .inspect_pam_seq_items(word)
         .or_else(|_| ctx.heap.inspect_pvec_items(word))
         .or_else(|_| ctx.heap.inspect_array_items(word))
     {
-        write_seq_surface(ctx, &items, '[', ']', interner, out);
-        return;
-    }
-    if let Ok(bytes) = ctx.heap.inspect_bytes(word) {
+        push_seq_tasks(&items, "[", "]", stack);
+    } else if let Ok(bytes) = ctx.heap.inspect_bytes(word) {
         crate::value_codec_typed::write_bytes_surface(bytes, out);
-        return;
-    }
-    if let Ok(entries) = ctx.heap.inspect_pmap_entries(word) {
-        out.push_str("Map(");
-        for (i, &(k, v)) in entries.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push('(');
-            write_word_surface(ctx, k, interner, out);
-            out.push_str(", ");
-            write_word_surface(ctx, v, interner, out);
-            out.push(')');
+    } else if let Ok(entries) = ctx.heap.inspect_pmap_entries(word) {
+        stack.push(FmtTask::Lit(")"));
+        for (i, &(k, v)) in entries.iter().enumerate().rev() {
+            stack.extend([
+                FmtTask::Lit(")"),
+                FmtTask::Word(v),
+                FmtTask::Lit(", "),
+                FmtTask::Word(k),
+                FmtTask::Lit(if i > 0 { ", (" } else { "(" }),
+            ]);
         }
-        out.push(')');
-        return;
-    }
-    if let Ok(items) = ctx.heap.inspect_pset_items(word) {
-        out.push_str("Set");
-        write_seq_surface(ctx, &items, '(', ')', interner, out);
-        return;
-    }
-    if let Ok(b) = ctx.heap.inspect_range(word) {
-        write_range_surface(b, out);
-        return;
-    }
-    if let Ok(ivs) = ctx.heap.inspect_interval_set(word) {
+        stack.push(FmtTask::Lit("Map("));
+    } else if let Ok(items) = ctx.heap.inspect_pset_items(word) {
+        push_seq_tasks(&items, "Set(", ")", stack);
+    } else if let Ok(b) = ctx.heap.inspect_range(word) {
+        crate::value_codec_typed::write_range_surface(b, out);
+    } else if let Ok(ivs) = ctx.heap.inspect_interval_set(word) {
         crate::value_codec_typed::write_interval_set_surface(ivs, out);
-        return;
-    }
-    if let Ok(fields) = ctx.heap.inspect_record_fields(word) {
-        write_record_surface(ctx, &fields, interner, out);
-        return;
-    }
-    out.push_str("<fn>");
-}
-
-fn write_range_surface(b: zed_rt::RangeBody, out: &mut String) {
-    let _ = if (b.flags & RANGE_FLAG_OPEN) != 0 {
-        write!(out, "{}..", b.start)
-    } else if (b.flags & RANGE_FLAG_INCLUSIVE) != 0 {
-        write!(out, "{}..={}", b.start, b.end)
+    } else if let Ok(fields) = ctx.heap.inspect_record_fields(word) {
+        if fields.is_empty() {
+            out.push_str("{}");
+            return;
+        }
+        stack.push(FmtTask::Lit(" }"));
+        for (idx, &(key, value)) in fields.iter().enumerate().rev() {
+            stack.push(FmtTask::Word(value));
+            stack.push(FmtTask::FieldKey(key));
+            if idx > 0 {
+                stack.push(FmtTask::Lit(", "));
+            }
+        }
+        stack.push(FmtTask::Lit("{ "));
     } else {
-        write!(out, "{}..<{}", b.start, b.end)
-    };
-    if b.step != 1 {
-        let _ = write!(out, " by {}", b.step);
+        out.push_str("<fn>");
     }
-}
-
-fn write_record_surface<'a>(
-    ctx: &'a RtContext,
-    fields: &[(u32, WordRef<'a>)],
-    interner: &Interner,
-    out: &mut String,
-) {
-    if fields.is_empty() {
-        out.push_str("{}");
-        return;
-    }
-    out.push_str("{ ");
-    for (idx, &(key, value)) in fields.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
-        }
-        let _ = match interner.resolve(SymId(key)) {
-            Some(name) => write!(out, "{name}: "),
-            None => write!(out, "f{key}: "),
-        };
-        write_word_surface(ctx, value, interner, out);
-    }
-    out.push_str(" }");
-}
-
-fn write_seq_surface<'a>(
-    ctx: &'a RtContext,
-    items: &[WordRef<'a>],
-    open: char,
-    close: char,
-    interner: &Interner,
-    out: &mut String,
-) {
-    out.push(open);
-    for (idx, &item) in items.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
-        }
-        write_word_surface(ctx, item, interner, out);
-    }
-    out.push(close);
-}
-
-fn write_atom_name(interner: &Interner, id: u32, out: &mut String) {
-    let _ = match interner.resolve(SymId(id)) {
-        Some(name) => write!(out, "#{name}"),
-        None => write!(out, "#{id}"),
-    };
 }
 
 pub use crate::value_codec_typed::values_bit_identical;

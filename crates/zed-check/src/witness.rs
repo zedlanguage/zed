@@ -27,7 +27,7 @@ mod swizzle;
 mod swizzle_ops;
 
 pub(crate) use body_verify::{
-    BodyInjectiveVerdict, scan_single_decl_injective, verify_ast_injective_claim,
+    BodyInjectiveVerdict, scan_single_decl_injective, verify_ast_injective_claim_with,
 };
 
 pub(crate) use cert::{

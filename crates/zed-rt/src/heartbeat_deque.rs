@@ -341,7 +341,10 @@ impl RawWorkStealer {
 
 struct OwnedCleanup<T: Send> {
     core: Arc<RawDequeCore>,
-    _marker: PhantomData<T>,
+    // `Mutex<T>` is `Sync` whenever `T: Send`, while preserving dropck ownership of `T`:
+    // `OwnedCleanup` never shares `&T` across threads and drops boxed `T`s only once
+    // the final `Arc` reference reaches zero.
+    _marker: PhantomData<Mutex<T>>,
 }
 
 impl<T: Send> Drop for OwnedCleanup<T> {

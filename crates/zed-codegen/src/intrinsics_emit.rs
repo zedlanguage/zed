@@ -6,12 +6,14 @@
 
 mod dispatch;
 
-pub(crate) use self::dispatch::{compute_live_top_funcs, try_define_tier_dispatcher};
+pub(crate) use self::dispatch::{
+    TierVariantIndex, compute_live_top_funcs, try_define_tier_dispatcher,
+};
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
-use cranelift_module::{FuncId as ClifFuncId, Module};
-use zed_hash::FastHashMap;
+use cranelift_module::Module;
+use zed_ds::Id;
 use zed_rt::tag;
 use zed_zir::{
     ApplyTarget, FuncId, IntrinsicId, NodeId, NodeKind, TargetArch, ValueId, ZirModule,
@@ -20,9 +22,7 @@ use zed_zir::{
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, canonicalize_f64_ssa, convert_repr};
-use crate::intrinsics::{
-    TargetIntrinsicLowering, active_tier_for_func, effective_intrinsic_lowering, func_tier_index,
-};
+use crate::intrinsics::{TargetIntrinsicLowering, effective_intrinsic_lowering};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::FuncLowerCtx;
 
@@ -135,142 +135,140 @@ fn isa_supports_req_mask(isa: &dyn cranelift_codegen::isa::TargetIsa, req_mask: 
         && check(cpu_feat::AVX512F, "has_avx512f")
 }
 
-fn effective_isa_supports_req_mask(
+fn effective_isa_supports_req_mask_idx(
     zir: &ZirModule,
     base_isa: &dyn cranelift_codegen::isa::TargetIsa,
-    caller_fid: Option<FuncId>,
+    tier_idx: usize,
     req_mask: u64,
 ) -> bool {
     if req_mask == 0 {
         return true;
     }
-    if let Some(cfid) = caller_fid {
-        let tidx = func_tier_index(zir, cfid);
-        if tidx > 0
-            && cfg!(target_arch = "x86_64")
-            && let Some(tier) = zir.cpu_tiers.get(tidx)
-        {
-            return (tier.req_mask & req_mask) == req_mask;
-        }
+    if tier_idx > 0
+        && cfg!(target_arch = "x86_64")
+        && let Some(tier) = zir.cpu_tiers.get(tier_idx)
+    {
+        return (tier.req_mask & req_mask) == req_mask;
     }
     isa_supports_req_mask(base_isa, req_mask)
 }
 
-fn caller_can_lower_natively(
+pub(crate) fn caller_can_lower_natively_idx(
     zir: &ZirModule,
     base_isa: &dyn cranelift_codegen::isa::TargetIsa,
-    caller_fid: Option<FuncId>,
+    tier_idx: usize,
+    in_cs: bool,
     id: IntrinsicId,
 ) -> bool {
-    let tier = caller_fid
-        .map(|f| active_tier_for_func(zir, f))
-        .unwrap_or_else(|| {
-            zir.cpu_tiers
-                .first()
-                .cloned()
-                .unwrap_or_else(crate::intrinsics::host_active_tier)
-        });
-    let in_cs = caller_fid.is_some_and(|f| zir.is_cryptosafe_func(f));
+    let tier = zir
+        .cpu_tiers
+        .get(tier_idx)
+        .or_else(|| zir.cpu_tiers.first())
+        .cloned()
+        .unwrap_or_else(crate::intrinsics::host_active_tier);
     match effective_intrinsic_lowering(tier.arch, &tier, id, in_cs) {
         TargetIntrinsicLowering::NativeInst { req_mask, .. } => {
-            effective_isa_supports_req_mask(zir, base_isa, caller_fid, req_mask)
+            effective_isa_supports_req_mask_idx(zir, base_isa, tier_idx, req_mask)
         }
         TargetIntrinsicLowering::FallbackToZedBody => false,
     }
 }
 
-/// Returns `true` iff `fid` is a staged, native-only `@intrinsic` binding whose
-/// fallback body is provably unreachable under `base_isa` + `opt`: zero lambda
-/// captures exist and every direct call site lowers natively with statically
-/// unboxed scalar arguments.
-pub(crate) fn is_omittable_native_intrinsic(
+pub(crate) fn scalar_intrinsic_unboxed_sig(id: IntrinsicId) -> Option<(usize, ValRepr)> {
+    ScalarOp::from_id(id).map(|op| (op.arity(), op.unboxed_repr()))
+}
+
+/// Returns `true` iff direct call node `nid` to `callee_fid` lowers strictly
+/// inline into a single native hardware instruction with zero fallback call,
+/// preserving `@cryptosafe`, tier-0, and boxed-`Word` fallback soundness.
+pub(crate) fn is_pure_native_scalar_intrinsic_apply(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
-    rest_funcs: &FastHashMap<FuncId, ClifFuncId>,
     base_isa: &dyn cranelift_codegen::isa::TargetIsa,
-    fid: FuncId,
+    tier_index: &TierVariantIndex,
+    caller_fid: Option<FuncId>,
+    nid: NodeId,
+    callee_fid: FuncId,
 ) -> bool {
-    let Some(id) = zir.intrinsic_of(fid) else {
-        return false;
-    };
-    let Some(op) = ScalarOp::from_id(id) else {
-        return false;
-    };
-    if zir.entry == Some(fid)
-        || zir.cpu_tiers.is_empty()
-        || zir.funcs.get(fid).is_none_or(|f| f.exported)
-    {
+    if caller_fid.is_none() && !zir.cryptosafe_funcs.is_empty() {
         return false;
     }
-    let want_repr = op.unboxed_repr();
-    for (caller_fid, fdef) in zir.funcs.iter_enumerated() {
-        if caller_fid == fid
-            || (!rest_funcs.contains_key(&caller_fid)
-                && zir
-                    .tier_variants
-                    .iter()
-                    .any(|tv| tv.base_func == caller_fid))
-        {
-            continue;
-        }
-        if func_needs_intrinsic_fallback(
-            zir, opt, base_isa, caller_fid, fdef.body, fid, id, want_repr,
-        ) {
-            return false;
-        }
+    let Some(id) = tier_index.intrinsic_of(callee_fid) else {
+        return false;
+    };
+    let Some((arity, want_repr)) = scalar_intrinsic_unboxed_sig(id) else {
+        return false;
+    };
+    let tier_idx = caller_fid.map_or(0, |f| tier_index.tier_of(f));
+    let in_cs = caller_fid.is_some_and(|f| tier_index.is_cryptosafe(f));
+    if !caller_can_lower_natively_idx(zir, base_isa, tier_idx, in_cs, id) {
+        return false;
     }
-    true
+    let ins = zir.node_inputs(nid).unwrap_or(&[]);
+    ins.len() == arity && ins.iter().all(|&v| opt.repr(v) == want_repr)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "fallback reachability walk checks lambda captures and direct Apply argument representations"
+    reason = "single-pass fallback detector threads pre-indexed intrinsic, cryptosafe, and tier tables"
 )]
-fn func_needs_intrinsic_fallback(
+pub(super) fn mark_func_intrinsic_fallbacks(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     base_isa: &dyn cranelift_codegen::isa::TargetIsa,
+    intr_of: &[Option<IntrinsicId>],
     caller_fid: FuncId,
+    caller_tier_idx: usize,
+    caller_is_cs: bool,
     root: zed_zir::RegionId,
-    target: FuncId,
-    id: IntrinsicId,
-    want_repr: ValRepr,
-) -> bool {
+    needs_fallback: &mut [bool],
+) {
     let mut stack = vec![(root, false)];
     let mut tmp = Vec::new();
     while let Some((rid, in_lambda)) = stack.pop() {
-        if let Some(reg) = zir.regions.get(rid) {
-            for &nid in &reg.nodes {
-                if let Some(node) = zir.nodes.get(nid) {
-                    if node.kind
-                        == (NodeKind::Apply {
-                            target: ApplyTarget::Direct(target),
-                        })
-                    {
-                        let ins = zir.node_inputs(nid).unwrap_or(&[]);
-                        let all_unboxed =
-                            !ins.is_empty() && ins.iter().all(|&v| opt.repr(v) == want_repr);
-                        let eff_caller = (!in_lambda).then_some(caller_fid);
-                        if in_lambda
-                            || !all_unboxed
-                            || !caller_can_lower_natively(zir, base_isa, eff_caller, id)
-                        {
-                            return true;
-                        }
-                    }
-                    tmp.clear();
-                    crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut tmp);
-                    for &ch in &tmp {
-                        stack.push((ch, in_lambda));
-                    }
-                    if let NodeKind::Lambda { body, .. } = node.kind {
-                        stack.push((body, true));
-                    }
+        let Some(reg) = zir.regions.get(rid) else {
+            continue;
+        };
+        for &nid in &reg.nodes {
+            let Some(node) = zir.nodes.get(nid) else {
+                continue;
+            };
+            if let NodeKind::Apply {
+                target: ApplyTarget::Direct(callee),
+            } = node.kind
+                && callee != caller_fid
+                && let Some(id) = intr_of.get(callee.index()).copied().flatten()
+                && let Some(slot) = needs_fallback.get_mut(callee.index())
+                && !*slot
+            {
+                let ins = zir.node_inputs(nid).unwrap_or(&[]);
+                let native_ok = !in_lambda
+                    && scalar_intrinsic_unboxed_sig(id).is_some_and(|(arity, want)| {
+                        ins.len() == arity
+                            && !ins.is_empty()
+                            && ins.iter().all(|&v| opt.repr(v) == want)
+                    })
+                    && caller_can_lower_natively_idx(
+                        zir,
+                        base_isa,
+                        caller_tier_idx,
+                        caller_is_cs,
+                        id,
+                    );
+                if !native_ok {
+                    *slot = true;
                 }
+            }
+            tmp.clear();
+            crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut tmp);
+            for &ch in &tmp {
+                stack.push((ch, in_lambda));
+            }
+            if let NodeKind::Lambda { body, .. } = node.kind {
+                stack.push((body, true));
             }
         }
     }
-    false
 }
 
 /// Lowers `PrimOp::TargetHasIntrinsic(id)` dynamically via `zed_rt_cpu_features_mask()`
@@ -331,14 +329,16 @@ pub(crate) fn try_emit_intrinsic_apply<M: Module>(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Result<Option<Vec<SsaVal>>, CodegenError> {
-    let Some(id) = fl.mctx.zir.intrinsic_of(callee_fid) else {
+    let Some(id) = fl.mctx.ext.tier_index.intrinsic_of(callee_fid) else {
         return Ok(None);
     };
     let Some(op) = ScalarOp::from_id(id) else {
         return Ok(None);
     };
     let caller_fid = fl.mctx.ext.active_func_id;
-    if !caller_can_lower_natively(fl.mctx.zir, fl.mctx.clif.isa(), caller_fid, id) {
+    let tier_idx = caller_fid.map_or(0, |f| fl.mctx.ext.tier_index.tier_of(f));
+    let in_cs = caller_fid.is_some_and(|f| fl.mctx.ext.tier_index.is_cryptosafe(f));
+    if !caller_can_lower_natively_idx(fl.mctx.zir, fl.mctx.clif.isa(), tier_idx, in_cs, id) {
         return Ok(None);
     }
     let vals = fl.vals(inputs);

@@ -47,51 +47,42 @@ pub(crate) fn register_unit_grammars(
         combined.push('\n');
     }
     let first_span = raws[0].span;
-    let spec = match parse_user_grammar_spec(&combined) {
-        Ok(s) => s,
-        Err(err) => {
-            env.push_diag(DiagDoc::error(
-                E_USER_GRAMMAR_INVALID,
-                first_span,
-                format!("invalid embedded grammar declaration: {err}"),
-            ));
-            return;
-        }
-    };
-    let report = match verify_user_grammar(&spec) {
-        Ok(r) => r,
-        Err(err) => {
-            env.push_diag(DiagDoc::error(
-                E_USER_GRAMMAR_INVALID,
-                first_span,
-                format!("embedded grammar verification failed: {err}"),
-            ));
-            return;
-        }
-    };
-    if let Err(err) = CompiledUserGrammar::compile_with_report(&spec, &report) {
-        env.push_diag(DiagDoc::error(
-            E_USER_GRAMMAR_INVALID,
-            first_span,
-            format!("embedded grammar compilation failed: {err}"),
-        ));
-        return;
-    }
     let meta_syms = (
         env.r7.syntax_error_sym,
         env.r7.pos_sym,
         env.r7.expected_sym,
         env.r7.none_sym,
     );
-    let Some(zug1_blob) = encode_zug1(&spec, &report, inputs.interner, meta_syms) else {
-        env.push_diag(DiagDoc::error(
-            E_USER_GRAMMAR_INVALID,
-            first_span,
-            "failed to encode compiled `ZUG1` grammar bytecode",
-        ));
-        return;
+    let (spec, report, zug1_blob) = match build_zug1_blob(&combined, meta_syms, inputs.interner) {
+        Ok(ok) => ok,
+        Err(msg) => {
+            env.push_diag(DiagDoc::error(E_USER_GRAMMAR_INVALID, first_span, msg));
+            return;
+        }
     };
     populate_grammar_types(env, inputs, &raws, &spec, &report, zug1_blob);
+}
+
+fn build_zug1_blob(
+    combined: &str,
+    meta_syms: (SymId, SymId, SymId, SymId),
+    interner: &Interner,
+) -> Result<(UserGrammarSpec, GrammarVerifyReport, Vec<u8>), String> {
+    let spec = match parse_user_grammar_spec(combined) {
+        Ok(s) => s,
+        Err(err) => return Err(format!("invalid embedded grammar declaration: {err}")),
+    };
+    let report = match verify_user_grammar(&spec) {
+        Ok(r) => r,
+        Err(err) => return Err(format!("embedded grammar verification failed: {err}")),
+    };
+    if let Err(err) = CompiledUserGrammar::compile_with_report(&spec, &report) {
+        return Err(format!("embedded grammar compilation failed: {err}"));
+    }
+    let Some(blob) = encode_zug1(&spec, &report, interner, meta_syms) else {
+        return Err("failed to encode compiled `ZUG1` grammar bytecode".to_owned());
+    };
+    Ok((spec, report, blob))
 }
 
 fn collect_raw_grammar_decls(
@@ -394,32 +385,38 @@ fn infer_struct_fields(
 fn infer_gexpr_ty(
     env: &mut TypeEnv,
     spec: &UserGrammarSpec,
-    id: GExprId,
+    root: GExprId,
     idx_by_name: &FastHashMap<&str, usize>,
     rule_tys: &[TypeId],
 ) -> TypeId {
-    match &spec.exprs[id.0 as usize] {
-        GExpr::Literal(_) | GExpr::CharClass(_) | GExpr::Seq { .. } => env.arena.str_ty,
-        GExpr::BytesLit(_) => env.arena.bytes_ty,
-        GExpr::Scalar(sc) => match sc {
-            ScalarType::Bool => env.arena.bool_ty,
-            ScalarType::F32 | ScalarType::F64 => env.arena.f64_ty,
-            _ => env.arena.int_ty,
-        },
-        GExpr::RuleRef(sym) => idx_by_name
-            .get(spec.sym_str(*sym))
-            .and_then(|&ri| rule_tys.get(ri).copied())
-            .unwrap_or(env.arena.any),
-        GExpr::Choice { start, len } => {
-            let tys: Vec<TypeId> = spec
-                .child_slice(*start, *len)
-                .iter()
-                .map(|&c| infer_gexpr_ty(env, spec, c, idx_by_name, rule_tys))
-                .collect();
-            env.arena.union(tys)
+    let mut stack = vec![root];
+    let mut parts = Vec::new();
+    while let Some(id) = stack.pop() {
+        match &spec.exprs[id.0 as usize] {
+            GExpr::Literal(_) | GExpr::CharClass(_) | GExpr::Seq { .. } => {
+                parts.push(env.arena.str_ty);
+            }
+            GExpr::BytesLit(_) => parts.push(env.arena.bytes_ty),
+            GExpr::Scalar(sc) => parts.push(match sc {
+                ScalarType::Bool => env.arena.bool_ty,
+                ScalarType::F32 | ScalarType::F64 => env.arena.f64_ty,
+                _ => env.arena.int_ty,
+            }),
+            GExpr::RuleRef(sym) => parts.push(
+                idx_by_name
+                    .get(spec.sym_str(*sym))
+                    .and_then(|&ri| rule_tys.get(ri).copied())
+                    .unwrap_or(env.arena.any),
+            ),
+            GExpr::Choice { start, len } => {
+                for &c in spec.child_slice(*start, *len).iter().rev() {
+                    stack.push(c);
+                }
+            }
+            GExpr::Item { primary, .. } => stack.push(*primary),
         }
-        GExpr::Item { primary, .. } => infer_gexpr_ty(env, spec, *primary, idx_by_name, rule_tys),
     }
+    env.arena.union(parts)
 }
 
 fn collect_union_arm_tys(

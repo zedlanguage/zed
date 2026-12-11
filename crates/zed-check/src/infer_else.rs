@@ -9,12 +9,13 @@ use zed_types::{Carrier, TypeArena, TypeId, TypeNode, extract_atoms, is_subtype,
 use crate::effects::{DeadBranchReason, is_else_arm_dead};
 
 use crate::env::TypeEnv;
-use crate::failure::apply_else_arm_pat;
+use crate::failure::{ElsePatKind, apply_else_arm_pat, classify_else_pat};
 use crate::infer::{CheckInputs, CheckMode, Step, record};
 use crate::match_check::{
     start_match, step_after_match_arm, step_after_match_guard, step_next_match_arm,
 };
 use crate::narrow::narrow_condition;
+use crate::narrow_union::check_wildcard_else_union_shadow;
 use crate::ops::synth_logical;
 
 pub(crate) fn step_else_and_match(
@@ -326,15 +327,33 @@ fn next_else_arm(
     let arm = st.arms[st.idx];
     let mark = env.begin_tx();
     let handler_dead = is_else_arm_dead(env, inputs.ast, st.remaining_atoms, arm.pat);
+    let base_expr = match inputs.ast.expr(st.id) {
+        Some(Expr::Else { expr, .. }) => Some(*expr),
+        _ => None,
+    };
     if handler_dead {
-        let base_expr = match inputs.ast.expr(st.id) {
-            Some(Expr::Else { expr, .. }) => Some(*expr),
-            _ => None,
-        };
         env.mark_unreachable();
         env.record_dead_branch(arm.body, DeadBranchReason::ElseHandlerDisjoint, base_expr);
     } else if !env.unreachable {
         env.clear_dead_branch(arm.body);
+    }
+    if !handler_dead
+        && matches!(
+            classify_else_pat(inputs.ast, arm.pat),
+            ElsePatKind::CatchAll { binder: None }
+        )
+    {
+        check_wildcard_else_union_shadow(
+            env,
+            inputs.ast,
+            inputs.interner,
+            base_expr,
+            st.idx,
+            st.non_atom,
+            st.remaining_atoms,
+            arm.pat,
+            arm.span,
+        );
     }
     let next_remaining = apply_else_arm_pat(
         env,

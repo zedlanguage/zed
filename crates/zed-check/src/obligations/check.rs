@@ -40,6 +40,7 @@ pub fn check_unit_obligations(
         policy,
         obligations: Vec::new(),
         diagnostics: Vec::new(),
+        inj_scratch: None,
     };
 
     let mut decl_work: Vec<DeclId> = top_decls.iter().rev().copied().collect();
@@ -416,12 +417,24 @@ fn dispatch_injective_annot(
     } else {
         AlgebraicClaimKind::Injective
     };
-    let outcome = match crate::witness::verify_ast_injective_claim(
+    let (empty_resolved, arena) = &mut **col.inj_scratch.get_or_insert_with(|| {
+        let empty_ast = AstArena::new();
+        let resolved = zed_resolve::resolve_unit(
+            &empty_ast,
+            &[],
+            col.interner,
+            &zed_resolve::PreludeConfig::default(),
+        );
+        Box::new((resolved, zed_types::TypeArena::new()))
+    });
+    let outcome = match crate::witness::verify_ast_injective_claim_with(
         col.ast,
         ctx.params,
         body,
         col.interner,
         require_bijective,
+        empty_resolved,
+        arena,
     ) {
         crate::witness::BodyInjectiveVerdict::Proved => {
             SurfaceEvalOutcome::Proved(super::model::SurfaceGrade::Proved)

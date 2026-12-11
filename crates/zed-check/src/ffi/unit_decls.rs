@@ -112,6 +112,23 @@ fn try_solve_plain_c_struct(
     Some((total, max_align))
 }
 
+fn is_effect_only_foreign_annot(annot: &Annot, interner: &zed_intern::Interner) -> bool {
+    !annot.args.is_empty()
+        && annot.args.iter().all(|arg| {
+            matches!(
+                arg.label.and_then(|s| interner.resolve(s)),
+                Some(
+                    "pure"
+                        | "readOnly"
+                        | "readsExternal"
+                        | "writesExternal"
+                        | "orderIndependent"
+                        | "commutes"
+                )
+            )
+        })
+}
+
 pub(super) fn audit_foreign_decl(
     st: &mut UnitAuditState<'_>,
     annot: &Annot,
@@ -122,6 +139,9 @@ pub(super) fn audit_foreign_decl(
     let Some(Decl::Signature { name, ty, .. }) = st.ast.decl(inner_id) else {
         return;
     };
+    if is_effect_only_foreign_annot(annot, st.interner) {
+        return;
+    }
     let fn_name = st.interner.resolve(*name).unwrap_or("foreign_fn");
     let lib = extract_string_arg(st.ast, &annot.args, 0, st.interner);
     let sym = extract_string_arg(st.ast, &annot.args, 1, st.interner);

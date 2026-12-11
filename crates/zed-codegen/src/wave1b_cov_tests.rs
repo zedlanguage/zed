@@ -770,3 +770,120 @@ fn c_lib_build_unstripped_overwrite_and_error_audits() -> TestRes {
     assert!(audit_shared_library_bytes(&so_bytes, &["nonexistent_sym".to_owned()]).is_err());
     Ok(())
 }
+
+#[test]
+fn phase_c_tree_shake_cg_and_tail_lower_edges() -> TestRes {
+    use crate::tail_call::FuncTailPlan;
+    use crate::tail_call::tree_shake_cg::{
+        count_contified_per_func, defensive_shake_if_needed, invert_func_remap,
+        plan_apply_verify_rc, prepare_module_with_overrides, region_has_non_tail_calls_unopt,
+        remap_backend_bundle_opt, remap_share_roots, run_prepare_module,
+    };
+    use crate::tail_lower::RegionOutcome;
+    use zed_zir::{FuncDef, IdSpan, ModuleRcPlan, NodeId, NodeKind, RegionId, RegionKind};
+
+    let mut sr = zed_zir::ShareRoots::default();
+    sr.parallel_funcs.insert(FuncId(0));
+    let mut bkb = crate::ssa_vec_backends::BackendKernelBundle::default();
+    bkb.polymorphic_funcs.insert(FuncId(0));
+    let (mut i, sp, int_f) = (
+        Interner::new(),
+        Span::synthetic(),
+        EdgeFact::typed(ZirType::Int),
+    );
+    let mut b = ModuleBuilder::new();
+    let (_, dr, _) = b.begin_function(i.intern("dead"), &[], false, sp)?;
+    let (_, dc) = b.emit_const(dr, ConstVal::Int(Int::from(0)), int_f.clone(), sp)?;
+    b.set_region_results(dr, &[dc])?;
+    let (ef, er, _) = b.begin_function(i.intern("main"), &[], true, sp)?;
+    let (_, c1) = b.emit_const(er, ConstVal::Int(Int::from(1)), int_f, sp)?;
+    b.set_region_results(er, &[c1])?;
+    b.set_entry(ef);
+    let mut bad_body = b.finish();
+    if let Some(f) = bad_body.funcs.get_mut(ef) {
+        f.body = RegionId(99);
+    }
+    let mut b2 = ModuleBuilder::new();
+    let fn_f = EdgeFact::typed(ZirType::Function {
+        params: vec![],
+        results: vec![ZirType::Int],
+    });
+    let (ef2, er2, _) = b2.begin_function(i.intern("lam_bad"), &[], true, sp)?;
+    let (_, lv) = b2.emit_lambda(er2, RegionId(99), 0, 1, &[], fn_f, sp)?;
+    b2.set_region_results(er2, &[lv])?;
+    b2.set_entry(ef2);
+    let mut bad_func = b2.finish();
+    let r1 = run_prepare_module(&bad_func, &ModuleRcPlan::default(), false).is_err();
+    bad_func.funcs.push(FuncDef {
+        name: i.intern("ghost"),
+        body: RegionId(99),
+        exported: true,
+        span: sp,
+    });
+    let r2 = run_prepare_module(&bad_func, &ModuleRcPlan::default(), true).is_err();
+    let mut z_gam = ZirModule::new();
+    let r0 = z_gam.regions.push(zed_zir::Region {
+        kind: RegionKind::Function,
+        params: Vec::new(),
+        nodes: Vec::new(),
+        results: Vec::new(),
+    });
+    let n_bad = z_gam.nodes.push(zed_zir::Node {
+        region: r0,
+        kind: NodeKind::Gamma {
+            branches: IdSpan::new(99, 1),
+        },
+        inputs: IdSpan::EMPTY,
+        outputs: IdSpan::EMPTY,
+    });
+    if let Some(reg) = z_gam.regions.get_mut(r0) {
+        reg.nodes.push(NodeId(999));
+        reg.nodes.push(n_bad);
+    }
+    assert!(region_has_non_tail_calls_unopt(
+        &z_gam,
+        r0,
+        &FuncTailPlan::default()
+    ));
+    assert!(RegionOutcome::TailJumped.into_values().is_empty());
+    z_gam.funcs.push(FuncDef {
+        name: i.intern("g0"),
+        body: r0,
+        exported: false,
+        span: sp,
+    });
+    z_gam.funcs.push(FuncDef {
+        name: i.intern("g1"),
+        body: RegionId(99),
+        exported: false,
+        span: sp,
+    });
+    let empty_cp = zed_zir::analyze_contification(&ZirModule::new())?;
+    assert_eq!(count_contified_per_func(&z_gam, &empty_cp), vec![0, 0]);
+    assert!(
+        prepare_module_with_overrides(&bad_body, &ModuleRcPlan::default(), None, None, 0).is_err()
+    );
+    assert!(
+        remap_backend_bundle_opt(
+            Some(&[Some(FuncId(0))]),
+            Some(&crate::ssa_vec_backends::BackendKernelBundle::default())
+        )
+        .is_none()
+    );
+    let mut bad_for_rc = bad_body.clone();
+    assert!(plan_apply_verify_rc(&mut bad_for_rc).is_err());
+    assert_eq!(
+        (
+            invert_func_remap(&[Some(FuncId(5)), None], 1),
+            remap_share_roots(&sr, &[Some(FuncId(2))])
+                .parallel_funcs
+                .contains(&FuncId(2)),
+            remap_backend_bundle_opt(Some(&[Some(FuncId(3))]), Some(&bkb)).is_some(),
+            defensive_shake_if_needed(&bad_body).is_err(),
+            r1,
+            r2,
+        ),
+        (vec![FuncId(0)], true, true, true, true, true)
+    );
+    Ok(())
+}

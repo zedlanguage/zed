@@ -257,7 +257,12 @@ pub fn define_lambda_function<M: Module>(
         &mctx.ext.tail_borrow,
         meta.body,
     );
-    let needs_stack_guard = region_has_non_tail_calls(mctx.zir, mctx.opt, meta.body, &tail_plan);
+    let needs_stack_guard = region_has_non_tail_calls(
+        mctx.zir,
+        (mctx.opt, mctx.clif.isa(), &mctx.ext.tier_index, None),
+        meta.body,
+        &tail_plan,
+    );
     let par_body = mctx.share.is_region_parallel(meta.body);
     let clo_atomic = par_body
         || mctx

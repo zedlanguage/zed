@@ -436,7 +436,17 @@ pub(crate) fn define_top_function<M: Module>(
     let tail_count = tail_plan.tail_call_count();
     mctx.tail_calls_lowered += tail_count;
     let (sig, fuel_worker) = top_func_signature(mctx, meta);
-    let needs_stack_guard = region_has_non_tail_calls(mctx.zir, mctx.opt, meta.body, &tail_plan);
+    let needs_stack_guard = region_has_non_tail_calls(
+        mctx.zir,
+        (
+            mctx.opt,
+            mctx.clif.isa(),
+            &mctx.ext.tier_index,
+            Some(meta.zir_id),
+        ),
+        meta.body,
+        &tail_plan,
+    );
     if (needs_stack_guard || fuel_worker.is_some())
         && (result_reprs.len() != 1 || result_reprs[0] != ValRepr::BoxedWord)
     {

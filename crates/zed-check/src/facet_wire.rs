@@ -32,8 +32,8 @@ use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Type, TypeId};
 use crate::effects::EffectTable;
 use crate::env::TypedUnit;
 use crate::taint::{
-    TaintConfig, analyze_unit_taint_with_config, check_typed_unit_taint,
-    direct_external_source_taint, publish_taint_summaries_into_effects,
+    TaintConfig, analyze_unit_taint_full, check_typed_unit_taint, direct_external_source_taint,
+    publish_taint_summaries_into_effects,
 };
 use crate::tensor::check_ast_tensor_shapes;
 use crate::unit_check::{UnitCheckEnv, check_ast_unit_annotations};
@@ -227,11 +227,14 @@ pub fn check_typed_unit_facets_with_taint(
         || unit_may_carry_taint(ast, resolved, &typed.effects, interner)
     {
         let table = match taint_cfg {
-            Some(cfg) => analyze_unit_taint_with_config(
+            Some(cfg) => analyze_unit_taint_full(
                 ast,
                 top_decls,
                 resolved,
-                Some(&typed.selected_calls),
+                (
+                    Some(&typed.selected_calls),
+                    Some(&typed.indirect_call_arg_order),
+                ),
                 &typed.effects,
                 interner,
                 cfg,

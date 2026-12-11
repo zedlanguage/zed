@@ -1,11 +1,5 @@
 //! Defensive pre-lowering interprocedural IR tree-shaking, handle-remapping,
-//! and module-preparation helpers for `zed-codegen` (`R9-04b/tree-shake-pipeline-cg`,
-//! `design/05-04 §1.6`).
-//!
-//! Ensures Cranelift JIT and AOT lowering never emit CLIF or object symbols for
-//! unreachable private/dead functions even when a caller bypasses `zed-stage`,
-//! while preserving exact caller-side `FuncId` lookups, `FuelLimits`, and
-//! `ShareRoots` compatibility for library, REPL, and `live_eval` modules.
+//! and module-preparation helpers for `zed-codegen` (`design/05-04 §1.6`).
 
 #![forbid(unsafe_code)]
 
@@ -13,28 +7,38 @@ use std::collections::BTreeSet;
 
 use zed_ds::Id;
 use zed_zir::{
-    AliasClass, ContifyDecision, ContifyPlan, ContifyStats, FuncId, ModuleRcPlan, NodeKind,
-    RegionId, ShareRoots, TreeShakeRoots, TreeShakeStats, ZirModule, analyze_contification,
-    apply_alias_facts, compute_reachable_funcs, contify_module_in_place, plan_module_rc,
-    tree_shake_module, verify_rc_balance,
+    AliasClass, ApplyTarget, ContifyDecision, ContifyPlan, ContifyStats, FuncId, ModuleRcPlan,
+    NodeKind, RegionId, ShareRoots, TreeShakeRoots, TreeShakeStats, ZirModule,
+    analyze_contification, apply_alias_facts, compute_reachable_funcs, contify_module_in_place,
+    plan_module_rc, tree_shake_module, verify_rc_balance,
 };
 
 use crate::CodegenError;
 use crate::abi_map::ValRepr;
+use crate::intrinsics_emit::{TierVariantIndex, is_pure_native_scalar_intrinsic_apply};
 use crate::proof_fold::domain_i128_bounds;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower_fuel::FuelLimits;
 use crate::tail_call::FuncTailPlan;
 
-/// Returns `true` when `root` can execute at least one call that is NOT a
-/// lowered zero-frame tail call (self-loop, `return_call`, or `return_call_indirect`).
+/// Context needed to exempt straight-line native pure scalar `@intrinsic`
+/// applies from stack-guard insertion.
+pub(crate) type NativeIntrinsicCtx<'a> = (
+    &'a ModuleOptPlan,
+    &'a dyn cranelift_codegen::isa::TargetIsa,
+    &'a TierVariantIndex,
+    Option<FuncId>,
+);
+
+/// Returns `true` when `root` can execute a non-tail call that is not a
+/// straight-line native pure scalar `@intrinsic` instruction.
 pub(crate) fn region_has_non_tail_calls(
     zir: &ZirModule,
-    opt: &ModuleOptPlan,
+    ctx: NativeIntrinsicCtx<'_>,
     root: RegionId,
     tail_plan: &FuncTailPlan,
 ) -> bool {
-    region_has_non_tail_calls_inner(zir, Some(opt), root, tail_plan)
+    region_has_non_tail_calls_inner(zir, Some(ctx), root, tail_plan)
 }
 
 pub(crate) fn region_has_non_tail_calls_unopt(
@@ -47,10 +51,11 @@ pub(crate) fn region_has_non_tail_calls_unopt(
 
 fn region_has_non_tail_calls_inner(
     zir: &ZirModule,
-    opt: Option<&ModuleOptPlan>,
+    ctx: Option<NativeIntrinsicCtx<'_>>,
     root: RegionId,
     tail_plan: &FuncTailPlan,
 ) -> bool {
+    let opt = ctx.map(|c| c.0);
     let mut stack = vec![root];
     while let Some(rid) = stack.pop() {
         for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
@@ -58,18 +63,24 @@ fn region_has_non_tail_calls_inner(
             if nopt.is_dead || tail_plan.is_any_tail_apply(nid) {
                 continue;
             }
-            if let Some(node) = zir.nodes.get(nid) {
-                match node.kind {
-                    NodeKind::Apply { .. } => return true,
-                    NodeKind::Gamma { branches } => {
-                        let Some(brs) = zir.gamma_branches(branches) else {
-                            return true;
-                        };
-                        let chosen = nopt.static_gamma_branch.and_then(|c| brs.get(c));
-                        stack.extend_from_slice(chosen.map_or(brs, std::slice::from_ref));
-                    }
-                    kind => crate::ssa_lower_frame::push_child_regions(zir, kind, &mut stack),
+            let Some(node) = zir.nodes.get(nid) else {
+                continue;
+            };
+            match node.kind {
+                NodeKind::Apply {
+                    target: ApplyTarget::Direct(callee),
+                } if ctx.is_some_and(|(o, isa, ti, cfid)| {
+                    is_pure_native_scalar_intrinsic_apply(zir, o, isa, ti, cfid, nid, callee)
+                }) => {}
+                NodeKind::Apply { .. } => return true,
+                NodeKind::Gamma { branches } => {
+                    let Some(brs) = zir.gamma_branches(branches) else {
+                        return true;
+                    };
+                    let chosen = nopt.static_gamma_branch.and_then(|c| brs.get(c));
+                    stack.extend_from_slice(chosen.map_or(brs, std::slice::from_ref));
                 }
+                kind => crate::ssa_lower_frame::push_child_regions(zir, kind, &mut stack),
             }
         }
     }
@@ -138,7 +149,7 @@ impl PreparedModule<'_> {
     }
 }
 
-fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
+pub(crate) fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
     let mut counts = vec![0usize; zir.funcs.len()];
     for (fid, fdef) in zir.funcs.iter_enumerated() {
         let mut stack = vec![fdef.body];
@@ -333,7 +344,7 @@ pub(crate) fn invert_func_remap(func_remap: &[Option<FuncId>], new_len: usize) -
     inv
 }
 
-fn plan_apply_verify_rc(module: &mut ZirModule) -> Result<ModuleRcPlan, CodegenError> {
+pub(crate) fn plan_apply_verify_rc(module: &mut ZirModule) -> Result<ModuleRcPlan, CodegenError> {
     let rc_plan = plan_module_rc(module)?;
     apply_alias_facts(module, &rc_plan);
     verify_rc_balance(module, &rc_plan)?;
@@ -382,13 +393,10 @@ pub(crate) fn run_prepare_module<'a>(
         .nodes
         .iter_enumerated()
         .any(|(_, n)| matches!(n.kind, NodeKind::Lambda { .. }));
-    let plan = if has_lambda {
-        Some(analyze_contification(cur_zir)?)
-    } else {
-        None
-    };
-    let contify_n = plan.as_ref().map_or(0, ContifyPlan::contifiable_count);
-    if contify_n == 0 {
+    let plan = has_lambda
+        .then(|| analyze_contification(cur_zir))
+        .transpose()?;
+    if plan.as_ref().map_or(0, ContifyPlan::contifiable_count) == 0 {
         let contify_stats = plan
             .as_ref()
             .map_or_else(ContifyStats::default, ContifyPlan::stats);
@@ -418,74 +426,4 @@ pub(crate) fn run_prepare_module<'a>(
         per_func_contified,
         shake_remap,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use zed_intern::Interner;
-    use zed_num::Int;
-    use zed_span::Span;
-    use zed_zir::{
-        ConstVal, EdgeFact, FuncDef, FuncId, ModuleBuilder, ModuleRcPlan, RegionId, ZirType,
-    };
-
-    use super::{defensive_shake_if_needed, invert_func_remap, run_prepare_module};
-
-    #[test]
-    fn tree_shake_cg_fail_closed_and_remap_bounds_edges() {
-        assert_eq!(
-            invert_func_remap(&[Some(FuncId(5)), None], 1),
-            vec![FuncId(0)]
-        );
-
-        let mut interner = Interner::new();
-        let sp = Span::synthetic();
-        let int_f = EdgeFact::typed(ZirType::Int);
-        let mut b = ModuleBuilder::new();
-        let (_, dr, _) = b
-            .begin_function(interner.intern("dead"), &[], false, sp)
-            .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
-        let (_, dc) = b
-            .emit_const(dr, ConstVal::Int(Int::from(0)), int_f.clone(), sp)
-            .unwrap_or((zed_zir::NodeId(0), zed_zir::ValueId(0)));
-        let _ = b.set_region_results(dr, &[dc]);
-        let (ef, er, _) = b
-            .begin_function(interner.intern("main"), &[], true, sp)
-            .unwrap_or((FuncId(1), RegionId(1), Vec::new()));
-        let (_, c1) = b
-            .emit_const(er, ConstVal::Int(Int::from(1)), int_f.clone(), sp)
-            .unwrap_or((zed_zir::NodeId(0), zed_zir::ValueId(0)));
-        let _ = b.set_region_results(er, &[c1]);
-        b.set_entry(ef);
-        let mut bad_body = b.finish();
-        if let Some(f) = bad_body.funcs.get_mut(ef) {
-            f.body = RegionId(99);
-        }
-        assert!(defensive_shake_if_needed(&bad_body).is_err());
-
-        let mut b2 = ModuleBuilder::new();
-        let (ef2, er2, _) = b2
-            .begin_function(interner.intern("lam_bad"), &[], true, sp)
-            .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
-        let fn_f = EdgeFact::typed(ZirType::Function {
-            params: vec![],
-            results: vec![ZirType::Int],
-        });
-        let (_, lv) = b2
-            .emit_lambda(er2, RegionId(99), 0, 1, &[], fn_f, sp)
-            .unwrap_or((zed_zir::NodeId(0), zed_zir::ValueId(0)));
-        let _ = b2.set_region_results(er2, &[lv]);
-        b2.set_entry(ef2);
-        let bad_lam = b2.finish();
-        let empty_rc = ModuleRcPlan::default();
-        assert!(run_prepare_module(&bad_lam, &empty_rc, false).is_err());
-        let mut bad_func = bad_lam;
-        bad_func.funcs.push(FuncDef {
-            name: interner.intern("ghost"),
-            body: RegionId(99),
-            exported: true,
-            span: sp,
-        });
-        assert!(run_prepare_module(&bad_func, &empty_rc, true).is_err());
-    }
 }

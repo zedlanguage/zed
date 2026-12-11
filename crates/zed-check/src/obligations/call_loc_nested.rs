@@ -413,3 +413,33 @@ pub(super) fn step_hash_stmt_decl(
     }
     stack.extend(exprs.into_iter().rev().map(HashTask::Expr));
 }
+
+/// Maps formal parameter indices to written argument indices under A7 universal calls.
+pub(super) fn map_iife_param_to_arg(
+    params: &[zed_syntax::ast::Param],
+    args: &[CallArg],
+) -> Vec<Option<usize>> {
+    let mut param_to_arg = vec![None; params.len()];
+    for (ai, arg) in args.iter().enumerate() {
+        if let Some(lbl) = arg.label
+            && let Some(pi) = params.iter().position(|p| p.name == lbl)
+            && param_to_arg[pi].is_none()
+        {
+            param_to_arg[pi] = Some(ai);
+        }
+    }
+    let mut next_p = 0usize;
+    for (ai, arg) in args.iter().enumerate() {
+        if arg.label.is_some() {
+            continue;
+        }
+        while next_p < params.len() && param_to_arg[next_p].is_some() {
+            next_p += 1;
+        }
+        if next_p < params.len() {
+            param_to_arg[next_p] = Some(ai);
+            next_p += 1;
+        }
+    }
+    param_to_arg
+}

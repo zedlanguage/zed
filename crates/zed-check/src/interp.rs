@@ -41,20 +41,23 @@ pub(crate) fn enter_string_interp(
     span: Span,
     work: &mut Vec<Step>,
 ) {
-    let holes: Vec<ExprId> = parts
-        .iter()
-        .filter_map(|p| match *p {
-            StringPart::Hole(h) => Some(h),
-            StringPart::Literal(_) => None,
-        })
-        .collect();
-    work.push(Step::FinishStringInterp { id, holes, span });
-    for part in parts.iter().rev() {
+    let mut holes = Vec::with_capacity(parts.len().div_ceil(2));
+    for part in parts {
         if let StringPart::Hole(h) = *part {
-            work.push(Step::EnterExpr {
-                id: h,
-                mode: CheckMode::Synth,
-            });
+            holes.push(h);
+        }
+    }
+    work.reserve(holes.len() + 1);
+    let holes_len = holes.len();
+    work.push(Step::FinishStringInterp { id, holes, span });
+    if holes_len > 0 {
+        for part in parts.iter().rev() {
+            if let StringPart::Hole(h) = *part {
+                work.push(Step::EnterExpr {
+                    id: h,
+                    mode: CheckMode::Synth,
+                });
+            }
         }
     }
 }
@@ -70,7 +73,6 @@ pub(crate) fn finish_string_interp(
     vals: &mut Vec<TypeId>,
 ) {
     let start = vals.len().saturating_sub(holes.len());
-    let hole_tys: Vec<TypeId> = vals.drain(start..).collect();
     let candidates = collect_utf8_candidates(inputs, id);
     let utf8_sym = inputs.interner.get("Utf8String").unwrap_or(SymId(0));
 
@@ -88,7 +90,7 @@ pub(crate) fn finish_string_interp(
     } else {
         register_local_utf8_sigs(env, &candidates, utf8_sym)
     };
-    for (&hole_id, hole_ty) in holes.iter().zip(hole_tys) {
+    for (&hole_id, &hole_ty) in holes.iter().zip(&vals[start..]) {
         let hole_span = inputs.ast.expr_span(hole_id).unwrap_or(span);
         if hole_ty == env.arena.never {
             saw_never = true;
@@ -112,6 +114,7 @@ pub(crate) fn finish_string_interp(
         }
         plans.push(plan);
     }
+    vals.truncate(start);
     for d in temp_sigs {
         env.fn_sigs.remove(&d);
     }

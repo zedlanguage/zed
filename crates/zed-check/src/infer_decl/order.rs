@@ -69,7 +69,7 @@ pub(crate) fn order_top_decls_sccs(
         def_to_idx: &def_to_idx,
         by_name: &by_name,
         loop_bind_decls: &loop_bind_decls,
-        set_hubs: FastHashMap::default(),
+        chain_hubs: FastHashMap::default(),
         name_hubs: FastHashMap::default(),
         next_node: n,
         edges: Vec::new(),
@@ -385,7 +385,7 @@ struct DepCollector<'a> {
     def_to_idx: &'a FastHashMap<DefId, usize>,
     by_name: &'a FastHashMap<SymId, Vec<usize>>,
     loop_bind_decls: &'a [bool],
-    set_hubs: FastHashMap<OverloadSetId, usize>,
+    chain_hubs: FastHashMap<(u32, usize), usize>,
     name_hubs: FastHashMap<SymId, usize>,
     next_node: usize,
     edges: Vec<(usize, usize)>,
@@ -456,16 +456,21 @@ impl DepCollector<'_> {
     }
 
     fn link_overload_set(&mut self, src_idx: usize, set_id: OverloadSetId) {
-        if let Some(&hub) = self.set_hubs.get(&set_id) {
-            self.edges.push((src_idx, hub));
-        } else if let Some(set) = self.resolved.overload_set(set_id) {
-            let targets: Vec<usize> = set
-                .candidates
-                .iter()
-                .filter_map(|d| self.def_to_idx.get(d).copied())
-                .collect();
-            if let Some(hub) = self.alloc_hub(src_idx, &targets) {
-                self.set_hubs.insert(set_id, hub);
+        let Some((first, second)) = self.resolved.overload_chains(set_id) else {
+            return;
+        };
+        for (cid, slice) in std::iter::once(first).chain(second) {
+            let key = (cid, slice.len());
+            if let Some(&hub) = self.chain_hubs.get(&key) {
+                self.edges.push((src_idx, hub));
+            } else {
+                let targets: Vec<usize> = slice
+                    .iter()
+                    .filter_map(|d| self.def_to_idx.get(d).copied())
+                    .collect();
+                if let Some(hub) = self.alloc_hub(src_idx, &targets) {
+                    self.chain_hubs.insert(key, hub);
+                }
             }
         }
     }

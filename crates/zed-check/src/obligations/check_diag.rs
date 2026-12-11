@@ -27,6 +27,7 @@ pub(super) struct Collector<'a> {
     pub(super) policy: CheckBuildPolicy,
     pub(super) obligations: Vec<SurfaceObligationRecord>,
     pub(super) diagnostics: Vec<DiagDoc>,
+    pub(super) inj_scratch: Option<Box<(zed_resolve::ResolvedUnit, zed_types::TypeArena)>>,
 }
 
 impl Collector<'_> {

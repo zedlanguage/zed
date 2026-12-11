@@ -59,13 +59,17 @@ impl TaintBuilder<'_> {
             .and_then(|i| self.nodes.get(i))
             .map_or(0, |m| m.params.len());
         let mut supplied_vals: Vec<Option<TaintVal>> = vec![None; param_len];
-        let slots = map_sink_or_meta_slots(
-            decl_nid.and_then(|i| self.nodes.get(i)),
-            rule,
-            self.interner,
-            &labels,
-            0,
-        );
+        let slots = if let Some(perm) = self.cur_call_indirect_perm(args.len()) {
+            perm.to_vec()
+        } else {
+            map_sink_or_meta_slots(
+                decl_nid.and_then(|i| self.nodes.get(i)),
+                rule,
+                self.interner,
+                &labels,
+                0,
+            )
+        };
         for (pos, arg) in args.iter().enumerate() {
             let slot = slots[pos];
             let av = arg_vals.get(pos).unwrap_or(&TaintVal::CLEAN);
@@ -312,7 +316,7 @@ impl TaintBuilder<'_> {
             }
         }
         let param_indices =
-            map_call_arg_param_indices_mode(&self.nodes[nid], args, param_offset, positional);
+            self.call_arg_param_indices(&self.nodes[nid], args, param_offset, positional);
         for (pos, arg) in args.iter().enumerate() {
             let pidx = param_indices[pos];
             if let Some(tv) = arg_vals.get(pos + param_offset) {
@@ -418,7 +422,7 @@ pub(super) fn map_call_arg_param_indices_mode(
     param_offset: usize,
     positional: bool,
 ) -> Vec<usize> {
-    if positional || matches!(meta.key, TaintNodeKey::Lambda(_)) {
+    if positional {
         return (0..args.len()).map(|pos| param_offset + pos).collect();
     }
     let labels: Vec<Option<SymId>> = args.iter().map(|a| a.label).collect();
@@ -426,16 +430,13 @@ pub(super) fn map_call_arg_param_indices_mode(
 }
 
 /// Maps argument label sequence `labels` onto `meta`'s parameter slots in
-/// `O(|labels|)` via `meta.param_name_to_idx` (`R6-R9-U4`): strictly positional
-/// for lambdas, and named-before-positional for named functions/methods.
+/// `O(|labels|)` via `meta.param_name_to_idx` (named-before-positional for
+/// functions, methods, and lambdas under A7 universal calls).
 pub(super) fn map_labels_to_meta_indices(
     meta: &CallableMeta,
     labels: &[Option<SymId>],
     param_offset: usize,
 ) -> Vec<usize> {
-    if matches!(meta.key, TaintNodeKey::Lambda(_)) {
-        return (0..labels.len()).map(|pos| param_offset + pos).collect();
-    }
     let slot_cap = meta.params.len().max(labels.len() + param_offset);
     let mut assigned = vec![false; slot_cap];
     for slot in assigned.iter_mut().take(param_offset.min(slot_cap)) {

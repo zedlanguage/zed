@@ -61,7 +61,7 @@ impl RtHeap {
     }
 
     /// Allocates a Perceus-counted resource `Word` with optional parent dependency.
-    pub fn alloc_perceus_resource_inner(
+    pub(crate) fn alloc_perceus_resource_inner(
         &mut self,
         kind_tag: u64,
         user_payload: u64,
@@ -97,23 +97,6 @@ impl RtHeap {
         Ok(Self::word_from_ptr(ptr))
     }
 
-    /// Wraps a [`ManagedResource<R>`] inside a Perceus-counted heap `Word`.
-    pub fn alloc_managed_resource_word<R: Send + Sync + 'static>(
-        &mut self,
-        kind_tag: u64,
-        managed: &ManagedResource<R>,
-        parent_dep: Word,
-    ) -> Result<Word, RtError> {
-        self.alloc_perceus_resource_inner(
-            kind_tag,
-            managed.id().0,
-            parent_dep,
-            managed.meta().on_error_closes,
-            None,
-            Some(managed.erase()),
-        )
-    }
-
     /// Wraps a [`ManagedResource<R>`] inside a Perceus-counted heap [`OwnedWord`].
     pub fn alloc_managed_resource_owned<R: Send + Sync + 'static>(
         &mut self,
@@ -121,8 +104,18 @@ impl RtHeap {
         managed: &ManagedResource<R>,
         parent_dep: Option<&OwnedWord>,
     ) -> Result<OwnedWord, RtError> {
-        let parent = parent_dep.map_or_else(Word::unit, OwnedWord::as_raw_word);
-        let raw = self.alloc_managed_resource_word(kind_tag, managed, parent)?;
+        let parent = match parent_dep {
+            Some(p) => self.check_owned(p)?,
+            None => Word::unit(),
+        };
+        let raw = self.alloc_perceus_resource_inner(
+            kind_tag,
+            managed.id().0,
+            parent,
+            managed.meta().on_error_closes,
+            None,
+            Some(managed.erase()),
+        )?;
         #[expect(
             unsafe_code,
             reason = "adopting freshly allocated Perceus resource Word into OwnedWord"
@@ -135,18 +128,19 @@ impl RtHeap {
 
     /// Invokes explicit idempotent `close_once` on a live [`OwnedWord`] resource.
     pub fn resource_close_owned(&self, res: &OwnedWord) -> Result<bool, RtError> {
-        self.resource_close_inner(res.as_raw_word())
+        self.resource_close_inner(self.check_owned(res)?)
     }
 
     /// Delivers `on_error(err_code)` to a live [`OwnedWord`] resource.
     pub fn resource_on_error_owned(&self, res: &OwnedWord, err_code: u32) -> Result<bool, RtError> {
-        self.resource_on_error_inner(res.as_raw_word(), err_code)
+        self.resource_on_error_inner(self.check_owned(res)?, err_code)
     }
 
-    /// Returns `true` in `O(1)` iff `res` is closed or released.
+    /// Returns `true` in `O(1)` iff `res` is closed, released, or foreign to this heap.
     #[must_use]
     pub fn resource_is_closed_owned(&self, res: &OwnedWord) -> bool {
-        self.resource_is_closed_inner(res.as_raw_word())
+        self.check_owned(res)
+            .map_or(true, |w| self.resource_is_closed_inner(w))
     }
 
     fn resource_slot_ref(
@@ -172,20 +166,24 @@ impl RtHeap {
     }
 
     /// Invokes explicit idempotent `close_once` on a live Perceus resource `Word`.
-    pub fn resource_close_inner(&self, word: Word) -> Result<bool, RtError> {
+    pub(crate) fn resource_close_inner(&self, word: Word) -> Result<bool, RtError> {
         let (tbl, slot) = self.resource_slot_ref(word)?;
         Ok(slot.close_once(tbl))
     }
 
     /// Delivers `on_error(err_code)` to a live Perceus resource `Word`.
-    pub fn resource_on_error_inner(&self, word: Word, err_code: u32) -> Result<bool, RtError> {
+    pub(crate) fn resource_on_error_inner(
+        &self,
+        word: Word,
+        err_code: u32,
+    ) -> Result<bool, RtError> {
         let (tbl, slot) = self.resource_slot_ref(word)?;
         Ok(slot.notify_error(err_code, tbl))
     }
 
     /// Returns `true` in `O(1)` iff `word` is closed or released.
     #[must_use]
-    pub fn resource_is_closed_inner(&self, word: Word) -> bool {
+    pub(crate) fn resource_is_closed_inner(&self, word: Word) -> bool {
         match self.resource_slot_ref(word) {
             Ok((_, slot)) => slot.is_closed(),
             Err(_) => true,
@@ -212,26 +210,38 @@ impl RtContext {
         self.heap.resource_stats()
     }
 
-    /// Acquires a Perceus-counted resource `Word` with an explicit close callback.
+    /// Acquires a Perceus-counted resource [`OwnedWord`] with an explicit close callback.
     pub fn acquire_resource_with_finalizer<F>(
         &mut self,
         kind_tag: u64,
         user_payload: u64,
-        parent_dep: Word,
+        parent_dep: Option<&OwnedWord>,
         on_error_closes: bool,
         finalizer: F,
-    ) -> Result<Word, RtError>
+    ) -> Result<OwnedWord, RtError>
     where
         F: FnOnce(u64) + Send + 'static,
     {
-        self.heap.alloc_perceus_resource_inner(
+        let parent = match parent_dep {
+            Some(p) => self.heap.check_owned(p)?,
+            None => Word::unit(),
+        };
+        let raw = self.heap.alloc_perceus_resource_inner(
             kind_tag,
             user_payload,
-            parent_dep,
+            parent,
             on_error_closes,
             Some(Box::new(finalizer)),
             None,
-        )
+        )?;
+        #[expect(
+            unsafe_code,
+            reason = "adopting freshly allocated Perceus resource Word into OwnedWord"
+        )]
+        // SAFETY: `raw` was just allocated on `self.heap` with refcount 1.
+        unsafe {
+            OwnedWord::from_raw_word(&self.heap, raw)
+        }
     }
 }
 

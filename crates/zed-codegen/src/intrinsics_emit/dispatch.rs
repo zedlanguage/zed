@@ -5,6 +5,7 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, Value, types};
+use cranelift_codegen::isa::{OwnedTargetIsa, TargetIsa};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_ds::Id;
@@ -13,28 +14,151 @@ use zed_zir::{ApplyTarget, CpuTierSpec, FuncId, NodeKind, OwnershipMode, ValueId
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
+use crate::intrinsics::tier_isa_override_for_idx;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_entry::{FuncMeta, func_specialized_sig};
 use crate::ssa_lower::LowerModuleCtx;
 use crate::ssa_lower_fuel::{define_fuel_trampoline_sig, fueled_worker_sig};
 
+/// Pre-indexed `O(F + K + T)` multi-tier dispatch, intrinsic-tag, `@cryptosafe`,
+/// and per-tier ISA lookup tables eliminating repeated linear scans during lowering.
+#[derive(Default)]
+pub(crate) struct TierVariantIndex {
+    tier_of_func: Vec<usize>,
+    intrinsic_of_func: Vec<Option<zed_zir::IntrinsicId>>,
+    is_cryptosafe_func: Vec<bool>,
+    variants_by_base: FastHashMap<FuncId, Vec<(u16, FuncId)>>,
+    tier_isas: Vec<Option<OwnedTargetIsa>>,
+}
+
+fn set_func_slot<T>(slots: &mut [T], fid: FuncId, val: T) {
+    if let Some(slot) = slots.get_mut(fid.index()) {
+        *slot = val;
+    }
+}
+
+impl TierVariantIndex {
+    pub(crate) fn build(zir: &ZirModule, base_isa: &dyn TargetIsa) -> Result<Self, CodegenError> {
+        let n = zir.funcs.len();
+        let mut tier_of_func = vec![0usize; n];
+        let mut intrinsic_of_func = vec![None; n];
+        let mut is_cryptosafe_func = vec![false; n];
+        for tag in &zir.intrinsics {
+            set_func_slot(&mut intrinsic_of_func, tag.func, Some(tag.id));
+        }
+        for &fid in &zir.cryptosafe_funcs {
+            set_func_slot(&mut is_cryptosafe_func, fid, true);
+        }
+        let mut variants_by_base: FastHashMap<FuncId, Vec<(u16, FuncId)>> = FastHashMap::default();
+        for tv in &zir.tier_variants {
+            set_func_slot(&mut tier_of_func, tv.variant_func, usize::from(tv.tier_idx));
+            variants_by_base
+                .entry(tv.base_func)
+                .or_default()
+                .push((tv.tier_idx, tv.variant_func));
+        }
+        for list in variants_by_base.values_mut() {
+            list.sort_by_key(|a| std::cmp::Reverse(a.0));
+        }
+        let mut tier_isas = Vec::with_capacity(zir.cpu_tiers.len());
+        for idx in 0..zir.cpu_tiers.len() {
+            tier_isas.push(tier_isa_override_for_idx(base_isa, zir, idx)?);
+        }
+        Ok(Self {
+            tier_of_func,
+            intrinsic_of_func,
+            is_cryptosafe_func,
+            variants_by_base,
+            tier_isas,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn tier_of(&self, fid: FuncId) -> usize {
+        self.tier_of_func.get(fid.index()).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn intrinsic_of(&self, fid: FuncId) -> Option<zed_zir::IntrinsicId> {
+        self.intrinsic_of_func.get(fid.index()).copied().flatten()
+    }
+
+    #[inline]
+    pub(crate) fn is_cryptosafe(&self, fid: FuncId) -> bool {
+        self.is_cryptosafe_func
+            .get(fid.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn variants_of(&self, base: FuncId) -> Option<&[(u16, FuncId)]> {
+        self.variants_by_base.get(&base).map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn tier_isa_for_func(&self, fid: FuncId) -> Option<&dyn TargetIsa> {
+        let tidx = self.tier_of(fid);
+        self.tier_isas.get(tidx).and_then(|o| o.as_deref())
+    }
+}
+
 /// Computes which top-level functions in `zir` remain reachable after omitting
 /// provably native-only `@intrinsic` bindings and their exclusively-called
-/// private fallback helpers under the actual `base_isa` + `opt`.
+/// private fallback helpers under the actual `base_isa` + `opt` in `O(N + F + T)`.
 pub(crate) fn compute_live_top_funcs(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     rest_funcs: &FastHashMap<FuncId, ClifFuncId>,
-    base_isa: &dyn cranelift_codegen::isa::TargetIsa,
+    base_isa: &dyn TargetIsa,
 ) -> Vec<bool> {
     let n = zir.funcs.len();
     if zir.intrinsics.is_empty() || zir.cpu_tiers.is_empty() {
         return vec![true; n];
     }
-    let omitted: Vec<bool> = (0..n)
-        .map(|i| {
-            let fid = FuncId(u32::try_from(i).unwrap_or(u32::MAX));
-            super::is_omittable_native_intrinsic(zir, opt, rest_funcs, base_isa, fid)
+    let (mut tier_of, mut intr_of, mut is_cs) = (vec![0usize; n], vec![None; n], vec![false; n]);
+    for tag in &zir.intrinsics {
+        set_func_slot(&mut intr_of, tag.func, Some(tag.id));
+    }
+    for &fid in &zir.cryptosafe_funcs {
+        set_func_slot(&mut is_cs, fid, true);
+    }
+    let mut variants_by_base: FastHashMap<FuncId, Vec<FuncId>> = FastHashMap::default();
+    for tv in &zir.tier_variants {
+        set_func_slot(&mut tier_of, tv.variant_func, usize::from(tv.tier_idx));
+        variants_by_base
+            .entry(tv.base_func)
+            .or_default()
+            .push(tv.variant_func);
+    }
+    let mut needs_fallback = vec![false; n];
+    for (caller_fid, fdef) in zir.funcs.iter_enumerated() {
+        if !rest_funcs.contains_key(&caller_fid) && variants_by_base.contains_key(&caller_fid) {
+            continue;
+        }
+        let ci = caller_fid.index();
+        super::mark_func_intrinsic_fallbacks(
+            zir,
+            opt,
+            base_isa,
+            &intr_of,
+            caller_fid,
+            tier_of[ci],
+            is_cs[ci],
+            fdef.body,
+            &mut needs_fallback,
+        );
+    }
+    let omitted: Vec<bool> = zir
+        .funcs
+        .iter_enumerated()
+        .map(|(fid, fdef)| {
+            intr_of[fid.index()]
+                .and_then(super::scalar_intrinsic_unboxed_sig)
+                .is_some()
+                && zir.entry != Some(fid)
+                && !fdef.exported
+                && !needs_fallback[fid.index()]
         })
         .collect();
     if !omitted.iter().any(|&b| b) {
@@ -62,15 +186,13 @@ pub(crate) fn compute_live_top_funcs(
     }
     let mut rstack = Vec::new();
     while let Some(fid) = work.pop() {
-        let mut is_dispatch_base = false;
-        for tv in &zir.tier_variants {
-            if tv.base_func == fid {
-                is_dispatch_base = true;
-                mark(tv.variant_func, &mut live, &mut work);
+        if let Some(vs) = variants_by_base.get(&fid) {
+            for &vf in vs {
+                mark(vf, &mut live, &mut work);
             }
-        }
-        if is_dispatch_base && !rest_funcs.contains_key(&fid) {
-            continue;
+            if !rest_funcs.contains_key(&fid) {
+                continue;
+            }
         }
         if let Some(fdef) = zir.funcs.get(fid) {
             rstack.push(fdef.body);
@@ -99,23 +221,16 @@ pub(crate) fn compute_live_top_funcs(
 
 /// If `meta.zir_id` is a multi-target `--cpu-tiers` base function, defines it
 /// as a single top-of-function runtime feature dispatcher calling the matching
-/// `fn__tierK` variant (zero feature checks inside hot loops).
+/// `fn__tierK` variant (zero feature checks inside hot loops) in `O(1)`.
 pub(crate) fn try_define_tier_dispatcher<M: Module>(
     mctx: &mut LowerModuleCtx<'_, M>,
     meta: FuncMeta,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<bool, CodegenError> {
-    let mut variants: Vec<(u16, FuncId)> = mctx
-        .zir
-        .tier_variants
-        .iter()
-        .filter(|tv| tv.base_func == meta.zir_id)
-        .map(|tv| (tv.tier_idx, tv.variant_func))
-        .collect();
-    if variants.is_empty() {
+    let Some(variants_slice) = mctx.ext.tier_index.variants_of(meta.zir_id) else {
         return Ok(false);
-    }
-    variants.sort_by_key(|a| std::cmp::Reverse(a.0));
+    };
+    let variants: Vec<(u16, FuncId)> = variants_slice.to_vec();
     let target_cfg = mctx.clif.target_config();
     let fuel_worker = mctx.ext.fueled_workers.get(&meta.zir_id).copied();
     let base_sig = func_specialized_sig(mctx.zir, mctx.opt, mctx.clif, meta.body);

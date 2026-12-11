@@ -117,62 +117,90 @@ fn perceus_resource_heap_owned_managed_order_and_oom() {
     // Finalizer callback order via IntrusiveDropQueue: child finalizes strictly before parent!
     let order = Arc::new(Mutex::new(Vec::new()));
     let o1 = Arc::clone(&order);
-    let p_raw = ctx
-        .acquire_resource_with_finalizer(1, 101, Word::unit(), false, move |v| {
+    let p_ow = ctx
+        .acquire_resource_with_finalizer(1, 101, None, false, move |v| {
             o1.lock().expect("l").push(v);
         })
-        .expect("p_raw");
+        .expect("p_ow");
     let o2 = Arc::clone(&order);
-    let c_raw = ctx
-        .acquire_resource_with_finalizer(2, 202, p_raw, false, move |v| {
+    let c_ow = ctx
+        .acquire_resource_with_finalizer(2, 202, Some(&p_ow), false, move |v| {
             o2.lock().expect("l").push(v);
         })
-        .expect("c_raw");
-    #[expect(unsafe_code, reason = "releasing parent and child resource words")]
-    // SAFETY: `p_raw` and `c_raw` are live owned words on `ctx.heap`.
-    unsafe {
-        // Release our handle to parent first; child still retains parent.
-        ctx.heap.dec_rc(p_raw).expect("dec parent");
-        assert!(!ctx.heap.resource_is_closed_inner(p_raw));
-        // Releasing child closes child (202) then parent (101) in IntrusiveDropQueue!
-        ctx.heap.dec_rc(c_raw).expect("dec child");
-    }
+        .expect("c_ow");
+    // Release our handle to parent first; child still retains parent.
+    let p_raw = p_ow.as_raw_word();
+    ctx.heap.release(p_ow).expect("rel parent");
+    #[expect(
+        unsafe_code,
+        reason = "checking C-ABI is_closed on still-live retained parent"
+    )]
+    // SAFETY: `p_raw` is retained by `c_ow` (refcount == 1) on `ctx.heap`.
+    let p_closed_before =
+        unsafe { zed_rt_resource_is_closed(&raw const ctx, p_raw.tag(), p_raw.payload()) };
+    assert_eq!(p_closed_before, 0);
+    // Releasing child closes child (202) then parent (101) in IntrusiveDropQueue!
+    ctx.heap.release(c_ow).expect("rel child");
     assert_eq!(*order.lock().expect("l"), vec![202, 101]);
     assert!(ctx.resource_stats().is_conserved());
     assert_eq!(ctx.heap.live_objects(), 0);
 
     // Non-resource AtomPayload drop exercises `finalize_dead_resource_ptr` early return,
-    // and non-resource words hit `resource_slot_ref` tag mismatch / error branches.
-    let rope = ctx.heap.alloc_rope_str("not-a-res").expect("rope");
+    // and non-resource OwnedWords hit `resource_slot_ref` tag mismatch / error branches.
+    let rope_ow = ctx.heap.alloc_rope_str_owned("not-a-res").expect("rope");
     let payload = OwnedWord::int(7);
     let user_atom = ctx
         .heap
         .alloc_atom_payload_owned(55, &payload)
         .expect("atom payload");
     assert!(matches!(
-        ctx.heap.resource_close_inner(rope),
+        ctx.heap.resource_close_owned(&rope_ow),
         Err(RtError::TagMismatch { .. })
     ));
     assert!(matches!(
         ctx.heap.resource_close_owned(&user_atom),
         Err(RtError::TagMismatch { .. })
     ));
-    assert!(ctx.heap.resource_is_closed_inner(Word::int(5)));
-    assert!(ctx.heap.resource_is_closed_inner(rope));
+    assert!(ctx.heap.resource_is_closed_owned(&OwnedWord::int(5)));
+    assert!(ctx.heap.resource_is_closed_owned(&rope_ow));
     assert!(ctx.heap.resource_is_closed_owned(&user_atom));
-    #[expect(unsafe_code, reason = "releasing test rope word")]
-    // SAFETY: `rope` is a live word on `ctx.heap`.
-    unsafe {
-        ctx.heap.dec_rc(rope).expect("dec rope");
-    }
+    ctx.heap.release(rope_ow).expect("rel rope");
     ctx.heap.release(user_atom).expect("rel user_atom");
     assert_eq!(ctx.heap.live_objects(), 0);
+
+    // Cross-heap OwnedWord must fail closed with RefCount heap-mismatch (zero safe-Rust UAF).
+    let mut other_ctx = RtContext::new(64);
+    let foreign_res = other_ctx
+        .acquire_resource_with_finalizer(3, 303, None, false, |_| {})
+        .expect("foreign res");
+    assert!(matches!(
+        ctx.heap.resource_close_owned(&foreign_res),
+        Err(RtError::RefCount { .. })
+    ));
+    assert!(matches!(
+        ctx.heap.resource_on_error_owned(&foreign_res, 1),
+        Err(RtError::RefCount { .. })
+    ));
+    assert!(ctx.heap.resource_is_closed_owned(&foreign_res));
+    assert!(matches!(
+        ctx.acquire_resource_with_finalizer(4, 404, Some(&foreign_res), false, |_| {}),
+        Err(RtError::RefCount { .. })
+    ));
+    let m_cross = ManagedResource::acquire::<_, _, LogSpec>((9, Arc::clone(&events))).expect("mc");
+    assert!(matches!(
+        ctx.heap
+            .alloc_managed_resource_owned(30, &m_cross, Some(&foreign_res)),
+        Err(RtError::RefCount { .. })
+    ));
+    other_ctx.heap.release(foreign_res).expect("rel foreign");
+    drop(m_cross);
+    assert_eq!(other_ctx.heap.live_objects(), 0);
 
     // OOM rollback during `alloc_perceus_resource_inner` closes slot cleanly and leaves 0 live objects.
     let mut oom_ctx = RtContext::with_limits(64, 16);
     let closed_oom = Arc::new(AtomicU64::new(0));
     let closed_oom_cb = Arc::clone(&closed_oom);
-    let oom_res = oom_ctx.acquire_resource_with_finalizer(7, 777, Word::unit(), false, move |v| {
+    let oom_res = oom_ctx.acquire_resource_with_finalizer(7, 777, None, false, move |v| {
         closed_oom_cb.store(v, Ordering::Relaxed);
     });
     assert!(matches!(oom_res, Err(RtError::OutOfMemory { .. })));
@@ -188,7 +216,7 @@ fn perceus_resource_heap_owned_managed_order_and_oom() {
     {
         let mut scoped = RtContext::new(64);
         let _leaked_in_scope = scoped
-            .acquire_resource_with_finalizer(9, 999, Word::unit(), false, move |v| {
+            .acquire_resource_with_finalizer(9, 999, None, false, move |v| {
                 dropped_cb.store(v, Ordering::Relaxed);
             })
             .expect("scoped res");

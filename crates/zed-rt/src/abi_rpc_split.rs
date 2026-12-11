@@ -162,6 +162,15 @@ fn read_bytes_or_str(heap: &RtHeap, word: Word) -> Option<Vec<u8>> {
     }
 }
 
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn read_digest32(heap: &RtHeap, word: Word) -> Option<[u8; 32]> {
     let raw = read_bytes_or_str(heap, word)?;
     if raw.len() == 32 {
@@ -170,10 +179,11 @@ fn read_digest32(heap: &RtHeap, word: Word) -> Option<[u8; 32]> {
         return Some(out);
     }
     if raw.len() == 64 {
-        let hex = std::str::from_utf8(&raw).ok()?;
         let mut out = [0u8; 32];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+            let hi = decode_hex_nibble(hi_b)?;
+            let lo = decode_hex_nibble(lo_b)?;
+            *slot = (hi << 4) | lo;
         }
         return Some(out);
     }

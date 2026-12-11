@@ -286,14 +286,18 @@ fn map_fields_to_layout(schema: &[SymId], fields: &[PatField]) -> Option<Vec<usi
     Some(slots)
 }
 
-struct PayloadShape {
-    is_any: bool,
-    tuple_arities: Vec<usize>,
-    has_non_tuple: bool,
-    has_record: bool,
+pub(crate) struct PayloadShape {
+    pub(crate) is_any: bool,
+    pub(crate) tuple_arities: Vec<usize>,
+    pub(crate) has_non_tuple: bool,
+    pub(crate) has_record: bool,
 }
 
-fn inspect_payload_shape(arena: &TypeArena, root: TypeId, fields: &[PatField]) -> PayloadShape {
+pub(crate) fn inspect_payload_shape(
+    arena: &TypeArena,
+    root: TypeId,
+    fields: &[PatField],
+) -> PayloadShape {
     let mut shape = PayloadShape {
         is_any: false,
         tuple_arities: Vec::new(),
@@ -331,7 +335,38 @@ fn inspect_payload_shape(arena: &TypeArena, root: TypeId, fields: &[PatField]) -
     shape
 }
 
-fn compatibility_rank(arity: usize, pat_len: usize, shape: &PayloadShape) -> Option<u8> {
+/// Returns `true` iff `root` contains any named-field atom pattern
+/// (`#tag(a: p, ...)`), the sole construct requiring scrutinee type projection
+/// during [`crate::match_pat::lower_ast_pat`].
+pub(crate) fn pat_has_named_atom_fields(ast: &zed_syntax::ast::AstArena, root: PatId) -> bool {
+    use zed_syntax::ast::Pat;
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        let Some(pat) = ast.pat(pid) else {
+            continue;
+        };
+        match pat {
+            Pat::Atom {
+                fields, positional, ..
+            } => {
+                if !fields.is_empty() && positional.is_empty() {
+                    return true;
+                }
+                stack.extend(positional.iter().copied());
+                stack.extend(fields.iter().filter_map(|f| f.pat));
+            }
+            Pat::Tuple(items) | Pat::Or(items) => stack.extend(items.iter().copied()),
+            Pat::Record(fields) | Pat::Ctor { fields, .. } => {
+                stack.extend(fields.iter().filter_map(|f| f.pat));
+            }
+            Pat::List { items, .. } => stack.extend(items.iter().copied()),
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn compatibility_rank(arity: usize, pat_len: usize, shape: &PayloadShape) -> Option<u8> {
     if arity >= 2 {
         if shape.tuple_arities.contains(&arity) {
             return Some(if arity == pat_len { 4 } else { 3 });
@@ -371,39 +406,20 @@ mod tests {
     use crate::elab::lower_unit_to_kernel;
     use crate::{check_unit, standard_prelude_with_collections};
 
-    fn check_and_eval_dot(src: &str) -> Result<Value, String> {
-        let mut interner = Interner::new();
-        let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
-        if !parsed.errors.is_empty() {
-            return Err(format!("parse errors: {:?}", parsed.errors));
-        }
-        let prelude = standard_prelude_with_collections(&mut interner);
-        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
-        if !resolved.errors.is_empty() {
-            return Err(format!("resolve errors: {:?}", resolved.errors));
-        }
-        let typed = check_unit(
-            &parsed.arena,
-            &parsed.top_decls,
-            &resolved,
-            &mut interner,
-            Some(src),
-        );
-        if typed.has_errors() {
-            return Err(format!("check errors: {:?}", typed.diags));
-        }
-        let oracle = lower_unit_to_kernel(
-            &parsed.arena,
-            &parsed.top_decls,
-            &resolved,
-            &typed,
-            &interner,
-        )
-        .map_err(|e| format!("kernel lower error: {e:?}"))?;
-        oracle
-            .eval_entry(&mut interner)
-            .map_err(|e| format!("kernel eval error: {e:?}"))?
-            .ok_or_else(|| "missing main entry".to_owned())
+    fn check_and_eval_dot(src: &str) -> Value {
+        let mut i = Interner::new();
+        let p = parse_module_with_mode(FileId(0), src, &mut i, SyntaxMode::DotAssign);
+        assert!(p.errors.is_empty(), "parse: {:?}", p.errors);
+        let pre = standard_prelude_with_collections(&mut i);
+        let r = resolve_unit(&p.arena, &p.top_decls, &i, &pre);
+        assert!(r.errors.is_empty(), "resolve: {:?}", r.errors);
+        let t = check_unit(&p.arena, &p.top_decls, &r, &mut i, Some(src));
+        assert!(!t.has_errors(), "check: {:?}", t.diags);
+        let o = lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &i);
+        assert!(o.is_ok(), "kernel lower: {:?}", o.err());
+        o.ok()
+            .and_then(|k| k.eval_entry(&mut i).ok().flatten())
+            .unwrap_or(Value::Unit)
     }
 
     #[test]
@@ -411,51 +427,33 @@ mod tests {
         let src = r#"
 struct Decl { line: int, tag: int }
 type SpanErr = #fileTooLarge(name: Utf8String, len: int) | #one(decl: Decl) | #pt({ a: int, b: int }) | #none;
-
 inspect(e: SpanErr) -> int = match e {
-  #fileTooLarge(len: 0, name: _) -> 100,
-  #fileTooLarge(len:, name:) -> len + name::len,
-  #one(decl:) -> decl.line + decl.tag,
-  #pt(a: 0, b:) -> b + 50,
-  #pt(a:, b:) -> a + b,
-  #none -> 0,
+  #fileTooLarge(len: 0) -> 100, #fileTooLarge(len:, name:) -> len + name::len,
+  #one(decl:) -> decl.line + decl.tag, #pt(a: 0, b:) -> b + 50, #pt(a:, b:) -> a + b, #none -> 0,
 };
-
 inspect_pos(e: SpanErr) -> int = match e {
-  #fileTooLarge(name, len) -> len * 10 + name::len,
-  #one(d) -> d.line * 10 + d.tag,
-  #pt(r) -> r.a * 10 + r.b,
-  #none -> 0,
+  #fileTooLarge(name, len) -> len * 10 + name::len, #one(d) -> d.line * 10 + d.tag,
+  #pt(r) -> r.a * 10 + r.b, #none -> 0,
 };
-
+inspect_any(v: Any) -> int = match v {
+  #fileTooLarge(len: _, name: _) -> 1, #one(decl: _) -> 2, #syntaxError(pos: _) -> 3, _ -> 0,
+};
 main() -> int {
-  a = inspect(#fileTooLarge(len: 5, name: "abc"));
-  b = inspect(#fileTooLarge(name: "xy", len: 0));
-  c = inspect(#one(decl: Decl(line: 3, tag: 4)));
-  d = inspect(#pt({ a: 0, b: 7 }));
-  e = inspect(#pt({ a: 2, b: 9 }));
-  f = inspect_pos(#fileTooLarge("hi", 4));
-  a + b + c + d + e + f
+  a = inspect(#fileTooLarge(len: 5, name: "abc")); b = inspect(#fileTooLarge(name: "xy", len: 0));
+  c = inspect(#one(decl: Decl(line: 3, tag: 4))); d = inspect(#pt({ a: 0, b: 7 }));
+  e = inspect(#pt({ a: 2, b: 9 })); f = inspect_pos(#fileTooLarge("hi", 4));
+  g = inspect_any(#fileTooLarge(len: 1, name: "z")); a + b + c + d + e + f + g
 }
 "#;
-        let val = check_and_eval_dot(src);
         assert_eq!(
-            val,
-            Ok(Value::Int(zed_num::Int::from(8 + 100 + 7 + 57 + 11 + 42)))
+            check_and_eval_dot(src),
+            Value::Int(zed_num::Int::from(8 + 100 + 7 + 57 + 11 + 42 + 1))
         );
     }
 
     #[test]
     fn dot_assign_stmt_indexed_def_elaborates_and_evaluates_in_kernel() {
-        let src = r#"
-sum_prefix(n: int) -> int {
-  acc[i in 0..<n] = acc[i - 1] + i + 1 with acc[-1] = 0;
-  acc[n - 1] else #notFound -> 0
-}
-
-main() -> int = sum_prefix(5);
-"#;
-        let val = check_and_eval_dot(src);
-        assert_eq!(val, Ok(Value::Int(zed_num::Int::from(15))));
+        let src = "sum_prefix(n: int) -> int { acc[i in 0..<n] = acc[i - 1] + i + 1 with acc[-1] = 0; acc[n - 1] else #notFound -> 0 }\nmain() -> int = sum_prefix(5);\n";
+        assert_eq!(check_and_eval_dot(src), Value::Int(zed_num::Int::from(15)));
     }
 }

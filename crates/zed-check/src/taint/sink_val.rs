@@ -50,7 +50,7 @@ impl TaintBuilder<'_> {
         let Some(cur_nid) = self.cur_eval_nid else {
             return;
         };
-        let call_args: Vec<ParamFnCallArg> = (0..args.len())
+        let raw_args: Vec<ParamFnCallArg> = (0..args.len())
             .map(|pos| {
                 let av = arg_vals.get(pos).unwrap_or(&TaintVal::CLEAN);
                 ParamFnCallArg {
@@ -60,6 +60,7 @@ impl TaintBuilder<'_> {
                 }
             })
             .collect();
+        let call_args = self.scatter_cur_call_args(raw_args);
         let mut params = Vec::new();
         callee_pmask.for_each_bit(|p| params.push(p));
         for fn_param in params {
@@ -143,14 +144,17 @@ impl TaintBuilder<'_> {
             param_mask: recv_val.param_mask.clone(),
             taint: recv_val.effective(),
         });
-        for pos in 0..args.len() {
-            let av = arg_vals.get(pos).unwrap_or(&TaintVal::CLEAN);
-            call_args.push(ParamFnCallArg {
-                label: None,
-                param_mask: av.param_mask.clone(),
-                taint: av.effective(),
-            });
-        }
+        let tail: Vec<ParamFnCallArg> = (0..args.len())
+            .map(|pos| {
+                let av = arg_vals.get(pos).unwrap_or(&TaintVal::CLEAN);
+                ParamFnCallArg {
+                    label: None,
+                    param_mask: av.param_mask.clone(),
+                    taint: av.effective(),
+                }
+            })
+            .collect();
+        call_args.extend(self.scatter_cur_call_args(tail));
         self.push_param_fn_call(
             cur_nid as usize,
             ParamFnCall {

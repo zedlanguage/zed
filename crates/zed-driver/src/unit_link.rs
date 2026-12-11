@@ -37,7 +37,9 @@ use crate::workspace_ext::{
     apply_erased_decl_spans, compute_erased_decl_spans, compute_reachable_libzed_defs,
     span_in_erased,
 };
-use crate::workspace_fs::{find_ident_offset, push_valid_edit, source_has_imports};
+use crate::workspace_fs::{
+    collect_legacy_block_local_strip_edits, find_ident_offset, push_valid_edit, source_has_imports,
+};
 use crate::workspace_loader::{
     LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root,
     load_workspace_with_overlays_opts,
@@ -145,9 +147,7 @@ fn ws_uses_prelude(ws: &LoadedWorkspace) -> bool {
 }
 
 fn ws_syntax_mode(ws: &LoadedWorkspace) -> SyntaxMode {
-    ws.units
-        .get(ws.entry_unit.index())
-        .map_or(SyntaxMode::Legacy, |u| u.parsed.arena.syntax_mode())
+    ws.syntax_mode
 }
 
 pub(crate) fn compile_workspace_with_overlays_opts(
@@ -184,11 +184,11 @@ pub(crate) fn compile_workspace_with_overlays_opts(
     let (linked, mut span_map) = link_workspace_to_source_mapped(
         &ws,
         config.link_workers,
-        config.syntax_mode,
+        ws.syntax_mode,
         &mut parallel_units,
     );
     cfg.use_prelude = ws_uses_prelude(&ws);
-    let mut unit = crate::compile_source_with_mode(&name, &linked, cfg, config.syntax_mode)?;
+    let mut unit = crate::compile_source_with_mode(&name, &linked, cfg, ws.syntax_mode)?;
     unit.staged.staging.parallel_link_units = parallel_units;
     remap_compiled_unit_spans(&mut span_map, &ws, &mut unit);
     let diags = unit.diagnostics.clone();
@@ -305,6 +305,11 @@ fn collect_unit_edits(
     collect_expr_edits_cached(src, arena, (ures, ctx, er), draft_idx, accum, &mut edits);
     collect_unit_string_interp_edits(ws, src, arena, is_entry, ures, ctx, er, accum, &mut edits);
     edits.extend(local.types);
+    if ws.syntax_mode == SyntaxMode::DotAssign
+        && unit.parsed.arena.syntax_mode() == SyntaxMode::Legacy
+    {
+        collect_legacy_block_local_strip_edits(src, arena, &mut edits);
+    }
     apply_erased_decl_spans(er, &mut edits);
     edits
 }
