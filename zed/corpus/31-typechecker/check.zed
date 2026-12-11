@@ -1,6 +1,5 @@
-// unit check (31-typechecker/check.zed): the two passes over Expr. Every
-// operator's transfer is monotone in the lattice #unknown < #int, #bool <
-// #error: an #error operand gives #error, else an #unknown operand gives
+// unit check (31-typechecker/check.zed): the two passes over Expr. Every operator's transfer is monotone in
+// the lattice #unknown < #int, #bool < #error: an #error operand gives #error, else an #unknown operand gives
 // #unknown, else the rule decides, so the fix in main converges.
 import ast.{Expr};
 
@@ -16,15 +15,14 @@ fv(e: Expr) -> [Utf8String] = match e {
 };
 
 // Monotone lattice lift: `#error` dominates `#unknown`, which dominates concrete `ok`.
-lift(a: Ty, b: Ty, ok: Ty) -> Ty =
-  if a == #error || b == #error { #error }
-  else if a == #unknown || b == #unknown { #unknown }
-  else { ok };
+lift(a: Ty, b: Ty, ok: Ty) -> Ty = if a == #error || b == #error { #error } else if a == #unknown
+  || b == #unknown { #unknown } else { ok };
 
 arith(a: Ty, b: Ty) -> Ty = lift(a, b, if a == #int && b == #int { #int } else { #error });
+
 same(a: Ty, b: Ty) -> Ty = lift(a, b, if a == b { #bool } else { #error });
-cond(c: Ty, a: Ty, b: Ty) -> Ty =
-  lift(c, lift(a, b, a), if c == #bool && a == b { a } else { #error });
+
+cond(c: Ty, a: Ty, b: Ty) -> Ty = lift(c, lift(a, b, a), if c == #bool && a == b { a } else { #error });
 
 // Infers the lattice type of `e` under symbol map `ty` (`#notFound` -> `#error`).
 infer(e: Expr, ty: Map(Utf8String, Ty)) -> Ty = match e {
@@ -37,6 +35,4 @@ infer(e: Expr, ty: Map(Utf8String, Ty)) -> Ty = match e {
   #bad -> #error,
 };
 
-tyName(t: Ty) -> Utf8String = match t {
-  #int -> "int", #bool -> "bool", #unknown -> "unknown", _ -> "error",
-};
+tyName(t: Ty) -> Utf8String = match t { #int -> "int", #bool -> "bool", #unknown -> "unknown", _ -> "error" };

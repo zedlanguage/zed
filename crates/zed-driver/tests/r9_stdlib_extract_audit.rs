@@ -458,11 +458,26 @@ fn r9_extract_plan_public_hygiene_and_manifest_integrity() -> TestRes {
         return Err(format!("hygiene violation `{hit}` in {}", plan_path.display()).into());
     }
 
-    // Confirm `bootstrap_manifest.md` and `zed.manifest` remain clean and unmodified.
+    // Confirm `bootstrap_manifest.md` and `zed.manifest` keep explicit least-privilege grants
+    // (`fs`, `proc/env`, `stdio/clock/log`, `pmu`) with zero grants added for pure push-down packages.
     let manifest = fs::read_to_string(libzed.join("zed.manifest"))?;
-    assert!(manifest.contains(
-        "grants = \"src.sys.fs: fs; src.sys.proc: proc, env; src.text.log: stdio, clock;\""
-    ));
+    let expected_grants = "grants = \"src.sys.fs: fs; src.sys.proc: proc, env; src.text.log: stdio, clock, log; src.sys.pmu: pmu;\"";
+    assert!(
+        manifest.contains(expected_grants),
+        "libzed/zed.manifest grants drifted from `{expected_grants}`:\n{manifest}"
+    );
+    assert!(
+        plan.contains("`src/text/log.zed` (`stdio, clock, log`)")
+            && plan.contains("`src/sys/pmu.zed` (`pmu`)"),
+        "extract_plan.md capability table out of sync with libzed/zed.manifest"
+    );
+    for pkg in REQUIRED_PUSHDOWN_PACKAGES {
+        let dotted = format!("src.{}", pkg.replace('/', "."));
+        assert!(
+            !manifest.contains(&format!("{dotted}:")),
+            "pure push-down package `{dotted}` must not receive capability grants in zed.manifest"
+        );
+    }
     let bootstrap = fs::read_to_string(libzed.join("docs/bootstrap_manifest.md"))?;
     assert!(bootstrap.contains("R8-00/libzed-audit"));
     if let Some(hit) = find_hygiene_violation(&bootstrap) {

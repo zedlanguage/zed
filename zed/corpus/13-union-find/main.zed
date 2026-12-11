@@ -1,23 +1,24 @@
 // layer L6
-// 13 union-find through the library path: the program states connectivity
-// (edges, then queries) and calls the library's `components`, whose loop is a
-// monotone label-lowering fixpoint; the certified implementation behind it
-// (path compression, union by rank) must give the same labels. A wrong
-// certificate or a wrong fixpoint test gives a wrong yes/no or count below.
-// Units: 13-union-find/zed.manifest marks the package root; `uf` is uf.zed.
-// Input lines: "a b" adds an edge; "? a b" asks whether a and b are connected
-// (queries are answered against all edges).
+// 13 union-find through the library path: the program states connectivity (edges, then queries) and calls the
+// library's `components`, whose loop is a monotone label-lowering fixpoint; the certified implementation
+// behind it (path compression, union by rank) must give the same labels. A wrong certificate or a wrong
+// fixpoint test gives a wrong yes/no or count below. Units: 13-union-find/zed.manifest marks the package
+// root; `uf` is uf.zed. Input lines: "a b" adds an edge; "? a b" asks whether a and b are connected (queries
+// are answered against all edges).
 import uf.{components, Edge};
 
-num(t: Utf8String | #ioError | #outOfBounds) -> int = int(t else (#ioError | #outOfBounds) -> "") else #invalid -> 0;
+num(t: Utf8String | #ioError | #outOfBounds) -> int = int(t else (#ioError | #outOfBounds) -> "")
+  else #invalid -> 0;
 
 main(m: MainArgs) {
-  ws    = m.stdin.map(l -> l.split(" ")).orderedValues;
-  edges = (for w in ws where w[0] != "?" { Edge(a: num(w[0]), b: num(w[1])) }).orderedValues;
-  qs    = (for w in ws where w[0] == "?" { Edge(a: num(w[1]), b: num(w[2])) }).orderedValues;
-  n     = (edges.map(e -> max(e.a, e.b)) >< max else #empty -> -1) + 1;
+  ws = m.stdin.map(l -> l.split(" ")).orderedValues;
+  edges = for w in ws where w[0] != "?" { Edge(a: num(w[0]), b: num(w[1])) }.orderedValues;
+  qs = for w in ws where w[0] == "?" { Edge(a: num(w[1]), b: num(w[2])) }.orderedValues;
+  n = (edges.map(e -> max(e.a, e.b)) >< max else #empty -> -1) + 1;
   label = components(n, edges);
-  same(x: int, y: int) -> bool = (label[x] else #outOfBounds -> x) == (label[y] else #outOfBounds -> y);   // a node on no edge is alone
+  same(x: int, y: int) -> bool = (label[x] else #outOfBounds -> x)
+    == (label[y] else #outOfBounds -> y);  // a node on no edge is alone
   roots = (0..<n).where(v -> (label[v] else #outOfBounds -> -1) == v).count;
-  m.stdout <- qs.map(q -> "${q.a} ${q.b} ${if same(q.a, q.b) { "yes" } else { "no" }}").orderedValues ++ ["components ${roots}"];
+  m.stdout <- qs.map(q -> "${q.a} ${q.b} ${if same(q.a, q.b) { "yes" } else { "no" }}").orderedValues
+    ++ ["components ${roots}"];
 }

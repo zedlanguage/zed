@@ -1,21 +1,27 @@
 // layer L5
-// 06 matrix multiply, iteration register: entry (i, k) of A·B is the `+`
-// reduction over the rows c of B of A's cell at column c times B's cell at
-// column k, each read by a lookup with the default 0.0 (a left join, sec:duality).
-// The calculus-register spelling (L8) and the stdlib method (L14) are in
-// variants/; all three must converge on every input with a row of B.
-// Input: a line "n inner p", then n rows of A (inner numbers each), then inner
-// rows of B (p numbers each). Output: one row of A·B for each row of A present.
-// A missing or unreadable number reads as 0.0, so a short row or too few rows is
-// not an error, and the work is bounded by the input times p.
+// 06 matrix multiply, iteration register: entry (i, k) of A·B is the `+` reduction over the rows c of B of
+// A's cell at column c times B's cell at column k, each read by a lookup with the default 0.0 (a left join,
+// sec:duality). The calculus-register spelling (L8) and the stdlib method (L14) are in variants/; all three
+// must converge on every input with a row of B. Input: a line "n inner p", then n rows of A (inner numbers
+// each), then inner rows of B (p numbers each). Output: one row of A·B for each row of A present. A missing
+// or unreadable number reads as 0.0, so a short row or too few rows is not an error, and the work is bounded
+// by the input times p.
 main(m: MainArgs) {
-  rows  = m.stdin.map(l -> l.split(" ").map(t -> f64(t) else #invalid -> 0.0).orderedValues).orderedValues;
-  hdr   = (m.stdin[0] else (#ioError | #outOfBounds) -> "").split(" ").map(t -> int(t) else #invalid -> 0).orderedValues;   // m.stdin is keyed by line rank from 0
-  n     = hdr[0] else #outOfBounds -> 0;
+  rows = m.stdin.map(l -> l.split(" ").map(t -> f64(t) else #invalid -> 0.0).orderedValues).orderedValues;
+  hdr = (m.stdin[0] else (#ioError | #outOfBounds) -> "")
+    .split(" ")
+    .map(t -> int(t) else #invalid -> 0).orderedValues;  // m.stdin is keyed by line rank from 0
+  n = hdr[0] else #outOfBounds -> 0;
   inner = hdr[1] else #outOfBounds -> 0;
-  p     = hdr[2] else #outOfBounds -> 0;
-  a     = rows.slice(1..<1 + n);
-  b     = rows.slice(1 + n..<1 + n + inner);
-  prod  = for row in a { for k in 0..<p { (for c -> r in b { (row[c] else (#ioError | #outOfBounds) -> 0.0) * (r[k] else (#ioError | #outOfBounds) -> 0.0) }).sum } };
+  p = hdr[2] else #outOfBounds -> 0;
+  a = rows.slice(1..<1 + n);
+  b = rows.slice(1 + n..<1 + n + inner);
+  prod = for row in a {
+    for k in 0..<p {
+      for c -> r in b {
+        (row[c] else (#ioError | #outOfBounds) -> 0.0) * (r[k] else (#ioError | #outOfBounds) -> 0.0)
+      }.sum
+    }
+  };
   m.stdout <- prod.map(r -> r.map(v -> "${v}").concat(" ")).orderedValues;
 }

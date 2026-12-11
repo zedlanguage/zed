@@ -1,34 +1,46 @@
 // layer L5
-// 11 a state-machine text pass parallelized by scan: splitting CSV lines into
-// fields, where a comma inside double quotes does not separate. The quote state
-// at each character is a three-state machine; each character is mapped to its
-// transition table and the tables are composed by a scan, which is associative,
-// so the pass runs in parallel. A wrong composition order misplaces a field
-// boundary. States: 0 outside quotes, 1 inside quotes, 2 a quote seen inside
-// quotes (the end of the quoted part, or the first half of "").
-struct Next3 { a: int, b: int, c: int }             // next state from state 0, 1, 2
+// 11 a state-machine text pass parallelized by scan: splitting CSV lines into fields, where a comma inside
+// double quotes does not separate. The quote state at each character is a three-state machine; each character
+// is mapped to its transition table and the tables are composed by a scan, which is associative, so the pass
+// runs in parallel. A wrong composition order misplaces a field boundary. States: 0 outside quotes, 1 inside
+// quotes, 2 a quote seen inside quotes (the end of the quoted part, or the first half of "").
+struct Next3 { a: int, b: int, c: int }  // next state from state 0, 1, 2
 
 pick(t: Next3, s: int) -> int = if s == 0 { t.a } else if s == 1 { t.b } else { t.c };
-compose(f: Next3, g: Next3) -> Next3 =               // f, then g
-  Next3(a: pick(g, f.a), b: pick(g, f.b), c: pick(g, f.c));
+
+compose(f: Next3, g: Next3) -> Next3 = // f, then g
+Next3(a: pick(g, f.a), b: pick(g, f.b), c: pick(g, f.c));
 
 // Transition tables for `"` vs. any non-quote character over states (0, 1, 2).
 quote = Next3(a: 1, b: 2, c: 1);
+
 other = Next3(a: 0, b: 1, c: 0);
+
 idNext3 = Next3(a: 0, b: 1, c: 2);
 
 // Splits line `l` on commas whose preceding quote state (`after[i - 1]`) is not 1 (in quotes).
-fields(l: Utf8String) -> [Utf8String] = {
-  cps   = l::codepoints;
-  after = cps.map(c -> if c == char32("\"") { quote } else { other }).orderedValues.scan(idNext3, compose).map(t -> t.a).orderedValues;
-  sep   = for i -> c in cps { c == char32(",") && (after[i - 1] else (#ioError | #outOfBounds) -> 0) != 1 };   // the state before i
-  cuts  = [-1] ++ (for i -> s in sep where s { i }).orderedValues ++ [cps::len];
-  for k in 0..<cuts::len - 1 { l.sliceCodePoints((cuts[k] else (#ioError | #outOfBounds) -> 0) + 1..<(cuts[k + 1] else (#ioError | #outOfBounds) -> 0)) }   // a string again
-};
+fields(l: Utf8String) -> [Utf8String] {
+  cps = l::codepoints;
+  after = cps
+    .map(c -> if c == char32("\"") { quote } else { other }).orderedValues
+    .scan(idNext3, compose)
+    .map(t -> t.a).orderedValues;
+  sep = for i -> c in cps {
+    c == char32(",") && (after[i - 1] else (#ioError | #outOfBounds) -> 0) != 1
+  };  // the state before i
+  cuts = [-1] ++ for i -> s in sep where s { i }.orderedValues ++ [cps::len];
+  for k in 0..<cuts::len - 1 {
+    l.sliceCodePoints(
+      (cuts[k] else (#ioError | #outOfBounds) -> 0) + 1..<(cuts[k + 1] else (#ioError | #outOfBounds) -> 0),
+    )
+  }  // a string again
+}
 
 main(m: MainArgs) {
-  m.stdout <- m.stdin.map(l -> {
-    fs = fields(l);
-    "${fs::len} ${fs.map(f -> "[${f}]").concat(" ")}"
-  }).orderedValues;
+  m.stdout <- m.stdin.map(
+    l -> {
+      fs = fields(l);
+      "${fs::len} ${fs.map(f -> "[${f}]").concat(" ")}"
+    },
+  ).orderedValues;
 }

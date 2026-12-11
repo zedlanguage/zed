@@ -1,26 +1,41 @@
 // layer L6
-// 27 a parent-chain walk in three spellings that must converge to one plan:
-// plain recursion, a fixpoint loop, and an indexed family of ancestors at
-// distance k (pointer jumping is a valid plan for all three). Each node prints
-// its root and its depth from the three spellings; any disagreement prints
-// MISMATCH. Input lines: "child parent", where parent "-" marks a root.
+// 27 a parent-chain walk in three spellings that must converge to one plan: plain recursion, a fixpoint loop,
+// and an indexed family of ancestors at distance k (pointer jumping is a valid plan for all three). Each node
+// prints its root and its depth from the three spellings; any disagreement prints MISMATCH. Input lines:
+// "child parent", where parent "-" marks a root.
 struct Link { child: Utf8String, parent: Utf8String }
 
 main(m: MainArgs) {
-  links = m.stdin.map(l -> { w = l.split(" "); Link(child: w[0] else (#ioError | #outOfBounds) -> "", parent: w[1] else (#ioError | #outOfBounds) -> "-") }).orderedValues;
-  par   = links.group(e -> e.child).map(g -> (g.first else #none -> Link(child: "", parent: "-")).parent);
-  up(v: Utf8String) -> Utf8String = if (par[v] else #notFound -> "-") == "-" { v } else { par[v] else #notFound -> v };
+  links = m.stdin.map(
+    l -> {
+      w = l.split(" ");
+      Link(
+        child: w[0] else (#ioError | #outOfBounds) -> "",
+        parent: w[1] else (#ioError | #outOfBounds) -> "-",
+      )
+    },
+  ).orderedValues;
+  par = links.group(e -> e.child).map(g -> (g.first else #none -> Link(child: "", parent: "-")).parent);
+  up(v: Utf8String) -> Utf8String = if (par[v] else #notFound -> "-") == "-" { v } else {
+    par[v] else #notFound -> v
+  };
   n = par::card;
 
   rootRec(v: Utf8String) -> Utf8String = if up(v) == v { v } else { rootRec(up(v)) };
   depthRec(v: Utf8String) -> int = if up(v) == v { 0 } else { 1 + depthRec(up(v)) };
 
-  rootLoop(v0: Utf8String) -> Utf8String = loop { initial .v = v0; v' = up(v); until v' == v; }.v;
+  rootLoop(v0: Utf8String) -> Utf8String = loop {
+    initial .v = v0;
+    v' = up(v);
+    until v' == v;
+  }.v;
 
   nodes = par::domain.orderedValues;
   anc[k in 1..=n][i in 0..<n] = up(anc[k - 1][i]) with anc[0][i in 0..<n] = nodes[i] else #outOfBounds -> "";
   rootIdx(idx: int) -> Utf8String = anc[n][idx] else #notFound -> "";
-  depthIdx(idx: int) -> int = (0..<n).where(k -> (anc[k][idx] else #notFound -> "") != (anc[k + 1][idx] else #notFound -> "")).count;
+  depthIdx(idx: int) -> int = (0..<n).where(
+    k -> (anc[k][idx] else #notFound -> "") != (anc[k + 1][idx] else #notFound -> ""),
+  ).count;
 
   m.stdout <- for idx -> v in nodes {
     r = rootRec(v);

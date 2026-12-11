@@ -1,19 +1,20 @@
 // layer L20
-// 30 a tiny client/server app written as one program: the client reads
-// requests, the server unit answers them from its price table. At L24 the
-// compiler splits the program at the keypath cut between `req` and
-// `answer(req)`, so a request crosses to the server and a response back, each
-// as the text its struct grammar serializes to (grammar-serialized boundary).
-// Below L24 the program runs in one process, and the split build must print
-// the same lines; a boundary that loses a field or reorders responses shows.
-// Units: 30-client-server/zed.manifest marks the package root, so `api` is
-// api.zed and `server` is server.zed beside this file.
+// 30 a tiny client/server app written as one program: the client reads requests, the server unit answers them
+// from its price table. At L24 the compiler splits the program at the keypath cut between `req` and
+// `answer(req)`, so a request crosses to the server and a response back, each as the text its struct grammar
+// serializes to (grammar-serialized boundary). Below L24 the program runs in one process, and the split build
+// must print the same lines; a boundary that loses a field or reorders responses shows. Units:
+// 30-client-server/zed.manifest marks the package root, so `api` is api.zed and `server` is server.zed beside
+// this file.
 import api.{Request};
+
 import server.{answer};
 
 main(m: MainArgs) {
-  m.stdout <- m.stdin.map(l -> match Request.parseText(l) {
-    #syntaxError(pos:) -> "bad request at ${pos}",
-    req -> answer(req).serializeText,
-  });
+  m.stdout <- m.stdin.map(
+    l -> match Request.parseText(l) {
+      #syntaxError(pos:) -> "bad request at ${pos}",
+      req -> answer(req).serializeText,
+    },
+  );
 }

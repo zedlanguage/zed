@@ -1,16 +1,17 @@
 // layer L3
-// 09 string equality against a canonical form: two names are the same when
-// they agree after case folding and removing hyphens and spaces. The canonical
-// forms are never needed as strings, so the plan must compare them as streams
-// (fused, early exit at the first difference) without building either one.
-// Input lines: two names separated by " | ".
+// 09 string equality against a canonical form: two names are the same when they agree after case folding and
+// removing hyphens and spaces. The canonical forms are never needed as strings, so the plan must compare them
+// as streams (fused, early exit at the first difference) without building either one. Input lines: two names
+// separated by " | ".
 canon(s: Utf8String) -> Utf8String = s.lower.split("-").concat("").split(" ").concat("");
 
 main(m: MainArgs) {
-  m.stdout <- m.stdin.map(l -> {
-    parts = l.split(" | ");
-    a = parts[0] else (#ioError | #outOfBounds) -> "";
-    b = parts[1] else (#ioError | #outOfBounds) -> "";
-    if canon(a) == canon(b) { "same: ${a} | ${b}" } else { "different: ${a} | ${b}" }
-  }).orderedValues;
+  m.stdout <- m.stdin.map(
+    l -> {
+      parts = l.split(" | ");
+      a = parts[0] else (#ioError | #outOfBounds) -> "";
+      b = parts[1] else (#ioError | #outOfBounds) -> "";
+      if canon(a) == canon(b) { "same: ${a} | ${b}" } else { "different: ${a} | ${b}" }
+    },
+  ).orderedValues;
 }

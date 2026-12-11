@@ -1,18 +1,20 @@
 // layer L7
-// 18 windowed word frequency over a socket: each message "t word word ..."
-// arrives on the stream port `sock`; per tumbling window of 5 time units the
-// program prints each word's count (case folded, in word order). A window's
-// counts are final only when the frontier passes the window's end, so a
-// window's line must come out then: not before (it would miss words), and not
-// only when the socket closes (frontier completion). The test harness feeds
-// `sock` from 18-socket-wordfreq.in in arrival order. `.window` as in 17.
+// 18 windowed word frequency over a socket: each message "t word word ..." arrives on the stream port `sock`;
+// per tumbling window of 5 time units the program prints each word's count (case folded, in word order). A
+// window's counts are final only when the frontier passes the window's end, so a window's line must come out
+// then: not before (it would miss words), and not only when the socket closes (frontier completion). The test
+// harness feeds `sock` from 18-socket-wordfreq.in in arrival order. `.window` as in 17.
 sock: Stream(Utf8String);
 
 main(m: MainArgs) {
-  msgs = sock.map(l -> {
-    w = l.split(" ");
-    (int(w[0] else #outOfBounds -> "") else #invalid -> -1, w.drop(1))
-  }).where(msg -> msg[0] >= 0);
+  msgs = sock
+    .map(
+      l -> {
+        w = l.split(" ");
+        (int(w[0] else #outOfBounds -> "") else #invalid -> -1, w.drop(1))
+      },
+    )
+    .where(msg -> msg[0] >= 0);
   wins = msgs.window(width: 5, time: msg -> msg[0]);
   m.stdout <- for w -> win in wins {
     counts = win.flatMap(msg -> msg[1]).where(x -> x != "").group(x -> x.lower).map(g -> g.count);

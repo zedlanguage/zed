@@ -1,31 +1,35 @@
 // layer L6
-// 24 prefix sum plus binary search: the first line holds nonnegative weights;
-// each later line is a query q, answered with the least index i whose
-// cumulative weight cumul[i] exceeds q (weighted sampling by inversion), or
-// "none" when q is at least the total. cumul is an indexed family over the rank
-// domain of the weights with the sentinel cumul[-1] = 0; the search keeps the
-// invariant cumul[lo] <= q < cumul[hi] with the sentinels lo = -1 and
-// hi = n (treated as +infinity), so an off-by-one in either sentinel or in the
-// rank domain shows in the answers (zero weights make ties).
+// 24 prefix sum plus binary search: the first line holds nonnegative weights; each later line is a query q,
+// answered with the least index i whose cumulative weight cumul[i] exceeds q (weighted sampling by
+// inversion), or "none" when q is at least the total. cumul is an indexed family over the rank domain of the
+// weights with the sentinel cumul[-1] = 0; the search keeps the invariant cumul[lo] <= q < cumul[hi] with the
+// sentinels lo = -1 and hi = n (treated as +infinity), so an off-by-one in either sentinel or in the rank
+// domain shows in the answers (zero weights make ties).
 struct Range { lo: int, hi: int }
 
 main(m: MainArgs) {
-  w = (m.stdin[0] else (#ioError | #outOfBounds) -> "").split(" ").map(s -> int(s) else #invalid -> 0).orderedValues;
+  w = (m.stdin[0] else (#ioError | #outOfBounds) -> "")
+    .split(" ")
+    .map(s -> int(s) else #invalid -> 0).orderedValues;
   n = w::len;
   cumul[i in 0..<n] = cumul[i - 1] + (w[i] else #outOfBounds -> 0) with cumul[-1] = 0;
   total = cumul[n - 1] else (#notFound | #outOfBounds) -> 0;
-  below(q: int, i: int) -> bool = i < 0 || (i < n && (cumul[i] else (#notFound | #outOfBounds) -> 0) <= q);
-  half(q: int, r: Range) -> Range = {
+  below(q: int, i: int) -> bool = i < 0 || i < n && (cumul[i] else (#notFound | #outOfBounds) -> 0) <= q;
+  half(q: int, r: Range) -> Range {
     mid = (r.lo + r.hi) div 2;
     if below(q, mid) { Range(lo: mid, hi: r.hi) } else { Range(lo: r.lo, hi: mid) }
-  };
+  }
   search(q: int) -> int = loop {
     initial .r = Range(lo: -1, hi: n);
     r' = half(q, r);
     while r.hi - r.lo > 1;
   }.r.hi;
-  m.stdout <- m.stdin.drop(1).map(l -> {
-    q = int(l) else (#invalid | #ioError) -> 0;
-    if q >= total { "${q} none" } else { "${q} ${search(q)}" }
-  }).orderedValues;
+  m.stdout <- m.stdin
+    .drop(1)
+    .map(
+      l -> {
+        q = int(l) else (#invalid | #ioError) -> 0;
+        if q >= total { "${q} none" } else { "${q} ${search(q)}" }
+      },
+    ).orderedValues;
 }

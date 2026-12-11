@@ -1,34 +1,32 @@
 // layer L6
-// 03 edit distance (Levenshtein), written top-down as a plain recursion that
-// the compiler must memoize (memo-pull), and bottom-up as an indexed family
-// whose dependencies give an anti-diagonal wavefront. The two must converge
-// and print the same number; an unmemoized top-down plan is exponential.
-// Substitution cost (0 if characters match, 1 otherwise) for 1-based prefix lengths i, j.
-cost(a: [char32], b: [char32], i: int, j: int) -> int =
-  if (a[i - 1] else #outOfBounds -> 0) == (b[j - 1] else #outOfBounds -> 0) { 0 } else { 1 };
+// 03 edit distance (Levenshtein), written top-down as a plain recursion that the compiler must memoize
+// (memo-pull), and bottom-up as an indexed family whose dependencies give an anti-diagonal wavefront. The two
+// must converge and print the same number; an unmemoized top-down plan is exponential. Substitution cost (0
+// if characters match, 1 otherwise) for 1-based prefix lengths i, j.
+cost(a: [char32], b: [char32], i: int, j: int) -> int = if (a[i - 1] else #outOfBounds -> 0)
+  == (b[j - 1] else #outOfBounds -> 0) { 0 } else { 1 };
 
 // Recursive Levenshtein distance over prefixes a[0..<i], b[0..<j] (memoized by planner).
-topDown(a: Utf8String, b: Utf8String) -> int = {
+topDown(a: Utf8String, b: Utf8String) -> int {
   ac = a::codepoints;
   bc = b::codepoints;
-  go(i: int, j: int) -> int =
-    if i <= 0 { j }
-    else if j <= 0 { i }
-    else { min(min(go(i - 1, j) + 1, go(i, j - 1) + 1), go(i - 1, j - 1) + cost(ac, bc, i, j)) };
+  go(i: int, j: int) -> int = if i <= 0 { j } else if j <= 0 { i } else {
+    min(min(go(i - 1, j) + 1, go(i, j - 1) + 1), go(i - 1, j - 1) + cost(ac, bc, i, j))
+  };
   go(ac::len, bc::len)
-};
+}
 
 // Indexed-family Levenshtein table scheduled along anti-diagonals of (i, j).
-bottomUp(a: Utf8String, b: Utf8String) -> int = {
+bottomUp(a: Utf8String, b: Utf8String) -> int {
   ac = a::codepoints;
   bc = b::codepoints;
   m = ac::len;
   n = bc::len;
-  d[i in 1..=m][j in 1..=n] =
-    min(min(d[i - 1][j] + 1, d[i][j - 1] + 1), d[i - 1][j - 1] + cost(ac, bc, i, j))
-    with d[0][j in 0..=n] = j, d[i in 1..=m][0] = i;
+  d[i in 1..=m][j in 1..=n] = min(min(d[i - 1][j] + 1, d[i][j - 1] + 1), d[i - 1][j - 1] + cost(ac, bc, i, j))
+    with d[0][j in 0..=n] = j,
+    d[i in 1..=m][0] = i;
   d[m][n] else #notFound -> 0
-};
+}
 
 main(m: MainArgs) {
   m.stdout <- for l in m.stdin {

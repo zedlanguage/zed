@@ -1,37 +1,37 @@
 // layer L6
-// 31 a tiny typechecker, shaped like the compiler: declarations "name = rpn",
-// where the right side is in postfix (integers, true, false, names, and the
-// operators +, == and ? (if: cond then else)). The checker
-//  1. builds the symbol table as `group` by name followed by a
-//     singleton-or-#collision fold (the checked form that a sub-proof
-//     @injective elaborates to, written out, since a bare unwitnessed rekey
-//     is rejected); each #collision is a diagnostic;
-//  2. makes two passes over the recursive union Expr: free names (unbound
-//     names are diagnostics) and type inference;
-//  3. runs inference as one fix over the lattice #unknown < #int, #bool <
-//     #error, so declarations may come in any order, and a cycle stays
-//     #unknown (a diagnostic);
-//  4. keys every diagnostic by its fact address in the checked program, (the
-//     declaration's line, the check's name), and prints them in that order.
-// Units: 31-typechecker/zed.manifest marks the package root, so `ast` is
-// ast.zed and `check` is check.zed beside this file.
+// 31 a tiny typechecker, shaped like the compiler: declarations "name = rpn", where the right side is in
+// postfix (integers, true, false, names, and the operators +, == and ? (if: cond then else)). The checker
+//  1. builds the symbol table as `group` by name followed by a singleton-or-#collision fold (the checked form
+//     that a sub-proof @injective elaborates to, written out, since a bare unwitnessed rekey is rejected);
+//     each #collision is a diagnostic;
+//  2. makes two passes over the recursive union Expr: free names (unbound names are diagnostics) and type
+//     inference;
+//  3. runs inference as one fix over the lattice #unknown < #int, #bool < #error, so declarations may come in
+//     any order, and a cycle stays #unknown (a diagnostic);
+//  4. keys every diagnostic by its fact address in the checked program, (the declaration's line, the check's
+//     name), and prints them in that order. Units: 31-typechecker/zed.manifest marks the package root, so
+//     `ast` is ast.zed and `check` is check.zed beside this file.
 import ast.{Decl, parseDecl};
+
 import check.{Ty, fv, infer, tyName};
 
 type SymEntry = #none | #one(decl: Decl) | #collision(first: int, again: [int]);
 
 // Collapses grouped same-name declarations into `#one` or `#collision(first:, again:)`.
-symbol(g: Map(int, Decl)) -> SymEntry = g.foldl(#none, (acc: SymEntry, d: Decl) -> match acc {
-  #none -> #one(decl: d),
-  #one(decl:) -> #collision(first: decl.line, again: [d.line]),
-  #collision(first:, again:) -> #collision(first:, again: again ++ [d.line]),
-});
+symbol(g: Map(int, Decl)) -> SymEntry = g.foldl(
+  #none,
+  (acc: SymEntry, d: Decl) -> match acc {
+    #none -> #one(decl: d),
+    #one(decl:) -> #collision(first: decl.line, again: [d.line]),
+    #collision(first:, again:) -> #collision(first:, again: again ++ [d.line]),
+  },
+);
 
 note(cond: bool, msg: Utf8String) -> [Utf8String] = if cond { [msg] } else { [] };
 
 main(m: MainArgs) {
   decls = for i -> l in m.stdin { parseDecl(i + 1, l) };
-  syms  = decls.group(d -> d.name).map(g -> symbol(g));
+  syms = decls.group(d -> d.name).map(g -> symbol(g));
 
   ty = loop {
     initial .ty: Map(Utf8String, Ty) = syms.map(s -> #unknown);
@@ -43,22 +43,37 @@ main(m: MainArgs) {
   clean(x: Utf8String) -> bool = bound(x) && (ty[x] else #notFound -> #error) != #error;
 
   // Suppresses cascading `typ` errors when any referenced name is unbound or errored.
-  diagsOf(d: Decl) -> [Utf8String] = {
-    s    = syms[d.name];
+  diagsOf(d: Decl) -> [Utf8String] {
+    s = syms[d.name];
     mine = match s { #one(decl:) -> decl.line == d.line, _ -> false };
-    dup  = match s {
-      #collision(first:, again: _) -> note(d.line != first, "line ${d.line}: duplicate ${d.name} (first at line ${first})"),
+    dup = match s {
+      #collision(first:, again: _) -> note(
+        d.line != first,
+        "line ${d.line}: duplicate ${d.name} (first at line ${first})",
+      ),
       _ -> [],
     };
     names = fv(d.expr);
-    ub    = names.where(x -> syms[x] is #notFound);
-    cyc   = note(mine && (ty[d.name] else #notFound -> #error) == #unknown, "line ${d.line}: ${d.name} is cyclic");
-    mal   = note(d.expr == #bad, "line ${d.line}: malformed ${d.name}");
-    typ   = note(mine && d.expr != #bad && (ty[d.name] else #notFound -> #error) == #error && names.where(x -> clean(x) == false).count == 0,
-                 "line ${d.line}: type error in ${d.name}");
-    unb   = note(ub.count > 0, "line ${d.line}: unbound ${ub.concat(", ")}");
-    cyc ++ dup ++ mal ++ typ ++ unb       // the check names in code-point order: cyclic, duplicate, malformed, type, unbound
-  };
+    ub = names.where(x -> syms[x] is #notFound);
+    cyc = note(
+      mine && (ty[d.name] else #notFound -> #error) == #unknown,
+      "line ${d.line}: ${d.name} is cyclic",
+    );
+    mal = note(d.expr == #bad, "line ${d.line}: malformed ${d.name}");
+    typ = note(
+      mine
+        && d.expr != #bad
+        && (ty[d.name] else #notFound -> #error) == #error
+        && names.where(x -> clean(x) == false).count == 0,
+      "line ${d.line}: type error in ${d.name}",
+    );
+    unb = note(ub.count > 0, "line ${d.line}: unbound ${ub.concat(", ")}");
+    cyc
+      ++ dup
+      ++ mal
+      ++ typ
+      ++ unb  // the check names in code-point order: cyclic, duplicate, malformed, type, unbound
+  }
 
   typings = for n -> _ in syms { "${n} : ${tyName(ty[n] else #notFound -> #error)}" };
   m.stdout <- typings.orderedValues ++ decls.flatMap(d -> diagsOf(d)).orderedValues;

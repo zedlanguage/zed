@@ -1,8 +1,12 @@
-// unit regex (10-regex-matcher/regex.zed): regular expressions and a matcher
-// by Brzozowski derivatives. Characters are char32 values, the code points of
-// the string matched, compared in code-point order.
-type Re = #void | #eps | #lit(c: char32) | #range(lo: char32, hi: char32)
-        | #seq(a: Re, b: Re) | #alt(a: Re, b: Re) | #star(r: Re);
+// unit regex (10-regex-matcher/regex.zed): regular expressions and a matcher by Brzozowski derivatives.
+// Characters are char32 values, the code points of the string matched, compared in code-point order.
+type Re = #void
+  | #eps
+  | #lit(c: char32)
+  | #range(lo: char32, hi: char32)
+  | #seq(a: Re, b: Re)
+  | #alt(a: Re, b: Re)
+  | #star(r: Re);
 
 // True iff `re` accepts the empty string.
 nullable(re: Re) -> bool = match re {
@@ -21,8 +25,9 @@ deriv(re: Re, ch: char32) -> Re = match re {
   #eps -> #void,
   #lit(c:) -> if c == ch { #eps } else { #void },
   #range(lo:, hi:) -> if lo <= ch && ch <= hi { #eps } else { #void },
-  #seq(a:, b:) -> if nullable(a) { #alt(a: #seq(a: deriv(a, ch), b:), b: deriv(b, ch)) }
-                  else { #seq(a: deriv(a, ch), b:) },
+  #seq(a:, b:) -> if nullable(a) { #alt(a: #seq(a: deriv(a, ch), b:), b: deriv(b, ch)) } else {
+    #seq(a: deriv(a, ch), b:)
+  },
   #alt(a:, b:) -> #alt(a: deriv(a, ch), b: deriv(b, ch)),
   #star(r:) -> #seq(a: deriv(r, ch), b: #star(r:)),
 };

@@ -1,12 +1,10 @@
 // layer L6
-// 28 a precedence-climbing evaluator as a loop over tokens with operand and
-// operator stacks. Operators + - * ^ (^ right associative, binding tightest);
-// all arithmetic wraps modulo 65536 with Euclidean mod, so a negative
-// intermediate wraps to a nonnegative value (a truncating mod prints a
-// negative number). The loop runs for t in 0..=toks::len: steps 0..<len push
-// tokens and step len flushes the operator stack, so the end test is
-// inclusive; an exclusive test leaves operators unapplied.
-// Input: one expression per line, tokens separated by single spaces.
+// 28 a precedence-climbing evaluator as a loop over tokens with operand and operator stacks. Operators + - *
+// ^ (^ right associative, binding tightest); all arithmetic wraps modulo 65536 with Euclidean mod, so a
+// negative intermediate wraps to a nonnegative value (a truncating mod prints a negative number). The loop
+// runs for t in 0..=toks::len: steps 0..<len push tokens and step len flushes the operator stack, so the end
+// test is inclusive; an exclusive test leaves operators unapplied. Input: one expression per line, tokens
+// separated by single spaces.
 struct Stacks { vals: [int], ops: [Utf8String] }
 
 wrap(x: int) -> int = x mod 65536;
@@ -18,32 +16,34 @@ isOp(tok: Utf8String) -> bool = tok == "+" || tok == "-" || tok == "*" || tok ==
 pow(a: int, b: int) -> int = if b <= 0 { 1 } else { wrap(a * pow(a, b - 1)) };
 
 apply(o: Utf8String, a: int, b: int) -> int = wrap(
-  if o == "+" { a + b } else if o == "-" { a - b } else if o == "*" { a * b } else { pow(a, b) });
+  if o == "+" { a + b } else if o == "-" { a - b } else if o == "*" { a * b } else { pow(a, b) },
+);
 
 // Pops the top operator and its two operands, pushing the mod-65536 wrapped result.
-reduce1(s: Stacks) -> Stacks = {
+reduce1(s: Stacks) -> Stacks {
   b = s.vals.last else #none -> 0;
   a = s.vals[s.vals::len - 2] else #outOfBounds -> 0;
   o = s.ops.last else #none -> "+";
   Stacks(vals: s.vals.take(s.vals::len - 2) ++ [apply(o, a, b)], ops: s.ops.take(s.ops::len - 1))
-};
+}
 
 // Left-associative ops pop on `>=` precedence; right-associative `^` pops only on `>`.
-pops(s: Stacks, o: Utf8String) -> bool =
-  if s.ops::len == 0 { false }
-  else if prec(s.ops.last else #none -> "+") > prec(o) { true }
-  else { prec(s.ops.last else #none -> "+") == prec(o) && o != "^" };
+pops(s: Stacks, o: Utf8String) -> bool = if s.ops::len == 0 { false } else if prec(
+  s.ops.last else #none -> "+",
+)
+  > prec(o) { true } else { prec(s.ops.last else #none -> "+") == prec(o) && o != "^" };
 
 reduceFor(s: Stacks, o: Utf8String) -> Stacks = if pops(s, o) { reduceFor(reduce1(s), o) } else { s };
 
 flush(s: Stacks) -> Stacks = if s.ops::len == 0 { s } else { flush(reduce1(s)) };
 
-step(s: Stacks, tok: Utf8String) -> Stacks =
-  if isOp(tok) { r = reduceFor(s, tok); Stacks(vals: r.vals, ops: r.ops ++ [tok]) }
-  else { Stacks(vals: s.vals ++ [wrap(int(tok) else #invalid -> 0)], ops: s.ops) };
+step(s: Stacks, tok: Utf8String) -> Stacks = if isOp(tok) {
+  r = reduceFor(s, tok);
+  Stacks(vals: r.vals, ops: r.ops ++ [tok])
+} else { Stacks(vals: s.vals ++ [wrap(int(tok) else #invalid -> 0)], ops: s.ops) };
 
 // Runs `t in 0..=toks::len` so the final step `t == toks::len` flushes pending operators.
-evalLine(l: Utf8String) -> int = {
+evalLine(l: Utf8String) -> int {
   toks = l.split(" ");
   run = loop t {
     initial .s = Stacks(vals: [], ops: []);
@@ -51,7 +51,7 @@ evalLine(l: Utf8String) -> int = {
     while t <= toks::len;
   };
   run.s.vals.first else (#ioError | #none) -> 0
-};
+}
 
 main(m: MainArgs) {
   m.stdout <- m.stdin.map(l -> "${l} = ${evalLine(l)}").orderedValues;

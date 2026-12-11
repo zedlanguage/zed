@@ -1,13 +1,19 @@
 // layer L5
-// 22 top-K by score: the three highest scores, ties broken by name. `.take(3)`
-// after `.sort(...)` lets the planner keep only a 3-entry heap instead of
-// sorting everything (sort pruning); a pruned plan that keeps the wrong
-// entries on a tie, or drops the tie order, prints a different list.
-// Input lines: "name score".
+// 22 top-K by score: the three highest scores, ties broken by name. `.take(3)` after `.sort(...)` lets the
+// planner keep only a 3-entry heap instead of sorting everything (sort pruning); a pruned plan that keeps the
+// wrong entries on a tie, or drops the tie order, prints a different list. Input lines: "name score".
 struct Entry { name: Utf8String, score: int }
 
 main(m: MainArgs) {
-  es  = m.stdin.map(l -> { w = l.split(" "); Entry(name: w[0] else (#ioError | #outOfBounds) -> "", score: int(w[1] else (#ioError | #outOfBounds) -> "") else #invalid -> 0) }).orderedValues;
+  es = m.stdin.map(
+    l -> {
+      w = l.split(" ");
+      Entry(
+        name: w[0] else (#ioError | #outOfBounds) -> "",
+        score: int(w[1] else (#ioError | #outOfBounds) -> "") else #invalid -> 0,
+      )
+    },
+  ).orderedValues;
   top = es.sortBy(e -> (-e.score, e.name)).take(3);
   m.stdout <- for i -> e in top { "${i + 1} ${e.name} ${e.score}" };
 }

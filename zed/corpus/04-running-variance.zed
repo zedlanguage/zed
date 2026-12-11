@@ -1,12 +1,11 @@
 // layer L5
-// 04 running variance: after each input value, the mean and the population
-// variance of the values so far, from three prefix sums (count, sum, sum of
-// squares). Tupling synthesis must fuse the three scans into one scan over a
-// triple; each float `+` scan entry is the canonical-tree sum of the values so
-// far (sec:reduction), so the printed digits do not depend on the plan.
+// 04 running variance: after each input value, the mean and the population variance of the values so far,
+// from three prefix sums (count, sum, sum of squares). Tupling synthesis must fuse the three scans into one
+// scan over a triple; each float `+` scan entry is the canonical-tree sum of the values so far
+// (sec:reduction), so the printed digits do not depend on the plan.
 main(m: MainArgs) {
   xs = m.stdin.map(l -> f64(l) else (#invalid | #ioError) -> 0.0).orderedValues;
-  n  = xs.map(x -> 1.0).orderedValues.scan((+));
+  n = xs.map(x -> 1.0).orderedValues.scan((+));
   s1 = xs.scan((+));
   s2 = xs.map(x -> x * x).orderedValues.scan((+));
   m.stdout <- for i -> x in xs {

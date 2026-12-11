@@ -1,20 +1,25 @@
 // layer L7
-// 16 a reactive game tick: input events "tick player dx" move players along a
-// track 0..=10. Events of one tick coalesce: the keyed pushes into `moves` are
-// summed per player and tick by the declared reducer, and each tick (one
-// generation) applies the coalesced move once, clamped to the track. Applying
-// the events one by one instead clamps in between and prints other positions.
+// 16 a reactive game tick: input events "tick player dx" move players along a track 0..=10. Events of one
+// tick coalesce: the keyed pushes into `moves` are summed per player and tick by the declared reducer, and
+// each tick (one generation) applies the coalesced move once, clamped to the track. Applying the events one
+// by one instead clamps in between and prints other positions.
 struct Ev { tick: int, player: Utf8String, dx: int }
 
-parse(l: Utf8String) -> Ev = {
+parse(l: Utf8String) -> Ev {
   w = l.split(" ");
-  Ev(tick: int(w[0] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0, player: w[1] else (#badEncoding | #ioError | #outOfBounds) -> "", dx: int(w[2] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0)
-};
+  Ev(
+    tick: int(w[0] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0,
+    player: w[1] else (#badEncoding | #ioError | #outOfBounds) -> "",
+    dx: int(w[2] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0,
+  )
+}
 
 main(m: MainArgs) {
   evs = m.stdin.map(l -> parse(l));
   moves: int ->? Utf8String ->? int with reducer((+));
-  for e in evs { moves[e.tick][e.player] <- e.dx; };
+  for e in evs {
+    moves[e.tick][e.player] <- e.dx;
+  };
   players = evs.group(e -> e.player);
   last = evs.map(e -> e.tick) >< max else #empty -> -1;
   game = loop t {
