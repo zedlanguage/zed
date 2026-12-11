@@ -1,0 +1,290 @@
+//! Strictly iterative Low-ZIR lowering for `for` comprehensions (`lo..<hi`, `lo..=hi`, `[T]`, `Bytes`,
+//! `i -> x` key-value generators, optional `where` filter guard, and multi-generator nesting) in
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Emits reducible RPO SSA loops collecting results into a persistent `[T]`
+//! array matching host `zed-kernel` bit-for-bit.
+
+import inst.{CC_L, CC_LE};
+
+import intern.interner.{interner_resolve_or_empty};
+
+import ir.{IR_ADD, IR_CMP, IR_SUB, TY_I64};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{ExprFor, ForGen};
+
+import stage1_driver.ir_build.{
+  irb_block_param,
+  irb_const_i64,
+  irb_emit,
+  irb_emit_br_placeholder,
+  irb_emit_jmp_placeholder,
+  irb_load_i64,
+  irb_open_block,
+  irb_patch_br_else,
+  irb_patch_jmp_phi,
+};
+
+import stage1_driver.lower_box.{box_val_to_word, emit_rt_call, unbox_word_to_val, val_type_of};
+
+import stage1_driver.lower_frames.{Emit, ForActiveLoop, ForFrame, LowerFrame, LowerRo, LowerVal, Machine};
+
+import stage1_driver.lower_util.{expect_bool_vreg, expect_int_vreg, pop_val};
+
+import stage1_driver.s1_types.{S1Type};
+
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+/// Refines `#any` element type [old_ty] using [got_ty] on first pushed element.
+local refine_for_elem(old_ty: S1Type, got_ty: S1Type) -> S1Type = match old_ty {
+  #any -> got_ty,
+  _ -> old_ty,
+};
+
+/// Binds one `BindTarget` (`#name(sym)` or `#wild`) to [lv] inside [env].
+local bind_for_target(ro: LowerRo, env: Map(Utf8String, LowerVal), bt: BindTarget, lv: LowerVal) -> Map(
+  Utf8String,
+  LowerVal,
+) = match bt { #wild -> env, #name(sym) -> env.set(interner_resolve_or_empty(ro.it, sym), lv) };
+
+/// Binds 1-binder (`v`) or 2-binder (`k -> v`) generator targets into [env].
+local bind_for_gen_targets(
+  ro: LowerRo,
+  env: Map(Utf8String, LowerVal),
+  bs: [BindTarget],
+  key_lv: LowerVal,
+  val_lv: LowerVal,
+) -> Map(Utf8String, LowerVal) | CompileErr = if bs.len == 1 {
+  bind_for_target(ro, env, bs[0] else #outOfBounds -> #wild, val_lv)
+} else if bs.len == 2 {
+  e1 = bind_for_target(ro, env, bs[0] else #outOfBounds -> #wild, key_lv);
+  bind_for_target(ro, e1, bs[1] else #outOfBounds -> #wild, val_lv)
+} else { err_check("`for` generator expects 1 or 2 binders") };
+
+/// Initializes a `for` comprehension by allocating an empty result array and scheduling generator `0`.
+start_lower_for(ro: LowerRo, m: Machine, ef: ExprFor) -> Machine {
+  (em1, acc0) = emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), "s1_arr_empty", []);
+  fr = ForFrame(
+    gens: ef.gens,
+    gen_idx: 0,
+    guard: ef.guard,
+    body: ef.body,
+    outer_env: m.st.env,
+    cur_acc: acc0,
+    elem_ty: #any,
+    loops: [],
+    guard_br: -1,
+    guard_pre_acc: -1,
+  );
+  m with { st = m.st with { b = em1.b, exts = em1.exts }, frames = m.frames.push(#forGen(fr)) }
+}
+
+/// Schedules the next generator in [fr], or schedules the `where` guard / comprehension body when all
+/// generators are open.
+local step_for_gen(ro: LowerRo, m: Machine, fr: ForFrame) -> Machine | CompileErr = if fr.gen_idx
+  >= fr.gens.len {
+  match fr.guard {
+    #none -> m with { frames = m.frames.push(#forBodyDone(fr)).push(#eval(fr.body, false)) },
+    geid -> m with { frames = m.frames.push(#forGuardDone(fr)).push(#eval(geid, false)) },
+  }
+} else {
+  match fr.gens[fr.gen_idx] {
+    #outOfBounds -> err_lower("for generator out of bounds"),
+    gen -> match arena_expr(ro.arena, gen.iter) {
+      #range(rg) -> match rg.end {
+        #none -> err_check("open range `lo..` cannot be iterated in `for` comprehension"),
+        hi_eid -> {
+          is_inc = match rg.kind { #through -> true, _ -> false };
+          m with {
+            frames = m.frames.push(#forRangeLo(fr, gen.binders, is_inc, hi_eid)).push(#eval(rg.start, false)),
+          }
+        },
+      },
+      _ -> m with { frames = m.frames.push(#forIterVal(fr, gen.binders)).push(#eval(gen.iter, false)) },
+    },
+  }
+};
+
+/// Completes a range generator `lo..<hi` or `lo..=hi` header and opens its body block.
+local step_for_range_hi(
+  ro: LowerRo,
+  m: Machine,
+  fr: ForFrame,
+  binders: [BindTarget],
+  is_inc: bool,
+  v_lo: int,
+) -> Machine | CompileErr = match pop_val(m) {
+  #err(e) -> #err(e),
+  (vs, hi_lv) -> match expect_int_vreg(hi_lv, "for range upper bound") {
+    #err(e) -> #err(e),
+    v_hi -> {
+      (b1, entry_j) = irb_emit_jmp_placeholder(m.st.b);
+      (b2, hdr_blk) = irb_open_block(b1);
+      (b3, cur_i) = irb_block_param(b2);
+      (b4, hdr_acc) = irb_block_param(b3);
+      b5 = irb_patch_jmp_phi(b4, entry_j, hdr_blk, [cur_i, hdr_acc], [v_lo, fr.cur_acc]);
+      (b6, cond_v) = irb_emit(b5, IR_CMP, TY_I64, cur_i, v_hi, if is_inc then CC_LE else CC_L, 0, 0);
+      body_blk = b6.block_start.len;
+      (b7, while_br) = irb_emit_br_placeholder(b6, cond_v, body_blk);
+      (b8, _bb) = irb_open_block(b7);
+      (b9, key_lv) = if binders.len == 2 {
+        (bs, rel_i) = irb_emit(b8, IR_SUB, TY_I64, cur_i, v_lo, 0, 0, 0);
+        (bs, #val(rel_i, #int))
+      } else { (b8, #val(cur_i, #int)) };
+      match bind_for_gen_targets(ro, m.st.env, binders, key_lv, #val(cur_i, #int)) {
+        #err(e) -> #err(e),
+        env2 -> {
+          al = ForActiveLoop(hdr_blk:, hdr_idx: cur_i, hdr_acc:, while_br:);
+          fr2 = fr with { gen_idx = fr.gen_idx + 1, cur_acc = hdr_acc, loops = fr.loops.push(al) };
+          m with { st = m.st with { b = b9, env = env2 }, vals = vs, frames = m.frames.push(#forGen(fr2)) }
+        },
+      }
+    },
+  },
+};
+
+/// Completes a collection generator (`[T]` array or `Bytes`) header and opens its body block.
+local step_for_iter_val(ro: LowerRo, m: Machine, fr: ForFrame, binders: [BindTarget]) -> Machine
+  | CompileErr = match pop_val(m) {
+  #err(e) -> #err(e),
+  (vs, iter_lv) -> {
+    info = match iter_lv {
+      #arr(ptr, ety, _) -> (ptr, ety, false),
+      #val(ptr, ty) -> match ty {
+        #bytes -> (ptr, #int, true),
+        _ -> err_check("`for` iterator must be range `lo..<hi`/`lo..=hi`, `[T]`, or `Bytes`"),
+      },
+      _ -> err_check("`for` iterator must be range `lo..<hi`/`lo..=hi`, `[T]`, or `Bytes`"),
+    };
+    match info {
+      #err(e) -> #err(e),
+      (ptr, ety, is_bytes) -> {
+        fn_cnt = ro.mod_env.fns.len;
+        (b0, len_v) = irb_load_i64(m.st.b, ptr, 0);
+        (b1, z0) = irb_const_i64(b0, 0);
+        (b2, entry_j) = irb_emit_jmp_placeholder(b1);
+        (b3, hdr_blk) = irb_open_block(b2);
+        (b4, cur_i) = irb_block_param(b3);
+        (b5, hdr_acc) = irb_block_param(b4);
+        b6 = irb_patch_jmp_phi(b5, entry_j, hdr_blk, [cur_i, hdr_acc], [z0, fr.cur_acc]);
+        (b7, cond_v) = irb_emit(b6, IR_CMP, TY_I64, cur_i, len_v, CC_L, 0, 0);
+        body_blk = b7.block_start.len;
+        (b8, while_br) = irb_emit_br_placeholder(b7, cond_v, body_blk);
+        (b9, _bb) = irb_open_block(b8);
+        em0 = Emit(b: b9, exts: m.st.exts);
+        (em_el, elem_lv) = if is_bytes {
+          (em1, bv) = emit_rt_call(fn_cnt, em0, "s1_str_byte_at_unchecked", [ptr, cur_i]);
+          (em1, #val(bv, #int))
+        } else {
+          (em1, wv) = emit_rt_call(fn_cnt, em0, "s1_arr_get_unchecked", [ptr, cur_i]);
+          unbox_word_to_val(ro.mod_env, em1, wv, ety)
+        };
+        match bind_for_gen_targets(ro, m.st.env, binders, #val(cur_i, #int), elem_lv) {
+          #err(e) -> #err(e),
+          env2 -> {
+            al = ForActiveLoop(hdr_blk:, hdr_idx: cur_i, hdr_acc:, while_br:);
+            fr2 = fr with { gen_idx = fr.gen_idx + 1, cur_acc = hdr_acc, loops = fr.loops.push(al) };
+            m with {
+              st = m.st with { b = em_el.b, exts = em_el.exts, env = env2 },
+              vals = vs,
+              frames = m.frames.push(#forGen(fr2)),
+            }
+          },
+        }
+      },
+    }
+  },
+};
+
+/// Completes the comprehension body, closes optional `where` guard join, unwinds all nested generator loops,
+/// restores `outer_env`, and pushes the resulting `[T]` array.
+local step_for_body_done(ro: LowerRo, m: Machine, fr: ForFrame) -> Machine | CompileErr = match pop_val(m) {
+  #err(e) -> #err(e),
+  (vs, body_lv) -> {
+    fn_cnt = ro.mod_env.fns.len;
+    elem_ty2 = refine_for_elem(fr.elem_ty, val_type_of(body_lv));
+    match box_val_to_word(fn_cnt, Emit(b: m.st.b, exts: m.st.exts), body_lv) {
+      #err(e) -> #err(e),
+      (em1, wv) -> {
+        (em2, pushed_acc) = emit_rt_call(fn_cnt, em1, "zed_s1_arr_push", [fr.cur_acc, wv]);
+        (b_ag, after_acc) = if fr.guard_br >= 0 {
+          (ba1, j_do) = irb_emit_jmp_placeholder(em2.b);
+          skip_blk = ba1.block_start.len;
+          ba2 = irb_patch_br_else(ba1, fr.guard_br, skip_blk);
+          (ba3, _sb) = irb_open_block(ba2);
+          (ba4, j_skip) = irb_emit_jmp_placeholder(ba3);
+          (ba5, jblk) = irb_open_block(ba4);
+          (ba6, p_acc) = irb_block_param(ba5);
+          ba7 = irb_patch_jmp_phi(
+            irb_patch_jmp_phi(ba6, j_do, jblk, [p_acc], [pushed_acc]),
+            j_skip,
+            jblk,
+            [p_acc],
+            [fr.guard_pre_acc],
+          );
+          (ba7, p_acc)
+        } else { (em2.b, pushed_acc) };
+        unw = loop u {
+          initial .cb = b_ag;
+          initial .cur_v = after_acc;
+          while u < fr.loops.len;
+          lp = fr.loops[fr.loops.len - 1 - u]
+            else #outOfBounds -> ForActiveLoop(hdr_blk: 0, hdr_idx: 0, hdr_acc: 0, while_br: -1);
+          (b1, one) = irb_const_i64(cb, 1);
+          (b2, nxt_i) = irb_emit(b1, IR_ADD, TY_I64, lp.hdr_idx, one, 0, 0, 0);
+          (b3, back_j) = irb_emit_jmp_placeholder(b2);
+          b4 = irb_patch_jmp_phi(b3, back_j, lp.hdr_blk, [lp.hdr_idx, lp.hdr_acc], [nxt_i, cur_v]);
+          ex_blk = b4.block_start.len;
+          b5 = irb_patch_br_else(b4, lp.while_br, ex_blk);
+          (b6, _eb) = irb_open_block(b5);
+          cb' = b6;
+          cur_v' = lp.hdr_acc;
+        };
+        m with {
+          st = m.st with { b = unw.cb, exts = em2.exts, env = fr.outer_env },
+          vals = vs.push(#arr(unw.cur_v, elem_ty2, -1)),
+        }
+      },
+    }
+  },
+};
+
+/// Dispatches all `for`-comprehension lowering frames.
+step_for_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+  #forGen(fr) -> step_for_gen(ro, m, fr),
+  #forRangeLo(fr, binders, is_inc, hi_eid) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lo_lv) -> match expect_int_vreg(lo_lv, "for range lower bound") {
+      #err(e) -> #err(e),
+      v_lo -> m with {
+        vals = vs,
+        frames = m.frames.push(#forRangeHi(fr, binders, is_inc, v_lo)).push(#eval(hi_eid, false)),
+      },
+    },
+  },
+  #forRangeHi(fr, binders, is_inc, v_lo) -> step_for_range_hi(ro, m, fr, binders, is_inc, v_lo),
+  #forIterVal(fr, binders) -> step_for_iter_val(ro, m, fr, binders),
+  #forGuardDone(fr) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, gv) -> match expect_bool_vreg(gv, "for where guard") {
+      #err(e) -> #err(e),
+      gb -> {
+        body_blk = m.st.b.block_start.len;
+        (b1, gbr) = irb_emit_br_placeholder(m.st.b, gb, body_blk);
+        (b2, _bb) = irb_open_block(b1);
+        fr2 = fr with { guard_br = gbr, guard_pre_acc = fr.cur_acc };
+        m with {
+          st = m.st with { b = b2 },
+          vals = vs,
+          frames = m.frames.push(#forBodyDone(fr2)).push(#eval(fr.body, false)),
+        }
+      },
+    },
+  },
+  #forBodyDone(fr) -> step_for_body_done(ro, m, fr),
+  _ -> err_lower("internal for-loop lowering dispatch error"),
+};

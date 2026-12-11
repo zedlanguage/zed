@@ -222,9 +222,12 @@ struct ModuleEnv {
   struct_by_name: Map(Utf8String, int),
   consts: Map(Utf8String, int),
   str_consts: Map(Utf8String, Utf8String),
+  f64_consts: Map(Utf8String, Utf8String),
   aliases: Map(Utf8String, S1Type),
   atom_fields: Map(Utf8String, [Utf8String]),
   atom_tag_masks: Map(Utf8String, int),
+  lambda_syms: Map(int, int),
+  fnref_syms: Map(int, int),
 }
 
 /// Decodes one ASCII digit byte [ch] in [base] (`2`, `8`, `10`, or `16`), or `-1` if invalid.
@@ -255,6 +258,8 @@ parse_int_lit_signed(raw: Utf8String, is_neg: bool) -> int | #badInt {
     i64_max = 9223372036854775807;
     max_q = i64_max div base;
     max_r = i64_max mod base;
+    half_hi = max_q + 1;
+    u64_max_q = max_q + half_hi;
     st = loop {
       initial i = start;
       initial .acc = 0;
@@ -269,8 +274,16 @@ parse_int_lit_signed(raw: Utf8String, is_neg: bool) -> int | #badInt {
         if d < 0 {
           ok' = false;
         } else if !is_neg {
-          if acc > max_q || acc == max_q && d > max_r {
+          if acc < 0 {
             ok' = false;
+          } else if acc > max_q || acc == max_q && d > max_r {
+            if base != 10 && acc <= u64_max_q {
+              acc' = (acc - half_hi) * base + d - i64_max - 1;
+              digits' = digits + 1;
+              i' = i + 1;
+            } else {
+              ok' = false;
+            };
           } else {
             acc' = acc * base + d;
             digits' = digits + 1;

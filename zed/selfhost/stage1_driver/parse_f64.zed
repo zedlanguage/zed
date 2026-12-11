@@ -1,0 +1,357 @@
+//! Pure `i64`-safe exact decimal-to-IEEE-754 binary64 literal parser (`zed/selfhost/stage1_driver/`).
+//!
+//! Pure module (`PortCaps = []`). Converts decimal float literals (`0.0`, `3.141592653589793`, `1e-10`,
+//! `1_000.25`, `5e-324`) into exact round-to-nearest-ties-to-even 64-bit IEEE-754 bit patterns using
+//! base-$2^{24}$ multi-limb integer arithmetic that never overflows signed 64-bit integers.
+
+import bytes_util.{gi};
+
+/// Limb radix ($2^{24}$).
+local LIMB_BASE = 16777216;
+
+/// Limb bitmask ($2^{24} - 1$).
+local LIMB_MASK = 16777215;
+
+/// Removes trailing zero limbs from little-endian base-$2^{24}$ bigint [a].
+local big_trim(a: [int]) -> [int] {
+  n = loop {
+    initial .len = a.len;
+    while len > 0 && gi(a, len - 1, 0) == 0;
+    len' = len - 1;
+  }.len;
+  if n == a.len then a else a.slice(0, n)
+}
+
+/// Multiplies base-$2^{24}$ bigint [a] by non-negative small factor [m] (`m <= 48828125`).
+local big_mul_small(a: [int], m: int) -> [int] {
+  if a.len == 0 || m == 0 { [] } else {
+    st = loop k {
+      initial .out: [int] = [];
+      initial .carry = 0;
+      while k < a.len;
+      v = gi(a, k, 0) * m + carry;
+      out' = out.push(bitAnd(v, LIMB_MASK));
+      carry' = shr(v, 24);
+    };
+    loop {
+      initial .out = st.out;
+      initial .c = st.carry;
+      while c > 0;
+      out' = out.push(bitAnd(c, LIMB_MASK));
+      c' = shr(c, 24);
+    }.out
+  }
+}
+
+/// Adds small non-negative integer [d] (`0 <= d < 2^{24}`) to base-$2^{24}$ bigint [a].
+local big_add_small(a: [int], d: int) -> [int] {
+  if d == 0 { a } else if a.len == 0 { [d] } else {
+    st = loop k {
+      initial .out: [int] = [];
+      initial .carry = d;
+      while k < a.len;
+      v = gi(a, k, 0) + carry;
+      out' = out.push(bitAnd(v, LIMB_MASK));
+      carry' = shr(v, 24);
+    };
+    if st.carry > 0 then st.out.push(st.carry) else st.out
+  }
+}
+
+/// Computes $5^e$ (`e >= 0`) as a base-$2^{24}$ bigint in $O(e / 11)$ multiplications.
+local big_pow5(e: int) -> [int] = loop {
+  initial .acc: [int] = [1];
+  initial rem = e;
+  while rem > 0;
+  if rem >= 11 {
+    acc' = big_mul_small(acc, 48828125);
+    rem' = rem - 11;
+  } else {
+    acc' = big_mul_small(acc, 5);
+    rem' = rem - 1;
+  };
+}.acc;
+
+/// Left-shifts base-$2^{24}$ bigint [a] by [shift] (`>= 0`) bits.
+local big_shl(a: [int], shift: int) -> [int] {
+  if a.len == 0 || shift <= 0 { a } else {
+    wsh = shift div 24;
+    bsh = shift mod 24;
+    pfx = loop k {
+      initial .out: [int] = [];
+      while k < wsh;
+      out' = out.push(0);
+    }.out;
+    if bsh == 0 {
+      loop k {
+        initial .out = pfx;
+        while k < a.len;
+        out' = out.push(gi(a, k, 0));
+      }.out
+    } else {
+      st = loop k {
+        initial .out = pfx;
+        initial .carry = 0;
+        while k < a.len;
+        v = bitOr(shl(gi(a, k, 0), bsh), carry);
+        out' = out.push(bitAnd(v, LIMB_MASK));
+        carry' = shr(v, 24);
+      };
+      if st.carry > 0 then st.out.push(st.carry) else st.out
+    }
+  }
+}
+
+/// Right-shifts base-$2^{24}$ bigint [a] by 1 bit.
+local big_shr1(a: [int]) -> [int] {
+  if a.len == 0 { [] } else {
+    rev = loop k {
+      initial .out: [int] = [];
+      initial carry = 0;
+      while k < a.len;
+      lv = gi(a, a.len - 1 - k, 0);
+      out' = out.push(bitOr(shr(lv, 1), carry));
+      carry' = if bitAnd(lv, 1) != 0 then 8388608 else 0;
+    }.out;
+    fwd = loop k {
+      initial .out: [int] = [];
+      while k < rev.len;
+      out' = out.push(gi(rev, rev.len - 1 - k, 0));
+    }.out;
+    big_trim(fwd)
+  }
+}
+
+/// Compares two trimmed base-$2^{24}$ bigints (`-1`, `0`, `1`).
+local big_cmp(a: [int], b: [int]) -> int {
+  ta = big_trim(a);
+  tb = big_trim(b);
+  if ta.len != tb.len { if ta.len < tb.len then -1 else 1 } else {
+    loop k {
+      initial .res = 0;
+      while k < ta.len && res == 0;
+      idx = ta.len - 1 - k;
+      va = gi(ta, idx, 0);
+      vb = gi(tb, idx, 0);
+      if va != vb {
+        res' = if va < vb then -1 else 1;
+      };
+    }.res
+  }
+}
+
+/// Subtracts trimmed base-$2^{24}$ bigint [b] from [a] assuming $a \ge b$.
+local big_sub(a: [int], b: [int]) -> [int] {
+  st = loop k {
+    initial .out: [int] = [];
+    initial borrow = 0;
+    while k < a.len;
+    diff = gi(a, k, 0) - gi(b, k, 0) - borrow;
+    if diff < 0 {
+      out' = out.push(diff + LIMB_BASE);
+      borrow' = 1;
+    } else {
+      out' = out.push(diff);
+      borrow' = 0;
+    };
+  };
+  big_trim(st.out)
+}
+
+/// Returns the exact bit length of positive base-$2^{24}$ bigint [a] (`0` for zero).
+local big_bit_len(a: [int]) -> int {
+  ta = big_trim(a);
+  if ta.len == 0 { 0 } else {
+    top = gi(ta, ta.len - 1, 0);
+    tb = loop {
+      initial .c = 0;
+      initial v = top;
+      while v > 0;
+      v' = shr(v, 1);
+      c' = c + 1;
+    }.c;
+    (ta.len - 1) * 24 + tb
+  }
+}
+
+/// Parsed decimal significand and exponent extracted from a float literal token.
+local struct DecParts { neg: bool, digits: [int], exp10: int, ok: bool }
+
+/// Scans the optional `e[+-]digits` exponent suffix starting at byte [es0] in [raw].
+local scan_dec_exp(raw: Utf8String, es0: int, neg: bool, digs: [int], exp0: int) -> DecParts {
+  blen = raw.byte_len;
+  eb0 = raw.byte_at(es0) else #outOfBounds -> 0;
+  eneg = eb0 == 45;
+  es1 = if eb0 == 45 || eb0 == 43 then es0 + 1 else es0;
+  est = loop {
+    initial .j = es1;
+    initial .ev = 0;
+    initial .ed = false;
+    initial .eok = true;
+    while j < blen && eok;
+    cb = raw.byte_at(j) else #outOfBounds -> 0;
+    if cb == 95 {
+      j' = j + 1;
+    } else if cb >= 48 && cb <= 57 {
+      ed' = true;
+      if ev < 1000000 {
+        ev' = ev * 10 + (cb - 48);
+      };
+      j' = j + 1;
+    } else {
+      eok' = false;
+    };
+  };
+  if !est.eok || !est.ed { DecParts(neg:, digits: [], exp10: 0, ok: false) } else {
+    DecParts(neg:, digits: digs, exp10: exp0 + (if eneg then -est.ev else est.ev), ok: true)
+  }
+}
+
+/// Parses raw float literal text into sign, up to 770 significant decimal digits (+ sticky), and base-10 exp.
+local scan_dec_parts(raw: Utf8String) -> DecParts {
+  blen = raw.byte_len;
+  b0 = raw.byte_at(0) else #outOfBounds -> 0;
+  start = if blen > 0 && (b0 == 45 || b0 == 43) then 1 else 0;
+  neg = blen > 0 && b0 == 45;
+  st = loop {
+    initial .i = start;
+    initial .digs: [int] = [];
+    initial .exp10 = 0;
+    initial .seen_dot = false;
+    initial .seen_dig = false;
+    initial .sticky = false;
+    initial .ok = true;
+    while i < blen
+      && ok
+      && (raw.byte_at(i) else #outOfBounds -> 0) != 101
+      && (raw.byte_at(i) else #outOfBounds -> 0) != 69;
+    b = raw.byte_at(i) else #outOfBounds -> 0;
+    if b == 95 {
+      i' = i + 1;
+    } else if b == 46 {
+      if seen_dot {
+        ok' = false;
+      } else {
+        seen_dot' = true;
+        i' = i + 1;
+      };
+    } else if b >= 48 && b <= 57 {
+      d = b - 48;
+      seen_dig' = true;
+      if digs.len == 0 && d == 0 {
+        if seen_dot && exp10 > -1000000 {
+          exp10' = exp10 - 1;
+        };
+        i' = i + 1;
+      } else if digs.len < 770 {
+        digs' = digs.push(d);
+        if seen_dot {
+          exp10' = exp10 - 1;
+        };
+        i' = i + 1;
+      } else {
+        if !seen_dot {
+          exp10' = exp10 + 1;
+        };
+        if d != 0 {
+          sticky' = true;
+        };
+        i' = i + 1;
+      };
+    } else {
+      ok' = false;
+    };
+  };
+  final_digs = if st.sticky then st.digs.push(1) else st.digs;
+  final_exp0 = if st.sticky then st.exp10 - 1 else st.exp10;
+  if !st.ok || !st.seen_dig { DecParts(neg:, digits: [], exp10: 0, ok: false) } else if st.i >= blen {
+    DecParts(neg:, digits: final_digs, exp10: final_exp0, ok: true)
+  } else { scan_dec_exp(raw, st.i + 1, neg, final_digs, final_exp0) }
+}
+
+/// Converts exact positive rational $(N / M) \cdot 2^{p_2}$ to IEEE-754 binary64 bits (signed `i64`).
+local finish_f64_bits(neg: bool, n_big: [int], m_big: [int], p2: int) -> int {
+  sign_bit = if neg then -9223372036854775807 - 1 else 0;
+  inf_bits = bitOr(sign_bit, 9218868437227405312);
+  e2_0 = big_bit_len(n_big) - big_bit_len(m_big) + p2 - 1;
+  e2 = loop {
+    initial .cur = e2_0;
+    initial done = false;
+    while !done;
+    sh = cur - p2;
+    ln = if sh < 0 then big_shl(n_big, -sh) else n_big;
+    lm = if sh > 0 then big_shl(m_big, sh) else m_big;
+    if big_cmp(ln, lm) < 0 {
+      cur' = cur - 1;
+    } else if big_cmp(ln, big_shl(lm, 1)) >= 0 {
+      cur' = cur + 1;
+    } else {
+      done' = true;
+    };
+  }.cur;
+  if e2 > 1023 { inf_bits } else if e2 < -1075 { sign_bit } else {
+    s = if e2 < -1022 then -1074 else e2 - 52;
+    num = if p2 > s then big_shl(n_big, p2 - s) else n_big;
+    den = if s > p2 then big_shl(m_big, s - p2) else m_big;
+    dv = loop k {
+      initial .rem = num;
+      initial .cd = big_shl(den, 52);
+      initial .q = 0;
+      while k < 53;
+      if big_cmp(rem, cd) >= 0 {
+        rem' = big_sub(rem, cd);
+        bit_pos = 52 - k;
+        q' = bitOr(q, shl(1, if bit_pos >= 0 then bit_pos else 0));
+      };
+      cd' = big_shr1(cd);
+    };
+    cmp = big_cmp(big_shl(dv.rem, 1), den);
+    q1 = if cmp > 0 || cmp == 0 && bitAnd(dv.q, 1) == 1 then dv.q + 1 else dv.q;
+    if e2 < -1022 {
+      if q1 >= 4503599627370496 { bitOr(sign_bit, 4503599627370496) } else { bitOr(sign_bit, q1) }
+    } else {
+      (e2f, qf) = if q1 >= 9007199254740992 then (e2 + 1, shr(q1, 1)) else (e2, q1);
+      if e2f > 1023 { inf_bits } else { bitOr(sign_bit, bitOr(shl(e2f + 1023, 52), qf - 4503599627370496)) }
+    }
+  }
+}
+
+/// Parses a decimal float literal [raw] into its exact IEEE-754 binary64 bit pattern (as signed `i64`).
+///
+/// ## Params
+/// - [raw]: Float literal lexeme text (may contain `_` separators and scientific exponent).
+///
+/// ## Returns
+/// Exact signed 64-bit IEEE-754 bit pattern or `#badFloat`.
+parse_f64_lit_bits(raw: Utf8String) -> int | #badFloat {
+  dp = scan_dec_parts(raw);
+  if !dp.ok { #badFloat } else {
+    sign_bit = if dp.neg then -9223372036854775807 - 1 else 0;
+    if dp.digits.len == 0 { sign_bit } else if dp.exp10 + dp.digits.len > 315 {
+      bitOr(sign_bit, 9218868437227405312)
+    } else if dp.exp10 + dp.digits.len < -330 { sign_bit } else {
+      d_big = loop k {
+        initial .acc: [int] = [];
+        while k < dp.digits.len;
+        acc' = big_add_small(big_mul_small(acc, 10), gi(dp.digits, k, 0));
+      }.acc;
+      n_big = if dp.exp10 > 0 then big_mul_small_pow5(d_big, dp.exp10) else d_big;
+      m_big = if dp.exp10 < 0 then big_pow5(-dp.exp10) else [1];
+      finish_f64_bits(dp.neg, n_big, m_big, dp.exp10)
+    }
+  }
+}
+
+/// Multiplies base-$2^{24}$ bigint [a] by $5^e$ (`e >= 0`).
+local big_mul_small_pow5(a: [int], e: int) -> [int] = loop {
+  initial .acc = a;
+  initial rem = e;
+  while rem > 0;
+  if rem >= 11 {
+    acc' = big_mul_small(acc, 48828125);
+    rem' = rem - 11;
+  } else {
+    acc' = big_mul_small(acc, 5);
+    rem' = rem - 1;
+  };
+}.acc;

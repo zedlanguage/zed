@@ -1,0 +1,296 @@
+//! String, `Bytes`, and scalar numeric/conversion builtins for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Handles `Utf8String` / `Bytes` methods (`char_at`, `byte_at`, `slice`,
+//! `split`, `bytes`, `len`, `byte_len`, `count`) with constant-literal static totality proofs matching host
+//! `zed-check`, plus `abs` and `len` free-function builtins.
+
+import inst.{CC_E, CC_GE, CC_L};
+
+import intern.interner.{interner_resolve_or_empty};
+
+import ir.{IR_AND, IR_CMP, IR_F2I, IR_FCMP, IR_FSQRT, IR_I2F, IR_NEG, IR_SELECT, TY_F64, TY_I64};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64};
+
+import stage1_driver.ir_build_ext.{irb_const_f64};
+
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_f64, emit_rt_call_word, val_type_of};
+
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+
+import stage1_driver.lower_util.{expect_f64_vreg, expect_int_vreg};
+
+import stage1_driver.rodata.{decode_str_lit};
+
+import stage1_driver.s1_types.{atom_tag_id};
+
+import stage1_driver.types.{CompileErr, err_check, parse_int_lit};
+
+/// Extracts a 1-word string or bytes pointer vreg from [lv].
+expect_str_vreg(lv: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match lv {
+  #val(v, ty) -> match ty {
+    #str -> v,
+    #bytes -> v,
+    #any -> v,
+    _ -> err_check("type mismatch: expected string/bytes in " ++ ctx_msg),
+  },
+  _ -> err_check("type mismatch: expected string/bytes in " ++ ctx_msg),
+};
+
+/// Lowers pure `abs(x)` for signed `int` (branchless `IR_NEG`+`IR_SELECT`) and `f64` (sign-bit clear).
+lower_abs_builtin(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr = if avs.len != 1 {
+  err_check("`abs` expects 1 argument")
+} else {
+  av = avs[0] else #outOfBounds -> #void;
+  if match val_type_of(av) { #f64 -> true, _ -> false } {
+    match expect_f64_vreg(av, "abs") {
+      #err(e) -> #err(e),
+      fv -> {
+        (em1, bits) = emit_rt_call(fn_cnt, em, "s1_f64_to_bits", [fv]);
+        (b1, mask) = irb_const_i64(em1.b, 9223372036854775807);
+        (b2, clr) = irb_emit(b1, IR_AND, TY_I64, bits, mask, 0, 0, 0);
+        (em2, res) = emit_rt_call_f64(fn_cnt, Emit(b: b2, exts: em1.exts), "s1_f64_from_bits", [clr]);
+        (em2, #val(res, #f64))
+      },
+    }
+  } else {
+    match expect_int_vreg(av, "abs") {
+      #err(e) -> #err(e),
+      vx -> {
+        (b1, neg) = irb_emit(em.b, IR_NEG, TY_I64, vx, 0, 0, 0, 0);
+        (b2, z) = irb_const_i64(b1, 0);
+        (b3, cmp) = irb_emit(b2, IR_CMP, TY_I64, vx, z, CC_L, 0, 0);
+        (b4, sel) = irb_emit(b3, IR_SELECT, TY_I64, cmp, neg, vx, 0, 0);
+        (Emit(b: b4, exts: em.exts), #val(sel, #int))
+      },
+    }
+  }
+};
+
+/// Lowers `f64(x)` (`IR_I2F` from `int`, identity from `f64`), `sqrt(x)` (`IR_FSQRT`), and `int(x)`
+/// (branchless SSE2 finite+range check + `IR_F2I` returning `int | #notFinite` for `f64`).
+lower_f64_conv_builtin(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+  | CompileErr = if avs.len != 1 { err_check("`" ++ cname ++ "` expects 1 argument") } else {
+  av = avs[0] else #outOfBounds -> #void;
+  if cname == "f64" {
+    if match val_type_of(av) { #f64 -> true, _ -> false } { (em, av) } else {
+      match expect_int_vreg(av, "f64") {
+        #err(e) -> #err(e),
+        iv -> {
+          (b1, fv) = irb_emit(em.b, IR_I2F, TY_F64, iv, 0, 0, 0, 0);
+          (Emit(b: b1, exts: em.exts), #val(fv, #f64))
+        },
+      }
+    }
+  } else if cname == "sqrt" {
+    match expect_f64_vreg(av, "sqrt") {
+      #err(e) -> #err(e),
+      fv -> {
+        (b1, rv) = irb_emit(em.b, IR_FSQRT, TY_F64, fv, 0, 0, 0, 0);
+        (Emit(b: b1, exts: em.exts), #val(rv, #f64))
+      },
+    }
+  } else if match val_type_of(av) { #int -> true, _ -> false } { (em, av) } else {
+    match expect_f64_vreg(av, "int") {
+      #err(e) -> #err(e),
+      fv -> {
+        (b1, is_ord) = irb_emit(em.b, IR_FCMP, TY_I64, fv, fv, CC_E, 0, 0);
+        (b2, lo_f) = irb_const_f64(b1, -4332462841530417152);
+        (b3, hi_f) = irb_const_f64(b2, 4890909195324358656);
+        (b4, ge_lo) = irb_emit(b3, IR_FCMP, TY_I64, fv, lo_f, CC_GE, 0, 0);
+        (b5, lt_hi) = irb_emit(b4, IR_FCMP, TY_I64, fv, hi_f, CC_L, 0, 0);
+        (b6, ok0) = irb_emit(b5, IR_AND, TY_I64, is_ord, ge_lo, 0, 0, 0);
+        (b7, ok) = irb_emit(b6, IR_AND, TY_I64, ok0, lt_hi, 0, 0, 0);
+        (b8, raw_i) = irb_emit(b7, IR_F2I, TY_I64, fv, 0, 0, 0, 0);
+        (b9, z) = irb_const_i64(b8, 0);
+        (b10, nf_tag) = irb_const_i64(b9, atom_tag_id("notFinite"));
+        (b11, tv) = irb_emit(b10, IR_SELECT, TY_I64, ok, z, nf_tag, 0, 0);
+        (b12, pv) = irb_emit(b11, IR_SELECT, TY_I64, ok, raw_i, z, 0, 0);
+        (Emit(b: b12, exts: em.exts), #tagged(tv, pv, #union([#int, #atom("notFinite")])))
+      },
+    }
+  }
+};
+
+/// Lowers free-function `len(x)` across arrays, strings, bytes, maps, and sets.
+lower_len_builtin(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr = if avs.len != 1 {
+  err_check("`len` expects 1 argument")
+} else {
+  match avs[0] else #outOfBounds -> #void {
+    #arr(ptr, _, _) -> {
+      (b1, lv) = irb_load_i64(em.b, ptr, 0);
+      (Emit(b: b1, exts: em.exts), #val(lv, #int))
+    },
+    #val(ptr, ty) -> match ty {
+      #str -> {
+        (em1, lv) = emit_rt_call(fn_cnt, em, "s1_str_char_len", [ptr]);
+        (em1, #val(lv, #int))
+      },
+      #bytes -> {
+        (b1, lv) = irb_load_i64(em.b, ptr, 0);
+        (Emit(b: b1, exts: em.exts), #val(lv, #int))
+      },
+      #map(_, _) -> {
+        (em1, lv) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
+        (em1, #val(lv, #int))
+      },
+      #set(_) -> {
+        (em1, lv) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
+        (em1, #val(lv, #int))
+      },
+      _ -> err_check("`len` requires array, string, bytes, Map, or Set"),
+    },
+    _ -> err_check("`len` requires array, string, bytes, Map, or Set"),
+  }
+};
+
+/// Returns `true` iff [aeid] is statically bounded within `0..<bound` (via `bitAnd(_, mask)` or `_ mod d`).
+local arg_expr_proved_in_bound(ro: LowerRo, aeid: ExprId, bound: int) -> bool = match arena_expr(
+  ro.arena,
+  aeid,
+) {
+  #call(ce) -> match arena_expr(ro.arena, ce.callee) {
+    #name(csym) -> if interner_resolve_or_empty(ro.it, csym) == "bitAnd" && ce.args.len == 2 {
+      loop k {
+        initial .ok = false;
+        while k < 2 && !ok;
+        hit = match ce.args[k] {
+          #outOfBounds -> false,
+          ca -> match ca.value {
+            #none -> false,
+            keid -> match arena_expr(ro.arena, keid) {
+              #int(isym) -> match parse_int_lit(interner_resolve_or_empty(ro.it, isym)) {
+                #badInt -> false,
+                mask -> mask >= 0 && mask < bound,
+              },
+              _ -> false,
+            },
+          },
+        };
+        if hit {
+          ok' = true;
+        };
+      }.ok
+    } else { false },
+    _ -> false,
+  },
+  #binary(be) -> match be.op {
+    #mod -> match arena_expr(ro.arena, be.rhs) {
+      #int(isym) -> match parse_int_lit(interner_resolve_or_empty(ro.it, isym)) {
+        #badInt -> false,
+        d -> d > 0 && d <= bound,
+      },
+      _ -> false,
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff [recv_eid] is a string literal and the index argument is provably in `0..<bound`.
+is_const_str_idx_total(
+  ro: LowerRo,
+  consts: Map(int, int),
+  recv_eid: ExprId,
+  by_char: bool,
+  args: [CallArg],
+  avs: [LowerVal],
+) -> bool = match arena_expr(ro.arena, recv_eid) {
+  #string(sym) -> {
+    dec = decode_str_lit(interner_resolve_or_empty(ro.it, sym));
+    bound = if by_char then dec.len else dec.byte_len;
+    idx_vreg = match avs[0] else #outOfBounds -> #void { #val(v, #int) -> v, _ -> -1 };
+    if bound <= 0 { false } else if idx_vreg >= 0 && consts.contains(idx_vreg) {
+      c = consts.get(idx_vreg) else #notFound -> -1;
+      c >= 0 && c < bound
+    } else if args.len == 1 {
+      match args[0] {
+        #outOfBounds -> false,
+        ca -> match ca.value { #none -> false, aeid -> arg_expr_proved_in_bound(ro, aeid, bound) },
+      }
+    } else { false }
+  },
+  _ -> false,
+};
+
+/// Lowers `Utf8String` and `Bytes` methods (`bytes`, `byte_at`, `char_at`, `slice`, `split`, `len`,
+/// `byte_len`, `count`).
+lower_str_bytes_method(
+  fn_cnt: int,
+  em: Emit,
+  ptr: int,
+  is_bytes: bool,
+  method: Utf8String,
+  idx_total: bool,
+  avs: [LowerVal],
+) -> (Emit, LowerVal) | CompileErr {
+  if method == "bytes" && avs.len == 0 { (em, #val(ptr, #bytes)) } else if (method == "byte_len"
+    || is_bytes && method == "len")
+    && avs.len == 0 {
+    (b1, lv) = irb_load_i64(em.b, ptr, 0);
+    (Emit(b: b1, exts: em.exts), #val(lv, #int))
+  } else if !is_bytes && (method == "len" || method == "count") && avs.len == 0 {
+    (em1, lv) = emit_rt_call(fn_cnt, em, "s1_str_char_len", [ptr]);
+    (em1, #val(lv, #int))
+  } else if !is_bytes && method == "char_at" && avs.len == 1 {
+    match expect_int_vreg(avs[0] else #outOfBounds -> #void, "char_at index") {
+      #err(e) -> #err(e),
+      iv -> if idx_total {
+        (em1, sv) = emit_rt_call(fn_cnt, em, "s1_str_char_at_unchecked", [ptr, iv]);
+        (em1, #val(sv, #str))
+      } else {
+        (b1, t_oob) = irb_const_i64(em.b, atom_tag_id("outOfBounds"));
+        (em1, tv, sv) = emit_rt_call_word(
+          fn_cnt,
+          Emit(b: b1, exts: em.exts),
+          "s1_str_char_at",
+          [ptr, iv, t_oob],
+        );
+        (em1, #tagged(tv, sv, #union([#str, #atom("outOfBounds")])))
+      },
+    }
+  } else if (method == "byte_at" || method == "get") && avs.len == 1 {
+    match expect_int_vreg(avs[0] else #outOfBounds -> #void, "byte_at index") {
+      #err(e) -> #err(e),
+      iv -> if !is_bytes && method == "byte_at" && idx_total {
+        (em1, bv) = emit_rt_call(fn_cnt, em, "s1_str_byte_at_unchecked", [ptr, iv]);
+        (em1, #val(bv, #int))
+      } else {
+        (b1, t_oob) = irb_const_i64(em.b, atom_tag_id("outOfBounds"));
+        (em1, tv, bv) = emit_rt_call_word(
+          fn_cnt,
+          Emit(b: b1, exts: em.exts),
+          "s1_str_byte_at",
+          [ptr, iv, t_oob],
+        );
+        (em1, #tagged(tv, bv, #union([#int, #atom("outOfBounds")])))
+      },
+    }
+  } else if method == "slice" && avs.len == 2 {
+    match expect_int_vreg(avs[0] else #outOfBounds -> #void, "slice lo") {
+      #err(e) -> #err(e),
+      lo -> match expect_int_vreg(avs[1] else #outOfBounds -> #void, "slice hi") {
+        #err(e) -> #err(e),
+        hi -> {
+          rt_nm = if is_bytes then "s1_bytes_slice" else "s1_str_slice";
+          (em1, np) = emit_rt_call(fn_cnt, em, rt_nm, [ptr, lo, hi]);
+          (em1, #val(np, if is_bytes then #bytes else #str))
+        },
+      },
+    }
+  } else if method == "split" && avs.len == 1 {
+    match expect_str_vreg(avs[0] else #outOfBounds -> #void, "split separator") {
+      #err(e) -> #err(e),
+      sp -> {
+        (em1, ap) = emit_rt_call(fn_cnt, em, "s1_str_split", [ptr, sp]);
+        (em1, #arr(ap, #str, -1))
+      },
+    }
+  } else { err_check("unknown string/bytes method `" ++ method ++ "`") }
+}

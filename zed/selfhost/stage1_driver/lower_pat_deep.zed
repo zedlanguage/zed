@@ -32,6 +32,8 @@ import stage1_driver.lower_box.{emit_rt_call, unbox_word_to_val};
 
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
 
+import stage1_driver.lower_is.{emit_pat_float_test, emit_pat_is_test, emit_pat_range_test};
+
 import stage1_driver.lower_pat.{all_pats_irrefutable, lookup_atom_payload_ty, pat_is_irrefutable};
 
 import stage1_driver.rodata.{RodataPool, rodata_intern_str_lit};
@@ -40,13 +42,11 @@ import stage1_driver.s1_types.{S1Type, atom_tag_id};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower, parse_int_lit_signed};
 
+/// Pattern-test lowering result keeping [Emit], [RodataPool], predicate vreg, and irrefutability separated.
+struct PatTestRes { em: Emit, rd: RodataPool, pred: int, always: bool }
+
 /// Emits a NULL-safe `#string(sym)` pattern predicate test against [scrut].
-local emit_str_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, sym: SymId) -> (
-  Emit,
-  RodataPool,
-  int,
-  bool,
-)
+local emit_str_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, sym: SymId) -> PatTestRes
   | CompileErr {
   (rd2, roff) = rodata_intern_str_lit(rd, interner_resolve_or_empty(ro.it, sym));
   (b1, lit_v) = irb_emit(em.b, IR_RODATA_ADDR, TY_I64, 0, 0, 0, roff, 0);
@@ -54,7 +54,7 @@ local emit_str_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, 
   match scrut {
     #val(sv, _) -> {
       (em1, eq) = emit_rt_call(ro.mod_env.fns.len, em0, "s1_str_eq", [sv, lit_v]);
-      (em1, rd2, eq, false)
+      PatTestRes(em: em1, rd: rd2, pred: eq, always: false)
     },
     #tagged(tv, pv, _) -> {
       (b2, z) = irb_const_i64(em0.b, 0);
@@ -64,7 +64,7 @@ local emit_str_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, 
       (b5, _sb) = irb_open_block(b4);
       (em1, eq) = emit_rt_call(ro.mod_env.fns.len, Emit(b: b5, exts: em0.exts), "s1_str_eq", [pv, lit_v]);
       (em_j, p_res) = close_guarded_pred_join(em1, br_i, eq, false);
-      (em_j, rd2, p_res, false)
+      PatTestRes(em: em_j, rd: rd2, pred: p_res, always: false)
     },
     _ -> err_check("type mismatch matching string pattern"),
   }
@@ -86,22 +86,17 @@ local close_guarded_pred_join(em: Emit, br_i: int, sub_pred: int, sub_always: bo
 }
 
 /// Emits a leaf pattern predicate test (`#wild`, `#name`, `#bool`, `#int`, `#string`, bare `#atom`).
-local emit_leaf_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, pid: PatId) -> (
-  Emit,
-  RodataPool,
-  int,
-  bool,
-)
+local emit_leaf_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, pid: PatId) -> PatTestRes
   | CompileErr = match arena_pat(ro.arena, pid) {
-  #wild -> (em, rd, -1, true),
-  #name(_) -> (em, rd, -1, true),
+  #wild -> PatTestRes(em:, rd:, pred: -1, always: true),
+  #name(_) -> PatTestRes(em:, rd:, pred: -1, always: true),
   #bool(flag) -> {
     want = if flag then 1 else 0;
     match scrut {
       #val(v, _) -> {
         (b1, c) = irb_const_i64(em.b, want);
         (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, v, c, CC_E, 0, 0);
-        (Emit(b: b2, exts: em.exts), rd, eq, false)
+        PatTestRes(em: Emit(b: b2, exts: em.exts), rd:, pred: eq, always: false)
       },
       #tagged(tv, pv, _) -> {
         (b1, z) = irb_const_i64(em.b, 0);
@@ -109,7 +104,7 @@ local emit_leaf_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal,
         (b3, c) = irb_const_i64(b2, want);
         (b4, pe) = irb_emit(b3, IR_CMP, TY_I64, pv, c, CC_E, 0, 0);
         (b5, ok) = irb_emit(b4, IR_AND, TY_I64, t0, pe, 0, 0, 0);
-        (Emit(b: b5, exts: em.exts), rd, ok, false)
+        PatTestRes(em: Emit(b: b5, exts: em.exts), rd:, pred: ok, always: false)
       },
       _ -> err_check("type mismatch matching bool pattern"),
     }
@@ -120,7 +115,7 @@ local emit_leaf_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal,
       #val(v, _) -> {
         (b1, c) = irb_const_i64(em.b, n);
         (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, v, c, CC_E, 0, 0);
-        (Emit(b: b2, exts: em.exts), rd, eq, false)
+        PatTestRes(em: Emit(b: b2, exts: em.exts), rd:, pred: eq, always: false)
       },
       #tagged(tv, pv, _) -> {
         (b1, z) = irb_const_i64(em.b, 0);
@@ -128,10 +123,22 @@ local emit_leaf_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal,
         (b3, c) = irb_const_i64(b2, n);
         (b4, pe) = irb_emit(b3, IR_CMP, TY_I64, pv, c, CC_E, 0, 0);
         (b5, ok) = irb_emit(b4, IR_AND, TY_I64, t0, pe, 0, 0, 0);
-        (Emit(b: b5, exts: em.exts), rd, ok, false)
+        PatTestRes(em: Emit(b: b5, exts: em.exts), rd:, pred: ok, always: false)
       },
       _ -> err_check("type mismatch matching integer pattern"),
     },
+  },
+  #float(pf) -> match emit_pat_float_test(ro, em, scrut, pf) {
+    #err(e) -> #err(e),
+    (em1, pred) -> PatTestRes(em: em1, rd:, pred:, always: false),
+  },
+  #is(pi) -> match emit_pat_is_test(ro, em, scrut, pi) {
+    #err(e) -> #err(e),
+    (em1, pred) -> PatTestRes(em: em1, rd:, pred:, always: false),
+  },
+  #range(pr) -> match emit_pat_range_test(ro, em, scrut, pr) {
+    #err(e) -> #err(e),
+    (em1, pred) -> PatTestRes(em: em1, rd:, pred:, always: false),
   },
   #string(sym) -> emit_str_pat_test(ro, em, rd, scrut, sym),
   #atom(pa) -> match scrut {
@@ -139,7 +146,7 @@ local emit_leaf_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal,
       anm = interner_resolve_or_empty(ro.it, pa.name);
       (b1, tc) = irb_const_i64(em.b, atom_tag_id(anm));
       (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
-      (Emit(b: b2, exts: em.exts), rd, eq, false)
+      PatTestRes(em: Emit(b: b2, exts: em.exts), rd:, pred: eq, always: false)
     },
     _ -> err_check("type mismatch: atom pattern requires tagged scrutinee"),
   },
@@ -156,17 +163,19 @@ local emit_nested_atom_test(
   bty: S1Type,
   anm: Utf8String,
   sub_pats: [PatId],
-) -> (Emit, RodataPool, int, bool) | CompileErr {
+) -> PatTestRes | CompileErr {
   (b0, tc) = irb_const_i64(em.b, atom_tag_id(anm));
   (b1, tag_eq) = irb_emit(b0, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
-  if all_pats_irrefutable(ro, sub_pats) { (Emit(b: b1, exts: em.exts), rd, tag_eq, false) } else {
+  if all_pats_irrefutable(ro, sub_pats) {
+    PatTestRes(em: Emit(b: b1, exts: em.exts), rd:, pred: tag_eq, always: false)
+  } else {
     sub_blk = b1.block_start.len;
     (b2, br_i) = irb_emit_br_placeholder(b1, tag_eq, sub_blk);
     (b3, _sb) = irb_open_block(b2);
     pty = lookup_atom_payload_ty(ro, bty, anm);
     sub_res = if sub_pats.len == 1 {
-      (b4, sub_lv) = unbox_word_to_val(ro.mod_env, b3, pv, pty);
-      emit_leaf_pat_test(ro, Emit(b: b4, exts: em.exts), rd, sub_lv, gi(sub_pats, 0, -1))
+      (em4, sub_lv) = unbox_word_to_val(ro.mod_env, Emit(b: b3, exts: em.exts), pv, pty);
+      emit_leaf_pat_test(ro, em4, rd, sub_lv, gi(sub_pats, 0, -1))
     } else {
       etys: [S1Type] = match pty { #tuple(ts) -> ts, _ -> [] };
       acc = loop k {
@@ -178,22 +187,27 @@ local emit_nested_atom_test(
         spid = gi(sub_pats, k, -1);
         if !pat_is_irrefutable(ro, spid) {
           (b_ld, wk) = irb_load_i64(cur.b, pv, k * 8);
-          (b_u, sub_lv) = unbox_word_to_val(ro.mod_env, b_ld, wk, etys[k] else #outOfBounds -> #any);
-          match emit_leaf_pat_test(ro, Emit(b: b_u, exts: cur.exts), crd, sub_lv, spid) {
+          (em_u, sub_lv) = unbox_word_to_val(
+            ro.mod_env,
+            Emit(b: b_ld, exts: cur.exts),
+            wk,
+            etys[k] else #outOfBounds -> #any,
+          );
+          match emit_leaf_pat_test(ro, em_u, crd, sub_lv, spid) {
             #err(e) -> {
               err' = #err(e);
             },
-            (em2, rd2, pv_k, always_k) -> if always_k {
-              cur' = em2;
-              crd' = rd2;
+            pt -> if pt.always {
+              cur' = pt.em;
+              crd' = pt.rd;
             } else if pred < 0 {
-              cur' = em2;
-              crd' = rd2;
-              pred' = pv_k;
+              cur' = pt.em;
+              crd' = pt.rd;
+              pred' = pt.pred;
             } else {
-              (ba, combined) = irb_emit(em2.b, IR_AND, TY_I64, pred, pv_k, 0, 0, 0);
-              cur' = Emit(b: ba, exts: em2.exts);
-              crd' = rd2;
+              (ba, combined) = irb_emit(pt.em.b, IR_AND, TY_I64, pred, pt.pred, 0, 0, 0);
+              cur' = Emit(b: ba, exts: pt.em.exts);
+              crd' = pt.rd;
               pred' = combined;
             },
           };
@@ -201,29 +215,24 @@ local emit_nested_atom_test(
       };
       match acc.err {
         #err(e) -> #err(e),
-        #none -> if acc.pred < 0 { (acc.cur, acc.crd, -1, true) } else {
-          (acc.cur, acc.crd, acc.pred, false)
+        #none -> if acc.pred < 0 { PatTestRes(em: acc.cur, rd: acc.crd, pred: -1, always: true) } else {
+          PatTestRes(em: acc.cur, rd: acc.crd, pred: acc.pred, always: false)
         },
       }
     };
     match sub_res {
       #err(e) -> #err(e),
-      (em_s, rd_s, sub_pred, sub_always) -> {
-        (em_j, p_res) = close_guarded_pred_join(em_s, br_i, sub_pred, sub_always);
-        (em_j, rd_s, p_res, false)
+      pt -> {
+        (em_j, p_res) = close_guarded_pred_join(pt.em, br_i, pt.pred, pt.always);
+        PatTestRes(em: em_j, rd: pt.rd, pred: p_res, always: false)
       },
     }
   }
 }
 
 /// Tests a tuple pattern `(p0, p1, ...)` against a `#boxed` or `#agg` tuple scrutinee.
-local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, ps: [PatId]) -> (
-  Emit,
-  RodataPool,
-  int,
-  bool,
-)
-  | CompileErr = if all_pats_irrefutable(ro, ps) { (em, rd, -1, true) } else {
+local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, ps: [PatId]) -> PatTestRes
+  | CompileErr = if all_pats_irrefutable(ro, ps) { PatTestRes(em:, rd:, pred: -1, always: true) } else {
   acc = loop k {
     initial .cur = em;
     initial .crd = rd;
@@ -236,13 +245,11 @@ local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal
         #boxed(ptr, ty) -> {
           etys: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
           (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
-          (b2, lv) = unbox_word_to_val(ro.mod_env, b1, wk, etys[k] else #outOfBounds -> #any);
-          (Emit(b: b2, exts: cur.exts), lv)
+          unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, etys[k] else #outOfBounds -> #any)
         },
         #agg(ag) -> {
           wk = gi(ag.slots, k, 0);
-          (b1, lv) = unbox_word_to_val(ro.mod_env, cur.b, wk, ag.slot_types[k] else #outOfBounds -> #int);
-          (Emit(b: b1, exts: cur.exts), lv)
+          unbox_word_to_val(ro.mod_env, cur, wk, ag.slot_types[k] else #outOfBounds -> #int)
         },
         _ -> err_check("tuple pattern requires tuple scrutinee"),
       };
@@ -271,17 +278,17 @@ local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal
             #err(e) -> {
               err' = #err(e);
             },
-            (em1, rd1, pv_k, always_k) -> if always_k {
-              cur' = em1;
-              crd' = rd1;
+            pt -> if pt.always {
+              cur' = pt.em;
+              crd' = pt.rd;
             } else if pred < 0 {
-              cur' = em1;
-              crd' = rd1;
-              pred' = pv_k;
+              cur' = pt.em;
+              crd' = pt.rd;
+              pred' = pt.pred;
             } else {
-              (ba, comb) = irb_emit(em1.b, IR_AND, TY_I64, pred, pv_k, 0, 0, 0);
-              cur' = Emit(b: ba, exts: em1.exts);
-              crd' = rd1;
+              (ba, comb) = irb_emit(pt.em.b, IR_AND, TY_I64, pred, pt.pred, 0, 0, 0);
+              cur' = Emit(b: ba, exts: pt.em.exts);
+              crd' = pt.rd;
               pred' = comb;
             },
           };
@@ -291,17 +298,17 @@ local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal
   };
   match acc.err {
     #err(e) -> #err(e),
-    #none -> if acc.pred < 0 then (acc.cur, acc.crd, -1, true) else (acc.cur, acc.crd, acc.pred, false),
+    #none -> if acc.pred < 0 then PatTestRes(
+      em: acc.cur,
+      rd: acc.crd,
+      pred: -1,
+      always: true,
+    ) else PatTestRes(em: acc.cur, rd: acc.crd, pred: acc.pred, always: false),
   }
 };
 
 /// Emits a boolean predicate vreg (`0` or `1`) testing whether [scrut] matches pattern [pid].
-emit_pat_test_deep(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, pid: PatId) -> (
-  Emit,
-  RodataPool,
-  int,
-  bool,
-)
+emit_pat_test_deep(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, pid: PatId) -> PatTestRes
   | CompileErr = match arena_pat(ro.arena, pid) {
   #or(ps) -> {
     acc = loop k {
@@ -332,23 +339,26 @@ emit_pat_test_deep(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, pid: 
         #err(e) -> {
           err' = #err(e);
         },
-        (em1, rd1, pv, is_any) -> if is_any {
-          cur' = em1;
-          crd' = rd1;
+        pt -> if pt.always {
+          cur' = pt.em;
+          crd' = pt.rd;
           always' = true;
         } else if pred < 0 {
-          cur' = em1;
-          crd' = rd1;
-          pred' = pv;
+          cur' = pt.em;
+          crd' = pt.rd;
+          pred' = pt.pred;
         } else {
-          (b2, ored) = irb_emit(em1.b, IR_OR, TY_I64, pred, pv, 0, 0, 0);
-          cur' = Emit(b: b2, exts: em1.exts);
-          crd' = rd1;
+          (b2, ored) = irb_emit(pt.em.b, IR_OR, TY_I64, pred, pt.pred, 0, 0, 0);
+          cur' = Emit(b: b2, exts: pt.em.exts);
+          crd' = pt.rd;
           pred' = ored;
         },
       };
     };
-    match acc.err { #none -> (acc.cur, acc.crd, acc.pred, acc.always), e -> e }
+    match acc.err {
+      #none -> PatTestRes(em: acc.cur, rd: acc.crd, pred: acc.pred, always: acc.always),
+      e -> e,
+    }
   },
   #atom(pa) -> match scrut {
     #tagged(tv, pv, bty) -> emit_nested_atom_test(
@@ -367,7 +377,7 @@ emit_pat_test_deep(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, pid: 
     #tagged(tv, _pv, _bty) -> {
       (b1, z) = irb_const_i64(em.b, 0);
       (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, z, CC_E, 0, 0);
-      (Emit(b: b2, exts: em.exts), rd, eq, false)
+      PatTestRes(em: Emit(b: b2, exts: em.exts), rd:, pred: eq, always: false)
     },
     _ -> emit_tuple_pat_test(ro, em, rd, scrut, ps),
   },

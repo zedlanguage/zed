@@ -27,7 +27,7 @@ import stage1_driver.lower_call.{emit_fn_return};
 
 import stage1_driver.lower_frames.{Emit, IfElseFrame, LowerRo, LowerSt, LowerVal};
 
-import stage1_driver.lower_loop_util.{alloc_block_params};
+import stage1_driver.ir_build_ext.{alloc_block_params_like};
 
 import stage1_driver.lower_util.{flatten_lower_val, lookup_loop_val, unflatten_lower_val};
 
@@ -86,14 +86,17 @@ record_exposed_bind(
   match res.err { #none -> (res.cur, res.em, res.et, res.en, res.sl, res.stys), e -> e }
 }
 
+/// Result of closing one branch arm (`if`/`else` or `match`) keeping state, jump index, and value separated.
+struct BranchArmRes { st: LowerSt, jmp: int, val: LowerVal }
+
 /// Finishes one `if`/`else` or `match` arm: emits function return when [in_tail], else emits a placeholder
 /// `IR_JMP`.
-finish_branch_arm(ro: LowerRo, st: LowerSt, val: LowerVal, in_tail: bool) -> (LowerSt, int, LowerVal)
-  | CompileErr = if st.terminated { (st, -1, #term) } else if in_tail {
-  match emit_fn_return(ro, st, val) { #err(e) -> #err(e), st2 -> (st2, -1, #term) }
+finish_branch_arm(ro: LowerRo, st: LowerSt, val: LowerVal, in_tail: bool) -> BranchArmRes
+  | CompileErr = if st.terminated { BranchArmRes(st:, jmp: -1, val: #term) } else if in_tail {
+  match emit_fn_return(ro, st, val) { #err(e) -> #err(e), st2 -> BranchArmRes(st: st2, jmp: -1, val: #term) }
 } else {
   (b2, jidx) = irb_emit_jmp_placeholder(st.b);
-  (st with { b = b2 }, jidx, val)
+  BranchArmRes(st: st with { b = b2 }, jmp: jidx, val:)
 };
 
 /// Unifies two branch [LowerVal] shapes, allowing scalar/boxed/array/agg promotion into `#tagged` unions and
@@ -182,6 +185,12 @@ local unify_all_arm_vals(arm_vals: [LowerVal]) -> LowerVal | CompileErr {
   match st.err { #none -> match st.acc { #none -> #void, t -> t }, e -> e }
 }
 
+/// Prepared join-arm trampoline state keeping [Emit], source vregs, and jump indices separated.
+local struct JoinPrepRes { em: Emit, srcs: [[int]], jmps: [int] }
+
+/// Joined branch result keeping [LowerSt] and result [LowerVal] separated.
+struct JoinRes { st: LowerSt, val: LowerVal }
+
 /// Inserts promotion/boxing trampolines for arms that mix non-tagged with `#tagged` or `#agg` with `#boxed`.
 local prep_arm_trampolines(
   ro: LowerRo,
@@ -189,7 +198,7 @@ local prep_arm_trampolines(
   tmpl: LowerVal,
   arm_jmps: [int],
   arm_vals: [LowerVal],
-) -> (Emit, [[int]], [int]) | CompileErr {
+) -> JoinPrepRes | CompileErr {
   prep = loop a {
     initial .cur = em_in;
     initial .srcs: [[int]] = [];
@@ -254,7 +263,7 @@ local prep_arm_trampolines(
       jmps' = jmps.push(orig_j);
     };
   };
-  match prep.err { #none -> (prep.cur, prep.srcs, prep.jmps), e -> e }
+  match prep.err { #none -> JoinPrepRes(em: prep.cur, srcs: prep.srcs, jmps: prep.jmps), e -> e }
 }
 
 /// Patches all branch jump edges [jmps] into join block [jblk] with result + changed loop-var phi edges.
@@ -300,13 +309,16 @@ join_multi_arms(
   arm_jmps: [int],
   arm_vals: [LowerVal],
   arm_primeds: [Map(Utf8String, LowerVal)],
-) -> (LowerSt, LowerVal) | CompileErr = match unify_all_arm_vals(arm_vals) {
+) -> JoinRes | CompileErr = match unify_all_arm_vals(arm_vals) {
   #err(e) -> #err(e),
   tmpl -> match prep_arm_trampolines(ro, Emit(b: st_in.b, exts: st_in.exts), tmpl, arm_jmps, arm_vals) {
     #err(e) -> #err(e),
-    (em_prep, srcs, jmps) -> {
+    pr -> {
+      em_prep = pr.em;
+      srcs = pr.srcs;
+      jmps = pr.jmps;
       (b0, jblk) = irb_open_block(em_prep.b);
-      (b1, res_phis) = alloc_block_params(b0, flatten_lower_val(tmpl).len);
+      (b1, res_phis) = alloc_block_params_like(b0, srcs[0] else #outOfBounds -> []);
       (res_val, _off) = unflatten_lower_val(tmpl, res_phis, 0);
       lp = loop k {
         initial .b = b1;
@@ -324,7 +336,7 @@ join_multi_arms(
         }.yes;
         if any_chg {
           sh = st_in.loop_shapes[k] else #outOfBounds -> #void;
-          (bn, pvs) = alloc_block_params(b, flatten_lower_val(sh).len);
+          (bn, pvs) = alloc_block_params_like(b, flatten_lower_val(sh));
           (merged_lv, _o) = unflatten_lower_val(sh, pvs, 0);
           b' = bn;
           pd' = loop j {
@@ -347,8 +359,8 @@ join_multi_arms(
         lp.pd,
         lp.chg_lvs,
       );
-      (
-        st_in with {
+      JoinRes(
+        st: st_in with {
           b = b_done,
           exts = em_prep.exts,
           env = base_env,
@@ -356,7 +368,7 @@ join_multi_arms(
           primed_written = merged_written,
           terminated = false,
         },
-        res_val,
+        val: res_val,
       )
     },
   },
@@ -373,10 +385,7 @@ union_str_sets(a: Set(Utf8String), b: Set(Utf8String), universe: [Utf8String]) -
 }.out;
 
 /// Merges open `then`/`else` branches at a new join block, rejecting one-armed value-returning `if`.
-join_if_branches(ro: LowerRo, fr: IfElseFrame, e_st: LowerSt, e_jmp: int, e_val: LowerVal) -> (
-  LowerSt,
-  LowerVal,
-)
+join_if_branches(ro: LowerRo, fr: IfElseFrame, e_st: LowerSt, e_jmp: int, e_val: LowerVal) -> JoinRes
   | CompileErr {
   if !fr.has_else && fr.t_jmp >= 0 && match fr.t_val { #void -> false, #term -> false, _ -> true } {
     err_check("one-armed `if` without `else` cannot produce a value")

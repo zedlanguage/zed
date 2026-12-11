@@ -26,8 +26,10 @@ import stage1_driver.check_ext.{
 
 import stage1_driver.const_eval.{
   eval_const_expr,
+  eval_f64_const_expr,
   eval_str_const_expr,
   extract_foreign_c_sym,
+  is_f64_const_expr,
   is_str_const_expr,
   unwrap_decl_annots,
 };
@@ -56,6 +58,8 @@ struct EnvAccum {
   pub_consts: Map(Utf8String, int),
   str_consts: Map(Utf8String, Utf8String),
   pub_str_consts: Map(Utf8String, Utf8String),
+  f64_consts: Map(Utf8String, Utf8String),
+  pub_f64_consts: Map(Utf8String, Utf8String),
   aliases: Map(Utf8String, S1Type),
   pub_aliases: Map(Utf8String, S1Type),
   alias_names: Set(Utf8String),
@@ -224,9 +228,19 @@ local register_const_decl(arena: AstArena, it: StringInterner, acc: EnvAccum, db
       nm = interner_resolve_or_empty(it, sym);
       if acc.consts.contains(nm)
         || acc.str_consts.contains(nm)
+        || acc.f64_consts.contains(nm)
         || acc.fn_by_name.contains(nm)
         || acc.struct_by_name.contains(nm) {
         err_check("duplicate top-level constant `" ++ nm ++ "`")
+      } else if is_f64_const_expr(arena, it, acc.f64_consts, db.value) {
+        match eval_f64_const_expr(arena, it, acc.f64_consts, db.value) {
+          #err(e) -> #err(e),
+          bits -> acc with {
+            f64_consts = acc.f64_consts.set(nm, bits),
+            pub_f64_consts = if db.is_local then acc.pub_f64_consts else acc.pub_f64_consts.set(nm, bits),
+            local_names = if db.is_local then acc.local_names.insert(nm) else acc.local_names,
+          },
+        }
       } else if is_str_const_expr(arena, it, acc.str_consts, db.value) {
         match eval_str_const_expr(arena, it, acc.str_consts, db.value) {
           #err(e) -> #err(e),
@@ -421,6 +435,8 @@ build_module_env(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> Mo
     pub_consts: Map(),
     str_consts: Map(),
     pub_str_consts: Map(),
+    f64_consts: Map(),
+    pub_f64_consts: Map(),
     aliases: Map(),
     pub_aliases: Map(),
     alias_names: Set(),
@@ -440,9 +456,12 @@ build_module_env(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> Mo
         struct_by_name: acc.struct_by_name,
         consts: acc.consts,
         str_consts: acc.str_consts,
+        f64_consts: acc.f64_consts,
         aliases: acc.aliases,
         atom_fields: acc.atom_fields,
         atom_tag_masks: acc.atom_tag_masks,
+        lambda_syms: Map(),
+        fnref_syms: Map(),
       )
     },
   }

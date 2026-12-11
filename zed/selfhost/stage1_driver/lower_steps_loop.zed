@@ -21,6 +21,8 @@ import stage1_driver.ir_build.{
   irb_patch_jmp_phi,
 };
 
+import stage1_driver.ir_build_ext.{alloc_block_params_like};
+
 import stage1_driver.lower_box.{coerce_val_to_type, unbox_word_to_val};
 
 import stage1_driver.lower_frames.{
@@ -37,7 +39,6 @@ import stage1_driver.lower_frames.{
 };
 
 import stage1_driver.lower_loop_util.{
-  alloc_block_params,
   bind_loop_vals,
   build_next_loop_vregs,
   close_loop_exit_block,
@@ -68,6 +69,18 @@ local finish_loop_tail(
   ),
 };
 
+/// Flattens all initial [LowerVal]s into one contiguous SSA vreg array for loop header phi edges.
+local flatten_all_vals(vals: [LowerVal]) -> [int] = loop k {
+  initial .out: [int] = [];
+  while k < vals.len;
+  fv = flatten_lower_val(vals[k] else #outOfBounds -> #void);
+  out' = loop j {
+    initial .a = out;
+    while j < fv.len;
+    a' = a.push(gi(fv, j, 0));
+  }.a;
+}.out;
+
 /// Opens the loop header block with flattened `IR_BLOCK_PARAM`s after all `initial` values are evaluated.
 local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
   has_exp = loop k {
@@ -79,19 +92,10 @@ local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
   }.yes;
   bad_mix = has_exp && match lif.tail { #none -> false, _ -> true };
   if bad_mix { err_check("cannot mix `initial .x` with bare return expression in loop") } else {
-    flat_inits = loop k {
-      initial .out: [int] = [];
-      while k < lif.init_vals.len;
-      fv = flatten_lower_val(lif.init_vals[k] else #outOfBounds -> #void);
-      out' = loop j {
-        initial .a = out;
-        while j < fv.len;
-        a' = a.push(gi(fv, j, 0));
-      }.a;
-    }.out;
+    flat_inits = flatten_all_vals(lif.init_vals);
     (b1, entry_jmp) = irb_emit_jmp_placeholder(m.st.b);
     (b2, hdr_blk) = irb_open_block(b1);
-    (b3, hdr_vs) = alloc_block_params(b2, flat_inits.len);
+    (b3, hdr_vs) = alloc_block_params_like(b2, flat_inits);
     b4 = irb_patch_jmp_phi(b3, entry_jmp, hdr_blk, hdr_vs, flat_inits);
     lbf = LoopBodyFrame(
       outer_env: m.st.env,
@@ -128,6 +132,7 @@ local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
       consts: m.st.consts,
       exts: m.st.exts,
       rodata: m.st.rodata,
+      pending_closures: m.st.pending_closures,
       terminated: false,
     );
     match lif.parts.while_cond {
@@ -266,24 +271,24 @@ local push_multi_init_tuple(
 ) -> Machine | CompileErr = match iv {
   #agg(ag) -> if ag.slots.len < tnames.len { err_check("multi-initial tuple arity mismatch") } else {
     app = loop j {
-      initial .cb = m.st.b;
+      initial .cur = Emit(b: m.st.b, exts: m.st.exts);
       initial .ns = lif.names;
       initial .iv_acc = lif.init_vals;
       initial .efs = lif.exposed_flags;
       while j < tnames.len;
-      (b1, lv_j) = unbox_word_to_val(
+      (em1, lv_j) = unbox_word_to_val(
         ro.mod_env,
-        cb,
+        cur,
         gi(ag.slots, j, 0),
         ag.slot_types[j] else #outOfBounds -> #int,
       );
-      cb' = b1;
+      cur' = em1;
       ns' = ns.push(tnames[j] else #outOfBounds -> "");
       iv_acc' = iv_acc.push(lv_j);
       efs' = efs.push(eflags[j] else #outOfBounds -> false);
     };
     m with {
-      st = m.st with { b = app.cb },
+      st = m.st with { b = app.cur.b, exts = app.cur.exts },
       vals = vs,
       frames = m.frames.push(
         #loopInit(lif with { names = app.ns, init_vals = app.iv_acc, exposed_flags = app.efs }),
@@ -293,20 +298,25 @@ local push_multi_init_tuple(
   #boxed(ptr, ty) -> {
     etys: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
     app = loop j {
-      initial .cb = m.st.b;
+      initial .cur = Emit(b: m.st.b, exts: m.st.exts);
       initial .ns = lif.names;
       initial .iv_acc = lif.init_vals;
       initial .efs = lif.exposed_flags;
       while j < tnames.len;
-      (b1, wk) = irb_load_i64(cb, ptr, j * 8);
-      (b2, lv_j) = unbox_word_to_val(ro.mod_env, b1, wk, etys[j] else #outOfBounds -> #any);
-      cb' = b2;
+      (b1, wk) = irb_load_i64(cur.b, ptr, j * 8);
+      (em2, lv_j) = unbox_word_to_val(
+        ro.mod_env,
+        Emit(b: b1, exts: cur.exts),
+        wk,
+        etys[j] else #outOfBounds -> #any,
+      );
+      cur' = em2;
       ns' = ns.push(tnames[j] else #outOfBounds -> "");
       iv_acc' = iv_acc.push(lv_j);
       efs' = efs.push(eflags[j] else #outOfBounds -> false);
     };
     m with {
-      st = m.st with { b = app.cb },
+      st = m.st with { b = app.cur.b, exts = app.cur.exts },
       vals = vs,
       frames = m.frames.push(
         #loopInit(lif with { names = app.ns, init_vals = app.iv_acc, exposed_flags = app.efs }),

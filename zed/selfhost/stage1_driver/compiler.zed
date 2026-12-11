@@ -20,9 +20,13 @@ import pipeline.{compile_and_verify_fn};
 
 import stage1_driver.classify.{bench_o1_classify_probe};
 
-import stage1_driver.lower_expr.{lower_fn_to_ir_full};
+import stage1_driver.closure_plan.{FnRefPlan, plan_workspace_closures};
 
-import stage1_driver.lower_frames.{ExtPool, ext_pool_new};
+import stage1_driver.lower_closure.{emit_empty_stub_ir, emit_fnref_thunk_ir};
+
+import stage1_driver.lower_expr.{lower_closure_to_ir_full, lower_fn_to_ir_with_closures};
+
+import stage1_driver.lower_frames.{ExtPool, PendingClosure, ext_pool_new};
 
 import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
 
@@ -30,33 +34,145 @@ import stage1_driver.rodata.{RodataPool, rodata_pool_new};
 
 import stage1_driver.types.{CheckSummary, CompileErr, FnSig, empty_fn_sig, err_backend, err_crypto};
 
-/// Lowers every function across all topologically ordered modules in [ws] to Low-ZIR `IrFunc` values,
-/// threading the lazy external runtime symbol table [ExtPool] and `.rodata` string pool [RodataPool].
-local lower_workspace_fns(ws: WorkspaceEnv) -> ([IrFunc], ExtPool, RodataPool) | CompileErr {
+/// Result of draining lifted closures keeping `IrFunc` map, `ExtPool`, and `RodataPool` separated.
+local struct DrainOut { ir_m: Map(int, IrFunc), exts: ExtPool, rd: RodataPool }
+
+/// Result of emitting function-ref wrapper thunks keeping `IrFunc` map and `ExtPool` separated.
+local struct ThunksOut { ir_m: Map(int, IrFunc), exts: ExtPool }
+
+/// Drains all queued [PendingClosure]s iteratively (including nested closures) into [ir0].
+local drain_pending_closures(
+  ws: WorkspaceEnv,
+  ir0: Map(int, IrFunc),
+  q0: [PendingClosure],
+  exts0: ExtPool,
+  rd0: RodataPool,
+) -> DrainOut | CompileErr {
+  st = loop {
+    initial .ir_m = ir0;
+    initial .q = q0;
+    initial head = 0;
+    initial .exts = exts0;
+    initial .rd = rd0;
+    initial .err: CompileErr | #none = #none;
+    while head < q.len && match err { #none -> true, _ -> false };
+    match q[head] {
+      #outOfBounds -> {
+        head' = head + 1;
+      },
+      pc -> match ws.units[pc.unit_idx] {
+        #outOfBounds -> {
+          err' = err_backend("missing parsed unit for closure");
+        },
+        unit -> match lower_closure_to_ir_full(unit.arena, unit.it, unit.scope, pc, exts, rd) {
+          #err(e) -> {
+            err' = #err(e with { msg = "[" ++ unit.name ++ "::<closure>] " ++ e.msg });
+          },
+          out -> {
+            ir_m' = ir_m.set(pc.sym_idx, out.irf);
+            exts' = out.exts;
+            rd' = out.rd;
+            head' = head + 1;
+            q' = loop k {
+              initial .acc = q;
+              while k < out.closures.len;
+              acc' = match out.closures[k] { #outOfBounds -> acc, np -> acc.push(np) };
+            }.acc;
+          },
+        },
+      },
+    };
+  };
+  match st.err { #err(e) -> #err(e), #none -> DrainOut(ir_m: st.ir_m, exts: st.exts, rd: st.rd) }
+}
+
+/// Emits uniform closure wrapper thunks for all value-position top-level function references [fnrefs].
+local emit_all_fnref_thunks(
+  ws: WorkspaceEnv,
+  fnrefs: [FnRefPlan],
+  ir0: Map(int, IrFunc),
+  exts0: ExtPool,
+) -> ThunksOut | CompileErr {
+  st = loop k {
+    initial .ir_m = ir0;
+    initial .exts = exts0;
+    initial .err: CompileErr | #none = #none;
+    while k < fnrefs.len && match err { #none -> true, _ -> false };
+    fp = fnrefs[k] else #outOfBounds -> FnRefPlan(orig_fidx: -1, sym_idx: -1);
+    orig_sig = ws.fns[fp.orig_fidx] else #outOfBounds -> empty_fn_sig();
+    match ws.units[orig_sig.unit_idx] {
+      #outOfBounds -> {
+        err' = err_backend("missing unit for function-ref thunk");
+      },
+      unit -> match emit_fnref_thunk_ir(unit.scope, orig_sig, exts) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        th -> {
+          ir_m' = ir_m.set(fp.sym_idx, th.irf);
+          exts' = th.exts;
+        },
+      },
+    };
+  };
+  match st.err { #err(e) -> #err(e), #none -> ThunksOut(ir_m: st.ir_m, exts: st.exts) }
+}
+
+/// Lowers every user function, lifted closure, and function-reference thunk across all modules in [ws0].
+local lower_workspace_fns(ws0: WorkspaceEnv) -> ([FnSig], [IrFunc], ExtPool, RodataPool) | CompileErr {
+  orig_fn_cnt = ws0.fns.len;
+  plan = plan_workspace_closures(ws0);
+  ws = plan.ws;
   st = loop i {
-    initial .irs: [IrFunc] = [];
+    initial .ir_by_sym: Map(int, IrFunc) = Map();
+    initial .queue: [PendingClosure] = [];
     initial .exts = ext_pool_new();
     initial .rd = rodata_pool_new();
     initial .err: CompileErr | #none = #none;
-    while i < ws.fns.len && match err { #none -> true, _ -> false };
+    while i < orig_fn_cnt && match err { #none -> true, _ -> false };
     sig = ws.fns[i] else #outOfBounds -> empty_fn_sig();
     match ws.units[sig.unit_idx] {
       #outOfBounds -> {
         err' = err_backend("missing parsed unit for function `" ++ sig.name ++ "`");
       },
-      unit -> match lower_fn_to_ir_full(unit.arena, unit.it, unit.scope, sig, exts, rd) {
+      unit -> match lower_fn_to_ir_with_closures(unit.arena, unit.it, unit.scope, sig, exts, rd) {
         #err(e) -> {
           err' = #err(e with { msg = "[" ++ unit.name ++ "::" ++ sig.name ++ "] " ++ e.msg });
         },
-        (irf, ex2, rd2) -> {
-          irs' = irs.push(irf);
-          exts' = ex2;
-          rd' = rd2;
+        out -> {
+          ir_by_sym' = ir_by_sym.set(sig.sym_idx, out.irf);
+          exts' = out.exts;
+          rd' = out.rd;
+          queue' = loop k {
+            initial .q = queue;
+            while k < out.closures.len;
+            q' = match out.closures[k] { #outOfBounds -> q, pc -> q.push(pc) };
+          }.q;
         },
       },
     };
   };
-  match st.err { #none -> (st.irs, st.exts, st.rd), e -> e }
+  match st.err {
+    #err(e) -> #err(e),
+    #none -> match drain_pending_closures(ws, st.ir_by_sym, st.queue, st.exts, st.rd) {
+      #err(e) -> #err(e),
+      dr -> match emit_all_fnref_thunks(ws, plan.fnrefs, dr.ir_m, dr.exts) {
+        #err(e) -> #err(e),
+        tk -> {
+          ir_f = tk.ir_m;
+          ex_f = tk.exts;
+          rd_c = dr.rd;
+          stub = emit_empty_stub_ir();
+          ordered = loop k {
+            initial .out: [IrFunc] = [];
+            while k < ws.fns.len;
+            out' = out.push(ir_f.get(k) else #notFound -> stub);
+          }.out;
+          (ws.fns, ordered, ex_f, rd_c)
+        },
+      },
+    },
+  }
 }
 
 /// Compiles and independently verifies one lowered `IrFunc` via `x64_full`'s `compile_and_verify_fn`.
@@ -176,7 +292,7 @@ compile_workspace_to_elf64_obj(sources: Map(Utf8String, Utf8String), entry_name:
   #err(e) -> #err(e),
   ws -> match lower_workspace_fns(ws) {
     #err(e) -> #err(e),
-    (irs, exts, rd) -> emit_units_elf64(ws.fns, irs, exts, rd),
+    (all_fns, irs, exts, rd) -> emit_units_elf64(all_fns, irs, exts, rd),
   },
 };
 
@@ -194,14 +310,14 @@ check_workspace(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) ->
   #err(e) -> #err(e),
   ws -> match lower_workspace_fns(ws) {
     #err(e) -> #err(e),
-    (irs, _exts, _rd) -> {
+    (all_fns, irs, _exts, _rd) -> {
       val_st = loop i {
         initial .blks = 0;
         initial .insts = 0;
         initial .cs = 0;
         initial .err: CompileErr | #none = #none;
         while i < irs.len && match err { #none -> true, _ -> false };
-        sig = ws.fns[i] else #outOfBounds -> empty_fn_sig();
+        sig = all_fns[i] else #outOfBounds -> empty_fn_sig();
         step = match irs[i] {
           #outOfBounds -> (blks, insts, cs, err),
           irf -> match ir_validate(irf) {

@@ -1,0 +1,257 @@
+//! Iterative parser helpers for `for` comprehensions, binary range expressions (`..<`, `..=`, `..`), and
+//! lambda expressions (`x -> body`, `(params) -> body`) in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Executes with `O(1)` native call stack and `O(1)` paren-lambda lookahead
+//! via `p.jump`.
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{ExprFor, ExprLambda, ExprRange, ForGen};
+
+import syntax.ast.expr_ops.{Param, RangeKind};
+
+import syntax.ast.ids.{TypeId};
+
+import syntax.token.{Token, tok_describe};
+
+import stage1_driver.parse_core.{
+  FastP,
+  fp_bump,
+  fp_cur,
+  fp_find_close,
+  fp_intern_span,
+  fp_is_word,
+  fp_merge,
+  fp_span,
+};
+
+import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, pop_expr};
+
+import stage1_driver.parse_types.{fp_parse_type};
+
+import stage1_driver.types.{CompileErr, err_parse};
+
+/// Returns `true` iff `(...)` starting at `p.pos` is immediately followed by `->` (lambda parameter list).
+fp_looks_like_paren_lambda(p: FastP) -> bool {
+  cl = fp_find_close(p, p.pos);
+  if cl < 0 { false } else {
+    nxt = (p.tokens[cl + 1] else #outOfBounds -> Token(kind: #eof, span: span_synthetic())).kind;
+    match nxt { #arrow -> true, _ -> false }
+  }
+}
+
+/// Parses one `for` generator binder chain (`x`, `_`, or `k -> v`) up to and consuming `in`.
+local parse_for_binders_in(p: FastP) -> (FastP, [BindTarget], Span) | CompileErr {
+  gsp = fp_span(p);
+  st = loop {
+    initial .cur = p;
+    initial .bs: [BindTarget] = [];
+    initial .err: CompileErr | #none = #none;
+    initial done = false;
+    while !done && match err { #none -> true, _ -> false };
+    step = match fp_cur(cur) {
+      #ident(sym) -> (fp_bump(cur), bs.push(#name(sym))),
+      #underscore -> (fp_bump(cur), bs.push(#wild)),
+      k -> err_parse("expected `for` binder name or `_`, found `" ++ tok_describe(k) ++ "`"),
+    };
+    match step {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      (p1, bs1) -> {
+        bs' = bs1;
+        match fp_cur(p1) {
+          #arrow -> {
+            cur' = fp_bump(p1);
+          },
+          _ -> {
+            cur' = p1;
+            done' = true;
+          },
+        };
+      },
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #none -> match fp_cur(st.cur) {
+      #kw(#in) -> (fp_bump(st.cur), st.bs, gsp),
+      k -> err_parse("expected `in` after `for` binder, found `" ++ tok_describe(k) ++ "`"),
+    },
+  }
+}
+
+/// Starts parsing a `for` comprehension (`for x in iter [, ...] [where guard] { body }`).
+step_start_for(m: PMach, min_prec: int, stop_brace: bool) -> PMach | CompileErr {
+  sp = fp_span(m.p);
+  match parse_for_binders_in(fp_bump(m.p)) {
+    #err(e) -> #err(e),
+    (p1, bs, gsp) -> m with {
+      p = p1,
+      frames = m.frames
+        .push(#afterAtom(min_prec, stop_brace))
+        .push(#forIterDone(sp, [], bs, gsp))
+        .push(#expr(0, true)),
+    },
+  }
+}
+
+/// Parses parenthesized lambda parameter list `([p[: T], ...])` and consumes trailing `->`.
+local parse_lambda_params(p: FastP) -> (FastP, [Param]) | CompileErr {
+  p0 = fp_bump(p);
+  st = loop {
+    initial .cur = p0;
+    initial .ps: [Param] = [];
+    initial .err: CompileErr | #none = #none;
+    initial done = false;
+    while !done && match err { #none -> true, _ -> false };
+    match fp_cur(cur) {
+      #rParen -> {
+        cur' = fp_bump(cur);
+        done' = true;
+      },
+      #ident(sym) -> {
+        sp = fp_span(cur);
+        p1 = fp_bump(cur);
+        ty_res = match fp_cur(p1) { #colon -> fp_parse_type(fp_bump(p1)), _ -> (p1, -1) };
+        match ty_res {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          (p2, tid) -> {
+            ty_opt: TypeId | #none = if tid >= 0 then tid else #none;
+            ps' = ps.push(Param(name: sym, ty: ty_opt, default: #none, span: sp));
+            cur' = match fp_cur(p2) { #comma -> fp_bump(p2), _ -> p2 };
+          },
+        };
+      },
+      #underscore -> {
+        sp = fp_span(cur);
+        (p_i, sym) = fp_intern_span(cur, sp);
+        p1 = fp_bump(p_i);
+        ty_res = match fp_cur(p1) { #colon -> fp_parse_type(fp_bump(p1)), _ -> (p1, -1) };
+        match ty_res {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          (p2, tid) -> {
+            ty_opt: TypeId | #none = if tid >= 0 then tid else #none;
+            ps' = ps.push(Param(name: sym, ty: ty_opt, default: #none, span: sp));
+            cur' = match fp_cur(p2) { #comma -> fp_bump(p2), _ -> p2 };
+          },
+        };
+      },
+      k -> {
+        err' = err_parse("expected lambda parameter or `)`, found `" ++ tok_describe(k) ++ "`");
+      },
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #none -> match fp_cur(st.cur) {
+      #arrow -> (fp_bump(st.cur), st.ps),
+      k -> err_parse("expected `->` after lambda parameters, found `" ++ tok_describe(k) ++ "`"),
+    },
+  }
+}
+
+/// Starts parsing a parenthesized lambda `(params...) -> body`.
+step_start_paren_lambda(m: PMach, min_prec: int, stop_brace: bool) -> PMach | CompileErr {
+  sp = fp_span(m.p);
+  match parse_lambda_params(m.p) {
+    #err(e) -> #err(e),
+    (p1, ps) -> m with {
+      p = p1,
+      frames = m.frames
+        .push(#afterAtom(min_prec, stop_brace))
+        .push(#mkLambda(sp, ps))
+        .push(#expr(0, stop_brace)),
+    },
+  }
+}
+
+/// Starts parsing a single-parameter lambda `x -> body` or `_ -> body`.
+step_start_ident_lambda(m: PMach, sym: SymId, sp: Span, min_prec: int, stop_brace: bool) -> PMach {
+  ps = [Param(name: sym, ty: #none, default: #none, span: sp)];
+  m with {
+    p = fp_bump(fp_bump(m.p)),
+    frames = m.frames
+      .push(#afterAtom(min_prec, stop_brace))
+      .push(#mkLambda(sp, ps))
+      .push(#expr(0, stop_brace)),
+  }
+}
+
+/// Steps range, `for`-comprehension, and lambda completion frames.
+step_for_lam_frames(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
+  #mkRange(kind, lhs, sp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, rhs) -> emit_expr(
+      m with { exprs = es },
+      #range(ExprRange(start: lhs, kind:, end: rhs)),
+      fp_merge(sp, fp_span(m.p)),
+    ),
+  },
+  #forIterDone(sp, gens, bs, gsp) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, iter_eid) -> {
+      gens2 = gens.push(ForGen(binders: bs, iter: iter_eid, span: fp_merge(gsp, fp_span(m.p))));
+      m0 = m with { exprs = es };
+      match fp_cur(m0.p) {
+        #comma -> match parse_for_binders_in(fp_bump(m0.p)) {
+          #err(e) -> #err(e),
+          (p1, bs2, gsp2) -> m0 with {
+            p = p1,
+            frames = m0.frames.push(#forIterDone(sp, gens2, bs2, gsp2)).push(#expr(0, true)),
+          },
+        },
+        _ -> if fp_is_word(m0.p, "where") {
+          m0 with {
+            p = fp_bump(m0.p),
+            frames = m0.frames.push(#forGuardDone(sp, gens2)).push(#expr(0, true)),
+          }
+        } else {
+          match fp_cur(m0.p) {
+            #lBrace -> m0 with {
+              p = fp_bump(m0.p),
+              frames = m0.frames.push(#forBodyDone(sp, gens2, #none)).push(#blockNext(fp_span(m0.p), [])),
+            },
+            k -> err_parse("expected `{` for `for` body, found `" ++ tok_describe(k) ++ "`"),
+          }
+        },
+      }
+    },
+  },
+  #forGuardDone(sp, gens) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, geid) -> match fp_cur(m.p) {
+      #lBrace -> m with {
+        p = fp_bump(m.p),
+        exprs = es,
+        frames = m.frames.push(#forBodyDone(sp, gens, geid)).push(#blockNext(fp_span(m.p), [])),
+      },
+      k -> err_parse("expected `{` after `for` guard, found `" ++ tok_describe(k) ++ "`"),
+    },
+  },
+  #forBodyDone(sp, gens, guard) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, body_eid) -> emit_expr(
+      m with { exprs = es },
+      #for(ExprFor(gens:, guard:, body: body_eid)),
+      fp_merge(sp, fp_span(m.p)),
+    ),
+  },
+  #mkLambda(sp, params) -> match pop_expr(m) {
+    #err(e) -> #err(e),
+    (es, body_eid) -> emit_expr(
+      m with { exprs = es },
+      #lambda(ExprLambda(params:, body: body_eid)),
+      fp_merge(sp, fp_span(m.p)),
+    ),
+  },
+  _ -> err_parse("internal for/lambda parser dispatch error"),
+};

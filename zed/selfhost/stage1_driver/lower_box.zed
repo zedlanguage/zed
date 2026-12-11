@@ -8,7 +8,7 @@ import bytes_util.{gi};
 
 import inst.{CC_E};
 
-import ir.{IR_CALL, IR_CMP, TY_I64};
+import ir.{IR_CALL, IR_CMP, TY_F64, TY_I64};
 
 import stage1_driver.ir_build.{
   IrBuilder,
@@ -27,6 +27,8 @@ import stage1_driver.ir_build.{
   irb_push_call_args,
   irb_store_i64,
 };
+
+import stage1_driver.ir_build_ext.{irb_param_ty};
 
 import stage1_driver.lower_frames.{AggVal, Emit, LowerVal, ext_pool_intern};
 
@@ -112,6 +114,14 @@ emit_rt_call(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit, in
   (Emit(b: b2, exts: ex2), res)
 }
 
+/// Emits a SysV call returning `TY_F64` (`xmm0`) to runtime helper [cname] with argument vregs [args].
+emit_rt_call_f64(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit, int) {
+  (ex2, sym) = ext_pool_intern(em.exts, fn_cnt, cname);
+  (b1, astart, alen) = irb_push_call_args(em.b, args);
+  (b2, res) = irb_emit(b1, IR_CALL, TY_F64, sym, astart, alen, 0, 0);
+  (Emit(b: b2, exts: ex2), res)
+}
+
 /// Emits a 2-word SysV call (`S1Word { tag, val }`) to runtime helper [cname] with argument vregs [args].
 emit_rt_call_word(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit, int, int) {
   (ex2, sym) = ext_pool_intern(em.exts, fn_cnt, cname);
@@ -135,7 +145,7 @@ emit_alloc_words(fn_cnt: int, em: Emit, words: [int]) -> (Emit, int) {
 /// Converts any [LowerVal] into a single 64-bit SSA word vreg for storage in arrays, maps, tuples, boxed
 /// structs, or tagged atom payloads.
 box_val_to_word(fn_cnt: int, em: Emit, lv: LowerVal) -> (Emit, int) | CompileErr = match lv {
-  #val(v, _) -> (em, v),
+  #val(v, ty) -> match ty { #f64 -> emit_rt_call(fn_cnt, em, "s1_f64_to_bits", [v]), _ -> (em, v) },
   #arr(p, _, _) -> (em, p),
   #boxed(p, _) -> (em, p),
   #tagged(tv, pv, _) -> emit_rt_call(fn_cnt, em, "s1_box_pair", [tv, pv]),
@@ -156,32 +166,36 @@ box_val_to_word(fn_cnt: int, em: Emit, lv: LowerVal) -> (Emit, int) | CompileErr
 };
 
 /// Reconstructs a typed [LowerVal] from a 1-word SSA vreg [wv] given expected static [S1Type] [ty].
-unbox_word_to_val(mod_env: ModuleEnv, b: IrBuilder, wv: int, ty: S1Type) -> (
-  IrBuilder,
+unbox_word_to_val(mod_env: ModuleEnv, em: Emit, wv: int, ty: S1Type) -> (
+  Emit,
   LowerVal,
 ) = if s1_type_is_tagged(ty) {
-  (b1, tv) = irb_load_i64(b, wv, 0);
+  (b1, tv) = irb_load_i64(em.b, wv, 0);
   (b2, pv) = irb_load_i64(b1, wv, 8);
-  (b2, #tagged(tv, pv, ty))
+  (Emit(b: b2, exts: em.exts), #tagged(tv, pv, ty))
 } else {
   match ty {
-    #array(ety) -> (b, #arr(wv, ety, -1)),
+    #f64 -> {
+      (em1, fv) = emit_rt_call_f64(mod_env.fns.len, em, "s1_f64_from_bits", [wv]);
+      (em1, #val(fv, #f64))
+    },
+    #array(ety) -> (em, #arr(wv, ety, -1)),
     #struct(sname) -> match mod_env.struct_by_name.get(sname) {
-      #notFound -> (b, #boxed(wv, ty)),
+      #notFound -> (em, #boxed(wv, ty)),
       sidx -> {
         sl = mod_env.structs[sidx] else #outOfBounds -> empty_struct_layout();
-        if !s1_struct_is_scalarized(sl) { (b, #boxed(wv, ty)) } else if sl.fields.len == 0 {
-          (b, #agg(make_scalar_struct_agg(sl, [])))
-        } else if sl.fields.len == 1 { (b, #agg(make_scalar_struct_agg(sl, [wv]))) } else {
-          (b1, f0) = irb_load_i64(b, wv, 0);
+        if !s1_struct_is_scalarized(sl) { (em, #boxed(wv, ty)) } else if sl.fields.len == 0 {
+          (em, #agg(make_scalar_struct_agg(sl, [])))
+        } else if sl.fields.len == 1 { (em, #agg(make_scalar_struct_agg(sl, [wv]))) } else {
+          (b1, f0) = irb_load_i64(em.b, wv, 0);
           (b2, f1) = irb_load_i64(b1, wv, 8);
-          (b2, #agg(make_scalar_struct_agg(sl, [f0, f1])))
+          (Emit(b: b2, exts: em.exts), #agg(make_scalar_struct_agg(sl, [f0, f1])))
         }
       },
     },
-    #tuple(ts) -> if ts.len == 0 then (b, #val(wv, #unit)) else (b, #boxed(wv, ty)),
-    #record(_) -> (b, #boxed(wv, ty)),
-    _ -> (b, #val(wv, ty)),
+    #tuple(ts) -> if ts.len == 0 then (em, #val(wv, #unit)) else (em, #boxed(wv, ty)),
+    #record(_) -> (em, #boxed(wv, ty)),
+    _ -> (em, #val(wv, ty)),
   }
 };
 
@@ -369,6 +383,24 @@ unwrap_tagged_container_hit(em: Emit, tv: int, pv: int, val_ty: S1Type, miss_ato
   (Emit(b: b13, exts: em.exts), #tagged(p_tv, p_pv, s1_union_merge(val_ty, #atom(miss_atom))))
 }
 
+/// Allocates one single-slot incoming `IR_PARAM` (`TY_F64` for `#f64`, `TY_I64` otherwise) and wraps it.
+local emit_single_param_slot(b: IrBuilder, pidx: int, psec: int, pty: S1Type, wipes: [int]) -> (
+  IrBuilder,
+  LowerVal,
+  [int],
+) {
+  (b1, pv) = match pty { #f64 -> irb_param_ty(b, pidx, TY_F64, psec), _ -> irb_param(b, pidx, psec) };
+  w2 = if psec != 0 then wipes.push(pv) else wipes;
+  lv = match pty {
+    #tuple(ts) -> if ts.len == 0 then #val(pv, #unit) else #boxed(pv, pty),
+    #record(_) -> #boxed(pv, pty),
+    #array(ety) -> #arr(pv, ety, -1),
+    #struct(_) -> #boxed(pv, pty),
+    _ -> #val(pv, pty),
+  };
+  (b1, lv, w2)
+}
+
 /// Allocates incoming `IR_PARAM` vregs for all formal parameters of [sig].
 emit_fn_params_box(mod_env: ModuleEnv, sig: FnSig) -> (IrBuilder, Map(Utf8String, LowerVal), [int]) {
   init = loop p {
@@ -388,59 +420,36 @@ emit_fn_params_box(mod_env: ModuleEnv, sig: FnSig) -> (IrBuilder, Map(Utf8String
       wipes' = if psec != 0 then wipes.push(tv).push(pv) else wipes;
       pidx' = pidx + 2;
     } else {
-      match pty {
+      sc_sl = match pty {
         #struct(sname) -> {
           sl = lookup_struct_layout(mod_env, sname);
-          if s1_struct_is_scalarized(sl) {
-            fl = loop k {
-              initial .cb = b;
-              initial .sl_vs: [int] = [];
-              initial .cw = wipes;
-              while k < sl.fields.len;
-              (bn, fv) = irb_param(cb, pidx + k, psec);
-              cb' = bn;
-              sl_vs' = sl_vs.push(fv);
-              cw' = if psec != 0 then cw.push(fv) else cw;
-            };
-            b' = fl.cb;
-            env' = env.set(pname, #agg(make_scalar_struct_agg(sl, fl.sl_vs)));
-            wipes' = fl.cw;
-            pidx' = pidx + sl.fields.len;
-          } else {
-            (b1, pv) = irb_param(b, pidx, psec);
-            b' = b1;
-            env' = env.set(pname, #boxed(pv, pty));
-            wipes' = if psec != 0 then wipes.push(pv) else wipes;
-            pidx' = pidx + 1;
+          if s1_struct_is_scalarized(sl) then sl else #none
+        },
+        _ -> #none,
+      };
+      match sc_sl {
+        #none -> {
+          (b1, lv, w2) = emit_single_param_slot(b, pidx, psec, pty, wipes);
+          b' = b1;
+          env' = env.set(pname, lv);
+          wipes' = w2;
+          pidx' = pidx + 1;
+        },
+        sl -> {
+          fl = loop k {
+            initial .cb = b;
+            initial .sl_vs: [int] = [];
+            initial .cw = wipes;
+            while k < sl.fields.len;
+            (bn, fv) = irb_param(cb, pidx + k, psec);
+            cb' = bn;
+            sl_vs' = sl_vs.push(fv);
+            cw' = if psec != 0 then cw.push(fv) else cw;
           };
-        },
-        #tuple(ts) -> {
-          (b1, pv) = irb_param(b, pidx, psec);
-          b' = b1;
-          env' = env.set(pname, if ts.len == 0 then #val(pv, #unit) else #boxed(pv, pty));
-          wipes' = if psec != 0 then wipes.push(pv) else wipes;
-          pidx' = pidx + 1;
-        },
-        #record(_) -> {
-          (b1, pv) = irb_param(b, pidx, psec);
-          b' = b1;
-          env' = env.set(pname, #boxed(pv, pty));
-          wipes' = if psec != 0 then wipes.push(pv) else wipes;
-          pidx' = pidx + 1;
-        },
-        #array(ety) -> {
-          (b1, pv) = irb_param(b, pidx, psec);
-          b' = b1;
-          env' = env.set(pname, #arr(pv, ety, -1));
-          wipes' = if psec != 0 then wipes.push(pv) else wipes;
-          pidx' = pidx + 1;
-        },
-        _ -> {
-          (b1, pv) = irb_param(b, pidx, psec);
-          b' = b1;
-          env' = env.set(pname, #val(pv, pty));
-          wipes' = if psec != 0 then wipes.push(pv) else wipes;
-          pidx' = pidx + 1;
+          b' = fl.cb;
+          env' = env.set(pname, #agg(make_scalar_struct_agg(sl, fl.sl_vs)));
+          wipes' = fl.cw;
+          pidx' = pidx + sl.fields.len;
         },
       };
     };

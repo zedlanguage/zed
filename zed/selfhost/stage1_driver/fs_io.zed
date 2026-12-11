@@ -5,7 +5,9 @@
 //! Isolated impure boundary (`grants`: `fs, foreign(c)`). Every allocated C buffer, `FILE*`, and file
 //! descriptor is deterministically released on both success and failure paths.
 
-import stage1_driver.mod_topo.{extract_imports, join_dir_rel, split_path_dir_stem};
+import stage1_driver.manifest_roots.{parse_manifest_dep_roots, split_mod_pkg_prefix};
+
+import stage1_driver.mod_topo.{extract_imports_for, join_dir_rel, split_path_dir_stem};
 
 import stage1_driver.parse_decl.{parse_stage1_module};
 
@@ -257,18 +259,67 @@ local read_file_c_utf8(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
   }
 }
 
-/// Enqueues unvisited imported modules from parsed [text] onto `(q_mods, q_paths)` purely.
+/// Walks ancestor directories of [start_dir] locating a sibling `libzed/zed.manifest` root (`""` if absent).
+local find_sibling_libzed_root(start_dir: Utf8String) -> Utf8String = loop {
+  initial .cur_dir = start_dir;
+  initial .found = "";
+  initial done = false;
+  while !done && found == "";
+  cand = join_dir_rel(cur_dir, "libzed");
+  if file_exists_c(join_dir_rel(cand, "zed.manifest")) {
+    found' = cand;
+  } else if cur_dir == "" || cur_dir == "/" {
+    done' = true;
+  } else {
+    (par_dir, leaf_dir) = split_path_dir_stem(cur_dir);
+    if leaf_dir == "" || par_dir == cur_dir {
+      done' = true;
+    } else {
+      cur_dir' = par_dir;
+    };
+  };
+}.found;
+
+/// Resolves an imported canonical module [mod_name] / [rel_path] against manifest [dep_roots], sibling
+/// [libzed_root], and [base_dir] (with `<pkg>/lib.zed` fallback for package-root imports).
+local resolve_import_disk_path(
+  base_dir: Utf8String,
+  dep_roots: Map(Utf8String, Utf8String),
+  libzed_root: Utf8String,
+  mod_name: Utf8String,
+  rel_path: Utf8String,
+) -> Utf8String {
+  (pkg, pkg_rel) = split_mod_pkg_prefix(mod_name);
+  if dep_roots.contains(pkg) {
+    root = dep_roots.get(pkg) else #notFound -> "";
+    p1 = join_dir_rel(root, pkg_rel);
+    if file_exists_c(p1) { p1 } else {
+      p2 = join_dir_rel(root, rel_path);
+      if file_exists_c(p2) then p2 else p1
+    }
+  } else if pkg == "libzed" && libzed_root != "" { join_dir_rel(libzed_root, pkg_rel) } else {
+    p0 = join_dir_rel(base_dir, rel_path);
+    if file_exists_c(p0) { p0 } else {
+      p_lib = join_dir_rel(join_dir_rel(base_dir, mod_name), "lib.zed");
+      if file_exists_c(p_lib) then p_lib else p0
+    }
+  }
+}
+
+/// Enqueues unvisited imported modules from parsed [text] onto `(q_mods, q_paths)` resolving package roots.
 local enqueue_parsed_imports(
   mname: Utf8String,
   text: Utf8String,
   base_dir: Utf8String,
+  dep_roots: Map(Utf8String, Utf8String),
+  libzed_root: Utf8String,
   srcs: Map(Utf8String, Utf8String),
   q_mods: [Utf8String],
   q_paths: [Utf8String],
 ) -> ([Utf8String], [Utf8String], CompileErr | #none) = match parse_stage1_module(text) {
   #err(e) -> (q_mods, q_paths, #err(e with { msg = "[" ++ mname ++ "] " ++ e.msg })),
   (it, arena, decls) -> {
-    imps = extract_imports(arena, it, decls);
+    imps = extract_imports_for(mname, arena, it, decls);
     enq = loop k {
       initial .qm = q_mods;
       initial .qp = q_paths;
@@ -276,7 +327,8 @@ local enqueue_parsed_imports(
       step = match imps[k] {
         #outOfBounds -> (qm, qp),
         sp -> if !srcs.contains(sp.mod_name) {
-          (qm.push(sp.mod_name), qp.push(join_dir_rel(base_dir, sp.rel_path)))
+          resolved = resolve_import_disk_path(base_dir, dep_roots, libzed_root, sp.mod_name, sp.rel_path);
+          (qm.push(sp.mod_name), qp.push(resolved))
         } else { (qm, qp) },
       };
       (qm', qp') = step;
@@ -285,9 +337,8 @@ local enqueue_parsed_imports(
   },
 };
 
-/// Reads [entry_path] and iteratively loads all transitively imported sibling `.zed` files under the same
-/// base directory in `O(V + E)` without looping on cyclic imports (cycles are preserved for `#importCycle`
-/// rejection in `mod_topo.kahn_topo_sort`).
+/// Reads [entry_path] and iteratively loads all transitively imported `.zed` files across the workspace root,
+/// `zed.manifest` `[dependencies]` roots, and sibling `libzed/zed.manifest` in `O(V + E)` hermetically.
 ///
 /// ## Params
 /// - [entry_path]: Filesystem path of the entry `.zed` module.
@@ -297,6 +348,16 @@ local enqueue_parsed_imports(
 load_workspace_from_disk(entry_path: Utf8String) -> DiskWorkspace | #ioErr(Utf8String) | CompileErr {
   (raw_dir, raw_stem) = split_path_dir_stem(entry_path);
   (base_dir, entry_mod) = find_workspace_root_and_mod(raw_dir, raw_stem);
+  manifest_path = join_dir_rel(base_dir, "zed.manifest");
+  dep_roots = if file_exists_c(manifest_path) {
+    match read_file_c_utf8(manifest_path) {
+      #ioErr(_) -> Map(),
+      mtext -> parse_manifest_dep_roots(base_dir, mtext),
+    }
+  } else { Map() };
+  libzed_root = if dep_roots.contains("libzed") { dep_roots.get("libzed") else #notFound -> "" } else {
+    find_sibling_libzed_root(base_dir)
+  };
   st = loop {
     initial .q_mods: [Utf8String] = [entry_mod];
     initial .q_paths: [Utf8String] = [entry_path];
@@ -313,7 +374,16 @@ load_workspace_from_disk(entry_path: Utf8String) -> DiskWorkspace | #ioErr(Utf8S
         #ioErr(msg) -> (q_mods, q_paths, srcs, msg, cmp_err),
         text -> {
           srcs2 = srcs.set(mname, text);
-          (qm2, qp2, ce2) = enqueue_parsed_imports(mname, text, base_dir, srcs2, q_mods, q_paths);
+          (qm2, qp2, ce2) = enqueue_parsed_imports(
+            mname,
+            text,
+            base_dir,
+            dep_roots,
+            libzed_root,
+            srcs2,
+            q_mods,
+            q_paths,
+          );
           (qm2, qp2, srcs2, io_err, ce2)
         },
       }

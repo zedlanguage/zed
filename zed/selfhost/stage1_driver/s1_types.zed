@@ -19,6 +19,7 @@
 /// - `#void`: Effect-only Form 0 expression result.
 /// - `#any`: Unannotated / polymorphic wildcard type (e.g. empty `[]`, `Map()`, `Set()`).
 type S1Type = #int
+  | #f64
   | #bool
   | #str
   | #bytes
@@ -30,6 +31,7 @@ type S1Type = #int
   | #array(S1Type)
   | #map(S1Type, S1Type)
   | #set(S1Type)
+  | #fn([S1Type], S1Type)
   | #atom(Utf8String)
   | #atomVal(Utf8String, S1Type)
   | #union([S1Type])
@@ -121,12 +123,16 @@ s1_type_is_tagged(ty: S1Type) -> bool = match ty {
 /// Returns `true` iff [ty] is `#int` or `#any`.
 s1_is_int_compat(ty: S1Type) -> bool = match ty { #int -> true, #any -> true, _ -> false };
 
+/// Returns `true` iff [ty] is `#f64` or `#any`.
+s1_is_f64_compat(ty: S1Type) -> bool = match ty { #f64 -> true, #any -> true, _ -> false };
+
 /// Returns `true` iff [ty] is `#bool` or `#any`.
 s1_is_bool_compat(ty: S1Type) -> bool = match ty { #bool -> true, #any -> true, _ -> false };
 
 /// Renders a concise human-readable name for [ty] in type-mismatch diagnostics.
 s1_type_describe(ty: S1Type) -> Utf8String = match ty {
   #int -> "int",
+  #f64 -> "f64",
   #bool -> "bool",
   #str -> "Utf8String",
   #bytes -> "Bytes",
@@ -138,6 +144,7 @@ s1_type_describe(ty: S1Type) -> Utf8String = match ty {
   #array(_) -> "[..]",
   #map(_, _) -> "Map(..)",
   #set(_) -> "Set(..)",
+  #fn(_, _) -> "fn(..)",
   #atom(nm) -> "#" ++ nm,
   #atomVal(nm, _) -> "#" ++ nm ++ "(..)",
   #union(_) -> "union",
@@ -149,6 +156,7 @@ s1_type_describe(ty: S1Type) -> Utf8String = match ty {
 /// Returns `true` iff two non-union atomic [S1Type]s [a] and [b] are structurally equal.
 local s1_atom_eq(a: S1Type, b: S1Type) -> bool = match a {
   #int -> match b { #int -> true, _ -> false },
+  #f64 -> match b { #f64 -> true, _ -> false },
   #bool -> match b { #bool -> true, _ -> false },
   #str -> match b { #str -> true, _ -> false },
   #bytes -> match b { #bytes -> true, _ -> false },
@@ -170,6 +178,7 @@ local s1_atom_eq(a: S1Type, b: S1Type) -> bool = match a {
   #map(_, _) -> match b { #map(_, _) -> true, _ -> false },
   #set(_) -> match b { #set(_) -> true, _ -> false },
   #tuple(ta) -> match b { #tuple(tb) -> ta.len == tb.len, _ -> false },
+  #fn(pa, _) -> match b { #fn(pb, _) -> pa.len == pb.len, _ -> false },
   #atom(na) -> match b { #atom(nb) -> na == nb, _ -> false },
   #atomVal(na, _) -> match b { #atomVal(nb, _) -> na == nb, _ -> false },
   #alias(na) -> match b { #alias(nb) -> na == nb, _ -> false },

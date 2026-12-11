@@ -1,0 +1,339 @@
+//! Closure lifting, higher-order function values, indirect `IR_CALL_INDIRECT` invocation, closure
+//! prologues/epilogues, and top-level function-reference wrapper thunks for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Every closure and function-reference value uses a uniform 2-word heap
+//! representation `[code_ptr, env_ptr]` and uniform 1-word boxed SysV ABI `(env_ptr, w0..wK) -> res_word` so
+//! `f64`, structs, arrays, tuples, tagged unions, and nested capturing closures compose seamlessly.
+
+import intern.interner.{interner_resolve_or_empty};
+
+import ir.{IrFunc, TY_I64};
+
+import syntax.ast.expr.{ExprLambda};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+import stage1_driver.closure_fv.{collect_free_vars};
+
+import stage1_driver.ir_build.{
+  irb_const_i64,
+  irb_emit_ret_checked,
+  irb_finish,
+  irb_load_i64,
+  irb_new,
+  irb_param,
+};
+
+import stage1_driver.ir_build_ext.{irb_emit_call_indirect, irb_sym_addr_pc32};
+
+import stage1_driver.lower_box.{
+  box_val_to_word,
+  emit_alloc_words,
+  emit_rt_call,
+  unbox_word_to_val,
+  val_type_of,
+};
+
+import stage1_driver.lower_call.{call_fn_sig_pub};
+
+import stage1_driver.lower_frames.{
+  Emit,
+  ExtPool,
+  IndCallFrame,
+  LowerFrame,
+  LowerRo,
+  LowerVal,
+  Machine,
+  PendingClosure,
+};
+
+import stage1_driver.lower_util.{pop_val};
+
+import stage1_driver.s1_type_res.{resolve_s1_type};
+
+import stage1_driver.s1_types.{S1Type};
+
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, empty_fn_sig, err_check, err_lower};
+
+/// Resolves formal lambda parameters [params] into parallel `(names, types)` arrays.
+local resolve_lam_params(ro: LowerRo, params: [Param]) -> ([Utf8String], [S1Type]) | CompileErr {
+  sn = loop k {
+    initial .s: Set(Utf8String) = Set();
+    while k < ro.mod_env.structs.len;
+    nm = match ro.mod_env.structs[k] { #outOfBounds -> "", sl -> sl.name };
+    s' = if nm != "" then s.insert(nm) else s;
+  }.s;
+  ps = loop k {
+    initial .pns: [Utf8String] = [];
+    initial .pts: [S1Type] = [];
+    initial .err: CompileErr | #none = #none;
+    while k < params.len && match err { #none -> true, _ -> false };
+    (pns1, pts1, err1) = match params[k] {
+      #outOfBounds -> (pns, pts, err),
+      par -> {
+        pns_n = pns.push(interner_resolve_or_empty(ro.it, par.name));
+        match par.ty {
+          #none -> (pns_n, pts.push(#any), err),
+          tid -> match resolve_s1_type(ro.arena, ro.it, sn, ro.mod_env.aliases, tid) {
+            #unknownType(u) -> (pns_n, pts, err_check("unknown lambda parameter type `" ++ u ++ "`")),
+            t -> (pns_n, pts.push(t), err),
+          },
+        }
+      },
+    };
+    pns' = pns1;
+    pts' = pts1;
+    err' = err1;
+  };
+  match ps.err { #err(e) -> #err(e), #none -> (ps.pns, ps.pts) }
+}
+
+/// Lowers a `#lambda(lam)` expression at [eid] into a 2-word `[code_ptr, env_ptr]` closure value and enqueues
+/// a [PendingClosure] for lifted code generation.
+lower_lambda_expr(ro: LowerRo, m: Machine, eid: ExprId, lam: ExprLambda) -> Machine | CompileErr {
+  sym_idx = ro.mod_env.lambda_syms.get(eid) else #notFound -> -1;
+  if sym_idx < 0 { err_lower("internal error: unindexed lambda expression") } else {
+    match resolve_lam_params(ro, lam.params) {
+      #err(e) -> #err(e),
+      (pns, pts) -> {
+        cap_names = collect_free_vars(ro.arena, ro.it, lam.body, pns, m.st.env);
+        fn_cnt = ro.mod_env.fns.len;
+        caps = loop k {
+          initial .cur = Emit(b: m.st.b, exts: m.st.exts);
+          initial .ws: [int] = [];
+          initial .cts: [S1Type] = [];
+          initial .err: CompileErr | #none = #none;
+          while k < cap_names.len && match err { #none -> true, _ -> false };
+          cnm = cap_names[k] else #outOfBounds -> "";
+          lv = m.st.env.get(cnm) else #notFound -> #void;
+          match box_val_to_word(fn_cnt, cur, lv) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            (em1, w) -> {
+              cur' = em1;
+              ws' = ws.push(w);
+              cts' = cts.push(val_type_of(lv));
+            },
+          };
+        };
+        match caps.err {
+          #err(e) -> #err(e),
+          #none -> {
+            (em1, env_ptr) = if caps.ws.len == 0 {
+              (bz, z) = irb_const_i64(caps.cur.b, 0);
+              (Emit(b: bz, exts: caps.cur.exts), z)
+            } else { emit_alloc_words(fn_cnt, caps.cur, caps.ws) };
+            (b2, code_ptr) = irb_sym_addr_pc32(em1.b, sym_idx);
+            (em2, clo_ptr) = emit_rt_call(
+              fn_cnt,
+              Emit(b: b2, exts: em1.exts),
+              "s1_box_pair",
+              [code_ptr, env_ptr],
+            );
+            pc = PendingClosure(
+              unit_idx: ro.unit_idx,
+              sym_idx:,
+              param_names: pns,
+              param_tys: pts,
+              cap_names:,
+              cap_tys: caps.cts,
+              body: lam.body,
+            );
+            m with {
+              st = m.st with {
+                b = em2.b,
+                exts = em2.exts,
+                pending_closures = m.st.pending_closures.push(pc),
+              },
+              vals = m.vals.push(#val(clo_ptr, #fn(pts, #any))),
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Lowers a value-position top-level function reference [fidx] into `[code_ptr, 0]` closure pair.
+lower_fnref_val(ro: LowerRo, m: Machine, fidx: int) -> Machine | CompileErr {
+  sym_idx = ro.mod_env.fnref_syms.get(fidx) else #notFound -> -1;
+  if sym_idx < 0 { err_lower("internal error: unindexed function value reference") } else {
+    sig = ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig();
+    (b1, code_ptr) = irb_sym_addr_pc32(m.st.b, sym_idx);
+    (b2, z0) = irb_const_i64(b1, 0);
+    (em1, clo_ptr) = emit_rt_call(
+      ro.mod_env.fns.len,
+      Emit(b: b2, exts: m.st.exts),
+      "s1_box_pair",
+      [code_ptr, z0],
+    );
+    m with {
+      st = m.st with { b = em1.b, exts = em1.exts },
+      vals = m.vals.push(#val(clo_ptr, #fn(sig.param_types, sig.ret_type))),
+    }
+  }
+}
+
+/// Emits an indirect call `callee(acc_vals...)` through a 2-word `[code_ptr, env_ptr]` closure value.
+local finish_ind_call(ro: LowerRo, m: Machine, icf: IndCallFrame) -> Machine | CompileErr = match icf.callee {
+  #val(clo_ptr, ty) -> {
+    (ok_arity, ret_ty) = match ty {
+      #fn(pts, rt) -> (pts.len == icf.acc_vals.len, rt),
+      #any -> (true, #any),
+      _ -> (false, #any),
+    };
+    if !ok_arity { err_check("indirect call arity or function-type mismatch") } else {
+      fn_cnt = ro.mod_env.fns.len;
+      (b1, code_ptr) = irb_load_i64(m.st.b, clo_ptr, 0);
+      (b2, env_ptr) = irb_load_i64(b1, clo_ptr, 8);
+      boxed = loop k {
+        initial .cur = Emit(b: b2, exts: m.st.exts);
+        initial .ws: [int] = [env_ptr];
+        initial .err: CompileErr | #none = #none;
+        while k < icf.acc_vals.len && match err { #none -> true, _ -> false };
+        match box_val_to_word(fn_cnt, cur, icf.acc_vals[k] else #outOfBounds -> #void) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          (em1, w) -> {
+            cur' = em1;
+            ws' = ws.push(w);
+          },
+        };
+      };
+      match boxed.err {
+        #err(e) -> #err(e),
+        #none -> {
+          (b3, res_w) = irb_emit_call_indirect(boxed.cur.b, code_ptr, boxed.ws, TY_I64);
+          (em_u, res_lv) = unbox_word_to_val(ro.mod_env, Emit(b: b3, exts: boxed.cur.exts), res_w, ret_ty);
+          m with { st = m.st with { b = em_u.b, exts = em_u.exts }, vals = m.vals.push(res_lv) }
+        },
+      }
+    }
+  },
+  _ -> err_check("call target is not a function value"),
+};
+
+/// Steps `#indCallRecv`, `#indCallArgs`, and `#indCallPush` frames for indirect closure calls.
+step_ind_call_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+  #indCallRecv(args) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, callee) -> m with {
+      vals = vs,
+      frames = m.frames.push(#indCallArgs(IndCallFrame(callee:, args:, idx: 0, acc_vals: []))),
+    },
+  },
+  #indCallArgs(icf) -> if icf.idx >= icf.args.len { finish_ind_call(ro, m, icf) } else {
+    match icf.args[icf.idx] {
+      #outOfBounds -> err_lower("indirect call arg out of bounds"),
+      arg -> match arg.value {
+        #none -> err_lower("punned argument in indirect call not supported in stage1"),
+        eid -> m with {
+          frames = m.frames.push(#indCallPush(icf with { idx = icf.idx + 1 })).push(#eval(eid, false)),
+        },
+      },
+    }
+  },
+  #indCallPush(icf) -> match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> m with {
+      vals = vs,
+      frames = m.frames.push(#indCallArgs(icf with { acc_vals = icf.acc_vals.push(lv) })),
+    },
+  },
+  _ -> err_lower("internal indirect-call dispatch error"),
+};
+
+/// Emitted function-ref thunk result keeping `IrFunc` and `ExtPool` structurally separated.
+struct ThunkOut { irf: IrFunc, exts: ExtPool }
+
+/// Emits a uniform `(env_ptr, w0..wK) -> res_word` wrapper thunk `IrFunc` invoking top-level [orig_sig].
+emit_fnref_thunk_ir(mod_env: ModuleEnv, orig_sig: FnSig, exts: ExtPool) -> ThunkOut | CompileErr {
+  (b0, _env_p) = irb_param(irb_new(false), 0, 0);
+  // Emit all `IR_PARAM` instructions at the start of entry block 0 before any unboxing loads.
+  raw_ps = loop k {
+    initial .b = b0;
+    initial .pws: [int] = [];
+    while k < orig_sig.arity;
+    (bp, pw) = irb_param(b, k + 1, 0);
+    b' = bp;
+    pws' = pws.push(pw);
+  };
+  unb = loop k {
+    initial .cur = Emit(b: raw_ps.b, exts:);
+    initial .avs: [LowerVal] = [];
+    while k < orig_sig.arity;
+    pw = raw_ps.pws[k] else #outOfBounds -> 0;
+    pty = orig_sig.param_types[k] else #outOfBounds -> #any;
+    (em1, lv) = unbox_word_to_val(mod_env, cur, pw, pty);
+    cur' = em1;
+    avs' = avs.push(lv);
+  };
+  match call_fn_sig_pub(mod_env, unb.cur, orig_sig, unb.avs) {
+    #err(e) -> #err(e),
+    cr -> match box_val_to_word(mod_env.fns.len, cr.em, cr.val) {
+      #err(e) -> #err(e),
+      (em3, rw) -> ThunkOut(irf: irb_finish(irb_emit_ret_checked(em3.b, rw, [])), exts: em3.exts),
+    },
+  }
+}
+
+/// Emits closure prologue parameters `(env_ptr, p0..pK)` unboxing captured variables and formal parameters
+/// into the initial lexical environment for lifted closure [pc].
+emit_closure_params_box(mod_env: ModuleEnv, pc: PendingClosure, exts: ExtPool) -> (
+  Emit,
+  Map(Utf8String, LowerVal),
+) {
+  (b0, env_p) = irb_param(irb_new(false), 0, 0);
+  // Emit all `IR_PARAM` instructions at the start of entry block 0 before any capture `IR_LOAD_I64`.
+  raw_ps = loop k {
+    initial .b = b0;
+    initial .pws: [int] = [];
+    while k < pc.param_names.len;
+    (bp, pw) = irb_param(b, k + 1, 0);
+    b' = bp;
+    pws' = pws.push(pw);
+  };
+  caps = loop k {
+    initial .cur = Emit(b: raw_ps.b, exts:);
+    initial .env: Map(Utf8String, LowerVal) = Map();
+    while k < pc.cap_names.len;
+    (b1, cw) = irb_load_i64(cur.b, env_p, k * 8);
+    cty = pc.cap_tys[k] else #outOfBounds -> #any;
+    (em1, lv) = unbox_word_to_val(mod_env, Emit(b: b1, exts: cur.exts), cw, cty);
+    cnm = pc.cap_names[k] else #outOfBounds -> "";
+    cur' = em1;
+    env' = env.set(cnm, lv);
+  };
+  pars = loop k {
+    initial .cur = caps.cur;
+    initial .env = caps.env;
+    while k < pc.param_names.len;
+    pw = raw_ps.pws[k] else #outOfBounds -> 0;
+    pty = pc.param_tys[k] else #outOfBounds -> #any;
+    (em1, lv) = unbox_word_to_val(mod_env, cur, pw, pty);
+    pnm = pc.param_names[k] else #outOfBounds -> "";
+    cur' = em1;
+    env' = env.set(pnm, lv);
+  };
+  (pars.cur, pars.env)
+}
+
+/// Boxes closure return value [lv] to a single 64-bit word and emits `IR_RET`.
+emit_closure_return_em(fn_cnt: int, em: Emit, lv: LowerVal) -> Emit | CompileErr = match box_val_to_word(
+  fn_cnt,
+  em,
+  lv,
+) {
+  #err(e) -> #err(e),
+  (em1, rw) -> Emit(b: irb_emit_ret_checked(em1.b, rw, []), exts: em1.exts),
+};
+
+/// Emits a trivial `ret 0` stub `IrFunc` for any pre-indexed closure in unreachable code.
+emit_empty_stub_ir() -> IrFunc {
+  (b1, z) = irb_const_i64(irb_new(false), 0);
+  irb_finish(irb_emit_ret_checked(b1, z, []))
+}

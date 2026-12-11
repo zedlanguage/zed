@@ -8,24 +8,13 @@ import intern.interner.{SymId};
 
 import span.types.{Span};
 
-import syntax.ast.{arena_alloc_expr, arena_alloc_type};
+import syntax.ast.{arena_alloc_type};
 
-import syntax.ast.expr_ops.{RangeKind};
-
-import syntax.ast.ids.{ExprId, TypeId};
+import syntax.ast.ids.{TypeId};
 
 import syntax.ast.side.{arena_set_type_facets};
 
-import syntax.ast.ty_pat.{
-  ArrowParam,
-  TypeApply,
-  TypeArg,
-  TypeArrow,
-  TypeAtomApply,
-  TypeFacet,
-  TypeField,
-  TypeRange,
-};
+import syntax.ast.ty_pat.{ArrowParam, TypeApply, TypeArg, TypeArrow, TypeAtomApply, TypeFacet, TypeField};
 
 import syntax.token.{tok_describe};
 
@@ -34,12 +23,13 @@ import stage1_driver.parse_core.{
   fp_bump,
   fp_cur,
   fp_find_close,
-  fp_intern_span,
   fp_merge,
   fp_parse_simple_arg_list,
   fp_span,
   fp_tok_at,
 };
+
+import stage1_driver.parse_range_ty.{fp_parse_opt_range};
 
 import stage1_driver.types.{CompileErr, err_parse};
 
@@ -64,12 +54,6 @@ local pop_ty(m: TMach) -> ([TypeId], TypeId) | CompileErr = match m.tys.pop() {
   #empty -> err_parse("internal type parser stack underflow"),
   pair -> pair,
 };
-
-/// Skips balanced brackets `( ... )`, `[ ... ]`, or `{ ... }` in `O(1)` using `p.jump`.
-local fp_skip_delim(p: FastP) -> FastP | CompileErr {
-  cl = fp_find_close(p, p.pos);
-  if cl < 0 then err_parse("unclosed delimiter in type") else p with { pos = cl + 1 }
-}
 
 /// Peels an optional `label:` prefix at `p.pos` for named type arguments or arrow parameters.
 local peel_opt_ty_label(p: FastP) -> (FastP, SymId | #none) = match fp_cur(p) {
@@ -119,50 +103,6 @@ local fp_parse_type_facets(p: FastP, tid: TypeId) -> (FastP, TypeId) | CompileEr
       (ft.cur with { arena = arena_set_type_facets(ft.cur.arena, tid, ft.facets) }, tid)
     } else { (ft.cur, tid) },
     e -> e,
-  }
-}
-
-/// Parses an integer or wildcard endpoint inside a bracketed range type `int[lo..=hi]`.
-local fp_parse_range_bound(p: FastP) -> (FastP, ExprId | #none) {
-  sp = fp_span(p);
-  match fp_cur(p) {
-    #intLit -> {
-      (p1, sym) = fp_intern_span(p, sp);
-      (a2, eid) = arena_alloc_expr(p1.arena, #int(sym), sp);
-      (fp_bump(p1 with { arena = a2 }), eid)
-    },
-    #underscore -> (fp_bump(p), #none),
-    _ -> (p, #none),
-  }
-}
-
-/// Parses optional bracketed range refinement `[lo..=hi]` on base type [base_tid].
-local fp_parse_opt_range(p: FastP, base_tid: TypeId, sp: Span) -> (FastP, TypeId) | CompileErr {
-  p0 = fp_bump(p);
-  (p1, lo) = fp_parse_range_bound(p0);
-  rk: RangeKind | #none = match fp_cur(p1) {
-    #dotDotEq -> #through,
-    #dotDotLt -> #below,
-    #dotDot -> #open,
-    _ -> #none,
-  };
-  match rk {
-    #none -> match fp_skip_delim(p) { #err(e) -> #err(e), p_end -> (p_end, base_tid) },
-    kind -> {
-      (p2, hi) = fp_parse_range_bound(fp_bump(p1));
-      match fp_cur(p2) {
-        #rBracket -> {
-          p3 = fp_bump(p2);
-          (a2, rtid) = arena_alloc_type(
-            p3.arena,
-            #range(TypeRange(base: base_tid, low: lo, kind:, high: hi)),
-            fp_merge(sp, fp_span(p2)),
-          );
-          (p3 with { arena = a2 }, rtid)
-        },
-        _ -> match fp_skip_delim(p) { #err(e) -> #err(e), p_end -> (p_end, base_tid) },
-      }
-    },
   }
 }
 

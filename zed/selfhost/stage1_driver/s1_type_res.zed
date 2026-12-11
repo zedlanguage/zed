@@ -20,6 +20,7 @@ local type RFrame = #res(TypeId)
   | #mkTuple(int)
   | #mkMap
   | #mkSet
+  | #mkFn(int)
   | #mkAtomVal(Utf8String, int)
   | #mkUnion(int);
 
@@ -31,9 +32,10 @@ local resolve_named_ty(
   alias_names: Set(Utf8String),
 ) -> S1Type | #unknownType(Utf8String) = if nm == "int" || nm == "i64" || nm == "i32" || nm == "u8" {
   #int
-} else if nm == "bool" { #bool } else if nm == "Utf8String" || nm == "String" { #str } else if nm == "Bytes" {
-  #bytes
-} else if nm == "MainArgs" { #mainArgs } else if aliases.contains(nm) {
+} else if nm == "f64" || nm == "f32" { #f64 } else if nm == "bool" { #bool } else if nm == "Utf8String"
+  || nm == "String" { #str } else if nm == "Bytes" { #bytes } else if nm == "MainArgs" {
+  #mainArgs
+} else if aliases.contains(nm) {
   t = aliases.get(nm) else #notFound -> #any;
   if s1_type_is_tagged(t) then #alias(nm) else t
 } else if alias_names.contains(nm) { #alias(nm) } else if struct_names.contains(nm) { #struct(nm) } else {
@@ -120,6 +122,14 @@ local step_res_tid(
     }.out;
     (fs, vs.push(#record(names)))
   },
+  #arrow(ta) -> {
+    tids = loop k {
+      initial .out: [TypeId] = [];
+      while k < ta.params.len;
+      out' = match ta.params[k] { #outOfBounds -> out, ap -> out.push(ap.ty) };
+    }.out;
+    (push_rev_tids(fs.push(#mkFn(tids.len)).push(#res(ta.ret)), tids), vs)
+  },
   #or(ms) -> (push_rev_tids(fs.push(#mkUnion(ms.len)), ms), vs),
   _ -> (fs, vs.push(#any)),
 };
@@ -171,6 +181,13 @@ resolve_s1_type_with_names(
         (vr, es) = pop_n_tys(vs, n);
         fs' = frest;
         vs' = vr.push(#tuple(es));
+      },
+      #mkFn(n) -> {
+        (vr, all) = pop_n_tys(vs, n + 1);
+        pts = all.slice(0, n);
+        rt = all[n] else #outOfBounds -> #any;
+        fs' = frest;
+        vs' = vr.push(#fn(pts, rt));
       },
       #mkAtomVal(anm, n) -> {
         (vr, ps) = pop_n_tys(vs, n);

@@ -19,6 +19,7 @@ import syntax.ast.{arena_pat};
 import syntax.ast.expr_ops.{ElseArm, MatchArm};
 
 import stage1_driver.ir_build.{
+  IrBuilder,
   irb_const_i64,
   irb_emit,
   irb_emit_br_placeholder,
@@ -76,26 +77,37 @@ local add_covered_arm_atoms(ro: LowerRo, arm: MatchArm, covered: Set(Utf8String)
   _ -> covered,
 };
 
+/// Patches all pending miss-branch edges [brs] onto the currently open block of [b].
+local patch_miss_brs(b: IrBuilder, brs: [int]) -> IrBuilder = loop k {
+  initial .cur = b;
+  while k < brs.len;
+  cur' = irb_patch_br_else(cur, gi(brs, k, -1), cur.cur_block);
+}.cur;
+
 /// Steps `#matchArm(mf)` for arm index `mf.idx`.
 local step_match_arm(ro: LowerRo, m: Machine, mf: MatchFrame) -> Machine | CompileErr {
   arm = mf.arms[mf.idx]
     else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
   is_last = mf.idx + 1 == mf.arms.len;
   has_guard = match arm.guard { #none -> false, _ -> true };
-  b0 = loop k {
-    initial .cur = m.st.b;
-    while k < mf.next_brs.len;
-    cur' = irb_patch_br_else(cur, gi(mf.next_brs, k, -1), cur.cur_block);
-  }.cur;
+  b0 = patch_miss_brs(m.st.b, mf.next_brs);
   if is_last && !has_guard {
-    match bind_pat_vars_deep(ro, b0, mf.base_env, mf.scrut, arm.pat, mf.covered_atoms) {
+    match bind_pat_vars_deep(
+      ro,
+      Emit(b: b0, exts: m.st.exts),
+      mf.base_env,
+      mf.scrut,
+      arm.pat,
+      mf.covered_atoms,
+    ) {
       #err(e) -> #err(e),
-      (b1, env_arm) -> {
+      bvr -> {
         mf2 = mf with { next_brs = [] };
         m with {
           st = m.st with {
-            b = b1,
-            env = env_arm,
+            b = bvr.em.b,
+            exts = bvr.em.exts,
+            env = bvr.env,
             primed = mf.base_primed,
             primed_written = mf.base_written,
             terminated = false,
@@ -107,23 +119,30 @@ local step_match_arm(ro: LowerRo, m: Machine, mf: MatchFrame) -> Machine | Compi
   } else {
     match emit_pat_test_deep(ro, Emit(b: b0, exts: m.st.exts), m.st.rodata, mf.scrut, arm.pat) {
       #err(e) -> #err(e),
-      (em1, rd1, pred_v, is_always) -> {
-        (b2, brs_next) = if is_always { (em1.b, []) } else {
-          body_blk = em1.b.block_start.len;
-          (bx, br_i) = irb_emit_br_placeholder(em1.b, pred_v, body_blk);
+      pt -> {
+        (b2, brs_next) = if pt.always { (pt.em.b, []) } else {
+          body_blk = pt.em.b.block_start.len;
+          (bx, br_i) = irb_emit_br_placeholder(pt.em.b, pt.pred, body_blk);
           (by, _bb) = irb_open_block(bx);
           (by, [br_i])
         };
-        match bind_pat_vars_deep(ro, b2, mf.base_env, mf.scrut, arm.pat, mf.covered_atoms) {
+        match bind_pat_vars_deep(
+          ro,
+          Emit(b: b2, exts: pt.em.exts),
+          mf.base_env,
+          mf.scrut,
+          arm.pat,
+          mf.covered_atoms,
+        ) {
           #err(e) -> #err(e),
-          (b3, env_arm) -> {
+          bvr -> {
             cov2 = add_covered_arm_atoms(ro, arm, mf.covered_atoms);
             mf2 = mf with { next_brs = brs_next, covered_atoms = cov2 };
             st_arm = m.st with {
-              b = b3,
-              exts = em1.exts,
-              rodata = rd1,
-              env = env_arm,
+              b = bvr.em.b,
+              exts = bvr.em.exts,
+              rodata = pt.rd,
+              env = bvr.env,
               primed = mf.base_primed,
               primed_written = mf.base_written,
               terminated = false,
@@ -179,15 +198,16 @@ local step_else_arm_start(ro: LowerRo, m: Machine, ef: ElseFrame) -> Machine
           fb_blk = b1.block_start.len;
           (b2, br_idx) = irb_emit_br_placeholder(b1, hit, fb_blk);
           (b3, _fb) = irb_open_block(b2);
-          match bind_pat_vars_deep(ro, b3, ef.base_env, ef.cur_scrut, pid, Set()) {
+          match bind_pat_vars_deep(ro, Emit(b: b3, exts: m.st.exts), ef.base_env, ef.cur_scrut, pid, Set()) {
             #err(e) -> #err(e),
-            (b4, env_fb) -> {
+            bvr -> {
               ok_ty = strip_atom_from_type(ro, bty, anm);
               ef2 = ef with { idx = ef.idx + 1, cur_scrut = #tagged(tv, pv, ok_ty), next_br = br_idx };
               m with {
                 st = m.st with {
-                  b = b4,
-                  env = env_fb,
+                  b = bvr.em.b,
+                  exts = bvr.em.exts,
+                  env = bvr.env,
                   primed = ef.base_primed,
                   primed_written = ef.base_written,
                   terminated = false,
@@ -209,7 +229,10 @@ local step_else_fb_done(ro: LowerRo, m: Machine, ef: ElseFrame) -> Machine | Com
   #err(e) -> #err(e),
   (vs, fb_v) -> match finish_branch_arm(ro, m.st, fb_v, ef.in_tail) {
     #err(e) -> #err(e),
-    (fb_st, fb_jmp, fb_val) -> {
+    br -> {
+      fb_st = br.st;
+      fb_jmp = br.jmp;
+      fb_val = br.val;
       jmps1: [int] = if fb_jmp >= 0 then ef.arm_jmps.push(fb_jmp) else ef.arm_jmps;
       vals1: [LowerVal] = if fb_jmp >= 0 then ef.arm_vals.push(fb_val) else ef.arm_vals;
       pms1: [Map(Utf8String, LowerVal)] = if fb_jmp >= 0 then ef.arm_primeds.push(
@@ -240,15 +263,18 @@ local step_else_fb_done(ro: LowerRo, m: Machine, ef: ElseFrame) -> Machine | Com
         } else {
           match ef.cur_scrut {
             #tagged(tv, pv, ok_ty) -> if s1_type_is_tagged(ok_ty) { (st_next, #tagged(tv, pv, ok_ty)) } else {
-              (bu, uv) = unbox_word_to_val(ro.mod_env, st_next.b, pv, ok_ty);
-              (st_next with { b = bu }, uv)
+              (emu, uv) = unbox_word_to_val(ro.mod_env, Emit(b: st_next.b, exts: st_next.exts), pv, ok_ty);
+              (st_next with { b = emu.b, exts = emu.exts }, uv)
             },
             other -> (st_next, other),
           }
         };
         match finish_branch_arm(ro, st_ok0, ok_lv, ef.in_tail) {
           #err(e) -> #err(e),
-          (ok_st, ok_jmp, ok_val2) -> {
+          br2 -> {
+            ok_st = br2.st;
+            ok_jmp = br2.jmp;
+            ok_val2 = br2.val;
             jmps2: [int] = if ok_jmp >= 0 then jmps1.push(ok_jmp) else jmps1;
             vals2: [LowerVal] = if ok_jmp >= 0 then vals1.push(ok_val2) else vals1;
             pms2: [Map(Utf8String, LowerVal)] = if ok_jmp >= 0 then pms1.push(ok_st.primed) else pms1;
@@ -258,7 +284,7 @@ local step_else_fb_done(ro: LowerRo, m: Machine, ef: ElseFrame) -> Machine | Com
             } else {
               match join_multi_arms(ro, ok_st, ef.base_env, ef.base_primed, wr2, jmps2, vals2, pms2) {
                 #err(e) -> #err(e),
-                (jst, jv) -> m with { st = jst, vals = vs.push(jv) },
+                jr -> m with { st = jr.st, vals = vs.push(jr.val) },
               }
             }
           },
@@ -352,15 +378,20 @@ local step_match_arm_done(ro: LowerRo, m: Machine, mf: MatchFrame) -> Machine | 
   #err(e) -> #err(e),
   (vs, av) -> match finish_branch_arm(ro, m.st, av, mf.in_tail) {
     #err(e) -> #err(e),
-    (ast, ajmp, aval) -> {
-      (jmps2, vals2, pms2, wr2) = if ajmp >= 0 {
-        (
-          mf.arm_jmps.push(ajmp),
-          mf.arm_vals.push(aval),
-          mf.arm_primeds.push(ast.primed),
-          union_str_sets(mf.all_written, ast.primed_written, ast.loop_vars),
-        )
-      } else { (mf.arm_jmps, mf.arm_vals, mf.arm_primeds, mf.all_written) };
+    br -> {
+      ast = br.st;
+      ajmp = br.jmp;
+      aval = br.val;
+      jmps2: [int] = if ajmp >= 0 then mf.arm_jmps.push(ajmp) else mf.arm_jmps;
+      vals2: [LowerVal] = if ajmp >= 0 then mf.arm_vals.push(aval) else mf.arm_vals;
+      pms2: [Map(Utf8String, LowerVal)] = if ajmp >= 0 then mf.arm_primeds.push(
+        ast.primed,
+      ) else mf.arm_primeds;
+      wr2 = if ajmp >= 0 then union_str_sets(
+        mf.all_written,
+        ast.primed_written,
+        ast.loop_vars,
+      ) else mf.all_written;
       if mf.idx + 1 < mf.arms.len {
         (b_next, _nb) = irb_open_block(ast.b);
         mf_nxt = mf with {
@@ -380,7 +411,7 @@ local step_match_arm_done(ro: LowerRo, m: Machine, mf: MatchFrame) -> Machine | 
       } else {
         match join_multi_arms(ro, ast, mf.base_env, mf.base_primed, wr2, jmps2, vals2, pms2) {
           #err(e) -> #err(e),
-          (jst, jv) -> m with { st = jst, vals = vs.push(jv) },
+          jr -> m with { st = jr.st, vals = vs.push(jr.val) },
         }
       }
     },

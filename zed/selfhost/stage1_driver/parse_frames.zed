@@ -11,9 +11,21 @@ import syntax.ast.{arena_alloc_expr};
 
 import syntax.ast.decl.{PushTarget};
 
-import syntax.ast.expr.{Expr};
+import syntax.ast.decl_annot.{BindTarget};
 
-import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, UnaryOp};
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{
+  BinOp,
+  CallArg,
+  ElseArm,
+  FieldUpdate,
+  MatchArm,
+  Param,
+  RangeKind,
+  RecordField,
+  UnaryOp,
+};
 
 import syntax.ast.ids.{ExprId, PatId, StmtId};
 
@@ -41,6 +53,11 @@ type PFrame = #expr(int, bool)
   | #afterAtom(int, bool)
   | #mkUnary(UnaryOp, Span)
   | #mkBin(BinOp, ExprId, Span)
+  | #mkRange(RangeKind, ExprId, Span)
+  | #mkLambda(Span, [Param])
+  | #forIterDone(Span, [ForGen], [BindTarget], Span)
+  | #forGuardDone(Span, [ForGen])
+  | #forBodyDone(Span, [ForGen], ExprId | #none)
   | #parenItem(Span, [ExprId], bool)
   | #arrItem(Span, [ExprId])
   | #recNext(Span, [RecordField])

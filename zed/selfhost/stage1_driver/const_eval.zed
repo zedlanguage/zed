@@ -274,6 +274,59 @@ extract_foreign_c_sym(arena: AstArena, it: StringInterner, raw_id: DeclId) -> Ut
   }.found
 }
 
+/// Returns `true` iff [eid] is a float literal, negated float literal, or in-scope `f64` constant.
+is_f64_const_expr(
+  arena: AstArena,
+  it: StringInterner,
+  f64_consts: Map(Utf8String, Utf8String),
+  eid: ExprId,
+) -> bool = match arena_expr(arena, eid) {
+  #float(_) -> true,
+  #name(sym) -> f64_consts.contains(interner_resolve_or_empty(it, sym)),
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(arena, u.operand) {
+      #float(_) -> true,
+      #name(sym) -> f64_consts.contains(interner_resolve_or_empty(it, sym)),
+      _ -> false,
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Flips the leading `-` sign on canonical float constant text [s].
+local negate_f64_text(s: Utf8String) -> Utf8String = if s.byte_len > 0
+  && (s.byte_at(0) else #outOfBounds -> 0) == 45 { s.slice(1, s.len) } else { "-" ++ s };
+
+/// Evaluates a top-level `f64` constant expression [eid] into canonical signed float literal text.
+eval_f64_const_expr(
+  arena: AstArena,
+  it: StringInterner,
+  f64_consts: Map(Utf8String, Utf8String),
+  eid: ExprId,
+) -> Utf8String | CompileErr = match arena_expr(arena, eid) {
+  #float(sym) -> interner_resolve_or_empty(it, sym),
+  #name(sym) -> {
+    nm = interner_resolve_or_empty(it, sym);
+    match f64_consts.get(nm) { #notFound -> err_check("unresolved f64 constant `" ++ nm ++ "`"), s -> s }
+  },
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(arena, u.operand) {
+      #float(sym) -> negate_f64_text(interner_resolve_or_empty(it, sym)),
+      #name(sym) -> {
+        nm = interner_resolve_or_empty(it, sym);
+        match f64_consts.get(nm) {
+          #notFound -> err_check("unresolved f64 constant `" ++ nm ++ "`"),
+          s -> negate_f64_text(s),
+        }
+      },
+      _ -> err_check("unsupported f64 constant initializer"),
+    },
+    _ -> err_check("unsupported f64 constant initializer"),
+  },
+  _ -> err_check("unsupported f64 constant initializer"),
+};
+
 /// Returns `true` iff [eid] is a string constant expression (`"..."`, string const name, or `++`).
 ///
 /// ## Params

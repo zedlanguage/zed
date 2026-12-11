@@ -12,17 +12,28 @@ import syntax.ast.{arena_alloc_pat};
 
 import syntax.ast.expr.{ExprElse, ExprMatch};
 
-import syntax.ast.expr_ops.{ElseArm, MatchArm};
+import syntax.ast.expr_ops.{ElseArm, MatchArm, RangeKind};
 
 import syntax.ast.ids.{ExprId, PatId};
 
-import syntax.ast.ty_pat.{Pat, PatAtom, PatInt};
+import syntax.ast.ty_pat.{Pat, PatAtom, PatFloat, PatInt, PatIs, PatRange};
 
 import syntax.token.{tok_describe};
 
-import stage1_driver.parse_core.{FastP, fp_bump, fp_cur, fp_intern_span, fp_is_word, fp_merge, fp_span};
+import stage1_driver.parse_core.{
+  FastP,
+  fp_bump,
+  fp_cur,
+  fp_intern_span,
+  fp_is_word,
+  fp_merge,
+  fp_span,
+  fp_tok_at,
+};
 
 import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, pop_expr};
+
+import stage1_driver.parse_types.{fp_parse_type};
 
 import stage1_driver.types.{CompileErr, err_parse};
 
@@ -44,22 +55,14 @@ local emit_pat(pm: PatMach, node: Pat, sp: Span) -> PatMach {
   pm with { p = pm.p with { arena = a2 }, pats = pm.pats.push(pid) }
 }
 
-/// Steps `#patStart` primary pattern dispatch.
-local step_pat_start(pm: PatMach) -> PatMach | CompileErr {
-  p = pm.p;
+/// Parses an integer literal pattern endpoint (positive or `-int`) for range upper bounds.
+local parse_pat_int_lit(p: FastP) -> (FastP, PatId, Span) | CompileErr {
   sp = fp_span(p);
   match fp_cur(p) {
-    #underscore -> emit_pat(pm with { p = fp_bump(p) }, #wild, sp),
-    #ident(sym) -> emit_pat(pm with { p = fp_bump(p) }, #name(sym), sp),
-    #kw(#true) -> emit_pat(pm with { p = fp_bump(p) }, #bool(true), sp),
-    #kw(#false) -> emit_pat(pm with { p = fp_bump(p) }, #bool(false), sp),
     #intLit -> {
       (p1, sym) = fp_intern_span(p, sp);
-      emit_pat(pm with { p = fp_bump(p1) }, #int(PatInt(neg: false, text: sym)), sp)
-    },
-    #stringLit -> {
-      (p1, sym) = fp_intern_span(p, sp);
-      emit_pat(pm with { p = fp_bump(p1) }, #string(sym), sp)
+      (a2, pid) = arena_alloc_pat(p1.arena, #int(PatInt(neg: false, text: sym)), sp);
+      (fp_bump(p1 with { arena = a2 }), pid, sp)
     },
     #minus -> {
       p1 = fp_bump(p);
@@ -67,11 +70,131 @@ local step_pat_start(pm: PatMach) -> PatMach | CompileErr {
         #intLit -> {
           sp1 = fp_span(p1);
           (p2, sym) = fp_intern_span(p1, sp1);
-          emit_pat(pm with { p = fp_bump(p2) }, #int(PatInt(neg: true, text: sym)), fp_merge(sp, sp1))
+          msp = fp_merge(sp, sp1);
+          (a2, pid) = arena_alloc_pat(p2.arena, #int(PatInt(neg: true, text: sym)), msp);
+          (fp_bump(p2 with { arena = a2 }), pid, msp)
         },
-        k -> err_parse("expected integer after `-` in pattern, found `" ++ tok_describe(k) ++ "`"),
+        k -> err_parse("expected integer bound in range pattern, found `" ++ tok_describe(k) ++ "`"),
       }
     },
+    k -> err_parse("expected integer bound in range pattern, found `" ++ tok_describe(k) ++ "`"),
+  }
+}
+
+/// Checks for trailing `..=`, `..<`, or `..` after an integer literal pattern to construct `#range`.
+local maybe_finish_pat_range(pm: PatMach, lo_sp: Span) -> PatMach | CompileErr {
+  rk: RangeKind | #none = match fp_cur(pm.p) {
+    #dotDotEq -> #through,
+    #dotDotLt -> #below,
+    #dotDot -> #open,
+    _ -> #none,
+  };
+  match rk {
+    #none -> pm,
+    kind -> match pop_pat(pm) {
+      #err(e) -> #err(e),
+      (ps, lo_pid) -> {
+        p1 = fp_bump(pm.p);
+        match kind {
+          #open -> emit_pat(
+            pm with { p = p1, pats = ps },
+            #range(PatRange(low: lo_pid, kind: #open, high: #none)),
+            fp_merge(lo_sp, fp_span(pm.p)),
+          ),
+          _ -> match parse_pat_int_lit(p1) {
+            #err(e) -> #err(e),
+            (p2, hi_pid, hi_sp) -> emit_pat(
+              pm with { p = p2, pats = ps },
+              #range(PatRange(low: lo_pid, kind:, high: hi_pid)),
+              fp_merge(lo_sp, hi_sp),
+            ),
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Starts parsing one argument inside `#atom(...)`, supporting optional `field: pat` / `field:` labels.
+local start_atom_pat_arg(pm: PatMach, sym: SymId, sp: Span, acc: [PatId]) -> PatMach = match fp_cur(pm.p) {
+  #ident(lbl) -> match fp_tok_at(pm.p, 1).kind {
+    #colon -> {
+      p2 = fp_bump(fp_bump(pm.p));
+      if match fp_cur(p2) { #comma -> true, #rParen -> true, _ -> false } {
+        pm1 = emit_pat(pm with { p = p2 }, #name(lbl), fp_span(pm.p));
+        pm1 with { frames = pm1.frames.push(#patAtomArg(sym, sp, acc)) }
+      } else { pm with { p = p2, frames = pm.frames.push(#patAtomArg(sym, sp, acc)).push(#patStart) } }
+    },
+    _ -> pm with { frames = pm.frames.push(#patAtomArg(sym, sp, acc)).push(#patStart) },
+  },
+  _ -> pm with { frames = pm.frames.push(#patAtomArg(sym, sp, acc)).push(#patStart) },
+};
+
+/// Parses a negated numeric literal pattern (`-int`, `-int..=hi`, or `-float`).
+local step_pat_minus(pm: PatMach, sp: Span) -> PatMach | CompileErr {
+  p1 = fp_bump(pm.p);
+  match fp_cur(p1) {
+    #intLit -> {
+      sp1 = fp_span(p1);
+      (p2, sym) = fp_intern_span(p1, sp1);
+      msp = fp_merge(sp, sp1);
+      maybe_finish_pat_range(
+        emit_pat(pm with { p = fp_bump(p2) }, #int(PatInt(neg: true, text: sym)), msp),
+        msp,
+      )
+    },
+    #floatLit -> {
+      sp1 = fp_span(p1);
+      (p2, sym) = fp_intern_span(p1, sp1);
+      emit_pat(pm with { p = fp_bump(p2) }, #float(PatFloat(neg: true, text: sym)), fp_merge(sp, sp1))
+    },
+    k -> err_parse("expected number after `-` in pattern, found `" ++ tok_describe(k) ++ "`"),
+  }
+}
+
+/// Steps `#patStart` primary pattern dispatch.
+local step_pat_start(pm: PatMach) -> PatMach | CompileErr {
+  p = pm.p;
+  sp = fp_span(p);
+  match fp_cur(p) {
+    #underscore -> emit_pat(pm with { p = fp_bump(p) }, #wild, sp),
+    #kw(#is) -> match fp_parse_type(fp_bump(p)) {
+      #err(e) -> #err(e),
+      (p1, tid) -> emit_pat(
+        pm with { p = p1 },
+        #is(PatIs(binder: #none, ty: tid)),
+        fp_merge(sp, fp_span(p1)),
+      ),
+    },
+    #ident(sym) -> match fp_tok_at(p, 1).kind {
+      #kw(#is) -> match fp_parse_type(fp_bump(fp_bump(p))) {
+        #err(e) -> #err(e),
+        (p1, tid) -> emit_pat(
+          pm with { p = p1 },
+          #is(PatIs(binder: sym, ty: tid)),
+          fp_merge(sp, fp_span(p1)),
+        ),
+      },
+      _ -> emit_pat(pm with { p = fp_bump(p) }, #name(sym), sp),
+    },
+    #kw(#true) -> emit_pat(pm with { p = fp_bump(p) }, #bool(true), sp),
+    #kw(#false) -> emit_pat(pm with { p = fp_bump(p) }, #bool(false), sp),
+    #intLit -> {
+      (p1, sym) = fp_intern_span(p, sp);
+      maybe_finish_pat_range(
+        emit_pat(pm with { p = fp_bump(p1) }, #int(PatInt(neg: false, text: sym)), sp),
+        sp,
+      )
+    },
+    #floatLit -> {
+      (p1, sym) = fp_intern_span(p, sp);
+      emit_pat(pm with { p = fp_bump(p1) }, #float(PatFloat(neg: false, text: sym)), sp)
+    },
+    #stringLit -> {
+      (p1, sym) = fp_intern_span(p, sp);
+      emit_pat(pm with { p = fp_bump(p1) }, #string(sym), sp)
+    },
+    #minus -> step_pat_minus(pm, sp),
     #atom(sym) -> {
       p1 = fp_bump(p);
       match fp_cur(p1) {
@@ -83,7 +206,7 @@ local step_pat_start(pm: PatMach) -> PatMach | CompileErr {
               #atom(PatAtom(name: sym, fields: [], ordered: [])),
               fp_merge(sp, fp_span(p2)),
             ),
-            _ -> pm with { p = p2, frames = pm.frames.push(#patAtomArg(sym, sp, [])).push(#patStart) },
+            _ -> start_atom_pat_arg(pm with { p = p2 }, sym, sp, []),
           }
         },
         _ -> emit_pat(pm with { p = p1 }, #atom(PatAtom(name: sym, fields: [], ordered: [])), sp),
@@ -113,11 +236,7 @@ local step_pat_mach(pm: PatMach, frame: PatFrame) -> PatMach | CompileErr = matc
               #atom(PatAtom(name: sym, fields: [], ordered: acc2)),
               fp_merge(sp, fp_span(p1)),
             ),
-            _ -> pm with {
-              p = p1,
-              pats = ps,
-              frames = pm.frames.push(#patAtomArg(sym, sp, acc2)).push(#patStart),
-            },
+            _ -> start_atom_pat_arg(pm with { p = p1, pats = ps }, sym, sp, acc2),
           }
         },
         #rParen -> emit_pat(

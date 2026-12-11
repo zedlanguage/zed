@@ -1,0 +1,310 @@
+//! Strictly iterative scoped free-variable analysis for lifted closures in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Walks AST expressions, statements, and patterns iteratively on an explicit
+//! scoped worklist to collect captured variable names in deterministic first-seen order.
+
+import bytes_util.{gi};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen_keys.{InitTarget};
+
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+
+import stage1_driver.lower_frames.{LowerVal};
+
+/// Worklist task for strictly iterative scoped free-variable analysis.
+local struct FreeTask { eid: ExprId, bound: Set(Utf8String) }
+
+/// Adds all variable names introduced by pattern [root_pid] into [bound] iteratively.
+local add_pat_binders(arena: AstArena, it: StringInterner, bound: Set(Utf8String), root_pid: PatId) -> Set(
+  Utf8String,
+) {
+  loop {
+    initial stk: [PatId] = [root_pid];
+    initial .b = bound;
+    while stk.len > 0;
+    empty_s: [PatId] = [];
+    (rest, pid) = match stk.pop() { #empty -> (empty_s, -1), p -> p };
+    match arena_pat(arena, pid) {
+      #name(sym) -> {
+        stk' = rest;
+        b' = b.insert(interner_resolve_or_empty(it, sym));
+      },
+      #is(pi) -> {
+        stk' = rest;
+        b' = match pi.binder { #none -> b, sym -> b.insert(interner_resolve_or_empty(it, sym)) };
+      },
+      #atom(pa) -> {
+        stk' = loop k {
+          initial .s = rest;
+          while k < pa.ordered.len;
+          s' = s.push(gi(pa.ordered, k, -1));
+        }.s;
+      },
+      #tuple(ps) -> {
+        stk' = loop k {
+          initial .s = rest;
+          while k < ps.len;
+          s' = s.push(gi(ps, k, -1));
+        }.s;
+      },
+      #or(ps) -> {
+        stk' = loop k {
+          initial .s = rest;
+          while k < ps.len;
+          s' = s.push(gi(ps, k, -1));
+        }.s;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.b
+}
+
+/// Adds `BindTarget` names into [bound].
+local add_bind_targets(it: StringInterner, bound: Set(Utf8String), ts: [BindTarget]) -> Set(
+  Utf8String,
+) = loop k {
+  initial .b = bound;
+  while k < ts.len;
+  b' = match ts[k] {
+    #outOfBounds -> b,
+    #wild -> b,
+    #name(sym) -> b.insert(interner_resolve_or_empty(it, sym)),
+  };
+}.b;
+
+/// Adds `InitTarget` names into [bound].
+local add_init_target(it: StringInterner, bound: Set(Utf8String), t: InitTarget) -> Set(
+  Utf8String,
+) = match t {
+  #names(syms) -> loop k {
+    initial .b = bound;
+    while k < syms.len;
+    b' = match syms[k] { #outOfBounds -> b, s -> b.insert(interner_resolve_or_empty(it, s)) };
+  }.b,
+  #typed(ti) -> bound.insert(interner_resolve_or_empty(it, ti.name)),
+  #indexed(ix) -> bound.insert(interner_resolve_or_empty(it, ix.name)),
+  #frameBoundary(fb) -> bound.insert(interner_resolve_or_empty(it, fb.field)),
+};
+
+/// Pushes child expression tasks from block statements [stmts] and optional [tail] updating lexical [bound].
+local push_block_free_tasks(
+  arena: AstArena,
+  it: StringInterner,
+  stk: [FreeTask],
+  bound: Set(Utf8String),
+  stmts: [StmtId],
+  tail: ExprId | #none,
+) -> [FreeTask] {
+  res = loop k {
+    initial .s: [FreeTask] = stk;
+    initial .b: Set(Utf8String) = bound;
+    while k < stmts.len;
+    sid = gi(stmts, k, -1);
+    (s1, b1) = match arena_stmt(arena, sid) {
+      #bind(sb) -> (s.push(FreeTask(eid: sb.value, bound: b)), add_bind_targets(it, b, sb.targets)),
+      #initial(si) -> (s.push(FreeTask(eid: si.value, bound: b)), add_init_target(it, b, si.target)),
+      #while(ce) -> (s.push(FreeTask(eid: ce, bound: b)), b),
+      #until(ce) -> (s.push(FreeTask(eid: ce, bound: b)), b),
+      #return(es) -> (
+        loop j {
+          initial .cs = s;
+          while j < es.len;
+          cs' = cs.push(FreeTask(eid: gi(es, j, -1), bound: b));
+        }.cs,
+        b,
+      ),
+      #push(sp) -> (s.push(FreeTask(eid: sp.value, bound: b)), b),
+      #expr(ee) -> (s.push(FreeTask(eid: ee, bound: b)), b),
+      _ -> (s, b),
+    };
+    s' = s1;
+    b' = b1;
+  };
+  match tail { #none -> res.s, te -> res.s.push(FreeTask(eid: te, bound: res.b)) }
+}
+
+/// Pushes control-flow and binder-introducing expression children for [collect_free_vars].
+local step_free_ctrl_children(
+  arena: AstArena,
+  it: StringInterner,
+  stk: [FreeTask],
+  bound: Set(Utf8String),
+  eid: ExprId,
+) -> [FreeTask] = match arena_expr(arena, eid) {
+  #block(blk) -> push_block_free_tasks(arena, it, stk, bound, blk.stmts, blk.tail),
+  #if(ei) -> {
+    s1 = stk.push(FreeTask(eid: ei.cond, bound:)).push(FreeTask(eid: ei.then_branch, bound:));
+    match ei.else_branch { #none -> s1, eb -> s1.push(FreeTask(eid: eb, bound:)) }
+  },
+  #else(ee) -> {
+    s0 = stk.push(FreeTask(eid: ee.expr, bound:));
+    loop k {
+      initial .s = s0;
+      while k < ee.arms.len;
+      s' = match ee.arms[k] {
+        #outOfBounds -> s,
+        a -> {
+          b2 = match a.pat { #none -> bound, pid -> add_pat_binders(arena, it, bound, pid) };
+          s.push(FreeTask(eid: a.body, bound: b2))
+        },
+      };
+    }.s
+  },
+  #match(em) -> {
+    s0 = stk.push(FreeTask(eid: em.scrutinee, bound:));
+    loop k {
+      initial .s = s0;
+      while k < em.arms.len;
+      s' = match em.arms[k] {
+        #outOfBounds -> s,
+        a -> {
+          b2 = add_pat_binders(arena, it, bound, a.pat);
+          sa = s.push(FreeTask(eid: a.body, bound: b2));
+          match a.guard { #none -> sa, g -> sa.push(FreeTask(eid: g, bound: b2)) }
+        },
+      };
+    }.s
+  },
+  #loop(lp) -> {
+    b2 = match lp.step_var { #none -> bound, s -> bound.insert(interner_resolve_or_empty(it, s)) };
+    stk.push(FreeTask(eid: lp.body, bound: b2))
+  },
+  #for(ef) -> {
+    st = loop k {
+      initial .s: [FreeTask] = stk;
+      initial .b: Set(Utf8String) = bound;
+      while k < ef.gens.len;
+      (s1, b1) = match ef.gens[k] {
+        #outOfBounds -> (s, b),
+        g -> (s.push(FreeTask(eid: g.iter, bound: b)), add_bind_targets(it, b, g.binders)),
+      };
+      s' = s1;
+      b' = b1;
+    };
+    s2: [FreeTask] = match ef.guard { #none -> st.s, g -> st.s.push(FreeTask(eid: g, bound: st.b)) };
+    s2.push(FreeTask(eid: ef.body, bound: st.b))
+  },
+  #lambda(lam) -> {
+    b2 = loop k {
+      initial .b = bound;
+      while k < lam.params.len;
+      b' = match lam.params[k] { #outOfBounds -> b, p -> b.insert(interner_resolve_or_empty(it, p.name)) };
+    }.b;
+    stk.push(FreeTask(eid: lam.body, bound: b2))
+  },
+  _ -> stk,
+};
+
+/// Pushes children of compound expression [eid] for [collect_free_vars].
+local step_free_children(
+  arena: AstArena,
+  it: StringInterner,
+  stk: [FreeTask],
+  bound: Set(Utf8String),
+  eid: ExprId,
+) -> [FreeTask] = match arena_expr(arena, eid) {
+  #unary(u) -> stk.push(FreeTask(eid: u.operand, bound:)),
+  #binary(bi) -> stk.push(FreeTask(eid: bi.rhs, bound:)).push(FreeTask(eid: bi.lhs, bound:)),
+  #is(ei) -> stk.push(FreeTask(eid: ei.expr, bound:)),
+  #range(rg) -> {
+    s1 = stk.push(FreeTask(eid: rg.start, bound:));
+    match rg.end { #none -> s1, he -> s1.push(FreeTask(eid: he, bound:)) }
+  },
+  #call(c) -> {
+    s0 = stk.push(FreeTask(eid: c.callee, bound:));
+    loop k {
+      initial .s = s0;
+      while k < c.args.len;
+      s' = match c.args[k] {
+        #outOfBounds -> s,
+        a -> match a.value { #none -> s, ve -> s.push(FreeTask(eid: ve, bound:)) },
+      };
+    }.s
+  },
+  #methodCall(mc) -> {
+    s0 = stk.push(FreeTask(eid: mc.receiver, bound:));
+    loop k {
+      initial .s = s0;
+      while k < mc.args.len;
+      s' = match mc.args[k] {
+        #outOfBounds -> s,
+        a -> match a.value { #none -> s, ve -> s.push(FreeTask(eid: ve, bound:)) },
+      };
+    }.s
+  },
+  #field(fl) -> stk.push(FreeTask(eid: fl.receiver, bound:)),
+  #index(ix) -> stk.push(FreeTask(eid: ix.index, bound:)).push(FreeTask(eid: ix.receiver, bound:)),
+  #tuple(es) -> loop k {
+    initial .s = stk;
+    while k < es.len;
+    s' = s.push(FreeTask(eid: gi(es, k, -1), bound:));
+  }.s,
+  #array(es) -> loop k {
+    initial .s = stk;
+    while k < es.len;
+    s' = s.push(FreeTask(eid: gi(es, k, -1), bound:));
+  }.s,
+  #record(rfs) -> loop k {
+    initial .s = stk;
+    while k < rfs.len;
+    s' = match rfs[k] {
+      #outOfBounds -> s,
+      rf -> match rf.value { #none -> s, ve -> s.push(FreeTask(eid: ve, bound:)) },
+    };
+  }.s,
+  #with(w) -> {
+    s0 = stk.push(FreeTask(eid: w.base, bound:));
+    loop k {
+      initial .s = s0;
+      while k < w.updates.len;
+      s' = match w.updates[k] { #outOfBounds -> s, u -> s.push(FreeTask(eid: u.value, bound:)) };
+    }.s
+  },
+  _ -> step_free_ctrl_children(arena, it, stk, bound, eid),
+};
+
+/// Iteratively collects free variable names referenced in [body_eid] that are bound in [env] and not in
+/// [param_names], returning them in deterministic first-seen order.
+collect_free_vars(
+  arena: AstArena,
+  it: StringInterner,
+  body_eid: ExprId,
+  param_names: [Utf8String],
+  env: Map(Utf8String, LowerVal),
+) -> [Utf8String] {
+  init_b = loop k {
+    initial .b: Set(Utf8String) = Set();
+    while k < param_names.len;
+    b' = b.insert(param_names[k] else #outOfBounds -> "");
+  }.b;
+  loop {
+    initial stk: [FreeTask] = [FreeTask(eid: body_eid, bound: init_b)];
+    initial seen: Set(Utf8String) = Set();
+    initial .out: [Utf8String] = [];
+    while stk.len > 0;
+    empty_s: [FreeTask] = [];
+    empty_b: Set(Utf8String) = Set();
+    (rest, task) = match stk.pop() { #empty -> (empty_s, FreeTask(eid: -1, bound: empty_b)), p -> p };
+    match arena_expr(arena, task.eid) {
+      #name(sym) -> {
+        nm = interner_resolve_or_empty(it, sym);
+        stk' = rest;
+        if !task.bound.contains(nm) && env.contains(nm) && !seen.contains(nm) {
+          seen' = seen.insert(nm);
+          out' = out.push(nm);
+        };
+      },
+      _ -> {
+        stk' = step_free_children(arena, it, rest, task.bound, task.eid);
+      },
+    };
+  }.out
+}

@@ -12,7 +12,7 @@ import ir.{IR_CMP, IR_SELECT, TY_I64};
 
 import syntax.ast.decl.{PushTarget};
 
-import stage1_driver.ir_build.{irb_const_i64, irb_emit};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64};
 
 import stage1_driver.lower_box.{
   box_val_to_word,
@@ -25,6 +25,14 @@ import stage1_driver.lower_box.{
 
 import stage1_driver.lower_frames.{Emit, LowerVal};
 
+import stage1_driver.lower_rt_str.{
+  expect_str_vreg,
+  lower_abs_builtin,
+  lower_f64_conv_builtin,
+  lower_len_builtin,
+  lower_str_bytes_method,
+};
+
 import stage1_driver.lower_util.{expect_int_vreg};
 
 import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged, s1_union_merge};
@@ -33,17 +41,6 @@ import stage1_driver.types.{CompileErr, err_check, err_lower};
 
 /// Refines `#any` element/key/value type [old_ty] using concrete [got_ty] on first insertion.
 local refine_any(old_ty: S1Type, got_ty: S1Type) -> S1Type = match old_ty { #any -> got_ty, _ -> old_ty };
-
-/// Extracts a 1-word string or bytes pointer vreg from [lv].
-local expect_str_vreg(lv: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match lv {
-  #val(v, ty) -> match ty {
-    #str -> v,
-    #bytes -> v,
-    #any -> v,
-    _ -> err_check("type mismatch: expected string/bytes in " ++ ctx_msg),
-  },
-  _ -> err_check("type mismatch: expected string/bytes in " ++ ctx_msg),
-};
 
 /// Lowers pure `min(a, b)` or `max(a, b)` inline via `IR_CMP` + `IR_SELECT` (zero external calls).
 local lower_min_max(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
@@ -105,7 +102,7 @@ local lower_fs_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
 };
 
 /// Attempts to lower a builtin function or container constructor (`Map`, `Set`, `Bytes`, `str_from_bytes`,
-/// `from_codepoint`, `readFile`, `fileExists`, `min`, `max`).
+/// `from_codepoint`, `readFile`, `fileExists`, `min`, `max`, `abs`, `len`).
 try_lower_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
   | #notBuiltin
   | CompileErr = if cname == "Map" && avs.len == 0 {
@@ -155,7 +152,11 @@ try_lower_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
   }
 } else if cname == "readFile" || cname == "fileExists" {
   lower_fs_builtin(fn_cnt, em, cname, avs)
-} else if cname == "min" || cname == "max" { lower_min_max(em, cname, avs) } else { #notBuiltin };
+} else if cname == "min" || cname == "max" { lower_min_max(em, cname, avs) } else if cname == "abs" {
+  lower_abs_builtin(fn_cnt, em, avs)
+} else if cname == "f64" || cname == "int" || cname == "sqrt" {
+  lower_f64_conv_builtin(em, cname, avs)
+} else if cname == "len" { lower_len_builtin(fn_cnt, em, avs) } else { #notBuiltin };
 
 /// Lowers persistent `[T]` array methods (`push`, `set`, `pop`, `slice`, `concat`).
 local lower_arr_method(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf8String, avs: [LowerVal]) -> (
@@ -227,6 +228,9 @@ local lower_arr_method(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf
       _ -> err_check("`concat` argument must be an array"),
     }
   }
+} else if method == "len" && avs.len == 0 {
+  (b1, lv) = irb_load_i64(em.b, ptr, 0);
+  (Emit(b: b1, exts: em.exts), #val(lv, #int))
 } else { err_check("unknown array method `" ++ method ++ "`") };
 
 /// Lowers persistent `Map(K, V)` methods (`set`, `get`, `contains`).
@@ -290,6 +294,22 @@ local lower_map_method(
       },
     }
   }
+} else if method == "remove" {
+  if avs.len != 1 { err_check("Map `remove` expects 1 argument") } else {
+    kv = avs[0] else #outOfBounds -> #void;
+    kty2 = refine_any(kty, val_type_of(kv));
+    match box_val_to_word(fn_cnt, em, kv) {
+      #err(e) -> #err(e),
+      (em1, kw) -> {
+        (b1, kk) = irb_const_i64(em1.b, s1_map_key_kind(kty2));
+        (em2, np) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_map_remove", [ptr, kw, kk]);
+        (em2, #val(np, #map(kty2, vty)))
+      },
+    }
+  }
+} else if method == "len" && avs.len == 0 {
+  (em1, lv) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
+  (em1, #val(lv, #int))
 } else { err_check("unknown Map method `" ++ method ++ "`") };
 
 /// Lowers persistent `Set(T)` methods (`insert`, `contains`).
@@ -324,67 +344,40 @@ local lower_set_method(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf
       },
     }
   }
-} else { err_check("unknown Set method `" ++ method ++ "`") };
-
-/// Lowers `Utf8String` and `Bytes` methods (`bytes`, `byte_at`, `slice`, `split`).
-local lower_str_bytes_method(
-  fn_cnt: int,
-  em: Emit,
-  ptr: int,
-  is_bytes: bool,
-  method: Utf8String,
-  avs: [LowerVal],
-) -> (Emit, LowerVal) | CompileErr = if method == "bytes" && avs.len == 0 {
-  (em, #val(ptr, #bytes))
-} else if (method == "byte_at" || method == "get") && avs.len == 1 {
-  match expect_int_vreg(avs[0] else #outOfBounds -> #void, "byte_at index") {
-    #err(e) -> #err(e),
-    iv -> {
-      (b1, t_oob) = irb_const_i64(em.b, atom_tag_id("outOfBounds"));
-      (em1, tv, bv) = emit_rt_call_word(
-        fn_cnt,
-        Emit(b: b1, exts: em.exts),
-        "s1_str_byte_at",
-        [ptr, iv, t_oob],
-      );
-      (em1, #tagged(tv, bv, #union([#int, #atom("outOfBounds")])))
-    },
-  }
-} else if method == "slice" && avs.len == 2 {
-  match expect_int_vreg(avs[0] else #outOfBounds -> #void, "slice lo") {
-    #err(e) -> #err(e),
-    lo -> match expect_int_vreg(avs[1] else #outOfBounds -> #void, "slice hi") {
+} else if method == "remove" {
+  if avs.len != 1 { err_check("Set `remove` expects 1 argument") } else {
+    kv = avs[0] else #outOfBounds -> #void;
+    ety2 = refine_any(ety, val_type_of(kv));
+    match box_val_to_word(fn_cnt, em, kv) {
       #err(e) -> #err(e),
-      hi -> {
-        (em1, np) = emit_rt_call(fn_cnt, em, "s1_str_slice", [ptr, lo, hi]);
-        (em1, #val(np, if is_bytes then #bytes else #str))
+      (em1, kw) -> {
+        (b1, kk) = irb_const_i64(em1.b, s1_map_key_kind(ety2));
+        (em2, np) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_map_remove", [ptr, kw, kk]);
+        (em2, #val(np, #set(ety2)))
       },
-    },
+    }
   }
-} else if method == "split" && avs.len == 1 {
-  match expect_str_vreg(avs[0] else #outOfBounds -> #void, "split separator") {
-    #err(e) -> #err(e),
-    sp -> {
-      (em1, ap) = emit_rt_call(fn_cnt, em, "s1_str_split", [ptr, sp]);
-      (em1, #arr(ap, #str, -1))
-    },
-  }
-} else { err_check("unknown string/bytes method `" ++ method ++ "`") };
+} else if method == "len" && avs.len == 0 {
+  (em1, lv) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
+  (em1, #val(lv, #int))
+} else { err_check("unknown Set method `" ++ method ++ "`") };
 
 /// Dispatches builtin receiver methods (`[T]`, `Map`, `Set`, `Utf8String`, `Bytes`), returning
 /// `#notBuiltinMethod` for user-defined struct methods.
-try_lower_builtin_method(fn_cnt: int, em: Emit, recv: LowerVal, method: Utf8String, avs: [LowerVal]) -> (
-  Emit,
-  LowerVal,
-)
-  | #notBuiltinMethod
-  | CompileErr = match recv {
+try_lower_builtin_method(
+  fn_cnt: int,
+  em: Emit,
+  recv: LowerVal,
+  method: Utf8String,
+  idx_total: bool,
+  avs: [LowerVal],
+) -> (Emit, LowerVal) | #notBuiltinMethod | CompileErr = match recv {
   #arr(ptr, ety, _) -> lower_arr_method(fn_cnt, em, ptr, ety, method, avs),
   #val(ptr, ty) -> match ty {
     #map(kty, vty) -> lower_map_method(fn_cnt, em, ptr, kty, vty, method, avs),
     #set(ety) -> lower_set_method(fn_cnt, em, ptr, ety, method, avs),
-    #str -> lower_str_bytes_method(fn_cnt, em, ptr, false, method, avs),
-    #bytes -> lower_str_bytes_method(fn_cnt, em, ptr, true, method, avs),
+    #str -> lower_str_bytes_method(fn_cnt, em, ptr, false, method, idx_total, avs),
+    #bytes -> lower_str_bytes_method(fn_cnt, em, ptr, true, method, idx_total, avs),
     _ -> #notBuiltinMethod,
   },
   _ -> #notBuiltinMethod,

@@ -13,7 +13,7 @@ import syntax.ast.ids.{DeclId};
 
 import stage1_driver.check.{EnvAccum, check_unit_decls};
 
-import stage1_driver.mod_topo.{ImportSpec, extract_imports, kahn_topo_sort, sanitize_mod_prefix};
+import stage1_driver.mod_topo.{ImportSpec, extract_imports_for, kahn_topo_sort, sanitize_mod_prefix};
 
 import stage1_driver.parse_decl.{parse_stage1_module};
 
@@ -27,6 +27,7 @@ struct UnitExports {
   pub_structs: Map(Utf8String, int),
   pub_consts: Map(Utf8String, int),
   pub_str_consts: Map(Utf8String, Utf8String),
+  pub_f64_consts: Map(Utf8String, Utf8String),
   pub_aliases: Map(Utf8String, S1Type),
   pub_methods: Map(Utf8String, int),
   pub_atom_fields: Map(Utf8String, [Utf8String]),
@@ -90,7 +91,7 @@ local discover_modules(sources: Map(Utf8String, Utf8String), entry_name: Utf8Str
           },
           parsed -> {
             (it, arena, top_decls) = parsed;
-            imps = extract_imports(arena, it, top_decls);
+            imps = extract_imports_for(mname, arena, it, top_decls);
             uid = names.len;
             names' = names.push(mname);
             id_by_name' = id_by_name.set(mname, uid);
@@ -135,6 +136,7 @@ local apply_unit_imports(
   e_structs: Map(Utf8String, int) = Map();
   e_consts: Map(Utf8String, int) = Map();
   e_sconsts: Map(Utf8String, Utf8String) = Map();
+  e_fconsts: Map(Utf8String, Utf8String) = Map();
   e_aliases: Map(Utf8String, S1Type) = Map();
   e_methods: Map(Utf8String, int) = Map();
   e_af: Map(Utf8String, [Utf8String]) = Map();
@@ -144,6 +146,7 @@ local apply_unit_imports(
     pub_structs: e_structs,
     pub_consts: e_consts,
     pub_str_consts: e_sconsts,
+    pub_f64_consts: e_fconsts,
     pub_aliases: e_aliases,
     pub_methods: e_methods,
     pub_atom_fields: e_af,
@@ -182,6 +185,9 @@ local apply_unit_imports(
         } else if dep_exp.pub_str_consts.contains(sym) {
           sv = dep_exp.pub_str_consts.get(sym) else #notFound -> "";
           a' = a with { str_consts = a.str_consts.set(sym, sv) };
+        } else if dep_exp.pub_f64_consts.contains(sym) {
+          fv = dep_exp.pub_f64_consts.get(sym) else #notFound -> "0.0";
+          a' = a with { f64_consts = a.f64_consts.set(sym, fv) };
         } else if dep_exp.pub_aliases.contains(sym) {
           at = dep_exp.pub_aliases.get(sym) else #notFound -> #any;
           a' = a with { aliases = a.aliases.set(sym, at), alias_names = a.alias_names.insert(sym) };
@@ -227,6 +233,8 @@ local seed_unit_accum(
   pub_consts: Map(),
   str_consts: Map(),
   pub_str_consts: Map(),
+  f64_consts: Map(),
+  pub_f64_consts: Map(),
   aliases: Map(),
   pub_aliases: Map(),
   alias_names: Set(),
@@ -280,9 +288,12 @@ local check_one_topo_unit(
               struct_by_name: done_acc.struct_by_name,
               consts: done_acc.consts,
               str_consts: done_acc.str_consts,
+              f64_consts: done_acc.f64_consts,
               aliases: done_acc.aliases,
               atom_fields: done_acc.atom_fields,
               atom_tag_masks: done_acc.atom_tag_masks,
+              lambda_syms: Map(),
+              fnref_syms: Map(),
             );
             pu = ParsedUnit(
               name: uname,
@@ -297,6 +308,7 @@ local check_one_topo_unit(
               pub_structs: done_acc.pub_structs,
               pub_consts: done_acc.pub_consts,
               pub_str_consts: done_acc.pub_str_consts,
+              pub_f64_consts: done_acc.pub_f64_consts,
               pub_aliases: done_acc.pub_aliases,
               pub_methods: done_acc.pub_methods,
               pub_atom_fields: done_acc.pub_atom_fields,

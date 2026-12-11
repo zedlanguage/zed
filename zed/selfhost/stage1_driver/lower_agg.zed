@@ -16,12 +16,14 @@ import syntax.ast.ids.{ExprId};
 import stage1_driver.ir_build.{irb_const_i64, irb_load_i64};
 
 import stage1_driver.lower_box.{
+  box_val_to_word,
   coerce_and_box_word,
   emit_alloc_words,
   emit_rt_call,
   emit_rt_call_word,
   lookup_struct_layout,
   make_scalar_struct_agg,
+  promote_to_tagged_box,
   s1_struct_is_scalarized,
   unbox_word_to_val,
   unwrap_tagged_container_hit,
@@ -183,10 +185,7 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
         #struct(sname) -> #tryPropMethod(sname, fnm),
         _ -> err_check("unknown field `" ++ fnm ++ "`"),
       },
-      wv -> {
-        (b1, uv) = unbox_word_to_val(ro.mod_env, em.b, wv, ag.field_types.get(fnm) else #notFound -> #int);
-        (Emit(b: b1, exts: em.exts), uv)
-      },
+      wv -> unbox_word_to_val(ro.mod_env, em, wv, ag.field_types.get(fnm) else #notFound -> #int),
     },
     #boxed(ptr, ty) -> match ty {
       #struct(sname) -> {
@@ -195,8 +194,12 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
           #notFound -> #tryPropMethod(sname, fnm),
           fpos -> {
             (b1, wv) = irb_load_i64(em.b, ptr, fpos * 8);
-            (b2, uv) = unbox_word_to_val(ro.mod_env, b1, wv, sl.field_types[fpos] else #outOfBounds -> #any);
-            (Emit(b: b2, exts: em.exts), uv)
+            unbox_word_to_val(
+              ro.mod_env,
+              Emit(b: b1, exts: em.exts),
+              wv,
+              sl.field_types[fpos] else #outOfBounds -> #any,
+            )
           },
         }
       },
@@ -220,9 +223,12 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
       (Emit(b: b1, exts: em.exts), #val(len_v, #int))
     } else { err_check("unknown array property `" ++ fnm ++ "`") },
     #val(ptr, ty) -> match ty {
-      #str -> if fnm == "byte_len" || fnm == "len" {
+      #str -> if fnm == "byte_len" {
         (b1, len_v) = irb_load_i64(em.b, ptr, 0);
         (Emit(b: b1, exts: em.exts), #val(len_v, #int))
+      } else if fnm == "len" || fnm == "count" {
+        (em1, len_v) = emit_rt_call(fn_cnt, em, "s1_str_char_len", [ptr]);
+        (em1, #val(len_v, #int))
       } else { err_check("unknown string property `" ++ fnm ++ "`") },
       #bytes -> if fnm == "len" {
         (b1, len_v) = irb_load_i64(em.b, ptr, 0);
@@ -261,13 +267,12 @@ finish_index_access(
       #int(sym) -> match parse_int_lit(interner_resolve_or_empty(ro.it, sym)) {
         #badInt -> err_lower("invalid tuple index literal"),
         idx -> if idx < 0 || idx >= ag.slots.len { err_check("tuple index out of bounds") } else {
-          (b1, uv) = unbox_word_to_val(
+          unbox_word_to_val(
             ro.mod_env,
-            em.b,
+            em,
             gi(ag.slots, idx, 0),
             ag.slot_types[idx] else #outOfBounds -> #int,
-          );
-          (Emit(b: b1, exts: em.exts), uv)
+          )
         },
       },
       _ -> err_lower("stage1 tuple index must be an integer literal"),
@@ -278,8 +283,7 @@ finish_index_access(
           #badInt -> err_lower("invalid tuple index literal"),
           idx -> if idx < 0 || idx >= ts.len { err_check("tuple index out of bounds") } else {
             (b1, wv) = irb_load_i64(em.b, ptr, idx * 8);
-            (b2, uv) = unbox_word_to_val(ro.mod_env, b1, wv, ts[idx] else #outOfBounds -> #any);
-            (Emit(b: b2, exts: em.exts), uv)
+            unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: em.exts), wv, ts[idx] else #outOfBounds -> #any)
           },
         },
         _ -> err_lower("stage1 tuple index must be an integer literal"),
@@ -292,8 +296,7 @@ finish_index_access(
         static_hit = if slen >= 0 then (consts.get(iv) else #notFound -> -999999) else -999999;
         if slen >= 0 && static_hit >= 0 && static_hit < slen {
           (em1, wv) = emit_rt_call(fn_cnt, em, "s1_arr_get_unchecked", [ptr, iv]);
-          (b2, uv) = unbox_word_to_val(ro.mod_env, em1.b, wv, ety);
-          (Emit(b: b2, exts: em1.exts), uv)
+          unbox_word_to_val(ro.mod_env, em1, wv, ety)
         } else {
           (b1, t_oob) = irb_const_i64(em.b, atom_tag_id("outOfBounds"));
           (em1, tv, pv) = emit_rt_call_word(
@@ -325,5 +328,165 @@ finish_index_access(
       _ -> err_check("indexing requires tuple, array, or bytes receiver in stage1"),
     },
     _ -> err_check("indexing requires tuple, array, or bytes receiver in stage1"),
+  }
+}
+
+/// Finishes a tuple literal `(e0, e1, ...)` into `#unit`, scalarized `#agg`, or `#boxed`.
+finish_tuple_lit_em(ro: LowerRo, em: Emit, acc_vals: [LowerVal]) -> (Emit, LowerVal)
+  | CompileErr = if acc_vals.len == 0 {
+  (b1, z) = irb_const_i64(em.b, 0);
+  (Emit(b: b1, exts: em.exts), #val(z, #unit))
+} else {
+  all_prim = acc_vals.len <= 2
+    && loop k {
+      initial .ok = true;
+      while k < acc_vals.len && ok;
+      hit = match acc_vals[k] else #outOfBounds -> #void {
+        #val(_, #int) -> true,
+        #val(_, #bool) -> true,
+        _ -> false,
+      };
+      if !hit {
+        ok' = false;
+      };
+    }.ok;
+  built = loop k {
+    initial .cur = em;
+    initial .sl: [int] = [];
+    initial .sn: [Utf8String] = [];
+    initial .stys: [S1Type] = [];
+    initial .err: CompileErr | #none = #none;
+    while k < acc_vals.len && match err { #none -> true, _ -> false };
+    lv = acc_vals[k] else #outOfBounds -> #void;
+    match box_val_to_word(ro.mod_env.fns.len, cur, lv) {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      (em1, wv) -> {
+        cur' = em1;
+        sl' = sl.push(wv);
+        sn' = sn.push("");
+        stys' = stys.push(val_type_of(lv));
+      },
+    };
+  };
+  match built.err {
+    #err(e) -> #err(e),
+    #none -> if all_prim {
+      (
+        built.cur,
+        #agg(
+          AggVal(
+            fields: Map(),
+            field_types: Map(),
+            slot_names: built.sn,
+            slots: built.sl,
+            slot_types: built.stys,
+            ty: #tuple(built.stys),
+          ),
+        ),
+      )
+    } else {
+      (em2, ptr) = emit_alloc_words(ro.mod_env.fns.len, built.cur, built.sl);
+      (em2, #boxed(ptr, #tuple(built.stys)))
+    },
+  }
+};
+
+/// Reorders named atom constructor arguments (e.g. `#fileTooLarge(name:, len:)`) into declared field order.
+local reorder_atom_args(
+  ro: LowerRo,
+  cname: Utf8String,
+  args: [CallArg],
+  avs: [LowerVal],
+) -> [LowerVal] = match ro.mod_env.atom_fields.get(cname) {
+  #notFound -> avs,
+  fnames -> {
+    by_lbl = loop k {
+      initial .m: Map(Utf8String, LowerVal) = Map();
+      while k < args.len;
+      m' = match args[k] {
+        #outOfBounds -> m,
+        a -> match a.label {
+          #none -> m,
+          lsym -> m.set(interner_resolve_or_empty(ro.it, lsym), avs[k] else #outOfBounds -> #void),
+        },
+      };
+    }.m;
+    if by_lbl.len == fnames.len {
+      loop k {
+        initial .out: [LowerVal] = [];
+        while k < fnames.len;
+        fnm = fnames[k] else #outOfBounds -> "";
+        out' = out.push(by_lbl.get(fnm) else #notFound -> #void);
+      }.out
+    } else { avs }
+  },
+};
+
+/// Constructs a 0-arg, 1-arg, or multi-arg tagged atom `#cname(avs...)`.
+emit_atom_ctor(ro: LowerRo, em: Emit, cname: Utf8String, args: [CallArg], avs: [LowerVal]) -> (Emit, LowerVal)
+  | CompileErr {
+  fn_cnt = ro.mod_env.fns.len;
+  tag_mask = ro.mod_env.atom_tag_masks.get(cname) else #notFound -> 0;
+  (b1, tv) = irb_const_i64(em.b, atom_tag_id(cname));
+  em0 = Emit(b: b1, exts: em.exts);
+  if avs.len == 0 {
+    (b2, z) = irb_const_i64(em0.b, 0);
+    (Emit(b: b2, exts: em0.exts), #tagged(tv, z, #atom(cname)))
+  } else if avs.len == 1 {
+    av0 = avs[0] else #outOfBounds -> #void;
+    av0_p = if bitAnd(tag_mask, 1) != 0 && !s1_type_is_tagged(val_type_of(av0)) {
+      match promote_to_tagged_box(fn_cnt, em0, av0) {
+        #err(e) -> #err(e),
+        (em1, itv, ipv, it) -> (em1, #tagged(itv, ipv, it)),
+      }
+    } else { (em0, av0) };
+    match av0_p {
+      #err(e) -> #err(e),
+      (em1, pv_lv) -> match box_val_to_word(fn_cnt, em1, pv_lv) {
+        #err(e) -> #err(e),
+        (em2, pw) -> (em2, #tagged(tv, pw, #atomVal(cname, val_type_of(av0)))),
+      },
+    }
+  } else {
+    ord = reorder_atom_args(ro, cname, args, avs);
+    pack = loop k {
+      initial .cur = em0;
+      initial .ws: [int] = [];
+      initial .tys: [S1Type] = [];
+      initial .err: CompileErr | #none = #none;
+      while k < ord.len && match err { #none -> true, _ -> false };
+      lv = ord[k] else #outOfBounds -> #void;
+      need_p = bitAnd(tag_mask, shl(1, k)) != 0 && !s1_type_is_tagged(val_type_of(lv));
+      lv_step = if need_p {
+        match promote_to_tagged_box(fn_cnt, cur, lv) {
+          #err(e) -> #err(e),
+          (em_p, itv, ipv, it) -> (em_p, #tagged(itv, ipv, it)),
+        }
+      } else { (cur, lv) };
+      match lv_step {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        (em_a, lv_a) -> match box_val_to_word(fn_cnt, em_a, lv_a) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          (em1, w) -> {
+            cur' = em1;
+            ws' = ws.push(w);
+            tys' = tys.push(val_type_of(lv));
+          },
+        },
+      };
+    };
+    match pack.err {
+      #err(e) -> #err(e),
+      #none -> {
+        (em2, ptr) = emit_alloc_words(fn_cnt, pack.cur, pack.ws);
+        (em2, #tagged(tv, ptr, #atomVal(cname, #tuple(pack.tys))))
+      },
+    }
   }
 }

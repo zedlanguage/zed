@@ -6,11 +6,13 @@
 
 import bytes_util.{gi};
 
-import intern.interner.{SymId, interner_resolve_or_empty};
+import intern.interner.{SymId};
 
-import ir.{IR_AND, IR_CALL, IR_OR, IR_SAR, IR_SHL, IR_TAIL_CALL, IR_XOR, TY_I64};
+import ir.{IR_AND, IR_CALL, IR_OR, IR_SAR, IR_SHL, IR_SHR, IR_TAIL_CALL, IR_XOR, TY_F64, TY_I64};
 
 import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
 
 import stage1_driver.ir_build.{
   irb_close_block,
@@ -22,16 +24,15 @@ import stage1_driver.ir_build.{
   irb_push_call_args,
 };
 
-import stage1_driver.lower_agg.{finish_field_or_prop, finish_struct_ctor, make_struct_agg};
+import stage1_driver.lower_agg.{emit_atom_ctor, finish_field_or_prop, finish_struct_ctor, make_struct_agg};
 
 import stage1_driver.lower_box.{
   box_val_to_word,
   coerce_and_box_word,
   coerce_val_to_type,
-  emit_alloc_words,
   emit_rt_call,
+  emit_rt_call_f64,
   lookup_struct_layout,
-  promote_to_tagged_box,
   s1_struct_is_scalarized,
   val_type_of,
 };
@@ -40,14 +41,17 @@ import stage1_driver.lower_frames.{Emit, LowerRo, LowerSt, LowerVal};
 
 import stage1_driver.lower_rt.{try_lower_builtin_call, try_lower_builtin_method};
 
+import stage1_driver.lower_rt_str.{is_const_str_idx_total};
+
 import stage1_driver.lower_util.{
+  expect_f64_vreg,
   expect_int_vreg,
   expect_scalar_vreg,
   flatten_lower_val,
   is_pure_bitwise_builtin,
 };
 
-import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_assignable_env, s1_type_describe, s1_type_is_tagged};
+import stage1_driver.s1_types.{S1Type, s1_assignable_env, s1_type_describe, s1_type_is_tagged};
 
 import stage1_driver.types.{
   CompileErr,
@@ -145,8 +149,14 @@ emit_fn_return(ro: LowerRo, st: LowerSt, val: LowerVal) -> LowerSt | CompileErr 
   em1 -> st with { b = em1.b, exts = em1.exts, terminated = true },
 };
 
+/// Marshaled flat argument result keeping [Emit] and argument vregs structurally separated.
+local struct MarshalRes { em: Emit, flat: [int] }
+
+/// Lowered function-call emission result keeping [Emit], result [LowerVal], and termination bit separated.
+struct CallRes { em: Emit, val: LowerVal, termed: bool }
+
 /// Validates and flattens arguments [avs] against callee signature [sig].
-local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [LowerVal]) -> (Emit, [int])
+local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [LowerVal]) -> MarshalRes
   | CompileErr = if avs.len != sig.arity { err_check("wrong arity calling `" ++ sig.name ++ "`") } else {
   fn_cnt = mod_env.fns.len;
   res = loop k {
@@ -191,6 +201,15 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
             }.acc;
           },
         };
+      } else if match want_ty { #f64 -> true, _ -> false } {
+        match expect_f64_vreg(lv, "call argument") {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          fv -> {
+            flat' = flat.push(fv);
+          },
+        };
       } else {
         match coerce_and_box_word(mod_env.aliases, fn_cnt, cur, lv, want_ty) {
           #err(e) -> {
@@ -204,8 +223,38 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
       };
     };
   };
-  match res.err { #none -> (res.cur, res.flat), e -> e }
+  match res.err { #none -> MarshalRes(em: res.cur, flat: res.flat), e -> e }
 };
+
+/// Emits a foreign C FFI call for `@foreign("c", ...)` signature [sig].
+local emit_foreign_fn_call(mod_env: ModuleEnv, em: Emit, sig: FnSig, flat_args: [int]) -> CallRes {
+  is_f64 = match sig.ret_type { #f64 -> true, _ -> false };
+  (em1, raw_r) = if is_f64 then emit_rt_call_f64(
+    mod_env.fns.len,
+    em,
+    sig.foreign_c_name,
+    flat_args,
+  ) else emit_rt_call(mod_env.fns.len, em, sig.foreign_c_name, flat_args);
+  (b2, res_v) = if sig.foreign_ret_i32 {
+    (ba, s32) = irb_const_i64(em1.b, 32);
+    (bb, hi) = irb_emit(ba, IR_SHL, TY_I64, raw_r, s32, 0, 0, 0);
+    irb_emit(bb, IR_SAR, TY_I64, hi, s32, 0, 0, 0)
+  } else { (em1.b, raw_r) };
+  if s1_type_is_tagged(sig.ret_type) {
+    (b3, z) = irb_const_i64(b2, 0);
+    CallRes(em: Emit(b: b3, exts: em1.exts), val: #tagged(z, res_v, sig.ret_type), termed: false)
+  } else { CallRes(em: Emit(b: b2, exts: em1.exts), val: #val(res_v, sig.ret_type), termed: false) }
+}
+
+/// Emitted single-word `IR_CALL` result keeping [Emit] and call vreg separated.
+local struct CallVreg { em: Emit, v: int }
+
+/// Emits a non-tail `IR_CALL` to [sym_idx] with [flat_args] returning [ret_ir_ty].
+local emit_direct_call(em: Emit, sym_idx: int, flat_args: [int], ret_ir_ty: int) -> CallVreg {
+  (b1, astart, alen) = irb_push_call_args(em.b, flat_args);
+  (b2, cid) = irb_emit(b1, IR_CALL, ret_ir_ty, sym_idx, astart, alen, 0, 0);
+  CallVreg(em: Emit(b: b2, exts: em.exts), v: cid)
+}
 
 /// Emits a call to resolved defined or foreign function [sig] using marshaled flat vregs [flat_args].
 local emit_resolved_fn_call(
@@ -216,20 +265,11 @@ local emit_resolved_fn_call(
   sig: FnSig,
   flat_args: [int],
   in_tail: bool,
-) -> (Emit, LowerVal, bool) | CompileErr = if sig.is_foreign {
-  (em1, raw_r) = emit_rt_call(mod_env.fns.len, em, sig.foreign_c_name, flat_args);
-  (b2, res_v) = if sig.foreign_ret_i32 {
-    (ba, s32) = irb_const_i64(em1.b, 32);
-    (bb, hi) = irb_emit(ba, IR_SHL, TY_I64, raw_r, s32, 0, 0, 0);
-    irb_emit(bb, IR_SAR, TY_I64, hi, s32, 0, 0, 0)
-  } else { (em1.b, raw_r) };
-  if s1_type_is_tagged(sig.ret_type) {
-    (b3, z) = irb_const_i64(b2, 0);
-    (Emit(b: b3, exts: em1.exts), #tagged(z, res_v, sig.ret_type), false)
-  } else { (Emit(b: b2, exts: em1.exts), #val(res_v, sig.ret_type), false) }
+) -> CallRes | CompileErr = if sig.is_foreign {
+  emit_foreign_fn_call(mod_env, em, sig, flat_args)
 } else if s1_type_is_tagged(sig.ret_type) {
   (b1, lo, hi) = irb_emit_call_word(em.b, sig.sym_idx, flat_args);
-  (Emit(b: b1, exts: em.exts), #tagged(lo, hi, sig.ret_type), false)
+  CallRes(em: Emit(b: b1, exts: em.exts), val: #tagged(lo, hi, sig.ret_type), termed: false)
 } else {
   match sig.ret_type {
     #struct(sname) -> {
@@ -238,208 +278,129 @@ local emit_resolved_fn_call(
         n = sl.fields.len;
         if n == 2 {
           (b1, lo, hi) = irb_emit_call_word(em.b, sig.sym_idx, flat_args);
-          (Emit(b: b1, exts: em.exts), #agg(make_struct_agg(sl, [lo, hi])), false)
+          CallRes(em: Emit(b: b1, exts: em.exts), val: #agg(make_struct_agg(sl, [lo, hi])), termed: false)
         } else {
-          (b1, astart, alen) = irb_push_call_args(em.b, flat_args);
-          (b2, cid) = irb_emit(b1, IR_CALL, TY_I64, sig.sym_idx, astart, alen, 0, 0);
-          (Emit(b: b2, exts: em.exts), #agg(make_struct_agg(sl, if n == 0 then [] else [cid])), false)
+          cv = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
+          CallRes(em: cv.em, val: #agg(make_struct_agg(sl, if n == 0 then [] else [cv.v])), termed: false)
         }
       } else {
-        (b1, astart, alen) = irb_push_call_args(em.b, flat_args);
-        (b2, cid) = irb_emit(b1, IR_CALL, TY_I64, sig.sym_idx, astart, alen, 0, 0);
-        (Emit(b: b2, exts: em.exts), #boxed(cid, sig.ret_type), false)
+        cv = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
+        CallRes(em: cv.em, val: #boxed(cv.v, sig.ret_type), termed: false)
       }
     },
     #tuple(ts) -> {
-      (b1, astart, alen) = irb_push_call_args(em.b, flat_args);
-      (b2, cid) = irb_emit(b1, IR_CALL, TY_I64, sig.sym_idx, astart, alen, 0, 0);
-      (Emit(b: b2, exts: em.exts), if ts.len == 0 then #val(cid, #unit) else #boxed(cid, sig.ret_type), false)
+      cv = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
+      val = if ts.len == 0 then #val(cv.v, #unit) else #boxed(cv.v, sig.ret_type);
+      CallRes(em: cv.em, val:, termed: false)
     },
     #record(_) -> {
-      (b1, astart, alen) = irb_push_call_args(em.b, flat_args);
-      (b2, cid) = irb_emit(b1, IR_CALL, TY_I64, sig.sym_idx, astart, alen, 0, 0);
-      (Emit(b: b2, exts: em.exts), #boxed(cid, sig.ret_type), false)
+      cv = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
+      CallRes(em: cv.em, val: #boxed(cv.v, sig.ret_type), termed: false)
     },
     #array(ety) -> {
-      (b1, astart, alen) = irb_push_call_args(em.b, flat_args);
-      (b2, cid) = irb_emit(b1, IR_CALL, TY_I64, sig.sym_idx, astart, alen, 0, 0);
-      (Emit(b: b2, exts: em.exts), #arr(cid, ety, -1), false)
+      cv = emit_direct_call(em, sig.sym_idx, flat_args, TY_I64);
+      CallRes(em: cv.em, val: #arr(cv.v, ety, -1), termed: false)
     },
     _ -> {
+      is_f64_ret = match sig.ret_type { #f64 -> true, _ -> false };
+      ret_ir_ty = if is_f64_ret then TY_F64 else TY_I64;
       can_tail = in_tail
         && !is_cs
+        && !is_f64_ret
         && flat_args.len <= 6
         && s1_assignable_env(mod_env.aliases, sig.ret_type, caller_ret)
         && !s1_type_is_tagged(caller_ret)
-        && match caller_ret { #struct(_) -> false, #array(_) -> false, #tuple(_) -> false, _ -> true };
-      (b1, astart, alen) = irb_push_call_args(em.b, flat_args);
+        && match caller_ret {
+          #struct(_) -> false,
+          #array(_) -> false,
+          #tuple(_) -> false,
+          #f64 -> false,
+          _ -> true,
+        };
       if can_tail {
+        (b1, astart, alen) = irb_push_call_args(em.b, flat_args);
         (b2, _tid) = irb_emit(b1, IR_TAIL_CALL, TY_I64, sig.sym_idx, astart, alen, 0, 0);
-        (Emit(b: irb_close_block(b2), exts: em.exts), #term, true)
+        CallRes(em: Emit(b: irb_close_block(b2), exts: em.exts), val: #term, termed: true)
       } else {
-        (b2, cid) = irb_emit(b1, IR_CALL, TY_I64, sig.sym_idx, astart, alen, 0, 0);
-        (Emit(b: b2, exts: em.exts), #val(cid, sig.ret_type), false)
+        cv = emit_direct_call(em, sig.sym_idx, flat_args, ret_ir_ty);
+        CallRes(em: cv.em, val: #val(cv.v, sig.ret_type), termed: false)
       }
     },
   }
 };
 
+/// Exported entry point marshaling arguments and calling [sig] from closure function-ref thunks.
+call_fn_sig_pub(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [LowerVal]) -> CallRes
+  | CompileErr = match marshal_checked_args(mod_env, em, sig, avs) {
+  #err(e) -> #err(e),
+  mr -> emit_resolved_fn_call(mod_env, false, sig.ret_type, mr.em, sig, mr.flat, false),
+};
+
 /// Single unified entry point marshaling arguments and invoking resolved signature [sig].
-local call_fn_sig(ro: LowerRo, em: Emit, sig: FnSig, avs: [LowerVal], in_tail: bool) -> (Emit, LowerVal, bool)
+local call_fn_sig(ro: LowerRo, em: Emit, sig: FnSig, avs: [LowerVal], in_tail: bool) -> CallRes
   | CompileErr = match marshal_checked_args(ro.mod_env, em, sig, avs) {
   #err(e) -> #err(e),
-  (em1, flat_args) -> emit_resolved_fn_call(
-    ro.mod_env,
-    ro.is_cryptosafe,
-    ro.ret_type,
-    em1,
-    sig,
-    flat_args,
-    in_tail,
-  ),
+  mr -> emit_resolved_fn_call(ro.mod_env, ro.is_cryptosafe, ro.ret_type, mr.em, sig, mr.flat, in_tail),
 };
 
-/// Reorders named atom constructor arguments (e.g. `#fileTooLarge(name:, len:)`) into declared field order.
-local reorder_atom_args(
-  ro: LowerRo,
-  cname: Utf8String,
-  args: [CallArg],
-  avs: [LowerVal],
-) -> [LowerVal] = match ro.mod_env.atom_fields.get(cname) {
-  #notFound -> avs,
-  fnames -> {
-    by_lbl = loop k {
-      initial .m: Map(Utf8String, LowerVal) = Map();
-      while k < args.len;
-      m' = match args[k] {
-        #outOfBounds -> m,
-        a -> match a.label {
-          #none -> m,
-          lsym -> m.set(interner_resolve_or_empty(ro.it, lsym), avs[k] else #outOfBounds -> #void),
-        },
-      };
-    }.m;
-    if by_lbl.len == fnames.len {
-      loop k {
-        initial .out: [LowerVal] = [];
-        while k < fnames.len;
-        fnm = fnames[k] else #outOfBounds -> "";
-        out' = out.push(by_lbl.get(fnm) else #notFound -> #void);
-      }.out
-    } else { avs }
-  },
-};
-
-/// Constructs a 0-arg, 1-arg, or multi-arg tagged atom `#cname(avs...)`.
-local emit_atom_ctor(ro: LowerRo, em: Emit, cname: Utf8String, args: [CallArg], avs: [LowerVal]) -> (
-  Emit,
-  LowerVal,
-)
-  | CompileErr {
-  fn_cnt = ro.mod_env.fns.len;
-  tag_mask = ro.mod_env.atom_tag_masks.get(cname) else #notFound -> 0;
-  (b1, tv) = irb_const_i64(em.b, atom_tag_id(cname));
-  em0 = Emit(b: b1, exts: em.exts);
-  if avs.len == 0 {
-    (b2, z) = irb_const_i64(em0.b, 0);
-    (Emit(b: b2, exts: em0.exts), #tagged(tv, z, #atom(cname)))
-  } else if avs.len == 1 {
-    av0 = avs[0] else #outOfBounds -> #void;
-    av0_p = if bitAnd(tag_mask, 1) != 0 && !s1_type_is_tagged(val_type_of(av0)) {
-      match promote_to_tagged_box(fn_cnt, em0, av0) {
-        #err(e) -> #err(e),
-        (em1, itv, ipv, it) -> (em1, #tagged(itv, ipv, it)),
-      }
-    } else { (em0, av0) };
-    match av0_p {
-      #err(e) -> #err(e),
-      (em1, pv_lv) -> match box_val_to_word(fn_cnt, em1, pv_lv) {
-        #err(e) -> #err(e),
-        (em2, pw) -> (em2, #tagged(tv, pw, #atomVal(cname, val_type_of(av0)))),
-      },
-    }
-  } else {
-    ord = reorder_atom_args(ro, cname, args, avs);
-    pack = loop k {
-      initial .cur = em0;
-      initial .ws: [int] = [];
-      initial .tys: [S1Type] = [];
-      initial .err: CompileErr | #none = #none;
-      while k < ord.len && match err { #none -> true, _ -> false };
-      lv = ord[k] else #outOfBounds -> #void;
-      need_p = bitAnd(tag_mask, shl(1, k)) != 0 && !s1_type_is_tagged(val_type_of(lv));
-      lv_step = if need_p {
-        match promote_to_tagged_box(fn_cnt, cur, lv) {
-          #err(e) -> #err(e),
-          (em_p, itv, ipv, it) -> (em_p, #tagged(itv, ipv, it)),
-        }
-      } else { (cur, lv) };
-      match lv_step {
-        #err(e) -> {
-          err' = #err(e);
-        },
-        (em_a, lv_a) -> match box_val_to_word(fn_cnt, em_a, lv_a) {
-          #err(e) -> {
-            err' = #err(e);
-          },
-          (em1, w) -> {
-            cur' = em1;
-            ws' = ws.push(w);
-            tys' = tys.push(val_type_of(lv));
-          },
-        },
-      };
-    };
-    match pack.err {
-      #err(e) -> #err(e),
-      #none -> {
-        (em2, ptr) = emit_alloc_words(fn_cnt, pack.cur, pack.ws);
-        (em2, #tagged(tv, ptr, #atomVal(cname, #tuple(pack.tys))))
-      },
-    }
-  }
-}
+/// Lowered field/method result keeping [Emit] and [LowerVal] structurally separated.
+struct EmitValRes { em: Emit, val: LowerVal }
 
 /// Lowers field access or zero-arg property method call (`FileId.index`, `Span.is_empty`, etc.).
-finish_field_access_full(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (Emit, LowerVal)
+finish_field_access_full(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> EmitValRes
   | CompileErr = match finish_field_or_prop(ro, em, lv, field_sym) {
   #err(e) -> #err(e),
   #tryPropMethod(sname, fnm) -> match ro.mod_env.methods.get(sname ++ "." ++ fnm) {
     #notFound -> err_check("unknown field or property `" ++ fnm ++ "` on struct `" ++ sname ++ "`"),
     fidx -> match call_fn_sig(ro, em, ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig(), [lv], false) {
       #err(e) -> #err(e),
-      (em2, rv, _tm) -> (em2, rv),
+      cr -> EmitValRes(em: cr.em, val: cr.val),
     },
   },
-  pair -> pair,
+  (em1, rv) -> EmitValRes(em: em1, val: rv),
 };
 
 /// Lowers builtin collection/string/bytes methods and user-defined `Type.method(args...)` calls.
-finish_method_call_full(ro: LowerRo, em: Emit, recv: LowerVal, method: Utf8String, avs: [LowerVal]) -> (
-  Emit,
-  LowerVal,
-)
-  | CompileErr = match try_lower_builtin_method(ro.mod_env.fns.len, em, recv, method, avs) {
-  #err(e) -> #err(e),
-  #notBuiltinMethod -> match val_type_of(recv) {
-    #struct(sname) -> match ro.mod_env.methods.get(sname ++ "." ++ method) {
-      #notFound -> err_check("unknown method `" ++ method ++ "` on struct `" ++ sname ++ "`"),
-      fidx -> {
-        full_avs = loop k {
-          initial .out: [LowerVal] = [recv];
-          while k < avs.len;
-          out' = out.push(avs[k] else #outOfBounds -> #void);
-        }.out;
-        match call_fn_sig(ro, em, ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig(), full_avs, false) {
-          #err(e) -> #err(e),
-          (em2, rv, _tm) -> (em2, rv),
-        }
+finish_method_call_full(
+  ro: LowerRo,
+  consts: Map(int, int),
+  em: Emit,
+  recv_eid: ExprId,
+  recv: LowerVal,
+  method: Utf8String,
+  args: [CallArg],
+  avs: [LowerVal],
+) -> EmitValRes | CompileErr {
+  idx_total = (method == "char_at" || method == "byte_at")
+    && is_const_str_idx_total(ro, consts, recv_eid, method == "char_at", args, avs);
+  match try_lower_builtin_method(ro.mod_env.fns.len, em, recv, method, idx_total, avs) {
+    #err(e) -> #err(e),
+    #notBuiltinMethod -> match val_type_of(recv) {
+      #struct(sname) -> match ro.mod_env.methods.get(sname ++ "." ++ method) {
+        #notFound -> err_check("unknown method `" ++ method ++ "` on struct `" ++ sname ++ "`"),
+        fidx -> {
+          full_avs = loop k {
+            initial .out: [LowerVal] = [recv];
+            while k < avs.len;
+            out' = out.push(avs[k] else #outOfBounds -> #void);
+          }.out;
+          match call_fn_sig(
+            ro,
+            em,
+            ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig(),
+            full_avs,
+            false,
+          ) {
+            #err(e) -> #err(e),
+            cr -> EmitValRes(em: cr.em, val: cr.val),
+          }
+        },
       },
+      _ -> err_lower("method call `" ++ method ++ "` not supported on receiver"),
     },
-    _ -> err_lower("method call `" ++ method ++ "` not supported on receiver"),
-  },
-  pair -> pair,
-};
+    (em1, rv) -> EmitValRes(em: em1, val: rv),
+  }
+}
 
 /// Completes a tagged atom constructor, builtin, bitwise op, struct constructor, foreign C call, or Zed call.
 finish_call_emit(
@@ -450,8 +411,11 @@ finish_call_emit(
   args: [CallArg],
   avs: [LowerVal],
   in_tail: bool,
-) -> (Emit, LowerVal, bool) | CompileErr = if is_atom_ctor {
-  match emit_atom_ctor(ro, em, cname, args, avs) { #err(e) -> #err(e), (em1, rv) -> (em1, rv, false) }
+) -> CallRes | CompileErr = if is_atom_ctor {
+  match emit_atom_ctor(ro, em, cname, args, avs) {
+    #err(e) -> #err(e),
+    (em1, rv) -> CallRes(em: em1, val: rv, termed: false),
+  }
 } else if is_pure_bitwise_builtin(cname) {
   if avs.len != 2 { err_check("bitwise builtin `" ++ cname ++ "` expects 2 arguments") } else {
     match expect_int_vreg(avs[0] else #outOfBounds -> #void, cname) {
@@ -460,9 +424,9 @@ finish_call_emit(
         #err(e) -> #err(e),
         v1 -> {
           op = if cname == "bitAnd" then IR_AND else if cname == "bitOr" then IR_OR else if cname
-            == "bitXor" then IR_XOR else if cname == "shl" then IR_SHL else IR_SAR;
+            == "bitXor" then IR_XOR else if cname == "shl" then IR_SHL else IR_SHR;
           (b1, out) = irb_emit(em.b, op, TY_I64, v0, v1, 0, 0, 0);
-          (Emit(b: b1, exts: em.exts), #val(out, #int), false)
+          CallRes(em: Emit(b: b1, exts: em.exts), val: #val(out, #int), termed: false)
         },
       },
     }
@@ -480,9 +444,12 @@ finish_call_emit(
       },
       sidx -> {
         sl = ro.mod_env.structs[sidx] else #outOfBounds -> empty_struct_layout();
-        match finish_struct_ctor(ro, em, sl, args, avs) { #err(e) -> #err(e), (em1, rv) -> (em1, rv, false) }
+        match finish_struct_ctor(ro, em, sl, args, avs) {
+          #err(e) -> #err(e),
+          (em1, rv) -> CallRes(em: em1, val: rv, termed: false),
+        }
       },
     },
-    (em1, rv) -> (em1, rv, false),
+    (em1, rv) -> CallRes(em: em1, val: rv, termed: false),
   }
 };

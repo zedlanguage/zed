@@ -5,9 +5,9 @@
 
 import inst.{CC_E, CC_NE};
 
-import ir.{IR_AND, IR_CMP, IR_NEG, IR_OR, TY_I64};
+import ir.{IR_AND, IR_CMP, IR_FADD, IR_FCMP, IR_FDIV, IR_FMUL, IR_FSUB, IR_NEG, IR_OR, TY_F64, TY_I64};
 
-import syntax.ast.expr_ops.{BinOp};
+import syntax.ast.expr_ops.{BinOp, UnaryOp};
 
 import syntax.ast.ids.{ExprId};
 
@@ -22,6 +22,8 @@ import stage1_driver.ir_build.{
   irb_patch_jmp_phi,
 };
 
+import stage1_driver.ir_build_ext.{irb_emit_f64_neg};
+
 import stage1_driver.lower_box.{emit_rt_call};
 
 import stage1_driver.lower_frames.{Emit, LowerFrame, LowerRo, LowerVal, Machine};
@@ -32,6 +34,7 @@ import stage1_driver.lower_util.{
   bin_op_to_arith_ir,
   bin_op_to_cmp_cc,
   expect_bool_vreg,
+  expect_f64_vreg,
   expect_int_vreg,
   lower_val_type,
   pop_val,
@@ -115,6 +118,22 @@ local step_log_done(m: Machine, frame: LowerFrame) -> Machine | CompileErr = mat
   _ -> err_lower("internal logical dispatch error"),
 };
 
+/// Completes binary `f64` IEEE-754 SSE2 arithmetic (`+`, `-`, `*`, `/`).
+local step_bin_f64_arith(m: Machine, vs: [LowerVal], op: BinOp, lhs_lv: LowerVal, rv: LowerVal) -> Machine
+  | CompileErr = match expect_f64_vreg(lhs_lv, "f64 arithmetic lhs") {
+  #err(e) -> #err(e),
+  vl -> match expect_f64_vreg(rv, "f64 arithmetic rhs") {
+    #err(e) -> #err(e),
+    vr -> {
+      fop = match op { #add -> IR_FADD, #sub -> IR_FSUB, #mul -> IR_FMUL, #div -> IR_FDIV, _ -> -1 };
+      if fop < 0 { err_check("unsupported `f64` operator") } else {
+        (b1, out) = irb_emit(m.st.b, fop, TY_F64, vl, vr, 0, 0, 0);
+        m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #f64)) }
+      }
+    },
+  },
+};
+
 /// Completes binary integer arithmetic `#binOp` with Euclidean `div`/`mod` and constant zero rejection.
 local step_bin_arith(
   m: Machine,
@@ -123,36 +142,41 @@ local step_bin_arith(
   ar: int,
   lhs_lv: LowerVal,
   rv: LowerVal,
-) -> Machine | CompileErr = match expect_int_vreg(lhs_lv, "arithmetic lhs") {
-  #err(e) -> #err(e),
-  vl -> match expect_int_vreg(rv, "arithmetic rhs") {
+) -> Machine | CompileErr = if match lower_val_type(lhs_lv) { #f64 -> true, _ -> false }
+  || match lower_val_type(rv) { #f64 -> true, _ -> false } {
+  step_bin_f64_arith(m, vs, op, lhs_lv, rv)
+} else {
+  match expect_int_vreg(lhs_lv, "arithmetic lhs") {
     #err(e) -> #err(e),
-    vr -> {
-      is_div = match op { #div -> true, #intDiv -> true, _ -> false };
-      is_mod = match op { #mod -> true, _ -> false };
-      c_rhs = m.st.consts.get(vr) else #notFound -> 1;
-      rhs_is_c = m.st.consts.contains(vr);
-      if is_div && rhs_is_c && c_rhs == 0 {
-        err_check("division by zero: divisor is statically zero")
-      } else if is_mod && rhs_is_c && c_rhs <= 0 {
-        err_check("division by zero: modulus must be strictly positive")
-      } else if is_div {
-        (b1, out) = emit_euc_div(m.st.b, vl, vr);
-        m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #int)) }
-      } else if is_mod {
-        (b1, out) = emit_euc_mod(m.st.b, vl, vr);
-        m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #int)) }
-      } else {
-        (b1, out) = irb_emit(m.st.b, ar, TY_I64, vl, vr, 0, 0, 0);
-        c2 = if m.st.consts.contains(vl) && rhs_is_c {
-          cl = m.st.consts.get(vl) else #notFound -> 0;
-          fv = match op { #add -> cl + c_rhs, #sub -> cl - c_rhs, #mul -> cl * c_rhs, _ -> 0 };
-          m.st.consts.set(out, fv)
-        } else { m.st.consts };
-        m with { st = m.st with { b = b1, consts = c2 }, vals = vs.push(#val(out, #int)) }
-      }
+    vl -> match expect_int_vreg(rv, "arithmetic rhs") {
+      #err(e) -> #err(e),
+      vr -> {
+        is_div = match op { #div -> true, #intDiv -> true, _ -> false };
+        is_mod = match op { #mod -> true, _ -> false };
+        c_rhs = m.st.consts.get(vr) else #notFound -> 1;
+        rhs_is_c = m.st.consts.contains(vr);
+        if is_div && rhs_is_c && c_rhs == 0 {
+          err_check("division by zero: divisor is statically zero")
+        } else if is_mod && rhs_is_c && c_rhs <= 0 {
+          err_check("division by zero: modulus must be strictly positive")
+        } else if is_div {
+          (b1, out) = emit_euc_div(m.st.b, vl, vr);
+          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #int)) }
+        } else if is_mod {
+          (b1, out) = emit_euc_mod(m.st.b, vl, vr);
+          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #int)) }
+        } else {
+          (b1, out) = irb_emit(m.st.b, ar, TY_I64, vl, vr, 0, 0, 0);
+          c2 = if m.st.consts.contains(vl) && rhs_is_c {
+            cl = m.st.consts.get(vl) else #notFound -> 0;
+            fv = match op { #add -> cl + c_rhs, #sub -> cl - c_rhs, #mul -> cl * c_rhs, _ -> 0 };
+            m.st.consts.set(out, fv)
+          } else { m.st.consts };
+          m with { st = m.st with { b = b1, consts = c2 }, vals = vs.push(#val(out, #int)) }
+        }
+      },
     },
-  },
+  }
 };
 
 /// Emits runtime equality (`s1_str_eq` or `s1_arr_eq`) and optional negation for `!=`.
@@ -173,6 +197,29 @@ local emit_rt_eq_cmp(
   } else { m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(eq_v, #bool)) } }
 }
 
+/// Emits UTF-8/byte equality (`==`/`!=`) or lexicographic ordering (`<`/`<=`/`>`/`>=`).
+local emit_rt_str_cmp(
+  ro: LowerRo,
+  m: Machine,
+  vs: [LowerVal],
+  lhs_lv: LowerVal,
+  rv: LowerVal,
+  is_eq: bool,
+  is_ne: bool,
+  cc: int,
+) -> Machine | CompileErr = match lhs_lv {
+  #val(vl, _) -> match rv {
+    #val(vr, _) -> if is_eq { emit_rt_eq_cmp(ro, m, vs, "s1_str_eq", vl, vr, is_ne) } else {
+      (em1, cv) = emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), "s1_str_cmp", [vl, vr]);
+      (b1, z) = irb_const_i64(em1.b, 0);
+      (b2, out) = irb_emit(b1, IR_CMP, TY_I64, cv, z, cc, 0, 0);
+      m with { st = m.st with { b = b2, exts = em1.exts }, vals = vs.push(#val(out, #bool)) }
+    },
+    _ -> err_check("type mismatch in string comparison"),
+  },
+  _ -> err_check("type mismatch in string comparison"),
+};
+
 /// Completes binary comparison `#binOp` (`==`, `!=`, `<`, `<=`, `>`, `>=`) with strict type checking.
 local step_bin_cmp(
   ro: LowerRo,
@@ -187,17 +234,22 @@ local step_bin_cmp(
   is_ne = match op { #ne -> true, _ -> false };
   lt = lower_val_type(lhs_lv);
   rt = lower_val_type(rv);
+  is_f64 = match lt { #f64 -> true, _ -> false } || match rt { #f64 -> true, _ -> false };
   is_str = match lt { #str -> true, #bytes -> true, _ -> false }
     || match rt { #str -> true, #bytes -> true, _ -> false };
-  if is_eq && is_str {
-    match lhs_lv {
-      #val(vl, _) -> match rv {
-        #val(vr, _) -> emit_rt_eq_cmp(ro, m, vs, "s1_str_eq", vl, vr, is_ne),
-        _ -> err_check("type mismatch in string equality comparison"),
+  is_arr = match lhs_lv { #arr(_, _, _) -> true, _ -> false };
+  if is_f64 {
+    match expect_f64_vreg(lhs_lv, "f64 comparison lhs") {
+      #err(e) -> #err(e),
+      vl -> match expect_f64_vreg(rv, "f64 comparison rhs") {
+        #err(e) -> #err(e),
+        vr -> {
+          (b1, out) = irb_emit(m.st.b, IR_FCMP, TY_I64, vl, vr, cc, 0, 0);
+          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #bool)) }
+        },
       },
-      _ -> err_check("type mismatch in string equality comparison"),
     }
-  } else if is_eq && match lhs_lv { #arr(_, _, _) -> true, _ -> false } {
+  } else if is_str { emit_rt_str_cmp(ro, m, vs, lhs_lv, rv, is_eq, is_ne, cc) } else if is_eq && is_arr {
     match lhs_lv {
       #arr(pl, _, _) -> match rv {
         #arr(pr, _, _) -> emit_rt_eq_cmp(ro, m, vs, "s1_arr_eq", pl, pr, is_ne),
@@ -241,6 +293,42 @@ local step_bin_cmp(
   }
 }
 
+/// Completes unary `-` (`int` and `f64`) and `!` (`bool`) operator frame `#unary`.
+local step_unary_op(m: Machine, op: UnaryOp) -> Machine | CompileErr = match pop_val(m) {
+  #err(e) -> #err(e),
+  (vs, lv) -> match op {
+    #neg -> if match lower_val_type(lv) { #f64 -> true, _ -> false } {
+      match expect_f64_vreg(lv, "unary `-`") {
+        #err(e) -> #err(e),
+        v -> {
+          (b1, out) = irb_emit_f64_neg(m.st.b, v);
+          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #f64)) }
+        },
+      }
+    } else {
+      match expect_int_vreg(lv, "unary `-`") {
+        #err(e) -> #err(e),
+        v -> {
+          (b1, out) = irb_emit(m.st.b, IR_NEG, TY_I64, v, 0, 0, 0, 0);
+          c2 = if m.st.consts.contains(v) then m.st.consts.set(
+            out,
+            0 - (m.st.consts.get(v) else #notFound -> 0),
+          ) else m.st.consts;
+          m with { st = m.st with { b = b1, consts = c2 }, vals = vs.push(#val(out, #int)) }
+        },
+      }
+    },
+    #not -> match expect_bool_vreg(lv, "unary `!`") {
+      #err(e) -> #err(e),
+      v -> {
+        (b1, z) = irb_const_i64(m.st.b, 0);
+        (b2, out) = irb_emit(b1, IR_CMP, TY_I64, v, z, CC_E, 0, 0);
+        m with { st = m.st with { b = b2 }, vals = vs.push(#val(out, #bool)) }
+      },
+    },
+  },
+};
+
 /// Steps unary and binary operator completion frames (`#unary`, `#binRhs`, `#binOp`, `#logCt`, `#logJoin`).
 ///
 /// ## Params
@@ -251,30 +339,7 @@ local step_bin_cmp(
 /// ## Returns
 /// Updated [Machine] or fail-closed [CompileErr].
 step_ops(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
-  #unary(op) -> match pop_val(m) {
-    #err(e) -> #err(e),
-    (vs, lv) -> match op {
-      #neg -> match expect_int_vreg(lv, "unary `-`") {
-        #err(e) -> #err(e),
-        v -> {
-          (b1, out) = irb_emit(m.st.b, IR_NEG, TY_I64, v, 0, 0, 0, 0);
-          c2 = if m.st.consts.contains(v) then m.st.consts.set(
-            out,
-            0 - (m.st.consts.get(v) else #notFound -> 0),
-          ) else m.st.consts;
-          m with { st = m.st with { b = b1, consts = c2 }, vals = vs.push(#val(out, #int)) }
-        },
-      },
-      #not -> match expect_bool_vreg(lv, "unary `!`") {
-        #err(e) -> #err(e),
-        v -> {
-          (b1, z) = irb_const_i64(m.st.b, 0);
-          (b2, out) = irb_emit(b1, IR_CMP, TY_I64, v, z, CC_E, 0, 0);
-          m with { st = m.st with { b = b2 }, vals = vs.push(#val(out, #bool)) }
-        },
-      },
-    },
-  },
+  #unary(op) -> step_unary_op(m, op),
   #binRhs(op, rhs) -> match pop_val(m) {
     #err(e) -> #err(e),
     (vs, lv) -> match op {
@@ -293,6 +358,19 @@ step_ops(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = m
     #err(e) -> #err(e),
     (vs, rv) -> match op {
       #concat -> match lhs_lv {
+        #arr(pl, ety, _) -> match rv {
+          #arr(pr, rty, _) -> {
+            (em1, out) = emit_rt_call(
+              ro.mod_env.fns.len,
+              Emit(b: m.st.b, exts: m.st.exts),
+              "s1_arr_concat",
+              [pl, pr],
+            );
+            elem_ty = match ety { #any -> rty, _ -> ety };
+            m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#arr(out, elem_ty, -1)) }
+          },
+          _ -> err_check("type mismatch in array `++` concatenation rhs"),
+        },
         #val(vl, lt) -> match rv {
           #val(vr, _) -> {
             (em1, out) = emit_rt_call(

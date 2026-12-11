@@ -21,7 +21,9 @@ import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit, irb_load_i64}
 
 import stage1_driver.lower_box.{unbox_word_to_val, val_type_of};
 
-import stage1_driver.lower_frames.{LowerRo, LowerVal};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+
+import stage1_driver.lower_is.{resolve_is_target_s1_type};
 
 import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_members_env};
 
@@ -215,115 +217,146 @@ strip_atom_from_type(ro: LowerRo, ty: S1Type, atom_nm: Utf8String) -> S1Type = n
 local struct BindTask { scrut: LowerVal, pid: PatId, covered: Set(Utf8String) }
 
 /// Pushes non-wildcard tuple element binding tasks from [tup_lv] matching sub-patterns [ps] onto [stk].
-local push_tuple_bind_tasks(ro: LowerRo, b: IrBuilder, stk: [BindTask], tup_lv: LowerVal, ps: [PatId]) -> (
-  IrBuilder,
+local push_tuple_bind_tasks(ro: LowerRo, em: Emit, stk: [BindTask], tup_lv: LowerVal, ps: [PatId]) -> (
+  Emit,
   [BindTask],
 )
   | CompileErr = match tup_lv {
   #boxed(ptr, ty) -> {
     etys: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
     res = loop k {
-      initial .cb = b;
+      initial .cur = em;
       initial .s = stk;
       while k < ps.len;
       spid = gi(ps, k, -1);
       if match arena_pat(ro.arena, spid) { #wild -> false, _ -> true } {
-        (b1, wk) = irb_load_i64(cb, ptr, k * 8);
-        (b2, lv_k) = unbox_word_to_val(ro.mod_env, b1, wk, etys[k] else #outOfBounds -> #any);
-        cb' = b2;
+        (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
+        (em2, lv_k) = unbox_word_to_val(
+          ro.mod_env,
+          Emit(b: b1, exts: cur.exts),
+          wk,
+          etys[k] else #outOfBounds -> #any,
+        );
+        cur' = em2;
         s' = s.push(BindTask(scrut: lv_k, pid: spid, covered: Set()));
       };
     };
-    (res.cb, res.s)
+    (res.cur, res.s)
   },
   #agg(ag) -> {
     res = loop k {
-      initial .cb = b;
+      initial .cur = em;
       initial .s = stk;
       while k < ps.len;
       spid = gi(ps, k, -1);
       if match arena_pat(ro.arena, spid) { #wild -> false, _ -> true } {
         wk = gi(ag.slots, k, 0);
         ety = ag.slot_types[k] else #outOfBounds -> #int;
-        (b1, lv_k) = unbox_word_to_val(ro.mod_env, cb, wk, ety);
-        cb' = b1;
+        (em1, lv_k) = unbox_word_to_val(ro.mod_env, cur, wk, ety);
+        cur' = em1;
         s' = s.push(BindTask(scrut: lv_k, pid: spid, covered: Set()));
       };
     };
-    (res.cb, res.s)
+    (res.cur, res.s)
   },
   _ -> err_check("tuple pattern requires tuple value"),
 };
 
+/// Single worklist step output keeping [Emit], environment map, and remaining tasks separated.
+local struct BindStepRes { em: Emit, env: Map(Utf8String, LowerVal), tasks: [BindTask] }
+
+/// Final pattern-binding output keeping [Emit] and bound environment map separated.
+struct BindVarsRes { em: Emit, env: Map(Utf8String, LowerVal) }
+
 /// Steps one popped [BindTask] for [bind_pat_vars_deep].
 local step_bind_task(
   ro: LowerRo,
-  cb: IrBuilder,
+  em: Emit,
   e: Map(Utf8String, LowerVal),
   rest: [BindTask],
   task: BindTask,
-) -> (IrBuilder, Map(Utf8String, LowerVal), [BindTask]) | CompileErr = match arena_pat(ro.arena, task.pid) {
+) -> BindStepRes | CompileErr = match arena_pat(ro.arena, task.pid) {
   #name(sym) -> {
     nm = interner_resolve_or_empty(ro.it, sym);
     match task.scrut {
       #tagged(tv, pv, bty) -> {
         rem_ty = narrow_union_after_atoms(ro, bty, task.covered);
-        if s1_type_is_tagged(rem_ty) { (cb, e.set(nm, #tagged(tv, pv, rem_ty)), rest) } else {
-          (b1, ulv) = unbox_word_to_val(ro.mod_env, cb, pv, rem_ty);
-          (b1, e.set(nm, ulv), rest)
+        if s1_type_is_tagged(rem_ty) {
+          BindStepRes(em:, env: e.set(nm, #tagged(tv, pv, rem_ty)), tasks: rest)
+        } else {
+          (em1, ulv) = unbox_word_to_val(ro.mod_env, em, pv, rem_ty);
+          BindStepRes(em: em1, env: e.set(nm, ulv), tasks: rest)
         }
       },
-      other -> (cb, e.set(nm, other), rest),
+      other -> BindStepRes(em:, env: e.set(nm, other), tasks: rest),
     }
   },
-  #atom(pa) -> if pa.ordered.len == 0 { (cb, e, rest) } else {
+  #atom(pa) -> if pa.ordered.len == 0 { BindStepRes(em:, env: e, tasks: rest) } else {
     anm = interner_resolve_or_empty(ro.it, pa.name);
     pty = lookup_atom_payload_ty(ro, val_type_of(task.scrut), anm);
     match task.scrut {
       #tagged(_tv, pv, _bty) -> if pa.ordered.len == 1 {
         sp0 = gi(pa.ordered, 0, -1);
         if match arena_pat(ro.arena, sp0) { #wild -> false, _ -> true } {
-          (b1, sub_lv) = unbox_word_to_val(ro.mod_env, cb, pv, pty);
-          (b1, e, rest.push(BindTask(scrut: sub_lv, pid: sp0, covered: Set())))
-        } else { (cb, e, rest) }
+          (em1, sub_lv) = unbox_word_to_val(ro.mod_env, em, pv, pty);
+          BindStepRes(em: em1, env: e, tasks: rest.push(BindTask(scrut: sub_lv, pid: sp0, covered: Set())))
+        } else { BindStepRes(em:, env: e, tasks: rest) }
       } else {
-        match push_tuple_bind_tasks(ro, cb, rest, #boxed(pv, pty), pa.ordered) {
+        match push_tuple_bind_tasks(ro, em, rest, #boxed(pv, pty), pa.ordered) {
           #err(er) -> #err(er),
-          (b1, stk2) -> (b1, e, stk2),
+          (em1, stk2) -> BindStepRes(em: em1, env: e, tasks: stk2),
         }
       },
-      _ -> (cb, e, rest),
+      _ -> BindStepRes(em:, env: e, tasks: rest),
     }
   },
   #tuple(ps) -> match task.scrut {
     #tagged(_tv, pv, bty) -> {
       rem_ty = narrow_union_after_atoms(ro, bty, task.covered);
-      (b1, tup_lv) = unbox_word_to_val(ro.mod_env, cb, pv, rem_ty);
-      match push_tuple_bind_tasks(ro, b1, rest, tup_lv, ps) {
+      (em1, tup_lv) = unbox_word_to_val(ro.mod_env, em, pv, rem_ty);
+      match push_tuple_bind_tasks(ro, em1, rest, tup_lv, ps) {
         #err(er) -> #err(er),
-        (b2, stk2) -> (b2, e, stk2),
+        (em2, stk2) -> BindStepRes(em: em2, env: e, tasks: stk2),
       }
     },
-    other -> match push_tuple_bind_tasks(ro, cb, rest, other, ps) {
+    other -> match push_tuple_bind_tasks(ro, em, rest, other, ps) {
       #err(er) -> #err(er),
-      (b1, stk2) -> (b1, e, stk2),
+      (em1, stk2) -> BindStepRes(em: em1, env: e, tasks: stk2),
     },
   },
-  _ -> (cb, e, rest),
+  #is(pi) -> match pi.binder {
+    #none -> BindStepRes(em:, env: e, tasks: rest),
+    sym -> {
+      nm = interner_resolve_or_empty(ro.it, sym);
+      match task.scrut {
+        #tagged(tv, pv, _bty) -> match resolve_is_target_s1_type(ro, pi.ty) {
+          #err(er) -> #err(er),
+          target_ty -> if s1_type_is_tagged(target_ty) {
+            BindStepRes(em:, env: e.set(nm, #tagged(tv, pv, target_ty)), tasks: rest)
+          } else {
+            (em1, ulv) = unbox_word_to_val(ro.mod_env, em, pv, target_ty);
+            BindStepRes(em: em1, env: e.set(nm, ulv), tasks: rest)
+          },
+        },
+        other -> BindStepRes(em:, env: e.set(nm, other), tasks: rest),
+      }
+    },
+  },
+  _ -> BindStepRes(em:, env: e, tasks: rest),
 };
 
 /// Iteratively binds all variables introduced by pattern [pid] against [scrut] into [env], narrowing union
 /// types against [covered] atoms from preceding arms.
 bind_pat_vars_deep(
   ro: LowerRo,
-  b: IrBuilder,
+  em: Emit,
   env: Map(Utf8String, LowerVal),
   scrut: LowerVal,
   pid: PatId,
   covered: Set(Utf8String),
-) -> (IrBuilder, Map(Utf8String, LowerVal)) | CompileErr {
+) -> BindVarsRes | CompileErr {
   run = loop {
-    initial .cb = b;
+    initial .cur = em;
     initial .e = env;
     initial .stk: [BindTask] = [BindTask(scrut:, pid:, covered:)];
     initial .err: CompileErr | #none = #none;
@@ -333,16 +366,16 @@ bind_pat_vars_deep(
       #empty -> (empty_stk, BindTask(scrut: #void, pid: -1, covered: Set())),
       p -> p,
     };
-    match step_bind_task(ro, cb, e, rest, task) {
+    match step_bind_task(ro, cur, e, rest, task) {
       #err(er) -> {
         err' = #err(er);
       },
-      (b1, e1, stk1) -> {
-        cb' = b1;
-        e' = e1;
-        stk' = stk1;
+      bs -> {
+        cur' = bs.em;
+        e' = bs.env;
+        stk' = bs.tasks;
       },
     };
   };
-  match run.err { #none -> (run.cb, run.e), e -> e }
+  match run.err { #none -> BindVarsRes(em: run.cur, env: run.e), e -> e }
 }

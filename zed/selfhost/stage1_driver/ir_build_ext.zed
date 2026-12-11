@@ -1,0 +1,94 @@
+//! Extended Low-ZIR SSA builder helpers for `f64` SSE2 instructions, typed phi/param allocation, and indirect
+//! closure/function-pointer emission in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Keeps [stage1_driver.ir_build] compact while sharing its exact [IrBuilder].
+
+import bytes_util.{gi};
+
+import ir.{
+  IR_BLOCK_PARAM,
+  IR_CALL_INDIRECT,
+  IR_CONST_F64,
+  IR_FSUB,
+  IR_PARAM,
+  IR_SYM_ADDR_PC32,
+  TY_F64,
+  TY_I64,
+};
+
+import stage1_driver.ir_build.{IrBuilder, irb_emit, irb_push_call_args};
+
+/// Emits a 64-bit IEEE-754 `f64` constant with raw signed bit pattern [bits].
+irb_const_f64(b: IrBuilder, bits: int) -> (IrBuilder, int) = irb_emit(
+  b,
+  IR_CONST_F64,
+  TY_F64,
+  0,
+  0,
+  0,
+  bits,
+  0,
+);
+
+/// Emits an `IR_PARAM` of explicit IR value class [ty] (`TY_I64` or `TY_F64`).
+irb_param_ty(b: IrBuilder, idx: int, ty: int, sec: int) -> (IrBuilder, int) = irb_emit(
+  b,
+  IR_PARAM,
+  ty,
+  0,
+  0,
+  0,
+  idx,
+  sec,
+);
+
+/// Emits an `IR_BLOCK_PARAM` of explicit IR value class [ty] (`TY_I64` or `TY_F64`).
+irb_block_param_ty(b: IrBuilder, ty: int) -> (IrBuilder, int) = irb_emit(
+  b,
+  IR_BLOCK_PARAM,
+  ty,
+  0,
+  0,
+  0,
+  0,
+  0,
+);
+
+/// Allocates `IR_BLOCK_PARAM` vregs matching the exact IR value types (`TY_I64` / `TY_F64`) of [sample_vs].
+alloc_block_params_like(b: IrBuilder, sample_vs: [int]) -> (IrBuilder, [int]) {
+  st = loop k {
+    initial .cb = b;
+    initial .out: [int] = [];
+    while k < sample_vs.len;
+    sv = gi(sample_vs, k, 0);
+    ty = if sv >= 0 && sv < cb.types.len then gi(cb.types, sv, TY_I64) else TY_I64;
+    (b1, pv) = irb_block_param_ty(cb, ty);
+    cb' = b1;
+    out' = out.push(pv);
+  };
+  (st.cb, st.out)
+}
+
+/// Emits `IR_SYM_ADDR_PC32` loading the PC-relative address of global symbol [sym_idx].
+irb_sym_addr_pc32(b: IrBuilder, sym_idx: int) -> (IrBuilder, int) = irb_emit(
+  b,
+  IR_SYM_ADDR_PC32,
+  TY_I64,
+  0,
+  0,
+  0,
+  sym_idx,
+  0,
+);
+
+/// Emits an `IR_CALL_INDIRECT` through function-pointer vreg [fn_ptr] with argument vregs [args].
+irb_emit_call_indirect(b: IrBuilder, fn_ptr: int, args: [int], ret_ty: int) -> (IrBuilder, int) {
+  (b1, start, cnt) = irb_push_call_args(b, args);
+  irb_emit(b1, IR_CALL_INDIRECT, ret_ty, fn_ptr, start, cnt, 0, 0)
+}
+
+/// Emits exact IEEE-754 `f64` negation (`-0.0 - x`) via `IR_CONST_F64` + `IR_FSUB`.
+irb_emit_f64_neg(b: IrBuilder, v: int) -> (IrBuilder, int) {
+  (b1, nz) = irb_const_f64(b, -9223372036854775807 - 1);
+  irb_emit(b1, IR_FSUB, TY_F64, nz, v, 0, 0, 0)
+}

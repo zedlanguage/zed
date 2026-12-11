@@ -15,6 +15,8 @@ import syntax.ast.ids.{DeclId};
 
 import stage1_driver.const_eval.{unwrap_decl_annots};
 
+import stage1_driver.manifest_roots.{canonicalize_import_mod, mod_name_to_rel_path};
+
 import stage1_driver.types.{CompileErr, err_check, err_import_cycle};
 
 /// One parsed `import` declaration extracted from a compilation unit.
@@ -61,23 +63,22 @@ sanitize_mod_prefix(name: Utf8String) -> Utf8String {
   st.out ++ tail
 }
 
-/// Extracts all top-level [ImportSpec] declarations from [top_decls] in `O(D)`.
-///
-/// ## Params
-/// - [arena]: Parsed `AstArena`.
-/// - [it]: Interner owning import symbols.
-/// - [top_decls]: Top-level declaration handles.
-///
-/// ## Returns
-/// Ordered list of [ImportSpec]s.
-extract_imports(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> [ImportSpec] = loop i {
+/// Extracts all top-level [ImportSpec] declarations from [top_decls] for unit [cur_mod] in `O(D)`,
+/// canonicalizing `libzed.<domain>.<mod>` and internal `src.<domain>.<mod>` imports.
+extract_imports_for(
+  cur_mod: Utf8String,
+  arena: AstArena,
+  it: StringInterner,
+  top_decls: [DeclId],
+) -> [ImportSpec] = loop i {
   initial .out: [ImportSpec] = [];
   while i < top_decls.len;
   (inner_id, _cs) = unwrap_decl_annots(arena, it, gi(top_decls, i, -1));
   nxt = match arena_decl(arena, inner_id) {
     #import(imp) -> {
-      mname = join_segs(it, imp.path, ".");
-      rpath = join_segs(it, imp.path, "/") ++ ".zed";
+      raw_name = join_segs(it, imp.path, ".");
+      mname = canonicalize_import_mod(cur_mod, raw_name);
+      rpath = mod_name_to_rel_path(mname);
       spec = match imp.kind {
         #selective(sel) -> {
           nms = loop k {
@@ -98,6 +99,13 @@ extract_imports(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> [Im
   };
   out' = nxt;
 }.out;
+
+/// Extracts all top-level [ImportSpec] declarations from [top_decls] in `O(D)`.
+extract_imports(
+  arena: AstArena,
+  it: StringInterner,
+  top_decls: [DeclId],
+) -> [ImportSpec] = extract_imports_for("", arena, it, top_decls);
 
 /// Splits a filesystem path [path] into `(parent_dir, stem_without_zed)` purely over UTF-8 bytes.
 ///

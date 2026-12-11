@@ -391,7 +391,115 @@ const SINGLE_FILE_PROGRAMS: &[(&str, &str, i64, &str, bool)] = &[
         "",
         true,
     ),
+    (
+        "14_for_comprehensions",
+        "sum_arr(xs: [int]) -> int = loop i {\n  initial acc = 0;\n  while i < xs.len;\n  acc' = acc + (xs[i] else #outOfBounds -> 0);\n  acc\n};\nmain() -> int {\n  a = for x in 1..=6 { x * x };\n  b = for x in 0..<10 where x mod 2 == 1 { x * 3 };\n  c = for v in a where v > 5 { v + 1 };\n  d = for x in 1..=3, y in [10, 20] { x * 100 + y };\n  e = for _ in 0..<4 { 11 };\n  sum_arr(a) + sum_arr(b) + sum_arr(c) + sum_arr(d) + sum_arr(e)\n}\n",
+        1590,
+        "",
+        true,
+    ),
+    (
+        "15_f64_ieee754_sse2",
+        "f64_ops(a: f64, b: f64) -> f64 {\n  s = a + b;\n  d = s - 1.25;\n  p = d * 2.0;\n  q = p / 0.5;\n  neg = -b;\n  if q > 10.0 && neg < 0.0 && a != b && a <= b then q + neg else 0.0\n}\nmain() -> int {\n  x = f64_ops(3.5, 4.75);\n  y = f64(7) * 1.5 + 0.25;\n  xi = int(x * 10.0) else #notFinite -> 0;\n  yi = int(y * 100.0) else #notFinite -> 0;\n  cmp = (if 2.5 < 3.0 then 1 else 0) * 100 + (if 3.0 >= 3.0 then 1 else 0) * 10 + (if 1.5 == 1.5 then 1 else 0);\n  xi * 100000 + yi * 10 + cmp\n}\n",
+        23_210_861,
+        "",
+        false,
+    ),
+    (
+        "16_is_multi_interval_and_match_ranges",
+        "classify_is(x: int) -> int {\n  a = if x is int[0..=3, 7, 10..<13] { 100 } else { 0 };\n  b = if x is not int[-5..=5, 20..] { 10 } else { 0 };\n  a + b\n}\nclassify_match(x: int) -> int = match x {\n  (0..=3) -> 1,\n  (4..<8) -> 2,\n  (is int[10..=12, 20..]) -> 30,\n  (v is int[-10..=-1]) -> -v,\n  _ -> 9,\n};\nmain() -> int {\n  s1 = classify_is(2) + classify_is(7) + classify_is(11) + classify_is(25) + classify_is(-10);\n  s2 = classify_match(0) + classify_match(3) + classify_match(4) + classify_match(7) + classify_match(12) + classify_match(25) + classify_match(-5) + classify_match(99);\n  s1 + s2\n}\n",
+        431,
+        "extern int64_t classify_is(int64_t); extern int64_t classify_match(int64_t); if (classify_is(2) != 100 || classify_is(7) != 110 || classify_is(25) != 0 || classify_match(12) != 30) return 26;",
+        false,
+    ),
+    (
+        "17_closures_and_hof",
+        "apply_twice(f: (int) -> int, x: int) -> int = f(f(x));\nadd10(x: int) -> int = x + 10;\nmake_adder(base: int) -> (int) -> int = (x: int) -> x + base;\nfold_arr(xs: [int], init: int, step: (int, int) -> int) -> int = loop i {\n  initial acc = init;\n  while i < xs.len;\n  v = xs[i] else #outOfBounds -> 0;\n  acc' = step(acc, v);\n  acc\n};\nmain() -> int {\n  bias = 7;\n  bump = (x: int) -> x * 2 + bias;\n  a = apply_twice(bump, 3);\n  b = apply_twice(add10, 5);\n  adder = make_adder(100);\n  c = adder(23) + adder(1);\n  scale = 3;\n  d = fold_arr([1, 2, 3, 4], 10, (acc: int, v: int) -> acc + v * scale);\n  nested = (k: int) -> {\n    inner = (m: int) -> m + k + bias;\n    inner(k * 2)\n  };\n  e = nested(5);\n  a + b + c + d + e\n}\n",
+        344,
+        "",
+        true,
+    ),
+    (
+        "18_string_char_utf8_primitives",
+        "main() -> int {\n  s = from_codepoint(65) ++ from_codepoint(0x00E9) ++ from_codepoint(0x20AC);\n  bs = s.bytes();\n  rt = str_from_bytes(bs) else #badEncoding -> \"\";\n  bad = str_from_bytes(Bytes(255)) else #badEncoding -> \"ERR\";\n  same = if rt == s && bad == \"ERR\" then 1 else 0;\n  c0 = s.char_at(0) else #outOfBounds -> \"\";\n  c1 = s.char_at(1) else #outOfBounds -> \"\";\n  c2 = s.char_at(2) else #outOfBounds -> \"\";\n  sub = s.slice(1, 3);\n  b0 = s.byte_at(0) else #outOfBounds -> 0;\n  b1 = bs.get(1) else #outOfBounds -> 0;\n  same * 1000000 + s.byte_len * 100000 + sub.byte_len * 10000 + c0.byte_len * 1000 + c1.byte_len * 100 + c2.byte_len * 10 + b0 + b1\n}\n",
+        1_651_490,
+        "",
+        true,
+    ),
 ];
+
+fn write_libzed_workspace_program(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let lib_math = root.join("libzed/src/math");
+    let app_sub = root.join("app/subpkg");
+    fs::create_dir_all(&lib_math)?;
+    fs::create_dir_all(&app_sub)?;
+    let manifest = "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n";
+    fs::write(root.join("libzed/zed.manifest"), manifest)?;
+    fs::write(
+        lib_math.join("base.zed"),
+        "BASE_MUL = 4;\nmul_base(x: int) -> int = x * BASE_MUL;\n",
+    )?;
+    fs::write(
+        lib_math.join("ops.zed"),
+        "import src.math.base.{BASE_MUL, mul_base};\nscale_plus(a: int, b: int) -> int = mul_base(a) + b + BASE_MUL;\n",
+    )?;
+    fs::write(root.join("app/zed.manifest"), manifest)?;
+    fs::write(
+        app_sub.join("calc.zed"),
+        "import libzed.math.ops.{scale_plus};\ntriple_plus(x: int) -> int = scale_plus(x, 3) + x * 2;\n",
+    )?;
+    let entry = root.join("app/main.zed");
+    fs::write(
+        &entry,
+        "import libzed.math.ops.{scale_plus};\nimport subpkg.calc.{triple_plus};\nmain() -> int = scale_plus(10, 5) + triple_plus(7);\n",
+    )?;
+    Ok(entry)
+}
+
+/// Real finalized `zed/selfhost/` library crates compiled live by `stage2` / `stage3`.
+const REAL_SELFHOST_CRATE_DRIVERS: &[(&str, &str, i64)] = &[
+    (
+        "selfhost_hash",
+        "import hash.blake3.{blake3_hash, blake3_hash_str};\nimport hash.det.{det_hasher_hash_one_seeded_u64, det_hasher_hash_one_u64};\nimport hash.digest.{digest_cmp, digest_eq, digest_from_bytes};\nimport hash.util.{fnv1a_64_str, splitmix64_new};\nmain() -> int {\n  bs = blake3_hash_str(\"zed-stage2\");\n  bs2 = blake3_hash([122, 101, 100, 45, 115, 116, 97, 103, 101, 50]);\n  d1 = digest_from_bytes(bs);\n  d2 = digest_from_bytes(bs2);\n  eq_ok = if digest_eq(d1, d2) && digest_cmp(d1, d2) == 0 then 1 else 0;\n  b0 = bs[0] else #outOfBounds -> 0;\n  b31 = bs[31] else #outOfBounds -> 0;\n  h1 = bitAnd(det_hasher_hash_one_u64(42), 0xFFFF);\n  h2 = bitAnd(det_hasher_hash_one_seeded_u64(99, 1337), 0xFFFF);\n  f1 = bitAnd(fnv1a_64_str(\"selfhost\"), 0xFFFF);\n  (_, sm) = splitmix64_new(7).next_u32;\n  s1 = bitAnd(sm, 0xFFFF);\n  eq_ok * 100000000 + bs.len * 1000000 + b0 * 1000 + b31 + h1 + h2 + f1 + s1\n}\n",
+        132_242_574,
+    ),
+    (
+        "selfhost_num",
+        "import num.int.{int_add, int_bit_len, int_from_zed, int_mul, int_sub, int_to_zed};\nmain() -> int {\n  a = int_from_zed(123456);\n  b = int_from_zed(789);\n  c = int_mul(a, b);\n  d = int_sub(int_add(c, int_from_zed(1000)), int_from_zed(55));\n  int_to_zed(d) + int_bit_len(d)\n}\n",
+        97_407_756,
+    ),
+    (
+        "selfhost_diag",
+        "import diag.bag.{diag_bag_error_count, diag_bag_extend, diag_bag_len, diag_bag_new, diag_bag_push, diag_bag_sort_and_dedup, diag_bag_warning_count};\nimport diag.model.{diag_error, diag_warning};\nimport span.types.{byte_pos_new, file_id_new, span_new};\nmain() -> int {\n  sp1 = span_new(file_id_new(1), byte_pos_new(0), byte_pos_new(10));\n  sp2 = span_new(file_id_new(1), byte_pos_new(20), byte_pos_new(30));\n  d1 = diag_error(\"E0001\", sp1, \"first error\");\n  d2 = diag_warning(\"W0002\", sp2, \"first warning\");\n  b0 = diag_bag_new();\n  b1 = diag_bag_push(diag_bag_push(b0, d2), d1);\n  b2 = diag_bag_extend(b1, [d1]);\n  b3 = diag_bag_sort_and_dedup(b2);\n  diag_bag_len(b2) * 1000 + diag_bag_len(b3) * 100 + diag_bag_error_count(b3) * 10 + diag_bag_warning_count(b3)\n}\n",
+        3211,
+    ),
+    (
+        "selfhost_domains",
+        "import domains.interval.{iv_add, iv_closed, iv_join, iv_meet, iv_mul, iv_singleton};\nmain() -> int {\n  i1 = iv_closed(#finite(v: 2), #finite(v: 10));\n  i2 = iv_closed(#finite(v: 6), #finite(v: 15));\n  j = iv_join(i1, i2);\n  m = iv_meet(i1, i2);\n  s = iv_add(iv_mul(i1, iv_singleton(3)), iv_singleton(1));\n  j_lo = match j { #range(lo:, hi: _) -> match lo { #finite(v:) -> v, _ -> -1 }, #empty -> -2 };\n  j_hi = match j { #range(lo: _, hi:) -> match hi { #finite(v:) -> v, _ -> -1 }, #empty -> -2 };\n  m_lo = match m { #range(lo:, hi: _) -> match lo { #finite(v:) -> v, _ -> -1 }, #empty -> -2 };\n  m_hi = match m { #range(lo: _, hi:) -> match hi { #finite(v:) -> v, _ -> -1 }, #empty -> -2 };\n  s_hi = match s { #range(lo: _, hi:) -> match hi { #finite(v:) -> v, _ -> -1 }, #empty -> -2 };\n  j_lo * 100000 + j_hi * 1000 + m_lo * 100 + m_hi * 10 + s_hi\n}\n",
+        215_731,
+    ),
+    (
+        "selfhost_resolve",
+        "import resolve.cycles_sort.{CycleEdge, sort_cycle_edges};\nimport resolve.model.{DefId, UnitId, def_id_display, unit_id_display};\nimport span.types.{span_synthetic};\nmain() -> int {\n  sp = span_synthetic();\n  edges = [\n    CycleEdge(dst: UnitId(raw: 2), span: sp),\n    CycleEdge(dst: UnitId(raw: 0), span: sp),\n    CycleEdge(dst: UnitId(raw: 1), span: sp),\n  ];\n  names = [\"alpha\", \"beta\", \"gamma\"];\n  sorted = sort_cycle_edges(edges, names);\n  e0 = (sorted[0] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw;\n  e1 = (sorted[1] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw;\n  e2 = (sorted[2] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw;\n  dlen = def_id_display(DefId(raw: 42)).byte_len + unit_id_display(UnitId(raw: 7)).byte_len;\n  e0 * 1000 + e1 * 100 + e2 * 10 + dlen\n}\n",
+        132,
+    ),
+];
+
+fn stage_selfhost_crates_workspace(tag: &str) -> Result<TempDirGuard, Box<dyn Error>> {
+    let tmp = TempDirGuard::new(tag)?;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let selfhost = root.join("zed/selfhost");
+    fs::copy(
+        selfhost.join("stage1_driver/zed.manifest"),
+        tmp.path().join("zed.manifest"),
+    )?;
+    for pkg in [
+        "span", "intern", "hash", "ds", "num", "diag", "domains", "resolve",
+    ] {
+        copy_tree(&selfhost.join(pkg), &tmp.path().join(pkg))?;
+    }
+    Ok(tmp)
+}
 
 fn write_multimodule_program(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let files = [
@@ -528,17 +636,40 @@ fn stage1_driver_hygiene_canon_fmt_docs_and_four_way_parity() -> TestRes {
 }
 
 fn verify_disasm_invariants(case_name: &str, obj_path: &Path) -> TestRes {
-    let (sym, is_tail) = match case_name {
-        "05_tail_countdown" => ("<tail_sum>:", true),
-        "07_cryptosafe_cmov_select" => ("<ct_select>:", false),
-        _ => return Ok(()),
-    };
+    if !matches!(
+        case_name,
+        "05_tail_countdown" | "07_cryptosafe_cmov_select" | "15_f64_ieee754_sse2"
+    ) {
+        return Ok(());
+    }
     let dis = Command::new("/usr/bin/objdump")
         .args(["-d", "-M", "intel"])
         .arg(obj_path)
         .output()?;
     assert!(dis.status.success());
     let asm = String::from_utf8(dis.stdout)?;
+    if case_name == "15_f64_ieee754_sse2" {
+        for insn in [
+            "addsd",
+            "subsd",
+            "mulsd",
+            "divsd",
+            "ucomisd",
+            "cvtsi2sd",
+            "cvttsd2si",
+        ] {
+            assert!(
+                asm.contains(insn),
+                "[{case_name}] expected real SSE2 `{insn}` in x86-64 disassembly"
+            );
+        }
+        return Ok(());
+    }
+    let (sym, is_tail) = if case_name == "05_tail_countdown" {
+        ("<tail_sum>:", true)
+    } else {
+        ("<ct_select>:", false)
+    };
     let s = asm.find(sym).ok_or_else(|| format!("missing {sym}"))?;
     let fn_asm = &asm[s..s + asm[s..].find("<zed_main>:").unwrap_or(asm.len() - s)];
     if is_tail {
@@ -684,6 +815,16 @@ fn verify_fail_closed_negatives(stage1_exe: &Path, work: &Path) -> TestRes {
             "neg_mixed_if_then_block",
             "main() -> int = if true then 1 else { 2 };\n",
             "parse error:",
+        ),
+        (
+            "neg_f64_int_mismatch",
+            "main() -> int { x: f64 = 1.5; x + 1 }\n",
+            "type mismatch",
+        ),
+        (
+            "neg_for_non_iterable",
+            "main() -> int { xs = for x in 42 { x }; xs.len }\n",
+            "`for` iterator must be range",
         ),
     ];
     for &(tag, bad_src, want_err) in neg_single {
@@ -843,6 +984,33 @@ fn stage1_native_elf_compiles_13_programs_executes_on_hardware_hermetic_and_fail
         "[r8_stage1_real_compiler] LIVE HW PARITY + HERMETIC OK (ld+lld, PATH=/nonexistent) `10_multimodule_imports`: stage1_x64 == host_zedc == {mm_host} (sha256={mm_sha}, {} B .o)",
         mm_bytes_a.len()
     );
+
+    // Program `19_libzed_and_subpkg`: sibling `libzed/zed.manifest` + internal `src.*` + subpkg.
+    let lz_dir_a = TempDirGuard::new("lz_alpha_dir")?;
+    let lz_dir_b = TempDirGuard::new("lz_beta_different_path")?;
+    let lz_entry_a = write_libzed_workspace_program(lz_dir_a.path())?;
+    let lz_entry_b = write_libzed_workspace_program(lz_dir_b.path())?;
+    let lz_host = eval_host_zedc_workspace_i64("19_libzed_and_subpkg", &lz_entry_a)?;
+    assert_eq!(lz_host, 98);
+    let (lz_obj_a, lz_obj_b) = (
+        lz_dir_a.path().join("lz_a.o"),
+        lz_dir_b.path().join("lz_b.o"),
+    );
+    run_hermetic_emit("lz_a", &stage1_exe, lz_dir_a.path(), &lz_entry_a, &lz_obj_a)?;
+    run_hermetic_emit("lz_b", &stage1_exe, lz_dir_b.path(), &lz_entry_b, &lz_obj_b)?;
+    assert_eq!(fs::read(&lz_obj_a)?, fs::read(&lz_obj_b)?);
+    let lz_sha = sha256_hex(&lz_obj_a)?;
+    link_dual_and_run_hw(
+        work.path(),
+        "19_libzed_and_subpkg",
+        &lz_obj_a,
+        "",
+        false,
+        lz_host,
+    )?;
+    eprintln!(
+        "[r8_stage1_real_compiler] LIVE HW PARITY + HERMETIC OK (ld+lld, PATH=/nonexistent) `19_libzed_and_subpkg`: stage1_x64 == host_zedc == {lz_host} (sha256={lz_sha})"
+    );
     verify_fail_closed_negatives(&stage1_exe, work.path())?;
     let c1 = Command::new(&stage1_exe)
         .arg("emit-obj")
@@ -991,7 +1159,38 @@ fn stage1_compiles_stage2_and_stage3_bit_identical_fixpoint_on_live_hardware() -
     link_dual_and_run_hw(work.path(), "s3_10_multimodule", &mm_o3, "", false, 160)?;
     verify_cli_check_and_fmt(&s2_exe, &mm_entry, "stage2_10_mm")?;
     eprintln!(
-        "[r8_stage1_real_compiler] 3-STAGE BIT-EXACT + HW OK `10_multimodule_imports`: sha256={msha3} (total {:.2}s)",
+        "[r8_stage1_real_compiler] 3-STAGE BIT-EXACT + HW OK `10_multimodule_imports`: sha256={msha3}"
+    );
+
+    let lz_dir = TempDirGuard::new("selfcompile_lz")?;
+    let lz_entry = write_libzed_workspace_program(lz_dir.path())?;
+    let (lz_o3, lsha3) = emit_3stage_bit_exact(&stages, lz_dir.path(), "19_lz", &lz_entry)?;
+    link_dual_and_run_hw(work.path(), "s3_19_libzed", &lz_o3, "", false, 98)?;
+    eprintln!(
+        "[r8_stage1_real_compiler] 3-STAGE BIT-EXACT + HW OK `19_libzed_and_subpkg`: sha256={lsha3}"
+    );
+
+    // 6. Real finalized `zed/selfhost/` library crates compiled live by `stage2` == `stage3`!
+    let sh_ws = stage_selfhost_crates_workspace("selfcompile_real_crates")?;
+    for &(crate_tag, driver_src, want) in REAL_SELFHOST_CRATE_DRIVERS {
+        let drv = sh_ws.path().join(format!("{crate_tag}_main.zed"));
+        fs::write(&drv, driver_src)?;
+        let host_v = eval_host_zedc_workspace_i64(crate_tag, &drv)?;
+        assert_eq!(host_v, want, "[{crate_tag}] host zedc mismatch");
+        let o2 = work.path().join(format!("{crate_tag}_s2.o"));
+        let o3 = work.path().join(format!("{crate_tag}_s3.o"));
+        run_hermetic_emit(&format!("s2/{crate_tag}"), &s2_exe, sh_ws.path(), &drv, &o2)?;
+        run_hermetic_emit(&format!("s3/{crate_tag}"), &s3_exe, sh_ws.path(), &drv, &o3)?;
+        let (sha2, sha3) = (sha256_hex(&o2)?, sha256_hex(&o3)?);
+        assert_eq!(sha2, sha3, "[{crate_tag}] stage2(crate) != stage3(crate)");
+        link_dual_and_run_hw(work.path(), crate_tag, &o3, "", true, host_v)?;
+        eprintln!(
+            "[r8_stage1_real_compiler] REAL SELFHOST CRATE LIVE OK (stage2==stage3, ld+lld) `{crate_tag}`: stage2_x64 == host_zedc == {host_v} (sha256={sha3}, {} B .o)",
+            fs::metadata(&o3)?.len()
+        );
+    }
+    eprintln!(
+        "[r8_stage1_real_compiler] ALL 3-STAGE FIXPOINT + 19 PROGRAMS + 5 REAL SELFHOST CRATES OK (total {:.2}s)",
         t_start.elapsed().as_secs_f64()
     );
     Ok(())

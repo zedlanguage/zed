@@ -106,6 +106,17 @@ int64_t s1_str_eq(int64_t a_ptr, int64_t b_ptr) {
     return a->len == 0 || memcmp(a->bytes, b->bytes, (size_t)a->len) == 0 ? 1 : 0;
 }
 
+int64_t s1_str_cmp(int64_t a_ptr, int64_t b_ptr) {
+    if (a_ptr == b_ptr) return 0;
+    const S1Str *a = s1_as_str(a_ptr), *b = s1_as_str(b_ptr);
+    int64_t mn = a->len < b->len ? a->len : b->len;
+    if (mn > 0) {
+        int c = memcmp(a->bytes, b->bytes, (size_t)mn);
+        if (c != 0) return c < 0 ? -1 : 1;
+    }
+    return a->len < b->len ? -1 : (a->len > b->len ? 1 : 0);
+}
+
 S1Word s1_str_byte_at(int64_t s_ptr, int64_t idx, int64_t oob_tag) {
     const S1Str *s = s1_as_str(s_ptr);
     if (idx < 0 || idx >= s->len) { S1Word w = {oob_tag, 0}; return w; }
@@ -113,7 +124,54 @@ S1Word s1_str_byte_at(int64_t s_ptr, int64_t idx, int64_t oob_tag) {
     return w;
 }
 
-int64_t s1_str_slice(int64_t s_ptr, int64_t lo, int64_t hi) {
+int64_t s1_str_byte_at_unchecked(int64_t s_ptr, int64_t idx) {
+    const S1Str *s = s1_as_str(s_ptr);
+    if (idx < 0 || idx >= s->len) return 0;
+    return (int64_t)s->bytes[idx];
+}
+
+static inline int64_t s1_utf8_char_width(uint8_t b0) {
+    if (b0 < 0x80u) return 1;
+    if (b0 < 0xE0u) return 2;
+    if (b0 < 0xF0u) return 3;
+    return 4;
+}
+
+int64_t s1_str_char_len(int64_t s_ptr) {
+    const S1Str *s = s1_as_str(s_ptr);
+    int64_t cnt = 0;
+    for (int64_t i = 0; i < s->len; ++i) {
+        if ((s->bytes[i] & 0xC0u) != 0x80u) cnt += 1;
+    }
+    return cnt;
+}
+
+S1Word s1_str_char_at(int64_t s_ptr, int64_t idx, int64_t oob_tag) {
+    const S1Str *s = s1_as_str(s_ptr);
+    if (idx < 0) { S1Word w = {oob_tag, 0}; return w; }
+    int64_t off = 0, cur = 0;
+    while (off < s->len) {
+        int64_t cw = s1_utf8_char_width(s->bytes[off]);
+        if (off + cw > s->len) cw = s->len - off;
+        if (cur == idx) {
+            S1Str *out = s1_str_alloc(cw);
+            memcpy(out->bytes, s->bytes + off, (size_t)cw);
+            S1Word w = {0, (int64_t)(uintptr_t)out};
+            return w;
+        }
+        off += cw;
+        cur += 1;
+    }
+    S1Word w = {oob_tag, 0};
+    return w;
+}
+
+int64_t s1_str_char_at_unchecked(int64_t s_ptr, int64_t idx) {
+    S1Word w = s1_str_char_at(s_ptr, idx, 1);
+    return w.tag == 0 ? w.val : (int64_t)(uintptr_t)&g_empty_str;
+}
+
+int64_t s1_bytes_slice(int64_t s_ptr, int64_t lo, int64_t hi) {
     const S1Str *s = s1_as_str(s_ptr);
     if (lo < 0) lo = 0;
     if (hi > s->len) hi = s->len;
@@ -122,6 +180,38 @@ int64_t s1_str_slice(int64_t s_ptr, int64_t lo, int64_t hi) {
     S1Str *out = s1_str_alloc(hi - lo);
     memcpy(out->bytes, s->bytes + lo, (size_t)(hi - lo));
     return (int64_t)(uintptr_t)out;
+}
+
+int64_t s1_str_slice(int64_t s_ptr, int64_t lo, int64_t hi) {
+    const S1Str *s = s1_as_str(s_ptr);
+    if (lo < 0) lo = 0;
+    if (hi <= lo || s->len == 0) return (int64_t)(uintptr_t)&g_empty_str;
+    int64_t off = 0, cur = 0, b_lo = -1, b_hi = s->len;
+    while (off < s->len) {
+        if (cur == lo) b_lo = off;
+        if (cur == hi) { b_hi = off; break; }
+        int64_t cw = s1_utf8_char_width(s->bytes[off]);
+        if (off + cw > s->len) cw = s->len - off;
+        off += cw;
+        cur += 1;
+    }
+    if (b_lo < 0 || b_lo >= b_hi) return (int64_t)(uintptr_t)&g_empty_str;
+    if (b_lo == 0 && b_hi == s->len) return (int64_t)(uintptr_t)s;
+    S1Str *out = s1_str_alloc(b_hi - b_lo);
+    memcpy(out->bytes, s->bytes + b_lo, (size_t)(b_hi - b_lo));
+    return (int64_t)(uintptr_t)out;
+}
+
+int64_t s1_f64_to_bits(double x) {
+    int64_t bits = 0;
+    memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+
+double s1_f64_from_bits(int64_t bits) {
+    double x = 0.0;
+    memcpy(&x, &bits, sizeof(x));
+    return x;
 }
 
 static int s1_valid_utf8(const uint8_t *p, int64_t n) {
@@ -373,11 +463,11 @@ int64_t s1_str_split(int64_t s_ptr, int64_t sep_ptr) {
     int64_t start = 0, i = 0;
     while (i + sep->len <= s->len) {
         if (memcmp(s->bytes + i, sep->bytes, (size_t)sep->len) == 0) {
-            out = zed_s1_arr_push(out, s1_str_slice((int64_t)(uintptr_t)s, start, i));
+            out = zed_s1_arr_push(out, s1_bytes_slice((int64_t)(uintptr_t)s, start, i));
             i += sep->len; start = i;
         } else { i += 1; }
     }
-    return zed_s1_arr_push(out, s1_str_slice((int64_t)(uintptr_t)s, start, s->len));
+    return zed_s1_arr_push(out, s1_bytes_slice((int64_t)(uintptr_t)s, start, s->len));
 }
 
 /* --- 4. Persistent AVL Tree (`Map` and `Set`, O(log N), 100% deterministic) --- */
@@ -446,9 +536,29 @@ static S1MapNode *s1_m_insert(S1MapNode *n, int64_t k, int64_t v, int64_t kkind)
     return s1_m_balance(n->key, n->val, n->left, s1_m_insert(n->right, k, v, kkind));
 }
 
+static S1MapNode *s1_m_pop_min(S1MapNode *n, S1MapNode **out_min) {
+    if (n->left == NULL) { *out_min = n; return n->right; }
+    return s1_m_balance(n->key, n->val, s1_m_pop_min(n->left, out_min), n->right);
+}
+
+static S1MapNode *s1_m_remove(S1MapNode *n, int64_t k, int64_t kkind) {
+    if (n == NULL) return NULL;
+    int c = s1_key_cmp(k, n->key, kkind);
+    if (c < 0) return s1_m_balance(n->key, n->val, s1_m_remove(n->left, k, kkind), n->right);
+    if (c > 0) return s1_m_balance(n->key, n->val, n->left, s1_m_remove(n->right, k, kkind));
+    if (n->left == NULL) return n->right;
+    if (n->right == NULL) return n->left;
+    S1MapNode *succ = NULL;
+    S1MapNode *nr = s1_m_pop_min(n->right, &succ);
+    return s1_m_balance(succ->key, succ->val, n->left, nr);
+}
+
 int64_t s1_map_len(int64_t m_ptr) { return s1_m_sz((const S1MapNode *)(uintptr_t)m_ptr); }
 int64_t s1_map_set(int64_t m_ptr, int64_t k, int64_t v, int64_t kkind) {
     return (int64_t)(uintptr_t)s1_m_insert((S1MapNode *)(uintptr_t)m_ptr, k, v, kkind);
+}
+int64_t s1_map_remove(int64_t m_ptr, int64_t k, int64_t kkind) {
+    return (int64_t)(uintptr_t)s1_m_remove((S1MapNode *)(uintptr_t)m_ptr, k, kkind);
 }
 
 int64_t s1_map_contains(int64_t m_ptr, int64_t k, int64_t kkind) {

@@ -6,11 +6,16 @@
 
 import bytes_util.{gi};
 
+import intern.interner.{interner_resolve_or_empty};
+
 import ir.{IR_SELECT, TY_I64};
 
-import syntax.ast.{arena_stmt};
+import syntax.ast.{arena_expr, arena_pat, arena_stmt};
+
+import syntax.ast.expr.{ExprElse, ExprIf, ExprLoop};
 
 import stage1_driver.ir_build.{
+  irb_const_i64,
   irb_emit,
   irb_emit_br_placeholder,
   irb_emit_jmp_placeholder,
@@ -29,10 +34,13 @@ import stage1_driver.lower_frames.{
   Emit,
   IfElseFrame,
   IfThenFrame,
+  LoopInitFrame,
   LowerFrame,
   LowerRo,
   Machine,
 };
+
+import stage1_driver.lower_loop_util.{partition_loop_stmts};
 
 import stage1_driver.lower_rt.{lower_port_push};
 
@@ -40,6 +48,7 @@ import stage1_driver.lower_util.{
   bind_stmt_targets,
   expect_bool_vreg,
   expect_scalar_vreg,
+  is_pure_ct_expr,
   lower_val_type,
   pop_val,
   snapshot_loop_vars,
@@ -48,6 +57,71 @@ import stage1_driver.lower_util.{
 import stage1_driver.s1_types.{s1_union_merge};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower, err_parse};
+
+/// Schedules `#if` lowering as either branchless `@cryptosafe` `IR_SELECT` or multi-block CFG.
+step_eval_if(ro: LowerRo, m: Machine, ife: ExprIf, in_tail: bool) -> Machine {
+  can_ct = ro.is_cryptosafe
+    && match ife.else_branch {
+      #none -> false,
+      eb -> is_pure_ct_expr(ro.arena, ro.it, ife.then_branch) && is_pure_ct_expr(ro.arena, ro.it, eb),
+    };
+  if can_ct {
+    eb_id = match ife.else_branch { #none -> -1, e -> e };
+    m with { frames = m.frames.push(#ctSelThen(ife.then_branch, eb_id)).push(#eval(ife.cond, false)) }
+  } else { m with { frames = m.frames.push(#ifCond(ife, in_tail)).push(#eval(ife.cond, false)) } }
+}
+
+/// Schedules `#loop` lowering by partitioning loop statements and starting `initial` evaluation.
+step_eval_loop(ro: LowerRo, m: Machine, lp: ExprLoop, in_tail: bool) -> Machine
+  | CompileErr = match arena_expr(ro.arena, lp.body) {
+  #block(blk) -> {
+    parts = partition_loop_stmts(ro, blk.stmts);
+    (b1, names0, init_vs0, eflags0, has_step, sname) = match lp.step_var {
+      #none -> (m.st.b, [], [], [], false, ""),
+      sym -> {
+        snm = interner_resolve_or_empty(ro.it, sym);
+        (bx, z) = irb_const_i64(m.st.b, 0);
+        (bx, [snm], [#val(z, #int)], [false], true, snm)
+      },
+    };
+    lif = LoopInitFrame(
+      parts:,
+      idx: 0,
+      names: names0,
+      init_vals: init_vs0,
+      exposed_flags: eflags0,
+      has_step:,
+      step_name: sname,
+      tail: blk.tail,
+      in_tail:,
+    );
+    m with { st = m.st with { b = b1 }, frames = m.frames.push(#loopInit(lif)) }
+  },
+  _ -> err_lower("loop body must be a block"),
+};
+
+/// Schedules `#else` lowering, intercepting `a div b else #divByZero -> fb` before `IR_DIV` traps.
+step_eval_else(ro: LowerRo, m: Machine, ee: ExprElse, in_tail: bool) -> Machine {
+  is_div_zero = match ee.arms[0] {
+    #outOfBounds -> false,
+    a0 -> match a0.pat {
+      #none -> false,
+      pid -> match arena_pat(ro.arena, pid) {
+        #atom(pa) -> interner_resolve_or_empty(ro.it, pa.name) == "divByZero",
+        _ -> false,
+      },
+    },
+  };
+  if is_div_zero {
+    fb_e = match ee.arms[0] { #outOfBounds -> -1, a0 -> a0.body };
+    match arena_expr(ro.arena, ee.expr) {
+      #binary(bin) -> if match bin.op { #intDiv -> true, #div -> true, _ -> false } {
+        m with { frames = m.frames.push(#elseDivRhs(bin.rhs, fb_e, in_tail)).push(#eval(bin.lhs, false)) }
+      } else { m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) } },
+      _ -> m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) },
+    }
+  } else { m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) } }
+}
 
 /// Steps branchless `@cryptosafe` `IR_SELECT` frames (`#ctSelThen`, `#ctSelElse`, `#ctSelDone`).
 local step_ct_select(m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
@@ -87,7 +161,10 @@ local step_if_then(ro: LowerRo, m: Machine, tf: IfThenFrame) -> Machine | Compil
   #err(e) -> #err(e),
   (vs, tv) -> match finish_branch_arm(ro, m.st, tv, tf.in_tail) {
     #err(e) -> #err(e),
-    (t_st, t_jmp, t_val) -> {
+    br -> {
+      t_st = br.st;
+      t_jmp = br.jmp;
+      t_val = br.val;
       else_blk = t_st.b.block_start.len;
       b3 = irb_patch_br_else(t_st.b, tf.br_idx, else_blk);
       (b4, _eb) = irb_open_block(b3);
@@ -164,12 +241,12 @@ step_if_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileE
     #err(e) -> #err(e),
     (vs, ev) -> match finish_branch_arm(ro, m.st, ev, ef.in_tail) {
       #err(e) -> #err(e),
-      (e_st, e_jmp, e_val) -> if ef.t_jmp < 0 && e_jmp < 0 {
-        m with { st = e_st with { terminated = true }, vals = vs.push(#term) }
+      br -> if ef.t_jmp < 0 && br.jmp < 0 {
+        m with { st = br.st with { terminated = true }, vals = vs.push(#term) }
       } else {
-        match join_if_branches(ro, ef, e_st, e_jmp, e_val) {
+        match join_if_branches(ro, ef, br.st, br.jmp, br.val) {
           #err(e) -> #err(e),
-          (j_st, j_val) -> m with { st = j_st, vals = vs.push(j_val) },
+          jr -> m with { st = jr.st, vals = vs.push(jr.val) },
         }
       },
     },

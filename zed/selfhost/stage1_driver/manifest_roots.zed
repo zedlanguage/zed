@@ -1,0 +1,217 @@
+//! Pure `zed.manifest` `[dependencies]` / relative package-root parser, POSIX path normalizer, and `libzed`
+//! import-path canonicalizer for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero host I/O, zero `PATH`/environment lookups, and zero recursion
+//! so multi-unit package discovery is 100% hermetic and deterministic across directories.
+
+import span.source_file.{utf8_byte_slice};
+
+/// Returns `true` iff ASCII byte [b] is horizontal whitespace (`' '` or `'\t'` or `'\r'`).
+local is_ws_byte(b: int) -> bool = b == 32 || b == 9 || b == 13;
+
+/// Trims leading and trailing ASCII whitespace from [s].
+local trim_ascii(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  lo = loop {
+    initial .i = 0;
+    while i < n && is_ws_byte(s.byte_at(i) else #outOfBounds -> 0);
+    i' = i + 1;
+  }.i;
+  hi = loop {
+    initial .j = n;
+    while j > lo && is_ws_byte(s.byte_at(j - 1) else #outOfBounds -> 0);
+    j' = j - 1;
+  }.j;
+  utf8_byte_slice(s, lo, hi) else #none -> ""
+}
+
+/// Returns `true` iff [s] begins with byte prefix [pfx].
+local str_starts_with(s: Utf8String, pfx: Utf8String) -> bool {
+  pn = pfx.byte_len;
+  if s.byte_len < pn { false } else { (utf8_byte_slice(s, 0, pn) else #none -> "") == pfx }
+}
+
+/// Strips surrounding `"` quotes and optional trailing `;` from [raw].
+local strip_quotes(raw: Utf8String) -> Utf8String {
+  t0 = trim_ascii(raw);
+  t1 = if t0.byte_len > 0 && (t0.byte_at(t0.byte_len - 1) else #outOfBounds -> 0) == 59 {
+    trim_ascii(utf8_byte_slice(t0, 0, t0.byte_len - 1) else #none -> "")
+  } else { t0 };
+  if t1.byte_len >= 2
+    && (t1.byte_at(0) else #outOfBounds -> 0) == 34
+    && (t1.byte_at(t1.byte_len - 1) else #outOfBounds -> 0) == 34 {
+    utf8_byte_slice(t1, 1, t1.byte_len - 1) else #none -> ""
+  } else { t1 }
+}
+
+/// Normalizes a filesystem path by collapsing redundant `/`, `.`, and `..` segments cleanly.
+normalize_fs_path(path: Utf8String) -> Utf8String {
+  is_abs = path.byte_len > 0 && (path.byte_at(0) else #outOfBounds -> 0) == 47;
+  parts = path.split("/");
+  st = loop k {
+    initial .stk: [Utf8String] = [];
+    while k < parts.len;
+    seg = parts[k] else #outOfBounds -> "";
+    if seg == ".." {
+      if stk.len > 0 && (stk[stk.len - 1] else #outOfBounds -> "") != ".." {
+        stk' = match stk.pop() { #empty -> stk, (rest, _) -> rest };
+      } else if !is_abs {
+        stk' = stk.push("..");
+      };
+    } else if seg != "" && seg != "." {
+      stk' = stk.push(seg);
+    };
+  };
+  joined = loop k {
+    initial .out = "";
+    while k < st.stk.len;
+    seg = st.stk[k] else #outOfBounds -> "";
+    out' = if k == 0 then seg else out ++ "/" ++ seg;
+  }.out;
+  if is_abs then "/" ++ joined else if joined == "" then "." else joined
+}
+
+/// Joins [base_dir] and relative path [rel] and normalizes `.` / `..` segments.
+join_and_norm_path(base_dir: Utf8String, rel: Utf8String) -> Utf8String = if rel.byte_len > 0
+  && (rel.byte_at(0) else #outOfBounds -> 0) == 47 { normalize_fs_path(rel) } else if base_dir == ""
+  || base_dir == "." { normalize_fs_path(rel) } else { normalize_fs_path(base_dir ++ "/" ++ rel) };
+
+/// Canonicalizes a dotted module import [raw_mod] emitted from unit [cur_mod] so `libzed.<domain>.<mod>` and
+/// internal `src.<domain>.<mod>` inside `libzed` converge on `libzed.src.<domain>.<mod>`.
+canonicalize_import_mod(cur_mod: Utf8String, raw_mod: Utf8String) -> Utf8String = if str_starts_with(
+  raw_mod,
+  "libzed.",
+) {
+  if str_starts_with(raw_mod, "libzed.src.") { raw_mod } else {
+    rest = utf8_byte_slice(raw_mod, 7, raw_mod.byte_len) else #none -> "";
+    "libzed.src." ++ rest
+  }
+} else if str_starts_with(cur_mod, "libzed.") && str_starts_with(raw_mod, "src.") {
+  "libzed." ++ raw_mod
+} else { raw_mod };
+
+/// Converts dotted module name [mod_name] into its slash-separated `.zed` relative path.
+mod_name_to_rel_path(mod_name: Utf8String) -> Utf8String {
+  segs = mod_name.split(".");
+  joined = loop k {
+    initial .out = "";
+    while k < segs.len;
+    seg = segs[k] else #outOfBounds -> "";
+    out' = if k == 0 then seg else out ++ "/" ++ seg;
+  }.out;
+  joined ++ ".zed"
+}
+
+/// Splits dotted [mod_name] into `(top_pkg, remainder_slash_rel_zed)` (or `("", "")` if single-segment).
+split_mod_pkg_prefix(mod_name: Utf8String) -> (Utf8String, Utf8String) {
+  segs = mod_name.split(".");
+  if segs.len < 2 { (mod_name, "lib.zed") } else {
+    pkg = segs[0] else #outOfBounds -> "";
+    rest = loop k {
+      initial .out = "";
+      while k < segs.len - 1;
+      seg = segs[k + 1] else #outOfBounds -> "";
+      out' = if k == 0 then seg else out ++ "/" ++ seg;
+    }.out;
+    (pkg, rest ++ ".zed")
+  }
+}
+
+/// Strips `//` or `#` line comments outside quotes from one manifest line [line].
+local strip_manifest_comment(line: Utf8String) -> Utf8String {
+  n = line.byte_len;
+  cut = loop {
+    initial .i = 0;
+    initial in_q = false;
+    initial .stop = n;
+    while i < n && stop == n;
+    b = line.byte_at(i) else #outOfBounds -> 0;
+    if b == 34 {
+      in_q' = !in_q;
+      i' = i + 1;
+    } else if !in_q && (b == 35 || b == 47 && (line.byte_at(i + 1) else #outOfBounds -> 0) == 47) {
+      stop' = i;
+    } else {
+      i' = i + 1;
+    };
+  }.stop;
+  trim_ascii(utf8_byte_slice(line, 0, cut) else #none -> "")
+}
+
+/// Splits [s] at the first occurrence of ASCII delimiter byte [delim], returning `(lhs, rhs)` or `#none`.
+local split_once_byte(s: Utf8String, delim: int) -> (Utf8String, Utf8String) | #none {
+  n = s.byte_len;
+  pos = loop {
+    initial .i = 0;
+    initial .hit = -1;
+    while i < n && hit < 0;
+    if (s.byte_at(i) else #outOfBounds -> 0) == delim {
+      hit' = i;
+    } else {
+      i' = i + 1;
+    };
+  }.hit;
+  if pos < 0 { #none } else {
+    lhs = trim_ascii(utf8_byte_slice(s, 0, pos) else #none -> "");
+    rhs = trim_ascii(utf8_byte_slice(s, pos + 1, n) else #none -> "");
+    (lhs, rhs)
+  }
+}
+
+/// Extracts a path value from RHS of a `[dependencies]` entry (`"../foo"` or `{ path = "../foo" }`).
+local extract_dep_rhs_path(rhs: Utf8String) -> Utf8String {
+  t = trim_ascii(rhs);
+  if t.byte_len >= 2 && (t.byte_at(0) else #outOfBounds -> 0) == 123 {
+    inner = trim_ascii(utf8_byte_slice(t, 1, t.byte_len - 1) else #none -> "");
+    match split_once_byte(inner, 61) { #none -> "", (k, v) -> if k == "path" then strip_quotes(v) else "" }
+  } else { strip_quotes(t) }
+}
+
+/// Parses `[dependencies]` entries (`pkg = "../path"` or `pkg = { path = "../path" }`) and inline
+/// `dependencies = "pkg=../path; ...";` directives from [manifest_text], resolving relative paths against
+/// [base_dir].
+parse_manifest_dep_roots(base_dir: Utf8String, manifest_text: Utf8String) -> Map(Utf8String, Utf8String) {
+  lines = manifest_text.split("\n");
+  loop k {
+    initial .out: Map(Utf8String, Utf8String) = Map();
+    initial in_deps = false;
+    while k < lines.len;
+    line = strip_manifest_comment(lines[k] else #outOfBounds -> "");
+    if line != "" && (line.byte_at(0) else #outOfBounds -> 0) == 91 {
+      in_deps' = line == "[dependencies]";
+    } else if line != "" && in_deps {
+      out' = match split_once_byte(line, 61) {
+        #none -> out,
+        (pkg, rhs) -> {
+          rel = extract_dep_rhs_path(rhs);
+          if pkg != "" && rel != "" then out.set(pkg, join_and_norm_path(base_dir, rel)) else out
+        },
+      };
+    } else if line != "" {
+      out' = match split_once_byte(line, 61) {
+        #none -> out,
+        (k_nm, rhs) -> if k_nm == "dependencies" {
+          entries = strip_quotes(rhs).split(";");
+          loop j {
+            initial .m = out;
+            while j < entries.len;
+            ent = trim_ascii(entries[j] else #outOfBounds -> "");
+            m' = match split_once_byte(ent, 61) {
+              #none -> match split_once_byte(ent, 58) {
+                #none -> m,
+                (p, rp) -> if p != "" && rp != "" then m.set(
+                  p,
+                  join_and_norm_path(base_dir, strip_quotes(rp)),
+                ) else m,
+              },
+              (p, rp) -> if p != "" && rp != "" then m.set(
+                p,
+                join_and_norm_path(base_dir, strip_quotes(rp)),
+              ) else m,
+            };
+          }.m
+        } else { out },
+      };
+    };
+  }.out
+}

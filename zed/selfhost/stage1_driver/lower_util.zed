@@ -32,7 +32,13 @@ import stage1_driver.lower_frames.{AggVal, Emit, LowerRo, LowerSt, LowerVal, Mac
 
 import stage1_driver.s1_type_res.{resolve_s1_type};
 
-import stage1_driver.s1_types.{S1Type, s1_is_bool_compat, s1_is_int_compat, s1_type_describe};
+import stage1_driver.s1_types.{
+  S1Type,
+  s1_is_bool_compat,
+  s1_is_f64_compat,
+  s1_is_int_compat,
+  s1_type_describe,
+};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
@@ -64,6 +70,14 @@ expect_scalar_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = mat
 expect_int_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match val {
   #val(v, ty) -> if s1_is_int_compat(ty) then v else err_check(
     "type mismatch: expected `int` in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
+  ),
+  _ -> expect_scalar_vreg(val, ctx_msg),
+};
+
+/// Extracts an `f64` scalar vreg from [val], failing closed on non-`f64` values.
+expect_f64_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match val {
+  #val(v, ty) -> if s1_is_f64_compat(ty) then v else err_check(
+    "type mismatch: expected `f64` in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
   ),
   _ -> expect_scalar_vreg(val, ctx_msg),
 };
@@ -309,8 +323,13 @@ local bind_multi_targets(ro: LowerRo, st1: LowerSt, targets: [BindTarget], val: 
       while k < targets.len && match err { #none -> true, _ -> false };
       wk = gi(ag.slots, k, 0);
       vt = ag.slot_types[k] else #outOfBounds -> #int;
-      (b1, ev) = unbox_word_to_val(ro.mod_env, cur.b, wk, vt);
-      match bind_one_target(ro, cur with { b = b1 }, targets[k] else #outOfBounds -> #wild, ev) {
+      (em1, ev) = unbox_word_to_val(ro.mod_env, Emit(b: cur.b, exts: cur.exts), wk, vt);
+      match bind_one_target(
+        ro,
+        cur with { b = em1.b, exts = em1.exts },
+        targets[k] else #outOfBounds -> #wild,
+        ev,
+      ) {
         #err(e) -> {
           err' = #err(e);
         },
@@ -330,8 +349,13 @@ local bind_multi_targets(ro: LowerRo, st1: LowerSt, targets: [BindTarget], val: 
         while k < targets.len && match err { #none -> true, _ -> false };
         (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
         vt = etys[k] else #outOfBounds -> #any;
-        (b2, ev) = unbox_word_to_val(ro.mod_env, b1, wk, vt);
-        match bind_one_target(ro, cur with { b = b2 }, targets[k] else #outOfBounds -> #wild, ev) {
+        (em2, ev) = unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, vt);
+        match bind_one_target(
+          ro,
+          cur with { b = em2.b, exts = em2.exts },
+          targets[k] else #outOfBounds -> #wild,
+          ev,
+        ) {
           #err(e) -> {
             err' = #err(e);
           },

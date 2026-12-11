@@ -1,0 +1,101 @@
+//! Deterministic `O(E)` pre-lowering closure and function-value symbol index planner for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Scans every parsed unit's flat `AstArena.exprs` table before lowering so
+//! every `#lambda` (`__s1_clo_<unit>_<eid>`) and value-position top-level function reference
+//! (`__s1_fnref_<fidx>`) receives a fixed `sym_idx` below `ExtPool`'s runtime symbol base.
+
+import intern.interner.{interner_resolve_or_empty};
+
+import span.types.{span_int_to_dec};
+
+import syntax.ast.{arena_expr};
+
+import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv};
+
+import stage1_driver.types.{FnSig, empty_fn_sig};
+
+/// Planned top-level function-reference wrapper thunk `(orig_fidx, thunk_sym_idx)`.
+struct FnRefPlan { orig_fidx: int, sym_idx: int }
+
+/// Planned workspace with fixed `sym_idx` tables for all closures and function-value thunks.
+struct ClosurePlan { ws: WorkspaceEnv, fnrefs: [FnRefPlan] }
+
+/// Pre-scans all parsed units in [ws], assigns deterministic `sym_idx` values to every `#lambda` and
+/// value-position function reference, and updates every unit's `ModuleEnv` before lowering begins.
+plan_workspace_closures(ws: WorkspaceEnv) -> ClosurePlan {
+  orig_len = ws.fns.len;
+  scan = loop u {
+    initial .all_fns = ws.fns;
+    initial .u_lams: [Map(int, int)] = [];
+    initial .fnref_syms: Map(int, int) = Map();
+    initial .fnrefs: [FnRefPlan] = [];
+    while u < ws.units.len;
+    match ws.units[u] {
+      #outOfBounds -> {
+        u_lams' = u_lams.push(Map());
+      },
+      unit -> {
+        n_exprs = unit.arena.exprs.len;
+        direct_callees = loop eid {
+          initial .dc: Set(int) = Set();
+          while eid < n_exprs;
+          cal_id = match arena_expr(unit.arena, eid) {
+            #call(c) -> match arena_expr(unit.arena, c.callee) { #name(_) -> c.callee, _ -> -1 },
+            _ -> -1,
+          };
+          if cal_id >= 0 {
+            dc' = dc.insert(cal_id);
+          };
+        }.dc;
+        pass = loop eid {
+          initial .fns_acc = all_fns;
+          initial .lm: Map(int, int) = Map();
+          initial .fm = fnref_syms;
+          initial .fr = fnrefs;
+          while eid < n_exprs;
+          tag = match arena_expr(unit.arena, eid) {
+            #lambda(_) -> -2,
+            #name(sym) -> if !direct_callees.contains(eid) {
+              unit.scope.fn_by_name.get(interner_resolve_or_empty(unit.it, sym)) else #notFound -> -1
+            } else { -1 },
+            _ -> -1,
+          };
+          if tag == -2 {
+            sidx = fns_acc.len;
+            enm = "__s1_clo_" ++ span_int_to_dec(u) ++ "_" ++ span_int_to_dec(eid);
+            fsig = empty_fn_sig() with { sym_idx = sidx, unit_idx = u, name = enm, export_name = enm };
+            fns_acc' = fns_acc.push(fsig);
+            lm' = lm.set(eid, sidx);
+          } else if tag >= 0 && !fm.contains(tag) {
+            sidx = fns_acc.len;
+            enm = "__s1_fnref_" ++ span_int_to_dec(tag);
+            fsig = empty_fn_sig() with { sym_idx = sidx, unit_idx = u, name = enm, export_name = enm };
+            fns_acc' = fns_acc.push(fsig);
+            fm' = fm.set(tag, sidx);
+            fr' = fr.push(FnRefPlan(orig_fidx: tag, sym_idx: sidx));
+          };
+        };
+        all_fns' = pass.fns_acc;
+        u_lams' = u_lams.push(pass.lm);
+        fnref_syms' = pass.fm;
+        fnrefs' = pass.fr;
+      },
+    };
+  };
+  if scan.all_fns.len == orig_len { ClosurePlan(ws:, fnrefs: []) } else {
+    units2 = loop u {
+      initial .out: [ParsedUnit] = [];
+      while u < ws.units.len;
+      out' = match ws.units[u] {
+        #outOfBounds -> out,
+        unit -> {
+          lm = scan.u_lams[u] else #outOfBounds -> Map();
+          sc2 = unit.scope with { fns = scan.all_fns, lambda_syms = lm, fnref_syms = scan.fnref_syms };
+          out.push(unit with { scope = sc2 })
+        },
+      };
+    }.out;
+    ClosurePlan(ws: ws with { fns = scan.all_fns, units = units2 }, fnrefs: scan.fnrefs)
+  }
+}

@@ -23,6 +23,8 @@ import stage1_driver.ir_build.{
   irb_patch_jmp_phi,
 };
 
+import stage1_driver.ir_build_ext.{alloc_block_params_like};
+
 import stage1_driver.lower_box.{box_val_to_word, val_type_of};
 
 import stage1_driver.lower_frames.{AggVal, Emit, LoopBodyFrame, LoopParts, LowerRo, LowerSt, LowerVal};
@@ -235,7 +237,7 @@ close_loop_exit_block(
       irb_emit_jmp_placeholder(b2)
     } else { (b_after, -1) };
     (b_ex, exit_blk) = irb_open_block(b_wt);
-    (b_ex1, exit_phis) = alloc_block_params(b_ex, fr.hdr_vs.len);
+    (b_ex1, exit_phis) = alloc_block_params_like(b_ex, fr.hdr_vs);
     b_ex2 = if w_jmp >= 0 then irb_patch_jmp_phi(b_ex1, w_jmp, exit_blk, exit_phis, fr.hdr_vs) else b_ex1;
     b_ex3 = if until_jmp >= 0 then irb_patch_jmp_phi(
       b_ex2,
@@ -270,6 +272,7 @@ close_loop_exit_block(
         consts: st_end.consts,
         exts: em2.exts,
         rodata: st_end.rodata,
+        pending_closures: st_end.pending_closures,
         terminated: false,
       ),
       ag,

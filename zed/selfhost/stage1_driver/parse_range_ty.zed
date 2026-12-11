@@ -1,0 +1,198 @@
+//! Bracketed single- and multi-interval integer refinement type parser (`int[0..=9, 20..=30]`,
+//! `int[-5..<0, 10..]`, `int[>= 0]`, `int[0, 2, 4]`) for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Extracted from `parse_types.zed` to keep every module compact while
+//! supporting full multi-interval unions (`#or([#range(...), ...])`) in both type annotations and `is` tests.
+
+import span.types.{Span};
+
+import syntax.ast.{arena_alloc_expr, arena_alloc_type};
+
+import syntax.ast.expr.{ExprUnary};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+import syntax.ast.ty_pat.{TypeRange};
+
+import stage1_driver.parse_core.{FastP, fp_bump, fp_cur, fp_find_close, fp_intern_span, fp_merge, fp_span};
+
+import stage1_driver.types.{CompileErr, err_parse};
+
+/// Skips balanced brackets `[ ... ]` in `O(1)` using `p.jump` when an unrecognized bracketed type suffix
+/// appears.
+local fp_skip_brackets(p: FastP) -> FastP | CompileErr {
+  cl = fp_find_close(p, p.pos);
+  if cl < 0 then err_parse("unclosed `[` in type") else p with { pos = cl + 1 }
+}
+
+/// Parses a signed integer literal, identifier constant, or wildcard `_` endpoint inside `int[...]`.
+local fp_parse_range_bound(p: FastP) -> (FastP, ExprId | #none) {
+  sp = fp_span(p);
+  match fp_cur(p) {
+    #intLit -> {
+      (p1, sym) = fp_intern_span(p, sp);
+      (a2, eid) = arena_alloc_expr(p1.arena, #int(sym), sp);
+      (fp_bump(p1 with { arena = a2 }), eid)
+    },
+    #minus -> {
+      p1 = fp_bump(p);
+      match fp_cur(p1) {
+        #intLit -> {
+          sp1 = fp_span(p1);
+          (p2, sym) = fp_intern_span(p1, sp1);
+          (a1, lit_id) = arena_alloc_expr(p2.arena, #int(sym), sp1);
+          (a2, neg_id) = arena_alloc_expr(
+            a1,
+            #unary(ExprUnary(op: #neg, operand: lit_id)),
+            fp_merge(sp, sp1),
+          );
+          (fp_bump(p2 with { arena = a2 }), neg_id)
+        },
+        _ -> (p, #none),
+      }
+    },
+    #ident(sym) -> {
+      (a2, eid) = arena_alloc_expr(p.arena, #name(sym), sp);
+      (fp_bump(p with { arena = a2 }), eid)
+    },
+    #underscore -> (fp_bump(p), #none),
+    _ -> (p, #none),
+  }
+}
+
+/// Parses one interval item inside `[...]` (`lo..=hi`, `lo..<hi`, `lo..`, `..=hi`, `..<hi`, `>= lo`, `<= hi`,
+/// `< hi`, or singleton `v`), returning `#none` if the syntax does not match a range item.
+local fp_parse_one_range_item(p: FastP, base_tid: TypeId, sp: Span) -> (FastP, TypeId) | #none {
+  match fp_cur(p) {
+    #ge -> {
+      (p1, lo) = fp_parse_range_bound(fp_bump(p));
+      match lo {
+        #none -> #none,
+        _ -> {
+          (a2, tid) = arena_alloc_type(
+            p1.arena,
+            #range(TypeRange(base: base_tid, low: lo, kind: #open, high: #none)),
+            fp_merge(sp, fp_span(p1)),
+          );
+          (p1 with { arena = a2 }, tid)
+        },
+      }
+    },
+    #le -> {
+      (p1, hi) = fp_parse_range_bound(fp_bump(p));
+      match hi {
+        #none -> #none,
+        _ -> {
+          (a2, tid) = arena_alloc_type(
+            p1.arena,
+            #range(TypeRange(base: base_tid, low: #none, kind: #through, high: hi)),
+            fp_merge(sp, fp_span(p1)),
+          );
+          (p1 with { arena = a2 }, tid)
+        },
+      }
+    },
+    #lt -> {
+      (p1, hi) = fp_parse_range_bound(fp_bump(p));
+      match hi {
+        #none -> #none,
+        _ -> {
+          (a2, tid) = arena_alloc_type(
+            p1.arena,
+            #range(TypeRange(base: base_tid, low: #none, kind: #below, high: hi)),
+            fp_merge(sp, fp_span(p1)),
+          );
+          (p1 with { arena = a2 }, tid)
+        },
+      }
+    },
+    _ -> {
+      (p1, lo) = fp_parse_range_bound(p);
+      rk: RangeKind | #none = match fp_cur(p1) {
+        #dotDotEq -> #through,
+        #dotDotLt -> #below,
+        #dotDot -> #open,
+        _ -> #none,
+      };
+      match rk {
+        #none -> match lo {
+          #none -> #none,
+          _ -> {
+            (a2, tid) = arena_alloc_type(
+              p1.arena,
+              #range(TypeRange(base: base_tid, low: lo, kind: #through, high: lo)),
+              fp_merge(sp, fp_span(p1)),
+            );
+            (p1 with { arena = a2 }, tid)
+          },
+        },
+        kind -> {
+          (p2, hi) = fp_parse_range_bound(fp_bump(p1));
+          (a2, tid) = arena_alloc_type(
+            p2.arena,
+            #range(TypeRange(base: base_tid, low: lo, kind:, high: hi)),
+            fp_merge(sp, fp_span(p2)),
+          );
+          (p2 with { arena = a2 }, tid)
+        },
+      }
+    },
+  }
+}
+
+/// Parses optional single- or multi-interval bracketed refinement `int[a..=b, c..<d, ...]` on [base_tid].
+///
+/// ## Params
+/// - [p]: Active [FastP] positioned at `#lBracket`.
+/// - [base_tid]: Base type `TypeId` (e.g. `int`).
+/// - [sp]: Starting span of the base type.
+///
+/// ## Returns
+/// Pair `(updated_parser, refined_type_id)` or fail-closed [CompileErr].
+fp_parse_opt_range(p: FastP, base_tid: TypeId, sp: Span) -> (FastP, TypeId) | CompileErr {
+  p0 = fp_bump(p);
+  st = loop {
+    initial .cur = p0;
+    initial .items: [TypeId] = [];
+    initial .ok = true;
+    initial done = false;
+    while !done && ok;
+    match fp_parse_one_range_item(cur, base_tid, sp) {
+      #none -> {
+        ok' = false;
+      },
+      (p1, rtid) -> {
+        items' = items.push(rtid);
+        match fp_cur(p1) {
+          #comma -> {
+            p2 = fp_bump(p1);
+            match fp_cur(p2) {
+              #rBracket -> {
+                cur' = fp_bump(p2);
+                done' = true;
+              },
+              _ -> {
+                cur' = p2;
+              },
+            };
+          },
+          #rBracket -> {
+            cur' = fp_bump(p1);
+            done' = true;
+          },
+          _ -> {
+            ok' = false;
+          },
+        };
+      },
+    };
+  };
+  if !st.ok || st.items.len == 0 {
+    match fp_skip_brackets(p) { #err(e) -> #err(e), p_end -> (p_end, base_tid) }
+  } else if st.items.len == 1 { (st.cur, st.items[0] else #outOfBounds -> base_tid) } else {
+    (a2, utid) = arena_alloc_type(st.cur.arena, #or(st.items), fp_merge(sp, fp_span(st.cur)));
+    (st.cur with { arena = a2 }, utid)
+  }
+}

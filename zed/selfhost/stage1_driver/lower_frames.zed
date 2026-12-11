@@ -12,7 +12,7 @@ import syntax.ast.decl.{PushTarget};
 
 import syntax.ast.decl_annot.{BindTarget};
 
-import syntax.ast.expr.{ExprIf};
+import syntax.ast.expr.{ExprIf, ForGen};
 
 import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, FieldUpdate, MatchArm, RecordField, UnaryOp};
 
@@ -95,6 +95,17 @@ ext_pool_intern(pool: ExtPool, fn_count: int, name: Utf8String) -> (ExtPool, int
   idx -> (pool, fn_count + idx),
 };
 
+/// Captured lambda body queued for lifted `IrFunc` code generation after enclosing lowering.
+struct PendingClosure {
+  unit_idx: int,
+  sym_idx: int,
+  param_names: [Utf8String],
+  param_tys: [S1Type],
+  cap_names: [Utf8String],
+  cap_tys: [S1Type],
+  body: ExprId,
+}
+
 /// Read-only per-function context passed down without ever returning `AstArena` in mutable state.
 ///
 /// ## Fields
@@ -111,6 +122,7 @@ struct LowerRo {
   mod_env: ModuleEnv,
   wipe_vregs: [int],
   is_cryptosafe: bool,
+  unit_idx: int,
   cur_fn_idx: int,
   ret_type: S1Type,
 }
@@ -149,6 +161,7 @@ struct LowerSt {
   consts: Map(int, int),
   exts: ExtPool,
   rodata: RodataPool,
+  pending_closures: [PendingClosure],
   terminated: bool,
 }
 
@@ -302,7 +315,14 @@ struct CallArgsFrame {
 }
 
 /// Saved state for sequentially evaluating method-call arguments `recv.method(args...)`.
-struct MethodArgsFrame { recv: LowerVal, method: Utf8String, args: [CallArg], idx: int, acc_vals: [LowerVal] }
+struct MethodArgsFrame {
+  recv_eid: ExprId,
+  recv: LowerVal,
+  method: Utf8String,
+  args: [CallArg],
+  idx: int,
+  acc_vals: [LowerVal],
+}
 
 /// Saved state for evaluating tuple or array elements.
 struct TupleElemsFrame { elems: [ExprId], idx: int, acc_vals: [LowerVal], is_array: bool }
@@ -357,6 +377,26 @@ struct LoopBodyFrame {
   in_tail: bool,
 }
 
+/// Active open generator loop metadata for unwinding nested `for` comprehensions.
+struct ForActiveLoop { hdr_blk: int, hdr_idx: int, hdr_acc: int, while_br: int }
+
+/// Saved state while lowering a `for` comprehension across generators, optional `where` guard, and body.
+struct ForFrame {
+  gens: [ForGen],
+  gen_idx: int,
+  guard: ExprId | #none,
+  body: ExprId,
+  outer_env: Map(Utf8String, LowerVal),
+  cur_acc: int,
+  elem_ty: S1Type,
+  loops: [ForActiveLoop],
+  guard_br: int,
+  guard_pre_acc: int,
+}
+
+/// Saved state for evaluating indirect closure call arguments `fn_val(a0, a1, ...)`.
+struct IndCallFrame { callee: LowerVal, args: [CallArg], idx: int, acc_vals: [LowerVal] }
+
 /// Explicit worklist task frame for 100% iterative AST-to-Low-ZIR lowering.
 type LowerFrame = #eval(ExprId, bool)
   | #unary(UnaryOp)
@@ -385,7 +425,7 @@ type LowerFrame = #eval(ExprId, bool)
   | #afterPushStmt(PushTarget, BlockStepFrame)
   | #callArgs(CallArgsFrame)
   | #callPush(CallArgsFrame)
-  | #mcallRecv(Utf8String, [CallArg])
+  | #mcallRecv(ExprId, Utf8String, [CallArg])
   | #mcallArgs(MethodArgsFrame)
   | #mcallPush(MethodArgsFrame)
   | #tupElems(TupleElemsFrame)
@@ -403,6 +443,16 @@ type LowerFrame = #eval(ExprId, bool)
   | #loopWhile(LoopBodyFrame)
   | #loopBodyDone(LoopBodyFrame)
   | #loopUntilDone(LoopBodyFrame, [int])
+  | #forGen(ForFrame)
+  | #forRangeLo(ForFrame, [BindTarget], bool, ExprId)
+  | #forRangeHi(ForFrame, [BindTarget], bool, int)
+  | #forIterVal(ForFrame, [BindTarget])
+  | #forGuardDone(ForFrame)
+  | #forBodyDone(ForFrame)
+  | #isDone(bool, TypeId)
+  | #indCallRecv([CallArg])
+  | #indCallArgs(IndCallFrame)
+  | #indCallPush(IndCallFrame)
   | #restoreEnv(Map(Utf8String, LowerVal));
 
 /// Iterative machine state holding mutable [LowerSt], worklist [frames], and value stack [vals].
