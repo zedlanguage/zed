@@ -28,9 +28,10 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, check_scaling,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -50,17 +51,23 @@ struct CompiledUnitJit {
 }
 
 impl CompiledUnitJit {
-    fn compile_with_extra(rel: &str, extra: &str) -> Result<Self, Box<dyn Error>> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(rel);
-        let mut src = fs::read_to_string(path)?;
+    fn compile_many_with_extra(rels: &[&str], extra: &str) -> Result<Self, Box<dyn Error>> {
+        let mut src = String::new();
+        for &rel in rels {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(rel);
+            src.push_str(&fs::read_to_string(path)?);
+            src.push('\n');
+        }
         if !extra.is_empty() {
             src.push('\n');
             src.push_str(extra);
         }
-        let unit = compile_source(rel, &src, CompileConfig::default())?;
-        assert!(!unit.has_errors(), "compile errors in `{rel}`");
+        let label = rels.first().copied().unwrap_or("repl_script.zed");
+        let unit =
+            compile_source_with_mode(label, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
+        assert!(!unit.has_errors(), "compile errors in `{label}`");
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;
         let cfg = JitConfig {
             atoms: unit.atoms,
@@ -71,8 +78,12 @@ impl CompiledUnitJit {
         Ok(Self { unit, jit })
     }
 
-    fn compile(rel: &str) -> Result<Self, Box<dyn Error>> {
-        Self::compile_with_extra(rel, "")
+    fn compile_with_extra(rel: &str, extra: &str) -> Result<Self, Box<dyn Error>> {
+        Self::compile_many_with_extra(&[rel], extra)
+    }
+
+    fn compile_many(rels: &[&str]) -> Result<Self, Box<dyn Error>> {
+        Self::compile_many_with_extra(rels, "")
     }
 
     fn sym(&self, fn_name: &str) -> Result<SymId, Box<dyn Error>> {
@@ -328,7 +339,10 @@ fn bench_interp_depth_tracking(parse: &CompiledUnitJit) -> TestRes {
 
 #[test]
 fn r9_repl_script_pmu_scaling_and_negative_controls() -> TestRes {
-    let session = CompiledUnitJit::compile("zed/tooling/repl/session.zed")?;
+    let session = CompiledUnitJit::compile_many(&[
+        "zed/tooling/repl/session.zed",
+        "zed/tooling/repl/session_commit.zed",
+    ])?;
     let parse =
         CompiledUnitJit::compile_with_extra("zed/tooling/repl/parse.zed", INTERP_BENCH_EXTRA)?;
 

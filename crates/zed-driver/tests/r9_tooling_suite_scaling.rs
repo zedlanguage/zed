@@ -22,8 +22,12 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, black_box, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source, format_source_verified};
+use zed_driver::{
+    CompileConfig, CompiledUnit, DiagFormat, compile_source_with_mode,
+    format_source_verified_with_mode,
+};
 use zed_rt::{OwnedWord, RtContext};
+use zed_syntax::SyntaxMode;
 use zed_zir::FuncId;
 
 #[global_allocator]
@@ -34,6 +38,7 @@ type BenchRes = Result<(), Box<dyn Error>>;
 const ALL_R9_01B_MODULES: &[&str] = &[
     "zed/tooling/repl/parse.zed",
     "zed/tooling/repl/session.zed",
+    "zed/tooling/repl/session_commit.zed",
     "zed/tooling/repl.zed",
     "zed/tooling/doc_cover/doc_gen.zed",
     "zed/tooling/doc_cover/verdict_cache.zed",
@@ -68,8 +73,8 @@ ts_build_md_vals(cap: int, count: int) -> [int] = md_clean_table_build(cap, coun
 local ts_md_o1_step(md_k: [int], md_v: [int], md_m: int, md_cnt: int, rem: int, acc: int) -> int =
     if rem <= 0 { acc }
     else {
-        local mi = ((rem * 53) mod md_cnt) else #divByZero -> 0;
-        local mv = md_clean_table_lookup_o1(md_k, md_v, md_m, mi + 1);
+        mi = ((rem * 53) mod md_cnt) else #divByZero -> 0;
+        mv = md_clean_table_lookup_o1(md_k, md_v, md_m, mi + 1);
         ts_md_o1_step(md_k, md_v, md_m, md_cnt, rem - 1, acc + mv)
     };
 ts_lookup_md_o1(md_k: [int], md_v: [int], md_m: int, md_cnt: int) -> int =
@@ -77,7 +82,7 @@ ts_lookup_md_o1(md_k: [int], md_v: [int], md_m: int, md_cnt: int) -> int =
 local ts_lin_step(xs: [int], i: int, n: int, acc: int) -> int =
     if i >= n { acc }
     else {
-        local v = xs[i] else #outOfBounds -> 0;
+        v = xs[i] else #outOfBounds -> 0;
         ts_lin_step(xs, i + 1, n, (acc + abs(v) + 1) mod 1000000007)
     };
 ts_lookup_lin_neg(xs: [int]) -> int = if xs.len <= 0 { -1 } else { ts_lin_step(xs, 0, xs.len, 1) };
@@ -141,7 +146,8 @@ fn compile_unit_jit(
         src.push('\n');
     }
     src.push_str(tail);
-    let mut unit = compile_source(label, &src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(label, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "{}",
@@ -311,7 +317,7 @@ fn bench_linear_workloads(h: &CompiledHarness) -> BenchRes {
             s
         },
         |src| {
-            let out = format_source_verified("bench_fmt.zed", src);
+            let out = format_source_verified_with_mode("bench_fmt.zed", src, SyntaxMode::DotAssign);
             assert!(out.is_ok(), "format_source_verified failed");
             black_box(out.map_or(0, |o| o.formatted.len()))
         },

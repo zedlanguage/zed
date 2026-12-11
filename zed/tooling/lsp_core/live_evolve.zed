@@ -1,495 +1,256 @@
-// LSP Live-Evolution protocol engine (`zed/tooling/lsp_core/live_evolve.zed`, `PortCaps = []`).
-// Wires `LspServer`, `LspDag`, `UnitImage`, `ReconcileState`, and 4-tier stack patching into
-// reactive 3-checkpoint live binary evolution (`zed/livePatch` and `didChange` auto-dispatch).
+//! LSP Live-Evolution protocol engine ([LiveEvolveSession], [LivePatchReport], [le_handle_live_patch],
+//! `zed/tooling/lsp_core/live_evolve.zed`, `PortCaps = []`). Wires `LspServer`, `LspDag`, `UnitImage`,
+//! `reconcile`, and `stack_patch` into reactive 3-checkpoint live binary evolution.
 
 // --- Execution tiers & reactive 3-checkpoint codes ---
-le_tier_interp() -> int = 0; le_tier_native() -> int = 1; le_tier_tombstoned() -> int = 2;
-le_cp_none() -> int = 0; le_cp_alpha_cutoff() -> int = 1; le_cp_body_cutoff() -> int = 2;
-le_cp_iface_cone() -> int = 3; le_cp_add_fn() -> int = 4; le_cp_remove_fn() -> int = 5;
+le_tier_interp() -> int = 0;
+
+le_tier_native() -> int = 1;
+
+le_tier_tombstoned() -> int = 2;
+
+le_cp_none() -> int = 0;
+
+le_cp_alpha_cutoff() -> int = 1;
+
+le_cp_body_cutoff() -> int = 2;
+
+le_cp_iface_cone() -> int = 3;
+
+le_cp_add_fn() -> int = 4;
+
+le_cp_remove_fn() -> int = 5;
 
 struct LiveSlotTable {
-    count: int,
-    version: [int], sig_hash: [int], alpha_hash: [int], zir_hash: [int],
-    tier: [int], code_epoch: [int], dirty_epoch: [int], tombstoned: [int],
-    sig_changed: [int], call_count: [int], jit_threshold: [int],
-    last_recovery_tier: [int], reuse_bps: [int], pe_spec_epoch: [int], retained_port_epoch: [int],
+  count: int,
+  version: [int],
+  sig_hash: [int],
+  alpha_hash: [int],
+  zir_hash: [int],
+  tier: [int],
+  code_epoch: [int],
+  dirty_epoch: [int],
+  tombstoned: [int],
+  sig_changed: [int],
+  call_count: [int],
+  jit_threshold: [int],
+  last_recovery_tier: [int],
+  reuse_bps: [int],
+  pe_spec_epoch: [int],
+  retained_port_epoch: [int],
 }
 
 struct LiveEpochState {
-    live_epoch: int, retired_code_pages: int, pinned_epoch_refs: int,
-    min_pinned_epoch: int, tombstoned_count: int, retired_epochs: [int],
+  live_epoch: int,
+  retired_code_pages: int,
+  pinned_epoch_refs: int,
+  min_pinned_epoch: int,
+  tombstoned_count: int,
+  retired_epochs: [int],
 }
 
 struct LiveEvolveSession {
-    srv: LspServer, dag: LspDag, img: UnitImage, host: HostBaseImage,
-    vals: LiveValueTable, cap_mask: int, live_attached: bool,
-    slots: LiveSlotTable, ep: LiveEpochState,
+  srv: LspServer,
+  dag: LspDag,
+  img: UnitImage,
+  host: HostBaseImage,
+  vals: LiveValueTable,
+  cap_mask: int,
+  live_attached: bool,
+  slots: LiveSlotTable,
+  ep: LiveEpochState,
 }
 
 struct LivePatchReq {
-    slot_id: int, new_alpha_hash: int, new_sig_hash: int, zir: FzirModule,
-    is_untrusted: bool, reads_secret: bool,
-    new_code_size: int, force_native: bool, dirty_root_ids: [int],
-    has_schema_change: bool, allow_rewind_on_incompat: bool,
-    old_schema: SchemaSpec, new_schema: SchemaSpec,
-}
-
-struct LiveAddReq {
-    alpha_hash: int, sig_hash: int, zir: FzirModule,
-    is_untrusted: bool, reads_secret: bool,
-    code_size: int, code_cap: int, rt_sym_id: int, jit_threshold: int, force_native: bool,
+  slot_id: int,
+  new_alpha_hash: int,
+  new_sig_hash: int,
+  zir: FzirModule,
+  is_untrusted: bool,
+  reads_secret: bool,
+  new_code_size: int,
+  force_native: bool,
+  dirty_root_ids: [int],
+  has_schema_change: bool,
+  allow_rewind_on_incompat: bool,
+  old_schema: SchemaSpec,
+  new_schema: SchemaSpec,
 }
 
 struct LivePatchReport {
-    ok: bool, err_code: int, checkpoint: int, slot_id: int, slot_version: int,
-    tier: int, recovery_tier: int, paused: bool,
-    alpha_cutoff_count: int, sig_cutoff_count: int, recompiled_count: int,
-    swapped_count: int, callers_recompiled: int, lld_invocations: int,
-    pe_spec_invalidated: int, retained_ports_invalidated: int,
-    values_reused_o1: int, values_early_cutoff: int, values_migrated: int,
-    values_dropped_perceus: int, incompatible_migrations: int,
-    retained_handles_patched: int, retained_handles_released: int,
-    frames_unwound: int, frames_osr_migrated: int, txns_rolled_back: int,
-    retired_code_pages: int, leaked_objects: int, duplicated_external_writes: int,
+  ok: bool,
+  err_code: int,
+  checkpoint: int,
+  slot_id: int,
+  slot_version: int,
+  tier: int,
+  recovery_tier: int,
+  paused: bool,
+  alpha_cutoff_count: int,
+  sig_cutoff_count: int,
+  recompiled_count: int,
+  swapped_count: int,
+  callers_recompiled: int,
+  lld_invocations: int,
+  pe_spec_invalidated: int,
+  retained_ports_invalidated: int,
+  values_reused_o1: int,
+  values_early_cutoff: int,
+  values_migrated: int,
+  values_dropped_perceus: int,
+  incompatible_migrations: int,
+  retained_handles_patched: int,
+  retained_handles_released: int,
+  frames_unwound: int,
+  frames_osr_migrated: int,
+  txns_rolled_back: int,
+  retired_code_pages: int,
+  leaked_objects: int,
+  duplicated_external_writes: int,
 }
 
 struct LiveEvolveResult { ok: bool, err_code: int, sess: LiveEvolveSession, report: LivePatchReport }
 
-struct LiveSlotStatus {
-    ok: bool, err_code: int, slot_id: int, version: int, tier: int,
-    live_epoch: int, code_epoch: int, retired_code_pages: int, pinned_epoch_refs: int,
-    last_recovery_tier: int, reuse_bps: int, active_slots: int, tombstoned_slots: int,
+/// Verifies [zir] against [cap_mask] and refuses untrusted code reading secret data.
+le_verify_zir_req(cap_mask: int, zir: FzirModule, is_untrusted: bool, reads_secret: bool) -> int = if cap_mask
+  < 0 { lsp_err_cap_denied() } else {
+  match fzir_verify_module(zir, bitAnd(cap_mask, fzir_cap_max())) {
+    #invalidZir -> lsp_err_invalid_zir(),
+    #capDenied -> lsp_err_cap_denied(),
+    _ -> if is_untrusted && (reads_secret || zir.reads_secret) then lsp_err_cap_denied() else jsonrpc_ok(),
+  }
+};
+
+/// Validates session table invariants across `slots`, `ep`, `img`, and `dag`.
+le_validate_session(sess: LiveEvolveSession) -> bool {
+  s = sess.slots;
+  e = sess.ep;
+  n = s.count;
+  d1 = ler_dims_ok_5(n, s.version.len, s.sig_hash.len, s.alpha_hash.len, s.zir_hash.len, s.tier.len);
+  d2 = ler_dims_ok_5(
+    n,
+    s.code_epoch.len,
+    s.dirty_epoch.len,
+    s.tombstoned.len,
+    s.sig_changed.len,
+    s.call_count.len,
+  );
+  d3 = ler_dims_ok_5(
+    n,
+    s.jit_threshold.len,
+    s.last_recovery_tier.len,
+    s.reuse_bps.len,
+    s.pe_spec_epoch.len,
+    s.retained_port_epoch.len,
+  );
+  n >= 0
+    && e.live_epoch >= 1
+    && e.retired_code_pages >= 0
+    && e.pinned_epoch_refs >= 0
+    && e.tombstoned_count >= 0
+    && e.tombstoned_count <= n
+    && sess.img.atom_count == n
+    && sess.dag.node_count == n
+    && e.retired_epochs.len == e.retired_code_pages
+    && d1
+    && d2
+    && d3
 }
 
-struct LiveInvokeResult {
-    ok: bool, err_code: int, sess: LiveEvolveSession,
-    promoted_to_native: bool, tier: int, version: int,
-}
+/// Constructs a zeroed [LivePatchReport] for [slot_id] at checkpoint [cp].
+le_empty_report(ok: bool, err: int, cp: int, slot_id: int) -> LivePatchReport = LivePatchReport(
+  ok:,
+  err_code: err,
+  checkpoint: cp,
+  slot_id:,
+  slot_version: 0,
+  tier: 0,
+  recovery_tier: 0,
+  paused: false,
+  alpha_cutoff_count: 0,
+  sig_cutoff_count: 0,
+  recompiled_count: 0,
+  swapped_count: 0,
+  callers_recompiled: 0,
+  lld_invocations: 0,
+  pe_spec_invalidated: 0,
+  retained_ports_invalidated: 0,
+  values_reused_o1: 0,
+  values_early_cutoff: 0,
+  values_migrated: 0,
+  values_dropped_perceus: 0,
+  incompatible_migrations: 0,
+  retained_handles_patched: 0,
+  retained_handles_released: 0,
+  frames_unwound: 0,
+  frames_osr_migrated: 0,
+  txns_rolled_back: 0,
+  retired_code_pages: 0,
+  leaked_objects: 0,
+  duplicated_external_writes: 0,
+);
 
-struct LeConeSync {
-    q: [int], dirty_ep: [int], sig_chg: [int], next_sigs: [int],
-    vers: [int], code_ep: [int], pe_ep: [int], atom_ep: [int], swapped: int,
-}
-
-/// Verifies `zir` against `cap_mask` and refuses untrusted code reading secret data.
-le_verify_zir_req(cap_mask: int, zir: FzirModule, is_untrusted: bool, reads_secret: bool) -> int =
-    if cap_mask < 0 { lsp_err_cap_denied() } else {
-        match fzir_verify_module(zir, bitAnd(cap_mask, fzir_cap_max())) {
-            #invalidZir -> lsp_err_invalid_zir(), #capDenied -> lsp_err_cap_denied(),
-            _ -> if is_untrusted && (reads_secret || zir.reads_secret) {
-                lsp_err_cap_denied()
-            } else { jsonrpc_ok() },
-        }
-    };
-
-le_validate_session(sess: LiveEvolveSession) -> bool = {
-    local s = sess.slots; local e = sess.ep; local n = s.count;
-    local d1 = ler_dims_ok_5(
-        n, s.version.len, s.sig_hash.len, s.alpha_hash.len, s.zir_hash.len, s.tier.len,
-    );
-    local d2 = ler_dims_ok_5(
-        n, s.code_epoch.len, s.dirty_epoch.len, s.tombstoned.len,
-        s.sig_changed.len, s.call_count.len,
-    );
-    local d3 = ler_dims_ok_5(
-        n, s.jit_threshold.len, s.last_recovery_tier.len, s.reuse_bps.len,
-        s.pe_spec_epoch.len, s.retained_port_epoch.len,
-    );
-    n >= 0 && e.live_epoch >= 1 && e.retired_code_pages >= 0 && e.pinned_epoch_refs >= 0
-        && e.tombstoned_count >= 0 && e.tombstoned_count <= n && sess.img.atom_count == n
-        && sess.dag.node_count == n && e.retired_epochs.len == e.retired_code_pages
-        && d1 && d2 && d3
-};
-
-le_empty_report(ok: bool, err: int, cp: int, slot_id: int) -> LivePatchReport =
-    LivePatchReport(
-        ok: ok, err_code: err, checkpoint: cp, slot_id: slot_id, slot_version: 0, tier: 0,
-        recovery_tier: 0, paused: false, alpha_cutoff_count: 0, sig_cutoff_count: 0,
-        recompiled_count: 0, swapped_count: 0, callers_recompiled: 0, lld_invocations: 0,
-        pe_spec_invalidated: 0, retained_ports_invalidated: 0, values_reused_o1: 0,
-        values_early_cutoff: 0, values_migrated: 0, values_dropped_perceus: 0,
-        incompatible_migrations: 0, retained_handles_patched: 0, retained_handles_released: 0,
-        frames_unwound: 0, frames_osr_migrated: 0, txns_rolled_back: 0,
-        retired_code_pages: 0, leaked_objects: 0, duplicated_external_writes: 0,
-    );
-
-struct LeErrIn { sess: LiveEvolveSession, err: int, slot_id: int }
-
-local le_err_body(inp: LeErrIn) -> LiveEvolveResult =
-    LiveEvolveResult(
-        ok: false, err_code: inp.err, sess: inp.sess,
-        report: le_empty_report(false, inp.err, le_cp_none(), inp.slot_id),
-    );
-
-le_err_result(sess: LiveEvolveSession, err: int, slot_id: int) -> LiveEvolveResult =
-    le_err_body(LeErrIn(sess: sess, err: err, slot_id: slot_id));
-
-le_with_srv(sess: LiveEvolveSession, srv: LspServer, cap_mask: int) -> LiveEvolveSession =
-    sess with { srv = srv, cap_mask = cap_mask };
-
-// --- 1. Session Builder & QSBR Epoch Reclamation ---
-struct LeBuildIn { n_slots: int, cap_mask: int, live_attached: bool }
-
-local le_build_session_body(inp: LeBuildIn) -> LiveEvolveSession = {
-    local dag0 = dag_build_workspace_linear(inp.n_slots); local n = dag0.node_count;
-    local srv1 = lsp_handle_initialize(lsp_server_new(0, 9, 0, n + 8), 0, 9, 0).srv;
-    local srv2 = lsp_handle_did_open(srv1, 0, 1, 11, 101, 0, 0).srv;
-    local ones = dag0.memo_live; local zeros = dag0.dirty_stamp; local empty_r: [int] = [];
-    local st0 = LiveSlotTable(
-        count: n, version: ones, sig_hash: dag0.iface_hash, alpha_hash: dag0.body_hash,
-        zir_hash: zeros, tier: ones, code_epoch: ones, dirty_epoch: zeros, tombstoned: zeros,
-        sig_changed: zeros, call_count: zeros, jit_threshold: ler_repeat(n, 4),
-        last_recovery_tier: zeros, reuse_bps: ler_repeat(n, 10000),
-        pe_spec_epoch: ones, retained_port_epoch: ones,
-    );
-    local ep0 = LiveEpochState(
-        live_epoch: 1, retired_code_pages: 0, pinned_epoch_refs: 0,
-        min_pinned_epoch: 0, tombstoned_count: 0, retired_epochs: empty_r,
-    );
-    local vals0 = ler_build_value_table_for_slots(n * 2, dag0.body_hash, dag0.iface_hash);
-    LiveEvolveSession(
-        srv: srv2, dag: dag0, img: unit_image_build_table(n), host: host_base_default(),
-        vals: vals0, cap_mask: inp.cap_mask, live_attached: inp.live_attached,
-        slots: st0, ep: ep0,
-    )
-};
-/// Initializes a synchronized `LspServer` + `LspDag` + `UnitImage` + `LiveValueTable` session.
-le_build_session(n_slots: int, cap_mask: int, live_attached: bool) -> LiveEvolveSession =
-    le_build_session_body(LeBuildIn(
-        n_slots: n_slots, cap_mask: cap_mask, live_attached: live_attached,
-    ));
-/// Reclaims retired code pages older than `min(min_active_epoch, min_pinned_epoch)`.
-le_drain_retired_epochs(sess: LiveEvolveSession, min_active_epoch: int) -> LiveEvolveSession =
-    if !le_validate_session(sess) || min_active_epoch <= 0 { sess } else {
-        local e = sess.ep; local re = e.retired_epochs;
-        local eff_min = if e.pinned_epoch_refs > 0 && e.min_pinned_epoch < min_active_epoch {
-            e.min_pinned_epoch
-        } else { min_active_epoch };
-        local kept = loop i {
-            while i < re.len; initial out: [int] = [];
-            local ep_v = ler_get(re, i, 0);
-            out' = if eff_min > 0 && ep_v >= eff_min { out.push(ep_v) } else { out };
-        }.out;
-        sess with { ep = e with { retired_code_pages = kept.len, retired_epochs = kept } }
-    };
-/// Releases one deferred-frame epoch pin and drains all retired code pages once pins reach `0`.
-le_complete_deferred_frame(sess: LiveEvolveSession) -> LiveEvolveSession =
-    if !le_validate_session(sess) || sess.ep.pinned_epoch_refs <= 0 { sess } else {
-        local e = sess.ep; local next_pins = e.pinned_epoch_refs - 1;
-        local ep1 = e with {
-            pinned_epoch_refs = next_pins,
-            min_pinned_epoch = if next_pins == 0 { 0 } else { e.min_pinned_epoch },
-        };
-        local s1 = sess with { ep = ep1 };
-        if next_pins == 0 { le_drain_retired_epochs(s1, e.live_epoch + 1) } else { s1 }
-    };
-
-// --- 2. O(cone) Dirty-Cone Sync & Reactive 3-Checkpoint Live Patch ---
-local le_compute_reuse_bps(reused: int, total: int) -> int =
-    if total <= 0 || reused >= total { 10000 }
-    else if reused <= 0 { 0 }
-    else { (reused * 10000) div total };
-
-local le_cone_step(cur: LeConeSync, v: int, next_ep: int, nv_if: int, ov_if: int) -> LeConeSync =
-    LeConeSync(
-        q: cur.q.push(v), dirty_ep: ler_set(cur.dirty_ep, v, next_ep),
-        sig_chg: ler_set(cur.sig_chg, v, if nv_if != ov_if { 1 } else { 0 }),
-        next_sigs: ler_set(cur.next_sigs, v, nv_if),
-        vers: ler_set(cur.vers, v, ler_get(cur.vers, v, 0) + 1),
-        code_ep: ler_set(cur.code_ep, v, next_ep),
-        pe_ep: ler_set(cur.pe_ep, v, next_ep),
-        atom_ep: uimg_set(cur.atom_ep, v, next_ep), swapped: cur.swapped + 1,
-    );
-
-struct LeBfsIn {
-    sess: LiveEvolveSession, next_dag: LspDag, next_ep: int, fuel: int, cs0: LeConeSync,
-}
-
-local le_cone_relax(inp: LeBfsIn, cs: LeConeSync, u: int) -> LeConeSync = {
-    local nd = inp.next_dag; local sl = inp.sess.slots;
-    local s0 = dag_get(nd.succ_off, u, 0); local s1 = dag_get(nd.succ_off, u + 1, 0);
-    loop off {
-        while off < s1 - s0; initial cur = cs;
-        local v = dag_get(nd.succ_dst, s0 + off, -1);
-        local take = v >= 0 && v < sl.count && dag_lookup_dirty_flag(nd, v) == 1
-            && ler_get(cur.dirty_ep, v, 0) != inp.next_ep
-            && ler_get(sl.tombstoned, v, 0) == 0;
-        cur' = if take {
-            le_cone_step(
-                cur, v, inp.next_ep, dag_get(nd.iface_hash, v, 0),
-                dag_get(inp.sess.dag.iface_hash, v, 0),
-            )
-        } else { cur };
-    }.cur
-};
-local le_cone_bfs(inp: LeBfsIn) -> LeConeSync = loop {
-    initial qh = 0; initial rem = inp.fuel; initial cs = inp.cs0;
-    while qh < cs.q.len && rem > 0;
-    cs' = le_cone_relax(inp, cs, ler_get(cs.q, qh, -1)); qh' = qh + 1; rem' = rem - 1;
-}.cs;
-local le_retire_swapped(ret: [int], tier: [int], swapped: [int], ret_ep: int) -> [int] = loop i {
-    while i < swapped.len; initial out = ret;
-    local v = ler_get(swapped, i, -1);
-    out' = if ler_get(tier, v, 0) == le_tier_native() { out.push(ret_ep) } else { out };
-}.out;
-
-struct LeSyncIn {
-    sess: LiveEvolveSession, next_dag: LspDag, patched_img: UnitImage,
-    sid: int, new_sig: int, next_ep: int, is_body_only: bool, cone_bound: int,
-}
-
-local le_sync_dirty_cone(inp: LeSyncIn) -> LeConeSync = {
-    local sl = inp.sess.slots; local sid = inp.sid; local next_ep = inp.next_ep;
-    local base = LeConeSync(
-        q: [], dirty_ep: sl.dirty_epoch, sig_chg: sl.sig_changed, next_sigs: sl.sig_hash,
-        vers: sl.version, code_ep: sl.code_epoch, pe_ep: sl.pe_spec_epoch,
-        atom_ep: inp.patched_img.atom_epoch, swapped: 0,
-    );
-    local ov = if inp.is_body_only { inp.new_sig } else { inp.new_sig + 1 };
-    local stepped = le_cone_step(base, sid, next_ep, inp.new_sig, ov);
-    local cs0 = stepped with {
-        q = if inp.is_body_only || inp.cone_bound <= 1 { [] } else { stepped.q },
-        pe_ep = if inp.is_body_only { sl.pe_spec_epoch } else { stepped.pe_ep },
-        atom_ep = inp.patched_img.atom_epoch,
-    };
-    if inp.is_body_only || inp.cone_bound <= 1 { cs0 }
-    else {
-        le_cone_bfs(LeBfsIn(
-            sess: inp.sess, next_dag: inp.next_dag, next_ep: next_ep,
-            fuel: inp.cone_bound + 2, cs0: cs0,
-        ))
-    }
-};
-
-struct LeFinIn {
-    sess: LiveEvolveSession, req: LivePatchReq, p_res: PatchResult, d_res: DagEditResult,
-    cs: LeConeSync, r_res: ReconcileResult, st_res: StackPatchResult,
-    is_body_only: bool, mig_incompat: bool, next_ep: int, pin_ep: int,
-}
-
-local le_build_report(
-    inp: LeFinIn, new_ver: int, new_tier: int, ret_pages: int,
-) -> LivePatchReport = {
-    local bo = inp.is_body_only; local ev = inp.d_res.evaluated;
-    local r = inp.r_res; local st = inp.st_res;
-    LivePatchReport(
-        ok: true, err_code: jsonrpc_ok(),
-        checkpoint: if bo { le_cp_body_cutoff() } else { le_cp_iface_cone() },
-        slot_id: inp.req.slot_id, slot_version: new_ver, tier: new_tier,
-        recovery_tier: st.recovery_tier,
-        paused: st.recovery_tier != ler_tier0_zero_rewind(),
-        alpha_cutoff_count: if bo { 0 } else { inp.d_res.cutoffs },
-        sig_cutoff_count: if bo { 1 } else { 0 },
-        recompiled_count: ev, swapped_count: inp.cs.swapped,
-        callers_recompiled: if ev > 1 { ev - 1 } else { 0 },
-        lld_invocations: inp.p_res.lld_invocations,
-        pe_spec_invalidated: if bo { 0 } else { ev },
-        retained_ports_invalidated: r.retained_handles_patched + r.retained_handles_released,
-        values_reused_o1: r.values_reused_o1, values_early_cutoff: r.values_early_cutoff,
-        values_migrated: r.values_migrated,
-        values_dropped_perceus: r.values_dropped_perceus + st.rcs_dropped,
-        incompatible_migrations: r.incompatible_migrations
-            + (if inp.mig_incompat && r.incompatible_migrations == 0 { 1 } else { 0 }),
-        retained_handles_patched: r.retained_handles_patched,
-        retained_handles_released: r.retained_handles_released + st.handles_released,
-        frames_unwound: st.frames_unwound, frames_osr_migrated: st.frames_osr_migrated,
-        txns_rolled_back: st.txns_rolled_back, retired_code_pages: ret_pages,
-        leaked_objects: r.leaked_objects + r.leaked_handles + st.leaked_objects,
-        duplicated_external_writes: st.duplicated_external_writes,
-    )
-};
-
-local le_update_slots(inp: LeFinIn, new_tier: int, bps: int, zh: int) -> LiveSlotTable = {
-    local sl = inp.sess.slots; local sid = inp.req.slot_id; local cs = inp.cs;
-    local r = inp.r_res;
-    local h_chg = r.retained_handles_patched + r.retained_handles_released > 0;
-    sl with {
-        version = cs.vers, sig_hash = cs.next_sigs,
-        alpha_hash = ler_set(sl.alpha_hash, sid, inp.req.new_alpha_hash),
-        zir_hash = ler_set(sl.zir_hash, sid, zh),
-        tier = ler_set(sl.tier, sid, new_tier), code_epoch = cs.code_ep,
-        dirty_epoch = cs.dirty_ep, sig_changed = cs.sig_chg,
-        last_recovery_tier = ler_set(sl.last_recovery_tier, sid, inp.st_res.recovery_tier),
-        reuse_bps = ler_set(sl.reuse_bps, sid, bps), pe_spec_epoch = cs.pe_ep,
-        retained_port_epoch = if h_chg {
-            ler_set(sl.retained_port_epoch, sid, inp.next_ep)
-        } else { sl.retained_port_epoch },
-    }
-};
-
-local le_finalize_patch(inp: LeFinIn) -> LiveEvolveResult = {
-    local sess = inp.sess; local req = inp.req; local cs = inp.cs;
-    local r_res = inp.r_res; local st_res = inp.st_res; local sid = req.slot_id;
-    if r_res.leaked_objects + r_res.leaked_handles > 0 {
-        le_err_result(sess, lsp_err_invalid_zir(), sid)
-    } else {
-        local sl = sess.slots; local e = sess.ep;
-        local new_ver = ler_get(cs.vers, sid, 1);
-        local cur_tier = ler_get(sl.tier, sid, le_tier_native());
-        local go_nat = req.force_native || cur_tier == le_tier_native()
-            || ler_get(sl.call_count, sid, 0) >= ler_get(sl.jit_threshold, sid, 4);
-        local new_tier = if go_nat { le_tier_native() } else { le_tier_interp() };
-        local bps = le_compute_reuse_bps(
-            r_res.values_reused_o1 + r_res.values_early_cutoff, sess.vals.root_count,
-        );
-        local pins1 = e.pinned_epoch_refs + st_res.deferred_epochs;
-        local min_p1 = if st_res.deferred_epochs > 0
-            && (e.pinned_epoch_refs == 0 || inp.pin_ep < e.min_pinned_epoch)
-        { inp.pin_ep } else { e.min_pinned_epoch };
-        local swapped = if cs.q.len == 0 { [sid] } else { cs.q };
-        local ret_fin = if pins1 == 0 {
-            []
-        } else { le_retire_swapped(e.retired_epochs, sl.tier, swapped, e.live_epoch) };
-        local sl1 = le_update_slots(inp, new_tier, bps, req.zir.alpha_hash);
-        local ep1 = LiveEpochState(
-            live_epoch: inp.next_ep, retired_code_pages: ret_fin.len,
-            pinned_epoch_refs: pins1, min_pinned_epoch: min_p1,
-            tombstoned_count: e.tombstoned_count, retired_epochs: ret_fin,
-        );
-        local s_fin = sess with {
-            dag = inp.d_res.dag, img = inp.p_res.img with { atom_epoch = cs.atom_ep },
-            vals = r_res.tbl, slots = sl1, ep = ep1,
-        };
-        local rep = le_build_report(inp, new_ver, new_tier, ret_fin.len);
-        LiveEvolveResult(ok: true, err_code: jsonrpc_ok(), sess: s_fin, report: rep)
-    }
-};
-
-struct LeCommitIn {
-    sess: LiveEvolveSession, req: LivePatchReq, snap: LiveStackSnapshot,
-    is_body_only: bool, mig_add: int, mig_drop: int, mig_incompat: bool,
-}
-
-local le_commit_patch_body(inp: LeCommitIn) -> LiveEvolveResult = {
-    local sess = inp.sess; local req = inp.req; local sid = req.slot_id;
-    local next_ep = sess.ep.live_epoch + 1;
-    local p_res = unit_image_hot_patch(
-        sess.img, sess.host, sid, req.new_code_size, req.new_alpha_hash, next_ep,
-    );
-    local d_res = if p_res.ok {
-        dag_apply_edit(sess.dag, sid, req.new_alpha_hash, req.new_sig_hash, dom_all())
-    } else {
-        DagEditResult(ok: false, err: -1, dag: sess.dag, evaluated: 0, cutoffs: 0, cone_size: 0)
-    };
-    if !p_res.ok || !d_res.ok {
-        le_err_result(sess, lsp_err_invalid_zir(), sid)
-    } else {
-        local cs = le_sync_dirty_cone(LeSyncIn(
-            sess: sess, next_dag: d_res.dag, patched_img: p_res.img, sid: sid,
-            new_sig: req.new_sig_hash, next_ep: next_ep,
-            is_body_only: inp.is_body_only, cone_bound: d_res.cone_size,
-        ));
-        local dirty_slots = if cs.q.len == 0 { [sid] } else { cs.q };
-        local r_res = ler_reconcile_cone(
-            sess.vals, cs.dirty_ep, sess.slots.tombstoned, cs.sig_chg, cs.next_sigs,
-            dirty_slots, req.dirty_root_ids, next_ep, inp.mig_add, inp.mig_drop, inp.mig_incompat,
-        );
-        local pin_ep = sess.ep.live_epoch;
-        local sb_mask = lsp_cap_eval() + lsp_cap_sandbox_replay();
-        local st_res = if r_res.ok {
-            ler_patch_stack(
-                inp.snap, cs.dirty_ep, sess.slots.tombstoned, next_ep,
-                sess.cap_mask, sb_mask, pin_ep, r_res.values_reused_o1,
-            )
-        } else { ler_stack_err(ler_err_bad_snapshot()) };
-        if !r_res.ok || !st_res.ok {
-            le_err_result(sess, lsp_err_invalid_zir(), sid)
-        } else if inp.mig_incompat && st_res.recovery_tier == ler_tier1_osr() {
-            le_err_result(sess, lsp_err_migrate_incompat(), sid)
-        } else {
-            le_finalize_patch(LeFinIn(
-                sess: sess, req: req, p_res: p_res, d_res: d_res, cs: cs, r_res: r_res,
-                st_res: st_res, is_body_only: inp.is_body_only, mig_incompat: inp.mig_incompat,
-                next_ep: next_ep, pin_ep: pin_ep,
-            ))
-        }
-    }
-};
+/// Wraps a fail-closed [LiveEvolveResult] preserving [sess] unchanged.
+le_err_result(sess: LiveEvolveSession, err: int, slot_id: int) -> LiveEvolveResult = LiveEvolveResult(
+  ok: false,
+  err_code: err,
+  sess:,
+  report: le_empty_report(false, err, le_cp_none(), slot_id),
+);
 
 /// Executes `zed/livePatch` with alpha/body/interface cutoffs, migration, and stack patching.
 le_handle_live_patch(
-    sess: LiveEvolveSession, req: LivePatchReq, snap: LiveStackSnapshot,
-) -> LiveEvolveResult = {
-    local d_err = lsp_check_live_dispatch(sess.srv, lsp_m_live_patch(), sess.cap_mask, true);
-    if d_err != jsonrpc_ok() { le_err_result(sess, d_err, req.slot_id) }
-    else if !le_validate_session(sess) || req.slot_id < 0 || req.slot_id >= sess.slots.count {
-        le_err_result(sess, jsonrpc_invalid_params(), req.slot_id)
-    } else if ler_get(sess.slots.tombstoned, req.slot_id, 0) != 0 {
-        le_err_result(sess, lsp_err_fn_removed(), req.slot_id)
-    } else {
-        local z_err = le_verify_zir_req(
-            sess.cap_mask, req.zir, req.is_untrusted, req.reads_secret,
-        );
-        if z_err != jsonrpc_ok() { le_err_result(sess, z_err, req.slot_id) } else {
-            local old_a = ler_get(sess.slots.alpha_hash, req.slot_id, 0);
-            local old_s = ler_get(sess.slots.sig_hash, req.slot_id, 0);
-            if !req.has_schema_change && req.new_alpha_hash == old_a
-                && req.new_sig_hash == old_s
-            {
-                local rep = le_empty_report(
-                    true, jsonrpc_ok(), le_cp_alpha_cutoff(), req.slot_id,
-                ) with {
-                    slot_version = ler_get(sess.slots.version, req.slot_id, 1),
-                    tier = ler_get(sess.slots.tier, req.slot_id, le_tier_native()),
-                    alpha_cutoff_count = 1, values_reused_o1 = sess.vals.live_root_count,
-                    retired_code_pages = sess.ep.retired_code_pages,
-                };
-                LiveEvolveResult(ok: true, err_code: jsonrpc_ok(), sess: sess, report: rep)
-            } else {
-                local mp = if req.has_schema_change {
-                    ler_plan_record_migration(req.old_schema, req.new_schema)
-                } else {
-                    MigratePlanResult(
-                        ok: true, err: ler_ok(), moved_fields: 0, reordered_fields: 0,
-                        added_default_fields: 0, dropped_fields: 0,
-                    )
-                };
-                if req.has_schema_change && !mp.ok && !req.allow_rewind_on_incompat {
-                    le_err_result(sess, lsp_err_migrate_incompat(), req.slot_id)
-                } else {
-                    local body_only = !req.has_schema_change && req.new_sig_hash == old_s;
-                    le_commit_patch_body(LeCommitIn(
-                        sess: sess, req: req, snap: snap, is_body_only: body_only,
-                        mig_add: mp.added_default_fields, mig_drop: mp.dropped_fields,
-                        mig_incompat: req.has_schema_change && !mp.ok,
-                    ))
-                }
-            }
-        }
-    }
-};
-
-struct LeDidChangeIn {
-    sess: LiveEvolveSession, doc_id: int, new_doc_ver: int, new_text_hash: int,
-    diag_count: int, diag_digest: int, req: LivePatchReq, snap: LiveStackSnapshot,
-}
-
-local le_did_change_body(inp: LeDidChangeIn) -> LiveEvolveResult = {
-    local sess = inp.sess; local req = inp.req;
-    local step = lsp_handle_did_change(
-        sess.srv, inp.doc_id, inp.new_doc_ver, inp.new_text_hash,
-        req.new_sig_hash, inp.diag_count, inp.diag_digest,
-    );
-    if !step.ok { le_err_result(sess, step.err_code, req.slot_id) } else {
-        local s1 = le_with_srv(sess, step.srv, sess.cap_mask);
-        if lsp_should_auto_live_patch(step, sess.live_attached, sess.cap_mask) {
-            local out = le_handle_live_patch(s1, req, inp.snap);
-            if !out.ok { le_err_result(sess, out.err_code, req.slot_id) } else { out }
+  sess: LiveEvolveSession,
+  req: LivePatchReq,
+  snap: LiveStackSnapshot,
+) -> LiveEvolveResult {
+  d_err = lsp_check_live_dispatch(sess.srv, lsp_m_live_patch(), sess.cap_mask, true);
+  if d_err != jsonrpc_ok() { le_err_result(sess, d_err, req.slot_id) } else if !le_validate_session(sess)
+    || req.slot_id < 0
+    || req.slot_id >= sess.slots.count {
+    le_err_result(sess, jsonrpc_invalid_params(), req.slot_id)
+  } else if ler_get(sess.slots.tombstoned, req.slot_id, 0) != 0 {
+    le_err_result(sess, lsp_err_fn_removed(), req.slot_id)
+  } else {
+    z_err = le_verify_zir_req(sess.cap_mask, req.zir, req.is_untrusted, req.reads_secret);
+    if z_err != jsonrpc_ok() { le_err_result(sess, z_err, req.slot_id) } else {
+      old_a = ler_get(sess.slots.alpha_hash, req.slot_id, 0);
+      old_s = ler_get(sess.slots.sig_hash, req.slot_id, 0);
+      if !req.has_schema_change && req.new_alpha_hash == old_a && req.new_sig_hash == old_s {
+        rep = le_empty_report(true, jsonrpc_ok(), le_cp_alpha_cutoff(), req.slot_id) with {
+          slot_version = ler_get(sess.slots.version, req.slot_id, 1),
+          tier = ler_get(sess.slots.tier, req.slot_id, le_tier_native()),
+          alpha_cutoff_count = 1,
+          values_reused_o1 = sess.vals.live_root_count,
+          retired_code_pages = sess.ep.retired_code_pages,
+        };
+        LiveEvolveResult(ok: true, err_code: jsonrpc_ok(), sess:, report: rep)
+      } else {
+        mp = if req.has_schema_change { ler_plan_record_migration(req.old_schema, req.new_schema) } else {
+          MigratePlanResult(
+            ok: true,
+            err: ler_ok(),
+            moved_fields: 0,
+            reordered_fields: 0,
+            added_default_fields: 0,
+            dropped_fields: 0,
+          )
+        };
+        if req.has_schema_change && !mp.ok && !req.allow_rewind_on_incompat {
+          le_err_result(sess, lsp_err_migrate_incompat(), req.slot_id)
         } else {
-            LiveEvolveResult(
-                ok: true, err_code: jsonrpc_ok(), sess: s1,
-                report: le_empty_report(true, jsonrpc_ok(), le_cp_none(), req.slot_id),
-            )
+          bo = !req.has_schema_change && req.new_sig_hash == old_s;
+          le_commit_patch(
+            sess,
+            req,
+            snap,
+            bo,
+            mp.added_default_fields,
+            mp.dropped_fields,
+            req.has_schema_change && !mp.ok,
+          )
         }
+      }
     }
-};
-
-/// Processes LSP `didChange` and auto-dispatches `le_handle_live_patch` when attached.
-le_handle_did_change_live(
-    sess: LiveEvolveSession, doc_id: int, new_doc_ver: int, new_text_hash: int,
-    diag_count: int, diag_digest: int, req: LivePatchReq, snap: LiveStackSnapshot,
-) -> LiveEvolveResult =
-    le_did_change_body(LeDidChangeIn(
-        sess: sess, doc_id: doc_id, new_doc_ver: new_doc_ver, new_text_hash: new_text_hash,
-        diag_count: diag_count, diag_digest: diag_digest, req: req, snap: snap,
-    ));
+  }
+}

@@ -1,0 +1,427 @@
+//! Incremental `CompileDag` dirty-cone recomputation, atomic cell commit/rollback, O(1) `:undo`, and
+//! scaling/self-check drivers (`zed/tooling/repl/session_commit.zed`, `PortCaps = []`). Composed with
+//! `zed/tooling/repl/session.zed`.
+
+// --- 4. `O(|cone|)` Kahn Topological Dirty-Cone Recompute (Diamond & Cycle Safe) ---
+
+local rs_walk_dirty_cone(s: RsessState, root_sym: int, epoch: int) = loop {
+  initial .work: Vec(int) = [root_sym];
+  initial .marks = s.graph.dirty_mark;
+  initial .cone: Vec(int) = [];
+  initial .cyc = false;
+  while work.len > 0 && !cyc;
+  pop = rs_pop(work);
+  head_e = if pop.item >= 0 && pop.item < s.sym_cap then rs_get(s.graph.rev_head, pop.item, -1) else -1;
+  step = loop {
+    initial .e = head_e;
+    initial .wk = pop.rest;
+    initial .mk = marks;
+    initial .cn = cone;
+    initial .hit_cyc = false;
+    while e >= 0 && !hit_cyc;
+    cid = rs_get(s.graph.rev_dst, e, -1);
+    dsym = if cid >= 0 then rs_get(s.cells.sym, cid, -1) else -1;
+    active = cid >= 0
+      && rs_get(s.cells.alive, cid, 0) == 1
+      && (dsym < 0 || rs_get(s.graph.sym_cell, dsym, -1) == cid);
+    is_root = active && dsym == root_sym;
+    fresh = active && !is_root && rs_get(mk, cid, 0) != epoch;
+    hit_cyc' = is_root;
+    mk' = if fresh then rs_set(mk, cid, epoch) else mk;
+    cn' = if fresh then cn.push(cid) else cn;
+    wk' = if fresh && dsym >= 0 then wk.push(dsym) else wk;
+    e' = rs_get(s.graph.rev_next, e, -1);
+  };
+  cyc' = step.hit_cyc;
+  work' = step.wk;
+  marks' = step.mk;
+  cone' = step.cn;
+};
+
+local rs_topo_sort_cone(s: RsessState, root_sym: int, cone: Vec(int), marks: Vec(int), epoch: int) {
+  deg_init = loop i {
+    while i < cone.len;
+    initial .indeg = s.graph.dirty_indeg;
+    initial .ready: Vec(int) = [];
+    cid = rs_get(cone, i, -1);
+    d0 = rs_get(s.cells.dep0, cid, -1);
+    d1 = rs_get(s.cells.dep1, cid, -1);
+    c0 = if d0 >= 0 && d0 != root_sym then rs_get(s.graph.sym_cell, d0, -1) else -1;
+    c1 = if d1 >= 0 && d1 != root_sym && d1 != d0 then rs_get(s.graph.sym_cell, d1, -1) else -1;
+    deg = if c0 >= 0 && rs_get(marks, c0, 0) == epoch { 1 } else { 0 }
+      + if c1 >= 0 && rs_get(marks, c1, 0) == epoch { 1 } else { 0 };
+    indeg' = rs_set(indeg, cid, deg);
+    ready' = if deg == 0 then ready.push(cid) else ready;
+  };
+  loop {
+    initial .ready = deg_init.ready;
+    initial .indeg = deg_init.indeg;
+    initial .order: Vec(int) = [];
+    while ready.len > 0;
+    pop = rs_pop(ready);
+    cid = pop.item;
+    dsym = rs_get(s.cells.sym, cid, -1);
+    head_e = if dsym >= 0 && dsym < s.sym_cap then rs_get(s.graph.rev_head, dsym, -1) else -1;
+    rel = loop {
+      initial .e = head_e;
+      initial .rd = pop.rest;
+      initial .ind = indeg;
+      while e >= 0;
+      dst = rs_get(s.graph.rev_dst, e, -1);
+      in_c = dst >= 0 && dst != cid && rs_get(marks, dst, 0) == epoch;
+      nd = if in_c then rs_get(ind, dst, 0) - 1 else -1;
+      ind' = if in_c then rs_set(ind, dst, nd) else ind;
+      rd' = if in_c && nd == 0 then rd.push(dst) else rd;
+      e' = rs_get(s.graph.rev_next, e, -1);
+    };
+    ready' = rel.rd;
+    indeg' = rel.ind;
+    order' = order.push(cid);
+  }
+}
+
+local rs_recompute_topo(s1: RsessState, order: Vec(int)) -> RsessState
+  | #unboundSymbol
+  | #typeError
+  | #divByZero {
+  rec = loop i {
+    while i < order.len;
+    initial .cur = s1;
+    initial .err = 0;
+    cid = rs_get(order, i, -1);
+    d0 = rs_get(cur.cells.dep0, cid, -1);
+    d1 = rs_get(cur.cells.dep1, cid, -1);
+    th = rs_get(cur.cells.ty_hint, cid, 0);
+    ev = if err == 0 {
+      rs_eval_pure(cur, rs_get(cur.cells.op, cid, 0), rs_get(cur.cells.rhs, cid, 0), d0, d1, th)
+    } else { rs_ev_err(err) };
+    nk = rs_mix(rs_mix(rs_get(cur.cells.alpha, cid, 0), th), rs_dep_digest(cur, d0, d1));
+    err' = if err != 0 then err else ev.err;
+    cur' = if err == 0 && ev.err == 0 {
+      c_ev = rs_cache_dec_evict(cur.cache, rs_get(cur.cells.ckey, cid, 0));
+      nc = rs_cache_insert_or_inc(c_ev, nk, ev.val, ev.ty);
+      cs = cur.cells;
+      cur with {
+        cells = cs with {
+          val = rs_set(cs.val, cid, ev.val),
+          ty = rs_set(cs.ty, cid, ev.ty),
+          ver = rs_set(cs.ver, cid, rs_get(cs.ver, cid, 0) + 1),
+          evals = rs_set(cs.evals, cid, rs_get(cs.evals, cid, 0) + 1),
+          ckey = rs_set(cs.ckey, cid, nk),
+        },
+        cache = nc,
+      }
+    } else { cur };
+  };
+  if rec.err == 1 { #unboundSymbol } else if rec.err == 2 { #typeError } else if rec.err == 3 {
+    #divByZero
+  } else { rec.cur }
+}
+
+local rs_collect_and_recompute_cone(s: RsessState, root_sym: int) -> RsessState
+  | #unboundSymbol
+  | #typeError
+  | #divByZero
+  | #cyclicDependency {
+  epoch = s.graph.dirty_epoch + 1;
+  walk = rs_walk_dirty_cone(s, root_sym, epoch);
+  if walk.cyc { #cyclicDependency } else {
+    topo = rs_topo_sort_cone(s, root_sym, walk.cone, walk.marks, epoch);
+    if topo.order.len < walk.cone.len { #cyclicDependency } else {
+      s1 = s with {
+        graph = s.graph with { dirty_mark = walk.marks, dirty_indeg = topo.indeg, dirty_epoch = epoch },
+      };
+      rs_recompute_topo(s1, topo.order)
+    }
+  }
+}
+
+// --- 5. Incremental Commit + Atomic Rollback + `O(1)` Undo ---
+
+local rs_mk_commit(
+  s: RsessState,
+  cid: int,
+  v: int,
+  t: int,
+  hit: bool,
+  cone: int,
+) -> RsessCommitResult = RsessCommitResult(
+  session: s,
+  cell_id: cid,
+  val: v,
+  ty: t,
+  cache_hit: hit,
+  cone_recomputed: cone,
+);
+
+local struct RsAppendIn {
+  s: RsessState,
+  sym_id: int,
+  alpha_hash: int,
+  op: int,
+  rhs: int,
+  dep0: int,
+  dep1: int,
+  ty_hint: int,
+  ckey: int,
+  prev_cid: int,
+  ev: RsessEvalOut,
+}
+
+local rs_append_and_commit(inp: RsAppendIn) -> RsessCommitResult
+  | #unboundSymbol
+  | #typeError
+  | #divByZero
+  | #cyclicDependency {
+  s = inp.s;
+  sym_id = inp.sym_id;
+  prev_cid = inp.prev_cid;
+  ev = inp.ev;
+  cid = s.cells.sym.len;
+  sc = s.cells;
+  c_ret = if prev_cid >= 0 then rs_cache_dec_evict(s.cache, rs_get(sc.ckey, prev_cid, 0)) else s.cache;
+  al_r = if prev_cid >= 0 then rs_set(sc.alive, prev_cid, 0) else sc.alive;
+  c1 = rs_cache_insert_or_inc(c_ret, inp.ckey, ev.val, ev.ty);
+  was_hit = c1.hits > c_ret.hits;
+  cells1 = RsCells(
+    sym: sc.sym.push(sym_id),
+    alpha: sc.alpha.push(inp.alpha_hash),
+    op: sc.op.push(inp.op),
+    rhs: sc.rhs.push(inp.rhs),
+    dep0: sc.dep0.push(inp.dep0),
+    dep1: sc.dep1.push(inp.dep1),
+    val: sc.val.push(ev.val),
+    ty: sc.ty.push(ev.ty),
+    ty_hint: sc.ty_hint.push(inp.ty_hint),
+    ver: sc.ver.push(s.session_ver + 1),
+    alive: al_r.push(1),
+    evals: sc.evals.push(if was_hit then 0 else 1),
+    ckey: sc.ckey.push(inp.ckey),
+  );
+  sc1 = if sym_id >= 0 then rs_set(s.graph.sym_cell, sym_id, cid) else s.graph.sym_cell;
+  g0 = s.graph with {
+    dirty_mark = s.graph.dirty_mark.push(0),
+    dirty_indeg = s.graph.dirty_indeg.push(0),
+    sym_cell = sc1,
+  };
+  g1 = if inp.dep0 >= 0 && inp.dep0 != sym_id then rs_add_rev_edge(g0, s.sym_cap, inp.dep0, cid) else g0;
+  g2 = if inp.dep1 >= 0 && inp.dep1 != sym_id && inp.dep1 != inp.dep0 then rs_add_rev_edge(
+    g1,
+    s.sym_cap,
+    inp.dep1,
+    cid,
+  ) else g1;
+  s3 = s with {
+    cells = cells1,
+    graph = g2,
+    cache = c1,
+    undo_cell = s.undo_cell.push(cid),
+    undo_sym = s.undo_sym.push(sym_id),
+    undo_prev_cell = s.undo_prev_cell.push(prev_cid),
+    session_ver = s.session_ver + 1,
+  };
+  if sym_id >= 0 && prev_cid >= 0 {
+    ev_b = s3.cache.misses + s3.cache.hits;
+    match rs_collect_and_recompute_cone(s3, sym_id) {
+      #unboundSymbol -> #unboundSymbol,
+      #typeError -> #typeError,
+      #divByZero -> #divByZero,
+      #cyclicDependency -> #cyclicDependency,
+      s4 -> rs_mk_commit(s4, cid, ev.val, ev.ty, was_hit, s4.cache.misses + s4.cache.hits - ev_b),
+    }
+  } else { rs_mk_commit(s3, cid, ev.val, ev.ty, was_hit, 0) }
+}
+
+/// Commits one cell atomically, reusing cached values and recomputing its dirty cone in order.
+rsess_commit_cell(
+  s: RsessState,
+  sym_id: int,
+  alpha_hash: int,
+  op: int,
+  rhs: int,
+  dep0: int,
+  dep1: int,
+  ty_hint: int,
+  req_caps: int,
+  granted_caps: int,
+) -> RsessCommitResult
+  | #invalidCapability
+  | #permissionDenied
+  | #invalidSymbol
+  | #unboundSymbol
+  | #typeError
+  | #divByZero
+  | #cyclicDependency {
+  if req_caps < 0 || req_caps > 255 || granted_caps < 0 || granted_caps > 255 {
+    #invalidCapability
+  } else if !rs_cap_subset(req_caps, granted_caps) { #permissionDenied } else if sym_id < -1
+    || sym_id >= s.sym_cap { #invalidSymbol } else {
+    ckey = rs_mix(rs_mix(alpha_hash, ty_hint), rs_dep_digest(s, dep0, dep1));
+    prev_cid = if sym_id >= 0 then rs_get(s.graph.sym_cell, sym_id, -1) else -1;
+    same_hit = prev_cid >= 0
+      && rs_get(s.cells.alive, prev_cid, 0) == 1
+      && rs_get(s.cells.ckey, prev_cid, -1) == ckey
+      && rs_get(s.cells.op, prev_cid, -1) == op
+      && rs_get(s.cells.rhs, prev_cid, -1) == rhs;
+    if same_hit {
+      rs_mk_commit(
+        s with { cache = s.cache with { hits = s.cache.hits + 1 } },
+        prev_cid,
+        rs_get(s.cells.val, prev_cid, 0),
+        rs_get(s.cells.ty, prev_cid, 0),
+        true,
+        0,
+      )
+    } else {
+      ev = rs_eval_pure(s, op, rhs, dep0, dep1, ty_hint);
+      if ev.err == 1 { #unboundSymbol } else if ev.err == 2 { #typeError } else if ev.err == 3 {
+        #divByZero
+      } else {
+        rs_append_and_commit(
+          RsAppendIn(s:, sym_id:, alpha_hash:, op:, rhs:, dep0:, dep1:, ty_hint:, ckey:, prev_cid:, ev:),
+        )
+      }
+    }
+  }
+}
+
+/// Pops the last committed cell, restores the previous symbol binding, and updates its cone.
+rsess_undo(s: RsessState) -> RsessState
+  | #emptyHistory
+  | #unboundSymbol
+  | #typeError
+  | #divByZero
+  | #cyclicDependency {
+  if s.undo_cell.len == 0 { #emptyHistory } else {
+    pc = rs_pop(s.undo_cell);
+    ps = rs_pop(s.undo_sym);
+    pp = rs_pop(s.undo_prev_cell);
+    c1 = rs_cache_dec_evict(s.cache, rs_get(s.cells.ckey, pc.item, 0));
+    alive1 = rs_set(s.cells.alive, pc.item, 0);
+    g1 = if ps.item >= 0 then s.graph with {
+      sym_cell = rs_set(s.graph.sym_cell, ps.item, pp.item),
+    } else s.graph;
+    base = s with {
+      graph = g1,
+      undo_cell = pc.rest,
+      undo_sym = ps.rest,
+      undo_prev_cell = pp.rest,
+      session_ver = s.session_ver + 1,
+    };
+    if ps.item >= 0 && pp.item >= 0 {
+      c2 = rs_cache_insert_or_inc(
+        c1,
+        rs_get(s.cells.ckey, pp.item, 0),
+        rs_get(s.cells.val, pp.item, 0),
+        rs_get(s.cells.ty, pp.item, 0),
+      );
+      s3 = base with { cells = s.cells with { alive = rs_set(alive1, pp.item, 1) }, cache = c2 };
+      rs_collect_and_recompute_cone(s3, ps.item)
+    } else { base with { cells = s.cells with { alive = alive1 }, cache = c1 } }
+  }
+}
+
+// --- 6. Scaling Benchmark & Standalone Parity Helpers ---
+
+local rs_unwrap_sess(
+  res: RsessCommitResult
+    | #invalidCapability
+    | #permissionDenied
+    | #invalidSymbol
+    | #unboundSymbol
+    | #typeError
+    | #divByZero
+    | #cyclicDependency,
+  prev_state: RsessState,
+) -> RsessState = match res {
+  #invalidCapability -> prev_state,
+  #permissionDenied -> prev_state,
+  #invalidSymbol -> prev_state,
+  #unboundSymbol -> prev_state,
+  #typeError -> prev_state,
+  #divByZero -> prev_state,
+  #cyclicDependency -> prev_state,
+  r -> r.session,
+};
+
+/// Populates a sized REPL session with [n] committed constant cells for scaling benchmarks.
+rsess_build_sized_session(n: int) -> RsessState {
+  bits = loop {
+    initial .b = 6;
+    while rs_pow2(b) < n * 4 && b < 20;
+    b' = b + 1;
+  }.b;
+  init_s = rs_empty_state(n + 8, rs_pow2(bits), 0, 0, 0, 0);
+  loop i {
+    while i < n;
+    initial .cur = init_s;
+    cur' = rs_unwrap_sess(
+      rsess_commit_cell(cur, i, rs_mix(1000003, i + 1), 0, i * 3 + 7, -1, -1, 1, 0, 0),
+      cur,
+    );
+  }.cur
+}
+
+/// Linear O(N) session replay benchmark building and summarizing an [n]-cell session.
+rsess_bench_session_replay(n: int) -> int {
+  s = rsess_build_sized_session(n);
+  s.cells.sym.len * 1000 + s.cache.live
+}
+
+local rs_bench_hit_tail(s: RsessState, key: int, target_cell: int, rem: int, acc: int) -> int = if rem <= 0 {
+  acc
+} else {
+  v = rsess_probe_cached_val(s, key) + rsess_eval_cached_cell_o1(s, target_cell);
+  rs_bench_hit_tail(s, key, target_cell, rem - 1, acc + v)
+};
+
+/// Zero-allocation O(1) cache-hit probe loop benchmark running [reps] lookups on [target_cell].
+rsess_bench_cache_hit_o1(s: RsessState, target_cell: int, reps: int) -> int = rs_bench_hit_tail(
+  s,
+  rs_get(s.cells.ckey, target_cell, 0),
+  target_cell,
+  reps,
+  0,
+);
+
+/// Standalone 4-way parity self-check: diamond invalidation, cache hit, rollback, and undo.
+rsess_self_check() -> int {
+  s0 = rs_empty_state(16, 32, 0, 0, 0, 0);
+  syms = [0, 1, 2, 3, 4, 0];
+  alphas = [101, 102, 103, 104, 105, 201];
+  ops = [0, 2, 3, 4, 0, 0];
+  rhss = [10, 1, 2, 0, 99, 20];
+  d0s = [-1, 0, 0, 1, -1, -1];
+  d1s = [-1, -1, -1, 2, -1, -1];
+  s6 = loop i {
+    while i < 6;
+    initial .cur = s0;
+    cur' = rs_unwrap_sess(
+      rsess_commit_cell(
+        cur,
+        rs_get(syms, i, 0),
+        rs_get(alphas, i, 0),
+        rs_get(ops, i, 0),
+        rs_get(rhss, i, 0),
+        rs_get(d0s, i, -1),
+        rs_get(d1s, i, -1),
+        1,
+        0,
+        0,
+      ),
+      cur,
+    );
+  }.cur;
+  c_after = rs_get(s6.cells.val, rs_get(s6.graph.sym_cell, 3, -1), -1);
+  u_evals = rs_get(s6.cells.evals, rs_get(s6.graph.sym_cell, 4, -1), -1);
+  s7 = match rsess_undo(s6) {
+    #emptyHistory -> s6,
+    #unboundSymbol -> s6,
+    #typeError -> s6,
+    #divByZero -> s6,
+    #cyclicDependency -> s6,
+    st -> st,
+  };
+  c_undone = rs_get(s7.cells.val, rs_get(s7.graph.sym_cell, 3, -1), -1);
+  if c_after == 61 && u_evals == 1 && c_undone == 31 && s6.cache.evictions > 0 then 42 else 0
+}

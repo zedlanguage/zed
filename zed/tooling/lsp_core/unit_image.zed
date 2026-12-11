@@ -1,463 +1,486 @@
-// Patchable UnitImage & prelinked dev linker (`zed/tooling/lsp_core/unit_image.zed`, `PortCaps = []`).
-// Models relocatable code/data atoms, x86/ARM relocations, out-of-hash CodeLocations, O(k) single-atom
-// hot patching, and zero-LLD fast dev linking against the 20-symbol `libzed_rt` manifest.
+//! Patchable [UnitImage] & prelinked dev linker ([unit_image_build_table], [unit_image_hot_patch],
+//! [fast_dev_link_manifest], `zed/tooling/lsp_core/unit_image.zed`, `PortCaps = []`). Models relocatable
+//! code/data atoms, x86/ARM relocations, out-of-hash CodeLocations, and zero-LLD fast dev linking.
 
 // --- Magic constants, atom kinds, relocation kinds & error codes ---
 uimg_magic() -> int = 1514488917;
+
 host_magic() -> int = 1514488904;
+
 uimg_abi_v1() -> int = 1;
 
 atom_kind_code() -> int = 1;
+
 atom_kind_rodata() -> int = 2;
+
 atom_kind_data() -> int = 3;
 
 reloc_x86_pc32() -> int = 1;
+
 reloc_x86_abs64() -> int = 2;
+
 reloc_arm_call26() -> int = 3;
+
 reloc_plt_stub() -> int = 4;
 
 target_local_atom() -> int = 1;
+
 target_host_rt() -> int = 2;
 
 uimg_ok() -> int = 0;
+
 uimg_err_magic() -> int = -1;
+
 uimg_err_abi() -> int = -2;
+
 uimg_err_host() -> int = -3;
+
 uimg_err_dims() -> int = -4;
+
 uimg_err_csr() -> int = -5;
+
 uimg_err_atom_bounds() -> int = -6;
+
 uimg_err_atom_overlap() -> int = -7;
+
 uimg_err_reloc_bounds() -> int = -8;
+
 uimg_err_reloc_target() -> int = -9;
+
 uimg_err_reloc_range() -> int = -10;
+
 uimg_err_oob_atom() -> int = -11;
+
 uimg_err_slot_overflow() -> int = -12;
 
 struct HostBaseImage {
-    magic: int, abi_version: int, rt_sym_count: int,
-    base_addr: int, code_region_size: int, data_region_size: int, compiler_sym_count: int,
+  magic: int,
+  abi_version: int,
+  rt_sym_count: int,
+  base_addr: int,
+  code_region_size: int,
+  data_region_size: int,
+  compiler_sym_count: int,
 }
+
 struct UnitImage {
-    magic: int, abi_version: int, unit_id: int, atom_count: int, reloc_count: int,
-    atom_offset: [int], atom_size: [int], atom_cap: [int], atom_kind: [int],
-    atom_hash: [int], atom_epoch: [int], loc_line: [int], loc_col: [int],
-    atom_reloc_off: [int], reloc_offset: [int], reloc_kind: [int],
-    reloc_target_kind: [int], reloc_target_id: [int], reloc_addend: [int],
+  magic: int,
+  abi_version: int,
+  unit_id: int,
+  atom_count: int,
+  reloc_count: int,
+  atom_offset: [int],
+  atom_size: [int],
+  atom_cap: [int],
+  atom_kind: [int],
+  atom_hash: [int],
+  atom_epoch: [int],
+  loc_line: [int],
+  loc_col: [int],
+  atom_reloc_off: [int],
+  reloc_offset: [int],
+  reloc_kind: [int],
+  reloc_target_kind: [int],
+  reloc_target_id: [int],
+  reloc_addend: [int],
 }
+
 struct RelocEval { ok: bool, err: int, value: int }
+
 struct PatchResult {
-    ok: bool, err: int, img: UnitImage, patched_relocs: int,
-    lld_invocations: int, patch_digest: int,
+  ok: bool,
+  err: int,
+  img: UnitImage,
+  patched_relocs: int,
+  lld_invocations: int,
+  patch_digest: int,
 }
+
 struct FastLinkResult {
-    ok: bool, err: int, linked_atoms: int, resolved_relocs: int,
-    lld_invocations: int, compiler_syms: int, image_digest: int,
+  ok: bool,
+  err: int,
+  linked_atoms: int,
+  resolved_relocs: int,
+  lld_invocations: int,
+  compiler_syms: int,
+  image_digest: int,
 }
 
-uimg_get(xs: [int], i: int, dflt: int) -> int =
-    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
-
-uimg_set(xs: [int], i: int, v: int) -> [int] =
-    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
-
-uimg_mix(a: int, b: int) -> int = {
-    local m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
-    abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
+uimg_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
+  xs[i] else #outOfBounds -> dflt
 };
+
+uimg_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
+  xs.set(i, v) else #outOfBounds -> xs
+};
+
+uimg_mix(a: int, b: int) -> int {
+  m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
+  abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
+}
 
 // --- 1. Prelinked Host Base Image & 20-Symbol libzed_rt Manifest ---
 host_base_default() -> HostBaseImage = HostBaseImage(
-    magic: host_magic(),
-    abi_version: uimg_abi_v1(),
-    rt_sym_count: 20,
-    base_addr: 4194304,
-    code_region_size: 16777216,
-    data_region_size: 4194304,
-    compiler_sym_count: 0,
+  magic: host_magic(),
+  abi_version: uimg_abi_v1(),
+  rt_sym_count: 20,
+  base_addr: 4194304,
+  code_region_size: 16777216,
+  data_region_size: 4194304,
+  compiler_sym_count: 0,
 );
 
-host_rt_sym_addr(host: HostBaseImage, sym_id: int) -> int =
-    if sym_id < 0 || sym_id >= host.rt_sym_count {
-        -1
-    } else {
-        host.base_addr + sym_id * 64
-    };
+host_rt_sym_addr(host: HostBaseImage, sym_id: int) -> int = if sym_id < 0
+  || sym_id >= host.rt_sym_count then -1 else host.base_addr + sym_id * 64;
 
 /// Exact canonical C-ABI runtime symbol names matching `crates/zed-codegen/src/rt_symbols.rs`.
-host_rt_sym_name(sym_id: int) -> Utf8String =
-    if sym_id == 0 { "zed_rt_inc_rc" }
-    else if sym_id == 1 { "zed_rt_dec_rc" }
-    else if sym_id == 2 { "zed_rt_promote_rc_atomic" }
-    else if sym_id == 3 { "zed_rt_inc_rc_atomic" }
-    else if sym_id == 4 { "zed_rt_dec_rc_atomic" }
-    else if sym_id == 5 { "zed_rt_stack_enter" }
-    else if sym_id == 6 { "zed_rt_stack_leave" }
-    else if sym_id == 7 { "zed_rt_fuel_enter" }
-    else if sym_id == 8 { "zed_rt_fuel_exit" }
-    else if sym_id == 9 { "zed_rt_str_new" }
-    else if sym_id == 10 { "zed_rt_str_concat" }
-    else if sym_id == 11 { "zed_rt_closure_fn_ptr" }
-    else if sym_id == 12 { "zed_rt_closure_capture" }
-    else if sym_id == 13 { "zed_rt_port_stdout_write" }
-    else if sym_id == 14 { "zed_rt_port_stderr_write" }
-    else if sym_id == 15 { "zed_rt_port_stdin_read_line" }
-    else if sym_id == 16 { "zed_rt_port_clock_monotonic_ns" }
-    else if sym_id == 17 { "zed_rt_par_bool_run" }
-    else if sym_id == 18 { "zed_rt_par_bool_combine_full_scan" }
-    else if sym_id == 19 { "zed_rt_ctx_is_cancelled" }
-    else { "" };
+host_rt_sym_name(sym_id: int) -> Utf8String = if sym_id == 0 { "zed_rt_inc_rc" } else if sym_id == 1 {
+  "zed_rt_dec_rc"
+} else if sym_id == 2 { "zed_rt_promote_rc_atomic" } else if sym_id == 3 {
+  "zed_rt_inc_rc_atomic"
+} else if sym_id == 4 { "zed_rt_dec_rc_atomic" } else if sym_id == 5 { "zed_rt_stack_enter" } else if sym_id
+  == 6 { "zed_rt_stack_leave" } else if sym_id == 7 { "zed_rt_fuel_enter" } else if sym_id == 8 {
+  "zed_rt_fuel_exit"
+} else if sym_id == 9 { "zed_rt_str_new" } else if sym_id == 10 { "zed_rt_str_concat" } else if sym_id == 11 {
+  "zed_rt_closure_fn_ptr"
+} else if sym_id == 12 { "zed_rt_closure_capture" } else if sym_id == 13 {
+  "zed_rt_port_stdout_write"
+} else if sym_id == 14 { "zed_rt_port_stderr_write" } else if sym_id == 15 {
+  "zed_rt_port_stdin_read_line"
+} else if sym_id == 16 { "zed_rt_port_clock_monotonic_ns" } else if sym_id == 17 {
+  "zed_rt_par_bool_run"
+} else if sym_id == 18 { "zed_rt_par_bool_combine_full_scan" } else if sym_id == 19 {
+  "zed_rt_ctx_is_cancelled"
+} else { "" };
 
-host_rt_sym_arity(sym_id: int) -> int =
-    if sym_id < 0 || sym_id >= 20 { -1 }
-    else if sym_id <= 4 || sym_id == 7 || sym_id == 9
-        || sym_id == 11 || sym_id == 13 || sym_id == 14
-    { 3 }
-    else if sym_id == 5 || sym_id == 6 || sym_id == 15 || sym_id == 16 || sym_id == 19 { 1 }
-    else if sym_id == 8 { 2 }
-    else if sym_id == 10 { 5 }
-    else if sym_id == 12 || sym_id == 18 { 4 }
-    else { 6 };
+host_rt_sym_arity(sym_id: int) -> int = if sym_id < 0 || sym_id >= 20 { -1 } else if sym_id <= 4
+  || sym_id == 7
+  || sym_id == 9
+  || sym_id == 11
+  || sym_id == 13
+  || sym_id == 14 { 3 } else if sym_id == 5 || sym_id == 6 || sym_id == 15 || sym_id == 16 || sym_id == 19 {
+  1
+} else if sym_id == 8 { 2 } else if sym_id == 10 { 5 } else if sym_id == 12 || sym_id == 18 { 4 } else { 6 };
 
-reloc_patch_width(rkind: int) -> int =
-    if rkind == reloc_x86_pc32() || rkind == reloc_arm_call26() || rkind == reloc_plt_stub() { 4 }
-    else if rkind == reloc_x86_abs64() { 8 }
-    else { 0 };
+reloc_patch_width(rkind: int) -> int = if rkind == reloc_x86_pc32()
+  || rkind == reloc_arm_call26()
+  || rkind == reloc_plt_stub() { 4 } else if rkind == reloc_x86_abs64() { 8 } else { 0 };
 
 // --- 2. Relocation Resolution & Fail-Closed UnitImage Validator (O(A + R)) ---
-uimg_eval_reloc(
-    img: UnitImage, host: HostBaseImage, atom_id: int, r_idx: int, cur_size: int,
-) -> RelocEval = {
-    local roff = uimg_get(img.reloc_offset, r_idx, -1);
-    local rkind = uimg_get(img.reloc_kind, r_idx, 0);
-    local width = reloc_patch_width(rkind);
-    if width == 0 || roff < 0 || roff + width > cur_size {
-        RelocEval(ok: false, err: uimg_err_reloc_bounds(), value: 0)
-    } else {
-        local tkind = uimg_get(img.reloc_target_kind, r_idx, 0);
-        local tid = uimg_get(img.reloc_target_id, r_idx, -1);
-        local addend = uimg_get(img.reloc_addend, r_idx, 0);
-        local taddr = if tkind == target_local_atom() {
-            if tid < 0 || tid >= img.atom_count {
-                -1
-            } else {
-                host.base_addr + 4096 + uimg_get(img.atom_offset, tid, 0)
-            }
-        } else if tkind == target_host_rt() {
-            host_rt_sym_addr(host, tid)
-        } else {
-            -1
-        };
-        if taddr < 0 {
-            RelocEval(ok: false, err: uimg_err_reloc_target(), value: 0)
-        } else {
-            local site = host.base_addr + 4096 + uimg_get(img.atom_offset, atom_id, 0) + roff;
-            if rkind == reloc_x86_pc32() {
-                local disp = taddr + addend - (site + 4);
-                if disp < -2147483648 || disp > 2147483647 {
-                    RelocEval(ok: false, err: uimg_err_reloc_range(), value: 0)
-                } else {
-                    RelocEval(ok: true, err: uimg_ok(), value: disp)
-                }
-            } else if rkind == reloc_arm_call26() {
-                local disp = taddr + addend - site;
-                if disp < -134217728 || disp > 134217724 || (disp mod 4) != 0 {
-                    RelocEval(ok: false, err: uimg_err_reloc_range(), value: 0)
-                } else {
-                    RelocEval(ok: true, err: uimg_ok(), value: disp div 4)
-                }
-            } else {
-                RelocEval(ok: true, err: uimg_ok(), value: taddr + addend)
-            }
-        }
+uimg_eval_reloc(img: UnitImage, host: HostBaseImage, atom_id: int, r_idx: int, cur_size: int) -> RelocEval {
+  roff = uimg_get(img.reloc_offset, r_idx, -1);
+  rkind = uimg_get(img.reloc_kind, r_idx, 0);
+  width = reloc_patch_width(rkind);
+  if width == 0 || roff < 0 || roff + width > cur_size {
+    RelocEval(ok: false, err: uimg_err_reloc_bounds(), value: 0)
+  } else {
+    tkind = uimg_get(img.reloc_target_kind, r_idx, 0);
+    tid = uimg_get(img.reloc_target_id, r_idx, -1);
+    addend = uimg_get(img.reloc_addend, r_idx, 0);
+    taddr = if tkind == target_local_atom() {
+      if tid < 0 || tid >= img.atom_count then -1 else host.base_addr
+        + 4096
+        + uimg_get(img.atom_offset, tid, 0)
+    } else if tkind == target_host_rt() { host_rt_sym_addr(host, tid) } else { -1 };
+    if taddr < 0 { RelocEval(ok: false, err: uimg_err_reloc_target(), value: 0) } else {
+      site = host.base_addr + 4096 + uimg_get(img.atom_offset, atom_id, 0) + roff;
+      if rkind == reloc_x86_pc32() {
+        disp = taddr + addend - (site + 4);
+        if disp < -2147483648 || disp > 2147483647 then RelocEval(
+          ok: false,
+          err: uimg_err_reloc_range(),
+          value: 0,
+        ) else RelocEval(ok: true, err: uimg_ok(), value: disp)
+      } else if rkind == reloc_arm_call26() {
+        disp = taddr + addend - site;
+        if disp < -134217728 || disp > 134217724 || disp mod 4 != 0 then RelocEval(
+          ok: false,
+          err: uimg_err_reloc_range(),
+          value: 0,
+        ) else RelocEval(ok: true, err: uimg_ok(), value: disp div 4)
+      } else { RelocEval(ok: true, err: uimg_ok(), value: taddr + addend) }
     }
-};
+  }
+}
 
-uimg_validate_host(host: HostBaseImage) -> int =
-    if host.magic != host_magic() {
-        uimg_err_magic()
-    } else if host.abi_version != uimg_abi_v1() {
-        uimg_err_abi()
-    } else if host.compiler_sym_count != 0
-        || host.rt_sym_count != 20
-        || host.base_addr <= 0
-        || (host.base_addr mod 4096) != 0
-        || host.code_region_size <= 0
-        || host.data_region_size < 0
-    {
-        uimg_err_host()
-    } else {
-        uimg_ok()
-    };
+uimg_validate_host(host: HostBaseImage) -> int = if host.magic != host_magic() {
+  uimg_err_magic()
+} else if host.abi_version != uimg_abi_v1() { uimg_err_abi() } else if host.compiler_sym_count != 0
+  || host.rt_sym_count != 20
+  || host.base_addr <= 0
+  || host.base_addr mod 4096 != 0
+  || host.code_region_size <= 0
+  || host.data_region_size < 0 { uimg_err_host() } else { uimg_ok() };
 
 uimg_validate_reloc_range(
-    img: UnitImage, host: HostBaseImage, a: int, cur_size: int, r0: int, r_end: int,
+  img: UnitImage,
+  host: HostBaseImage,
+  a: int,
+  cur_size: int,
+  r0: int,
+  r_end: int,
 ) -> int = loop {
-    initial r = r0;
-    initial err = uimg_ok();
-    while r < r_end && err == uimg_ok();
-    local ev = uimg_eval_reloc(img, host, a, r, cur_size);
-    err' = if !ev.ok { ev.err } else { uimg_ok() };
-    r' = r + 1;
+  initial .r = r0;
+  initial .err = uimg_ok();
+  while r < r_end && err == uimg_ok();
+  ev = uimg_eval_reloc(img, host, a, r, cur_size);
+  err' = if !ev.ok then ev.err else uimg_ok();
+  r' = r + 1;
 }.err;
 
 uimg_validate_atoms(img: UnitImage, host: HostBaseImage, a0: int, prev_end0: int) -> int = loop {
-    initial a = a0;
-    initial prev_end = prev_end0;
-    initial err = uimg_ok();
-    while a < img.atom_count && err == uimg_ok();
-    local off = uimg_get(img.atom_offset, a, -1);
-    local sz = uimg_get(img.atom_size, a, 0);
-    local cap = uimg_get(img.atom_cap, a, 0);
-    local k = uimg_get(img.atom_kind, a, 0);
-    local r0 = uimg_get(img.atom_reloc_off, a, -1);
-    local r1 = uimg_get(img.atom_reloc_off, a + 1, -1);
-    err' = if k < atom_kind_code() || k > atom_kind_data()
-        || sz <= 0 || cap < sz || off < 0 || off + cap > host.code_region_size
-    {
-        uimg_err_atom_bounds()
-    } else if off < prev_end {
-        uimg_err_atom_overlap()
-    } else if r0 < 0 || r1 < r0 || r1 > img.reloc_count {
-        uimg_err_csr()
-    } else {
-        uimg_validate_reloc_range(img, host, a, sz, r0, r1)
-    };
-    prev_end' = off + cap;
-    a' = a + 1;
+  initial .a = a0;
+  initial .prev_end = prev_end0;
+  initial .err = uimg_ok();
+  while a < img.atom_count && err == uimg_ok();
+  off = uimg_get(img.atom_offset, a, -1);
+  sz = uimg_get(img.atom_size, a, 0);
+  cap = uimg_get(img.atom_cap, a, 0);
+  k = uimg_get(img.atom_kind, a, 0);
+  r0 = uimg_get(img.atom_reloc_off, a, -1);
+  r1 = uimg_get(img.atom_reloc_off, a + 1, -1);
+  err' = if k < atom_kind_code()
+    || k > atom_kind_data()
+    || sz <= 0
+    || cap < sz
+    || off < 0
+    || off + cap > host.code_region_size { uimg_err_atom_bounds() } else if off < prev_end {
+    uimg_err_atom_overlap()
+  } else if r0 < 0 || r1 < r0 || r1 > img.reloc_count { uimg_err_csr() } else {
+    uimg_validate_reloc_range(img, host, a, sz, r0, r1)
+  };
+  prev_end' = off + cap;
+  a' = a + 1;
 }.err;
 
 /// Validates host ABI, image magic, non-overlapping atom slots, CSR offsets, and every relocation range.
-unit_image_validate(img: UnitImage, host: HostBaseImage) -> int = {
-    local h_err = uimg_validate_host(host);
-    if h_err != uimg_ok() {
-        h_err
-    } else if img.magic != uimg_magic() {
-        uimg_err_magic()
-    } else if img.abi_version != host.abi_version {
-        uimg_err_abi()
-    } else if img.atom_count < 0 || img.reloc_count < 0
-        || img.atom_offset.len != img.atom_count
-        || img.atom_size.len != img.atom_count
-        || img.atom_cap.len != img.atom_count
-        || img.atom_kind.len != img.atom_count
-        || img.atom_hash.len != img.atom_count
-        || img.atom_epoch.len != img.atom_count
-        || img.loc_line.len != img.atom_count
-        || img.loc_col.len != img.atom_count
-        || img.atom_reloc_off.len != img.atom_count + 1
-        || img.reloc_offset.len != img.reloc_count
-        || img.reloc_kind.len != img.reloc_count
-        || img.reloc_target_kind.len != img.reloc_count
-        || img.reloc_target_id.len != img.reloc_count
-        || img.reloc_addend.len != img.reloc_count
-    {
-        uimg_err_dims()
-    } else if uimg_get(img.atom_reloc_off, 0, -1) != 0
-        || uimg_get(img.atom_reloc_off, img.atom_count, -1) != img.reloc_count
-    {
-        uimg_err_csr()
-    } else {
-        uimg_validate_atoms(img, host, 0, 0)
-    }
-};
+unit_image_validate(img: UnitImage, host: HostBaseImage) -> int {
+  h_err = uimg_validate_host(host);
+  if h_err != uimg_ok() { h_err } else if img.magic != uimg_magic() {
+    uimg_err_magic()
+  } else if img.abi_version != host.abi_version { uimg_err_abi() } else if img.atom_count < 0
+    || img.reloc_count < 0
+    || img.atom_offset.len != img.atom_count
+    || img.atom_size.len != img.atom_count
+    || img.atom_cap.len != img.atom_count
+    || img.atom_kind.len != img.atom_count
+    || img.atom_hash.len != img.atom_count
+    || img.atom_epoch.len != img.atom_count
+    || img.loc_line.len != img.atom_count
+    || img.loc_col.len != img.atom_count
+    || img.atom_reloc_off.len != img.atom_count + 1
+    || img.reloc_offset.len != img.reloc_count
+    || img.reloc_kind.len != img.reloc_count
+    || img.reloc_target_kind.len != img.reloc_count
+    || img.reloc_target_id.len != img.reloc_count
+    || img.reloc_addend.len != img.reloc_count { uimg_err_dims() } else if uimg_get(img.atom_reloc_off, 0, -1)
+    != 0
+    || uimg_get(img.atom_reloc_off, img.atom_count, -1) != img.reloc_count { uimg_err_csr() } else {
+    uimg_validate_atoms(img, host, 0, 0)
+  }
+}
 
 // --- 3. Content Hash (Strictly Excludes Out-of-Hash CodeLocations) ---
 /// Hashes atom layout and relocations while strictly excluding `loc_line`/`loc_col` debug metadata.
-unit_image_content_hash(img: UnitImage) -> int = {
-    local lp = loop a {
-        while a < img.atom_count;
-        initial h = uimg_mix(img.unit_id, img.atom_count * 31 + img.reloc_count);
-        local h1 = uimg_mix(h, uimg_get(img.atom_offset, a, 0) * 17 + uimg_get(img.atom_size, a, 0));
-        h' = uimg_mix(h1, uimg_get(img.atom_kind, a, 0) * 7 + uimg_get(img.atom_hash, a, 0));
-    };
-    local lr = loop r {
-        while r < img.reloc_count;
-        initial h = lp.h;
-        local h1 = uimg_mix(
-            h, uimg_get(img.reloc_offset, r, 0) * 13 + uimg_get(img.reloc_kind, r, 0),
-        );
-        local tmix = uimg_get(img.reloc_target_kind, r, 0) * 19
-            + uimg_get(img.reloc_target_id, r, 0) * 3 + uimg_get(img.reloc_addend, r, 0);
-        h' = uimg_mix(h1, tmix);
-    };
-    lr.h
-};
+unit_image_content_hash(img: UnitImage) -> int {
+  lp = loop a {
+    while a < img.atom_count;
+    initial .h = uimg_mix(img.unit_id, img.atom_count * 31 + img.reloc_count);
+    h1 = uimg_mix(h, uimg_get(img.atom_offset, a, 0) * 17 + uimg_get(img.atom_size, a, 0));
+    h' = uimg_mix(h1, uimg_get(img.atom_kind, a, 0) * 7 + uimg_get(img.atom_hash, a, 0));
+  };
+  lr = loop r {
+    while r < img.reloc_count;
+    initial .h = lp.h;
+    h1 = uimg_mix(h, uimg_get(img.reloc_offset, r, 0) * 13 + uimg_get(img.reloc_kind, r, 0));
+    tmix = uimg_get(img.reloc_target_kind, r, 0) * 19
+      + uimg_get(img.reloc_target_id, r, 0) * 3
+      + uimg_get(img.reloc_addend, r, 0);
+    h' = uimg_mix(h1, tmix);
+  };
+  lr.h
+}
 
 /// Updating DWARF/source CodeLocations leaves `unit_image_content_hash` byte-identical.
 unit_image_update_code_loc(
-    img: UnitImage, atom_id: int, new_line: int, new_col: int,
-) -> UnitImage =
-    if atom_id < 0 || atom_id >= img.atom_count {
-        img
-    } else {
-        img with {
-            loc_line = uimg_set(img.loc_line, atom_id, new_line),
-            loc_col = uimg_set(img.loc_col, atom_id, new_col),
-        }
-    };
+  img: UnitImage,
+  atom_id: int,
+  new_line: int,
+  new_col: int,
+) -> UnitImage = if atom_id < 0 || atom_id >= img.atom_count { img } else {
+  img with {
+    loc_line = uimg_set(img.loc_line, atom_id, new_line),
+    loc_col = uimg_set(img.loc_col, atom_id, new_col),
+  }
+};
 
 // --- 4. Single-Function Hot-Patch (O(k + log_32 A), Zero Full Relink, Zero LLD) ---
 uimg_patch_reloc_digest(
-    img: UnitImage, host: HostBaseImage, a: int, new_size: int, r0: int, r_end: int, acc0: int,
-) -> RelocEval = {
-    local lp = loop {
-        initial r = r0;
-        initial acc = acc0;
-        initial err = uimg_ok();
-        while r < r_end && err == uimg_ok();
-        local ev = uimg_eval_reloc(img, host, a, r, new_size);
-        err' = if !ev.ok { ev.err } else { uimg_ok() };
-        acc' = if ev.ok { uimg_mix(acc, ev.value) } else { acc };
-        r' = r + 1;
-    };
-    RelocEval(ok: lp.err == uimg_ok(), err: lp.err, value: if lp.err == uimg_ok() { lp.acc } else { 0 })
-};
+  img: UnitImage,
+  host: HostBaseImage,
+  a: int,
+  new_size: int,
+  r0: int,
+  r_end: int,
+  acc0: int,
+) -> RelocEval {
+  lp = loop {
+    initial .r = r0;
+    initial .acc = acc0;
+    initial .err = uimg_ok();
+    while r < r_end && err == uimg_ok();
+    ev = uimg_eval_reloc(img, host, a, r, new_size);
+    err' = if !ev.ok then ev.err else uimg_ok();
+    acc' = if ev.ok then uimg_mix(acc, ev.value) else acc;
+    r' = r + 1;
+  };
+  RelocEval(ok: lp.err == uimg_ok(), err: lp.err, value: if lp.err == uimg_ok() then lp.acc else 0)
+}
 
-local uimg_patch_fail(img: UnitImage, err: int) -> PatchResult =
-    PatchResult(ok: false, err: err, img: img, patched_relocs: 0, lld_invocations: 0, patch_digest: 0);
+local uimg_patch_fail(img: UnitImage, err: int) -> PatchResult = PatchResult(
+  ok: false,
+  err:,
+  img:,
+  patched_relocs: 0,
+  lld_invocations: 0,
+  patch_digest: 0,
+);
 
 /// Hot-patches one atom in-place (`new_size <= atom_cap`), re-applying only its CSR relocs.
 unit_image_hot_patch(
-    img: UnitImage,
-    host: HostBaseImage,
-    atom_id: int,
-    new_size: int,
-    new_hash: int,
-    new_epoch: int,
-) -> PatchResult = {
-    local h_err = uimg_validate_host(host);
-    if h_err != uimg_ok() {
-        uimg_patch_fail(img, h_err)
-    } else if img.magic != uimg_magic() || img.abi_version != host.abi_version {
-        uimg_patch_fail(img, uimg_err_abi())
-    } else if atom_id < 0 || atom_id >= img.atom_count {
-        uimg_patch_fail(img, uimg_err_oob_atom())
+  img: UnitImage,
+  host: HostBaseImage,
+  atom_id: int,
+  new_size: int,
+  new_hash: int,
+  new_epoch: int,
+) -> PatchResult {
+  h_err = uimg_validate_host(host);
+  if h_err != uimg_ok() { uimg_patch_fail(img, h_err) } else if img.magic != uimg_magic()
+    || img.abi_version != host.abi_version { uimg_patch_fail(img, uimg_err_abi()) } else if atom_id < 0
+    || atom_id >= img.atom_count { uimg_patch_fail(img, uimg_err_oob_atom()) } else {
+    cap = uimg_get(img.atom_cap, atom_id, 0);
+    if new_size <= 0 { uimg_patch_fail(img, uimg_err_atom_bounds()) } else if new_size > cap {
+      uimg_patch_fail(img, uimg_err_slot_overflow())
     } else {
-        local cap = uimg_get(img.atom_cap, atom_id, 0);
-        if new_size <= 0 {
-            uimg_patch_fail(img, uimg_err_atom_bounds())
-        } else if new_size > cap {
-            uimg_patch_fail(img, uimg_err_slot_overflow())
-        } else {
-            local r0 = uimg_get(img.atom_reloc_off, atom_id, -1);
-            local r1 = uimg_get(img.atom_reloc_off, atom_id + 1, -1);
-            if r0 < 0 || r1 < r0 || r1 > img.reloc_count {
-                uimg_patch_fail(img, uimg_err_csr())
-            } else {
-                local rd = uimg_patch_reloc_digest(
-                    img, host, atom_id, new_size, r0, r1, uimg_mix(atom_id, new_hash),
-                );
-                if !rd.ok {
-                    uimg_patch_fail(img, rd.err)
-                } else {
-                    local next_img = img with {
-                        atom_size = uimg_set(img.atom_size, atom_id, new_size),
-                        atom_hash = uimg_set(img.atom_hash, atom_id, new_hash),
-                        atom_epoch = uimg_set(img.atom_epoch, atom_id, new_epoch),
-                    };
-                    PatchResult(
-                        ok: true, err: uimg_ok(), img: next_img, patched_relocs: r1 - r0,
-                        lld_invocations: 0, patch_digest: rd.value,
-                    )
-                }
-            }
+      r0 = uimg_get(img.atom_reloc_off, atom_id, -1);
+      r1 = uimg_get(img.atom_reloc_off, atom_id + 1, -1);
+      if r0 < 0 || r1 < r0 || r1 > img.reloc_count { uimg_patch_fail(img, uimg_err_csr()) } else {
+        rd = uimg_patch_reloc_digest(img, host, atom_id, new_size, r0, r1, uimg_mix(atom_id, new_hash));
+        if !rd.ok { uimg_patch_fail(img, rd.err) } else {
+          next_img = img with {
+            atom_size = uimg_set(img.atom_size, atom_id, new_size),
+            atom_hash = uimg_set(img.atom_hash, atom_id, new_hash),
+            atom_epoch = uimg_set(img.atom_epoch, atom_id, new_epoch),
+          };
+          PatchResult(
+            ok: true,
+            err: uimg_ok(),
+            img: next_img,
+            patched_relocs: r1 - r0,
+            lld_invocations: 0,
+            patch_digest: rd.value,
+          )
         }
+      }
     }
-};
+  }
+}
 
 // --- 5. Prelinked-Host Fast Dev Link (Zero LLD) & O(1) Lookup + O(N) Table Builder ---
 /// Validates and resolves all atoms/relocations against `host` with zero LLD invocations.
-fast_dev_link_manifest(img: UnitImage, host: HostBaseImage) -> FastLinkResult = {
-    local v = unit_image_validate(img, host);
-    if v != uimg_ok() {
-        FastLinkResult(
-            ok: false, err: v, linked_atoms: 0, resolved_relocs: 0,
-            lld_invocations: 0, compiler_syms: host.compiler_sym_count, image_digest: 0,
-        )
-    } else {
-        local lp = loop a {
-            while a < img.atom_count;
-            initial dig = unit_image_content_hash(img);
-            local r0 = uimg_get(img.atom_reloc_off, a, 0);
-            local r1 = uimg_get(img.atom_reloc_off, a + 1, 0);
-            local sz = uimg_get(img.atom_size, a, 0);
-            local rd = uimg_patch_reloc_digest(img, host, a, sz, r0, r1, dig);
-            dig' = rd.value;
-        };
-        FastLinkResult(
-            ok: true,
-            err: uimg_ok(),
-            linked_atoms: img.atom_count,
-            resolved_relocs: img.reloc_count,
-            lld_invocations: 0,
-            compiler_syms: host.compiler_sym_count,
-            image_digest: lp.dig,
-        )
-    }
-};
+fast_dev_link_manifest(img: UnitImage, host: HostBaseImage) -> FastLinkResult {
+  v = unit_image_validate(img, host);
+  if v != uimg_ok() {
+    FastLinkResult(
+      ok: false,
+      err: v,
+      linked_atoms: 0,
+      resolved_relocs: 0,
+      lld_invocations: 0,
+      compiler_syms: host.compiler_sym_count,
+      image_digest: 0,
+    )
+  } else {
+    lp = loop a {
+      while a < img.atom_count;
+      initial .dig = unit_image_content_hash(img);
+      r0 = uimg_get(img.atom_reloc_off, a, 0);
+      r1 = uimg_get(img.atom_reloc_off, a + 1, 0);
+      sz = uimg_get(img.atom_size, a, 0);
+      rd = uimg_patch_reloc_digest(img, host, a, sz, r0, r1, dig);
+      dig' = rd.value;
+    };
+    FastLinkResult(
+      ok: true,
+      err: uimg_ok(),
+      linked_atoms: img.atom_count,
+      resolved_relocs: img.reloc_count,
+      lld_invocations: 0,
+      compiler_syms: host.compiler_sym_count,
+      image_digest: lp.dig,
+    )
+  }
+}
 
 /// O(1) zero-allocation atom address lookup inside the prelinked host patch window.
-unit_image_lookup_atom_addr(img: UnitImage, host: HostBaseImage, atom_id: int) -> int =
-    if atom_id < 0 || atom_id >= img.atom_count {
-        -1
-    } else {
-        host.base_addr + 4096 + uimg_get(img.atom_offset, atom_id, 0)
-    };
+unit_image_lookup_atom_addr(img: UnitImage, host: HostBaseImage, atom_id: int) -> int = if atom_id < 0
+  || atom_id >= img.atom_count then -1 else host.base_addr + 4096 + uimg_get(img.atom_offset, atom_id, 0);
 
 /// O(N) Patchable UnitImage builder (64 B aligned slots, 2 relocations per atom: 1 local + 1 host rt).
-unit_image_build_table(n_atoms: int) -> UnitImage = {
-    local n = if n_atoms < 1 { 1 } else { n_atoms };
-    local lp = loop a {
-        while a < n;
-        initial off: [int] = [];
-        initial sz: [int] = [];
-        initial cap: [int] = [];
-        initial kind: [int] = [];
-        initial hash: [int] = [];
-        initial ep: [int] = [];
-        initial line: [int] = [];
-        initial col: [int] = [];
-        initial roff_csr: [int] = [0];
-        initial roff: [int] = [];
-        initial rkind: [int] = [];
-        initial rtk: [int] = [];
-        initial rtid: [int] = [];
-        initial radd: [int] = [];
-        local next_a = if a + 1 < n { a + 1 } else { 0 };
-        off' = off.push(a * 64);
-        sz' = sz.push(48);
-        cap' = cap.push(64);
-        kind' = kind.push(atom_kind_code());
-        hash' = hash.push(uimg_mix(a + 1, 7919));
-        ep' = ep.push(1);
-        line' = line.push(a * 10 + 1);
-        col' = col.push(1);
-        roff_csr' = roff_csr.push((a + 1) * 2);
-        roff' = roff.push(8).push(24);
-        rkind' = rkind.push(reloc_x86_pc32()).push(reloc_x86_pc32());
-        rtk' = rtk.push(target_local_atom()).push(target_host_rt());
-        rtid' = rtid.push(next_a).push(a mod 20);
-        radd' = radd.push(0).push(0);
-    };
-    UnitImage(
-        magic: uimg_magic(),
-        abi_version: uimg_abi_v1(),
-        unit_id: 0,
-        atom_count: n,
-        reloc_count: n * 2,
-        atom_offset: lp.off,
-        atom_size: lp.sz,
-        atom_cap: lp.cap,
-        atom_kind: lp.kind,
-        atom_hash: lp.hash,
-        atom_epoch: lp.ep,
-        loc_line: lp.line,
-        loc_col: lp.col,
-        atom_reloc_off: lp.roff_csr,
-        reloc_offset: lp.roff,
-        reloc_kind: lp.rkind,
-        reloc_target_kind: lp.rtk,
-        reloc_target_id: lp.rtid,
-        reloc_addend: lp.radd,
-    )
-};
+unit_image_build_table(n_atoms: int) -> UnitImage {
+  n = if n_atoms < 1 then 1 else n_atoms;
+  lp = loop a {
+    while a < n;
+    initial .off: [int] = [];
+    initial .sz: [int] = [];
+    initial .cap: [int] = [];
+    initial .kind: [int] = [];
+    initial .hash: [int] = [];
+    initial .ep: [int] = [];
+    initial .line: [int] = [];
+    initial .col: [int] = [];
+    initial .roff_csr: [int] = [0];
+    initial .roff: [int] = [];
+    initial .rkind: [int] = [];
+    initial .rtk: [int] = [];
+    initial .rtid: [int] = [];
+    initial .radd: [int] = [];
+    next_a = if a + 1 < n then a + 1 else 0;
+    off' = off.push(a * 64);
+    sz' = sz.push(48);
+    cap' = cap.push(64);
+    kind' = kind.push(atom_kind_code());
+    hash' = hash.push(uimg_mix(a + 1, 7919));
+    ep' = ep.push(1);
+    line' = line.push(a * 10 + 1);
+    col' = col.push(1);
+    roff_csr' = roff_csr.push((a + 1) * 2);
+    roff' = roff.push(8).push(24);
+    rkind' = rkind.push(reloc_x86_pc32()).push(reloc_x86_pc32());
+    rtk' = rtk.push(target_local_atom()).push(target_host_rt());
+    rtid' = rtid.push(next_a).push(a mod 20);
+    radd' = radd.push(0).push(0);
+  };
+  UnitImage(
+    magic: uimg_magic(),
+    abi_version: uimg_abi_v1(),
+    unit_id: 0,
+    atom_count: n,
+    reloc_count: n * 2,
+    atom_offset: lp.off,
+    atom_size: lp.sz,
+    atom_cap: lp.cap,
+    atom_kind: lp.kind,
+    atom_hash: lp.hash,
+    atom_epoch: lp.ep,
+    loc_line: lp.line,
+    loc_col: lp.col,
+    atom_reloc_off: lp.roff_csr,
+    reloc_offset: lp.roff,
+    reloc_kind: lp.rkind,
+    reloc_target_kind: lp.rtk,
+    reloc_target_id: lp.rtid,
+    reloc_addend: lp.radd,
+  )
+}

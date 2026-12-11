@@ -12,8 +12,8 @@ use std::fs;
 use std::path::Path;
 
 use zed_driver::{
-    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source,
-    verify_differential,
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, verify_differential_with_mode,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -27,13 +27,19 @@ fn load_zed(rel: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn assert_4way(tag: &str, src: &str, expected: &str) -> TestRes {
-    let unit = compile_source(&format!("{tag}.zed"), src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        &format!("{tag}.zed"),
+        src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "[{tag}] compile errors:\n{}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -78,13 +84,13 @@ main() -> (Utf8String, Utf8String, Utf8String, Utf8String) = (
 
 const NAN_UTF8_DRV: &str = r#"
 local nan_lbl_json(bs: [int]) -> Utf8String = {
-    local z = NanF64Bits(hi: 0, lo: 0);
-    local rec = NanOriginRecord(
+    z = NanF64Bits(hi: 0, lo: 0);
+    rec = NanOriginRecord(
         recorded: true, event_class: nan_class_nan(), stage_id: 1,
         op_kind: nan_op_div(), span_line: 1, span_col: 1,
         in_a_bits: z, in_b_bits: z, out_bits: z, stage_label_bytes: bs,
     );
-    local none = NanOriginRecord(
+    none = NanOriginRecord(
         recorded: false, event_class: 0, stage_id: 0, op_kind: 0,
         span_line: 0, span_col: 0, in_a_bits: z, in_b_bits: z, out_bits: z,
         stage_label_bytes: [],
@@ -125,7 +131,12 @@ fn json_escapers_preserve_utf8_and_escape_control_across_all_4_modules() -> Test
     )?;
 
     let nan_full = format!("{nan}\n\n{NAN_UTF8_DRV}\n");
-    let rep = verify_differential("r9_a17_nan_utf8_exact", &nan_full, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        "r9_a17_nan_utf8_exact",
+        &nan_full,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -144,22 +155,22 @@ fn evals_partial_corpus_and_semantic_diff_noncommutative() -> TestRes {
 
     let driver = r#"
 main() -> (int, int, bool) = {
-    local sub5 = evals_build_31_corpus_run(31).slice(0, 5);
-    local sc = evals_score_corpus(sub5, 3);
+    sub5 = evals_build_31_corpus_run(31).slice(0, 5);
+    sc = evals_score_corpus(sub5, 3);
 
     // Non-commutative subtraction: sub(param, const 31) vs sub(const 31, param).
-    local g_a = [
+    g_a = [
         AlphaIrNode(kind: 2, op: 0, imm: 0, in0: -1, in1: -1),
         AlphaIrNode(kind: 1, op: 0, imm: 31, in0: -1, in1: -1),
         AlphaIrNode(kind: 3, op: 2, imm: 0, in0: 0, in1: 1),
     ];
-    local g_b = [
+    g_b = [
         AlphaIrNode(kind: 2, op: 0, imm: 0, in0: -1, in1: -1),
         AlphaIrNode(kind: 1, op: 0, imm: 31, in0: -1, in1: -1),
         AlphaIrNode(kind: 3, op: 2, imm: 0, in0: 1, in1: 0),
     ];
-    local da = sdiff_alpha_unit_digest(g_a, 2, 1);
-    local db = sdiff_alpha_unit_digest(g_b, 2, 1);
+    da = sdiff_alpha_unit_digest(g_a, 2, 1);
+    db = sdiff_alpha_unit_digest(g_b, 2, 1);
     (sc.total_tasks, sc.pass_at_1_bps, da != db)
 };
 "#;

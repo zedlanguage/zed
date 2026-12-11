@@ -1,494 +1,496 @@
-// Reactive playground engine (`zed/tooling/reactive_playground.zed`, `PortCaps = []`;
-// implements `design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md`).
-// Runs O(V + E) 5-tier stratum/taint partitioning, radix-sorted Rule 1..5 profile planning,
-// O(c log c * log_32 N) incremental wave cutoff, and a fresh batch oracle proving bit-exact parity.
-
-// Node opcodes:
-//  0=Const(imm), 1=InitInput(imm), 2=LoopVar(imm), 3=WaveInput(imm),
-//  4=Add(a0,a1), 5=Sub(a0,a1), 6=Mul(a0,a1), 7=Div(a0,a1)[fallible], 8=Mod(a0,a1)[fallible],
-//  9=Threshold(a0,imm)[narrow], 10=Bucket(a0,imm)[narrow], 11=LutMix(a0,imm)[finite-dom LUT],
-//  12=SecretOp(a0,a1)[@cryptosafe], 13=EffectRead(imm)[impure]
-// Flag bits: 1=SECRET, 2=IMPURE, 4=UNTRUSTED, 8=NARROW_WAIST, 16=TOTAL, 32=LAZY_GUARD
+//! Reactive playground engine ([PgState], [pg_init_state], [pg_eval_wave], [pg_eval_batch],
+//! `zed/tooling/reactive_playground.zed`, `PortCaps = []`; implements
+//! `design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md`). Runs O(V + E) 5-tier
+//! stratum/taint partitioning, radix-sorted Rule 1..5 planning, and O(c log c * log_32 N) wave cutoff.
 
 struct PgState {
-    status: int, profile_id: int, n: int,
-    ops: Vec(int), a0: Vec(int), a1: Vec(int), imm: Vec(int),
-    strata: Vec(int), actions: Vec(int), adj_off: Vec(int), adj_to: Vec(int),
-    values: Vec(int), errs: Vec(int), mark_epoch: Vec(int), epoch: int,
-    lut_bytes_used: int, memo_bytes_used: int, untrusted_memo_used: int,
-    fold_count: int, lut_count: int, hoist_count: int, memo_count: int, inline_count: int,
-    last_eval_count: int, last_cutoff_hits: int,
+  status: int,
+  profile_id: int,
+  n: int,
+  ops: Vec(int),
+  a0: Vec(int),
+  a1: Vec(int),
+  imm: Vec(int),
+  strata: Vec(int),
+  actions: Vec(int),
+  adj_off: Vec(int),
+  adj_to: Vec(int),
+  values: Vec(int),
+  errs: Vec(int),
+  mark_epoch: Vec(int),
+  epoch: int,
+  lut_bytes_used: int,
+  memo_bytes_used: int,
+  untrusted_memo_used: int,
+  fold_count: int,
+  lut_count: int,
+  hoist_count: int,
+  memo_count: int,
+  inline_count: int,
+  last_eval_count: int,
+  last_cutoff_hits: int,
 }
+
+local struct PgIn { o: [int], a: [int], b: [int], v: [int], f: [int], c: [int], s: [int], d: [int], m: [int] }
 
 local pg_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
+
 local pg_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
-local pg_fill(n: int, val: int) -> Vec(int) =
-    loop i { while i < n; initial out: Vec(int) = []; out' = out.push(val); }.out;
 
-local pg_has_a0(op: int) -> bool = op >= 4 && op <= 12;
-local pg_has_a1(op: int) -> bool = (op >= 4 && op <= 8) || op == 12;
-local pg_is_fallible(op: int) -> bool = op == 7 || op == 8;
-local pg_has_flag(f: int, bit: int) -> bool = bitAnd(f, bit) != 0;
+local pg_fill(n: int, val: int) -> Vec(int) = for i in 0..<n { val };
 
-local pg_prof_work(id: int) -> int =
-    if id == 0 { 100000 } else if id == 1 { 10000000 } else if id == 2 { 100000000 } else { 500000 };
-local pg_prof_cw(id: int) -> int =
-    if id == 0 { 4 } else if id == 1 { 2 } else if id == 2 { 1 } else { 3 };
-local pg_prof_lut(id: int) -> int =
-    if id == 0 { 4096 } else if id == 1 { 65536 } else if id == 2 { 1048576 } else { 32768 };
-local pg_prof_codew(id: int) -> int =
-    if id == 0 { 16 } else if id == 1 { 4 } else if id == 2 { 1 } else { 8 };
-local pg_prof_memo(id: int) -> int =
-    if id == 0 { 0 } else if id == 1 { 4194304 } else if id == 2 { 67108864 } else { 16777216 };
-local pg_prof_memw(id: int) -> int =
-    if id == 0 { 1000000000 } else if id == 1 { 2 } else { 1 };
-local pg_prof_untrusted(id: int) -> int =
-    if id == 0 { 0 } else if id == 1 { 4096 } else if id == 2 { 16384 } else { 1024 };
+local pg_prof(id: int) -> (int, int, int, int, int, int, int) = if id == 0 {
+  (100000, 4, 4096, 16, 0, 1000000000, 0)
+} else if id == 1 { (10000000, 2, 65536, 4, 4194304, 2, 4096) } else if id == 2 {
+  (100000000, 1, 1048576, 1, 67108864, 1, 16384)
+} else { (500000, 3, 32768, 8, 16777216, 1, 1024) };
 
 local pg_empty_state(status: int) -> PgState {
-    local z: Vec(int) = [];
-    PgState(
-        status: status, profile_id: -1, n: 0, ops: z, a0: z, a1: z, imm: z, strata: z, actions: z,
-        adj_off: z, adj_to: z, values: z, errs: z, mark_epoch: z, epoch: 0, lut_bytes_used: 0,
-        memo_bytes_used: 0, untrusted_memo_used: 0, fold_count: 0, lut_count: 0, hoist_count: 0,
-        memo_count: 0, inline_count: 0, last_eval_count: 0, last_cutoff_hits: 0,
-    )
+  z: Vec(int) = [];
+  PgState(
+    status:,
+    profile_id: -1,
+    n: 0,
+    ops: z,
+    a0: z,
+    a1: z,
+    imm: z,
+    strata: z,
+    actions: z,
+    adj_off: z,
+    adj_to: z,
+    values: z,
+    errs: z,
+    mark_epoch: z,
+    epoch: 0,
+    lut_bytes_used: 0,
+    memo_bytes_used: 0,
+    untrusted_memo_used: 0,
+    fold_count: 0,
+    lut_count: 0,
+    hoist_count: 0,
+    memo_count: 0,
+    inline_count: 0,
+    last_eval_count: 0,
+    last_cutoff_hits: 0,
+  )
 }
 
-local pg_eval_val(op: int, v0: int, v1: int, im: int) -> int =
-    if op <= 3 || op == 13 { im }
-    else if op == 4 { v0 + v1 }
-    else if op == 5 { v0 - v1 }
-    else if op == 6 { v0 * v1 }
-    else if op == 7 { (v0 div v1) else #divByZero -> 0 }
-    else if op == 8 { (v0 mod v1) else #divByZero -> 0 }
-    else if op == 9 { if v0 > im { 1 } else { 0 } }
-    else if op == 10 { v0 div (if im <= 0 { 1 } else { im }) }
-    else if op == 11 { ((v0 * v0) + (im * 17)) mod 997 }
-    else { bitXor(v0, v1) + 7 };
+local pg_eval_val(op: int, v0: int, v1: int, im: int) -> int = if op <= 3 || op == 13 { im } else if op == 4 {
+  v0 + v1
+} else if op == 5 { v0 - v1 } else if op == 6 { v0 * v1 } else if op == 7 {
+  v0 div v1 else #divByZero -> 0
+} else if op == 8 { v0 mod v1 else #divByZero -> 0 } else if op == 9 { if v0 > im then 1 else 0 } else if op
+  == 10 { v0 div if im <= 0 { 1 } else { im } } else if op == 11 { (v0 * v0 + im * 17) mod 997 } else {
+  bitXor(v0, v1) + 7
+};
 
-local pg_eval_err(op: int, e0: int, v1: int, e1: int) -> int =
-    if op <= 3 || op == 13 { 0 }
-    else if pg_has_a1(op) {
-        if e0 != 0 || e1 != 0 || (pg_is_fallible(op) && v1 == 0) { 1 } else { 0 }
-    } else if e0 != 0 { 1 } else { 0 };
+local pg_eval_err(op: int, e0: int, v1: int, e1: int) -> int = if op <= 3 || op == 13 { 0 } else if op >= 4
+  && op <= 8
+  || op == 12 { if e0 != 0 || e1 != 0 || (op == 7 || op == 8) && v1 == 0 then 1 else 0 } else if e0 != 0 {
+  1
+} else { 0 };
 
 // O(M) 3-pass base-256 LSD radix sort in descending `(density, node_id)` order.
-local pg_radix_sort_cands(cands: Vec(int), inv_keys: Vec(int)) -> Vec(int) {
-    local m = cands.len;
-    if m <= 1 {
-        cands
-    } else {
-        // Reverse first so stability breaks equal-density ties by descending `node_id` (§4 Rule 4.4).
-        local rev = loop i {
-            while i < m;
-            initial rc: Vec(int) = [];
-            initial rk: Vec(int) = [];
-            rc' = rc.push(pg_get(cands, m - 1 - i, 0));
-            rk' = rk.push(pg_get(inv_keys, m - 1 - i, 0));
-        };
-        loop pass {
-            while pass < 3;
-            initial cur_c = rev.rc;
-            initial cur_k = rev.rk;
-            local shift = pass * 8;
-            local cnt = loop i {
-                while i < m;
-                initial b = pg_fill(256, 0);
-                local d = bitAnd(shr(pg_get(cur_k, i, 0), shift), 255);
-                b' = pg_set(b, d, pg_get(b, d, 0) + 1);
-            }.b;
-            local pref = loop b {
-                while b < 256;
-                initial off = pg_fill(256, 0);
-                initial sum = 0;
-                off' = pg_set(off, b, sum);
-                sum' = sum + pg_get(cnt, b, 0);
-            }.off;
-            local sc = loop i {
-                while i < m;
-                initial out_c = pg_fill(m, 0);
-                initial out_k = pg_fill(m, 0);
-                initial pos = pref;
-                local k = pg_get(cur_k, i, 0);
-                local d = bitAnd(shr(k, shift), 255);
-                local p = pg_get(pos, d, 0);
-                out_c' = pg_set(out_c, p, pg_get(cur_c, i, 0));
-                out_k' = pg_set(out_k, p, k);
-                pos' = pg_set(pos, d, p + 1);
-            };
-            cur_c' = sc.out_c;
-            cur_k' = sc.out_k;
-        }.cur_c
-    }
+local pg_radix_sort_cands(cands: Vec(int), inv_keys: Vec(int)) -> Vec(int) = if cands.len <= 1 {
+  cands
+} else {
+  m = cands.len;
+  loop pass {
+    while pass < 3;
+    initial .cur_c = for i in 0..<m { pg_get(cands, m - 1 - i, 0) };
+    initial cur_k = for i in 0..<m { pg_get(inv_keys, m - 1 - i, 0) };
+    cnt = loop i {
+      while i < m;
+      initial .b = pg_fill(256, 0);
+      d = bitAnd(shr(pg_get(cur_k, i, 0), pass * 8), 255);
+      b' = pg_set(b, d, pg_get(b, d, 0) + 1);
+    }.b;
+    pref = loop b {
+      while b < 256;
+      initial .off = pg_fill(256, 0);
+      initial sum = 0;
+      off' = pg_set(off, b, sum);
+      sum' = sum + pg_get(cnt, b, 0);
+    }.off;
+    sc = loop i {
+      while i < m;
+      initial .oc = pg_fill(m, 0);
+      initial .ok = pg_fill(m, 0);
+      initial pos = pref;
+      k = pg_get(cur_k, i, 0);
+      d = bitAnd(shr(k, pass * 8), 255);
+      p = pg_get(pos, d, 0);
+      oc' = pg_set(oc, p, pg_get(cur_c, i, 0));
+      ok' = pg_set(ok, p, k);
+      pos' = pg_set(pos, d, p + 1);
+    };
+    cur_c' = sc.oc;
+    cur_k' = sc.ok;
+  }.cur_c
+};
+
+local pg_pass1(n: int, g: PgIn) -> (int, [int], [int], [int], [int], [int]) {
+  lp = loop i {
+    while i < n;
+    initial .ok = 1;
+    initial .st: [int] = [];
+    initial .sc: [int] = [];
+    initial .deg = pg_fill(n, 0);
+    initial .vs: [int] = [];
+    initial .es: [int] = [];
+    op = pg_get(g.o, i, -1);
+    u0 = pg_get(g.a, i, -1);
+    u1 = pg_get(g.b, i, -1);
+    fl = pg_get(g.f, i, 0);
+    h0 = op >= 4 && op <= 12;
+    h1 = op >= 4 && op <= 8 || op == 12;
+    bad = op < 0
+      || op > 13
+      || min(min(pg_get(g.c, i, -1), pg_get(g.s, i, -1)), min(pg_get(g.d, i, -1), pg_get(g.m, i, -1))) < 0
+      || h0 && (u0 < 0 || u0 >= i)
+      || h1 && (u1 < 0 || u1 >= i);
+    o0 = h0 && u0 >= 0 && u0 < i;
+    o1 = h1 && u1 >= 0 && u1 < i;
+    is_s = if op == 12
+      || bitAnd(fl, 1) != 0
+      || o0 && pg_get(sc, u0, 0) != 0
+      || o1 && pg_get(sc, u1, 0) != 0 then 1 else 0;
+    bs = if is_s != 0 || op == 13 || bitAnd(fl, 2) != 0 { 4 } else if op <= 3 { op } else { 0 };
+    d1 = if !bad && h0 then pg_set(deg, u0, pg_get(deg, u0, 0) + 1) else deg;
+    v1 = if o1 then pg_get(vs, u1, 0) else 0;
+    ok' = if bad then 0 else ok;
+    st' = st.push(max(bs, max(if o0 then pg_get(st, u0, 0) else 0, if o1 then pg_get(st, u1, 0) else 0)));
+    sc' = sc.push(is_s);
+    deg' = if !bad && h1 && u1 != u0 then pg_set(d1, u1, pg_get(d1, u1, 0) + 1) else d1;
+    vs' = vs.push(
+      if bad then 0 else pg_eval_val(op, if o0 then pg_get(vs, u0, 0) else 0, v1, pg_get(g.v, i, 0)),
+    );
+    es' = es.push(
+      if bad then 0 else pg_eval_err(
+        op,
+        if o0 then pg_get(es, u0, 0) else 0,
+        v1,
+        if o1 then pg_get(es, u1, 0) else 0,
+      ),
+    );
+  };
+  (lp.ok, lp.st, lp.sc, lp.deg, lp.vs, lp.es)
 }
 
-/// Validates DAG, propagates ChangeStratum + `#secret` taint, builds CSR edges, plans Rules 1..5,
-/// and executes initial batch evaluation in strictly O(V + E) work.
+local pg_build_csr_ds(n: int, g: PgIn, deg: [int]) -> ([int], [int], [int]) {
+  ps = loop i {
+    while i < n;
+    initial .off: [int] = [0];
+    initial .sum = 0;
+    off' = off.push(sum + pg_get(deg, i, 0));
+    sum' = sum + pg_get(deg, i, 0);
+  };
+  to = loop i {
+    while i < n;
+    initial cur = ps.off;
+    initial .to = pg_fill(ps.sum, 0);
+    op = pg_get(g.o, i, 0);
+    u0 = pg_get(g.a, i, 0);
+    u1 = pg_get(g.b, i, 0);
+    t1 = if op >= 4 && op <= 12 then pg_set(to, pg_get(cur, u0, 0), i) else to;
+    c1 = if op >= 4 && op <= 12 then pg_set(cur, u0, pg_get(cur, u0, 0) + 1) else cur;
+    h1 = (op >= 4 && op <= 8 || op == 12) && u1 != u0;
+    to' = if h1 then pg_set(t1, pg_get(c1, u1, 0), i) else t1;
+    cur' = if h1 then pg_set(c1, u1, pg_get(c1, u1, 0) + 1) else c1;
+  }.to;
+  ds = loop k {
+    while k < n;
+    initial .cost = pg_fill(n, 0);
+    i = n - 1 - k;
+    lo = pg_get(ps.off, i, 0);
+    cost' = pg_set(
+      cost,
+      i,
+      loop e {
+        while e < pg_get(ps.off, i + 1, lo) - lo;
+        initial .acc = pg_get(g.c, i, 0);
+        acc' = min(acc + pg_get(cost, pg_get(to, lo + e, 0), 0), 1000000);
+      }.acc,
+    );
+  }.cost;
+  (ps.off, to, ds)
+}
+
+local type PgPlan = ([int], int, int, int, int, int, int, int);
+
+local pg_plan_all(n: int, pid: int, rx: bool, g: PgIn, strata: [int], sec: [int], ds: [int]) -> PgPlan {
+  (w0, cw, l0, codew, memo_cap, memw, unt_cap) = pg_prof(pid);
+  lp = loop i {
+    while i < n;
+    initial .acts = pg_fill(n, 5);
+    initial rem_w = w0;
+    initial rem_l = l0;
+    initial .lut_b = 0;
+    initial .cf = 0;
+    initial .cl = 0;
+    initial .ch = 0;
+    initial .mi: [int] = [];
+    initial .mk: [int] = [];
+    op = pg_get(g.o, i, 0);
+    st = pg_get(strata, i, 4);
+    fl = pg_get(g.f, i, 0);
+    ce = pg_get(g.c, i, 0);
+    sv = pg_get(g.s, i, 0);
+    dk = pg_get(g.d, i, 0);
+    mt = pg_get(g.m, i, 0);
+    clean = pg_get(sec, i, 0) == 0 && op != 13 && bitAnd(fl, 2) == 0;
+    eb = max(sv, 8);
+    r1 = st == 0 && clean && ce <= 64 && sv <= 16;
+    ln = if r1 || !clean || ce <= 0 || sv <= 0 { -1 } else if st == 0 {
+      if ce <= rem_w && sv <= rem_l && 100 * (ce - 2) > cw * ce + codew * max(sv - 16, 0) then sv else -1
+    } else if dk > 0 && st < 4 && dk * ce <= rem_w && dk * eb <= rem_l && 100 * (ce - 4) > codew * dk * eb {
+      dk * eb
+    } else { -1 };
+    r3 = !r1
+      && ln <= 0
+      && (st == 1 || st == 2)
+      && clean
+      && ce > 0
+      && (op != 7 && op != 8 || bitAnd(fl, 48) != 0 || mt >= 1)
+      && (sv <= 32 && mt >= 2 || max(mt - 1, 1) * ce > 4 + memw * sv);
+    net = 1500 * (ce - 16)
+      + if bitAnd(fl, 8) != 0 || op == 9 || op == 10 { 1500 * pg_get(ds, i, ce) } else { 0 }
+      - 100 * (24 + memw * (32 + eb));
+    r4 = !r1 && ln <= 0 && !r3 && rx && memo_cap > 0 && st == 3 && op != 3 && clean && ce >= 48 && net > 0;
+    acts' = if r1 { pg_set(acts, i, 0) } else if ln > 0 { pg_set(acts, i, 1) } else if r3 {
+      pg_set(acts, i, if st == 1 then 2 else 3)
+    } else { acts };
+    rem_w' = if ln > 0 then rem_w - if st == 0 { ce } else { dk * ce } else rem_w;
+    rem_l' = if ln > 0 then rem_l - ln else rem_l;
+    lut_b' = if ln > 0 then lut_b + ln else lut_b;
+    cf' = cf + if r1 { 1 } else { 0 };
+    cl' = cl + if ln > 0 { 1 } else { 0 };
+    ch' = ch + if r3 { 1 } else { 0 };
+    mi' = if r4 then mi.push(i) else mi;
+    mk' = if r4 then mk.push(1048575 - min(max(net div 100 * 16 div (32 + eb), 1), 1048575)) else mk;
+  };
+  sm = pg_radix_sort_cands(lp.mi, lp.mk);
+  r4 = loop k {
+    while k < sm.len;
+    initial .acts = lp.acts;
+    initial .mb = 0;
+    initial .mc = 0;
+    initial .uc = 0;
+    id = pg_get(sm, k, 0);
+    se = 32 + max(pg_get(g.s, id, 8), 8);
+    unt = bitAnd(pg_get(g.f, id, 0), 4) != 0;
+    fits = mb + se <= memo_cap && (!unt || uc < unt_cap);
+    acts' = if fits then pg_set(acts, id, 4) else acts;
+    mb' = if fits then mb + se else mb;
+    mc' = if fits then mc + 1 else mc;
+    uc' = if fits && unt then uc + 1 else uc;
+  };
+  (r4.acts, lp.lut_b, r4.mb, r4.uc, lp.cf, lp.cl, lp.ch, r4.mc)
+}
+
+/// Validates DAG, propagates ChangeStratum + `#secret` taint, builds CSR edges, plans Rules 1..5, and
+/// executes initial batch evaluation in strictly O(V + E) work, returning a [PgState].
 pg_init_state(
-    profile_id: int, reactive_on: bool, ops: Vec(int), a0: Vec(int), a1: Vec(int),
-    imm: Vec(int), flags: Vec(int), c_eval: Vec(int), s_val: Vec(int),
-    dom_k: Vec(int), min_trips: Vec(int),
+  profile_id: int,
+  reactive_on: bool,
+  ops: Vec(int),
+  a0: Vec(int),
+  a1: Vec(int),
+  imm: Vec(int),
+  flags: Vec(int),
+  c_eval: Vec(int),
+  s_val: Vec(int),
+  dom_k: Vec(int),
+  min_trips: Vec(int),
 ) -> PgState {
-    local n = ops.len;
-    if profile_id < 0 || profile_id > 3 || n < 1 || a0.len != n || a1.len != n || imm.len != n
-        || flags.len != n || c_eval.len != n || s_val.len != n || dom_k.len != n
-        || min_trips.len != n
-    {
-        pg_empty_state(-1)
-    } else {
-        // Pass 1 (O(V)): validate DAG, propagate 5-tier strata & secret taint, degrees, values.
-        local p1 = loop i {
-            while i < n;
-            initial ok = 1; initial strata: Vec(int) = []; initial sec: Vec(int) = [];
-            initial deg = pg_fill(n, 0); initial vals: Vec(int) = []; initial errs: Vec(int) = [];
-            local op = pg_get(ops, i, -1); local u0 = pg_get(a0, i, -1);
-            local u1 = pg_get(a1, i, -1); local im = pg_get(imm, i, 0);
-            local fl = pg_get(flags, i, 0); local ce = pg_get(c_eval, i, -1);
-            local sv = pg_get(s_val, i, -1); local dk = pg_get(dom_k, i, -1);
-            local mt = pg_get(min_trips, i, -1);
-            local ha0 = pg_has_a0(op); local ha1 = pg_has_a1(op);
-            local bad = op < 0 || op > 13 || ce < 0 || sv < 0 || dk < 0 || mt < 0
-                || (ha0 && (u0 < 0 || u0 >= i)) || (ha1 && (u1 < 0 || u1 >= i));
-            local s0 = if ha0 && u0 >= 0 && u0 < i { pg_get(strata, u0, 0) } else { 0 };
-            local s1 = if ha1 && u1 >= 0 && u1 < i { pg_get(strata, u1, 0) } else { 0 };
-            local sc0 = if ha0 && u0 >= 0 && u0 < i { pg_get(sec, u0, 0) } else { 0 };
-            local sc1 = if ha1 && u1 >= 0 && u1 < i { pg_get(sec, u1, 0) } else { 0 };
-            local is_sec = if op == 12 || pg_has_flag(fl, 1) || sc0 != 0 || sc1 != 0 {
-                1
-            } else { 0 };
-            local is_imp = op == 13 || pg_has_flag(fl, 2);
-            local base_s = if is_sec != 0 || is_imp { 4 } else if op <= 3 { op } else { 0 };
-            local j0 = if base_s >= s0 { base_s } else { s0 };
-            local st = if j0 >= s1 { j0 } else { s1 };
-            local d1 = if !bad && ha0 { pg_set(deg, u0, pg_get(deg, u0, 0) + 1) } else { deg };
-            local d2 = if !bad && ha1 && u1 != u0 {
-                pg_set(d1, u1, pg_get(d1, u1, 0) + 1)
-            } else { d1 };
-            local v0 = if ha0 && u0 >= 0 && u0 < i { pg_get(vals, u0, 0) } else { 0 };
-            local v1 = if ha1 && u1 >= 0 && u1 < i { pg_get(vals, u1, 0) } else { 0 };
-            local e0 = if ha0 && u0 >= 0 && u0 < i { pg_get(errs, u0, 0) } else { 0 };
-            local e1 = if ha1 && u1 >= 0 && u1 < i { pg_get(errs, u1, 0) } else { 0 };
-            ok' = if ok == 0 || bad { 0 } else { 1 };
-            strata' = strata.push(st);
-            sec' = sec.push(is_sec);
-            deg' = d2;
-            vals' = vals.push(if bad { 0 } else { pg_eval_val(op, v0, v1, im) });
-            errs' = errs.push(if bad { 0 } else { pg_eval_err(op, e0, v1, e1) });
-        };
-        if p1.ok == 0 {
-            pg_empty_state(-1)
-        } else {
-            // Pass 2 (O(V + E)): build forward CSR (`adj_off`, `adj_to`).
-            local psum = loop i {
-                while i < n;
-                initial off: Vec(int) = [0];
-                initial sum = 0;
-                local ns = sum + pg_get(p1.deg, i, 0);
-                off' = off.push(ns);
-                sum' = ns;
-            };
-            local adj_to = loop i {
-                while i < n;
-                initial cur = psum.off;
-                initial to = pg_fill(psum.sum, 0);
-                local op = pg_get(ops, i, 0);
-                local u0 = pg_get(a0, i, 0);
-                local u1 = pg_get(a1, i, 0);
-                local ha0 = pg_has_a0(op);
-                local ha1 = pg_has_a1(op);
-                local t1 = if ha0 { pg_set(to, pg_get(cur, u0, 0), i) } else { to };
-                local c1 = if ha0 { pg_set(cur, u0, pg_get(cur, u0, 0) + 1) } else { cur };
-                to' = if ha1 && u1 != u0 { pg_set(t1, pg_get(c1, u1, 0), i) } else { t1 };
-                cur' = if ha1 && u1 != u0 { pg_set(c1, u1, pg_get(c1, u1, 0) + 1) } else { c1 };
-            }.to;
-
-            // Pass 3 (O(V + E)): reverse-topological capped downstream cost for narrow-waist density.
-            local ds = loop k {
-                while k < n;
-                initial cost = pg_fill(n, 0);
-                local i = n - 1 - k;
-                local lo = pg_get(psum.off, i, 0);
-                local hi = pg_get(psum.off, i + 1, lo);
-                local ch = loop e {
-                    while e < hi - lo;
-                    initial acc = pg_get(c_eval, i, 0);
-                    local nxt = acc + pg_get(cost, pg_get(adj_to, lo + e, 0), 0);
-                    acc' = if nxt > 1000000 { 1000000 } else { nxt };
-                }.acc;
-                cost' = pg_set(cost, i, ch);
-            }.cost;
-
-            // Pass 4 (O(V)): Rules 1, 2, 3, and Rule 4 candidate scoring.
-            local cw = pg_prof_cw(profile_id); local codew = pg_prof_codew(profile_id);
-            local memw = pg_prof_memw(profile_id); local memo_cap = pg_prof_memo(profile_id);
-            local unt_cap = pg_prof_untrusted(profile_id);
-            local r13 = loop i {
-                while i < n;
-                initial acts = pg_fill(n, 5); initial rem_w = pg_prof_work(profile_id);
-                initial rem_l = pg_prof_lut(profile_id); initial lut_b = 0;
-                initial c_fold = 0; initial c_lut = 0; initial c_hoist = 0;
-                initial m_ids: Vec(int) = []; initial m_inv: Vec(int) = [];
-                local op = pg_get(ops, i, 0); local st = pg_get(p1.strata, i, 4);
-                local is_sec = pg_get(p1.sec, i, 0) != 0; local fl = pg_get(flags, i, 0);
-                local is_imp = op == 13 || pg_has_flag(fl, 2); local ce = pg_get(c_eval, i, 0);
-                local sv = pg_get(s_val, i, 0); local dk = pg_get(dom_k, i, 0);
-                local mt = pg_get(min_trips, i, 0);
-                local elem_b = if sv < 8 { 8 } else { sv };
-                local r1 = st == 0 && !is_sec && !is_imp && ce <= 64 && sv <= 16;
-                local lut_need = if r1 || is_sec || is_imp || ce <= 0 || sv <= 0 {
-                    -1
-                } else if st == 0 {
-                    local ex = if sv > 16 { sv - 16 } else { 0 };
-                    if ce <= rem_w && sv <= rem_l && 100 * (ce - 2) > cw * ce + codew * ex {
-                        sv
-                    } else { -1 }
-                } else if dk > 0 && st < 4 {
-                    local sb = dk * elem_b;
-                    if dk * ce <= rem_w && sb <= rem_l && 100 * (ce - 4) > codew * sb {
-                        sb
-                    } else { -1 }
-                } else { -1 };
-                local lut_w = if st == 0 { ce } else { dk * ce };
-                local trap_safe = !pg_is_fallible(op) || pg_has_flag(fl, 16)
-                    || mt >= 1 || pg_has_flag(fl, 32);
-                local reuse_c = if mt > 1 { mt - 1 } else { 1 };
-                local r3 = !r1 && lut_need <= 0 && (st == 1 || st == 2) && !is_sec && !is_imp
-                    && trap_safe && ce > 0
-                    && ((sv <= 32 && mt >= 2) || (reuse_c * ce > 4 + memw * sv));
-                local se = 32 + elem_b;
-                local is_nw = pg_has_flag(fl, 8) || op == 9 || op == 10;
-                local gain_100 = 20 * 75 * (ce - 16)
-                    + (if is_nw { 20 * 75 * pg_get(ds, i, ce) } else { 0 });
-                local spend_100 = 100 * (24 + memw * se);
-                local r4_ok = !r1 && lut_need <= 0 && !r3 && reactive_on && memo_cap > 0
-                    && st == 3 && op != 3 && !is_sec && !is_imp && ce >= 48
-                    && gain_100 > spend_100;
-                local dens_raw = if r4_ok {
-                    (((gain_100 - spend_100) div 100) * 16) div se
-                } else { 0 };
-                local dens = if dens_raw < 1 { 1 }
-                    else if dens_raw > 1048575 { 1048575 } else { dens_raw };
-                local act = if r1 { 0 } else if lut_need > 0 { 1 }
-                    else if r3 { if st == 1 { 2 } else { 3 } } else { 5 };
-                acts' = if act != 5 { pg_set(acts, i, act) } else { acts };
-                rem_w' = if lut_need > 0 { rem_w - lut_w } else { rem_w };
-                rem_l' = if lut_need > 0 { rem_l - lut_need } else { rem_l };
-                lut_b' = if lut_need > 0 { lut_b + lut_need } else { lut_b };
-                c_fold' = c_fold + (if r1 { 1 } else { 0 });
-                c_lut' = c_lut + (if lut_need > 0 { 1 } else { 0 });
-                c_hoist' = c_hoist + (if r3 { 1 } else { 0 });
-                m_ids' = if r4_ok { m_ids.push(i) } else { m_ids };
-                m_inv' = if r4_ok { m_inv.push(1048575 - dens) } else { m_inv };
-            };
-
-            // Pass 5 (O(M)): radix-sorted Rule 4 knapsack admission.
-            local sorted_m = pg_radix_sort_cands(r13.m_ids, r13.m_inv);
-            local r4 = loop k {
-                while k < sorted_m.len;
-                initial acts = r13.acts; initial m_bytes = 0; initial m_cnt = 0; initial u_cnt = 0;
-                local id = pg_get(sorted_m, k, 0); local sv = pg_get(s_val, id, 8);
-                local se = 32 + (if sv < 8 { 8 } else { sv });
-                local is_unt = pg_has_flag(pg_get(flags, id, 0), 4);
-                local fits = m_bytes + se <= memo_cap && (!is_unt || u_cnt < unt_cap);
-                acts' = if fits { pg_set(acts, id, 4) } else { acts };
-                m_bytes' = if fits { m_bytes + se } else { m_bytes };
-                m_cnt' = if fits { m_cnt + 1 } else { m_cnt };
-                u_cnt' = if fits && is_unt { u_cnt + 1 } else { u_cnt };
-            };
-            PgState(
-                status: 0, profile_id: profile_id, n: n, ops: ops, a0: a0, a1: a1, imm: imm,
-                strata: p1.strata, actions: r4.acts, adj_off: psum.off, adj_to: adj_to,
-                values: p1.vals, errs: p1.errs, mark_epoch: pg_fill(n, 0), epoch: 1,
-                lut_bytes_used: r13.lut_b, memo_bytes_used: r4.m_bytes, untrusted_memo_used: r4.u_cnt,
-                fold_count: r13.c_fold, lut_count: r13.c_lut, hoist_count: r13.c_hoist,
-                memo_count: r4.m_cnt, inline_count: n - r13.c_fold - r13.c_lut - r13.c_hoist - r4.m_cnt,
-                last_eval_count: n, last_cutoff_hits: 0,
-            )
-        }
+  n = ops.len;
+  ok_in = profile_id >= 0
+    && profile_id <= 3
+    && n >= 1
+    && [a0.len, a1.len, imm.len, flags.len, c_eval.len, s_val.len, dom_k.len, min_trips.len]
+      == [n, n, n, n, n, n, n, n];
+  if !ok_in { pg_empty_state(-1) } else {
+    g = PgIn(o: ops, a: a0, b: a1, v: imm, f: flags, c: c_eval, s: s_val, d: dom_k, m: min_trips);
+    (p1_ok, strata, sec, deg, values, errs) = pg_pass1(n, g);
+    if p1_ok == 0 { pg_empty_state(-1) } else {
+      (adj_off, adj_to, ds) = pg_build_csr_ds(n, g, deg);
+      (actions, lut_b, mb, uc, cf, cl, ch, mc) = pg_plan_all(n, profile_id, reactive_on, g, strata, sec, ds);
+      PgState(
+        status: 0,
+        profile_id:,
+        n:,
+        ops:,
+        a0:,
+        a1:,
+        imm:,
+        strata:,
+        actions:,
+        adj_off:,
+        adj_to:,
+        values:,
+        errs:,
+        mark_epoch: pg_fill(n, 0),
+        epoch: 1,
+        lut_bytes_used: lut_b,
+        memo_bytes_used: mb,
+        untrusted_memo_used: uc,
+        fold_count: cf,
+        lut_count: cl,
+        hoist_count: ch,
+        memo_count: mc,
+        inline_count: n - cf - cl - ch - mc,
+        last_eval_count: n,
+        last_cutoff_hits: 0,
+      )
     }
+  }
 }
 
 // Binary min-heap push & pop over `Vec(int)` (strictly O(log |heap|), zero slice copies).
-local pg_heap_push(h: Vec(int), len: int, val: int) -> Vec(int) {
-    local h0 = if len < h.len { pg_set(h, len, val) } else { h.push(val) };
-    loop step {
-        initial idx = len;
-        initial arr = h0;
-        while step < 64 && idx > 0;
-        local par = (idx - 1) div 2;
-        local pv = pg_get(arr, par, 0);
-        local cv = pg_get(arr, idx, 0);
-        if cv < pv {
-            arr' = pg_set(pg_set(arr, idx, pv), par, cv); idx' = par;
-        } else { arr' = arr; idx' = 0; };
-    }.arr
-}
+local pg_heap_push(h: Vec(int), len: int, val: int) -> Vec(int) = loop step {
+  initial idx = len;
+  initial .arr = if len < h.len then pg_set(h, len, val) else h.push(val);
+  while step < 64 && idx > 0;
+  p = (idx - 1) div 2;
+  pv = pg_get(arr, p, 0);
+  cv = pg_get(arr, idx, 0);
+  arr' = if cv < pv then pg_set(pg_set(arr, idx, pv), p, cv) else arr;
+  idx' = if cv < pv then p else 0;
+}.arr;
 
-local pg_heap_pop_fix(h: Vec(int), new_len: int) -> Vec(int) {
-    if new_len <= 0 {
-        h
-    } else {
-        local h0 = pg_set(h, 0, pg_get(h, new_len, 0));
-        loop step {
-            initial idx = 0;
-            initial arr = h0;
-            while step < 64 && idx * 2 + 1 < new_len;
-            local l = idx * 2 + 1;
-            local r = l + 1;
-            local best = if r < new_len && pg_get(arr, r, 0) < pg_get(arr, l, 0) {
-                r
-            } else { l };
-            local bv = pg_get(arr, best, 0);
-            local cv = pg_get(arr, idx, 0);
-            if bv < cv {
-                arr' = pg_set(pg_set(arr, idx, bv), best, cv); idx' = best;
-            } else { arr' = arr; idx' = new_len; };
-        }.arr
-    }
-}
+local pg_heap_pop_fix(h: Vec(int), nlen: int) -> Vec(int) = if nlen <= 0 { h } else {
+  loop step {
+    initial idx = 0;
+    initial .arr = pg_set(h, 0, pg_get(h, nlen, 0));
+    while step < 64 && idx * 2 + 1 < nlen;
+    l = idx * 2 + 1;
+    b = if l + 1 < nlen && pg_get(arr, l + 1, 0) < pg_get(arr, l, 0) then l + 1 else l;
+    bv = pg_get(arr, b, 0);
+    cv = pg_get(arr, idx, 0);
+    arr' = if bv < cv then pg_set(pg_set(arr, idx, bv), b, cv) else arr;
+    idx' = if bv < cv then b else nlen;
+  }.arr
+};
 
-local pg_update_wave_state(
-    st: PgState, im: Vec(int), vals: Vec(int), errs: Vec(int),
-    mk: Vec(int), ep: int, evals: int, cutoffs: int,
-) -> PgState =
-    st with {
-        status = 0, imm = im, values = vals, errs = errs, mark_epoch = mk,
-        epoch = ep, last_eval_count = evals, last_cutoff_hits = cutoffs,
-    };
+local pg_enq(st: PgState, id: int, ep: int, h0: [int], hl0: int, mk0: [int]) -> ([int], int, [int]) {
+  lo = pg_get(st.adj_off, id, 0);
+  lp = loop e {
+    while e < pg_get(st.adj_off, id + 1, lo) - lo;
+    initial .eh = h0;
+    initial .ehl = hl0;
+    initial .emk = mk0;
+    nb = pg_get(st.adj_to, lo + e, 0);
+    fresh = pg_get(emk, nb, 0) != ep;
+    eh' = if fresh then pg_heap_push(eh, ehl, nb) else eh;
+    ehl' = if fresh then ehl + 1 else ehl;
+    emk' = if fresh then pg_set(emk, nb, ep) else emk;
+  };
+  (lp.eh, lp.ehl, lp.emk)
+}
 
 /// O(c log c * log_32 N) wave update touching only `Reach+(changed_id)` with Adapton early cutoff.
 pg_eval_wave(st: PgState, changed_id: int, new_val: int) -> PgState {
-    if st.status != 0 || changed_id < 0 || changed_id >= st.n || pg_get(st.ops, changed_id, -1) != 3 {
-        pg_empty_state(-1)
-    } else if pg_get(st.values, changed_id, 0) == new_val {
-        pg_update_wave_state(st, st.imm, st.values, st.errs, st.mark_epoch, st.epoch + 1, 0, 1)
-    } else {
-        local next_ep = st.epoch + 1;
-        local im0 = pg_set(st.imm, changed_id, new_val);
-        local v0 = pg_set(st.values, changed_id, new_val);
-        local m0 = pg_set(st.mark_epoch, changed_id, next_ep);
-        local lo0 = pg_get(st.adj_off, changed_id, 0);
-        local hi0 = pg_get(st.adj_off, changed_id + 1, lo0);
-        local seed = loop e {
-            while e < hi0 - lo0;
-            initial h: Vec(int) = []; initial hlen = 0; initial mk = m0;
-            local nb = pg_get(st.adj_to, lo0 + e, 0);
-            local fresh = pg_get(mk, nb, 0) != next_ep;
-            h' = if fresh { pg_heap_push(h, hlen, nb) } else { h };
-            hlen' = if fresh { hlen + 1 } else { hlen };
-            mk' = if fresh { pg_set(mk, nb, next_ep) } else { mk };
-        };
-        local run = loop step {
-            initial h = seed.h; initial hlen = seed.hlen; initial mk = seed.mk;
-            initial vals = v0; initial errs = st.errs; initial evals = 1; initial cutoffs = 0;
-            while step < st.n && hlen > 0;
-            local id = pg_get(h, 0, 0);
-            local h_pop = pg_heap_pop_fix(h, hlen - 1);
-            local hl_pop = hlen - 1;
-            local op = pg_get(st.ops, id, 0);
-            local u0 = pg_get(st.a0, id, 0);
-            local u1 = pg_get(st.a1, id, 0);
-            local im = pg_get(im0, id, 0);
-            local nv = pg_eval_val(op, pg_get(vals, u0, 0), pg_get(vals, u1, 0), im);
-            local ne = pg_eval_err(op, pg_get(errs, u0, 0), pg_get(vals, u1, 0), pg_get(errs, u1, 0));
-            local is_cut = pg_get(st.actions, id, 5) == 4
-                && nv == pg_get(vals, id, 0) && ne == pg_get(errs, id, 0);
-            if is_cut {
-                h' = h_pop; hlen' = hl_pop; mk' = mk; vals' = vals; errs' = errs;
-                evals' = evals + 1; cutoffs' = cutoffs + 1;
-            } else {
-                local lo = pg_get(st.adj_off, id, 0);
-                local hi = pg_get(st.adj_off, id + 1, lo);
-                local enq = loop e {
-                    while e < hi - lo;
-                    initial eh = h_pop; initial ehl = hl_pop; initial emk = mk;
-                    local nb = pg_get(st.adj_to, lo + e, 0);
-                    local fresh = pg_get(emk, nb, 0) != next_ep;
-                    eh' = if fresh { pg_heap_push(eh, ehl, nb) } else { eh };
-                    ehl' = if fresh { ehl + 1 } else { ehl };
-                    emk' = if fresh { pg_set(emk, nb, next_ep) } else { emk };
-                };
-                h' = enq.eh; hlen' = enq.ehl; mk' = enq.emk;
-                vals' = pg_set(vals, id, nv); errs' = pg_set(errs, id, ne);
-                evals' = evals + 1; cutoffs' = cutoffs;
-            };
-        };
-        pg_update_wave_state(st, im0, run.vals, run.errs, run.mk, next_ep, run.evals, run.cutoffs)
+  if st.status != 0 || changed_id < 0 || changed_id >= st.n || pg_get(st.ops, changed_id, -1) != 3 {
+    pg_empty_state(-1)
+  } else if pg_get(st.values, changed_id, 0) == new_val {
+    st with { status = 0, epoch = st.epoch + 1, last_eval_count = 0, last_cutoff_hits = 1 }
+  } else {
+    ep = st.epoch + 1;
+    im0 = pg_set(st.imm, changed_id, new_val);
+    v0 = pg_set(st.values, changed_id, new_val);
+    (sh, shl, smk) = pg_enq(st, changed_id, ep, [], 0, pg_set(st.mark_epoch, changed_id, ep));
+    run = loop step {
+      initial h = sh;
+      initial hlen = shl;
+      initial .mk = smk;
+      initial .vals = v0;
+      initial .errs = st.errs;
+      initial .evals = 1;
+      initial .cutoffs = 0;
+      while step < st.n && hlen > 0;
+      id = pg_get(h, 0, 0);
+      hp = pg_heap_pop_fix(h, hlen - 1);
+      u0 = pg_get(st.a0, id, 0);
+      u1 = pg_get(st.a1, id, 0);
+      nv = pg_eval_val(pg_get(st.ops, id, 0), pg_get(vals, u0, 0), pg_get(vals, u1, 0), pg_get(im0, id, 0));
+      ne = pg_eval_err(pg_get(st.ops, id, 0), pg_get(errs, u0, 0), pg_get(vals, u1, 0), pg_get(errs, u1, 0));
+      cut = pg_get(st.actions, id, 5) == 4 && nv == pg_get(vals, id, 0) && ne == pg_get(errs, id, 0);
+      (nh, nhl, nmk) = if cut then (hp, hlen - 1, mk) else pg_enq(st, id, ep, hp, hlen - 1, mk);
+      h' = nh;
+      hlen' = nhl;
+      mk' = nmk;
+      vals' = if cut then vals else pg_set(vals, id, nv);
+      errs' = if cut then errs else pg_set(errs, id, ne);
+      evals' = evals + 1;
+      cutoffs' = cutoffs + if cut { 1 } else { 0 };
+    };
+    st with {
+      status = 0,
+      imm = im0,
+      values = run.vals,
+      errs = run.errs,
+      mark_epoch = run.mk,
+      epoch = ep,
+      last_eval_count = run.evals,
+      last_cutoff_hits = run.cutoffs,
     }
+  }
 }
 
 /// Fresh O(V) batch evaluation oracle from scratch (verifying `Reactive == Batch` bit-for-bit).
-pg_eval_batch(st: PgState, override_id: int, override_val: int) -> Vec(int) {
-    if st.status != 0 {
-        []
-    } else {
-        loop i {
-            while i < st.n;
-            initial vals: Vec(int) = [];
-            local op = pg_get(st.ops, i, 0);
-            local im = if i == override_id { override_val } else { pg_get(st.imm, i, 0) };
-            local v0 = pg_get(vals, pg_get(st.a0, i, 0), 0);
-            local v1 = pg_get(vals, pg_get(st.a1, i, 0), 0);
-            vals' = vals.push(pg_eval_val(op, v0, v1, im));
-        }.vals
-    }
-}
+pg_eval_batch(st: PgState, override_id: int, override_val: int) -> Vec(int) = if st.status != 0 { [] } else {
+  loop i {
+    while i < st.n;
+    initial .vals: Vec(int) = [];
+    v0 = pg_get(vals, pg_get(st.a0, i, 0), 0);
+    v1 = pg_get(vals, pg_get(st.a1, i, 0), 0);
+    im = if i == override_id then override_val else pg_get(st.imm, i, 0);
+    vals' = vals.push(pg_eval_val(pg_get(st.ops, i, 0), v0, v1, im));
+  }.vals
+};
 
-/// Builds a parameterized playground DAG of size `n >= 16`: `n - 10` static/InitOnce nodes
-/// feeding a 10-node live reactive cone with a narrow-waist bucket node.
+/// Builds a parameterized playground DAG of size `n >= 16`: `n - 10` cold nodes feeding a 10-node live cone.
 pg_build_scaling_state(n: int, profile_id: int) -> PgState {
-    local count = if n < 16 { 16 } else { n };
-    local cold = count - 10;
-    local ir = loop i {
-        while i < count;
-        initial ops: Vec(int) = []; initial a0: Vec(int) = []; initial a1: Vec(int) = [];
-        initial imm: Vec(int) = []; initial fl: Vec(int) = []; initial ce: Vec(int) = [];
-        initial sv: Vec(int) = []; initial dk: Vec(int) = []; initial mt: Vec(int) = [];
-        local op = if i == 0 { 0 } else if i == 1 { 1 }
-            else if i < cold { if (i mod 2) == 0 { 4 } else { 6 } }
-            else if i == cold { 3 } else if i == cold + 1 { 10 } else { 4 };
-        local u0 = if i <= 1 || i == cold { 0 } else if i == cold + 1 { cold } else { i - 1 };
-        local u1 = if i <= 1 || i == cold || i == cold + 1 { 0 }
-            else if i < cold { i mod 2 } else { 1 };
-        local im = if i == 0 { 7 } else if i == 1 { 100 }
-            else if i == cold { 42 } else if i == cold + 1 { 10 } else { 0 };
-        local f = if i < cold { 16 } else if i == cold + 1 { 8 } else { 0 };
-        local c = if i == 0 { 10 } else if i == 1 { 80 } else if i < cold { 40 }
-            else if i == cold { 4 } else if i == cold + 1 { 160 } else { 64 };
-        local m = if i < cold { 8 } else { 1 };
-        ops' = ops.push(op); a0' = a0.push(u0); a1' = a1.push(u1); imm' = imm.push(im);
-        fl' = fl.push(f); ce' = ce.push(c); sv' = sv.push(8); dk' = dk.push(0); mt' = mt.push(m);
-    };
-    pg_init_state(
-        profile_id, true, ir.ops, ir.a0, ir.a1, ir.imm, ir.fl, ir.ce, ir.sv, ir.dk, ir.mt,
-    )
+  m = max(n, 16);
+  c = m - 10;
+  ops = for i in 0..<m {
+    if i < 2 { i } else if i < c { 4 + i mod 2 * 2 } else if i == c { 3 } else if i == c + 1 { 10 } else { 4 }
+  };
+  a0 = for i in 0..<m { if i <= 1 || i == c { 0 } else if i == c + 1 { c } else { i - 1 } };
+  a1 = for i in 0..<m { if i <= 1 || i == c || i == c + 1 { 0 } else if i < c { i mod 2 } else { 1 } };
+  im = for i in 0..<m { if i < 2 { 7 + i * 93 } else if i == c { 42 } else if i == c + 1 { 10 } else { 0 } };
+  fl = for i in 0..<m { if i < c { 16 } else if i == c + 1 { 8 } else { 0 } };
+  ce = for i in 0..<m {
+    if i < 2 { 10 + i * 70 } else if i < c { 40 } else if i == c { 4 } else if i == c + 1 { 160 } else { 64 }
+  };
+  sv = pg_fill(m, 8);
+  dk = pg_fill(m, 0);
+  mt = for i in 0..<m { if i < c then 8 else 1 };
+  pg_init_state(profile_id, true, ops, a0, a1, im, fl, ce, sv, dk, mt)
 }
 
 pg_bench_plan(n: int) -> int {
-    local st = pg_build_scaling_state(n, 3);
-    st.memo_count + st.hoist_count
+  st = pg_build_scaling_state(n, 3);
+  st.memo_count + st.hoist_count
 }
 
 pg_bench_wave_step(st: PgState, new_val: int) -> int {
-    local cold = st.n - 10;
-    local next = pg_eval_wave(st, cold, new_val);
-    pg_get(next.values, next.n - 1, 0) + next.last_eval_count + next.last_cutoff_hits * 1000
+  nx = pg_eval_wave(st, st.n - 10, new_val);
+  pg_get(nx.values, nx.n - 1, 0) + nx.last_eval_count + nx.last_cutoff_hits * 1000
 }
 
 pg_self_check() -> int {
-    local s_tiny = pg_build_scaling_state(24, 0);
-    local s_pg = pg_build_scaling_state(24, 3);
-    local cold = 14;
-    local w_tiny = pg_eval_wave(s_tiny, cold, 45);
-    local w_pg = pg_eval_wave(s_pg, cold, 45);
-    local batch = pg_eval_batch(s_pg, cold, 45);
-    local ok_eq = if pg_get(w_tiny.values, 23, -1) == pg_get(batch, 23, -2)
-        && pg_get(w_pg.values, 23, -1) == pg_get(batch, 23, -2) { 1 } else { 0 };
-    local ok_cut = if s_tiny.memo_count == 0 && s_pg.memo_count >= 1
-        && w_pg.last_cutoff_hits == 1 && w_pg.last_eval_count < w_tiny.last_eval_count
-    { 1 } else { 0 };
-    (ok_eq + ok_cut) * 10000 + w_pg.last_eval_count * 100 + w_tiny.last_eval_count
+  s0 = pg_build_scaling_state(24, 0);
+  s3 = pg_build_scaling_state(24, 3);
+  w0 = pg_eval_wave(s0, 14, 45);
+  w3 = pg_eval_wave(s3, 14, 45);
+  b = pg_eval_batch(s3, 14, 45);
+  e0 = w0.last_eval_count;
+  e3 = w3.last_eval_count;
+  eq = pg_get(w0.values, 23, -1) == pg_get(b, 23, -2) && pg_get(w3.values, 23, -1) == pg_get(b, 23, -2);
+  ct = s0.memo_count == 0 && s3.memo_count >= 1 && w3.last_cutoff_hits == 1 && e3 < e0;
+  (if eq { 1 } else { 0 } + if ct { 1 } else { 0 }) * 10000 + e3 * 100 + e0
 }
 
 main() -> int = pg_self_check();

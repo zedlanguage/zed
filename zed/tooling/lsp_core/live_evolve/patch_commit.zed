@@ -1,0 +1,261 @@
+//! O(|cone|) dirty-cone synchronization, patch finalization, and commit pipeline for LSP Live-Evolution
+//! (`zed/tooling/lsp_core/live_evolve/patch_commit.zed`, `PortCaps = []`). Composed with
+//! `lsp_core/live_evolve.zed`.
+
+local struct LeCone {
+  q: [int],
+  dep: [int],
+  sc: [int],
+  ns: [int],
+  ver: [int],
+  cep: [int],
+  pep: [int],
+  aep: [int],
+  sw: int,
+}
+
+local struct LeFinIn {
+  sess: LiveEvolveSession,
+  req: LivePatchReq,
+  p_res: PatchResult,
+  d_res: DagEditResult,
+  cs: LeCone,
+  r_res: ReconcileResult,
+  st_res: StackPatchResult,
+  bo: bool,
+  incompat: bool,
+  ep: int,
+  pin_ep: int,
+}
+
+local le_cone_step(c: LeCone, v: int, ep: int, n_if: int, o_if: int) -> LeCone = LeCone(
+  q: c.q.push(v),
+  dep: ler_set(c.dep, v, ep),
+  sc: ler_set(c.sc, v, if n_if != o_if then 1 else 0),
+  ns: ler_set(c.ns, v, n_if),
+  ver: ler_set(c.ver, v, ler_get(c.ver, v, 0) + 1),
+  cep: ler_set(c.cep, v, ep),
+  pep: ler_set(c.pep, v, ep),
+  aep: uimg_set(c.aep, v, ep),
+  sw: c.sw + 1,
+);
+
+local le_sync_dirty_cone(
+  sess: LiveEvolveSession,
+  nd: LspDag,
+  p_img: UnitImage,
+  sid: int,
+  new_sig: int,
+  ep: int,
+  bo: bool,
+  cb: int,
+) -> LeCone {
+  sl = sess.slots;
+  base = LeCone(
+    q: [],
+    dep: sl.dirty_epoch,
+    sc: sl.sig_changed,
+    ns: sl.sig_hash,
+    ver: sl.version,
+    cep: sl.code_epoch,
+    pep: sl.pe_spec_epoch,
+    aep: p_img.atom_epoch,
+    sw: 0,
+  );
+  st = le_cone_step(base, sid, ep, new_sig, if bo then new_sig else new_sig + 1);
+  cs0 = st with {
+    q = if bo || cb <= 1 then [] else st.q,
+    pep = if bo then sl.pe_spec_epoch else st.pep,
+    aep = p_img.atom_epoch,
+  };
+  if bo || cb <= 1 { cs0 } else {
+    loop qh {
+      initial .cs = cs0;
+      while qh < cs.q.len && qh < cb + 2;
+      u = ler_get(cs.q, qh, -1);
+      s0 = dag_get(nd.succ_off, u, 0);
+      cs' = loop off {
+        while off < dag_get(nd.succ_off, u + 1, 0) - s0;
+        initial .cur = cs;
+        v = dag_get(nd.succ_dst, s0 + off, -1);
+        tk = v >= 0
+          && v < sl.count
+          && dag_lookup_dirty_flag(nd, v) == 1
+          && ler_get(cur.dep, v, 0) != ep
+          && ler_get(sl.tombstoned, v, 0) == 0;
+        cur' = if tk {
+          le_cone_step(cur, v, ep, dag_get(nd.iface_hash, v, 0), dag_get(sess.dag.iface_hash, v, 0))
+        } else { cur };
+      }.cur;
+    }.cs
+  }
+}
+
+local le_build_report(inp: LeFinIn, ver: int, tier: int, ret_p: int) -> LivePatchReport {
+  bo = inp.bo;
+  ev = inp.d_res.evaluated;
+  r = inp.r_res;
+  st = inp.st_res;
+  le_empty_report(
+    true,
+    jsonrpc_ok(),
+    if bo then le_cp_body_cutoff() else le_cp_iface_cone(),
+    inp.req.slot_id,
+  ) with {
+    slot_version = ver,
+    tier = tier,
+    recovery_tier = st.recovery_tier,
+    paused = st.recovery_tier != ler_tier0_zero_rewind(),
+    alpha_cutoff_count = if bo then 0 else inp.d_res.cutoffs,
+    sig_cutoff_count = if bo then 1 else 0,
+    recompiled_count = ev,
+    swapped_count = inp.cs.sw,
+    callers_recompiled = max(ev - 1, 0),
+    lld_invocations = inp.p_res.lld_invocations,
+    pe_spec_invalidated = if bo then 0 else ev,
+    retained_ports_invalidated = r.retained_handles_patched + r.retained_handles_released,
+    values_reused_o1 = r.values_reused_o1,
+    values_early_cutoff = r.values_early_cutoff,
+    values_migrated = r.values_migrated,
+    values_dropped_perceus = r.values_dropped_perceus + st.rcs_dropped,
+    incompatible_migrations = r.incompatible_migrations
+      + if inp.incompat && r.incompatible_migrations == 0 { 1 } else { 0 },
+    retained_handles_patched = r.retained_handles_patched,
+    retained_handles_released = r.retained_handles_released + st.handles_released,
+    frames_unwound = st.frames_unwound,
+    frames_osr_migrated = st.frames_osr_migrated,
+    txns_rolled_back = st.txns_rolled_back,
+    retired_code_pages = ret_p,
+    leaked_objects = r.leaked_objects + r.leaked_handles + st.leaked_objects,
+    duplicated_external_writes = st.duplicated_external_writes,
+  }
+}
+
+local le_finalize_patch(inp: LeFinIn) -> LiveEvolveResult {
+  sess = inp.sess;
+  req = inp.req;
+  cs = inp.cs;
+  r = inp.r_res;
+  st = inp.st_res;
+  sid = req.slot_id;
+  if r.leaked_objects + r.leaked_handles > 0 { le_err_result(sess, lsp_err_invalid_zir(), sid) } else {
+    sl = sess.slots;
+    e = sess.ep;
+    ver = ler_get(cs.ver, sid, 1);
+    go_nat = req.force_native
+      || ler_get(sl.tier, sid, 1) == 1
+      || ler_get(sl.call_count, sid, 0) >= ler_get(sl.jit_threshold, sid, 4);
+    tier = if go_nat then le_tier_native() else le_tier_interp();
+    tot = sess.vals.root_count;
+    reused = r.values_reused_o1 + r.values_early_cutoff;
+    bps = if tot <= 0 || reused >= tot { 10000 } else if reused <= 0 { 0 } else { reused * 10000 div tot };
+    pins1 = e.pinned_epoch_refs + st.deferred_epochs;
+    min_p1 = if st.deferred_epochs > 0 && (e.pinned_epoch_refs == 0 || inp.pin_ep < e.min_pinned_epoch) {
+      inp.pin_ep
+    } else { e.min_pinned_epoch };
+    sw = if cs.q.len == 0 then [sid] else cs.q;
+    ret_fin = if pins1 == 0 { [] } else {
+      loop i {
+        while i < sw.len;
+        initial .out = e.retired_epochs;
+        out' = if ler_get(sl.tier, ler_get(sw, i, -1), 0) == 1 then out.push(e.live_epoch) else out;
+      }.out
+    };
+    h_chg = r.retained_handles_patched + r.retained_handles_released > 0;
+    sl1 = sl with {
+      version = cs.ver,
+      sig_hash = cs.ns,
+      alpha_hash = ler_set(sl.alpha_hash, sid, req.new_alpha_hash),
+      zir_hash = ler_set(sl.zir_hash, sid, req.zir.alpha_hash),
+      tier = ler_set(sl.tier, sid, tier),
+      code_epoch = cs.cep,
+      dirty_epoch = cs.dep,
+      sig_changed = cs.sc,
+      last_recovery_tier = ler_set(sl.last_recovery_tier, sid, st.recovery_tier),
+      reuse_bps = ler_set(sl.reuse_bps, sid, bps),
+      pe_spec_epoch = cs.pep,
+      retained_port_epoch = if h_chg then ler_set(
+        sl.retained_port_epoch,
+        sid,
+        inp.ep,
+      ) else sl.retained_port_epoch,
+    };
+    ep1 = LiveEpochState(
+      live_epoch: inp.ep,
+      retired_code_pages: ret_fin.len,
+      pinned_epoch_refs: pins1,
+      min_pinned_epoch: min_p1,
+      tombstoned_count: e.tombstoned_count,
+      retired_epochs: ret_fin,
+    );
+    s_fin = sess with {
+      dag = inp.d_res.dag,
+      img = inp.p_res.img with { atom_epoch = cs.aep },
+      vals = r.tbl,
+      slots = sl1,
+      ep = ep1,
+    };
+    LiveEvolveResult(
+      ok: true,
+      err_code: jsonrpc_ok(),
+      sess: s_fin,
+      report: le_build_report(inp, ver, tier, ret_fin.len),
+    )
+  }
+}
+
+/// Applies unit-image hot-patch, dirty-cone sync, value reconciliation, stack patching, and commit.
+le_commit_patch(
+  sess: LiveEvolveSession,
+  req: LivePatchReq,
+  snap: LiveStackSnapshot,
+  bo: bool,
+  ma: int,
+  md: int,
+  incompat: bool,
+) -> LiveEvolveResult {
+  sid = req.slot_id;
+  ep = sess.ep.live_epoch + 1;
+  p_res = unit_image_hot_patch(sess.img, sess.host, sid, req.new_code_size, req.new_alpha_hash, ep);
+  d_res = if p_res.ok {
+    dag_apply_edit(sess.dag, sid, req.new_alpha_hash, req.new_sig_hash, dom_all())
+  } else { DagEditResult(ok: false, err: -1, dag: sess.dag, evaluated: 0, cutoffs: 0, cone_size: 0) };
+  if !p_res.ok || !d_res.ok { le_err_result(sess, lsp_err_invalid_zir(), sid) } else {
+    cs = le_sync_dirty_cone(sess, d_res.dag, p_res.img, sid, req.new_sig_hash, ep, bo, d_res.cone_size);
+    ds = if cs.q.len == 0 then [sid] else cs.q;
+    r_res = ler_reconcile_cone(
+      sess.vals,
+      cs.dep,
+      sess.slots.tombstoned,
+      cs.sc,
+      cs.ns,
+      ds,
+      req.dirty_root_ids,
+      ep,
+      ma,
+      md,
+      incompat,
+    );
+    pin_ep = sess.ep.live_epoch;
+    st_res = if r_res.ok {
+      ler_patch_stack(
+        snap,
+        cs.dep,
+        sess.slots.tombstoned,
+        ep,
+        sess.cap_mask,
+        lsp_cap_eval() + lsp_cap_sandbox_replay(),
+        pin_ep,
+        r_res.values_reused_o1,
+      )
+    } else { ler_stack_err(ler_err_bad_snapshot()) };
+    if !r_res.ok || !st_res.ok { le_err_result(sess, lsp_err_invalid_zir(), sid) } else if incompat
+      && st_res.recovery_tier == ler_tier1_osr() {
+      le_err_result(sess, lsp_err_migrate_incompat(), sid)
+    } else {
+      le_finalize_patch(
+        LeFinIn(sess:, req:, p_res:, d_res:, cs:, r_res:, st_res:, bo:, incompat:, ep:, pin_ep:),
+      )
+    }
+  }
+}

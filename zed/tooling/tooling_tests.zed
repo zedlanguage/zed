@@ -1,286 +1,449 @@
-// `zed/tooling/tooling_tests.zed` — Unified cross-tooling verification suite and PMU drivers.
-// Composes `repl`, `doc_cover`, `sketchbook`, `live_debug`, `tooling_tests/merge_driver.zed`,
-// and `tooling_tests/cross_compose.zed` into end-to-end checks and O(N)/O(1) scaling harnesses.
-// Pure (`PortCaps = []`).
+//! Unified cross-tooling verification suite and PMU drivers ([ts_verify_all_r9_01b_tracks],
+//! [ts_bench_unified_sweep_linear], [ts_bench_o1_cache_and_merge_lookup], `zed/tooling/tooling_tests.zed`,
+//! `PortCaps = []`). Composes [repl], [doc_cover], [sketchbook], [live_debug], [merge_driver], and
+//! [cross_compose].
 
 // --- 1. Deep End-to-End Track Verifiers ---
 
-ts_verify_repl_deep() -> bool = {
-    local parse_ok = rparse_self_check() > 0;
-    local sess_ok = rsess_self_check() > 0;
-    local fac_ok = repl_facade_self_check() == 42;
-    // Live session workflow: commit x=10, y=x+5, comment-only re-commit hit, undo, reset.
-    local s0_ok = match rsess_new(16, 6) {
-        #invalidConfig -> false,
-        s0 -> match rsess_commit_cell(
-            s0, 0, 1001, rsess_op_const(), 10, -1, -1, rsess_ty_int(), 0, 0,
-        ) {
-            #invalidCapability -> false, #permissionDenied -> false, #invalidSymbol -> false,
-            #unboundSymbol -> false, #typeError -> false, #divByZero -> false,
-            #cyclicDependency -> false,
-            r1 -> r1.val == 10 && match rsess_commit_cell(
-                r1.session, 1, 1002, rsess_op_add_const(), 5, 0, -1, rsess_ty_int(), 0, 0,
-            ) {
-                #invalidCapability -> false, #permissionDenied -> false, #invalidSymbol -> false,
-                #unboundSymbol -> false, #typeError -> false, #divByZero -> false,
-                #cyclicDependency -> false,
-                r2 -> r2.val == 15 && match rsess_commit_cell(
-                    r2.session, 1, 1002, rsess_op_add_const(), 5, 0, -1, rsess_ty_int(), 0, 0,
-                ) {
-                    #invalidCapability -> false, #permissionDenied -> false,
-                    #invalidSymbol -> false, #unboundSymbol -> false, #typeError -> false,
-                    #divByZero -> false, #cyclicDependency -> false,
-                    r3 -> {
-                        local denied = match rsess_commit_cell(
-                            r3.session, 2, 1003, rsess_op_const(), 1, -1, -1,
-                            rsess_ty_int(), 64, 2,
-                        ) { #permissionDenied -> true, _ -> false };
-                        local undone = match rsess_undo(r3.session) {
-                            #emptyHistory -> false, #unboundSymbol -> false, #typeError -> false,
-                            #divByZero -> false, #cyclicDependency -> false,
-                            su -> su.session_ver > 0,
-                        };
-                        local rst = rsess_reset(r3.session);
-                        r3.val == 15 && r3.cache_hit && denied && undone && rst.cells.sym.len == 0
-                    },
-                },
-            },
-        },
-    };
-    parse_ok && sess_ok && fac_ok && s0_ok
+local ts_repl_step(s: RsessState, sym: int, ah: int, op: int, imm: int, d0: int) -> (
+  bool,
+  RsessState,
+  int,
+  bool,
+) = match rsess_commit_cell(s, sym, ah, op, imm, d0, -1, rsess_ty_int(), 0, 0) {
+  #invalidCapability -> (false, s, 0, false),
+  #permissionDenied -> (false, s, 0, false),
+  #invalidSymbol -> (false, s, 0, false),
+  #unboundSymbol -> (false, s, 0, false),
+  #typeError -> (false, s, 0, false),
+  #divByZero -> (false, s, 0, false),
+  #cyclicDependency -> (false, s, 0, false),
+  r -> (true, r.session, r.val, r.cache_hit),
 };
 
-ts_verify_doc_cover_deep() -> bool = {
-    local decls = [
-        DocDecl(
-            name: "inc", signature: "inc(x: int) -> int",
-            source_text: "inc(x: int) -> int = x + 1;",
-            summary: "Increment.", public: true, doc_hidden: false,
-        ),
-        DocDecl(
-            name: "secret_helper", signature: "secret_helper() -> int",
-            source_text: "secret_helper() -> int = 0;",
-            summary: "Hidden.", public: true, doc_hidden: true,
-        ),
-    ];
-    local dirs = [
-        DocDirective(
-            kind: #link, target: "inc", expected: "", actual_eval: "",
-            is_pure: true, eval_failed: false,
-        ),
-        DocDirective(
-            kind: #type, target: "int", expected: "", actual_eval: "",
-            is_pure: true, eval_failed: false,
-        ),
-        DocDirective(
-            kind: #sig, target: "inc", expected: "inc(x: int) -> int", actual_eval: "",
-            is_pure: true, eval_failed: false,
-        ),
-        DocDirective(
-            kind: #source, target: "inc", expected: "inc(x: int) -> int = x + 1;",
-            actual_eval: "", is_pure: true, eval_failed: false,
-        ),
-        DocDirective(
-            kind: #eval, target: "inc(41)", expected: "42", actual_eval: "42",
-            is_pure: true, eval_failed: false,
-        ),
-    ];
-    local drep = doc_verify_directives(decls, ["int", "bool"], dirs, false);
-    local frep = doc_check_fences([
-        DocFence(
-            id: 0, kind: #run, code: "inc(41)", expected_diag_or_val: "42",
-            actual_diag_or_val: "42", compiled_ok: true, executed_ok: true,
-        ),
-        DocFence(
-            id: 1, kind: #expectReject, code: "1 / 0", expected_diag_or_val: "E_DIV_ZERO",
-            actual_diag_or_val: "E_DIV_ZERO", compiled_ok: false, executed_ok: false,
-        ),
-    ]);
-    local k = VerdictKey(
-        kind: #test, alpha_zir_hash: 8888, target_profile: 1,
-        rt_abi_hash: 11, diag_build_mode: 0, fixtures_digest: 9, seed: 7,
-    );
-    local pure_c = classify_purity(PurityFacts(
-        reads_external: false, writes_external: false,
-        uses_nondet_clock: false, ports_bound_to_det_doubles: false,
-    ));
-    local r1 = run_cached_verdict(verdict_cache_new(), k, pure_c, false, true, 1);
-    local r2 = run_cached_verdict(r1.cache, k, pure_c, false, true, 1);
-    local r_nc = run_cached_verdict(r2.cache, k, pure_c, true, true, 1);
-    local sh = shrink_list_sum_gt([10, 10, 10, 10, 10, 10], 25);
-    local cov_ec = cover_exit_code(cover_aggregate([
-        CoverSite(
-            id: 0, file_id: 0, kind: #branch, state: #reached, hit_count: 2,
-            witness_lo: 0, witness_hi: 10, witness_excl: 0, has_excl: false,
-        ),
-        CoverSite(
-            id: 1, file_id: 0, kind: #line, state: #reached, hit_count: 2,
-            witness_lo: 0, witness_hi: 10, witness_excl: 0, has_excl: false,
-        ),
-        CoverSite(
-            id: 2, file_id: 0, kind: #region, state: #reached, hit_count: 2,
-            witness_lo: 0, witness_hi: 10, witness_excl: 0, has_excl: false,
-        ),
-    ], 9500, 9500, 9500));
-    local muts = mutate_generate([AstMutSite(
-        site_id: 0, op_kind: 1, is_int: true, rhs_is_lit: false,
-        is_declared_const: false, is_under_neg: false, is_law_clause: false,
-    )], false);
-    local mut_outcomes = loop {
-        initial i = 0; initial out = []; while i < muts.len;
-        out' = out.push(#killedByTest); i' = i + 1;
-    }.out;
-    local mut_ec = mutate_exit_code(mutate_score(muts, mut_outcomes, [], 9500));
-    doc_test_exit_code(drep, frep) == 0 && drep.passed == 5
-        && !r1.from_cache && r1.stored && r2.from_cache && !r_nc.from_cache
-        && sh.minimal.len == 3 && cov_ec == 0 && mut_ec == 0
-};
+ts_verify_repl_deep() -> bool {
+  s0_ok = match rsess_new(16, 6) {
+    #invalidConfig -> false,
+    s0 -> {
+      (ok1, s1, v1, _) = ts_repl_step(s0, 0, 1001, rsess_op_const(), 10, -1);
+      (ok2, s2, v2, _) = ts_repl_step(s1, 1, 1002, rsess_op_add_const(), 5, 0);
+      (ok3, s3, v3, hit3) = ts_repl_step(s2, 1, 1002, rsess_op_add_const(), 5, 0);
+      denied = match rsess_commit_cell(s3, 2, 1003, rsess_op_const(), 1, -1, -1, rsess_ty_int(), 64, 2) {
+        #permissionDenied -> true,
+        _ -> false,
+      };
+      undone = match rsess_undo(s3) {
+        #emptyHistory -> false,
+        #unboundSymbol -> false,
+        #typeError -> false,
+        #divByZero -> false,
+        #cyclicDependency -> false,
+        su -> su.session_ver > 0,
+      };
+      ok1
+        && v1 == 10
+        && ok2
+        && v2 == 15
+        && ok3
+        && v3 == 15
+        && hit3
+        && denied
+        && undone
+        && rsess_reset(s3).cells.sym.len == 0
+    },
+  };
+  rparse_self_check() > 0 && rsess_self_check() > 0 && repl_facade_self_check() == 42 && s0_ok
+}
 
-ts_verify_sketchbook_deep() -> bool = {
-    local g = nb_build_narrow_waist_chain(10);
-    local st0 = nb_eval_full(g);
-    local ed = nb_eval_cell_edit(st0, 0, 150);
-    local znb_bs = Bytes(
-        123, 34, 102, 111, 114, 109, 97, 116, 34, 58, 34, 122, 110, 98, 34, 44,
-        34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34,
-        58, 49, 44, 34, 99, 101, 108, 108, 115, 34, 58, 91, 93, 125,
-    );
-    local znb_ok = nb_validate_znb_bytes(znb_bs);
-    local znb_str = nb_serialize_znb(ed.state);
-    local dm_in = DagMarginInput(
-        num_lines: 4, line_strata: [0, 1, 2, 2], line_dirty: [false, true, false, false],
-        line_cutoff: [false, false, true, false], line_rank_group: [0, 0, 1, 1],
-        edge_src: [0, 1, 2], edge_dst: [1, 2, 3], edge_kind: [0, 2, 0],
-    );
-    local lay = dagm_layout(dm_in);
-    local cone = dagm_select_cone(dm_in, 1);
-    local drag_bad = dagm_can_drag_line(dm_in, 1, 3);
-    local ldoc0 = LiveDoc(
-        block_kinds: [ldoc_kind_prose(), ldoc_kind_code(), ldoc_kind_eval()],
-        cell_refs: [-1, 0, 0], content_hashes: [11, 22, 33],
-        cached_vals: [0, 0, 0], cached_hashes: [0, 0, 0], revision: 1,
-    );
-    local d0 = ldoc_compiled_zir_digest(ldoc0);
-    local ldoc1 = ldoc_append_prose(ldoc0, 999);
-    local d1 = ldoc_compiled_zir_digest(ldoc1);
-    local synced = ldoc_sync_outputs(ldoc1, [42], [777]);
-    local uri_b = Bytes(102, 105, 108, 101, 58, 47, 47, 97, 46, 122, 101, 100);
-    local notif = vsp_encode_dag_margin(
-        uri_b, 1, lay.max_lanes, lay.dirty_count, lay.cutoff_count, lay.back_edge_count,
-    );
-    st0.ok && ed.ok && ed.cutoffs >= 1 && znb_ok.ok && len(znb_str) > 40
-        && lay.ok && cone.ok && !drag_bad.allowed && d0 == d1 && synced.ok && notif.ok
-};
+local ts_dir(
+  kind: DocDirectiveKind,
+  target: Utf8String,
+  expected: Utf8String,
+  actual_eval: Utf8String,
+) -> DocDirective = DocDirective(kind:, target:, expected:, actual_eval:, is_pure: true, eval_failed: false);
 
-ts_verify_live_debug_deep() -> bool = {
-    local tl = tl_build_fixture_timeline(10);
-    local empty_b: [int] = [];
-    local wire = tl_encode_zedrlog1([TlPortEvent(
-        tag: tl_tag_clock(), path: empty_b, has_payload: false,
-        payload: empty_b, wall_ns: 1000, mono_ns: 2000,
-    )]);
-    local dec = tl_decode_zedrlog1(wire);
-    local g = re_default_pipeline_graph();
-    local base = re_run_fresh(g, tl.port_inputs, 7);
-    local req = ReEditRequest(
-        edit_tick: 5, edit_unit: 2, new_op: re_op_affine(), new_a: 5,
-        new_b: 19, new_unit_hash: 5502, edit_is_deterministic: true,
-    );
-    local rep = re_replay_continue(g, base, tl.port_inputs, req);
-    local fresh = re_run_fresh_with_edit(g, tl.port_inputs, 7, req);
-    local hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];
-    local s0 = ProvStep(kind: ks_rank(), int_arg: 0, aux_arg: 0, label_bytes: empty_b);
-    local s1 = ProvStep(kind: ks_rank(), int_arg: 1, aux_arg: 0, label_bytes: empty_b);
-    local p0 = ProvNode(
-        id: 0, static_hex_bytes: hex_b, origin_kind: 1, span_line: 10,
-        span_col: 2, witness_id: 1, value_bytes: [49], steps: [s0],
-    );
-    local p1 = ProvNode(
-        id: 1, static_hex_bytes: hex_b, origin_kind: 6, span_line: 12,
-        span_col: 2, witness_id: 2, value_bytes: [50], steps: [s1],
-    );
-    local pg = ProvGraph(
-        nodes: [p0, p1], parent_off: [0, 0, 1], parent_src: [0],
-        parent_kind: [1], parent_witness: [2],
-    );
-    local ptr = prov_trace_backward(pg, 1);
-    local st_nan = [NanStage(
-        stage_id: 0, op_kind: nan_op_div(), span_line: 10, span_col: 4,
-        reg_a: 0, reg_b: 1, reg_c: 0, stage_label_bytes: [100, 48],
-    )];
-    local rel_n = nan_run_pipeline(st_nan, [0.0, 0.0], false);
-    local dbg_n = nan_run_pipeline(st_nan, [0.0, 0.0], true);
-    dec.ok && tl_seek_checkpoint_o1(tl, 4) > 0 && rep.ok && re_sessions_equal(rep.session, fresh)
-        && rep.reused_checkpoints == 5 && ptr.ok
-        && nan_bits_eq(rel_n.final_bits, dbg_n.final_bits)
-        && !rel_n.first_nan.recorded && dbg_n.first_nan.recorded
-};
+local ts_dc_check_docs() -> bool {
+  decls = [
+    DocDecl(
+      name: "inc",
+      signature: "inc(x: int) -> int",
+      source_text: "inc(x: int) -> int = x + 1;",
+      summary: "Increment.",
+      public: true,
+      doc_hidden: false,
+    ),
+    DocDecl(
+      name: "secret_helper",
+      signature: "secret_helper() -> int",
+      source_text: "secret_helper() -> int = 0;",
+      summary: "Hidden.",
+      public: true,
+      doc_hidden: true,
+    ),
+  ];
+  dirs = [
+    ts_dir(#link, "inc", "", ""),
+    ts_dir(#type, "int", "", ""),
+    ts_dir(#sig, "inc", "inc(x: int) -> int", ""),
+    ts_dir(#source, "inc", "inc(x: int) -> int = x + 1;", ""),
+    ts_dir(#eval, "inc(41)", "42", "42"),
+  ];
+  drep = doc_verify_directives(decls, ["int", "bool"], dirs, false);
+  frep = doc_check_fences(
+    [
+      DocFence(
+        id: 0,
+        kind: #run,
+        code: "inc(41)",
+        expected_diag_or_val: "42",
+        actual_diag_or_val: "42",
+        compiled_ok: true,
+        executed_ok: true,
+      ),
+      DocFence(
+        id: 1,
+        kind: #expectReject,
+        code: "1 / 0",
+        expected_diag_or_val: "E_DIV_ZERO",
+        actual_diag_or_val: "E_DIV_ZERO",
+        compiled_ok: false,
+        executed_ok: false,
+      ),
+    ],
+  );
+  doc_test_exit_code(drep, frep) == 0 && drep.passed == 5
+}
 
-/// Runs deep end-to-end verifiers across all six tooling tracks and returns a 6-tuple of
-/// pass flags: `(repl, doc_cover, sketchbook, live_debug, merge_driver, cross_compose)`.
-ts_verify_all_r9_01b_tracks() -> (bool, bool, bool, bool, bool, bool) = {
-    local r_ok = ts_verify_repl_deep();
-    local d_ok = ts_verify_doc_cover_deep();
-    local s_ok = ts_verify_sketchbook_deep();
-    local l_ok = ts_verify_live_debug_deep();
-    local m_ok = md_merge_self_check()[0];
-    local c_ok = ts_cross_compose_self_check()[0];
-    (r_ok, d_ok, s_ok, l_ok, m_ok, c_ok)
-};
+local ts_dc_cov_site(id: int, kind: CoverSiteKind) -> CoverSite = CoverSite(
+  id:,
+  file_id: 0,
+  kind:,
+  state: #reached,
+  hit_count: 2,
+  witness_lo: 0,
+  witness_hi: 10,
+  witness_excl: 0,
+  has_excl: false,
+);
+
+ts_verify_doc_cover_deep() -> bool {
+  k = VerdictKey(
+    kind: #test,
+    alpha_zir_hash: 8888,
+    target_profile: 1,
+    rt_abi_hash: 11,
+    diag_build_mode: 0,
+    fixtures_digest: 9,
+    seed: 7,
+  );
+  pure_c = classify_purity(
+    PurityFacts(
+      reads_external: false,
+      writes_external: false,
+      uses_nondet_clock: false,
+      ports_bound_to_det_doubles: false,
+    ),
+  );
+  r1 = run_cached_verdict(verdict_cache_new(), k, pure_c, false, true, 1);
+  r2 = run_cached_verdict(r1.cache, k, pure_c, false, true, 1);
+  r_nc = run_cached_verdict(r2.cache, k, pure_c, true, true, 1);
+  sh = shrink_list_sum_gt([10, 10, 10, 10, 10, 10], 25);
+  cov_ec = cover_exit_code(
+    cover_aggregate(
+      [ts_dc_cov_site(0, #branch), ts_dc_cov_site(1, #line), ts_dc_cov_site(2, #region)],
+      9500,
+      9500,
+      9500,
+    ),
+  );
+  muts = mutate_generate(
+    [
+      AstMutSite(
+        site_id: 0,
+        op_kind: 1,
+        is_int: true,
+        rhs_is_lit: false,
+        is_declared_const: false,
+        is_under_neg: false,
+        is_law_clause: false,
+      ),
+    ],
+    false,
+  );
+  mut_ec = mutate_exit_code(mutate_score(muts, for i in 0..<muts.len { #killedByTest }, [], 9500));
+  ts_dc_check_docs()
+    && !r1.from_cache
+    && r1.stored
+    && r2.from_cache
+    && !r_nc.from_cache
+    && sh.minimal.len == 3
+    && cov_ec == 0
+    && mut_ec == 0
+}
+
+local ts_znb_sample() -> Bytes = Bytes(
+  123,
+  34,
+  102,
+  111,
+  114,
+  109,
+  97,
+  116,
+  34,
+  58,
+  34,
+  122,
+  110,
+  98,
+  34,
+  44,
+  34,
+  115,
+  99,
+  104,
+  101,
+  109,
+  97,
+  95,
+  118,
+  101,
+  114,
+  115,
+  105,
+  111,
+  110,
+  34,
+  58,
+  49,
+  44,
+  34,
+  99,
+  101,
+  108,
+  108,
+  115,
+  34,
+  58,
+  91,
+  93,
+  125,
+);
+
+ts_verify_sketchbook_deep() -> bool {
+  st0 = nb_eval_full(nb_build_narrow_waist_chain(10));
+  ed = nb_eval_cell_edit(st0, 0, 150);
+  znb_ok = nb_validate_znb_bytes(ts_znb_sample());
+  znb_str = nb_serialize_znb(ed.state);
+  dm_in = DagMarginInput(
+    num_lines: 4,
+    line_strata: [0, 1, 2, 2],
+    line_dirty: [false, true, false, false],
+    line_cutoff: [false, false, true, false],
+    line_rank_group: [0, 0, 1, 1],
+    edge_src: [0, 1, 2],
+    edge_dst: [1, 2, 3],
+    edge_kind: [0, 2, 0],
+  );
+  lay = dagm_layout(dm_in);
+  cone = dagm_select_cone(dm_in, 1);
+  drag_bad = dagm_can_drag_line(dm_in, 1, 3);
+  ldoc0 = LiveDoc(
+    block_kinds: [ldoc_kind_prose(), ldoc_kind_code(), ldoc_kind_eval()],
+    cell_refs: [-1, 0, 0],
+    content_hashes: [11, 22, 33],
+    cached_vals: [0, 0, 0],
+    cached_hashes: [0, 0, 0],
+    revision: 1,
+  );
+  ldoc1 = ldoc_append_prose(ldoc0, 999);
+  synced = ldoc_sync_outputs(ldoc1, [42], [777]);
+  uri_b = Bytes(102, 105, 108, 101, 58, 47, 47, 97, 46, 122, 101, 100);
+  notif = vsp_encode_dag_margin(
+    uri_b,
+    1,
+    lay.max_lanes,
+    lay.dirty_count,
+    lay.cutoff_count,
+    lay.back_edge_count,
+  );
+  st0.ok
+    && ed.ok
+    && ed.cutoffs >= 1
+    && znb_ok.ok
+    && len(znb_str) > 40
+    && lay.ok
+    && cone.ok
+    && !drag_bad.allowed
+    && ldoc_compiled_zir_digest(ldoc0) == ldoc_compiled_zir_digest(ldoc1)
+    && synced.ok
+    && notif.ok
+}
+
+local ts_ld_check_prov_nan() -> bool {
+  hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];
+  p0 = ProvNode(
+    id: 0,
+    static_hex_bytes: hex_b,
+    origin_kind: 1,
+    span_line: 10,
+    span_col: 2,
+    witness_id: 1,
+    value_bytes: [49],
+    steps: [ProvStep(kind: ks_rank(), int_arg: 0, aux_arg: 0, label_bytes: [])],
+  );
+  p1 = ProvNode(
+    id: 1,
+    static_hex_bytes: hex_b,
+    origin_kind: 6,
+    span_line: 12,
+    span_col: 2,
+    witness_id: 2,
+    value_bytes: [50],
+    steps: [ProvStep(kind: ks_rank(), int_arg: 1, aux_arg: 0, label_bytes: [])],
+  );
+  pg = ProvGraph(
+    nodes: [p0, p1],
+    parent_off: [0, 0, 1],
+    parent_src: [0],
+    parent_kind: [1],
+    parent_witness: [2],
+  );
+  st_nan = [
+    NanStage(
+      stage_id: 0,
+      op_kind: nan_op_div(),
+      span_line: 10,
+      span_col: 4,
+      reg_a: 0,
+      reg_b: 1,
+      reg_c: 0,
+      stage_label_bytes: [100, 48],
+    ),
+  ];
+  rel_n = nan_run_pipeline(st_nan, [0.0, 0.0], false);
+  dbg_n = nan_run_pipeline(st_nan, [0.0, 0.0], true);
+  prov_trace_backward(pg, 1).ok
+    && nan_bits_eq(rel_n.final_bits, dbg_n.final_bits)
+    && !rel_n.first_nan.recorded
+    && dbg_n.first_nan.recorded
+}
+
+ts_verify_live_debug_deep() -> bool {
+  tl = tl_build_fixture_timeline(10);
+  dec = tl_decode_zedrlog1(
+    tl_encode_zedrlog1(
+      [
+        TlPortEvent(
+          tag: tl_tag_clock(),
+          path: [],
+          has_payload: false,
+          payload: [],
+          wall_ns: 1000,
+          mono_ns: 2000,
+        ),
+      ],
+    ),
+  );
+  g = re_default_pipeline_graph();
+  base = re_run_fresh(g, tl.port_inputs, 7);
+  req = ReEditRequest(
+    edit_tick: 5,
+    edit_unit: 2,
+    new_op: re_op_affine(),
+    new_a: 5,
+    new_b: 19,
+    new_unit_hash: 5502,
+    edit_is_deterministic: true,
+  );
+  rep = re_replay_continue(g, base, tl.port_inputs, req);
+  fresh = re_run_fresh_with_edit(g, tl.port_inputs, 7, req);
+  dec.ok
+    && tl_seek_checkpoint_o1(tl, 4) > 0
+    && rep.ok
+    && re_sessions_equal(rep.session, fresh)
+    && rep.reused_checkpoints == 5
+    && ts_ld_check_prov_nan()
+}
+
+/// Runs deep end-to-end verifiers across all six tooling tracks and returns a 6-tuple of pass flags:
+/// `(repl, doc_cover, sketchbook, live_debug, merge_driver, cross_compose)`.
+ts_verify_all_r9_01b_tracks() -> (bool, bool, bool, bool, bool, bool) = (
+  ts_verify_repl_deep(),
+  ts_verify_doc_cover_deep(),
+  ts_verify_sketchbook_deep(),
+  ts_verify_live_debug_deep(),
+  md_merge_self_check()[0],
+  ts_cross_compose_self_check()[0],
+);
 
 // --- 2. Pinned Hardware-PMU Scaling Drivers (Return Strictly > 0 on Valid Runs) ---
 
-/// Linear 1x -> 8x unified tooling regression sweep:
-/// script lex/scan + doc-directive check/Markdown + verdict-cache build + 3-way semantic merge.
-ts_bench_unified_sweep_linear(n: int) -> int = {
-    local cnt = if n < 8 { 8 } else { n };
-    local sbuf = rparse_build_script_buf(cnt);
-    local lex_sum = rparse_scan_script_buf(sbuf);
-    local doc_sum = doc_cover_bench_doc_pipeline(cnt);
-    local cap = loop {
-        initial p = 2; while p < cnt * 2; p' = p * 2;
-    }.p;
-    local vtbl = verdict_flat_table_build(cap, cnt);
-    local m_sum = md_bench_merge_linear(cnt);
-    if lex_sum > 0 && doc_sum > 0 && m_sum > 0 && vtbl[2] == cap - 1 {
-        lex_sum + doc_sum + m_sum + cap
-    } else { -1 }
-};
+/// Linear 1x -> 8x unified tooling regression sweep: script lex/scan + doc-directive check/Markdown +
+/// verdict-cache build + 3-way semantic merge.
+ts_bench_unified_sweep_linear(n: int) -> int {
+  cnt = max(n, 8);
+  lex_sum = rparse_scan_script_buf(rparse_build_script_buf(cnt));
+  doc_sum = doc_cover_bench_doc_pipeline(cnt);
+  cap = loop {
+    initial .p = 2;
+    while p < cnt * 2;
+    p' = p * 2;
+  }.p;
+  vtbl = verdict_flat_table_build(cap, cnt);
+  m_sum = md_bench_merge_linear(cnt);
+  if lex_sum > 0 && doc_sum > 0 && m_sum > 0 && vtbl[2] == cap - 1 then lex_sum
+    + doc_sum
+    + m_sum
+    + cap else -1
+}
 
 // Tail-recursive ZERO-ALLOCATION O(1) lookup across verdict cache + clean-merge tables.
 local ts_o1_batch_step(
-    vc_k: [int], vc_v: [int], vc_m: int, vc_cnt: int,
-    md_k: [int], md_v: [int], md_m: int, md_cnt: int,
-    rem: int, acc: int,
-) -> int =
-    if rem <= 0 {
-        acc
-    } else {
-        local vi = ((rem * 37) mod vc_cnt) else #divByZero -> 0;
-        local mi = ((rem * 53) mod md_cnt) else #divByZero -> 0;
-        local vv = verdict_flat_table_lookup_o1(vc_k, vc_v, vc_m, vi + 1, 0, 0);
-        local mv = md_clean_table_lookup_o1(md_k, md_v, md_m, mi + 1);
-        ts_o1_batch_step(vc_k, vc_v, vc_m, vc_cnt, md_k, md_v, md_m, md_cnt, rem - 1, acc + vv + mv)
-    };
+  vc_k: [int],
+  vc_v: [int],
+  vc_m: int,
+  vc_cnt: int,
+  md_k: [int],
+  md_v: [int],
+  md_m: int,
+  md_cnt: int,
+  rem: int,
+  acc: int,
+) -> int = if rem <= 0 { acc } else {
+  vi = rem * 37 mod vc_cnt else #divByZero -> 0;
+  mi = rem * 53 mod md_cnt else #divByZero -> 0;
+  vv = verdict_flat_table_lookup_o1(vc_k, vc_v, vc_m, vi + 1, 0, 0);
+  mv = md_clean_table_lookup_o1(md_k, md_v, md_m, mi + 1);
+  ts_o1_batch_step(vc_k, vc_v, vc_m, vc_cnt, md_k, md_v, md_m, md_cnt, rem - 1, acc + vv + mv)
+};
 
-/// Executes 128 zero-allocation O(1) lookups across pre-built verdict-cache and clean-merge
-/// tables; returns `-1` when either table count is non-positive.
+/// Executes 128 zero-allocation O(1) lookups across pre-built verdict-cache and clean-merge tables; returns
+/// `-1` when either table count is non-positive.
 ts_bench_o1_cache_and_merge_lookup(
-    vc_k: [int], vc_v: [int], vc_m: int, vc_cnt: int,
-    md_k: [int], md_v: [int], md_m: int, md_cnt: int,
-) -> int =
-    if vc_cnt <= 0 || md_cnt <= 0 { -1 }
-    else { ts_o1_batch_step(vc_k, vc_v, vc_m, vc_cnt, md_k, md_v, md_m, md_cnt, 128, 1) };
+  vc_k: [int],
+  vc_v: [int],
+  vc_m: int,
+  vc_cnt: int,
+  md_k: [int],
+  md_v: [int],
+  md_m: int,
+  md_cnt: int,
+) -> int = if vc_cnt <= 0 || md_cnt <= 0 { -1 } else {
+  ts_o1_batch_step(vc_k, vc_v, vc_m, vc_cnt, md_k, md_v, md_m, md_cnt, 128, 1)
+};
 
 // Intentional O(N) linear scan for the `SublinearLimitExceeded` negative control.
-local ts_linear_scan_step(xs: [int], i: int, n: int, acc: int) -> int =
-    if i >= n { acc }
-    else {
-        local v = xs[i] else #outOfBounds -> 0;
-        ts_linear_scan_step(xs, i + 1, n, (acc + abs(v) + 1) mod 1000000007)
-    };
+local ts_linear_scan_step(xs: [int], i: int, n: int, acc: int) -> int = if i >= n { acc } else {
+  v = xs[i] else #outOfBounds -> 0;
+  ts_linear_scan_step(xs, i + 1, n, (acc + abs(v) + 1) mod 1000000007)
+};
 
-/// Runs an intentional O(N) linear scan over `xs` as a negative control proving sublinear PMU
-/// scaling checks reject linear-time workloads; returns `-1` on empty input.
-ts_bench_linear_scan_neg(xs: [int]) -> int =
-    if xs.len <= 0 { -1 } else { ts_linear_scan_step(xs, 0, xs.len, 1) };
+/// Runs an intentional O(N) linear scan over [xs] as a negative control proving sublinear PMU scaling checks
+/// reject linear-time workloads; returns `-1` on empty input.
+ts_bench_linear_scan_neg(xs: [int]) -> int = if xs.len <= 0 then -1 else ts_linear_scan_step(
+  xs,
+  0,
+  xs.len,
+  1,
+);

@@ -20,9 +20,10 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -42,7 +43,8 @@ struct CompiledUnitJit {
 
 impl CompiledUnitJit {
     fn compile_src(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_source(name, src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(!unit.has_errors(), "compile errors in `{name}`");
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;
         let jit = JitModule::compile(
@@ -76,9 +78,12 @@ fn read_composed_futamura_with_o1_driver() -> Result<String, Box<dyn Error>> {
     let mut out = String::new();
     for rel in [
         "repl/futamura_parse.zed",
+        "repl/futamura_parse_expr.zed",
         "repl/futamura_zir.zed",
+        "repl/futamura_zir_wx.zed",
         "repl/futamura_native.zed",
         "repl/futamura.zed",
+        "repl/futamura_redef.zed",
         "repl/futamura_bench.zed",
     ] {
         out.push_str(&read_tooling_file(rel)?);
@@ -87,8 +92,8 @@ fn read_composed_futamura_with_o1_driver() -> Result<String, Box<dyn Error>> {
     out.push_str(
         r#"
 rfut_bench_cold_interp_and_redef_o1(s: FutamuraSession, target_slot: int, reps: int) -> int = {
-    local cold_src = Bytes(54, 32, 42, 32, 55);
-    local cold_v = match fparse_compile_source(cold_src, 0, 0, false) {
+    cold_src = Bytes(54, 32, 42, 32, 55);
+    cold_v = match fparse_compile_source(cold_src, 0, 0, false) {
         #invalidZir -> -1,
         pkt -> match fzir_eval_zir(fzir_from_packet(pkt), 0, 256, 1) {
             #invalidZir -> -1, #capDenied -> -1, #divByZero -> -1,

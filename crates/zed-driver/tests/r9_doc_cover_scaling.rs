@@ -24,7 +24,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -60,7 +60,8 @@ fn compile_entry_jit(
     full.push_str(mod_src);
     full.push('\n');
     full.push_str(entry_src);
-    let mut unit = compile_source(tag, &full, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, &full, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "{tag}: compile error:\n{}",
@@ -219,19 +220,19 @@ fn r9_doc_cover_shrink_ddmin_linear_scaling() -> BenchRes {
 
 const SHRINK_BY_DRIVER: &str = r#"
 local count_ge10(xs: [int]) -> int = loop {
-    initial i = 0; initial c = 0;
+    initial i = 0; initial .c = 0;
     while i < xs.len;
     c' = c + (if (xs[i] else #outOfBounds -> 0) >= 10 { 1 } else { 0 });
     i' = i + 1;
 }.c;
 setup_shrink_list(n: int) -> [int] = loop {
-    initial i = 0; initial out = [];
+    initial i = 0; initial .out = [];
     while i < n;
     out' = out.push(if (i mod 2) == 0 { 12 } else { 3 });
     i' = i + 1;
 }.out;
 main(xs: [int]) -> int = {
-    local r = shrink_list_by(xs, ys -> count_ge10(ys) >= 2);
+    r = shrink_list_by(xs, ys -> count_ge10(ys) >= 2);
     r.minimal.len * 100 + r.steps + 1
 };
 "#;
@@ -256,7 +257,12 @@ fn r9_doc_cover_shrink_list_by_linear_scaling() -> BenchRes {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut full = fs::read_to_string(root.join("zed/tooling/doc_cover/test_shrink.zed"))?;
     full.push_str(SHRINK_BY_DRIVER);
-    let mut unit = compile_source("bench_dc_shrink_by.zed", &full, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "bench_dc_shrink_by.zed",
+        &full,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "shrink_list_by compile failed:\n{}",
@@ -380,7 +386,12 @@ main(c: VerdictCache, count: int, collide: bool) -> int =
     verdict_cache_bench_lookup(c, count, collide);
 "#,
     );
-    let mut unit = compile_source("bench_dc_cache_prod.zed", &full, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "bench_dc_cache_prod.zed",
+        &full,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "cache prod compile failed:\n{}",

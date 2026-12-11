@@ -13,8 +13,8 @@ use std::fs;
 use std::path::Path;
 
 use zed_driver::{
-    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source,
-    verify_differential,
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, verify_differential_with_mode,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -71,18 +71,18 @@ local commit_val_hit(s: RsessState, sym: int, alpha: int, op: int, rhs: int, d0:
     }};
 
 main() -> (bool, bool, bool, bool, bool, bool) = {{
-    local base_eq = cell_alpha({b_p}) >= 0 && cell_alpha({b_p}) == cell_alpha({b_q});
-    local field_diff = cell_alpha({f_p}) >= 0 && cell_alpha({f_q}) >= 0 && cell_alpha({f_p}) != cell_alpha({f_q});
-    local label_diff = cell_alpha({l_p}) >= 0 && cell_alpha({l_q}) >= 0 && cell_alpha({l_p}) != cell_alpha({l_q});
-    local str_diff = cell_alpha({s_1}) >= 0 && cell_alpha({s_2}) >= 0 && cell_alpha({s_1}) != cell_alpha({s_2});
+    base_eq = cell_alpha({b_p}) >= 0 && cell_alpha({b_p}) == cell_alpha({b_q});
+    field_diff = cell_alpha({f_p}) >= 0 && cell_alpha({f_q}) >= 0 && cell_alpha({f_p}) != cell_alpha({f_q});
+    label_diff = cell_alpha({l_p}) >= 0 && cell_alpha({l_q}) >= 0 && cell_alpha({l_p}) != cell_alpha({l_q});
+    str_diff = cell_alpha({s_1}) >= 0 && cell_alpha({s_2}) >= 0 && cell_alpha({s_1}) != cell_alpha({s_2});
 
     // Session hardening: identical (sym_id, alpha_hash) with distinct (op, rhs) must miss & re-evaluate.
-    local ok1 = match rsess_new(8, 5) {{
+    ok1 = match rsess_new(8, 5) {{
         #invalidConfig -> (false, false),
         s0 -> {{
-            local c_base = commit_val_hit(s0, 1, 111, 0, 10, -1);
-            local c1 = commit_val_hit(c_base[3], 0, 777, 1, 5, 1);
-            local c2 = commit_val_hit(c1[3], 0, 777, 2, 7, 1);
+            c_base = commit_val_hit(s0, 1, 111, 0, 10, -1);
+            c1 = commit_val_hit(c_base[3], 0, 777, 1, 5, 1);
+            c2 = commit_val_hit(c1[3], 0, 777, 2, 7, 1);
             (c_base[0] && c1[0] && c2[0] && !c2[1], c2[2] == 17 && c2[2] != c1[2])
         }},
     }};
@@ -96,16 +96,27 @@ main() -> (bool, bool, bool, bool, bool, bool) = {{
 fn alpha_hash_respects_fields_labels_strings() -> TestRes {
     let parse_src = load_zed("zed/tooling/repl/parse.zed")?;
     let sess_src = load_zed("zed/tooling/repl/session.zed")?;
+    let sess_commit_src = load_zed("zed/tooling/repl/session_commit.zed")?;
     let driver = build_repl_driver();
 
-    let full = format!("{parse_src}\n\n{sess_src}\n\n{driver}\n");
-    let unit = compile_source("r9_a17_repl_regress.zed", &full, CompileConfig::default())?;
+    let full = format!("{parse_src}\n\n{sess_src}\n\n{sess_commit_src}\n\n{driver}\n");
+    let unit = compile_source_with_mode(
+        "r9_a17_repl_regress.zed",
+        &full,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
-    let rep = verify_differential("r9_a17_repl_regress", &full, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        "r9_a17_repl_regress",
+        &full,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);

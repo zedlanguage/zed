@@ -31,13 +31,14 @@ use zed_codegen::{
     emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, format_source_with_mode, inspect_elf64,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_rt::RtContext;
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -368,7 +369,8 @@ fn find_hygiene_violation(content: &str) -> Option<String> {
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "compile errors in `{name}`:\n{}",
@@ -378,7 +380,8 @@ fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dy
 }
 
 fn verify_4way_and_elf(tag: &str, src: &str, expected_canonical: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(
         rep.max_check_executions, 1,
         "[{tag}] duplicate checker execution"
@@ -466,14 +469,19 @@ fn r9_sketch_ide_all_5_modules_parse_format_check_and_hygiene() -> TestRes {
             return Err(format!("hygiene violation `{hit}` in `{rel}`").into());
         }
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(idx as u32 + 1), &src, &mut interner);
+        let parsed = parse_module_with_mode(
+            FileId(idx as u32 + 1),
+            &src,
+            &mut interner,
+            SyntaxMode::DotAssign,
+        );
         assert!(
             parsed.errors.is_empty(),
             "parse errors in `{rel}`: {:?}",
             parsed.errors
         );
-        let fmt1 = format_source(rel, &src)?;
-        let fmt2 = format_source(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on `{rel}`"
@@ -557,7 +565,7 @@ fn r9_sketch_ide_vscode_manifest_and_tm_grammar_rfc8259_strict() -> TestRes {
 const NOTEBOOK_DRIVER: &str = r#"
 main() -> (bool, bool, bool, bool) = {
     // Out-of-order diamond: cell 0 = Add(1, 2), cell 1 = Clamp(3, 50), cell 2 = Affine(1, 2, 5), cell 3 = Const(100).
-    local g = NbGraph(
+    g = NbGraph(
         n: 4,
         ops: [nb_op_add(), nb_op_narrow_clamp(), nb_op_affine(), nb_op_const()],
         dep_a: [1, 3, 1, -1],
@@ -566,35 +574,35 @@ main() -> (bool, bool, bool, bool) = {
         scale_vals: [1, 1, 2, 1],
         base_strata: [nb_stratum_static(), nb_stratum_init_once(), nb_stratum_static(), nb_stratum_wave_reactive()],
     );
-    local st0 = nb_eval_full(g);
+    st0 = nb_eval_full(g);
     // Edit cell 3: 100 -> 200 (narrow-waist cell 1 stays 1 -> early cutoff halts cascade!).
-    local e1 = nb_eval_cell_edit(st0, 3, 200);
-    local full1 = nb_eval_full(e1.state.graph);
-    local cut_ok = e1.ok && e1.recomputed == 2 && e1.cutoffs == 1
+    e1 = nb_eval_cell_edit(st0, 3, 200);
+    full1 = nb_eval_full(e1.state.graph);
+    cut_ok = e1.ok && e1.recomputed == 2 && e1.cutoffs == 1
         && e1.state.total_digest == full1.total_digest
         && nb_get(e1.state.out_vals, 0, -1) == 8;
     // Edit cell 3: 200 -> 10 (crosses threshold 50 -> cascades through diamond cleanly!).
-    local e2 = nb_eval_cell_edit(e1.state, 3, 10);
-    local full2 = nb_eval_full(e2.state.graph);
-    local casc_ok = e2.ok && e2.recomputed == 4 && e2.cutoffs == 0
+    e2 = nb_eval_cell_edit(e1.state, 3, 10);
+    full2 = nb_eval_full(e2.state.graph);
+    casc_ok = e2.ok && e2.recomputed == 4 && e2.cutoffs == 0
         && e2.state.total_digest == full2.total_digest
         && nb_get(e2.state.out_vals, 0, -1) == 5;
     // Cycle graph 0 -> 1 -> 0 fails closed with #cellCycle.
-    local cyc = NbGraph(
+    cyc = NbGraph(
         n: 2, ops: [nb_op_affine(), nb_op_affine()], dep_a: [1, 0], dep_b: [-1, -1],
         const_vals: [1, 1], scale_vals: [1, 1], base_strata: [0, 0],
     );
-    local cyc_ok = !nb_eval_full(cyc).ok && nb_eval_full(cyc).err == nb_err_cycle();
+    cyc_ok = !nb_eval_full(cyc).ok && nb_eval_full(cyc).err == nb_err_cycle();
     // Malformed .znb byte streams fail closed.
-    local bad_znb = nb_validate_znb_bytes(Bytes(123, 34, 102, 111, 114, 109, 97, 116, 34, 58, 34, 122, 110, 98, 34, 93));
-    local znb_ok = !bad_znb.ok && bad_znb.err == nb_err_malformed_znb();
+    bad_znb = nb_validate_znb_bytes(Bytes(123, 34, 102, 111, 114, 109, 97, 116, 34, 58, 34, 122, 110, 98, 34, 93));
+    znb_ok = !bad_znb.ok && bad_znb.err == nb_err_malformed_znb();
     (cut_ok, casc_ok, cyc_ok, znb_ok)
 };
 "#;
 
 const DAG_MARGIN_DRIVER: &str = r#"
 main() -> (bool, bool, bool, bool) = {
-    local inp = DagMarginInput(
+    inp = DagMarginInput(
         num_lines: 5,
         line_strata: [0, 1, 2, 2, 0],
         line_dirty: [false, false, true, false, false],
@@ -604,35 +612,35 @@ main() -> (bool, bool, bool, bool) = {
         edge_dst: [1, 2, 3, 1],
         edge_kind: [dagm_edge_data(), dagm_edge_reactive(), dagm_edge_reactive(), dagm_edge_back()],
     );
-    local lay = dagm_layout(inp);
-    local lay_ok = lay.ok && lay.back_edge_count == 1 && lay.dirty_count == 1 && lay.cutoff_count == 1 && lay.max_lanes >= 1;
-    local cone = dagm_select_cone(inp, 2);
-    local cone_ok = cone.ok && cone.folded_visible_count == 4 && !dagm_get_b(cone.in_cone, 4, true);
+    lay = dagm_layout(inp);
+    lay_ok = lay.ok && lay.back_edge_count == 1 && lay.dirty_count == 1 && lay.cutoff_count == 1 && lay.max_lanes >= 1;
+    cone = dagm_select_cone(inp, 2);
+    cone_ok = cone.ok && cone.folded_visible_count == 4 && !dagm_get_b(cone.in_cone, 4, true);
     // Dragging rank-sensitive line 2 or crossing rank block fails; inverting 0->1 fails; bad dims preserves err.
-    local d_rank = dagm_can_drag_line(inp, 2, 3);
-    local d_dep = dagm_can_drag_line(inp, 0, 1);
-    local d_bad_dims = dagm_can_drag_line(DagMarginInput(
+    d_rank = dagm_can_drag_line(inp, 2, 3);
+    d_dep = dagm_can_drag_line(inp, 0, 1);
+    d_bad_dims = dagm_can_drag_line(DagMarginInput(
         num_lines: 2, line_strata: [0], line_dirty: [false, false],
         line_cutoff: [false, false], line_rank_group: [0, 0],
         edge_src: [], edge_dst: [], edge_kind: [],
     ), 0, 1);
-    local d_free = dagm_can_drag_line(DagMarginInput(
+    d_free = dagm_can_drag_line(DagMarginInput(
         num_lines: 3, line_strata: [0, 0, 0], line_dirty: [false, false, false],
         line_cutoff: [false, false, false], line_rank_group: [0, 0, 0],
         edge_src: [0], edge_dst: [2], edge_kind: [dagm_edge_data()],
     ), 1, 0);
-    local drag_ok = !d_rank.allowed && d_rank.err == dagm_err_rank_violation()
+    drag_ok = !d_rank.allowed && d_rank.err == dagm_err_rank_violation()
         && !d_dep.allowed && d_dep.err == dagm_err_rank_violation()
         && !d_bad_dims.allowed && d_bad_dims.err == dagm_err_bad_dims()
         && d_free.allowed;
-    local rend_ok = dagm_render_ascii(lay).len > 20 && dagm_render_json(lay).len > 80;
+    rend_ok = dagm_render_ascii(lay).len > 20 && dagm_render_json(lay).len > 80;
     (lay_ok, cone_ok, drag_ok, rend_ok)
 };
 "#;
 
 const LIVE_DOC_DRIVER: &str = r#"
 main() -> (bool, bool, bool, bool) = {
-    local d0 = LiveDoc(
+    d0 = LiveDoc(
         block_kinds: [ldoc_kind_prose(), ldoc_kind_code(), ldoc_kind_eval()],
         cell_refs: [-1, 0, 0],
         content_hashes: [111, 222, 0],
@@ -640,51 +648,51 @@ main() -> (bool, bool, bool, bool) = {
         cached_hashes: [0, 0, 999],
         revision: 1,
     );
-    local d_prose = ldoc_append_prose(d0, 555);
-    local prose_inv = ldoc_compiled_zir_digest(d0) == ldoc_compiled_zir_digest(d_prose);
-    local stale0 = ldoc_detect_stale(d_prose, [777]);
-    local stale_ok = stale0.ok && stale0.stale_count == 1;
-    local exp_fail = ldoc_export_snapshot_json(d_prose, [777], true);
-    local fail_ok = !exp_fail.ok && exp_fail.err == ldoc_err_stale_snapshot();
-    local syn = ldoc_sync_outputs(d_prose, [42], [777]);
-    local exp_ok = ldoc_export_snapshot_json(syn.doc, [777], true);
-    local sync_ok = syn.ok && syn.synced_count == 1 && exp_ok.ok && exp_ok.stale_count == 0;
+    d_prose = ldoc_append_prose(d0, 555);
+    prose_inv = ldoc_compiled_zir_digest(d0) == ldoc_compiled_zir_digest(d_prose);
+    stale0 = ldoc_detect_stale(d_prose, [777]);
+    stale_ok = stale0.ok && stale0.stale_count == 1;
+    exp_fail = ldoc_export_snapshot_json(d_prose, [777], true);
+    fail_ok = !exp_fail.ok && exp_fail.err == ldoc_err_stale_snapshot();
+    syn = ldoc_sync_outputs(d_prose, [42], [777]);
+    exp_ok = ldoc_export_snapshot_json(syn.doc, [777], true);
+    sync_ok = syn.ok && syn.synced_count == 1 && exp_ok.ok && exp_ok.stale_count == 0;
     (prose_inv, stale_ok, fail_ok, sync_ok)
 };
 "#;
 
 const VSCODE_PROTO_DRIVER: &str = r#"
 main() -> (bool, bool, bool, bool) = {
-    local uri = Bytes(102, 105, 108, 101, 58, 47, 47, 47, 97, 46, 122, 101, 100);
-    local n1 = vsp_encode_dag_margin(uri, 3, 2, 1, 1, 1);
-    local n2 = vsp_encode_live_doc_sync(uri, 4, 888, 2, 0);
-    local n3 = vsp_encode_cell_result(uri, 1, 2, 42, 555, true);
-    local n4 = vsp_encode_watch_probe(uri, 7, Bytes(120, 43, 49), Bytes(52, 50), 919);
-    local enc_ok = n1.ok && n2.ok && n3.ok && n4.ok;
-    local bad_p = vsp_encode_cell_result(uri, -1, 2, 0, 1, false);
-    local fail_enc = !bad_p.ok && bad_p.err == vsp_err_invalid_params();
+    uri = Bytes(102, 105, 108, 101, 58, 47, 47, 47, 97, 46, 122, 101, 100);
+    n1 = vsp_encode_dag_margin(uri, 3, 2, 1, 1, 1);
+    n2 = vsp_encode_live_doc_sync(uri, 4, 888, 2, 0);
+    n3 = vsp_encode_cell_result(uri, 1, 2, 42, 555, true);
+    n4 = vsp_encode_watch_probe(uri, 7, Bytes(120, 43, 49), Bytes(52, 50), 919);
+    enc_ok = n1.ok && n2.ok && n3.ok && n4.ok;
+    bad_p = vsp_encode_cell_result(uri, -1, 2, 0, 1, false);
+    fail_enc = !bad_p.ok && bad_p.err == vsp_err_invalid_params();
     // Decoder checks: valid notification, unknown method (-32601), empty params (-32602), parse error (-32700).
-    local valid_bs = Bytes(
+    valid_bs = Bytes(
         123, 34, 106, 115, 111, 110, 114, 112, 99, 34, 58, 34, 50, 46, 48, 34, 44,
         34, 109, 101, 116, 104, 111, 100, 34, 58, 34, 122, 101, 100, 47, 100, 97, 103, 77, 97, 114, 103, 105, 110, 34, 44,
         34, 112, 97, 114, 97, 109, 115, 34, 58, 123, 34, 114, 34, 58, 49, 125, 125,
     );
-    local empty_p = Bytes(
+    empty_p = Bytes(
         123, 34, 106, 115, 111, 110, 114, 112, 99, 34, 58, 34, 50, 46, 48, 34, 44,
         34, 109, 101, 116, 104, 111, 100, 34, 58, 34, 122, 101, 100, 47, 100, 97, 103, 77, 97, 114, 103, 105, 110, 34, 44,
         34, 112, 97, 114, 97, 109, 115, 34, 58, 123, 125, 125,
     );
-    local bad_m = Bytes(
+    bad_m = Bytes(
         123, 34, 106, 115, 111, 110, 114, 112, 99, 34, 58, 34, 50, 46, 48, 34, 44,
         34, 109, 101, 116, 104, 111, 100, 34, 58, 34, 122, 101, 100, 47, 110, 111, 112, 101, 34, 44,
         34, 112, 97, 114, 97, 109, 115, 34, 58, 123, 34, 114, 34, 58, 49, 125, 125,
     );
-    local dec_ok = vsp_decode_notification(valid_bs).ok
+    dec_ok = vsp_decode_notification(valid_bs).ok
         && vsp_decode_notification(valid_bs).method_id == vsp_m_dag_margin()
         && vsp_decode_notification(empty_p).err == vsp_err_invalid_params()
         && vsp_decode_notification(bad_m).err == vsp_err_method_not_found()
         && vsp_decode_notification(Bytes(123, 7, 125)).err == vsp_err_parse();
-    local o1_ok = vsp_dispatch_method_o1(vsp_m_cell_result(), 12, 0, 2) == vsp_m_cell_result()
+    o1_ok = vsp_dispatch_method_o1(vsp_m_cell_result(), 12, 0, 2) == vsp_m_cell_result()
         && vsp_dispatch_method_o1(9, 12, 0, 0) == vsp_err_method_not_found();
     (enc_ok, fail_enc, dec_ok, o1_ok)
 };
@@ -721,9 +729,9 @@ fn r9_sketch_ide_4way_parity_and_stripped_elf_audit() -> TestRes {
     let composed = format!(
         "{nb}\n{dm}\n{ld}\n{vp}\n{sk}\n\
          main() -> (int, bool, bool) = {{\n\
-             local st = nb_eval_full(nb_build_narrow_waist_chain(12));\n\
-             local ed = nb_eval_cell_edit(st, 0, 200);\n\
-             local lay = dagm_bench_layout_linear(12);\n\
+             st = nb_eval_full(nb_build_narrow_waist_chain(12));\n\
+             ed = nb_eval_cell_edit(st, 0, 200);\n\
+             lay = dagm_bench_layout_linear(12);\n\
              (sketch_facade_self_check(), ed.ok && ed.cutoffs == 1 && lay > 0, vsp_dispatch_method_o1(1, 8, 1, 0) == 1)\n\
          }};\n"
     );
@@ -743,12 +751,12 @@ probe_margin_json() -> Utf8String = dagm_render_json(dagm_layout(DagMarginInput(
     edge_src: [0, 1, 2], edge_dst: [1, 2, 1], edge_kind: [0, 2, 1],
 )));
 probe_livedoc_json() -> Utf8String = {
-    local d0 = LiveDoc(
+    d0 = LiveDoc(
         block_kinds: [ldoc_kind_prose(), ldoc_kind_code(), ldoc_kind_eval()],
         cell_refs: [-1, 0, 0], content_hashes: [11, 22, 0],
         cached_vals: [0, 0, 0], cached_hashes: [0, 0, 0], revision: 1,
     );
-    local syn = ldoc_sync_outputs(d0, [42], [777]);
+    syn = ldoc_sync_outputs(d0, [42], [777]);
     ldoc_export_snapshot_json(syn.doc, [777], true).snapshot_json
 };
 probe_vsp_margin_escaped() -> Utf8String = vsp_encode_dag_margin(
@@ -760,11 +768,11 @@ probe_vsp_cell() -> Utf8String = vsp_encode_cell_result(Bytes(97, 46, 122, 110, 
 probe_vsp_probe() -> Utf8String = vsp_encode_watch_probe(Bytes(97, 46, 122, 101, 100), 5, Bytes(120, 43, 49), Bytes(52, 50), 333).json;
 probe_facade_status() -> Utf8String = sketch_ide_status_json(sketch_profile_playground(), 6, 1, 888);
 probe_multiwave_parity() -> bool = {
-    local st0 = nb_eval_full(nb_build_narrow_waist_chain(64));
-    local e1 = nb_eval_cell_edit(st0, 0, 250);
-    local f1 = nb_eval_full(e1.state.graph);
-    local e2 = nb_eval_cell_edit(e1.state, 0, 10);
-    local f2 = nb_eval_full(e2.state.graph);
+    st0 = nb_eval_full(nb_build_narrow_waist_chain(64));
+    e1 = nb_eval_cell_edit(st0, 0, 250);
+    f1 = nb_eval_full(e1.state.graph);
+    e2 = nb_eval_cell_edit(e1.state, 0, 10);
+    f2 = nb_eval_full(e2.state.graph);
     e1.ok && e1.recomputed == 2 && e1.cutoffs == 1
         && e1.state.total_digest == f1.total_digest
         && nb_get(e1.state.out_vals, 63, -1) == nb_get(f1.out_vals, 63, -2)
@@ -916,15 +924,15 @@ fn r9_sketch_ide_decoder_depth_and_znb_soundness_regressions() -> TestRes {
     let reg_src = format!(
         "{nb}\n{vp}\n\
          probe_all_regressions() -> bool = {{\n\
-             local vz = nb_validate_znb_bytes({valid_znb_lit});\n\
-             local nz = nb_validate_znb_bytes({nested_znb_lit});\n\
-             local dz = nb_validate_znb_bytes({dup_znb_lit});\n\
-             local r1 = vsp_decode_notification({spoof_nested_m});\n\
-             local r2 = vsp_decode_notification({spoof_wrapped});\n\
-             local r3 = vsp_decode_notification({spoof_bad_p});\n\
-             local r4 = vsp_decode_notification({valid_nested_empty});\n\
-             local r5 = vsp_decode_notification({dup_method});\n\
-             local r6 = vsp_decode_notification({dup_params});\n\
+             vz = nb_validate_znb_bytes({valid_znb_lit});\n\
+             nz = nb_validate_znb_bytes({nested_znb_lit});\n\
+             dz = nb_validate_znb_bytes({dup_znb_lit});\n\
+             r1 = vsp_decode_notification({spoof_nested_m});\n\
+             r2 = vsp_decode_notification({spoof_wrapped});\n\
+             r3 = vsp_decode_notification({spoof_bad_p});\n\
+             r4 = vsp_decode_notification({valid_nested_empty});\n\
+             r5 = vsp_decode_notification({dup_method});\n\
+             r6 = vsp_decode_notification({dup_params});\n\
              vz.ok && vz.cell_count == 2\n\
                  && !nz.ok && nz.err == nb_err_malformed_znb()\n\
                  && !dz.ok && dz.err == nb_err_malformed_znb()\n\

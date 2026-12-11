@@ -27,18 +27,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_check::{CheckConfig, check_module_source};
+use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_codegen::ffi_call::{extract_elf_rpaths, extract_elf_symbol_records};
 use zed_codegen::{
     AotConfig, AotOutputMode, COMPILER_SYMBOL_DENYLIST, LinkConfig, OptLevel, emit_module_object,
     link_executable,
 };
 use zed_driver::{
-    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig, compile_source,
-    format_source, inspect_elf64, run_jit, verify_differential,
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig,
+    compile_source_with_mode, format_source_with_mode, inspect_elf64, run_jit,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
+use zed_syntax::SyntaxMode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -80,8 +82,11 @@ fn read_tooling_file(rel: &str) -> Result<String, Box<dyn Error>> {
 fn read_composed_repl_sources() -> Result<String, Box<dyn Error>> {
     let parse_src = read_tooling_file("repl/parse.zed")?;
     let session_src = read_tooling_file("repl/session.zed")?;
+    let commit_src = read_tooling_file("repl/session_commit.zed")?;
     let facade_src = read_tooling_file("repl.zed")?;
-    Ok(format!("{parse_src}\n{session_src}\n{facade_src}\n"))
+    Ok(format!(
+        "{parse_src}\n{session_src}\n{commit_src}\n{facade_src}\n"
+    ))
 }
 
 fn zed_bytes_literal(text: &str) -> String {
@@ -90,7 +95,7 @@ fn zed_bytes_literal(text: &str) -> String {
 }
 
 fn run_zed_canonical(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "[{tag}] compile errors:\n{}",
@@ -106,7 +111,7 @@ fn assert_4way_and_stripped_elf(
     src: &str,
     expected: &str,
 ) -> Result<u64, Box<dyn Error>> {
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "[{tag}] compile errors:\n{}",
@@ -116,7 +121,8 @@ fn assert_4way_and_stripped_elf(
     assert_eq!(jit_out.live_objects, 0, "[{tag}] leaked objects in JIT");
     assert_eq!(jit_out.canonical, expected, "[{tag}] JIT output mismatch");
 
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.kernel_canonical, expected, "[{tag}] kernel mismatch");
     assert_eq!(
         rep.jit_pre_pe_canonical, expected,
@@ -198,37 +204,63 @@ fn assert_4way_and_stripped_elf(
 #[test]
 fn r9_repl_script_modules_parse_format_and_check_uniform_blocks() -> TestRes {
     assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
-    for rel in ["repl.zed", "repl/parse.zed", "repl/session.zed"] {
+    for rel in [
+        "repl.zed",
+        "repl/parse.zed",
+        "repl/session.zed",
+        "repl/session_commit.zed",
+    ] {
         let src = read_tooling_file(rel)?;
         let loc = src.lines().count();
         assert!(
             loc <= 500,
             "[{rel}] {loc} LOC exceeds 500-LOC module budget"
         );
-        let mut interner = Interner::new();
-        let (parsed, _resolved, typed) = check_module_source(FileId(0), &src, &mut interner);
-        assert!(
-            parsed.errors.is_empty(),
-            "[{rel}] parse errors: {:?}",
-            parsed.errors
-        );
-        assert!(
-            typed.diags.is_empty(),
-            "[{rel}] unexpected uniform-block diagnostics: {:?}",
-            typed.diags
-        );
-        let fmt1 = format_source(rel, &src)?;
-        let fmt2 = format_source(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "[{rel}] formatter not idempotent"
         );
     }
+    let session_pair = format!(
+        "{}\n{}\n",
+        read_tooling_file("repl/session.zed")?,
+        read_tooling_file("repl/session_commit.zed")?
+    );
+    for (label, src) in [
+        ("repl.zed", read_tooling_file("repl.zed")?),
+        ("repl/parse.zed", read_tooling_file("repl/parse.zed")?),
+        ("repl/session+commit.zed", session_pair),
+    ] {
+        let mut interner = Interner::new();
+        let (parsed, _resolved, typed) = check_module_source_with_config(
+            FileId(0),
+            &src,
+            &mut interner,
+            CheckConfig::DOT_ASSIGN,
+        );
+        assert!(
+            parsed.errors.is_empty(),
+            "[{label}] parse errors: {:?}",
+            parsed.errors
+        );
+        assert!(
+            typed.diags.is_empty(),
+            "[{label}] unexpected DotAssign diagnostics: {:?}",
+            typed.diags
+        );
+    }
 
-    // Verify all 3 modules also compose cleanly with zero symbol collisions.
+    // Verify all modules also compose cleanly with zero symbol collisions.
     let composed = read_composed_repl_sources()?;
     let mut interner = Interner::new();
-    let (parsed, _resolved, typed) = check_module_source(FileId(0), &composed, &mut interner);
+    let (parsed, _resolved, typed) = check_module_source_with_config(
+        FileId(0),
+        &composed,
+        &mut interner,
+        CheckConfig::DOT_ASSIGN,
+    );
     assert!(
         parsed.errors.is_empty(),
         "composed parse errors: {:?}",
@@ -246,7 +278,11 @@ fn r9_repl_script_modules_parse_format_and_check_uniform_blocks() -> TestRes {
 fn r9_repl_script_4way_parity_and_stripped_aot_elf_hygiene() -> TestRes {
     let facade_src = read_tooling_file("repl.zed")?;
     let parse_src = read_tooling_file("repl/parse.zed")?;
-    let session_src = read_tooling_file("repl/session.zed")?;
+    let session_src = format!(
+        "{}\n{}\n",
+        read_tooling_file("repl/session.zed")?,
+        read_tooling_file("repl/session_commit.zed")?
+    );
 
     let sz_facade = assert_4way_and_stripped_elf(
         "r9_repl_facade",
@@ -271,19 +307,19 @@ fn r9_repl_script_4way_parity_and_stripped_aot_elf_hygiene() -> TestRes {
     let unified_driver = format!(
         r#"
 main() -> (int, int, int, int) = {{
-    local sb = rparse_strip_shebang({script_lit});
-    local cli = rparse_script_cli_args({cli_lit});
-    local caps = match cli {{ #invalidArg -> -1, c -> c.granted_caps }};
-    local argc = match cli {{ #invalidArg -> -1, c -> c.arg_count }};
-    local ahash = match cli {{ #invalidArg -> 0, c -> c.args_hash }};
-    local plan = repl_plan_script({script_lit}, 2, caps, argc, ahash);
-    local plan_ok = match plan {{
+    sb = rparse_strip_shebang({script_lit});
+    cli = rparse_script_cli_args({cli_lit});
+    caps = match cli {{ #invalidArg -> -1, c -> c.granted_caps }};
+    argc = match cli {{ #invalidArg -> -1, c -> c.arg_count }};
+    ahash = match cli {{ #invalidArg -> 0, c -> c.args_hash }};
+    plan = repl_plan_script({script_lit}, 2, caps, argc, ahash);
+    plan_ok = match plan {{
         #invalidScript -> 0, #invalidCapability -> 0, #permissionDenied -> 0, #unclosedComment -> 0, #unclosedString -> 0,
         p -> if p.has_shebang && p.line_offset == 1 && p.granted_caps == 18 && p.arg_count == 2 {{ 1 }} else {{ 0 }},
     }};
-    local sb_ok = match sb {{ #invalidScript -> 0, info -> if info.has_shebang && info.line_offset == 1 {{ 1 }} else {{ 0 }} }};
-    local doc_rep = repl_dispatch_command({cmd_lit}, 0, 0, 0, true, 5);
-    local doc_ok = match doc_rep {{
+    sb_ok = match sb {{ #invalidScript -> 0, info -> if info.has_shebang && info.line_offset == 1 {{ 1 }} else {{ 0 }} }};
+    doc_rep = repl_dispatch_command({cmd_lit}, 0, 0, 0, true, 5);
+    doc_ok = match doc_rep {{
         #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0,
         r -> if r.cmd_kind == 2 && r.doc_code == 5 {{ 1 }} else {{ 0 }},
     }};
@@ -343,100 +379,100 @@ local unwrap_undo(
 }};
 
 local sym_val(s: RsessState, sym: int) -> int = {{
-    local cid = s.graph.sym_cell[sym] else #outOfBounds -> -1;
+    cid = s.graph.sym_cell[sym] else #outOfBounds -> -1;
     if cid < 0 {{ -999 }} else {{ s.cells.val[cid] else #outOfBounds -> -999 }}
 }};
 
 local sym_evals(s: RsessState, sym: int) -> int = {{
-    local cid = s.graph.sym_cell[sym] else #outOfBounds -> -1;
+    cid = s.graph.sym_cell[sym] else #outOfBounds -> -1;
     if cid < 0 {{ -1 }} else {{ s.cells.evals[cid] else #outOfBounds -> -1 }}
 }};
 
 main() -> (int, int, int, int, int, int, int, int) = {{
     // 1. Alpha-invariant, comment-insensitive, and type-annotation-sensitive hashes (P0-2).
-    local hx1 = cell_hash({cell_x1});
-    local hx2 = cell_hash({cell_x1_comment});
-    local hla = cell_hash({cell_lam_a});
-    local hlb = cell_hash({cell_lam_b});
-    local hlpa = cell_hash({cell_lam_pa});
-    local hlpb = cell_hash({cell_lam_pb});
-    local hti = cell_hash({cell_ty_int});
-    local htic = cell_hash({cell_ty_int_c});
-    local htb = cell_hash({cell_ty_bool});
-    local alpha_ok = if hx1 >= 0 && hx1 == hx2 && hla == hlb && hlpa == hlpb && hla != hlpa
+    hx1 = cell_hash({cell_x1});
+    hx2 = cell_hash({cell_x1_comment});
+    hla = cell_hash({cell_lam_a});
+    hlb = cell_hash({cell_lam_b});
+    hlpa = cell_hash({cell_lam_pa});
+    hlpb = cell_hash({cell_lam_pb});
+    hti = cell_hash({cell_ty_int});
+    htic = cell_hash({cell_ty_int_c});
+    htb = cell_hash({cell_ty_bool});
+    alpha_ok = if hx1 >= 0 && hx1 == hx2 && hla == hlb && hlpa == hlpb && hla != hlpa
         && hti >= 0 && hti == htic && hti != htb && hti != hx1 {{ 1 }} else {{ 0 }};
 
     // 2. Build diamond: x(0)=10; a(1)=x+1(11); b(2)=x*2(20); c(3)=a+b(31); u(4)=99.
-    local s0 = match rsess_new(16, 4) {{ #invalidConfig -> rsess_build_sized_session(1), st -> st }};
-    local bad_cfg = match rsess_new(0, 4) {{ #invalidConfig -> 1, _ -> 0 }};
-    local s1 = unwrap_s(rsess_commit_cell(s0, 0, hx1, 0, 10, -1, -1, 1, 0, 0), s0);
-    local s2 = unwrap_s(rsess_commit_cell(s1, 1, 201, 2, 1, 0, -1, 1, 0, 0), s1);
-    local s3 = unwrap_s(rsess_commit_cell(s2, 2, 202, 3, 2, 0, -1, 1, 0, 0), s2);
-    local s4 = unwrap_s(rsess_commit_cell(s3, 3, 203, 4, 0, 1, 2, 1, 0, 0), s3);
-    local s5 = unwrap_s(rsess_commit_cell(s4, 4, 204, 0, 99, -1, -1, 1, 0, 0), s4);
+    s0 = match rsess_new(16, 4) {{ #invalidConfig -> rsess_build_sized_session(1), st -> st }};
+    bad_cfg = match rsess_new(0, 4) {{ #invalidConfig -> 1, _ -> 0 }};
+    s1 = unwrap_s(rsess_commit_cell(s0, 0, hx1, 0, 10, -1, -1, 1, 0, 0), s0);
+    s2 = unwrap_s(rsess_commit_cell(s1, 1, 201, 2, 1, 0, -1, 1, 0, 0), s1);
+    s3 = unwrap_s(rsess_commit_cell(s2, 2, 202, 3, 2, 0, -1, 1, 0, 0), s2);
+    s4 = unwrap_s(rsess_commit_cell(s3, 3, 203, 4, 0, 1, 2, 1, 0, 0), s3);
+    s5 = unwrap_s(rsess_commit_cell(s4, 4, 204, 0, 99, -1, -1, 1, 0, 0), s4);
 
     // 3. Comment-only re-submit of `x = 10` hits CompileDag cache (0 cone recompute, evals unchanged).
-    local r_hit = rsess_commit_cell(s5, 0, hx2, 0, 10, -1, -1, 1, 0, 0);
-    local hit_ok = match r_hit {{
+    r_hit = rsess_commit_cell(s5, 0, hx2, 0, 10, -1, -1, 1, 0, 0);
+    hit_ok = match r_hit {{
         #invalidCapability -> 0, #permissionDenied -> 0, #invalidSymbol -> 0,
         #unboundSymbol -> 0, #typeError -> 0, #divByZero -> 0, #cyclicDependency -> 0,
         r -> if r.cache_hit && r.cone_recomputed == 0 && r.val == 10 && sym_evals(r.session, 0) == 1 {{ 1 }} else {{ 0 }},
     }};
-    local s5h = unwrap_s(r_hit, s5);
+    s5h = unwrap_s(r_hit, s5);
 
     // 4. Shadow/rebind `x = 20`: diamond recomputes a=21, b=40, c=61; u stays evals==1!
-    local r_sh = rsess_commit_cell(s5h, 0, 301, 0, 20, -1, -1, 1, 0, 0);
-    local cone1 = match r_sh {{
+    r_sh = rsess_commit_cell(s5h, 0, 301, 0, 20, -1, -1, 1, 0, 0);
+    cone1 = match r_sh {{
         #invalidCapability -> -1, #permissionDenied -> -1, #invalidSymbol -> -1,
         #unboundSymbol -> -1, #typeError -> -1, #divByZero -> -1, #cyclicDependency -> -1,
         r -> r.cone_recomputed,
     }};
-    local s6 = unwrap_s(r_sh, s5h);
-    local diamond1_ok = if cone1 == 3 && sym_val(s6, 1) == 21 && sym_val(s6, 2) == 40 && sym_val(s6, 3) == 61 && sym_evals(s6, 4) == 1 {{ 1 }} else {{ 0 }};
+    s6 = unwrap_s(r_sh, s5h);
+    diamond1_ok = if cone1 == 3 && sym_val(s6, 1) == 21 && sym_val(s6, 2) == 40 && sym_val(s6, 3) == 61 && sym_evals(s6, 4) == 1 {{ 1 }} else {{ 0 }};
 
     // 5. Mid-chain rebind `a = x + 5` (higher cell_id than `c`!) then `x = 30`:
     //    Kahn topo order MUST recompute `a=35`, `b=60` BEFORE `c=95`!
-    local s7 = unwrap_s(rsess_commit_cell(s6, 1, 302, 2, 5, 0, -1, 1, 0, 0), s6);
-    local s8 = unwrap_s(rsess_commit_cell(s7, 0, 303, 0, 30, -1, -1, 1, 0, 0), s7);
-    local midchain_ok = if sym_val(s7, 3) == 65 && sym_val(s8, 1) == 35 && sym_val(s8, 2) == 60 && sym_val(s8, 3) == 95 && sym_evals(s8, 4) == 1 {{ 1 }} else {{ 0 }};
+    s7 = unwrap_s(rsess_commit_cell(s6, 1, 302, 2, 5, 0, -1, 1, 0, 0), s6);
+    s8 = unwrap_s(rsess_commit_cell(s7, 0, 303, 0, 30, -1, -1, 1, 0, 0), s7);
+    midchain_ok = if sym_val(s7, 3) == 65 && sym_val(s8, 1) == 35 && sym_val(s8, 2) == 60 && sym_val(s8, 3) == 95 && sym_evals(s8, 4) == 1 {{ 1 }} else {{ 0 }};
 
     // 6. Fail-closed atomic rollbacks: #divByZero, #unboundSymbol, downstream #typeError, #permissionDenied, #invalidCapability, #cyclicDependency.
-    local rb_div = match rsess_commit_cell(s8, 5, 401, 5, 0, 0, -1, 1, 0, 0) {{ #divByZero -> 1, _ -> 0 }};
-    local rb_unb = match rsess_commit_cell(s8, 5, 402, 2, 1, 9, -1, 1, 0, 0) {{ #unboundSymbol -> 1, _ -> 0 }};
+    rb_div = match rsess_commit_cell(s8, 5, 401, 5, 0, 0, -1, 1, 0, 0) {{ #divByZero -> 1, _ -> 0 }};
+    rb_unb = match rsess_commit_cell(s8, 5, 402, 2, 1, 9, -1, 1, 0, 0) {{ #unboundSymbol -> 1, _ -> 0 }};
     // Rebinding `x = true` (ty=2) breaks downstream `a = x + 5` -> #typeError atomic rollback!
-    local rb_ty_down = match rsess_commit_cell(s8, 0, 403, 0, 1, -1, -1, 2, 0, 0) {{ #typeError -> 1, _ -> 0 }};
+    rb_ty_down = match rsess_commit_cell(s8, 0, 403, 0, 1, -1, -1, 2, 0, 0) {{ #typeError -> 1, _ -> 0 }};
     // P0-3: Typed copy `y: int = k` (op=1, ty_hint=1) rejects rebinding `k = true` (#typeError rollback)
     // and re-committing same alpha_hash with changed `ty_hint` never triggers a false `same_hit`.
-    local st0 = unwrap_s(rsess_commit_cell(s8, 8, 501, 0, 10, -1, -1, 1, 0, 0), s8);
-    local st1 = unwrap_s(rsess_commit_cell(st0, 9, 502, 1, 0, 8, -1, 1, 0, 0), st0);
-    local rb_ty_copy = match rsess_commit_cell(st1, 8, 503, 0, 1, -1, -1, 2, 0, 0) {{ #typeError -> 1, _ -> 0 }};
-    local rb_ty_same_alpha = match rsess_commit_cell(st1, 8, 501, 0, 10, -1, -1, 2, 0, 0) {{ #typeError -> 1, _ -> 0 }};
-    local rb_perm = match rsess_commit_cell(s8, 5, 404, 0, 1, -1, -1, 1, 64, 2) {{ #permissionDenied -> 1, _ -> 0 }};
-    local rb_cap = match rsess_commit_cell(s8, 5, 405, 0, 1, -1, -1, 1, 300, 0) {{ #invalidCapability -> 1, _ -> 0 }};
+    st0 = unwrap_s(rsess_commit_cell(s8, 8, 501, 0, 10, -1, -1, 1, 0, 0), s8);
+    st1 = unwrap_s(rsess_commit_cell(st0, 9, 502, 1, 0, 8, -1, 1, 0, 0), st0);
+    rb_ty_copy = match rsess_commit_cell(st1, 8, 503, 0, 1, -1, -1, 2, 0, 0) {{ #typeError -> 1, _ -> 0 }};
+    rb_ty_same_alpha = match rsess_commit_cell(st1, 8, 501, 0, 10, -1, -1, 2, 0, 0) {{ #typeError -> 1, _ -> 0 }};
+    rb_perm = match rsess_commit_cell(s8, 5, 404, 0, 1, -1, -1, 1, 64, 2) {{ #permissionDenied -> 1, _ -> 0 }};
+    rb_cap = match rsess_commit_cell(s8, 5, 405, 0, 1, -1, -1, 1, 300, 0) {{ #invalidCapability -> 1, _ -> 0 }};
     // Cyclic dependency: p(6)=1, q(7)=p+1, rebind p(6)=q+1 -> #cyclicDependency!
-    local sp = unwrap_s(rsess_commit_cell(s8, 6, 406, 0, 1, -1, -1, 1, 0, 0), s8);
-    local sq = unwrap_s(rsess_commit_cell(sp, 7, 407, 2, 1, 6, -1, 1, 0, 0), sp);
-    local rb_cyc = match rsess_commit_cell(sq, 6, 408, 2, 1, 7, -1, 1, 0, 0) {{ #cyclicDependency -> 1, _ -> 0 }};
-    local rollbacks = rb_div + rb_unb + rb_ty_down + rb_ty_copy + rb_ty_same_alpha + rb_perm + rb_cap + rb_cyc;
+    sp = unwrap_s(rsess_commit_cell(s8, 6, 406, 0, 1, -1, -1, 1, 0, 0), s8);
+    sq = unwrap_s(rsess_commit_cell(sp, 7, 407, 2, 1, 6, -1, 1, 0, 0), sp);
+    rb_cyc = match rsess_commit_cell(sq, 6, 408, 2, 1, 7, -1, 1, 0, 0) {{ #cyclicDependency -> 1, _ -> 0 }};
+    rollbacks = rb_div + rb_unb + rb_ty_down + rb_ty_copy + rb_ty_same_alpha + rb_perm + rb_cap + rb_cyc;
 
     // 7. Refcount eviction (rc: 1 -> 2 -> 1 -> 0 => evict) via duplicate anonymous cells.
-    local se1 = unwrap_s(rsess_commit_cell(s8, -1, 7777, 2, 1, 0, -1, 1, 0, 0), s8);
-    local dup_key = se1.cells.ckey[se1.cells.sym.len - 1] else #outOfBounds -> 0;
-    local ev_before = se1.cache.evictions;
-    local se2 = unwrap_s(rsess_commit_cell(se1, -1, 7777, 2, 1, 0, -1, 1, 0, 0), se1);
-    local se3 = unwrap_undo(rsess_undo(se2), se2);
-    local still_cached = if rsess_probe_cached_val(se3, dup_key) == 31 && se3.cache.evictions == ev_before {{ 1 }} else {{ 0 }};
-    local se4 = unwrap_undo(rsess_undo(se3), se3);
-    local evicted_now = if rsess_probe_cached_val(se4, dup_key) == -1 && se4.cache.evictions == ev_before + 1 {{ 1 }} else {{ 0 }};
+    se1 = unwrap_s(rsess_commit_cell(s8, -1, 7777, 2, 1, 0, -1, 1, 0, 0), s8);
+    dup_key = se1.cells.ckey[se1.cells.sym.len - 1] else #outOfBounds -> 0;
+    ev_before = se1.cache.evictions;
+    se2 = unwrap_s(rsess_commit_cell(se1, -1, 7777, 2, 1, 0, -1, 1, 0, 0), se1);
+    se3 = unwrap_undo(rsess_undo(se2), se2);
+    still_cached = if rsess_probe_cached_val(se3, dup_key) == 31 && se3.cache.evictions == ev_before {{ 1 }} else {{ 0 }};
+    se4 = unwrap_undo(rsess_undo(se3), se3);
+    evicted_now = if rsess_probe_cached_val(se4, dup_key) == -1 && se4.cache.evictions == ev_before + 1 {{ 1 }} else {{ 0 }};
 
     // 8. Undo `x=30` restores `x=20` & `c=65`; `:reset` clears live cache & bumps evictions; undo empty -> #emptyHistory.
-    local su = unwrap_undo(rsess_undo(s8), s8);
-    local undo_ok = if sym_val(su, 0) == 20 && sym_val(su, 3) == 65 {{ 1 }} else {{ 0 }};
-    local live_pre_reset = su.cache.live;
-    local ev_pre_reset = su.cache.evictions;
-    local sr = rsess_reset(su);
-    local reset_ok = if sr.cache.live == 0 && sr.cells.sym.len == 0 && sr.cache.evictions == ev_pre_reset + live_pre_reset && sr.session_ver == su.session_ver + 1 {{ 1 }} else {{ 0 }};
-    local empty_undo = match rsess_undo(sr) {{ #emptyHistory -> 1, _ -> 0 }};
+    su = unwrap_undo(rsess_undo(s8), s8);
+    undo_ok = if sym_val(su, 0) == 20 && sym_val(su, 3) == 65 {{ 1 }} else {{ 0 }};
+    live_pre_reset = su.cache.live;
+    ev_pre_reset = su.cache.evictions;
+    sr = rsess_reset(su);
+    reset_ok = if sr.cache.live == 0 && sr.cells.sym.len == 0 && sr.cache.evictions == ev_pre_reset + live_pre_reset && sr.session_ver == su.session_ver + 1 {{ 1 }} else {{ 0 }};
+    empty_undo = match rsess_undo(sr) {{ #emptyHistory -> 1, _ -> 0 }};
 
     (
         alpha_ok * 10 + bad_cfg,
@@ -494,68 +530,68 @@ fn r9_script_runner_shebang_caps_cli_args_and_repl_commands() -> TestRes {
         r#"
 main() -> (int, int, int, int, int, int) = {{
     // 1. Shebang LF, CRLF, EOF-only, no-shebang, NUL refusal.
-    local lf_ok = match rparse_strip_shebang({sb_lf}) {{ #invalidScript -> 0, s -> if s.has_shebang && s.line_offset == 1 && s.body_start == 20 {{ 1 }} else {{ 0 }} }};
-    local crlf_ok = match rparse_strip_shebang({sb_crlf}) {{ #invalidScript -> 0, s -> if s.has_shebang && s.line_offset == 1 && s.body_start == 21 {{ 1 }} else {{ 0 }} }};
-    local eof_ok = match rparse_strip_shebang({sb_eof}) {{ #invalidScript -> 0, s -> if s.has_shebang && s.body_len == 0 {{ 1 }} else {{ 0 }} }};
-    local plain_ok = match rparse_strip_shebang({no_sb}) {{ #invalidScript -> 0, s -> if !s.has_shebang && s.line_offset == 0 && s.body_start == 0 {{ 1 }} else {{ 0 }} }};
-    local nul_ok = match rparse_strip_shebang({nul_sb}) {{ #invalidScript -> 1, _ -> 0 }};
+    lf_ok = match rparse_strip_shebang({sb_lf}) {{ #invalidScript -> 0, s -> if s.has_shebang && s.line_offset == 1 && s.body_start == 20 {{ 1 }} else {{ 0 }} }};
+    crlf_ok = match rparse_strip_shebang({sb_crlf}) {{ #invalidScript -> 0, s -> if s.has_shebang && s.line_offset == 1 && s.body_start == 21 {{ 1 }} else {{ 0 }} }};
+    eof_ok = match rparse_strip_shebang({sb_eof}) {{ #invalidScript -> 0, s -> if s.has_shebang && s.body_len == 0 {{ 1 }} else {{ 0 }} }};
+    plain_ok = match rparse_strip_shebang({no_sb}) {{ #invalidScript -> 0, s -> if !s.has_shebang && s.line_offset == 0 && s.body_start == 0 {{ 1 }} else {{ 0 }} }};
+    nul_ok = match rparse_strip_shebang({nul_sb}) {{ #invalidScript -> 1, _ -> 0 }};
 
     // 2. CLI capability flags + `--` positional pass-through + unknown flag refusal.
-    local c_ok = match rparse_script_cli_args({cli_ok}) {{
+    c_ok = match rparse_script_cli_args({cli_ok}) {{
         #invalidArg -> 0,
         a -> if a.granted_caps == 19 && a.arg_count == 2 {{ 1 }} else {{ 0 }},
     }};
-    local c_bad = match rparse_script_cli_args({cli_bad}) {{ #invalidArg -> 1, _ -> 0 }};
+    c_bad = match rparse_script_cli_args({cli_bad}) {{ #invalidArg -> 1, _ -> 0 }};
 
     // 3. Zero ambient I/O capability enforcement & bounds validation.
-    local cap_zero_deny = match rparse_check_caps(rparse_cap_stdout(), rparse_cap_none()) {{ #permissionDenied -> 1, _ -> 0 }};
-    local cap_sub_ok = match rparse_check_caps(rparse_cap_stdout(), 19) {{ #invalidCapability -> 0, #permissionDenied -> 0, v -> if v == 2 {{ 1 }} else {{ 0 }} }};
-    local cap_oob = match rparse_check_caps(256, 255) {{ #invalidCapability -> 1, _ -> 0 }};
+    cap_zero_deny = match rparse_check_caps(rparse_cap_stdout(), rparse_cap_none()) {{ #permissionDenied -> 1, _ -> 0 }};
+    cap_sub_ok = match rparse_check_caps(rparse_cap_stdout(), 19) {{ #invalidCapability -> 0, #permissionDenied -> 0, v -> if v == 2 {{ 1 }} else {{ 0 }} }};
+    cap_oob = match rparse_check_caps(256, 255) {{ #invalidCapability -> 1, _ -> 0 }};
 
     // 4. Nested block comments + string literals containing `//`/`/*` + fail-closed unclosed checks (P0-1).
-    local nest_ok = match rparse_cell_bytes({nested_ok}, 0) {{
+    nest_ok = match rparse_cell_bytes({nested_ok}, 0) {{
         #unclosedComment -> 0, #unclosedString -> 0, #invalidScript -> 0,
         info -> if info.comment_count == 1 && info.form == 1 {{ 1 }} else {{ 0 }},
     }};
-    local unc_c = match rparse_cell_bytes({unclosed_c}, 0) {{ #unclosedComment -> 1, _ -> 0 }};
-    local unc_s = match rparse_cell_bytes({unclosed_s}, 0) {{ #unclosedString -> 1, _ -> 0 }};
-    local plan_unc_c = match repl_plan_script({unclosed_c}, 0, 0, 0, 0) {{ #unclosedComment -> 1, _ -> 0 }};
-    local plan_unc_s = match repl_plan_script({unclosed_s}, 0, 0, 0, 0) {{ #unclosedString -> 1, _ -> 0 }};
-    local h_url1 = match repl_plan_script({url_str}, 0, 0, 0, 0) {{
+    unc_c = match rparse_cell_bytes({unclosed_c}, 0) {{ #unclosedComment -> 1, _ -> 0 }};
+    unc_s = match rparse_cell_bytes({unclosed_s}, 0) {{ #unclosedString -> 1, _ -> 0 }};
+    plan_unc_c = match repl_plan_script({unclosed_c}, 0, 0, 0, 0) {{ #unclosedComment -> 1, _ -> 0 }};
+    plan_unc_s = match repl_plan_script({unclosed_s}, 0, 0, 0, 0) {{ #unclosedString -> 1, _ -> 0 }};
+    h_url1 = match repl_plan_script({url_str}, 0, 0, 0, 0) {{
         #invalidScript -> -1, #invalidCapability -> -1, #permissionDenied -> -1, #unclosedComment -> -1, #unclosedString -> -1,
         p -> if p.token_count == 4 {{ p.alpha_hash }} else {{ -1 }},
     }};
-    local h_url2 = match repl_plan_script({url_str_c}, 0, 0, 0, 0) {{
+    h_url2 = match repl_plan_script({url_str_c}, 0, 0, 0, 0) {{
         #invalidScript -> -2, #invalidCapability -> -2, #permissionDenied -> -2, #unclosedComment -> -2, #unclosedString -> -2,
         p -> if p.token_count == 4 {{ p.alpha_hash }} else {{ -2 }},
     }};
-    local url_ok = if h_url1 >= 0 && h_url1 == h_url2 {{ 1 }} else {{ 0 }};
-    local ss_ok = match repl_plan_script({slash_star_str}, 0, 0, 0, 0) {{
+    url_ok = if h_url1 >= 0 && h_url1 == h_url2 {{ 1 }} else {{ 0 }};
+    ss_ok = match repl_plan_script({slash_star_str}, 0, 0, 0, 0) {{
         #invalidScript -> 0, #invalidCapability -> 0, #permissionDenied -> 0, #unclosedComment -> 0, #unclosedString -> 0,
         p -> if p.token_count == 4 {{ 1 }} else {{ 0 }},
     }};
-    local esc_ok = match repl_plan_script({esc_str}, 0, 0, 0, 0) {{
+    esc_ok = match repl_plan_script({esc_str}, 0, 0, 0, 0) {{
         #invalidScript -> 0, #invalidCapability -> 0, #permissionDenied -> 0, #unclosedComment -> 0, #unclosedString -> 0,
         p -> if p.token_count == 4 {{ 1 }} else {{ 0 }},
     }};
 
     // 5. All 6 structured REPL commands + fail-closed missing-arg / not-found / unknown-command.
-    local k_type = match rparse_command({cmd_type}) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, c -> if c.kind == 1 && c.has_arg {{ 1 }} else {{ 0 }} }};
-    local k_tmis = match rparse_command({cmd_type_missing}) {{ #missingArg -> 1, _ -> 0 }};
-    local k_doc = match repl_dispatch_command({cmd_doc}, 0, 0, 0, true, 3) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0, r -> if r.cmd_kind == 2 && r.doc_code == 3 {{ 1 }} else {{ 0 }} }};
-    local k_dmis = match rparse_command({cmd_doc_missing}) {{ #missingArg -> 1, _ -> 0 }};
-    local k_dnf = match repl_dispatch_command({cmd_doc}, 0, 0, 0, true, 99) {{ #notFound -> 1, _ -> 0 }};
-    local k_rst = match repl_dispatch_command({cmd_reset}, 0, 0, 0, false, 0) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0, r -> if r.status == 2 && r.cmd_kind == 3 {{ 1 }} else {{ 0 }} }};
-    local k_tim = match repl_dispatch_command({cmd_time}, 3, 1, 42, false, 0) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0, r -> if r.cmd_kind == 4 && r.val == 3 && r.elapsed_ticks == 42 {{ 1 }} else {{ 0 }} }};
-    local k_qt = match repl_dispatch_command({cmd_quit}, 0, 0, 0, false, 0) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0, r -> if r.status == 1 && r.cmd_kind == 5 {{ 1 }} else {{ 0 }} }};
-    local k_un = match repl_dispatch_command({cmd_undo}, 0, 0, 0, false, 0) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0, r -> if r.status == 3 && r.cmd_kind == 6 {{ 1 }} else {{ 0 }} }};
-    local k_uk = match rparse_command({cmd_unknown}) {{ #unknownCommand -> 1, _ -> 0 }};
+    k_type = match rparse_command({cmd_type}) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, c -> if c.kind == 1 && c.has_arg {{ 1 }} else {{ 0 }} }};
+    k_tmis = match rparse_command({cmd_type_missing}) {{ #missingArg -> 1, _ -> 0 }};
+    k_doc = match repl_dispatch_command({cmd_doc}, 0, 0, 0, true, 3) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0, r -> if r.cmd_kind == 2 && r.doc_code == 3 {{ 1 }} else {{ 0 }} }};
+    k_dmis = match rparse_command({cmd_doc_missing}) {{ #missingArg -> 1, _ -> 0 }};
+    k_dnf = match repl_dispatch_command({cmd_doc}, 0, 0, 0, true, 99) {{ #notFound -> 1, _ -> 0 }};
+    k_rst = match repl_dispatch_command({cmd_reset}, 0, 0, 0, false, 0) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0, r -> if r.status == 2 && r.cmd_kind == 3 {{ 1 }} else {{ 0 }} }};
+    k_tim = match repl_dispatch_command({cmd_time}, 3, 1, 42, false, 0) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0, r -> if r.cmd_kind == 4 && r.val == 3 && r.elapsed_ticks == 42 {{ 1 }} else {{ 0 }} }};
+    k_qt = match repl_dispatch_command({cmd_quit}, 0, 0, 0, false, 0) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0, r -> if r.status == 1 && r.cmd_kind == 5 {{ 1 }} else {{ 0 }} }};
+    k_un = match repl_dispatch_command({cmd_undo}, 0, 0, 0, false, 0) {{ #invalidScript -> 0, #unknownCommand -> 0, #missingArg -> 0, #notFound -> 0, r -> if r.status == 3 && r.cmd_kind == 6 {{ 1 }} else {{ 0 }} }};
+    k_uk = match rparse_command({cmd_unknown}) {{ #unknownCommand -> 1, _ -> 0 }};
 
     // 6. Type names & `:doc` registry fail-closed checks.
-    local ty_ok = match repl_type_name(1) {{ #invalidTypeTag -> 0, _ -> 1 }};
-    local ty_bad = match repl_type_name(99) {{ #invalidTypeTag -> 1, _ -> 0 }};
-    local doc_ok = match repl_doc_summary(5) {{ #notFound -> 0, _ -> 1 }};
-    local doc_bad = match repl_doc_summary(0) {{ #notFound -> 1, _ -> 0 }};
+    ty_ok = match repl_type_name(1) {{ #invalidTypeTag -> 0, _ -> 1 }};
+    ty_bad = match repl_type_name(99) {{ #invalidTypeTag -> 1, _ -> 0 }};
+    doc_ok = match repl_doc_summary(5) {{ #notFound -> 0, _ -> 1 }};
+    doc_bad = match repl_doc_summary(0) {{ #notFound -> 1, _ -> 0 }};
 
     (
         lf_ok + crlf_ok + eof_ok + plain_ok + nul_ok,
@@ -588,7 +624,12 @@ fn r9_repl_script_live_jit_engine_end_to_end_integration() -> TestRes {
     // 2. Verify failing ill-typed cell (`bad = true + 1`) is rejected by `zed-driver`
     //    so REPL state rolls back cleanly without corrupting prior definitions.
     let bad_cell_src = "x() -> int = 10;\nbad() -> int = true + 1;\nmain() -> int = bad();\n";
-    let bad_unit = compile_source("live_repl_bad_cell", bad_cell_src, CompileConfig::default())?;
+    let bad_unit = compile_source_with_mode(
+        "live_repl_bad_cell",
+        bad_cell_src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         bad_unit.has_errors(),
         "ill-typed REPL cell must be rejected before committing"
@@ -601,8 +642,8 @@ fn r9_repl_script_live_jit_engine_end_to_end_integration() -> TestRes {
     let cache_check = format!(
         r#"
 main() -> (int, int) = {{
-    local h1 = match rparse_cell_bytes({y_v1}, 0) {{ #unclosedComment -> -1, #unclosedString -> -2, #invalidScript -> -3, i -> i.alpha_hash }};
-    local h2 = match rparse_cell_bytes({y_v2}, 0) {{ #unclosedComment -> -1, #unclosedString -> -2, #invalidScript -> -3, i -> i.alpha_hash }};
+    h1 = match rparse_cell_bytes({y_v1}, 0) {{ #unclosedComment -> -1, #unclosedString -> -2, #invalidScript -> -3, i -> i.alpha_hash }};
+    h2 = match rparse_cell_bytes({y_v2}, 0) {{ #unclosedComment -> -1, #unclosedString -> -2, #invalidScript -> -3, i -> i.alpha_hash }};
     (if h1 == h2 && h1 >= 0 {{ 1 }} else {{ 0 }}, h1)
 }};
 "#
@@ -628,12 +669,12 @@ main() -> (int, int) = {{
     let plan_probe = format!(
         r#"
 main() -> (int, int, int) = {{
-    local sb = rparse_strip_shebang({script_lit});
-    local cli = rparse_script_cli_args({cli_lit});
-    local start = match sb {{ #invalidScript -> -1, s -> s.body_start }};
-    local loff = match sb {{ #invalidScript -> -1, s -> s.line_offset }};
-    local caps = match cli {{ #invalidArg -> -1, c -> c.granted_caps }};
-    local ok = match repl_plan_script({script_lit}, 2, caps, 2, 123) {{
+    sb = rparse_strip_shebang({script_lit});
+    cli = rparse_script_cli_args({cli_lit});
+    start = match sb {{ #invalidScript -> -1, s -> s.body_start }};
+    loff = match sb {{ #invalidScript -> -1, s -> s.line_offset }};
+    caps = match cli {{ #invalidArg -> -1, c -> c.granted_caps }};
+    ok = match repl_plan_script({script_lit}, 2, caps, 2, 123) {{
         #invalidScript -> 0, #invalidCapability -> 0, #permissionDenied -> 0, #unclosedComment -> 0, #unclosedString -> 0,
         p -> if p.has_shebang && p.body_start == start && p.line_offset == loff {{ 1 }} else {{ 0 }},
     }};

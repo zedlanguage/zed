@@ -86,11 +86,11 @@ local mk_rt_viol(fn_id: int[0..], fn_name: Utf8String, reason: Utf8String) -> Rt
   reason:,
 );
 
-/// Collects per-node static violations (`allocates_heap`, `has_blocking_io`, `has_external_io`) for [f].
-local check_node_profile(f: RtFnNode) -> [RtViolation] {
-  v1: [RtViolation] = if f.allocates_heap && !f.is_preallocated {
-    [mk_rt_viol(f.id, f.name, "heap_allocation_requires_preallocated")]
-  } else { [] };
+/// Appends per-node static violations (`allocates_heap`, `has_blocking_io`, `has_external_io`) onto [vs0].
+local check_node_profile(vs0: [RtViolation], f: RtFnNode) -> [RtViolation] {
+  v1 = if f.allocates_heap && !f.is_preallocated {
+    vs0.push(mk_rt_viol(f.id, f.name, "heap_allocation_requires_preallocated"))
+  } else { vs0 };
   v2 = if f.has_blocking_io then v1.push(mk_rt_viol(f.id, f.name, "blocking_io_forbidden")) else v1;
   if f.has_external_io then v2.push(mk_rt_viol(f.id, f.name, "external_io_forbidden")) else v2
 }
@@ -246,9 +246,9 @@ local tarjan_dfs_visit(
         stk_u' = u_rest;
         stk_e' = pop_int_stack(stk_e);
         lu = acc.low[u] else #outOfBounds -> 0;
-        acc1 = if audit_prof {
-          acc with { violations = acc.violations.concat(check_node_profile(fn_u)) }
-        } else { acc };
+        acc1 = if audit_prof { acc with { violations = check_node_profile(acc.violations, fn_u) } } else {
+          acc
+        };
         acc2 = if lu == (acc1.disc[u] else #outOfBounds -> 0) then pop_scc(acc1, u) else acc1;
         p = if u_rest.len > 0 then (u_rest[u_rest.len - 1] else #outOfBounds -> -1) else -1;
         acc' = if p >= 0 && lu < (acc2.low[p] else #outOfBounds -> 0) then acc2 with {

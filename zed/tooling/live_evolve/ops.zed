@@ -1,0 +1,306 @@
+//! Coordinator builder, QSBR epoch reclamation, and dynamic slot operations (`lev_build_coord`,
+//! `lev_add_fn`, `lev_invoke_slot`, `lev_remove_fn`, `zed/tooling/live_evolve/ops.zed`, `PortCaps = []`).
+//! Composed with `zed/tooling/live_evolve.zed` and `zed/tooling/live_evolve/recovery.zed`.
+
+local lev_build_slots(n: int, thr: int) = loop i {
+  while i < n;
+  initial .ones: [int] = [];
+  initial .zeros: [int] = [];
+  initial .sig: [int] = [];
+  initial .alp: [int] = [];
+  initial .thrs: [int] = [];
+  initial .mul: [int] = [];
+  initial .add: [int] = [];
+  initial .coff: [int] = [0];
+  initial .cids: [int] = [];
+  initial .roff: [int] = [0];
+  initial .rids: [int] = [];
+  rem = i mod 4;
+  has_c = rem < 3 && i + 1 < n;
+  ones' = ones.push(1);
+  zeros' = zeros.push(0);
+  sig' = sig.push(1000 + i);
+  alp' = alp.push(2000 + i);
+  thrs' = thrs.push(thr);
+  mul' = mul.push(2 + rem);
+  add' = add.push(i + 1);
+  cids' = if has_c then cids.push(i + 1) else cids;
+  coff' = coff.push(if has_c then cids.len + 1 else cids.len);
+  rids' = rids.push(i).push(i + n);
+  roff' = roff.push(rids.len + 2);
+};
+
+local lev_build_roots(n: int) = loop i {
+  while i < n * 2;
+  initial .r_ones: [int] = [];
+  initial .r_zeros: [int] = [];
+  initial .rk: [int] = [];
+  initial .rs: [int] = [];
+  initial .rh: [int] = [];
+  initial .rsig: [int] = [];
+  initial .rd: [int] = [];
+  initial .hcnt = 0;
+  owner = i mod n else #divByZero -> 0;
+  kind = i mod 3;
+  r_ones' = r_ones.push(1);
+  r_zeros' = r_zeros.push(0);
+  rk' = rk.push(kind);
+  rs' = rs.push(owner);
+  rh' = rh.push(5000 + i);
+  rsig' = rsig.push(1000 + owner);
+  rd' = rd.push(if i mod 2 == 0 then 1 else 0);
+  hcnt' = hcnt + if kind == 2 { 1 } else { 0 };
+};
+
+/// Initializes a live-evolution coordinator with `max(n_slots, 4)` slots and `2 * n` roots.
+lev_build_coord(n_slots: int, cap_mask: int, jit_threshold: int) -> LevCoord {
+  n = if n_slots < 4 then 4 else n_slots;
+  thr = if jit_threshold < 1 then 1 else jit_threshold;
+  sl = lev_build_slots(n, thr);
+  rt = lev_build_roots(n);
+  rc_n = n * 2;
+  empty_r: [int] = [];
+  LevCoord(
+    slot_count: n,
+    slot_ver: sl.ones,
+    slot_sig: sl.sig,
+    slot_alpha: sl.alp,
+    slot_tier: sl.zeros,
+    slot_calls: sl.zeros,
+    slot_threshold: sl.thrs,
+    slot_code_epoch: sl.ones,
+    slot_dirty_epoch: sl.zeros,
+    slot_tombstoned: sl.zeros,
+    caller_off: sl.coff,
+    caller_ids: sl.cids,
+    slot_mul: sl.mul,
+    slot_add: sl.add,
+    root_count: rc_n,
+    root_kind: rt.rk,
+    root_slot: rt.rs,
+    root_rc: rt.r_ones,
+    root_active: rt.r_ones,
+    root_hash: rt.rh,
+    root_sig: rt.rsig,
+    root_diffable: rt.rd,
+    root_epoch: rt.r_zeros,
+    root_off: sl.roff,
+    root_ids: sl.rids,
+    cap_mask:,
+    live_epoch: 1,
+    pinned_epoch_refs: 0,
+    min_pinned_epoch: 0,
+    retired_code_pages: 0,
+    reclaimed_code_pages: 0,
+    retired_epochs: empty_r,
+    tombstoned_count: 0,
+    active_root_count: rc_n,
+    live_objects_total: rc_n,
+    live_handles_total: rt.hcnt,
+    waves_completed: 0,
+    alpha_cutoffs: 0,
+    body_cutoffs: 0,
+    iface_cones: 0,
+    promotions: 0,
+    idemp_promotions: 0,
+  )
+}
+
+/// Pins the current live epoch to defer QSBR reclamation of active code pages.
+lev_pin_epoch(c: LevCoord) -> LevCoord = if !lev_validate_coord(c) { c } else {
+  c with {
+    pinned_epoch_refs = c.pinned_epoch_refs + 1,
+    min_pinned_epoch = if c.pinned_epoch_refs == 0 then c.live_epoch else c.min_pinned_epoch,
+  }
+};
+
+/// Reclaims retired code pages strictly older than `min(min_active_epoch, min_pinned_epoch)`.
+lev_drain_epochs(c: LevCoord, min_active_epoch: int) -> LevCoord = if !lev_validate_coord(c)
+  || min_active_epoch <= 0
+  || c.retired_code_pages == 0 { c } else {
+  eff_min = if c.pinned_epoch_refs > 0
+    && c.min_pinned_epoch < min_active_epoch then c.min_pinned_epoch else min_active_epoch;
+  kept = loop i {
+    while i < c.retired_epochs.len;
+    initial .out: [int] = [];
+    ep = lev_get(c.retired_epochs, i, 0);
+    out' = if ep >= eff_min then out.push(ep) else out;
+  }.out;
+  c with {
+    retired_epochs = kept,
+    retired_code_pages = kept.len,
+    reclaimed_code_pages = c.reclaimed_code_pages + (c.retired_code_pages - kept.len),
+  }
+};
+
+/// Releases one QSBR epoch pin and drains all retired code pages once pins reach `0`.
+lev_unpin_epoch(c: LevCoord) -> LevCoord = if !lev_validate_coord(c) || c.pinned_epoch_refs <= 0 { c } else {
+  p1 = c.pinned_epoch_refs - 1;
+  c1 = c with { pinned_epoch_refs = p1, min_pinned_epoch = if p1 == 0 then 0 else c.min_pinned_epoch };
+  if p1 == 0 then lev_drain_epochs(c1, c1.live_epoch + 1) else c1
+};
+
+/// Dynamically appends a verified function slot requiring `eval + live_patch` caps.
+lev_add_fn(
+  c: LevCoord,
+  alpha: int,
+  sig: int,
+  mul: int,
+  add: int,
+  req_caps: int,
+  zir: FzirModule,
+  uses_secret: bool,
+  is_untrusted: bool,
+  writes_ext: bool,
+  force_native: bool,
+) -> LevPatchOut {
+  sec = lev_check_security(c.cap_mask, req_caps, mul, add, zir, uses_secret, is_untrusted, writes_ext);
+  if !lev_validate_coord(c) { lev_patch_err(c, lev_err_invalid_params()) } else if !lev_cap_subset(
+    lev_cap_eval() + lev_cap_live_patch(),
+    c.cap_mask,
+  ) { lev_patch_err(c, lev_err_cap_denied()) } else if sec != lev_ok() { lev_patch_err(c, sec) } else {
+    next_ep = c.live_epoch + 1;
+    tier = if force_native then lev_tier_native() else lev_tier_interp();
+    c1 = c with {
+      slot_count = c.slot_count + 1,
+      slot_ver = c.slot_ver.push(1),
+      slot_sig = c.slot_sig.push(sig),
+      slot_alpha = c.slot_alpha.push(alpha),
+      slot_tier = c.slot_tier.push(tier),
+      slot_calls = c.slot_calls.push(0),
+      slot_threshold = c.slot_threshold.push(3),
+      slot_code_epoch = c.slot_code_epoch.push(next_ep),
+      slot_dirty_epoch = c.slot_dirty_epoch.push(next_ep),
+      slot_tombstoned = c.slot_tombstoned.push(0),
+      caller_off = c.caller_off.push(c.caller_ids.len),
+      root_off = c.root_off.push(c.root_ids.len),
+      slot_mul = c.slot_mul.push(mul),
+      slot_add = c.slot_add.push(add),
+      live_epoch = next_ep,
+      waves_completed = c.waves_completed + 1,
+    };
+    lev_patch_simple(true, lev_ok(), c1, lev_cp_add_fn(), 1, tier, 1, c.active_root_count, 0, 0)
+  }
+}
+
+local lev_inv_err(c: LevCoord, err: int, tier: int) -> LevInvokeOut = LevInvokeOut(
+  ok: false,
+  err_code: err,
+  coord: c,
+  value: 0,
+  tier:,
+  promoted: false,
+  live_objects: c.live_objects_total,
+);
+
+/// Evaluates slot `slot_id` on `arg` and promotes from interpreted to native at threshold.
+lev_invoke_slot(c: LevCoord, slot_id: int, arg: int) -> LevInvokeOut = if !lev_validate_coord(c)
+  || slot_id < 0
+  || slot_id >= c.slot_count { lev_inv_err(c, lev_err_invalid_params(), 0) } else if !lev_cap_subset(
+  lev_cap_eval(),
+  c.cap_mask,
+) { lev_inv_err(c, lev_err_cap_denied(), 0) } else if lev_get(c.slot_tombstoned, slot_id, 0) != 0 {
+  lev_inv_err(c, lev_err_fn_removed(), lev_tier_tombstoned())
+} else {
+  val = arg * lev_get(c.slot_mul, slot_id, 1) + lev_get(c.slot_add, slot_id, 0);
+  calls1 = lev_get(c.slot_calls, slot_id, 0) + 1;
+  cur_tier = lev_get(c.slot_tier, slot_id, 0);
+  promote = cur_tier == lev_tier_interp()
+    && calls1 >= lev_get(c.slot_threshold, slot_id, 3)
+    && lev_cap_subset(lev_cap_live_patch(), c.cap_mask);
+  tier1 = if promote then lev_tier_native() else cur_tier;
+  c1 = c with {
+    slot_calls = lev_set(c.slot_calls, slot_id, calls1),
+    slot_tier = if promote then lev_set(c.slot_tier, slot_id, tier1) else c.slot_tier,
+    promotions = c.promotions + if promote { 1 } else { 0 },
+  };
+  LevInvokeOut(
+    ok: true,
+    err_code: lev_ok(),
+    coord: c1,
+    value: val,
+    tier: tier1,
+    promoted: promote,
+    live_objects: c1.live_objects_total,
+  )
+};
+
+/// Tombstones `slot_id`, releases owned roots/handles, runs recovery, and retires native pages.
+lev_remove_fn(c: LevCoord, slot_id: int, snap: LevStackSnap) -> LevPatchOut = if !lev_validate_coord(c)
+  || slot_id < 0
+  || slot_id >= c.slot_count {
+  lev_patch_simple(false, lev_err_invalid_params(), c, 0, 0, 0, 0, 0, 0, 0)
+} else if !lev_cap_subset(lev_cap_live_patch(), c.cap_mask) {
+  lev_patch_simple(false, lev_err_cap_denied(), c, 0, 0, 0, 0, 0, 0, 0)
+} else if lev_get(c.slot_tombstoned, slot_id, 0) != 0 {
+  lev_patch_simple(false, lev_err_fn_removed(), c, 0, 0, 0, 0, 0, 0, 0)
+} else {
+  next_ep = c.live_epoch + 1;
+  dirty1 = lev_set(c.slot_dirty_epoch, slot_id, next_ep);
+  tomb1 = lev_set(c.slot_tombstoned, slot_id, 1);
+  st = lev_decide_stack_recovery(snap, dirty1, tomb1, next_ep, c.cap_mask);
+  if !st.ok { lev_patch_simple(false, lev_err_bad_snapshot(), c, 0, 0, 0, 0, 0, 0, 0) } else {
+    had_nat = lev_get(c.slot_tier, slot_id, 0) == lev_tier_native();
+    lo = lev_get(c.root_off, slot_id, 0);
+    hi = lev_get(c.root_off, slot_id + 1, lo);
+    rel = loop off {
+      while off < hi - lo;
+      initial .rrc = c.root_rc;
+      initial .ra = c.root_active;
+      initial .dropped = 0;
+      initial .h_rel = 0;
+      initial .rc_freed = 0;
+      rid = lev_get(c.root_ids, lo + off, -1);
+      hit = rid >= 0 && rid < c.root_count && lev_get(ra, rid, 0) == 1;
+      cur_rc = if hit then lev_get(rrc, rid, 0) else 0;
+      rrc' = if hit then lev_set(rrc, rid, 0) else rrc;
+      ra' = if hit then lev_set(ra, rid, 0) else ra;
+      dropped' = dropped + if hit { 1 } else { 0 };
+      is_h = hit && lev_get(c.root_kind, rid, 0) == 2;
+      h_rel' = h_rel + if is_h { 1 } else { 0 };
+      rc_freed' = rc_freed + cur_rc;
+    };
+    ret1 = if had_nat then c.retired_epochs.push(c.live_epoch) else c.retired_epochs;
+    pins1 = c.pinned_epoch_refs + st.deferred_epochs;
+    min_p1 = if st.deferred_epochs > 0
+      && (c.pinned_epoch_refs == 0
+        || c.live_epoch < c.min_pinned_epoch) then c.live_epoch else c.min_pinned_epoch;
+    c1 = c with {
+      slot_tombstoned = tomb1,
+      slot_tier = lev_set(c.slot_tier, slot_id, lev_tier_tombstoned()),
+      slot_dirty_epoch = dirty1,
+      root_rc = rel.rrc,
+      root_active = rel.ra,
+      live_epoch = next_ep,
+      pinned_epoch_refs = pins1,
+      min_pinned_epoch = min_p1,
+      retired_epochs = ret1,
+      retired_code_pages = ret1.len,
+      tombstoned_count = c.tombstoned_count + 1,
+      active_root_count = c.active_root_count - rel.dropped,
+      live_objects_total = c.live_objects_total - rel.rc_freed,
+      live_handles_total = c.live_handles_total - rel.h_rel,
+      waves_completed = c.waves_completed + 1,
+    };
+    c2 = if pins1 == 0 then lev_drain_epochs(c1, next_ep) else c1;
+    LevPatchOut(
+      ok: true,
+      err_code: lev_ok(),
+      coord: c2,
+      checkpoint: lev_cp_remove_fn(),
+      slot_version: lev_get(c2.slot_ver, slot_id, 1),
+      tier: lev_tier_tombstoned(),
+      recompiled_count: 0,
+      callers_recompiled: 0,
+      recovery_tier: st.recovery_tier,
+      idempotent_tier2_promotions: st.idempotent_tier2_promotions,
+      values_reused_o1: c2.active_root_count,
+      values_early_cutoff: 0,
+      values_dropped: rel.dropped + st.rcs_dropped,
+      handles_patched: 0,
+      handles_released: rel.h_rel + st.handles_released,
+      retired_code_pages: c2.retired_code_pages,
+      duplicated_external_writes: st.duplicated_external_writes,
+    )
+  }
+};

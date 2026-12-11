@@ -29,13 +29,14 @@ use zed_codegen::{
 };
 use zed_diag::RepairSafety;
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, format_word_surface, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, format_source_with_mode, format_word_surface, inspect_elf64,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_rt::{OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -259,7 +260,8 @@ fn bytes_lit(raw: &[u8]) -> String {
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "zed-check errors in `{name}`:\n{}",
@@ -270,7 +272,12 @@ fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dy
 
 fn assert_4way_and_elf_audit(tag: &str, full_src: &str, expected: &str) -> TestRes {
     let unit = compile_checked_default(&format!("{tag}.zed"), full_src)?;
-    let rep = verify_differential(tag, full_src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag,
+        full_src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -332,14 +339,19 @@ fn r9_agent_api_all_5_modules_parse_format_and_check_cleanly() -> TestRes {
         let src = read_zed_file(rel)?;
         assert!(!src.is_empty(), "empty module {rel}");
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(idx as u32 + 1), &src, &mut interner);
+        let parsed = parse_module_with_mode(
+            FileId(idx as u32 + 1),
+            &src,
+            &mut interner,
+            SyntaxMode::DotAssign,
+        );
         assert!(
             parsed.errors.is_empty(),
             "parse errors in `{rel}`: {:?}",
             parsed.errors
         );
-        let fmt1 = format_source(rel, &src)?;
-        let fmt2 = format_source(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on `{rel}`"
@@ -352,7 +364,7 @@ fn r9_agent_api_all_5_modules_parse_format_and_check_cleanly() -> TestRes {
 
 const REPAIR_RPC_DRIVER: &str = r#"
 main() -> (int, bool, Utf8String, Utf8String) = {
-    local doc = AgentDiagDoc(
+    doc = AgentDiagDoc(
         code_id: diag_code_div_by_zero(),
         severity: diag_sev_error(),
         file_id: 1,
@@ -364,28 +376,28 @@ main() -> (int, bool, Utf8String, Utf8String) = {
             RepairMenuEntry(repair_id: 2, safety: repair_semantic_choice(), expect_hash: 4242, verified: true, edit_start: 10, edit_end: 24),
         ],
     );
-    local diag_js = emit_diag_doc_json(doc);
-    local esc_js = rpc_escape_json_bytes(Bytes(97, 34, 92, 10, 1, 122));
+    diag_js = emit_diag_doc_json(doc);
+    esc_js = rpc_escape_json_bytes(Bytes(97, 34, 92, 10, 1, 122));
 
     // Unsorted non-overlapping valid edits succeed atomically.
-    local ok_rpc = apply_verified_patch_rpc(
+    ok_rpc = apply_verified_patch_rpc(
         100, 4242, 4242, true, repair_behavior_preserving(), true,
         [EditSpan(start: 30, end_pos: 40, new_hash: 9), EditSpan(start: 10, end_pos: 20, new_hash: 7)],
     );
     // Fail-closed refusals: stale expect_hash, unverified, strict draft, span OOB, overlapping, duplicate point.
-    local r_stale = apply_verified_patch_rpc(100, 4242, 9999, true, repair_behavior_preserving(), true, [EditSpan(start: 0, end_pos: 4, new_hash: 1)]);
-    local r_unver = apply_verified_patch_rpc(100, 4242, 4242, false, repair_behavior_preserving(), true, [EditSpan(start: 0, end_pos: 4, new_hash: 1)]);
-    local r_draft = apply_verified_patch_rpc(100, 4242, 4242, true, repair_draft(), true, [EditSpan(start: 0, end_pos: 4, new_hash: 1)]);
-    local r_oob = apply_verified_patch_rpc(100, 4242, 4242, true, repair_behavior_preserving(), true, [EditSpan(start: 90, end_pos: 105, new_hash: 1)]);
-    local r_ovl = apply_verified_patch_rpc(
+    r_stale = apply_verified_patch_rpc(100, 4242, 9999, true, repair_behavior_preserving(), true, [EditSpan(start: 0, end_pos: 4, new_hash: 1)]);
+    r_unver = apply_verified_patch_rpc(100, 4242, 4242, false, repair_behavior_preserving(), true, [EditSpan(start: 0, end_pos: 4, new_hash: 1)]);
+    r_draft = apply_verified_patch_rpc(100, 4242, 4242, true, repair_draft(), true, [EditSpan(start: 0, end_pos: 4, new_hash: 1)]);
+    r_oob = apply_verified_patch_rpc(100, 4242, 4242, true, repair_behavior_preserving(), true, [EditSpan(start: 90, end_pos: 105, new_hash: 1)]);
+    r_ovl = apply_verified_patch_rpc(
         100, 4242, 4242, true, repair_behavior_preserving(), true,
         [EditSpan(start: 20, end_pos: 30, new_hash: 2), EditSpan(start: 15, end_pos: 25, new_hash: 1)],
     );
-    local r_dup_pt = apply_verified_patch_rpc(
+    r_dup_pt = apply_verified_patch_rpc(
         100, 4242, 4242, true, repair_behavior_preserving(), true,
         [EditSpan(start: 5, end_pos: 5, new_hash: 1), EditSpan(start: 5, end_pos: 5, new_hash: 2)],
     );
-    local flags = ok_rpc.ok && ok_rpc.applied_count == 2 && ok_rpc.new_hash != 4242
+    flags = ok_rpc.ok && ok_rpc.applied_count == 2 && ok_rpc.new_hash != 4242
         && !r_stale.ok && r_stale.err_code == rpc_err_stale_hash()
         && !r_unver.ok && r_unver.err_code == rpc_err_unverified()
         && !r_draft.ok && r_draft.err_code == rpc_err_strict_draft()
@@ -424,23 +436,23 @@ fn r9_agent_api_mcp_stdio_framing_and_dispatch_4way_parity() -> TestRes {
     let driver = format!(
         r#"
 main() -> (int, bool, Utf8String, Utf8String) = {{
-    local f_cl = mcp_parse_stdio_frame({cl_ok});
-    local f_nd = mcp_parse_stdio_frame({nd_ok});
-    local f_two = mcp_parse_stdio_frame({bad_brace});
-    local f_str = mcp_parse_stdio_frame({bad_unclosed});
-    local f_tr = mcp_parse_stdio_frame({bad_trunc});
+    f_cl = mcp_parse_stdio_frame({cl_ok});
+    f_nd = mcp_parse_stdio_frame({nd_ok});
+    f_two = mcp_parse_stdio_frame({bad_brace});
+    f_str = mcp_parse_stdio_frame({bad_unclosed});
+    f_tr = mcp_parse_stdio_frame({bad_trunc});
 
-    local s0 = mcp_server_new(10);
-    local pre = mcp_handle_request(s0, 1, mcp_m_tools_list(), 0, 0, 0);
-    local init = mcp_handle_request(s0, 2, mcp_m_initialize(), 0, 0, 0);
-    local list = mcp_handle_request(init.srv, 3, mcp_m_tools_list(), 0, 0, 0);
-    local unk_m = mcp_handle_request(list.srv, 4, 99, 0, 0, 0);
-    local bad_p = mcp_handle_request(list.srv, 5, mcp_m_tools_call(), mcp_tool_repair_apply(), 1, 0);
-    local call_ok = mcp_handle_request(list.srv, 6, mcp_m_tools_call(), mcp_tool_diff_impact(), 2, 777);
-    local shut = mcp_handle_request(call_ok.srv, 7, mcp_m_shutdown(), 0, 0, 0);
-    local post = mcp_handle_request(shut.srv, 8, mcp_m_tools_list(), 0, 0, 0);
+    s0 = mcp_server_new(10);
+    pre = mcp_handle_request(s0, 1, mcp_m_tools_list(), 0, 0, 0);
+    init = mcp_handle_request(s0, 2, mcp_m_initialize(), 0, 0, 0);
+    list = mcp_handle_request(init.srv, 3, mcp_m_tools_list(), 0, 0, 0);
+    unk_m = mcp_handle_request(list.srv, 4, 99, 0, 0, 0);
+    bad_p = mcp_handle_request(list.srv, 5, mcp_m_tools_call(), mcp_tool_repair_apply(), 1, 0);
+    call_ok = mcp_handle_request(list.srv, 6, mcp_m_tools_call(), mcp_tool_diff_impact(), 2, 777);
+    shut = mcp_handle_request(call_ok.srv, 7, mcp_m_shutdown(), 0, 0, 0);
+    post = mcp_handle_request(shut.srv, 8, mcp_m_tools_list(), 0, 0, 0);
 
-    local flags = f_cl.ok && f_cl.mode == mcp_frame_content_length()
+    flags = f_cl.ok && f_cl.mode == mcp_frame_content_length()
         && f_nd.ok && f_nd.mode == mcp_frame_ndjson()
         && !f_two.ok && f_two.err_code == mcp_err_parse()
         && !f_str.ok && f_str.err_code == mcp_err_parse()
@@ -473,47 +485,47 @@ main() -> (int, int, int, int, bool) = {
     // Alpha-invariance under dead-node insertion AND arbitrary node permutation:
     // G1: n0=param, n1=const(7), n2=add(n0, n1) [root=2]
     // G2: n0=add(n2, n1), n1=const(7), n2=param, n3=dead_const(999) [root=0] -> IDENTICAL alpha digest!
-    local g1 = [
+    g1 = [
         AlphaIrNode(kind: 2, op: 0, imm: 0, in0: -1, in1: -1),
         AlphaIrNode(kind: 1, op: 0, imm: 7, in0: -1, in1: -1),
         AlphaIrNode(kind: 3, op: 1, imm: 0, in0: 0, in1: 1),
     ];
-    local g2 = [
+    g2 = [
         AlphaIrNode(kind: 3, op: 1, imm: 0, in0: 2, in1: 1),
         AlphaIrNode(kind: 1, op: 0, imm: 7, in0: -1, in1: -1),
         AlphaIrNode(kind: 2, op: 0, imm: 0, in0: -1, in1: -1),
         AlphaIrNode(kind: 1, op: 0, imm: 999, in0: -1, in1: -1),
     ];
-    local g3 = [
+    g3 = [
         AlphaIrNode(kind: 2, op: 0, imm: 0, in0: -1, in1: -1),
         AlphaIrNode(kind: 1, op: 0, imm: 8, in0: -1, in1: -1),
         AlphaIrNode(kind: 3, op: 1, imm: 0, in0: 0, in1: 1),
     ];
-    local h1 = sdiff_alpha_unit_digest(g1, 2, 1);
-    local h2 = sdiff_alpha_unit_digest(g2, 0, 1);
-    local h3 = sdiff_alpha_unit_digest(g3, 2, 1);
+    h1 = sdiff_alpha_unit_digest(g1, 2, 1);
+    h2 = sdiff_alpha_unit_digest(g2, 0, 1);
+    h3 = sdiff_alpha_unit_digest(g3, 2, 1);
 
     // Zero semantic changes on alpha-equivalent snapshots:
-    local snap_a = UnitSnapshot(unit_ids: [0, 1, 2, 3, 4], sig_hashes: [10, 20, 30, 40, 50], body_hashes: [h1, 2, 3, 4, 5]);
-    local snap_alpha = UnitSnapshot(unit_ids: [0, 1, 2, 3, 4], sig_hashes: [10, 20, 30, 40, 50], body_hashes: [h2, 2, 3, 4, 5]);
-    local d_zero = sdiff_compare_snapshots(snap_a, snap_alpha);
+    snap_a = UnitSnapshot(unit_ids: [0, 1, 2, 3, 4], sig_hashes: [10, 20, 30, 40, 50], body_hashes: [h1, 2, 3, 4, 5]);
+    snap_alpha = UnitSnapshot(unit_ids: [0, 1, 2, 3, 4], sig_hashes: [10, 20, 30, 40, 50], body_hashes: [h2, 2, 3, 4, 5]);
+    d_zero = sdiff_compare_snapshots(snap_a, snap_alpha);
 
     // Real semantic diff: unit 0 sig changed, unit 4 body changed, unit 5 added.
-    local snap_b = UnitSnapshot(unit_ids: [0, 1, 2, 3, 4, 5], sig_hashes: [99, 20, 30, 40, 50, 60], body_hashes: [h3, 2, 3, 4, 55, 66]);
-    local d_real = sdiff_compare_snapshots(snap_a, snap_b);
+    snap_b = UnitSnapshot(unit_ids: [0, 1, 2, 3, 4, 5], sig_hashes: [99, 20, 30, 40, 50, 60], body_hashes: [h3, 2, 3, 4, 55, 66]);
+    d_real = sdiff_compare_snapshots(snap_a, snap_b);
 
     // Reverse-dep diamond 0 -> {1, 2} -> 3, unrelated 4, 5: seed=[0] -> exact topological order [0, 1, 2, 3].
-    local dep_g = ImpactGraph(node_count: 6, edge_count: 4, rev_off: [0, 2, 3, 4, 4, 4, 4], rev_dst: [1, 2, 3, 3]);
-    local wl = sdiff_compute_impact_worklist(dep_g, [0]);
+    dep_g = ImpactGraph(node_count: 6, edge_count: 4, rev_off: [0, 2, 3, 4, 4, 4, 4], rev_dst: [1, 2, 3, 3]);
+    wl = sdiff_compute_impact_worklist(dep_g, [0]);
     // Cycle fail-closed: 0 -> 1 -> 2 -> 1 AND self-loop 0 -> 0.
-    local cyc_g = ImpactGraph(node_count: 3, edge_count: 3, rev_off: [0, 1, 2, 3], rev_dst: [1, 2, 1]);
-    local self_g = ImpactGraph(node_count: 1, edge_count: 1, rev_off: [0, 1], rev_dst: [0]);
-    local wl_cyc = sdiff_compute_impact_worklist(cyc_g, [0]);
-    local wl_self = sdiff_compute_impact_worklist(self_g, [0]);
+    cyc_g = ImpactGraph(node_count: 3, edge_count: 3, rev_off: [0, 1, 2, 3], rev_dst: [1, 2, 1]);
+    self_g = ImpactGraph(node_count: 1, edge_count: 1, rev_off: [0, 1], rev_dst: [0]);
+    wl_cyc = sdiff_compute_impact_worklist(cyc_g, [0]);
+    wl_self = sdiff_compute_impact_worklist(self_g, [0]);
 
-    local topo_ok = wl.ok && wl.cone_size == 4
+    topo_ok = wl.ok && wl.cone_size == 4
         && sdiff_get(wl.order, 0, -1) == 0 && sdiff_get(wl.order, 3, -1) == 3;
-    local flags = h1 == h2 && h1 != h3
+    flags = h1 == h2 && h1 != h3
         && sdiff_alpha_unchanged_fast(snap_a, snap_alpha, 0) == 1
         && d_zero.ok && d_zero.sig_changed_count == 0 && d_zero.body_changed_count == 0 && d_zero.unchanged_count == 5
         && d_real.ok && d_real.added_count == 1 && d_real.sig_changed_count == 1 && d_real.body_changed_count == 1 && d_real.unchanged_count == 3
@@ -537,25 +549,25 @@ fn r9_agent_api_semantic_diff_alpha_and_impact_worklist_4way_parity() -> TestRes
 
 const COMPOSED_AGENT_DRIVER: &str = r#"
 main() -> (int, int, int, bool, Utf8String) = {
-    local sc31 = evals_score_corpus(evals_build_31_corpus_run(28), 2);
-    local sc_js = evals_scorecard_json(sc31);
+    sc31 = evals_score_corpus(evals_build_31_corpus_run(28), 2);
+    sc_js = evals_scorecard_json(sc31);
     // Negative evals controls: duplicate task ID & inconsistent (oracle without check).
-    local dup_sc = evals_score_corpus([
+    dup_sc = evals_score_corpus([
         EvalTaskOutcome(task_id: 1, parsed: true, checked: true, oracle_matched: true, repair_rounds: 0, converged: true),
         EvalTaskOutcome(task_id: 1, parsed: true, checked: true, oracle_matched: true, repair_rounds: 0, converged: true),
     ], 2);
-    local inc_sc = evals_score_corpus([
+    inc_sc = evals_score_corpus([
         EvalTaskOutcome(task_id: 2, parsed: true, checked: false, oracle_matched: true, repair_rounds: 0, converged: false),
     ], 2);
-    local s0 = mcp_server_new(0);
-    local s1 = mcp_handle_request(s0, 1, mcp_m_initialize(), 0, 0, 0);
-    local s2 = mcp_handle_request(s1.srv, 2, mcp_m_tools_call(), mcp_tool_evals_run(), 1, sc31.digest);
-    local pr = apply_verified_patch_rpc(
+    s0 = mcp_server_new(0);
+    s1 = mcp_handle_request(s0, 1, mcp_m_initialize(), 0, 0, 0);
+    s2 = mcp_handle_request(s1.srv, 2, mcp_m_tools_call(), mcp_tool_evals_run(), 1, sc31.digest);
+    pr = apply_verified_patch_rpc(
         64, 100, 100, true, agent_safety_to_rpc_tier(1), true,
         [EditSpan(start: 4, end_pos: 12, new_hash: 55)],
     );
-    local facade_ok = agent_api_self_check() > 0;
-    local flags = sc31.ok && sc31.total_tasks == 31 && sc31.oracle_pass == 31 && sc31.repair_converged == 31
+    facade_ok = agent_api_self_check() > 0;
+    flags = sc31.ok && sc31.total_tasks == 31 && sc31.oracle_pass == 31 && sc31.repair_converged == 31
         && sc31.pass_at_1_bps == 9032 && sc31.repair_conv_bps == 10000
         && !dup_sc.ok && dup_sc.err == evals_err_duplicate_task()
         && !inc_sc.ok && inc_sc.err == evals_err_inconsistent()
@@ -573,7 +585,12 @@ fn r9_agent_api_evals_31_corpus_and_composed_session_4way_parity() -> TestRes {
     }
     composed.push_str(COMPOSED_AGENT_DRIVER);
     let unit = compile_checked_default("r9_agent_composed.zed", &composed)?;
-    let rep = verify_differential("r9_agent_composed", &composed, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        "r9_agent_composed",
+        &composed,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);

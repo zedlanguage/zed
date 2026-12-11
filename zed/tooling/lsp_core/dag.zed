@@ -1,461 +1,467 @@
-// Adapton dirty-cone CompileDag engine (`zed/tooling/lsp_core/dag.zed`, `PortCaps = []`).
-// Provides O(V + E) acyclicity validation, O(c log c + c log_32 N) glitch-free min-heap propagation
-// with early cutoff and domain-layer isolation masks, refcounted memo eviction, and O(1) lookups.
+//! Adapton dirty-cone `CompileDag` engine ([dag_propagate_wave], `zed/tooling/lsp_core/dag.zed`,
+//! `PortCaps = []`). Provides O(V + E) acyclicity validation, O(c log c + c log_32 N) glitch-free min-heap
+//! propagation with early cutoff and domain-layer isolation masks, refcounted memo eviction, and O(1)
+//! lookups.
 
 // --- Domain-layer bitmasks (design/06-01 section 1.5(4)) ---
 dom_types() -> int = 1;
+
 dom_interval() -> int = 2;
+
 dom_congruence() -> int = 4;
+
 dom_units() -> int = 8;
+
 dom_taint() -> int = 16;
+
 dom_all() -> int = 31;
 
 // --- Validation & edit error codes ---
 dag_ok() -> int = 0;
+
 dag_err_bad_dims() -> int = -1;
+
 dag_err_bad_csr() -> int = -2;
+
 dag_err_oob_dst() -> int = -3;
+
 dag_err_cycle_or_rank() -> int = -4;
+
 dag_err_bad_dom_mask() -> int = -5;
+
 dag_err_bad_memo() -> int = -6;
+
 dag_err_oob_unit() -> int = -10;
+
 dag_err_bad_edit_mask() -> int = -11;
+
 dag_err_ref_underflow() -> int = -12;
 
 struct LspDag {
-    node_count: int, edge_count: int, epoch: int,
-    ranks: [int], succ_off: [int], succ_dst: [int], succ_dom_mask: [int], export_mask: [int],
-    body_hash: [int], iface_hash: [int], val_hash: [int],
-    dirty_stamp: [int], queued_stamp: [int], pending_stamp: [int], pending_xor: [int],
-    eval_count: [int], memo_refcount: [int], memo_live: [int],
+  node_count: int,
+  edge_count: int,
+  epoch: int,
+  ranks: [int],
+  succ_off: [int],
+  succ_dst: [int],
+  succ_dom_mask: [int],
+  export_mask: [int],
+  body_hash: [int],
+  iface_hash: [int],
+  val_hash: [int],
+  dirty_stamp: [int],
+  queued_stamp: [int],
+  pending_stamp: [int],
+  pending_xor: [int],
+  eval_count: [int],
+  memo_refcount: [int],
+  memo_live: [int],
 }
+
 struct DagHeap { ranks: [int], ids: [int] }
+
 struct DagHeapPop { ok: bool, rank: int, id: int, heap: DagHeap }
-struct DagEnqState {
-    heap: DagHeap, queued_stamp: [int], pending_stamp: [int], pending_xor: [int],
-}
-struct DagEditResult {
-    ok: bool, err: int, dag: LspDag, evaluated: int, cutoffs: int, cone_size: int,
-}
+
+struct DagEnqState { heap: DagHeap, queued_stamp: [int], pending_stamp: [int], pending_xor: [int] }
+
+struct DagEditResult { ok: bool, err: int, dag: LspDag, evaluated: int, cutoffs: int, cone_size: int }
+
 struct DagRefResult { ok: bool, err: int, dag: LspDag, evicted: bool }
 
-dag_get(xs: [int], i: int, dflt: int) -> int =
-    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
-
-dag_set(xs: [int], i: int, v: int) -> [int] =
-    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
-
-dag_mix(a: int, b: int) -> int = {
-    local m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
-    abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
+dag_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
+  xs[i] else #outOfBounds -> dflt
 };
+
+dag_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
+  xs.set(i, v) else #outOfBounds -> xs
+};
+
+dag_mix(a: int, b: int) -> int {
+  m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
+  abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
+}
 
 // --- 1. Strictly Iterative O(V + E) Structural & Acyclicity Validator ---
 dag_validate_edges(dag: LspDag, u: int, e0: int, e_end: int, u_rank: int) -> int = loop {
-    initial e = e0;
-    initial err = dag_ok();
-    while e < e_end && err == dag_ok();
-    local dst = dag_get(dag.succ_dst, e, -1);
-    local mask = dag_get(dag.succ_dom_mask, e, 0);
-    err' = if dst < 0 || dst >= dag.node_count {
-        dag_err_oob_dst()
-    } else if u_rank >= dag_get(dag.ranks, dst, -1) {
-        dag_err_cycle_or_rank()
-    } else if mask <= 0 || mask > dom_all() {
-        dag_err_bad_dom_mask()
-    } else {
-        dag_ok()
-    };
-    e' = e + 1;
+  initial .e = e0;
+  initial .err = dag_ok();
+  while e < e_end && err == dag_ok();
+  dst = dag_get(dag.succ_dst, e, -1);
+  mask = dag_get(dag.succ_dom_mask, e, 0);
+  err' = if dst < 0 || dst >= dag.node_count { dag_err_oob_dst() } else if u_rank
+    >= dag_get(dag.ranks, dst, -1) { dag_err_cycle_or_rank() } else if mask <= 0 || mask > dom_all() {
+    dag_err_bad_dom_mask()
+  } else { dag_ok() };
+  e' = e + 1;
 }.err;
 
 dag_validate_nodes(dag: LspDag, u0: int) -> int = loop {
-    initial u = u0;
-    initial err = dag_ok();
-    while u < dag.node_count && err == dag_ok();
-    local s0 = dag_get(dag.succ_off, u, -1);
-    local s1 = dag_get(dag.succ_off, u + 1, -1);
-    local rc_u = dag_get(dag.memo_refcount, u, -1);
-    local live_u = dag_get(dag.memo_live, u, -1);
-    local bad_memo = rc_u < 0 || (live_u != 0 && live_u != 1)
-        || (rc_u == 0 && live_u != 0) || (rc_u > 0 && live_u != 1);
-    err' = if s0 < 0 || s1 < s0 || s1 > dag.edge_count {
-        dag_err_bad_csr()
-    } else if bad_memo {
-        dag_err_bad_memo()
-    } else {
-        dag_validate_edges(dag, u, s0, s1, dag_get(dag.ranks, u, 0))
-    };
-    u' = u + 1;
+  initial .u = u0;
+  initial .err = dag_ok();
+  while u < dag.node_count && err == dag_ok();
+  s0 = dag_get(dag.succ_off, u, -1);
+  s1 = dag_get(dag.succ_off, u + 1, -1);
+  rc_u = dag_get(dag.memo_refcount, u, -1);
+  live_u = dag_get(dag.memo_live, u, -1);
+  bad_memo = rc_u < 0 || live_u != 0 && live_u != 1 || rc_u == 0 && live_u != 0 || rc_u > 0 && live_u != 1;
+  err' = if s0 < 0 || s1 < s0 || s1 > dag.edge_count { dag_err_bad_csr() } else if bad_memo {
+    dag_err_bad_memo()
+  } else { dag_validate_edges(dag, u, s0, s1, dag_get(dag.ranks, u, 0)) };
+  u' = u + 1;
 }.err;
 
 /// Validates dimensions, CSR bounds, memo-refcount invariants, domain masks, and strict rank acyclicity.
-dag_validate(dag: LspDag) -> int =
-    if dag.node_count < 0 || dag.edge_count < 0 || dag.epoch < 0
-        || dag.ranks.len != dag.node_count
-        || dag.succ_off.len != dag.node_count + 1
-        || dag.succ_dst.len != dag.edge_count
-        || dag.succ_dom_mask.len != dag.edge_count
-        || dag.export_mask.len != dag.node_count
-        || dag.body_hash.len != dag.node_count
-        || dag.iface_hash.len != dag.node_count
-        || dag.val_hash.len != dag.node_count
-        || dag.dirty_stamp.len != dag.node_count
-        || dag.queued_stamp.len != dag.node_count
-        || dag.pending_stamp.len != dag.node_count
-        || dag.pending_xor.len != dag.node_count
-        || dag.eval_count.len != dag.node_count
-        || dag.memo_refcount.len != dag.node_count
-        || dag.memo_live.len != dag.node_count
-    {
-        dag_err_bad_dims()
-    } else if dag_get(dag.succ_off, 0, -1) != 0
-        || dag_get(dag.succ_off, dag.node_count, -1) != dag.edge_count
-    {
-        dag_err_bad_csr()
-    } else {
-        dag_validate_nodes(dag, 0)
-    };
+dag_validate(dag: LspDag) -> int = if dag.node_count < 0
+  || dag.edge_count < 0
+  || dag.epoch < 0
+  || dag.ranks.len != dag.node_count
+  || dag.succ_off.len != dag.node_count + 1
+  || dag.succ_dst.len != dag.edge_count
+  || dag.succ_dom_mask.len != dag.edge_count
+  || dag.export_mask.len != dag.node_count
+  || dag.body_hash.len != dag.node_count
+  || dag.iface_hash.len != dag.node_count
+  || dag.val_hash.len != dag.node_count
+  || dag.dirty_stamp.len != dag.node_count
+  || dag.queued_stamp.len != dag.node_count
+  || dag.pending_stamp.len != dag.node_count
+  || dag.pending_xor.len != dag.node_count
+  || dag.eval_count.len != dag.node_count
+  || dag.memo_refcount.len != dag.node_count
+  || dag.memo_live.len != dag.node_count { dag_err_bad_dims() } else if dag_get(dag.succ_off, 0, -1) != 0
+  || dag_get(dag.succ_off, dag.node_count, -1) != dag.edge_count { dag_err_bad_csr() } else {
+  dag_validate_nodes(dag, 0)
+};
 
 // --- 2. O(log c) Binary Min-Heap Keyed on (rank, unit_id) ---
-dag_heap_empty() -> DagHeap = {
-    local r: [int] = [];
-    local i: [int] = [];
-    DagHeap(ranks: r, ids: i)
+dag_heap_empty() -> DagHeap {
+  r: [int] = [];
+  i: [int] = [];
+  DagHeap(ranks: r, ids: i)
+}
+
+dag_heap_less(r1: int, id1: int, r2: int, id2: int) -> bool = r1 < r2 || r1 == r2 && id1 < id2;
+
+dag_heap_sift_up(h: DagHeap, idx: int) -> DagHeap = if idx <= 0 { h } else {
+  par = (idx - 1) div 2;
+  rc = dag_get(h.ranks, idx, 0);
+  ic = dag_get(h.ids, idx, 0);
+  rp = dag_get(h.ranks, par, 0);
+  ip = dag_get(h.ids, par, 0);
+  if dag_heap_less(rc, ic, rp, ip) {
+    r2 = dag_set(dag_set(h.ranks, idx, rp), par, rc);
+    i2 = dag_set(dag_set(h.ids, idx, ip), par, ic);
+    dag_heap_sift_up(DagHeap(ranks: r2, ids: i2), par)
+  } else { h }
 };
 
-dag_heap_less(r1: int, id1: int, r2: int, id2: int) -> bool =
-    r1 < r2 || (r1 == r2 && id1 < id2);
+dag_heap_push(h: DagHeap, r: int, id: int) -> DagHeap {
+  idx = h.ranks.len;
+  dag_heap_sift_up(DagHeap(ranks: h.ranks.push(r), ids: h.ids.push(id)), idx)
+}
 
-dag_heap_sift_up(h: DagHeap, idx: int) -> DagHeap =
-    if idx <= 0 {
-        h
-    } else {
-        local par = (idx - 1) div 2;
-        local rc = dag_get(h.ranks, idx, 0);
-        local ic = dag_get(h.ids, idx, 0);
-        local rp = dag_get(h.ranks, par, 0);
-        local ip = dag_get(h.ids, par, 0);
-        if dag_heap_less(rc, ic, rp, ip) {
-            local r2 = dag_set(dag_set(h.ranks, idx, rp), par, rc);
-            local i2 = dag_set(dag_set(h.ids, idx, ip), par, ic);
-            dag_heap_sift_up(DagHeap(ranks: r2, ids: i2), par)
-        } else {
-            h
-        }
-    };
+dag_heap_sift_down(h: DagHeap, idx: int) -> DagHeap {
+  n = h.ranks.len;
+  l = idx * 2 + 1;
+  if l >= n { h } else {
+    r = l + 1;
+    best0 = if r < n
+      && dag_heap_less(
+        dag_get(h.ranks, r, 0),
+        dag_get(h.ids, r, 0),
+        dag_get(h.ranks, l, 0),
+        dag_get(h.ids, l, 0),
+      ) then r else l;
+    rc = dag_get(h.ranks, idx, 0);
+    ic = dag_get(h.ids, idx, 0);
+    rb = dag_get(h.ranks, best0, 0);
+    ib = dag_get(h.ids, best0, 0);
+    if dag_heap_less(rb, ib, rc, ic) {
+      r2 = dag_set(dag_set(h.ranks, idx, rb), best0, rc);
+      i2 = dag_set(dag_set(h.ids, idx, ib), best0, ic);
+      dag_heap_sift_down(DagHeap(ranks: r2, ids: i2), best0)
+    } else { h }
+  }
+}
 
-dag_heap_push(h: DagHeap, r: int, id: int) -> DagHeap = {
-    local idx = h.ranks.len;
-    dag_heap_sift_up(DagHeap(ranks: h.ranks.push(r), ids: h.ids.push(id)), idx)
+dag_heap_pop(h: DagHeap) -> DagHeapPop = if h.ranks.len == 0 {
+  DagHeapPop(ok: false, rank: 0, id: -1, heap: h)
+} else {
+  top_r = dag_get(h.ranks, 0, 0);
+  top_i = dag_get(h.ids, 0, -1);
+  match h.ranks.pop() {
+    #empty -> DagHeapPop(ok: false, rank: 0, id: -1, heap: h),
+    (rest_r, last_r) -> match h.ids.pop() {
+      #empty -> DagHeapPop(ok: false, rank: 0, id: -1, heap: h),
+      (rest_i, last_i) -> if rest_r.len == 0 {
+        DagHeapPop(ok: true, rank: top_r, id: top_i, heap: DagHeap(ranks: rest_r, ids: rest_i))
+      } else {
+        h1 = DagHeap(ranks: dag_set(rest_r, 0, last_r), ids: dag_set(rest_i, 0, last_i));
+        DagHeapPop(ok: true, rank: top_r, id: top_i, heap: dag_heap_sift_down(h1, 0))
+      },
+    },
+  }
 };
-
-dag_heap_sift_down(h: DagHeap, idx: int) -> DagHeap = {
-    local n = h.ranks.len;
-    local l = idx * 2 + 1;
-    if l >= n {
-        h
-    } else {
-        local r = l + 1;
-        local best0 = if r < n && dag_heap_less(
-            dag_get(h.ranks, r, 0), dag_get(h.ids, r, 0),
-            dag_get(h.ranks, l, 0), dag_get(h.ids, l, 0),
-        ) {
-            r
-        } else {
-            l
-        };
-        local rc = dag_get(h.ranks, idx, 0);
-        local ic = dag_get(h.ids, idx, 0);
-        local rb = dag_get(h.ranks, best0, 0);
-        local ib = dag_get(h.ids, best0, 0);
-        if dag_heap_less(rb, ib, rc, ic) {
-            local r2 = dag_set(dag_set(h.ranks, idx, rb), best0, rc);
-            local i2 = dag_set(dag_set(h.ids, idx, ib), best0, ic);
-            dag_heap_sift_down(DagHeap(ranks: r2, ids: i2), best0)
-        } else {
-            h
-        }
-    }
-};
-
-dag_heap_pop(h: DagHeap) -> DagHeapPop =
-    if h.ranks.len == 0 {
-        DagHeapPop(ok: false, rank: 0, id: -1, heap: h)
-    } else {
-        local top_r = dag_get(h.ranks, 0, 0);
-        local top_i = dag_get(h.ids, 0, -1);
-        match h.ranks.pop() {
-            #empty -> DagHeapPop(ok: false, rank: 0, id: -1, heap: h),
-            (rest_r, last_r) -> match h.ids.pop() {
-                #empty -> DagHeapPop(ok: false, rank: 0, id: -1, heap: h),
-                (rest_i, last_i) -> if rest_r.len == 0 {
-                    DagHeapPop(
-                        ok: true, rank: top_r, id: top_i,
-                        heap: DagHeap(ranks: rest_r, ids: rest_i),
-                    )
-                } else {
-                    local h1 = DagHeap(
-                        ranks: dag_set(rest_r, 0, last_r),
-                        ids: dag_set(rest_i, 0, last_i),
-                    );
-                    DagHeapPop(
-                        ok: true, rank: top_r, id: top_i,
-                        heap: dag_heap_sift_down(h1, 0),
-                    )
-                },
-            },
-        }
-    };
 
 // --- 3. Glitch-Free Adapton Dirty-Cone Propagation (O(c log c + c log_32 N)) ---
 dag_enqueue_succs(
-    dag: LspDag, u: int, e0: int, e_end: int, u_iface: int,
-    dom_mask: int, epoch: int, st0: DagEnqState,
-) -> DagEnqState = {
-    local lp = loop {
-        initial e = e0;
-        initial heap = st0.heap;
-        initial qs = st0.queued_stamp;
-        initial ps = st0.pending_stamp;
-        initial px = st0.pending_xor;
-        while e < e_end;
-        local edge_mask = dag_get(dag.succ_dom_mask, e, 0);
-        local v = dag_get(dag.succ_dst, e, -1);
-        local take = bitAnd(edge_mask, dom_mask) != 0 && v >= 0 && v < dag.node_count;
-        local cur_xor = if take && dag_get(ps, v, 0) == epoch { dag_get(px, v, 0) } else { 0 };
-        local next_xor = if take { bitXor(cur_xor, dag_mix(u_iface, u + 1)) } else { 0 };
-        local already = take && dag_get(qs, v, 0) == epoch;
-        ps' = if take { dag_set(ps, v, epoch) } else { ps };
-        px' = if take { dag_set(px, v, next_xor) } else { px };
-        heap' = if take && !already { dag_heap_push(heap, dag_get(dag.ranks, v, 0), v) } else { heap };
-        qs' = if take && !already { dag_set(qs, v, epoch) } else { qs };
-        e' = e + 1;
-    };
-    DagEnqState(heap: lp.heap, queued_stamp: lp.qs, pending_stamp: lp.ps, pending_xor: lp.px)
-};
+  dag: LspDag,
+  u: int,
+  e0: int,
+  e_end: int,
+  u_iface: int,
+  dom_mask: int,
+  epoch: int,
+  st0: DagEnqState,
+) -> DagEnqState {
+  lp = loop {
+    initial .e = e0;
+    initial .heap = st0.heap;
+    initial .qs = st0.queued_stamp;
+    initial .ps = st0.pending_stamp;
+    initial .px = st0.pending_xor;
+    while e < e_end;
+    edge_mask = dag_get(dag.succ_dom_mask, e, 0);
+    v = dag_get(dag.succ_dst, e, -1);
+    take = bitAnd(edge_mask, dom_mask) != 0 && v >= 0 && v < dag.node_count;
+    cur_xor = if take && dag_get(ps, v, 0) == epoch then dag_get(px, v, 0) else 0;
+    next_xor = if take then bitXor(cur_xor, dag_mix(u_iface, u + 1)) else 0;
+    already = take && dag_get(qs, v, 0) == epoch;
+    ps' = if take then dag_set(ps, v, epoch) else ps;
+    px' = if take then dag_set(px, v, next_xor) else px;
+    heap' = if take && !already then dag_heap_push(heap, dag_get(dag.ranks, v, 0), v) else heap;
+    qs' = if take && !already then dag_set(qs, v, epoch) else qs;
+    e' = e + 1;
+  };
+  DagEnqState(heap: lp.heap, queued_stamp: lp.qs, pending_stamp: lp.ps, pending_xor: lp.px)
+}
 
 dag_propagate_wave(
-    dag0: LspDag, heap0: DagHeap, dom_mask: int, epoch: int,
-    eval0: int, cut0: int, cone0: int,
-) -> DagEditResult = {
-    local lp = loop {
-        initial dag = dag0;
-        initial heap = heap0;
-        initial evaluated = eval0;
-        initial cutoffs = cut0;
-        initial cone_size = cone0;
-        while heap.ranks.len > 0;
-        local popped = dag_heap_pop(heap);
-        local v = popped.id;
-        local delta = if dag_get(dag.pending_stamp, v, 0) == epoch {
-            dag_get(dag.pending_xor, v, 0)
-        } else { 0 };
-        local old_if = dag_get(dag.iface_hash, v, 0);
-        local new_val = dag_mix(dag_get(dag.body_hash, v, 0), delta);
-        local new_if = if dag_get(dag.export_mask, v, 0) == 0 { old_if } else { new_val };
-        local d1 = dag with {
-            epoch = epoch,
-            iface_hash = dag_set(dag.iface_hash, v, new_if),
-            val_hash = dag_set(dag.val_hash, v, new_val),
-            dirty_stamp = dag_set(dag.dirty_stamp, v, epoch),
-            eval_count = dag_set(dag.eval_count, v, dag_get(dag.eval_count, v, 0) + 1),
-        };
-        local cut = new_if == old_if;
-        local enq = if cut {
-            DagEnqState(
-                heap: popped.heap, queued_stamp: d1.queued_stamp,
-                pending_stamp: d1.pending_stamp, pending_xor: d1.pending_xor,
-            )
-        } else {
-            local s0 = dag_get(d1.succ_off, v, 0);
-            local s1 = dag_get(d1.succ_off, v + 1, 0);
-            dag_enqueue_succs(
-                d1, v, s0, s1, new_if, dom_mask, epoch,
-                DagEnqState(
-                    heap: popped.heap, queued_stamp: d1.queued_stamp,
-                    pending_stamp: d1.pending_stamp, pending_xor: d1.pending_xor,
-                ),
-            )
-        };
-        dag' = if cut {
-            d1
-        } else {
-            d1 with {
-                queued_stamp = enq.queued_stamp,
-                pending_stamp = enq.pending_stamp,
-                pending_xor = enq.pending_xor,
-            }
-        };
-        heap' = enq.heap;
-        evaluated' = evaluated + 1;
-        cutoffs' = if cut { cutoffs + 1 } else { cutoffs };
-        cone_size' = cone_size + 1;
+  dag0: LspDag,
+  heap0: DagHeap,
+  dom_mask: int,
+  epoch: int,
+  eval0: int,
+  cut0: int,
+  cone0: int,
+) -> DagEditResult {
+  lp = loop {
+    initial .dag = dag0;
+    initial .heap = heap0;
+    initial .evaluated = eval0;
+    initial .cutoffs = cut0;
+    initial .cone_size = cone0;
+    while heap.ranks.len > 0;
+    popped = dag_heap_pop(heap);
+    v = popped.id;
+    delta = if dag_get(dag.pending_stamp, v, 0) == epoch then dag_get(dag.pending_xor, v, 0) else 0;
+    old_if = dag_get(dag.iface_hash, v, 0);
+    new_val = dag_mix(dag_get(dag.body_hash, v, 0), delta);
+    new_if = if dag_get(dag.export_mask, v, 0) == 0 then old_if else new_val;
+    d1 = dag with {
+      epoch = epoch,
+      iface_hash = dag_set(dag.iface_hash, v, new_if),
+      val_hash = dag_set(dag.val_hash, v, new_val),
+      dirty_stamp = dag_set(dag.dirty_stamp, v, epoch),
+      eval_count = dag_set(dag.eval_count, v, dag_get(dag.eval_count, v, 0) + 1),
     };
-    DagEditResult(
-        ok: true, err: dag_ok(), dag: lp.dag,
-        evaluated: lp.evaluated, cutoffs: lp.cutoffs, cone_size: lp.cone_size,
-    )
-};
-
-/// Applies a unit edit and propagates changes in rank-min-heap order across edges matching
-/// `dom_mask`, stopping early whenever a node's exported `iface_hash` is unchanged.
-dag_apply_edit(
-    dag: LspDag, unit_id: int, new_body: int, new_iface: int, dom_mask: int,
-) -> DagEditResult =
-    if unit_id < 0 || unit_id >= dag.node_count {
-        DagEditResult(
-            ok: false, err: dag_err_oob_unit(), dag: dag,
-            evaluated: 0, cutoffs: 0, cone_size: 0,
-        )
-    } else if dom_mask <= 0 || dom_mask > dom_all() {
-        DagEditResult(
-            ok: false, err: dag_err_bad_edit_mask(), dag: dag,
-            evaluated: 0, cutoffs: 0, cone_size: 0,
-        )
+    cut = new_if == old_if;
+    enq = if cut {
+      DagEnqState(
+        heap: popped.heap,
+        queued_stamp: d1.queued_stamp,
+        pending_stamp: d1.pending_stamp,
+        pending_xor: d1.pending_xor,
+      )
     } else {
-        local old_body = dag_get(dag.body_hash, unit_id, 0);
-        local old_iface = dag_get(dag.iface_hash, unit_id, 0);
-        if new_body == old_body && new_iface == old_iface {
-            DagEditResult(
-                ok: true, err: dag_ok(), dag: dag, evaluated: 0, cutoffs: 1, cone_size: 0,
-            )
-        } else {
-            local next_epoch = dag.epoch + 1;
-            local new_val = dag_mix(new_body, new_iface);
-            local cur_rc = dag_get(dag.memo_refcount, unit_id, 0);
-            local next_rc_vec = if cur_rc == 0 {
-                dag_set(dag.memo_refcount, unit_id, 1)
-            } else { dag.memo_refcount };
-            local d1 = dag with {
-                epoch = next_epoch,
-                body_hash = dag_set(dag.body_hash, unit_id, new_body),
-                iface_hash = dag_set(dag.iface_hash, unit_id, new_iface),
-                val_hash = dag_set(dag.val_hash, unit_id, new_val),
-                dirty_stamp = dag_set(dag.dirty_stamp, unit_id, next_epoch),
-                queued_stamp = dag_set(dag.queued_stamp, unit_id, next_epoch),
-                eval_count = dag_set(dag.eval_count, unit_id, dag_get(dag.eval_count, unit_id, 0) + 1),
-                memo_refcount = next_rc_vec,
-                memo_live = dag_set(dag.memo_live, unit_id, 1),
-            };
-            if new_iface == old_iface {
-                DagEditResult(
-                    ok: true, err: dag_ok(), dag: d1, evaluated: 1, cutoffs: 1, cone_size: 1,
-                )
-            } else {
-                local s0 = dag_get(d1.succ_off, unit_id, 0);
-                local s1 = dag_get(d1.succ_off, unit_id + 1, 0);
-                local enq = dag_enqueue_succs(
-                    d1, unit_id, s0, s1, new_iface, dom_mask, next_epoch,
-                    DagEnqState(
-                        heap: dag_heap_empty(), queued_stamp: d1.queued_stamp,
-                        pending_stamp: d1.pending_stamp, pending_xor: d1.pending_xor,
-                    ),
-                );
-                local d2 = d1 with {
-                    queued_stamp = enq.queued_stamp,
-                    pending_stamp = enq.pending_stamp,
-                    pending_xor = enq.pending_xor,
-                };
-                dag_propagate_wave(d2, enq.heap, dom_mask, next_epoch, 1, 0, 1)
-            }
-        }
+      s0 = dag_get(d1.succ_off, v, 0);
+      s1 = dag_get(d1.succ_off, v + 1, 0);
+      dag_enqueue_succs(
+        d1,
+        v,
+        s0,
+        s1,
+        new_if,
+        dom_mask,
+        epoch,
+        DagEnqState(
+          heap: popped.heap,
+          queued_stamp: d1.queued_stamp,
+          pending_stamp: d1.pending_stamp,
+          pending_xor: d1.pending_xor,
+        ),
+      )
     };
+    dag' = if cut { d1 } else {
+      d1 with {
+        queued_stamp = enq.queued_stamp,
+        pending_stamp = enq.pending_stamp,
+        pending_xor = enq.pending_xor,
+      }
+    };
+    heap' = enq.heap;
+    evaluated' = evaluated + 1;
+    cutoffs' = if cut then cutoffs + 1 else cutoffs;
+    cone_size' = cone_size + 1;
+  };
+  DagEditResult(
+    ok: true,
+    err: dag_ok(),
+    dag: lp.dag,
+    evaluated: lp.evaluated,
+    cutoffs: lp.cutoffs,
+    cone_size: lp.cone_size,
+  )
+}
+
+/// Applies a unit edit and propagates changes in rank-min-heap order across edges matching `dom_mask`,
+/// stopping early whenever a node's exported `iface_hash` is unchanged.
+dag_apply_edit(
+  dag: LspDag,
+  unit_id: int,
+  new_body: int,
+  new_iface: int,
+  dom_mask: int,
+) -> DagEditResult = if unit_id < 0 || unit_id >= dag.node_count {
+  DagEditResult(ok: false, err: dag_err_oob_unit(), dag:, evaluated: 0, cutoffs: 0, cone_size: 0)
+} else if dom_mask <= 0 || dom_mask > dom_all() {
+  DagEditResult(ok: false, err: dag_err_bad_edit_mask(), dag:, evaluated: 0, cutoffs: 0, cone_size: 0)
+} else {
+  old_body = dag_get(dag.body_hash, unit_id, 0);
+  old_iface = dag_get(dag.iface_hash, unit_id, 0);
+  if new_body == old_body && new_iface == old_iface {
+    DagEditResult(ok: true, err: dag_ok(), dag:, evaluated: 0, cutoffs: 1, cone_size: 0)
+  } else {
+    next_epoch = dag.epoch + 1;
+    new_val = dag_mix(new_body, new_iface);
+    cur_rc = dag_get(dag.memo_refcount, unit_id, 0);
+    next_rc_vec = if cur_rc == 0 then dag_set(dag.memo_refcount, unit_id, 1) else dag.memo_refcount;
+    d1 = dag with {
+      epoch = next_epoch,
+      body_hash = dag_set(dag.body_hash, unit_id, new_body),
+      iface_hash = dag_set(dag.iface_hash, unit_id, new_iface),
+      val_hash = dag_set(dag.val_hash, unit_id, new_val),
+      dirty_stamp = dag_set(dag.dirty_stamp, unit_id, next_epoch),
+      queued_stamp = dag_set(dag.queued_stamp, unit_id, next_epoch),
+      eval_count = dag_set(dag.eval_count, unit_id, dag_get(dag.eval_count, unit_id, 0) + 1),
+      memo_refcount = next_rc_vec,
+      memo_live = dag_set(dag.memo_live, unit_id, 1),
+    };
+    if new_iface == old_iface {
+      DagEditResult(ok: true, err: dag_ok(), dag: d1, evaluated: 1, cutoffs: 1, cone_size: 1)
+    } else {
+      s0 = dag_get(d1.succ_off, unit_id, 0);
+      s1 = dag_get(d1.succ_off, unit_id + 1, 0);
+      enq = dag_enqueue_succs(
+        d1,
+        unit_id,
+        s0,
+        s1,
+        new_iface,
+        dom_mask,
+        next_epoch,
+        DagEnqState(
+          heap: dag_heap_empty(),
+          queued_stamp: d1.queued_stamp,
+          pending_stamp: d1.pending_stamp,
+          pending_xor: d1.pending_xor,
+        ),
+      );
+      d2 = d1 with {
+        queued_stamp = enq.queued_stamp,
+        pending_stamp = enq.pending_stamp,
+        pending_xor = enq.pending_xor,
+      };
+      dag_propagate_wave(d2, enq.heap, dom_mask, next_epoch, 1, 0, 1)
+    }
+  }
+};
 
 // --- 4. Refcounted Zero-Threshold Memo Eviction & O(1) Zero-Alloc Lookups ---
 /// Increments `memo_refcount[unit_id]` and marks its memo entry live.
-dag_retain_unit(dag: LspDag, unit_id: int) -> DagRefResult =
-    if unit_id < 0 || unit_id >= dag.node_count {
-        DagRefResult(ok: false, err: dag_err_oob_unit(), dag: dag, evicted: false)
-    } else {
-        local next_rc = dag_get(dag.memo_refcount, unit_id, 0) + 1;
-        local d1 = dag with {
-            memo_refcount = dag_set(dag.memo_refcount, unit_id, next_rc),
-            memo_live = dag_set(dag.memo_live, unit_id, 1),
-        };
-        DagRefResult(ok: true, err: dag_ok(), dag: d1, evicted: false)
-    };
+dag_retain_unit(dag: LspDag, unit_id: int) -> DagRefResult = if unit_id < 0 || unit_id >= dag.node_count {
+  DagRefResult(ok: false, err: dag_err_oob_unit(), dag:, evicted: false)
+} else {
+  next_rc = dag_get(dag.memo_refcount, unit_id, 0) + 1;
+  d1 = dag with {
+    memo_refcount = dag_set(dag.memo_refcount, unit_id, next_rc),
+    memo_live = dag_set(dag.memo_live, unit_id, 1),
+  };
+  DagRefResult(ok: true, err: dag_ok(), dag: d1, evicted: false)
+};
 
 /// Decrements `memo_refcount[unit_id]` and deterministically evicts its memo entry at `0`.
-dag_release_unit(dag: LspDag, unit_id: int) -> DagRefResult =
-    if unit_id < 0 || unit_id >= dag.node_count {
-        DagRefResult(ok: false, err: dag_err_oob_unit(), dag: dag, evicted: false)
-    } else {
-        local rc = dag_get(dag.memo_refcount, unit_id, 0);
-        if rc <= 0 {
-            DagRefResult(ok: false, err: dag_err_ref_underflow(), dag: dag, evicted: false)
-        } else {
-            local next_rc = rc - 1;
-            local evicted = next_rc == 0;
-            local d1 = dag with {
-                memo_refcount = dag_set(dag.memo_refcount, unit_id, next_rc),
-                memo_live = if evicted { dag_set(dag.memo_live, unit_id, 0) } else { dag.memo_live },
-            };
-            DagRefResult(ok: true, err: dag_ok(), dag: d1, evicted: evicted)
-        }
+dag_release_unit(dag: LspDag, unit_id: int) -> DagRefResult = if unit_id < 0 || unit_id >= dag.node_count {
+  DagRefResult(ok: false, err: dag_err_oob_unit(), dag:, evicted: false)
+} else {
+  rc = dag_get(dag.memo_refcount, unit_id, 0);
+  if rc <= 0 { DagRefResult(ok: false, err: dag_err_ref_underflow(), dag:, evicted: false) } else {
+    next_rc = rc - 1;
+    evicted = next_rc == 0;
+    d1 = dag with {
+      memo_refcount = dag_set(dag.memo_refcount, unit_id, next_rc),
+      memo_live = if evicted then dag_set(dag.memo_live, unit_id, 0) else dag.memo_live,
     };
+    DagRefResult(ok: true, err: dag_ok(), dag: d1, evicted:)
+  }
+};
 
 /// O(1) zero-allocation lookup returning `1` if dirty in current epoch, `0` if clean, `-1` if OOB.
-dag_lookup_dirty_flag(dag: LspDag, unit_id: int) -> int =
-    if unit_id < 0 || unit_id >= dag.node_count {
-        -1
-    } else if dag_get(dag.dirty_stamp, unit_id, 0) == dag.epoch && dag.epoch > 0 {
-        1
-    } else {
-        0
-    };
+dag_lookup_dirty_flag(dag: LspDag, unit_id: int) -> int = if unit_id < 0 || unit_id >= dag.node_count {
+  -1
+} else if dag_get(dag.dirty_stamp, unit_id, 0) == dag.epoch && dag.epoch > 0 { 1 } else { 0 };
 
-dag_lookup_eval_count(dag: LspDag, unit_id: int) -> int =
-    if unit_id < 0 || unit_id >= dag.node_count { -1 } else { dag_get(dag.eval_count, unit_id, 0) };
+dag_lookup_eval_count(dag: LspDag, unit_id: int) -> int = if unit_id < 0
+  || unit_id >= dag.node_count then -1 else dag_get(dag.eval_count, unit_id, 0);
 
 // --- 5. O(N) Disjoint-Diamond Workspace Builder (N units = N/4 4-unit diamonds) ---
 /// Builds an `N`-unit workspace of `N/4` disjoint 4-unit diamonds in O(N) time for scaling benchmarks.
-dag_build_workspace_linear(n_units: int) -> LspDag = {
-    local groups = if n_units < 4 { 1 } else { n_units div 4 };
-    local total = groups * 4;
-    local lp = loop g {
-        while g < groups;
-        initial ranks: [int] = [];
-        initial succ_off: [int] = [0];
-        initial succ_dst: [int] = [];
-        initial succ_dom: [int] = [];
-        initial exp_mask: [int] = [];
-        initial body_h: [int] = [];
-        initial iface_h: [int] = [];
-        initial val_h: [int] = [];
-        initial zeros: [int] = [];
-        initial ones: [int] = [];
-        local b = g * 4;
-        local e0 = g * 4;
-        ranks' = ranks.push(0).push(1).push(1).push(2);
-        succ_off' = succ_off.push(e0 + 2).push(e0 + 3).push(e0 + 4).push(e0 + 4);
-        succ_dst' = succ_dst.push(b + 1).push(b + 2).push(b + 3).push(b + 3);
-        succ_dom' = succ_dom.push(3).push(5).push(31).push(31);
-        exp_mask' = exp_mask.push(1).push(1).push(1).push(0);
-        body_h' = body_h.push(b + 11).push(b + 22).push(b + 33).push(b + 44);
-        iface_h' = iface_h.push(b + 101).push(b + 202).push(b + 303).push(b + 404);
-        val_h' = val_h.push(b + 1001).push(b + 1002).push(b + 1003).push(b + 1004);
-        zeros' = zeros.push(0).push(0).push(0).push(0);
-        ones' = ones.push(1).push(1).push(1).push(1);
-    };
-    LspDag(
-        node_count: total,
-        edge_count: groups * 4,
-        epoch: 0,
-        ranks: lp.ranks,
-        succ_off: lp.succ_off,
-        succ_dst: lp.succ_dst,
-        succ_dom_mask: lp.succ_dom,
-        export_mask: lp.exp_mask,
-        body_hash: lp.body_h,
-        iface_hash: lp.iface_h,
-        val_hash: lp.val_h,
-        dirty_stamp: lp.zeros,
-        queued_stamp: lp.zeros,
-        pending_stamp: lp.zeros,
-        pending_xor: lp.zeros,
-        eval_count: lp.zeros,
-        memo_refcount: lp.ones,
-        memo_live: lp.ones,
-    )
-};
+dag_build_workspace_linear(n_units: int) -> LspDag {
+  groups = if n_units < 4 then 1 else n_units div 4;
+  total = groups * 4;
+  lp = loop g {
+    while g < groups;
+    initial .ranks: [int] = [];
+    initial .succ_off: [int] = [0];
+    initial .succ_dst: [int] = [];
+    initial .succ_dom: [int] = [];
+    initial .exp_mask: [int] = [];
+    initial .body_h: [int] = [];
+    initial .iface_h: [int] = [];
+    initial .val_h: [int] = [];
+    initial .zeros: [int] = [];
+    initial .ones: [int] = [];
+    b = g * 4;
+    e0 = g * 4;
+    ranks' = ranks.push(0).push(1).push(1).push(2);
+    succ_off' = succ_off.push(e0 + 2).push(e0 + 3).push(e0 + 4).push(e0 + 4);
+    succ_dst' = succ_dst.push(b + 1).push(b + 2).push(b + 3).push(b + 3);
+    succ_dom' = succ_dom.push(3).push(5).push(31).push(31);
+    exp_mask' = exp_mask.push(1).push(1).push(1).push(0);
+    body_h' = body_h.push(b + 11).push(b + 22).push(b + 33).push(b + 44);
+    iface_h' = iface_h.push(b + 101).push(b + 202).push(b + 303).push(b + 404);
+    val_h' = val_h.push(b + 1001).push(b + 1002).push(b + 1003).push(b + 1004);
+    zeros' = zeros.push(0).push(0).push(0).push(0);
+    ones' = ones.push(1).push(1).push(1).push(1);
+  };
+  LspDag(
+    node_count: total,
+    edge_count: groups * 4,
+    epoch: 0,
+    ranks: lp.ranks,
+    succ_off: lp.succ_off,
+    succ_dst: lp.succ_dst,
+    succ_dom_mask: lp.succ_dom,
+    export_mask: lp.exp_mask,
+    body_hash: lp.body_h,
+    iface_hash: lp.iface_h,
+    val_hash: lp.val_h,
+    dirty_stamp: lp.zeros,
+    queued_stamp: lp.zeros,
+    pending_stamp: lp.zeros,
+    pending_xor: lp.zeros,
+    eval_count: lp.zeros,
+    memo_refcount: lp.ones,
+    memo_live: lp.ones,
+  )
+}

@@ -1,495 +1,497 @@
-// Debug-only `--debug-nan-origin` numerical stage provenance tracker and pure-Zed IEEE-754
-// binary64 bit extractor (`zed/tooling/live_debug/nan_origin.zed`, `PortCaps = []`).
-// Preserves `P13(2)` release bit-invariance and records the first NaN and first anomaly stage.
+//! Debug-only `--debug-nan-origin` numerical stage provenance tracker and pure-Zed IEEE-754 binary64 bit
+//! extractor ([NanStage], [NanOriginRecord], [nan_run_pipeline], `zed/tooling/live_debug/nan_origin.zed`,
+//! `PortCaps = []`). Preserves `P13(2)` release bit-invariance and records the first NaN and anomaly stage.
 
 // IEEE-754 value classifications.
 nan_class_normal() -> int = 0;
+
 nan_class_zero() -> int = 1;
+
 nan_class_subnormal() -> int = 2;
+
 nan_class_inf() -> int = 3;
+
 nan_class_nan() -> int = 4;
 
 // Numerical pipeline op codes.
 nan_op_add() -> int = 0;
+
 nan_op_sub() -> int = 1;
+
 nan_op_mul() -> int = 2;
+
 nan_op_div() -> int = 3;
+
 nan_op_sqrt() -> int = 4;
+
 nan_op_fma() -> int = 5;
 
 nan_class_label(c: int) -> Utf8String = match c {
-    0 -> "normal",
-    1 -> "zero",
-    2 -> "subnormal",
-    3 -> "inf",
-    4 -> "nan",
-    _ -> "unknown",
+  0 -> "normal",
+  1 -> "zero",
+  2 -> "subnormal",
+  3 -> "inf",
+  4 -> "nan",
+  _ -> "unknown",
 };
 
 nan_op_label(op: int) -> Utf8String = match op {
-    0 -> "add",
-    1 -> "sub",
-    2 -> "mul",
-    3 -> "div",
-    4 -> "sqrt",
-    5 -> "fma",
-    _ -> "unknown",
+  0 -> "add",
+  1 -> "sub",
+  2 -> "mul",
+  3 -> "div",
+  4 -> "sqrt",
+  5 -> "fma",
+  _ -> "unknown",
 };
 
-// Exact 64-bit IEEE-754 bit pattern split into two non-negative 32-bit unsigned limbs
-// so kernel arbitrary-precision Int and native i64 produce identical values.
-struct NanF64Bits {
-    hi: int,
-    lo: int,
-}
+// Exact 64-bit IEEE-754 bit pattern split into two non-negative 32-bit unsigned limbs so kernel
+// arbitrary-precision Int and native i64 produce identical values.
+struct NanF64Bits { hi: int, lo: int }
 
 struct NanStage {
-    stage_id: int,
-    op_kind: int,
-    span_line: int,
-    span_col: int,
-    reg_a: int,
-    reg_b: int,
-    reg_c: int,
-    stage_label_bytes: [int],
+  stage_id: int,
+  op_kind: int,
+  span_line: int,
+  span_col: int,
+  reg_a: int,
+  reg_b: int,
+  reg_c: int,
+  stage_label_bytes: [int],
 }
 
 struct NanOriginRecord {
-    recorded: bool,
-    event_class: int,
-    stage_id: int,
-    op_kind: int,
-    span_line: int,
-    span_col: int,
-    in_a_bits: NanF64Bits,
-    in_b_bits: NanF64Bits,
-    out_bits: NanF64Bits,
-    stage_label_bytes: [int],
+  recorded: bool,
+  event_class: int,
+  stage_id: int,
+  op_kind: int,
+  span_line: int,
+  span_col: int,
+  in_a_bits: NanF64Bits,
+  in_b_bits: NanF64Bits,
+  out_bits: NanF64Bits,
+  stage_label_bytes: [int],
 }
 
 struct NanPipelineResult {
-    debug_enabled: bool,
-    final_val: f64,
-    final_class: int,
-    final_bits: NanF64Bits,
-    stages_run: int,
-    first_nan: NanOriginRecord,
-    first_anomaly: NanOriginRecord,
+  debug_enabled: bool,
+  final_val: f64,
+  final_class: int,
+  final_bits: NanF64Bits,
+  stages_run: int,
+  first_nan: NanOriginRecord,
+  first_anomaly: NanOriginRecord,
 }
 
-local nan_get_f64(xs: [f64], i: int) -> f64 =
-    if i < 0 || i >= xs.len { 0.0 } else { xs[i] else #outOfBounds -> 0.0 };
+local nan_get_f64(xs: [f64], i: int) -> f64 = if i < 0 || i >= xs.len { 0.0 } else {
+  xs[i] else #outOfBounds -> 0.0
+};
 
-local nan_get_int(xs: [int], i: int, dflt: int) -> int =
-    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+local nan_get_int(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
+  xs[i] else #outOfBounds -> dflt
+};
 
-local nan_abs_f64(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+local nan_abs_f64(x: f64) -> f64 = if x < 0.0 then 0.0 - x else x;
 
 local nan_min_normal_f64() -> f64 = 2.2250738585072014e-308;
 
 /// Classifies `x` into `0=normal`, `1=zero`, `2=subnormal`, `3=inf`, or `4=nan`.
-nan_classify_f64(x: f64) -> int =
-    if !(x == x) {
-        nan_class_nan()
-    } else if x == 0.0 {
-        nan_class_zero()
-    } else if (x - x) != 0.0 {
-        nan_class_inf()
-    } else if nan_abs_f64(x) < nan_min_normal_f64() {
-        nan_class_subnormal()
-    } else {
-        nan_class_normal()
-    };
+nan_classify_f64(x: f64) -> int = if !(x == x) { nan_class_nan() } else if x == 0.0 {
+  nan_class_zero()
+} else if x - x != 0.0 { nan_class_inf() } else if nan_abs_f64(x) < nan_min_normal_f64() {
+  nan_class_subnormal()
+} else { nan_class_normal() };
 
 // Exact integer power of 2 in IEEE-754 binary64 for non-negative exponent `exp <= 1023`.
 local nan_pow2_pos(exp: int) -> f64 = loop {
-    initial acc = 1.0;
-    initial base = 2.0;
-    initial rem = exp;
-    while rem > 0;
-    acc' = if bitAnd(rem, 1) == 1 { acc * base } else { acc };
-    base' = base * base;
-    rem' = shr(rem, 1);
+  initial .acc = 1.0;
+  initial .base = 2.0;
+  initial .rem = exp;
+  while rem > 0;
+  acc' = if bitAnd(rem, 1) == 1 then acc * base else acc;
+  base' = base * base;
+  rem' = shr(rem, 1);
 }.acc;
 
 local nan_pow2_neg(exp: int) -> f64 = loop {
-    initial acc = 1.0;
-    initial base = 0.5;
-    initial rem = exp;
-    while rem > 0;
-    acc' = if bitAnd(rem, 1) == 1 { acc * base } else { acc };
-    base' = base * base;
-    rem' = shr(rem, 1);
+  initial .acc = 1.0;
+  initial .base = 0.5;
+  initial .rem = exp;
+  while rem > 0;
+  acc' = if bitAnd(rem, 1) == 1 then acc * base else acc;
+  base' = base * base;
+  rem' = shr(rem, 1);
 }.acc;
 
-struct NanNorm {
-    m: f64,
-    e: int,
-}
+struct NanNorm { m: f64, e: int }
 
-struct NanFracBits {
-    bits: int,
-    rem: f64,
-}
+struct NanFracBits { bits: int, rem: f64 }
 
 // Extracts exact `count` binary fraction bits from `frac` in `[0.0, 1.0)` without `trunc`/`f64` casts.
-local nan_extract_frac_bits(frac: f64, count: int) -> NanFracBits = {
-    local lp = loop {
-        initial i = 0;
-        initial cur = frac;
-        initial acc = 0;
-        while i < count;
-        local d = cur * 2.0;
-        local take = d >= 1.0;
-        cur' = if take { d - 1.0 } else { d };
-        acc' = acc * 2 + (if take { 1 } else { 0 });
-        i' = i + 1;
-    };
-    NanFracBits(bits: lp.acc, rem: lp.cur)
-};
+local nan_extract_frac_bits(frac: f64, count: int) -> NanFracBits {
+  lp = loop {
+    initial .i = 0;
+    initial .cur = frac;
+    initial .acc = 0;
+    while i < count;
+    d = cur * 2.0;
+    take = d >= 1.0;
+    cur' = if take then d - 1.0 else d;
+    acc' = acc * 2 + if take { 1 } else { 0 };
+    i' = i + 1;
+  };
+  NanFracBits(bits: lp.acc, rem: lp.cur)
+}
 
 /// Exact 64-bit IEEE-754 binary64 decomposition across normal, subnormal, zero, Inf, and NaN values.
-nan_f64_to_bits(x: f64) -> NanF64Bits =
-    if !(x == x) {
-        NanF64Bits(hi: 2146959360, lo: 0)
-    } else if x == 0.0 {
-        if (1.0 / x) < 0.0 { NanF64Bits(hi: 2147483648, lo: 0) } else { NanF64Bits(hi: 0, lo: 0) }
-    } else if (x - x) != 0.0 {
-        if x < 0.0 { NanF64Bits(hi: 4293918720, lo: 0) } else { NanF64Bits(hi: 2146435072, lo: 0) }
-    } else {
-        local sign = if x < 0.0 { 2147483648 } else { 0 };
-        local ax = nan_abs_f64(x);
-        if ax < nan_min_normal_f64() {
-            local p512 = nan_pow2_pos(512);
-            local scaled = (ax * p512) * (p512 * 0.25);
-            local p1 = nan_extract_frac_bits(scaled, 20);
-            local p2 = nan_extract_frac_bits(p1.rem, 32);
-            NanF64Bits(hi: sign + p1.bits, lo: p2.bits)
-        } else {
-            local norm = if ax >= 2.0 {
-                local dn = loop {
-                    initial m = ax;
-                    initial e = 0;
-                    initial k = 512;
-                    while k >= 1;
-                    local pk = nan_pow2_pos(k);
-                    local take = m >= pk;
-                    m' = if take { m * nan_pow2_neg(k) } else { m };
-                    e' = if take { e + k } else { e };
-                    k' = k div 2;
-                };
-                NanNorm(m: dn.m, e: dn.e)
-            } else if ax < 1.0 {
-                local up = loop {
-                    initial m = ax;
-                    initial e = 0;
-                    initial k = 512;
-                    while k >= 1;
-                    local ik = nan_pow2_neg(k);
-                    local take = m < ik;
-                    m' = if take { m * nan_pow2_pos(k) } else { m };
-                    e' = if take { e - k } else { e };
-                    k' = k div 2;
-                };
-                if up.m < 1.0 {
-                    NanNorm(m: up.m * 2.0, e: up.e - 1)
-                } else {
-                    NanNorm(m: up.m, e: up.e)
-                }
-            } else {
-                NanNorm(m: ax, e: 0)
-            };
-            local exp_bits = norm.e + 1023;
-            local p1 = nan_extract_frac_bits(norm.m - 1.0, 20);
-            local p2 = nan_extract_frac_bits(p1.rem, 32);
-            NanF64Bits(hi: sign + shl(exp_bits, 20) + p1.bits, lo: p2.bits)
-        }
-    };
+nan_f64_to_bits(x: f64) -> NanF64Bits = if !(x == x) { NanF64Bits(hi: 2146959360, lo: 0) } else if x == 0.0 {
+  if 1.0 / x < 0.0 then NanF64Bits(hi: 2147483648, lo: 0) else NanF64Bits(hi: 0, lo: 0)
+} else if x - x != 0.0 {
+  if x < 0.0 then NanF64Bits(hi: 4293918720, lo: 0) else NanF64Bits(hi: 2146435072, lo: 0)
+} else {
+  sign = if x < 0.0 then 2147483648 else 0;
+  ax = nan_abs_f64(x);
+  if ax < nan_min_normal_f64() {
+    p512 = nan_pow2_pos(512);
+    scaled = ax * p512 * (p512 * 0.25);
+    p1 = nan_extract_frac_bits(scaled, 20);
+    p2 = nan_extract_frac_bits(p1.rem, 32);
+    NanF64Bits(hi: sign + p1.bits, lo: p2.bits)
+  } else {
+    norm = if ax >= 2.0 {
+      dn = loop {
+        initial .m = ax;
+        initial .e = 0;
+        initial .k = 512;
+        while k >= 1;
+        pk = nan_pow2_pos(k);
+        take = m >= pk;
+        m' = if take then m * nan_pow2_neg(k) else m;
+        e' = if take then e + k else e;
+        k' = k div 2;
+      };
+      NanNorm(m: dn.m, e: dn.e)
+    } else if ax < 1.0 {
+      up = loop {
+        initial .m = ax;
+        initial .e = 0;
+        initial .k = 512;
+        while k >= 1;
+        ik = nan_pow2_neg(k);
+        take = m < ik;
+        m' = if take then m * nan_pow2_pos(k) else m;
+        e' = if take then e - k else e;
+        k' = k div 2;
+      };
+      if up.m < 1.0 then NanNorm(m: up.m * 2.0, e: up.e - 1) else NanNorm(m: up.m, e: up.e)
+    } else { NanNorm(m: ax, e: 0) };
+    exp_bits = norm.e + 1023;
+    p1 = nan_extract_frac_bits(norm.m - 1.0, 20);
+    p2 = nan_extract_frac_bits(p1.rem, 32);
+    NanF64Bits(hi: sign + shl(exp_bits, 20) + p1.bits, lo: p2.bits)
+  }
+};
 
 nan_bits_eq(a: NanF64Bits, b: NanF64Bits) -> bool = a.hi == b.hi && a.lo == b.lo;
 
 local nan_hex_nib(v: int) -> Utf8String = match bitAnd(v, 15) {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3",
-    4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
-    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b",
-    12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  9 -> "9",
+  10 -> "a",
+  11 -> "b",
+  12 -> "c",
+  13 -> "d",
+  14 -> "e",
+  _ -> "f",
 };
 
-local nan_u32_hex(w: int) -> Utf8String =
-    nan_hex_nib(shr(w, 28)) ++ nan_hex_nib(shr(w, 24))
-        ++ nan_hex_nib(shr(w, 20)) ++ nan_hex_nib(shr(w, 16))
-        ++ nan_hex_nib(shr(w, 12)) ++ nan_hex_nib(shr(w, 8))
-        ++ nan_hex_nib(shr(w, 4)) ++ nan_hex_nib(w);
+local nan_u32_hex(w: int) -> Utf8String = nan_hex_nib(shr(w, 28))
+  ++ nan_hex_nib(shr(w, 24))
+  ++ nan_hex_nib(shr(w, 20))
+  ++ nan_hex_nib(shr(w, 16))
+  ++ nan_hex_nib(shr(w, 12))
+  ++ nan_hex_nib(shr(w, 8))
+  ++ nan_hex_nib(shr(w, 4))
+  ++ nan_hex_nib(w);
 
-nan_bits_to_hex(b: NanF64Bits) -> Utf8String =
-    "0x" ++ nan_u32_hex(b.hi) ++ nan_u32_hex(b.lo);
+nan_bits_to_hex(b: NanF64Bits) -> Utf8String = "0x" ++ nan_u32_hex(b.hi) ++ nan_u32_hex(b.lo);
 
 /// Deterministic IEEE-754 sqrt producing quiet NaN on negative inputs (`sqrt(-1.0)`).
-nan_sqrt_f64(x: f64) -> f64 =
-    if !(x == x) {
-        x
-    } else if x < 0.0 {
-        local z = 0.0;
-        z / z
-    } else if x == 0.0 || (x - x) != 0.0 {
-        x
-    } else {
-        local hi = loop {
-            initial m = x;
-            initial sc = 1.0;
-            while m >= 4.0;
-            m' = m * 0.25;
-            sc' = sc * 2.0;
-        };
-        local lo = loop {
-            initial m = hi.m;
-            initial sc = hi.sc;
-            while m < 0.25;
-            m' = m * 4.0;
-            sc' = sc * 0.5;
-        };
-        local m0 = lo.m;
-        local nr = loop step {
-            initial g = 1.0;
-            while step < 12;
-            g' = 0.5 * (g + m0 / g);
-        };
-        nr.g * lo.sc
-    };
-
-local nan_eval_op(op: int, a: f64, b: f64, c: f64) -> f64 =
-    if op == nan_op_add() {
-        a + b
-    } else if op == nan_op_sub() {
-        a - b
-    } else if op == nan_op_mul() {
-        a * b
-    } else if op == nan_op_div() {
-        a / b
-    } else if op == nan_op_sqrt() {
-        nan_sqrt_f64(a)
-    } else if op == nan_op_fma() {
-        a * b + c
-    } else {
-        local z = 0.0;
-        z / z
-    };
-
-local nan_empty_record() -> NanOriginRecord = {
-    local empty_b: [int] = [];
-    local zb = NanF64Bits(hi: 0, lo: 0);
-    NanOriginRecord(
-        recorded: false, event_class: nan_class_normal(), stage_id: -1, op_kind: -1,
-        span_line: 0, span_col: 0, in_a_bits: zb, in_b_bits: zb, out_bits: zb, stage_label_bytes: empty_b,
-    )
+nan_sqrt_f64(x: f64) -> f64 = if !(x == x) { x } else if x < 0.0 {
+  z = 0.0;
+  z / z
+} else if x == 0.0 || x - x != 0.0 { x } else {
+  hi = loop {
+    initial .m = x;
+    initial .sc = 1.0;
+    while m >= 4.0;
+    m' = m * 0.25;
+    sc' = sc * 2.0;
+  };
+  lo = loop {
+    initial .m = hi.m;
+    initial .sc = hi.sc;
+    while m < 0.25;
+    m' = m * 4.0;
+    sc' = sc * 0.5;
+  };
+  m0 = lo.m;
+  nr = loop step {
+    initial .g = 1.0;
+    while step < 12;
+    g' = 0.5 * (g + m0 / g);
+  };
+  nr.g * lo.sc
 };
 
-/// Release execution path: zero debug metadata allocation, pure IEEE-754 arithmetic.
-nan_run_release(stages: [NanStage], init_regs: [f64]) -> f64 = {
-    local empty_b: [int] = [];
-    local dflt_st = NanStage(
-        stage_id: -1, op_kind: 0, span_line: 0, span_col: 0,
-        reg_a: 0, reg_b: 0, reg_c: 0, stage_label_bytes: empty_b,
+local nan_eval_op(op: int, a: f64, b: f64, c: f64) -> f64 = if op == nan_op_add() { a + b } else if op
+  == nan_op_sub() { a - b } else if op == nan_op_mul() { a * b } else if op == nan_op_div() {
+  a / b
+} else if op == nan_op_sqrt() { nan_sqrt_f64(a) } else if op == nan_op_fma() { a * b + c } else {
+  z = 0.0;
+  z / z
+};
+
+local nan_empty_record() -> NanOriginRecord {
+  empty_b: [int] = [];
+  zb = NanF64Bits(hi: 0, lo: 0);
+  NanOriginRecord(
+    recorded: false,
+    event_class: nan_class_normal(),
+    stage_id: -1,
+    op_kind: -1,
+    span_line: 0,
+    span_col: 0,
+    in_a_bits: zb,
+    in_b_bits: zb,
+    out_bits: zb,
+    stage_label_bytes: empty_b,
+  )
+}
+
+local nan_dflt_stage() -> NanStage = NanStage(
+  stage_id: -1,
+  op_kind: 0,
+  span_line: 0,
+  span_col: 0,
+  reg_a: 0,
+  reg_b: 0,
+  reg_c: 0,
+  stage_label_bytes: [],
+);
+
+local nan_mk_record(st: NanStage, co: int, a: f64, b: f64, out: f64) -> NanOriginRecord = NanOriginRecord(
+  recorded: true,
+  event_class: co,
+  stage_id: st.stage_id,
+  op_kind: st.op_kind,
+  span_line: st.span_line,
+  span_col: st.span_col,
+  in_a_bits: nan_f64_to_bits(a),
+  in_b_bits: if st.op_kind == nan_op_sqrt() then NanF64Bits(hi: 0, lo: 0) else nan_f64_to_bits(b),
+  out_bits: nan_f64_to_bits(out),
+  stage_label_bytes: st.stage_label_bytes,
+);
+
+/// Release execution path: zero debug metadata allocation, pure IEEE-754 arithmetic over [stages] and
+/// [init_regs].
+nan_run_release(stages: [NanStage], init_regs: [f64]) -> f64 {
+  dflt_st = nan_dflt_stage();
+  loop i {
+    initial regs = init_regs;
+    initial .last = 0.0;
+    while i < stages.len;
+    st = stages[i] else #outOfBounds -> dflt_st;
+    out = nan_eval_op(
+      st.op_kind,
+      nan_get_f64(regs, st.reg_a),
+      nan_get_f64(regs, st.reg_b),
+      nan_get_f64(regs, st.reg_c),
     );
-    local lp = loop {
-        initial i = 0;
-        initial regs = init_regs;
-        initial last = 0.0;
-        while i < stages.len;
-        local st = stages[i] else #outOfBounds -> dflt_st;
-        local a = nan_get_f64(regs, st.reg_a);
-        local b = nan_get_f64(regs, st.reg_b);
-        local c = nan_get_f64(regs, st.reg_c);
-        local out = nan_eval_op(st.op_kind, a, b, c);
-        regs' = regs.push(out);
-        last' = out;
-        i' = i + 1;
-    };
-    lp.last
-};
+    regs' = regs.push(out);
+    last' = out;
+  }.last
+}
 
 /// Unified release/debug runner guaranteeing bit-identical `final_val` under both modes (`P13(2)`).
-nan_run_pipeline(stages: [NanStage], init_regs: [f64], debug_nan_origin: bool) -> NanPipelineResult =
-    if !debug_nan_origin {
-        local v = nan_run_release(stages, init_regs);
-        NanPipelineResult(
-            debug_enabled: false,
-            final_val: v,
-            final_class: nan_classify_f64(v),
-            final_bits: nan_f64_to_bits(v),
-            stages_run: stages.len,
-            first_nan: nan_empty_record(),
-            first_anomaly: nan_empty_record(),
-        )
-    } else {
-        local empty_b: [int] = [];
-        local dflt_st = NanStage(
-            stage_id: -1, op_kind: 0, span_line: 0, span_col: 0,
-            reg_a: 0, reg_b: 0, reg_c: 0, stage_label_bytes: empty_b,
-        );
-        local lp = loop {
-            initial i = 0;
-            initial regs = init_regs;
-            initial last = 0.0;
-            initial fnan = nan_empty_record();
-            initial fanom = nan_empty_record();
-            while i < stages.len;
-            local st = stages[i] else #outOfBounds -> dflt_st;
-            local a = nan_get_f64(regs, st.reg_a);
-            local b = nan_get_f64(regs, st.reg_b);
-            local c = nan_get_f64(regs, st.reg_c);
-            local out = nan_eval_op(st.op_kind, a, b, c);
-            local ca = nan_classify_f64(a);
-            local cb = if st.op_kind == nan_op_sqrt() { nan_class_normal() } else { nan_classify_f64(b) };
-            local cc = if st.op_kind == nan_op_fma() { nan_classify_f64(c) } else { nan_class_normal() };
-            local co = nan_classify_f64(out);
-            local is_new_nan = !fnan.recorded
-                && co == nan_class_nan()
-                && ca != nan_class_nan() && cb != nan_class_nan() && cc != nan_class_nan();
-            local is_new_anom = !fanom.recorded
-                && co >= nan_class_subnormal()
-                && ca <= nan_class_zero() && cb <= nan_class_zero() && cc <= nan_class_zero();
-            local rec_nan = if is_new_nan {
-                NanOriginRecord(
-                    recorded: true, event_class: co, stage_id: st.stage_id, op_kind: st.op_kind,
-                    span_line: st.span_line, span_col: st.span_col,
-                    in_a_bits: nan_f64_to_bits(a),
-                    in_b_bits: if st.op_kind == nan_op_sqrt() {
-                        NanF64Bits(hi: 0, lo: 0)
-                    } else { nan_f64_to_bits(b) },
-                    out_bits: nan_f64_to_bits(out), stage_label_bytes: st.stage_label_bytes,
-                )
-            } else {
-                fnan
-            };
-            local rec_anom = if is_new_anom {
-                NanOriginRecord(
-                    recorded: true, event_class: co, stage_id: st.stage_id, op_kind: st.op_kind,
-                    span_line: st.span_line, span_col: st.span_col,
-                    in_a_bits: nan_f64_to_bits(a),
-                    in_b_bits: if st.op_kind == nan_op_sqrt() {
-                        NanF64Bits(hi: 0, lo: 0)
-                    } else { nan_f64_to_bits(b) },
-                    out_bits: nan_f64_to_bits(out), stage_label_bytes: st.stage_label_bytes,
-                )
-            } else {
-                fanom
-            };
-            regs' = regs.push(out);
-            last' = out;
-            fnan' = rec_nan;
-            fanom' = rec_anom;
-            i' = i + 1;
-        };
-        NanPipelineResult(
-            debug_enabled: true,
-            final_val: lp.last,
-            final_class: nan_classify_f64(lp.last),
-            final_bits: nan_f64_to_bits(lp.last),
-            stages_run: stages.len,
-            first_nan: lp.fnan,
-            first_anomaly: lp.fanom,
-        )
+///
+/// ## Params
+/// - [stages]: Numerical pipeline stages.
+/// - [init_regs]: Initial register bank.
+/// - [debug_nan_origin]: Enables first-NaN and first-anomaly capture when `true`.
+nan_run_pipeline(
+  stages: [NanStage],
+  init_regs: [f64],
+  debug_nan_origin: bool,
+) -> NanPipelineResult = if !debug_nan_origin {
+  v = nan_run_release(stages, init_regs);
+  NanPipelineResult(
+    debug_enabled: false,
+    final_val: v,
+    final_class: nan_classify_f64(v),
+    final_bits: nan_f64_to_bits(v),
+    stages_run: stages.len,
+    first_nan: nan_empty_record(),
+    first_anomaly: nan_empty_record(),
+  )
+} else {
+  dflt_st = nan_dflt_stage();
+  lp = loop i {
+    initial regs = init_regs;
+    initial .last = 0.0;
+    initial .fnan = nan_empty_record();
+    initial .fanom = nan_empty_record();
+    while i < stages.len;
+    st = stages[i] else #outOfBounds -> dflt_st;
+    a = nan_get_f64(regs, st.reg_a);
+    b = nan_get_f64(regs, st.reg_b);
+    c = nan_get_f64(regs, st.reg_c);
+    out = nan_eval_op(st.op_kind, a, b, c);
+    ca = nan_classify_f64(a);
+    cb = if st.op_kind == nan_op_sqrt() then nan_class_normal() else nan_classify_f64(b);
+    cc = if st.op_kind == nan_op_fma() then nan_classify_f64(c) else nan_class_normal();
+    co = nan_classify_f64(out);
+    if !fnan.recorded
+      && co == nan_class_nan()
+      && ca != nan_class_nan()
+      && cb != nan_class_nan()
+      && cc != nan_class_nan() {
+      fnan' = nan_mk_record(st, co, a, b, out);
     };
+    if !fanom.recorded
+      && co >= nan_class_subnormal()
+      && ca <= nan_class_zero()
+      && cb <= nan_class_zero()
+      && cc <= nan_class_zero() {
+      fanom' = nan_mk_record(st, co, a, b, out);
+    };
+    regs' = regs.push(out);
+    last' = out;
+  };
+  NanPipelineResult(
+    debug_enabled: true,
+    final_val: lp.last,
+    final_class: nan_classify_f64(lp.last),
+    final_bits: nan_f64_to_bits(lp.last),
+    stages_run: stages.len,
+    first_nan: lp.fnan,
+    first_anomaly: lp.fanom,
+  )
+};
 
 /// Strictly O(1) zero-allocation (`ExpectZero`) bypass when `--debug-nan-origin` is off; returns `1`.
-nan_disabled_bypass_o1(debug_enabled: bool, stage_count: int, probe_stage: int) -> int =
-    if !debug_enabled {
-        1
-    } else if probe_stage < 0 || probe_stage >= stage_count {
-        -1
-    } else {
-        probe_stage + 2
-    };
+nan_disabled_bypass_o1(debug_enabled: bool, stage_count: int, probe_stage: int) -> int = if !debug_enabled {
+  1
+} else if probe_stage < 0 || probe_stage >= stage_count { -1 } else { probe_stage + 2 };
 
 // --- Strict RFC-8259 JSON Formatter for `--debug-nan-origin` Attribution ---
 
-local nan_int_str(n: int) -> Utf8String =
-    if n == 0 {
-        "0"
-    } else if n == -9223372036854775807 - 1 {
-        "-9223372036854775808"
-    } else {
-        local neg = n < 0;
-        local an = if neg { 0 - n } else { n };
-        local s = loop {
-            initial x = an;
-            initial out = "";
-            while x > 0;
-            out' = nan_hex_nib(x mod 10) ++ out;
-            x' = x div 10;
-        }.out;
-        if neg { "-" ++ s } else { s }
-    };
+local nan_int_str(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
+  "-9223372036854775808"
+} else {
+  neg = n < 0;
+  an = if neg then 0 - n else n;
+  s = loop {
+    initial .x = an;
+    initial .out = "";
+    while x > 0;
+    out' = nan_hex_nib(x mod 10) ++ out;
+    x' = x div 10;
+  }.out;
+  if neg then "-" ++ s else s
+};
 
-local nan_hex4(v: int) -> Utf8String =
-    "\\u" ++ nan_hex_nib(shr(v, 12)) ++ nan_hex_nib(shr(v, 8))
-        ++ nan_hex_nib(shr(v, 4)) ++ nan_hex_nib(v);
+local nan_hex4(v: int) -> Utf8String = "\\u"
+  ++ nan_hex_nib(shr(v, 12))
+  ++ nan_hex_nib(shr(v, 8))
+  ++ nan_hex_nib(shr(v, 4))
+  ++ nan_hex_nib(v);
 
 // Packed `(codepoint << 3) | width` UTF-8 decoder (0xFFFD, 1 on malformed).
-local nan_utf8_at(bs: [int], i: int) -> int = {
-    local b0 = bitAnd(nan_get_int(bs, i, 0), 255);
-    if b0 < 128 { b0 * 8 + 1 }
-    else {
-        local w = if b0 >= 194 && b0 <= 223 { 2 }
-            else if b0 >= 224 && b0 <= 239 { 3 }
-            else if b0 >= 240 && b0 <= 244 { 4 } else { 0 };
-        if w == 0 || i + w > bs.len { 524265 }
-        else {
-            local st = loop {
-                initial k = 1;
-                initial cp = bitAnd(b0, if w == 2 { 31 } else if w == 3 { 15 } else { 7 });
-                initial ok = true;
-                while k < w && ok;
-                local bk = bitAnd(nan_get_int(bs, i + k, 0), 255);
-                ok' = bitAnd(bk, 192) == 128; cp' = cp * 64 + bitAnd(bk, 63); k' = k + 1;
-            };
-            local min_cp = if w == 2 { 128 } else if w == 3 { 2048 } else { 65536 };
-            if st.ok && st.cp >= min_cp && st.cp <= 1114111
-                && !(st.cp >= 55296 && st.cp <= 57343)
-            { st.cp * 8 + w } else { 524265 }
-        }
+local nan_utf8_at(bs: [int], i: int) -> int {
+  b0 = bitAnd(nan_get_int(bs, i, 0), 255);
+  if b0 < 128 { b0 * 8 + 1 } else {
+    w = if b0 >= 194 && b0 <= 223 { 2 } else if b0 >= 224 && b0 <= 239 { 3 } else if b0 >= 240 && b0 <= 244 {
+      4
+    } else { 0 };
+    if w == 0 || i + w > bs.len { 524265 } else {
+      st = loop {
+        initial .k = 1;
+        initial .cp = bitAnd(b0, if w == 2 { 31 } else if w == 3 { 15 } else { 7 });
+        initial .ok = true;
+        while k < w && ok;
+        bk = bitAnd(nan_get_int(bs, i + k, 0), 255);
+        ok' = bitAnd(bk, 192) == 128;
+        cp' = cp * 64 + bitAnd(bk, 63);
+        k' = k + 1;
+      };
+      min_cp = if w == 2 { 128 } else if w == 3 { 2048 } else { 65536 };
+      if st.ok && st.cp >= min_cp && st.cp <= 1114111 && !(st.cp >= 55296 && st.cp <= 57343) then st.cp * 8
+        + w else 524265
     }
-};
+  }
+}
 
 // Lossless RFC-8259 UTF-8 escaping for arbitrary label bytes.
 local nan_escape_label_bytes(bs: [int]) -> Utf8String = loop {
-    initial i = 0; initial out = "";
-    while i < bs.len;
-    local d = nan_utf8_at(bs, i); local cp = shr(d, 3);
-    local ch = if cp >= 97 && cp <= 122 { from_codepoint(cp) }
-        else if cp >= 48 && cp <= 57 { nan_hex_nib(cp - 48) }
-        else if cp == 95 { "_" } else if cp == 45 { "-" }
-        else if cp <= 65535 { nan_hex4(cp) }
-        else {
-            local u = cp - 65536;
-            nan_hex4(55296 + shr(u, 10)) ++ nan_hex4(56320 + bitAnd(u, 1023))
-        };
-    out' = out ++ ch;
-    i' = i + bitAnd(d, 7);
+  initial .i = 0;
+  initial .out = "";
+  while i < bs.len;
+  d = nan_utf8_at(bs, i);
+  cp = shr(d, 3);
+  ch = if cp >= 97 && cp <= 122 { from_codepoint(cp) } else if cp >= 48 && cp <= 57 {
+    nan_hex_nib(cp - 48)
+  } else if cp == 95 { "_" } else if cp == 45 { "-" } else if cp <= 65535 { nan_hex4(cp) } else {
+    u = cp - 65536;
+    nan_hex4(55296 + shr(u, 10)) ++ nan_hex4(56320 + bitAnd(u, 1023))
+  };
+  out' = out ++ ch;
+  i' = i + bitAnd(d, 7);
 }.out;
 
-local nan_record_json(r: NanOriginRecord) -> Utf8String =
-    if !r.recorded {
-        "null"
-    } else {
-        "{\"event_class\":\"" ++ nan_class_label(r.event_class)
-            ++ "\",\"stage_id\":" ++ nan_int_str(r.stage_id)
-            ++ ",\"op_kind\":\"" ++ nan_op_label(r.op_kind)
-            ++ "\",\"span\":{\"line\":" ++ nan_int_str(r.span_line)
-            ++ ",\"col\":" ++ nan_int_str(r.span_col)
-            ++ "},\"input_bits_a\":\"" ++ nan_bits_to_hex(r.in_a_bits)
-            ++ "\",\"input_bits_b\":\"" ++ nan_bits_to_hex(r.in_b_bits)
-            ++ "\",\"output_bits\":\"" ++ nan_bits_to_hex(r.out_bits)
-            ++ "\",\"stage_label\":\"" ++ nan_escape_label_bytes(r.stage_label_bytes) ++ "\"}"
-    };
+local nan_record_json(r: NanOriginRecord) -> Utf8String = if !r.recorded { "null" } else {
+  "{\"event_class\":\""
+    ++ nan_class_label(r.event_class)
+    ++ "\",\"stage_id\":"
+    ++ nan_int_str(r.stage_id)
+    ++ ",\"op_kind\":\""
+    ++ nan_op_label(r.op_kind)
+    ++ "\",\"span\":{\"line\":"
+    ++ nan_int_str(r.span_line)
+    ++ ",\"col\":"
+    ++ nan_int_str(r.span_col)
+    ++ "},\"input_bits_a\":\""
+    ++ nan_bits_to_hex(r.in_a_bits)
+    ++ "\",\"input_bits_b\":\""
+    ++ nan_bits_to_hex(r.in_b_bits)
+    ++ "\",\"output_bits\":\""
+    ++ nan_bits_to_hex(r.out_bits)
+    ++ "\",\"stage_label\":\""
+    ++ nan_escape_label_bytes(r.stage_label_bytes)
+    ++ "\"}"
+};
 
 /// Emits a strict RFC-8259 JSON attribution document for `res` (`zed.nan_origin.v1`).
-nan_origin_to_json(res: NanPipelineResult) -> Utf8String =
-    "{\"schema\":\"zed.nan_origin.v1\",\"debug_enabled\":"
-        ++ (if res.debug_enabled { "true" } else { "false" })
-        ++ ",\"stages_run\":" ++ nan_int_str(res.stages_run)
-        ++ ",\"final_class\":\"" ++ nan_class_label(res.final_class)
-        ++ "\",\"final_bits\":\"" ++ nan_bits_to_hex(res.final_bits)
-        ++ "\",\"first_nan\":" ++ nan_record_json(res.first_nan)
-        ++ ",\"first_anomaly\":" ++ nan_record_json(res.first_anomaly) ++ "}";
+nan_origin_to_json(
+  res: NanPipelineResult,
+) -> Utf8String = "{\"schema\":\"zed.nan_origin.v1\",\"debug_enabled\":"
+  ++ if res.debug_enabled { "true" } else { "false" }
+  ++ ",\"stages_run\":"
+  ++ nan_int_str(res.stages_run)
+  ++ ",\"final_class\":\""
+  ++ nan_class_label(res.final_class)
+  ++ "\",\"final_bits\":\""
+  ++ nan_bits_to_hex(res.final_bits)
+  ++ "\",\"first_nan\":"
+  ++ nan_record_json(res.first_nan)
+  ++ ",\"first_anomaly\":"
+  ++ nan_record_json(res.first_anomaly)
+  ++ "}";

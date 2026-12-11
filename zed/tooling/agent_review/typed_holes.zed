@@ -78,20 +78,21 @@ local hole_cmp(a: HoleGoal, b: HoleGoal) -> int[-1..=1] {
   }
 }
 
-/// Merges two sorted runs `src[lo..mid]` and `src[mid..hi]` of [HoleGoal] entries.
+/// Merges two sorted runs `src[lo..mid]` and `src[mid..hi]` of [HoleGoal] entries onto [acc].
 ///
 /// ## Params
+/// - [acc]: Destination hole accumulator.
 /// - [src]: Source hole array.
 /// - [lo]: Left run start index.
 /// - [mid]: Split index.
 /// - [hi]: Right run end index.
 ///
 /// ## Returns
-/// Merged sorted hole slice.
-local merge_hole_run(src: [HoleGoal], lo: int, mid: int, hi: int) -> [HoleGoal] = loop {
+/// [acc] extended with the merged sorted hole slice.
+local merge_hole_run(acc: [HoleGoal], src: [HoleGoal], lo: int, mid: int, hi: int) -> [HoleGoal] = loop {
   initial l = lo;
   initial r = mid;
-  initial .out: [HoleGoal] = [];
+  initial .out = acc;
   while l < mid || r < hi;
   if l < mid && r < hi {
     match src[l] {
@@ -160,7 +161,7 @@ sort_hole_goals(holes: [HoleGoal]) -> [HoleGoal] {
         mid = if mid_raw < n then mid_raw else n;
         hi_raw = pos + width * 2;
         hi = if hi_raw < n then hi_raw else n;
-        built' = built.concat(merge_hole_run(cur, pos, mid, hi));
+        built' = merge_hole_run(built, cur, pos, mid, hi);
         pos' = hi;
       }.built;
       cur' = next_arr;
@@ -169,20 +170,27 @@ sort_hole_goals(holes: [HoleGoal]) -> [HoleGoal] {
   }
 }
 
-/// Merges two sorted runs `src[lo..mid]` and `src[mid..hi]` of [ScopeBinding] by variable name.
+/// Merges two sorted runs `src[lo..mid]` and `src[mid..hi]` of [ScopeBinding] onto [acc] by name.
 ///
 /// ## Params
+/// - [acc]: Destination binding accumulator.
 /// - [src]: Source binding array.
 /// - [lo]: Left run start index.
 /// - [mid]: Split index.
 /// - [hi]: Right run end index.
 ///
 /// ## Returns
-/// Merged sorted binding slice.
-local merge_bind_run(src: [ScopeBinding], lo: int, mid: int, hi: int) -> [ScopeBinding] = loop {
+/// [acc] extended with the merged sorted binding slice.
+local merge_bind_run(
+  acc: [ScopeBinding],
+  src: [ScopeBinding],
+  lo: int,
+  mid: int,
+  hi: int,
+) -> [ScopeBinding] = loop {
   initial l = lo;
   initial r = mid;
-  initial .out: [ScopeBinding] = [];
+  initial .out = acc;
   while l < mid || r < hi;
   if l < mid && r < hi {
     match src[l] {
@@ -249,7 +257,7 @@ local sort_bindings(bindings: [ScopeBinding]) -> [ScopeBinding] {
         while pos < n;
         mid = if pos + width < n then pos + width else n;
         hi = if pos + width * 2 < n then pos + width * 2 else n;
-        built' = built.concat(merge_bind_run(cur, pos, mid, hi));
+        built' = merge_bind_run(built, cur, pos, mid, hi);
         pos' = hi;
       }.built;
       cur' = next_arr;

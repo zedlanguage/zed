@@ -28,7 +28,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, compile_source};
+use zed_driver::{CompileConfig, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -83,9 +83,9 @@ bench_build_host() -> HostBaseImage = host_base_default();
 bench_hot_patch(img: UnitImage, host: HostBaseImage, aid: int) -> int = unit_image_hot_patch(img, host, aid, 52, 99991, 2).patched_relocs;
 bench_lookup_addr(img: UnitImage, host: HostBaseImage, aid: int) -> int = unit_image_lookup_atom_addr(img, host, aid);
 bench_build_index_and_image(n: int) -> int = {
-    local d = dag_build_workspace_linear(n);
-    local img = unit_image_build_table(n);
-    local fl = fast_dev_link_manifest(img, host_base_default());
+    d = dag_build_workspace_linear(n);
+    img = unit_image_build_table(n);
+    fl = fast_dev_link_manifest(img, host_base_default());
     if fl.ok { d.node_count + fl.linked_atoms + fl.resolved_relocs } else { -1 }
 };
 main() -> int = 0;
@@ -110,7 +110,12 @@ fn compile_harness() -> Result<CompiledHarness, Box<dyn Error>> {
     let dag_src = fs::read_to_string(root.join("zed/tooling/lsp_core/dag.zed"))?;
     let uimg_src = fs::read_to_string(root.join("zed/tooling/lsp_core/unit_image.zed"))?;
     let src = format!("{dag_src}\n\n{uimg_src}\n\n{BENCH_WRAPPERS}\n");
-    let mut unit = compile_source("r9_lsp_bench.zed", &src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "r9_lsp_bench.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",

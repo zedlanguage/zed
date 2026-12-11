@@ -1,432 +1,496 @@
-// Visual KeyPath provenance inspector (`zed/tooling/live_debug/provenance.zed`, `PortCaps = []`).
-// Walks KeyPath/KeyStep/FactAddr backward lineage (`remap`/`group`/`join`/`witness`/`nan_origin`)
-// with iterative 3-color cycle detection and strict RFC-8259 provenance-graph JSON emission.
+//! Visual KeyPath provenance inspector ([ProvGraph], [prov_trace_backward], [prov_trace_to_json],
+//! `zed/tooling/live_debug/provenance.zed`, `PortCaps = []`). Walks KeyPath/KeyStep/FactAddr backward lineage
+//! with iterative 3-color cycle detection and strict RFC-8259 provenance-graph JSON emission.
 
 prov_ok() -> int = 0;
+
 prov_err_invalid_node() -> int = -1;
+
 prov_err_bad_graph() -> int = -2;
+
 prov_err_cycle() -> int = -4;
 
 // Canonical KeyStep kinds matching crates/zed-kernel/src/keypath.rs.
 ks_key() -> int = 0;
+
 ks_rank() -> int = 1;
+
 ks_gen() -> int = 2;
+
 ks_wave() -> int = 3;
+
 ks_field() -> int = 4;
+
 ks_site_rank() -> int = 5;
+
 ks_seq_key() -> int = 6;
 
 // Canonical OriginKind labels matching crates/zed-kernel/src/keypath.rs.
 prov_origin_label(k: int) -> Utf8String = match k {
-    0 -> "root", 1 -> "fam", 2 -> "map", 3 -> "reindex", 4 -> "discard",
-    5 -> "gen", 6 -> "fold", 7 -> "fix", 8 -> "failure", _ -> "unknown",
+  0 -> "root",
+  1 -> "fam",
+  2 -> "map",
+  3 -> "reindex",
+  4 -> "discard",
+  5 -> "gen",
+  6 -> "fold",
+  7 -> "fix",
+  8 -> "failure",
+  _ -> "unknown",
 };
 
 // Provenance lineage edge kinds.
 prov_edge_label(k: int) -> Utf8String = match k {
-    0 -> "direct", 1 -> "remap", 2 -> "group", 3 -> "join", 4 -> "witness", 5 -> "nan_origin", _ -> "unknown",
+  0 -> "direct",
+  1 -> "remap",
+  2 -> "group",
+  3 -> "join",
+  4 -> "witness",
+  5 -> "nan_origin",
+  _ -> "unknown",
 };
 
 struct ProvStep { kind: int, int_arg: int, aux_arg: int, label_bytes: [int] }
 
 struct ProvNode {
-    id: int, static_hex_bytes: [int], origin_kind: int,
-    span_line: int, span_col: int, witness_id: int,
-    value_bytes: [int], steps: [ProvStep],
+  id: int,
+  static_hex_bytes: [int],
+  origin_kind: int,
+  span_line: int,
+  span_col: int,
+  witness_id: int,
+  value_bytes: [int],
+  steps: [ProvStep],
 }
 
 struct ProvGraph {
-    nodes: [ProvNode], parent_off: [int], parent_src: [int], parent_kind: [int], parent_witness: [int],
+  nodes: [ProvNode],
+  parent_off: [int],
+  parent_src: [int],
+  parent_kind: [int],
+  parent_witness: [int],
 }
 
 struct ProvTrace {
-    ok: bool, err: int, acyclic: bool, target_id: int,
-    ordered_nodes: [int], source_ids: [int], witness_ids: [int],
-    edge_dst: [int], edge_src: [int], edge_kind: [int], edge_witness: [int],
+  ok: bool,
+  err: int,
+  acyclic: bool,
+  target_id: int,
+  ordered_nodes: [int],
+  source_ids: [int],
+  witness_ids: [int],
+  edge_dst: [int],
+  edge_src: [int],
+  edge_kind: [int],
+  edge_witness: [int],
 }
 
-prov_get(xs: [int], i: int, dflt: int) -> int =
-    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+prov_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
+  xs[i] else #outOfBounds -> dflt
+};
 
-prov_set(xs: [int], i: int, v: int) -> [int] =
-    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
+prov_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
+  xs.set(i, v) else #outOfBounds -> xs
+};
 
 local prov_fill(n: int, v: int) -> [int] = loop {
-    initial i = 0;
-    initial out: [int] = [];
-    while i < n;
-    out' = out.push(v);
-    i' = i + 1;
+  initial .i = 0;
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(v);
+  i' = i + 1;
 }.out;
 
-local prov_dflt_node(origin_kind: int) -> ProvNode = {
-    local empty_b: [int] = [];
-    local empty_st: [ProvStep] = [];
-    ProvNode(
-        id: -1, static_hex_bytes: empty_b, origin_kind: origin_kind,
-        span_line: 0, span_col: 0, witness_id: 0, value_bytes: empty_b, steps: empty_st,
-    )
-};
+local prov_dflt_node(origin_kind: int) -> ProvNode {
+  empty_b: [int] = [];
+  empty_st: [ProvStep] = [];
+  ProvNode(
+    id: -1,
+    static_hex_bytes: empty_b,
+    origin_kind:,
+    span_line: 0,
+    span_col: 0,
+    witness_id: 0,
+    value_bytes: empty_b,
+    steps: empty_st,
+  )
+}
 
 // --- Zero-Table-Alloc Decimal, Hex, and RFC-8259 Escaping Helpers ---
 
 local prov_hex_nib(v: int) -> Utf8String = match bitAnd(v, 15) {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
-    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  9 -> "9",
+  10 -> "a",
+  11 -> "b",
+  12 -> "c",
+  13 -> "d",
+  14 -> "e",
+  _ -> "f",
 };
 
-prov_int_to_str(n: int) -> Utf8String =
-    if n == 0 {
-        "0"
-    } else if n == -9223372036854775807 - 1 {
-        "-9223372036854775808"
-    } else {
-        local neg = n < 0;
-        local s = loop {
-            initial x = if neg { 0 - n } else { n };
-            initial out = "";
-            while x > 0;
-            out' = prov_hex_nib(x mod 10) ++ out;
-            x' = x div 10;
-        }.out;
-        if neg { "-" ++ s } else { s }
-    };
+prov_int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
+  "-9223372036854775808"
+} else {
+  neg = n < 0;
+  s = loop {
+    initial .x = if neg then 0 - n else n;
+    initial .out = "";
+    while x > 0;
+    out' = prov_hex_nib(x mod 10) ++ out;
+    x' = x div 10;
+  }.out;
+  if neg then "-" ++ s else s
+};
 
-local prov_ascii_char(c: int) -> Utf8String =
-    if c >= 32 && c <= 126 {
-        if c == 34 {
-            "\\\""
-        } else if c == 92 {
-            "\\\\"
-        } else {
-            from_codepoint(c)
-        }
-    } else {
-        "~"
-    };
+local prov_ascii_char(c: int) -> Utf8String = if c >= 32 && c <= 126 {
+  if c == 34 { "\\\"" } else if c == 92 { "\\\\" } else { from_codepoint(c) }
+} else { "~" };
 
-local prov_hex4(v: int) -> Utf8String =
-    "\\u" ++ prov_hex_nib(shr(v, 12)) ++ prov_hex_nib(shr(v, 8))
-        ++ prov_hex_nib(shr(v, 4)) ++ prov_hex_nib(v);
+local prov_hex4(v: int) -> Utf8String = "\\u"
+  ++ prov_hex_nib(shr(v, 12))
+  ++ prov_hex_nib(shr(v, 8))
+  ++ prov_hex_nib(shr(v, 4))
+  ++ prov_hex_nib(v);
 
 // Packed `(codepoint << 3) | width` UTF-8 decoder (0xFFFD, 1 on malformed).
-local prov_utf8_at(bs: [int], i: int) -> int = {
-    local b0 = bitAnd(prov_get(bs, i, 0), 255);
-    if b0 < 128 { b0 * 8 + 1 }
-    else {
-        local w = if b0 >= 194 && b0 <= 223 { 2 }
-            else if b0 >= 224 && b0 <= 239 { 3 }
-            else if b0 >= 240 && b0 <= 244 { 4 } else { 0 };
-        if w == 0 || i + w > bs.len { 524265 }
-        else {
-            local st = loop {
-                initial k = 1;
-                initial cp = bitAnd(b0, if w == 2 { 31 } else if w == 3 { 15 } else { 7 });
-                initial ok = true;
-                while k < w && ok;
-                local bk = bitAnd(prov_get(bs, i + k, 0), 255);
-                ok' = bitAnd(bk, 192) == 128; cp' = cp * 64 + bitAnd(bk, 63); k' = k + 1;
-            };
-            local min_cp = if w == 2 { 128 } else if w == 3 { 2048 } else { 65536 };
-            if st.ok && st.cp >= min_cp && st.cp <= 1114111
-                && !(st.cp >= 55296 && st.cp <= 57343)
-            { st.cp * 8 + w } else { 524265 }
-        }
+local prov_utf8_at(bs: [int], i: int) -> int {
+  b0 = bitAnd(prov_get(bs, i, 0), 255);
+  if b0 < 128 { b0 * 8 + 1 } else {
+    w = if b0 >= 194 && b0 <= 223 { 2 } else if b0 >= 224 && b0 <= 239 { 3 } else if b0 >= 240 && b0 <= 244 {
+      4
+    } else { 0 };
+    if w == 0 || i + w > bs.len { 524265 } else {
+      st = loop {
+        initial .k = 1;
+        initial .cp = bitAnd(b0, if w == 2 { 31 } else if w == 3 { 15 } else { 7 });
+        initial .ok = true;
+        while k < w && ok;
+        bk = bitAnd(prov_get(bs, i + k, 0), 255);
+        ok' = bitAnd(bk, 192) == 128;
+        cp' = cp * 64 + bitAnd(bk, 63);
+        k' = k + 1;
+      };
+      min_cp = if w == 2 { 128 } else if w == 3 { 2048 } else { 65536 };
+      if st.ok && st.cp >= min_cp && st.cp <= 1114111 && !(st.cp >= 55296 && st.cp <= 57343) then st.cp * 8
+        + w else 524265
     }
+  }
+}
+
+local prov_json_escape_cp(cp: int) -> Utf8String = if cp >= 32 && cp <= 126 { prov_ascii_char(cp) } else if cp
+  == 8 { "\\b" } else if cp == 12 { "\\f" } else if cp == 10 { "\\n" } else if cp == 13 { "\\r" } else if cp
+  == 9 { "\\t" } else if cp <= 65535 { prov_hex4(cp) } else {
+  u = cp - 65536;
+  prov_hex4(55296 + shr(u, 10)) ++ prov_hex4(56320 + bitAnd(u, 1023))
 };
 
-local prov_json_escape_cp(cp: int) -> Utf8String =
-    if cp >= 32 && cp <= 126 { prov_ascii_char(cp) }
-    else if cp == 8 { "\\b" } else if cp == 12 { "\\f" }
-    else if cp == 10 { "\\n" } else if cp == 13 { "\\r" } else if cp == 9 { "\\t" }
-    else if cp <= 65535 { prov_hex4(cp) }
-    else { local u = cp - 65536; prov_hex4(55296 + shr(u, 10)) ++ prov_hex4(56320 + bitAnd(u, 1023)) };
-
 local prov_bytes_escaped(bs: [int]) -> Utf8String = loop {
-    initial i = 0; initial out = "";
-    while i < bs.len;
-    local d = prov_utf8_at(bs, i);
-    out' = out ++ prov_json_escape_cp(shr(d, 3));
-    i' = i + bitAnd(d, 7);
+  initial .i = 0;
+  initial .out = "";
+  while i < bs.len;
+  d = prov_utf8_at(bs, i);
+  out' = out ++ prov_json_escape_cp(shr(d, 3));
+  i' = i + bitAnd(d, 7);
 }.out;
 
 // --- KeyStep, KeyPath, and FactAddr Canonical Formatting ---
 
-local prov_format_step(st: ProvStep) -> Utf8String =
-    if st.kind == ks_key() {
-        if st.label_bytes.len > 0 { prov_bytes_escaped(st.label_bytes) } else { prov_int_to_str(st.int_arg) }
-    } else if st.kind == ks_rank() {
-        "@" ++ prov_int_to_str(st.int_arg)
-    } else if st.kind == ks_gen() {
-        "gen(" ++ prov_int_to_str(st.int_arg) ++ ")"
-    } else if st.kind == ks_wave() {
-        "wave(" ++ prov_int_to_str(st.int_arg) ++ "," ++ prov_int_to_str(st.aux_arg) ++ ")"
-    } else if st.kind == ks_field() {
-        "." ++ prov_bytes_escaped(st.label_bytes)
-    } else if st.kind == ks_site_rank() {
-        "site(" ++ prov_int_to_str(st.int_arg) ++ ")"
-    } else if st.kind == ks_seq_key() {
-        "seq(" ++ prov_int_to_str(st.int_arg) ++ ")"
-    } else {
-        "?step"
-    };
+local prov_format_step(st: ProvStep) -> Utf8String = if st.kind == ks_key() {
+  if st.label_bytes.len > 0 then prov_bytes_escaped(st.label_bytes) else prov_int_to_str(st.int_arg)
+} else if st.kind == ks_rank() { "@" ++ prov_int_to_str(st.int_arg) } else if st.kind == ks_gen() {
+  "gen(" ++ prov_int_to_str(st.int_arg) ++ ")"
+} else if st.kind == ks_wave() {
+  "wave(" ++ prov_int_to_str(st.int_arg) ++ "," ++ prov_int_to_str(st.aux_arg) ++ ")"
+} else if st.kind == ks_field() { "." ++ prov_bytes_escaped(st.label_bytes) } else if st.kind
+  == ks_site_rank() { "site(" ++ prov_int_to_str(st.int_arg) ++ ")" } else if st.kind == ks_seq_key() {
+  "seq(" ++ prov_int_to_str(st.int_arg) ++ ")"
+} else { "?step" };
 
-local prov_format_keypath(steps: [ProvStep]) -> Utf8String = {
-    local empty_b: [int] = [];
-    local dflt_st = ProvStep(kind: -1, int_arg: 0, aux_arg: 0, label_bytes: empty_b);
-    local inner = loop {
-        initial i = 0;
-        initial out = "";
-        while i < steps.len;
-        local s = steps[i] else #outOfBounds -> dflt_st;
-        out' = out ++ (if i == 0 { "" } else { ", " }) ++ prov_format_step(s);
-        i' = i + 1;
-    }.out;
-    "[" ++ inner ++ "]"
-};
+local prov_format_keypath(steps: [ProvStep]) -> Utf8String {
+  empty_b: [int] = [];
+  dflt_st = ProvStep(kind: -1, int_arg: 0, aux_arg: 0, label_bytes: empty_b);
+  inner = loop {
+    initial .i = 0;
+    initial .out = "";
+    while i < steps.len;
+    s = steps[i] else #outOfBounds -> dflt_st;
+    out' = out ++ if i == 0 { "" } else { ", " } ++ prov_format_step(s);
+    i' = i + 1;
+  }.out;
+  "[" ++ inner ++ "]"
+}
 
 /// Formats `node`'s canonical FactAddr (`<12-hex>@[...]`) matching `zed-kernel::keypath::FactAddr`.
-prov_format_fact_addr(node: ProvNode) -> Utf8String = {
-    local pref_len = if node.static_hex_bytes.len < 12 {
-        node.static_hex_bytes.len
-    } else {
-        12
-    };
-    prov_bytes_escaped(node.static_hex_bytes.slice(0, pref_len))
-        ++ "@" ++ prov_format_keypath(node.steps)
-};
+prov_format_fact_addr(node: ProvNode) -> Utf8String {
+  pref_len = if node.static_hex_bytes.len < 12 then node.static_hex_bytes.len else 12;
+  prov_bytes_escaped(node.static_hex_bytes.slice(0, pref_len)) ++ "@" ++ prov_format_keypath(node.steps)
+}
 
 // --- Iterative O(V + E) Structural Validation & 3-Color Backward Lineage Walker ---
 
 /// Validates CSR offsets, node origin kinds (`0..=8`), and edge targets/kinds (`0..=5`) in O(V + E).
-prov_validate_graph(g: ProvGraph) -> int = {
-    local n = g.nodes.len;
-    local e_cnt = g.parent_src.len;
-    if g.parent_off.len != n + 1 || g.parent_kind.len != e_cnt || g.parent_witness.len != e_cnt
-        || prov_get(g.parent_off, 0, -1) != 0 || prov_get(g.parent_off, n, -1) != e_cnt
-    {
+prov_validate_graph(g: ProvGraph) -> int {
+  n = g.nodes.len;
+  e_cnt = g.parent_src.len;
+  if g.parent_off.len != n + 1
+    || g.parent_kind.len != e_cnt
+    || g.parent_witness.len != e_cnt
+    || prov_get(g.parent_off, 0, -1) != 0
+    || prov_get(g.parent_off, n, -1) != e_cnt { prov_err_bad_graph() } else {
+    bad_nd = prov_dflt_node(-1);
+    loop {
+      initial .u = 0;
+      initial .err = prov_ok();
+      while err == prov_ok() && u < n;
+      nd = g.nodes[u] else #outOfBounds -> bad_nd;
+      p0 = prov_get(g.parent_off, u, -1);
+      p1 = prov_get(g.parent_off, u + 1, -1);
+      err' = if nd.origin_kind < 0 || nd.origin_kind > 8 || p0 < 0 || p1 < p0 || p1 > e_cnt {
         prov_err_bad_graph()
-    } else {
-        local bad_nd = prov_dflt_node(-1);
-        loop {
-            initial u = 0;
-            initial err = prov_ok();
-            while err == prov_ok() && u < n;
-            local nd = g.nodes[u] else #outOfBounds -> bad_nd;
-            local p0 = prov_get(g.parent_off, u, -1);
-            local p1 = prov_get(g.parent_off, u + 1, -1);
-            err' = if nd.origin_kind < 0 || nd.origin_kind > 8 || p0 < 0 || p1 < p0 || p1 > e_cnt {
-                prov_err_bad_graph()
-            } else {
-                local bad = loop {
-                    initial e = p0;
-                    initial b = false;
-                    while !b && e < p1;
-                    local src = prov_get(g.parent_src, e, -1);
-                    local ek = prov_get(g.parent_kind, e, -1);
-                    b' = src < 0 || src >= n || ek < 0 || ek > 5;
-                    e' = e + 1;
-                }.b;
-                if bad { prov_err_bad_graph() } else { prov_ok() }
-            };
-            u' = u + 1;
-        }.err
-    }
-};
+      } else {
+        bad = loop {
+          initial .e = p0;
+          initial .b = false;
+          while !b && e < p1;
+          src = prov_get(g.parent_src, e, -1);
+          ek = prov_get(g.parent_kind, e, -1);
+          b' = src < 0 || src >= n || ek < 0 || ek > 5;
+          e' = e + 1;
+        }.b;
+        if bad then prov_err_bad_graph() else prov_ok()
+      };
+      u' = u + 1;
+    }.err
+  }
+}
 
-local prov_fail_trace(err: int, target_id: int) -> ProvTrace = {
-    local empty: [int] = [];
-    ProvTrace(
-        ok: false, err: err, acyclic: err != prov_err_cycle(), target_id: target_id,
-        ordered_nodes: empty, source_ids: empty, witness_ids: empty,
-        edge_dst: empty, edge_src: empty, edge_kind: empty, edge_witness: empty,
-    )
-};
+local prov_fail_trace(err: int, target_id: int) -> ProvTrace {
+  empty: [int] = [];
+  ProvTrace(
+    ok: false,
+    err:,
+    acyclic: err != prov_err_cycle(),
+    target_id:,
+    ordered_nodes: empty,
+    source_ids: empty,
+    witness_ids: empty,
+    edge_dst: empty,
+    edge_src: empty,
+    edge_kind: empty,
+    edge_witness: empty,
+  )
+}
 
-/// Iterative 3-color DFS walking backward from `target_id` in O(V_cone + E_cone),
-/// failing closed on cycles/self-loops and emitting topological source-to-target order.
-prov_trace_backward(g: ProvGraph, target_id: int) -> ProvTrace = {
-    local v = prov_validate_graph(g);
-    if v != prov_ok() {
-        prov_fail_trace(v, target_id)
-    } else if target_id < 0 || target_id >= g.nodes.len {
-        prov_fail_trace(prov_err_invalid_node(), target_id)
-    } else {
-        local color0 = prov_set(prov_fill(g.nodes.len, 0), target_id, 1);
-        local zero_nd = prov_dflt_node(0);
-        local lp = loop {
-            initial st_node = [target_id];
-            initial st_edge = [prov_get(g.parent_off, target_id, 0)];
-            initial color = color0;
-            initial ord: [int] = [];
-            initial srcs: [int] = [];
-            initial wits: [int] = [];
-            initial edst: [int] = [];
-            initial esrc: [int] = [];
-            initial ekind: [int] = [];
-            initial ewit: [int] = [];
-            initial err = prov_ok();
-            while err == prov_ok() && st_node.len > 0;
-            local top = st_node.len - 1;
-            local u = prov_get(st_node, top, 0);
-            local e = prov_get(st_edge, top, 0);
-            local e_end = prov_get(g.parent_off, u + 1, 0);
-            local done_u = e >= e_end;
-            local src = if done_u { 0 } else { prov_get(g.parent_src, e, 0) };
-            local sc = if done_u { 2 } else { prov_get(color, src, 0) };
-            local is_cyc = !done_u && sc == 1;
-            local is_new = !done_u && sc == 0;
-            local is_root_src = done_u && prov_get(g.parent_off, u, 0) == e_end;
-            local bumped_e = prov_set(st_edge, top, e + 1);
-            local ew = if done_u { 0 } else { prov_get(g.parent_witness, e, 0) };
-            local nw = if done_u { (g.nodes[u] else #outOfBounds -> zero_nd).witness_id } else { 0 };
-            st_node' = if done_u {
-                match st_node.pop() { #empty -> st_node, (r, _v) -> r }
-            } else if is_new { st_node.push(src) } else { st_node };
-            st_edge' = if done_u {
-                match st_edge.pop() { #empty -> st_edge, (r, _v) -> r }
-            } else if is_new { bumped_e.push(prov_get(g.parent_off, src, 0)) } else { bumped_e };
-            color' = if done_u {
-                prov_set(color, u, 2)
-            } else if is_new {
-                prov_set(color, src, 1)
-            } else {
-                color
-            };
-            ord' = if done_u { ord.push(u) } else { ord };
-            srcs' = if is_root_src { srcs.push(u) } else { srcs };
-            wits' = if done_u && nw > 0 {
-                wits.push(nw)
-            } else if !done_u && !is_cyc && ew > 0 {
-                wits.push(ew)
-            } else {
-                wits
-            };
-            edst' = if !done_u && !is_cyc { edst.push(u) } else { edst };
-            esrc' = if !done_u && !is_cyc { esrc.push(src) } else { esrc };
-            ekind' = if !done_u && !is_cyc { ekind.push(prov_get(g.parent_kind, e, 0)) } else { ekind };
-            ewit' = if !done_u && !is_cyc { ewit.push(ew) } else { ewit };
-            err' = if is_cyc { prov_err_cycle() } else { err };
-        };
-        if lp.err != prov_ok() {
-            prov_fail_trace(lp.err, target_id)
-        } else {
-            ProvTrace(
-                ok: true, err: prov_ok(), acyclic: true, target_id: target_id,
-                ordered_nodes: lp.ord, source_ids: lp.srcs, witness_ids: lp.wits,
-                edge_dst: lp.edst, edge_src: lp.esrc, edge_kind: lp.ekind, edge_witness: lp.ewit,
-            )
-        }
+/// Iterative 3-color DFS walking backward from `target_id` in O(V_cone + E_cone), failing closed on
+/// cycles/self-loops and emitting topological source-to-target order.
+prov_trace_backward(g: ProvGraph, target_id: int) -> ProvTrace {
+  v = prov_validate_graph(g);
+  if v != prov_ok() { prov_fail_trace(v, target_id) } else if target_id < 0 || target_id >= g.nodes.len {
+    prov_fail_trace(prov_err_invalid_node(), target_id)
+  } else {
+    color0 = prov_set(prov_fill(g.nodes.len, 0), target_id, 1);
+    zero_nd = prov_dflt_node(0);
+    lp = loop {
+      initial .st_node = [target_id];
+      initial .st_edge = [prov_get(g.parent_off, target_id, 0)];
+      initial .color = color0;
+      initial .ord: [int] = [];
+      initial .srcs: [int] = [];
+      initial .wits: [int] = [];
+      initial .edst: [int] = [];
+      initial .esrc: [int] = [];
+      initial .ekind: [int] = [];
+      initial .ewit: [int] = [];
+      initial .err = prov_ok();
+      while err == prov_ok() && st_node.len > 0;
+      top = st_node.len - 1;
+      u = prov_get(st_node, top, 0);
+      e = prov_get(st_edge, top, 0);
+      e_end = prov_get(g.parent_off, u + 1, 0);
+      done_u = e >= e_end;
+      src = if done_u then 0 else prov_get(g.parent_src, e, 0);
+      sc = if done_u then 2 else prov_get(color, src, 0);
+      is_cyc = !done_u && sc == 1;
+      is_new = !done_u && sc == 0;
+      is_root_src = done_u && prov_get(g.parent_off, u, 0) == e_end;
+      bumped_e = prov_set(st_edge, top, e + 1);
+      ew = if done_u then 0 else prov_get(g.parent_witness, e, 0);
+      nw = if done_u then (g.nodes[u] else #outOfBounds -> zero_nd).witness_id else 0;
+      st_node' = if done_u { match st_node.pop() { #empty -> st_node, (r, _v) -> r } } else if is_new {
+        st_node.push(src)
+      } else { st_node };
+      st_edge' = if done_u { match st_edge.pop() { #empty -> st_edge, (r, _v) -> r } } else if is_new {
+        bumped_e.push(prov_get(g.parent_off, src, 0))
+      } else { bumped_e };
+      color' = if done_u { prov_set(color, u, 2) } else if is_new { prov_set(color, src, 1) } else { color };
+      ord' = if done_u then ord.push(u) else ord;
+      srcs' = if is_root_src then srcs.push(u) else srcs;
+      wits' = if done_u && nw > 0 { wits.push(nw) } else if !done_u && !is_cyc && ew > 0 {
+        wits.push(ew)
+      } else { wits };
+      edst' = if !done_u && !is_cyc then edst.push(u) else edst;
+      esrc' = if !done_u && !is_cyc then esrc.push(src) else esrc;
+      ekind' = if !done_u && !is_cyc then ekind.push(prov_get(g.parent_kind, e, 0)) else ekind;
+      ewit' = if !done_u && !is_cyc then ewit.push(ew) else ewit;
+      err' = if is_cyc then prov_err_cycle() else err;
+    };
+    if lp.err != prov_ok() { prov_fail_trace(lp.err, target_id) } else {
+      ProvTrace(
+        ok: true,
+        err: prov_ok(),
+        acyclic: true,
+        target_id:,
+        ordered_nodes: lp.ord,
+        source_ids: lp.srcs,
+        witness_ids: lp.wits,
+        edge_dst: lp.edst,
+        edge_src: lp.esrc,
+        edge_kind: lp.ekind,
+        edge_witness: lp.ewit,
+      )
     }
-};
+  }
+}
 
 // --- Strict RFC-8259 Provenance-Graph JSON Emitter ---
 
-local prov_int_array_json(xs: [int]) -> Utf8String = {
-    local inner = loop {
-        initial i = 0;
-        initial out = "";
-        while i < xs.len;
-        out' = out ++ (if i == 0 { "" } else { "," }) ++ prov_int_to_str(prov_get(xs, i, 0));
-        i' = i + 1;
-    }.out;
-    "[" ++ inner ++ "]"
-};
+local prov_int_array_json(xs: [int]) -> Utf8String {
+  inner = loop {
+    initial .i = 0;
+    initial .out = "";
+    while i < xs.len;
+    out' = out ++ if i == 0 { "" } else { "," } ++ prov_int_to_str(prov_get(xs, i, 0));
+    i' = i + 1;
+  }.out;
+  "[" ++ inner ++ "]"
+}
 
-local prov_err_name(err: int) -> Utf8String =
-    if err == prov_err_invalid_node() { "invalid_node" }
-    else if err == prov_err_bad_graph() { "corrupt_provenance_graph" }
-    else if err == prov_err_cycle() { "cyclic_provenance" }
-    else { "ok" };
+local prov_err_name(err: int) -> Utf8String = if err == prov_err_invalid_node() { "invalid_node" } else if err
+  == prov_err_bad_graph() { "corrupt_provenance_graph" } else if err == prov_err_cycle() {
+  "cyclic_provenance"
+} else { "ok" };
 
 /// Serializes a `ProvTrace` (or its error status) to strict RFC-8259 `zed.provenance.v1` JSON.
-prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String =
-    if !tr.ok {
-        "{\"schema\":\"zed.provenance.v1\",\"ok\":false,\"acyclic\":"
-            ++ (if tr.acyclic { "true" } else { "false" })
-            ++ ",\"target_id\":" ++ prov_int_to_str(tr.target_id)
-            ++ ",\"error\":\"" ++ prov_err_name(tr.err) ++ "\"}"
-    } else {
-        local dflt_node = prov_dflt_node(0);
-        local tgt = g.nodes[tr.target_id] else #outOfBounds -> dflt_node;
-        local nodes_js = loop {
-            initial i = 0;
-            initial out = "";
-            while i < tr.ordered_nodes.len;
-            local nd = g.nodes[prov_get(tr.ordered_nodes, i, 0)] else #outOfBounds -> dflt_node;
-            local row = "{\"id\":" ++ prov_int_to_str(nd.id)
-                ++ ",\"fact_addr\":\"" ++ prov_format_fact_addr(nd)
-                ++ "\",\"keypath\":\"" ++ prov_format_keypath(nd.steps)
-                ++ "\",\"origin\":\"" ++ prov_origin_label(nd.origin_kind)
-                ++ "\",\"span\":{\"line\":" ++ prov_int_to_str(nd.span_line)
-                ++ ",\"col\":" ++ prov_int_to_str(nd.span_col)
-                ++ "},\"witness_id\":" ++ prov_int_to_str(nd.witness_id)
-                ++ ",\"value\":\"" ++ prov_bytes_escaped(nd.value_bytes) ++ "\"}";
-            out' = out ++ (if i == 0 { "" } else { "," }) ++ row;
-            i' = i + 1;
-        }.out;
-        local edges_js = loop {
-            initial i = 0;
-            initial out = "";
-            while i < tr.edge_dst.len;
-            local row = "{\"dst\":" ++ prov_int_to_str(prov_get(tr.edge_dst, i, 0))
-                ++ ",\"src\":" ++ prov_int_to_str(prov_get(tr.edge_src, i, 0))
-                ++ ",\"kind\":\"" ++ prov_edge_label(prov_get(tr.edge_kind, i, 0))
-                ++ "\",\"witness_id\":" ++ prov_int_to_str(prov_get(tr.edge_witness, i, 0)) ++ "}";
-            out' = out ++ (if i == 0 { "" } else { "," }) ++ row;
-            i' = i + 1;
-        }.out;
-        "{\"schema\":\"zed.provenance.v1\",\"ok\":true,\"acyclic\":true,\"target_id\":"
-            ++ prov_int_to_str(tr.target_id)
-            ++ ",\"target_fact_addr\":\"" ++ prov_format_fact_addr(tgt)
-            ++ "\",\"source_ids\":" ++ prov_int_array_json(tr.source_ids)
-            ++ ",\"witness_ids\":" ++ prov_int_array_json(tr.witness_ids)
-            ++ ",\"nodes\":[" ++ nodes_js ++ "],\"edges\":[" ++ edges_js ++ "]}"
-    };
-
-/// O(N) scaling driver building an `n`-node provenance DAG, tracing backward, and emitting JSON.
-bench_provenance_trace_json(n: int) -> int = {
-    local hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];
-    local val_b = [118, 97, 108];
-    local fld_b = [99, 101, 108, 108];
-    local empty_b: [int] = [];
-    local built = loop {
-        initial i = 0;
-        initial nodes: [ProvNode] = [];
-        initial poff = [0];
-        initial psrc: [int] = [];
-        initial pkind: [int] = [];
-        initial pwit: [int] = [];
-        while i < n;
-        local nd = ProvNode(
-            id: i, static_hex_bytes: hex_b,
-            origin_kind: if i == 0 { 1 } else if (i mod 3) == 0 { 3 } else { 2 },
-            span_line: 10 + i, span_col: 4, witness_id: 100 + i, value_bytes: val_b,
-            steps: [
-                ProvStep(kind: ks_field(), int_arg: 0, aux_arg: 0, label_bytes: fld_b),
-                ProvStep(kind: ks_rank(), int_arg: i, aux_arg: 0, label_bytes: empty_b),
-            ],
-        );
-        local has_p1 = i > 0;
-        local has_p2 = i >= 3 && (i mod 4) == 0;
-        local s1 = if has_p1 { psrc.push(i - 1) } else { psrc };
-        local s2 = if has_p2 { s1.push(i - 3) } else { s1 };
-        local k1 = if has_p1 { pkind.push(if (i mod 3) == 0 { 1 } else { 2 }) } else { pkind };
-        local k2 = if has_p2 { k1.push(3) } else { k1 };
-        local w1 = if has_p1 { pwit.push(100 + i) } else { pwit };
-        local w2 = if has_p2 { w1.push(500 + i) } else { w1 };
-        nodes' = nodes.push(nd);
-        poff' = poff.push(s2.len);
-        psrc' = s2;
-        pkind' = k2;
-        pwit' = w2;
-        i' = i + 1;
-    };
-    local g = ProvGraph(
-        nodes: built.nodes, parent_off: built.poff,
-        parent_src: built.psrc, parent_kind: built.pkind, parent_witness: built.pwit,
-    );
-    local tr = prov_trace_backward(g, n - 1);
-    local js = prov_trace_to_json(g, tr);
-    if tr.ok { tr.ordered_nodes.len + tr.edge_dst.len + len(js) } else { -1 }
+prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String = if !tr.ok {
+  "{\"schema\":\"zed.provenance.v1\",\"ok\":false,\"acyclic\":"
+    ++ if tr.acyclic { "true" } else { "false" }
+    ++ ",\"target_id\":"
+    ++ prov_int_to_str(tr.target_id)
+    ++ ",\"error\":\""
+    ++ prov_err_name(tr.err)
+    ++ "\"}"
+} else {
+  dflt_node = prov_dflt_node(0);
+  tgt = g.nodes[tr.target_id] else #outOfBounds -> dflt_node;
+  nodes_js = loop i {
+    initial .out = "";
+    while i < tr.ordered_nodes.len;
+    nd = g.nodes[prov_get(tr.ordered_nodes, i, 0)] else #outOfBounds -> dflt_node;
+    row = "{\"id\":"
+      ++ prov_int_to_str(nd.id)
+      ++ ",\"fact_addr\":\""
+      ++ prov_format_fact_addr(nd)
+      ++ "\",\"keypath\":\""
+      ++ prov_format_keypath(nd.steps)
+      ++ "\",\"origin\":\""
+      ++ prov_origin_label(nd.origin_kind)
+      ++ "\",\"span\":{\"line\":"
+      ++ prov_int_to_str(nd.span_line)
+      ++ ",\"col\":"
+      ++ prov_int_to_str(nd.span_col)
+      ++ "},\"witness_id\":"
+      ++ prov_int_to_str(nd.witness_id)
+      ++ ",\"value\":\""
+      ++ prov_bytes_escaped(nd.value_bytes)
+      ++ "\"}";
+    out' = out ++ if i == 0 { "" } else { "," } ++ row;
+  }.out;
+  edges_js = loop i {
+    initial .out = "";
+    while i < tr.edge_dst.len;
+    row = "{\"dst\":"
+      ++ prov_int_to_str(prov_get(tr.edge_dst, i, 0))
+      ++ ",\"src\":"
+      ++ prov_int_to_str(prov_get(tr.edge_src, i, 0))
+      ++ ",\"kind\":\""
+      ++ prov_edge_label(prov_get(tr.edge_kind, i, 0))
+      ++ "\",\"witness_id\":"
+      ++ prov_int_to_str(prov_get(tr.edge_witness, i, 0))
+      ++ "}";
+    out' = out ++ if i == 0 { "" } else { "," } ++ row;
+  }.out;
+  "{\"schema\":\"zed.provenance.v1\",\"ok\":true,\"acyclic\":true,\"target_id\":"
+    ++ prov_int_to_str(tr.target_id)
+    ++ ",\"target_fact_addr\":\""
+    ++ prov_format_fact_addr(tgt)
+    ++ "\",\"source_ids\":"
+    ++ prov_int_array_json(tr.source_ids)
+    ++ ",\"witness_ids\":"
+    ++ prov_int_array_json(tr.witness_ids)
+    ++ ",\"nodes\":["
+    ++ nodes_js
+    ++ "],\"edges\":["
+    ++ edges_js
+    ++ "]}"
 };
+
+/// O(N) scaling driver building an [n]-node [ProvGraph], tracing backward, and emitting JSON.
+bench_provenance_trace_json(n: int) -> int {
+  hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];
+  val_b = [118, 97, 108];
+  fld_b = [99, 101, 108, 108];
+  empty_b: [int] = [];
+  built = loop i {
+    initial .nodes: [ProvNode] = [];
+    initial .poff = [0];
+    initial .psrc: [int] = [];
+    initial .pkind: [int] = [];
+    initial .pwit: [int] = [];
+    while i < n;
+    nd = ProvNode(
+      id: i,
+      static_hex_bytes: hex_b,
+      origin_kind: if i == 0 { 1 } else if i mod 3 == 0 { 3 } else { 2 },
+      span_line: 10 + i,
+      span_col: 4,
+      witness_id: 100 + i,
+      value_bytes: val_b,
+      steps: [
+        ProvStep(kind: ks_field(), int_arg: 0, aux_arg: 0, label_bytes: fld_b),
+        ProvStep(kind: ks_rank(), int_arg: i, aux_arg: 0, label_bytes: empty_b),
+      ],
+    );
+    has_p1 = i > 0;
+    has_p2 = i >= 3 && i mod 4 == 0;
+    s1 = if has_p1 then psrc.push(i - 1) else psrc;
+    s2 = if has_p2 then s1.push(i - 3) else s1;
+    k1 = if has_p1 then pkind.push(if i mod 3 == 0 then 1 else 2) else pkind;
+    k2 = if has_p2 then k1.push(3) else k1;
+    w1 = if has_p1 then pwit.push(100 + i) else pwit;
+    w2 = if has_p2 then w1.push(500 + i) else w1;
+    nodes' = nodes.push(nd);
+    poff' = poff.push(s2.len);
+    psrc' = s2;
+    pkind' = k2;
+    pwit' = w2;
+  };
+  g = ProvGraph(
+    nodes: built.nodes,
+    parent_off: built.poff,
+    parent_src: built.psrc,
+    parent_kind: built.pkind,
+    parent_witness: built.pwit,
+  );
+  tr = prov_trace_backward(g, n - 1);
+  js = prov_trace_to_json(g, tr);
+  if tr.ok then tr.ordered_nodes.len + tr.edge_dst.len + len(js) else -1
+}

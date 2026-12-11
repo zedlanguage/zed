@@ -1,393 +1,301 @@
-// 4-tier stack recovery, `idempotentWrite` Tier-2 promotion, RFC-8259 JSON report emitter,
-// and PMU scaling drivers (`zed/tooling/live_evolve/recovery.zed`, `PortCaps = []`;
-// composed with `zed/tooling/live_evolve.zed`).
+//! 4-tier stack recovery, `idempotentWrite` Tier-2 promotion, and RFC-8259 JSON report emitter
+//! (`zed/tooling/live_evolve/recovery.zed`, `PortCaps = []`; composed with `zed/tooling/live_evolve.zed`,
+//! `live_evolve/ops.zed`, and `live_evolve/wave.zed`).
 
-local levr_get(v: [int], i: int, fb: int) -> int =
-    if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
-
-local lev_validate_stack(snap: LevStackSnap, n_slots: int) -> bool = {
-    local d = snap.depth;
-    local dims = d >= 0 && n_slots > 0
-        && snap.wave_checkpoint_depth >= 0 && snap.wave_checkpoint_depth <= d
-        && snap.frame_slot.len == d && snap.frame_local_rcs.len == d
-        && snap.frame_must_consume.len == d && snap.frame_uncommitted_txn.len == d
-        && snap.frame_port_log_cursor.len == d && snap.frame_osr_ready.len == d
-        && snap.frame_schema_compat.len == d && snap.frame_stale_closure.len == d
-        && snap.frame_port_reads_logged.len == d && snap.frame_ext_write_count.len == d
-        && snap.frame_ext_write_idemp.len == d && snap.frame_ext_write_preserved.len == d;
-    if !dims { false } else {
-        loop k {
-            while k < d;
-            initial ok = true;
-            initial prev_cur = 0;
-            local sl = levr_get(snap.frame_slot, k, -1);
-            local cur = levr_get(snap.frame_port_log_cursor, k, -1);
-            ok' = ok && sl >= 0 && sl < n_slots && levr_get(snap.frame_local_rcs, k, -1) >= 0
-                && levr_get(snap.frame_must_consume, k, -1) >= 0
-                && levr_get(snap.frame_uncommitted_txn, k, -1) >= 0
-                && levr_get(snap.frame_ext_write_count, k, -1) >= 0
-                && cur >= prev_cur;
-            prev_cur' = if cur >= prev_cur { cur } else { prev_cur };
-        }.ok
-    }
+local levr_get(v: [int], i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
+  v[i] else #outOfBounds -> fb
 };
 
-local lev_sum_range(xs: [int], start: int, end_ex: int) -> int =
-    loop off {
-        while off < end_ex - start;
-        initial s = 0;
-        s' = s + levr_get(xs, start + off, 0);
-    }.s;
+local lev_validate_stack(snap: LevStackSnap, n_slots: int) -> bool {
+  d = snap.depth;
+  dims = d >= 0
+    && n_slots > 0
+    && snap.wave_checkpoint_depth >= 0
+    && snap.wave_checkpoint_depth <= d
+    && snap.frame_slot.len == d
+    && snap.frame_local_rcs.len == d
+    && snap.frame_must_consume.len == d
+    && snap.frame_uncommitted_txn.len == d
+    && snap.frame_port_log_cursor.len == d
+    && snap.frame_osr_ready.len == d
+    && snap.frame_schema_compat.len == d
+    && snap.frame_stale_closure.len == d
+    && snap.frame_port_reads_logged.len == d
+    && snap.frame_ext_write_count.len == d
+    && snap.frame_ext_write_idemp.len == d
+    && snap.frame_ext_write_preserved.len == d;
+  if !dims { false } else {
+    loop k {
+      while k < d;
+      initial .ok = true;
+      initial .prev_cur = 0;
+      sl = levr_get(snap.frame_slot, k, -1);
+      cur = levr_get(snap.frame_port_log_cursor, k, -1);
+      ok' = ok
+        && sl >= 0
+        && sl < n_slots
+        && levr_get(snap.frame_local_rcs, k, -1) >= 0
+        && levr_get(snap.frame_must_consume, k, -1) >= 0
+        && levr_get(snap.frame_uncommitted_txn, k, -1) >= 0
+        && levr_get(snap.frame_ext_write_count, k, -1) >= 0
+        && cur >= prev_cur;
+      prev_cur' = if cur >= prev_cur then cur else prev_cur;
+    }.ok
+  }
+}
 
-local lev_dup_ext_writes(snap: LevStackSnap, base: int) -> int =
-    loop off {
-        while off < snap.depth - base;
-        initial dups = 0;
-        local k = base + off;
-        local wc = levr_get(snap.frame_ext_write_count, k, 0);
-        local pres = levr_get(snap.frame_ext_write_idemp, k, 0) == 1
-            && levr_get(snap.frame_ext_write_preserved, k, 0) == 1;
-        dups' = dups + (wc - (if pres { wc } else { 0 }));
-    }.dups;
+local lev_sum_range(xs: [int], start: int, end_ex: int) -> int = loop off {
+  while off < end_ex - start;
+  initial .s = 0;
+  s' = s + levr_get(xs, start + off, 0);
+}.s;
+
+local lev_dup_ext_writes(snap: LevStackSnap, base: int) -> int = loop off {
+  while off < snap.depth - base;
+  initial .dups = 0;
+  k = base + off;
+  wc = levr_get(snap.frame_ext_write_count, k, 0);
+  pres = levr_get(snap.frame_ext_write_idemp, k, 0) == 1
+    && levr_get(snap.frame_ext_write_preserved, k, 0) == 1;
+  dups' = dups + (wc - if pres { wc } else { 0 });
+}.dups;
 
 local lev_stack_static(
-    ok: bool, err: int, tier: int, k_star: int, osr: int, def: int,
-) -> LevStackOut =
-    LevStackOut(
-        ok: ok, err_code: err, recovery_tier: tier, overlap_k_star: k_star, frames_unwound: 0,
-        frames_osr_migrated: osr, rcs_dropped: 0, handles_released: 0, txns_rolled_back: 0,
-        restored_port_cursor: 0, idempotent_tier2_promotions: 0, deferred_epochs: def,
-        duplicated_external_writes: 0, leaked_objects: 0,
-    );
+  ok: bool,
+  err: int,
+  tier: int,
+  k_star: int,
+  osr: int,
+  def: int,
+) -> LevStackOut = LevStackOut(
+  ok:,
+  err_code: err,
+  recovery_tier: tier,
+  overlap_k_star: k_star,
+  frames_unwound: 0,
+  frames_osr_migrated: osr,
+  rcs_dropped: 0,
+  handles_released: 0,
+  txns_rolled_back: 0,
+  restored_port_cursor: 0,
+  idempotent_tier2_promotions: 0,
+  deferred_epochs: def,
+  duplicated_external_writes: 0,
+  leaked_objects: 0,
+);
 
 local lev_unwind_out(
-    snap: LevStackSnap, tier: int, k_star: int, base: int, idemp_prom: int,
-) -> LevStackOut =
-    LevStackOut(
-        ok: true, err_code: lev_ok(), recovery_tier: tier, overlap_k_star: k_star,
-        frames_unwound: snap.depth - base, frames_osr_migrated: 0,
-        rcs_dropped: lev_sum_range(snap.frame_local_rcs, base, snap.depth),
-        handles_released: lev_sum_range(snap.frame_must_consume, base, snap.depth),
-        txns_rolled_back: lev_sum_range(snap.frame_uncommitted_txn, base, snap.depth),
-        restored_port_cursor: levr_get(snap.frame_port_log_cursor, base, 0),
-        idempotent_tier2_promotions: idemp_prom, deferred_epochs: 0,
-        duplicated_external_writes: if snap.sandbox_mode {
-            0
-        } else {
-            lev_dup_ext_writes(snap, base)
-        },
-        leaked_objects: 0,
-    );
+  snap: LevStackSnap,
+  tier: int,
+  k_star: int,
+  base: int,
+  idemp_prom: int,
+) -> LevStackOut = LevStackOut(
+  ok: true,
+  err_code: lev_ok(),
+  recovery_tier: tier,
+  overlap_k_star: k_star,
+  frames_unwound: snap.depth - base,
+  frames_osr_migrated: 0,
+  rcs_dropped: lev_sum_range(snap.frame_local_rcs, base, snap.depth),
+  handles_released: lev_sum_range(snap.frame_must_consume, base, snap.depth),
+  txns_rolled_back: lev_sum_range(snap.frame_uncommitted_txn, base, snap.depth),
+  restored_port_cursor: levr_get(snap.frame_port_log_cursor, base, 0),
+  idempotent_tier2_promotions: idemp_prom,
+  deferred_epochs: 0,
+  duplicated_external_writes: if snap.sandbox_mode then 0 else lev_dup_ext_writes(snap, base),
+  leaked_objects: 0,
+);
 
-lev_idle_stack() -> LevStackSnap = {
-    local e: [int] = [];
-    LevStackSnap(
-        depth: 0, sandbox_mode: false, wave_checkpoint_depth: 0, frame_slot: e,
-        frame_local_rcs: e, frame_must_consume: e, frame_uncommitted_txn: e,
-        frame_port_log_cursor: e, frame_osr_ready: e, frame_schema_compat: e,
-        frame_stale_closure: e, frame_port_reads_logged: e, frame_ext_write_count: e,
-        frame_ext_write_idemp: e, frame_ext_write_preserved: e,
-    )
-};
+lev_idle_stack() -> LevStackSnap {
+  e: [int] = [];
+  LevStackSnap(
+    depth: 0,
+    sandbox_mode: false,
+    wave_checkpoint_depth: 0,
+    frame_slot: e,
+    frame_local_rcs: e,
+    frame_must_consume: e,
+    frame_uncommitted_txn: e,
+    frame_port_log_cursor: e,
+    frame_osr_ready: e,
+    frame_schema_compat: e,
+    frame_stale_closure: e,
+    frame_port_reads_logged: e,
+    frame_ext_write_count: e,
+    frame_ext_write_idemp: e,
+    frame_ext_write_preserved: e,
+  )
+}
 
 local lev_select_recovery_tier(
-    snap: LevStackSnap, slot_tomb: [int], k_star: int, cap_mask: int,
-) -> LevStackOut = {
-    local sc = loop off {
-        while off < snap.depth - k_star;
-        initial osr_ok = true;
-        initial all_logged = true;
-        initial t2_ok = true;
-        initial idemp_prom = 0;
-        local k = k_star + off;
-        local tomb = levr_get(slot_tomb, levr_get(snap.frame_slot, k, -1), 0) != 0;
-        local wc = levr_get(snap.frame_ext_write_count, k, 0);
-        local idemp_ok = wc > 0 && levr_get(snap.frame_ext_write_idemp, k, 0) == 1
-            && levr_get(snap.frame_ext_write_preserved, k, 0) == 1;
-        osr_ok' = osr_ok && !tomb && levr_get(snap.frame_osr_ready, k, 0) == 1
-            && levr_get(snap.frame_schema_compat, k, 0) >= 0
-            && levr_get(snap.frame_stale_closure, k, 0) == 0;
-        all_logged' = all_logged && levr_get(snap.frame_port_reads_logged, k, 0) != 0;
-        t2_ok' = t2_ok && (wc == 0 || idemp_ok);
-        idemp_prom' = idemp_prom + (if idemp_ok { 1 } else { 0 });
-    };
-    local k_tomb = levr_get(slot_tomb, levr_get(snap.frame_slot, k_star, -1), 0) != 0;
-    local wcd = snap.wave_checkpoint_depth;
-    local cp_logged = loop off {
-        while off < snap.depth - wcd;
-        initial ok = true;
-        ok' = ok && levr_get(snap.frame_port_reads_logged, wcd + off, 0) != 0;
-    }.ok;
-    local cp_ok = snap.sandbox_mode
-        && lev_cap_subset(lev_cap_eval() + lev_cap_sandbox_replay(), cap_mask)
-        && wcd <= k_star && wcd < snap.depth && cp_logged
-        && levr_get(slot_tomb, levr_get(snap.frame_slot, wcd, -1), 0) == 0;
-    if sc.osr_ok {
-        lev_stack_static(true, lev_ok(), lev_rec_tier1_osr(), k_star, snap.depth - k_star, 0)
-    } else if !k_tomb && sc.t2_ok && sc.all_logged {
-        lev_unwind_out(snap, lev_rec_tier2_rewind(), k_star, k_star, sc.idemp_prom)
-    } else if cp_ok {
-        lev_unwind_out(snap, lev_rec_tier3_checkpoint(), k_star, wcd, 0)
-    } else {
-        lev_stack_static(true, lev_ok(), lev_rec_tier3_defer(), k_star, 0, 1)
-    }
-};
+  snap: LevStackSnap,
+  slot_tomb: [int],
+  k_star: int,
+  cap_mask: int,
+) -> LevStackOut {
+  sc = loop off {
+    while off < snap.depth - k_star;
+    initial .osr_ok = true;
+    initial .all_logged = true;
+    initial .t2_ok = true;
+    initial .idemp_prom = 0;
+    k = k_star + off;
+    tomb = levr_get(slot_tomb, levr_get(snap.frame_slot, k, -1), 0) != 0;
+    wc = levr_get(snap.frame_ext_write_count, k, 0);
+    idemp_ok = wc > 0
+      && levr_get(snap.frame_ext_write_idemp, k, 0) == 1
+      && levr_get(snap.frame_ext_write_preserved, k, 0) == 1;
+    osr_ok' = osr_ok
+      && !tomb
+      && levr_get(snap.frame_osr_ready, k, 0) == 1
+      && levr_get(snap.frame_schema_compat, k, 0) >= 0
+      && levr_get(snap.frame_stale_closure, k, 0) == 0;
+    all_logged' = all_logged && levr_get(snap.frame_port_reads_logged, k, 0) != 0;
+    t2_ok' = t2_ok && (wc == 0 || idemp_ok);
+    idemp_prom' = idemp_prom + if idemp_ok { 1 } else { 0 };
+  };
+  k_tomb = levr_get(slot_tomb, levr_get(snap.frame_slot, k_star, -1), 0) != 0;
+  wcd = snap.wave_checkpoint_depth;
+  cp_logged = loop off {
+    while off < snap.depth - wcd;
+    initial .ok = true;
+    ok' = ok && levr_get(snap.frame_port_reads_logged, wcd + off, 0) != 0;
+  }.ok;
+  cp_ok = snap.sandbox_mode
+    && lev_cap_subset(lev_cap_eval() + lev_cap_sandbox_replay(), cap_mask)
+    && wcd <= k_star
+    && wcd < snap.depth
+    && cp_logged
+    && levr_get(slot_tomb, levr_get(snap.frame_slot, wcd, -1), 0) == 0;
+  if sc.osr_ok {
+    lev_stack_static(true, lev_ok(), lev_rec_tier1_osr(), k_star, snap.depth - k_star, 0)
+  } else if !k_tomb && sc.t2_ok && sc.all_logged {
+    lev_unwind_out(snap, lev_rec_tier2_rewind(), k_star, k_star, sc.idemp_prom)
+  } else if cp_ok { lev_unwind_out(snap, lev_rec_tier3_checkpoint(), k_star, wcd, 0) } else {
+    lev_stack_static(true, lev_ok(), lev_rec_tier3_defer(), k_star, 0, 1)
+  }
+}
 
-/// Selects the lowest-disruption safe stack recovery tier for `snap` at `patch_epoch`:
-/// Tier 0 (no overlap), Tier 1 (OSR), Tier 2 (pure/idempotent rewind), Tier 3 (checkpoint/defer).
+/// Selects the lowest-disruption safe stack recovery tier for `snap` at `patch_epoch`: Tier 0 (no overlap),
+/// Tier 1 (OSR), Tier 2 (pure/idempotent rewind), Tier 3 (checkpoint/defer).
 lev_decide_stack_recovery(
-    snap: LevStackSnap,
-    slot_dirty_epoch: [int],
-    slot_tombstoned: [int],
-    patch_epoch: int,
-    cap_mask: int,
-) -> LevStackOut = {
-    local ns = slot_dirty_epoch.len;
-    if slot_tombstoned.len != ns || patch_epoch <= 0 || !lev_validate_stack(snap, ns) {
-        lev_stack_static(false, lev_err_bad_snapshot(), -1, -1, 0, 0)
-    } else {
-        local k_star = loop k {
-            while k < snap.depth;
-            initial found = -1;
-            local sl = levr_get(snap.frame_slot, k, -1);
-            local ov = levr_get(slot_dirty_epoch, sl, 0) == patch_epoch
-                || levr_get(slot_tombstoned, sl, 0) != 0
-                || levr_get(snap.frame_schema_compat, k, 0) != 0
-                || levr_get(snap.frame_stale_closure, k, 0) != 0;
-            found' = if found < 0 && ov { k } else { found };
-        }.found;
-        if k_star < 0 { lev_stack_static(true, lev_ok(), lev_rec_tier0(), -1, 0, 0) }
-        else { lev_select_recovery_tier(snap, slot_tombstoned, k_star, cap_mask) }
-    }
-};
-
-// --- Coordinator Builder & QSBR Epochs (moved from live_evolve.zed for <= 500 LOC) ---
-lev_build_coord(n_slots: int, cap_mask: int, jit_threshold: int) -> LevCoord = {
-    local n = if n_slots < 4 { 4 } else { n_slots };
-    local thr = if jit_threshold < 1 { 1 } else { jit_threshold };
-    local sl = loop i {
-        while i < n;
-        initial ones: [int] = []; initial zeros: [int] = []; initial sig: [int] = [];
-        initial alp: [int] = []; initial thrs: [int] = []; initial mul: [int] = [];
-        initial add: [int] = []; initial coff: [int] = [0]; initial cids: [int] = [];
-        initial roff: [int] = [0]; initial rids: [int] = [];
-        local rem = i mod 4; local has_c = rem < 3 && i + 1 < n;
-        ones' = ones.push(1); zeros' = zeros.push(0); sig' = sig.push(1000 + i);
-        alp' = alp.push(2000 + i); thrs' = thrs.push(thr);
-        mul' = mul.push(2 + rem); add' = add.push(i + 1);
-        cids' = if has_c { cids.push(i + 1) } else { cids };
-        coff' = coff.push(if has_c { cids.len + 1 } else { cids.len });
-        rids' = rids.push(i).push(i + n); roff' = roff.push(rids.len + 2);
-    };
-    local rc_n = n * 2;
-    local rt = loop i {
-        while i < rc_n;
-        initial r_ones: [int] = []; initial r_zeros: [int] = []; initial rk: [int] = [];
-        initial rs: [int] = []; initial rh: [int] = []; initial rsig: [int] = [];
-        initial rd: [int] = []; initial hcnt = 0;
-        local owner = i mod n; local kind = i mod 3;
-        r_ones' = r_ones.push(1); r_zeros' = r_zeros.push(0); rk' = rk.push(kind);
-        rs' = rs.push(owner); rh' = rh.push(5000 + i); rsig' = rsig.push(1000 + owner);
-        rd' = rd.push(if (i mod 2) == 0 { 1 } else { 0 });
-        hcnt' = hcnt + (if kind == 2 { 1 } else { 0 });
-    };
-    local empty_r: [int] = [];
-    LevCoord(
-        slot_count: n, slot_ver: sl.ones, slot_sig: sl.sig, slot_alpha: sl.alp,
-        slot_tier: sl.zeros, slot_calls: sl.zeros, slot_threshold: sl.thrs,
-        slot_code_epoch: sl.ones, slot_dirty_epoch: sl.zeros, slot_tombstoned: sl.zeros,
-        caller_off: sl.coff, caller_ids: sl.cids, slot_mul: sl.mul, slot_add: sl.add,
-        root_count: rc_n, root_kind: rt.rk, root_slot: rt.rs, root_rc: rt.r_ones,
-        root_active: rt.r_ones, root_hash: rt.rh, root_sig: rt.rsig, root_diffable: rt.rd,
-        root_epoch: rt.r_zeros, root_off: sl.roff, root_ids: sl.rids,
-        cap_mask: cap_mask, live_epoch: 1, pinned_epoch_refs: 0, min_pinned_epoch: 0,
-        retired_code_pages: 0, reclaimed_code_pages: 0, retired_epochs: empty_r,
-        tombstoned_count: 0, active_root_count: rc_n, live_objects_total: rc_n,
-        live_handles_total: rt.hcnt, waves_completed: 0, alpha_cutoffs: 0,
-        body_cutoffs: 0, iface_cones: 0, promotions: 0, idemp_promotions: 0,
-    )
-};
-
-lev_pin_epoch(c: LevCoord) -> LevCoord =
-    if !lev_validate_coord(c) { c } else {
-        c with {
-            pinned_epoch_refs = c.pinned_epoch_refs + 1,
-            min_pinned_epoch = if c.pinned_epoch_refs == 0 {
-                c.live_epoch
-            } else { c.min_pinned_epoch },
-        }
-    };
-
-lev_drain_epochs(c: LevCoord, min_active_epoch: int) -> LevCoord =
-    if !lev_validate_coord(c) || min_active_epoch <= 0 || c.retired_code_pages == 0 { c } else {
-        local eff_min = if c.pinned_epoch_refs > 0 && c.min_pinned_epoch < min_active_epoch {
-            c.min_pinned_epoch
-        } else { min_active_epoch };
-        local kept = loop i {
-            while i < c.retired_epochs.len; initial out: [int] = [];
-            local ep = levr_get(c.retired_epochs, i, 0);
-            out' = if ep >= eff_min { out.push(ep) } else { out };
-        }.out;
-        c with {
-            retired_epochs = kept,
-            retired_code_pages = kept.len,
-            reclaimed_code_pages = c.reclaimed_code_pages + (c.retired_code_pages - kept.len),
-        }
-    };
-
-lev_unpin_epoch(c: LevCoord) -> LevCoord =
-    if !lev_validate_coord(c) || c.pinned_epoch_refs <= 0 { c } else {
-        local p1 = c.pinned_epoch_refs - 1;
-        local c1 = c with {
-            pinned_epoch_refs = p1,
-            min_pinned_epoch = if p1 == 0 { 0 } else { c.min_pinned_epoch },
-        };
-        if p1 == 0 { lev_drain_epochs(c1, c1.live_epoch + 1) } else { c1 }
-    };
+  snap: LevStackSnap,
+  slot_dirty_epoch: [int],
+  slot_tombstoned: [int],
+  patch_epoch: int,
+  cap_mask: int,
+) -> LevStackOut {
+  ns = slot_dirty_epoch.len;
+  if slot_tombstoned.len != ns || patch_epoch <= 0 || !lev_validate_stack(snap, ns) {
+    lev_stack_static(false, lev_err_bad_snapshot(), -1, -1, 0, 0)
+  } else {
+    k_star = loop k {
+      while k < snap.depth;
+      initial .found = -1;
+      sl = levr_get(snap.frame_slot, k, -1);
+      ov = levr_get(slot_dirty_epoch, sl, 0) == patch_epoch
+        || levr_get(slot_tombstoned, sl, 0) != 0
+        || levr_get(snap.frame_schema_compat, k, 0) != 0
+        || levr_get(snap.frame_stale_closure, k, 0) != 0;
+      found' = if found < 0 && ov then k else found;
+    }.found;
+    if k_star < 0 then lev_stack_static(
+      true,
+      lev_ok(),
+      lev_rec_tier0(),
+      -1,
+      0,
+      0,
+    ) else lev_select_recovery_tier(snap, slot_tombstoned, k_star, cap_mask)
+  }
+}
 
 // --- Strict RFC-8259 JSON Report Emitter (`"schema":"zed.live_evolve.verify.v1"`) ---
 local lev_digit(d: int) -> Utf8String = match d {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
-    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  _ -> "9",
 };
 
-local lev_nat_str(n: int) -> Utf8String =
-    if n == 0 { "0" } else {
-        loop {
-            initial rem = n; initial acc = "";
-            while rem > 0;
-            acc' = lev_digit(rem mod 10) ++ acc;
-            rem' = rem div 10;
-        }.acc
-    };
+local lev_nat_str(n: int) -> Utf8String = if n == 0 { "0" } else {
+  loop {
+    initial .rem = n;
+    initial .acc = "";
+    while rem > 0;
+    acc' = lev_digit(rem mod 10) ++ acc;
+    rem' = rem div 10;
+  }.acc
+};
 
-lev_int_str(n: int) -> Utf8String =
-    if n == -9223372036854775807 - 1 { "-9223372036854775808" }
-    else if n < 0 { "-" ++ lev_nat_str(-n) }
-    else { lev_nat_str(n) };
+lev_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n
+  < 0 { "-" ++ lev_nat_str(-n) } else { lev_nat_str(n) };
 
-lev_bool_str(b: bool) -> Utf8String = if b { "true" } else { "false" };
+lev_bool_str(b: bool) -> Utf8String = if b then "true" else "false";
 
-lev_checkpoint_name(cp: int) -> Utf8String =
-    if cp == lev_cp_alpha_cutoff() { "AlphaCutoff" }
-    else if cp == lev_cp_body_cutoff() { "BodyOnlyCutoff" }
-    else if cp == lev_cp_iface_cone() { "InterfaceDirtyCone" }
-    else if cp == lev_cp_add_fn() { "LiveAddFn" }
-    else if cp == lev_cp_remove_fn() { "LiveRemoveFn" }
-    else { "None" };
+lev_checkpoint_name(cp: int) -> Utf8String = if cp == lev_cp_alpha_cutoff() { "AlphaCutoff" } else if cp
+  == lev_cp_body_cutoff() { "BodyOnlyCutoff" } else if cp == lev_cp_iface_cone() {
+  "InterfaceDirtyCone"
+} else if cp == lev_cp_add_fn() { "LiveAddFn" } else if cp == lev_cp_remove_fn() { "LiveRemoveFn" } else {
+  "None"
+};
 
-lev_recovery_name(rt: int) -> Utf8String =
-    if rt == lev_rec_tier0() { "Tier0ZeroRewind" }
-    else if rt == lev_rec_tier1_osr() { "Tier1StructuralOsr" }
-    else if rt == lev_rec_tier2_rewind() { "Tier2PureRewindReplay" }
-    else if rt == lev_rec_tier3_defer() { "Tier3DeferToBoundary" }
-    else if rt == lev_rec_tier3_checkpoint() { "Tier3WaveCheckpoint" }
-    else { "Unknown" };
+lev_recovery_name(rt: int) -> Utf8String = if rt == lev_rec_tier0() { "Tier0ZeroRewind" } else if rt
+  == lev_rec_tier1_osr() { "Tier1StructuralOsr" } else if rt == lev_rec_tier2_rewind() {
+  "Tier2PureRewindReplay"
+} else if rt == lev_rec_tier3_defer() { "Tier3DeferToBoundary" } else if rt == lev_rec_tier3_checkpoint() {
+  "Tier3WaveCheckpoint"
+} else { "Unknown" };
 
 /// Emits the canonical RFC-8259 `"schema":"zed.live_evolve.verify.v1"` verification report.
 lev_format_verify_report_json(
-    c: LevCoord, last_cp: int, last_tier: int, last_rec: int, dup_writes: int,
-) -> Utf8String = {
-    local leaked = lev_verify_conservation(c);
-    local ok = leaked == 0 && c.retired_code_pages == 0 && dup_writes == 0;
-    local p1 = "{\"schema\":\"zed.live_evolve.verify.v1\",\"ok\":" ++ lev_bool_str(ok)
-        ++ ",\"waves_completed\":" ++ lev_int_str(c.waves_completed)
-        ++ ",\"checkpoint\":\"" ++ lev_checkpoint_name(last_cp)
-        ++ "\",\"tier\":" ++ lev_int_str(last_tier)
-        ++ ",\"recovery_tier\":\"" ++ lev_recovery_name(last_rec)
-        ++ "\",\"idempotent_tier2_promotions\":" ++ lev_int_str(c.idemp_promotions)
-        ++ ",\"alpha_cutoffs\":" ++ lev_int_str(c.alpha_cutoffs)
-        ++ ",\"body_cutoffs\":" ++ lev_int_str(c.body_cutoffs);
-    local p2 = ",\"iface_cones\":" ++ lev_int_str(c.iface_cones)
-        ++ ",\"promotions\":" ++ lev_int_str(c.promotions)
-        ++ ",\"retired_code_pages\":" ++ lev_int_str(c.retired_code_pages)
-        ++ ",\"reclaimed_code_pages\":" ++ lev_int_str(c.reclaimed_code_pages)
-        ++ ",\"live_objects\":" ++ lev_int_str(c.live_objects_total)
-        ++ ",\"live_handles\":" ++ lev_int_str(c.live_handles_total)
-        ++ ",\"leaked_objects\":" ++ lev_int_str(leaked)
-        ++ ",\"duplicated_external_writes\":" ++ lev_int_str(dup_writes) ++ "}";
-    p1 ++ p2
-};
-
-// --- Pinned Hardware-PMU Scaling Drivers (all return strictly > 0 on valid runs) ---
-lev_bench_lookup_zero_alloc_o1(
-    c: LevCoord, slot_id: int, probe_alpha: int, probe_sig: int,
-) -> int =
-    if slot_id < 0 || slot_id >= c.slot_count { -1 }
-    else if levr_get(c.slot_tombstoned, slot_id, 0) != 0 { -2 }
-    else {
-        local a = levr_get(c.slot_alpha, slot_id, 0);
-        local s = levr_get(c.slot_sig, slot_id, 0);
-        local cp = if a == probe_alpha && s == probe_sig {
-            lev_cp_alpha_cutoff()
-        } else if s == probe_sig {
-            lev_cp_body_cutoff()
-        } else { lev_cp_iface_cone() };
-        levr_get(c.slot_ver, slot_id, 0) * 10 + cp + c.live_epoch
-    };
-
-lev_bench_swap_sync_o1(c: LevCoord, slot_id: int, new_alpha: int) -> int = {
-    local sig0 = levr_get(c.slot_sig, slot_id, 1000);
-    local empty: [int] = [];
-    local req = LevPatchReq(
-        slot_id: slot_id, new_alpha: new_alpha, new_sig: sig0, new_mul: 5, new_add: 7,
-        req_caps: lev_cap_live_patch(),
-        zir: fzir_build_affine_fn(5, 7, lev_cap_live_patch()),
-        uses_secret: false, is_untrusted: false, writes_ext: false, force_native: true,
-        dirty_roots: empty, new_root_hash: 9999, capture_changed: false,
-    );
-    local out = lev_patch_wave(c, req, lev_idle_stack());
-    if !out.ok || out.checkpoint != lev_cp_body_cutoff() || out.recompiled_count != 1
-        || out.callers_recompiled != 0 || out.retired_code_pages != 0
-    { -1 } else { out.slot_version * 100 + out.values_reused_o1 + 1 }
-};
-
-lev_bench_iface_cone_o1(c: LevCoord, slot_id: int) -> int = {
-    local sig0 = levr_get(c.slot_sig, slot_id, 1000);
-    local empty: [int] = [];
-    local req = LevPatchReq(
-        slot_id: slot_id, new_alpha: 88001 + slot_id, new_sig: sig0 + 1, new_mul: 5, new_add: 7,
-        req_caps: lev_cap_live_patch(),
-        zir: fzir_build_affine_fn(5, 7, lev_cap_live_patch()),
-        uses_secret: false, is_untrusted: false, writes_ext: false, force_native: true,
-        dirty_roots: empty, new_root_hash: 9998, capture_changed: false,
-    );
-    local out = lev_patch_wave(c, req, lev_idle_stack());
-    if !out.ok || out.checkpoint != lev_cp_iface_cone() || out.recompiled_count != 2
-        || out.callers_recompiled != 1 || out.retired_code_pages != 0
-    { -1 } else { out.slot_version * 100 + out.values_reused_o1 + 1 }
-};
-
-lev_bench_multiwave_linear(c0: LevCoord) -> int = {
-    local groups = c0.slot_count div 4;
-    local empty: [int] = [];
-    local st = loop g {
-        while g < groups;
-        initial cur = c0;
-        initial acc = 1;
-        local base = g * 4;
-        local req = LevPatchReq(
-            slot_id: base, new_alpha: 90000 + g, new_sig: 80000 + g, new_mul: 3, new_add: g + 1,
-            req_caps: lev_cap_live_patch(),
-            zir: fzir_build_affine_fn(3, g + 1, lev_cap_live_patch()),
-            uses_secret: false, is_untrusted: false, writes_ext: false, force_native: true,
-            dirty_roots: empty, new_root_hash: 7000 + g, capture_changed: false,
-        );
-        local po = lev_patch_wave(cur, req, lev_idle_stack());
-        local inv = lev_invoke_slot(po.coord, base, 5);
-        cur' = inv.coord;
-        acc' = if po.ok && inv.ok && po.checkpoint == lev_cp_iface_cone()
-            && po.recompiled_count == 2 && po.retired_code_pages == 0 && acc > 0
-        {
-            ((acc + inv.value + po.recompiled_count) mod 1000000007) + 1
-        } else { -1 };
-    };
-    if st.acc > 0 && st.cur.retired_code_pages == 0 { st.acc } else { -1 }
-};
-
-lev_bench_linear_scan_neg(c: LevCoord) -> int = loop i {
-    while i < c.slot_count;
-    initial acc = 1;
-    local v = levr_get(c.slot_ver, i, 0) + levr_get(c.slot_alpha, i, 0);
-    acc' = ((acc + v) mod 1000000007) + 1;
-}.acc;
+  c: LevCoord,
+  last_cp: int,
+  last_tier: int,
+  last_rec: int,
+  dup_writes: int,
+) -> Utf8String {
+  leaked = lev_verify_conservation(c);
+  ok = leaked == 0 && c.retired_code_pages == 0 && dup_writes == 0;
+  p1 = "{\"schema\":\"zed.live_evolve.verify.v1\",\"ok\":"
+    ++ lev_bool_str(ok)
+    ++ ",\"waves_completed\":"
+    ++ lev_int_str(c.waves_completed)
+    ++ ",\"checkpoint\":\""
+    ++ lev_checkpoint_name(last_cp)
+    ++ "\",\"tier\":"
+    ++ lev_int_str(last_tier)
+    ++ ",\"recovery_tier\":\""
+    ++ lev_recovery_name(last_rec)
+    ++ "\",\"idempotent_tier2_promotions\":"
+    ++ lev_int_str(c.idemp_promotions)
+    ++ ",\"alpha_cutoffs\":"
+    ++ lev_int_str(c.alpha_cutoffs)
+    ++ ",\"body_cutoffs\":"
+    ++ lev_int_str(c.body_cutoffs);
+  p2 = ",\"iface_cones\":"
+    ++ lev_int_str(c.iface_cones)
+    ++ ",\"promotions\":"
+    ++ lev_int_str(c.promotions)
+    ++ ",\"retired_code_pages\":"
+    ++ lev_int_str(c.retired_code_pages)
+    ++ ",\"reclaimed_code_pages\":"
+    ++ lev_int_str(c.reclaimed_code_pages)
+    ++ ",\"live_objects\":"
+    ++ lev_int_str(c.live_objects_total)
+    ++ ",\"live_handles\":"
+    ++ lev_int_str(c.live_handles_total)
+    ++ ",\"leaked_objects\":"
+    ++ lev_int_str(leaked)
+    ++ ",\"duplicated_external_writes\":"
+    ++ lev_int_str(dup_writes)
+    ++ "}";
+  p1 ++ p2
+}

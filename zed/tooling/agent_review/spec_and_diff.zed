@@ -208,7 +208,11 @@ local collect_module_set(spec: ModuleSpec, field_kind: int[0..=4]) -> [Utf8Strin
           3 -> f.assumptions,
           4 -> f.bug_markers,
         };
-        acc' = acc.concat(xs);
+        acc' = loop j {
+          initial .out = acc;
+          while j < xs.len;
+          out' = out.push(xs[j] else #outOfBounds -> "");
+        }.out;
       },
     };
   }.acc;

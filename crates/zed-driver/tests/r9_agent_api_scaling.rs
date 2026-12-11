@@ -25,7 +25,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, compile_source};
+use zed_driver::{CompileConfig, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -68,12 +68,12 @@ impl Drop for SnapPairFixture {
 
 const BENCH_WRAPPERS: &str = r#"
 bench_build_snap(n: int) -> UnitSnapshot = {
-    local count = if n < 1 { 1 } else { n };
-    local lp = loop i {
+    count = if n < 1 { 1 } else { n };
+    lp = loop i {
         while i < count;
-        initial ids: [int] = [];
-        initial sigs: [int] = [];
-        initial bodies: [int] = [];
+        initial .ids: [int] = [];
+        initial .sigs: [int] = [];
+        initial .bodies: [int] = [];
         ids' = ids.push(i);
         sigs' = sigs.push(i * 17 + 3);
         bodies' = bodies.push(i * 31 + 7);
@@ -107,7 +107,12 @@ fn compile_harness() -> Result<AgentBenchHarness, Box<dyn Error>> {
     let mcp_src = fs::read_to_string(root.join("zed/tooling/agent_api/mcp_stdio.zed"))?;
     let sdiff_src = fs::read_to_string(root.join("zed/tooling/agent_api/semantic_diff.zed"))?;
     let src = format!("{rep_src}\n\n{mcp_src}\n\n{sdiff_src}\n\n{BENCH_WRAPPERS}\n");
-    let mut unit = compile_source("r9_agent_bench.zed", &src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "r9_agent_bench.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",

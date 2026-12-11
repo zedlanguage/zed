@@ -15,9 +15,10 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, check_scaling,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+use zed_syntax::SyntaxMode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -53,10 +54,11 @@ impl CompiledPlaygroundJit {
             root.join("zed/tooling/reactive_playground.zed"),
         )?);
         let src = format!("{prof}\n\n{pg}\n\nmain() -> int = pg_self_check();\n");
-        let unit = compile_source(
+        let unit = compile_source_with_mode(
             "r9_docs_live_runner_scaling.zed",
             &src,
             CompileConfig::default(),
+            SyntaxMode::DotAssign,
         )?;
         assert!(!unit.has_errors(), "compile errors in reactive_playground");
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;

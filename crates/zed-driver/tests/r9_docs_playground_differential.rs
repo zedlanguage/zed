@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source_with_mode};
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext};
+use zed_syntax::SyntaxMode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -259,31 +260,36 @@ diff_run_dag(
     flags: Vec(int), ce: Vec(int), sv: Vec(int), dk: Vec(int), mt: Vec(int),
     wroot: int, w0: int, w1: int, w2: int,
 ) -> Vec(int) {
-    local s0 = pg_init_state(prof, true, ops, a0, a1, imm, flags, ce, sv, dk, mt);
-    local init_err = loop i { while i < s0.n; initial e = 0; e' = if e != 0 || pg_get(s0.errs, i, 0) != 0 { 1 } else { 0 }; }.e;
+    s0 = pg_init_state(prof, true, ops, a0, a1, imm, flags, ce, sv, dk, mt);
+    init_err = loop i { while i < s0.n; initial .e = 0; e' = if e != 0 || pg_get(s0.errs, i, 0) != 0 { 1 } else { 0 }; }.e;
     if s0.status != 0 || init_err != 0 {
         [-1]
     } else {
-        local ws = [w0, w1, w2];
-        local run = loop k {
+        ws = [w0, w1, w2];
+        run = loop k {
             while k < 3;
             initial cur = s0;
-            initial out: Vec(int) = [];
-            local nxt = pg_eval_wave(cur, wroot, pg_get(ws, k, 0));
-            local has_e = loop j { while j < nxt.n; initial e = 0; e' = if e != 0 || pg_get(nxt.errs, j, 0) != 0 { 1 } else { 0 }; }.e;
+            initial .out: Vec(int) = [];
+            nxt = pg_eval_wave(cur, wroot, pg_get(ws, k, 0));
+            has_e = loop j { while j < nxt.n; initial .e = 0; e' = if e != 0 || pg_get(nxt.errs, j, 0) != 0 { 1 } else { 0 }; }.e;
             out' = out.push(has_e).push(pg_get(nxt.values, nxt.n - 1, 0)).push(nxt.last_eval_count).push(nxt.last_cutoff_hits);
             // Roll back on #divByZero to stay aligned with JS atomic rollback for the next wave.
             cur' = if has_e != 0 { cur } else { nxt };
         };
-        local base = [0, pg_get(s0.values, s0.n - 1, 0), s0.n];
-        local with_acts = loop i { while i < s0.n; initial b = base; b' = b.push(pg_get(s0.actions, i, -1)); }.b;
-        loop i { while i < run.out.len; initial b = with_acts; b' = b.push(pg_get(run.out, i, 0)); }.b
+        base = [0, pg_get(s0.values, s0.n - 1, 0), s0.n];
+        with_acts = loop i { while i < s0.n; initial .b = base; b' = b.push(pg_get(s0.actions, i, -1)); }.b;
+        loop i { while i < run.out.len; initial .b = with_acts; b' = b.push(pg_get(run.out, i, 0)); }.b
     }
 }
 main() -> int = 0;
 "#;
     let src = format!("{prof}\n{pg}\n{driver}");
-    let unit = compile_source("r9_docs_pg_diff.zed", &src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "r9_docs_pg_diff.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "{}",

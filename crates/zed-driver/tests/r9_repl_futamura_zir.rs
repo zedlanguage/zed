@@ -17,9 +17,10 @@ use zed_codegen::{
     link_executable,
 };
 use zed_driver::{
-    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig, compile_source,
-    inspect_elf64, run_jit, verify_differential,
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig,
+    compile_source_with_mode, inspect_elf64, run_jit, verify_differential_with_mode,
 };
+use zed_syntax::SyntaxMode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -58,9 +59,12 @@ fn assemble_wpc_stack() -> Result<String, Box<dyn Error>> {
     for rel in [
         "repl.zed",
         "repl/futamura_parse.zed",
+        "repl/futamura_parse_expr.zed",
         "repl/futamura_zir.zed",
+        "repl/futamura_zir_wx.zed",
         "repl/futamura_native.zed",
         "repl/futamura.zed",
+        "repl/futamura_redef.zed",
         "repl/futamura_dispatch.zed",
     ] {
         out.push_str(&read_tooling(rel)?);
@@ -75,7 +79,7 @@ fn zed_bytes(s: &str) -> String {
 }
 
 fn run_jit_canon(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "[{tag}] {}",
@@ -87,7 +91,7 @@ fn run_jit_canon(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn assert_4way_elf(tag: &str, src: &str, expected: &str) -> TestRes {
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "[{tag}] {}",
@@ -95,7 +99,8 @@ fn assert_4way_elf(tag: &str, src: &str, expected: &str) -> TestRes {
     );
     let jit_out = run_jit(&unit, &RunConfig::default(), None)?;
     assert!(jit_out.live_objects == 0 && jit_out.canonical == expected);
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         rep.kernel_canonical == expected
             && rep.jit_pre_pe_canonical == expected
@@ -153,22 +158,22 @@ fn r9_repl_futamura_zir_newp1_3_derived_rc_dups() -> TestRes {
     let driver = format!(
         r#"
 main() -> (bool, bool, bool, bool) = {{
-    local ops = [1, 4, 12]; local aa = [0, 0, 1]; local ab = [0, 0, 0];
-    local ah = fzir_compute_alpha_hash(ops, aa, ab, 1, 1);
-    local bad_m = FzirModule(
+    ops = [1, 4, 12]; aa = [0, 0, 1]; ab = [0, 0, 0];
+    ah = fzir_compute_alpha_hash(ops, aa, ab, 1, 1);
+    bad_m = FzirModule(
         ops: ops, arg_a: aa, arg_b: ab, param_count: 1, ret_ty: 1, sig_hash: 101, alpha_hash: ah,
         required_caps: 0, taint_level: 0, reads_secret: false, cryptosafe: false,
         rc_allocs: 3, rc_dups: 0, rc_drops: 2, rc_live_out: 1,
         node_ranks: [0, 1, 2], rank_from: [0, 0, 1], rank_to: [1, 1, 2], verified: false,
     );
-    local good_m = bad_m with {{ rc_dups = 1, rc_drops = 3 }};
-    local rej_bad = match fzir_verify_module(bad_m, 768) {{ #invalidZir -> true, _ -> false }};
-    local acc_good = match fzir_verify_module(good_m, 768) {{ true -> true, _ -> false }};
-    local parsed_ok = match fparse_compile_source({sq}, 0, 0, false) {{
+    good_m = bad_m with {{ rc_dups = 1, rc_drops = 3 }};
+    rej_bad = match fzir_verify_module(bad_m, 768) {{ #invalidZir -> true, _ -> false }};
+    acc_good = match fzir_verify_module(good_m, 768) {{ true -> true, _ -> false }};
+    parsed_ok = match fparse_compile_source({sq}, 0, 0, false) {{
         #invalidZir -> false,
         pkt -> match fzir_verify_module(fzir_from_packet(pkt), 768) {{ true -> true, _ -> false }},
     }};
-    local affine_ok = match fzir_verify_module(fzir_build_affine_fn(3, 2, 0), 768) {{ true -> true, _ -> false }};
+    affine_ok = match fzir_verify_module(fzir_build_affine_fn(3, 2, 0), 768) {{ true -> true, _ -> false }};
     (rej_bad, acc_good, parsed_ok, affine_ok)
 }};
 "#
@@ -187,10 +192,10 @@ fn r9_repl_futamura_zir_p1_2_independent_parity_and_mutation_control() -> TestRe
     let driver = format!(
         r#"
 main() -> (bool, int) = {{
-    local mis = match fzir_check_four_mode_parity_src({fn_src}, fzir_build_affine_fn(6, 7, 0), 6, 768) {{
+    mis = match fzir_check_four_mode_parity_src({fn_src}, fzir_build_affine_fn(6, 7, 0), 6, 768) {{
         #parityMismatch -> true, _ -> false,
     }};
-    local ok_val = match fzir_check_four_mode_parity_src({fn_src}, fzir_build_affine_fn(6, 6, 0), 6, 768) {{
+    ok_val = match fzir_check_four_mode_parity_src({fn_src}, fzir_build_affine_fn(6, 6, 0), 6, 768) {{
         #invalidZir -> -1, #capDenied -> -2, #divByZero -> -3, #parityMismatch -> -4,
         v -> if v.agreed {{ v.val }} else {{ -5 }},
     }};
@@ -238,22 +243,22 @@ local un_rf(r: ReplFutOut | #invalidScript | #unknownCommand | #missingArg | #in
         | #divByZero | #parityMismatch | #emptyHistory) -> fdisp_ok(fb, -1, 0, -999, 0);
 
 main() -> (bool, int, int, bool) = {{
-    local s0 = match rfut_session_new(8, 1, 0, 768) {{ #invalidConfig -> rfut_dummy_sess(), st -> st }};
-    local o_def = un_rf(repl_exec_futamura(s0, 0, {c_redef}), s0);
-    local o_ev1 = un_rf(repl_exec_futamura(o_def.session, 0, {c_eval}), o_def.session);
-    local o_cmp = un_rf(repl_exec_futamura(o_ev1.session, 0, {c_comp}), o_ev1.session);
-    local o_ev2 = un_rf(repl_exec_futamura(o_cmp.session, 0, {c_eval}), o_cmp.session);
-    local o_mi = un_rf(repl_exec_futamura(o_ev2.session, 0, {c_mode_i}), o_ev2.session);
-    local o_ma = un_rf(repl_exec_futamura(o_mi.session, 0, {c_mode_a}), o_mi.session);
-    local o_zr = un_rf(repl_exec_futamura(o_ma.session, 0, {c_zir}), o_ma.session);
-    local o_pr = un_rf(repl_exec_futamura(o_zr.session, 0, {c_par}), o_zr.session);
+    s0 = match rfut_session_new(8, 1, 0, 768) {{ #invalidConfig -> rfut_dummy_sess(), st -> st }};
+    o_def = un_rf(repl_exec_futamura(s0, 0, {c_redef}), s0);
+    o_ev1 = un_rf(repl_exec_futamura(o_def.session, 0, {c_eval}), o_def.session);
+    o_cmp = un_rf(repl_exec_futamura(o_ev1.session, 0, {c_comp}), o_ev1.session);
+    o_ev2 = un_rf(repl_exec_futamura(o_cmp.session, 0, {c_eval}), o_cmp.session);
+    o_mi = un_rf(repl_exec_futamura(o_ev2.session, 0, {c_mode_i}), o_ev2.session);
+    o_ma = un_rf(repl_exec_futamura(o_mi.session, 0, {c_mode_a}), o_mi.session);
+    o_zr = un_rf(repl_exec_futamura(o_ma.session, 0, {c_zir}), o_ma.session);
+    o_pr = un_rf(repl_exec_futamura(o_zr.session, 0, {c_par}), o_zr.session);
     // Redefine slot 0 then undo via repl_exec_futamura.
-    local o_r2 = un_rf(repl_exec_futamura(o_pr.session, 0, {c_redef}), o_pr.session);
-    local o_u_empty = match repl_exec_futamura(o_r2.session, 0, {c_undo}) {{ #emptyHistory -> true, _ -> false }};
-    local undo_denied = match repl_dispatch_futamura_command({c_undo}, 256, -999, 1, 0, false, 0) {{
+    o_r2 = un_rf(repl_exec_futamura(o_pr.session, 0, {c_redef}), o_pr.session);
+    o_u_empty = match repl_exec_futamura(o_r2.session, 0, {c_undo}) {{ #emptyHistory -> true, _ -> false }};
+    undo_denied = match repl_dispatch_futamura_command({c_undo}, 256, -999, 1, 0, false, 0) {{
         #capDenied -> true, _ -> false,
     }};
-    local ok = o_def.reply.status == 0 && o_ev1.reply.val == 48 && o_cmp.reply.status == 0
+    ok = o_def.reply.status == 0 && o_ev1.reply.val == 48 && o_cmp.reply.status == 0
         && o_ev2.reply.val == 48 && o_mi.session.exec_mode == 1 && o_ma.session.exec_mode == 0
         && o_zr.reply.status == 0 && o_zr.reply.val > 0 && o_pr.reply.val == 42
         && o_u_empty && undo_denied && rfut_verify_reconciled(o_r2.session);

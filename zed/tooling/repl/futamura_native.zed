@@ -3,265 +3,308 @@
 // directly without calling `fz_eval_ops`.
 
 /// Converts a parsed `FparseZirPacket` into an unverified `FzirModule` ready for `fzir_verify_module`.
-fzir_from_packet(p: FparseZirPacket) -> FzirModule =
-    FzirModule(
-        ops: p.ops, arg_a: p.arg_a, arg_b: p.arg_b, param_count: p.param_count, ret_ty: p.ret_ty,
-        sig_hash: p.sig_hash, alpha_hash: p.alpha_hash, required_caps: p.required_caps,
-        taint_level: p.taint_level, reads_secret: p.reads_secret, cryptosafe: p.cryptosafe,
-        rc_allocs: p.rc_allocs, rc_dups: p.rc_dups, rc_drops: p.rc_drops, rc_live_out: p.rc_live_out,
-        node_ranks: p.node_ranks, rank_from: p.rank_from, rank_to: p.rank_to, verified: false,
-    );
+fzir_from_packet(p: FparseZirPacket) -> FzirModule = FzirModule(
+  ops: p.ops,
+  arg_a: p.arg_a,
+  arg_b: p.arg_b,
+  param_count: p.param_count,
+  ret_ty: p.ret_ty,
+  sig_hash: p.sig_hash,
+  alpha_hash: p.alpha_hash,
+  required_caps: p.required_caps,
+  taint_level: p.taint_level,
+  reads_secret: p.reads_secret,
+  cryptosafe: p.cryptosafe,
+  rc_allocs: p.rc_allocs,
+  rc_dups: p.rc_dups,
+  rc_drops: p.rc_drops,
+  rc_live_out: p.rc_live_out,
+  node_ranks: p.node_ranks,
+  rank_from: p.rank_from,
+  rank_to: p.rank_to,
+  verified: false,
+);
 
-local fzn_reg(v: Vec(int), idx: int) -> int =
-    if idx < 0 || idx >= v.len { 0 } else { v[idx] else #outOfBounds -> 0 };
+local fzn_reg(v: Vec(int), idx: int) -> int = if idx < 0 || idx >= v.len { 0 } else {
+  v[idx] else #outOfBounds -> 0
+};
 
-local fzn_step_lo(
-    nop: int, a: int, b: int, arg0: int,
-    reg_lo: Vec(int), tr_ok: bool,
-) -> int =
-    if !tr_ok {
-        0
-    } else {
-        local va = fzn_reg(reg_lo, a);
-        local vb = fzn_reg(reg_lo, b);
-        match nop {
-            100 -> a,
-            101 -> arg0,
-            102 -> va + vb,
-            103 -> va - vb,
-            104 -> va * vb,
-            105 -> (va div vb) else #divByZero -> 0,
-            106 -> (va mod vb) else #divByZero -> 0,
-            107 -> if va == vb { 1 } else { 0 },
-            108 -> if va < vb { 1 } else { 0 },
-            109 -> if va != 0 {
-                fzn_reg(reg_lo, b div 4096)
-            } else { fzn_reg(reg_lo, b mod 4096) },
-            110 -> a,
-            111 -> va,
-            112 -> va,
-            _ -> 0,
-        }
-    };
+local fzn_step_lo(nop: int, a: int, b: int, arg0: int, reg_lo: Vec(int), tr_ok: bool) -> int = if !tr_ok {
+  0
+} else {
+  va = fzn_reg(reg_lo, a);
+  vb = fzn_reg(reg_lo, b);
+  match nop {
+    100 -> a,
+    101 -> arg0,
+    102 -> va + vb,
+    103 -> va - vb,
+    104 -> va * vb,
+    105 -> va div vb else #divByZero -> 0,
+    106 -> va mod vb else #divByZero -> 0,
+    107 -> if va == vb then 1 else 0,
+    108 -> if va < vb then 1 else 0,
+    109 -> if va != 0 then fzn_reg(reg_lo, b div 4096) else fzn_reg(reg_lo, b mod 4096),
+    110 -> a,
+    111 -> va,
+    112 -> va,
+    _ -> 0,
+  }
+};
 
 local fzn_step_hi(
-    nop: int, a: int, b: int, reg_lo: Vec(int), reg_hi: Vec(int), tr_ok: bool,
-) -> int =
-    if !tr_ok {
-        0
-    } else {
-        local va = fzn_reg(reg_lo, a);
-        local ha = fzn_reg(reg_hi, a);
-        match nop {
-            109 -> if va != 0 {
-                fzn_reg(reg_hi, b div 4096)
-            } else { fzn_reg(reg_hi, b mod 4096) },
-            110 -> b,
-            111 -> if ha >= 2147483648 { ha - 2147483648 } else { ha + 2147483648 },
-            112 -> ha,
-            _ -> 0,
-        }
-    };
-
-local fzn_step_trap(nop: int, a: int, b: int, reg_lo: Vec(int), reg_tr: Vec(int)) -> int = {
-    local ta = fzn_reg(reg_tr, a);
-    local tb = fzn_reg(reg_tr, b);
-    local vb = fzn_reg(reg_lo, b);
-    match nop {
-        100 -> 0,
-        101 -> 0,
-        110 -> 0,
-        105 -> if ta != 0 || tb != 0 || vb == 0 { 1 } else { 0 },
-        106 -> if ta != 0 || tb != 0 || vb == 0 { 1 } else { 0 },
-        109 -> if ta != 0 { 1 }
-            else if fzn_reg(reg_lo, a) != 0 { fzn_reg(reg_tr, b div 4096) }
-            else { fzn_reg(reg_tr, b mod 4096) },
-        111 -> ta,
-        112 -> ta,
-        _ -> if ta != 0 || tb != 0 { 1 } else { 0 },
-    }
+  nop: int,
+  a: int,
+  b: int,
+  reg_lo: Vec(int),
+  reg_hi: Vec(int),
+  tr_ok: bool,
+) -> int = if !tr_ok { 0 } else {
+  va = fzn_reg(reg_lo, a);
+  ha = fzn_reg(reg_hi, a);
+  match nop {
+    109 -> if va != 0 then fzn_reg(reg_hi, b div 4096) else fzn_reg(reg_hi, b mod 4096),
+    110 -> b,
+    111 -> if ha >= 2147483648 then ha - 2147483648 else ha + 2147483648,
+    112 -> ha,
+    _ -> 0,
+  }
 };
+
+local fzn_step_trap(nop: int, a: int, b: int, reg_lo: Vec(int), reg_tr: Vec(int)) -> int {
+  ta = fzn_reg(reg_tr, a);
+  tb = fzn_reg(reg_tr, b);
+  vb = fzn_reg(reg_lo, b);
+  match nop {
+    100 -> 0,
+    101 -> 0,
+    110 -> 0,
+    105 -> if ta != 0 || tb != 0 || vb == 0 then 1 else 0,
+    106 -> if ta != 0 || tb != 0 || vb == 0 then 1 else 0,
+    109 -> if ta != 0 { 1 } else if fzn_reg(reg_lo, a) != 0 { fzn_reg(reg_tr, b div 4096) } else {
+      fzn_reg(reg_tr, b mod 4096)
+    },
+    111 -> ta,
+    112 -> ta,
+    _ -> if ta != 0 || tb != 0 then 1 else 0,
+  }
+}
 
 struct FznExecIn { page: FzirWxPage, arg0: int, mode_tag: int }
 
 local fzn_exec_body(inp: FznExecIn) -> FzirEvalOut | #invalidZir | #divByZero {
-    local page = inp.page;
-    if page.state != fzir_wx_rx_sealed() || page.code_checksum != fzir_wx_page_checksum(page) {
-        #invalidZir
-    } else {
-        local empty: Vec(int) = [];
-        local st = loop ip {
-            while ip < page.code_ops.len;
-            initial reg_lo = empty;
-            initial reg_hi = empty;
-            initial reg_tr = empty;
-            initial bad = false;
-            initial out_lo = 0;
-            initial out_hi = 0;
-            initial out_tr = 0;
-            local nop = fzn_reg(page.code_ops, ip);
-            local a = fzn_reg(page.code_a, ip);
-            local b = fzn_reg(page.code_b, ip);
-            local ntr = fzn_step_trap(nop, a, b, reg_lo, reg_tr);
-            local vlo = fzn_step_lo(nop, a, b, inp.arg0, reg_lo, ntr == 0);
-            local vhi = fzn_step_hi(nop, a, b, reg_lo, reg_hi, ntr == 0);
-            bad' = bad || nop < 100 || nop > 112;
-            reg_lo' = reg_lo.push(vlo);
-            reg_hi' = reg_hi.push(vhi);
-            reg_tr' = reg_tr.push(ntr);
-            out_lo' = if nop == 112 { vlo } else { out_lo };
-            out_hi' = if nop == 112 { vhi } else { out_hi };
-            out_tr' = if nop == 112 { ntr } else { out_tr };
-        };
-        if st.bad { #invalidZir }
-        else if st.out_tr != 0 { #divByZero }
-        else {
-            FzirEvalOut(
-                val: st.out_lo, val_hi: st.out_hi, ty_tag: page.ret_ty,
-                exec_mode: inp.mode_tag, live_objects: 0, steps: page.code_ops.len,
-            )
-        }
+  page = inp.page;
+  if page.state != fzir_wx_rx_sealed() || page.code_checksum != fzir_wx_page_checksum(page) {
+    #invalidZir
+  } else {
+    empty: Vec(int) = [];
+    st = loop ip {
+      while ip < page.code_ops.len;
+      initial .reg_lo = empty;
+      initial .reg_hi = empty;
+      initial .reg_tr = empty;
+      initial .bad = false;
+      initial .out_lo = 0;
+      initial .out_hi = 0;
+      initial .out_tr = 0;
+      nop = fzn_reg(page.code_ops, ip);
+      a = fzn_reg(page.code_a, ip);
+      b = fzn_reg(page.code_b, ip);
+      ntr = fzn_step_trap(nop, a, b, reg_lo, reg_tr);
+      vlo = fzn_step_lo(nop, a, b, inp.arg0, reg_lo, ntr == 0);
+      vhi = fzn_step_hi(nop, a, b, reg_lo, reg_hi, ntr == 0);
+      bad' = bad || nop < 100 || nop > 112;
+      reg_lo' = reg_lo.push(vlo);
+      reg_hi' = reg_hi.push(vhi);
+      reg_tr' = reg_tr.push(ntr);
+      out_lo' = if nop == 112 then vlo else out_lo;
+      out_hi' = if nop == 112 then vhi else out_hi;
+      out_tr' = if nop == 112 then ntr else out_tr;
+    };
+    if st.bad { #invalidZir } else if st.out_tr != 0 { #divByZero } else {
+      FzirEvalOut(
+        val: st.out_lo,
+        val_hi: st.out_hi,
+        ty_tag: page.ret_ty,
+        exec_mode: inp.mode_tag,
+        live_objects: 0,
+        steps: page.code_ops.len,
+      )
     }
+  }
 }
 
 /// Executes a sealed RX `FzirWxPage` on `arg0` after verifying capability subset and checksum.
-fzn_exec_page(
-    page: FzirWxPage,
-    arg0: int,
-    granted_caps: int,
-    mode_tag: int,
-) -> FzirEvalOut | #invalidZir | #capDenied | #divByZero =
-    if !fzir_cap_subset(page.required_caps, granted_caps) { #capDenied }
-    else { fzn_exec_body(FznExecIn(page: page, arg0: arg0, mode_tag: mode_tag)) };
+fzn_exec_page(page: FzirWxPage, arg0: int, granted_caps: int, mode_tag: int) -> FzirEvalOut
+  | #invalidZir
+  | #capDenied
+  | #divByZero = if !fzir_cap_subset(page.required_caps, granted_caps) then #capDenied else fzn_exec_body(
+  FznExecIn(page:, arg0:, mode_tag:),
+);
 
-struct FznParityIn {
-    src: Bytes, start_p: int, end_p: int, m3: FzirModule, arg0: int, granted_caps: int,
-}
+struct FznParityIn { src: Bytes, start_p: int, end_p: int, m3: FzirModule, arg0: int, granted_caps: int }
 
-local fzn_parity_body(
-    inp: FznParityIn,
-) -> FzirParityVerdict | #invalidZir | #capDenied | #divByZero | #parityMismatch {
-    local m3 = inp.m3;
-    match fparse_compile_source_range(
-        inp.src, inp.start_p, inp.end_p, m3.required_caps, m3.taint_level, m3.cryptosafe,
-    ) {
+local fzn_parity_body(inp: FznParityIn) -> FzirParityVerdict
+  | #invalidZir
+  | #capDenied
+  | #divByZero
+  | #parityMismatch {
+  m3 = inp.m3;
+  match fparse_compile_source_range(
+    inp.src,
+    inp.start_p,
+    inp.end_p,
+    m3.required_caps,
+    m3.taint_level,
+    m3.cryptosafe,
+  ) {
+    #invalidZir -> #invalidZir,
+    pkt -> {
+      m1 = fzir_from_packet(pkt);
+      match fzir_eval_zir(m1, inp.arg0, inp.granted_caps, 1) {
         #invalidZir -> #invalidZir,
-        pkt -> {
-            local m1 = fzir_from_packet(pkt);
-            match fzir_eval_zir(m1, inp.arg0, inp.granted_caps, 1) {
-                #invalidZir -> #invalidZir, #capDenied -> #capDenied, #divByZero -> #divByZero,
-                o1 -> match fzir_lower_to_wx_page(m1, 1, 0, 1, 1, inp.granted_caps) {
-                    #invalidZir -> #invalidZir, #capDenied -> #capDenied,
-                    p2 -> match fzn_exec_page(p2, inp.arg0, inp.granted_caps, 2) {
-                        #invalidZir -> #invalidZir, #capDenied -> #capDenied,
-                        #divByZero -> #divByZero,
-                        o2 -> match fzir_eval_zir(m3, inp.arg0, inp.granted_caps, 3) {
-                            #invalidZir -> #invalidZir, #capDenied -> #capDenied,
-                            #divByZero -> #divByZero,
-                            o3 -> match fzir_lower_to_wx_page(m3, 2, 0, 1, 1, inp.granted_caps) {
-                                #invalidZir -> #invalidZir, #capDenied -> #capDenied,
-                                p4 -> match fzn_exec_page(p4, inp.arg0, inp.granted_caps, 4) {
-                                    #invalidZir -> #invalidZir, #capDenied -> #capDenied,
-                                    #divByZero -> #divByZero,
-                                    o4 -> if o1.val == o2.val && o1.val_hi == o2.val_hi
-                                        && o1.ty_tag == o2.ty_tag && o1.val == o3.val
-                                        && o1.val_hi == o3.val_hi && o1.ty_tag == o3.ty_tag
-                                        && o1.val == o4.val && o1.val_hi == o4.val_hi
-                                        && o1.ty_tag == o4.ty_tag
-                                    {
-                                        FzirParityVerdict(
-                                            agreed: true, val: o1.val, val_hi: o1.val_hi,
-                                            ty_tag: o1.ty_tag, alpha_hash: m1.alpha_hash,
-                                            sig_hash: m1.sig_hash, live_objects: 0,
-                                        )
-                                    } else {
-                                        #parityMismatch
-                                    },
-                                },
-                            },
-                        },
-                    },
+        #capDenied -> #capDenied,
+        #divByZero -> #divByZero,
+        o1 -> match fzir_lower_to_wx_page(m1, 1, 0, 1, 1, inp.granted_caps) {
+          #invalidZir -> #invalidZir,
+          #capDenied -> #capDenied,
+          p2 -> match fzn_exec_page(p2, inp.arg0, inp.granted_caps, 2) {
+            #invalidZir -> #invalidZir,
+            #capDenied -> #capDenied,
+            #divByZero -> #divByZero,
+            o2 -> match fzir_eval_zir(m3, inp.arg0, inp.granted_caps, 3) {
+              #invalidZir -> #invalidZir,
+              #capDenied -> #capDenied,
+              #divByZero -> #divByZero,
+              o3 -> match fzir_lower_to_wx_page(m3, 2, 0, 1, 1, inp.granted_caps) {
+                #invalidZir -> #invalidZir,
+                #capDenied -> #capDenied,
+                p4 -> match fzn_exec_page(p4, inp.arg0, inp.granted_caps, 4) {
+                  #invalidZir -> #invalidZir,
+                  #capDenied -> #capDenied,
+                  #divByZero -> #divByZero,
+                  o4 -> if o1.val == o2.val
+                    && o1.val_hi == o2.val_hi
+                    && o1.ty_tag == o2.ty_tag
+                    && o1.val == o3.val
+                    && o1.val_hi == o3.val_hi
+                    && o1.ty_tag == o3.ty_tag
+                    && o1.val == o4.val
+                    && o1.val_hi == o4.val_hi
+                    && o1.ty_tag == o4.ty_tag {
+                    FzirParityVerdict(
+                      agreed: true,
+                      val: o1.val,
+                      val_hi: o1.val_hi,
+                      ty_tag: o1.ty_tag,
+                      alpha_hash: m1.alpha_hash,
+                      sig_hash: m1.sig_hash,
+                      live_objects: 0,
+                    )
+                  } else { #parityMismatch },
                 },
-            }
+              },
+            },
+          },
         },
-    }
+      }
+    },
+  }
 }
 
 /// Verifies four-mode parity (`M1 == M2 == M3 == M4`) over `src[start_p..end_p)`.
 fzir_check_four_mode_parity_src_range(
-    src: Bytes, start_p: int, end_p: int, m3: FzirModule, arg0: int, granted_caps: int,
-) -> FzirParityVerdict | #invalidZir | #capDenied | #divByZero | #parityMismatch =
-    fzn_parity_body(FznParityIn(
-        src: src, start_p: start_p, end_p: end_p, m3: m3, arg0: arg0, granted_caps: granted_caps,
-    ));
+  src: Bytes,
+  start_p: int,
+  end_p: int,
+  m3: FzirModule,
+  arg0: int,
+  granted_caps: int,
+) -> FzirParityVerdict | #invalidZir | #capDenied | #divByZero | #parityMismatch = fzn_parity_body(
+  FznParityIn(src:, start_p:, end_p:, m3:, arg0:, granted_caps:),
+);
 
-fzir_check_four_mode_parity_src(
-    src: Bytes,
-    m3: FzirModule,
-    arg0: int,
-    granted_caps: int,
-) -> FzirParityVerdict | #invalidZir | #capDenied | #divByZero | #parityMismatch =
-    fzir_check_four_mode_parity_src_range(src, 0, src.len, m3, arg0, granted_caps);
+fzir_check_four_mode_parity_src(src: Bytes, m3: FzirModule, arg0: int, granted_caps: int) -> FzirParityVerdict
+  | #invalidZir
+  | #capDenied
+  | #divByZero
+  | #parityMismatch = fzir_check_four_mode_parity_src_range(src, 0, src.len, m3, arg0, granted_caps);
 
 /// Linear O(N) scaling driver running 4-mode parity across `n` compiled affine source functions.
-fzir_bench_compile_promote_batch(n: int) -> int = {
-    local caps = fzir_cap_eval() + fzir_cap_live_patch();
-    // Pre-built sources: `fn(p) = p * {2,3,5,7} + {1,2,3,4}`.
-    local s0 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 50, 32, 43, 32, 49);
-    local s1 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 51, 32, 43, 32, 50);
-    local s2 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 53, 32, 43, 32, 51);
-    local s3 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 55, 32, 43, 32, 52);
-    loop i {
-        while i < n;
-        initial acc = 1;
-        local k = i mod 4;
-        local src = if k == 0 { s0 } else if k == 1 { s1 } else if k == 2 { s2 } else { s3 };
-        local mk = if k == 0 { 2 } else if k == 1 { 3 } else if k == 2 { 5 } else { 7 };
-        local m3 = fzir_build_affine_fn(mk, k + 1, 0);
-        local dv = match fzir_check_four_mode_parity_src(src, m3, i + 1, caps) {
-            #invalidZir -> 0, #capDenied -> 0, #divByZero -> 0, #parityMismatch -> 0,
-            v -> if v.agreed { v.val } else { 0 },
-        };
-        acc' = ((acc + dv) mod 1000000007) + 1;
-    }.acc
-};
+fzir_bench_compile_promote_batch(n: int) -> int {
+  caps = fzir_cap_eval() + fzir_cap_live_patch();
+  // Pre-built sources: `fn(p) = p * {2,3,5,7} + {1,2,3,4}`.
+  s0 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 50, 32, 43, 32, 49);
+  s1 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 51, 32, 43, 32, 50);
+  s2 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 53, 32, 43, 32, 51);
+  s3 = Bytes(102, 110, 40, 112, 41, 32, 61, 32, 112, 32, 42, 32, 55, 32, 43, 32, 52);
+  loop i {
+    while i < n;
+    initial .acc = 1;
+    k = i mod 4;
+    src = if k == 0 { s0 } else if k == 1 { s1 } else if k == 2 { s2 } else { s3 };
+    mk = if k == 0 { 2 } else if k == 1 { 3 } else if k == 2 { 5 } else { 7 };
+    m3 = fzir_build_affine_fn(mk, k + 1, 0);
+    dv = match fzir_check_four_mode_parity_src(src, m3, i + 1, caps) {
+      #invalidZir -> 0,
+      #capDenied -> 0,
+      #divByZero -> 0,
+      #parityMismatch -> 0,
+      v -> if v.agreed then v.val else 0,
+    };
+    acc' = (acc + dv) mod 1000000007 + 1;
+  }.acc
+}
 
 /// Linear O(N) scaling driver verifying an `n`-op SSA ZIR module via `fzir_verify_module`.
-fzir_bench_verify_linear(n: int) -> int = {
-    local b = loop i {
-        while i < n;
-        initial ops: Vec(int) = [1];
-        initial aa: Vec(int) = [0];
-        initial ab: Vec(int) = [0];
-        initial ranks: Vec(int) = [0];
-        initial rf: Vec(int) = [];
-        initial rt: Vec(int) = [];
-        initial prev = 0;
-        local c = ops.len;
-        local s = c + 1;
-        ops' = ops.push(0).push(2);
-        aa' = aa.push(i + 1).push(prev);
-        ab' = ab.push(0).push(c);
-        ranks' = ranks.push(c).push(s);
-        rf' = rf.push(prev).push(c);
-        rt' = rt.push(s).push(s);
-        prev' = s;
-    };
-    local r = b.ops.len;
-    local ops1 = b.ops.push(12);
-    local aa1 = b.aa.push(b.prev);
-    local ab1 = b.ab.push(0);
-    local ranks1 = b.ranks.push(r);
-    local rf1 = b.rf.push(b.prev);
-    local rt1 = b.rt.push(r);
-    local ah = fzir_compute_alpha_hash(ops1, aa1, ab1, 1, 1);
-    local m = FzirModule(
-        ops: ops1, arg_a: aa1, arg_b: ab1, param_count: 1, ret_ty: 1, sig_hash: 101, alpha_hash: ah,
-        required_caps: 0, taint_level: 0, reads_secret: false, cryptosafe: false,
-        rc_allocs: ops1.len, rc_dups: 0, rc_drops: ops1.len - 1, rc_live_out: 1,
-        node_ranks: ranks1, rank_from: rf1, rank_to: rt1, verified: false,
-    );
-    match fzir_verify_module(m, 768) {
-        #invalidZir -> -1, #capDenied -> -2, ok -> if ok { ops1.len } else { -3 },
-    }
-};
+fzir_bench_verify_linear(n: int) -> int {
+  b = loop i {
+    while i < n;
+    initial .ops: Vec(int) = [1];
+    initial .aa: Vec(int) = [0];
+    initial .ab: Vec(int) = [0];
+    initial .ranks: Vec(int) = [0];
+    initial .rf: Vec(int) = [];
+    initial .rt: Vec(int) = [];
+    initial .prev = 0;
+    c = ops.len;
+    s = c + 1;
+    ops' = ops.push(0).push(2);
+    aa' = aa.push(i + 1).push(prev);
+    ab' = ab.push(0).push(c);
+    ranks' = ranks.push(c).push(s);
+    rf' = rf.push(prev).push(c);
+    rt' = rt.push(s).push(s);
+    prev' = s;
+  };
+  r = b.ops.len;
+  ops1 = b.ops.push(12);
+  aa1 = b.aa.push(b.prev);
+  ab1 = b.ab.push(0);
+  ranks1 = b.ranks.push(r);
+  rf1 = b.rf.push(b.prev);
+  rt1 = b.rt.push(r);
+  ah = fzir_compute_alpha_hash(ops1, aa1, ab1, 1, 1);
+  m = FzirModule(
+    ops: ops1,
+    arg_a: aa1,
+    arg_b: ab1,
+    param_count: 1,
+    ret_ty: 1,
+    sig_hash: 101,
+    alpha_hash: ah,
+    required_caps: 0,
+    taint_level: 0,
+    reads_secret: false,
+    cryptosafe: false,
+    rc_allocs: ops1.len,
+    rc_dups: 0,
+    rc_drops: ops1.len - 1,
+    rc_live_out: 1,
+    node_ranks: ranks1,
+    rank_from: rf1,
+    rank_to: rt1,
+    verified: false,
+  );
+  match fzir_verify_module(m, 768) { #invalidZir -> -1, #capDenied -> -2, ok -> if ok then ops1.len else -3 }
+}

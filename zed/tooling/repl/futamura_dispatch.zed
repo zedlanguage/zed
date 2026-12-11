@@ -1,120 +1,249 @@
-// Live inverse-Futamura REPL command router (`zed/tooling/repl/futamura_dispatch.zed`, `PortCaps = []`).
-// Parses structured commands via `fparse_command` and executes `:mode`, `:zir`, `:eval-zir`,
-// `:compile-zir`, `:parity`, `:redef`, and `:undo` against a live `FutamuraSession`.
+//! Live inverse-Futamura REPL command router and capability-gated command dispatch
+//! (`zed/tooling/repl/futamura_dispatch.zed`, `PortCaps = []`). Parses structured commands via
+//! `fparse_command` and executes `:mode`, `:zir`, `:eval-zir`, `:compile-zir`, `:parity`, `:redef`, and
+//! `:undo` against a live `FutamuraSession`.
 
-struct ReplFutOut {
-    session: FutamuraSession,
-    reply: ReplCommandReply,
+repl_cap_eval() -> int = 256;
+
+repl_cap_live_patch() -> int = 512;
+
+repl_cap_futamura_max() -> int = 1023;
+
+repl_cmd_mode() -> int = 7;
+
+repl_cmd_zir() -> int = 8;
+
+repl_cmd_eval_zir() -> int = 9;
+
+repl_cmd_compile_zir() -> int = 10;
+
+repl_cmd_parity() -> int = 11;
+
+repl_cmd_redef() -> int = 12;
+
+/// Checks 10-bit inverse-Futamura capability subset containment (`req <= granted`).
+repl_cap_subset_futamura(req: int, granted: int) -> bool = if req < 0
+  || req > 1023
+  || granted < 0
+  || granted > 1023 { false } else {
+  loop b {
+    while b < 10;
+    initial .pow2 = 1;
+    initial .ok = true;
+    rb = (req div pow2 else #divByZero -> 0) mod 2;
+    gb = (granted div pow2 else #divByZero -> 0) mod 2;
+    ok' = ok && (rb == 0 || gb == 1);
+    pow2' = pow2 * 2;
+  }.ok
+};
+
+local rf_is_cmd_char(b: int) -> bool = rf_is_id_cont(b) || b == 45;
+
+/// Dispatches inverse-Futamura commands (`:mode`, `:zir`, `:eval-zir`, `:compile-zir`, `:parity`, `:redef`,
+/// `:undo`) with capability enforcement, delegating core commands to `repl_dispatch_command`.
+repl_dispatch_futamura_command(
+  line: Bytes,
+  granted_caps: int,
+  eval_val: int,
+  eval_ty: int,
+  eval_ticks: int,
+  cache_hit: bool,
+  doc_code: int,
+) -> ReplCommandReply | #invalidScript | #unknownCommand | #missingArg | #notFound | #capDenied {
+  if rf_has_nul(line) { #invalidScript } else {
+    s = rf_skip_ws(line, 0);
+    e = rf_trim_end(line, s, line.len);
+    if s >= e || rf_byte(line, s) != 58 {
+      repl_dispatch_command(line, eval_val, eval_ty, eval_ticks, cache_hit, doc_code)
+    } else {
+      ws = s + 1;
+      we = loop {
+        initial .p = ws;
+        while p < e && rf_is_cmd_char(rf_byte(line, p));
+        p' = p + 1;
+      }.p;
+      arg_s = rf_skip_ws(line, we);
+      sep_ok = we == e || rf_is_space(rf_byte(line, we));
+      has_arg = sep_ok && arg_s < e;
+      is_mode = rf_eq_lit(line, ws, we, Bytes(109, 111, 100, 101));
+      is_zir = rf_eq_lit(line, ws, we, Bytes(122, 105, 114));
+      is_eval_zir = rf_eq_lit(line, ws, we, Bytes(101, 118, 97, 108, 45, 122, 105, 114));
+      is_comp_zir = rf_eq_lit(line, ws, we, Bytes(99, 111, 109, 112, 105, 108, 101, 45, 122, 105, 114));
+      is_parity = rf_eq_lit(line, ws, we, Bytes(112, 97, 114, 105, 116, 121));
+      is_redef = rf_eq_lit(line, ws, we, Bytes(114, 101, 100, 101, 102));
+      is_undo = rf_eq_lit(line, ws, we, Bytes(117, 110, 100, 111));
+      if is_undo {
+        if !sep_ok { #invalidScript } else if !repl_cap_subset_futamura(768, granted_caps) {
+          #capDenied
+        } else { rf_reply(3, 6, 0, 4, 0, false, 0) }
+      } else if is_mode || is_zir || is_eval_zir || is_comp_zir || is_parity || is_redef {
+        if !sep_ok { #invalidScript } else if !has_arg { #missingArg } else {
+          mode_auto = is_mode && rf_eq_lit(line, arg_s, e, Bytes(97, 117, 116, 111));
+          mode_interp = is_mode && rf_eq_lit(line, arg_s, e, Bytes(105, 110, 116, 101, 114, 112));
+          mode_jit = is_mode && rf_eq_lit(line, arg_s, e, Bytes(106, 105, 116));
+          if is_mode && !mode_auto && !mode_interp && !mode_jit { #invalidScript } else {
+            req = if mode_jit || is_comp_zir || is_parity || is_redef then 768 else 256;
+            kind = if is_mode { 7 } else if is_zir { 8 } else if is_eval_zir { 9 } else if is_comp_zir {
+              10
+            } else if is_parity { 11 } else { 12 };
+            if !repl_cap_subset_futamura(req, granted_caps) { #capDenied } else {
+              rf_reply(0, kind, eval_val, eval_ty, eval_ticks, cache_hit, 0)
+            }
+          }
+        }
+      } else { repl_dispatch_command(line, eval_val, eval_ty, eval_ticks, cache_hit, doc_code) }
+    }
+  }
 }
 
-local fdisp_ok(s: FutamuraSession, status: int, kind: int, val: int, ty: int) -> ReplFutOut =
-    ReplFutOut(
-        session: s,
-        reply: ReplCommandReply(
-            status: status, cmd_kind: kind, val: val, ty_tag: ty,
-            elapsed_ticks: 0, cache_hit: false, doc_code: 0,
-        ),
-    );
+struct ReplFutOut { session: FutamuraSession, reply: ReplCommandReply }
 
-local fdisp_exec_redef(
-    s: FutamuraSession, slot_id: int, line: Bytes, a_s: int, a_e: int,
-) -> ReplFutOut | #invalidSlot | #fnRemoved | #capDenied | #invalidZir | #invalidConfig {
-    match fparse_compile_source_range(line, a_s, a_e, 0, 0, false) {
-        #invalidZir -> #invalidZir,
-        pkt -> {
-            local m = fzir_from_packet(pkt);
-            local sl = rfut_get_slot(s, slot_id);
-            if sl.defined && !sl.tombstoned {
-                match rfut_redef_zir(s, slot_id, m) {
-                    #invalidSlot -> #invalidSlot, #fnRemoved -> #fnRemoved,
-                    #capDenied -> #capDenied, #invalidZir -> #invalidZir,
-                    out -> fdisp_ok(out.session, 0, 12, out.checkpoint, m.ret_ty),
-                }
-            } else {
-                match rfut_define_zir(s, slot_id, m) {
-                    #invalidSlot -> #invalidSlot, #invalidZir -> #invalidZir,
-                    #invalidConfig -> #invalidConfig, #capDenied -> #capDenied,
-                    s1 -> fdisp_ok(s1, 0, 12, 4, m.ret_ty),
-                }
-            }
-        },
-    }
+local fdisp_ok(s: FutamuraSession, status: int, kind: int, val: int, ty: int) -> ReplFutOut = ReplFutOut(
+  session: s,
+  reply: ReplCommandReply(
+    status:,
+    cmd_kind: kind,
+    val:,
+    ty_tag: ty,
+    elapsed_ticks: 0,
+    cache_hit: false,
+    doc_code: 0,
+  ),
+);
+
+local fdisp_exec_redef(s: FutamuraSession, slot_id: int, line: Bytes, a_s: int, a_e: int) -> ReplFutOut
+  | #invalidSlot
+  | #fnRemoved
+  | #capDenied
+  | #invalidZir
+  | #invalidConfig {
+  match fparse_compile_source_range(line, a_s, a_e, 0, 0, false) {
+    #invalidZir -> #invalidZir,
+    pkt -> {
+      m = fzir_from_packet(pkt);
+      sl = rfut_get_slot(s, slot_id);
+      if sl.defined && !sl.tombstoned {
+        match rfut_redef_zir(s, slot_id, m) {
+          #invalidSlot -> #invalidSlot,
+          #fnRemoved -> #fnRemoved,
+          #capDenied -> #capDenied,
+          #invalidZir -> #invalidZir,
+          out -> fdisp_ok(out.session, 0, 12, out.checkpoint, m.ret_ty),
+        }
+      } else {
+        match rfut_define_zir(s, slot_id, m) {
+          #invalidSlot -> #invalidSlot,
+          #invalidZir -> #invalidZir,
+          #invalidConfig -> #invalidConfig,
+          #capDenied -> #capDenied,
+          s1 -> fdisp_ok(s1, 0, 12, 4, m.ret_ty),
+        }
+      }
+    },
+  }
 }
 
-local fdisp_exec_parity(
-    s: FutamuraSession, cur_slot: int, line: Bytes, a_s: int, a_e: int,
-) -> ReplFutOut | #invalidZir | #capDenied | #divByZero | #parityMismatch {
-    match fparse_compile_source_range(line, a_s, a_e, 0, 0, false) {
+local fdisp_exec_parity(s: FutamuraSession, cur_slot: int, line: Bytes, a_s: int, a_e: int) -> ReplFutOut
+  | #invalidZir
+  | #capDenied
+  | #divByZero
+  | #parityMismatch {
+  match fparse_compile_source_range(line, a_s, a_e, 0, 0, false) {
+    #invalidZir -> #invalidZir,
+    pkt -> {
+      m_src = fzir_from_packet(pkt);
+      use_slot = cur_slot >= 0 && cur_slot < s.slots_cap && rfut_get_slot(s, cur_slot).defined;
+      m3 = if use_slot then rfut_get_slot(s, cur_slot).zir else m_src;
+      arg0 = if m_src.param_count > 0 then 6 else 0;
+      match fzir_check_four_mode_parity_src_range(line, a_s, a_e, m3, arg0, s.granted_caps) {
         #invalidZir -> #invalidZir,
-        pkt -> {
-            local m_src = fzir_from_packet(pkt);
-            local use_slot = cur_slot >= 0 && cur_slot < s.slots_cap && rfut_get_slot(s, cur_slot).defined;
-            local m3 = if use_slot { rfut_get_slot(s, cur_slot).zir } else { m_src };
-            local arg0 = if m_src.param_count > 0 { 6 } else { 0 };
-            match fzir_check_four_mode_parity_src_range(line, a_s, a_e, m3, arg0, s.granted_caps) {
-                #invalidZir -> #invalidZir, #capDenied -> #capDenied,
-                #divByZero -> #divByZero, #parityMismatch -> #parityMismatch,
-                v -> fdisp_ok(s, 0, 11, v.val, v.ty_tag),
-            }
-        },
-    }
+        #capDenied -> #capDenied,
+        #divByZero -> #divByZero,
+        #parityMismatch -> #parityMismatch,
+        v -> fdisp_ok(s, 0, 11, v.val, v.ty_tag),
+      }
+    },
+  }
 }
 
 struct RfExecIn { s: FutamuraSession, cur_slot: int, line: Bytes }
 
-local rf_exec_body(
-    inp: RfExecIn,
-) -> ReplFutOut
-    | #invalidScript | #unknownCommand | #missingArg | #invalidMode | #invalidArg
-    | #invalidSlot | #fnRemoved | #capDenied | #invalidZir | #invalidConfig
-    | #divByZero | #parityMismatch | #emptyHistory {
-    local s = inp.s; local cur_slot = inp.cur_slot; local line = inp.line;
-    match fparse_command(line) {
-        #invalidScript -> #invalidScript, #unknownCommand -> #unknownCommand,
-        #missingArg -> #missingArg, #invalidMode -> #invalidMode, #invalidArg -> #invalidArg,
-        cmd -> if cmd.kind == 7 {
-            match rfut_set_mode(s, cmd.mode_arg) {
-                #invalidMode -> #invalidMode, #capDenied -> #capDenied,
-                s1 -> fdisp_ok(s1, 0, 7, cmd.mode_arg, 1),
-            }
-        } else if cmd.kind == 8 {
-            match fparse_compile_source_range(line, cmd.arg_start, cmd.arg_end, 0, 0, false) {
-                #invalidZir -> #invalidZir,
-                pkt -> fdisp_ok(s, 0, 8, pkt.alpha_hash, pkt.ret_ty),
-            }
-        } else if cmd.kind == 9 {
-            match rfut_eval_slot_zir(s, cur_slot, cmd.num_arg) {
-                #invalidSlot -> #invalidSlot, #fnRemoved -> #fnRemoved, #capDenied -> #capDenied,
-                #invalidZir -> #invalidZir, #divByZero -> #divByZero,
-                out -> fdisp_ok(out.session, 0, 9, out.val, 1),
-            }
-        } else if cmd.kind == 10 {
-            match rfut_compile_slot_native(s, cmd.num_arg) {
-                #invalidSlot -> #invalidSlot, #fnRemoved -> #fnRemoved, #capDenied -> #capDenied,
-                s1 -> fdisp_ok(s1, 0, 10, cmd.num_arg, 1),
-            }
-        } else if cmd.kind == 11 {
-            fdisp_exec_parity(s, cur_slot, line, cmd.arg_start, cmd.arg_end)
-        } else if cmd.kind == 12 {
-            fdisp_exec_redef(s, cmd.num_arg, line, cmd.arg_start, cmd.arg_end)
-        } else if cmd.kind == 6 {
-            match rfut_undo_redef(s) {
-                #emptyHistory -> #emptyHistory, #capDenied -> #capDenied,
-                s1 -> fdisp_ok(s1, 3, 6, 0, 4),
-            }
-        } else {
-            #unknownCommand
-        },
-    }
+local rf_exec_body(inp: RfExecIn) -> ReplFutOut
+  | #invalidScript
+  | #unknownCommand
+  | #missingArg
+  | #invalidMode
+  | #invalidArg
+  | #invalidSlot
+  | #fnRemoved
+  | #capDenied
+  | #invalidZir
+  | #invalidConfig
+  | #divByZero
+  | #parityMismatch
+  | #emptyHistory {
+  s = inp.s;
+  cur_slot = inp.cur_slot;
+  line = inp.line;
+  match fparse_command(line) {
+    #invalidScript -> #invalidScript,
+    #unknownCommand -> #unknownCommand,
+    #missingArg -> #missingArg,
+    #invalidMode -> #invalidMode,
+    #invalidArg -> #invalidArg,
+    cmd -> if cmd.kind == 7 {
+      match rfut_set_mode(s, cmd.mode_arg) {
+        #invalidMode -> #invalidMode,
+        #capDenied -> #capDenied,
+        s1 -> fdisp_ok(s1, 0, 7, cmd.mode_arg, 1),
+      }
+    } else if cmd.kind == 8 {
+      match fparse_compile_source_range(line, cmd.arg_start, cmd.arg_end, 0, 0, false) {
+        #invalidZir -> #invalidZir,
+        pkt -> fdisp_ok(s, 0, 8, pkt.alpha_hash, pkt.ret_ty),
+      }
+    } else if cmd.kind == 9 {
+      match rfut_eval_slot_zir(s, cur_slot, cmd.num_arg) {
+        #invalidSlot -> #invalidSlot,
+        #fnRemoved -> #fnRemoved,
+        #capDenied -> #capDenied,
+        #invalidZir -> #invalidZir,
+        #divByZero -> #divByZero,
+        out -> fdisp_ok(out.session, 0, 9, out.val, 1),
+      }
+    } else if cmd.kind == 10 {
+      match rfut_compile_slot_native(s, cmd.num_arg) {
+        #invalidSlot -> #invalidSlot,
+        #fnRemoved -> #fnRemoved,
+        #capDenied -> #capDenied,
+        s1 -> fdisp_ok(s1, 0, 10, cmd.num_arg, 1),
+      }
+    } else if cmd.kind == 11 {
+      fdisp_exec_parity(s, cur_slot, line, cmd.arg_start, cmd.arg_end)
+    } else if cmd.kind == 12 {
+      fdisp_exec_redef(s, cmd.num_arg, line, cmd.arg_start, cmd.arg_end)
+    } else if cmd.kind == 6 {
+      match rfut_undo_redef(s) {
+        #emptyHistory -> #emptyHistory,
+        #capDenied -> #capDenied,
+        s1 -> fdisp_ok(s1, 3, 6, 0, 4),
+      }
+    } else { #unknownCommand },
+  }
 }
 
 /// Parses `line` and dispatches the corresponding inverse-Futamura REPL operation on `(s, cur_slot)`.
-repl_exec_futamura(
-    s: FutamuraSession,
-    cur_slot: int,
-    line: Bytes,
-) -> ReplFutOut
-    | #invalidScript | #unknownCommand | #missingArg | #invalidMode | #invalidArg
-    | #invalidSlot | #fnRemoved | #capDenied | #invalidZir | #invalidConfig
-    | #divByZero | #parityMismatch | #emptyHistory =
-    rf_exec_body(RfExecIn(s: s, cur_slot: cur_slot, line: line));
+repl_exec_futamura(s: FutamuraSession, cur_slot: int, line: Bytes) -> ReplFutOut
+  | #invalidScript
+  | #unknownCommand
+  | #missingArg
+  | #invalidMode
+  | #invalidArg
+  | #invalidSlot
+  | #fnRemoved
+  | #capDenied
+  | #invalidZir
+  | #invalidConfig
+  | #divByZero
+  | #parityMismatch
+  | #emptyHistory = rf_exec_body(RfExecIn(s:, cur_slot:, line:));

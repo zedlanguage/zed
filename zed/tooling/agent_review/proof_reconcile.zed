@@ -296,6 +296,20 @@ local orphan_issue(em: EmittedCheck) -> ReconcileIssue = ReconcileIssue(
   detail: "orphan runtime trap " ++ em.trap_opcode ++ " with no obligation",
 );
 
+/// Appends every element of [add] onto [dst] in place via `.push()`.
+local push_issues(dst: [ReconcileIssue], add: [ReconcileIssue]) -> [ReconcileIssue] = loop i {
+  initial .out = dst;
+  while i < add.len;
+  match add[i] {
+    #outOfBounds -> {
+      break;
+    },
+    item -> {
+      out' = out.push(item);
+    },
+  };
+}.out;
+
 /// Runs the sorted two-pointer merge scan matching [obs] against [ems] in `$O(O + E)$` time.
 ///
 /// ## Params
@@ -330,14 +344,14 @@ local merge_reconcile_sorted(obs: [CheckObligation], ems: [EmittedCheck]) = loop
               em_ok' = em_ok + d_ok;
               errs' = errs + d_err;
               warns' = warns + d_warn;
-              issues' = issues.concat(add);
+              issues' = push_issues(issues, add);
               io' = io + 1;
               ie' = ie + 1;
             } else if cmp < 0 {
               (d_el, d_err, add) = classify_ob_without_emit(ob);
               elided' = elided + d_el;
               errs' = errs + d_err;
-              issues' = issues.concat(add);
+              issues' = push_issues(issues, add);
               io' = io + 1;
             } else {
               warns' = warns + 1;
@@ -357,7 +371,7 @@ local merge_reconcile_sorted(obs: [CheckObligation], ems: [EmittedCheck]) = loop
         (d_el, d_err, add) = classify_ob_without_emit(ob);
         elided' = elided + d_el;
         errs' = errs + d_err;
-        issues' = issues.concat(add);
+        issues' = push_issues(issues, add);
         io' = io + 1;
       },
     };

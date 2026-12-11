@@ -29,7 +29,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -131,7 +131,12 @@ bench_ident_hash(bs: Bytes) -> int = wp_ident_key(bs, 0, bs.len);
 main() -> int = 0;
 "#,
     );
-    let mut unit = compile_source("r9_lsp_features_scaling", &src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "r9_lsp_features_scaling",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",

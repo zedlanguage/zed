@@ -1,189 +1,250 @@
-// Zero-shot `zed-evals` learnability harness across the 31-program falsification corpus
-// (`zed/tooling/agent_api/evals_harness.zed`, `PortCaps = []`). Computes deterministic basis-point
-// scorecards and RFC-8259 JSON reports, failing closed on duplicate or inconsistent task records.
+//! Zero-shot `zed-evals` learnability harness across the 31-program falsification corpus
+//! (`zed/tooling/agent_api/evals_harness.zed`, `PortCaps = []`). Computes deterministic basis-point
+//! [EvalScorecard] summaries via [evals_score_corpus] and RFC-8259 JSON via [evals_scorecard_json].
 
 evals_corpus_size() -> int = 31;
+
 evals_ok() -> int = 0;
+
 evals_err_bad_task_id() -> int = -1;
+
 evals_err_duplicate_task() -> int = -2;
+
 evals_err_inconsistent() -> int = -3;
+
 evals_err_bad_rounds() -> int = -4;
 
 struct EvalTaskOutcome {
-    task_id: int,
-    parsed: bool,
-    checked: bool,
-    oracle_matched: bool,
-    repair_rounds: int,
-    converged: bool,
+  task_id: int,
+  parsed: bool,
+  checked: bool,
+  oracle_matched: bool,
+  repair_rounds: int,
+  converged: bool,
 }
 
 struct EvalScorecard {
-    ok: bool,
-    err: int,
-    total_tasks: int,
-    parse_pass: int,
-    check_pass: int,
-    oracle_pass: int,
-    repair_converged: int,
-    pass_at_1_bps: int,
-    repair_conv_bps: int,
-    digest: int,
+  ok: bool,
+  err: int,
+  total_tasks: int,
+  parse_pass: int,
+  check_pass: int,
+  oracle_pass: int,
+  repair_converged: int,
+  pass_at_1_bps: int,
+  repair_conv_bps: int,
+  digest: int,
 }
 
 evals_digit(d: int) -> Utf8String = match d {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
-    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  _ -> "9",
 };
 
-evals_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { evals_digit(n) ++ acc }
-    else { evals_nat_str(n div 10, evals_digit(n mod 10) ++ acc) };
+evals_nat_str(n: int, acc: Utf8String) -> Utf8String = if n < 10 then evals_digit(n)
+  ++ acc else evals_nat_str(n div 10, evals_digit(n mod 10) ++ acc);
 
-evals_int_str(n: int) -> Utf8String =
-    if n == -9223372036854775807 - 1 {
-        "-9223372036854775808"
-    } else if n < 0 {
-        "-" ++ evals_nat_str(-n, "")
-    } else {
-        evals_nat_str(n, "")
-    };
+evals_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n
+  < 0 { "-" ++ evals_nat_str(-n, "") } else { evals_nat_str(n, "") };
 
-evals_mix(a: int, b: int) -> int = {
-    local m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
-    abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
-};
+evals_mix(a: int, b: int) -> int {
+  m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
+  abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
+}
 
 /// Returns difficulty tier `1..=7` for corpus task `1..=31` (`design/06-03` §3.3), or `-1` if OOB.
-evals_corpus_task_tier(task_id: int) -> int =
-    if task_id < 1 || task_id > 31 { -1 }
-    else if task_id <= 5 { 1 }
-    else if task_id <= 10 { 2 }
-    else if task_id <= 16 { 3 }
-    else if task_id <= 22 { 4 }
-    else if task_id <= 26 { 5 }
-    else if task_id <= 29 { 6 }
-    else { 7 };
+evals_corpus_task_tier(task_id: int) -> int = if task_id < 1 || task_id > 31 { -1 } else if task_id <= 5 {
+  1
+} else if task_id <= 10 { 2 } else if task_id <= 16 { 3 } else if task_id <= 22 { 4 } else if task_id <= 26 {
+  5
+} else if task_id <= 29 { 6 } else { 7 };
 
 evals_corpus_task_name(task_id: int) -> Utf8String = match task_id {
-    1 -> "01-hello-cli", 2 -> "02-arith-expr", 3 -> "03-fizzbuzz", 4 -> "04-gcd-euclid",
-    5 -> "05-prime-sieve", 6 -> "06-word-freq", 7 -> "07-json-parser", 8 -> "08-utf8-percent",
-    9 -> "09-csv-stats", 10 -> "10-rpn-calc", 11 -> "11-radix-sort", 12 -> "12-graph-bfs",
-    13 -> "13-dijkstra", 14 -> "14-topo-scc", 15 -> "15-spreadsheet", 16 -> "16-regex-nfa",
-    17 -> "17-units-physics", 18 -> "18-interval-bounds", 19 -> "19-bank-ledger", 20 -> "20-taint-sql",
-    21 -> "21-par-reduce", 22 -> "22-stream-window", 23 -> "23-stencil-2d", 24 -> "24-matmul-tiled",
-    25 -> "25-autodiff-jvp", 26 -> "26-crypto-ct", 27 -> "27-ffi-sandbox", 28 -> "28-persist-kv",
-    29 -> "29-theory-ring", 30 -> "30-rpc-grammar", 31 -> "31-self-hosted-pass",
-    _ -> "",
+  1 -> "01-hello-cli",
+  2 -> "02-arith-expr",
+  3 -> "03-fizzbuzz",
+  4 -> "04-gcd-euclid",
+  5 -> "05-prime-sieve",
+  6 -> "06-word-freq",
+  7 -> "07-json-parser",
+  8 -> "08-utf8-percent",
+  9 -> "09-csv-stats",
+  10 -> "10-rpn-calc",
+  11 -> "11-radix-sort",
+  12 -> "12-graph-bfs",
+  13 -> "13-dijkstra",
+  14 -> "14-topo-scc",
+  15 -> "15-spreadsheet",
+  16 -> "16-regex-nfa",
+  17 -> "17-units-physics",
+  18 -> "18-interval-bounds",
+  19 -> "19-bank-ledger",
+  20 -> "20-taint-sql",
+  21 -> "21-par-reduce",
+  22 -> "22-stream-window",
+  23 -> "23-stencil-2d",
+  24 -> "24-matmul-tiled",
+  25 -> "25-autodiff-jvp",
+  26 -> "26-crypto-ct",
+  27 -> "27-ffi-sandbox",
+  28 -> "28-persist-kv",
+  29 -> "29-theory-ring",
+  30 -> "30-rpc-grammar",
+  31 -> "31-self-hosted-pass",
+  _ -> "",
 };
 
-evals_outcome_at(xs: [EvalTaskOutcome], i: int) -> EvalTaskOutcome =
-    xs[i] else #outOfBounds -> EvalTaskOutcome(
-        task_id: 0, parsed: false, checked: false,
-        oracle_matched: false, repair_rounds: -1, converged: false,
+evals_outcome_at(xs: [EvalTaskOutcome], i: int) -> EvalTaskOutcome = xs[i]
+  else #outOfBounds -> EvalTaskOutcome(
+    task_id: 0,
+    parsed: false,
+    checked: false,
+    oracle_matched: false,
+    repair_rounds: -1,
+    converged: false,
+  );
+
+evals_seen_get(xs: [int], i: int) -> int = if i < 0 || i >= xs.len { 0 } else {
+  xs[i] else #outOfBounds -> 0
+};
+
+evals_seen_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
+  xs.set(i, v) else #outOfBounds -> xs
+};
+
+/// Returns a fail-closed [EvalScorecard] for error code [err] and [total_tasks].
+local evals_fail_scorecard(err: int, total_tasks: int) -> EvalScorecard = EvalScorecard(
+  ok: false,
+  err:,
+  total_tasks:,
+  parse_pass: 0,
+  check_pass: 0,
+  oracle_pass: 0,
+  repair_converged: 0,
+  pass_at_1_bps: 0,
+  repair_conv_bps: 0,
+  digest: 0,
+);
+
+/// Aggregates [outcomes] into basis-point `pass_at_1_bps` and `repair_conv_bps` over 31 corpus tasks. Rejects
+/// bad/duplicate IDs, invalid [max_repair_rounds], and broken stage ordering (`checked => parsed`).
+///
+/// ## Params
+/// - [outcomes]: Per-task [EvalTaskOutcome] records.
+/// - [max_repair_rounds]: Maximum allowed repair iterations (`>= 0`).
+evals_score_corpus(
+  outcomes: [EvalTaskOutcome],
+  max_repair_rounds: int,
+) -> EvalScorecard = if max_repair_rounds < 0 || outcomes.len == 0 {
+  evals_fail_scorecard(evals_err_bad_rounds(), 0)
+} else {
+  seen0 = loop s {
+    while s < 32;
+    initial .out: [int] = [];
+    out' = out.push(0);
+  };
+  lp = loop i {
+    while i < outcomes.len;
+    initial .err = evals_ok();
+    initial seen = seen0.out;
+    initial .p_ok = 0;
+    initial .c_ok = 0;
+    initial .o_ok = 0;
+    initial .r_ok = 0;
+    initial .p1_ok = 0;
+    initial .dig = 2166136261;
+    o = evals_outcome_at(outcomes, i);
+    bad_id = o.task_id < 1 || o.task_id > 31;
+    dup = !bad_id && evals_seen_get(seen, o.task_id) != 0;
+    bad_rounds = o.repair_rounds < 0 || o.converged && o.repair_rounds > max_repair_rounds;
+    bad_imp = o.checked && !o.parsed || o.oracle_matched && !o.checked || o.converged && !o.oracle_matched;
+    cur_err = if err != evals_ok() { err } else if bad_id { evals_err_bad_task_id() } else if dup {
+      evals_err_duplicate_task()
+    } else if bad_rounds { evals_err_bad_rounds() } else if bad_imp { evals_err_inconsistent() } else {
+      evals_ok()
+    };
+    err' = cur_err;
+    if !bad_id && !dup {
+      seen' = evals_seen_set(seen, o.task_id, 1);
+    };
+    p_ok' = p_ok + if o.parsed { 1 } else { 0 };
+    c_ok' = c_ok + if o.checked { 1 } else { 0 };
+    o_ok' = o_ok + if o.oracle_matched { 1 } else { 0 };
+    r_ok' = r_ok + if o.converged { 1 } else { 0 };
+    p1_ok' = p1_ok + if o.oracle_matched && o.repair_rounds == 0 { 1 } else { 0 };
+    flags = if o.parsed { 1 } else { 0 }
+      + if o.checked { 2 } else { 0 }
+      + if o.oracle_matched { 4 } else { 0 }
+      + if o.converged { 8 } else { 0 };
+    dig' = evals_mix(dig, o.task_id * 1009 + flags * 31 + o.repair_rounds);
+  };
+  if lp.err != evals_ok() { evals_fail_scorecard(lp.err, outcomes.len) } else {
+    tot = evals_corpus_size();
+    p1_bps = lp.p1_ok * 10000 div tot else #divByZero -> 0;
+    rc_bps = lp.r_ok * 10000 div tot else #divByZero -> 0;
+    EvalScorecard(
+      ok: true,
+      err: evals_ok(),
+      total_tasks: outcomes.len,
+      parse_pass: lp.p_ok,
+      check_pass: lp.c_ok,
+      oracle_pass: lp.o_ok,
+      repair_converged: lp.r_ok,
+      pass_at_1_bps: p1_bps,
+      repair_conv_bps: rc_bps,
+      digest: evals_mix(lp.dig, p1_bps * 10000 + rc_bps),
+    )
+  }
+};
+
+evals_build_31_corpus_run(first_try_count: int) -> [EvalTaskOutcome] {
+  lp = loop i {
+    while i < 31;
+    initial .out: [EvalTaskOutcome] = [];
+    tid = i + 1;
+    is_first = i < first_try_count;
+    out' = out.push(
+      EvalTaskOutcome(
+        task_id: tid,
+        parsed: true,
+        checked: true,
+        oracle_matched: true,
+        repair_rounds: if is_first then 0 else 1,
+        converged: true,
+      ),
     );
+  };
+  lp.out
+}
 
-evals_seen_get(xs: [int], i: int) -> int =
-    if i < 0 || i >= xs.len { 0 } else { xs[i] else #outOfBounds -> 0 };
-
-evals_seen_set(xs: [int], i: int, v: int) -> [int] =
-    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
-
-/// Aggregates task outcomes into basis-point `pass_at_1_bps` and `repair_conv_bps` over 31 tasks.
-/// Rejects bad/duplicate IDs, invalid repair rounds, and broken stage ordering (`checked => parsed`).
-evals_score_corpus(outcomes: [EvalTaskOutcome], max_repair_rounds: int) -> EvalScorecard =
-    if max_repair_rounds < 0 || outcomes.len == 0 {
-        EvalScorecard(
-            ok: false, err: evals_err_bad_rounds(), total_tasks: 0, parse_pass: 0,
-            check_pass: 0, oracle_pass: 0, repair_converged: 0,
-            pass_at_1_bps: 0, repair_conv_bps: 0, digest: 0,
-        )
-    } else {
-        local seen0 = loop s {
-            while s < 32;
-            initial out: [int] = [];
-            out' = out.push(0);
-        };
-        local lp = loop i {
-            while i < outcomes.len;
-            initial err = evals_ok();
-            initial seen = seen0.out;
-            initial p_ok = 0;
-            initial c_ok = 0;
-            initial o_ok = 0;
-            initial r_ok = 0;
-            initial p1_ok = 0;
-            initial dig = 2166136261;
-            local o = evals_outcome_at(outcomes, i);
-            local bad_id = o.task_id < 1 || o.task_id > 31;
-            local dup = !bad_id && evals_seen_get(seen, o.task_id) != 0;
-            local bad_rounds = o.repair_rounds < 0
-                || (o.converged && o.repair_rounds > max_repair_rounds);
-            local bad_imp = (o.checked && !o.parsed)
-                || (o.oracle_matched && !o.checked)
-                || (o.converged && !o.oracle_matched);
-            local cur_err = if err != evals_ok() { err }
-                else if bad_id { evals_err_bad_task_id() }
-                else if dup { evals_err_duplicate_task() }
-                else if bad_rounds { evals_err_bad_rounds() }
-                else if bad_imp { evals_err_inconsistent() }
-                else { evals_ok() };
-            err' = cur_err;
-            seen' = if bad_id || dup { seen } else { evals_seen_set(seen, o.task_id, 1) };
-            p_ok' = p_ok + (if o.parsed { 1 } else { 0 });
-            c_ok' = c_ok + (if o.checked { 1 } else { 0 });
-            o_ok' = o_ok + (if o.oracle_matched { 1 } else { 0 });
-            r_ok' = r_ok + (if o.converged { 1 } else { 0 });
-            p1_ok' = p1_ok + (if o.oracle_matched && o.repair_rounds == 0 { 1 } else { 0 });
-            local flags = (if o.parsed { 1 } else { 0 }) + (if o.checked { 2 } else { 0 })
-                + (if o.oracle_matched { 4 } else { 0 }) + (if o.converged { 8 } else { 0 });
-            dig' = evals_mix(dig, o.task_id * 1009 + flags * 31 + o.repair_rounds);
-        };
-        if lp.err != evals_ok() {
-            EvalScorecard(
-                ok: false, err: lp.err, total_tasks: outcomes.len, parse_pass: 0,
-                check_pass: 0, oracle_pass: 0, repair_converged: 0,
-                pass_at_1_bps: 0, repair_conv_bps: 0, digest: 0,
-            )
-        } else {
-            local tot = evals_corpus_size();
-            local p1_bps = ((lp.p1_ok * 10000) div tot) else #divByZero -> 0;
-            local rc_bps = ((lp.r_ok * 10000) div tot) else #divByZero -> 0;
-            EvalScorecard(
-                ok: true, err: evals_ok(), total_tasks: outcomes.len,
-                parse_pass: lp.p_ok, check_pass: lp.c_ok, oracle_pass: lp.o_ok,
-                repair_converged: lp.r_ok, pass_at_1_bps: p1_bps, repair_conv_bps: rc_bps,
-                digest: evals_mix(lp.dig, p1_bps * 10000 + rc_bps),
-            )
-        }
-    };
-
-evals_build_31_corpus_run(first_try_count: int) -> [EvalTaskOutcome] = {
-    local lp = loop i {
-        while i < 31;
-        initial out: [EvalTaskOutcome] = [];
-        local tid = i + 1;
-        local is_first = i < first_try_count;
-        out' = out.push(EvalTaskOutcome(
-            task_id: tid,
-            parsed: true,
-            checked: true,
-            oracle_matched: true,
-            repair_rounds: if is_first { 0 } else { 1 },
-            converged: true,
-        ));
-    };
-    lp.out
-};
-
-/// Serializes an `EvalScorecard` into a canonical RFC-8259 JSON object string.
-evals_scorecard_json(sc: EvalScorecard) -> Utf8String =
-    "{\"schema_version\":1,\"corpus_size\":31,\"ok\":" ++ (if sc.ok { "true" } else { "false" })
-        ++ ",\"total_tasks\":" ++ evals_int_str(sc.total_tasks)
-        ++ ",\"parse_pass\":" ++ evals_int_str(sc.parse_pass)
-        ++ ",\"check_pass\":" ++ evals_int_str(sc.check_pass)
-        ++ ",\"oracle_pass\":" ++ evals_int_str(sc.oracle_pass)
-        ++ ",\"repair_converged\":" ++ evals_int_str(sc.repair_converged)
-        ++ ",\"pass_at_1_bps\":" ++ evals_int_str(sc.pass_at_1_bps)
-        ++ ",\"repair_conv_bps\":" ++ evals_int_str(sc.repair_conv_bps)
-        ++ ",\"digest\":" ++ evals_int_str(sc.digest) ++ "}";
+/// Serializes an [EvalScorecard] into a canonical RFC-8259 JSON object string.
+///
+/// ## Params
+/// - [sc]: Aggregated [EvalScorecard].
+evals_scorecard_json(sc: EvalScorecard) -> Utf8String = "{\"schema_version\":1,\"corpus_size\":31,\"ok\":"
+  ++ if sc.ok { "true" } else { "false" }
+  ++ ",\"total_tasks\":"
+  ++ evals_int_str(sc.total_tasks)
+  ++ ",\"parse_pass\":"
+  ++ evals_int_str(sc.parse_pass)
+  ++ ",\"check_pass\":"
+  ++ evals_int_str(sc.check_pass)
+  ++ ",\"oracle_pass\":"
+  ++ evals_int_str(sc.oracle_pass)
+  ++ ",\"repair_converged\":"
+  ++ evals_int_str(sc.repair_converged)
+  ++ ",\"pass_at_1_bps\":"
+  ++ evals_int_str(sc.pass_at_1_bps)
+  ++ ",\"repair_conv_bps\":"
+  ++ evals_int_str(sc.repair_conv_bps)
+  ++ ",\"digest\":"
+  ++ evals_int_str(sc.digest)
+  ++ "}";

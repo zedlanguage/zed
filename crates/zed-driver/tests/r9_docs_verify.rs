@@ -226,20 +226,20 @@ fn docs_verify_zed_module_and_doc_cover_4way_parity_and_elf_audit() -> TestRes {
     let doc_gen = read_repo("zed/tooling/doc_cover/doc_gen.zed")?;
     let dg = format!(
         "{doc_gen}\n\nmain() -> int = {{\n\
-         local decls: [DocDecl] = [\
+         decls: [DocDecl] = [\
            DocDecl(name: \"showcase-overview\", signature: \"main() -> int\", source_text: \"main() -> int = 38;\", summary: \"Overview\", public: true, doc_hidden: false),\
            DocDecl(name: \"secret-helper\", signature: \"h() -> int\", source_text: \"h() = 1;\", summary: \"Hidden\", public: true, doc_hidden: true)];\n\
-         local dirs: [DocDirective] = [\
+         dirs: [DocDirective] = [\
            DocDirective(kind: #link, target: \"showcase-overview\", expected: \"\", actual_eval: \"\", is_pure: true, eval_failed: false),\
            DocDirective(kind: #type, target: \"int\", expected: \"\", actual_eval: \"\", is_pure: true, eval_failed: false),\
            DocDirective(kind: #sig, target: \"showcase-overview\", expected: \"main() -> int\", actual_eval: \"\", is_pure: true, eval_failed: false),\
            DocDirective(kind: #source, target: \"showcase-overview\", expected: \"main() -> int = 38;\", actual_eval: \"\", is_pure: true, eval_failed: false),\
            DocDirective(kind: #eval, target: \"overview\", expected: \"int:38\", actual_eval: \"int:38\", is_pure: true, eval_failed: false)];\n\
-         local r_ok = doc_verify_directives(decls, [\"int\", \"bool\"], dirs, false);\n\
-         local bad_dirs: [DocDirective] = [\
+         r_ok = doc_verify_directives(decls, [\"int\", \"bool\"], dirs, false);\n\
+         bad_dirs: [DocDirective] = [\
            DocDirective(kind: #link, target: \"secret-helper\", expected: \"\", actual_eval: \"\", is_pure: true, eval_failed: false),\
            DocDirective(kind: #eval, target: \"io\", expected: \"int:1\", actual_eval: \"int:1\", is_pure: false, eval_failed: false)];\n\
-         local r_bad = doc_verify_directives(decls, [\"int\"], bad_dirs, false);\n\
+         r_bad = doc_verify_directives(decls, [\"int\"], bad_dirs, false);\n\
          if r_ok.passed == 5 && r_ok.errors.len == 0 && r_bad.errors.len == 2 {{ 1 }} else {{ 0 }}\n}};\n"
     );
     verify_4way_and_elf(
@@ -247,7 +247,7 @@ fn docs_verify_zed_module_and_doc_cover_4way_parity_and_elf_audit() -> TestRes {
         &dg,
         Some("int:1"),
         true,
-        SyntaxMode::Legacy,
+        SyntaxMode::DotAssign,
     )?;
     let dv = format!(
         "{}\n\nmain() -> int = {{\n\

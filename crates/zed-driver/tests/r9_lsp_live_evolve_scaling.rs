@@ -28,7 +28,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -39,6 +39,7 @@ type BenchRes = Result<(), Box<dyn Error>>;
 
 const LIVE_EVOLVE_BUNDLE: &[&str] = &[
     "zed/tooling/repl/futamura_zir.zed",
+    "zed/tooling/repl/futamura_zir_wx.zed",
     "zed/tooling/lsp_core/dag.zed",
     "zed/tooling/lsp_core/unit_image.zed",
     "zed/tooling/lsp_core.zed",
@@ -47,6 +48,7 @@ const LIVE_EVOLVE_BUNDLE: &[&str] = &[
     "zed/tooling/lsp_core/live_evolve/reconcile.zed",
     "zed/tooling/lsp_core/live_evolve/stack_patch.zed",
     "zed/tooling/lsp_core/live_evolve.zed",
+    "zed/tooling/lsp_core/live_evolve/patch_commit.zed",
     "zed/tooling/lsp_core/live_evolve/slot_ops.zed",
     "zed/tooling/lsp_core/live_evolve/telemetry.zed",
 ];
@@ -114,7 +116,12 @@ b_linear_scan_neg(sess: LiveEvolveSession) -> int = le_bench_linear_scan_neg(ses
 main() -> int = 0;
 "#,
     );
-    let mut unit = compile_source("r9_lsp_live_evolve_scaling", &src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "r9_lsp_live_evolve_scaling",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",

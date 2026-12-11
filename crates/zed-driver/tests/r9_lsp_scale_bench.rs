@@ -28,7 +28,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -134,7 +134,12 @@ b_linear_scan_neg(spans: SpanFactIndex) -> int = lspt_bench_linear_full_scan_neg
 main() -> int = 0;
 "#,
     );
-    let mut unit = compile_source("r9_lsp_scale_bench", &src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "r9_lsp_scale_bench",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",

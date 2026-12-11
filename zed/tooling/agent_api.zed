@@ -1,92 +1,111 @@
-// Unified Agent API facade (`zed/tooling/agent_api.zed`, `PortCaps = []`): schema versioning,
-// canonical CLI command/exit-code contracts, closed 7-variant RepairSafety mapping matching
-// `crates/zed-diag/src/repair.rs`, and deterministic JSON status envelopes.
+//! Unified Agent API facade (`zed/tooling/agent_api.zed`, `PortCaps = []`): schema versioning, canonical CLI
+//! command/exit-code contracts, closed 7-variant RepairSafety mapping via [agent_diag_safety_name] and
+//! [agent_safety_to_rpc_tier], and deterministic JSON status envelopes via [agent_status_json].
 
 agent_api_schema_version() -> int = 1;
+
 agent_api_tool_count() -> int = 6;
+
 agent_api_corpus_size() -> int = 31;
 
 // Canonical CLI exit codes matching design/06-01 command contracts.
 agent_exit_ok() -> int = 0;
+
 agent_exit_check_error() -> int = 1;
+
 agent_exit_usage_error() -> int = 2;
+
 agent_exit_stale_hash() -> int = 3;
+
 agent_exit_repair_rejected() -> int = 4;
+
 agent_exit_cycle_detected() -> int = 5;
 
 /// Closed 7-variant RepairSafety kebab-case identifiers matching `crates/zed-diag/src/repair.rs`.
 agent_diag_safety_name(variant_id: int) -> Utf8String = match variant_id {
-    0 -> "format-only",
-    1 -> "behavior-preserving",
-    2 -> "local-control-or-fallback",
-    3 -> "api-changing",
-    4 -> "capability-or-target-changing",
-    5 -> "precision-or-order-relaxing",
-    6 -> "proof-waiver",
-    _ -> "",
+  0 -> "format-only",
+  1 -> "behavior-preserving",
+  2 -> "local-control-or-fallback",
+  3 -> "api-changing",
+  4 -> "capability-or-target-changing",
+  5 -> "precision-or-order-relaxing",
+  6 -> "proof-waiver",
+  _ -> "",
 };
 
-/// Maps the 7-variant `zed-diag` RepairSafety to the 3-tier Agent RPC policy
-/// (`1 = BehaviorPreserving`, `2 = SemanticChoice`, `3 = Draft`, `-1 = invalid`).
-agent_safety_to_rpc_tier(variant_id: int) -> int =
-    if variant_id == 0 || variant_id == 1 { 1 }
-    else if variant_id >= 2 && variant_id <= 5 { 2 }
-    else if variant_id == 6 { 3 }
-    else { -1 };
+/// Maps the 7-variant `zed-diag` RepairSafety to the 3-tier Agent RPC policy (`1 = BehaviorPreserving`,
+/// `2 = SemanticChoice`, `3 = Draft`, `-1 = invalid`).
+agent_safety_to_rpc_tier(variant_id: int) -> int = if variant_id == 0 || variant_id == 1 {
+  1
+} else if variant_id >= 2 && variant_id <= 5 { 2 } else if variant_id == 6 { 3 } else { -1 };
 
-/// Returns true iff `variant_id` is permitted in strict mode (excludes `6 = proof-waiver` / Draft).
-agent_safety_allowed_strict(variant_id: int) -> bool =
-    variant_id >= 0 && variant_id <= 5;
+/// Returns `true` iff [variant_id] is permitted in strict mode (excludes `6 = proof-waiver` / Draft).
+///
+/// ## Params
+/// - [variant_id]: RepairSafety variant index (`0..=6`).
+agent_safety_allowed_strict(variant_id: int) -> bool = variant_id >= 0 && variant_id <= 5;
 
 agent_digit(d: int) -> Utf8String = match d {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
-    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  _ -> "9",
 };
 
-agent_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n < 10 { agent_digit(n) ++ acc }
-    else { agent_nat_str(n div 10, agent_digit(n mod 10) ++ acc) };
+agent_nat_str(n: int, acc: Utf8String) -> Utf8String = if n < 10 then agent_digit(n)
+  ++ acc else agent_nat_str(n div 10, agent_digit(n mod 10) ++ acc);
 
-agent_int_str(n: int) -> Utf8String =
-    if n == -9223372036854775807 - 1 {
-        "-9223372036854775808"
-    } else if n < 0 {
-        "-" ++ agent_nat_str(-n, "")
-    } else {
-        agent_nat_str(n, "")
-    };
+agent_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n
+  < 0 { "-" ++ agent_nat_str(-n, "") } else { agent_nat_str(n, "") };
 
 agent_command_name(cmd_id: int) -> Utf8String = match cmd_id {
-    1 -> "dev",
-    2 -> "explain",
-    3 -> "obligations",
-    4 -> "check",
-    5 -> "diff",
-    6 -> "mcp",
-    7 -> "evals",
-    _ -> "",
+  1 -> "dev",
+  2 -> "explain",
+  3 -> "obligations",
+  4 -> "check",
+  5 -> "diff",
+  6 -> "mcp",
+  7 -> "evals",
+  _ -> "",
 };
 
 agent_command_is_valid(cmd_id: int) -> bool = cmd_id >= 1 && cmd_id <= 7;
 
-/// Emits a deterministic RFC-8259 JSON status envelope for command `cmd_id`.
-agent_status_json(cmd_id: int, exit_code: int, digest: int, items: int) -> Utf8String =
-    "{\"schema_version\":" ++ agent_int_str(agent_api_schema_version())
-        ++ ",\"command\":\"" ++ agent_command_name(cmd_id)
-        ++ "\",\"exit_code\":" ++ agent_int_str(exit_code)
-        ++ ",\"items\":" ++ agent_int_str(items)
-        ++ ",\"digest\":" ++ agent_int_str(abs(digest)) ++ "}";
+/// Emits a deterministic RFC-8259 JSON status envelope for command [cmd_id].
+///
+/// ## Params
+/// - [cmd_id]: Agent CLI command identifier (`1..=7`, resolved by [agent_command_name]).
+/// - [exit_code]: Canonical CLI exit status.
+/// - [digest]: Content digest integer.
+/// - [items]: Processed item count.
+agent_status_json(cmd_id: int, exit_code: int, digest: int, items: int) -> Utf8String = "{\"schema_version\":"
+  ++ agent_int_str(agent_api_schema_version())
+  ++ ",\"command\":\""
+  ++ agent_command_name(cmd_id)
+  ++ "\",\"exit_code\":"
+  ++ agent_int_str(exit_code)
+  ++ ",\"items\":"
+  ++ agent_int_str(items)
+  ++ ",\"digest\":"
+  ++ agent_int_str(abs(digest))
+  ++ "}";
 
-agent_api_self_check() -> int = {
-    local ok_tiers = agent_safety_to_rpc_tier(0) == 1
-        && agent_safety_to_rpc_tier(1) == 1
-        && agent_safety_to_rpc_tier(3) == 2
-        && agent_safety_to_rpc_tier(6) == 3
-        && agent_safety_to_rpc_tier(7) == -1
-        && agent_safety_allowed_strict(1)
-        && !agent_safety_allowed_strict(6)
-        && agent_command_is_valid(6)
-        && !agent_command_is_valid(9);
-    local env_js = agent_status_json(6, agent_exit_ok(), 4242, agent_api_corpus_size());
-    if ok_tiers { env_js.len * 100 + agent_api_tool_count() } else { -1 }
-};
+agent_api_self_check() -> int {
+  ok_tiers = agent_safety_to_rpc_tier(0) == 1
+    && agent_safety_to_rpc_tier(1) == 1
+    && agent_safety_to_rpc_tier(3) == 2
+    && agent_safety_to_rpc_tier(6) == 3
+    && agent_safety_to_rpc_tier(7) == -1
+    && agent_safety_allowed_strict(1)
+    && !agent_safety_allowed_strict(6)
+    && agent_command_is_valid(6)
+    && !agent_command_is_valid(9);
+  env_js = agent_status_json(6, agent_exit_ok(), 4242, agent_api_corpus_size());
+  if ok_tiers then env_js.len * 100 + agent_api_tool_count() else -1
+}

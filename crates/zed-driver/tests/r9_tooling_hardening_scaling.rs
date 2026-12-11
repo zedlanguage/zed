@@ -20,9 +20,10 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{OwnedWord, RtContext};
+use zed_syntax::SyntaxMode;
 use zed_zir::FuncId;
 
 #[global_allocator]
@@ -41,7 +42,8 @@ fn compile_entry_jit(
     entry_src: &str,
 ) -> Result<(JitModule, FuncId), Box<dyn Error>> {
     let full = format!("{mod_src}\n{entry_src}\n");
-    let mut unit = compile_source(tag, &full, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, &full, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "{tag}: compile errors:\n{}",
@@ -69,7 +71,8 @@ fn compile_named_jit(
     fn_names: &[&str],
 ) -> Result<(JitModule, Vec<SymId>), Box<dyn Error>> {
     let full = format!("{mod_src}\n{extra_src}\n");
-    let mut unit = compile_source(tag, &full, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, &full, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "{tag}: compile errors:\n{}",
@@ -192,21 +195,21 @@ fn pat_substr_and_glob_scale_linearly_on_adversarial_inputs_1x_to_8x() -> BenchR
     let ts_src = load_zed("zed/tooling/doc_cover/test_shrink.zed")?;
     let extra = r#"
 mk_adv_text(n: int) -> [int] = loop {
-    initial i = 0; initial out: [int] = [];
+    initial i = 0; initial .out: [int] = [];
     while i < n;
     out' = out.push(97);
     i' = i + 1;
 }.out.push(98);
 
 mk_adv_needle(n: int) -> [int] = loop {
-    initial i = 0; initial out: [int] = [];
+    initial i = 0; initial .out: [int] = [];
     while i < n;
     out' = out.push(97);
     i' = i + 1;
 }.out.push(98);
 
 mk_adv_glob(n: int) -> [int] = loop {
-    initial i = 0; initial out: [int] = [42];
+    initial i = 0; initial .out: [int] = [42];
     while i < n;
     out' = out.push(97);
     i' = i + 1;
@@ -353,7 +356,7 @@ local probe_step(ks: [int], vs: [int], mask: int, n: int, rem: int, acc: int) ->
     if rem <= 0 {
         acc
     } else {
-        local k = (((rem * 37) mod n) else #divByZero -> 0) + 1;
+        k = (((rem * 37) mod n) else #divByZero -> 0) + 1;
         probe_step(
             ks, vs, mask, n, rem - 1,
             acc + verdict_flat_table_lookup_o1(ks, vs, mask, k, 0, 0),

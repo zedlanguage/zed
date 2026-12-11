@@ -1,167 +1,212 @@
-// RFC-8259 JSON live-evolution telemetry & PMU scaling drivers
-// (`zed/tooling/lsp_core/live_evolve/telemetry.zed`, `PortCaps = []`).
-// Formats `zed/livePatchReport`, `zed/liveStatus`, and live hover/inlay telemetry via `hover_inlay.zed`.
+//! RFC-8259 JSON live-evolution telemetry & PMU scaling drivers ([le_format_live_patch_report_json],
+//! `zed/tooling/lsp_core/live_evolve/telemetry.zed`, `PortCaps = []`). Formats `zed/livePatchReport`,
+//! `zed/liveStatus`, and live hover/inlay telemetry via [hover_inlay].
 
-le_bool_json(b: bool) -> Utf8String = if b { "true" } else { "false" };
+le_bool_json(b: bool) -> Utf8String = if b then "true" else "false";
 
-le_checkpoint_name(cp: int) -> Utf8String =
-    if cp == le_cp_alpha_cutoff() {
-        "AlphaCutoff"
-    } else if cp == le_cp_body_cutoff() {
-        "BodyOnlyCutoff"
-    } else if cp == le_cp_iface_cone() {
-        "InterfaceDirtyCone"
-    } else if cp == le_cp_add_fn() {
-        "LiveAddFn"
-    } else if cp == le_cp_remove_fn() {
-        "LiveRemoveFn"
-    } else {
-        "None"
-    };
+le_checkpoint_name(cp: int) -> Utf8String = if cp == le_cp_alpha_cutoff() { "AlphaCutoff" } else if cp
+  == le_cp_body_cutoff() { "BodyOnlyCutoff" } else if cp == le_cp_iface_cone() {
+  "InterfaceDirtyCone"
+} else if cp == le_cp_add_fn() { "LiveAddFn" } else if cp == le_cp_remove_fn() { "LiveRemoveFn" } else {
+  "None"
+};
 
 /// Serializes `rep` as a `zed/livePatchReport` JSON-RPC 2.0 notification.
-le_format_live_patch_report_json(rep: LivePatchReport) -> Utf8String = {
-    local p1 = "{\"ok\":" ++ le_bool_json(rep.ok)
-        ++ ",\"err_code\":" ++ lsp_int_str(rep.err_code)
-        ++ ",\"checkpoint\":\"" ++ le_checkpoint_name(rep.checkpoint)
-        ++ "\",\"slot_id\":" ++ lsp_int_str(rep.slot_id)
-        ++ ",\"slot_version\":" ++ lsp_int_str(rep.slot_version)
-        ++ ",\"tier\":\"" ++ hov_live_tier_name(rep.tier)
-        ++ "\",\"recovery_tier\":\"" ++ hov_live_recovery_name(rep.recovery_tier)
-        ++ "\",\"paused\":" ++ le_bool_json(rep.paused);
-    local p2 = ",\"alpha_cutoff_count\":" ++ lsp_int_str(rep.alpha_cutoff_count)
-        ++ ",\"sig_cutoff_count\":" ++ lsp_int_str(rep.sig_cutoff_count)
-        ++ ",\"recompiled_count\":" ++ lsp_int_str(rep.recompiled_count)
-        ++ ",\"swapped_count\":" ++ lsp_int_str(rep.swapped_count)
-        ++ ",\"callers_recompiled\":" ++ lsp_int_str(rep.callers_recompiled)
-        ++ ",\"lld_invocations\":" ++ lsp_int_str(rep.lld_invocations)
-        ++ ",\"pe_spec_invalidated\":" ++ lsp_int_str(rep.pe_spec_invalidated)
-        ++ ",\"retained_ports_invalidated\":" ++ lsp_int_str(rep.retained_ports_invalidated);
-    local p3 = ",\"values_reused_o1\":" ++ lsp_int_str(rep.values_reused_o1)
-        ++ ",\"values_early_cutoff\":" ++ lsp_int_str(rep.values_early_cutoff)
-        ++ ",\"values_migrated\":" ++ lsp_int_str(rep.values_migrated)
-        ++ ",\"values_dropped_perceus\":" ++ lsp_int_str(rep.values_dropped_perceus)
-        ++ ",\"incompatible_migrations\":" ++ lsp_int_str(rep.incompatible_migrations)
-        ++ ",\"retained_handles_patched\":" ++ lsp_int_str(rep.retained_handles_patched)
-        ++ ",\"retained_handles_released\":" ++ lsp_int_str(rep.retained_handles_released)
-        ++ ",\"frames_unwound\":" ++ lsp_int_str(rep.frames_unwound)
-        ++ ",\"frames_osr_migrated\":" ++ lsp_int_str(rep.frames_osr_migrated)
-        ++ ",\"txns_rolled_back\":" ++ lsp_int_str(rep.txns_rolled_back)
-        ++ ",\"retired_code_pages\":" ++ lsp_int_str(rep.retired_code_pages)
-        ++ ",\"leaked_objects\":" ++ lsp_int_str(rep.leaked_objects)
-        ++ ",\"duplicated_external_writes\":" ++ lsp_int_str(rep.duplicated_external_writes) ++ "}";
-    lsp_format_live_notification("zed/livePatchReport", p1 ++ p2 ++ p3)
-};
+le_format_live_patch_report_json(rep: LivePatchReport) -> Utf8String {
+  p1 = "{\"ok\":"
+    ++ le_bool_json(rep.ok)
+    ++ ",\"err_code\":"
+    ++ lsp_int_str(rep.err_code)
+    ++ ",\"checkpoint\":\""
+    ++ le_checkpoint_name(rep.checkpoint)
+    ++ "\",\"slot_id\":"
+    ++ lsp_int_str(rep.slot_id)
+    ++ ",\"slot_version\":"
+    ++ lsp_int_str(rep.slot_version)
+    ++ ",\"tier\":\""
+    ++ hov_live_tier_name(rep.tier)
+    ++ "\",\"recovery_tier\":\""
+    ++ hov_live_recovery_name(rep.recovery_tier)
+    ++ "\",\"paused\":"
+    ++ le_bool_json(rep.paused);
+  p2 = ",\"alpha_cutoff_count\":"
+    ++ lsp_int_str(rep.alpha_cutoff_count)
+    ++ ",\"sig_cutoff_count\":"
+    ++ lsp_int_str(rep.sig_cutoff_count)
+    ++ ",\"recompiled_count\":"
+    ++ lsp_int_str(rep.recompiled_count)
+    ++ ",\"swapped_count\":"
+    ++ lsp_int_str(rep.swapped_count)
+    ++ ",\"callers_recompiled\":"
+    ++ lsp_int_str(rep.callers_recompiled)
+    ++ ",\"lld_invocations\":"
+    ++ lsp_int_str(rep.lld_invocations)
+    ++ ",\"pe_spec_invalidated\":"
+    ++ lsp_int_str(rep.pe_spec_invalidated)
+    ++ ",\"retained_ports_invalidated\":"
+    ++ lsp_int_str(rep.retained_ports_invalidated);
+  p3 = ",\"values_reused_o1\":"
+    ++ lsp_int_str(rep.values_reused_o1)
+    ++ ",\"values_early_cutoff\":"
+    ++ lsp_int_str(rep.values_early_cutoff)
+    ++ ",\"values_migrated\":"
+    ++ lsp_int_str(rep.values_migrated)
+    ++ ",\"values_dropped_perceus\":"
+    ++ lsp_int_str(rep.values_dropped_perceus)
+    ++ ",\"incompatible_migrations\":"
+    ++ lsp_int_str(rep.incompatible_migrations)
+    ++ ",\"retained_handles_patched\":"
+    ++ lsp_int_str(rep.retained_handles_patched)
+    ++ ",\"retained_handles_released\":"
+    ++ lsp_int_str(rep.retained_handles_released)
+    ++ ",\"frames_unwound\":"
+    ++ lsp_int_str(rep.frames_unwound)
+    ++ ",\"frames_osr_migrated\":"
+    ++ lsp_int_str(rep.frames_osr_migrated)
+    ++ ",\"txns_rolled_back\":"
+    ++ lsp_int_str(rep.txns_rolled_back)
+    ++ ",\"retired_code_pages\":"
+    ++ lsp_int_str(rep.retired_code_pages)
+    ++ ",\"leaked_objects\":"
+    ++ lsp_int_str(rep.leaked_objects)
+    ++ ",\"duplicated_external_writes\":"
+    ++ lsp_int_str(rep.duplicated_external_writes)
+    ++ "}";
+  lsp_format_live_notification("zed/livePatchReport", p1 ++ p2 ++ p3)
+}
 
 /// Serializes `st` as a `zed/liveStatus` JSON-RPC 2.0 response or error envelope.
-le_format_live_status_json(req_id: int, st: LiveSlotStatus) -> Utf8String =
-    if !st.ok {
-        lsp_format_jsonrpc_err(req_id, st.err_code)
-    } else {
-        "{\"jsonrpc\":\"2.0\",\"id\":" ++ lsp_int_str(req_id)
-            ++ ",\"result\":{\"slot_id\":" ++ lsp_int_str(st.slot_id)
-            ++ ",\"version\":" ++ lsp_int_str(st.version)
-            ++ ",\"tier\":\"" ++ hov_live_tier_name(st.tier)
-            ++ "\",\"live_epoch\":" ++ lsp_int_str(st.live_epoch)
-            ++ ",\"code_epoch\":" ++ lsp_int_str(st.code_epoch)
-            ++ ",\"retired_code_pages\":" ++ lsp_int_str(st.retired_code_pages)
-            ++ ",\"pinned_epoch_refs\":" ++ lsp_int_str(st.pinned_epoch_refs)
-            ++ ",\"last_recovery_tier\":\"" ++ hov_live_recovery_name(st.last_recovery_tier)
-            ++ "\",\"reuse_bps\":" ++ lsp_int_str(st.reuse_bps)
-            ++ ",\"active_slots\":" ++ lsp_int_str(st.active_slots)
-            ++ ",\"tombstoned_slots\":" ++ lsp_int_str(st.tombstoned_slots) ++ "}}"
-    };
-
-le_format_slot_hover_card(sess: LiveEvolveSession, slot_id: int) -> Utf8String = {
-    local st = le_handle_live_status(sess, slot_id);
-    if !st.ok {
-        "invalid"
-    } else {
-        hov_format_live_hover_card(st.tier, st.version, st.last_recovery_tier, st.reuse_bps)
-    }
+le_format_live_status_json(req_id: int, st: LiveSlotStatus) -> Utf8String = if !st.ok {
+  lsp_format_jsonrpc_err(req_id, st.err_code)
+} else {
+  "{\"jsonrpc\":\"2.0\",\"id\":"
+    ++ lsp_int_str(req_id)
+    ++ ",\"result\":{\"slot_id\":"
+    ++ lsp_int_str(st.slot_id)
+    ++ ",\"version\":"
+    ++ lsp_int_str(st.version)
+    ++ ",\"tier\":\""
+    ++ hov_live_tier_name(st.tier)
+    ++ "\",\"live_epoch\":"
+    ++ lsp_int_str(st.live_epoch)
+    ++ ",\"code_epoch\":"
+    ++ lsp_int_str(st.code_epoch)
+    ++ ",\"retired_code_pages\":"
+    ++ lsp_int_str(st.retired_code_pages)
+    ++ ",\"pinned_epoch_refs\":"
+    ++ lsp_int_str(st.pinned_epoch_refs)
+    ++ ",\"last_recovery_tier\":\""
+    ++ hov_live_recovery_name(st.last_recovery_tier)
+    ++ "\",\"reuse_bps\":"
+    ++ lsp_int_str(st.reuse_bps)
+    ++ ",\"active_slots\":"
+    ++ lsp_int_str(st.active_slots)
+    ++ ",\"tombstoned_slots\":"
+    ++ lsp_int_str(st.tombstoned_slots)
+    ++ "}}"
 };
 
-le_format_slot_inlay_label(sess: LiveEvolveSession, slot_id: int) -> Utf8String = {
-    local st = le_handle_live_status(sess, slot_id);
-    if !st.ok {
-        ""
-    } else {
-        hov_format_live_inlay_label(st.tier, st.version, st.last_recovery_tier)
-    }
-};
+le_format_slot_hover_card(sess: LiveEvolveSession, slot_id: int) -> Utf8String {
+  st = le_handle_live_status(sess, slot_id);
+  if !st.ok { "invalid" } else {
+    hov_format_live_hover_card(st.tier, st.version, st.last_recovery_tier, st.reuse_bps)
+  }
+}
+
+le_format_slot_inlay_label(sess: LiveEvolveSession, slot_id: int) -> Utf8String {
+  st = le_handle_live_status(sess, slot_id);
+  if !st.ok then "" else hov_format_live_inlay_label(st.tier, st.version, st.last_recovery_tier)
+}
 
 // --- Pinned Hardware-PMU Scaling Drivers (all return strictly > 0 on valid runs) ---
 /// O(1) single-function body-only `didChange -> zed/livePatch` benchmark on an N-slot workspace.
-le_bench_body_only_did_change_o1(sess: LiveEvolveSession, new_alpha: int) -> int = {
-    local sig0 = ler_get(sess.slots.sig_hash, 0, 101);
-    local z0 = fzir_build_affine_fn(3, 1, lsp_cap_live_patch());
-    local empty_r: [int] = [];
-    local req = LivePatchReq(
-        slot_id: 0, new_alpha_hash: new_alpha, new_sig_hash: sig0, zir: z0,
-        is_untrusted: false, reads_secret: false, new_code_size: 52, force_native: true,
-        dirty_root_ids: empty_r, has_schema_change: false, allow_rewind_on_incompat: false,
-        old_schema: le_empty_schema(), new_schema: le_empty_schema(),
-    );
-    local out = le_handle_did_change_live(sess, 0, 2, new_alpha, 0, 0, req, le_idle_snapshot());
-    if !out.ok || out.report.checkpoint != le_cp_body_cutoff()
-        || out.report.recompiled_count != 1 || out.report.callers_recompiled != 0
-        || out.report.lld_invocations != 0 || out.report.retired_code_pages != 0
-        || out.report.leaked_objects != 0
-    {
-        -1
-    } else {
-        out.report.slot_version * 100 + out.report.values_reused_o1
-            + out.report.sig_cutoff_count + 1
-    }
-};
+le_bench_body_only_did_change_o1(sess: LiveEvolveSession, new_alpha: int) -> int {
+  sig0 = ler_get(sess.slots.sig_hash, 0, 101);
+  z0 = fzir_build_affine_fn(3, 1, lsp_cap_live_patch());
+  empty_r: [int] = [];
+  req = LivePatchReq(
+    slot_id: 0,
+    new_alpha_hash: new_alpha,
+    new_sig_hash: sig0,
+    zir: z0,
+    is_untrusted: false,
+    reads_secret: false,
+    new_code_size: 52,
+    force_native: true,
+    dirty_root_ids: empty_r,
+    has_schema_change: false,
+    allow_rewind_on_incompat: false,
+    old_schema: le_empty_schema(),
+    new_schema: le_empty_schema(),
+  );
+  out = le_handle_did_change_live(sess, 0, 2, new_alpha, 0, 0, req, le_idle_snapshot());
+  if !out.ok
+    || out.report.checkpoint != le_cp_body_cutoff()
+    || out.report.recompiled_count != 1
+    || out.report.callers_recompiled != 0
+    || out.report.lld_invocations != 0
+    || out.report.retired_code_pages != 0
+    || out.report.leaked_objects != 0 { -1 } else {
+    out.report.slot_version * 100 + out.report.values_reused_o1 + out.report.sig_cutoff_count + 1
+  }
+}
 
 /// O(N) linear production-path interface migration benchmark via `le_handle_live_patch`.
-le_bench_interface_migration_linear(n_slots: int) -> int = {
-    local cap = lsp_cap_live_patch() + lsp_cap_eval();
-    local s0 = le_build_session(n_slots, cap, true);
-    local sc_v = loop i {
-        while i < s0.vals.root_count;
-        initial v: [int] = [];
-        v' = v.push(if (i mod 4) == 0 { 1 } else { 0 });
-    }.v;
-    local s1 = s0 with { vals = s0.vals with { schema_compat = sc_v } };
-    local old_s = SchemaSpec(
-        field_name_hash: [11, 22, 33],
-        field_type_tag: [ler_ty_narrow_int(), ler_ty_int(), ler_ty_bool()],
-        field_has_default: [0, 0, 0],
+le_bench_interface_migration_linear(n_slots: int) -> int {
+  cap = lsp_cap_live_patch() + lsp_cap_eval();
+  s0 = le_build_session(n_slots, cap, true);
+  sc_v = loop i {
+    while i < s0.vals.root_count;
+    initial .v: [int] = [];
+    v' = v.push(if i mod 4 == 0 then 1 else 0);
+  }.v;
+  s1 = s0 with { vals = s0.vals with { schema_compat = sc_v } };
+  old_s = SchemaSpec(
+    field_name_hash: [11, 22, 33],
+    field_type_tag: [ler_ty_narrow_int(), ler_ty_int(), ler_ty_bool()],
+    field_has_default: [0, 0, 0],
+  );
+  new_s = SchemaSpec(
+    field_name_hash: [22, 11, 44],
+    field_type_tag: [ler_ty_int(), ler_ty_int(), ler_ty_str()],
+    field_has_default: [0, 0, 1],
+  );
+  z_mod = fzir_build_affine_fn(3, 1, lsp_cap_live_patch());
+  idle = le_idle_snapshot();
+  empty_r: [int] = [];
+  groups = s1.slots.count div 4;
+  st = loop g {
+    while g < groups;
+    initial .cur = s1;
+    initial .acc = 1;
+    req = LivePatchReq(
+      slot_id: g * 4,
+      new_alpha_hash: 90000 + g,
+      new_sig_hash: 80000 + g,
+      zir: z_mod,
+      is_untrusted: false,
+      reads_secret: false,
+      new_code_size: 52,
+      force_native: true,
+      dirty_root_ids: empty_r,
+      has_schema_change: true,
+      allow_rewind_on_incompat: false,
+      old_schema: old_s,
+      new_schema: new_s,
     );
-    local new_s = SchemaSpec(
-        field_name_hash: [22, 11, 44],
-        field_type_tag: [ler_ty_int(), ler_ty_int(), ler_ty_str()],
-        field_has_default: [0, 0, 1],
-    );
-    local z_mod = fzir_build_affine_fn(3, 1, lsp_cap_live_patch());
-    local idle = le_idle_snapshot();
-    local empty_r: [int] = [];
-    local groups = s1.slots.count div 4;
-    local st = loop g {
-        while g < groups;
-        initial cur = s1;
-        initial acc = 1;
-        local req = LivePatchReq(
-            slot_id: g * 4, new_alpha_hash: 90000 + g, new_sig_hash: 80000 + g, zir: z_mod,
-            is_untrusted: false, reads_secret: false, new_code_size: 52, force_native: true,
-            dirty_root_ids: empty_r, has_schema_change: true, allow_rewind_on_incompat: false,
-            old_schema: old_s, new_schema: new_s,
-        );
-        local po = le_handle_live_patch(cur, req, idle);
-        cur' = po.sess;
-        acc' = if acc > 0 && po.ok && po.report.leaked_objects == 0 && po.report.retired_code_pages == 0 {
-            acc + po.report.values_migrated + po.report.values_dropped_perceus + 1
-        } else { -1 };
-    };
-    st.acc
-};
+    po = le_handle_live_patch(cur, req, idle);
+    cur' = po.sess;
+    acc' = if acc > 0 && po.ok && po.report.leaked_objects == 0 && po.report.retired_code_pages == 0 then acc
+      + po.report.values_migrated
+      + po.report.values_dropped_perceus
+      + 1 else -1;
+  };
+  st.acc
+}
 
 /// Linear full-slot scan negative control (must fail `Sublinear { max_ratio: 1.5 }`).
-le_bench_linear_scan_neg(sess: LiveEvolveSession) -> int =
-    loop i {
-        while i < sess.slots.count;
-        initial acc = 1;
-        acc' = acc + ler_get(sess.slots.version, i, 0) + ler_get(sess.slots.tier, i, 0);
-    }.acc;
+le_bench_linear_scan_neg(sess: LiveEvolveSession) -> int = loop i {
+  while i < sess.slots.count;
+  initial .acc = 1;
+  acc' = acc + ler_get(sess.slots.version, i, 0) + ler_get(sess.slots.tier, i, 0);
+}.acc;

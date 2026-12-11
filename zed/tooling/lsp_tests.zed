@@ -1,124 +1,119 @@
-// End-to-end LSP, Agent API, and MCP verification facade plus hardware-PMU scaling drivers
-// (`zed/tooling/lsp_tests.zed`, `PortCaps = []`). Composes `lsp_tests/protocol_suite.zed`
-// and `lsp_tests/agent_mcp_suite.zed` on top of `lsp_core*`, `lsp_handlers*`, and `agent_api*`.
+//! End-to-end LSP, Agent API, and MCP verification facade plus hardware-PMU scaling drivers
+//! ([lspt_emit_json_envelope], `zed/tooling/lsp_tests.zed`, `PortCaps = []`). Composes [protocol_suite] and
+//! [agent_mcp_suite] on top of [lsp_core], [lsp_handlers], and [agent_api].
 
 // --- 1. Strict RFC-8259 JSON Envelope Emitter Across LSP, MCP & Agent API ---
 /// Emits one strict RFC-8259 JSON envelope selected by `kind` (`0..=7`: LSP/MCP/Agent/Evals).
-lspt_emit_json_envelope(kind: int) -> Utf8String =
-    if kind == 0 {
-        lsp_format_jsonrpc_ok(1, 2, 1)
-    } else if kind == 1 {
-        lsp_format_jsonrpc_err(2, lsp_err_stale_version())
-    } else if kind == 2 {
-        mcp_handle_request(mcp_server_new(1), 1, mcp_m_initialize(), 0, 0, 0).response_json
-    } else if kind == 3 {
-        local m1 = mcp_handle_request(mcp_server_new(1), 1, mcp_m_initialize(), 0, 0, 0).srv;
-        mcp_handle_request(m1, 2, mcp_m_tools_list(), 0, 0, 0).response_json
-    } else if kind == 4 {
-        local m1 = mcp_handle_request(mcp_server_new(1), 1, mcp_m_initialize(), 0, 0, 0).srv;
-        mcp_handle_request(m1, 3, mcp_m_tools_call(), mcp_tool_repair_apply(), 3, 777).response_json
-    } else if kind == 5 {
-        emit_diag_doc_json(AgentDiagDoc(
-            code_id: diag_code_div_by_zero(),
-            severity: diag_sev_error(),
-            file_id: 7,
-            span_start: 10,
-            span_end: 24,
-            constraints: [1, 2],
-            repairs: [RepairMenuEntry(
-                repair_id: 1,
-                safety: repair_behavior_preserving(),
-                expect_hash: 123456,
-                verified: true,
-                edit_start: 10,
-                edit_end: 24,
-            )],
-        ))
-    } else if kind == 6 {
-        agent_status_json(6, agent_exit_ok(), 4242, agent_api_corpus_size())
-    } else {
-        evals_scorecard_json(evals_score_corpus(evals_build_31_corpus_run(28), 3))
-    };
+lspt_emit_json_envelope(kind: int) -> Utf8String = if kind == 0 {
+  lsp_format_jsonrpc_ok(1, 2, 1)
+} else if kind == 1 { lsp_format_jsonrpc_err(2, lsp_err_stale_version()) } else if kind == 2 {
+  mcp_handle_request(mcp_server_new(1), 1, mcp_m_initialize(), 0, 0, 0).response_json
+} else if kind == 3 {
+  m1 = mcp_handle_request(mcp_server_new(1), 1, mcp_m_initialize(), 0, 0, 0).srv;
+  mcp_handle_request(m1, 2, mcp_m_tools_list(), 0, 0, 0).response_json
+} else if kind == 4 {
+  m1 = mcp_handle_request(mcp_server_new(1), 1, mcp_m_initialize(), 0, 0, 0).srv;
+  mcp_handle_request(m1, 3, mcp_m_tools_call(), mcp_tool_repair_apply(), 3, 777).response_json
+} else if kind == 5 {
+  emit_diag_doc_json(
+    AgentDiagDoc(
+      code_id: diag_code_div_by_zero(),
+      severity: diag_sev_error(),
+      file_id: 7,
+      span_start: 10,
+      span_end: 24,
+      constraints: [1, 2],
+      repairs: [
+        RepairMenuEntry(
+          repair_id: 1,
+          safety: repair_behavior_preserving(),
+          expect_hash: 123456,
+          verified: true,
+          edit_start: 10,
+          edit_end: 24,
+        ),
+      ],
+    ),
+  )
+} else if kind == 6 { agent_status_json(6, agent_exit_ok(), 4242, agent_api_corpus_size()) } else {
+  evals_scorecard_json(evals_score_corpus(evals_build_31_corpus_run(28), 3))
+};
 
 // --- 2. Pinned Hardware-PMU Scaling Drivers (ALL return strictly > 0 on valid runs) ---
 
-/// Unrelated-unit body edit benchmark (`128 -> 1,024`, sublinear <= 2.0x):
-/// exercises `CompileDag` early cutoff and single-atom hot patch with zero full relink.
-lspt_bench_unrelated_body_edit(dag: LspDag, img: UnitImage, host: HostBaseImage, unit_id: int) -> int = {
-    local expected_iface = unit_id + 101;
-    local ed = dag_apply_edit(dag, unit_id, 99123, expected_iface, dom_all());
-    local hp = unit_image_hot_patch(img, host, unit_id, 52, 99991, 2);
-    if !ed.ok || ed.evaluated != 1 || ed.cutoffs < 1 || !hp.ok || hp.lld_invocations != 0 {
-        -1
-    } else {
-        ed.evaluated * 1000 + ed.cutoffs * 100
-            + hp.patched_relocs * 10 + (abs(hp.patch_digest) mod 97) + 1
-    }
-};
+/// Unrelated-unit body edit benchmark (`128 -> 1,024`, sublinear <= 2.0x): exercises `CompileDag` early
+/// cutoff and single-atom hot patch with zero full relink.
+lspt_bench_unrelated_body_edit(dag: LspDag, img: UnitImage, host: HostBaseImage, unit_id: int) -> int {
+  expected_iface = unit_id + 101;
+  ed = dag_apply_edit(dag, unit_id, 99123, expected_iface, dom_all());
+  hp = unit_image_hot_patch(img, host, unit_id, 52, 99991, 2);
+  if !ed.ok || ed.evaluated != 1 || ed.cutoffs < 1 || !hp.ok || hp.lld_invocations != 0 { -1 } else {
+    ed.evaluated * 1000 + ed.cutoffs * 100 + hp.patched_relocs * 10 + abs(hp.patch_digest) mod 97 + 1
+  }
+}
 
 /// Full cold workspace open, fast dev link, span/def indexing, and `--duplicates` (`128 -> 1,024`).
-lspt_bench_cold_open_and_index(n: int) -> int = {
-    local dag = dag_build_workspace_linear(n);
-    local img = unit_image_build_table(n);
-    local host = host_base_default();
-    local fl = fast_dev_link_manifest(img, host);
-    local spans = hov_build_synthetic_index(n);
-    local defs = def_build_synthetic_index(n);
-    local fix = lh_build_batch_fixture(n);
-    local dups = sq_find_duplicates(fix.decl_ids, fix.alpha_hashes);
-    if !fl.ok || !dups.ok || dag.node_count != n || spans.start_off.len != n || defs.ref_start.len != n {
-        -1
-    } else {
-        dag.node_count + fl.linked_atoms + dups.duplicate_groups * 7 + (abs(fl.image_digest) mod 997) + 1
-    }
-};
+lspt_bench_cold_open_and_index(n: int) -> int {
+  dag = dag_build_workspace_linear(n);
+  img = unit_image_build_table(n);
+  host = host_base_default();
+  fl = fast_dev_link_manifest(img, host);
+  spans = hov_build_synthetic_index(n);
+  defs = def_build_synthetic_index(n);
+  fix = lh_build_batch_fixture(n);
+  dups = sq_find_duplicates(fix.decl_ids, fix.alpha_hashes);
+  if !fl.ok || !dups.ok || dag.node_count != n || spans.start_off.len != n || defs.ref_start.len != n {
+    -1
+  } else { dag.node_count + fl.linked_atoms + dups.duplicate_groups * 7 + abs(fl.image_digest) mod 997 + 1 }
+}
 
 // (c) Hot-path hover + definition + `--by-hash` zero-allocation probe (`1,024 -> 8,192`, `0 -> 0 B`).
 local lspt_hot_queries_tail(
-    spans: SpanFactIndex,
-    defs: DefIndex,
-    hidx: AlphaHashIndex,
-    n: int[1..],
-    rem: int,
-    seed: int,
-    acc: int,
-) -> int =
-    if rem <= 0 {
-        acc
-    } else {
-        local k = abs(seed + rem * 31) mod n;
-        local pos = k * 10 + 2;
-        local target_h = (k * 26544357 + 17) mod 1000000007;
-        local h = hov_query_scalar(spans, pos);
-        local d = def_query_scalar(defs, pos);
-        local q = sq_lookup_by_hash_scalar(hidx, target_h);
-        lspt_hot_queries_tail(spans, defs, hidx, n, rem - 1, seed, (acc + h + d + q + 1) mod 1000000007)
-    };
+  spans: SpanFactIndex,
+  defs: DefIndex,
+  hidx: AlphaHashIndex,
+  n: int[1..],
+  rem: int,
+  seed: int,
+  acc: int,
+) -> int = if rem <= 0 { acc } else {
+  k = abs(seed + rem * 31) mod n;
+  pos = k * 10 + 2;
+  target_h = (k * 26544357 + 17) mod 1000000007;
+  h = hov_query_scalar(spans, pos);
+  d = def_query_scalar(defs, pos);
+  q = sq_lookup_by_hash_scalar(hidx, target_h);
+  lspt_hot_queries_tail(spans, defs, hidx, n, rem - 1, seed, (acc + h + d + q + 1) mod 1000000007)
+};
 
 /// Hot-path hover, definition, and `--by-hash` zero-alloc probe (`1,024 -> 8,192`, `ExpectZero`).
 lspt_bench_hot_queries_zero_alloc(
-    spans: SpanFactIndex, defs: DefIndex, hidx: AlphaHashIndex, seed: int,
-) -> int = {
-    local n = spans.start_off.len;
-    if n <= 0 || defs.ref_start.len != n || !hidx.ok || hidx.count != n {
-        -1
-    } else {
-        lspt_hot_queries_tail(spans, defs, hidx, n, 256, seed, 1)
-    }
-};
+  spans: SpanFactIndex,
+  defs: DefIndex,
+  hidx: AlphaHashIndex,
+  seed: int,
+) -> int {
+  n = spans.start_off.len;
+  if n <= 0 || defs.ref_start.len != n || !hidx.ok || hidx.count != n then -1 else lspt_hot_queries_tail(
+    spans,
+    defs,
+    hidx,
+    n,
+    256,
+    seed,
+    1,
+  )
+}
 
 // (d) Intentional O(N) linear scan over all N spans for the `SublinearLimitExceeded` negative control.
-local lspt_full_scan_tail(spans: SpanFactIndex, i: int, n: int, acc: int) -> int =
-    if i >= n {
-        acc
-    } else {
-        local st = spans.start_off[i] else #outOfBounds -> 0;
-        local ty = spans.ty_tag[i] else #outOfBounds -> 0;
-        lspt_full_scan_tail(spans, i + 1, n, (acc + st + ty + 1) mod 1000000007)
-    };
+local lspt_full_scan_tail(spans: SpanFactIndex, i: int, n: int, acc: int) -> int = if i >= n { acc } else {
+  st = spans.start_off[i] else #outOfBounds -> 0;
+  ty = spans.ty_tag[i] else #outOfBounds -> 0;
+  lspt_full_scan_tail(spans, i + 1, n, (acc + st + ty + 1) mod 1000000007)
+};
 
 /// Linear full-span scan negative control verifying `SublinearLimitExceeded` triggers on O(N) work.
-lspt_bench_linear_full_scan_neg(spans: SpanFactIndex) -> int = {
-    local n = spans.start_off.len;
-    if n <= 0 { -1 } else { lspt_full_scan_tail(spans, 0, n, 1) }
-};
+lspt_bench_linear_full_scan_neg(spans: SpanFactIndex) -> int {
+  n = spans.start_off.len;
+  if n <= 0 then -1 else lspt_full_scan_tail(spans, 0, n, 1)
+}

@@ -1,42 +1,186 @@
-// CSR slot-to-roots index builder (`zed/tooling/lsp_core/live_evolve/root_index.zed`, `PortCaps = []`).
-// Builds `off[0..=n_slots]` and `ids[0..root_count]` in O(R + S) via three-pass iterative counting sort.
+//! CSR slot-to-roots index builder ([LerRootIndex], [ler_build_root_index]) and structural field-name record
+//! migration planner ([SchemaSpec], [MigratePlanResult], [ler_plan_record_migration],
+//! `zed/tooling/lsp_core/live_evolve/root_index.zed`, `PortCaps = []`).
 
-struct LerRootIndex {
-    off: [int],
-    ids: [int],
+// --- Value kinds, reconcile states, type tags & error codes ---
+ler_kind_heap_dag() -> int = 1;
+
+ler_kind_memo_cell() -> int = 2;
+
+ler_kind_closure() -> int = 3;
+
+ler_kind_retained_handle() -> int = 4;
+
+ler_state_clean() -> int = 0;
+
+ler_state_verify() -> int = 1;
+
+ler_state_migrate() -> int = 2;
+
+ler_state_stale() -> int = 3;
+
+ler_ty_int() -> int = 1;
+
+ler_ty_f64() -> int = 2;
+
+ler_ty_bool() -> int = 3;
+
+ler_ty_str() -> int = 4;
+
+ler_ty_narrow_int() -> int = 10;
+
+ler_ty_nonneg_int() -> int = 11;
+
+ler_ty_any_scalar() -> int = 12;
+
+ler_ty_union_v2() -> int = 20;
+
+ler_ty_union_v1() -> int = 21;
+
+ler_ok() -> int = 0;
+
+ler_err_bad_dims() -> int = -1;
+
+ler_err_dup_field() -> int = -2;
+
+ler_err_incompatible_schema() -> int = -3;
+
+ler_err_missing_default() -> int = -4;
+
+ler_err_bad_snapshot() -> int = -5;
+
+ler_err_oob_slot() -> int = -6;
+
+struct LerRootIndex { off: [int], ids: [int] }
+
+struct SchemaSpec { field_name_hash: [int], field_type_tag: [int], field_has_default: [int] }
+
+struct MigratePlanResult {
+  ok: bool,
+  err: int,
+  moved_fields: int,
+  reordered_fields: int,
+  added_default_fields: int,
+  dropped_fields: int,
 }
 
-local lri_get(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
-local lri_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+ler_get(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
-local lri_zeros(n: int) -> [int] = loop i { while i < n; initial v: [int] = []; v' = v.push(0); }.v;
+ler_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
 
-local lri_count(ps: [int], ns: int) -> [int] =
-    loop i {
-        while i < ps.len; initial c = lri_zeros(ns);
-        local sid = lri_get(ps, i, -1);
-        c' = if sid >= 0 && sid < ns { lri_set(c, sid, lri_get(c, sid, 0) + 1) } else { c };
-    }.c;
+ler_dims_ok_5(d: int, a0: int, a1: int, a2: int, a3: int, a4: int) -> bool = a0 == d
+  && a1 == d
+  && a2 == d
+  && a3 == d
+  && a4 == d;
 
-local lri_prefix(counts: [int], ns: int) -> [int] =
-    loop s {
-        while s < ns; initial off: [int] = [0]; initial acc = 0;
-        local nxt = acc + lri_get(counts, s, 0);
-        off' = off.push(nxt); acc' = nxt;
-    }.off;
+ler_repeat(n: int, v: int) -> [int] = for i in 0..<n { v };
 
-local lri_place(ps: [int], ns: int, off: [int]) -> [int] =
-    loop i {
-        while i < ps.len; initial ids = lri_zeros(lri_get(off, ns, 0)); initial cur = off;
-        local sid = lri_get(ps, i, -1);
-        local pos = if sid >= 0 && sid < ns { lri_get(cur, sid, -1) } else { -1 };
-        ids' = if pos >= 0 { lri_set(ids, pos, i) } else { ids };
-        cur' = if pos >= 0 { lri_set(cur, sid, pos + 1) } else { cur };
-    }.ids;
+local lri_count(ps: [int], ns: int) -> [int] = loop i {
+  while i < ps.len;
+  initial .c = ler_repeat(ns, 0);
+  sid = ler_get(ps, i, -1);
+  c' = if sid >= 0 && sid < ns then ler_set(c, sid, ler_get(c, sid, 0) + 1) else c;
+}.c;
+
+local lri_prefix(counts: [int], ns: int) -> [int] = loop s {
+  while s < ns;
+  initial .off: [int] = [0];
+  initial acc = 0;
+  nxt = acc + ler_get(counts, s, 0);
+  off' = off.push(nxt);
+  acc' = nxt;
+}.off;
+
+local lri_place(ps: [int], ns: int, off: [int]) -> [int] = loop i {
+  while i < ps.len;
+  initial .ids = ler_repeat(ler_get(off, ns, 0), 0);
+  initial cur = off;
+  sid = ler_get(ps, i, -1);
+  pos = if sid >= 0 && sid < ns then ler_get(cur, sid, -1) else -1;
+  ids' = if pos >= 0 then ler_set(ids, pos, i) else ids;
+  cur' = if pos >= 0 then ler_set(cur, sid, pos + 1) else cur;
+}.ids;
 
 /// Builds a CSR index mapping each slot `s in 0..n_slots` to root indices with `producer_slot[r] == s`.
-ler_build_root_index(producer_slot: [int], n_slots: int) -> LerRootIndex = {
-    local ns = if n_slots < 1 { 1 } else { n_slots };
-    local off = lri_prefix(lri_count(producer_slot, ns), ns);
-    LerRootIndex(off: off, ids: lri_place(producer_slot, ns, off))
-};
+ler_build_root_index(producer_slot: [int], n_slots: int) -> LerRootIndex {
+  ns = max(n_slots, 1);
+  off = lri_prefix(lri_count(producer_slot, ns), ns);
+  LerRootIndex(off:, ids: lri_place(producer_slot, ns, off))
+}
+
+// --- Structural Field-Name Record Migration Planner (MigratePlan, section 3.2) ---
+/// Returns true iff tag [o] widens losslessly to [n] (id, narrow/nonneg->int, scalar->any, union v1->v2).
+ler_subtype_ok(o: int, n: int) -> bool = o > 0
+  && n > 0
+  && (o == n
+    || (o == 10 || o == 11) && n == 1
+    || (o == 1 || o == 3 || o == 10 || o == 11) && n == 12
+    || o == 21 && n == 20);
+
+ler_find_field(names: [int], target: int) -> int = loop i {
+  while i < names.len;
+  initial .found = -1;
+  found' = if found < 0 && ler_get(names, i, -1) == target then i else found;
+}.found;
+
+ler_schema_valid(s: SchemaSpec) -> int {
+  n = s.field_name_hash.len;
+  if n > 64 || s.field_type_tag.len != n || s.field_has_default.len != n { ler_err_bad_dims() } else {
+    loop i {
+      while i < n;
+      initial .err = ler_ok();
+      nm = ler_get(s.field_name_hash, i, -1);
+      ty = ler_get(s.field_type_tag, i, 0);
+      err' = if err != ler_ok() { err } else if ty <= 0 { ler_err_bad_dims() } else if ler_find_field(
+        s.field_name_hash,
+        nm,
+      )
+        != i { ler_err_dup_field() } else { ler_ok() };
+    }.err
+  }
+}
+
+local ler_mp_err(e: int) -> MigratePlanResult = MigratePlanResult(
+  ok: false,
+  err: e,
+  moved_fields: 0,
+  reordered_fields: 0,
+  added_default_fields: 0,
+  dropped_fields: 0,
+);
+
+/// Plans record migration from [old_s] to [new_s] by field hash, checking subtyping and defaults.
+ler_plan_record_migration(old_s: SchemaSpec, new_s: SchemaSpec) -> MigratePlanResult {
+  e1 = ler_schema_valid(old_s);
+  e2 = ler_schema_valid(new_s);
+  if e1 != ler_ok() { ler_mp_err(e1) } else if e2 != ler_ok() { ler_mp_err(e2) } else {
+    st = loop i {
+      while i < new_s.field_name_hash.len;
+      initial .err = ler_ok();
+      initial .moved = 0;
+      initial .reord = 0;
+      initial .added = 0;
+      oi = ler_find_field(old_s.field_name_hash, ler_get(new_s.field_name_hash, i, -1));
+      sub_ok = oi >= 0
+        && ler_subtype_ok(ler_get(old_s.field_type_tag, oi, 0), ler_get(new_s.field_type_tag, i, 0));
+      has_def = ler_get(new_s.field_has_default, i, 0) != 0;
+      err' = if err != ler_ok() { err } else if oi >= 0 && !sub_ok {
+        ler_err_incompatible_schema()
+      } else if oi < 0 && !has_def { ler_err_missing_default() } else { ler_ok() };
+      moved' = moved + if sub_ok { 1 } else { 0 };
+      reord' = reord + if sub_ok && oi != i { 1 } else { 0 };
+      added' = added + if oi < 0 && has_def { 1 } else { 0 };
+    };
+    if st.err != ler_ok() { ler_mp_err(st.err) } else {
+      MigratePlanResult(
+        ok: true,
+        err: ler_ok(),
+        moved_fields: st.moved,
+        reordered_fields: st.reord,
+        added_default_fields: st.added,
+        dropped_fields: old_s.field_name_hash.len - st.moved,
+      )
+    }
+  }
+}

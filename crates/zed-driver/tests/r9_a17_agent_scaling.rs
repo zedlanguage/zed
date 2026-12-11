@@ -15,7 +15,7 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling_fresh,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -39,7 +39,12 @@ fn compile_escape_jit() -> Result<(JitModule, FuncId), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut src = fs::read_to_string(root.join("zed/tooling/agent_api/repair_rpc.zed"))?;
     src.push_str("\nmain(bs: Bytes) -> int = rpc_escape_json_bytes(bs).len;\n");
-    let mut unit = compile_source("r9_a17_agent_escape.zed", &src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "r9_a17_agent_escape.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",

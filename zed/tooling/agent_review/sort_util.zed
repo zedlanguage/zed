@@ -53,20 +53,21 @@ str_cmp(a: Utf8String, b: Utf8String) -> int[-1..=1] {
   if diff != 0 then diff else if la < lb then -1 else if la > lb then 1 else 0
 }
 
-/// Merges two sorted runs `src[lo..mid]` and `src[mid..hi]` of UTF-8 strings.
+/// Merges two sorted runs `src[lo..mid]` and `src[mid..hi]` of UTF-8 strings onto [acc].
 ///
 /// ## Params
+/// - [acc]: Destination accumulator array.
 /// - [src]: Source string array.
 /// - [lo]: Left run start index.
 /// - [mid]: Split index.
 /// - [hi]: Right run end index.
 ///
 /// ## Returns
-/// Merged sorted run.
-local merge_str_run(src: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] = loop {
+/// [acc] extended with the merged sorted run.
+local merge_str_run(acc: [Utf8String], src: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] = loop {
   initial l = lo;
   initial r = mid;
-  initial .out: [Utf8String] = [];
+  initial .out = acc;
   while l < mid || r < hi;
   if l < mid && r < hi {
     sl = src[l] else #outOfBounds -> "";
@@ -107,7 +108,7 @@ sort_strs(xs: [Utf8String]) -> [Utf8String] {
         while pos < n;
         mid = if pos + width < n then pos + width else n;
         hi = if pos + width * 2 < n then pos + width * 2 else n;
-        built' = built.concat(merge_str_run(cur, pos, mid, hi));
+        built' = merge_str_run(built, cur, pos, mid, hi);
         pos' = hi;
       }.built;
       cur' = next_arr;
@@ -145,9 +146,10 @@ dedup_sorted_strs(sorted: [Utf8String]) -> [Utf8String] = loop i {
 /// Canonical sorted unique string set.
 canonical_str_set(xs: [Utf8String]) -> [Utf8String] = dedup_sorted_strs(sort_strs(xs));
 
-/// Merges two index runs `order[lo..mid]` and `order[mid..hi]` stably by ascending `keys[idx]`.
+/// Merges two index runs `order[lo..mid]` and `order[mid..hi]` stably onto [acc] by ascending `keys[idx]`.
 ///
 /// ## Params
+/// - [acc]: Destination index accumulator.
 /// - [order]: Current index permutation array.
 /// - [keys]: Integer sort keys aligned with indices `0..<keys.len`.
 /// - [lo]: Left run start index.
@@ -155,11 +157,11 @@ canonical_str_set(xs: [Utf8String]) -> [Utf8String] = dedup_sorted_strs(sort_str
 /// - [hi]: Right run end index.
 ///
 /// ## Returns
-/// Merged index run sorted stably by [keys].
-local merge_idx_run(order: [int], keys: [int], lo: int, mid: int, hi: int) -> [int] = loop {
+/// [acc] extended with the merged index run sorted stably by [keys].
+local merge_idx_run(acc: [int], order: [int], keys: [int], lo: int, mid: int, hi: int) -> [int] = loop {
   initial l = lo;
   initial r = mid;
-  initial .out: [int] = [];
+  initial .out = acc;
   while l < mid || r < hi;
   if l < mid && r < hi {
     il = order[l] else #outOfBounds -> 0;
@@ -203,7 +205,7 @@ sort_indices_by_int_key(keys: [int]) -> [int] {
         while pos < n;
         mid = if pos + width < n then pos + width else n;
         hi = if pos + width * 2 < n then pos + width * 2 else n;
-        built' = built.concat(merge_idx_run(cur, keys, pos, mid, hi));
+        built' = merge_idx_run(built, cur, keys, pos, mid, hi);
         pos' = hi;
       }.built;
       cur' = next_arr;
@@ -236,9 +238,10 @@ cmp_site_triple(
   if fc != 0 then fc else str_cmp(k_a, k_b)
 };
 
-/// Merges two index runs `order[lo..mid]` and `order[mid..hi]` stably by `(ids[i], fns[i], kinds[i])`.
+/// Merges two index runs `order[lo..mid]` and `order[mid..hi]` stably onto [acc] by `(ids, fns, kinds)`.
 ///
 /// ## Params
+/// - [acc]: Destination index accumulator.
 /// - [order]: Current index permutation.
 /// - [ids]: Site ID array.
 /// - [fns]: Function name array.
@@ -248,8 +251,9 @@ cmp_site_triple(
 /// - [hi]: Right run end.
 ///
 /// ## Returns
-/// Merged sorted index slice.
+/// [acc] extended with the merged sorted index slice.
 local merge_triple_run(
+  acc: [int],
   order: [int],
   ids: [int],
   fns: [Utf8String],
@@ -260,7 +264,7 @@ local merge_triple_run(
 ) -> [int] = loop {
   initial l = lo;
   initial r = mid;
-  initial .out: [int] = [];
+  initial .out = acc;
   while l < mid || r < hi;
   if l < mid && r < hi {
     il = order[l] else #outOfBounds -> 0;
@@ -312,7 +316,7 @@ sort_indices_by_site_triple(ids: [int], fns: [Utf8String], kinds: [Utf8String]) 
         while pos < n;
         mid = if pos + width < n then pos + width else n;
         hi = if pos + width * 2 < n then pos + width * 2 else n;
-        built' = built.concat(merge_triple_run(cur, ids, fns, kinds, pos, mid, hi));
+        built' = merge_triple_run(built, cur, ids, fns, kinds, pos, mid, hi);
         pos' = hi;
       }.built;
       cur' = next_arr;

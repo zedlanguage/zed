@@ -20,18 +20,19 @@ use zed_codegen::{
 };
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig,
-    compile_source, format_source, format_word_surface, inspect_elf64, run_jit,
-    verify_differential,
+    SyntaxMode, compile_source_with_mode, format_source_with_mode, format_word_surface,
+    inspect_elf64, run_jit, verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_rt::{OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
 const LIVE_EVOLVE_CORE_BUNDLE: &[&str] = &[
     "zed/tooling/repl/futamura_zir.zed",
+    "zed/tooling/repl/futamura_zir_wx.zed",
     "zed/tooling/lsp_core/dag.zed",
     "zed/tooling/lsp_core/unit_image.zed",
     "zed/tooling/lsp_core.zed",
@@ -39,11 +40,13 @@ const LIVE_EVOLVE_CORE_BUNDLE: &[&str] = &[
     "zed/tooling/lsp_core/live_evolve/reconcile.zed",
     "zed/tooling/lsp_core/live_evolve/stack_patch.zed",
     "zed/tooling/lsp_core/live_evolve.zed",
+    "zed/tooling/lsp_core/live_evolve/patch_commit.zed",
     "zed/tooling/lsp_core/live_evolve/slot_ops.zed",
 ];
 
 const LIVE_EVOLVE_BUNDLE: &[&str] = &[
     "zed/tooling/repl/futamura_zir.zed",
+    "zed/tooling/repl/futamura_zir_wx.zed",
     "zed/tooling/lsp_core/dag.zed",
     "zed/tooling/lsp_core/unit_image.zed",
     "zed/tooling/lsp_core.zed",
@@ -52,12 +55,14 @@ const LIVE_EVOLVE_BUNDLE: &[&str] = &[
     "zed/tooling/lsp_core/live_evolve/reconcile.zed",
     "zed/tooling/lsp_core/live_evolve/stack_patch.zed",
     "zed/tooling/lsp_core/live_evolve.zed",
+    "zed/tooling/lsp_core/live_evolve/patch_commit.zed",
     "zed/tooling/lsp_core/live_evolve/slot_ops.zed",
     "zed/tooling/lsp_core/live_evolve/telemetry.zed",
 ];
 
 const ALL_23_LSP_MODULES: &[&str] = &[
     "zed/tooling/repl/futamura_zir.zed",
+    "zed/tooling/repl/futamura_zir_wx.zed",
     "zed/tooling/lsp_core/dag.zed",
     "zed/tooling/lsp_core/unit_image.zed",
     "zed/tooling/lsp_core.zed",
@@ -78,6 +83,7 @@ const ALL_23_LSP_MODULES: &[&str] = &[
     "zed/tooling/lsp_core/live_evolve/reconcile.zed",
     "zed/tooling/lsp_core/live_evolve/stack_patch.zed",
     "zed/tooling/lsp_core/live_evolve.zed",
+    "zed/tooling/lsp_core/live_evolve/patch_commit.zed",
     "zed/tooling/lsp_core/live_evolve/slot_ops.zed",
     "zed/tooling/lsp_core/live_evolve/telemetry.zed",
 ];
@@ -89,6 +95,7 @@ const OWN_MODULES: &[&str] = &[
     "zed/tooling/lsp_core/live_evolve/reconcile.zed",
     "zed/tooling/lsp_core/live_evolve/stack_patch.zed",
     "zed/tooling/lsp_core/live_evolve.zed",
+    "zed/tooling/lsp_core/live_evolve/patch_commit.zed",
     "zed/tooling/lsp_core/live_evolve/slot_ops.zed",
     "zed/tooling/lsp_core/live_evolve/telemetry.zed",
 ];
@@ -269,7 +276,8 @@ fn assemble_modules(paths: &[&str]) -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "zed-check errors in `{name}`:\n{}",
@@ -287,7 +295,12 @@ fn run_jit_canonical(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
 
 fn assert_4way_and_elf_audit(tag: &str, full_src: &str, expected: &str) -> TestRes {
     let unit = compile_checked_default(&format!("{tag}.zed"), full_src)?;
-    let rep = verify_differential(tag, full_src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag,
+        full_src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         rep.kernel_canonical == expected
             && rep.jit_pre_pe_canonical == expected
@@ -349,14 +362,19 @@ fn r9_lsp_live_evolve_all_modules_parse_format_and_check_cleanly() -> TestRes {
         let loc = src.lines().count();
         assert!(loc <= 500, "`{rel}` has {loc} LOC (> 500 limit)");
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(idx as u32 + 1), &src, &mut interner);
+        let parsed = parse_module_with_mode(
+            FileId(idx as u32 + 1),
+            &src,
+            &mut interner,
+            SyntaxMode::DotAssign,
+        );
         assert!(
             parsed.errors.is_empty(),
             "parse errors in `{rel}`: {:?}",
             parsed.errors
         );
-        let fmt1 = format_source(rel, &src)?;
-        let fmt2 = format_source(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on `{rel}`"
@@ -392,8 +410,8 @@ mk_patch_req(p: [int], roots: [int]) -> LivePatchReq =
     );
 
 chk_r2(r: LiveEvolveResult, ix: [int]) -> bool = {
-    local p = r.report; local s = r.sess;
-    local k0 = ler_get(ix, 0, 0); local k1 = ler_get(ix, 1, 0); local k4 = ler_get(ix, 3, 0);
+    p = r.report; s = r.sess;
+    k0 = ler_get(ix, 0, 0); k1 = ler_get(ix, 1, 0); k4 = ler_get(ix, 3, 0);
     r.ok && p.checkpoint == le_cp_body_cutoff() && p.recompiled_count == 1 && p.swapped_count == 1
         && p.callers_recompiled == 0 && p.sig_cutoff_count == 1 && p.lld_invocations == 0
         && p.retired_code_pages == 0 && p.leaked_objects == 0
@@ -402,8 +420,8 @@ chk_r2(r: LiveEvolveResult, ix: [int]) -> bool = {
         && ler_get(s.slots.version, k1, 0) == 1 && ler_get(s.slots.version, k4, 0) == 1
 };
 chk_r3(r: LiveEvolveResult, ix: [int]) -> bool = {
-    local p = r.report; local s = r.sess;
-    local k1 = ler_get(ix, 1, 0); local k3 = ler_get(ix, 2, 0); local k4 = ler_get(ix, 3, 0);
+    p = r.report; s = r.sess;
+    k1 = ler_get(ix, 1, 0); k3 = ler_get(ix, 2, 0); k4 = ler_get(ix, 3, 0);
     r.ok && p.checkpoint == le_cp_iface_cone() && p.recompiled_count == 4 && p.swapped_count == 4
         && p.callers_recompiled == 3 && p.alpha_cutoff_count == 1 && p.pe_spec_invalidated == 4
         && p.lld_invocations == 0
@@ -412,14 +430,14 @@ chk_r3(r: LiveEvolveResult, ix: [int]) -> bool = {
         && dag_lookup_dirty_flag(s.dag, k3) == 1 && dag_lookup_dirty_flag(s.dag, k4) == 0
 };
 main() -> (bool, int, int, int) = {
-    local idle = le_idle_snapshot(); local ix = [0, 1, 3, 4];
-    local r1 = le_handle_did_change_live(le_build_session(16, lsp_cap_live_patch() + lsp_cap_eval(), true), 0, 2, 9001, 0, 0, mk_patch_req([0, 11, 101, 48], [0]), idle);
-    local p1 = r1.report;
-    local ok1 = r1.ok && p1.checkpoint == le_cp_alpha_cutoff() && p1.recompiled_count == 0 && p1.swapped_count == 0 && !p1.paused && p1.alpha_cutoff_count == 1;
-    local r2 = le_handle_did_change_live(r1.sess, 0, 3, 9002, 0, 0, mk_patch_req([0, 505, 101, 52], [0, 16]), idle);
-    local ok2 = ok1 && chk_r2(r2, ix);
-    local rec2 = r2.report.recompiled_count;
-    local r3 = le_handle_did_change_live(r2.sess, 0, 4, 9003, 1, 77, mk_patch_req([0, 606, 909, 56], [0, 1, 2, 3]), idle);
+    idle = le_idle_snapshot(); ix = [0, 1, 3, 4];
+    r1 = le_handle_did_change_live(le_build_session(16, lsp_cap_live_patch() + lsp_cap_eval(), true), 0, 2, 9001, 0, 0, mk_patch_req([0, 11, 101, 48], [0]), idle);
+    p1 = r1.report;
+    ok1 = r1.ok && p1.checkpoint == le_cp_alpha_cutoff() && p1.recompiled_count == 0 && p1.swapped_count == 0 && !p1.paused && p1.alpha_cutoff_count == 1;
+    r2 = le_handle_did_change_live(r1.sess, 0, 3, 9002, 0, 0, mk_patch_req([0, 505, 101, 52], [0, 16]), idle);
+    ok2 = ok1 && chk_r2(r2, ix);
+    rec2 = r2.report.recompiled_count;
+    r3 = le_handle_did_change_live(r2.sess, 0, 4, 9003, 1, 77, mk_patch_req([0, 606, 909, 56], [0, 1, 2, 3]), idle);
     (ok2 && chk_r3(r3, ix), rec2, r3.report.recompiled_count, r3.sess.ep.retired_code_pages)
 };
 "#;
@@ -435,16 +453,16 @@ mk_req_p0(sid: int, alpha: int, sig: int, sz: int, roots: [int]) -> LivePatchReq
     );
 
 main() -> (bool, int, int) = {
-    local s0 = le_build_session(16, lsp_cap_live_patch() + lsp_cap_eval(), true);
-    local idle = le_idle_snapshot();
-    local s1a = le_handle_live_patch(s0, mk_req_p0(1, 22, 202, 48, [1]), idle);
-    local s1b = le_handle_live_patch(s1a.sess, mk_req_p0(1, 522, 202, 52, [1, 17]), idle);
-    local s1i = le_handle_live_patch(s1b.sess, mk_req_p0(1, 622, 9202, 56, [1, 3]), idle);
-    local s10i = le_handle_live_patch(s1i.sess, mk_req_p0(10, 733, 9311, 52, []), idle);
-    local imm_stale = ler_get(s10i.sess.vals.state_tag, 10, 0) == ler_state_stale()
+    s0 = le_build_session(16, lsp_cap_live_patch() + lsp_cap_eval(), true);
+    idle = le_idle_snapshot();
+    s1a = le_handle_live_patch(s0, mk_req_p0(1, 22, 202, 48, [1]), idle);
+    s1b = le_handle_live_patch(s1a.sess, mk_req_p0(1, 522, 202, 52, [1, 17]), idle);
+    s1i = le_handle_live_patch(s1b.sess, mk_req_p0(1, 622, 9202, 56, [1, 3]), idle);
+    s10i = le_handle_live_patch(s1i.sess, mk_req_p0(10, 733, 9311, 52, []), idle);
+    imm_stale = ler_get(s10i.sess.vals.state_tag, 10, 0) == ler_state_stale()
         && ler_get(s10i.sess.vals.rc_live, 10, 99) == 0 && ler_verify_table_conservation(s10i.sess.vals);
-    local s10b = le_handle_live_patch(s10i.sess, mk_req_p0(10, 833, 9311, 52, [10]), idle);
-    local ok = s1a.ok && s1a.report.checkpoint == le_cp_alpha_cutoff() && s1a.report.recompiled_count == 0
+    s10b = le_handle_live_patch(s10i.sess, mk_req_p0(10, 833, 9311, 52, [10]), idle);
+    ok = s1a.ok && s1a.report.checkpoint == le_cp_alpha_cutoff() && s1a.report.recompiled_count == 0
         && s1b.ok && s1b.report.checkpoint == le_cp_body_cutoff() && s1b.report.recompiled_count == 1 && s1b.report.callers_recompiled == 0 && s1b.report.swapped_count == 1 && ler_get(s1b.sess.slots.version, 3, 0) == 1
         && s1i.ok && s1i.report.checkpoint == le_cp_iface_cone() && s1i.report.recompiled_count == 2 && s1i.report.callers_recompiled == 1 && s1i.report.swapped_count == 2 && ler_get(s1i.sess.slots.version, 3, 0) == 2 && ler_get(s1i.sess.slots.version, 2, 0) == 1
         && s10i.ok && imm_stale && s10b.ok && s10b.report.checkpoint == le_cp_body_cutoff()
@@ -457,27 +475,27 @@ main() -> (bool, int, int) = {
 
 const SLOT_LIFECYCLE_DRIVER: &str = r#"
 main() -> (bool, int, int, int) = {
-    local cap = lsp_cap_live_patch() + lsp_cap_eval();
-    local s0 = le_build_session(16, cap, true);
-    local idle = le_idle_snapshot();
-    local add_req = LiveAddReq(
+    cap = lsp_cap_live_patch() + lsp_cap_eval();
+    s0 = le_build_session(16, cap, true);
+    idle = le_idle_snapshot();
+    add_req = LiveAddReq(
         alpha_hash: 777, sig_hash: 888, zir: fzir_build_affine_fn(3, 2, lsp_cap_live_patch()),
         is_untrusted: false, reads_secret: false, code_size: 48, code_cap: 64,
         rt_sym_id: 2, jit_threshold: 3, force_native: false,
     );
-    local r4 = le_handle_live_add_fn(s0, add_req);
-    local new_sid = r4.report.slot_id;
-    local e_inv_nocap = le_invoke_slot(le_with_srv(r4.sess, r4.sess.srv, 0), new_sid);
-    local e_inv_uninit = le_invoke_slot(le_with_srv(r4.sess, lsp_server_new(0, 9, 0, 16), cap), new_sid);
-    local e_inv_shut = le_invoke_slot(le_with_srv(r4.sess, lsp_handle_shutdown(r4.sess.srv).srv, cap), new_sid);
-    local ev_only = le_with_srv(r4.sess, r4.sess.srv, lsp_cap_eval());
-    local eo1 = le_invoke_slot(ev_only, new_sid);
-    local eo2 = le_invoke_slot(eo1.sess, new_sid);
-    local eo3 = le_invoke_slot(eo2.sess, new_sid);
-    local inv1 = le_invoke_slot(r4.sess, new_sid);
-    local inv2 = le_invoke_slot(inv1.sess, new_sid);
-    local inv3 = le_invoke_slot(inv2.sess, new_sid);
-    local active_snap = LiveStackSnapshot(
+    r4 = le_handle_live_add_fn(s0, add_req);
+    new_sid = r4.report.slot_id;
+    e_inv_nocap = le_invoke_slot(le_with_srv(r4.sess, r4.sess.srv, 0), new_sid);
+    e_inv_uninit = le_invoke_slot(le_with_srv(r4.sess, lsp_server_new(0, 9, 0, 16), cap), new_sid);
+    e_inv_shut = le_invoke_slot(le_with_srv(r4.sess, lsp_handle_shutdown(r4.sess.srv).srv, cap), new_sid);
+    ev_only = le_with_srv(r4.sess, r4.sess.srv, lsp_cap_eval());
+    eo1 = le_invoke_slot(ev_only, new_sid);
+    eo2 = le_invoke_slot(eo1.sess, new_sid);
+    eo3 = le_invoke_slot(eo2.sess, new_sid);
+    inv1 = le_invoke_slot(r4.sess, new_sid);
+    inv2 = le_invoke_slot(inv1.sess, new_sid);
+    inv3 = le_invoke_slot(inv2.sess, new_sid);
+    active_snap = LiveStackSnapshot(
         depth: 1, sandbox_mode: false, wave_checkpoint_depth: 0, live_heap_objs: 4,
         frame_slot: [new_sid], frame_alpha: [777], frame_pc: [12], frame_local_rcs: [2],
         frame_must_consume: [0], frame_committed_ext_write: [0], frame_uncommitted_txn: [0],
@@ -485,19 +503,19 @@ main() -> (bool, int, int, int) = {
         frame_osr_effects_ok: [1], frame_osr_handles_ok: [1], frame_schema_compat: [0],
         frame_has_stale_closure: [0], frame_port_reads_logged: [1],
     );
-    local r5 = le_handle_live_remove_fn(inv3.sess, new_sid, [], active_snap);
-    local premature_drain = le_drain_retired_epochs(r5.sess, r5.sess.ep.live_epoch + 10);
-    local drained = le_complete_deferred_frame(premature_drain);
-    local call_removed = le_invoke_slot(drained, new_sid);
-    local double_remove = le_handle_live_remove_fn(drained, new_sid, [], idle);
-    local ro_sess = le_with_srv(drained, drained.srv, 0);
-    local st0 = le_handle_live_status(ro_sess, 0);
-    local st16 = le_handle_live_status(ro_sess, new_sid);
-    local e_add_nocap = le_handle_live_add_fn(ro_sess, add_req);
-    local e_rem_nocap = le_handle_live_remove_fn(ro_sess, 0, [], idle);
-    local e_st_uninit = le_handle_live_status(le_with_srv(s0, lsp_server_new(0, 9, 0, 16), cap), 0);
-    local e_add_rt = le_handle_live_add_fn(s0, LiveAddReq(alpha_hash: 1, sig_hash: 2, zir: fzir_build_affine_fn(3, 2, 1), is_untrusted: false, reads_secret: false, code_size: 48, code_cap: 64, rt_sym_id: 99, jit_threshold: 4, force_native: false));
-    local all_ok = r4.ok && new_sid == 16 && r4.report.tier == le_tier_interp()
+    r5 = le_handle_live_remove_fn(inv3.sess, new_sid, [], active_snap);
+    premature_drain = le_drain_retired_epochs(r5.sess, r5.sess.ep.live_epoch + 10);
+    drained = le_complete_deferred_frame(premature_drain);
+    call_removed = le_invoke_slot(drained, new_sid);
+    double_remove = le_handle_live_remove_fn(drained, new_sid, [], idle);
+    ro_sess = le_with_srv(drained, drained.srv, 0);
+    st0 = le_handle_live_status(ro_sess, 0);
+    st16 = le_handle_live_status(ro_sess, new_sid);
+    e_add_nocap = le_handle_live_add_fn(ro_sess, add_req);
+    e_rem_nocap = le_handle_live_remove_fn(ro_sess, 0, [], idle);
+    e_st_uninit = le_handle_live_status(le_with_srv(s0, lsp_server_new(0, 9, 0, 16), cap), 0);
+    e_add_rt = le_handle_live_add_fn(s0, LiveAddReq(alpha_hash: 1, sig_hash: 2, zir: fzir_build_affine_fn(3, 2, 1), is_untrusted: false, reads_secret: false, code_size: 48, code_cap: 64, rt_sym_id: 99, jit_threshold: 4, force_native: false));
+    all_ok = r4.ok && new_sid == 16 && r4.report.tier == le_tier_interp()
         && unit_image_validate(r4.sess.img, r4.sess.host) == uimg_ok() && dag_validate(r4.sess.dag) == dag_ok()
         && !e_inv_nocap.ok && e_inv_nocap.err_code == lsp_err_cap_denied()
         && !e_inv_uninit.ok && e_inv_uninit.err_code == lsp_err_not_initialized()
@@ -522,7 +540,7 @@ main() -> (bool, int, int, int) = {
 fn r9_lsp_live_evolve_three_checkpoints_4way_parity() -> TestRes {
     let full = format!(
         "{}\n{CHECKPOINTS_DRIVER}\n",
-        assemble_modules(&LIVE_EVOLVE_CORE_BUNDLE[..8])?
+        assemble_modules(LIVE_EVOLVE_CORE_BUNDLE)?
     );
     assert_4way_and_elf_audit(
         "r9_lsp_le_3checkpoints",
@@ -535,7 +553,7 @@ fn r9_lsp_live_evolve_three_checkpoints_4way_parity() -> TestRes {
 fn r9_lsp_live_evolve_slot1_and_stale_closure_4way_parity() -> TestRes {
     let full = format!(
         "{}\n{SLOT1_AND_STALE_CLOSURE_DRIVER}\n",
-        assemble_modules(&LIVE_EVOLVE_CORE_BUNDLE[..8])?
+        assemble_modules(LIVE_EVOLVE_CORE_BUNDLE)?
     );
     assert_4way_and_elf_audit(
         "r9_lsp_le_slot1_closure",
@@ -569,17 +587,17 @@ mk_snap3(sb: bool, wcd: int, slots: [int], mc: [int], ext: [int], txn: [int], cu
     );
 
 main() -> (bool, int, int, int, int) = {
-    local old_s = SchemaSpec(field_name_hash: [10, 20, 30], field_type_tag: [ler_ty_narrow_int(), ler_ty_union_v1(), ler_ty_bool()], field_has_default: [0, 0, 0]);
-    local new_s = SchemaSpec(field_name_hash: [20, 10, 40], field_type_tag: [ler_ty_union_v2(), ler_ty_int(), ler_ty_str()], field_has_default: [0, 0, 1]);
-    local mp_ok = ler_plan_record_migration(old_s, new_s);
-    local bad_narrow = ler_plan_record_migration(SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_int()], field_has_default: [0]), SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_narrow_int()], field_has_default: [0]));
-    local bad_union = ler_plan_record_migration(SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_union_v2()], field_has_default: [0]), SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_union_v1()], field_has_default: [0]));
-    local bad_def = ler_plan_record_migration(SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_int()], field_has_default: [0]), SchemaSpec(field_name_hash: [10, 99], field_type_tag: [ler_ty_int(), ler_ty_int()], field_has_default: [0, 0]));
-    local bad_dup = ler_plan_record_migration(SchemaSpec(field_name_hash: [10, 10], field_type_tag: [ler_ty_int(), ler_ty_int()], field_has_default: [0, 0]), new_s);
+    old_s = SchemaSpec(field_name_hash: [10, 20, 30], field_type_tag: [ler_ty_narrow_int(), ler_ty_union_v1(), ler_ty_bool()], field_has_default: [0, 0, 0]);
+    new_s = SchemaSpec(field_name_hash: [20, 10, 40], field_type_tag: [ler_ty_union_v2(), ler_ty_int(), ler_ty_str()], field_has_default: [0, 0, 1]);
+    mp_ok = ler_plan_record_migration(old_s, new_s);
+    bad_narrow = ler_plan_record_migration(SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_int()], field_has_default: [0]), SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_narrow_int()], field_has_default: [0]));
+    bad_union = ler_plan_record_migration(SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_union_v2()], field_has_default: [0]), SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_union_v1()], field_has_default: [0]));
+    bad_def = ler_plan_record_migration(SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_int()], field_has_default: [0]), SchemaSpec(field_name_hash: [10, 99], field_type_tag: [ler_ty_int(), ler_ty_int()], field_has_default: [0, 0]));
+    bad_dup = ler_plan_record_migration(SchemaSpec(field_name_hash: [10, 10], field_type_tag: [ler_ty_int(), ler_ty_int()], field_has_default: [0, 0]), new_s);
 
-    local pslots = [0, 0, 1, 0, 1, 2, 3, 3];
-    local ridx = ler_build_root_index(pslots, 4);
-    local tbl = LiveValueTable(
+    pslots = [0, 0, 1, 0, 1, 2, 3, 3];
+    ridx = ler_build_root_index(pslots, 4);
+    tbl = LiveValueTable(
         root_count: 8, live_root_count: 8, live_objects_total: 12, live_handles_total: 3,
         val_kind: [1, 2, 3, 4, 4, 4, 1, 2], producer_slot: pslots,
         producer_alpha: [11, 11, 12, 11, 12, 13, 14, 14],
@@ -590,22 +608,22 @@ main() -> (bool, int, int, int, int) = {
         rc_live: [1, 2, 2, 2, 1, 1, 2, 1], state_tag: [0, 0, 0, 0, 0, 0, 0, 0], reconciled_epoch: [0, 0, 0, 0, 0, 0, 0, 0],
         slot_root_off: ridx.off, slot_root_ids: ridx.ids,
     );
-    local rr = ler_reconcile_cone(tbl, [2, 2, 2, 0], [0, 0, 1, 0], [0, 1, 0, 0], [101, 999, 103, 104], [0, 1, 2], [6], 2, 1, 1, false);
-    local rr_ep3 = ler_reconcile_cone(rr.tbl, [0, 0, 0, 3], [0, 0, 1, 0], [0, 0, 0, 0], [101, 999, 103, 104], [3], [3], 3, 1, 1, false);
-    local cons_ok = ler_verify_table_conservation(tbl) && ler_verify_table_conservation(rr.tbl) && ler_verify_table_conservation(rr_ep3.tbl);
-    local bad_idx = ler_build_root_index([0], 1);
-    local bad_tbl = LiveValueTable(
+    rr = ler_reconcile_cone(tbl, [2, 2, 2, 0], [0, 0, 1, 0], [0, 1, 0, 0], [101, 999, 103, 104], [0, 1, 2], [6], 2, 1, 1, false);
+    rr_ep3 = ler_reconcile_cone(rr.tbl, [0, 0, 0, 3], [0, 0, 1, 0], [0, 0, 0, 0], [101, 999, 103, 104], [3], [3], 3, 1, 1, false);
+    cons_ok = ler_verify_table_conservation(tbl) && ler_verify_table_conservation(rr.tbl) && ler_verify_table_conservation(rr_ep3.tbl);
+    bad_idx = ler_build_root_index([0], 1);
+    bad_tbl = LiveValueTable(
         root_count: 1, live_root_count: 1, live_objects_total: 1, live_handles_total: 0,
         val_kind: [1], producer_slot: [0], producer_alpha: [11], val_content_hash: [1],
         next_content_hash: [2], closure_sig_hash: [101], schema_compat: [0], handle_diffable: [0],
         rc_live: [3], state_tag: [0], reconciled_epoch: [0],
         slot_root_off: bad_idx.off, slot_root_ids: bad_idx.ids,
     );
-    local rr_bad = ler_reconcile_cone(bad_tbl, [2], [1], [0], [101], [0], [], 2, 0, 0, false);
+    rr_bad = ler_reconcile_cone(bad_tbl, [2], [1], [0], [101], [0], [], 2, 0, 0, false);
 
-    local dirty_s = [2, 2, 0, 0]; local tomb_s = [0, 0, 0, 0];
-    local sb_mask = lsp_cap_eval() + lsp_cap_sandbox_replay();
-    local snap_t0 = LiveStackSnapshot(
+    dirty_s = [2, 2, 0, 0]; tomb_s = [0, 0, 0, 0];
+    sb_mask = lsp_cap_eval() + lsp_cap_sandbox_replay();
+    snap_t0 = LiveStackSnapshot(
         depth: 2, sandbox_mode: false, wave_checkpoint_depth: 0, live_heap_objs: 5,
         frame_slot: [2, 3], frame_alpha: [1, 2], frame_pc: [4, 8], frame_local_rcs: [2, 3],
         frame_must_consume: [0, 1], frame_committed_ext_write: [0, 0], frame_uncommitted_txn: [0, 0],
@@ -613,20 +631,20 @@ main() -> (bool, int, int, int, int) = {
         frame_osr_effects_ok: [1, 1], frame_osr_handles_ok: [1, 1], frame_schema_compat: [0, 0],
         frame_has_stale_closure: [0, 0], frame_port_reads_logged: [1, 1],
     );
-    local snap_t1 = mk_snap3(false, 0, [2, 0, 1], [0, 1, 1], [0, 0, 0], [0, 0, 0], [0, 2, 5], [1, 1, 1], [0, 1, 0], [1, 1, 1]);
-    local snap_t2 = mk_snap3(false, 0, [2, 0, 1], [0, 1, 2], [0, 0, 0], [0, 1, 1], [1, 5, 9], [1, 1, 1], [0, -1, 0], [1, 1, 1]);
-    local snap_t3a = mk_snap3(false, 1, [2, 0, 1], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1, 4, 8], [1, 0, 1], [0, 0, 0], [1, 1, 1]);
-    local snap_t3b = mk_snap3(true, 1, [2, 0, 1], [0, 1, 2], [0, 0, 1], [0, 1, 0], [1, 4, 8], [1, 0, 1], [0, 0, 0], [1, 1, 1]);
-    local snap_t3b_unlog = mk_snap3(true, 0, [2, 0, 1], [0, 1, 2], [0, 0, 1], [0, 1, 0], [1, 4, 8], [1, 0, 1], [0, 0, 0], [0, 1, 1]);
-    local p0 = ler_patch_stack(snap_t0, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
-    local p1 = ler_patch_stack(snap_t1, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
-    local p2 = ler_patch_stack(snap_t2, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
-    local p3a = ler_patch_stack(snap_t3a, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
-    local p3b = ler_patch_stack(snap_t3b, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
-    local p3b_no_eval = ler_patch_stack(snap_t3b, dirty_s, tomb_s, 2, lsp_cap_sandbox_replay(), sb_mask, 1, 10);
-    local p3b_unlog = ler_patch_stack(snap_t3b_unlog, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
+    snap_t1 = mk_snap3(false, 0, [2, 0, 1], [0, 1, 1], [0, 0, 0], [0, 0, 0], [0, 2, 5], [1, 1, 1], [0, 1, 0], [1, 1, 1]);
+    snap_t2 = mk_snap3(false, 0, [2, 0, 1], [0, 1, 2], [0, 0, 0], [0, 1, 1], [1, 5, 9], [1, 1, 1], [0, -1, 0], [1, 1, 1]);
+    snap_t3a = mk_snap3(false, 1, [2, 0, 1], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1, 4, 8], [1, 0, 1], [0, 0, 0], [1, 1, 1]);
+    snap_t3b = mk_snap3(true, 1, [2, 0, 1], [0, 1, 2], [0, 0, 1], [0, 1, 0], [1, 4, 8], [1, 0, 1], [0, 0, 0], [1, 1, 1]);
+    snap_t3b_unlog = mk_snap3(true, 0, [2, 0, 1], [0, 1, 2], [0, 0, 1], [0, 1, 0], [1, 4, 8], [1, 0, 1], [0, 0, 0], [0, 1, 1]);
+    p0 = ler_patch_stack(snap_t0, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
+    p1 = ler_patch_stack(snap_t1, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
+    p2 = ler_patch_stack(snap_t2, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
+    p3a = ler_patch_stack(snap_t3a, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
+    p3b = ler_patch_stack(snap_t3b, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
+    p3b_no_eval = ler_patch_stack(snap_t3b, dirty_s, tomb_s, 2, lsp_cap_sandbox_replay(), sb_mask, 1, 10);
+    p3b_unlog = ler_patch_stack(snap_t3b_unlog, dirty_s, tomb_s, 2, 7, sb_mask, 1, 10);
 
-    local all_ok = mp_ok.ok && mp_ok.moved_fields == 2 && mp_ok.reordered_fields == 2 && mp_ok.added_default_fields == 1 && mp_ok.dropped_fields == 1
+    all_ok = mp_ok.ok && mp_ok.moved_fields == 2 && mp_ok.reordered_fields == 2 && mp_ok.added_default_fields == 1 && mp_ok.dropped_fields == 1
         && !bad_narrow.ok && bad_narrow.err == ler_err_incompatible_schema()
         && !bad_union.ok && bad_union.err == ler_err_incompatible_schema()
         && !bad_def.ok && bad_def.err == ler_err_missing_default() && !bad_dup.ok && bad_dup.err == ler_err_dup_field()
@@ -676,33 +694,33 @@ mk_req(p: [int], z: FzirModule) -> LivePatchReq =
 chk_err(r: LiveEvolveResult, code: int) -> bool = !r.ok && r.err_code == code;
 
 main() -> (bool, int) = {
-    local cap = lsp_cap_live_patch() + lsp_cap_eval();
-    local s_ok = le_build_session(8, cap, true);
-    local idle = le_idle_snapshot();
-    local gz = fzir_build_affine_fn(3, 2, lsp_cap_live_patch());
-    local bp = [0, 500, 101, 0, 0, 48];
-    local c1 = chk_err(le_handle_live_patch(le_with_srv(s_ok, s_ok.srv, lsp_cap_eval()), mk_req(bp, gz), idle), lsp_err_cap_denied());
-    local c4 = chk_err(le_handle_live_patch(le_with_srv(s_ok, lsp_server_new(0, 9, 0, s_ok.slots.count + 8), cap), mk_req(bp, gz), idle), lsp_err_not_initialized());
-    local c6 = chk_err(le_handle_live_patch(le_with_srv(s_ok, lsp_handle_shutdown(s_ok.srv).srv, cap), mk_req(bp, gz), idle), jsonrpc_invalid_request());
-    local c7 = chk_err(le_handle_live_patch(s_ok, mk_req(bp, gz with { alpha_hash = gz.alpha_hash + 1 }), idle), lsp_err_invalid_zir());
-    local c8 = chk_err(le_handle_live_patch(s_ok, mk_req(bp, gz with { rc_drops = 3 }), idle), lsp_err_invalid_zir());
-    local c9 = chk_err(le_handle_live_patch(s_ok, mk_req(bp, gz with { node_ranks = [0, 1, 2, 3, 4, 2] }), idle), lsp_err_invalid_zir());
-    local c10 = chk_err(le_handle_live_patch(s_ok, mk_req(bp, fzir_build_affine_fn(3, 2, 4)), idle), lsp_err_cap_denied());
-    local c11 = chk_err(le_handle_live_patch(s_ok, mk_req([0, 500, 101, 1, 1, 48], gz), idle), lsp_err_cap_denied());
-    local c12 = chk_err(le_handle_live_patch(s_ok, mk_req([0, 500, 101, 0, 0, 65], gz), idle), lsp_err_invalid_zir());
-    local c13 = chk_err(le_handle_live_patch(s_ok, mk_req([0, 500, 101, 0, 0, 10], gz), idle), lsp_err_invalid_zir());
-    local c14 = chk_err(le_handle_live_patch(s_ok, mk_req([99, 500, 101, 0, 0, 48], gz), idle), jsonrpc_invalid_params());
-    local bad_mig = mk_req([0, 600, 999, 0, 0, 48], gz) with {
+    cap = lsp_cap_live_patch() + lsp_cap_eval();
+    s_ok = le_build_session(8, cap, true);
+    idle = le_idle_snapshot();
+    gz = fzir_build_affine_fn(3, 2, lsp_cap_live_patch());
+    bp = [0, 500, 101, 0, 0, 48];
+    c1 = chk_err(le_handle_live_patch(le_with_srv(s_ok, s_ok.srv, lsp_cap_eval()), mk_req(bp, gz), idle), lsp_err_cap_denied());
+    c4 = chk_err(le_handle_live_patch(le_with_srv(s_ok, lsp_server_new(0, 9, 0, s_ok.slots.count + 8), cap), mk_req(bp, gz), idle), lsp_err_not_initialized());
+    c6 = chk_err(le_handle_live_patch(le_with_srv(s_ok, lsp_handle_shutdown(s_ok.srv).srv, cap), mk_req(bp, gz), idle), jsonrpc_invalid_request());
+    c7 = chk_err(le_handle_live_patch(s_ok, mk_req(bp, gz with { alpha_hash = gz.alpha_hash + 1 }), idle), lsp_err_invalid_zir());
+    c8 = chk_err(le_handle_live_patch(s_ok, mk_req(bp, gz with { rc_drops = 3 }), idle), lsp_err_invalid_zir());
+    c9 = chk_err(le_handle_live_patch(s_ok, mk_req(bp, gz with { node_ranks = [0, 1, 2, 3, 4, 2] }), idle), lsp_err_invalid_zir());
+    c10 = chk_err(le_handle_live_patch(s_ok, mk_req(bp, fzir_build_affine_fn(3, 2, 4)), idle), lsp_err_cap_denied());
+    c11 = chk_err(le_handle_live_patch(s_ok, mk_req([0, 500, 101, 1, 1, 48], gz), idle), lsp_err_cap_denied());
+    c12 = chk_err(le_handle_live_patch(s_ok, mk_req([0, 500, 101, 0, 0, 65], gz), idle), lsp_err_invalid_zir());
+    c13 = chk_err(le_handle_live_patch(s_ok, mk_req([0, 500, 101, 0, 0, 10], gz), idle), lsp_err_invalid_zir());
+    c14 = chk_err(le_handle_live_patch(s_ok, mk_req([99, 500, 101, 0, 0, 48], gz), idle), jsonrpc_invalid_params());
+    bad_mig = mk_req([0, 600, 999, 0, 0, 48], gz) with {
         has_schema_change = true,
         old_schema = SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_int()], field_has_default: [0]),
         new_schema = SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_narrow_int()], field_has_default: [0]),
     };
-    local c15 = chk_err(le_handle_live_patch(s_ok, bad_mig, idle), lsp_err_migrate_incompat());
-    local e16 = le_handle_did_change_live(s_ok, 0, 2, 9901, 0, 0, mk_req(bp, gz with { alpha_hash = gz.alpha_hash + 99 }), idle);
-    local c16 = chk_err(e16, lsp_err_invalid_zir()) && lsp_get(e16.sess.srv.doc_version, 0, -1) == 1;
-    local c17 = chk_err(le_handle_did_change_live(s_ok, 0, 1, 9902, 0, 0, mk_req(bp, gz), idle), lsp_err_stale_version());
-    local rs = le_handle_did_change_live(s_ok, 0, 2, 11, 0, 0, mk_req([0, 11, 101, 0, 0, 48], gz), idle);
-    local cs = rs.ok && rs.report.checkpoint == le_cp_none();
+    c15 = chk_err(le_handle_live_patch(s_ok, bad_mig, idle), lsp_err_migrate_incompat());
+    e16 = le_handle_did_change_live(s_ok, 0, 2, 9901, 0, 0, mk_req(bp, gz with { alpha_hash = gz.alpha_hash + 99 }), idle);
+    c16 = chk_err(e16, lsp_err_invalid_zir()) && lsp_get(e16.sess.srv.doc_version, 0, -1) == 1;
+    c17 = chk_err(le_handle_did_change_live(s_ok, 0, 1, 9902, 0, 0, mk_req(bp, gz), idle), lsp_err_stale_version());
+    rs = le_handle_did_change_live(s_ok, 0, 2, 11, 0, 0, mk_req([0, 11, 101, 0, 0, 48], gz), idle);
+    cs = rs.ok && rs.report.checkpoint == le_cp_none();
     (c1 && c4 && c6 && c7 && c8 && c9 && c10 && c11 && c12 && c13 && c14 && c15 && c16 && c17 && cs, 14)
 };
 "#;
@@ -711,7 +729,7 @@ main() -> (bool, int) = {
 fn r9_lsp_live_evolve_fail_closed_authority_and_tamper_4way_parity() -> TestRes {
     let full = format!(
         "{}\n{FAIL_CLOSED_TAMPER_DRIVER}\n",
-        assemble_modules(&LIVE_EVOLVE_CORE_BUNDLE[..8])?
+        assemble_modules(LIVE_EVOLVE_CORE_BUNDLE)?
     );
     assert_4way_and_elf_audit("r9_lsp_le_fail_closed", &full, "tuple:(bool:true,int:14)")
 }
@@ -726,53 +744,53 @@ mk_r(sid: int, a: int, s: int, z: FzirModule, dr: [int]) -> LivePatchReq =
     );
 
 main() -> (bool, int, int, int, int) = {
-    local cap = lsp_cap_live_patch() + lsp_cap_eval();
-    local s0 = le_build_session(16, cap, true);
-    local idle = le_idle_snapshot();
-    local gz = fzir_build_affine_fn(3, 2, lsp_cap_live_patch());
+    cap = lsp_cap_live_patch() + lsp_cap_eval();
+    s0 = le_build_session(16, cap, true);
+    idle = le_idle_snapshot();
+    gz = fzir_build_affine_fn(3, 2, lsp_cap_live_patch());
 
     // P0-1: bad opcode 99 with matching alpha_hash rejected; valid FzirModule accepted.
-    local bad_ops = [1, 0, 99, 0, 2, 12];
-    local bad_z = gz with { ops = bad_ops, alpha_hash = fzir_compute_alpha_hash(bad_ops, gz.arg_a, gz.arg_b, 1, 1) };
-    local r_badz = le_handle_live_patch(s0, mk_r(0, 501, 101, bad_z, []), idle);
-    local r_goodz = le_handle_live_patch(s0, mk_r(0, 501, 101, gz, []), idle);
-    local p01_ok = !r_badz.ok && r_badz.err_code == lsp_err_invalid_zir() && r_goodz.ok;
+    bad_ops = [1, 0, 99, 0, 2, 12];
+    bad_z = gz with { ops = bad_ops, alpha_hash = fzir_compute_alpha_hash(bad_ops, gz.arg_a, gz.arg_b, 1, 1) };
+    r_badz = le_handle_live_patch(s0, mk_r(0, 501, 101, bad_z, []), idle);
+    r_goodz = le_handle_live_patch(s0, mk_r(0, 501, 101, gz, []), idle);
+    p01_ok = !r_badz.ok && r_badz.err_code == lsp_err_invalid_zir() && r_goodz.ok;
 
     // P0-2: omitted closure roots 10 and 26 reconciled on slot 10 interface patch with dirty_root_ids: [].
-    local r_p02 = le_handle_live_patch(s0, mk_r(10, 777, 9999, gz, []), idle);
-    local p02_ok = r_p02.ok && ler_get(r_p02.sess.vals.state_tag, 10, 0) == ler_state_stale()
+    r_p02 = le_handle_live_patch(s0, mk_r(10, 777, 9999, gz, []), idle);
+    p02_ok = r_p02.ok && ler_get(r_p02.sess.vals.state_tag, 10, 0) == ler_state_stale()
         && ler_get(r_p02.sess.vals.rc_live, 10, 9) == 0
         && ler_get(r_p02.sess.vals.state_tag, 26, 0) == ler_state_stale()
         && ler_get(r_p02.sess.vals.rc_live, 26, 9) == 0
         && ler_verify_table_conservation(r_p02.sess.vals);
 
     // P0-3: incompatible narrowing schema with allow_rewind_on_incompat=true marks root 0 stale, 0 migrated.
-    local sc_s0 = s0 with { vals = s0.vals with { schema_compat = ler_set(s0.vals.schema_compat, 0, 1) } };
-    local r_p03 = le_handle_live_patch(sc_s0, LivePatchReq(
+    sc_s0 = s0 with { vals = s0.vals with { schema_compat = ler_set(s0.vals.schema_compat, 0, 1) } };
+    r_p03 = le_handle_live_patch(sc_s0, LivePatchReq(
         slot_id: 0, new_alpha_hash: 601, new_sig_hash: 999, zir: gz, is_untrusted: false, reads_secret: false,
         new_code_size: 48, force_native: true, dirty_root_ids: [0], has_schema_change: true, allow_rewind_on_incompat: true,
         old_schema: SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_int()], field_has_default: [0]),
         new_schema: SchemaSpec(field_name_hash: [10], field_type_tag: [ler_ty_narrow_int()], field_has_default: [0]),
     ), idle);
-    local p03_ok = r_p03.ok && ler_get(r_p03.sess.vals.state_tag, 0, 0) == ler_state_stale()
+    p03_ok = r_p03.ok && ler_get(r_p03.sess.vals.state_tag, 0, 0) == ler_state_stale()
         && ler_get(r_p03.sess.vals.rc_live, 0, 9) == 0 && r_p03.report.values_migrated == 0
         && r_p03.report.incompatible_migrations >= 1 && ler_verify_table_conservation(r_p03.sess.vals);
 
     // NEW-P1-2: foreign root 5 with schema_compat=1 untouched by body-only patch on slot 0.
-    local f_s0 = s0 with { vals = s0.vals with { schema_compat = ler_set(s0.vals.schema_compat, 5, 1) } };
-    local r_np12 = le_handle_live_patch(f_s0, mk_r(0, 502, 101, gz, [5]), idle);
-    local np12_ok = r_np12.ok && ler_get(r_np12.sess.vals.state_tag, 5, 9) == ler_state_clean()
+    f_s0 = s0 with { vals = s0.vals with { schema_compat = ler_set(s0.vals.schema_compat, 5, 1) } };
+    r_np12 = le_handle_live_patch(f_s0, mk_r(0, 502, 101, gz, [5]), idle);
+    np12_ok = r_np12.ok && ler_get(r_np12.sess.vals.state_tag, 5, 9) == ler_state_clean()
         && ler_get(r_np12.sess.vals.schema_compat, 5, 0) == 1 && r_np12.report.values_migrated == 0;
 
     // P1-5: 4-node native diamond retires 4 pages while pinned; removing interp slot retires 0 pages.
-    local pinned = s0 with { ep = s0.ep with { pinned_epoch_refs = 1, min_pinned_epoch = 1 } };
-    local r_cone = le_handle_live_patch(pinned, mk_r(0, 606, 909, gz, []), idle);
-    local r_add_i = le_handle_live_add_fn(s0, LiveAddReq(
+    pinned = s0 with { ep = s0.ep with { pinned_epoch_refs = 1, min_pinned_epoch = 1 } };
+    r_cone = le_handle_live_patch(pinned, mk_r(0, 606, 909, gz, []), idle);
+    r_add_i = le_handle_live_add_fn(s0, LiveAddReq(
         alpha_hash: 778, sig_hash: 889, zir: gz, is_untrusted: false, reads_secret: false,
         code_size: 48, code_cap: 64, rt_sym_id: 2, jit_threshold: 4, force_native: false,
     ));
-    local r_rem_i = le_handle_live_remove_fn(r_add_i.sess with { ep = r_add_i.sess.ep with { pinned_epoch_refs = 1, min_pinned_epoch = 1 } }, r_add_i.report.slot_id, [], idle);
-    local p15_ok = r_cone.ok && r_cone.sess.ep.retired_code_pages == 4 && r_cone.sess.ep.retired_epochs.len == 4
+    r_rem_i = le_handle_live_remove_fn(r_add_i.sess with { ep = r_add_i.sess.ep with { pinned_epoch_refs = 1, min_pinned_epoch = 1 } }, r_add_i.report.slot_id, [], idle);
+    p15_ok = r_cone.ok && r_cone.sess.ep.retired_code_pages == 4 && r_cone.sess.ep.retired_epochs.len == 4
         && r_rem_i.ok && r_rem_i.sess.ep.retired_code_pages == 0;
 
     (p01_ok && p02_ok && p03_ok && np12_ok && p15_ok, r_cone.sess.ep.retired_code_pages, r_rem_i.sess.ep.retired_code_pages, r_p03.report.values_migrated, le_bench_interface_migration_linear(16))
@@ -796,15 +814,15 @@ fn r9_lsp_live_evolve_p16_regressions_and_mutation_controls() -> TestRes {
     );
 
     // P1-1 mutation control A: broken RC accounting in reconcile.zed must fail closed via leaked_objects > 0.
-    let mut mut_bundle = assemble_modules(&LIVE_EVOLVE_CORE_BUNDLE[..8])?;
-    let leak_needle = "local next_objs = tbl.live_objects_total + (d.next_rc - cur_rc);";
+    let mut mut_bundle = assemble_modules(LIVE_EVOLVE_CORE_BUNDLE)?;
+    let leak_needle = "next_objs = tbl.live_objects_total + (d.next_rc - cur_rc);";
     assert!(mut_bundle.contains(leak_needle), "missing reconcile needle");
     mut_bundle = mut_bundle.replacen(
         leak_needle,
-        "local next_objs = tbl.live_objects_total + (d.next_rc - cur_rc) + 1;",
+        "next_objs = tbl.live_objects_total + (d.next_rc - cur_rc) + 1;",
         1,
     );
-    let leak_drv = "main() -> bool = { local s = le_build_session(8, lsp_cap_live_patch() + lsp_cap_eval(), true); local r = le_handle_live_patch(s, LivePatchReq(slot_id: 0, new_alpha_hash: 505, new_sig_hash: 101, zir: fzir_build_affine_fn(3, 2, lsp_cap_live_patch()), is_untrusted: false, reads_secret: false, new_code_size: 48, force_native: true, dirty_root_ids: [], has_schema_change: false, allow_rewind_on_incompat: false, old_schema: le_empty_schema(), new_schema: le_empty_schema()), le_idle_snapshot()); !r.ok };\n";
+    let leak_drv = "main() -> bool = { s = le_build_session(8, lsp_cap_live_patch() + lsp_cap_eval(), true); r = le_handle_live_patch(s, LivePatchReq(slot_id: 0, new_alpha_hash: 505, new_sig_hash: 101, zir: fzir_build_affine_fn(3, 2, lsp_cap_live_patch()), is_untrusted: false, reads_secret: false, new_code_size: 48, force_native: true, dirty_root_ids: [], has_schema_change: false, allow_rewind_on_incompat: false, old_schema: le_empty_schema(), new_schema: le_empty_schema()), le_idle_snapshot()); !r.ok };\n";
     assert_eq!(
         run_jit_canonical("r9_lsp_le_mut_leak", &format!("{mut_bundle}\n{leak_drv}"))?,
         "bool:true"
@@ -819,7 +837,7 @@ fn r9_lsp_live_evolve_p16_regressions_and_mutation_controls() -> TestRes {
     ])?;
     assert!(mut_stk.contains("!suf.any_ext && "));
     mut_stk = mut_stk.replacen("!suf.any_ext && ", "", 1);
-    let dup_drv = "main() -> int = { local s = LiveStackSnapshot(depth: 1, sandbox_mode: false, wave_checkpoint_depth: 0, live_heap_objs: 1, frame_slot: [0], frame_alpha: [1], frame_pc: [4], frame_local_rcs: [1], frame_must_consume: [0], frame_committed_ext_write: [1], frame_uncommitted_txn: [0], frame_port_log_cursor: [0], frame_osr_skeleton_ok: [0], frame_osr_slice_ok: [1], frame_osr_effects_ok: [1], frame_osr_handles_ok: [1], frame_schema_compat: [0], frame_has_stale_closure: [0], frame_port_reads_logged: [1]); ler_patch_stack(s, [2], [0], 2, 7, 1, 1, 0).duplicated_external_writes };\n";
+    let dup_drv = "main() -> int = { s = LiveStackSnapshot(depth: 1, sandbox_mode: false, wave_checkpoint_depth: 0, live_heap_objs: 1, frame_slot: [0], frame_alpha: [1], frame_pc: [4], frame_local_rcs: [1], frame_must_consume: [0], frame_committed_ext_write: [1], frame_uncommitted_txn: [0], frame_port_log_cursor: [0], frame_osr_skeleton_ok: [0], frame_osr_slice_ok: [1], frame_osr_effects_ok: [1], frame_osr_handles_ok: [1], frame_schema_compat: [0], frame_has_stale_closure: [0], frame_port_reads_logged: [1]); ler_patch_stack(s, [2], [0], 2, 7, 1, 1, 0).duplicated_external_writes };\n";
     assert_eq!(
         run_jit_canonical("r9_lsp_le_mut_dup", &format!("{mut_stk}\n{dup_drv}"))?,
         "int:1"
@@ -838,15 +856,15 @@ mk_jreq(alpha: int, sig: int, sz: int, roots: [int]) -> LivePatchReq =
     );
 
 emit_live_envelope(kind: int) -> Utf8String = {
-    local cap = lsp_cap_live_patch() + lsp_cap_eval() + lsp_cap_sandbox_replay();
-    local s0 = le_build_session(16, cap, true);
-    local idle = le_idle_snapshot();
-    local r_a = le_handle_live_patch(s0, mk_jreq(11, 101, 48, [0]), idle);
-    local r_b = le_handle_did_change_live(s0, 0, 2, 9101, 0, 0, mk_jreq(505, 101, 52, [0, 16]), idle);
-    local r_i = le_handle_did_change_live(r_b.sess, 0, 3, 9102, 1, 42, mk_jreq(606, 909, 56, [0, 1, 2, 3]), idle);
-    local r_add = le_handle_live_add_fn(r_i.sess, LiveAddReq(alpha_hash: 777, sig_hash: 888, zir: fzir_build_affine_fn(3, 2, lsp_cap_live_patch()), is_untrusted: false, reads_secret: false, code_size: 48, code_cap: 64, rt_sym_id: 0, jit_threshold: 4, force_native: false));
-    local r_rem = le_handle_live_remove_fn(r_add.sess, 16, [], idle);
-    local inv_ok = unit_image_validate(r_b.sess.img, r_b.sess.host) == uimg_ok() && dag_validate(r_b.sess.dag) == dag_ok() && ler_verify_table_conservation(r_b.sess.vals)
+    cap = lsp_cap_live_patch() + lsp_cap_eval() + lsp_cap_sandbox_replay();
+    s0 = le_build_session(16, cap, true);
+    idle = le_idle_snapshot();
+    r_a = le_handle_live_patch(s0, mk_jreq(11, 101, 48, [0]), idle);
+    r_b = le_handle_did_change_live(s0, 0, 2, 9101, 0, 0, mk_jreq(505, 101, 52, [0, 16]), idle);
+    r_i = le_handle_did_change_live(r_b.sess, 0, 3, 9102, 1, 42, mk_jreq(606, 909, 56, [0, 1, 2, 3]), idle);
+    r_add = le_handle_live_add_fn(r_i.sess, LiveAddReq(alpha_hash: 777, sig_hash: 888, zir: fzir_build_affine_fn(3, 2, lsp_cap_live_patch()), is_untrusted: false, reads_secret: false, code_size: 48, code_cap: 64, rt_sym_id: 0, jit_threshold: 4, force_native: false));
+    r_rem = le_handle_live_remove_fn(r_add.sess, 16, [], idle);
+    inv_ok = unit_image_validate(r_b.sess.img, r_b.sess.host) == uimg_ok() && dag_validate(r_b.sess.dag) == dag_ok() && ler_verify_table_conservation(r_b.sess.vals)
         && unit_image_validate(r_i.sess.img, r_i.sess.host) == uimg_ok() && dag_validate(r_i.sess.dag) == dag_ok() && ler_verify_table_conservation(r_i.sess.vals)
         && unit_image_validate(r_rem.sess.img, r_rem.sess.host) == uimg_ok() && dag_validate(r_rem.sess.dag) == dag_ok() && ler_verify_table_conservation(r_rem.sess.vals);
     if !inv_ok { "{\"invariant_failed\":true}" }

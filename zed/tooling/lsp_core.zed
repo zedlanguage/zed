@@ -1,485 +1,465 @@
-// LSP JSON-RPC 2.0 protocol core, manifest compiler version check, document lifecycle state machine,
-// and keyed diagnostic diff (`zed/tooling/lsp_core.zed`, `PortCaps = []`).
-// Also defines live-evolution JSON-RPC method codes and capability checks for `lsp_core/live_evolve.zed`.
+//! LSP JSON-RPC 2.0 protocol core ([LspServer], [lsp_parse_frame_header], [lsp_handle_did_change],
+//! [lsp_diff_diag_keys], `zed/tooling/lsp_core.zed`, `PortCaps = []`). Provides manifest compiler version
+//! checks, document lifecycle state machine, and live-evolution dispatch hooks for [live_evolve].
 
 // --- LSP method codes & JSON-RPC 2.0 error codes ---
 lsp_m_initialize() -> int = 1;
+
 lsp_m_did_open() -> int = 2;
+
 lsp_m_did_change() -> int = 3;
+
 lsp_m_did_close() -> int = 4;
+
 lsp_m_shutdown() -> int = 5;
 
 jsonrpc_ok() -> int = 0;
+
 jsonrpc_parse_error() -> int = -32700;
+
 jsonrpc_invalid_request() -> int = -32600;
+
 jsonrpc_method_not_found() -> int = -32601;
+
 jsonrpc_invalid_params() -> int = -32602;
+
 lsp_err_not_initialized() -> int = -32002;
+
 lsp_err_version_mismatch() -> int = -32010;
+
 lsp_err_stale_version() -> int = -32011;
 
 lsp_max_frame_bytes() -> int = 16777216;
 
-struct LspFrameCheck {
-    ok: bool,
-    err: int,
-    declared_len: int,
-    body_start: int,
-}
+struct LspFrameCheck { ok: bool, err: int, declared_len: int, body_start: int }
 
 struct LspServer {
-    srv_major: int,
-    srv_minor: int,
-    srv_patch: int,
-    initialized: bool,
-    is_shutdown: bool,
-    max_docs: int,
-    open_state: [int],
-    doc_version: [int],
-    doc_text_hash: [int],
-    doc_iface_hash: [int],
-    doc_diag_count: [int],
-    doc_diag_digest: [int],
-    published_events: int,
-    evicted_docs: int,
-    hot_patch_requests: int,
+  srv_major: int,
+  srv_minor: int,
+  srv_patch: int,
+  initialized: bool,
+  is_shutdown: bool,
+  max_docs: int,
+  open_state: [int],
+  doc_version: [int],
+  doc_text_hash: [int],
+  doc_iface_hash: [int],
+  doc_diag_count: [int],
+  doc_diag_digest: [int],
+  published_events: int,
+  evicted_docs: int,
+  hot_patch_requests: int,
 }
 
 struct LspStepResult {
-    ok: bool,
-    err_code: int,
-    srv: LspServer,
-    published_diags: bool,
-    needs_iface_recheck: bool,
-    needs_hot_patch: bool,
-    evicted_memo: bool,
+  ok: bool,
+  err_code: int,
+  srv: LspServer,
+  published_diags: bool,
+  needs_iface_recheck: bool,
+  needs_hot_patch: bool,
+  evicted_memo: bool,
 }
 
-struct DiagDiff {
-    ok: bool,
-    added: int,
-    removed: int,
-    updated: int,
-    unchanged: int,
-}
+struct DiagDiff { ok: bool, added: int, removed: int, updated: int, unchanged: int }
 
-lsp_get(xs: [int], i: int, dflt: int) -> int =
-    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+lsp_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
+  xs[i] else #outOfBounds -> dflt
+};
 
-lsp_set(xs: [int], i: int, v: int) -> [int] =
-    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
+lsp_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
+  xs.set(i, v) else #outOfBounds -> xs
+};
 
-lsp_byte(bs: Bytes, i: int) -> int =
-    if i < 0 || i >= bs.len { -1 } else { bs.get(i) else #outOfBounds -> -1 };
+lsp_byte(bs: Bytes, i: int) -> int = if i < 0 || i >= bs.len { -1 } else {
+  bs.get(i) else #outOfBounds -> -1
+};
 
 // --- 1. Strict JSON-RPC 2.0 Content-Length Frame Validator ---
-lsp_has_cl_prefix(bs: Bytes) -> bool =
-    bs.len >= 20
-        && lsp_byte(bs, 0) == 67 && lsp_byte(bs, 1) == 111 && lsp_byte(bs, 2) == 110
-        && lsp_byte(bs, 3) == 116 && lsp_byte(bs, 4) == 101 && lsp_byte(bs, 5) == 110
-        && lsp_byte(bs, 6) == 116 && lsp_byte(bs, 7) == 45 && lsp_byte(bs, 8) == 76
-        && lsp_byte(bs, 9) == 101 && lsp_byte(bs, 10) == 110 && lsp_byte(bs, 11) == 103
-        && lsp_byte(bs, 12) == 116 && lsp_byte(bs, 13) == 104 && lsp_byte(bs, 14) == 58
-        && lsp_byte(bs, 15) == 32;
-
-struct LspDigits {
-    ok: bool,
-    val: int,
-    pos: int,
+lsp_has_cl_prefix(bs: Bytes) -> bool {
+  hdr = "Content-Length: ";
+  bs.len >= 20
+    && loop i {
+      initial .ok = true;
+      while ok && i < 16;
+      ok' = lsp_byte(bs, i) == (hdr.byte_at(i) else #outOfBounds -> -2);
+    }.ok
 }
 
-lsp_scan_cl_digits(bs: Bytes, pos0: int, acc0: int, seen0: int) -> LspDigits = {
-    local lp = loop {
-        initial pos = pos0;
-        initial acc = acc0;
-        initial seen = seen0;
-        initial overflow = false;
-        initial stop = false;
-        while pos < bs.len && !stop && !overflow;
-        local b = lsp_byte(bs, pos);
-        local is_d = b >= 48 && b <= 57;
-        local nv = if is_d { acc * 10 + (b - 48) } else { acc };
-        local ov = is_d && nv > lsp_max_frame_bytes();
-        overflow' = ov;
-        stop' = !is_d;
-        acc' = if is_d && !ov { nv } else { acc };
-        seen' = if is_d && !ov { seen + 1 } else { seen };
-        pos' = if is_d && !ov { pos + 1 } else { pos };
-    };
-    if lp.overflow {
-        LspDigits(ok: false, val: -1, pos: lp.pos)
-    } else {
-        LspDigits(ok: lp.seen > 0, val: lp.acc, pos: lp.pos)
-    }
-};
+struct LspDigits { ok: bool, val: int, pos: int }
+
+lsp_scan_cl_digits(bs: Bytes, pos0: int, acc0: int, seen0: int) -> LspDigits {
+  lp = loop {
+    initial .pos = pos0;
+    initial .acc = acc0;
+    initial .seen = seen0;
+    initial .overflow = false;
+    initial .stop = false;
+    while pos < bs.len && !stop && !overflow;
+    b = lsp_byte(bs, pos);
+    is_d = b >= 48 && b <= 57;
+    nv = if is_d then acc * 10 + (b - 48) else acc;
+    ov = is_d && nv > lsp_max_frame_bytes();
+    overflow' = ov;
+    stop' = !is_d;
+    acc' = if is_d && !ov then nv else acc;
+    seen' = if is_d && !ov then seen + 1 else seen;
+    pos' = if is_d && !ov then pos + 1 else pos;
+  };
+  if lp.overflow then LspDigits(ok: false, val: -1, pos: lp.pos) else LspDigits(
+    ok: lp.seen > 0,
+    val: lp.acc,
+    pos: lp.pos,
+  )
+}
 
 /// Validates `Content-Length: N\r\n\r\n` framing and exact payload length (`<= 16 MiB`).
-lsp_parse_frame_header(bs: Bytes) -> LspFrameCheck =
-    if !lsp_has_cl_prefix(bs) {
-        LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0)
-    } else {
-        local d = lsp_scan_cl_digits(bs, 16, 0, 0);
-        if !d.ok || d.val <= 0 || d.pos + 4 > bs.len {
-            LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0)
-        } else if lsp_byte(bs, d.pos) != 13 || lsp_byte(bs, d.pos + 1) != 10
-            || lsp_byte(bs, d.pos + 2) != 13 || lsp_byte(bs, d.pos + 3) != 10
-        {
-            LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0)
-        } else {
-            local bstart = d.pos + 4;
-            if bs.len - bstart != d.val {
-                LspFrameCheck(
-                    ok: false, err: jsonrpc_parse_error(),
-                    declared_len: d.val, body_start: bstart,
-                )
-            } else {
-                LspFrameCheck(
-                    ok: true, err: jsonrpc_ok(), declared_len: d.val, body_start: bstart,
-                )
-            }
-        }
-    };
+lsp_parse_frame_header(bs: Bytes) -> LspFrameCheck = if !lsp_has_cl_prefix(bs) {
+  LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0)
+} else {
+  d = lsp_scan_cl_digits(bs, 16, 0, 0);
+  if !d.ok || d.val <= 0 || d.pos + 4 > bs.len {
+    LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0)
+  } else if lsp_byte(bs, d.pos) != 13
+    || lsp_byte(bs, d.pos + 1) != 10
+    || lsp_byte(bs, d.pos + 2) != 13
+    || lsp_byte(bs, d.pos + 3) != 10 {
+    LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0)
+  } else {
+    bstart = d.pos + 4;
+    if bs.len - bstart != d.val {
+      LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: d.val, body_start: bstart)
+    } else { LspFrameCheck(ok: true, err: jsonrpc_ok(), declared_len: d.val, body_start: bstart) }
+  }
+};
 
 // --- 2. Strict Manifest Version Check & LSP Document Lifecycle ---
-lsp_server_new(major: int, minor: int, patch: int, max_docs: int) -> LspServer = {
-    local cap = if max_docs < 1 { 1 } else { max_docs };
-    local lp = loop i {
-        while i < cap;
-        initial z: [int] = [];
-        initial neg: [int] = [];
-        z' = z.push(0);
-        neg' = neg.push(-1);
-    };
-    LspServer(
-        srv_major: major,
-        srv_minor: minor,
-        srv_patch: patch,
-        initialized: false,
-        is_shutdown: false,
-        max_docs: cap,
-        open_state: lp.z,
-        doc_version: lp.neg,
-        doc_text_hash: lp.z,
-        doc_iface_hash: lp.z,
-        doc_diag_count: lp.z,
-        doc_diag_digest: lp.z,
-        published_events: 0,
-        evicted_docs: 0,
-        hot_patch_requests: 0,
-    )
-};
+lsp_server_new(major: int, minor: int, patch: int, max_docs: int) -> LspServer {
+  cap = max(max_docs, 1);
+  z = for i in 0..<cap { 0 };
+  LspServer(
+    srv_major: major,
+    srv_minor: minor,
+    srv_patch: patch,
+    initialized: false,
+    is_shutdown: false,
+    max_docs: cap,
+    open_state: z,
+    doc_version: for i in 0..<cap { -1 },
+    doc_text_hash: z,
+    doc_iface_hash: z,
+    doc_diag_count: z,
+    doc_diag_digest: z,
+    published_events: 0,
+    evicted_docs: 0,
+    hot_patch_requests: 0,
+  )
+}
 
 /// Exact major/minor manifest pin verification (`design/06-01` §1.5(1)); rejects negatives.
 lsp_check_manifest_version(
-    srv_maj: int, srv_min: int, req_maj: int, req_min: int, req_pat: int,
-) -> bool =
-    req_maj >= 0 && req_min >= 0 && req_maj == srv_maj && req_min == srv_min && req_pat >= 0;
+  srv_maj: int,
+  srv_min: int,
+  req_maj: int,
+  req_min: int,
+  req_pat: int,
+) -> bool = req_maj >= 0 && req_min >= 0 && req_maj == srv_maj && req_min == srv_min && req_pat >= 0;
 
-lsp_step_err(srv: LspServer, code: int) -> LspStepResult =
-    LspStepResult(
-        ok: false, err_code: code, srv: srv, published_diags: false,
-        needs_iface_recheck: false, needs_hot_patch: false, evicted_memo: false,
-    );
+lsp_step_err(srv: LspServer, code: int) -> LspStepResult = LspStepResult(
+  ok: false,
+  err_code: code,
+  srv:,
+  published_diags: false,
+  needs_iface_recheck: false,
+  needs_hot_patch: false,
+  evicted_memo: false,
+);
+
+local lsp_step_ok(
+  srv: LspServer,
+  pub_d: bool,
+  iface: bool,
+  hot: bool,
+  evict: bool,
+) -> LspStepResult = LspStepResult(
+  ok: true,
+  err_code: jsonrpc_ok(),
+  srv:,
+  published_diags: pub_d,
+  needs_iface_recheck: iface,
+  needs_hot_patch: hot,
+  evicted_memo: evict,
+);
 
 lsp_handle_initialize(
-    srv: LspServer, req_major: int, req_minor: int, req_patch: int,
-) -> LspStepResult =
-    if srv.is_shutdown || srv.initialized {
-        lsp_step_err(srv, jsonrpc_invalid_request())
-    } else if !lsp_check_manifest_version(
-        srv.srv_major, srv.srv_minor, req_major, req_minor, req_patch,
-    ) {
-        lsp_step_err(srv, lsp_err_version_mismatch())
-    } else {
-        local s1 = srv with { initialized = true, is_shutdown = false };
-        LspStepResult(
-            ok: true, err_code: jsonrpc_ok(), srv: s1, published_diags: false,
-            needs_iface_recheck: false, needs_hot_patch: false, evicted_memo: false,
-        )
-    };
+  srv: LspServer,
+  req_major: int,
+  req_minor: int,
+  req_patch: int,
+) -> LspStepResult = if srv.is_shutdown || srv.initialized {
+  lsp_step_err(srv, jsonrpc_invalid_request())
+} else if !lsp_check_manifest_version(srv.srv_major, srv.srv_minor, req_major, req_minor, req_patch) {
+  lsp_step_err(srv, lsp_err_version_mismatch())
+} else { lsp_step_ok(srv with { initialized = true, is_shutdown = false }, false, false, false, false) };
 
 lsp_handle_did_open(
-    srv: LspServer,
-    doc_id: int,
-    version: int,
-    text_hash: int,
-    iface_hash: int,
-    diag_count: int,
-    diag_digest: int,
-) -> LspStepResult =
-    if srv.is_shutdown {
-        lsp_step_err(srv, jsonrpc_invalid_request())
-    } else if !srv.initialized {
-        lsp_step_err(srv, lsp_err_not_initialized())
-    } else if doc_id < 0 || doc_id >= srv.max_docs || version < 0 || diag_count < 0
-        || lsp_get(srv.open_state, doc_id, 0) != 0
-    {
-        lsp_step_err(srv, jsonrpc_invalid_params())
-    } else {
-        local s1 = srv with {
-            open_state = lsp_set(srv.open_state, doc_id, 1),
-            doc_version = lsp_set(srv.doc_version, doc_id, version),
-            doc_text_hash = lsp_set(srv.doc_text_hash, doc_id, text_hash),
-            doc_iface_hash = lsp_set(srv.doc_iface_hash, doc_id, iface_hash),
-            doc_diag_count = lsp_set(srv.doc_diag_count, doc_id, diag_count),
-            doc_diag_digest = lsp_set(srv.doc_diag_digest, doc_id, diag_digest),
-            published_events = srv.published_events + 1,
-        };
-        LspStepResult(
-            ok: true, err_code: jsonrpc_ok(), srv: s1, published_diags: true,
-            needs_iface_recheck: true, needs_hot_patch: false, evicted_memo: false,
-        )
-    };
+  srv: LspServer,
+  doc_id: int,
+  version: int,
+  text_hash: int,
+  iface_hash: int,
+  diag_count: int,
+  diag_digest: int,
+) -> LspStepResult = if srv.is_shutdown {
+  lsp_step_err(srv, jsonrpc_invalid_request())
+} else if !srv.initialized { lsp_step_err(srv, lsp_err_not_initialized()) } else if doc_id < 0
+  || doc_id >= srv.max_docs
+  || version < 0
+  || diag_count < 0
+  || lsp_get(srv.open_state, doc_id, 0) != 0 { lsp_step_err(srv, jsonrpc_invalid_params()) } else {
+  s1 = srv with {
+    open_state = lsp_set(srv.open_state, doc_id, 1),
+    doc_version = lsp_set(srv.doc_version, doc_id, version),
+    doc_text_hash = lsp_set(srv.doc_text_hash, doc_id, text_hash),
+    doc_iface_hash = lsp_set(srv.doc_iface_hash, doc_id, iface_hash),
+    doc_diag_count = lsp_set(srv.doc_diag_count, doc_id, diag_count),
+    doc_diag_digest = lsp_set(srv.doc_diag_digest, doc_id, diag_digest),
+    published_events = srv.published_events + 1,
+  };
+  lsp_step_ok(s1, true, true, false, false)
+};
 
 /// Applies a monotonic `didChange` version bump; signals `needs_hot_patch` on text change and
-/// `needs_iface_recheck` only when `new_iface_hash` differs (body-only early cutoff).
+/// `needs_iface_recheck` only when [new_iface_hash] differs (body-only early cutoff).
 lsp_handle_did_change(
-    srv: LspServer,
-    doc_id: int,
-    new_version: int,
-    new_text_hash: int,
-    new_iface_hash: int,
-    new_diag_count: int,
-    new_diag_digest: int,
-) -> LspStepResult =
-    if srv.is_shutdown {
-        lsp_step_err(srv, jsonrpc_invalid_request())
-    } else if !srv.initialized {
-        lsp_step_err(srv, lsp_err_not_initialized())
-    } else if doc_id < 0 || doc_id >= srv.max_docs || new_diag_count < 0
-        || lsp_get(srv.open_state, doc_id, 0) == 0
-    {
-        lsp_step_err(srv, jsonrpc_invalid_params())
-    } else if new_version <= lsp_get(srv.doc_version, doc_id, -1) {
-        lsp_step_err(srv, lsp_err_stale_version())
-    } else {
-        local text_changed = new_text_hash != lsp_get(srv.doc_text_hash, doc_id, 0);
-        local iface_changed = new_iface_hash != lsp_get(srv.doc_iface_hash, doc_id, 0);
-        local diag_changed = new_diag_count != lsp_get(srv.doc_diag_count, doc_id, 0)
-            || new_diag_digest != lsp_get(srv.doc_diag_digest, doc_id, 0);
-        local s1 = srv with {
-            doc_version = lsp_set(srv.doc_version, doc_id, new_version),
-            doc_text_hash = lsp_set(srv.doc_text_hash, doc_id, new_text_hash),
-            doc_iface_hash = lsp_set(srv.doc_iface_hash, doc_id, new_iface_hash),
-            doc_diag_count = lsp_set(srv.doc_diag_count, doc_id, new_diag_count),
-            doc_diag_digest = lsp_set(srv.doc_diag_digest, doc_id, new_diag_digest),
-            published_events = srv.published_events + (if diag_changed { 1 } else { 0 }),
-            hot_patch_requests = srv.hot_patch_requests + (if text_changed { 1 } else { 0 }),
-        };
-        LspStepResult(
-            ok: true, err_code: jsonrpc_ok(), srv: s1, published_diags: diag_changed,
-            needs_iface_recheck: iface_changed, needs_hot_patch: text_changed, evicted_memo: false,
-        )
-    };
+  srv: LspServer,
+  doc_id: int,
+  new_version: int,
+  new_text_hash: int,
+  new_iface_hash: int,
+  new_diag_count: int,
+  new_diag_digest: int,
+) -> LspStepResult = if srv.is_shutdown {
+  lsp_step_err(srv, jsonrpc_invalid_request())
+} else if !srv.initialized { lsp_step_err(srv, lsp_err_not_initialized()) } else if doc_id < 0
+  || doc_id >= srv.max_docs
+  || new_diag_count < 0
+  || lsp_get(srv.open_state, doc_id, 0) == 0 {
+  lsp_step_err(srv, jsonrpc_invalid_params())
+} else if new_version <= lsp_get(srv.doc_version, doc_id, -1) {
+  lsp_step_err(srv, lsp_err_stale_version())
+} else {
+  text_changed = new_text_hash != lsp_get(srv.doc_text_hash, doc_id, 0);
+  iface_changed = new_iface_hash != lsp_get(srv.doc_iface_hash, doc_id, 0);
+  diag_changed = new_diag_count != lsp_get(srv.doc_diag_count, doc_id, 0)
+    || new_diag_digest != lsp_get(srv.doc_diag_digest, doc_id, 0);
+  s1 = srv with {
+    doc_version = lsp_set(srv.doc_version, doc_id, new_version),
+    doc_text_hash = lsp_set(srv.doc_text_hash, doc_id, new_text_hash),
+    doc_iface_hash = lsp_set(srv.doc_iface_hash, doc_id, new_iface_hash),
+    doc_diag_count = lsp_set(srv.doc_diag_count, doc_id, new_diag_count),
+    doc_diag_digest = lsp_set(srv.doc_diag_digest, doc_id, new_diag_digest),
+    published_events = srv.published_events + if diag_changed { 1 } else { 0 },
+    hot_patch_requests = srv.hot_patch_requests + if text_changed { 1 } else { 0 },
+  };
+  lsp_step_ok(s1, diag_changed, iface_changed, text_changed, false)
+};
 
-lsp_handle_did_close(srv: LspServer, doc_id: int) -> LspStepResult =
-    if srv.is_shutdown {
-        lsp_step_err(srv, jsonrpc_invalid_request())
-    } else if !srv.initialized {
-        lsp_step_err(srv, lsp_err_not_initialized())
-    } else if doc_id < 0 || doc_id >= srv.max_docs || lsp_get(srv.open_state, doc_id, 0) == 0 {
-        lsp_step_err(srv, jsonrpc_invalid_params())
-    } else {
-        local s1 = srv with {
-            open_state = lsp_set(srv.open_state, doc_id, 0),
-            doc_version = lsp_set(srv.doc_version, doc_id, -1),
-            doc_text_hash = lsp_set(srv.doc_text_hash, doc_id, 0),
-            doc_iface_hash = lsp_set(srv.doc_iface_hash, doc_id, 0),
-            doc_diag_count = lsp_set(srv.doc_diag_count, doc_id, 0),
-            doc_diag_digest = lsp_set(srv.doc_diag_digest, doc_id, 0),
-            published_events = srv.published_events + 1,
-            evicted_docs = srv.evicted_docs + 1,
-        };
-        LspStepResult(
-            ok: true, err_code: jsonrpc_ok(), srv: s1, published_diags: true,
-            needs_iface_recheck: false, needs_hot_patch: false, evicted_memo: true,
-        )
-    };
+lsp_handle_did_close(srv: LspServer, doc_id: int) -> LspStepResult = if srv.is_shutdown {
+  lsp_step_err(srv, jsonrpc_invalid_request())
+} else if !srv.initialized { lsp_step_err(srv, lsp_err_not_initialized()) } else if doc_id < 0
+  || doc_id >= srv.max_docs
+  || lsp_get(srv.open_state, doc_id, 0) == 0 { lsp_step_err(srv, jsonrpc_invalid_params()) } else {
+  s1 = srv with {
+    open_state = lsp_set(srv.open_state, doc_id, 0),
+    doc_version = lsp_set(srv.doc_version, doc_id, -1),
+    doc_text_hash = lsp_set(srv.doc_text_hash, doc_id, 0),
+    doc_iface_hash = lsp_set(srv.doc_iface_hash, doc_id, 0),
+    doc_diag_count = lsp_set(srv.doc_diag_count, doc_id, 0),
+    doc_diag_digest = lsp_set(srv.doc_diag_digest, doc_id, 0),
+    published_events = srv.published_events + 1,
+    evicted_docs = srv.evicted_docs + 1,
+  };
+  lsp_step_ok(s1, true, false, false, true)
+};
 
-lsp_handle_shutdown(srv: LspServer) -> LspStepResult =
-    if srv.is_shutdown || !srv.initialized {
-        lsp_step_err(
-            srv,
-            if srv.is_shutdown { jsonrpc_invalid_request() } else { lsp_err_not_initialized() },
-        )
-    } else {
-        local s1 = srv with { is_shutdown = true };
-        LspStepResult(
-            ok: true, err_code: jsonrpc_ok(), srv: s1, published_diags: false,
-            needs_iface_recheck: false, needs_hot_patch: false, evicted_memo: false,
-        )
-    };
+lsp_handle_shutdown(srv: LspServer) -> LspStepResult = if srv.is_shutdown || !srv.initialized {
+  lsp_step_err(srv, if srv.is_shutdown then jsonrpc_invalid_request() else lsp_err_not_initialized())
+} else { lsp_step_ok(srv with { is_shutdown = true }, false, false, false, false) };
 
 // --- 3. O(N1 + N2) Keyed Virtual-DOM Diagnostic Tree Diff ---
 lsp_is_strictly_sorted(xs: [int], i0: int) -> bool = loop {
-    initial i = i0;
-    initial ok = true;
-    while ok && i + 1 < xs.len;
-    ok' = lsp_get(xs, i, 0) < lsp_get(xs, i + 1, 0);
-    i' = i + 1;
+  initial .i = i0;
+  initial .ok = true;
+  while ok && i + 1 < xs.len;
+  ok' = lsp_get(xs, i, 0) < lsp_get(xs, i + 1, 0);
+  i' = i + 1;
 }.ok;
 
 lsp_diff_diag_loop(
-    ok_k: [int], ok_h: [int], nk_k: [int], nk_h: [int],
-    i0: int, j0: int, add0: int, rem0: int, upd0: int, unc0: int,
-) -> DiagDiff = {
-    local lp = loop {
-        initial i = i0; initial j = j0;
-        initial add = add0; initial rem = rem0; initial upd = upd0; initial unc = unc0;
-        while i < ok_k.len || j < nk_k.len;
-        local only_n = i >= ok_k.len;
-        local only_o = !only_n && j >= nk_k.len;
-        local ka = if only_n { 0 } else { lsp_get(ok_k, i, 0) };
-        local kb = if only_o { 0 } else { lsp_get(nk_k, j, 0) };
-        local is_rem = only_o || (!only_n && ka < kb);
-        local is_add = only_n || (!only_o && kb < ka);
-        local is_eq = !is_rem && !is_add;
-        local same = is_eq && lsp_get(ok_h, i, 0) == lsp_get(nk_h, j, 0);
-        i' = if is_rem || is_eq { i + 1 } else { i };
-        j' = if is_add || is_eq { j + 1 } else { j };
-        add' = if is_add { add + 1 } else { add };
-        rem' = if is_rem { rem + 1 } else { rem };
-        unc' = if same { unc + 1 } else { unc };
-        upd' = if is_eq && !same { upd + 1 } else { upd };
-    };
-    DiagDiff(ok: true, added: lp.add, removed: lp.rem, updated: lp.upd, unchanged: lp.unc)
-};
+  ok_k: [int],
+  ok_h: [int],
+  nk_k: [int],
+  nk_h: [int],
+  i0: int,
+  j0: int,
+  add0: int,
+  rem0: int,
+  upd0: int,
+  unc0: int,
+) -> DiagDiff {
+  lp = loop {
+    initial .i = i0;
+    initial .j = j0;
+    initial .add = add0;
+    initial .rem = rem0;
+    initial .upd = upd0;
+    initial .unc = unc0;
+    while i < ok_k.len || j < nk_k.len;
+    only_n = i >= ok_k.len;
+    only_o = !only_n && j >= nk_k.len;
+    ka = if only_n then 0 else lsp_get(ok_k, i, 0);
+    kb = if only_o then 0 else lsp_get(nk_k, j, 0);
+    is_rem = only_o || !only_n && ka < kb;
+    is_add = only_n || !only_o && kb < ka;
+    is_eq = !is_rem && !is_add;
+    same = is_eq && lsp_get(ok_h, i, 0) == lsp_get(nk_h, j, 0);
+    i' = if is_rem || is_eq then i + 1 else i;
+    j' = if is_add || is_eq then j + 1 else j;
+    add' = if is_add then add + 1 else add;
+    rem' = if is_rem then rem + 1 else rem;
+    unc' = if same then unc + 1 else unc;
+    upd' = if is_eq && !same then upd + 1 else upd;
+  };
+  DiagDiff(ok: true, added: lp.add, removed: lp.rem, updated: lp.upd, unchanged: lp.unc)
+}
 
 /// Two-pointer O(N1 + N2) keyed diagnostic diff over strictly sorted `(keys, hashes)` pairs.
 lsp_diff_diag_keys(
-    old_keys: [int], old_hashes: [int], new_keys: [int], new_hashes: [int],
-) -> DiagDiff =
-    if old_keys.len != old_hashes.len
-        || new_keys.len != new_hashes.len
-        || !lsp_is_strictly_sorted(old_keys, 0)
-        || !lsp_is_strictly_sorted(new_keys, 0)
-    {
-        DiagDiff(ok: false, added: 0, removed: 0, updated: 0, unchanged: 0)
-    } else {
-        lsp_diff_diag_loop(old_keys, old_hashes, new_keys, new_hashes, 0, 0, 0, 0, 0, 0)
-    };
+  old_keys: [int],
+  old_hashes: [int],
+  new_keys: [int],
+  new_hashes: [int],
+) -> DiagDiff = if old_keys.len != old_hashes.len
+  || new_keys.len != new_hashes.len
+  || !lsp_is_strictly_sorted(old_keys, 0)
+  || !lsp_is_strictly_sorted(new_keys, 0) {
+  DiagDiff(ok: false, added: 0, removed: 0, updated: 0, unchanged: 0)
+} else { lsp_diff_diag_loop(old_keys, old_hashes, new_keys, new_hashes, 0, 0, 0, 0, 0, 0) };
 
 // --- 4. Pure-Zed JSON-RPC 2.0 Envelope Formatter ---
-lsp_digit(d: int) -> Utf8String = match d {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
-    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+lsp_nat_str(n: int, acc: Utf8String) -> Utf8String = if n == 0 { if acc == "" then "0" else acc } else {
+  loop {
+    initial x = n;
+    initial .out = acc;
+    while x > 0;
+    out' = "0123456789".char_at(x mod 10) ++ out;
+    x' = x div 10;
+  }.out
 };
 
-lsp_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n == 0 {
-        if acc == "" { "0" } else { acc }
-    } else {
-        loop {
-            initial x = n; initial out = acc;
-            while x > 0;
-            out' = lsp_digit(x mod 10) ++ out;
-            x' = x div 10;
-        }.out
-    };
+lsp_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n
+  < 0 { "-" ++ lsp_nat_str(-n, "") } else { lsp_nat_str(n, "") };
 
-lsp_int_str(n: int) -> Utf8String =
-    if n == -9223372036854775807 - 1 {
-        "-9223372036854775808"
-    } else if n < 0 {
-        "-" ++ lsp_nat_str(-n, "")
-    } else {
-        lsp_nat_str(n, "")
-    };
+local lsp_str_bytes(s: Utf8String) -> Bytes = loop i {
+  initial .b = Bytes();
+  while i < s.byte_len;
+  b' = b ++ Bytes(s.byte_at(i) else #outOfBounds -> 0);
+}.b;
 
-local lsp_nat_bytes(n: int[0..], acc: Bytes) -> Bytes =
-    if n < 10 {
-        Bytes(48 + n) ++ acc
-    } else {
-        lsp_nat_bytes(n div 10, Bytes(48 + (n mod 10)) ++ acc)
-    };
+local lsp_nat_bytes(n: int[0..], acc: Bytes) -> Bytes = if n < 10 then Bytes(48 + n)
+  ++ acc else lsp_nat_bytes(n div 10, Bytes(48 + n mod 10) ++ acc);
 
-lsp_int_bytes(n: int) -> Bytes =
-    if n == -9223372036854775807 - 1 {
-        Bytes(45, 57, 50, 50, 51, 51, 55, 50, 48, 51, 54, 56, 53, 52, 55, 55, 53, 56, 48, 56)
-    } else if n < 0 {
-        Bytes(45) ++ lsp_nat_bytes(-n, Bytes())
-    } else {
-        lsp_nat_bytes(n, Bytes())
-    };
+lsp_int_bytes(n: int) -> Bytes = if n == -9223372036854775807 - 1 {
+  lsp_str_bytes("-9223372036854775808")
+} else if n < 0 { Bytes(45) ++ lsp_nat_bytes(-n, Bytes()) } else { lsp_nat_bytes(n, Bytes()) };
 
-lsp_format_jsonrpc_ok(req_id: int, published: int, patched: int) -> Utf8String =
-    "{\"jsonrpc\":\"2.0\",\"id\":" ++ lsp_int_str(req_id)
-        ++ ",\"result\":{\"published\":" ++ lsp_int_str(published)
-        ++ ",\"patched\":" ++ lsp_int_str(patched) ++ "}}";
+lsp_format_jsonrpc_ok(
+  req_id: int,
+  published: int,
+  patched: int,
+) -> Utf8String = "{\"jsonrpc\":\"2.0\",\"id\":"
+  ++ lsp_int_str(req_id)
+  ++ ",\"result\":{\"published\":"
+  ++ lsp_int_str(published)
+  ++ ",\"patched\":"
+  ++ lsp_int_str(patched)
+  ++ "}}";
 
-lsp_format_jsonrpc_ok_bytes(req_id: int, published: int, patched: int) -> Bytes =
-    Bytes(123, 34, 106, 115, 111, 110, 114, 112, 99, 34, 58, 34, 50, 46, 48, 34)
-        ++ Bytes(44, 34, 105, 100, 34, 58)
-        ++ lsp_int_bytes(req_id)
-        ++ Bytes(44, 34, 114, 101, 115, 117, 108, 116, 34, 58, 123)
-        ++ Bytes(34, 112, 117, 98, 108, 105, 115, 104, 101, 100, 34, 58)
-        ++ lsp_int_bytes(published)
-        ++ Bytes(44, 34, 112, 97, 116, 99, 104, 101, 100, 34, 58)
-        ++ lsp_int_bytes(patched)
-        ++ Bytes(125, 125);
+lsp_format_jsonrpc_ok_bytes(req_id: int, published: int, patched: int) -> Bytes = lsp_str_bytes(
+  lsp_format_jsonrpc_ok(req_id, published, patched),
+);
 
-lsp_format_jsonrpc_err(req_id: int, code: int) -> Utf8String =
-    "{\"jsonrpc\":\"2.0\",\"id\":" ++ lsp_int_str(req_id)
-        ++ ",\"error\":{\"code\":" ++ lsp_int_str(code) ++ "}}";
+lsp_format_jsonrpc_err(req_id: int, code: int) -> Utf8String = "{\"jsonrpc\":\"2.0\",\"id\":"
+  ++ lsp_int_str(req_id)
+  ++ ",\"error\":{\"code\":"
+  ++ lsp_int_str(code)
+  ++ "}}";
 
-/// Frames raw UTF-8 wire bytes with an exact byte-length LSP `Content-Length` header.
-lsp_frame_envelope(body: Bytes) -> Bytes =
-    Bytes(67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32)
-        ++ lsp_int_bytes(body.len)
-        ++ Bytes(13, 10, 13, 10)
-        ++ body;
+/// Frames raw UTF-8 wire bytes [body] with an exact byte-length LSP `Content-Length` header.
+lsp_frame_envelope(body: Bytes) -> Bytes = lsp_str_bytes("Content-Length: ")
+  ++ lsp_int_bytes(body.len)
+  ++ Bytes(13, 10, 13, 10)
+  ++ body;
 
-lsp_lookup_doc_open(srv: LspServer, doc_id: int) -> int =
-    if doc_id < 0 || doc_id >= srv.max_docs { -1 } else { lsp_get(srv.open_state, doc_id, 0) };
+lsp_lookup_doc_open(srv: LspServer, doc_id: int) -> int = if doc_id < 0
+  || doc_id >= srv.max_docs then -1 else lsp_get(srv.open_state, doc_id, 0);
 
 // --- 5. R9-00b Live-Evolution JSON-RPC Method & Authority Hooks (Standalone) ---
 lsp_m_live_patch() -> int = 6;
+
 lsp_m_live_add_fn() -> int = 7;
+
 lsp_m_live_remove_fn() -> int = 8;
+
 lsp_m_live_status() -> int = 9;
 
 lsp_err_cap_denied() -> int = -32020;
+
 lsp_err_fn_removed() -> int = -32021;
+
 lsp_err_invalid_zir() -> int = -32022;
+
 lsp_err_migrate_incompat() -> int = -32023;
 
 lsp_cap_live_patch() -> int = 1;
+
 lsp_cap_eval() -> int = 2;
+
 lsp_cap_sandbox_replay() -> int = 4;
 
-lsp_live_method_name(method_code: int) -> Utf8String =
-    if method_code == lsp_m_live_patch() {
-        "zed/livePatch"
-    } else if method_code == lsp_m_live_add_fn() {
-        "zed/liveAddFn"
-    } else if method_code == lsp_m_live_remove_fn() {
-        "zed/liveRemoveFn"
-    } else if method_code == lsp_m_live_status() {
-        "zed/liveStatus"
-    } else {
-        ""
-    };
+lsp_live_method_name(method_code: int) -> Utf8String = if method_code == lsp_m_live_patch() {
+  "zed/livePatch"
+} else if method_code == lsp_m_live_add_fn() { "zed/liveAddFn" } else if method_code
+  == lsp_m_live_remove_fn() { "zed/liveRemoveFn" } else if method_code == lsp_m_live_status() {
+  "zed/liveStatus"
+} else { "" };
 
 /// Verifies server lifecycle and `lsp_cap_live_patch()` authority before `zed/live*` methods.
 lsp_check_live_dispatch(
-    srv: LspServer, method_code: int, cap_mask: int, requires_mut_cap: bool,
-) -> int =
-    if srv.is_shutdown {
-        jsonrpc_invalid_request()
-    } else if !srv.initialized {
-        lsp_err_not_initialized()
-    } else if method_code < lsp_m_live_patch() || method_code > lsp_m_live_status() {
-        jsonrpc_method_not_found()
-    } else if cap_mask < 0 || (requires_mut_cap && bitAnd(cap_mask, lsp_cap_live_patch()) == 0) {
-        lsp_err_cap_denied()
-    } else {
-        jsonrpc_ok()
-    };
+  srv: LspServer,
+  method_code: int,
+  cap_mask: int,
+  requires_mut_cap: bool,
+) -> int = if srv.is_shutdown { jsonrpc_invalid_request() } else if !srv.initialized {
+  lsp_err_not_initialized()
+} else if method_code < lsp_m_live_patch() || method_code > lsp_m_live_status() {
+  jsonrpc_method_not_found()
+} else if cap_mask < 0 || requires_mut_cap && bitAnd(cap_mask, lsp_cap_live_patch()) == 0 {
+  lsp_err_cap_denied()
+} else { jsonrpc_ok() };
 
-lsp_should_auto_live_patch(step: LspStepResult, live_attached: bool, cap_mask: int) -> bool =
-    step.ok && step.needs_hot_patch && live_attached
-        && cap_mask >= 0 && bitAnd(cap_mask, lsp_cap_live_patch()) != 0;
+lsp_should_auto_live_patch(step: LspStepResult, live_attached: bool, cap_mask: int) -> bool = step.ok
+  && step.needs_hot_patch
+  && live_attached
+  && cap_mask >= 0
+  && bitAnd(cap_mask, lsp_cap_live_patch()) != 0;
 
-lsp_format_live_notification(method_name: Utf8String, params_json: Utf8String) -> Utf8String =
-    "{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method_name
-        ++ "\",\"params\":" ++ params_json ++ "}";
+lsp_format_live_notification(
+  method_name: Utf8String,
+  params_json: Utf8String,
+) -> Utf8String = "{\"jsonrpc\":\"2.0\",\"method\":\""
+  ++ method_name
+  ++ "\",\"params\":"
+  ++ params_json
+  ++ "}";

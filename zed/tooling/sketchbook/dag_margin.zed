@@ -1,482 +1,490 @@
-// `zed/tooling/sketchbook/dag_margin.zed` — Visual DAG margin renderer and cone-folding engine.
-// O(V + E) greedy interval lane assignment, iterative cyclic-safe upstream/downstream cone BFS,
-// rank-sensitive partial-order drag validation, and ASCII/JSON renderers. Pure (`PortCaps = []`).
+//! Visual DAG margin renderer and cone-folding engine ([dagm_layout], [dagm_select_cone],
+//! [dagm_can_drag_line], [dagm_render_json], `zed/tooling/sketchbook/dag_margin.zed`, `PortCaps = []`). O(V +
+//! E) greedy interval lane assignment, cyclic-safe cone BFS, and rank-sensitive drag validation.
 
 // --- Status codes, edge kinds, and stratum color hex codes ---
 dagm_ok() -> int = 0;
+
 dagm_err_bad_dims() -> int = -1;
+
 dagm_err_oob_line() -> int = -2;
+
 dagm_err_rank_violation() -> int = -4;
 
 dagm_edge_data() -> int = 0;
+
 dagm_edge_back() -> int = 1;
+
 dagm_edge_reactive() -> int = 2;
 
 dagm_max_track_cap() -> int = 16;
 
 dagm_edge_kind_name(k: int) -> Utf8String = match k {
-    0 -> "data",
-    1 -> "back_edge",
-    2 -> "reactive",
-    _ -> "unknown",
+  0 -> "data",
+  1 -> "back_edge",
+  2 -> "reactive",
+  _ -> "unknown",
 };
 
 dagm_stratum_color(s: int) -> Utf8String = match s {
-    0 -> "#64748b",
-    1 -> "#0ea5e9",
-    2 -> "#f59e0b",
-    _ -> "#94a3b8",
+  0 -> "#64748b",
+  1 -> "#0ea5e9",
+  2 -> "#f59e0b",
+  _ -> "#94a3b8",
 };
 
 struct DagMarginInput {
-    num_lines: int,
-    line_strata: [int],
-    line_dirty: [bool],
-    line_cutoff: [bool],
-    line_rank_group: [int],
-    edge_src: [int],
-    edge_dst: [int],
-    edge_kind: [int],
+  num_lines: int,
+  line_strata: [int],
+  line_dirty: [bool],
+  line_cutoff: [bool],
+  line_rank_group: [int],
+  edge_src: [int],
+  edge_dst: [int],
+  edge_kind: [int],
 }
 
 struct DagMarginLayout {
-    ok: bool,
-    err: int,
-    num_lines: int,
-    edge_lanes: [int],
-    edge_kinds_eff: [int],
-    line_primary_lane: [int],
-    line_primary_kind: [int],
-    line_strata: [int],
-    line_dirty: [bool],
-    line_cutoff: [bool],
-    max_lanes: int,
-    back_edge_count: int,
-    dirty_count: int,
-    cutoff_count: int,
+  ok: bool,
+  err: int,
+  num_lines: int,
+  edge_lanes: [int],
+  edge_kinds_eff: [int],
+  line_primary_lane: [int],
+  line_primary_kind: [int],
+  line_strata: [int],
+  line_dirty: [bool],
+  line_cutoff: [bool],
+  max_lanes: int,
+  back_edge_count: int,
+  dirty_count: int,
+  cutoff_count: int,
 }
 
 struct DagConeResult {
-    ok: bool,
-    err: int,
-    selected_line: int,
-    in_cone: [bool],
-    upstream_count: int,
-    downstream_count: int,
-    folded_visible_count: int,
+  ok: bool,
+  err: int,
+  selected_line: int,
+  in_cone: [bool],
+  upstream_count: int,
+  downstream_count: int,
+  folded_visible_count: int,
 }
 
-struct DagDragCheck {
-    allowed: bool,
-    err: int,
-    src_line: int,
-    dst_line: int,
+struct DagDragCheck { allowed: bool, err: int, src_line: int, dst_line: int }
+
+dagm_get_i(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } else {
+  xs[i] else #outOfBounds -> dflt
+};
+
+dagm_set_i(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
+  xs.set(i, v) else #outOfBounds -> xs
+};
+
+dagm_get_b(xs: [bool], i: int, dflt: bool) -> bool = if i < 0 || i >= xs.len { dflt } else {
+  xs[i] else #outOfBounds -> dflt
+};
+
+dagm_set_b(xs: [bool], i: int, v: bool) -> [bool] = if i < 0 || i >= xs.len { xs } else {
+  xs.set(i, v) else #outOfBounds -> xs
+};
+
+dagm_fill_i(n: int, v: int) -> [int] {
+  lp = loop i {
+    while i < n;
+    initial .out: [int] = [];
+    out' = out.push(v);
+  };
+  lp.out
 }
 
-dagm_get_i(xs: [int], i: int, dflt: int) -> int =
-    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
-
-dagm_set_i(xs: [int], i: int, v: int) -> [int] =
-    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
-
-dagm_get_b(xs: [bool], i: int, dflt: bool) -> bool =
-    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
-
-dagm_set_b(xs: [bool], i: int, v: bool) -> [bool] =
-    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
-
-dagm_fill_i(n: int, v: int) -> [int] = {
-    local lp = loop i {
-        while i < n;
-        initial out: [int] = [];
-        out' = out.push(v);
-    };
-    lp.out
-};
-
-dagm_fill_b(n: int, v: bool) -> [bool] = {
-    local lp = loop i {
-        while i < n;
-        initial out: [bool] = [];
-        out' = out.push(v);
-    };
-    lp.out
-};
+dagm_fill_b(n: int, v: bool) -> [bool] {
+  lp = loop i {
+    while i < n;
+    initial .out: [bool] = [];
+    out' = out.push(v);
+  };
+  lp.out
+}
 
 dagm_digit(d: int) -> Utf8String = match d {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
-    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  _ -> "9",
 };
 
-dagm_nat_str(n: int, acc: Utf8String) -> Utf8String =
-    if n == 0 {
-        if acc == "" { "0" } else { acc }
-    } else {
-        loop {
-            initial x = n; initial out = acc;
-            while x > 0;
-            out' = dagm_digit(x mod 10) ++ out;
-            x' = x div 10;
-        }.out
-    };
+dagm_nat_str(n: int, acc: Utf8String) -> Utf8String = if n == 0 { if acc == "" then "0" else acc } else {
+  loop {
+    initial .x = n;
+    initial .out = acc;
+    while x > 0;
+    out' = dagm_digit(x mod 10) ++ out;
+    x' = x div 10;
+  }.out
+};
 
-dagm_int_str(n: int) -> Utf8String =
-    if n == -9223372036854775807 - 1 {
-        "-9223372036854775808"
-    } else if n < 0 {
-        "-" ++ dagm_nat_str(-n, "")
-    } else {
-        dagm_nat_str(n, "")
-    };
+dagm_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n
+  < 0 { "-" ++ dagm_nat_str(-n, "") } else { dagm_nat_str(n, "") };
 
 dagm_empty_layout(err: int) -> DagMarginLayout = DagMarginLayout(
-    ok: false, err: err, num_lines: 0, edge_lanes: [], edge_kinds_eff: [],
-    line_primary_lane: [], line_primary_kind: [], line_strata: [],
-    line_dirty: [], line_cutoff: [], max_lanes: 0, back_edge_count: 0,
-    dirty_count: 0, cutoff_count: 0,
+  ok: false,
+  err:,
+  num_lines: 0,
+  edge_lanes: [],
+  edge_kinds_eff: [],
+  line_primary_lane: [],
+  line_primary_kind: [],
+  line_strata: [],
+  line_dirty: [],
+  line_cutoff: [],
+  max_lanes: 0,
+  back_edge_count: 0,
+  dirty_count: 0,
+  cutoff_count: 0,
 );
 
 // --- 1. O(V + E) Validation & Bounded-Track Greedy Interval Lane Assignment ---
-dagm_validate(inp: DagMarginInput) -> int =
-    if inp.num_lines < 0 || inp.line_strata.len != inp.num_lines
-        || inp.line_dirty.len != inp.num_lines || inp.line_cutoff.len != inp.num_lines
-        || inp.line_rank_group.len != inp.num_lines
-        || inp.edge_src.len != inp.edge_dst.len || inp.edge_src.len != inp.edge_kind.len
-    {
-        dagm_err_bad_dims()
-    } else {
-        local line_lp = loop i {
-            while i < inp.num_lines;
-            initial st = dagm_ok();
-            local s = dagm_get_i(inp.line_strata, i, -1);
-            local rg = dagm_get_i(inp.line_rank_group, i, -1);
-            st' = if st != dagm_ok() { st }
-                else if s < 0 || s > 2 || rg < 0 { dagm_err_bad_dims() }
-                else { st };
-        };
-        if line_lp.st != dagm_ok() {
-            line_lp.st
-        } else {
-            local lp = loop i {
-                while i < inp.edge_src.len;
-                initial st = dagm_ok();
-                local u = dagm_get_i(inp.edge_src, i, -1);
-                local v = dagm_get_i(inp.edge_dst, i, -1);
-                local k = dagm_get_i(inp.edge_kind, i, -1);
-                local bad = u < 0 || u >= inp.num_lines
-                    || v < 0 || v >= inp.num_lines || k < 0 || k > 2;
-                st' = if st != dagm_ok() { st } else if bad { dagm_err_oob_line() } else { st };
-            };
-            lp.st
-        }
+dagm_validate(inp: DagMarginInput) -> int = if inp.num_lines < 0
+  || inp.line_strata.len != inp.num_lines
+  || inp.line_dirty.len != inp.num_lines
+  || inp.line_cutoff.len != inp.num_lines
+  || inp.line_rank_group.len != inp.num_lines
+  || inp.edge_src.len != inp.edge_dst.len
+  || inp.edge_src.len != inp.edge_kind.len { dagm_err_bad_dims() } else {
+  line_lp = loop i {
+    while i < inp.num_lines;
+    initial .st = dagm_ok();
+    s = dagm_get_i(inp.line_strata, i, -1);
+    rg = dagm_get_i(inp.line_rank_group, i, -1);
+    st' = if st != dagm_ok() { st } else if s < 0 || s > 2 || rg < 0 { dagm_err_bad_dims() } else { st };
+  };
+  if line_lp.st != dagm_ok() { line_lp.st } else {
+    lp = loop i {
+      while i < inp.edge_src.len;
+      initial .st = dagm_ok();
+      u = dagm_get_i(inp.edge_src, i, -1);
+      v = dagm_get_i(inp.edge_dst, i, -1);
+      k = dagm_get_i(inp.edge_kind, i, -1);
+      bad = u < 0 || u >= inp.num_lines || v < 0 || v >= inp.num_lines || k < 0 || k > 2;
+      st' = if st != dagm_ok() { st } else if bad { dagm_err_oob_line() } else { st };
     };
+    lp.st
+  }
+};
 
 /// Picks the lowest-index free lane in O(max_track_cap) = O(1) bounded tracks.
-dagm_pick_lane(lane_end: [int], lo: int) -> int = {
-    local cap = dagm_max_track_cap();
-    local lp = loop l {
-        while l < cap;
-        initial found = -1;
-        local end_l = dagm_get_i(lane_end, l, -1);
-        found' = if found >= 0 { found } else if end_l < lo { l } else { -1 };
-    };
-    if lp.found >= 0 { lp.found } else { (lo mod 16) }
-};
+dagm_pick_lane(lane_end: [int], lo: int) -> int {
+  cap = dagm_max_track_cap();
+  lp = loop l {
+    while l < cap;
+    initial .found = -1;
+    end_l = dagm_get_i(lane_end, l, -1);
+    found' = if found >= 0 { found } else if end_l < lo { l } else { -1 };
+  };
+  if lp.found >= 0 then lp.found else lo mod 16
+}
 
-/// Validates inputs and assigns bounded margin lanes and effective edge kinds in O(V + E).
-/// Marks edges with `dst <= src` as back-edges and tallies dirty and early-cutoff lines.
-dagm_layout(inp: DagMarginInput) -> DagMarginLayout = {
-    local vstat = dagm_validate(inp);
-    if vstat != dagm_ok() {
-        dagm_empty_layout(vstat)
-    } else {
-        local n = inp.num_lines;
-        local m = inp.edge_src.len;
-        // Count dirty and early-cutoff lines in O(V).
-        local flags = loop i {
-            while i < n;
-            initial dc = 0;
-            initial cc = 0;
-            dc' = if dagm_get_b(inp.line_dirty, i, false) { dc + 1 } else { dc };
-            cc' = if dagm_get_b(inp.line_cutoff, i, false) { cc + 1 } else { cc };
-        };
-        // Assign edge lanes and effective kinds (detecting loop/recursion back-edges dst <= src) in O(E).
-        local pass = loop e {
-            while e < m;
-            initial lane_end = dagm_fill_i(dagm_max_track_cap(), -1);
-            initial e_lanes: [int] = [];
-            initial e_kinds: [int] = [];
-            initial l_lane = dagm_fill_i(n, 0);
-            initial l_kind = dagm_fill_i(n, dagm_edge_data());
-            initial max_l = 0;
-            initial backs = 0;
-            local u = dagm_get_i(inp.edge_src, e, 0);
-            local v = dagm_get_i(inp.edge_dst, e, 0);
-            local is_back = v <= u || dagm_get_i(inp.edge_kind, e, 0) == dagm_edge_back();
-            local eff_k = if is_back { dagm_edge_back() } else { dagm_get_i(inp.edge_kind, e, 0) };
-            local lo = if u < v { u } else { v };
-            local hi = if u > v { u } else { v };
-            local lane = dagm_pick_lane(lane_end, lo);
-            local prev_end = dagm_get_i(lane_end, lane, -1);
-            local next_end = if hi > prev_end { hi } else { prev_end };
-            lane_end' = dagm_set_i(lane_end, lane, next_end);
-            e_lanes' = e_lanes.push(lane);
-            e_kinds' = e_kinds.push(eff_k);
-            l_lane' = dagm_set_i(dagm_set_i(l_lane, u, lane), v, lane);
-            l_kind' = dagm_set_i(dagm_set_i(l_kind, u, eff_k), v, eff_k);
-            max_l' = if lane + 1 > max_l { lane + 1 } else { max_l };
-            backs' = if is_back { backs + 1 } else { backs };
-        };
-        DagMarginLayout(
-            ok: true,
-            err: dagm_ok(),
-            num_lines: n,
-            edge_lanes: pass.e_lanes,
-            edge_kinds_eff: pass.e_kinds,
-            line_primary_lane: pass.l_lane,
-            line_primary_kind: pass.l_kind,
-            line_strata: inp.line_strata,
-            line_dirty: inp.line_dirty,
-            line_cutoff: inp.line_cutoff,
-            max_lanes: if pass.max_l == 0 && n > 0 { 1 } else { pass.max_l },
-            back_edge_count: pass.backs,
-            dirty_count: flags.dc,
-            cutoff_count: flags.cc,
-        )
-    }
-};
+/// Validates inputs and assigns bounded margin lanes and effective edge kinds in O(V + E). Marks edges with
+/// `dst <= src` as back-edges and tallies dirty and early-cutoff lines.
+dagm_layout(inp: DagMarginInput) -> DagMarginLayout {
+  vstat = dagm_validate(inp);
+  if vstat != dagm_ok() { dagm_empty_layout(vstat) } else {
+    n = inp.num_lines;
+    m = inp.edge_src.len;
+    // Count dirty and early-cutoff lines in O(V).
+    flags = loop i {
+      while i < n;
+      initial .dc = 0;
+      initial .cc = 0;
+      dc' = if dagm_get_b(inp.line_dirty, i, false) then dc + 1 else dc;
+      cc' = if dagm_get_b(inp.line_cutoff, i, false) then cc + 1 else cc;
+    };
+    // Assign edge lanes and effective kinds (detecting loop/recursion back-edges dst <= src) in O(E).
+    pass = loop e {
+      while e < m;
+      initial .lane_end = dagm_fill_i(dagm_max_track_cap(), -1);
+      initial .e_lanes: [int] = [];
+      initial .e_kinds: [int] = [];
+      initial .l_lane = dagm_fill_i(n, 0);
+      initial .l_kind = dagm_fill_i(n, dagm_edge_data());
+      initial .max_l = 0;
+      initial .backs = 0;
+      u = dagm_get_i(inp.edge_src, e, 0);
+      v = dagm_get_i(inp.edge_dst, e, 0);
+      is_back = v <= u || dagm_get_i(inp.edge_kind, e, 0) == dagm_edge_back();
+      eff_k = if is_back then dagm_edge_back() else dagm_get_i(inp.edge_kind, e, 0);
+      lo = if u < v then u else v;
+      hi = if u > v then u else v;
+      lane = dagm_pick_lane(lane_end, lo);
+      prev_end = dagm_get_i(lane_end, lane, -1);
+      next_end = if hi > prev_end then hi else prev_end;
+      lane_end' = dagm_set_i(lane_end, lane, next_end);
+      e_lanes' = e_lanes.push(lane);
+      e_kinds' = e_kinds.push(eff_k);
+      l_lane' = dagm_set_i(dagm_set_i(l_lane, u, lane), v, lane);
+      l_kind' = dagm_set_i(dagm_set_i(l_kind, u, eff_k), v, eff_k);
+      max_l' = if lane + 1 > max_l then lane + 1 else max_l;
+      backs' = if is_back then backs + 1 else backs;
+    };
+    DagMarginLayout(
+      ok: true,
+      err: dagm_ok(),
+      num_lines: n,
+      edge_lanes: pass.e_lanes,
+      edge_kinds_eff: pass.e_kinds,
+      line_primary_lane: pass.l_lane,
+      line_primary_kind: pass.l_kind,
+      line_strata: inp.line_strata,
+      line_dirty: inp.line_dirty,
+      line_cutoff: inp.line_cutoff,
+      max_lanes: if pass.max_l == 0 && n > 0 then 1 else pass.max_l,
+      back_edge_count: pass.backs,
+      dirty_count: flags.dc,
+      cutoff_count: flags.cc,
+    )
+  }
+}
 
 // --- 2. Strictly Iterative O(V + E) Upstream + Downstream Cone Selection & Folding ---
-dagm_build_csr(n: int, srcs: [int], dsts: [int]) -> ([int], [int]) = {
-    local m = srcs.len;
-    local deg = loop i {
-        while i < m;
-        initial d = dagm_fill_i(n, 0);
-        local u = dagm_get_i(srcs, i, 0);
-        d' = dagm_set_i(d, u, dagm_get_i(d, u, 0) + 1);
-    };
-    local pref = loop i {
-        while i < n;
-        initial off = [0];
-        initial acc = 0;
-        local na = acc + dagm_get_i(deg.d, i, 0);
-        off' = off.push(na);
-        acc' = na;
-    };
-    local filled = loop i {
-        while i < m;
-        initial cur = pref.off;
-        initial dst = dagm_fill_i(pref.acc, 0);
-        local u = dagm_get_i(srcs, i, 0);
-        local v = dagm_get_i(dsts, i, 0);
-        local p = dagm_get_i(cur, u, 0);
-        dst' = dagm_set_i(dst, p, v);
-        cur' = dagm_set_i(cur, u, p + 1);
-    };
-    (pref.off, filled.dst)
-};
+dagm_build_csr(n: int, srcs: [int], dsts: [int]) -> ([int], [int]) {
+  m = srcs.len;
+  deg = loop i {
+    while i < m;
+    initial .d = dagm_fill_i(n, 0);
+    u = dagm_get_i(srcs, i, 0);
+    d' = dagm_set_i(d, u, dagm_get_i(d, u, 0) + 1);
+  };
+  pref = loop i {
+    while i < n;
+    initial .off = [0];
+    initial .acc = 0;
+    na = acc + dagm_get_i(deg.d, i, 0);
+    off' = off.push(na);
+    acc' = na;
+  };
+  filled = loop i {
+    while i < m;
+    initial .cur = pref.off;
+    initial .dst = dagm_fill_i(pref.acc, 0);
+    u = dagm_get_i(srcs, i, 0);
+    v = dagm_get_i(dsts, i, 0);
+    p = dagm_get_i(cur, u, 0);
+    dst' = dagm_set_i(dst, p, v);
+    cur' = dagm_set_i(cur, u, p + 1);
+  };
+  (pref.off, filled.dst)
+}
 
-dagm_bfs_reach(n: int, off: [int], dst: [int], seed: int) -> ([bool], int) = {
-    local bfs = loop {
-        initial head = 0;
-        initial q = [seed];
-        initial vis = dagm_set_b(dagm_fill_b(n, false), seed, true);
-        initial reached = 0;
-        while head < q.len;
-        local u = dagm_get_i(q, head, 0);
-        local lo = dagm_get_i(off, u, 0);
-        local hi = dagm_get_i(off, u + 1, 0);
-        local step = loop {
-            initial ei = lo;
-            initial q2 = q;
-            initial v2 = vis;
-            initial r2 = reached;
-            while ei < hi;
-            local w = dagm_get_i(dst, ei, 0);
-            local fresh = !dagm_get_b(v2, w, true);
-            v2' = if fresh { dagm_set_b(v2, w, true) } else { v2 };
-            q2' = if fresh { q2.push(w) } else { q2 };
-            r2' = if fresh { r2 + 1 } else { r2 };
-            ei' = ei + 1;
-        };
-        q' = step.q2;
-        vis' = step.v2;
-        reached' = step.r2;
-        head' = head + 1;
+dagm_bfs_reach(n: int, off: [int], dst: [int], seed: int) -> ([bool], int) {
+  bfs = loop {
+    initial .head = 0;
+    initial .q = [seed];
+    initial .vis = dagm_set_b(dagm_fill_b(n, false), seed, true);
+    initial .reached = 0;
+    while head < q.len;
+    u = dagm_get_i(q, head, 0);
+    lo = dagm_get_i(off, u, 0);
+    hi = dagm_get_i(off, u + 1, 0);
+    step = loop {
+      initial .ei = lo;
+      initial .q2 = q;
+      initial .v2 = vis;
+      initial .r2 = reached;
+      while ei < hi;
+      w = dagm_get_i(dst, ei, 0);
+      fresh = !dagm_get_b(v2, w, true);
+      v2' = if fresh then dagm_set_b(v2, w, true) else v2;
+      q2' = if fresh then q2.push(w) else q2;
+      r2' = if fresh then r2 + 1 else r2;
+      ei' = ei + 1;
     };
-    (bfs.vis, bfs.reached)
-};
+    q' = step.q2;
+    vis' = step.v2;
+    reached' = step.r2;
+    head' = head + 1;
+  };
+  (bfs.vis, bfs.reached)
+}
 
-/// Computes the combined upstream and downstream reachability cone of `line` in O(V + E).
-/// Uses iterative CSR BFS with visited bitsets so cyclic back-edges terminate cleanly.
-dagm_select_cone(inp: DagMarginInput, line: int) -> DagConeResult = {
-    local vstat = dagm_validate(inp);
-    if vstat != dagm_ok() || line < 0 || line >= inp.num_lines {
-        DagConeResult(
-            ok: false,
-            err: if vstat != dagm_ok() { vstat } else { dagm_err_oob_line() },
-            selected_line: line,
-            in_cone: [],
-            upstream_count: 0,
-            downstream_count: 0,
-            folded_visible_count: 0,
-        )
-    } else {
-        local fwd = dagm_build_csr(inp.num_lines, inp.edge_src, inp.edge_dst);
-        local rev = dagm_build_csr(inp.num_lines, inp.edge_dst, inp.edge_src);
-        local dn = dagm_bfs_reach(inp.num_lines, fwd[0], fwd[1], line);
-        local up = dagm_bfs_reach(inp.num_lines, rev[0], rev[1], line);
-        local comb = loop i {
-            while i < inp.num_lines;
-            initial mask: [bool] = [];
-            initial cnt = 0;
-            local on = dagm_get_b(dn[0], i, false) || dagm_get_b(up[0], i, false);
-            mask' = mask.push(on);
-            cnt' = if on { cnt + 1 } else { cnt };
-        };
-        DagConeResult(
-            ok: true,
-            err: dagm_ok(),
-            selected_line: line,
-            in_cone: comb.mask,
-            upstream_count: up[1],
-            downstream_count: dn[1],
-            folded_visible_count: comb.cnt,
-        )
-    }
-};
+/// Computes the combined upstream and downstream reachability cone of `line` in O(V + E). Uses iterative CSR
+/// BFS with visited bitsets so cyclic back-edges terminate cleanly.
+dagm_select_cone(inp: DagMarginInput, line: int) -> DagConeResult {
+  vstat = dagm_validate(inp);
+  if vstat != dagm_ok() || line < 0 || line >= inp.num_lines {
+    DagConeResult(
+      ok: false,
+      err: if vstat != dagm_ok() then vstat else dagm_err_oob_line(),
+      selected_line: line,
+      in_cone: [],
+      upstream_count: 0,
+      downstream_count: 0,
+      folded_visible_count: 0,
+    )
+  } else {
+    fwd = dagm_build_csr(inp.num_lines, inp.edge_src, inp.edge_dst);
+    rev = dagm_build_csr(inp.num_lines, inp.edge_dst, inp.edge_src);
+    dn = dagm_bfs_reach(inp.num_lines, fwd[0], fwd[1], line);
+    up = dagm_bfs_reach(inp.num_lines, rev[0], rev[1], line);
+    comb = loop i {
+      while i < inp.num_lines;
+      initial .mask: [bool] = [];
+      initial .cnt = 0;
+      on = dagm_get_b(dn[0], i, false) || dagm_get_b(up[0], i, false);
+      mask' = mask.push(on);
+      cnt' = if on then cnt + 1 else cnt;
+    };
+    DagConeResult(
+      ok: true,
+      err: dagm_ok(),
+      selected_line: line,
+      in_cone: comb.mask,
+      upstream_count: up[1],
+      downstream_count: dn[1],
+      folded_visible_count: comb.cnt,
+    )
+  }
+}
 
 // --- 3. Rank-Sensitive Partial-Order Drag Guard ---
-/// Rejects dragging `src_line` to `dst_line` if it crosses a rank-sensitive group
-/// (`line_rank_group > 0`) or inverts any non-back dependency edge.
-dagm_can_drag_line(inp: DagMarginInput, src_line: int, dst_line: int) -> DagDragCheck = {
-    local vstat = dagm_validate(inp);
-    if vstat != dagm_ok() || src_line < 0 || src_line >= inp.num_lines
-        || dst_line < 0 || dst_line >= inp.num_lines
-    {
-        DagDragCheck(
-            allowed: false,
-            err: if vstat != dagm_ok() { vstat } else { dagm_err_oob_line() },
-            src_line: src_line,
-            dst_line: dst_line,
-        )
-    } else if src_line == dst_line {
-        DagDragCheck(allowed: true, err: dagm_ok(), src_line: src_line, dst_line: dst_line)
-    } else {
-        local g_src = dagm_get_i(inp.line_rank_group, src_line, 0);
-        local lo = if src_line < dst_line { src_line } else { dst_line };
-        local hi = if src_line > dst_line { src_line } else { dst_line };
-        // Check whether drag moves a rank-sensitive line or crosses another rank-sensitive region.
-        local rank_lp = loop {
-            initial i = lo;
-            initial hit = g_src > 0;
-            while i <= hi && !hit;
-            hit' = dagm_get_i(inp.line_rank_group, i, 0) > 0;
-            i' = i + 1;
-        };
-        // Check every forward dependency edge touching `src_line` to preserve partial order.
-        local dep_lp = loop e {
-            while e < inp.edge_src.len;
-            initial bad = false;
-            local u = dagm_get_i(inp.edge_src, e, 0);
-            local v = dagm_get_i(inp.edge_dst, e, 0);
-            local is_back = v <= u || dagm_get_i(inp.edge_kind, e, 0) == dagm_edge_back();
-            local violates = !is_back
-                && ((u == src_line && dst_line >= v) || (v == src_line && dst_line <= u));
-            bad' = bad || violates;
-        };
-        if rank_lp.hit || dep_lp.bad {
-            DagDragCheck(
-                allowed: false, err: dagm_err_rank_violation(),
-                src_line: src_line, dst_line: dst_line,
-            )
-        } else {
-            DagDragCheck(allowed: true, err: dagm_ok(), src_line: src_line, dst_line: dst_line)
-        }
-    }
-};
+/// Rejects dragging `src_line` to `dst_line` if it crosses a rank-sensitive group (`line_rank_group > 0`) or
+/// inverts any non-back dependency edge.
+dagm_can_drag_line(inp: DagMarginInput, src_line: int, dst_line: int) -> DagDragCheck {
+  vstat = dagm_validate(inp);
+  if vstat != dagm_ok()
+    || src_line < 0
+    || src_line >= inp.num_lines
+    || dst_line < 0
+    || dst_line >= inp.num_lines {
+    DagDragCheck(
+      allowed: false,
+      err: if vstat != dagm_ok() then vstat else dagm_err_oob_line(),
+      src_line:,
+      dst_line:,
+    )
+  } else if src_line == dst_line { DagDragCheck(allowed: true, err: dagm_ok(), src_line:, dst_line:) } else {
+    g_src = dagm_get_i(inp.line_rank_group, src_line, 0);
+    lo = if src_line < dst_line then src_line else dst_line;
+    hi = if src_line > dst_line then src_line else dst_line;
+    // Check whether drag moves a rank-sensitive line or crosses another rank-sensitive region.
+    rank_lp = loop {
+      initial .i = lo;
+      initial .hit = g_src > 0;
+      while i <= hi && !hit;
+      hit' = dagm_get_i(inp.line_rank_group, i, 0) > 0;
+      i' = i + 1;
+    };
+    // Check every forward dependency edge touching `src_line` to preserve partial order.
+    dep_lp = loop e {
+      while e < inp.edge_src.len;
+      initial .bad = false;
+      u = dagm_get_i(inp.edge_src, e, 0);
+      v = dagm_get_i(inp.edge_dst, e, 0);
+      is_back = v <= u || dagm_get_i(inp.edge_kind, e, 0) == dagm_edge_back();
+      violates = !is_back && (u == src_line && dst_line >= v || v == src_line && dst_line <= u);
+      bad' = bad || violates;
+    };
+    if rank_lp.hit || dep_lp.bad {
+      DagDragCheck(allowed: false, err: dagm_err_rank_violation(), src_line:, dst_line:)
+    } else { DagDragCheck(allowed: true, err: dagm_ok(), src_line:, dst_line:) }
+  }
+}
 
 // --- 4. Deterministic ASCII Gutter & SVG-Ready RFC-8259 JSON Renderers ---
 /// Renders a `DagMarginLayout` as deterministic `L<line>:T<lane>:<mark>` ASCII gutter rows.
-dagm_render_ascii(lay: DagMarginLayout) -> Utf8String =
-    if !lay.ok {
-        "ERR:" ++ dagm_int_str(lay.err)
-    } else {
-        local lp = loop i {
-            while i < lay.num_lines;
-            initial out = "";
-            local sep = if i == 0 { "" } else { "\n" };
-            local lane = dagm_get_i(lay.line_primary_lane, i, 0);
-            local kind = dagm_get_i(lay.line_primary_kind, i, 0);
-            local mark = if dagm_get_b(lay.line_cutoff, i, false) { "=" }
-                else if dagm_get_b(lay.line_dirty, i, false) { "*" }
-                else if kind == dagm_edge_back() { "^" }
-                else { "|" };
-            out' = out ++ sep ++ "L" ++ dagm_int_str(i) ++ ":T" ++ dagm_int_str(lane) ++ ":" ++ mark;
-        };
-        lp.out
-    };
+dagm_render_ascii(lay: DagMarginLayout) -> Utf8String = if !lay.ok { "ERR:" ++ dagm_int_str(lay.err) } else {
+  lp = loop i {
+    while i < lay.num_lines;
+    initial .out = "";
+    sep = if i == 0 then "" else "\n";
+    lane = dagm_get_i(lay.line_primary_lane, i, 0);
+    kind = dagm_get_i(lay.line_primary_kind, i, 0);
+    mark = if dagm_get_b(lay.line_cutoff, i, false) { "=" } else if dagm_get_b(lay.line_dirty, i, false) {
+      "*"
+    } else if kind == dagm_edge_back() { "^" } else { "|" };
+    out' = out ++ sep ++ "L" ++ dagm_int_str(i) ++ ":T" ++ dagm_int_str(lane) ++ ":" ++ mark;
+  };
+  lp.out
+};
 
 /// Serializes a `DagMarginLayout` to an SVG-ready RFC-8259 JSON summary object.
-dagm_render_json(lay: DagMarginLayout) -> Utf8String =
-    if !lay.ok {
-        "{\"ok\":false,\"err\":" ++ dagm_int_str(lay.err) ++ "}"
-    } else {
-        local lines_lp = loop i {
-            while i < lay.num_lines;
-            initial out = "";
-            local sep = if i == 0 { "" } else { "," };
-            local row = "{\"line\":" ++ dagm_int_str(i)
-                ++ ",\"lane_id\":" ++ dagm_int_str(dagm_get_i(lay.line_primary_lane, i, 0))
-                ++ ",\"edge_kind\":\"" ++ dagm_edge_kind_name(dagm_get_i(lay.line_primary_kind, i, 0))
-                ++ "\",\"stratum_color\":\"" ++ dagm_stratum_color(dagm_get_i(lay.line_strata, i, 0))
-                ++ "\",\"dirty\":"
-                ++ (if dagm_get_b(lay.line_dirty, i, false) { "true" } else { "false" })
-                ++ ",\"early_cutoff\":"
-                ++ (if dagm_get_b(lay.line_cutoff, i, false) { "true" } else { "false" })
-                ++ "}";
-            out' = out ++ sep ++ row;
-        };
-        "{\"ok\":true,\"num_lines\":" ++ dagm_int_str(lay.num_lines)
-            ++ ",\"max_lanes\":" ++ dagm_int_str(lay.max_lanes)
-            ++ ",\"back_edge_count\":" ++ dagm_int_str(lay.back_edge_count)
-            ++ ",\"dirty_count\":" ++ dagm_int_str(lay.dirty_count)
-            ++ ",\"cutoff_count\":" ++ dagm_int_str(lay.cutoff_count)
-            ++ ",\"lines\":[" ++ lines_lp.out ++ "]}"
-    };
+dagm_render_json(lay: DagMarginLayout) -> Utf8String = if !lay.ok {
+  "{\"ok\":false,\"err\":" ++ dagm_int_str(lay.err) ++ "}"
+} else {
+  lines_lp = loop i {
+    while i < lay.num_lines;
+    initial .out = "";
+    sep = if i == 0 then "" else ",";
+    row = "{\"line\":"
+      ++ dagm_int_str(i)
+      ++ ",\"lane_id\":"
+      ++ dagm_int_str(dagm_get_i(lay.line_primary_lane, i, 0))
+      ++ ",\"edge_kind\":\""
+      ++ dagm_edge_kind_name(dagm_get_i(lay.line_primary_kind, i, 0))
+      ++ "\",\"stratum_color\":\""
+      ++ dagm_stratum_color(dagm_get_i(lay.line_strata, i, 0))
+      ++ "\",\"dirty\":"
+      ++ if dagm_get_b(lay.line_dirty, i, false) { "true" } else { "false" }
+      ++ ",\"early_cutoff\":"
+      ++ if dagm_get_b(lay.line_cutoff, i, false) { "true" } else { "false" }
+      ++ "}";
+    out' = out ++ sep ++ row;
+  };
+  "{\"ok\":true,\"num_lines\":"
+    ++ dagm_int_str(lay.num_lines)
+    ++ ",\"max_lanes\":"
+    ++ dagm_int_str(lay.max_lanes)
+    ++ ",\"back_edge_count\":"
+    ++ dagm_int_str(lay.back_edge_count)
+    ++ ",\"dirty_count\":"
+    ++ dagm_int_str(lay.dirty_count)
+    ++ ",\"cutoff_count\":"
+    ++ dagm_int_str(lay.cutoff_count)
+    ++ ",\"lines\":["
+    ++ lines_lp.out
+    ++ "]}"
+};
 
 /// Linear O(V + E) benchmark helper building and laying out an n-line margin DAG.
-dagm_bench_layout_linear(n: int) -> int = {
-    local cnt = if n < 4 { 4 } else { n };
-    local lines = loop i {
-        while i < cnt;
-        initial st: [int] = [];
-        initial dt: [bool] = [];
-        initial ct: [bool] = [];
-        initial rg: [int] = [];
-        st' = st.push(i mod 3);
-        dt' = dt.push((i mod 5) == 0);
-        ct' = ct.push((i mod 7) == 0);
-        rg' = rg.push(0);
-    };
-    local edges = loop i {
-        while i < cnt - 1;
-        initial es: [int] = [];
-        initial ed: [int] = [];
-        initial ek: [int] = [];
-        es' = es.push(i);
-        ed' = ed.push(i + 1);
-        ek' = ek.push(if (i mod 4) == 0 { dagm_edge_reactive() } else { dagm_edge_data() });
-    };
-    local lay = dagm_layout(DagMarginInput(
-        num_lines: cnt,
-        line_strata: lines.st,
-        line_dirty: lines.dt,
-        line_cutoff: lines.ct,
-        line_rank_group: lines.rg,
-        edge_src: edges.es,
-        edge_dst: edges.ed,
-        edge_kind: edges.ek,
-    ));
-    if lay.ok { lay.num_lines * 10 + lay.max_lanes } else { -1 }
-};
+dagm_bench_layout_linear(n: int) -> int {
+  cnt = if n < 4 then 4 else n;
+  lines = loop i {
+    while i < cnt;
+    initial .st: [int] = [];
+    initial .dt: [bool] = [];
+    initial .ct: [bool] = [];
+    initial .rg: [int] = [];
+    st' = st.push(i mod 3);
+    dt' = dt.push(i mod 5 == 0);
+    ct' = ct.push(i mod 7 == 0);
+    rg' = rg.push(0);
+  };
+  edges = loop i {
+    while i < cnt - 1;
+    initial .es: [int] = [];
+    initial .ed: [int] = [];
+    initial .ek: [int] = [];
+    es' = es.push(i);
+    ed' = ed.push(i + 1);
+    ek' = ek.push(if i mod 4 == 0 then dagm_edge_reactive() else dagm_edge_data());
+  };
+  lay = dagm_layout(
+    DagMarginInput(
+      num_lines: cnt,
+      line_strata: lines.st,
+      line_dirty: lines.dt,
+      line_cutoff: lines.ct,
+      line_rank_group: lines.rg,
+      edge_src: edges.es,
+      edge_dst: edges.ed,
+      edge_kind: edges.ek,
+    ),
+  );
+  if lay.ok then lay.num_lines * 10 + lay.max_lanes else -1
+}

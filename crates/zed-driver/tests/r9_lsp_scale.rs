@@ -40,13 +40,14 @@ use zed_codegen::{
     emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, format_word_surface, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, format_source_with_mode, format_word_surface, inspect_elf64,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_rt::{OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -333,7 +334,8 @@ fn assemble_modules(paths: &[&str]) -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "zed-check errors in `{name}`:\n{}",
@@ -344,7 +346,12 @@ fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dy
 
 fn assert_4way_and_elf_audit(tag: &str, full_src: &str, expected: &str) -> TestRes {
     let unit = compile_checked_default(&format!("{tag}.zed"), full_src)?;
-    let rep = verify_differential(tag, full_src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag,
+        full_src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -418,14 +425,19 @@ fn r9_lsp_scale_all_16_modules_parse_format_and_check_cleanly() -> TestRes {
         let loc = src.lines().count();
         assert!(loc <= 500, "`{rel}` has {loc} LOC (> 500 limit)");
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(idx as u32 + 1), &src, &mut interner);
+        let parsed = parse_module_with_mode(
+            FileId(idx as u32 + 1),
+            &src,
+            &mut interner,
+            SyntaxMode::DotAssign,
+        );
         assert!(
             parsed.errors.is_empty(),
             "parse errors in `{rel}`: {:?}",
             parsed.errors
         );
-        let fmt1 = format_source(rel, &src)?;
-        let fmt2 = format_source(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on `{rel}`"

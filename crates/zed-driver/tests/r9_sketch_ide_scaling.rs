@@ -29,7 +29,7 @@ use zed_benchkit::{
     WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -70,8 +70,8 @@ impl Drop for NbStateFixture {
 
 const BENCH_DRIVERS: &str = r#"
 bench_full_build_and_margin(n: int) -> int = {
-    local st = nb_eval_full(nb_build_narrow_waist_chain(n));
-    local ml = dagm_bench_layout_linear(n);
+    st = nb_eval_full(nb_build_narrow_waist_chain(n));
+    ml = dagm_bench_layout_linear(n);
     if st.ok && ml > 0 { st.eval_count + ml } else { -1 }
 };
 
@@ -80,7 +80,7 @@ bench_build_nb_state(n: int) -> NbState = nb_eval_full(nb_build_narrow_waist_cha
 // Edits cell 0 (`100 -> 200`): stays above narrow-waist threshold 50 so cell 1 cuts off
 // immediately in O(1) without traversing cells 2..n-1.
 bench_edit_early_cutoff(st: NbState, _n: int) -> int = {
-    local ed = nb_eval_cell_edit(st, 0, 200);
+    ed = nb_eval_cell_edit(st, 0, 200);
     if ed.ok && ed.recomputed == 2 && ed.cutoffs == 1 { ed.recomputed * 10 + ed.cutoffs } else { -1 }
 };
 
@@ -89,8 +89,8 @@ local bench_digest_step(st: NbState, n: int, rep: int, acc: int) -> int =
     if rep >= 512 {
         acc
     } else {
-        local idx = ((rep * 97 + 13) mod n) else #divByZero -> 0;
-        local d = nb_lookup_digest_o1(st, idx);
+        idx = ((rep * 97 + 13) mod n) else #divByZero -> 0;
+        d = nb_lookup_digest_o1(st, idx);
         bench_digest_step(st, n, rep + 1, acc + (if d >= 0 { 1 } else { 0 }))
     };
 
@@ -101,8 +101,8 @@ local bench_dispatch_step(n: int, rep: int, acc: int) -> int =
     if rep >= 512 {
         acc
     } else {
-        local mid = (rep mod 4) + 1;
-        local ok = vsp_dispatch_method_o1(mid, 16, rep, 1);
+        mid = (rep mod 4) + 1;
+        ok = vsp_dispatch_method_o1(mid, 16, rep, 1);
         bench_dispatch_step(n, rep + 1, acc + (if ok > 0 { 1 } else { 0 }))
     };
 
@@ -130,7 +130,12 @@ fn compile_harness() -> Result<SketchBenchHarness, Box<dyn Error>> {
     let dm = fs::read_to_string(root.join("zed/tooling/sketchbook/dag_margin.zed"))?;
     let vp = fs::read_to_string(root.join("zed/tooling/sketchbook/vscode_proto.zed"))?;
     let src = format!("{nb}\n\n{dm}\n\n{vp}\n\n{BENCH_DRIVERS}\n");
-    let mut unit = compile_source("r9_sketch_bench.zed", &src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "r9_sketch_bench.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",

@@ -34,15 +34,15 @@ use zed_codegen::{
 };
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, FormatFileStatus, FormatOutput,
-    MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source, discover_zed_files, format_path,
-    format_path_with, format_source, format_source_verified, format_word_surface, inspect_elf64,
-    verify_differential,
+    MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source_with_mode, discover_zed_files,
+    format_path, format_path_with, format_source_verified, format_source_verified_with_mode,
+    format_source_with_mode, format_word_surface, inspect_elf64, verify_differential_with_mode,
 };
 use zed_hash::Hasher;
 use zed_intern::Interner;
 use zed_rt::{OwnedWord, ReplayFormatVersion, ReplayLog, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 use zed_zir::alpha_hash_func;
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -50,6 +50,7 @@ type TestRes = Result<(), Box<dyn Error>>;
 const ALL_R9_01B_MODULES: &[&str] = &[
     "zed/tooling/repl/parse.zed",
     "zed/tooling/repl/session.zed",
+    "zed/tooling/repl/session_commit.zed",
     "zed/tooling/repl.zed",
     "zed/tooling/doc_cover/doc_gen.zed",
     "zed/tooling/doc_cover/verdict_cache.zed",
@@ -83,6 +84,7 @@ const CROSS_COMPOSE_MODULES: &[&str] = &[
 const REPL_DEEP_MODULES: &[&str] = &[
     "zed/tooling/repl/parse.zed",
     "zed/tooling/repl/session.zed",
+    "zed/tooling/repl/session_commit.zed",
     "zed/tooling/repl.zed",
 ];
 
@@ -146,7 +148,8 @@ fn assemble_modules(paths: &[&str]) -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "zed-check errors in `{name}`:\n{}",
@@ -395,7 +398,12 @@ fn parse_rfc8259(input: &str) -> Result<JVal, Box<dyn Error>> {
 
 fn assert_4way_and_elf_audit(tag: &str, full_src: &str, expected: &str) -> TestRes {
     let unit = compile_checked(&format!("{tag}.zed"), full_src)?;
-    let rep = verify_differential(tag, full_src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag,
+        full_src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -466,14 +474,19 @@ fn r9_tooling_suite_all_21_modules_parse_format_and_unified_jit() -> TestRes {
         let loc = src.lines().count();
         assert!(loc <= 500, "`{rel}` has {loc} LOC (> 500 cap)");
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(idx as u32 + 1), &src, &mut interner);
+        let parsed = parse_module_with_mode(
+            FileId(idx as u32 + 1),
+            &src,
+            &mut interner,
+            SyntaxMode::DotAssign,
+        );
         assert!(
             parsed.errors.is_empty(),
             "parse errors in `{rel}`: {:?}",
             parsed.errors
         );
-        let fmt1 = format_source_verified(rel, &src)?;
-        let fmt2 = format_source(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_verified_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on `{rel}`"
@@ -611,7 +624,7 @@ fn extract_real_merge_items(
     src: &str,
     rev_tag: i64,
 ) -> Result<Vec<ExtractedDecl>, Box<dyn Error>> {
-    let fmt = format_source_verified(tag, src)?;
+    let fmt = format_source_verified_with_mode(tag, src, SyntaxMode::DotAssign)?;
     let unit = compile_checked(tag, &fmt.formatted)?;
     let elab = unit.elaborated().ok_or("missing elaborated ZIR")?;
     let mut out = Vec::new();
@@ -672,14 +685,14 @@ fn r9_tooling_suite_semantic_merge_driver_real_zir_and_4way_elf() -> TestRes {
     )?;
 
     // Real `.zed` files processed through live Rust formatter + ZIR `alpha_hash_funcs`:
-    let base_src = "f(x: int) -> int = { local tmp = x + 1; tmp * 2 };\ng(y: int) -> int = y + 10;\nmain() -> int = f(3) + g(4);\n";
+    let base_src = "f(x: int) -> int = { tmp = x + 1; tmp * 2 };\ng(y: int) -> int = y + 10;\nmain() -> int = f(3) + g(4);\n";
     // `ours`: reformats + adds comments + renames `tmp -> val_renamed` in `f` (alpha-identical!) and adds `h`.
-    let ours_src = "// comment noise\nf(x:int)->int = { local val_renamed = x+1; val_renamed*2 };\ng(y:int)->int = y+10;\nh(z:int)->int = z*3;\nmain()->int = f(3)+g(4)+h(1);\n";
+    let ours_src = "// comment noise\nf(x:int)->int = { val_renamed = x+1; val_renamed*2 };\ng(y:int)->int = y+10;\nh(z:int)->int = z*3;\nmain()->int = f(3)+g(4)+h(1);\n";
     // `theirs`: semantically modifies `g` (`y + 20`) while keeping `f` unchanged.
-    let theirs_clean = "f(x: int) -> int = { local tmp = x + 1; tmp * 2 };\ng(y: int) -> int = y + 20;\nmain() -> int = f(3) + g(4);\n";
+    let theirs_clean = "f(x: int) -> int = { tmp = x + 1; tmp * 2 };\ng(y: int) -> int = y + 20;\nmain() -> int = f(3) + g(4);\n";
     // `theirs_conflict`: semantically modifies `f` (`x + 5`) while `ours_conflict` changes `f` (`x + 9`).
-    let ours_conflict = "f(x: int) -> int = { local a = x + 9; a * 2 };\ng(y: int) -> int = y + 10;\nmain() -> int = f(3) + g(4);\n";
-    let theirs_conflict = "f(x: int) -> int = { local b = x + 5; b * 2 };\ng(y: int) -> int = y + 10;\nmain() -> int = f(3) + g(4);\n";
+    let ours_conflict = "f(x: int) -> int = { a = x + 9; a * 2 };\ng(y: int) -> int = y + 10;\nmain() -> int = f(3) + g(4);\n";
+    let theirs_conflict = "f(x: int) -> int = { b = x + 5; b * 2 };\ng(y: int) -> int = y + 10;\nmain() -> int = f(3) + g(4);\n";
 
     let b_it = extract_real_merge_items("base.zed", base_src, 1)?;
     let o_it = extract_real_merge_items("ours.zed", ours_src, 2)?;
@@ -695,11 +708,11 @@ fn r9_tooling_suite_semantic_merge_driver_real_zir_and_4way_elf() -> TestRes {
 
     let driver = format!(
         "{md_src}\n\nmain() -> Utf8String = {{\n\
-         local b = {};\nlocal o = {};\nlocal tc = {};\n\
-         local oc = {};\nlocal tf = {};\n\
-         local m1 = md_merge_units(b, o, tc);\n\
-         local m1_swapped = md_merge_units(b, tc, o);\n\
-         local m2 = md_merge_units(b, oc, tf);\n\
+         b = {};\no = {};\ntc = {};\n\
+         oc = {};\ntf = {};\n\
+         m1 = md_merge_units(b, o, tc);\n\
+         m1_swapped = md_merge_units(b, tc, o);\n\
+         m2 = md_merge_units(b, oc, tf);\n\
          if m1.ok && m1.exit_code == 0 && m1.merged_items.len == 3 && m1.noise_resolved == 1 && m1.theirs_edits == 1 && m1.added_count == 1 && m1_swapped.merged_digest == m1.merged_digest && !m2.ok && m2.exit_code == 1 && m2.conflicts.len == 1 {{\n\
            md_result_to_json(m2)\n\
          }} else {{ \"FAIL\" }}\n}};\n",
@@ -738,10 +751,10 @@ fn r9_tooling_suite_cross_compose_4way_parity_and_rfc8259_json() -> TestRes {
 
     let json_driver = format!(
         "{composed}\n\nmain() -> Utf8String = {{\n\
-         local b = [MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: 100, canon_text_hash: 900, body_id: 1)];\n\
-         local o = [MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: 100, canon_text_hash: 999, body_id: 2)];\n\
-         local t = [MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: 200, canon_text_hash: 888, body_id: 3)];\n\
-         local mr = md_merge_units(b, o, t);\n\
+         b = [MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: 100, canon_text_hash: 900, body_id: 1)];\n\
+         o = [MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: 100, canon_text_hash: 999, body_id: 2)];\n\
+         t = [MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: 200, canon_text_hash: 888, body_id: 3)];\n\
+         mr = md_merge_units(b, o, t);\n\
          ts_cross_compose_json(true, true, true, true, md_result_to_json(mr), mr.merged_digest)\n}};\n"
     );
     let raw_json = unquote_zed_string(&run_jit_surface("r9_ts_summary_json", &json_driver)?)?;
@@ -786,7 +799,7 @@ fn r9_tooling_suite_deep_4way_suites_and_live_rust_interop() -> TestRes {
     let wire_surf = run_jit_surface(
         "r9_ts_zedrlog1_wire",
         &format!(
-            "{all_21}\nmain() -> [int] = {{ local e: [int] = []; tl_encode_zedrlog1([TlPortEvent(tag: tl_tag_clock(), path: e, has_payload: false, payload: e, wall_ns: 1234, mono_ns: 5678)]) }};\n"
+            "{all_21}\nmain() -> [int] = {{ e: [int] = []; tl_encode_zedrlog1([TlPortEvent(tag: tl_tag_clock(), path: e, has_payload: false, payload: e, wall_ns: 1234, mono_ns: 5678)]) }};\n"
         ),
     )?;
     let trimmed = wire_surf

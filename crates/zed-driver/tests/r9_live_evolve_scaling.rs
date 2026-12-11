@@ -19,7 +19,7 @@ use zed_driver::live_patch::{
     LiveStackSnapshot, LocalBinding, PatchRequest, PortReplayEntry, RecoveryTier,
     RetainedHandleEntry, ValId, compute_body_alpha_hash, compute_sig_hash,
 };
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_hash::Digest;
 use zed_rt::{OwnedWord, PortCaps, RtContext};
 use zed_zir::FuncId;
@@ -72,8 +72,11 @@ fn compile_harness() -> Result<Harness, Box<dyn Error>> {
     let mut src = String::new();
     for rel in [
         "zed/tooling/repl/futamura_zir.zed",
+        "zed/tooling/repl/futamura_zir_wx.zed",
         "zed/tooling/live_evolve/recovery.zed",
         "zed/tooling/live_evolve.zed",
+        "zed/tooling/live_evolve/ops.zed",
+        "zed/tooling/live_evolve/wave.zed",
     ] {
         src.push_str(&fs::read_to_string(root.join(rel))?);
         src.push('\n');
@@ -87,7 +90,12 @@ fn compile_harness() -> Result<Harness, Box<dyn Error>> {
         "b_iface(c: LevCoord, sid: int) -> int = lev_bench_iface_cone_o1(c, sid);\n",
         "main() -> int = 0;\n"
     ));
-    let u = compile_source("r9_live_evolve_scaling", &src, CompileConfig::default())?;
+    let u = compile_source_with_mode(
+        "r9_live_evolve_scaling",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !u.has_errors(),
         "{}",

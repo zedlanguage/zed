@@ -1,431 +1,381 @@
-// `zedc test --only/--skip` filter and `SplitMix64`-seeded O(log |x|) / O(n log n) property shrinker
-// (`zed/tooling/doc_cover/test_shrink.zed`, `PortCaps = []`). Uses iterative wildcard matching
-// (zero exponential backtracking) and strictly monotone binary + ddmin counterexample shrinking.
+//! `zedc test --only/--skip` filter and `SplitMix64`-seeded O(log |x|) / O(n log n) property shrinker
+//! ([shrink_list_by], `zed/tooling/doc_cover/test_shrink.zed`, `PortCaps = []`). Uses iterative wildcard
+//! matching (zero exponential backtracking) and strictly monotone binary + ddmin counterexample shrinking.
 
 // --- Deterministic `--only` / `--skip` Test Selection Filter ---
 
 local ts_get_i(xs: [int], i: int, fb: int) -> int = xs[i] else #outOfBounds -> fb;
 
 local pat_has_wildcard(pat: [int]) -> bool = loop {
-    initial i = 0;
-    initial found = false;
-    while i < pat.len && !found;
-    local b = ts_get_i(pat, i, 0);
-    found' = b == 42 || b == 63;
-    i' = i + 1;
+  initial .i = 0;
+  initial .found = false;
+  while i < pat.len && !found;
+  b = ts_get_i(pat, i, 0);
+  found' = b == 42 || b == 63;
+  i' = i + 1;
 }.found;
 
 local pat_slice_eq_q(text: [int], t0: int, pat: [int], p0: int, n: int) -> bool = loop {
-    initial i = 0;
-    initial ok = true;
-    while i < n && ok;
-    local pb = ts_get_i(pat, p0 + i, -1);
-    ok' = pb == 63 || ts_get_i(text, t0 + i, -2) == pb;
-    i' = i + 1;
+  initial .i = 0;
+  initial .ok = true;
+  while i < n && ok;
+  pb = ts_get_i(pat, p0 + i, -1);
+  ok' = pb == 63 || ts_get_i(text, t0 + i, -2) == pb;
+  i' = i + 1;
 }.ok;
 
 local pat_slice_has_q(pat: [int], ps: int, pe: int) -> bool = loop {
-    initial i = ps;
-    initial found = false;
-    while i < pe && !found;
-    found' = ts_get_i(pat, i, 0) == 63;
-    i' = i + 1;
+  initial .i = ps;
+  initial .found = false;
+  while i < pe && !found;
+  found' = ts_get_i(pat, i, 0) == 63;
+  i' = i + 1;
 }.found;
 
 // O(M) KMP prefix function over `pat[ps..pe)`.
 local pat_kmp_lps(pat: [int], ps: int, m: int) -> [int] = loop {
-    initial i = 1;
-    initial k = 0;
-    initial lps: [int] = [0];
-    while i < m;
-    local cur = ts_get_i(pat, ps + i, -1);
-    local k2 = loop {
-        initial j = k;
-        while j > 0 && ts_get_i(pat, ps + j, -2) != cur;
-        j' = ts_get_i(lps, j - 1, 0);
-    }.j;
-    local k3 = if ts_get_i(pat, ps + k2, -2) == cur { k2 + 1 } else { k2 };
-    lps' = lps.push(k3);
-    k' = k3;
-    i' = i + 1;
+  initial .i = 1;
+  initial .k = 0;
+  initial .lps: [int] = [0];
+  while i < m;
+  cur = ts_get_i(pat, ps + i, -1);
+  k2 = loop {
+    initial .j = k;
+    while j > 0 && ts_get_i(pat, ps + j, -2) != cur;
+    j' = ts_get_i(lps, j - 1, 0);
+  }.j;
+  k3 = if ts_get_i(pat, ps + k2, -2) == cur then k2 + 1 else k2;
+  lps' = lps.push(k3);
+  k' = k3;
+  i' = i + 1;
 }.lps;
 
 // O(N + M) KMP first-occurrence search for `pat[ps..pe)` in `text[ts..te)`.
-local pat_kmp_find(text: [int], ts: int, te: int, pat: [int], ps: int, pe: int) -> int = {
-    local m = pe - ps;
-    if m == 0 {
-        ts
-    } else if m > te - ts {
-        -1
-    } else {
-        local lps = pat_kmp_lps(pat, ps, m);
-        loop {
-            initial ti = ts;
-            initial pi = 0;
-            initial found = -1;
-            while ti < te && found < 0;
-            local tb = ts_get_i(text, ti, -1);
-            local pi2 = loop {
-                initial j = pi;
-                while j > 0 && ts_get_i(pat, ps + j, -2) != tb;
-                j' = ts_get_i(lps, j - 1, 0);
-            }.j;
-            local pi3 = if ts_get_i(pat, ps + pi2, -2) == tb { pi2 + 1 } else { pi2 };
-            found' = if pi3 == m { ti - m + 1 } else { -1 };
-            pi' = pi3;
-            ti' = ti + 1;
-        }.found
-    }
-};
+local pat_kmp_find(text: [int], ts: int, te: int, pat: [int], ps: int, pe: int) -> int {
+  m = pe - ps;
+  if m == 0 { ts } else if m > te - ts { -1 } else {
+    lps = pat_kmp_lps(pat, ps, m);
+    loop {
+      initial .ti = ts;
+      initial .pi = 0;
+      initial .found = -1;
+      while ti < te && found < 0;
+      tb = ts_get_i(text, ti, -1);
+      pi2 = loop {
+        initial .j = pi;
+        while j > 0 && ts_get_i(pat, ps + j, -2) != tb;
+        j' = ts_get_i(lps, j - 1, 0);
+      }.j;
+      pi3 = if ts_get_i(pat, ps + pi2, -2) == tb then pi2 + 1 else pi2;
+      found' = if pi3 == m then ti - m + 1 else -1;
+      pi' = pi3;
+      ti' = ti + 1;
+    }.found
+  }
+}
 
-local pat_find_q_chunk(text: [int], ts: int, te: int, pat: [int], ps: int, pe: int) -> int = {
-    local m = pe - ps;
-    if m > te - ts {
-        -1
-    } else {
-        local limit = te - m;
-        loop {
-            initial start = ts;
-            initial found = -1;
-            while start <= limit && found < 0;
-            found' = if pat_slice_eq_q(text, start, pat, ps, m) { start } else { -1 };
-            start' = start + 1;
-        }.found
-    }
-};
+local pat_find_q_chunk(text: [int], ts: int, te: int, pat: [int], ps: int, pe: int) -> int {
+  m = pe - ps;
+  if m > te - ts { -1 } else {
+    limit = te - m;
+    loop {
+      initial .start = ts;
+      initial .found = -1;
+      while start <= limit && found < 0;
+      found' = if pat_slice_eq_q(text, start, pat, ps, m) then start else -1;
+      start' = start + 1;
+    }.found
+  }
+}
 
 /// O(N + M) KMP-chunked wildcard glob matcher (`*` = 42, `?` = 63); zero quadratic backtracking.
-pat_glob_match_u8(text: [int], pat: [int]) -> bool = {
-    local tlen = text.len;
-    local plen = pat.len;
-    local stars = loop {
-        initial i = 0;
-        initial first = -1;
-        initial last = -1;
-        while i < plen;
-        local is_s = ts_get_i(pat, i, 0) == 42;
-        first' = if first < 0 && is_s { i } else { first };
-        last' = if is_s { i } else { last };
-        i' = i + 1;
-    };
-    if stars.first < 0 {
-        tlen == plen && pat_slice_eq_q(text, 0, pat, 0, plen)
-    } else {
-        local suf_len = plen - (stars.last + 1);
-        if tlen < stars.first + suf_len
-            || !pat_slice_eq_q(text, 0, pat, 0, stars.first)
-            || !pat_slice_eq_q(text, tlen - suf_len, pat, stars.last + 1, suf_len)
-        {
-            false
-        } else {
-            local t_lim = tlen - suf_len;
-            loop {
-                initial p = stars.first + 1;
-                initial tp = stars.first;
-                initial ok = true;
-                while p < stars.last && ok;
-                local ce = loop {
-                    initial q = p;
-                    while q < stars.last && ts_get_i(pat, q, 0) != 42;
-                    q' = q + 1;
-                }.q;
-                local clen = ce - p;
-                local pos = if clen == 0 {
-                    tp
-                } else if pat_slice_has_q(pat, p, ce) {
-                    pat_find_q_chunk(text, tp, t_lim, pat, p, ce)
-                } else {
-                    pat_kmp_find(text, tp, t_lim, pat, p, ce)
-                };
-                ok' = pos >= 0;
-                tp' = if pos >= 0 { pos + clen } else { tp };
-                p' = ce + 1;
-            }.ok
-        }
+pat_glob_match_u8(text: [int], pat: [int]) -> bool {
+  tlen = text.len;
+  plen = pat.len;
+  stars = loop {
+    initial .i = 0;
+    initial .first = -1;
+    initial .last = -1;
+    while i < plen;
+    is_s = ts_get_i(pat, i, 0) == 42;
+    first' = if first < 0 && is_s then i else first;
+    last' = if is_s then i else last;
+    i' = i + 1;
+  };
+  if stars.first < 0 { tlen == plen && pat_slice_eq_q(text, 0, pat, 0, plen) } else {
+    suf_len = plen - (stars.last + 1);
+    if tlen < stars.first + suf_len
+      || !pat_slice_eq_q(text, 0, pat, 0, stars.first)
+      || !pat_slice_eq_q(text, tlen - suf_len, pat, stars.last + 1, suf_len) { false } else {
+      t_lim = tlen - suf_len;
+      loop {
+        initial .p = stars.first + 1;
+        initial .tp = stars.first;
+        initial .ok = true;
+        while p < stars.last && ok;
+        ce = loop {
+          initial .q = p;
+          while q < stars.last && ts_get_i(pat, q, 0) != 42;
+          q' = q + 1;
+        }.q;
+        clen = ce - p;
+        pos = if clen == 0 { tp } else if pat_slice_has_q(pat, p, ce) {
+          pat_find_q_chunk(text, tp, t_lim, pat, p, ce)
+        } else { pat_kmp_find(text, tp, t_lim, pat, p, ce) };
+        ok' = pos >= 0;
+        tp' = if pos >= 0 then pos + clen else tp;
+        p' = ce + 1;
+      }.ok
     }
-};
+  }
+}
 
 /// O(N + M) KMP exact substring matcher for non-wildcard `--only` / `--skip` filters.
-pat_substr_match_u8(text: [int], needle: [int]) -> bool =
-    if needle.len == 0 {
-        true
-    } else {
-        pat_kmp_find(text, 0, text.len, needle, 0, needle.len) >= 0
-    };
+pat_substr_match_u8(text: [int], needle: [int]) -> bool = if needle.len == 0 then true else pat_kmp_find(
+  text,
+  0,
+  text.len,
+  needle,
+  0,
+  needle.len,
+)
+  >= 0;
 
-pat_matches_u8(text: [int], pat: [int]) -> bool =
-    if pat_has_wildcard(pat) {
-        pat_glob_match_u8(text, pat)
-    } else {
-        pat_substr_match_u8(text, pat)
-    };
+pat_matches_u8(text: [int], pat: [int]) -> bool = if pat_has_wildcard(pat) then pat_glob_match_u8(
+  text,
+  pat,
+) else pat_substr_match_u8(text, pat);
 
-/// Selects indices of tests matching `only_pat` (when non-empty) and not matching
-/// `skip_pat` (when non-empty), preserving exact declaration order.
+/// Selects indices of tests matching `only_pat` (when non-empty) and not matching `skip_pat` (when
+/// non-empty), preserving exact declaration order.
 test_filter_select(names: [[int]], only_pat: [int], skip_pat: [int]) -> [int] = loop {
-    initial i = 0;
-    initial out = [];
-    while i < names.len;
-    local nm = names[i] else #outOfBounds -> [];
-    local keep_only = only_pat.len == 0 || pat_matches_u8(nm, only_pat);
-    local drop_skip = skip_pat.len > 0 && pat_matches_u8(nm, skip_pat);
-    out' = if keep_only && !drop_skip { out.push(i) } else { out };
-    i' = i + 1;
+  initial .i = 0;
+  initial .out = [];
+  while i < names.len;
+  nm = names[i] else #outOfBounds -> [];
+  keep_only = only_pat.len == 0 || pat_matches_u8(nm, only_pat);
+  drop_skip = skip_pat.len > 0 && pat_matches_u8(nm, skip_pat);
+  out' = if keep_only && !drop_skip then out.push(i) else out;
+  i' = i + 1;
 }.out;
 
 // --- Exact SplitMix64 Seeded Deterministic Generator (Matches `zed_hash::SplitMix64`) ---
 
 local sm_u64_mask() -> int = bitOr(shl(4294967295, 32), 4294967295);
+
 local sm_u64_add(a: int, b: int) -> int = bitAnd(a + b, sm_u64_mask());
+
 local sm_u64_mul(a: int, b: int) -> int = bitAnd(a * b, sm_u64_mask());
 
-struct PropRng {
-    local _tag: #propRng = #propRng,
-    state: int,
-}
+struct PropRng { local _tag: #propRng = #propRng, state: int }
 
 prop_rng_new(seed: int) -> PropRng = PropRng(state: bitAnd(seed, sm_u64_mask()));
 
 /// Advances SplitMix64 state and returns `(next_rng, next_u64)` matching `zed_hash::SplitMix64`.
-prop_rng_next(rng: PropRng) -> (PropRng, int) = {
-    local gamma = bitOr(shl(2654435769, 32), 2135587861);
-    local mul1 = bitOr(shl(3210233709, 32), 484763065);
-    local mul2 = bitOr(shl(2496678331, 32), 321982955);
-    local s1 = sm_u64_add(rng.state, gamma);
-    local z1 = sm_u64_mul(bitXor(s1, shr(s1, 30)), mul1);
-    local z2 = sm_u64_mul(bitXor(z1, shr(z1, 27)), mul2);
-    local out = bitAnd(bitXor(z2, shr(z2, 31)), sm_u64_mask());
-    (PropRng(state: s1), out)
-};
+prop_rng_next(rng: PropRng) -> (PropRng, int) {
+  gamma = bitOr(shl(2654435769, 32), 2135587861);
+  mul1 = bitOr(shl(3210233709, 32), 484763065);
+  mul2 = bitOr(shl(2496678331, 32), 321982955);
+  s1 = sm_u64_add(rng.state, gamma);
+  z1 = sm_u64_mul(bitXor(s1, shr(s1, 30)), mul1);
+  z2 = sm_u64_mul(bitXor(z1, shr(z1, 27)), mul2);
+  out = bitAnd(bitXor(z2, shr(z2, 31)), sm_u64_mask());
+  (PropRng(state: s1), out)
+}
 
 /// Generates a deterministic integer uniformly in `[lo, hi]`.
-prop_gen_int(rng: PropRng, lo: int, hi: int) -> (PropRng, int) =
-    if hi <= lo {
-        (rng, lo)
-    } else {
-        local step = prop_rng_next(rng);
-        local span = hi - lo + 1;
-        local u62 = bitAnd(step[1], 4611686018427387903);
-        local off = (u62 mod span) else #divByZero -> 0;
-        (step[0], lo + off)
-    };
+prop_gen_int(rng: PropRng, lo: int, hi: int) -> (PropRng, int) = if hi <= lo { (rng, lo) } else {
+  step = prop_rng_next(rng);
+  span = hi - lo + 1;
+  u62 = bitAnd(step[1], 4611686018427387903);
+  off = u62 mod span else #divByZero -> 0;
+  (step[0], lo + off)
+};
 
 /// Generates a deterministic list of `count` integers in `[lo, hi]`.
-prop_gen_int_list(rng: PropRng, count: int, lo: int, hi: int) -> (PropRng, [int]) = {
-    local n = if count < 0 { 0 } else { count };
-    local st = loop {
-        initial i = 0;
-        initial cur = rng;
-        initial out = [];
-        while i < n;
-        local step = prop_gen_int(cur, lo, hi);
-        cur' = step[0];
-        out' = out.push(step[1]);
-        i' = i + 1;
-    };
-    (st.cur, st.out)
-};
+prop_gen_int_list(rng: PropRng, count: int, lo: int, hi: int) -> (PropRng, [int]) {
+  n = if count < 0 then 0 else count;
+  st = loop {
+    initial .i = 0;
+    initial .cur = rng;
+    initial .out = [];
+    while i < n;
+    step = prop_gen_int(cur, lo, hi);
+    cur' = step[0];
+    out' = out.push(step[1]);
+    i' = i + 1;
+  };
+  (st.cur, st.out)
+}
 
 // --- Deterministic O(log |x|) Scalar & O(n log n) Delta-Debugging List Shrinkers ---
 
-struct ShrinkIntResult {
-    original: int,
-    minimal: int,
-    steps: int,
-    failed: bool,
-}
+struct ShrinkIntResult { original: int, minimal: int, steps: int, failed: bool }
 
-local eval_int_fail(x: int, mode: int, bound: int) -> bool =
-    if mode == 1 {
-        x >= bound
-    } else if mode == 2 {
-        x <= bound
-    } else if mode == 3 {
-        abs(x) >= bound
-    } else {
-        x != 0 && ((bound mod x) else #divByZero -> 1) == 0
-    };
+local eval_int_fail(x: int, mode: int, bound: int) -> bool = if mode == 1 { x >= bound } else if mode == 2 {
+  x <= bound
+} else if mode == 3 { abs(x) >= bound } else { x != 0 && (bound mod x else #divByZero -> 1) == 0 };
 
 /// Binary-searches failing integer `x` strictly toward `0` under caller predicate `fails`.
-shrink_int_by(x: int, fails: (int) -> bool) -> ShrinkIntResult =
-    if !fails(x) {
-        ShrinkIntResult(original: x, minimal: x, steps: 0, failed: false)
-    } else if x == 0 || fails(0) {
-        ShrinkIntResult(original: x, minimal: 0, steps: 1, failed: true)
-    } else {
-        local st = loop {
-            initial good = 0;
-            initial bad = x;
-            initial steps = 1;
-            while abs_diff(bad, good) > 1;
-            local mid = good + ((bad - good) div 2);
-            local mid_fails = fails(mid);
-            bad' = if mid_fails { mid } else { bad };
-            good' = if mid_fails { good } else { mid };
-            steps' = steps + 1;
-        };
-        ShrinkIntResult(original: x, minimal: st.bad, steps: st.steps, failed: true)
-    };
+shrink_int_by(x: int, fails: int -> bool) -> ShrinkIntResult = if !fails(x) {
+  ShrinkIntResult(original: x, minimal: x, steps: 0, failed: false)
+} else if x == 0 || fails(0) { ShrinkIntResult(original: x, minimal: 0, steps: 1, failed: true) } else {
+  st = loop {
+    initial .good = 0;
+    initial .bad = x;
+    initial .steps = 1;
+    while abs_diff(bad, good) > 1;
+    mid = good + (bad - good) div 2;
+    mid_fails = fails(mid);
+    bad' = if mid_fails then mid else bad;
+    good' = if mid_fails then good else mid;
+    steps' = steps + 1;
+  };
+  ShrinkIntResult(original: x, minimal: st.bad, steps: st.steps, failed: true)
+};
 
 /// Binary-searches failing integer `x` strictly toward `0` in O(log |x|) steps.
-shrink_int_to_min(x: int, mode: int, bound: int) -> ShrinkIntResult =
-    shrink_int_by(x, v -> eval_int_fail(v, mode, bound));
+shrink_int_to_min(x: int, mode: int, bound: int) -> ShrinkIntResult = shrink_int_by(
+  x,
+  v -> eval_int_fail(v, mode, bound),
+);
 
-struct ShrinkPairResult {
-    orig_a: int,
-    orig_b: int,
-    min_a: int,
-    min_b: int,
-    steps: int,
-    failed: bool,
-}
+struct ShrinkPairResult { orig_a: int, orig_b: int, min_a: int, min_b: int, steps: int, failed: bool }
 
-/// Deterministically shrinks failing pair `(a, b)` where `a + b > sum_limit`
-/// toward `(0, 0)` by binary-shrinking `a`, then `b`, in O(log |a| + log |b|).
-shrink_pair_sum_gt(a: int, b: int, sum_limit: int) -> ShrinkPairResult =
-    if a + b <= sum_limit {
-        ShrinkPairResult(orig_a: a, orig_b: b, min_a: a, min_b: b, steps: 0, failed: false)
-    } else {
-        local sa = shrink_int_to_min(a, 1, sum_limit + 1 - b);
-        local sb = shrink_int_to_min(b, 1, sum_limit + 1 - sa.minimal);
-        ShrinkPairResult(
-            orig_a: a,
-            orig_b: b,
-            min_a: sa.minimal,
-            min_b: sb.minimal,
-            steps: sa.steps + sb.steps,
-            failed: true,
-        )
-    };
+/// Deterministically shrinks failing pair `(a, b)` where `a + b > sum_limit` toward `(0, 0)` by
+/// binary-shrinking `a`, then `b`, in O(log |a| + log |b|).
+shrink_pair_sum_gt(a: int, b: int, sum_limit: int) -> ShrinkPairResult = if a + b <= sum_limit {
+  ShrinkPairResult(orig_a: a, orig_b: b, min_a: a, min_b: b, steps: 0, failed: false)
+} else {
+  sa = shrink_int_to_min(a, 1, sum_limit + 1 - b);
+  sb = shrink_int_to_min(b, 1, sum_limit + 1 - sa.minimal);
+  ShrinkPairResult(
+    orig_a: a,
+    orig_b: b,
+    min_a: sa.minimal,
+    min_b: sb.minimal,
+    steps: sa.steps + sb.steps,
+    failed: true,
+  )
+};
 
-struct ShrinkListResult {
-    original_len: int,
-    minimal: [int],
-    steps: int,
-    failed: bool,
-}
+struct ShrinkListResult { original_len: int, minimal: [int], steps: int, failed: bool }
 
 local list_sum_i(xs: [int]) -> int = loop {
-    initial i = 0;
-    initial acc = 0;
-    while i < xs.len;
-    acc' = acc + ts_get_i(xs, i, 0);
-    i' = i + 1;
+  initial .i = 0;
+  initial .acc = 0;
+  while i < xs.len;
+  acc' = acc + ts_get_i(xs, i, 0);
+  i' = i + 1;
 }.acc;
 
 local list_without_range(xs: [int], s: int, e: int) -> [int] = loop {
-    initial i = 0;
-    initial out = [];
-    while i < xs.len;
-    out' = if i < s || i >= e { out.push(ts_get_i(xs, i, 0)) } else { out };
-    i' = i + 1;
+  initial .i = 0;
+  initial .out = [];
+  while i < xs.len;
+  out' = if i < s || i >= e then out.push(ts_get_i(xs, i, 0)) else out;
+  i' = i + 1;
 }.out;
 
-local ddmin_complements(p2b: [int], steps0: int, fails: ([int]) -> bool) -> ([int], int) = {
-    local st = loop {
-        initial cur = p2b;
-        initial gran = 2;
-        initial steps = steps0;
-        initial done = false;
-        while !done && cur.len > 1 && gran <= cur.len;
-        local scan = loop {
-            initial ci = 0;
-            initial hit = false;
-            initial next_cur = cur;
-            initial sc_steps = 0;
-            while ci < gran && !hit;
-            local s = ((ci * cur.len) div gran) else #divByZero -> 0;
-            local e = (((ci + 1) * cur.len) div gran) else #divByZero -> cur.len;
-            local cand = if e > s { list_without_range(cur, s, e) } else { cur };
-            local ok = e > s && cand.len < cur.len && fails(cand);
-            hit' = ok;
-            next_cur' = if ok { cand } else { next_cur };
-            sc_steps' = sc_steps + 1;
-            ci' = ci + 1;
-        };
-        cur' = scan.next_cur;
-        steps' = steps + scan.sc_steps;
-        gran' = if scan.hit {
-            local ng = if gran > 2 { gran - 1 } else { 2 };
-            if ng > scan.next_cur.len { scan.next_cur.len } else { ng }
-        } else if gran >= cur.len {
-            gran
-        } else {
-            local dbl = gran * 2;
-            if dbl > cur.len { cur.len } else { dbl }
-        };
-        done' = !scan.hit && gran >= cur.len;
+local ddmin_complements(p2b: [int], steps0: int, fails: [int] -> bool) -> ([int], int) {
+  st = loop {
+    initial .cur = p2b;
+    initial .gran = 2;
+    initial .steps = steps0;
+    initial .done = false;
+    while !done && cur.len > 1 && gran <= cur.len;
+    scan = loop {
+      initial .ci = 0;
+      initial .hit = false;
+      initial .next_cur = cur;
+      initial .sc_steps = 0;
+      while ci < gran && !hit;
+      s = ci * cur.len div gran else #divByZero -> 0;
+      e = (ci + 1) * cur.len div gran else #divByZero -> cur.len;
+      cand = if e > s then list_without_range(cur, s, e) else cur;
+      ok = e > s && cand.len < cur.len && fails(cand);
+      hit' = ok;
+      next_cur' = if ok then cand else next_cur;
+      sc_steps' = sc_steps + 1;
+      ci' = ci + 1;
     };
-    (st.cur, st.steps)
-};
+    cur' = scan.next_cur;
+    steps' = steps + scan.sc_steps;
+    gran' = if scan.hit {
+      ng = if gran > 2 then gran - 1 else 2;
+      if ng > scan.next_cur.len then scan.next_cur.len else ng
+    } else if gran >= cur.len { gran } else {
+      dbl = gran * 2;
+      if dbl > cur.len then cur.len else dbl
+    };
+    done' = !scan.hit && gran >= cur.len;
+  };
+  (st.cur, st.steps)
+}
 
 /// O(n log n) delta-debugging (`ddmin`) + element-wise binary shrinking under caller predicate `fails`.
-shrink_list_by(xs: [int], fails: ([int]) -> bool) -> ShrinkListResult =
-    if !fails(xs) {
-        ShrinkListResult(original_len: xs.len, minimal: xs, steps: 0, failed: false)
-    } else {
-        // Phase 1: Halve slices (left half vs right half) in O(log n) passes -> O(n) work.
-        local phase1 = loop {
-            initial cur = xs;
-            initial steps = 0;
-            initial done = false;
-            while !done && cur.len > 1;
-            local half = cur.len div 2;
-            local left = cur.slice(0, half);
-            local take_left = fails(left);
-            local right = if take_left { left } else { cur.slice(half, cur.len) };
-            local take_right = !take_left && fails(right);
-            cur' = if take_left { left } else if take_right { right } else { cur };
-            steps' = steps + 1;
-            done' = !take_left && !take_right;
-        };
-        // Phase 2: Binary-search prefix and suffix trim.
-        local p1 = phase1.cur;
-        local trim_end = loop {
-            initial lo = 1;
-            initial hi = p1.len;
-            initial steps = phase1.steps;
-            while lo < hi;
-            local mid = (lo + hi) div 2;
-            local ok = fails(p1.slice(0, mid));
-            hi' = if ok { mid } else { hi };
-            lo' = if ok { lo } else { mid + 1 };
-            steps' = steps + 1;
-        };
-        local p2a = if trim_end.hi < p1.len { p1.slice(0, trim_end.hi) } else { p1 };
-        local trim_start = loop {
-            initial lo = 0;
-            initial hi = p2a.len - 1;
-            initial steps = trim_end.steps;
-            while lo < hi;
-            local mid = (lo + hi + 1) div 2;
-            local ok = fails(p2a.slice(mid, p2a.len));
-            lo' = if ok { mid } else { lo };
-            hi' = if ok { hi } else { mid - 1 };
-            steps' = steps + 1;
-        };
-        local p2b = if trim_start.lo > 0 { p2a.slice(trim_start.lo, p2a.len) } else { p2a };
-        local p2c = ddmin_complements(p2b, trim_start.steps, fails);
-        // Phase 3: Binary-shrink each remaining element toward `0`.
-        local phase3 = loop {
-            initial i = 0;
-            initial cur = p2c[0];
-            initial steps = p2c[1];
-            while i < cur.len;
-            local v = ts_get_i(cur, i, 0);
-            local s = shrink_int_by(v, nv -> fails(cur.set(i, nv) else #outOfBounds -> cur));
-            cur' = cur.set(i, s.minimal) else #outOfBounds -> cur;
-            steps' = steps + s.steps;
-            i' = i + 1;
-        };
-        ShrinkListResult(
-            original_len: xs.len,
-            minimal: phase3.cur,
-            steps: phase3.steps,
-            failed: true,
-        )
-    };
+shrink_list_by(xs: [int], fails: [int] -> bool) -> ShrinkListResult = if !fails(xs) {
+  ShrinkListResult(original_len: xs.len, minimal: xs, steps: 0, failed: false)
+} else {
+  // Phase 1: Halve slices (left half vs right half) in O(log n) passes -> O(n) work.
+  phase1 = loop {
+    initial .cur = xs;
+    initial .steps = 0;
+    initial .done = false;
+    while !done && cur.len > 1;
+    half = cur.len div 2;
+    left = cur.slice(0, half);
+    take_left = fails(left);
+    right = if take_left then left else cur.slice(half, cur.len);
+    take_right = !take_left && fails(right);
+    cur' = if take_left { left } else if take_right { right } else { cur };
+    steps' = steps + 1;
+    done' = !take_left && !take_right;
+  };
+  // Phase 2: Binary-search prefix and suffix trim.
+  p1 = phase1.cur;
+  trim_end = loop {
+    initial .lo = 1;
+    initial .hi = p1.len;
+    initial .steps = phase1.steps;
+    while lo < hi;
+    mid = (lo + hi) div 2;
+    ok = fails(p1.slice(0, mid));
+    hi' = if ok then mid else hi;
+    lo' = if ok then lo else mid + 1;
+    steps' = steps + 1;
+  };
+  p2a = if trim_end.hi < p1.len then p1.slice(0, trim_end.hi) else p1;
+  trim_start = loop {
+    initial .lo = 0;
+    initial .hi = p2a.len - 1;
+    initial .steps = trim_end.steps;
+    while lo < hi;
+    mid = (lo + hi + 1) div 2;
+    ok = fails(p2a.slice(mid, p2a.len));
+    lo' = if ok then mid else lo;
+    hi' = if ok then hi else mid - 1;
+    steps' = steps + 1;
+  };
+  p2b = if trim_start.lo > 0 then p2a.slice(trim_start.lo, p2a.len) else p2a;
+  p2c = ddmin_complements(p2b, trim_start.steps, fails);
+  // Phase 3: Binary-shrink each remaining element toward `0`.
+  phase3 = loop {
+    initial .i = 0;
+    initial .cur = p2c[0];
+    initial .steps = p2c[1];
+    while i < cur.len;
+    v = ts_get_i(cur, i, 0);
+    s = shrink_int_by(v, nv -> fails(cur.set(i, nv) else #outOfBounds -> cur));
+    cur' = cur.set(i, s.minimal) else #outOfBounds -> cur;
+    steps' = steps + s.steps;
+    i' = i + 1;
+  };
+  ShrinkListResult(original_len: xs.len, minimal: phase3.cur, steps: phase3.steps, failed: true)
+};
 
 /// O(n log n) delta-debugging (`ddmin`) + element-wise binary shrinking for `sum(xs) > sum_limit`.
-shrink_list_sum_gt(xs: [int], sum_limit: int) -> ShrinkListResult =
-    shrink_list_by(xs, ys -> list_sum_i(ys) > sum_limit);
+shrink_list_sum_gt(xs: [int], sum_limit: int) -> ShrinkListResult = shrink_list_by(
+  xs,
+  ys -> list_sum_i(ys) > sum_limit,
+);

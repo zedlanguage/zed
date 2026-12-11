@@ -30,7 +30,8 @@ use zed_codegen::{
 };
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
-    compile_source_with_mode, format_source_with_mode, inspect_elf64, verify_differential,
+    compile_source_with_mode, format_source_with_mode, inspect_elf64,
+    verify_differential_with_mode,
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext};
 use zed_span::FileId;
@@ -109,12 +110,17 @@ fn compile_checked_with_mode(
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    compile_checked_with_mode(name, src, SyntaxMode::Legacy)
+    compile_checked_with_mode(name, src, SyntaxMode::DotAssign)
 }
 
 fn verify_four_way_and_elf_audit(tag_name: &str, src: &str) -> Result<String, Box<dyn Error>> {
     let unit = compile_checked_default(&format!("{tag_name}.zed"), src)?;
-    let rep = verify_differential(tag_name, src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag_name,
+        src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.max_check_executions, 1, "[{tag_name}] duplicated check");
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
@@ -297,19 +303,19 @@ local make_workbench(profile_id: int) -> PgState =
 
 // Returns [v0, v1, v2, evals1, cutoffs1, memoCount, hoistCount, foldCount, lutCount, batchMatch]
 wb_profile_snapshot(profile_id: int) -> Vec(int) {
-    local s0 = make_workbench(profile_id);
-    local s1 = pg_eval_wave(s0, 3, 45);
-    local s2 = pg_eval_wave(s1, 3, 73);
-    local b1 = pg_eval_batch(s1, -1, 0);
-    local b2 = pg_eval_batch(s2, -1, 0);
-    local eq1 = loop i {
+    s0 = make_workbench(profile_id);
+    s1 = pg_eval_wave(s0, 3, 45);
+    s2 = pg_eval_wave(s1, 3, 73);
+    b1 = pg_eval_batch(s1, -1, 0);
+    b2 = pg_eval_batch(s2, -1, 0);
+    eq1 = loop i {
         while i < s1.n;
-        initial ok = 1;
+        initial .ok = 1;
         ok' = if ok == 0 || pg_get(s1.values, i, -1) != pg_get(b1, i, -2) { 0 } else { 1 };
     }.ok;
-    local eq2 = loop i {
+    eq2 = loop i {
         while i < s2.n;
-        initial ok = eq1;
+        initial .ok = eq1;
         ok' = if ok == 0 || pg_get(s2.values, i, -1) != pg_get(b2, i, -2) { 0 } else { 1 };
     }.ok;
     [
@@ -328,7 +334,7 @@ wb_profile_snapshot(profile_id: int) -> Vec(int) {
 
 wb_verify_security_and_trap_safety() -> int {
     // 1. Secret taint propagation MUST clamp to HotTransient (4) & InlineRecompute (5) even under #throughput with dom_k=8!
-    local sec_st = pg_init_state(
+    sec_st = pg_init_state(
         2, true,
         [3, 11, 11],
         [0, 0, 1],
@@ -340,10 +346,10 @@ wb_verify_security_and_trap_safety() -> int {
         [0, 8, 8],
         [8, 8, 8],
     );
-    local ok_sec = if pg_get(sec_st.strata, 1, 0) == 4 && pg_get(sec_st.strata, 2, 0) == 4 && pg_get(sec_st.actions, 1, 0) == 5 && pg_get(sec_st.actions, 2, 0) == 5 && sec_st.lut_count == 0 && sec_st.memo_count == 0 { 1 } else { 0 };
+    ok_sec = if pg_get(sec_st.strata, 1, 0) == 4 && pg_get(sec_st.strata, 2, 0) == 4 && pg_get(sec_st.actions, 1, 0) == 5 && pg_get(sec_st.actions, 2, 0) == 5 && sec_st.lut_count == 0 && sec_st.memo_count == 0 { 1 } else { 0 };
 
     // 2. Trap-safe hoisting: fallible Div (op=7) with min_trips=0 MUST NOT hoist without FLAG_TOTAL/FLAG_LAZY_GUARD.
-    local trap_st = pg_init_state(
+    trap_st = pg_init_state(
         1, true,
         [1, 0, 7, 7],
         [0, 0, 1, 1],
@@ -355,22 +361,22 @@ wb_verify_security_and_trap_safety() -> int {
         [0, 0, 0, 0],
         [8, 8, 0, 0],
     );
-    local ok_trap = if pg_get(trap_st.actions, 2, -1) == 5 && pg_get(trap_st.actions, 3, -1) == 2 { 1 } else { 0 };
+    ok_trap = if pg_get(trap_st.actions, 2, -1) == 5 && pg_get(trap_st.actions, 3, -1) == 2 { 1 } else { 0 };
 
     // 3. Fail-closed checks: bad profile, cyclic/OOB operand, mismatched len, negative cost, non-WaveInput edit.
-    local bad_prof = pg_init_state(9, true, [0], [0], [0], [1], [0], [10], [8], [0], [1]);
-    local bad_cyc = pg_init_state(1, true, [0, 4], [0, 1], [0, 0], [1, 0], [0, 0], [10, 10], [8, 8], [0, 0], [1, 1]);
-    local bad_len = pg_init_state(1, true, [0, 0], [0], [0, 0], [1, 1], [0, 0], [10, 10], [8, 8], [0, 0], [1, 1]);
-    local bad_neg = pg_init_state(1, true, [0], [0], [0], [1], [0], [-5], [8], [0], [1]);
-    local bad_edit = pg_eval_wave(trap_st, 0, 99);
-    local ok_fc = (if bad_prof.status == -1 { 1 } else { 0 })
+    bad_prof = pg_init_state(9, true, [0], [0], [0], [1], [0], [10], [8], [0], [1]);
+    bad_cyc = pg_init_state(1, true, [0, 4], [0, 1], [0, 0], [1, 0], [0, 0], [10, 10], [8, 8], [0, 0], [1, 1]);
+    bad_len = pg_init_state(1, true, [0, 0], [0], [0, 0], [1, 1], [0, 0], [10, 10], [8, 8], [0, 0], [1, 1]);
+    bad_neg = pg_init_state(1, true, [0], [0], [0], [1], [0], [-5], [8], [0], [1]);
+    bad_edit = pg_eval_wave(trap_st, 0, 99);
+    ok_fc = (if bad_prof.status == -1 { 1 } else { 0 })
         + (if bad_cyc.status == -1 { 1 } else { 0 })
         + (if bad_len.status == -1 { 1 } else { 0 })
         + (if bad_neg.status == -1 { 1 } else { 0 })
         + (if bad_edit.status == -1 { 1 } else { 0 });
 
     // 4. Division-by-zero error propagation across waves matches fresh batch & breaks early cutoff when err flips.
-    local dz0 = pg_init_state(
+    dz0 = pg_init_state(
         3, true,
         [0, 3, 7],
         [0, 0, 0],
@@ -382,8 +388,8 @@ wb_verify_security_and_trap_safety() -> int {
         [0, 0, 0],
         [1, 1, 1],
     );
-    local dz1 = pg_eval_wave(dz0, 1, 5);
-    local ok_dz = if pg_get(dz0.errs, 2, 0) == 1 && pg_get(dz1.errs, 2, 1) == 0 && dz1.last_cutoff_hits == 0 { 1 } else { 0 };
+    dz1 = pg_eval_wave(dz0, 1, 5);
+    ok_dz = if pg_get(dz0.errs, 2, 0) == 1 && pg_get(dz1.errs, 2, 1) == 0 && dz1.last_cutoff_hits == 0 { 1 } else { 0 };
 
     ok_sec * 1000 + ok_trap * 100 + ok_dz * 10 + ok_fc
 }

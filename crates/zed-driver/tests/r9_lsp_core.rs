@@ -27,13 +27,14 @@ use zed_codegen::{
     emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, format_word_surface, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, format_source_with_mode, format_word_surface, inspect_elf64,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_rt::{OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -113,7 +114,8 @@ fn bytes_lit(raw: &[u8]) -> String {
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "zed-check errors in `{name}`:\n{}",
@@ -124,7 +126,12 @@ fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dy
 
 fn assert_4way_and_elf_audit(tag: &str, full_src: &str, expected: &str) -> TestRes {
     let unit = compile_checked_default(&format!("{tag}.zed"), full_src)?;
-    let rep = verify_differential(tag, full_src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag,
+        full_src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -186,14 +193,19 @@ fn r9_lsp_core_all_3_modules_parse_format_and_check_cleanly() -> TestRes {
         let src = read_zed_file(rel)?;
         assert!(!src.is_empty(), "empty module {rel}");
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(idx as u32 + 1), &src, &mut interner);
+        let parsed = parse_module_with_mode(
+            FileId(idx as u32 + 1),
+            &src,
+            &mut interner,
+            SyntaxMode::DotAssign,
+        );
         assert!(
             parsed.errors.is_empty(),
             "parse errors in `{rel}`: {:?}",
             parsed.errors
         );
-        let fmt1 = format_source(rel, &src)?;
-        let fmt2 = format_source(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on `{rel}`"
@@ -206,25 +218,25 @@ fn r9_lsp_core_all_3_modules_parse_format_and_check_cleanly() -> TestRes {
 
 const DAG_DRIVER_MAIN: &str = r#"
 main() -> (int, int, int, int, int, bool) = {
-    local ws0 = dag_build_workspace_linear(16);
-    local v0 = dag_validate(ws0);
+    ws0 = dag_build_workspace_linear(16);
+    v0 = dag_validate(ws0);
 
     // 1. No-op edit (identical body & iface) -> 0 evaluated, 1 cutoff.
-    local e_noop = dag_apply_edit(ws0, 0, 11, 101, dom_all());
+    e_noop = dag_apply_edit(ws0, 0, 11, 101, dom_all());
     // 2. Body-only private edit -> Adapton early cutoff at unit 0 (1 evaluated, 0 downstream).
-    local e_body = dag_apply_edit(e_noop.dag, 0, 999, 101, dom_all());
+    e_body = dag_apply_edit(e_noop.dag, 0, 999, 101, dom_all());
     // 3. Domain-layer isolated edit (congruence=4 only): skips interval-only node 1, evaluates {0,2,3}.
-    local e_dom = dag_apply_edit(e_body.dag, 0, 1001, 555, dom_congruence());
-    local n1_after_dom = dag_lookup_eval_count(e_dom.dag, 1);
-    local n2_after_dom = dag_lookup_eval_count(e_dom.dag, 2);
+    e_dom = dag_apply_edit(e_body.dag, 0, 1001, 555, dom_congruence());
+    n1_after_dom = dag_lookup_eval_count(e_dom.dag, 1);
+    n2_after_dom = dag_lookup_eval_count(e_dom.dag, 2);
     // 4. Full diamond interface edit (dom_all=31): evaluates {0,1,2,3}, node 3 once, unrelated 4..15 untouched.
-    local e_full = dag_apply_edit(e_dom.dag, 0, 1002, 777, dom_all());
-    local n3_evals = dag_lookup_eval_count(e_full.dag, 3);
-    local unrel_evals = dag_lookup_eval_count(e_full.dag, 4) + dag_lookup_eval_count(e_full.dag, 15);
-    local unrel_dirty = dag_lookup_dirty_flag(e_full.dag, 4) + dag_lookup_dirty_flag(e_full.dag, 15);
+    e_full = dag_apply_edit(e_dom.dag, 0, 1002, 777, dom_all());
+    n3_evals = dag_lookup_eval_count(e_full.dag, 3);
+    unrel_evals = dag_lookup_eval_count(e_full.dag, 4) + dag_lookup_eval_count(e_full.dag, 15);
+    unrel_dirty = dag_lookup_dirty_flag(e_full.dag, 4) + dag_lookup_dirty_flag(e_full.dag, 15);
 
     // 5. Downstream encapsulation early cutoff: nodes 1 & 2 keep export_mask=0 -> node 3 skipped.
-    local enc_dag = LspDag(
+    enc_dag = LspDag(
         node_count: ws0.node_count, edge_count: ws0.edge_count, epoch: ws0.epoch,
         ranks: ws0.ranks, succ_off: ws0.succ_off, succ_dst: ws0.succ_dst,
         succ_dom_mask: ws0.succ_dom_mask,
@@ -234,28 +246,28 @@ main() -> (int, int, int, int, int, bool) = {
         pending_stamp: ws0.pending_stamp, pending_xor: ws0.pending_xor,
         eval_count: ws0.eval_count, memo_refcount: ws0.memo_refcount, memo_live: ws0.memo_live,
     );
-    local e_enc = dag_apply_edit(enc_dag, 0, 12, 999, dom_all());
+    e_enc = dag_apply_edit(enc_dag, 0, 12, 999, dom_all());
 
     // 6. Refcounted zero-threshold memo eviction & negative validation checks.
-    local r1 = dag_retain_unit(e_full.dag, 8);
-    local r2 = dag_release_unit(r1.dag, 8);
-    local r3 = dag_release_unit(r2.dag, 8);
-    local r4 = dag_release_unit(r3.dag, 8);
-    local bad_cyc = LspDag(
+    r1 = dag_retain_unit(e_full.dag, 8);
+    r2 = dag_release_unit(r1.dag, 8);
+    r3 = dag_release_unit(r2.dag, 8);
+    r4 = dag_release_unit(r3.dag, 8);
+    bad_cyc = LspDag(
         node_count: 2, edge_count: 1, epoch: 0, ranks: [1, 1], succ_off: [0, 1, 1],
         succ_dst: [1], succ_dom_mask: [1], export_mask: [1, 0],
         body_hash: [1, 2], iface_hash: [1, 2], val_hash: [1, 2],
         dirty_stamp: [0, 0], queued_stamp: [0, 0], pending_stamp: [0, 0], pending_xor: [0, 0],
         eval_count: [0, 0], memo_refcount: [1, 1], memo_live: [1, 1],
     );
-    local bad_memo = LspDag(
+    bad_memo = LspDag(
         node_count: 1, edge_count: 0, epoch: 0, ranks: [0], succ_off: [0, 0],
         succ_dst: [], succ_dom_mask: [], export_mask: [0],
         body_hash: [1], iface_hash: [1], val_hash: [1],
         dirty_stamp: [0], queued_stamp: [0], pending_stamp: [0], pending_xor: [0],
         eval_count: [0], memo_refcount: [0], memo_live: [1],
     );
-    local flags = v0 == dag_ok()
+    flags = v0 == dag_ok()
         && e_noop.ok && e_noop.evaluated == 0 && e_noop.cutoffs == 1
         && e_body.ok && e_body.evaluated == 1 && e_body.cutoffs == 1
         && e_dom.ok && n1_after_dom == 0 && n2_after_dom == 1
@@ -283,47 +295,47 @@ fn r9_lsp_core_dag_adapton_early_cutoff_and_eviction_4way_parity() -> TestRes {
 
 const UIMG_DRIVER_MAIN: &str = r#"
 main() -> (int, int, int, int, bool) = {
-    local host = host_base_default();
-    local img0 = unit_image_build_table(8);
-    local link0 = fast_dev_link_manifest(img0, host);
+    host = host_base_default();
+    img0 = unit_image_build_table(8);
+    link0 = fast_dev_link_manifest(img0, host);
 
     // Out-of-hash CodeLocations invariance: changing source line/col leaves content_hash unchanged.
-    local h0 = unit_image_content_hash(img0);
-    local img_loc = unit_image_update_code_loc(img0, 3, 999, 42);
-    local h_loc = unit_image_content_hash(img_loc);
+    h0 = unit_image_content_hash(img0);
+    img_loc = unit_image_update_code_loc(img0, 3, 999, 42);
+    h_loc = unit_image_content_hash(img_loc);
 
     // Single-function hot-patch of atom 2 (zero LLD, untouched sibling epochs remain 1).
-    local p_ok = unit_image_hot_patch(img_loc, host, 2, 52, 123456, 7);
-    local sib_epoch_ok = uimg_get(p_ok.img.atom_epoch, 0, 0) == 1
+    p_ok = unit_image_hot_patch(img_loc, host, 2, 52, 123456, 7);
+    sib_epoch_ok = uimg_get(p_ok.img.atom_epoch, 0, 0) == 1
         && uimg_get(p_ok.img.atom_epoch, 2, 0) == 7
         && uimg_get(p_ok.img.atom_epoch, 7, 0) == 1;
-    local link1 = fast_dev_link_manifest(p_ok.img, host);
+    link1 = fast_dev_link_manifest(p_ok.img, host);
 
     // Fail-closed negative controls: slot overflow, reloc OOB after shrink, OOB atom,
     // host compiler symbol leak, ABI mismatch, overlapping atom layout, bad reloc target, unaligned CALL26.
-    local p_ovf = unit_image_hot_patch(img0, host, 2, 65, 1, 2);
-    local p_shrink = unit_image_hot_patch(img0, host, 2, 10, 1, 2);
-    local p_oob = unit_image_hot_patch(img0, host, 99, 48, 1, 2);
-    local bad_host = HostBaseImage(
+    p_ovf = unit_image_hot_patch(img0, host, 2, 65, 1, 2);
+    p_shrink = unit_image_hot_patch(img0, host, 2, 10, 1, 2);
+    p_oob = unit_image_hot_patch(img0, host, 99, 48, 1, 2);
+    bad_host = HostBaseImage(
         magic: host.magic, abi_version: host.abi_version, rt_sym_count: 20,
         base_addr: host.base_addr, code_region_size: host.code_region_size,
         data_region_size: host.data_region_size, compiler_sym_count: 1,
     );
-    local bad_overlap = UnitImage(
+    bad_overlap = UnitImage(
         magic: uimg_magic(), abi_version: uimg_abi_v1(), unit_id: 0, atom_count: 2, reloc_count: 0,
         atom_offset: [0, 32], atom_size: [48, 32], atom_cap: [64, 64], atom_kind: [1, 1],
         atom_hash: [1, 2], atom_epoch: [1, 1], loc_line: [1, 2], loc_col: [1, 1],
         atom_reloc_off: [0, 0, 0], reloc_offset: [], reloc_kind: [],
         reloc_target_kind: [], reloc_target_id: [], reloc_addend: [],
     );
-    local bad_rt_tgt = UnitImage(
+    bad_rt_tgt = UnitImage(
         magic: uimg_magic(), abi_version: uimg_abi_v1(), unit_id: 0, atom_count: 1, reloc_count: 1,
         atom_offset: [0], atom_size: [32], atom_cap: [64], atom_kind: [1],
         atom_hash: [1], atom_epoch: [1], loc_line: [1], loc_col: [1],
         atom_reloc_off: [0, 1], reloc_offset: [4], reloc_kind: [reloc_x86_pc32()],
         reloc_target_kind: [target_host_rt()], reloc_target_id: [25], reloc_addend: [0],
     );
-    local bad_arm = UnitImage(
+    bad_arm = UnitImage(
         magic: uimg_magic(), abi_version: uimg_abi_v1(), unit_id: 0, atom_count: 1, reloc_count: 1,
         atom_offset: [0], atom_size: [32], atom_cap: [64], atom_kind: [1],
         atom_hash: [1], atom_epoch: [1], loc_line: [1], loc_col: [1],
@@ -331,7 +343,7 @@ main() -> (int, int, int, int, bool) = {
         reloc_target_kind: [target_host_rt()], reloc_target_id: [0], reloc_addend: [0],
     );
 
-    local flags = link0.ok && link0.lld_invocations == 0 && link0.compiler_syms == 0
+    flags = link0.ok && link0.lld_invocations == 0 && link0.compiler_syms == 0
         && h0 == h_loc
         && p_ok.ok && p_ok.lld_invocations == 0 && sib_epoch_ok
         && link1.ok && link1.image_digest != link0.image_digest
@@ -362,7 +374,7 @@ const ENV_BYTES_EQ_HELPER: &str = r#"
 local env_bytes_eq(a: Bytes, b: Bytes) -> bool =
     if a.len != b.len { false } else {
         loop i {
-            while i < a.len; initial eq = true;
+            while i < a.len; initial .eq = true;
             eq' = eq && (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
         }.eq
     };
@@ -385,34 +397,34 @@ fn r9_lsp_core_jsonrpc_lifecycle_and_diag_diff_4way_parity() -> TestRes {
     let driver = format!(
         r#"
 main() -> (int, int, int, bool, int) = {{
-    local f_ok = lsp_parse_frame_header({ok_exact});
-    local f_bad_len = lsp_parse_frame_header({bad_extra_byte});
-    local f_zero = lsp_parse_frame_header({bad_zero});
-    local f_trunc = lsp_parse_frame_header({bad_trunc});
-    local f_hdr = lsp_parse_frame_header({bad_hdr});
+    f_ok = lsp_parse_frame_header({ok_exact});
+    f_bad_len = lsp_parse_frame_header({bad_extra_byte});
+    f_zero = lsp_parse_frame_header({bad_zero});
+    f_trunc = lsp_parse_frame_header({bad_trunc});
+    f_hdr = lsp_parse_frame_header({bad_hdr});
 
-    local s0 = lsp_server_new(0, 9, 0, 8);
-    local pre_open = lsp_handle_did_open(s0, 0, 1, 10, 20, 0, 0);
-    local bad_ver = lsp_handle_initialize(s0, 0, 8, 0);
-    local init_ok = lsp_handle_initialize(s0, 0, 9, 2);
-    local open_ok = lsp_handle_did_open(init_ok.srv, 0, 1, 100, 200, 1, 77);
+    s0 = lsp_server_new(0, 9, 0, 8);
+    pre_open = lsp_handle_did_open(s0, 0, 1, 10, 20, 0, 0);
+    bad_ver = lsp_handle_initialize(s0, 0, 8, 0);
+    init_ok = lsp_handle_initialize(s0, 0, 9, 2);
+    open_ok = lsp_handle_did_open(init_ok.srv, 0, 1, 100, 200, 1, 77);
     // Body-only edit with identical diag snapshot -> suppresses publishDiagnostics, requests hot-patch!
-    local ch1 = lsp_handle_did_change(open_ok.srv, 0, 2, 101, 200, 1, 77);
+    ch1 = lsp_handle_did_change(open_ok.srv, 0, 2, 101, 200, 1, 77);
     // Stale document version rejected fail-closed!
-    local ch_stale = lsp_handle_did_change(ch1.srv, 0, 2, 102, 200, 0, 0);
+    ch_stale = lsp_handle_did_change(ch1.srv, 0, 2, 102, 200, 0, 0);
     // Diagnostic-changing edit publishes!
-    local ch2 = lsp_handle_did_change(ch1.srv, 0, 3, 103, 205, 0, 0);
-    local close_ok = lsp_handle_did_close(ch2.srv, 0);
-    local shut_ok = lsp_handle_shutdown(close_ok.srv);
-    local post_shut = lsp_handle_did_open(shut_ok.srv, 1, 1, 1, 1, 0, 0);
+    ch2 = lsp_handle_did_change(ch1.srv, 0, 3, 103, 205, 0, 0);
+    close_ok = lsp_handle_did_close(ch2.srv, 0);
+    shut_ok = lsp_handle_shutdown(close_ok.srv);
+    post_shut = lsp_handle_did_open(shut_ok.srv, 1, 1, 1, 1, 0, 0);
 
     // Keyed virtual-DOM diagnostic diff + unsorted fail-closed check.
-    local dd = lsp_diff_diag_keys([10, 20, 30], [1, 2, 3], [10, 20, 40], [1, 99, 4]);
-    local dd_bad = lsp_diff_diag_keys([20, 10], [1, 2], [10], [1]);
+    dd = lsp_diff_diag_keys([10, 20, 30], [1, 2, 3], [10, 20, 40], [1, 99, 4]);
+    dd_bad = lsp_diff_diag_keys([20, 10], [1, 2], [10], [1]);
 
-    local env_b = lsp_frame_envelope(lsp_format_jsonrpc_ok_bytes(1, shut_ok.srv.published_events, shut_ok.srv.hot_patch_requests));
-    local env_rt = lsp_parse_frame_header(env_b);
-    local flags = f_ok.ok && f_ok.declared_len == 17
+    env_b = lsp_frame_envelope(lsp_format_jsonrpc_ok_bytes(1, shut_ok.srv.published_events, shut_ok.srv.hot_patch_requests));
+    env_rt = lsp_parse_frame_header(env_b);
+    flags = f_ok.ok && f_ok.declared_len == 17
         && !f_bad_len.ok && !f_zero.ok && !f_trunc.ok && !f_hdr.ok
         && !pre_open.ok && pre_open.err_code == lsp_err_not_initialized()
         && !bad_ver.ok && bad_ver.err_code == lsp_err_version_mismatch()
@@ -440,25 +452,25 @@ main() -> (int, int, int, bool, int) = {{
 
 const COMPOSED_DRIVER_MAIN: &str = r#"
 main() -> (int, int, int, bool) = {
-    local srv0 = lsp_server_new(0, 9, 0, 16);
-    local s_init = lsp_handle_initialize(srv0, 0, 9, 0);
-    local dag0 = dag_build_workspace_linear(16);
-    local host = host_base_default();
-    local img0 = unit_image_build_table(16);
-    local s_open = lsp_handle_did_open(s_init.srv, 0, 1, 11, 101, 0, 0);
+    srv0 = lsp_server_new(0, 9, 0, 16);
+    s_init = lsp_handle_initialize(srv0, 0, 9, 0);
+    dag0 = dag_build_workspace_linear(16);
+    host = host_base_default();
+    img0 = unit_image_build_table(16);
+    s_open = lsp_handle_did_open(s_init.srv, 0, 1, 11, 101, 0, 0);
     // Edit unit 0 body only -> Adapton early cutoff + single-function UnitImage hot-patch (0 LLD).
-    local s_ch1 = lsp_handle_did_change(s_open.srv, 0, 2, 500, 101, 0, 0);
-    local d_ch1 = dag_apply_edit(dag0, 0, 500, 101, dom_all());
-    local p_ch1 = unit_image_hot_patch(img0, host, 0, 52, 500, d_ch1.dag.epoch);
+    s_ch1 = lsp_handle_did_change(s_open.srv, 0, 2, 500, 101, 0, 0);
+    d_ch1 = dag_apply_edit(dag0, 0, 500, 101, dom_all());
+    p_ch1 = unit_image_hot_patch(img0, host, 0, 52, 500, d_ch1.dag.epoch);
     // Edit unit 0 interface -> propagates 4-node diamond, unrelated 12 units untouched.
-    local s_ch2 = lsp_handle_did_change(s_ch1.srv, 0, 3, 600, 909, 1, 42);
-    local d_ch2 = dag_apply_edit(d_ch1.dag, 0, 600, 909, dom_all());
-    local p_ch2 = unit_image_hot_patch(p_ch1.img, host, 0, 56, 600, d_ch2.dag.epoch);
-    local fl = fast_dev_link_manifest(p_ch2.img, host);
+    s_ch2 = lsp_handle_did_change(s_ch1.srv, 0, 3, 600, 909, 1, 42);
+    d_ch2 = dag_apply_edit(d_ch1.dag, 0, 600, 909, dom_all());
+    p_ch2 = unit_image_hot_patch(p_ch1.img, host, 0, 56, 600, d_ch2.dag.epoch);
+    fl = fast_dev_link_manifest(p_ch2.img, host);
     // Close doc 0 -> deterministic zero-threshold memo eviction.
-    local s_close = lsp_handle_did_close(s_ch2.srv, 0);
-    local d_ev = dag_release_unit(d_ch2.dag, 0);
-    local ok_all = s_init.ok && s_open.ok && s_ch1.ok && d_ch1.ok && p_ch1.ok
+    s_close = lsp_handle_did_close(s_ch2.srv, 0);
+    d_ev = dag_release_unit(d_ch2.dag, 0);
+    ok_all = s_init.ok && s_open.ok && s_ch1.ok && d_ch1.ok && p_ch1.ok
         && s_ch2.ok && d_ch2.ok && p_ch2.ok && fl.ok && fl.lld_invocations == 0
         && s_close.ok && d_ev.ok && d_ev.evicted
         && dag_lookup_eval_count(d_ev.dag, 4) == 0;

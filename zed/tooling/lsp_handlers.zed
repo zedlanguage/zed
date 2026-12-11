@@ -1,205 +1,189 @@
-// LSP feature handlers facade (`zed/tooling/lsp_handlers.zed`, `PortCaps = []`).
-// Composes four standalone submodules in topological order:
-//   1. `lsp_handlers/hover_inlay.zed`    - O(log N) hover, inlay hints, diag sync
-//   2. `lsp_handlers/tokens_nav.zed`     - O(log N) definition, semanticTokens delta
-//   3. `lsp_handlers/watch_probes.zed`   - pure `//> expr` watch probes & promote-to-test
-//   4. `lsp_handlers/semantic_query.zed` - `--type`, O(1) `--by-hash`, O(N) `--duplicates`
+//! LSP feature handlers facade ([LspFeatureSessionSummary], [lsp_run_feature_session],
+//! `zed/tooling/lsp_handlers.zed`, `PortCaps = []`). Composes [hover_inlay], [tokens_nav], [watch_probes],
+//! and [semantic_query] in topological order.
 
 struct LspFeatureSessionSummary {
-    ok: bool,
-    hover_ty: int,
-    hover_unit: int,
-    hover_facets: int,
-    def_file: int,
-    def_line: int,
-    inlay_count: int,
-    sem_tokens_valid: bool,
-    watch_eval_val: int,
-    promote_ok: bool,
-    type_hits: int,
-    hash_hits: int,
-    dup_groups: int,
+  ok: bool,
+  hover_ty: int,
+  hover_unit: int,
+  hover_facets: int,
+  def_file: int,
+  def_line: int,
+  inlay_count: int,
+  sem_tokens_valid: bool,
+  watch_eval_val: int,
+  promote_ok: bool,
+  type_hits: int,
+  hash_hits: int,
+  dup_groups: int,
 }
 
 struct LhBatchFixture {
-    lines: Vec(int),
-    cols: Vec(int),
-    lens: Vec(int),
-    kinds: Vec(int),
-    mods: Vec(int),
-    decl_ids: Vec(int),
-    alpha_hashes: Vec(int),
+  lines: Vec(int),
+  cols: Vec(int),
+  lens: Vec(int),
+  kinds: Vec(int),
+  mods: Vec(int),
+  decl_ids: Vec(int),
+  alpha_hashes: Vec(int),
 }
 
 /// End-to-end LSP feature session exercising all handlers in one deterministic pass.
 lsp_run_feature_session(
-    spans: SpanFactIndex,
-    defs: DefIndex,
-    tok_lines: Vec(int),
-    tok_cols: Vec(int),
-    tok_lens: Vec(int),
-    tok_kinds: Vec(int),
-    tok_mods: Vec(int),
-    src_with_watch: Bytes,
-    var_hashes: Vec(int),
-    var_vals: Vec(int),
-    decls: Vec(DeclSig),
-    query_sig: QuerySig,
-    decl_ids: Vec(int),
-    alpha_hashes: Vec(int),
-    target_hash: int,
-) -> LspFeatureSessionSummary = {
-    local s_sp = hov_seal_index(spans);
-    local s_df = def_seal_index(defs);
-    local hov = match s_sp {
-        #badIndex -> lsp_handle_hover(spans, spans.file_id, 12),
-        s -> lsp_handle_hover_sealed(s, spans.file_id, 12),
-    };
-    local def = match s_df {
-        #badIndex -> lsp_handle_definition(defs, defs.file_id, 12),
-        s -> lsp_handle_definition_sealed(s, defs.file_id, 12),
-    };
-    local inl = match s_sp {
-        #badIndex -> lsp_collect_inlay_hints(spans, 0, 100),
-        s -> lsp_collect_inlay_hints_sealed(s, 0, 100),
-    };
-    local sem = lsp_encode_semantic_tokens(tok_lines, tok_cols, tok_lens, tok_kinds, tok_mods);
-    local sem_ok = sem.ok && lsp_verify_semantic_token_stream(sem.data);
-    local scan = wp_scan_and_hash_prod(src_with_watch);
-    local act = promote_watch_to_test_row(src_with_watch, 0, scan.prod_hash, var_hashes, var_vals);
-    local thits = sq_search_by_type(decls, query_sig);
-    local hidx = sq_build_hash_index(decl_ids, alpha_hashes);
-    local hhits = sq_lookup_by_hash_all(hidx, target_hash);
-    local dups = sq_find_duplicates(decl_ids, alpha_hashes);
-    LspFeatureSessionSummary(
-        ok: hov.ok && def.ok && inl.ok && sem_ok && act.ok && hidx.ok && dups.ok,
-        hover_ty: hov.ty_tag,
-        hover_unit: hov.unit_id,
-        hover_facets: hov.facet_mask,
-        def_file: def.file_id,
-        def_line: def.line,
-        inlay_count: inl.hint_count,
-        sem_tokens_valid: sem_ok,
-        watch_eval_val: act.eval_value,
-        promote_ok: act.ok,
-        type_hits: thits.len,
-        hash_hits: hhits.len,
-        dup_groups: dups.duplicate_groups,
-    )
-};
+  spans: SpanFactIndex,
+  defs: DefIndex,
+  tok_lines: Vec(int),
+  tok_cols: Vec(int),
+  tok_lens: Vec(int),
+  tok_kinds: Vec(int),
+  tok_mods: Vec(int),
+  src_with_watch: Bytes,
+  var_hashes: Vec(int),
+  var_vals: Vec(int),
+  decls: Vec(DeclSig),
+  query_sig: QuerySig,
+  decl_ids: Vec(int),
+  alpha_hashes: Vec(int),
+  target_hash: int,
+) -> LspFeatureSessionSummary {
+  s_sp = hov_seal_index(spans);
+  s_df = def_seal_index(defs);
+  hov = match s_sp {
+    #badIndex -> lsp_handle_hover(spans, spans.file_id, 12),
+    s -> lsp_handle_hover_sealed(s, spans.file_id, 12),
+  };
+  def = match s_df {
+    #badIndex -> lsp_handle_definition(defs, defs.file_id, 12),
+    s -> lsp_handle_definition_sealed(s, defs.file_id, 12),
+  };
+  inl = match s_sp {
+    #badIndex -> lsp_collect_inlay_hints(spans, 0, 100),
+    s -> lsp_collect_inlay_hints_sealed(s, 0, 100),
+  };
+  sem = lsp_encode_semantic_tokens(tok_lines, tok_cols, tok_lens, tok_kinds, tok_mods);
+  sem_ok = sem.ok && lsp_verify_semantic_token_stream(sem.data);
+  scan = wp_scan_and_hash_prod(src_with_watch);
+  act = promote_watch_to_test_row(src_with_watch, 0, scan.prod_hash, var_hashes, var_vals);
+  thits = sq_search_by_type(decls, query_sig);
+  hidx = sq_build_hash_index(decl_ids, alpha_hashes);
+  hhits = sq_lookup_by_hash_all(hidx, target_hash);
+  dups = sq_find_duplicates(decl_ids, alpha_hashes);
+  LspFeatureSessionSummary(
+    ok: hov.ok && def.ok && inl.ok && sem_ok && act.ok && hidx.ok && dups.ok,
+    hover_ty: hov.ty_tag,
+    hover_unit: hov.unit_id,
+    hover_facets: hov.facet_mask,
+    def_file: def.file_id,
+    def_line: def.line,
+    inlay_count: inl.hint_count,
+    sem_tokens_valid: sem_ok,
+    watch_eval_val: act.eval_value,
+    promote_ok: act.ok,
+    type_hits: thits.len,
+    hash_hits: hhits.len,
+    dup_groups: dups.duplicate_groups,
+  )
+}
 
 /// Pre-builds semantic-token and alpha-hash fixtures outside measured scaling closures.
-lh_build_batch_fixture(n: int) -> LhBatchFixture = {
-    local gen = loop i {
-        while i < n;
-        initial lines: Vec(int) = [];
-        initial cols: Vec(int) = [];
-        initial lens: Vec(int) = [];
-        initial kinds: Vec(int) = [];
-        initial mods: Vec(int) = [];
-        initial dids: Vec(int) = [];
-        initial ahs: Vec(int) = [];
-        lines' = lines.push(i div 4);
-        cols' = cols.push((i mod 4) * 10);
-        lens' = lens.push(5);
-        kinds' = kinds.push(i mod 12);
-        mods' = mods.push(i mod 16);
-        dids' = dids.push(i + 1);
-        local base = if (i mod 4) == 3 { i - 1 } else { i };
-        ahs' = ahs.push((base * 13154239 + 7) mod 1000000007);
-    };
-    LhBatchFixture(
-        lines: gen.lines,
-        cols: gen.cols,
-        lens: gen.lens,
-        kinds: gen.kinds,
-        mods: gen.mods,
-        decl_ids: gen.dids,
-        alpha_hashes: gen.ahs,
-    )
-};
+lh_build_batch_fixture(n: int) -> LhBatchFixture {
+  gen = loop i {
+    while i < n;
+    initial .lines: Vec(int) = [];
+    initial .cols: Vec(int) = [];
+    initial .lens: Vec(int) = [];
+    initial .kinds: Vec(int) = [];
+    initial .mods: Vec(int) = [];
+    initial .dids: Vec(int) = [];
+    initial .ahs: Vec(int) = [];
+    lines' = lines.push(i div 4);
+    cols' = cols.push(i mod 4 * 10);
+    lens' = lens.push(5);
+    kinds' = kinds.push(i mod 12);
+    mods' = mods.push(i mod 16);
+    dids' = dids.push(i + 1);
+    base = if i mod 4 == 3 then i - 1 else i;
+    ahs' = ahs.push((base * 13154239 + 7) mod 1000000007);
+  };
+  LhBatchFixture(
+    lines: gen.lines,
+    cols: gen.cols,
+    lens: gen.lens,
+    kinds: gen.kinds,
+    mods: gen.mods,
+    decl_ids: gen.dids,
+    alpha_hashes: gen.ahs,
+  )
+}
 
 // --- Pinned Hardware-PMU Scaling Drivers (ALL return strictly > 0 on valid runs) ---
 
 /// Linear O(N) semantic-token delta encoding, stream verify, and `--duplicates` alpha-hash grouping.
-lh_bench_tokens_and_dups_linear(fix: LhBatchFixture) -> int = {
-    local sem = lsp_encode_semantic_tokens(fix.lines, fix.cols, fix.lens, fix.kinds, fix.mods);
-    local ok_s = sem.ok && lsp_verify_semantic_token_stream(sem.data);
-    local dups = sq_find_duplicates(fix.decl_ids, fix.alpha_hashes);
-    if !ok_s || !dups.ok {
-        -1
-    } else {
-        sem.data.len + dups.duplicate_groups * 17 + dups.duplicate_decls + 1
-    }
-};
+lh_bench_tokens_and_dups_linear(fix: LhBatchFixture) -> int {
+  sem = lsp_encode_semantic_tokens(fix.lines, fix.cols, fix.lens, fix.kinds, fix.mods);
+  ok_s = sem.ok && lsp_verify_semantic_token_stream(sem.data);
+  dups = sq_find_duplicates(fix.decl_ids, fix.alpha_hashes);
+  if !ok_s || !dups.ok then -1 else sem.data.len + dups.duplicate_groups * 17 + dups.duplicate_decls + 1
+}
 
 /// Linear O(N) batch watch-probe purity check and deterministic evaluation.
-lh_bench_watch_probes_linear(src: Bytes, vh: Vec(int), vv: Vec(int)) -> int =
-    wp_eval_all_probes_checksum(src, vh, vv);
+lh_bench_watch_probes_linear(src: Bytes, vh: Vec(int), vv: Vec(int)) -> int = wp_eval_all_probes_checksum(
+  src,
+  vh,
+  vv,
+);
 
 // 3. Strictly O(1), zero-allocation `--by-hash` flat index probe (`rem = 256` fixed queries).
-local lh_by_hash_tail(idx: AlphaHashIndex, n: int[1..], rem: int, seed: int, acc: int) -> int =
-    if rem <= 0 {
-        acc
-    } else {
-        local slot_i = abs(seed + rem * 17) mod n;
-        local target_h = (slot_i * 26544357 + 17) mod 1000000007;
-        local hit = sq_lookup_by_hash_scalar(idx, target_h);
-        lh_by_hash_tail(idx, n, rem - 1, seed, (acc + hit + 1) mod 1000000007)
-    };
+local lh_by_hash_tail(idx: AlphaHashIndex, n: int[1..], rem: int, seed: int, acc: int) -> int = if rem <= 0 {
+  acc
+} else {
+  slot_i = abs(seed + rem * 17) mod n;
+  target_h = (slot_i * 26544357 + 17) mod 1000000007;
+  hit = sq_lookup_by_hash_scalar(idx, target_h);
+  lh_by_hash_tail(idx, n, rem - 1, seed, (acc + hit + 1) mod 1000000007)
+};
 
 /// Strictly O(1) zero-allocation (`ExpectZero`) `--by-hash` probe over 256 fixed queries.
-lh_bench_by_hash_o1_zero_alloc(idx: AlphaHashIndex, seed: int) -> int = {
-    local n = idx.count;
-    if !idx.ok || n <= 0 { -1 } else { lh_by_hash_tail(idx, n, 256, seed, 1) }
-};
+lh_bench_by_hash_o1_zero_alloc(idx: AlphaHashIndex, seed: int) -> int {
+  n = idx.count;
+  if !idx.ok || n <= 0 then -1 else lh_by_hash_tail(idx, n, 256, seed, 1)
+}
 
 // 4. Strictly O(log N) production `lsp_handle_hover_sealed` + `lsp_handle_definition_sealed` (`rem = 256`).
 local lh_hover_def_sealed_tail(
-    spans: SealedSpanIndex,
-    defs: SealedDefIndex,
-    n: int[1..],
-    rem: int,
-    seed: int,
-    acc: int,
-) -> int =
-    if rem <= 0 {
-        acc
-    } else {
-        local k = abs(seed + rem * 31) mod n;
-        local pos = k * 10 + 2;
-        local h = lsp_handle_hover_sealed(spans, spans.idx.file_id, pos);
-        local d = lsp_handle_definition_sealed(defs, defs.idx.file_id, pos);
-        local hv = if h.ok {
-            h.ty_tag + h.unit_id * 16 + h.facet_mask * 256 + h.stratum * 8192 + 1
-        } else { 0 };
-        local dv = if d.ok { (d.file_id + 1) * 1000000 + d.line * 1000 + d.col + 1 } else { 0 };
-        lh_hover_def_sealed_tail(spans, defs, n, rem - 1, seed, (acc + hv + dv + 1) mod 1000000007)
-    };
+  spans: SealedSpanIndex,
+  defs: SealedDefIndex,
+  n: int[1..],
+  rem: int,
+  seed: int,
+  acc: int,
+) -> int = if rem <= 0 { acc } else {
+  k = abs(seed + rem * 31) mod n;
+  pos = k * 10 + 2;
+  h = lsp_handle_hover_sealed(spans, spans.idx.file_id, pos);
+  d = lsp_handle_definition_sealed(defs, defs.idx.file_id, pos);
+  hv = if h.ok then h.ty_tag + h.unit_id * 16 + h.facet_mask * 256 + h.stratum * 8192 + 1 else 0;
+  dv = if d.ok then (d.file_id + 1) * 1000000 + d.line * 1000 + d.col + 1 else 0;
+  lh_hover_def_sealed_tail(spans, defs, n, rem - 1, seed, (acc + hv + dv + 1) mod 1000000007)
+};
 
 /// Strictly O(log N) sealed hover + definition benchmark over 256 queries.
-lh_bench_hover_def_sealed(spans: SealedSpanIndex, defs: SealedDefIndex, seed: int) -> int = {
-    local n = spans.idx.start_off.len;
-    if n <= 0 || defs.idx.ref_start.len != n {
-        -1
-    } else {
-        lh_hover_def_sealed_tail(spans, defs, n, 256, seed, 1)
-    }
-};
+lh_bench_hover_def_sealed(spans: SealedSpanIndex, defs: SealedDefIndex, seed: int) -> int {
+  n = spans.idx.start_off.len;
+  if n <= 0 || defs.idx.ref_start.len != n then -1 else lh_hover_def_sealed_tail(spans, defs, n, 256, seed, 1)
+}
 
 /// Negative-control driver: 256 unsealed `lsp_handle_hover` calls (re-validates O(N) per query).
-lh_bench_hover_unsealed(spans: SpanFactIndex, seed: int) -> int = {
-    local n = spans.start_off.len;
-    if n <= 0 {
-        -1
-    } else {
-        loop i {
-            while i < 256;
-            initial acc = 1;
-            local k = abs(seed + (i + 1) * 31) mod n;
-            local pos = k * 10 + 2;
-            local h = lsp_handle_hover(spans, spans.file_id, pos);
-            acc' = (acc + (if h.ok { h.ty_tag + 1 } else { 0 })) mod 1000000007;
-        }.acc
-    }
-};
+lh_bench_hover_unsealed(spans: SpanFactIndex, seed: int) -> int {
+  n = spans.start_off.len;
+  if n <= 0 { -1 } else {
+    loop i {
+      while i < 256;
+      initial .acc = 1;
+      k = abs(seed + (i + 1) * 31) mod n;
+      pos = k * 10 + 2;
+      h = lsp_handle_hover(spans, spans.file_id, pos);
+      acc' = (acc + if h.ok { h.ty_tag + 1 } else { 0 }) mod 1000000007;
+    }.acc
+  }
+}

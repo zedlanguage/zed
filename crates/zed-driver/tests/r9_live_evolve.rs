@@ -29,10 +29,10 @@ use zed_driver::live_patch::{
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, EvalCap, ExecutionTier, FnSlotId, LiveCodeTable,
     LiveEvalError, LivePatchCap, LiveTableConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    ReactivityProfile, RunConfig, compile_source, compile_source_to_native, compile_source_to_zir,
-    compile_zir_to_native, format_source, inspect_elf64, interpret_source, interpret_zir, run_jit,
-    run_native_handle, run_native_handle_i64_zero_alloc, values_bit_identical, verify_differential,
-    verify_zir_binary,
+    ReactivityProfile, RunConfig, compile_source_to_native, compile_source_to_zir,
+    compile_source_with_mode, compile_zir_to_native, format_source_with_mode, inspect_elf64,
+    interpret_source, interpret_zir, run_jit, run_native_handle, run_native_handle_i64_zero_alloc,
+    values_bit_identical, verify_differential_with_mode, verify_zir_binary,
 };
 use zed_hash::Digest;
 use zed_intern::Interner;
@@ -41,7 +41,7 @@ use zed_num::Int;
 use zed_rt::{OwnedWord, PortCaps, RtContext};
 use zed_span::FileId;
 use zed_stage::rt_compile::InputTaint;
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -52,7 +52,10 @@ static EMPTY_IDEM: PreservedIdempotentWrites = BTreeMap::new();
 
 const COORD_BUNDLE: &[&str] = &[
     "zed/tooling/repl/futamura_zir.zed",
+    "zed/tooling/repl/futamura_zir_wx.zed",
     "zed/tooling/live_evolve/recovery.zed",
+    "zed/tooling/live_evolve/ops.zed",
+    "zed/tooling/live_evolve/wave.zed",
     "zed/tooling/live_evolve.zed",
 ];
 
@@ -86,8 +89,12 @@ fn assemble(paths: &[&str]) -> Result<String, Box<dyn Error>> {
     Ok(out)
 }
 
-fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let u = compile_source(name, src, CompileConfig::default())?;
+fn compile_checked_with_mode(
+    name: &str,
+    src: &str,
+    mode: SyntaxMode,
+) -> Result<CompiledUnit, Box<dyn Error>> {
+    let u = compile_source_with_mode(name, src, CompileConfig::default(), mode)?;
     assert!(
         !u.has_errors(),
         "[{name}] {}",
@@ -98,7 +105,7 @@ fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>
 
 fn run_jit_canonical(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
     let out = run_jit(
-        &compile_checked(&format!("{tag}.zed"), src)?,
+        &compile_checked_with_mode(&format!("{tag}.zed"), src, SyntaxMode::DotAssign)?,
         &RunConfig::default(),
         None,
     )?;
@@ -106,14 +113,19 @@ fn run_jit_canonical(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
     Ok(out.canonical)
 }
 
-fn assert_4way_and_elf(tag: &str, src: &str, expected: &str) -> Result<u64, Box<dyn Error>> {
-    let unit = compile_checked(&format!("{tag}.zed"), src)?;
+fn assert_4way_and_elf(
+    tag: &str,
+    src: &str,
+    expected: &str,
+    mode: SyntaxMode,
+) -> Result<u64, Box<dyn Error>> {
+    let unit = compile_checked_with_mode(&format!("{tag}.zed"), src, mode)?;
     let jit_out = run_jit(&unit, &RunConfig::default(), None)?;
     assert!(
         jit_out.live_objects == 0 && jit_out.canonical == expected,
         "[{tag}] JIT fail"
     );
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(tag, src, &OracleConfig::default(), mode)?;
     assert!(
         rep.kernel_canonical == expected
             && rep.jit_pre_pe_canonical == expected
@@ -200,7 +212,12 @@ fn assert_six_way_and_zedlive_envelope(tag: &str, src: &str) -> Result<Value, Bo
     let h_env = compile_zir_to_native(&pc, &zrt, &mut table)?;
     let v_em4 = run_native_handle(&table, &h_env, &[])?;
     assert!(values_bit_identical(&v_m1, &v_em3) && values_bit_identical(&v_m1, &v_em4));
-    let _ = assert_4way_and_elf(tag, src, &zir.format_value_canonical(&v_m1)?)?;
+    let _ = assert_4way_and_elf(
+        tag,
+        src,
+        &zir.format_value_canonical(&v_m1)?,
+        SyntaxMode::Legacy,
+    )?;
     Ok(v_m1)
 }
 
@@ -284,12 +301,12 @@ mk_r(a: int, s: int, m: int, d: int, dr: [int]) -> LevPatchReq = LevPatchReq(
     uses_secret: false, is_untrusted: false, writes_ext: false, force_native: true, dirty_roots: dr, new_root_hash: 5000, capture_changed: false,
 );
 main() -> (bool, int, int, int) = {
-    local caps = lev_cap_eval() + lev_cap_live_patch() + lev_cap_sandbox_replay();
-    local i1 = lev_invoke_slot(lev_build_coord(8, caps, 2), 0, 10); local i2 = lev_invoke_slot(i1.coord, 0, 10);
-    local r_a = lev_patch_wave(i2.coord, mk_r(2000, 1000, 2, 1, []), lev_idle_stack());
-    local r_b = lev_patch_wave(r_a.coord, mk_r(7001, 1000, 3, 5, [0]), lev_idle_stack());
-    local i3 = lev_invoke_slot(r_b.coord, 0, 10);
-    local ok = i1.ok && i2.ok && i2.promoted && i1.value == 21 && i2.value == 21 && r_a.checkpoint == lev_cp_alpha_cutoff()
+    caps = lev_cap_eval() + lev_cap_live_patch() + lev_cap_sandbox_replay();
+    i1 = lev_invoke_slot(lev_build_coord(8, caps, 2), 0, 10); i2 = lev_invoke_slot(i1.coord, 0, 10);
+    r_a = lev_patch_wave(i2.coord, mk_r(2000, 1000, 2, 1, []), lev_idle_stack());
+    r_b = lev_patch_wave(r_a.coord, mk_r(7001, 1000, 3, 5, [0]), lev_idle_stack());
+    i3 = lev_invoke_slot(r_b.coord, 0, 10);
+    ok = i1.ok && i2.ok && i2.promoted && i1.value == 21 && i2.value == 21 && r_a.checkpoint == lev_cp_alpha_cutoff()
         && r_a.recompiled_count == 0 && r_b.checkpoint == lev_cp_body_cutoff() && r_b.recompiled_count == 1
         && r_b.values_early_cutoff == 1 && i3.value == 35 && lev_verify_conservation(i3.coord) == 0 && i3.coord.retired_code_pages == 0;
     (ok, i3.coord.waves_completed, i3.coord.promotions, i3.coord.reclaimed_code_pages)
@@ -298,8 +315,8 @@ main() -> (bool, int, int, int) = {
 
 const COMPOSED_DRIVER: &str = r#"
 main() -> (bool, int, int, int) = {
-    local lsp_st = le_handle_live_status(le_build_session(8, lsp_cap_live_patch() + lsp_cap_eval(), true), 0);
-    local repl_val = match rfut_session_new(8, 1, 0, 768) {
+    lsp_st = le_handle_live_status(le_build_session(8, lsp_cap_live_patch() + lsp_cap_eval(), true), 0);
+    repl_val = match rfut_session_new(8, 1, 0, 768) {
         #invalidConfig -> -1,
         s0 -> match rfut_define_fn(s0, 0, 2000, 1000, 2, 1, 0) {
             #invalidSlot -> -2, #invalidConfig -> -2, #capDenied -> -2,
@@ -309,8 +326,8 @@ main() -> (bool, int, int, int) = {
             },
         },
     };
-    local lev_call = lev_invoke_slot(lev_build_coord(8, lev_cap_eval() + lev_cap_live_patch(), 2), 0, 10);
-    local ok = lsp_st.ok && repl_val == 21 && lev_call.ok && lev_call.value == 21 && lev_verify_conservation(lev_call.coord) == 0;
+    lev_call = lev_invoke_slot(lev_build_coord(8, lev_cap_eval() + lev_cap_live_patch(), 2), 0, 10);
+    ok = lsp_st.ok && repl_val == 21 && lev_call.ok && lev_call.value == 21 && lev_verify_conservation(lev_call.coord) == 0;
     (ok, lsp_st.active_slots, repl_val, lev_call.value)
 };
 "#;
@@ -320,17 +337,19 @@ fn r9_live_evolve_module_standalone_composition_and_4way_elf() -> TestRes {
     for rel in [
         "zed/tooling/live_evolve.zed",
         "zed/tooling/live_evolve/recovery.zed",
+        "zed/tooling/live_evolve/ops.zed",
+        "zed/tooling/live_evolve/wave.zed",
     ] {
         let src = read_zed(rel)?;
         assert!(src.lines().count() <= 500, "{rel} > 500 LOC");
         let mut interner = Interner::new();
         assert!(
-            parse_module(FileId(1), &src, &mut interner)
+            parse_module_with_mode(FileId(1), &src, &mut interner, SyntaxMode::DotAssign)
                 .errors
                 .is_empty()
         );
-        let fmt1 = format_source(rel, &src)?;
-        let fmt2 = format_source(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on {rel}"
@@ -341,12 +360,16 @@ fn r9_live_evolve_module_standalone_composition_and_4way_elf() -> TestRes {
         "r9_live_evolve_standalone",
         &format!("{coord_src}\n{STANDALONE_DRIVER}"),
         "tuple:(bool:true,int:2,int:1,int:1)",
+        SyntaxMode::DotAssign,
     )?;
     let deps = [
         "zed/tooling/repl/futamura_parse.zed",
+        "zed/tooling/repl/futamura_parse_expr.zed",
         "zed/tooling/repl/futamura_zir.zed",
+        "zed/tooling/repl/futamura_zir_wx.zed",
         "zed/tooling/repl/futamura_native.zed",
         "zed/tooling/repl/futamura.zed",
+        "zed/tooling/repl/futamura_redef.zed",
         "zed/tooling/lsp_core/dag.zed",
         "zed/tooling/lsp_core/unit_image.zed",
         "zed/tooling/lsp_core.zed",
@@ -355,9 +378,12 @@ fn r9_live_evolve_module_standalone_composition_and_4way_elf() -> TestRes {
         "zed/tooling/lsp_core/live_evolve/reconcile.zed",
         "zed/tooling/lsp_core/live_evolve/stack_patch.zed",
         "zed/tooling/lsp_core/live_evolve.zed",
+        "zed/tooling/lsp_core/live_evolve/patch_commit.zed",
         "zed/tooling/lsp_core/live_evolve/slot_ops.zed",
         "zed/tooling/lsp_core/live_evolve/telemetry.zed",
         "zed/tooling/live_evolve/recovery.zed",
+        "zed/tooling/live_evolve/ops.zed",
+        "zed/tooling/live_evolve/wave.zed",
         "zed/tooling/live_evolve.zed",
     ];
     let out = run_jit_canonical(
@@ -641,42 +667,42 @@ mk_r(sid: int, a: int, s: int, m: int, d: int, dr: [int], rh: int) -> LevPatchRe
     uses_secret: false, is_untrusted: false, writes_ext: false, force_native: true, dirty_roots: dr, new_root_hash: rh, capture_changed: false,
 );
 main() -> (bool, int, int, int, int, int) = {
-    local caps = lev_cap_eval() + lev_cap_live_patch() + lev_cap_sandbox_replay();
-    local add_st = loop i {
-        while i < 4; initial cur = lev_build_coord(4, caps, 3); initial ok = true; local a = 3000 + i; local s = 1500 + i;
-        local ao = lev_add_fn(cur, a, s, i + 2, i + 1, lev_cap_live_patch(), fzir_build_affine_fn(i + 2, i + 1, lev_cap_live_patch()), false, false, false, false);
-        local sid = ao.coord.slot_count - 1;
-        local k1 = lev_invoke_slot(ao.coord, sid, 10); local k2 = lev_invoke_slot(k1.coord, sid, 10); local k3 = lev_invoke_slot(k2.coord, sid, 10);
+    caps = lev_cap_eval() + lev_cap_live_patch() + lev_cap_sandbox_replay();
+    add_st = loop i {
+        while i < 4; initial .cur = lev_build_coord(4, caps, 3); initial .ok = true; a = 3000 + i; s = 1500 + i;
+        ao = lev_add_fn(cur, a, s, i + 2, i + 1, lev_cap_live_patch(), fzir_build_affine_fn(i + 2, i + 1, lev_cap_live_patch()), false, false, false, false);
+        sid = ao.coord.slot_count - 1;
+        k1 = lev_invoke_slot(ao.coord, sid, 10); k2 = lev_invoke_slot(k1.coord, sid, 10); k3 = lev_invoke_slot(k2.coord, sid, 10);
         cur' = k3.coord; ok' = ok && ao.ok && k1.ok && k2.ok && k3.ok && k3.promoted && k1.value == k3.value;
     };
-    local alp_st = loop i {
-        while i < 4; initial cur = add_st.cur; initial ok = add_st.ok;
-        local po = lev_patch_wave(cur, mk_r(0, 2000, 1000, 2, 1, [], 5000), lev_idle_stack());
+    alp_st = loop i {
+        while i < 4; initial .cur = add_st.cur; initial .ok = add_st.ok;
+        po = lev_patch_wave(cur, mk_r(0, 2000, 1000, 2, 1, [], 5000), lev_idle_stack());
         cur' = po.coord; ok' = ok && po.ok && po.checkpoint == lev_cp_alpha_cutoff() && po.recompiled_count == 0;
     };
-    local body_st = loop i {
-        while i < 6; initial cur = alp_st.cur; initial ok = alp_st.ok;
-        local po = lev_patch_wave(lev_pin_epoch(cur), mk_r(4, 4100 + i, 1500, 2, 9 + i, [], 5000), lev_idle_stack());
-        local held = lev_drain_epochs(po.coord, po.coord.live_epoch);
-        local dr = lev_unpin_epoch(held);
+    body_st = loop i {
+        while i < 6; initial .cur = alp_st.cur; initial .ok = alp_st.ok;
+        po = lev_patch_wave(lev_pin_epoch(cur), mk_r(4, 4100 + i, 1500, 2, 9 + i, [], 5000), lev_idle_stack());
+        held = lev_drain_epochs(po.coord, po.coord.live_epoch);
+        dr = lev_unpin_epoch(held);
         cur' = dr; ok' = ok && po.ok && po.checkpoint == lev_cp_body_cutoff() && held.retired_code_pages == 1 && held.reclaimed_code_pages == cur.reclaimed_code_pages && dr.retired_code_pages == 0 && dr.reclaimed_code_pages == cur.reclaimed_code_pages + 1;
     };
-    local iface_st = loop i {
-        while i < 6; initial cur = body_st.cur; initial ok = body_st.ok;
-        local po = lev_patch_wave(cur, mk_r(0, 5100 + i, 6100 + i, 3, 2, [0, 1, 2, 3], 7100 + i), lev_idle_stack());
+    iface_st = loop i {
+        while i < 6; initial .cur = body_st.cur; initial .ok = body_st.ok;
+        po = lev_patch_wave(cur, mk_r(0, 5100 + i, 6100 + i, 3, 2, [0, 1, 2, 3], 7100 + i), lev_idle_stack());
         cur' = po.coord; ok' = ok && po.ok && po.checkpoint == lev_cp_iface_cone() && po.recompiled_count == 2 && po.retired_code_pages == 0;
     };
-    local rem_st = loop i {
-        while i < 4; initial cur = iface_st.cur; initial ok = iface_st.ok;
-        local ro = lev_remove_fn(cur, 4 + i, lev_idle_stack()); local bad = lev_invoke_slot(ro.coord, 4 + i, 1);
+    rem_st = loop i {
+        while i < 4; initial .cur = iface_st.cur; initial .ok = iface_st.ok;
+        ro = lev_remove_fn(cur, 4 + i, lev_idle_stack()); bad = lev_invoke_slot(ro.coord, 4 + i, 1);
         cur' = ro.coord; ok' = ok && ro.ok && !bad.ok && bad.err_code == lev_err_fn_removed() && ro.retired_code_pages == 0;
     };
-    local tampered = rem_st.cur with { live_objects_total = rem_st.cur.live_objects_total + 1 };
-    local fin_st = loop i {
-        while i < 4; initial cur = rem_st.cur; initial ok = true;
-        local ro = lev_remove_fn(cur, i, lev_idle_stack()); cur' = ro.coord; ok' = ok && ro.ok && ro.retired_code_pages == 0;
+    tampered = rem_st.cur with { live_objects_total = rem_st.cur.live_objects_total + 1 };
+    fin_st = loop i {
+        while i < 4; initial .cur = rem_st.cur; initial .ok = true;
+        ro = lev_remove_fn(cur, i, lev_idle_stack()); cur' = ro.coord; ok' = ok && ro.ok && ro.retired_code_pages == 0;
     };
-    local all_ok = rem_st.ok && fin_st.ok && lev_verify_conservation(rem_st.cur) == 0 && lev_verify_conservation(tampered) > 0 && lev_verify_conservation(fin_st.cur) == 0 && fin_st.cur.live_objects_total == 0 && fin_st.cur.live_handles_total == 0 && fin_st.cur.retired_code_pages == 0;
+    all_ok = rem_st.ok && fin_st.ok && lev_verify_conservation(rem_st.cur) == 0 && lev_verify_conservation(tampered) > 0 && lev_verify_conservation(fin_st.cur) == 0 && fin_st.cur.live_objects_total == 0 && fin_st.cur.live_handles_total == 0 && fin_st.cur.retired_code_pages == 0;
     (all_ok, rem_st.cur.waves_completed, rem_st.cur.promotions, rem_st.cur.alpha_cutoffs, rem_st.cur.body_cutoffs, rem_st.cur.iface_cones)
 };
 "#;

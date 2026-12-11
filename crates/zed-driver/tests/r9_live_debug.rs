@@ -20,15 +20,16 @@ use zed_codegen::{
 };
 use zed_driver::port_replay::{ContinueTier, classify_continue_tier};
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, format_word_surface, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, format_source_with_mode, format_word_surface, inspect_elf64,
+    verify_differential_with_mode,
 };
 use zed_hash::Hasher;
 use zed_intern::Interner;
 use zed_kernel::{OriginKind, Value as KernelValue};
 use zed_rt::{OwnedWord, ReplayEvent, ReplayFormatVersion, ReplayLog, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -75,7 +76,8 @@ fn read_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_checked(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "zed-check errors in `{name}`:\n{}",
@@ -333,7 +335,12 @@ fn parse_rfc8259(input: &str) -> Result<JVal, Box<dyn Error>> {
 
 fn assert_4way_and_elf_audit(tag: &str, full_src: &str, expected: &str) -> TestRes {
     let unit = compile_checked(&format!("{tag}.zed"), full_src)?;
-    let rep = verify_differential(tag, full_src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag,
+        full_src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -398,14 +405,19 @@ fn live_debug_all_5_modules_parse_format_and_check_cleanly() -> TestRes {
         let src = read_zed_file(rel)?;
         assert!(!src.is_empty(), "empty module {rel}");
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(idx as u32 + 1), &src, &mut interner);
+        let parsed = parse_module_with_mode(
+            FileId(idx as u32 + 1),
+            &src,
+            &mut interner,
+            SyntaxMode::DotAssign,
+        );
         assert!(
             parsed.errors.is_empty(),
             "parse errors in `{rel}`: {:?}",
             parsed.errors
         );
-        let fmt1 = format_source(rel, &src)?;
-        let fmt2 = format_source(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_with_mode(rel, &src, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(rel, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on `{rel}`"
@@ -423,8 +435,8 @@ fn live_debug_all_5_modules_parse_format_and_check_cleanly() -> TestRes {
 
 const TIMELINE_PARITY_MAIN: &str = r#"
 main() -> (bool, int, int, int, int, int, int, int, int) = {
-    local empty_b: [int] = [];
-    local evs = [
+    empty_b: [int] = [];
+    evs = [
         TlPortEvent(tag: tl_tag_stdin(), path: empty_b, has_payload: true, payload: [104, 105], wall_ns: 0, mono_ns: 0),
         TlPortEvent(tag: tl_tag_stdin(), path: empty_b, has_payload: false, payload: empty_b, wall_ns: 0, mono_ns: 0),
         TlPortEvent(tag: tl_tag_file_read(), path: [97, 46, 116, 120, 116], has_payload: true, payload: [49, 50], wall_ns: 0, mono_ns: 0),
@@ -432,22 +444,22 @@ main() -> (bool, int, int, int, int, int, int, int, int) = {
         TlPortEvent(tag: tl_tag_stdout(), path: empty_b, has_payload: true, payload: [111, 107], wall_ns: 0, mono_ns: 0),
         TlPortEvent(tag: tl_tag_file_write(), path: [98, 46, 108, 111, 103], has_payload: true, payload: [65], wall_ns: 0, mono_ns: 0),
     ];
-    local wire = tl_encode_zedrlog1(evs);
-    local dec = tl_decode_zedrlog1(wire);
+    wire = tl_encode_zedrlog1(evs);
+    dec = tl_decode_zedrlog1(wire);
     // Negative controls: bad magic, truncated, unknown tag, trailing byte.
-    local bad_magic = tl_decode_zedrlog1(tl_set(wire, 7, 57));
-    local trunc_log = tl_decode_zedrlog1([90, 69, 68, 82, 76, 79, 71, 49, 1, 0, 0, 0, 0, 0, 0, 0]);
-    local bad_tag = tl_decode_zedrlog1([90, 69, 68, 82, 76, 79, 71, 49, 1, 0, 0, 0, 0, 0, 0, 0, 99]);
-    local trailing = tl_decode_zedrlog1(wire.push(0));
-    local tl = tl_build_fixture_timeline(12);
-    local tl_oob_cur = TlTimeline(
+    bad_magic = tl_decode_zedrlog1(tl_set(wire, 7, 57));
+    trunc_log = tl_decode_zedrlog1([90, 69, 68, 82, 76, 79, 71, 49, 1, 0, 0, 0, 0, 0, 0, 0]);
+    bad_tag = tl_decode_zedrlog1([90, 69, 68, 82, 76, 79, 71, 49, 1, 0, 0, 0, 0, 0, 0, 0, 99]);
+    trailing = tl_decode_zedrlog1(wire.push(0));
+    tl = tl_build_fixture_timeline(12);
+    tl_oob_cur = TlTimeline(
         tick_count: tl.tick_count, cursor: 12, log_digest_lo: tl.log_digest_lo, log_digest_hi: tl.log_digest_hi,
         port_inputs: tl.port_inputs, cp_unit_hash: tl.cp_unit_hash, cp_port_idx: tl.cp_port_idx,
         cp_state: tl.cp_state, cp_output: tl.cp_output, cp_digest_lo: tl.cp_digest_lo, cp_digest_hi: tl.cp_digest_hi,
     );
-    local seek_ok = tl_seek_checkpoint_o1(tl, 5);
-    local seek_oob = tl_seek_checkpoint_o1(tl, 12);
-    local div_port = tl_verify_port_match(10, 11);
+    seek_ok = tl_seek_checkpoint_o1(tl, 5);
+    seek_oob = tl_seek_checkpoint_o1(tl, 12);
+    div_port = tl_verify_port_match(10, 11);
     (
         dec.ok && dec.events.len == 6 && seek_ok > 0 && tl_step_back_tick(tl) == 10 && tl_step_back_tick(tl_oob_cur) == -1,
         dec.events.len,
@@ -465,7 +477,7 @@ main() -> (bool, int, int, int, int, int, int, int, int) = {
 fn verify_zedrlog1_rust_decode(tl_src: &str) -> TestRes {
     let wire_driver = format!(
         "{tl_src}\n\nmain() -> [int] = {{\n\
-         local e: [int] = [];\n\
+         e: [int] = [];\n\
          tl_encode_zedrlog1([\n\
            TlPortEvent(tag: tl_tag_stdin(), path: e, has_payload: true, payload: [104, 105], wall_ns: 0, mono_ns: 0),\n\
            TlPortEvent(tag: tl_tag_file_read(), path: [102, 46, 116], has_payload: false, payload: e, wall_ns: 0, mono_ns: 0),\n\
@@ -527,9 +539,9 @@ fn verify_blake3_rust_parity(tl_src: &str) -> TestRes {
     let expected_multi_hex = Hasher::with_domain(&payload_str).finish().to_hex();
     let multi_driver = format!(
         "{tl_src}\n\nmain() -> Utf8String = {{\n\
-         local hdr = tl_push_u64_le([0], 2500);\n\
-         local full = loop {{\n\
-           initial i = 0; initial out = hdr; while i < 2500;\n\
+         hdr = tl_push_u64_le([0], 2500);\n\
+         full = loop {{\n\
+           initial i = 0; initial .out = hdr; while i < 2500;\n\
            out' = out.push(97 + (i mod 26)); i' = i + 1;\n\
          }}.out;\n\
          tl_blake3_hex(tl_blake3_words(full))\n}};\n"
@@ -557,76 +569,76 @@ fn live_debug_timeline_zedrlog1_blake3_and_rust_interop() -> TestRes {
 
 const REPLAY_PARITY_MAIN: &str = r#"
 main() -> (bool, bool, bool, int, int, int, int, int) = {
-    local g = re_default_pipeline_graph();
-    local ports = loop {
-        initial t = 0; initial out: [int] = []; while t < 24;
+    g = re_default_pipeline_graph();
+    ports = loop {
+        initial t = 0; initial .out: [int] = []; while t < 24;
         out' = out.push((t * 31 + 17) mod 199); t' = t + 1;
     }.out;
-    local base = re_run_fresh(g, ports, 9);
+    base = re_run_fresh(g, ports, 9);
 
     // 1. Midpoint live code edit at tick 12 on unit 2 -> bit-exact parity with fresh execution.
-    local req_mid = ReEditRequest(
+    req_mid = ReEditRequest(
         edit_tick: 12, edit_unit: 2, new_op: re_op_affine(),
         new_a: 7, new_b: 29, new_unit_hash: 8802, edit_is_deterministic: true,
     );
-    local rep_mid = re_replay_continue(g, base, ports, req_mid);
-    local fresh_mid = re_run_fresh_with_edit(g, ports, 9, req_mid);
-    local mid_exact = rep_mid.ok && re_sessions_equal(rep_mid.session, fresh_mid)
+    rep_mid = re_replay_continue(g, base, ports, req_mid);
+    fresh_mid = re_run_fresh_with_edit(g, ports, 9, req_mid);
+    mid_exact = rep_mid.ok && re_sessions_equal(rep_mid.session, fresh_mid)
         && rep_mid.reused_checkpoints == 12
         && rep_mid.reused_unit_evals > 0
         && rep_mid.recomputed_unit_evals < 24 * 6;
 
     // 2. Adapton early-cutoff edit on clamped unit 1 (saturates at ceiling 50 -> identical outputs!).
-    local req_cut = ReEditRequest(
+    req_cut = ReEditRequest(
         edit_tick: 8, edit_unit: 1, new_op: re_op_clamp(),
         new_a: 200, new_b: 50, new_unit_hash: 8801, edit_is_deterministic: true,
     );
-    local g_sat = ReUnitGraph(
+    g_sat = ReUnitGraph(
         unit_count: g.unit_count, carry_unit: g.carry_unit,
         succ_off: g.succ_off, succ_dst: g.succ_dst, pred_off: g.pred_off, pred_src: g.pred_src,
         op_kind: g.op_kind, param_a: [2, 100, 3, 11, 1, 2], param_b: g.param_b,
         unit_hash: g.unit_hash, deterministic: g.deterministic,
     );
-    local base_sat = re_run_fresh(g_sat, ports, 9);
-    local rep_cut = re_replay_continue(g_sat, base_sat, ports, req_cut);
-    local fresh_cut = re_run_fresh_with_edit(g_sat, ports, 9, req_cut);
-    local cut_exact = rep_cut.ok && re_sessions_equal(rep_cut.session, fresh_cut)
+    base_sat = re_run_fresh(g_sat, ports, 9);
+    rep_cut = re_replay_continue(g_sat, base_sat, ports, req_cut);
+    fresh_cut = re_run_fresh_with_edit(g_sat, ports, 9, req_cut);
+    cut_exact = rep_cut.ok && re_sessions_equal(rep_cut.session, fresh_cut)
         && rep_cut.early_cutoffs >= 16 && rep_cut.recomputed_unit_evals == 16;
 
     // 3. Unrelated-branch edit on unit 3 (dirty_cone = {3, 4, 5}, size 3 of 6) at tick 0.
-    local req_u3 = ReEditRequest(
+    req_u3 = ReEditRequest(
         edit_tick: 0, edit_unit: 3, new_op: re_op_fold(),
         new_a: 19, new_b: 23, new_unit_hash: 8803, edit_is_deterministic: true,
     );
-    local rep_u3 = re_replay_continue(g, base, ports, req_u3);
-    local fresh_u3 = re_run_fresh_with_edit(g, ports, 9, req_u3);
-    local u3_exact = rep_u3.ok && re_sessions_equal(rep_u3.session, fresh_u3)
+    rep_u3 = re_replay_continue(g, base, ports, req_u3);
+    fresh_u3 = re_run_fresh_with_edit(g, ports, 9, req_u3);
+    u3_exact = rep_u3.ok && re_sessions_equal(rep_u3.session, fresh_u3)
         && rep_u3.dirty_cone_size == 3 && rep_u3.reused_unit_evals >= 72;
 
     // 4. Fail-closed controls: invalidTick, corruptReplayLog, divergentPortReplay, nonDeterministicEdit, cyclicDag.
-    local err_tick = re_replay_continue(g, base, ports, ReEditRequest(
+    err_tick = re_replay_continue(g, base, ports, ReEditRequest(
         edit_tick: 24, edit_unit: 2, new_op: 0, new_a: 1, new_b: 1, new_unit_hash: 9, edit_is_deterministic: true,
     )).err;
-    local bad_sess = ReSession(
+    bad_sess = ReSession(
         ok: base.ok, err: base.err, tick_count: base.tick_count, unit_count: base.unit_count,
         init_carry: base.init_carry, log_checksum: base.log_checksum + 1,
         port_inputs: base.port_inputs, tick_carry: base.tick_carry, tick_out: base.tick_out,
         tick_digest: base.tick_digest, unit_memo: base.unit_memo,
     );
-    local err_corrupt = re_replay_continue(g, bad_sess, ports, req_mid).err;
-    local err_div_suffix = re_replay_continue(g, base, re_set(ports, 15, 99999), req_mid).err;
-    local err_div_prefix = re_replay_continue(g, base, re_set(ports, 0, 99999), req_mid).err;
-    local err_div = if err_div_suffix == -3 && err_div_prefix == -3 { -3 } else { 0 };
-    local err_nondet = re_replay_continue(g, base, ports, ReEditRequest(
+    err_corrupt = re_replay_continue(g, bad_sess, ports, req_mid).err;
+    err_div_suffix = re_replay_continue(g, base, re_set(ports, 15, 99999), req_mid).err;
+    err_div_prefix = re_replay_continue(g, base, re_set(ports, 0, 99999), req_mid).err;
+    err_div = if err_div_suffix == -3 && err_div_prefix == -3 { -3 } else { 0 };
+    err_nondet = re_replay_continue(g, base, ports, ReEditRequest(
         edit_tick: 12, edit_unit: 2, new_op: 0, new_a: 1, new_b: 1, new_unit_hash: 9, edit_is_deterministic: false,
     )).err;
-    local cyc_g = ReUnitGraph(unit_count: 2, carry_unit: 1, succ_off: [0, 1, 2], succ_dst: [1, 0], pred_off: [0, 1, 2], pred_src: [1, 0], op_kind: [0, 0], param_a: [1, 1], param_b: [0, 0], unit_hash: [1, 2], deterministic: [1, 1]);
-    local asym_g = ReUnitGraph(unit_count: 3, carry_unit: 2, succ_off: [0, 2, 2, 2], succ_dst: [1, 2], pred_off: [0, 0, 2, 2], pred_src: [0, 0], op_kind: [0, 0, 0], param_a: [1, 1, 1], param_b: [0, 0, 0], unit_hash: [1, 2, 3], deterministic: [1, 1, 1]);
-    local dup_succ_g = ReUnitGraph(unit_count: 3, carry_unit: 2, succ_off: [0, 2, 2, 2], succ_dst: [1, 1], pred_off: [0, 0, 2, 2], pred_src: [0, 0], op_kind: [0, 0, 0], param_a: [1, 1, 1], param_b: [0, 0, 0], unit_hash: [1, 2, 3], deterministic: [1, 1, 1]);
-    local bad_op_g = ReUnitGraph(unit_count: 1, carry_unit: 0, succ_off: [0, 0], succ_dst: [], pred_off: [0, 0], pred_src: [], op_kind: [99], param_a: [1], param_b: [0], unit_hash: [1], deterministic: [1]);
-    local bad_req_op = re_replay_continue(g, base, ports, ReEditRequest(edit_tick: 12, edit_unit: 2, new_op: 99, new_a: 1, new_b: 1, new_unit_hash: 9, edit_is_deterministic: true)).err;
-    local extra_memo = ReSession(ok: base.ok, err: base.err, tick_count: base.tick_count, unit_count: base.unit_count, init_carry: base.init_carry, log_checksum: base.log_checksum, port_inputs: base.port_inputs, tick_carry: base.tick_carry, tick_out: base.tick_out, tick_digest: base.tick_digest, unit_memo: base.unit_memo.push(0));
-    local err_cyc = if re_validate_graph(cyc_g) == -5 && re_validate_graph(asym_g) == -5 && re_validate_graph(dup_succ_g) == -5 && re_validate_graph(bad_op_g) == -5 && bad_req_op == -1 && !re_sessions_equal(base, extra_memo) { -5 } else { 0 };
+    cyc_g = ReUnitGraph(unit_count: 2, carry_unit: 1, succ_off: [0, 1, 2], succ_dst: [1, 0], pred_off: [0, 1, 2], pred_src: [1, 0], op_kind: [0, 0], param_a: [1, 1], param_b: [0, 0], unit_hash: [1, 2], deterministic: [1, 1]);
+    asym_g = ReUnitGraph(unit_count: 3, carry_unit: 2, succ_off: [0, 2, 2, 2], succ_dst: [1, 2], pred_off: [0, 0, 2, 2], pred_src: [0, 0], op_kind: [0, 0, 0], param_a: [1, 1, 1], param_b: [0, 0, 0], unit_hash: [1, 2, 3], deterministic: [1, 1, 1]);
+    dup_succ_g = ReUnitGraph(unit_count: 3, carry_unit: 2, succ_off: [0, 2, 2, 2], succ_dst: [1, 1], pred_off: [0, 0, 2, 2], pred_src: [0, 0], op_kind: [0, 0, 0], param_a: [1, 1, 1], param_b: [0, 0, 0], unit_hash: [1, 2, 3], deterministic: [1, 1, 1]);
+    bad_op_g = ReUnitGraph(unit_count: 1, carry_unit: 0, succ_off: [0, 0], succ_dst: [], pred_off: [0, 0], pred_src: [], op_kind: [99], param_a: [1], param_b: [0], unit_hash: [1], deterministic: [1]);
+    bad_req_op = re_replay_continue(g, base, ports, ReEditRequest(edit_tick: 12, edit_unit: 2, new_op: 99, new_a: 1, new_b: 1, new_unit_hash: 9, edit_is_deterministic: true)).err;
+    extra_memo = ReSession(ok: base.ok, err: base.err, tick_count: base.tick_count, unit_count: base.unit_count, init_carry: base.init_carry, log_checksum: base.log_checksum, port_inputs: base.port_inputs, tick_carry: base.tick_carry, tick_out: base.tick_out, tick_digest: base.tick_digest, unit_memo: base.unit_memo.push(0));
+    err_cyc = if re_validate_graph(cyc_g) == -5 && re_validate_graph(asym_g) == -5 && re_validate_graph(dup_succ_g) == -5 && re_validate_graph(bad_op_g) == -5 && bad_req_op == -1 && !re_sessions_equal(base, extra_memo) { -5 } else { 0 };
     (mid_exact, cut_exact, u3_exact, err_tick, err_corrupt, err_div, err_nondet, err_cyc)
 };
 "#;
@@ -645,32 +657,32 @@ fn live_debug_replay_continue_edit_reuse_and_fresh_parity() -> TestRes {
 
 const PROV_PARITY_MAIN: &str = r#"
 main() -> (bool, int, int, int, int, int) = {
-    local hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];
-    local empty_b: [int] = [];
-    local n0 = ProvNode(id: 0, static_hex_bytes: hex_b, origin_kind: 1, span_line: 10, span_col: 2, witness_id: 101, value_bytes: [114, 111, 119, 48],
+    hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];
+    empty_b: [int] = [];
+    n0 = ProvNode(id: 0, static_hex_bytes: hex_b, origin_kind: 1, span_line: 10, span_col: 2, witness_id: 101, value_bytes: [114, 111, 119, 48],
         steps: [ProvStep(kind: ks_key(), int_arg: 0, aux_arg: 0, label_bytes: [117, 115, 101, 114]), ProvStep(kind: ks_rank(), int_arg: 0, aux_arg: 0, label_bytes: empty_b)]);
-    local n1 = ProvNode(id: 1, static_hex_bytes: hex_b, origin_kind: 1, span_line: 11, span_col: 2, witness_id: 102, value_bytes: [114, 111, 119, 49],
+    n1 = ProvNode(id: 1, static_hex_bytes: hex_b, origin_kind: 1, span_line: 11, span_col: 2, witness_id: 102, value_bytes: [114, 111, 119, 49],
         steps: [ProvStep(kind: ks_gen(), int_arg: 3, aux_arg: 0, label_bytes: empty_b), ProvStep(kind: ks_wave(), int_arg: 2, aux_arg: 1, label_bytes: empty_b)]);
-    local n2 = ProvNode(id: 2, static_hex_bytes: hex_b, origin_kind: 3, span_line: 18, span_col: 4, witness_id: 201, value_bytes: [103, 114, 112],
+    n2 = ProvNode(id: 2, static_hex_bytes: hex_b, origin_kind: 3, span_line: 18, span_col: 4, witness_id: 201, value_bytes: [103, 114, 112],
         steps: [ProvStep(kind: ks_field(), int_arg: 0, aux_arg: 0, label_bytes: [115, 117, 109]), ProvStep(kind: ks_site_rank(), int_arg: 4, aux_arg: 0, label_bytes: empty_b)]);
-    local n3 = ProvNode(id: 3, static_hex_bytes: hex_b, origin_kind: 6, span_line: 25, span_col: 8, witness_id: 301, value_bytes: [52, 50],
+    n3 = ProvNode(id: 3, static_hex_bytes: hex_b, origin_kind: 6, span_line: 25, span_col: 8, witness_id: 301, value_bytes: [52, 50],
         steps: [ProvStep(kind: ks_seq_key(), int_arg: 9, aux_arg: 0, label_bytes: empty_b)]);
     // Diamond: 3 -> (2, 1), 2 -> (0, 1).
-    local g = ProvGraph(
+    g = ProvGraph(
         nodes: [n0, n1, n2, n3],
         parent_off: [0, 0, 0, 2, 4],
         parent_src: [0, 1, 2, 1],
         parent_kind: [1, 2, 3, 4],
         parent_witness: [201, 202, 301, 302],
     );
-    local tr = prov_trace_backward(g, 3);
+    tr = prov_trace_backward(g, 3);
     // Cycle negative control: 1 -> 0, 0 -> 1.
-    local cyc = ProvGraph(nodes: [n0, n1], parent_off: [0, 1, 2], parent_src: [1, 0], parent_kind: [0, 0], parent_witness: [1, 2]);
-    local tr_cyc = prov_trace_backward(cyc, 1);
+    cyc = ProvGraph(nodes: [n0, n1], parent_off: [0, 1, 2], parent_src: [1, 0], parent_kind: [0, 0], parent_witness: [1, 2]);
+    tr_cyc = prov_trace_backward(cyc, 1);
     // Self-loop negative control: 0 -> 0.
-    local sloop = ProvGraph(nodes: [n0], parent_off: [0, 1], parent_src: [0], parent_kind: [0], parent_witness: [1]);
-    local tr_self = prov_trace_backward(sloop, 0);
-    local tr_oob = prov_trace_backward(g, 9);
+    sloop = ProvGraph(nodes: [n0], parent_off: [0, 1], parent_src: [0], parent_kind: [0], parent_witness: [1]);
+    tr_self = prov_trace_backward(sloop, 0);
+    tr_oob = prov_trace_backward(g, 9);
     (
         tr.ok && tr.acyclic && tr.ordered_nodes.len == 4 && tr.source_ids.len == 2
             && !tr_cyc.ok && !tr_cyc.acyclic && !tr_self.ok,
@@ -686,14 +698,14 @@ main() -> (bool, int, int, int, int, int) = {
 fn verify_prov_json_escaping(prov_src: &str) -> TestRes {
     let json_driver = format!(
         "{prov_src}\n\nmain() -> Utf8String = {{\n\
-         local hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];\n\
-         local empty_b: [int] = [];\n\
-         local tricky = [97, 34, 98, 92, 99, 10, 9, 13, 0, 8, 12, 31];\n\
-         local n0 = ProvNode(id: 0, static_hex_bytes: hex_b, origin_kind: 1, span_line: 10, span_col: 2, witness_id: 101, value_bytes: tricky,\n\
+         hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];\n\
+         empty_b: [int] = [];\n\
+         tricky = [97, 34, 98, 92, 99, 10, 9, 13, 0, 8, 12, 31];\n\
+         n0 = ProvNode(id: 0, static_hex_bytes: hex_b, origin_kind: 1, span_line: 10, span_col: 2, witness_id: 101, value_bytes: tricky,\n\
            steps: [ProvStep(kind: ks_field(), int_arg: 0, aux_arg: 0, label_bytes: [105, 110]), ProvStep(kind: ks_rank(), int_arg: 0, aux_arg: 0, label_bytes: empty_b)]);\n\
-         local n1 = ProvNode(id: 1, static_hex_bytes: hex_b, origin_kind: 6, span_line: 22, span_col: 6, witness_id: 202, value_bytes: [52, 50],\n\
+         n1 = ProvNode(id: 1, static_hex_bytes: hex_b, origin_kind: 6, span_line: 22, span_col: 6, witness_id: 202, value_bytes: [52, 50],\n\
            steps: [ProvStep(kind: ks_wave(), int_arg: 1, aux_arg: 2, label_bytes: empty_b)]);\n\
-         local g = ProvGraph(nodes: [n0, n1], parent_off: [0, 0, 1], parent_src: [0], parent_kind: [1], parent_witness: [202]);\n\
+         g = ProvGraph(nodes: [n0, n1], parent_off: [0, 0, 1], parent_src: [0], parent_kind: [1], parent_witness: [202]);\n\
          prov_trace_to_json(g, prov_trace_backward(g, 1))\n}};\n"
     );
     let raw_json = unquote_zed_string(&run_jit_surface("prov_json", &json_driver)?)?;
@@ -773,63 +785,63 @@ fn live_debug_keypath_provenance_and_rfc8259_json() -> TestRes {
 const NAN_ORIGIN_PARITY_MAIN: &str = r#"
 main() -> (bool, bool, bool, bool, bool, int, int, int, int, int) = {
     // Scenario A: 0.0 / 0.0 at stage 1 -> downstream propagation at stage 2.
-    local st_a = [
+    st_a = [
         NanStage(stage_id: 0, op_kind: nan_op_add(), span_line: 10, span_col: 4, reg_a: 0, reg_b: 2, reg_c: 0, stage_label_bytes: [115, 48]),
         NanStage(stage_id: 1, op_kind: nan_op_div(), span_line: 11, span_col: 4, reg_a: 1, reg_b: 1, reg_c: 0, stage_label_bytes: [122, 100, 105, 118]),
         NanStage(stage_id: 2, op_kind: nan_op_add(), span_line: 12, span_col: 4, reg_a: 4, reg_b: 2, reg_c: 0, stage_label_bytes: [112, 114, 111, 112]),
     ];
-    local rel_a = nan_run_pipeline(st_a, [3.0, 0.0, 7.0], false);
-    local dbg_a = nan_run_pipeline(st_a, [3.0, 0.0, 7.0], true);
-    local ok_a = nan_bits_eq(rel_a.final_bits, dbg_a.final_bits)
+    rel_a = nan_run_pipeline(st_a, [3.0, 0.0, 7.0], false);
+    dbg_a = nan_run_pipeline(st_a, [3.0, 0.0, 7.0], true);
+    ok_a = nan_bits_eq(rel_a.final_bits, dbg_a.final_bits)
         && !rel_a.first_nan.recorded && dbg_a.first_nan.recorded
         && dbg_a.first_nan.stage_id == 1 && dbg_a.first_nan.op_kind == nan_op_div()
         && dbg_a.first_nan.in_a_bits.hi == 0 && dbg_a.first_nan.in_b_bits.hi == 0;
 
     // Scenario B: 1.0/0.0 (+Inf at stage 0) -> inf - inf (NaN at stage 1) -> prop at stage 2.
-    local st_b = [
+    st_b = [
         NanStage(stage_id: 0, op_kind: nan_op_div(), span_line: 20, span_col: 4, reg_a: 0, reg_b: 1, reg_c: 0, stage_label_bytes: [105, 110, 102]),
         NanStage(stage_id: 1, op_kind: nan_op_sub(), span_line: 21, span_col: 4, reg_a: 3, reg_b: 3, reg_c: 0, stage_label_bytes: [105, 115, 117, 98]),
         NanStage(stage_id: 2, op_kind: nan_op_add(), span_line: 22, span_col: 4, reg_a: 4, reg_b: 2, reg_c: 0, stage_label_bytes: [112, 50]),
     ];
-    local rel_b = nan_run_pipeline(st_b, [1.0, 0.0, 9.0], false);
-    local dbg_b = nan_run_pipeline(st_b, [1.0, 0.0, 9.0], true);
-    local ok_b = nan_bits_eq(rel_b.final_bits, dbg_b.final_bits)
+    rel_b = nan_run_pipeline(st_b, [1.0, 0.0, 9.0], false);
+    dbg_b = nan_run_pipeline(st_b, [1.0, 0.0, 9.0], true);
+    ok_b = nan_bits_eq(rel_b.final_bits, dbg_b.final_bits)
         && dbg_b.first_anomaly.stage_id == 0 && dbg_b.first_anomaly.event_class == nan_class_inf()
         && dbg_b.first_nan.stage_id == 1 && dbg_b.first_nan.op_kind == nan_op_sub()
         && dbg_b.first_nan.in_a_bits.hi == 2146435072 && dbg_b.first_nan.in_b_bits.hi == 2146435072;
 
     // Scenario C: sqrt(-1.0) at stage 1 -> downstream mul at stage 2.
-    local st_c = [
+    st_c = [
         NanStage(stage_id: 0, op_kind: nan_op_sqrt(), span_line: 30, span_col: 4, reg_a: 0, reg_b: 0, reg_c: 0, stage_label_bytes: [115, 113, 48]),
         NanStage(stage_id: 1, op_kind: nan_op_sqrt(), span_line: 31, span_col: 4, reg_a: 1, reg_b: 0, reg_c: 0, stage_label_bytes: [115, 113, 49]),
         NanStage(stage_id: 2, op_kind: nan_op_mul(), span_line: 32, span_col: 4, reg_a: 4, reg_b: 2, reg_c: 0, stage_label_bytes: [112, 51]),
     ];
-    local rel_c = nan_run_pipeline(st_c, [4.0, -1.0, 2.0], false);
-    local dbg_c = nan_run_pipeline(st_c, [4.0, -1.0, 2.0], true);
-    local ok_c = nan_bits_eq(rel_c.final_bits, dbg_c.final_bits)
+    rel_c = nan_run_pipeline(st_c, [4.0, -1.0, 2.0], false);
+    dbg_c = nan_run_pipeline(st_c, [4.0, -1.0, 2.0], true);
+    ok_c = nan_bits_eq(rel_c.final_bits, dbg_c.final_bits)
         && dbg_c.first_nan.stage_id == 1 && dbg_c.first_nan.op_kind == nan_op_sqrt()
         && dbg_c.first_nan.in_a_bits.hi == 3220176896 && dbg_c.first_nan.in_a_bits.lo == 0;
 
     // Scenario D: overflow 1e308 * 1e308 -> +Inf at stage 1 + unknown op fail-closed to NaN.
-    local st_d = [
+    st_d = [
         NanStage(stage_id: 0, op_kind: nan_op_add(), span_line: 40, span_col: 4, reg_a: 1, reg_b: 1, reg_c: 0, stage_label_bytes: [111, 48]),
         NanStage(stage_id: 1, op_kind: nan_op_mul(), span_line: 41, span_col: 4, reg_a: 0, reg_b: 0, reg_c: 0, stage_label_bytes: [111, 118, 102]),
     ];
-    local rel_d = nan_run_pipeline(st_d, [1e308, 1.0], false);
-    local dbg_d = nan_run_pipeline(st_d, [1e308, 1.0], true);
-    local bad_op = nan_run_pipeline([NanStage(stage_id: 7, op_kind: 99, span_line: 45, span_col: 1, reg_a: 0, reg_b: 1, reg_c: 0, stage_label_bytes: [98, 97, 100])], [2.0, 3.0], true);
-    local ok_d = nan_bits_eq(rel_d.final_bits, dbg_d.final_bits)
+    rel_d = nan_run_pipeline(st_d, [1e308, 1.0], false);
+    dbg_d = nan_run_pipeline(st_d, [1e308, 1.0], true);
+    bad_op = nan_run_pipeline([NanStage(stage_id: 7, op_kind: 99, span_line: 45, span_col: 1, reg_a: 0, reg_b: 1, reg_c: 0, stage_label_bytes: [98, 97, 100])], [2.0, 3.0], true);
+    ok_d = nan_bits_eq(rel_d.final_bits, dbg_d.final_bits)
         && dbg_d.first_anomaly.stage_id == 1 && dbg_d.first_anomaly.event_class == nan_class_inf()
         && !dbg_d.first_nan.recorded && bad_op.first_nan.recorded && bad_op.first_nan.stage_id == 7;
 
     // Scenario E: subnormal 2.2250738585072014e-308 * 0.25 at stage 1.
-    local st_e = [
+    st_e = [
         NanStage(stage_id: 0, op_kind: nan_op_add(), span_line: 50, span_col: 4, reg_a: 1, reg_b: 1, reg_c: 0, stage_label_bytes: [100, 48]),
         NanStage(stage_id: 1, op_kind: nan_op_mul(), span_line: 51, span_col: 4, reg_a: 0, reg_b: 1, reg_c: 0, stage_label_bytes: [100, 101, 110]),
     ];
-    local rel_e = nan_run_pipeline(st_e, [2.2250738585072014e-308, 0.25], false);
-    local dbg_e = nan_run_pipeline(st_e, [2.2250738585072014e-308, 0.25], true);
-    local ok_e = nan_bits_eq(rel_e.final_bits, dbg_e.final_bits)
+    rel_e = nan_run_pipeline(st_e, [2.2250738585072014e-308, 0.25], false);
+    dbg_e = nan_run_pipeline(st_e, [2.2250738585072014e-308, 0.25], true);
+    ok_e = nan_bits_eq(rel_e.final_bits, dbg_e.final_bits)
         && dbg_e.first_anomaly.stage_id == 1 && dbg_e.first_anomaly.event_class == nan_class_subnormal()
         && !dbg_e.first_nan.recorded && nan_disabled_bypass_o1(false, 4096, 100) == 1;
     (
@@ -842,25 +854,25 @@ main() -> (bool, bool, bool, bool, bool, int, int, int, int, int) = {
 
 const COMPOSED_PARITY_MAIN: &str = r#"
 main() -> (bool, int, int, int) = {
-    local empty_b: [int] = [];
-    local tl = tl_build_fixture_timeline(8);
-    local g = re_default_pipeline_graph();
-    local base = re_run_fresh(g, tl.port_inputs, 5);
-    local rep = re_replay_continue(g, base, tl.port_inputs, ReEditRequest(
+    empty_b: [int] = [];
+    tl = tl_build_fixture_timeline(8);
+    g = re_default_pipeline_graph();
+    base = re_run_fresh(g, tl.port_inputs, 5);
+    rep = re_replay_continue(g, base, tl.port_inputs, ReEditRequest(
         edit_tick: 4, edit_unit: 2, new_op: 0, new_a: 4, new_b: 11, new_unit_hash: 77, edit_is_deterministic: true,
     ));
-    local st_b = [
+    st_b = [
         NanStage(stage_id: 0, op_kind: nan_op_div(), span_line: 20, span_col: 4, reg_a: 0, reg_b: 1, reg_c: 0, stage_label_bytes: [100, 105, 118, 95, 122, 101, 114, 111]),
         NanStage(stage_id: 1, op_kind: nan_op_sub(), span_line: 21, span_col: 4, reg_a: 2, reg_b: 2, reg_c: 0, stage_label_bytes: [105, 110, 102, 95, 115, 117, 98]),
     ];
-    local rel_b = nan_run_pipeline(st_b, [1.0, 0.0], false);
-    local dbg_b = nan_run_pipeline(st_b, [1.0, 0.0], true);
-    local hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];
-    local p0 = ProvNode(id: 0, static_hex_bytes: hex_b, origin_kind: 1, span_line: 20, span_col: 4, witness_id: 10, value_bytes: [73, 110, 102], steps: [ProvStep(kind: ks_rank(), int_arg: 0, aux_arg: 0, label_bytes: empty_b)]);
-    local p1 = ProvNode(id: 1, static_hex_bytes: hex_b, origin_kind: 8, span_line: 21, span_col: 4, witness_id: 11, value_bytes: [78, 97, 78], steps: [ProvStep(kind: ks_rank(), int_arg: 1, aux_arg: 0, label_bytes: empty_b)]);
-    local pg = ProvGraph(nodes: [p0, p1], parent_off: [0, 0, 1], parent_src: [0], parent_kind: [5], parent_witness: [11]);
-    local ptr = prov_trace_backward(pg, 1);
-    local env = ld_session_envelope_json(rep.ok, rep.err, ld_classify_continue_tier(1, 2, 5, 5), rep.reused_checkpoints, rep.early_cutoffs, prov_trace_to_json(pg, ptr), nan_origin_to_json(dbg_b));
+    rel_b = nan_run_pipeline(st_b, [1.0, 0.0], false);
+    dbg_b = nan_run_pipeline(st_b, [1.0, 0.0], true);
+    hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];
+    p0 = ProvNode(id: 0, static_hex_bytes: hex_b, origin_kind: 1, span_line: 20, span_col: 4, witness_id: 10, value_bytes: [73, 110, 102], steps: [ProvStep(kind: ks_rank(), int_arg: 0, aux_arg: 0, label_bytes: empty_b)]);
+    p1 = ProvNode(id: 1, static_hex_bytes: hex_b, origin_kind: 8, span_line: 21, span_col: 4, witness_id: 11, value_bytes: [78, 97, 78], steps: [ProvStep(kind: ks_rank(), int_arg: 1, aux_arg: 0, label_bytes: empty_b)]);
+    pg = ProvGraph(nodes: [p0, p1], parent_off: [0, 0, 1], parent_src: [0], parent_kind: [5], parent_witness: [11]);
+    ptr = prov_trace_backward(pg, 1);
+    env = ld_session_envelope_json(rep.ok, rep.err, ld_classify_continue_tier(1, 2, 5, 5), rep.reused_checkpoints, rep.early_cutoffs, prov_trace_to_json(pg, ptr), nan_origin_to_json(dbg_b));
     (
         rep.ok && ptr.ok && ld_verify_release_bit_invariance(rel_b.final_bits.hi, rel_b.final_bits.lo, dbg_b.final_bits.hi, dbg_b.final_bits.lo) && len(env) > 200,
         rep.reused_checkpoints,
@@ -907,17 +919,17 @@ fn verify_ieee_bits_14(nan_src: &str) -> TestRes {
 fn verify_composed_envelope_json(composed: &str) -> TestRes {
     let env_driver = format!(
         "{composed}\n\nmain() -> Utf8String = {{\n\
-         local regs_b = [1.0, 0.0, 9.0];\n\
-         local st_b = [\n\
+         regs_b = [1.0, 0.0, 9.0];\n\
+         st_b = [\n\
            NanStage(stage_id: 0, op_kind: nan_op_div(), span_line: 20, span_col: 4, reg_a: 0, reg_b: 1, reg_c: 0, stage_label_bytes: [100, 105, 118, 95, 122, 101, 114, 111]),\n\
            NanStage(stage_id: 1, op_kind: nan_op_sub(), span_line: 21, span_col: 4, reg_a: 3, reg_b: 3, reg_c: 0, stage_label_bytes: [105, 110, 102, 34, 92, 10, 0]),\n\
          ];\n\
-         local dbg_b = nan_run_pipeline(st_b, regs_b, true);\n\
-         local hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];\n\
-         local empty_b: [int] = [];\n\
-         local p0 = ProvNode(id: 0, static_hex_bytes: hex_b, origin_kind: 1, span_line: 20, span_col: 4, witness_id: 10, value_bytes: [73, 110, 102], steps: [ProvStep(kind: ks_rank(), int_arg: 0, aux_arg: 0, label_bytes: empty_b)]);\n\
-         local p1 = ProvNode(id: 1, static_hex_bytes: hex_b, origin_kind: 8, span_line: 21, span_col: 4, witness_id: 11, value_bytes: [78, 97, 78], steps: [ProvStep(kind: ks_rank(), int_arg: 1, aux_arg: 0, label_bytes: empty_b)]);\n\
-         local pg = ProvGraph(nodes: [p0, p1], parent_off: [0, 0, 1], parent_src: [0], parent_kind: [5], parent_witness: [11]);\n\
+         dbg_b = nan_run_pipeline(st_b, regs_b, true);\n\
+         hex_b = [97, 49, 98, 50, 99, 51, 100, 52, 101, 53, 102, 54];\n\
+         empty_b: [int] = [];\n\
+         p0 = ProvNode(id: 0, static_hex_bytes: hex_b, origin_kind: 1, span_line: 20, span_col: 4, witness_id: 10, value_bytes: [73, 110, 102], steps: [ProvStep(kind: ks_rank(), int_arg: 0, aux_arg: 0, label_bytes: empty_b)]);\n\
+         p1 = ProvNode(id: 1, static_hex_bytes: hex_b, origin_kind: 8, span_line: 21, span_col: 4, witness_id: 11, value_bytes: [78, 97, 78], steps: [ProvStep(kind: ks_rank(), int_arg: 1, aux_arg: 0, label_bytes: empty_b)]);\n\
+         pg = ProvGraph(nodes: [p0, p1], parent_off: [0, 0, 1], parent_src: [0], parent_kind: [5], parent_witness: [11]);\n\
          ld_session_envelope_json(true, 0, ld_classify_continue_tier(1, 2, 5, 5), 4, 2, prov_trace_to_json(pg, prov_trace_backward(pg, 1)), nan_origin_to_json(dbg_b))\n}};\n"
     );
     let env_json = unquote_zed_string(&run_jit_surface("ld_envelope", &env_driver)?)?;

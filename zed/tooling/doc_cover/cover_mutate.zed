@@ -1,436 +1,395 @@
-// `zedc cover` branch/region/line coverage aggregator and `zedc test --mutate` boundary & formal-spec
-// mutation engine (`H1`-`H13`) (`zed/tooling/doc_cover/cover_mutate.zed`, `PortCaps = []`).
-// Uses exact integer basis-point checks (`reached * 10000 >= feasible * min_bps`), witness synthesis,
-// and O(S + M) map-indexed suppression-hash scoring.
+//! `zedc cover` branch/region/line coverage aggregator ([CoverSite], [cover_aggregate]) and
+//! `zedc test --mutate` boundary & formal-spec mutation engine (`H1`-`H13`,
+//! `zed/tooling/doc_cover/cover_mutate.zed`, `PortCaps = []`). Uses exact integer basis-point checks, witness
+//! synthesis, and O(S + M) map-indexed suppression-hash scoring.
 
 // --- `zedc cover` Site Model, Witness Synthesis & Exact Threshold Aggregator ---
 
 type CoverSiteKind = #branch | #region | #line | #matchArm | #failureExit;
+
 type CoverSiteState = #reached | #unreachable | #uncovered;
 
 struct CoverSite {
-    id: int,
-    file_id: int,
-    kind: CoverSiteKind,
-    state: CoverSiteState,
-    hit_count: int,
-    witness_lo: int,
-    witness_hi: int,
-    witness_excl: int,
-    has_excl: bool,
+  id: int,
+  file_id: int,
+  kind: CoverSiteKind,
+  state: CoverSiteState,
+  hit_count: int,
+  witness_lo: int,
+  witness_hi: int,
+  witness_excl: int,
+  has_excl: bool,
 }
 
 struct CoverReport {
-    branch_reached: int,
-    branch_feasible: int,
-    region_reached: int,
-    region_feasible: int,
-    line_reached: int,
-    line_feasible: int,
-    unreachable_count: int,
-    failure_exits_total: int,
-    failure_exits_uncovered: int,
-    witnesses_synthesized: int,
-    branch_bps: int,
-    region_bps: int,
-    line_bps: int,
-    meets_thresholds: bool,
+  branch_reached: int,
+  branch_feasible: int,
+  region_reached: int,
+  region_feasible: int,
+  line_reached: int,
+  line_feasible: int,
+  unreachable_count: int,
+  failure_exits_total: int,
+  failure_exits_uncovered: int,
+  witnesses_synthesized: int,
+  branch_bps: int,
+  region_bps: int,
+  line_bps: int,
+  meets_thresholds: bool,
 }
 
 local dummy_cover_site() -> CoverSite = CoverSite(
-    id: -1,
-    file_id: 0,
-    kind: #line,
-    state: #unreachable,
-    hit_count: 0,
-    witness_lo: 1,
-    witness_hi: 0,
-    witness_excl: 0,
-    has_excl: false,
+  id: -1,
+  file_id: 0,
+  kind: #line,
+  state: #unreachable,
+  hit_count: 0,
+  witness_lo: 1,
+  witness_hi: 0,
+  witness_excl: 0,
+  has_excl: false,
 );
 
-/// Deterministically synthesizes the integer witness closest to `0` inside `[lo, hi]`,
-/// avoiding `excl` when `has_excl == true`, or fails closed with `#unsat`.
-cover_synthesize_witness(lo: int, hi: int, excl: int, has_excl: bool) -> int | #unsat =
-    if lo > hi {
-        #unsat
-    } else {
-        local c0 = if lo <= 0 && hi >= 0 {
-            0
-        } else if lo > 0 {
-            lo
-        } else {
-            hi
-        };
-        if !has_excl || c0 != excl {
-            c0
-        } else if c0 >= 0 && c0 < hi {
-            c0 + 1
-        } else if c0 > lo {
-            c0 - 1
-        } else if c0 < hi {
-            c0 + 1
-        } else {
-            #unsat
-        }
-    };
+/// Deterministically synthesizes the integer witness closest to `0` inside `[lo, hi]`, avoiding `excl` when
+/// `has_excl == true`, or fails closed with `#unsat`.
+cover_synthesize_witness(lo: int, hi: int, excl: int, has_excl: bool) -> int | #unsat = if lo > hi {
+  #unsat
+} else {
+  c0 = if lo <= 0 && hi >= 0 { 0 } else if lo > 0 { lo } else { hi };
+  if !has_excl || c0 != excl { c0 } else if c0 >= 0 && c0 < hi { c0 + 1 } else if c0 > lo {
+    c0 - 1
+  } else if c0 < hi { c0 + 1 } else { #unsat }
+};
 
-local exact_bps(reached: int, feasible: int) -> int =
-    if feasible <= 0 { 10000 } else { (reached * 10000) div feasible };
+local exact_bps(reached: int, feasible: int) -> int = if feasible <= 0 then 10000 else reached
+  * 10000
+  div feasible;
 
-local meets_bps(reached: int, feasible: int, min_bps: int) -> bool =
-    if feasible <= 0 { true } else { reached * 10000 >= feasible * min_bps };
+local meets_bps(reached: int, feasible: int, min_bps: int) -> bool = if feasible <= 0 then true else reached
+  * 10000
+  >= feasible * min_bps;
 
-/// Aggregates branch, region, line, match-arm, and failure-exit sites in a single O(N) pass
-/// with exact basis-point threshold checks (`#invalidThreshold` / `#invalidSite` on bad input).
+/// Aggregates branch, region, line, match-arm, and failure-exit sites in a single O(N) pass with exact
+/// basis-point threshold checks (`#invalidThreshold` / `#invalidSite` on bad input).
 cover_aggregate(
-    sites: [CoverSite],
-    min_branch_bps: int,
-    min_region_bps: int,
-    min_line_bps: int,
-) -> CoverReport | #invalidThreshold | #invalidSite =
-    if min_branch_bps < 0
-        || min_branch_bps > 10000
-        || min_region_bps < 0
-        || min_region_bps > 10000
-        || min_line_bps < 0
-        || min_line_bps > 10000
-    {
-        #invalidThreshold
-    } else {
-        local st = loop {
-            initial i = 0;
-            initial br_r = 0;
-            initial br_f = 0;
-            initial rg_r = 0;
-            initial rg_f = 0;
-            initial ln_r = 0;
-            initial ln_f = 0;
-            initial unreach = 0;
-            initial fe_tot = 0;
-            initial fe_unc = 0;
-            initial wit = 0;
-            initial bad_site = false;
-            while i < sites.len && !bad_site;
-            local s = sites[i] else #outOfBounds -> dummy_cover_site();
-            local is_unreach = match s.state { #unreachable -> true, _ -> false };
-            local is_reached = match s.state { #reached -> true, _ -> false };
-            local is_uncov = match s.state { #uncovered -> true, _ -> false };
-            local bad = s.hit_count < 0 || ((is_unreach || is_uncov) && s.hit_count > 0);
-            local is_br = match s.kind { #branch -> true, #matchArm -> true, _ -> false };
-            local is_rg = match s.kind { #region -> true, _ -> false };
-            local is_ln = match s.kind { #line -> true, _ -> false };
-            local is_fe = match s.kind { #failureExit -> true, _ -> false };
-            local got_wit = is_uncov && match cover_synthesize_witness(
-                s.witness_lo, s.witness_hi, s.witness_excl, s.has_excl,
-            ) {
-                #unsat -> false,
-                _ -> true,
-            };
-            bad_site' = bad;
-            unreach' = if !bad && is_unreach { unreach + 1 } else { unreach };
-            br_f' = if !bad && !is_unreach && is_br { br_f + 1 } else { br_f };
-            br_r' = if !bad && is_reached && is_br { br_r + 1 } else { br_r };
-            rg_f' = if !bad && !is_unreach && is_rg { rg_f + 1 } else { rg_f };
-            rg_r' = if !bad && is_reached && is_rg { rg_r + 1 } else { rg_r };
-            ln_f' = if !bad && !is_unreach && is_ln { ln_f + 1 } else { ln_f };
-            ln_r' = if !bad && is_reached && is_ln { ln_r + 1 } else { ln_r };
-            fe_tot' = if !bad && !is_unreach && is_fe { fe_tot + 1 } else { fe_tot };
-            fe_unc' = if !bad && is_uncov && is_fe { fe_unc + 1 } else { fe_unc };
-            wit' = if !bad && got_wit { wit + 1 } else { wit };
-            i' = i + 1;
-        };
-        if st.bad_site {
-            #invalidSite
-        } else {
-            local ok = meets_bps(st.br_r, st.br_f, min_branch_bps)
-                && meets_bps(st.rg_r, st.rg_f, min_region_bps)
-                && meets_bps(st.ln_r, st.ln_f, min_line_bps);
-            CoverReport(
-                branch_reached: st.br_r,
-                branch_feasible: st.br_f,
-                region_reached: st.rg_r,
-                region_feasible: st.rg_f,
-                line_reached: st.ln_r,
-                line_feasible: st.ln_f,
-                unreachable_count: st.unreach,
-                failure_exits_total: st.fe_tot,
-                failure_exits_uncovered: st.fe_unc,
-                witnesses_synthesized: st.wit,
-                branch_bps: exact_bps(st.br_r, st.br_f),
-                region_bps: exact_bps(st.rg_r, st.rg_f),
-                line_bps: exact_bps(st.ln_r, st.ln_f),
-                meets_thresholds: ok,
-            )
-        }
-    };
+  sites: [CoverSite],
+  min_branch_bps: int,
+  min_region_bps: int,
+  min_line_bps: int,
+) -> CoverReport | #invalidThreshold | #invalidSite = if min_branch_bps < 0
+  || min_branch_bps > 10000
+  || min_region_bps < 0
+  || min_region_bps > 10000
+  || min_line_bps < 0
+  || min_line_bps > 10000 { #invalidThreshold } else {
+  st = loop {
+    initial .i = 0;
+    initial .br_r = 0;
+    initial .br_f = 0;
+    initial .rg_r = 0;
+    initial .rg_f = 0;
+    initial .ln_r = 0;
+    initial .ln_f = 0;
+    initial .unreach = 0;
+    initial .fe_tot = 0;
+    initial .fe_unc = 0;
+    initial .wit = 0;
+    initial .bad_site = false;
+    while i < sites.len && !bad_site;
+    s = sites[i] else #outOfBounds -> dummy_cover_site();
+    is_unreach = match s.state { #unreachable -> true, _ -> false };
+    is_reached = match s.state { #reached -> true, _ -> false };
+    is_uncov = match s.state { #uncovered -> true, _ -> false };
+    bad = s.hit_count < 0 || (is_unreach || is_uncov) && s.hit_count > 0;
+    is_br = match s.kind { #branch -> true, #matchArm -> true, _ -> false };
+    is_rg = match s.kind { #region -> true, _ -> false };
+    is_ln = match s.kind { #line -> true, _ -> false };
+    is_fe = match s.kind { #failureExit -> true, _ -> false };
+    got_wit = is_uncov
+      && match cover_synthesize_witness(s.witness_lo, s.witness_hi, s.witness_excl, s.has_excl) {
+        #unsat -> false,
+        _ -> true,
+      };
+    bad_site' = bad;
+    unreach' = if !bad && is_unreach then unreach + 1 else unreach;
+    br_f' = if !bad && !is_unreach && is_br then br_f + 1 else br_f;
+    br_r' = if !bad && is_reached && is_br then br_r + 1 else br_r;
+    rg_f' = if !bad && !is_unreach && is_rg then rg_f + 1 else rg_f;
+    rg_r' = if !bad && is_reached && is_rg then rg_r + 1 else rg_r;
+    ln_f' = if !bad && !is_unreach && is_ln then ln_f + 1 else ln_f;
+    ln_r' = if !bad && is_reached && is_ln then ln_r + 1 else ln_r;
+    fe_tot' = if !bad && !is_unreach && is_fe then fe_tot + 1 else fe_tot;
+    fe_unc' = if !bad && is_uncov && is_fe then fe_unc + 1 else fe_unc;
+    wit' = if !bad && got_wit then wit + 1 else wit;
+    i' = i + 1;
+  };
+  if st.bad_site { #invalidSite } else {
+    ok = meets_bps(st.br_r, st.br_f, min_branch_bps)
+      && meets_bps(st.rg_r, st.rg_f, min_region_bps)
+      && meets_bps(st.ln_r, st.ln_f, min_line_bps);
+    CoverReport(
+      branch_reached: st.br_r,
+      branch_feasible: st.br_f,
+      region_reached: st.rg_r,
+      region_feasible: st.rg_f,
+      line_reached: st.ln_r,
+      line_feasible: st.ln_f,
+      unreachable_count: st.unreach,
+      failure_exits_total: st.fe_tot,
+      failure_exits_uncovered: st.fe_unc,
+      witnesses_synthesized: st.wit,
+      branch_bps: exact_bps(st.br_r, st.br_f),
+      region_bps: exact_bps(st.rg_r, st.rg_f),
+      line_bps: exact_bps(st.ln_r, st.ln_f),
+      meets_thresholds: ok,
+    )
+  }
+};
 
-// --- `zedc test --mutate` Engine (`H1`–`H13` Normative Operators) ---
-// Site opcodes:
-//   1=Lt, 2=Le, 3=Gt, 4=Ge, 5=Eq, 6=Ne, 7=InlineLit, 8=UnaryNeg, 9=ArithRoot,
-//   10=LogicAnd, 11=LogicOr, 12=LogicNot, 13=IfExpr, 14=Add, 15=Sub, 16=Mul,
-//   17=Div, 18=IntDiv, 19=IntMod, 20=Pow, 21=Concat, 22=RangeExcl, 23=RangeIncl,
-//   24=MatchGuard.
+// --- `zedc test --mutate` Engine (`H1`–`H13` Normative Operators) --- Site opcodes: 1=Lt, 2=Le, 3=Gt, 4=Ge,
+// 5=Eq, 6=Ne, 7=InlineLit, 8=UnaryNeg, 9=ArithRoot, 10=LogicAnd, 11=LogicOr, 12=LogicNot, 13=IfExpr, 14=Add,
+// 15=Sub, 16=Mul, 17=Div, 18=IntDiv, 19=IntMod, 20=Pow, 21=Concat, 22=RangeExcl, 23=RangeIncl, 24=MatchGuard.
 
 struct AstMutSite {
-    site_id: int,
-    op_kind: int,
-    is_int: bool,
-    rhs_is_lit: bool,
-    is_declared_const: bool,
-    is_under_neg: bool,
-    is_law_clause: bool,
-    subtree_hash: int = 0,
-    witness_digest: int = 0,
-    root_is_binary_sub: bool = false,
-    lhs_negated: bool = false,
-    rhs_negated: bool = false,
-    cond_negated: bool = false,
+  site_id: int,
+  op_kind: int,
+  is_int: bool,
+  rhs_is_lit: bool,
+  is_declared_const: bool,
+  is_under_neg: bool,
+  is_law_clause: bool,
+  subtree_hash: int = 0,
+  witness_digest: int = 0,
+  root_is_binary_sub: bool = false,
+  lhs_negated: bool = false,
+  rhs_negated: bool = false,
+  cond_negated: bool = false,
 }
 
 struct Mutant {
-    mutant_id: int,
-    site_id: int,
-    rule_id: int,
-    orig_op: int,
-    mut_code: int,
-    suppression_hash: int,
-    subtree_hash: int = 0,
-    witness_digest: int = 0,
+  mutant_id: int,
+  site_id: int,
+  rule_id: int,
+  orig_op: int,
+  mut_code: int,
+  suppression_hash: int,
+  subtree_hash: int = 0,
+  witness_digest: int = 0,
 }
 
-type MutantOutcome =
-    #killedByTest
-    | #killedByLaw
-    | #survived
-    | #equivSkipped
-    | #illTypedSkipped;
+type MutantOutcome = #killedByTest | #killedByLaw | #survived | #equivSkipped | #illTypedSkipped;
 
 struct MutateReport {
-    total_generated: int,
-    killed_by_test: int,
-    killed_by_law: int,
-    survived: int,
-    suppressed: int,
-    equiv_skipped: int,
-    ill_typed_skipped: int,
-    score_bps: int,
-    meets_threshold: bool,
+  total_generated: int,
+  killed_by_test: int,
+  killed_by_law: int,
+  survived: int,
+  suppressed: int,
+  equiv_skipped: int,
+  ill_typed_skipped: int,
+  score_bps: int,
+  meets_threshold: bool,
 }
 
 local mut_mask42() -> int = 4398046511103;
-local mut_mix_word(st: int, w: int) -> int =
-    bitAnd(bitXor(bitAnd(st, mut_mask42()), w) * 1000003 + 1469598103, mut_mask42());
+
+local mut_mix_word(st: int, w: int) -> int = bitAnd(
+  bitXor(bitAnd(st, mut_mask42()), w) * 1000003 + 1469598103,
+  mut_mask42(),
+);
+
 local mut_mix(st: int, v: int) -> int = loop {
-    initial h = mut_mix_word(st, if v < 0 { 1 } else { 0 });
-    initial x = abs(v);
-    initial first = true;
-    while first || x > 0;
-    h' = mut_mix_word(h, bitAnd(x, mut_mask42()));
-    x' = shr(x, 42);
-    first' = false;
+  initial .h = mut_mix_word(st, if v < 0 then 1 else 0);
+  initial .x = abs(v);
+  initial .first = true;
+  while first || x > 0;
+  h' = mut_mix_word(h, bitAnd(x, mut_mask42()));
+  x' = shr(x, 42);
+  first' = false;
 }.h;
 
-/// Computes a stable 42-bit suppression hash binding rule ID, AST site ID, original/mutant opcodes,
-/// canonical subtree hash, and witness digest.
+/// Computes a stable 42-bit suppression hash binding rule ID, AST site ID, original/mutant opcodes, canonical
+/// subtree hash, and witness digest.
 mutant_suppression_hash(
-    rule_id: int,
-    site_id: int,
-    orig_op: int,
-    mut_code: int,
-    subtree_hash: int = 0,
-    witness_digest: int = 0,
-) -> int = {
-    local h0 = mut_mix(2199023255579, rule_id);
-    local h1 = mut_mix(h0, site_id);
-    local h2 = mut_mix(h1, orig_op);
-    local h3 = mut_mix(h2, mut_code);
-    local h4 = mut_mix(h3, subtree_hash);
-    mut_mix(h4, witness_digest)
-};
+  rule_id: int,
+  site_id: int,
+  orig_op: int,
+  mut_code: int,
+  subtree_hash: int = 0,
+  witness_digest: int = 0,
+) -> int {
+  h0 = mut_mix(2199023255579, rule_id);
+  h1 = mut_mix(h0, site_id);
+  h2 = mut_mix(h1, orig_op);
+  h3 = mut_mix(h2, mut_code);
+  h4 = mut_mix(h3, subtree_hash);
+  mut_mix(h4, witness_digest)
+}
 
 local empty_mutants() -> [Mutant] = [];
 
 local dummy_mut_site() -> AstMutSite = AstMutSite(
-    site_id: -1,
-    op_kind: 0,
-    is_int: false,
-    rhs_is_lit: false,
-    is_declared_const: false,
-    is_under_neg: false,
-    is_law_clause: false,
+  site_id: -1,
+  op_kind: 0,
+  is_int: false,
+  rhs_is_lit: false,
+  is_declared_const: false,
+  is_under_neg: false,
+  is_law_clause: false,
 );
 
 local dummy_mutant() -> Mutant = Mutant(
-    mutant_id: -1,
-    site_id: -1,
-    rule_id: 0,
-    orig_op: 0,
-    mut_code: 0,
-    suppression_hash: 0,
+  mutant_id: -1,
+  site_id: -1,
+  rule_id: 0,
+  orig_op: 0,
+  mut_code: 0,
+  suppression_hash: 0,
 );
 
-local push_mut(acc: [Mutant], s: AstMutSite, rule_id: int, mut_code: int) -> [Mutant] =
-    acc.push(Mutant(
-        mutant_id: acc.len,
-        site_id: s.site_id,
-        rule_id: rule_id,
-        orig_op: s.op_kind,
-        mut_code: mut_code,
-        suppression_hash: mutant_suppression_hash(
-            rule_id,
-            s.site_id,
-            s.op_kind,
-            mut_code,
-            s.subtree_hash,
-            s.witness_digest,
-        ),
-        subtree_hash: s.subtree_hash,
-        witness_digest: s.witness_digest,
-    ));
+local push_mut(acc: [Mutant], s: AstMutSite, rule_id: int, mut_code: int) -> [Mutant] = acc.push(
+  Mutant(
+    mutant_id: acc.len,
+    site_id: s.site_id,
+    rule_id:,
+    orig_op: s.op_kind,
+    mut_code:,
+    suppression_hash: mutant_suppression_hash(
+      rule_id,
+      s.site_id,
+      s.op_kind,
+      mut_code,
+      s.subtree_hash,
+      s.witness_digest,
+    ),
+    subtree_hash: s.subtree_hash,
+    witness_digest: s.witness_digest,
+  ),
+);
 
-local emit_site_mutants(acc: [Mutant], s: AstMutSite) -> [Mutant] = {
-    local op = s.op_kind;
-    if op >= 1 && op <= 6 {
-        // H1: strictness neighbor (`<` <-> `<=`, `>` <-> `>=`, `==` <-> `!=`)
-        local h1_code = if (op mod 2) == 1 { op + 1 } else { op - 1 };
-        local m1 = push_mut(acc, s, 1, h1_code);
-        if op <= 4 && s.is_int && !s.rhs_is_lit {
-            // H2: integer bound shift ±1
-            push_mut(m1, s, 2, 100 + op)
-        } else if op <= 4 && !s.is_int {
-            // H3: non-int reversed comparison (`<` <-> `>`, `<=` <-> `>=`)
-            local rev = if op <= 2 { op + 2 } else { op - 2 };
-            push_mut(m1, s, 3, rev)
-        } else {
-            m1
-        }
-    } else if op == 7 {
-        // H4: inline literal ±1 (strictly exempting declared constants!)
-        if s.is_declared_const {
-            acc
-        } else {
-            push_mut(push_mut(acc, s, 4, 401), s, 4, 402)
-        }
-    } else if op == 8 {
-        // H5: remove written unary `-`
-        push_mut(acc, s, 5, 501)
-    } else if op == 9 {
-        // H6: insert unary negation at arithmetic root (exempting under unary `-` or binary `-` root)
-        if s.is_under_neg || s.root_is_binary_sub { acc } else { push_mut(acc, s, 6, 601) }
-    } else if op == 10 || op == 11 {
-        // H7: `&&` <-> `||`, drop lhs, drop rhs, negate lhs/rhs unless already negated
-        local sw = if op == 10 { 11 } else { 10 };
-        local m1 = push_mut(acc, s, 7, sw);
-        local m2 = push_mut(push_mut(m1, s, 7, 701), s, 7, 702);
-        local m3 = if s.lhs_negated { m2 } else { push_mut(m2, s, 7, 703) };
-        if s.rhs_negated { m3 } else { push_mut(m3, s, 7, 704) }
-    } else if op == 12 {
-        // H8: remove written `!`
-        push_mut(acc, s, 8, 801)
-    } else if op == 13 {
-        // H9: `if c { a } else { b }` -> `a`, `b`, `!c` (unless `c` is already `!`)
-        local m1 = push_mut(push_mut(acc, s, 9, 901), s, 9, 902);
-        if s.cond_negated { m1 } else { push_mut(m1, s, 9, 903) }
-    } else if op >= 14 && op <= 21 {
-        // H10 (`+` <-> `-`, `*` <-> `/`, `div` <-> `mod`) + H11 (non-commutative operand swap)
-        local m1 = if op == 14 {
-            push_mut(acc, s, 10, 15)
-        } else if op == 15 {
-            push_mut(acc, s, 10, 14)
-        } else if op == 16 {
-            push_mut(acc, s, 10, 17)
-        } else if op == 17 {
-            push_mut(acc, s, 10, 16)
-        } else if op == 18 {
-            push_mut(acc, s, 10, 19)
-        } else if op == 19 {
-            push_mut(acc, s, 10, 18)
-        } else {
-            acc
-        };
-        if op == 15 || op == 17 || op == 18 || op == 19 || op == 20 || op == 21 {
-            push_mut(m1, s, 11, 1100 + op)
-        } else {
-            m1
-        }
-    } else if op == 22 || op == 23 {
-        // H12: range `..<` <-> `..=`
-        push_mut(acc, s, 12, if op == 22 { 23 } else { 22 })
-    } else if op == 24 {
-        // H13: drop `match` arm guard
-        push_mut(acc, s, 13, 1301)
-    } else {
-        acc
-    }
-};
+local emit_site_mutants(acc: [Mutant], s: AstMutSite) -> [Mutant] {
+  op = s.op_kind;
+  if op >= 1 && op <= 6 {
+    // H1: strictness neighbor (`<` <-> `<=`, `>` <-> `>=`, `==` <-> `!=`)
+    h1_code = if op mod 2 == 1 then op + 1 else op - 1;
+    m1 = push_mut(acc, s, 1, h1_code);
+    if op <= 4 && s.is_int && !s.rhs_is_lit {
+      // H2: integer bound shift ±1
+      push_mut(m1, s, 2, 100 + op)
+    } else if op <= 4 && !s.is_int {
+      // H3: non-int reversed comparison (`<` <-> `>`, `<=` <-> `>=`)
+      rev = if op <= 2 then op + 2 else op - 2;
+      push_mut(m1, s, 3, rev)
+    } else { m1 }
+  } else if op == 7 {
+    // H4: inline literal ±1 (strictly exempting declared constants!)
+    if s.is_declared_const then acc else push_mut(push_mut(acc, s, 4, 401), s, 4, 402)
+  } else if op == 8 {
+    // H5: remove written unary `-`
+    push_mut(acc, s, 5, 501)
+  } else if op == 9 {
+    // H6: insert unary negation at arithmetic root (exempting under unary `-` or binary `-` root)
+    if s.is_under_neg || s.root_is_binary_sub then acc else push_mut(acc, s, 6, 601)
+  } else if op == 10 || op == 11 {
+    // H7: `&&` <-> `||`, drop lhs, drop rhs, negate lhs/rhs unless already negated
+    sw = if op == 10 then 11 else 10;
+    m1 = push_mut(acc, s, 7, sw);
+    m2 = push_mut(push_mut(m1, s, 7, 701), s, 7, 702);
+    m3 = if s.lhs_negated then m2 else push_mut(m2, s, 7, 703);
+    if s.rhs_negated then m3 else push_mut(m3, s, 7, 704)
+  } else if op == 12 {
+    // H8: remove written `!`
+    push_mut(acc, s, 8, 801)
+  } else if op == 13 {
+    // H9: `if c { a } else { b }` -> `a`, `b`, `!c` (unless `c` is already `!`)
+    m1 = push_mut(push_mut(acc, s, 9, 901), s, 9, 902);
+    if s.cond_negated then m1 else push_mut(m1, s, 9, 903)
+  } else if op >= 14 && op <= 21 {
+    // H10 (`+` <-> `-`, `*` <-> `/`, `div` <-> `mod`) + H11 (non-commutative operand swap)
+    m1 = if op == 14 { push_mut(acc, s, 10, 15) } else if op == 15 { push_mut(acc, s, 10, 14) } else if op
+      == 16 { push_mut(acc, s, 10, 17) } else if op == 17 { push_mut(acc, s, 10, 16) } else if op == 18 {
+      push_mut(acc, s, 10, 19)
+    } else if op == 19 { push_mut(acc, s, 10, 18) } else { acc };
+    if op == 15 || op == 17 || op == 18 || op == 19 || op == 20 || op == 21 then push_mut(
+      m1,
+      s,
+      11,
+      1100 + op,
+    ) else m1
+  } else if op == 22 || op == 23 {
+    // H12: range `..<` <-> `..=`
+    push_mut(acc, s, 12, if op == 22 then 23 else 22)
+  } else if op == 24 {
+    // H13: drop `match` arm guard
+    push_mut(acc, s, 13, 1301)
+  } else { acc }
+}
 
 /// Generates deterministic single-site H1-H13 mutants in O(N), skipping law clauses unless requested.
 mutate_generate(sites: [AstMutSite], include_laws: bool) -> [Mutant] = loop {
-    initial i = 0;
-    initial acc = empty_mutants();
-    while i < sites.len;
-    local s = sites[i] else #outOfBounds -> dummy_mut_site();
-    acc' = if s.is_law_clause && !include_laws { acc } else { emit_site_mutants(acc, s) };
-    i' = i + 1;
+  initial .i = 0;
+  initial .acc = empty_mutants();
+  while i < sites.len;
+  s = sites[i] else #outOfBounds -> dummy_mut_site();
+  acc' = if s.is_law_clause && !include_laws then acc else emit_site_mutants(acc, s);
+  i' = i + 1;
 }.acc;
 
 /// Aggregates mutant outcomes in O(S + M) using a map of `suppressed_hashes` and exact basis-point scoring.
 mutate_score(
-    mutants: [Mutant],
-    outcomes: [MutantOutcome],
-    suppressed_hashes: [int],
-    min_score_bps: int,
-) -> MutateReport | #invalidMutateInput =
-    if min_score_bps < 0 || min_score_bps > 10000 || mutants.len != outcomes.len {
-        #invalidMutateInput
-    } else {
-        local sup_map = loop {
-            initial i = 0;
-            initial m: int ->? bool = Map();
-            while i < suppressed_hashes.len;
-            local h = suppressed_hashes[i] else #outOfBounds -> 0;
-            m' = m.set(h, true);
-            i' = i + 1;
-        }.m;
-        local st = loop {
-            initial i = 0;
-            initial kt = 0;
-            initial kl = 0;
-            initial surv = 0;
-            initial supp = 0;
-            initial eqs = 0;
-            initial ill = 0;
-            while i < mutants.len;
-            local m = mutants[i] else #outOfBounds -> dummy_mutant();
-            local out = outcomes[i] else #outOfBounds -> #illTypedSkipped;
-            local is_sup = match sup_map.get(m.suppression_hash) { #notFound -> false, v -> v };
-            local tag = match out {
-                #killedByTest -> 1,
-                #killedByLaw -> 2,
-                #survived -> if is_sup { 4 } else { 3 },
-                #equivSkipped -> 5,
-                #illTypedSkipped -> 6,
-            };
-            kt' = if tag == 1 { kt + 1 } else { kt };
-            kl' = if tag == 2 { kl + 1 } else { kl };
-            surv' = if tag == 3 { surv + 1 } else { surv };
-            supp' = if tag == 4 { supp + 1 } else { supp };
-            eqs' = if tag == 5 { eqs + 1 } else { eqs };
-            ill' = if tag == 6 { ill + 1 } else { ill };
-            i' = i + 1;
-        };
-        local killed = st.kt + st.kl;
-        local effective = killed + st.surv;
-        MutateReport(
-            total_generated: mutants.len,
-            killed_by_test: st.kt,
-            killed_by_law: st.kl,
-            survived: st.surv,
-            suppressed: st.supp,
-            equiv_skipped: st.eqs,
-            ill_typed_skipped: st.ill,
-            score_bps: exact_bps(killed, effective),
-            meets_threshold: meets_bps(killed, effective, min_score_bps),
-        )
+  mutants: [Mutant],
+  outcomes: [MutantOutcome],
+  suppressed_hashes: [int],
+  min_score_bps: int,
+) -> MutateReport | #invalidMutateInput = if min_score_bps < 0
+  || min_score_bps > 10000
+  || mutants.len != outcomes.len { #invalidMutateInput } else {
+  sup_map = loop {
+    initial .i = 0;
+    initial .m: int ->? bool = Map();
+    while i < suppressed_hashes.len;
+    h = suppressed_hashes[i] else #outOfBounds -> 0;
+    m' = m.set(h, true);
+    i' = i + 1;
+  }.m;
+  st = loop {
+    initial .i = 0;
+    initial .kt = 0;
+    initial .kl = 0;
+    initial .surv = 0;
+    initial .supp = 0;
+    initial .eqs = 0;
+    initial .ill = 0;
+    while i < mutants.len;
+    m = mutants[i] else #outOfBounds -> dummy_mutant();
+    out = outcomes[i] else #outOfBounds -> #illTypedSkipped;
+    is_sup = match sup_map.get(m.suppression_hash) { #notFound -> false, v -> v };
+    tag = match out {
+      #killedByTest -> 1,
+      #killedByLaw -> 2,
+      #survived -> if is_sup then 4 else 3,
+      #equivSkipped -> 5,
+      #illTypedSkipped -> 6,
     };
+    kt' = if tag == 1 then kt + 1 else kt;
+    kl' = if tag == 2 then kl + 1 else kl;
+    surv' = if tag == 3 then surv + 1 else surv;
+    supp' = if tag == 4 then supp + 1 else supp;
+    eqs' = if tag == 5 then eqs + 1 else eqs;
+    ill' = if tag == 6 then ill + 1 else ill;
+    i' = i + 1;
+  };
+  killed = st.kt + st.kl;
+  effective = killed + st.surv;
+  MutateReport(
+    total_generated: mutants.len,
+    killed_by_test: st.kt,
+    killed_by_law: st.kl,
+    survived: st.surv,
+    suppressed: st.supp,
+    equiv_skipped: st.eqs,
+    ill_typed_skipped: st.ill,
+    score_bps: exact_bps(killed, effective),
+    meets_threshold: meets_bps(killed, effective, min_score_bps),
+  )
+};

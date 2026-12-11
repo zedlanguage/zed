@@ -28,7 +28,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, compile_source};
+use zed_driver::{CompileConfig, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -71,10 +71,10 @@ bench_build_tl(n: int) -> TlTimeline = tl_build_fixture_timeline(n);
 bench_seek_o1(tl: TlTimeline, tick: int) -> int = tl_seek_checkpoint_o1(tl, tick);
 
 bench_timeline_and_replay(n_ticks: int) -> int = {
-    local empty_b: [int] = [];
-    local evs = loop {
+    empty_b: [int] = [];
+    evs = loop {
         initial t = 0;
-        initial out: [TlPortEvent] = [];
+        initial .out: [TlPortEvent] = [];
         while t < n_ticks;
         out' = out.push(TlPortEvent(
             tag: tl_tag_clock(), path: empty_b, has_payload: false, payload: empty_b,
@@ -82,10 +82,10 @@ bench_timeline_and_replay(n_ticks: int) -> int = {
         ));
         t' = t + 1;
     }.out;
-    local wire = tl_encode_zedrlog1(evs);
-    local dec = tl_decode_zedrlog1(wire);
-    local tl = tl_build_fixture_timeline(n_ticks);
-    local rep_sum = bench_replay_continue_linear(n_ticks);
+    wire = tl_encode_zedrlog1(evs);
+    dec = tl_decode_zedrlog1(wire);
+    tl = tl_build_fixture_timeline(n_ticks);
+    rep_sum = bench_replay_continue_linear(n_ticks);
     if dec.ok && dec.events.len == n_ticks && rep_sum > 0 {
         tl.tick_count + wire.len + rep_sum
     } else {
@@ -119,7 +119,12 @@ fn compile_harness() -> Result<CompiledHarness, Box<dyn Error>> {
     let prov_src = fs::read_to_string(root.join("zed/tooling/live_debug/provenance.zed"))?;
     let nan_src = fs::read_to_string(root.join("zed/tooling/live_debug/nan_origin.zed"))?;
     let src = format!("{tl_src}\n\n{re_src}\n\n{prov_src}\n\n{nan_src}\n\n{BENCH_WRAPPERS}\n");
-    let mut unit = compile_source("r9_live_debug_bench.zed", &src, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        "r9_live_debug_bench.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",
