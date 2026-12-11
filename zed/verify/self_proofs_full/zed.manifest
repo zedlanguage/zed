@@ -1,0 +1,5 @@
+// Pure package manifest for machine-checked self-proofs & ABC binary certificate
+// verifier (`zed/verify/self_proofs_full/`). Zero ambient capabilities (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

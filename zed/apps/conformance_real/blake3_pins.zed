@@ -1,0 +1,412 @@
+//! Bit-exact pure-Zed BLAKE3-256, framed `Domain::Source` package byte-tree hashing (matching
+//! `zed_resolve::hash_package_byte_entries` bit-for-bit), and hex codecs
+//! (`zed/apps/conformance_real/blake3_pins.zed`, `PortCaps = []`).
+
+/// Package byte-tree entry kind (`0` = regular file, `1` = symlink).
+type EntryKind = int[0..=1];
+
+/// One file or symlink entry inside a dependency package directory.
+struct PkgByteEntry { rel_path: [int], kind: EntryKind, content: [int] }
+
+/// Bounds-checked integer read defaulting to `0`.
+bp_get(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+/// Bounds-checked `RC=1` in-place integer array update (`O(1)` Perceus reuse).
+bp_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Masks [x] to unsigned 32-bit range `0..=0xFFFF_FFFF`.
+local u32(x: int) -> int = bitAnd(x, 0xFFFF_FFFF);
+
+/// Modular 32-bit addition.
+local add32(a: int, b: int) -> int = u32(a + b);
+
+/// 32-bit right rotation by [r] in `0..=31`.
+local rotr32(x: int, r: int[0..=31]) -> int {
+  u = u32(x);
+  u32(bitOr(shr(u, r), shl(u, 32 - r)))
+}
+
+/// Standard BLAKE3 initialization vector (8 words).
+local b3_iv() -> [int] = [
+  0x6A09_E667,
+  0xBB67_AE85,
+  0x3C6E_F372,
+  0xA54F_F53A,
+  0x510E_527F,
+  0x9B05_688C,
+  0x1F83_D9AB,
+  0x5BE0_CD19,
+];
+
+/// Flat 16-word internal BLAKE3 state preventing per-round array allocation/copying.
+local struct B3State {
+  s0: int,
+  s1: int,
+  s2: int,
+  s3: int,
+  s4: int,
+  s5: int,
+  s6: int,
+  s7: int,
+  s8: int,
+  s9: int,
+  s10: int,
+  s11: int,
+  s12: int,
+  s13: int,
+  s14: int,
+  s15: int,
+}
+
+/// Quarter-round result tuple.
+local struct B3Quad { a: int, b: int, c: int, d: int }
+
+/// BLAKE3 quarter-round `G(a, b, c, d, mx, my)`.
+local b3_g(a: int, b: int, c: int, d: int, mx: int, my: int) -> B3Quad {
+  a1 = add32(add32(a, b), mx);
+  d1 = rotr32(bitXor(d, a1), 16);
+  c1 = add32(c, d1);
+  b1 = rotr32(bitXor(b, c1), 12);
+  a2 = add32(add32(a1, b1), my);
+  d2 = rotr32(bitXor(d1, a2), 8);
+  c2 = add32(c1, d2);
+  b2 = rotr32(bitXor(b1, c2), 7);
+  B3Quad(a: a2, b: b2, c: c2, d: d2)
+}
+
+/// Full BLAKE3 column + diagonal round over [st] and 16-word message block [m].
+local b3_round(st: B3State, m: [int]) -> B3State {
+  q0 = b3_g(st.s0, st.s4, st.s8, st.s12, bp_get(m, 0), bp_get(m, 1));
+  q1 = b3_g(st.s1, st.s5, st.s9, st.s13, bp_get(m, 2), bp_get(m, 3));
+  q2 = b3_g(st.s2, st.s6, st.s10, st.s14, bp_get(m, 4), bp_get(m, 5));
+  q3 = b3_g(st.s3, st.s7, st.s11, st.s15, bp_get(m, 6), bp_get(m, 7));
+  d0 = b3_g(q0.a, q1.b, q2.c, q3.d, bp_get(m, 8), bp_get(m, 9));
+  d1 = b3_g(q1.a, q2.b, q3.c, q0.d, bp_get(m, 10), bp_get(m, 11));
+  d2 = b3_g(q2.a, q3.b, q0.c, q1.d, bp_get(m, 12), bp_get(m, 13));
+  d3 = b3_g(q3.a, q0.b, q1.c, q2.d, bp_get(m, 14), bp_get(m, 15));
+  B3State(
+    s0: d0.a,
+    s1: d1.a,
+    s2: d2.a,
+    s3: d3.a,
+    s4: d3.b,
+    s5: d0.b,
+    s6: d1.b,
+    s7: d2.b,
+    s8: d2.c,
+    s9: d3.c,
+    s10: d0.c,
+    s11: d1.c,
+    s12: d1.d,
+    s13: d2.d,
+    s14: d3.d,
+    s15: d0.d,
+  )
+}
+
+/// BLAKE3 message-word schedule permutation.
+local b3_perm(m: [int]) -> [int] = [
+  bp_get(m, 2),
+  bp_get(m, 6),
+  bp_get(m, 3),
+  bp_get(m, 10),
+  bp_get(m, 7),
+  bp_get(m, 0),
+  bp_get(m, 4),
+  bp_get(m, 13),
+  bp_get(m, 1),
+  bp_get(m, 11),
+  bp_get(m, 12),
+  bp_get(m, 5),
+  bp_get(m, 9),
+  bp_get(m, 14),
+  bp_get(m, 15),
+  bp_get(m, 8),
+];
+
+/// Runs 7-round BLAKE3 compression returning 8 chaining/root words.
+local b3_compress8(cv: [int], m: [int], ctr: int, blen: int, flags: int) -> [int] {
+  iv = b3_iv();
+  st0 = B3State(
+    s0: bp_get(cv, 0),
+    s1: bp_get(cv, 1),
+    s2: bp_get(cv, 2),
+    s3: bp_get(cv, 3),
+    s4: bp_get(cv, 4),
+    s5: bp_get(cv, 5),
+    s6: bp_get(cv, 6),
+    s7: bp_get(cv, 7),
+    s8: bp_get(iv, 0),
+    s9: bp_get(iv, 1),
+    s10: bp_get(iv, 2),
+    s11: bp_get(iv, 3),
+    s12: u32(ctr),
+    s13: u32(shr(ctr, 32)),
+    s14: u32(blen),
+    s15: u32(flags),
+  );
+  f = loop r {
+    initial .st = st0;
+    initial mw = m;
+    while r < 7;
+    st' = b3_round(st, mw);
+    if r < 6 {
+      mw' = b3_perm(mw);
+    };
+  }.st;
+  [
+    u32(bitXor(f.s0, f.s8)),
+    u32(bitXor(f.s1, f.s9)),
+    u32(bitXor(f.s2, f.s10)),
+    u32(bitXor(f.s3, f.s11)),
+    u32(bitXor(f.s4, f.s12)),
+    u32(bitXor(f.s5, f.s13)),
+    u32(bitXor(f.s6, f.s14)),
+    u32(bitXor(f.s7, f.s15)),
+  ]
+}
+
+/// Loads up to 64 bytes from `msg[start..end_pos]` into 16 little-endian words.
+local b3_words(msg: [int], start: int, end_pos: int) -> [int] = for w in 0..<16 {
+  base = start + w * 4;
+  b0 = if base < end_pos then bitAnd(bp_get(msg, base), 255) else 0;
+  b1 = if base + 1 < end_pos then bitAnd(bp_get(msg, base + 1), 255) else 0;
+  b2 = if base + 2 < end_pos then bitAnd(bp_get(msg, base + 2), 255) else 0;
+  b3 = if base + 3 < end_pos then bitAnd(bp_get(msg, base + 3), 255) else 0;
+  bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+};
+
+/// Compresses one `<= 1024`-byte BLAKE3 leaf chunk.
+local b3_chunk(
+  msg: [int],
+  start: int,
+  end_pos: int,
+  idx: int,
+  key_cv: [int],
+  base_flags: int,
+  is_root: bool,
+) -> [int] {
+  clen = end_pos - start;
+  n_blk = if clen == 0 then 1 else (clen + 63) div 64;
+  loop b {
+    initial .cv = key_cv;
+    while b < n_blk;
+    bs = start + b * 64;
+    be = if bs + 64 < end_pos then bs + 64 else end_pos;
+    f0 = if b == 0 then 1 else 0;
+    f1 = if b + 1 == n_blk then 2 else 0;
+    f2 = if is_root && b + 1 == n_blk then 8 else 0;
+    cv' = b3_compress8(cv, b3_words(msg, bs, be), idx, be - bs, bitOr(base_flags, bitOr(bitOr(f0, f1), f2)));
+  }.cv
+}
+
+/// Packs two 8-word CVs into one 16-word Merkle parent block.
+local b3_pair(l: [int], r: [int]) -> [int] = for i in 0..<16 {
+  if i < 8 then bp_get(l, i) else bp_get(r, i - 8)
+};
+
+/// Stores 8-word CV at [depth] in flat Merkle stack [stack].
+local b3_push(stack: [int], depth: int, cv: [int]) -> [int] = loop i {
+  initial .st = stack;
+  while i < 8;
+  pos = depth * 8 + i;
+  st' = if pos < st.len then bp_set(st, pos, bp_get(cv, i)) else st.push(bp_get(cv, i));
+}.st;
+
+/// Reads 8-word CV from [depth] in flat Merkle stack [stack].
+local b3_pop_cv(stack: [int], depth: int) -> [int] = for i in 0..<8 { bp_get(stack, depth * 8 + i) };
+
+/// Converts 8 little-endian 32-bit words into 32 digest bytes.
+local words_le_bytes(words: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < 8;
+  w = bp_get(words, i);
+  out' = out
+    .push(bitAnd(w, 255))
+    .push(bitAnd(shr(w, 8), 255))
+    .push(bitAnd(shr(w, 16), 255))
+    .push(bitAnd(shr(w, 24), 255));
+}.out;
+
+/// Computes BLAKE3-256 8-word output under [key_cv] and [base_flags] in `O(n)` time.
+local b3_hash_words(msg: [int], key_cv: [int], base_flags: int) -> [int] {
+  n = msg.len;
+  if n <= 1024 { b3_chunk(msg, 0, n, 0, key_cv, base_flags, true) } else {
+    n_ch = (n + 1023) div 1024;
+    st = loop c {
+      initial .stack: [int] = [];
+      initial .depth = 0;
+      initial .last_cv = key_cv;
+      while c < n_ch;
+      cs = c * 1024;
+      ce = if cs + 1024 < n then cs + 1024 else n;
+      cv0 = b3_chunk(msg, cs, ce, c, key_cv, base_flags, false);
+      if c + 1 == n_ch {
+        last_cv' = cv0;
+      } else {
+        m = loop {
+          initial .cur = cv0;
+          initial .t = c + 1;
+          initial .d = depth;
+          while bitAnd(t, 1) == 0 && d > 0;
+          cur' = b3_compress8(key_cv, b3_pair(b3_pop_cv(stack, d - 1), cur), 0, 64, bitOr(base_flags, 4));
+          t' = shr(t, 1);
+          d' = d - 1;
+        };
+        stack' = b3_push(stack, m.d, m.cur);
+        depth' = m.d + 1;
+      };
+    };
+    loop {
+      initial .cur = st.last_cv;
+      initial .d = st.depth;
+      while d > 0;
+      f = if d == 1 then bitOr(base_flags, 12) else bitOr(base_flags, 4);
+      cur' = b3_compress8(key_cv, b3_pair(b3_pop_cv(st.stack, d - 1), cur), 0, 64, f);
+      d' = d - 1;
+    }.cur
+  }
+}
+
+/// Computes standard BLAKE3-256 (32 bytes) over [msg] in `O(msg.len)` time.
+bp_blake3(msg: [int]) -> [int] = words_le_bytes(b3_hash_words(msg, b3_iv(), 0));
+
+/// Computes BLAKE3-256 `derive_key` digest (32 bytes) for [context] and [material].
+bp_blake3_derive_key(context: [int], material: [int]) -> [int] {
+  ctx_cv = b3_hash_words(context, b3_iv(), 32);
+  words_le_bytes(b3_hash_words(material, ctx_cv, 64))
+}
+
+/// Lexicographical comparison of byte arrays [a] and [b] (`-1`, `0`, `1`).
+bp_bytes_cmp(a: [int], b: [int]) -> int {
+  lim = if a.len < b.len then a.len else b.len;
+  diff = loop i {
+    initial .res = 0;
+    while i < lim && res == 0;
+    x = bp_get(a, i);
+    y = bp_get(b, i);
+    if x < y {
+      res' = -1;
+    } else if x > y {
+      res' = 1;
+    };
+  }.res;
+  if diff != 0 then diff else if a.len < b.len then -1 else if a.len > b.len then 1 else 0
+}
+
+/// Exact equality of byte arrays [a] and [b].
+bp_bytes_eq(a: [int], b: [int]) -> bool = bp_bytes_cmp(a, b) == 0;
+
+/// Maps nibble `n` in `0..=15` to its lowercase ASCII hex byte (`'0'..'9'` or `'a'..'f'`).
+bp_nibble_ascii(n: int[0..=15]) -> int = if n < 10 then 48 + n else 87 + n;
+
+/// Encodes a 32-byte digest into 64 lowercase ASCII hex bytes.
+bp_digest_to_hex64(d: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < 32;
+  b = bitAnd(bp_get(d, i), 255);
+  out' = out.push(bp_nibble_ascii(shr(b, 4))).push(bp_nibble_ascii(bitAnd(b, 15)));
+}.out;
+
+/// Extracts the canonical 8-character lowercase ASCII hex prefix `<hash8>` of digest [d].
+bp_digest_prefix8(d: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < 4;
+  b = bitAnd(bp_get(d, i), 255);
+  out' = out.push(bp_nibble_ascii(shr(b, 4))).push(bp_nibble_ascii(bitAnd(b, 15)));
+}.out;
+
+/// Appends little-endian 64-bit unsigned integer [v] to [buf].
+local push_le64(buf: [int], v: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < 8;
+  out' = out.push(bitAnd(shr(v, i * 8), 255));
+}.out;
+
+/// Compares two [PkgByteEntry] values canonically by `(rel_path, kind, content)`.
+local cmp_entry(a: PkgByteEntry, b: PkgByteEntry) -> int {
+  c1 = bp_bytes_cmp(a.rel_path, b.rel_path);
+  if c1 != 0 { c1 } else if a.kind < b.kind { -1 } else if a.kind > b.kind { 1 } else {
+    bp_bytes_cmp(a.content, b.content)
+  }
+}
+
+/// Iterative bottom-up `O(N log N)` merge sort returning sorted entry indices.
+local sort_entry_indices(entries: [PkgByteEntry]) -> [int] {
+  n = entries.len;
+  def_e = PkgByteEntry(rel_path: [], kind: 0, content: []);
+  init_ord = for i in 0..<n { i };
+  loop {
+    initial width = 1;
+    initial .ord = init_ord;
+    while width < n;
+    nxt = loop {
+      initial left = 0;
+      initial .dst: [int] = [];
+      while left < n;
+      mid = if left + width < n then left + width else n;
+      right = if left + width * 2 < n then left + width * 2 else n;
+      merged = loop {
+        initial i = left;
+        initial j = mid;
+        initial .out = dst;
+        while i < mid || j < right;
+        if i < mid && j < right {
+          ei = entries[bp_get(ord, i)] else #outOfBounds -> def_e;
+          ej = entries[bp_get(ord, j)] else #outOfBounds -> def_e;
+          if cmp_entry(ei, ej) <= 0 {
+            out' = out.push(bp_get(ord, i));
+            i' = i + 1;
+          } else {
+            out' = out.push(bp_get(ord, j));
+            j' = j + 1;
+          };
+        } else if i < mid {
+          out' = out.push(bp_get(ord, i));
+          i' = i + 1;
+        } else {
+          out' = out.push(bp_get(ord, j));
+          j' = j + 1;
+        };
+      }.out;
+      dst' = merged;
+      left' = right;
+    }.dst;
+    ord' = nxt;
+    width' = width * 2;
+  }.ord
+}
+
+/// Computes canonical framed `Domain::Source` BLAKE3-256 package byte-tree digest matching
+/// `zed_resolve::hash_package_byte_entries` bit-for-bit in `O(b + f log f)` time.
+bp_hash_pkg_entries(entries: [PkgByteEntry]) -> [int] {
+  ord = sort_entry_indices(entries);
+  empty_bs: [int] = [];
+  def_e = PkgByteEntry(rel_path: empty_bs, kind: 0, content: empty_bs);
+  // `write_tag(0xB1)` -> `[0x01, 0xB1]`; `write_u64(n)` -> `[0x05, le64(n)]`.
+  hdr = push_le64([0x01, 0xB1, 0x05], ord.len);
+  payload = loop i {
+    initial .buf = hdr;
+    while i < ord.len;
+    e: PkgByteEntry = entries[bp_get(ord, i)] else #outOfBounds -> def_e;
+    // `write_u8(kind)` (`0x03`), `write_str(rel_path)` (`0x0A`), `write_bytes(content)` (`0x09`).
+    b1 = buf.push(0x03).push(e.kind);
+    b2 = push_le64(b1.push(0x0A), e.rel_path.len).concat(e.rel_path);
+    buf' = push_le64(b2.push(0x09), e.content.len).concat(e.content);
+  }.buf;
+  // `Domain::Source.as_str()` = `"zed.domain.source.v1"`.
+  ctx = [122, 101, 100, 46, 100, 111, 109, 97, 105, 110, 46, 115, 111, 117, 114, 99, 101, 46, 118, 49];
+  bp_blake3_derive_key(ctx, payload)
+}
+
+/// Self-check verifying empty BLAKE3-256 vector and order-invariant package byte-tree hashing.
+main() -> int {
+  b3 = bp_blake3([]);
+  e1 = PkgByteEntry(rel_path: [97, 46, 122], kind: 0, content: [1, 2]);
+  e2 = PkgByteEntry(rel_path: [98, 46, 122], kind: 0, content: [3, 4]);
+  h12 = bp_hash_pkg_entries([e1, e2]);
+  h21 = bp_hash_pkg_entries([e2, e1]);
+  if bp_get(b3, 0) == 0xAF && bp_get(b3, 31) == 0x62 && bp_bytes_eq(h12, h21) then 202 else 0
+}

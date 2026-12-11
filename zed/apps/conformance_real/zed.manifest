@@ -1,0 +1,5 @@
+// Pure package manifest for real corpus conformance & hash-scoped diamond `zed.pins`
+// (`zed/apps/conformance_real/`). Zero ambient capabilities (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

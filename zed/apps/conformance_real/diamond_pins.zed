@@ -1,0 +1,435 @@
+//! Complete hash-scoped diamond transitive dependency pin resolver supporting `bytes <hex> <pkg>@<hash8>`
+//! (`zed/apps/conformance_real/diamond_pins.zed`, `PortCaps = []`).
+//!
+//! Certifies coexisting pure transitive dependencies (`pkg@aaaaaaaa` and `pkg@bbbbbbbb`) in one diamond graph
+//! in `O((V + E) + N log N)` time, provides an `O(1)` zero-allocation pin lookup index, and fails closed on
+//! hash mismatch, `<hash8>` qualifier mismatch, 8-hex prefix collision, ambient-capability diamond conflict,
+//! or cyclic pin dependency graph.
+
+import blake3_pins.{
+  PkgByteEntry,
+  bp_bytes_cmp,
+  bp_bytes_eq,
+  bp_digest_prefix8,
+  bp_get,
+  bp_hash_pkg_entries,
+  bp_set,
+};
+
+import pin_parse.{
+  DepEdge,
+  DiamondReject,
+  PinRecord,
+  check_pin_graph_acyclic,
+  emit_canonical_pins,
+  parse_zed_pins,
+  sort_pin_records,
+};
+
+/// One dependency package node in a transitive diamond graph.
+struct DepNode { node_id: int, pkg_name: [int], digest: [int], is_pure: bool }
+
+/// Open-addressed power-of-2 hash table supporting `O(1)` zero-allocation pin lookups.
+struct DiamondPinTable { key_hi: [int], key_lo: [int], slot_idx: [int], cap: int[16..=1048576] }
+
+/// Certified resolution summary emitted on `#certified`.
+struct DiamondCertified {
+  resolved_count: int,
+  coexisting_packages: int,
+  coexisting_nodes: int,
+  pin_count: int,
+}
+
+/// Final verdict of [resolve_diamond_graph].
+type DiamondVerdict = #certified(DiamondCertified) | #declined(DiamondReject);
+
+/// Checks sorted [pins] for duplicate keys or 8-hex prefix collisions in `O(P)` time.
+local check_sorted_pins_unique(pins: [PinRecord]) -> #ok | #err(DiamondReject) {
+  empty_bs: [int] = [];
+  def_p = PinRecord(pkg_name: empty_bs, hash8: empty_bs, has_qualifier: false, digest: empty_bs);
+  loop i {
+    initial .err: #ok | #err(DiamondReject) = #ok;
+    while i + 1 < pins.len && match err { #ok -> true, _ -> false };
+    a: PinRecord = pins[i] else #outOfBounds -> def_p;
+    b: PinRecord = pins[i + 1] else #outOfBounds -> def_p;
+    if bp_bytes_eq(a.pkg_name, b.pkg_name) && bp_bytes_eq(a.hash8, b.hash8) {
+      err' = if bp_bytes_eq(a.digest, b.digest) { #err(#duplicatePinKey(i + 1)) } else {
+        #err(#prefixCollision(i + 1))
+      };
+    };
+  }.err
+}
+
+/// Compares two [DepNode]s canonically by `(pkg_name, digest_prefix8, digest)`.
+local cmp_dep_node(a: DepNode, b: DepNode) -> int {
+  c1 = bp_bytes_cmp(a.pkg_name, b.pkg_name);
+  if c1 != 0 { c1 } else {
+    c2 = bp_bytes_cmp(bp_digest_prefix8(a.digest), bp_digest_prefix8(b.digest));
+    if c2 != 0 then c2 else bp_bytes_cmp(a.digest, b.digest)
+  }
+}
+
+/// Iterative bottom-up `O(N log N)` merge sort for [DepNode] arrays.
+local sort_dep_nodes(nodes: [DepNode]) -> [DepNode] {
+  n = nodes.len;
+  empty_bs: [int] = [];
+  def_n = DepNode(node_id: -1, pkg_name: empty_bs, digest: empty_bs, is_pure: true);
+  loop {
+    initial width = 1;
+    initial .cur = nodes;
+    while width < n;
+    nxt = loop {
+      initial left = 0;
+      initial .dst: [DepNode] = [];
+      while left < n;
+      mid = if left + width < n then left + width else n;
+      right = if left + width * 2 < n then left + width * 2 else n;
+      merged = loop {
+        initial i = left;
+        initial j = mid;
+        initial .out = dst;
+        while i < mid || j < right;
+        if i < mid && j < right {
+          ni: DepNode = cur[i] else #outOfBounds -> def_n;
+          nj: DepNode = cur[j] else #outOfBounds -> def_n;
+          if cmp_dep_node(ni, nj) <= 0 {
+            out' = out.push(ni);
+            i' = i + 1;
+          } else {
+            out' = out.push(nj);
+            j' = j + 1;
+          };
+        } else if i < mid {
+          ni: DepNode = cur[i] else #outOfBounds -> def_n;
+          out' = out.push(ni);
+          i' = i + 1;
+        } else {
+          nj: DepNode = cur[j] else #outOfBounds -> def_n;
+          out' = out.push(nj);
+          j' = j + 1;
+        };
+      }.out;
+      dst' = merged;
+      left' = right;
+    }.dst;
+    cur' = nxt;
+    width' = width * 2;
+  }.cur
+}
+
+/// Binary-searches sorted [pins] for `(pkg_name, hash8)` in `O(log P)` time, returning index or `-1`.
+local find_pin_binary(pins: [PinRecord], pkg_name: [int], hash8: [int]) -> int {
+  empty_bs: [int] = [];
+  def_p = PinRecord(pkg_name: empty_bs, hash8: empty_bs, has_qualifier: false, digest: empty_bs);
+  loop {
+    initial lo = 0;
+    initial hi = pins.len;
+    initial .found = -1;
+    while lo < hi && found < 0;
+    mid = lo + (hi - lo) div 2;
+    p: PinRecord = pins[mid] else #outOfBounds -> def_p;
+    c1 = bp_bytes_cmp(p.pkg_name, pkg_name);
+    cmp = if c1 != 0 then c1 else bp_bytes_cmp(p.hash8, hash8);
+    if cmp == 0 {
+      found' = mid;
+    } else if cmp < 0 {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.found
+}
+
+/// Checks sorted [nodes] for 8-hex prefix collisions between distinct digests of the same package.
+local check_nodes_no_prefix_collision(nodes: [DepNode]) -> #ok | #err(DiamondReject) {
+  empty_bs: [int] = [];
+  def_n = DepNode(node_id: -1, pkg_name: empty_bs, digest: empty_bs, is_pure: true);
+  loop i {
+    initial .err: #ok | #err(DiamondReject) = #ok;
+    while i + 1 < nodes.len && match err { #ok -> true, _ -> false };
+    a: DepNode = nodes[i] else #outOfBounds -> def_n;
+    b: DepNode = nodes[i + 1] else #outOfBounds -> def_n;
+    if bp_bytes_eq(a.pkg_name, b.pkg_name)
+      && bp_bytes_eq(bp_digest_prefix8(a.digest), bp_digest_prefix8(b.digest))
+      && !bp_bytes_eq(a.digest, b.digest) {
+      err' = #err(#prefixCollision(b.node_id));
+    };
+  }.err
+}
+
+/// Resolves a full diamond dependency graph against [pins] in `O((V + E) + N log N)` time, certifying pure
+/// coexisting `<pkg>@<hash8>` versions and failing closed on every violation.
+resolve_diamond_graph(pins: [PinRecord], nodes: [DepNode], edges: [DepEdge]) -> DiamondVerdict {
+  match check_pin_graph_acyclic(nodes.len, edges) {
+    #err(e) -> #declined(e),
+    #ok -> {
+      sorted_pins = sort_pin_records(pins);
+      match check_sorted_pins_unique(sorted_pins) {
+        #err(e) -> #declined(e),
+        #ok -> {
+          sorted_nodes = sort_dep_nodes(nodes);
+          match check_nodes_no_prefix_collision(sorted_nodes) {
+            #err(e) -> #declined(e),
+            #ok -> resolve_sorted_diamond(sorted_pins, sorted_nodes),
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Verifies pre-sorted, collision-free [sorted_nodes] against [sorted_pins] in `O(N log P)` time.
+local resolve_sorted_diamond(sorted_pins: [PinRecord], sorted_nodes: [DepNode]) -> DiamondVerdict {
+  empty_bs: [int] = [];
+  def_p = PinRecord(pkg_name: empty_bs, hash8: empty_bs, has_qualifier: false, digest: empty_bs);
+  def_n = DepNode(node_id: -1, pkg_name: empty_bs, digest: empty_bs, is_pure: true);
+  st = loop {
+    initial i = 0;
+    initial .coex_pkgs = 0;
+    initial .coex_nodes = 0;
+    initial .err: #ok | #err(DiamondReject) = #ok;
+    while i < sorted_nodes.len && match err { #ok -> true, _ -> false };
+    first: DepNode = sorted_nodes[i] else #outOfBounds -> def_n;
+    grp = loop {
+      initial .j = i;
+      initial .distinct_ver = 0;
+      initial .all_pure = true;
+      initial .prev_dig: [int] = [];
+      initial .g_err: #ok | #err(DiamondReject) = #ok;
+      while j < sorted_nodes.len && match g_err { #ok -> true, _ -> false };
+      cur: DepNode = sorted_nodes[j] else #outOfBounds -> def_n;
+      if !bp_bytes_eq(cur.pkg_name, first.pkg_name) {
+        break;
+      };
+      h8 = bp_digest_prefix8(cur.digest);
+      if !cur.is_pure {
+        all_pure' = false;
+      };
+      pidx = find_pin_binary(sorted_pins, cur.pkg_name, h8);
+      if pidx < 0 {
+        g_err' = #err(#unpinnedDep(cur.node_id));
+      } else {
+        pin: PinRecord = sorted_pins[pidx] else #outOfBounds -> def_p;
+        if !bp_bytes_eq(pin.digest, cur.digest) {
+          g_err' = #err(#digestMismatch(cur.node_id));
+        } else {
+          if distinct_ver == 0 || !bp_bytes_eq(cur.digest, prev_dig) {
+            distinct_ver' = distinct_ver + 1;
+            prev_dig' = cur.digest;
+          };
+          j' = j + 1;
+        };
+      };
+    };
+    match grp.g_err {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      #ok -> {
+        if grp.distinct_ver >= 2 {
+          if !grp.all_pure {
+            err' = #err(#ambientDiamondConflict(first.node_id));
+          } else {
+            coex_pkgs' = coex_pkgs + 1;
+            coex_nodes' = coex_nodes + grp.distinct_ver;
+          };
+        };
+        i' = grp.j;
+      },
+    };
+  };
+  match st.err {
+    #err(e) -> #declined(e),
+    #ok -> #certified(
+      DiamondCertified(
+        resolved_count: sorted_nodes.len,
+        coexisting_packages: st.coex_pkgs,
+        coexisting_nodes: st.coex_nodes,
+        pin_count: sorted_pins.len,
+      ),
+    ),
+  }
+}
+
+/// Computes a deterministic 42-bit FNV-style fingerprint over [bs] for `O(1)` hash-table keying.
+pin_key_fp(bs: [int], seed: int[0..=4398046511103]) -> int[0..=4398046511103] = loop i {
+  initial h: int[0..=4398046511103] = seed;
+  while i < bs.len;
+  h' = bitAnd(bitXor(h, bp_get(bs, i)) * 1000003 + 1469598103, 4398046511103);
+  h
+};
+
+/// Builds a power-of-2 open-addressed [DiamondPinTable] in `O(N)` for `O(1)` zero-alloc lookups.
+build_pin_index_o1(pins: [PinRecord]) -> DiamondPinTable {
+  raw_cap = loop {
+    initial c = 16;
+    while c < pins.len * 4 && c < 1048576;
+    c' = c * 2;
+    c
+  };
+  cap: int[16..=1048576] = if raw_cap < 16 then 16 else if raw_cap > 1048576 then 1048576 else raw_cap;
+  neg1 = for _ in 0..<cap { -1 };
+  zeros = for _ in 0..<cap { 0 };
+  empty_bs: [int] = [];
+  def_p = PinRecord(pkg_name: empty_bs, hash8: empty_bs, has_qualifier: false, digest: empty_bs);
+  st = loop i {
+    initial .khi = zeros;
+    initial .klo = zeros;
+    initial .slots = neg1;
+    while i < pins.len;
+    p: PinRecord = pins[i] else #outOfBounds -> def_p;
+    hi = pin_key_fp(p.pkg_name, 2199023255579);
+    lo = pin_key_fp(p.hash8, 1099511628211);
+    pos = loop {
+      initial idx = (hi + lo) mod cap;
+      while bp_get(slots, idx) != -1;
+      nxt = idx + 1;
+      idx' = if nxt == cap then 0 else nxt;
+      idx
+    };
+    khi' = bp_set(khi, pos, hi);
+    klo' = bp_set(klo, pos, lo);
+    slots' = bp_set(slots, pos, i);
+  };
+  DiamondPinTable(key_hi: st.khi, key_lo: st.klo, slot_idx: st.slots, cap:)
+}
+
+/// Zero-allocation `O(1)` lookup in [tbl] returning matched pin index or `-1`.
+lookup_pin_index_o1(tbl: DiamondPinTable, hi: int[0..=4398046511103], lo: int[0..=4398046511103]) -> int {
+  cap = tbl.cap;
+  slots = tbl.slot_idx;
+  khi = tbl.key_hi;
+  klo = tbl.key_lo;
+  idx0 = (hi + lo) mod cap;
+  s0 = slots[idx0] else #outOfBounds -> -1;
+  if s0 == -1 { -1 } else if (khi[idx0] else #outOfBounds -> 0) == hi
+    && (klo[idx0] else #outOfBounds -> 0) == lo { s0 } else {
+    loop {
+      initial idx = if idx0 + 1 == cap then 0 else idx0 + 1;
+      initial res = -2;
+      while res == -2;
+      s = slots[idx] else #outOfBounds -> -1;
+      if s == -1 {
+        res' = -1;
+      } else if (khi[idx] else #outOfBounds -> 0) == hi && (klo[idx] else #outOfBounds -> 0) == lo {
+        res' = s;
+      } else {
+        nxt = idx + 1;
+        idx' = if nxt == cap then 0 else nxt;
+      };
+      res
+    }
+  }
+}
+
+/// Builds a synthetic `N`-pair pure diamond graph (`2 * n` coexisting `<pkg>@<hash8>` pins).
+build_diamond_bench_pins(n: int) -> [PinRecord] {
+  k = if n < 4 then 4 else n;
+  loop i {
+    initial .out: [PinRecord] = [];
+    while i < k;
+    pkg = [112, 95, 48 + i div 100 mod 10, 48 + i div 10 mod 10, 48 + i mod 10];
+    d1 = bp_hash_pkg_entries([PkgByteEntry(rel_path: [118, 49], kind: 0, content: [i, 1])]);
+    d2 = bp_hash_pkg_entries([PkgByteEntry(rel_path: [118, 50], kind: 0, content: [i, 2])]);
+    out' = out
+      .push(PinRecord(pkg_name: pkg, hash8: bp_digest_prefix8(d1), has_qualifier: true, digest: d1))
+      .push(PinRecord(pkg_name: pkg, hash8: bp_digest_prefix8(d2), has_qualifier: true, digest: d2));
+  }.out
+}
+
+/// Builds matching `2 * n` pure [DepNode]s for [build_diamond_bench_pins].
+build_diamond_bench_nodes(pins: [PinRecord]) -> [DepNode] {
+  empty_bs: [int] = [];
+  def_p = PinRecord(pkg_name: empty_bs, hash8: empty_bs, has_qualifier: false, digest: empty_bs);
+  loop i {
+    initial .out: [DepNode] = [];
+    while i < pins.len;
+    p: PinRecord = pins[i] else #outOfBounds -> def_p;
+    out' = out.push(DepNode(node_id: i, pkg_name: p.pkg_name, digest: p.digest, is_pure: true));
+  }.out
+}
+
+/// Returns the `key_hi` fingerprint of pin [idx] in [pins] for `O(1)` lookup benchmarks.
+pin_bench_key_hi(pins: [PinRecord], idx: int) -> int {
+  empty_bs: [int] = [];
+  def_p = PinRecord(pkg_name: empty_bs, hash8: empty_bs, has_qualifier: false, digest: empty_bs);
+  p: PinRecord = pins[idx] else #outOfBounds -> def_p;
+  pin_key_fp(p.pkg_name, 2199023255579)
+}
+
+/// Returns the `key_lo` fingerprint of pin [idx] in [pins] for `O(1)` lookup benchmarks.
+pin_bench_key_lo(pins: [PinRecord], idx: int) -> int {
+  empty_bs: [int] = [];
+  def_p = PinRecord(pkg_name: empty_bs, hash8: empty_bs, has_qualifier: false, digest: empty_bs);
+  p: PinRecord = pins[idx] else #outOfBounds -> def_p;
+  pin_key_fp(p.hash8, 1099511628211)
+}
+
+/// Resolves [pins] and [nodes] with an acyclic diamond edge set, returning `coexisting_packages`.
+resolve_diamond_bench_status(pins: [PinRecord], nodes: [DepNode]) -> int {
+  edges = for i in 0..<(if nodes.len > 1 then nodes.len - 1 else 0) { DepEdge(from_node: i, to_node: i + 1) };
+  match resolve_diamond_graph(pins, nodes, edges) {
+    #certified(c) -> c.coexisting_packages,
+    #declined(_) -> -1,
+  }
+}
+
+/// Parses raw `zed.pins` text bytes and resolves a two-branch diamond graph (`util@h1` + `util@h2`).
+verify_diamond_text_flat(
+  pins_text: [int],
+  pkg_name: [int],
+  d1: [int],
+  d2: [int],
+  pure1: int,
+  pure2: int,
+  make_cycle: int,
+) -> int = match parse_zed_pins(pins_text) {
+  #err(#qualifierDigestMismatch(_)) -> -4,
+  #err(#invalidHex(_)) -> -2,
+  #err(#invalidPinKey(_)) -> -3,
+  #err(_) -> -1,
+  #ok(pins) -> {
+    nodes = [
+      DepNode(node_id: 0, pkg_name:, digest: d1, is_pure: pure1 != 0),
+      DepNode(node_id: 1, pkg_name:, digest: d2, is_pure: pure2 != 0),
+    ];
+    edges = if make_cycle != 0 {
+      [DepEdge(from_node: 0, to_node: 1), DepEdge(from_node: 1, to_node: 0)]
+    } else { [DepEdge(from_node: 0, to_node: 1)] };
+    match resolve_diamond_graph(pins, nodes, edges) {
+      #certified(c) -> c.coexisting_nodes,
+      #declined(#prefixCollision(_)) -> -6,
+      #declined(#cyclicPinGraph(_)) -> -7,
+      #declined(#unpinnedDep(_)) -> -8,
+      #declined(#digestMismatch(_)) -> -9,
+      #declined(#ambientDiamondConflict(_)) -> -10,
+      #declined(_) -> -11,
+    }
+  },
+};
+
+/// Self-check verifying pure diamond coexistence, `O(1)` lookup, and all fail-closed rejections.
+diamond_pins_self_check() -> int {
+  pkg = [117, 116, 105, 108];
+  d1 = bp_hash_pkg_entries([PkgByteEntry(rel_path: [108, 105, 98], kind: 0, content: [1, 1])]);
+  d2 = bp_hash_pkg_entries([PkgByteEntry(rel_path: [108, 105, 98], kind: 0, content: [2, 2])]);
+  p1 = PinRecord(pkg_name: pkg, hash8: bp_digest_prefix8(d1), has_qualifier: true, digest: d1);
+  p2 = PinRecord(pkg_name: pkg, hash8: bp_digest_prefix8(d2), has_qualifier: true, digest: d2);
+  txt = emit_canonical_pins([p1, p2]);
+  ok_coex = if verify_diamond_text_flat(txt, pkg, d1, d2, 1, 1, 0) == 2 then 1 else 0;
+  bad_cyc = if verify_diamond_text_flat(txt, pkg, d1, d2, 1, 1, 1) == -7 then 1 else 0;
+  bad_amb = if verify_diamond_text_flat(txt, pkg, d1, d2, 1, 0, 0) == -10 then 1 else 0;
+  // Prefix collision: `d_coll` shares first 4 bytes (identical 8-hex prefix) with `d1` but flips byte 31.
+  d_coll = bp_set(d1, 31, bitXor(bp_get(d1, 31), 1));
+  bad_col = if verify_diamond_text_flat(txt, pkg, d1, d_coll, 1, 1, 0) == -6 then 1 else 0;
+  // Digest mismatch: flip byte 31 of `d2` (different digest than pinned `p2`).
+  bad_mis = if verify_diamond_text_flat(txt, pkg, d1, bp_set(d2, 31, bitXor(bp_get(d2, 31), 1)), 1, 1, 0)
+    == -9 { 1 } else { 0 };
+  tbl = build_pin_index_o1([p1, p2]);
+  ok_o1 = if lookup_pin_index_o1(tbl, pin_key_fp(pkg, 2199023255579), pin_key_fp(p2.hash8, 1099511628211))
+    == 1 { 1 } else { 0 };
+  if ok_coex + bad_cyc + bad_amb + bad_col + bad_mis + ok_o1 == 6 then 606 else 0
+}
+
+/// Entry point returning `606` when diamond coexistence, `O(1)` index, and negatives pass.
+main() -> int = diamond_pins_self_check();

@@ -1,0 +1,183 @@
+//! Contract-scoped `zed.proof` package publication and Truss-style caller verification
+//! (`zed/verify/self_proofs_full/contract_proof.zed`, `PortCaps = []`).
+//!
+//! Pins strictly the provider's published interface signature digest, `@decides` normalizer digest, proof
+//! kernel version, and obligation witness seal — never provider private implementation bytes — so swapping
+//! verified providers reuses caller proofs cleanly.
+
+import crypto_digest.{blake3_bytes, ct_bytes_eq};
+
+/// Verification grade (`0=Assumed`, `1=Checked`, `2=Proved`, `3=Axiom`).
+type ProofGrade = int[0..=3];
+
+/// Published contract-scoped `zed.proof` entry (Truss pattern).
+struct PublishedContractProof {
+  pkg_id_hash: [int],
+  interface_sig_digest: [int],
+  decides_digest: [int],
+  kernel_version: int,
+  obligation_digest: [int],
+  witness_digest: [int],
+  grade: int,
+  publication_seal: [int],
+}
+
+/// Caller verification query against a published provider [PublishedContractProof].
+struct CallerContractQuery {
+  interface_sig_digest: [int],
+  decides_digest: [int],
+  kernel_version: int,
+  obligation_digest: [int],
+  provider_impl_digest: [int],
+}
+
+/// Fail-closed contract verification rejection atoms.
+type ContractReject = #contractSealMismatch
+  | #contractGradeTooLow
+  | #contractKernelMismatch
+  | #contractInterfaceMismatch
+  | #contractDecidesMismatch
+  | #contractObligationMismatch;
+
+/// Result of [verify_caller_against_contract].
+type ContractVerdict = #certified(int) | #declined(ContractReject);
+
+/// Bounds-checked byte read defaulting to `0`.
+local byte_at(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+/// Appends little-endian 32-bit integer [v] to [buf].
+local push_le32(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Computes canonical BLAKE3-256 publication seal for a contract-scoped `zed.proof` entry.
+compute_contract_seal(
+  pkg_id_hash: [int],
+  interface_sig_digest: [int],
+  decides_digest: [int],
+  kernel_version: int,
+  obligation_digest: [int],
+  witness_digest: [int],
+  grade: int,
+) -> [int] {
+  p0 = push_le32(push_le32([90, 80, 67, 49], kernel_version), grade);
+  p1 = p0.concat(pkg_id_hash).concat(interface_sig_digest).concat(decides_digest);
+  blake3_bytes(p1.concat(obligation_digest).concat(witness_digest))
+}
+
+/// Publishes a sealed contract-scoped `zed.proof` proof artifact for a provider package.
+publish_contract_proof(
+  pkg_id_hash: [int],
+  interface_sig_digest: [int],
+  decides_digest: [int],
+  kernel_version: int,
+  obligation_digest: [int],
+  witness_digest: [int],
+  grade: ProofGrade,
+) -> PublishedContractProof {
+  seal = compute_contract_seal(
+    pkg_id_hash,
+    interface_sig_digest,
+    decides_digest,
+    kernel_version,
+    obligation_digest,
+    witness_digest,
+    grade,
+  );
+  PublishedContractProof(
+    pkg_id_hash:,
+    interface_sig_digest:,
+    decides_digest:,
+    kernel_version:,
+    obligation_digest:,
+    witness_digest:,
+    grade:,
+    publication_seal: seal,
+  )
+}
+
+/// Verifies a caller obligation against a published provider [PublishedContractProof] without re-proving
+/// provider internals (`query.provider_impl_digest` is intentionally unpinned).
+verify_caller_against_contract(
+  pub_cert: PublishedContractProof,
+  query: CallerContractQuery,
+) -> ContractVerdict {
+  _ = query.provider_impl_digest;
+  seal = compute_contract_seal(
+    pub_cert.pkg_id_hash,
+    pub_cert.interface_sig_digest,
+    pub_cert.decides_digest,
+    pub_cert.kernel_version,
+    pub_cert.obligation_digest,
+    pub_cert.witness_digest,
+    pub_cert.grade,
+  );
+  if !ct_bytes_eq(seal, pub_cert.publication_seal) { #declined(#contractSealMismatch) } else if pub_cert.grade
+    < 2 { #declined(#contractGradeTooLow) } else if pub_cert.kernel_version < 1
+    || pub_cert.kernel_version != query.kernel_version {
+    #declined(#contractKernelMismatch)
+  } else if !ct_bytes_eq(pub_cert.interface_sig_digest, query.interface_sig_digest) {
+    #declined(#contractInterfaceMismatch)
+  } else if !ct_bytes_eq(pub_cert.decides_digest, query.decides_digest) {
+    #declined(#contractDecidesMismatch)
+  } else if !ct_bytes_eq(pub_cert.obligation_digest, query.obligation_digest) {
+    #declined(#contractObligationMismatch)
+  } else { #certified(bitOr(byte_at(seal, 0), shl(byte_at(seal, 1), 8))) }
+}
+
+/// Flat JIT-callable Truss verification probe (`1` certified, negative code on decline).
+verify_truss_flat(
+  pub_iface: [int],
+  pub_dec: [int],
+  pub_obl: [int],
+  pub_grade: int,
+  q_iface: [int],
+  q_dec: [int],
+  q_obl: [int],
+  q_impl: [int],
+) -> int {
+  pkg_h = blake3_bytes([112, 114, 111, 118]);
+  wit_h = blake3_bytes([119, 105, 116]);
+  seal = compute_contract_seal(pkg_h, pub_iface, pub_dec, 1, pub_obl, wit_h, pub_grade);
+  pub_c = PublishedContractProof(
+    pkg_id_hash: pkg_h,
+    interface_sig_digest: pub_iface,
+    decides_digest: pub_dec,
+    kernel_version: 1,
+    obligation_digest: pub_obl,
+    witness_digest: wit_h,
+    grade: pub_grade,
+    publication_seal: seal,
+  );
+  q = CallerContractQuery(
+    interface_sig_digest: q_iface,
+    decides_digest: q_dec,
+    kernel_version: 1,
+    obligation_digest: q_obl,
+    provider_impl_digest: q_impl,
+  );
+  match verify_caller_against_contract(pub_c, q) {
+    #certified(_) -> 1,
+    #declined(#contractSealMismatch) -> -1,
+    #declined(#contractGradeTooLow) -> -2,
+    #declined(#contractKernelMismatch) -> -3,
+    #declined(#contractInterfaceMismatch) -> -4,
+    #declined(#contractDecidesMismatch) -> -5,
+    #declined(#contractObligationMismatch) -> -6,
+  }
+}
+
+/// Self-check verifying Truss provider-swap proof reuse and fail-closed interface mismatch.
+main() -> int {
+  iface = blake3_bytes([73, 102, 97, 99, 101]);
+  dec = blake3_bytes([68, 101, 99]);
+  obl = blake3_bytes([79, 98, 108]);
+  ok1 = if verify_truss_flat(iface, dec, obl, 2, iface, dec, obl, blake3_bytes([1])) == 1 then 1 else 0;
+  ok2 = if verify_truss_flat(iface, dec, obl, 2, iface, dec, obl, blake3_bytes([2])) == 1 then 1 else 0;
+  bad = if verify_truss_flat(iface, dec, obl, 2, blake3_bytes([9]), dec, obl, blake3_bytes([2])) == -4 {
+    1
+  } else { 0 };
+  if ok1 + ok2 + bad == 3 then 808 else 0
+}

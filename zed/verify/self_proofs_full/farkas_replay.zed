@@ -1,0 +1,490 @@
+//! Self-contained pure-Zed exact rational/integer Farkas, Gomory-Chvatal, and Presburger/Omega linear
+//! certificate replayer (`zed/verify/self_proofs_full/farkas_replay.zed`, `PortCaps = []`).
+//!
+//! Performs zero solver search: replays sparse linear inequalities in `O(nnz)` single-pass time over exact
+//! integers (clearing rational denominators via exact positive `lcm`) and fails closed on non-positive
+//! multipliers, non-positive divisors, rational cuts, non-divisible cuts, forward step references, malformed
+//! sparse rows, residual mismatches, or non-contradictions.
+
+/// Variable integrality domain (`#intDom` integer, `#ratDom` rational).
+type VarDomain = #intDom | #ratDom;
+
+/// Canonical sparse linear term `coeff * x[var]` with nonzero [coeff].
+struct SparseTerm { var: int, coeff: int }
+
+/// Exact rational coefficient `num / den` with strictly positive [den].
+struct RatCoeff { num: int, den: int }
+
+/// Sparse rational linear term `(coeff.num / coeff.den) * x[var]`.
+struct RatTerm { var: int, coeff: RatCoeff }
+
+/// Canonical sparse integer linear inequality `sum(coeff_i * x[var_i]) <= bound`.
+struct LinearRow { terms: [SparseTerm], bound: int }
+
+/// Optional goal inequality for a [LinearProblem].
+type OptRow = #none | #some(LinearRow);
+
+/// Linear constraint system audited by [verify_farkas_cert] and [verify_farkas_direct].
+struct LinearProblem { domains: [VarDomain], premises: [LinearRow], goal: OptRow }
+
+/// Positive combination `w1 * r1 + w2 * r2` with optional Gomory-Chvatal [divisor].
+struct CombineSpec { w1: int, r1: int, w2: int, r2: int, divisor: int }
+
+/// Certificate step supporting 3-opcode Farkas/Gomory-Chvatal plus Presburger/Omega steps.
+type CertStep = #premise(int)
+  | #negatedGoal
+  | #combine(CombineSpec)
+  | #omegaElim(int, int, int)
+  | #presburgerMod(int, int);
+
+/// Direct sparse Farkas multiplier `(row_idx, weight)` (`row_idx == -1` cites `#negatedGoal`).
+struct FarkasMultiplier { row_idx: int, weight: int }
+
+/// Conclusion established by an accepted contradiction certificate.
+type FarkasConclusion = #infeasible | #entailsGoal;
+
+/// Fail-closed rejection atoms for linear and Presburger certificate replay.
+type FarkasError = #emptyCert
+  | #malformedRow(int)
+  | #invalidDenominator(int)
+  | #premiseOutOfRange(int, int)
+  | #stepRefOutOfRange(int, int)
+  | #nonPositiveMultiplier(int)
+  | #nonPositiveDivisor(int)
+  | #missingGoal(int)
+  | #nonIntegerVar(int, int)
+  | #cutNotDivisible(int, int)
+  | #omegaSignMismatch(int)
+  | #residualMismatch(int, int)
+  | #notContradiction;
+
+/// Verification outcome returned by [verify_farkas_cert] and [verify_farkas_direct].
+type ReplayOutcome = #ok(FarkasConclusion) | #err(FarkasError);
+
+/// Internal row result carrying either a derived [LinearRow] or a [FarkasError].
+local type RowRes = #ok(LinearRow) | #err(FarkasError);
+
+/// Appends `(var, coeff)` to [out] iff [coeff] is nonzero.
+local push_nz(out: [SparseTerm], var: int, coeff: int) -> [SparseTerm] = if coeff != 0 {
+  out.push(SparseTerm(var:, coeff:))
+} else { out };
+
+/// Returns absolute value of [x].
+local iabs(x: int) -> int = if x < 0 then -x else x;
+
+/// Computes exact non-negative greatest common divisor (`gcd(0, 0) == 0`).
+int_gcd(a: int, b: int) -> int = loop {
+  initial .x = iabs(a);
+  initial y = iabs(b);
+  while y != 0;
+  r = x mod y else #divByZero -> 0;
+  x' = y;
+  y' = r;
+}.x;
+
+/// Computes exact positive least common multiple of positive integers [a] and [b].
+int_lcm_pos(a: int, b: int) -> int {
+  g = int_gcd(a, b);
+  if g <= 0 then 1 else a div g * b
+}
+
+/// Computes exact mathematical floor division `floor(a / d)` for positive `d > 0`.
+floor_div_pos(a: int, d: int) -> int = if d > 0 then a div d else 0;
+
+/// Scales a sparse rational row through the positive `lcm` of all denominators into an equivalent canonical
+/// integer [LinearRow], failing closed on any denominator `<= 0`.
+scale_rat_row(terms: [RatTerm], bound: RatCoeff) -> RowRes {
+  if bound.den <= 0 { #err(#invalidDenominator(-1)) } else {
+    st = loop i {
+      initial .lcm = bound.den;
+      initial .bad = -1;
+      while i < terms.len && bad < 0;
+      t = terms[i] else #outOfBounds -> RatTerm(var: 0, coeff: RatCoeff(num: 0, den: 1));
+      if t.coeff.den <= 0 {
+        bad' = i;
+      } else {
+        lcm' = int_lcm_pos(lcm, t.coeff.den);
+      };
+    };
+    if st.bad >= 0 { #err(#invalidDenominator(st.bad)) } else {
+      m = st.lcm;
+      def_rt = RatTerm(var: 0, coeff: RatCoeff(num: 0, den: 1));
+      int_terms = loop i {
+        initial .out: [SparseTerm] = [];
+        while i < terms.len;
+        t = terms[i] else #outOfBounds -> def_rt;
+        out' = push_nz(out, t.var, t.coeff.num * (m div t.coeff.den else #divByZero -> 0));
+      }.out;
+      #ok(LinearRow(terms: int_terms, bound: bound.num * (m div bound.den else #divByZero -> 0)))
+    }
+  }
+}
+
+/// Looks up variable domain for [var] in [problem], failing closed to `#ratDom` if out of range.
+local domain_of(problem: LinearProblem, var: int) -> VarDomain = if var >= 0 && var < problem.domains.len {
+  problem.domains[var] else #outOfBounds -> #ratDom
+} else { #ratDom };
+
+/// Validates strictly ascending variable indices in `0..<var_count` and nonzero coefficients.
+local check_row_canonical(row: LinearRow, var_count: int) -> bool = loop i {
+  initial .ok = true;
+  initial prev = -1;
+  while i < row.terms.len && ok;
+  t = row.terms[i] else #outOfBounds -> SparseTerm(var: -1, coeff: 0);
+  if t.var <= prev || t.var >= var_count || t.coeff == 0 {
+    ok' = false;
+  } else {
+    prev' = t.var;
+  };
+}.ok;
+
+/// Returns `true` iff [row] is the constant contradiction `0 <= b` with `b < 0`.
+row_is_contradiction(row: LinearRow) -> bool = row.terms.len == 0 && row.bound < 0;
+
+/// Merges `w1 * r1 + w2 * r2` in `O(|r1| + |r2|)` via canonical two-pointer sparse merge.
+weighted_sum(w1: int, r1: LinearRow, w2: int, r2: LinearRow) -> LinearRow {
+  n1 = r1.terms.len;
+  n2 = r2.terms.len;
+  zt = SparseTerm(var: 0, coeff: 0);
+  terms = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [SparseTerm] = [];
+    while i < n1 || j < n2;
+    if i < n1 && j < n2 {
+      t1 = r1.terms[i] else #outOfBounds -> zt;
+      t2 = r2.terms[j] else #outOfBounds -> zt;
+      if t1.var < t2.var {
+        out' = push_nz(out, t1.var, w1 * t1.coeff);
+        i' = i + 1;
+      } else if t2.var < t1.var {
+        out' = push_nz(out, t2.var, w2 * t2.coeff);
+        j' = j + 1;
+      } else {
+        out' = push_nz(out, t1.var, w1 * t1.coeff + w2 * t2.coeff);
+        i' = i + 1;
+        j' = j + 1;
+      };
+    } else if i < n1 {
+      t1 = r1.terms[i] else #outOfBounds -> zt;
+      out' = push_nz(out, t1.var, w1 * t1.coeff);
+      i' = i + 1;
+    } else {
+      t2 = r2.terms[j] else #outOfBounds -> zt;
+      out' = push_nz(out, t2.var, w2 * t2.coeff);
+      j' = j + 1;
+    };
+  }.out;
+  LinearRow(terms:, bound: w1 * r1.bound + w2 * r2.bound)
+}
+
+/// Negates an integer goal `a*x <= b` into `-a*x <= -b - 1`, failing closed on `#ratDom` vars.
+local negate_int_goal(step: int, problem: LinearProblem) -> RowRes = match problem.goal {
+  #none -> #err(#missingGoal(step)),
+  #some(g) -> {
+    st = loop i {
+      initial .out: [SparseTerm] = [];
+      initial .err: #ok | #err(FarkasError) = #ok;
+      while i < g.terms.len && match err { #ok -> true, _ -> false };
+      t = g.terms[i] else #outOfBounds -> SparseTerm(var: 0, coeff: 0);
+      match domain_of(problem, t.var) {
+        #intDom -> {
+          out' = out.push(SparseTerm(var: t.var, coeff: -t.coeff));
+        },
+        #ratDom -> {
+          err' = #err(#nonIntegerVar(step, t.var));
+        },
+      };
+    };
+    match st.err { #ok -> #ok(LinearRow(terms: st.out, bound: -g.bound - 1)), #err(e) -> #err(e) }
+  },
+};
+
+/// Applies Gomory-Chvatal divide-and-floor tightening by `d > 0` across `#intDom` variables.
+local tighten_row(step: int, problem: LinearProblem, row: LinearRow, d: int) -> RowRes {
+  if d <= 0 { #err(#nonPositiveDivisor(step)) } else {
+    st = loop i {
+      initial .out: [SparseTerm] = [];
+      initial .err: #ok | #err(FarkasError) = #ok;
+      while i < row.terms.len && match err { #ok -> true, _ -> false };
+      t = row.terms[i] else #outOfBounds -> SparseTerm(var: 0, coeff: 0);
+      match domain_of(problem, t.var) {
+        #ratDom -> {
+          err' = #err(#nonIntegerVar(step, t.var));
+        },
+        #intDom -> {
+          if t.coeff mod d != 0 {
+            err' = #err(#cutNotDivisible(step, t.var));
+          } else {
+            out' = out.push(SparseTerm(var: t.var, coeff: floor_div_pos(t.coeff, d)));
+          };
+        },
+      };
+    };
+    match st.err {
+      #ok -> #ok(LinearRow(terms: st.out, bound: floor_div_pos(row.bound, d))),
+      #err(e) -> #err(e),
+    }
+  }
+}
+
+/// Finds coefficient of [target_var] in sorted [row] via `O(log |row|)` binary search.
+local find_coeff(row: LinearRow, target_var: int) -> int = loop {
+  initial lo = 0;
+  initial hi = row.terms.len;
+  initial .found = 0;
+  while lo < hi && found == 0;
+  mid = lo + (hi - lo) div 2;
+  t = row.terms[mid] else #outOfBounds -> SparseTerm(var: -1, coeff: 0);
+  if t.var == target_var {
+    found' = t.coeff;
+  } else if t.var < target_var {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.found;
+
+/// Executes exact Omega/Fourier-Motzkin elimination of [elim_var] between lower-bound row [lo_row]
+/// (`coeff < 0`) and upper-bound row [hi_row] (`coeff > 0`), reduced by `gcd(|c_lo|, c_hi)`.
+local apply_omega_elim(step: int, lo_row: LinearRow, hi_row: LinearRow, elim_var: int) -> RowRes {
+  c_lo = find_coeff(lo_row, elim_var);
+  c_hi = find_coeff(hi_row, elim_var);
+  if c_lo >= 0 || c_hi <= 0 { #err(#omegaSignMismatch(step)) } else {
+    a = -c_lo;
+    g = int_gcd(a, c_hi);
+    #ok(weighted_sum(floor_div_pos(c_hi, g), lo_row, floor_div_pos(a, g), hi_row))
+  }
+}
+
+/// Validates all premise rows and the optional goal row of [problem].
+local check_problem_valid(problem: LinearProblem) -> #ok | #err(FarkasError) {
+  nvars = problem.domains.len;
+  prem_bad = loop i {
+    initial .bad = -1;
+    while i < problem.premises.len && bad < 0;
+    r = problem.premises[i] else #outOfBounds -> LinearRow(terms: [], bound: 0);
+    if !check_row_canonical(r, nvars) {
+      bad' = i;
+    };
+  }.bad;
+  if prem_bad >= 0 { #err(#malformedRow(prem_bad)) } else {
+    match problem.goal {
+      #none -> #ok,
+      #some(g) -> if check_row_canonical(g, nvars) then #ok else #err(#malformedRow(-1)),
+    }
+  }
+}
+
+/// Evaluates one certificate [step] at index [idx] against previously derived [rows].
+local eval_step(idx: int, step: CertStep, problem: LinearProblem, rows: [LinearRow]) -> RowRes {
+  def_row = LinearRow(terms: [], bound: 0);
+  match step {
+    #premise(pid) -> if pid < 0 || pid >= problem.premises.len { #err(#premiseOutOfRange(idx, pid)) } else {
+      #ok(problem.premises[pid] else #outOfBounds -> def_row)
+    },
+    #negatedGoal -> negate_int_goal(idx, problem),
+    #combine(c) -> if c.w1 <= 0 || c.w2 <= 0 { #err(#nonPositiveMultiplier(idx)) } else if c.divisor < 0 {
+      #err(#nonPositiveDivisor(idx))
+    } else if c.r1 < 0 || c.r1 >= idx { #err(#stepRefOutOfRange(idx, c.r1)) } else if c.r2 < 0
+      || c.r2 >= idx { #err(#stepRefOutOfRange(idx, c.r2)) } else {
+      r1 = rows[c.r1] else #outOfBounds -> def_row;
+      r2 = rows[c.r2] else #outOfBounds -> def_row;
+      summed = weighted_sum(c.w1, r1, c.w2, r2);
+      if c.divisor == 0 then #ok(summed) else tighten_row(idx, problem, summed, c.divisor)
+    },
+    #omegaElim(lo_ref, hi_ref, elim_var) -> if lo_ref < 0 || lo_ref >= idx {
+      #err(#stepRefOutOfRange(idx, lo_ref))
+    } else if hi_ref < 0 || hi_ref >= idx { #err(#stepRefOutOfRange(idx, hi_ref)) } else {
+      r_lo = rows[lo_ref] else #outOfBounds -> def_row;
+      r_hi = rows[hi_ref] else #outOfBounds -> def_row;
+      apply_omega_elim(idx, r_lo, r_hi, elim_var)
+    },
+    #presburgerMod(src_ref, modulus) -> if modulus < 2 { #err(#nonPositiveDivisor(idx)) } else if src_ref < 0
+      || src_ref >= idx { #err(#stepRefOutOfRange(idx, src_ref)) } else {
+      tighten_row(idx, problem, rows[src_ref] else #outOfBounds -> def_row, modulus)
+    },
+  }
+}
+
+/// Independently replays a full Farkas + Gomory-Chvatal + Presburger/Omega certificate in `O(nnz)`.
+verify_farkas_cert(problem: LinearProblem, steps: [CertStep]) -> ReplayOutcome {
+  match check_problem_valid(problem) {
+    #err(e) -> #err(e),
+    #ok -> if steps.len == 0 { #err(#emptyCert) } else {
+      def_step: CertStep = #negatedGoal;
+      st = loop i {
+        initial .rows: [LinearRow] = [];
+        initial .cited_goal = false;
+        initial .err: #ok | #err(FarkasError) = #ok;
+        while i < steps.len && match err { #ok -> true, _ -> false };
+        op = steps[i] else #outOfBounds -> def_step;
+        if match op { #negatedGoal -> true, _ -> false } {
+          cited_goal' = true;
+        };
+        match eval_step(i, op, problem, rows) {
+          #ok(r) -> {
+            rows' = rows.push(r);
+          },
+          #err(e) -> {
+            err' = #err(e);
+          },
+        };
+      };
+      match st.err {
+        #err(e) -> #err(e),
+        #ok -> {
+          last = st.rows[st.rows.len - 1] else #outOfBounds -> LinearRow(terms: [], bound: 0);
+          if row_is_contradiction(last) { #ok(if st.cited_goal then #entailsGoal else #infeasible) } else {
+            #err(#notContradiction)
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Accumulates `weight * terms` into uniquely-owned [acc] in `O(|terms|)` with `RC=1` in-place reuse.
+local add_weighted_terms(acc: [int], terms: [SparseTerm], weight: int) -> [int] = loop k {
+  initial .a = acc;
+  while k < terms.len;
+  t = terms[k] else #outOfBounds -> SparseTerm(var: 0, coeff: 0);
+  cur = a[t.var] else #outOfBounds -> 0;
+  a' = a.set(t.var, cur + weight * t.coeff) else #outOfBounds -> [];
+}.a;
+
+/// Single-pass `O(nnz)` direct Farkas multiplier-vector verifier checking `sum(w_i * A_i) == 0` and
+/// `sum(w_i * b_i) < 0`, failing closed on non-positive multipliers or residual mismatch.
+verify_farkas_direct(problem: LinearProblem, mults: [FarkasMultiplier]) -> ReplayOutcome {
+  match check_problem_valid(problem) {
+    #err(e) -> #err(e),
+    #ok -> if mults.len == 0 { #err(#emptyCert) } else {
+      nvars = problem.domains.len;
+      def_row = LinearRow(terms: [], bound: 0);
+      st = loop i {
+        initial .acc = for _ in 0..<nvars { 0 };
+        initial .rhs = 0;
+        initial .cited_goal = false;
+        initial .err: #ok | #err(FarkasError) = #ok;
+        while i < mults.len && match err { #ok -> true, _ -> false };
+        m = mults[i] else #outOfBounds -> FarkasMultiplier(row_idx: -2, weight: 0);
+        step_row = if m.weight <= 0 { def_row } else if m.row_idx >= 0 && m.row_idx < problem.premises.len {
+          problem.premises[m.row_idx] else #outOfBounds -> def_row
+        } else if m.row_idx == -1 {
+          match negate_int_goal(i, problem) { #ok(r) -> r, #err(_) -> def_row }
+        } else { def_row };
+        step_ok = m.weight > 0
+          && (m.row_idx >= 0 && m.row_idx < problem.premises.len
+            || m.row_idx == -1 && match negate_int_goal(i, problem) { #ok(_) -> true, #err(_) -> false });
+        terms_to_add: [SparseTerm] = if step_ok then step_row.terms else [];
+        acc' = add_weighted_terms(acc, terms_to_add, m.weight);
+        if step_ok {
+          rhs' = rhs + m.weight * step_row.bound;
+          if m.row_idx == -1 {
+            cited_goal' = true;
+          };
+        } else if m.weight <= 0 {
+          err' = #err(#nonPositiveMultiplier(i));
+        } else if m.row_idx == -1 {
+          match negate_int_goal(i, problem) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(_) -> {
+              err' = #err(#missingGoal(i));
+            },
+          };
+        } else {
+          err' = #err(#premiseOutOfRange(i, m.row_idx));
+        };
+      };
+      match st.err {
+        #err(e) -> #err(e),
+        #ok -> {
+          bad_var = loop v {
+            initial found = -1;
+            while v < nvars && found < 0;
+            if (st.acc[v] else #outOfBounds -> 0) != 0 {
+              found' = v;
+            };
+            found
+          };
+          if bad_var >= 0 {
+            #err(#residualMismatch(bad_var, st.acc[bad_var] else #outOfBounds -> 0))
+          } else if st.rhs >= 0 { #err(#notContradiction) } else {
+            #ok(if st.cited_goal then #entailsGoal else #infeasible)
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Builds a linear `N`-premise Farkas contradiction problem for `O(nnz)` scaling benchmarks.
+build_farkas_chain_problem(n: int) -> LinearProblem {
+  k = if n < 4 then 4 else n;
+  doms = for _ in 0..<k { #intDom };
+  prems = loop i {
+    initial .p: [LinearRow] = [LinearRow(terms: [SparseTerm(var: 0, coeff: 1)], bound: 0)];
+    while i < k - 1;
+    t = [SparseTerm(var: i, coeff: -1), SparseTerm(var: i + 1, coeff: 1)];
+    p' = p.push(LinearRow(terms: t, bound: 0));
+  }.p.push(LinearRow(terms: [SparseTerm(var: k - 1, coeff: -1)], bound: -1));
+  LinearProblem(domains: doms, premises: prems, goal: #none)
+}
+
+/// Builds unit multipliers `1` for all `n + 1` premises of [build_farkas_chain_problem].
+build_farkas_chain_mults(n: int) -> [FarkasMultiplier] {
+  k = if n < 4 then 4 else n;
+  for i in 0..<k + 1 { FarkasMultiplier(row_idx: i, weight: 1) }
+}
+
+/// Replays a pre-built [LinearProblem] and [mults], returning `1` if `#ok`, else `0`.
+replay_direct_status(problem: LinearProblem, mults: [FarkasMultiplier]) -> int {
+  res = verify_farkas_direct(problem, mults);
+  match res { #ok(_) -> 1, #err(_) -> 0 }
+}
+
+/// Flat JIT-callable Gomory-Chvatal / Farkas tamper probe (`2*x <= 2*bound + 1 => x <= bound`).
+verify_farkas_flat(bound: int, w_cut: int, w_goal: int, cut_div: int, use_rat: int) -> int {
+  dom: VarDomain = if use_rat != 0 then #ratDom else #intDom;
+  prob = LinearProblem(
+    domains: [dom],
+    premises: [LinearRow(terms: [SparseTerm(var: 0, coeff: 2)], bound: 2 * bound + 1)],
+    goal: #some(LinearRow(terms: [SparseTerm(var: 0, coeff: 1)], bound:)),
+  );
+  c = CombineSpec(w1: w_cut, r1: 1, w2: w_goal, r2: 2, divisor: 0);
+  steps: [CertStep] = [#premise(0), #presburgerMod(0, cut_div), #negatedGoal, #combine(c)];
+  match verify_farkas_cert(prob, steps) {
+    #ok(#entailsGoal) -> 1,
+    #err(#nonPositiveMultiplier(_)) -> -1,
+    #err(#nonPositiveDivisor(_)) -> -2,
+    #err(#nonIntegerVar(_, _)) -> -3,
+    #err(#cutNotDivisible(_, _)) -> -4,
+    #err(#notContradiction) -> -5,
+    _ -> -6,
+  }
+}
+
+/// Self-check verifying Farkas, Gomory-Chvatal, Presburger/Omega, rational scaling, and negatives.
+farkas_replay_self_check() -> int {
+  flat_ok = verify_farkas_flat(4, 1, 1, 2, 0) == 1
+    && verify_farkas_flat(4, 0, 1, 2, 0) == -1
+    && verify_farkas_flat(4, 1, 1, 2, 1) == -3
+    && verify_farkas_flat(4, 1, 1, 3, 0) == -4;
+  r0 = LinearRow(terms: [SparseTerm(var: 0, coeff: -2)], bound: -3);
+  r1 = LinearRow(terms: [SparseTerm(var: 0, coeff: 3)], bound: 3);
+  p_om = LinearProblem(domains: [#intDom, #intDom], premises: [r0, r1], goal: #none);
+  om_r = verify_farkas_cert(p_om, [#premise(0), #premise(1), #omegaElim(0, 1, 0)]);
+  ok_om = match om_r { #ok(#infeasible) -> true, _ -> false };
+  rt = [RatTerm(var: 0, coeff: RatCoeff(num: 1, den: 2))];
+  rat_r = scale_rat_row(rt, RatCoeff(num: 1, den: 3));
+  ok_rat = match rat_r { #ok(r) -> r.bound == 2, #err(_) -> false };
+  m01 = [FarkasMultiplier(row_idx: 0, weight: 1), FarkasMultiplier(row_idx: 1, weight: 1)];
+  bad_res = match verify_farkas_direct(p_om, m01) { #err(#residualMismatch(_, _)) -> true, _ -> false };
+  ok_ch = replay_direct_status(build_farkas_chain_problem(16), build_farkas_chain_mults(16)) == 1;
+  if flat_ok && ok_om && ok_rat && bad_res && ok_ch then 707 else 0
+}
+
+/// Entry point returning `707` when all positive and fail-closed replay checks pass.
+main() -> int = farkas_replay_self_check();

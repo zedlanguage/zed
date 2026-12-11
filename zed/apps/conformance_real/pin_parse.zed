@@ -1,0 +1,345 @@
+//! Strict `zed.pins` parser and canonical emitter supporting `bytes <hex> <pkg>@<hash8>` hash-scoped
+//! dependency pins (`zed/apps/conformance_real/pin_parse.zed`, `PortCaps = []`).
+
+import blake3_pins.{bp_bytes_cmp, bp_bytes_eq, bp_digest_prefix8, bp_digest_to_hex64, bp_get, bp_set};
+
+/// One validated `bytes` pin entry parsed from `zed.pins`.
+struct PinRecord { pkg_name: [int], hash8: [int], has_qualifier: bool, digest: [int] }
+
+/// One directed dependency edge `from_node -> to_node`.
+struct DepEdge { from_node: int, to_node: int }
+
+/// Fail-closed rejection atoms for `zed.pins` parsing and diamond pin graph resolution.
+type DiamondReject = #malformedPinLine(int)
+  | #invalidHex(int)
+  | #invalidPinKey(int)
+  | #qualifierDigestMismatch(int)
+  | #duplicatePinKey(int)
+  | #prefixCollision(int)
+  | #cyclicPinGraph(int)
+  | #unpinnedDep(int)
+  | #digestMismatch(int)
+  | #ambientDiamondConflict(int);
+
+/// Result of [parse_zed_pins].
+type ParsePinsRes = #ok([PinRecord]) | #err(DiamondReject);
+
+/// Decodes one lowercase ASCII hex digit (`'0'..'9'`, `'a'..'f'`) to `0..=15`, or `-1` on invalid.
+local hex_val(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else {
+  -1
+};
+
+/// Checks whether ASCII byte [b] is allowed in a package identifier segment (`[a-zA-Z0-9_-]`).
+local is_pkg_char(b: int) -> bool = b >= 97 && b <= 122
+  || b >= 65 && b <= 90
+  || b >= 48 && b <= 57
+  || b == 95
+  || b == 45;
+
+/// Validates dotted package name bytes (non-empty segments separated by `.`, no leading/trailing `.`).
+local valid_pkg_name(bs: [int]) -> bool {
+  if bs.len == 0 { false } else {
+    st = loop i {
+      initial .ok = true;
+      initial .seg_len = 0;
+      while i < bs.len && ok;
+      b = bp_get(bs, i);
+      if b == 46 {
+        if seg_len == 0 {
+          ok' = false;
+        } else {
+          seg_len' = 0;
+        };
+      } else if is_pkg_char(b) {
+        seg_len' = seg_len + 1;
+      } else {
+        ok' = false;
+      };
+    };
+    st.ok && st.seg_len > 0
+  }
+}
+
+/// Copies `buf[start..end_pos]` into a fresh byte slice.
+local slice_bytes(buf: [int], start: int, end_pos: int) -> [int] = if end_pos <= start { [] } else {
+  for i in 0..<end_pos - start { bp_get(buf, start + i) }
+};
+
+/// Parses 64 strict lowercase hex bytes from `buf[start..start+64]` into a 32-byte digest.
+local parse_hex64(buf: [int], start: int, line_no: int) -> #ok([int]) | #err(DiamondReject) {
+  st = loop i {
+    initial .out: [int] = [];
+    initial .bad = false;
+    while i < 32 && !bad;
+    hi = hex_val(bp_get(buf, start + i * 2));
+    lo = hex_val(bp_get(buf, start + i * 2 + 1));
+    if hi < 0 || lo < 0 {
+      bad' = true;
+    } else {
+      out' = out.push(bitOr(shl(hi, 4), lo));
+    };
+  };
+  if st.bad { #err(#invalidHex(line_no)) } else { #ok(st.out) }
+}
+
+/// Parses one non-empty, non-comment `bytes <64-hex> <pkg>[@<hash8>]` line.
+local parse_one_pin_line(buf: [int], start: int, end_pos: int, line_no: int) -> #ok(PinRecord)
+  | #err(DiamondReject) {
+  // Require exact `"bytes "` prefix (`[98, 121, 116, 101, 115, 32]`) + 64 hex + space + key.
+  if end_pos - start < 72
+    || bp_get(buf, start) != 98
+    || bp_get(buf, start + 1) != 121
+    || bp_get(buf, start + 2) != 116
+    || bp_get(buf, start + 3) != 101
+    || bp_get(buf, start + 4) != 115
+    || bp_get(buf, start + 5) != 32
+    || bp_get(buf, start + 70) != 32 { #err(#malformedPinLine(line_no)) } else {
+    match parse_hex64(buf, start + 6, line_no) {
+      #err(e) -> #err(e),
+      #ok(digest) -> {
+        key_start = start + 71;
+        at_st = loop i {
+          initial .first_at = -1;
+          initial .at_cnt = 0;
+          while i < end_pos - key_start;
+          if bp_get(buf, key_start + i) == 64 {
+            if first_at < 0 {
+              first_at' = key_start + i;
+            };
+            at_cnt' = at_cnt + 1;
+          };
+        };
+        if at_st.at_cnt > 1 { #err(#invalidPinKey(line_no)) } else if at_st.at_cnt == 0 {
+          pkg = slice_bytes(buf, key_start, end_pos);
+          if !valid_pkg_name(pkg) { #err(#invalidPinKey(line_no)) } else {
+            #ok(PinRecord(pkg_name: pkg, hash8: bp_digest_prefix8(digest), has_qualifier: false, digest:))
+          }
+        } else {
+          pkg = slice_bytes(buf, key_start, at_st.first_at);
+          h8 = slice_bytes(buf, at_st.first_at + 1, end_pos);
+          h8_ok = h8.len == 8
+            && loop i {
+              initial .ok = true;
+              while i < 8 && ok;
+              if hex_val(bp_get(h8, i)) < 0 {
+                ok' = false;
+              };
+            }.ok;
+          if !valid_pkg_name(pkg) || !h8_ok { #err(#invalidPinKey(line_no)) } else if !bp_bytes_eq(
+            h8,
+            bp_digest_prefix8(digest),
+          ) { #err(#qualifierDigestMismatch(line_no)) } else {
+            #ok(PinRecord(pkg_name: pkg, hash8: h8, has_qualifier: true, digest:))
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Parses complete `zed.pins` UTF-8 bytes in `O(text.len)` time, failing closed on any syntax, hex,
+/// package-name, or `<hash8>` qualifier mismatch error.
+parse_zed_pins(text: [int]) -> ParsePinsRes {
+  n = text.len;
+  st = loop i {
+    initial start = 0;
+    initial line_no = 1;
+    initial .out: [PinRecord] = [];
+    initial .err: #ok | #err(DiamondReject) = #ok;
+    while i <= n && match err { #ok -> true, _ -> false };
+    if i == n || bp_get(text, i) == 10 {
+      end_pos = if i > start && bp_get(text, i - 1) == 13 then i - 1 else i;
+      if end_pos > start && bp_get(text, start) != 35 {
+        match parse_one_pin_line(text, start, end_pos, line_no) {
+          #ok(rec) -> {
+            out' = out.push(rec);
+          },
+          #err(e) -> {
+            err' = #err(e);
+          },
+        };
+      };
+      start' = i + 1;
+      line_no' = line_no + 1;
+    };
+  };
+  match st.err { #ok -> #ok(st.out), #err(e) -> #err(e) }
+}
+
+/// Canonical lexicographic ordering of two [PinRecord]s by `(pkg_name, hash8, digest)`.
+cmp_pin_record(a: PinRecord, b: PinRecord) -> int {
+  c1 = bp_bytes_cmp(a.pkg_name, b.pkg_name);
+  if c1 != 0 { c1 } else {
+    c2 = bp_bytes_cmp(a.hash8, b.hash8);
+    if c2 != 0 then c2 else bp_bytes_cmp(a.digest, b.digest)
+  }
+}
+
+/// Iterative bottom-up `O(N log N)` merge sort returning sorted [PinRecord] list.
+sort_pin_records(pins: [PinRecord]) -> [PinRecord] {
+  n = pins.len;
+  empty_bs: [int] = [];
+  def_p = PinRecord(pkg_name: empty_bs, hash8: empty_bs, has_qualifier: false, digest: empty_bs);
+  loop {
+    initial width = 1;
+    initial .cur = pins;
+    while width < n;
+    nxt = loop {
+      initial left = 0;
+      initial .dst: [PinRecord] = [];
+      while left < n;
+      mid = if left + width < n then left + width else n;
+      right = if left + width * 2 < n then left + width * 2 else n;
+      merged = loop {
+        initial i = left;
+        initial j = mid;
+        initial .out = dst;
+        while i < mid || j < right;
+        if i < mid && j < right {
+          pi: PinRecord = cur[i] else #outOfBounds -> def_p;
+          pj: PinRecord = cur[j] else #outOfBounds -> def_p;
+          if cmp_pin_record(pi, pj) <= 0 {
+            out' = out.push(pi);
+            i' = i + 1;
+          } else {
+            out' = out.push(pj);
+            j' = j + 1;
+          };
+        } else if i < mid {
+          pi: PinRecord = cur[i] else #outOfBounds -> def_p;
+          out' = out.push(pi);
+          i' = i + 1;
+        } else {
+          pj: PinRecord = cur[j] else #outOfBounds -> def_p;
+          out' = out.push(pj);
+          j' = j + 1;
+        };
+      }.out;
+      dst' = merged;
+      left' = right;
+    }.dst;
+    cur' = nxt;
+    width' = width * 2;
+  }.cur
+}
+
+/// Emits canonically sorted `bytes <64-hex> <pkg>@<hash8>\n` lockfile bytes in `O(N log N)`.
+emit_canonical_pins(pins: [PinRecord]) -> [int] {
+  sorted = sort_pin_records(pins);
+  empty_bs: [int] = [];
+  def_p = PinRecord(pkg_name: empty_bs, hash8: empty_bs, has_qualifier: false, digest: empty_bs);
+  loop i {
+    initial .out: [int] = [];
+    while i < sorted.len;
+    p: PinRecord = sorted[i] else #outOfBounds -> def_p;
+    // `"bytes "` + hex64 + `" "` + pkg + `"@"` + hash8 + `"\n"`
+    line = [98, 121, 116, 101, 115, 32]
+      .concat(bp_digest_to_hex64(p.digest))
+      .push(32)
+      .concat(p.pkg_name)
+      .push(64)
+      .concat(p.hash8)
+      .push(10);
+    out' = out.concat(line);
+  }.out
+}
+
+/// Executes iterative Kahn topological sort over CSR graph `(offs, csr)` and in-degrees [in_deg].
+local run_kahn_toposort(node_count: int, offs: [int], csr: [int], in_deg: [int]) -> #ok
+  | #err(DiamondReject) {
+  init_q = loop u {
+    initial .q: [int] = [];
+    while u < node_count;
+    if bp_get(in_deg, u) == 0 {
+      q' = q.push(u);
+    };
+  }.q;
+  topo = loop {
+    initial head = 0;
+    initial .q = init_q;
+    initial .indeg = in_deg;
+    while head < q.len;
+    u = bp_get(q, head);
+    s_off = bp_get(offs, u);
+    e_off = bp_get(offs, u + 1);
+    step = loop k {
+      initial .qq = q;
+      initial .id = indeg;
+      while k < e_off - s_off;
+      v = bp_get(csr, s_off + k);
+      nv = bp_get(id, v) - 1;
+      id' = bp_set(id, v, nv);
+      if nv == 0 {
+        qq' = qq.push(v);
+      };
+    };
+    q' = step.qq;
+    indeg' = step.id;
+    head' = head + 1;
+  };
+  if topo.q.len == node_count { #ok } else {
+    cyc_node = loop u {
+      initial .found = 0;
+      while u < node_count && bp_get(topo.indeg, found) == 0;
+      if bp_get(topo.indeg, u) > 0 {
+        found' = u;
+      };
+    }.found;
+    #err(#cyclicPinGraph(cyc_node))
+  }
+}
+
+/// Verifies acyclicity of the transitive pin dependency graph in strictly `O(V + E)` time using iterative
+/// Kahn topological sorting over CSR adjacency arrays (zero recursion).
+check_pin_graph_acyclic(node_count: int, edges: [DepEdge]) -> #ok | #err(DiamondReject) {
+  if node_count < 0 { #err(#cyclicPinGraph(-1)) } else if node_count == 0 {
+    if edges.len == 0 then #ok else #err(#cyclicPinGraph(0))
+  } else {
+    zeros = for _ in 0..<node_count { 0 };
+    deg = loop i {
+      initial .out_deg = zeros;
+      initial .in_deg = zeros;
+      initial .bad = -1;
+      while i < edges.len && bad < 0;
+      e = edges[i] else #outOfBounds -> DepEdge(from_node: -1, to_node: -1);
+      if e.from_node < 0
+        || e.from_node >= node_count
+        || e.to_node < 0
+        || e.to_node >= node_count
+        || e.from_node == e.to_node {
+        bad' = e.from_node;
+      } else {
+        out_deg' = bp_set(out_deg, e.from_node, bp_get(out_deg, e.from_node) + 1);
+        in_deg' = bp_set(in_deg, e.to_node, bp_get(in_deg, e.to_node) + 1);
+      };
+    };
+    if deg.bad >= 0 { #err(#cyclicPinGraph(deg.bad)) } else {
+      offs = loop u {
+        initial .off = [0];
+        initial cur = 0;
+        while u < node_count;
+        nxt = cur + bp_get(deg.out_deg, u);
+        off' = off.push(nxt);
+        cur' = nxt;
+      }.off;
+      csr = loop i {
+        initial .cursor = offs;
+        initial .dst = for _ in 0..<edges.len { 0 };
+        while i < edges.len;
+        e = edges[i] else #outOfBounds -> DepEdge(from_node: 0, to_node: 0);
+        pos = bp_get(cursor, e.from_node);
+        dst' = bp_set(dst, pos, e.to_node);
+        cursor' = bp_set(cursor, e.from_node, pos + 1);
+      }.dst;
+      run_kahn_toposort(node_count, offs, csr, deg.in_deg)
+    }
+  }
+}
+
+/// Entry point self-checking canonical round-trip of a `bytes <hex> <pkg>@<hash8>` lockfile.
+main() -> int {
+  d = for i in 0..<32 { i };
+  p = PinRecord(pkg_name: [117, 116, 105, 108], hash8: bp_digest_prefix8(d), has_qualifier: true, digest: d);
+  emitted = emit_canonical_pins([p]);
+  match parse_zed_pins(emitted) { #ok(rs) -> if rs.len == 1 then 111 else 0, #err(_) -> 0 }
+}

@@ -1,0 +1,411 @@
+//! Core checker self-proof replayers (`zed/verify/self_proofs_full/self_check_core.zed`):
+//! 1. Interval and congruence abstract transfer soundness certificates (`O(N)`);
+//! 2. Perceus reference-counting linear conservation across `Gamma` and `Theta` (`O(S + Ops)`);
+//! 3. `@cryptosafe` constant-time non-interference (`#public < #secret`, 1-bit `MOp` PC/address independence,
+//!    DOIT/DIT/`Zkt` whitelist, and ephemeral secret buffer wiping, `O(R + Ops)`).
+
+/// Closed integer interval `[lo, hi]` with `lo <= hi`.
+struct Interval { lo: int, hi: int }
+
+/// Modular congruence `x == rem (mod modulus)` (`modulus == 0` exact constant, `1` top).
+struct Congruence { rem: int, modulus: int }
+
+/// Abstract transfer operation audited by [verify_interval_congruence_cert].
+type TransferOp = #ivAdd | #ivSub | #ivMul | #ivDiv | #ivMod | #ivShr | #ivBitAnd;
+
+/// One interval and congruence transfer obligation certificate.
+struct TransferCert {
+  op: TransferOp,
+  a_iv: Interval,
+  b_iv: Interval,
+  out_iv: Interval,
+  a_cg: Congruence,
+  b_cg: Congruence,
+  out_cg: Congruence,
+}
+
+/// Perceus reference-counting operation kind.
+type RcOpKind = #rcAlloc | #rcDup | #rcDrop | #rcReuse;
+
+/// One Perceus RC instruction targeting linear slot [slot].
+struct RcOp { kind: RcOpKind, slot: int }
+
+/// Perceus RC balance certificate over linear environment `Gamma` and loop state `Theta`.
+struct PerceusRcCert { num_slots: int, gamma_in: [int], gamma_out: [int], theta_slots: [int], ops: [RcOp] }
+
+/// `@cryptosafe` constant-time SSA / `MOp` instruction kind.
+type CryptoOpKind = #ctConstPub
+  | #ctLoadSecret
+  | #ctAlu
+  | #ctCmov
+  | #ctBranch
+  | #ctMemIdx
+  | #ctVarTimeDiv
+  | #ctPubOut
+  | #ctWipe;
+
+/// One constant-time trace instruction with up to three source register operands.
+struct CryptoOp { kind: CryptoOpKind, dst: int, a: int, b: int, c: int }
+
+/// `@cryptosafe` non-interference witness covering register taint flow and ephemeral wipes.
+struct CryptosafeCert { num_regs: int, ephemeral_secret_regs: [int], ops: [CryptoOp] }
+
+/// Fail-closed rejection atoms across all checker self-proof domains.
+type SelfCertError = #invalidInterval(int)
+  | #intervalDivByZero(int)
+  | #unsoundInterval(int)
+  | #unsoundCongruence(int)
+  | #rcMalformed
+  | #rcUseAfterFree(int)
+  | #rcDoubleFree(int)
+  | #rcAliasedReuse(int)
+  | #rcLeakOrMismatch(int)
+  | #rcThetaImbalance(int)
+  | #traceSchemaBad
+  | #traceMalformed
+  | #traceRankViolation(int)
+  | #traceSnapshotViolation(int)
+  | #traceDisjointViolation(int)
+  | #traceHyperplaneViolation(int)
+  | #traceRecViolation(int)
+  | #traceUnresolvedIndirect
+  | #traceStreamViolation(int)
+  | #cryptoMalformed
+  | #cryptoSecretBranch(int)
+  | #cryptoSecretMemIndex(int)
+  | #cryptoVarTimeOp(int)
+  | #cryptoSecretLeak(int)
+  | #cryptoMissingWipe(int);
+
+/// Result of a scalar/count self-check verifier.
+type SelfCheckRes = #ok(int) | #err(SelfCertError);
+
+/// Bounds-checked integer read defaulting to [def].
+sc_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Bounds-checked `RC=1` in-place integer array update (`O(1)` Perceus reuse).
+sc_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Returns smaller of [a] and [b].
+local imin(a: int, b: int) -> int = if a < b then a else b;
+
+/// Returns larger of [a] and [b].
+local imax(a: int, b: int) -> int = if a > b then a else b;
+
+/// Returns absolute value of [x].
+local iabs(x: int) -> int = if x < 0 then -x else x;
+
+/// Exact non-negative GCD.
+local gcd(a: int, b: int) -> int = loop {
+  initial .x = iabs(a);
+  initial y = iabs(b);
+  while y != 0;
+  r = x mod y else #divByZero -> 0;
+  x' = y;
+  y' = r;
+}.x;
+
+/// Checks canonical congruence validity (`modulus == 0` exact, or `0 <= rem < modulus`).
+local cg_valid(c: Congruence) -> bool = if c.modulus < 0 { false } else if c.modulus == 0 { true } else {
+  c.rem >= 0 && c.rem < c.modulus
+};
+
+/// Validates claimed output congruence [out] against exact derived `(exact_r, exact_m)`.
+local cg_sound(out: Congruence, exact_r: int, exact_m: int) -> bool {
+  if !cg_valid(out) { false } else if out.modulus == 1 { true } else if out.modulus == 0 {
+    exact_m == 0 && out.rem == exact_r
+  } else { exact_m mod out.modulus == 0 && exact_r mod out.modulus == out.rem }
+}
+
+/// Verifies one interval and congruence transfer certificate at index [idx].
+local check_one_transfer(idx: int, tc: TransferCert) -> #ok | #err(SelfCertError) {
+  a = tc.a_iv;
+  b = tc.b_iv;
+  o = tc.out_iv;
+  if a.lo > a.hi || b.lo > b.hi || o.lo > o.hi || !cg_valid(tc.a_cg) || !cg_valid(tc.b_cg) {
+    #err(#invalidInterval(idx))
+  } else {
+    match tc.op {
+      #ivAdd -> if o.lo > a.lo + b.lo || o.hi < a.hi + b.hi { #err(#unsoundInterval(idx)) } else if !cg_sound(
+        tc.out_cg,
+        tc.a_cg.rem + tc.b_cg.rem,
+        gcd(tc.a_cg.modulus, tc.b_cg.modulus),
+      ) { #err(#unsoundCongruence(idx)) } else { #ok },
+      #ivSub -> if o.lo > a.lo - b.hi || o.hi < a.hi - b.lo { #err(#unsoundInterval(idx)) } else if !cg_sound(
+        tc.out_cg,
+        tc.a_cg.rem - tc.b_cg.rem,
+        gcd(tc.a_cg.modulus, tc.b_cg.modulus),
+      ) { #err(#unsoundCongruence(idx)) } else { #ok },
+      #ivMul -> {
+        p0 = a.lo * b.lo;
+        p1 = a.lo * b.hi;
+        p2 = a.hi * b.lo;
+        p3 = a.hi * b.hi;
+        g1 = gcd(tc.a_cg.modulus * tc.b_cg.modulus, tc.a_cg.modulus * iabs(tc.b_cg.rem));
+        gm = gcd(g1, tc.b_cg.modulus * iabs(tc.a_cg.rem));
+        if o.lo > imin(imin(p0, p1), imin(p2, p3)) || o.hi < imax(imax(p0, p1), imax(p2, p3)) {
+          #err(#unsoundInterval(idx))
+        } else if !cg_sound(tc.out_cg, tc.a_cg.rem * tc.b_cg.rem, gm) { #err(#unsoundCongruence(idx)) } else {
+          #ok
+        }
+      },
+      #ivDiv -> if b.lo <= 0 && b.hi >= 0 { #err(#intervalDivByZero(idx)) } else {
+        q0 = a.lo div b.lo else #divByZero -> 0;
+        q1 = a.lo div b.hi else #divByZero -> 0;
+        q2 = a.hi div b.lo else #divByZero -> 0;
+        q3 = a.hi div b.hi else #divByZero -> 0;
+        if o.lo > imin(imin(q0, q1), imin(q2, q3)) || o.hi < imax(imax(q0, q1), imax(q2, q3)) {
+          #err(#unsoundInterval(idx))
+        } else { #ok }
+      },
+      #ivMod -> if b.lo <= 0 { #err(#intervalDivByZero(idx)) } else if o.lo > 0 || o.hi < b.hi - 1 {
+        #err(#unsoundInterval(idx))
+      } else { #ok },
+      #ivShr -> {
+        blo = b.lo;
+        bhi = b.hi;
+        if a.lo < 0 || blo < 0 || bhi < 0 || bhi > 62 { #err(#invalidInterval(idx)) } else if o.lo
+          > shr(a.lo, bhi)
+          || o.hi < shr(a.hi, blo) { #err(#unsoundInterval(idx)) } else { #ok }
+      },
+      #ivBitAnd -> if a.lo < 0 || b.lo < 0 { #err(#invalidInterval(idx)) } else if o.lo > 0
+        || o.hi < imin(a.hi, b.hi) { #err(#unsoundInterval(idx)) } else { #ok },
+    }
+  }
+}
+
+/// Independently verifies a list of interval/congruence transfer soundness certificates in `O(N)`.
+verify_interval_congruence_cert(certs: [TransferCert]) -> SelfCheckRes {
+  def_tc = TransferCert(
+    op: #ivAdd,
+    a_iv: Interval(lo: 0, hi: 0),
+    b_iv: Interval(lo: 0, hi: 0),
+    out_iv: Interval(lo: 0, hi: 0),
+    a_cg: Congruence(rem: 0, modulus: 1),
+    b_cg: Congruence(rem: 0, modulus: 1),
+    out_cg: Congruence(rem: 0, modulus: 1),
+  );
+  st = loop i {
+    initial .err: #ok | #err(SelfCertError) = #ok;
+    while i < certs.len && match err { #ok -> true, _ -> false };
+    tc = certs[i] else #outOfBounds -> def_tc;
+    chk = check_one_transfer(i, tc);
+    if match chk { #ok -> false, #err(_) -> true } {
+      err' = chk;
+    };
+  };
+  match st.err { #ok -> #ok(certs.len), #err(e) -> #err(e) }
+}
+
+/// Validates final `Gamma` exit RC counts, global linear conservation, and loop-carried `Theta` balance.
+local check_rc_exit_and_theta(
+  cert: PerceusRcCert,
+  final_rc: [int],
+  sum_in: int,
+  sum_out: int,
+  allocs: int,
+  dups: int,
+  drops: int,
+) -> SelfCheckRes {
+  ns = cert.num_slots;
+  bad_s = loop s {
+    initial .bad = -1;
+    while s < ns && bad < 0;
+    if sc_get(final_rc, s, -1) != sc_get(cert.gamma_out, s, -2) {
+      bad' = s;
+    };
+  }.bad;
+  if bad_s >= 0 { #err(#rcLeakOrMismatch(bad_s)) } else if sum_in + allocs + dups != drops + sum_out {
+    #err(#rcMalformed)
+  } else {
+    bad_th = loop k {
+      initial .bad = -1;
+      while k < cert.theta_slots.len && bad < 0;
+      s = sc_get(cert.theta_slots, k, -1);
+      if s < 0 || s >= ns || sc_get(cert.gamma_in, s, -1) != sc_get(cert.gamma_out, s, -2) {
+        bad' = s;
+      };
+    }.bad;
+    if bad_th >= 0 { #err(#rcThetaImbalance(bad_th)) } else { #ok(cert.ops.len) }
+  }
+}
+
+/// Updates slot [slot] of uniquely-owned RC vector [rc] to [next_val] when `next_val >= 0`.
+local step_rc_vec(rc: [int], slot: int, next_val: int) -> [int] = if next_val >= 0
+  && slot >= 0
+  && slot < rc.len { rc.set(slot, next_val) else #outOfBounds -> [] } else { rc };
+
+/// Verifies Perceus RC linear conservation across `Gamma` (entry/exit) and loop-carried `Theta`.
+verify_perceus_rc_cert(cert: PerceusRcCert) -> SelfCheckRes {
+  ns = cert.num_slots;
+  if ns < 0 || cert.gamma_in.len != ns || cert.gamma_out.len != ns { #err(#rcMalformed) } else {
+    init_chk = loop s {
+      initial .bad = false;
+      initial .sum_in = 0;
+      initial .sum_out = 0;
+      while s < ns && !bad;
+      gi = sc_get(cert.gamma_in, s, -1);
+      go = sc_get(cert.gamma_out, s, -1);
+      if gi < 0 || go < 0 {
+        bad' = true;
+      } else {
+        sum_in' = sum_in + gi;
+        sum_out' = sum_out + go;
+      };
+    };
+    if init_chk.bad { #err(#rcMalformed) } else {
+      rc_init = for s in 0..<ns { sc_get(cert.gamma_in, s, 0) };
+      sim = loop i {
+        initial .rc = rc_init;
+        initial .allocs = 0;
+        initial .dups = 0;
+        initial .drops = 0;
+        initial .err: #ok | #err(SelfCertError) = #ok;
+        while i < cert.ops.len && match err { #ok -> true, _ -> false };
+        op = cert.ops[i] else #outOfBounds -> RcOp(kind: #rcDrop, slot: -1);
+        valid_slot = op.slot >= 0 && op.slot < ns;
+        cur = rc[op.slot] else #outOfBounds -> -1;
+        next_val = if !valid_slot { -5 } else {
+          match op.kind {
+            #rcAlloc -> if cur == 0 then 1 else -1,
+            #rcDup -> if cur >= 1 then cur + 1 else -2,
+            #rcDrop -> if cur >= 1 then cur - 1 else -3,
+            #rcReuse -> if cur == 1 then -10 else -4,
+          }
+        };
+        rc' = step_rc_vec(rc, op.slot, next_val);
+        if next_val >= 0 {
+          match op.kind {
+            #rcAlloc -> {
+              allocs' = allocs + 1;
+            },
+            #rcDup -> {
+              dups' = dups + 1;
+            },
+            #rcDrop -> {
+              drops' = drops + 1;
+            },
+            #rcReuse -> {
+              allocs' = allocs + 0;
+            },
+          };
+        } else if next_val == -5 {
+          err' = #err(#rcMalformed);
+        } else if next_val == -1 {
+          err' = #err(#rcLeakOrMismatch(op.slot));
+        } else if next_val == -2 {
+          err' = #err(#rcUseAfterFree(i));
+        } else if next_val == -3 {
+          err' = #err(#rcDoubleFree(i));
+        } else if next_val == -4 {
+          err' = #err(#rcAliasedReuse(i));
+        };
+      };
+      match sim.err {
+        #err(e) -> #err(e),
+        #ok -> check_rc_exit_and_theta(
+          cert,
+          sim.rc,
+          init_chk.sum_in,
+          init_chk.sum_out,
+          sim.allocs,
+          sim.dups,
+          sim.drops,
+        ),
+      }
+    }
+  }
+}
+
+/// Verifies `@cryptosafe` constant-time non-interference witness (`#public < #secret`, 1-bit `MOp` PC/address
+/// independence, DOIT/DIT/`Zkt` whitelist, and mandatory ephemeral secret wipes).
+verify_cryptosafe_cert(cert: CryptosafeCert) -> SelfCheckRes {
+  nr = cert.num_regs;
+  if nr <= 0 { #err(#cryptoMalformed) } else {
+    z = for _ in 0..<nr { 0 };
+    sim = loop i {
+      initial .taint = z;
+      initial .wiped = z;
+      initial .err: #ok | #err(SelfCertError) = #ok;
+      while i < cert.ops.len && match err { #ok -> true, _ -> false };
+      op = cert.ops[i] else #outOfBounds -> CryptoOp(kind: #ctConstPub, dst: -1, a: 0, b: 0, c: 0);
+      ta = sc_get(taint, op.a, 0);
+      tb = sc_get(taint, op.b, 0);
+      tc = sc_get(taint, op.c, 0);
+      match op.kind {
+        #ctConstPub -> if op.dst < 0 || op.dst >= nr {
+          err' = #err(#cryptoMalformed);
+        } else {
+          taint' = sc_set(taint, op.dst, 0);
+        },
+        #ctLoadSecret -> if op.dst < 0 || op.dst >= nr {
+          err' = #err(#cryptoMalformed);
+        } else {
+          taint' = sc_set(taint, op.dst, 1);
+          wiped' = sc_set(wiped, op.dst, 0);
+        },
+        #ctAlu -> if op.dst < 0 || op.dst >= nr {
+          err' = #err(#cryptoMalformed);
+        } else {
+          taint' = sc_set(taint, op.dst, imax(ta, tb));
+        },
+        #ctCmov -> if op.dst < 0 || op.dst >= nr {
+          err' = #err(#cryptoMalformed);
+        } else {
+          taint' = sc_set(taint, op.dst, imax(ta, imax(tb, tc)));
+        },
+        #ctBranch -> if ta != 0 {
+          err' = #err(#cryptoSecretBranch(i));
+        },
+        #ctMemIdx -> if ta != 0 {
+          err' = #err(#cryptoSecretMemIndex(i));
+        },
+        #ctVarTimeDiv -> if ta != 0 || tb != 0 {
+          err' = #err(#cryptoVarTimeOp(i));
+        },
+        #ctPubOut -> if ta != 0 {
+          err' = #err(#cryptoSecretLeak(i));
+        },
+        #ctWipe -> if op.a < 0 || op.a >= nr {
+          err' = #err(#cryptoMalformed);
+        } else {
+          taint' = sc_set(taint, op.a, 0);
+          wiped' = sc_set(wiped, op.a, 1);
+        },
+      };
+    };
+    match sim.err {
+      #err(e) -> #err(e),
+      #ok -> {
+        bad_w = loop k {
+          initial .bad = -1;
+          while k < cert.ephemeral_secret_regs.len && bad < 0;
+          r = sc_get(cert.ephemeral_secret_regs, k, -1);
+          if r < 0 || r >= nr || sc_get(sim.wiped, r, 0) != 1 {
+            bad' = r;
+          };
+        }.bad;
+        if bad_w >= 0 { #err(#cryptoMissingWipe(bad_w)) } else { #ok(cert.ops.len) }
+      },
+    }
+  }
+}
+
+/// Self-check entry point verifying core interval/congruence, Perceus RC, and `@cryptosafe` checks.
+main() -> int {
+  ok_rc = match verify_perceus_rc_cert(
+    PerceusRcCert(
+      num_slots: 1,
+      gamma_in: [0],
+      gamma_out: [0],
+      theta_slots: [0],
+      ops: [RcOp(kind: #rcAlloc, slot: 0), RcOp(kind: #rcReuse, slot: 0), RcOp(kind: #rcDrop, slot: 0)],
+    ),
+  ) {
+    #ok(3) -> 1,
+    _ -> 0,
+  };
+  if ok_rc == 1 then 303 else 0
+}

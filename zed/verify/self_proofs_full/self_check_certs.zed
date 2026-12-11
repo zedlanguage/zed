@@ -1,0 +1,425 @@
+//! Complete checker self-proof replayer (`zed/verify/self_proofs_full/self_check_certs.zed`): coordinates
+//! interval/congruence transfer soundness, Perceus RC balance across `Gamma`/`Theta`, `TraceOrderCert`
+//! `Grade::Proved` DAG stratification (Tiers 1, 2, 3A, 3B, 3C), and `@cryptosafe` constant-time
+//! non-interference witness verification with `PortCaps = []`.
+
+import self_check_core.{
+  Congruence,
+  CryptoOp,
+  CryptosafeCert,
+  Interval,
+  PerceusRcCert,
+  RcOp,
+  SelfCertError,
+  SelfCheckRes,
+  TransferCert,
+  sc_get,
+  verify_cryptosafe_cert,
+  verify_interval_congruence_cert,
+  verify_perceus_rc_cert,
+};
+
+/// Complete `TraceOrderCert` input covering Tiers 1, 2, 3A hyperplane, 3B rec SCC, and 3C stream.
+struct TraceOrderInput {
+  schema_version: int,
+  node_count: int,
+  rank_epochs: [int],
+  rank_steps: [int],
+  edge_src: [int],
+  edge_dst: [int],
+  vr_src: [int],
+  vr_dst: [int],
+  vr_epoch: [int],
+  disj_off: [int],
+  disj_keys: [int],
+  hp_dim: int,
+  hp_normal: [int],
+  hp_deps: [int],
+  rec_src: [int],
+  rec_dst: [int],
+  rec_rank: [int],
+  unresolved_indirect: int,
+  stream_scope_ops: [int],
+  stream_cycle_deltas: [int],
+}
+
+/// Summary emitted when `TraceOrderCert` attains `Grade::Proved`.
+struct TraceOrderProved { tier1_edges: int, tier2_checks: int, tier3_checks: int, stream_cycles: int }
+
+/// Result of [verify_trace_order_cert], returning `#proved` strictly at `Grade::Proved`.
+type TraceOrderRes = #proved(TraceOrderProved) | #err(SelfCertError);
+
+/// Checks strict lexicographic `(epoch, step)` ordering for two `VersionRank` entries.
+local rank_lt(se: int, ss: int, de: int, ds: int) -> bool = se < de || se == de && ss < ds;
+
+/// Verifies Tier 1/2 rank edges, snapshot reads, and disjoint-write partitions of [t].
+local check_trace_tiers12(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
+  nr = t.node_count;
+  e_bad = loop i {
+    initial .bad = -1;
+    while i < t.edge_src.len && bad < 0;
+    u = sc_get(t.edge_src, i, -1);
+    v = sc_get(t.edge_dst, i, -1);
+    if u < 0 || u >= nr || v < 0 || v >= nr {
+      bad' = i;
+    } else {
+      se = sc_get(t.rank_epochs, u, -1);
+      ss = sc_get(t.rank_steps, u, -1);
+      de = sc_get(t.rank_epochs, v, -1);
+      ds = sc_get(t.rank_steps, v, -1);
+      if se < 0 || ss < 0 || de < 0 || ds < 0 || !rank_lt(se, ss, de, ds) {
+        bad' = i;
+      };
+    };
+  }.bad;
+  if e_bad >= 0 { #err(#traceRankViolation(e_bad)) } else {
+    vr_bad = loop i {
+      initial .bad = -1;
+      while i < t.vr_src.len && bad < 0;
+      u = sc_get(t.vr_src, i, -1);
+      v = sc_get(t.vr_dst, i, -1);
+      ep = sc_get(t.vr_epoch, i, -1);
+      se = sc_get(t.rank_epochs, u, -1);
+      ss = sc_get(t.rank_steps, u, -1);
+      de = sc_get(t.rank_epochs, v, -1);
+      ds = sc_get(t.rank_steps, v, -1);
+      if u < 0 || u >= nr || v < 0 || v >= nr || ep < 0 || se != ep || ep > de || !rank_lt(se, ss, de, ds) {
+        bad' = i;
+      };
+    }.bad;
+    if vr_bad >= 0 { #err(#traceSnapshotViolation(vr_bad)) } else {
+      nsets = if t.disj_off.len > 0 then t.disj_off.len - 1 else 0;
+      d_bad = loop s {
+        initial .bad = -1;
+        while s < nsets && bad < 0;
+        a = sc_get(t.disj_off, s, 0);
+        b = sc_get(t.disj_off, s + 1, 0);
+        if a < 0 || b > t.disj_keys.len || b - a < 2 {
+          bad' = s;
+        } else {
+          is_asc = loop k {
+            initial .ok = true;
+            while k < b - a - 1 && ok;
+            if sc_get(t.disj_keys, a + k, 0) >= sc_get(t.disj_keys, a + k + 1, 0) {
+              ok' = false;
+            };
+          }.ok;
+          if !is_asc {
+            bad' = s;
+          };
+        };
+      }.bad;
+      if d_bad >= 0 { #err(#traceDisjointViolation(d_bad)) } else { #ok }
+    }
+  }
+}
+
+/// Verifies Tier 3A hyperplane wavefronts, 3B recursive SCC descent, and 3C stream scoping.
+local check_trace_tier3(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
+  dim = t.hp_dim;
+  hp_bad = if dim <= 0 { if t.hp_deps.len == 0 then -1 else 0 } else if t.hp_normal.len != dim
+    || t.hp_deps.len mod dim != 0 { 0 } else {
+    nvec = t.hp_deps.len div dim;
+    loop v {
+      initial .bad = -1;
+      while v < nvec && bad < 0;
+      dot = loop d {
+        initial .acc = 0;
+        while d < dim;
+        acc' = acc + sc_get(t.hp_normal, d, 0) * sc_get(t.hp_deps, v * dim + d, 0);
+      }.acc;
+      if dot < 1 {
+        bad' = v;
+      };
+    }.bad
+  };
+  if hp_bad >= 0 { #err(#traceHyperplaneViolation(hp_bad)) } else if t.unresolved_indirect != 0 {
+    #err(#traceUnresolvedIndirect)
+  } else {
+    r_bad = loop i {
+      initial .bad = -1;
+      while i < t.rec_src.len && bad < 0;
+      u = sc_get(t.rec_src, i, -1);
+      v = sc_get(t.rec_dst, i, -1);
+      if u < 0
+        || u >= t.rec_rank.len
+        || v < 0
+        || v >= t.rec_rank.len
+        || sc_get(t.rec_rank, v, 0) >= sc_get(t.rec_rank, u, 0) {
+        bad' = i;
+      };
+    }.bad;
+    if r_bad >= 0 { #err(#traceRecViolation(r_bad)) } else {
+      sc = loop i {
+        initial .depth = 0;
+        initial .bad = -1;
+        while i < t.stream_scope_ops.len && bad < 0;
+        op = sc_get(t.stream_scope_ops, i, 0);
+        nd = if op == 1 then depth + 1 else if op == -1 then depth - 1 else -1;
+        if nd < 0 {
+          bad' = i;
+        } else {
+          depth' = nd;
+        };
+      };
+      if sc.bad >= 0 || sc.depth != 0 { #err(#traceStreamViolation(sc.bad)) } else {
+        cy_bad = loop i {
+          initial .bad = -1;
+          while i < t.stream_cycle_deltas.len && bad < 0;
+          if sc_get(t.stream_cycle_deltas, i, 0) < 1 {
+            bad' = i;
+          };
+        }.bad;
+        if cy_bad >= 0 { #err(#traceStreamViolation(cy_bad)) } else { #ok }
+      }
+    }
+  }
+}
+
+/// Verifies `TraceOrderCert` DAG stratification at `Grade::Proved` across Tiers 1, 2, and 3.
+verify_trace_order_cert(t: TraceOrderInput) -> TraceOrderRes {
+  if t.schema_version != 1 { #err(#traceSchemaBad) } else if t.node_count < 0
+    || t.rank_epochs.len != t.node_count
+    || t.rank_steps.len != t.node_count
+    || t.edge_src.len != t.edge_dst.len
+    || t.vr_src.len != t.vr_dst.len
+    || t.vr_src.len != t.vr_epoch.len
+    || t.rec_src.len != t.rec_dst.len { #err(#traceMalformed) } else {
+    match check_trace_tiers12(t) {
+      #err(e) -> #err(e),
+      #ok -> match check_trace_tier3(t) {
+        #err(e) -> #err(e),
+        #ok -> #proved(
+          TraceOrderProved(
+            tier1_edges: t.edge_src.len,
+            tier2_checks: t.vr_src.len + t.disj_keys.len,
+            tier3_checks: t.rec_src.len + t.hp_deps.len,
+            stream_cycles: t.stream_cycle_deltas.len,
+          ),
+        ),
+      },
+    }
+  }
+}
+
+/// Builds a linear `N`-slot Perceus RC benchmark workload (`alloc`, `reuse`, `drop`).
+build_rc_bench_cert(n: int) -> PerceusRcCert {
+  k = if n < 4 then 4 else n;
+  zeros = for _ in 0..<k { 0 };
+  ops = loop i {
+    initial .o: [RcOp] = [];
+    while i < k;
+    o' = o
+      .push(RcOp(kind: #rcAlloc, slot: i))
+      .push(RcOp(kind: #rcReuse, slot: i))
+      .push(RcOp(kind: #rcDrop, slot: i));
+  }.o;
+  PerceusRcCert(num_slots: k, gamma_in: zeros, gamma_out: zeros, theta_slots: [0], ops:)
+}
+
+/// Builds a linear `N`-node `TraceOrderCert` benchmark workload (`Grade::Proved`).
+build_trace_bench_cert(n: int) -> TraceOrderInput {
+  k = if n < 4 then 4 else n;
+  epochs = for _ in 0..<k { 0 };
+  steps = for i in 0..<k { i };
+  src = for i in 0..<k - 1 { i };
+  dst = for i in 0..<k - 1 { i + 1 };
+  TraceOrderInput(
+    schema_version: 1,
+    node_count: k,
+    rank_epochs: epochs,
+    rank_steps: steps,
+    edge_src: src,
+    edge_dst: dst,
+    vr_src: [],
+    vr_dst: [],
+    vr_epoch: [],
+    disj_off: [0, 2],
+    disj_keys: [1, 2],
+    hp_dim: 2,
+    hp_normal: [1, 1],
+    hp_deps: [1, 0, 0, 1],
+    rec_src: [0],
+    rec_dst: [1],
+    rec_rank: [2, 1],
+    unresolved_indirect: 0,
+    stream_scope_ops: [1, -1],
+    stream_cycle_deltas: [1],
+  )
+}
+
+/// Runs `verify_perceus_rc_cert` returning `1` on `#ok` else `0`.
+verify_rc_bench_status(cert: PerceusRcCert) -> int = match verify_perceus_rc_cert(cert) {
+  #ok(_) -> 1,
+  #err(_) -> 0,
+};
+
+/// Runs [verify_trace_order_cert] returning `1` on `#proved` else `0`.
+verify_trace_bench_status(t: TraceOrderInput) -> int = match verify_trace_order_cert(t) {
+  #proved(_) -> 1,
+  #err(_) -> 0,
+};
+
+/// Runs `verify_interval_congruence_cert` returning `1` on `#ok` else `0`.
+verify_iv_status(certs: [TransferCert]) -> int = match verify_interval_congruence_cert(certs) {
+  #ok(_) -> 1,
+  #err(_) -> 0,
+};
+
+/// Runs `verify_cryptosafe_cert` returning `1` on `#ok` else `0`.
+verify_crypto_status(cert: CryptosafeCert) -> int = match verify_cryptosafe_cert(cert) {
+  #ok(_) -> 1,
+  #err(_) -> 0,
+};
+
+/// Flat JIT-callable `TraceOrderCert` verifier taking live compiled unit rank/edge tables.
+verify_trace_flat(
+  epochs: [int],
+  steps: [int],
+  edge_src: [int],
+  edge_dst: [int],
+  unresolved_indirect: int,
+) -> int {
+  inp = TraceOrderInput(
+    schema_version: 1,
+    node_count: epochs.len,
+    rank_epochs: epochs,
+    rank_steps: steps,
+    edge_src:,
+    edge_dst:,
+    vr_src: [],
+    vr_dst: [],
+    vr_epoch: [],
+    disj_off: [],
+    disj_keys: [],
+    hp_dim: 0,
+    hp_normal: [],
+    hp_deps: [],
+    rec_src: [],
+    rec_dst: [],
+    rec_rank: [],
+    unresolved_indirect:,
+    stream_scope_ops: [],
+    stream_cycle_deltas: [],
+  );
+  match verify_trace_order_cert(inp) {
+    #proved(_) -> 1,
+    #err(#traceRankViolation(_)) -> -1,
+    #err(#traceUnresolvedIndirect) -> -2,
+    #err(_) -> -3,
+  }
+}
+
+/// Self-test helper covering interval/congruence transfer and Perceus RC certificates.
+local self_test_iv_and_rc() -> int {
+  ok_iv = verify_iv_status(
+    [
+      TransferCert(
+        op: #ivAdd,
+        a_iv: Interval(lo: 2, hi: 6),
+        b_iv: Interval(lo: 4, hi: 8),
+        out_iv: Interval(lo: 6, hi: 14),
+        a_cg: Congruence(rem: 0, modulus: 2),
+        b_cg: Congruence(rem: 0, modulus: 4),
+        out_cg: Congruence(rem: 0, modulus: 2),
+      ),
+    ],
+  );
+  bad_iv = match verify_interval_congruence_cert(
+    [
+      TransferCert(
+        op: #ivAdd,
+        a_iv: Interval(lo: 2, hi: 6),
+        b_iv: Interval(lo: 4, hi: 8),
+        out_iv: Interval(lo: 7, hi: 14),
+        a_cg: Congruence(rem: 0, modulus: 1),
+        b_cg: Congruence(rem: 0, modulus: 1),
+        out_cg: Congruence(rem: 0, modulus: 1),
+      ),
+    ],
+  ) {
+    #err(#unsoundInterval(0)) -> 1,
+    _ -> 0,
+  };
+  ok_rc = verify_rc_bench_status(build_rc_bench_cert(8));
+  bad_rc = match verify_perceus_rc_cert(
+    PerceusRcCert(
+      num_slots: 1,
+      gamma_in: [1],
+      gamma_out: [0],
+      theta_slots: [],
+      ops: [RcOp(kind: #rcDup, slot: 0), RcOp(kind: #rcReuse, slot: 0), RcOp(kind: #rcDrop, slot: 0)],
+    ),
+  ) {
+    #err(#rcAliasedReuse(1)) -> 1,
+    _ -> 0,
+  };
+  ok_iv + bad_iv + ok_rc + bad_rc
+}
+
+/// Self-test helper covering `TraceOrderCert` stratification and `@cryptosafe` non-interference.
+local self_test_trace_and_crypto() -> int {
+  ok_to = verify_trace_bench_status(build_trace_bench_cert(8));
+  bad_to = match verify_trace_order_cert(
+    TraceOrderInput(
+      schema_version: 1,
+      node_count: 2,
+      rank_epochs: [0, 0],
+      rank_steps: [2, 1],
+      edge_src: [0],
+      edge_dst: [1],
+      vr_src: [],
+      vr_dst: [],
+      vr_epoch: [],
+      disj_off: [],
+      disj_keys: [],
+      hp_dim: 0,
+      hp_normal: [],
+      hp_deps: [],
+      rec_src: [],
+      rec_dst: [],
+      rec_rank: [],
+      unresolved_indirect: 0,
+      stream_scope_ops: [],
+      stream_cycle_deltas: [],
+    ),
+  ) {
+    #err(#traceRankViolation(0)) -> 1,
+    _ -> 0,
+  };
+  ok_ct = verify_crypto_status(
+    CryptosafeCert(
+      num_regs: 3,
+      ephemeral_secret_regs: [1],
+      ops: [
+        CryptoOp(kind: #ctConstPub, dst: 0, a: 0, b: 0, c: 0),
+        CryptoOp(kind: #ctLoadSecret, dst: 1, a: 0, b: 0, c: 0),
+        CryptoOp(kind: #ctCmov, dst: 2, a: 1, b: 0, c: 1),
+        CryptoOp(kind: #ctWipe, dst: 0, a: 1, b: 0, c: 0),
+        CryptoOp(kind: #ctPubOut, dst: 0, a: 0, b: 0, c: 0),
+      ],
+    ),
+  );
+  bad_ct = match verify_cryptosafe_cert(
+    CryptosafeCert(
+      num_regs: 2,
+      ephemeral_secret_regs: [],
+      ops: [
+        CryptoOp(kind: #ctLoadSecret, dst: 0, a: 0, b: 0, c: 0),
+        CryptoOp(kind: #ctBranch, dst: 0, a: 0, b: 0, c: 0),
+      ],
+    ),
+  ) {
+    #err(#cryptoSecretBranch(1)) -> 1,
+    _ -> 0,
+  };
+  ok_to + bad_to + ok_ct + bad_ct
+}
+
+/// Self-check verifying all 4 checker self-proof domains plus fail-closed tamper rejections.
+self_check_certs_self_test() -> int = if self_test_iv_and_rc() + self_test_trace_and_crypto() == 8 {
+  404
+} else { 0 };
+
+/// Entry point returning `404` when all 4 self-check certificate verifiers and negatives pass.
+main() -> int = self_check_certs_self_test();

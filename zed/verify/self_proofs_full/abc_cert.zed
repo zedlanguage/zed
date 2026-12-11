@@ -1,0 +1,379 @@
+//! Standalone zero-compiler-dependency Artifact Behavioral Certificate (ABC) envelope verifier
+//! (`zed/verify/self_proofs_full/abc_cert.zed`, `PortCaps = []`).
+//!
+//! Enforces `package v1`, `schema v2`, exact BLAKE3-256 and FIPS 180-4 SHA-256 binding over real `.wasm`/ELF
+//! binary bytes, pinned `wall_id`, strict Lean 4 axiom whitelisting (`propext`, `Classical.choice`,
+//! `Quot.sound` only; rejecting `sorryAx` and `@[implemented_by]`/`@[extern]`), and pairs directly with Truss
+//! contract-scoped `zed.proof` publication (`contract_proof.zed`).
+
+import contract_proof.{
+  CallerContractQuery,
+  PublishedContractProof,
+  publish_contract_proof,
+  verify_caller_against_contract,
+  verify_truss_flat,
+};
+
+import crypto_digest.{blake3_bytes, ct_bytes_eq, sha256_bytes};
+
+/// Target binary format bound by an [AbcEnvelope] (`1` = ELF `\x7fELF`, `2` = WASM `\x00asm`).
+type ArtifactKind = int[1..=2];
+
+/// Artifact Behavioral Certificate envelope (`package v1`, `schema v2`).
+struct AbcEnvelope {
+  pkg_version: int,
+  schema_version: int,
+  artifact_kind: int,
+  expected_blake3: [int],
+  expected_sha256: [int],
+  wall_id: [int],
+  axiom_lines: [int],
+  contract_digest: [int],
+  envelope_digest: [int],
+}
+
+/// Receipt emitted upon `CERTIFIED` ABC verification.
+struct AbcReceipt { artifact_bytes_len: int, axioms_checked: int, seal_word0: int }
+
+/// Fail-closed rejection atoms returned in `#declined(...)` verdicts.
+type AbcReject = #badPackageVersion
+  | #badSchemaVersion
+  | #badArtifactKind
+  | #badArtifactMagic
+  | #emptyWallId
+  | #wallIdMismatch
+  | #blake3Mismatch
+  | #sha256Mismatch
+  | #forbiddenAxiom(int)
+  | #envelopeDigestMismatch;
+
+/// Final verdict of [verify_abc_envelope].
+type AbcVerdict = #certified(AbcReceipt) | #declined(AbcReject);
+
+/// Bounds-checked byte read defaulting to `0`.
+local byte_at(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+/// Appends a 32-bit little-endian integer [v] to byte buffer [buf].
+local push_le32(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Compares slice `buf[start..end_pos]` against exact expected byte sequence [pat].
+local slice_eq(buf: [int], start: int, end_pos: int, pat: [int]) -> bool {
+  if end_pos - start != pat.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < pat.len && ok;
+      if byte_at(buf, start + i) != byte_at(pat, i) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Exact ASCII bytes for `"propext"`.
+local ax_propext() -> [int] = [112, 114, 111, 112, 101, 120, 116];
+
+/// Exact ASCII bytes for `"Classical.choice"`.
+local ax_classical_choice() -> [int] = [
+  67,
+  108,
+  97,
+  115,
+  115,
+  105,
+  99,
+  97,
+  108,
+  46,
+  99,
+  104,
+  111,
+  105,
+  99,
+  101,
+];
+
+/// Exact ASCII bytes for `"Quot.sound"`.
+local ax_quot_sound() -> [int] = [81, 117, 111, 116, 46, 115, 111, 117, 110, 100];
+
+/// Returns `true` iff `buf[start..end_pos]` is strictly one of the 3 Lean 4 core axioms (`propext`,
+/// `Classical.choice`, `Quot.sound`); rejects `sorryAx`, `@[implemented_by]`, etc.
+local is_whitelisted_axiom_slice(buf: [int], start: int, end_pos: int) -> bool = slice_eq(
+  buf,
+  start,
+  end_pos,
+  ax_propext(),
+)
+  || slice_eq(buf, start, end_pos, ax_classical_choice())
+  || slice_eq(buf, start, end_pos, ax_quot_sound());
+
+/// Validates newline-delimited (`\n` = 10) Lean 4 axiom names in `O(axiom_lines.len)` time.
+verify_lean_axioms(axiom_lines: [int]) -> #ok(int) | #err(int) {
+  n = axiom_lines.len;
+  st = loop i {
+    initial start = 0;
+    initial .count = 0;
+    initial .bad = -1;
+    while i <= n && bad < 0;
+    if i == n || byte_at(axiom_lines, i) == 10 {
+      end_pos = if i > start && byte_at(axiom_lines, i - 1) == 13 then i - 1 else i;
+      if end_pos > start {
+        if is_whitelisted_axiom_slice(axiom_lines, start, end_pos) {
+          count' = count + 1;
+        } else {
+          bad' = count;
+        };
+      };
+      start' = i + 1;
+    };
+  };
+  if st.bad >= 0 { #err(st.bad) } else { #ok(st.count) }
+}
+
+/// Builds a size-[n] axiom-whitelist lookup table (`1` at slots `0, 1, 2`, `0` elsewhere).
+build_axiom_table_o1(n: int) -> [int] {
+  k = if n < 4 then 4 else n;
+  for i in 0..<k { if i < 3 then 1 else 0 }
+}
+
+/// Zero-allocation `O(1)` Lean axiom-whitelist lookup over prebuilt [table].
+lookup_axiom_whitelist_o1(table: [int], code: int) -> int = if code >= 0 && code < table.len {
+  byte_at(table, code)
+} else { 0 };
+
+/// Validates binary target magic bytes: `\x7fELF` for kind `1` (ELF), `\x00asm` for kind `2` (WASM).
+local has_valid_artifact_magic(kind: int, bytes: [int]) -> bool {
+  if bytes.len < 4 { false } else if kind == 1 {
+    byte_at(bytes, 0) == 0x7F
+      && byte_at(bytes, 1) == 0x45
+      && byte_at(bytes, 2) == 0x4C
+      && byte_at(bytes, 3) == 0x46
+  } else if kind == 2 {
+    byte_at(bytes, 0) == 0x00
+      && byte_at(bytes, 1) == 0x61
+      && byte_at(bytes, 2) == 0x73
+      && byte_at(bytes, 3) == 0x6D
+  } else { false }
+}
+
+/// Computes canonical BLAKE3-256 envelope seal binding all ABC header fields and hashes.
+compute_abc_envelope_digest(
+  pkg_version: int,
+  schema_version: int,
+  artifact_kind: int,
+  expected_blake3: [int],
+  expected_sha256: [int],
+  wall_id: [int],
+  axiom_lines: [int],
+  contract_digest: [int],
+) -> [int] {
+  h0 = push_le32(
+    push_le32(push_le32([90, 69, 68, 45, 65, 66, 67, 45, 86, 50], pkg_version), schema_version),
+    artifact_kind,
+  );
+  h1 = push_le32(h0.concat(expected_blake3).concat(expected_sha256), wall_id.len).concat(wall_id);
+  h2 = push_le32(h1, axiom_lines.len).concat(axiom_lines);
+  blake3_bytes(push_le32(h2, contract_digest.len).concat(contract_digest))
+}
+
+/// Builds a canonically sealed `package v1`, `schema v2` [AbcEnvelope] for real binary bytes.
+seal_abc_envelope(
+  artifact_kind: ArtifactKind,
+  artifact_bytes: [int],
+  wall_id: [int],
+  axiom_lines: [int],
+  contract_digest: [int],
+) -> AbcEnvelope {
+  b3 = blake3_bytes(artifact_bytes);
+  s256 = sha256_bytes(artifact_bytes);
+  env_d = compute_abc_envelope_digest(1, 2, artifact_kind, b3, s256, wall_id, axiom_lines, contract_digest);
+  AbcEnvelope(
+    pkg_version: 1,
+    schema_version: 2,
+    artifact_kind:,
+    expected_blake3: b3,
+    expected_sha256: s256,
+    wall_id:,
+    axiom_lines:,
+    contract_digest:,
+    envelope_digest: env_d,
+  )
+}
+
+/// Independently verifies [env] directly against supplied `.wasm`/ELF [artifact_bytes] and [pinned_wall_id],
+/// returning `#certified` or fail-closed `#declined`.
+verify_abc_envelope(env: AbcEnvelope, artifact_bytes: [int], pinned_wall_id: [int]) -> AbcVerdict {
+  if env.pkg_version != 1 { #declined(#badPackageVersion) } else if env.schema_version != 2 {
+    #declined(#badSchemaVersion)
+  } else if env.artifact_kind != 1 && env.artifact_kind != 2 {
+    #declined(#badArtifactKind)
+  } else if !has_valid_artifact_magic(env.artifact_kind, artifact_bytes) {
+    #declined(#badArtifactMagic)
+  } else if pinned_wall_id.len == 0 || env.wall_id.len == 0 { #declined(#emptyWallId) } else if !ct_bytes_eq(
+    env.wall_id,
+    pinned_wall_id,
+  ) { #declined(#wallIdMismatch) } else {
+    recomputed = compute_abc_envelope_digest(
+      env.pkg_version,
+      env.schema_version,
+      env.artifact_kind,
+      env.expected_blake3,
+      env.expected_sha256,
+      env.wall_id,
+      env.axiom_lines,
+      env.contract_digest,
+    );
+    if !ct_bytes_eq(recomputed, env.envelope_digest) { #declined(#envelopeDigestMismatch) } else {
+      match verify_lean_axioms(env.axiom_lines) {
+        #err(bad_idx) -> #declined(#forbiddenAxiom(bad_idx)),
+        #ok(ax_cnt) -> if !ct_bytes_eq(blake3_bytes(artifact_bytes), env.expected_blake3) {
+          #declined(#blake3Mismatch)
+        } else if !ct_bytes_eq(sha256_bytes(artifact_bytes), env.expected_sha256) {
+          #declined(#sha256Mismatch)
+        } else {
+          w0 = bitOr(
+            bitOr(byte_at(recomputed, 0), shl(byte_at(recomputed, 1), 8)),
+            bitOr(shl(byte_at(recomputed, 2), 16), shl(byte_at(recomputed, 3), 24)),
+          );
+          #certified(
+            AbcReceipt(artifact_bytes_len: artifact_bytes.len, axioms_checked: ax_cnt, seal_word0: w0),
+          )
+        },
+      }
+    }
+  }
+}
+
+/// Flat JIT-callable ABC verifier wrapper returning `1` (`#certified`) or negative reject code.
+verify_abc_flat(
+  pkg_version: int,
+  schema_version: int,
+  artifact_kind: int,
+  expected_blake3: [int],
+  expected_sha256: [int],
+  wall_id: [int],
+  pinned_wall_id: [int],
+  axiom_lines: [int],
+  contract_digest: [int],
+  artifact_bytes: [int],
+) -> int {
+  seal = compute_abc_envelope_digest(
+    pkg_version,
+    schema_version,
+    artifact_kind,
+    expected_blake3,
+    expected_sha256,
+    wall_id,
+    axiom_lines,
+    contract_digest,
+  );
+  env = AbcEnvelope(
+    pkg_version:,
+    schema_version:,
+    artifact_kind:,
+    expected_blake3:,
+    expected_sha256:,
+    wall_id:,
+    axiom_lines:,
+    contract_digest:,
+    envelope_digest: seal,
+  );
+  match verify_abc_envelope(env, artifact_bytes, pinned_wall_id) {
+    #certified(_) -> 1,
+    #declined(#badPackageVersion) -> -1,
+    #declined(#badSchemaVersion) -> -2,
+    #declined(#badArtifactKind) -> -3,
+    #declined(#badArtifactMagic) -> -4,
+    #declined(#emptyWallId) -> -5,
+    #declined(#wallIdMismatch) -> -6,
+    #declined(#blake3Mismatch) -> -7,
+    #declined(#sha256Mismatch) -> -8,
+    #declined(#forbiddenAxiom(_)) -> -9,
+    #declined(_) -> -10,
+  }
+}
+
+/// Builds a synthetic valid-magic ELF payload of [n] bytes for `1x -> 8x` ABC scaling benchmarks.
+build_elf_payload_bench(n: int) -> [int] {
+  k = if n < 64 then 64 else n;
+  for i in 0..<k {
+    if i == 0 then 0x7F else if i == 1 then 0x45 else if i == 2 then 0x4C else if i
+      == 3 then 0x46 else bitAnd(i * 31 + 7, 255)
+  }
+}
+
+/// Seals a valid [AbcEnvelope] for [payload] with standard Lean 4 core axioms for benchmarking.
+seal_abc_bench(payload: [int]) -> AbcEnvelope {
+  wall = blake3_bytes([119, 97, 108, 108]);
+  good_ax = ax_propext().push(10).concat(ax_classical_choice()).push(10).concat(ax_quot_sound());
+  seal_abc_envelope(1, payload, wall, good_ax, wall)
+}
+
+/// Runs [verify_abc_envelope] for benchmarking, returning `1` on `#certified` else `0`.
+verify_abc_bench_status(env: AbcEnvelope, payload: [int]) -> int {
+  match verify_abc_envelope(env, payload, env.wall_id) { #certified(_) -> 1, #declined(_) -> 0 }
+}
+
+/// Re-exported BLAKE3-256 helper callable through `abc_cert.zed` for end-to-end ELF hashing.
+abc_blake3(msg: [int]) -> [int] = blake3_bytes(msg);
+
+/// Re-exported Truss contract verifier callable through `abc_cert.zed` for end-to-end tests.
+check_truss_contract_flat(
+  pub_iface: [int],
+  pub_dec: [int],
+  pub_obl: [int],
+  pub_grade: int,
+  q_iface: [int],
+  q_dec: [int],
+  q_obl: [int],
+  q_impl: [int],
+) -> int = verify_truss_flat(pub_iface, pub_dec, pub_obl, pub_grade, q_iface, q_dec, q_obl, q_impl);
+
+/// Self-check verifying ELF/WASM ABC envelopes, tamper rejection, `wall_id`, Lean axiom whitelist, and Truss
+/// contract-scoped `zed.proof` provider-swap reuse.
+abc_cert_self_check() -> int {
+  elf = [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0];
+  wasm = [0x00, 0x61, 0x73, 0x6D, 1, 0, 0, 0];
+  wall = blake3_bytes([119, 97, 108, 108, 45, 49]);
+  bad_wall = blake3_bytes([119, 97, 108, 108, 45, 50]);
+  good_ax = ax_propext().push(10).concat(ax_classical_choice()).push(10).concat(ax_quot_sound());
+  sorry_ax = ax_propext().push(10).concat([115, 111, 114, 114, 121, 65, 120]);
+  impl_by = [64, 91, 105, 109, 112, 108, 101, 109, 101, 110, 116, 101, 100, 95, 98, 121, 93];
+  iface = blake3_bytes([79, 114, 100, 101, 114, 101, 100, 77, 97, 112]);
+  dec = blake3_bytes([100, 101, 99, 105, 100, 101, 115]);
+  obl = blake3_bytes([108, 97, 119, 95, 115, 111, 114, 116]);
+  pub_p: PublishedContractProof = publish_contract_proof(blake3_bytes([1]), iface, dec, 1, obl, wall, 2);
+  env_elf = seal_abc_envelope(1, elf, wall, good_ax, pub_p.publication_seal);
+  env_wasm = seal_abc_envelope(2, wasm, wall, good_ax, pub_p.publication_seal);
+  ok_elf = match verify_abc_envelope(env_elf, elf, wall) { #certified(_) -> 1, _ -> 0 };
+  ok_wasm = match verify_abc_envelope(env_wasm, wasm, wall) { #certified(_) -> 1, _ -> 0 };
+  bad_b = match verify_abc_envelope(env_elf, [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 1], wall) {
+    #declined(#blake3Mismatch) -> 1,
+    _ -> 0,
+  };
+  bad_w = match verify_abc_envelope(env_elf, elf, bad_wall) { #declined(#wallIdMismatch) -> 1, _ -> 0 };
+  env_s = seal_abc_envelope(1, elf, wall, sorry_ax, pub_p.publication_seal);
+  bad_s = match verify_abc_envelope(env_s, elf, wall) { #declined(#forbiddenAxiom(_)) -> 1, _ -> 0 };
+  env_ib = seal_abc_envelope(1, elf, wall, impl_by, pub_p.publication_seal);
+  bad_ib = match verify_abc_envelope(env_ib, elf, wall) { #declined(#forbiddenAxiom(_)) -> 1, _ -> 0 };
+  q1 = CallerContractQuery(
+    interface_sig_digest: iface,
+    decides_digest: dec,
+    kernel_version: 1,
+    obligation_digest: obl,
+    provider_impl_digest: blake3_bytes([1]),
+  );
+  ok_t1 = match verify_caller_against_contract(pub_p, q1) { #certified(_) -> 1, _ -> 0 };
+  ok_t2 = match verify_caller_against_contract(pub_p, q1 with { provider_impl_digest = blake3_bytes([2]) }) {
+    #certified(_) -> 1,
+    _ -> 0,
+  };
+  ok_o1 = lookup_axiom_whitelist_o1(build_axiom_table_o1(8), 2);
+  if ok_elf + ok_wasm + bad_b + bad_w + bad_s + bad_ib + ok_t1 + ok_t2 + ok_o1 == 9 then 909 else 0
+}
+
+/// Entry point returning `909` when all ABC & contract-scoped `zed.proof` checks pass.
+main() -> int = abc_cert_self_check();

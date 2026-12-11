@@ -1,0 +1,354 @@
+//! Real multi-tier conformance verdict and differential comparator
+//! (`zed/apps/conformance_real/conformance_runner.zed`, `PortCaps = []`).
+//!
+//! Compares actual process exit codes, exact canonical stdout bytes across all five execution tiers
+//! (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped Cranelift AOT ELF == MLIR/LLVM native ELF`),
+//! stripped binary sizes (`< 1 MB`), zero leaked compiler symbols, zero live RC heap objects
+//! (`live_objects() == 0`), and Cranelift-vs-LLVM timing parity, paired with hash-scoped diamond `zed.pins`
+//! verification.
+
+import blake3_pins.{PkgByteEntry, bp_blake3, bp_bytes_eq, bp_digest_prefix8, bp_get, bp_hash_pkg_entries};
+
+import diamond_pins.{DepNode, DiamondCertified, resolve_diamond_graph};
+
+import pin_parse.{DepEdge, PinRecord};
+
+/// Execution tier identifier (`0=kernel, 1=jit_pre, 2=jit_post, 3=cranelift_aot, 4=llvm_aot`).
+type ExecTier = int[0..=4];
+
+/// Captured runtime observation for one execution tier of a real `.zed` program.
+struct TierObservation {
+  tier: ExecTier,
+  exit_code: int,
+  stdout_bytes: [int],
+  elf_size_bytes: int,
+  compiler_sym_count: int,
+  live_objects: int,
+  exec_time_us: int,
+}
+
+/// Complete 5-tier conformance input for one real compiled and executed `.zed` program.
+struct ProgramConformanceInput {
+  program_name: [int],
+  kernel_obs: TierObservation,
+  jit_pre_obs: TierObservation,
+  jit_post_obs: TierObservation,
+  cranelift_aot_obs: TierObservation,
+  llvm_aot_obs: TierObservation,
+  max_elf_bytes: int,
+  max_timing_ratio_x100: int,
+}
+
+/// Fail-closed rejection atoms emitted on any real conformance divergence or hygiene failure.
+type ConformanceReject = #emptyCorpus
+  | #nonZeroExit(int, int)
+  | #stdoutMismatch(int)
+  | #elfSizeInvalid(int, int)
+  | #compilerSymbolLeak(int, int)
+  | #heapObjectLeak(int, int)
+  | #negativeTiming(int)
+  | #timingParityExceeded(int, int)
+  | #diamondPinFailed;
+
+/// Certified conformance receipt sealing real verified corpus metrics with a BLAKE3-256 digest.
+struct ConformanceReceipt {
+  programs_verified: int,
+  max_cranelift_elf_bytes: int,
+  max_llvm_elf_bytes: int,
+  coexisting_diamond_pkgs: int,
+  transcript_digest: [int],
+}
+
+/// Final verdict of real conformance comparison.
+type ConformanceVerdict = #certified(ConformanceReceipt) | #declined(ConformanceReject);
+
+/// Appends little-endian 32-bit integer [v] to byte buffer [buf].
+local push_le32(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Returns the larger of [a] and [b].
+local imax(a: int, b: int) -> int = if a > b then a else b;
+
+/// Returns the smaller of [a] and [b].
+local imin(a: int, b: int) -> int = if a < b then a else b;
+
+/// Validates one [TierObservation] against exit code, reference canonical stdout, heap leaks, ELF size
+/// ceiling, and compiler symbol hygiene.
+local check_one_tier(obs: TierObservation, ref_stdout: [int], require_elf: bool, max_elf_bytes: int) -> #ok
+  | #err(ConformanceReject) {
+  if obs.exit_code != 0 { #err(#nonZeroExit(obs.tier, obs.exit_code)) } else if !bp_bytes_eq(
+    obs.stdout_bytes,
+    ref_stdout,
+  ) { #err(#stdoutMismatch(obs.tier)) } else if obs.live_objects != 0 {
+    #err(#heapObjectLeak(obs.tier, obs.live_objects))
+  } else if obs.exec_time_us < 0 { #err(#negativeTiming(obs.tier)) } else if require_elf {
+    if obs.elf_size_bytes <= 0 || obs.elf_size_bytes >= max_elf_bytes {
+      #err(#elfSizeInvalid(obs.tier, obs.elf_size_bytes))
+    } else if obs.compiler_sym_count != 0 {
+      #err(#compilerSymbolLeak(obs.tier, obs.compiler_sym_count))
+    } else { #ok }
+  } else { #ok }
+}
+
+/// Checks Cranelift AOT vs LLVM AOT execution timing parity using a 500 us floor to eliminate sub-millisecond
+/// timer jitter while failing closed on genuine performance regressions.
+local check_timing_parity(clif_us: int, llvm_us: int, max_ratio_x100: int) -> #ok | #err(ConformanceReject) {
+  if clif_us < 0 { #err(#negativeTiming(3)) } else if llvm_us < 0 {
+    #err(#negativeTiming(4))
+  } else if max_ratio_x100 < 100 { #err(#timingParityExceeded(clif_us, llvm_us)) } else {
+    hi = imax(clif_us, llvm_us);
+    lo_floor = imax(imin(clif_us, llvm_us), 500);
+    if hi * 100 > lo_floor * max_ratio_x100 { #err(#timingParityExceeded(clif_us, llvm_us)) } else { #ok }
+  }
+}
+
+/// Audits all 5 execution tiers and Cranelift-vs-LLVM timing parity for one real `.zed` program.
+verify_program_conformance(p: ProgramConformanceInput) -> #ok | #err(ConformanceReject) {
+  ref_out = p.kernel_obs.stdout_bytes;
+  if p.max_elf_bytes <= 0 { #err(#elfSizeInvalid(3, p.cranelift_aot_obs.elf_size_bytes)) } else {
+    match check_one_tier(p.kernel_obs, ref_out, false, p.max_elf_bytes) {
+      #err(e) -> #err(e),
+      #ok -> match check_one_tier(p.jit_pre_obs, ref_out, false, p.max_elf_bytes) {
+        #err(e) -> #err(e),
+        #ok -> match check_one_tier(p.jit_post_obs, ref_out, false, p.max_elf_bytes) {
+          #err(e) -> #err(e),
+          #ok -> match check_one_tier(p.cranelift_aot_obs, ref_out, true, p.max_elf_bytes) {
+            #err(e) -> #err(e),
+            #ok -> match check_one_tier(p.llvm_aot_obs, ref_out, true, p.max_elf_bytes) {
+              #err(e) -> #err(e),
+              #ok -> check_timing_parity(
+                p.cranelift_aot_obs.exec_time_us,
+                p.llvm_aot_obs.exec_time_us,
+                p.max_timing_ratio_x100,
+              ),
+            },
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Evaluates an entire real corpus of 5-tier program runs, computing a BLAKE3-256 transcript digest.
+evaluate_corpus_conformance(
+  programs: [ProgramConformanceInput],
+  coexisting_diamond_pkgs: int,
+) -> ConformanceVerdict {
+  if programs.len == 0 { #declined(#emptyCorpus) } else {
+    empty_bs: [int] = [];
+    z_obs = TierObservation(
+      tier: 0,
+      exit_code: 1,
+      stdout_bytes: empty_bs,
+      elf_size_bytes: 0,
+      compiler_sym_count: 0,
+      live_objects: 0,
+      exec_time_us: 0,
+    );
+    def_p = ProgramConformanceInput(
+      program_name: empty_bs,
+      kernel_obs: z_obs,
+      jit_pre_obs: z_obs,
+      jit_post_obs: z_obs,
+      cranelift_aot_obs: z_obs,
+      llvm_aot_obs: z_obs,
+      max_elf_bytes: 1_000_000,
+      max_timing_ratio_x100: 1000,
+    );
+    st = loop i {
+      // Domain prefix `"ZED-CONF-V1"` = [90, 69, 68, 45, 67, 79, 78, 70, 45, 86, 49].
+      initial .buf: [int] = [90, 69, 68, 45, 67, 79, 78, 70, 45, 86, 49];
+      initial .max_clif = 0;
+      initial .max_llvm = 0;
+      initial .err: #ok | #err(ConformanceReject) = #ok;
+      while i < programs.len && match err { #ok -> true, _ -> false };
+      p: ProgramConformanceInput = programs[i] else #outOfBounds -> def_p;
+      match verify_program_conformance(p) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok -> {
+          b1 = push_le32(buf, p.program_name.len).concat(p.program_name);
+          b2 = push_le32(b1, p.kernel_obs.stdout_bytes.len).concat(p.kernel_obs.stdout_bytes);
+          buf' = push_le32(push_le32(b2, p.cranelift_aot_obs.elf_size_bytes), p.llvm_aot_obs.elf_size_bytes);
+          max_clif' = imax(max_clif, p.cranelift_aot_obs.elf_size_bytes);
+          max_llvm' = imax(max_llvm, p.llvm_aot_obs.elf_size_bytes);
+        },
+      };
+    };
+    match st.err {
+      #err(e) -> #declined(e),
+      #ok -> #certified(
+        ConformanceReceipt(
+          programs_verified: programs.len,
+          max_cranelift_elf_bytes: st.max_clif,
+          max_llvm_elf_bytes: st.max_llvm,
+          coexisting_diamond_pkgs:,
+          transcript_digest: bp_blake3(push_le32(st.buf, coexisting_diamond_pkgs)),
+        ),
+      ),
+    }
+  }
+}
+
+/// Unified real ecosystem sign-off combining real 5-tier corpus conformance with diamond `zed.pins`.
+evaluate_ecosystem_signoff(
+  programs: [ProgramConformanceInput],
+  pins: [PinRecord],
+  nodes: [DepNode],
+  edges: [DepEdge],
+) -> ConformanceVerdict = match resolve_diamond_graph(pins, nodes, edges) {
+  #declined(_) -> #declined(#diamondPinFailed),
+  #certified(dc) -> evaluate_corpus_conformance(programs, dc.coexisting_packages),
+};
+
+/// Constructs a non-ELF in-memory [TierObservation] (kernel or Cranelift JIT).
+local mk_mem_obs(tier: ExecTier, stdout_bytes: [int], live_objects: int) -> TierObservation = TierObservation(
+  tier:,
+  exit_code: 0,
+  stdout_bytes:,
+  elf_size_bytes: 0,
+  compiler_sym_count: 0,
+  live_objects:,
+  exec_time_us: 0,
+);
+
+/// Constructs a standalone native ELF [TierObservation] (Cranelift AOT or LLVM AOT).
+local mk_elf_obs(
+  tier: ExecTier,
+  exit_code: int,
+  stdout_bytes: [int],
+  elf_size_bytes: int,
+  compiler_sym_count: int,
+  exec_time_us: int,
+) -> TierObservation = TierObservation(
+  tier:,
+  exit_code:,
+  stdout_bytes:,
+  elf_size_bytes:,
+  compiler_sym_count:,
+  live_objects: 0,
+  exec_time_us:,
+);
+
+/// Flat JIT-callable comparator taking real 5-tier captured observations and returning `1` on `#certified` or
+/// negative reject codes on any divergence or hygiene violation.
+verify_real_run_flat(
+  prog_name: [int],
+  k_out: [int],
+  jp_out: [int],
+  jr_out: [int],
+  clif_out: [int],
+  llvm_out: [int],
+  clif_exit: int,
+  llvm_exit: int,
+  clif_elf_sz: int,
+  llvm_elf_sz: int,
+  clif_syms: int,
+  llvm_syms: int,
+  live_objs: int,
+  clif_us: int,
+  llvm_us: int,
+) -> int {
+  inp = ProgramConformanceInput(
+    program_name: prog_name,
+    kernel_obs: mk_mem_obs(0, k_out, live_objs),
+    jit_pre_obs: mk_mem_obs(1, jp_out, live_objs),
+    jit_post_obs: mk_mem_obs(2, jr_out, live_objs),
+    cranelift_aot_obs: mk_elf_obs(3, clif_exit, clif_out, clif_elf_sz, clif_syms, clif_us),
+    llvm_aot_obs: mk_elf_obs(4, llvm_exit, llvm_out, llvm_elf_sz, llvm_syms, llvm_us),
+    max_elf_bytes: 1_000_000,
+    max_timing_ratio_x100: 2000,
+  );
+  match evaluate_corpus_conformance([inp], 1) {
+    #certified(_) -> 1,
+    #declined(#nonZeroExit(_, _)) -> -1,
+    #declined(#stdoutMismatch(_)) -> -2,
+    #declined(#elfSizeInvalid(_, _)) -> -3,
+    #declined(#compilerSymbolLeak(_, _)) -> -4,
+    #declined(#heapObjectLeak(_, _)) -> -5,
+    #declined(#timingParityExceeded(_, _)) -> -6,
+    #declined(_) -> -7,
+  }
+}
+
+/// Runs one flat conformance probe with customizable LLVM exit, stdout, ELF size, sym count, and live count.
+local run_flat_probe(
+  name: [int],
+  out_ok: [int],
+  llvm_out: [int],
+  llvm_exit: int,
+  clif_sz: int,
+  llvm_syms: int,
+  live: int,
+) -> int = verify_real_run_flat(
+  name,
+  out_ok,
+  out_ok,
+  out_ok,
+  out_ok,
+  llvm_out,
+  0,
+  llvm_exit,
+  clif_sz,
+  160000,
+  0,
+  llvm_syms,
+  live,
+  420,
+  380,
+);
+
+/// Helper exercising [verify_real_run_flat] on a baseline valid run with targeted negative overrides.
+local self_check_flat_probes(name: [int], out_ok: [int]) -> int {
+  out_bad = [105, 110, 116, 58, 53, 54];
+  ok1 = if run_flat_probe(name, out_ok, out_ok, 0, 180000, 0, 0) == 1 then 1 else 0;
+  b_exit = if run_flat_probe(name, out_ok, out_ok, 1, 180000, 0, 0) == -1 then 1 else 0;
+  b_out = if run_flat_probe(name, out_ok, out_bad, 0, 180000, 0, 0) == -2 then 1 else 0;
+  b_elf = if run_flat_probe(name, out_ok, out_ok, 0, 1000000, 0, 0) == -3 then 1 else 0;
+  b_sym = if run_flat_probe(name, out_ok, out_ok, 0, 180000, 1, 0) == -4 then 1 else 0;
+  b_leak = if run_flat_probe(name, out_ok, out_ok, 0, 180000, 0, 2) == -5 then 1 else 0;
+  ok1 + b_exit + b_out + b_elf + b_sym + b_leak
+}
+
+/// Helper exercising unified [evaluate_ecosystem_signoff] with BLAKE3-hashed diamond packages.
+local self_check_ecosystem_signoff(name: [int], out_ok: [int]) -> int {
+  pkg = [117, 116, 105, 108];
+  d1 = bp_hash_pkg_entries([PkgByteEntry(rel_path: [97], kind: 0, content: [1])]);
+  d2 = bp_hash_pkg_entries([PkgByteEntry(rel_path: [97], kind: 0, content: [2])]);
+  pins = [
+    PinRecord(pkg_name: pkg, hash8: bp_digest_prefix8(d1), has_qualifier: true, digest: d1),
+    PinRecord(pkg_name: pkg, hash8: bp_digest_prefix8(d2), has_qualifier: true, digest: d2),
+  ];
+  nodes = [
+    DepNode(node_id: 0, pkg_name: pkg, digest: d1, is_pure: true),
+    DepNode(node_id: 1, pkg_name: pkg, digest: d2, is_pure: true),
+  ];
+  prog = ProgramConformanceInput(
+    program_name: name,
+    kernel_obs: mk_mem_obs(0, out_ok, 0),
+    jit_pre_obs: mk_mem_obs(1, out_ok, 0),
+    jit_post_obs: mk_mem_obs(2, out_ok, 0),
+    cranelift_aot_obs: mk_elf_obs(3, 0, out_ok, 180000, 0, 400),
+    llvm_aot_obs: mk_elf_obs(4, 0, out_ok, 150000, 0, 350),
+    max_elf_bytes: 1_000_000,
+    max_timing_ratio_x100: 1000,
+  );
+  match evaluate_ecosystem_signoff([prog], pins, nodes, [DepEdge(from_node: 0, to_node: 1)]) {
+    #certified(r) -> if r.coexisting_diamond_pkgs == 1 && bp_get(r.transcript_digest, 0) >= 0 then 1 else 0,
+    #declined(_) -> 0,
+  }
+}
+
+/// Self-check verifying valid 5-tier conformance + diamond sign-off and all fail-closed rejections.
+conformance_runner_self_check() -> int {
+  name = [102, 105, 98];
+  out_ok = [105, 110, 116, 58, 53, 53];
+  if self_check_flat_probes(name, out_ok) + self_check_ecosystem_signoff(name, out_ok) == 7 then 505 else 0
+}
+
+/// Entry point returning `505` when real 5-tier conformance and diamond sign-off pass.
+main() -> int = conformance_runner_self_check();
