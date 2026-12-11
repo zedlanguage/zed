@@ -252,8 +252,20 @@ assemble_wave_graph(norm: NormalizedWave, guard_state: [int], budget0: WaveBudge
         fs' = if owner >= 0 && owner < fs.len then (fs.set(owner, f2) else #outOfBounds -> []) else fs;
         ea: [int] = [];
         c0 = cs[owner] else #outOfBounds -> ea;
-        c1 = if inc_then then c0.concat(g.then_callees) else c0;
-        c2 = if inc_else then c1.concat(g.else_callees) else c1;
+        c1 = if inc_then {
+          loop j {
+            initial .acc = c0;
+            while j < g.then_callees.len;
+            acc' = acc.push(get_int(g.then_callees, j, 0));
+          }.acc
+        } else { c0 };
+        c2 = if inc_else {
+          loop j {
+            initial .acc = c1;
+            while j < g.else_callees.len;
+            acc' = acc.push(get_int(g.else_callees, j, 0));
+          }.acc
+        } else { c1 };
         cs' = if owner >= 0 && owner < cs.len then (cs.set(owner, c2) else #outOfBounds -> []) else cs;
       },
     };

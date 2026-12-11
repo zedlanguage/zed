@@ -422,7 +422,7 @@ local is_bottom_pure_iter(
 /// - [cycles]: Refused cycle witnesses.
 ///
 /// ## Returns
-/// Canonical 256-bit [Digest] (bit-identical across `1` vs `N` workers).
+/// Canonical 256-bit `Digest` (bit-identical across `1` vs `N` workers).
 compute_schedule_digest(keys: [CanonicalNodeKey], statuses: [NodeStatus], cycles: [CycleWitness]) -> Digest {
   def_k = CanonicalNodeKey(unit_id: 0, def_id: 0, node_id: CompileNodeId(raw: 0));
   hs = loop i {

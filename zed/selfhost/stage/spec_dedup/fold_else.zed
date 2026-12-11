@@ -18,7 +18,7 @@ import zir.ir_ops.{ConstVal, ElseArm};
 struct LazyConst { val: ConstVal, dst_region: RegionId, span: Span, from_param: bool }
 
 /// Evaluates a simple pure `ElseBody` region consisting strictly of `Const`/`LoadParam` nodes against known
-/// [lazy_consts], returning the exact [ConstVal] or `#none` when dynamic.
+/// [lazy_consts], returning the exact `ConstVal` or `#none` when dynamic.
 ///
 /// Mirrors `crates/zed-stage/src/spec_dedup/fold_else.rs::eval_pure_else_region`.
 eval_pure_else_region(

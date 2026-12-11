@@ -125,6 +125,30 @@ local compute_clone_params(
   (res.surv, res.remap, res.specs)
 }
 
+/// Collects function ids protected from clone specialization (intrinsics, FFI, linalg, unlowered AD).
+local collect_protected_clone_funcs(f0: CandidateFolder) -> Map(int, bool) {
+  prot_m0 = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < f0.src.intrinsics.len;
+    m' = match f0.src.intrinsics[i] { #outOfBounds -> m, t -> m.set(t.func, true) };
+  }.m;
+  prot_m1 = loop i {
+    initial .m = prot_m0;
+    while i < f0.src.foreign_imports.len;
+    m' = match f0.src.foreign_imports[i] { #outOfBounds -> m, imp -> m.set(imp.func, true) };
+  }.m;
+  prot_m2 = loop i {
+    initial .m = prot_m1;
+    while i < f0.src.linalg_tags.len;
+    m' = match f0.src.linalg_tags[i] { #outOfBounds -> m, t -> m.set(t.func, true) };
+  }.m;
+  loop i {
+    initial .m = prot_m2;
+    while i < f0.src.ad_sites.len;
+    m' = match f0.src.ad_sites[i] { #outOfBounds -> m, s -> if !s.lowered then m.set(s.func, true) else m };
+  }.m
+}
+
 /// Pre-registers all specialized clone functions into `f.builder`, skipping preserved/intrinsic clones.
 ///
 /// Mirrors `CandidateFolder::preregister_clone_funcs`.
@@ -132,11 +156,7 @@ cf_preregister_clone_funcs(f0: CandidateFolder, decl_meta: DeclMeta, preserve_ba
   CandidateFolder,
 )
   | #err(StageError) {
-  intr_set = loop i {
-    initial .m: Map(int, bool) = Map();
-    while i < f0.src.intrinsics.len;
-    m' = match f0.src.intrinsics[i] { #outOfBounds -> m, t -> m.set(t.func, true) };
-  }.m;
+  intr_set = collect_protected_clone_funcs(f0);
   res = loop ci {
     initial .f = f0;
     initial .err: StageError | #none = #none;

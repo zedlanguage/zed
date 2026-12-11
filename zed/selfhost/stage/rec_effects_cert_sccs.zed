@@ -149,7 +149,7 @@ infer_scc_slot_floors(
   }.fl
 }
 
-/// Translates one [SizeChangeGraph] call edge into a verified [TermCallEdge] (strict witnesses first).
+/// Translates one [SizeChangeGraph] call edge into a verified `TermCallEdge` (strict witnesses first).
 ///
 /// Mirrors `translate_call_edge`.
 translate_call_edge(
@@ -266,7 +266,7 @@ build_scc_call_edges(
   (res.out, res.exprs)
 }
 
-/// Builds per-member [TerminationMemberSpec] list for SCC [members].
+/// Builds per-member `TerminationMemberSpec` list for SCC [members].
 ///
 /// Mirrors `build_member_specs`.
 build_scc_member_specs(

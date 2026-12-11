@@ -1,0 +1,393 @@
+//! `O((V + E) log V)` feedback-vertex head-slot selection for left-recursive user-grammar SCCs via
+//! incremental degree pruning and a lazy binary max-heap (`zed/selfhost/stage/grammar_mix/scc_heads.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix.rs (`SccHeadState`, `compute_scc_heads`).
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+
+import stage.core_arr.{get_bool_or, get_int_or};
+
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_sym_str};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport};
+
+/// Keyed max-heap entry for `O((V + E) log V)` feedback-vertex selection in [compute_scc_heads].
+local struct SccHeapEntry { k0: int, k1: int, deg: int, k3: int, tie: int, u: int }
+
+/// Immutable graph and static vertex metadata for [compute_scc_heads], separated from mutable arrays so every
+/// array update preserves `RC=1` in-place reuse.
+local struct SccGraphMeta {
+  adj: [[int]],
+  rev: [[int]],
+  has_self: [int],
+  is_ch: [int],
+  union_b: [int],
+  n: int,
+}
+
+/// Lexicographic greater-than comparison on [SccHeapEntry].
+local heap_entry_gt(a: SccHeapEntry, b: SccHeapEntry) -> bool {
+  if a.k0 != b.k0 { a.k0 > b.k0 } else if a.k1 != b.k1 { a.k1 > b.k1 } else if a.deg != b.deg {
+    a.deg > b.deg
+  } else if a.k3 != b.k3 { a.k3 > b.k3 } else if a.tie != b.tie { a.tie > b.tie } else { a.u > b.u }
+}
+
+/// Replaces row [idx] in adjacency table [rows] with `RC=1` in-place reuse.
+local set_adj_row(rows: [[int]], idx: int, row: [int]) -> [[int]] = if idx >= 0 && idx < rows.len {
+  rows.set(idx, row) else #outOfBounds -> []
+} else { rows };
+
+/// Replaces slot [idx] in `[SccHeapEntry]` with `RC=1` in-place reuse.
+local set_scc_heap(xs: [SccHeapEntry], idx: int, v: SccHeapEntry) -> [SccHeapEntry] = if idx >= 0
+  && idx < xs.len { xs.set(idx, v) else #outOfBounds -> [] } else { xs };
+
+/// Pushes [item] onto binary max-heap [heap] in `O(log V)` with `RC=1` in-place swaps.
+local scc_heap_push(heap: [SccHeapEntry], item: SccHeapEntry) -> [SccHeapEntry] {
+  def_e = SccHeapEntry(k0: 0, k1: 0, deg: 0, k3: 0, tie: 0, u: 0);
+  h0 = heap.push(item);
+  loop {
+    initial .h = h0;
+    initial idx = h0.len - 1;
+    while idx > 0;
+    par = (idx - 1) div 2;
+    pv = h[par] else #outOfBounds -> def_e;
+    cv = h[idx] else #outOfBounds -> def_e;
+    if heap_entry_gt(cv, pv) {
+      h' = set_scc_heap(set_scc_heap(h, idx, pv), par, cv);
+      idx' = par;
+    } else {
+      idx' = 0;
+    };
+  }.h
+}
+
+/// Pops the maximum [SccHeapEntry] from binary max-heap [heap] in `O(log V)` with `RC=1` in-place swaps.
+local scc_heap_pop(heap: [SccHeapEntry]) -> ([SccHeapEntry], SccHeapEntry | #none) {
+  def_e = SccHeapEntry(k0: 0, k1: 0, deg: 0, k3: 0, tie: 0, u: 0);
+  match heap.pop() {
+    #empty -> ([], #none),
+    (rest, last) -> if rest.len == 0 { ([], last) } else {
+      root = rest[0] else #outOfBounds -> def_e;
+      h0 = set_scc_heap(rest, 0, last);
+      n = h0.len;
+      h_fin = loop {
+        initial .h = h0;
+        initial idx = 0;
+        initial done = false;
+        while !done;
+        l = idx * 2 + 1;
+        if l >= n {
+          done' = true;
+        } else {
+          r = l + 1;
+          lv = h[l] else #outOfBounds -> def_e;
+          rv = if r < n then (h[r] else #outOfBounds -> def_e) else lv;
+          big = if r < n && heap_entry_gt(rv, lv) then r else l;
+          bv = h[big] else #outOfBounds -> def_e;
+          cv = h[idx] else #outOfBounds -> def_e;
+          if heap_entry_gt(bv, cv) {
+            h' = set_scc_heap(set_scc_heap(h, idx, bv), big, cv);
+            idx' = big;
+          } else {
+            done' = true;
+          };
+        };
+      }.h;
+      (h_fin, root)
+    },
+  }
+}
+
+/// Builds the priority key for vertex [u] using immutable [g] and current degree arrays.
+local scc_make_key(g: SccGraphMeta, out_deg: [int], in_deg: [int], u: int) -> SccHeapEntry = SccHeapEntry(
+  k0: get_int_or(g.has_self, u, 0),
+  k1: get_int_or(g.is_ch, u, 0),
+  deg: get_int_or(out_deg, u, 0) + get_int_or(in_deg, u, 0),
+  k3: get_int_or(g.union_b, u, 0),
+  tie: g.n - u,
+  u:,
+);
+
+/// Removes vertex [u], updating `alive`, `in_deg`, `out_deg`, `zero_q`, and `heap` in-place (`RC=1`).
+local scc_remove_vertex(
+  g: SccGraphMeta,
+  u: int,
+  alive0: [bool],
+  in_deg0: [int],
+  out_deg0: [int],
+  zero_q0: [int],
+  heap0: [SccHeapEntry],
+) -> ([bool], [int], [int], [int], [SccHeapEntry]) {
+  if !get_bool_or(alive0, u, false) { (alive0, in_deg0, out_deg0, zero_q0, heap0) } else {
+    empty_is: [int] = [];
+    outs = g.adj[u] else #outOfBounds -> empty_is;
+    ins = g.rev[u] else #outOfBounds -> empty_is;
+    alive1 = set_bool(alive0, u, false);
+    p1 = loop i {
+      initial .ind = in_deg0;
+      initial .zq = zero_q0;
+      initial .hp = heap0;
+      while i < outs.len;
+      v = outs[i] else #outOfBounds -> -1;
+      if get_bool_or(alive1, v, false) {
+        nd = get_int_or(ind, v, 1) - 1;
+        ind1 = set_int(ind, v, nd);
+        ind' = ind1;
+        if get_int_or(g.has_self, v, 0) == 0 && nd == 0 {
+          zq' = zq.push(v);
+        } else {
+          hp' = scc_heap_push(hp, scc_make_key(g, out_deg0, ind1, v));
+        };
+      };
+    };
+    p2 = loop i {
+      initial .outd = out_deg0;
+      initial .zq = p1.zq;
+      initial .hp = p1.hp;
+      while i < ins.len;
+      p = ins[i] else #outOfBounds -> -1;
+      if get_bool_or(alive1, p, false) {
+        nd = get_int_or(outd, p, 1) - 1;
+        outd1 = set_int(outd, p, nd);
+        outd' = outd1;
+        if get_int_or(g.has_self, p, 0) == 0 && nd == 0 {
+          zq' = zq.push(p);
+        } else {
+          hp' = scc_heap_push(hp, scc_make_key(g, outd1, p1.ind, p));
+        };
+      };
+    };
+    (alive1, p1.ind, p2.outd, p2.zq, p2.hp)
+  }
+}
+
+/// Walks the nullable-prefix leading rule references of member [u] starting at [body] using `O(1)` `pop`.
+local walk_member_leading_edges(
+  spec: UserGrammarSpec,
+  report: GrammarVerifyReport,
+  idx_map: Map(Utf8String, int),
+  u: int,
+  body: GExprId,
+  rev0: [[int]],
+) -> ([int], [[int]], int) {
+  walk = loop {
+    initial stk: [GExprId] = [body];
+    initial seen: Map(int, bool) = Map();
+    initial .outs: [int] = [];
+    initial .rv = rev0;
+    initial .self_b = 0;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, id) -> match spec.exprs[id] else #outOfBounds -> #literal("") {
+        #choice(sl) -> {
+          kids = spec_child_slice(spec, sl.start, sl.len);
+          stk' = loop k {
+            initial .s = rest;
+            while k < kids.len;
+            s' = s.push(kids[k] else #outOfBounds -> 0);
+          }.s;
+        },
+        #seq(sl) -> {
+          kids = spec_child_slice(spec, sl.start, sl.len);
+          stk' = loop k {
+            initial .s = rest;
+            initial stop = false;
+            while k < kids.len && !stop;
+            c = kids[k] else #outOfBounds -> 0;
+            s' = s.push(c);
+            if !get_bool_or(report.expr_nullable, c, false) {
+              stop' = true;
+            };
+          }.s;
+        },
+        #item(it) -> {
+          stk' = rest.push(it.primary);
+        },
+        #ruleRef(sym) -> {
+          stk' = rest;
+          v_hit = idx_map.get(spec_sym_str(spec, sym)) else #notFound -> -1;
+          if v_hit >= 0 && !seen.contains(v_hit) {
+            seen' = seen.set(v_hit, true);
+            outs' = outs.push(v_hit);
+            empty_e: [int] = [];
+            cur_rv = rv[v_hit] else #outOfBounds -> empty_e;
+            clr = set_adj_row(rv, v_hit, empty_e);
+            rv' = set_adj_row(clr, v_hit, cur_rv.push(u));
+            if v_hit == u {
+              self_b' = 1;
+            };
+          };
+        },
+        _ -> {
+          stk' = rest;
+        },
+      },
+    };
+  };
+  (walk.outs, walk.rv, walk.self_b)
+}
+
+/// Builds deduplicated left-corner sparse adjacency lists `(adj, rev, has_self)` for SCC [members].
+local build_scc_sparse_adj(spec: UserGrammarSpec, report: GrammarVerifyReport, members: [int]) -> (
+  [[int]],
+  [[int]],
+  [int],
+) {
+  m = members.len;
+  idx_map = loop j {
+    initial .mp: Map(Utf8String, int) = Map();
+    while j < m;
+    ri = members[j] else #outOfBounds -> 0;
+    mp' = match spec.rules[ri] { #outOfBounds -> mp, r -> mp.set(spec_sym_str(spec, r.name), j) };
+  }.mp;
+  empty_rows: [[int]] = loop _i {
+    initial .rs: [[int]] = [];
+    while _i < m;
+    e: [int] = [];
+    rs' = rs.push(e);
+  }.rs;
+  res = loop u {
+    initial .adj: [[int]] = [];
+    initial .rev = empty_rows;
+    initial .hs = fill_ints(m, 0);
+    while u < m;
+    ri = members[u] else #outOfBounds -> 0;
+    body = match spec.rules[ri] { #outOfBounds -> 0, r -> r.body };
+    (outs, rv1, sb) = walk_member_leading_edges(spec, report, idx_map, u, body, rev);
+    adj' = adj.push(outs);
+    rev' = rv1;
+    hs' = set_int(hs, u, sb);
+  };
+  (res.adj, res.rev, res.hs)
+}
+
+/// Initializes immutable [SccGraphMeta] and mutable degree/queue/heap arrays in `O((V + E) log V)`.
+local build_scc_head_init(spec: UserGrammarSpec, report: GrammarVerifyReport, members: [int]) -> (
+  SccGraphMeta,
+  [bool],
+  [int],
+  [int],
+  [int],
+  [SccHeapEntry],
+) {
+  m = members.len;
+  (adj, rev, has_self) = build_scc_sparse_adj(spec, report, members);
+  meta = loop u {
+    initial .ic: [int] = [];
+    initial .ub: [int] = [];
+    initial .od: [int] = [];
+    initial .id: [int] = [];
+    while u < m;
+    ri = members[u] else #outOfBounds -> 0;
+    body = match spec.rules[ri] { #outOfBounds -> 0, r -> r.body };
+    ch = match spec.exprs[body] else #outOfBounds -> #literal("") {
+      #choice(sl) -> if sl.len >= 2 then 1 else 0,
+      _ -> 0,
+    };
+    un = match report.rules[ri] { #outOfBounds -> 0, info -> if info.kind == #union then 1 else 0 };
+    empty_e: [int] = [];
+    ic' = ic.push(ch);
+    ub' = ub.push(un);
+    od' = od.push((adj[u] else #outOfBounds -> empty_e).len);
+    id' = id.push((rev[u] else #outOfBounds -> empty_e).len);
+  };
+  g = SccGraphMeta(adj:, rev:, has_self:, is_ch: meta.ic, union_b: meta.ub, n: m);
+  seeded = loop u {
+    initial .zq: [int] = [];
+    initial .hp: [SccHeapEntry] = [];
+    while u < m;
+    if get_int_or(g.has_self, u, 0) == 0
+      && (get_int_or(meta.od, u, 0) == 0 || get_int_or(meta.id, u, 0) == 0) {
+      zq' = zq.push(u);
+    } else {
+      hp' = scc_heap_push(hp, scc_make_key(g, meta.od, meta.id, u));
+    };
+  };
+  (g, fill_bools(m, true), meta.id, meta.od, seeded.zq, seeded.hp)
+}
+
+/// Computes minimal feedback-vertex head slots for a left-recursive SCC in `O((V + E) log V)` time via
+/// incremental degree pruning and a lazy max-heap with `RC=1` in-place array updates.
+///
+/// Mirrors `crates/zed-stage/src/grammar_mix.rs::compute_scc_heads`.
+compute_scc_heads(spec: UserGrammarSpec, report: GrammarVerifyReport, members: [int]) -> (
+  [int | #none],
+  int,
+) {
+  m = members.len;
+  (g, alive0, in_deg0, out_deg0, zq0, hp0) = build_scc_head_init(spec, report, members);
+  slots0 = loop i {
+    initial .s: [int | #none] = [];
+    while i < m;
+    s' = s.push(#none);
+  }.s;
+  res = loop {
+    initial alive = alive0;
+    initial in_deg = in_deg0;
+    initial out_deg = out_deg0;
+    initial zq = zq0;
+    initial hp = hp0;
+    initial zhead = 0;
+    initial .slots = slots0;
+    initial .hc = 0;
+    initial done = false;
+    while !done;
+    dr = loop {
+      initial .a = alive;
+      initial .ind = in_deg;
+      initial .outd = out_deg;
+      initial .q = zq;
+      initial .h = hp;
+      initial .zh = zhead;
+      while zh < q.len;
+      u = q[zh] else #outOfBounds -> -1;
+      zh' = zh + 1;
+      (a1, i1, o1, q1, h1) = scc_remove_vertex(g, u, a, ind, outd, q, h);
+      a' = a1;
+      ind' = i1;
+      outd' = o1;
+      q' = q1;
+      h' = h1;
+    };
+    popped = loop {
+      initial .h = dr.h;
+      initial .pick = -1;
+      initial hdone = false;
+      while !hdone;
+      (h1, top_opt) = scc_heap_pop(h);
+      h' = h1;
+      match top_opt {
+        #none -> {
+          hdone' = true;
+        },
+        ent -> if get_bool_or(dr.a, ent.u, false)
+          && ent.deg == get_int_or(dr.outd, ent.u, 0) + get_int_or(dr.ind, ent.u, 0) {
+          pick' = ent.u;
+          hdone' = true;
+        },
+      };
+    };
+    zhead' = dr.zh;
+    if popped.pick < 0 {
+      alive' = dr.a;
+      in_deg' = dr.ind;
+      out_deg' = dr.outd;
+      zq' = dr.q;
+      hp' = popped.h;
+      done' = true;
+    } else {
+      slots' = slots.set(popped.pick, hc) else #outOfBounds -> [];
+      hc' = hc + 1;
+      (a2, i2, o2, q2, h2) = scc_remove_vertex(g, popped.pick, dr.a, dr.ind, dr.outd, dr.q, popped.h);
+      alive' = a2;
+      in_deg' = i2;
+      out_deg' = o2;
+      zq' = q2;
+      hp' = h2;
+    };
+  };
+  (res.slots, res.hc)
+}

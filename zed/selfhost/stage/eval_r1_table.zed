@@ -117,3 +117,11 @@ eval_budget_max_pow_bits(b: EvalBudget) -> int {
   bits = payload * 8;
   if bits < DEFAULT_POW_MAX_BITS then bits else DEFAULT_POW_MAX_BITS
 }
+
+/// Computes remaining `StageLimits` `(W, M)` for metered kernel delegation (`remaining_kernel_limits`).
+eval_budget_remaining_kernel_limits(b: EvalBudget) -> StageLimits {
+  rem_steps = if b.work_limit > b.steps_used then b.work_limit - b.steps_used else 0;
+  wl = rem_steps * 8;
+  rem_mem = if b.mem_limit > b.mem_used then b.mem_limit - b.mem_used else 0;
+  StageLimits(work_limit: if wl > 8 then wl else 8, mem_limit_bytes: rem_mem)
+}

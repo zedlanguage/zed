@@ -45,7 +45,12 @@ import stage.mix.types.{
   node_arena_bytes,
 };
 
-import zir.builder_emit.{builder_emit_load_param, builder_emit_port_call, builder_emit_prim};
+import zir.builder_emit.{
+  builder_emit_const,
+  builder_emit_load_param,
+  builder_emit_port_call,
+  builder_emit_prim,
+};
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
 
@@ -78,7 +83,15 @@ eng_step_leaf_node(
   match kind {
     #constVal(cid) -> match zir_const_val(eng.src, cid) {
       #none -> (eng_latch_zir(eng, #constOutOfBounds(cid, eng.src.consts.len)), rw, false),
-      #some(cval) -> (eng_record_const_val(eng, out0, cval), rw, false),
+      #some(cval) -> if f0.purity == #impure {
+        (bdg1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
+        e1 = eng with { budget = bdg1 };
+        e2 = match builder_emit_const(e1.builder, rw.dst_region, cval, f0, span) {
+          #err(ze) -> eng_latch_zir(e1, ze),
+          (b2, _, nv) -> eng_bind_node_outs(e1 with { builder = b2 }, old_outs, [nv]),
+        };
+        (e2, rw, false)
+      } else { (eng_record_const_val(eng, out0, cval), rw, false) },
     },
     #loadParam(index) -> (step_load_param(eng, rw, index, out0, f0, span), rw, false),
     #returnNode -> (eng, if !rw.spliced then rw with { return_span = span } else rw, false),

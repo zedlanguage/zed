@@ -44,7 +44,7 @@ call_site_facts_empty() -> CallSiteFacts = CallSiteFacts(
   arg_divs: [],
 );
 
-/// Synthesizes a grounded non-tautological [NumericEdgeWitness] for call slot `(src_param -> dst_param)`.
+/// Synthesizes a grounded non-tautological `NumericEdgeWitness` for call slot `(src_param -> dst_param)`.
 ///
 /// Mirrors `crates/zed-stage/src/rec_effects_witness.rs::build_call_numeric_witness`.
 build_call_numeric_witness(
@@ -293,7 +293,7 @@ build_measure_witnesses_for_call(
   }
 }
 
-/// Encodes equality `y_var = arg(x)` as two opposing [LinearIneq] bounds `(hi, lo)`.
+/// Encodes equality `y_var = arg(x)` as two opposing `LinearIneq` bounds `(hi, lo)`.
 local encode_arg_equality(y_var: int, arg: AffineMeasure) -> (LinearIneq, LinearIneq) {
   hi_t = loop j {
     initial .ts: [LinearTerm] = [];

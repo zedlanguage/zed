@@ -1,5 +1,5 @@
 //! Lossless strictly iterative bridge connecting `ExpandedTheory` and `ChainDerivation` directly to the
-//! sealed LCF `verify.proof_kernel` (`LawContext`, `ProofTerm::Chain`, sealed [Theorem]).
+//! sealed LCF `verify.proof_kernel` (`LawContext`, `ProofTerm::Chain`, sealed `Theorem`).
 //!
 //! Mirrors: crates/zed-stage/src/decides/bridge.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
@@ -87,7 +87,7 @@ register_theory_laws_in_kernel(ctx0: LawContext, theory: ExpandedTheory, as_chec
   match res.err { #none -> #ok((res.ctx, res.ids)), e -> #err(e) }
 }
 
-/// Lowers one step justification [just] into a [ProofTerm].
+/// Lowers one step justification [just] into a `ProofTerm`.
 local lower_step_term(
   just: ChainLinkKind,
   link_goal: ProofExpr,
@@ -105,7 +105,11 @@ local lower_step_term(
       rule -> {
         lead: PathStep = if rw.rewrite_rhs then #binaryRhs else #binaryLhs;
         sub = lower_theory_path(rw.at);
-        full = [lead].concat(sub.steps);
+        full = loop i {
+          initial .ps: [PathStep] = [lead];
+          while i < sub.steps.len;
+          ps' = ps.push(sub.steps[i] else #outOfBounds -> #binaryLhs);
+        }.ps;
         binds = loop i {
           initial .bs: [SymExprBind] = [];
           while i < rw.bindings.len;

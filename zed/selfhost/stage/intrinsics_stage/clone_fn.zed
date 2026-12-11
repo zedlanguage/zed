@@ -66,7 +66,7 @@ local struct CloneCtx {
 local type CloneFrame = #step(RegionId, RegionId, [NodeId], int, bool, [ValueId])
   | #finishCompound(NodeId, RegionId, NodeKind, [RegionId], [ValueId], [ValueId], Span);
 
-/// Latches the first [ZirError] on [ctx].
+/// Latches the first `ZirError` on [ctx].
 local ctx_latch(ctx: CloneCtx, err: ZirError) -> CloneCtx {
   match ctx.first_err { #none -> ctx with { first_err = err }, _ -> ctx }
 }
@@ -85,7 +85,11 @@ local ctx_emit_node(
   span: Span,
 ) -> CloneCtx {
   in_start = ctx0.module.value_pool.len;
-  vp1 = ctx0.module.value_pool.concat(mapped_ins);
+  vp1 = loop i {
+    initial .vp = ctx0.module.value_pool;
+    while i < mapped_ins.len;
+    vp' = vp.push(get_int(mapped_ins, i, 0));
+  }.vp;
   in_span = id_span_new(in_start, mapped_ins.len);
   out_start = vp1.len;
   next_nid = ctx0.module.nodes.len;

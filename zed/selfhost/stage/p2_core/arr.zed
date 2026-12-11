@@ -1,7 +1,6 @@
 //! Linear-ownership `RC=1` array, binary-heap, and sorted symbol-set utilities for `stage` Part 2.
 //!
-//! Uses `ds.id` and `zir.arr` primitives directly and adds Part 2 sorted symbol-list, min-heap, and UTF-8
-//! byte helpers without duplicating existing `zed/selfhost/` packages.
+//! Mirrors: crates/zed-stage/src/lib.rs (shared Part 2 linear-ownership collection utilities).
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
 

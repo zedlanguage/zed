@@ -11,6 +11,7 @@ import zir.builder.{builder_set_region_results};
 
 import zir.builder_emit.{
   builder_emit_apply,
+  builder_emit_const,
   builder_emit_load_param,
   builder_emit_port_call,
   builder_emit_prim,
@@ -317,7 +318,16 @@ local cf_step_leaf(
   match kind {
     #constVal(cid) -> match zir_const_val(f0.src, cid) {
       #none -> (cf_latch_zir(f0, #constOutOfBounds(cid, f0.src.consts.len)), rw),
-      #some(cv) -> (cf_record_lazy_const(f0, get_int(old_outs, 0, -1), cv, rw.dst_region, span, false), rw),
+      #some(cv) -> {
+        f0_fact = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+        if f0_fact.purity == #impure {
+          f1 = match builder_emit_const(f0.builder, rw.dst_region, cv, f0_fact, span) {
+            #err(e) -> cf_latch_zir(f0, e),
+            (b1, nn, no) -> cf_record_outs(f0 with { builder = b1 }, nid, nn, old_outs, [no]),
+          };
+          (f1, rw)
+        } else { (cf_record_lazy_const(f0, get_int(old_outs, 0, -1), cv, rw.dst_region, span, false), rw) }
+      },
     },
     #loadParam(idx) -> (cf_step_load_param(f0, rw, nid, idx, old_outs, out_facts, span), rw),
     #returnNode -> (f0, if !rw.spliced then rw with { return_span = span } else rw),

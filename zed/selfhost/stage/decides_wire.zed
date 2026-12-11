@@ -1,0 +1,405 @@
+//! End-to-end post-`mix` wiring of staged `@decides` normalizers, `ProofKernel` `#chain` replay, and metered
+//! `#reflect` execution inside the interleaved staging pipeline (`R7-03b/theories`,
+//! `design/04-06 §4.1–§4.3`).
+//!
+//! Mirrors: crates/zed-stage/src/decides_wire.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Executes strictly
+//! AFTER `mix` partial evaluation reaches quiescence (`MixQuiescenceProof`), with an `O(1)` zero-allocation
+//! fast path whenever `theories` is `#none`.
+
+import diag.model.{DiagDoc, diag_error};
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import stage.decides.{DecidesId};
+
+import stage.decides.bridge.{
+  bridge_lower_theory_expr,
+  register_theory_laws_in_kernel,
+  verify_chain_in_proof_kernel,
+};
+
+import stage.decides.phase.{MixQuiescenceProof, mix_quiescence_from_settled_unit};
+
+import stage.decides.registry.{DecidesRegistry, decides_registry_lookup_by_name, decides_registry_new};
+
+import stage.decides.runner.{ReflectRequest, ReflectVerdict, run_decides_reflection};
+
+import stage.decides_wire.register.{
+  RegisterWireState,
+  WiredDecidesDecl,
+  WiredExpandedTheory,
+  e_decides_stage_rejected,
+  register_tautology_law,
+  register_wired_decides,
+};
+
+import stage.p2_core.check_types.{ChainDerivation, ExternalEffects, TerminationTable, TheoryExpr, TheoryLaw};
+
+import stage.p2_core.limits.{StageLimits};
+
+import verify.proof_kernel.context.{LawContext, Theorem, law_context_new, law_context_register_axiom};
+
+import verify.proof_kernel.hash.{expr_digest};
+
+import verify.proof_kernel.term.{LawId};
+
+/// Permanent diagnostic code: post-`mix` `@decides` `#reflect` obligation failed or was refuted.
+e_decides_reflect_failed() -> Utf8String = "E_DECIDES_REFLECT_FAILED";
+
+/// Permanent diagnostic code: `#chain` derivation failed independent Layer-3 `ProofKernel` replay.
+e_decides_kernel_chain() -> Utf8String = "E_DECIDES_KERNEL_CHAIN";
+
+/// Checked `#chain` entry wired from frontend theory analysis.
+struct WiredChainEntry {
+  owner_name: Utf8String,
+  theory_id: int | #none,
+  extra_laws: [TheoryLaw],
+  derivation: ChainDerivation,
+  span: Span,
+}
+
+/// Checked `#reflect` goal wired from frontend theory analysis.
+struct WiredReflectGoal {
+  owner_name: Utf8String,
+  normalizer_name: SymId,
+  theory_name: Utf8String | #none,
+  goal: TheoryExpr,
+  span: Span,
+}
+
+/// Checked provider model binding `(theory_interface_digest, impl_digest)`.
+struct WiredModelEntry { theory_interface_digest: Digest, impl_digest: Digest }
+
+/// Complete checked theories summary supplied to [run_unit_decides].
+///
+/// Mirrors `TheoriesWireSummary`.
+struct TheoriesWireSummary {
+  theories: [(SymId, int, Digest)],
+  expanded_by_id: Map(int, WiredExpandedTheory),
+  decides_decls: [WiredDecidesDecl],
+  chains: [WiredChainEntry],
+  reflect_goals: [WiredReflectGoal],
+  models: [WiredModelEntry],
+}
+
+/// Sealed Layer-3 `@decides` and `ProofKernel` verification summary stored on `ProductionStaging.decides`.
+///
+/// Mirrors `DecidesWireSummary`.
+struct DecidesWireSummary {
+  quiescence: MixQuiescenceProof,
+  registered_normalizers: [(SymId, DecidesId, Digest)],
+  sealed_chains: [(Utf8String, Theorem)],
+  reflection_verdicts: [(Utf8String, ReflectVerdict)],
+}
+
+/// Seeds every declared theory's laws into [law_ctx0] and returns `(law_ctx, theory_by_name, law_maps)`.
+local seed_theory_laws(theories: TheoriesWireSummary, law_ctx0: LawContext, interner: StringInterner) -> (
+  LawContext,
+  Map(Utf8String, (int, Digest)),
+  Map(int, Map(int, LawId)),
+) {
+  res = loop i {
+    initial .ctx = law_ctx0;
+    initial .by_name: Map(Utf8String, (int, Digest)) = Map();
+    initial .law_maps: Map(int, Map(int, LawId)) = Map();
+    while i < theories.theories.len;
+    (ctx', by_name', law_maps') = match theories.theories[i] {
+      #outOfBounds -> (ctx, by_name, law_maps),
+      (name_sym, tid, dig) -> {
+        tname = match interner_resolve(interner, name_sym) { #none -> "_", s -> s };
+        bn1 = by_name.set(tname, (tid, dig));
+        match theories.expanded_by_id.get(tid) {
+          #notFound -> (ctx, bn1, law_maps),
+          wth -> match register_theory_laws_in_kernel(ctx, wth.expanded, false) {
+            #err(_) -> (ctx, bn1, law_maps),
+            #ok((ctx1, lmap)) -> (ctx1, bn1, law_maps.set(tid, lmap)),
+          },
+        }
+      },
+    };
+  };
+  (res.ctx, res.by_name, res.law_maps)
+}
+
+/// Checks whether every step in [derivation] is supported by Layer-3 `ProofKernel` replay.
+local chain_is_kernel_supported(derivation: ChainDerivation) -> bool {
+  loop i {
+    initial .ok = true;
+    while i < derivation.steps.len && ok;
+    step_ok = match derivation.steps[i] {
+      #outOfBounds -> false,
+      s -> (s.relation == #eq || s.relation == #implies)
+        && match s.justification { #hypothesis -> false, #symmetryHyp -> false, _ -> true },
+    };
+    if !step_ok {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Checks whether [derivation] cites an unregistered `#reflectHint` normalizer.
+local chain_has_missing_reflect(derivation: ChainDerivation, reflect_sound_laws: Map(int, LawId)) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < derivation.steps.len && !hit;
+    miss = match derivation.steps[i] {
+      #outOfBounds -> false,
+      s -> match s.justification { #reflectHint(n) -> !reflect_sound_laws.contains(n.raw), _ -> false },
+    };
+    if miss {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Replays all wired `#chain` derivations through the sealed `ProofKernel`.
+local replay_wired_chains(
+  chains: [WiredChainEntry],
+  theory_law_maps: Map(int, Map(int, LawId)),
+  reflect_sound_laws: Map(int, LawId),
+  tautology_law: LawId | #none,
+  law_ctx0: LawContext,
+  diags0: [DiagDoc],
+) -> (LawContext, [DiagDoc], [(Utf8String, Theorem)]) {
+  res = loop i {
+    initial .ctx = law_ctx0;
+    initial .diags = diags0;
+    initial .sealed: [(Utf8String, Theorem)] = [];
+    while i < chains.len;
+    (ctx', diags', sealed') = match chains[i] {
+      #outOfBounds -> (ctx, diags, sealed),
+      entry -> {
+        empty_lm: Map(int, LawId) = Map();
+        lmap0 = match entry.theory_id {
+          #none -> empty_lm,
+          tid -> theory_law_maps.get(tid) else #notFound -> empty_lm,
+        };
+        reg_ex = loop j {
+          initial .c = ctx;
+          initial .lm = lmap0;
+          while j < entry.extra_laws.len;
+          (c', lm') = match entry.extra_laws[j] {
+            #outOfBounds -> (c, lm),
+            ex -> if !lm.contains(ex.name.raw) {
+              match law_context_register_axiom(c, ex.binders, bridge_lower_theory_expr(ex.full_prop)) {
+                #err(_) -> (c, lm),
+                #ok(out) -> (out.ctx, lm.set(ex.name.raw, out.id)),
+              }
+            } else { (c, lm) },
+          };
+        };
+        if chain_is_kernel_supported(entry.derivation) {
+          if chain_has_missing_reflect(entry.derivation, reflect_sound_laws) {
+            msg = "`#chain` `" ++ entry.owner_name ++ "` references an unregistered `@decides` normalizer";
+            (reg_ex.c, diags.push(diag_error(e_decides_kernel_chain(), entry.span, msg)), sealed)
+          } else {
+            match verify_chain_in_proof_kernel(
+              reg_ex.c,
+              entry.derivation,
+              reg_ex.lm,
+              reflect_sound_laws,
+              tautology_law,
+            ) {
+              #ok(thm) -> (reg_ex.c, diags, sealed.push((entry.owner_name, thm))),
+              #err(_) -> {
+                msg = "`#chain` `" ++ entry.owner_name ++ "` failed ProofKernel replay";
+                (reg_ex.c, diags.push(diag_error(e_decides_kernel_chain(), entry.span, msg)), sealed)
+              },
+            }
+          }
+        } else { (reg_ex.c, diags, sealed) }
+      },
+    };
+  };
+  (res.ctx, res.diags, res.sealed)
+}
+
+/// Finds the provider implementation digest matching [expected_theory_digest] in [models].
+local find_provider_impl_digest(models: [WiredModelEntry], expected_theory_digest: Digest) -> Digest {
+  loop i {
+    initial .out = digest_zero();
+    initial found = false;
+    while i < models.len && !found;
+    (out', found') = match models[i] {
+      #outOfBounds -> (out, found),
+      m -> if digest_eq(m.theory_interface_digest, expected_theory_digest) then (m.impl_digest, true) else (
+        out,
+        found,
+      ),
+    };
+  }.out
+}
+
+/// Executes all wired post-`mix` `#reflect` goals under metered [limits].
+local run_wired_reflect_goals(
+  theories: TheoriesWireSummary,
+  registry: DecidesRegistry,
+  quiescence: MixQuiescenceProof,
+  law_ctx: LawContext,
+  theory_by_name: Map(Utf8String, (int, Digest)),
+  normalizer_theory_digest: Map(int, Digest),
+  interner: StringInterner,
+  limits: StageLimits,
+  diags0: [DiagDoc],
+) -> ([DiagDoc], [(Utf8String, ReflectVerdict)]) {
+  res = loop i {
+    initial .diags = diags0;
+    initial .out: [(Utf8String, ReflectVerdict)] = [];
+    while i < theories.reflect_goals.len;
+    (diags', out') = match theories.reflect_goals[i] {
+      #outOfBounds -> (diags, out),
+      goal -> match decides_registry_lookup_by_name(registry, goal.normalizer_name) {
+        #none -> {
+          nname = match interner_resolve(interner, goal.normalizer_name) { #none -> "_", s -> s };
+          msg = "`#reflect` targets unknown `@decides` normalizer `" ++ nname ++ "`";
+          (diags.push(diag_error(e_decides_reflect_failed(), goal.span, msg)), out)
+        },
+        did -> {
+          exp_dig = match goal.theory_name {
+            #none -> normalizer_theory_digest.get(goal.normalizer_name.raw) else #notFound -> digest_zero(),
+            tname -> match theory_by_name.get(tname) { #notFound -> digest_zero(), (_, d) -> d },
+          };
+          prov_dig = find_provider_impl_digest(theories.models, exp_dig);
+          pexpr = bridge_lower_theory_expr(goal.goal);
+          req = ReflectRequest(
+            normalizer: did,
+            expected_theory_digest: exp_dig,
+            goal: pexpr,
+            reified_formula: pexpr,
+            declared_formula_digest: expr_digest(pexpr),
+            provider_impl_digest: prov_dig,
+          );
+          match run_decides_reflection(registry, quiescence, law_ctx, req, interner, limits) {
+            #ok(verdict) -> (diags, out.push((goal.owner_name, verdict))),
+            #err(_) -> {
+              msg = "`#reflect` in `" ++ goal.owner_name ++ "` failed";
+              (diags.push(diag_error(e_decides_reflect_failed(), goal.span, msg)), out)
+            },
+          }
+        },
+      },
+    };
+  };
+  (res.diags, res.out)
+}
+
+/// Executes all post-`mix` `@decides` registration, `#chain` replay, and `#reflect` goals on [theories].
+local execute_post_mix_decides(
+  theories: TheoriesWireSummary,
+  def_effects: Map(int, ExternalEffects),
+  term_table: TerminationTable,
+  quiescence: MixQuiescenceProof,
+  interner0: StringInterner,
+  limits: StageLimits,
+) -> (DecidesWireSummary | #none, [DiagDoc], StringInterner) {
+  (ctx1, it1, taut_law) = register_tautology_law(law_context_new(), interner0);
+  (ctx2, theory_by_name, theory_law_maps) = seed_theory_laws(theories, ctx1, it1);
+  st0 = RegisterWireState(
+    law_ctx: ctx2,
+    registry: decides_registry_new(),
+    interner: it1,
+    diags: [],
+    registered_normalizers: [],
+    normalizer_theory_digest: Map(),
+    reflect_sound_laws: Map(),
+  );
+  st1 = loop i {
+    initial .st = st0;
+    while i < theories.decides_decls.len;
+    st' = match theories.decides_decls[i] {
+      #outOfBounds -> st,
+      decl -> register_wired_decides(
+        st,
+        def_effects,
+        term_table,
+        decl,
+        theory_by_name,
+        theories.expanded_by_id,
+        theory_law_maps,
+        taut_law,
+      ),
+    };
+  }.st;
+  (ctx3, diags1, sealed_chains) = replay_wired_chains(
+    theories.chains,
+    theory_law_maps,
+    st1.reflect_sound_laws,
+    taut_law,
+    st1.law_ctx,
+    st1.diags,
+  );
+  (diags2, reflection_verdicts) = run_wired_reflect_goals(
+    theories,
+    st1.registry,
+    quiescence,
+    ctx3,
+    theory_by_name,
+    st1.normalizer_theory_digest,
+    st1.interner,
+    limits,
+    diags1,
+  );
+  if st1.registered_normalizers.len == 0 && sealed_chains.len == 0 && reflection_verdicts.len == 0 {
+    (#none, diags2, st1.interner)
+  } else {
+    (
+      DecidesWireSummary(
+        quiescence:,
+        registered_normalizers: st1.registered_normalizers,
+        sealed_chains:,
+        reflection_verdicts:,
+      ),
+      diags2,
+      st1.interner,
+    )
+  }
+}
+
+/// Runs post-`mix` `@decides` registration, Layer-3 `#chain` `ProofKernel` verification, and metered
+/// `#reflect` execution. Strictly `O(1)` zero-allocation fast path when [theories_opt] is `#none`.
+///
+/// Mirrors `crates/zed-stage/src/decides_wire.rs::run_unit_decides`.
+run_unit_decides(
+  theories_opt: TheoriesWireSummary | #none,
+  refused_cycles_count: int,
+  settled_pe_nodes: int,
+  residual_digest: Digest | #none,
+  def_effects: Map(int, ExternalEffects),
+  term_table: TerminationTable,
+  interner0: StringInterner,
+  limits: StageLimits,
+) -> (DecidesWireSummary | #none, [DiagDoc], StringInterner) {
+  match theories_opt {
+    #none -> (#none, [], interner0),
+    theories -> match mix_quiescence_from_settled_unit(
+      refused_cycles_count,
+      settled_pe_nodes,
+      residual_digest,
+    ) {
+      #err(_) -> {
+        ds: [DiagDoc] = if theories.decides_decls.len > 0 || theories.reflect_goals.len > 0 {
+          [
+            diag_error(
+              e_decides_stage_rejected(),
+              span_synthetic(),
+              "`@decides` reflection requires post-`mix` quiescence",
+            ),
+          ]
+        } else { [] };
+        (#none, ds, interner0)
+      },
+      #ok(quiescence) -> execute_post_mix_decides(
+        theories,
+        def_effects,
+        term_table,
+        quiescence,
+        interner0,
+        limits,
+      ),
+    },
+  }
+}

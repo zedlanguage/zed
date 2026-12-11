@@ -1,8 +1,7 @@
 //! Strictly iterative AST traversal, declaration unwrapping, syntactic purity, and literal parsing helpers
 //! shared across `zed/selfhost/stage/` Part 2 modules.
 //!
-//! Operates directly on the real `syntax.ast` (`AstArena`, `Decl`, `Expr`, `Stmt`, `Pat`) and
-//! `intern.interner` (`StringInterner`, `SymId`).
+//! Mirrors: crates/zed-stage/src/ast_walk.rs (Part 2 iterative AST & literal helper surface).
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
 
@@ -21,6 +20,8 @@ import syntax.ast.expr_ops.{CallArg};
 import syntax.ast.gen_keys.{IndexKey};
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import syntax.ast.remap.{remap_child_exprs};
 
 import zir.bytes.{byte_list_to_str};
 
@@ -73,7 +74,7 @@ stage_resolved_view_new() -> StageResolvedView = StageResolvedView(
 /// - [decl_id]: Potentially annotated declaration handle.
 ///
 /// ## Returns
-/// Innermost non-`#annotated` [DeclId].
+/// Innermost non-`#annotated` `DeclId`.
 unwrap_decl_id(ast: AstArena, decl_id: DeclId) -> DeclId {
   loop {
     initial .cur = decl_id;
@@ -213,11 +214,13 @@ local push_expr_compound_children(ast: AstArena, expr: Expr, stk: [ExprId]) -> [
         out' = match es[i] { #outOfBounds -> out, (k, v) -> out.push(k).push(v) };
       }.out,
     },
+    #remap(r) -> push_expr_slice(remap_child_exprs(r), stk),
+    #hole -> stk,
     _ -> stk,
   }
 }
 
-/// Appends direct child [ExprId]s of [eid] onto explicit stack [stk] in `O(deg)` time.
+/// Appends direct child `ExprId`s of [eid] onto explicit stack [stk] in `O(deg)` time.
 ///
 /// ## Params
 /// - [ast]: AST arena.
@@ -252,7 +255,7 @@ push_expr_children(ast: AstArena, eid: ExprId, stk: [ExprId]) -> [ExprId] {
   }
 }
 
-/// Collects all resolved [DefId] references reachable under [root] iteratively.
+/// Collects all resolved `DefId` references reachable under [root] iteratively.
 ///
 /// ## Params
 /// - [ast]: AST arena.

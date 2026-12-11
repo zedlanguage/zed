@@ -5,6 +5,8 @@
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
 
+import kernel.error.{BuiltinAtoms};
+
 import resolve.model.{DefId};
 
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
@@ -19,12 +21,10 @@ import stage.eval_cache.{PeEvalOutcome, ResidualReason};
 
 import stage.eval_ops.{
   ScopeFrames,
-  apply_binary,
-  apply_unary,
   const_val_mem_bytes,
-  eval_prelude_const,
   match_call_args_partial,
   parse_int_const,
+  parse_rat_lit_str,
   scope_frames_bind_local,
   scope_frames_lookup_local,
   scope_frames_new,
@@ -36,6 +36,13 @@ import stage.eval_ops.{
 
 import stage.eval_r1_call.{build_call_frame, decl_params, first_bubbled_atom_arg};
 
+import stage.eval_r1_kernel.{
+  builtin_atoms_from_ref,
+  eval_binary_metered,
+  eval_prelude_metered,
+  eval_unary_metered,
+};
+
 import stage.eval_r1_table.{
   EvalBudget,
   PureFnEntry,
@@ -44,6 +51,7 @@ import stage.eval_r1_table.{
   eval_budget_max_pow_bits,
   eval_budget_new,
   eval_budget_release,
+  eval_budget_remaining_kernel_limits,
   eval_budget_tick,
 };
 
@@ -65,7 +73,13 @@ local type EvalStep = #enter(ExprId)
   | #discard;
 
 /// Mutable evaluation machine state threaded strictly iteratively.
-local struct EvalMachine { scopes: ScopeFrames, work: [EvalStep], vals: [ConstVal], budget: EvalBudget }
+local struct EvalMachine {
+  scopes: ScopeFrames,
+  work: [EvalStep],
+  vals: [ConstVal],
+  budget: EvalBudget,
+  atoms: BuiltinAtoms,
+}
 
 /// Pushes [val] onto `m.vals` while charging its exact byte footprint.
 local push_val(m: EvalMachine, val: ConstVal) -> #ok(EvalMachine) | #err(ResidualReason) {
@@ -116,6 +130,10 @@ local enter_eval_expr(
   match arena_expr(ast, eid) {
     #none -> #err(#runtimeFailure),
     #int(sym) -> match parse_int_const(interner, sym) { #err(e) -> #err(e), #ok(v) -> push_val(m, v) },
+    #rat(sym) -> match interner_resolve(interner, sym) {
+      #none -> #err(#runtimeFailure),
+      raw -> match parse_rat_lit_str(raw) { #none -> #err(#runtimeFailure), r -> push_val(m, #rat(r)) },
+    },
     #bool(b) -> push_val(m, #bool(b)),
     #string(sym) -> match interner_resolve(interner, sym) {
       #none -> #err(#runtimeFailure),
@@ -199,6 +217,37 @@ local enter_block_expr(ast: AstArena, stmts: [int], tail: ExprId | #none, m: Eva
   )
 }
 
+/// Evaluates a resolved prelude call [def_id] with [ast_args]/[args] under remaining budget of [m].
+local eval_prelude_call_step(
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  def_id: DefId,
+  ast_args: [CallArg],
+  args: [ConstVal],
+  m: EvalMachine,
+) -> #ok(EvalMachine) | #err(ResidualReason) {
+  has_lbl = loop k {
+    initial .hit = false;
+    while k < ast_args.len && !hit;
+    lbl_hit = match ast_args[k] { #outOfBounds -> false, a -> match a.label { #none -> false, _ -> true } };
+    if lbl_hit {
+      hit' = true;
+    };
+  }.hit;
+  if has_lbl { #err(#nonStaticOperand) } else {
+    nm = match resolved.def_names.get(def_id.raw) {
+      #notFound -> "",
+      s -> match interner_resolve(interner, s) { #none -> "", t -> t },
+    };
+    kl = eval_budget_remaining_kernel_limits(m.budget);
+    mp = eval_budget_max_pow_bits(m.budget);
+    match eval_prelude_metered(nm, args, interner, m.atoms, kl, mp) {
+      #err(e) -> #err(e),
+      #ok(res) -> push_val(m, res),
+    }
+  }
+}
+
 /// Finishes a pure R1 function call (`#callFinish(call_id, argc)`).
 local finish_eval_call(
   ast: AstArena,
@@ -241,24 +290,17 @@ local finish_eval_call(
           };
           match def_opt {
             #none -> #err(#nonStaticOperand),
-            def_id -> {
-              is_prel = resolved.def_is_prelude_fn.get(def_id.raw) else #notFound -> false;
-              if is_prel {
-                nm = match resolved.def_names.get(def_id.raw) {
-                  #notFound -> "",
-                  s -> match interner_resolve(interner, s) { #none -> "", t -> t },
-                };
-                match eval_prelude_const(nm, args) { #err(e) -> #err(e), #ok(res) -> push_val(popped.m, res) }
-              } else {
-                match pure_fns.funcs.get(def_id.raw) {
-                  #notFound -> #err(#impure),
-                  entry -> if args.len == 0 && entry.param_names.len == 0 {
-                    match pure_fns.settled_zero_arg.get(def_id.raw) {
-                      #notFound -> enter_user_call(ast, interner, entry, c.args, args, popped.m),
-                      zv -> push_val(popped.m, zv),
-                    }
-                  } else { enter_user_call(ast, interner, entry, c.args, args, popped.m) },
-                }
+            def_id -> if resolved.def_is_prelude_fn.get(def_id.raw) else #notFound -> false {
+              eval_prelude_call_step(resolved, interner, def_id, c.args, args, popped.m)
+            } else {
+              match pure_fns.funcs.get(def_id.raw) {
+                #notFound -> #err(#impure),
+                entry -> if args.len == 0 && entry.param_names.len == 0 {
+                  match pure_fns.settled_zero_arg.get(def_id.raw) {
+                    #notFound -> enter_user_call(ast, interner, entry, c.args, args, popped.m),
+                    zv -> push_val(popped.m, zv),
+                  }
+                } else { enter_user_call(ast, interner, entry, c.args, args, popped.m) },
               }
             },
           }
@@ -316,6 +358,7 @@ local enter_user_call(
                       work: w2,
                       vals: m.vals,
                       budget: b1,
+                      atoms: m.atoms,
                     ),
                   )
                 },
@@ -343,13 +386,23 @@ local step_eval_work(
     #enter(eid) -> enter_eval_expr(ast, resolved, interner, known_consts, eid, m1),
     #unary(op) -> match pop_val(m1) {
       #err(e) -> #err(e),
-      #ok((m2, v)) -> match apply_unary(op, v) { #err(e) -> #err(e), #ok(o) -> push_val(m2, o) },
+      #ok((m2, v)) -> {
+        kl = eval_budget_remaining_kernel_limits(m2.budget);
+        match eval_unary_metered(op, v, m2.atoms, kl) { #err(e) -> #err(e), #ok(o) -> push_val(m2, o) }
+      },
     },
     #binary(op) -> match pop_val(m1) {
       #err(e) -> #err(e),
       #ok((m2, r)) -> match pop_val(m2) {
         #err(e) -> #err(e),
-        #ok((m3, l)) -> match apply_binary(op, l, r, eval_budget_max_pow_bits(m3.budget)) {
+        #ok((m3, l)) -> match eval_binary_metered(
+          op,
+          l,
+          r,
+          m3.atoms,
+          eval_budget_remaining_kernel_limits(m3.budget),
+          eval_budget_max_pow_bits(m3.budget),
+        ) {
           #err(e) -> #err(e),
           #ok(o) -> push_val(m3, o),
         },
@@ -412,6 +465,7 @@ eval_r1_expr(
     work: [#enter(root)],
     vals: [],
     budget: eval_budget_new(limits),
+    atoms: builtin_atoms_from_ref(interner),
   );
   res = loop {
     initial .m = m0;

@@ -90,7 +90,7 @@ local verify_cert_fail_closed(cert_opt: TerminationCert | #none) -> (
   }
 }
 
-/// Checks whether checker [TerminationProofKind] matches verified [TerminationProofWitness].
+/// Checks whether checker [TerminationProofKind] matches verified `TerminationProofWitness`.
 local proof_kind_matches_witness(
   kind: TerminationProofKind,
   witness: TerminationProofWitness,

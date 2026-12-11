@@ -3,11 +3,15 @@
 //!
 //! Mirrors: crates/zed-stage/src/dag_build_if.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
+import ds.id.{NodeId, fill_bools, set_bool};
+
 import num.error.{int_dec_str};
 
 import resolve.model.{DefId};
 
 import span.types.{Span, span_synthetic};
+
+import stage.core_arr.{get_bool_or, get_int_or};
 
 import stage.dag.{CompileDag, CompileNodeId, GuardSelectKind, compile_dag_add_edge, compile_dag_add_node};
 
@@ -38,6 +42,7 @@ struct ExprNodeEntry { role: NodeRole, node_id: CompileNodeId, expr_id: ExprId }
 struct DagBuilderState {
   dag: CompileDag,
   def_sig_node: Map(int, CompileNodeId),
+  def_to_decl: Map(int, DeclId),
   fn_body_done: Map(int, CompileNodeId),
   fn_idx_by_def: Map(int, int),
   fn_defs: [DefId],
@@ -309,5 +314,144 @@ local wire_if_level(
         st with { dag = d5, arm_parent_if = ap2, expr_nodes = en1 }
       },
     },
+  }
+}
+
+/// Wires one external dependency [dep] into WTO signature node [caller_sig].
+local wire_sig_external_dep(
+  st: DagBuilderState,
+  dag: CompileDag,
+  caller_sig: CompileNodeId,
+  caller_scc: int,
+  dep: int,
+  fn_scc: [int],
+) -> CompileDag {
+  match st.bind_def_node.get(dep) {
+    #notFound -> match st.fn_idx_by_def.get(dep) {
+      #notFound -> match st.alias_def_node.get(dep) {
+        #notFound -> dag,
+        anode -> if anode != caller_sig then compile_dag_add_edge(dag, anode, caller_sig, #hardDep) else dag,
+      },
+      callee_idx -> if get_int_or(fn_scc, callee_idx, -1) != caller_scc {
+        src_opt = if get_bool_or(st.fn_has_ret_ann, callee_idx, false) { st.def_sig_node.get(dep) } else {
+          st.fn_body_done.get(dep)
+        };
+        match src_opt {
+          #notFound -> dag,
+          s -> if s != caller_sig then compile_dag_add_edge(dag, s, caller_sig, #hardDep) else dag,
+        }
+      } else { dag },
+    },
+    bnode -> compile_dag_add_edge(dag, bnode, caller_sig, #hardDep),
+  }
+}
+
+/// Computes boolean mask indicating which call-graph SCCs need Bourdoncle WTO signature inference.
+local compute_wto_scc_flags(
+  st: DagBuilderState,
+  components: [[NodeId]],
+  component_of: [int],
+  call_edges: [(int, int)],
+) -> ([bool], bool) {
+  self_loop = loop ei {
+    initial .sl = fill_bools(components.len, false);
+    while ei < call_edges.len;
+    (ci, ti) = call_edges[ei] else #outOfBounds -> (-1, -2);
+    if ci == ti && ci >= 0 {
+      sl' = set_bool(sl, get_int_or(component_of, ci, 0), true);
+    };
+  }.sl;
+  res = loop cid {
+    initial .flags: [bool] = [];
+    initial .any = false;
+    while cid < components.len;
+    empty_c: [NodeId] = [];
+    comp = components[cid] else #outOfBounds -> empty_c;
+    is_cyc = comp.len > 1 || get_bool_or(self_loop, cid, false);
+    has_unann = is_cyc
+      && loop j {
+        initial .hit = false;
+        while j < comp.len && !hit;
+        u = (comp[j] else #outOfBounds -> NodeId(raw: 0)).raw;
+        if !get_bool_or(st.fn_has_ret_ann, u, true) {
+          hit' = true;
+        };
+      }.hit;
+    flags' = flags.push(has_unann);
+    if has_unann {
+      any' = true;
+    };
+  };
+  (res.flags, res.any)
+}
+
+/// For cyclic call-graph SCCs with unannotated callables, wires intra-SCC `callee_sig -> caller_sig`
+/// `#hardDep` edges plus external `#hardDep` inputs into each member's `#sig` node.
+///
+/// Mirrors `DagBuilderState::wire_wto_sig_sccs`.
+wire_wto_sig_sccs(
+  st0: DagBuilderState,
+  components: [[NodeId]],
+  component_of: [int],
+  call_edges: [(int, int)],
+  refs_all: [[int]],
+) -> DagBuilderState {
+  (needs_wto, any_wto) = compute_wto_scc_flags(st0, components, component_of, call_edges);
+  if !any_wto { st0 } else {
+    dag1 = loop ei {
+      initial .d = st0.dag;
+      while ei < call_edges.len;
+      (ci, ti) = call_edges[ei] else #outOfBounds -> (0, 0);
+      cc = get_int_or(component_of, ci, 0);
+      tc = get_int_or(component_of, ti, 0);
+      if cc == tc && get_bool_or(needs_wto, cc, false) {
+        c_def = (st0.fn_defs[ci] else #outOfBounds -> DefId(raw: -1)).raw;
+        t_def = (st0.fn_defs[ti] else #outOfBounds -> DefId(raw: -1)).raw;
+        d' = match st0.def_sig_node.get(t_def) {
+          #notFound -> d,
+          callee_sig -> match st0.def_sig_node.get(c_def) {
+            #notFound -> d,
+            caller_sig -> compile_dag_add_edge(d, callee_sig, caller_sig, #hardDep),
+          },
+        };
+      };
+    }.d;
+    def_en = ExprNodeEntry(role: #topExpr, node_id: 0, expr_id: 0);
+    dag2 = loop i {
+      initial .d = dag1;
+      while i < st0.expr_nodes.len;
+      en = st0.expr_nodes[i] else #outOfBounds -> def_en;
+      caller_raw = match en.role { #fnBody(cd) -> cd.raw, #fnGuard(cd) -> cd.raw, _ -> -1 };
+      if caller_raw >= 0 {
+        d' = match st0.fn_idx_by_def.get(caller_raw) {
+          #notFound -> d,
+          ci -> {
+            cscc = get_int_or(component_of, ci, -1);
+            if !get_bool_or(needs_wto, cscc, false) { d } else {
+              match st0.def_sig_node.get(caller_raw) {
+                #notFound -> d,
+                caller_sig -> {
+                  empty_r: [int] = [];
+                  refs = refs_all[i] else #outOfBounds -> empty_r;
+                  loop j {
+                    initial .d2 = d;
+                    while j < refs.len;
+                    d2' = wire_sig_external_dep(
+                      st0,
+                      d2,
+                      caller_sig,
+                      cscc,
+                      refs[j] else #outOfBounds -> -1,
+                      component_of,
+                    );
+                  }.d2
+                },
+              }
+            }
+          },
+        };
+      };
+    }.d;
+    st0 with { dag = dag2 }
   }
 }

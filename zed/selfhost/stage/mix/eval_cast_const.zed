@@ -11,6 +11,8 @@ import num.convert_cast.{
   format_f64_canonical,
   int_to_f32_round_bits,
   int_to_f64_round,
+  parse_f64_str,
+  parse_int_str,
   rat_to_f32_round_bits,
   rat_to_f64_round,
   rat_to_int_trunc,
@@ -106,6 +108,7 @@ try_eval_cast_or_str_ext(op: PrimOp, args: [ConstVal], remaining_mem: int) -> Ke
               n -> #int(int_to_zed(n)),
             },
             #rat(r) -> #int(int_to_zed(rat_to_int_trunc(r))),
+            #str(s) -> match parse_int_str(s) { #none -> #none, n -> #int(int_to_zed(n)) },
             _ -> #none,
           },
           #castToF64 -> match arg {
@@ -113,6 +116,7 @@ try_eval_cast_or_str_ext(op: PrimOp, args: [ConstVal], remaining_mem: int) -> Ke
             #f32(f) -> #f64(canon_f64_new(f32_bits_to_f64(canon_f32_to_bits(f)))),
             #int(n) -> #f64(canon_f64_new(int_to_f64_round(int_from_zed(n)))),
             #rat(r) -> #f64(canon_f64_new(rat_to_f64_round(r))),
+            #str(s) -> match parse_f64_str(s) { #none -> #none, v -> #f64(canon_f64_new(v)) },
             _ -> #none,
           },
           #castToF32 -> match arg {

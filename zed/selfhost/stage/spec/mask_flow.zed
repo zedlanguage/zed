@@ -49,13 +49,27 @@ mask_flow_seed_expr(
   st with { seeds = s1 }
 }
 
+/// Appends every `DefId` in [src] onto [dst] iteratively.
+local push_def_ids(dst: [DefId], src: [DefId]) -> [DefId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> DefId(raw: -1));
+}.out;
+
+/// Appends every `PatId` in [src] onto [dst] iteratively.
+local push_pat_ids(dst: [PatId], src: [PatId]) -> [PatId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> -1);
+}.out;
+
 /// Appends reverse dependency edges `(fi, dst) <- refs` into [st].
 mask_flow_add_rev(st: MaskFlowState, fi: int, dst: DefId, refs: [DefId]) -> MaskFlowState {
   if refs.len == 0 || dst.raw < 0 { st } else {
     key = pack_u32_pair(fi, dst.raw);
     empty_ds: [DefId] = [];
     cur = st.local_rev.get(key) else #notFound -> empty_ds;
-    st with { local_rev = st.local_rev.set(key, cur.concat(refs)) }
+    st with { local_rev = st.local_rev.set(key, push_def_ids(cur, refs)) }
   }
 }
 
@@ -110,13 +124,13 @@ mask_flow_record_pat(
             } else { st };
           },
           #tuple(items) -> {
-            pstack' = rest.concat(items);
+            pstack' = push_pat_ids(rest, items);
           },
           #or(items) -> {
-            pstack' = rest.concat(items);
+            pstack' = push_pat_ids(rest, items);
           },
           #list(lp) -> {
-            pstack' = rest.concat(lp.items);
+            pstack' = push_pat_ids(rest, lp.items);
           },
           #record(fs) -> {
             pstack' = push_pat_field_subs(fs, rest);
@@ -125,7 +139,7 @@ mask_flow_record_pat(
             pstack' = push_pat_field_subs(cp.fields, rest);
           },
           #atom(ap) -> {
-            pstack' = push_pat_field_subs(ap.fields, rest.concat(ap.ordered));
+            pstack' = push_pat_field_subs(ap.fields, push_pat_ids(rest, ap.ordered));
           },
           _ -> {
             pstack' = rest;

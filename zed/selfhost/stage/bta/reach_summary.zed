@@ -30,6 +30,8 @@ import stage.bta.types.{
 
 import stage.core_arr.{get_int_or, u32_sentinel};
 
+import zir.ffi_meta_mod.{zir_is_foreign_import};
+
 import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
 
 import zir.ir_ids.{FuncId, RegionId};
@@ -62,7 +64,7 @@ compute_func_summaries(m: ZirModule, rmeta: RegionTreeMeta, seeds: BtaSeeds) -> 
     initial .out: [FuncBtaSummary] = [];
     while fid < f_count;
     s = func_bta_summary_default() with {
-      is_pure_static_callable = !seeds.impure_funcs.contains(fid),
+      is_pure_static_callable = !seeds.impure_funcs.contains(fid) && !zir_is_foreign_import(m, fid),
       introduces_secret = seeds.cryptosafe_funcs.contains(fid),
     };
     out' = out.push(s);

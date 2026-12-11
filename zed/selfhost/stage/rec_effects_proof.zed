@@ -225,7 +225,7 @@ local build_explicit_measure_witness(
   }
 }
 
-/// Builds the [TerminationProofWitness] for one SCC, failing closed (`#none`) whenever any member is
+/// Builds the `TerminationProofWitness` for one SCC, failing closed (`#none`) whenever any member is
 /// `#unproved` or lacks grounded proof evidence.
 ///
 /// Mirrors `crates/zed-stage/src/rec_effects_proof.rs::build_proof_witness`.

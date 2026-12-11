@@ -1,0 +1,144 @@
+//! Mandatory post-specialization interprocedural IR tree shaking for Part-2 `ResidualZir` and
+//! `DeduplicatedSpecUnit` (`zed/selfhost/stage/spec_dedup/shake.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/tree_shake.rs (`shake_deduplicated_residual`, `remap_dedup_unit_funcs`).
+
+import stage.p2_core.limits.{StageError};
+
+import stage.residual.{ResidualZir, downgrade_multi_use_unique_p2, plan_and_verify_rc};
+
+import stage.spec_dedup.{
+  CanonicalSpecId,
+  DeduplicatedSpecUnit,
+  SpecDedupEntry,
+  SpecDedupTable,
+  canonical_spec_id_key,
+};
+
+import stage.tree_shake.{compose_tree_shake_stats, default_residual_roots};
+
+import zir.facts.{EdgeFact, edge_fact_unknown, edge_fact_with_alias};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.tree_shake.{tree_shake_module};
+
+import zir.tree_shake.types.{TreeShakeStats, tree_shake_stats_remapped_func};
+
+import zir.validate.{validate_module};
+
+/// Clears stale alias facts on [m] after IR tree-shaking compaction.
+local clear_dedup_alias_facts(m: ZirModule) -> ZirModule {
+  efs = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < m.edge_facts.len;
+    f = m.edge_facts[i] else #outOfBounds -> edge_fact_unknown();
+    out' = out.push(edge_fact_with_alias(f, #unknown));
+  }.out;
+  m with { edge_facts = efs }
+}
+
+/// Remaps an optional `FuncId` through [stats].
+local remap_opt_fid(fid_opt: FuncId | #none, stats: TreeShakeStats) -> FuncId | #none = match fid_opt {
+  #none -> #none,
+  fid -> match tree_shake_stats_remapped_func(stats, fid) { #none -> #none, #some(nf) -> nf },
+};
+
+/// Remaps every surviving `zir_func` and `canonical_to_func` entry in [dedup] according to [stats].
+///
+/// Mirrors `crates/zed-stage/src/tree_shake.rs::remap_dedup_unit_funcs`.
+remap_dedup_unit_funcs_p2(dedup: DeduplicatedSpecUnit, stats: TreeShakeStats) -> DeduplicatedSpecUnit {
+  shared2 = loop i {
+    initial .out: [SpecDedupEntry] = [];
+    while i < dedup.table.shared_entries.len;
+    out' = match dedup.table.shared_entries[i] {
+      #outOfBounds -> out,
+      e -> out.push(e with { zir_func = remap_opt_fid(e.zir_func, stats) }),
+    };
+  }.out;
+  bkeys = dedup.table.base_entries.keys();
+  base2 = loop i {
+    initial .mp: Map(int, SpecDedupEntry) = Map();
+    while i < bkeys.len;
+    k = bkeys[i] else #outOfBounds -> -1;
+    mp' = match dedup.table.base_entries.get(k) {
+      #notFound -> mp,
+      e -> mp.set(k, e with { zir_func = remap_opt_fid(e.zir_func, stats) }),
+    };
+  }.mp;
+  ckeys = dedup.canonical_to_func.keys();
+  c2f = loop i {
+    initial .mp: Map(int, FuncId) = Map();
+    while i < ckeys.len;
+    ck = ckeys[i] else #outOfBounds -> -1;
+    mp' = match dedup.canonical_to_func.get(ck) {
+      #notFound -> mp,
+      old_f -> match tree_shake_stats_remapped_func(stats, old_f) {
+        #none -> mp,
+        #some(nf) -> mp.set(ck, nf),
+      },
+    };
+  }.mp;
+  tbl2: SpecDedupTable = dedup.table with { shared_entries = shared2, base_entries = base2 };
+  dedup with { table = tbl2, canonical_to_func = c2f }
+}
+
+/// Applies mandatory post-specialization tree shaking to `(res, dedup)` and remaps all surviving entries.
+///
+/// Mirrors `crates/zed-stage/src/tree_shake.rs::shake_deduplicated_residual`.
+shake_deduplicated_residual_p2(res: ResidualZir, dedup: DeduplicatedSpecUnit) -> #ok(
+  (ResidualZir, DeduplicatedSpecUnit),
+)
+  | #err(StageError) {
+  match default_residual_roots(res.residual_module) {
+    #none -> #ok((res, dedup)),
+    roots -> match tree_shake_module(res.residual_module, roots) {
+      #err(e) -> #err(#invalidZir(e)),
+      #ok((shaken0, stats)) -> if stats.funcs_removed == 0
+        && stats.regions_removed == 0
+        && stats.nodes_removed == 0 { #ok((res, dedup)) } else {
+        shaken1 = clear_dedup_alias_facts(shaken0);
+        match validate_module(shaken1) {
+          #err(e) -> #err(#invalidZir(e)),
+          #ok -> match plan_and_verify_rc(shaken1) {
+            #err(e) -> #err(#rcPlan(e)),
+            #ok((shaken2, rc_plan)) -> {
+              shaken3 = downgrade_multi_use_unique_p2(shaken2);
+              dedup2 = remap_dedup_unit_funcs_p2(dedup, stats);
+              res2 = res with {
+                residual_module = shaken3,
+                residual_rc_plan = rc_plan,
+                tree_shake_stats = compose_tree_shake_stats(res.tree_shake_stats, stats),
+              };
+              #ok((res2, dedup2))
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Builds `canonical_to_func` from both `base_entries` and `shared_entries` of [tbl].
+collect_canonical_to_func(tbl: SpecDedupTable) -> Map(int, FuncId) {
+  bkeys = tbl.base_entries.keys();
+  m0 = loop i {
+    initial .m: Map(int, FuncId) = Map();
+    while i < bkeys.len;
+    k = bkeys[i] else #outOfBounds -> -1;
+    m' = match tbl.base_entries.get(k) {
+      #notFound -> m,
+      e -> match e.zir_func { #none -> m, fid -> m.set(canonical_spec_id_key(e.id), fid) },
+    };
+  }.m;
+  loop i {
+    initial .m = m0;
+    while i < tbl.shared_entries.len;
+    m' = match tbl.shared_entries[i] {
+      #outOfBounds -> m,
+      e -> match e.zir_func { #none -> m, fid -> m.set(canonical_spec_id_key(e.id), fid) },
+    };
+  }.m
+}

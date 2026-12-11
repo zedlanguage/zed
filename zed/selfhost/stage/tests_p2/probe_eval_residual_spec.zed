@@ -1,5 +1,7 @@
 //! Pure-Zed runtime probe exercising `eval_cache`, `eval_ops`, `eval_r1`, `eval_memo`, `residual`, `spec`,
 //! and `spec_dedup`.
+//!
+//! Mirrors: crates/zed-stage/src/residual.rs
 
 import hash.digest.{digest_zero};
 
@@ -204,13 +206,10 @@ probe_residual_and_spec() -> [int] {
   fd = hash_canonical_facts(external_effects_pure(), fact_summary_empty(), false, false, #none, it1);
   ch = compute_canonical_spec_hash(digest_zero(), fd);
   _ = param_spec_typed(#none, #int);
-  res_obs.concat(
-    [
-      if deps.extra_preds.contains(0) then 1 else 0,
-      if k0.args_hash.bytes.len == 32 then 1 else 0,
-      default_k_spec(),
-      su.specs.len,
-      if ch.digest.bytes.len == 32 then 1 else 0,
-    ],
-  )
+  res_obs
+    .push(if deps.extra_preds.contains(0) then 1 else 0)
+    .push(if k0.args_hash.bytes.len == 32 then 1 else 0)
+    .push(default_k_spec())
+    .push(su.specs.len)
+    .push(if ch.digest.bytes.len == 32 then 1 else 0)
 }

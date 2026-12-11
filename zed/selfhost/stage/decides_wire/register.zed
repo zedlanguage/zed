@@ -1,0 +1,452 @@
+//! Soundness-law registration, `CheckerStageProfile` audit, and normalizer-kind construction for
+//! `stage.decides_wire.run_unit_decides` (`R7-03b/theories`).
+//!
+//! Mirrors: crates/zed-stage/src/decides_wire/register.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.model.{DiagDoc, diag_error};
+
+import hash.digest.{Digest, digest_zero};
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_intern, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import stage.decides.{DecidesId};
+
+import stage.decides.registry.{
+  CommMonoidSortKind,
+  DecidesNormalizerKind,
+  DecidesRegistry,
+  DecidesSpec,
+  MonoidFlattenKind,
+  SoundnessLawSpec,
+  decides_registry_get,
+  decides_registry_register,
+};
+
+import stage.p2_core.check_types.{
+  CheckerStageProfile,
+  ExpandedTheory,
+  ExternalEffects,
+  TerminationTable,
+  TheoryExpr,
+  TheoryLaw,
+  external_effects_pure,
+};
+
+import verify.proof_kernel.check.{proof_kernel_verify};
+
+import verify.proof_kernel.context.{
+  LawContext,
+  law_context_bind_reflect_proc,
+  law_context_register_axiom,
+  law_context_register_theorem,
+};
+
+import verify.proof_kernel.expr.{expr_call, expr_implies, expr_var};
+
+import verify.proof_kernel.term.{LawId, ReflectProc, UseTerm};
+
+/// Permanent diagnostic code when `@decides` violates checker-stage rules.
+e_decides_stage_rejected() -> Utf8String = "E_DECIDES_STAGE_REJECTED";
+
+/// Declarative strategy selected on a `@decides(...)` declaration.
+type WiredDecidesStrategy = #polyEq | #monoidFlatten | #commMonoidSort;
+
+/// Algebraic classification of a theory law inside [WiredExpandedTheory].
+type WiredTheoryLawKind = #associative(SymId) | #commutative(SymId) | #identity(SymId, SymId) | #custom;
+
+/// Declared operation signature `(name, arity)` inside [WiredExpandedTheory].
+struct WiredTheoryOp { name: SymId, arity: int }
+
+/// Expanded theory enriched with operation arities and algebraic law classifications.
+struct WiredExpandedTheory {
+  theory_id: int,
+  expanded: ExpandedTheory,
+  ops: [WiredTheoryOp],
+  law_kinds: Map(int, WiredTheoryLawKind),
+}
+
+/// Checked `@decides` declaration wired from frontend theory analysis.
+struct WiredDecidesDecl {
+  def_id: DefId,
+  name: SymId,
+  theory_name: Utf8String,
+  strategy: WiredDecidesStrategy,
+  op_name: Utf8String | #none,
+  identity_name: Utf8String | #none,
+  span: Span,
+}
+
+/// Mutable accumulation state threaded across `register_wired_decides`.
+struct RegisterWireState {
+  law_ctx: LawContext,
+  registry: DecidesRegistry,
+  interner: StringInterner,
+  diags: [DiagDoc],
+  registered_normalizers: [(SymId, DecidesId, Digest)],
+  normalizer_theory_digest: Map(int, Digest),
+  reflect_sound_laws: Map(int, LawId),
+}
+
+/// Registers the built-in kernel `ReflectProc::Tautology` soundness axiom in [ctx0].
+///
+/// Mirrors `register_tautology_law`.
+register_tautology_law(ctx0: LawContext, it0: StringInterner) -> (LawContext, StringInterner, LawId | #none) {
+  (it1, dec) = interner_intern(it0, "__zed_tautology_decide");
+  (it2, ev) = interner_intern(it1, "__zed_tautology_eval");
+  (it3, f) = interner_intern(it2, "__zed_taut_f");
+  (it4, env) = interner_intern(it3, "__zed_taut_env");
+  prop = expr_implies(expr_call(dec, [expr_var(f)]), expr_call(ev, [expr_var(f), expr_var(env)]));
+  match law_context_register_axiom(ctx0, [f, env], prop) {
+    #err(_) -> (ctx0, it4, #none),
+    #ok(out) -> match law_context_bind_reflect_proc(out.ctx, out.id, #tautology) {
+      #err(_) -> (out.ctx, it4, #none),
+      #ok(ctx2) -> (ctx2, it4, out.id),
+    },
+  }
+}
+
+/// Registers a soundness law `decide(f) => eval(f, env)` in [ctx0], binding [bind_proc] when kernel-backed.
+///
+/// Mirrors `register_soundness_law`.
+register_soundness_law(
+  ctx0: LawContext,
+  it0: StringInterner,
+  decide_name: Utf8String,
+  bind_proc: ReflectProc | #none,
+) -> (LawContext, StringInterner, SoundnessLawSpec | #none) {
+  (it1, decide_sym) = interner_intern(it0, "__zed_decide_" ++ decide_name);
+  (it2, eval_sym) = interner_intern(it1, "__zed_eval_" ++ decide_name);
+  (it3, formula_var) = interner_intern(it2, "__zed_f");
+  (it4, env_var) = interner_intern(it3, "__zed_env");
+  prop = expr_implies(
+    expr_call(decide_sym, [expr_var(formula_var)]),
+    expr_call(eval_sym, [expr_var(formula_var), expr_var(env_var)]),
+  );
+  match law_context_register_axiom(ctx0, [formula_var, env_var], prop) {
+    #err(_) -> (ctx0, it4, #none),
+    #ok(ax) -> match bind_proc {
+      #none -> match proof_kernel_verify(
+        ax.ctx,
+        prop,
+        #use(UseTerm(rule: ax.id, args: [expr_var(formula_var), expr_var(env_var)])),
+      ) {
+        #err(_) -> (ax.ctx, it4, #none),
+        #ok(thm) -> match law_context_register_theorem(ax.ctx, [formula_var, env_var], thm) {
+          #err(_) -> (ax.ctx, it4, #none),
+          #ok(t_out) -> (
+            t_out.ctx,
+            it4,
+            SoundnessLawSpec(law_id: t_out.id, decide_sym:, eval_sym:, formula_var:, env_var:),
+          ),
+        },
+      },
+      proc -> match law_context_bind_reflect_proc(ax.ctx, ax.id, proc) {
+        #err(_) -> (ax.ctx, it4, #none),
+        #ok(ctx2) -> (
+          ctx2,
+          it4,
+          SoundnessLawSpec(law_id: ax.id, decide_sym:, eval_sym:, formula_var:, env_var:),
+        ),
+      },
+    },
+  }
+}
+
+/// Builds a `CheckerStageProfile` from unit effect and termination tables for [decl].
+///
+/// Mirrors `build_stage_profile`.
+build_stage_profile(
+  def_effects: Map(int, ExternalEffects),
+  term_table: TerminationTable,
+  decl: WiredDecidesDecl,
+  norm_name: Utf8String,
+) -> CheckerStageProfile {
+  eff = def_effects.get(decl.def_id.raw) else #notFound -> external_effects_pure();
+  uses_fuel = match term_table.verdicts.get(decl.def_id.raw) {
+    #notFound -> false,
+    v -> match v.fuel_limit { #none -> false, _ -> true },
+  };
+  unproved = match term_table.verdicts.get(decl.def_id.raw) {
+    #notFound -> false,
+    v -> match v.ending { #unproved(_) -> true, _ -> false },
+  };
+  CheckerStageProfile(
+    name: norm_name,
+    is_algebraic_total: !unproved,
+    uses_fuel:,
+    uses_ports: eff.reads_external || eff.writes_external,
+    asserts_axiom: false,
+    is_definite: true,
+    span: decl.span,
+  )
+}
+
+/// Returns `true` iff [tlaw] expresses left identity (`op(id, x) == x` or `x == op(id, x)`).
+///
+/// Mirrors `is_left_identity_law`.
+is_left_identity_law(tlaw: TheoryLaw, identity: SymId) -> bool = match tlaw.full_prop {
+  #binary(_, lhs, rhs) -> {
+    call_side = match lhs { #call(_, _) -> lhs, _ -> rhs };
+    match call_side {
+      #call(_, args) -> if args.len > 0 {
+        match args[0] else #outOfBounds -> #val(#bool(false)) {
+          #call(fn_s, inner_args) -> fn_s.raw == identity.raw && inner_args.len == 0,
+          #var(v_s) -> v_s.raw == identity.raw,
+          _ -> false,
+        }
+      } else { false },
+      _ -> false,
+    }
+  },
+  _ -> false,
+};
+
+/// Finds the first `LawId` in [wth] matching algebraic predicate [want_tag].
+local find_law_by_kind(wth: WiredExpandedTheory, lmap: Map(int, LawId), want_tag: int, op_raw: int) -> LawId
+  | #none {
+  loop i {
+    initial .hit: LawId | #none = #none;
+    while i < wth.expanded.laws.len && match hit { #none -> true, _ -> false };
+    hit' = match wth.expanded.laws[i] {
+      #outOfBounds -> #none,
+      tlaw -> {
+        matches_k = match wth.law_kinds.get(tlaw.name.raw) {
+          #notFound -> false,
+          #associative(s) -> want_tag == 1 && s.raw == op_raw,
+          #commutative(s) -> want_tag == 2 && s.raw == op_raw,
+          _ -> false,
+        };
+        if matches_k then (lmap.get(tlaw.name.raw) else #notFound -> #none) else #none
+      },
+    };
+  }.hit
+}
+
+/// Finds `(left_id_law, right_id_law)` in [wth] for `(op, id_opt)`.
+local find_identity_laws(
+  wth: WiredExpandedTheory,
+  lmap: Map(int, LawId),
+  op: SymId,
+  id_opt: SymId | #none,
+) -> (LawId | #none, LawId | #none) {
+  match id_opt {
+    #none -> (#none, #none),
+    identity -> {
+      res = loop i {
+        initial .left: LawId | #none = #none;
+        initial .right: LawId | #none = #none;
+        while i < wth.expanded.laws.len;
+        (left', right') = match wth.expanded.laws[i] {
+          #outOfBounds -> (left, right),
+          tlaw -> {
+            is_id = match wth.law_kinds.get(tlaw.name.raw) {
+              #notFound -> false,
+              #identity(lo, li) -> lo.raw == op.raw && li.raw == identity.raw,
+              _ -> false,
+            };
+            if is_id {
+              match lmap.get(tlaw.name.raw) {
+                #notFound -> (left, right),
+                lid -> if is_left_identity_law(tlaw, identity) then (lid, right) else (left, lid),
+              }
+            } else { (left, right) }
+          },
+        };
+      };
+      (res.left, res.right)
+    },
+  }
+}
+
+/// Finds the first operation in [ops] with exact [arity].
+local find_op_by_arity(ops: [WiredTheoryOp], arity: int) -> SymId | #none {
+  loop i {
+    initial .hit: SymId | #none = #none;
+    while i < ops.len && match hit { #none -> true, _ -> false };
+    hit' = match ops[i] { #outOfBounds -> #none, o -> if o.arity == arity then o.name else #none };
+  }.hit
+}
+
+/// Constructs the validated `DecidesNormalizerKind` for [decl].
+///
+/// Mirrors `build_normalizer_kind`.
+build_normalizer_kind(
+  decl: WiredDecidesDecl,
+  theory_opt: WiredExpandedTheory | #none,
+  lmap_opt: Map(int, LawId) | #none,
+  tautology_law: LawId | #none,
+  interner: StringInterner,
+) -> #ok(DecidesNormalizerKind) | #err(Utf8String) {
+  match decl.strategy {
+    #polyEq -> #ok(#kernelReflect(#normalizedPolyEq)),
+    _ -> match theory_opt {
+      #none -> #err("`@decides` monoid strategy requires a registered theory (`" ++ decl.theory_name ++ "`)"),
+      wth -> match lmap_opt {
+        #none -> #err("`@decides` monoid strategy requires registered theory laws"),
+        lmap -> {
+          op_opt: SymId | #none = match decl.op_name {
+            #none -> find_op_by_arity(wth.ops, 2),
+            nm -> match interner_get(interner, nm) { #none -> find_op_by_arity(wth.ops, 2), s -> s },
+          };
+          match op_opt {
+            #none -> #err("monoid `@decides` strategy requires a binary operation"),
+            op_sym -> {
+              id_opt: SymId | #none = match decl.identity_name {
+                #none -> find_op_by_arity(wth.ops, 0),
+                nm -> match interner_get(interner, nm) { #none -> find_op_by_arity(wth.ops, 0), s -> s },
+              };
+              match find_law_by_kind(wth, lmap, 1, op_sym.raw) {
+                #none -> #err("monoid `@decides` strategy requires an associativity law"),
+                assoc_law -> {
+                  (left_id_law, right_id_law) = find_identity_laws(wth, lmap, op_sym, id_opt);
+                  if decl.strategy == #monoidFlatten {
+                    #ok(
+                      #monoidFlatten(
+                        MonoidFlattenKind(
+                          op: op_sym,
+                          identity: id_opt,
+                          assoc_law:,
+                          left_id_law:,
+                          right_id_law:,
+                          tautology_law:,
+                        ),
+                      ),
+                    )
+                  } else {
+                    match find_law_by_kind(wth, lmap, 2, op_sym.raw) {
+                      #none -> #err("commutative monoid `@decides` strategy requires a commutativity law"),
+                      comm_law -> #ok(
+                        #commMonoidSort(
+                          CommMonoidSortKind(
+                            op: op_sym,
+                            identity: id_opt,
+                            assoc_law:,
+                            comm_law:,
+                            left_id_law:,
+                            right_id_law:,
+                            tautology_law:,
+                          ),
+                        ),
+                      ),
+                    }
+                  }
+                },
+              }
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+/// Registers the soundness law and [DecidesSpec] for validated normalizer [kind] into [st0].
+local commit_wired_decides(
+  st0: RegisterWireState,
+  def_effects: Map(int, ExternalEffects),
+  term_table: TerminationTable,
+  decl: WiredDecidesDecl,
+  norm_name: Utf8String,
+  theory_digest: Digest,
+  kind: DecidesNormalizerKind,
+) -> RegisterWireState {
+  bind_proc: ReflectProc | #none = match kind { #kernelReflect(p) -> p, _ -> #none };
+  (ctx1, it1, s_opt) = register_soundness_law(st0.law_ctx, st0.interner, norm_name, bind_proc);
+  match s_opt {
+    #none -> {
+      msg = "failed to register soundness law for `@decides` `" ++ norm_name ++ "`";
+      st0 with {
+        law_ctx = ctx1,
+        interner = it1,
+        diags = st0.diags.push(diag_error(e_decides_stage_rejected(), decl.span, msg)),
+      }
+    },
+    soundness -> {
+      stage_profile = build_stage_profile(def_effects, term_table, decl, norm_name);
+      spec = DecidesSpec(
+        name: decl.name,
+        theory_interface_digest: theory_digest,
+        soundness:,
+        stage_profile:,
+        kind:,
+        span: decl.span,
+      );
+      match decides_registry_register(st0.registry, spec, ctx1, it1) {
+        #err(_) -> {
+          msg = "`@decides` normalizer `" ++ norm_name ++ "` failed stage registration";
+          st0 with {
+            law_ctx = ctx1,
+            interner = it1,
+            diags = st0.diags.push(diag_error(e_decides_stage_rejected(), decl.span, msg)),
+          }
+        },
+        #ok((reg1, did)) -> {
+          dig = match decides_registry_get(reg1, did) { #none -> digest_zero(), r -> r.decides_digest };
+          RegisterWireState(
+            law_ctx: ctx1,
+            registry: reg1,
+            interner: it1,
+            diags: st0.diags,
+            registered_normalizers: st0.registered_normalizers.push((decl.name, did, dig)),
+            normalizer_theory_digest: st0.normalizer_theory_digest.set(decl.name.raw, theory_digest),
+            reflect_sound_laws: st0.reflect_sound_laws.set(decl.name.raw, soundness.law_id),
+          )
+        },
+      }
+    },
+  }
+}
+
+/// Validates and registers one wired `@decides` declaration [decl] into [st0].
+///
+/// Mirrors `register_wired_decides`.
+register_wired_decides(
+  st0: RegisterWireState,
+  def_effects: Map(int, ExternalEffects),
+  term_table: TerminationTable,
+  decl: WiredDecidesDecl,
+  theory_by_name: Map(Utf8String, (int, Digest)),
+  theories_by_id: Map(int, WiredExpandedTheory),
+  theory_law_maps: Map(int, Map(int, LawId)),
+  tautology_law: LawId | #none,
+) -> RegisterWireState {
+  norm_name = match interner_resolve(st0.interner, decl.name) { #none -> "_", s -> s };
+  lookup: (int | #none, Digest, bool) = if decl.theory_name == "" { (#none, digest_zero(), true) } else {
+    match theory_by_name.get(decl.theory_name) {
+      #notFound -> (#none, digest_zero(), false),
+      (tid, d) -> (tid, d, true),
+    }
+  };
+  (tid_opt, theory_digest, found_th) = lookup;
+  if !found_th {
+    msg = "`@decides` normalizer `"
+      ++ norm_name
+      ++ "` targets unregistered theory `"
+      ++ decl.theory_name
+      ++ "`";
+    st0 with { diags = st0.diags.push(diag_error(e_decides_stage_rejected(), decl.span, msg)) }
+  } else {
+    wth_opt: WiredExpandedTheory | #none = match tid_opt {
+      #none -> #none,
+      tid -> match theories_by_id.get(tid) { #notFound -> #none, w -> w },
+    };
+    lmap_opt: Map(int, LawId) | #none = match tid_opt {
+      #none -> #none,
+      tid -> match theory_law_maps.get(tid) { #notFound -> #none, m -> m },
+    };
+    match build_normalizer_kind(decl, wth_opt, lmap_opt, tautology_law, st0.interner) {
+      #err(msg) -> {
+        d1 = st0.diags.push(diag_error(e_decides_stage_rejected(), decl.span, msg));
+        st0 with { diags = d1 }
+      },
+      #ok(kind) -> commit_wired_decides(st0, def_effects, term_table, decl, norm_name, theory_digest, kind),
+    }
+  }
+}
+
+/// Synthetic fallback `Span` helper for internal callers.
+register_wire_synth_span() -> Span = span_synthetic();

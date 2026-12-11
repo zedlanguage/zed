@@ -63,9 +63,9 @@ spec_id_eq(a: SpecId, b: SpecId) -> bool = match a {
 /// Static argument summary attached to a single call-site argument position (`design/05-02 §2.10(1)`).
 ///
 /// ## Variants
-/// - [#constArg]: Exact compile-time constant [ConstVal].
+/// - [#constArg]: Exact compile-time constant `ConstVal`.
 /// - [#refined]: Refined static domain/type/facet digest strictly sharper than signature.
-/// - [#closure]: Statically known callable/closure target [DefId].
+/// - [#closure]: Statically known callable/closure target `DefId`.
 /// - [#dynamic]: No specialization information beyond declared signature.
 type SpecArg = #constArg(ConstVal) | #refined(Digest) | #closure(DefId) | #dynamic;
 

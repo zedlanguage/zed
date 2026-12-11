@@ -3,7 +3,7 @@
 //! (`design/05-02 §4.1–§4.5`).
 //!
 //! Mirrors: crates/zed-stage/src/rec_effects.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Never trusts checker
-//! termination or static-memory flags blindly: every SCC [TerminationCert] is encoded, decoded, and
+//! termination or static-memory flags blindly: every SCC `TerminationCert` is encoded, decoded, and
 //! independently replayed through `verify.termination_check.verify_termination_cert`.
 
 import diag.model.{DiagDoc, diag_error, diag_with_note};
@@ -74,7 +74,7 @@ rec_effects_get(tbl: RecEffectsTable, def: DefId) -> CompiledRecEffect | #none {
   match tbl.defs.get(def.raw) { #notFound -> #none, e -> e }
 }
 
-/// Translates termination verdicts and `.fold`/`.map` plans into self-contained [TerminationCert]s,
+/// Translates termination verdicts and `.fold`/`.map` plans into self-contained `TerminationCert`s,
 /// independently verifies every SCC fail-closed via `verify`, and publishes verified effects onto [dag0].
 ///
 /// Mirrors `crates/zed-stage/src/rec_effects.rs::publish_rec_effects_from_typed`.
@@ -134,7 +134,7 @@ publish_rec_effects_from_typed(
   (res.dag, tbl_fin)
 }
 
-/// Fail-closed entry point for publishing an externally supplied (or tampered) [TerminationCert].
+/// Fail-closed entry point for publishing an externally supplied (or tampered) `TerminationCert`.
 ///
 /// Mirrors `crates/zed-stage/src/rec_effects.rs::publish_external_scc_cert_checked`.
 publish_external_scc_cert_checked(

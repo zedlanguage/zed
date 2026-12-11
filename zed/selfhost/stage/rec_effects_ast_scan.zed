@@ -51,8 +51,15 @@ local push_pat_fields(fields: [PatField], rest: [PatId], cnt0: int) -> ([PatId],
   (step.s, step.c)
 }
 
-/// Iteratively counts local pattern bindings introduced by [root].
+/// Iteratively counts local pattern bindings introduced by a root pattern.
 ///
+/// Appends every `PatId` in [src] onto [dst] iteratively.
+local push_pat_ids(dst: [PatId], src: [PatId]) -> [PatId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> -1);
+}.out;
+
 /// Mirrors `count_pat_locals`.
 count_pat_locals(ast: AstArena, root: PatId) -> int {
   loop {
@@ -69,14 +76,14 @@ count_pat_locals(ast: AstArena, root: PatId) -> int {
           stk' = rest;
         },
         #tuple(xs) -> {
-          stk' = rest.concat(xs);
+          stk' = push_pat_ids(rest, xs);
         },
         #list(lp) -> {
           has_r = match lp.rest { #none -> false, _ -> true };
           if has_r {
             cnt' = cnt + 1;
           };
-          stk' = rest.concat(lp.items);
+          stk' = push_pat_ids(rest, lp.items);
         },
         #or(alts) -> {
           stk' = if alts.len > 0 then rest.push(alts[0] else #outOfBounds -> -1) else rest;
@@ -99,7 +106,7 @@ count_pat_locals(ast: AstArena, root: PatId) -> int {
           cnt' = c1;
         },
         #atom(ap) -> {
-          (s1, c1) = push_pat_fields(ap.fields, rest.concat(ap.ordered), cnt);
+          (s1, c1) = push_pat_fields(ap.fields, push_pat_ids(rest, ap.ordered), cnt);
           stk' = s1;
           cnt' = c1;
         },

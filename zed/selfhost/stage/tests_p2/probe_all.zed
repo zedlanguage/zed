@@ -1,5 +1,7 @@
 //! Master probe and pinned `1x -> 8x` scaling workloads for `zed/selfhost/stage/` Part 2.
 //!
+//! Mirrors: crates/zed-stage/src/pipeline.rs
+//!
 //! Transitively reaches 100% of all Part 2 `.zed` modules and exposes clean setup/measure entry points for
 //! both 4-way differential verification (`r8_selfhost_port_stage_p2.rs`) and hardware-PMU scaling
 //! (`r8_selfhost_port_stage_p2_scaling.rs`).
@@ -58,17 +60,23 @@ probe_fold(acc0: int, xs: [int]) -> int = loop i {
   h' = (h * 31 + xm) mod checksum_mod() else #divByZero -> 0;
 }.h;
 
+/// Appends all elements of [src] into [dst] via in-place `RC=1` pushes.
+local push_all_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
 /// Runs every Part 2 subsystem probe plus the umbrella `stage_part2_smoke` check.
 probe_stage_p2_all() -> [int] {
   p0 = [stage_part2_smoke()];
-  p1 = probe_pe_barrier_and_cycles();
-  p2 = probe_interleave_scheduler();
-  p3 = probe_fact_waves_and_cutoff();
-  p4 = probe_eval_ops_and_cache();
-  p5 = probe_residual_and_spec();
-  p6 = probe_rec_effects_and_intrinsics();
-  p7 = probe_decides_and_pipeline();
-  p0.concat(p1).concat(p2).concat(p3).concat(p4).concat(p5).concat(p6).concat(p7)
+  p1 = push_all_ints(p0, probe_pe_barrier_and_cycles());
+  p2 = push_all_ints(p1, probe_interleave_scheduler());
+  p3 = push_all_ints(p2, probe_fact_waves_and_cutoff());
+  p4 = push_all_ints(p3, probe_eval_ops_and_cache());
+  p5 = push_all_ints(p4, probe_residual_and_spec());
+  p6 = push_all_ints(p5, probe_rec_effects_and_intrinsics());
+  push_all_ints(p6, probe_decides_and_pipeline())
 }
 
 /// Pre-built scaling fixture holding a chain [CompileDag] of length `n` constructed outside measurement.

@@ -17,24 +17,17 @@ import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_lo
 
 import zir.error.{ZirError};
 
-import zir.facts.{
-  EdgeFact,
-  domain_summary_from_interval,
-  edge_fact_typed,
-  edge_fact_unknown,
-  edge_fact_with_domain,
-  int_interval_closed,
-};
+import zir.facts.{EdgeFact, edge_fact_unknown};
 
 import zir.facts_repr.{edge_fact_value_repr};
 
-import zir.interval_set.{is_interval_set_make_marker, is_interval_set_spec_bytes};
-
-import zir.ir.{ZirModule, zir_const_val};
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
 
 import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, ParBoolOp, PrimOp};
+
+import stage.core_const as core_c;
 
 import stage.eval_ops.{eval_zir_prim_const};
 
@@ -174,25 +167,18 @@ struct ResidualRewriter {
   first_err: ZirError | #none,
 }
 
-/// Builds a tight singleton [EdgeFact] (`#unboxedScalar` for scalars) from a compile-time [ConstVal].
+/// Builds a tight singleton `EdgeFact` (`#unboxedScalar` for scalars) from a compile-time `ConstVal`.
 ///
 /// Mirrors `crates/zed-stage/src/residual.rs::const_to_edge_fact`.
-const_to_edge_fact(val: ConstVal) -> EdgeFact = match val {
-  #unit -> edge_fact_typed(#unit),
-  #bool(_) -> edge_fact_typed(#bool),
-  #int(n) -> edge_fact_with_domain(
-    edge_fact_typed(#int),
-    domain_summary_from_interval(int_interval_closed(n, n)),
-  ),
-  #rat(_) -> edge_fact_typed(#rat),
-  #f64(_) -> edge_fact_typed(#f64),
-  #f32(_) -> edge_fact_typed(#f32),
-  #str(_) -> edge_fact_typed(#str),
-  #bytes(bs) -> if is_interval_set_spec_bytes(bs) || is_interval_set_make_marker(bs) then edge_fact_typed(
-    #unit,
-  ) else edge_fact_typed(#bytes),
-  #atom(sym) -> edge_fact_typed(#atomSym(sym)),
-};
+const_to_edge_fact(val: ConstVal) -> EdgeFact = core_c.const_to_edge_fact(val);
+
+/// Builds a boundary-repr-compatible `EdgeFact` for folded constant [val] relative to [orig_fact].
+///
+/// Mirrors `crates/zed-stage/src/residual.rs::folded_const_edge_fact`.
+folded_const_edge_fact(
+  val: ConstVal,
+  orig_fact: #none | #some(EdgeFact),
+) -> EdgeFact = core_c.folded_const_edge_fact(val, orig_fact);
 
 /// Returns `true` when [fact] qualifies for unboxed scalar representation (zero RC).
 ///
@@ -200,12 +186,12 @@ const_to_edge_fact(val: ConstVal) -> EdgeFact = match val {
 is_unboxed_scalar_fact(fact: EdgeFact) -> bool = fact.purity == #pure
   && edge_fact_value_repr(fact) == #unboxedScalar;
 
-/// Latches the first [ZirError] encountered on [rw] without overwriting prior errors.
+/// Latches the first `ZirError` encountered on [rw] without overwriting prior errors.
 rw_latch_err(rw: ResidualRewriter, err: ZirError) -> ResidualRewriter {
   match rw.first_err { #none -> rw with { first_err = err }, _ -> rw }
 }
 
-/// Resolves [cref] to its underlying [ConstVal], or `#none`.
+/// Resolves [cref] to its underlying `ConstVal`, or `#none`.
 rw_const_ref_val(rw: ResidualRewriter, cref: ConstRef) -> ConstVal | #none = match cref {
   #srcConst(cid) -> match zir_const_val(rw.src, cid) { #none -> #none, #some(v) -> v },
   #sideTableConst(vid) -> match rw.side_table.get(vid) {
@@ -266,11 +252,11 @@ rw_emit_folded_const(
   cval: ConstVal,
   span: Span,
 ) -> ResidualRewriter {
-  fact = const_to_edge_fact(cval);
+  out0 = get_int(old_outs, 0, -1);
+  fact = folded_const_edge_fact(cval, zir_edge_fact(rw.src, out0));
   match builder_emit_const(rw.builder, dst_region, cval, fact, span) {
     #err(e) -> rw_latch_err(rw, e),
     (b1, new_nid, new_out) -> {
-      out0 = get_int(old_outs, 0, -1);
       rw1 = rw_record_node_outs(rw with { builder = b1 }, nid, new_nid, old_outs, [new_out]);
       rw1 with {
         side_table = rw1.side_table.set(out0, #staticConst(cval)),
@@ -281,29 +267,47 @@ rw_emit_folded_const(
   }
 }
 
-/// Rewrites `#constVal(cid)` node [nid].
+/// Rewrites `#constVal(cid)` node [nid], preserving `Purity::Impure` marker constants verbatim.
 rw_step_const(
   rw: ResidualRewriter,
   dst_region: RegionId,
   nid: NodeId,
   cid: ConstId,
   old_outs: [ValueId],
+  out_facts: [EdgeFact],
   span: Span,
 ) -> ResidualRewriter {
   match zir_const_val(rw.src, cid) {
     #none -> rw_latch_err(rw, #constOutOfBounds(cid, rw.src.consts.len)),
-    #some(cval) -> match builder_emit_const(rw.builder, dst_region, cval, const_to_edge_fact(cval), span) {
-      #err(e) -> rw_latch_err(rw, e),
-      (b1, new_nid, new_out) -> {
+    #some(cval) -> {
+      f0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+      if f0.purity == #impure {
+        match builder_emit_const(rw.builder, dst_region, cval, f0, span) {
+          #err(e) -> rw_latch_err(rw, e),
+          (b1, new_nid, new_out) -> rw_record_node_outs(
+            rw with { builder = b1 },
+            nid,
+            new_nid,
+            old_outs,
+            [new_out],
+          ),
+        }
+      } else {
         out0 = get_int(old_outs, 0, -1);
-        rw1 = rw_record_node_outs(rw with { builder = b1 }, nid, new_nid, old_outs, [new_out]);
-        if residual_budget_can_fit(rw1.budget, cval) {
-          rw1 with {
-            side_table = rw1.side_table.set(out0, #staticConst(cval)),
-            val_consts = rw1.val_consts.set(out0, #srcConst(cid)),
-          }
-        } else { rw1 }
-      },
+        fact = folded_const_edge_fact(cval, zir_edge_fact(rw.src, out0));
+        match builder_emit_const(rw.builder, dst_region, cval, fact, span) {
+          #err(e) -> rw_latch_err(rw, e),
+          (b1, new_nid, new_out) -> {
+            rw1 = rw_record_node_outs(rw with { builder = b1 }, nid, new_nid, old_outs, [new_out]);
+            if residual_budget_can_fit(rw1.budget, cval) {
+              rw1 with {
+                side_table = rw1.side_table.set(out0, #staticConst(cval)),
+                val_consts = rw1.val_consts.set(out0, #srcConst(cid)),
+              }
+            } else { rw1 }
+          },
+        }
+      }
     },
   }
 }

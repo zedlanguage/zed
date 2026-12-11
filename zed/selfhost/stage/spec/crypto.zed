@@ -103,9 +103,21 @@ ast_type_is_secret(ast: AstArena, root: TypeId, interner: StringInterner) -> boo
         } else {
           stk' = match arena_ty(ast, tid) {
             #arrow(ar) -> rest.push(ar.ret),
-            #tuple(xs) -> rest.concat(xs),
-            #and(xs) -> rest.concat(xs),
-            #or(xs) -> rest.concat(xs),
+            #tuple(xs) -> loop j {
+              initial .acc = rest;
+              while j < xs.len;
+              acc' = acc.push(xs[j] else #outOfBounds -> -1);
+            }.acc,
+            #and(xs) -> loop j {
+              initial .acc = rest;
+              while j < xs.len;
+              acc' = acc.push(xs[j] else #outOfBounds -> -1);
+            }.acc,
+            #or(xs) -> loop j {
+              initial .acc = rest;
+              while j < xs.len;
+              acc' = acc.push(xs[j] else #outOfBounds -> -1);
+            }.acc,
             #diff(df) -> rest.push(df.base).push(df.without_ty),
             #array(t) -> rest.push(t),
             #not(t) -> rest.push(t),

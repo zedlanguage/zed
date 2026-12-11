@@ -1,19 +1,51 @@
-//! Publish specialized code and settled call-graph fact-wave summaries (`ProductionStaging`) for a checked
-//! compilation unit (`design/05-02 §2.10`).
+//! Publish specialized code, intrinsics multi-tier staging, post-quiescence `@decides` verification, and
+//! settled call-graph fact-wave summaries (`ProductionStaging`) for a checked compilation unit
+//! (`design/05-02 §2.10`).
 //!
 //! Mirrors: crates/zed-stage/src/pipeline/settle.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
+import diag.model.{DiagDoc};
+
+import ds.graph.{DiGraph};
+
+import ds.wto.{WtoElem};
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner};
+
+import zir.intrinsics_tiers.{CpuTierSpec, cpu_tier_baseline, target_arch_host};
+
 import zir.ir.{ZirModule, zir_has_attached_plans, zir_has_par_fork_plans};
+
+import stage.dag_cycle.{walk_wto_scc_members};
+
+import stage.decides_wire.{DecidesWireSummary, TheoriesWireSummary, run_unit_decides};
 
 import stage.fact_wave.{FactWaveError, FactWaveReport};
 
 import stage.interleave.residual_query.{CallableResidualView};
 
-import stage.p2_core.limits.{StageError, stage_error_is_budget_limit};
+import stage.intrinsics_stage.{
+  IntrinsicStageReport,
+  stage_intrinsics_multi_tier,
+  stage_intrinsics_single_target,
+};
+
+import stage.p2_core.check_types.{ExternalEffects, TerminationTable};
+
+import stage.p2_core.dag_types.{CompileDag, CompileNodeId, compile_dag_build_iterable_subgraph};
+
+import stage.p2_core.limits.{StageError, StageLimits, stage_error_is_budget_limit};
+
+import stage.pe_barrier.{ScheduleMetrics};
 
 import stage.residual.{ResidualZir};
 
-/// Results of the production partial evaluator, fact waves, and residual queries for one unit.
+import stage.tree_shake.{compose_tree_shake_stats};
+
+/// Results of the production partial evaluator, intrinsics staging, fact waves, residual queries, and
+/// `@decides` proof verification for one unit.
 ///
 /// Mirrors `ProductionStaging`.
 struct ProductionStaging {
@@ -26,6 +58,8 @@ struct ProductionStaging {
   facts: FactWaveReport | #none,
   queried_residual: ResidualZir | #none,
   residual_views: [CallableResidualView],
+  decides: DecidesWireSummary | #none,
+  intrinsic_report: IntrinsicStageReport | #none,
 }
 
 /// Creates a zeroed default [ProductionStaging] record.
@@ -39,6 +73,8 @@ production_staging_default() -> ProductionStaging = ProductionStaging(
   facts: #none,
   queried_residual: #none,
   residual_views: [],
+  decides: #none,
+  intrinsic_report: #none,
 );
 
 /// Returns `true` iff [module] has zero pre-compaction metadata attachments blocking `mix` arena rebuild.
@@ -51,8 +87,13 @@ mix_can_rebuild(module: ZirModule) -> bool = module.keypaths.len == 0
   && !zir_has_par_fork_plans(module)
   && module.intrinsics.len == 0
   && module.cryptosafe_funcs.len == 0
+  && module.memoized_funcs.len == 0
   && module.cpu_tiers.len == 0
-  && module.tier_variants.len == 0;
+  && module.tier_variants.len == 0
+  && module.foreign_imports.len == 0
+  && module.c_exports.len == 0
+  && module.linalg_tags.len == 0
+  && module.ad_sites.len == 0;
 
 /// Maps a [FactWaveError] into a [StageError], preserving explicit `(W, M)` budget exhaustion.
 ///
@@ -80,3 +121,67 @@ settle_attach_facts_and_views(
   q_res = if views.len > 0 then residual_opt else staging.queried_residual;
   staging with { fact_waves_run = waves, facts = facts_opt, residual_views = views, queried_residual = q_res }
 }
+
+/// Applies `intrinsics_stage` single-target or multi-tier specialization to [res] when [tiers] are configured
+/// or `res.residual_module.intrinsics` is non-empty, composing `tree_shake_stats`.
+settle_apply_intrinsics(res: ResidualZir, tiers: [CpuTierSpec], interner0: StringInterner) -> #ok(
+  (ResidualZir, IntrinsicStageReport | #none, StringInterner),
+)
+  | #err(StageError) {
+  if tiers.len == 0 && res.residual_module.intrinsics.len == 0 {
+    #ok((res, #none, interner0))
+  } else if tiers.len <= 1 {
+    sole = if tiers.len == 1 { tiers[0] else #outOfBounds -> cpu_tier_baseline(target_arch_host()) } else {
+      cpu_tier_baseline(target_arch_host())
+    };
+    match stage_intrinsics_single_target(res.residual_module, sole) {
+      #err(e) -> #err(e),
+      #ok((shaken, rc_plan, rep)) -> {
+        combined = compose_tree_shake_stats(res.tree_shake_stats, rep.tree_shake);
+        out = res with { residual_module = shaken, residual_rc_plan = rc_plan, tree_shake_stats = combined };
+        #ok((out, rep, interner0))
+      },
+    }
+  } else {
+    match stage_intrinsics_multi_tier(res.residual_module, tiers, interner0) {
+      #err(e) -> #err(e),
+      #ok((shaken, rc_plan, rep, it1)) -> {
+        combined = compose_tree_shake_stats(res.tree_shake_stats, rep.tree_shake);
+        out = res with { residual_module = shaken, residual_rc_plan = rc_plan, tree_shake_stats = combined };
+        #ok((out, rep, it1))
+      },
+    }
+  }
+}
+
+/// Executes Layer-3 `@decides` and `ProofKernel` verification strictly post-quiescence and attaches the
+/// resulting `DecidesWireSummary` onto [staging].
+settle_run_decides(
+  staging: ProductionStaging,
+  theories_opt: TheoriesWireSummary | #none,
+  metrics: ScheduleMetrics,
+  def_effects: Map(int, ExternalEffects),
+  term_table: TerminationTable,
+  interner0: StringInterner,
+  limits: StageLimits,
+) -> (ProductionStaging, [DiagDoc], StringInterner) {
+  res_dig: Digest | #none = match staging.queried_residual { #none -> #none, r -> r.pre_spec_hash };
+  (summary_opt, diags, it1) = run_unit_decides(
+    theories_opt,
+    metrics.refused_cycles.len,
+    metrics.pe_executions.len,
+    res_dig,
+    def_effects,
+    term_table,
+    interner0,
+    limits,
+  );
+  (staging with { decides = summary_opt }, diags, it1)
+}
+
+/// Builds the induced iterable SCC subgraph and deterministic Bourdoncle WTO member visitation order for
+/// `Sig(DefId)` fixpoint inference (`crates/zed-stage/src/pipeline/settle.rs::solve_sig_iterable_scc`).
+solve_sig_iterable_scc_order(dag: CompileDag, members: [CompileNodeId], wto: [WtoElem]) -> (
+  DiGraph,
+  [(CompileNodeId, bool)] | #none,
+) = (compile_dag_build_iterable_subgraph(dag, members), walk_wto_scc_members(members, wto));

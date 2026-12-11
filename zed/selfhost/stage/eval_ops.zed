@@ -1,57 +1,60 @@
-//! Pure R1 scalar/prelude operations, IEEE 754 surface equality, `ConstVal` byte estimation, lexical scope
-//! frames, and labeled call argument binding.
+//! Pure R1 scalar/prelude operations, `zed-kernel` value conversion, metered kernel evaluation entrypoints,
+//! lexical scope frames, and labeled call argument binding (delegating arithmetic and prelude semantics
+//! directly to `stage.eval_r1_kernel` -> `zed-kernel`).
 //!
 //! Mirrors: crates/zed-stage/src/eval_ops.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
 
-import num.float.{canon_f64_eq, canon_f64_get, canon_f64_new};
+import kernel.error.{BuiltinAtoms};
 
-import num.float32.{canon_f32_to_f64};
+import kernel.term.{TermArena, term_get};
 
-import num.int.{DEFAULT_POW_MAX_BITS, int_bit_len, int_from_zed, int_to_zed};
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, ValArena, ValId};
+
+import num.int.{DEFAULT_POW_MAX_BITS, int_add, int_from_zed, int_mul, int_neg, int_one, int_zero};
+
+import num.rat.{Rat, rat_new};
 
 import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
 
 import zir.arr.{get_int};
 
-import zir.bytes.{int_fits_i64};
-
 import zir.ir_ids.{ValueId};
 
 import zir.ir_ops.{ConstVal, PrimOp};
 
+import stage.core_const as core_c;
+
 import stage.eval_cache.{PeEvalOutcome, ResidualReason};
+
+import stage.eval_r1_kernel.{
+  builtin_atoms_from_ref,
+  dispatch_kernel_prim,
+  eval_binary_metered,
+  eval_prelude_metered,
+  eval_surface_eq_kernel,
+  eval_unary_metered,
+  kernel_value_to_const,
+  synthetic_builtin_atoms,
+};
 
 import stage.p2_core.ast_util.{parse_int_sym};
 
-/// Computes the bit-length payload byte size of exact integer [n] in `O(1)`.
-local int_payload_bytes(n: int) -> int {
-  bl = int_bit_len(int_from_zed(n));
-  bytes = (bl + 7) div 8 + (if n < 0 then 1 else 0);
-  if int_fits_i64(n) then bytes else 24 + bytes
-}
+import stage.p2_core.limits.{StageLimits, stage_limits_default};
 
 /// Estimates heap/word footprint of [val] in bytes in `O(1)` time for `StageLimits.mem_limit_bytes`.
 ///
 /// Mirrors `crates/zed-stage/src/eval_ops.rs::const_val_mem_bytes`.
 ///
 /// ## Params
-/// - [val]: Compile-time [ConstVal].
+/// - [val]: Compile-time `ConstVal`.
 ///
 /// ## Returns
 /// Deterministic byte estimate matching Rust `const_val_mem_bytes`.
-const_val_mem_bytes(val: ConstVal) -> int = match val {
-  #unit -> 16,
-  #bool(_) -> 16,
-  #f64(_) -> 16,
-  #f32(_) -> 16,
-  #atom(_) -> 16,
-  #int(n) -> 16 + int_payload_bytes(n),
-  #rat(r) -> 32 + int_payload_bytes(int_to_zed(r.num)) + int_payload_bytes(int_to_zed(r.den)),
-  #str(s) -> 24 + s.byte_len,
-  #bytes(b) -> 24 + b.len,
-};
+const_val_mem_bytes(val: ConstVal) -> int = core_c.const_val_mem_bytes(val);
 
 /// Lexically scoped call and block environment frames tracking exact live value bytes per frame.
 ///
@@ -146,7 +149,7 @@ scope_frames_lookup_local(sf: ScopeFrames, sym: SymId) -> ConstVal | #none {
   }.found
 }
 
-/// Optional [ConstVal] slot used for partial call argument binding.
+/// Optional `ConstVal` slot used for partial call argument binding.
 type OptConstVal = #none | #some(ConstVal);
 
 /// Maps ordered and labeled call arguments to formal parameter slots, leaving omitted parameters `#none`.
@@ -206,176 +209,95 @@ match_call_args_partial(param_names: [SymId], ast_args: [CallArg], arg_vals: [Co
   }
 }
 
-/// IEEE 754 surface equality matching `zed-kernel` (`-0.0 == +0.0`, `NaN != NaN`).
+/// IEEE 754 surface equality delegated directly to `zed-kernel` (`-0.0 == +0.0`, `NaN != NaN`).
 ///
 /// Mirrors `const_surface_eq`.
-const_surface_eq(a: ConstVal, b: ConstVal) -> bool {
-  fa = match a { #f64(x) -> #some(canon_f64_get(x)), #f32(x) -> #some(canon_f32_to_f64(x)), _ -> #none };
-  fb = match b { #f64(x) -> #some(canon_f64_get(x)), #f32(x) -> #some(canon_f32_to_f64(x)), _ -> #none };
-  match fa {
-    #some(x) -> match fb { #some(y) -> x == y, #none -> false },
-    #none -> match fb {
-      #some(_) -> false,
-      #none -> match a {
-        #unit -> match b { #unit -> true, _ -> false },
-        #bool(x) -> match b { #bool(y) -> x == y, _ -> false },
-        #int(x) -> match b { #int(y) -> x == y, _ -> false },
-        #str(x) -> match b { #str(y) -> x == y, _ -> false },
-        #atom(x) -> match b { #atom(y) -> x.raw == y.raw, _ -> false },
-        #f64(x) -> match b { #f64(y) -> canon_f64_eq(x, y), _ -> false },
-        #bytes(x) -> match b {
-          #bytes(y) -> if x.len != y.len { false } else {
-            loop i {
-              initial .ok = true;
-              while i < x.len && ok;
-              if get_int(x, i, -1) != get_int(y, i, -2) {
-                ok' = false;
-              };
-            }.ok
-          },
-          _ -> false,
-        },
-        _ -> false,
-      },
-    },
-  }
-}
+const_surface_eq(a: ConstVal, b: ConstVal) -> bool = eval_surface_eq_kernel(a, b);
 
-/// Evaluates pure scalar prelude built-ins (`abs`, `min`, `max`, `len`, `Utf8String`).
+/// Evaluates a pure prelude function via `zed-kernel` under default stage limits.
 ///
 /// Mirrors `eval_prelude_const`.
-eval_prelude_const(name: Utf8String, args: [ConstVal]) -> #ok(ConstVal) | #err(ResidualReason) {
-  if name == "abs" && args.len == 1 {
-    match args[0] else #outOfBounds -> #unit {
-      #int(a) -> #ok(#int(if a < 0 then -a else a)),
-      _ -> #err(#nonStaticOperand),
-    }
-  } else if name == "min" && args.len == 2 {
-    match args[0] else #outOfBounds -> #unit {
-      #int(a) -> match args[1] else #outOfBounds -> #unit {
-        #int(b) -> #ok(#int(if a <= b then a else b)),
-        _ -> #err(#nonStaticOperand),
-      },
-      _ -> #err(#nonStaticOperand),
-    }
-  } else if name == "max" && args.len == 2 {
-    match args[0] else #outOfBounds -> #unit {
-      #int(a) -> match args[1] else #outOfBounds -> #unit {
-        #int(b) -> #ok(#int(if a >= b then a else b)),
-        _ -> #err(#nonStaticOperand),
-      },
-      _ -> #err(#nonStaticOperand),
-    }
-  } else if name == "len" && args.len == 1 {
-    match args[0] else #outOfBounds -> #unit { #str(s) -> #ok(#int(s.len)), _ -> #err(#nonStaticOperand) }
-  } else if name == "Utf8String" && args.len == 1 {
-    match args[0] else #outOfBounds -> #unit { #str(s) -> #ok(#str(s)), _ -> #err(#nonStaticOperand) }
-  } else { #err(#nonStaticOperand) }
-}
+eval_prelude_const(name: Utf8String, args: [ConstVal]) -> #ok(ConstVal)
+  | #err(ResidualReason) = eval_prelude_metered(
+  name,
+  args,
+  #none,
+  synthetic_builtin_atoms(),
+  stage_limits_default(),
+  DEFAULT_POW_MAX_BITS,
+);
 
 /// Parses an integer token [sym] via [interner] into `#int`.
 parse_int_const(interner: StringInterner, sym: SymId) -> #ok(ConstVal) | #err(ResidualReason) {
   match parse_int_sym(interner, sym) { #none -> #err(#runtimeFailure), n -> #ok(#int(n)) }
 }
 
-/// Applies unary operator [op] to [val].
+/// Parses a Zed rational literal lexeme (`3r`, `-0.5r`, `1_000.25r`) into a canonical `Rat`.
+///
+/// Mirrors `zed_check::elab::parse_rat_lit`.
+parse_rat_lit_str(raw: Utf8String) -> Rat | #none {
+  n = raw.byte_len;
+  end = if n > 0 && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 114 then n - 1 else n;
+  neg = end > 0 && (raw.byte_at(0) else #outOfBounds -> 0) == 45;
+  start = if neg then 1 else 0;
+  ten = int_from_zed(10);
+  res = loop {
+    initial i = start;
+    initial .num = int_zero();
+    initial .den = int_one();
+    initial .seen_dot = false;
+    initial .digits = 0;
+    initial .ok = true;
+    while i < end && ok;
+    b = raw.byte_at(i) else #outOfBounds -> 0;
+    if b == 95 {
+      i' = i + 1;
+    } else if b == 46 {
+      if seen_dot {
+        ok' = false;
+      } else {
+        seen_dot' = true;
+        i' = i + 1;
+      };
+    } else if b >= 48 && b <= 57 {
+      num' = int_add(int_mul(num, ten), int_from_zed(b - 48));
+      den' = if seen_dot then int_mul(den, ten) else den;
+      digits' = digits + 1;
+      i' = i + 1;
+    } else {
+      ok' = false;
+    };
+  };
+  if !res.ok || res.digits == 0 { #none } else {
+    signed_num = if neg then int_neg(res.num) else res.num;
+    match rat_new(signed_num, res.den) { Rat(num:, den:) -> Rat(num:, den:), _ -> #none }
+  }
+}
+
+/// Applies unary operator [op] to [val] via `zed-kernel`.
 ///
 /// Mirrors `apply_unary`.
-apply_unary(op: UnaryOp, val: ConstVal) -> #ok(ConstVal) | #err(ResidualReason) = match op {
-  #neg -> match val {
-    #int(n) -> #ok(#int(-n)),
-    #f64(f) -> #ok(#f64(canon_f64_new(-canon_f64_get(f)))),
-    _ -> #err(#runtimeFailure),
-  },
-  #not -> match val { #bool(b) -> #ok(#bool(!b)), _ -> #err(#runtimeFailure) },
-};
+apply_unary(op: UnaryOp, val: ConstVal) -> #ok(ConstVal) | #err(ResidualReason) = eval_unary_metered(
+  op,
+  val,
+  synthetic_builtin_atoms(),
+  stage_limits_default(),
+);
 
-/// Metered iterative integer exponentiation `base ^ exp` bounded by `max_pow_bits`.
-local checked_int_pow(base: int, exp: int, max_pow_bits: int) -> #ok(int) | #err(ResidualReason) {
-  if exp < 0 { #err(#runtimeFailure) } else if exp == 0 { #ok(1) } else if base == 0 { #ok(0) } else if base
-    == 1 { #ok(1) } else if base == -1 { #ok(if exp mod 2 == 0 then 1 else -1) } else {
-    bits_base = int_bit_len(int_from_zed(if base < 0 then -base else base));
-    if bits_base * exp > max_pow_bits { #err(#memoryLimitExceeded) } else {
-      acc = loop {
-        initial .res = 1;
-        initial b = base;
-        initial e = exp;
-        while e > 0;
-        if bitAnd(e, 1) == 1 {
-          res' = res * b;
-        };
-        next_e = shr(e, 1);
-        e' = next_e;
-        if next_e > 0 {
-          b' = b * b;
-        };
-      }.res;
-      #ok(acc)
-    }
-  }
-}
-
-/// Applies binary operator [op] to integer operands `(a, b)`.
-local apply_binary_int(op: BinOp, a: int, b: int, max_pow_bits: int) -> #ok(ConstVal) | #err(ResidualReason) {
-  match op {
-    #add -> #ok(#int(a + b)),
-    #sub -> #ok(#int(a - b)),
-    #mul -> #ok(#int(a * b)),
-    #div -> match a div b { #divByZero -> #err(#runtimeFailure), q -> #ok(#int(q)) },
-    #intDiv -> match a div b { #divByZero -> #err(#runtimeFailure), q -> #ok(#int(q)) },
-    #mod -> if b <= 0 then #err(#runtimeFailure) else #ok(#int(a mod b)),
-    #pow -> match checked_int_pow(a, b, max_pow_bits) { #err(e) -> #err(e), #ok(p) -> #ok(#int(p)) },
-    #lt -> #ok(#bool(a < b)),
-    #le -> #ok(#bool(a <= b)),
-    #gt -> #ok(#bool(a > b)),
-    #ge -> #ok(#bool(a >= b)),
-    _ -> #err(#runtimeFailure),
-  }
-}
-
-/// Applies binary operator [op] to `(lhs, rhs)` matching Rust `eval_ops::apply_binary`.
+/// Applies binary operator [op] to `(lhs, rhs)` via `zed-kernel`.
+///
+/// Mirrors `apply_binary`.
 apply_binary(op: BinOp, lhs: ConstVal, rhs: ConstVal, max_pow_bits: int) -> #ok(ConstVal)
-  | #err(ResidualReason) {
-  match op {
-    #eq -> #ok(#bool(const_surface_eq(lhs, rhs))),
-    #ne -> #ok(#bool(!const_surface_eq(lhs, rhs))),
-    _ -> match lhs {
-      #int(a) -> match rhs {
-        #int(b) -> apply_binary_int(op, a, b, max_pow_bits),
-        _ -> #err(#runtimeFailure),
-      },
-      #f64(a) -> match rhs {
-        #f64(b) -> {
-          xa = canon_f64_get(a);
-          xb = canon_f64_get(b);
-          match op {
-            #add -> #ok(#f64(canon_f64_new(xa + xb))),
-            #sub -> #ok(#f64(canon_f64_new(xa - xb))),
-            #mul -> #ok(#f64(canon_f64_new(xa * xb))),
-            #div -> #ok(#f64(canon_f64_new(xa / xb))),
-            #lt -> #ok(#bool(xa < xb)),
-            #le -> #ok(#bool(xa <= xb)),
-            #gt -> #ok(#bool(xa > xb)),
-            #ge -> #ok(#bool(xa >= xb)),
-            _ -> #err(#runtimeFailure),
-          }
-        },
-        _ -> #err(#runtimeFailure),
-      },
-      #str(a) -> match rhs {
-        #str(b) -> match op {
-          #add -> #ok(#str(a ++ b)),
-          #concat -> #ok(#str(a ++ b)),
-          _ -> #err(#runtimeFailure),
-        },
-        _ -> #err(#runtimeFailure),
-      },
-      _ -> #err(#runtimeFailure),
-    },
-  }
-}
+  | #err(ResidualReason) = eval_binary_metered(
+  op,
+  lhs,
+  rhs,
+  synthetic_builtin_atoms(),
+  stage_limits_default(),
+  max_pow_bits,
+);
 
-/// Maps a scalar ZIR [PrimOp] to its surface [BinOp] counterpart, or `#none`.
+/// Maps a scalar ZIR `PrimOp` to its surface `BinOp` counterpart, or `#none`.
 local prim_to_binop(op: PrimOp) -> BinOp | #none = match op {
   #add -> #add,
   #sub -> #sub,
@@ -392,8 +314,7 @@ local prim_to_binop(op: PrimOp) -> BinOp | #none = match op {
   _ -> #none,
 };
 
-/// Shared scalar ZIR [PrimOp] constant folder matching `eval_r1` semantics (`div_euclid`, `mod`, IEEE `==`,
-/// `pow`).
+/// Shared scalar ZIR `PrimOp` constant folder matching `zed-kernel` (`div_euclid`, `mod`, IEEE `==`, `pow`).
 ///
 /// Mirrors `eval_zir_prim_const`.
 eval_zir_prim_const(
@@ -436,10 +357,120 @@ eval_zir_prim_const(
 /// Evaluates a simple pure constant expression outcome helper for metered checks.
 eval_ops_default_pow_bits() -> int = DEFAULT_POW_MAX_BITS;
 
-/// Wraps a [ConstVal] into a settled `#evaluated` [PeEvalOutcome].
+/// Wraps a `ConstVal` into a settled `#evaluated` [PeEvalOutcome].
 eval_outcome_ok(val: ConstVal) -> PeEvalOutcome = #evaluated(val);
 
 /// Resolves [sym] in [interner] returning empty string if missing.
 eval_ops_resolve_name(interner: StringInterner, sym: SymId) -> Utf8String {
   match interner_resolve(interner, sym) { #none -> "", s -> s }
 }
+
+/// Iterative work frame for [eval_kernel_term_metered_with_atoms].
+local type KernelTermStep = #enter(TermId) | #applyPrim(Prim, int);
+
+/// Applies one `#applyPrim(p, argc)` step against `(va, vstack)`.
+local apply_term_prim_step(va: ValArena, vstack: [ValId], p: Prim, argc: int, atoms: BuiltinAtoms) -> (
+  ValArena,
+  [ValId],
+  ResidualReason | #none,
+) {
+  if vstack.len < argc { (va, vstack, #runtimeFailure) } else {
+    split_at = vstack.len - argc;
+    arg_ids = vstack.slice(split_at, vstack.len);
+    v_rest = vstack.slice(0, split_at);
+    match dispatch_kernel_prim(va, p, arg_ids, atoms) {
+      #ok(va1, vid) -> (va1, v_rest.push(vid), #none),
+      #err(ke) -> (
+        va,
+        v_rest,
+        match ke {
+          #outOfFuel -> #workLimitExceeded,
+          #exponentOverflow -> #memoryLimitExceeded,
+          _ -> #runtimeFailure,
+        },
+      ),
+    }
+  }
+}
+
+/// Evaluates a `TermArena` root term under `StageLimits` `(W, M)` using explicit [atoms].
+///
+/// Mirrors `eval_r1_kernel::eval_kernel_term_metered_with_atoms`.
+eval_kernel_term_metered_with_atoms(
+  arena: TermArena,
+  vals0: ValArena,
+  root: TermId,
+  atoms: BuiltinAtoms,
+  limits: StageLimits,
+) -> PeEvalOutcome {
+  res = loop {
+    initial work: [KernelTermStep] = [#enter(root)];
+    initial .vstack: [ValId] = [];
+    initial .va = vals0;
+    initial steps = 0;
+    initial .err: ResidualReason | #none = #none;
+    while work.len > 0 && match err { #none -> true, _ -> false };
+    steps' = steps + 1;
+    if steps + 1 > limits.work_limit {
+      err' = #workLimitExceeded;
+    } else {
+      match work.pop() {
+        #empty -> {
+          break;
+        },
+        (w_rest, #enter(tid)) -> match term_get(arena, tid) {
+          #lit(vid) -> {
+            work' = w_rest;
+            vstack' = vstack.push(vid);
+          },
+          #prim(p, arg_ts) -> {
+            w1 = w_rest.push(#applyPrim(p, arg_ts.len));
+            work' = loop {
+              initial k = arg_ts.len - 1;
+              initial .ws = w1;
+              while k >= 0;
+              ws' = ws.push(#enter(arg_ts[k] else #outOfBounds -> TermId(raw: 0)));
+              k' = k - 1;
+            }.ws;
+          },
+          _ -> {
+            err' = #runtimeFailure;
+          },
+        },
+        (w_rest, #applyPrim(p, argc)) -> {
+          work' = w_rest;
+          (va', vstack', err') = apply_term_prim_step(va, vstack, p, argc, atoms);
+        },
+      };
+    };
+  };
+  match res.err {
+    #none -> match res.vstack.pop() {
+      #empty -> #residualized(#runtimeFailure),
+      (_, vid) -> match kernel_value_to_const(res.va, vid) {
+        #none -> #residualized(#runtimeFailure),
+        c -> if const_val_mem_bytes(c) <= limits.mem_limit_bytes then #evaluated(c) else #residualized(
+          #memoryLimitExceeded,
+        ),
+      },
+    },
+    r -> #residualized(r),
+  }
+}
+
+/// Evaluates a `TermArena` root term under `StageLimits` `(W, M)` with [interner]-backed atoms.
+///
+/// Mirrors `eval_ops::eval_kernel_term_metered`.
+eval_kernel_term_metered(
+  arena: TermArena,
+  vals: ValArena,
+  root: TermId,
+  interner: StringInterner,
+  limits: StageLimits,
+) -> PeEvalOutcome = eval_kernel_term_metered_with_atoms(
+  arena,
+  vals,
+  root,
+  builtin_atoms_from_ref(interner),
+  limits,
+);

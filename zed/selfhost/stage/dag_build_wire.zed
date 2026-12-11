@@ -27,7 +27,7 @@ import stage.core_arr.{get_bool_or, get_int_or, sort_dedup_ints};
 
 import stage.dag.{CompileDag, CompileNodeId, EdgeKind, compile_dag_add_edge, compile_dag_add_node};
 
-import stage.dag_build_if.{DagBuilderState, ExprNodeEntry, NodeRole};
+import stage.dag_build_if.{DagBuilderState, ExprNodeEntry, NodeRole, wire_wto_sig_sccs};
 
 import syntax.ast.{AstArena, arena_expr};
 
@@ -77,7 +77,8 @@ wire_dependencies(
     };
   };
   scc = tarjan_scc(digraph_builder_build(scan.call_b));
-  (st_mid, pe_scc) = wire_scc_readiness_nodes(st0, scc.components.len, scc.component_of, scan.call_edges);
+  st_wto = wire_wto_sig_sccs(st0, scc.components, scc.component_of, scan.call_edges, scan.refs_all);
+  (st_mid, pe_scc) = wire_scc_readiness_nodes(st_wto, scc.components.len, scc.component_of, scan.call_edges);
   loop i {
     initial .cur = st_mid;
     while i < st0.expr_nodes.len;

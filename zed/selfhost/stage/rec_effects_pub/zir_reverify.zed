@@ -214,10 +214,24 @@ reverify_sccs_against_zir_module(
           }.hit;
           if !any_low { (sccs.push(scc), defs, callees, cert_fids, down_sccs, down_defs) } else {
             match verify_one_scc_against_zir(ctx_res, scc, bytes, func_ids, callees, user_fids) {
-              #ok((fs, cal1)) -> (sccs.push(scc), defs, cal1, cert_fids.concat(fs), down_sccs, down_defs),
+              #ok((fs, cal1)) -> (
+                sccs.push(scc),
+                defs,
+                cal1,
+                push_int_slice(cert_fids, fs),
+                down_sccs,
+                down_defs,
+              ),
               #err(err) -> {
                 (defs1, scc1) = downgrade_scc_for_zir_failure(defs, scc, err);
-                (sccs.push(scc1), defs1, callees, cert_fids, down_sccs + 1, down_defs.concat(scc.members))
+                (
+                  sccs.push(scc1),
+                  defs1,
+                  callees,
+                  cert_fids,
+                  down_sccs + 1,
+                  push_def_slice(down_defs, scc.members),
+                )
               },
             }
           }
@@ -248,6 +262,20 @@ reverify_sccs_against_zir_module(
     )
   }
 }
+
+/// Appends `src` elements onto `dst` iteratively.
+local push_int_slice(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Appends `src` `DefId`s onto `dst` iteratively.
+local push_def_slice(dst: [DefId], src: [DefId]) -> [DefId] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> DefId(raw: 0));
+}.out;
 
 /// Checks whether [scc] contains a violated member or cites a previously downgraded external callee.
 local scc_hits_violation(
@@ -325,7 +353,7 @@ local downgrade_violated_sccs(
             };
           }.bn;
           (defs1, scc1) = downgrade_scc_for_zir_failure(defs, scc, err);
-          (sccs.push(scc1), defs1, bn1, ds + 1, dd.concat(scc.members))
+          (sccs.push(scc1), defs1, bn1, ds + 1, push_def_slice(dd, scc.members))
         } else { (sccs.push(scc), defs, bad_names, ds, dd) },
       },
     };

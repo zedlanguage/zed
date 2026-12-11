@@ -197,7 +197,7 @@ local bucket_find_slot(slots: [CacheSlot | #none], buckets: [int], d: Digest) ->
   }
 }
 
-/// Rebuilds [buckets] at power-of-2 capacity `>= max(16, target_entries * 4)`, purging tombstones.
+/// Rebuilds `buckets` at power-of-2 capacity `>= max(16, target_entries * 4)`, purging tombstones.
 local rehash_buckets(slots: [CacheSlot | #none], target_entries: int) -> ([int], int) {
   cap = bucket_next_cap(target_entries);
   res = loop i {

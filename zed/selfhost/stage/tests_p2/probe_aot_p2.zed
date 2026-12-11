@@ -1,5 +1,7 @@
 //! Focused `< 1 MB` 4-way (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`) probe for
 //! `stage.dag_cycle` (`extract_once_cycle_witnesses`) and `stage.p2_core.dag_types`.
+//!
+//! Mirrors: crates/zed-stage/src/dag_cycle.rs
 
 import resolve.model.{DefId};
 

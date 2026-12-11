@@ -6,13 +6,25 @@ import ds.id as dsid;
 
 import intern.interner.{StringInterner};
 
-import zir.arr.{get_int};
+import zir.arr.{OptInt, get_int};
 
-import zir.builder.{builder_finish, builder_new, builder_record_cryptosafe, builder_record_intrinsic};
+import zir.attached_plans.{copy_attached_plans_into_builder};
+
+import zir.builder.{
+  builder_finish,
+  builder_new,
+  builder_record_cryptosafe,
+  builder_record_intrinsic,
+  builder_record_memoized,
+};
+
+import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
 
 import zir.ir.{ZirModule};
 
 import zir.ir_ids.{FuncId};
+
+import zir.linalg_ad_meta_mod.{builder_copy_linalg_ad_metadata};
 
 import stage.p2_core.limits.{StageError, StageLimits};
 
@@ -65,8 +77,26 @@ local propagate_tags(f0: CandidateFolder) -> CandidateFolder {
     fid = get_int(f0.src.cryptosafe_funcs, i, -1);
     b' = if fid >= 0 then builder_record_cryptosafe(b, get_int(f0.base_cand_fids, fid, fid)) else b;
   }.b;
+  b_opt_map = loop i {
+    initial .out: [OptInt] = [];
+    while i < f0.base_cand_fids.len;
+    out' = out.push(#some(get_int(f0.base_cand_fids, i, i)));
+  }.out;
+  b_ffi = builder_copy_ffi_metadata_from(b2, f0.src, b_opt_map);
+  memo_set = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < f0.src.memoized_funcs.len;
+    fid = get_int(f0.src.memoized_funcs, i, -1);
+    m' = if fid >= 0 then m.set(fid, true) else m;
+  }.m;
+  b_memo = loop i {
+    initial .b = b_ffi;
+    while i < f0.src.memoized_funcs.len;
+    fid = get_int(f0.src.memoized_funcs, i, -1);
+    b' = if fid >= 0 then builder_record_memoized(b, get_int(f0.base_cand_fids, fid, fid)) else b;
+  }.b;
   b3 = loop ci {
-    initial .b = b2;
+    initial .b = b_memo;
     while ci < f0.input.spec.specs.len;
     cfid = get_int(f0.clone_cand_fids, ci, -1);
     b' = if cfid < 0 { b } else {
@@ -74,15 +104,23 @@ local propagate_tags(f0: CandidateFolder) -> CandidateFolder {
         #outOfBounds -> b,
         outcome -> {
           bfid = f0.input.func_ids.get(outcome.def.raw) else #notFound -> -1;
-          if bfid >= 0 && cs_set.contains(bfid) then builder_record_cryptosafe(b, cfid) else b
+          b_a = if bfid >= 0 && cs_set.contains(bfid) then builder_record_cryptosafe(b, cfid) else b;
+          if bfid >= 0 && memo_set.contains(bfid) then builder_record_memoized(b_a, cfid) else b_a
         },
       }
     };
   }.b;
-  f0 with { builder = b3 }
+  b4 = builder_copy_linalg_ad_metadata(b3, f0.src, f0.base_cand_fids);
+  b5 = copy_attached_plans_into_builder(
+    f0.src,
+    b4,
+    _v -> #none,
+    f -> if f >= 0 && f < f0.base_cand_fids.len then #some(get_int(f0.base_cand_fids, f, f)) else #none,
+  );
+  f0 with { builder = b5 }
 }
 
-/// Builds the Pass-1 specialized candidate [ZirModule] under explicit [limits] and `preserve_base` policy.
+/// Builds the Pass-1 specialized candidate `ZirModule` under explicit [limits] and `preserve_base` policy.
 ///
 /// Mirrors `crates/zed-stage/src/spec_dedup/fold.rs::build_candidate_module`.
 build_candidate_module(
@@ -142,7 +180,7 @@ build_candidate_module(
         match f5.first_err {
           #none -> #ok(
             CandidateOutput(
-              module: builder_finish(f5.builder),
+              module: builder_finish(f5.builder) with { stream_plans = src.stream_plans },
               base_count: src.funcs.len,
               base_cand_fids: f5.base_cand_fids,
               clone_cand_fids: f5.clone_cand_fids,

@@ -7,6 +7,10 @@ import hash.digest.{Digest};
 
 import intern.interner.{StringInterner};
 
+import verify.fuse_check.unique_alias.{find_multi_use_unique_values};
+
+import zir.facts.{EdgeFact, edge_fact_unknown, edge_fact_with_alias};
+
 import zir.hash.{alpha_hash_module};
 
 import zir.ir.{ZirModule};
@@ -23,7 +27,7 @@ import zir.rc_model.{ModuleRcPlan, RcPlanError};
 
 import zir.rc_verify.{verify_rc_balance};
 
-import zir.tree_shake.{tree_shake_with_rc, ts_roots_entry_and_exported, ts_roots_explicit};
+import zir.tree_shake.{tree_shake_module};
 
 import zir.tree_shake.types.{TreeShakeRoots, TreeShakeStats};
 
@@ -36,6 +40,8 @@ import stage.residual_fold_eval.{residual_budget_new};
 import stage.residual_rewrite.{rewrite_residual_module_with_impure};
 
 import stage.residual_topo.{StageTag};
+
+import stage.tree_shake.{compose_tree_shake_stats, default_residual_roots, identity_tree_shake_stats};
 
 /// Specialized residual ZIR artifact paired with its immutable `PreSpecZir` BLAKE3 content hash, verified
 /// Perceus RC plan, staging side-table, and tree-shaking remap statistics.
@@ -64,24 +70,91 @@ plan_and_verify_rc(module: ZirModule) -> #ok((ZirModule, ModuleRcPlan)) | #err(R
   }
 }
 
-/// Selects default tree-shake roots (`#entryAndExported`, or all functions if none exported).
-local default_shake_roots(m: ZirModule) -> TreeShakeRoots {
-  has_entry = match m.entry { #none -> false, #some(_) -> true };
-  has_exp = loop i {
-    initial .hit = has_entry;
-    while i < m.funcs.len && !hit;
-    is_e = match m.funcs[i] { #outOfBounds -> false, f -> f.exported };
-    if is_e {
-      hit' = true;
-    };
-  }.hit;
-  if has_exp { ts_roots_entry_and_exported() } else {
-    all_fids = loop i {
-      initial .out: [int] = [];
-      while i < m.funcs.len;
-      out' = out.push(i);
-    }.out;
-    ts_roots_explicit(all_fids)
+/// Clears stale alias facts on [m] after IR tree-shaking compaction.
+local clear_alias_facts_p2(m: ZirModule) -> ZirModule {
+  efs = loop i {
+    initial .out: [EdgeFact] = [];
+    while i < m.edge_facts.len;
+    f = m.edge_facts[i] else #outOfBounds -> edge_fact_unknown();
+    out' = out.push(edge_fact_with_alias(f, #unknown));
+  }.out;
+  m with { edge_facts = efs }
+}
+
+/// Downgrades any multi-use `#unique` value edge facts in [m] to `#shared`.
+downgrade_multi_use_unique_p2(m: ZirModule) -> ZirModule {
+  bad = find_multi_use_unique_values(m);
+  if bad.len == 0 { m } else {
+    efs = loop i {
+      initial .fs = m.edge_facts;
+      while i < bad.len;
+      vid = bad[i] else #outOfBounds -> -1;
+      if vid >= 0 && vid < fs.len {
+        ef = fs[vid] else #outOfBounds -> edge_fact_unknown();
+        fs' = fs.set(vid, edge_fact_with_alias(ef, #shared)) else #outOfBounds -> [];
+      };
+    }.fs;
+    m with { edge_facts = efs }
+  }
+}
+
+/// Runs `tree_shake_module` against [roots], clears stale alias facts, validates, and verifies RC balance.
+///
+/// Mirrors `crates/zed-stage/src/tree_shake.rs::shake_residual_module`.
+shake_residual_module_p2(m: ZirModule, roots: TreeShakeRoots) -> #ok(
+  (ZirModule, ModuleRcPlan, TreeShakeStats),
+)
+  | #err(StageError) {
+  match tree_shake_module(m, roots) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok((shaken0, stats)) -> {
+      changed = stats.funcs_removed > 0 || stats.regions_removed > 0 || stats.nodes_removed > 0;
+      shaken1 = if changed then clear_alias_facts_p2(shaken0) else shaken0;
+      match validate_module(shaken1) {
+        #err(e) -> #err(#invalidZir(e)),
+        #ok -> match plan_and_verify_rc(shaken1) {
+          #err(e) -> #err(#rcPlan(e)),
+          #ok((shaken2, rc_plan)) -> #ok((shaken2, rc_plan, stats)),
+        },
+      }
+    },
+  }
+}
+
+/// Applies default post-specialization tree shaking (`default_residual_roots`), preserving rootless
+/// fragments.
+///
+/// Mirrors `crates/zed-stage/src/tree_shake.rs::shake_residual_module_default`.
+shake_residual_module_default_p2(m: ZirModule) -> #ok((ZirModule, ModuleRcPlan, TreeShakeStats))
+  | #err(StageError) {
+  match default_residual_roots(m) {
+    #none -> match validate_module(m) {
+      #err(e) -> #err(#invalidZir(e)),
+      #ok -> match plan_and_verify_rc(m) {
+        #err(e) -> #err(#rcPlan(e)),
+        #ok((m2, rc_plan)) -> #ok((m2, rc_plan, identity_tree_shake_stats(m2))),
+      },
+    },
+    roots -> shake_residual_module_p2(m, roots),
+  }
+}
+
+/// Tree-shakes an existing Part-2 [ResidualZir] against explicit [roots] and composes `tree_shake_stats`.
+///
+/// Mirrors `crates/zed-stage/src/tree_shake.rs::shake_residual_zir`.
+shake_residual_zir_p2(res: ResidualZir, roots: TreeShakeRoots) -> #ok((ResidualZir, TreeShakeStats))
+  | #err(StageError) {
+  match shake_residual_module_p2(res.residual_module, roots) {
+    #err(e) -> #err(e),
+    #ok((shaken_mod, rc_plan, step_stats)) -> {
+      combined = compose_tree_shake_stats(res.tree_shake_stats, step_stats);
+      #ok(
+        (
+          res with { residual_module = shaken_mod, residual_rc_plan = rc_plan, tree_shake_stats = combined },
+          step_stats,
+        ),
+      )
+    },
   }
 }
 
@@ -109,22 +182,19 @@ build_residual_zir_with_limits_and_impure(
           budget,
         ) {
           #err(e) -> #err(#invalidZir(e)),
-          #ok(rewritten) -> {
-            roots = default_shake_roots(rewritten.module);
-            match tree_shake_with_rc(rewritten.module, roots) {
-              #err(e) -> #err(#invalidZir(e)),
-              #ok((shaken_mod, rc_plan, tree_shake_stats)) -> #ok(
-                ResidualZir(
-                  pre_spec_hash:,
-                  residual_module: shaken_mod,
-                  residual_rc_plan: rc_plan,
-                  side_table: rewritten.side_table,
-                  folded_values: rewritten.folded_values,
-                  pruned_branches: rewritten.pruned_branches,
-                  tree_shake_stats:,
-                ),
+          #ok(rewritten) -> match shake_residual_module_default_p2(rewritten.module) {
+            #err(e) -> #err(e),
+            #ok((shaken_mod, rc_plan, tree_shake_stats)) -> #ok(
+              ResidualZir(
+                pre_spec_hash:,
+                residual_module: shaken_mod,
+                residual_rc_plan: rc_plan,
+                side_table: rewritten.side_table,
+                folded_values: rewritten.folded_values,
+                pruned_branches: rewritten.pruned_branches,
+                tree_shake_stats:,
               ),
-            }
+            ),
           },
         }
       },

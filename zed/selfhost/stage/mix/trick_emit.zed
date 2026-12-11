@@ -7,7 +7,7 @@ import span.types.{Span};
 
 import stage.bta.types.{FiniteDomainTrick};
 
-import stage.core_const.{const_to_edge_fact};
+import stage.core_const.{const_to_edge_fact, folded_const_edge_fact};
 
 import stage.mix.env.{
   eng_bind_entry,
@@ -299,7 +299,7 @@ eng_emit_trick_prim_arm(
         if !eb.budget.limit_hit {
           ec = eb with { stats = eb.stats with { folded_values = eb.stats.folded_values + 1 } };
           if set_region_results {
-            fact = const_to_edge_fact(val);
+            fact = folded_const_edge_fact(val, #some(f0));
             match builder_emit_const(ec.builder, arm_region, val, fact, span) {
               #err(ze) -> (eng_latch_zir(ec, ze), false, #some(0)),
               (bm, _, nv) -> (ec with { builder = bm }, false, #some(nv)),

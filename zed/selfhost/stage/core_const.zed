@@ -29,9 +29,13 @@ import zir.facts.{
   int_interval_closed,
 };
 
+import zir.facts_repr.{edge_fact_value_repr};
+
 import zir.interval_set.{is_interval_set_make_marker, is_interval_set_spec_bytes};
 
 import zir.ir_ops.{ConstVal};
+
+import zir.type_test_types.{is_type_test_spec_bytes};
 
 /// Optional interner handle passed into [hash_const_val].
 type OptStageInterner = #none | #some(StringInterner);
@@ -52,7 +56,7 @@ hash_int_canonical(h: FramedHasher, n: int) -> FramedHasher {
 /// - [interner_opt]: Optional interner for interning-order-independent atom hashing.
 ///
 /// ## Returns
-/// Updated [FramedHasher].
+/// Updated `FramedHasher`.
 hash_const_val(h: FramedHasher, val: ConstVal, interner_opt: OptStageInterner) -> FramedHasher {
   match val {
     #unit -> h.write_tag(0),
@@ -132,10 +136,25 @@ const_to_edge_fact(val: ConstVal) -> EdgeFact {
     #f64(_) -> edge_fact_typed(#f64),
     #f32(_) -> edge_fact_typed(#f32),
     #str(_) -> edge_fact_typed(#str),
-    #bytes(bs) -> if is_interval_set_spec_bytes(bs) || is_interval_set_make_marker(bs) {
-      edge_fact_typed(#unit)
-    } else { edge_fact_typed(#bytes) },
+    #bytes(bs) -> if is_interval_set_spec_bytes(bs)
+      || is_interval_set_make_marker(bs)
+      || is_type_test_spec_bytes(bs) { edge_fact_typed(#unit) } else { edge_fact_typed(#bytes) },
     #atom(sym) -> edge_fact_typed(#atomSym(sym)),
+  }
+}
+
+/// Builds an `EdgeFact` for a folded compile-time constant [val] preserving boundary repr compatibility with
+/// [orig_fact] (`crates/zed-stage/src/residual.rs::folded_const_edge_fact`).
+folded_const_edge_fact(val: ConstVal, orig_fact: #none | #some(EdgeFact)) -> EdgeFact {
+  fact = const_to_edge_fact(val);
+  match orig_fact {
+    #none -> fact,
+    #some(orig) -> {
+      is_int_keep = match orig.ty { #int -> true, _ -> false } && match val { #int(_) -> true, _ -> false };
+      if edge_fact_value_repr(orig) != edge_fact_value_repr(fact) && !is_int_keep {
+        fact with { ty = #unknown, domain = #none }
+      } else { fact }
+    },
   }
 }
 

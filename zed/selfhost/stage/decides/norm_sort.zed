@@ -412,7 +412,7 @@ local append_lhs_chain_steps(lhs: ProofExpr, lhs_steps: [RewriteRecord], meter0:
                 RewriteTerm(
                   rule: rec.rule,
                   direction: rec.direction,
-                  at: ProofPath(steps: [#binaryLhs].concat(rec.sub_path)),
+                  at: ProofPath(steps: prepend_path_step(#binaryLhs, rec.sub_path)),
                   bindings: rec.bindings,
                 ),
               ),
@@ -426,9 +426,14 @@ local append_lhs_chain_steps(lhs: ProofExpr, lhs_steps: [RewriteRecord], meter0:
   match st.err { #none -> #ok((st.claims, st.steps, st.m)), e -> #err(e) }
 }
 
+/// Builds `[lead, ..tail]` iteratively without `.concat`.
+local prepend_path_step(lead: PathStep, tail: [PathStep]) -> [PathStep] = loop i {
+  initial .out: [PathStep] = [lead];
+  while i < tail.len;
+  out' = out.push(tail[i] else #outOfBounds -> #binaryLhs);
+}.out;
+
 /// Assembles a contiguous `ProofTerm::Chain` witness from LHS and RHS rewrite traces.
-///
-/// Mirrors `crates/zed-stage/src/decides/norm_sort.rs::assemble_chain_proof`.
 assemble_chain_proof(
   lhs: ProofExpr,
   rhs: ProofExpr,
@@ -470,7 +475,7 @@ assemble_chain_proof(
                         RewriteTerm(
                           rule: rec.rule,
                           direction: rec.direction,
-                          at: ProofPath(steps: [#binaryRhs].concat(rec.sub_path)),
+                          at: ProofPath(steps: prepend_path_step(#binaryRhs, rec.sub_path)),
                           bindings: rec.bindings,
                         ),
                       ),

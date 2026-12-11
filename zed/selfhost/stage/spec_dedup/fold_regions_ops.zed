@@ -21,7 +21,7 @@ import zir.error.{ZirError};
 
 import zir.facts.{EdgeFact};
 
-import zir.ir.{RegionKind, ZirModule};
+import zir.ir.{RegionKind, ZirModule, zir_edge_fact};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
@@ -33,7 +33,7 @@ import stage.p2_core.limits.{StageError};
 
 import stage.residual_fold_eval.{FoldCache};
 
-import stage.residual_nodes.{const_to_edge_fact};
+import stage.residual_nodes.{folded_const_edge_fact};
 
 import stage.residual_topo.{param_specs_for};
 
@@ -140,7 +140,7 @@ struct CandidateFolder {
   first_err: StageError | #none,
 }
 
-/// Latches the first [ZirError] onto `f.first_err`.
+/// Latches the first `ZirError` onto `f.first_err`.
 cf_latch_zir(f: CandidateFolder, err: ZirError) -> CandidateFolder {
   match f.first_err { #none -> f with { first_err = #invalidZir(err) }, _ -> f }
 }
@@ -247,7 +247,8 @@ cf_materialize_val(f: CandidateFolder, old: ValueId) -> (CandidateFolder, ValueI
       lc -> {
         (f1, ok) = cf_charge_node(f, const_val_mem_bytes(lc.val));
         if !ok { (f1, 0) } else {
-          match builder_emit_const(f1.builder, lc.dst_region, lc.val, const_to_edge_fact(lc.val), lc.span) {
+          fact = folded_const_edge_fact(lc.val, zir_edge_fact(f1.src, old));
+          match builder_emit_const(f1.builder, lc.dst_region, lc.val, fact, lc.span) {
             #err(e) -> (cf_latch_zir(f1, e), 0),
             (b1, _nid, new_vid) -> (cf_set_val(f1 with { builder = b1 }, old, new_vid), new_vid),
           }

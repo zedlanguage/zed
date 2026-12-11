@@ -72,7 +72,7 @@ struct CompactEmitter {
   first_err: ZirError | #none,
 }
 
-/// Latches the first [ZirError] encountered on [em].
+/// Latches the first `ZirError` encountered on [em].
 em_latch_err(em: CompactEmitter, err: ZirError) -> CompactEmitter {
   match em.first_err { #none -> em with { first_err = err }, _ -> em }
 }

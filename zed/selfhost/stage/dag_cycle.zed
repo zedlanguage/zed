@@ -17,6 +17,8 @@ import ds.id as dsid;
 
 import ds.scc.{tarjan_scc};
 
+import ds.wto.{WtoElem};
+
 import zir.arr.{get_bool, get_int};
 
 import stage.p2_core.arr.{HeapItem, sort_heap_items};
@@ -35,12 +37,55 @@ import stage.p2_core.dag_types.{
   compile_node_kind_is_initial_pe,
 };
 
-/// Generational BFS scratch workspace reused across waiting SCCs in `O(V + E)` total time.
+/// Iteratively flattens a Bourdoncle WTO [wto] over [members] into exact `(node_id, is_wto_head)` visitation
+/// order in `O(|members|)` time, returning `#none` on out-of-bounds indices, duplicates, or omitted members.
 ///
-/// ## Fields
-/// - [parent]: Parent vertex table (`-1` means no parent).
-/// - [visit_gen]: Generational visit epoch per local vertex.
-/// - [cur_gen]: Active BFS generation counter.
+/// Mirrors `crates/zed-stage/src/dag_cycle.rs::walk_wto_scc_members`.
+walk_wto_scc_members(members: [CompileNodeId], wto: [WtoElem]) -> [(CompileNodeId, bool)] | #none {
+  if members.len == 0 { if wto.len == 0 then [] else #none } else {
+    res = loop {
+      initial seen = dsid.fill_bools(members.len, false);
+      initial .ordered: [(CompileNodeId, bool)] = [];
+      initial work: [([WtoElem], int)] = [(wto, 0)];
+      initial .bad = false;
+      while work.len > 0 && !bad;
+      match work.pop() {
+        #empty -> {
+          break;
+        },
+        (rest, (sl, idx)) -> if idx >= sl.len {
+          work' = rest;
+        } else {
+          w1 = rest.push((sl, idx + 1));
+          match sl[idx] {
+            #outOfBounds -> {
+              bad' = true;
+            },
+            #vertex(v) -> if v.raw < 0 || v.raw >= members.len || get_bool(seen, v.raw, true) {
+              bad' = true;
+            } else {
+              seen' = dsid.set_bool(seen, v.raw, true);
+              ordered' = ordered.push((members[v.raw] else #outOfBounds -> CompileNodeId(raw: 0), false));
+              work' = w1;
+            },
+            #component(head, body) -> if head.raw < 0
+              || head.raw >= members.len
+              || get_bool(seen, head.raw, true) {
+              bad' = true;
+            } else {
+              seen' = dsid.set_bool(seen, head.raw, true);
+              ordered' = ordered.push((members[head.raw] else #outOfBounds -> CompileNodeId(raw: 0), true));
+              work' = w1.push((body, 0));
+            },
+          };
+        },
+      };
+    };
+    if !res.bad && res.ordered.len == members.len then res.ordered else #none
+  }
+}
+
+/// Generational BFS scratch workspace reused across waiting SCCs in `O(V + E)` total time.
 local struct BfsScratch { parent: [int], visit_gen: [int], cur_gen: int }
 
 /// Result of extracting the waiting-only induced subgraph from a [CompileDag].
@@ -258,17 +303,8 @@ local scc_has_external_waiting_pred(
   }.ext
 }
 
-/// Isolates every bottom waiting SCC containing at least one `#once` node (or PE edge) via `tarjan_scc` and
-/// extracts a deterministic shortest-cycle BFS witness anchored at the smallest `#once` vertex.
-///
-/// Mirrors `crates/zed-stage/src/dag_cycle.rs::extract_once_cycle_witnesses`.
-///
-/// ## Params
-/// - [dag]: Fact-level compilation DAG.
-/// - [waiting]: Dense boolean flag array (`waiting[i] == true` iff node `i` is unsettled).
-///
-/// ## Returns
-/// Deterministically sorted `[CycleWitness]` ordered by ascending `once_node.raw`.
+/// Isolates every bottom waiting SCC containing a `#once` node (or PE edge) and extracts shortest-cycle BFS
+/// witnesses anchored at the smallest `#once` vertex (`crates/zed-stage/src/dag_cycle.rs`).
 extract_once_cycle_witnesses(dag: CompileDag, waiting: [bool]) -> [CycleWitness] {
   sub = build_waiting_subgraph(dag, waiting);
   if sub.wait_nodes.len == 0 { [] } else {
@@ -340,15 +376,6 @@ local sort_cycle_witnesses(ws: [CycleWitness]) -> [CycleWitness] {
 }
 
 /// Computes initial `(unresolved_deps, is_pe_node)` vectors for [dag] given [analysis] in `O(V + E)`.
-///
-/// Mirrors `crates/zed-stage/src/dag_cycle.rs::compute_initial_degrees`.
-///
-/// ## Params
-/// - [dag]: Compilation DAG.
-/// - [analysis]: Condensed SCC and rank analysis.
-///
-/// ## Returns
-/// Pair `(unresolved_deps, is_pe_node)`.
 compute_initial_degrees(dag: CompileDag, analysis: DagAnalysis) -> ([int], [bool]) {
   n = compile_dag_len(dag);
   res = loop i {
@@ -377,18 +404,7 @@ compute_initial_degrees(dag: CompileDag, analysis: DagAnalysis) -> ([int], [bool
   (res.unres, res.is_pe)
 }
 
-/// Propagates initial `(pe_dirty_preds, contam_propagated)` forward in topological order in
-/// `O((V + E) log V)`.
-///
-/// Mirrors `crates/zed-stage/src/dag_cycle.rs::propagate_initial_pe_dirty`.
-///
-/// ## Params
-/// - [dag]: Compilation DAG.
-/// - [analysis]: Condensed topological ranks and iterable SCCs.
-/// - [is_pe]: Initial PE node flags.
-///
-/// ## Returns
-/// Pair `(pe_dirty_preds, contam_propagated)`.
+/// Propagates initial `(pe_dirty_preds, contam_propagated)` forward in topo order (`O((V + E) log V)`).
 propagate_initial_pe_dirty(dag: CompileDag, analysis: DagAnalysis, is_pe: [bool]) -> ([int], [bool]) {
   n = compile_dag_len(dag);
   items = loop i {

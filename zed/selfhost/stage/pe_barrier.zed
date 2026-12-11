@@ -13,7 +13,7 @@ import zir.arr.{get_bool, get_int};
 
 import zir.ir_ops.{ConstVal};
 
-import stage.dag_cycle.{compute_initial_degrees, propagate_initial_pe_dirty};
+import stage.dag_cycle.{compute_initial_degrees, propagate_initial_pe_dirty, walk_wto_scc_members};
 
 import stage.p2_core.arr.{HeapItem, min_heap_pop_item};
 
@@ -110,7 +110,7 @@ pe_barrier_status(sched: PeBarrierScheduler, id: CompileNodeId) -> NodeStatus | 
   }
 }
 
-/// Returns the settled [ConstVal] if [id] finished in `#finalStatic`.
+/// Returns the settled `ConstVal` if [id] finished in `#finalStatic`.
 pe_barrier_const_value(sched: PeBarrierScheduler, id: CompileNodeId) -> ConstVal | #none {
   match pe_barrier_status(sched, id) { #finalStatic(v) -> v, _ -> #none }
 }
@@ -223,6 +223,30 @@ local step_check_item(
         #poisoned -> pe_drain_poison_queue(s2, dag, [id]),
       }
     }
+  }
+}
+
+/// Re-exports `walk_wto_scc_members` matching `crates/zed-stage/src/pe_barrier.rs::walk_wto_scc_members`.
+pe_barrier_walk_wto_scc_members(members: [CompileNodeId], wto: [WtoElem]) -> [(CompileNodeId, bool)]
+  | #none = walk_wto_scc_members(members, wto);
+
+/// Default `DagExecutor::solve_iterable_scc` implementation walking [wto] in exact Bourdoncle order.
+default_solve_iterable_scc(
+  dag: CompileDag,
+  members: [CompileNodeId],
+  wto: [WtoElem],
+  on_check: (CompileDag, CompileNodeId) -> CheckOutcome,
+) -> bool {
+  match walk_wto_scc_members(members, wto) {
+    #none -> false,
+    ordered -> loop i {
+      initial .ok = true;
+      while i < ordered.len && ok;
+      (node, _) = ordered[i] else #outOfBounds -> (CompileNodeId(raw: 0), false);
+      if match on_check(dag, node) { #poisoned -> true, _ -> false } {
+        ok' = false;
+      };
+    }.ok,
   }
 }
 

@@ -54,7 +54,7 @@ type ResidualQueryError = #introspect(DiagDoc)
   | #hintCeilingEscape(int)
   | #btaModuleMismatch(int, int);
 
-/// Immutable context binding [ResidualZir], optional [SpecDedupTable], and [StringInterner] for queries.
+/// Immutable context binding [ResidualZir], optional [SpecDedupTable], and `StringInterner` for queries.
 struct ResidualQueryContext {
   residual: ResidualZir,
   has_spec_dedup: bool,

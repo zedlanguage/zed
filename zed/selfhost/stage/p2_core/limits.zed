@@ -1,8 +1,7 @@
 //! Core staging resource limits (`StageLimits`), binding times (`BindingTime`), and fail-closed `StageError`
 //! definitions shared across `zed/selfhost/stage/` Part 2 modules.
 //!
-//! Boundary definitions for `crates/zed-stage/src/lib.rs` kept strictly inside `stage.p2_core` so Part 1
-//! (`stage/lib.zed`) and Part 2 merge with zero file conflicts.
+//! Mirrors: crates/zed-stage/src/lib.rs (`StageLimits`, `BindingTime`, `StageError`, and default bounds).
 
 import zir.error.{ZirError};
 

@@ -1,4 +1,4 @@
-//! SCC grouping and self-contained [TerminationCert] assembly from checker verdicts, AST metadata, extracted
+//! SCC grouping and self-contained `TerminationCert` assembly from checker verdicts, AST metadata, extracted
 //! guards, and previously verified callees (`design/05-02 §4.1–§4.5`).
 //!
 //! Mirrors: crates/zed-stage/src/rec_effects_cert.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
@@ -41,7 +41,7 @@ import stage.rec_effects_proof.{ProofBuildCtx, build_proof_witness};
 
 import stage.rec_effects_witness.{CallSiteFacts};
 
-/// Shared context for building SCC [TerminationCert] payloads.
+/// Shared context for building SCC `TerminationCert` payloads.
 ///
 /// Mirrors `CertBuildCtx`.
 struct CertBuildCtx {
@@ -177,7 +177,7 @@ local collect_scc_call_facts(
   };
 }.all;
 
-/// Synthesizes a self-contained [TerminationCert] for one SCC [members], returning `#none` when any member is
+/// Synthesizes a self-contained `TerminationCert` for one SCC [members], returning `#none` when any member is
 /// `#unproved` or lacks grounded proof evidence (strictly fail-closed).
 ///
 /// Mirrors `crates/zed-stage/src/rec_effects_cert.rs::build_scc_termination_cert`.

@@ -1,0 +1,249 @@
+//! Pass-1 unit header seeding, callable/top-level binding helpers, and `PreSpecZir` -> `ResidualZir`
+//! elaboration folding helpers for `zed/selfhost/stage/`.
+//!
+//! Mirrors: crates/zed-stage/src/unit_env.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import stage.p2_core.ast_util.{StageResolvedView, unwrap_decl_id};
+
+import stage.p2_core.check_types.{KnownFacts, TerminationTable};
+
+import stage.p2_core.limits.{StageError, StageLimits};
+
+import stage.residual.{ResidualZir, build_residual_zir_with_limits_and_impure};
+
+import stage.unit_env_prune.{PruneTypedView, build_pruned_ast_for_elab};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty, arena_type_span};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{ConstVal};
+
+/// Seeded header entry for a top-level declaration collected during Pass 1.
+///
+/// Mirrors `unit_env::seed_single_decl_header` output record.
+struct SeededDeclHeader {
+  def_id: DefId,
+  name: SymId,
+  param_count: int,
+  has_ret_ann: bool,
+  is_method: bool,
+  is_type_alias: bool,
+  span: Span,
+}
+
+/// Pass-1 seeded callable/alias header table for a staged compilation unit.
+struct StageHeaderTable { headers: Map(int, SeededDeclHeader), order: [DefId] }
+
+/// Creates an empty [StageHeaderTable].
+stage_header_table_new() -> StageHeaderTable = StageHeaderTable(headers: Map(), order: []);
+
+/// Callable return context returned by [fn_return_ctx].
+///
+/// Mirrors `FnContext` projection used in `unit_env`.
+struct StageFnReturnCtx {
+  declared_ret: TypeId | #none,
+  ret_span: Span | #none,
+  is_method: bool,
+  has_ret_hole: bool,
+}
+
+/// Output of `elaborate_and_fold`: elaborated `PreSpecZir` hash plus folded `ResidualZir`.
+///
+/// Mirrors `ElabFoldOut`.
+struct ElabFoldOut {
+  elaborated: ZirModule | #none,
+  residual: ResidualZir | #none,
+  pre_spec_hash: Digest | #none,
+}
+
+/// Returns an empty default [ElabFoldOut].
+elab_fold_out_default() -> ElabFoldOut = ElabFoldOut(
+  elaborated: #none,
+  residual: #none,
+  pre_spec_hash: #none,
+);
+
+/// Returns `true` when optional AST type handle [ty_opt] is a typed `?` hole (`#hole`).
+ast_type_is_hole(ast: AstArena, ty_opt: TypeId | #none) -> bool = match ty_opt {
+  #none -> false,
+  tid -> match arena_ty(ast, tid) { #hole -> true, _ -> false },
+};
+
+/// Seeds top-level function, method, binding, and type-alias headers from [top_decls] without checking
+/// bodies.
+///
+/// Mirrors `seed_unit_headers`.
+seed_unit_headers(ast: AstArena, top_decls: [DeclId], resolved: StageResolvedView) -> StageHeaderTable {
+  loop i {
+    initial .tbl = stage_header_table_new();
+    while i < top_decls.len;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    id = unwrap_decl_id(ast, raw_id);
+    sp = match arena_decl_span(ast, id) { #none -> span_synthetic(), s -> s };
+    tbl' = match resolved.decl_defs.get(id) {
+      #notFound -> tbl,
+      def_id -> match arena_decl(ast, id) {
+        #function(f) -> {
+          has_ret = match f.ret_ty { #none -> false, _ -> !ast_type_is_hole(ast, f.ret_ty) };
+          hdr = SeededDeclHeader(
+            def_id:,
+            name: f.name,
+            param_count: f.params.len,
+            has_ret_ann: has_ret,
+            is_method: false,
+            is_type_alias: false,
+            span: sp,
+          );
+          StageHeaderTable(headers: tbl.headers.set(def_id.raw, hdr), order: tbl.order.push(def_id))
+        },
+        #method(m) -> {
+          has_ret = match m.ret_ty { #none -> false, _ -> !ast_type_is_hole(ast, m.ret_ty) };
+          hdr = SeededDeclHeader(
+            def_id:,
+            name: m.name,
+            param_count: m.params.len + 1,
+            has_ret_ann: has_ret,
+            is_method: true,
+            is_type_alias: false,
+            span: sp,
+          );
+          StageHeaderTable(headers: tbl.headers.set(def_id.raw, hdr), order: tbl.order.push(def_id))
+        },
+        #typeAlias(ta) -> {
+          hdr = SeededDeclHeader(
+            def_id:,
+            name: ta.name,
+            param_count: 0,
+            has_ret_ann: false,
+            is_method: false,
+            is_type_alias: true,
+            span: sp,
+          );
+          StageHeaderTable(headers: tbl.headers.set(def_id.raw, hdr), order: tbl.order.push(def_id))
+        },
+        _ -> tbl,
+      },
+    };
+  }.tbl
+}
+
+/// Extracts parameter list of callable [decl_id] after unwrapping `#annotated` layers.
+///
+/// Mirrors `bind_fn_params` parameter lookup.
+callable_decl_params(ast: AstArena, decl_id: DeclId) -> [Param] {
+  id = unwrap_decl_id(ast, decl_id);
+  match arena_decl(ast, id) { #function(f) -> f.params, #method(m) -> m.params, _ -> [] }
+}
+
+/// Returns [StageFnReturnCtx] (declared return type, span, method flag, and `?` hole status) for [decl_id].
+///
+/// Mirrors `fn_return_ctx`.
+fn_return_ctx(ast: AstArena, decl_id: DeclId) -> StageFnReturnCtx {
+  id = unwrap_decl_id(ast, decl_id);
+  sp = match arena_decl_span(ast, id) { #none -> span_synthetic(), s -> s };
+  (ret_opt, is_method) = match arena_decl(ast, id) {
+    #function(f) -> (f.ret_ty, false),
+    #method(m) -> (m.ret_ty, true),
+    _ -> (#none, false),
+  };
+  has_ret_hole = ast_type_is_hole(ast, ret_opt);
+  declared_ret: TypeId | #none = if has_ret_hole then #none else ret_opt;
+  ret_span: Span | #none = match declared_ret {
+    #none -> #none,
+    tid -> match arena_type_span(ast, tid) { #none -> sp, s -> s },
+  };
+  StageFnReturnCtx(declared_ret:, ret_span:, is_method:, has_ret_hole:)
+}
+
+/// Collects settled compile-time function constants (`known.const_defs` + `settled_zero_arg`) mapped to ZIR
+/// `FuncId`s via [func_ids].
+collect_settled_fn_consts(
+  known: KnownFacts,
+  settled_zero_arg: Map(int, ConstVal),
+  func_ids: Map(int, FuncId),
+) -> Map(int, ConstVal) {
+  k1 = known.const_defs.keys();
+  m1 = loop i {
+    initial .out: Map(int, ConstVal) = Map();
+    while i < k1.len;
+    d_raw = k1[i] else #outOfBounds -> -1;
+    out' = match func_ids.get(d_raw) {
+      #notFound -> out,
+      fid -> match known.const_defs.get(d_raw) { #notFound -> out, cv -> out.set(fid, cv) },
+    };
+  }.out;
+  k2 = settled_zero_arg.keys();
+  loop i {
+    initial .out = m1;
+    while i < k2.len;
+    d_raw = k2[i] else #outOfBounds -> -1;
+    out' = match func_ids.get(d_raw) {
+      #notFound -> out,
+      fid -> match settled_zero_arg.get(d_raw) { #notFound -> out, cv -> out.set(fid, cv) },
+    };
+  }.out
+}
+
+/// Collects `@fuel(n)`-annotated `FuncId`s from [term_table] so constant folding preserves fuel metering.
+collect_fuel_impure_fids(term_table: TerminationTable, func_ids: Map(int, FuncId)) -> [FuncId] {
+  loop i {
+    initial .out: [FuncId] = [];
+    while i < term_table.def_order.len;
+    d = term_table.def_order[i] else #outOfBounds -> DefId(raw: -1);
+    has_fuel = match term_table.verdicts.get(d.raw) {
+      #notFound -> false,
+      v -> match v.fuel_limit { #none -> false, _ -> true },
+    };
+    if has_fuel {
+      out' = match func_ids.get(d.raw) { #notFound -> out, fid -> out.push(fid) };
+    };
+  }.out
+}
+
+/// Prunes dead `GuardSelect` AST arms (if any) and folds settled compile-time constants into a verified
+/// `ResidualZir` under [limits].
+///
+/// Mirrors `elaborate_and_fold`.
+elaborate_and_fold(
+  ast: AstArena,
+  pre_spec: ZirModule,
+  func_ids: Map(int, FuncId),
+  known: KnownFacts,
+  pruned_if_arms: Map(int, bool),
+  settled_zero_arg: Map(int, ConstVal),
+  term_table: TerminationTable,
+  typed: PruneTypedView,
+  limits: StageLimits,
+  interner: StringInterner,
+) -> #ok((ElabFoldOut, AstArena)) | #err(StageError) {
+  elab_ast = match build_pruned_ast_for_elab(ast, pruned_if_arms, known, typed) { #none -> ast, pa -> pa };
+  settled_fn_consts = collect_settled_fn_consts(known, settled_zero_arg, func_ids);
+  fuel_impure = collect_fuel_impure_fids(term_table, func_ids);
+  match build_residual_zir_with_limits_and_impure(
+    pre_spec,
+    settled_fn_consts,
+    fuel_impure,
+    interner,
+    limits,
+  ) {
+    #err(e) -> #err(e),
+    #ok(res) -> #ok(
+      (ElabFoldOut(elaborated: pre_spec, residual: res, pre_spec_hash: res.pre_spec_hash), elab_ast),
+    ),
+  }
+}

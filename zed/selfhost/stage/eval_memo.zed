@@ -42,7 +42,7 @@ import stage.p2_core.check_types.{KnownFacts};
 
 import stage.p2_core.limits.{StageLimits};
 
-/// Collects all direct and transitive [DefId] references reachable from [seeds] across [active_pure_fns].
+/// Collects all direct and transitive `DefId` references reachable from [seeds] across [active_pure_fns].
 ///
 /// Mirrors `collect_transitive_refs`.
 collect_transitive_refs(
@@ -82,7 +82,14 @@ collect_transitive_refs(
                 #outOfBounds -> acc,
                 p -> match p.default {
                   #none -> acc,
-                  de -> acc.concat(collect_expr_def_refs(ast, resolved, de)),
+                  de -> {
+                    drefs = collect_expr_def_refs(ast, resolved, de);
+                    loop k {
+                      initial .a = acc;
+                      while k < drefs.len;
+                      a' = a.push(drefs[k] else #outOfBounds -> DefId(raw: -1));
+                    }.a
+                  },
                 },
               };
             }.acc,

@@ -9,6 +9,8 @@ import ds.id as dsid;
 
 import zir.arr.{get_int};
 
+import stage.dag_cycle.{walk_wto_scc_members};
+
 import stage.fact_wave.{FactWaveError};
 
 import stage.fact_wave.dag_wave_guards.{NormalizedWave, WaveBudget, wave_budget_tick, wave_seed_fallback};
@@ -144,7 +146,7 @@ local finish_single_wave(
         wired.dag,
         (_d, _id) -> #settledDynamic,
         (_d, _id) -> #residualized,
-        (_d, _ms, _wto) -> true,
+        (_d, ms, wto) -> match walk_wto_scc_members(ms, wto) { #none -> false, _ -> true },
       );
       quiescence_ok = metrics.max_check_executions <= 1 && metrics.refused_cycles.len == 0;
       (settled, scc_ranks, scc_count) = solve_wave_facts_topo(norm, local_facts, callees);

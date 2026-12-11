@@ -28,7 +28,7 @@ local digest_eq_from(ab: [int], bb: [int], rem: int[0..=32]) -> bool = if rem <=
   if va != vb then false else digest_eq_from(ab, bb, idx)
 };
 
-/// Zero-allocation `O(1)` bytewise equality check on two 32-byte [Digest] values.
+/// Zero-allocation `O(1)` bytewise equality check on two 32-byte `Digest` values.
 digest_eq_fast(a: Digest, b: Digest) -> bool = digest_eq_from(a.bytes, b.bytes, 32);
 
 /// Computes the next power-of-2 bucket capacity `>= max(16, target_entries * 4)`.

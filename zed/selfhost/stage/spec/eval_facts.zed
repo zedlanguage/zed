@@ -76,6 +76,8 @@ builtin_call_effects(name: Utf8String) -> ExternalEffects = match name {
   "flush" -> external_effects_writes(),
   "close" -> external_effects_writes(),
   "writeFile" -> external_effects_writes(),
+  "writeBytes" -> external_effects_writes(),
+  "writeFileBytes" -> external_effects_writes(),
   "deleteFile" -> external_effects_writes(),
   "removeFile" -> external_effects_writes(),
   "mkdir" -> external_effects_writes(),
@@ -95,6 +97,8 @@ builtin_call_effects(name: Utf8String) -> ExternalEffects = match name {
   "randomBytes" -> external_effects_reads(),
   "clock" -> external_effects_reads(),
   "readFile" -> external_effects_reads(),
+  "readBytes" -> external_effects_reads(),
+  "readFileBytes" -> external_effects_reads(),
   "readDir" -> external_effects_reads(),
   "envVar" -> external_effects_reads(),
   "getEnv" -> external_effects_reads(),
@@ -328,7 +332,11 @@ match_pat_const(ast: AstArena, interner: StringInterner, root_pat: PatId, val: C
           stk' = [];
         },
         #or(alts) -> {
-          stk' = rest.concat(alts);
+          stk' = loop i {
+            initial .s = rest;
+            while i < alts.len;
+            s' = s.push(alts[i] else #outOfBounds -> 0);
+          }.s;
         },
         #bool(b) -> {
           stk' = rest;

@@ -61,7 +61,7 @@ runtime_declarations(ast: AstArena, top_decls: [DeclId], interner: StringInterne
   }
 }
 
-/// Resolves [receiver] to a top-level declared callable [DefId], or `#none`.
+/// Resolves [receiver] to a top-level declared callable `DefId`, or `#none`.
 local declared_func(resolved: StageResolvedView, receiver: ExprId) -> DefId | #none {
   match resolved.expr_defs.get(receiver) {
     #notFound -> #none,

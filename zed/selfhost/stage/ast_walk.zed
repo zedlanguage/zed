@@ -40,6 +40,8 @@ import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 /// Unwraps outer `#annotated` declaration wrappers to reach the inner declaration.
 unwrap_decl_id(ast: AstArena, id: DeclId) -> DeclId {
   loop {
@@ -247,6 +249,8 @@ local push_expr_structured_children(ast: AstArena, e: Expr, stack: [ExprId]) -> 
         out' = push_stmt_children(ast, bl.stmts[i] else #outOfBounds -> 0, out);
       }.out
     },
+    #remap(r) -> push_expr_list(remap_child_exprs(r), stack),
+    #hole -> stack,
     _ -> stack,
   }
 }

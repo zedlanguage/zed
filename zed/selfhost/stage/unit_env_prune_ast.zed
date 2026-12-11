@@ -1,0 +1,203 @@
+//! AST arena cloning and statically decided `GuardSelect` `#if` arm pruning for ZIR elaboration
+//! (`zed/selfhost/stage/unit_env_prune_ast.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/unit_env_prune.rs (`build_pruned_ast_for_elab`, split for `<= 500` LOC).
+
+import span.types.{Span, span_synthetic};
+
+import stage.p2_core.ast_util.{is_expr_syntactically_pure};
+
+import stage.p2_core.check_types.{KnownFacts};
+
+import syntax.ast.{
+  AstArena,
+  arena_alloc_decl,
+  arena_alloc_expr,
+  arena_alloc_pat,
+  arena_alloc_stmt,
+  arena_alloc_type,
+  arena_decl,
+  arena_decl_span,
+  arena_expr,
+  arena_expr_span,
+  arena_new,
+  arena_pat,
+  arena_pat_span,
+  arena_stmt,
+  arena_stmt_span,
+  arena_ty,
+  arena_type_span,
+};
+
+import syntax.ast.decl.{Stmt};
+
+import syntax.ast.dot_assign_arena.{
+  arena_decl_dot_meta,
+  arena_if_style,
+  arena_set_decl_dot_meta,
+  arena_set_if_style,
+  arena_set_stmt_dot_meta,
+  arena_set_syntax_mode,
+  arena_stmt_dot_meta,
+  arena_syntax_mode,
+};
+
+import syntax.ast.expr.{Expr, ExprBlock, ExprIf};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.side.{arena_import_pin_annot, arena_set_import_pin_annot};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Copies non-expression arenas (`types`, `pats`, `stmts`, `decls`) and dot/pin side tables into [out0].
+local copy_non_expr_arenas(ast: AstArena, out0: AstArena, extra_stmts: [(Stmt, Span)]) -> AstArena {
+  o1 = loop i {
+    initial .a = out0;
+    while i < ast.types.len;
+    a' = match arena_ty(ast, i) {
+      #none -> a,
+      t -> {
+        sp = match arena_type_span(ast, i) { #none -> span_synthetic(), s -> s };
+        (a2, _) = arena_alloc_type(a, t, sp);
+        a2
+      },
+    };
+  }.a;
+  o2 = loop i {
+    initial .a = o1;
+    while i < ast.pats.len;
+    a' = match arena_pat(ast, i) {
+      #none -> a,
+      p -> {
+        sp = match arena_pat_span(ast, i) { #none -> span_synthetic(), s -> s };
+        (a2, _) = arena_alloc_pat(a, p, sp);
+        a2
+      },
+    };
+  }.a;
+  o3 = loop i {
+    initial .a = o2;
+    while i < ast.stmts.len;
+    a' = match arena_stmt(ast, i) {
+      #none -> a,
+      st -> {
+        sp = match arena_stmt_span(ast, i) { #none -> span_synthetic(), s -> s };
+        (a2, nsid) = arena_alloc_stmt(a, st, sp);
+        match arena_stmt_dot_meta(ast, i) { #none -> a2, m -> arena_set_stmt_dot_meta(a2, nsid, m) }
+      },
+    };
+  }.a;
+  o4 = loop i {
+    initial .a = o3;
+    while i < extra_stmts.len;
+    a' = match extra_stmts[i] {
+      #outOfBounds -> a,
+      (st, sp) -> {
+        (a2, _) = arena_alloc_stmt(a, st, sp);
+        a2
+      },
+    };
+  }.a;
+  loop i {
+    initial .a = o4;
+    while i < ast.decls.len;
+    a' = match arena_decl(ast, i) {
+      #none -> a,
+      d -> {
+        sp = match arena_decl_span(ast, i) { #none -> span_synthetic(), s -> s };
+        (a2, ndid) = arena_alloc_decl(a, d, sp);
+        a3 = match arena_import_pin_annot(ast, i) {
+          #none -> a2,
+          an -> arena_set_import_pin_annot(a2, ndid, an),
+        };
+        match arena_decl_dot_meta(ast, i) { #none -> a3, m -> arena_set_decl_dot_meta(a3, ndid, m) }
+      },
+    };
+  }.a
+}
+
+/// Builds a cloned `AstArena` preserving every handle index while replacing each statically decided
+/// `GuardSelect` `#if` with its single live branch so dead arms are never elaborated.
+///
+/// Mirrors `crates/zed-stage/src/unit_env_prune.rs::build_pruned_ast_for_elab`.
+build_pruned_ast_for_elab_impl(
+  ast: AstArena,
+  pruned_if_arms: Map(int, bool),
+  known: KnownFacts,
+  type_arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  may_contain_atoms: (TypeArena, TypeId) -> bool,
+) -> AstArena | #none {
+  if pruned_if_arms.len == 0 { #none } else {
+    base_e = ast.exprs.len;
+    base_s = ast.stmts.len;
+    out0 = arena_set_syntax_mode(arena_new(), arena_syntax_mode(ast));
+    built = loop i {
+      initial .out = out0;
+      initial .ex_e: [(Expr, Span)] = [];
+      initial .ex_s: [(Stmt, Span)] = [];
+      while i < base_e;
+      sp = match arena_expr_span(ast, i) { #none -> span_synthetic(), s -> s };
+      step: (AstArena, [(Expr, Span)], [(Stmt, Span)]) = match arena_expr(ast, i) {
+        #none -> (out, ex_e, ex_s),
+        expr -> match pruned_if_arms.get(i) {
+          #notFound -> {
+            (o1, nid) = arena_alloc_expr(out, expr, sp);
+            (arena_set_if_style(o1, nid, arena_if_style(ast, i)), ex_e, ex_s)
+          },
+          take_then -> match expr {
+            #if(ife) -> {
+              tail: ExprId | #none = if take_then then ife.then_branch else ife.else_branch;
+              may_bub = !known.const_exprs.contains(ife.cond)
+                && match expr_types.get(ife.cond) {
+                  #notFound -> false,
+                  cty -> may_contain_atoms(type_arena, cty),
+                };
+              if may_bub {
+                (rep, ex_e1) = match tail {
+                  #none -> {
+                    uid = base_e + ex_e.len;
+                    (
+                      #if(ExprIf(cond: ife.cond, then_branch: uid, else_branch: #none)),
+                      ex_e.push((#tuple([]), sp)),
+                    )
+                  },
+                  live -> (#if(ExprIf(cond: ife.cond, then_branch: live, else_branch: live)), ex_e),
+                };
+                (o1, _) = arena_alloc_expr(out, rep, sp);
+                (o1, ex_e1, ex_s)
+              } else {
+                imp = !known.const_exprs.contains(ife.cond) && !is_expr_syntactically_pure(ast, ife.cond);
+                (stmts, ex_s1) = if imp {
+                  sid = base_s + ex_s.len;
+                  csp = match arena_expr_span(ast, ife.cond) { #none -> sp, s -> s };
+                  ([sid], ex_s.push((#expr(ife.cond), csp)))
+                } else { ([], ex_s) };
+                (o1, _) = arena_alloc_expr(out, #block(ExprBlock(stmts:, tail:)), sp);
+                (o1, ex_e, ex_s1)
+              }
+            },
+            _ -> {
+              (o1, nid) = arena_alloc_expr(out, expr, sp);
+              (arena_set_if_style(o1, nid, arena_if_style(ast, i)), ex_e, ex_s)
+            },
+          },
+        },
+      };
+      (out', ex_e', ex_s') = step;
+    };
+    out1 = loop i {
+      initial .a = built.out;
+      while i < built.ex_e.len;
+      a' = match built.ex_e[i] {
+        #outOfBounds -> a,
+        (e, sp) -> {
+          (a2, _) = arena_alloc_expr(a, e, sp);
+          a2
+        },
+      };
+    }.a;
+    copy_non_expr_arenas(ast, out1, built.ex_s)
+  }
+}

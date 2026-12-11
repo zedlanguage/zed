@@ -70,7 +70,7 @@ local sub_measures(lhs: AffineMeasure, rhs: AffineMeasure) -> AffineMeasure {
   AffineMeasure(terms:, constant: lhs.constant - rhs.constant)
 }
 
-/// Converts affine measure `m <= bound` to canonical [LinearIneq].
+/// Converts affine measure `m <= bound` to canonical `LinearIneq`.
 local measure_le(m: AffineMeasure, bound: int) -> LinearIneq {
   ts = loop i {
     initial .out: [LinearTerm] = [];
@@ -80,7 +80,7 @@ local measure_le(m: AffineMeasure, bound: int) -> LinearIneq {
   LinearIneq(terms: ts, bound:)
 }
 
-/// Converts affine measure `m >= min_val` to canonical `-m <= -min_val` [LinearIneq].
+/// Converts affine measure `m >= min_val` to canonical `-m <= -min_val` `LinearIneq`.
 local measure_ge(m: AffineMeasure, min_val: int) -> LinearIneq {
   ts = loop i {
     initial .out: [LinearTerm] = [];

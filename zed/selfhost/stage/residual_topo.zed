@@ -67,6 +67,13 @@ find_region_return_span(module: ZirModule, reg: Region) -> Span | #none {
   }.found
 }
 
+/// Appends every `RegionId` in [bs] onto [out] iteratively.
+local push_region_list(out: [RegionId], bs: [RegionId]) -> [RegionId] = loop i {
+  initial .acc = out;
+  while i < bs.len;
+  acc' = acc.push(get_int(bs, i, 0));
+}.acc;
+
 /// Appends direct child regions of [kind] in [module] onto [out].
 ///
 /// Mirrors `push_child_regions`.
@@ -74,11 +81,11 @@ push_child_regions(module: ZirModule, kind: NodeKind, out: [RegionId]) -> [Regio
   match kind {
     #gamma(sp) -> {
       bs: [RegionId] = match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs };
-      out.concat(bs)
+      push_region_list(out, bs)
     },
     #parBool(_, _, sp) -> {
       bs: [RegionId] = match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs };
-      out.concat(bs)
+      push_region_list(out, bs)
     },
     #lambda(body, _, _) -> out.push(body),
     #theta(body) -> out.push(body),
@@ -150,7 +157,7 @@ mark_dead_region_subtree_pruned(
   }.st
 }
 
-/// Precomputed `O(V + E)` inter-region capture and keypath producer dependencies for [ZirModule].
+/// Precomputed `O(V + E)` inter-region capture and keypath producer dependencies for `ZirModule`.
 ///
 /// Mirrors `ModuleTopoDeps`.
 struct ModuleTopoDeps { extra_preds: Map(int, [NodeId]) }

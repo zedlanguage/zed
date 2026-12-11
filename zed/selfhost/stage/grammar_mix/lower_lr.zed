@@ -3,15 +3,13 @@
 //!
 //! Mirrors: crates/zed-stage/src/grammar_mix/lower.rs (LR SCC analysis and lowering split for `<= 500` LOC).
 
-import ds.id.{fill_bools, set_bool};
-
 import intern.interner.{StringInterner, interner_intern};
 
 import span.types.{span_synthetic};
 
-import stage.core_arr.{get_bool_or};
-
 import stage.grammar_mix.lower_scan_leaf.{gm_bytes_fact, gm_emit_i, gm_int_fact, gm_nth_or};
+
+import stage.grammar_mix.scc_heads.{compute_scc_heads};
 
 import stage.grammar_mix.types.{
   FieldDesc,
@@ -50,172 +48,6 @@ bytes_plus_ints(n: int) -> [ParamSpec] {
     while i < n;
     out' = out.push(param_spec_new(gm_int_fact()));
   }.out
-}
-
-/// Builds left-corner adjacency matrix `m x m` for SCC [members].
-local build_scc_left_adj(spec: UserGrammarSpec, report: GrammarVerifyReport, members: [int]) -> [[bool]] {
-  m = members.len;
-  idx_map = loop j {
-    initial .mp: Map(Utf8String, int) = Map();
-    while j < m;
-    ri = members[j] else #outOfBounds -> 0;
-    mp' = match spec.rules[ri] { #outOfBounds -> mp, r -> mp.set(spec_sym_str(spec, r.name), j) };
-  }.mp;
-  loop u {
-    initial .rows: [[bool]] = [];
-    while u < m;
-    ri = members[u] else #outOfBounds -> 0;
-    body = match spec.rules[ri] { #outOfBounds -> 0, r -> r.body };
-    row = loop {
-      initial stk: [GExprId] = [body];
-      initial .r = fill_bools(m, false);
-      while stk.len > 0;
-      id = stk[stk.len - 1] else #outOfBounds -> 0;
-      rest = stk.slice(0, stk.len - 1);
-      match spec.exprs[id] else #outOfBounds -> #literal("") {
-        #choice(sl) -> {
-          kids = spec_child_slice(spec, sl.start, sl.len);
-          stk' = loop k {
-            initial .s = rest;
-            while k < kids.len;
-            s' = s.push(kids[k] else #outOfBounds -> 0);
-          }.s;
-        },
-        #seq(sl) -> {
-          kids = spec_child_slice(spec, sl.start, sl.len);
-          stk' = loop k {
-            initial .s = rest;
-            initial stop = false;
-            while k < kids.len && !stop;
-            c = kids[k] else #outOfBounds -> 0;
-            s' = s.push(c);
-            if !get_bool_or(report.expr_nullable, c, false) {
-              stop' = true;
-            };
-          }.s;
-        },
-        #item(it) -> {
-          stk' = rest.push(it.primary);
-        },
-        #ruleRef(sym) -> {
-          r' = match idx_map.get(spec_sym_str(spec, sym)) { #notFound -> r, v -> set_bool(r, v, true) };
-          stk' = rest;
-        },
-        _ -> {
-          stk' = rest;
-        },
-      };
-    }.r;
-    rows' = rows.push(row);
-  }.rows
-}
-
-/// Peels non-self-loop vertices with zero in-degree or zero out-degree from [rem0].
-local peel_acyclic_scc_verts(adj: [[bool]], m: int, rem0: [bool]) -> [bool] {
-  edge = (u: int, v: int) -> {
-    empty_r: [bool] = [];
-    get_bool_or(adj[u] else #outOfBounds -> empty_r, v, false)
-  };
-  loop {
-    initial .rm = rem0;
-    initial changed = true;
-    while changed;
-    step = loop u {
-      initial .rm2 = rm;
-      initial .ch = false;
-      while u < m;
-      if get_bool_or(rm2, u, false) && !edge(u, u) {
-        has_out = loop v {
-          initial .h = false;
-          while v < m && !h;
-          if get_bool_or(rm2, v, false) && edge(u, v) {
-            h' = true;
-          };
-        }.h;
-        has_in = loop p {
-          initial .h = false;
-          while p < m && !h;
-          if get_bool_or(rm2, p, false) && edge(p, u) {
-            h' = true;
-          };
-        }.h;
-        if !has_out || !has_in {
-          rm2' = set_bool(rm2, u, false);
-          ch' = true;
-        };
-      };
-    };
-    rm' = step.rm2;
-    changed' = step.ch;
-  }.rm
-}
-
-/// Lexicographic 5-tuple greater-than comparison for feedback vertex selection.
-local key_gt(a: (int, int, int, int, int), b: (int, int, int, int, int)) -> bool {
-  if a[0] != b[0] { a[0] > b[0] } else if a[1] != b[1] { a[1] > b[1] } else if a[2] != b[2] {
-    a[2] > b[2]
-  } else if a[3] != b[3] { a[3] > b[3] } else { a[4] > b[4] }
-}
-
-/// Computes cycle-breaking feedback vertex head slots for one LR SCC ([members]).
-compute_scc_heads(spec: UserGrammarSpec, report: GrammarVerifyReport, members: [int]) -> (
-  [int | #none],
-  int,
-) {
-  m = members.len;
-  adj = build_scc_left_adj(spec, report, members);
-  edge = (u: int, v: int) -> {
-    empty_r: [bool] = [];
-    get_bool_or(adj[u] else #outOfBounds -> empty_r, v, false)
-  };
-  slots0 = loop i {
-    initial .s: [int | #none] = [];
-    while i < m;
-    s' = s.push(#none);
-  }.s;
-  res = loop {
-    initial rem = fill_bools(m, true);
-    initial .slots = slots0;
-    initial .hc = 0;
-    initial done = false;
-    while !done;
-    rem1 = peel_acyclic_scc_verts(adj, m, rem);
-    pick_st = loop u {
-      initial .best = -1;
-      initial .best_key = (-1, -1, -1, -1, -1);
-      while u < m;
-      if get_bool_or(rem1, u, false) {
-        ri = members[u] else #outOfBounds -> 0;
-        self_b = if edge(u, u) then 1 else 0;
-        body = match spec.rules[ri] { #outOfBounds -> 0, r -> r.body };
-        is_ch = match spec.exprs[body] else #outOfBounds -> #literal("") {
-          #choice(sl) -> if sl.len >= 2 then 1 else 0,
-          _ -> 0,
-        };
-        deg = loop v {
-          initial .d = 0;
-          while v < m;
-          if get_bool_or(rem1, v, false) {
-            d' = d + (if edge(u, v) then 1 else 0) + (if edge(v, u) then 1 else 0);
-          };
-        }.d;
-        union_b = match report.rules[ri] { #outOfBounds -> 0, info -> if info.kind == #union then 1 else 0 };
-        key = (self_b, is_ch, deg, union_b, m - u);
-        if best < 0 || key_gt(key, best_key) {
-          best' = u;
-          best_key' = key;
-        };
-      };
-    };
-    if pick_st.best < 0 {
-      done' = true;
-    } else {
-      slots' = slots.set(pick_st.best, hc) else #outOfBounds -> [];
-      hc' = hc + 1;
-      rem' = set_bool(rem1, pick_st.best, false);
-    };
-  };
-  (res.slots, res.hc)
 }
 
 /// Declares all `<rule>__lr` functions for left-recursive SCCs.

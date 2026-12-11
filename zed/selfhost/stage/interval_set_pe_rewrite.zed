@@ -228,7 +228,7 @@ compute_live_after_rewrites(
   }.live
 }
 
-/// Pushes the effective SSA input dependencies of [nid] under [rewrites] onto [work0].
+/// Pushes the effective SSA input dependencies of [nid] under [rewrites] onto [work].
 local enqueue_effective_inputs(
   m: ZirModule,
   nid: NodeId,

@@ -64,7 +64,7 @@ canonical_spec_id_key(id: CanonicalSpecId) -> int = match id {
 /// Alpha-invariant BLAKE3-256 content hash of a folded residual specialization and its settled facts.
 ///
 /// ## Fields
-/// - [digest]: Underlying 32-byte BLAKE3 [Digest].
+/// - [digest]: Underlying 32-byte BLAKE3 `Digest`.
 struct CanonicalSpecHash { digest: Digest }
 
 /// Structural equality between two [CanonicalSpecHash] values.
@@ -306,7 +306,7 @@ local write_canonical_syms(h: Hasher, syms: [SymId], interner: StringInterner) -
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Canonical 256-bit [Digest].
+/// Canonical 256-bit `Digest`.
 hash_canonical_facts(
   effects: ExternalEffects,
   facts: FactSummary,

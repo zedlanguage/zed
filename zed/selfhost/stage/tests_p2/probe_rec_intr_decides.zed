@@ -1,4 +1,6 @@
 //! Pure-Zed runtime probe exercising `rec_effects`, `intrinsics_stage`, `decides`, and `pipeline`.
+//!
+//! Mirrors: crates/zed-stage/src/rec_effects.rs
 
 import intern.interner.{interner_intern, interner_new};
 

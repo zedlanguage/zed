@@ -1,5 +1,5 @@
 //! Metered `StageLimits(W, M)` reflection runner strictly ordered AFTER `mix` quiescence, producing sealed
-//! [Theorem] witnesses and interface-pinned [ProofCacheKey] records (`design/04-06 §4.2–§4.3`).
+//! `Theorem` witnesses and interface-pinned `ProofCacheKey` records (`design/04-06 §4.2–§4.3`).
 //!
 //! Mirrors: crates/zed-stage/src/decides/runner.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
@@ -100,8 +100,16 @@ local count_expr_nodes(expr: ProofExpr) -> int {
           #unary(u) -> rest.push(u.arg),
           #binary(b) -> rest.push(b.rhs).push(b.lhs),
           #ifExpr(ife) -> rest.push(ife.else_branch).push(ife.then_branch).push(ife.cond),
-          #tuple(xs) -> rest.concat(xs),
-          #call(c) -> rest.concat(c.args),
+          #tuple(xs) -> loop i {
+            initial .s = rest;
+            while i < xs.len;
+            s' = match xs[i] { #outOfBounds -> s, x -> s.push(x) };
+          }.s,
+          #call(c) -> loop i {
+            initial .s = rest;
+            while i < c.args.len;
+            s' = match c.args[i] { #outOfBounds -> s, x -> s.push(x) };
+          }.s,
           #letExpr(le) -> rest.push(le.body).push(le.value),
         };
       },

@@ -1,4 +1,4 @@
-//! Projection and independent `verify` replay of [TerminationCert]s for specialized recursive SCCs.
+//! Projection and independent `verify` replay of `TerminationCert`s for specialized recursive SCCs.
 //!
 //! Mirrors: crates/zed-stage/src/spec_dedup/rec_cert_proj.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
@@ -31,7 +31,7 @@ local remap_param(remap: [int], old_p: int) -> int {
   if old_p >= 0 && old_p < remap.len then get_int(remap, old_p, -1) else -1
 }
 
-/// Projects a base SCC [TerminationProofWitness] onto surviving parameters of a specialized recursive SCC.
+/// Projects a base SCC `TerminationProofWitness` onto surviving parameters of a specialized recursive SCC.
 ///
 /// Mirrors `crates/zed-stage/src/spec_dedup/rec_cert_proj.rs::project_proof`.
 project_termination_proof(
@@ -149,7 +149,7 @@ build_spec_scc_mapping(entries: [SpecDedupEntry], src_member_defs: [int], src_ce
   if res.ok then (res.src_pos, res.new_of_src, res.remaps) else #none
 }
 
-/// Projects intra-SCC [TermCallEdge] size-change edges and slot Farkas witnesses through [param_remaps].
+/// Projects intra-SCC `TermCallEdge` size-change edges and slot Farkas witnesses through [param_remaps].
 ///
 /// Mirrors `project_call_edges`.
 project_spec_call_edges(
@@ -214,7 +214,7 @@ project_spec_call_edges(
   }.out
 }
 
-/// Encodes, decodes, and independently replays a projected [TerminationSccCert] via `verify`.
+/// Encodes, decodes, and independently replays a projected `TerminationSccCert` via `verify`.
 ///
 /// Returns `#ok((decoded_cert, encoded_bytes))` iff `verify_termination_cert` succeeds fail-closed.
 verify_projected_scc_cert(scc: TerminationSccCert) -> #ok((TerminationCert, [int])) | #err(Utf8String) {

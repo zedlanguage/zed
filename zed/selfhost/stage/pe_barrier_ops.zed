@@ -260,7 +260,11 @@ pe_drain_poison_queue(
     head' = head + 1;
     if !node_status_is_settled(pe_get_status(s.status, u.raw)) {
       (s1, deferred) = settle_node_inner(s, dag, u, #poisoned, []);
-      q_def = q.concat(deferred);
+      q_def = loop j {
+        initial .qq = q;
+        while j < deferred.len;
+        qq' = qq.push(deferred[j] else #outOfBounds -> CompileNodeId(raw: 0));
+      }.qq;
       outs = compile_dag_outgoing(dag, u);
       step = loop k {
         initial .sc = s1;

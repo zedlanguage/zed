@@ -31,10 +31,10 @@ import stage.p2_core.check_types.{
   TheoryVal,
 };
 
-/// Iterative task for lossless lowering of [TheoryVal] into [ProofVal].
+/// Iterative task for lossless lowering of [TheoryVal] into `ProofVal`.
 local type LowerValTask = #visitVal(TheoryVal) | #packTuple(int);
 
-/// Losslessly lowers a [TheoryVal] into a [ProofVal] strictly iteratively.
+/// Losslessly lowers a [TheoryVal] into a `ProofVal` strictly iteratively.
 ///
 /// Mirrors `lower_theory_val`.
 lower_theory_val(val: TheoryVal) -> ProofVal {
@@ -116,7 +116,7 @@ lower_theory_binop(op: TheoryBinOp) -> BinOp = match op {
   #implies -> #implies,
 };
 
-/// Iterative task for lossless lowering of [TheoryExpr] into [ProofExpr].
+/// Iterative task for lossless lowering of [TheoryExpr] into `ProofExpr`.
 local type LowerExprTask = #visitExpr(TheoryExpr)
   | #buildUnary(UnOp)
   | #buildBinary(BinOp)
@@ -125,7 +125,7 @@ local type LowerExprTask = #visitExpr(TheoryExpr)
   | #buildCall(SymId, int)
   | #buildLet(SymId);
 
-/// Pops the top [ProofExpr] from [acc], defaulting to `false`.
+/// Pops the top `ProofExpr` from [acc], defaulting to `false`.
 local pop_pexpr(acc: [ProofExpr]) -> ([ProofExpr], ProofExpr) {
   match acc.pop() { #empty -> ([], expr_bool(false)), (rest, e) -> (rest, e) }
 }
@@ -191,7 +191,7 @@ local visit_theory_expr(node: TheoryExpr, rest: [LowerExprTask], acc: [ProofExpr
   }
 }
 
-/// Losslessly lowers a [TheoryExpr] into a [ProofExpr] strictly iteratively.
+/// Losslessly lowers a [TheoryExpr] into a `ProofExpr` strictly iteratively.
 ///
 /// Mirrors `lower_theory_expr`.
 lower_theory_expr(expr: TheoryExpr) -> ProofExpr {
@@ -250,7 +250,7 @@ lower_theory_expr(expr: TheoryExpr) -> ProofExpr {
   fin
 }
 
-/// Losslessly lowers [TheoryPath] into [ProofPath].
+/// Losslessly lowers [TheoryPath] into `ProofPath`.
 lower_theory_path(path: TheoryPath) -> ProofPath {
   steps = loop i {
     initial .out: [PathStep] = [];
@@ -272,7 +272,7 @@ lower_theory_path(path: TheoryPath) -> ProofPath {
   ProofPath(steps:)
 }
 
-/// Losslessly lowers [TheoryRewriteDir] into [RewriteDir].
+/// Losslessly lowers [TheoryRewriteDir] into `RewriteDir`.
 lower_rewrite_dir(dir: TheoryRewriteDir) -> RewriteDir = match dir {
   #leftToRight -> #leftToRight,
   #rightToLeft -> #rightToLeft,

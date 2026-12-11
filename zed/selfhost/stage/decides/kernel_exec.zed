@@ -23,7 +23,7 @@ import stage.decides.{DecidesError};
 
 import stage.p2_core.limits.{StageLimits};
 
-/// Explicit `Domain::Cert` tag for canonical [TermArena] normalizer body digests.
+/// Explicit `Domain::Cert` tag for canonical `TermArena` normalizer body digests.
 ///
 /// Mirrors `DECIDES_KERNEL_TERM_TAG`.
 decides_kernel_term_tag() -> Utf8String = "zed.stage.decides.kernel_term.v1";
@@ -52,7 +52,7 @@ reflect_meter_charge_bytes(m: ReflectMeter, bytes: int) -> #ok(ReflectMeter) | #
   )
 }
 
-/// Strictly iterative byte-footprint estimate for [ProofExpr] used in `StageLimits(W, M)`.
+/// Strictly iterative byte-footprint estimate for `ProofExpr` used in `StageLimits(W, M)`.
 ///
 /// Mirrors `estimate_expr_bytes`.
 estimate_expr_bytes(expr: ProofExpr) -> int {
@@ -89,11 +89,19 @@ estimate_expr_bytes(expr: ProofExpr) -> int {
           },
           #tuple(xs) -> {
             bytes' = b1 + xs.len * 24;
-            stk' = rest.concat(xs);
+            stk' = loop i {
+              initial .s = rest;
+              while i < xs.len;
+              s' = match xs[i] { #outOfBounds -> s, x -> s.push(x) };
+            }.s;
           },
           #call(c) -> {
             bytes' = b1 + c.args.len * 24;
-            stk' = rest.concat(c.args);
+            stk' = loop i {
+              initial .s = rest;
+              while i < c.args.len;
+              s' = match c.args[i] { #outOfBounds -> s, x -> s.push(x) };
+            }.s;
           },
           #letExpr(le) -> {
             bytes' = b1;
@@ -125,7 +133,7 @@ compute_kernel_term_digest(
   }
 }
 
-/// Pre-interned AST and operator tag symbols for encoding [ProofExpr] into kernel values.
+/// Pre-interned AST and operator tag symbols for encoding `ProofExpr` into kernel values.
 ///
 /// Mirrors `EncodeTags`.
 struct EncodeTags {
@@ -217,14 +225,14 @@ encode_tags_from_interner(it0: StringInterner) -> (StringInterner, EncodeTags) {
   )
 }
 
-/// Maps [UnOp] to its pre-interned tag symbol in [tags].
+/// Maps `UnOp` to its pre-interned tag symbol in [tags].
 encode_tags_unop(tags: EncodeTags, op: UnOp) -> SymId = match op {
   #neg -> tags.un_neg,
   #not -> tags.un_not,
   #abs -> tags.un_abs,
 };
 
-/// Maps [BinOp] to its pre-interned tag symbol in [tags].
+/// Maps `BinOp` to its pre-interned tag symbol in [tags].
 encode_tags_binop(tags: EncodeTags, op: BinOp) -> SymId = match op {
   #add -> tags.bin_add,
   #sub -> tags.bin_sub,

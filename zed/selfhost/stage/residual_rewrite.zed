@@ -1,4 +1,4 @@
-//! Iterative topological `ModuleBuilder` rewriter producing specialized [ZirModule]s with emitted `Const`
+//! Iterative topological `ModuleBuilder` rewriter producing specialized `ZirModule`s with emitted `Const`
 //! values, spliced constant `Gamma` branches, defining-region `#pruned` attribution, and preserved
 //! remap/keypath metadata.
 //!
@@ -46,7 +46,7 @@ import stage.residual_meta.{rw_copy_metadata};
 import stage.residual_nodes.{
   RegionWork,
   ResidualRewriter,
-  const_to_edge_fact,
+  folded_const_edge_fact,
   region_work_normal,
   rw_const_ref_val,
   rw_latch_err,
@@ -137,7 +137,8 @@ local try_emit_settled_zero_arg(
         (b_bud, fit) = residual_budget_charge_val(rw.budget, cval);
         if !fit { (rw, false) } else {
           res_vid = get_int(old_reg.results, 0, -1);
-          match builder_emit_const(rw.builder, new_body, cval, const_to_edge_fact(cval), span) {
+          fact = folded_const_edge_fact(cval, zir_edge_fact(rw.src, res_vid));
+          match builder_emit_const(rw.builder, new_body, cval, fact, span) {
             #err(e) -> (rw_latch_err(rw with { budget = b_bud }, e), true),
             (b1, _nid, new_vid) -> match builder_set_region_results(b1, new_body, [new_vid]) {
               #err(e) -> (rw_latch_err(rw with { builder = b1, budget = b_bud }, e), true),
@@ -291,7 +292,7 @@ local step_leaf_node(
   span: Span,
 ) -> (ResidualRewriter, RegionWork) {
   match kind {
-    #constVal(cid) -> (rw_step_const(rw0, reg_w.dst_region, nid, cid, old_outs, span), reg_w),
+    #constVal(cid) -> (rw_step_const(rw0, reg_w.dst_region, nid, cid, old_outs, out_facts, span), reg_w),
     #loadParam(idx) -> (rw_step_load_param(rw0, reg_w, nid, idx, old_outs, out_facts, span), reg_w),
     #returnNode -> (rw0, if !reg_w.spliced then reg_w with { return_span = span } else reg_w),
     #prim(op) -> (rw_step_prim(rw0, reg_w.dst_region, nid, op, old_ins, old_outs, out_facts, span), reg_w),
@@ -335,7 +336,7 @@ local drain_work_stack(rw0: ResidualRewriter) -> ResidualRewriter {
   }.rw
 }
 
-/// Rewrites `pre_spec` into a folded residual [ZirModule] and parallel `side_table`.
+/// Rewrites `pre_spec` into a folded residual `ZirModule` and parallel `side_table`.
 ///
 /// Mirrors `crates/zed-stage/src/residual_rewrite.rs::rewrite_residual_module_with_impure`.
 rewrite_residual_module_with_impure(
@@ -395,7 +396,7 @@ rewrite_residual_module_with_impure(
   match rw3.first_err {
     #none -> #ok(
       RewriteOutput(
-        module: builder_finish(rw3.builder),
+        module: builder_finish(rw3.builder) with { stream_plans = pre_spec.stream_plans },
         side_table: rw3.side_table,
         folded_values: rw3.folded_values,
         pruned_branches: rw3.pruned_branches,

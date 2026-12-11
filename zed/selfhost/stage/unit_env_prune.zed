@@ -1,0 +1,375 @@
+//! Dead-arm and built-in collection/remap resolve-error pruning plus pruned `AstArena` synthesis for
+//! `PreSpecZir` / `KernelOracle` elaboration.
+//!
+//! Mirrors: crates/zed-stage/src/unit_env_prune.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.model_err.{ResolveError};
+
+import span.types.{Span, span_synthetic};
+
+import stage.p2_core.ast_util.{is_expr_syntactically_pure};
+
+import stage.p2_core.check_types.{KnownFacts};
+
+import stage.unit_env_prune_ast.{build_pruned_ast_for_elab_impl};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.dot_assign_arena.{arena_stmt_dot_meta, arena_syntax_mode};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Lightweight typed-unit projection needed by resolve-error pruning and pruned-AST synthesis.
+struct PruneTypedView {
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  remap_plan_exprs: Map(int, bool),
+  resolved_builtin_spans: Map((int, int, int), bool),
+}
+
+/// Creates a [PruneTypedView] around [arena].
+prune_typed_view_new(arena: TypeArena) -> PruneTypedView = PruneTypedView(
+  arena:,
+  expr_types: Map(),
+  remap_plan_exprs: Map(),
+  resolved_builtin_spans: Map(),
+);
+
+/// Packs a `Span` into a deterministic `(file, start, end)` integer triple map key.
+local span_key(sp: Span) -> (int, int, int) = (sp.file.raw, sp.start.raw, sp.end.raw);
+
+/// Returns `true` when [name] is a built-in collection/remap method accepted without resolver defs.
+local is_builtin_coll_method(name: Utf8String) -> bool = match name {
+  "push" -> true,
+  "pop" -> true,
+  "set" -> true,
+  "slice" -> true,
+  "get" -> true,
+  "remove" -> true,
+  "contains" -> true,
+  "insert" -> true,
+  "union" -> true,
+  "inter" -> true,
+  "diff" -> true,
+  "concat" -> true,
+  "len" -> true,
+  "count" -> true,
+  "keys" -> true,
+  "values" -> true,
+  "rekey" -> true,
+  "reindex" -> true,
+  "inverse" -> true,
+  "image" -> true,
+  "group" -> true,
+  "where" -> true,
+  "whereTop" -> true,
+  "discard" -> true,
+  "discardTopDown" -> true,
+  "map" -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [name] is a built-in collection property field accepted without resolver defs.
+local is_builtin_coll_field(name: Utf8String) -> bool = match name {
+  "len" -> true,
+  "count" -> true,
+  "keys" -> true,
+  "values" -> true,
+  "inverse" -> true,
+  "image" -> true,
+  _ -> false,
+};
+
+/// Returns `true` when block statement [sid] requires residualization in `eval_r1` (multi-target/record
+/// destructuring, or an exposed binding in a Form 2 tail-less `#dotAssign` block).
+///
+/// Mirrors `block_stmt_is_nonstatic`.
+block_stmt_is_nonstatic(ast: AstArena, sid: StmtId, no_tail: bool) -> bool {
+  if no_tail && arena_syntax_mode(ast) == #dotAssign { true } else {
+    match arena_stmt(ast, sid) {
+      #bind(b) -> {
+        is_rec = match arena_stmt_dot_meta(ast, sid) {
+          #none -> false,
+          m -> match m.destruct { #record(_) -> true, _ -> false },
+        };
+        b.targets.len != 1 || is_rec
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `true` when [outer] encloses [inner] in the same file.
+local span_contains(outer: Span, inner: Span) -> bool = outer.file.raw == inner.file.raw
+  && outer.start.raw <= inner.start.raw
+  && inner.end.raw <= outer.end.raw;
+
+/// Iteratively checks whether type [root] in [arena] may contain any failure or data atom.
+///
+/// Mirrors `type_may_contain_atoms`.
+type_may_contain_atoms(arena: TypeArena, root: TypeId) -> bool {
+  loop {
+    initial stack: [TypeId] = [root];
+    initial visited: Map(int, bool) = Map();
+    initial .found = false;
+    while stack.len > 0 && !found;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, tid) -> if visited.contains(tid.raw) {
+        stack' = rest;
+      } else {
+        visited' = visited.set(tid.raw, true);
+        match arena.nodes[tid.raw] {
+          #outOfBounds -> {
+            stack' = rest;
+          },
+          node -> match node {
+            #atom(_) -> {
+              found' = true;
+              stack' = rest;
+            },
+            #atomPayload(_, _) -> {
+              found' = true;
+              stack' = rest;
+            },
+            #anyAtom -> {
+              found' = true;
+              stack' = rest;
+            },
+            #any -> {
+              found' = true;
+              stack' = rest;
+            },
+            #neg(_) -> {
+              found' = true;
+              stack' = rest;
+            },
+            #union(xs) -> {
+              stack' = loop i {
+                initial .s = rest;
+                while i < xs.len;
+                s' = s.push(xs[i] else #outOfBounds -> TypeId(raw: -1));
+              }.s;
+            },
+            #inter(xs) -> {
+              stack' = loop i {
+                initial .s = rest;
+                while i < xs.len;
+                s' = s.push(xs[i] else #outOfBounds -> TypeId(raw: -1));
+              }.s;
+            },
+            #diff(lhs, _) -> {
+              stack' = rest.push(lhs);
+            },
+            _ -> {
+              stack' = rest;
+            },
+          },
+        };
+      },
+    };
+  }.found
+}
+
+/// Iteratively checks whether type [root] in [arena] contains any collection carrier.
+///
+/// Mirrors `type_contains_collection`.
+type_contains_collection(arena: TypeArena, root: TypeId) -> bool {
+  loop {
+    initial stack: [TypeId] = [root];
+    initial visited: Map(int, bool) = Map();
+    initial .found = false;
+    while stack.len > 0 && !found;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, tid) -> if visited.contains(tid.raw) {
+        stack' = rest;
+      } else {
+        visited' = visited.set(tid.raw, true);
+        match arena.nodes[tid.raw] {
+          #outOfBounds -> {
+            stack' = rest;
+          },
+          node -> match node {
+            #array(_, _) -> {
+              found' = true;
+              stack' = rest;
+            },
+            #morphism(_, _, _, _) -> {
+              found' = true;
+              stack' = rest;
+            },
+            #set(_) -> {
+              found' = true;
+              stack' = rest;
+            },
+            #bytes -> {
+              found' = true;
+              stack' = rest;
+            },
+            #range(_, _) -> {
+              found' = true;
+              stack' = rest;
+            },
+            #union(xs) -> {
+              stack' = loop i {
+                initial .s = rest;
+                while i < xs.len;
+                s' = s.push(xs[i] else #outOfBounds -> TypeId(raw: -1));
+              }.s;
+            },
+            #inter(xs) -> {
+              stack' = loop i {
+                initial .s = rest;
+                while i < xs.len;
+                s' = s.push(xs[i] else #outOfBounds -> TypeId(raw: -1));
+              }.s;
+            },
+            #diff(lhs, _) -> {
+              stack' = rest.push(lhs);
+            },
+            _ -> {
+              stack' = rest;
+            },
+          },
+        };
+      },
+    };
+  }.found
+}
+
+/// Collects spans of expressions accepted as built-in collection/remap methods or fields.
+local collect_resolved_builtin_spans(
+  ast: AstArena,
+  typed: PruneTypedView,
+  interner: StringInterner,
+  err_spans: Map((int, int, int), bool),
+) -> Map((int, int, int), bool) {
+  keys = typed.expr_types.keys();
+  loop i {
+    initial .ok_spans: Map((int, int, int), bool) = Map();
+    while i < keys.len;
+    eid = keys[i] else #outOfBounds -> -1;
+    ok_spans' = match arena_expr_span(ast, eid) {
+      #none -> ok_spans,
+      sp -> {
+        sk = span_key(sp);
+        if (typed.remap_plan_exprs.contains(eid) || typed.resolved_builtin_spans.contains(sk))
+          && err_spans.contains(sk) { ok_spans.set(sk, true) } else if err_spans.contains(sk) {
+          hit = match arena_expr(ast, eid) {
+            #methodCall(mc) -> match typed.expr_types.get(mc.receiver) {
+              #notFound -> false,
+              rty -> type_contains_collection(typed.arena, rty)
+                && match interner_resolve(interner, mc.method) {
+                  #none -> false,
+                  nm -> is_builtin_coll_method(nm),
+                },
+            },
+            #field(fl) -> match typed.expr_types.get(fl.receiver) {
+              #notFound -> false,
+              rty -> type_contains_collection(typed.arena, rty)
+                && match interner_resolve(interner, fl.field) {
+                  #none -> false,
+                  nm -> is_builtin_coll_field(nm),
+                },
+            },
+            #safeField(sf) -> match typed.expr_types.get(sf.receiver) {
+              #notFound -> false,
+              rty -> type_contains_collection(typed.arena, rty)
+                && match interner_resolve(interner, sf.field) {
+                  #none -> false,
+                  nm -> is_builtin_coll_field(nm),
+                },
+            },
+            _ -> false,
+          };
+          if hit then ok_spans.set(sk, true) else ok_spans
+        } else { ok_spans }
+      },
+    };
+  }.ok_spans
+}
+
+/// Prunes `#errUnresolvedName` entries that either were accepted as built-in collection/remap ops or lie
+/// strictly inside a dead branch arm pruned by `GuardSelect`.
+///
+/// Mirrors `prune_resolved_builtin_method_errors`.
+prune_resolved_builtin_method_errors(
+  ast: AstArena,
+  typed: PruneTypedView,
+  interner: StringInterner,
+  pruned_dead_exprs: [ExprId],
+  errors: [ResolveError],
+) -> [ResolveError] {
+  if errors.len == 0 { errors } else {
+    dead_spans = loop i {
+      initial .ds: [Span] = [];
+      while i < pruned_dead_exprs.len;
+      eid = pruned_dead_exprs[i] else #outOfBounds -> -1;
+      ds' = match arena_expr_span(ast, eid) { #none -> ds, sp -> ds.push(sp) };
+    }.ds;
+    err_spans = loop i {
+      initial .es: Map((int, int, int), bool) = Map();
+      while i < errors.len;
+      es' = match errors[i] {
+        #outOfBounds -> es,
+        e -> match e { #errUnresolvedName(u) -> es.set(span_key(u.span), true), _ -> es },
+      };
+    }.es;
+    if err_spans.len == 0 { errors } else {
+      ok_spans = collect_resolved_builtin_spans(ast, typed, interner, err_spans);
+      loop i {
+        initial .kept: [ResolveError] = [];
+        while i < errors.len;
+        kept' = match errors[i] {
+          #outOfBounds -> kept,
+          e -> match e {
+            #errUnresolvedName(u) -> {
+              sk = span_key(u.span);
+              excused = ok_spans.contains(sk) || typed.resolved_builtin_spans.contains(sk);
+              in_dead = !excused
+                && loop j {
+                  initial .hit = false;
+                  while j < dead_spans.len && !hit;
+                  ds = dead_spans[j] else #outOfBounds -> span_synthetic();
+                  if span_contains(ds, u.span) {
+                    hit' = true;
+                  };
+                }.hit;
+              if excused || in_dead then kept else kept.push(e)
+            },
+            _ -> kept.push(e),
+          },
+        };
+      }.kept
+    }
+  }
+}
+
+/// Builds a cloned `AstArena` preserving every handle index while replacing each statically decided
+/// `GuardSelect` `#if` with its single live branch so dead arms are never elaborated.
+///
+/// Mirrors `build_pruned_ast_for_elab`.
+build_pruned_ast_for_elab(
+  ast: AstArena,
+  pruned_if_arms: Map(int, bool),
+  known: KnownFacts,
+  typed: PruneTypedView,
+) -> AstArena | #none = build_pruned_ast_for_elab_impl(
+  ast,
+  pruned_if_arms,
+  known,
+  typed.arena,
+  typed.expr_types,
+  type_may_contain_atoms,
+);

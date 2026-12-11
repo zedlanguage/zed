@@ -11,6 +11,8 @@ import span.types.{Span, span_synthetic};
 
 import zir.arr.{OptInt, get_int};
 
+import zir.attached_plans.{builder_extend_static_plans};
+
 import zir.builder.{
   builder_begin_function,
   builder_finish,
@@ -18,6 +20,7 @@ import zir.builder.{
   builder_push_remap_unchecked,
   builder_record_cryptosafe,
   builder_record_intrinsic,
+  builder_record_memoized,
   builder_set_entry,
   builder_set_region_results,
 };
@@ -33,23 +36,25 @@ import zir.builder_emit.{
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
 
+import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
+
 import zir.ir.{zir_const_val, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{ApplyTarget, NodeKind};
 
-import zir.tree_shake.types.{TreeShakeStats};
+import zir.linalg_ad_meta_mod.{builder_copy_linalg_ad_metadata};
 
 import zir.validate.{validate_module};
 
 import stage.p2_core.limits.{StageError};
 
-import stage.residual.{ResidualZir, plan_and_verify_rc};
+import stage.residual.{ResidualZir, downgrade_multi_use_unique_p2, plan_and_verify_rc};
 
 import stage.residual_topo.{module_topo_deps_build, param_specs_for};
 
-import stage.spec_dedup.{CanonicalSpecId, DeduplicatedSpecUnit, canonical_spec_id_key};
+import stage.spec_dedup.{DeduplicatedSpecUnit};
 
 import stage.spec_dedup.emit_copy.{
   CompactEmitter,
@@ -68,22 +73,9 @@ import stage.spec_dedup.hash_plan.{DedupPlan};
 
 import stage.spec_dedup.meta.{SpecDedupInput, remap_and_attach_keypath};
 
-/// Constructs identity [TreeShakeStats] for an emitted deduplicated module.
-local identity_shake_stats(func_count: int) -> TreeShakeStats {
-  remap = loop fid {
-    initial .out: [OptInt] = [];
-    while fid < func_count;
-    out' = out.push(#some(fid));
-  }.out;
-  TreeShakeStats(
-    funcs_before: func_count,
-    funcs_after: func_count,
-    funcs_removed: 0,
-    regions_removed: 0,
-    nodes_removed: 0,
-    func_remap: remap,
-  )
-}
+import stage.spec_dedup.shake.{collect_canonical_to_func, remap_dedup_unit_funcs_p2};
+
+import stage.tree_shake.{identity_tree_shake_stats};
 
 /// Interns a collision-free name `<base>__spec_<attempt>` in [interner0].
 local intern_unique_spec_name(
@@ -269,8 +261,25 @@ local copy_emitter_metadata(em0: CompactEmitter) -> CompactEmitter {
       b' = builder_record_cryptosafe(b, nf);
     };
   }.b;
+  opt_fmap = loop i {
+    initial .out: [OptInt] = [];
+    while i < em0.cand_to_final_fid.len;
+    nf = get_int(em0.cand_to_final_fid, i, -1);
+    out' = out.push(if nf >= 0 then #some(nf) else #none);
+  }.out;
+  b3 = builder_copy_ffi_metadata_from(b2, em0.src, opt_fmap);
+  b4 = loop i {
+    initial .b = b3;
+    while i < em0.src.memoized_funcs.len;
+    fid = get_int(em0.src.memoized_funcs, i, -1);
+    nf = get_int(em0.cand_to_final_fid, fid, -1);
+    if nf >= 0 {
+      b' = builder_record_memoized(b, nf);
+    };
+  }.b;
+  b5 = builder_copy_linalg_ad_metadata(b4, em0.src, em0.cand_to_final_fid);
   em1 = loop i {
-    initial .em = em0 with { builder = b2 };
+    initial .em = em0 with { builder = b5 };
     while i < em.src.remaps.len;
     em' = match em.src.remaps[i] {
       #outOfBounds -> em,
@@ -285,7 +294,7 @@ local copy_emitter_metadata(em0: CompactEmitter) -> CompactEmitter {
       },
     };
   }.em;
-  loop i {
+  em2 = loop i {
     initial .em = em1;
     initial seen: Map(int, bool) = Map();
     while i < em.src.keypaths.len;
@@ -296,19 +305,13 @@ local copy_emitter_metadata(em0: CompactEmitter) -> CompactEmitter {
         #ok((bn, sn1)) -> (em with { builder = bn }, sn1),
       },
     };
-  }.em
+  }.em;
+  em2 with { builder = builder_extend_static_plans(em2.builder, em2.src) }
 }
 
 /// Builds the finalized [DeduplicatedSpecUnit] summary from [plan].
 finalize_dedup_unit(input: SpecDedupInput, plan: DedupPlan) -> DeduplicatedSpecUnit {
-  c2f = loop i {
-    initial .m: Map(int, FuncId) = Map();
-    while i < plan.table.shared_entries.len;
-    m' = match plan.table.shared_entries[i] {
-      #outOfBounds -> m,
-      e -> match e.zir_func { #none -> m, fid -> m.set(canonical_spec_id_key(e.id), fid) },
-    };
-  }.m;
+  c2f = collect_canonical_to_func(plan.table);
   clones_before = input.spec.specs.len;
   shared_after = plan.table.shared_entries.len;
   dups = if clones_before > shared_after then clones_before - shared_after else 0;
@@ -361,12 +364,13 @@ local finish_emitted_residual(
 ) -> #ok((ResidualZir, DeduplicatedSpecUnit, StringInterner)) | #err(StageError) {
   match em_fin.first_err {
     #none -> {
-      final_mod0 = builder_finish(em_fin.builder);
+      final_mod0 = builder_finish(em_fin.builder) with { stream_plans = em_fin.src.stream_plans };
       match validate_module(final_mod0) {
         #err(e) -> #err(#invalidZir(e)),
         #ok -> match plan_and_verify_rc(final_mod0) {
           #err(e) -> #err(#rcPlan(e)),
-          #ok((final_mod, rc_plan)) -> {
+          #ok((final_mod1, rc_plan)) -> {
+            final_mod = downgrade_multi_use_unique_p2(final_mod1);
             res = ResidualZir(
               pre_spec_hash: input.base_residual.pre_spec_hash,
               residual_module: final_mod,
@@ -374,7 +378,7 @@ local finish_emitted_residual(
               side_table: input.base_residual.side_table,
               folded_values: input.base_residual.folded_values,
               pruned_branches: input.base_residual.pruned_branches,
-              tree_shake_stats: identity_shake_stats(final_mod.funcs.len),
+              tree_shake_stats: identity_tree_shake_stats(final_mod),
             );
             #ok((res, finalize_dedup_unit(input, plan), it_out))
           },
@@ -395,7 +399,8 @@ emit_deduplicated_residual(
   interner0: StringInterner,
 ) -> #ok((ResidualZir, DeduplicatedSpecUnit, StringInterner)) | #err(StageError) {
   if plan.shared_reps.len == 0 {
-    #ok((input.base_residual, finalize_dedup_unit(input, plan), interner0))
+    dedup = remap_dedup_unit_funcs_p2(finalize_dedup_unit(input, plan), input.base_residual.tree_shake_stats);
+    #ok((input.base_residual, dedup, interner0))
   } else {
     em0 = CompactEmitter(
       src: cand.module,

@@ -9,7 +9,7 @@ import ds.wto.{WtoElem};
 
 import zir.arr.{get_bool, get_int};
 
-import stage.dag_cycle.{extract_once_cycle_witnesses};
+import stage.dag_cycle.{extract_once_cycle_witnesses, walk_wto_scc_members};
 
 import stage.interleave.{DynamicDemandReq, InterleaveScheduleMetrics};
 
@@ -103,7 +103,11 @@ waiter_drain_poison(
     head' = head + 1;
     if !node_status_is_settled(waiter_get_status(s.status, u.raw)) {
       (s1, deferred) = waiter_settle_inner(s, dag, u, #poisoned, []);
-      q_def = q.concat(deferred);
+      q_def = loop j {
+        initial .qq = q;
+        while j < deferred.len;
+        qq' = qq.push(deferred[j] else #outOfBounds -> CompileNodeId(raw: 0));
+      }.qq;
       outs = compile_dag_outgoing(dag, u);
       step = loop k {
         initial .sc = s1;
@@ -196,12 +200,19 @@ waiter_solve_iterable_members(
     s1 = sched0 with { iterable_sccs_solved = sched0.iterable_sccs_solved + 1, check_executions = chk1 };
     wto = compile_dag_compute_iterable_wto(dag, active);
     ok = on_scc(dag, active, wto);
-    loop k {
-      initial .sc = s1;
-      while k < active.len;
-      m = active[k] else #outOfBounds -> CompileNodeId(raw: 0);
-      sc' = if ok then waiter_settle_node(sc, dag, m, #finalDynamic) else waiter_drain_poison(sc, dag, [m]);
-    }.sc
+    match walk_wto_scc_members(active, wto) {
+      #none -> loop k {
+        initial .sc = s1;
+        while k < active.len;
+        sc' = waiter_drain_poison(sc, dag, [active[k] else #outOfBounds -> CompileNodeId(raw: 0)]);
+      }.sc,
+      ordered -> loop k {
+        initial .sc = s1;
+        while k < ordered.len;
+        (m, _) = ordered[k] else #outOfBounds -> (CompileNodeId(raw: 0), false);
+        sc' = if ok then waiter_settle_node(sc, dag, m, #finalDynamic) else waiter_drain_poison(sc, dag, [m]);
+      }.sc,
+    }
   }
 }
 

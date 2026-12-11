@@ -45,7 +45,7 @@ type ResidualReason = #workLimitExceeded
 /// Outcome of evaluating one PE redex under explicit [StageLimits].
 ///
 /// ## Variants
-/// - [#evaluated]: Folded deterministically to an exact [ConstVal].
+/// - [#evaluated]: Folded deterministically to an exact `ConstVal`.
 /// - [#residualized]: Left residualized for runtime execution.
 type PeEvalOutcome = #evaluated(ConstVal) | #residualized(ResidualReason);
 
@@ -84,11 +84,11 @@ pe_cache_new() -> PeCache = PeCache(entries: Map(), hits: 0, misses: 0);
 /// Small `i64` values write `tag(0) || i64(val)`; big integers write `tag(1) || bytes(signed_le)`.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [n]: Exact integer value.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 hash_int_canonical(h: Hasher, n: int) -> Hasher {
   if int_fits_i64(n) { h.write_tag(0).write_i64(n) } else {
     be = int_to_signed_bytes_be(n);
@@ -97,15 +97,15 @@ hash_int_canonical(h: Hasher, n: int) -> Hasher {
   }
 }
 
-/// Hashes a ZIR [ConstVal] into [h] matching Rust `eval_cache::hash_const_val` bit-for-bit.
+/// Hashes a ZIR `ConstVal` into [h] matching Rust `eval_cache::hash_const_val` bit-for-bit.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [val]: Constant value.
-/// - [interner]: Optional [StringInterner] for canonical atom spelling hashing.
+/// - [interner]: Optional `StringInterner` for canonical atom spelling hashing.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 hash_const_val(h: Hasher, val: ConstVal, interner: StringInterner | #none) -> Hasher {
   match val {
     #unit -> h.write_tag(0),
@@ -130,26 +130,26 @@ hash_const_val(h: Hasher, val: ConstVal, interner: StringInterner | #none) -> Ha
 /// Hashes `(def, optional_name)` matching Rust `eval_cache::hash_def_identity`.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [def]: Definition handle.
 /// - [name]: Optional UTF-8 spelling.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 hash_def_identity(h: Hasher, def: DefId, name: Utf8String | #none) -> Hasher {
   h1 = h.write_u32(def.raw);
   match name { #none -> h1.write_tag(0), s -> h1.write_tag(1).write_str(s) }
 }
 
-/// Hashes an optional [ConstVal] matching Rust `eval_cache::hash_opt_const`.
+/// Hashes an optional `ConstVal` matching Rust `eval_cache::hash_opt_const`.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [val]: Optional constant value.
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 hash_opt_const(h: Hasher, val: ConstVal | #none, interner: StringInterner) -> Hasher {
   match val { #none -> h.write_tag(0), v -> hash_const_val(h.write_tag(1), v, interner) }
 }
@@ -163,7 +163,7 @@ hash_opt_const(h: Hasher, val: ConstVal | #none, interner: StringInterner) -> Ha
 /// - [deps]: Settled direct constant dependencies.
 ///
 /// ## Returns
-/// `Domain::Value` 256-bit [Digest].
+/// `Domain::Value` 256-bit `Digest`.
 pe_cache_key_for_expr(expr: ExprId, deps: [ExprConstDep]) -> Digest {
   h0 = hasher_new(#value).write_u32(expr);
   hf = loop i {
@@ -185,7 +185,7 @@ pe_cache_key_for_expr(expr: ExprId, deps: [ExprConstDep]) -> Digest {
 /// - [interner]: Optional interner for canonical atom spellings.
 ///
 /// ## Returns
-/// 256-bit [Digest].
+/// 256-bit `Digest`.
 pe_cache_key_for_call(callee: DefId, args: [ConstVal], interner: StringInterner | #none) -> Digest {
   h0 = hasher_new(#value).write_tag(0x43).write_u32(callee.raw).write_u64(args.len);
   hf = loop i {
@@ -211,7 +211,7 @@ pe_cache_key_for_call(callee: DefId, args: [ConstVal], interner: StringInterner 
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// 256-bit [Digest].
+/// 256-bit `Digest`.
 pe_cache_key_for_staged_call(
   callee: DefId,
   callee_name: Utf8String | #none,
@@ -247,7 +247,7 @@ pe_cache_key_for_staged_call(
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// 256-bit [Digest].
+/// 256-bit `Digest`.
 pe_cache_key_for_staged_eval(
   expr: ExprId,
   deps: [StagedDepEntry],

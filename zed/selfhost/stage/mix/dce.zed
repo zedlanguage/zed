@@ -24,6 +24,8 @@ import stage.mix.dce_par.{
   par_node_old_branches,
 };
 
+import zir.arr.{OptInt};
+
 import zir.builder.{
   ModuleBuilder,
   builder_begin_function,
@@ -46,6 +48,8 @@ import zir.builder_emit.{
 import zir.error.{ZirError};
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
 
 import zir.interval_set.{emit_test_interval_set};
 
@@ -140,7 +144,17 @@ rebuild_live_module_with_rewrites(
         (ob, nb) = init.roots[i] else #outOfBounds -> (0, 0);
         c' = drain_compactor(c with { stack = c.stack.push(#regionWork(ob, nb, 0)) }, src, live, rewrites);
       }.c;
-      match c_run.first_err { #none -> #ok(builder_finish(c_run.builder)), e -> #err(e) }
+      match c_run.first_err {
+        #none -> {
+          id_remap = loop i {
+            initial .out: [OptInt] = [];
+            while i < src.funcs.len;
+            out' = out.push(#some(i));
+          }.out;
+          #ok(builder_finish(builder_copy_ffi_metadata_from(c_run.builder, src, id_remap)))
+        },
+        e -> #err(e),
+      }
     },
     e -> #err(e),
   }

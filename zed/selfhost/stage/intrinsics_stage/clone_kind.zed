@@ -202,11 +202,15 @@ child_regions_of(module: ZirModule, kind: NodeKind) -> [RegionId] {
 /// Appends [rs] to `module.region_pool` and returns `(updated_module, IdSpan)`.
 local push_region_pool(module: ZirModule, rs: [RegionId]) -> (ZirModule, IdSpan) {
   start = module.region_pool.len;
-  rp1 = module.region_pool.concat(rs);
+  rp1 = loop i {
+    initial .rp = module.region_pool;
+    while i < rs.len;
+    rp' = rp.push(get_int(rs, i, 0));
+  }.rp;
   (module with { region_pool = rp1 }, id_span_new(start, rs.len))
 }
 
-/// Rebuilds a compound [NodeKind] pointing at newly cloned [children] regions.
+/// Rebuilds a compound `NodeKind` pointing at newly cloned [children] regions.
 ///
 /// Mirrors `rebuild_kind_with_children`.
 rebuild_kind_with_children(module: ZirModule, kind: NodeKind, children: [RegionId]) -> (ZirModule, NodeKind) {

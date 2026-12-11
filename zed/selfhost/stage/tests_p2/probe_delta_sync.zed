@@ -1,0 +1,396 @@
+//! Differential probe covering all synced `zed-stage` delta modules (`lib`, `eval_r1_kernel`, `stage_guard`,
+//! `unit_env`, `unit_env_prune`, `unit_env_prune_ast`, `decides_wire`, `decides_wire.register`,
+//! `spec_dedup.shake`, `grammar_mix.scc_heads`, live post-spec `tree_shake`, `intrinsics_stage`, and
+//! `spec.eval_facts`).
+//!
+//! Mirrors: crates/zed-stage/src/lib.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{NodeId};
+
+import ds.wto.{WtoElem};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import num.int.{DEFAULT_POW_MAX_BITS, int_to_zed};
+
+import num.rat.{rat_den, rat_num};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import stage.core_const.{folded_const_edge_fact};
+
+import stage.dag_cycle.{walk_wto_scc_members};
+
+import stage.decides_wire.{TheoriesWireSummary, run_unit_decides};
+
+import stage.decides_wire.register.{e_decides_stage_rejected, register_tautology_law};
+
+import stage.eval_ops.{parse_rat_lit_str};
+
+import stage.eval_r1_kernel.{
+  eval_binary_metered,
+  eval_prelude_metered,
+  eval_surface_eq_kernel,
+  eval_unary_metered,
+  synthetic_builtin_atoms,
+};
+
+import stage.eval_r1_table.{pure_fn_table_new};
+
+import stage.fact_wave.{FactWaveInput};
+
+import stage.grammar_mix.scc_heads.{compute_scc_heads};
+
+import stage.lib.{classify_binding_times, stage_default_limits, stage_lib_smoke};
+
+import stage.mix.eval_cast_const.{try_eval_cast_or_str_ext};
+
+import stage.p2_core.ast_util.{stage_resolved_view_empty};
+
+import stage.p2_core.check_types.{known_facts_new, termination_table_empty};
+
+import stage.p2_core.dag_types.{
+  CheckDeclNode,
+  CompileNodeId,
+  GuardSelectNode,
+  compile_dag_add_edge,
+  compile_dag_add_node,
+  compile_dag_new,
+};
+
+import stage.p2_core.limits.{stage_limits_default};
+
+import stage.pipeline.{pipeline_empty_known, run_staged_pipeline_full};
+
+import stage.pipeline.settle.{mix_can_rebuild, solve_sig_iterable_scc_order};
+
+import stage.spec.eval_facts.{builtin_call_effects};
+
+import stage.spec_dedup.{deduplicated_spec_unit_empty};
+
+import stage.spec_dedup.shake.{shake_deduplicated_residual_p2};
+
+import stage.stage_guard.{
+  apply_guard_decision,
+  check_stage_limit_errors,
+  compute_guard_feeders,
+  guard_apply_state_new,
+  limit_err_from_reason,
+};
+
+import stage.unit_env.{
+  collect_fuel_impure_fids,
+  collect_settled_fn_consts,
+  elaborate_and_fold,
+  fn_return_ctx,
+  seed_unit_headers,
+};
+
+import stage.unit_env_prune.{
+  block_stmt_is_nonstatic,
+  build_pruned_ast_for_elab,
+  prune_resolved_builtin_method_errors,
+  prune_typed_view_new,
+  type_contains_collection,
+  type_may_contain_atoms,
+};
+
+import syntax.ast.{arena_new};
+
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
+
+import types.arena_intern as ty_arena;
+
+import types.arena_node.{TypeId};
+
+import verify.proof_kernel.context.{law_context_new};
+
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.intrinsics_tiers.{cpu_tier_baseline};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_plan.{ZirGraph, ZirNode, ZirRegion};
+
+/// Appends every element of [src] onto [dst] iteratively via in-place pushes.
+local append_ints(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Probes `lib`, `eval_r1_kernel`, `eval_ops.parse_rat_lit_str`, `eval_cast_const`, `core_const`, and
+/// `spec.eval_facts`.
+probe_delta_lib_and_eval() -> [int] {
+  lims = stage_default_limits();
+  g = ZirGraph(
+    regions: [
+      ZirRegion(
+        nodes: [
+          ZirNode(op: #constI64(2), inputs: []),
+          ZirNode(op: #constI64(3), inputs: []),
+          ZirNode(op: #addI64, inputs: [0, 1]),
+        ],
+        result: #some(2),
+      ),
+    ],
+  );
+  bt_cnt = match classify_binding_times(g, lims) {
+    #err(_) -> -1,
+    #ok(ts) -> if ts.len == 3 && (ts[2] else #outOfBounds -> #dynamicBt) == #staticBt then 3 else 0,
+  };
+  atoms = synthetic_builtin_atoms();
+  k_add = match eval_binary_metered(#add, #int(19), #int(23), atoms, lims, DEFAULT_POW_MAX_BITS) {
+    #ok(#int(n)) -> n,
+    _ -> -1,
+  };
+  k_neg = match eval_unary_metered(#neg, #int(7), atoms, lims) { #ok(#int(n)) -> n, _ -> 0 };
+  k_prel = match eval_prelude_metered("abs", [#int(-9)], #none, atoms, lims, DEFAULT_POW_MAX_BITS) {
+    #ok(#int(n)) -> n,
+    _ -> -1,
+  };
+  k_eq = if eval_surface_eq_kernel(#int(5), #int(5)) then 1 else 0;
+  rat_ok = match parse_rat_lit_str("-1.25r") {
+    #none -> 0,
+    r -> if int_to_zed(rat_num(r)) == -5 && int_to_zed(rat_den(r)) == 4 then 1 else 0,
+  };
+  cast_ok = match try_eval_cast_or_str_ext(#castToInt, [#str("42")], 1024) {
+    #evaluated(#int(42), _, _) -> 1,
+    _ -> 0,
+  };
+  ef = folded_const_edge_fact(#int(7), #some(edge_fact_typed(#int)));
+  ef_ok = match ef.ty { #int -> 1, _ -> 0 };
+  wb = builtin_call_effects("writeBytes");
+  rb = builtin_call_effects("readFileBytes");
+  io_ok = if wb.writes_external && !wb.reads_external && rb.reads_external && !rb.writes_external { 1 } else {
+    0
+  };
+  smoke_ok = if stage_lib_smoke() > 0 then 1 else 0;
+  [bt_cnt, k_add, k_neg, k_prel, k_eq, rat_ok, cast_ok, ef_ok, io_ok, smoke_ok]
+}
+
+/// Probes `stage_guard`, `unit_env`, `unit_env_prune` (`unit_env_prune_ast`), `dag_cycle`, and `settle`.
+probe_delta_guard_and_unit_env() -> [int] {
+  sp = span_synthetic();
+  d0 = compile_dag_new();
+  (d1, n0) = compile_dag_add_node(d0, #checkDecl(CheckDeclNode(decl: 0, def: #some(DefId(raw: 1)))), "a", sp);
+  (d2, n1) = compile_dag_add_node(
+    d1,
+    #guardSelect(GuardSelectNode(decl: 0, if_expr: 0, then_node: #none, else_node: #none)),
+    "g",
+    sp,
+  );
+  d3 = compile_dag_add_edge(d2, n0, n1, #peOutcome);
+  feeders = compute_guard_feeders(d3);
+  f0 = if feeders[0] else #outOfBounds -> false then 1 else 0;
+  lim_hit = match check_stage_limit_errors(d3, #none, [(n0, #workLimitExceeded(5))], [n1]) {
+    #err(#workLimitExceeded(5)) -> 1,
+    _ -> 0,
+  };
+  err_ok = match limit_err_from_reason(#memoryLimitExceeded, stage_limits_default()) {
+    #memoryLimitExceeded(_) -> 1,
+    _ -> 0,
+  };
+  gs0 = guard_apply_state_new(TypeId(raw: 0));
+  (gs1, po) = apply_guard_decision(gs0, arena_new(), 0, #none, #none, #takeThen);
+  gd_ok = match po { #prunedArms(_) -> if gs1.diags.len == 0 then 1 else 0, _ -> 0 };
+  wto_elems: [WtoElem] = [#vertex(NodeId(raw: 0)), #vertex(NodeId(raw: 1))];
+  wto_len = match walk_wto_scc_members([n0, n1], wto_elems) { #none -> -1, xs -> xs.len };
+  (_, ord_opt) = solve_sig_iterable_scc_order(d3, [n0, n1], wto_elems);
+  ord_ok = match ord_opt { #none -> 0, xs -> xs.len };
+  ast0 = arena_new();
+  hdrs = seed_unit_headers(ast0, [], stage_resolved_view_empty());
+  _ = fn_return_ctx(ast0, 0);
+  _ = collect_settled_fn_consts(known_facts_new(), Map(), Map());
+  _ = collect_fuel_impure_fids(termination_table_empty(), Map());
+  _ = block_stmt_is_nonstatic(ast0, 0, true);
+  ty_a = ty_arena.arena_new();
+  pv = prune_typed_view_new(ty_a);
+  _ = type_may_contain_atoms(ty_a, TypeId(raw: 0));
+  _ = type_contains_collection(ty_a, TypeId(raw: 0));
+  _ = prune_resolved_builtin_method_errors(ast0, pv, interner_new(), [], []);
+  _ = match build_pruned_ast_for_elab(ast0, Map(), known_facts_new(), pv) { #none -> 0, _ -> 1 };
+  elab_ok = match elaborate_and_fold(
+    ast0,
+    builder_finish(builder_new()),
+    Map(),
+    known_facts_new(),
+    Map(),
+    Map(),
+    termination_table_empty(),
+    pv,
+    stage_limits_default(),
+    interner_new(),
+  ) {
+    #ok(_) -> 1,
+    #err(_) -> 0,
+  };
+  [f0, lim_hit, err_ok, gd_ok, wto_len, ord_ok, hdrs.order.len, elab_ok]
+}
+
+/// Builds a 2-function ZIR module (`entry` with `target::has_intrinsic` + unreachable `dead_helper`).
+local build_tree_shake_intr_probe_mod() -> (ZirModule, StringInterner) {
+  sp = span_synthetic();
+  (it1, f_main) = interner_intern(interner_new(), "entry_fn");
+  (it2, f_dead) = interner_intern(it1, "dead_helper");
+  b0 = builder_new();
+  m = match builder_begin_function(b0, f_main, [], true, sp) {
+    #err(_) -> builder_finish(b0),
+    (b1, fid, body, _) -> {
+      b2 = builder_set_entry(b1, fid);
+      b3 = match builder_emit_prim(
+        b2,
+        body,
+        #targetHasIntrinsic(#bitPopcount),
+        [],
+        edge_fact_typed(#bool),
+        sp,
+      ) {
+        #err(_) -> b2,
+        (b2a, _, qv) -> match builder_set_region_results(b2a, body, [qv]) { #err(_) -> b2a, bn -> bn },
+      };
+      match builder_begin_function(b3, f_dead, [], false, sp) {
+        #err(_) -> builder_finish(b3),
+        (b4, _, dbody, _) -> match builder_emit_const(b4, dbody, #int(99), edge_fact_typed(#int), sp) {
+          #err(_) -> builder_finish(b4),
+          (b5, _, dv) -> builder_finish(
+            match builder_set_region_results(b5, dbody, [dv]) { #err(_) -> b5, bn -> bn },
+          ),
+        },
+      }
+    },
+  };
+  (m, it2)
+}
+
+/// Probes `grammar_mix.scc_heads.compute_scc_heads` on a parsed left-recursive grammar.
+local probe_delta_grammar_heads() -> int {
+  g_src = "type Num = Utf8String matching grammar { digit+ };\n"
+    ++ "struct A0 grammar { \"k0\" \":\" n: Num }\n"
+    ++ "type E0 = S0 | A0;\n"
+    ++ "struct S0 grammar { lhs: E0 \"+\" rhs: Num }\n";
+  match parse_user_grammar_spec(g_src) {
+    #lex(_) -> -1,
+    #unexpectedToken(_) -> -1,
+    #invalidString(_) -> -1,
+    #invalidFacet(_) -> -1,
+    #emptySpec -> -1,
+    spec -> match verify_user_grammar(spec) {
+      GrammarVerifyReport(
+        mode:,
+        rules:,
+        expr_nullable:,
+        expr_first:,
+        expr_continue:,
+        lr_scc_of_rule:,
+        left_recursive_sccs:,
+        constraints:,
+      ) -> {
+        rep = GrammarVerifyReport(
+          mode:,
+          rules:,
+          expr_nullable:,
+          expr_first:,
+          expr_continue:,
+          lr_scc_of_rule:,
+          left_recursive_sccs:,
+          constraints:,
+        );
+        (_, cnt) = compute_scc_heads(spec, rep, [2, 3]);
+        cnt
+      },
+      _ -> -1,
+    },
+  }
+}
+
+/// Probes `decides_wire`, `decides_wire.register`, `spec_dedup.shake`, `grammar_mix.scc_heads`, and live
+/// post-specialization `tree_shake` + `intrinsics_stage` inside `run_staged_pipeline_full`.
+probe_delta_decides_shake_and_intrinsics() -> [int] {
+  (mod_i, it0) = build_tree_shake_intr_probe_mod();
+  can_rb = if mix_can_rebuild(mod_i) then 1 else 0;
+  tier = cpu_tier_baseline(#x86_64);
+  pipe_res = run_staged_pipeline_full(
+    arena_new(),
+    [],
+    stage_resolved_view_empty(),
+    Map(),
+    compile_dag_new(),
+    mod_i,
+    Map(),
+    pure_fn_table_new(),
+    pipeline_empty_known(),
+    termination_table_empty(),
+    FactWaveInput(seeds: [], live_edges: [], upstream_pruned_edges: 0, guards: []),
+    [tier],
+    #none,
+    #none,
+    it0,
+    stage_limits_default(),
+  );
+  (removed_fns, pruned_q, intr_ok, shake_fn_ok) = match pipe_res {
+    #err(_) -> (-1, -1, 0, 0),
+    #ok((sum, _)) -> {
+      (rem, sh_ok) = match sum.residual {
+        #none -> (-1, 0),
+        r -> (
+          r.tree_shake_stats.funcs_removed,
+          match shake_deduplicated_residual_p2(r, deduplicated_spec_unit_empty()) {
+            #ok(_) -> 1,
+            #err(_) -> 0,
+          },
+        ),
+      };
+      pq = match sum.staging.intrinsic_report { #none -> -1, ir -> ir.pruned_queries };
+      (rem, pq, 1, sh_ok)
+    },
+  };
+  (dec_opt, dec_ds, _) = run_unit_decides(
+    #none,
+    0,
+    0,
+    digest_zero(),
+    Map(),
+    termination_table_empty(),
+    it0,
+    stage_limits_default(),
+  );
+  dec_fast = match dec_opt { #none -> if dec_ds.len == 0 then 1 else 0, _ -> 0 };
+  (_, _, taut_opt) = register_tautology_law(law_context_new(), it0);
+  taut_ok = match taut_opt { #none -> 0, _ -> 1 };
+  err_code_ok = if e_decides_stage_rejected() == "E_DECIDES_STAGE_REJECTED" then 1 else 0;
+  _ = TheoriesWireSummary(
+    theories: [],
+    expanded_by_id: Map(),
+    decides_decls: [],
+    chains: [],
+    reflect_goals: [],
+    models: [],
+  );
+  heads_n = probe_delta_grammar_heads();
+  [can_rb, removed_fns, pruned_q, intr_ok, dec_fast, taut_ok, err_code_ok, heads_n, shake_fn_ok]
+}
+
+/// Runs every delta-sync probe and returns the concatenated deterministic integer observation vector.
+probe_delta_sync_all() -> [int] {
+  p0 = probe_delta_lib_and_eval();
+  p1 = append_ints(p0, probe_delta_guard_and_unit_env());
+  append_ints(p1, probe_delta_decides_shake_and_intrinsics())
+}

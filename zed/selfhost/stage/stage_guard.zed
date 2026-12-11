@@ -1,0 +1,255 @@
+//! Fail-closed stage limit propagation, `O(V + E)` DAG reachability queries (`compute_guard_feeders`,
+//! `check_stage_limit_errors`), blocked-check diagnostics, and `GuardDecision` application.
+//!
+//! Mirrors: crates/zed-stage/src/stage_guard.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.model.{DiagDoc, diag_error};
+
+import ds.id as dsid;
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import stage.eval_cache.{ResidualReason};
+
+import stage.p2_core.dag_types.{
+  CompileDag,
+  CompileNodeId,
+  DagEdge,
+  compile_dag_incoming,
+  compile_dag_len,
+  compile_dag_node,
+};
+
+import stage.p2_core.limits.{StageError, StageLimits};
+
+import stage.pe_barrier.{PeOutcome, PePrunedArms};
+
+import syntax.ast.{AstArena, arena_expr_span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeId};
+
+import zir.arr.{get_bool};
+
+/// Permanent diagnostic code emitted when a check frontier blocks on an unresolved PE dependency.
+e_stage_blocked_check() -> Utf8String = "E_STAGE_BLOCKED_CHECK";
+
+/// Single `(DefId, TypeId)` occurrence narrowing recorded for an `if` branch arm.
+struct ArmNarrowing { def_id: DefId, ty: TypeId }
+
+/// Static guard evaluation decision mirroring `zed_check::cone::GuardDecision`.
+///
+/// ## Variants
+/// - [#takeThen]: Condition proved statically `true`; prune `else` arm.
+/// - [#takeElse]: Condition proved statically `false`; prune `then` arm.
+/// - [#bothLive]: Condition remains dynamic; attach branch narrowings.
+/// - [#blocked]: Condition depends on an unsettled PE barrier; fail closed.
+type GuardDecision = #takeThen | #takeElse | #bothLive([ArmNarrowing], [ArmNarrowing]) | #blocked([DefId]);
+
+/// Accumulated guard-application state threaded purely through [apply_guard_decision].
+struct GuardApplyState {
+  diags: [DiagDoc],
+  arm_narrowings: Map(int, [ArmNarrowing]),
+  arm_results: Map(int, [TypeId]),
+  unit_ty: TypeId,
+}
+
+/// Creates an empty [GuardApplyState] parameterized by `unit_ty`.
+guard_apply_state_new(unit_ty: TypeId) -> GuardApplyState = GuardApplyState(
+  diags: [],
+  arm_narrowings: Map(),
+  arm_results: Map(),
+  unit_ty:,
+);
+
+/// Emits a hard `E_STAGE_BLOCKED_CHECK` diagnostic when a check frontier remained blocked on an unresolved
+/// compile-time PE dependency (fail-closed: never fall back to `never`).
+///
+/// Mirrors `emit_blocked_check_diag`.
+emit_blocked_check_diag(diags: [DiagDoc], ast: AstArena, expr: ExprId) -> [DiagDoc] {
+  sp = match arena_expr_span(ast, expr) { #none -> span_synthetic(), s -> s };
+  msg = "type check blocked on unresolved compile-time dependency";
+  diags.push(diag_error(e_stage_blocked_check(), sp, msg))
+}
+
+/// Converts a resource-limit `ResidualReason` into its fail-closed `StageError`.
+///
+/// Mirrors `limit_err_from_reason`.
+limit_err_from_reason(reason: ResidualReason, limits: StageLimits) -> StageError | #none = match reason {
+  #workLimitExceeded -> #workLimitExceeded(limits.work_limit),
+  #memoryLimitExceeded -> #memoryLimitExceeded(limits.mem_limit_bytes),
+  #impure -> #none,
+  #nonStaticOperand -> #none,
+  #runtimeFailure -> #none,
+};
+
+/// Computes in `O(V + E)` (reverse BFS) the boolean mask of nodes that reach any `#guardSelect` node or
+/// `#peOutcome` edge along a non-empty outgoing path, so a resource limit at any marked node fails closed
+/// instead of altering dead-arm pruning.
+///
+/// Mirrors `compute_guard_feeders`.
+compute_guard_feeders(dag: CompileDag) -> [bool] {
+  n = compile_dag_len(dag);
+  seeded = loop i {
+    initial .feeds = dsid.fill_bools(n, false);
+    initial .q: [CompileNodeId] = [];
+    while i < n;
+    v = CompileNodeId(raw: i);
+    is_guard = match compile_dag_node(dag, v) {
+      #none -> false,
+      nd -> match nd.kind { #guardSelect(_) -> true, _ -> false },
+    };
+    inc = compile_dag_incoming(dag, v);
+    step = loop k {
+      initial .fs = feeds;
+      initial .qq = q;
+      while k < inc.len;
+      e = inc[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+      pred = e.target;
+      is_pe_out = match e.kind { #peOutcome -> true, _ -> false };
+      if (is_guard || is_pe_out) && pred.raw >= 0 && pred.raw < n && !get_bool(fs, pred.raw, true) {
+        fs' = dsid.set_bool(fs, pred.raw, true);
+        qq' = qq.push(pred);
+      };
+    };
+    feeds' = step.fs;
+    q' = step.qq;
+  };
+  loop {
+    initial head = 0;
+    initial q = seeded.q;
+    initial .feeds = seeded.feeds;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> CompileNodeId(raw: -1);
+    head' = head + 1;
+    inc = compile_dag_incoming(dag, u);
+    step = loop k {
+      initial .fs = feeds;
+      initial .qq = q;
+      while k < inc.len;
+      e = inc[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+      pred = e.target;
+      if pred.raw >= 0 && pred.raw < n && !get_bool(fs, pred.raw, true) {
+        fs' = dsid.set_bool(fs, pred.raw, true);
+        qq' = qq.push(pred);
+      };
+    };
+    feeds' = step.fs;
+    q' = step.qq;
+  }.feeds
+}
+
+/// Checks in `O(V + E)` total whether a fatal or error-reaching deferred stage limit was tripped (single
+/// reverse BFS from [errored_nodes]).
+///
+/// Mirrors `check_stage_limit_errors`.
+check_stage_limit_errors(
+  dag: CompileDag,
+  limit_error: StageError | #none,
+  deferred: [(CompileNodeId, StageError)],
+  errored_nodes: [CompileNodeId],
+) -> #ok | #err(StageError) {
+  match limit_error {
+    #none -> if deferred.len == 0 || errored_nodes.len == 0 { #ok } else {
+      n = compile_dag_len(dag);
+      seeded = loop i {
+        initial .reaches = dsid.fill_bools(n, false);
+        initial .q: [CompileNodeId] = [];
+        while i < errored_nodes.len;
+        e_id = errored_nodes[i] else #outOfBounds -> CompileNodeId(raw: -1);
+        inc = compile_dag_incoming(dag, e_id);
+        step = loop k {
+          initial .rs = reaches;
+          initial .qq = q;
+          while k < inc.len;
+          edge = inc[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+          pred = edge.target;
+          if pred.raw >= 0 && pred.raw < n && !get_bool(rs, pred.raw, true) {
+            rs' = dsid.set_bool(rs, pred.raw, true);
+            qq' = qq.push(pred);
+          };
+        };
+        reaches' = step.rs;
+        q' = step.qq;
+      };
+      reaches = loop {
+        initial head = 0;
+        initial q = seeded.q;
+        initial .rs = seeded.reaches;
+        while head < q.len;
+        u = q[head] else #outOfBounds -> CompileNodeId(raw: -1);
+        head' = head + 1;
+        inc = compile_dag_incoming(dag, u);
+        step = loop k {
+          initial .r2 = rs;
+          initial .qq = q;
+          while k < inc.len;
+          edge = inc[k] else #outOfBounds -> DagEdge(target: CompileNodeId(raw: -1), kind: #hardDep);
+          pred = edge.target;
+          if pred.raw >= 0 && pred.raw < n && !get_bool(r2, pred.raw, true) {
+            r2' = dsid.set_bool(r2, pred.raw, true);
+            qq' = qq.push(pred);
+          };
+        };
+        rs' = step.r2;
+        q' = step.qq;
+      }.rs;
+      loop i {
+        initial .res: #ok | #err(StageError) = #ok;
+        while i < deferred.len && match res { #ok -> true, #err(_) -> false };
+        res' = match deferred[i] {
+          #outOfBounds -> res,
+          (nid, err) -> if get_bool(reaches, nid.raw, false) then #err(err) else res,
+        };
+      }.res
+    },
+    err -> #err(err),
+  }
+}
+
+/// Appends [ty] onto the `arm_results` entry for [if_expr] in [st].
+local push_arm_result(st: GuardApplyState, if_expr: ExprId, ty: TypeId) -> GuardApplyState {
+  empty_ts: [TypeId] = [];
+  cur = st.arm_results.get(if_expr) else #notFound -> empty_ts;
+  st with { arm_results = st.arm_results.set(if_expr, cur.push(ty)) }
+}
+
+/// Applies a [GuardDecision] to branch narrowings/results and returns `(updated_state, PeOutcome)`, failing
+/// closed on `#blocked`.
+///
+/// Mirrors `apply_guard_decision`.
+apply_guard_decision(
+  st0: GuardApplyState,
+  ast: AstArena,
+  if_expr: ExprId,
+  then_node: CompileNodeId | #none,
+  else_node: CompileNodeId | #none,
+  decision: GuardDecision,
+) -> (GuardApplyState, PeOutcome) {
+  match decision {
+    #takeThen -> {
+      pruned: [CompileNodeId] = match else_node { #none -> [], en -> [en] };
+      (st0, #prunedArms(PePrunedArms(value: #bool(true), pruned:)))
+    },
+    #takeElse -> {
+      st1 = match else_node { #none -> push_arm_result(st0, if_expr, st0.unit_ty), _ -> st0 };
+      pruned: [CompileNodeId] = match then_node { #none -> [], tn -> [tn] };
+      (st1, #prunedArms(PePrunedArms(value: #bool(false), pruned:)))
+    },
+    #bothLive(then_narrowed, else_narrowed) -> {
+      st1 = match then_node {
+        #none -> st0,
+        tn -> st0 with { arm_narrowings = st0.arm_narrowings.set(tn.raw, then_narrowed) },
+      };
+      st2 = match else_node {
+        #none -> push_arm_result(st1, if_expr, st1.unit_ty),
+        en -> st1 with { arm_narrowings = st1.arm_narrowings.set(en.raw, else_narrowed) },
+      };
+      (st2, #residualized)
+    },
+    #blocked(_) -> (st0 with { diags = emit_blocked_check_diag(st0.diags, ast, if_expr) }, #poisoned),
+  }
+}

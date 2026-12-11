@@ -2,8 +2,7 @@
 //! `pe_barrier`, `interleave`, `fact_wave`, `eval_*`, `residual*`, `pipeline*`, `spec*`, `spec_dedup*`,
 //! `rec_effects*`, `intrinsics_stage*`, `decides*`).
 //!
-//! Kept strictly separate from `stage/lib.zed` (owned by Part 1) so Part 1 and Part 2 merge cleanly with zero
-//! conflicts and zero ambient host capabilities (`PortCaps = []`).
+//! Mirrors: crates/zed-stage/src/lib.rs (Part 2 umbrella re-export surface).
 
 import stage.dag_cycle.{extract_once_cycle_witnesses};
 

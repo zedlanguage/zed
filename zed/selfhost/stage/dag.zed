@@ -335,8 +335,10 @@ local comp_all_iterable(dag: CompileDag, comp: [NodeId], def_nd: CompileNode) ->
   }.all_it
 }
 
-/// Computes Bourdoncle Weak Topological Ordering for a purely iterable SCC's [members] in $O(|V| + |E|)$.
-compile_dag_compute_iterable_wto(dag: CompileDag, members: [CompileNodeId]) -> [WtoElem] {
+/// Builds the local `0..<members.len` CSR `DiGraph` induced by [members] in $O(|V| + |E|)$.
+///
+/// Mirrors `CompileDag::build_iterable_subgraph`.
+compile_dag_build_iterable_subgraph(dag: CompileDag, members: [CompileNodeId]) -> DiGraph {
   local_idx = loop i {
     initial .mp: Map(int, int) = Map();
     while i < members.len;
@@ -357,5 +359,10 @@ compile_dag_compute_iterable_wto(dag: CompileDag, members: [CompileNodeId]) -> [
       };
     }.b2;
   }.b;
-  bourdoncle_wto_all(digraph_builder_build(b_end))
+  digraph_builder_build(b_end)
 }
+
+/// Computes Bourdoncle Weak Topological Ordering for a purely iterable SCC's [members] in $O(|V| + |E|)$.
+compile_dag_compute_iterable_wto(dag: CompileDag, members: [CompileNodeId]) -> [WtoElem] = bourdoncle_wto_all(
+  compile_dag_build_iterable_subgraph(dag, members),
+);

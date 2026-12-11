@@ -150,7 +150,7 @@ local step_affine_op(op: AffOp, vals: [AffVal]) -> #ok([AffVal]) | #err {
   }
 }
 
-/// Converts a raw [AffVal] into a canonical strictly-ascending [AffineMeasure].
+/// Converts a raw [AffVal] into a canonical strictly-ascending `AffineMeasure`.
 local finalize_affine_val(fin: AffVal) -> AffineMeasure {
   hs = loop i {
     initial .out: [HeapItem] = [];
@@ -171,7 +171,7 @@ local finalize_affine_val(fin: AffVal) -> AffineMeasure {
   AffineMeasure(terms:, constant: fin.constant)
 }
 
-/// Iteratively extracts a canonical [AffineMeasure] over [param_names] from an explicit `@measure(e)`
+/// Iteratively extracts a canonical `AffineMeasure` over [param_names] from an explicit `@measure(e)`
 /// expression [root], returning `#none` for non-linear, division, or unbound-variable expressions.
 ///
 /// Mirrors `crates/zed-stage/src/rec_effects_affine.rs::extract_affine_measure`.
@@ -184,7 +184,7 @@ local finalize_affine_val(fin: AffVal) -> AffineMeasure {
 /// - [is_method]: `true` when `this` binds to parameter slot `0`.
 ///
 /// ## Returns
-/// Canonical strictly-ascending [AffineMeasure] or `#none`.
+/// Canonical strictly-ascending `AffineMeasure` or `#none`.
 extract_affine_measure(
   ast: AstArena,
   interner: StringInterner,

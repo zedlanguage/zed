@@ -1,5 +1,6 @@
 //! End-to-end interleaved `Check <-> PE` compilation driver coordinating [CompileDag], `PeBarrierScheduler`,
-//! `eval_r1`, `ResidualZir`, `Spec`, `SpecDedup`, `FactWave`, and `RecEffects` (`design/05-02 §2.1–§2.10`).
+//! `eval_r1`, `ResidualZir`, `Spec`, `SpecDedup`, `TreeShake`, `IntrinsicsStage`, `FactWave`, `RecEffects`,
+//! and `DecidesWire` (`design/05-02 §2.1–§2.10`).
 //!
 //! Mirrors: crates/zed-stage/src/pipeline.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
@@ -13,7 +14,9 @@ import resolve.model.{DefId};
 
 import syntax.ast.{AstArena};
 
-import syntax.ast.ids.{DeclId, ExprId};
+import syntax.ast.ids.{DeclId};
+
+import zir.intrinsics_tiers.{CpuTierSpec};
 
 import zir.ir.{ZirModule};
 
@@ -21,7 +24,13 @@ import zir.ir_ids.{FuncId};
 
 import zir.ir_ops.{ConstVal};
 
-import stage.eval_cache.{PeCache, pe_cache_new};
+import zir.tree_shake.types.{TreeShakeRoots};
+
+import stage.dag_cycle.{walk_wto_scc_members};
+
+import stage.decides_wire.{TheoriesWireSummary};
+
+import stage.eval_cache.{pe_cache_new};
 
 import stage.eval_r1_table.{PureFnTable};
 
@@ -31,9 +40,11 @@ import stage.fact_wave.solve.{run_fact_waves};
 
 import stage.interleave.residual_query.{CallableResidualView};
 
+import stage.intrinsics_stage.{IntrinsicStageReport};
+
 import stage.p2_core.ast_util.{StageResolvedView};
 
-import stage.p2_core.check_types.{KnownFacts, TerminationTable, known_facts_new};
+import stage.p2_core.check_types.{ExternalEffects, KnownFacts, TerminationTable, known_facts_new};
 
 import stage.p2_core.dag_types.{CompileDag};
 
@@ -48,14 +59,16 @@ import stage.pipeline.settle.{
   is_settle_budget_limit,
   map_fact_wave_error,
   production_staging_default,
+  settle_apply_intrinsics,
   settle_attach_facts_and_views,
+  settle_run_decides,
 };
 
 import stage.pipeline_pe.{run_unit_specialization};
 
 import stage.rec_effects_pub.zir_reverify.{RecEffectsTable, rec_effects_table_empty};
 
-import stage.residual.{ResidualZir, build_residual_zir_with_limits_and_impure};
+import stage.residual.{ResidualZir, build_residual_zir_with_limits_and_impure, shake_residual_zir_p2};
 
 import stage.spec.{SpecializedUnit};
 
@@ -82,11 +95,17 @@ struct StagedUnitSummary {
   diags: [DiagDoc],
 }
 
-/// Runs the zero-duplication `PeBarrierScheduler`, residual ZIR folding, call-site polyvariant
-/// specialization, Level-2 canonical deduplication, quiescent fact waves, and `::residual` auditing over a
-/// checked unit.
-///
-/// Runs residualization and Level-2 deduplication when a pre-specialization ZIR module is provided.
+/// Appends diagnostic list [src] onto [dst] iteratively via in-place `RC=1` pushes.
+local append_diags(dst: [DiagDoc], src: [DiagDoc]) -> [DiagDoc] {
+  loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = match src[i] { #outOfBounds -> out, d -> out.push(d) };
+  }.out
+}
+
+/// Runs residualization, Level-2 deduplication, mandatory post-specialization IR tree shaking, and
+/// `intrinsics_stage` single-target / multi-tier specialization when `pre_spec_opt` is provided.
 local build_and_dedup_residual(
   pre_spec_opt: ZirModule | #none,
   func_ids: Map(int, FuncId),
@@ -94,12 +113,15 @@ local build_and_dedup_residual(
   ast: AstArena,
   top_decls: [DeclId],
   resolved: StageResolvedView,
+  cpu_tiers: [CpuTierSpec],
+  explicit_roots: TreeShakeRoots | #none,
   interner0: StringInterner,
   limits: StageLimits,
-) -> #ok((ResidualZir | #none, DeduplicatedSpecUnit, StringInterner)) | #err(StageError) {
+) -> #ok((ResidualZir | #none, DeduplicatedSpecUnit, IntrinsicStageReport | #none, StringInterner))
+  | #err(StageError) {
   settled_consts: Map(int, ConstVal) = Map();
   match pre_spec_opt {
-    #none -> #ok((#none, deduplicated_spec_unit_empty(), interner0)),
+    #none -> #ok((#none, deduplicated_spec_unit_empty(), #none, interner0)),
     pre_spec -> match build_residual_zir_with_limits_and_impure(
       pre_spec,
       settled_consts,
@@ -108,31 +130,44 @@ local build_and_dedup_residual(
       limits,
     ) {
       #err(e) -> #err(e),
-      #ok(base_res) -> if spec.specs.len == 0 {
-        #ok((base_res, deduplicated_spec_unit_empty(), interner0))
-      } else {
-        d_in = SpecDedupInput(
-          pre_spec:,
-          func_ids:,
-          base_residual: base_res,
-          spec:,
-          ast:,
-          top_decls:,
-          resolved:,
-          settled_fn_consts: settled_consts,
-          extra_impure: [],
-          fuel_limits: Map(),
-        );
-        match deduplicate_specializations(d_in, limits, interner0) {
+      #ok(base_res) -> {
+        dedup_res: #ok((ResidualZir, DeduplicatedSpecUnit, StringInterner))
+          | #err(StageError) = if spec.specs.len == 0 {
+          #ok((base_res, deduplicated_spec_unit_empty(), interner0))
+        } else {
+          d_in = SpecDedupInput(
+            pre_spec:,
+            func_ids:,
+            base_residual: base_res,
+            spec:,
+            ast:,
+            top_decls:,
+            resolved:,
+            settled_fn_consts: settled_consts,
+            extra_impure: [],
+            fuel_limits: Map(),
+          );
+          deduplicate_specializations(d_in, limits, interner0)
+        };
+        match dedup_res {
           #err(e) -> #err(e),
-          #ok((new_res, dedup, it1)) -> #ok((new_res, dedup, it1)),
+          #ok((res1, dedup, it1)) -> match settle_apply_intrinsics(res1, cpu_tiers, it1) {
+            #err(e) -> #err(e),
+            #ok((res2, intr_rep, it2)) -> match explicit_roots {
+              #none -> #ok((res2, dedup, intr_rep, it2)),
+              roots -> match shake_residual_zir_p2(res2, roots) {
+                #err(e) -> #err(e),
+                #ok((res3, _)) -> #ok((res3, dedup, intr_rep, it2)),
+              },
+            },
+          },
         }
       },
     },
   }
 }
 
-/// Runs quiescent fact waves and publishes `::residual` query views into the final [StagedUnitSummary].
+/// Runs quiescent fact waves, publishes `::residual` views, and runs post-quiescence `@decides` verification.
 local finish_staged_summary(
   ast: AstArena,
   top_decls: [DeclId],
@@ -146,7 +181,10 @@ local finish_staged_summary(
   spec: SpecializedUnit,
   res_opt: ResidualZir | #none,
   spec_dedup: DeduplicatedSpecUnit,
+  intr_rep: IntrinsicStageReport | #none,
   fact_input: FactWaveInput,
+  term_table: TerminationTable,
+  decides_input: TheoriesWireSummary | #none,
   it1: StringInterner,
   limits: StageLimits,
 ) -> #ok((StagedUnitSummary, StringInterner)) | #err(StageError) {
@@ -167,12 +205,24 @@ local finish_staged_summary(
         res -> publish_residual_queries(ast, top_decls, resolved, res, spec_dedup, func_ids, Map(), it1),
       };
       f_opt = match facts_opt { #none -> #none, #some(r) -> r };
-      staging = settle_attach_facts_and_views(production_staging_default(), f_opt, views, res_opt);
+      st0 = production_staging_default() with { intrinsic_report = intr_rep };
+      st1 = settle_attach_facts_and_views(st0, f_opt, views, res_opt);
+      empty_eff: Map(int, ExternalEffects) = Map();
+      (st2, dec_diags, it2) = settle_run_decides(
+        st1,
+        decides_input,
+        metrics,
+        empty_eff,
+        term_table,
+        it1,
+        limits,
+      );
       pre_h = match res_opt { #none -> #none, r -> r.pre_spec_hash };
+      all_diags = append_diags(append_diags(audit_diags, pub_diags), dec_diags);
       #ok(
         (
           StagedUnitSummary(
-            staging:,
+            staging: st2,
             known: known0,
             metrics:,
             residual: res_opt,
@@ -182,17 +232,20 @@ local finish_staged_summary(
             rec_effects: rec_effects_table_empty(),
             spec:,
             spec_dedup:,
-            diags: audit_diags.concat(pub_diags),
+            diags: all_diags,
           ),
-          it1,
+          it2,
         ),
       )
     },
   }
 }
 
+/// Full interleaved staging pipeline with explicit `cpu_tiers`, optional `explicit_roots` tree-shake policy,
+/// and optional post-quiescence `decides_input` verification (`R9-04b/tree-shake-selfhost`).
+///
 /// Mirrors `crates/zed-stage/src/pipeline.rs::compile_parsed_unit_with_intrinsics`.
-run_staged_pipeline(
+run_staged_pipeline_full(
   ast: AstArena,
   top_decls: [DeclId],
   resolved: StageResolvedView,
@@ -204,10 +257,12 @@ run_staged_pipeline(
   known0: KnownFacts,
   term_table: TerminationTable,
   fact_input: FactWaveInput,
+  cpu_tiers: [CpuTierSpec],
+  explicit_roots: TreeShakeRoots | #none,
+  decides_input: TheoriesWireSummary | #none,
   interner0: StringInterner,
   limits: StageLimits,
 ) -> #ok((StagedUnitSummary, StringInterner)) | #err(StageError) {
-  _ = term_table;
   cache0 = pe_cache_new();
   sched0 = pe_barrier_scheduler_new(dag0);
   (_fin_sched, metrics) = pe_barrier_run(
@@ -215,7 +270,7 @@ run_staged_pipeline(
     dag0,
     (_d, _id) -> #settledDynamic,
     (_d, _id) -> #residualized,
-    (_d, _ms, _wto) -> true,
+    (_d, ms, wto) -> match walk_wto_scc_members(ms, wto) { #none -> false, _ -> true },
   );
   audit_diags = audit_residual_queries(ast, top_decls, resolved, interner0, []);
   (_dag1, spec) = run_unit_specialization(
@@ -230,9 +285,20 @@ run_staged_pipeline(
     metrics.refused_cycles,
     limits,
   );
-  match build_and_dedup_residual(pre_spec_opt, func_ids, spec, ast, top_decls, resolved, interner0, limits) {
+  match build_and_dedup_residual(
+    pre_spec_opt,
+    func_ids,
+    spec,
+    ast,
+    top_decls,
+    resolved,
+    cpu_tiers,
+    explicit_roots,
+    interner0,
+    limits,
+  ) {
     #err(e) -> #err(e),
-    #ok((res_opt, spec_dedup, it1)) -> finish_staged_summary(
+    #ok((res_opt, spec_dedup, intr_rep, it1)) -> finish_staged_summary(
       ast,
       top_decls,
       resolved,
@@ -245,12 +311,49 @@ run_staged_pipeline(
       spec,
       res_opt,
       spec_dedup,
+      intr_rep,
       fact_input,
+      term_table,
+      decides_input,
       it1,
       limits,
     ),
   }
 }
+
+/// Default single-unit interleaved staging pipeline entrypoint preserving full backward compatibility.
+run_staged_pipeline(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  dag0: CompileDag,
+  pre_spec_opt: ZirModule | #none,
+  func_ids: Map(int, FuncId),
+  pure_fns: PureFnTable,
+  known0: KnownFacts,
+  term_table: TerminationTable,
+  fact_input: FactWaveInput,
+  interner0: StringInterner,
+  limits: StageLimits,
+) -> #ok((StagedUnitSummary, StringInterner)) | #err(StageError) = run_staged_pipeline_full(
+  ast,
+  top_decls,
+  resolved,
+  binders,
+  dag0,
+  pre_spec_opt,
+  func_ids,
+  pure_fns,
+  known0,
+  term_table,
+  fact_input,
+  [],
+  #none,
+  #none,
+  interner0,
+  limits,
+);
 
 /// Returns an empty [KnownFacts] helper for pipeline callers.
 pipeline_empty_known() -> KnownFacts = known_facts_new();

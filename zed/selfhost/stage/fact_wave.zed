@@ -179,11 +179,11 @@ type FactWaveError = #stage(StageError)
 /// Writes canonical encoding of [id] into [h] matching Rust `fact_wave::write_canonical_id`.
 ///
 /// ## Params
-/// - [h]: Active framed [Hasher].
+/// - [h]: Active framed `Hasher`.
 /// - [id]: Canonical specialization handle.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 write_canonical_id(h: Hasher, id: CanonicalSpecId) -> Hasher = match id {
   #base(def) -> h.write_u8(0).write_u32(def.raw),
   #shared(idx) -> h.write_u8(1).write_u32(idx),
@@ -203,7 +203,7 @@ write_canonical_id(h: Hasher, id: CanonicalSpecId) -> Hasher = match id {
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Canonical 256-bit [Digest].
+/// Canonical 256-bit `Digest`.
 hash_settled_facts(
   id: CanonicalSpecId,
   canonical_hash: CanonicalSpecHash,
@@ -224,7 +224,7 @@ hash_settled_facts(
 /// - [settled]: Settled specialization records in canonical ascending ID order.
 ///
 /// ## Returns
-/// 256-bit [Digest].
+/// 256-bit `Digest`.
 compute_wave_digest(settled: [SettledSpecFacts]) -> Digest {
   h0 = hasher_new(#zir)
     .write_tag(tag_wave_digest())

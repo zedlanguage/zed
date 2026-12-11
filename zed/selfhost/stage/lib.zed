@@ -1,0 +1,116 @@
+//! Umbrella crate entry point for the pure-Zed self-hosting port of `crates/zed-stage`
+//! (`zed/selfhost/stage/lib.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/lib.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import stage.dag_cycle.{walk_wto_scc_members};
+
+import stage.decides_wire.{e_decides_reflect_failed};
+
+import stage.eval_r1_kernel.{synthetic_builtin_atoms};
+
+import stage.intrinsics_stage.{tier_lowers_intrinsic_natively};
+
+import stage.p2_core.limits.{
+  BindingTime,
+  StageError,
+  StageLimits,
+  default_mem_limit_bytes,
+  default_work_limit,
+  stage_limits_default,
+};
+
+import stage.part2.{stage_part2_smoke};
+
+import stage.pipeline.{pipeline_empty_known};
+
+import stage.stage_guard.{limit_err_from_reason};
+
+import stage.tree_shake.{identity_tree_shake_stats};
+
+import stage.unit_env.{stage_header_table_new};
+
+import stage.unit_env_prune.{type_contains_collection};
+
+import zir.rc_plan.{ZirGraph, ZirNode, ZirRegion, zir_graph_validate};
+
+/// Default work limit `W = 10^8` steps for partial evaluation.
+stage_default_work_limit() -> int = default_work_limit();
+
+/// Default memory limit `M = 64 MiB` for partial evaluation.
+stage_default_mem_limit_bytes() -> int = default_mem_limit_bytes();
+
+/// Returns the specification default `StageLimits` (`W = 10^8`, `M = 64 MiB`).
+stage_default_limits() -> StageLimits = stage_limits_default();
+
+/// Classifies every node in region 0 of [graph] as `#staticBt` or `#dynamicBt` in a single `O(V + E)` sweep.
+///
+/// Mirrors `crates/zed-stage/src/lib.rs::classify_binding_times`.
+///
+/// ## Params
+/// - [graph]: Legacy flat `ZirGraph` to classify.
+/// - [limits]: Explicit staging work bound `W`.
+///
+/// ## Returns
+/// `#ok([BindingTime])` or `#err(StageError)` (`#invalidZir` / `#workLimitExceeded`).
+classify_binding_times(graph: ZirGraph, limits: StageLimits) -> #ok([BindingTime]) | #err(StageError) {
+  match zir_graph_validate(graph) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok -> if graph.regions.len == 0 { #ok([]) } else {
+      empty_ns: [ZirNode] = [];
+      empty_ins: [int] = [];
+      root = graph.regions[0] else #outOfBounds -> ZirRegion(nodes: empty_ns, result: #none);
+      def_nd = ZirNode(op: #constI64(0), inputs: empty_ins);
+      res = loop i {
+        initial .times: [BindingTime] = [];
+        initial steps = 0;
+        initial .err: StageError | #none = #none;
+        while i < root.nodes.len && match err { #none -> true, _ -> false };
+        next_steps = steps + 1;
+        steps' = next_steps;
+        if next_steps > limits.work_limit {
+          err' = #workLimitExceeded(limits.work_limit);
+        } else {
+          nd = root.nodes[i] else #outOfBounds -> def_nd;
+          bt: BindingTime = match nd.op {
+            #constI64(_) -> #staticBt,
+            #constBool(_) -> #staticBt,
+            _ -> {
+              all_static = loop j {
+                initial .ok = true;
+                while j < nd.inputs.len && ok;
+                inp = nd.inputs[j] else #outOfBounds -> -1;
+                is_s = if inp >= 0 && inp < times.len {
+                  (times[inp] else #outOfBounds -> #dynamicBt) == #staticBt
+                } else { false };
+                if !is_s {
+                  ok' = false;
+                };
+              }.ok;
+              if all_static then #staticBt else #dynamicBt
+            },
+          };
+          times' = times.push(bt);
+        };
+      };
+      match res.err { #none -> #ok(res.times), e -> #err(e) }
+    },
+  }
+}
+
+/// Smoke check wiring the complete `zed/selfhost/stage` surface including newly synced modules.
+stage_lib_smoke() -> int {
+  _ = e_decides_reflect_failed();
+  _ = stage_header_table_new();
+  _ = match walk_wto_scc_members([], []) { #none -> 0, xs -> xs.len };
+  _ = pipeline_empty_known();
+  _ = match limit_err_from_reason(#workLimitExceeded, stage_limits_default()) {
+    #workLimitExceeded(_) -> 1,
+    _ -> 0,
+  };
+  _ = synthetic_builtin_atoms();
+  _ = tier_lowers_intrinsic_natively;
+  _ = identity_tree_shake_stats;
+  _ = type_contains_collection;
+  stage_part2_smoke() + stage_default_work_limit()
+}

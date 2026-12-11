@@ -123,10 +123,18 @@ local zir_type_contains_atom(root: ZirType, interner: StringInterner, atom_name:
           };
         },
         #union(items) -> {
-          stk' = rest.concat(items);
+          stk' = loop i {
+            initial .acc = rest;
+            while i < items.len;
+            acc' = acc.push(items[i] else #outOfBounds -> #unknown);
+          }.acc;
         },
         #tuple(items) -> {
-          stk' = rest.concat(items);
+          stk' = loop i {
+            initial .acc = rest;
+            while i < items.len;
+            acc' = acc.push(items[i] else #outOfBounds -> #unknown);
+          }.acc;
         },
         #record(fs) -> {
           stk' = loop i {
@@ -225,6 +233,52 @@ local scan_func_purity(
   (res.p, res.cs, res.qq)
 }
 
+/// Seeds directly impure function ids (caller list, foreign imports, linalg tags, unlowered AD sites).
+local seed_impure_funcs(module: ZirModule, extra_impure: [FuncId]) -> ([bool], [int]) {
+  n = module.funcs.len;
+  seed0 = loop k {
+    initial .pure = dsid.fill_bools(n, true);
+    initial .q: [int] = [];
+    while k < extra_impure.len;
+    f = get_int(extra_impure, k, -1);
+    if f >= 0 && f < n && get_bool(pure, f, false) {
+      pure' = dsid.set_bool(pure, f, false);
+      q' = q.push(f);
+    };
+  };
+  seed1 = loop k {
+    initial .pure = seed0.pure;
+    initial .q = seed0.q;
+    while k < module.foreign_imports.len;
+    f = match module.foreign_imports[k] { #outOfBounds -> -1, imp -> imp.func };
+    if f >= 0 && f < n && get_bool(pure, f, false) {
+      pure' = dsid.set_bool(pure, f, false);
+      q' = q.push(f);
+    };
+  };
+  seed2 = loop k {
+    initial .pure = seed1.pure;
+    initial .q = seed1.q;
+    while k < module.linalg_tags.len;
+    f = match module.linalg_tags[k] { #outOfBounds -> -1, tag -> tag.func };
+    if f >= 0 && f < n && get_bool(pure, f, false) {
+      pure' = dsid.set_bool(pure, f, false);
+      q' = q.push(f);
+    };
+  };
+  seed3 = loop k {
+    initial .pure = seed2.pure;
+    initial .q = seed2.q;
+    while k < module.ad_sites.len;
+    f = match module.ad_sites[k] { #outOfBounds -> -1, site -> if !site.lowered then site.func else -1 };
+    if f >= 0 && f < n && get_bool(pure, f, false) {
+      pure' = dsid.set_bool(pure, f, false);
+      q' = q.push(f);
+    };
+  };
+  (seed3.pure, seed3.q)
+}
+
 /// Computes transitive ZIR function foldability in `O(V + E)` time.
 ///
 /// Mirrors `crates/zed-stage/src/residual_fold.rs::compute_pure_funcs`.
@@ -236,20 +290,11 @@ compute_pure_funcs(module: ZirModule, interner: StringInterner, extra_impure: [F
     e: [int] = [];
     out' = out.push(e);
   }.out;
-  seed0 = loop k {
-    initial .pure = dsid.fill_bools(n, true);
-    initial .q: [int] = [];
-    while k < extra_impure.len;
-    f = get_int(extra_impure, k, -1);
-    if f >= 0 && f < n && get_bool(pure, f, false) {
-      pure' = dsid.set_bool(pure, f, false);
-      q' = q.push(f);
-    };
-  };
+  (seed_p, seed_q) = seed_impure_funcs(module, extra_impure);
   scanned = loop fid {
-    initial .pure = seed0.pure;
+    initial .pure = seed_p;
     initial .callers = empty_callers;
-    initial .q = seed0.q;
+    initial .q = seed_q;
     while fid < n;
     body = match module.funcs[fid] { #outOfBounds -> -1, f -> f.body };
     (p0, q0) = if func_may_exhaust_runtime_budget(module, body, interner) && get_bool(pure, fid, false) {

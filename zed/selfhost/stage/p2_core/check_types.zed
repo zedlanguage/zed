@@ -2,8 +2,7 @@
 //! `DeadBranchReason`, `KnownFacts`, termination verdicts, theory/chain expressions, checker-stage extension
 //! profiles, and callable residual introspection operands).
 //!
-//! Imports `intern`, `span`, `hash`, `diag`, `resolve.model`, `syntax.ast.ids`, and `zir` directly with zero
-//! shadow copies.
+//! Mirrors: crates/zed-stage/src/lib.rs (Part 2 boundary carrier types for `zed-check` integration).
 
 import diag.model.{DiagDoc, diag_error};
 

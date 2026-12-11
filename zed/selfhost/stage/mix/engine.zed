@@ -64,11 +64,15 @@ import stage.mix.types.{
   mix_stats_zero,
 };
 
+import zir.arr.{OptInt};
+
 import zir.builder.{builder_finish, builder_new, builder_set_region_results};
 
 import zir.builder_emit.{builder_emit_return};
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
 
 import zir.ir.{
   Node,
@@ -151,9 +155,15 @@ run_mix_pass(
             mem_used = ef.budget.mem_used,
             residualized_on_limit = ef.budget.limit_hit,
           };
+          ffi_remap = loop i {
+            initial .out: [OptInt] = [];
+            while i < ef.base_fids.len;
+            out' = out.push(#some(ef.base_fids[i] else #outOfBounds -> 0));
+          }.out;
+          b_final = builder_copy_ffi_metadata_from(ef.builder, src, ffi_remap);
           #ok(
             MixRunRaw(
-              module: builder_finish(ef.builder),
+              module: builder_finish(b_final),
               side_table: ef.side_table,
               stats:,
               interner: ef.interner,

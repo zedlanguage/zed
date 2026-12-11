@@ -3,16 +3,23 @@
 //!
 //! Mirrors: crates/zed-stage/src/residual_rewrite.rs (`ResidualRewriter::copy_metadata`).
 
-import zir.arr.{get_int};
+import zir.arr.{OptInt, get_int};
+
+import zir.attached_plans.{copy_attached_plans_into_builder};
 
 import zir.builder.{
   builder_attach_keypath,
   builder_push_remap_unchecked,
   builder_record_cryptosafe,
   builder_record_intrinsic,
+  builder_record_memoized,
 };
 
+import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
+
 import zir.keypath.{KeyPath, KeyStep};
+
+import zir.linalg_ad_meta_mod.{builder_copy_linalg_ad_metadata};
 
 import stage.residual_nodes.{ResidualRewriter, rw_latch_err};
 
@@ -97,8 +104,21 @@ rw_copy_metadata(rw0: ResidualRewriter) -> ResidualRewriter {
     fid = get_int(rw0.src.cryptosafe_funcs, i, -1);
     b' = if fid >= 0 then builder_record_cryptosafe(b, get_int(rw0.func_map, fid, fid)) else b;
   }.b;
+  f_opt_map = loop i {
+    initial .out: [OptInt] = [];
+    while i < rw0.func_map.len;
+    out' = out.push(#some(get_int(rw0.func_map, i, i)));
+  }.out;
+  b3 = builder_copy_ffi_metadata_from(b2, rw0.src, f_opt_map);
+  b4 = loop i {
+    initial .b = b3;
+    while i < rw0.src.memoized_funcs.len;
+    fid = get_int(rw0.src.memoized_funcs, i, -1);
+    b' = if fid >= 0 then builder_record_memoized(b, get_int(rw0.func_map, fid, fid)) else b;
+  }.b;
+  b5 = builder_copy_linalg_ad_metadata(b4, rw0.src, rw0.func_map);
   rw1 = loop i {
-    initial .rw = rw0 with { builder = b2 };
+    initial .rw = rw0 with { builder = b5 };
     while i < rw.src.remaps.len;
     rw' = match rw.src.remaps[i] {
       #outOfBounds -> rw,
@@ -113,5 +133,15 @@ rw_copy_metadata(rw0: ResidualRewriter) -> ResidualRewriter {
       },
     };
   }.rw;
-  copy_rw_keypaths(rw1)
+  rw2 = copy_rw_keypaths(rw1);
+  b6 = copy_attached_plans_into_builder(
+    rw2.src,
+    rw2.builder,
+    v -> {
+      mv = get_int(rw2.val_map, v, -1);
+      if mv >= 0 then #some(mv) else #none
+    },
+    f -> if f >= 0 && f < rw2.func_map.len then #some(get_int(rw2.func_map, f, f)) else #none,
+  );
+  rw2 with { builder = b6 }
 }

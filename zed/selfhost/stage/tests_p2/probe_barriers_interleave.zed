@@ -1,6 +1,8 @@
 //! Pure-Zed runtime probe exercising `dag_cycle`, `pe_barrier`, `interleave`, and `fact_wave` (barrier
 //! ordering, poisoning, cycle refusal, dynamic demand, guard pruning, `@sanitizer` taint clearing, and
 //! Adapton early cutoff).
+//!
+//! Mirrors: crates/zed-stage/src/pe_barrier.rs
 
 import hash.digest.{digest_zero};
 

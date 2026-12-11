@@ -246,7 +246,7 @@ index_src_metadata(src: ZirModule) -> (Map(int, int), Map(int, [int])) {
   (rm, kp)
 }
 
-/// Remaps a source [ValueKeyPath] through [map_val] and attaches it onto [builder] without duplicating seen
+/// Remaps a source `ValueKeyPath` through [map_val] and attaches it onto [builder] without duplicating seen
 /// targets (`seen`).
 ///
 /// Mirrors `remap_and_attach_keypath`.

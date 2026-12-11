@@ -1,0 +1,425 @@
+//! Metered `zed-kernel`-backed primitive and prelude evaluator for R1 partial evaluation (`r1-pe-eval`).
+//!
+//! Mirrors: crates/zed-stage/src/eval_r1_kernel.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Delegates
+//! arithmetic, comparison, cast, string, and prelude semantics directly through `kernel.prim`,
+//! `kernel.prim_cast`, and `kernel.prim_str` under `StageLimits` `(W, M)` with exact `f32` single-rounding.
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_new, interner_resolve};
+
+import kernel.error.{BuiltinAtoms, ValRes};
+
+import kernel.prim.{eval_prim_scalar};
+
+import kernel.prim_cast.{eval_prim_cast, f64_bits_to_f32_bits};
+
+import kernel.prim_str.{eval_prim_str};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{
+  ValArena,
+  ValId,
+  val_arena_new,
+  val_atom,
+  val_bool,
+  val_bytes,
+  val_f64,
+  val_get,
+  val_int,
+  val_rat,
+  val_str,
+  val_unit,
+};
+
+import num.float.{canon_f64_new, canon_f64_to_bits, f32_bits_to_f64};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
+
+import num.int.{int_bit_len, int_from_zed, int_to_zed};
+
+import stage.core_const.{const_val_mem_bytes};
+
+import stage.eval_cache.{ResidualReason};
+
+import stage.p2_core.limits.{StageLimits, stage_limits_default};
+
+import syntax.ast.expr_ops.{BinOp, UnaryOp};
+
+import zir.ir_ops.{ConstVal};
+
+/// Disjoint high sentinel symbol base for uninterned built-in atoms (`0xFFFF_FF00`).
+synth_atom_base() -> int = 4294967040;
+
+/// Looks up [name] in [interner], falling back to a disjoint synthetic sentinel `SymId`.
+local get_atom_or_synth(interner: StringInterner, name: Utf8String, off: int) -> SymId {
+  match interner_get(interner, name) { #none -> SymId(raw: synth_atom_base() + off), sym -> sym }
+}
+
+/// Constructs a `BuiltinAtoms` table from a read-only [interner] without mutating it.
+///
+/// Mirrors `builtin_atoms_from_ref`.
+builtin_atoms_from_ref(interner: StringInterner) -> BuiltinAtoms = BuiltinAtoms(
+  div_by_zero: get_atom_or_synth(interner, "divByZero", 0),
+  out_of_bounds: get_atom_or_synth(interner, "outOfBounds", 1),
+  not_found: get_atom_or_synth(interner, "notFound", 2),
+  empty: get_atom_or_synth(interner, "empty", 3),
+  none: get_atom_or_synth(interner, "none", 4),
+  errs: get_atom_or_synth(interner, "errs", 5),
+  boundary: get_atom_or_synth(interner, "boundary", 6),
+  invalid: get_atom_or_synth(interner, "invalid", 7),
+  ok: get_atom_or_synth(interner, "ok", 8),
+  full: get_atom_or_synth(interner, "full", 9),
+  io_error: get_atom_or_synth(interner, "ioError", 10),
+  collision: get_atom_or_synth(interner, "collision", 11),
+  assert_empty: get_atom_or_synth(interner, "assertEmpty", 12),
+  left: get_atom_or_synth(interner, "left", 13),
+  right: get_atom_or_synth(interner, "right", 14),
+  removed: get_atom_or_synth(interner, "removed", 15),
+  changed: get_atom_or_synth(interner, "changed", 16),
+  added: get_atom_or_synth(interner, "added", 17),
+  bad_encoding: get_atom_or_synth(interner, "badEncoding", 18),
+  not_finite: get_atom_or_synth(interner, "notFinite", 19),
+);
+
+/// Constructs a synthetic `BuiltinAtoms` table for interner-free constant folds.
+///
+/// Mirrors `synthetic_builtin_atoms`.
+synthetic_builtin_atoms() -> BuiltinAtoms = builtin_atoms_from_ref(interner_new());
+
+/// Converts a ZIR `ConstVal` into a `ValArena` value (`const_to_kernel_value`).
+const_to_kernel_value(va: ValArena, val: ConstVal) -> (ValArena, ValId) = match val {
+  #unit -> val_unit(va),
+  #bool(b) -> val_bool(va, b),
+  #int(n) -> val_int(va, int_from_zed(n)),
+  #rat(r) -> val_rat(va, r),
+  #f64(f) -> val_f64(va, f),
+  #f32(f) -> val_f64(va, canon_f64_new(f32_bits_to_f64(canon_f32_to_bits(f)))),
+  #str(s) -> val_str(va, s),
+  #bytes(bs) -> val_bytes(va, bs),
+  #atom(sym) -> val_atom(va, sym),
+};
+
+/// Converts a `ValArena` value back to a ZIR `ConstVal` when representable (`kernel_value_to_const`).
+kernel_value_to_const(va: ValArena, id: ValId) -> ConstVal | #none = match val_get(va, id) {
+  #unit -> #unit,
+  #bool(b) -> #bool(b),
+  #int(n) -> #int(int_to_zed(n)),
+  #rat(r) -> #rat(r),
+  #f64(f) -> #f64(f),
+  #str(s) -> #str(s),
+  #bytes(bs) -> #bytes(bs),
+  #atom(sym, payload) -> if payload.len == 0 then #atom(sym) else #none,
+  _ -> #none,
+};
+
+/// Dispatches a standalone scalar, cast, or string `kernel` primitive [prim] over evaluated [arg_ids].
+dispatch_kernel_prim(va: ValArena, prim: Prim, arg_ids: [ValId], atoms: BuiltinAtoms) -> ValRes = match prim {
+  (#castToInt | #castToF64 | #castToF32 | #castToStr | #castF32ToStr) -> eval_prim_cast(
+    va,
+    prim,
+    arg_ids,
+    atoms,
+  ),
+  (#strFromCodepoint
+  | #strCharAt
+  | #strSlice
+  | #strByteAt
+  | #strByteLen
+  | #strBytes
+  | #strFromBytes) -> eval_prim_str(va, prim, arg_ids, atoms),
+  _ -> eval_prim_scalar(va, prim, arg_ids, atoms),
+};
+
+/// Executes a single `kernel` primitive [prim] over [args] with optional `f32` single-rounding wrap.
+local run_kernel_prim(
+  prim: Prim,
+  args: [ConstVal],
+  atoms: BuiltinAtoms,
+  limits: StageLimits,
+  wrap_f32: bool,
+) -> #ok(ConstVal) | #err(ResidualReason) {
+  need = 1 + args.len + (if wrap_f32 then 1 else 0);
+  if limits.work_limit < need { #err(#workLimitExceeded) } else {
+    built = loop i {
+      initial .va = val_arena_new();
+      initial .vids: [ValId] = [];
+      while i < args.len;
+      (va1, vid) = const_to_kernel_value(va, args[i] else #outOfBounds -> #unit);
+      va' = va1;
+      vids' = vids.push(vid);
+    };
+    step1 = dispatch_kernel_prim(built.va, prim, built.vids, atoms);
+    step2: ValRes = match step1 {
+      #err(e) -> #err(e),
+      #ok(va1, vid1) -> if wrap_f32 then eval_prim_cast(va1, #castToF32, [vid1], atoms) else #ok(va1, vid1),
+    };
+    match step2 {
+      #err(ke) -> match ke {
+        #outOfFuel -> #err(#workLimitExceeded),
+        #exponentOverflow -> #err(#memoryLimitExceeded),
+        _ -> #err(#runtimeFailure),
+      },
+      #ok(va_fin, vid_fin) -> match kernel_value_to_const(va_fin, vid_fin) {
+        #none -> #err(#runtimeFailure),
+        res -> if const_val_mem_bytes(res) > limits.mem_limit_bytes { #err(#memoryLimitExceeded) } else {
+          is_synth_atom = match res { #atom(sym) -> sym.raw >= synth_atom_base(), _ -> false };
+          if is_synth_atom { #err(#runtimeFailure) } else if wrap_f32 {
+            match res {
+              #f64(f) -> #ok(#f32(canon_f32_from_bits(f64_bits_to_f32_bits(canon_f64_to_bits(f))))),
+              other -> #ok(other),
+            }
+          } else { #ok(res) }
+        },
+      },
+    }
+  }
+}
+
+/// Evaluates surface equality via `zed-kernel`'s `Prim::Eq` (`-0.0 == +0.0`, `NaN != NaN`).
+///
+/// Mirrors `eval_surface_eq_kernel`.
+eval_surface_eq_kernel(a: ConstVal, b: ConstVal) -> bool = match run_kernel_prim(
+  #eq,
+  [a, b],
+  synthetic_builtin_atoms(),
+  stage_limits_default(),
+  false,
+) {
+  #ok(#bool(true)) -> true,
+  _ -> false,
+};
+
+/// Evaluates unary R1 operators (`-`, `!`) via metered `zed-kernel`.
+///
+/// Mirrors `eval_unary_metered`.
+eval_unary_metered(op: UnaryOp, val: ConstVal, atoms: BuiltinAtoms, limits: StageLimits) -> #ok(ConstVal)
+  | #err(ResidualReason) {
+  spec: (Prim, bool) | #none = match op {
+    #neg -> match val {
+      #int(_) -> (#neg, false),
+      #rat(_) -> (#neg, false),
+      #f64(_) -> (#neg, false),
+      #f32(_) -> (#neg, true),
+      _ -> #none,
+    },
+    #not -> match val { #bool(_) -> (#not, false), _ -> #none },
+  };
+  match spec {
+    #none -> #err(#runtimeFailure),
+    (p, is_f32) -> run_kernel_prim(p, [val], atoms, limits, is_f32),
+  }
+}
+
+/// Returns `true` when integer exponentiation `base ^ exp` provably exceeds [max_bits].
+///
+/// Mirrors `pow_exceeds_bit_budget`.
+pow_exceeds_bit_budget(base: int, exp: int, max_bits: int) -> bool {
+  if exp == 0 || base == 0 || base == 1 || base == -1 { false } else if exp < 0 { true } else {
+    bl = int_bit_len(int_from_zed(if base < 0 then -base else base));
+    min_bits = if bl > 1 then bl - 1 else 1;
+    min_bits * exp > max_bits
+  }
+}
+
+/// Evaluates integer `^` via metered `zed-kernel` with pre-flight bit-budget check.
+local eval_pow_metered(
+  lhs: ConstVal,
+  rhs: ConstVal,
+  atoms: BuiltinAtoms,
+  limits: StageLimits,
+  max_pow_bits: int,
+) -> #ok(ConstVal) | #err(ResidualReason) {
+  match lhs {
+    #int(base) -> match rhs {
+      #int(exp) -> if exp < 0 { #err(#runtimeFailure) } else if pow_exceeds_bit_budget(
+        base,
+        exp,
+        max_pow_bits,
+      ) { #err(#memoryLimitExceeded) } else { run_kernel_prim(#pow, [lhs, rhs], atoms, limits, false) },
+      _ -> #err(#runtimeFailure),
+    },
+    _ -> #err(#runtimeFailure),
+  }
+}
+
+/// Classifies binary R1 operator [op] on `(lhs, rhs)` into `(Prim, wrap_f32, check_div0)`.
+local classify_binary_kernel_prim(op: BinOp, lhs: ConstVal, rhs: ConstVal) -> #ok((Prim, bool, bool))
+  | #err(ResidualReason) {
+  f32_p = match (lhs, rhs) { (#f32(_), #f32(_)) -> true, _ -> false };
+  f64_p = match (lhs, rhs) { (#f64(_), #f64(_)) -> true, _ -> false };
+  rat_p = match (lhs, rhs) { (#rat(_), #rat(_)) -> true, _ -> false };
+  int_p = match (lhs, rhs) { (#int(_), #int(_)) -> true, _ -> false };
+  str_p = match (lhs, rhs) { (#str(_), #str(_)) -> true, _ -> false };
+  num_p = int_p || rat_p || f64_p || f32_p;
+  match op {
+    #add -> if str_p then #ok((#concat, false, false)) else if num_p then #ok((#add, f32_p, false)) else #err(
+      #runtimeFailure,
+    ),
+    #concat -> if str_p then #ok((#concat, false, false)) else #err(#runtimeFailure),
+    #sub -> if num_p then #ok((#sub, f32_p, false)) else #err(#runtimeFailure),
+    #mul -> if num_p then #ok((#mul, f32_p, false)) else #err(#runtimeFailure),
+    #div -> if int_p then #ok((#div, false, true)) else if rat_p || f64_p || f32_p then #ok(
+      (#fDiv, f32_p, false),
+    ) else #err(#runtimeFailure),
+    #intDiv -> if int_p then #ok((#div, false, true)) else #err(#runtimeFailure),
+    #mod -> if int_p then #ok((#mod, false, true)) else #err(#runtimeFailure),
+    #lt -> if num_p then #ok((#lt, false, false)) else #err(#runtimeFailure),
+    #le -> if num_p then #ok((#le, false, false)) else #err(#runtimeFailure),
+    #gt -> if num_p then #ok((#gt, false, false)) else #err(#runtimeFailure),
+    #ge -> if num_p then #ok((#ge, false, false)) else #err(#runtimeFailure),
+    _ -> #err(#runtimeFailure),
+  }
+}
+
+/// Evaluates binary R1 operators via metered `zed-kernel` with Figueroa-exact `f32` and `Pow` bit-budgeting.
+///
+/// Mirrors `eval_binary_metered`.
+eval_binary_metered(
+  op: BinOp,
+  lhs: ConstVal,
+  rhs: ConstVal,
+  atoms: BuiltinAtoms,
+  limits: StageLimits,
+  max_pow_bits: int,
+) -> #ok(ConstVal) | #err(ResidualReason) {
+  if op == #eq || op == #ne {
+    p: Prim = if op == #eq then #eq else #ne;
+    run_kernel_prim(p, [lhs, rhs], atoms, limits, false)
+  } else if op == #pow { eval_pow_metered(lhs, rhs, atoms, limits, max_pow_bits) } else {
+    match classify_binary_kernel_prim(op, lhs, rhs) {
+      #err(e) -> #err(e),
+      #ok((prim, wrap_f32, check_div0)) -> match run_kernel_prim(prim, [lhs, rhs], atoms, limits, wrap_f32) {
+        #err(e) -> #err(e),
+        #ok(out) -> {
+          hit_div0 = check_div0 && match out { #atom(s) -> s.raw == atoms.div_by_zero.raw, _ -> false };
+          if hit_div0 then #err(#runtimeFailure) else #ok(out)
+        },
+      },
+    }
+  }
+}
+
+/// Evaluates `show(val)` via metered `zed-kernel`.
+local eval_show_const_metered(
+  val: ConstVal,
+  interner_opt: StringInterner | #none,
+  atoms: BuiltinAtoms,
+  limits: StageLimits,
+) -> #ok(ConstVal) | #err(ResidualReason) = match val {
+  #unit -> #ok(#str("()")),
+  #atom(sym) -> {
+    nm = match interner_opt {
+      #none -> "atom",
+      it -> match interner_resolve(it, sym) { #none -> "atom", s -> s },
+    };
+    #ok(#str("#" ++ nm))
+  },
+  #f32(_) -> run_kernel_prim(#castF32ToStr, [val], atoms, limits, false),
+  #bytes(_) -> #err(#nonStaticOperand),
+  _ -> run_kernel_prim(#castToStr, [val], atoms, limits, false),
+};
+
+/// Evaluates `shl(a, b)` or `shr(a, b)` via metered `zed-kernel` (`a * 2^b` / `a div 2^b`).
+local eval_shift_metered(
+  is_shl: bool,
+  a: int,
+  b: int,
+  atoms: BuiltinAtoms,
+  limits: StageLimits,
+  max_pow_bits: int,
+) -> #ok(ConstVal) | #err(ResidualReason) {
+  if is_shl && a == 0 { #ok(#int(0)) } else if pow_exceeds_bit_budget(2, b, max_pow_bits) {
+    if !is_shl then #ok(#int(if a < 0 then -1 else 0)) else #err(#memoryLimitExceeded)
+  } else {
+    match run_kernel_prim(#pow, [#int(2), #int(b)], atoms, limits, false) {
+      #err(e) -> #err(e),
+      #ok(pow2) -> {
+        op: Prim = if is_shl then #mul else #div;
+        run_kernel_prim(op, [#int(a), pow2], atoms, limits, false)
+      },
+    }
+  }
+}
+
+/// Evaluates single-argument numeric/string prelude casts via metered `zed-kernel`.
+local eval_unary_prelude_metered(
+  name: Utf8String,
+  a0: ConstVal,
+  interner_opt: StringInterner | #none,
+  atoms: BuiltinAtoms,
+  limits: StageLimits,
+) -> #ok(ConstVal) | #err(ResidualReason) {
+  is_num = match a0 { #int(_) -> true, #f64(_) -> true, #f32(_) -> true, #rat(_) -> true, _ -> false };
+  if name == "abs" && match a0 { #int(_) -> true, _ -> false } {
+    run_kernel_prim(#abs, [a0], atoms, limits, false)
+  } else if name == "len" && match a0 { #str(_) -> true, _ -> false } {
+    run_kernel_prim(#strLen, [a0], atoms, limits, false)
+  } else if name == "bitNot" && match a0 { #int(_) -> true, _ -> false } {
+    run_kernel_prim(#bitNot, [a0], atoms, limits, false)
+  } else if name == "from_codepoint" && match a0 { #int(_) -> true, _ -> false } {
+    run_kernel_prim(#strFromCodepoint, [a0], atoms, limits, false)
+  } else if name == "str_from_bytes" && match a0 { #bytes(_) -> true, _ -> false } {
+    run_kernel_prim(#strFromBytes, [a0], atoms, limits, false)
+  } else if name == "int" && is_num { run_kernel_prim(#castToInt, [a0], atoms, limits, false) } else if name
+    == "f64"
+    && is_num { run_kernel_prim(#castToF64, [a0], atoms, limits, false) } else if name == "f32" && is_num {
+    run_kernel_prim(#castToF32, [a0], atoms, limits, true)
+  } else if name == "Utf8String" {
+    match a0 {
+      #f32(_) -> run_kernel_prim(#castF32ToStr, [a0], atoms, limits, false),
+      #str(_) -> run_kernel_prim(#castToStr, [a0], atoms, limits, false),
+      #int(_) -> run_kernel_prim(#castToStr, [a0], atoms, limits, false),
+      #bool(_) -> run_kernel_prim(#castToStr, [a0], atoms, limits, false),
+      #f64(_) -> run_kernel_prim(#castToStr, [a0], atoms, limits, false),
+      #rat(_) -> run_kernel_prim(#castToStr, [a0], atoms, limits, false),
+      _ -> #err(#nonStaticOperand),
+    }
+  } else if name == "show" { eval_show_const_metered(a0, interner_opt, atoms, limits) } else {
+    #err(#nonStaticOperand)
+  }
+}
+
+/// Evaluates pure R1 prelude functions (`abs`, `min`, `max`, `len`, `Utf8String`, `int`, `f64`, `f32`,
+/// `show`, `bitAnd`, `bitOr`, `bitXor`, `bitNot`, `shl`, `shr`, `from_codepoint`, `str_from_bytes`) via
+/// metered `zed-kernel`.
+///
+/// Mirrors `eval_prelude_metered`.
+eval_prelude_metered(
+  name: Utf8String,
+  args: [ConstVal],
+  interner_opt: StringInterner | #none,
+  atoms: BuiltinAtoms,
+  limits: StageLimits,
+  max_pow_bits: int,
+) -> #ok(ConstVal) | #err(ResidualReason) {
+  if args.len == 1 {
+    a0 = args[0] else #outOfBounds -> #unit;
+    eval_unary_prelude_metered(name, a0, interner_opt, atoms, limits)
+  } else if args.len == 2 {
+    a0 = args[0] else #outOfBounds -> #unit;
+    a1 = args[1] else #outOfBounds -> #unit;
+    int_p = match (a0, a1) { (#int(_), #int(_)) -> true, _ -> false };
+    f64_p = match (a0, a1) { (#f64(_), #f64(_)) -> true, _ -> false };
+    if name == "min" && (int_p || f64_p) { run_kernel_prim(#min, args, atoms, limits, false) } else if name
+      == "max"
+      && (int_p || f64_p) { run_kernel_prim(#max, args, atoms, limits, false) } else if name == "bitAnd"
+      && int_p { run_kernel_prim(#bitAnd, args, atoms, limits, false) } else if name == "bitOr" && int_p {
+      run_kernel_prim(#bitOr, args, atoms, limits, false)
+    } else if name == "bitXor" && int_p { run_kernel_prim(#bitXor, args, atoms, limits, false) } else if (name
+      == "shl"
+      || name == "shr")
+      && int_p {
+      match (a0, a1) {
+        (#int(x), #int(y)) -> if y < 0 then #err(#nonStaticOperand) else eval_shift_metered(
+          name == "shl",
+          x,
+          y,
+          atoms,
+          limits,
+          max_pow_bits,
+        ),
+        _ -> #err(#nonStaticOperand),
+      }
+    } else { #err(#nonStaticOperand) }
+  } else { #err(#nonStaticOperand) }
+}

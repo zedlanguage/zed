@@ -1,8 +1,6 @@
 //! Fact-level interleaved compilation DAG (`CompileDag`) boundary types and CSR graph analysis for Part 2.
 //!
-//! Built directly on `ds.graph`, `ds.scc`, `ds.topo`, `ds.wto`, `resolve.model`, `syntax.ast.ids`,
-//! `span.types`, `hash.digest`, and `zir.ir_ops` (`PortCaps = []`, zero shadow copies). Kept strictly under
-//! `stage.p2_core` so Part 1 (`stage/dag.zed`) and Part 2 merge cleanly.
+//! Mirrors: crates/zed-stage/src/dag.rs (Part 2 `CompileDag` and iterable WTO subgraph helpers).
 
 import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
 
@@ -37,7 +35,7 @@ struct CompileNodeId { raw: int }
 /// Optional [CompileNodeId] wrapper.
 type OptCompileNodeId = #none | #some(CompileNodeId);
 
-/// Optional [DefId] wrapper.
+/// Optional `DefId` wrapper.
 type OptDefId = #none | #some(DefId);
 
 /// Stratification class of a [CompileDag] fact node (`design/05-02 §2.1`).
@@ -288,7 +286,7 @@ compile_dag_incoming(dag: CompileDag, id: CompileNodeId) -> [DagEdge] {
   }
 }
 
-/// Builds a flat CSR [DiGraph] view over all vertices and edges of [dag] in `O(V + E)`.
+/// Builds a flat CSR `DiGraph` view over all vertices and edges of [dag] in `O(V + E)`.
 compile_dag_to_digraph(dag: CompileDag) -> DiGraph {
   n = dag.nodes.len;
   b = loop u {
@@ -419,15 +417,10 @@ compile_dag_analyze(dag: CompileDag) -> DagAnalysis {
   DagAnalysis(topo_rank:, iterable_sccs: collected.sccs, node_iterable_scc: collected.node_scc)
 }
 
-/// Computes Bourdoncle Weak Topological Ordering (`ds.wto.bourdoncle_wto_all`) for a purely iterable SCC.
+/// Builds the local `0..<members.len` CSR `DiGraph` induced by [members] in `O(|members| + |E_scc|)`.
 ///
-/// ## Params
-/// - [dag]: Compilation DAG.
-/// - [members]: Sorted SCC member handles.
-///
-/// ## Returns
-/// Hierarchical `[WtoElem]` over local indices `0..<members.len`.
-compile_dag_compute_iterable_wto(dag: CompileDag, members: [CompileNodeId]) -> [WtoElem] {
+/// Mirrors `CompileDag::build_iterable_subgraph`.
+compile_dag_build_iterable_subgraph(dag: CompileDag, members: [CompileNodeId]) -> DiGraph {
   loc_map = loop i {
     initial .m: Map(int, int) = Map();
     while i < members.len;
@@ -449,8 +442,13 @@ compile_dag_compute_iterable_wto(dag: CompileDag, members: [CompileNodeId]) -> [
       };
     }.cur;
   }.b;
-  bourdoncle_wto_all(digraph_builder_build(gb))
+  digraph_builder_build(gb)
 }
+
+/// Computes Bourdoncle Weak Topological Ordering (`ds.wto.bourdoncle_wto_all`) for a purely iterable SCC.
+compile_dag_compute_iterable_wto(dag: CompileDag, members: [CompileNodeId]) -> [WtoElem] = bourdoncle_wto_all(
+  compile_dag_build_iterable_subgraph(dag, members),
+);
 
 /// Returns a synthetic empty [CompileNode] fallback for safe array indexing.
 ///

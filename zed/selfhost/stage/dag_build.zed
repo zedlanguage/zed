@@ -46,6 +46,7 @@ struct BuiltUnitDag {
   pure_fns: PureFnTable,
   bind_defs: [(DefId, CompileNodeId)],
   def_sig_nodes: Map(int, CompileNodeId),
+  def_to_decl: Map(int, DeclId),
   arm_parent_if: Map(int, ExprId),
   if_join_nodes: Map(int, IfJoinInfo),
   guard_prune_subtrees: Map(int, [CompileNodeId]),
@@ -62,6 +63,7 @@ build_unit_compile_dag(
   st0 = DagBuilderState(
     dag: compile_dag_new(),
     def_sig_node: Map(),
+    def_to_decl: Map(),
     fn_body_done: Map(),
     fn_idx_by_def: Map(),
     fn_defs: [],
@@ -89,6 +91,7 @@ build_unit_compile_dag(
     pure_fns:,
     bind_defs: wired.bind_defs,
     def_sig_nodes: wired.def_sig_node,
+    def_to_decl: wired.def_to_decl,
     arm_parent_if: wired.arm_parent_if,
     if_join_nodes: wired.if_join_nodes,
     guard_prune_subtrees: wired.guard_prune_subtrees,
@@ -245,6 +248,7 @@ local add_callable_decl(
       s1 = st0 with {
         dag = dag1,
         def_sig_node = st0.def_sig_node.set(d.raw, sid),
+        def_to_decl = st0.def_to_decl.set(d.raw, inner),
         fn_idx_by_def = st0.fn_idx_by_def.set(d.raw, idx),
         fn_defs = st0.fn_defs.push(d),
         fn_has_ret_ann = st0.fn_has_ret_ann.push(has_ret_ann),

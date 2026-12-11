@@ -29,6 +29,8 @@ import stage.spec_dedup.hash.{compute_dedup_plan};
 
 import stage.spec_dedup.meta.{SpecDedupInput};
 
+import stage.spec_dedup.shake.{shake_deduplicated_residual_p2};
+
 /// Pre-lowering specialization safety policy computed from `@fuel(n)` verdicts.
 ///
 /// Mirrors `RecCertPolicy`.
@@ -50,19 +52,29 @@ local is_callback_prim(op: PrimOp) -> bool = match op {
   #join3 -> true,
   #joinDiff -> true,
   #joinNWay -> true,
+  #collPatch -> true,
   _ -> false,
 };
+
+/// Appends every element of [src] onto [dst] in place.
+local push_int_list(dst: [int], src: [int]) -> [int] {
+  loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = out.push(get_int(src, i, 0));
+  }.out
+}
 
 /// Pushes child regions of [kind] in [module] onto [rstack].
 local push_rec_child_regions(module: ZirModule, kind: NodeKind, rstack: [RegionId]) -> [RegionId] {
   match kind {
     #gamma(sp) -> {
       bs: [RegionId] = match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs };
-      rstack.concat(bs)
+      push_int_list(rstack, bs)
     },
     #parBool(_, _, sp) -> {
       bs: [RegionId] = match zir_region_pool_slice(module, sp) { #none -> [], #some(xs) -> xs };
-      rstack.concat(bs)
+      push_int_list(rstack, bs)
     },
     #lambda(b, _, _) -> rstack.push(b),
     #theta(b) -> rstack.push(b),
@@ -328,7 +340,7 @@ deduplicate_specializations(input: SpecDedupInput, limits: StageLimits, interner
         #ok(cand) -> {
           unsafe_f = find_unsafe_fueled_clones(input, cand.module, cand.clone_cand_fids, pol0.fueled_defs);
           if unsafe_f.len > 0 {
-            (pb1, prog) = collapse_policy_clones(pb, cand.unsimplified_clones.concat(unsafe_f));
+            (pb1, prog) = collapse_policy_clones(pb, push_int_list(cand.unsimplified_clones, unsafe_f));
             if !prog || attempt >= 16 {
               out' = #ok((input.base_residual, deduplicated_spec_unit_empty(), interner0));
               done' = true;
@@ -348,7 +360,13 @@ deduplicate_specializations(input: SpecDedupInput, limits: StageLimits, interner
                   done' = true;
                 },
                 #ok(plan) -> {
-                  out' = emit_deduplicated_residual(input, cand, plan, interner0);
+                  out' = match emit_deduplicated_residual(input, cand, plan, interner0) {
+                    #err(e) -> #err(e),
+                    #ok((r0, d0, it1)) -> match shake_deduplicated_residual_p2(r0, d0) {
+                      #err(e) -> #err(e),
+                      #ok((r1, d1)) -> #ok((r1, d1, it1)),
+                    },
+                  };
                   done' = true;
                 },
               };
@@ -360,7 +378,13 @@ deduplicate_specializations(input: SpecDedupInput, limits: StageLimits, interner
                 done' = true;
               },
               #ok(plan) -> {
-                out' = emit_deduplicated_residual(input, cand, plan, interner0);
+                out' = match emit_deduplicated_residual(input, cand, plan, interner0) {
+                  #err(e) -> #err(e),
+                  #ok((r0, d0, it1)) -> match shake_deduplicated_residual_p2(r0, d0) {
+                    #err(e) -> #err(e),
+                    #ok((r1, d1)) -> #ok((r1, d1, it1)),
+                  },
+                };
                 done' = true;
               },
             };
