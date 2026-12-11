@@ -170,9 +170,8 @@ impl TaintBuilder<'_> {
         }
     }
 
-    fn init_sink_and_param_owners(&mut self) {
+    pub(super) fn init_sink_decl_meta(&mut self) {
         self.flows.sink_decl_meta_by_name.clear();
-        self.flows.param_def_owner.clear();
         for (nid, meta) in self.nodes.iter().enumerate() {
             if !meta.is_value_bind
                 && !meta.params.is_empty()
@@ -183,11 +182,20 @@ impl TaintBuilder<'_> {
                     .entry(meta.name.clone())
                     .or_insert(nid);
             }
+        }
+    }
+
+    fn init_sink_and_param_owners(&mut self) {
+        self.init_sink_decl_meta();
+        self.flows.param_def_owner.clear();
+        for (nid, meta) in self.nodes.iter().enumerate() {
             if matches!(meta.key, TaintNodeKey::Def(_) | TaintNodeKey::Lambda(_))
                 && !meta.is_value_bind
             {
                 for (pidx, p) in meta.params.iter().enumerate() {
-                    if let Some(d) = p.def_id {
+                    if let Some(d) = p.def_id
+                        && !self.flows.pure_data_params.contains(&d)
+                    {
                         self.flows.param_def_owner.insert(d, (nid as u32, pidx));
                     }
                 }
@@ -223,7 +231,9 @@ impl TaintBuilder<'_> {
                 (
                     TaintNodeKey::Def(_) | TaintNodeKey::Lambda(_) | TaintNodeKey::ParamDefault(_),
                     Some(b),
-                ) if !m.is_value_bind => Some((nid as u32, b)),
+                ) if !m.is_value_bind && !self.flows.pure_data_fns.contains(&(nid as u32)) => {
+                    Some((nid as u32, b))
+                }
                 _ => None,
             })
             .collect()

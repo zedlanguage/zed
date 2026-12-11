@@ -355,11 +355,15 @@ fn filter_general_by_moduli<'a>(
     sorted.iter().copied().filter(|x| rem.contains(x)).collect()
 }
 
-fn point_covered_by_mods(x: &Int, moduli: &[(Int, FastHashSet<Int>)]) -> bool {
+pub(crate) fn point_covered_by_mods(x: &Int, moduli: &[(Int, FastHashSet<Int>)]) -> bool {
     moduli.iter().any(|(m, residues)| {
-        x.rem_positive(m)
-            .ok()
-            .is_some_and(|r| residues.contains(&r))
+        if m.is_zero() {
+            residues.contains(x)
+        } else {
+            x.rem_positive(m)
+                .ok()
+                .is_some_and(|r| residues.contains(&r))
+        }
     })
 }
 
@@ -466,8 +470,7 @@ mod tests {
     #[test]
     fn ap_and_general_filters_handle_zero_modulus_and_bigint_residues() {
         use zed_hash::FastHashSet;
-        let mut big_res = FastHashSet::default();
-        big_res.insert(Int::pow2(80));
+        let big_res: FastHashSet<Int> = [Int::pow2(80)].into_iter().collect();
         let (mut alive, mut cnt) = ([true, true, true], 3);
         assert!(!super::try_filter_ap_i128(
             1, 0, 0, &big_res, &mut alive, &mut cnt
@@ -478,18 +481,18 @@ mod tests {
         assert_eq!(cnt, 3);
         let pts = [Int::from(0), Int::from(2), Int::from(4)];
         let refs: Vec<&Int> = pts.iter().collect();
-        let mut zero_res = FastHashSet::default();
-        zero_res.insert(Int::from(2));
+        let zero_res: FastHashSet<Int> = [Int::from(2)].into_iter().collect();
+        let mods = [(Int::zero(), zero_res.clone())];
         assert_eq!(
-            super::filter_ap_by_moduli(&refs, &Int::from(2), &[(Int::zero(), zero_res.clone())]),
+            super::filter_ap_by_moduli(&refs, &Int::from(2), &mods),
             vec![&pts[0], &pts[2]]
         );
         assert_eq!(
-            super::apply_small_lcm_prefix(&refs, &[(Int::pow2(70), zero_res.clone())], 4096).1,
+            super::apply_small_lcm_prefix(&refs, &[(Int::pow2(70), zero_res)], 4096).1,
             0
         );
         assert_eq!(
-            super::filter_general_by_moduli(&refs, &[(Int::zero(), zero_res)]),
+            super::filter_general_by_moduli(&refs, &mods),
             vec![&pts[0], &pts[2]]
         );
     }

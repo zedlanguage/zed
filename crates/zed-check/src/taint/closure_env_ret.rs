@@ -144,7 +144,12 @@ impl TaintBuilder<'_> {
         slots_id: SlotSetId,
         closure_envs: &mut ClosureEnvMap,
     ) {
-        let Some(pflows) = self.flows.fn_ret_param_flows.get(&callee_u32).cloned() else {
+        let Some(pflows) = self
+            .flows
+            .fn_ret_param_flows
+            .get(&callee_u32)
+            .map(|v| v.as_slice().to_vec())
+        else {
             return;
         };
         for rf in pflows {

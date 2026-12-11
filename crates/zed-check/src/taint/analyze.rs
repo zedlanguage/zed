@@ -149,7 +149,13 @@ pub(crate) fn analyze_unit_taint_full(
 ) -> TaintTable {
     let mut b = TaintBuilder::new(ast, resolved, typed_maps, effects, interner, config);
     b.collect_unit(top_decls);
-    b.resolve_collected_aliases();
+    if super::flow_relevance::unit_has_taint_relevance(&b) {
+        b.init_sink_decl_meta();
+        if super::flow_pure_types::unit_has_first_class_callable_or_sink(&b) {
+            super::flow_pure_types::populate_pure_data_flow_skips(&mut b);
+            b.resolve_collected_aliases();
+        }
+    }
     let (graph, summaries) = b.solve_callable_sccs();
     let mut summaries = b.converge_closure_and_var_flows(&graph, summaries);
     for s in &mut summaries {

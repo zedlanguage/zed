@@ -25,6 +25,9 @@ mod env_arena;
 mod eval;
 mod eval_call;
 mod field_flow;
+mod flow_dedup;
+mod flow_pure_types;
+mod flow_relevance;
 mod flow_worklist;
 mod hof;
 mod hof_carry;
@@ -34,6 +37,7 @@ mod outer_calls;
 mod param_flow;
 mod param_mask;
 mod path_map;
+mod path_map_ops;
 mod sink_demand;
 mod sink_flow;
 mod sink_nested;
@@ -403,11 +407,7 @@ fn push_unique_str(out: &mut Vec<String>, name: &str) {
 }
 
 fn merge_strings(dst: &mut Vec<String>, src: &[String]) -> bool {
-    let before = dst.len();
-    for s in src {
-        push_unique_str(dst, s);
-    }
-    dst.len() != before
+    merge_unique(dst, src)
 }
 
 fn push_unique_u32(out: &mut Vec<u32>, val: u32) {
@@ -417,82 +417,7 @@ fn push_unique_u32(out: &mut Vec<u32>, val: u32) {
 }
 
 fn merge_u32s(dst: &mut Vec<u32>, src: &[u32]) -> bool {
-    let before = dst.len();
-    for &v in src {
-        push_unique_u32(dst, v);
-    }
-    dst.len() != before
+    merge_unique(dst, src)
 }
 
-use self::param_flow::{FnParamRetFlow, ParamFlowRef};
-use self::path_map::add_excluded_path;
-
-/// Lattice-mergeable item stored in taint flow vectors and [`IndexedPathMap`].
-trait FlowItem: PartialEq + Clone {
-    fn try_merge_into(&mut self, incoming: &Self) -> Option<bool> {
-        if self == incoming { Some(false) } else { None }
-    }
-}
-
-impl FlowItem for String {}
-impl FlowItem for u32 {}
-impl FlowItem for self::env_arena::ClosureBinding {}
-
-impl FlowItem for ParamFlowRef {
-    fn try_merge_into(&mut self, incoming: &Self) -> Option<bool> {
-        let same = self.owner_nid == incoming.owner_nid
-            && self.param_idx == incoming.param_idx
-            && self.src_path == incoming.src_path;
-        same.then(|| merge_excluded(&mut self.excluded_paths, &incoming.excluded_paths))
-    }
-}
-
-impl FlowItem for FnParamRetFlow {
-    fn try_merge_into(&mut self, incoming: &Self) -> Option<bool> {
-        let same = self.dst_path == incoming.dst_path
-            && self.param_idx == incoming.param_idx
-            && self.src_path == incoming.src_path;
-        same.then(|| merge_excluded(&mut self.excluded_paths, &incoming.excluded_paths))
-    }
-}
-
-fn merge_excluded(dst: &mut Vec<Vec<SymId>>, other: &[Vec<SymId>]) -> bool {
-    let next = intersect_excluded_paths(dst, other);
-    if next != *dst {
-        *dst = next;
-        true
-    } else {
-        false
-    }
-}
-
-fn intersect_excluded_paths(a: &[Vec<SymId>], b: &[Vec<SymId>]) -> Vec<Vec<SymId>> {
-    if a.is_empty() || b.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for e1 in a {
-        if b.iter().any(|e2| e1.starts_with(e2)) {
-            add_excluded_path(&mut out, e1);
-        }
-    }
-    for e2 in b {
-        if a.iter().any(|e1| e2.starts_with(e1)) {
-            add_excluded_path(&mut out, e2);
-        }
-    }
-    out
-}
-
-fn merge_unique<T: FlowItem>(dst: &mut Vec<T>, src: &[T]) -> bool {
-    let mut changed = false;
-    for item in src {
-        if let Some(c) = dst.iter_mut().find_map(|cur| cur.try_merge_into(item)) {
-            changed |= c;
-        } else {
-            dst.push(item.clone());
-            changed = true;
-        }
-    }
-    changed
-}
+use self::flow_dedup::{FlowItem, IndexedFlowVec, MAX_FLOW_PATH_DEPTH, merge_unique};

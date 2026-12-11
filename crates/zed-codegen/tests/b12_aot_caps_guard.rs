@@ -143,6 +143,8 @@ fn archive_exports_the_complete_port_abi() -> TestRes {
         "zed_rt_port_stderr_write",
         "zed_rt_port_file_read",
         "zed_rt_port_file_write",
+        "zed_rt_port_file_read_bytes",
+        "zed_rt_port_file_write_bytes",
         "zed_rt_port_file_exists",
         "zed_rt_port_file_list",
         "zed_rt_port_clock_now",

@@ -280,6 +280,8 @@ pub(crate) fn direct_external_source_taint(
                     interner.resolve(*sym),
                     Some(
                         "readFile"
+                            | "readBytes"
+                            | "readFileBytes"
                             | "readLine"
                             | "readDir"
                             | "getEnv"

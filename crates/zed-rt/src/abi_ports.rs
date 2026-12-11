@@ -181,6 +181,71 @@ pub unsafe extern "C" fn zed_rt_port_file_write(
         .map_or_else(|atom| atom, |()| Word::unit())
 }
 
+/// Reads raw binary bytes from the file identified by rope `path` via `fs.readBytes`.
+///
+/// Reuses `PortCaps.read_paths` and [`RtPortHost::file_read_bounded`]. Returns a
+/// `Bytes` (`ObjTag::BytesSlice`) heap [`Word`] or a failure atom
+/// (`#permissionDenied`, `#notFound`, `#ioError`, `#replayMismatch`, `#allocFailed`,
+/// `#typeMismatch`).
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer; `path`
+/// must be a live word from `ctx`.
+#[expect(unsafe_code, reason = "C-ABI binary file read port entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_port_file_read_bytes(ctx: *mut RtContext, path: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if let Err(atom) = admit_port(c, &[path], |caps| !caps.read_paths.is_empty()) {
+        return atom;
+    }
+    let path_str = match budgeted_rope_string(c, path) {
+        Ok(s) => s,
+        Err(ref err) => return error_atom(err),
+    };
+    let budget = c.heap.remaining_budget();
+    match call_host(c, |host| host.file_read_bounded(&path_str, budget)) {
+        Ok(bytes) => c
+            .heap
+            .alloc_bytes(&bytes)
+            .unwrap_or_else(|e| error_atom(&e)),
+        Err(atom) => atom,
+    }
+}
+
+/// Writes raw binary `Bytes` `data` to rope `path` via `fs.writeBytes`.
+///
+/// Reuses `PortCaps.write_paths` and [`RtPortHost::file_write`]. Returns
+/// `Word::unit()` on success or a failure atom (`#permissionDenied`, `#ioError`,
+/// `#replayMismatch`, `#allocFailed`, `#typeMismatch`).
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer; `path`
+/// and `data` must be live words from `ctx`.
+#[expect(unsafe_code, reason = "C-ABI binary file write port entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_port_file_write_bytes(
+    ctx: *mut RtContext,
+    path: Word,
+    data: Word,
+) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if let Err(atom) = admit_file_write_bytes(c, path, data) {
+        return atom;
+    }
+    let (path_str, body_bytes) = match file_write_bytes_args(c, path, data) {
+        Ok(pair) => pair,
+        Err(atom) => return atom,
+    };
+    call_host(c, |host| host.file_write(&path_str, &body_bytes))
+        .map_or_else(|atom| atom, |()| Word::unit())
+}
+
 pub(crate) fn call_host<T>(
     ctx: &mut RtContext,
     call: impl FnOnce(&mut dyn RtPortHost) -> Result<T, PortError>,
@@ -239,30 +304,56 @@ pub(crate) fn budgeted_rope_string(
     c.heap.rope_to_string_inner(word)
 }
 
+#[inline]
+fn rt_err_atom(err: crate::heap::RtError) -> Word {
+    error_atom(&err)
+}
+
 fn file_write_args(c: &RtContext, path: Word, content: Word) -> Result<(String, String), Word> {
     let rope_len = |w| {
         c.heap
             .rope_byte_len_inner(w)
             .map(saturating_len)
-            .map_err(|e| error_atom(&e))
+            .map_err(rt_err_atom)
     };
     let bytes = rope_len(path)?.saturating_add(rope_len(content)?);
-    c.heap.check_budget(bytes).map_err(|e| error_atom(&e))?;
-    let path = c
-        .heap
-        .rope_to_string_inner(path)
-        .map_err(|e| error_atom(&e))?;
+    c.heap.check_budget(bytes).map_err(rt_err_atom)?;
+    let path = c.heap.rope_to_string_inner(path).map_err(rt_err_atom)?;
     let host = c
         .ports()
         .ok_or(Word::atom(builtin_atom::PERMISSION_DENIED))?;
     host.caps()
         .check_write_path(&path)
         .map_err(|e| e.to_atom())?;
-    let text = c
-        .heap
-        .rope_to_string_inner(content)
-        .map_err(|e| error_atom(&e))?;
+    let text = c.heap.rope_to_string_inner(content).map_err(rt_err_atom)?;
     Ok((path, text))
+}
+
+fn admit_file_write_bytes(ctx: &mut RtContext, path: Word, data: Word) -> Result<(), Word> {
+    if ctx
+        .ports()
+        .is_some_and(|host| !host.caps().write_paths.is_empty())
+    {
+        return ctx.check_limits(1);
+    }
+    ctx.heap.rope_byte_len_inner(path).map_err(rt_err_atom)?;
+    ctx.heap.bytes_len_inner(data).map_err(rt_err_atom)?;
+    Err(Word::atom(builtin_atom::PERMISSION_DENIED))
+}
+
+fn file_write_bytes_args(c: &RtContext, path: Word, data: Word) -> Result<(String, Vec<u8>), Word> {
+    let path_len = saturating_len(c.heap.rope_byte_len_inner(path).map_err(rt_err_atom)?);
+    let raw = c.heap.bytes_as_slice_inner(data).map_err(rt_err_atom)?;
+    let bytes = path_len.saturating_add(raw.len());
+    c.heap.check_budget(bytes).map_err(rt_err_atom)?;
+    let path_str = c.heap.rope_to_string_inner(path).map_err(rt_err_atom)?;
+    let host = c
+        .ports()
+        .ok_or(Word::atom(builtin_atom::PERMISSION_DENIED))?;
+    host.caps()
+        .check_write_path(&path_str)
+        .map_err(|e| e.to_atom())?;
+    Ok((path_str, raw.to_vec()))
 }
 
 /// Queries the attached `clock` port and returns a 2-tuple `(wall_ns, monotonic_ns)`.

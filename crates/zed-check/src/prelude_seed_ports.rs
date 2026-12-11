@@ -16,6 +16,10 @@ pub(crate) const PORT_PRELUDE_FUNCS: &[&str] = &[
     "readStdinBytes",
     "readFile",
     "writeFile",
+    "readBytes",
+    "writeBytes",
+    "readFileBytes",
+    "writeFileBytes",
     "fileExists",
     "readDir",
     "clockNow",
@@ -169,6 +173,14 @@ fn seed_io_net_sig(a: &mut TypeArena, p: &PortAtoms, name: &str) -> Option<(Vec<
         ),
         "writeFile" => (
             vec![p.str_ty, p.str_ty],
+            a.union([p.unit_ty, p.perm, p.io_e, p.to]),
+        ),
+        "readBytes" | "readFileBytes" => (
+            vec![p.str_ty],
+            a.union([p.bytes_ty, p.nf, p.perm, p.io_e, p.to]),
+        ),
+        "writeBytes" | "writeFileBytes" => (
+            vec![p.str_ty, p.bytes_ty],
             a.union([p.unit_ty, p.perm, p.io_e, p.to]),
         ),
         "fileExists" => (vec![p.str_ty], a.union([p.bool_ty, p.perm, p.io_e, p.to])),

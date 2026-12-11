@@ -42,6 +42,7 @@ pub(crate) struct IfFrame {
     pub(crate) cond_val: ValueId,
     pub(crate) br_false: RegionId,
     pub(crate) br_true: RegionId,
+    pub(crate) branch_mark: ScopeMark,
     pub(crate) fast: IfFast,
     pub(crate) phase: IfPhase,
 }
@@ -103,6 +104,7 @@ pub(crate) fn handle_if_cond_val(
     iff.br_true = br_true;
     if st.subtree_active(ctx.ast, ctx.interner, break_levels, iff.then_branch) {
         let then_e = iff.then_branch;
+        iff.branch_mark = ctx.mark_scope();
         ctx.cur_region = br_true;
         st.cur_val = iff.entry_val;
         iff.phase = IfPhase::Then;
@@ -123,10 +125,12 @@ pub(crate) fn step_if_frame(
     match iff.phase {
         IfPhase::Then => {
             ctx.set_region_results(iff.br_true, &[st.cur_val]);
+            ctx.rollback_scope(iff.branch_mark);
             enter_if_else(ctx, st, iff, break_levels)
         }
         IfPhase::Else => {
             ctx.set_region_results(iff.br_false, &[st.cur_val]);
+            ctx.rollback_scope(iff.branch_mark);
             close_if_frame(ctx, st, iff);
             None
         }
@@ -143,6 +147,7 @@ fn enter_if_else(
     if let Some(eb) = iff.else_branch
         && st.subtree_active(ctx.ast, ctx.interner, break_levels, eb)
     {
+        iff.branch_mark = ctx.mark_scope();
         ctx.cur_region = iff.br_false;
         st.cur_val = iff.entry_val;
         iff.phase = IfPhase::Else;
@@ -185,6 +190,7 @@ pub(crate) struct MatchFrame {
     pub(crate) cur_owner: RegionId,
     pub(crate) cur_pat_pred: ValueId,
     pub(crate) cur_guard_rid: RegionId,
+    pub(crate) entry_mark: ScopeMark,
     pub(crate) cur_mark: ScopeMark,
     pub(crate) pending_gammas: Vec<(RegionId, ValueId, RegionId, RegionId)>,
     pub(crate) phase: MatchPhase,
@@ -196,8 +202,9 @@ pub(crate) enum MatchStepOut {
     EnterChild(ExprId),
 }
 
-pub(crate) fn step_match_scrutinee(mf: &mut MatchFrame, scrut: ValueId) {
+pub(crate) fn step_match_scrutinee(mf: &mut MatchFrame, scrut: ValueId, entry_mark: ScopeMark) {
     mf.scrut = scrut;
+    mf.entry_mark = entry_mark;
 }
 
 pub(crate) fn step_match_frame(
@@ -341,6 +348,7 @@ fn close_match_frame(ctx: &mut ZirLowerer<'_>, st: &mut GenTreeState, mut mf: Ma
         ctx.cur_region = owner;
         cur = ctx.emit_gamma(owner, pred, &[], &[else_rid, then_rid], &fact, st.span);
     }
+    ctx.rollback_scope(mf.entry_mark);
     ctx.cur_region = mf.parent;
     st.cur_val = cur;
 }

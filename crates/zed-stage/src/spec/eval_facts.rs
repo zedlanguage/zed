@@ -54,14 +54,12 @@ pub(super) fn push_target_grant(target: &PushTarget) -> Option<SymId> {
 pub(super) fn builtin_call_effects(name: &str) -> ExternalEffects {
     match name {
         "print" | "println" | "eprint" | "eprintln" | "write" | "flush" | "close" | "writeFile"
-        | "deleteFile" | "removeFile" | "mkdir" | "rmdir" | "renameFile" | "storeWrite"
-        | "storeDelete" | "storeCommit" | "storeRollback" | "commit" | "rollback" => {
-            ExternalEffects::WRITES
-        }
+        | "writeBytes" | "writeFileBytes" | "deleteFile" | "removeFile" | "mkdir" | "rmdir"
+        | "renameFile" | "storeWrite" | "storeDelete" | "storeCommit" | "storeRollback"
+        | "commit" | "rollback" => ExternalEffects::WRITES,
         "now" | "wallTime" | "systemZone" | "rand" | "random" | "randomBytes" | "clock"
-        | "readFile" | "readDir" | "envVar" | "getEnv" | "storeRead" | "storeGet" => {
-            ExternalEffects::READS
-        }
+        | "readFile" | "readBytes" | "readFileBytes" | "readDir" | "envVar" | "getEnv"
+        | "storeRead" | "storeGet" => ExternalEffects::READS,
         "spawn" | "run" | "connect" | "listen" => ExternalEffects::READ_WRITE,
         _ => ExternalEffects::PURE,
     }

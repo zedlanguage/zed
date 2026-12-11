@@ -17,7 +17,7 @@ use super::closure_env::ParamFnCallArg;
 use super::lattice::{TaintLattice, TaintSet};
 use super::param_mask::ParamMask;
 use super::path_map::{
-    IndexedPathMap, filter_flow_excluded, project_excluded_paths, project_flow_by_path,
+    IndexedPathMap, filter_flow_excluded, flatten_flow_into_direct, project_flow_by_path,
 };
 use super::sink_nested::ExprFlowVal;
 use super::sinks::{TaintSinkRule, TaintViolation, TaintViolationKind};
@@ -27,13 +27,16 @@ use super::{E_TAINT_PARAM_VIOLATION, merge_unique};
 /// Reference to parameter `param_idx` (or nested field `src_path` thereof)
 /// owned by callable node `owner_nid`, carrying any relative subpaths
 /// overwritten by `Expr::With` so overwritten fields never falsely inherit
-/// the base parameter's path (`R6-R7-U5`).
+/// the base parameter's path (`R6-R7-U5`). When `src_wild` is `true`, the
+/// projection exceeded [`MAX_FLOW_PATH_DEPTH`] and soundly over-approximates
+/// any subfield under `src_path`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ParamFlowRef {
     pub(super) owner_nid: u32,
     pub(super) param_idx: usize,
     pub(super) src_path: Vec<SymId>,
     pub(super) excluded_paths: Vec<Vec<SymId>>,
+    pub(super) src_wild: bool,
 }
 
 /// Call-site-polymorphic summary edge describing how `param_idx`'s value (or
@@ -42,8 +45,10 @@ pub(super) struct ParamFlowRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FnParamRetFlow {
     pub(super) dst_path: Vec<SymId>,
+    pub(super) dst_collapsed: bool,
     pub(super) param_idx: usize,
     pub(super) src_path: Vec<SymId>,
+    pub(super) src_wild: bool,
     pub(super) excluded_paths: Vec<Vec<SymId>>,
 }
 
@@ -59,67 +64,6 @@ pub(super) struct ParamPathBind {
 
 pub(super) type PathParamMap = IndexedPathMap<ParamFlowRef>;
 
-/// Attaches `child`'s parameter references under `prefix` inside `dst`.
-pub(super) fn attach_param_refs_under_path(
-    dst: &mut PathParamMap,
-    prefix: &[SymId],
-    child_direct: &[ParamFlowRef],
-    child_fields: &PathParamMap,
-) {
-    if prefix.is_empty() {
-        return;
-    }
-    if !child_direct.is_empty() {
-        dst.merge_one(prefix, child_direct);
-    }
-    for (sub, refs) in child_fields.iter() {
-        let mut full = Vec::with_capacity(prefix.len() + sub.len());
-        full.extend_from_slice(prefix);
-        full.extend_from_slice(sub);
-        dst.merge_one(&full, refs);
-    }
-}
-
-/// Projects `src`'s direct parameter references by appending `.field` onto each
-/// `src_path` (e.g. `h.f` turns `(fn, 0, [])` into `(fn, 0, [f])`), skipping any
-/// reference whose `excluded_paths` covers `[field]`, and extracts `field_param_refs`.
-pub(super) fn project_param_refs_field(
-    src_direct: &[ParamFlowRef],
-    src_fields: &PathParamMap,
-    field: SymId,
-    direct_out: &mut Vec<ParamFlowRef>,
-    fields_out: &mut PathParamMap,
-) {
-    project_param_refs_path(src_direct, src_fields, &[field], direct_out, fields_out);
-}
-
-/// Projects `src`'s parameter references by non-empty `path` for pattern destructuring.
-pub(super) fn project_param_refs_path(
-    src_direct: &[ParamFlowRef],
-    src_fields: &PathParamMap,
-    path: &[SymId],
-    direct_out: &mut Vec<ParamFlowRef>,
-    fields_out: &mut PathParamMap,
-) {
-    if let Some(&first) = path.first() {
-        src_fields.for_each_with_first(first, |p, refs| {
-            if p == path {
-                merge_unique(direct_out, refs);
-            } else if p.starts_with(path) {
-                fields_out.merge_one(&p[path.len()..], refs);
-            }
-        });
-    }
-    for r in src_direct {
-        if let Some(rem_excluded) = project_excluded_paths(&r.excluded_paths, path) {
-            let mut next = r.clone();
-            next.src_path.extend_from_slice(path);
-            next.excluded_paths = rem_excluded;
-            merge_unique(direct_out, &[next]);
-        }
-    }
-}
-
 /// Applies `flows` (`FnParamRetFlow`) of a callee onto its mapped argument
 /// flows `slot_flows` and merges the instantiated result into `out`.
 pub(super) fn apply_param_ret_flows(
@@ -132,13 +76,18 @@ pub(super) fn apply_param_ret_flows(
             continue;
         };
         let mut proj = project_flow_by_path(arg_flow, &f.src_path);
-        if !f.excluded_paths.is_empty() {
+        if f.src_wild {
+            flatten_flow_into_direct(&mut proj);
+        } else if !f.excluded_paths.is_empty() {
             filter_flow_excluded(&mut proj, &f.excluded_paths);
+        }
+        if f.dst_collapsed {
+            proj.collapsed = true;
         }
         if f.dst_path.is_empty() {
             out.merge_from(&proj);
         } else {
-            out.attach_under_path(&f.dst_path, &proj);
+            out.attach_under_path_collapsed(&f.dst_path, &proj, f.dst_collapsed);
         }
     }
 }
@@ -146,31 +95,37 @@ pub(super) fn apply_param_ret_flows(
 /// Extracts [`FnParamRetFlow`] entries owned by `fn_nid` from its body's
 /// computed [`ExprFlowVal`].
 pub(super) fn extract_fn_param_ret_flows(fn_nid: u32, flow: &ExprFlowVal) -> Vec<FnParamRetFlow> {
-    let mut out = Vec::new();
-    for r in &flow.param_refs {
+    let mut raw = Vec::new();
+    let push_ref = |dst_path: Vec<SymId>,
+                    dst_collapsed: bool,
+                    r: &ParamFlowRef,
+                    out: &mut Vec<FnParamRetFlow>| {
         if r.owner_nid == fn_nid {
-            let entry = FnParamRetFlow {
-                dst_path: Vec::new(),
+            let excluded_paths = if dst_collapsed || r.src_wild {
+                Vec::new()
+            } else {
+                r.excluded_paths.clone()
+            };
+            out.push(FnParamRetFlow {
+                dst_path,
+                dst_collapsed,
                 param_idx: r.param_idx,
                 src_path: r.src_path.clone(),
-                excluded_paths: r.excluded_paths.clone(),
-            };
-            merge_unique(&mut out, &[entry]);
+                src_wild: r.src_wild,
+                excluded_paths,
+            });
         }
+    };
+    for r in &flow.param_refs {
+        push_ref(Vec::new(), flow.collapsed, r, &mut raw);
     }
-    for (dst, refs) in flow.field_param_refs.iter() {
+    for (dst, refs, dst_c) in flow.field_param_refs.iter_with_collapsed() {
         for r in refs {
-            if r.owner_nid == fn_nid {
-                let entry = FnParamRetFlow {
-                    dst_path: dst.clone(),
-                    param_idx: r.param_idx,
-                    src_path: r.src_path.clone(),
-                    excluded_paths: r.excluded_paths.clone(),
-                };
-                merge_unique(&mut out, &[entry]);
-            }
+            push_ref(dst.to_vec(), dst_c, r, &mut raw);
         }
     }
+    let mut out = Vec::new();
+    merge_unique(&mut out, &raw);
     out
 }
 

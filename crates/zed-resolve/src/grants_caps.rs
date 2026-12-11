@@ -152,7 +152,8 @@ pub fn builtin_call_capability(name: &str) -> Option<Capability> {
         "print" | "println" | "eprint" | "eprintln" | "readLine" | "readStdinBytes" => {
             Some(Capability::Named("stdio".to_owned()))
         }
-        "readFile" | "writeFile" | "openFile" | "deleteFile" | "removeFile" | "mkdir" | "rmdir"
+        "readFile" | "writeFile" | "readBytes" | "writeBytes" | "readFileBytes"
+        | "writeFileBytes" | "openFile" | "deleteFile" | "removeFile" | "mkdir" | "rmdir"
         | "readDir" | "fileExists" => Some(Capability::Port("Files".to_owned())),
         "now" | "wallTime" | "clockNow" | "monotonicNow" | "systemZone" | "sleep" | "clock" => {
             Some(Capability::Port("Clock".to_owned()))

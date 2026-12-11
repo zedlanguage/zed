@@ -71,8 +71,8 @@ pub use crate::abi_persist_store::zed_rt_persist_store_op;
 pub use crate::abi_ports::{
     zed_rt_check_limits, zed_rt_ctx_new_with_limits, zed_rt_port_clock_monotonic_ns,
     zed_rt_port_clock_now, zed_rt_port_clock_wall_ns, zed_rt_port_file_read,
-    zed_rt_port_file_write, zed_rt_port_stderr_write, zed_rt_port_stdin_read_line,
-    zed_rt_port_stdout_write,
+    zed_rt_port_file_read_bytes, zed_rt_port_file_write, zed_rt_port_file_write_bytes,
+    zed_rt_port_stderr_write, zed_rt_port_stdin_read_line, zed_rt_port_stdout_write,
 };
 pub use crate::abi_ports_ext::{
     zed_rt_port_file_exists, zed_rt_port_file_list, zed_rt_port_log_write, zed_rt_port_proc_run,

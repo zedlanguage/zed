@@ -43,6 +43,7 @@ pub(super) struct ExprFlowVal {
     pub(super) field_fns: PathFnMap,
     pub(super) param_refs: Vec<ParamFlowRef>,
     pub(super) field_param_refs: PathParamMap,
+    pub(super) collapsed: bool,
 }
 
 impl TaintBuilder<'_> {
@@ -205,6 +206,7 @@ impl TaintBuilder<'_> {
                         param_idx: 0,
                         src_path: Vec::new(),
                         excluded_paths: Vec::new(),
+                        src_wild: false,
                     });
                 }
                 vals.push(v);
@@ -425,15 +427,17 @@ impl TaintBuilder<'_> {
                     param_idx,
                     src_path: Vec::new(),
                     excluded_paths: Vec::new(),
+                    src_wild: false,
                 }],
             );
         }
         if let Some(pr) = self.flows.local_param_refs.get(&def_id) {
-            merge_unique(&mut out.param_refs, pr);
+            merge_unique(&mut out.param_refs, pr.as_slice());
         }
         if let Some(fpr) = self.flows.local_field_param_refs.get(&def_id) {
             out.field_param_refs.merge_entries(fpr);
         }
+        out.collapsed = self.flows.local_flow_collapsed.contains(&def_id);
         out
     }
 

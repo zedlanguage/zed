@@ -5,21 +5,19 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::DenseMap;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, DeclId, Expr, ExprId, Pat, PatId, RecordField};
+use zed_syntax::ast::{CallArg, DeclId, Expr, ExprId, Pat, PatId};
 
 use crate::erased::supplied_struct_fields;
 
 use super::analyze::TaintBuilder;
 use super::flow_worklist::FlowReadDeps;
-use super::param_flow::{
-    ParamFlowRef, ParamPathBind, PathParamMap, apply_param_ret_flows, project_param_refs_path,
-};
+use super::param_flow::{ParamFlowRef, ParamPathBind, PathParamMap, apply_param_ret_flows};
 use super::param_mask::ParamMask;
-use super::path_map::{project_entries_by_path, project_flow_by_path};
+use super::path_map::{project_entries_by_path, project_flow_by_path, project_param_refs_path};
 use super::sink_demand::map_call_arg_param_indices;
 use super::sink_nested::{ExprFlowVal, FlowWork};
 use super::sink_unresolved::resolve_pun_def;
@@ -250,12 +248,12 @@ impl TaintBuilder<'_> {
                     }
                     let mut df = self.flow_from_fn_returns(&[dnid]);
                     if let Some(dpf) = self.flows.fn_ret_param_flows.get(&dnid) {
-                        apply_param_ret_flows(dpf, &slot_flows[..pidx], &mut df);
+                        apply_param_ret_flows(dpf.as_slice(), &slot_flows[..pidx], &mut df);
                     }
                     slot_flows[pidx].merge_from(&df);
                 }
             }
-            apply_param_ret_flows(pflows, &slot_flows, &mut out);
+            apply_param_ret_flows(pflows.as_slice(), &slot_flows, &mut out);
         }
         out
     }
@@ -275,6 +273,7 @@ impl TaintBuilder<'_> {
             .copied()
             .filter(|f| !supplied.contains(f))
             .collect();
+        let labeled_args: FastHashSet<SymId> = args.iter().filter_map(|a| a.label).collect();
         let mut mapped_fields = Vec::new();
         let mut arg_sources: Vec<(Option<ExprId>, Option<DefId>)> = Vec::new();
         let mut next_pos = 0usize;
@@ -282,9 +281,7 @@ impl TaintBuilder<'_> {
             let fname = if let Some(lbl) = arg.label {
                 lbl
             } else {
-                while next_pos < order.len()
-                    && args.iter().any(|a| a.label == Some(order[next_pos]))
-                {
+                while next_pos < order.len() && labeled_args.contains(&order[next_pos]) {
                     next_pos += 1;
                 }
                 let Some(&f) = order.get(next_pos) else {
@@ -372,7 +369,7 @@ impl TaintBuilder<'_> {
                                 .map_or_else(ExprFlowVal::default, |f| project_flow_by_path(f, &[]))
                         })
                         .collect();
-                    apply_param_ret_flows(pflows, &prev_slots, &mut def_child);
+                    apply_param_ret_flows(pflows.as_slice(), &prev_slots, &mut def_child);
                 }
             }
             if !def_child.is_empty() {
@@ -381,40 +378,6 @@ impl TaintBuilder<'_> {
             }
         }
         out
-    }
-
-    pub(super) fn schedule_record_flow(
-        &self,
-        rec_eid: ExprId,
-        fields: &[RecordField],
-        work: &mut Vec<FlowWork>,
-        mut deps: Option<&mut FlowReadDeps>,
-    ) {
-        let names: Vec<SymId> = fields.iter().map(|f| f.name).collect();
-        let mut sources = Vec::with_capacity(fields.len());
-        for (pos, rf) in fields.iter().enumerate() {
-            let pun = if rf.value.is_none()
-                && let Some(Resolution::Single(d)) =
-                    self.resolved.record_field_pun_resolution(rec_eid, pos)
-            {
-                Some(*d)
-            } else {
-                None
-            };
-            sources.push((rf.value, pun));
-        }
-        work.push(FlowWork::FinishRecord { fields: names });
-        for (expr_opt, pun_def) in sources.into_iter().rev() {
-            if let Some(v) = expr_opt {
-                work.push(FlowWork::Visit(v));
-            } else if let Some(d) = pun_def {
-                work.push(FlowWork::PushVal(Box::new(
-                    self.flow_for_def_deps(d, deps.as_deref_mut()),
-                )));
-            } else {
-                work.push(FlowWork::PushVal(Box::default()));
-            }
-        }
     }
 
     /// Fast `O(|matching|)` lookup for `base.f1.f2...fk` where `base` is a
@@ -450,17 +413,30 @@ impl TaintBuilder<'_> {
         rev_path.reverse();
         let mut out = ExprFlowVal::default();
         let mut had_fields = false;
+        let def_collapsed = self.flows.local_flow_collapsed.contains(&def_id);
         if let Some(fs) = self.flows.local_field_sinks.get(&def_id)
             && !fs.is_empty()
         {
             had_fields = true;
-            project_entries_by_path(fs, &rev_path, &mut out.sinks, &mut out.field_sinks);
+            project_entries_by_path(
+                fs,
+                &rev_path,
+                &mut out.sinks,
+                &mut out.field_sinks,
+                &mut out.collapsed,
+            );
         }
         if let Some(ff) = self.flows.local_field_fns.get(&def_id)
             && !ff.is_empty()
         {
             had_fields = true;
-            project_entries_by_path(ff, &rev_path, &mut out.fns, &mut out.field_fns);
+            project_entries_by_path(
+                ff,
+                &rev_path,
+                &mut out.fns,
+                &mut out.field_fns,
+                &mut out.collapsed,
+            );
         }
         let mut direct_params = Vec::new();
         if let Some((owner_nid, param_idx)) =
@@ -471,10 +447,11 @@ impl TaintBuilder<'_> {
                 param_idx,
                 src_path: Vec::new(),
                 excluded_paths: Vec::new(),
+                src_wild: false,
             });
         }
         if let Some(pr) = self.flows.local_param_refs.get(&def_id) {
-            merge_unique(&mut direct_params, pr);
+            merge_unique(&mut direct_params, pr.as_slice());
         }
         let empty_pmap = PathParamMap::default();
         let fpr = self
@@ -486,13 +463,16 @@ impl TaintBuilder<'_> {
         project_param_refs_path(
             &direct_params,
             fpr,
+            def_collapsed,
             &rev_path,
             &mut out.param_refs,
             &mut out.field_param_refs,
+            &mut out.collapsed,
         );
-        if !had_fields && rev_path.len() == 1 {
+        if def_collapsed || (!had_fields && rev_path.len() == 1) {
             self.collect_def_sinks(def_id, &mut out.sinks);
             self.collect_def_fn_targets(def_id, &mut out.fns);
+            out.collapsed |= def_collapsed;
         }
         Some(out)
     }

@@ -190,7 +190,7 @@ pub(crate) fn resume_gen_tree_val(
             }
         }
         Some(TreeFrame::Match(mf)) if mf.phase == MatchPhase::Scrut => {
-            step_match_scrutinee(mf, val);
+            step_match_scrutinee(mf, val, ctx.mark_scope());
         }
         Some(TreeFrame::Match(_)) => {
             if let Some(step) = handle_match_guard_val(ctx, st, val, break_levels) {
@@ -280,6 +280,7 @@ pub(crate) fn enter_tree_node(
                 cond_val: ValueId(0),
                 br_false: RegionId(0),
                 br_true: RegionId(0),
+                branch_mark: ctx.mark_scope(),
                 fast,
                 phase: IfPhase::Cond,
             }));
@@ -316,6 +317,7 @@ fn push_match_frame(
         cur_owner: RegionId(0),
         cur_pat_pred: ValueId(0),
         cur_guard_rid: RegionId(0),
+        entry_mark: ctx.mark_scope(),
         cur_mark: ctx.mark_scope(),
         pending_gammas: Vec::new(),
         phase: MatchPhase::Scrut,

@@ -14,7 +14,9 @@ use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::word::Word;
-use crate::word_cmp_key::{PtrSet, tag_rank};
+use crate::word_cmp_key::{
+    PtrSet, RopeStack, cmp_signed_limbs, i64_parts, norm_ptr_pair, tag_rank,
+};
 
 enum CmpTask {
     Words(Word, Word),
@@ -41,45 +43,6 @@ enum CmpTask {
     },
 }
 
-#[inline]
-fn norm_ptr_pair(a: NonNull<RcHeader>, b: NonNull<RcHeader>) -> (usize, usize) {
-    let x = a.as_ptr() as usize;
-    let y = b.as_ptr() as usize;
-    if x <= y { (x, y) } else { (y, x) }
-}
-
-fn compare_limbs(a: &[u64], b: &[u64]) -> Ordering {
-    if a.len() != b.len() {
-        return a.len().cmp(&b.len());
-    }
-    for (&la, &lb) in a.iter().rev().zip(b.iter().rev()) {
-        let ord = la.cmp(&lb);
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
-}
-
-fn cmp_signed_limbs(sign_a: i8, limbs_a: &[u64], sign_b: i8, limbs_b: &[u64]) -> Ordering {
-    let s_ord = sign_a.cmp(&sign_b);
-    if s_ord != Ordering::Equal || sign_a == 0 {
-        return s_ord;
-    }
-    let mag = compare_limbs(limbs_a, limbs_b);
-    if sign_a > 0 { mag } else { mag.reverse() }
-}
-
-fn i64_parts(n: i64) -> (i8, [u64; 1], usize) {
-    if n == 0 {
-        (0, [0], 0)
-    } else if n > 0 {
-        (1, [n.unsigned_abs()], 1)
-    } else {
-        (-1, [n.unsigned_abs()], 1)
-    }
-}
-
 impl RtHeap {
     /// Compares two live [`Word`] values under Zed's canonical structural total order.
     ///
@@ -94,6 +57,9 @@ impl RtHeap {
         }
         if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
             return Ok(x.total_cmp(&y));
+        }
+        if let Some(ord) = self.try_cmp_leaf_heap(a, b)? {
+            return Ok(ord);
         }
         let mut equal_memo: PtrSet<(usize, usize)> = PtrSet::default();
         let mut validated: PtrSet<usize> = PtrSet::default();
@@ -143,6 +109,26 @@ impl RtHeap {
     /// Returns `true` iff `a` and `b` are canonically equal under [`Self::cmp_words`].
     pub(crate) fn words_eq_inner(&self, a: Word, b: Word) -> Result<bool, RtError> {
         Ok(self.cmp_words_inner(a, b)? == Ordering::Equal)
+    }
+
+    fn try_cmp_leaf_heap(&self, a: Word, b: Word) -> Result<Option<Ordering>, RtError> {
+        if !a.is_heap_ptr() || !b.is_heap_ptr() {
+            return Ok(None);
+        }
+        let (pa, ta) = (Self::ptr_of(a)?, self.header_inner(a)?.tag);
+        let (pb, tb) = (Self::ptr_of(b)?, self.header_inner(b)?.tag);
+        match (ta, tb) {
+            (ObjTag::RopeLeaf | ObjTag::RopeConcat, ObjTag::RopeLeaf | ObjTag::RopeConcat) => {
+                Ok(Some(self.cmp_ropes(pa, pb)))
+            }
+            (ObjTag::BytesBuf | ObjTag::BytesSlice, ObjTag::BytesBuf | ObjTag::BytesSlice) => {
+                Ok(Some(
+                    self.bytes_slice_from_ptr(pa)
+                        .cmp(self.bytes_slice_from_ptr(pb)),
+                ))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn inspect_heap_word(
@@ -311,10 +297,14 @@ impl RtHeap {
     }
 
     fn cmp_ropes(&self, a: NonNull<RcHeader>, b: NonNull<RcHeader>) -> Ordering {
-        let mut sa = vec![a];
-        let mut sb = vec![b];
-        let mut chunk_a: &[u8] = &[];
-        let mut chunk_b: &[u8] = &[];
+        let (ha, hb) = (self.header_ref(a), self.header_ref(b));
+        if ha.tag == ObjTag::RopeLeaf && hb.tag == ObjTag::RopeLeaf {
+            return self
+                .bytes_slice_raw(a, ha.len as usize)
+                .cmp(self.bytes_slice_raw(b, hb.len as usize));
+        }
+        let (mut sa, mut sb) = (RopeStack::new(a), RopeStack::new(b));
+        let (mut chunk_a, mut chunk_b): (&[u8], &[u8]) = (&[], &[]);
         loop {
             if chunk_a.is_empty() {
                 chunk_a = self.next_rope_chunk(&mut sa);
@@ -335,7 +325,7 @@ impl RtHeap {
         }
     }
 
-    fn next_rope_chunk(&self, stack: &mut Vec<NonNull<RcHeader>>) -> &[u8] {
+    fn next_rope_chunk(&self, stack: &mut RopeStack) -> &[u8] {
         while let Some(ptr) = stack.pop() {
             let hdr = self.header_ref(ptr);
             if hdr.tag == ObjTag::RopeConcat {

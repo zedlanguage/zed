@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use zed_ds::{DiGraph, DiGraphBuilder, NodeId as DsNodeId, SccResult, tarjan_scc};
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
-use zed_resolve::Capability;
+use zed_resolve::{Capability, DefKind};
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, Decl, Expr, ExprId, Stmt, StmtId};
 
@@ -440,7 +440,12 @@ impl OrderCapBuilder<'_> {
                 callees.clear();
                 self.resolve_method_nodes(eid, *method, callees);
                 let is_builtin_ufcs = match self.typed {
-                    Some(t) => t.selected_call(eid).is_none(),
+                    Some(t) => t.selected_call(eid).is_none_or(|d| {
+                        matches!(
+                            self.resolved.def(d).map(|i| i.kind),
+                            Some(DefKind::Prelude { .. })
+                        )
+                    }),
                     None => callees.is_empty(),
                 };
                 if is_builtin_ufcs {

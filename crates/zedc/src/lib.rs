@@ -35,6 +35,7 @@ mod port_cli;
 mod protocol_commands;
 mod repl;
 pub mod repl_cmd;
+mod repl_multiline;
 mod rewrite_commands;
 #[cfg(test)]
 mod rewrite_commands_tests;

@@ -4,9 +4,11 @@
 //! arrays, persistent vectors, records, maps, sets, or tagged atom payloads — via an
 //! iterative `O(V + E)` DAG walk with a visited set so shared DAGs never blow up.
 
+use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
+use std::ptr::NonNull;
 
-use crate::heap::{ObjTag, RtError, RtHeap};
+use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::word::{Word, tag};
 
 /// Deterministic lookup-only pointer/address hasher (`O(1)` DAG memoization; never iterated).
@@ -221,5 +223,90 @@ impl RtHeap {
             }
         }
         Ok(())
+    }
+}
+
+#[inline]
+pub(crate) fn norm_ptr_pair(a: NonNull<RcHeader>, b: NonNull<RcHeader>) -> (usize, usize) {
+    let (x, y) = (a.as_ptr() as usize, b.as_ptr() as usize);
+    if x <= y { (x, y) } else { (y, x) }
+}
+
+fn compare_limbs(a: &[u64], b: &[u64]) -> Ordering {
+    if a.len() != b.len() {
+        return a.len().cmp(&b.len());
+    }
+    for (&la, &lb) in a.iter().rev().zip(b.iter().rev()) {
+        let ord = la.cmp(&lb);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+pub(crate) fn cmp_signed_limbs(
+    sign_a: i8,
+    limbs_a: &[u64],
+    sign_b: i8,
+    limbs_b: &[u64],
+) -> Ordering {
+    let s_ord = sign_a.cmp(&sign_b);
+    if s_ord != Ordering::Equal || sign_a == 0 {
+        return s_ord;
+    }
+    let mag = compare_limbs(limbs_a, limbs_b);
+    if sign_a > 0 { mag } else { mag.reverse() }
+}
+
+pub(crate) fn i64_parts(n: i64) -> (i8, [u64; 1], usize) {
+    if n == 0 {
+        (0, [0], 0)
+    } else if n > 0 {
+        (1, [n.unsigned_abs()], 1)
+    } else {
+        (-1, [n.unsigned_abs()], 1)
+    }
+}
+
+/// Zero-allocation inline stack for iterative `RopeConcat` traversal (spills to
+/// `Vec` only if tree depth exceeds 32, covering balanced ropes up to 16 TiB at `0 B`).
+pub(crate) struct RopeStack {
+    inline: [NonNull<RcHeader>; 32],
+    inline_len: usize,
+    overflow: Vec<NonNull<RcHeader>>,
+}
+
+impl RopeStack {
+    #[inline]
+    pub(crate) fn new(root: NonNull<RcHeader>) -> Self {
+        Self {
+            inline: [root; 32],
+            inline_len: 1,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, ptr: NonNull<RcHeader>) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = ptr;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(ptr);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<NonNull<RcHeader>> {
+        if let Some(p) = self.overflow.pop() {
+            return Some(p);
+        }
+        if self.inline_len > 0 {
+            self.inline_len -= 1;
+            Some(self.inline[self.inline_len])
+        } else {
+            None
+        }
     }
 }

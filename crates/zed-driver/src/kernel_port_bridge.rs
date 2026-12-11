@@ -20,7 +20,8 @@ use zed_rt::{
 };
 use zed_zir::port_ops::{
     OP_CLOCK_MONOTONIC_NS, OP_CLOCK_NOW, OP_CLOCK_WALL_NS, OP_FS_EXISTS, OP_FS_LIST, OP_FS_READ,
-    OP_FS_WRITE, OP_LOG_WRITE, OP_PROC_RUN, OP_STDIN_READ_BYTES, OP_STDIN_READ_LINE,
+    OP_FS_READ_BYTES, OP_FS_WRITE, OP_FS_WRITE_BYTES, OP_LOG_WRITE, OP_PROC_RUN,
+    OP_STDIN_READ_BYTES, OP_STDIN_READ_LINE,
 };
 
 const MAX_BOUNDED_IO_BYTES: usize = 64 * 1024 * 1024;
@@ -159,6 +160,13 @@ impl KernelRtPortBridge {
         }
     }
 
+    fn arg_bytes<'a>(&self, args: &'a [Value], idx: usize) -> Result<&'a [u8], Value> {
+        match args.get(idx) {
+            Some(Value::Bytes(b)) => Ok(b.as_slice()),
+            _ => Err(self.atom(self.atoms.type_mismatch)),
+        }
+    }
+
     fn arg_i64(&self, args: &[Value], idx: usize) -> Result<i64, Value> {
         match args.get(idx) {
             Some(Value::Int(n)) => n.to_i64().ok_or_else(|| self.atom(self.atoms.int_overflow)),
@@ -226,6 +234,18 @@ impl KernelRtPortBridge {
                 s.host
                     .file_write(p, body.as_bytes())
                     .map_err(|e| s.map_port_err(&e))?;
+                Ok(Value::Unit)
+            }),
+            OP_FS_READ_BYTES => self.eval_res(|s| {
+                s.admit(|c| !c.read_paths.is_empty())?;
+                let p = s.arg_str(args, 0)?;
+                let b = s.host.file_read(p).map_err(|e| s.map_port_err(&e))?;
+                Ok(Value::Bytes(b))
+            }),
+            OP_FS_WRITE_BYTES => self.eval_res(|s| {
+                s.admit(|c| !c.write_paths.is_empty())?;
+                let (p, body) = (s.arg_str(args, 0)?, s.arg_bytes(args, 1)?);
+                s.host.file_write(p, body).map_err(|e| s.map_port_err(&e))?;
                 Ok(Value::Unit)
             }),
             OP_FS_EXISTS => self.eval_res(|s| {

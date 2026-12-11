@@ -260,7 +260,7 @@ impl TaintBuilder<'_> {
         let Some(pflows) = self.flows.fn_ret_param_flows.get(&tid_u32).cloned() else {
             return;
         };
-        for rf in pflows {
+        for rf in pflows.into_vec() {
             if !rf.dst_path.is_empty() {
                 continue;
             }

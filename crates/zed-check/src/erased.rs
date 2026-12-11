@@ -63,6 +63,8 @@ pub(crate) fn is_builtin_impure_name(interner: &Interner, sym: SymId) -> bool {
             | "monoTime"
             | "instant"
             | "readFile"
+            | "readBytes"
+            | "readFileBytes"
             | "readLine"
             | "readDir"
             | "storeRead"

@@ -5,11 +5,11 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::DenseMap;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
-use zed_resolve::DefId;
+use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, CallArg, DeclId, Expr, ExprId, Pat, PatId};
+use zed_syntax::ast::{BindTarget, CallArg, DeclId, Expr, ExprId, Pat, PatId, RecordField};
 
 use crate::effects::is_builtin_or_unresolved_callee;
 
@@ -17,68 +17,12 @@ use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::flow_worklist::FlowReadDeps;
 use super::lattice::TaintSet;
-use super::param_flow::{
-    FnParamRetFlow, ParamFlowRef, PathParamMap, attach_param_refs_under_path,
-    extract_fn_param_ret_flows,
-};
-use super::path_map::{IndexedPathMap, project_flow_by_path};
-use super::sink_nested::{ExprFlowVal, PatFlowBind, PathFnMap, PathSinkMap};
+use super::param_flow::{FnParamRetFlow, ParamFlowRef, PathParamMap, extract_fn_param_ret_flows};
+use super::path_map::project_flow_by_path;
+use super::sink_nested::{ExprFlowVal, FlowWork, PatFlowBind, PathFnMap, PathSinkMap};
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
-use super::{FlowItem, merge_strings, merge_u32s, merge_unique};
-
-impl ExprFlowVal {
-    pub(super) fn is_empty(&self) -> bool {
-        self.sinks.is_empty()
-            && self.fns.is_empty()
-            && self.field_sinks.is_empty()
-            && self.field_fns.is_empty()
-            && self.param_refs.is_empty()
-            && self.field_param_refs.is_empty()
-    }
-
-    pub(super) fn merge_from(&mut self, other: &Self) {
-        merge_strings(&mut self.sinks, &other.sinks);
-        merge_u32s(&mut self.fns, &other.fns);
-        self.field_sinks.merge_entries(&other.field_sinks);
-        self.field_fns.merge_entries(&other.field_fns);
-        merge_unique(&mut self.param_refs, &other.param_refs);
-        self.field_param_refs.merge_entries(&other.field_param_refs);
-    }
-
-    pub(super) fn attach_under_path(&mut self, prefix: &[SymId], child: &Self) {
-        if prefix.is_empty() {
-            return;
-        }
-        if !child.sinks.is_empty() {
-            self.field_sinks.merge_one(prefix, &child.sinks);
-        }
-        if !child.fns.is_empty() {
-            self.field_fns.merge_one(prefix, &child.fns);
-        }
-        attach_subpaths(&mut self.field_sinks, prefix, &child.field_sinks);
-        attach_subpaths(&mut self.field_fns, prefix, &child.field_fns);
-        attach_param_refs_under_path(
-            &mut self.field_param_refs,
-            prefix,
-            &child.param_refs,
-            &child.field_param_refs,
-        );
-    }
-}
-
-fn attach_subpaths<T: FlowItem>(
-    dst: &mut IndexedPathMap<T>,
-    prefix: &[SymId],
-    src: &IndexedPathMap<T>,
-) {
-    for (sub, vals) in src.iter() {
-        let mut full = Vec::with_capacity(prefix.len() + sub.len());
-        full.extend_from_slice(prefix);
-        full.extend_from_slice(sub);
-        dst.merge_one(&full, vals);
-    }
-}
+use super::{IndexedFlowVec, merge_strings, merge_u32s};
 
 /// Compact container for Phase-1 sink/callable value-flow tables keyed by
 /// canonical struct `DeclId` (`R6-R7-U2`) and `O(1)` [`IndexedPathMap`] (`R6-R7-U7`).
@@ -98,15 +42,19 @@ pub(super) struct SinkFlowState {
     pub(super) local_field_sinks: FastHashMap<DefId, PathSinkMap>,
     pub(super) local_field_fns: FastHashMap<DefId, PathFnMap>,
     pub(super) param_def_owner: FastHashMap<DefId, (u32, usize)>,
-    pub(super) local_param_refs: FastHashMap<DefId, Vec<ParamFlowRef>>,
+    pub(super) local_param_refs: FastHashMap<DefId, IndexedFlowVec<ParamFlowRef>>,
     pub(super) local_field_param_refs: FastHashMap<DefId, PathParamMap>,
+    pub(super) local_flow_collapsed: FastHashSet<DefId>,
     pub(super) fn_ret_sinks: FastHashMap<u32, Vec<String>>,
     pub(super) fn_ret_fns: FastHashMap<u32, Vec<u32>>,
     pub(super) fn_ret_field_sinks: FastHashMap<u32, PathSinkMap>,
     pub(super) fn_ret_field_fns: FastHashMap<u32, PathFnMap>,
-    pub(super) fn_ret_param_flows: FastHashMap<u32, Vec<FnParamRetFlow>>,
+    pub(super) fn_ret_param_flows: FastHashMap<u32, IndexedFlowVec<FnParamRetFlow>>,
+    pub(super) fn_ret_collapsed: FastHashSet<u32>,
     pub(super) pat_flow_binds: Vec<PatFlowBind>,
     pub(super) sink_decl_meta_by_name: FastHashMap<String, usize>,
+    pub(super) pure_data_fns: FastHashSet<u32>,
+    pub(super) pure_data_params: FastHashSet<DefId>,
 }
 
 impl TaintBuilder<'_> {
@@ -170,10 +118,12 @@ impl TaintBuilder<'_> {
         }
         let pflows = extract_fn_param_ret_flows(dnid, &flow);
         let fn_changed = !pflows.is_empty()
-            && merge_unique(
-                self.flows.fn_ret_param_flows.entry(dnid).or_default(),
-                &pflows,
-            );
+            && self
+                .flows
+                .fn_ret_param_flows
+                .entry(dnid)
+                .or_default()
+                .merge_slice(&pflows, false);
         (sd_changed, fn_changed)
     }
 
@@ -219,10 +169,12 @@ impl TaintBuilder<'_> {
                 .merge_entries(&flow.field_fns);
         }
         if !flow.param_refs.is_empty() {
-            changed |= merge_unique(
-                self.flows.local_param_refs.entry(def_id).or_default(),
-                &flow.param_refs,
-            );
+            changed |= self
+                .flows
+                .local_param_refs
+                .entry(def_id)
+                .or_default()
+                .merge_slice(&flow.param_refs, false);
         }
         if !flow.field_param_refs.is_empty() {
             changed |= self
@@ -231,6 +183,9 @@ impl TaintBuilder<'_> {
                 .entry(def_id)
                 .or_default()
                 .merge_entries(&flow.field_param_refs);
+        }
+        if flow.collapsed && self.flows.local_flow_collapsed.insert(def_id) {
+            changed = true;
         }
         changed
     }
@@ -273,11 +228,16 @@ impl TaintBuilder<'_> {
         if let Some(target_owner) = owner_for_eval {
             let pflows = extract_fn_param_ret_flows(target_owner, &flow);
             if !pflows.is_empty() {
-                changed |= merge_unique(
-                    self.flows.fn_ret_param_flows.entry(fn_nid).or_default(),
-                    &pflows,
-                );
+                changed |= self
+                    .flows
+                    .fn_ret_param_flows
+                    .entry(fn_nid)
+                    .or_default()
+                    .merge_slice(&pflows, false);
             }
+        }
+        if flow.collapsed && self.flows.fn_ret_collapsed.insert(fn_nid) {
+            changed = true;
         }
         changed
     }
@@ -420,6 +380,40 @@ impl TaintBuilder<'_> {
                     path: sub,
                     owner_nid,
                 });
+            }
+        }
+    }
+
+    pub(super) fn schedule_record_flow(
+        &self,
+        rec_eid: ExprId,
+        fields: &[RecordField],
+        work: &mut Vec<FlowWork>,
+        mut deps: Option<&mut FlowReadDeps>,
+    ) {
+        let names: Vec<SymId> = fields.iter().map(|f| f.name).collect();
+        let mut sources = Vec::with_capacity(fields.len());
+        for (pos, rf) in fields.iter().enumerate() {
+            let pun = if rf.value.is_none()
+                && let Some(Resolution::Single(d)) =
+                    self.resolved.record_field_pun_resolution(rec_eid, pos)
+            {
+                Some(*d)
+            } else {
+                None
+            };
+            sources.push((rf.value, pun));
+        }
+        work.push(FlowWork::FinishRecord { fields: names });
+        for (expr_opt, pun_def) in sources.into_iter().rev() {
+            if let Some(v) = expr_opt {
+                work.push(FlowWork::Visit(v));
+            } else if let Some(d) = pun_def {
+                work.push(FlowWork::PushVal(Box::new(
+                    self.flow_for_def_deps(d, deps.as_deref_mut()),
+                )));
+            } else {
+                work.push(FlowWork::PushVal(Box::default()));
             }
         }
     }

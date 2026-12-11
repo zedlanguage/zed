@@ -447,6 +447,9 @@ impl TaintBuilder<'_> {
             if let Some(ff) = self.flows.fn_ret_field_fns.get(&cnid) {
                 out.field_fns.merge_entries(ff);
             }
+            if self.flows.fn_ret_collapsed.contains(&cnid) {
+                out.collapsed = true;
+            }
         }
         out
     }

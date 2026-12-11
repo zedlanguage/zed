@@ -199,11 +199,15 @@ impl NegCongIndex {
             }
         }
         for (m, res_map) in &self.bounded_heavy_by_mod {
-            if x.rem_positive(m)
-                .ok()
-                .and_then(|r| res_map.get(&r))
-                .is_some_and(|spans| spans_contain(spans, x))
-            {
+            let hit = if m.is_zero() {
+                res_map.get(x).is_some_and(|spans| spans_contain(spans, x))
+            } else {
+                x.rem_positive(m)
+                    .ok()
+                    .and_then(|r| res_map.get(&r))
+                    .is_some_and(|spans| spans_contain(spans, x))
+            };
+            if hit {
                 return true;
             }
         }
@@ -231,7 +235,7 @@ fn split_bounded_mod_map(
     let mut bounded_heavy_by_mod = Vec::new();
     let mut light_entries = Vec::new();
     for (m, res_map) in bounded_mod_map {
-        if !m.is_zero() && res_map.len() >= HEAVY_BOUNDED_MOD_MIN_RESIDUES {
+        if res_map.len() >= HEAVY_BOUNDED_MOD_MIN_RESIDUES {
             bounded_heavy_by_mod.push((m, res_map));
         } else {
             for (r, spans) in res_map {
@@ -383,5 +387,34 @@ mod tests {
         let base = Congruence::new(Int::from(2), Int::zero());
         let eff = [Congruence::singleton(Int::from(4))];
         assert!(combined_density_lt_one(&base, &eff));
+
+        // `>= HEAVY_BOUNDED_MOD_MIN_RESIDUES` (4) modulus-0 singletons promote to
+        // `bounded_heavy_by_mod` and must hit/miss accurately via `contains_elem`.
+        let doms: Vec<IntDomain> = (1..=6)
+            .map(|k| IntDomain::singleton(Int::from(k)))
+            .collect();
+        let refs: Vec<&IntDomain> = doms.iter().collect();
+        let idx = NegCongIndex::build(&refs);
+        assert!(idx.bounded_heavy_by_mod.iter().any(|(m, _)| m.is_zero()));
+        for k in 1..=6 {
+            assert!(idx.contains_elem(&Int::from(k)), "missing singleton {k}");
+        }
+        assert!(!idx.contains_elem(&Int::from(0)));
+        assert!(!idx.contains_elem(&Int::from(7)));
+        let zero_res: FastHashSet<Int> = [Int::from(2)].into_iter().collect();
+        let pos_res: FastHashSet<Int> = [Int::from(1)].into_iter().collect();
+        let mods = [(Int::zero(), zero_res), (Int::from(3), pos_res)];
+        assert!(crate::int_set_cover::point_covered_by_mods(
+            &Int::from(2),
+            &mods
+        ));
+        assert!(crate::int_set_cover::point_covered_by_mods(
+            &Int::from(7),
+            &mods
+        ));
+        assert!(!crate::int_set_cover::point_covered_by_mods(
+            &Int::from(5),
+            &mods
+        ));
     }
 }

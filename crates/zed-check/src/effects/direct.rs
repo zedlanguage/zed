@@ -57,6 +57,8 @@ pub(crate) fn is_builtin_write_sink_name(name: &str) -> bool {
         || matches!(
             name,
             "writeFile"
+                | "writeBytes"
+                | "writeFileBytes"
                 | "storeDelete"
                 | "storeCommit"
                 | "storeRollback"
@@ -186,10 +188,9 @@ pub(super) fn builtin_call_effect_detail(name: &str) -> DirectEffectDetail {
             DirectEffectDetail::READS_ORDER_INDEP
         }
         "now" | "wallTime" | "clockNow" | "systemZone" | "clock" | "monoTime" | "instant"
-        | "readFile" | "fileExists" | "readDir" | "readLine" | "readStdinBytes" | "storeRead"
-        | "storeGet" | "storeGen" | "heap_alloc_bytes" | "heap_live_objects" => {
-            DirectEffectDetail::READS_ORDER_DEP
-        }
+        | "readFile" | "readBytes" | "readFileBytes" | "fileExists" | "readDir" | "readLine"
+        | "readStdinBytes" | "storeRead" | "storeGet" | "storeGen" | "heap_alloc_bytes"
+        | "heap_live_objects" => DirectEffectDetail::READS_ORDER_DEP,
         "spawn" | "run" | "runProc" | "connect" | "listen" | "netTcpListen" | "netTcpConnect"
         | "netTcpAccept" | "netTcpRecv" | "netLocalAddr" | "netUdpBind" | "netUdpRecvFrom"
         | "storeNew" | "storeNewGen" | "storeBegin" | "policyTimeout" | "policyRetry"

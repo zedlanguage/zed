@@ -83,8 +83,8 @@ impl FacetRegistry {
         }
     }
 
-    /// Creates a registry pre-populated with all 24 prelude facets and all 34
-    /// language-defined facts (`design/04-04 §2.4`).
+    /// Creates a registry pre-populated with all 25 prelude facets and all 35
+    /// language-defined facts (`design/04-04 §2.4`, `design/05-09 §2`).
     #[must_use]
     pub fn with_prelude() -> Self {
         let mut reg = Self::empty();

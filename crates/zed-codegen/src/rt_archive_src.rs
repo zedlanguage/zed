@@ -229,6 +229,8 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         197 => abi::zed_rt_user_grammar_serialize as *const () as usize,
         198 => abi::zed_rt_user_grammar_parse_recover as *const () as usize,
         199 => abi::zed_rt_persist_store_op as *const () as usize,
+        200 => abi::zed_rt_port_file_read_bytes as *const () as usize,
+        201 => abi::zed_rt_port_file_write_bytes as *const () as usize,
         _ => 0,
     }
 }

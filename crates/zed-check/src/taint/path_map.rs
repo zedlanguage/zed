@@ -4,13 +4,17 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_syntax::ast::{DeclId, ExprId};
 
-use super::param_flow::{project_param_refs_field, project_param_refs_path};
+pub(super) use super::path_map_ops::{
+    filter_flow_excluded, finish_flow_with, flatten_flow_into_direct, project_entries_by_path,
+    project_flow_by_path, project_flow_field, project_param_refs_path, schedule_fields_and_roots,
+    schedule_merged_kids,
+};
 use super::sink_nested::ExprFlowVal;
-use super::{FlowItem, merge_unique};
+use super::{FlowItem, IndexedFlowVec, MAX_FLOW_PATH_DEPTH};
 
 pub(super) enum FlowWork {
     Visit(ExprId),
@@ -67,7 +71,7 @@ const PATH_INDEX_THRESHOLD: usize = 8;
 /// so large records/structs/loops scale strictly in `O(N)` instead of `O(N^2)`.
 #[derive(Clone, Debug)]
 pub(super) struct IndexedPathMap<T> {
-    entries: Vec<(Vec<SymId>, Vec<T>)>,
+    entries: Vec<(Vec<SymId>, IndexedFlowVec<T>, bool)>,
     index: Option<FastHashMap<Vec<SymId>, usize>>,
     by_first: Option<FastHashMap<SymId, Vec<usize>>>,
 }
@@ -103,57 +107,99 @@ impl<T> IndexedPathMap<T> {
     }
 
     #[inline]
-    pub(super) fn iter(&self) -> std::slice::Iter<'_, (Vec<SymId>, Vec<T>)> {
-        self.entries.iter()
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&Vec<SymId>, &[T])> {
+        self.entries.iter().map(|(p, v, _)| (p, v.as_slice()))
     }
 
-    /// Visits every `(path, vals)` whose path begins with `first` in deterministic
-    /// insertion order, in `O(|matching|)` when indexed (`R6-R9-U4`).
     #[inline]
-    pub(super) fn for_each_with_first(&self, first: SymId, mut f: impl FnMut(&[SymId], &[T])) {
+    pub(super) fn iter_with_collapsed(&self) -> impl Iterator<Item = (&[SymId], &[T], bool)> {
+        self.entries
+            .iter()
+            .map(|(p, v, c)| (p.as_slice(), v.as_slice(), *c))
+    }
+
+    /// Visits every `(path, vals, collapsed)` whose path begins with `first`
+    /// in deterministic insertion order, in `O(|matching|)` when indexed (`R6-R9-U4`).
+    #[inline]
+    pub(super) fn for_each_with_first_collapsed(
+        &self,
+        first: SymId,
+        mut f: impl FnMut(&[SymId], &[T], bool),
+    ) {
         if let Some(bf) = &self.by_first {
             if let Some(slots) = bf.get(&first) {
                 for &slot in slots {
-                    if let Some((p, vals)) = self.entries.get(slot) {
-                        f(p.as_slice(), vals.as_slice());
+                    if let Some((p, vals, c)) = self.entries.get(slot) {
+                        f(p.as_slice(), vals.as_slice(), *c);
                     }
                 }
             }
             return;
         }
-        for (p, vals) in &self.entries {
+        for (p, vals, c) in &self.entries {
             if p.first() == Some(&first) {
-                f(p.as_slice(), vals.as_slice());
+                f(p.as_slice(), vals.as_slice(), *c);
             }
         }
     }
 
     #[inline]
-    pub(super) fn into_entries(self) -> Vec<(Vec<SymId>, Vec<T>)> {
+    pub(super) fn into_entries_with_collapsed(self) -> Vec<(Vec<SymId>, Vec<T>, bool)> {
         self.entries
+            .into_iter()
+            .map(|(p, v, c)| (p, v.into_vec(), c))
+            .collect()
     }
 
-    pub(super) fn from_entries(entries: Vec<(Vec<SymId>, Vec<T>)>) -> Self {
+    pub(super) fn get(&self, path: &[SymId]) -> Option<&[T]> {
+        if let Some(exact) = self.get_exact(path) {
+            return Some(exact);
+        }
+        let max_pref = path.len().min(MAX_FLOW_PATH_DEPTH);
+        for plen in (1..=max_pref).rev() {
+            if let Some(slot) = self.lookup_slot_raw(&path[..plen])
+                && self.entries[slot].2
+            {
+                return Some(self.entries[slot].1.as_slice());
+            }
+        }
+        None
+    }
+
+    fn get_exact(&self, path: &[SymId]) -> Option<&[T]> {
+        let slot = self.lookup_slot_raw(path)?;
+        self.entries.get(slot).map(|(_, v, _)| v.as_slice())
+    }
+
+    fn lookup_slot_raw(&self, path: &[SymId]) -> Option<usize> {
+        if let Some(idx_map) = &self.index {
+            idx_map.get(path).copied()
+        } else {
+            self.entries
+                .iter()
+                .position(|(p, _, _)| p.as_slice() == path)
+        }
+    }
+}
+
+impl<T: FlowItem> IndexedPathMap<T> {
+    pub(super) fn from_entries_with_collapsed(
+        raw_entries: Vec<(Vec<SymId>, Vec<T>, bool)>,
+    ) -> Self {
+        let entries: Vec<(Vec<SymId>, IndexedFlowVec<T>, bool)> = raw_entries
+            .into_iter()
+            .map(|(p, v, c)| (p, IndexedFlowVec::from_vec(v), c))
+            .collect();
         debug_assert!(
             {
-                let mut seen = zed_hash::FastHashSet::with_capacity_and_hasher(
-                    entries.len(),
-                    Default::default(),
-                );
-                entries.iter().all(|(p, _)| seen.insert(p.as_slice()))
+                let mut seen =
+                    FastHashSet::with_capacity_and_hasher(entries.len(), Default::default());
+                entries.iter().all(|(p, _, _)| seen.insert(p.as_slice()))
             },
             "IndexedPathMap::from_entries requires distinct path keys"
         );
         let (index, by_first) = if entries.len() >= PATH_INDEX_THRESHOLD {
-            let mut m = FastHashMap::with_capacity_and_hasher(entries.len(), Default::default());
-            let mut bf: FastHashMap<SymId, Vec<usize>> = FastHashMap::default();
-            for (i, (p, _)) in entries.iter().enumerate() {
-                m.insert(p.clone(), i);
-                if let Some(&first) = p.first() {
-                    bf.entry(first).or_default().push(i);
-                }
-            }
-            (Some(m), Some(bf))
+            build_path_indexes(&entries)
         } else {
             (None, None)
         };
@@ -164,273 +210,79 @@ impl<T> IndexedPathMap<T> {
         }
     }
 
-    pub(super) fn get(&self, path: &[SymId]) -> Option<&[T]> {
-        if let Some(idx_map) = &self.index {
-            let &slot = idx_map.get(path)?;
-            return self.entries.get(slot).map(|(_, v)| v.as_slice());
-        }
-        self.entries
-            .iter()
-            .find(|(p, _)| p.as_slice() == path)
-            .map(|(_, v)| v.as_slice())
-    }
-}
-
-impl<T: FlowItem> IndexedPathMap<T> {
-    pub(super) fn merge_one(&mut self, path: &[SymId], vals: &[T]) -> bool {
+    pub(super) fn merge_one_with_collapse(
+        &mut self,
+        path: &[SymId],
+        vals: &[T],
+        mut collapsed: bool,
+    ) -> bool {
         if vals.is_empty() {
             return false;
         }
-        if let Some(idx_map) = &mut self.index {
-            if let Some(&slot) = idx_map.get(path) {
-                return merge_unique(&mut self.entries[slot].1, vals);
+        let eff_path = if path.len() > MAX_FLOW_PATH_DEPTH {
+            collapsed = true;
+            &path[..MAX_FLOW_PATH_DEPTH]
+        } else {
+            path
+        };
+        if let Some(slot) = self.lookup_slot_raw(eff_path) {
+            let entry = &mut self.entries[slot];
+            let mut changed = false;
+            if collapsed && !entry.2 {
+                entry.2 = true;
+                entry.1.collapse_all();
+                changed = true;
             }
-            let mut v = Vec::new();
-            merge_unique(&mut v, vals);
-            let slot = self.entries.len();
-            let key = path.to_vec();
+            changed |= entry.1.merge_slice(vals, entry.2);
+            return changed;
+        }
+        let mut bucket = IndexedFlowVec::default();
+        bucket.merge_slice(vals, collapsed);
+        let slot = self.entries.len();
+        let key = eff_path.to_vec();
+        if let Some(idx_map) = &mut self.index {
             idx_map.insert(key.clone(), slot);
             if let Some(&first) = key.first()
                 && let Some(bf) = &mut self.by_first
             {
                 bf.entry(first).or_default().push(slot);
             }
-            self.entries.push((key, v));
+            self.entries.push((key, bucket, collapsed));
             return true;
         }
-        if let Some((_, cur)) = self.entries.iter_mut().find(|(p, _)| p.as_slice() == path) {
-            return merge_unique(cur, vals);
-        }
-        let mut v = Vec::new();
-        merge_unique(&mut v, vals);
-        self.entries.push((path.to_vec(), v));
+        self.entries.push((key, bucket, collapsed));
         if self.entries.len() >= PATH_INDEX_THRESHOLD {
-            let mut m =
-                FastHashMap::with_capacity_and_hasher(self.entries.len(), Default::default());
-            let mut bf: FastHashMap<SymId, Vec<usize>> = FastHashMap::default();
-            for (i, (p, _)) in self.entries.iter().enumerate() {
-                m.insert(p.clone(), i);
-                if let Some(&first) = p.first() {
-                    bf.entry(first).or_default().push(i);
-                }
-            }
-            self.index = Some(m);
-            self.by_first = Some(bf);
+            let (m, bf) = build_path_indexes(&self.entries);
+            self.index = m;
+            self.by_first = bf;
         }
         true
     }
 
     pub(super) fn merge_entries(&mut self, src: &Self) -> bool {
         let mut changed = false;
-        for (p, vals) in &src.entries {
-            changed |= self.merge_one(p, vals);
+        for (p, vals, c) in &src.entries {
+            changed |= self.merge_one_with_collapse(p, vals.as_slice(), *c);
         }
         changed
     }
 }
 
-pub(super) fn add_excluded_path(dst: &mut Vec<Vec<SymId>>, path: &[SymId]) {
-    if path.is_empty() {
-        return;
-    }
-    if dst.iter().any(|existing| path.starts_with(existing)) {
-        return;
-    }
-    dst.retain(|existing| !existing.starts_with(path));
-    dst.push(path.to_vec());
-    dst.sort();
-}
+type PathIndexes = (
+    Option<FastHashMap<Vec<SymId>, usize>>,
+    Option<FastHashMap<SymId, Vec<usize>>>,
+);
 
-pub(super) fn project_excluded_paths(
-    excluded: &[Vec<SymId>],
-    step: &[SymId],
-) -> Option<Vec<Vec<SymId>>> {
-    if excluded
-        .iter()
-        .any(|ex| !ex.is_empty() && step.starts_with(ex))
-    {
-        return None;
-    }
-    let mut rem = Vec::new();
-    for ex in excluded {
-        if ex.len() > step.len() && ex.starts_with(step) {
-            add_excluded_path(&mut rem, &ex[step.len()..]);
+fn build_path_indexes<T>(entries: &[(Vec<SymId>, IndexedFlowVec<T>, bool)]) -> PathIndexes {
+    let mut m = FastHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+    let mut bf: FastHashMap<SymId, Vec<usize>> = FastHashMap::default();
+    for (i, (p, _, _)) in entries.iter().enumerate() {
+        m.insert(p.clone(), i);
+        if let Some(&first) = p.first() {
+            bf.entry(first).or_default().push(i);
         }
     }
-    Some(rem)
-}
-
-pub(super) fn project_flow_field(
-    rv: ExprFlowVal,
-    field: SymId,
-    allow_fallback: bool,
-) -> ExprFlowVal {
-    let had_fields =
-        !rv.field_sinks.is_empty() || !rv.field_fns.is_empty() || !rv.field_param_refs.is_empty();
-    let mut out = ExprFlowVal::default();
-    project_entries_by_path(
-        &rv.field_sinks,
-        &[field],
-        &mut out.sinks,
-        &mut out.field_sinks,
-    );
-    project_entries_by_path(&rv.field_fns, &[field], &mut out.fns, &mut out.field_fns);
-    project_param_refs_field(
-        &rv.param_refs,
-        &rv.field_param_refs,
-        field,
-        &mut out.param_refs,
-        &mut out.field_param_refs,
-    );
-    if !had_fields && allow_fallback {
-        out.sinks = rv.sinks;
-        out.fns = rv.fns;
-    }
-    out
-}
-
-pub(super) fn filter_flow_excluded(flow: &mut ExprFlowVal, excluded: &[Vec<SymId>]) {
-    let keep = |p: &[SymId]| {
-        !excluded
-            .iter()
-            .any(|up| !up.is_empty() && p.starts_with(up))
-    };
-    flow.field_sinks = IndexedPathMap::from_entries(
-        std::mem::take(&mut flow.field_sinks)
-            .into_entries()
-            .into_iter()
-            .filter(|(p, _)| keep(p))
-            .collect(),
-    );
-    flow.field_fns = IndexedPathMap::from_entries(
-        std::mem::take(&mut flow.field_fns)
-            .into_entries()
-            .into_iter()
-            .filter(|(p, _)| keep(p))
-            .collect(),
-    );
-    for r in &mut flow.param_refs {
-        for up in excluded {
-            add_excluded_path(&mut r.excluded_paths, up);
-        }
-    }
-    let next_fpr = std::mem::take(&mut flow.field_param_refs)
-        .into_entries()
-        .into_iter()
-        .filter(|(p, _)| keep(p))
-        .map(|(p, mut refs)| {
-            for up in excluded {
-                if up.len() > p.len() && up.starts_with(&p) {
-                    for r in &mut refs {
-                        add_excluded_path(&mut r.excluded_paths, &up[p.len()..]);
-                    }
-                }
-            }
-            (p, refs)
-        })
-        .collect();
-    flow.field_param_refs = IndexedPathMap::from_entries(next_fpr);
-}
-
-pub(super) fn finish_flow_with(paths: &[Vec<SymId>], vals: &mut Vec<ExprFlowVal>) -> ExprFlowVal {
-    let total = 1 + paths.len();
-    let start = vals.len().saturating_sub(total);
-    let mut drained = vals.drain(start..);
-    let mut out = drained.next().unwrap_or_default();
-    out.sinks.clear();
-    out.fns.clear();
-    filter_flow_excluded(&mut out, paths);
-    for (upath, uval) in paths.iter().zip(drained) {
-        out.attach_under_path(upath, &uval);
-    }
-    out
-}
-
-pub(super) fn project_flow_by_path(flow: &ExprFlowVal, path: &[SymId]) -> ExprFlowVal {
-    if path.is_empty() {
-        return ExprFlowVal {
-            sinks: flow.sinks.clone(),
-            fns: flow.fns.clone(),
-            field_sinks: flow.field_sinks.clone(),
-            field_fns: flow.field_fns.clone(),
-            param_refs: flow.param_refs.clone(),
-            field_param_refs: flow.field_param_refs.clone(),
-        };
-    }
-    let mut out = ExprFlowVal::default();
-    project_entries_by_path(
-        &flow.field_sinks,
-        path,
-        &mut out.sinks,
-        &mut out.field_sinks,
-    );
-    project_entries_by_path(&flow.field_fns, path, &mut out.fns, &mut out.field_fns);
-    project_param_refs_path(
-        &flow.param_refs,
-        &flow.field_param_refs,
-        path,
-        &mut out.param_refs,
-        &mut out.field_param_refs,
-    );
-    out
-}
-
-pub(super) fn project_entries_by_path<T: FlowItem>(
-    src: &IndexedPathMap<T>,
-    path: &[SymId],
-    direct_out: &mut Vec<T>,
-    sub_out: &mut IndexedPathMap<T>,
-) {
-    let Some(&first) = path.first() else {
-        return;
-    };
-    src.for_each_with_first(first, |p, vals| {
-        if p == path {
-            merge_unique(direct_out, vals);
-        } else if p.starts_with(path) {
-            sub_out.merge_one(&p[path.len()..], vals);
-        }
-    });
-}
-
-pub(super) fn schedule_fields_and_roots(
-    fields: Vec<(SymId, ExprId)>,
-    roots: Vec<ExprId>,
-    work: &mut Vec<FlowWork>,
-    vals: &mut Vec<ExprFlowVal>,
-) {
-    if fields.is_empty() && roots.is_empty() {
-        vals.push(ExprFlowVal::default());
-        return;
-    }
-    let names: Vec<SymId> = fields.iter().map(|&(s, _)| s).collect();
-    work.push(FlowWork::FinishFieldsAndRoots {
-        fields: names,
-        root_count: roots.len(),
-    });
-    for r in roots.into_iter().rev() {
-        work.push(FlowWork::Visit(r));
-    }
-    for (_, e) in fields.into_iter().rev() {
-        work.push(FlowWork::Visit(e));
-    }
-}
-
-pub(super) fn schedule_merged_kids(
-    kids: &[ExprId],
-    work: &mut Vec<FlowWork>,
-    vals: &mut Vec<ExprFlowVal>,
-) {
-    match kids {
-        [] => vals.push(ExprFlowVal::default()),
-        [one] => work.push(FlowWork::Visit(*one)),
-        many => {
-            work.push(FlowWork::Merge(many.len()));
-            for &k in many.iter().rev() {
-                work.push(FlowWork::Visit(k));
-            }
-        }
-    }
+    (Some(m), Some(bf))
 }
 
 #[cfg(test)]
@@ -446,31 +298,139 @@ mod tests {
             let mut raw = Vec::new();
             for i in 0..n {
                 let path = vec![SymId(i as u32), SymId((i + 100) as u32)];
-                assert!(inc.merge_one(&path, &[i as u32]));
-                assert!(!inc.merge_one(&path, &[i as u32]));
-                assert!(inc.merge_one(&path, &[(i + 10) as u32]));
-                raw.push((path, vec![i as u32, (i + 10) as u32]));
+                assert!(inc.merge_one_with_collapse(&path, &[i as u32], false));
+                assert!(!inc.merge_one_with_collapse(&path, &[i as u32], false));
+                assert!(inc.merge_one_with_collapse(&path, &[(i + 10) as u32], false));
+                raw.push((path, vec![i as u32, (i + 10) as u32], false));
             }
-            let built = IndexedPathMap::from_entries(raw.clone());
+            let built = IndexedPathMap::from_entries_with_collapsed(raw.clone());
             assert_eq!(inc.index.is_some(), n >= PATH_INDEX_THRESHOLD);
             assert_eq!(built.index.is_some(), n >= PATH_INDEX_THRESHOLD);
             assert_eq!(inc.by_first.is_some(), n >= PATH_INDEX_THRESHOLD);
             assert_eq!(built.by_first.is_some(), n >= PATH_INDEX_THRESHOLD);
             assert_eq!(inc, built);
-            for (path, expected) in &raw {
+            for (path, expected, _) in &raw {
                 assert_eq!(inc.get(path), Some(expected.as_slice()));
                 assert_eq!(built.get(path), Some(expected.as_slice()));
                 let mut seen_inc = Vec::new();
                 let mut seen_built = Vec::new();
-                inc.for_each_with_first(path[0], |p, v| seen_inc.push((p.to_vec(), v.to_vec())));
-                built
-                    .for_each_with_first(path[0], |p, v| seen_built.push((p.to_vec(), v.to_vec())));
+                inc.for_each_with_first_collapsed(path[0], |p, v, _| {
+                    seen_inc.push((p.to_vec(), v.to_vec()));
+                });
+                built.for_each_with_first_collapsed(path[0], |p, v, _| {
+                    seen_built.push((p.to_vec(), v.to_vec()));
+                });
                 assert_eq!(seen_inc, seen_built);
                 assert_eq!(seen_inc, vec![(path.clone(), expected.clone())]);
             }
             assert_eq!(inc.get(&[SymId(999)]), None);
             assert_eq!(built.get(&[SymId(999)]), None);
-            assert_eq!(inc.into_entries(), built.into_entries());
+            let mut empty_seen = 0usize;
+            inc.for_each_with_first_collapsed(SymId(999), |_, _, _| empty_seen += 1);
+            assert_eq!(empty_seen, 0);
+            assert_eq!(
+                inc.into_entries_with_collapsed(),
+                built.into_entries_with_collapsed()
+            );
         }
+        // Empty vals no-op, upgrade existing slot to collapsed, and collapsed-prefix `get`.
+        let mut km: IndexedPathMap<u32> = IndexedPathMap::default();
+        let p4 = vec![SymId(1), SymId(2), SymId(3), SymId(4)];
+        let p5 = vec![SymId(1), SymId(2), SymId(3), SymId(4), SymId(5)];
+        assert!(!km.merge_one_with_collapse(&p4, &[], false));
+        assert!(km.merge_one_with_collapse(&p4, &[7], false));
+        assert!(km.merge_one_with_collapse(&p5, &[8], false));
+        assert_eq!(km.get(&p5), Some(&[7, 8][..]));
+        assert_eq!(
+            km.get(&[SymId(1), SymId(2), SymId(3), SymId(4), SymId(5), SymId(6)]),
+            Some(&[7, 8][..])
+        );
+
+        let mut f = super::ExprFlowVal::default();
+        let child = super::ExprFlowVal {
+            sinks: vec!["sqlQuery".to_owned()],
+            fns: vec![7],
+            param_refs: vec![super::super::param_flow::ParamFlowRef {
+                owner_nid: 1,
+                param_idx: 0,
+                src_path: vec![SymId(1)],
+                excluded_paths: vec![vec![SymId(2)]],
+                src_wild: false,
+            }],
+            ..super::ExprFlowVal::default()
+        };
+        f.attach_under_path(&[], &child);
+        super::super::path_map_ops::attach_param_refs_under_path(
+            &mut f.field_param_refs,
+            &[],
+            &child.param_refs,
+            &child.field_param_refs,
+            false,
+            false,
+        );
+        f.attach_under_path(&[SymId(10)], &child);
+        super::filter_flow_excluded(&mut f, &[]);
+        super::filter_flow_excluded(&mut f, &[Vec::new()]);
+        let wild_pr = super::super::param_flow::ParamFlowRef {
+            owner_nid: 1,
+            param_idx: 0,
+            src_path: vec![SymId(1)],
+            excluded_paths: Vec::new(),
+            src_wild: true,
+        };
+        let mut wf = super::ExprFlowVal {
+            param_refs: vec![wild_pr.clone()],
+            ..super::ExprFlowVal::default()
+        };
+        wf.field_param_refs
+            .merge_one_with_collapse(&[SymId(10)], &[wild_pr], false);
+        super::filter_flow_excluded(&mut wf, &[vec![SymId(10), SymId(11)]]);
+        f.param_refs = child.param_refs.clone();
+        super::flatten_flow_into_direct(&mut f);
+        assert!(f.collapsed && !f.sinks.is_empty() && !f.fns.is_empty());
+        let proj = super::project_flow_by_path(&f, &[SymId(99)]);
+        assert!(proj.collapsed && !proj.sinks.is_empty() && !proj.fns.is_empty());
+        let mut with_stack = vec![proj, child];
+        let after_with = super::finish_flow_with(&[vec![SymId(1)]], &mut with_stack);
+        assert!(after_with.collapsed && !after_with.sinks.is_empty());
+        // Cover `path_map_ops` collapsed-prefix projections across String, u32, and ParamFlowRef
+        // instantiations plus `r.src_wild == false && src_collapsed == true`.
+        let p4 = [SymId(1), SymId(2), SymId(3), SymId(4)];
+        let p5 = [SymId(1), SymId(2), SymId(3), SymId(4), SymId(5)];
+        let mut cf = super::ExprFlowVal {
+            param_refs: vec![super::super::param_flow::ParamFlowRef {
+                owner_nid: 1,
+                param_idx: 0,
+                src_path: vec![SymId(1)],
+                excluded_paths: vec![vec![SymId(2)]],
+                src_wild: false,
+            }],
+            collapsed: true,
+            ..super::ExprFlowVal::default()
+        };
+        cf.field_sinks
+            .merge_one_with_collapse(&p4, &["sqlQuery".to_owned()], true);
+        cf.field_fns.merge_one_with_collapse(&p4, &[42], true);
+        cf.field_param_refs
+            .merge_one_with_collapse(&p4, &cf.param_refs, true);
+        let proj5 = super::project_flow_by_path(&cf, &p5);
+        assert!(proj5.collapsed && !proj5.sinks.is_empty() && !proj5.fns.is_empty());
+        assert!(proj5.param_refs.iter().any(|r| r.src_wild));
+        let (mut pr_out, mut pr_fields, mut pr_col) =
+            (Vec::new(), IndexedPathMap::default(), false);
+        super::project_param_refs_path(
+            &wf.param_refs,
+            &wf.field_param_refs,
+            false,
+            &[SymId(9)],
+            &mut pr_out,
+            &mut pr_fields,
+            &mut pr_col,
+        );
+        assert!(pr_col && pr_out.len() == 1 && pr_out[0].src_wild);
+        let mut dc = false;
+        let (mut d_out, mut sub_out) = (Vec::new(), IndexedPathMap::default());
+        super::project_entries_by_path(&f.field_sinks, &[], &mut d_out, &mut sub_out, &mut dc);
+        assert!(d_out.is_empty());
     }
 }

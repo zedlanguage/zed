@@ -60,6 +60,7 @@ pub(super) struct PathClosureEnv {
     pub(super) fields: IndexedPathMap<ClosureBinding>,
     pub(super) substs: Vec<SubstClosureEnv>,
     pub(super) has_params: bool,
+    pub(super) collapsed: bool,
 }
 
 impl PathClosureEnv {
@@ -76,14 +77,16 @@ impl PathClosureEnv {
         for &b in &other.direct {
             changed |= merge_one_binding(arena, &mut self.direct, b);
         }
-        for (path, bs) in other.fields.iter() {
-            changed |= self.fields.merge_one(path, bs);
-        }
+        changed |= self.fields.merge_entries(&other.fields);
         for &sc in &other.substs {
             if !self.substs.contains(&sc) {
                 self.substs.push(sc);
                 changed = true;
             }
+        }
+        if other.collapsed && !self.collapsed {
+            self.collapsed = true;
+            changed = true;
         }
         self.has_params |= other.has_params;
         changed
@@ -183,6 +186,10 @@ impl ClosureEnvArena {
     }
 
     pub(super) fn single_direct(&mut self, owner: u32, slots: SlotSetId) -> EnvId {
+        self.single_direct_collapsed(owner, slots, false)
+    }
+
+    fn single_direct_collapsed(&mut self, owner: u32, slots: SlotSetId, collapsed: bool) -> EnvId {
         let binding = self.make_binding(owner, slots);
         let has_params = binding.has_params;
         self.alloc_env(PathClosureEnv {
@@ -190,6 +197,7 @@ impl ClosureEnvArena {
             fields: IndexedPathMap::default(),
             substs: Vec::new(),
             has_params,
+            collapsed,
         })
     }
 
@@ -273,13 +281,14 @@ impl ClosureEnvArena {
             ..PathClosureEnv::default()
         };
         if !snap.direct.is_empty() {
-            out.fields.merge_one(prefix, &snap.direct);
+            out.fields
+                .merge_one_with_collapse(prefix, &snap.direct, snap.collapsed);
         }
-        for (sub, bs) in snap.fields.iter() {
+        for (sub, bs, sub_c) in snap.fields.iter_with_collapsed() {
             let mut full = Vec::with_capacity(prefix.len() + sub.len());
             full.extend_from_slice(prefix);
             full.extend_from_slice(sub);
-            out.fields.merge_one(&full, bs);
+            out.fields.merge_one_with_collapse(&full, bs, sub_c);
         }
         if let Some(m) = memo {
             for sc in snap.substs {
@@ -324,22 +333,33 @@ impl ClosureEnvArena {
         memo: Option<&FastHashMap<EnvId, EnvId>>,
     ) -> EnvId {
         let first = path[0];
+        let src_collapsed = self.env(env_id).collapsed;
         let mut matched_direct: Vec<ClosureBinding> = Vec::new();
-        let mut matched_fields: Vec<(Vec<SymId>, Vec<ClosureBinding>)> = Vec::new();
+        let mut matched_fields: Vec<(Vec<SymId>, Vec<ClosureBinding>, bool)> = Vec::new();
         let mut has_params = false;
-        self.env(env_id).fields.for_each_with_first(first, |p, bs| {
-            if p == path {
-                for &b in bs {
-                    has_params |= b.has_params;
-                    matched_direct.push(b);
-                }
-            } else if p.starts_with(path) {
-                for &b in bs {
-                    has_params |= b.has_params;
-                }
-                matched_fields.push((p[path.len()..].to_vec(), bs.to_vec()));
+        let mut out_collapsed = src_collapsed;
+        if src_collapsed {
+            for &b in &self.env(env_id).direct {
+                has_params |= b.has_params;
+                matched_direct.push(b);
             }
-        });
+        }
+        self.env(env_id)
+            .fields
+            .for_each_with_first_collapsed(first, |p, bs, c| {
+                if p == path || (c && path.starts_with(p)) {
+                    out_collapsed |= c;
+                    for &b in bs {
+                        has_params |= b.has_params;
+                        matched_direct.push(b);
+                    }
+                } else if p.starts_with(path) {
+                    for &b in bs {
+                        has_params |= b.has_params;
+                    }
+                    matched_fields.push((p[path.len()..].to_vec(), bs.to_vec(), c));
+                }
+            });
         let substs_src = if memo.is_some() {
             self.env(env_id).substs.clone()
         } else {
@@ -347,13 +367,14 @@ impl ClosureEnvArena {
         };
         let mut out = PathClosureEnv {
             has_params,
+            collapsed: out_collapsed,
             ..PathClosureEnv::default()
         };
         for b in matched_direct {
             merge_one_binding(self, &mut out.direct, b);
         }
-        for (p, bs) in matched_fields {
-            out.fields.merge_one(&p, &bs);
+        for (p, bs, c) in matched_fields {
+            out.fields.merge_one_with_collapse(&p, &bs, c);
         }
         if let Some(m) = memo {
             for sc in substs_src {
@@ -401,11 +422,11 @@ impl ClosureEnvArena {
                 .any(|ex| !ex.is_empty() && p.starts_with(ex))
         };
         let env_snap = self.env(env_id).clone();
-        let entries: Vec<(Vec<SymId>, Vec<ClosureBinding>)> = env_snap
+        let entries: Vec<(Vec<SymId>, Vec<ClosureBinding>, bool)> = env_snap
             .fields
-            .iter()
-            .filter(|(p, _)| keep(p))
-            .map(|(p, bs)| (p.clone(), bs.clone()))
+            .into_entries_with_collapsed()
+            .into_iter()
+            .filter(|(p, _, _)| keep(p))
             .collect();
         let mut substs = Vec::new();
         if let Some(m) = memo {
@@ -422,15 +443,16 @@ impl ClosureEnvArena {
         let has_params = env_snap.direct.iter().any(|b| b.has_params)
             || entries
                 .iter()
-                .any(|(_, bs)| bs.iter().any(|b| b.has_params))
+                .any(|(_, bs, _)| bs.iter().any(|b| b.has_params))
             || substs
                 .iter()
                 .any(|s| self.slots(s.args).iter().any(|sl| sl.has_params(self)));
         self.alloc_env(PathClosureEnv {
             direct: env_snap.direct,
-            fields: IndexedPathMap::from_entries(entries),
+            fields: IndexedPathMap::from_entries_with_collapsed(entries),
             substs,
             has_params,
+            collapsed: env_snap.collapsed,
         })
     }
 
@@ -453,6 +475,7 @@ impl ClosureEnvArena {
                     .all(|s| s.carried_env.is_none())
         };
         if is_flat_single {
+            let collapsed = self.env(env_id).collapsed;
             let b = self.env(env_id).direct[0];
             let base_slots = self.slots(b.slots).to_vec();
             let mapped: Vec<MappedArgSlot> = base_slots
@@ -460,7 +483,7 @@ impl ClosureEnvArena {
                 .map(|s| instantiate_slot_id(self, s, callee_slots))
                 .collect();
             let sid = self.alloc_slots(mapped);
-            return self.single_direct(b.owner, sid);
+            return self.single_direct_collapsed(b.owner, sid, collapsed);
         }
         let has_params = self.slots(callee_slots).iter().any(|s| s.has_params(self));
         self.alloc_env(PathClosureEnv {
@@ -471,6 +494,7 @@ impl ClosureEnvArena {
                 args: callee_slots,
             }],
             has_params,
+            collapsed: false,
         })
     }
 }

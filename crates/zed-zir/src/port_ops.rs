@@ -14,6 +14,10 @@ pub const OP_FS_WRITE: u32 = 2;
 pub const OP_FS_EXISTS: u32 = 3;
 /// List sorted immediate directory entries inside read sandbox (`fs.list`).
 pub const OP_FS_LIST: u32 = 4;
+/// Read raw binary file contents (`fs.readBytes`).
+pub const OP_FS_READ_BYTES: u32 = 5;
+/// Write raw binary file contents (`fs.writeBytes`).
+pub const OP_FS_WRITE_BYTES: u32 = 6;
 
 /// Atomic `(wall_ns, monotonic_ns)` clock reading.
 pub const OP_CLOCK_NOW: u32 = 10;

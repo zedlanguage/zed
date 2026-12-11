@@ -432,7 +432,8 @@ pub(super) fn builtin_ambient_capability(name: &str) -> Option<Capability> {
         "randomBytes" => Some(Capability::Port("Random".to_owned())),
         "spawn" | "run" | "osSpawn" => Some(Capability::Port("Process".to_owned())),
         "connect" | "listen" => Some(Capability::Port("Socket".to_owned())),
-        "readFile" | "writeFile" | "deleteFile" | "removeFile" | "mkdir" | "rmdir" | "readDir" => {
+        "readFile" | "writeFile" | "readBytes" | "writeBytes" | "readFileBytes"
+        | "writeFileBytes" | "deleteFile" | "removeFile" | "mkdir" | "rmdir" | "readDir" => {
             Some(Capability::Port("Files".to_owned()))
         }
         "print" | "println" | "eprint" | "eprintln" | "readLine" => {
