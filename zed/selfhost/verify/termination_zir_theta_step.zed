@@ -17,7 +17,7 @@ import verify.termination_zir_arith.{int_fits_i64};
 
 import verify.termination_zir_ineq.{
   AffineArena,
-  ValModelEntry,
+  ValModelMap,
   affine_arena_as_const_int,
   val_models_get,
   val_models_insert,
@@ -75,7 +75,7 @@ add_unique_int(xs: [int], v: int) -> [int] = if contains_int(xs, v) then xs else
 ///
 /// ## Returns
 /// Updated [ThetaFrame].
-theta_frame_with_models(frame: ThetaFrame, models: [ValModelEntry]) -> ThetaFrame = ThetaFrame(
+theta_frame_with_models(frame: ThetaFrame, models: ValModelMap) -> ThetaFrame = ThetaFrame(
   region: frame.region,
   guards: frame.guards,
   fix_stops: frame.fix_stops,

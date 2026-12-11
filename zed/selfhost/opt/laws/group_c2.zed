@@ -252,7 +252,7 @@ local handler_for(m: ZirModule, c: ElseCand, sym: SymId) -> int {
   if h >= 0 { h } else { match c.default_arm { #some(d) -> d, #none -> -1 } }
 }
 
-/// Helper `resolve_all_vals` synced from Rust implementation.
+/// Resolves every SSA `ValueId` in [vs] through substitution map [batch].
 local resolve_all_vals(batch: RewriteBatch, vs: [int]) -> [int] = loop i {
   initial .out: [int] = [];
   while i < vs.len;

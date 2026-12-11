@@ -38,14 +38,14 @@ local scope_err(plan_index: int, stage: int, detail: Utf8String) -> TraceCheckRe
   #toInvalidStreamScope(ToStreamScopeErr(plan_index:, stage:, detail:)),
 );
 
-/// Checks exact equality of two [StreamEffect] values.
+/// Checks exact equality of two `StreamEffect` values.
 local eff_eq(a: StreamEffect, b: StreamEffect) -> bool = match a {
   #pure -> match b { #pure -> true, _ -> false },
   #mayFailPure(x) -> match b { #mayFailPure(y) -> x == y, _ -> false },
   #impure(x) -> match b { #impure(y) -> x == y, _ -> false },
 };
 
-/// Checks exact equality of two [OrderTag] values.
+/// Checks exact equality of two `OrderTag` values.
 local order_tag_eq(a: OrderTag, b: OrderTag) -> bool = match a {
   #lex -> match b { #lex -> true, _ -> false },
   #wave -> match b { #wave -> true, _ -> false },
@@ -86,7 +86,7 @@ local check_input_same_scope(
   }
 }
 
-/// Validates wave scope nesting rules for one [StreamStage].
+/// Validates wave scope nesting rules for one `StreamStage`.
 local check_stage_scope(plan_index: int, stage: StreamStage, stages: [StreamStage]) -> TraceCheckRes {
   sid = stage.id;
   def_s = dummy_stage();
@@ -205,7 +205,7 @@ local check_fused_stage_invariant(
   }
 }
 
-/// Validates operator-specific invariants for one [StreamStage].
+/// Validates operator-specific invariants for one `StreamStage`.
 local check_stage_invariants(plan_index: int, stage: StreamStage, stages: [StreamStage]) -> TraceCheckRes {
   sid = stage.id;
   def_s = dummy_stage();
@@ -266,7 +266,7 @@ local check_stage_input_slot(
   } else { BackEdgeCheck(has_back:, err: #ok) }
 }
 
-/// Validates a single [StreamPlan] for scope caps, dense ids, back-edges, scopes, invariants, and cycles.
+/// Validates a single `StreamPlan` for scope caps, dense ids, back-edges, scopes, invariants, and cycles.
 local verify_single_stream_plan(plan_index: int, plan: StreamPlan) -> TraceCheckRes {
   n = plan.stages.len;
   def_s = dummy_stage();
@@ -330,7 +330,7 @@ local verify_single_stream_plan(plan_index: int, plan: StreamPlan) -> TraceCheck
   }
 }
 
-/// Independently validates every attached [StreamPlan] in [plans].
+/// Independently validates every attached `StreamPlan` in [plans].
 ///
 /// Mirrors `crates/zed-verify/src/trace_order_stream.rs::verify_all_stream_plans`.
 ///

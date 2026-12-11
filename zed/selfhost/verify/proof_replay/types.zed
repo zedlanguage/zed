@@ -203,7 +203,7 @@ witness_kind_parse_str(s: Utf8String) -> #some(WitnessKind) | #none {
 /// - [payload]: Canonical encoded witness payload bytes.
 ///
 /// ## Returns
-/// 32-byte [Digest] matching `zed_verify::witness_block_digest`.
+/// 32-byte `Digest` matching `zed_verify::witness_block_digest`.
 witness_block_digest(kind: WitnessKind, payload: [int]) -> Digest {
   h0 = hasher_new(#cert).write_str(witness_block_hash_tag());
   h1 = h0.write_tag(witness_kind_to_tag(kind));

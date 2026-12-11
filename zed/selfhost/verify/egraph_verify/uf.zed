@@ -166,7 +166,7 @@ iota(n: int) -> [int] {
   }.out
 }
 
-/// Helper `build_parent_links` synced from Rust implementation.
+/// Builds flat forward-star child-to-parent links across [terms] for $O(\alpha(N))$ secret propagation.
 local build_parent_links(terms: [CertNode], n: int) {
   def_nd: CertNode = #cnConstBool(false);
   st = loop pi {
@@ -315,7 +315,7 @@ ec_uf_class_float(uf: EClassUnionFind, t: int) -> bool = get_bool(
   false,
 );
 
-/// Helper `propagate_secret_from` synced from Rust implementation.
+/// Propagates `#stSecret` upward through parent e-classes starting from newly tainted [start_root].
 local propagate_secret_from(uf0: EClassUnionFind, start_root: int) -> EClassUnionFind {
   loop {
     initial queue: [int] = [start_root];
@@ -360,7 +360,7 @@ local propagate_secret_from(uf0: EClassUnionFind, start_root: int) -> EClassUnio
   }.uf
 }
 
-/// Helper `swap_ints` synced from Rust implementation.
+/// Swaps slots [a] and [b] in intrusive cyclic e-class list [xs] to splice two classes in `O(1)`.
 local swap_ints(xs: [int], a: int, b: int) -> [int] {
   va = get_int(xs, a, 0);
   vb = get_int(xs, b, 0);

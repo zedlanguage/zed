@@ -74,10 +74,10 @@ local collect_all_rows(state: SolverState) -> [LinearIneq] = loop i {
   out
 };
 
-/// Helper `VarRowIndex` synced from Rust implementation.
+/// Flat forward-star index mapping each variable ID to the inequality rows mentioning it.
 local struct VarRowIndex { head: [int], row_id: [int], next: [int] }
 
-/// Helper `index_rows_by_var` synced from Rust implementation.
+/// Builds a [VarRowIndex] in $O(\sum |\text{row}|)$ time for reverse-elimination witness back-substitution.
 local index_rows_by_var(rows: [LinearIneq], num_vars: int) -> VarRowIndex {
   st = loop ri {
     initial .head = fill_ints(num_vars, -1);
@@ -110,7 +110,7 @@ local index_rows_by_var(rows: [LinearIneq], num_vars: int) -> VarRowIndex {
   VarRowIndex(head: st.head, row_id: st.row_id, next: st.next)
 }
 
-/// Helper `bounds_for_var_indexed` synced from Rust implementation.
+/// Computes exact integer interval `[lo, hi]` for [var] over only the indexed rows mentioning [var].
 local bounds_for_var_indexed(rows: [LinearIneq], by_var: VarRowIndex, var: int, assigned: [OptInt]) -> (
   OptInt,
   OptInt,

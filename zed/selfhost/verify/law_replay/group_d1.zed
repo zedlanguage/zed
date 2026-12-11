@@ -246,7 +246,7 @@ local simplify_singleton_array_get(st: BatchModOut, idx: ReplayIndex, arr_val: i
 /// Checks whether surviving operand [vid] is non-atom and typed appropriately for binary op [op].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Pre-step [ReplayIndex].
 /// - [op]: Binary collection primitive.
 /// - [vid]: Surviving operand `ValueId`.
@@ -268,10 +268,10 @@ local surviving_coll_ok(m: ZirModule, idx: ReplayIndex, op: PrimOp, vid: int) ->
 /// Tests whether [vid] is a statically empty collection constructed by [expected].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Pre-step [ReplayIndex].
 /// - [vid]: Candidate collection `ValueId`.
-/// - [expected]: Expected constructor [PrimOp].
+/// - [expected]: Expected constructor `PrimOp`.
 ///
 /// ## Returns
 /// `true` on an exact empty constructor match.
@@ -290,7 +290,7 @@ local is_empty_of(
 /// Mirrors `group_d1::simplify_empty_binary_coll`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Pre-step [ReplayIndex].
 /// - [b]: Active [ReplayBatch].
 /// - [op]: Binary collection primitive.
@@ -416,7 +416,7 @@ local simplify_small_map_get(
 /// Mirrors `group_d1::same_key_value`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Pre-step [ReplayIndex].
 /// - [a]: Left key `ValueId`.
 /// - [b]: Right key `ValueId`.

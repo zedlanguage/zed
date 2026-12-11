@@ -93,7 +93,7 @@ local default_frame() -> HashFrame = HashFrame(rid: -1, depth: 0, cursor: 0);
 /// Mirrors `incremental.rs::has_outer_ref`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Enclosing `RegionId`.
 /// - [vals]: Referenced `ValueId` list.
 ///
@@ -118,7 +118,7 @@ local has_outer_ref(m: ZirModule, rid: int, vals: [int]) -> bool = loop i {
 /// Mirrors `incremental.rs::next_unhashed_child`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [region_digests]: Per-`RegionId` optional digest cache.
 /// - [nid]: Target `NodeId`.
 ///
@@ -142,7 +142,7 @@ local next_unhashed_child(m: ZirModule, region_digests: [OptDigest], nid: int) -
 /// Mirrors `incremental.rs::enter_region_hash`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [rid]: Target `RegionId`.
 /// - [depth]: Lexical nesting depth.
@@ -206,9 +206,9 @@ local bump_reach(rc: [int], q: [int], nid: int) -> ([int], [int]) {
 /// Propagates initial intra-region DAG reachability from [reg]'s results and [effects].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Target `RegionId`.
-/// - [reg]: Target [Region].
+/// - [reg]: Target `Region`.
 /// - [effects]: Order-sensitive `NodeId`s in [rid].
 /// - [rc0]: Initial `reach_count` table.
 ///
@@ -265,7 +265,7 @@ local propagate_region_reach(m: ZirModule, rid: int, reg: Region, effects: [int]
 /// Mirrors `incremental.rs::init_region_reach_and_finalize`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Completed `RegionId`.
 /// - [tbl]: Active [Tier1Tables].
 /// - [interner]: Symbol interner.
@@ -327,7 +327,7 @@ local init_region_reach_and_finalize(
 /// Rejects (`#none`) on outer captures at `depth > 0`, non-Tier-1 opcodes, or multi-use `#unique` outputs.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [rid]: Enclosing `RegionId`.
 /// - [depth]: Lexical region nesting depth.
@@ -384,7 +384,7 @@ local hash_tier1_step_node(
 /// Mirrors `incremental.rs::init_func_tier1`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [fid]: Target `FuncId`.
 /// - [tbl0]: Current [Tier1Tables].

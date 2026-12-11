@@ -30,8 +30,8 @@ import zir.ir.{FuncDef, Node, ZirModule, zir_module_new};
 /// `child_regions_of_node`).
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
-/// - [node]: Visited [Node].
+/// - [m]: Source `ZirModule`.
+/// - [node]: Visited `Node`.
 /// - [region_map]: Active old-to-new `RegionId` map.
 /// - [next_r]: Next dense `RegionId` to assign.
 /// - [queue]: BFS queue of old `RegionId`s.
@@ -89,7 +89,7 @@ local assign_dense_values(vm: Map(int, int), nv: int, ids: [int]) {
 /// Stops with `.nok = false` on an out-of-bounds node or an `#apply(#direct(_))` call.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [live_nodes]: Live node IDs of the region in program order.
 /// - [rmap0]: Old-to-dense region map so far.
 /// - [nmap0]: Old-to-dense node map so far.
@@ -160,7 +160,7 @@ local visit_live_nodes(
 /// out-of-bounds region or node.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [body_rid]: Root function body `RegionId`.
 ///
@@ -223,12 +223,12 @@ local discover_func_bfs(m: ZirModule, node_tree: RegionNodeTree, body_rid: int) 
   }
 }
 
-/// Extracts function [fid] and its reachable regions into a standalone 1-function [ZirModule].
+/// Extracts function [fid] and its reachable regions into a standalone 1-function `ZirModule`.
 ///
 /// Mirrors `incremental_extract.rs::extract_single_func_module` in strictly $O(|F_{fid}|)$ time.
 ///
 /// ## Params
-/// - [m]: Full source [ZirModule].
+/// - [m]: Full source `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [fid]: Target `FuncId`.

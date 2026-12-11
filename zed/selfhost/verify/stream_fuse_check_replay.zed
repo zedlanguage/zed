@@ -120,7 +120,7 @@ local phase_slice_end(steps: [StreamFuseStep], start: int, phase: int) -> int {
   }.end
 }
 
-/// Extracts [StageArrangementInfo] fields when [stage] is a `#arrangement` node.
+/// Extracts `StageArrangementInfo` fields when [stage] is a `#arrangement` node.
 ///
 /// ## Params
 /// - [stage]: stream stage to inspect.
@@ -321,8 +321,8 @@ local replay_all_phases(
 /// Independently verifies [cert] connecting [before] to [after] in `O(V + E + |steps|)`.
 ///
 /// ## Params
-/// - [before]: unoptimized input [StreamPlan].
-/// - [after]: optimized output [StreamPlan].
+/// - [before]: unoptimized input `StreamPlan`.
+/// - [after]: optimized output `StreamPlan`.
 /// - [cert]: content-addressed [StreamFuseCert] witnessing the transformation.
 ///
 /// ## Returns

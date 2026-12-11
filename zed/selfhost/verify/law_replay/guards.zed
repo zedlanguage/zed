@@ -41,7 +41,7 @@ import zir.remap.{NodeRemapInfo, ZirInjectivityCert};
 /// Mirrors `guards.rs::is_pure_total_node`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: Target `NodeId`.
 ///
@@ -59,7 +59,7 @@ is_pure_total_node(m: ZirModule, idx: ReplayIndex, nid: int) -> bool = node_pure
 /// Mirrors `guards.rs::is_pure_total_region`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule] (signature parity with Rust).
+/// - [m]: Owning `ZirModule` (signature parity with Rust).
 /// - [idx]: Active [ReplayIndex].
 /// - [root]: Target `RegionId`.
 ///
@@ -75,7 +75,7 @@ is_pure_total_region(m: ZirModule, idx: ReplayIndex, root: int) -> bool {
 /// Mirrors `guards.rs::value_pure_total`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [v]: Target `ValueId`.
 ///
@@ -91,7 +91,7 @@ value_pure_total(m: ZirModule, idx: ReplayIndex, v: int) -> bool = match replay_
 /// Mirrors `guards.rs::value_non_atom_pure`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [v]: Target `ValueId`.
 ///
@@ -113,7 +113,7 @@ value_non_atom_pure(m: ZirModule, idx: ReplayIndex, v: int) -> bool = if !(stati
 /// Mirrors `guards.rs::is_identity_lambda`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [val]: Candidate closure `ValueId`.
 ///
@@ -140,7 +140,7 @@ is_identity_lambda(m: ZirModule, idx: ReplayIndex, val: int) -> bool = match rep
 /// Mirrors `guards.rs::is_pure_total_lambda_val`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [val]: Candidate closure `ValueId`.
 ///
@@ -160,7 +160,7 @@ is_pure_total_lambda_val(m: ZirModule, idx: ReplayIndex, val: int) -> bool = mat
 /// Mirrors `guards.rs::region_cannot_fail`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [root]: Target `RegionId`.
 ///
@@ -178,7 +178,7 @@ region_cannot_fail(m: ZirModule, idx: ReplayIndex, root: int) -> bool = region_c
 /// selectors.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [val]: Candidate predicate closure `ValueId`.
 ///
@@ -229,7 +229,7 @@ guard_compose_certs(
 /// Tests whether [ty] contains IEEE floats via `guards_core.is_float_type`.
 ///
 /// ## Params
-/// - [ty]: Candidate [ZirType].
+/// - [ty]: Candidate `ZirType`.
 ///
 /// ## Returns
 /// `true` iff float-bearing.
@@ -238,7 +238,7 @@ guard_is_float_type(ty: ZirType) -> bool = is_float_type(ty);
 /// Tests whether [ty] admits failure atoms via `guards_core.type_admits_atom`.
 ///
 /// ## Params
-/// - [ty]: Candidate [ZirType].
+/// - [ty]: Candidate `ZirType`.
 ///
 /// ## Returns
 /// `true` iff atom-admitting.
@@ -247,7 +247,7 @@ guard_type_admits_atom(ty: ZirType) -> bool = type_admits_atom(ty);
 /// Extracts a static failure atom symbol via `guards_core.static_failure_atom`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [vid]: Target `ValueId`.
 ///
@@ -259,7 +259,7 @@ guard_static_failure_atom(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(Sym
 /// Derives a sound nonzero integer witness via `guards_bounds.proved_nonzero_int`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [vid]: Candidate integer `ValueId`.
 ///
@@ -274,7 +274,7 @@ guard_proved_nonzero_int(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(int)
 /// Extracts lambda body `RegionId` via `guards_core.lambda_body_of`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [val]: Candidate closure `ValueId`.
 ///
@@ -289,7 +289,7 @@ guard_lambda_body_of(m: ZirModule, idx: ReplayIndex, val: int) -> #some(int) | #
 /// Extracts lambda `(param_count, result_count)` via `guards_core.lambda_arity`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [val]: Candidate closure `ValueId`.
 ///
@@ -313,7 +313,7 @@ guard_cert_is_identity(info: NodeRemapInfo) -> bool = cert_is_identity(info);
 /// Checks all 10 Law-16 bubbling boundaries via `guards_bounds.is_hard_bubbling_boundary`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: Consumer `NodeId`.
 /// - [input_idx]: Input slot index.

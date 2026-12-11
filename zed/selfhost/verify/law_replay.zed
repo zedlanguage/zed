@@ -69,8 +69,8 @@ local struct RawMatchedRanks { rid_keys: [int], rank_vals: [int] }
 /// Mirrors `crates/zed-verify/src/law_replay.rs::validate_and_hash`.
 ///
 /// ## Params
-/// - [m]: Target [ZirModule].
-/// - [interner]: Symbol [StringInterner].
+/// - [m]: Target `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok(Digest)` or `#err(ZirError)`.
@@ -85,7 +85,7 @@ local validate_and_hash(m: ZirModule, interner: StringInterner) -> #ok(Digest)
 /// Mirrors `crates/zed-verify/src/law_replay.rs::check_after_unique_aliases`.
 ///
 /// ## Params
-/// - [after]: Post-step or final [ZirModule].
+/// - [after]: Post-step or final `ZirModule`.
 /// - [step_idx]: Step index reported in `#forgedUniqueAlias`.
 ///
 /// ## Returns
@@ -110,7 +110,7 @@ local check_after_unique_aliases(after: ZirModule, step_idx: int) -> #ok | #err(
 /// Mirrors `crates/zed-verify/src/law_replay.rs::validate_matched_nodes`.
 ///
 /// ## Params
-/// - [before]: Pre-step [ZirModule].
+/// - [before]: Pre-step `ZirModule`.
 /// - [matched]: Step's matched node ID list.
 /// - [step_idx]: Zero-based step index.
 ///
@@ -136,7 +136,7 @@ local validate_matched_nodes(before: ZirModule, matched: [int], step_idx: int) -
 /// Scans each distinct region owning nodes in [matched] to record `(rid, position)` for every matched entry.
 ///
 /// ## Params
-/// - [before]: Pre-step [ZirModule].
+/// - [before]: Pre-step `ZirModule`.
 /// - [matched]: Matched physical `NodeId` list.
 /// - [want]: Inverse index map `node_id -> position_in_matched`.
 ///
@@ -180,7 +180,7 @@ local collect_raw_matched_ranks(before: ZirModule, matched: [int], want: Map(int
 /// Mirrors `crates/zed-verify/src/law_replay.rs::order_raw_matched` 1-to-1.
 ///
 /// ## Params
-/// - [before]: Pre-step [ZirModule].
+/// - [before]: Pre-step `ZirModule`.
 /// - [matched]: Strictly ascending raw physical `NodeId` list.
 ///
 /// ## Returns
@@ -220,10 +220,10 @@ order_raw_matched(before: ZirModule, matched: [int]) -> MatchedTranslation {
 /// Mirrors `crates/zed-verify/src/law_replay.rs::replay_step_inner` 1-to-1.
 ///
 /// ## Params
-/// - [before]: Validated pre-step [ZirModule].
+/// - [before]: Validated pre-step `ZirModule`.
 /// - [step]: Certificate [RewriteStep].
 /// - [step_idx]: Zero-based step index.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [LawReplayContext].
 ///
 /// ## Returns
@@ -268,10 +268,10 @@ replay_step_inner(
 /// Mirrors `crates/zed-verify/src/law_replay.rs::replay_law_step` 1-to-1.
 ///
 /// ## Params
-/// - [before]: Pre-step [ZirModule].
-/// - [after]: Post-step [ZirModule].
+/// - [before]: Pre-step `ZirModule`.
+/// - [after]: Post-step `ZirModule`.
 /// - [step]: Single-step [RewriteStep].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [LawReplayContext].
 ///
 /// ## Returns
@@ -301,15 +301,15 @@ replay_law_step(
 };
 
 /// Independently validates and replays an entire multi-step algebraic [VerifyCert] directly from [before] to
-/// [after] without intermediate [ZirModule] snapshots.
+/// [after] without intermediate `ZirModule` snapshots.
 ///
 /// Mirrors `crates/zed-verify/src/law_replay.rs::replay_law_cert` 1-to-1.
 ///
 /// ## Params
-/// - [before]: Initial [ZirModule].
-/// - [after]: Final [ZirModule].
+/// - [before]: Initial `ZirModule`.
+/// - [after]: Final `ZirModule`.
 /// - [cert]: Multi-step [VerifyCert].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [LawReplayContext].
 ///
 /// ## Returns
@@ -343,10 +343,10 @@ replay_law_cert(
 /// Replays a non-empty algebraic trace against explicit post-step snapshots [states_after].
 ///
 /// ## Params
-/// - [init_mod]: Validated initial [ZirModule].
-/// - [states_after]: Post-step [ZirModule] snapshots (`len == cert.steps.len`).
+/// - [init_mod]: Validated initial `ZirModule`.
+/// - [states_after]: Post-step `ZirModule` snapshots (`len == cert.steps.len`).
 /// - [cert]: Validated [VerifyCert].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [LawReplayContext].
 ///
 /// ## Returns
@@ -396,16 +396,16 @@ local replay_law_trace_steps(
   match walk.err { #some(e) -> #err(e), #none -> #ok(#proved) }
 }
 
-/// Independently validates and replays a [VerifyCert] when explicit intermediate post-step [ZirModule]
+/// Independently validates and replays a [VerifyCert] when explicit intermediate post-step `ZirModule`
 /// snapshots are provided.
 ///
 /// Mirrors `crates/zed-verify/src/law_replay.rs::replay_law_trace` 1-to-1.
 ///
 /// ## Params
-/// - [init_mod]: Initial [ZirModule] before step 0.
+/// - [init_mod]: Initial `ZirModule` before step 0.
 /// - [states_after]: Ordered post-step snapshots (`len == cert.steps.len`).
 /// - [cert]: Algebraic rewrite [VerifyCert].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [LawReplayContext].
 ///
 /// ## Returns

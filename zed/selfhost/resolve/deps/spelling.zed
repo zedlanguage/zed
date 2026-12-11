@@ -12,10 +12,6 @@ import resolve.deps.arr.{get_int};
 
 import resolve.deps.intern.{StringInterner, SymId, SymSet, interner_resolve_or_empty, sym_set_contains};
 
-import resolve.deps.sort.{sorted_insert_unique_int};
-
-import resolve.deps.text.{is_ascii_upper, str_byte, str_slice_bytes};
-
 /// Classification of how a dictionary symbol matched a spelling query.
 ///
 /// ## Variants
@@ -40,13 +36,13 @@ struct SpellingSuggestion { sym: SymId, distance: int, kind: MatchKind }
 /// - [fold_buckets]: Underscore-stripped lowercase key to sorted matching raw symbol IDs.
 /// - [indexed]: Set of all symbol IDs inserted so far.
 struct SpellingIndex {
-  exact_buckets: Map(Utf8String, [int]),
-  del_buckets: Map(Utf8String, [int]),
-  fold_buckets: Map(Utf8String, [int]),
+  exact_buckets: Map(Utf8String, Map(int, bool)),
+  del_buckets: Map(Utf8String, Map(int, bool)),
+  fold_buckets: Map(Utf8String, Map(int, bool)),
   indexed: Set(int),
 }
 
-/// Computes the ASCII case-and-underscore folded key for [text] in `O(n)`.
+/// Computes the Unicode lowercase, underscore-stripped folded key for [text] in `O(n)`.
 ///
 /// ## Params
 /// - [text]: Input identifier string.
@@ -54,14 +50,13 @@ struct SpellingIndex {
 /// ## Returns
 /// Folded key string.
 local fold_ident_key(text: Utf8String) -> Utf8String {
-  n = text.byte_len;
+  lowered = text.lower();
+  n = lowered.len;
   loop i {
     initial .out = "";
     while i < n;
-    b = str_byte(text, i);
-    if b != 95 {
-      cp = if is_ascii_upper(b) then b + 32 else b;
-      ch = if cp >= 0 && cp <= 127 then from_codepoint(cp) else str_slice_bytes(text, i, i + 1);
+    ch = lowered.char_at(i) else #outOfBounds -> "";
+    if ch != "_" {
       out' = out ++ ch;
     };
   }.out
@@ -147,19 +142,29 @@ spelling_index_new() -> SpellingIndex = SpellingIndex(
   indexed: Set(),
 );
 
-/// Inserts [raw] into bucket map [m] under key [key].
+/// Inserts [raw] into ordered bucket map [m] under [key] in `O(log |m| + log |bucket|)` time.
 ///
 /// ## Params
-/// - [m]: Bucket map from string key to raw symbol IDs.
+/// - [m]: Bucket map from string key to ordered raw symbol ID sets.
 /// - [key]: Bucket key string.
-/// - [raw]: Raw symbol ID to append.
+/// - [raw]: Raw symbol ID to insert.
 ///
 /// ## Returns
 /// Updated bucket map.
-local bucket_push(m: Map(Utf8String, [int]), key: Utf8String, raw: int) -> Map(Utf8String, [int]) {
-  cur = m.get(key) else #notFound -> [];
-  m.set(key, sorted_insert_unique_int(cur, raw))
+local bucket_push(m: Map(Utf8String, Map(int, bool)), key: Utf8String, raw: int) -> Map(
+  Utf8String,
+  Map(int, bool),
+) {
+  empty_b: Map(int, bool) = Map();
+  cur = m.get(key) else #notFound -> empty_b;
+  m.set(key, cur.set(raw, true))
 }
+
+/// Returns the sorted raw symbol IDs stored under [key] in [m], or `[]` when absent.
+local bucket_syms(m: Map(Utf8String, Map(int, bool)), key: Utf8String) -> [int] = match m.get(key) {
+  #notFound -> [],
+  b -> b.keys(),
+};
 
 /// Indexes [sym] (resolved through [it]) into [idx] in `O(L)` time.
 ///
@@ -331,7 +336,6 @@ local probe_edits_and_swaps(
   max_results: int,
 ) -> (Set(int), [SpellingSuggestion]) {
   n = query.len;
-  empty_arr: [int] = [];
   // Probe every 1-character deletion against both exact (deletions) and del (substitutions).
   r2 = loop i {
     initial .seen = seen0;
@@ -341,7 +345,7 @@ local probe_edits_and_swaps(
     p_ex = probe_bucket_syms(
       it,
       query,
-      idx.exact_buckets.get(qdel) else #notFound -> empty_arr,
+      bucket_syms(idx.exact_buckets, qdel),
       include_exact,
       has_vis,
       vis,
@@ -352,7 +356,7 @@ local probe_edits_and_swaps(
     p_dl = probe_bucket_syms(
       it,
       query,
-      idx.del_buckets.get(qdel) else #notFound -> empty_arr,
+      bucket_syms(idx.del_buckets, qdel),
       include_exact,
       has_vis,
       vis,
@@ -375,7 +379,7 @@ local probe_edits_and_swaps(
       p_sw = probe_bucket_syms(
         it,
         query,
-        idx.exact_buckets.get(swapped) else #notFound -> empty_arr,
+        bucket_syms(idx.exact_buckets, swapped),
         include_exact,
         has_vis,
         vis,
@@ -412,11 +416,10 @@ spelling_query(
   has_vis: bool,
   vis: SymSet,
 ) -> [SpellingSuggestion] = if max_results <= 0 { [] } else {
-  empty_arr: [int] = [];
   r0 = probe_bucket_syms(
     it,
     query,
-    idx.exact_buckets.get(query) else #notFound -> empty_arr,
+    bucket_syms(idx.exact_buckets, query),
     include_exact,
     has_vis,
     vis,
@@ -427,7 +430,7 @@ spelling_query(
   r1 = probe_bucket_syms(
     it,
     query,
-    idx.del_buckets.get(query) else #notFound -> empty_arr,
+    bucket_syms(idx.del_buckets, query),
     include_exact,
     has_vis,
     vis,
@@ -441,7 +444,7 @@ spelling_query(
     probe_bucket_syms(
       it,
       query,
-      idx.fold_buckets.get(folded) else #notFound -> empty_arr,
+      bucket_syms(idx.fold_buckets, folded),
       include_exact,
       has_vis,
       vis,

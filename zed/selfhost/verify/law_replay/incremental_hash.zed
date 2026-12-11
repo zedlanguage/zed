@@ -61,7 +61,7 @@ local tag_output() -> int = 80;
 /// output edge fact.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -85,17 +85,17 @@ is_order_sensitive(m: ZirModule, nid: int) -> bool = if nid < 0 || nid >= m.node
   }
 };
 
-/// Combines `m.entry` function digest (if present) and [trie] root into the module [Digest].
+/// Combines `m.entry` function digest (if present) and [trie] root into the module `Digest`.
 ///
 /// Mirrors `incremental_hash.rs::module_digest_from_trie`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [func_digests]: Per-`FuncId` digests.
-/// - [trie]: Canonical [FuncDigestTrie].
+/// - [trie]: Canonical `FuncDigestTrie`.
 ///
 /// ## Returns
-/// 32-byte module [Digest].
+/// 32-byte module `Digest`.
 module_digest_from_trie(m: ZirModule, func_digests: [Digest], trie: FuncDigestTrie) -> Digest {
   entry_d: #some(Digest) | #none = match m.entry {
     #none -> #none,
@@ -113,7 +113,7 @@ module_digest_from_trie(m: ZirModule, func_digests: [Digest], trie: FuncDigestTr
 /// ## Params
 /// - [depth]: Lexical region nesting depth.
 /// - [param_idx]: Zero-based parameter slot index.
-/// - [fact]: Parameter [EdgeFact].
+/// - [fact]: Parameter `EdgeFact`.
 /// - [interner]: Symbol interner.
 ///
 /// ## Returns
@@ -125,7 +125,7 @@ hash_param_digest(depth: int, param_idx: int, fact: EdgeFact, interner: StringIn
   match hash_edge_fact_no_region(h0, fact, interner) { #some(h1) -> #some(h1.finish), #none -> #none }
 }
 
-/// Reads an optional [Digest] slot from [table] safely using explicit `#outOfBounds`.
+/// Reads an optional `Digest` slot from [table] safely using explicit `#outOfBounds`.
 ///
 /// ## Params
 /// - [table]: Dense optional digest table.
@@ -141,9 +141,9 @@ get_opt_digest(table: [#some(Digest) | #none], idx: int) -> #some(Digest) | #non
 /// Mirrors `incremental_hash.rs::hash_node_kind`.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
-/// - [m]: Owning [ZirModule].
-/// - [node]: RVSDG [Node].
+/// - [h]: Active `Hasher`.
+/// - [m]: Owning `ZirModule`.
+/// - [node]: RVSDG `Node`.
 /// - [value_digests]: Per-`ValueId` optional digests.
 /// - [region_digests]: Per-`RegionId` optional digests.
 /// - [interner]: Symbol interner.
@@ -218,7 +218,7 @@ local hash_node_kind(
 /// Hashes all input value digests of a node into [h].
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [inputs]: Node input `ValueId` slice.
 /// - [value_digests]: Per-`ValueId` optional digests.
 ///
@@ -254,7 +254,7 @@ local hash_node_input_digests(h: Hasher, inputs: [int], value_digests: [#some(Di
 /// Mirrors `incremental_hash.rs::hash_node_and_outputs`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: Target `NodeId`.
 /// - [value_digests]: Per-`ValueId` optional digests.
@@ -333,14 +333,14 @@ hash_node_and_outputs(
   }
 };
 
-/// Writes a framed slice of [Digest]s into [h] matching `Hasher::write_slice`.
+/// Writes a framed slice of `Digest`s into [h] matching `Hasher::write_slice`.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [ds]: Digest slice.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 write_digest_slice(h: Hasher, ds: [Digest]) -> Hasher = loop i {
   initial cur = hasher_begin_slice(h, ds.len);
   while i < ds.len;

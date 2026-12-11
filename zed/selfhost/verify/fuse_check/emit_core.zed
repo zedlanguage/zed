@@ -1,7 +1,7 @@
 //! Shared RVSDG loop-emission primitives backing vertical and horizontal replay.
 //!
 //! Mirrors: crates/zed-verify/src/fuse_check/emit.rs 1-to-1 (the unit is named `emit_core` because `emit` is
-//! a reserved keyword). Every emitter threads the owning [ZirModule] and [EditBatch] through explicit output
+//! a reserved keyword). Every emitter threads the owning `ZirModule` and [EditBatch] through explicit output
 //! records instead of `&mut` borrows.
 
 import span.types.{Span};
@@ -41,8 +41,8 @@ type SourceKind = #array | #range | #map;
 /// - [kind]: Iteration [SourceKind].
 /// - [keys_arr]: Hoisted `MapKeys` array for map sources.
 /// - [vals_arr]: Hoisted `MapValues` array for map sources.
-/// - [key_fact]: [EdgeFact] of the per-iteration key.
-/// - [elem_fact]: [EdgeFact] of the per-iteration element.
+/// - [key_fact]: `EdgeFact` of the per-iteration key.
+/// - [elem_fact]: `EdgeFact` of the per-iteration element.
 struct SourceIter {
   src: int,
   len_val: int,
@@ -56,7 +56,7 @@ struct SourceIter {
 /// Module, batch, and optional [SourceIter] produced by [emit_source_setup].
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [iter]: `#some(SourceIter)` for iterable sources, `#none` otherwise.
 struct SourceSetupOut { module: ZirModule, batch: EditBatch, iter: #some(SourceIter) | #none }
@@ -64,7 +64,7 @@ struct SourceSetupOut { module: ZirModule, batch: EditBatch, iter: #some(SourceI
 /// Module, batch, and a `(first, second)` value pair produced by the pair emitters.
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [first]: First emitted `ValueId` (key, next index, or zero).
 /// - [second]: Second emitted `ValueId` (element, continue flag, or `has_elems`).
@@ -73,7 +73,7 @@ struct ValPairOut { module: ZirModule, batch: EditBatch, first: int, second: int
 /// Module, batch, and value list produced by a loop-body builder or gamma emission.
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [vals]: Emitted `ValueId` list.
 struct ValsOut { module: ZirModule, batch: EditBatch, vals: [int] }
@@ -81,13 +81,13 @@ struct ValsOut { module: ZirModule, batch: EditBatch, vals: [int] }
 /// Result of [emit_guarded_theta].
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [theta_nid]: `NodeId` of the emitted fused Theta.
 /// - [outs]: Output `ValueId`s of the wrapping two-branch Gamma.
 struct GuardedThetaOut { module: ZirModule, batch: EditBatch, theta_nid: int, outs: [int] }
 
-/// Returns the [EdgeFact] of [v], or `#none` when [v] is out of range.
+/// Returns the `EdgeFact` of [v], or `#none` when [v] is out of range.
 local fact_opt(m: ZirModule, v: int) -> #some(EdgeFact) | #none = if v < 0 || v >= m.edge_facts.len {
   #none
 } else { #some(m.edge_facts[v] else #outOfBounds -> edge_fact_unknown()) };
@@ -95,7 +95,7 @@ local fact_opt(m: ZirModule, v: int) -> #some(EdgeFact) | #none = if v < 0 || v 
 /// Classifies the iteration domain of [src] mirroring `emit::source_kind_of`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [src]: Source `ValueId`.
 ///
 /// ## Returns
@@ -115,12 +115,12 @@ source_kind_of(m: ZirModule, src: int) -> #some(SourceKind) | #none = match fact
 /// Mirrors `emit::emit_source_setup`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [rid]: Outer `RegionId` receiving the setup nodes.
 /// - [anchor]: `NodeId` the setup nodes are spliced before.
 /// - [root_src]: Unresolved source `ValueId`.
-/// - [span]: Source [Span] for the emitted nodes.
+/// - [span]: Source `Span` for the emitted nodes.
 ///
 /// ## Returns
 /// [SourceSetupOut] whose `iter` is `#none` for non-iterable sources.
@@ -220,12 +220,12 @@ local emit_map_source_setup(
 /// Mirrors `emit::emit_source_elem`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [body]: Theta body `RegionId`.
 /// - [it]: Hoisted [SourceIter].
 /// - [idx_val]: Induction index `ValueId`.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [ValPairOut] with `first = key` and `second = element`.
@@ -272,12 +272,12 @@ emit_source_elem(
 /// Mirrors `emit::emit_step_advance`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [body]: Theta body `RegionId`.
 /// - [idx_param]: Induction index parameter `ValueId`.
 /// - [len_val]: Hoisted length `ValueId`.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [ValPairOut] with `first = next_i` and `second = cont`.
@@ -331,14 +331,14 @@ drop_first(xs: [int]) -> [int] = loop i {
 /// `(module, batch, theta_body, idx_param, acc_params)` and returns the next-iteration accumulator values.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [rid]: Outer `RegionId` receiving the Gamma.
 /// - [anchor]: `NodeId` the Gamma and its setup are spliced before.
 /// - [it]: Hoisted [SourceIter].
 /// - [init_accs]: Initial accumulator `ValueId`s.
-/// - [acc_facts]: Accumulator [EdgeFact]s.
-/// - [span]: Source [Span].
+/// - [acc_facts]: Accumulator `EdgeFact`s.
+/// - [span]: Source `Span`.
 /// - [build_body]: Loop-body builder closure.
 ///
 /// ## Returns
@@ -423,15 +423,15 @@ local emit_zero_lt_len(
 /// Mirrors `emit::emit_two_branch_gamma`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [rid]: Owning `RegionId`.
 /// - [anchor]: Optional anchor `NodeId`.
 /// - [sel]: Boolean selector `ValueId`.
 /// - [false_br]: Branch region taken when [sel] is `false`.
 /// - [true_br]: Branch region taken when [sel] is `true`.
-/// - [out_facts]: Output [EdgeFact]s.
-/// - [span]: Source [Span].
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [ValsOut] carrying the Gamma output `ValueId`s.

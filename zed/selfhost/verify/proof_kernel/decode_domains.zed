@@ -1,4 +1,4 @@
-//! Canonical binary decoders for [EvalDomain], [CaseDomain], [ProofPath], and [SymId] lists.
+//! Canonical binary decoders for [EvalDomain], [CaseDomain], [ProofPath], and `SymId` lists.
 //!
 //! Mirrors: crates/zed-verify/src/proof_kernel/decode_expr.rs (`read_eval_domain`, `read_case_domain`,
 //! `read_path`, and `read_syms`).
@@ -15,7 +15,7 @@ import verify.codec.{Reader, reader_byte, reader_count, reader_count_min, reader
 
 import intern.interner.{SymId};
 
-/// Pair returned when decoding a [SymId] slice.
+/// Pair returned when decoding a `SymId` slice.
 ///
 /// ## Fields
 /// - [reader]: Advanced [Reader].
@@ -43,7 +43,7 @@ struct ReadCaseDomain { reader: Reader, domain: CaseDomain }
 /// - [path]: Decoded [ProofPath].
 struct ReadPath { reader: Reader, path: ProofPath }
 
-/// Decodes a length-prefixed [SymId] slice mirroring `read_syms`.
+/// Decodes a length-prefixed `SymId` slice mirroring `read_syms`.
 ///
 /// ## Params
 /// - [r]: Active [Reader].

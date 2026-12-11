@@ -189,7 +189,7 @@ sort_highs_desc(xs: [HighNode]) -> [HighNode] {
 /// producer is listed in [prod_map]; a producer already claimed, or a source with extra uses, escapes.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [idx]: [VerifyIndex] of [before].
 /// - [prod_map]: Analyzed producers.
 /// - [rid]: Consumer `RegionId`.
@@ -280,7 +280,7 @@ local reverse_stages(xs: [ProducerStage]) -> [ProducerStage] = loop i {
 /// One iteration of the `while seen_vals.insert(cur_val)` loop of `collect_vertical_chain`.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [idx]: [VerifyIndex] of [before].
 /// - [prod_map]: Analyzed producers.
 /// - [rid]: Consumer `RegionId`.
@@ -323,7 +323,7 @@ local chain_walk_step(
 /// Mirrors `replay_vert::step_chain_producer`.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [idx]: [VerifyIndex] of [before].
 /// - [prod_map]: Analyzed producers.
 /// - [rid]: Consumer `RegionId`.
@@ -370,7 +370,7 @@ local step_chain_producer(
 /// Mirrors `replay_vert::step_high_producer`.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [rid]: Consumer `RegionId`.
 /// - [ph]: Producer [HighNode].
 /// - [acc]: Current [ChainAccum].

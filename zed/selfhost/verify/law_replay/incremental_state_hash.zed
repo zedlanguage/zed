@@ -49,7 +49,7 @@ import zir.ir.{ZirModule};
 ///
 /// ## Fields
 /// - [func_digests]: Per-`FuncId` cached α-invariant digests.
-/// - [func_trie]: Canonical [FuncDigestTrie] over `(exported, func_digest)`.
+/// - [func_trie]: Canonical `FuncDigestTrie` over `(exported, func_digest)`.
 /// - [func_tier1_ok]: Per-`FuncId` Tier-1 incremental hashing eligibility mask.
 /// - [all_func_digests_valid]: `true` when [func_digests] and [func_trie] match the module digest.
 /// - [region_digests]: Per-`RegionId` optional digests.
@@ -92,10 +92,10 @@ local empty_init_hashes(f_len: int, base_tbl: Tier1Tables) -> InitHashesOut = In
   region_unreached: base_tbl.region_unreached,
 );
 
-/// Builds the [FuncDigestTrie], verifies equality against [expected_hash], and packages [InitHashesOut].
+/// Builds the `FuncDigestTrie`, verifies equality against [expected_hash], and packages [InitHashesOut].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [fd]: Computed per-`FuncId` digests.
 /// - [t1]: Per-`FuncId` Tier-1 eligibility flags.
 /// - [tbl]: Populated [Tier1Tables].
@@ -143,12 +143,12 @@ local finalize_init_hashes(
 /// Mirrors `incremental.rs::init_hashes`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [idx]: Built [ReplayIndex].
 /// - [node_tree]: Built [RegionNodeTree].
 /// - [func_has_calls]: Per-`FuncId` direct-call flag table.
 /// - [has_any_unique_conflict]: `true` when [m] already contains conflicting multi-use `#unique` values.
-/// - [expected_hash]: Validated module [Digest] of [m].
+/// - [expected_hash]: Validated module `Digest` of [m].
 /// - [interner]: Symbol interner.
 ///
 /// ## Returns

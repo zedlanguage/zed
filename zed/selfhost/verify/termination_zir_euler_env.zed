@@ -290,7 +290,7 @@ local step_enter_gamma(
 ///
 /// ## Params
 /// - [module]: ZIR module.
-/// - [reg]: enclosing [Region].
+/// - [reg]: enclosing `Region`.
 /// - [nid]: node id to inspect.
 /// - [frame]: current [EnterFrame].
 ///

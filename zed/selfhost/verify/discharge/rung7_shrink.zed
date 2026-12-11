@@ -195,7 +195,7 @@ local eval_with_override(
   match eval_implication(premises, goal, env) { #impOk(res) -> !res, #impErr(_) -> false }
 }
 
-/// Helper `shrink_val_with_test` synced from Rust implementation.
+/// Shrinks scalar, atom, or collection [cur] within [dom] while keeping the predicate falsified.
 local shrink_val_with_test(
   dom: BinderDomain,
   cur: ProofVal,

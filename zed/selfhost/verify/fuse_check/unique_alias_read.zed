@@ -48,7 +48,7 @@ local is_atom_inspection_op(op: PrimOp) -> bool = match op {
 /// Mirrors `unique_alias::value_may_be_atom`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -80,7 +80,7 @@ local value_may_be_atom(m: ZirModule, vid: int) -> bool {
 /// Returns `true` iff [vid] is a non-atom numeric scalar (`#int`, `#rat`, `#f64`, `#f32`).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -96,10 +96,10 @@ local value_is_numeric_non_atom(m: ZirModule, vid: int) -> bool = !value_may_be_
 /// Mirrors `unique_alias::is_borrowed_read_slot`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [ins]: All input `ValueId`s of the node.
 /// - [vid]: Value at [slot].
-/// - [kind]: Node [NodeKind].
+/// - [kind]: Node `NodeKind`.
 /// - [slot]: Zero-based operand slot index.
 ///
 /// ## Returns

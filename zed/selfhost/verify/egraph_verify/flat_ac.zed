@@ -55,7 +55,7 @@ local add_ac_accum(a: AcAccum, b: AcAccum) -> AcAccum = AcAccum(
   cnt: wrap_u128(a.cnt + b.cnt),
 );
 
-/// Finalizes an `AcMulti` accumulator [sum] under [op] into its canonical flattened [Digest].
+/// Finalizes an `AcMulti` accumulator [sum] under [op] into its canonical flattened `Digest`.
 local finish_ac_digest(op: CertAcOp, sum: AcAccum) -> Digest {
   h0 = hasher_new(#cert).write_str("zed.egraph_flat_ac.v1").write_u8(cert_ac_tag(op));
   h1 = h0.write_bytes(int_to_le_bytes(sum.l0, 16));

@@ -51,7 +51,7 @@ struct ReadInt { val: int, reader: Reader }
 /// - [reader]: advanced decoder state.
 struct ReadBytes { bytes: [int], reader: Reader }
 
-/// Decoded 32-byte [Digest] paired with the advanced [Reader].
+/// Decoded 32-byte `Digest` paired with the advanced [Reader].
 ///
 /// ## Fields
 /// - [digest]: decoded 32-byte digest.
@@ -243,7 +243,7 @@ reader_count_min(r: Reader, min_elem_bytes: int) -> ReadIntRes {
 /// Reads an element count with minimum 1 byte per element (`reader_count_min(r, 1)`).
 reader_count(r: Reader) -> ReadIntRes = reader_count_min(r, 1);
 
-/// Reads a raw 32-byte [Digest] from [r].
+/// Reads a raw 32-byte `Digest` from [r].
 reader_digest(r: Reader) -> ReadDigestRes = match reader_take(r, 32) {
   #err(e) -> #err(e),
   #ok(tb) -> #ok(ReadDigest(digest: digest_from_bytes(tb.bytes), reader: tb.reader)),

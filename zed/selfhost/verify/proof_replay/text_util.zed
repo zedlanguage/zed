@@ -121,7 +121,7 @@ decode_lower_hex(hex: Utf8String, max_bytes: int) -> #some([int]) | #none {
   }
 }
 
-/// Parses a strictly 64-character lowercase hexadecimal [Digest].
+/// Parses a strictly 64-character lowercase hexadecimal `Digest`.
 ///
 /// ## Params
 /// - [s]: Candidate 64-char lowercase hex string.

@@ -198,6 +198,8 @@ import resolve.deps.ast_decl.{AstDeclFunction, AstDeclInterface, AstDeclSignatur
 import resolve.deps.ast_expr.{AstExprLambda, AstExprMethodCall, AstExprWithFacet, AstRemapBinder, AstRemapClause, AstRemapOutLevel};
 import resolve.deps.ast_ops.{AstParam};
 import resolve.deps.intern.{interner_intern, interner_new};
+import resolve.deps.sort.{sorted_insert_unique_int};
+import resolve.deps.spelling.{matches_folded};
 import resolve.export_hash.{compute_unit_export_address};
 import resolve.grants_caps_base.{builtin_call_capability, port_member_capability};
 import resolve.lookup.{resolve_unit};
@@ -252,7 +254,10 @@ local probe_scan_tables_caps() -> Utf8String {
   net_b = match builtin_call_capability("netTcpConnect") { #none -> "none", c -> capability_display(c) };
   can_b = capability_display(capability_canonical(#capNamed("bench")));
   dup_rej = match parse_libraries_str("foo: x86_64 = a.so; foo: x86_64 = b.so;", span_synthetic()) { #libsErr(_) -> true, #libsOk(_) -> false };
-  joined ++ "|" ++ (if t_ok then "1" else "0") ++ "|" ++ show(mask) ++ "|" ++ pmu_m ++ "|"
+  u_ok = matches_folded("Caf\u{00E9}_Var", "caf\u{00E9}var") && !matches_folded("Caf\u{00E9}_Var", "cafvar");
+  si = sorted_insert_unique_int(sorted_insert_unique_int(sorted_insert_unique_int([], 30), 10), 20);
+  s_ok = si.len == 3 && get_int(si, 0, -1) == 10 && get_int(si, 1, -1) == 20 && get_int(si, 2, -1) == 30;
+  joined ++ "|" ++ (if t_ok && u_ok && s_ok then "1" else "0") ++ "|" ++ show(mask) ++ "|" ++ pmu_m ++ "|"
     ++ pmu_b ++ "|" ++ net_b ++ "|" ++ can_b ++ "|" ++ (if dup_rej then "1" else "0")
 }
 
@@ -503,13 +508,20 @@ import verify.fptaylor.model.{FpInputOp, FpNode, FpTaylorDag};
 import verify.fptaylor.taylor.{analyze_fptaylor_dag};
 import verify.fuse_check.compact.{compact_module_with_node_map};
 import verify.fuse_check.index_edits.{edit_batch_new};
+import verify.par_fork_verify.spec_primitives.{is_pure_total_spec_prim};
 import verify.proof_kernel.term.{LawId};
-import verify.termination_error.{int_map_get};
+import verify.termination_error.{int_map_get, int_map_new};
 import verify.termination_zir_arith.{domain_int_bounds};
+import verify.termination_zir_arith_ops.{prim_allocates_heap};
 import verify.termination_zir_bounds_eval.{MemberParamBound, caller_param_bounds};
 import verify.termination_zir_ineq_ext.{VarTarget};
+import verify.termination_zir_walk.{extract_member_facts};
+import verify.trace_order_scc.{verify_recursive_scc_completeness};
 import verify.trace_order_scc_rank.{child_regions_with_offsets, ctrl_fwd_inputs};
-import zir.facts.{DomainSummary, IntInterval};
+import span.types.{span_synthetic};
+import zir.builder.{builder_begin_function, builder_finish, builder_new, builder_set_entry, builder_set_region_results, param_spec_new};
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+import zir.facts.{DomainSummary, IntInterval, edge_fact_typed};
 import zir.ir.{zir_module_new};
 import zir.ir_ops.{IdSpan};
 import zir.stream_ir.{StreamPlan, StreamStage};
@@ -520,81 +532,22 @@ main() -> Utf8String {
   cc_ok = match cost_expr_eval_const_u64(huge) { #none -> true, #some(_) -> false };
 
   cfg = discharge_config_default();
-  r1_res = run_rung1(
-    [
-      ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone),
-      ObligationBinder(var: sym_id(1), domain: #bdIntRange(IntRangeBounds(lo: 5, hi: 2)), explicit_bmc_bound: #bmcNone),
-    ],
-    [],
-    pe_binary(#eq, pe_var(sym_id(0)), pe_int(999)),
-    true,
-    cfg,
-  );
-  r1_ok = match r1_res {
-    #roProved(po) -> match po.grade { #ogCheckedExhaustive(g) -> g.checked_points == 0, _ -> false },
-    _ -> false,
-  };
-
-  sx = sym_id(10);
-  sf = sym_id(11);
-  rule_let = RewriteLawSpec(
-    id: LawId(raw: 1), binders: [sx],
-    lhs: pe_call(sf, [pe_var(sx), pe_int(0), pe_int(0), pe_int(0), pe_int(0)]),
-    rhs: pe_let(sx, pe_int(1), pe_binary(#add, pe_var(sx), pe_var(sx))),
-  );
+  r1_res = run_rung1([ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone), ObligationBinder(var: sym_id(1), domain: #bdIntRange(IntRangeBounds(lo: 5, hi: 2)), explicit_bmc_bound: #bmcNone)], [], pe_binary(#eq, pe_var(sym_id(0)), pe_int(999)), true, cfg);
+  r1_ok = match r1_res { #roProved(po) -> match po.grade { #ogCheckedExhaustive(g) -> g.checked_points == 0, _ -> false }, _ -> false };
+  sx = sym_id(10); sf = sym_id(11);
+  rule_let = RewriteLawSpec(id: LawId(raw: 1), binders: [sx], lhs: pe_call(sf, [pe_var(sx), pe_int(0), pe_int(0), pe_int(0), pe_int(0)]), rhs: pe_let(sx, pe_int(1), pe_binary(#add, pe_var(sx), pe_var(sx))));
   r3_acyc_ok = is_weakly_term_acyclic([rule_let]);
   rule_simp = RewriteLawSpec(id: LawId(raw: 2), binders: [sx], lhs: pe_call(sf, [pe_var(sx)]), rhs: pe_var(sx));
-  r3_tup_ok = match apply_one_rewrite_iter(#tuple([pe_call(sf, [pe_int(7)])]), [rule_simp]) {
-    #peSome(#tuple(_)) -> true, _ -> false,
-  };
-
-  ss = sym_id(20);
-  sreach = sym_id(21);
-  until_hint = #ihHoareLoop(HoareLoopHint(
-    state_var: ss, reach: sreach, init_expr: pe_int(0),
-    guard: pe_binary(#ge, pe_var(ss), pe_int(5)),
-    step_expr: pe_binary(#add, pe_var(ss), pe_int(1)), is_until: true,
-  ));
-  r4_until_ok = match run_rung4(
-    [ObligationBinder(var: ss, domain: #bdInt, explicit_bmc_bound: #bmcNone)],
-    [pe_call(sreach, [pe_var(ss)])],
-    pe_binary(#le, pe_var(ss), pe_int(5)),
-    #ihSome(until_hint),
-    [],
-    cfg,
-  ) { #roProved(_) -> false, _ -> true };
-
-  sa = sym_id(30);
-  sb = sym_id(31);
+  r3_tup_ok = match apply_one_rewrite_iter(#tuple([pe_call(sf, [pe_int(7)])]), [rule_simp]) { #peSome(#tuple(_)) -> true, _ -> false };
+  ss = sym_id(20); sreach = sym_id(21);
+  until_hint = #ihHoareLoop(HoareLoopHint(state_var: ss, reach: sreach, init_expr: pe_int(0), guard: pe_binary(#ge, pe_var(ss), pe_int(5)), step_expr: pe_binary(#add, pe_var(ss), pe_int(1)), is_until: true));
+  r4_until_ok = match run_rung4([ObligationBinder(var: ss, domain: #bdInt, explicit_bmc_bound: #bmcNone)], [pe_call(sreach, [pe_var(ss)])], pe_binary(#le, pe_var(ss), pe_int(5)), #ihSome(until_hint), [], cfg) { #roProved(_) -> false, _ -> true };
+  sa = sym_id(30); sb = sym_id(31);
   nested_dom = #bdTuple([#bdTuple([#bdInt, #bdBool]), #bdFiniteAtoms([sa, sb])]);
-  shrunk = shrink_assignment(
-    [ObligationBinder(var: sym_id(32), domain: nested_dom, explicit_bmc_bound: #bmcNone)],
-    [SymValBinding(var: sym_id(32), val: #tuple([#tuple([#int(100), #bool(true)]), #atom(sb)]))],
-    [], pe_binary(#eq, pe_int(0), pe_int(1)),
-  );
-  r7_ok = match (shrunk.bindings[0] else #outOfBounds -> SymValBinding(var: sym_id(0), val: #int(9))).val {
-    #tuple(outer) -> match outer[0] {
-      #tuple(inner) -> match (inner[0], inner[1], outer[1]) {
-        (#int(0), #bool(false), #atom(at)) -> at.raw == sa.raw, _ -> false,
-      },
-      _ -> false,
-    },
-    _ -> false,
-  };
-
-  terms_d4: [CertNode] = [
-    #cnVar(0),
-    #cnOp(CertOpNode(tag: 7, args: [0])),
-    #cnOp(CertOpNode(tag: 7, args: [1])),
-    #cnOp(CertOpNode(tag: 7, args: [2])),
-    #cnOp(CertOpNode(tag: 7, args: [3])),
-    #cnConstInt(0),
-    #cnAcMulti(CertAcNode(op: #caMul, args: [4, 5])),
-  ];
-  cert_d4 = egraph_cert_new(
-    terms_d4, 6, 5,
-    [CertStep(lhs: 6, rhs: 5, justification: #cjRule(JustRule(rule_id: 3, forward: true, safety: #crsPublicOnly)))],
-  );
+  shrunk = shrink_assignment([ObligationBinder(var: sym_id(32), domain: nested_dom, explicit_bmc_bound: #bmcNone)], [SymValBinding(var: sym_id(32), val: #tuple([#tuple([#int(100), #bool(true)]), #atom(sb)]))], [], pe_binary(#eq, pe_int(0), pe_int(1)));
+  r7_ok = match (shrunk.bindings[0] else #outOfBounds -> SymValBinding(var: sym_id(0), val: #int(9))).val { #tuple(outer) -> match outer[0] { #tuple(inner) -> match (inner[0], inner[1], outer[1]) { (#int(0), #bool(false), #atom(at)) -> at.raw == sa.raw, _ -> false }, _ -> false }, _ -> false };
+  terms_d4: [CertNode] = [#cnVar(0), #cnOp(CertOpNode(tag: 7, args: [0])), #cnOp(CertOpNode(tag: 7, args: [1])), #cnOp(CertOpNode(tag: 7, args: [2])), #cnOp(CertOpNode(tag: 7, args: [3])), #cnConstInt(0), #cnAcMulti(CertAcNode(op: #caMul, args: [4, 5]))];
+  cert_d4 = egraph_cert_new(terms_d4, 6, 5, [CertStep(lhs: 6, rhs: 5, justification: #cjRule(JustRule(rule_id: 3, forward: true, safety: #crsPublicOnly)))]);
   pol_sec = verify_policy_with_secret_vars(verify_policy_strict_default(), [0]);
   eg_sec_ok = match verify_egraph_cert(cert_d4, pol_sec) { #err(#egSecretViolation(_)) -> true, _ -> false };
 
@@ -630,11 +583,29 @@ main() -> Utf8String {
 
   fwd_g = ctrl_fwd_inputs(#parFork(#all, #guarded, 0, IdSpan(start: 0, len: 0)), [99, 1, 2]);
   to_ok = fwd_g.len == 2 && child_regions_with_offsets(zir_module_new(), #parBool(#and, false, IdSpan(start: 0, len: 0))).len == 0;
+  alloc13 = prim_allocates_heap(#codecApply, 1) && prim_allocates_heap(#dbspApply, 1)
+    && prim_allocates_heap(#keypathShow, 1) && prim_allocates_heap(#keypathOrigin, 3)
+    && prim_allocates_heap(#keypathOriginShow, 1) && prim_allocates_heap(#keypathShard, 3)
+    && prim_allocates_heap(#keypathEntries, 1) && prim_allocates_heap(#rtCompile, 1)
+    && prim_allocates_heap(#grammarParse, 1) && prim_allocates_heap(#grammarSerialize, 1)
+    && prim_allocates_heap(#grammarParseRecover, 1) && prim_allocates_heap(#storeOp, 1)
+    && prim_allocates_heap(#collPatch, 3) && !prim_allocates_heap(#parFold, 2)
+    && !is_pure_total_spec_prim(#keypathShow) && !is_pure_total_spec_prim(#keypathShard)
+    && !is_pure_total_spec_prim(#storeOp) && !is_pure_total_spec_prim(#collPatch);
+  sp0 = span_synthetic(); intf = edge_fact_typed(#int); ep: [int] = [];
+  (cb1, cfid, crid, cps) = builder_begin_function(builder_new(), sym_id(50), [param_spec_new(intf)], true, sp0) else #err(_) -> (builder_new(), 0, 0, ep);
+  (cb2, _, cflg) = builder_emit_const(cb1, crid, #int(32), intf, sp0) else #err(_) -> (cb1, 0, 0);
+  (cb3, _, cpo) = builder_emit_prim(cb2, crid, #collPatch, [cps[0] else #outOfBounds -> 0, cps[0] else #outOfBounds -> 0, cflg], intf, sp0) else #err(_) -> (cb2, 0, 0);
+  m_cp = builder_finish(builder_set_entry(builder_set_region_results(cb3, crid, [cpo]) else #err(_) -> cb3, cfid));
+  mf_cp = extract_member_facts(m_cp, crid, int_map_new());
+  scc_cp = match verify_recursive_scc_completeness(m_cp, []) { #ok(r) -> r.has_unresolved_indirect, #err(_) -> false };
+  cp_ok = mf_cp.has_heap_alloc && mf_cp.has_combinator_op && scc_cp;
 
   (if cc_ok then "1" else "0") ++ (if r1_ok then "1" else "0") ++ (if r3_acyc_ok then "1" else "0")
     ++ (if r3_tup_ok then "1" else "0") ++ (if r4_until_ok then "1" else "0") ++ (if r7_ok then "1" else "0")
     ++ (if eg_sec_ok then "1" else "0") ++ (if fp_ok then "1" else "0") ++ (if fc_ok then "1" else "0")
     ++ (if db_ok then "1" else "0") ++ (if neq_ok then "1" else "0") ++ (if to_ok then "1" else "0")
+    ++ (if alloc13 && cp_ok then "1" else "0")
 }
 "#;
 
@@ -671,7 +642,7 @@ fn verify_delta_sync_differential_parity_and_4way_elf() -> TestRes {
 
     let pkgs = &["verify", "zir", "span", "hash", "ds", "intern", "num"];
     let got = run_staged_jit("verify_delta_jit", pkgs, VERIFY_DELTA_PROBE)?;
-    assert_eq!(got, "\"111111111111\"", "verify JIT differential parity");
+    assert_eq!(got, "\"1111111111111\"", "verify JIT differential parity");
     assert_4way_elf("verify_delta_4way", pkgs, VERIFY_4WAY_ELF_PROBE, "\"111\"")
 }
 
@@ -688,6 +659,7 @@ import opt.fold_plan_flags.{
 import opt.fold_plan_lower.{apply_fold_plans, check_par_fold_flags, decode_par_fold_flags, encode_par_fold_flags};
 import opt.hoist.region.{build_region_tree, is_fallible_kind};
 import opt.laws.boundary_repr.{build_boundary_repr_reqs, subst_preserves_boundary_repr};
+import opt.par_fork_plan.spec_prims.{check_spec_prim};
 import opt.placement.model.{placement_config_new, placement_profile_multicore_cpu};
 import opt.placement.taint.{propagate_secret_taint};
 import opt.proof_catalog.ddg_unlock_types.{is_branch_grounded};
@@ -710,13 +682,8 @@ import zir.ir.{ZirModule, zir_module_new};
 
 /// Builds a guarded `len != 0` integer array-sum `Theta` module for `apply_fold_plans`.
 local build_guarded_sum_theta() -> ZirModule {
-  sp = span_synthetic();
-  int_f = edge_fact_typed(#int);
-  bool_f = edge_fact_typed(#bool);
-  arr_f = edge_fact_typed(#array(#int));
-  empty_ps: [int] = [];
-  (b1, fid, rid, ps) = builder_begin_function(builder_new(), sym_id(0), [param_spec_new(arr_f)], true, sp)
-    else #err(_) -> (builder_new(), 0, 0, empty_ps);
+  sp = span_synthetic(); int_f = edge_fact_typed(#int); bool_f = edge_fact_typed(#bool); arr_f = edge_fact_typed(#array(#int)); empty_ps: [int] = [];
+  (b1, fid, rid, ps) = builder_begin_function(builder_new(), sym_id(0), [param_spec_new(arr_f)], true, sp) else #err(_) -> (builder_new(), 0, 0, empty_ps);
   arr = ps[0] else #outOfBounds -> 0;
   (b2, _, len_v) = builder_emit_prim(b1, rid, #arrayLen, [arr], int_f, sp) else #err(_) -> (b1, 0, 0);
   (b3, _, zero_v) = builder_emit_const(b2, rid, #int(0), int_f, sp) else #err(_) -> (b2, 0, 0);
@@ -724,23 +691,18 @@ local build_guarded_sum_theta() -> ZirModule {
   (b5, b_empty, _) = builder_create_region(b4, #gammaBranch, []) else #err(_) -> (b4, 0, empty_ps);
   b6 = builder_set_region_results(b5, b_empty, [zero_v]) else #err(_) -> b5;
   (b7, b_loop, _) = builder_create_region(b6, #gammaBranch, []) else #err(_) -> (b6, 0, empty_ps);
-  (b8, tb, tp) = builder_create_region(b7, #thetaBody, [param_spec_new(int_f), param_spec_new(int_f)])
-    else #err(_) -> (b7, 0, empty_ps);
-  t_acc = tp[0] else #outOfBounds -> 0;
-  t_idx = tp[1] else #outOfBounds -> 0;
+  (b8, tb, tp) = builder_create_region(b7, #thetaBody, [param_spec_new(int_f), param_spec_new(int_f)]) else #err(_) -> (b7, 0, empty_ps);
+  t_acc = tp[0] else #outOfBounds -> 0; t_idx = tp[1] else #outOfBounds -> 0;
   (b9, _, one_v) = builder_emit_const(b8, tb, #int(1), int_f, sp) else #err(_) -> (b8, 0, 0);
   (b10, _, next_i) = builder_emit_prim(b9, tb, #add, [t_idx, one_v], int_f, sp) else #err(_) -> (b9, 0, 0);
   (b11, _, elem) = builder_emit_prim(b10, tb, #arrayGet, [arr, t_idx], int_f, sp) else #err(_) -> (b10, 0, 0);
   (b12, _, next_a) = builder_emit_prim(b11, tb, #add, [t_acc, elem], int_f, sp) else #err(_) -> (b11, 0, 0);
   (b13, _, cont) = builder_emit_prim(b12, tb, #lt, [next_i, len_v], bool_f, sp) else #err(_) -> (b12, 0, 0);
   b14 = builder_set_region_results(b13, tb, [cont, next_a, next_i]) else #err(_) -> b13;
-  (b15, _, th_out) = builder_emit_theta(b14, b_loop, tb, [zero_v, zero_v], [int_f, int_f], sp)
-    else #err(_) -> (b14, 0, empty_ps);
+  (b15, _, th_out) = builder_emit_theta(b14, b_loop, tb, [zero_v, zero_v], [int_f, int_f], sp) else #err(_) -> (b14, 0, empty_ps);
   b16 = builder_set_region_results(b15, b_loop, [th_out[0] else #outOfBounds -> 0]) else #err(_) -> b15;
-  (b17, _, g_out) = builder_emit_gamma(b16, rid, pred, [], [b_empty, b_loop], [int_f], sp)
-    else #err(_) -> (b16, 0, empty_ps);
-  b18 = builder_set_region_results(b17, rid, g_out) else #err(_) -> b17;
-  builder_finish(builder_set_entry(b18, fid))
+  (b17, _, g_out) = builder_emit_gamma(b16, rid, pred, [], [b_empty, b_loop], [int_f], sp) else #err(_) -> (b16, 0, empty_ps);
+  builder_finish(builder_set_entry(builder_set_region_results(b17, rid, g_out) else #err(_) -> b17, fid))
 }
 
 /// Exercises all synced `zed/selfhost/opt/` deltas and returns compact summary code.
@@ -777,7 +739,40 @@ main() -> Utf8String {
   eg_chain_ok = top_s >= 5 && em6.steps.len > 6;
 
   hoist_ok = is_fallible_kind(#prim(#prefixScan)) && is_fallible_kind(#prim(#reindex))
+    && is_fallible_kind(#prim(#storeOp)) && is_fallible_kind(#prim(#rtCompile))
+    && is_fallible_kind(#prim(#codecApply)) && is_fallible_kind(#prim(#dbspApply))
+    && is_fallible_kind(#prim(#collPatch)) && is_fallible_kind(#prim(#keypathEntries))
+    && is_fallible_kind(#prim(#grammarParse)) && is_fallible_kind(#prim(#grammarSerialize))
+    && is_fallible_kind(#prim(#grammarParseRecover)) && is_fallible_kind(#prim(#parFold))
+    && !is_fallible_kind(#prim(#keypathShow))
+    && match check_spec_prim(zir_module_new(), 0, #collPatch) { #impureOrUnbounded -> true, _ -> false }
     && (build_region_tree(m_th_cs).in_crypto[0] else #outOfBounds -> false);
+
+  sp_pf = span_synthetic(); if_i = edge_fact_typed(#int); af_i = edge_fact_typed(#array(#int)); ep0: [int] = [];
+  (pb1, pfid, prid, pps) = builder_begin_function(builder_new(), sym_id(9), [param_spec_new(af_i)], true, sp_pf) else #err(_) -> (builder_new(), 0, 0, ep0);
+  (pb2, _, pf_bad) = builder_emit_const(pb1, prid, #int(513), if_i, sp_pf) else #err(_) -> (pb1, 0, 0);
+  (pb3, _, pfo_b) = builder_emit_prim(pb2, prid, #parFold, [pps[0] else #outOfBounds -> 0, pf_bad], if_i, sp_pf) else #err(_) -> (pb2, 0, 0);
+  m_pf_bad = builder_finish(builder_set_entry(builder_set_region_results(pb3, prid, [pfo_b]) else #err(_) -> pb3, pfid));
+  (pg1, gfid, grid, gps) = builder_begin_function(builder_new(), sym_id(10), [param_spec_new(af_i)], true, sp_pf) else #err(_) -> (builder_new(), 0, 0, ep0);
+  (pg2, _, pf_auto) = builder_emit_const(pg1, grid, #int(1), if_i, sp_pf) else #err(_) -> (pg1, 0, 0);
+  (pg3, _, pfo_g) = builder_emit_prim(pg2, grid, #parFold, [gps[0] else #outOfBounds -> 0, pf_auto], if_i, sp_pf) else #err(_) -> (pg2, 0, 0);
+  m_pf_ok = builder_finish(builder_set_entry(builder_set_region_results(pg3, grid, [pfo_g]) else #err(_) -> pg3, gfid));
+  pf_val_ok = match apply_fold_plans(m_pf_bad, #bitIdentical) { #invalidFoldPlan(_) -> true, _ -> false }
+    && match apply_fold_plans(m_pf_ok, #bitIdentical) { #invalidZir(_) -> false, #invalidFoldPlan(_) -> false, out -> out.report.validated_par_folds == 1 && out.report.normalized_par_folds == 1 && out.report.changed };
+  (vb1, vfid, vrid, vps) = builder_begin_function(builder_new(), sym_id(11), [param_spec_new(if_i)], true, sp_pf) else #err(_) -> (builder_new(), 0, 0, ep0);
+  (vb2, vtb, vtp) = builder_create_region(vb1, #thetaBody, [param_spec_new(if_i)]) else #err(_) -> (vb1, 0, ep0);
+  (vb3, _, vso) = builder_emit_prim(vb2, vtb, #storeOp, [vtp[0] else #outOfBounds -> 0, vtp[0] else #outOfBounds -> 0], if_i, sp_pf) else #err(_) -> (vb2, 0, 0);
+  (vb4, _, vfl) = builder_emit_const(vb3, vtb, #bool(false), edge_fact_typed(#bool), sp_pf) else #err(_) -> (vb3, 0, 0);
+  (vb6, _, vto) = builder_emit_theta(builder_set_region_results(vb4, vtb, [vfl, vso]) else #err(_) -> vb4, vrid, vtb, [vps[0] else #outOfBounds -> 0], [if_i], sp_pf) else #err(_) -> (vb4, 0, ep0);
+  m_vec_st = builder_finish(builder_set_entry(builder_set_region_results(vb6, vrid, vto) else #err(_) -> vb6, vfid));
+  vec_st_ok = match plan_module_loop_vectorization_no_cert(m_vec_st, simd_target_avx2(), #i64, false) {
+    #invalidZir(_) -> false, #cryptosafeFloatForbidden(_) -> false, #ddgUnlock(_) -> false, #invalidVectorWidth(_) -> false,
+    #nonAffineSwizzleBlocked -> false, #scalarTargetUnsupported(_) -> false, #unsupportedF64Target(_) -> false, #insufficientVectorRegisters(_) -> false,
+    #missingEntity(_, _) -> false, #nonPositiveFastDivisor(_) -> false,
+    plan -> plan.vectorized_loops.len == 0 && plan.rejected_loops.len == 1 && match (plan.rejected_loops[0] else #outOfBounds -> ({ theta_node: -1, body_region: -1, reason: #impureLoopBody })).reason { #unsupportedControlOp -> true, _ -> false },
+  };
+  em_vs = em_new(eg_new(), [], Map(), cert_emit_config_default() with { var_sort_ids = [3, 1, 2, 1], var_sort_vals = [30, 10, 20, 99] });
+  vs_ok = em_vs.var_sort_ids.len == 3 && (em_vs.var_sort_vals[0] else #outOfBounds -> -1) == 10;
 
   breqs = build_boundary_repr_reqs(m_th);
   br_ok = breqs.len == m_th.values.len && subst_preserves_boundary_repr(m_th, breqs, 0, 0);
@@ -811,10 +806,10 @@ main() -> Utf8String {
     #cryptosafeFloatForbidden(#f64) -> true, _ -> false,
   };
 
-  show(raw0) ++ ":" ++ (if fl_ok then "1" else "0") ++ (if ap_ok then "1" else "0")
-    ++ (if ap_cs_ok then "1" else "0") ++ (if ad_ok then "1" else "0") ++ (if eg_chain_ok then "1" else "0")
+  show(raw0) ++ ":" ++ (if fl_ok then "1" else "0") ++ (if ap_ok && pf_val_ok then "1" else "0")
+    ++ (if ap_cs_ok then "1" else "0") ++ (if ad_ok then "1" else "0") ++ (if eg_chain_ok && vs_ok then "1" else "0")
     ++ (if hoist_ok then "1" else "0") ++ (if br_ok then "1" else "0") ++ (if pt_ok then "1" else "0")
-    ++ (if ddg_ok then "1" else "0") ++ (if sym_ok then "1" else "0") ++ (if vec_ok then "1" else "0")
+    ++ (if ddg_ok then "1" else "0") ++ (if sym_ok then "1" else "0") ++ (if vec_ok && vec_st_ok then "1" else "0")
 }
 "#;
 

@@ -9,12 +9,7 @@ import zir.arr.{get_int};
 
 import verify.termination.{OptIntVal};
 
-import verify.termination_zir_arith.{
-  ValI64BoundEntry,
-  zir_empty_node,
-  zir_empty_value_def,
-  zir_inputs_or_empty,
-};
+import verify.termination_zir_arith.{I64BoundMap, zir_empty_node, zir_empty_value_def, zir_inputs_or_empty};
 
 import zir.ir.{Node, ValueDef, ZirModule};
 
@@ -23,7 +18,7 @@ import zir.ir_ops.{PrimOp};
 import verify.termination_zir_ineq.{
   AffineArena,
   MatAffine,
-  ValModelEntry,
+  ValModelMap,
   affine_arena_materialize,
   val_models_get,
 };
@@ -63,8 +58,8 @@ struct RegionFrame { region: int, in_tail: bool, guards: [LinearIneq], neq_guard
 /// - [work]: explicit LIFO region worklist stack.
 struct ZirWalkState {
   arena: AffineArena,
-  models: [ValModelEntry],
-  int_bounds: [ValI64BoundEntry],
+  models: ValModelMap,
+  int_bounds: I64BoundMap,
   gamma_outputs: [int],
   facts: ZirMemberFacts,
   work: [RegionFrame],

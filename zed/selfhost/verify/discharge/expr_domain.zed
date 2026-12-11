@@ -51,16 +51,9 @@ local struct DefValState { stk: [DefValStep], out: [ProofVal], ok: bool }
 /// ## Returns
 /// Remaining stack prefix.
 local pop_vd_pair(stk: [ValDomPair]) -> [ValDomPair] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_p = ValDomPair(val: default_proof_val(), dom: #bdInt);
-    loop i {
-      initial .out: [ValDomPair] = [];
-      while i < n - 1;
-      el = stk[i] else #outOfBounds -> def_p;
-      out' = out.push(el);
-    }.out
-  }
+  empty: [ValDomPair] = [];
+  (rest, _) = stk.pop() else #empty -> (empty, ValDomPair(val: default_proof_val(), dom: #bdInt));
+  rest
 }
 
 /// Checks whether every element of [es] is `#int(_)`.
@@ -151,18 +144,9 @@ val_in_domain(val: ProofVal, dom: BinderDomain) -> bool {
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_dv_step(stk: [DefValStep]) -> [DefValStep] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_s: DefValStep = #dvBuildTuple(0);
-    loop i {
-      initial .out: [DefValStep] = [];
-      while i < n - 1;
-      el: DefValStep = stk[i] else #outOfBounds -> def_s;
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_dv_step(stk: [DefValStep]) -> [DefValStep] = if stk.len <= 1 { [] } else {
+  stk.slice(0, stk.len - 1)
+};
 
 /// Emits one default ground value (or tuple expansion) for [d] onto `st`.
 ///

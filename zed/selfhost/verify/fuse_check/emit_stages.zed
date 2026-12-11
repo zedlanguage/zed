@@ -51,7 +51,7 @@ import zir.ir.{ZirModule};
 /// innermost region, and every open frame is closed from the innermost outward.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [idx]: Read-only [VerifyIndex].
 /// - [outer_body]: Fused outer `ThetaBody` region.
@@ -59,10 +59,10 @@ import zir.ir.{ZirModule};
 /// - [init_key]: Initial logical key `ValueId`.
 /// - [init_elem]: Initial element `ValueId`.
 /// - [init_accs]: Outer accumulator parameters.
-/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [acc_facts]: Accumulator `EdgeFact`s.
 /// - [stages]: Producer stages in pipeline order.
 /// - [terminal]: Terminal consumer.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [ValsOut] carrying the outer region's next accumulator values.
@@ -111,13 +111,13 @@ emit_pipeline_body(
 /// lambda is present) in place; the other stages delegate to their emitters.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [idx]: Read-only [VerifyIndex].
 /// - [stage]: [ProducerStage] to apply.
-/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [acc_facts]: Accumulator `EdgeFact`s.
 /// - [cur]: Current [StageCursor].
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [StageOut] with the advanced cursor.
@@ -160,13 +160,13 @@ local apply_stage(
 /// leaves the cursor unchanged.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [idx]: Read-only [VerifyIndex].
 /// - [cl]: Analyzed [CountedLoop].
-/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [acc_facts]: Accumulator `EdgeFact`s.
 /// - [cur]: Current [StageCursor].
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [StageOut] with the advanced cursor.
@@ -201,13 +201,13 @@ local emit_theta_app_stage(
 /// receives `elem`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [idx]: Read-only [VerifyIndex].
 /// - [pred_fn]: Predicate lambda `ValueId`.
 /// - [pred_arity]: Predicate arity.
 /// - [cur]: Current [StageCursor].
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [StageOut] whose cursor region is the keep branch.
@@ -239,13 +239,13 @@ local emit_high_discard_stage(
 /// sees the values computed before the predicate.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [idx]: Read-only [VerifyIndex].
 /// - [cl]: Analyzed [CountedLoop].
 /// - [shape]: Its [FilterMapShape].
 /// - [cur]: Current [StageCursor].
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [StageOut] whose cursor region is the keep branch and whose element is the yielded value.
@@ -311,12 +311,12 @@ local emit_filter_map_stage(
 /// of the Gamma (or Gamma-wrapped Theta) it opened in its parent region.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [frames]: Open frames, outermost first.
 /// - [leaf_accs]: Accumulators produced by the terminal step.
-/// - [acc_facts]: Accumulator [EdgeFact]s.
-/// - [span]: Source [Span].
+/// - [acc_facts]: Accumulator `EdgeFact`s.
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [ValsOut] carrying the outermost region's accumulator values.
@@ -364,12 +364,12 @@ local unwind_open_frames(
 /// the Theta inputs are `[0] ++ outer_accs`; the loop branch returns the Theta outputs after the index.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [frame]: [FlatMapFrame] to close.
 /// - [leaf_accs]: Accumulators produced inside the inner body.
-/// - [acc_facts]: Accumulator [EdgeFact]s.
-/// - [span]: Source [Span].
+/// - [acc_facts]: Accumulator `EdgeFact`s.
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [ValsOut] carrying the guard Gamma outputs in the parent region.

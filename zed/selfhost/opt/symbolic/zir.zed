@@ -187,7 +187,7 @@ local lift_const_node(module: ZirModule, nid: int, cid: int, arena: SymArena) ->
   }
 }
 
-/// Helper `lift_math_apply` synced from Rust implementation.
+/// Lifts a direct `#apply` targeting a cataloged transcendental math function (`exp`/`log`/`sin`/`cos`).
 local lift_math_apply(
   nid: int,
   fid: int,
@@ -457,7 +457,7 @@ from_zir_region(
   arena: SymArena,
 ) -> ZirLiftOutcome = from_zir_region_with_math(module, region, arena, jvp_math_catalog_new());
 
-/// Helper `from_zir_region_with_math` synced from Rust implementation.
+/// Lifts the pure single-result subgraph of [region] into [arena], recognizing math calls in [math].
 from_zir_region_with_math(
   module: ZirModule,
   region: int,

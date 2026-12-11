@@ -199,8 +199,8 @@ local peel_collection_head(st: BatchModOut, idx: ReplayIndex, site: EmitSite, co
 /// - [inputs]: Original `PrefixScan` inputs.
 /// - [out_v]: Original `PrefixScan` output `ValueId`.
 /// - [flags]: Constant packed scan flags word.
-/// - [elem_fact]: Element [EdgeFact].
-/// - [out_fact]: Scan output [EdgeFact].
+/// - [elem_fact]: Element `EdgeFact`.
+/// - [out_fact]: Scan output `EdgeFact`.
 ///
 /// ## Returns
 /// Updated [BatchModOut].
@@ -322,7 +322,7 @@ local peel_range_make(
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [site]: Emission [EmitSite].
 /// - [coll_nid]: Literal constructor `NodeId`.
-/// - [op]: Constructor [PrimOp] (`#arrayMake` or `#seqMake`).
+/// - [op]: Constructor `PrimOp` (`#arrayMake` or `#seqMake`).
 ///
 /// ## Returns
 /// `#some(PeelOut)` or `#none`.

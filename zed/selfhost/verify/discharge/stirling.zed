@@ -41,7 +41,7 @@ max_stirling_degree() -> int = 16;
 /// Single concrete `(var, val)` integer assignment in a Stirling refutation witness.
 ///
 /// ## Fields
-/// - [var]: binder [SymId].
+/// - [var]: binder `SymId`.
 /// - [val]: assigned integer value in `0..=kappa*`.
 struct StirlingWitnessEntry { var: SymId, val: int }
 
@@ -332,7 +332,7 @@ local witness_has_var(entries: [StirlingWitnessEntry], sym_raw: int) -> bool {
 ///
 /// ## Params
 /// - [kappa]: total-degree-minimal violating multi-index $\kappa^*$.
-/// - [var_syms]: integer binder [SymId]s in declaration order.
+/// - [var_syms]: integer binder `SymId`s in declaration order.
 ///
 /// ## Returns
 /// Concrete integer witness array in $0..\!=\kappa^*$.
@@ -444,7 +444,7 @@ local find_minimal_violator(ff_coeffs: SparsePoly, f_tbl: [int], modulus: int) -
 /// - [poly]: normalized polynomial $p(x)$.
 /// - [modulus]: integer congruence modulus $m$.
 /// - [expected_rem]: expected Euclidean remainder $c$.
-/// - [var_syms]: declared integer binder [SymId]s.
+/// - [var_syms]: declared integer binder `SymId`s.
 /// - [work_bound]: deterministic expansion work ceiling $W$.
 ///
 /// ## Returns

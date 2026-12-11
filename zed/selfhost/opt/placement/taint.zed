@@ -346,7 +346,7 @@ local solve_taint_bfs(total: int, edges: TaintEdges, seeds: [int]) -> [bool] {
   }.t
 }
 
-/// Helper `collect_secret_seeds` synced from Rust implementation.
+/// Collects initial `#secret` taint seeds from config, `#parBool` full-scans, and `@cryptosafe` regions.
 local collect_secret_seeds(module: ZirModule, init_seeds: [int], num_vals: int) -> [int] {
   def_pf = ParForkPlan(
     node: -1,

@@ -46,7 +46,7 @@ kind_cost_cert() -> int = 10;
 /// Exact domain tag `"zed.verify.cost.cert.v1"`.
 cost_cert_hash_tag() -> Utf8String = "zed.verify.cost.cert.v1";
 
-/// Writes an exact reduced [Rat] as `(num, den)` minimal signed integers onto [w].
+/// Writes an exact reduced `Rat` as `(num, den)` minimal signed integers onto [w].
 ///
 /// ## Params
 /// - [w]: writer state.
@@ -228,7 +228,7 @@ write_cost_cert_payload(w: Writer, cert: CostCert) -> Writer {
 /// - [cert]: cost certificate.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 cost_cert_digest(cert: CostCert) -> Digest {
   payload = writer_into_bytes(write_cost_cert_payload(writer_new(), cert));
   hasher_new(#cert).write_str(cost_cert_hash_tag()).write_bytes(payload).finish

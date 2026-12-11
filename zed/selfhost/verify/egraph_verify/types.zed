@@ -72,12 +72,12 @@ type CertJustification = #cjReflexivity
 /// - [justification]: atomic proof justification.
 struct CertStep { lhs: int, rhs: int, justification: CertJustification }
 
-/// Exact ZIR [VersionRank] preservation binding across an e-graph rewrite.
+/// Exact ZIR `VersionRank` preservation binding across an e-graph rewrite.
 ///
 /// ## Fields
 /// - [after_value]: post-rewrite SSA `ValueId`.
 /// - [before_value]: pre-rewrite provenance SSA `ValueId`.
-/// - [expected_rank]: exact preserved [VersionRank].
+/// - [expected_rank]: exact preserved `VersionRank`.
 struct VersionPreservationEntry { after_value: int, before_value: int, expected_rank: VersionRank }
 
 /// Witness certifying exact `VersionRank` and DDG Tiers 1-3 `TraceOrderCert` preservation.

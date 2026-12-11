@@ -91,13 +91,13 @@ theorem_prop(thm: Theorem) -> ProofExpr = thm.prop;
 /// Achieved [Grade].
 theorem_grade(thm: Theorem) -> Grade = thm.grade;
 
-/// Returns the canonical `Domain::Cert` [Digest] of [thm] in `O(1)` time.
+/// Returns the canonical `Domain::Cert` `Digest` of [thm] in `O(1)` time.
 ///
 /// ## Params
 /// - [thm]: Sealed [Theorem].
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 theorem_digest(thm: Theorem) -> Digest = thm.digest;
 
 /// Returns the sorted, deduplicated law identifiers cited while proving [thm].
@@ -195,7 +195,7 @@ local peel_implications(prop: ProofExpr) -> PeeledImplies = loop {
 /// - [prop]: Full law proposition.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 local compute_law_digest(grade: Grade, binders: [SymId], prop: ProofExpr) -> Digest {
   h0 = hasher_new(#cert)
     .write_str("zed.verify.proof_kernel.law.v1")

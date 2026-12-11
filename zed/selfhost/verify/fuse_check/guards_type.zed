@@ -11,7 +11,7 @@ import zir.facts.{ZirType};
 /// Mirrors `guards::type_admits_atom` using an explicit worklist over `#union` arms.
 ///
 /// ## Params
-/// - [ty]: Candidate [ZirType].
+/// - [ty]: Candidate `ZirType`.
 ///
 /// ## Returns
 /// `true` iff `#unknown`, `#atomAny`, or `#atomSym(_)` is reachable at top level or inside nested `#union`.

@@ -112,7 +112,7 @@ sf_phase_order(kind: StreamFuseStepKind) -> int = stream_fuse_step_kind_phase_or
 /// - [kind]: typed step witness.
 ///
 /// ## Returns
-/// Rolling step transcript [Digest].
+/// Rolling step transcript `Digest`.
 sf_compute_step_digest(
   before_chain_digest: Digest,
   kind: StreamFuseStepKind,
@@ -124,7 +124,7 @@ sf_compute_step_digest(
 /// - [cert]: stream fusion certificate.
 ///
 /// ## Returns
-/// Canonical whole-certificate [Digest].
+/// Canonical whole-certificate `Digest`.
 sf_compute_cert_digest(cert: StreamFuseCert) -> Digest = compute_stream_fuse_cert_digest(cert);
 
 /// Re-exports [encode_stream_fuse_cert].
@@ -145,7 +145,7 @@ sf_encode_cert(cert: StreamFuseCert) -> [int] = encode_stream_fuse_cert(cert);
 /// `#ok(StreamFuseCert)` or `#err(CertError)`.
 sf_decode_cert(bytes: [int]) -> DecodeStreamFuseCertRes = decode_stream_fuse_cert(bytes);
 
-/// Re-exports [validate_stream_plan].
+/// Re-exports `validate_stream_plan`.
 ///
 /// ## Params
 /// - [plan]: candidate streaming dataflow plan.
@@ -154,25 +154,25 @@ sf_decode_cert(bytes: [int]) -> DecodeStreamFuseCertRes = decode_stream_fuse_cer
 /// `#ok` or `#err(StreamIrError)`.
 sf_validate_plan(plan: StreamPlan) -> ValidateStreamPlanRes = validate_stream_plan(plan);
 
-/// Re-exports [compute_stream_plan_digest].
+/// Re-exports `compute_stream_plan_digest`.
 ///
 /// ## Params
 /// - [plan]: streaming dataflow plan.
 ///
 /// ## Returns
-/// Canonical 32-byte structural [Digest].
+/// Canonical 32-byte structural `Digest`.
 sf_compute_plan_digest(plan: StreamPlan) -> Digest = compute_stream_plan_digest(plan);
 
-/// Re-exports [compute_stage_alpha_digests].
+/// Re-exports `compute_stage_alpha_digests`.
 ///
 /// ## Params
 /// - [plan]: streaming dataflow plan (acyclic or cyclic).
 ///
 /// ## Returns
-/// Dense array of per-stage alpha-invariant [Digest]s.
+/// Dense array of per-stage alpha-invariant `Digest`s.
 sf_compute_stage_alpha_digests(plan: StreamPlan) -> [Digest] = compute_stage_alpha_digests(plan);
 
-/// Re-exports [compute_arrangement_key].
+/// Re-exports `compute_arrangement_key`.
 ///
 /// ## Params
 /// - [region_id]: enclosing ZIR region id.
@@ -183,7 +183,7 @@ sf_compute_stage_alpha_digests(plan: StreamPlan) -> [Digest] = compute_stage_alp
 /// - [input_alpha_digest]: upstream stage alpha digest.
 ///
 /// ## Returns
-/// Alpha-invariant [ArrangementKey].
+/// Alpha-invariant `ArrangementKey`.
 sf_compute_arrangement_key(
   region_id: int,
   scope: WaveScopeDepth,
@@ -203,8 +203,8 @@ sf_compute_arrangement_key(
 /// Re-exports [verify_stream_fuse_cert], the top-level 4-phase certificate verifier.
 ///
 /// ## Params
-/// - [before]: unoptimized input [StreamPlan].
-/// - [after]: optimized output [StreamPlan].
+/// - [before]: unoptimized input `StreamPlan`.
+/// - [after]: optimized output `StreamPlan`.
 /// - [cert]: content-addressed [StreamFuseCert].
 ///
 /// ## Returns

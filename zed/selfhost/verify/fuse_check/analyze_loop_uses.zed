@@ -34,7 +34,7 @@ local list_contains(xs: [int], target: int) -> bool = loop i {
 /// Collects [base_val] plus outputs of all `#loadParam(param_index)` nodes in [root_body].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [root_body]: Enclosing loop body `RegionId`.
 /// - [base_val]: Parameter `ValueId`.
 /// - [param_index]: Expected `#loadParam` slot index (`0` for index, `1` for accumulator).
@@ -68,7 +68,7 @@ local collect_param_aliases(m: ZirModule, root_body: int, base_val: int, param_i
 /// Extends [aliases0] with forwarded accumulator params and `#loadParam` aliases inside `#elseHandle`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [else_nid]: Whitelisted `#elseHandle` `NodeId`.
 /// - [aliases0]: Initial accumulator alias set.
 ///
@@ -150,7 +150,7 @@ local opt_eq(opt: #some(int) | #none, target: int) -> bool = match opt {
 /// Mirrors `analyze_loop::acc_used_only_structurally`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [root_body]: Enclosing loop body `RegionId`.
 /// - [acc_param]: Accumulator parameter `ValueId`.
 /// - [allowed_push]: Optional whitelisted `#arrayPush` `NodeId` (slot `0`).
@@ -238,7 +238,7 @@ acc_used_only_structurally(
 /// Mirrors `analyze_loop::acc_used_only_at_sites`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [root_body]: Enclosing loop body `RegionId`.
 /// - [acc_param]: Accumulator parameter `ValueId`.
 /// - [allowed_slot0_nodes]: `NodeId`s permitted to read/update `acc_param` at `slot == 0`.
@@ -326,7 +326,7 @@ acc_used_only_at_sites(
 /// Mirrors `analyze_loop::body_uses_idx_outside_skip`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [body]: Loop body `RegionId`.
 /// - [idx_param]: Induction index parameter `ValueId`.
 /// - [skip_nodes]: Structural induction/source-read `NodeId`s in [body] to ignore.

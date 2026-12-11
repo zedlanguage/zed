@@ -118,7 +118,7 @@ local collect_uncert_funcs(module: ZirModule, certified_fids: [int]) -> UncertIn
 /// - [ix]: uncertified function index.
 ///
 /// ## Returns
-/// [DiGraph] with an edge `u -> v` for every uncertified callee `v` of `u`.
+/// `DiGraph` with an edge `u -> v` for every uncertified callee `v` of `u`.
 local build_uncert_graph(ix: UncertIndex) -> DiGraph {
   def_f = zir_member_facts_empty();
   built = loop u {
@@ -255,8 +255,11 @@ local site_reqs(
 /// Updated [UncertBoundState].
 local add_req_dep(state: UncertBoundState, pos: int, target: BoundDepTarget) -> UncertBoundState {
   empty: [BoundDepTarget] = [];
-  row = state.req_deps[pos] else #outOfBounds -> empty;
-  state with { req_deps = state.req_deps.set(pos, row.push(target)) else #outOfBounds -> state.req_deps }
+  empty_deps: [[BoundDepTarget]] = [];
+  if pos < 0 || pos >= state.req_deps.len { state } else {
+    row = state.req_deps[pos] else #outOfBounds -> empty;
+    state with { req_deps = state.req_deps.set(pos, row.push(target)) else #outOfBounds -> empty_deps }
+  }
 }
 
 /// Records that a caller violated the bounds of [target].
@@ -332,10 +335,11 @@ local check_uncertified_func_sites(
       };
     };
   };
-  if st.relied {
+  if st.relied && pos >= 0 && pos < st.s.prop_reqs.len {
     // The wrapper's own bounds become requirements on its callers.
     reqs = collect_uncert_param_reqs(facts);
-    st.s with { prop_reqs = st.s.prop_reqs.set(pos, reqs) else #outOfBounds -> st.s.prop_reqs }
+    empty_reqs: [[ParamBoundReq]] = [];
+    st.s with { prop_reqs = st.s.prop_reqs.set(pos, reqs) else #outOfBounds -> empty_reqs }
   } else { st.s }
 }
 
@@ -350,14 +354,20 @@ local check_uncertified_func_sites(
 /// Violated certified callee `FuncId`s (no duplicates).
 local propagate_violated_uncert_deps(state: UncertBoundState) -> [int] {
   empty: [BoundDepTarget] = [];
+  empty_w: [int] = [];
+  init_vset = loop i {
+    initial .s: Set(int) = Set();
+    while i < state.violated_cert.len;
+    s' = s.insert(get_int(state.violated_cert, i, 0));
+  }.s;
   loop {
     initial .violated = state.violated_cert;
+    initial .vset = init_vset;
     initial seen = fill_bools(state.req_deps.len, false);
     initial work = state.bad_uncert;
     while work.len > 0;
-    u = get_int(work, work.len - 1, 0);
-    rest = work.slice(0, work.len - 1);
-    if get_bool(seen, u, true) {
+    (rest, u) = work.pop() else #empty -> (empty_w, -1);
+    if u < 0 || get_bool(seen, u, true) {
       work' = rest;
     } else {
       seen' = set_bool(seen, u, true);
@@ -365,12 +375,14 @@ local propagate_violated_uncert_deps(state: UncertBoundState) -> [int] {
       // Each dependency is either a certified callee to report or a wrapper to visit.
       step = loop k {
         initial .v = violated;
+        initial .vs = vset;
         initial .w = rest;
         while k < deps.len;
         d: BoundDepTarget = deps[k] else #outOfBounds -> #bdUncert(-1);
         match d {
           #bdCert(fid) -> {
-            if !contains_int(v, fid) {
+            if !vs.contains(fid) {
+              vs' = vs.insert(fid);
               v' = v.push(fid);
             };
           },
@@ -382,6 +394,7 @@ local propagate_violated_uncert_deps(state: UncertBoundState) -> [int] {
         };
       };
       violated' = step.v;
+      vset' = step.vs;
       work' = step.w;
     };
   }.violated

@@ -119,85 +119,26 @@ em_new(eg: EGraph, rules: [EGraphRewriteRule], rule_map: int ->? int, cfg: CertE
   )
 }
 
-/// Stable sort by id with first-occurrence deduplication of parallel `(id, sort)` arrays.
-///
-/// Insertion sort: each new id is placed after every smaller id, and a repeated id is dropped, which equals a
-/// stable sort followed by keeping the first entry of each run. $O(n^2)$ for the handful of configured
-/// variables.
-///
-/// ## Params
-/// - [ids]: variable ids in configuration order.
-/// - [vals]: parallel `CertSort` tags.
-///
-/// ## Returns
-/// Tuple `(ids, vals)` with strictly ascending ids.
+/// Stable $O(n \log n)$ deduplicating sort by ascending id (keeping first occurrence) via ordered `Map`.
 local sorted_var_sorts(ids: [int], vals: [int]) -> ([int], [int]) {
-  res = loop i {
-    initial .out_ids: [int] = [];
-    initial .out_vals: [int] = [];
+  mp = loop i {
+    initial .m: Map(int, int) = Map();
     while i < ids.len;
     id = get_int(ids, i, 0);
-    // Insertion point: the count of kept ids smaller than `id`.
-    pos = loop k {
-      initial .p = 0;
-      while k < out_ids.len;
-      if get_int(out_ids, k, 0) < id {
-        p' = k + 1;
-      };
-    }.p;
-    dup = get_int(out_ids, pos, id - 1) == id;
-    if !dup {
-      out_ids' = insert_at(out_ids, pos, id);
-      out_vals' = insert_at(out_vals, pos, get_int(vals, i, 0));
+    if !m.contains(id) {
+      m' = m.set(id, get_int(vals, i, 0));
     };
-  };
-  (res.out_ids, res.out_vals)
-}
-
-/// Returns [xs] with [val] inserted before position [pos].
-///
-/// ## Params
-/// - [xs]: integer array.
-/// - [pos]: insertion index (`0..=xs.len`).
-/// - [val]: value to insert.
-///
-/// ## Returns
-/// Array one element longer than [xs].
-local insert_at(xs: [int], pos: int, val: int) -> [int] {
-  // Output slot `i` takes the prefix element, the new value, or the shifted suffix element.
-  loop i {
-    initial .out: [int] = [];
-    while i <= xs.len;
-    v = if i < pos then get_int(xs, i, 0) else if i == pos then val else get_int(xs, i - 1, 0);
-    out' = out.push(v);
-  }.out
+  }.m;
+  (mp.keys(), mp.values())
 }
 
 /// Materializes raw node [nid] into the term builder (`term_of`).
-///
-/// ## Params
-/// - [em]: emitter.
-/// - [eg]: read-only `EGraph`.
-/// - [nid]: raw `ENodeId`.
-///
-/// ## Returns
-/// Tuple `(em, tid, err)`.
-///
-/// ## Fails
-/// `EGraph(InvalidNode)` or `LimitExceeded("terms", ..)` from `materialize_raw_node`.
 em_term_of(em: CertEmitter, eg: EGraph, nid: int) -> (CertEmitter, int, CertEmitError) {
   (b, c, tid, err) = materialize_raw_node(eg, em.builder, em.cache, nid);
   (em with { builder = b, cache = c }, tid, err)
 }
 
 /// Returns the cached term id of raw node [nid], or `0` when not materialized (`cached_term`).
-///
-/// ## Params
-/// - [em]: emitter.
-/// - [nid]: raw `ENodeId`.
-///
-/// ## Returns
-/// Cached `CertTermId`, defaulting to `CertTermId(0)` as in Rust.
 em_cached_term(em: CertEmitter, nid: int) -> int {
   t = get_int(em.cache, nid, -1);
   if t >= 0 then t else 0
@@ -243,7 +184,7 @@ em_push_step(em: CertEmitter, lhs: int, rhs: int, just: CertJustification) -> (
   }
 }
 
-/// Helper `em_chain_steps_capped` synced from Rust implementation.
+/// Chains [ids] into tree-balanced `Chain` steps of arity at most [max_len] proving `lhs == rhs`.
 em_chain_steps_capped(em: CertEmitter, lhs: int, rhs: int, ids: [int], max_len: int) -> (
   CertEmitter,
   int,

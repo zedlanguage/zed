@@ -30,10 +30,10 @@ import resolve.prelude_load_core.{LoadedPrelude, compute_prelude_bundle_hash};
 
 import resolve.prelude_scan.{CodeIdentToken, collect_code_ident_tokens_range};
 
-/// Synced `struct` `DeclIdentity` mirroring Rust implementation.
+/// Symbol identity, kind, and visibility extracted from a top-level prelude declaration.
 struct DeclIdentity { sym: SymId, kind: PreludeDeclKind, is_local: bool }
 
-/// Synced `fn` `resolve_sorted_names` mirroring Rust implementation.
+/// Resolves [syms] through [interner] into a strictly sorted deduplicated string list.
 resolve_sorted_names(syms: [SymId], interner: StringInterner) -> [Utf8String] {
   raw = loop i {
     initial .out: [Utf8String] = [];
@@ -44,7 +44,7 @@ resolve_sorted_names(syms: [SymId], interner: StringInterner) -> [Utf8String] {
   sort_dedup_strs(raw)
 }
 
-/// Synced `fn` `decl_identities` mirroring Rust implementation.
+/// Extracts all declared [DeclIdentity] bindings introduced by AST declaration [raw_id].
 decl_identities(arena: AstArena, raw_id: int) -> [DeclIdentity] {
   inner = loop {
     initial .id = raw_id;
@@ -78,7 +78,7 @@ decl_identities(arena: AstArena, raw_id: int) -> [DeclIdentity] {
   }
 }
 
-/// Synced `fn` `populate_decl_deps` mirroring Rust implementation.
+/// Scans declaration spans in [loaded] to populate sorted intra-prelude dependency indices on [decls].
 populate_decl_deps(loaded: LoadedPrelude, decls: [PreludeDeclInterface]) -> [PreludeDeclInterface] {
   // Build flat O(D) forward-star index from `decl.name` to declaration indices.
   idx_st = loop i {
@@ -124,7 +124,7 @@ populate_decl_deps(loaded: LoadedPrelude, decls: [PreludeDeclInterface]) -> [Pre
   }.out
 }
 
-/// Synced `fn` `is_utf8_char_boundary` mirroring Rust implementation.
+/// Returns `true` when byte offset [off] falls on a valid UTF-8 scalar boundary in [src].
 local is_utf8_char_boundary(src: Utf8String, off: int) -> bool = if off == 0 || off == src.byte_len {
   true
 } else if off < 0 || off > src.byte_len { false } else {
@@ -132,7 +132,7 @@ local is_utf8_char_boundary(src: Utf8String, off: int) -> bool = if off == 0 || 
   bitAnd(str_byte(src, off), 192) != 128
 };
 
-/// Synced `fn` `validate_decl_spans` mirroring Rust implementation.
+/// Validates that every declaration span in [decls] is in bounds and UTF-8 aligned against [specs].
 local validate_decl_spans(
   decls: [PreludeDeclInterface],
   specs: [([Utf8String], Utf8String, Utf8String)],
@@ -153,7 +153,7 @@ local validate_decl_spans(
   };
 }.err;
 
-/// Synced `fn` `str_arr_eq` mirroring Rust implementation.
+/// Returns `true` when string slices [a] and [b] have identical length and elements.
 local str_arr_eq(a: [Utf8String], b: [Utf8String]) -> bool = a.len == b.len
   && loop i {
     initial .ok = true;
@@ -161,7 +161,7 @@ local str_arr_eq(a: [Utf8String], b: [Utf8String]) -> bool = a.len == b.len
     ok' = (a[i] else #outOfBounds -> "") == (b[i] else #outOfBounds -> "");
   }.ok;
 
-/// Synced `fn` `verify_against_unit_sources` mirroring Rust implementation.
+/// Verifies [iface] unit counts, paths, source hashes, declaration spans, and bundle hash against [specs].
 verify_against_unit_sources(iface: PreludeInterface, specs: [([Utf8String], Utf8String, Utf8String)]) -> #ok
   | #err(PreludeInterfaceError) {
   if iface.units.len != specs.len { #err(#piUnitCountMismatch(specs.len, iface.units.len)) } else {

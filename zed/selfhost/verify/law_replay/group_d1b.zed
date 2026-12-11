@@ -258,7 +258,7 @@ local join_nway_equiv_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int)
 /// Mirrors `group_d1b::is_non_atom_map`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Pre-step [ReplayIndex].
 /// - [v]: Target `ValueId`.
 ///
@@ -272,7 +272,7 @@ local is_non_atom_map(m: ZirModule, idx: ReplayIndex, v: int) -> bool = value_no
 /// Mirrors `group_d1b::is_non_atom_map_or_set`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Pre-step [ReplayIndex].
 /// - [v]: Target `ValueId`.
 ///
@@ -289,7 +289,7 @@ local is_non_atom_map_or_set(m: ZirModule, idx: ReplayIndex, v: int) -> bool = v
 /// Mirrors `group_d1b::is_canonical_range_seq`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Pre-step [ReplayIndex].
 /// - [v]: Candidate sequence `ValueId`.
 ///

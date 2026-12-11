@@ -30,7 +30,7 @@ import zir.ir_ops.{PrimOp};
 /// Mirrors `analyze_high::analyze_high_node`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [ctx]: Active [FuseCheckContext].
 /// - [rid]: Enclosing `RegionId`.
@@ -74,7 +74,7 @@ analyze_high_node(
 /// Validates a fusible `Reindex(src, key_fn[, val_fn])` with pure total 1-arg lambdas.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [nid]: Reindex `NodeId`.
 /// - [ins]: Node inputs.
@@ -104,7 +104,7 @@ local analyze_high_reindex(m: ZirModule, idx: VerifyIndex, nid: int, ins: [int],
 /// Tests whether the sole result of [lam]'s body has a `Bool` edge fact.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [lam]: Lambda `ValueId`.
 ///
@@ -129,7 +129,7 @@ local lambda_body_is_bool(m: ZirModule, idx: VerifyIndex, lam: int) -> bool = ma
 /// Validates a fusible flat (`top_down = false`) `Discard(src, pred_fn)`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [nid]: Discard `NodeId`.
 /// - [ins]: Node inputs.
@@ -170,7 +170,7 @@ local analyze_high_discard(m: ZirModule, idx: VerifyIndex, nid: int, ins: [int],
 /// Validates a fusible `Group(src, key_fn)` with a pure total 1/2-arg key lambda.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [nid]: Group `NodeId`.
 /// - [ins]: Node inputs.
@@ -201,7 +201,7 @@ local analyze_high_group(m: ZirModule, idx: VerifyIndex, nid: int, ins: [int], s
 /// Validates a sound `PrefixScan(src, _, step_fn, init)`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [ctx]: Active [FuseCheckContext].
 /// - [nid]: PrefixScan `NodeId`.
@@ -235,7 +235,7 @@ local analyze_high_scan(
 /// Tests whether [lam] is a pure total lambda of [expected_arity] params and one result.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [lam]: Lambda `ValueId`.
 /// - [expected_arity]: Required parameter count.

@@ -62,10 +62,10 @@ import verify.law_replay.incremental_state.{IncrementalReplayState};
 
 import zir.ir.{ZirModule};
 
-/// Pre-fusion materialized [ZirModule] paired with the updated [CombinedStepAcc].
+/// Pre-fusion materialized `ZirModule` paired with the updated [CombinedStepAcc].
 ///
 /// ## Fields
-/// - [state_before]: Dense compacted pre-fusion [ZirModule].
+/// - [state_before]: Dense compacted pre-fusion `ZirModule`.
 /// - [acc]: Updated [CombinedStepAcc] with `inc` cleared and `current` materialized.
 local struct MatForFusion { state_before: ZirModule, acc: CombinedStepAcc }
 
@@ -76,8 +76,8 @@ local struct MatForFusion { state_before: ZirModule, acc: CombinedStepAcc }
 /// ## Params
 /// - [acc]: Active [CombinedStepAcc].
 /// - [before]: Initial module before step 0.
-/// - [step_before_hash]: Expected pre-step module [Digest].
-/// - [interner]: Symbol [StringInterner].
+/// - [step_before_hash]: Expected pre-step module `Digest`.
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// Active [IncrementalReplayState].
@@ -100,7 +100,7 @@ local ensure_incremental(
 /// - [before]: Initial module before step 0.
 /// - [expected_before]: `step.before` digest of the fusion step.
 /// - [step_idx]: Zero-based fusion step index.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok(MatForFusion)` or `#err(#lawStep(max(0, step_idx - 1), source))`.
@@ -127,7 +127,7 @@ local materialize_for_fusion(
 /// - [before]: Initial module before step 0.
 /// - [step]: Algebraic law [RewriteStep].
 /// - [step_idx]: Zero-based step index.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [CombinedReplayContext].
 /// - [acc]: Active [CombinedStepAcc].
 ///
@@ -153,12 +153,12 @@ local replay_combined_law(
 /// ## Params
 /// - [before]: Initial module before step 0.
 /// - [after]: Final target module.
-/// - [after_hash]: Validated α-invariant [Digest] of [after].
+/// - [after_hash]: Validated α-invariant `Digest` of [after].
 /// - [step]: Fusion [RewriteStep].
 /// - [fusion]: Embedded [FusionCert].
 /// - [step_idx]: Zero-based step index.
 /// - [is_last]: `true` when [step_idx] is the final certificate step.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [CombinedReplayContext].
 /// - [acc]: Active [CombinedStepAcc].
 ///
@@ -229,11 +229,11 @@ local replay_combined_fusion(
 /// ## Params
 /// - [before]: Initial module before step 0.
 /// - [after]: Final target module.
-/// - [after_hash]: Validated α-invariant [Digest] of [after].
+/// - [after_hash]: Validated α-invariant `Digest` of [after].
 /// - [step]: Certificate [RewriteStep].
 /// - [step_idx]: Zero-based step index.
 /// - [is_last]: `true` when [step_idx] is the last step in `cert.steps`.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [CombinedReplayContext].
 /// - [acc]: Active [CombinedStepAcc].
 ///
@@ -279,11 +279,11 @@ local replay_combined_step(
 /// Replays all steps of a non-empty [VerifyCert] and finalizes incremental law + endpoint RC audits.
 ///
 /// ## Params
-/// - [before]: Validated initial [ZirModule].
-/// - [after]: Validated final [ZirModule].
-/// - [after_hash]: Validated α-invariant [Digest] of [after].
+/// - [before]: Validated initial `ZirModule`.
+/// - [after]: Validated final `ZirModule`.
+/// - [after_hash]: Validated α-invariant `Digest` of [after].
 /// - [cert]: Validated [VerifyCert] with `cert.steps.len >= 1`.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [CombinedReplayContext].
 ///
 /// ## Returns
@@ -360,10 +360,10 @@ local replay_nonempty_combined(
 /// Mirrors `crates/zed-verify/src/cert_replay.rs::verify_combined_cert` 1-to-1.
 ///
 /// ## Params
-/// - [before]: Initial [ZirModule].
-/// - [after]: Final [ZirModule].
+/// - [before]: Initial `ZirModule`.
+/// - [after]: Final `ZirModule`.
 /// - [cert]: Mixed rewrite [VerifyCert].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [CombinedReplayContext].
 ///
 /// ## Returns
@@ -408,10 +408,10 @@ verify_combined_cert(
 /// Mirrors `crates/zed-verify/src/cert_replay.rs::verify_combined_trace` 1-to-1.
 ///
 /// ## Params
-/// - [init_mod]: Initial [ZirModule] before step 0.
+/// - [init_mod]: Initial `ZirModule` before step 0.
 /// - [states_after]: Ordered post-step snapshots (`len == cert.steps.len`).
 /// - [cert]: Mixed rewrite [VerifyCert].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [CombinedReplayContext].
 ///
 /// ## Returns

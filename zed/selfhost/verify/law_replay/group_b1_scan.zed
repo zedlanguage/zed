@@ -43,7 +43,7 @@ scan_flag_exclusive() -> int = 1;
 /// - [init_opt]: Optional init `ValueId`.
 /// - [elem]: Resolved singleton element `ValueId`.
 /// - [elem_ty]: Static type of [elem].
-/// - [out_fact]: [EdgeFact] of the step result.
+/// - [out_fact]: `EdgeFact` of the step result.
 /// - [forbid_float]: `true` when the scan output is a float collection.
 struct StepSimplify {
   step_fn: int,
@@ -68,7 +68,7 @@ struct StepOut { st: BatchModOut, vid: int }
 /// `group_b1_scan.rs`, and both Zed callers share this one.
 ///
 /// ## Params
-/// - [ty]: Candidate [ZirType].
+/// - [ty]: Candidate `ZirType`.
 ///
 /// ## Returns
 /// `true` for `Unit`, `Bool`, numbers, strings, bytes, collections, tuples, records and functions.
@@ -115,13 +115,13 @@ local fast_scan_prim(fast_op: int) -> #some((PrimOp, ZirType, bool)) | #none = i
   #some((#add, #f64, false))
 } else if fast_op == 12 { #some((#mul, #f64, false)) } else { #none };
 
-/// Returns the [EdgeFact] for the single step result of a singleton scan, or `#none` when unsafe.
+/// Returns the `EdgeFact` for the single step result of a singleton scan, or `#none` when unsafe.
 ///
 /// Mirrors `group_b1_scan::singleton_step_fact`.
 ///
 /// ## Params
-/// - [out_fact]: Scan output [EdgeFact] (an array).
-/// - [elem_fact]: Singleton element [EdgeFact].
+/// - [out_fact]: Scan output `EdgeFact` (an array).
+/// - [elem_fact]: Singleton element `EdgeFact`.
 ///
 /// ## Returns
 /// `#some(EdgeFact)` or `#none`.
@@ -201,8 +201,8 @@ local simplify_fast_step(st: BatchModOut, idx: ReplayIndex, site: EmitSite, s: S
 /// - [site]: Emission [EmitSite].
 /// - [s]: [StepSimplify] inputs.
 /// - [init_v]: Init `ValueId`.
-/// - [prim_op]: Builtin combining [PrimOp].
-/// - [carrier_ty]: Carrier [ZirType].
+/// - [prim_op]: Builtin combining `PrimOp`.
+/// - [carrier_ty]: Carrier `ZirType`.
 /// - [is_exact]: `true` for exact (non-float) carriers.
 ///
 /// ## Returns
@@ -238,7 +238,7 @@ local fast_step_with_init(
 /// Returns `true` iff the step monoid is exact and [init_v] is its identity element.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [s]: [StepSimplify] inputs.
 /// - [init_v]: Init `ValueId`.
@@ -259,7 +259,7 @@ local init_is_identity_for(
 /// [need_concrete] is set, or with [np] parameters and one result otherwise.
 ///
 /// ## Params
-/// - [ty]: Candidate [ZirType].
+/// - [ty]: Candidate `ZirType`.
 /// - [np]: Required parameter count, or `-1` for any count.
 /// - [need_concrete]: Require the single result type to be concrete and non-atom.
 ///

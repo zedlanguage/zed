@@ -63,7 +63,7 @@ rank_map_get(rm: RankMap, vid: int) -> #none | #some(VersionRank) {
   if slot < 0 { #none } else { #some(rm.ranks[slot] else #outOfBounds -> VersionRank(epoch: 0, step: 0)) }
 }
 
-/// Helper `branch_children_off` synced from Rust implementation.
+/// Builds child-region offset descriptors for branch span [sp] with zero parameter offset.
 local branch_children_off(module: ZirModule, sp: IdSpan) -> [ChildRegionOff] {
   brs = zir_regions_or_empty(module, sp);
   loop i {
@@ -73,7 +73,7 @@ local branch_children_off(module: ZirModule, sp: IdSpan) -> [ChildRegionOff] {
   }.out
 }
 
-/// Helper `ctrl_fwd_inputs` synced from Rust implementation.
+/// Extracts the forwarded data inputs of control node [kind] (skipping selector/predicate slots).
 ctrl_fwd_inputs(kind: NodeKind, ins: [int]) -> [int] = match kind {
   #gamma(_) -> if ins.len > 1 then slice_ints(ins, 1, ins.len) else [],
   #parFork(_, fm, _, _) -> if fm is #guarded {

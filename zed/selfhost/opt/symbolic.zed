@@ -274,7 +274,7 @@ sym_from_zir_region(module: ZirModule, region: int, arena: SymArena) -> ZirLiftO
   arena,
 );
 
-/// Helper `sym_from_zir_region_with_math` synced from Rust implementation.
+/// Facade lifting ZIR [region] into [arena] while recognizing cataloged transcendental math ops in [math].
 sym_from_zir_region_with_math(
   module: ZirModule,
   region: int,
@@ -301,7 +301,7 @@ sym_to_zir_region(
   span: Span,
 ) -> ZirLowerOutcome = to_zir_region(arena, root, assumptions, func_name, span);
 
-/// Helper `sym_to_zir_region_with_math` synced from Rust implementation.
+/// Facade lowering symbolic [root] into a `ZirModule` with external math wrapper mappings from [math].
 sym_to_zir_region_with_math(
   arena: SymArena,
   root: int,

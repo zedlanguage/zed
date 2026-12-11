@@ -18,6 +18,7 @@ import resolve.scopes_types.{
   TrailEntry,
   TyEntry,
   UnitAliasEntry,
+  ValEntry,
   dummy_def_info,
   dummy_scope,
   dummy_ty_entry,
@@ -140,7 +141,8 @@ local unwind_trail_entry(env: LexicalEnv, entry: TrailEntry) -> LexicalEnv = mat
   #trailValue(sym) -> match env.val_stacks.get(sym.raw) {
     #notFound -> env,
     st -> if st.len == 0 { env } else {
-      popped = st.slice(0, st.len - 1);
+      empty_v: [ValEntry] = [];
+      (popped, _) = st.pop() else #empty -> (empty_v, val_entry_new(ScopeId(raw: 0), 0, 0, false));
       next_vis = if popped.len == 0 { sym_set_remove(env.visible_val_syms, sym) } else {
         env.visible_val_syms
       };
@@ -150,7 +152,8 @@ local unwind_trail_entry(env: LexicalEnv, entry: TrailEntry) -> LexicalEnv = mat
   #trailType(sym) -> match env.ty_stacks.get(sym.raw) {
     #notFound -> env,
     st -> if st.len == 0 { env } else {
-      popped = st.slice(0, st.len - 1);
+      empty_t: [TyEntry] = [];
+      (popped, _) = st.pop() else #empty -> (empty_t, dummy_ty_entry());
       next_vis = if popped.len == 0 { sym_set_remove(env.visible_ty_syms, sym) } else { env.visible_ty_syms };
       env with { ty_stacks = env.ty_stacks.set(sym.raw, popped), visible_ty_syms = next_vis }
     },
@@ -158,13 +161,18 @@ local unwind_trail_entry(env: LexicalEnv, entry: TrailEntry) -> LexicalEnv = mat
   #trailUnit(sym) -> match env.unit_stacks.get(sym.raw) {
     #notFound -> env,
     st -> if st.len == 0 { env } else {
-      env with { unit_stacks = env.unit_stacks.set(sym.raw, st.slice(0, st.len - 1)) }
+      empty_u: [UnitAliasEntry] = [];
+      def_u = UnitAliasEntry(scope: ScopeId(raw: 0), unit: UnitId(raw: 0), span: span_synthetic());
+      (popped, _) = st.pop() else #empty -> (empty_u, def_u);
+      env with { unit_stacks = env.unit_stacks.set(sym.raw, popped) }
     },
   },
   #trailMethod(sym) -> match env.methods_by_name.get(sym.raw) {
     #notFound -> env,
     st -> if st.len == 0 { env } else {
-      env with { methods_by_name = env.methods_by_name.set(sym.raw, st.slice(0, st.len - 1)) }
+      empty_m: [(int, int)] = [];
+      (popped, _) = st.pop() else #empty -> (empty_m, (-1, 0));
+      env with { methods_by_name = env.methods_by_name.set(sym.raw, popped) }
     },
   },
 };
@@ -177,30 +185,22 @@ local unwind_trail_entry(env: LexicalEnv, entry: TrailEntry) -> LexicalEnv = mat
 /// ## Returns
 /// Environment restored to parent scope.
 env_exit_scope(env: LexicalEnv) -> LexicalEnv = if env.active_scopes.len <= 1 { env } else {
-  last_idx = env.active_scopes.len - 1;
-  popped = env.active_scopes[last_idx]
-    else #outOfBounds -> ActiveScope(
-      scope: ScopeId(raw: 0),
-      kind: #skPrelude,
-      unit: UnitId(raw: 0),
-      trail_mark: 0,
-    );
+  empty_as: [ActiveScope] = [];
+  def_as = ActiveScope(scope: ScopeId(raw: 0), kind: #skPrelude, unit: UnitId(raw: 0), trail_mark: 0);
+  (rest_scopes, popped) = env.active_scopes.pop() else #empty -> (empty_as, def_as);
   next_depth = match popped.kind {
     #skMethod -> if env.method_depth > 0 then env.method_depth - 1 else 0,
     _ -> env.method_depth,
   };
-  base = env with { active_scopes = env.active_scopes.slice(0, last_idx), method_depth = next_depth };
+  base = env with { active_scopes = rest_scopes, method_depth = next_depth };
   // Unwind trail entries in reverse LIFO order down to `popped.trail_mark`.
-  unwound = loop {
+  empty_tr: [TrailEntry] = [];
+  loop {
     initial .cur = base;
-    initial idx = base.trail.len;
-    while idx > popped.trail_mark;
-    next_i = idx - 1;
-    tr = cur.trail[next_i] else #outOfBounds -> #trailUnit(SymId(raw: 0));
-    cur' = unwind_trail_entry(cur, tr);
-    idx' = next_i;
-  }.cur;
-  unwound with { trail = unwound.trail.slice(0, popped.trail_mark) }
+    while cur.trail.len > popped.trail_mark;
+    (rest_tr, tr) = cur.trail.pop() else #empty -> (empty_tr, #trailUnit(SymId(raw: 0)));
+    cur' = unwind_trail_entry(cur with { trail = rest_tr }, tr);
+  }.cur
 };
 
 /// Resolves [name] in the value namespace in `O(1)` amortized time, caching overload IDs.

@@ -26,7 +26,7 @@ import zir.ir_ops.{IdSpan};
 /// Accumulator for materializing nodes inside a single region.
 ///
 /// ## Fields
-/// - [out]: Output [ZirModule] being populated.
+/// - [out]: Output `ZirModule` being populated.
 /// - [new_nodes]: Newly assigned `NodeId`s for this region.
 struct RegMatState { out: ZirModule, new_nodes: [int] }
 
@@ -57,7 +57,7 @@ local map_val_id(batch: EditBatch, maps: CompactMaps, v: int) -> int {
 /// Extracts the optional debug name of value [vid] in [m].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -67,15 +67,15 @@ local value_name_of(m: ZirModule, vid: int) -> #some(SymId) | #none = if vid >= 
   vd.name
 } else { #none };
 
-/// Reads and remaps the [EdgeFact] of [vid] in [m] through `maps.region_map`.
+/// Reads and remaps the `EdgeFact` of [vid] in [m] through `maps.region_map`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [maps]: Computed [CompactMaps].
 /// - [vid]: Old `ValueId`.
 ///
 /// ## Returns
-/// Remapped [EdgeFact].
+/// Remapped `EdgeFact`.
 local remapped_fact_of(m: ZirModule, maps: CompactMaps, vid: int) -> EdgeFact {
   raw_f = if vid >= 0 && vid < m.edge_facts.len {
     m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown()
@@ -88,12 +88,12 @@ local remapped_fact_of(m: ZirModule, maps: CompactMaps, vid: int) -> EdgeFact {
 /// Allocates skeleton value/region arenas so dense IDs match Pass 1.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [maps]: Computed [CompactMaps].
-/// - [out0]: Initial output [ZirModule] with `entry`, `consts`, and `funcs` set.
+/// - [out0]: Initial output `ZirModule` with `entry`, `consts`, and `funcs` set.
 ///
 /// ## Returns
-/// Output [ZirModule] with pre-sized `regions`, `values`, and `edge_facts`.
+/// Output `ZirModule` with pre-sized `regions`, `values`, and `edge_facts`.
 allocate_skeleton_arenas(m: ZirModule, maps: CompactMaps, out0: ZirModule) -> ZirModule = loop ri {
   initial out = out0;
   while ri < maps.reachable_regions.len;
@@ -149,7 +149,7 @@ allocate_skeleton_arenas(m: ZirModule, maps: CompactMaps, out0: ZirModule) -> Zi
 /// Appends one materialized live node [old_nid] into [st] inside destination region [new_rid].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [batch]: Flattened [EditBatch].
 /// - [maps]: Computed [CompactMaps].
 /// - [old_nid]: Surviving source `NodeId`.
@@ -213,14 +213,14 @@ local materialize_one_node(
 /// Materializes all live nodes and results for one reachable region [old_rid].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [batch]: Flattened [EditBatch].
 /// - [maps]: Computed [CompactMaps].
 /// - [old_rid]: Source `RegionId`.
-/// - [out0]: Output [ZirModule].
+/// - [out0]: Output `ZirModule`.
 ///
 /// ## Returns
-/// Updated output [ZirModule].
+/// Updated output `ZirModule`.
 local materialize_one_region(
   m: ZirModule,
   batch: EditBatch,
@@ -259,13 +259,13 @@ local materialize_one_region(
 /// Mirrors `compact::materialize_regions_and_nodes`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [batch]: Flattened [EditBatch].
 /// - [maps]: Computed [CompactMaps].
-/// - [out0]: Output [ZirModule] with pre-allocated dense arenas.
+/// - [out0]: Output `ZirModule` with pre-allocated dense arenas.
 ///
 /// ## Returns
-/// Materialized [ZirModule].
+/// Materialized `ZirModule`.
 materialize_regions_and_nodes(
   m: ZirModule,
   batch: EditBatch,

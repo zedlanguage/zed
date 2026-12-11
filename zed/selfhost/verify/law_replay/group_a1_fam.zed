@@ -89,7 +89,7 @@ replay_fam_reindex_fusion(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> Bat
 /// - [fam_val]: Family operand `ValueId`.
 /// - [out_v]: `Reindex` output `ValueId`.
 /// - [fam_nid]: Producer node of [fam_val].
-/// - [out_fact]: [EdgeFact] of [out_v].
+/// - [out_fact]: `EdgeFact` of [out_v].
 /// - [site]: [EmitSite] anchored before the `Reindex` node.
 struct FamReindexMatch {
   slope: int,
@@ -174,7 +174,7 @@ local cert_is_bijective(info: NodeRemapInfo) -> bool = match info.cert {
 /// Mirrors `group_a1::match_fam_reindex`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [b]: Active [ReplayBatch].
 /// - [rid]: Region of [nid].

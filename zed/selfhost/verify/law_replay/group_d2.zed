@@ -196,7 +196,7 @@ local try_pushdown_one(st: BatchModOut, idx: ReplayIndex, rid: int, n_disc: int)
   }
 }
 
-/// Adjusts a join input's [EdgeFact] for the output of a pushed-down `Discard`.
+/// Adjusts a join input's `EdgeFact` for the output of a pushed-down `Discard`.
 ///
 /// Mirrors `group_d2::discard_side_fact`.
 local discard_side_fact(fact: EdgeFact) -> EdgeFact {

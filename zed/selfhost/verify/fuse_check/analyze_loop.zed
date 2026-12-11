@@ -62,7 +62,7 @@ struct SourceRead { src: int, elem_get_nid: int, elem_val: int, is_range: bool, 
 /// Mirrors `analyze_loop::value_is_loop_invariant`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [body]: Loop body `RegionId`.
 /// - [v]: Candidate `ValueId`.
@@ -87,8 +87,8 @@ value_is_loop_invariant(m: ZirModule, idx: VerifyIndex, body: int, v: int) -> bo
 /// Mirrors `analyze_loop::find_sole_theta_in_region`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [reg]: Candidate loop-branch [Region].
+/// - [m]: Owning `ZirModule`.
+/// - [reg]: Candidate loop-branch `Region`.
 ///
 /// ## Returns
 /// `#some(SoleTheta)` if exactly one `#theta` (plus optional `#const`/`#return`) exists.
@@ -137,7 +137,7 @@ find_sole_theta_in_region(m: ZirModule, reg: Region) -> #some(SoleTheta) | #none
 /// Mirrors `analyze_loop::match_len_positive_guard`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [cond_nid]: Guard comparison `NodeId`.
 ///
@@ -160,10 +160,10 @@ match_len_positive_guard(m: ZirModule, idx: VerifyIndex, cond_nid: int) -> #some
 /// Extracts the constant `1` operand of an `idx_param + 1` or `1 + idx_param` `#add` node.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [body]: Loop body `RegionId`.
-/// - [reg]: Loop body [Region].
+/// - [reg]: Loop body `Region`.
 /// - [idx_param]: Induction parameter `ValueId`.
 /// - [in0]: First `#add` operand.
 /// - [in1]: Second `#add` operand.
@@ -191,10 +191,10 @@ local match_plus_one_operand(
 /// Mirrors `analyze_loop::match_induction_step`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [body]: Loop body `RegionId`.
-/// - [reg]: Loop body [Region].
+/// - [reg]: Loop body `Region`.
 /// - [idx_param]: Induction parameter `ValueId` (`reg.params[0]`).
 ///
 /// ## Returns
@@ -255,10 +255,10 @@ match_induction_step(m: ZirModule, idx: VerifyIndex, body: int, reg: Region, idx
 /// Mirrors `analyze_loop::match_source_read`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [body]: Loop body `RegionId`.
-/// - [reg]: Loop body [Region].
+/// - [reg]: Loop body `Region`.
 /// - [idx_param]: Induction index parameter `ValueId`.
 /// - [len_val]: Loop-bound length `ValueId`.
 ///
@@ -351,7 +351,7 @@ check_loop_len_guard_exclusive(idx: VerifyIndex, cl: CountedLoop) -> #ok | #err(
 /// Re-exported forwarder for [acc_used_only_structurally].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [root_body]: Loop body `RegionId`.
 /// - [acc_param]: Accumulator parameter `ValueId`.
 /// - [allowed_push]: Optional `#arrayPush` `NodeId`.
@@ -379,7 +379,7 @@ loop_acc_used_only_structurally(
 /// Re-exported forwarder for [acc_used_only_at_sites].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [root_body]: Loop body `RegionId`.
 /// - [acc_param]: Accumulator parameter `ValueId`.
 /// - [allowed_slot0_nodes]: Permitted slot-0 update/read `NodeId`s.
@@ -398,7 +398,7 @@ loop_acc_used_only_at_sites(
 /// Re-exported forwarder for [body_uses_idx_outside_skip].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [body]: Loop body `RegionId`.
 /// - [idx_param]: Induction parameter `ValueId`.
 /// - [skip_nodes]: Structural `NodeId`s to skip.

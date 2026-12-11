@@ -49,7 +49,7 @@ struct CostBoundsSummary {
   preallocated_bytes: OptU64,
 }
 
-/// Projects [summary] into a ZIR `#workSpan` [CostHint] for `EdgeFact.cost` publication into downstream
+/// Projects [summary] into a ZIR `#workSpan` `CostHint` for `EdgeFact.cost` publication into downstream
 /// fork-quantum planning.
 ///
 /// Mirrors `CostBoundsSummary::to_zir_cost_hint` 1-to-1.
@@ -58,7 +58,7 @@ struct CostBoundsSummary {
 /// - [summary]: derived cost bounds summary.
 ///
 /// ## Returns
-/// Projected `#workSpan` [CostHint].
+/// Projected `#workSpan` `CostHint`.
 cost_bounds_summary_to_zir_cost_hint(summary: CostBoundsSummary) -> CostHint {
   super_constant = cost_expr_is_super_constant(summary.work_ub);
   work_lb = cost_expr_constant_floor_u64(summary.work_lb);

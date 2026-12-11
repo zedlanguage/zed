@@ -26,6 +26,8 @@ import verify.trace_order_scc_rank.{ChildRegionOff, child_regions_with_offsets};
 
 import zir.arr.{contains_int, get_bool, get_int};
 
+import zir.attached_plans.{coll_patch_may_update};
+
 import zir.ir.{Region, ZirModule};
 
 import zir.ir_ops.{NodeKind};
@@ -118,18 +120,23 @@ local scan_node_calls(
     #indirect -> scan_indirect_apply(module, lw, s, src, nid),
   },
   #prim(op) -> {
-    cargs = higher_order_closure_args(op, zir_inputs_or_empty(module, nid));
-    loop k {
-      initial .sc2 = s;
-      while k < cargs.len;
-      fv = get_int(cargs, k, 0);
-      if !is_const_value(module, fv) {
-        lv = int_map_get(lw.val_to_lambda, fv) else #notFound -> -1;
-        sc2' = if lv >= 0 { scan_add_call(sc2, src, lv) } else {
-          sc2 with { has_unresolved_indirect = true }
+    ins = zir_inputs_or_empty(module, nid);
+    if op is #collPatch {
+      s with { has_unresolved_indirect = s.has_unresolved_indirect || coll_patch_may_update(module, ins) }
+    } else {
+      cargs = higher_order_closure_args(op, ins);
+      loop k {
+        initial .sc2 = s;
+        while k < cargs.len;
+        fv = get_int(cargs, k, 0);
+        if !is_const_value(module, fv) {
+          lv = int_map_get(lw.val_to_lambda, fv) else #notFound -> -1;
+          sc2' = if lv >= 0 { scan_add_call(sc2, src, lv) } else {
+            sc2 with { has_unresolved_indirect = true }
+          };
         };
-      };
-    }.sc2
+      }.sc2
+    }
   },
   _ -> s,
 };

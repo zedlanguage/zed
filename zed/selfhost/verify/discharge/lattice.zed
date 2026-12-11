@@ -14,21 +14,21 @@ import span.types.{Span};
 /// Payload of `#ogObligated`, recording deterministic property-testing evidence.
 ///
 /// ## Fields
-/// - [test_id]: canonical test-suite [Digest] derived from the obligation digest.
+/// - [test_id]: canonical test-suite `Digest` derived from the obligation digest.
 /// - [case_count]: number of deterministic cases evaluated.
 struct ObligatedGrade { test_id: Digest, case_count: int }
 
 /// Payload of `#ogBounded`, recording explicit-bound BMC evidence.
 ///
 /// ## Fields
-/// - [bound_digest]: canonical [Digest] of the explicit bound instance.
+/// - [bound_digest]: canonical `Digest` of the explicit bound instance.
 /// - [checked_points]: number of points verified inside the explicit bound.
 struct BoundedGrade { bound_digest: Digest, checked_points: int }
 
 /// Payload of `#ogCheckedExhaustive`, recording complete finite-domain evidence.
 ///
 /// ## Fields
-/// - [domain_digest]: canonical [Digest] of the enumerated domain or parametric shape.
+/// - [domain_digest]: canonical `Digest` of the enumerated domain or parametric shape.
 /// - [checked_points]: total exhaustive points verified.
 struct CheckedExhaustiveGrade { domain_digest: Digest, checked_points: int }
 
@@ -75,7 +75,7 @@ type WaiverKind = #wkAssume | #wkCheckOff | #wkFair | #wkForeignUngranted | #wkF
 /// Refutation at any rung always overrides waivers and rejects the build.
 ///
 /// ## Fields
-/// - [site]: source [Span] introducing the waiver.
+/// - [site]: source `Span` introducing the waiver.
 /// - [kind]: waiver classification [WaiverKind].
 /// - [reason]: non-empty human justification.
 struct WaiverRecord { site: Span, kind: WaiverKind, reason: Utf8String }

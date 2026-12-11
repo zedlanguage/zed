@@ -38,7 +38,7 @@ import zir.remap.{NodeRemapInfo};
 /// Mirrors `ReplayIndex::build`, indexing the attached `m.keypaths` provenance table.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// Fully populated [ReplayIndex] with memoized purity tables.
@@ -61,7 +61,7 @@ index_producer(idx: ReplayIndex, vid: int) -> #some(int) | #none = replay_index_
 ///
 /// ## Params
 /// - [idx]: Active [ReplayIndex].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -72,11 +72,11 @@ index_const_of(idx: ReplayIndex, m: ZirModule, vid: int) -> #some(ConstVal) | #n
   vid,
 );
 
-/// Looks up [NodeRemapInfo] attached to node [nid] in [m].
+/// Looks up `NodeRemapInfo` attached to node [nid] in [m].
 ///
 /// ## Params
 /// - [idx]: Active [ReplayIndex].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -84,7 +84,7 @@ index_const_of(idx: ReplayIndex, m: ZirModule, vid: int) -> #some(ConstVal) | #n
 index_remap_of(idx: ReplayIndex, m: ZirModule, nid: int) -> #some(NodeRemapInfo)
   | #none = replay_index_remap_of(idx, m, nid);
 
-/// Looks up [ValueKeyPath] attached to [vid] in [idx].
+/// Looks up `ValueKeyPath` attached to [vid] in [idx].
 ///
 /// ## Params
 /// - [idx]: Active [ReplayIndex].
@@ -120,7 +120,7 @@ index_is_single_use(idx: ReplayIndex, vid: int) -> bool = replay_index_is_single
 /// Constructs a fresh matched-site-guarded [ReplayBatch].
 ///
 /// ## Params
-/// - [m]: Pre-step [ZirModule].
+/// - [m]: Pre-step `ZirModule`.
 /// - [matched_compact]: Ordered compact node IDs.
 /// - [matched_nodes]: Corresponding physical `NodeId`s.
 /// - [matched_ranks]: Corresponding per-region ranks.
@@ -137,9 +137,9 @@ index_batch_new(
 /// Collects matched `#prim(op)` nodes as `(region_id, nid)` pairs.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [b]: Active [ReplayBatch].
-/// - [op]: Target [PrimOp].
+/// - [op]: Target `PrimOp`.
 ///
 /// ## Returns
 /// Matching `(region_id, nid)` pairs.
@@ -152,32 +152,32 @@ index_collect_prim_nodes(m: ZirModule, b: ReplayBatch, op: PrimOp) -> [(int, int
 /// Collects matched `#theta` nodes as `(region_id, nid, body_rid)` triples.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [b]: Active [ReplayBatch].
 ///
 /// ## Returns
 /// Matching `(region_id, nid, body_rid)` triples.
 index_collect_theta_nodes(m: ZirModule, b: ReplayBatch) -> [(int, int, int)] = collect_theta_nodes(m, b);
 
-/// Returns source [Span] of node [nid] or synthetic zero-width span.
+/// Returns source `Span` of node [nid] or synthetic zero-width span.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
-/// Source [Span].
+/// Source `Span`.
 index_node_span(m: ZirModule, nid: int) -> Span = node_span(m, nid);
 
 /// Replaces `m.regions[rid].results` with [results].
 ///
 /// ## Params
-/// - [m]: Active [ZirModule].
+/// - [m]: Active `ZirModule`.
 /// - [rid]: Target `RegionId`.
 /// - [results]: New exit `ValueId` list.
 ///
 /// ## Returns
-/// Updated [ZirModule].
+/// Updated `ZirModule`.
 index_set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = set_region_results(
   m,
   rid,

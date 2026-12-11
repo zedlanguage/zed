@@ -44,7 +44,7 @@ tag_node_remap() -> int = 104;
 
 /// Canonical sorted digest multiset mirroring `BTreeMap<Digest, u32>`.
 ///
-/// Stores `(digest, count)` pairs in strictly ascending [digest_cmp] order with `count >= 1` so iteration
+/// Stores `(digest, count)` pairs in strictly ascending `digest_cmp` order with `count >= 1` so iteration
 /// yields exact sorted digest order matching Rust's `BTreeMap`.
 ///
 /// ## Fields
@@ -61,7 +61,7 @@ digest_multiset_empty() -> DigestMultiset = DigestMultiset(entries: []);
 ///
 /// ## Params
 /// - [ms]: Current [DigestMultiset].
-/// - [d]: 32-byte [Digest] to insert.
+/// - [d]: 32-byte `Digest` to insert.
 ///
 /// ## Returns
 /// Updated [DigestMultiset].
@@ -100,7 +100,7 @@ digest_multiset_insert(ms: DigestMultiset, d: Digest) -> DigestMultiset {
 ///
 /// ## Params
 /// - [ms]: Current [DigestMultiset].
-/// - [d]: 32-byte [Digest] to decrement/remove.
+/// - [d]: 32-byte `Digest` to decrement/remove.
 ///
 /// ## Returns
 /// Updated [DigestMultiset].
@@ -143,10 +143,10 @@ digest_multiset_to_flat(ms: DigestMultiset) -> [Digest] = loop i {
   out
 };
 
-/// Returns an empty [FuncDigestTrie].
+/// Returns an empty `FuncDigestTrie`.
 ///
 /// ## Returns
-/// Empty [FuncDigestTrie].
+/// Empty `FuncDigestTrie`.
 func_trie_empty() -> FuncDigestTrie = func_digest_trie_new();
 
 /// Replaces one occurrence of `(exported, old_d)` in [trie] with `(exported, new_d)` in $O(\log F)$.
@@ -154,24 +154,24 @@ func_trie_empty() -> FuncDigestTrie = func_digest_trie_new();
 /// Mirrors `FuncDigestTrie::update` using live `zir.hash.merkle`.
 ///
 /// ## Params
-/// - [trie]: Current [FuncDigestTrie].
+/// - [trie]: Current `FuncDigestTrie`.
 /// - [exported]: Function export flag.
 /// - [old_d]: Previous function digest.
 /// - [new_d]: Replacement function digest.
 ///
 /// ## Returns
-/// Updated canonical [FuncDigestTrie].
+/// Updated canonical `FuncDigestTrie`.
 func_trie_update(trie: FuncDigestTrie, exported: bool, old_d: Digest, new_d: Digest) -> FuncDigestTrie {
   (t1, _) = func_digest_trie_remove(trie, exported, old_d);
   func_digest_trie_insert(t1, exported, new_d)
 }
 
-/// Hashes an [EdgeFact] into [h], returning `#none` if `fact.alias` is `#region(_)`.
+/// Hashes an `EdgeFact` into [h], returning `#none` if `fact.alias` is `#region(_)`.
 ///
 /// Mirrors `incremental_hash.rs::hash_edge_fact_no_region`.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [fact]: Edge fact record.
 /// - [interner]: Symbol interner.
 ///
@@ -188,12 +188,12 @@ hash_edge_fact_no_region(h: Hasher, fact: EdgeFact, interner: StringInterner) ->
   },
 };
 
-/// Hashes a Tier-1-eligible simple [ZirInjectivityCert] (identity or integer affine).
+/// Hashes a Tier-1-eligible simple `ZirInjectivityCert` (identity or integer affine).
 ///
 /// Mirrors `incremental_hash.rs::hash_simple_cert`.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [cert]: Attached injectivity certificate.
 ///
 /// ## Returns
@@ -220,14 +220,14 @@ local hash_simple_cert(h: Hasher, cert: ZirInjectivityCert) -> #some(Hasher) | #
   }
 }
 
-/// Hashes one [LineageTransform] into [h] with the tag layout of `incremental_hash.rs::hash_simple_remap`.
+/// Hashes one `LineageTransform` into [h] with the tag layout of `incremental_hash.rs::hash_simple_remap`.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [lt]: Lineage transform stored on the remap.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local hash_lineage(h: Hasher, lt: LineageTransform) -> Hasher = match lt {
   #root -> h.write_tag(0),
   #preserve -> h.write_tag(1),
@@ -247,12 +247,12 @@ local hash_lineage(h: Hasher, lt: LineageTransform) -> Hasher = match lt {
   #genStep -> h.write_tag(5),
 };
 
-/// Hashes Tier-1-eligible [NodeRemapInfo] metadata into [h].
+/// Hashes Tier-1-eligible `NodeRemapInfo` metadata into [h].
 ///
 /// Mirrors `incremental_hash.rs::hash_simple_remap`.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [info]: Node remap metadata.
 ///
 /// ## Returns

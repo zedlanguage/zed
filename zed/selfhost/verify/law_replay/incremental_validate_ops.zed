@@ -112,7 +112,7 @@ sort_matched_entries(entries: [MatchedSortEntry]) -> [MatchedSortEntry] = if ent
   }.cur
 };
 
-/// Returns `true` when optional [ZirError] [err] is `#none`.
+/// Returns `true` when optional `ZirError` [err] is `#none`.
 ///
 /// ## Params
 /// - [err]: Optional error accumulator.
@@ -126,7 +126,7 @@ opt_zir_err_none(err: #none | #some(ZirError)) -> bool = match err { #none -> tr
 /// Mirrors `incremental_validate.rs::validate_def_dominates_node`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [use_rid]: Enclosing `RegionId` of [use_node].
 /// - [use_node]: Consuming `NodeId`.
@@ -165,7 +165,7 @@ validate_def_dominates_node_core(
 /// Mirrors `incremental_validate.rs::validate_emitted_node_local`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [rid]: Enclosing `RegionId`.
 /// - [nid]: Newly emitted `NodeId`.
@@ -211,7 +211,7 @@ validate_emitted_node_core(m: ZirModule, node_tree: RegionNodeTree, rid: int, ni
 /// Mirrors `incremental_validate.rs::validate_def_dominates_result`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [rid]: Target `RegionId`.
 /// - [vid]: Result `ValueId`.
@@ -231,7 +231,7 @@ validate_def_dominates_result_core(m: ZirModule, node_tree: RegionNodeTree, rid:
 /// Validates inputs of all live non-emitted dirty nodes for Tier-1 commits.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [dirty_nodes]: Nodes whose inputs were modified.
 /// - [emitted_set]: Membership set of newly emitted `NodeId`s.
@@ -270,7 +270,7 @@ validate_tier1_dirty_users(
 /// Validates value bounds and same-region result dominance across [subst_order] for deferred commits.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [subst_order]: Ordered `(old_v, new_v)` substitution pairs.
 ///

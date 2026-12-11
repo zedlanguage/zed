@@ -18,6 +18,7 @@ import verify.termination.{OptIntVal};
 import verify.termination_zir_arith.{
   extract_edge_fact_interval,
   i64_bounds_insert,
+  i64_bounds_new,
   param_edge_fact_i64_bound,
   zir_empty_region,
 };
@@ -29,6 +30,7 @@ import verify.termination_zir_ineq.{
   affine_arena_new,
   val_models_get,
   val_models_insert,
+  val_models_new,
 };
 
 import verify.termination_zir_ineq_ext.{VarTarget};
@@ -49,15 +51,9 @@ import verify.termination_zir_walk_nodes.{visit_node};
 /// ## Returns
 /// Prefix array of length `max(0, work.len - 1)`.
 local pop_region_frame(work: [RegionFrame]) -> [RegionFrame] {
-  n = work.len;
-  if n <= 1 { [] } else {
-    def_rf = region_frame_default();
-    loop i {
-      initial .out: [RegionFrame] = [];
-      while i < n - 1;
-      out' = out.push(work[i] else #outOfBounds -> def_rf);
-    }.out
-  }
+  empty: [RegionFrame] = [];
+  (rest, _) = work.pop() else #empty -> (empty, region_frame_default());
+  rest
 }
 
 /// Records the tail return-value abstraction for SSA value [tv] in `state.facts.return_vals`.
@@ -199,8 +195,8 @@ local seed_root_region(module: ZirModule, body: int, state: ZirWalkState) -> Zir
 extract_member_facts(module: ZirModule, body: int, func_to_member: IntMap) -> ZirMemberFacts {
   empty_st = ZirWalkState(
     arena: affine_arena_new(),
-    models: [],
-    int_bounds: [],
+    models: val_models_new(),
+    int_bounds: i64_bounds_new(),
     gamma_outputs: [],
     facts: zir_member_facts_empty(),
     work: [],

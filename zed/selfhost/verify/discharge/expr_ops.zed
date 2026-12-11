@@ -78,7 +78,7 @@ pe_int(n: int) -> ProofExpr = expr_int(n);
 /// Constructs a variable reference [ProofExpr].
 ///
 /// ## Params
-/// - [sym]: variable [SymId].
+/// - [sym]: variable `SymId`.
 ///
 /// ## Returns
 /// `#var(sym)`.
@@ -143,7 +143,7 @@ pe_if(cond: ProofExpr, then_branch: ProofExpr, else_branch: ProofExpr) -> ProofE
 /// Constructs a function-call [ProofExpr].
 ///
 /// ## Params
-/// - [func]: function [SymId].
+/// - [func]: function `SymId`.
 /// - [args]: argument expressions.
 ///
 /// ## Returns
@@ -153,7 +153,7 @@ pe_call(func: SymId, args: [ProofExpr]) -> ProofExpr = expr_call(func, args);
 /// Constructs a local let-binding [ProofExpr].
 ///
 /// ## Params
-/// - [name]: bound [SymId].
+/// - [name]: bound `SymId`.
 /// - [value]: bound expression.
 /// - [body]: scoped body expression.
 ///
@@ -200,7 +200,7 @@ val_env_new() -> ValEnv = Map();
 ///
 /// ## Params
 /// - [env]: value environment.
-/// - [key]: symbol [SymId].
+/// - [key]: symbol `SymId`.
 ///
 /// ## Returns
 /// [OptProofVal] lookup result.
@@ -213,7 +213,7 @@ val_env_get(env: ValEnv, key: SymId) -> OptProofVal = match env.get(key.raw) {
 ///
 /// ## Params
 /// - [env]: input environment.
-/// - [key]: symbol [SymId].
+/// - [key]: symbol `SymId`.
 /// - [val]: replacement [ProofVal].
 ///
 /// ## Returns
@@ -224,7 +224,7 @@ val_env_set(env: ValEnv, key: SymId, val: ProofVal) -> ValEnv = env.set(key.raw,
 ///
 /// ## Params
 /// - [env]: input environment.
-/// - [key]: symbol [SymId] to delete.
+/// - [key]: symbol `SymId` to delete.
 ///
 /// ## Returns
 /// Updated [ValEnv] without [key].
@@ -240,7 +240,7 @@ expr_env_new() -> ExprEnv = Map();
 ///
 /// ## Params
 /// - [env]: expression environment.
-/// - [key]: symbol [SymId].
+/// - [key]: symbol `SymId`.
 ///
 /// ## Returns
 /// [OptProofExpr] lookup result.
@@ -253,7 +253,7 @@ expr_env_get(env: ExprEnv, key: SymId) -> OptProofExpr = match env.get(key.raw) 
 ///
 /// ## Params
 /// - [env]: input expression environment.
-/// - [key]: symbol [SymId].
+/// - [key]: symbol `SymId`.
 /// - [val]: replacement [ProofExpr].
 ///
 /// ## Returns
@@ -264,7 +264,7 @@ expr_env_set(env: ExprEnv, key: SymId, val: ProofExpr) -> ExprEnv = env.set(key.
 ///
 /// ## Params
 /// - [env]: input expression environment.
-/// - [key]: symbol [SymId] to delete.
+/// - [key]: symbol `SymId` to delete.
 ///
 /// ## Returns
 /// Updated [ExprEnv] without [key].

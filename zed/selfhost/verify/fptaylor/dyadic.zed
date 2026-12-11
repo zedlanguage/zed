@@ -223,7 +223,7 @@ dyadic_from_rat_lo(r: Rat) -> Dyadic {
 /// Dyadic upper bound $\ge r$, or `dyadic_overflow()`.
 dyadic_from_rat_hi(r: Rat) -> Dyadic = dyadic_neg(dyadic_from_rat_lo(rat_neg(r)));
 
-/// Converts [d] to an exact [Rat] rounded downward toward $-\infty$.
+/// Converts [d] to an exact `Rat` rounded downward toward $-\infty$.
 ///
 /// Caps exported negative denominator exponents at `2048` using exact arithmetic right shift (`int_ashr`) so
 /// negative values round strictly downward. Mirrors `Dyadic::to_rat_lo` bit-for-bit.
@@ -232,7 +232,7 @@ dyadic_from_rat_hi(r: Rat) -> Dyadic = dyadic_neg(dyadic_from_rat_lo(rat_neg(r))
 /// - [d]: dyadic value to export.
 ///
 /// ## Returns
-/// Exact [Rat] lower bound $\le d$.
+/// Exact `Rat` lower bound $\le d$.
 dyadic_to_rat_lo(d: Dyadic) -> Rat {
   if dyadic_is_zero(d) { rat_zero() } else if d.exp >= 0 {
     sh = if d.exp > dyadic_max_safe_exp() then dyadic_max_safe_exp() else d.exp;
@@ -251,7 +251,7 @@ dyadic_to_rat_lo(d: Dyadic) -> Rat {
   }
 }
 
-/// Converts [d] to an exact [Rat] rounded upward toward $+\infty$.
+/// Converts [d] to an exact `Rat` rounded upward toward $+\infty$.
 ///
 /// Mirrors `Dyadic::to_rat_hi`.
 ///
@@ -259,5 +259,5 @@ dyadic_to_rat_lo(d: Dyadic) -> Rat {
 /// - [d]: dyadic value to export.
 ///
 /// ## Returns
-/// Exact [Rat] upper bound $\ge d$.
+/// Exact `Rat` upper bound $\ge d$.
 dyadic_to_rat_hi(d: Dyadic) -> Rat = rat_neg(dyadic_to_rat_lo(dyadic_neg(d)));

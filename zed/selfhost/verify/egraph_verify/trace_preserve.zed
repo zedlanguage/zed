@@ -39,7 +39,7 @@ type VerifyEGraphTraceRes = #ok(EGraphTraceVerifyReport) | #err(EGraphVerifyErro
 /// Tests whether [g] is `#checked`.
 local is_checked_grade(g: Grade) -> bool = match g { #checked -> true, _ -> false };
 
-/// Tests exact `(epoch, step)` equality of two [VersionRank] values.
+/// Tests exact `(epoch, step)` equality of two `VersionRank` values.
 local version_rank_eq(a: VersionRank, b: VersionRank) -> bool = a.epoch == b.epoch && a.step == b.step;
 
 /// Checks all four module alpha-hash and trace-certificate digest bindings on [witness].

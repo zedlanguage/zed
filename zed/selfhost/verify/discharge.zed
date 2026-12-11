@@ -95,7 +95,7 @@ discharge_evaluate_tier_policy(
 /// - [goal]: target boolean proposition.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 discharge_compute_obligation_digest(
   binders: [ObligationBinder],
   premises: [ProofExpr],

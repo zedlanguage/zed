@@ -316,7 +316,7 @@ codec_cost_cert_hash_tag() -> Utf8String = cost_cert_hash_tag();
 /// - [cert]: cost certificate.
 ///
 /// ## Returns
-/// Canonical 32-byte BLAKE3 [Digest].
+/// Canonical 32-byte BLAKE3 `Digest`.
 codec_cost_cert_digest(cert: CostCert) -> Digest = cost_cert_digest(cert);
 
 /// Re-exports `encode_cost_cert`.

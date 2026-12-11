@@ -53,14 +53,14 @@ type RungOutcome = #roProved(ProvedOutcome)
 /// Payload for `#stRebuildCall` on the iterative substitution stack.
 ///
 /// ## Fields
-/// - [func]: function [SymId].
+/// - [func]: function `SymId`.
 /// - [arity]: number of arguments to collect from `out`.
 local struct CallRebuild { func: SymId, arity: int }
 
 /// Payload for `#stRebuildLet` on the iterative substitution stack.
 ///
 /// ## Fields
-/// - [name]: bound [SymId].
+/// - [name]: bound `SymId`.
 /// - [prev]: prior binding of [name] to restore after leaving the let body.
 local struct LetRebuild { name: SymId, prev: OptProofExpr }
 
@@ -118,18 +118,9 @@ combine_premises_goal(premises: [ProofExpr], goal: ProofExpr) -> ProofExpr {
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_subst_task(stk: [SubstTask]) -> [SubstTask] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_t: SubstTask = #stRebuildIf;
-    loop i {
-      initial .out: [SubstTask] = [];
-      while i < n - 1;
-      el: SubstTask = stk[i] else #outOfBounds -> def_t;
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_subst_task(stk: [SubstTask]) -> [SubstTask] = if stk.len <= 1 { [] } else {
+  stk.slice(0, stk.len - 1)
+};
 
 /// Pops the final [ProofExpr] from [stk], returning the prefix array.
 ///
@@ -138,17 +129,9 @@ local pop_subst_task(stk: [SubstTask]) -> [SubstTask] {
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_expr_arr(stk: [ProofExpr]) -> [ProofExpr] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    loop i {
-      initial .out: [ProofExpr] = [];
-      while i < n - 1;
-      el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_expr_arr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 { [] } else {
+  stk.slice(0, stk.len - 1)
+};
 
 /// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
 ///

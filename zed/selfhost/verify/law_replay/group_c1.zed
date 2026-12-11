@@ -110,9 +110,9 @@ replay_fix_fusion(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut
 /// Returns `true` iff [body_reg]'s continuation result is not the constant `false`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
-/// - [body_reg]: `Theta` body [Region].
+/// - [body_reg]: `Theta` body `Region`.
 ///
 /// ## Returns
 /// `true` unless the first result of [body_reg] is `#bool(false)`.
@@ -125,7 +125,7 @@ local body_not_const_false(m: ZirModule, idx: ReplayIndex, body_reg: Region) -> 
 /// Returns `true` iff at least one value in [inputs] is a statically known constant.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [inputs]: Candidate `ValueId` list.
 ///
@@ -206,8 +206,8 @@ local try_unfold_theta_one(
 /// Child regions traversed by [downgrade_outer_unique_refs], matching the exact Rust `NodeKind` arms.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [n]: Target [Node].
+/// - [m]: Owning `ZirModule`.
+/// - [n]: Target `Node`.
 ///
 /// ## Returns
 /// Direct child `RegionId`s for `#lambda`, `#theta`, `#gamma`, and `#elseHandle`.
@@ -239,7 +239,7 @@ local struct OuterRefScan { inner: Map(int, bool), referenced: [int] }
 /// Walks [root] iteratively to collect inner regions and all values referenced inside them.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [root]: Root `Theta` body `RegionId`.
 ///
 /// ## Returns
@@ -314,14 +314,14 @@ local downgrade_outer_unique_refs(st: BatchModOut, root: int) -> BatchModOut {
   }
 }
 
-/// Collects [EdgeFact]s for each `ValueId` in [xs] from [m].
+/// Collects `EdgeFact`s for each `ValueId` in [xs] from [m].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [xs]: Target `ValueId` list.
 ///
 /// ## Returns
-/// Parallel [EdgeFact] array.
+/// Parallel `EdgeFact` array.
 local facts_for_values(m: ZirModule, xs: [int]) -> [EdgeFact] = loop i {
   initial acc: [EdgeFact] = [];
   while i < xs.len;

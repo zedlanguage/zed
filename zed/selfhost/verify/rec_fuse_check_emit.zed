@@ -69,7 +69,7 @@ local struct CloneFrame { src_r: RegionId, dst_r: RegionId, cursor: int, child_i
 /// Returns the bounds-checked input `ValueId` slice for [nid], or `[]` if out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -82,7 +82,7 @@ node_inputs_or_empty(m: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_in
 /// Returns the bounds-checked output `ValueId` slice for [nid], or `[]` if out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -92,27 +92,27 @@ node_outputs_or_empty(m: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_o
   #none -> [],
 };
 
-/// Returns the [EdgeFact] attached to [vid], or [edge_fact_unknown] if out of bounds.
+/// Returns the `EdgeFact` attached to [vid], or `edge_fact_unknown` if out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
-/// Attached or default [EdgeFact].
+/// Attached or default `EdgeFact`.
 edge_fact_or_default(m: ZirModule, vid: ValueId) -> EdgeFact = match zir_edge_fact(m, vid) {
   #some(ef) -> ef,
   #none -> edge_fact_unknown(),
 };
 
-/// Returns the source [Span] recorded for [nid], or [span_synthetic] if out of bounds.
+/// Returns the source `Span` recorded for [nid], or `span_synthetic` if out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
-/// Node source [Span].
+/// Node source `Span`.
 node_span_or_synth(m: ZirModule, nid: NodeId) -> Span = match zir_node_span(m, nid) {
   #some(sp) -> sp,
   #none -> span_synthetic(),
@@ -123,8 +123,8 @@ node_span_or_synth(m: ZirModule, nid: NodeId) -> Span = match zir_node_span(m, n
 /// Mirrors `rec_fuse_check_emit::collect_kind_children`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [kind]: Structural [NodeKind].
+/// - [m]: Owning `ZirModule`.
+/// - [kind]: Structural `NodeKind`.
 ///
 /// ## Returns
 /// Ordered array of direct child `RegionId`s.
@@ -193,7 +193,7 @@ map_vals_list(em: VerifyEmitter, vmap: Map(int, int), vals: [ValueId]) -> (Verif
 /// Builds a `[ParamSpec]` array from [vals]'s edge facts in [m].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vals]: Source `ValueId`s whose edge facts seed the parameter specs.
 ///
 /// ## Returns
@@ -227,7 +227,7 @@ bind_vmap_pairs(sc: VerifyCloneScratch, orig: [ValueId], mapped: [ValueId]) -> V
 /// Mirrors `rec_fuse_check_emit::alloc_child_region`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [em]: Active [VerifyEmitter].
 /// - [c_src]: Original child `RegionId`.
 /// - [sc]: Active [VerifyCloneScratch].
@@ -361,7 +361,7 @@ local emit_cloned_node(
 /// Mirrors `rec_fuse_check_emit::clone_region_iterative`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [region_orders]: Dense per-region node schedules.
 /// - [em]: Active [VerifyEmitter].
 /// - [src_root]: Source `RegionId`.
@@ -420,7 +420,7 @@ clone_region_iterative(
 /// Mirrors `rec_fuse_check_emit::clone_node_iterative`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [region_orders]: Dense per-region node schedules.
 /// - [em]: Active [VerifyEmitter].
 /// - [dst_r]: Destination `RegionId`.

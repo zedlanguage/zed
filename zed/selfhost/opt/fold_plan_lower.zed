@@ -20,7 +20,7 @@ import opt.laws.index.{ModuleIndex, idx_const_i64, idx_producer, module_index_bu
 
 import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr, region_slice_arr};
 
-import zir.arr.{contains_int, get_int};
+import zir.arr.{get_int};
 
 import zir.error_show.{zir_error_show};
 
@@ -32,7 +32,7 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 import zir.validate.{validate_module};
 
-/// Synced `struct` `FoldPlanApplyReport` mirroring Rust implementation.
+/// Summary counts reported by one [apply_fold_plans] pass over a `ZirModule`.
 struct FoldPlanApplyReport {
   validated_par_folds: int,
   normalized_par_folds: int,
@@ -41,7 +41,7 @@ struct FoldPlanApplyReport {
   changed: bool,
 }
 
-/// Synced `struct` `ParFoldThetaCandidate` mirroring Rust implementation.
+/// Matched guarded `Theta` array-reduction candidate eligible for `#parFold` lowering.
 struct ParFoldThetaCandidate {
   theta: NodeId,
   theta_region: RegionId,
@@ -51,10 +51,10 @@ struct ParFoldThetaCandidate {
   init_is_identity: bool,
 }
 
-/// Synced `struct` `FoldPlanApplyOut` mirroring Rust implementation.
+/// Output record pairing [FoldPlanApplyReport] with all matched [ParFoldThetaCandidate]s.
 struct FoldPlanApplyOut { report: FoldPlanApplyReport, candidates: [ParFoldThetaCandidate] }
 
-/// Synced `struct` `ArrayReduceMatch` mirroring Rust implementation.
+/// Structural match record for a `Theta` array-reduction loop body and enclosing guard length.
 local struct ArrayReduceMatch {
   matched: bool,
   theta_region: RegionId,
@@ -63,17 +63,17 @@ local struct ArrayReduceMatch {
   acc_out: ValueId,
 }
 
-/// Synced `fn` `encode_par_fold_flags` mirroring Rust implementation.
+/// Encodes `ParFoldFlags` into its canonical 9-bit constant operand integer.
 encode_par_fold_flags(flags: ParFoldFlags) -> int = par_fold_flags_encode(flags);
 
-/// Synced `fn` `decode_par_fold_flags` mirroring Rust implementation.
+/// Decodes a 9-bit `ParFold` constant operand into `ParFoldFlags`, or `#none`.
 decode_par_fold_flags(raw: int) -> #none | #some(ParFoldFlags) = par_fold_flags_decode(raw);
 
-/// Synced `fn` `infer_fold_carrier` mirroring Rust implementation.
+/// Infers the reduction scalar `FoldCarrier` from [coll] or [out_vid] edge facts.
 infer_fold_carrier(module: ZirModule, coll: ValueId, out_vid: ValueId) -> #none
   | #some(FoldCarrier) = infer_par_fold_carrier(module, coll, out_vid);
 
-/// Synced `fn` `check_par_fold_flags` mirroring Rust implementation.
+/// Validates and canonicalizes raw `ParFold` flags against [determinism].
 check_par_fold_flags(
   module: ZirModule,
   raw_flags: int,
@@ -88,7 +88,7 @@ check_par_fold_flags(
   determinism,
 );
 
-/// Synced `fn` `value_defined_in_region` mirroring Rust implementation.
+/// Returns `true` iff SSA value [vid] is defined directly inside [region].
 value_defined_in_region(module: ZirModule, vid: ValueId, region: RegionId) -> bool = if vid < 0
   || vid >= module.values.len { false } else {
   vd = module.values[vid] else #outOfBounds -> default_value_def();
@@ -100,19 +100,19 @@ value_defined_in_region(module: ZirModule, vid: ValueId, region: RegionId) -> bo
   }
 };
 
-/// Synced `fn` `region_in_cryptosafe_func` mirroring Rust implementation.
-local region_in_cryptosafe_func(idx: ModuleIndex, crypto_roots: [RegionId], rid: RegionId) -> bool {
+/// Returns `true` when region [rid] belongs to a function marked `@cryptosafe` in [crypto_roots].
+local region_in_cryptosafe_func(idx: ModuleIndex, crypto_roots: Set(int), rid: RegionId) -> bool {
   if crypto_roots.len == 0 { false } else {
     root = loop {
       initial .cur = rid;
       while get_int(idx.region_parent, cur, -1) >= 0;
       cur' = get_int(idx.region_parent, cur, -1);
     }.cur;
-    contains_int(crypto_roots, root)
+    crypto_roots.contains(root)
   }
 }
 
-/// Synced `fn` `match_lt_array_len` mirroring Rust implementation.
+/// Matches continuation predicate `next_idx < array_len(arr)` and returns the outer length `ValueId`.
 local match_lt_array_len(
   module: ZirModule,
   idx: ModuleIndex,
@@ -141,7 +141,7 @@ local match_lt_array_len(
   }
 }
 
-/// Synced `fn` `is_const_zero` mirroring Rust implementation.
+/// Returns `true` iff [vid] resolves to integer constant `0` in [idx].
 local is_const_zero(module: ZirModule, idx: ModuleIndex, vid: ValueId) -> bool = match idx_const_i64(
   idx,
   module,
@@ -151,7 +151,7 @@ local is_const_zero(module: ZirModule, idx: ModuleIndex, vid: ValueId) -> bool =
   #none -> false,
 };
 
-/// Synced `fn` `theta_region_guards_non_empty` mirroring Rust implementation.
+/// Returns `true` iff [theta_region] sits on the non-empty arm of a `len != 0` / `len > 0` `Gamma`.
 theta_region_guards_non_empty(
   module: ZirModule,
   idx: ModuleIndex,
@@ -199,7 +199,7 @@ theta_region_guards_non_empty(
   }
 }
 
-/// Synced `fn` `check_idx_inc_ok` mirroring Rust implementation.
+/// Returns `true` iff [next_i] computes `idx_p + 1` (or `1 + idx_p`) inside [body].
 local check_idx_inc_ok(
   module: ZirModule,
   idx: ModuleIndex,
@@ -221,7 +221,7 @@ local check_idx_inc_ok(
   }
 }
 
-/// Synced `fn` `match_array_reduce_theta` mirroring Rust implementation.
+/// Matches a canonical 2-carrier (`acc`, `idx`) `Theta` array-reduction loop for [ef].
 local match_array_reduce_theta(module: ZirModule, idx: ModuleIndex, ef: ExtractedFold) -> ArrayReduceMatch {
   none = ArrayReduceMatch(matched: false, theta_region: -1, arr: -1, len_val: -1, acc_out: -1);
   if ef.theta < 0 || ef.theta >= module.nodes.len { none } else {
@@ -288,11 +288,11 @@ local match_array_reduce_theta(module: ZirModule, idx: ModuleIndex, ef: Extracte
   }
 }
 
-/// Synced `fn` `match_theta_candidate` mirroring Rust implementation.
+/// Matches one extracted `Theta` fold candidate against non-`@cryptosafe` `ParFold` lowering guards.
 local match_theta_candidate(
   module: ZirModule,
   idx: ModuleIndex,
-  crypto_roots: [RegionId],
+  crypto_roots: Set(int),
   ef: ExtractedFold,
 ) -> #none | #some(ParFoldThetaCandidate) {
   pol_ok = match ef.plan.policy { #canonicalTree -> true, #unorderedAssociative -> true, _ -> false };
@@ -319,13 +319,76 @@ local match_theta_candidate(
   }
 }
 
-/// Synced `fn` `push_theta_cand` mirroring Rust implementation.
+/// Appends optional candidate [opt] onto [out] when present.
 local push_theta_cand(
   out: [ParFoldThetaCandidate],
   opt: #none | #some(ParFoldThetaCandidate),
 ) -> [ParFoldThetaCandidate] = match opt { #none -> out, #some(c) -> out.push(c) };
 
-/// Synced `fn` `apply_fold_plans` mirroring Rust implementation.
+/// Validates every existing `#parFold` node in [module] against [determinism], returning
+/// `(validated_count, normalized_count)` or the first [FoldPlanLowerError].
+local validate_existing_par_folds(module: ZirModule, idx: ModuleIndex, determinism: Determinism) -> {
+  validated: int,
+  normalized: int,
+}
+  | FoldPlanLowerError {
+  st = loop nid {
+    initial .validated = 0;
+    initial .normalized = 0;
+    initial .has_err = false;
+    initial .err: FoldPlanLowerError = #invalidZir("");
+    while nid < module.nodes.len && !has_err;
+    nd = module.nodes[nid] else #outOfBounds -> default_node();
+    is_pf = match nd.kind { #prim(#parFold) -> true, _ -> false };
+    if is_pf {
+      ins = node_inputs_arr(module, nid);
+      outs = node_outputs_arr(module, nid);
+      if ins.len < 2 || outs.len < 1 {
+        has_err' = true;
+        err' = #invalidFoldPlan(
+          #policyRejected(#canonicalTree, #add, #int, "ParFold node missing required operands"),
+        );
+      } else {
+        coll = get_int(ins, 0, -1);
+        flags_v = get_int(ins, 1, -1);
+        out_v = get_int(outs, 0, -1);
+        match idx_const_i64(idx, module, flags_v) {
+          #none -> {
+            has_err' = true;
+            err' = #invalidFoldPlan(
+              #policyRejected(
+                #canonicalTree,
+                #add,
+                #int,
+                "ParFold flags operand must be a valid ParFoldFlags const",
+              ),
+            );
+          },
+          #some(raw) -> match validate_par_fold_flags(module, raw, coll, out_v, determinism) {
+            #invalidZir(msg) -> {
+              has_err' = true;
+              err' = #invalidZir(msg);
+            },
+            #invalidFoldPlan(fpe) -> {
+              has_err' = true;
+              err' = #invalidFoldPlan(fpe);
+            },
+            res -> {
+              validated' = validated + 1;
+              if res.changed {
+                normalized' = normalized + 1;
+              };
+            },
+          },
+        };
+      };
+    };
+  };
+  if st.has_err { st.err } else { { validated: st.validated, normalized: st.normalized } }
+}
+
+/// Validates every `#parFold` node and matches all eligible guarded `Theta` array-reduction candidates in
+/// [module] under [determinism].
 apply_fold_plans(module: ZirModule, determinism: Determinism) -> FoldPlanApplyOut
   | FoldPlanLowerError = match validate_module(module) {
   #err(ze) -> #invalidZir(zir_error_show(ze)),
@@ -334,30 +397,36 @@ apply_fold_plans(module: ZirModule, determinism: Determinism) -> FoldPlanApplyOu
     #invalidCert(msg) -> #invalidZir(msg),
     extracted -> {
       idx = module_index_build(module);
-      crypto_roots = loop i {
-        initial .out: [RegionId] = [];
-        while i < module.cryptosafe_funcs.len;
-        fid = get_int(module.cryptosafe_funcs, i, -1);
-        if fid >= 0 && fid < module.funcs.len {
-          out' = out.push((module.funcs[fid] else #outOfBounds -> default_func_def()).body);
-        };
-      }.out;
-      cands = loop i {
-        initial .out: [ParFoldThetaCandidate] = [];
-        while i < extracted.len;
-        out' = match extracted[i] {
-          #outOfBounds -> out,
-          ef -> push_theta_cand(out, match_theta_candidate(module, idx, crypto_roots, ef)),
-        };
-      }.out;
-      rep = FoldPlanApplyReport(
-        validated_par_folds: 0,
-        normalized_par_folds: 0,
-        rewritten_thetas: cands.len,
-        total_plans: extracted.len,
-        changed: cands.len > 0,
-      );
-      FoldPlanApplyOut(report: rep, candidates: cands)
+      match validate_existing_par_folds(module, idx, determinism) {
+        #invalidZir(msg) -> #invalidZir(msg),
+        #invalidFoldPlan(fpe) -> #invalidFoldPlan(fpe),
+        pf_counts -> {
+          crypto_roots = loop i {
+            initial .out: Set(int) = Set();
+            while i < module.cryptosafe_funcs.len;
+            fid = get_int(module.cryptosafe_funcs, i, -1);
+            if fid >= 0 && fid < module.funcs.len {
+              out' = out.insert((module.funcs[fid] else #outOfBounds -> default_func_def()).body);
+            };
+          }.out;
+          cands = loop i {
+            initial .out: [ParFoldThetaCandidate] = [];
+            while i < extracted.len;
+            out' = match extracted[i] {
+              #outOfBounds -> out,
+              ef -> push_theta_cand(out, match_theta_candidate(module, idx, crypto_roots, ef)),
+            };
+          }.out;
+          rep = FoldPlanApplyReport(
+            validated_par_folds: pf_counts.validated,
+            normalized_par_folds: pf_counts.normalized,
+            rewritten_thetas: cands.len,
+            total_plans: pf_counts.validated + extracted.len,
+            changed: pf_counts.normalized > 0 || cands.len > 0,
+          );
+          FoldPlanApplyOut(report: rep, candidates: cands)
+        },
+      }
     },
   },
 };

@@ -294,7 +294,7 @@ local step_verify(st: CheckState, goal: ProofExpr, term: ProofTerm, work: [Work]
 /// - [law_deps]: Sorted deduplicated cited [LawId] list.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 local compute_theorem_digest(ctx: LawContext, prop: ProofExpr, grade: Grade, law_deps: [LawId]) -> Digest {
   h0 = hasher_new(#cert)
     .write_str(theorem_hash_tag())

@@ -7,8 +7,8 @@ import verify.codec_int.{int_abs, int_max, int_min, safe_shl, safe_shr};
 
 import verify.termination_zir_arith.{
   I64Bound,
+  I64BoundMap,
   OptI64Bound,
-  ValI64BoundEntry,
   i64_bounds_get,
   i64_max_val,
   i64_min_val,
@@ -119,7 +119,7 @@ local eval_binary_i64(op: PrimOp, a0: int, a1: int, b0: int, b1: int, deps: [int
 ///
 /// ## Returns
 /// [OptI64Bound] containing the proved output interval, or `has: false`.
-eval_exact_i64_arith(op: PrimOp, inputs: [int], bounds: [ValI64BoundEntry]) -> OptI64Bound {
+eval_exact_i64_arith(op: PrimOp, inputs: [int], bounds: I64BoundMap) -> OptI64Bound {
   def_b = I64Bound(lo: 0, hi: 0, param_deps: []);
   if inputs.len == 0 { OptI64Bound(has: false, val: def_b) } else {
     oa = i64_bounds_get(bounds, get_int(inputs, 0, -1));
@@ -212,11 +212,25 @@ local prim_allocates_str_or_seq(op: PrimOp) -> bool = match op {
   #join3 -> true,
   #joinDiff -> true,
   #joinNWay -> true,
+  #collPatch -> true,
+  #codecApply -> true,
+  #dbspApply -> true,
+  #keypathShow -> true,
+  #keypathOrigin -> true,
+  #keypathOriginShow -> true,
+  #keypathShard -> true,
+  #keypathEntries -> true,
+  #rtCompile -> true,
+  #grammarParse -> true,
+  #grammarSerialize -> true,
+  #grammarParseRecover -> true,
+  #storeOp -> true,
   _ -> false,
 };
 
 /// Classifies unconditional heap-allocating ZIR primitive ops (including Value-Hole TRMC `#boxAllocZeroed`
-/// and all string, cast, collection, sequence, and join constructors across all 109 live `PrimOp` variants).
+/// and all string, cast, collection, sequence, join, codec, DBSP, keypath, grammar, and store constructors
+/// across all 122 live `PrimOp` variants).
 ///
 /// ## Params
 /// - [op]: primitive ZIR op.

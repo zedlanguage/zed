@@ -71,7 +71,7 @@ import zir.validate.{validate_module};
 /// sentinels in [region_bfs_pos] and [region_owner_func] for unreachable regions.
 ///
 /// ## Fields
-/// - [module]: Persistent in-place [ZirModule] graph.
+/// - [module]: Persistent in-place `ZirModule` graph.
 /// - [idx]: Incremental [ReplayIndex] (producers, use counts, remaps, keypaths, purity cache).
 /// - [value_users]: Reverse `ValueId -> [NodeId]` def-use table.
 /// - [region_results_users]: Reverse `ValueId -> [RegionId]` table for region exits.
@@ -82,7 +82,7 @@ import zir.validate.{validate_module};
 /// - [node_tree]: Per-region order-statistic B-tree [RegionNodeTree].
 /// - [fenwick]: Prefix-sum [Fenwick] tree over live region node counts.
 /// - [func_digests]: Per-`FuncId` cached α-invariant digests.
-/// - [func_trie]: Canonical [FuncDigestTrie] over `(exported, func_digest)`.
+/// - [func_trie]: Canonical `FuncDigestTrie` over `(exported, func_digest)`.
 /// - [func_has_calls]: Per-`FuncId` direct-call flag table.
 /// - [has_any_unique_conflict]: `true` when the module had conflicting multi-use `#unique` values.
 /// - [func_tier1_ok]: Per-`FuncId` Tier-1 incremental hashing eligibility mask.
@@ -94,7 +94,7 @@ import zir.validate.{validate_module};
 /// - [region_effect_nodes]: Ordered order-sensitive `NodeId` lists per region.
 /// - [region_unreached]: Per-region sorted [DigestMultiset] of unreached pure nodes.
 /// - [use_raw_ids]: `true` before step 0 commits (raw physical IDs), `false` thereafter.
-/// - [current_digest]: Current validated α-invariant module [Digest].
+/// - [current_digest]: Current validated α-invariant module `Digest`.
 /// - [digest_deferred]: `true` when per-step hashing was deferred until final materialization.
 /// - [tier3_commits]: Counter of Tier-3 full-compaction fallback commits performed.
 struct IncrementalReplayState {
@@ -130,16 +130,16 @@ struct IncrementalReplayState {
 ///
 /// ## Fields
 /// - [state]: Updated [IncrementalReplayState] with dirty regions synced and deferred state cleared.
-/// - [module]: Dense compacted [ZirModule].
+/// - [module]: Dense compacted `ZirModule`.
 struct MaterializeOut { state: IncrementalReplayState, module: ZirModule }
 
-/// Builds persistent [IncrementalReplayState] from an owned [ZirModule] and its validated digest.
+/// Builds persistent [IncrementalReplayState] from an owned `ZirModule` and its validated digest.
 ///
 /// Mirrors `IncrementalReplayState::from_owned`.
 ///
 /// ## Params
-/// - [m]: Validated [ZirModule].
-/// - [before_hash]: Validated α-invariant [Digest] of [m].
+/// - [m]: Validated `ZirModule`.
+/// - [before_hash]: Validated α-invariant `Digest` of [m].
 /// - [interner]: Symbol interner.
 /// - [use_raw_ids]: `true` for initial step-0 raw IDs, `false` after Tier-3 rebuilds.
 ///
@@ -199,8 +199,8 @@ incremental_state_from_owned(
 /// Mirrors `IncrementalReplayState::new`.
 ///
 /// ## Params
-/// - [before]: Validated pre-replay [ZirModule].
-/// - [before_hash]: Validated α-invariant [Digest] of [before].
+/// - [before]: Validated pre-replay `ZirModule`.
+/// - [before_hash]: Validated α-invariant `Digest` of [before].
 /// - [interner]: Symbol interner.
 ///
 /// ## Returns
@@ -238,7 +238,7 @@ incremental_state_sync_dirty_regions(st: IncrementalReplayState) -> IncrementalR
   st with { module = st.module with { regions = synced.regs }, region_nodes_dirty = synced.dirty }
 }
 
-/// Materializes a dense compacted [ZirModule] after flushing dirty regions.
+/// Materializes a dense compacted `ZirModule` after flushing dirty regions.
 ///
 /// Mirrors `IncrementalReplayState::materialize_compacted`.
 ///
@@ -261,7 +261,7 @@ incremental_state_materialize_compacted(st: IncrementalReplayState) -> Materiali
 ///
 /// ## Params
 /// - [st]: Active [IncrementalReplayState].
-/// - [expected]: Expected final α-invariant module [Digest].
+/// - [expected]: Expected final α-invariant module `Digest`.
 /// - [n_steps]: Total certificate step count.
 /// - [interner]: Symbol interner.
 ///
@@ -295,7 +295,7 @@ incremental_state_finish_and_materialize(
 ///
 /// ## Params
 /// - [st]: Active [IncrementalReplayState].
-/// - [expected]: Expected final α-invariant module [Digest].
+/// - [expected]: Expected final α-invariant module `Digest`.
 /// - [n_steps]: Total certificate step count.
 /// - [interner]: Symbol interner.
 ///

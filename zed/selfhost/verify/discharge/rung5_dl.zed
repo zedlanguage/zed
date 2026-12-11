@@ -32,7 +32,7 @@ local type OptExprPair = #opNone | #opSome(ProofExpr, ProofExpr);
 ///
 /// ## Variants
 /// - [#idNone]: expression did not match `op(e, v) == v` or `op(v, e) == v`.
-/// - [#idSome(ProofExpr, SymId)]: matched identity constant expression and variable [SymId].
+/// - [#idSome(ProofExpr, SymId)]: matched identity constant expression and variable `SymId`.
 local type OptIdentMatch = #idNone | #idSome(ProofExpr, SymId);
 
 /// Compares two [DecisionClause] values by `(key_rank, outcome)` ascending.
@@ -155,13 +155,13 @@ local sort_clauses(clauses: [DecisionClause]) -> [DecisionClause] {
 /// Mirrors `rung5.rs::decision_list_cert_digest` bit-for-bit.
 ///
 /// ## Params
-/// - [op]: selection operator [SymId].
+/// - [op]: selection operator `SymId`.
 /// - [claim]: algebraic claim verified.
 /// - [sorted]: clauses sorted by `(key_rank, outcome)`.
 /// - [goal]: goal expression matched.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 local decision_list_cert_digest(
   op: SymId,
   claim: DecisionListClaim,
@@ -190,7 +190,7 @@ local decision_list_cert_digest(
 ///
 /// ## Params
 /// - [expr]: candidate call expression.
-/// - [op]: expected operator [SymId].
+/// - [op]: expected operator `SymId`.
 ///
 /// ## Returns
 /// `#opSome(arg0, arg1)` or `#opNone`.
@@ -219,7 +219,7 @@ local as_eq(expr: ProofExpr) -> OptExprPair = match expr {
 ///
 /// ## Params
 /// - [expr]: candidate identity equality.
-/// - [op]: operator [SymId].
+/// - [op]: operator `SymId`.
 ///
 /// ## Returns
 /// `#idSome(e, v)` on match, else `#idNone`.
@@ -245,7 +245,7 @@ local match_identity_eq(expr: ProofExpr, op: SymId) -> OptIdentMatch = match as_
 /// Checks whether `(ab, c, a, bc)` matches `op(a, b), c, a, op(b, c)` with 3 distinct vars.
 ///
 /// ## Params
-/// - [op]: operator [SymId].
+/// - [op]: operator `SymId`.
 /// - [ab]: candidate `op(a, b)`.
 /// - [c]: candidate `c`.
 /// - [a]: candidate `a`.
@@ -293,7 +293,7 @@ local check_assoc_orientation(
 /// Checks whether `(call, v)` matches `op(a, a) == a`.
 ///
 /// ## Params
-/// - [op]: operator [SymId].
+/// - [op]: operator `SymId`.
 /// - [call]: candidate `op(a, a)`.
 /// - [v]: candidate `a`.
 ///
@@ -316,7 +316,7 @@ local is_idem_orientation(op: SymId, call: ProofExpr, v: ProofExpr) -> bool = ma
 ///
 /// ## Params
 /// - [goal]: obligation goal expression.
-/// - [op]: selection operator [SymId].
+/// - [op]: selection operator `SymId`.
 /// - [claim]: claimed decision-list algebraic property.
 ///
 /// ## Returns

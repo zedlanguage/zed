@@ -33,9 +33,9 @@ import zir.ir.{ZirModule};
 /// analysis error; the step is then replayed horizontally or vertically.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [fusion]: Certified [FusionCert].
-/// - [interner]: Symbol [StringInterner] of [before].
+/// - [interner]: Symbol `StringInterner` of [before].
 /// - [ctx]: [FuseCheckContext] carrying the type environment.
 /// - [step_idx]: Certificate step index.
 ///
@@ -66,9 +66,9 @@ replay_fusion_step(
 /// A repeated `NodeId` overwrites its earlier entry, as `FxHashMap::insert` does.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [idx]: [VerifyIndex] of [before].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 /// - [nids]: Certificate `NodeId`s in certificate order.
 /// - [step_idx]: Certificate step index.

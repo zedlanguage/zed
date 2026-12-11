@@ -34,7 +34,7 @@ type AccSlots = ([int], [int], [int]);
 /// Builds the fallback `#merger` role with no special nodes.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [body]: Loop body `RegionId`.
 /// - [accs]: Accumulator slot lists.
@@ -54,9 +54,9 @@ local merger_role(m: ZirModule, idx: VerifyIndex, body: int, accs: AccSlots) -> 
 /// Dict/GroupMerger, then VecMerger; anything else is a plain Merger.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
-/// - [interner]: Symbol [StringInterner] used to resolve `#notFound` arm atoms.
+/// - [interner]: Symbol `StringInterner` used to resolve `#notFound` arm atoms.
 /// - [outer_node]: Outer theta `NodeId` reported in errors.
 /// - [body]: Loop body `RegionId`.
 /// - [is_guarded]: Whether the loop sits under a length guard (init used twice).
@@ -97,9 +97,9 @@ classify_loop_role(
 /// Tries the Appender, Dict/GroupMerger, and VecMerger patterns for a single accumulator.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [outer_node]: Outer theta `NodeId`.
 /// - [body]: Loop body `RegionId` (in bounds).
 /// - [pn]: `(NodeId, Node)` producing the accumulator's next value inside [body].
@@ -152,9 +152,9 @@ local classify_single_acc(
 /// Tries the Dict/GroupMerger then VecMerger patterns, falling back to a plain Merger.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [outer_node]: Outer theta `NodeId`.
 /// - [body]: Loop body `RegionId` (in bounds).
 /// - [pn]: `(NodeId, Node)` producing the accumulator's next value.

@@ -232,18 +232,7 @@ apply_anf_bin(op: BinOp, a: AnfPoly, b: AnfPoly) -> OptAnf = match op {
 ///
 /// ## Returns
 /// Prefix slice of length `max(0, stk.len - 1)`.
-local pop_anf_step(stk: [AnfStep]) -> [AnfStep] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_s: AnfStep = #asNot;
-    loop i {
-      initial .out: [AnfStep] = [];
-      while i < n - 1;
-      el: AnfStep = stk[i] else #outOfBounds -> def_s;
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_anf_step(stk: [AnfStep]) -> [AnfStep] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
 
 /// Pops the top [AnfPoly] from [stk], returning the remaining prefix.
 ///
@@ -253,23 +242,16 @@ local pop_anf_step(stk: [AnfStep]) -> [AnfStep] {
 /// ## Returns
 /// Prefix slice of length `max(0, stk.len - 1)`.
 local pop_anf_val(stk: [AnfPoly]) -> [AnfPoly] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_v = AnfPoly(masks: []);
-    loop i {
-      initial .out: [AnfPoly] = [];
-      while i < n - 1;
-      el = stk[i] else #outOfBounds -> def_v;
-      out' = out.push(el);
-    }.out
-  }
+  empty: [AnfPoly] = [];
+  (rest, _) = stk.pop() else #empty -> (empty, AnfPoly(masks: []));
+  rest
 }
 
 /// Returns the index of [sym] in [vars], or `-1` if absent.
 ///
 /// ## Params
-/// - [vars]: ordered boolean binder [SymId] list.
-/// - [sym]: variable [SymId] to locate.
+/// - [vars]: ordered boolean binder `SymId` list.
+/// - [sym]: variable `SymId` to locate.
 ///
 /// ## Returns
 /// Zero-based index or `-1`.
@@ -337,7 +319,7 @@ local step_anf_visit(
 ///
 /// ## Params
 /// - [root]: boolean proposition expression.
-/// - [vars]: ordered boolean binder [SymId]s.
+/// - [vars]: ordered boolean binder `SymId`s.
 ///
 /// ## Returns
 /// `#anfSome(poly)` on success, or `#anfNone` if any subexpression is non-boolean or unbound.

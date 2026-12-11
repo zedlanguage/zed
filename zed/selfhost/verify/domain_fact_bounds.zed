@@ -83,7 +83,7 @@ i64_min() -> int = I64_MIN;
 /// `true` iff `i64_min() <= x <= i64_max()`.
 fits_i64(x: int) -> bool = int_fits_i64(x);
 
-/// Returns a sentinel default [Node] for safe out-of-bounds fallback.
+/// Returns a sentinel default `Node` for safe out-of-bounds fallback.
 ///
 /// ## Returns
 /// Inert `#returnNode` node.

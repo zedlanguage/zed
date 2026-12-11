@@ -44,22 +44,22 @@ import zir.keypath.{LineageTransform, OriginDescriptor, ValueKeyPath, keypath_ro
 
 import zir.remap.{EmptyLevelPolicy, NodeRemapInfo, RemapMoveKind, ZirClassesMode, ZirRemapOp};
 
-/// Returns an empty [Region] sentinel for unreachable bounds-checked fallbacks.
+/// Returns an empty `Region` sentinel for unreachable bounds-checked fallbacks.
 ///
 /// ## Returns
-/// Empty `#function` [Region].
+/// Empty `#function` `Region`.
 region_empty() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
 
-/// Returns an empty [Node] sentinel for unreachable bounds-checked fallbacks.
+/// Returns an empty `Node` sentinel for unreachable bounds-checked fallbacks.
 ///
 /// ## Returns
-/// Sentinel `#returnNode` [Node] with `region: -1`.
+/// Sentinel `#returnNode` `Node` with `region: -1`.
 node_empty() -> Node = Node(region: -1, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty());
 
-/// Returns an empty [FuncDef] sentinel for unreachable bounds-checked fallbacks.
+/// Returns an empty `FuncDef` sentinel for unreachable bounds-checked fallbacks.
 ///
 /// ## Returns
-/// Sentinel [FuncDef] with `body: -1`.
+/// Sentinel `FuncDef` with `body: -1`.
 func_def_empty() -> FuncDef = FuncDef(
   name: SymId(raw: -1),
   body: -1,
@@ -67,10 +67,10 @@ func_def_empty() -> FuncDef = FuncDef(
   span: span_synthetic(),
 );
 
-/// Returns an empty [ValueKeyPath] sentinel for unreachable bounds-checked fallbacks.
+/// Returns an empty `ValueKeyPath` sentinel for unreachable bounds-checked fallbacks.
 ///
 /// ## Returns
-/// Sentinel [ValueKeyPath] with `value: -1`.
+/// Sentinel `ValueKeyPath` with `value: -1`.
 value_keypath_empty() -> ValueKeyPath = ValueKeyPath(
   value: -1,
   source: #none,
@@ -79,14 +79,14 @@ value_keypath_empty() -> ValueKeyPath = ValueKeyPath(
   origin: origin_synthetic(),
 );
 
-/// Returns the [ElseArm] slice for [span] in [m], or `[]` when out of bounds.
+/// Returns the `ElseArm` slice for [span] in [m], or `[]` when out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [span]: Pool [IdSpan] inside `m.else_arm_pool`.
+/// - [m]: Owning `ZirModule`.
+/// - [span]: Pool `IdSpan` inside `m.else_arm_pool`.
 ///
 /// ## Returns
-/// Ordered [ElseArm] array.
+/// Ordered `ElseArm` array.
 zir_else_arms_or_empty(m: ZirModule, span: IdSpan) -> [ElseArm] = match zir_else_arms(m, span) {
   #some(xs) -> xs,
   #none -> [],
@@ -119,7 +119,7 @@ canon_f64_is_one(x: CanonF64) -> bool = canon_f64_to_bits(x) == 4607182418800017
 /// `true` iff `canon_f32_to_bits(x) == 1065353216`.
 canon_f32_is_one(x: CanonF32) -> bool = canon_f32_to_bits(x) == 1065353216;
 
-/// Tests exact equality of two [OptInt] interval endpoints.
+/// Tests exact equality of two `OptInt` interval endpoints.
 ///
 /// ## Params
 /// - [a]: Left endpoint.
@@ -132,7 +132,7 @@ local opt_int_eq(a: OptInt, b: OptInt) -> bool = match a {
   #some(x) -> match b { #some(y) -> x == y, #none -> false },
 };
 
-/// Tests exact equality of two [OptInterval] values.
+/// Tests exact equality of two `OptInterval` values.
 ///
 /// ## Params
 /// - [a]: Left optional interval.
@@ -145,7 +145,7 @@ local opt_interval_eq(a: OptInterval, b: OptInterval) -> bool = match a {
   ia -> match b { #none -> false, ib -> opt_int_eq(ia.lo, ib.lo) && opt_int_eq(ia.hi, ib.hi) },
 };
 
-/// Tests exact equality of two [OptCongruence] values.
+/// Tests exact equality of two `OptCongruence` values.
 ///
 /// ## Params
 /// - [a]: Left optional congruence.
@@ -158,7 +158,7 @@ local opt_congruence_eq(a: OptCongruence, b: OptCongruence) -> bool = match a {
   ca -> match b { #none -> false, cb -> ca.rem == cb.rem && ca.modulus == cb.modulus },
 };
 
-/// Tests exact equality of two [OptDomainSummary] records.
+/// Tests exact equality of two `OptDomainSummary` records.
 ///
 /// ## Params
 /// - [a]: Left optional domain summary.
@@ -183,7 +183,7 @@ local opt_domain_summary_eq(a: OptDomainSummary, b: OptDomainSummary) -> bool = 
   },
 };
 
-/// Tests exact equality of two [OptFactAddress] attachments.
+/// Tests exact equality of two `OptFactAddress` attachments.
 ///
 /// ## Params
 /// - [a]: Left optional fact address.
@@ -196,7 +196,7 @@ local opt_fact_addr_eq(a: OptFactAddress, b: OptFactAddress) -> bool = match a {
   fa -> match b { #none -> false, fb -> digest_eq(fa.digest, fb.digest) },
 };
 
-/// Tests exact equality of two [Purity] tags.
+/// Tests exact equality of two `Purity` tags.
 ///
 /// ## Params
 /// - [a]: Left purity.
@@ -210,7 +210,7 @@ local purity_eq(a: Purity, b: Purity) -> bool = match a {
   #impure -> b is #impure,
 };
 
-/// Tests exact equality of two [CostHint] annotations.
+/// Tests exact equality of two `CostHint` annotations.
 ///
 /// ## Params
 /// - [a]: Left cost hint.
@@ -230,7 +230,7 @@ local cost_hint_eq(a: CostHint, b: CostHint) -> bool = match a {
   },
 };
 
-/// Tests isomorphism of two [AliasClass] values under region map [rmap].
+/// Tests isomorphism of two `AliasClass` values under region map [rmap].
 ///
 /// ## Params
 /// - [a]: Left alias class.
@@ -250,7 +250,7 @@ local alias_class_iso(a: AliasClass, b: AliasClass, rmap: Map(int, int)) -> bool
   },
 };
 
-/// Tests isomorphism of two [EdgeFact] records under region map [rmap].
+/// Tests isomorphism of two `EdgeFact` records under region map [rmap].
 ///
 /// ## Params
 /// - [bf]: Left edge fact.
@@ -270,7 +270,7 @@ edge_fact_iso(bf: EdgeFact, af: EdgeFact, rmap: Map(int, int)) -> bool = alias_c
   && cost_hint_eq(bf.cost, af.cost)
   && opt_fact_addr_eq(bf.fact_addr, af.fact_addr);
 
-/// Tests exact equality of two [RegionKind] tags.
+/// Tests exact equality of two `RegionKind` tags.
 ///
 /// ## Params
 /// - [a]: Left region kind.
@@ -290,7 +290,7 @@ region_kind_eq(a: RegionKind, b: RegionKind) -> bool = match a {
   #elseHandler -> b is #elseHandler,
 };
 
-/// Tests exact equality of two [LineageTransform] values.
+/// Tests exact equality of two `LineageTransform` values.
 ///
 /// ## Params
 /// - [a]: Left lineage transform.
@@ -307,7 +307,7 @@ lineage_transform_eq(a: LineageTransform, b: LineageTransform) -> bool = match a
   #genStep -> b is #genStep,
 };
 
-/// Tests exact equality of two [OriginDescriptor] values.
+/// Tests exact equality of two `OriginDescriptor` values.
 ///
 /// ## Params
 /// - [a]: Left origin descriptor.
@@ -323,7 +323,7 @@ origin_descriptor_eq(a: OriginDescriptor, b: OriginDescriptor) -> bool {
   lbl_ok && span_eq(a.span, b.span)
 }
 
-/// Tests exact equality of two [ApplyTarget] values.
+/// Tests exact equality of two `ApplyTarget` values.
 ///
 /// ## Params
 /// - [a]: Left target.
@@ -336,7 +336,7 @@ apply_target_eq(a: ApplyTarget, b: ApplyTarget) -> bool = match a {
   #indirect -> b is #indirect,
 };
 
-/// Tests exact equality of two [PortOp] values.
+/// Tests exact equality of two `PortOp` values.
 ///
 /// ## Params
 /// - [a]: Left port op.
@@ -350,7 +350,7 @@ port_op_eq(a: PortOp, b: PortOp) -> bool = match a {
   #sync -> b is #sync,
 };
 
-/// Tests exact equality of two [RemapMoveKind] tags.
+/// Tests exact equality of two `RemapMoveKind` tags.
 ///
 /// ## Params
 /// - [a]: Left move kind.
@@ -364,7 +364,7 @@ local remap_move_kind_eq(a: RemapMoveKind, b: RemapMoveKind) -> bool = match a {
   #truncate(x) -> match b { #truncate(y) -> x == y, _ -> false },
 };
 
-/// Tests exact equality of two [ZirClassesMode] tags.
+/// Tests exact equality of two `ZirClassesMode` tags.
 ///
 /// ## Params
 /// - [a]: Left mode.
@@ -379,7 +379,7 @@ local classes_mode_eq(a: ZirClassesMode, b: ZirClassesMode) -> bool = match a {
   #adjMap -> b is #adjMap,
 };
 
-/// Tests exact equality of two [ZirRemapOp] tags.
+/// Tests exact equality of two `ZirRemapOp` tags.
 ///
 /// ## Params
 /// - [a]: Left remap op.
@@ -399,7 +399,7 @@ local remap_op_eq(a: ZirRemapOp, b: ZirRemapOp) -> bool = match a {
   #classes(m1) -> match b { #classes(m2) -> classes_mode_eq(m1, m2), _ -> false },
 };
 
-/// Tests exact equality of two [EmptyLevelPolicy] tags.
+/// Tests exact equality of two `EmptyLevelPolicy` tags.
 ///
 /// ## Params
 /// - [a]: Left policy.
@@ -412,7 +412,7 @@ local empty_policy_eq(a: EmptyLevelPolicy, b: EmptyLevelPolicy) -> bool = match 
   #dropExplicit -> b is #dropExplicit,
 };
 
-/// Tests isomorphism of two [NodeRemapInfo] records, matching `audit_iso.rs::check_node`.
+/// Tests isomorphism of two `NodeRemapInfo` records, matching `audit_iso.rs::check_node`.
 ///
 /// ## Params
 /// - [a]: Left remap record.

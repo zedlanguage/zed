@@ -11,7 +11,7 @@ import verify.linear.{LinearIneq};
 
 import verify.termination_error.{IntMap, int_map_get, int_map_new};
 
-import verify.termination_zir_ineq.{FlatArg, ValModelEntry};
+import verify.termination_zir_ineq.{FlatArg, ValModelMap, val_models_new};
 
 import verify.termination_zir_ineq_ext.{IneqPair};
 
@@ -190,7 +190,7 @@ struct ThetaFrame {
   region: int,
   guards: [LinearIneq],
   fix_stops: [FixStopPair],
-  models: [ValModelEntry],
+  models: ValModelMap,
   slot_origin: [ValSlotEntry],
   slot_var: [SlotVarEntry],
   next_var: int,
@@ -248,7 +248,7 @@ theta_frame_empty(region: int, next_var: int) -> ThetaFrame = ThetaFrame(
   region:,
   guards: [],
   fix_stops: [],
-  models: [],
+  models: val_models_new(),
   slot_origin: [],
   slot_var: [],
   next_var:,

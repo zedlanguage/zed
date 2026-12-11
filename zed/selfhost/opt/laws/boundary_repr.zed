@@ -25,25 +25,25 @@ import zir.ir.{Region, ValueDef, ZirModule};
 
 import zir.ir_ops.{NodeKind};
 
-/// Synced `fn` `req_heap` mirroring Rust implementation.
+/// Requirement bit flagging that a boundary expects a heap-RC value representation.
 local req_heap() -> int = 1;
 
-/// Synced `fn` `req_unboxed` mirroring Rust implementation.
+/// Requirement bit flagging that a boundary expects an unboxed scalar value representation.
 local req_unboxed() -> int = 2;
 
-/// Synced `fn` `val_repr_of` mirroring Rust implementation.
+/// Returns the `ValueRepr` of SSA value [vid] in [m], defaulting to `#mixed`.
 local val_repr_of(m: ZirModule, vid: int) -> ValueRepr = if vid >= 0 && vid < m.edge_facts.len {
   edge_fact_value_repr(edge_fact_of(m, vid))
 } else { #mixed };
 
-/// Synced `fn` `req_bit` mirroring Rust implementation.
+/// Converts a `ValueRepr` into its boundary requirement bitmask (`0`, `1`, or `2`).
 local req_bit(repr: ValueRepr) -> int = match repr {
   #heapRc -> req_heap(),
   #unboxedScalar -> req_unboxed(),
   #mixed -> 0,
 };
 
-/// Synced `fn` `record_constrained` mirroring Rust implementation.
+/// Propagates representation constraints pairwise from [partners] onto [targets] in [reqs].
 local record_constrained(reqs: [int], m: ZirModule, targets: [int], partners: [int]) -> [int] {
   lim = if targets.len < partners.len then targets.len else partners.len;
   loop i {
@@ -57,7 +57,7 @@ local record_constrained(reqs: [int], m: ZirModule, targets: [int], partners: [i
   }.r
 }
 
-/// Synced `fn` `record_indirect_apply_reqs` mirroring Rust implementation.
+/// Records representation requirements across an indirect `Apply` node's function type and known lambda body.
 local record_indirect_apply_reqs(reqs: [int], m: ZirModule, inputs: [int], outputs: [int]) -> [int] {
   if inputs.len == 0 { reqs } else {
     callee = get_int(inputs, 0, -1);
@@ -84,7 +84,10 @@ local record_indirect_apply_reqs(reqs: [int], m: ZirModule, inputs: [int], outpu
           match (m.nodes[lam_nid] else #outOfBounds -> default_node()).kind {
             #lambda(body, param_count, _) -> if body >= 0 && body < m.regions.len {
               reg: Region = m.regions[body] else #outOfBounds -> default_region();
-              r2 = record_constrained(r1, m, args, slice_ints(reg.params, 0, param_count));
+              p_slice = if param_count >= 0 && param_count <= reg.params.len {
+                slice_ints(reg.params, 0, param_count)
+              } else { [] };
+              r2 = record_constrained(r1, m, args, p_slice);
               record_constrained(r2, m, reg.results, outputs)
             } else { r1 },
             _ -> r1,
@@ -96,7 +99,7 @@ local record_indirect_apply_reqs(reqs: [int], m: ZirModule, inputs: [int], outpu
   }
 }
 
-/// Synced `fn` `record_region_io` mirroring Rust implementation.
+/// Records input-to-parameter and result-to-output boundary constraints for region [rid].
 local record_region_io(
   reqs: [int],
   m: ZirModule,
@@ -111,7 +114,7 @@ local record_region_io(
   record_constrained(r1, m, reg.results, outputs)
 } else { reqs };
 
-/// Synced `fn` `record_branches_io` mirroring Rust implementation.
+/// Records boundary representation constraints across every branch region in [brs].
 local record_branches_io(
   reqs: [int],
   m: ZirModule,
@@ -124,7 +127,7 @@ local record_branches_io(
   r' = record_region_io(r, m, get_int(brs, i, -1), 0, inputs, outputs);
 }.r;
 
-/// Synced `fn` `record_node_boundary_reqs` mirroring Rust implementation.
+/// Records boundary representation constraints imposed by one structured control or call node [kind].
 local record_node_boundary_reqs(
   reqs: [int],
   m: ZirModule,
@@ -169,7 +172,7 @@ local record_node_boundary_reqs(
   _ -> reqs,
 };
 
-/// Synced `fn` `build_boundary_repr_reqs` mirroring Rust implementation.
+/// Precomputes per-value boundary `ValueRepr` requirement bitmasks across [m] in `O(V + E)` time.
 build_boundary_repr_reqs(m: ZirModule) -> [int] = loop rid {
   initial .reqs = fill_ints(m.values.len, 0);
   while rid < m.regions.len;
@@ -185,7 +188,7 @@ build_boundary_repr_reqs(m: ZirModule) -> [int] = loop rid {
   }.r;
 }.reqs;
 
-/// Synced `fn` `subst_preserves_boundary_repr` mirroring Rust implementation.
+/// Returns `true` iff substituting [old_v] with [new_v] preserves all boundary `ValueRepr` invariants.
 subst_preserves_boundary_repr(m: ZirModule, boundary_reqs: [int], old_v: int, new_v: int) -> bool {
   reqs = get_int(boundary_reqs, old_v, 0);
   match val_repr_of(m, new_v) {
@@ -195,7 +198,7 @@ subst_preserves_boundary_repr(m: ZirModule, boundary_reqs: [int], old_v: int, ne
   }
 }
 
-/// Synced `fn` `region_inline_preserves_boundary_repr` mirroring Rust implementation.
+/// Checks whether inlining region [rid] with [args] into [outputs] preserves every boundary `ValueRepr`.
 region_inline_preserves_boundary_repr(
   m: ZirModule,
   boundary_reqs: [int],

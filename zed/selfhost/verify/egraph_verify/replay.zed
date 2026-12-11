@@ -214,7 +214,7 @@ local verify_chain_step(idx: int, lhs: int, rhs: int, step_ids: [int], proved: [
   }
 }
 
-/// Helper `build_custom_rule_map` synced from Rust implementation.
+/// Builds a lookup map of caller-authorized custom rewrite rules keyed by `rule_id` (first entry wins).
 local build_custom_rule_map(rules: [VerifiedCustomRule]) -> Map(int, VerifiedCustomRule) {
   empty_pat = CertPat(nodes: [], root: 0);
   def_r = VerifiedCustomRule(

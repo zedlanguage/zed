@@ -37,7 +37,7 @@ struct IntVarPair { var: int, coeff: int }
 ///
 /// ## Fields
 /// - [var]: variable index.
-/// - [coeff]: exact live [Rat] coefficient.
+/// - [coeff]: exact live `Rat` coefficient.
 struct RatVarPair { var: int, coeff: Rat }
 
 /// Canonical sparse inequality $\sum_i c_i \cdot x[\text{var}_i] \le \text{bound}$.

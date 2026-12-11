@@ -145,7 +145,7 @@ cost_hash_tag() -> Utf8String = cost_cert_hash_tag();
 /// - [summary]: derived cost bounds summary.
 ///
 /// ## Returns
-/// Projected `#workSpan` [CostHint].
+/// Projected `#workSpan` `CostHint`.
 cost_summary_to_zir_hint(summary: CostBoundsSummary) -> CostHint = cost_bounds_summary_to_zir_cost_hint(
   summary,
 );
@@ -162,7 +162,7 @@ cost_default_memory_contract() = memory_contract_default();
 /// - [cert]: cost certificate.
 ///
 /// ## Returns
-/// Canonical 32-byte BLAKE3 [Digest].
+/// Canonical 32-byte BLAKE3 `Digest`.
 cost_digest(cert: CostCert) -> Digest = cost_cert_digest(cert);
 
 /// Re-exports `encode_cost_cert`.

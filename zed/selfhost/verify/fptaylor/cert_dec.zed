@@ -32,7 +32,7 @@ import num.rat.{Rat};
 
 import verify.codec_int.{rat_den_zed, rat_new_zed, rat_num_zed};
 
-/// Decoded canonical [Rat] paired with the advanced [Reader].
+/// Decoded canonical `Rat` paired with the advanced [Reader].
 ///
 /// ## Fields
 /// - [val]: canonical reduced rational.

@@ -10,19 +10,19 @@ import zir.ir.{ZirModule, zir_edge_fact};
 
 import zir.ir_ids.{ValueId};
 
-/// Synced `struct` `ParFoldFlags` mirroring Rust implementation.
+/// Bit-packed `PrimOp::ParFold` descriptor (`op`, `policy`, `carrier`, `empty_returns_atom`).
 struct ParFoldFlags { op: int, policy: int, carrier: int, empty_returns_atom: bool }
 
-/// Synced `type` `FoldPlanLowerError` mirroring Rust implementation.
+/// Error returned by `ParFold` flag validation or `apply_fold_plans`.
 type FoldPlanLowerError = #invalidZir(Utf8String) | #invalidFoldPlan(FoldPlanError);
 
-/// Synced `fn` `par_fold_flags_encode` mirroring Rust implementation.
+/// Encodes [flags] into its canonical 9-bit `ParFold` constant operand integer.
 par_fold_flags_encode(flags: ParFoldFlags) -> int {
   b0 = bitOr(bitOr(bitAnd(flags.op, 15), shl(bitAnd(flags.policy, 3), 4)), shl(bitAnd(flags.carrier, 3), 6));
   if flags.empty_returns_atom then bitOr(b0, 256) else b0
 }
 
-/// Synced `fn` `par_fold_flags_decode` mirroring Rust implementation.
+/// Decodes a 9-bit `ParFold` constant operand [raw], returning `#none` on any reserved or out-of-range bit.
 par_fold_flags_decode(raw: int) -> #none | #some(ParFoldFlags) {
   if raw < 0 || bitAnd(raw, 511) != raw { #none } else {
     op = bitAnd(raw, 15);
@@ -34,7 +34,7 @@ par_fold_flags_decode(raw: int) -> #none | #some(ParFoldFlags) {
   }
 }
 
-/// Synced `fn` `op_from_code` mirroring Rust implementation.
+/// Maps wire combiner opcode `1..=9` to its `MonoidOp` variant.
 local op_from_code(code: int) -> #none | #some(MonoidOp) = match code {
   1 -> #some(#add),
   2 -> #some(#mul),
@@ -48,7 +48,7 @@ local op_from_code(code: int) -> #none | #some(MonoidOp) = match code {
   _ -> #none,
 };
 
-/// Synced `fn` `theta_op_code` mirroring Rust implementation.
+/// Maps a `Theta`-upgradable `MonoidOp` to its `ParFoldFlags` combiner opcode (`0` when unsupported).
 theta_op_code(op: MonoidOp) -> int = match op {
   #add -> 1,
   #mul -> 2,
@@ -60,7 +60,7 @@ theta_op_code(op: MonoidOp) -> int = match op {
   _ -> 0,
 };
 
-/// Synced `fn` `zir_scalar_carrier` mirroring Rust implementation.
+/// Maps a scalar `ZirType` (`#int`, `#f64`, `#bool`) to its `FoldCarrier`.
 local zir_scalar_carrier(ty: ZirType) -> #none | #some(FoldCarrier) = match ty {
   #int -> #some(#int),
   #f64 -> #some(#f64),
@@ -68,7 +68,7 @@ local zir_scalar_carrier(ty: ZirType) -> #none | #some(FoldCarrier) = match ty {
   _ -> #none,
 };
 
-/// Synced `fn` `infer_par_fold_carrier` mirroring Rust implementation.
+/// Infers the reduction scalar `FoldCarrier` from collection [coll] or output [out_vid] edge facts.
 infer_par_fold_carrier(module: ZirModule, coll: ValueId, out_vid: ValueId) -> #none | #some(FoldCarrier) {
   from_coll: #none | #some(FoldCarrier) = match zir_edge_fact(module, coll) {
     #none -> #none,
@@ -114,7 +114,7 @@ infer_par_fold_carrier(module: ZirModule, coll: ValueId, out_vid: ValueId) -> #n
   }
 }
 
-/// Synced `fn` `validate_par_fold_flags` mirroring Rust implementation.
+/// Validates raw `ParFold` flags against [determinism] and returns canonicalized flags plus `changed` flag.
 validate_par_fold_flags(
   module: ZirModule,
   raw_flags: int,

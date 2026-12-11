@@ -32,15 +32,9 @@ import verify.termination_zir_euler_env.{
 /// ## Returns
 /// Prefix array without its last item.
 local pop_gamma_branch(xs: [GammaBranchItem]) -> [GammaBranchItem] {
-  n = xs.len;
-  if n <= 1 { [] } else {
-    def_g = GammaBranchItem(rid: -1, env: enter_env_empty());
-    loop i {
-      initial .out: [GammaBranchItem] = [];
-      while i < n - 1;
-      out' = out.push(xs[i] else #outOfBounds -> def_g);
-    }.out
-  }
+  empty: [GammaBranchItem] = [];
+  (rest, _) = xs.pop() else #empty -> (empty, GammaBranchItem(rid: -1, env: enter_env_empty()));
+  rest
 }
 
 /// Pops the last [EnterFrame] from [stk].
@@ -51,15 +45,10 @@ local pop_gamma_branch(xs: [GammaBranchItem]) -> [GammaBranchItem] {
 /// ## Returns
 /// Prefix array without its top frame.
 local pop_enter_frame(stk: [EnterFrame]) -> [EnterFrame] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_f = EnterFrame(rid: -1, node_idx: 0, env: enter_env_empty(), pending_gamma: pending_gamma_none());
-    loop i {
-      initial .out: [EnterFrame] = [];
-      while i < n - 1;
-      out' = out.push(stk[i] else #outOfBounds -> def_f);
-    }.out
-  }
+  empty: [EnterFrame] = [];
+  def_f = EnterFrame(rid: -1, node_idx: 0, env: enter_env_empty(), pending_gamma: pending_gamma_none());
+  (rest, _) = stk.pop() else #empty -> (empty, def_f);
+  rest
 }
 
 /// Replaces element [idx] of [stk] with [frame] using an `RC=1` update.

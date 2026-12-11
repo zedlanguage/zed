@@ -54,7 +54,7 @@ import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
 
 import zir.remap.{NodeRemapInfo};
 
-/// Read-only `O(V + E)` structural index built once over a validated [ZirModule].
+/// Read-only `O(V + E)` structural index built once over a validated `ZirModule`.
 ///
 /// Mirrors `zed_verify::fuse_check::index::VerifyIndex`, pairing the six dense structural tables in [core]
 /// with the bottom-up memoized [purity] cache.
@@ -70,7 +70,7 @@ struct VerifyIndex { core: VerifyIndexCore, purity: VerifyPurityCache }
 /// Mirrors `VerifyIndex::build`.
 ///
 /// ## Params
-/// - [m]: Validated [ZirModule].
+/// - [m]: Validated `ZirModule`.
 ///
 /// ## Returns
 /// Populated [VerifyIndex] ready for `O(1)` structural and purity queries.
@@ -94,7 +94,7 @@ idx_producer(idx: VerifyIndex, vid: int) -> #some(int) | #none = core_producer(i
 ///
 /// ## Params
 /// - [idx]: Built [VerifyIndex].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -105,11 +105,11 @@ idx_const_of(idx: VerifyIndex, m: ZirModule, vid: int) -> #some(ConstVal) | #non
   vid,
 );
 
-/// Returns the [NodeRemapInfo] attached to node [nid], if present.
+/// Returns the `NodeRemapInfo` attached to node [nid], if present.
 ///
 /// ## Params
 /// - [idx]: Built [VerifyIndex].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -178,16 +178,16 @@ idx_region_parent(idx: VerifyIndex, rid: int) -> #some(int) | #none {
   if p >= 0 then #some(p) else #none
 }
 
-/// Returns the canonical empty synthetic [Span].
+/// Returns the canonical empty synthetic `Span`.
 ///
 /// ## Returns
-/// Zero-width synthetic [Span].
+/// Zero-width synthetic `Span`.
 index_empty_span() -> Span = empty_span();
 
 /// Extracts the input `ValueId` slice of node [nid].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -197,7 +197,7 @@ index_node_ins(m: ZirModule, nid: int) -> [int] = node_ins(m, nid);
 /// Extracts the output `ValueId` slice of node [nid].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -207,32 +207,32 @@ index_node_outs(m: ZirModule, nid: int) -> [int] = node_outs(m, nid);
 /// Extracts the branch `RegionId` slice of [branches].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
-/// - [branches]: Pool [IdSpan].
+/// - [m]: Source `ZirModule`.
+/// - [branches]: Pool `IdSpan`.
 ///
 /// ## Returns
 /// Branch `RegionId` array.
 index_gamma_brs(m: ZirModule, branches: IdSpan) -> [int] = gamma_brs(m, branches);
 
-/// Returns the source [Span] of node [nid].
+/// Returns the source `Span` of node [nid].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
-/// Node [Span] or synthetic fallback.
+/// Node `Span` or synthetic fallback.
 index_node_span(m: ZirModule, nid: int) -> Span = node_span(m, nid);
 
 /// Replaces `m.regions[rid].results` with [results].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Target `RegionId`.
 /// - [results]: Replacement exit `ValueId`s.
 ///
 /// ## Returns
-/// Updated [ZirModule].
+/// Updated `ZirModule`.
 index_set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = set_region_results(
   m,
   rid,
@@ -242,7 +242,7 @@ index_set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = 
 /// Collects direct child regions of node [nid].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -252,8 +252,8 @@ index_collect_child_regions(m: ZirModule, nid: int) -> [int] = collect_child_reg
 /// Collects direct child regions of [kind].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [kind]: Target [NodeKind].
+/// - [m]: Owning `ZirModule`.
+/// - [kind]: Target `NodeKind`.
 ///
 /// ## Returns
 /// Child `RegionId` array.
@@ -262,7 +262,7 @@ index_collect_kind_children(m: ZirModule, kind: NodeKind) -> [int] = collect_kin
 /// Initializes a fresh [EditBatch] for [m].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// Fresh [EditBatch].
@@ -317,13 +317,13 @@ index_edit_batch_resolve(batch: EditBatch, vid: int) -> int = edit_batch_resolve
 ///
 /// ## Params
 /// - [batch]: Active [EditBatch].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [region]: Owning `RegionId`.
 /// - [anchor]: Optional anchor `NodeId`.
-/// - [kind]: New [NodeKind].
+/// - [kind]: New `NodeKind`.
 /// - [inputs]: Input `ValueId`s.
-/// - [out_facts]: Output [EdgeFact]s.
-/// - [span]: Source [Span].
+/// - [out_facts]: Output `EdgeFact`s.
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [EmitNodeOut] record.
@@ -342,12 +342,12 @@ index_edit_batch_emit_node(
 ///
 /// ## Params
 /// - [batch]: Active [EditBatch].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [region]: Owning `RegionId`.
 /// - [anchor]: Optional anchor `NodeId`.
-/// - [val]: [ConstVal] literal.
-/// - [fact]: Output [EdgeFact].
-/// - [span]: Source [Span].
+/// - [val]: `ConstVal` literal.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [EmitValOut] record.
@@ -365,13 +365,13 @@ index_edit_batch_emit_const(
 ///
 /// ## Params
 /// - [batch]: Active [EditBatch].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [region]: Owning `RegionId`.
 /// - [anchor]: Optional anchor `NodeId`.
-/// - [op]: [PrimOp] opcode.
+/// - [op]: `PrimOp` opcode.
 /// - [inputs]: Input `ValueId`s.
-/// - [fact]: Output [EdgeFact].
-/// - [span]: Source [Span].
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [EmitValOut] record.
@@ -390,9 +390,9 @@ index_edit_batch_emit_prim(
 ///
 /// ## Params
 /// - [batch]: Active [EditBatch].
-/// - [m]: Owning [ZirModule].
-/// - [kind]: Structural [RegionKind].
-/// - [param_facts]: Per-parameter [EdgeFact]s.
+/// - [m]: Owning `ZirModule`.
+/// - [kind]: Structural `RegionKind`.
+/// - [param_facts]: Per-parameter `EdgeFact`s.
 ///
 /// ## Returns
 /// [CreateRegionOut] record.

@@ -135,15 +135,9 @@ local gamma_outs_insert(entries: [GammaOutEntry], entry: GammaOutEntry) -> [Gamm
 /// ## Returns
 /// Prefix array of length `max(0, work.len - 1)`.
 local pop_theta_frame(work: [ThetaFrame]) -> [ThetaFrame] {
-  n = work.len;
-  if n <= 1 { [] } else {
-    def_f = theta_frame_empty(0, 0);
-    loop i {
-      initial .out: [ThetaFrame] = [];
-      while i < n - 1;
-      out' = out.push(work[i] else #outOfBounds -> def_f);
-    }.out
-  }
+  empty: [ThetaFrame] = [];
+  (rest, _) = work.pop() else #empty -> (empty, theta_frame_empty(0, 0));
+  rest
 }
 
 /// Builds the initial symbolic [ThetaFrame] seeded from the `Theta` body's [params].

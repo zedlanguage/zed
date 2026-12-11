@@ -40,7 +40,7 @@ struct EditBatch { subst: [int], dead_nodes: [bool], insert_before: [InsertBefor
 /// Return record of [edit_batch_emit_node].
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [nid]: Allocated `NodeId`.
 /// - [outs]: Allocated output `ValueId` list.
@@ -49,7 +49,7 @@ struct EmitNodeOut { module: ZirModule, batch: EditBatch, nid: int, outs: [int] 
 /// Return record of [edit_batch_emit_const] and [edit_batch_emit_prim].
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [nid]: Allocated `NodeId`.
 /// - [val]: Allocated single output `ValueId`.
@@ -58,7 +58,7 @@ struct EmitValOut { module: ZirModule, batch: EditBatch, nid: int, val: int }
 /// Return record of [edit_batch_create_region].
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [rid]: Allocated `RegionId`.
 /// - [params]: Allocated parameter `ValueId` list.
@@ -91,7 +91,7 @@ struct ParamAlloc { vals: [ValueDef], facts: [EdgeFact], params: [int] }
 /// Initializes an empty [EditBatch] sized to [m]'s current value and node arenas.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// Fresh [EditBatch] with no substitutions, dead nodes, or insertions.
@@ -202,11 +202,11 @@ local grow_bools(xs: [bool], target_len: int, fill_val: bool) -> [bool] = loop {
 /// Allocates output values and edge facts for node [nid] inside [region].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vpool]: Value pool already containing the node's input slice.
 /// - [region]: Owning `RegionId`.
 /// - [nid]: Assigned `NodeId`.
-/// - [out_facts]: Requested output [EdgeFact] list.
+/// - [out_facts]: Requested output `EdgeFact` list.
 ///
 /// ## Returns
 /// [OutputAlloc] carrying extended arenas and new output `ValueId`s.
@@ -263,13 +263,13 @@ local attach_emitted_node(
 ///
 /// ## Params
 /// - [batch]: Active [EditBatch].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [region]: Owning `RegionId`.
 /// - [anchor]: Optional anchor `NodeId` to insert before.
-/// - [kind]: New node [NodeKind].
+/// - [kind]: New node `NodeKind`.
 /// - [inputs]: Input `ValueId` list.
-/// - [out_facts]: Output [EdgeFact] list.
-/// - [span]: Source [Span] attached to the node.
+/// - [out_facts]: Output `EdgeFact` list.
+/// - [span]: Source `Span` attached to the node.
 ///
 /// ## Returns
 /// [EmitNodeOut] carrying updated module, batch, new `NodeId`, and output `ValueId`s.
@@ -311,12 +311,12 @@ edit_batch_emit_node(
 ///
 /// ## Params
 /// - [batch]: Active [EditBatch].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [region]: Owning `RegionId`.
 /// - [anchor]: Optional anchor `NodeId`.
-/// - [val]: Constant literal payload [ConstVal].
-/// - [fact]: Output [EdgeFact].
-/// - [span]: Source [Span].
+/// - [val]: Constant literal payload `ConstVal`.
+/// - [fact]: Output `EdgeFact`.
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [EmitValOut] with the emitted `NodeId` and single output `ValueId`.
@@ -339,13 +339,13 @@ edit_batch_emit_const(
 ///
 /// ## Params
 /// - [batch]: Active [EditBatch].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [region]: Owning `RegionId`.
 /// - [anchor]: Optional anchor `NodeId`.
-/// - [op]: Primitive opcode [PrimOp].
+/// - [op]: Primitive opcode `PrimOp`.
 /// - [inputs]: Input `ValueId` list.
-/// - [fact]: Single output [EdgeFact].
-/// - [span]: Source [Span].
+/// - [fact]: Single output `EdgeFact`.
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [EmitValOut] with the emitted `NodeId` and single output `ValueId`.
@@ -363,15 +363,15 @@ edit_batch_emit_prim(
   EmitValOut(module: res.module, batch: res.batch, nid: res.nid, val: get_int(res.outs, 0, -1))
 }
 
-/// Allocates a new empty [Region] with parameter values matching [param_facts].
+/// Allocates a new empty `Region` with parameter values matching [param_facts].
 ///
 /// Mirrors `EditBatch::create_region`.
 ///
 /// ## Params
 /// - [batch]: Active [EditBatch].
-/// - [m]: Owning [ZirModule].
-/// - [kind]: Structural [RegionKind].
-/// - [param_facts]: Per-parameter [EdgeFact] list.
+/// - [m]: Owning `ZirModule`.
+/// - [kind]: Structural `RegionKind`.
+/// - [param_facts]: Per-parameter `EdgeFact` list.
 ///
 /// ## Returns
 /// [CreateRegionOut] carrying updated module, batch, new `RegionId`, and param `ValueId`s.

@@ -32,7 +32,7 @@ import verify.termination_zir_arith_ops.{eval_exact_i64_arith, prim_allocates_he
 import verify.termination_zir_ineq.{
   AffineArena,
   OptFlatArg,
-  ValModelEntry,
+  ValModelMap,
   affine_arena_materialize_arg,
   val_models_get,
   val_models_insert,
@@ -150,6 +150,7 @@ record_prim(
     #prefixScan -> true,
     #join3 -> true,
     #joinNWay -> true,
+    #collPatch -> true,
     _ -> false,
   };
   is_open_range = match op { #rangeMakeOpen -> true, _ -> false };
@@ -179,7 +180,7 @@ record_prim(
 ///
 /// ## Returns
 /// Aligned `[OptFlatArg]` array.
-local materialize_call_args(inputs: [int], models: [ValModelEntry], arena: AffineArena) -> [OptFlatArg] {
+local materialize_call_args(inputs: [int], models: ValModelMap, arena: AffineArena) -> [OptFlatArg] {
   loop i {
     initial .out: [OptFlatArg] = [];
     while i < inputs.len;

@@ -231,7 +231,7 @@ push_display_expr(display: AstDisplayExpr, work: [Work]) -> [Work] = match displ
   }.w,
 };
 
-/// Helper `push_lambda_with_pats` synced from Rust implementation.
+/// Pushes scope, parameter pattern/type bindings, and body resolution work for a lambda expression.
 push_lambda_with_pats(
   arena: AstArena,
   expr_id: int,

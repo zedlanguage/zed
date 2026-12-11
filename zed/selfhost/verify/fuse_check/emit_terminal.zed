@@ -35,8 +35,8 @@ import zir.ir_ops.{IdSpan};
 /// ## Fields
 /// - [step_fn]: Scan step lambda `ValueId`.
 /// - [exclusive]: `true` for an exclusive scan (push before step).
-/// - [acc_fact]: [EdgeFact] of the running accumulator.
-/// - [arr_fact]: [EdgeFact] of the output array.
+/// - [acc_fact]: `EdgeFact` of the running accumulator.
+/// - [arr_fact]: `EdgeFact` of the output array.
 struct ScanTerminalSpec { step_fn: int, exclusive: bool, acc_fact: EdgeFact, arr_fact: EdgeFact }
 
 /// Group-by terminal payload mirroring `emit_terminal::GroupTerminalSpec`.
@@ -44,9 +44,9 @@ struct ScanTerminalSpec { step_fn: int, exclusive: bool, acc_fact: EdgeFact, arr
 /// ## Fields
 /// - [key_fn]: Grouping key lambda `ValueId`.
 /// - [key_arity]: Key lambda arity (`1` or `2`).
-/// - [key_fact]: [EdgeFact] of the group key.
-/// - [bucket_fact]: [EdgeFact] of one bucket map.
-/// - [map_fact]: [EdgeFact] of the outer map of buckets.
+/// - [key_fact]: `EdgeFact` of the group key.
+/// - [bucket_fact]: `EdgeFact` of one bucket map.
+/// - [map_fact]: `EdgeFact` of the outer map of buckets.
 struct GroupTerminalSpec {
   key_fn: int,
   key_arity: int,
@@ -72,7 +72,7 @@ type TerminalBuilder = #thetaLoop(CountedLoop)
 /// Mirrors `emit_terminal::emit_terminal_step`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [idx]: Read-only [VerifyIndex] of the pre-replay module.
 /// - [region]: Fused loop body `RegionId`.
@@ -81,7 +81,7 @@ type TerminalBuilder = #thetaLoop(CountedLoop)
 /// - [cur_elem]: Current element `ValueId`.
 /// - [cur_accs]: Current accumulator `ValueId`s.
 /// - [terminal]: [TerminalBuilder] to emit.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [ValsOut] carrying the next-iteration accumulator values.

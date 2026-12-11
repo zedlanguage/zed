@@ -71,7 +71,7 @@ local struct LowerAccum {
   ok: bool,
 }
 
-/// Maps live scalar [ZirType] to [CertSort].
+/// Maps live scalar `ZirType` to [CertSort].
 local zir_type_to_cert_sort(ty: ZirType) -> OptCertSort = match ty {
   #int -> #some(#csInt),
   #rat -> #some(#csRat),

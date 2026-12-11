@@ -331,14 +331,11 @@ local summarize_region_local(
     // Classify node opcode for arithmetic count, purity, and control-flow support.
     s2 = match nd.kind {
       #prim(op) -> match op {
-        #add -> s1 with { arith_ops = s1.arith_ops + 1 },
-        #sub -> s1 with { arith_ops = s1.arith_ops + 1 },
-        #mul -> s1 with { arith_ops = s1.arith_ops + 1 },
-        #div -> s1 with { has_unsupported_ctrl = true },
-        #mod -> s1 with { has_unsupported_ctrl = true },
-        #bitAnd -> s1 with { arith_ops = s1.arith_ops + 1 },
-        #bitOr -> s1 with { arith_ops = s1.arith_ops + 1 },
-        #bitXor -> s1 with { arith_ops = s1.arith_ops + 1 },
+        (#add | #sub | #mul | #bitAnd | #bitOr | #bitXor) -> s1 with { arith_ops = s1.arith_ops + 1 },
+        (#div | #mod | #storeOp | #rtCompile | #codecApply | #dbspApply) -> s1 with {
+          has_unsupported_ctrl = true,
+        },
+        (#grammarParse | #grammarSerialize | #grammarParseRecover) -> s1 with { has_unsupported_ctrl = true },
         _ -> s1,
       },
       #portCall(_, _) -> s1 with { has_impure = true, has_unsupported_ctrl = true },

@@ -430,7 +430,7 @@ validate_node_operands(id: int, node: FpNode) -> UnitRes = match node.op {
   },
 };
 
-/// Helper `neg_abs_is_lossless` synced from Rust implementation.
+/// Returns `true` when `neg`/`abs` converting [src] to [dst] introduces zero rounding error.
 local neg_abs_is_lossless(src: FpFormat, dst: FpFormat) -> bool = match dst {
   #fmtExact -> true,
   #fmtF64 -> match src { #fmtF16 -> true, #fmtBf16 -> true, #fmtF32 -> true, #fmtF64 -> true, _ -> false },

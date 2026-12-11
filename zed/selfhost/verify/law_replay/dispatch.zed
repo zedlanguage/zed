@@ -252,14 +252,14 @@ check_linear_obligations(
 ///
 /// ## Params
 /// - [law_id]: Applied [AlgebraLawId] (`1..=28`).
-/// - [m]: Active pre-step [ZirModule].
+/// - [m]: Active pre-step `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [LawReplayContext].
 /// - [batch]: Matched-site-guarded [ReplayBatch].
 ///
 /// ## Returns
-/// [BatchModOut] carrying the updated [ReplayBatch] and [ZirModule].
+/// [BatchModOut] carrying the updated [ReplayBatch] and `ZirModule`.
 dispatch_law(
   law_id: AlgebraLawId,
   m: ZirModule,

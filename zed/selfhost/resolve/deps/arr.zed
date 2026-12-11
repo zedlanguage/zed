@@ -112,5 +112,5 @@ get_str(xs: [Utf8String], idx: int, fallback: Utf8String) -> Utf8String = xs[idx
 /// - [fallback]: Default span on out-of-bounds access.
 ///
 /// ## Returns
-/// Slot [Span] at [idx], or [fallback].
+/// Slot `Span` at [idx], or [fallback].
 get_span(xs: [Span], idx: int, fallback: Span) -> Span = xs[idx] else #outOfBounds -> fallback;

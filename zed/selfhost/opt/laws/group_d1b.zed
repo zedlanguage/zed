@@ -137,7 +137,7 @@ local try_join3_one(
   }
 }
 
-/// Helper `is_non_atom_collection` synced from Rust implementation.
+/// Returns `true` when [v] is pure, non-atom, and carries a statically known collection `ZirType`.
 local is_non_atom_collection(m: ZirModule, idx: ModuleIndex, v: int) -> bool = value_non_atom_pure(m, idx, v)
   && match edge_fact_of(m, v).ty {
     #map(_, _) -> true,

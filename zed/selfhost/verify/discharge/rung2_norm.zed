@@ -77,7 +77,7 @@ local struct PfState { stk: [PfFrame], facs: [FactorEntry], ok: bool }
 
 /// Adds [mult] to the entry for [d] in the sorted factor list [facs].
 ///
-/// Keeps [facs] sorted by [digest_cmp], so two multisets are equal exactly when their entry lists are equal
+/// Keeps [facs] sorted by `digest_cmp`, so two multisets are equal exactly when their entry lists are equal
 /// element by element.
 ///
 /// ## Params
@@ -385,7 +385,7 @@ predict_expansion_work(root: ProofExpr, pow_sym: OptSym) -> int {
 /// - [goal]: proved goal.
 ///
 /// ## Returns
-/// Deterministic certificate [Digest].
+/// Deterministic certificate `Digest`.
 rung2_norm_cert(tag: Utf8String, premises: [ProofExpr], goal: ProofExpr) -> Digest {
   h0 = hasher_new(#cert).write_str("zed.verify.discharge.rung2.v1").write_str(tag).write_u64(premises.len);
   // Fold every premise digest in order.

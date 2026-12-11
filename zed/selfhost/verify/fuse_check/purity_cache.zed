@@ -89,7 +89,7 @@ local push_unvisited_regions(rids: [int], state: [int], stack: [PostFrame]) -> [
 /// Runs one iterative DFS component starting from unvisited [root] region.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [core]: Structural [VerifyIndexCore].
 /// - [root]: Unvisited root `RegionId`.
 /// - [init_st]: Current [PostState].
@@ -145,7 +145,7 @@ local dfs_postorder_component(
 /// Mirrors `compute_postorder` in `purity_cache.rs` strictly in `O(V + E)` time.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [core]: Structural [VerifyIndexCore].
 ///
 /// ## Returns
@@ -166,7 +166,7 @@ local compute_postorder(m: ZirModule, core: VerifyIndexCore) -> [int] {
 /// Returns `true` iff every value in [vals] has a non-atom-admitting edge fact and no static atom.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [core]: Structural [VerifyIndexCore].
 /// - [vals]: Candidate `ValueId` list.
 ///
@@ -192,7 +192,7 @@ local values_non_atom(m: ZirModule, core: VerifyIndexCore, vals: [int]) -> bool 
 /// Mirrors `node_plain_fuse_safe` in `purity_cache.rs`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [core]: Structural [VerifyIndexCore].
 /// - [nid]: Target `NodeId`.
 /// - [region_pure]: Memoized `region_pure_total` table.
@@ -241,7 +241,7 @@ local node_plain_fuse_safe(
 /// Computes Pass-1 `region_pure_total` and `region_cannot_fail` tables in postorder.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [core]: Structural [VerifyIndexCore].
 /// - [post]: Bottom-up postorder `RegionId` list.
 ///
@@ -275,7 +275,7 @@ local compute_purity_pass1(m: ZirModule, core: VerifyIndexCore, post: [int]) -> 
 /// Mirrors `VerifyPurityCache::build` in `purity_cache.rs`.
 ///
 /// ## Params
-/// - [m]: Validated [ZirModule].
+/// - [m]: Validated `ZirModule`.
 /// - [core]: Precomputed [VerifyIndexCore].
 ///
 /// ## Returns

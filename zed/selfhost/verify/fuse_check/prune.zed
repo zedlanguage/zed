@@ -82,7 +82,7 @@ local is_prunable_prim(op: PrimOp) -> bool = match op {
 /// Mirrors `prune::is_orphan_prunable`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
 ///
 /// ## Returns
@@ -119,7 +119,7 @@ local is_orphan_prunable(m: ZirModule, nid: int) -> bool = if nid < 0 || nid >= 
 /// Returns the producing `NodeId` of [v], or `-1` for region parameters / out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [v]: Target `ValueId`.
 ///
 /// ## Returns
@@ -132,7 +132,7 @@ local value_def_node(m: ZirModule, v: int) -> int = if v >= 0 && v < m.values.le
 /// Returns `true` iff any output of [def_nid] (or its substitution root) still has live uses.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [ps]: Current [PruneState].
 /// - [def_nid]: Candidate `NodeId`.
 ///
@@ -155,7 +155,7 @@ local node_has_live_output(m: ZirModule, ps: PruneState, def_nid: int) -> bool {
 /// Processes one popped candidate value [v] in the orphan-pruning worklist.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [by_region]: Helper nodes indexed by `RegionId`.
 /// - [ps]: Current [PruneState].
 /// - [rest]: Remaining worklist after popping [v].
@@ -199,7 +199,7 @@ local step_prune_value(
 /// Runs strictly in `O(V + E)` time. Mirrors `prune::prune_orphaned_pure_defs`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch] with dead producer/consumer nodes marked.
 ///
 /// ## Returns
@@ -232,7 +232,7 @@ prune_orphaned_pure_defs(m: ZirModule, batch: EditBatch) -> EditBatch {
 /// Re-exported helper forwarding to [find_multi_use_unique_values].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 ///
 /// ## Returns
 /// Deterministic ascending list of conflicting unique `ValueId`s.
@@ -241,8 +241,8 @@ prune_find_multi_use_unique_values(m: ZirModule) -> [int] = find_multi_use_uniqu
 /// Re-exported helper forwarding to [downgrade_shared_container_aliases].
 ///
 /// ## Params
-/// - [m]: Input [ZirModule].
+/// - [m]: Input `ZirModule`.
 ///
 /// ## Returns
-/// Updated [ZirModule].
+/// Updated `ZirModule`.
 prune_downgrade_shared_container_aliases(m: ZirModule) -> ZirModule = downgrade_shared_container_aliases(m);

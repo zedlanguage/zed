@@ -87,10 +87,10 @@ local match_fold_header(ctx: PrecondCtx, body: RegionId, list_slot: int) -> #non
   }
 }
 
-/// Helper `FoldGammaParams` synced from Rust implementation.
+/// Resolved parameter bindings (`xs`, base accumulator, recursive accumulator) for a fold `Gamma`.
 local struct FoldGammaParams { xs_fwd: ValueId, base_acc_param: ValueId, rec_acc_param: ValueId }
 
-/// Helper `resolve_fold_gamma_params` synced from Rust implementation.
+/// Resolves forwarded collection and accumulator parameter IDs inside base and recursive `Gamma` branches.
 local resolve_fold_gamma_params(
   m: ZirModule,
   uc: [int],

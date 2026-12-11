@@ -53,9 +53,9 @@ import zir.ir.{ZirModule};
 /// Mirrors `IncrementalReplayState::new`.
 ///
 /// ## Params
-/// - [before]: Validated pre-replay [ZirModule].
-/// - [before_hash]: Validated α-invariant [Digest] of [before].
-/// - [interner]: Symbol [StringInterner].
+/// - [before]: Validated pre-replay `ZirModule`.
+/// - [before_hash]: Validated α-invariant `Digest` of [before].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// Initialized [IncrementalReplayState] with `use_raw_ids = true`.
@@ -65,14 +65,14 @@ incremental_new(
   interner: StringInterner,
 ) -> IncrementalReplayState = incremental_state_new(before, before_hash, interner);
 
-/// Builds persistent [IncrementalReplayState] from an owned [ZirModule] and its validated digest.
+/// Builds persistent [IncrementalReplayState] from an owned `ZirModule` and its validated digest.
 ///
 /// Mirrors `IncrementalReplayState::from_owned`.
 ///
 /// ## Params
-/// - [m]: Validated [ZirModule].
-/// - [before_hash]: Validated α-invariant [Digest] of [m].
-/// - [interner]: Symbol [StringInterner].
+/// - [m]: Validated `ZirModule`.
+/// - [before_hash]: Validated α-invariant `Digest` of [m].
+/// - [interner]: Symbol `StringInterner`.
 /// - [use_raw_ids]: `true` for initial step-0 raw IDs, `false` after compaction rebuilds.
 ///
 /// ## Returns
@@ -97,7 +97,7 @@ incremental_sync_dirty_regions(
   st: IncrementalReplayState,
 ) -> IncrementalReplayState = incremental_state_sync_dirty_regions(st);
 
-/// Materializes a dense compacted [ZirModule] after flushing dirty regions.
+/// Materializes a dense compacted `ZirModule` after flushing dirty regions.
 ///
 /// Mirrors `IncrementalReplayState::materialize_compacted`.
 ///
@@ -116,9 +116,9 @@ incremental_materialize_compacted(
 ///
 /// ## Params
 /// - [st]: Active [IncrementalReplayState].
-/// - [expected]: Expected final α-invariant module [Digest].
+/// - [expected]: Expected final α-invariant module `Digest`.
 /// - [n_steps]: Total certificate step count.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok(MaterializeOut)` or `#err(LawReplayError)`.
@@ -140,9 +140,9 @@ incremental_finish_and_materialize(
 ///
 /// ## Params
 /// - [st]: Active [IncrementalReplayState].
-/// - [expected]: Expected final α-invariant module [Digest].
+/// - [expected]: Expected final α-invariant module `Digest`.
 /// - [n_steps]: Total certificate step count.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok(IncrementalReplayState)` or `#err(LawReplayError)`.
@@ -189,7 +189,7 @@ incremental_verify_domain_fact(
 /// - [st]: Active [IncrementalReplayState].
 /// - [step]: Certificate [RewriteStep].
 /// - [step_idx]: Zero-based step index.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [LawReplayContext].
 ///
 /// ## Returns
@@ -245,7 +245,7 @@ apply_law_step(
 /// - [st]: Active [IncrementalReplayState].
 /// - [step]: Certificate [RewriteStep].
 /// - [step_idx]: Zero-based step index.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [LawReplayContext].
 ///
 /// ## Returns
@@ -262,10 +262,10 @@ apply_step(
 /// convergence to `cert.final_addr`.
 ///
 /// ## Params
-/// - [before]: Validated initial [ZirModule].
-/// - [before_hash]: Validated α-invariant [Digest] of [before].
+/// - [before]: Validated initial `ZirModule`.
+/// - [before_hash]: Validated α-invariant `Digest` of [before].
 /// - [cert]: Structurally validated [VerifyCert].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [LawReplayContext].
 ///
 /// ## Returns

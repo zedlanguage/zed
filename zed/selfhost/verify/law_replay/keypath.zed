@@ -24,13 +24,13 @@ import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath, origin_synthetic};
 
 import zir.remap.{EmptyLevelPolicy, NodeRemapInfo, RemapMoveKind, ZirClassesMode, ZirRemapOp};
 
-/// Fallback synthetic source [Span] `(0, 0, 0)` mirroring `EMPTY_SPAN`.
+/// Fallback synthetic source `Span` `(0, 0, 0)` mirroring `EMPTY_SPAN`.
 ///
 /// ## Returns
-/// Synthetic zero-width [Span].
+/// Synthetic zero-width `Span`.
 empty_span() -> Span = Span(file: FileId(raw: 0), start: BytePos(raw: 0), end: BytePos(raw: 0));
 
-/// Tests exact structural equality between two [ConstVal] literals.
+/// Tests exact structural equality between two `ConstVal` literals.
 ///
 /// ## Params
 /// - [a]: Left constant literal.
@@ -55,7 +55,7 @@ const_val_eq(a: ConstVal, b: ConstVal) -> bool = match a {
 /// ## Fields
 /// - [region]: Enclosing `RegionId`.
 /// - [anchor]: Optional anchor `NodeId` to insert immediately before (`#none` appends).
-/// - [span]: Source [Span] attributed to the emitted node.
+/// - [span]: Source `Span` attributed to the emitted node.
 struct EmitSite { region: int, anchor: #some(int) | #none, span: Span }
 
 /// Creates an [EmitSite] inserting immediately before [anchor] in [region].
@@ -63,7 +63,7 @@ struct EmitSite { region: int, anchor: #some(int) | #none, span: Span }
 /// ## Params
 /// - [region]: Enclosing `RegionId`.
 /// - [anchor]: Anchor `NodeId`.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// Anchored [EmitSite].
@@ -77,7 +77,7 @@ emit_site_before(region: int, anchor: int, span: Span) -> EmitSite = EmitSite(
 ///
 /// ## Params
 /// - [region]: Enclosing `RegionId`.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// Appending [EmitSite].
@@ -141,10 +141,10 @@ purity_cache_update_node_purity(
 /// `true` iff [info] may collide at runtime.
 remap_may_collide(info: NodeRemapInfo) -> bool = info.may_collide;
 
-/// Returns a sentinel empty [ValueKeyPath] for typed `#outOfBounds` fallbacks.
+/// Returns a sentinel empty `ValueKeyPath` for typed `#outOfBounds` fallbacks.
 ///
 /// ## Returns
-/// Fallback [ValueKeyPath] with `value = -1`.
+/// Fallback `ValueKeyPath` with `value = -1`.
 value_keypath_empty() -> ValueKeyPath = ValueKeyPath(
   value: -1,
   source: #none,
@@ -153,10 +153,10 @@ value_keypath_empty() -> ValueKeyPath = ValueKeyPath(
   origin: origin_synthetic(),
 );
 
-/// Returns a sentinel empty [NodeRemapInfo] for typed `#outOfBounds` fallbacks.
+/// Returns a sentinel empty `NodeRemapInfo` for typed `#outOfBounds` fallbacks.
 ///
 /// ## Returns
-/// Fallback [NodeRemapInfo] with `node = -1`.
+/// Fallback `NodeRemapInfo` with `node = -1`.
 default_remap_info() -> NodeRemapInfo = NodeRemapInfo(
   node: -1,
   op: #group,
@@ -169,7 +169,7 @@ default_remap_info() -> NodeRemapInfo = NodeRemapInfo(
 /// Returns the input `ValueId` list of [nid], or `[]` when out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -182,7 +182,7 @@ node_inputs_arr(m: ZirModule, nid: int) -> [int] = match zir_node_inputs(m, nid)
 /// Returns the output `ValueId` list of [nid], or `[]` when out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -195,7 +195,7 @@ node_outputs_arr(m: ZirModule, nid: int) -> [int] = match zir_node_outputs(m, ni
 /// Returns the branch `RegionId` list of pool span [sp], or `[]` when out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [sp]: Pool span into `m.region_pool`.
 ///
 /// ## Returns
@@ -205,14 +205,14 @@ region_slice_arr(m: ZirModule, sp: IdSpan) -> [int] = match zir_region_pool_slic
   #some(xs) -> xs,
 };
 
-/// Returns the [ElseArm] list of pool span [sp], or `[]` when out of bounds.
+/// Returns the `ElseArm` list of pool span [sp], or `[]` when out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [sp]: Pool span into `m.else_arm_pool`.
 ///
 /// ## Returns
-/// [ElseArm] array.
+/// `ElseArm` array.
 else_arms_arr(m: ZirModule, sp: IdSpan) -> [ElseArm] = match zir_else_arms(m, sp) {
   #none -> [],
   #some(xs) -> xs,
@@ -221,8 +221,8 @@ else_arms_arr(m: ZirModule, sp: IdSpan) -> [ElseArm] = match zir_else_arms(m, sp
 /// Collects all direct child `RegionId`s owned by RVSDG node [n] in structural order.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [n]: Target [Node].
+/// - [m]: Owning `ZirModule`.
+/// - [n]: Target `Node`.
 ///
 /// ## Returns
 /// Ordered child `RegionId` array.
@@ -247,14 +247,14 @@ child_regions_of_node(m: ZirModule, n: Node) -> [int] = match n.kind {
   _ -> [],
 };
 
-/// Tests exact structural equality of two [RemapMoveKind] tags.
+/// Tests exact structural equality of two `RemapMoveKind` tags.
 local remap_move_kind_eq(a: RemapMoveKind, b: RemapMoveKind) -> bool = match a {
   #repack -> b is #repack,
   #widen -> b is #widen,
   #truncate(x) -> match b { #truncate(y) -> x == y, _ -> false },
 };
 
-/// Tests exact structural equality of two [ZirClassesMode] tags.
+/// Tests exact structural equality of two `ZirClassesMode` tags.
 local classes_mode_eq(a: ZirClassesMode, b: ZirClassesMode) -> bool = match a {
   #pairSeq -> b is #pairSeq,
   #pairSet -> b is #pairSet,
@@ -262,7 +262,7 @@ local classes_mode_eq(a: ZirClassesMode, b: ZirClassesMode) -> bool = match a {
   #adjMap -> b is #adjMap,
 };
 
-/// Tests exact structural equality of two [ZirRemapOp] values.
+/// Tests exact structural equality of two `ZirRemapOp` values.
 ///
 /// ## Params
 /// - [a]: Left remap operation.
@@ -282,7 +282,7 @@ remap_op_eq(a: ZirRemapOp, b: ZirRemapOp) -> bool = match a {
   #classes(m1) -> match b { #classes(m2) -> classes_mode_eq(m1, m2), _ -> false },
 };
 
-/// Tests exact structural equality of two [EmptyLevelPolicy] values.
+/// Tests exact structural equality of two `EmptyLevelPolicy` values.
 ///
 /// ## Params
 /// - [a]: Left policy.
@@ -295,7 +295,7 @@ empty_policy_eq(a: EmptyLevelPolicy, b: EmptyLevelPolicy) -> bool = match a {
   #dropExplicit -> b is #dropExplicit,
 };
 
-/// Tests exact structural equality of two [OriginDescriptor] values.
+/// Tests exact structural equality of two `OriginDescriptor` values.
 ///
 /// ## Params
 /// - [a]: Left origin descriptor.

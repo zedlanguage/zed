@@ -50,7 +50,7 @@ import zir.arr.{get_int};
 
 import zir.ddg_rank.{VersionRank};
 
-/// Merges two sorted [Digest] slices by ascending byte order.
+/// Merges two sorted `Digest` slices by ascending byte order.
 local merge_digests(left: [Digest], right: [Digest]) -> [Digest] {
   z = digest_zero();
   loop {
@@ -78,7 +78,7 @@ local merge_digests(left: [Digest], right: [Digest]) -> [Digest] {
   }.out
 }
 
-/// Bottom-up iterative merge sort on [Digest]s in ascending byte order.
+/// Bottom-up iterative merge sort on `Digest`s in ascending byte order.
 local sort_digests(xs: [Digest]) -> [Digest] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -109,7 +109,7 @@ local sort_digests(xs: [Digest]) -> [Digest] {
 /// Hashes a scalar or variable [CertNode] into [h].
 ///
 /// ## Params
-/// - [h]: active `#cert` [Hasher].
+/// - [h]: active `#cert` `Hasher`.
 /// - [node]: node to hash.
 ///
 /// ## Returns
@@ -133,12 +133,12 @@ hash_scalar_node(h: Hasher, node: CertNode) -> #none | #some(Hasher) = match nod
 /// Hashes a compound [CertNode] into [h] using already-computed child [digests].
 ///
 /// ## Params
-/// - [h]: active `#cert` [Hasher].
+/// - [h]: active `#cert` `Hasher`.
 /// - [node]: compound term node.
 /// - [digests]: previously computed digests for indices `< idx`.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 hash_compound_node(h: Hasher, node: CertNode, digests: [Digest]) -> Hasher {
   z = digest_zero();
   match node {
@@ -369,7 +369,7 @@ local write_cert_body(w: Writer, cert: EGraphCert) -> Writer {
 /// - [cert]: certificate to hash.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 compute_egraph_cert_digest(cert: EGraphCert) -> Digest {
   body = writer_into_bytes(write_cert_body(writer_new(), cert));
   hasher_new(#cert).write_str(egraph_cert_hash_tag()).write_bytes(body).finish

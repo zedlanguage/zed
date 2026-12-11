@@ -151,7 +151,7 @@ kernel_verify(ctx: LawContext, goal: ProofExpr, term: ProofTerm) -> #ok(Theorem)
 /// - [expr]: Expression tree.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 kernel_expr_digest(expr: ProofExpr) -> Digest = expr_digest(expr);
 
 /// Computes the canonical `Domain::Cert` BLAKE3 digest of [term].
@@ -160,7 +160,7 @@ kernel_expr_digest(expr: ProofExpr) -> Digest = expr_digest(expr);
 /// - [term]: Proof term.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 kernel_proof_term_digest(term: ProofTerm) -> Digest = proof_term_digest(term);
 
 /// Encodes [term] into canonical `b"ZEDVCERT"` bytes.

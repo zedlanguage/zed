@@ -305,7 +305,7 @@ remap_par_fork_plans(
   out with { par_fork_plans = plans2 }
 }
 
-/// Helper `remap_dynamic_spec_opt` synced from Rust implementation.
+/// Remaps a `DynamicPatchSpec`'s SSA `ValueId`s through [subst]/[value_map], returning `#none` if dropped.
 local remap_dynamic_spec_opt(subst: [int], value_map: [int], spec: DynamicPatchSpec) -> #none
   | #some(DynamicPatchSpec) {
   dsrc = map_live_value(subst, value_map, spec.delta_src);
@@ -327,7 +327,7 @@ local remap_dynamic_spec_opt(subst: [int], value_map: [int], spec: DynamicPatchS
   }
 }
 
-/// Helper `push_remapped_patch` synced from Rust implementation.
+/// Appends [pl] to [acc] after remapping any dynamic delta SSA references through [subst] and [value_map].
 local push_remapped_patch(
   acc: [PatchPlan],
   pl: PatchPlan,
@@ -341,7 +341,7 @@ local push_remapped_patch(
   },
 };
 
-/// Helper `push_remapped_splice` synced from Rust implementation.
+/// Appends [sp] to [acc] after remapping any dynamic splice delta references through [subst]/[value_map].
 local push_remapped_splice(
   acc: [SplicePlan],
   sp: SplicePlan,

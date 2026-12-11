@@ -125,7 +125,7 @@ struct EvalTerm { domains: [EvalBinding], max_points: int }
 /// Payload of `#domain` (Rung 2 Farkas / Gomory-Chvatal linear contradiction witness).
 ///
 /// ## Fields
-/// - [var_map]: Mapping from linear variable index `0..problem.domains.len` to [SymId].
+/// - [var_map]: Mapping from linear variable index `0..problem.domains.len` to `SymId`.
 /// - [problem]: Linear constraint system bound to active hypotheses and current goal.
 /// - [cert]: Exact 3-opcode linear contradiction certificate.
 struct DomainTerm { var_map: [SymId], problem: LinearProblem, cert: FarkasCert }
@@ -215,7 +215,7 @@ type ProofTerm = #eval(EvalTerm)
   | #reflect(ReflectTerm)
   | #assume(AssumeTerm);
 
-/// Tests exact equality of two [SymId] slices.
+/// Tests exact equality of two `SymId` slices.
 ///
 /// ## Params
 /// - [a]: Left symbol slice.

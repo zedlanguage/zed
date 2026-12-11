@@ -73,7 +73,7 @@ no_pos() -> int = I64_MAX;
 /// Mirrors `ModuleHorizSummary::build`.
 ///
 /// ## Params
-/// - [m]: Pre-fusion [ZirModule].
+/// - [m]: Pre-fusion `ZirModule`.
 ///
 /// ## Returns
 /// [ModuleHorizSummary] with no barrier prefixes built yet.
@@ -115,7 +115,7 @@ horiz_summary_build(m: ZirModule) -> ModuleHorizSummary {
 ///
 /// ## Params
 /// - [s]: Current summary.
-/// - [m]: Pre-fusion [ZirModule].
+/// - [m]: Pre-fusion `ZirModule`.
 /// - [rid]: `RegionId`.
 ///
 /// ## Returns
@@ -147,7 +147,7 @@ horiz_ensure_prefix(s: ModuleHorizSummary, m: ZirModule, rid: int) -> ModuleHori
 ///
 /// ## Params
 /// - [s]: Summary with the prefix of [rid] built.
-/// - [m]: Pre-fusion [ZirModule].
+/// - [m]: Pre-fusion `ZirModule`.
 /// - [rid]: `RegionId`.
 /// - [pos_a]: First position.
 /// - [pos_b]: Second position.
@@ -191,7 +191,7 @@ horiz_earliest_use(s: ModuleHorizSummary, vid: int) -> int = get_int(s.earliest_
 /// Returns every region that is not a child region of any node, in ascending order.
 ///
 /// ## Params
-/// - [m]: Pre-fusion [ZirModule].
+/// - [m]: Pre-fusion `ZirModule`.
 /// - [nr]: Region count.
 ///
 /// ## Returns
@@ -220,7 +220,7 @@ local find_root_regions(m: ZirModule, nr: int) -> [int] {
 /// Lowers the earliest-use slot of [iv] to the active position of its defining region.
 ///
 /// ## Params
-/// - [m]: Pre-fusion [ZirModule].
+/// - [m]: Pre-fusion `ZirModule`.
 /// - [active_pos]: Per-region active position.
 /// - [earliest_use]: Per-value earliest use.
 /// - [iv]: Used `ValueId`.
@@ -239,7 +239,7 @@ local record_use(m: ZirModule, active_pos: [int], earliest_use: [int], iv: int) 
 /// Mirrors `replay_horiz::dfs_region_tree`.
 ///
 /// ## Params
-/// - [m]: Pre-fusion [ZirModule].
+/// - [m]: Pre-fusion `ZirModule`.
 /// - [root]: Root `RegionId`.
 /// - [dfs]: Current [HorizDfs].
 ///
@@ -261,7 +261,7 @@ local dfs_region_tree(m: ZirModule, root: int, dfs: HorizDfs) -> HorizDfs = loop
 /// Processes one [HorizFrame].
 ///
 /// ## Params
-/// - [m]: Pre-fusion [ZirModule].
+/// - [m]: Pre-fusion `ZirModule`.
 /// - [d]: Current [HorizDfs] with [fr] already popped.
 /// - [fr]: Frame to process.
 ///
@@ -311,7 +311,7 @@ local dfs_frame(m: ZirModule, d: HorizDfs, fr: HorizFrame) -> HorizDfs = match f
 /// Visits node [nid] at position [pos] of region [rid].
 ///
 /// ## Params
-/// - [m]: Pre-fusion [ZirModule].
+/// - [m]: Pre-fusion `ZirModule`.
 /// - [d]: Current [HorizDfs].
 /// - [rid]: Enclosing `RegionId`.
 /// - [pos]: Position of [nid].

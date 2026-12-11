@@ -22,7 +22,7 @@ import zir.ir_ops.{ApplyTarget, PrimOp};
 /// Computes exact sound length of a literal collection value [coll], or `#none`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [coll]: Collection `ValueId`.
 ///
@@ -57,7 +57,7 @@ local sound_coll_len(m: ZirModule, idx: ReplayIndex, coll: int) -> #some(int)
 /// Derives sound `(lo, hi)` bounds for literal `ArrayLen`/`RangeLen`/`MapLen`/`SetLen`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [op]: Length primitive opcode.
 /// - [coll]: Collection operand `ValueId`.
@@ -109,7 +109,7 @@ local sound_literal_len_bounds(m: ZirModule, idx: ReplayIndex, op: PrimOp, coll:
 /// when interval bounds on `edge_facts[vid]` may still be consulted.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [vid]: Candidate integer `ValueId`.
 ///
@@ -149,7 +149,7 @@ local direct_nonzero_int(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(#som
 /// Extracts a sound nonzero witness from `m.edge_facts[vid].domain.interval`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Candidate integer `ValueId`.
 ///
 /// ## Returns
@@ -190,7 +190,7 @@ local interval_nonzero_int(m: ZirModule, vid: int) -> #some(int) | #none = if vi
 /// bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [vid]: Candidate integer `ValueId`.
 ///
@@ -208,7 +208,7 @@ proved_nonzero_int(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(int) | #no
 /// Checks whether parameter [slot] of region [rid] admits failure atoms (fail-closed `true`).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Target `RegionId`.
 /// - [slot]: Zero-based parameter index.
 ///
@@ -229,10 +229,10 @@ local region_param_admits_atom(m: ZirModule, rid: int, slot: int) -> bool = if r
 /// Checks whether the [input_idx]-th operand of an `#apply` node may accept an atom.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: Apply `NodeId`.
-/// - [target]: Direct or indirect [ApplyTarget].
+/// - [target]: Direct or indirect `ApplyTarget`.
 /// - [input_idx]: Operand index on [nid].
 ///
 /// ## Returns
@@ -272,7 +272,7 @@ local apply_param_admits_atom(
 /// Enforces all 10 hard failure-bubbling boundaries of `design/03-02 §2.6` (Law 16).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: Consumer `NodeId`.
 /// - [input_idx]: Input slot receiving the failure atom.

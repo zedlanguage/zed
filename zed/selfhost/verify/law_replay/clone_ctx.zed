@@ -45,7 +45,7 @@ struct CloneWork { src_rid: int, dst_rid: int, val_map: Map(int, int) }
 ///
 /// ## Fields
 /// - [batch]: Active [ReplayBatch].
-/// - [module]: Active [ZirModule].
+/// - [module]: Active `ZirModule`.
 /// - [idx]: Read-only [ReplayIndex] of the pre-step graph.
 /// - [worklist]: Pending child-region [CloneWork] frames.
 /// - [region_map]: Map from source `RegionId` to cloned `RegionId` for `#region(r)` alias remapping.
@@ -57,10 +57,10 @@ struct CloneCtx {
   region_map: Map(int, int),
 }
 
-/// Sentinel fallback [ElseArm] for typed `#outOfBounds` fallbacks.
+/// Sentinel fallback `ElseArm` for typed `#outOfBounds` fallbacks.
 ///
 /// ## Returns
-/// Fallback [ElseArm].
+/// Fallback `ElseArm`.
 local else_arm_empty() -> ElseArm = ElseArm(atom: SymId(raw: 0), handler: -1);
 
 /// Resolves [v] through [val_map] first, falling back to `replay_batch_resolve(ctx.batch, v)`.
@@ -82,7 +82,7 @@ map_or_resolve(ctx: CloneCtx, val_map: Map(int, int), v: int) -> int = val_map.g
 /// - [v]: Source `ValueId`.
 ///
 /// ## Returns
-/// Remapped [EdgeFact].
+/// Remapped `EdgeFact`.
 local remap_fact(ctx: CloneCtx, v: int) -> EdgeFact {
   ef = if v >= 0 && v < ctx.module.edge_facts.len {
     ctx.module.edge_facts[v] else #outOfBounds -> edge_fact_unknown()
@@ -103,7 +103,7 @@ local remap_fact(ctx: CloneCtx, v: int) -> EdgeFact {
 /// ## Params
 /// - [ctx]: Current [CloneCtx].
 /// - [src_rid]: Source child `RegionId`.
-/// - [kind]: Target [RegionKind].
+/// - [kind]: Target `RegionKind`.
 /// - [outer_map]: Enclosing `ValueId` mapping.
 ///
 /// ## Returns
@@ -141,12 +141,12 @@ queue_child_clone(ctx: CloneCtx, src_rid: int, kind: RegionKind, outer_map: Map(
   }
 }
 
-/// Clones a slice of child branch regions into `module.region_pool`, returning its new [IdSpan].
+/// Clones a slice of child branch regions into `module.region_pool`, returning its new `IdSpan`.
 ///
 /// ## Params
 /// - [ctx]: Current [CloneCtx].
-/// - [old_span]: Original `region_pool` [IdSpan].
-/// - [rkind]: Target branch [RegionKind].
+/// - [old_span]: Original `region_pool` `IdSpan`.
+/// - [rkind]: Target branch `RegionKind`.
 /// - [val_map]: Active `ValueId` mapping.
 ///
 /// ## Returns
@@ -170,11 +170,11 @@ local clone_branch_span(ctx: CloneCtx, old_span: IdSpan, rkind: RegionKind, val_
   }
 }
 
-/// Result pair returned when cloning a [NodeKind] with nested child regions.
+/// Result pair returned when cloning a `NodeKind` with nested child regions.
 ///
 /// ## Fields
 /// - [ctx]: Updated [CloneCtx].
-/// - [kind]: Cloned [NodeKind] referencing newly queued child regions.
+/// - [kind]: Cloned `NodeKind` referencing newly queued child regions.
 struct PrepKindOut { ctx: CloneCtx, kind: NodeKind }
 
 /// Clones an `#elseHandle` opcode and queues its body, handler arms, and optional default arm.
@@ -184,12 +184,12 @@ struct PrepKindOut { ctx: CloneCtx, kind: NodeKind }
 /// ## Params
 /// - [ctx]: Current [CloneCtx].
 /// - [body]: Guarded body `RegionId`.
-/// - [arms_span]: Handler arms pool [IdSpan].
+/// - [arms_span]: Handler arms pool `IdSpan`.
 /// - [default_arm]: Optional default handler `RegionId`.
 /// - [val_map]: Active `ValueId` mapping.
 ///
 /// ## Returns
-/// [PrepKindOut] carrying updated context and cloned `#elseHandle` [NodeKind].
+/// [PrepKindOut] carrying updated context and cloned `#elseHandle` `NodeKind`.
 local clone_else_handle_kind(
   ctx: CloneCtx,
   body: int,
@@ -220,17 +220,17 @@ local clone_else_handle_kind(
   }
 }
 
-/// Prepares a cloned [NodeKind], queuing all nested child regions onto `ctx.worklist`.
+/// Prepares a cloned `NodeKind`, queuing all nested child regions onto `ctx.worklist`.
 ///
 /// Mirrors `CloneCtx::prepare_cloned_kind` (and also clones `#parFork`/`#dagSchedule` child spans).
 ///
 /// ## Params
 /// - [ctx]: Current [CloneCtx].
-/// - [kind]: Source [NodeKind].
+/// - [kind]: Source `NodeKind`.
 /// - [val_map]: Active `ValueId` mapping.
 ///
 /// ## Returns
-/// [PrepKindOut] carrying updated context and cloned [NodeKind].
+/// [PrepKindOut] carrying updated context and cloned `NodeKind`.
 local prepare_cloned_kind(ctx: CloneCtx, kind: NodeKind, val_map: Map(int, int)) -> PrepKindOut = match kind {
   #lambda(body, pc, rc) -> {
     q = queue_child_clone(ctx, body, #lambda, val_map);

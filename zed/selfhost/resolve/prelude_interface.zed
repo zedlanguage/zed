@@ -56,7 +56,7 @@ import resolve.prelude_load_core.{LoadedPrelude, PreludeUnitData};
 
 import resolve.prelude_tables.{is_decl_unary_callable};
 
-/// Synced `fn` `compile_one_unit` mirroring Rust implementation.
+/// Compiles one loaded prelude unit into its `PreludeUnitInterface` and appends its declarations.
 local compile_one_unit(
   u_idx: int,
   unit: PreludeUnitData,
@@ -111,7 +111,7 @@ local compile_one_unit(
   (u_iface, d_st.ds)
 }
 
-/// Synced `fn` `prelude_interface_from_loaded` mirroring Rust implementation.
+/// Compiles a parsed `LoadedPrelude` into a precompiled, indexed `PreludeInterface`.
 prelude_interface_from_loaded(loaded: LoadedPrelude, interner: StringInterner) -> PreludeInterface {
   built = loop u_idx {
     initial .units: [PreludeUnitInterface] = [];
@@ -131,7 +131,7 @@ prelude_interface_from_loaded(loaded: LoadedPrelude, interner: StringInterner) -
   prelude_interface_assemble(prelude_interface_version(), loaded.content_hash, built.units, decls_with_deps)
 }
 
-/// Synced `fn` `prelude_interface_from_units` mirroring Rust implementation.
+/// Parses and compiles explicit `(path, dotted, source)` prelude unit specs into a `PreludeInterface`.
 prelude_interface_from_units(
   specs: [([Utf8String], Utf8String, Utf8String)],
   base_file_id: int,
@@ -140,20 +140,20 @@ prelude_interface_from_units(
   prelude_interface_from_loaded(res[1], res[0])
 }
 
-/// Synced `fn` `prelude_interface_encode_binary` mirroring Rust implementation.
+/// Encodes [iface] into its framed binary representation with trailing BLAKE3-256 integrity tag.
 prelude_interface_encode_binary(iface: PreludeInterface) -> [int] = encode_interface(iface);
 
-/// Synced `fn` `prelude_interface_decode_binary` mirroring Rust implementation.
+/// Decodes and validates a framed binary `PreludeInterface` byte stream.
 prelude_interface_decode_binary(bytes: [int]) -> #ok(PreludeInterface)
   | #err(PreludeInterfaceError) = decode_interface(bytes);
 
-/// Synced `fn` `prelude_interface_verify_sources` mirroring Rust implementation.
+/// Verifies [iface] against live `(path, dotted, source)` prelude unit tuples without re-parsing ASTs.
 prelude_interface_verify_sources(
   iface: PreludeInterface,
   specs: [([Utf8String], Utf8String, Utf8String)],
 ) -> #ok | #err(PreludeInterfaceError) = verify_against_unit_sources(iface, specs);
 
-/// Synced `fn` `prelude_interface_contains_public_value` mirroring Rust implementation.
+/// Returns `true` when [name] is a public value exported by [iface].
 prelude_interface_contains_public_value(
   iface: PreludeInterface,
   name: Utf8String,
@@ -162,7 +162,7 @@ prelude_interface_contains_public_value(
   meta -> bitAnd(meta.flags, flag_pub_value()) != 0,
 };
 
-/// Synced `fn` `prelude_interface_contains_public_type` mirroring Rust implementation.
+/// Returns `true` when [name] is a public type exported by [iface].
 prelude_interface_contains_public_type(
   iface: PreludeInterface,
   name: Utf8String,
@@ -171,7 +171,7 @@ prelude_interface_contains_public_type(
   meta -> bitAnd(meta.flags, flag_pub_type()) != 0,
 };
 
-/// Synced `fn` `prelude_interface_contains_public_struct` mirroring Rust implementation.
+/// Returns `true` when [name] is a public struct exported by [iface].
 prelude_interface_contains_public_struct(
   iface: PreludeInterface,
   name: Utf8String,
@@ -180,7 +180,7 @@ prelude_interface_contains_public_struct(
   meta -> bitAnd(meta.flags, flag_pub_struct()) != 0,
 };
 
-/// Synced `fn` `prelude_interface_contains_public_export` mirroring Rust implementation.
+/// Returns `true` when [name] is any public value or type exported by [iface].
 prelude_interface_contains_public_export(
   iface: PreludeInterface,
   name: Utf8String,
@@ -189,7 +189,7 @@ prelude_interface_contains_public_export(
   meta -> bitAnd(meta.flags, bitOr(flag_pub_value(), flag_pub_type())) != 0,
 };
 
-/// Synced `fn` `prelude_interface_is_unary_public_func` mirroring Rust implementation.
+/// Returns `true` when [name] is a unary-callable public function exported by [iface].
 prelude_interface_is_unary_public_func(
   iface: PreludeInterface,
   name: Utf8String,
@@ -198,7 +198,7 @@ prelude_interface_is_unary_public_func(
   meta -> bitAnd(meta.flags, flag_unary_func()) != 0,
 };
 
-/// Synced `fn` `prelude_interface_lookup_decls` mirroring Rust implementation.
+/// Returns all declaration indices bound to [name] in [iface].
 prelude_interface_lookup_decls(iface: PreludeInterface, name: Utf8String) -> [int] = match iface.lookup.get(
   name,
 ) {
@@ -206,7 +206,7 @@ prelude_interface_lookup_decls(iface: PreludeInterface, name: Utf8String) -> [in
   meta -> iface.decl_id_pool.slice(meta.decl_start, meta.decl_start + meta.decl_len),
 };
 
-/// Synced `fn` `prelude_interface_to_config` mirroring Rust implementation.
+/// Materializes a sorted `PreludeConfig` from all public exports recorded in [iface].
 prelude_interface_to_config(iface: PreludeInterface, interner: StringInterner) -> (
   StringInterner,
   PreludeConfig,
@@ -248,7 +248,7 @@ prelude_interface_to_config(iface: PreludeInterface, interner: StringInterner) -
   (st.it, final_cfg)
 }
 
-/// Synced `fn` `prelude_interface_collect_transitive_decls` mirroring Rust implementation.
+/// Runs iterative BFS over [iface] declaration dependencies starting from [seeds] in ascending order.
 prelude_interface_collect_transitive_decls(iface: PreludeInterface, seeds: [Utf8String]) -> [int] {
   n = iface.decls.len;
   seeded = loop si {
@@ -295,5 +295,5 @@ prelude_interface_collect_transitive_decls(iface: PreludeInterface, seeds: [Utf8
   sort_dedup_ints(walk.out)
 }
 
-/// Synced `fn` `prelude_interface_integrity_digest` mirroring Rust implementation.
+/// Computes the BLAKE3-256 integrity digest over framed `PreludeInterface` payload bytes.
 prelude_interface_integrity_digest(payload: [int]) -> Digest = compute_interface_integrity_digest(payload);

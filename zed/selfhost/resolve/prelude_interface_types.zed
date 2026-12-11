@@ -4,26 +4,26 @@
 
 import hash.digest.{Digest, digest_zero};
 
-/// Synced `fn` `prelude_interface_magic` mirroring Rust implementation.
+/// Eight-byte magic header (`"ZEDPREL1"`) framing serialized `PreludeInterface` binaries.
 prelude_interface_magic() -> [int] = [90, 69, 68, 80, 82, 69, 76, 49];
 
-/// Synced `fn` `prelude_interface_version` mirroring Rust implementation.
+/// Supported binary format version (`1`) for `PreludeInterface` serialization.
 prelude_interface_version() -> int = 1;
 
-/// Synced `fn` `prelude_interface_integrity_domain` mirroring Rust implementation.
+/// Domain-separation tag hashed into the trailing BLAKE3-256 integrity digest.
 prelude_interface_integrity_domain() -> Utf8String = "zed-prelude-interface-bin-v1";
 
-/// Synced `type` `PreludeDeclKind` mirroring Rust implementation.
+/// Declaration namespace category recorded in a [PreludeDeclInterface].
 type PreludeDeclKind = #pdkValue | #pdkTypeAlias | #pdkStruct;
 
-/// Synced `fn` `prelude_decl_kind_to_tag` mirroring Rust implementation.
+/// Encodes [kind] into its canonical 1-byte wire tag (`0..=2`).
 prelude_decl_kind_to_tag(kind: PreludeDeclKind) -> int = match kind {
   #pdkValue -> 0,
   #pdkTypeAlias -> 1,
   #pdkStruct -> 2,
 };
 
-/// Synced `fn` `prelude_decl_kind_from_tag` mirroring Rust implementation.
+/// Decodes a 1-byte wire tag (`0..=2`) into its [PreludeDeclKind], or `#none`.
 prelude_decl_kind_from_tag(tag: int) -> #none | #some(PreludeDeclKind) = match tag {
   0 -> #some(#pdkValue),
   1 -> #some(#pdkTypeAlias),
@@ -31,7 +31,7 @@ prelude_decl_kind_from_tag(tag: int) -> #none | #some(PreludeDeclKind) = match t
   _ -> #none,
 };
 
-/// Synced `struct` `PreludeDeclInterface` mirroring Rust implementation.
+/// Indexed metadata and transitive declaration dependencies for one prelude declaration.
 struct PreludeDeclInterface {
   unit_idx: int,
   name: Utf8String,
@@ -43,7 +43,7 @@ struct PreludeDeclInterface {
   deps: [int],
 }
 
-/// Synced `struct` `PreludeUnitInterface` mirroring Rust implementation.
+/// Precompiled export and hash snapshot for one prelude compilation unit.
 struct PreludeUnitInterface {
   path: [Utf8String],
   dotted: Utf8String,
@@ -57,10 +57,10 @@ struct PreludeUnitInterface {
   local_types: [Utf8String],
 }
 
-/// Synced `struct` `ExportMeta` mirroring Rust implementation.
+/// Packed export-flag bitmask and pooled declaration-index range for one symbol name.
 struct ExportMeta { flags: int, decl_start: int, decl_len: int }
 
-/// Synced `struct` `PreludeInterface` mirroring Rust implementation.
+/// Precompiled zero-global-state interface snapshot over all loaded prelude units and declarations.
 struct PreludeInterface {
   format_version: int,
   content_hash: Digest,
@@ -70,7 +70,7 @@ struct PreludeInterface {
   lookup: Map(Utf8String, ExportMeta),
 }
 
-/// Synced `type` `PreludeInterfaceError` mirroring Rust implementation.
+/// Fail-closed validation, decoding, and source-verification errors for [PreludeInterface].
 type PreludeInterfaceError = #piInvalidMagic
   | #piUnsupportedVersion(int, int)
   | #piUnexpectedEof(int, int)
@@ -86,7 +86,7 @@ type PreludeInterfaceError = #piInvalidMagic
   | #piSourceHashMismatch(Utf8String, Digest, Digest)
   | #piContentHashMismatch(Digest, Digest);
 
-/// Synced `fn` `prelude_unit_interface_empty` mirroring Rust implementation.
+/// Returns an empty default [PreludeUnitInterface] for out-of-bounds array fallbacks.
 prelude_unit_interface_empty() -> PreludeUnitInterface = PreludeUnitInterface(
   path: [],
   dotted: "",
@@ -100,7 +100,7 @@ prelude_unit_interface_empty() -> PreludeUnitInterface = PreludeUnitInterface(
   local_types: [],
 );
 
-/// Synced `fn` `prelude_decl_interface_empty` mirroring Rust implementation.
+/// Returns an empty default [PreludeDeclInterface] for out-of-bounds array fallbacks.
 prelude_decl_interface_empty() -> PreludeDeclInterface = PreludeDeclInterface(
   unit_idx: 0,
   name: "",
@@ -112,19 +112,19 @@ prelude_decl_interface_empty() -> PreludeDeclInterface = PreludeDeclInterface(
   deps: [],
 );
 
-/// Synced `fn` `flag_pub_value` mirroring Rust implementation.
+/// Bitmask flag marking a public value export in [ExportMeta].
 flag_pub_value() -> int = 1;
 
-/// Synced `fn` `flag_pub_type` mirroring Rust implementation.
+/// Bitmask flag marking a public type export in [ExportMeta].
 flag_pub_type() -> int = 2;
 
-/// Synced `fn` `flag_pub_struct` mirroring Rust implementation.
+/// Bitmask flag marking a public struct export in [ExportMeta].
 flag_pub_struct() -> int = 4;
 
-/// Synced `fn` `flag_unary_func` mirroring Rust implementation.
+/// Bitmask flag marking a unary-callable UFCS public function in [ExportMeta].
 flag_unary_func() -> int = 8;
 
-/// Synced `fn` `mark_flags` mirroring Rust implementation.
+/// Sets bitmask [flag] on every symbol name listed in [names] within [lookup].
 local mark_flags(lookup: Map(Utf8String, ExportMeta), names: [Utf8String], flag: int) -> Map(
   Utf8String,
   ExportMeta,
@@ -138,7 +138,7 @@ local mark_flags(lookup: Map(Utf8String, ExportMeta), names: [Utf8String], flag:
   };
 }.m;
 
-/// Synced `fn` `prelude_interface_assemble` mirroring Rust implementation.
+/// Assembles a [PreludeInterface] with an $O(N)$ flat declaration-id pool and symbol lookup map.
 prelude_interface_assemble(
   format_version: int,
   content_hash: Digest,

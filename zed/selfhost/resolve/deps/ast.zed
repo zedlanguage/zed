@@ -305,35 +305,35 @@ ast_type_span(arena: AstArena, id: int) -> Span = get_span(arena.type_spans, id,
 /// Recorded `Span` or synthetic span.
 ast_pat_span(arena: AstArena, id: int) -> Span = get_span(arena.pat_spans, id, span_synthetic());
 
-/// Helper `param_pat_key` synced from Rust implementation.
+/// Computes a composite integer map key pairing AST node [owner_id] with parameter slot [param_idx].
 local param_pat_key(owner_id: int, param_idx: int) -> int = owner_id * 65536 + param_idx;
 
-/// Helper `ast_set_expr_param_pat` synced from Rust implementation.
+/// Attaches destructuring pattern [pat_id] to lambda expression [expr_id] parameter [param_idx].
 ast_set_expr_param_pat(arena: AstArena, expr_id: int, param_idx: int, pat_id: int) -> AstArena = arena with {
   expr_param_pats = arena.expr_param_pats.set(param_pat_key(expr_id, param_idx), pat_id),
 };
 
-/// Helper `ast_expr_param_pat` synced from Rust implementation.
+/// Looks up the destructuring pattern attached to lambda expression [expr_id] parameter [param_idx], or `-1`.
 ast_expr_param_pat(arena: AstArena, expr_id: int, param_idx: int) -> int = arena.expr_param_pats.get(
   param_pat_key(expr_id, param_idx),
 )
   else #notFound -> -1;
 
-/// Helper `ast_set_decl_param_pat` synced from Rust implementation.
+/// Attaches destructuring pattern [pat_id] to function/method declaration [decl_id] parameter [param_idx].
 ast_set_decl_param_pat(arena: AstArena, decl_id: int, param_idx: int, pat_id: int) -> AstArena = arena with {
   decl_param_pats = arena.decl_param_pats.set(param_pat_key(decl_id, param_idx), pat_id),
 };
 
-/// Helper `ast_decl_param_pat` synced from Rust implementation.
+/// Looks up the destructuring pattern attached to declaration [decl_id] parameter [param_idx], or `-1`.
 ast_decl_param_pat(arena: AstArena, decl_id: int, param_idx: int) -> int = arena.decl_param_pats.get(
   param_pat_key(decl_id, param_idx),
 )
   else #notFound -> -1;
 
-/// Helper `AstInheritedIfaceField` synced from Rust implementation.
+/// Inherited interface field binding flattened across `import BaseInterface;` members.
 struct AstInheritedIfaceField { name: SymId, ty: int, span: Span }
 
-/// Helper `build_interface_member_map` synced from Rust implementation.
+/// Indexes every interface declaration in [arena] from its symbol ID to its member slice.
 local build_interface_member_map(arena: AstArena) -> Map(int, [AstInterfaceMember]) = loop i {
   initial .mp: Map(int, [AstInterfaceMember]) = Map();
   while i < arena.decls.len;
@@ -344,7 +344,7 @@ local build_interface_member_map(arena: AstArena) -> Map(int, [AstInterfaceMembe
   };
 }.mp;
 
-/// Helper `step_inherited_member` synced from Rust implementation.
+/// Processes one inherited interface [member], recording unique fields and queuing nested interface imports.
 local step_inherited_member(
   member: AstInterfaceMember,
   imp_span: Span,
@@ -361,7 +361,7 @@ local step_inherited_member(
   #ifLaw(_) -> (sk, sn, acc),
 };
 
-/// Helper `ast_interface_imported_field_bindings` synced from Rust implementation.
+/// Transitively collects inherited field bindings imported into an interface from same-unit base interfaces.
 ast_interface_imported_field_bindings(
   arena: AstArena,
   members: [AstInterfaceMember],

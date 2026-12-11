@@ -41,19 +41,19 @@ import zir.ir_ids.{FuncId};
 
 import zir.ir_ops.{PrimOp};
 
-/// Synced `struct` `MathExternPair` mirroring Rust implementation.
+/// Mapping from a lowered local transcendental wrapper `FuncId` to its external math catalog `FuncId`.
 struct MathExternPair { local_fid: FuncId, target_fid: FuncId }
 
-/// Synced `struct` `MathLowerState` mirroring Rust implementation.
+/// State tracking deduplicated local transcendental wrappers and external math-catalog pairs during lowering.
 struct MathLowerState { wrappers: Map(int, int), extern_map: [MathExternPair] }
 
-/// Synced `fn` `math_lower_state_new` mirroring Rust implementation.
+/// Creates an empty [MathLowerState].
 math_lower_state_new() -> MathLowerState = MathLowerState(wrappers: Map(), extern_map: []);
 
-/// Synced `fn` `synth_nid` mirroring Rust implementation.
+/// Synthetic sentinel `NodeId` (`u32::MAX`) used in symbolic lowering refusals.
 local synth_nid() -> int = 4294967295;
 
-/// Synced `fn` `emit_prim_one` mirroring Rust implementation.
+/// Emits one primitive ZIR node [op] with [args] and [fact] into region [rid], mapping any ZIR error.
 local emit_prim_one(b: ModuleBuilder, rid: int, op: PrimOp, args: [int], fact: EdgeFact, span: Span) -> (
   ModuleBuilder,
   int,
@@ -63,7 +63,7 @@ local emit_prim_one(b: ModuleBuilder, rid: int, op: PrimOp, args: [int], fact: E
   (b1, _, vid) -> (b1, vid, refusal_ok()),
 };
 
-/// Synced `fn` `f64_bits_exact_int` mirroring Rust implementation.
+/// Decodes IEEE-754 `f64` bit pattern [bits] to an exact integer when lossless (`|v| <= 2^53`), else `#none`.
 local f64_bits_exact_int(bits: int) -> #none | #some(int) {
   sign = bitAnd(shr(bits, 63), 1);
   exp_raw = bitAnd(shr(bits, 52), 2047);
@@ -86,7 +86,7 @@ local f64_bits_exact_int(bits: int) -> #none | #some(int) {
   }
 }
 
-/// Synced `fn` `f32_bits_exact_int` mirroring Rust implementation.
+/// Decodes IEEE-754 `f32` bit pattern [bits] to an exact integer when lossless (`|v| <= 2^24`), else `#none`.
 local f32_bits_exact_int(bits: int) -> #none | #some(int) {
   sign = bitAnd(shr(bits, 31), 1);
   exp_raw = bitAnd(shr(bits, 23), 255);
@@ -109,7 +109,7 @@ local f32_bits_exact_int(bits: int) -> #none | #some(int) {
   }
 }
 
-/// Synced `fn` `exact_int_exp` mirroring Rust implementation.
+/// Extracts an exact integer exponent from symbolic node [id] (`Int`, whole `Rat`, or exact `f64`/`f32`).
 local exact_int_exp(arena: SymArena, id: int) -> #none | #some(int) = match sym_arena_get(arena, id) {
   #none -> #none,
   nd -> if nd.tag == sn_const_int() { #some(nd.int_val) } else if nd.tag == sn_const_rat() {
@@ -119,7 +119,7 @@ local exact_int_exp(arena: SymArena, id: int) -> #none | #some(int) = match sym_
   } else { #none },
 };
 
-/// Synced `fn` `emit_small_pow_mul` mirroring Rust implementation.
+/// Expands `base ^ exp0` (`2 <= exp0 <= 16`) via binary exponentiation into `#mul` ZIR nodes.
 local emit_small_pow_mul(b: ModuleBuilder, rid: int, base: int, exp0: int, fact: EdgeFact, span: Span) -> (
   ModuleBuilder,
   int,
@@ -157,7 +157,7 @@ local emit_small_pow_mul(b: ModuleBuilder, rid: int, base: int, exp0: int, fact:
   (st.cur_b, if st.acc >= 0 then st.acc else base, st.err)
 }
 
-/// Synced `fn` `emit_pow_node` mirroring Rust implementation.
+/// Emits a symbolic power node, expanding exact integer exponents `2..=16` via binary multiplication.
 emit_pow_node(
   b: ModuleBuilder,
   rid: int,
@@ -183,7 +183,7 @@ emit_pow_node(
   }
 }
 
-/// Synced `fn` `emit_transcendental_node` mirroring Rust implementation.
+/// Emits a direct `#apply` call to a local transcendental math wrapper mapped in [math], or refuses.
 emit_transcendental_node(
   b: ModuleBuilder,
   rid: int,

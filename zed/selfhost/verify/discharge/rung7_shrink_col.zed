@@ -342,16 +342,16 @@ shrink_collection_halving_vals(init_items: [ProofVal], still_fails: [ProofVal] -
   }
 }
 
-/// Helper `TupleFrame` synced from Rust implementation.
+/// Descent stack frame recording the enclosing tuple elements and element slot during path rebuild.
 local struct TupleFrame { elems: [ProofVal], idx: int }
 
-/// Helper `TupleLeaf` synced from Rust implementation.
+/// Leaf tuple coordinate [path] paired with its non-tuple [BinderDomain].
 struct TupleLeaf { path: [int], dom: BinderDomain }
 
-/// Helper `TupleWork` synced from Rust implementation.
+/// Iterative worklist frame pairing a tuple coordinate [path], its domain, and its current value.
 local struct TupleWork { path: [int], dom: BinderDomain, val: ProofVal }
 
-/// Helper `set_val_at` synced from Rust implementation.
+/// Updates slot [idx] of [vals] to [v] at `RC=1`.
 local set_val_at(vals: [ProofVal], idx: int, v: ProofVal) -> [ProofVal] {
   if idx >= 0 && idx < vals.len {
     empty_vs: [ProofVal] = [];
@@ -359,7 +359,7 @@ local set_val_at(vals: [ProofVal], idx: int, v: ProofVal) -> [ProofVal] {
   } else { vals }
 }
 
-/// Helper `replace_tuple_path` synced from Rust implementation.
+/// Iteratively replaces the nested tuple leaf at coordinate [path] in [root] with [replacement].
 replace_tuple_path(root: ProofVal, path: [int], replacement: ProofVal) -> ProofVal {
   down = loop i {
     initial .frames: [TupleFrame] = [];
@@ -388,7 +388,7 @@ replace_tuple_path(root: ProofVal, path: [int], replacement: ProofVal) -> ProofV
   }
 }
 
-/// Helper `read_tuple_path` synced from Rust implementation.
+/// Iteratively reads the nested tuple leaf at coordinate [path] in [root].
 read_tuple_path(root: ProofVal, path: [int]) -> ProofVal {
   loop i {
     initial .leaf: ProofVal = root;
@@ -398,7 +398,7 @@ read_tuple_path(root: ProofVal, path: [int]) -> ProofVal {
   }.leaf
 }
 
-/// Helper `collect_tuple_leaves` synced from Rust implementation.
+/// Iteratively flattens nested tuple [elem_doms] and [elems] into ordered [TupleLeaf] entries.
 collect_tuple_leaves(elem_doms: [BinderDomain], elems: [ProofVal]) -> [TupleLeaf] {
   def_w = TupleWork(path: [], dom: #bdBool, val: default_proof_val());
   init_work = loop k {

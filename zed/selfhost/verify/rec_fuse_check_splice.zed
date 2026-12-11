@@ -68,7 +68,7 @@ struct MetadataIndices { remap_index: [OptInt], keypath_index: [OptInt], keypath
 /// Successful result of [splice_func_patch].
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule] with `caller_func`'s body replaced.
+/// - [module]: Updated `ZirModule` with `caller_func`'s body replaced.
 /// - [idx]: Updated [SpliceIndexState].
 /// - [new_nodes]: Live node count of the spliced patch.
 struct SplicePatchOut { module: ZirModule, idx: SpliceIndexState, new_nodes: int }
@@ -308,7 +308,7 @@ local clone_func_into_emitter(
   (e2, sc2, nfid)
 }
 
-/// Extracts a standalone 1-function [ZirModule] containing only live function [fid] in `O(|fid|)` time.
+/// Extracts a standalone 1-function `ZirModule` containing only live function [fid] in `O(|fid|)` time.
 ///
 /// Mirrors `rec_fuse_check_splice::extract_leaf_func_module`.
 extract_leaf_func_module(
@@ -324,7 +324,7 @@ extract_leaf_func_module(
   finish_remapped_aliases(e2, sc1)
 }
 
-/// Compacts all live functions in [m] into a dead-region-free [ZirModule] in strictly `O(V + E)` time.
+/// Compacts all live functions in [m] into a dead-region-free `ZirModule` in strictly `O(V + E)` time.
 ///
 /// Mirrors `rec_fuse_check_splice::compact_live_module`.
 compact_live_module(

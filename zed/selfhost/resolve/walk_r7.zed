@@ -16,7 +16,7 @@ import resolve.walk_ctx.{WalkCtx};
 
 import resolve.walk_unused.{ctx_mark_def_read};
 
-/// Synced `fn` `is_store_descriptor_facet` mirroring Rust implementation.
+/// Returns `true` when [facet] names a declarative `store(...)` descriptor facet checked statically.
 is_store_descriptor_facet(interner: StringInterner, facet: SymId) -> bool = match interner_resolve(
   interner,
   facet,
@@ -25,7 +25,7 @@ is_store_descriptor_facet(interner: StringInterner, facet: SymId) -> bool = matc
   name -> name == "store" || name == "commit" || name == "commitMode" || name == "check",
 };
 
-/// Synced `fn` `ctx_try_resolve_grammar_type_receiver` mirroring Rust implementation.
+/// Resolves static grammar methods (`parseText`, `parseBytes`, `serialize*`) when [receiver] names a type.
 ctx_try_resolve_grammar_type_receiver(ctx: WalkCtx, receiver: int, method: SymId) -> (WalkCtx, bool) {
   is_grammar_method = match interner_resolve(ctx.interner, method) {
     #none -> false,

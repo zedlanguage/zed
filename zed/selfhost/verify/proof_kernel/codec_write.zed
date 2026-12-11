@@ -192,7 +192,7 @@ write_expr_iter(w: Writer, root: ProofExpr) -> Writer = loop {
   cur
 };
 
-/// Encodes a length-prefixed [SymId] slice into [w].
+/// Encodes a length-prefixed `SymId` slice into [w].
 ///
 /// ## Params
 /// - [w]: Active [Writer].

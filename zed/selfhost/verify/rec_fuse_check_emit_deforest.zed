@@ -40,7 +40,7 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
-/// Maps each `ValueId` in [vals] to a `ParamSpec` carrying its [EdgeFact] from [m].
+/// Maps each `ValueId` in [vals] to a `ParamSpec` carrying its `EdgeFact` from [m].
 local specs_from_vals(m: ZirModule, vals: [ValueId]) -> [ParamSpec] = loop i {
   initial .acc: [ParamSpec] = [];
   while i < vals.len;
@@ -54,7 +54,7 @@ local append_ints(dst: [int], src: [int]) -> [int] = loop i {
   acc' = acc.push(get_int(src, i, 0));
 }.acc;
 
-/// Appends every [ParamSpec] derived from [facts] onto [dst].
+/// Appends every `ParamSpec` derived from [facts] onto [dst].
 local append_fact_specs(dst: [ParamSpec], facts: [EdgeFact]) -> [ParamSpec] = loop i {
   initial .acc = dst;
   while i < facts.len;

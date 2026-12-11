@@ -87,17 +87,7 @@ local struct MatchState { stk: [PatPair], env: ExprEnv, ok: bool }
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_expr(stk: [ProofExpr]) -> [ProofExpr] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    loop i {
-      initial .out: [ProofExpr] = [];
-      while i < n - 1;
-      el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
 
 /// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
 ///
@@ -109,18 +99,8 @@ local pop_expr(stk: [ProofExpr]) -> [ProofExpr] {
 /// Dot-exposed `.prefix` and `.tail` slices.
 local split_expr_tail(stk: [ProofExpr], count: int) {
   start = if stk.len > count then stk.len - count else 0;
-  .prefix = loop i {
-    initial .out: [ProofExpr] = [];
-    while i < start;
-    el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
-    out' = out.push(el);
-  }.out;
-  .tail = loop i {
-    initial .out: [ProofExpr] = [];
-    while start + i < stk.len;
-    el: ProofExpr = stk[start + i] else #outOfBounds -> default_proof_expr();
-    out' = out.push(el);
-  }.out;
+  .prefix = stk.slice(0, start);
+  .tail = stk.slice(start, stk.len);
 }
 
 /// Pops the final [PatPair] from [stk], returning the prefix slice.
@@ -131,16 +111,10 @@ local split_expr_tail(stk: [ProofExpr], count: int) {
 /// ## Returns
 /// Remaining prefix slice.
 local pop_pat_pair(stk: [PatPair]) -> [PatPair] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_p = PatPair(pat: default_proof_expr(), target: default_proof_expr());
-    loop i {
-      initial .out: [PatPair] = [];
-      while i < n - 1;
-      el = stk[i] else #outOfBounds -> def_p;
-      out' = out.push(el);
-    }.out
-  }
+  empty: [PatPair] = [];
+  def_p = PatPair(pat: default_proof_expr(), target: default_proof_expr());
+  (rest, _) = stk.pop() else #empty -> (empty, def_p);
+  rest
 }
 
 /// Matches one compound (`Unary`, `Binary`, `Call`) [PatPair] against [rest] and [env].
@@ -243,18 +217,7 @@ match_pattern(pat: ProofExpr, target: ProofExpr, binders: [SymId]) -> OptExprEnv
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_rw_step(stk: [RwStep]) -> [RwStep] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_s: RwStep = #rwRebuildUnary(#not);
-    loop i {
-      initial .out: [RwStep] = [];
-      while i < n - 1;
-      el: RwStep = stk[i] else #outOfBounds -> def_s;
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_rw_step(stk: [RwStep]) -> [RwStep] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
 
 /// Attempts all [rules] at [node], returning `#peSome(next)` on the first effective rewrite.
 ///
@@ -350,7 +313,7 @@ local step_rw_visit(node: ProofExpr, rules: [RewriteLawSpec], rest: [RwStep], st
   }
 }
 
-/// Helper `step_rw_rebuild` synced from Rust implementation.
+/// Executes one bottom-up rebuild frame [step] during iterative expression rewriting.
 local step_rw_rebuild(step: RwStep, rest: [RwStep], st: RwState) -> RwState = match step {
   #rwRebuildUnary(op) -> if st.out.len == 0 { RwState(applied: st.applied, stk: rest, out: st.out) } else {
     a: ProofExpr = st.out[st.out.len - 1] else #outOfBounds -> default_proof_expr();

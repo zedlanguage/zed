@@ -372,7 +372,7 @@ local prepare_finite_domains(finite_binders: [ObligationBinder], max_eval_points
   }
 }
 
-/// Helper `any_empty_binder_domain` synced from Rust implementation.
+/// Returns `true` when any binder in [binders] has a provably empty finite or inverted-interval domain.
 local any_empty_binder_domain(binders: [ObligationBinder]) -> bool {
   def_b = ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone);
   loop i {

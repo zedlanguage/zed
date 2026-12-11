@@ -18,57 +18,58 @@ import verify.termination_zir_walk_types.{
 /// - [sites]: unmatched call sites in Rust bucket order.
 struct SiteBucket { caller: int, callee: int, sites: [ZirCallSite] }
 
-/// Groups all intra-SCC call sites by `(caller, callee)` in first-seen order.
+/// Groups all intra-SCC call sites by `(caller, callee)` in first-seen order using an `O(log B)` index.
 ///
 /// ## Params
 /// - [facts]: extracted member facts.
 ///
 /// ## Returns
-/// Dot fields `.buckets` and `.total` (total number of sites).
+/// Dot fields `.buckets`, `.by_pair`, and `.total` (total number of sites).
 bucket_sites(facts: [ZirMemberFacts]) {
   def_s = zir_call_site_default();
   def_f = zir_member_facts_empty();
   def_b = SiteBucket(caller: -1, callee: -1, sites: []);
+  empty_bs: [SiteBucket] = [];
   st = loop u {
     initial .bs: [SiteBucket] = [];
+    initial .by_pair: Map((int, int), int) = Map();
     initial .n = 0;
     while u < facts.len;
     f = facts[u] else #outOfBounds -> def_f;
     calls = f.intra_calls;
-    bs' = loop k {
+    inner = loop k {
       initial .acc = bs;
+      initial .idx = by_pair;
       while k < calls.len;
       site = calls[k] else #outOfBounds -> def_s;
-      pos = find_bucket(acc, u, site.callee);
-      acc' = if pos < 0 { acc.push(SiteBucket(caller: u, callee: site.callee, sites: [site])) } else {
+      key = (u, site.callee);
+      pos = idx.get(key) else #notFound -> -1;
+      if pos < 0 {
+        idx' = idx.set(key, acc.len);
+        acc' = acc.push(SiteBucket(caller: u, callee: site.callee, sites: [site]));
+      } else {
         b: SiteBucket = acc[pos] else #outOfBounds -> def_b;
         grown = b.sites.push(site);
-        acc.set(pos, b with { sites = grown }) else #outOfBounds -> acc
+        acc' = acc.set(pos, b with { sites = grown }) else #outOfBounds -> empty_bs;
       };
-    }.acc;
+    };
+    bs' = inner.acc;
+    by_pair' = inner.idx;
     n' = n + calls.len;
   };
   .buckets = st.bs;
+  .by_pair = st.by_pair;
   .total = st.n;
 }
 
-/// Returns the position of the `(caller, callee)` bucket in [bs], or `-1`.
+/// Returns the position of the `(caller, callee)` bucket in [by_pair], or `-1` in `O(log B)` time.
 ///
 /// ## Params
-/// - [bs]: site buckets.
+/// - [by_pair]: indexed map from `(caller, callee)` to bucket position.
 /// - [caller]: caller member index.
 /// - [callee]: callee member index.
 ///
 /// ## Returns
 /// Bucket position or `-1` when absent.
-find_bucket(bs: [SiteBucket], caller: int, callee: int) -> int {
-  def_b = SiteBucket(caller: -1, callee: -1, sites: []);
-  loop i {
-    initial .pos = -1;
-    while i < bs.len && pos < 0;
-    b = bs[i] else #outOfBounds -> def_b;
-    if b.caller == caller && b.callee == callee {
-      pos' = i;
-    };
-  }.pos
-}
+find_bucket(by_pair: Map((int, int), int), caller: int, callee: int) -> int = by_pair.get((caller, callee))
+  else #notFound -> -1;

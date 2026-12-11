@@ -20,7 +20,7 @@ import verify.proof_kernel.hash.{expr_digest};
 /// Payload for call reconstruction on the iterative AC stack.
 ///
 /// ## Fields
-/// - [func]: function [SymId].
+/// - [func]: function `SymId`.
 /// - [arity]: number of arguments to slice off output stack.
 local struct AcCallRebuild { func: SymId, arity: int }
 
@@ -54,17 +54,7 @@ local struct AcState { stk: [AcStep], out: [ProofExpr] }
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_expr(stk: [ProofExpr]) -> [ProofExpr] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    loop i {
-      initial .out: [ProofExpr] = [];
-      while i < n - 1;
-      el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
 
 /// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
 ///
@@ -97,18 +87,7 @@ local split_expr_tail(stk: [ProofExpr], count: int) {
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_ac_step(stk: [AcStep]) -> [AcStep] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_s: AcStep = #acRebuildIf;
-    loop i {
-      initial .out: [AcStep] = [];
-      while i < n - 1;
-      el: AcStep = stk[i] else #outOfBounds -> def_s;
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_ac_step(stk: [AcStep]) -> [AcStep] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
 
 /// Expands one `#acVisit(node)` onto [rest] and [out].
 ///
@@ -266,7 +245,7 @@ is_merged_true(expr: ProofExpr) -> bool = match expr {
 /// - [norm]: normalized goal expression.
 ///
 /// ## Returns
-/// 32-byte BLAKE3 [Digest].
+/// 32-byte BLAKE3 `Digest`.
 rung3_cert(orig: ProofExpr, norm: ProofExpr) -> Digest = hasher_new(#cert)
   .write_str("zed.verify.discharge.rung3.v1")
   .write_digest(expr_digest(orig))

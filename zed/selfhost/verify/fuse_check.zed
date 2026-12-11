@@ -44,7 +44,7 @@ import zir.ir.{ZirModule};
 /// - [before]: Module before the step.
 /// - [after]: Module after the step.
 /// - [step]: Certified [RewriteStep].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 ///
 /// ## Returns
@@ -89,7 +89,7 @@ verify_fusion_step(
 /// - [before]: Initial module.
 /// - [after]: Final module.
 /// - [cert]: Certificate.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 ///
 /// ## Returns
@@ -151,7 +151,7 @@ local empty_cert_checks(before: ZirModule, after: ZirModule) -> #ok([FusionAudit
 /// - [after]: Final module.
 /// - [after_hash]: Digest of [after].
 /// - [cert]: Certificate with at least one step.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 ///
 /// ## Returns
@@ -208,7 +208,7 @@ local cert_steps(
 /// - [step_idx]: Step index.
 /// - [is_last]: `true` for the last step.
 /// - [reports]: Reports so far.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 ///
 /// ## Returns
@@ -255,7 +255,7 @@ local cert_one_step(
 /// - [init_mod]: Initial module.
 /// - [states_after]: One post-step module per certificate step.
 /// - [cert]: Certificate.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 ///
 /// ## Returns
@@ -279,7 +279,7 @@ verify_fusion_trace(
 /// - [init_mod]: Initial module.
 /// - [states_after]: Post-step snapshots.
 /// - [cert]: Certificate.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 ///
 /// ## Returns
@@ -314,7 +314,7 @@ local trace_checked(
 /// - [init_mod]: Initial module.
 /// - [states_after]: Post-step snapshots.
 /// - [cert]: Certificate.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 ///
 /// ## Returns
@@ -358,7 +358,7 @@ local trace_steps(
 /// - [step]: The [RewriteStep].
 /// - [step_idx]: Step index.
 /// - [reports]: Reports so far.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 ///
 /// ## Returns
@@ -434,7 +434,7 @@ check_signatures_only(before: ZirModule, after: ZirModule) -> #ok
 /// - [step]: The [RewriteStep].
 /// - [fusion]: Its [FusionCert].
 /// - [step_idx]: Step index.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 /// - [check_before_rc]: `true` to audit the RC plan of [before].
 ///
@@ -462,7 +462,7 @@ verify_single_fusion_final(
 /// - [step]: The [RewriteStep].
 /// - [fusion]: Its [FusionCert].
 /// - [step_idx]: Step index.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 /// - [check_before_rc]: `true` to audit the RC plan of [before].
 ///

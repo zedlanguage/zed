@@ -90,7 +90,7 @@ struct VertState {
 /// in descending `(region, pos_in_region)` order; every certificate producer must be claimed by a chain.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [idx]: [VerifyIndex] of [before].
 /// - [fusion]: Declared [FusionCert].
 /// - [ctx]: Active [FuseCheckContext].
@@ -188,7 +188,7 @@ local absorb_emit(st: VertState, claimed: Map(int, bool), o: VertEmitOut) -> Ver
 /// Collects and fuses the chain feeding one `Theta` consumer.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [idx]: [VerifyIndex] of [before].
 /// - [ctx]: Active [FuseCheckContext].
 /// - [prod_map]: Analyzed producers.
@@ -229,7 +229,7 @@ local replay_theta_consumer(
 /// Collects and fuses the chain feeding one High-ZIR consumer.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [idx]: [VerifyIndex] of [before].
 /// - [prod_map]: Analyzed producers.
 /// - [hn]: Consumer [HighNode].

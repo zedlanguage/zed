@@ -295,7 +295,7 @@ encode_verify_cert(cert: VerifyCert) -> [int] {
 /// - [cert]: rewrite certificate.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 verify_cert_digest(cert: VerifyCert) -> Digest = hasher_hash_bytes(#cert, encode_verify_cert(cert));
 
 /// Encodes a standalone [LinearWitness] into its unique canonical byte string.
@@ -320,7 +320,7 @@ encode_linear_witness(witness: LinearWitness) -> [int] {
 /// - [witness]: linear witness.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 linear_witness_digest(witness: LinearWitness) -> Digest = hasher_hash_bytes(
   #cert,
   encode_linear_witness(witness),

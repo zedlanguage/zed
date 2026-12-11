@@ -30,7 +30,7 @@ max_tier1_effects() -> int = 16;
 ///
 /// ## Params
 /// - [n]: Desired length.
-/// - [d]: Initial [Digest].
+/// - [d]: Initial `Digest`.
 ///
 /// ## Returns
 /// Populated `[Digest]` array.
@@ -45,7 +45,7 @@ fill_digests(n: int, d: Digest) -> [Digest] = loop i {
 /// ## Params
 /// - [xs]: Owned `[Digest]` array.
 /// - [idx]: Target slot index.
-/// - [val]: Replacement [Digest].
+/// - [val]: Replacement `Digest`.
 ///
 /// ## Returns
 /// Updated `[Digest]` array.
@@ -132,7 +132,7 @@ set_digest_multiset_slot(xs: [DigestMultiset], idx: int, val: DigestMultiset) ->
 /// - [xs]: Owned per-region unreached digest multiset table.
 /// - [rid]: Target `RegionId`.
 /// - [insert]: `true` to insert [d], `false` to remove one copy of [d].
-/// - [d]: Node [Digest] to update.
+/// - [d]: Node `Digest` to update.
 ///
 /// ## Returns
 /// Updated `[DigestMultiset]` array.

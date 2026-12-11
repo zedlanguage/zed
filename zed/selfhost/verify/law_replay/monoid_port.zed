@@ -103,7 +103,7 @@ build_in_half_open_range_problem(k: int, lo: int, hi: int) -> #some(LinearProble
 /// `#const(#int(n))`, matching `monoid.rs::port_const_int_key`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: `PortCall` `NodeId`.
 ///
@@ -135,10 +135,10 @@ extract_port_const_int_key(m: ZirModule, idx: ReplayIndex, nid: int) -> #some(in
   }
 }
 
-/// Compares one zipped pair of [KeyStep]s for disjointness (`1` disjoint, `0` equal, `-1` unknown).
+/// Compares one zipped pair of `KeyStep`s for disjointness (`1` disjoint, `0` equal, `-1` unknown).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [s1]: Left keypath step.
 /// - [s2]: Right keypath step.
@@ -169,7 +169,7 @@ local compare_key_steps(m: ZirModule, idx: ReplayIndex, s1: KeyStep, s2: KeyStep
 /// Mirrors `monoid.rs::port_keypaths_disjoint`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [n1]: First `PortCall` `NodeId`.
 /// - [n2]: Second `PortCall` `NodeId`.
@@ -218,7 +218,7 @@ port_keypaths_disjoint(m: ZirModule, idx: ReplayIndex, n1: int, n2: int) -> bool
 /// Mirrors `monoid.rs::check_port_commutation`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [ctx]: Active [LawReplayContext].
 /// - [n1]: First `PortCall` `NodeId`.

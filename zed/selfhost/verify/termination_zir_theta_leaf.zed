@@ -72,15 +72,9 @@ local struct PredWorkItem { pred: BoolPred, is_true: bool }
 /// ## Returns
 /// Prefix array of length `max(0, stk.len - 1)`.
 local pop_pred_work(stk: [PredWorkItem]) -> [PredWorkItem] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_w = PredWorkItem(pred: #bpUnknown, is_true: false);
-    loop i {
-      initial .out: [PredWorkItem] = [];
-      while i < n - 1;
-      out' = out.push(stk[i] else #outOfBounds -> def_w);
-    }.out
-  }
+  empty: [PredWorkItem] = [];
+  (rest, _) = stk.pop() else #empty -> (empty, PredWorkItem(pred: #bpUnknown, is_true: false));
+  rest
 }
 
 /// Iteratively extracts linear guards and fixpoint stop assumptions from [pred] under polarity

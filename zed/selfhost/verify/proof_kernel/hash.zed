@@ -71,7 +71,7 @@ local int_to_bigint_signed_le(n: int) -> [int] = if n == 0 then [0] else int_to_
 /// - [#val]: Hash one [ProofVal] node.
 type DigestItem = #expr(ProofExpr) | #val(ProofVal);
 
-/// Pair threading the active [Hasher] and remaining worklist stack.
+/// Pair threading the active `Hasher` and remaining worklist stack.
 ///
 /// ## Fields
 /// - [hasher]: Updated BLAKE3 hasher.
@@ -115,7 +115,7 @@ local push_rev_exprs(xs: [ProofExpr], stack: [DigestItem]) -> [DigestItem] = loo
 /// Hashes one [ProofVal] node into [h] and queues any nested tuple children.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [val]: Value node to hash.
 /// - [stack]: Active worklist.
 ///
@@ -134,7 +134,7 @@ local hash_val_node(h: Hasher, val: ProofVal, stack: [DigestItem]) -> HashStep =
 /// Hashes one [ProofExpr] node into [h] and queues child expressions/values.
 ///
 /// ## Params
-/// - [h]: Active [Hasher].
+/// - [h]: Active `Hasher`.
 /// - [node]: Expression node to hash.
 /// - [stack]: Active worklist.
 ///
@@ -175,7 +175,7 @@ local hash_expr_node(h: Hasher, node: ProofExpr, stack: [DigestItem]) -> HashSte
 /// - [expr]: Expression tree to hash.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 expr_digest(expr: ProofExpr) -> Digest {
   h0 = hasher_new(#cert).write_str(expr_hash_tag());
   final_h = loop {
@@ -208,7 +208,7 @@ expr_digest(expr: ProofExpr) -> Digest {
 /// - [val]: Ground value tree to hash.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 val_digest(val: ProofVal) -> Digest {
   h0 = hasher_new(#cert).write_str("zed.verify.proof_kernel.val.v1");
   final_h = loop {

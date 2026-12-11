@@ -71,13 +71,13 @@ struct TestBuild { b: ModuleBuilder, ok: bool }
 /// Creates an empty [TestBuild] with `ok = true`.
 tb_new() -> TestBuild = TestBuild(b: builder_new(), ok: true);
 
-/// Extracts the built [ZirModule] from [t].
+/// Extracts the built `ZirModule` from [t].
 tb_finish(t: TestBuild) -> ZirModule = builder_finish(t.b);
 
 /// Sets the entry function of [t] to [fid].
 tb_entry(t: TestBuild, fid: FuncId) -> TestBuild = t with { b = builder_set_entry(t.b, fid) };
 
-/// Returns the canonical synthetic [Span].
+/// Returns the canonical synthetic `Span`.
 sp() -> Span = span_synthetic();
 
 /// Returns `EdgeFact::typed(#int)`.
@@ -104,7 +104,7 @@ f_map_int() -> EdgeFact = edge_fact_typed(#map(#int, #int));
 /// Returns `EdgeFact::typed(#range(#int))`.
 f_range_int() -> EdgeFact = edge_fact_typed(#range(#int));
 
-/// Converts an array of [EdgeFact]s into unnamed `ParamSpec`s.
+/// Converts an array of `EdgeFact`s into unnamed `ParamSpec`s.
 local facts_to_specs(facts: [EdgeFact]) = loop i {
   initial .acc = [];
   while i < facts.len;
@@ -326,7 +326,7 @@ mod_set_func_body(m: ZirModule, fid: FuncId, rid: RegionId) -> ZirModule = if fi
   m with { funcs = m.funcs.set(fid, fd with { body = rid }) else #outOfBounds -> empty_f }
 };
 
-/// Builds a canonical identity [ZirInjectivityCert] hashed against [interner].
+/// Builds a canonical identity `ZirInjectivityCert` hashed against [interner].
 make_id_cert(interner: StringInterner, inv: ZirEdgeInvertibility) -> ZirInjectivityCert {
   raw = ZirInjectivityCert(
     catalog_version: zir_injectivity_catalog_version(),

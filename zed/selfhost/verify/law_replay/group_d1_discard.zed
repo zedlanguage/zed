@@ -249,7 +249,7 @@ local filter_static_seq(
   }
 }
 
-/// Computes a 64-bit FxHash digest for a [ConstVal] mirroring `group_b1::ConstKey`'s `Hash` impl.
+/// Computes a 64-bit FxHash digest for a `ConstVal` mirroring `group_b1::ConstKey`'s `Hash` impl.
 local hash_const_val(cv: ConstVal) -> int {
   h0: FxHasher = fx_hasher_new();
   h1 = match cv {

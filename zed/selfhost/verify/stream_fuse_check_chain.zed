@@ -28,7 +28,7 @@ import zir.stream_ir_ops.{
   stream_pred_can_fail,
 };
 
-/// Optional [StreamEffect] for tracking the single allowed `#mayFailPure` stage in a fused chain.
+/// Optional `StreamEffect` for tracking the single allowed `#mayFailPure` stage in a fused chain.
 local type OptStreamEffect = #none | #some(StreamEffect);
 
 /// Verified fused chain metadata returned by [verify_push_pull_step].

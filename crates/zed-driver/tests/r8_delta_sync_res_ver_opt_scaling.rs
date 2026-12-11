@@ -162,140 +162,161 @@ fn measure_pair(
     Ok(rep)
 }
 
-fn run_lin(
+fn run_scaled(
     sh: &CompiledProbe,
     rt: &mut RtContext,
     lbl: &str,
     f: &str,
     n: usize,
     a: [&[&OwnedWord]; 2],
+    pref: bool,
 ) -> BenchRes {
     let r = measure_pair(sh, rt, lbl, f, n, a)?;
     r.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
     r.assert_bytes(BytesExpectation::MustAllocate)?;
     let br = r.bytes_ratio.ok_or("missing bytes_ratio")?;
+    let wlim = if pref { PREFERRED } else { HARD_CAP };
     assert!(
-        !r.above_preferred && r.work_ratio <= PREFERRED,
-        "{lbl}: {:.2}x",
+        (!pref || !r.above_preferred) && r.work_ratio <= wlim,
+        "{lbl}: work {:.2}x",
         r.work_ratio
     );
     assert!(br <= HARD_CAP, "{lbl}: bytes {br:.2}x");
     Ok(())
 }
 
+fn build_pair(
+    sh: &CompiledProbe,
+    rt: &mut RtContext,
+    f: &str,
+    s: i64,
+    l: i64,
+) -> Result<(OwnedWord, OwnedWord), Box<dyn Error>> {
+    Ok((
+        sh.call_owned(rt, f, &[&OwnedWord::int(s)])?,
+        sh.call_owned(rt, f, &[&OwnedWord::int(l)])?,
+    ))
+}
+
+struct Case(&'static str, &'static str, &'static str, usize, bool);
+
+fn run_cases(sh: &CompiledProbe, rt: &mut RtContext, cases: &[Case]) -> BenchRes {
+    for &Case(lbl, bfn, pfn, n, pref) in cases {
+        let (s, l) = build_pair(sh, rt, bfn, n as i64, (n * 8) as i64)?;
+        run_scaled(sh, rt, lbl, pfn, n, [&[&s][..], &[&l][..]], pref)?;
+        release_all(rt, vec![s, l])?;
+    }
+    Ok(())
+}
+
 const RESOLVE_SCALE_GLUE: &str = r#"//! Scaling probes for synced `resolve`.
 import hash.digest.{digest_zero};
+import resolve.deps.intern.{StringInterner, SymId, interner_intern, interner_new};
+import resolve.deps.spelling.{spelling_index_insert, spelling_index_new};
 import resolve.deps.text.{int_to_str};
 import resolve.prelude_interface.{prelude_interface_contains_public_export, prelude_interface_decode_binary, prelude_interface_encode_binary};
 import resolve.prelude_interface_types.{PreludeDeclInterface, PreludeInterface, PreludeUnitInterface, prelude_interface_assemble};
 import resolve.prelude_scan.{collect_code_ident_tokens};
-bench_build_src(n: int) -> Utf8String = loop i {
-  initial .out = ""; while i < n;
-  out' = out ++ "// cmt\nfoo_a + \"s " ++ "$" ++ "{bar_b}\" + baz_c;\n";
-}.out;
-probe_scan_idents(src: Utf8String) -> int = collect_code_ident_tokens(src).len;
-bench_build_iface(n: int) -> PreludeInterface {
-  st = loop i {
-    initial .names: [Utf8String] = []; initial .decls: [PreludeDeclInterface] = []; while i < n;
-    nm = "fn_" ++ int_to_str(100000 + i);
-    names' = names.push(nm);
-    decls' = decls.push(PreludeDeclInterface(unit_idx: 0, name: nm, kind: #pdkValue, is_local: false, is_unary: true, span_start: 0, span_end: 4, deps: if i > 0 then [i - 1] else []));
-  };
+bench_build_src(n: int) -> Utf8String = loop i { initial .out = ""; while i < n; out' = out ++ "// cmt\nfoo_a + \"s " ++ "$" ++ "{bar_b}\" + baz_c;\n"; }.out;
+p_scan(src: Utf8String) -> int = collect_code_ident_tokens(src).len;
+struct SpellIn { it: StringInterner, syms: [SymId] }
+mk_sp(n: int) -> SpellIn {
+  st = loop i { initial .it = interner_new(); initial .syms: [SymId] = []; while i < n; (it1, s) = interner_intern(it, "a" ++ int_to_str(10000 + i)); it' = it1; syms' = syms.push(s); };
+  SpellIn(it: st.it, syms: st.syms)
+}
+p_sp(inp: SpellIn) -> int {
+  n = inp.syms.len;
+  loop i { initial .idx = spelling_index_new(); while i < n; idx' = spelling_index_insert(idx, inp.it, inp.syms[n - 1 - i] else #outOfBounds -> SymId(raw: 0)); }.idx.indexed.len
+}
+mk_if(n: int) -> PreludeInterface {
+  st = loop i { initial .names: [Utf8String] = []; initial .decls: [PreludeDeclInterface] = []; while i < n; nm = "fn_" ++ int_to_str(100000 + i); names' = names.push(nm); decls' = decls.push(PreludeDeclInterface(unit_idx: 0, name: nm, kind: #pdkValue, is_local: false, is_unary: true, span_start: 0, span_end: 4, deps: if i > 0 then [i - 1] else [])); };
   u = PreludeUnitInterface(path: ["prelude", "scale"], dotted: "prelude.scale", source_hash: digest_zero(), export_address: digest_zero(), public_values: st.names, public_types: [], public_structs: [], unary_funcs: st.names, local_values: [], local_types: []);
   prelude_interface_assemble(1, digest_zero(), [u], st.decls)
 }
-probe_iface_roundtrip(iface: PreludeInterface) -> int {
-  bin = prelude_interface_encode_binary(iface);
-  match prelude_interface_decode_binary(bin) { #err(_) -> -1, #ok(dec) -> dec.decls.len }
-}
-probe_iface_o1_lookup(iface: PreludeInterface, name: Utf8String) -> int = if prelude_interface_contains_public_export(iface, name) then 1 else 0;
+p_if(iface: PreludeInterface) -> int { bin = prelude_interface_encode_binary(iface); match prelude_interface_decode_binary(bin) { #err(_) -> -1, #ok(dec) -> dec.decls.len } }
+p_o1(iface: PreludeInterface, name: Utf8String) -> int = if prelude_interface_contains_public_export(iface, name) then 1 else 0;
 main() -> int { 1 }
 "#;
 
 const VERIFY_SCALE_GLUE: &str = r#"//! Scaling probes for synced `verify`.
+import intern.interner.{sym_id}; import span.types.{span_synthetic};
 import verify.egraph_verify.term.{CertNode, CertOpNode, CertSort, SecretTaint, TotalityFact};
 import verify.egraph_verify.uf.{TermAnalysis, ec_uf_class_secret, ec_uf_from_analysis, ec_uf_union_checked};
 import verify.linear.{LinearIneq, LinearProblem, LinearTerm, VarDomain};
 import verify.tactics.omega_state.{SolverState, TrackedRow, solver_state_new};
 import verify.tactics.omega_witness.{extract_witness_or_resolve_gray};
 import verify.tactics.types.{omega_work_budget_default};
+import verify.termination_error.{int_map_new};
+import verify.termination_zir_site_index.{bucket_sites, find_bucket};
+import verify.termination_zir_walk.{extract_member_facts};
+import verify.termination_zir_walk_types.{ZirCallSite, ZirMemberFacts, zir_member_facts_empty};
+import zir.builder.{builder_begin_function, builder_finish, builder_new, builder_set_entry, builder_set_region_results, param_spec_new};
+import zir.builder_emit.{builder_emit_prim}; import zir.facts.{edge_fact_typed}; import zir.ir.{ZirModule};
+mk_tm(n: int) -> ZirModule {
+  sp = span_synthetic(); int_f = edge_fact_typed(#int); ep: [int] = [];
+  (b0, fid, rid, ps) = builder_begin_function(builder_new(), sym_id(0), [param_spec_new(int_f)], true, sp) else #err(_) -> (builder_new(), 0, 0, ep);
+  p0 = ps[0] else #outOfBounds -> 0;
+  st = loop i { initial .b = b0; initial .c = p0; while i < n; (b1, _, nv) = builder_emit_prim(b, rid, #add, [c, p0], int_f, sp) else #err(_) -> (b, 0, c); b' = b1; c' = nv; };
+  builder_finish(builder_set_entry(builder_set_region_results(st.b, rid, [st.c]) else #err(_) -> st.b, fid))
+}
+p_tm(m: ZirModule) -> int = extract_member_facts(m, 0, int_map_new()).return_vals.len;
+mk_cf(n: int) -> [ZirMemberFacts] {
+  cs = loop i { initial .out: [ZirCallSite] = []; while i < n; out' = out.push(ZirCallSite(callee: i, is_tail_call: false, explicit_guards: [], raw_neq_guards: [], guards: [], args: [])); }.out;
+  [zir_member_facts_empty() with { intra_calls = cs }]
+}
+p_cf(fs: [ZirMemberFacts]) -> int { bk = bucket_sites(fs); bk.total + find_bucket(bk.by_pair, 0, bk.total - 1) }
 struct UfBenchIn { terms: [CertNode], ta: TermAnalysis, root: int }
-bench_build_uf_chain(n: int) -> UfBenchIn {
+mk_uf(n: int) -> UfBenchIn {
   st = loop i {
-    initial .terms: [CertNode] = [#cnVar(0), #cnVar(1)];
-    initial .sort: [CertSort] = [#csInt, #csInt]; initial .tot: [TotalityFact] = [#tfTotal, #tfTotal];
-    initial .sec: [SecretTaint] = [#stPublic, #stSecret]; initial .flt: [bool] = [false, false];
-    initial .nan: [bool] = [false, false]; initial .wp: [bool] = [false, false];
-    while i < n;
-    parent = if i == 0 then 0 else i + 1;
-    terms' = terms.push(#cnOp(CertOpNode(tag: 7, args: [parent])));
-    sort' = sort.push(#csInt); tot' = tot.push(#tfTotal); sec' = sec.push(#stPublic);
-    flt' = flt.push(false); nan' = nan.push(false); wp' = wp.push(false);
+    initial .terms: [CertNode] = [#cnVar(0), #cnVar(1)]; initial .sort: [CertSort] = [#csInt, #csInt]; initial .tot: [TotalityFact] = [#tfTotal, #tfTotal];
+    initial .sec: [SecretTaint] = [#stPublic, #stSecret]; initial .flt: [bool] = [false, false]; initial .nan: [bool] = [false, false]; initial .wp: [bool] = [false, false];
+    while i < n; parent = if i == 0 then 0 else i + 1;
+    terms' = terms.push(#cnOp(CertOpNode(tag: 7, args: [parent]))); sort' = sort.push(#csInt); tot' = tot.push(#tfTotal); sec' = sec.push(#stPublic); flt' = flt.push(false); nan' = nan.push(false); wp' = wp.push(false);
   };
   UfBenchIn(terms: st.terms, ta: TermAnalysis(sort: st.sort, totality: st.tot, secret: st.sec, float_tainted: st.flt, may_be_nan_or_inf: st.nan, has_wipe: st.wp), root: st.terms.len - 1)
 }
-probe_uf_secret_prop(inp: UfBenchIn) -> int {
-  uf0 = ec_uf_from_analysis(inp.terms, inp.ta);
-  match ec_uf_union_checked(uf0, 0, 0, 1) { #err(_) -> -1, #ok(uf1) -> match ec_uf_class_secret(uf1, inp.root) { #stSecret -> inp.terms.len, #stPublic -> 0 } }
-}
-bench_build_omega(n: int) -> SolverState {
+p_uf(inp: UfBenchIn) -> int { uf0 = ec_uf_from_analysis(inp.terms, inp.ta); match ec_uf_union_checked(uf0, 0, 0, 1) { #err(_) -> -1, #ok(uf1) -> match ec_uf_class_secret(uf1, inp.root) { #stSecret -> inp.terms.len, #stPublic -> 0 } } }
+mk_om(n: int) -> SolverState {
   st = loop i {
-    initial .doms: [VarDomain] = []; initial .ineqs: [LinearIneq] = []; initial .order: [int] = [];
-    while i < n;
+    initial .doms: [VarDomain] = []; initial .ineqs: [LinearIneq] = []; initial .order: [int] = []; while i < n;
     doms' = doms.push(#intDom); order' = order.push(i);
-    if i + 1 < n { ineqs' = ineqs.push(LinearIneq(terms: [LinearTerm(var: i, coeff: 1), LinearTerm(var: i + 1, coeff: -1)], bound: 1)); }
-    else { ineqs' = ineqs.push(LinearIneq(terms: [LinearTerm(var: i, coeff: 1)], bound: 10)); };
+    if i + 1 < n { ineqs' = ineqs.push(LinearIneq(terms: [LinearTerm(var: i, coeff: 1), LinearTerm(var: i + 1, coeff: -1)], bound: 1)); } else { ineqs' = ineqs.push(LinearIneq(terms: [LinearTerm(var: i, coeff: 1)], bound: 10)); };
   };
   base = solver_state_new(LinearProblem(domains: st.doms, premises: st.ineqs, goal: #none), omega_work_budget_default());
-  rows = loop i {
-    initial .out: [TrackedRow] = []; while i < st.ineqs.len;
-    out' = out.push(TrackedRow(ineq: st.ineqs[i] else #outOfBounds -> LinearIneq(terms: [], bound: 0), step_id: i, alive: true));
-  }.out;
+  rows = loop i { initial .out: [TrackedRow] = []; while i < st.ineqs.len; out' = out.push(TrackedRow(ineq: st.ineqs[i] else #outOfBounds -> LinearIneq(terms: [], bound: 0), step_id: i, alive: true)); }.out;
   base with { rows = rows, elim_order = st.order }
 }
-probe_omega_witness(state: SolverState) -> int = match extract_witness_or_resolve_gray(state) { #ok(env) -> env.len, #err(_) -> -1 };
+p_om(state: SolverState) -> int = match extract_witness_or_resolve_gray(state) { #ok(env) -> env.len, #err(_) -> -1 };
 main() -> int { 1 }
 "#;
 
 const OPT_SCALE_GLUE: &str = r#"//! Scaling probes for synced `opt`.
-import intern.interner.{sym_id};
+import intern.interner.{sym_id}; import span.types.{span_synthetic};
 import opt.egraph.cert.emit_core.{CertEmitter, em_chain_steps_capped, em_new, em_push_step};
-import opt.egraph.cert.policy.{cj_refl};
-import opt.egraph.cert.types.{cert_emit_config_default};
-import opt.egraph.core.{eg_new};
-import opt.fold_plan_flags.{ParFoldFlags, par_fold_flags_encode};
-import opt.laws.boundary_repr.{build_boundary_repr_reqs};
-import span.types.{span_synthetic};
+import opt.egraph.cert.policy.{cj_refl}; import opt.egraph.cert.types.{cert_emit_config_default}; import opt.egraph.core.{eg_new};
+import opt.fold_plan_flags.{ParFoldFlags, par_fold_flags_encode}; import opt.laws.boundary_repr.{build_boundary_repr_reqs};
 import zir.builder.{builder_begin_function, builder_finish, builder_new, builder_set_entry, builder_set_region_results, param_spec_new};
-import zir.builder_emit.{builder_emit_prim};
-import zir.facts.{edge_fact_typed};
-import zir.ir.{ZirModule};
-bench_build_zir(n: int) -> ZirModule {
+import zir.builder_emit.{builder_emit_prim}; import zir.facts.{edge_fact_typed}; import zir.ir.{ZirModule};
+mk_z(n: int) -> ZirModule {
   sp = span_synthetic(); int_f = edge_fact_typed(#int); empty_ps: [int] = [];
   (b0, fid, rid, ps) = builder_begin_function(builder_new(), sym_id(0), [param_spec_new(int_f)], true, sp) else #err(_) -> (builder_new(), 0, 0, empty_ps);
   p0 = ps[0] else #outOfBounds -> 0;
-  st = loop i {
-    initial .b = b0; initial .cur = p0; while i < n;
-    (b1, _, nv) = builder_emit_prim(b, rid, #add, [cur, p0], int_f, sp) else #err(_) -> (b, 0, cur);
-    b' = b1; cur' = nv;
-  };
-  b2 = builder_set_region_results(st.b, rid, [st.cur]) else #err(_) -> st.b;
-  builder_finish(builder_set_entry(b2, fid))
+  st = loop i { initial .b = b0; initial .cur = p0; while i < n; (b1, _, nv) = builder_emit_prim(b, rid, #add, [cur, p0], int_f, sp) else #err(_) -> (b, 0, cur); b' = b1; cur' = nv; };
+  builder_finish(builder_set_entry(builder_set_region_results(st.b, rid, [st.cur]) else #err(_) -> st.b, fid))
 }
-probe_boundary_repr(m: ZirModule) -> int = build_boundary_repr_reqs(m).len;
+p_br(m: ZirModule) -> int = build_boundary_repr_reqs(m).len;
 struct ChainBenchIn { em: CertEmitter, sids: [int], end_t: int }
-bench_build_chain(n: int) -> ChainBenchIn {
+mk_ch(n: int) -> ChainBenchIn {
   em0 = em_new(eg_new(), [], Map(), cert_emit_config_default());
-  st = loop i {
-    initial .em = em0; initial .sids: [int] = []; while i < n;
-    (em1, sid, _) = em_push_step(em, i, i + 1, cj_refl());
-    em' = em1; sids' = sids.push(sid);
-  };
+  st = loop i { initial .em = em0; initial .sids: [int] = []; while i < n; (em1, sid, _) = em_push_step(em, i, i + 1, cj_refl()); em' = em1; sids' = sids.push(sid); };
   ChainBenchIn(em: st.em, sids: st.sids, end_t: n)
 }
-probe_chain_chunked(inp: ChainBenchIn) -> int { (em1, _, _) = em_chain_steps_capped(inp.em, 0, inp.end_t, inp.sids, 8); em1.steps.len }
-bench_make_flags(seed: int) -> ParFoldFlags = ParFoldFlags(op: seed mod 9 + 1, policy: 0, carrier: 1, empty_returns_atom: true);
-probe_par_fold_flags_o1(flags: ParFoldFlags) -> int = par_fold_flags_encode(flags);
+p_ch(inp: ChainBenchIn) -> int { (em1, _, _) = em_chain_steps_capped(inp.em, 0, inp.end_t, inp.sids, 8); em1.steps.len }
+mk_fl(seed: int) -> ParFoldFlags = ParFoldFlags(op: seed mod 9 + 1, policy: 0, carrier: 1, empty_returns_atom: true);
+p_fl(flags: ParFoldFlags) -> int = par_fold_flags_encode(flags);
+struct VarSortIn { ids: [int], vals: [int] }
+mk_vs(n: int) -> VarSortIn { st = loop i { initial .ids: [int] = []; initial .vals: [int] = []; while i < n; ids' = ids.push(n - i); vals' = vals.push(i); }; VarSortIn(ids: st.ids, vals: st.vals) }
+p_vs(inp: VarSortIn) -> int = em_new(eg_new(), [], Map(), cert_emit_config_default() with { var_sort_ids = inp.ids, var_sort_vals = inp.vals }).var_sort_ids.len;
 main() -> int { 1 }
 "#;
 
@@ -303,10 +324,12 @@ main() -> int { 1 }
 fn scaling_resolve_delta_sync_linear_and_o1_expect_zero() -> BenchRes {
     let fns = [
         "bench_build_src",
-        "probe_scan_idents",
-        "bench_build_iface",
-        "probe_iface_roundtrip",
-        "probe_iface_o1_lookup",
+        "p_scan",
+        "mk_sp",
+        "p_sp",
+        "mk_if",
+        "p_if",
+        "p_o1",
     ];
     let sh = CompiledProbe::compile(
         "resolve_delta",
@@ -315,126 +338,89 @@ fn scaling_resolve_delta_sync_linear_and_o1_expect_zero() -> BenchRes {
         &fns,
     )?;
     let mut rt = RtContext::default();
-    let s_src = sh.call_owned(&mut rt, "bench_build_src", &[&OwnedWord::int(64)])?;
-    let l_src = sh.call_owned(&mut rt, "bench_build_src", &[&OwnedWord::int(512)])?;
-    run_lin(
+    run_cases(
         &sh,
         &mut rt,
-        "resolve_prelude_scan_64_to_512",
-        "probe_scan_idents",
-        64,
-        [&[&s_src][..], &[&l_src][..]],
+        &[
+            Case("res_scan", "bench_build_src", "p_scan", 64, true),
+            Case("res_spell_rev", "mk_sp", "p_sp", 64, false),
+        ],
     )?;
-    let s_if = sh.call_owned(&mut rt, "bench_build_iface", &[&OwnedWord::int(32)])?;
-    let l_if = sh.call_owned(&mut rt, "bench_build_iface", &[&OwnedWord::int(256)])?;
-    run_lin(
+    let (s_if, l_if) = build_pair(&sh, &mut rt, "mk_if", 32, 256)?;
+    run_scaled(
         &sh,
         &mut rt,
-        "resolve_prelude_iface_codec_32_to_256",
-        "probe_iface_roundtrip",
+        "res_iface",
+        "p_if",
         32,
         [&[&s_if][..], &[&l_if][..]],
+        true,
     )?;
     let k_s = kernel_to_word(&mut rt, &Value::Str("fn_100010".to_owned()))?;
     let k_l = kernel_to_word(&mut rt, &Value::Str("fn_100200".to_owned()))?;
-    let rep_o1 = measure_pair(
+    let r = measure_pair(
         &sh,
         &mut rt,
-        "resolve_prelude_iface_lookup_logn_32_to_256",
-        "probe_iface_o1_lookup",
+        "res_o1",
+        "p_o1",
         32,
         [&[&s_if, &k_s][..], &[&l_if, &k_l][..]],
     )?;
-    rep_o1.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
-    release_all(&mut rt, vec![s_src, l_src, s_if, l_if, k_s, k_l])
+    r.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
+    release_all(&mut rt, vec![s_if, l_if, k_s, k_l])
 }
 
 #[test]
 fn scaling_verify_delta_sync_uf_and_omega_linear() -> BenchRes {
     let fns = [
-        "bench_build_uf_chain",
-        "probe_uf_secret_prop",
-        "bench_build_omega",
-        "probe_omega_witness",
+        "mk_uf", "p_uf", "mk_om", "p_om", "mk_tm", "p_tm", "mk_cf", "p_cf",
     ];
-    let sh = CompiledProbe::compile(
-        "verify_delta",
-        &["verify", "zir", "span", "hash", "ds", "intern", "num"],
-        VERIFY_SCALE_GLUE,
-        &fns,
-    )?;
+    let pkgs = ["verify", "zir", "span", "hash", "ds", "intern", "num"];
+    let sh = CompiledProbe::compile("verify_delta", &pkgs, VERIFY_SCALE_GLUE, &fns)?;
     let mut rt = RtContext::default();
-    let s_uf = sh.call_owned(&mut rt, "bench_build_uf_chain", &[&OwnedWord::int(64)])?;
-    let l_uf = sh.call_owned(&mut rt, "bench_build_uf_chain", &[&OwnedWord::int(512)])?;
-    run_lin(
+    run_cases(
         &sh,
         &mut rt,
-        "verify_egraph_uf_secret_prop_64_to_512",
-        "probe_uf_secret_prop",
-        64,
-        [&[&s_uf][..], &[&l_uf][..]],
-    )?;
-    let s_om = sh.call_owned(&mut rt, "bench_build_omega", &[&OwnedWord::int(32)])?;
-    let l_om = sh.call_owned(&mut rt, "bench_build_omega", &[&OwnedWord::int(256)])?;
-    run_lin(
-        &sh,
-        &mut rt,
-        "verify_omega_witness_indexed_32_to_256",
-        "probe_omega_witness",
-        32,
-        [&[&s_om][..], &[&l_om][..]],
-    )?;
-    release_all(&mut rt, vec![s_uf, l_uf, s_om, l_om])
+        &[
+            Case("ver_uf_secret", "mk_uf", "p_uf", 64, true),
+            Case("ver_omega_wit", "mk_om", "p_om", 32, true),
+            Case("ver_term_walk", "mk_tm", "p_tm", 32, false),
+            Case("ver_bucket_sites", "mk_cf", "p_cf", 64, false),
+        ],
+    )
 }
 
 #[test]
 fn scaling_opt_delta_sync_linear_and_o1_expect_zero() -> BenchRes {
     let fns = [
-        "bench_build_zir",
-        "probe_boundary_repr",
-        "bench_build_chain",
-        "probe_chain_chunked",
-        "bench_make_flags",
-        "probe_par_fold_flags_o1",
+        "mk_z", "p_br", "mk_ch", "p_ch", "mk_fl", "p_fl", "mk_vs", "p_vs",
     ];
     let pkgs = [
         "opt", "verify", "zir", "span", "hash", "ds", "intern", "num",
     ];
     let sh = CompiledProbe::compile("opt_delta", &pkgs, OPT_SCALE_GLUE, &fns)?;
     let mut rt = RtContext::default();
-    let s_z = sh.call_owned(&mut rt, "bench_build_zir", &[&OwnedWord::int(64)])?;
-    let l_z = sh.call_owned(&mut rt, "bench_build_zir", &[&OwnedWord::int(512)])?;
-    run_lin(
+    run_cases(
         &sh,
         &mut rt,
-        "opt_boundary_repr_64_to_512",
-        "probe_boundary_repr",
-        64,
-        [&[&s_z][..], &[&l_z][..]],
+        &[
+            Case("opt_boundary_repr", "mk_z", "p_br", 64, true),
+            Case("opt_chain_chunked", "mk_ch", "p_ch", 64, true),
+            Case("opt_var_sorts", "mk_vs", "p_vs", 64, false),
+        ],
     )?;
-    let s_ch = sh.call_owned(&mut rt, "bench_build_chain", &[&OwnedWord::int(64)])?;
-    let l_ch = sh.call_owned(&mut rt, "bench_build_chain", &[&OwnedWord::int(512)])?;
-    run_lin(
+    let (f_s, f_l) = build_pair(&sh, &mut rt, "mk_fl", 32, 256)?;
+    let r = measure_pair(
         &sh,
         &mut rt,
-        "opt_egraph_chain_chunked_64_to_512",
-        "probe_chain_chunked",
-        64,
-        [&[&s_ch][..], &[&l_ch][..]],
-    )?;
-    let f_s = sh.call_owned(&mut rt, "bench_make_flags", &[&OwnedWord::int(32)])?;
-    let f_l = sh.call_owned(&mut rt, "bench_make_flags", &[&OwnedWord::int(256)])?;
-    let rep_fl = measure_pair(
-        &sh,
-        &mut rt,
-        "opt_par_fold_flags_o1_32_to_256",
-        "probe_par_fold_flags_o1",
+        "opt_flags_o1",
+        "p_fl",
         32,
         [&[&f_s][..], &[&f_l][..]],
     )?;
-    rep_fl.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
-    rep_fl.assert_bytes(BytesExpectation::ExpectZero)?;
-    release_all(&mut rt, vec![s_z, l_z, s_ch, l_ch, f_s, f_l])
+    r.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+    r.assert_bytes(BytesExpectation::ExpectZero)?;
+    release_all(&mut rt, vec![f_s, f_l])
 }
 
 #[test]

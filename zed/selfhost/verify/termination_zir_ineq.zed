@@ -11,7 +11,7 @@ import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
 
 import ds.id.{fill_ints, set_int};
 
-import zir.arr.{get_int, slice_ints};
+import zir.arr.{get_int};
 
 import verify.termination.{OptIntVal};
 
@@ -86,12 +86,14 @@ type ValModel = #vmAffine(int)
 /// - [val]: tracked [ValModel] when [has] is `true`.
 struct OptValModel { has: bool, val: ValModel }
 
-/// One `(vid, model)` entry in a deterministic `ValueId -> ValModel` table.
+/// Deterministic `ValueId -> ValModel` map supporting `O(log n)` lookup and update.
+type ValModelMap = Map(int, ValModel);
+
+/// Creates an empty [ValModelMap].
 ///
-/// ## Fields
-/// - [vid]: SSA value identifier.
-/// - [model]: tracked [ValModel].
-struct ValModelEntry { vid: int, model: ValModel }
+/// ## Returns
+/// Fresh empty map.
+val_models_new() -> ValModelMap = Map();
 
 /// Materialized argument or return model attached to ZIR call sites and `Theta` updates.
 ///
@@ -252,55 +254,32 @@ coeff_map_add(map: [CoeffEntry], var: int, delta: int) -> [CoeffEntry] {
   }
 }
 
-/// Looks up [vid] in a `ValueId -> ValModel` table [models].
+/// Looks up [vid] in a `ValueId -> ValModel` map [models] in `O(log n)` time.
 ///
 /// ## Params
-/// - [models]: tracked value-model entries.
+/// - [models]: tracked value-model map.
 /// - [vid]: SSA value id.
 ///
 /// ## Returns
-/// [OptValModel] carrying the latest entry for [vid], or `has: false`.
-val_models_get(models: [ValModelEntry], vid: int) -> OptValModel {
+/// [OptValModel] carrying the model for [vid], or `has: false`.
+val_models_get(models: ValModelMap, vid: int) -> OptValModel {
   def_m: ValModel = #vmParam(0);
-  def_e = ValModelEntry(vid: -1, model: def_m);
-  st = loop i {
-    initial .found = false;
-    initial .val: ValModel = def_m;
-    while i < models.len;
-    e = models[i] else #outOfBounds -> def_e;
-    if e.vid == vid {
-      found' = true;
-      val' = e.model;
-    };
-  };
-  OptValModel(has: st.found, val: st.val)
+  match models.get(vid) {
+    #notFound -> OptValModel(has: false, val: def_m),
+    m -> OptValModel(has: true, val: m),
+  }
 }
 
-/// Inserts or updates `(vid, model)` in [models].
+/// Inserts or updates `(vid, model)` in [models] in `O(log n)` time.
 ///
 /// ## Params
-/// - [models]: existing entry array.
+/// - [models]: existing value-model map.
 /// - [vid]: SSA value id.
 /// - [model]: new [ValModel].
 ///
 /// ## Returns
-/// Updated entry array.
-val_models_insert(models: [ValModelEntry], vid: int, model: ValModel) -> [ValModelEntry] {
-  def_m: ValModel = #vmParam(0);
-  def_e = ValModelEntry(vid: -1, model: def_m);
-  pos = loop i {
-    initial .idx = -1;
-    while i < models.len && idx < 0;
-    e = models[i] else #outOfBounds -> def_e;
-    if e.vid == vid {
-      idx' = i;
-    };
-  }.idx;
-  entry = ValModelEntry(vid:, model:);
-  if pos >= 0 && pos < models.len { models.set(pos, entry) else #outOfBounds -> [] } else {
-    models.push(entry)
-  }
-}
+/// Updated [ValModelMap].
+val_models_insert(models: ValModelMap, vid: int, model: ValModel) -> ValModelMap = models.set(vid, model);
 
 /// Computes iterative postorder traversal of reachable DAG nodes starting at [root].
 ///
@@ -313,17 +292,15 @@ val_models_insert(models: [ValModelEntry], vid: int, model: ValModel) -> [ValMod
 local dag_postorder(arena: AffineArena, root: int) -> [int] {
   n = arena.nodes.len;
   def_e: AffineExpr = #aeConst(0);
+  empty_stk: [int] = [];
   loop {
     initial seen = bitset_with_capacity(n);
     initial .post: [int] = [];
     initial stk_id = [root];
     initial stk_exp = [0];
     while stk_id.len > 0;
-    top = stk_id.len - 1;
-    id = get_int(stk_id, top, 0);
-    exp = get_int(stk_exp, top, 0);
-    pop_id = slice_ints(stk_id, 0, top);
-    pop_exp = slice_ints(stk_exp, 0, top);
+    (pop_id, id) = stk_id.pop() else #empty -> (empty_stk, 0);
+    (pop_exp, exp) = stk_exp.pop() else #empty -> (empty_stk, 0);
     if exp != 0 {
       post' = post.push(id);
       stk_id' = pop_id;

@@ -70,7 +70,7 @@ extract_fusion_cert(step: RewriteStep, step_idx: int) -> #ok(FusionCert)
 /// - [after_hash]: Digest of [after].
 /// - [fusion]: Certified [FusionCert].
 /// - [step_idx]: Step index.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 /// - [check_before_rc]: `true` to also audit the RC plan of [before].
 ///
@@ -153,7 +153,7 @@ local make_report(fusion: FusionCert, replayed: ReplayedFusion) -> FusionAuditRe
 /// - [step]: The [RewriteStep].
 /// - [fusion]: Certified [FusionCert].
 /// - [step_idx]: Step index.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: [FuseCheckContext].
 ///
 /// ## Returns
@@ -208,7 +208,7 @@ zir_check(m: ZirModule) -> #ok | #err(FuseCheckError) = match validate_module(m)
 ///
 /// ## Params
 /// - [m]: Module to hash.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok(Digest)` or `#err(#invalidZir(e))`.
@@ -227,7 +227,7 @@ hash_of(m: ZirModule, interner: StringInterner) -> #ok(Digest)
 /// - [b]: Second module.
 /// - [b_want]: Expected digest of [b].
 /// - [b_err]: Error when [b] mismatches.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok(digest of b)` or the first `#err(FuseCheckError)`.

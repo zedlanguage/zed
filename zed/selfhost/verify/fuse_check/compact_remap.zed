@@ -261,7 +261,7 @@ local remap_one_keypath(batch: EditBatch, maps: CompactMaps, kp: ValueKeyPath) -
   }
 }
 
-/// Helper `remap_dynamic_spec_opt` synced from Rust implementation.
+/// Remaps a `DynamicPatchSpec`'s SSA `ValueId`s through [batch] and [maps], returning `#none` if dropped.
 local remap_dynamic_spec_opt(batch: EditBatch, maps: CompactMaps, spec: DynamicPatchSpec) -> #some(
   DynamicPatchSpec,
 )
@@ -287,7 +287,7 @@ local remap_dynamic_spec_opt(batch: EditBatch, maps: CompactMaps, spec: DynamicP
   },
 };
 
-/// Helper `push_remapped_patch` synced from Rust implementation.
+/// Appends [pl] to [acc] after remapping any dynamic delta SSA references through [batch] and [maps].
 local push_remapped_patch(
   acc: [PatchPlan],
   pl: PatchPlan,
@@ -301,7 +301,7 @@ local push_remapped_patch(
   },
 };
 
-/// Helper `push_remapped_splice` synced from Rust implementation.
+/// Appends [sp] to [acc] after remapping any dynamic splice delta SSA references via [batch] and [maps].
 local push_remapped_splice(
   acc: [SplicePlan],
   sp: SplicePlan,
@@ -315,7 +315,7 @@ local push_remapped_splice(
   },
 };
 
-/// Helper `copy_attached_plans_local` synced from Rust implementation.
+/// Copies and remaps all attached stream, theta, patch, and splice plans into compacted module [out].
 local copy_attached_plans_local(
   m: ZirModule,
   batch: EditBatch,

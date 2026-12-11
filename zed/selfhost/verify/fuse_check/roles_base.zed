@@ -21,7 +21,7 @@ import zir.ir_ops.{NodeKind, PrimOp};
 /// Tests whether [init]'s edge fact carries `AliasClass::Unique`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [init]: Initial accumulator `ValueId`.
 ///
 /// ## Returns
@@ -45,7 +45,7 @@ kind_is_prim(k: NodeKind, p: PrimOp) -> bool = match k { #prim(q) -> zir_prim_eq
 /// Returns the producer node of [v] with its kind, or `#none`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [v]: Queried `ValueId`.
 ///
@@ -65,7 +65,7 @@ producer_kind(m: ZirModule, idx: VerifyIndex, v: int) -> #some((int, NodeKind)) 
 /// Tests whether [v] is produced by a zero-input `#arrayMake`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [v]: Queried `ValueId`.
 ///
@@ -82,7 +82,7 @@ is_empty_array_make(m: ZirModule, idx: VerifyIndex, v: int) -> bool = match prod
 /// Tests whether [v] is produced by a zero-input `#mapMake`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [v]: Queried `ValueId`.
 ///
@@ -99,7 +99,7 @@ is_empty_map_make(m: ZirModule, idx: VerifyIndex, v: int) -> bool = match produc
 /// Tests whether [v] is produced by a node whose kind satisfies `is_push`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [v]: Queried `ValueId`.
 ///

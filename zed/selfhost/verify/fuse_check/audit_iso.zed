@@ -31,8 +31,8 @@ import zir.remap.{NodeRemapInfo};
 /// Read-only inputs of one isomorphism check (the immutable half of Rust `IsoState`).
 ///
 /// ## Fields
-/// - [b]: `before` [ZirModule].
-/// - [a]: `after` [ZirModule].
+/// - [b]: `before` `ZirModule`.
+/// - [a]: `after` `ZirModule`.
 /// - [b_remaps]: `NodeId -> remap index` for [b] (`-1` when absent).
 /// - [a_remaps]: `NodeId -> remap index` for [a] (`-1` when absent).
 /// - [b_kps]: `ValueId -> keypath index` for [b] (`-1` when absent).
@@ -83,8 +83,8 @@ local val_matches(cx: IsoCtx, st: IsoState, bv: int, av: int) -> IsoStep = match
 /// ## Params
 /// - [cx]: Read-only [IsoCtx].
 /// - [st]: Current [IsoState].
-/// - [b_steps]: `before` [KeyStep]s.
-/// - [a_steps]: `after` [KeyStep]s.
+/// - [b_steps]: `before` `KeyStep`s.
+/// - [a_steps]: `after` `KeyStep`s.
 ///
 /// ## Returns
 /// [IsoStep] with `ok == false` on the first differing step.
@@ -273,8 +273,8 @@ local check_region(cx: IsoCtx, st: IsoState, br_id: int, ar_id: int) -> IsoStep 
 /// Mirrors `audit_iso.rs::regions_isomorphic`: FIFO region traversal maps dominating values before use.
 ///
 /// ## Params
-/// - [b]: `before` [ZirModule].
-/// - [a]: `after` [ZirModule].
+/// - [b]: `before` `ZirModule`.
+/// - [a]: `after` `ZirModule`.
 /// - [b_root]: `before` root `RegionId`.
 /// - [a_root]: `after` root `RegionId`.
 /// - [b_remaps]: `NodeId -> remap index` for [b] (`-1` when absent).

@@ -100,7 +100,7 @@ carrier_eq(a: Carrier, b: Carrier) -> bool = carrier_tag(a) == carrier_tag(b);
 /// Maps [ty] to its monoid [Carrier], or `#none` if unsupported.
 ///
 /// ## Params
-/// - [ty]: Static [ZirType].
+/// - [ty]: Static `ZirType`.
 ///
 /// ## Returns
 /// `#some(Carrier)` or `#none`.
@@ -171,7 +171,7 @@ local monoid_identity_and_prim(op: MonoidKind, carrier: Carrier) -> #some((Ident
   },
 };
 
-/// Classifies a `(op, carrier)` pair into a [ScanMonoid] and its canonical [PrimOp].
+/// Classifies a `(op, carrier)` pair into a [ScanMonoid] and its canonical `PrimOp`.
 ///
 /// Mirrors `monoid.rs::classify_monoid`.
 ///
@@ -206,7 +206,7 @@ classify_monoid(op: MonoidKind, carrier: Carrier) -> #some((ScanMonoid, PrimOp))
 /// Mirrors `monoid.rs::const_matches_identity` (including IEEE-754 `-0.0` for float `+`).
 ///
 /// ## Params
-/// - [val]: Constant literal [ConstVal].
+/// - [val]: Constant literal `ConstVal`.
 /// - [id_kind]: Required [IdentityKind].
 ///
 /// ## Returns

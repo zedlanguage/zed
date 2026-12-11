@@ -44,7 +44,7 @@ struct FuncDigests { before: int ->? Digest, after: int ->? Digest }
 /// - [before]: Module before the step.
 /// - [after]: Module after the step.
 /// - [touched]: Per-`FuncId` flag marking functions involved in the fusion.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok`, `#err(#uninvolvedTampering(func))`, or `#err(#invalidZir)` from hashing.
@@ -115,7 +115,7 @@ local func_isomorphic(
 /// ## Params
 /// - [before]: Module before the step.
 /// - [after]: Module after the step.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok(FuncDigests)` or `#err(#invalidZir)`.
@@ -145,7 +145,7 @@ local digest_at_eq(a: int ->? Digest, b: int ->? Digest, i: int) -> bool = match
 /// Returns the body region of a `Theta` node.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: `NodeId`.
 ///
 /// ## Returns
@@ -185,7 +185,7 @@ local contains_int(xs: [int], x: int) -> bool = loop i {
 /// - [replayed]: Independent [ReplayedFusion].
 /// - [replayed_hash]: Whole-module digest of the replay.
 /// - [after_hash]: Whole-module digest of [after].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok`, `#err(#invalidFusedNode)`, or `#err(#invalidZir)`.
@@ -241,7 +241,7 @@ check_fused_theta_identity_linear(
 /// - [replayed]: Independent [ReplayedFusion].
 /// - [declared_fused]: Declared fused `NodeId`.
 /// - [after_reg_hash]: Digest of the declared body in `after`.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok(true)` when the fast path accepts, `#ok(false)` otherwise, or `#err(#invalidZir)`.
@@ -372,7 +372,7 @@ local check_renumbered_fused_theta(
 /// Reports whether node [nid] lies in a touched function.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [reg_func]: `RegionId -> FuncId` map (`-1` when unowned).
 /// - [touched]: Per-`FuncId` involvement flags.
 /// - [nid]: `NodeId`.
@@ -391,7 +391,7 @@ local node_touched(m: ZirModule, reg_func: [int], touched: [bool], nid: int) -> 
 /// Mirrors `audit_hash::map_regions_to_funcs` in `O(R + V)`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// `RegionId -> FuncId` map, `-1` for regions reached from no function.
@@ -432,7 +432,7 @@ struct RegionBfs { owner: [int], q_rid: [int], q_fid: [int] }
 /// Claims every unclaimed child region of [nodes] for [fid] and queues it.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [nodes]: `NodeId`s of the region being visited.
 /// - [fid]: Owner of the visited region.
 /// - [st]: Current [RegionBfs].
@@ -459,7 +459,7 @@ local claim_children(m: ZirModule, nodes: [int], fid: int, st: RegionBfs) -> Reg
 /// Builds the `NodeId -> remap index` table of [m] (`-1` when a node has no remap).
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// Table of length `m.nodes.len`; a later remap of the same node overwrites an earlier one.
@@ -474,7 +474,7 @@ local index_remaps(m: ZirModule) -> [int] = loop i {
 /// Builds the `ValueId -> keypath index` table of [m] (`-1` when a value has no keypath).
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// Table of length `m.values.len`; a later keypath of the same value overwrites an earlier one.

@@ -54,13 +54,13 @@ import zir.validate.{validate_module};
 reuse_opt_cert_hash_tag() -> Utf8String = "zed.opt.reuse_cert.v1";
 
 /// Self-contained verifiable certificate binding `before_digest -> after_digest` to the verified
-/// [ReuseLoopPlan] digest and optional canonical binary bytes.
+/// `ReuseLoopPlan` digest and optional canonical binary bytes.
 ///
 /// ## Fields
-/// - [before_digest]: alpha-invariant BLAKE3 digest of the input [ZirModule].
-/// - [after_digest]: alpha-invariant BLAKE3 digest of the optimized [ZirModule].
-/// - [plan_digest]: alpha-invariant BLAKE3 digest of the verified [ReuseLoopPlan].
-/// - [plan_bytes]: optional canonical versioned binary encoding of [ReuseLoopPlan].
+/// - [before_digest]: alpha-invariant BLAKE3 digest of the input `ZirModule`.
+/// - [after_digest]: alpha-invariant BLAKE3 digest of the optimized `ZirModule`.
+/// - [plan_digest]: alpha-invariant BLAKE3 digest of the verified `ReuseLoopPlan`.
+/// - [plan_bytes]: optional canonical versioned binary encoding of `ReuseLoopPlan`.
 /// - [cert_digest]: framed `Domain::Zir` BLAKE3 commitment over `(before, after, plan_digest)`.
 struct ReuseOptCert {
   before_digest: Digest,
@@ -113,7 +113,7 @@ local type ReuseUnitRes = #ok | #err(ReuseCheckError);
 /// - [plan_digest]: digest of the verified reuse-loop plan.
 ///
 /// ## Returns
-/// Framed BLAKE3-256 commitment [Digest].
+/// Framed BLAKE3-256 commitment `Digest`.
 compute_reuse_opt_cert_digest(before_digest: Digest, after_digest: Digest, plan_digest: Digest) -> Digest {
   h0 = hasher_new(#zir).write_str(reuse_opt_cert_hash_tag());
   h1 = h0.write_bytes(before_digest.as_bytes);
@@ -121,7 +121,7 @@ compute_reuse_opt_cert_digest(before_digest: Digest, after_digest: Digest, plan_
   h2.write_bytes(plan_digest.as_bytes).finish
 }
 
-/// Tests structural equality of two [ReuseSitePlan] records field by field.
+/// Tests structural equality of two `ReuseSitePlan` records field by field.
 local reuse_site_eq(a: ReuseSitePlan, b: ReuseSitePlan) -> bool = a.region == b.region
   && a.from == b.from
   && a.target_node == b.target_node
@@ -133,7 +133,7 @@ local reuse_site_eq(a: ReuseSitePlan, b: ReuseSitePlan) -> bool = a.region == b.
   && a.composes_with_dismantle == b.composes_with_dismantle
   && a.respects_restitution == b.respects_restitution;
 
-/// Tests element-wise equality of two [ReuseSitePlan] arrays.
+/// Tests element-wise equality of two `ReuseSitePlan` arrays.
 local reuse_sites_eq(a: [ReuseSitePlan], b: [ReuseSitePlan]) -> bool {
   if a.len != b.len { false } else {
     loop i {
@@ -147,7 +147,7 @@ local reuse_sites_eq(a: [ReuseSitePlan], b: [ReuseSitePlan]) -> bool {
   }
 }
 
-/// Tests structural equality of two [TrmcLoweredFunc] witnesses field by field.
+/// Tests structural equality of two `TrmcLoweredFunc` witnesses field by field.
 local trmc_func_eq(a: TrmcLoweredFunc, b: TrmcLoweredFunc) -> bool = a.func == b.func
   && a.theta_node == b.theta_node
   && reuse_layout_key(a.constructor_layout) == reuse_layout_key(b.constructor_layout)
@@ -156,7 +156,7 @@ local trmc_func_eq(a: TrmcLoweredFunc, b: TrmcLoweredFunc) -> bool = a.func == b
   && trmc_hole_op_tag(a.write_hole_op) == trmc_hole_op_tag(b.write_hole_op)
   && a.abort_drop_safe == b.abort_drop_safe;
 
-/// Tests element-wise equality of two [TrmcLoweredFunc] arrays.
+/// Tests element-wise equality of two `TrmcLoweredFunc` arrays.
 local trmc_funcs_eq(a: [TrmcLoweredFunc], b: [TrmcLoweredFunc]) -> bool {
   if a.len != b.len { false } else {
     loop i {
@@ -170,12 +170,12 @@ local trmc_funcs_eq(a: [TrmcLoweredFunc], b: [TrmcLoweredFunc]) -> bool {
   }
 }
 
-/// Tests structural equality of two [FuncEscapeSummary] records field by field.
+/// Tests structural equality of two `FuncEscapeSummary` records field by field.
 local func_escape_eq(a: FuncEscapeSummary, b: FuncEscapeSummary) -> bool = a.func == b.func
   && a.param_count == b.param_count
   && a.nonescaping_fn_params == b.nonescaping_fn_params;
 
-/// Tests element-wise equality of two [FuncEscapeSummary] arrays.
+/// Tests element-wise equality of two `FuncEscapeSummary` arrays.
 local func_escapes_eq(a: [FuncEscapeSummary], b: [FuncEscapeSummary]) -> bool {
   if a.len != b.len { false } else {
     loop i {
@@ -196,14 +196,14 @@ local opt_int_eq(a: #none | #some(int), b: #none | #some(int)) -> bool = match (
   _ -> false,
 };
 
-/// Tests structural equality of two [FrameCallableSite] records field by field.
+/// Tests structural equality of two `FrameCallableSite` records field by field.
 local closure_site_eq(a: FrameCallableSite, b: FrameCallableSite) -> bool = a.region == b.region
   && a.lambda_node == b.lambda_node
   && a.lambda_value == b.lambda_value
   && closure_alloc_mode_tag(a.alloc_mode) == closure_alloc_mode_tag(b.alloc_mode)
   && opt_int_eq(a.refcount_sentinel, b.refcount_sentinel);
 
-/// Tests element-wise equality of two [FrameCallableSite] arrays.
+/// Tests element-wise equality of two `FrameCallableSite` arrays.
 local closure_sites_eq(a: [FrameCallableSite], b: [FrameCallableSite]) -> bool {
   if a.len != b.len { false } else {
     loop i {
@@ -217,7 +217,7 @@ local closure_sites_eq(a: [FrameCallableSite], b: [FrameCallableSite]) -> bool {
   }
 }
 
-/// Tests structural equality of two [ReuseLoopStats] summaries field by field.
+/// Tests structural equality of two `ReuseLoopStats` summaries field by field.
 local stats_eq(a: ReuseLoopStats, b: ReuseLoopStats) -> bool = a.total_reuse_sites == b.total_reuse_sites
   && a.theta_loop_reuses == b.theta_loop_reuses
   && a.recursive_func_reuses == b.recursive_func_reuses
@@ -228,7 +228,7 @@ local stats_eq(a: ReuseLoopStats, b: ReuseLoopStats) -> bool = a.total_reuse_sit
   && a.frame_callable_closures == b.frame_callable_closures
   && a.heap_rc_closures == b.heap_rc_closures;
 
-/// Tests exact structural equality of two [ReuseLoopPlan] values.
+/// Tests exact structural equality of two `ReuseLoopPlan` values.
 local reuse_loop_plan_eq(a: ReuseLoopPlan, b: ReuseLoopPlan) -> bool = reuse_sites_eq(
   a.reuse_sites,
   b.reuse_sites,
@@ -239,7 +239,7 @@ local reuse_loop_plan_eq(a: ReuseLoopPlan, b: ReuseLoopPlan) -> bool = reuse_sit
   && stats_eq(a.stats, b.stats)
   && digest_eq(a.digest, b.digest);
 
-/// Computes the alpha-invariant digest of [module], mapping [ZirError] into [ReuseCheckError].
+/// Computes the alpha-invariant digest of [module], mapping `ZirError` into [ReuseCheckError].
 local hash_mod(module: ZirModule, interner: StringInterner) -> ReuseDigestRes = match alpha_hash_module(
   module,
   interner,
@@ -352,7 +352,7 @@ local verify_embedded_plan_bytes(
 /// alone, including:
 /// 1. Structural validation and alpha-invariant BLAKE3 digest checks on [before] and [after],
 /// 2. Framed certificate commitment and optional binary `plan_bytes` round-trip equality,
-/// 3. Full fail-closed [verify_reuse_loop_plan] check on [after], and
+/// 3. Full fail-closed `verify_reuse_loop_plan` check on [after], and
 /// 4. Independent deterministic `(before -> after)` replay of TRMC lowering and Perceus `AliasClass`
 ///    writeback proving [after] cannot diverge from [before].
 ///

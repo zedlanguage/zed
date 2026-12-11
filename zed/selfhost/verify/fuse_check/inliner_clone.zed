@@ -42,7 +42,7 @@ struct CloneWork { src_rid: int, dst_rid: int, vmap: Map(int, int) }
 ///
 /// ## Fields
 /// - [batch]: Active [EditBatch].
-/// - [module]: Owning [ZirModule] being extended with cloned nodes and regions.
+/// - [module]: Owning `ZirModule` being extended with cloned nodes and regions.
 /// - [idx]: Read-only [VerifyIndex] over the original module.
 /// - [worklist]: Pending [CloneWork] queue for nested child regions.
 /// - [region_map]: Map from source `RegionId` to cloned `RegionId` (for `AliasClass::Region`).
@@ -61,11 +61,11 @@ struct CloneCtx {
 /// - [rid]: Newly created destination `RegionId`.
 struct QueuedRegion { ctx: CloneCtx, rid: int }
 
-/// Pair returning updated [CloneCtx] and a cloned [NodeKind].
+/// Pair returning updated [CloneCtx] and a cloned `NodeKind`.
 ///
 /// ## Fields
 /// - [ctx]: Updated [CloneCtx].
-/// - [kind]: Cloned [NodeKind] pointing to fresh child regions.
+/// - [kind]: Cloned `NodeKind` pointing to fresh child regions.
 struct ClonedKind { ctx: CloneCtx, kind: NodeKind }
 
 /// Pair returning updated [CloneCtx] and updated per-region value map after cloning one node.
@@ -75,11 +75,11 @@ struct ClonedKind { ctx: CloneCtx, kind: NodeKind }
 /// - [val_map]: Updated source-to-destination `ValueId` map.
 struct ClonedNode { ctx: CloneCtx, val_map: Map(int, int) }
 
-/// Pair returning updated [CloneCtx] and a cloned region-pool [IdSpan].
+/// Pair returning updated [CloneCtx] and a cloned region-pool `IdSpan`.
 ///
 /// ## Fields
 /// - [ctx]: Updated [CloneCtx].
-/// - [span]: Allocated [IdSpan] inside `ctx.module.region_pool`.
+/// - [span]: Allocated `IdSpan` inside `ctx.module.region_pool`.
 struct ClonedSpan { ctx: CloneCtx, span: IdSpan }
 
 /// Looks up [v] in [val_map], falling back to `edit_batch_resolve(batch, v)`.
@@ -98,7 +98,7 @@ clone_map_or_resolve(val_map: Map(int, int), batch: EditBatch, v: int) -> int {
   if mapped >= 0 then mapped else edit_batch_resolve(batch, v)
 }
 
-/// Clones the [EdgeFact] of [v], rewriting `AliasClass::Region(old_r)` through `region_map`.
+/// Clones the `EdgeFact` of [v], rewriting `AliasClass::Region(old_r)` through `region_map`.
 ///
 /// Mirrors `CloneCtx::remap_fact`.
 ///
@@ -107,7 +107,7 @@ clone_map_or_resolve(val_map: Map(int, int), batch: EditBatch, v: int) -> int {
 /// - [v]: Source `ValueId`.
 ///
 /// ## Returns
-/// Remapped [EdgeFact].
+/// Remapped `EdgeFact`.
 local remap_fact(ctx: CloneCtx, v: int) -> EdgeFact = if v < 0 || v >= ctx.module.edge_facts.len {
   edge_fact_unknown()
 } else {
@@ -137,7 +137,7 @@ local remap_fact(ctx: CloneCtx, v: int) -> EdgeFact = if v < 0 || v >= ctx.modul
 /// ## Params
 /// - [ctx]: Active [CloneCtx].
 /// - [src_rid]: Source `RegionId`.
-/// - [kind]: Structural [RegionKind] of the child region.
+/// - [kind]: Structural `RegionKind` of the child region.
 /// - [outer_map]: Value mapping active in the enclosing region.
 ///
 /// ## Returns
@@ -185,16 +185,16 @@ local queue_child_clone(
   QueuedRegion(ctx: ctx1, rid: created.rid)
 }
 
-/// Clones a region-pool [IdSpan] (`#gamma`, `#parBool`, `#parFork`, `#dagSchedule`).
+/// Clones a region-pool `IdSpan` (`#gamma`, `#parBool`, `#parFork`, `#dagSchedule`).
 ///
 /// ## Params
 /// - [ctx]: Active [CloneCtx].
-/// - [branches]: Source pool [IdSpan].
-/// - [child_kind]: [RegionKind] assigned to each cloned child region.
+/// - [branches]: Source pool `IdSpan`.
+/// - [child_kind]: `RegionKind` assigned to each cloned child region.
 /// - [val_map]: Current value mapping.
 ///
 /// ## Returns
-/// [ClonedSpan] carrying updated [CloneCtx] and new pool [IdSpan].
+/// [ClonedSpan] carrying updated [CloneCtx] and new pool `IdSpan`.
 local clone_region_span(
   ctx: CloneCtx,
   branches: IdSpan,
@@ -229,7 +229,7 @@ local clone_region_span(
 /// ## Params
 /// - [ctx]: Active [CloneCtx].
 /// - [body]: Source guarded body `RegionId`.
-/// - [arms_span]: Source [ElseArm] pool [IdSpan].
+/// - [arms_span]: Source `ElseArm` pool `IdSpan`.
 /// - [def_arm]: Optional default handler `RegionId`.
 /// - [val_map]: Current value mapping.
 ///
@@ -271,18 +271,18 @@ local clone_else_handle_kind(
   }
 }
 
-/// Clones a [NodeKind], queuing all nested child regions on `ctx.worklist`.
+/// Clones a `NodeKind`, queuing all nested child regions on `ctx.worklist`.
 ///
 /// Mirrors `CloneCtx::prepare_cloned_kind` and additionally covers `#parBool`, `#parFork`, and
 /// `#dagSchedule`.
 ///
 /// ## Params
 /// - [ctx]: Active [CloneCtx].
-/// - [kind]: Source [NodeKind].
+/// - [kind]: Source `NodeKind`.
 /// - [val_map]: Current value mapping.
 ///
 /// ## Returns
-/// [ClonedKind] carrying updated [CloneCtx] and remapped [NodeKind].
+/// [ClonedKind] carrying updated [CloneCtx] and remapped `NodeKind`.
 local prepare_cloned_kind(ctx: CloneCtx, kind: NodeKind, val_map: Map(int, int)) -> ClonedKind = match kind {
   #lambda(body, pc, rc) -> {
     q = queue_child_clone(ctx, body, #lambda, val_map);

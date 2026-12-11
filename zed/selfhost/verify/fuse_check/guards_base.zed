@@ -19,10 +19,10 @@ import zir.ir.{Region, ZirModule};
 
 import zir.remap.{NodeRemapInfo, zir_cert_is_affine, zir_cert_is_layout_preserving_bijection};
 
-/// Returns the static atom [SymId] if [vid] is produced by `#const(#atom)` or `#atomWrap`.
+/// Returns the static atom `SymId` if [vid] is produced by `#const(#atom)` or `#atomWrap`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [core]: Precomputed [VerifyIndexCore].
 /// - [vid]: Target `ValueId`.
 ///
@@ -46,7 +46,7 @@ static_failure_atom_core(m: ZirModule, core: VerifyIndexCore, vid: int) -> #some
 /// Returns the signed 64-bit integer payload of [vid] if it is a `#const(#int)` fitting `i64`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [core]: Precomputed [VerifyIndexCore].
 /// - [vid]: Target `ValueId`.
 ///
@@ -64,7 +64,7 @@ const_i64_val_core(m: ZirModule, core: VerifyIndexCore, vid: int) -> #some(int) 
 /// Returns `true` iff [vid] is statically proved `>= 1` via sound domain bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -74,7 +74,7 @@ proved_positive_int_val(m: ZirModule, vid: int) -> bool = proved_positive_int_va
 /// Returns `true` iff [vid] is statically proved nonzero via sound domain bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -87,7 +87,7 @@ proved_nonzero_int_val(m: ZirModule, vid: int) -> bool = match proved_nonzero_in
 /// Returns the body `RegionId` if [val] is produced by a `#lambda` node.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [core]: Precomputed [VerifyIndexCore].
 /// - [val]: Target `ValueId`.
 ///
@@ -105,7 +105,7 @@ lambda_body_of_core(m: ZirModule, core: VerifyIndexCore, val: int) -> #some(int)
 /// Returns `(param_count, result_count)` if [val] is produced by a `#lambda` node.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [core]: Precomputed [VerifyIndexCore].
 /// - [val]: Target `ValueId`.
 ///
@@ -123,10 +123,10 @@ lambda_arity_core(m: ZirModule, core: VerifyIndexCore, val: int) -> #some((int, 
 /// Resolves a same-region `#loadParam(index)` alias back to its entry parameter `ValueId`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [core]: Precomputed [VerifyIndexCore].
 /// - [reg_id]: Region identifier owning [reg].
-/// - [reg]: Owning [Region].
+/// - [reg]: Owning `Region`.
 /// - [v]: Candidate `ValueId`.
 ///
 /// ## Returns
@@ -195,6 +195,6 @@ remap_is_layout_bijection(info: NodeRemapInfo) -> bool = !remap_may_collide(info
 /// - [info]: Remap annotation record.
 ///
 /// ## Returns
-/// `true` iff [remap_is_layout_bijection] holds and [zir_cert_is_affine] holds.
+/// `true` iff [remap_is_layout_bijection] holds and `zir_cert_is_affine` holds.
 remap_is_affine_layout_bijection(info: NodeRemapInfo) -> bool = remap_is_layout_bijection(info)
   && match info.cert { #some(c) -> zir_cert_is_affine(c), #none -> false };

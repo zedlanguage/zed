@@ -22,7 +22,7 @@ import zir.ir_ops.{NodeKind, PrimOp};
 /// Returns node [nid] of [m], or `#none` when it is out of bounds (the Rust `module.nodes.get(nid)`).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
 ///
 /// ## Returns
@@ -33,32 +33,32 @@ node_opt(m: ZirModule, nid: int) -> #some(Node) | #none = if nid < 0 || nid >= m
   #some(n)
 };
 
-/// Returns the [EdgeFact] of [v], or the default unknown fact (the Rust
+/// Returns the `EdgeFact` of [v], or the default unknown fact (the Rust
 /// `edge_fact(v).cloned().unwrap_or_default()`).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [v]: Candidate `ValueId`.
 ///
 /// ## Returns
-/// The stored [EdgeFact], or [edge_fact_unknown] when [v] is out of bounds.
+/// The stored `EdgeFact`, or `edge_fact_unknown` when [v] is out of bounds.
 fact_at(m: ZirModule, v: int) -> EdgeFact = m.edge_facts[v] else #outOfBounds -> edge_fact_unknown();
 
 /// Returns the type of [v], or `#unknown` when [v] is out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [v]: Candidate `ValueId`.
 ///
 /// ## Returns
-/// The [ZirType] carried by the fact of [v].
+/// The `ZirType` carried by the fact of [v].
 type_at(m: ZirModule, v: int) -> ZirType = fact_at(m, v).ty;
 
 /// Returns `true` iff [kind] is `#prim(op)` (the Rust `matches!(kind, NodeKind::Prim(op))`).
 ///
 /// ## Params
-/// - [kind]: Candidate [NodeKind].
-/// - [op]: Expected [PrimOp].
+/// - [kind]: Candidate `NodeKind`.
+/// - [op]: Expected `PrimOp`.
 ///
 /// ## Returns
 /// `true` on an exact primitive match.
@@ -67,9 +67,9 @@ kind_is_prim(kind: NodeKind, op: PrimOp) -> bool = match kind { #prim(p) -> prim
 /// Returns `true` iff node [nid] exists and is `#prim(op)`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
-/// - [op]: Expected [PrimOp].
+/// - [op]: Expected `PrimOp`.
 ///
 /// ## Returns
 /// `true` on an exact primitive match.
@@ -81,7 +81,7 @@ node_is_prim(m: ZirModule, nid: int, op: PrimOp) -> bool = match node_opt(m, nid
 /// Returns the region of node [nid], or `-1` when it is out of bounds.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
 ///
 /// ## Returns
@@ -108,7 +108,7 @@ arity_is(arity: #some((int, int)) | #none, params: int, results: int) -> bool = 
 /// Returns region [rid] of [m], or `#none` when it is out of bounds (the Rust `module.regions.get(rid)`).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Candidate `RegionId`.
 ///
 /// ## Returns
@@ -124,9 +124,9 @@ region_opt(m: ZirModule, rid: int) -> #some(Region) | #none = if rid < 0 || rid 
 /// Returns the inputs of [nid] when it is `#prim(op)`, or `#none` (the Rust `group_b1::prim_inputs`).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
-/// - [op]: Expected [PrimOp].
+/// - [op]: Expected `PrimOp`.
 ///
 /// ## Returns
 /// `#some(inputs)` or `#none`.
@@ -137,9 +137,9 @@ prim_inputs(m: ZirModule, nid: int, op: PrimOp) -> #some([int]) | #none = if nod
 /// Returns `true` iff [nid] is `#prim(op)` with exactly the inputs [expected].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
-/// - [op]: Expected [PrimOp].
+/// - [op]: Expected `PrimOp`.
 /// - [expected]: Expected input `ValueId`s.
 ///
 /// ## Returns
@@ -152,7 +152,7 @@ prim_inputs_are(m: ZirModule, nid: int, op: PrimOp, expected: [int]) -> bool = m
 /// Returns the first output of [nid], or `-1` when it has none (the Rust `group_b1::out0`).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
 ///
 /// ## Returns

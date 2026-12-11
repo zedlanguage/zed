@@ -49,29 +49,29 @@ struct ReplayBatch {
   alias_downgraded: bool,
 }
 
-/// Result pair returned when mutating both [ReplayBatch] and [ZirModule] together.
+/// Result pair returned when mutating both [ReplayBatch] and `ZirModule` together.
 ///
 /// ## Fields
 /// - [batch]: Updated [ReplayBatch].
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 struct BatchModOut { batch: ReplayBatch, module: ZirModule }
 
 /// Updates `xs[idx]` linearly at `RC=1` without retaining an alias on `#outOfBounds`.
 ///
 /// ## Params
-/// - [xs]: Owned [EdgeFact] array.
+/// - [xs]: Owned `EdgeFact` array.
 /// - [idx]: Target slot index.
-/// - [val]: Replacement [EdgeFact].
+/// - [val]: Replacement `EdgeFact`.
 ///
 /// ## Returns
-/// Updated [EdgeFact] array.
+/// Updated `EdgeFact` array.
 local set_edge_fact_slot(xs: [EdgeFact], idx: int, val: EdgeFact) -> [EdgeFact] = if idx >= 0
   && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
 
 /// Creates a fresh [ReplayBatch] guarded strictly to [matched_nodes].
 ///
 /// ## Params
-/// - [m]: Pre-step [ZirModule].
+/// - [m]: Pre-step `ZirModule`.
 /// - [matched_compact]: Ordered compact node IDs.
 /// - [matched_nodes]: Corresponding physical `NodeId`s.
 /// - [matched_ranks]: Corresponding per-region node ranks.
@@ -172,7 +172,7 @@ replay_batch_mark_dead(b: ReplayBatch, nid: int) -> ReplayBatch = if b.dead_node
 ///
 /// ## Params
 /// - [b]: Active [ReplayBatch].
-/// - [m]: Active [ZirModule].
+/// - [m]: Active `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns

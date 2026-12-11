@@ -106,7 +106,7 @@ struct TraceOrderReport {
   verified_stream_plans: int,
 }
 
-/// $O(1)$ zero-allocation lexicographic [VersionRank] strict precedence check.
+/// $O(1)$ zero-allocation lexicographic `VersionRank` strict precedence check.
 ///
 /// Returns `true` iff [src] strictly precedes [dst] in `(epoch, step)` order.
 ///

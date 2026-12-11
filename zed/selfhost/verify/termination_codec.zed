@@ -81,7 +81,7 @@ term_cert_hash_tag() -> Utf8String = "zed.verify.termination.cert.v1";
 /// - [cert]: termination certificate whose `scc` body is hashed.
 ///
 /// ## Returns
-/// 32-byte canonical [Digest].
+/// 32-byte canonical `Digest`.
 compute_termination_cert_digest(cert: TerminationCert) -> Digest {
   // Serialize only `cert.scc` into canonical bytes, then hash under Domain::Zir.
   w = write_scc(writer_new(), cert.scc);

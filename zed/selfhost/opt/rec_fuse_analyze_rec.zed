@@ -132,10 +132,10 @@ detect_trmc_list(m: ZirModule, idx: AnalyzeIdx, fid: FuncId) -> OptTrmcOpt {
   }
 }
 
-/// Helper `OptFoldGamma` synced from Rust implementation.
+/// Optional resolved fold `Gamma` parameter bundle (`xs`, base accumulator, recursive accumulator).
 local struct OptFoldGamma { has: bool, xs_fwd: ValueId, base_acc: ValueId, rec_acc: ValueId }
 
-/// Helper `resolve_opt_fold_gamma` synced from Rust implementation.
+/// Resolves forwarded collection and accumulator parameters across a fold `Gamma`'s base and recursive arms.
 local resolve_opt_fold_gamma(
   m: ZirModule,
   uc: [int],
@@ -305,7 +305,7 @@ detect_fold_consumer(m: ZirModule, idx: AnalyzeIdx, fid: FuncId) -> OptFoldOpt {
   }
 }
 
-/// Helper `OptStage2Gamma` synced from Rust implementation.
+/// Optional resolved stage-2 TRMC `Gamma` parameter bundle across base and recursive branches.
 local struct OptStage2Gamma {
   has: bool,
   xs_fwd: ValueId,
@@ -314,7 +314,7 @@ local struct OptStage2Gamma {
   tail_extra: [ValueId],
 }
 
-/// Helper `resolve_opt_stage2_gamma` synced from Rust implementation.
+/// Resolves forwarded stage-2 TRMC `Gamma` branch parameters across base and recursive arms.
 local resolve_opt_stage2_gamma(
   m: ZirModule,
   uc: [int],

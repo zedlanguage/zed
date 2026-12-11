@@ -17,7 +17,7 @@ import zir.ir.{ZirModule};
 
 import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
 
-/// Remaps a single [ValueKeyPath] attached to [old_vid] into extracted value coordinates.
+/// Remaps a single `ValueKeyPath` attached to [old_vid] into extracted value coordinates.
 ///
 /// Mirrors `incremental_extract.rs::copy_keypath`.
 ///
@@ -25,10 +25,10 @@ import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
 /// - [idx]: Source [ReplayIndex] carrying keypath provenance.
 /// - [old_vid]: Source `ValueId`.
 /// - [value_map]: Old-to-new `ValueId` map.
-/// - [acc]: Accumulated extracted [ValueKeyPath] list.
+/// - [acc]: Accumulated extracted `ValueKeyPath` list.
 ///
 /// ## Returns
-/// Updated [ValueKeyPath] list.
+/// Updated `ValueKeyPath` list.
 local copy_keypath(
   idx: ReplayIndex,
   old_vid: int,
@@ -92,18 +92,18 @@ local copy_keypath(
   },
 };
 
-/// Remaps all [ValueKeyPath] entries belonging to extracted values in [order].
+/// Remaps all `ValueKeyPath` entries belonging to extracted values in [order].
 ///
 /// Mirrors `incremental_extract.rs::populate_extracted_keypaths`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [idx]: Source [ReplayIndex] carrying `keypaths`.
 /// - [order]: BFS [ExtractedRegionEntry] list.
 /// - [value_map]: Old-to-new `ValueId` map.
 ///
 /// ## Returns
-/// Extracted [ValueKeyPath] list.
+/// Extracted `ValueKeyPath` list.
 populate_extracted_keypaths(
   m: ZirModule,
   idx: ReplayIndex,

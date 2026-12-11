@@ -117,7 +117,7 @@ local group_lookup_eligible(
     && debug_filter_allows(#lookupThroughGroup, spans, config)
 };
 
-/// Helper `type_may_contain_float` synced from Rust implementation.
+/// Iteratively checks whether static `ZirType` [ty] may contain `#f64`, `#f32`, or `#unknown`.
 local type_may_contain_float(ty: ZirType) -> bool {
   def_t: ZirType = #unit;
   def_f = ZirRecordField(field: sym_id(0), ty: #unit);

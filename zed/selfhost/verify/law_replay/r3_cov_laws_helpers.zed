@@ -70,10 +70,10 @@ import zir.remap.{
   zir_injectivity_catalog_version,
 };
 
-/// Builder state pairing a [ModuleBuilder] with a sticky success flag.
+/// Builder state pairing a `ModuleBuilder` with a sticky success flag.
 struct TestBuild { b: ModuleBuilder, ok: bool }
 
-/// Creates a fresh [TestBuild] with an empty [ModuleBuilder] and `ok = true`.
+/// Creates a fresh [TestBuild] with an empty `ModuleBuilder` and `ok = true`.
 tb_new() -> TestBuild = TestBuild(b: builder_new(), ok: true);
 
 /// Returns `EdgeFact::typed(#int)`.
@@ -115,13 +115,13 @@ f_fn(params: [ZirType], results: [ZirType]) -> EdgeFact = edge_fact_typed(#func(
 /// Returns [ef] with `alias` set to `#unique`.
 f_unique(ef: EdgeFact) -> EdgeFact = edge_fact_with_alias(ef, #unique);
 
-/// Returns an integer [EdgeFact] refined by closed or half-open interval `[lo..=hi]`.
+/// Returns an integer `EdgeFact` refined by closed or half-open interval `[lo..=hi]`.
 f_int_interval(lo: #none | #some(int), hi: #none | #some(int)) -> EdgeFact = edge_fact_with_domain(
   f_int(),
   DomainSummary(interval: IntInterval(lo:, hi:), congruence: #none, finite_set: #none, is_bottom: false),
 );
 
-/// Maps an array of [EdgeFact]s into unnamed [ParamSpec] entries.
+/// Maps an array of `EdgeFact`s into unnamed `ParamSpec` entries.
 local specs_from_facts(facts: [EdgeFact]) -> [ParamSpec] = loop i {
   initial .acc: [ParamSpec] = [];
   while i < facts.len;
@@ -275,10 +275,10 @@ tb_return(t: TestBuild, rid: int, vals: [int]) -> (TestBuild, int) = match build
   (b1, nid) -> (t with { b = b1 }, nid),
 };
 
-/// Finalizes [t] into its constructed [ZirModule].
+/// Finalizes [t] into its constructed `ZirModule`.
 tb_finish(t: TestBuild) -> ZirModule = builder_finish(t.b);
 
-/// Appends a bottom-up `#discard(false)` [NodeRemapInfo] entry for [nid] to [m].
+/// Appends a bottom-up `#discard(false)` `NodeRemapInfo` entry for [nid] to [m].
 push_discard_remap(m: ZirModule, nid: int) -> ZirModule = m with {
   remaps = m.remaps.push(
     NodeRemapInfo(
@@ -292,7 +292,7 @@ push_discard_remap(m: ZirModule, nid: int) -> ZirModule = m with {
   ),
 };
 
-/// Appends a `#repack` `#reindex` [NodeRemapInfo] entry for [nid] to [m].
+/// Appends a `#repack` `#reindex` `NodeRemapInfo` entry for [nid] to [m].
 push_reindex_remap(m: ZirModule, nid: int, has_val_fn: bool, cert: OptInjectivityCert) -> ZirModule = m with {
   remaps = m.remaps.push(
     NodeRemapInfo(
@@ -306,7 +306,7 @@ push_reindex_remap(m: ZirModule, nid: int, has_val_fn: bool, cert: OptInjectivit
   ),
 };
 
-/// Builds a bijective `#identity` [ZirInjectivityCert], optionally populated with its canonical digest.
+/// Builds a bijective `#identity` `ZirInjectivityCert`, optionally populated with its canonical digest.
 identity_cert(interner: StringInterner, hashed: bool) -> ZirInjectivityCert {
   raw = ZirInjectivityCert(
     catalog_version: zir_injectivity_catalog_version(),

@@ -175,7 +175,7 @@ local write_payload(w: Writer, cert: BilinearCert) -> Writer {
 /// - [cert]: bilinear certificate to hash.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 bilinear_cert_digest(cert: BilinearCert) -> Digest {
   // Serialize payload bytes identically to `encode_bilinear_cert` without the 11-byte header.
   payload = writer_into_bytes(write_payload(writer_new(), cert));

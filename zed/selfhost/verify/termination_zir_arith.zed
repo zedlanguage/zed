@@ -125,12 +125,14 @@ struct I64Bound { lo: int, hi: int, param_deps: [int] }
 /// - [val]: tracked `i64` bound when [has] is `true`.
 struct OptI64Bound { has: bool, val: I64Bound }
 
-/// One `(value_id, bound)` entry in a deterministic `ValueId -> I64Bound` map.
+/// Deterministic `ValueId -> I64Bound` map supporting `O(log n)` lookup and update.
+type I64BoundMap = Map(int, I64Bound);
+
+/// Creates an empty [I64BoundMap].
 ///
-/// ## Fields
-/// - [vid]: SSA value identifier.
-/// - [bound]: statically proved `i64` bound.
-struct ValI64BoundEntry { vid: int, bound: I64Bound }
+/// ## Returns
+/// Fresh empty map.
+i64_bounds_new() -> I64BoundMap = Map();
 
 /// Fallback extracting open or half-open interval endpoints from [dom].
 local fallback_open_interval(dom: DomainSummary) -> IntBoundPair {
@@ -314,51 +316,29 @@ is_non_alloc_scalar_arith(module: ZirModule, op: PrimOp, inputs: [int]) -> bool 
   },
 };
 
-/// Looks up [vid] in a flat `ValueId -> I64Bound` entry table [bounds].
+/// Looks up [vid] in `ValueId -> I64Bound` map [bounds] in `O(log n)` time.
 ///
 /// ## Params
-/// - [bounds]: tracked value-to-bound entries.
+/// - [bounds]: tracked value-to-bound map.
 /// - [vid]: SSA value id to query.
 ///
 /// ## Returns
-/// [OptI64Bound] containing the latest bound for [vid], or `has: false`.
-i64_bounds_get(bounds: [ValI64BoundEntry], vid: int) -> OptI64Bound {
+/// [OptI64Bound] containing the bound for [vid], or `has: false`.
+i64_bounds_get(bounds: I64BoundMap, vid: int) -> OptI64Bound {
   def_b = I64Bound(lo: 0, hi: 0, param_deps: []);
-  def_e = ValI64BoundEntry(vid: -1, bound: def_b);
-  st = loop i {
-    initial .found = false;
-    initial .val = def_b;
-    while i < bounds.len;
-    e = bounds[i] else #outOfBounds -> def_e;
-    if e.vid == vid {
-      found' = true;
-      val' = e.bound;
-    };
-  };
-  OptI64Bound(has: st.found, val: st.val)
+  match bounds.get(vid) {
+    #notFound -> OptI64Bound(has: false, val: def_b),
+    b -> OptI64Bound(has: true, val: b),
+  }
 }
 
-/// Inserts or updates `(vid, bound)` in [bounds].
+/// Inserts or updates `(vid, bound)` in [bounds] in `O(log n)` time.
 ///
 /// ## Params
-/// - [bounds]: existing entry array.
+/// - [bounds]: existing value-to-bound map.
 /// - [vid]: SSA value id.
 /// - [bound]: new [I64Bound].
 ///
 /// ## Returns
-/// Updated entry array.
-i64_bounds_insert(bounds: [ValI64BoundEntry], vid: int, bound: I64Bound) -> [ValI64BoundEntry] {
-  def_e = ValI64BoundEntry(vid: -1, bound: I64Bound(lo: 0, hi: 0, param_deps: []));
-  pos = loop i {
-    initial .idx = -1;
-    while i < bounds.len && idx < 0;
-    e = bounds[i] else #outOfBounds -> def_e;
-    if e.vid == vid {
-      idx' = i;
-    };
-  }.idx;
-  entry = ValI64BoundEntry(vid:, bound:);
-  if pos >= 0 && pos < bounds.len { bounds.set(pos, entry) else #outOfBounds -> [] } else {
-    bounds.push(entry)
-  }
-}
+/// Updated [I64BoundMap].
+i64_bounds_insert(bounds: I64BoundMap, vid: int, bound: I64Bound) -> I64BoundMap = bounds.set(vid, bound);

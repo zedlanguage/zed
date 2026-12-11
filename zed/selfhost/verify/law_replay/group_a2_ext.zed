@@ -196,7 +196,7 @@ local try_commute_discard_reindex(
 /// Mirrors `group_a2::match_discard_reindex`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [b]: Active [ReplayBatch].
 /// - [rid]: Region of [n_disc].
@@ -240,7 +240,7 @@ local match_discard_reindex(m: ZirModule, idx: ReplayIndex, b: ReplayBatch, rid:
 /// Checks the `Reindex` half of a Law 5 site.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [b]: Active [ReplayBatch].
 /// - [rid]: Region of [n_disc].
@@ -399,7 +399,7 @@ local emit_union_dist(
 /// Returns `true` iff [op] is a disjoint-union constructor (`ArrayConcat`, `SeqConcat`, `SetUnion`).
 ///
 /// ## Params
-/// - [op]: Candidate [PrimOp].
+/// - [op]: Candidate `PrimOp`.
 ///
 /// ## Returns
 /// `true` for a union constructor.
@@ -415,7 +415,7 @@ local is_union_op(op: PrimOp) -> bool = match op {
 /// Mirrors `group_a2::match_union_dist`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [b]: Active [ReplayBatch].
 /// - [rid]: Region of [nid].

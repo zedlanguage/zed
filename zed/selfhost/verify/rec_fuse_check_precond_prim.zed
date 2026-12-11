@@ -32,7 +32,7 @@ type OptFuncId = #none | #some(FuncId);
 /// Optional `NodeId` parameter.
 type OptNodeId = #none | #some(NodeId);
 
-/// Optional [ZirType] extracted from an edge fact.
+/// Optional `ZirType` extracted from an edge fact.
 local type OptZirType = #none | #some(ZirType);
 
 /// Returns the integer severity rank of [e] (`0 = totalPure`, `1 = mayFailPure`, `2 = impure`).
@@ -41,16 +41,16 @@ effect_rank(e: EffectKind) -> int = match e { #totalPure -> 0, #mayFailPure -> 1
 /// Returns the more severe of two [EffectKind] classifications.
 effect_max(a: EffectKind, b: EffectKind) -> EffectKind = if effect_rank(a) >= effect_rank(b) then a else b;
 
-/// Returns a sentinel [ValueDef] for out-of-bounds guards.
+/// Returns a sentinel `ValueDef` for out-of-bounds guards.
 value_def_empty() -> ValueDef = ValueDef(region: -1, origin: #regionParam(-1, -1), name: #none);
 
-/// Returns the static [ZirType] of value [v] in [m], or `#none` when missing.
+/// Returns the static `ZirType` of value [v] in [m], or `#none` when missing.
 local val_type(m: ZirModule, v: ValueId) -> OptZirType = match zir_edge_fact(m, v) {
   #some(ef) -> #some(ef.ty),
   #none -> #none,
 };
 
-/// Returns the static [ZirType] of `ins[idx]`, or `#none` when missing.
+/// Returns the static `ZirType` of `ins[idx]`, or `#none` when missing.
 local input_type(m: ZirModule, ins: [ValueId], idx: int) -> OptZirType {
   if idx < 0 || idx >= ins.len { #none } else { val_type(m, get_int(ins, idx, -1)) }
 }

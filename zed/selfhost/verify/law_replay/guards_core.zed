@@ -75,7 +75,7 @@ decode_join3_flags(raw: int) -> Join3Flags = Join3Flags(
 /// Mirrors `monoid.rs::const_i64`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [vid]: Candidate `ValueId`.
 ///
@@ -100,20 +100,20 @@ const_i64(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(int) | #none = matc
 /// - [interner]: Symbol interner resolving `#tagged` and `#uniqueField` symbols to text.
 ///
 /// ## Returns
-/// Canonical 32-byte BLAKE3-256 [Digest].
+/// Canonical 32-byte BLAKE3-256 `Digest`.
 alpha_hash_cert(cert: ZirInjectivityCert, interner: StringInterner) -> Digest = hash_cert_canonical(
   cert,
   interner,
 );
 
-/// Combines two [ZirEdgeInvertibility] tiers for sequential composition $r_2 \circ r_1$.
+/// Combines two `ZirEdgeInvertibility` tiers for sequential composition $r_2 \circ r_1$.
 ///
 /// ## Params
 /// - [a]: First edge invertibility tier.
 /// - [b]: Second edge invertibility tier.
 ///
 /// ## Returns
-/// Composed [ZirEdgeInvertibility].
+/// Composed `ZirEdgeInvertibility`.
 local compose_invertibility(
   a: ZirEdgeInvertibility,
   b: ZirEdgeInvertibility,
@@ -126,7 +126,7 @@ local compose_invertibility(
   _ -> #backlinked,
 };
 
-/// Composes two verified [ZirInjectivityCert] witnesses for $r_2 \circ r_1$.
+/// Composes two verified `ZirInjectivityCert` witnesses for $r_2 \circ r_1$.
 ///
 /// Mirrors `guards.rs::compose_certs`: two `#monotoneIntAffine` details compose to one Entry-5 affine map;
 /// any other pair keeps the outer entry and detail and nests both inputs as sub-witnesses. The canonical
@@ -169,7 +169,7 @@ compose_certs(
   _ -> #none,
 };
 
-/// Pushes all [ZirType] elements of [elems] onto [stack].
+/// Pushes all `ZirType` elements of [elems] onto [stack].
 ///
 /// ## Params
 /// - [stack]: Active worklist stack.
@@ -187,7 +187,7 @@ local push_types(stack: [ZirType], elems: [ZirType]) -> [ZirType] = loop i {
 /// Iteratively returns `true` iff [ty] contains or is an IEEE float (`#f64`/`#f32`).
 ///
 /// ## Params
-/// - [ty]: Candidate [ZirType].
+/// - [ty]: Candidate `ZirType`.
 ///
 /// ## Returns
 /// `true` iff any reachable component type is `#f64` or `#f32`.
@@ -246,7 +246,7 @@ is_float_type(ty: ZirType) -> bool = loop {
 /// Iteratively returns `true` iff [ty] may hold a bare or payloaded failure atom.
 ///
 /// ## Params
-/// - [ty]: Candidate [ZirType].
+/// - [ty]: Candidate `ZirType`.
 ///
 /// ## Returns
 /// `true` iff [ty] is `#unknown`, `#atom(_)`, or a `#union` admitting one.
@@ -282,10 +282,10 @@ type_admits_atom(ty: ZirType) -> bool = loop {
   found
 };
 
-/// Returns the static atom [SymId] if [vid] is produced by `#const(#atom)` or `#atomWrap`.
+/// Returns the static atom `SymId` if [vid] is produced by `#const(#atom)` or `#atomWrap`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [vid]: Target `ValueId`.
 ///
@@ -309,7 +309,7 @@ static_failure_atom(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(SymId)
 /// Returns the body `RegionId` when [val] is produced by a `#lambda` node.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [val]: Candidate closure `ValueId`.
 ///
@@ -329,7 +329,7 @@ lambda_body_of(m: ZirModule, idx: ReplayIndex, val: int) -> #some(int) | #none =
 /// Returns `(param_count, result_count)` when [val] is produced by a `#lambda` node.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [val]: Candidate closure `ValueId`.
 ///

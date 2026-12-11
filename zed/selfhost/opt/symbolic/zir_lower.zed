@@ -101,7 +101,7 @@ import zir.ir_ops.{ConstVal, PrimOp};
 /// Hard upper bound on indexed parameter table width during ZIR lowering (`65536`).
 max_zir_params() -> int = 65536;
 
-/// Helper `ZirLowerMathOutcome` synced from Rust implementation.
+/// Result of [to_zir_region_with_math] pairing the lowered `ZirModule`, external math pairs, and refusal.
 struct ZirLowerMathOutcome { module: ZirModule, extern_map: [MathExternPair], refusal: SymRefusal }
 
 /// Outcome of [to_zir_region] lowering a symbolic expression into a `ZirModule`.
@@ -408,7 +408,7 @@ local emit_lowered_body(
   }
 }
 
-/// Helper `to_zir_region_with_math` synced from Rust implementation.
+/// Lowers symbolic expression [root] into a single-function `ZirModule`, emitting wrappers for [math] ops.
 to_zir_region_with_math(
   arena: SymArena,
   root: int,

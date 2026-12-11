@@ -44,10 +44,10 @@ type SpecFrame = #sfRegion(RegionId)
 /// Result of inspecting one inner node or region inside a speculative arm.
 local type SpecNodeStep = #snOk([SpecFrame]) | #snErr(ParForkVerifyError);
 
-/// Returns a fallback empty [Region].
+/// Returns a fallback empty `Region`.
 local def_region() -> Region = Region(kind: #parForkBranch, params: [], nodes: [], results: []);
 
-/// Returns a fallback empty [Node].
+/// Returns a fallback empty `Node`.
 local def_node() -> Node = Node(
   region: 0,
   kind: #returnNode,
@@ -55,7 +55,7 @@ local def_node() -> Node = Node(
   outputs: IdSpan(start: 0, len: 0),
 );
 
-/// Returns a fallback empty [FuncDef].
+/// Returns a fallback empty `FuncDef`.
 local def_func() -> FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
 
 /// Pushes a slice of region ids as `#sfRegion` frames onto [stk].

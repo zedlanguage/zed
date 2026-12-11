@@ -68,7 +68,7 @@ layout_flags_merge(lhs: LayoutFlags, rhs: LayoutFlags) -> LayoutFlags = LayoutFl
   linear_stride_eligible: lhs.linear_stride_eligible && rhs.linear_stride_eligible,
 );
 
-/// Evaluates §4.3 `is_affine` layout flags for one `Reindex` [NodeRemapInfo].
+/// Evaluates §4.3 `is_affine` layout flags for one `Reindex` `NodeRemapInfo`.
 ///
 /// Mirrors `guards_algebra::remap_layout_flags`.
 ///
@@ -94,7 +94,7 @@ remap_layout_flags(info: NodeRemapInfo) -> LayoutFlags {
 /// plus an `#identity` or positive-slope `#monotoneIntAffine` certificate detail.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [src]: Source collection `ValueId`.
 /// - [info]: Remap annotation record.
 ///
@@ -125,7 +125,7 @@ local strict_scan_float_msg() -> Utf8String {
 /// Checks whether [vid] has an edge fact whose type contains an IEEE float.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -141,10 +141,10 @@ local value_has_float_type(m: ZirModule, vid: int) -> bool = if vid >= 0 && vid 
 /// `exclusive == (dir == 1)` when the scan is sound.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [scan_nid]: `PrefixScan` `NodeId`.
-/// - [out_ty]: Static output [ZirType].
+/// - [out_ty]: Static output `ZirType`.
 /// - [ctx]: Active [FuseCheckContext].
 ///
 /// ## Returns
@@ -201,7 +201,7 @@ check_prefix_scan_sound(
 /// Convenience forwarder for [const_i64_val] matching `guards_algebra::const_i64_val`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [vid]: Target `ValueId`.
 ///
@@ -216,7 +216,7 @@ algebra_const_i64_val(m: ZirModule, idx: VerifyIndex, vid: int) -> #some(int) | 
 /// Convenience forwarder for [proved_positive_int].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [vid]: Target `ValueId`.
 ///
@@ -231,7 +231,7 @@ algebra_proved_positive_int(m: ZirModule, idx: VerifyIndex, vid: int) -> bool = 
 /// Convenience forwarder for [proved_nonzero_int].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [vid]: Target `ValueId`.
 ///
@@ -246,7 +246,7 @@ algebra_proved_nonzero_int(m: ZirModule, idx: VerifyIndex, vid: int) -> bool = p
 /// Convenience forwarder for [is_float_type].
 ///
 /// ## Params
-/// - [ty]: Candidate [ZirType].
+/// - [ty]: Candidate `ZirType`.
 ///
 /// ## Returns
 /// `true` iff `#f64` or `#f32` appears anywhere inside [ty].
@@ -256,7 +256,7 @@ algebra_is_float_type(ty: ZirType) -> bool = is_float_type(ty);
 ///
 /// ## Params
 /// - [prim]: Binary primitive opcode.
-/// - [ty]: Carrier [ZirType].
+/// - [ty]: Carrier `ZirType`.
 /// - [init_const]: Optional constant identity.
 ///
 /// ## Returns

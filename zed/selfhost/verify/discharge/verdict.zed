@@ -199,28 +199,19 @@ verdict_policy_action(
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_dom_hash(stk: [BinderDomain]) -> [BinderDomain] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_d: BinderDomain = #bdInt;
-    loop i {
-      initial .out: [BinderDomain] = [];
-      while i < n - 1;
-      el: BinderDomain = stk[i] else #outOfBounds -> def_d;
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_dom_hash(stk: [BinderDomain]) -> [BinderDomain] = if stk.len <= 1 { [] } else {
+  stk.slice(0, stk.len - 1)
+};
 
 /// Feeds a single [BinderDomain] tree into [h] strictly iteratively, matching `verdict.rs::hash_domain`
 /// byte-for-byte.
 ///
 /// ## Params
-/// - [h]: active framed [Hasher].
+/// - [h]: active framed `Hasher`.
 /// - [root]: root binder domain.
 ///
 /// ## Returns
-/// Updated [Hasher].
+/// Updated `Hasher`.
 local hash_domain(h: Hasher, root: BinderDomain) -> Hasher {
   def_d: BinderDomain = #bdInt;
   loop {
@@ -291,7 +282,7 @@ local hash_domain(h: Hasher, root: BinderDomain) -> Hasher {
 /// - [goal]: target proposition expression.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 compute_obligation_digest(binders: [ObligationBinder], premises: [ProofExpr], goal: ProofExpr) -> Digest {
   def_b = ObligationBinder(var: sym_id(0), domain: #bdInt, explicit_bmc_bound: #bmcNone);
   h0 = hasher_new(#cert).write_str(obligation_hash_tag()).write_u64(binders.len);

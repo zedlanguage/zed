@@ -42,7 +42,7 @@ trace_order_kind_tag() -> int = kind_trace_order_cert();
 /// Returns the canonical framed `Domain::Cert` BLAKE3 tag for `TraceOrderCert`.
 trace_order_hash_tag() -> Utf8String = trace_order_cert_hash_tag();
 
-/// $O(1)$ lexicographic strict precedence check on [VersionRank].
+/// $O(1)$ lexicographic strict precedence check on `VersionRank`.
 trace_order_check_rank(src: VersionRank, dst: VersionRank) -> bool = check_version_rank_order(src, dst);
 
 /// Computes the canonical framed `Domain::Cert` BLAKE3-256 digest of [cert].

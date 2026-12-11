@@ -69,10 +69,10 @@ iso_enqueue(st: IsoState, br: int, ar: int) -> IsoState = st with {
   queue_a = st.queue_a.push(ar),
 };
 
-/// Returns the [EdgeFact] of [v] in [m], or `#none` when [v] has no fact (Rust `ZirModule::edge_fact`).
+/// Returns the `EdgeFact` of [v] in [m], or `#none` when [v] has no fact (Rust `ZirModule::edge_fact`).
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [v]: Target `ValueId`.
 ///
 /// ## Returns
@@ -86,8 +86,8 @@ local edge_fact_opt(m: ZirModule, v: int) -> #some(EdgeFact) | #none = if v >= 0
 /// Mirrors `audit_iso.rs::facts_iso`: two missing facts match; one missing fact does not.
 ///
 /// ## Params
-/// - [b]: `before` [ZirModule].
-/// - [a]: `after` [ZirModule].
+/// - [b]: `before` `ZirModule`.
+/// - [a]: `after` `ZirModule`.
 /// - [bv]: `before` `ValueId`.
 /// - [av]: `after` `ValueId`.
 /// - [rmap]: Current region map.
@@ -102,10 +102,10 @@ facts_iso(b: ZirModule, a: ZirModule, bv: int, av: int, rmap: Map(int, int)) -> 
   #some(bf) -> match edge_fact_opt(a, av) { #none -> false, #some(af) -> edge_fact_iso(bf, af, rmap) },
 };
 
-/// Returns the [ValueDef] origin of [v], or `#none` when [v] is out of range.
+/// Returns the `ValueDef` origin of [v], or `#none` when [v] is out of range.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [v]: Target `ValueId`.
 ///
 /// ## Returns
@@ -142,8 +142,8 @@ local node_kind_tag(k: NodeKind) -> int = match k {
 /// Pairs where both inputs are region parameters must share the parameter index; all other pairs pass.
 ///
 /// ## Params
-/// - [b]: `before` [ZirModule].
-/// - [a]: `after` [ZirModule].
+/// - [b]: `before` `ZirModule`.
+/// - [a]: `after` `ZirModule`.
 /// - [bn]: `before` producer `NodeId`.
 /// - [an]: `after` producer `NodeId`.
 ///
@@ -177,8 +177,8 @@ local prim_inputs_compat(b: ZirModule, a: ZirModule, bn: int, an: int) -> bool {
 /// Compares two node outputs used as outer free values by their producer opcode.
 ///
 /// ## Params
-/// - [b]: `before` [ZirModule].
-/// - [a]: `after` [ZirModule].
+/// - [b]: `before` `ZirModule`.
+/// - [a]: `after` `ZirModule`.
 /// - [bn]: `before` producer `NodeId`.
 /// - [an]: `after` producer `NodeId`.
 ///
@@ -206,8 +206,8 @@ local outer_producer_compat(b: ZirModule, a: ZirModule, bn: int, an: int) -> boo
 /// `ArrayLen(xs)` from `ArrayLen(ys)`.
 ///
 /// ## Params
-/// - [b]: `before` [ZirModule].
-/// - [a]: `after` [ZirModule].
+/// - [b]: `before` `ZirModule`.
+/// - [a]: `after` `ZirModule`.
 /// - [bv]: `before` `ValueId`.
 /// - [av]: `after` `ValueId`.
 ///
@@ -230,8 +230,8 @@ outer_origin_compat(b: ZirModule, a: ZirModule, bv: int, av: int) -> bool = matc
 /// Compares two optional pooled constants, as `Option<&ConstVal>` equality.
 ///
 /// ## Params
-/// - [b]: `before` [ZirModule].
-/// - [a]: `after` [ZirModule].
+/// - [b]: `before` `ZirModule`.
+/// - [a]: `after` `ZirModule`.
 /// - [bc]: `before` `ConstId`.
 /// - [ac]: `after` `ConstId`.
 ///
@@ -252,8 +252,8 @@ local consts_eq(b: ZirModule, a: ZirModule, bc: int, ac: int) -> bool {
 /// Mirrors `audit_iso.rs::else_handles_iso`.
 ///
 /// ## Params
-/// - [b]: `before` [ZirModule].
-/// - [a]: `after` [ZirModule].
+/// - [b]: `before` `ZirModule`.
+/// - [a]: `after` `ZirModule`.
 /// - [bh]: `before` `(body, arms, default_arm)`.
 /// - [ah]: `after` `(body, arms, default_arm)`.
 /// - [st]: Current [IsoState].
@@ -302,8 +302,8 @@ local else_handles_iso(
 /// match.
 ///
 /// ## Params
-/// - [b]: `before` [ZirModule].
-/// - [a]: `after` [ZirModule].
+/// - [b]: `before` `ZirModule`.
+/// - [a]: `after` `ZirModule`.
 /// - [bk]: `before` opcode.
 /// - [ak]: `after` opcode.
 /// - [st]: Current [IsoState].

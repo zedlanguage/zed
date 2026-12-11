@@ -105,7 +105,7 @@ struct StageCursor { region: int, idx: int, key: int, elem: int, accs: [int], fr
 /// Return record of one stage emitter: the updated module, batch, and cursor.
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [cur]: Updated [StageCursor].
 struct StageOut { module: ZirModule, batch: EditBatch, cur: StageCursor }
@@ -113,7 +113,7 @@ struct StageOut { module: ZirModule, batch: EditBatch, cur: StageCursor }
 /// Return record of [open_filter_branches].
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [skip_br]: Pass-through branch `RegionId`.
 /// - [keep_br]: Downstream branch `RegionId`.
@@ -125,7 +125,7 @@ struct BranchPairOut { module: ZirModule, batch: EditBatch, skip_br: int, keep_b
 /// is left open for downstream stages.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [cur_accs]: Accumulators passed through by the skip branch.
 ///

@@ -54,11 +54,11 @@ import zir.remap.{NodeRemapInfo};
 /// Prepared High-ZIR consumer state mirroring the Rust `PreparedHigh` tuple.
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [chain]: Updated [VerticalChain].
 /// - [init_accs]: Initial accumulator `ValueId`s.
-/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [acc_facts]: Accumulator `EdgeFact`s.
 /// - [terminal]: [TerminalBuilder] closing the fused body.
 /// - [out_slot]: Index of the fused output replacing the consumer result.
 /// - [u_pres]: `true` when unique container reuse is preserved.
@@ -125,7 +125,7 @@ emit_vertical_high(
 /// - [hn]: High-ZIR consumer [HighNode].
 /// - [prep]: [PreparedHigh] consumer state.
 /// - [it]: Hoisted [SourceIter].
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [VertEmitOut] of the fused `Theta`.
@@ -193,7 +193,7 @@ local emit_high_theta(
 /// - [batch]: Active [EditBatch].
 /// - [hn]: High-ZIR consumer [HighNode].
 /// - [chain]: Verified [VerticalChain].
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 /// - [step_idx]: Certificate step index.
 ///
 /// ## Returns
@@ -246,7 +246,7 @@ local prepare_high_consumer(
 /// - [key_fn]: Key lambda `ValueId`.
 /// - [val_fn]: Optional value lambda `ValueId`.
 /// - [info]: Remap annotation of the consumer.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// `#ok(PreparedHigh)` or `#err(FuseCheckError)`.
@@ -296,7 +296,7 @@ local prepare_high_reindex(
 /// - [chain]: Verified [VerticalChain].
 /// - [pred_fn]: Predicate lambda `ValueId`.
 /// - [pred_arity]: Predicate arity.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// `#ok(PreparedHigh)` or `#err(FuseCheckError)`.
@@ -329,7 +329,7 @@ local prepare_high_discard(
 /// - [step_fn]: Scan step lambda `ValueId`.
 /// - [init]: Initial accumulator `ValueId`.
 /// - [exclusive]: `true` for an exclusive scan.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [PreparedHigh] with output slot `1`.
@@ -373,7 +373,7 @@ local prepare_high_scan(
 /// - [chain]: Verified [VerticalChain].
 /// - [key_fn]: Group key lambda `ValueId`.
 /// - [key_arity]: Key lambda arity.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 /// - [step_idx]: Certificate step index.
 ///
 /// ## Returns
@@ -429,7 +429,7 @@ local prepare_high_group(
 /// - [order_preserving]: `true` when the chain keeps element order.
 /// - [key_valid]: `true` when logical keys are valid.
 /// - [allow_array_out]: `true` when an array output is permitted.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// `#ok(PreparedHigh)` with output slot `0`, or `#err` on an incompatible output type.

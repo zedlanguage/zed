@@ -234,7 +234,7 @@ local resolve_all(b: ReplayBatch, vals: [int]) -> [int] = loop i {
   acc
 };
 
-/// Collects [EdgeFact] metadata for every `ValueId` in [vals].
+/// Collects `EdgeFact` metadata for every `ValueId` in [vals].
 local facts_for_values(m: ZirModule, vals: [int]) -> [EdgeFact] = loop i {
   initial acc: [EdgeFact] = [];
   while i < vals.len;

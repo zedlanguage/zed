@@ -71,8 +71,8 @@ import zir.ir_ops.{IdSpan, PrimOp};
 /// - [op]: Primitive operation to push into each branch.
 /// - [e_in]: Original input `ValueId` list of the outer primitive.
 /// - [g_pos]: Operand index holding the single-use `Gamma` output.
-/// - [out_fact]: Output [EdgeFact] of the outer primitive.
-/// - [sp_e]: Source [Span] of the outer primitive.
+/// - [out_fact]: Output `EdgeFact` of the outer primitive.
+/// - [sp_e]: Source `Span` of the outer primitive.
 local struct BranchPushSpec { op: PrimOp, e_in: [int], g_pos: int, out_fact: EdgeFact, sp_e: Span }
 
 /// Matched single-use 2-branch `Gamma` operand of a strict primitive node.
@@ -103,7 +103,7 @@ replay_conditional_commuting_impl(m: ZirModule, idx: ReplayIndex, b: ReplayBatch
 /// Selects the statically taken branch of a `Gamma` from its constant selector, or `#none`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [inputs]: `Gamma` input `ValueId`s (selector at index 0).
 /// - [brs]: `Gamma` branch `RegionId`s.
@@ -208,7 +208,7 @@ local replay_strict_context_commute(m: ZirModule, idx: ReplayIndex, b: ReplayBat
 /// Checks that every non-`Gamma` operand of [e_in] is a pure non-atom constant or region parameter.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [e_in]: Input `ValueId` list of the outer primitive.
 /// - [g_pos]: Operand index of the `Gamma` output.
@@ -229,7 +229,7 @@ local extra_operands_ok(m: ZirModule, idx: ReplayIndex, e_in: [int], g_pos: int)
 /// Returns `true` iff every branch region in [brs] exists and yields exactly one result.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [brs]: Branch `RegionId` list.
 ///
 /// ## Returns
@@ -284,7 +284,7 @@ local try_commute_context_one(st: BatchModOut, idx: ReplayIndex, rid: int, e_nid
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [rid]: Enclosing `RegionId`.
 /// - [e_nid]: Outer primitive `NodeId`.
-/// - [op]: Outer primitive [PrimOp].
+/// - [op]: Outer primitive `PrimOp`.
 /// - [e_in]: Outer primitive inputs.
 /// - [e_out]: Outer primitive outputs.
 /// - [gm]: Matched [GammaInputMatch].
@@ -392,7 +392,7 @@ local clone_branch_with_prim(
 /// Mirrors `group_c3::find_single_use_gamma_input`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [rid]: Required enclosing `RegionId`.
 /// - [e_in]: Input `ValueId` list of the outer primitive.
@@ -445,7 +445,7 @@ local find_single_use_gamma_input(
 /// Mirrors `group_c3::any_branch_returns_const`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [brs]: Branch `RegionId` list.
 ///

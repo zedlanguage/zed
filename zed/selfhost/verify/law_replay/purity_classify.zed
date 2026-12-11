@@ -40,7 +40,7 @@ import zir.ir_ops.{ElseArm, PrimOp};
 /// regions consistently with [node_pure_total_with_table]).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -54,7 +54,7 @@ for_each_child_region_ids(m: ZirModule, nid: int) -> [int] = if nid < 0 || nid >
 /// Mirrors `purity_cache.rs::for_each_outer_lambda_body`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: Target `NodeId`.
 ///
@@ -92,7 +92,7 @@ outer_lambda_bodies_of_node(m: ZirModule, idx: ReplayIndex, nid: int) -> [int] =
 /// Returns `true` iff every output edge of node [nid] carries `#pure` purity.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -136,7 +136,7 @@ local all_regions_pure(rids: [int], region_pure: [bool]) -> bool = loop i {
 /// Exhaustive static purity category for all live `zir.ir_ops.PrimOp` variants.
 local type PrimPurityClass = #pureTotal | #impureFailable | #divMod | #hofRemap | #join3 | #seqSort;
 
-/// Upper half of live [PrimOp] variants delegated by [classify_prim_purity] to stay under 80 LOC per fn.
+/// Upper half of live `PrimOp` variants delegated by [classify_prim_purity] to stay under 80 LOC per fn.
 local type PrimOpUpper = #setMake
   | #setInsert
   | #setRemove
@@ -196,7 +196,7 @@ local type PrimOpUpper = #setMake
   | #strUpper
   | #strTrim;
 
-/// Exhaustively classifies the upper 58 [PrimOp] variants (zero wildcard arms).
+/// Exhaustively classifies the upper 58 `PrimOp` variants (zero wildcard arms).
 local classify_prim_upper(op: PrimOpUpper) -> PrimPurityClass = match op {
   #setMake -> #pureTotal,
   #setInsert -> #pureTotal,
@@ -258,7 +258,7 @@ local classify_prim_upper(op: PrimOpUpper) -> PrimPurityClass = match op {
   #strTrim -> #pureTotal,
 };
 
-/// Exhaustively classifies all 122 live [PrimOp] variants (lower 64 inline, upper 58 via
+/// Exhaustively classifies all 122 live `PrimOp` variants (lower 64 inline, upper 58 via
 /// [classify_prim_upper]).
 local classify_prim_purity(op: PrimOp) -> PrimPurityClass = match op {
   #add -> #pureTotal,
@@ -331,7 +331,7 @@ local classify_prim_purity(op: PrimOp) -> PrimPurityClass = match op {
 /// Checks collision-freedom and closure purity for `#reindex`/`#group`/`#discard`/`#classes`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: Target `NodeId`.
 /// - [ins]: Node input `ValueId` slice.
@@ -369,10 +369,10 @@ local hof_remap_pure(
 /// Mirrors `purity_cache.rs::prim_pure_total_with_table`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: Primitive `NodeId`.
-/// - [op]: Primitive [PrimOp].
+/// - [op]: Primitive `PrimOp`.
 /// - [region_pure]: Memoized per-region purity table.
 ///
 /// ## Returns
@@ -415,10 +415,10 @@ local prim_pure_total_with_table(
   },
 };
 
-/// Returns a sentinel fallback [ElseArm] for typed `#outOfBounds` fallbacks.
+/// Returns a sentinel fallback `ElseArm` for typed `#outOfBounds` fallbacks.
 ///
 /// ## Returns
-/// Fallback [ElseArm] with `handler: -1`.
+/// Fallback `ElseArm` with `handler: -1`.
 local else_arm_empty() -> ElseArm = ElseArm(atom: SymId(raw: 0), handler: -1);
 
 /// Checks single-node purity and totality in $O(\deg(nid))$ using memoized [region_pure].
@@ -426,7 +426,7 @@ local else_arm_empty() -> ElseArm = ElseArm(atom: SymId(raw: 0), handler: -1);
 /// Mirrors `purity_cache.rs::node_pure_total_with_table`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: Target `NodeId`.
 /// - [region_pure]: Memoized per-region purity table.

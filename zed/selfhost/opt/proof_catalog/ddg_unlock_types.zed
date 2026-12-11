@@ -160,7 +160,7 @@ ddg_report_empty() -> DdgUnlockReport = DdgUnlockReport(
   report_digest: digest_zero(),
 );
 
-/// Helper `is_branch_grounded` synced from Rust implementation.
+/// Returns `true` iff [value] is defined in a branch region or produced by a branch-selecting control node.
 is_branch_grounded(module: ZirModule, value: ValueId) -> bool = if value < 0 || value >= module.values.len {
   false
 } else {

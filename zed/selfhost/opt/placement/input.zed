@@ -251,7 +251,7 @@ validate_ddg_ranks(ddg_ranks: [ValueDdgRank]) -> #ok | DdgRankCheckError {
   }
 }
 
-/// Helper `push_span_rids` synced from Rust implementation.
+/// Appends all region IDs in pool span [brs] onto worklist stack [st].
 local push_span_rids(module: ZirModule, brs: IdSpan, st: [int]) -> [int] {
   xs = match zir_region_pool_slice(module, brs) { #some(r) -> r, #none -> [] };
   loop i {
@@ -261,7 +261,7 @@ local push_span_rids(module: ZirModule, brs: IdSpan, st: [int]) -> [int] {
   }.out
 }
 
-/// Helper `seed_subtree_values` synced from Rust implementation.
+/// Iteratively collects all SSA value IDs reachable under region [roots] into taint seed array [seeds0].
 seed_subtree_values(module: ZirModule, roots: [int], num_vals: int, seeds0: [int]) -> [int] {
   def_arm = ElseArm(atom: sym_id(0), handler: -1);
   def_nd = Node(region: -1, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty());

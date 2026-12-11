@@ -48,7 +48,7 @@ struct HorizItem { cl: CountedLoop, is_prod: bool }
 /// group is split into producer-led clusters, every cluster of a group is verified, then each is fused.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [idx]: [VerifyIndex] of [before].
 /// - [declared]: Declared builder kind of the certificate.
 /// - [prod_map]: Analyzed producers keyed by `NodeId`.
@@ -198,7 +198,7 @@ local same_group(items: [HorizItem], a: int, b: int) -> bool {
 /// before any cluster of the group is emitted.
 ///
 /// ## Params
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [idx]: [VerifyIndex] of [before].
 /// - [declared]: Declared builder kind.
 /// - [items]: Group items sorted by position.
@@ -300,7 +300,7 @@ local split_horizontal_clusters(items: [HorizItem], step_idx: int) -> #ok([[Coun
 ///
 /// ## Params
 /// - [summary]: Module summary with the prefix of [rid] built.
-/// - [before]: Pre-fusion [ZirModule].
+/// - [before]: Pre-fusion `ZirModule`.
 /// - [rid]: Group `RegionId`.
 /// - [cluster]: Cluster loops in position order.
 /// - [declared]: Declared builder kind.

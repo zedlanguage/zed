@@ -46,15 +46,8 @@ binary_search_int(xs: [int], target: int) -> #found(int) | #insertAt(int) {
 sorted_insert_unique_int(xs: [int], val: int) -> [int] = match binary_search_int(xs, val) {
   #found(_) -> xs,
   #insertAt(pos) -> {
-    // Fast path for monotonic tail append (`O(1)`).
-    if pos == xs.len { xs.push(val) } else {
-      head = xs.slice(0, pos).push(val);
-      loop i {
-        initial .out = head;
-        while i < xs.len - pos;
-        out' = out.push(get_int(xs, pos + i, 0));
-      }.out
-    }
+    // Fast path for monotonic tail append (`O(1)`), else `O(log n)` persistent vector concat.
+    if pos == xs.len { xs.push(val) } else { xs.slice(0, pos).push(val) ++ xs.slice(pos, xs.len) }
   },
 };
 

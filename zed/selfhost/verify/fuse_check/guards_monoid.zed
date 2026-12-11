@@ -34,7 +34,7 @@ import zir.ir.{Region, ZirModule};
 
 import zir.ir_ops.{ConstVal, PrimOp};
 
-/// Pushes every [ZirType] in [elems] onto [stack].
+/// Pushes every `ZirType` in [elems] onto [stack].
 ///
 /// ## Params
 /// - [stack]: Current float-search worklist.
@@ -56,7 +56,7 @@ local push_types(stack: [ZirType], elems: [ZirType]) -> [ZirType] = loop i {
 /// without recursion.
 ///
 /// ## Params
-/// - [ty]: Candidate [ZirType].
+/// - [ty]: Candidate `ZirType`.
 ///
 /// ## Returns
 /// `true` iff any reachable sub-type is `#f64` or `#f32`.
@@ -129,7 +129,7 @@ type MonoidKind = #exactCommAssoc | #floatCommNonAssoc | #exactAssocNonComm;
 ///
 /// ## Params
 /// - [is_add]: `true` for `#add`, `false` for `#mul`.
-/// - [ty]: Carrier [ZirType].
+/// - [ty]: Carrier `ZirType`.
 /// - [init_const]: Supplied constant payload.
 ///
 /// ## Returns
@@ -156,7 +156,7 @@ local arith_identity_matches(is_add: bool, ty: ZirType, init_const: ConstVal) ->
 ///
 /// ## Params
 /// - [prim]: Binary primitive opcode.
-/// - [ty]: Carrier [ZirType].
+/// - [ty]: Carrier `ZirType`.
 /// - [init_const]: Supplied constant identity payload.
 ///
 /// ## Returns
@@ -179,7 +179,7 @@ local monoid_identity_matches(prim: PrimOp, ty: ZirType, init_const: ConstVal) -
 ///
 /// ## Params
 /// - [prim]: Binary primitive opcode.
-/// - [ty]: Carrier [ZirType].
+/// - [ty]: Carrier `ZirType`.
 /// - [init_const]: Optional constant initializer to validate as monoid identity.
 ///
 /// ## Returns
@@ -222,11 +222,11 @@ classify_prim_monoid(prim: PrimOp, ty: ZirType, init_const: #some(ConstVal) | #n
 /// Validates a binary primitive [prim] inside a `PrefixScan` step body against [init_val].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [scan_nid]: `PrefixScan` `NodeId`.
 /// - [body]: Step lambda body `RegionId`.
-/// - [reg]: Step lambda body [Region].
+/// - [reg]: Step lambda body `Region`.
 /// - [op_nid]: Binary primitive `NodeId`.
 /// - [prim]: Binary primitive opcode.
 /// - [res_v]: Step result `ValueId`.
@@ -287,7 +287,7 @@ local verify_scan_prim_monoid(
 /// Mirrors `guards_algebra::check_scan_step_monoid`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [scan_nid]: `PrefixScan` `NodeId`.
 /// - [step_fn]: Step lambda `ValueId`.

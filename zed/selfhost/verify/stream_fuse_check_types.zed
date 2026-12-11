@@ -144,8 +144,8 @@ struct StreamFuseStep { kind: StreamFuseStepKind, before_chain_digest: Digest, a
 /// Self-contained content-addressed certificate backing `R5-02a/stream-fuse`.
 ///
 /// ## Fields
-/// - [before_digest]: BLAKE3 digest of the unoptimized input [StreamPlan].
-/// - [after_digest]: BLAKE3 digest of the optimized output [StreamPlan].
+/// - [before_digest]: BLAKE3 digest of the unoptimized input `StreamPlan`.
+/// - [after_digest]: BLAKE3 digest of the optimized output `StreamPlan`.
 /// - [final_chain_digest]: final rolling transcript digest ([before_digest] when empty).
 /// - [steps]: ordered transformation steps grouped monotonically by phase (`0..=3`).
 /// - [cert_digest]: BLAKE3 digest committing `(before_digest, after_digest, final_chain_digest, steps)`.
@@ -206,7 +206,7 @@ type StreamFuseCheckError = #invalidPlan(StreamIrError)
 /// - [#err(StreamFuseCheckError)]: fail-closed verification rejection.
 type VerifyStreamFuseRes = #ok(StreamFuseAuditReport) | #err(StreamFuseCheckError);
 
-/// Result of replaying one monotonic phase on a [StreamPlan].
+/// Result of replaying one monotonic phase on a `StreamPlan`.
 ///
 /// ## Variants
 /// - [#ok(StreamPlan)]: compacted plan after the phase.
@@ -238,7 +238,7 @@ stream_fuse_step_default() -> StreamFuseStep = StreamFuseStep(
   after_chain_digest: digest_zero(),
 );
 
-/// Returns a synthetic fallback [StreamStage] for unreachable `#outOfBounds` array defaults.
+/// Returns a synthetic fallback `StreamStage` for unreachable `#outOfBounds` array defaults.
 ///
 /// ## Returns
 /// Empty `#source(0, false)` stage.
@@ -264,7 +264,7 @@ opt_stage_id_eq(a: OptStageId, b: OptStageId) -> bool = match a {
   #some(va) -> match b { #none -> false, #some(vb) -> va == vb },
 };
 
-/// Checks exact equality of two [OrderTag] values.
+/// Checks exact equality of two `OrderTag` values.
 ///
 /// ## Params
 /// - [a]: left ordering tag.
@@ -279,7 +279,7 @@ order_tag_eq(a: OrderTag, b: OrderTag) -> bool = match a {
   #customComparator(fa) -> match b { #customComparator(fb) -> fa == fb, _ -> false },
 };
 
-/// Checks exact equality of two [StreamEffect] values.
+/// Checks exact equality of two `StreamEffect` values.
 ///
 /// ## Params
 /// - [a]: left stage effect.
@@ -293,7 +293,7 @@ stream_effect_eq(a: StreamEffect, b: StreamEffect) -> bool = match a {
   #impure(pa) -> match b { #impure(pb) -> pa == pb, _ -> false },
 };
 
-/// Checks exact equality of two [KeyExtractorOp] values.
+/// Checks exact equality of two `KeyExtractorOp` values.
 ///
 /// ## Params
 /// - [a]: left key extractor operator.
@@ -340,7 +340,7 @@ zir_proof_grade_tag(grade: ZirProofGrade) -> int = match grade {
   #unknown -> 6,
 };
 
-/// Checks exact structural equality of two [OptStreamWitness] values.
+/// Checks exact structural equality of two `OptStreamWitness` values.
 ///
 /// ## Params
 /// - [a]: left optional stream injectivity witness.
@@ -364,11 +364,11 @@ opt_stream_witness_eq(a: OptStreamWitness, b: OptStreamWitness) -> bool = match 
 /// downstream inputs and outputs through the transitively resolved canonical stage ids.
 ///
 /// ## Params
-/// - [plan]: source [StreamPlan].
+/// - [plan]: source `StreamPlan`.
 /// - [redirect]: dense table indexed by stage id (`-1` = keep, `>= 0` = redirect to earlier stage).
 ///
 /// ## Returns
-/// Compacted [StreamPlan] with dense `0..kept.len` stage ids.
+/// Compacted `StreamPlan` with dense `0..kept.len` stage ids.
 compact_with_redirects(plan: StreamPlan, redirect: [int]) -> StreamPlan {
   n = plan.stages.len;
   def_s = stream_stage_default();
@@ -410,11 +410,11 @@ compact_with_redirects(plan: StreamPlan, redirect: [int]) -> StreamPlan {
 /// inputs and outputs to dense indices `0..kept.len`.
 ///
 /// ## Params
-/// - [plan]: source [StreamPlan] after rewriting chain targets.
+/// - [plan]: source `StreamPlan` after rewriting chain targets.
 /// - [eliminated]: boolean mask of stages eliminated by Phase-4 push-pull fusion.
 ///
 /// ## Returns
-/// Compacted [StreamPlan] with dense stage ids.
+/// Compacted `StreamPlan` with dense stage ids.
 compact_eliminated(plan: StreamPlan, eliminated: [bool]) -> StreamPlan {
   n = plan.stages.len;
   def_s = stream_stage_default();

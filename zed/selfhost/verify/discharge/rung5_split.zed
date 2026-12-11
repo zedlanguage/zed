@@ -27,7 +27,7 @@ type OptIfSplit = #isNone | #isSome(IfSplitRes);
 /// Payload for call reconstruction during [split_earliest_if_iter].
 ///
 /// ## Fields
-/// - [func]: function [SymId].
+/// - [func]: function `SymId`.
 /// - [arity]: number of arguments to reconstruct.
 local struct SplitCallRebuild { func: SymId, arity: int }
 
@@ -66,17 +66,7 @@ local struct SplitState {
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_expr(stk: [ProofExpr]) -> [ProofExpr] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    loop i {
-      initial .out: [ProofExpr] = [];
-      while i < n - 1;
-      el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
 
 /// Pops the final [SplitStep] from [stk], returning the prefix slice.
 ///
@@ -85,18 +75,9 @@ local pop_expr(stk: [ProofExpr]) -> [ProofExpr] {
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_split_step(stk: [SplitStep]) -> [SplitStep] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_s: SplitStep = #spRebuildUnary(#not);
-    loop i {
-      initial .out: [SplitStep] = [];
-      while i < n - 1;
-      el: SplitStep = stk[i] else #outOfBounds -> def_s;
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_split_step(stk: [SplitStep]) -> [SplitStep] = if stk.len <= 1 { [] } else {
+  stk.slice(0, stk.len - 1)
+};
 
 /// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
 ///

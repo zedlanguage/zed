@@ -53,10 +53,10 @@ struct DerivedCryptosafe { cryptosafe_regions: BitSet, secret_values: BitSet }
 /// - [secrets]: seeded `#secret` values.
 local struct CryptoSeedState { cs_regions: BitSet, seeded_funcs: BitSet, secrets: BitSet }
 
-/// Returns a fallback empty [Region].
+/// Returns a fallback empty `Region`.
 local def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
 
-/// Returns a fallback empty [Node].
+/// Returns a fallback empty `Node`.
 local def_node() -> Node = Node(
   region: 0,
   kind: #returnNode,
@@ -64,10 +64,10 @@ local def_node() -> Node = Node(
   outputs: IdSpan(start: 0, len: 0),
 );
 
-/// Returns a fallback empty [FuncDef].
+/// Returns a fallback empty `FuncDef`.
 local def_func() -> FuncDef = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
 
-/// Returns a fallback empty [ParForkPlan].
+/// Returns a fallback empty `ParForkPlan`.
 local def_par_fork_plan() -> ParForkPlan = ParForkPlan(
   node: -1,
   branch_quanta: [],
@@ -76,7 +76,7 @@ local def_par_fork_plan() -> ParForkPlan = ParForkPlan(
   cryptosafe: false,
 );
 
-/// Returns a fallback empty [ThetaLoopPlan].
+/// Returns a fallback empty `ThetaLoopPlan`.
 local def_theta_plan() -> ThetaLoopPlan = ThetaLoopPlan(
   kind: #genLoop,
   gen_vars: [],

@@ -1,4 +1,4 @@
-//! Error-latching RVSDG [ModuleBuilder] wrapper and reusable clone scratch maps for strictly `O(|patch|)`
+//! Error-latching RVSDG `ModuleBuilder` wrapper and reusable clone scratch maps for strictly `O(|patch|)`
 //! single-function replay in `verify.rec_fuse_check`.
 //!
 //! Mirrors: crates/zed-verify/src/rec_fuse_check_builder.rs
@@ -109,13 +109,13 @@ scratch_get_n(sc: VerifyCloneScratch, old_n: NodeId) -> #none | #some(NodeId) = 
   n -> #some(n),
 };
 
-/// Error-latching [ModuleBuilder] wrapper for zero-panic iterative replay.
+/// Error-latching `ModuleBuilder` wrapper for zero-panic iterative replay.
 ///
 /// Mirrors `VerifyEmitter`.
 ///
 /// ## Fields
-/// - [builder]: Live underlying [ModuleBuilder].
-/// - [err]: First latched [ZirError], if any.
+/// - [builder]: Live underlying `ModuleBuilder`.
+/// - [err]: First latched `ZirError`, if any.
 struct VerifyEmitter { builder: ModuleBuilder, err: #none | #some(ZirError) }
 
 /// Creates an empty [VerifyEmitter] with no latched error.
@@ -140,7 +140,7 @@ emitter_set_entry(em: VerifyEmitter, func: FuncId) -> VerifyEmitter = em with {
   builder = builder_set_entry(em.builder, func),
 };
 
-/// Begins a new top-level function on [em], latching any [ZirError].
+/// Begins a new top-level function on [em], latching any `ZirError`.
 emitter_begin_function(em: VerifyEmitter, name: SymId, params: [ParamSpec], exported: bool, span: Span) -> (
   VerifyEmitter,
   FuncId,
@@ -151,7 +151,7 @@ emitter_begin_function(em: VerifyEmitter, name: SymId, params: [ParamSpec], expo
   (b1, fid, rid, pvs) -> (em with { builder = b1 }, fid, rid, pvs),
 };
 
-/// Creates a new region of [kind] with [params] on [em], latching any [ZirError].
+/// Creates a new region of [kind] with [params] on [em], latching any `ZirError`.
 emitter_create_region(em: VerifyEmitter, kind: RegionKind, params: [ParamSpec]) -> (
   VerifyEmitter,
   RegionId,
@@ -161,7 +161,7 @@ emitter_create_region(em: VerifyEmitter, kind: RegionKind, params: [ParamSpec]) 
   (b1, rid, pvs) -> (em with { builder = b1 }, rid, pvs),
 };
 
-/// Sets the results yielded by [region] on [em], latching any [ZirError].
+/// Sets the results yielded by [region] on [em], latching any `ZirError`.
 emitter_set_region_results(
   em: VerifyEmitter,
   region: RegionId,
@@ -345,7 +345,7 @@ emitter_emit_else_handle(
   (b1, nid, outs) -> (em with { builder = b1 }, nid, outs),
 };
 
-/// Attaches [kp] onto [em], latching any [ZirError].
+/// Attaches [kp] onto [em], latching any `ZirError`.
 emitter_attach_keypath(em: VerifyEmitter, kp: ValueKeyPath) -> VerifyEmitter = match builder_attach_keypath(
   em.builder,
   kp,
@@ -354,7 +354,7 @@ emitter_attach_keypath(em: VerifyEmitter, kp: ValueKeyPath) -> VerifyEmitter = m
   b1 -> em with { builder = b1 },
 };
 
-/// Attaches [info] onto [em], latching any [ZirError].
+/// Attaches [info] onto [em], latching any `ZirError`.
 emitter_attach_remap(em: VerifyEmitter, info: NodeRemapInfo) -> VerifyEmitter = match builder_attach_remap(
   em.builder,
   info,
@@ -363,7 +363,7 @@ emitter_attach_remap(em: VerifyEmitter, info: NodeRemapInfo) -> VerifyEmitter = 
   b1 -> em with { builder = b1 },
 };
 
-/// Finishes [em], returning the first latched [ZirError] or the built [ZirModule].
+/// Finishes [em], returning the first latched `ZirError` or the built `ZirModule`.
 ///
 /// Mirrors `VerifyEmitter::finish`.
 emitter_finish(em: VerifyEmitter) -> #ok(ZirModule) | #err(ZirError) = match em.err {

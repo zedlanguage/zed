@@ -85,7 +85,7 @@ local mark_ancestors_dirty(idx: VerifyIndex, root: int, start_rid: int, dirty: M
 /// Marks ancestors of every node in [nids] dirty up to [root].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [root]: Stop ancestor `RegionId`.
 /// - [nids]: Whitelisted `NodeId` slice.
@@ -124,10 +124,10 @@ local int_set_from(ids: [int]) -> Map(int, bool) = loop i {
 /// Returns `true` iff a `#apply` node with [target] invokes a non-failing callable.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [nid]: `#apply` `NodeId`.
-/// - [target]: Direct or indirect [ApplyTarget].
+/// - [target]: Direct or indirect `ApplyTarget`.
 ///
 /// ## Returns
 /// `true` iff target callee body cannot fail.
@@ -155,7 +155,7 @@ local apply_is_fuse_safe(
 /// Checks all output edges of node [nid] for presence of edge facts and unhandled atoms.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [nid]: Target `NodeId`.
 /// - [is_special]: `true` when [nid] is whitelisted in `allowed_prims`.
@@ -194,7 +194,7 @@ local check_node_outputs_safe(
 /// Validates one node inside a fused loop body and appends its child regions to [child_stack].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [nid]: Target `NodeId`.
 /// - [allowed_prims]: Whitelisted structural primitive `NodeId` set.
@@ -255,7 +255,7 @@ local check_node_fuse_safe(
 /// Scans every node in region [rid] against the fuse-safety rules, pushing child regions.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [rid]: Current `RegionId`.
 /// - [prim_set]: Whitelisted primitive set.
@@ -302,7 +302,7 @@ local scan_region_fuse_safe(
 /// `guards::check_region_fuse_safe`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [root]: Loop body `RegionId` to audit.
 /// - [allowed_prims]: Whitelisted structural primitive `NodeId`s.

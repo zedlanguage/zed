@@ -48,7 +48,7 @@ local opt_int_eq(a: OptInt, b: OptInt) -> bool = match a {
   #some(x) -> match b { #none -> false, #some(y) -> x == y },
 };
 
-/// Checks structural equality of two [DomainSummary] records.
+/// Checks structural equality of two `DomainSummary` records.
 local domain_summary_eq(a: DomainSummary, b: DomainSummary) -> bool {
   iv_eq = match a.interval {
     #none -> match b.interval { #none -> true, _ -> false },
@@ -65,13 +65,13 @@ local domain_summary_eq(a: DomainSummary, b: DomainSummary) -> bool {
   a.is_bottom == b.is_bottom && iv_eq && cg_eq && fs_eq
 }
 
-/// Checks exact equality of two [OptDomainSummary] values.
+/// Checks exact equality of two `OptDomainSummary` values.
 local opt_domain_eq(a: OptDomainSummary, b: OptDomainSummary) -> bool = match a {
   #none -> match b { #none -> true, _ -> false },
   da -> match b { #none -> false, db -> domain_summary_eq(da, db) },
 };
 
-/// Checks exact equality of two [AliasClass] values.
+/// Checks exact equality of two `AliasClass` values.
 local alias_eq(a: AliasClass, b: AliasClass) -> bool = match a {
   #unknown -> match b { #unknown -> true, _ -> false },
   #unique -> match b { #unique -> true, _ -> false },
@@ -80,14 +80,14 @@ local alias_eq(a: AliasClass, b: AliasClass) -> bool = match a {
   #region(x) -> match b { #region(y) -> x == y, _ -> false },
 };
 
-/// Checks exact equality of two [Purity] values.
+/// Checks exact equality of two `Purity` values.
 local purity_eq(a: Purity, b: Purity) -> bool = match a {
   #pure -> match b { #pure -> true, _ -> false },
   #readOnly -> match b { #readOnly -> true, _ -> false },
   #impure -> match b { #impure -> true, _ -> false },
 };
 
-/// Checks exact equality of two [CostHint] values.
+/// Checks exact equality of two `CostHint` values.
 local cost_eq(a: CostHint, b: CostHint) -> bool = match a {
   #unknown -> match b { #unknown -> true, _ -> false },
   #constant(x) -> match b { #constant(y) -> x == y, _ -> false },
@@ -100,7 +100,7 @@ local cost_eq(a: CostHint, b: CostHint) -> bool = match a {
   },
 };
 
-/// Hashes a live [ZirType] structurally for exact type equality comparison.
+/// Hashes a live `ZirType` structurally for exact type equality comparison.
 local hash_zir_type_raw(h: Hasher, ty: ZirType) -> Hasher = match ty {
   #unknown -> h.write_tag(0),
   #unit -> h.write_tag(1),
@@ -167,7 +167,7 @@ local hash_zir_type_raw(h: Hasher, ty: ZirType) -> Hasher = match ty {
   #range(el) -> hash_zir_type_raw(h.write_tag(18), el),
 };
 
-/// Checks exact structural equality of two live [ZirType] values via canonical framing.
+/// Checks exact structural equality of two live `ZirType` values via canonical framing.
 local zir_type_eq(a: ZirType, b: ZirType) -> bool = digest_eq(
   hash_zir_type_raw(hasher_new(#type), a).finish,
   hash_zir_type_raw(hasher_new(#type), b).finish,

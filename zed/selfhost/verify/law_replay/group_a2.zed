@@ -120,7 +120,7 @@ local discard_identity_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int
 /// the source must not be an ordered-collection constructor or a constructor of the other kind.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [src]: Discard source `ValueId`.
 /// - [out]: Discard output `ValueId`.
@@ -148,7 +148,7 @@ local discard_identity_preserves_repr(m: ZirModule, idx: ReplayIndex, src: int, 
 /// Mirrors `group_a2::lambda_returns_const_bool`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [val]: Candidate closure `ValueId`.
 ///
@@ -226,7 +226,7 @@ local try_fuse_discard_pair(
 /// Returns the shared predicate arity of two single-result predicates, or `-1` when they differ.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [p_fn]: Inner predicate.
 /// - [q_fn]: Outer predicate.
@@ -250,7 +250,7 @@ local shared_pred_arity(m: ZirModule, idx: ReplayIndex, p_fn: int, q_fn: int) ->
 /// Mirrors `group_a2::match_discard_pair`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [b]: Active [ReplayBatch].
 /// - [rid]: Region of [n2].

@@ -33,7 +33,7 @@ struct ValBind { old_val: int, new_val: int }
 ///
 /// ## Fields
 /// - [batch]: Updated [EditBatch].
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [val_map]: Populated source-to-destination `ValueId` mapping.
 struct InlineMapOut { batch: EditBatch, module: ZirModule, val_map: Map(int, int) }
 
@@ -41,7 +41,7 @@ struct InlineMapOut { batch: EditBatch, module: ZirModule, val_map: Map(int, int
 ///
 /// ## Fields
 /// - [batch]: Updated [EditBatch].
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [values]: Mapped destination `ValueId`s corresponding to `query_vals`.
 struct InlineValsOut { batch: EditBatch, module: ZirModule, values: [int] }
 
@@ -49,7 +49,7 @@ struct InlineValsOut { batch: EditBatch, module: ZirModule, values: [int] }
 ///
 /// ## Fields
 /// - [batch]: Updated [EditBatch].
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [val]: Evaluated output `ValueId` inside `dst_region` (or resolved `lam_val` fallback).
 struct EvalLambdaOut { batch: EditBatch, module: ZirModule, val: int }
 
@@ -183,7 +183,7 @@ local drain_clone_ctx(ctx0: CloneCtx) -> CloneCtx = loop {
 ///
 /// ## Params
 /// - [batch]: Active [EditBatch].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [src_region]: Source `RegionId`.
 /// - [dst_region]: Destination `RegionId`.
@@ -249,7 +249,7 @@ inline_region_filtered_with_map(
 ///
 /// ## Params
 /// - [batch]: Active [EditBatch].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Built [VerifyIndex].
 /// - [src_region]: Source `RegionId`.
 /// - [dst_region]: Destination `RegionId`.
@@ -299,14 +299,14 @@ inline_region_filtered(
 /// `inliner::eval_lambda_in_region`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [idx]: Built [VerifyIndex].
 /// - [dst_region]: Destination `RegionId`.
 /// - [lam_val]: Callee `#lambda` `ValueId`.
 /// - [args]: Explicit call arguments.
-/// - [out_fact]: Output [EdgeFact] (preserved for signature parity).
-/// - [span]: Source [Span] (preserved for signature parity).
+/// - [out_fact]: Output `EdgeFact` (preserved for signature parity).
+/// - [span]: Source `Span` (preserved for signature parity).
 ///
 /// ## Returns
 /// [EvalLambdaOut] with updated batch, module, and evaluated result `ValueId`.

@@ -95,7 +95,7 @@ binop_eq(a: BinOp, b: BinOp) -> bool = binop_ord(a) == binop_ord(b);
 /// ## Variants
 /// - [#bool]: Boolean truth value.
 /// - [#int]: Exact arbitrary-precision integer.
-/// - [#atom]: Interned atom tag ([SymId]).
+/// - [#atom]: Interned atom tag (`SymId`).
 /// - [#tuple]: Finite product tuple of nested [ProofVal] elements.
 type ProofVal = #bool(bool) | #int(int) | #atom(SymId) | #tuple([ProofVal]);
 
@@ -141,7 +141,7 @@ struct LetExpr { name: SymId, value: ProofExpr, body: ProofExpr }
 ///
 /// ## Variants
 /// - [#val]: Ground literal [ProofVal].
-/// - [#var]: Variable reference [SymId].
+/// - [#var]: Variable reference `SymId`.
 /// - [#unary]: Unary operation ([UnaryExpr]).
 /// - [#binary]: Binary operation ([BinaryExpr]).
 /// - [#ifExpr]: Conditional branch ([IfExpr]).
@@ -178,7 +178,7 @@ expr_int(value: int) -> ProofExpr = #val(#int(value));
 /// Constructs an atom literal expression mirroring `ProofExpr::atom_lit`.
 ///
 /// ## Params
-/// - [atom]: Interned atom [SymId].
+/// - [atom]: Interned atom `SymId`.
 ///
 /// ## Returns
 /// `#val(#atom(atom))`.
@@ -187,7 +187,7 @@ expr_atom(atom: SymId) -> ProofExpr = #val(#atom(atom));
 /// Constructs a variable reference expression mirroring `ProofExpr::var`.
 ///
 /// ## Params
-/// - [sym]: Variable [SymId].
+/// - [sym]: Variable `SymId`.
 ///
 /// ## Returns
 /// `#var(sym)`.

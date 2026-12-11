@@ -182,7 +182,7 @@ loop_role_check_order_compatible(
 /// - [acc_params]: Accumulator entry parameter `ValueId`s (`params[1..]`).
 /// - [acc_inits]: Accumulator initial `ValueId`s (`t_in[1..]`).
 /// - [acc_nexts]: Accumulator exit next-state `ValueId`s (`results[2..]`).
-/// - [acc_facts]: Per-accumulator output [EdgeFact]s.
+/// - [acc_facts]: Per-accumulator output `EdgeFact`s.
 /// - [out_vals]: Outer output `ValueId`s exposed by the loop node.
 /// - [src_internal_uses]: Count of internal source uses consumed by the loop (`2`).
 /// - [role]: Independently classified [LoopRole].
@@ -258,7 +258,7 @@ high_op_src(op: HighOp) -> int = match op {
 /// - [node]: Combinator `NodeId`.
 /// - [pos_in_region]: Topological position of [node] in [region].
 /// - [out_val]: Sole output `ValueId`.
-/// - [out_fact]: Output [EdgeFact].
+/// - [out_fact]: Output `EdgeFact`.
 /// - [op]: Classified [HighOp] payload.
 struct HighNode { region: int, node: int, pos_in_region: int, out_val: int, out_fact: EdgeFact, op: HighOp }
 

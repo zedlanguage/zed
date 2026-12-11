@@ -42,7 +42,7 @@ import zir.remap.{NodeRemapInfo};
 /// Header values of an inner flatMap Theta mirroring the Rust `FlatMapHeader` tuple.
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [inner_zero]: Constant `0` `ValueId`.
 /// - [inner_len]: Sub-sequence length `ValueId`.
@@ -66,7 +66,7 @@ struct FlatMapHeader {
 /// Returns the edge fact of [v], or `#none` when [v] is out of range (Rust `module.edge_fact(v)`).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [v]: `ValueId`.
 ///
 /// ## Returns
@@ -81,14 +81,14 @@ local fact_of(m: ZirModule, v: int) -> #some(EdgeFact) | #none = if v < 0 || v >
 /// skipped because the inner Theta is re-emitted by [emit_flat_map_inner_theta].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [idx]: Read-only [VerifyIndex].
 /// - [cl]: Analyzed flatMap [CountedLoop].
 /// - [shape]: Its [FlatMapShape].
-/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [acc_facts]: Accumulator `EdgeFact`s.
 /// - [cur]: Current [StageCursor].
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [StageOut] whose cursor points inside the new inner Theta body.
@@ -118,15 +118,15 @@ emit_flat_map_stage(
 /// Mirrors `emit_stages_ext::emit_flat_map_inner_theta`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [idx]: Read-only [VerifyIndex].
 /// - [shape]: [FlatMapShape] of the stage.
 /// - [mapped_sub]: Sub-sequence `ValueId` in the fused region.
 /// - [val_map]: Value map from the outer inline.
-/// - [acc_facts]: Accumulator [EdgeFact]s.
+/// - [acc_facts]: Accumulator `EdgeFact`s.
 /// - [cur]: Current [StageCursor].
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [StageOut] whose cursor reads index, key, and element inside the inner Theta body.
@@ -208,14 +208,14 @@ local emit_flat_map_inner_theta(
 /// Mirrors `emit_stages_ext::open_flat_map_header`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [parent_region]: Region receiving the length and guard nodes.
 /// - [mapped_sub]: Sub-sequence `ValueId`.
 /// - [sub_is_range]: `true` for a range sub-sequence.
 /// - [cur_accs]: Accumulators passed through by the skip branch.
-/// - [acc_facts]: Accumulator [EdgeFact]s.
-/// - [span]: Source [Span].
+/// - [acc_facts]: Accumulator `EdgeFact`s.
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [FlatMapHeader] with every created value and region.
@@ -269,7 +269,7 @@ local open_flat_map_header(
 /// otherwise the key lambda is evaluated.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [idx]: Read-only [VerifyIndex].
 /// - [dst_region]: Region receiving the key computation.
@@ -277,7 +277,7 @@ local open_flat_map_header(
 /// - [key_fn]: Key lambda `ValueId`.
 /// - [info]: Remap annotation carrying the certificate.
 /// - [affine_stride_ok]: `true` when the `is_affine` guard passed.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [EvalLambdaOut] carrying the new key `ValueId`.
@@ -315,13 +315,13 @@ emit_reindex_key(
 /// Mirrors `emit_stages_ext::emit_affine_key`; the `Add` is omitted when [offset] is zero.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Active [EditBatch].
 /// - [dst_region]: Region receiving the nodes.
 /// - [cur_key]: Current `int` key `ValueId`.
 /// - [slope]: Affine slope.
 /// - [offset]: Affine offset.
-/// - [span]: Source [Span].
+/// - [span]: Source `Span`.
 ///
 /// ## Returns
 /// [EvalLambdaOut] carrying the affine key `ValueId`.

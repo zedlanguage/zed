@@ -131,18 +131,7 @@ local cartesian_tuple_parts(parts: [[ProofVal]]) -> [ProofVal] {
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_mat_step(stk: [MatStep]) -> [MatStep] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_s: MatStep = #mdCombineTuple(0);
-    loop i {
-      initial .out: [MatStep] = [];
-      while i < n - 1;
-      el: MatStep = stk[i] else #outOfBounds -> def_s;
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_mat_step(stk: [MatStep]) -> [MatStep] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
 
 /// Materializes one leaf or tuple-expansion `#mdEmit(d)` step onto [st].
 ///

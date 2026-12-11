@@ -101,7 +101,7 @@ local write_artifact_payload(w: Writer, artifact: ZedProofArtifact) -> Writer {
 /// - [artifact]: Proof artifact.
 ///
 /// ## Returns
-/// 32-byte [Digest] matching `zed_verify::proof_artifact_digest`.
+/// 32-byte `Digest` matching `zed_verify::proof_artifact_digest`.
 proof_artifact_digest(artifact: ZedProofArtifact) -> Digest {
   payload = write_artifact_payload(writer_new(), artifact).buf;
   hasher_new(#cert).write_str(proof_artifact_hash_tag()).write_bytes(payload).finish

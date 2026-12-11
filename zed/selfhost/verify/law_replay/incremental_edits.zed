@@ -367,7 +367,7 @@ sync_all_dirty_regions(
 /// Facade forwarding [build_bfs_regions] for callers importing `verify.law_replay.incremental_edits`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// [BfsRegionsOut] carrying BFS region tables.
@@ -376,7 +376,7 @@ edits_build_bfs_regions(m: ZirModule) -> BfsRegionsOut = build_bfs_regions(m);
 /// Facade forwarding [build_use_and_call_tables] for callers importing `verify.law_replay.incremental_edits`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [bfs_regions]: Reachable `RegionId`s in BFS order.
 /// - [region_owner_func]: Owning `FuncId` per `RegionId`.
 ///
@@ -392,7 +392,7 @@ edits_build_use_and_call_tables(
 ///
 /// ## Params
 /// - [ms]: Current [DigestMultiset].
-/// - [d]: Node [Digest] to decrement/remove.
+/// - [d]: Node `Digest` to decrement/remove.
 ///
 /// ## Returns
 /// Updated [DigestMultiset].
@@ -401,7 +401,7 @@ edits_remove_unreached(ms: DigestMultiset, d: Digest) -> DigestMultiset = remove
 /// Facade forwarding [in_region_producer] for callers importing `verify.law_replay.incremental_edits`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Target `RegionId`.
 /// - [vid]: Candidate `ValueId`.
 ///
@@ -416,7 +416,7 @@ edits_in_region_producer(m: ZirModule, rid: int, vid: int) -> #some(int) | #none
 /// Facade forwarding [has_child_regions] for callers importing `verify.law_replay.incremental_edits`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
 ///
 /// ## Returns

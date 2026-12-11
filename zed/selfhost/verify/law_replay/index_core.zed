@@ -36,7 +36,7 @@ import zir.remap.{NodeRemapInfo};
 /// - [use_counts]: Total active use count per `ValueId`.
 /// - [remap_by_node]: Index into `module.remaps` per `NodeId` (`-1` when absent).
 /// - [keypath_by_value]: Index into [keypaths] per `ValueId` (`-1` when absent).
-/// - [keypaths]: Attached [ValueKeyPath] provenance side-table for the indexed module.
+/// - [keypaths]: Attached `ValueKeyPath` provenance side-table for the indexed module.
 /// - [value_const]: `ConstId` per `ValueId` produced by `#const` (`-1` otherwise).
 /// - [region_parent]: Enclosing parent `RegionId` per `RegionId` (`-1` for top-level roots).
 /// - [purity]: Precomputed bottom-up [ReplayPurityCache].
@@ -79,11 +79,11 @@ replay_index_producer(idx: ReplayIndex, vid: int) -> #some(int) | #none {
   if p >= 0 then #some(p) else #none
 }
 
-/// Returns the [ConstVal] produced by [vid] when `vid` comes from a `#const` node.
+/// Returns the `ConstVal` produced by [vid] when `vid` comes from a `#const` node.
 ///
 /// ## Params
 /// - [idx]: Active [ReplayIndex].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -93,11 +93,11 @@ replay_index_const_of(idx: ReplayIndex, m: ZirModule, vid: int) -> #some(ConstVa
   if cid >= 0 && cid < m.consts.len { #some(m.consts[cid] else #outOfBounds -> #unit) } else { #none }
 }
 
-/// Looks up the [NodeRemapInfo] attached to node [nid] in [m], if any.
+/// Looks up the `NodeRemapInfo` attached to node [nid] in [m], if any.
 ///
 /// ## Params
 /// - [idx]: Active [ReplayIndex].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -110,7 +110,7 @@ replay_index_remap_of(idx: ReplayIndex, m: ZirModule, nid: int) -> #some(NodeRem
   } else { #none }
 }
 
-/// Looks up the [ValueKeyPath] attached to [vid] in [idx], if any.
+/// Looks up the `ValueKeyPath` attached to [vid] in [idx], if any.
 ///
 /// ## Params
 /// - [idx]: Active [ReplayIndex].
@@ -163,7 +163,7 @@ local inc_use(counts: [int], vid: int) -> [int] = if vid >= 0 && vid < counts.le
 ///
 /// ## Params
 /// - [val_len]: Number of values in the module.
-/// - [keypaths]: Attached [ValueKeyPath] provenance table.
+/// - [keypaths]: Attached `ValueKeyPath` provenance table.
 /// - [counts]: Active use-count table.
 ///
 /// ## Returns
@@ -194,7 +194,7 @@ local index_keypaths(val_len: int, keypaths: [ValueKeyPath], counts: [int]) = lo
 /// Populates `value_producer` and `value_const` tables over `m.values` in $O(|V|)$ time.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// Record carrying `.vp` (`value_producer`) and `.vc` (`value_const`).
@@ -223,7 +223,7 @@ local build_producer_tables(m: ZirModule) = loop vid {
 /// Scans all regions of [m] to accumulate `use_counts` and `region_parent` in $O(V + E)$.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// Record carrying `.uc` (`use_counts`) and `.rp` (`region_parent`).
@@ -284,7 +284,7 @@ local scan_region_uses(m: ZirModule) = loop rid {
 /// Call `verify.law_replay.index.replay_index_build` to also populate `purity`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule]; its `keypaths` table supplies the keypath provenance.
+/// - [m]: Source `ZirModule`; its `keypaths` table supplies the keypath provenance.
 ///
 /// ## Returns
 /// Populated [ReplayIndex] ready for bottom-up purity caching.

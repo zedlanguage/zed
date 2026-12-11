@@ -45,7 +45,7 @@ import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
 /// ## Fields
 /// - [idx]: Operand position inside `inputs`.
 /// - [val]: Resolved `ValueId` carrying the failure atom.
-/// - [sym]: Interned failure atom [SymId].
+/// - [sym]: Interned failure atom `SymId`.
 local struct FailOperand { idx: int, val: int, sym: SymId }
 
 /// Snapshot of one matched `#elseHandle` candidate before replay rewrites begin.
@@ -54,7 +54,7 @@ local struct FailOperand { idx: int, val: int, sym: SymId }
 /// - [rid]: Enclosing `RegionId`.
 /// - [nid]: `ElseHandle` `NodeId`.
 /// - [body]: Guarded body `RegionId`.
-/// - [arms]: Pool span of [ElseArm] handlers.
+/// - [arms]: Pool span of `ElseArm` handlers.
 /// - [default_arm]: Optional fallback handler region.
 local struct ElseCandidate { rid: int, nid: int, body: int, arms: IdSpan, default_arm: OptRegionId }
 
@@ -84,7 +84,7 @@ replay_failure_bubbling(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> Batch
 /// Finds the first resolved operand in [inputs] that statically produces a failure atom.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [b]: Active [ReplayBatch].
 /// - [inputs]: Node input `ValueId` list.
@@ -109,7 +109,7 @@ local find_first_fail_operand(m: ZirModule, idx: ReplayIndex, b: ReplayBatch, in
 /// Checks that every sibling operand other than [fail] is pure non-atom or an identical bare failure atom.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [b]: Active [ReplayBatch].
 /// - [inputs]: Node input `ValueId` list.
@@ -171,10 +171,10 @@ local try_bubble_failure_one(st: BatchModOut, idx: ReplayIndex, nid: int) -> Bat
 /// Mirrors `group_c3::is_bare_const_atom`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [v]: Candidate `ValueId`.
-/// - [sym]: Expected atom [SymId].
+/// - [sym]: Expected atom `SymId`.
 ///
 /// ## Returns
 /// `true` iff `const_of(v) == #atom(sym)`.
@@ -223,10 +223,10 @@ replay_else_recovery(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchMod
 /// Resolves the handler `RegionId` matching failure atom [sym] in [arms], falling back to [default_arm].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [arms]: Pool span of [ElseArm] handlers.
+/// - [m]: Owning `ZirModule`.
+/// - [arms]: Pool span of `ElseArm` handlers.
 /// - [default_arm]: Optional fallback handler region.
-/// - [sym]: Raised static failure atom [SymId].
+/// - [sym]: Raised static failure atom `SymId`.
 ///
 /// ## Returns
 /// `#some(handler_rid)` or `#none`.

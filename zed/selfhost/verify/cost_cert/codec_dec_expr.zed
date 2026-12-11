@@ -1,4 +1,4 @@
-//! Canonical binary decoders for [Rat], [SizeVar], [CostMonomial], and [CostExpr].
+//! Canonical binary decoders for `Rat`, [SizeVar], [CostMonomial], and [CostExpr].
 //!
 //! Mirrors: crates/zed-verify/src/cost_cert/codec.rs (expression decoding helpers). Enforces anti-OOM element
 //! caps, reduced rational canonicality, strictly ascending monomial factors, and strictly descending
@@ -28,7 +28,7 @@ struct ReadU16 { val: int, reader: Reader }
 /// Result of [read_u16].
 type ReadU16Res = #ok(ReadU16) | #err(CertError);
 
-/// Decoded reduced [Rat] paired with the advanced [Reader].
+/// Decoded reduced `Rat` paired with the advanced [Reader].
 ///
 /// ## Fields
 /// - [val]: canonical rational value.
@@ -95,7 +95,7 @@ read_u16(r: Reader) -> ReadU16Res {
   }
 }
 
-/// Decodes a canonical reduced [Rat] (`den > 0`, `gcd(|num|, den) == 1`) from [r].
+/// Decodes a canonical reduced `Rat` (`den > 0`, `gcd(|num|, den) == 1`) from [r].
 ///
 /// ## Params
 /// - [r]: active reader.

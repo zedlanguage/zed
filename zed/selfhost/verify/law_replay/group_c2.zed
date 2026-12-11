@@ -44,8 +44,8 @@ import zir.remap.{NodeRemapInfo, RemapMoveKind, ZirReindexMeta};
 ///
 /// ## Fields
 /// - [r_nid]: Producer `Reindex` `NodeId`.
-/// - [info]: Attached [NodeRemapInfo].
-/// - [move_kind]: Conservation-law [RemapMoveKind] of the `Reindex`.
+/// - [info]: Attached `NodeRemapInfo`.
+/// - [move_kind]: Conservation-law `RemapMoveKind` of the `Reindex`.
 local struct KeyOnlyMatch { r_nid: int, info: NodeRemapInfo, move_kind: RemapMoveKind }
 
 /// Law 14 (`GenUnfoldingPeel`): Peels the first element from `RangeMake` / literal seq in `PrefixScan`.
@@ -103,7 +103,7 @@ replay_gen_key_only_split(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> Bat
 /// Matches a same-region `Reindex` producer with `has_val_fn = true` feeding length node [nid].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [b]: Active [ReplayBatch].
 /// - [rid]: Region of [nid].
@@ -144,7 +144,7 @@ local match_key_only_source(
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [rid]: Enclosing `RegionId`.
 /// - [nid]: Candidate `*Len` `NodeId`.
-/// - [len_op]: Specific length [PrimOp].
+/// - [len_op]: Specific length `PrimOp`.
 ///
 /// ## Returns
 /// Updated [BatchModOut].

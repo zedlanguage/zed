@@ -303,7 +303,7 @@ bilinear_hash_tag() -> Utf8String = bilinear_cert_hash_tag();
 /// - [cert]: bilinear certificate.
 ///
 /// ## Returns
-/// Canonical `Domain::Cert` BLAKE3-256 [Digest].
+/// Canonical `Domain::Cert` BLAKE3-256 `Digest`.
 bilinear_digest(cert: BilinearCert) -> Digest = bilinear_cert_digest(cert);
 
 /// Re-exports `encode_bilinear_cert` from `verify.bilinear.codec`.

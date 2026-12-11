@@ -36,7 +36,7 @@ struct ThetaSlots { node: int, slots: [bool] }
 /// Independently replayed fusion step mirroring `replay::ReplayedFusion`.
 ///
 /// ## Fields
-/// - [module]: Compacted replayed [ZirModule].
+/// - [module]: Compacted replayed `ZirModule`.
 /// - [fused_thetas]: Post-compaction `NodeId`s of the synthesized outer fused `Theta`s.
 /// - [deforested_count]: Number of intermediate containers removed.
 /// - [is_affine_layout]: `true` when every reindex stage is an affine layout bijection.
@@ -64,7 +64,7 @@ struct StageProps { idx_ok: bool, key_ok: bool, may_shrink: bool }
 /// Mirrors `replay::finish_replay`; a dropped `Theta` keeps its pre-compaction ID (Rust `unwrap_or(pre_tn)`).
 ///
 /// ## Params
-/// - [m]: Replayed [ZirModule] before compaction.
+/// - [m]: Replayed `ZirModule` before compaction.
 /// - [batch]: Active [EditBatch].
 /// - [pre_thetas]: Fused `Theta`s with their slot uniqueness, in pre-compaction IDs.
 /// - [deforested_count]: Number of deforested containers.
@@ -208,7 +208,7 @@ struct VerticalChain {
 /// Result of emitting one fused vertical `Theta` (Rust `(NodeId, Vec<bool>, bool)` plus the threaded state).
 ///
 /// ## Fields
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [batch]: Updated [EditBatch].
 /// - [theta_nid]: Fused `Theta` `NodeId`.
 /// - [slot_unique]: Expected uniqueness flag per accumulator slot.
@@ -226,7 +226,7 @@ struct VertEmitOut {
 /// Returns `true` for each fact whose alias class is `#unique`.
 ///
 /// ## Params
-/// - [facts]: Accumulator [EdgeFact]s.
+/// - [facts]: Accumulator `EdgeFact`s.
 ///
 /// ## Returns
 /// One flag per fact.

@@ -39,7 +39,7 @@ import zir.ir.{ZirModule, zir_module_new};
 
 import zir.validate.{validate_module};
 
-/// Optional materialized [ZirModule] tracked across mixed steps.
+/// Optional materialized `ZirModule` tracked across mixed steps.
 type OptZirModule = #none | #some(ZirModule);
 
 /// Optional active [IncrementalReplayState] threaded across consecutive law/domain-fact steps.
@@ -53,7 +53,7 @@ type OptIncState = #none | #some(IncrementalReplayState);
 /// - [law_steps]: Count of replayed algebraic law steps.
 /// - [fusion_reports]: Ordered verified [FusionAuditReport]s.
 /// - [domain_fact_steps]: Count of verified domain-fact steps.
-/// - [current]: Latest materialized [ZirModule] after an intermediate fusion or boundary flush.
+/// - [current]: Latest materialized `ZirModule` after an intermediate fusion or boundary flush.
 /// - [inc]: Active persistent [IncrementalReplayState] when inside a law run.
 /// - [cur_rc_audited]: `true` when the latest module already passed Perceus RC audit.
 struct CombinedStepAcc {
@@ -73,8 +73,8 @@ type AccStepRes = #ok(CombinedStepAcc) | #err(CombinedReplayError);
 /// Mirrors `crates/zed-verify/src/cert_replay.rs::validate_and_hash`.
 ///
 /// ## Params
-/// - [m]: Target [ZirModule].
-/// - [interner]: Symbol [StringInterner].
+/// - [m]: Target `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok(Digest)` or `#err(ZirError)`.
@@ -108,14 +108,14 @@ default_rewrite_step() -> RewriteStep = RewriteStep(
   justification: #justLaw(LawJust(law_id: #identityReindex, side: #none)),
 );
 
-/// Returns the active [ZirModule] from [acc], falling back to initial [before].
+/// Returns the active `ZirModule` from [acc], falling back to initial [before].
 ///
 /// ## Params
 /// - [acc]: Active [CombinedStepAcc].
 /// - [before]: Initial module before step 0.
 ///
 /// ## Returns
-/// Current active [ZirModule].
+/// Current active `ZirModule`.
 acc_active_module(acc: CombinedStepAcc, before: ZirModule) -> ZirModule = match acc.current {
   #some(m) -> m,
   #none -> before,
@@ -126,11 +126,11 @@ acc_active_module(acc: CombinedStepAcc, before: ZirModule) -> ZirModule = match 
 /// Mirrors `crates/zed-verify/src/cert_replay.rs::replay_trace_step` 1-to-1.
 ///
 /// ## Params
-/// - [prev]: Pre-step [ZirModule] snapshot.
-/// - [next_state]: Post-step [ZirModule] snapshot.
+/// - [prev]: Pre-step `ZirModule` snapshot.
+/// - [next_state]: Post-step `ZirModule` snapshot.
 /// - [step]: Certificate [RewriteStep].
 /// - [step_idx]: Zero-based step index.
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [CombinedReplayContext].
 /// - [acc]: Active [CombinedStepAcc].
 ///
@@ -184,10 +184,10 @@ local replay_trace_step(
 /// Replays all steps of a non-empty trace against [states_after] and audits final RC balance.
 ///
 /// ## Params
-/// - [init_mod]: Validated initial [ZirModule].
+/// - [init_mod]: Validated initial `ZirModule`.
 /// - [states_after]: Ordered post-step snapshots (`len == cert.steps.len >= 1`).
 /// - [cert]: Validated [VerifyCert].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [CombinedReplayContext].
 ///
 /// ## Returns
@@ -243,10 +243,10 @@ local replay_nonempty_trace(
 /// Mirrors `crates/zed-verify/src/cert_replay.rs::verify_combined_trace` 1-to-1.
 ///
 /// ## Params
-/// - [init_mod]: Initial [ZirModule] before step 0.
+/// - [init_mod]: Initial `ZirModule` before step 0.
 /// - [states_after]: Ordered post-step snapshots (`len == cert.steps.len`).
 /// - [cert]: Mixed rewrite [VerifyCert].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Policy [CombinedReplayContext].
 ///
 /// ## Returns

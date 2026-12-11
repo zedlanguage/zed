@@ -112,7 +112,7 @@ local dec_use(st: DecState, v: int) -> DecState = if v >= 0 && v < st.live_uses.
 /// through [batch] first.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Current [EditBatch].
 /// - [live_uses]: Dense use-count array after the region BFS.
 ///
@@ -144,7 +144,7 @@ local bump_keypath_uses(m: ZirModule, batch: EditBatch, live_uses: [int]) -> [in
 /// Mirrors `prune::compute_live_use_counts` via iterative BFS.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Current [EditBatch].
 /// - [by_region]: Helper nodes indexed by `RegionId`.
 ///
@@ -216,7 +216,7 @@ compute_live_use_counts(m: ZirModule, batch: EditBatch, by_region: Map(int, [int
 /// Mirrors `prune::seed_dead_node_inputs`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Current [EditBatch].
 ///
 /// ## Returns
@@ -290,7 +290,7 @@ seed_dead_node_inputs(m: ZirModule, batch: EditBatch) -> [int] {
 /// Mirrors `prune::decrement_node_uses`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [batch]: Current [EditBatch].
 /// - [nid]: Newly killed `NodeId`.
 /// - [by_region]: Helper nodes indexed by `RegionId`.

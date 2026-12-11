@@ -144,7 +144,7 @@ push_region_result_user(m: Map(int, [int]), vid: int, rid: int) -> Map(int, [int
 /// Mirrors `incremental_edits.rs::build_bfs_regions`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// [BfsRegionsOut] carrying `bfs_regions`, `region_bfs_pos`, and `region_owner_func`.
@@ -210,7 +210,7 @@ build_bfs_regions(m: ZirModule) -> BfsRegionsOut {
 /// Records node-level reverse def-use and direct-call flags for one region [rid].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [rid]: Target `RegionId`.
 /// - [caller]: Owning `FuncId` (`-1` when none).
 /// - [vu0]: Initial `value_users` table.
@@ -259,7 +259,7 @@ local scan_region_node_uses(m: ZirModule, rid: int, caller: int, vu0: [[int]], f
 /// Mirrors `incremental_edits.rs::build_use_and_call_tables`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [bfs_regions]: Reachable `RegionId`s in BFS order.
 /// - [region_owner_func]: Owning `FuncId` per `RegionId` (`-1` when unreachable).
 ///
@@ -295,7 +295,7 @@ build_use_and_call_tables(m: ZirModule, bfs_regions: [int], region_owner_func: [
 ///
 /// ## Params
 /// - [ms]: Current [DigestMultiset].
-/// - [d]: Node [Digest] to decrement/remove.
+/// - [d]: Node `Digest` to decrement/remove.
 ///
 /// ## Returns
 /// Updated [DigestMultiset].
@@ -306,7 +306,7 @@ remove_unreached(ms: DigestMultiset, d: Digest) -> DigestMultiset = digest_multi
 /// Mirrors `incremental_edits.rs::in_region_producer`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Target `RegionId`.
 /// - [vid]: Candidate `ValueId`.
 ///
@@ -326,7 +326,7 @@ in_region_producer(m: ZirModule, rid: int, vid: int) -> #some(int) | #none = if 
 /// child-bearing structural nodes consistently with `for_each_child_region_ids`).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
 ///
 /// ## Returns

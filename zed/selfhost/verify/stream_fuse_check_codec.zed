@@ -63,7 +63,7 @@ struct ReadBool { val: bool, reader: Reader }
 /// Result of [read_stream_bool].
 type ReadBoolRes = #ok(ReadBool) | #err(CertError);
 
-/// Decoded [OrderTag] paired with advanced [Reader].
+/// Decoded `OrderTag` paired with advanced [Reader].
 ///
 /// ## Fields
 /// - [order]: decoded order tag.
@@ -83,7 +83,7 @@ struct ReadOptStage { stage: OptStageId, reader: Reader }
 /// Result of [read_stream_opt_stage].
 type ReadOptStageRes = #ok(ReadOptStage) | #err(CertError);
 
-/// Decoded [OptStreamWitness] paired with advanced [Reader].
+/// Decoded `OptStreamWitness` paired with advanced [Reader].
 ///
 /// ## Fields
 /// - [witness]: decoded optional injectivity witness.
@@ -208,7 +208,7 @@ local write_cert_body(w: Writer, cert: StreamFuseCert) -> Writer {
 /// - [kind]: typed step transformation witness.
 ///
 /// ## Returns
-/// Framed `Domain::Zir` BLAKE3-256 [Digest] committing `(before_chain_digest, kind)`.
+/// Framed `Domain::Zir` BLAKE3-256 `Digest` committing `(before_chain_digest, kind)`.
 compute_stream_fuse_step_digest(before_chain_digest: Digest, kind: StreamFuseStepKind) -> Digest {
   payload = writer_into_bytes(write_step_kind(writer_digest(writer_new(), before_chain_digest), kind));
   hasher_new(#zir).write_str(stream_fuse_step_hash_tag()).write_bytes(payload).finish
@@ -221,7 +221,7 @@ compute_stream_fuse_step_digest(before_chain_digest: Digest, kind: StreamFuseSte
 /// - [cert]: stream fusion certificate.
 ///
 /// ## Returns
-/// Canonical 32-byte certificate [Digest].
+/// Canonical 32-byte certificate `Digest`.
 compute_stream_fuse_cert_digest(cert: StreamFuseCert) -> Digest {
   payload = writer_into_bytes(write_cert_body(writer_new(), cert));
   hasher_new(#zir).write_str(stream_fuse_cert_hash_tag()).write_bytes(payload).finish
@@ -256,7 +256,7 @@ read_stream_bool(r: Reader) -> ReadBoolRes {
   }
 }
 
-/// Decodes an [OrderTag] (`0..=3`) from [r].
+/// Decodes an `OrderTag` (`0..=3`) from [r].
 ///
 /// ## Params
 /// - [r]: active reader.
@@ -298,7 +298,7 @@ read_stream_opt_stage(r: Reader) -> ReadOptStageRes {
   }
 }
 
-/// Decodes a [ZirEdgeInvertibility] tag byte (`0..=3`), returning `#none` if out of range.
+/// Decodes a `ZirEdgeInvertibility` tag byte (`0..=3`), returning `#none` if out of range.
 local decode_invertibility(tag: int) -> #none | #some(ZirEdgeInvertibility) = match tag {
   0 -> #some(#bijective),
   1 -> #some(#injective),
@@ -307,7 +307,7 @@ local decode_invertibility(tag: int) -> #none | #some(ZirEdgeInvertibility) = ma
   _ -> #none,
 };
 
-/// Decodes a [ZirProofGrade] tag byte (`0..=6`), returning `#none` if out of range.
+/// Decodes a `ZirProofGrade` tag byte (`0..=6`), returning `#none` if out of range.
 local decode_proof_grade(tag: int) -> #none | #some(ZirProofGrade) = match tag {
   0 -> #some(#axiom),
   1 -> #some(#checkedExhaustive),
@@ -319,7 +319,7 @@ local decode_proof_grade(tag: int) -> #none | #some(ZirProofGrade) = match tag {
   _ -> #none,
 };
 
-/// Decodes the body of a present [StreamInjectivityWitness] after tag `1`.
+/// Decodes the body of a present `StreamInjectivityWitness` after tag `1`.
 ///
 /// ## Params
 /// - [r]: reader positioned at the catalog-entry byte.
@@ -374,7 +374,7 @@ local read_witness_body(r: Reader) -> ReadOptWitnessRes {
   }
 }
 
-/// Decodes an optional [StreamInjectivityWitness] (`0` = `#none`, `1` + body = `#some`) from [r].
+/// Decodes an optional `StreamInjectivityWitness` (`0` = `#none`, `1` + body = `#some`) from [r].
 ///
 /// ## Params
 /// - [r]: active reader.

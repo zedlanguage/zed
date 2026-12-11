@@ -68,7 +68,7 @@ local push_unseen_regions(stack: [(int, bool)], rids: [int], seen: Map(int, bool
 /// Expands one unvisited region [rid] by pushing all child and HOF-lambda regions onto [base].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [rid]: Region being expanded.
 /// - [base]: Stack already containing `(rid, true)`.
@@ -96,7 +96,7 @@ local expand_region_state(m: ZirModule, idx: ReplayIndex, rid: int, base: [(int,
 /// Mirrors `purity_cache.rs::compute_postorder`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 ///
 /// ## Returns
@@ -153,7 +153,7 @@ local compute_postorder(m: ZirModule, idx: ReplayIndex) -> [int] {
 /// Evaluates node and region purity for every region in [postorder] into `(np, rp, rc)`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [postorder]: Bottom-up region visitation order.
 /// - [np0]: Initial `node_pure` table.
@@ -211,7 +211,7 @@ local evaluate_regions_postorder(
 /// Mirrors `ReplayPurityCache::build`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [idx]: Raw [ReplayIndex].
 ///
 /// ## Returns
@@ -231,7 +231,7 @@ purity_cache_build(m: ZirModule, idx: ReplayIndex) -> ReplayPurityCache {
 /// Collects bottom-up postorder of all regions reachable from a single function [root].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [root]: Function body `RegionId`.
 ///
@@ -314,7 +314,7 @@ local grow_ints(xs: [int], target_len: int, val: int) -> [int] = loop {
 ///
 /// ## Params
 /// - [cache]: Current [ReplayPurityCache].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [root]: Function body `RegionId`.
 ///
@@ -338,7 +338,7 @@ purity_cache_refresh_func(
 /// Mirrors `purity_cache.rs::region_cannot_fail_cached`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [root]: Target `RegionId`.
 ///
@@ -394,7 +394,7 @@ replay_purity_cache_update(
 /// Convenience wrapper for [node_pure_total_with_table].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: Target `NodeId`.
 /// - [region_pure]: Memoized region purity table.
@@ -411,7 +411,7 @@ purity_node_total_with_table(
 /// Convenience wrapper for [for_each_child_region_ids].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns

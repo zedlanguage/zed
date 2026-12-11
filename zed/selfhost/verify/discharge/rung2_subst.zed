@@ -39,7 +39,7 @@ struct ResidueInfo { modulus: int, rem: int }
 /// Single `(var, info)` entry inside the Stage 2 CRT residue map.
 ///
 /// ## Fields
-/// - [var]: binder [SymId].
+/// - [var]: binder `SymId`.
 /// - [info]: merged [ResidueInfo] for [var].
 struct ResidueEntry { var: SymId, info: ResidueInfo }
 
@@ -53,7 +53,7 @@ type OptResidueInfo = #riNone | #riSome(ResidueInfo);
 /// Single eliminated equality step `var == repl` recorded by Stage 1.
 ///
 /// ## Fields
-/// - [var]: eliminated variable [SymId].
+/// - [var]: eliminated variable `SymId`.
 /// - [repl]: replacement expression substituted for [var].
 struct EqStep { var: SymId, repl: ProofExpr }
 
@@ -110,7 +110,7 @@ local type OptResidueEntry = #reNone | #reSome(ResidueEntry);
 ///
 /// ## Params
 /// - [entries]: active residue entries.
-/// - [var]: binder [SymId] to query.
+/// - [var]: binder `SymId` to query.
 ///
 /// ## Returns
 /// `#riSome(info)` if present, otherwise `#riNone`.
@@ -132,7 +132,7 @@ residue_list_get(entries: [ResidueEntry], var: SymId) -> OptResidueInfo {
 ///
 /// ## Params
 /// - [entries]: input residue entry list.
-/// - [var]: binder [SymId].
+/// - [var]: binder `SymId`.
 /// - [info]: new merged [ResidueInfo].
 ///
 /// ## Returns
@@ -157,7 +157,7 @@ local residue_list_set(entries: [ResidueEntry], var: SymId, info: ResidueInfo) -
 ///
 /// ## Params
 /// - [entries]: input residue entry list.
-/// - [var]: binder [SymId] to delete.
+/// - [var]: binder `SymId` to delete.
 ///
 /// ## Returns
 /// Filtered residue entry list without [var].
@@ -194,7 +194,7 @@ local subst_expr_list(exprs: [ProofExpr], env: ExprEnv) -> [ProofExpr] {
 ///
 /// ## Params
 /// - [p]: candidate premise expression.
-/// - [eliminated]: [SymId]s already eliminated by earlier steps.
+/// - [eliminated]: `SymId`s already eliminated by earlier steps.
 ///
 /// ## Returns
 /// `#eqsSome(step)` when eligible, otherwise `#eqsNone`.
@@ -216,7 +216,7 @@ local extract_eq_step(p: ProofExpr, eliminated: [SymId]) -> OptEqStep = match p 
 /// ## Fields
 /// - [cur_prems]: current rewritten premise expressions.
 /// - [cur_goal]: current rewritten goal expression.
-/// - [eliminated]: [SymId]s already eliminated.
+/// - [eliminated]: `SymId`s already eliminated.
 /// - [steps]: ordered list of elimination steps.
 local struct EqLoopState { cur_prems: [ProofExpr], cur_goal: ProofExpr, eliminated: [SymId], steps: [EqStep] }
 
@@ -267,7 +267,7 @@ apply_equality_premises(premises: [ProofExpr], goal: ProofExpr) -> EqSubstRes {
 ///
 /// ## Params
 /// - [binders]: obligation binder list.
-/// - [sym]: variable [SymId] to test.
+/// - [sym]: variable `SymId` to test.
 ///
 /// ## Returns
 /// `true` iff [sym] has domain `#bdInt` or `#bdIntRange`.

@@ -18,23 +18,23 @@ import resolve.walk_push.{wpush};
 
 import span.types.{Span, span_synthetic};
 
-/// Synced `fn` `binder_target` mirroring Rust implementation.
+/// Converts a remap binder [b] into a `BindTarget` (`#bindWild` or `#bindName`).
 local binder_target(b: AstRemapBinder) -> BindTarget = match b.name {
   #none -> #bindWild,
   sym -> #bindName(sym),
 };
 
-/// Synced `fn` `dummy_remap_binder` mirroring Rust implementation.
+/// Returns an empty sentinel `AstRemapBinder` for out-of-bounds array fallbacks.
 local dummy_remap_binder() -> AstRemapBinder = AstRemapBinder(name: #none, span: span_synthetic());
 
-/// Synced `fn` `dummy_remap_level` mirroring Rust implementation.
+/// Returns an empty sentinel `AstRemapOutLevel` for out-of-bounds array fallbacks.
 local dummy_remap_level() -> AstRemapOutLevel = AstRemapOutLevel(
   label: #none,
   expr: -1,
   span: span_synthetic(),
 );
 
-/// Synced `fn` `remap_child_exprs_rev` mirroring Rust implementation.
+/// Collects child expression IDs of remap clause [r] in reverse push order for LIFO worklists.
 remap_child_exprs_rev(r: AstRemapClause) -> [int] {
   base: [int] = if r.reducer >= 0 then [r.reducer, r.out_val] else [r.out_val];
   with_keys = loop {
@@ -49,7 +49,7 @@ remap_child_exprs_rev(r: AstRemapClause) -> [int] {
   with_keys.push(r.source)
 }
 
-/// Synced `fn` `push_remap` mirroring Rust implementation.
+/// Pushes lexical scope and resolution work items for remap clause [r] onto [work].
 push_remap(r: AstRemapClause, span: Span, work: [Work]) -> [Work] {
   w0: [Work] = if r.reducer >= 0 then wpush(work, #workExpr(r.reducer)) else work;
   w1 = wpush(wpush(w0, #workExitScope), #workExpr(r.out_val));
@@ -80,7 +80,7 @@ push_remap(r: AstRemapClause, span: Span, work: [Work]) -> [Work] {
   wpush(wpush(w4, #workEnterScope(#skLambda, span)), #workExpr(r.source))
 }
 
-/// Synced `fn` `hash_remap_expr` mirroring Rust implementation.
+/// Feeds canonical alpha-normalized structure of remap clause [r] into hasher [h] and queues child work.
 hash_remap_expr(r: AstRemapClause, interner: StringInterner, h: FramedHasher, work: [HashWork]) -> (
   FramedHasher,
   [HashWork],
@@ -129,7 +129,7 @@ hash_remap_expr(r: AstRemapClause, interner: StringInterner, h: FramedHasher, wo
   (h2, w4.push(#hwPushScope).push(#hwExpr(r.source)))
 }
 
-/// Synced `fn` `push_ref_remap` mirroring Rust implementation.
+/// Pushes reference-scanning work items for remap clause [r] onto [work].
 push_ref_remap(r: AstRemapClause, work: [RefWork]) -> [RefWork] {
   w0: [RefWork] = if r.reducer >= 0 then work.push(#rwExpr(r.reducer)) else work;
   w1 = w0.push(#rwPopScope).push(#rwExpr(r.out_val));

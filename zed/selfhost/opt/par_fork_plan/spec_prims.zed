@@ -118,6 +118,7 @@ local is_impure_or_callback_spec_prim(op: PrimOp) -> bool = match op {
   #seqChunkBy -> true,
   #prefixScan -> true,
   #join3 -> true,
+  #collPatch -> true,
   _ -> false,
 };
 

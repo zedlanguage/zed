@@ -161,7 +161,7 @@ local write_payload(w: Writer, cert: TraceOrderCert) -> Writer {
 /// - [cert]: trace-order certificate.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 compute_trace_order_cert_digest(cert: TraceOrderCert) -> Digest {
   payload = writer_into_bytes(write_payload(writer_new(), cert));
   hasher_new(#cert).write_str(trace_order_cert_hash_tag()).write_bytes(payload).finish

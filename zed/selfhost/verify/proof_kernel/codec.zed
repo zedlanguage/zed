@@ -212,7 +212,7 @@ local write_proof_term(w: Writer, root: ProofTerm) -> Writer = loop {
 /// - [term]: Target [ProofTerm].
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 proof_term_digest(term: ProofTerm) -> Digest {
   payload = write_proof_term(writer_new(), term).buf;
   hasher_new(#cert).write_str(proof_term_hash_tag()).write_bytes(payload).finish

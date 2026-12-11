@@ -203,7 +203,7 @@ rat_inv_pow2(shift: int) -> Rat {
   rat_new_zed(1, den) else #divByZero -> rat_zero()
 }
 
-/// Exact rational division returning `0` on any [num.error.NumError] (used only after nonzero guards).
+/// Exact rational division returning `0` on any `num.error.NumError` (used only after nonzero guards).
 ///
 /// ## Params
 /// - [a]: dividend rational.

@@ -34,11 +34,11 @@ type AppenderMatch = (AppShape, [int], #some(int) | #none);
 /// Mirrors `roles::match_appender_shape`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [outer_node]: Outer theta `NodeId`.
 /// - [body]: Loop body `RegionId`.
-/// - [reg]: Loop body [Region].
+/// - [reg]: Loop body `Region`.
 /// - [pn]: `(NodeId, Node)` producing the accumulator's next value.
 /// - [acc_param]: Accumulator parameter `ValueId`.
 ///
@@ -89,11 +89,11 @@ match_appender_shape(
 /// (which inverts the predicate).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [outer_node]: Outer theta `NodeId`.
 /// - [body]: Loop body `RegionId`.
-/// - [reg]: Loop body [Region].
+/// - [reg]: Loop body `Region`.
 /// - [gp]: `(gamma NodeId, predicate ValueId)`.
 /// - [brs]: The two branch `RegionId`s.
 /// - [acc_param]: Accumulator parameter `ValueId`.
@@ -141,7 +141,7 @@ local match_filter_map_gamma(
 /// Tries one `(skip, keep, invert_pred)` orientation of a FilterMap gamma.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [outer_node]: Outer theta `NodeId`.
 /// - [br]: `(body RegionId, body Region)`.
@@ -192,7 +192,7 @@ local try_filter_orientation(
 /// Matches a branch whose sole result is `#arrayPush(acc_param, yielded)` produced inside the branch.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [br]: Branch `RegionId`.
 /// - [acc_param]: Accumulator parameter `ValueId`.

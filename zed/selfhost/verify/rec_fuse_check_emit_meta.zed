@@ -38,7 +38,7 @@ import zir.keypath.{KeyStep, ValueKeyPath, keypath_from_steps};
 
 import zir.remap.{NodeRemapInfo};
 
-/// Returns a sentinel [NodeRemapInfo] for unreachable bounds-checked fallbacks.
+/// Returns a sentinel `NodeRemapInfo` for unreachable bounds-checked fallbacks.
 local default_remap_info() -> NodeRemapInfo = NodeRemapInfo(
   node: -1,
   op: #group,
@@ -123,7 +123,7 @@ local maybe_attach_kp(
 /// Mirrors `rec_fuse_check_emit::attach_func_metadata_many`.
 ///
 /// ## Params
-/// - [orig]: Source [ZirModule].
+/// - [orig]: Source `ZirModule`.
 /// - [old_body]: Root `RegionId` of the rewritten function in [orig].
 /// - [em]: Active [VerifyEmitter].
 /// - [sc]: Populated [VerifyCloneScratch].

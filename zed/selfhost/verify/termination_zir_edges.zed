@@ -376,12 +376,15 @@ local measure_by_edge(scc: TerminationSccCert) -> [OptMeasureCall] {
     while i < scc.call_edges.len;
     o' = o.push(none);
   }.o;
+  empty_mtab: [OptMeasureCall] = [];
   match eff {
     #explicitMeasure(em) -> loop i {
       initial .tab = base;
       while i < em.call_witnesses.len;
       cw = em.call_witnesses[i] else #outOfBounds -> none.val;
-      tab' = tab.set(cw.call_edge_idx, OptMeasureCall(has: true, val: cw)) else #outOfBounds -> tab;
+      if cw.call_edge_idx >= 0 && cw.call_edge_idx < tab.len {
+        tab' = tab.set(cw.call_edge_idx, OptMeasureCall(has: true, val: cw)) else #outOfBounds -> empty_mtab;
+      };
     }.tab,
     #acyclic -> base,
     #structuralDescent(_) -> base,
@@ -421,13 +424,15 @@ verify_call_edges_against_zir(scc: TerminationSccCert, facts: [ZirMemberFacts]) 
         decrease: linear_obligation_default(),
       ),
     );
+    empty_bs: [SiteBucket] = [];
+    empty_sites: [ZirCallSite] = [];
     st = loop eidx {
       initial .bs = bk.buckets;
       initial .res: GroundRes = #ok(false);
       initial run = true;
       while eidx < scc.call_edges.len && run;
       edge = scc.call_edges[eidx] else #outOfBounds -> def_e;
-      pos = find_bucket(bs, edge.caller, edge.callee);
+      pos = find_bucket(bk.by_pair, edge.caller, edge.callee);
       b: SiteBucket = bs[pos] else #outOfBounds -> def_b;
       if pos < 0 || b.sites.len == 0 {
         res' = #err(#zirBindingMismatch("certificate call edge has no matching ZIR Apply site"));
@@ -444,11 +449,12 @@ verify_call_edges_against_zir(scc: TerminationSccCert, facts: [ZirMemberFacts]) 
             run' = false;
           },
           #ok(sm) -> {
-            // `swap_remove`: the last site moves into the matched slot.
-            last = b.sites[b.sites.len - 1] else #outOfBounds -> zir_call_site_default();
-            moved = b.sites.set(sm.idx, last) else #outOfBounds -> b.sites;
-            rest = moved.slice(0, moved.len - 1);
-            bs' = bs.set(pos, b with { sites = rest }) else #outOfBounds -> bs;
+            // `swap_remove`: pop the last site and place it into the matched slot at `RC=1`.
+            (popped, last) = b.sites.pop() else #empty -> (empty_sites, zir_call_site_default());
+            rest = if sm.idx < popped.len { popped.set(sm.idx, last) else #outOfBounds -> empty_sites } else {
+              popped
+            };
+            bs' = bs.set(pos, b with { sites = rest }) else #outOfBounds -> empty_bs;
             res' = match res { #ok(prev) -> #ok(prev || sm.used), #err(e) -> #err(e) };
           },
         };

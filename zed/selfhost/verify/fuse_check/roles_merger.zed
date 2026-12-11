@@ -29,12 +29,12 @@ import zir.ir_ops.{ElseArm, IdSpan};
 /// Mirrors `roles::match_map_merger_role`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [outer_node]: Outer theta `NodeId`.
 /// - [body]: Loop body `RegionId`.
-/// - [reg]: Loop body [Region].
+/// - [reg]: Loop body `Region`.
 /// - [pn]: `(set NodeId, Node)`.
 /// - [acc_param]: Accumulator parameter `ValueId`.
 ///
@@ -97,10 +97,10 @@ local position_of(xs: [int], v: int) -> #some(int) | #none = loop i {
 /// Finds the first `#mapGet` on the accumulator (or its forwarded parameter) inside an else body.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [eb]: Else body `RegionId`.
-/// - [eb_reg]: Else body [Region].
+/// - [eb_reg]: Else body `Region`.
 /// - [acc_param]: Accumulator parameter `ValueId`.
 /// - [forwarded]: Else-body parameter receiving the accumulator, if any.
 ///
@@ -133,8 +133,8 @@ local find_map_get_in(
 /// Tests whether an else-handle catches `#notFound` (via a default arm or a named arm).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [interner]: Symbol [StringInterner].
+/// - [m]: Owning `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
 /// - [arms]: Else-arm span.
 /// - [default_arm]: Optional default arm region.
 ///
@@ -163,10 +163,10 @@ local catches_not_found(
 /// Mirrors `roles::find_guarded_map_get`: the first such handle must catch `#notFound`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
-/// - [interner]: Symbol [StringInterner].
-/// - [reg]: Loop body [Region].
+/// - [interner]: Symbol `StringInterner`.
+/// - [reg]: Loop body `Region`.
 /// - [acc_param]: Accumulator parameter `ValueId`.
 ///
 /// ## Returns
@@ -218,11 +218,11 @@ local find_guarded_map_get(
 /// collection or carries `AliasClass::Unique`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [outer_node]: Outer theta `NodeId`.
 /// - [body]: Loop body `RegionId`.
-/// - [reg]: Loop body [Region].
+/// - [reg]: Loop body `Region`.
 /// - [pn]: `(update NodeId, Node)`.
 /// - [acc]: `(acc_param, acc_init, exclusive_init)`.
 ///
@@ -267,8 +267,8 @@ match_vec_merger_role(
 /// Appends every `#arrayGet` in [reg] whose first input is [acc_param] to [acc].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [reg]: Loop body [Region].
+/// - [m]: Owning `ZirModule`.
+/// - [reg]: Loop body `Region`.
 /// - [acc_param]: Accumulator parameter `ValueId`.
 /// - [acc]: Special node list so far.
 ///

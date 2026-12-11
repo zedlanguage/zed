@@ -31,7 +31,7 @@ import zir.ir.{ZirModule};
 ///
 /// ## Fields
 /// - [init_accs]: Initial accumulator `ValueId`s of every loop, in cluster order.
-/// - [acc_facts]: Adjusted accumulator [EdgeFact]s.
+/// - [acc_facts]: Adjusted accumulator `EdgeFact`s.
 /// - [slot_lo]: First slot index per loop.
 /// - [slot_hi]: One past the last slot index per loop.
 /// - [slot_unique]: Expected uniqueness per slot.

@@ -1,13 +1,13 @@
-//! Canonical `O(1)` equality for all 108 live `PrimOp` variants.
+//! Canonical `O(1)` equality for all 122 live `PrimOp` variants.
 //!
-//! Mirrors: crates/zed-verify/src/fuse_check/audit_iso.rs (`kinds_iso` `PrimOp` equality arm). Splits the 108
+//! Mirrors: crates/zed-verify/src/fuse_check/audit_iso.rs (`kinds_iso` `PrimOp` equality arm). Splits the 122
 //! `PrimOp` variants across two tag-encoding helpers so every function stays strictly under 80 LOC.
 
 import zir.intrinsics.{IntrinsicId, intrinsic_to_u16};
 
 import zir.ir_ops.{PrimOp};
 
-/// Upper half of [PrimOp] (key tags `49..=107`), the variants [prim_op_key] delegates to [prim_op_key_hi].
+/// Upper half of `PrimOp` (key tags `49..=107`), the variants [prim_op_key] delegates to [prim_op_key_hi].
 type PrimOpHi = #mapValues
   | #setMake
   | #setInsert
@@ -68,7 +68,7 @@ type PrimOpHi = #mapValues
   | #strUpper
   | #strTrim;
 
-/// Encodes `(tag, payload)` for all 122 [PrimOp] variants for `O(1)` equality testing.
+/// Encodes `(tag, payload)` for all 122 `PrimOp` variants for `O(1)` equality testing.
 ///
 /// Tags `0..=48` and `108..=121` are assigned here; the remaining variants narrow to [PrimOpHi] and are keyed
 /// by [prim_op_key_hi].
@@ -215,7 +215,7 @@ local prim_op_key_hi(op: PrimOpHi) -> (int, int) = match op {
   #strTrim -> (107, 0),
 };
 
-/// Tests exact equality of two [PrimOp] values across all 122 live variants.
+/// Tests exact equality of two `PrimOp` values across all 122 live variants.
 ///
 /// ## Params
 /// - [a]: Left primitive op.

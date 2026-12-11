@@ -239,7 +239,7 @@ local verify_one_sided_step(
 /// - [st]: target join or semijoin stage.
 ///
 /// ## Returns
-/// Updated [StreamStage] with `one_sided_left_ephemeral = true`.
+/// Updated `StreamStage` with `one_sided_left_ephemeral = true`.
 local mark_stage_one_sided(st: StreamStage) -> StreamStage {
   nk = match st.kind {
     #streamJoin(j) -> #streamJoin(

@@ -158,7 +158,7 @@ local heap_pop(h: [RankNode]) -> ([RankNode], RankNode) {
 /// ## Params
 /// - [st]: Active [IncrementalReplayState].
 /// - [nid]: Just-hashed `NodeId`.
-/// - [out_ds]: Newly computed output [Digest]s of [nid].
+/// - [out_ds]: Newly computed output `Digest`s of [nid].
 /// - [heap0]: Active frontier min-heap.
 /// - [queued0]: Membership set of nodes already queued.
 ///

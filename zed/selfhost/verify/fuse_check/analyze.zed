@@ -70,9 +70,9 @@ struct ThetaSite {
 /// Mirrors `analyze::analyze_cert_node`, surfacing typed soundness errors on rejection.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [ctx]: Active [FuseCheckContext].
 /// - [nid]: Certificate-referenced `NodeId`.
 /// - [step_idx]: Rewrite step index used in errors.
@@ -133,8 +133,8 @@ analyze_cert_node(
 /// Tests whether every node of [reg] is a `#return`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [reg]: Inspected [Region].
+/// - [m]: Owning `ZirModule`.
+/// - [reg]: Inspected `Region`.
 ///
 /// ## Returns
 /// `true` iff all nodes exist and are `#return`.
@@ -172,9 +172,9 @@ local ids_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
 /// Mirrors `analyze::analyze_guarded_loop`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [at]: `(rid, gamma NodeId, pos)` of the guard.
 /// - [branches]: Gamma branch span.
 /// - [step_idx]: Rewrite step index.
@@ -216,9 +216,9 @@ local analyze_guarded_loop(
 /// Checks the empty/loop branch shapes of a guarded loop and analyzes the sole inner Theta.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [at]: `(rid, gamma NodeId, pos)` of the guard.
 /// - [g]: `(branches, selector ValueId, expected len ValueId)`.
 /// - [step_idx]: Rewrite step index.
@@ -284,7 +284,7 @@ local analyze_guard_branches(
 /// Mirrors `analyze::validate_theta_header`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [site]: Analyzed [ThetaSite].
 /// - [step_idx]: Rewrite step index.
@@ -312,9 +312,9 @@ local validate_theta_header(m: ZirModule, idx: VerifyIndex, site: ThetaSite, ste
 /// Mirrors `analyze::analyze_theta_core`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [site]: Analyzed [ThetaSite].
 /// - [step_idx]: Rewrite step index.
 ///
@@ -371,7 +371,7 @@ type InductionParts = (int, int, int, int, int, [int]);
 /// Runs the fuse-safety scan and assembles the [CountedLoop] record.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [site]: Analyzed [ThetaSite].
 /// - [pc]: `(body Region, InductionParts, classified role)`.
@@ -436,10 +436,10 @@ local finish_counted_loop(
 /// Mirrors `analyze::extract_theta_induction_and_source`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [VerifyIndex].
 /// - [site]: Analyzed [ThetaSite].
-/// - [reg]: Theta body [Region].
+/// - [reg]: Theta body `Region`.
 /// - [step_idx]: Rewrite step index.
 ///
 /// ## Returns

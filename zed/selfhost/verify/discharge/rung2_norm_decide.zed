@@ -88,7 +88,7 @@ local anf_eval(anf: AnfPoly, mask: int) -> bool = loop j {
 /// Builds the boolean counterexample bindings encoded by [mask].
 ///
 /// ## Params
-/// - [vars]: ordered boolean binder [SymId]s.
+/// - [vars]: ordered boolean binder `SymId`s.
 /// - [mask]: falsifying assignment bit mask.
 ///
 /// ## Returns

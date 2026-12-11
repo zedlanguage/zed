@@ -51,7 +51,7 @@ import zir.ir_ops.{PrimOp};
 /// Extracts an exact `i64` constant from [vid], delegating to `guards_core.const_i64`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [vid]: Candidate `ValueId`.
 ///
@@ -64,7 +64,7 @@ monoid_const_i64(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(int) | #none
 /// Mirrors `monoid.rs::is_collection_type`.
 ///
 /// ## Params
-/// - [ty]: Candidate [ZirType].
+/// - [ty]: Candidate `ZirType`.
 ///
 /// ## Returns
 /// `true` iff any reachable union arm is `#array`, `#map`, `#set`, or `#range`.
@@ -112,7 +112,7 @@ is_collection_type(ty: ZirType) -> bool = loop {
 /// Checks whether `#rangeMake(inc)` with `[lo_v, hi_v]` defines an empty `i64` range.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [inc]: `true` for inclusive range, `false` for exclusive.
 /// - [lo_v]: Lower-bound operand `ValueId`.
@@ -141,7 +141,7 @@ local is_empty_const_range(
 /// Mirrors `monoid.rs::static_empty_collection`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [vid]: Candidate collection `ValueId`.
 ///
@@ -176,7 +176,7 @@ static_empty_collection(m: ZirModule, idx: ReplayIndex, vid: int) -> #some(PrimO
 /// Mirrors `monoid.rs::static_singleton_collection`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [vid]: Candidate collection `ValueId`.
 ///
@@ -201,7 +201,7 @@ static_singleton_collection(m: ZirModule, idx: ReplayIndex, vid: int) -> #some((
 ///
 /// ## Params
 /// - [op]: Primitive operation.
-/// - [out_ty]: Static output [ZirType].
+/// - [out_ty]: Static output `ZirType`.
 ///
 /// ## Returns
 /// `#some((ScanMonoid, PrimOp))` or `#none`.
@@ -211,10 +211,10 @@ classify_prim_monoid(op: PrimOp, out_ty: ZirType) -> #some((ScanMonoid, PrimOp))
   #some(mk) -> match carrier_of(out_ty) { #none -> #none, #some(c) -> classify_monoid(mk, c) },
 };
 
-/// Recognizes a binary closure $\lambda (a, b).\; \mathrm{prim}(a, b)$ and returns its [PrimOp].
+/// Recognizes a binary closure $\lambda (a, b).\; \mathrm{prim}(a, b)$ and returns its `PrimOp`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [val]: Candidate closure `ValueId`.
 ///
@@ -257,11 +257,11 @@ local binary_lambda_prim(m: ZirModule, idx: ReplayIndex, val: int) -> #some(Prim
 /// Mirrors `monoid.rs::classify_scan_monoid`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [step_fn]: Step closure `ValueId`.
 /// - [flags]: Packed `PrefixScan` flags word (`(flags >> 5) & 0x1F` encodes builtin monoid tag).
-/// - [out_ty]: Static scan carrier [ZirType].
+/// - [out_ty]: Static scan carrier `ZirType`.
 ///
 /// ## Returns
 /// `#some((ScanMonoid, PrimOp))` or `#none`.
@@ -298,7 +298,7 @@ classify_scan_monoid(m: ZirModule, idx: ReplayIndex, step_fn: int, flags: int, o
 /// Mirrors `monoid.rs::init_is_identity`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [init_vid]: Candidate identity `ValueId`.
 /// - [id_kind]: Required [IdentityKind].
@@ -358,7 +358,7 @@ in_half_open_range_problem(k: int, lo: int, hi: int) -> #some(LinearProblem)
 /// Extracts an integer constant key from the payload of `#portCall` [nid].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [nid]: `PortCall` `NodeId`.
 ///
@@ -370,7 +370,7 @@ port_const_int_key(m: ZirModule, idx: ReplayIndex, nid: int) -> #some(int)
 /// Independently verifies whether two `PortCall` nodes may commute under Law 23.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [ctx]: Active [LawReplayContext].
 /// - [n1]: First `PortCall` `NodeId`.

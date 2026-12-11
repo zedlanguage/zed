@@ -241,13 +241,13 @@ struct AstExprFor { gens: [AstForGen], guard: int, body: int }
 /// - [body]: Loop body expression ID.
 struct AstExprLoop { step_var: SymId | #none, body: int }
 
-/// Helper `AstRemapBinder` synced from Rust implementation.
+/// Single key or value binder inside a remap comprehension clause.
 struct AstRemapBinder { name: SymId | #none, span: Span }
 
-/// Helper `AstRemapOutLevel` synced from Rust implementation.
+/// Output key level expression and optional level label in a remap clause.
 struct AstRemapOutLevel { label: SymId | #none, expr: int, span: Span }
 
-/// Helper `AstRemapClause` synced from Rust implementation.
+/// Full `remap` expression AST payload carrying input binders, output key levels, value expr, and reducer.
 struct AstRemapClause {
   source: int,
   key_binders: [AstRemapBinder],

@@ -40,7 +40,7 @@ obligation_hash_tag() -> Utf8String = "zed.verify.discharge.obligation.v1";
 /// - [#rung9]: orthogonal `@assume` waiver recording.
 type RungId = #rung1 | #rung2 | #rung3 | #rung4 | #rung5 | #rung6 | #rung7 | #rung8 | #rung9;
 
-/// Optional interned [SymId] encoded as a tagged union without mixing bare `#none` and heap values.
+/// Optional interned `SymId` encoded as a tagged union without mixing bare `#none` and heap values.
 ///
 /// ## Variants
 /// - [#symNone]: no symbol bound.
@@ -66,7 +66,7 @@ struct IntRangeBounds { lo: int, hi: int }
 /// Fixed non-struct parametric shape payload for `#bdParametricShape`.
 ///
 /// ## Fields
-/// - [type_var]: prenex type variable [SymId].
+/// - [type_var]: prenex type variable `SymId`.
 /// - [arity]: number of `T` slots in the fixed shape.
 struct ParametricShapeSpec { type_var: SymId, arity: int }
 
@@ -74,7 +74,7 @@ struct ParametricShapeSpec { type_var: SymId, arity: int }
 ///
 /// ## Variants
 /// - [#bdBool]: boolean domain `{false, true}`.
-/// - [#bdFiniteAtoms([SymId])]: finite set of interned atom symbols.
+/// - [#bdFiniteAtoms(`SymId`)]: finite set of interned atom symbols.
 /// - [#bdFiniteVals([ProofVal])]: explicit finite set of ground [ProofVal]s.
 /// - [#bdIntRange(IntRangeBounds)]: finite inclusive integer range `lo..=hi`.
 /// - [#bdInt]: unbounded exact integers $\mathbb{Z}$.
@@ -98,7 +98,7 @@ type OptBmcBound = #bmcNone | #bmcSome(IntRangeBounds);
 /// Universally quantified binder on an obligation.
 ///
 /// ## Fields
-/// - [var]: binder [SymId].
+/// - [var]: binder `SymId`.
 /// - [domain]: declared [BinderDomain].
 /// - [explicit_bmc_bound]: explicit finite bound written in source for Rung 6 BMC.
 struct ObligationBinder { var: SymId, domain: BinderDomain, explicit_bmc_bound: OptBmcBound }
@@ -107,7 +107,7 @@ struct ObligationBinder { var: SymId, domain: BinderDomain, explicit_bmc_bound: 
 ///
 /// ## Fields
 /// - [id]: registered [LawId].
-/// - [binders]: universally quantified pattern variable [SymId]s.
+/// - [binders]: universally quantified pattern variable `SymId`s.
 /// - [lhs]: left-hand pattern expression.
 /// - [rhs]: right-hand replacement expression.
 struct RewriteLawSpec { id: LawId, binders: [SymId], lhs: ProofExpr, rhs: ProofExpr }
@@ -115,7 +115,7 @@ struct RewriteLawSpec { id: LawId, binders: [SymId], lhs: ProofExpr, rhs: ProofE
 /// Payload for structural induction on a recursive binder.
 ///
 /// ## Fields
-/// - [var]: inducted binder [SymId].
+/// - [var]: inducted binder `SymId`.
 /// - [base_val]: base value substituted for [var].
 /// - [step_expr]: step expression substituted for [var] with `ih` available.
 struct StructuralHint { var: SymId, base_val: ProofVal, step_expr: ProofExpr }
@@ -123,8 +123,8 @@ struct StructuralHint { var: SymId, base_val: ProofVal, step_expr: ProofExpr }
 /// Payload for Park fixpoint induction on a monotone `fix` loop.
 ///
 /// ## Fields
-/// - [state_var]: loop state [SymId].
-/// - [reach]: uninterpreted reachability predicate [SymId] (`reach(state_var)` premise required).
+/// - [state_var]: loop state `SymId`.
+/// - [reach]: uninterpreted reachability predicate `SymId` (`reach(state_var)` premise required).
 /// - [bottom]: least element expression.
 /// - [step_expr]: monotone step expression in terms of [state_var].
 struct ParkFixpointHint { state_var: SymId, reach: SymId, bottom: ProofExpr, step_expr: ProofExpr }
@@ -132,8 +132,8 @@ struct ParkFixpointHint { state_var: SymId, reach: SymId, bottom: ProofExpr, ste
 /// Payload for Hoare loop `@invariant(p)` induction on `while` or `until` loops.
 ///
 /// ## Fields
-/// - [state_var]: loop state [SymId].
-/// - [reach]: uninterpreted reachability predicate [SymId] (`reach(state_var)` premise required).
+/// - [state_var]: loop state `SymId`.
+/// - [reach]: uninterpreted reachability predicate `SymId` (`reach(state_var)` premise required).
 /// - [init_expr]: loop initializer expression.
 /// - [guard]: loop guard expression (`while guard` or `until guard`).
 /// - [step_expr]: loop step update expression.
@@ -150,7 +150,7 @@ struct HoareLoopHint {
 /// Payload for functional induction along a descending recursive call.
 ///
 /// ## Fields
-/// - [var]: inducted argument [SymId].
+/// - [var]: inducted argument `SymId`.
 /// - [base_cond]: guard defining the base branch.
 /// - [rec_arg]: descending recursive call argument expression providing `ih`.
 struct FunctionalHint { var: SymId, base_cond: ProofExpr, rec_arg: ProofExpr }
@@ -171,7 +171,7 @@ type InductionHint = #ihStructural(StructuralHint)
 ///
 /// ## Fields
 /// - [key_rank]: canonical priority key rank (lower rank wins selection).
-/// - [outcome]: outcome tag [SymId] selected when this clause wins.
+/// - [outcome]: outcome tag `SymId` selected when this clause wins.
 struct DecisionClause { key_rank: int, outcome: SymId }
 
 /// Algebraic operator property decided in $O(n \log n)$ on ordered decision lists.
@@ -186,7 +186,7 @@ type DecisionListClaim = #dlcAssociative | #dlcCommutative | #dlcIdempotent | #d
 /// Ordered decision-list specification eligible for Rung 5 $O(n \log n)$ bypass.
 ///
 /// ## Fields
-/// - [op]: selection operator [SymId] matched against the obligation goal shape.
+/// - [op]: selection operator `SymId` matched against the obligation goal shape.
 /// - [clauses]: ordered selection clauses.
 /// - [claim]: claimed algebraic property [DecisionListClaim].
 struct DecisionListSpec { op: SymId, clauses: [DecisionClause], claim: DecisionListClaim }
@@ -225,7 +225,7 @@ struct StructuralRefusal { rung: RungId, refusal_class: RefusalClass, detail: Ut
 /// Single `(var, val)` binder assignment inside a [CounterexampleWitness].
 ///
 /// ## Fields
-/// - [var]: binder [SymId].
+/// - [var]: binder `SymId`.
 /// - [val]: assigned [ProofVal].
 struct SymValBinding { var: SymId, val: ProofVal }
 

@@ -24,7 +24,7 @@ import zir.ir.{FuncDef, Region, ZirModule, zir_module_new};
 /// Output record of [compact_module_with_node_map].
 ///
 /// ## Fields
-/// - [module]: Dense compacted [ZirModule].
+/// - [module]: Dense compacted `ZirModule`.
 /// - [node_map]: Pre-to-post dense `old NodeId -> new NodeId` (`-1` if dropped).
 struct CompactOut { module: ZirModule, node_map: [int] }
 
@@ -62,11 +62,11 @@ struct ReachState {
 /// Mirrors `compact::splice_insertions` in `O(V + |insertions|)` time.
 ///
 /// ## Params
-/// - [m]: Input [ZirModule].
+/// - [m]: Input `ZirModule`.
 /// - [insertions]: Pending [InsertBefore] list from `EditBatch`.
 ///
 /// ## Returns
-/// Updated [ZirModule] with spliced `regions[*].nodes`.
+/// Updated `ZirModule` with spliced `regions[*].nodes`.
 local splice_insertions(m: ZirModule, insertions: [InsertBefore]) -> ZirModule = if insertions.len == 0 {
   m
 } else {
@@ -190,7 +190,7 @@ local visit_region(child: int, st: ReachState) -> ReachState = if child >= 0
 /// Assigns dense IDs to all live parameters, nodes, outputs, and child regions of [rid].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [batch]: Current [EditBatch].
 /// - [rid]: Reachable `RegionId`.
 /// - [st0]: Current [ReachState].
@@ -269,7 +269,7 @@ local visit_region_contents(m: ZirModule, batch: EditBatch, rid: int, st0: Reach
 /// Mirrors `compact::assign_reachable_ids`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [batch]: Current [EditBatch].
 ///
 /// ## Returns
@@ -321,11 +321,11 @@ local assign_reachable_ids(m: ZirModule, batch: EditBatch) -> CompactMaps {
 
 /// Applies pending insertions, substitutions, and dead-node deletions in [batch].
 ///
-/// Returns both the dense compacted [ZirModule] and the pre-to-post `node_map` (`-1` when dropped). Mirrors
+/// Returns both the dense compacted `ZirModule` and the pre-to-post `node_map` (`-1` when dropped). Mirrors
 /// `compact::compact_module_with_node_map`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [batch]: Accumulated [EditBatch].
 ///
 /// ## Returns
@@ -364,14 +364,14 @@ compact_flat_edits(m: ZirModule, flat_batch: EditBatch) -> CompactOut {
   CompactOut(module: out3, node_map: maps.node_map)
 }
 
-/// Compacts [m] with [batch] and returns only the compacted [ZirModule].
+/// Compacts [m] with [batch] and returns only the compacted `ZirModule`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [batch]: Accumulated [EditBatch].
 ///
 /// ## Returns
-/// Dense compacted [ZirModule].
+/// Dense compacted `ZirModule`.
 compact_module(m: ZirModule, batch: EditBatch) -> ZirModule = compact_module_with_node_map(m, batch).module;
 
 /// Looks up the compacted `NodeId` of [old_nid] inside `CompactOut.node_map`.

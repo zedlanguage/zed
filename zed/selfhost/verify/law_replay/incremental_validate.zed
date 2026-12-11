@@ -66,7 +66,7 @@ struct MatchedTranslation { compact: [int], nodes: [int], ranks: [int] }
 /// Mirrors `incremental_validate.rs::validate_emitted_node_local`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [rid]: Enclosing `RegionId`.
 /// - [nid]: Newly emitted `NodeId`.
@@ -81,7 +81,7 @@ validate_emitted_node_local(m: ZirModule, node_tree: RegionNodeTree, rid: int, n
 /// Mirrors `incremental_validate.rs::validate_def_dominates_node`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [use_rid]: Enclosing `RegionId` of [use_node].
 /// - [use_node]: Consuming `NodeId`.
@@ -102,7 +102,7 @@ validate_def_dominates_node(
 /// Mirrors `incremental_validate.rs::validate_def_dominates_result`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [rid]: Target `RegionId`.
 /// - [vid]: Result `ValueId`.
@@ -117,7 +117,7 @@ validate_def_dominates_result(m: ZirModule, node_tree: RegionNodeTree, rid: int,
 /// Mirrors `incremental_validate.rs::validate_tier1_edits_inc`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [emitted]: Newly emitted `NodeId`s.
 /// - [dirty_nodes]: Nodes touched by emission or substitution.
@@ -176,7 +176,7 @@ validate_tier1_edits_inc(
 /// Mirrors `incremental_validate.rs::validate_deferred_edits_inc`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [dirty_nodes]: Nodes whose inputs were modified.
 /// - [subst_order]: Ordered `(old_v, new_v)` substitution pairs.
@@ -228,7 +228,7 @@ validate_deferred_edits_inc(
 /// Mirrors `incremental_validate.rs::verify_domain_fact_inc`.
 ///
 /// ## Params
-/// - [m]: Active [ZirModule].
+/// - [m]: Active `ZirModule`.
 /// - [use_raw_ids]: `true` on step 0 (raw physical IDs), `false` for compact Fenwick IDs.
 /// - [fenwick]: Active [Fenwick] prefix tree.
 /// - [bfs_regions]: Reachable `RegionId`s in BFS order.
@@ -294,7 +294,7 @@ verify_domain_fact_inc(
 /// Translates raw step-0 matched node IDs into `(region, rank, id)` sorted [MatchedTranslation].
 ///
 /// ## Params
-/// - [m]: Active [ZirModule].
+/// - [m]: Active `ZirModule`.
 /// - [node_tree]: Active [RegionNodeTree].
 /// - [matched]: Strictly ascending raw `NodeId`s.
 /// - [step_idx]: Zero-based step index.
@@ -341,7 +341,7 @@ local translate_raw_matched(m: ZirModule, node_tree: RegionNodeTree, matched: [i
 /// Mirrors `incremental_validate.rs::translate_matched_inc`.
 ///
 /// ## Params
-/// - [m]: Active [ZirModule].
+/// - [m]: Active `ZirModule`.
 /// - [use_raw_ids]: `true` on step 0, `false` after the first incremental step.
 /// - [fenwick]: Active [Fenwick] prefix tree.
 /// - [bfs_regions]: Reachable `RegionId`s in BFS order.

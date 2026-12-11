@@ -27,10 +27,10 @@ import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
 
 import zir.remap.{NodeRemapInfo};
 
-/// Canonical empty synthetic [Span] mirroring `EMPTY_SPAN` (`file: 0, start: 0, end: 0`).
+/// Canonical empty synthetic `Span` mirroring `EMPTY_SPAN` (`file: 0, start: 0, end: 0`).
 ///
 /// ## Returns
-/// Zero-width synthetic [Span].
+/// Zero-width synthetic `Span`.
 empty_span() -> Span = span_new(file_id_new(0), byte_pos_new(0), byte_pos_new(0));
 
 /// Returns an empty typed `[ElseArm]` slice for bounds-checked fallbacks.
@@ -39,10 +39,10 @@ empty_span() -> Span = span_new(file_id_new(0), byte_pos_new(0), byte_pos_new(0)
 /// Typed empty `[ElseArm]`.
 local empty_else_arms() -> [ElseArm] = [];
 
-/// Returns a sentinel [NodeRemapInfo] for unreachable bounds-checked fallbacks.
+/// Returns a sentinel `NodeRemapInfo` for unreachable bounds-checked fallbacks.
 ///
 /// ## Returns
-/// Sentinel [NodeRemapInfo] with `node: -1`.
+/// Sentinel `NodeRemapInfo` with `node: -1`.
 remap_info_empty() -> NodeRemapInfo = NodeRemapInfo(
   node: -1,
   op: #group,
@@ -55,7 +55,7 @@ remap_info_empty() -> NodeRemapInfo = NodeRemapInfo(
 /// Extracts the input `ValueId` slice of node [nid] in [m], or `[]` when out of bounds.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -65,18 +65,18 @@ node_ins(m: ZirModule, nid: int) -> [int] = match zir_node_inputs(m, nid) { #som
 /// Extracts the output `ValueId` slice of node [nid] in [m], or `[]` when out of bounds.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
 /// Ordered output `ValueId` array.
 node_outs(m: ZirModule, nid: int) -> [int] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
 
-/// Extracts the child `RegionId` slice for a branch/chunk [IdSpan] in [m].
+/// Extracts the child `RegionId` slice for a branch/chunk `IdSpan` in [m].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
-/// - [branches]: Pool [IdSpan] inside `m.region_pool`.
+/// - [m]: Source `ZirModule`.
+/// - [branches]: Pool `IdSpan` inside `m.region_pool`.
 ///
 /// ## Returns
 /// Ordered branch `RegionId` array (`[]` when span is out of bounds).
@@ -85,28 +85,28 @@ gamma_brs(m: ZirModule, branches: IdSpan) -> [int] = match zir_region_pool_slice
   #none -> [],
 };
 
-/// Extracts the [ElseArm] slice for [arms_span] in `m.else_arm_pool`, or empty if out of bounds.
+/// Extracts the `ElseArm` slice for [arms_span] in `m.else_arm_pool`, or empty if out of bounds.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
-/// - [arms_span]: Pool [IdSpan] inside `m.else_arm_pool`.
+/// - [m]: Source `ZirModule`.
+/// - [arms_span]: Pool `IdSpan` inside `m.else_arm_pool`.
 ///
 /// ## Returns
-/// Typed [ElseArm] array.
+/// Typed `ElseArm` array.
 else_arms_slice(m: ZirModule, arms_span: IdSpan) -> [ElseArm] = if arms_span.start < 0
   || arms_span.len < 0
   || arms_span.start + arms_span.len > m.else_arm_pool.len { empty_else_arms() } else {
   zir_else_arms_or_empty(m, arms_span)
 };
 
-/// Returns the source [Span] attached to node [nid], or [empty_span] when out of bounds.
+/// Returns the source `Span` attached to node [nid], or [empty_span] when out of bounds.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
-/// Attached source [Span] or synthetic fallback.
+/// Attached source `Span` or synthetic fallback.
 node_span(m: ZirModule, nid: int) -> Span = if nid >= 0 && nid < m.node_spans.len {
   m.node_spans[nid] else #outOfBounds -> empty_span()
 } else { empty_span() };
@@ -114,12 +114,12 @@ node_span(m: ZirModule, nid: int) -> Span = if nid >= 0 && nid < m.node_spans.le
 /// Replaces `m.regions[rid].results` with [results] in `O(1)` in-place when uniquely owned.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Target `RegionId`.
 /// - [results]: Replacement region exit `ValueId` list.
 ///
 /// ## Returns
-/// Updated [ZirModule] (unchanged if [rid] is out of bounds).
+/// Updated `ZirModule` (unchanged if [rid] is out of bounds).
 set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = if rid >= 0 && rid < m.regions.len {
   reg = m.regions[rid] else #outOfBounds -> region_empty();
   upd = Region(kind: reg.kind, params: reg.params, nodes: reg.nodes, results:);
@@ -134,8 +134,8 @@ set_region_results(m: ZirModule, rid: int, results: [int]) -> ZirModule = if rid
 /// every arm handler, and optional default handler).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
-/// - [kind]: RVSDG [NodeKind] opcode.
+/// - [m]: Owning `ZirModule`.
+/// - [kind]: RVSDG `NodeKind` opcode.
 ///
 /// ## Returns
 /// Ordered child `RegionId` array.
@@ -163,7 +163,7 @@ collect_kind_children(m: ZirModule, kind: NodeKind) -> [int] = match kind {
 /// Collects all direct child `RegionId`s owned by node [nid] inside [m].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -225,7 +225,7 @@ local inc_use(counts: [int], vid: int) -> [int] = if vid >= 0 && vid < counts.le
 /// Records [parent] as the owning parent region for every direct child of [kind].
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [parent]: Enclosing `RegionId`.
 /// - [kind]: Node opcode whose child regions receive [parent].
 /// - [region_parent]: Current dense parent table.
@@ -248,7 +248,7 @@ local record_child_parents(m: ZirModule, parent: int, kind: NodeKind, region_par
 /// Extracts the constant pool ID if node [nid] is `#const(cid)`, else `-1`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns
@@ -261,7 +261,7 @@ local node_const_id(m: ZirModule, nid: int) -> int = if nid >= 0 && nid < m.node
 /// Populates `value_producer` and `value_const` tables in one pass over `m.values`.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 ///
 /// ## Returns
 /// Populated [ValueTables].
@@ -284,7 +284,7 @@ local build_value_tables(m: ZirModule) -> ValueTables = loop vid {
 /// Processes one region during [verify_index_core_build], updating use counts and parents.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [rid]: Current `RegionId`.
 /// - [acc]: Accumulated [RegTables].
 ///
@@ -328,7 +328,7 @@ local scan_region_tables(m: ZirModule, rid: int, acc: RegTables) -> RegTables {
 /// Mirrors `index.rs::count_keypath_uses`: keypath provenance keeps those values alive.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [counts]: Dense `ValueId -> use count` table after the region scan.
 ///
 /// ## Returns
@@ -353,7 +353,7 @@ local count_keypath_uses(m: ZirModule, counts: [int]) -> [int] = loop i {
 /// Builds all six structural tables of [VerifyIndexCore] in a single `O(V + E)` pass.
 ///
 /// ## Params
-/// - [m]: Validated [ZirModule].
+/// - [m]: Validated `ZirModule`.
 ///
 /// ## Returns
 /// Populated [VerifyIndexCore].
@@ -408,7 +408,7 @@ core_producer(core: VerifyIndexCore, vid: int) -> #some(int) | #none {
 ///
 /// ## Params
 /// - [core]: Precomputed [VerifyIndexCore].
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [vid]: Target `ValueId`.
 ///
 /// ## Returns
@@ -418,11 +418,11 @@ core_const_of(core: VerifyIndexCore, m: ZirModule, vid: int) -> #some(ConstVal) 
   if cid >= 0 && cid < m.consts.len { #some(m.consts[cid] else #outOfBounds -> #unit) } else { #none }
 }
 
-/// Returns the [NodeRemapInfo] attached to node [nid], if present.
+/// Returns the `NodeRemapInfo` attached to node [nid], if present.
 ///
 /// ## Params
 /// - [core]: Precomputed [VerifyIndexCore].
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [nid]: Target `NodeId`.
 ///
 /// ## Returns

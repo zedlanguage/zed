@@ -190,7 +190,7 @@ local hash_else_handle(
   )
 }
 
-/// Hashes a node's [NodeKind] matching `zed_zir::hash_facts::hash_node_kind` wire tags bit-for-bit.
+/// Hashes a node's `NodeKind` matching `zed_zir::hash_facts::hash_node_kind` wire tags bit-for-bit.
 ///
 /// Mirrors `RegionTreeHasher::hash_node_kind`.
 local hash_node_kind(
@@ -439,13 +439,13 @@ local first_unhashed_child(kids: [RegionId], region_digests: Map(int, Digest)) -
 ///
 /// ## Params
 /// - [rh]: Reusable [RegionTreeHasher].
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [root]: Root function body `RegionId`.
 /// - [region_orders]: Dense per-region topological node orders.
 /// - [func_digests]: Finalized per-function digests.
 /// - [current_func]: Function currently being hashed.
 /// - [is_self_rec]: `true` when [current_func] directly calls itself.
-/// - [interner]: Module [StringInterner].
+/// - [interner]: Module `StringInterner`.
 ///
 /// ## Returns
 /// `(updated_hasher, root_digest)`.

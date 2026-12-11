@@ -61,9 +61,9 @@ local struct FusedThetaOut { st: BatchModOut, outs: #some([int]) | #none }
 /// Canonical induction-variable step and loop-continuation comparison extracted from a `Theta` body.
 ///
 /// ## Fields
-/// - [step_op]: Induction increment/update [PrimOp].
+/// - [step_op]: Induction increment/update `PrimOp`.
 /// - [step_c]: Constant step operand.
-/// - [cmp_op]: Continuation comparison [PrimOp].
+/// - [cmp_op]: Continuation comparison `PrimOp`.
 /// - [bound_c]: Constant comparison bound.
 /// - [cmp_uses_next]: `true` when the comparison reads `next_i` rather than entry parameter `p0`.
 local struct InductionDriver {
@@ -264,14 +264,14 @@ local resolve_all(b: ReplayBatch, xs: [int]) -> [int] = loop i {
   acc
 };
 
-/// Collects [EdgeFact]s for each `ValueId` in [xs] from [m].
+/// Collects `EdgeFact`s for each `ValueId` in [xs] from [m].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [xs]: Target `ValueId` array.
 ///
 /// ## Returns
-/// Parallel [EdgeFact] array.
+/// Parallel `EdgeFact` array.
 local facts_of(m: ZirModule, xs: [int]) -> [EdgeFact] = loop i {
   initial acc: [EdgeFact] = [];
   while i < xs.len;
@@ -335,7 +335,7 @@ local emit_fused_theta(
 /// Mirrors `group_c1::same_value_or_int_const`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [a]: First `ValueId`.
 /// - [b]: Second `ValueId`.
@@ -351,7 +351,7 @@ local same_value_or_int_const(m: ZirModule, idx: ReplayIndex, a: int, b: int) ->
 /// Extracts the constant-step induction driver from a `Theta` body region [rid].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [rid]: `Theta` body `RegionId`.
 ///
@@ -398,7 +398,7 @@ local extract_induction_driver(m: ZirModule, idx: ReplayIndex, rid: int) -> #som
 /// Mirrors `group_c1::same_induction_driver`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [b1]: First `Theta` body `RegionId`.
 /// - [b2]: Second `Theta` body `RegionId`.

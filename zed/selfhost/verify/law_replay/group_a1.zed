@@ -120,7 +120,7 @@ local identity_reindex_one(st: BatchModOut, idx: ReplayIndex, nid: int) -> Batch
 /// ## Params
 /// - [m]: Module being rewritten.
 /// - [idx]: [ReplayIndex] of the pre-step module.
-/// - [interner]: Symbol [StringInterner] used to hash composed certificates.
+/// - [interner]: Symbol `StringInterner` used to hash composed certificates.
 /// - [b]: Active [ReplayBatch].
 ///
 /// ## Returns
@@ -159,7 +159,7 @@ replay_reindex_fusion(
 /// - [rid]: Region holding both nodes.
 /// - [n2]: Outer `Reindex` node.
 /// - [ch]: Matched [ReindexChain].
-/// - [cert]: Composed [ZirInjectivityCert].
+/// - [cert]: Composed `ZirInjectivityCert`.
 ///
 /// ## Returns
 /// Updated [BatchModOut].
@@ -196,7 +196,7 @@ local emit_reindex_fusion(
 /// - [r2]: Outer key function.
 /// - [info1]: Remap metadata of [n1].
 /// - [info2]: Remap metadata of the outer node.
-/// - [out_fact]: [EdgeFact] of the outer output.
+/// - [out_fact]: `EdgeFact` of the outer output.
 /// - [out_v]: Outer output `ValueId`.
 struct ReindexChain {
   n1: int,
@@ -227,7 +227,7 @@ is_plain_reindex(info: NodeRemapInfo) -> bool = !info.may_collide
 /// Mirrors `group_a1::match_reindex_chain`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [rid]: Region of [n2].
 /// - [n2]: Candidate outer `Reindex` node.
@@ -253,7 +253,7 @@ local match_reindex_chain(m: ZirModule, idx: ReplayIndex, rid: int, n2: int, b: 
 /// Matches the inner `Reindex` [n1] of a Law 2 chain whose outer node is [n2].
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [rid]: Region of [n2].
 /// - [n2]: Outer `Reindex` node.

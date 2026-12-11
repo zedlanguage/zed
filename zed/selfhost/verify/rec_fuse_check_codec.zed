@@ -98,7 +98,7 @@ default_rec_fuse_step() -> RecFuseStep = RecFuseStep(
 /// - [cert]: Certificate whose body is committed.
 ///
 /// ## Returns
-/// Canonical 32-byte BLAKE3-256 [Digest].
+/// Canonical 32-byte BLAKE3-256 `Digest`.
 compute_rec_fuse_cert_digest(cert: RecFuseCert) -> Digest {
   payload = writer_into_bytes(write_cert_body(writer_new(), cert));
   hasher_new(#zir).write_str(rec_fuse_cert_hash_tag()).write_bytes(payload).finish

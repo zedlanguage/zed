@@ -16,7 +16,7 @@ import resolve.prelude_names.{embedded_prelude_export_names};
 
 import span.types.{span_synthetic};
 
-/// Synced `fn` `embedded_prelude_unary_funcs` mirroring Rust implementation.
+/// Sorted public embedded prelude functions callable via zero-argument field UFCS (`recv.func`).
 embedded_prelude_unary_funcs() -> [Utf8String] = [
   "alg_abs",
   "alg_neg",
@@ -116,7 +116,7 @@ embedded_prelude_unary_funcs() -> [Utf8String] = [
   "vfsList",
 ];
 
-/// Synced `fn` `unit_0_core_exports` mirroring Rust implementation.
+/// Sorted public exports of embedded prelude unit 0 (`prelude.core`).
 local unit_0_core_exports() -> [Utf8String] = [
   "BoolOption",
   "IntOption",
@@ -157,7 +157,7 @@ local unit_0_core_exports() -> [Utf8String] = [
   "unwrap_or",
 ];
 
-/// Synced `fn` `unit_1_math_exports` mirroring Rust implementation.
+/// Sorted public exports of embedded prelude unit 1 (`prelude.math`).
 local unit_1_math_exports() -> [Utf8String] = [
   "abs_diff",
   "ceil_f64",
@@ -186,7 +186,7 @@ local unit_1_math_exports() -> [Utf8String] = [
   "trunc_f64",
 ];
 
-/// Synced `fn` `unit_2_codec_exports` mirroring Rust implementation.
+/// Sorted public exports of embedded prelude unit 2 (`prelude.codec`).
 local unit_2_codec_exports() -> [Utf8String] = [
   "BadEncoding",
   "CanonicalCodec",
@@ -217,7 +217,7 @@ local unit_2_codec_exports() -> [Utf8String] = [
   "via",
 ];
 
-/// Synced `fn` `unit_3_codec_bin_exports` mirroring Rust implementation.
+/// Sorted public exports of embedded prelude unit 3 (`prelude.codec_bin`).
 local unit_3_codec_bin_exports() -> [Utf8String] = [
   "BinWidth",
   "Endian",
@@ -255,7 +255,7 @@ local unit_3_codec_bin_exports() -> [Utf8String] = [
   "zipArchive",
 ];
 
-/// Synced `fn` `unit_4_codec_text_exports` mirroring Rust implementation.
+/// Sorted public exports of embedded prelude unit 4 (`prelude.codec_text`).
 local unit_4_codec_text_exports() -> [Utf8String] = [
   "CsvQuote",
   "InvalidMode",
@@ -282,7 +282,7 @@ local unit_4_codec_text_exports() -> [Utf8String] = [
   "utf8TextReplace",
 ];
 
-/// Synced `fn` `unit_5_algebras_exports` mirroring Rust implementation.
+/// Sorted public exports of embedded prelude unit 5 (`prelude.algebras`).
 local unit_5_algebras_exports() -> [Utf8String] = [
   "Complex",
   "ComplexF64",
@@ -330,7 +330,7 @@ local unit_5_algebras_exports() -> [Utf8String] = [
   "tan",
 ];
 
-/// Synced `fn` `unit_6_linalg_exports` mirroring Rust implementation.
+/// Sorted public exports of embedded prelude unit 6 (`prelude.linalg`).
 local unit_6_linalg_exports() -> [Utf8String] = [
   "Banded",
   "Diagonal",
@@ -359,7 +359,7 @@ local unit_6_linalg_exports() -> [Utf8String] = [
   "transpose",
 ];
 
-/// Synced `fn` `unit_7_interval_set_exports` mirroring Rust implementation.
+/// Sorted public exports of embedded prelude unit 7 (`prelude.interval_set`).
 local unit_7_interval_set_exports() -> [Utf8String] = [
   "interval_set_contains",
   "interval_set_count",
@@ -376,7 +376,7 @@ local unit_7_interval_set_exports() -> [Utf8String] = [
   "interval_set_union",
 ];
 
-/// Synced `fn` `unit_8_text_exports` mirroring Rust implementation.
+/// Sorted public exports of embedded prelude unit 8 (`prelude.text`).
 local unit_8_text_exports() -> [Utf8String] = [
   "ascii_str",
   "byte_to_hex",
@@ -388,7 +388,7 @@ local unit_8_text_exports() -> [Utf8String] = [
   "sanitize",
 ];
 
-/// Synced `fn` `embedded_prelude_unit_exports` mirroring Rust implementation.
+/// Per-unit sorted public export tables aligned 1-to-1 with embedded prelude units `0..=8`.
 embedded_prelude_unit_exports() -> [[Utf8String]] = [
   unit_0_core_exports(),
   unit_1_math_exports(),
@@ -401,22 +401,22 @@ embedded_prelude_unit_exports() -> [[Utf8String]] = [
   unit_8_text_exports(),
 ];
 
-/// Synced `fn` `embedded_prelude_unit_dep_masks` mirroring Rust implementation.
+/// Conservative transitive dependency bitmask for each embedded prelude unit `0..=8`.
 embedded_prelude_unit_dep_masks() -> [int] = [1, 2, 4, 12, 28, 98, 98, 128, 256];
 
-/// Synced `fn` `is_embedded_prelude_export` mirroring Rust implementation.
+/// Returns `true` when [name] is a public export of the embedded standard prelude.
 is_embedded_prelude_export(name: Utf8String) -> bool = binary_search_str_contains(
   embedded_prelude_export_names(),
   name,
 );
 
-/// Synced `fn` `is_embedded_prelude_unary_func` mirroring Rust implementation.
+/// Returns `true` when [name] is a unary-callable public embedded prelude function (`recv.name`).
 is_embedded_prelude_unary_func(name: Utf8String) -> bool = binary_search_str_contains(
   embedded_prelude_unary_funcs(),
   name,
 );
 
-/// Synced `fn` `embedded_prelude_unit_mask` mirroring Rust implementation.
+/// Computes the conservative bitmask of embedded prelude units required to satisfy [needed_exports].
 embedded_prelude_unit_mask(needed_exports: [Utf8String]) -> int {
   units = embedded_prelude_unit_exports();
   dep_masks = embedded_prelude_unit_dep_masks();
@@ -436,7 +436,7 @@ embedded_prelude_unit_mask(needed_exports: [Utf8String]) -> int {
   }.mask
 }
 
-/// Synced `fn` `params_unary_callable` mirroring Rust implementation.
+/// Returns `true` when [params] is non-empty and all parameters after index `0` carry defaults.
 local params_unary_callable(params: [AstParam]) -> bool = params.len > 0
   && loop i {
     initial .ok = true;
@@ -452,7 +452,7 @@ local params_unary_callable(params: [AstParam]) -> bool = params.len > 0
     ok' = p.default_expr >= 0;
   }.ok;
 
-/// Synced `fn` `is_decl_unary_callable` mirroring Rust implementation.
+/// Returns `true` when AST declaration [raw_id] (unwrapping `@annot`) is a unary-callable function or method.
 is_decl_unary_callable(arena: AstArena, raw_id: int) -> bool {
   inner = loop {
     initial .id = raw_id;

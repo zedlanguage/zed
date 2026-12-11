@@ -57,7 +57,7 @@ stage_positive_delay(kind: StreamStageKind) -> OptIntVal = match kind {
   _ -> OptIntVal(has: false, val: 0),
 };
 
-/// Default dummy [StreamStage] for unreachable `#outOfBounds` array defaults.
+/// Default dummy `StreamStage` for unreachable `#outOfBounds` array defaults.
 local dummy_stage() -> StreamStage = StreamStage(
   id: 0,
   region_id: 0,

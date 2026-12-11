@@ -53,7 +53,7 @@ sort_flag_has_key_fn() -> int = 4;
 /// `SeqSort` flags bit authorizing no-op sort elision (`SORT_FLAG_ELIDE_NOOP`).
 sort_flag_elide_noop() -> int = 8;
 
-/// Returns `true` iff [a] and [b] share the exact same non-`#unknown` static [ZirType].
+/// Returns `true` iff [a] and [b] share the exact same non-`#unknown` static `ZirType`.
 ///
 /// Mirrors `group_d4::same_concrete_carrier`.
 same_concrete_carrier(m: ZirModule, a: int, b: int) -> bool = match (

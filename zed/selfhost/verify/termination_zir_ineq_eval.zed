@@ -18,7 +18,7 @@ import verify.termination_zir_ineq.{
   DivParamInfo,
   OptValModel,
   ValModel,
-  ValModelEntry,
+  ValModelMap,
   affine_arena_materialize,
   affine_arena_push_add,
   affine_arena_push_param,
@@ -70,7 +70,7 @@ local arena_as_expr_id(arena: AffineArena, model: ValModel) -> AsExprIdRes = mat
 local eval_add_sub_model(
   is_add: bool,
   inputs: [int],
-  models: [ValModelEntry],
+  models: ValModelMap,
   arena: AffineArena,
 ) -> EvalPrimModelRes {
   none_m = OptValModel(has: false, val: #vmParam(0));
@@ -102,7 +102,7 @@ local eval_add_sub_model(
 ///
 /// ## Returns
 /// [EvalPrimModelRes] with updated arena and optional derived [ValModel].
-eval_prim_model(op: PrimOp, inputs: [int], models: [ValModelEntry], arena: AffineArena) -> EvalPrimModelRes {
+eval_prim_model(op: PrimOp, inputs: [int], models: ValModelMap, arena: AffineArena) -> EvalPrimModelRes {
   none_m = OptValModel(has: false, val: #vmParam(0));
   match op {
     #add -> if inputs.len == 2 then eval_add_sub_model(true, inputs, models, arena) else EvalPrimModelRes(

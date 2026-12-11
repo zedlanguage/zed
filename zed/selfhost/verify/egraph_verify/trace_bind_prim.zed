@@ -19,7 +19,7 @@ import zir.arr.{OptInt, get_int};
 
 import zir.ir_ops.{ConstVal, PrimOp};
 
-/// Lowers one scalar ZIR [ConstVal] matching [out_sort] to [CertNode].
+/// Lowers one scalar ZIR `ConstVal` matching [out_sort] to [CertNode].
 ///
 /// ## Params
 /// - [cv]: live ZIR constant pool value.
@@ -42,7 +42,7 @@ local sort_at(xs: [CertSort], idx: int) -> CertSort {
   xs[idx] else #outOfBounds -> def_s
 }
 
-/// Lowers an integer [PrimOp] with arguments [args] and optional RHS constant [rhs_c].
+/// Lowers an integer `PrimOp` with arguments [args] and optional RHS constant [rhs_c].
 local lower_int_prim(op: PrimOp, args: [int], out_sort: CertSort, rhs_c: OptInt) -> #none | #some(CertNode) {
   a0 = get_int(args, 0, 0);
   a1 = get_int(args, 1, 0);
@@ -92,7 +92,7 @@ local lower_int_prim(op: PrimOp, args: [int], out_sort: CertSort, rhs_c: OptInt)
   } else { #none }
 }
 
-/// Lowers a ZIR [PrimOp] over float, boolean, or integer inputs to [CertNode].
+/// Lowers a ZIR `PrimOp` over float, boolean, or integer inputs to [CertNode].
 ///
 /// ## Params
 /// - [op]: live ZIR primitive op.

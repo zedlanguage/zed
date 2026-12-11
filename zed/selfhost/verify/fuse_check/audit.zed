@@ -277,7 +277,7 @@ audit_rc_module(module: ZirModule, after: bool) -> #ok | #err(FuseCheckError) = 
 /// - [replayed]: Independent [ReplayedFusion].
 /// - [step_idx]: Certificate step index.
 /// - [after_hash]: Whole-module digest of [after].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 ///
 /// ## Returns
 /// `#ok` or the first `#err(FuseCheckError)`.
@@ -313,7 +313,7 @@ audit_after_module(
 /// - [replayed]: Independent [ReplayedFusion].
 /// - [step_idx]: Certificate step index.
 /// - [after_hash]: Whole-module digest of [after].
-/// - [interner]: Symbol [StringInterner].
+/// - [interner]: Symbol `StringInterner`.
 /// - [after_body]: Body `RegionId` of the fused `Theta`.
 ///
 /// ## Returns
@@ -462,26 +462,34 @@ local check_non_affine_tampering(
 }
 
 /// `true` iff the region tree under [root] contains a `BitXor` primitive or an `Apply` node.
-local region_has_non_affine_op(module: ZirModule, root: int) -> bool = loop {
-  initial stack: [int] = [root];
-  initial found = false;
-  while stack.len > 0 && !found;
-  rid = get_int(stack, stack.len - 1, -1);
-  rest = stack.slice(0, stack.len - 1);
-  reg = if rid >= 0 then (module.regions[rid] else #outOfBounds -> region_empty()) else region_empty();
-  // Scan the region's nodes, pushing child regions until a non-affine node is found.
-  scan = loop k {
-    initial st = rest;
-    initial hit = false;
-    while k < reg.nodes.len && !hit;
-    nid = get_int(reg.nodes, k, -1);
-    nd = if nid >= 0 then (module.nodes[nid] else #outOfBounds -> node_empty()) else node_empty();
-    hit' = match nd.kind { #prim(op) -> op is #bitXor, #apply(_) -> true, _ -> false };
-    st' = st ++ collect_child_regions(module, nid);
-    (st, hit)
-  };
-  (st, hit) = scan;
-  stack' = st;
-  found' = hit;
-  found
-};
+local region_has_non_affine_op(module: ZirModule, root: int) -> bool {
+  empty_stk: [int] = [];
+  loop {
+    initial stack: [int] = [root];
+    initial seen: Set(int) = Set();
+    initial found = false;
+    while stack.len > 0 && !found;
+    (rest, rid) = stack.pop() else #empty -> (empty_stk, -1);
+    if rid < 0 || seen.contains(rid) {
+      stack' = rest;
+    } else {
+      seen' = seen.insert(rid);
+      reg = module.regions[rid] else #outOfBounds -> region_empty();
+      // Scan the region's nodes, pushing child regions until a non-affine node is found.
+      scan = loop k {
+        initial st = rest;
+        initial hit = false;
+        while k < reg.nodes.len && !hit;
+        nid = get_int(reg.nodes, k, -1);
+        nd = if nid >= 0 then (module.nodes[nid] else #outOfBounds -> node_empty()) else node_empty();
+        hit' = match nd.kind { #prim(op) -> op is #bitXor, #apply(_) -> true, _ -> false };
+        st' = st ++ collect_child_regions(module, nid);
+        (st, hit)
+      };
+      (st, hit) = scan;
+      stack' = st;
+      found' = hit;
+    };
+    found
+  }
+}

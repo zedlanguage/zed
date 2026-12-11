@@ -68,7 +68,7 @@ fptaylor_cert_hash_tag() -> Utf8String = cert_enc.fptaylor_cert_hash_tag();
 /// - [dag]: expression DAG.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 compute_dag_digest(dag: FpTaylorDag) -> Digest = cert_enc.compute_dag_digest(dag);
 
 /// Re-export of [cert_enc.fptaylor_cert_digest].
@@ -77,7 +77,7 @@ compute_dag_digest(dag: FpTaylorDag) -> Digest = cert_enc.compute_dag_digest(dag
 /// - [cert]: certificate to hash.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 fptaylor_cert_digest(cert: FpTaylorCert) -> Digest = cert_enc.fptaylor_cert_digest(cert);
 
 /// Re-export of [cert_enc.encode_fptaylor_cert].

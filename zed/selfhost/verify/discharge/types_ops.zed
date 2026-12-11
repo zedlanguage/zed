@@ -80,18 +80,9 @@ operator_syms_default() -> OperatorSyms = OperatorSyms(
 ///
 /// ## Returns
 /// Prefix slice of length `max(0, stk.len - 1)`.
-local pop_domain_stack(stk: [BinderDomain]) -> [BinderDomain] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    loop i {
-      initial .out: [BinderDomain] = [];
-      while i < n - 1;
-      def_d: BinderDomain = #bdInt;
-      el: BinderDomain = stk[i] else #outOfBounds -> def_d;
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_domain_stack(stk: [BinderDomain]) -> [BinderDomain] = if stk.len <= 1 { [] } else {
+  stk.slice(0, stk.len - 1)
+};
 
 /// Pushes every element of [elems] onto [stk] in order.
 ///
@@ -310,7 +301,7 @@ binder_domain_is_empty(dom: BinderDomain) -> bool {
 /// Mirrors `ObligationBinder::new`.
 ///
 /// ## Params
-/// - [var]: binder [SymId].
+/// - [var]: binder `SymId`.
 /// - [domain]: declared [BinderDomain].
 ///
 /// ## Returns

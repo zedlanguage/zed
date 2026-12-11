@@ -158,7 +158,7 @@ verify_trmc_list_func(ctx: PrecondCtx, fid: FuncId, step_index: int) -> TrmcList
   }
 }
 
-/// Helper `Stage2GammaParams` synced from Rust implementation.
+/// Resolved forwarded collection and constructor parameters for a stage-2 TRMC `Gamma`.
 local struct Stage2GammaParams {
   xs_fwd: ValueId,
   base_extra: [ValueId],
@@ -166,7 +166,7 @@ local struct Stage2GammaParams {
   tail_extra: [ValueId],
 }
 
-/// Helper `resolve_stage2_gamma_params` synced from Rust implementation.
+/// Resolves forwarded stage-2 TRMC `Gamma` branch parameters in base and recursive branches.
 local resolve_stage2_gamma_params(
   m: ZirModule,
   uc: [int],

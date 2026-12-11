@@ -21,10 +21,10 @@ import resolve.prelude_interface_types.{
   prelude_unit_interface_empty,
 };
 
-/// Synced `fn` `min_frame_len` mirroring Rust implementation.
+/// Minimum valid binary frame length (`8` magic + `4` version + `32` hash + `32` integrity tag).
 local min_frame_len() -> int = 76;
 
-/// Synced `fn` `decode_utf8_slice` mirroring Rust implementation.
+/// Decodes and strictly validates UTF-8 bytes in `bytes[start..end]`, rejecting overlongs and surrogates.
 local decode_utf8_slice(bytes: [int], start: int, end: int) -> #ok(Utf8String) | #bad {
   st = loop {
     initial pos = start;
@@ -79,7 +79,7 @@ local decode_utf8_slice(bytes: [int], start: int, end: int) -> #ok(Utf8String) |
   if st.ok then #ok(st.out) else #bad
 }
 
-/// Synced `fn` `read_u16` mirroring Rust implementation.
+/// Reads a little-endian `u16` from `bytes[pos..limit]`, returning `(value, next_pos)`.
 local read_u16(bytes: [int], pos: int, limit: int) -> #ok((int, int)) | #err(PreludeInterfaceError) = if pos
   + 2
   > limit { #err(#piUnexpectedEof(pos, 2)) } else {
@@ -87,7 +87,7 @@ local read_u16(bytes: [int], pos: int, limit: int) -> #ok((int, int)) | #err(Pre
   #ok((v, pos + 2))
 };
 
-/// Synced `fn` `read_u32` mirroring Rust implementation.
+/// Reads a little-endian `u32` from `bytes[pos..limit]`, returning `(value, next_pos)`.
 local read_u32(bytes: [int], pos: int, limit: int) -> #ok((int, int)) | #err(PreludeInterfaceError) = if pos
   + 4
   > limit { #err(#piUnexpectedEof(pos, 4)) } else {
@@ -98,14 +98,14 @@ local read_u32(bytes: [int], pos: int, limit: int) -> #ok((int, int)) | #err(Pre
   #ok((v, pos + 4))
 };
 
-/// Synced `fn` `read_count` mirroring Rust implementation.
+/// Reads a bounds-checked element count `u32` (never exceeding remaining bytes) from `bytes[pos..limit]`.
 local read_count(bytes: [int], pos: int, limit: int) -> #ok((int, int))
   | #err(PreludeInterfaceError) = match read_u32(bytes, pos, limit) {
   #err(e) -> #err(e),
   #ok((n, p1)) -> if n > limit - p1 then #err(#piUnexpectedEof(p1, n)) else #ok((n, p1)),
 };
 
-/// Synced `fn` `read_bool` mirroring Rust implementation.
+/// Reads a strict `0`/`1` boolean byte tagged as [kind] from `bytes[pos..limit]`.
 local read_bool(bytes: [int], pos: int, limit: int, kind: Utf8String) -> #ok((bool, int))
   | #err(PreludeInterfaceError) = if pos + 1 > limit { #err(#piUnexpectedEof(pos, 1)) } else {
   tag = get_int(bytes, pos, -1);
@@ -114,13 +114,13 @@ local read_bool(bytes: [int], pos: int, limit: int, kind: Utf8String) -> #ok((bo
   }
 };
 
-/// Synced `fn` `read_digest` mirroring Rust implementation.
+/// Reads a 32-byte BLAKE3 `Digest` from `bytes[pos..limit]`.
 local read_digest(bytes: [int], pos: int, limit: int) -> #ok((Digest, int))
   | #err(PreludeInterfaceError) = if pos + digest_len() > limit {
   #err(#piUnexpectedEof(pos, digest_len()))
 } else { #ok((digest_from_bytes(bytes.slice(pos, pos + digest_len())), pos + digest_len())) };
 
-/// Synced `fn` `read_str` mirroring Rust implementation.
+/// Reads a length-prefixed strict UTF-8 string from `bytes[pos..limit]`.
 local read_str(bytes: [int], pos: int, limit: int) -> #ok((Utf8String, int))
   | #err(PreludeInterfaceError) = match read_u32(bytes, pos, limit) {
   #err(e) -> #err(e),
@@ -132,7 +132,7 @@ local read_str(bytes: [int], pos: int, limit: int) -> #ok((Utf8String, int))
   },
 };
 
-/// Synced `fn` `read_str_vec` mirroring Rust implementation.
+/// Reads a length-prefixed array of strict UTF-8 strings from `bytes[pos..limit]`.
 local read_str_vec(bytes: [int], pos: int, limit: int) -> #ok(([Utf8String], int))
   | #err(PreludeInterfaceError) = match read_count(bytes, pos, limit) {
   #err(e) -> #err(e),
@@ -156,7 +156,7 @@ local read_str_vec(bytes: [int], pos: int, limit: int) -> #ok(([Utf8String], int
   },
 };
 
-/// Synced `fn` `read_unit` mirroring Rust implementation.
+/// Decodes one `PreludeUnitInterface` record from `bytes[pos..limit]`.
 local read_unit(bytes: [int], pos: int, limit: int) -> #ok((PreludeUnitInterface, int))
   | #err(PreludeInterfaceError) = match read_str_vec(bytes, pos, limit) {
   #err(e) -> #err(e),
@@ -206,7 +206,7 @@ local read_unit(bytes: [int], pos: int, limit: int) -> #ok((PreludeUnitInterface
   },
 };
 
-/// Synced `fn` `read_decl` mirroring Rust implementation.
+/// Decodes one `PreludeDeclInterface` record from `bytes[pos..limit]`.
 local read_decl(bytes: [int], pos: int, limit: int) -> #ok((PreludeDeclInterface, int))
   | #err(PreludeInterfaceError) = match read_u16(bytes, pos, limit) {
   #err(e) -> #err(e),
@@ -271,7 +271,7 @@ local read_decl(bytes: [int], pos: int, limit: int) -> #ok((PreludeDeclInterface
   },
 };
 
-/// Synced `fn` `check_strictly_sorted` mirroring Rust implementation.
+/// Verifies that string table [items] (named [table]) is strictly ascending with zero duplicates.
 local check_strictly_sorted(items: [Utf8String], table: Utf8String) -> #ok | #err(PreludeInterfaceError) {
   bad = loop i {
     initial .hit = false;
@@ -285,7 +285,7 @@ local check_strictly_sorted(items: [Utf8String], table: Utf8String) -> #ok | #er
   if bad then #err(#piUnsortedTable(table)) else #ok
 }
 
-/// Synced `fn` `validate_decoded_tables` mirroring Rust implementation.
+/// Validates strict sorting, unit-index bounds, declaration spans, and sorted dependency indices.
 local validate_decoded_tables(units: [PreludeUnitInterface], decls: [PreludeDeclInterface]) -> #ok
   | #err(PreludeInterfaceError) {
   u_err = loop i {
@@ -336,7 +336,7 @@ local validate_decoded_tables(units: [PreludeUnitInterface], decls: [PreludeDecl
   }
 }
 
-/// Synced `fn` `decode_interface` mirroring Rust implementation.
+/// Decodes and integrity-checks a framed binary `PreludeInterface`, failing closed on any tamper or defect.
 decode_interface(bytes: [int]) -> #ok(PreludeInterface) | #err(PreludeInterfaceError) {
   if bytes.len < min_frame_len() { #err(#piUnexpectedEof(bytes.len, min_frame_len())) } else {
     magic = prelude_interface_magic();
@@ -365,7 +365,7 @@ decode_interface(bytes: [int]) -> #ok(PreludeInterface) | #err(PreludeInterfaceE
   }
 }
 
-/// Synced `fn` `decode_interface_body` mirroring Rust implementation.
+/// Decodes the authenticated payload body (units, declarations, trailing-byte check, and table validation).
 local decode_interface_body(payload: [int], version: int) -> #ok(PreludeInterface)
   | #err(PreludeInterfaceError) {
   lim = payload.len;

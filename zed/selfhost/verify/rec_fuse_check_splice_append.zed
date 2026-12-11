@@ -50,7 +50,7 @@ struct SpliceIndexState {
 /// Mirrors `rec_fuse_check_splice::ArenaOffsets`.
 struct ArenaOffsets { r: int, n: int, v: int, c: int, vp: int, rp: int, ep: int }
 
-/// Default [NodeRemapInfo] sentinel for bounds-checked fallbacks.
+/// Default `NodeRemapInfo` sentinel for bounds-checked fallbacks.
 local default_remap() -> NodeRemapInfo = NodeRemapInfo(
   node: -1,
   op: #group,

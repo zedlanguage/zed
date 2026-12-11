@@ -115,8 +115,8 @@ replay_fold_disjoint_union(
 /// Matched operands of one Law 9 site (the Rust `(out_fact, comb_prim, u_nid)` tuple).
 ///
 /// ## Fields
-/// - [out_fact]: [EdgeFact] of the fold result.
-/// - [comb_prim]: Canonical monoid [PrimOp].
+/// - [out_fact]: `EdgeFact` of the fold result.
+/// - [comb_prim]: Canonical monoid `PrimOp`.
 /// - [u_nid]: `ArrayConcat` producer of the fold source.
 struct FoldMatch { out_fact: EdgeFact, comb_prim: PrimOp, u_nid: int }
 
@@ -211,7 +211,7 @@ local split_fold(
 /// Mirrors `group_b1::match_gamma_theta_fold`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [ctx]: [LawReplayContext].
 /// - [branches]: Branch span of the `Gamma` node.
@@ -258,11 +258,11 @@ local match_gamma_theta_fold(
 /// Classifies the fold step as a monoid and applies the exactness and float policy.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [ctx]: [LawReplayContext].
-/// - [out_fact]: [EdgeFact] of the fold result.
-/// - [step]: Fold step [PrimOp].
+/// - [out_fact]: `EdgeFact` of the fold result.
+/// - [step]: Fold step `PrimOp`.
 /// - [z]: Init `ValueId`.
 /// - [u_nid]: `ArrayConcat` producer.
 ///
@@ -294,7 +294,7 @@ local fold_monoid_ok(
 /// Mirrors `group_b1::is_nonempty_array_cond`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [cond]: `Gamma` selector `ValueId`.
 /// - [src]: Fold source `ValueId`.
@@ -323,7 +323,7 @@ local is_nonempty_array_cond(
   },
 };
 
-/// Matches the two `Gamma` branches of a canonical array fold and returns the step [PrimOp].
+/// Matches the two `Gamma` branches of a canonical array fold and returns the step `PrimOp`.
 ///
 /// The empty branch must return its init parameter directly. The loop branch must be
 /// `len = ArrayLen(s); zero = 0; Theta(zero, z)` returning the `Theta` accumulator.
@@ -331,7 +331,7 @@ local is_nonempty_array_cond(
 /// Mirrors `group_b1::match_fold_branches`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [br_empty]: Empty-source branch `RegionId`.
 /// - [br_loop]: Loop branch `RegionId`.
@@ -377,7 +377,7 @@ local match_fold_branches(m: ZirModule, idx: ReplayIndex, br_empty: int, br_loop
 /// `elem = ArrayGet(s, i); acc1 = step(acc, elem); one = 1; i1 = Add(i, one); cont = Lt(i1, len)`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [body]: `Theta` body `RegionId`.
 /// - [pl_s]: Loop-branch source parameter.

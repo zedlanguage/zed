@@ -76,7 +76,7 @@ struct IndCtx { binders: [ObligationBinder], premises: [ProofExpr], goal: ProofE
 /// Builds a single-entry [ExprEnv] mapping [var] to [expr].
 ///
 /// ## Params
-/// - [var]: variable [SymId].
+/// - [var]: variable `SymId`.
 /// - [expr]: replacement expression.
 ///
 /// ## Returns
@@ -87,7 +87,7 @@ single_subst(var: SymId, expr: ProofExpr) -> ExprEnv = expr_env_set(expr_env_new
 ///
 /// ## Params
 /// - [premises]: premise expressions.
-/// - [ind_var]: inducted variable [SymId].
+/// - [ind_var]: inducted variable `SymId`.
 ///
 /// ## Returns
 /// Dot-exposed `.global` and `.dep` premise lists.
@@ -112,7 +112,7 @@ split_premises(premises: [ProofExpr], ind_var: SymId) {
 /// Mirrors `rung4_5.rs::is_exact_successor` 1-to-1.
 ///
 /// ## Params
-/// - [var]: inducted variable [SymId].
+/// - [var]: inducted variable `SymId`.
 /// - [expr]: candidate step expression.
 ///
 /// ## Returns
@@ -200,7 +200,7 @@ proves_all(
 ///
 /// ## Params
 /// - [binders]: obligation binders.
-/// - [var]: variable [SymId].
+/// - [var]: variable `SymId`.
 ///
 /// ## Returns
 /// `true` when [var] is an integer binder.
@@ -241,7 +241,7 @@ subst_all(exprs: [ProofExpr], sub: ExprEnv) -> [ProofExpr] {
 /// Mirrors `rung4_5.rs::extract_lower_bound_from_base` 1-to-1.
 ///
 /// ## Params
-/// - [var]: inducted variable [SymId].
+/// - [var]: inducted variable `SymId`.
 /// - [base_cond]: base-case guard expression.
 ///
 /// ## Returns
@@ -280,7 +280,7 @@ extract_lower_bound_from_base(var: SymId, base_cond: ProofExpr) -> OptLowerBound
 /// - [b]: second witness expression.
 ///
 /// ## Returns
-/// Canonical 32-byte [Digest].
+/// Canonical 32-byte `Digest`.
 rung_cert(tag: Utf8String, a: ProofExpr, b: ProofExpr) -> Digest = hasher_new(#cert)
   .write_str("zed.verify.discharge.")
   .write_str(tag)

@@ -48,18 +48,7 @@ local struct NormState { stk: [PolyStep], vals: [SparsePoly], ok: bool }
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_poly_step(stk: [PolyStep]) -> [PolyStep] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_s: PolyStep = #psNeg;
-    loop i {
-      initial .out: [PolyStep] = [];
-      while i < n - 1;
-      el: PolyStep = stk[i] else #outOfBounds -> def_s;
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_poly_step(stk: [PolyStep]) -> [PolyStep] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
 
 /// Pops the top [SparsePoly] from [stk], returning the prefix array.
 ///
@@ -69,16 +58,9 @@ local pop_poly_step(stk: [PolyStep]) -> [PolyStep] {
 /// ## Returns
 /// Remaining stack prefix.
 local pop_poly_val(stk: [SparsePoly]) -> [SparsePoly] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_p = poly_zero();
-    loop i {
-      initial .out: [SparsePoly] = [];
-      while i < n - 1;
-      el = stk[i] else #outOfBounds -> def_p;
-      out' = out.push(el);
-    }.out
-  }
+  empty: [SparsePoly] = [];
+  (rest, _) = stk.pop() else #empty -> (empty, poly_zero());
+  rest
 }
 
 /// Expands one `#psVisit(node)` step onto [rest] and [vals].

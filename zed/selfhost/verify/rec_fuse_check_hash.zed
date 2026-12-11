@@ -54,7 +54,7 @@ local tag_scc_group() -> int = 17;
 local tag_scc_member() -> int = 18;
 
 /// Incremental α-invariant module hasher updating one rewritten function in `O(|changed_func| + log F)` time
-/// using [FuncDigestTrie].
+/// using `FuncDigestTrie`.
 ///
 /// Mirrors `rec_fuse_check_hash::RecFuseModuleHasher`.
 struct RecFuseModuleHasher {
@@ -242,7 +242,7 @@ local build_call_graph_and_rev(m: ZirModule) -> (DiGraph, [[FuncId]]) {
   (digraph_builder_build(built.gb), built.rev)
 }
 
-/// Computes the combined module digest from [h]'s cached entry digest and [FuncDigestTrie] root.
+/// Computes the combined module digest from [h]'s cached entry digest and `FuncDigestTrie` root.
 local current_module_digest(h: RecFuseModuleHasher, m: ZirModule) -> Digest {
   entry_d: #none | #some(Digest) = match m.entry {
     #none -> #none,
@@ -288,7 +288,7 @@ local hash_one_func(
   }
 }
 
-/// Compacts all live functions and runs exact whole-module [alpha_hash_module].
+/// Compacts all live functions and runs exact whole-module `alpha_hash_module`.
 ///
 /// Mirrors `rec_fuse_check_hash::fallback_compacted_hash`.
 local fallback_compacted_hash(

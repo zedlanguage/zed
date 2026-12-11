@@ -96,17 +96,7 @@ local head_of(expr: ProofExpr) -> int = match expr {
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_expr(stk: [ProofExpr]) -> [ProofExpr] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    loop i {
-      initial .out: [ProofExpr] = [];
-      while i < n - 1;
-      el: ProofExpr = stk[i] else #outOfBounds -> default_proof_expr();
-      out' = out.push(el);
-    }.out
-  }
-}
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
 
 /// Pushes child subexpressions of [node] onto traversal stack [rest].
 ///
@@ -136,24 +126,15 @@ local push_children(node: ProofExpr, rest: [ProofExpr]) -> [ProofExpr] = match n
   _ -> rest,
 };
 
-/// Helper `VarMultFrame` synced from Rust implementation.
+/// Iterative worklist frame tracking free-variable multiplicity across `let`-shadowed scopes.
 local type VarMultFrame = #vmEnter(ProofExpr) | #vmShadow(int) | #vmUnshadow(int);
 
-/// Helper `pop_vm_frame` synced from Rust implementation.
-local pop_vm_frame(stk: [VarMultFrame]) -> [VarMultFrame] {
-  n = stk.len;
-  if n <= 1 { [] } else {
-    def_f: VarMultFrame = #vmShadow(0);
-    loop i {
-      initial .out: [VarMultFrame] = [];
-      while i < n - 1;
-      el: VarMultFrame = stk[i] else #outOfBounds -> def_f;
-      out' = out.push(el);
-    }.out
-  }
-}
+/// Pops the top [VarMultFrame] from [stk] in `O(1)` amortized time.
+local pop_vm_frame(stk: [VarMultFrame]) -> [VarMultFrame] = if stk.len <= 1 { [] } else {
+  stk.slice(0, stk.len - 1)
+};
 
-/// Helper `push_vm_children` synced from Rust implementation.
+/// Pushes child subexpressions and `let`-shadow delimiters of [node] onto [rest].
 local push_vm_children(node: ProofExpr, rest: [VarMultFrame]) -> [VarMultFrame] = match node {
   #unary(u) -> rest.push(#vmEnter(u.arg)),
   #binary(b) -> rest.push(#vmEnter(b.lhs)).push(#vmEnter(b.rhs)),

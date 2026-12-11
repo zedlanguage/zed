@@ -254,7 +254,7 @@ local build_region_tree(t: RegionNodeTree, slice: [int]) -> AllocBNodeOut = if s
 /// Builds a [RegionNodeTree] covering every reachable region in [bfs_regions] in $O(V)$ time.
 ///
 /// ## Params
-/// - [m]: Source [ZirModule].
+/// - [m]: Source `ZirModule`.
 /// - [bfs_regions]: Reachable `RegionId`s in BFS order.
 ///
 /// ## Returns

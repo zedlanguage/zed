@@ -224,7 +224,7 @@ local commit_tier2(
 /// Mirrors `IncrementalReplayState::node_in_function_region`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [nid]: Candidate `NodeId`.
 ///
 /// ## Returns
@@ -241,7 +241,7 @@ local node_in_function_region(m: ZirModule, nid: int) -> bool = if nid < 0 || ni
 /// Returns `true` iff every `NodeId` in [xs] lies inside a top-level `#function` region.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [xs]: Candidate `NodeId` array.
 ///
 /// ## Returns

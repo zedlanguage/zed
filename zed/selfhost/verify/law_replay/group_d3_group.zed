@@ -281,7 +281,7 @@ local single_non_atom_union_arm(ty: ZirType) -> #some(ZirType) | #none = match t
   _ -> #none,
 };
 
-/// Derives the non-atom bucket [EdgeFact] for the Law 25 `Discard` output.
+/// Derives the non-atom bucket `EdgeFact` for the Law 25 `Discard` output.
 ///
 /// Mirrors `group_d3::group_bucket_fact`.
 local group_bucket_fact(

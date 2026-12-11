@@ -88,7 +88,7 @@ val_set_insert(set: ValSet, val: ProofVal) -> ValSet = if val_set_contains(set, 
 /// [verify_farkas] accepts [cert].
 ///
 /// ## Params
-/// - [var_map]: Mapping from linear variable index `0..problem.domains.len` to [SymId].
+/// - [var_map]: Mapping from linear variable index `0..problem.domains.len` to `SymId`.
 /// - [problem]: Linear constraint system.
 /// - [cert]: 3-opcode Farkas / Gomory-Chvatal contradiction certificate.
 /// - [hyps]: Active scoped hypotheses.

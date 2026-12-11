@@ -128,7 +128,7 @@ proof_cache_key_is_canonical(key: ProofCacheKey) -> bool = strictly_ascending_di
 /// - [key]: Interface-pinned [ProofCacheKey].
 ///
 /// ## Returns
-/// 32-byte [Digest] matching `ProofCacheKey::key_digest`.
+/// 32-byte `Digest` matching `ProofCacheKey::key_digest`.
 proof_cache_key_digest(key: ProofCacheKey) -> Digest {
   h0 = hasher_new(#cert)
     .write_str(proof_cache_key_hash_tag())

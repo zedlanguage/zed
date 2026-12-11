@@ -80,7 +80,7 @@ replay_empty_fold(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut
 /// Returns `true` iff [v] is pure and cannot evaluate to a failure atom; `-1` (absent) is accepted.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [v]: Candidate `ValueId`, or `-1` when the operand is absent.
 ///
@@ -92,7 +92,7 @@ local absent_or_non_atom_pure(m: ZirModule, idx: ReplayIndex, v: int) -> bool = 
 /// Returns `true` iff [v] is a constant that fits `i64` (the Rust `const_i64(..).is_some()`).
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [v]: Candidate `ValueId`.
 ///
@@ -171,7 +171,7 @@ replay_singleton_fold(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchMo
 /// Returns `true` iff [v] is statically not a failure atom and its type cannot hold one.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [v]: Candidate `ValueId`.
 ///
@@ -307,7 +307,7 @@ local replay_singleton_theta(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> 
 /// Returns `true` iff the first result of [body] is the constant `false`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: [ReplayIndex] of the pre-step module.
 /// - [body]: `Theta` body `RegionId`.
 ///

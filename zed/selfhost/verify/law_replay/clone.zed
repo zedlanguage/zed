@@ -28,7 +28,7 @@ import zir.ir.{RegionKind, ZirModule};
 ///
 /// ## Fields
 /// - [batch]: Updated [ReplayBatch].
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [results]: Mapped exit `ValueId` slice produced by the inlined region.
 struct InlineRegionOut { batch: ReplayBatch, module: ZirModule, results: [int] }
 
@@ -36,7 +36,7 @@ struct InlineRegionOut { batch: ReplayBatch, module: ZirModule, results: [int] }
 ///
 /// ## Fields
 /// - [batch]: Updated [ReplayBatch].
-/// - [module]: Updated [ZirModule].
+/// - [module]: Updated `ZirModule`.
 /// - [rid]: Newly allocated root `RegionId` of the cloned tree.
 struct CloneRegionOut { batch: ReplayBatch, module: ZirModule, rid: int }
 
@@ -47,7 +47,7 @@ struct CloneRegionOut { batch: ReplayBatch, module: ZirModule, rid: int }
 ///
 /// ## Params
 /// - [batch]: Active [ReplayBatch].
-/// - [m]: Active [ZirModule].
+/// - [m]: Active `ZirModule`.
 /// - [idx]: Pre-step [ReplayIndex].
 /// - [src_region]: Source `RegionId` to inline.
 /// - [dst_region]: Destination `RegionId`.
@@ -119,10 +119,10 @@ inline_region_into(
 ///
 /// ## Params
 /// - [batch]: Active [ReplayBatch].
-/// - [m]: Active [ZirModule].
+/// - [m]: Active `ZirModule`.
 /// - [idx]: Pre-step [ReplayIndex].
 /// - [src_region]: Source `RegionId`.
-/// - [new_kind]: Target [RegionKind].
+/// - [new_kind]: Target `RegionKind`.
 /// - [outer_map]: Enclosing `ValueId` mapping.
 ///
 /// ## Returns
@@ -163,7 +163,7 @@ local any_in_map(vals: [int], needles: Map(int, bool)) -> bool = loop i {
 /// Runs in $O(|subtree|)$ time. Mirrors `clone.rs::region_tree_uses_any_set`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [root]: Root `RegionId`.
 /// - [needles]: Map of target `ValueId`s.
 ///
@@ -222,7 +222,7 @@ region_tree_uses_any_set(m: ZirModule, root: int, needles: Map(int, bool)) -> bo
 /// Mirrors `clone.rs::is_key_only_binary_pred`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [idx]: Active [ReplayIndex].
 /// - [pred]: Predicate closure `ValueId`.
 ///

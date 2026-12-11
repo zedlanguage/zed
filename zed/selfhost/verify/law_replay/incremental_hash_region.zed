@@ -38,7 +38,7 @@ local tag_region() -> int = 32;
 ///
 /// ## Params
 /// - [h]: Hasher holding the region tag, kind, and parameter count.
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [reg]: Region whose parameters are hashed.
 /// - [interner]: Symbol interner.
 ///
@@ -143,7 +143,7 @@ local collect_effect_digests(effect_nodes: [int], node_digests: [#some(Digest) |
 /// Mirrors `incremental_hash.rs::finalize_region_digest`.
 ///
 /// ## Params
-/// - [m]: Owning [ZirModule].
+/// - [m]: Owning `ZirModule`.
 /// - [rid]: Target `RegionId`.
 /// - [value_digests]: Per-`ValueId` optional digests.
 /// - [node_digests]: Per-`NodeId` optional digests.

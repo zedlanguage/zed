@@ -60,7 +60,7 @@ local type PlanIndexRes = #ok(DenseMap) | #err(ParForkVerifyError);
 /// Result of building a bounds-checked `ValueId -> VersionRank` map.
 local type RankMapRes = #ok((int ->? VersionRank, int)) | #err(ZirError);
 
-/// Returns a fallback empty [Node].
+/// Returns a fallback empty `Node`.
 local def_node() -> Node = Node(
   region: 0,
   kind: #returnNode,
@@ -68,10 +68,10 @@ local def_node() -> Node = Node(
   outputs: IdSpan(start: 0, len: 0),
 );
 
-/// Returns a fallback empty [Region].
+/// Returns a fallback empty `Region`.
 local def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
 
-/// Returns a fallback empty [ParForkPlan].
+/// Returns a fallback empty `ParForkPlan`.
 local def_par_fork_plan() -> ParForkPlan = ParForkPlan(
   node: -1,
   branch_quanta: [],
@@ -80,7 +80,7 @@ local def_par_fork_plan() -> ParForkPlan = ParForkPlan(
   cryptosafe: false,
 );
 
-/// Returns a fallback empty [DagChunkMeta].
+/// Returns a fallback empty `DagChunkMeta`.
 local def_chunk_meta() -> DagChunkMeta = DagChunkMeta(
   region: -1,
   quantum: work_quantum_zero(),
