@@ -22,10 +22,13 @@ use zed_benchkit::{
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, PackageConfig, compile_source,
+    CompileConfig, CompiledUnit, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
     link_workspace_to_source, load_workspace_from_file, render_diagnostics,
 };
+use zed_intern::Interner;
 use zed_rt::{OwnedWord, RtContext};
+use zed_span::FileId;
+use zed_syntax::parse_module_with_mode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -37,27 +40,85 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn build_harness_src() -> Result<String, Box<dyn Error>> {
-    let entry = repo_root().join("zed/compiler/intrinsics.zed");
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
-    if ws.has_errors() {
-        return Err(
-            render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain).into(),
-        );
+fn detect_external_mode(src: &str) -> SyntaxMode {
+    let mut i = Interner::new();
+    let p = parse_module_with_mode(FileId(0), src, &mut i, SyntaxMode::DotAssign);
+    if p.errors.is_empty() && !src.contains("\n    local ") && !src.contains("\n  local ") {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
     }
-    let linked = link_workspace_to_source(&ws);
-    let x64 = fs::read_to_string(repo_root().join("zed/backend/x64/intrinsics.zed"))?;
-    let arm = fs::read_to_string(repo_root().join("zed/backend/arm64/intrinsics.zed"))?;
-    let wasm = fs::read_to_string(repo_root().join("zed/backend/wasm/intrinsics.zed"))?;
-    let glue = r#"
+}
+
+fn compile_pair(
+    tag: &str,
+    src: &str,
+    mode: SyntaxMode,
+) -> Result<(CompiledUnit, JitModule), Box<dyn Error>> {
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
+    assert!(
+        !unit.has_errors(),
+        "[{tag}] compile error:\n{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    let res = unit.residual().ok_or("missing residual ZIR")?;
+    let jit = JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            atoms: unit.atoms,
+            ..JitConfig::default()
+        },
+    )?;
+    Ok((unit, jit))
+}
+
+struct CompiledSelfhost {
+    compiler_unit: CompiledUnit,
+    compiler_jit: JitModule,
+    backend_unit: CompiledUnit,
+    backend_jit: JitModule,
+}
+
+impl CompiledSelfhost {
+    fn compile() -> Result<Self, Box<dyn Error>> {
+        let entry = repo_root().join("zed/compiler/intrinsics.zed");
+        let ext_mode = detect_external_mode(&fs::read_to_string(&entry)?);
+        let ws = load_workspace_from_file(
+            &entry,
+            &PackageConfig {
+                syntax_mode: ext_mode,
+                ..PackageConfig::default()
+            },
+        )?;
+        if ws.has_errors() {
+            return Err(render_diagnostics(
+                ws.diagnostics.as_slice(),
+                &ws.sources,
+                DiagFormat::Plain,
+            )
+            .into());
+        }
+        let linked = format!(
+            "{}\n\nmain() -> int = ti_self_check();\n",
+            link_workspace_to_source(&ws)
+        );
+        let (compiler_unit, compiler_jit) =
+            compile_pair("r9_ti_selfhost_scaling_compiler", &linked, ws.syntax_mode)?;
+
+        let x64 = fs::read_to_string(repo_root().join("zed/backend/x64/intrinsics.zed"))?;
+        let arm = fs::read_to_string(repo_root().join("zed/backend/arm64/intrinsics.zed"))?;
+        let wasm = fs::read_to_string(repo_root().join("zed/backend/wasm/intrinsics.zed"))?;
+        let glue = r#"
 ti_bench_build_ids(n: int) -> [int] =
     loop i {
         while i < n;
-        initial out: [int] = [];
-        local m = i mod 8;
-        local id = if m == 0 { 0 } else if m == 1 { 1 } else if m == 2 { 2 }
-            else if m == 3 { 5 } else if m == 4 { 7 } else if m == 5 { 8 }
-            else if m == 6 { 18 } else { 24 };
+        initial .out: [int] = [];
+        m = i mod 8;
+        id = if m == 0 then 0 else if m == 1 then 1 else if m == 2 then 2
+            else if m == 3 then 5 else if m == 4 then 7 else if m == 5 then 8
+            else if m == 6 then 18 else 24;
         out' = out.push(id);
     }.out;
 
@@ -66,36 +127,37 @@ ti_probe_emit_3backends(ids: [int]) -> int =
         + arm64_ti_emit_batch(ids, 1032192)
         + wasm_ti_emit_batch(ids, 1048576);
 
-main() -> int = ti_self_check();
+main() -> int = x64_intrinsics_self_check();
 "#;
-    Ok(format!("{linked}\n\n{x64}\n\n{arm}\n\n{wasm}\n\n{glue}"))
-}
-
-struct CompiledSelfhost {
-    unit: CompiledUnit,
-    jit: JitModule,
-}
-
-impl CompiledSelfhost {
-    fn compile() -> Result<Self, Box<dyn Error>> {
-        let src = build_harness_src()?;
-        let unit = compile_source("r9_ti_selfhost_scaling", &src, CompileConfig::default())?;
-        assert!(
-            !unit.has_errors(),
-            "compile error:\n{}",
-            unit.render_diagnostics(DiagFormat::Plain)
-        );
-        let res = unit.residual().ok_or("missing residual ZIR")?;
-        let jit = JitModule::compile(
-            &res.residual_module,
-            &res.residual_rc_plan,
-            JitConfig {
-                opt_level: OptLevel::Speed,
-                atoms: unit.atoms,
-                ..JitConfig::default()
-            },
+        let be_src = format!("{x64}\n\n{arm}\n\n{wasm}\n\n{glue}");
+        let (backend_unit, backend_jit) = compile_pair(
+            "r9_ti_selfhost_scaling_backend",
+            &be_src,
+            SyntaxMode::DotAssign,
         )?;
-        Ok(Self { unit, jit })
+        Ok(Self {
+            compiler_unit,
+            compiler_jit,
+            backend_unit,
+            backend_jit,
+        })
+    }
+
+    fn resolve(&self, name: &str) -> Result<(&JitModule, zed_intern::SymId), Box<dyn Error>> {
+        if let Some(sym) = self.backend_unit.interner.get(name)
+            && self.backend_unit.residual().is_some_and(|r| {
+                r.residual_module
+                    .funcs
+                    .iter_enumerated()
+                    .any(|(_, f)| f.name == sym)
+            })
+        {
+            return Ok((&self.backend_jit, sym));
+        }
+        if let Some(sym) = self.compiler_unit.interner.get(name) {
+            return Ok((&self.compiler_jit, sym));
+        }
+        Err(format!("missing symbol `{name}`").into())
     }
 
     fn call_owned(
@@ -104,12 +166,8 @@ impl CompiledSelfhost {
         name: &str,
         args: &[&OwnedWord],
     ) -> Result<OwnedWord, Box<dyn Error>> {
-        let sym = self
-            .unit
-            .interner
-            .get(name)
-            .ok_or_else(|| format!("missing symbol `{name}`"))?;
-        Ok(self.jit.call_by_name_owned(sym, rt, args)?)
+        let (jit, sym) = self.resolve(name)?;
+        Ok(jit.call_by_name_owned(sym, rt, args)?)
     }
 
     fn check_o1(
@@ -120,11 +178,7 @@ impl CompiledSelfhost {
         small: &[&OwnedWord],
         large: &[&OwnedWord],
     ) -> BenchRes {
-        let sym = self
-            .unit
-            .interner
-            .get(fn_name)
-            .ok_or_else(|| format!("missing symbol `{fn_name}`"))?;
+        let (jit, sym) = self.resolve(fn_name)?;
         let rep = check_scaling(
             label,
             16,
@@ -133,8 +187,7 @@ impl CompiledSelfhost {
             |args| {
                 let mut acc = 0_i64;
                 for _ in 0..PROBE_ITERS {
-                    let v = self
-                        .jit
+                    let v = jit
                         .call_by_name_owned(sym, rt, args)
                         .ok()
                         .and_then(|out| {
@@ -164,19 +217,14 @@ impl CompiledSelfhost {
         small: &[&OwnedWord],
         large: &[&OwnedWord],
     ) -> BenchRes {
-        let sym = self
-            .unit
-            .interner
-            .get(fn_name)
-            .ok_or_else(|| format!("missing symbol `{fn_name}`"))?;
+        let (jit, sym) = self.resolve(fn_name)?;
         let rep = check_scaling(
             label,
             small_n,
             5,
             |n| if n == small_n { small } else { large },
             |args| {
-                let v = self
-                    .jit
+                let v = jit
                     .call_by_name_owned(sym, rt, args)
                     .ok()
                     .and_then(|out| {

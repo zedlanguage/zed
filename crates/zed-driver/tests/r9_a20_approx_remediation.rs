@@ -17,7 +17,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source, format_word_surface};
+use zed_driver::{
+    CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode,
+    format_word_surface,
+};
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext, Word};
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -41,7 +44,8 @@ fn load_combined() -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_and_eval(name: &str, src: &str) -> Result<String, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "[{name}] compile errors:\n{}",
@@ -69,7 +73,8 @@ fn compile_and_eval(name: &str, src: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_unit(name: &str, src: &str) -> Result<(CompiledUnit, JitModule), Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "[{name}] compile errors:\n{}",
@@ -91,80 +96,80 @@ fn compile_unit(name: &str, src: &str) -> Result<(CompiledUnit, JitModule), Box<
 const APPROX_REMEDIATION_MAIN: &str = r#"
 main() -> int = {
     // 1. Planner dispatch table cases: K_max, CRT bit cap, small-K fallback, Mode 3 SKU, FP6 block.
-    local c1 = match approx_quant_plan_dispatch(1, 1, 1, true, false, 0.000001, 65537, 0) {
+    c1 = match approx_quant_plan_dispatch(1, 1, 1, true, false, 0.000001, 65537, 0) {
         #invalidPlan -> true, _ -> false,
     };
-    local c2 = match approx_quant_plan_dispatch(2, 1, 1, true, false, 0.0, 1024, 128) {
+    c2 = match approx_quant_plan_dispatch(2, 1, 1, true, false, 0.0, 1024, 128) {
         #invalidPlan -> true, _ -> false,
     };
-    local c3 = match approx_quant_plan_dispatch(1, 1, 1, true, false, 0.000001, 64, 0) {
+    c3 = match approx_quant_plan_dispatch(1, 1, 1, true, false, 0.000001, 64, 0) {
         #silentPrecisionDowngrade -> false, #cryptosafeViolation -> false,
         #targetBlocker -> false, #invalidPlan -> false,
         p -> p.mode == 0 && p.precision_level == 1,
     };
-    local c4 = match approx_quant_plan_dispatch(3, 2, 4, true, false, 0.0, 256, 0) {
+    c4 = match approx_quant_plan_dispatch(3, 2, 4, true, false, 0.0, 256, 0) {
         #targetBlocker -> true, _ -> false,
     };
-    local c5 = match approx_quant_plan_dispatch(1, 1, 3, true, false, 0.000001, 256, 0) {
+    c5 = match approx_quant_plan_dispatch(1, 1, 3, true, false, 0.000001, 256, 0) {
         #targetBlocker -> true, _ -> false,
     };
-    local c6 = match approx_quant_plan_dispatch(1, 1, 4, true, false, 0.000001, 16384, 0) {
+    c6 = match approx_quant_plan_dispatch(1, 1, 4, true, false, 0.000001, 16384, 0) {
         #silentPrecisionDowngrade -> false, #cryptosafeViolation -> false,
         #targetBlocker -> false, #invalidPlan -> false,
         p -> p.mode == 1 && p.required_crt_bits == 122,
     };
 
     // 2. Ozaki II range & length guards on BOTH INT8 and Karatsuba FP8 kernels.
-    local mods = ozaki_int8_moduli_16();
-    local invs = ozaki_compute_garner_invs(mods);
-    local big = [shl(1, 62)];
-    local z_long = loop i { initial out: [int] = []; while i < 65537; out' = out.push(0); }.out;
-    local o1 = match ozaki_dot_int8_exact(big, big, mods, invs) {
+    mods = ozaki_int8_moduli_16();
+    invs = ozaki_compute_garner_invs(mods);
+    big = [shl(1, 62)];
+    z_long = loop i { initial .out: [int] = []; while i < 65537; out' = out.push(0); }.out;
+    o1 = match ozaki_dot_int8_exact(big, big, mods, invs) {
         #ozakiInputOutOfRange -> true, _ -> false,
     };
-    local o2 = match ozaki_dot_int8_exact(z_long, z_long, mods, invs) {
+    o2 = match ozaki_dot_int8_exact(z_long, z_long, mods, invs) {
         #ozakiInputOutOfRange -> true, _ -> false,
     };
-    local o3 = match ozaki_dot_fp8_karatsuba_exact(big, big, mods, invs) {
+    o3 = match ozaki_dot_fp8_karatsuba_exact(big, big, mods, invs) {
         #ozakiInputOutOfRange -> true, _ -> false,
     };
-    local o4 = match ozaki_dot_fp8_karatsuba_exact(z_long, z_long, mods, invs) {
+    o4 = match ozaki_dot_fp8_karatsuba_exact(z_long, z_long, mods, invs) {
         #ozakiInputOutOfRange -> true, _ -> false,
     };
-    local ctrl_v = shl(1, 52) - 1;
-    local o5_a = ozaki_dot_int8_exact([ctrl_v], [3], mods, invs)
+    ctrl_v = shl(1, 52) - 1;
+    o5_a = ozaki_dot_int8_exact([ctrl_v], [3], mods, invs)
         else #invalidOzakiTable -> -1 else #ozakiInputOutOfRange -> -2;
-    local o5_b = ozaki_dot_fp8_karatsuba_exact([ctrl_v], [3], mods, invs)
+    o5_b = ozaki_dot_fp8_karatsuba_exact([ctrl_v], [3], mods, invs)
         else #invalidOzakiTable -> -1 else #ozakiInputOutOfRange -> -2;
-    local o5 = o5_a == 3 * ctrl_v && o5_b == 3 * ctrl_v;
+    o5 = o5_a == 3 * ctrl_v && o5_b == 3 * ctrl_v;
 
     // 3. Fast-math GELU tier >= 2 rejected, no strategy tag 3.
-    local g3 = match approx_admit_kernel(7, 3, true, false, 1.0, 1.0) {
+    g3 = match approx_admit_kernel(7, 3, true, false, 1.0, 1.0) {
         #budgetExceeded -> true, _ -> false,
     };
-    local g2 = match approx_admit_kernel(7, 2, true, false, 1.0, 1.0) {
+    g2 = match approx_admit_kernel(7, 2, true, false, 1.0, 1.0) {
         #budgetExceeded -> true, _ -> false,
     };
-    local g1 = match approx_admit_kernel(7, 1, true, false, 1.0, 1.0) {
+    g1 = match approx_admit_kernel(7, 1, true, false, 1.0, 1.0) {
         #silentPrecisionDowngrade -> false, #cryptosafeViolation -> false,
         #budgetExceeded -> false, #invalidApprox -> false,
         cert -> cert.strategy_tag == 2 && cert.steps == 0,
     };
 
     // 4. OCP MX v1.0 MXINT8: 32 x 1.0 -> e8m0_scale == 127, all codes 64, decodes to exact 1.0.
-    local ones = loop i { initial out: [f64] = []; while i < 32; out' = out.push(1.0); }.out;
-    local mx_ok = match mxfp_quantize_block(6, ones) {
+    ones = loop i { initial .out: [f64] = []; while i < 32; out' = out.push(1.0); }.out;
+    mx_ok = match mxfp_quantize_block(6, ones) {
         #invalidBlock -> false,
         blk -> {
-            local all_64 = loop i {
-                initial ok = blk.e8m0_scale == 127;
+            all_64 = loop i {
+                initial .ok = blk.e8m0_scale == 127;
                 while i < 32;
                 ok' = ok && (blk.codes[i] else #outOfBounds -> -1) == 64;
             }.ok;
-            local dec_ok = match mxfp_dequantize_block(blk) {
+            dec_ok = match mxfp_dequantize_block(blk) {
                 #invalidBlock -> false,
                 ds -> loop i {
-                    initial ok = ds.len == 32;
+                    initial .ok = ds.len == 32;
                     while i < 32;
                     ok' = ok && (ds[i] else #outOfBounds -> -1.0) == 1.0;
                 }.ok,
@@ -174,7 +179,7 @@ main() -> int = {
     };
 
     if c1 && c2 && c3 && c4 && c5 && c6 && o1 && o2 && o3 && o4 && o5 && g3 && g2 && g1 && mx_ok
-    { 1 } else { 0 }
+    then 1 else 0
 };
 "#;
 

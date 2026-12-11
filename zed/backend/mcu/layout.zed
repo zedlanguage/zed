@@ -1,239 +1,240 @@
-// `zed::backend::mcu::layout` (`zed/backend/mcu/layout.zed`, `PortCaps = []`).
-// Static arena/BSS/stack frame-offset layout and O(V + E) Kahn topological
-// call-graph stack-depth prover enforcing zero dynamic heap allocation and bounded stack.
+//! `zed::backend::mcu::layout` (`zed/backend/mcu/layout.zed`, `PortCaps = []`). Static arena/BSS/stack
+//! frame-offset layout and O(V + E) Kahn topological call-graph stack-depth prover enforcing zero dynamic
+//! heap allocation and bounded stack.
 
 // --- Error Codes (aligned with `targets.zed`) ---
 lay_err_ok() -> int = 0;
+
 lay_err_heap_alloc_rejected() -> int = 3;
+
 lay_err_unbounded_recursion() -> int = 4;
+
 lay_err_stack_budget() -> int = 7;
+
 lay_err_gpu_rejected() -> int = 9;
+
 lay_err_invalid_encoding() -> int = 11;
+
 lay_err_unknown_op() -> int = 16;
 
 // --- Static Memory Slot Kinds ---
 slot_kind_bss() -> int = 1;
+
 slot_kind_arena() -> int = 2;
+
 slot_kind_stack_local() -> int = 3;
+
 slot_kind_heap_dynamic() -> int = 4;
+
 slot_kind_gpu_buffer() -> int = 5;
 
 /// Static memory layout summary pairing aligned BSS/frame byte totals with per-slot offsets.
 struct McuLayoutReport {
-    ok: bool,
-    err: int,
-    bss_bytes: int,
-    frame_bytes: int,
-    slot_count: int,
-    offsets: Vec(int),
+  ok: bool,
+  err: int,
+  bss_bytes: int,
+  frame_bytes: int,
+  slot_count: int,
+  offsets: Vec(int),
 }
 
 /// Call-graph stack-depth proof outcome (`visited_funcs < n_fn` iff a recursion cycle exists).
-struct McuStackReport {
-    ok: bool,
-    err: int,
-    peak_stack_bytes: int,
-    visited_funcs: int,
-}
+struct McuStackReport { ok: bool, err: int, peak_stack_bytes: int, visited_funcs: int }
 
-local lay_vget(v: Vec(int), idx: int, def: int) -> int =
-    v[idx] else #outOfBounds -> def;
+local lay_vget(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
-local lay_vset(v: Vec(int), idx: int, val: int) -> Vec(int) =
-    v.set(idx, val) else #outOfBounds -> v;
+local lay_vset(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
 
-local lay_vfill(n: int, val: int) -> Vec(int) =
-    loop i {
-        while i < n;
-        initial out: Vec(int) = [];
-        out' = out.push(val);
-    }.out;
+local lay_vfill(n: int, val: int) -> Vec(int) = loop i {
+  while i < n;
+  initial .out: Vec(int) = [];
+  out' = out.push(val);
+}.out;
 
-local lay_align_up(val: int, align: int) -> int =
-    if align <= 1 {
-        val
-    } else {
-        ((val + align - 1) div align) * align
-    };
+local lay_align_up(val: int, align: int) -> int = if align <= 1 then val else (val + align - 1)
+  div align
+  * align;
 
 // --- 1. O(N) Static Arena / BSS / Stack Frame-Offset Allocator ---
 /// Pack static BSS/arena/stack slots (`slots_bs`: 4 bytes/slot = `[kind, size_lo, size_hi, align_p2]`).
 /// Rejects dynamic heap and GPU buffer slots fail-closed; aligns BSS to 4 B and stack frames to 8 B.
-mcu_layout_static_slots(slots_bs: Bytes) -> McuLayoutReport =
-    if (slots_bs.len mod 4) != 0 {
-        McuLayoutReport(ok: false, err: lay_err_invalid_encoding(), bss_bytes: 0, frame_bytes: 0, slot_count: 0, offsets: [])
-    } else {
-        local n = slots_bs.len div 4;
-        local st = loop idx {
-            while idx < n;
-            initial err = lay_err_ok();
-            initial bss = 0;
-            initial frm = 0;
-            initial offs: Vec(int) = [];
-            local base = idx * 4;
-            local kind = slots_bs.get(base) else #outOfBounds -> 0;
-            local slo = slots_bs.get(base + 1) else #outOfBounds -> 0;
-            local shi = slots_bs.get(base + 2) else #outOfBounds -> 0;
-            local ap2 = slots_bs.get(base + 3) else #outOfBounds -> 0;
-            local sz = slo + shi * 256;
-            local bad_slot = sz <= 0 || ap2 < 0 || ap2 > 3;
-            local align = if ap2 >= 0 && ap2 <= 3 { shl(1, ap2) } else { 1 };
-            local next_err = if err != 0 {
-                err
-            } else if kind == slot_kind_heap_dynamic() {
-                lay_err_heap_alloc_rejected()
-            } else if kind == slot_kind_gpu_buffer() {
-                lay_err_gpu_rejected()
-            } else if bad_slot {
-                lay_err_invalid_encoding()
-            } else if kind < slot_kind_bss() || kind > slot_kind_stack_local() {
-                lay_err_unknown_op()
-            } else {
-                lay_err_ok()
-            };
-            local is_bss = next_err == 0 && (kind == slot_kind_bss() || kind == slot_kind_arena());
-            local is_frm = next_err == 0 && kind == slot_kind_stack_local();
-            local slot_off = if is_bss {
-                lay_align_up(bss, align)
-            } else if is_frm {
-                lay_align_up(frm, align)
-            } else {
-                0
-            };
-            err' = next_err;
-            bss' = if is_bss { slot_off + sz } else { bss };
-            frm' = if is_frm { slot_off + sz } else { frm };
-            offs' = if next_err == 0 { offs.push(slot_off) } else { offs };
-        };
-        if st.err != 0 {
-            McuLayoutReport(ok: false, err: st.err, bss_bytes: 0, frame_bytes: 0, slot_count: 0, offsets: [])
-        } else {
-            local aligned_frm = if st.frm > 0 { lay_align_up(st.frm, 8) } else { 0 };
-            McuLayoutReport(
-                ok: true,
-                err: lay_err_ok(),
-                bss_bytes: lay_align_up(st.bss, 4),
-                frame_bytes: aligned_frm,
-                slot_count: n,
-                offsets: st.offs,
-            )
-        }
+mcu_layout_static_slots(slots_bs: Bytes) -> McuLayoutReport = if slots_bs.len mod 4 != 0 {
+  McuLayoutReport(
+    ok: false,
+    err: lay_err_invalid_encoding(),
+    bss_bytes: 0,
+    frame_bytes: 0,
+    slot_count: 0,
+    offsets: [],
+  )
+} else {
+  n = slots_bs.len div 4;
+  st = loop idx {
+    while idx < n;
+    initial .err = lay_err_ok();
+    initial .bss = 0;
+    initial .frm = 0;
+    initial .offs: Vec(int) = [];
+    base = idx * 4;
+    kind = slots_bs.get(base) else #outOfBounds -> 0;
+    slo = slots_bs.get(base + 1) else #outOfBounds -> 0;
+    shi = slots_bs.get(base + 2) else #outOfBounds -> 0;
+    ap2 = slots_bs.get(base + 3) else #outOfBounds -> 0;
+    sz = slo + shi * 256;
+    bad_slot = sz <= 0 || ap2 < 0 || ap2 > 3;
+    align = if ap2 >= 0 && ap2 <= 3 then shl(1, ap2) else 1;
+    next_err = if err != 0 { err } else if kind == slot_kind_heap_dynamic() {
+      lay_err_heap_alloc_rejected()
+    } else if kind == slot_kind_gpu_buffer() { lay_err_gpu_rejected() } else if bad_slot {
+      lay_err_invalid_encoding()
+    } else if kind < slot_kind_bss() || kind > slot_kind_stack_local() { lay_err_unknown_op() } else {
+      lay_err_ok()
     };
+    is_bss = next_err == 0 && (kind == slot_kind_bss() || kind == slot_kind_arena());
+    is_frm = next_err == 0 && kind == slot_kind_stack_local();
+    slot_off = if is_bss then lay_align_up(bss, align) else if is_frm then lay_align_up(frm, align) else 0;
+    err' = next_err;
+    bss' = if is_bss then slot_off + sz else bss;
+    frm' = if is_frm then slot_off + sz else frm;
+    offs' = if next_err == 0 then offs.push(slot_off) else offs;
+  };
+  if st.err != 0 {
+    McuLayoutReport(ok: false, err: st.err, bss_bytes: 0, frame_bytes: 0, slot_count: 0, offsets: [])
+  } else {
+    aligned_frm = if st.frm > 0 then lay_align_up(st.frm, 8) else 0;
+    McuLayoutReport(
+      ok: true,
+      err: lay_err_ok(),
+      bss_bytes: lay_align_up(st.bss, 4),
+      frame_bytes: aligned_frm,
+      slot_count: n,
+      offsets: st.offs,
+    )
+  }
+};
 
 // --- 2. O(V + E) Kahn Topological Call-Graph Stack-Depth Prover ---
-/// Prove acyclic call graph and exact peak stack bytes <= `max_stack` in O(V + E) time.
-/// Input `edges_bs`: 2 bytes per directed call edge `[caller, callee]`; peels leaf callees
-/// (`out_deg == 0`) upward through reverse CSR to compute peak depth and reject any cycle.
-mcu_check_call_stack_depth(frames: Vec(int), edges_bs: Bytes, max_stack: int) -> McuStackReport = {
-    local n_fn = frames.len;
-    if n_fn == 0 {
-        McuStackReport(ok: true, err: lay_err_ok(), peak_stack_bytes: 0, visited_funcs: 0)
-    } else if (edges_bs.len mod 2) != 0 || max_stack < 0 {
-        McuStackReport(ok: false, err: lay_err_invalid_encoding(), peak_stack_bytes: 0, visited_funcs: 0)
+local lay_peel_call_graph(
+  frames: Vec(int),
+  edges_bs: Bytes,
+  out_deg_in: Vec(int),
+  rev_deg: Vec(int),
+  max_stack: int,
+) -> McuStackReport {
+  n_fn = frames.len;
+  n_edges = edges_bs.len div 2;
+  pref = loop i {
+    while i < n_fn;
+    initial .off: Vec(int) = [0];
+    initial sum = 0;
+    s2 = sum + lay_vget(rev_deg, i, 0);
+    off' = off.push(s2);
+    sum' = s2;
+  };
+  csr = loop e {
+    while e < n_edges;
+    initial cur = pref.off;
+    initial .dst = lay_vfill(n_edges, 0);
+    caller = edges_bs.get(e * 2) else #outOfBounds -> 0;
+    callee = edges_bs.get(e * 2 + 1) else #outOfBounds -> 0;
+    pos = lay_vget(cur, callee, 0);
+    cur' = lay_vset(cur, callee, pos + 1);
+    dst' = lay_vset(dst, pos, caller);
+  };
+  init_q = loop i {
+    while i < n_fn;
+    initial .q: Vec(int) = [];
+    q' = if lay_vget(out_deg_in, i, 0) == 0 then q.push(i) else q;
+  };
+  peel = loop step {
+    while step < n_fn;
+    initial q = init_q.q;
+    initial out_deg = out_deg_in;
+    initial depth = frames;
+    initial .visited = 0;
+    initial .peak = 0;
+    has_item = step < q.len;
+    v = if has_item then lay_vget(q, step, 0) else 0;
+    dv = if has_item then lay_vget(depth, v, 0) else 0;
+    start = if has_item then lay_vget(pref.off, v, 0) else 0;
+    end = if has_item then lay_vget(pref.off, v + 1, 0) else 0;
+    rel = loop ei {
+      while ei < end - start;
+      initial .rq = q;
+      initial .rod = out_deg;
+      initial .rdep = depth;
+      caller = lay_vget(csr.dst, start + ei, 0);
+      cand = lay_vget(frames, caller, 0) + dv;
+      cur_d = lay_vget(rdep, caller, 0);
+      nd = lay_vget(rod, caller, 0) - 1;
+      rdep' = if cand > cur_d then lay_vset(rdep, caller, cand) else rdep;
+      rod' = lay_vset(rod, caller, nd);
+      rq' = if nd == 0 then rq.push(caller) else rq;
+    };
+    q' = if has_item then rel.rq else q;
+    out_deg' = if has_item then rel.rod else out_deg;
+    depth' = if has_item then rel.rdep else depth;
+    visited' = if has_item then visited + 1 else visited;
+    peak' = if has_item && dv > peak then dv else peak;
+  };
+  if peel.visited != n_fn {
+    McuStackReport(
+      ok: false,
+      err: lay_err_unbounded_recursion(),
+      peak_stack_bytes: 0,
+      visited_funcs: peel.visited,
+    )
+  } else {
+    ok = peel.peak <= max_stack;
+    err = if ok then lay_err_ok() else lay_err_stack_budget();
+    McuStackReport(ok:, err:, peak_stack_bytes: peel.peak, visited_funcs: peel.visited)
+  }
+}
+
+/// Prove acyclic call graph and exact peak stack bytes <= `max_stack` in O(V + E) time. Input `edges_bs`: 2
+/// bytes per directed call edge `[caller, callee]`; peels leaf callees (`out_deg == 0`) upward through
+/// reverse CSR to compute peak depth and reject any cycle.
+mcu_check_call_stack_depth(frames: Vec(int), edges_bs: Bytes, max_stack: int) -> McuStackReport {
+  n_fn = frames.len;
+  if n_fn == 0 {
+    McuStackReport(ok: true, err: lay_err_ok(), peak_stack_bytes: 0, visited_funcs: 0)
+  } else if edges_bs.len mod 2 != 0 || max_stack < 0 {
+    McuStackReport(ok: false, err: lay_err_invalid_encoding(), peak_stack_bytes: 0, visited_funcs: 0)
+  } else {
+    bad_frame = loop i {
+      while i < n_fn;
+      initial .bad = false;
+      bad' = bad || lay_vget(frames, i, -1) < 0;
+    }.bad;
+    if bad_frame {
+      McuStackReport(ok: false, err: lay_err_invalid_encoding(), peak_stack_bytes: 0, visited_funcs: 0)
     } else {
-        local bad_frame = loop i {
-            while i < n_fn;
-            initial bad = false;
-            bad' = bad || lay_vget(frames, i, -1) < 0;
-        }.bad;
-        if bad_frame {
-            McuStackReport(ok: false, err: lay_err_invalid_encoding(), peak_stack_bytes: 0, visited_funcs: 0)
-        } else {
-            local n_edges = edges_bs.len div 2;
-            local deg = loop e {
-                while e < n_edges;
-                initial err = lay_err_ok();
-                initial out_deg = lay_vfill(n_fn, 0);
-                initial rev_deg = lay_vfill(n_fn, 0);
-                local caller = edges_bs.get(e * 2) else #outOfBounds -> -1;
-                local callee = edges_bs.get(e * 2 + 1) else #outOfBounds -> -1;
-                local bad_id = caller < 0 || caller >= n_fn || callee < 0 || callee >= n_fn;
-                local next_err = if err != 0 {
-                    err
-                } else if bad_id {
-                    lay_err_invalid_encoding()
-                } else if caller == callee {
-                    lay_err_unbounded_recursion()
-                } else {
-                    lay_err_ok()
-                };
-                err' = next_err;
-                out_deg' = if next_err == 0 {
-                    lay_vset(out_deg, caller, lay_vget(out_deg, caller, 0) + 1)
-                } else {
-                    out_deg
-                };
-                rev_deg' = if next_err == 0 {
-                    lay_vset(rev_deg, callee, lay_vget(rev_deg, callee, 0) + 1)
-                } else {
-                    rev_deg
-                };
-            };
-            if deg.err != 0 {
-                McuStackReport(ok: false, err: deg.err, peak_stack_bytes: 0, visited_funcs: 0)
-            } else {
-                local pref = loop i {
-                    while i < n_fn;
-                    initial off: Vec(int) = [0];
-                    initial sum = 0;
-                    local s2 = sum + lay_vget(deg.rev_deg, i, 0);
-                    off' = off.push(s2);
-                    sum' = s2;
-                };
-                local csr = loop e {
-                    while e < n_edges;
-                    initial cur = pref.off;
-                    initial dst = lay_vfill(n_edges, 0);
-                    local caller = edges_bs.get(e * 2) else #outOfBounds -> 0;
-                    local callee = edges_bs.get(e * 2 + 1) else #outOfBounds -> 0;
-                    local pos = lay_vget(cur, callee, 0);
-                    cur' = lay_vset(cur, callee, pos + 1);
-                    dst' = lay_vset(dst, pos, caller);
-                };
-                local init_q = loop i {
-                    while i < n_fn;
-                    initial q: Vec(int) = [];
-                    q' = if lay_vget(deg.out_deg, i, 0) == 0 { q.push(i) } else { q };
-                };
-                local peel = loop step {
-                    while step < n_fn;
-                    initial q = init_q.q;
-                    initial out_deg = deg.out_deg;
-                    initial depth = frames;
-                    initial visited = 0;
-                    initial peak = 0;
-                    local has_item = step < q.len;
-                    local v = if has_item { lay_vget(q, step, 0) } else { 0 };
-                    local dv = if has_item { lay_vget(depth, v, 0) } else { 0 };
-                    local start = if has_item { lay_vget(pref.off, v, 0) } else { 0 };
-                    local end = if has_item { lay_vget(pref.off, v + 1, 0) } else { 0 };
-                    local rel = loop ei {
-                        while ei < end - start;
-                        initial rq = q;
-                        initial rod = out_deg;
-                        initial rdep = depth;
-                        local caller = lay_vget(csr.dst, start + ei, 0);
-                        local cand = lay_vget(frames, caller, 0) + dv;
-                        local cur_d = lay_vget(rdep, caller, 0);
-                        local nd = lay_vget(rod, caller, 0) - 1;
-                        rdep' = if cand > cur_d { lay_vset(rdep, caller, cand) } else { rdep };
-                        rod' = lay_vset(rod, caller, nd);
-                        rq' = if nd == 0 { rq.push(caller) } else { rq };
-                    };
-                    q' = if has_item { rel.rq } else { q };
-                    out_deg' = if has_item { rel.rod } else { out_deg };
-                    depth' = if has_item { rel.rdep } else { depth };
-                    visited' = if has_item { visited + 1 } else { visited };
-                    peak' = if has_item && dv > peak { dv } else { peak };
-                };
-                if peel.visited != n_fn {
-                    McuStackReport(ok: false, err: lay_err_unbounded_recursion(), peak_stack_bytes: 0, visited_funcs: peel.visited)
-                } else if peel.peak > max_stack {
-                    McuStackReport(ok: false, err: lay_err_stack_budget(), peak_stack_bytes: peel.peak, visited_funcs: peel.visited)
-                } else {
-                    McuStackReport(ok: true, err: lay_err_ok(), peak_stack_bytes: peel.peak, visited_funcs: peel.visited)
-                }
-            }
-        }
+      n_edges = edges_bs.len div 2;
+      deg = loop e {
+        while e < n_edges;
+        initial .err = lay_err_ok();
+        initial .out_deg = lay_vfill(n_fn, 0);
+        initial .rev_deg = lay_vfill(n_fn, 0);
+        caller = edges_bs.get(e * 2) else #outOfBounds -> -1;
+        callee = edges_bs.get(e * 2 + 1) else #outOfBounds -> -1;
+        bad_id = caller < 0 || caller >= n_fn || callee < 0 || callee >= n_fn;
+        next_err = if err != 0 { err } else if bad_id { lay_err_invalid_encoding() } else if caller
+          == callee { lay_err_unbounded_recursion() } else { lay_err_ok() };
+        err' = next_err;
+        out_deg' = if next_err == 0 then lay_vset(
+          out_deg,
+          caller,
+          lay_vget(out_deg, caller, 0) + 1,
+        ) else out_deg;
+        rev_deg' = if next_err == 0 then lay_vset(
+          rev_deg,
+          callee,
+          lay_vget(rev_deg, callee, 0) + 1,
+        ) else rev_deg;
+      };
+      if deg.err != 0 {
+        McuStackReport(ok: false, err: deg.err, peak_stack_bytes: 0, visited_funcs: 0)
+      } else { lay_peel_call_graph(frames, edges_bs, deg.out_deg, deg.rev_deg, max_stack) }
     }
-};
+  }
+}

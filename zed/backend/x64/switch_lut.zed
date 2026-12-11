@@ -1,55 +1,60 @@
-// `zed::backend::x64::switch_lut` (`zed/backend/x64/switch_lut.zed`, `PortCaps = []`).
-// SysV AMD64 switch emitters: RIP-relative `.rodata` LUT, RIP-relative 32-bit indirect jump table,
-// iterative balanced O(log K) bsearch, and `@cryptosafe` zero-branch `cmov` select with scratch wipe.
-// All emitters optionally guard boxed `Unknown` scrutinees via `expected_tag >= 0`.
+//! `zed::backend::x64::switch_lut` (`zed/backend/x64/switch_lut.zed`, `PortCaps = []`). SysV AMD64 switch
+//! emitters: RIP-relative `.rodata` LUT, RIP-relative 32-bit indirect jump table, iterative balanced O(log K)
+//! bsearch, and `@cryptosafe` zero-branch `cmov` select with scratch wipe. All emitters optionally guard
+//! boxed `Unknown` scrutinees via `expected_tag >= 0`.
 
 local x64s_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
-local x64s_si(v: [int], i: int, val: int) -> [int] =
-    if i >= 0 && i < v.len { v.set(i, val) else #outOfBounds -> [] } else { v };
 
-local x64s_push_u32(buf: [int], v: int) -> [int] = {
-    local b0 = v mod 256;
-    local q1 = v div 256;
-    local b1 = q1 mod 256;
-    local q2 = q1 div 256;
-    local b2 = q2 mod 256;
-    local b3 = (q2 div 256) mod 256;
-    buf.push(b0).push(b1).push(b2).push(b3)
-};
+local x64s_si(v: [int], i: int, val: int) -> [int] = if i >= 0 && i < v.len {
+  v.set(i, val) else #outOfBounds -> []
+} else { v };
 
-local x64s_push_u64(buf: [int], v: int) -> [int] = {
-    local lo = x64s_push_u32(buf, v);
-    local hi = (((v div 256) div 256) div 256) div 256;
-    x64s_push_u32(lo, hi)
-};
+local x64s_push_u32(buf: [int], v: int) -> [int] {
+  b0 = v mod 256;
+  q1 = v div 256;
+  b1 = q1 mod 256;
+  q2 = q1 div 256;
+  b2 = q2 mod 256;
+  b3 = q2 div 256 mod 256;
+  buf.push(b0).push(b1).push(b2).push(b3)
+}
 
-local x64s_patch_i32(buf: [int], off: int, v: int) -> [int] = {
-    local b0 = v mod 256;
-    local q1 = v div 256;
-    local b1 = q1 mod 256;
-    local q2 = q1 div 256;
-    local b2 = q2 mod 256;
-    local b3 = (q2 div 256) mod 256;
-    local c0 = x64s_si(buf, off, b0);
-    local c1 = x64s_si(c0, off + 1, b1);
-    local c2 = x64s_si(c1, off + 2, b2);
-    x64s_si(c2, off + 3, b3)
-};
+local x64s_push_u64(buf: [int], v: int) -> [int] {
+  lo = x64s_push_u32(buf, v);
+  hi = v div 256 div 256 div 256 div 256;
+  x64s_push_u32(lo, hi)
+}
 
-local x64s_pad_nop(buf: [int], align: int) -> [int] = {
-    local rem = if align > 0 { buf.len mod align } else { 0 };
-    local pad = if rem == 0 { 0 } else { align - rem };
-    loop i {
-        while i < pad;
-        initial out = buf;
-        out' = out.push(144);
-    }.out
-};
+local x64s_patch_i32(buf: [int], off: int, v: int) -> [int] {
+  b0 = v mod 256;
+  q1 = v div 256;
+  b1 = q1 mod 256;
+  q2 = q1 div 256;
+  b2 = q2 mod 256;
+  b3 = q2 div 256 mod 256;
+  c0 = x64s_si(buf, off, b0);
+  c1 = x64s_si(c0, off + 1, b1);
+  c2 = x64s_si(c1, off + 2, b2);
+  x64s_si(c2, off + 3, b3)
+}
+
+local x64s_pad_nop(buf: [int], align: int) -> [int] {
+  rem = if align > 0 then buf.len mod align else 0;
+  pad = if rem == 0 then 0 else align - rem;
+  loop i {
+    while i < pad;
+    initial .out = buf;
+    out' = out.push(144);
+  }.out
+}
 
 // `mov rax, imm64` (`48 B8 imm64`, 10 B); `mov r10/r11, imm64` (`49 BA/BB imm64`, 10 B).
 local x64s_mov_rax_imm(buf: [int], imm: int) -> [int] = x64s_push_u64(buf.push(72).push(184), imm);
+
 local x64s_mov_r8_imm(buf: [int], imm: int) -> [int] = x64s_push_u64(buf.push(73).push(184), imm);
+
 local x64s_mov_r10_imm(buf: [int], imm: int) -> [int] = x64s_push_u64(buf.push(73).push(186), imm);
+
 local x64s_mov_r11_imm(buf: [int], imm: int) -> [int] = x64s_push_u64(buf.push(73).push(187), imm);
 
 // --- 1. Zero-Relocation RIP-Relative `.rodata` Constant LUT Emitter ---
@@ -57,296 +62,276 @@ local x64s_mov_r11_imm(buf: [int], imm: int) -> [int] = x64s_push_u64(buf.push(7
 /// Emits `int64_t fn(int64_t key)` (or `fn(tag, key)` when `expected_tag >= 0`) using an embedded
 /// 8-byte-aligned RIP-relative `.rodata` LUT (`4` basic blocks); returns `[]` on invalid inputs.
 x64_emit_rodata_lut_fn(
-    lo: int,
-    lut_vals: [int],
-    default_val: int,
-    expected_tag: int,
-) -> [int] =
-    if lut_vals.len == 0 || lut_vals.len > 4096 || expected_tag < -1 {
-        []
-    } else {
-        local span = lut_vals.len;
-        // Optional boxed `Unknown` tag check before range-sub / LUT indexing.
-        local p0 = if expected_tag >= 0 {
-            // `mov rax, expected_tag; cmp rdi, rax; jne rel32(.default); mov rdi, rsi`
-            local b = x64s_mov_rax_imm([], expected_tag).push(72).push(57).push(199);
-            local jne_off = b.len + 2;
-            local b2 = x64s_push_u32(b.push(15).push(133), 0).push(72).push(137).push(247);
-            (b2, jne_off)
-        } else {
-            ([], -1)
-        };
-        // Unsigned range check: `sub rdi, lo; cmp rdi, span; jae rel32(.default)`.
-        local b1 = x64s_mov_rax_imm(p0[0], lo).push(72).push(41).push(199);
-        local b2 = x64s_mov_rax_imm(b1, span).push(72).push(57).push(199);
-        local jae_off = b2.len + 2;
-        local b3 = x64s_push_u32(b2.push(15).push(131), 0);
-        // Load block: `lea rax, [rip+disp32]; mov rax, [rax + rdi*8]; ret`.
-        local lea_disp_off = b3.len + 3;
-        local b4 = x64s_push_u32(b3.push(72).push(141).push(5), 0)
-            .push(72).push(139).push(4).push(248).push(195);
-        // Default block: `mov rax, default_val; ret`.
-        local def_off = b4.len;
-        local b5 = x64s_mov_rax_imm(b4, default_val).push(195);
-        // Align embedded `.rodata` table to 8 bytes and emit `span` u64 words.
-        local b6 = x64s_pad_nop(b5, 8);
-        local tbl_off = b6.len;
-        local b7 = loop i {
-            while i < span;
-            initial out = b6;
-            out' = x64s_push_u64(out, x64s_gi(lut_vals, i, default_val));
-        }.out;
-        // Backpatch `jne`, `jae`, and RIP-relative `lea`.
-        local r1 = x64s_patch_i32(b7, jae_off, def_off - (jae_off + 4));
-        local r2 = x64s_patch_i32(r1, lea_disp_off, tbl_off - (lea_disp_off + 4));
-        if p0[1] >= 0 {
-            x64s_patch_i32(r2, p0[1], def_off - (p0[1] + 4))
-        } else {
-            r2
-        }
-    };
+  lo: int,
+  lut_vals: [int],
+  default_val: int,
+  expected_tag: int,
+) -> [int] = if lut_vals.len == 0 || lut_vals.len > 4096 || expected_tag < -1 { [] } else {
+  span = lut_vals.len;
+  // Optional boxed `Unknown` tag check before range-sub / LUT indexing.
+  p0 = if expected_tag >= 0 {
+    // `mov rax, expected_tag; cmp rdi, rax; jne rel32(.default); mov rdi, rsi`
+    b = x64s_mov_rax_imm([], expected_tag).push(72).push(57).push(199);
+    jne_off = b.len + 2;
+    b2 = x64s_push_u32(b.push(15).push(133), 0).push(72).push(137).push(247);
+    (b2, jne_off)
+  } else { ([], -1) };
+  // Unsigned range check: `sub rdi, lo; cmp rdi, span; jae rel32(.default)`.
+  b1 = x64s_mov_rax_imm(p0[0], lo).push(72).push(41).push(199);
+  b2 = x64s_mov_rax_imm(b1, span).push(72).push(57).push(199);
+  jae_off = b2.len + 2;
+  b3 = x64s_push_u32(b2.push(15).push(131), 0);
+  // Load block: `lea rax, [rip+disp32]; mov rax, [rax + rdi*8]; ret`.
+  lea_disp_off = b3.len + 3;
+  b4 = x64s_push_u32(b3.push(72).push(141).push(5), 0).push(72).push(139).push(4).push(248).push(195);
+  // Default block: `mov rax, default_val; ret`.
+  def_off = b4.len;
+  b5 = x64s_mov_rax_imm(b4, default_val).push(195);
+  // Align embedded `.rodata` table to 8 bytes and emit `span` u64 words.
+  b6 = x64s_pad_nop(b5, 8);
+  tbl_off = b6.len;
+  b7 = loop i {
+    while i < span;
+    initial .out = b6;
+    out' = x64s_push_u64(out, x64s_gi(lut_vals, i, default_val));
+  }.out;
+  // Backpatch `jne`, `jae`, and RIP-relative `lea`.
+  r1 = x64s_patch_i32(b7, jae_off, def_off - (jae_off + 4));
+  r2 = x64s_patch_i32(r1, lea_disp_off, tbl_off - (lea_disp_off + 4));
+  if p0[1] >= 0 then x64s_patch_i32(r2, p0[1], def_off - (p0[1] + 4)) else r2
+};
 
 // --- 2. RIP-Relative 32-Bit Signed Offset Indirect Jump-Table Emitter ---
 
-/// Emits `int64_t fn(int64_t key, int64_t y)` (or `fn(tag, key, y)` when `expected_tag >= 0`)
-/// where arm `a` computes `y + arm_addends[a]` via `lea + movsxd + add + jmp rax`.
+/// Emits `int64_t fn(int64_t key, int64_t y)` (or `fn(tag, key, y)` when `expected_tag >= 0`) where arm `a`
+/// computes `y + arm_addends[a]` via `lea + movsxd + add + jmp rax`.
 x64_emit_jump_table_fn(
-    lo: int,
-    arm_addends: [int],
-    jt_arms: [int],
-    default_addend: int,
-    expected_tag: int,
-) -> [int] =
-    if arm_addends.len == 0 || jt_arms.len == 0 || jt_arms.len > 4096 || expected_tag < -1 {
-        []
-    } else {
-        local span = jt_arms.len;
-        local m_arms = arm_addends.len;
-        // Validate every `jt_arms` entry is `-1` (default) or `0..m_arms`.
-        local bad = loop i {
-            initial ok = true;
-            while i < span && ok;
-            local a = x64s_gi(jt_arms, i, -2);
-            ok' = a >= -1 && a < m_arms;
-        }.ok;
-        if !bad {
-            []
-        } else {
-            local p0 = if expected_tag >= 0 {
-                // Save `key` (`rsi`) in `r11` and move `y` (`rdx`) into `rsi` so `.default` sees `y`.
-                local b = [73, 137, 243, 72, 137, 214];
-                local b_c = x64s_mov_rax_imm(b, expected_tag).push(72).push(57).push(199);
-                local jne_off = b_c.len + 2;
-                local b2 = x64s_push_u32(b_c.push(15).push(133), 0).push(76).push(137).push(223);
-                (b2, jne_off)
-            } else {
-                ([], -1)
-            };
-            local b1 = x64s_mov_rax_imm(p0[0], lo).push(72).push(41).push(199);
-            local b2 = x64s_mov_rax_imm(b1, span).push(72).push(57).push(199);
-            local jae_off = b2.len + 2;
-            local b3 = x64s_push_u32(b2.push(15).push(131), 0);
-            // `lea rax, [rip+disp32]; movsxd rcx, dword [rax + rdi*4]; add rax, rcx; jmp rax`
-            local lea_disp_off = b3.len + 3;
-            local b4 = x64s_push_u32(b3.push(72).push(141).push(5), 0)
-                .push(72).push(99).push(12).push(184)
-                .push(72).push(1).push(200)
-                .push(255).push(224);
-            local b5 = x64s_pad_nop(b4, 4);
-            local tbl_off = b5.len;
-            local b6 = loop i {
-                while i < span;
-                initial out = b5;
-                out' = x64s_push_u32(out, 0);
-            }.out;
-            // Default arm: `mov rax, default_addend; add rax, rsi; ret`.
-            local def_off = b6.len;
-            local b7 = x64s_mov_rax_imm(b6, default_addend).push(72).push(1).push(240).push(195);
-            // Emit one block per effectful arm: `mov rax, arm_addends[a]; add rax, rsi; ret`.
-            local arms_em = loop a {
-                while a < m_arms;
-                initial out = b7;
-                initial offs: [int] = [];
-                offs' = offs.push(out.len);
-                out' = x64s_mov_rax_imm(out, x64s_gi(arm_addends, a, 0))
-                    .push(72).push(1).push(240).push(195);
-            };
-            // Backpatch every `span` jump-table entry with `target_off - tbl_off`.
-            local patched_tbl = loop i {
-                while i < span;
-                initial out = arms_em.out;
-                local a = x64s_gi(jt_arms, i, -1);
-                local tgt = if a < 0 { def_off } else { x64s_gi(arms_em.offs, a, def_off) };
-                out' = x64s_patch_i32(out, tbl_off + i * 4, tgt - tbl_off);
-            }.out;
-            local r1 = x64s_patch_i32(patched_tbl, jae_off, def_off - (jae_off + 4));
-            local r2 = x64s_patch_i32(r1, lea_disp_off, tbl_off - (lea_disp_off + 4));
-            if p0[1] >= 0 {
-                x64s_patch_i32(r2, p0[1], def_off - (p0[1] + 4))
-            } else {
-                r2
-            }
-        }
+  lo: int,
+  arm_addends: [int],
+  jt_arms: [int],
+  default_addend: int,
+  expected_tag: int,
+) -> [int] = if arm_addends.len == 0 || jt_arms.len == 0 || jt_arms.len > 4096 || expected_tag < -1 {
+  []
+} else {
+  span = jt_arms.len;
+  m_arms = arm_addends.len;
+  // Validate every `jt_arms` entry is `-1` (default) or `0..m_arms`.
+  bad = loop i {
+    initial .ok = true;
+    while i < span && ok;
+    a = x64s_gi(jt_arms, i, -2);
+    ok' = a >= -1 && a < m_arms;
+  }.ok;
+  if !bad { [] } else {
+    p0 = if expected_tag >= 0 {
+      // Save `key` (`rsi`) in `r11` and move `y` (`rdx`) into `rsi` so `.default` sees `y`.
+      b = [73, 137, 243, 72, 137, 214];
+      b_c = x64s_mov_rax_imm(b, expected_tag).push(72).push(57).push(199);
+      jne_off = b_c.len + 2;
+      b2 = x64s_push_u32(b_c.push(15).push(133), 0).push(76).push(137).push(223);
+      (b2, jne_off)
+    } else { ([], -1) };
+    b1 = x64s_mov_rax_imm(p0[0], lo).push(72).push(41).push(199);
+    b2 = x64s_mov_rax_imm(b1, span).push(72).push(57).push(199);
+    jae_off = b2.len + 2;
+    b3 = x64s_push_u32(b2.push(15).push(131), 0);
+    // `lea rax, [rip+disp32]; movsxd rcx, dword [rax + rdi*4]; add rax, rcx; jmp rax`
+    lea_disp_off = b3.len + 3;
+    b4 = x64s_push_u32(b3.push(72).push(141).push(5), 0)
+      .push(72)
+      .push(99)
+      .push(12)
+      .push(184)
+      .push(72)
+      .push(1)
+      .push(200)
+      .push(255)
+      .push(224);
+    b5 = x64s_pad_nop(b4, 4);
+    tbl_off = b5.len;
+    b6 = loop i {
+      while i < span;
+      initial .out = b5;
+      out' = x64s_push_u32(out, 0);
+    }.out;
+    // Default arm: `mov rax, default_addend; add rax, rsi; ret`.
+    def_off = b6.len;
+    b7 = x64s_mov_rax_imm(b6, default_addend).push(72).push(1).push(240).push(195);
+    // Emit one block per effectful arm: `mov rax, arm_addends[a]; add rax, rsi; ret`.
+    arms_em = loop a {
+      while a < m_arms;
+      initial .out = b7;
+      initial .offs: [int] = [];
+      offs' = offs.push(out.len);
+      out' = x64s_mov_rax_imm(out, x64s_gi(arm_addends, a, 0)).push(72).push(1).push(240).push(195);
     };
+    // Backpatch every `span` jump-table entry with `target_off - tbl_off`.
+    patched_tbl = loop i {
+      while i < span;
+      initial .out = arms_em.out;
+      a = x64s_gi(jt_arms, i, -1);
+      tgt = if a < 0 then def_off else x64s_gi(arms_em.offs, a, def_off);
+      out' = x64s_patch_i32(out, tbl_off + i * 4, tgt - tbl_off);
+    }.out;
+    r1 = x64s_patch_i32(patched_tbl, jae_off, def_off - (jae_off + 4));
+    r2 = x64s_patch_i32(r1, lea_disp_off, tbl_off - (lea_disp_off + 4));
+    if p0[1] >= 0 then x64s_patch_i32(r2, p0[1], def_off - (p0[1] + 4)) else r2
+  }
+};
 
 // --- 3. Strictly Iterative Balanced `O(log K)` Binary-Search Emitter ---
 
-local x64s_keys_strict_asc(keys: [int]) -> bool =
-    loop i {
-        initial ok = true;
-        while i + 1 < keys.len && ok;
-        ok' = x64s_gi(keys, i, 0) < x64s_gi(keys, i + 1, 0);
-    }.ok;
+local x64s_keys_strict_asc(keys: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i + 1 < keys.len && ok;
+  ok' = x64s_gi(keys, i, 0) < x64s_gi(keys, i + 1, 0);
+}.ok;
 
-/// Emits `int64_t fn(int64_t key)` (or `fn(tag, key)` when `expected_tag >= 0`)
-/// over strictly ascending `(keys[i], vals[i])` using an iterative balanced split tree.
-x64_emit_bsearch_fn(
-    keys: [int],
-    vals: [int],
-    default_val: int,
-    expected_tag: int,
-) -> [int] =
-    if keys.len == 0 || keys.len > 4096 || keys.len != vals.len
-        || expected_tag < -1 || !x64s_keys_strict_asc(keys)
-    {
-        []
+/// Emits `int64_t fn(int64_t key)` (or `fn(tag, key)` when `expected_tag >= 0`) over strictly ascending
+/// `(keys[i], vals[i])` using an iterative balanced split tree.
+x64_emit_bsearch_fn(keys: [int], vals: [int], default_val: int, expected_tag: int) -> [int] = if keys.len == 0
+  || keys.len > 4096
+  || keys.len != vals.len
+  || expected_tag < -1
+  || !x64s_keys_strict_asc(keys) { [] } else {
+  p0 = if expected_tag >= 0 {
+    b = x64s_mov_rax_imm([], expected_tag).push(72).push(57).push(199);
+    jne_off = b.len + 2;
+    b2 = x64s_push_u32(b.push(15).push(133), 0).push(72).push(137).push(247);
+    (b2, jne_off)
+  } else { ([], -1) };
+  // Breadth-first iterative expansion of `[lo, hi)` segments into flat code blocks.
+  em = loop {
+    initial .out = p0[0];
+    initial s_lo: [int] = [0];
+    initial s_hi: [int] = [keys.len];
+    initial .node_off: [int] = [];
+    initial .p_pos: [int] = [];
+    initial .p_tgt: [int] = [];
+    initial .def_pos: [int] = [];
+    initial head = 0;
+    while head < s_lo.len;
+    lo = x64s_gi(s_lo, head, 0);
+    hi = x64s_gi(s_hi, head, 0);
+    cnt = hi - lo;
+    no1 = node_off.push(out.len);
+    st = if cnt <= 1 {
+      // Leaf: `mov rax, key; cmp rdi, rax; jne .default; mov rax, val; ret`.
+      b1 = x64s_mov_rax_imm(out, x64s_gi(keys, lo, 0)).push(72).push(57).push(199);
+      dpos = b1.len + 2;
+      b2 = x64s_push_u32(b1.push(15).push(133), 0);
+      b3 = x64s_mov_rax_imm(b2, x64s_gi(vals, lo, default_val)).push(195);
+      (b3, s_lo, s_hi, p_pos, p_tgt, def_pos.push(dpos))
     } else {
-        local p0 = if expected_tag >= 0 {
-            local b = x64s_mov_rax_imm([], expected_tag).push(72).push(57).push(199);
-            local jne_off = b.len + 2;
-            local b2 = x64s_push_u32(b.push(15).push(133), 0).push(72).push(137).push(247);
-            (b2, jne_off)
-        } else {
-            ([], -1)
-        };
-        // Breadth-first iterative expansion of `[lo, hi)` segments into flat code blocks.
-        local em = loop {
-            initial out = p0[0];
-            initial s_lo: [int] = [0];
-            initial s_hi: [int] = [keys.len];
-            initial node_off: [int] = [];
-            initial p_pos: [int] = [];
-            initial p_tgt: [int] = [];
-            initial def_pos: [int] = [];
-            initial head = 0;
-            while head < s_lo.len;
-            local lo = x64s_gi(s_lo, head, 0);
-            local hi = x64s_gi(s_hi, head, 0);
-            local cnt = hi - lo;
-            local no1 = node_off.push(out.len);
-            local st = if cnt <= 1 {
-                // Leaf: `mov rax, key; cmp rdi, rax; jne .default; mov rax, val; ret`.
-                local b1 = x64s_mov_rax_imm(out, x64s_gi(keys, lo, 0)).push(72).push(57).push(199);
-                local dpos = b1.len + 2;
-                local b2 = x64s_push_u32(b1.push(15).push(133), 0);
-                local b3 = x64s_mov_rax_imm(b2, x64s_gi(vals, lo, default_val)).push(195);
-                (b3, s_lo, s_hi, p_pos, p_tgt, def_pos.push(dpos))
-            } else {
-                // Internal split: `mov rax, pivot; cmp rdi, rax; jl left; jmp right`.
-                local mid = lo + (cnt div 2);
-                local left_id = s_lo.len;
-                local right_id = left_id + 1;
-                local b1 = x64s_mov_rax_imm(out, x64s_gi(keys, mid, 0)).push(72).push(57).push(199);
-                local jl_off = b1.len + 2;
-                local b2 = x64s_push_u32(b1.push(15).push(140), 0);
-                local jmp_off = b2.len + 1;
-                local b3 = x64s_push_u32(b2.push(233), 0);
-                (
-                    b3, s_lo.push(lo).push(mid), s_hi.push(mid).push(hi),
-                    p_pos.push(jl_off).push(jmp_off), p_tgt.push(left_id).push(right_id), def_pos,
-                )
-            };
-            out' = st[0]; s_lo' = st[1]; s_hi' = st[2];
-            node_off' = no1; p_pos' = st[3]; p_tgt' = st[4]; def_pos' = st[5];
-            head' = head + 1;
-        };
-        local def_off = em.out.len;
-        local b_def = x64s_mov_rax_imm(em.out, default_val).push(195);
-        local b_p1 = loop i {
-            while i < em.p_pos.len;
-            initial out = b_def;
-            local pos = x64s_gi(em.p_pos, i, 0);
-            local tgt = x64s_gi(em.node_off, x64s_gi(em.p_tgt, i, 0), def_off);
-            out' = x64s_patch_i32(out, pos, tgt - (pos + 4));
-        }.out;
-        local b_p2 = loop i {
-            while i < em.def_pos.len;
-            initial out = b_p1;
-            local pos = x64s_gi(em.def_pos, i, 0);
-            out' = x64s_patch_i32(out, pos, def_off - (pos + 4));
-        }.out;
-        if p0[1] >= 0 {
-            x64s_patch_i32(b_p2, p0[1], def_off - (p0[1] + 4))
-        } else {
-            b_p2
-        }
+      // Internal split: `mov rax, pivot; cmp rdi, rax; jl left; jmp right`.
+      mid = lo + cnt div 2;
+      left_id = s_lo.len;
+      right_id = left_id + 1;
+      b1 = x64s_mov_rax_imm(out, x64s_gi(keys, mid, 0)).push(72).push(57).push(199);
+      jl_off = b1.len + 2;
+      b2 = x64s_push_u32(b1.push(15).push(140), 0);
+      jmp_off = b2.len + 1;
+      b3 = x64s_push_u32(b2.push(233), 0);
+      (
+        b3,
+        s_lo.push(lo).push(mid),
+        s_hi.push(mid).push(hi),
+        p_pos.push(jl_off).push(jmp_off),
+        p_tgt.push(left_id).push(right_id),
+        def_pos,
+      )
     };
+    out' = st[0];
+    s_lo' = st[1];
+    s_hi' = st[2];
+    node_off' = no1;
+    p_pos' = st[3];
+    p_tgt' = st[4];
+    def_pos' = st[5];
+    head' = head + 1;
+  };
+  def_off = em.out.len;
+  b_def = x64s_mov_rax_imm(em.out, default_val).push(195);
+  b_p1 = loop i {
+    while i < em.p_pos.len;
+    initial .out = b_def;
+    pos = x64s_gi(em.p_pos, i, 0);
+    tgt = x64s_gi(em.node_off, x64s_gi(em.p_tgt, i, 0), def_off);
+    out' = x64s_patch_i32(out, pos, tgt - (pos + 4));
+  }.out;
+  b_p2 = loop i {
+    while i < em.def_pos.len;
+    initial .out = b_p1;
+    pos = x64s_gi(em.def_pos, i, 0);
+    out' = x64s_patch_i32(out, pos, def_off - (pos + 4));
+  }.out;
+  if p0[1] >= 0 then x64s_patch_i32(b_p2, p0[1], def_off - (p0[1] + 4)) else b_p2
+};
 
 // --- 4. `@cryptosafe` Constant-Time Branchless `cmov` Emitter (Zero Branches!) ---
 
-/// Emits strictly branchless constant-time `cmove`/`cmovne` selection with zero conditional or
-/// indirect jumps, zero `.rodata` LUT loads, and caller-saved scratch wipe. Scans keys in reverse
-/// so earlier duplicate arms win on overwrite.
-x64_emit_cryptosafe_ct_fn(
-    keys: [int],
-    vals: [int],
-    default_val: int,
-    expected_tag: int,
-) -> [int] =
-    if keys.len == 0 || keys.len > 4096 || keys.len != vals.len || expected_tag < -1 {
-        []
-    } else if expected_tag >= 0 {
-        // Compute `r9 = (rdi == expected_tag) ? 1 : 0`, `rdi = rsi`, `rax = default_val`.
-        local b0 = x64s_mov_r8_imm([], expected_tag)
-            .push(76).push(57).push(199)
-            .push(65).push(15).push(148).push(193)
-            .push(77).push(15).push(182).push(201)
-            .push(72).push(137).push(247);
-        local b1 = x64s_mov_rax_imm(b0, default_val);
-        local n = keys.len;
-        local b2 = loop i {
-            while i < n;
-            initial out = b1;
-            local idx = n - 1 - i;
-            local k = x64s_gi(keys, idx, 0);
-            local v = x64s_gi(vals, idx, default_val);
-            // Branchless tag-masked select: `r10 = (rdi == k) & r9; cmovne rax, v`.
-            local s1 = x64s_mov_r10_imm(out, k)
-                .push(76).push(57).push(215)
-                .push(65).push(15).push(148).push(194)
-                .push(77).push(15).push(182).push(210)
-                .push(77).push(33).push(202)
-                .push(77).push(133).push(210);
-            out' = x64s_mov_r11_imm(s1, v).push(73).push(15).push(69).push(195);
-        }.out;
-        // Scrub caller-saved scratch registers (`r8, r9, r10, r11, rdi, rsi`) + `ret`.
-        b2.push(77).push(49).push(192).push(77).push(49).push(201)
-            .push(77).push(49).push(210).push(77).push(49).push(219)
-            .push(72).push(49).push(255).push(72).push(49).push(246).push(195)
-    } else {
-        local b1 = x64s_mov_rax_imm([], default_val);
-        local n = keys.len;
-        local b2 = loop i {
-            while i < n;
-            initial out = b1;
-            local idx = n - 1 - i;
-            local k = x64s_gi(keys, idx, 0);
-            local v = x64s_gi(vals, idx, default_val);
-            // `mov r10, k; cmp rdi, r10; mov r11, v; cmove rax, r11`
-            local s1 = x64s_mov_r10_imm(out, k).push(76).push(57).push(215);
-            out' = x64s_mov_r11_imm(s1, v).push(73).push(15).push(68).push(195);
-        }.out;
-        // Scrub `r10, r11, rdi` + `ret`.
-        b2.push(77).push(49).push(210).push(77).push(49).push(219)
-            .push(72).push(49).push(255).push(195)
-    };
+local x64s_push_bytes(out: [int], bs: [int]) -> [int] = loop i {
+  initial .acc = out;
+  while i < bs.len;
+  acc' = acc.push(x64s_gi(bs, i, 0));
+}.acc;
 
-x64_switch_self_check() -> int = {
-    local c_lut = x64_emit_rodata_lut_fn(0, [10, 20, 30, 40], -1, -1);
-    local c_jt = x64_emit_jump_table_fn(0, [1, 2, 3], [0, 1, -1, 2], -5, -1);
-    local c_bs = x64_emit_bsearch_fn([0, 1000, 2000, 3000, 4000], [1, 2, 3, 4, 5], -1, -1);
-    local c_ct = x64_emit_cryptosafe_ct_fn([0, 1, 2, 3], [10, 20, 30, 40], -1, 2);
-    local bad = x64_emit_jump_table_fn(0, [1], [9], -1, -1);
-    local ok = c_lut.len > 64 && c_jt.len > 48 && c_bs.len > 64 && c_ct.len > 64 && bad.len == 0;
-    if ok { 1 } else { 0 }
+/// Emits strictly branchless constant-time `cmove`/`cmovne` selection with zero conditional or indirect
+/// jumps, zero `.rodata` LUT loads, and caller-saved scratch wipe. Scans keys in reverse so earlier duplicate
+/// arms win on overwrite.
+x64_emit_cryptosafe_ct_fn(
+  keys: [int],
+  vals: [int],
+  default_val: int,
+  expected_tag: int,
+) -> [int] = if keys.len == 0 || keys.len > 4096 || keys.len != vals.len || expected_tag < -1 {
+  []
+} else if expected_tag >= 0 {
+  // Compute `r9 = (rdi == expected_tag) ? 1 : 0`, `rdi = rsi`, `rax = default_val`.
+  b0 = x64s_mov_r8_imm([], expected_tag).concat(
+    [76, 57, 199, 65, 15, 148, 193, 77, 15, 182, 201, 72, 137, 247],
+  );
+  b1 = x64s_mov_rax_imm(b0, default_val);
+  n = keys.len;
+  b2 = loop i {
+    while i < n;
+    initial .out = b1;
+    idx = n - 1 - i;
+    k = x64s_gi(keys, idx, 0);
+    v = x64s_gi(vals, idx, default_val);
+    // Branchless tag-masked select: `r10 = (rdi == k) & r9; cmovne rax, v`.
+    s1 = x64s_push_bytes(
+      x64s_mov_r10_imm(out, k),
+      [76, 57, 215, 65, 15, 148, 194, 77, 15, 182, 210, 77, 33, 202, 77, 133, 210],
+    );
+    out' = x64s_mov_r11_imm(s1, v).push(73).push(15).push(69).push(195);
+  }.out;
+  // Scrub caller-saved scratch registers (`r8, r9, r10, r11, rdi, rsi`) + `ret`.
+  b2.concat([77, 49, 192, 77, 49, 201, 77, 49, 210, 77, 49, 219, 72, 49, 255, 72, 49, 246, 195])
+} else {
+  b1 = x64s_mov_rax_imm([], default_val);
+  n = keys.len;
+  b2 = loop i {
+    while i < n;
+    initial .out = b1;
+    idx = n - 1 - i;
+    k = x64s_gi(keys, idx, 0);
+    v = x64s_gi(vals, idx, default_val);
+    // `mov r10, k; cmp rdi, r10; mov r11, v; cmove rax, r11`
+    s1 = x64s_mov_r10_imm(out, k).push(76).push(57).push(215);
+    out' = x64s_mov_r11_imm(s1, v).push(73).push(15).push(68).push(195);
+  }.out;
+  // Scrub `r10, r11, rdi` + `ret`.
+  b2.concat([77, 49, 210, 77, 49, 219, 72, 49, 255, 195])
 };
+
+x64_switch_self_check() -> int {
+  c_lut = x64_emit_rodata_lut_fn(0, [10, 20, 30, 40], -1, -1);
+  c_jt = x64_emit_jump_table_fn(0, [1, 2, 3], [0, 1, -1, 2], -5, -1);
+  c_bs = x64_emit_bsearch_fn([0, 1000, 2000, 3000, 4000], [1, 2, 3, 4, 5], -1, -1);
+  c_ct = x64_emit_cryptosafe_ct_fn([0, 1, 2, 3], [10, 20, 30, 40], -1, 2);
+  bad = x64_emit_jump_table_fn(0, [1], [9], -1, -1);
+  ok = c_lut.len > 64 && c_jt.len > 48 && c_bs.len > 64 && c_ct.len > 64 && bad.len == 0;
+  if ok then 1 else 0
+}

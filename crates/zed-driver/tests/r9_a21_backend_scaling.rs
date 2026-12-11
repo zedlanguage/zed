@@ -20,7 +20,7 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 
 #[global_allocator]
@@ -76,24 +76,24 @@ fn assert_linear(rep: &ScalingReport, bytes_exp: BytesExpectation) -> TestRes {
 
 const A21_SCALING_DRIVER: &str = r#"
 mk_val_vec(n: int, col: int) -> Vec(int) {
-    local init_v = if col == 0 || col == 4 { 1 } else { 0 };
-    local lp = loop i {
+    init_v = if col == 0 || col == 4 then 1 else 0;
+    lp = loop i {
         while i < n;
-        initial out: Vec(int) = [init_v];
-        local prev = if i == 0 { 0 } else { 2 * i - 1 };
+        initial .out: Vec(int) = [init_v];
+        prev = if i == 0 then 0 else 2 * i - 1;
         out' = if col == 0 { out.push(2).push(8) }
             else if col == 1 { out.push(prev).push(prev) }
             else if col == 4 { out.push(1).push(0) }
             else { out.push(0).push(0) };
     }.out;
-    if col == 0 { lp.push(10) } else if col == 1 { lp.push(2 * n - 1) } else { lp.push(0) }
+    if col == 0 then lp.push(10) else if col == 1 then lp.push(2 * n - 1) else lp.push(0)
 }
 
 mk_spill_vec(n: int, col: int) -> Vec(int) =
     loop i {
         while i < n;
-        initial out: Vec(int) = [];
-        local v = if col == 0 { if i == 0 { 1 } else if i + 1 == n { 10 } else { 2 } }
+        initial .out: Vec(int) = [];
+        v = if col == 0 { if i == 0 { 1 } else if i + 1 == n { 10 } else { 2 } }
             else if col == 1 { if i == 0 { 0 } else { i - 1 } }
             else { 0 };
         out' = out.push(v);
@@ -103,12 +103,12 @@ run_crypto_validate(ops: Vec(int), a0: Vec(int), a1: Vec(int), imm: Vec(int), se
     lz_validate_ir(ops, a0, a1, imm, sec, true);
 
 run_x64_forced_spill(ops: Vec(int), a0: Vec(int), a1: Vec(int), imm: Vec(int), sec: Vec(int)) -> int {
-    local img = x64_compile_fn(ops, a0, a1, imm, sec, false, 0);
+    img = x64_compile_fn(ops, a0, a1, imm, sec, false, 0);
     img.code.len * 100 + img.spill_slots
 }
 
 run_arm64_forced_spill(ops: Vec(int), a0: Vec(int), a1: Vec(int), imm: Vec(int), sec: Vec(int)) -> int {
-    local img = arm64_compile_fn(ops, a0, a1, imm, sec, false, 0);
+    img = arm64_compile_fn(ops, a0, a1, imm, sec, false, 0);
     img.code.len * 100 + img.spill_slots
 }
 
@@ -150,7 +150,12 @@ fn compile_scaling_jit() -> Result<(JitModule, BenchSyms), Box<dyn Error>> {
         read_stripped("zed/backend/native_x64.zed")?,
         read_stripped("zed/backend/native_arm64.zed")?,
     );
-    let unit = compile_source("r9_a21_be_scaling.zed", &src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "r9_a21_be_scaling.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "compile errors:\n{}",

@@ -21,14 +21,14 @@ use zed_codegen::{
     emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, format_source_with_mode, inspect_elf64, verify_differential,
 };
 use zed_hash::Hasher as RustHasher;
 use zed_intern::Interner;
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 use zed_verify::{
     Grade, LawContext, PROOF_KERNEL_VERSION, ProofCacheKey, ProofExpr, ProofKernelReplayInput,
     ProofTerm, ReplayContext, TraceOrderCert, WitnessBlock, WitnessKind, ZedProofArtifact,
@@ -104,28 +104,36 @@ fn compose_all_self_proofs(tail: &str) -> Result<String, Box<dyn Error>> {
     )
 }
 
-fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
+fn compile_checked_with_mode(
+    name: &str,
+    src: &str,
+    mode: SyntaxMode,
+) -> Result<CompiledUnit, Box<dyn Error>> {
     assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(
         parsed.errors.is_empty(),
         "[{name}] parse errors: {:?}",
         parsed.errors
     );
-    let fmt1 = format_source(name, src)?;
-    let fmt2 = format_source(name, &fmt1.formatted)?;
+    let fmt1 = format_source_with_mode(name, src, mode)?;
+    let fmt2 = format_source_with_mode(name, &fmt1.formatted, mode)?;
     assert_eq!(
         fmt1.formatted, fmt2.formatted,
         "[{name}] formatter not idempotent"
     );
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(name, src, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
         "[{name}] zed-check diagnostics:\n{}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
     Ok(unit)
+}
+
+fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
+    compile_checked_with_mode(name, src, SyntaxMode::Legacy)
 }
 
 struct JitMod {
@@ -135,7 +143,11 @@ struct JitMod {
 
 impl JitMod {
     fn compile(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_checked_default(name, src)?;
+        Self::compile_with_mode(name, src, SyntaxMode::Legacy)
+    }
+
+    fn compile_with_mode(name: &str, src: &str, mode: SyntaxMode) -> Result<Self, Box<dyn Error>> {
+        let unit = compile_checked_with_mode(name, src, mode)?;
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;
         let cfg = JitConfig {
             atoms: unit.atoms,
@@ -709,18 +721,19 @@ fn r9_self_proofs_llvm_and_pure_zed_native_differential_oracle() -> TestRes {
             "zed/backend/x64/elf64.zed",
         ],
         r#"local append_v(dst: Vec(int), src: Vec(int)) -> Vec(int) = loop {
-    initial i = 0; initial out = dst; while i < src.len;
+    initial i = 0; initial .out = dst; while i < src.len;
     out' = out.push(x64_get(src, i, 0)); i' = i + 1;
 }.out;
 emit_oracle_x64_obj() -> Vec(int) {
-    local img0 = x64_compile_fn([1, 1, 2, 0, 4, 3, 10], [0, 0, 0, 0, 2, 4, 5], [0, 0, 1, 0, 3, 1, 0], [0, 1, 0, 3, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0], false, 5);
-    local img1 = x64_compile_fn([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], false, 5);
-    local code = append_v(img0.code, img1.code);
+    img0 = x64_compile_fn([1, 1, 2, 0, 4, 3, 10], [0, 0, 0, 0, 2, 4, 5], [0, 0, 1, 0, 3, 1, 0], [0, 1, 0, 3, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0], false, 5);
+    img1 = x64_compile_fn([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], false, 5);
+    code = append_v(img0.code, img1.code);
     x64_emit_elf64(code, [0, img0.code.len], [img0.code.len, img1.code.len], img0.reloc_offs, false)
 }
 main() -> int = emit_oracle_x64_obj().len;"#,
     )?;
-    let x64_mod = JitMod::compile("oracle_x64_emit.zed", &x64_src)?;
+    let x64_mod =
+        JitMod::compile_with_mode("oracle_x64_emit.zed", &x64_src, SyntaxMode::DotAssign)?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let obj_i64 = x64_mod.call_vec(&mut ctx, "emit_oracle_x64_obj", &[], 0)?;
     let obj_bytes: Vec<u8> = obj_i64
@@ -760,16 +773,17 @@ main() -> int = emit_oracle_x64_obj().len;"#,
         verify_four_way_and_elf_audit("r9_sp_ref_kernel", ref_zed)?,
         "int:436300"
     );
-    let mlir_mod = JitMod::compile(
+    let mlir_mod = JitMod::compile_with_mode(
         "mlir_llvm_oracle.zed",
         &read_zed_file("zed/backend/mlir_llvm.zed")?,
+        SyntaxMode::DotAssign,
     )?;
     assert!(mlir_mod.call_int(&mut ctx, "mlir_llvm_self_check", &[], 0)? > 0);
     let arm_src = compose_files(
         &[LZ, "zed/backend/native_arm64.zed"],
         "main() -> int = arm64_self_check();",
     )?;
-    let arm_mod = JitMod::compile("arm64_oracle.zed", &arm_src)?;
+    let arm_mod = JitMod::compile_with_mode("arm64_oracle.zed", &arm_src, SyntaxMode::DotAssign)?;
     assert!(arm_mod.call_int(&mut ctx, "arm64_self_check", &[], 0)? > 0);
 
     // 3. Compare live host x86-64 trace + IEEE-754 `-0.0`/`NaN`/traps in `llvm_oracle.zed`.

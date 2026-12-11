@@ -35,12 +35,12 @@ use zed_codegen::{
     emit_module_object, inspect_elf_summary, link_executable, list_elf_symbols,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, inspect_elf64, verify_differential_with_mode,
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{format_source_canonical_with_mode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -86,22 +86,24 @@ fn strip_main(src: &str) -> String {
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    const { assert!(CheckConfig::DOT_ASSIGN.dot_assign) };
     let mut interner = zed_intern::Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
     assert!(
         parsed.errors.is_empty(),
         "[{name}] parse errors: {:?}",
         parsed.errors
     );
-    let fmt1 = format_source(name, src)?;
-    let fmt2 = format_source(name, &fmt1.formatted)?;
+    let fmt1 = format_source_canonical_with_mode(FileId(0), src, SyntaxMode::DotAssign)?;
+    let fmt2 =
+        format_source_canonical_with_mode(FileId(1), &fmt1.formatted, SyntaxMode::DotAssign)?;
     assert_eq!(
         fmt1.formatted, fmt2.formatted,
         "[{name}] formatter not idempotent"
     );
 
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
         "[{name}] zed-check diagnostics:\n{}",
@@ -112,7 +114,12 @@ fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dy
 
 fn verify_four_way_and_elf_audit(tag_name: &str, src: &str) -> Result<String, Box<dyn Error>> {
     let unit = compile_checked_default(&format!("{tag_name}.zed"), src)?;
-    let rep = verify_differential(tag_name, src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag_name,
+        src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.max_check_executions, 1, "[{tag_name}] duplicated check");
     assert_eq!(
         rep.kernel_canonical, rep.jit_pre_pe_canonical,
@@ -269,6 +276,11 @@ fn read_le_u64(bytes: &[u8], off: usize) -> Result<u64, Box<dyn Error>> {
 #[test]
 fn all_four_pure_zed_backend_modules_pass_uniform_blocks_and_four_way_parity() -> TestRes {
     let common = read_zed_file("zed/backend/lowzir_common.zed")?;
+    let common_fmt = format_source_canonical_with_mode(FileId(0), &common, SyntaxMode::DotAssign)?;
+    assert!(
+        !common_fmt.changed,
+        "lowzir_common.zed: CanonFmt(DotAssign) drift"
+    );
     for (tag_name, rel, min_result) in [
         ("r9_native_x64", "zed/backend/native_x64.zed", 40_000i64),
         ("r9_x64_elf64", "zed/backend/x64/elf64.zed", 10_000i64),
@@ -280,6 +292,8 @@ fn all_four_pure_zed_backend_modules_pass_uniform_blocks_and_four_way_parity() -
         ),
     ] {
         let raw = read_zed_file(rel)?;
+        let raw_fmt = format_source_canonical_with_mode(FileId(0), &raw, SyntaxMode::DotAssign)?;
+        assert!(!raw_fmt.changed, "{rel}: CanonFmt(DotAssign) drift");
         let src = if rel.ends_with("native_x64.zed") || rel.ends_with("native_arm64.zed") {
             format!("{common}\n\n{raw}")
         } else {
@@ -307,7 +321,7 @@ fn x64_pure_zed_backend_emits_real_elf64_and_executes_on_hardware() -> TestRes {
 local append_vec(dst: Vec(int), src: Vec(int)) -> Vec(int) =
     loop i {
         while i < src.len;
-        initial out = dst;
+        initial .out = dst;
         out' = out.push(x64_get(src, i, 0));
     }.out;
 
@@ -356,18 +370,18 @@ local build_fn3_call() -> X64UnitImage =
     );
 
 emit_four_fn_elf64() -> Vec(int) {
-    local im0 = build_fn0();
-    local im1 = build_fn1_spill();
-    local im2 = build_fn2_crypto();
-    local im3 = build_fn3_call();
-    local off0 = 0;
-    local off1 = im0.code.len;
-    local off2 = off1 + im1.code.len;
-    local off3 = off2 + im2.code.len;
-    local c1 = append_vec(im0.code, im1.code);
-    local c2 = append_vec(c1, im2.code);
-    local all_code = append_vec(c2, im3.code);
-    local r0 = off3 + x64_get(im3.reloc_offs, 0, 0);
+    im0 = build_fn0();
+    im1 = build_fn1_spill();
+    im2 = build_fn2_crypto();
+    im3 = build_fn3_call();
+    off0 = 0;
+    off1 = im0.code.len;
+    off2 = off1 + im1.code.len;
+    off3 = off2 + im2.code.len;
+    c1 = append_vec(im0.code, im1.code);
+    c2 = append_vec(c1, im2.code);
+    all_code = append_vec(c2, im3.code);
+    r0 = off3 + x64_get(im3.reloc_offs, 0, 0);
     x64_emit_elf64(
         all_code,
         [off0, off1, off2, off3],
@@ -378,43 +392,43 @@ emit_four_fn_elf64() -> Vec(int) {
 }
 
 verify_x64_unit_hot_patch() -> int {
-    local im3 = build_fn3_call();
-    local roff = x64_get(im3.reloc_offs, 0, -1);
-    local patched = x64_patch_rel32(im3.code, roff, 96, -4);
-    local b0 = x64_get(patched, roff, 0);
-    local b1 = x64_get(patched, roff + 1, 0);
-    local b2 = x64_get(patched, roff + 2, 0);
-    local b3 = x64_get(patched, roff + 3, 0);
-    local disp = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+    im3 = build_fn3_call();
+    roff = x64_get(im3.reloc_offs, 0, -1);
+    patched = x64_patch_rel32(im3.code, roff, 96, -4);
+    b0 = x64_get(patched, roff, 0);
+    b1 = x64_get(patched, roff + 1, 0);
+    b2 = x64_get(patched, roff + 2, 0);
+    b3 = x64_get(patched, roff + 3, 0);
+    disp = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
     if roff > 0 && disp == (96 - roff - 4) { 1 } else { 0 }
 }
 
 verify_x64_stats() -> int {
-    local im1 = build_fn1_spill();
-    local im2 = build_fn2_crypto();
-    local ok_spill = if im1.status == 0 && im1.callee_count == 2 && im1.spill_slots >= 4 && ((im1.callee_count * 8 + im1.sub_rsp) mod 16) == 0 { 1 } else { 0 };
-    local ok_crypto = if im2.status == 0 && im2.cmov_count == 1 && im2.wipe_count == 3 && im2.branch_count == 0 { 1 } else { 0 };
+    im1 = build_fn1_spill();
+    im2 = build_fn2_crypto();
+    ok_spill = if im1.status == 0 && im1.callee_count == 2 && im1.spill_slots >= 4 && ((im1.callee_count * 8 + im1.sub_rsp) mod 16) == 0 { 1 } else { 0 };
+    ok_crypto = if im2.status == 0 && im2.cmov_count == 1 && im2.wipe_count == 3 && im2.branch_count == 0 { 1 } else { 0 };
     ok_spill * 10 + ok_crypto
 }
 
 verify_x64_fail_closed() -> int {
-    local bad_op = x64_compile_fn([99, 10], [0, 0], [0, 0], [0, 0], [0, 0], false, 5);
-    local bad_oob = x64_compile_fn([1, 2, 10], [0, 99, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0], false, 5);
-    local bad_div = x64_compile_fn([1, 1, 5, 8, 10], [0, 0, 0, 0, 2], [0, 0, 1, 0, 0], [0, 1, 0, 0, 0], [1, 1, 1, 0, 0], true, 5);
-    local bad_br = x64_compile_fn([1, 15, 8, 10], [0, 0, 0, 0], [0, 0, 0, 0], [0, 4, 0, 0], [1, 0, 0, 0], true, 5);
-    local bad_nowipe = x64_compile_fn([1, 1, 1, 7, 10], [0, 0, 0, 0, 3], [0, 0, 0, 1, 0], [0, 1, 2, 2, 0], [1, 1, 1, 1, 0], true, 5);
+    bad_op = x64_compile_fn([99, 10], [0, 0], [0, 0], [0, 0], [0, 0], false, 5);
+    bad_oob = x64_compile_fn([1, 2, 10], [0, 99, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0], false, 5);
+    bad_div = x64_compile_fn([1, 1, 5, 8, 10], [0, 0, 0, 0, 2], [0, 0, 1, 0, 0], [0, 1, 0, 0, 0], [1, 1, 1, 0, 0], true, 5);
+    bad_br = x64_compile_fn([1, 15, 8, 10], [0, 0, 0, 0], [0, 0, 0, 0], [0, 4, 0, 0], [1, 0, 0, 0], true, 5);
+    bad_nowipe = x64_compile_fn([1, 1, 1, 7, 10], [0, 0, 0, 0, 3], [0, 0, 0, 1, 0], [0, 1, 2, 2, 0], [1, 1, 1, 1, 0], true, 5);
     // Derived secret taint -> BranchIf rejected even when derived op had is_secret=0; dummy Wipe on public op rejected
-    local bad_taint = x64_compile_fn([1, 0, 2, 15, 8, 10], [0, 0, 0, 2, 0, 2], [0, 0, 1, 0, 0, 0], [0, 1, 0, 4, 0, 0], [1, 0, 0, 0, 0, 0], true, 5);
-    local bad_dummy_wipe = x64_compile_fn([1, 0, 8, 10], [0, 0, 1, 0], [0, 0, 0, 0], [0, 7, 0, 0], [1, 0, 0, 0], true, 5);
+    bad_taint = x64_compile_fn([1, 0, 2, 15, 8, 10], [0, 0, 0, 2, 0, 2], [0, 0, 1, 0, 0, 0], [0, 1, 0, 4, 0, 0], [1, 0, 0, 0, 0, 0], true, 5);
+    bad_dummy_wipe = x64_compile_fn([1, 0, 8, 10], [0, 0, 1, 0], [0, 0, 0, 0], [0, 7, 0, 0], [1, 0, 0, 0], true, 5);
     // Non-value op (BranchIf) referenced as operand, Param after non-Param, Const > i64::MAX, BranchIf > i32::MAX
-    local bad_nonval = x64_compile_fn([1, 15, 2, 10], [0, 0, 1, 2], [0, 0, 0, 0], [0, 4, 0, 0], [0, 0, 0, 0], false, 5);
-    local bad_param_pos = x64_compile_fn([0, 1, 10], [0, 0, 1], [0, 0, 0], [5, 0, 0], [0, 0, 0], false, 5);
-    local bad_const = x64_compile_fn([0, 10], [0, 0], [0, 0], [9223372036854775808, 0], [0, 0], false, 5);
-    local bad_br_ovf = x64_compile_fn([1, 15, 10], [0, 0, 0], [0, 0, 0], [0, 3000000000, 0], [0, 0, 0], false, 5);
+    bad_nonval = x64_compile_fn([1, 15, 2, 10], [0, 0, 1, 2], [0, 0, 0, 0], [0, 4, 0, 0], [0, 0, 0, 0], false, 5);
+    bad_param_pos = x64_compile_fn([0, 1, 10], [0, 0, 1], [0, 0, 0], [5, 0, 0], [0, 0, 0], false, 5);
+    bad_const = x64_compile_fn([0, 10], [0, 0], [0, 0], [9223372036854775808, 0], [0, 0], false, 5);
+    bad_br_ovf = x64_compile_fn([1, 15, 10], [0, 0, 0], [0, 0, 0], [0, 3000000000, 0], [0, 0, 0], false, 5);
     // Patch overflow & ELF64 fail-closed checks (dangling reloc with has_ext=false, OOB byte)
-    local bad_patch = x64_patch_rel32([232, 0, 0, 0, 0, 195], 1, 3000000000, -4);
-    local bad_elf_rel = x64_emit_elf64([232, 0, 0, 0, 0, 195], [0], [6], [1], false);
-    local bad_elf_byte = x64_emit_elf64([256, 195], [0], [2], [], false);
+    bad_patch = x64_patch_rel32([232, 0, 0, 0, 0, 195], 1, 3000000000, -4);
+    bad_elf_rel = x64_emit_elf64([232, 0, 0, 0, 0, 195], [0], [6], [1], false);
+    bad_elf_byte = x64_emit_elf64([256, 195], [0], [2], [], false);
     (if bad_op.status == -1 { 1 } else { 0 })
         + (if bad_oob.status == -1 { 1 } else { 0 })
         + (if bad_div.status == -1 { 1 } else { 0 })
@@ -632,7 +646,7 @@ fn arm64_pure_zed_backend_emits_real_macho64_and_verifies_instructions() -> Test
 local a64_append(dst: Vec(int), src: Vec(int)) -> Vec(int) =
     loop i {
         while i < src.len;
-        initial out = dst;
+        initial .out = dst;
         out' = out.push(a64_get(src, i, 0));
     }.out;
 
@@ -681,60 +695,60 @@ local a64_build_fn3_call() -> Arm64UnitImage =
     );
 
 emit_four_fn_macho64() -> Vec(int) {
-    local im0 = a64_build_fn0();
-    local im1 = a64_build_fn1_spill();
-    local im2 = a64_build_fn2_crypto();
-    local im3 = a64_build_fn3_call();
-    local off0 = 0;
-    local off1 = im0.code.len;
-    local off2 = off1 + im1.code.len;
-    local off3 = off2 + im2.code.len;
-    local all_code = a64_append(a64_append(a64_append(im0.code, im1.code), im2.code), im3.code);
-    local r0 = off3 + a64_get(im3.reloc_offs, 0, 0);
+    im0 = a64_build_fn0();
+    im1 = a64_build_fn1_spill();
+    im2 = a64_build_fn2_crypto();
+    im3 = a64_build_fn3_call();
+    off0 = 0;
+    off1 = im0.code.len;
+    off2 = off1 + im1.code.len;
+    off3 = off2 + im2.code.len;
+    all_code = a64_append(a64_append(a64_append(im0.code, im1.code), im2.code), im3.code);
+    r0 = off3 + a64_get(im3.reloc_offs, 0, 0);
     arm64_emit_macho64(all_code, [off0, off1, off2, off3], [r0], true)
 }
 
 emit_arm64_crypto_code() -> Vec(int) = a64_build_fn2_crypto().code;
 
 verify_arm64_hot_patch() -> int {
-    local im3 = a64_build_fn3_call();
-    local roff = a64_get(im3.reloc_offs, 0, -1);
-    local patched = arm64_patch_bl26(im3.code, roff, roff + 64);
-    local b0 = a64_get(patched, roff, 0);
-    local b1 = a64_get(patched, roff + 1, 0);
-    local b2 = a64_get(patched, roff + 2, 0);
-    local b3 = a64_get(patched, roff + 3, 0);
-    local word = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+    im3 = a64_build_fn3_call();
+    roff = a64_get(im3.reloc_offs, 0, -1);
+    patched = arm64_patch_bl26(im3.code, roff, roff + 64);
+    b0 = a64_get(patched, roff, 0);
+    b1 = a64_get(patched, roff + 1, 0);
+    b2 = a64_get(patched, roff + 2, 0);
+    b3 = a64_get(patched, roff + 3, 0);
+    word = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
     if roff >= 0 && (roff mod 4) == 0 && word == (2483027968 + 16) { 1 } else { 0 }
 }
 
 verify_arm64_stats() -> int {
-    local im1 = a64_build_fn1_spill();
-    local im2 = a64_build_fn2_crypto();
-    local ok_spill = if im1.status == 0 && im1.callee_count == 2 && im1.spill_slots >= 4 && (im1.frame_bytes mod 16) == 0 { 1 } else { 0 };
-    local ok_crypto = if im2.status == 0 && im2.csel_count == 1 && im2.wipe_count == 3 && im2.dit_count == 2 && im2.branch_count == 0 { 1 } else { 0 };
+    im1 = a64_build_fn1_spill();
+    im2 = a64_build_fn2_crypto();
+    ok_spill = if im1.status == 0 && im1.callee_count == 2 && im1.spill_slots >= 4 && (im1.frame_bytes mod 16) == 0 { 1 } else { 0 };
+    ok_crypto = if im2.status == 0 && im2.csel_count == 1 && im2.wipe_count == 3 && im2.dit_count == 2 && im2.branch_count == 0 { 1 } else { 0 };
     ok_spill * 10 + ok_crypto
 }
 
 verify_arm64_fail_closed() -> int {
-    local bad_op = arm64_compile_fn([99, 10], [0, 0], [0, 0], [0, 0], [0, 0], false, 8);
-    local bad_oob = arm64_compile_fn([1, 2, 10], [0, 99, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0], false, 8);
-    local bad_div = arm64_compile_fn([1, 1, 5, 8, 10], [0, 0, 0, 0, 2], [0, 0, 1, 0, 0], [0, 1, 0, 0, 0], [1, 1, 1, 0, 0], true, 8);
-    local bad_br = arm64_compile_fn([1, 15, 8, 10], [0, 0, 0, 0], [0, 0, 0, 0], [0, 4, 0, 0], [1, 0, 0, 0], true, 8);
-    local bad_nowipe = arm64_compile_fn([1, 1, 1, 7, 10], [0, 0, 0, 0, 3], [0, 0, 0, 1, 0], [0, 1, 2, 2, 0], [1, 1, 1, 1, 0], true, 8);
-    local bad_taint = arm64_compile_fn([1, 0, 2, 15, 8, 10], [0, 0, 0, 2, 0, 2], [0, 0, 1, 0, 0, 0], [0, 1, 0, 4, 0, 0], [1, 0, 0, 0, 0, 0], true, 8);
-    local bad_dummy_wipe = arm64_compile_fn([1, 0, 8, 10], [0, 0, 1, 0], [0, 0, 0, 0], [0, 7, 0, 0], [1, 0, 0, 0], true, 8);
-    local bad_nonval = arm64_compile_fn([1, 15, 2, 10], [0, 0, 1, 2], [0, 0, 0, 0], [0, 4, 0, 0], [0, 0, 0, 0], false, 8);
-    local bad_param_pos = arm64_compile_fn([0, 1, 10], [0, 0, 1], [0, 0, 0], [5, 0, 0], [0, 0, 0], false, 8);
-    local bad_const = arm64_compile_fn([0, 10], [0, 0], [0, 0], [9223372036854775808, 0], [0, 0], false, 8);
-    local bad_br_ovf = arm64_compile_fn([1, 15, 10], [0, 0, 0], [0, 0, 0], [0, 300000, 0], [0, 0, 0], false, 8);
-    local big = loop i {
+    bad_op = arm64_compile_fn([99, 10], [0, 0], [0, 0], [0, 0], [0, 0], false, 8);
+    bad_oob = arm64_compile_fn([1, 2, 10], [0, 99, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0], false, 8);
+    bad_div = arm64_compile_fn([1, 1, 5, 8, 10], [0, 0, 0, 0, 2], [0, 0, 1, 0, 0], [0, 1, 0, 0, 0], [1, 1, 1, 0, 0], true, 8);
+    bad_br = arm64_compile_fn([1, 15, 8, 10], [0, 0, 0, 0], [0, 0, 0, 0], [0, 4, 0, 0], [1, 0, 0, 0], true, 8);
+    bad_nowipe = arm64_compile_fn([1, 1, 1, 7, 10], [0, 0, 0, 0, 3], [0, 0, 0, 1, 0], [0, 1, 2, 2, 0], [1, 1, 1, 1, 0], true, 8);
+    bad_taint = arm64_compile_fn([1, 0, 2, 15, 8, 10], [0, 0, 0, 2, 0, 2], [0, 0, 1, 0, 0, 0], [0, 1, 0, 4, 0, 0], [1, 0, 0, 0, 0, 0], true, 8);
+    bad_dummy_wipe = arm64_compile_fn([1, 0, 8, 10], [0, 0, 1, 0], [0, 0, 0, 0], [0, 7, 0, 0], [1, 0, 0, 0], true, 8);
+    bad_nonval = arm64_compile_fn([1, 15, 2, 10], [0, 0, 1, 2], [0, 0, 0, 0], [0, 4, 0, 0], [0, 0, 0, 0], false, 8);
+    bad_param_pos = arm64_compile_fn([0, 1, 10], [0, 0, 1], [0, 0, 0], [5, 0, 0], [0, 0, 0], false, 8);
+    bad_const = arm64_compile_fn([0, 10], [0, 0], [0, 0], [9223372036854775808, 0], [0, 0], false, 8);
+    bad_br_ovf = arm64_compile_fn([1, 15, 10], [0, 0, 0], [0, 0, 0], [0, 300000, 0], [0, 0, 0], false, 8);
+    big = loop i {
         while i < 128;
-        initial ops: Vec(int) = [];
-        initial a0: Vec(int) = [];
-        initial a1: Vec(int) = [];
-        initial imm: Vec(int) = [];
-        initial sec: Vec(int) = [];
+        initial .ops: Vec(int) = [];
+        initial .a0: Vec(int) = [];
+        initial .a1: Vec(int) = [];
+        initial .imm: Vec(int) = [];
+        initial .sec: Vec(int) = [];
         if i < 64 {
             ops' = ops.push(0); a0' = a0.push(0); a1' = a1.push(0); imm' = imm.push(i); sec' = sec.push(0);
         } else if i == 64 {
@@ -745,11 +759,11 @@ verify_arm64_fail_closed() -> int {
             ops' = ops.push(10); a0' = a0.push(126); a1' = a1.push(0); imm' = imm.push(0); sec' = sec.push(0);
         };
     };
-    local bad_frame = arm64_compile_fn(big.ops, big.a0, big.a1, big.imm, big.sec, false, 0);
+    bad_frame = arm64_compile_fn(big.ops, big.a0, big.a1, big.imm, big.sec, false, 0);
     // Patch overflow & Mach-O 64-bit fail-closed checks (dangling reloc with has_ext=false, unaligned code)
-    local bad_patch = arm64_patch_bl26([0, 0, 0, 148, 192, 3, 95, 214], 0, 200000000);
-    local bad_mo_rel = arm64_emit_macho64([0, 0, 0, 148, 192, 3, 95, 214], [0], [0], false);
-    local bad_mo_align = arm64_emit_macho64([0, 0, 0], [0], [], false);
+    bad_patch = arm64_patch_bl26([0, 0, 0, 148, 192, 3, 95, 214], 0, 200000000);
+    bad_mo_rel = arm64_emit_macho64([0, 0, 0, 148, 192, 3, 95, 214], [0], [0], false);
+    bad_mo_align = arm64_emit_macho64([0, 0, 0], [0], [], false);
     (if bad_op.status == -1 { 1 } else { 0 })
         + (if bad_oob.status == -1 { 1 } else { 0 })
         + (if bad_div.status == -1 { 1 } else { 0 })
@@ -888,7 +902,7 @@ fn combined_pure_zed_x64_and_arm64_backends_compose_with_four_way_parity() -> Te
     let x64 = strip_main(&read_zed_file("zed/backend/native_x64.zed")?);
     let elf = strip_main(&read_zed_file("zed/backend/x64/elf64.zed")?);
     let x64_combined = format!(
-        "{common}\n\n{x64}\n\n{elf}\n\nmain() -> int {{\n    local im = x64_compile_fn([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], false, 5);\n    local obj = x64_emit_elf64(im.code, [0], [im.code.len], im.reloc_offs, false);\n    x64_self_check() + elf64_self_check() + obj.len\n}}\n"
+        "{common}\n\n{x64}\n\n{elf}\n\nmain() -> int {{\n    im = x64_compile_fn([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], false, 5);\n    obj = x64_emit_elf64(im.code, [0], [im.code.len], im.reloc_offs, false);\n    x64_self_check() + elf64_self_check() + obj.len\n}}\n"
     );
     let x64_canon = verify_four_way_and_elf_audit("r9_pure_zed_x64_composed", &x64_combined)?;
     assert!(x64_canon.starts_with("int:"));
@@ -896,7 +910,7 @@ fn combined_pure_zed_x64_and_arm64_backends_compose_with_four_way_parity() -> Te
     let arm = strip_main(&read_zed_file("zed/backend/native_arm64.zed")?);
     let mo = strip_main(&read_zed_file("zed/backend/arm64/macho64.zed")?);
     let arm_combined = format!(
-        "{common}\n\n{arm}\n\n{mo}\n\nmain() -> int {{\n    local im = arm64_compile_fn([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], false, 8);\n    local obj = arm64_emit_macho64(im.code, [0], im.reloc_offs, false);\n    arm64_self_check() + macho64_self_check() + obj.len\n}}\n"
+        "{common}\n\n{arm}\n\n{mo}\n\nmain() -> int {{\n    im = arm64_compile_fn([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], false, 8);\n    obj = arm64_emit_macho64(im.code, [0], im.reloc_offs, false);\n    arm64_self_check() + macho64_self_check() + obj.len\n}}\n"
     );
     let arm_canon = verify_four_way_and_elf_audit("r9_pure_zed_arm64_composed", &arm_combined)?;
     assert!(arm_canon.starts_with("int:"));

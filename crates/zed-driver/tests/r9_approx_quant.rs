@@ -12,15 +12,16 @@ use std::path::{Path, PathBuf};
 
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf};
 use zed_driver::{
-    BuildConfig, CompileConfig, CompiledUnit, MAX_STANDALONE_AOT_BYTES, OracleConfig, build_aot,
-    compile_source, inspect_elf64, verify_differential, word_to_kernel,
+    BuildConfig, CompileConfig, CompiledUnit, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    build_aot, compile_source_with_mode, inspect_elf64, verify_differential_with_mode,
+    word_to_kernel,
 };
 use zed_intern::Interner;
 use zed_kernel::Value;
 use zed_num::Int;
 use zed_rt::{OwnedWord, RtContext, Word};
 use zed_span::FileId;
-use zed_syntax::{format_module, parse_module};
+use zed_syntax::{format_source_canonical_with_mode, parse_module_with_mode};
 use zed_types::quant::{NanEncoding, QuantElem};
 use zed_verify::{BilinearCert, FactorEntry, Grade, RingScope, TensorEntry, verify_bilinear_cert};
 
@@ -45,7 +46,12 @@ impl JitHarness {
             "{}\nmain() -> int = approx_quant_self_check();\n",
             load_combined_source()?
         );
-        let unit = compile_source("approx_quant_combined.zed", &src, CompileConfig::default())?;
+        let unit = compile_source_with_mode(
+            "approx_quant_combined.zed",
+            &src,
+            CompileConfig::default(),
+            SyntaxMode::DotAssign,
+        )?;
         if unit.has_errors() {
             return Err(unit
                 .render_diagnostics(zed_driver::DiagFormat::Plain)
@@ -239,24 +245,18 @@ fn r9_approx_quant_parse_format_typecheck_and_loc_budgets() -> TestRes {
         let loc = src.lines().count();
         assert!(loc <= 500, "{rel} exceeds 500 LOC ({loc})");
         let mut i1 = Interner::new();
-        let parsed = parse_module(FileId(0), &src, &mut i1);
+        let parsed = parse_module_with_mode(FileId(0), &src, &mut i1, SyntaxMode::DotAssign);
         assert!(parsed.errors.is_empty(), "{rel}: {:?}", parsed.errors);
-        let fmt1 = format_module(&parsed.arena, &i1, &parsed.top_decls);
-        let mut i2 = Interner::new();
-        let parsed_fmt = parse_module(FileId(1), &fmt1, &mut i2);
-        assert!(
-            parsed_fmt.errors.is_empty(),
-            "{rel} fmt: {:?}",
-            parsed_fmt.errors
-        );
-        assert_eq!(
-            fmt1,
-            format_module(&parsed_fmt.arena, &i2, &parsed_fmt.top_decls)
-        );
-        let unit = compile_source(
+        let fmt1 = format_source_canonical_with_mode(FileId(0), &src, SyntaxMode::DotAssign)?;
+        assert!(!fmt1.changed, "{rel}: CanonFmt(DotAssign) drift");
+        let fmt2 =
+            format_source_canonical_with_mode(FileId(1), &fmt1.formatted, SyntaxMode::DotAssign)?;
+        assert_eq!(fmt1.formatted, fmt2.formatted);
+        let unit = compile_source_with_mode(
             rel,
             &format!("{src}\nmain() -> int = 0;\n"),
             CompileConfig::default(),
+            SyntaxMode::DotAssign,
         )?;
         assert!(
             !unit.has_errors() && unit.diagnostics.is_empty(),
@@ -268,7 +268,12 @@ fn r9_approx_quant_parse_format_typecheck_and_loc_budgets() -> TestRes {
         "{}\nmain() -> int = approx_quant_self_check();\n",
         load_combined_source()?
     );
-    let unit = compile_source("approx_quant_all.zed", &combined, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "approx_quant_all.zed",
+        &combined,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors() && unit.diagnostics.is_empty(),
         "combined:\n{}",
@@ -901,27 +906,32 @@ fn r9_approx_quant_4way_differential_parity_and_standalone_elf() -> TestRes {
     let combined = load_combined_source()?;
     let entry = r#"
 main() -> int {
-    local sc = approx_quant_self_check();
-    local fnuz_nan = fp8_e4m3fnuz_encode_f64(0.0 / 0.0);
-    local fnuz_nz = fp8_e4m3fnuz_encode_f64(-0.0);
-    local fp4_tie = fp4_e2m1_encode_f64(1.25);
-    local fx = fixed_quantize_ties_even(5, 1, 4, 4) else #fixedOverflow -> -1 else #unknownFormat -> -2;
-    local mx_s = e8m0_encode_exp(3) else #invalidScale -> -1;
-    local fm_r = if fast_exp_remez(0.0) == 1.0 { 1 } else { 0 };
-    local mods = ozaki_int8_moduli_16();
-    local invs = ozaki_compute_garner_invs(mods);
-    local d1 = ozaki_dot_int8_exact([1000003, -2000007], [3000011, 4000013], mods, invs)
+    sc = approx_quant_self_check();
+    fnuz_nan = fp8_e4m3fnuz_encode_f64(0.0 / 0.0);
+    fnuz_nz = fp8_e4m3fnuz_encode_f64(-0.0);
+    fp4_tie = fp4_e2m1_encode_f64(1.25);
+    fx = fixed_quantize_ties_even(5, 1, 4, 4) else #fixedOverflow -> -1 else #unknownFormat -> -2;
+    mx_s = e8m0_encode_exp(3) else #invalidScale -> -1;
+    fm_r = if fast_exp_remez(0.0) == 1.0 then 1 else 0;
+    mods = ozaki_int8_moduli_16();
+    invs = ozaki_compute_garner_invs(mods);
+    d1 = ozaki_dot_int8_exact([1000003, -2000007], [3000011, 4000013], mods, invs)
         else #invalidOzakiTable -> 0
         else #ozakiInputOutOfRange -> -2;
-    local d2 = ozaki_dot_fp8_karatsuba_exact([1000003, -2000007], [3000011, 4000013], mods, invs)
+    d2 = ozaki_dot_fp8_karatsuba_exact([1000003, -2000007], [3000011, 4000013], mods, invs)
         else #invalidOzakiTable -> -1
         else #ozakiInputOutOfRange -> -3;
-    local eq = if d1 == d2 { 1 } else { 0 };
+    eq = if d1 == d2 then 1 else 0;
     sc + fnuz_nan + fnuz_nz + fp4_tie + fx + mx_s + fm_r + eq * 100
 }
 "#;
     let full = format!("{combined}\n{entry}");
-    let rep = verify_differential("r9_approx_quant_e2e", &full, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        "r9_approx_quant_e2e",
+        &full,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -938,7 +948,12 @@ main() -> int {
     let out_dir = std::env::temp_dir().join(format!("zed_r9_aq_elf_{}", std::process::id()));
     fs::create_dir_all(&out_dir)?;
     let bin_path = out_dir.join("approx_quant_e2e");
-    let unit = compile_source("approx_quant_e2e.zed", &full, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "approx_quant_e2e.zed",
+        &full,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     let mut cfg = BuildConfig::new(&bin_path);
     cfg.opt_level = OptLevel::Speed;
     cfg.enable_proof_opts = true;

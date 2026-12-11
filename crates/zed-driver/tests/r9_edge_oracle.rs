@@ -18,14 +18,15 @@ use zed_codegen::quant_simd::{
 };
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf};
 use zed_driver::{
-    BuildConfig, CompileConfig, CompiledUnit, MAX_STANDALONE_AOT_BYTES, OracleConfig, build_aot,
-    compile_source, inspect_elf64, verify_differential, word_to_kernel,
+    BuildConfig, CompileConfig, CompiledUnit, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    build_aot, compile_source_with_mode, inspect_elf64, verify_differential_with_mode,
+    word_to_kernel,
 };
 use zed_intern::Interner;
 use zed_kernel::Value;
 use zed_rt::{OwnedWord, RtContext, Word};
 use zed_span::FileId;
-use zed_syntax::{format_module, parse_module};
+use zed_syntax::{format_source_canonical_with_mode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -83,7 +84,12 @@ fn load_all_edge_backends() -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_jit(src: &str) -> Result<(CompiledUnit, JitModule), Box<dyn Error>> {
-    let unit = compile_source("r9_edge_oracle.zed", src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "r9_edge_oracle.zed",
+        src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     if unit.has_errors() {
         return Err(format!(
             "compile failed:\n{}",
@@ -168,7 +174,8 @@ fn value_to_u32s(v: &Value, label: &str) -> Result<Vec<u32>, Box<dyn Error>> {
 }
 
 fn verify_4way_and_elf(label: &str, src: &str) -> Result<(String, usize), Box<dyn Error>> {
-    let rep = verify_differential(label, src, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(label, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     let eq = rep.kernel_canonical == rep.jit_pre_pe_canonical
         && rep.jit_pre_pe_canonical == rep.jit_post_pe_canonical
         && rep.jit_post_pe_canonical == rep.aot_canonical;
@@ -188,7 +195,8 @@ fn verify_4way_and_elf(label: &str, src: &str) -> Result<(String, usize), Box<dy
         )
         .into());
     }
-    let unit = compile_source(label, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(label, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     let tmp = std::env::temp_dir().join(format!("zed-edge-aot-{}-{label}", std::process::id()));
     let mut cfg = BuildConfig::new(&tmp);
     cfg.opt_level = OptLevel::Speed;
@@ -267,17 +275,13 @@ fn edge_oracle_modules_parse_format_and_check_cleanly() -> TestRes {
         let src = fs::read_to_string(repo_root().join(rel))?;
         assert!(src.lines().count() <= 500, "{rel} > 500 LOC");
         let mut intr = Interner::new();
-        let p1 = parse_module(FileId(0), &src, &mut intr);
+        let p1 = parse_module_with_mode(FileId(0), &src, &mut intr, SyntaxMode::DotAssign);
         assert!(p1.errors.is_empty(), "{rel}: {:?}", p1.errors);
-        let fmt1 = format_module(&p1.arena, &intr, &p1.top_decls);
-        let mut intr2 = Interner::new();
-        let p2 = parse_module(FileId(0), &fmt1, &mut intr2);
-        assert!(p2.errors.is_empty(), "{rel} re-parse: {:?}", p2.errors);
-        assert_eq!(
-            fmt1,
-            format_module(&p2.arena, &intr2, &p2.top_decls),
-            "{rel}: non-idempotent fmt"
-        );
+        let fmt1 = format_source_canonical_with_mode(FileId(0), &src, SyntaxMode::DotAssign)?;
+        assert!(!fmt1.changed, "{rel}: CanonFmt(DotAssign) drift");
+        let fmt2 =
+            format_source_canonical_with_mode(FileId(1), &fmt1.formatted, SyntaxMode::DotAssign)?;
+        assert_eq!(fmt1.formatted, fmt2.formatted, "{rel}: non-idempotent fmt");
     }
     let standalone = format!(
         "{}\nmain() -> int = edge_tests_self_check();\n",
@@ -318,7 +322,7 @@ fn edge_oracle_4way_differential_parity_and_stripped_elfs() -> TestRes {
 
     // 4. Composed edge_tests + HDL 4-way differential parity + < 1 MB ELF.
     let hdl_comp = format!(
-        "{}\n{edge_src}\nmain() -> int = {{ local g = hdl_build_fir_alu_dag(); local s = hdl_schedule_pipeline_raw(g, 1, 6).sched; local y = hdl_sim_cycles_raw(g, s, 5, 1, 1, [10, 20, 7, 15, 1]); edge_tests_self_check() + (if edge_get_i(y, 0, -1) == edge_oracle_fir_mac(10, 20, 7, 15, 1) {{ 1 }} else {{ 0 }}) }};\n",
+        "{}\n{edge_src}\nmain() -> int = {{ g = hdl_build_fir_alu_dag(); s = hdl_schedule_pipeline_raw(g, 1, 6).sched; y = hdl_sim_cycles_raw(g, s, 5, 1, 1, [10, 20, 7, 15, 1]); edge_tests_self_check() + (if edge_get_i(y, 0, -1) == edge_oracle_fir_mac(10, 20, 7, 15, 1) then 1 else 0) }};\n",
         load_files(HDL_FILES)?
     );
     let (c_hdl, _) = verify_4way_and_elf("edge_composed_hdl", &hdl_comp)?;
@@ -346,8 +350,8 @@ oracle_sys_batch(d_h: int, d_v: int) -> [int] = edge_oracle_systolic_trace(
     d_v,
 );
 oracle_cordic_dsp() -> [int] = {
-    local d = mcu_eval_dsp_kernel(3, 2, 536870912, 536870912, 1073741824);
-    [if d.ok { 1 } else { 0 }, d.sin_q30, d.cos_q30, d.atan2_q30, d.exp_q30, d.sqrt_q30]
+    d = mcu_eval_dsp_kernel(3, 2, 536870912, 536870912, 1073741824);
+    [if d.ok then 1 else 0, d.sin_q30, d.cos_q30, d.atan2_q30, d.exp_q30, d.sqrt_q30]
 };
 main() -> int = edge_tests_self_check();
 "#;
@@ -871,7 +875,12 @@ fn edge_oracle_adversarial_cross_target_blocker_parity() -> TestRes {
 }
 
 fn compiled_wasm(src: &str, host: zed_codegen::wasm::WasmHost) -> Result<Vec<u8>, Box<dyn Error>> {
-    let unit = compile_source("wasm_oracle.zed", src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "wasm_oracle.zed",
+        src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !unit.has_errors(),
         "{}",
@@ -985,9 +994,10 @@ const FIB_SRC: &str =
     "fib(n: int) -> int = if n <= 1 { n } else { fib(n-1) + fib(n-2) }; main() -> int = fib(10);";
 const TAIL_SRC: &str = "sum(n: int, acc: int) -> int = if n <= 0 { acc } else { sum(n-1, acc+n) }; main() -> int = sum(60, 0);";
 const NESTED_SRC: &str = "f(x: int) -> int = if x < 3 { if x == 0 { 9 } else { -3 } } else { 18 }; main() -> int = f(0)+f(1)+f(7);";
-const THETA_SRC: &str = "s(n: int) -> int = loop { initial i = 0; initial acc = 0; while i < n; i' = i + 1; acc' = acc + i; }.acc; main() -> int = s(12);";
+const THETA_SRC: &str = "s(n: int) -> int = loop { initial i = 0; initial .acc = 0; while i < n; i' = i + 1; acc' = acc + i; }.acc; main() -> int = s(12);";
 const ARRAY_SRC: &str = "pick(xs: [int], k: int) -> int = (xs[k] else #outOfBounds -> 99) + xs.len; main() -> int = pick([2,7,13], 2) + pick([], -1);";
-const RECORD_SRC: &str = "f(x: int) -> int = { local r = { left: x, right: x*3 }; r.right - r.left }; main() -> int = f(14);";
+const RECORD_SRC: &str =
+    "f(x: int) -> int = { r = { left: x, right: x*3 }; r.right - r.left }; main() -> int = f(14);";
 const FAILURE_SRC: &str = "quot(x: int, y: int) -> int = x div y else #divByZero -> 77; main() -> int = quot(-7, 3) + quot(19, 0);";
 const I4_SRC: &str = "weight(p: int, shift: int[0..]) -> int = ([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15][bitAnd(shr(p, shift), 15)] else #outOfBounds -> 0) - 8; main() -> int = weight(31,0)*9 + weight(31,4)*7;";
 const T158_SRC: &str = "trit(p: int) -> int = ([0,1,2][p mod 3] else #outOfBounds -> 0) - 1; main() -> int = trit(5)*13 + trit(5 div 3)*7 + trit(5 div 9)*11;";

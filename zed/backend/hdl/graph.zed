@@ -1,421 +1,369 @@
-// `zed::backend::hdl::graph` (`zed/backend/hdl/graph.zed`, `PortCaps = []`).
-// Static-shape hardware netlist IR, fail-closed structural validation, and
-// strictly iterative O(V + E) combinational-loop (Delta(C) == 0) detector with
-// exact cycle witness extraction.
+//! `zed::backend::hdl::graph` (`zed/backend/hdl/graph.zed`, `PortCaps = []`). Static-shape hardware netlist
+//! IR, fail-closed structural validation, and strictly iterative O(V + E) combinational-loop (Delta(C) == 0)
+//! detector with exact cycle witness extraction.
 
 HDL_OP_INPUT() -> int = 0;
+
 HDL_OP_CONST() -> int = 1;
+
 HDL_OP_ADD() -> int = 2;
+
 HDL_OP_SUB() -> int = 3;
+
 HDL_OP_MUL() -> int = 4;
+
 HDL_OP_AND() -> int = 5;
+
 HDL_OP_OR() -> int = 6;
+
 HDL_OP_XOR() -> int = 7;
+
 HDL_OP_SHL() -> int = 8;
+
 HDL_OP_SHR() -> int = 9;
+
 HDL_OP_MUX() -> int = 10;
+
 HDL_OP_REG() -> int = 11;
+
 HDL_OP_OUTPUT() -> int = 12;
+
 HDL_OP_CMP_LT() -> int = 13;
 
 hdl_empty_ints() -> [int] = [];
 
 hdl_fill_ints(n: int, v: int) -> [int] = loop {
-    initial i = 0;
-    initial out = [];
-    while i < n;
-    out' = out.push(v);
-    i' = i + 1;
+  initial i = 0;
+  initial .out = [];
+  while i < n;
+  out' = out.push(v);
+  i' = i + 1;
 }.out;
 
 hdl_get_i(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
-hdl_set_i(xs: [int], i: int, v: int) -> [int] =
-    if i >= 0 && i < xs.len {
-        xs.set(i, v) else #outOfBounds -> []
-    } else {
-        xs
-    };
+hdl_set_i(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
 
 /// Combinational logic depth cost per hardware operator (`MUL` = 2, ALU/MUX/CMP = 1, I/O/REG = 0).
-hdl_op_logic_depth(op: int) -> int | #invalidOp =
-    if op == 0 || op == 1 || op == 11 || op == 12 {
-        0
-    } else if op == 4 {
-        2
-    } else if op >= 2 && op <= 13 {
-        1
-    } else {
-        #invalidOp
-    };
+hdl_op_logic_depth(op: int) -> int | #invalidOp = if op == 0
+  || op == 1
+  || op == 11
+  || op == 12 then 0 else if op == 4 then 2 else if op >= 2 && op <= 13 then 1 else #invalidOp;
 
 /// Required incoming operand count for each hardware operator (`0..=3`).
-hdl_op_arity(op: int) -> int | #invalidOp =
-    if op == 0 || op == 1 {
-        0
-    } else if op == 8 || op == 9 || op == 11 || op == 12 {
-        1
-    } else if op == 10 {
-        3
-    } else if op >= 2 && op <= 13 {
-        2
-    } else {
-        #invalidOp
-    };
+hdl_op_arity(op: int) -> int | #invalidOp = if op == 0 || op == 1 then 0 else if op == 8
+  || op == 9
+  || op == 11
+  || op == 12 then 1 else if op == 10 then 3 else if op >= 2 && op <= 13 then 2 else #invalidOp;
 
-/// Structure-of-arrays hardware netlist with per-node opcode/width/param and directed edges
-/// carrying operand slot (`0..=2`) and explicit register delay `edge_delay`.
+/// Structure-of-arrays hardware netlist with per-node opcode/width/param and directed edges carrying operand
+/// slot (`0..=2`) and explicit register delay `edge_delay`.
 struct HdlGraph {
-    num_nodes: int,
-    node_op: [int],
-    node_width: [int],
-    node_param: [int],
-    edge_src: [int],
-    edge_dst: [int],
-    edge_slot: [int],
-    edge_delay: [int],
+  num_nodes: int,
+  node_op: [int],
+  node_width: [int],
+  node_param: [int],
+  edge_src: [int],
+  edge_dst: [int],
+  edge_slot: [int],
+  edge_delay: [int],
 }
 
-/// Effective clock-cycle register delay Delta(e) on edge `e`:
-/// an explicit positive delay or an edge feeding a synchronous D-flip-flop (REG)
-/// carries Delta(e) >= 1; zero-delay combinational wires carry Delta(e) == 0.
-hdl_edge_clock_delay(g: HdlGraph, e: int) -> int = {
-    local d = hdl_get_i(g.edge_delay, e, 0);
-    if d > 0 {
-        d
-    } else if hdl_get_i(g.node_op, hdl_get_i(g.edge_dst, e, -1), -1) == 11 {
-        1
-    } else {
-        0
-    }
-};
+/// Effective clock-cycle register delay Delta(e) on edge `e`: an explicit positive delay or an edge feeding a
+/// synchronous D-flip-flop (REG) carries Delta(e) >= 1; zero-delay combinational wires carry Delta(e) == 0.
+hdl_edge_clock_delay(g: HdlGraph, e: int) -> int {
+  d = hdl_get_i(g.edge_delay, e, 0);
+  if d > 0 then d else if hdl_get_i(g.node_op, hdl_get_i(g.edge_dst, e, -1), -1) == 11 then 1 else 0
+}
 
 // Validates all edges (bounds, delays, slot arity, duplicates, SHR width) and missing slots.
-local hdl_validate_edges_impl(g: HdlGraph, cfg: [int]) -> int = {
-    local max_q = hdl_get_i(cfg, 0, 0);
-    local n = g.num_nodes;
-    local m = g.edge_src.len;
-    local ev = loop {
-        initial e = 0;
-        initial seen = hdl_fill_ints(n * 3, 0);
-        initial err = 0;
-        while e < m && err == 0;
-        local src = hdl_get_i(g.edge_src, e, -1);
-        local dst = hdl_get_i(g.edge_dst, e, -1);
-        local slot = hdl_get_i(g.edge_slot, e, -1);
-        local del = hdl_get_i(g.edge_delay, e, -1);
-        local dop = hdl_get_i(g.node_op, dst, -1);
-        local ar = hdl_op_arity(dop) else #invalidOp -> -1;
-        local key = dst * 3 + slot;
-        local ne = if src < 0 || src >= n || dst < 0 || dst >= n {
-            5
-        } else if del < 0 {
-            6
-        } else if del > max_q {
-            7
-        } else if slot < 0 || slot >= ar {
-            8
-        } else if dop == 9 && slot == 0
-            && hdl_get_i(g.node_width, src, -1) != hdl_get_i(g.node_width, dst, -2)
-        {
-            11
-        } else if hdl_get_i(seen, key, 0) != 0 {
-            9
-        } else {
-            0
-        };
-        err' = ne;
-        seen' = if ne == 0 { hdl_set_i(seen, key, 1) } else { seen };
-        e' = e + 1;
-    };
-    if ev.err != 0 {
-        ev.err
-    } else {
-        local miss = loop {
-            initial u = 0;
-            initial bad = false;
-            while u < n && !bad;
-            local ar = hdl_op_arity(hdl_get_i(g.node_op, u, -1)) else #invalidOp -> 0;
-            bad' = (ar >= 1 && hdl_get_i(ev.seen, u * 3, 0) != 1)
-                || (ar >= 2 && hdl_get_i(ev.seen, u * 3 + 1, 0) != 1)
-                || (ar >= 3 && hdl_get_i(ev.seen, u * 3 + 2, 0) != 1);
-            u' = u + 1;
-        }.bad;
-        if miss { 10 } else { 0 }
-    }
-};
+local hdl_validate_edges_impl(g: HdlGraph, cfg: [int]) -> int {
+  max_q = hdl_get_i(cfg, 0, 0);
+  n = g.num_nodes;
+  m = g.edge_src.len;
+  ev = loop {
+    initial e = 0;
+    initial .seen = hdl_fill_ints(n * 3, 0);
+    initial .err = 0;
+    while e < m && err == 0;
+    src = hdl_get_i(g.edge_src, e, -1);
+    dst = hdl_get_i(g.edge_dst, e, -1);
+    slot = hdl_get_i(g.edge_slot, e, -1);
+    del = hdl_get_i(g.edge_delay, e, -1);
+    dop = hdl_get_i(g.node_op, dst, -1);
+    ar = hdl_op_arity(dop) else #invalidOp -> -1;
+    key = dst * 3 + slot;
+    ne = if src < 0 || src >= n || dst < 0 || dst >= n then 5 else if del < 0 then 6 else if del
+      > max_q then 7 else if slot < 0 || slot >= ar then 8 else if dop == 9
+      && slot == 0
+      && hdl_get_i(g.node_width, src, -1) != hdl_get_i(g.node_width, dst, -2) then 11 else if hdl_get_i(
+      seen,
+      key,
+      0,
+    )
+      != 0 then 9 else 0;
+    err' = ne;
+    seen' = if ne == 0 then hdl_set_i(seen, key, 1) else seen;
+    e' = e + 1;
+  };
+  if ev.err != 0 { ev.err } else {
+    miss = loop {
+      initial u = 0;
+      initial .bad = false;
+      while u < n && !bad;
+      ar = hdl_op_arity(hdl_get_i(g.node_op, u, -1)) else #invalidOp -> 0;
+      bad' = ar >= 1 && hdl_get_i(ev.seen, u * 3, 0) != 1
+        || ar >= 2 && hdl_get_i(ev.seen, u * 3 + 1, 0) != 1
+        || ar >= 3 && hdl_get_i(ev.seen, u * 3 + 2, 0) != 1;
+      u' = u + 1;
+    }.bad;
+    if miss then 10 else 0
+  }
+}
 
 // Internal numeric validation code (0 = ok, 1..=11 = specific error) for O(V + E) callers.
-local hdl_graph_validate_impl(g: HdlGraph, cfg: [int]) -> int = {
-    local target_id = hdl_get_i(cfg, 0, 0);
-    local max_w = hdl_target_max_width(target_id) else #invalidHdlTarget -> -1;
-    local max_q = hdl_target_max_fifo(target_id) else #invalidHdlTarget -> -1;
-    local n = g.num_nodes;
-    local m = g.edge_src.len;
-    if max_w < 0 || max_q < 0 {
-        1
-    } else if n <= 0
-        || g.node_op.len != n
-        || g.node_width.len != n
-        || g.node_param.len != n
-        || g.edge_dst.len != m
-        || g.edge_slot.len != m
-        || g.edge_delay.len != m
-    {
-        2
-    } else {
-        local nv = loop {
-            initial u = 0;
-            initial seen_io = hdl_fill_ints(n * 2, 0);
-            initial err = 0;
-            while u < n && err == 0;
-            local op = hdl_get_i(g.node_op, u, -1);
-            local w = hdl_get_i(g.node_width, u, 0);
-            local p = hdl_get_i(g.node_param, u, 0);
-            local ar = hdl_op_arity(op) else #invalidOp -> -1;
-            local is_io = op == 0 || op == 12;
-            local io_key = p * 2 + (if op == 12 { 1 } else { 0 });
-            local bad_sh = (op == 8 || op == 9) && p < 0;
-            local bad_io = is_io && (p < 0 || p >= n || hdl_get_i(seen_io, io_key, 0) != 0);
-            local ne = if ar < 0 {
-                3
-            } else if w <= 0 || w > max_w {
-                4
-            } else if bad_sh || bad_io {
-                2
-            } else {
-                0
-            };
-            err' = ne;
-            seen_io' = if ne == 0 && is_io { hdl_set_i(seen_io, io_key, 1) } else { seen_io };
-            u' = u + 1;
-        };
-        if nv.err != 0 { nv.err } else { hdl_validate_edges_impl(g, [max_q]) }
-    }
-};
+local hdl_graph_validate_impl(g: HdlGraph, cfg: [int]) -> int {
+  target_id = hdl_get_i(cfg, 0, 0);
+  max_w = hdl_target_max_width(target_id) else #invalidHdlTarget -> -1;
+  max_q = hdl_target_max_fifo(target_id) else #invalidHdlTarget -> -1;
+  n = g.num_nodes;
+  m = g.edge_src.len;
+  if max_w < 0 || max_q < 0 { 1 } else if n <= 0
+    || g.node_op.len != n
+    || g.node_width.len != n
+    || g.node_param.len != n
+    || g.edge_dst.len != m
+    || g.edge_slot.len != m
+    || g.edge_delay.len != m { 2 } else {
+    nv = loop {
+      initial u = 0;
+      initial seen_io = hdl_fill_ints(n * 2, 0);
+      initial .err = 0;
+      while u < n && err == 0;
+      op = hdl_get_i(g.node_op, u, -1);
+      w = hdl_get_i(g.node_width, u, 0);
+      p = hdl_get_i(g.node_param, u, 0);
+      ar = hdl_op_arity(op) else #invalidOp -> -1;
+      is_io = op == 0 || op == 12;
+      io_key = p * 2 + (if op == 12 then 1 else 0);
+      bad_sh = (op == 8 || op == 9) && p < 0;
+      bad_io = is_io && (p < 0 || p >= n || hdl_get_i(seen_io, io_key, 0) != 0);
+      ne = if ar < 0 then 3 else if w <= 0 || w > max_w then 4 else if bad_sh || bad_io then 2 else 0;
+      err' = ne;
+      seen_io' = if ne == 0 && is_io then hdl_set_i(seen_io, io_key, 1) else seen_io;
+      u' = u + 1;
+    };
+    if nv.err != 0 then nv.err else hdl_validate_edges_impl(g, [max_q])
+  }
+}
 
 /// Numeric validator returning `0` on success or `1..=11` for structured graph errors.
-hdl_graph_validate_code(g: HdlGraph, target_id: int) -> int =
-    hdl_graph_validate_impl(g, [target_id]);
+hdl_graph_validate_code(g: HdlGraph, target_id: int) -> int = hdl_graph_validate_impl(g, [target_id]);
 
 /// Shared graph error-code to fail-closed atom mapper (`1..=11`).
-hdl_graph_err_atom(code: int) ->
-    #invalidHdlTarget
-    | #malformedGraph
-    | #invalidOp
-    | #bitWidthOverflow
-    | #invalidNodeId
-    | #negativeEdgeDelay
-    | #queueBoundExceeded
-    | #invalidSlot
-    | #duplicateSlot
-    | #missingOperand
-    | #widthMismatch = match code {
-    1 -> #invalidHdlTarget,
-    2 -> #malformedGraph,
-    3 -> #invalidOp,
-    4 -> #bitWidthOverflow,
-    5 -> #invalidNodeId,
-    6 -> #negativeEdgeDelay,
-    7 -> #queueBoundExceeded,
-    8 -> #invalidSlot,
-    9 -> #duplicateSlot,
-    10 -> #missingOperand,
-    _ -> #widthMismatch,
+hdl_graph_err_atom(code: int) -> #invalidHdlTarget
+  | #malformedGraph
+  | #invalidOp
+  | #bitWidthOverflow
+  | #invalidNodeId
+  | #negativeEdgeDelay
+  | #queueBoundExceeded
+  | #invalidSlot
+  | #duplicateSlot
+  | #missingOperand
+  | #widthMismatch = match code {
+  1 -> #invalidHdlTarget,
+  2 -> #malformedGraph,
+  3 -> #invalidOp,
+  4 -> #bitWidthOverflow,
+  5 -> #invalidNodeId,
+  6 -> #negativeEdgeDelay,
+  7 -> #queueBoundExceeded,
+  8 -> #invalidSlot,
+  9 -> #duplicateSlot,
+  10 -> #missingOperand,
+  _ -> #widthMismatch,
 };
 
-/// Fail-closed O(V + E) structural, bit-width, FIFO-bound, and slot-arity validator.
-/// Returns `g.num_nodes` when valid, or the first failing structural error atom.
-hdl_graph_validate(
-    g: HdlGraph,
-    target_id: int,
-) -> int
-    | #invalidHdlTarget
-    | #malformedGraph
-    | #invalidOp
-    | #bitWidthOverflow
-    | #invalidNodeId
-    | #negativeEdgeDelay
-    | #queueBoundExceeded
-    | #invalidSlot
-    | #duplicateSlot
-    | #missingOperand
-    | #widthMismatch = {
-    local code = hdl_graph_validate_code(g, target_id);
-    if code == 0 { g.num_nodes } else { hdl_graph_err_atom(code) }
-};
-
-/// Compressed Sparse Row (CSR) adjacency over zero-delay edges (`delays[e] == 0`),
-/// reused for both forward Kahn topological sorting and incoming pipeline-depth DP.
-struct HdlZeroCsr {
-    row_ptr: [int],
-    cols: [int],
-    in_deg: [int],
+/// Fail-closed O(V + E) structural, bit-width, FIFO-bound, and slot-arity validator. Returns `g.num_nodes`
+/// when valid, or the first failing structural error atom.
+hdl_graph_validate(g: HdlGraph, target_id: int) -> int
+  | #invalidHdlTarget
+  | #malformedGraph
+  | #invalidOp
+  | #bitWidthOverflow
+  | #invalidNodeId
+  | #negativeEdgeDelay
+  | #queueBoundExceeded
+  | #invalidSlot
+  | #duplicateSlot
+  | #missingOperand
+  | #widthMismatch {
+  code = hdl_graph_validate_code(g, target_id);
+  if code == 0 then g.num_nodes else hdl_graph_err_atom(code)
 }
 
-local hdl_build_zero_csr_impl(
-    from_arr: [int],
-    to_arr: [int],
-    delays: [int],
-    cfg: [int],
-) -> HdlZeroCsr = {
-    local n = hdl_get_i(cfg, 0, 0);
-    local m = from_arr.len;
-    local deg = loop {
-        initial e = 0;
-        initial out_d = hdl_fill_ints(n, 0);
-        initial in_d = hdl_fill_ints(n, 0);
-        initial c_cnt = 0;
-        while e < m;
-        local z = hdl_get_i(delays, e, 0) == 0;
-        local s = hdl_get_i(from_arr, e, 0);
-        local t = hdl_get_i(to_arr, e, 0);
-        out_d' = if z { hdl_set_i(out_d, s, hdl_get_i(out_d, s, 0) + 1) } else { out_d };
-        in_d' = if z { hdl_set_i(in_d, t, hdl_get_i(in_d, t, 0) + 1) } else { in_d };
-        c_cnt' = if z { c_cnt + 1 } else { c_cnt };
-        e' = e + 1;
-    };
-    local rp = loop {
-        initial u = 0;
-        initial acc = 0;
-        initial ptr = [0];
-        while u < n;
-        local nxt = acc + hdl_get_i(deg.out_d, u, 0);
-        ptr' = ptr.push(nxt);
-        acc' = nxt;
-        u' = u + 1;
-    }.ptr;
-    local cols = loop {
-        initial e = 0;
-        initial cur = rp;
-        initial buf = hdl_fill_ints(deg.c_cnt, 0);
-        while e < m;
-        local z = hdl_get_i(delays, e, 0) == 0;
-        local s = hdl_get_i(from_arr, e, 0);
-        local t = hdl_get_i(to_arr, e, 0);
-        local pos = hdl_get_i(cur, s, 0);
-        buf' = if z { hdl_set_i(buf, pos, t) } else { buf };
-        cur' = if z { hdl_set_i(cur, s, pos + 1) } else { cur };
-        e' = e + 1;
-    }.buf;
-    HdlZeroCsr(row_ptr: rp, cols: cols, in_deg: deg.in_d)
-};
+/// Compressed Sparse Row (CSR) adjacency over zero-delay edges (`delays[e] == 0`), reused for both forward
+/// Kahn topological sorting and incoming pipeline-depth DP.
+struct HdlZeroCsr { row_ptr: [int], cols: [int], in_deg: [int] }
 
-hdl_build_zero_csr(n: int, from_arr: [int], to_arr: [int], delays: [int]) -> HdlZeroCsr =
-    hdl_build_zero_csr_impl(from_arr, to_arr, delays, [n]);
+local hdl_build_zero_csr_impl(from_arr: [int], to_arr: [int], delays: [int], cfg: [int]) -> HdlZeroCsr {
+  n = hdl_get_i(cfg, 0, 0);
+  m = from_arr.len;
+  deg = loop {
+    initial e = 0;
+    initial .out_d = hdl_fill_ints(n, 0);
+    initial .in_d = hdl_fill_ints(n, 0);
+    initial .c_cnt = 0;
+    while e < m;
+    z = hdl_get_i(delays, e, 0) == 0;
+    s = hdl_get_i(from_arr, e, 0);
+    t = hdl_get_i(to_arr, e, 0);
+    out_d' = if z then hdl_set_i(out_d, s, hdl_get_i(out_d, s, 0) + 1) else out_d;
+    in_d' = if z then hdl_set_i(in_d, t, hdl_get_i(in_d, t, 0) + 1) else in_d;
+    c_cnt' = if z then c_cnt + 1 else c_cnt;
+    e' = e + 1;
+  };
+  rp = loop {
+    initial u = 0;
+    initial acc = 0;
+    initial .ptr = [0];
+    while u < n;
+    nxt = acc + hdl_get_i(deg.out_d, u, 0);
+    ptr' = ptr.push(nxt);
+    acc' = nxt;
+    u' = u + 1;
+  }.ptr;
+  cols = loop {
+    initial e = 0;
+    initial cur = rp;
+    initial .buf = hdl_fill_ints(deg.c_cnt, 0);
+    while e < m;
+    z = hdl_get_i(delays, e, 0) == 0;
+    s = hdl_get_i(from_arr, e, 0);
+    t = hdl_get_i(to_arr, e, 0);
+    pos = hdl_get_i(cur, s, 0);
+    buf' = if z then hdl_set_i(buf, pos, t) else buf;
+    cur' = if z then hdl_set_i(cur, s, pos + 1) else cur;
+    e' = e + 1;
+  }.buf;
+  HdlZeroCsr(row_ptr: rp, cols:, in_deg: deg.in_d)
+}
+
+hdl_build_zero_csr(
+  n: int,
+  from_arr: [int],
+  to_arr: [int],
+  delays: [int],
+) -> HdlZeroCsr = hdl_build_zero_csr_impl(from_arr, to_arr, delays, [n]);
 
 /// Result of an O(V + E) Kahn topological peel over zero-delay edges (`visited < n` iff cyclic).
-struct HdlKahnResult {
-    topo: [int],
-    visited: int,
-    rem_in_deg: [int],
+struct HdlKahnResult { topo: [int], visited: int, rem_in_deg: [int] }
+
+local hdl_kahn_zero_delay_impl(edge_src: [int], edge_dst: [int], delays: [int], cfg: [int]) -> HdlKahnResult {
+  n = hdl_get_i(cfg, 0, 0);
+  zc = hdl_build_zero_csr_impl(edge_src, edge_dst, delays, cfg);
+  init_q = loop {
+    initial u = 0;
+    initial .q = hdl_empty_ints();
+    while u < n;
+    q' = if hdl_get_i(zc.in_deg, u, 0) == 0 then q.push(u) else q;
+    u' = u + 1;
+  }.q;
+  run = loop {
+    initial head = 0;
+    initial .q = init_q;
+    initial .ind = zc.in_deg;
+    while head < q.len;
+    u = hdl_get_i(q, head, 0);
+    stop = hdl_get_i(zc.row_ptr, u + 1, 0);
+    inner = loop {
+      initial idx = hdl_get_i(zc.row_ptr, u, 0);
+      initial .q2 = q;
+      initial .ind2 = ind;
+      while idx < stop;
+      v = hdl_get_i(zc.cols, idx, 0);
+      nv = hdl_get_i(ind2, v, 0) - 1;
+      ind2' = hdl_set_i(ind2, v, nv);
+      q2' = if nv == 0 then q2.push(v) else q2;
+      idx' = idx + 1;
+    };
+    q' = inner.q2;
+    ind' = inner.ind2;
+    head' = head + 1;
+  };
+  HdlKahnResult(topo: run.q, visited: run.q.len, rem_in_deg: run.ind)
 }
 
-local hdl_kahn_zero_delay_impl(
-    edge_src: [int],
-    edge_dst: [int],
-    delays: [int],
-    cfg: [int],
-) -> HdlKahnResult = {
-    local n = hdl_get_i(cfg, 0, 0);
-    local zc = hdl_build_zero_csr_impl(edge_src, edge_dst, delays, cfg);
-    local init_q = loop {
-        initial u = 0;
-        initial q = hdl_empty_ints();
-        while u < n;
-        q' = if hdl_get_i(zc.in_deg, u, 0) == 0 { q.push(u) } else { q };
-        u' = u + 1;
-    }.q;
-    local run = loop {
-        initial head = 0;
-        initial q = init_q;
-        initial ind = zc.in_deg;
-        while head < q.len;
-        local u = hdl_get_i(q, head, 0);
-        local stop = hdl_get_i(zc.row_ptr, u + 1, 0);
-        local inner = loop {
-            initial idx = hdl_get_i(zc.row_ptr, u, 0);
-            initial q2 = q;
-            initial ind2 = ind;
-            while idx < stop;
-            local v = hdl_get_i(zc.cols, idx, 0);
-            local nv = hdl_get_i(ind2, v, 0) - 1;
-            ind2' = hdl_set_i(ind2, v, nv);
-            q2' = if nv == 0 { q2.push(v) } else { q2 };
-            idx' = idx + 1;
-        };
-        q' = inner.q2;
-        ind' = inner.ind2;
-        head' = head + 1;
-    };
-    HdlKahnResult(topo: run.q, visited: run.q.len, rem_in_deg: run.ind)
-};
-
-hdl_kahn_zero_delay(n: int, edge_src: [int], edge_dst: [int], delays: [int]) -> HdlKahnResult =
-    hdl_kahn_zero_delay_impl(edge_src, edge_dst, delays, [n]);
+hdl_kahn_zero_delay(
+  n: int,
+  edge_src: [int],
+  edge_dst: [int],
+  delays: [int],
+) -> HdlKahnResult = hdl_kahn_zero_delay_impl(edge_src, edge_dst, delays, [n]);
 
 /// Build effective clock-delay vector Delta(e) across all edges in O(E).
 hdl_compute_edge_delays(g: HdlGraph) -> [int] = loop {
-    initial e = 0;
-    initial out = [];
-    while e < g.edge_src.len;
-    out' = out.push(hdl_edge_clock_delay(g, e));
-    e' = e + 1;
+  initial e = 0;
+  initial .out = [];
+  while e < g.edge_src.len;
+  out' = out.push(hdl_edge_clock_delay(g, e));
+  e' = e + 1;
 }.out;
 
-/// Strictly iterative O(V + E) combinational-loop check returning exact topological order
-/// or fail-closed `#combinationalLoopRejected` when any Delta(C) == 0 cycle exists.
-hdl_comb_topo_order(g: HdlGraph) -> [int] | #combinationalLoopRejected = {
-    local kr = hdl_kahn_zero_delay(g.num_nodes, g.edge_src, g.edge_dst, hdl_compute_edge_delays(g));
-    if kr.visited < g.num_nodes { #combinationalLoopRejected } else { kr.topo }
-};
+/// Strictly iterative O(V + E) combinational-loop check returning exact topological order or fail-closed
+/// `#combinationalLoopRejected` when any Delta(C) == 0 cycle exists.
+hdl_comb_topo_order(g: HdlGraph) -> [int] | #combinationalLoopRejected {
+  kr = hdl_kahn_zero_delay(g.num_nodes, g.edge_src, g.edge_dst, hdl_compute_edge_delays(g));
+  if kr.visited < g.num_nodes then #combinationalLoopRejected else kr.topo
+}
 
-/// Strictly iterative O(V + E) exact directed cycle witness `[c_0, c_1, ..., c_k, c_0]`
-/// where every edge `(c_i -> c_{i+1})` has `Delta == 0`, or `#acyclic` when loop-free.
-hdl_find_comb_cycle_witness(g: HdlGraph) -> [int] | #acyclic = {
-    local n = g.num_nodes;
-    local delays = hdl_compute_edge_delays(g);
-    local kr = hdl_kahn_zero_delay(n, g.edge_src, g.edge_dst, delays);
-    if kr.visited == n {
-        #acyclic
-    } else {
-        local pr_st = loop {
-            initial e = 0;
-            initial pr = hdl_fill_ints(n, -1);
-            initial start = -1;
-            while e < g.edge_src.len;
-            local s = hdl_get_i(g.edge_src, e, 0);
-            local t = hdl_get_i(g.edge_dst, e, 0);
-            local keep = hdl_get_i(delays, e, 0) == 0
-                && hdl_get_i(kr.rem_in_deg, s, 0) > 0
-                && hdl_get_i(kr.rem_in_deg, t, 0) > 0;
-            pr' = if keep { hdl_set_i(pr, t, s) } else { pr };
-            start' = if keep && start < 0 { t } else { start };
-            e' = e + 1;
-        };
-        // Every residual node (`rem_in_deg > 0`) has at least one zero-delay predecessor inside
-        // the residual set; walking `pr` back at most `n` steps must close a directed cycle.
-        local walk = loop {
-            initial cur = pr_st.start;
-            initial step = 0;
-            initial pos = hdl_fill_ints(n, -1);
-            initial seq = [];
-            initial hit = -1;
-            while hit < 0 && step <= n;
-            local done = hdl_get_i(pos, cur, -1) >= 0;
-            hit' = if done { cur } else { -1 };
-            pos' = if done { pos } else { hdl_set_i(pos, cur, step) };
-            seq' = if done { seq } else { seq.push(cur) };
-            cur' = if done { cur } else { hdl_get_i(pr_st.pr, cur, pr_st.start) };
-            step' = if done { step } else { step + 1 };
-        };
-        local start_idx = hdl_get_i(walk.pos, walk.hit, 0);
-        loop {
-            initial idx = walk.seq.len - 1;
-            initial out = [walk.hit];
-            while idx >= start_idx;
-            out' = out.push(hdl_get_i(walk.seq, idx, 0));
-            idx' = idx - 1;
-        }.out
-    }
-};
+/// Strictly iterative O(V + E) exact directed cycle witness `[c_0, c_1, ..., c_k, c_0]` where every edge
+/// `(c_i -> c_{i+1})` has `Delta == 0`, or `#acyclic` when loop-free.
+hdl_find_comb_cycle_witness(g: HdlGraph) -> [int] | #acyclic {
+  n = g.num_nodes;
+  delays = hdl_compute_edge_delays(g);
+  kr = hdl_kahn_zero_delay(n, g.edge_src, g.edge_dst, delays);
+  if kr.visited == n { #acyclic } else {
+    pr_st = loop {
+      initial e = 0;
+      initial .pr = hdl_fill_ints(n, -1);
+      initial .start = -1;
+      while e < g.edge_src.len;
+      s = hdl_get_i(g.edge_src, e, 0);
+      t = hdl_get_i(g.edge_dst, e, 0);
+      keep = hdl_get_i(delays, e, 0) == 0
+        && hdl_get_i(kr.rem_in_deg, s, 0) > 0
+        && hdl_get_i(kr.rem_in_deg, t, 0) > 0;
+      pr' = if keep then hdl_set_i(pr, t, s) else pr;
+      start' = if keep && start < 0 then t else start;
+      e' = e + 1;
+    };
+    // Every residual node (`rem_in_deg > 0`) has at least one zero-delay predecessor inside the residual set;
+    // walking `pr` back at most `n` steps must close a directed cycle.
+    walk = loop {
+      initial cur = pr_st.start;
+      initial step = 0;
+      initial .pos = hdl_fill_ints(n, -1);
+      initial .seq = [];
+      initial .hit = -1;
+      while hit < 0 && step <= n;
+      done = hdl_get_i(pos, cur, -1) >= 0;
+      hit' = if done then cur else -1;
+      pos' = if done then pos else hdl_set_i(pos, cur, step);
+      seq' = if done then seq else seq.push(cur);
+      cur' = if done then cur else hdl_get_i(pr_st.pr, cur, pr_st.start);
+      step' = if done then step else step + 1;
+    };
+    start_idx = hdl_get_i(walk.pos, walk.hit, 0);
+    loop {
+      initial idx = walk.seq.len - 1;
+      initial .out = [walk.hit];
+      while idx >= start_idx;
+      out' = out.push(hdl_get_i(walk.seq, idx, 0));
+      idx' = idx - 1;
+    }.out
+  }
+}

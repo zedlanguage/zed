@@ -44,7 +44,7 @@ use zed_check::{
 };
 use zed_driver::{
     MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode, compute_package_bytes_digest,
-    format_source_with_mode, verify_differential,
+    format_source_with_mode, verify_differential, verify_differential_with_mode,
 };
 use zed_hash::FastHashSet;
 use zed_intern::Interner;
@@ -809,7 +809,12 @@ fn r9_ecosys_pure_zed_backend_vs_cranelift_llvm_parity_and_signoff() -> TestRes 
     let (mut ref_k, mut ref_lo, mut ref_hi, mut ref_tr) = (vec![], vec![], vec![], vec![]);
     let (mut zed_k, mut zed_lo, mut zed_hi, mut zed_tr) = (vec![], vec![], vec![], vec![]);
     for (tag, src) in &trace_progs {
-        let rep = verify_differential(tag, src, &OracleConfig::default())?;
+        let rep = verify_differential_with_mode(
+            tag,
+            src,
+            &OracleConfig::default(),
+            SyntaxMode::DotAssign,
+        )?;
         let (rk, rlo, rhi, rtr) = decode_canonical_trace(&rep.kernel_canonical)?;
         let (zk, zlo, zhi, ztr) = decode_canonical_trace(&rep.aot_canonical)?;
         ref_k.push(rk);

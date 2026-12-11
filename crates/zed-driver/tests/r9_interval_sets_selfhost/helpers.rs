@@ -11,17 +11,18 @@ use zed_codegen::ffi_call::extract_elf_rpaths;
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf};
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    PackageConfig, RunConfig, build_aot, compile_source, emit_module_ddg_ranks, format_source,
-    format_source_verified, inspect_elf64, link_workspace_to_source, load_workspace_from_file,
-    render_diagnostics, run_jit, verify_differential, word_to_kernel,
+    PackageConfig, RunConfig, SyntaxMode, build_aot, compile_source_with_mode,
+    emit_module_ddg_ranks, format_source, format_source_verified, inspect_elf64,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics, run_jit,
+    verify_differential_with_mode, word_to_kernel,
 };
 use zed_intern::Interner;
 use zed_kernel::Value;
-use zed_rt::RtContext;
+use zed_rt::{OwnedWord, RtContext};
 use zed_span::FileId;
 use zed_stage::{executable_entry_roots, shake_residual_zir};
-use zed_syntax::ast_eq::ast_structurally_equal;
-use zed_syntax::parse_module;
+use zed_syntax::ast_eq::{ast_structurally_equal, check_modules_structurally_equal_with_mode};
+use zed_syntax::{format_source_canonical_with_mode, parse_module_with_mode};
 use zed_verify::{Grade, verify_trace_order_cert};
 
 pub type TestRes = Result<(), Box<dyn Error>>;
@@ -81,9 +82,27 @@ pub fn strip_main(src: &str) -> String {
         .join("\n")
 }
 
+pub fn detect_external_mode(src: &str) -> SyntaxMode {
+    if src.contains("initial .") {
+        return SyntaxMode::DotAssign;
+    }
+    let mut i = Interner::new();
+    let p = parse_module_with_mode(FileId(0), src, &mut i, SyntaxMode::DotAssign);
+    if p.errors.is_empty() && !src.contains("\n    local ") && !src.contains("\n  local ") {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    }
+}
+
 pub fn link_interval_set_src() -> Result<String, Box<dyn Error>> {
     let entry = repo_root().join("zed/compiler/interval_set.zed");
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let raw = fs::read_to_string(&entry)?;
+    let cfg = PackageConfig {
+        syntax_mode: detect_external_mode(&raw),
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry, &cfg)?;
     if ws.has_errors() {
         return Err(
             render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain).into(),
@@ -92,14 +111,22 @@ pub fn link_interval_set_src() -> Result<String, Box<dyn Error>> {
     Ok(link_workspace_to_source(&ws))
 }
 
-pub fn compile_checked_unit(tag: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    let unit = compile_source(tag, src, CompileConfig::default())?;
+pub fn compile_checked_unit_with_mode(
+    tag: &str,
+    src: &str,
+    mode: SyntaxMode,
+) -> Result<CompiledUnit, Box<dyn Error>> {
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors(),
         "[{tag}] compile error:\n{}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
     Ok(unit)
+}
+
+pub fn compile_checked_unit(tag: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
+    compile_checked_unit_with_mode(tag, src, SyntaxMode::DotAssign)
 }
 
 pub fn compile_unit_jit(unit: &CompiledUnit) -> Result<JitModule, Box<dyn Error>> {
@@ -115,27 +142,35 @@ pub fn compile_unit_jit(unit: &CompiledUnit) -> Result<JitModule, Box<dyn Error>
     )?)
 }
 
-pub fn run_jit_canonical(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
-    let unit = compile_checked_unit(tag, src)?;
+pub fn run_jit_canonical_with_mode(
+    tag: &str,
+    src: &str,
+    mode: SyntaxMode,
+) -> Result<String, Box<dyn Error>> {
+    let unit = compile_checked_unit_with_mode(tag, src, mode)?;
     let out = run_jit(&unit, &RunConfig::default(), None)?;
     assert_eq!(out.live_objects, 0, "[{tag}] JIT leaked RC objects");
     Ok(out.canonical)
 }
 
-pub fn call_jit_byte_vec(
+pub fn run_jit_canonical(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
+    run_jit_canonical_with_mode(tag, src, SyntaxMode::DotAssign)
+}
+
+pub fn call_jit_byte_vec_args(
     unit: &CompiledUnit,
     jit: &JitModule,
     ctx: &mut RtContext,
     fn_name: &str,
+    args: &[&OwnedWord],
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let sym = unit
         .interner
         .get(fn_name)
         .ok_or_else(|| format!("missing symbol `{fn_name}`"))?;
-    let out = jit.call_by_name_owned(sym, ctx, &[])?;
+    let out = jit.call_by_name_owned(sym, ctx, args)?;
     let val = word_to_kernel(ctx, out.as_ref(&ctx.heap)?)?;
     ctx.heap.release(out).map_err(|e| format!("{e:?}"))?;
-    assert_eq!(ctx.heap.live_objects(), 0, "[{fn_name}] leaked RtHeap");
     let Value::Tuple(items) = &val else {
         return Err(format!("[{fn_name}] expected byte array tuple, got {val:?}").into());
     };
@@ -150,6 +185,17 @@ pub fn call_jit_byte_vec(
             .ok_or_else(|| format!("[{fn_name}][{idx}] out-of-range byte {n}"))?;
         bytes.push(b);
     }
+    Ok(bytes)
+}
+
+pub fn call_jit_byte_vec(
+    unit: &CompiledUnit,
+    jit: &JitModule,
+    ctx: &mut RtContext,
+    fn_name: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let bytes = call_jit_byte_vec_args(unit, jit, ctx, fn_name, &[])?;
+    assert_eq!(ctx.heap.live_objects(), 0, "[{fn_name}] leaked RtHeap");
     Ok(bytes)
 }
 
@@ -185,14 +231,19 @@ pub fn audit_stripped_elf_strict(tag: &str, elf_bytes: &[u8]) -> TestRes {
     Ok(())
 }
 
-pub fn assert_4way_and_elf(tag: &str, src: &str, expected: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+pub fn assert_4way_and_elf_with_mode(
+    tag: &str,
+    src: &str,
+    expected: &str,
+    mode: SyntaxMode,
+) -> TestRes {
+    let rep = verify_differential_with_mode(tag, src, &OracleConfig::default(), mode)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
     assert_eq!(rep.aot_canonical, expected, "[{tag}] output mismatch");
     assert!(rep.max_check_executions <= 1 && rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-    let unit = compile_checked_unit(tag, src)?;
+    let unit = compile_checked_unit_with_mode(tag, src, mode)?;
     let jit_out = run_jit(&unit, &RunConfig::default(), None)?;
     assert_eq!(jit_out.canonical, expected, "[{tag}] JIT output mismatch");
     assert_eq!(jit_out.live_objects, 0, "[{tag}] JIT leaked RC objects");
@@ -210,24 +261,54 @@ pub fn verify_zed_file_hygiene(rel: &str) -> TestRes {
         let cols = line.chars().count();
         assert!(cols <= 110, "{rel}:{} exceeds 110 cols ({cols})", idx + 1);
     }
+    let mode = if rel.starts_with("zed/backend/") {
+        SyntaxMode::DotAssign
+    } else {
+        detect_external_mode(&src)
+    };
     let mut i1 = Interner::new();
-    let p1 = parse_module(FileId(0), &src, &mut i1);
+    let p1 = parse_module_with_mode(FileId(0), &src, &mut i1, mode);
     assert!(p1.errors.is_empty(), "{rel} parse errors: {:?}", p1.errors);
-    let fmt1 = format_source_verified(rel, &src)?.formatted;
-    let fmt2 = format_source(rel, &fmt1)?.formatted;
-    assert_eq!(fmt1, fmt2, "{rel} formatter is not idempotent");
-    let mut i2 = Interner::new();
-    let p2 = parse_module(FileId(1), &fmt1, &mut i2);
-    assert!(p2.errors.is_empty(), "{rel} reparse errors");
-    assert!(
-        ast_structurally_equal(&p1.arena, &i1, &p1.top_decls, &p2.arena, &i2, &p2.top_decls),
-        "{rel} formatter altered AST"
-    );
+    if mode == SyntaxMode::DotAssign {
+        let out1 = format_source_canonical_with_mode(FileId(0), &src, mode)?;
+        if rel.starts_with("zed/backend/") {
+            assert!(!out1.changed, "{rel}: CanonFmt(DotAssign) drift");
+        }
+        let out2 = format_source_canonical_with_mode(FileId(1), &out1.formatted, mode)?;
+        assert_eq!(out1.formatted, out2.formatted, "{rel} !idempotent");
+        let mut i2 = Interner::new();
+        let p2 = parse_module_with_mode(FileId(1), &out1.formatted, &mut i2, mode);
+        assert!(p2.errors.is_empty(), "{rel} reparse errors");
+        assert!(
+            check_modules_structurally_equal_with_mode(
+                &p1.arena,
+                &i1,
+                &p1.top_decls,
+                &p2.arena,
+                &i2,
+                &p2.top_decls,
+                mode,
+            )
+            .is_ok(),
+            "{rel} formatter altered AST"
+        );
+    } else {
+        let fmt1 = format_source_verified(rel, &src)?.formatted;
+        let fmt2 = format_source(rel, &fmt1)?.formatted;
+        assert_eq!(fmt1, fmt2, "{rel} formatter is not idempotent");
+        let mut i2 = Interner::new();
+        let p2 = parse_module_with_mode(FileId(1), &fmt1, &mut i2, mode);
+        assert!(p2.errors.is_empty(), "{rel} reparse errors");
+        assert!(
+            ast_structurally_equal(&p1.arena, &i1, &p1.top_decls, &p2.arena, &i2, &p2.top_decls),
+            "{rel} formatter altered AST"
+        );
+    }
     Ok(())
 }
 
-pub fn verify_exec_trace_order_proved(tag: &str, src: &str) -> TestRes {
-    let unit = compile_checked_unit(tag, src)?;
+pub fn verify_exec_trace_order_proved_with_mode(tag: &str, src: &str, mode: SyntaxMode) -> TestRes {
+    let unit = compile_checked_unit_with_mode(tag, src, mode)?;
     let res = unit.residual().ok_or("missing residual")?;
     let roots = executable_entry_roots(&res.residual_module, &[]);
     let (mut exec_res, _) = shake_residual_zir(res, &roots)?;

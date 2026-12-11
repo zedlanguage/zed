@@ -25,7 +25,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext, Word};
 
 #[global_allocator]
@@ -63,7 +63,12 @@ fn build_precompiled_hdl_jit() -> Result<(CompiledUnit, JitModule), Box<dyn Erro
          bench_sim_len(n: int) -> int = hdl_bench_sim_cycles(n).len;\n\
          main() -> int = hdl_self_check();\n",
     );
-    let unit = compile_source("hdl_synth_scaling.zed", &combined, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "hdl_synth_scaling.zed",
+        &combined,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     if unit.has_errors() {
         return Err(format!(
             "compile failed:\n{}",

@@ -21,13 +21,13 @@ use zed_codegen::{
     check_standalone_elf, emit_module_object, find_disallowed_symbols, link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, format_word_surface, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, format_word_surface, inspect_elf64, verify_differential_with_mode,
 };
 use zed_hash::Hasher;
 use zed_rt::{DEFAULT_STACK_LIMIT, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{format_source_canonical_with_mode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -46,25 +46,25 @@ const MODULE_PATHS: [&str; 6] = [
 // in `r9_dist_exec_scaling.rs` (hardware-PMU 1x -> 8x).
 const SHIP_VERIFY_BENCH_DRIVER: &str = r#"
 dist_bench_ship_and_verify(n: int) -> int = {
-    local built = loop {
+    built = loop {
         initial i = 0;
-        initial hashes: [int] = [];
-        initial offs: [int] = [0];
-        initial tgts: [int] = [];
-        initial roots: [int] = [];
-        initial have: [int] = [];
+        initial .hashes: [int] = [];
+        initial .offs: [int] = [0];
+        initial .tgts: [int] = [];
+        initial .roots: [int] = [];
+        initial .have: [int] = [];
         while i < n;
         hashes' = hashes.push(100000 + i);
-        local is_root = (i mod 4) == 0;
+        is_root = (i mod 4) == 0;
         roots' = if is_root { roots.push(i) } else { roots };
         have' = if (i mod 4) == 3 { have.push(100000 + i) } else { have };
-        local has_child = (i mod 4) < 3 && (i + 1) < n;
+        has_child = (i mod 4) < 3 && (i + 1) < n;
         tgts' = if has_child { tgts.push(i + 1) } else { tgts };
         offs' = offs.push(if has_child { tgts.len + 1 } else { tgts.len });
         i' = i + 1;
     };
-    local empty_m: [int] = [];
-    local missing = match ship_want_missing_ids(
+    empty_m: [int] = [];
+    missing = match ship_want_missing_ids(
         built.roots,
         built.hashes,
         built.offs,
@@ -74,21 +74,21 @@ dist_bench_ship_and_verify(n: int) -> int = {
         #malformedClosureGraph -> empty_m,
         ms -> ms,
     };
-    local st = loop {
+    st = loop {
         initial k = 0;
-        initial ok = missing.len > 0;
-        initial total_bytes = 0;
-        initial cache = unit_cache_new();
+        initial .ok = missing.len > 0;
+        initial .total_bytes = 0;
+        initial .cache = unit_cache_new();
         while k < missing.len && ok;
-        local cid = missing[k] else #outOfBounds -> 0;
-        local use_tier1 = (cid mod 2) == 0;
-        local ckind = if use_tier1 { 1 } else { 2 };
-        local cwords = if use_tier1 {
+        cid = missing[k] else #outOfBounds -> 0;
+        use_tier1 = (cid mod 2) == 0;
+        ckind = if use_tier1 { 1 } else { 2 };
+        cwords = if use_tier1 {
             [3, 2, 0, 0, 0, 1, 1, 0, 0, 1, 1, 2]
         } else {
             [2, 2, 2, 1, 1, 0, 1, -1]
         };
-        local frame = ship_encode_closure_frame(
+        frame = ship_encode_closure_frame(
             16,
             false,
             false,
@@ -102,13 +102,13 @@ dist_bench_ship_and_verify(n: int) -> int = {
             ckind,
             cwords,
         );
-        local vres = match ship_verify_frame_hash(frame) {
+        vres = match ship_verify_frame_hash(frame) {
             #ok -> match ship_decode_closure_frame(frame) {
                 #corruptClosure -> -1,
                 dec -> if dec.target_hint != 10 || dec.abi_hash != 9001 {
                     -10
                 } else {
-                    local actual = dist_blake3_u8(dec.payload_bytes);
+                    actual = dist_blake3_u8(dec.payload_bytes);
                     match verify_decoded_closure(
                         actual,
                         dec.claimed_hash,
@@ -139,8 +139,8 @@ dist_bench_ship_and_verify(n: int) -> int = {
             #corruptClosure -> -8,
             #hashMismatch -> -9,
         };
-        local next_cache = if vres >= 0 {
-            local key = UnitCacheKey(
+        next_cache = if vres >= 0 {
+            key = UnitCacheKey(
                 closure_hash: 100000 + cid,
                 target_profile_id: 10,
                 rt_abi_hash: 9001,
@@ -206,21 +206,23 @@ fn load_combined_source() -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    const { assert!(CheckConfig::DOT_ASSIGN.dot_assign) };
     let mut interner = zed_intern::Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
     assert!(
         parsed.errors.is_empty(),
         "[{name}] parse errors: {:?}",
         parsed.errors
     );
-    let fmt1 = format_source(name, src)?;
-    let fmt2 = format_source(name, &fmt1.formatted)?;
+    let fmt1 = format_source_canonical_with_mode(FileId(0), src, SyntaxMode::DotAssign)?;
+    let fmt2 =
+        format_source_canonical_with_mode(FileId(1), &fmt1.formatted, SyntaxMode::DotAssign)?;
     assert_eq!(
         fmt1.formatted, fmt2.formatted,
         "[{name}] formatter not idempotent"
     );
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
         "[{name}] zed-check diagnostics:\n{}",
@@ -236,7 +238,12 @@ fn verify_four_way_and_elf_audit(
     expected_surface: &str,
 ) -> TestRes {
     let unit = compile_checked_default(&format!("{tag_name}.zed"), src)?;
-    let rep = verify_differential(tag_name, src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag_name,
+        src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.max_check_executions, 1, "[{tag_name}] duplicated check");
     assert_eq!(
         rep.kernel_canonical, expected_canonical,
@@ -354,6 +361,8 @@ fn r9_dist_exec_all_five_modules_parse_format_loc_and_check_cleanly() -> TestRes
         let src = read_zed_file(rel)?;
         let loc = src.lines().count();
         assert!(loc <= 500, "{rel} exceeds 500 LOC budget ({loc} lines)");
+        let fmt = format_source_canonical_with_mode(FileId(0), &src, SyntaxMode::DotAssign)?;
+        assert!(!fmt.changed, "{rel}: CanonFmt(DotAssign) drift");
         if idx < 5 {
             let _ = compile_checked_default(rel, &src)?;
             prefix.push_str(&src);
@@ -375,67 +384,67 @@ fn r9_dist_exec_unit_cache_four_way_parity_and_gc() -> TestRes {
         r#"{base}
 
 main() -> int = {{
-    local c0 = unit_cache_new();
-    local k_cuda = UnitCacheKey(closure_hash: 777, target_profile_id: 10, rt_abi_hash: 9001);
-    local k_rocm = UnitCacheKey(closure_hash: 777, target_profile_id: 11, rt_abi_hash: 9001);
-    local k_abi2 = UnitCacheKey(closure_hash: 777, target_profile_id: 10, rt_abi_hash: 9002);
-    local k_keep = UnitCacheKey(closure_hash: 888, target_profile_id: 14, rt_abi_hash: 9001);
+    c0 = unit_cache_new();
+    k_cuda = UnitCacheKey(closure_hash: 777, target_profile_id: 10, rt_abi_hash: 9001);
+    k_rocm = UnitCacheKey(closure_hash: 777, target_profile_id: 11, rt_abi_hash: 9001);
+    k_abi2 = UnitCacheKey(closure_hash: 777, target_profile_id: 10, rt_abi_hash: 9002);
+    k_keep = UnitCacheKey(closure_hash: 888, target_profile_id: 14, rt_abi_hash: 9001);
 
     // Fail-closed invalid inserts (bad target, zero size, bad offset, bad grant_mask).
-    local rej_tgt = match unit_cache_insert(c0, UnitCacheKey(closure_hash: 1, target_profile_id: 15, rt_abi_hash: 1), 64, 0, 1) {{
+    rej_tgt = match unit_cache_insert(c0, UnitCacheKey(closure_hash: 1, target_profile_id: 15, rt_abi_hash: 1), 64, 0, 1) {{
         #invalidUnitImage -> true,
         _ -> false,
     }};
-    local rej_sz = match unit_cache_insert(c0, k_cuda, 0, 0, 1) {{
+    rej_sz = match unit_cache_insert(c0, k_cuda, 0, 0, 1) {{
         #invalidUnitImage -> true,
         _ -> false,
     }};
-    local rej_off = match unit_cache_insert(c0, k_cuda, 64, 64, 1) {{
+    rej_off = match unit_cache_insert(c0, k_cuda, 64, 64, 1) {{
         #invalidUnitImage -> true,
         _ -> false,
     }};
-    local rej_cap = match unit_cache_insert(c0, k_cuda, 64, 0, 64) {{
+    rej_cap = match unit_cache_insert(c0, k_cuda, 64, 0, 64) {{
         #invalidUnitImage -> true,
         _ -> false,
     }};
 
-    local ins1 = match unit_cache_insert(c0, k_cuda, 512, 16, 16) {{
+    ins1 = match unit_cache_insert(c0, k_cuda, 512, 16, 16) {{
         #invalidUnitImage -> (c0, -1),
         pair -> pair,
     }};
-    local ins2 = match unit_cache_insert(ins1[0], k_rocm, 640, 32, 16) {{
+    ins2 = match unit_cache_insert(ins1[0], k_rocm, 640, 32, 16) {{
         #invalidUnitImage -> (ins1[0], -1),
         pair -> pair,
     }};
-    local ins3 = match unit_cache_insert(ins2[0], k_keep, 1024, 0, 40) {{
+    ins3 = match unit_cache_insert(ins2[0], k_keep, 1024, 0, 40) {{
         #invalidUnitImage -> (ins2[0], -1),
         pair -> pair,
     }};
 
     // Exact 3-field equality: same closure_hash with different rt_abi_hash misses.
-    local l_miss = unit_cache_lookup(ins3[0], k_abi2);
-    local miss_ok = match l_miss[1] {{ #miss -> true, _ -> false }};
-    local l_hit = unit_cache_lookup(l_miss[0], k_cuda);
-    local hit_ok = match l_hit[1] {{
+    l_miss = unit_cache_lookup(ins3[0], k_abi2);
+    miss_ok = match l_miss[1] {{ #miss -> true, _ -> false }};
+    l_hit = unit_cache_lookup(l_miss[0], k_cuda);
+    hit_ok = match l_hit[1] {{
         #hit(id, cb, eo, gm) -> id == 0 && cb == 512 && eo == 16 && gm == 16,
         #miss -> false,
     }};
-    local l_rocm = unit_cache_lookup(l_hit[0], k_rocm);
-    local rocm_ok = match l_rocm[1] {{
+    l_rocm = unit_cache_lookup(l_hit[0], k_rocm);
+    rocm_ok = match l_rocm[1] {{
         #hit(id, cb, _, _) -> id == 1 && cb == 640,
         #miss -> false,
     }};
 
     // Explicit deterministic GC: retain only closure_hash 888 -> drops both 777 entries.
-    local c_gc = unit_cache_gc_retain(l_rocm[0], [888]);
-    local gc_ok = unit_cache_len(c_gc) == 1
+    c_gc = unit_cache_gc_retain(l_rocm[0], [888]);
+    gc_ok = unit_cache_len(c_gc) == 1
         && c_gc.evictions == 2
         && !unit_cache_contains(c_gc, k_cuda)
         && !unit_cache_contains(c_gc, k_rocm)
         && unit_cache_contains(c_gc, k_keep);
 
     // O(1) flat open-addressed warm lookup table.
-    local flat_ok = match unit_flat_table_build(64, 32) {{
+    flat_ok = match unit_flat_table_build(64, 32) {{
         #tableFull -> false,
         tbl -> unit_flat_table_lookup_o1(tbl, 17, 10, 9001) == 17
             && unit_flat_table_lookup_o1(tbl, 999, 10, 9001) == -1
@@ -478,41 +487,41 @@ fn r9_dist_exec_closure_ship_blake3_rust_parity_and_codec_bin() -> TestRes {
         r#"{base}
 
 main() -> int = {{
-    local h_empty = dist_blake3_u8([]);
-    local h_abc = dist_blake3_u8([97, 98, 99]);
-    local buf_merkle = loop {{
+    h_empty = dist_blake3_u8([]);
+    h_abc = dist_blake3_u8([97, 98, 99]);
+    buf_merkle = loop {{
         initial i = 0;
-        initial out: [int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 8, 0, 0, 0, 0, 0, 0];
+        initial .out: [int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 8, 0, 0, 0, 0, 0, 0];
         while i < 2048;
         out' = out.push(i mod 251);
         i' = i + 1;
     }}.out;
-    local h_merkle = dist_blake3_u8(buf_merkle);
+    h_merkle = dist_blake3_u8(buf_merkle);
 
-    local b3_ok = dist_blake3_eq(h_empty, [{e0}, {e1}, {e2}, {e3}, {e4}, {e5}, {e6}, {e7}])
+    b3_ok = dist_blake3_eq(h_empty, [{e0}, {e1}, {e2}, {e3}, {e4}, {e5}, {e6}, {e7}])
         && dist_blake3_eq(h_abc, [{a0}, {a1}, {a2}, {a3}, {a4}, {a5}, {a6}, {a7}])
         && dist_blake3_eq(h_merkle, [{m0}, {m1}, {m2}, {m3}, {m4}, {m5}, {m6}, {m7}]);
 
     // Phase-1 transitive WantHashes: 0 -> [1, 2], 1 -> [3], 2 -> [3], 3 -> [].
-    local hashes = [100, 200, 300, 400];
-    local offs = [0, 2, 3, 4, 4];
-    local tgts = [1, 2, 3, 3];
-    local p1_cold = match ship_want_missing_ids([0], hashes, offs, tgts, []) {{
+    hashes = [100, 200, 300, 400];
+    offs = [0, 2, 3, 4, 4];
+    tgts = [1, 2, 3, 3];
+    p1_cold = match ship_want_missing_ids([0], hashes, offs, tgts, []) {{
         #malformedClosureGraph -> false,
         ms -> ms.len == 4,
     }};
-    local p1_partial = match ship_want_missing_ids([0], hashes, offs, tgts, [200, 400]) {{
+    p1_partial = match ship_want_missing_ids([0], hashes, offs, tgts, [200, 400]) {{
         #malformedClosureGraph -> false,
         ms -> ms.len == 2,
     }};
-    local p1_warm = match ship_want_missing_ids([0], hashes, offs, tgts, [100, 200, 300, 400]) {{
+    p1_warm = match ship_want_missing_ids([0], hashes, offs, tgts, [100, 200, 300, 400]) {{
         #malformedClosureGraph -> false,
         ms -> ms.len == 0,
     }};
-    local p1_ok = p1_cold && p1_partial && p1_warm;
+    p1_ok = p1_cold && p1_partial && p1_warm;
 
     // Phase-2 canonical codec_bin round-trip + tamper/corruption rejection.
-    local frame = ship_encode_closure_frame(
+    frame = ship_encode_closure_frame(
         16,
         false,
         false,
@@ -526,8 +535,8 @@ main() -> int = {{
         2,
         [2, 1, 2, 1, 1, -1],
     );
-    local hash_ok = match ship_verify_frame_hash(frame) {{ #ok -> true, _ -> false }};
-    local dec_ok = match ship_decode_closure_frame(frame) {{
+    hash_ok = match ship_verify_frame_hash(frame) {{ #ok -> true, _ -> false }};
+    dec_ok = match ship_decode_closure_frame(frame) {{
         #corruptClosure -> false,
         d -> d.node_count == 3
             && d.result_node == 2
@@ -541,19 +550,19 @@ main() -> int = {{
     }};
 
     // Flipping payload byte triggers #hashMismatch before inner decode.
-    local last_i = frame.len - 1;
-    local flipped_payload = frame.set(last_i, bitXor(frame[last_i] else #outOfBounds -> 0, 1)) else #outOfBounds -> frame;
-    local tamper_p = match ship_verify_frame_hash(flipped_payload) {{ #hashMismatch -> true, _ -> false }};
+    last_i = frame.len - 1;
+    flipped_payload = frame.set(last_i, bitXor(frame[last_i] else #outOfBounds -> 0, 1)) else #outOfBounds -> frame;
+    tamper_p = match ship_verify_frame_hash(flipped_payload) {{ #hashMismatch -> true, _ -> false }};
 
     // Flipping claimed hash byte triggers #hashMismatch.
-    local flipped_hash = frame.set(8, bitXor(frame[8] else #outOfBounds -> 0, 1)) else #outOfBounds -> frame;
-    local tamper_h = match ship_verify_frame_hash(flipped_hash) {{ #hashMismatch -> true, _ -> false }};
+    flipped_hash = frame.set(8, bitXor(frame[8] else #outOfBounds -> 0, 1)) else #outOfBounds -> frame;
+    tamper_h = match ship_verify_frame_hash(flipped_hash) {{ #hashMismatch -> true, _ -> false }};
 
     // Bad magic, trailing byte, and truncated frame trigger #corruptClosure.
-    local bad_magic = frame.set(0, 88) else #outOfBounds -> frame;
-    local trailing = frame.push(0);
-    local trunc = frame.slice(0, 30);
-    local corr_ok = match ship_decode_closure_frame(bad_magic) {{ #corruptClosure -> true, _ -> false }}
+    bad_magic = frame.set(0, 88) else #outOfBounds -> frame;
+    trailing = frame.push(0);
+    trunc = frame.slice(0, 30);
+    corr_ok = match ship_decode_closure_frame(bad_magic) {{ #corruptClosure -> true, _ -> false }}
         && match ship_decode_closure_frame(trailing) {{ #corruptClosure -> true, _ -> false }}
         && match ship_decode_closure_frame(trunc) {{ #corruptClosure -> true, _ -> false }};
 
@@ -595,18 +604,18 @@ fn r9_dist_exec_verify_pipe_all_five_checks_and_fail_closed_rejections() -> Test
         r#"{base}
 
 main() -> int = {{
-    local h_ok = [11, 22, 33, 44, 55, 66, 77, 88];
-    local h_bad = [11, 22, 33, 44, 55, 66, 77, 89];
+    h_ok = [11, 22, 33, 44, 55, 66, 77, 88];
+    h_bad = [11, 22, 33, 44, 55, 66, 77, 89];
 
     // Valid Perceus RC sequence: Alloc(0) -> Dup(0) -> Borrow(0) -> Consume(0) -> Reuse(0)->4 -> Return(4).
-    local ops_rc = [3, 4, 5, 6, 8, 9];
-    local rep_rc = [1, 1, 0, 0, 1, 1];
-    local in0_rc = [-1, 0, 0, 0, 0, 4];
-    local in1_rc = [-1, -1, -1, -1, -1, -1];
-    local cert_t1 = [3, 2, 0, 0, 0, 1, 1, 0, 0, 1, 1, 2];
-    local plen_rc = 36 + 6 * 16 + 12 * 4;
+    ops_rc = [3, 4, 5, 6, 8, 9];
+    rep_rc = [1, 1, 0, 0, 1, 1];
+    in0_rc = [-1, 0, 0, 0, 0, 4];
+    in1_rc = [-1, -1, -1, -1, -1, -1];
+    cert_t1 = [3, 2, 0, 0, 0, 1, 1, 0, 0, 1, 1, 2];
+    plen_rc = 36 + 6 * 16 + 12 * 4;
 
-    local pass_t1 = match verify_decoded_closure(
+    pass_t1 = match verify_decoded_closure(
         h_ok, h_ok, plen_rc, 16, 48, false, false, 10, 5,
         ops_rc, rep_rc, in0_rc, in1_rc, 1, cert_t1,
     ) {{
@@ -620,13 +629,13 @@ main() -> int = {{
     }};
 
     // Valid Tier-2/3 affine hyperplane cert + @cryptosafe/#secret allowed ONLY on local CPU (target 1).
-    local ops_sc = [0, 0, 1, 9];
-    local rep_sc = [0, 0, 0, 0];
-    local in0_sc = [-1, -1, 0, 2];
-    local in1_sc = [-1, -1, 1, -1];
-    local cert_t2 = [2, 2, 2, 1, 1, 0, 1, -1];
-    local plen_sc = 36 + 4 * 16 + 8 * 4;
-    local pass_cpu_secret = match verify_decoded_closure(
+    ops_sc = [0, 0, 1, 9];
+    rep_sc = [0, 0, 0, 0];
+    in0_sc = [-1, -1, 0, 2];
+    in1_sc = [-1, -1, 1, -1];
+    cert_t2 = [2, 2, 2, 1, 1, 0, 1, -1];
+    plen_sc = 36 + 4 * 16 + 8 * 4;
+    pass_cpu_secret = match verify_decoded_closure(
         h_ok, h_ok, plen_sc, 8, 63, true, true, 1, 3,
         ops_sc, rep_sc, in0_sc, in1_sc, 2, cert_t2,
     ) {{
@@ -640,55 +649,55 @@ main() -> int = {{
     }};
 
     // Check 1: BLAKE3 hash mismatch -> #hashMismatch.
-    local rej_hash = match verify_decoded_closure(
+    rej_hash = match verify_decoded_closure(
         h_ok, h_bad, plen_rc, 16, 48, false, false, 10, 5,
         ops_rc, rep_rc, in0_rc, in1_rc, 1, cert_t1,
     ) {{ #hashMismatch -> true, _ -> false }};
 
     // Check 2: payload bounds / anti-OOM violation -> #corruptClosure.
-    local rej_wire = match verify_decoded_closure(
+    rej_wire = match verify_decoded_closure(
         h_ok, h_ok, plen_rc + 4, 16, 48, false, false, 10, 5,
         ops_rc, rep_rc, in0_rc, in1_rc, 1, cert_t1,
     ) {{ #corruptClosure -> true, _ -> false }};
 
     // Check 3: DAG cycle, use-after-consume, double-free, heap leak, non-unique reuse -> #invalidZirOrRc.
-    local rej_cycle = match verify_zir_and_rc([0, 1], [0, 0], [-1, 1], [-1, 0], 1) {{
+    rej_cycle = match verify_zir_and_rc([0, 1], [0, 0], [-1, 1], [-1, 0], 1) {{
         #invalidZirOrRc -> true, _ -> false,
     }};
-    local rej_uaf = match verify_zir_and_rc([3, 6, 5], [1, 0, 0], [-1, 0, 0], [-1, -1, -1], 2) {{
+    rej_uaf = match verify_zir_and_rc([3, 6, 5], [1, 0, 0], [-1, 0, 0], [-1, -1, -1], 2) {{
         #invalidZirOrRc -> true, _ -> false,
     }};
-    local rej_dfree = match verify_zir_and_rc([3, 7, 7], [1, 0, 0], [-1, 0, 0], [-1, -1, -1], 2) {{
+    rej_dfree = match verify_zir_and_rc([3, 7, 7], [1, 0, 0], [-1, 0, 0], [-1, -1, -1], 2) {{
         #invalidZirOrRc -> true, _ -> false,
     }};
-    local rej_leak = match verify_zir_and_rc([3, 5, 0], [1, 0, 0], [-1, 0, -1], [-1, -1, -1], 2) {{
+    rej_leak = match verify_zir_and_rc([3, 5, 0], [1, 0, 0], [-1, 0, -1], [-1, -1, -1], 2) {{
         #invalidZirOrRc -> true, _ -> false,
     }};
-    local rej_reuse2 = match verify_zir_and_rc([3, 4, 8, 9], [1, 1, 1, 1], [-1, 0, 0, 2], [-1, -1, -1, -1], 3) {{
+    rej_reuse2 = match verify_zir_and_rc([3, 4, 8, 9], [1, 1, 1, 1], [-1, 0, 0, 2], [-1, -1, -1, -1], 3) {{
         #invalidZirOrRc -> true, _ -> false,
     }};
 
     // Check 4: Tier-1 order regression, Tier-2/3 non-positive dot, unknown cert_kind -> #invalidTraceOrder.
-    local rej_t1 = match verify_trace_order_cert(1, [2, 1, 1, 0, 0, 5, 0, 1]) {{
+    rej_t1 = match verify_trace_order_cert(1, [2, 1, 1, 0, 0, 5, 0, 1]) {{
         #invalidTraceOrder -> true, _ -> false,
     }};
-    local rej_t2 = match verify_trace_order_cert(2, [2, 1, 1, 1, 1, -1]) {{
+    rej_t2 = match verify_trace_order_cert(2, [2, 1, 1, 1, 1, -1]) {{
         #invalidTraceOrder -> true, _ -> false,
     }};
-    local rej_ck = match verify_trace_order_cert(9, [1, 0, 0, 0]) {{
+    rej_ck = match verify_trace_order_cert(9, [1, 0, 0, 0]) {{
         #invalidTraceOrder -> true, _ -> false,
     }};
 
     // Check 5: capability escalation -> #grantEscalationDenied; @cryptosafe / #secret -> #secretExportDenied.
-    local rej_cap = match verify_decoded_closure(
+    rej_cap = match verify_decoded_closure(
         h_ok, h_ok, plen_sc, 18, 16, false, false, 10, 3,
         ops_sc, rep_sc, in0_sc, in1_sc, 2, cert_t2,
     ) {{ #grantEscalationDenied -> true, _ -> false }};
-    local rej_crypto_gpu = match verify_decoded_closure(
+    rej_crypto_gpu = match verify_decoded_closure(
         h_ok, h_ok, plen_sc, 16, 16, true, false, 10, 3,
         ops_sc, rep_sc, in0_sc, in1_sc, 2, cert_t2,
     ) {{ #secretExportDenied -> true, _ -> false }};
-    local rej_secret_cluster = match verify_decoded_closure(
+    rej_secret_cluster = match verify_decoded_closure(
         h_ok, h_ok, plen_sc, 32, 40, false, true, 14, 3,
         ops_sc, rep_sc, in0_sc, in1_sc, 2, cert_t2,
     ) {{ #secretExportDenied -> true, _ -> false }};
@@ -710,17 +719,17 @@ fn r9_dist_exec_frontier_sched_four_way_and_device_invariance() -> TestRes {
         r#"{base}
 
 main() -> int = {{
-    local rk_ok = match sched_compute_hyperplane_rank([2, 1], [3, 2]) {{
+    rk_ok = match sched_compute_hyperplane_rank([2, 1], [3, 2]) {{
         8 -> true,
         _ -> false,
     }};
-    local rk_bad = match sched_compute_hyperplane_rank([2, 1], [3]) {{
+    rk_bad = match sched_compute_hyperplane_rank([2, 1], [3]) {{
         #invalidTaskGraph -> true,
         _ -> false,
     }};
 
     // Shuffled 8-task, 3-wave antichain DAG across epochs 0..=1.
-    local tasks = [
+    tasks = [
         WaveTask(task_id: 10, epoch: 1, loop_iter: 0, rank: 4, payload_val: 19, cert_verified: true),
         WaveTask(task_id: 11, epoch: 0, loop_iter: 0, rank: 0, payload_val: 3, cert_verified: true),
         WaveTask(task_id: 12, epoch: 0, loop_iter: 1, rank: 2, payload_val: 7, cert_verified: true),
@@ -730,66 +739,66 @@ main() -> int = {{
         WaveTask(task_id: 16, epoch: 0, loop_iter: 1, rank: 2, payload_val: 13, cert_verified: true),
         WaveTask(task_id: 17, epoch: 0, loop_iter: 0, rank: 0, payload_val: 17, cert_verified: true),
     ];
-    local srcs = [1, 3, 7, 2, 5, 6];
-    local dsts = [2, 5, 6, 0, 4, 0];
+    srcs = [1, 3, 7, 2, 5, 6];
+    dsts = [2, 5, 6, 0, 4, 0];
 
-    local r1 = match sched_build_wave_schedule(tasks, srcs, dsts, 1) {{
+    r1 = match sched_build_wave_schedule(tasks, srcs, dsts, 1) {{
         #unverifiedBarrier -> -1,
         #frontierRegression -> -1,
         #invalidDeviceCount -> -1,
         #invalidTaskGraph -> -1,
         s -> if s.barriers.len == 2 && s.wave_ranks.len == 3 {{ sched_execute_partition_invariant(s, tasks) }} else {{ -1 }},
     }};
-    local r2 = match sched_build_wave_schedule(tasks, srcs, dsts, 2) {{
+    r2 = match sched_build_wave_schedule(tasks, srcs, dsts, 2) {{
         #unverifiedBarrier -> -2,
         #frontierRegression -> -2,
         #invalidDeviceCount -> -2,
         #invalidTaskGraph -> -2,
         s -> if s.barriers.len == 2 {{ sched_execute_partition_invariant(s, tasks) }} else {{ -2 }},
     }};
-    local r4 = match sched_build_wave_schedule(tasks, srcs, dsts, 4) {{
+    r4 = match sched_build_wave_schedule(tasks, srcs, dsts, 4) {{
         #unverifiedBarrier -> -3,
         #frontierRegression -> -3,
         #invalidDeviceCount -> -3,
         #invalidTaskGraph -> -3,
         s -> if s.barriers.len == 2 {{ sched_execute_partition_invariant(s, tasks) }} else {{ -3 }},
     }};
-    local r8 = match sched_build_wave_schedule(tasks, srcs, dsts, 8) {{
+    r8 = match sched_build_wave_schedule(tasks, srcs, dsts, 8) {{
         #unverifiedBarrier -> -4,
         #frontierRegression -> -4,
         #invalidDeviceCount -> -4,
         #invalidTaskGraph -> -4,
         s -> if s.barriers.len == 2 {{ sched_execute_partition_invariant(s, tasks) }} else {{ -4 }},
     }};
-    local inv_ok = r1 > 0 && r1 == r2 && r2 == r4 && r4 == r8;
+    inv_ok = r1 > 0 && r1 == r2 && r2 == r4 && r4 == r8;
 
     // Fail-closed rejections: unverified barrier, rank/frontier regression, invalid device count.
-    local bad_unv = [
+    bad_unv = [
         WaveTask(task_id: 1, epoch: 0, loop_iter: 0, rank: 0, payload_val: 1, cert_verified: false),
     ];
-    local rej_unv = match sched_build_wave_schedule(bad_unv, [], [], 2) {{
+    rej_unv = match sched_build_wave_schedule(bad_unv, [], [], 2) {{
         #unverifiedBarrier -> true, _ -> false,
     }};
-    local rej_reg = match sched_build_wave_schedule(tasks, [0], [1], 4) {{
+    rej_reg = match sched_build_wave_schedule(tasks, [0], [1], 4) {{
         #frontierRegression -> true, _ -> false,
     }};
-    local rej_dev = match sched_build_wave_schedule(tasks, srcs, dsts, 3) {{
+    rej_dev = match sched_build_wave_schedule(tasks, srcs, dsts, 3) {{
         #invalidDeviceCount -> true, _ -> false,
     }};
 
     // Replay trace verification.
-    local rep_ok = match sched_verify_replay_trace([0, 0, 2, 2, 4], [false, false, true, false, true]) {{
+    rep_ok = match sched_verify_replay_trace([0, 0, 2, 2, 4], [false, false, true, false, true]) {{
         #ok -> true, _ -> false,
     }};
-    local rep_reg = match sched_verify_replay_trace([0, 2, 1], [false, true, true]) {{
+    rep_reg = match sched_verify_replay_trace([0, 2, 1], [false, true, true]) {{
         #frontierRegression -> true, _ -> false,
     }};
-    local rep_bar = match sched_verify_replay_trace([0, 2], [false, false]) {{
+    rep_bar = match sched_verify_replay_trace([0, 2], [false, false]) {{
         #unverifiedBarrier -> true, _ -> false,
     }};
 
     // Non-vacuous scaling driver smoke assertion.
-    local bench_smoke = sched_bench_frontier_waves(32) > 0;
+    bench_smoke = sched_bench_frontier_waves(32) > 0;
 
     if rk_ok && rk_bad && inv_ok && rej_unv && rej_reg && rej_dev && rep_ok && rep_reg && rep_bar && bench_smoke
     {{ 1 }} else {{ 0 }}
@@ -813,7 +822,7 @@ fn r9_dist_exec_facade_session_and_partition_invariance() -> TestRes {
 
 main() -> int = {{
     // 1. Worker 2-phase session: cold miss reports bytes (installed_count == 0) -> verified install -> warm hit -> GC re-ship.
-    local w0 = match dist_worker_new(1, 10, 9001, 16) {{
+    w0 = match dist_worker_new(1, 10, 9001, 16) {{
         #invalidTarget -> DistWorkerState(
             worker_id: -1, target_profile_id: 1, rt_abi_hash: 0, allowed_caps: 0,
             cached_sizes: Map(), cached_count: 0, total_bytes_received: 0,
@@ -826,22 +835,22 @@ main() -> int = {{
         ),
         st -> st,
     }};
-    local f1 = ship_encode_closure_frame(
+    f1 = ship_encode_closure_frame(
         16, false, false, 10, 9001, 3,
         [0, 0, 1, 9], [0, 0, 0, 0], [-1, -1, 0, 2], [-1, -1, 1, -1],
         2, [2, 1, 2, 1, 1, 0],
     );
-    local f2 = ship_encode_closure_frame(
+    f2 = ship_encode_closure_frame(
         16, false, false, 10, 9001, 4,
         [3, 5, 8, 5, 9], [1, 0, 1, 0, 1], [-1, 0, 0, 2, 2], [-1, -1, -1, -1, -1],
         1, [3, 2, 0, 0, 0, 1, 1, 0, 0, 1, 1, 2],
     );
-    local k1 = ship_closure_key(dist_blake3_u8(f1.slice(44, f1.len)));
-    local k2 = ship_closure_key(dist_blake3_u8(f2.slice(44, f2.len)));
-    local cold_res = dist_worker_dispatch_session(
+    k1 = ship_closure_key(dist_blake3_u8(f1.slice(44, f1.len)));
+    k2 = ship_closure_key(dist_blake3_u8(f2.slice(44, f2.len)));
+    cold_res = dist_worker_dispatch_session(
         w0, [k1, k2], [240, 360], [16, 16], [false, false], [false, false], 9001,
     );
-    local cold_ok = match cold_res {{
+    cold_ok = match cold_res {{
         (w_c, sum1) -> sum1.missing_count == 2
             && sum1.bytes_shipped == 600
             && !sum1.warm_hit
@@ -849,12 +858,12 @@ main() -> int = {{
             && w_c.cached_count == 0,
         _ -> false,
     }};
-    local w_i1 = match dist_worker_install_frame(w0, f1) {{ (w, _) -> w, _ -> w0 }};
-    local w1 = match dist_worker_install_frame(w_i1, f2) {{ (w, _) -> w, _ -> w_i1 }};
-    local warm_res = dist_worker_dispatch_session(
+    w_i1 = match dist_worker_install_frame(w0, f1) {{ (w, _) -> w, _ -> w0 }};
+    w1 = match dist_worker_install_frame(w_i1, f2) {{ (w, _) -> w, _ -> w_i1 }};
+    warm_res = dist_worker_dispatch_session(
         w1, [k1, k2], [240, 360], [16, 16], [false, false], [false, false], 9001,
     );
-    local warm_ok = match warm_res {{
+    warm_ok = match warm_res {{
         (w2, sum2) -> sum2.missing_count == 0
             && sum2.bytes_shipped == 0
             && sum2.warm_hit
@@ -862,28 +871,28 @@ main() -> int = {{
             && w1.cached_count == 2,
         _ -> false,
     }};
-    local w2 = match warm_res {{ (w, _) -> w, _ -> w1 }};
-    local w_gc = dist_worker_gc_retain(w2, [k1]);
-    local gc_res = dist_worker_dispatch_session(
+    w2 = match warm_res {{ (w, _) -> w, _ -> w1 }};
+    w_gc = dist_worker_gc_retain(w2, [k1]);
+    gc_res = dist_worker_dispatch_session(
         w_gc, [k1, k2], [240, 360], [16, 16], [false, false], [false, false], 9001,
     );
-    local gc_re_ship_ok = match gc_res {{
+    gc_re_ship_ok = match gc_res {{
         (_, sum3) -> w_gc.gc_evictions == 1 && sum3.missing_count == 1 && sum3.bytes_shipped == 360,
         _ -> false,
     }};
 
     // 2. Policy rejections on worker dispatch: capability escalation & @cryptosafe/#secret offload denied.
-    local cap_rej = match dist_worker_dispatch_session(w0, [2001], [128], [32], [false], [false], 9001) {{
+    cap_rej = match dist_worker_dispatch_session(w0, [2001], [128], [32], [false], [false], 9001) {{
         #grantEscalationDenied -> true,
         _ -> false,
     }};
-    local sec_rej = match dist_worker_dispatch_session(w0, [2002], [128], [16], [true], [false], 9001) {{
+    sec_rej = match dist_worker_dispatch_session(w0, [2002], [128], [16], [true], [false], 9001) {{
         #secretExportDenied -> true,
         _ -> false,
     }};
 
     // 3. Bit-exact cluster wave invariance across 1 == 2 == 4 == 8 devices + real device partials.
-    local inv_ok = match dist_verify_partition_invariance(
+    inv_ok = match dist_verify_partition_invariance(
         [11, 22, 33, 44, 55, 66, 77, 88],
         [0, 3, 6, 8],
     ) {{
@@ -911,24 +920,24 @@ fn r9_dist_exec_two_phase_ship_verify_cache_end_to_end() -> TestRes {
 
 main() -> int = {{
     // Full end-to-end Phase-1 WantHashes + Phase-2 BLAKE3/codec_bin + 5-check verify + UnitImageCache install.
-    local ship_smoke = dist_bench_ship_and_verify(16) > 0;
+    ship_smoke = dist_bench_ship_and_verify(16) > 0;
 
     // End-to-end tampered frame fails closed at Check 1 (#hashMismatch).
-    local valid_frame = ship_encode_closure_frame(
+    valid_frame = ship_encode_closure_frame(
         16, false, false, 10, 9001, 4,
         [3, 5, 8, 5, 9], [1, 0, 1, 0, 1], [-1, 0, 0, 2, 2], [-1, -1, -1, -1, -1],
         1, [3, 2, 0, 0, 0, 1, 1, 0, 0, 1, 1, 2],
     );
-    local bad_frame = valid_frame.set(valid_frame.len - 1, bitXor(valid_frame[valid_frame.len - 1] else #outOfBounds -> 0, 1)) else #outOfBounds -> valid_frame;
-    local wire_hash_rej = match ship_verify_frame_hash(bad_frame) {{ #hashMismatch -> true, _ -> false }};
+    bad_frame = valid_frame.set(valid_frame.len - 1, bitXor(valid_frame[valid_frame.len - 1] else #outOfBounds -> 0, 1)) else #outOfBounds -> valid_frame;
+    wire_hash_rej = match ship_verify_frame_hash(bad_frame) {{ #hashMismatch -> true, _ -> false }};
 
     // End-to-end signed secret closure to GPU fails closed at Check 5 (#secretExportDenied).
-    local secret_frame = ship_encode_closure_frame(
+    secret_frame = ship_encode_closure_frame(
         16, true, true, 10, 9001, 3,
         [0, 0, 1, 9], [0, 0, 0, 0], [-1, -1, 0, 2], [-1, -1, 1, -1],
         2, [2, 1, 2, 1, 1, 0],
     );
-    local wire_secret_rej = match ship_verify_frame_hash(secret_frame) {{
+    wire_secret_rej = match ship_verify_frame_hash(secret_frame) {{
         #ok -> match ship_decode_closure_frame(secret_frame) {{
             #corruptClosure -> false,
             dec -> match verify_decoded_closure(

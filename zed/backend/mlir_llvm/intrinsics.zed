@@ -1,220 +1,244 @@
-// Pure-Zed standalone MLIR/LLVM target intrinsic lowering table and textual IR
-// emitter (`zed/backend/mlir_llvm/intrinsics.zed`, `PortCaps = []`, `design/05-04 §5b`).
-// Covers all 26 canonical `IntrinsicId`s (`0..=25`) across all 5 `TargetArch`
-// families (`0=X86_64, 1=Aarch64, 2=ArmSoftfp, 3=Wasm32, 4=Riscv64`) with
-// `@cryptosafe` `DIT_DOIT` enforcement and fail-closed soft-FP fallback.
+//! Pure-Zed standalone MLIR/LLVM target intrinsic lowering table and textual IR emitter
+//! (`zed/backend/mlir_llvm/intrinsics.zed`, `PortCaps = []`, `design/05-04 §5b`). Covers all 26 canonical
+//! `IntrinsicId`s (`0..=25`) across all 5 `TargetArch` families
+//! (`0=X86_64, 1=Aarch64, 2=ArmSoftfp, 3=Wasm32, 4=Riscv64`) with `@cryptosafe` `DIT_DOIT` enforcement and
+//! fail-closed soft-FP fallback.
 
+/// MLIR/LLVM target intrinsic lowering disposition returned by [mlir_ti_effective_lowering].
+///
+/// ## Fields
+/// - [valid]: True iff architecture, intrinsic ID, and mask are valid.
+/// - [is_native]: True iff lowered natively instead of `@zed_fallback`.
+/// - [req_mask]: Required 25-bit ISA capability mask (`-1` if unsupported).
+/// - [const_time_safe]: True iff constant-time safe under `@cryptosafe`.
+/// - [dit_required]: True iff hardware DIT/DOIT mode is required under `@cryptosafe`.
+/// - [op_name]: MLIR/LLVM dialect op name or fallback call target.
 struct MlirTiLowering {
-    valid: bool,
-    is_native: bool,
-    req_mask: int,
-    const_time_safe: bool,
-    dit_required: bool,
-    op_name: Utf8String,
+  valid: bool,
+  is_native: bool,
+  req_mask: int,
+  const_time_safe: bool,
+  dit_required: bool,
+  op_name: Utf8String,
 }
 
-local mti_is_ct(id: int) -> bool =
-    (id >= 0 && id <= 6) || (id >= 17 && id <= 21) || id == 24 || id == 25;
+local mti_is_ct(id: int) -> bool = id >= 0 && id <= 6 || id >= 17 && id <= 21 || id == 24 || id == 25;
 
 local mti_dit_req(id: int) -> bool = id != 22 && id != 23;
 
-// Canonical `5 x 26` ISA capability requirement bitmask (`-1` = unsupported -> fallback).
-mlir_ti_req_mask(arch: int, id: int) -> int =
-    if id < 0 || id >= 26 { -1 }
-    else if arch == 0 {
-        if id == 0 { 8 } else if id == 1 { 16 } else if id == 2 { 32 }
-        else if id == 3 || id == 4 || id == 5 || id == 6 { 0 }
-        else if id == 7 || id == 9 || id == 14 || id == 15 || id == 16 { 1 }
-        else if id == 8 { 512 }
-        else if id == 10 || id == 11 || id == 12 || id == 13 || id == 24 { 2 }
-        else if id == 17 { 4 } else if id == 18 || id == 19 { 2048 }
-        else if id == 20 { 4096 } else if id == 21 { 8192 } else { 256 }
-    } else if arch == 1 {
-        if (id >= 0 && id <= 16) || id == 22 || id == 23 || id == 24 { 16384 }
-        else if id == 17 { 32768 } else if id == 18 || id == 19 { 65536 }
-        else if id == 20 { 131072 } else if id == 21 { 262144 } else { 524288 }
-    } else if arch == 2 {
-        if id >= 1 && id <= 6 { 0 }
-        else if id == 0 || (id >= 7 && id <= 16) || (id >= 22 && id <= 25) { 16896 }
-        else { -1 }
-    } else if arch == 3 {
-        if (id >= 0 && id <= 4) || id == 7 || (id >= 9 && id <= 16) { 0 }
-        else if id >= 22 && id <= 25 { 1048576 } else { -1 }
-    } else if arch == 4 {
-        if id >= 0 && id <= 6 { 4194304 }
-        else if id == 7 || id == 8 || id == 9 || (id >= 14 && id <= 16) { 2097152 }
-        else { -1 }
-    } else {
-        -1
-    };
+/// Returns the canonical 25-bit ISA capability mask required for [arch] and intrinsic [id], or `-1` if
+/// unsupported.
+mlir_ti_req_mask(arch: int, id: int) -> int = if id < 0 || id >= 26 { -1 } else if arch == 0 {
+  if id == 0 then 8 else if id == 1 then 16 else if id == 2 then 32 else if id == 3
+    || id == 4
+    || id == 5
+    || id == 6 then 0 else if id == 7 || id == 9 || id == 14 || id == 15 || id == 16 then 1 else if id
+    == 8 then 512 else if id == 10 || id == 11 || id == 12 || id == 13 || id == 24 then 2 else if id
+    == 17 then 4 else if id == 18 || id == 19 then 2048 else if id == 20 then 4096 else if id
+    == 21 then 8192 else 256
+} else if arch == 1 {
+  if id >= 0 && id <= 16 || id == 22 || id == 23 || id == 24 then 16384 else if id == 17 then 32768 else if id
+    == 18
+    || id == 19 then 65536 else if id == 20 then 131072 else if id == 21 then 262144 else 524288
+} else if arch == 2 {
+  if id >= 1 && id <= 6 then 0 else if id == 0
+    || id >= 7 && id <= 16
+    || id >= 22 && id <= 25 then 16896 else -1
+} else if arch == 3 {
+  if id >= 0 && id <= 4 || id == 7 || id >= 9 && id <= 16 then 0 else if id >= 22
+    && id <= 25 then 1048576 else -1
+} else if arch == 4 {
+  if id >= 0 && id <= 6 then 4194304 else if id == 7
+    || id == 8
+    || id == 9
+    || id >= 14 && id <= 16 then 2097152 else -1
+} else { -1 };
 
-// Canonical MLIR/LLVM dialect op name for `(arch, id)` when lowered natively.
-mlir_ti_op_name(arch: int, id: int) -> Utf8String =
-    if id == 0 { "llvm.ctpop.i64" }
-    else if id == 1 { "llvm.ctlz.i64" }
-    else if id == 2 { "llvm.cttz.i64" }
-    else if id == 3 { "llvm.fshl.i64" }
-    else if id == 4 { "llvm.fshr.i64" }
-    else if id == 5 { "llvm.bswap.i64" }
-    else if id == 6 { "llvm.bitreverse.i64" }
-    else if id == 7 { "math.sqrt" }
-    else if id == 8 { "math.fma" }
-    else if id == 9 { "math.absf" }
-    else if id == 10 { "math.floor" }
-    else if id == 11 { "math.ceil" }
-    else if id == 12 { "math.trunc" }
-    else if id == 13 { "math.roundeven" }
-    else if id == 14 { "math.copysign" }
-    else if id == 15 { "arith.minimumf" }
-    else if id == 16 { "arith.maximumf" }
-    else if id == 17 {
-        if arch == 1 { "llvm.aarch64.crc32cx" } else { "llvm.x86.sse42.crc32.64.64" }
-    } else if id == 18 {
-        if arch == 1 { "llvm.aarch64.crypto.aese" } else { "llvm.x86.aesni.aesenc" }
-    } else if id == 19 {
-        if arch == 1 { "llvm.aarch64.crypto.aesd" } else { "llvm.x86.aesni.aesdec" }
-    } else if id == 20 {
-        if arch == 1 { "llvm.aarch64.crypto.sha256h" } else { "llvm.x86.sha256rnds2" }
-    } else if id == 21 {
-        if arch == 1 { "llvm.aarch64.crypto.pmull64" } else { "llvm.x86.pclmulqdq" }
-    } else if id == 22 { "vector.cmpeq.i8" }
-    else if id == 23 { "vector.utf8.swizzle" }
-    else if id == 24 { "vector.swizzle.u8x16" }
-    else if id == 25 {
-        if arch == 1 { "llvm.aarch64.neon.sdot" } else { "vector.dot.i8" }
-    } else { "" };
+/// Returns the canonical MLIR/LLVM dialect op name for [arch] and intrinsic [id].
+mlir_ti_op_name(arch: int, id: int) -> Utf8String = if id == 0 { "llvm.ctpop.i64" } else if id == 1 {
+  "llvm.ctlz.i64"
+} else if id == 2 { "llvm.cttz.i64" } else if id == 3 { "llvm.fshl.i64" } else if id == 4 {
+  "llvm.fshr.i64"
+} else if id == 5 { "llvm.bswap.i64" } else if id == 6 { "llvm.bitreverse.i64" } else if id == 7 {
+  "math.sqrt"
+} else if id == 8 { "math.fma" } else if id == 9 { "math.absf" } else if id == 10 { "math.floor" } else if id
+  == 11 { "math.ceil" } else if id == 12 { "math.trunc" } else if id == 13 { "math.roundeven" } else if id
+  == 14 { "math.copysign" } else if id == 15 { "arith.minimumf" } else if id == 16 {
+  "arith.maximumf"
+} else if id == 17 { if arch == 1 then "llvm.aarch64.crc32cx" else "llvm.x86.sse42.crc32.64.64" } else if id
+  == 18 { if arch == 1 then "llvm.aarch64.crypto.aese" else "llvm.x86.aesni.aesenc" } else if id == 19 {
+  if arch == 1 then "llvm.aarch64.crypto.aesd" else "llvm.x86.aesni.aesdec"
+} else if id == 20 { if arch == 1 then "llvm.aarch64.crypto.sha256h" else "llvm.x86.sha256rnds2" } else if id
+  == 21 { if arch == 1 then "llvm.aarch64.crypto.pmull64" else "llvm.x86.pclmulqdq" } else if id == 22 {
+  "vector.cmpeq.i8"
+} else if id == 23 { "vector.utf8.swizzle" } else if id == 24 { "vector.swizzle.u8x16" } else if id == 25 {
+  if arch == 1 then "llvm.aarch64.neon.sdot" else "vector.dot.i8"
+} else { "" };
 
-// Computes fail-closed MLIR/LLVM lowering with `@cryptosafe` `DIT_DOIT` enforcement.
+/// Computes fail-closed [MlirTiLowering] for [arch], [tier_mask], [ct_dit_active], [id], and [in_cryptosafe].
 mlir_ti_effective_lowering(
-    arch: int,
-    tier_mask: int,
-    ct_dit_active: bool,
-    id: int,
-    in_cryptosafe: bool,
-) -> MlirTiLowering =
-    if arch < 0 || arch > 4 || id < 0 || id >= 26 || tier_mask < 0 {
-        MlirTiLowering(
-            valid: false, is_native: false, req_mask: -1,
-            const_time_safe: false, dit_required: true, op_name: "",
-        )
-    } else {
-        local req = mlir_ti_req_mask(arch, id);
-        local ct = mti_is_ct(id);
-        local dit = mti_dit_req(id);
-        if req < 0 || bitAnd(tier_mask, req) != req {
-            MlirTiLowering(
-                valid: true, is_native: false, req_mask: req,
-                const_time_safe: ct, dit_required: dit, op_name: "func.call @zed_fallback",
-            )
-        } else if in_cryptosafe && (!ct || (dit && !ct_dit_active)) {
-            MlirTiLowering(
-                valid: true, is_native: false, req_mask: req,
-                const_time_safe: ct, dit_required: dit, op_name: "func.call @zed_fallback",
-            )
-        } else {
-            MlirTiLowering(
-                valid: true, is_native: true, req_mask: req,
-                const_time_safe: ct, dit_required: dit, op_name: mlir_ti_op_name(arch, id),
-            )
-        }
-    };
+  arch: int,
+  tier_mask: int,
+  ct_dit_active: bool,
+  id: int,
+  in_cryptosafe: bool,
+) -> MlirTiLowering = if arch < 0 || arch > 4 || id < 0 || id >= 26 || tier_mask < 0 {
+  MlirTiLowering(
+    valid: false,
+    is_native: false,
+    req_mask: -1,
+    const_time_safe: false,
+    dit_required: true,
+    op_name: "",
+  )
+} else {
+  req = mlir_ti_req_mask(arch, id);
+  ct = mti_is_ct(id);
+  dit = mti_dit_req(id);
+  if req < 0 || bitAnd(tier_mask, req) != req then MlirTiLowering(
+    valid: true,
+    is_native: false,
+    req_mask: req,
+    const_time_safe: ct,
+    dit_required: dit,
+    op_name: "func.call @zed_fallback",
+  ) else if in_cryptosafe && (!ct || dit && !ct_dit_active) then MlirTiLowering(
+    valid: true,
+    is_native: false,
+    req_mask: req,
+    const_time_safe: ct,
+    dit_required: dit,
+    op_name: "func.call @zed_fallback",
+  ) else MlirTiLowering(
+    valid: true,
+    is_native: true,
+    req_mask: req,
+    const_time_safe: ct,
+    dit_required: dit,
+    op_name: mlir_ti_op_name(arch, id),
+  )
+};
 
-local mti_sig_params(id: int) -> Utf8String =
-    if id == 0 || id == 1 || id == 2 || id == 5 || id == 6 { "(%a: i64) -> i64" }
-    else if id == 3 || id == 4 || id == 17 || id == 21 { "(%a: i64, %b: i64) -> i64" }
-    else if id == 7 || (id >= 9 && id <= 13) { "(%a: f64) -> f64" }
-    else if id == 8 { "(%a: f64, %b: f64, %c: f64) -> f64" }
-    else if id >= 14 && id <= 16 { "(%a: f64, %b: f64) -> f64" }
-    else if id == 18 || id == 19 || id == 20 || id == 24 {
-        "(%a: vector<16xi8>, %b: vector<16xi8>) -> vector<16xi8>"
-    } else if id == 22 { "(%a: vector<16xi8>, %b: i64) -> i64" }
-    else if id == 23 { "(%a: vector<16xi8>) -> i1" }
-    else { "(%a: vector<16xi8>, %b: vector<16xi8>) -> i64" };
+local mti_sig_params(id: int) -> Utf8String = if id == 0
+  || id == 1
+  || id == 2
+  || id == 5
+  || id == 6 then "(%a: i64) -> i64" else if id == 3
+  || id == 4
+  || id == 17
+  || id == 21 then "(%a: i64, %b: i64) -> i64" else if id == 7
+  || id >= 9 && id <= 13 then "(%a: f64) -> f64" else if id
+  == 8 then "(%a: f64, %b: f64, %c: f64) -> f64" else if id >= 14
+  && id <= 16 then "(%a: f64, %b: f64) -> f64" else if id == 18
+  || id == 19
+  || id == 20
+  || id == 24 then "(%a: vector<16xi8>, %b: vector<16xi8>) -> vector<16xi8>" else if id
+  == 22 then "(%a: vector<16xi8>, %b: i64) -> i64" else if id
+  == 23 then "(%a: vector<16xi8>) -> i1" else "(%a: vector<16xi8>, %b: vector<16xi8>) -> i64";
 
-local mti_call_sig(id: int) -> Utf8String =
-    if id == 0 || id == 1 || id == 2 || id == 5 || id == 6 { "(%a) : (i64) -> i64" }
-    else if id == 3 || id == 4 || id == 17 || id == 21 { "(%a, %b) : (i64, i64) -> i64" }
-    else if id == 7 || (id >= 9 && id <= 13) { "(%a) : (f64) -> f64" }
-    else if id == 8 { "(%a, %b, %c) : (f64, f64, f64) -> f64" }
-    else if id >= 14 && id <= 16 { "(%a, %b) : (f64, f64) -> f64" }
-    else if id == 18 || id == 19 || id == 20 || id == 24 {
-        "(%a, %b) : (vector<16xi8>, vector<16xi8>) -> vector<16xi8>"
-    } else if id == 22 { "(%a, %b) : (vector<16xi8>, i64) -> i64" }
-    else if id == 23 { "(%a) : (vector<16xi8>) -> i1" }
-    else { "(%a, %b) : (vector<16xi8>, vector<16xi8>) -> i64" };
+local mti_call_sig(id: int) -> Utf8String = if id == 0
+  || id == 1
+  || id == 2
+  || id == 5
+  || id == 6 then "(%a) : (i64) -> i64" else if id == 3
+  || id == 4
+  || id == 17
+  || id == 21 then "(%a, %b) : (i64, i64) -> i64" else if id == 7
+  || id >= 9 && id <= 13 then "(%a) : (f64) -> f64" else if id
+  == 8 then "(%a, %b, %c) : (f64, f64, f64) -> f64" else if id >= 14
+  && id <= 16 then "(%a, %b) : (f64, f64) -> f64" else if id == 18
+  || id == 19
+  || id == 20
+  || id == 24 then "(%a, %b) : (vector<16xi8>, vector<16xi8>) -> vector<16xi8>" else if id
+  == 22 then "(%a, %b) : (vector<16xi8>, i64) -> i64" else if id
+  == 23 then "(%a) : (vector<16xi8>) -> i1" else "(%a, %b) : (vector<16xi8>, vector<16xi8>) -> i64";
 
-local mti_ret_ty(id: int) -> Utf8String =
-    if id >= 7 && id <= 16 { "f64" }
-    else if id == 18 || id == 19 || id == 20 || id == 24 { "vector<16xi8>" }
-    else if id == 23 { "i1" }
-    else { "i64" };
+local mti_ret_ty(id: int) -> Utf8String = if id >= 7 && id <= 16 then "f64" else if id == 18
+  || id == 19
+  || id == 20
+  || id == 24 then "vector<16xi8>" else if id == 23 then "i1" else "i64";
 
-local mti_native_body(id: int, op: Utf8String) -> Utf8String =
-    if id == 0 || id == 5 || id == 6 { "%r = " ++ op ++ " %a : i64" }
-    else if id == 1 || id == 2 {
-        "%false = llvm.mlir.constant(false) : i1; %r = " ++ op ++ " %a, %false : i64"
-    } else if id == 3 || id == 4 { "%r = " ++ op ++ " %a, %a, %b : i64" }
-    else if id == 7 || (id >= 9 && id <= 13) { "%r = " ++ op ++ " %a : f64" }
-    else if id == 8 { "%r = " ++ op ++ " %a, %b, %c : f64" }
-    else if id >= 14 && id <= 16 { "%r = " ++ op ++ " %a, %b : f64" }
-    else if id == 17 || id == 21 { "%r = " ++ op ++ " %a, %b : i64" }
-    else if id == 18 || id == 19 || id == 20 || id == 24 {
-        "%r = " ++ op ++ " %a, %b : vector<16xi8>"
-    } else if id == 22 { "%r = " ++ op ++ " %a, %b : (vector<16xi8>, i64) -> i64" }
-    else if id == 23 { "%r = " ++ op ++ " %a : (vector<16xi8>) -> i1" }
-    else { "%r = " ++ op ++ " %a, %b : (vector<16xi8>, vector<16xi8>) -> i64" };
+local mti_native_body(id: int, op: Utf8String) -> Utf8String = if id == 0 || id == 5 || id == 6 then "%r = "
+  ++ op
+  ++ " %a : i64" else if id == 1 || id == 2 then "%false = llvm.mlir.constant(false) : i1; %r = "
+  ++ op
+  ++ " %a, %false : i64" else if id == 3 || id == 4 then "%r = " ++ op ++ " %a, %a, %b : i64" else if id == 7
+  || id >= 9 && id <= 13 then "%r = " ++ op ++ " %a : f64" else if id == 8 then "%r = "
+  ++ op
+  ++ " %a, %b, %c : f64" else if id >= 14 && id <= 16 then "%r = " ++ op ++ " %a, %b : f64" else if id == 17
+  || id == 21 then "%r = " ++ op ++ " %a, %b : i64" else if id == 18
+  || id == 19
+  || id == 20
+  || id == 24 then "%r = " ++ op ++ " %a, %b : vector<16xi8>" else if id == 22 then "%r = "
+  ++ op
+  ++ " %a, %b : (vector<16xi8>, i64) -> i64" else if id == 23 then "%r = "
+  ++ op
+  ++ " %a : (vector<16xi8>) -> i1" else "%r = " ++ op ++ " %a, %b : (vector<16xi8>, vector<16xi8>) -> i64";
 
-// Emits an exact arity- and type-accurate MLIR `func.func` matching `IntrinsicSig`
-// for both native hardware dialect ops and `@zed_fallback` calls.
+/// Emits a type-accurate MLIR `func.func` for [arch], [tier_mask], [ct_dit_active], [id], and
+/// [in_cryptosafe].
 mlir_emit_ti_func(
-    arch: int,
-    tier_mask: int,
-    ct_dit_active: bool,
-    id: int,
-    in_cryptosafe: bool,
-) -> Utf8String = {
-    local low = mlir_ti_effective_lowering(arch, tier_mask, ct_dit_active, id, in_cryptosafe);
-    if !low.valid {
-        ""
-    } else {
-        local sig = mti_sig_params(id);
-        local rty = mti_ret_ty(id);
-        local body = if !low.is_native {
-            "%r = func.call @zed_fallback" ++ mti_call_sig(id)
-        } else {
-            mti_native_body(id, low.op_name)
-        };
-        "func.func @zed_ti_call" ++ sig ++ " { " ++ body ++ "; return %r : " ++ rty ++ " }"
-    }
-};
+  arch: int,
+  tier_mask: int,
+  ct_dit_active: bool,
+  id: int,
+  in_cryptosafe: bool,
+) -> Utf8String {
+  low = mlir_ti_effective_lowering(arch, tier_mask, ct_dit_active, id, in_cryptosafe);
+  if !low.valid { "" } else {
+    sig = mti_sig_params(id);
+    rty = mti_ret_ty(id);
+    body = if !low.is_native then "%r = func.call @zed_fallback" ++ mti_call_sig(id) else mti_native_body(
+      id,
+      low.op_name,
+    );
+    "func.func @zed_ti_call" ++ sig ++ " { " ++ body ++ "; return %r : " ++ rty ++ " }"
+  }
+}
 
-mlir_intrinsics_self_check() -> int = {
-    local x_pop = mlir_ti_effective_lowering(0, 1023, true, 0, true);
-    local x_pop_nodit = mlir_ti_effective_lowering(0, 1023, false, 0, true);
-    local x_sqrt_cs = mlir_ti_effective_lowering(0, 1023, true, 7, true);
-    local x_fma = mlir_ti_effective_lowering(0, 1023, true, 8, false);
-    local a_aes = mlir_ti_effective_lowering(1, 1032192, true, 18, true);
-    local s_softfp = mlir_ti_effective_lowering(2, 0, true, 7, false);
-    local w_swiz = mlir_ti_effective_lowering(3, 1048576, true, 24, true);
-    local r_pop = mlir_ti_effective_lowering(4, 4194304, true, 0, false);
-    local bad = mlir_ti_effective_lowering(9, 0, true, 0, false);
-    local ir_pop = mlir_emit_ti_func(0, 1023, true, 0, true);
-    local ir_fma = mlir_emit_ti_func(0, 1023, true, 8, false);
-    local ir_fb = mlir_emit_ti_func(0, 1023, true, 7, true);
-    local exp_fma = "func.func @zed_ti_call(%a: f64, %b: f64, %c: f64) -> f64 "
-        ++ "{ %r = math.fma %a, %b, %c : f64; return %r : f64 }";
-    local exp_fb = "func.func @zed_ti_call(%a: f64) -> f64 "
-        ++ "{ %r = func.call @zed_fallback(%a) : (f64) -> f64; return %r : f64 }";
-    local ok = x_pop.valid && x_pop.is_native && x_pop.op_name == "llvm.ctpop.i64"
-        && x_pop_nodit.valid && !x_pop_nodit.is_native
-        && x_sqrt_cs.valid && !x_sqrt_cs.is_native
-        && x_fma.valid && x_fma.is_native && x_fma.op_name == "math.fma"
-        && a_aes.valid && a_aes.is_native && a_aes.op_name == "llvm.aarch64.crypto.aese"
-        && s_softfp.valid && !s_softfp.is_native
-        && w_swiz.valid && w_swiz.is_native && w_swiz.op_name == "vector.swizzle.u8x16"
-        && r_pop.valid && r_pop.is_native
-        && !bad.valid
-        && ir_pop != "" && ir_fma == exp_fma && ir_fb == exp_fb
-        && mlir_emit_ti_func(0, -1, true, 0, false) == "";
-    if ok { 1 } else { 0 }
-};
+/// Self-check verifying [mlir_ti_effective_lowering] and [mlir_emit_ti_func] across all 5 target
+/// architectures.
+mlir_intrinsics_self_check() -> int {
+  x_pop = mlir_ti_effective_lowering(0, 1023, true, 0, true);
+  x_pop_nodit = mlir_ti_effective_lowering(0, 1023, false, 0, true);
+  x_sqrt_cs = mlir_ti_effective_lowering(0, 1023, true, 7, true);
+  x_fma = mlir_ti_effective_lowering(0, 1023, true, 8, false);
+  a_aes = mlir_ti_effective_lowering(1, 1032192, true, 18, true);
+  s_softfp = mlir_ti_effective_lowering(2, 0, true, 7, false);
+  w_swiz = mlir_ti_effective_lowering(3, 1048576, true, 24, true);
+  r_pop = mlir_ti_effective_lowering(4, 4194304, true, 0, false);
+  bad = mlir_ti_effective_lowering(9, 0, true, 0, false);
+  ir_pop = mlir_emit_ti_func(0, 1023, true, 0, true);
+  ir_fma = mlir_emit_ti_func(0, 1023, true, 8, false);
+  ir_fb = mlir_emit_ti_func(0, 1023, true, 7, true);
+  exp_fma = "func.func @zed_ti_call(%a: f64, %b: f64, %c: f64) -> f64 "
+    ++ "{ %r = math.fma %a, %b, %c : f64; return %r : f64 }";
+  exp_fb = "func.func @zed_ti_call(%a: f64) -> f64 "
+    ++ "{ %r = func.call @zed_fallback(%a) : (f64) -> f64; return %r : f64 }";
+  ok = x_pop.valid
+    && x_pop.is_native
+    && x_pop.op_name == "llvm.ctpop.i64"
+    && x_pop_nodit.valid
+    && !x_pop_nodit.is_native
+    && x_sqrt_cs.valid
+    && !x_sqrt_cs.is_native
+    && x_fma.valid
+    && x_fma.is_native
+    && x_fma.op_name == "math.fma"
+    && a_aes.valid
+    && a_aes.is_native
+    && a_aes.op_name == "llvm.aarch64.crypto.aese"
+    && s_softfp.valid
+    && !s_softfp.is_native
+    && w_swiz.valid
+    && w_swiz.is_native
+    && w_swiz.op_name == "vector.swizzle.u8x16"
+    && r_pop.valid
+    && r_pop.is_native
+    && !bad.valid
+    && ir_pop != ""
+    && ir_fma == exp_fma
+    && ir_fb == exp_fb
+    && mlir_emit_ti_func(0, -1, true, 0, false) == "";
+  if ok then 1 else 0
+}

@@ -1,413 +1,239 @@
-// `zed::backend::wasm_simd::browser_zed0` (`zed/backend/wasm_simd/browser_zed0.zed`, `PortCaps = []`).
-// Browser Zed0 Compiler Bundle Builder emitting a compact core-Wasm MVP binary combining a
-// checked growing bump allocator (`zed_browser_alloc`/`free`/`handle_count`), Zed0 lexer
-// (`zed_zed0_lex_count`), and checked recursive-descent evaluator (`zed_zed0_eval_expr`).
+//! `zed::backend::wasm_simd::browser_zed0` (`zed/backend/wasm_simd/browser_zed0.zed`, `PortCaps = []`).
+//! Browser Zed0 Compiler Bundle Builder emitting a compact core-Wasm MVP binary combining a checked growing
+//! bump allocator (`zed_browser_alloc`/`free`/`handle_count`), Zed0 lexer (`zed_zed0_lex_count`), and checked
+//! recursive-descent evaluator (`zed_zed0_eval_expr`).
+
+local ws_z0_hex_nib(c: int) -> int = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 {
+  c - 87
+} else if c >= 65 && c <= 70 { c - 55 } else { 0 };
+
+local ws_z0_hex(s: Utf8String) -> Vec(int) {
+  bs = s.bytes();
+  pairs = bs.len div 2;
+  loop i {
+    initial .out: Vec(int) = [];
+    while i < pairs;
+    hi = ws_z0_hex_nib(bs[i * 2] else #outOfBounds -> 48);
+    lo = ws_z0_hex_nib(bs[i * 2 + 1] else #outOfBounds -> 48);
+    out' = out.push(hi * 16 + lo);
+  }.out
+}
 
 WS_ZED0_ABI_VERSION() -> int = 1;
+
 WS_ZED0_ERR_OK() -> int = 0;
+
 WS_ZED0_ERR_SYNTAX() -> int = 1;
+
 WS_ZED0_ERR_DIV_ZERO() -> int = 2;
+
 WS_ZED0_ERR_BOUNDS() -> int = 3;
+
 WS_ZED0_MAX_DEPTH() -> int = 64;
 
-ws_z0_push_uleb(buf: Vec(int), val: int) -> Vec(int) = {
-    local w = loop t {
-        initial rem = val;
-        initial out = buf;
-        initial done = false;
-        while !done && t < 12;
-        local b7 = rem mod 128;
-        local nxt = rem div 128;
-        local b = if nxt == 0 { b7 } else { b7 + 128 };
-        rem' = nxt;
-        out' = out.push(b);
-        done' = nxt == 0;
-    };
-    w.out
-};
+ws_z0_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
+  w = loop t {
+    initial rem = val;
+    initial .out = buf;
+    initial done = false;
+    while !done && t < 12;
+    b7 = rem mod 128;
+    nxt = rem div 128;
+    b = if nxt == 0 then b7 else b7 + 128;
+    rem' = nxt;
+    out' = out.push(b);
+    done' = nxt == 0;
+  };
+  w.out
+}
 
-ws_z0_push_sleb(buf: Vec(int), val: int) -> Vec(int) = {
-    local w = loop t {
-        initial rem = val;
-        initial out = buf;
-        initial done = false;
-        while !done && t < 12;
-        local b7 = rem mod 128;
-        local nxt = rem div 128;
-        local s = b7 >= 64;
-        local fin = (nxt == 0 && !s) || (nxt == -1 && s);
-        local b = if fin { b7 } else { b7 + 128 };
-        rem' = nxt;
-        out' = out.push(b);
-        done' = fin;
-    };
-    w.out
-};
+ws_z0_push_sleb(buf: Vec(int), val: int) -> Vec(int) {
+  w = loop t {
+    initial rem = val;
+    initial .out = buf;
+    initial done = false;
+    while !done && t < 12;
+    b7 = rem mod 128;
+    nxt = rem div 128;
+    s = b7 >= 64;
+    fin = nxt == 0 && !s || nxt == -1 && s;
+    b = if fin then b7 else b7 + 128;
+    rem' = nxt;
+    out' = out.push(b);
+    done' = fin;
+  };
+  w.out
+}
 
-ws_z0_append(dst: Vec(int), src: Vec(int)) -> Vec(int) = {
-    local n = src.len;
-    local w = loop t {
-        initial out = dst;
-        while t < n;
-        local b = src[t] else #outOfBounds -> 0;
-        out' = out.push(b);
-    };
-    w.out
-};
+ws_z0_append(dst: Vec(int), src: Vec(int)) -> Vec(int) {
+  n = src.len;
+  w = loop t {
+    initial .out = dst;
+    while t < n;
+    b = src[t] else #outOfBounds -> 0;
+    out' = out.push(b);
+  };
+  w.out
+}
 
-ws_z0_section(sec_id: int, payload: Vec(int)) -> Vec(int) =
-    ws_z0_append(ws_z0_push_uleb([sec_id], payload.len), payload);
+ws_z0_section(sec_id: int, payload: Vec(int)) -> Vec(int) = ws_z0_append(
+  ws_z0_push_uleb([sec_id], payload.len),
+  payload,
+);
 
-ws_z0_name(bytes: Vec(int)) -> Vec(int) =
-    ws_z0_append(ws_z0_push_uleb([], bytes.len), bytes);
+ws_z0_name(bytes: Vec(int)) -> Vec(int) = ws_z0_append(ws_z0_push_uleb([], bytes.len), bytes);
 
-/// Safe growing bump allocator (func 0): `alloc(len: i32) -> i32`, returning `-1` on invalid/OOM.
-/// Reserves an 8B LIVE header at `ptr - 8` (`0x5A454431`); `g0` starts at 1016 (first ptr = 1024).
-/// Globals: `g0=bump(1016), g1=live_handles(0), g2=pos(0), g3=end(0), g4=err(0), g5=depth(0)`.
-ws_z0_body_alloc() -> Vec(int) = {
-    local a0 = ws_z0_push_sleb([1, 3, 127, 32, 0, 65, 0, 72, 32, 0, 65], 1048576);
-    local a1 = ws_z0_append(a0, [
-        74, 114, 4, 64, 65, 127, 15, 11,
-        35, 0, 65, 8, 106, 34, 1, 32, 0, 106, 65, 7, 106, 65, 120, 113, 34, 2, 65
-    ]);
-    local a2 = ws_z0_push_sleb(a1, 1048576);
-    local a3 = ws_z0_append(a2, [
-        74, 4, 64, 65, 127, 15, 11,
-        63, 0, 65, 16, 116, 33, 3,
-        32, 2, 32, 3, 74, 4, 64,
-        32, 2, 32, 3, 107, 65
-    ]);
-    local a4 = ws_z0_push_sleb(a3, 65535);
-    local a5 = ws_z0_append(a4, [
-        106, 65, 16, 118, 64, 0, 65, 127, 70, 4, 64, 65, 127, 15, 11,
-        11,
-        32, 1, 65, 8, 107, 65
-    ]);
-    local a6 = ws_z0_push_sleb(a5, 1514488881);
-    ws_z0_append(a6, [
-        54, 2, 0,
-        32, 2, 36, 0,
-        35, 1, 65, 1, 106, 36, 1,
-        32, 1, 11
-    ])
-};
+/// Safe growing bump allocator (func 0): `alloc(len: i32) -> i32`, returning `-1` on invalid/OOM. Reserves an
+/// 8B LIVE header at `ptr - 8` (`0x5A454431`); `g0` starts at 1016 (first ptr = 1024). Globals:
+/// `g0=bump(1016), g1=live_handles(0), g2=pos(0), g3=end(0), g4=err(0), g5=depth(0)`.
+ws_z0_body_alloc() -> Vec(int) {
+  a0 = ws_z0_push_sleb([1, 3, 127, 32, 0, 65, 0, 72, 32, 0, 65], 1048576);
+  a1 = ws_z0_append(a0, ws_z0_hex("4a720440417f0f0b230041086a220120006a41076a417871220241"));
+  a2 = ws_z0_push_sleb(a1, 1048576);
+  a3 = ws_z0_append(a2, ws_z0_hex("4a0440417f0f0b3f004110742103200220034a0440200220036b41"));
+  a4 = ws_z0_push_sleb(a3, 65535);
+  a5 = ws_z0_append(a4, ws_z0_hex("6a4110764000417f460440417f0f0b0b200141086b41"));
+  a6 = ws_z0_push_sleb(a5, 1514488881);
+  ws_z0_append(a6, ws_z0_hex("36020020022400230141016a240120010b"))
+}
 
 /// Free (func 1): validates `ptr` & LIVE header `0x5A454431` once, decrements `g1` (no `g0` rewind).
-ws_z0_body_free() -> Vec(int) = {
-    local bf0 = ws_z0_push_sleb([
-        0,
-        32, 0, 65, 128, 8, 78, 32, 0, 35, 0, 76, 113,
-        32, 0, 65, 7, 113, 69, 113, 4, 64,
-        32, 0, 65, 8, 107, 40, 2, 0, 65
-    ], 1514488881);
-    ws_z0_append(bf0, [
-        70, 4, 64,
-        32, 0, 65, 8, 107, 65, 0, 54, 2, 0,
-        35, 1, 65, 1, 107, 36, 1,
-        11, 11, 35, 1, 11
-    ])
-};
+ws_z0_body_free() -> Vec(int) {
+  bf0 = ws_z0_push_sleb(
+    ws_z0_hex("0020004180084e200023004c71200041077145710440200041086b28020041"),
+    1514488881,
+  );
+  ws_z0_append(bf0, ws_z0_hex("460440200041086b4100360200230141016b24010b0b23010b"))
+}
 
 /// Internal `skip_ws` (func 5): advances `g2` past ASCII whitespace (`<= 32`) and `//...\n` comments.
-ws_z0_body_skip_ws() -> Vec(int) = [
-    1, 1, 127,
-    2, 64, 3, 64,
-    35, 2, 35, 3, 78, 13, 1,
-    35, 2, 45, 0, 0, 34, 0,
-    // whitespace <= 32 (space, tab, cr, lf)
-    65, 32, 76, 4, 64,
-    35, 2, 65, 1, 106, 36, 2, 12, 1,
-    11,
-    // line comment "//" (47, 47)
-    32, 0, 65, 47, 70, 4, 64,
-    35, 2, 65, 1, 106, 35, 3, 72, 4, 64,
-    35, 2, 65, 1, 106, 45, 0, 0, 65, 47, 70, 4, 64,
-    35, 2, 65, 2, 106, 36, 2,
-    2, 64, 3, 64,
-    35, 2, 35, 3, 78, 13, 1,
-    35, 2, 45, 0, 0, 65, 10, 70, 13, 1,
-    35, 2, 65, 1, 106, 36, 2, 12, 0,
-    11, 11, 12, 3,
-    11, 11, 11,
-    11, 11, 11
-];
+ws_z0_body_skip_ws() -> Vec(int) = ws_z0_hex(
+  "01017f02400340230223034e0d0123022d0000220041204c0440230241016a24020c010b"
+    ++ "2000412f460440230241016a2303480440230241016a2d0000412f460440230241026a24"
+    ++ "0202400340230223034e0d0123022d0000410a460d01230241016a24020c000b0b0c030b"
+    ++ "0b0b0b0b0b",
+);
 
-/// Zed0 lexer token counter (func 6): `zed_zed0_lex_count(ptr: i32, len: i32) -> i32`.
-/// Counts integer literals, identifiers, and core operators; returns `-1` on invalid/OOB input.
-ws_z0_body_lex_count() -> Vec(int) = [
-    1, 3, 127,
-    // Fail-closed bounds check (`ptr`/`len` in `0..=1 MiB` and `ptr + len <= mem_bytes`) -> `-1`.
-    32, 0, 65, 0, 72, 32, 1, 65, 0, 72, 114,
-    32, 0, 65, 128, 128, 192, 0, 74, 114,
-    32, 1, 65, 128, 128, 192, 0, 74, 114,
-    4, 64, 65, 127, 15, 11,
-    32, 0, 32, 1, 106, 34, 2, 63, 0, 65, 16, 116, 75, 4, 64, 65, 127, 15, 11,
-    32, 0, 36, 2, 32, 2, 36, 3,
-    // loop: skip_ws (call 5); if g2 >= g3 break
-    2, 64, 3, 64,
-    16, 5,
-    35, 2, 35, 3, 78, 13, 1,
-    35, 2, 45, 0, 0, 33, 4,
-    // digit '0'..'9' (48..57)
-    32, 4, 65, 48, 78, 32, 4, 65, 57, 76, 113, 4, 64,
-    2, 64, 3, 64,
-    35, 2, 35, 3, 78, 13, 1,
-    35, 2, 45, 0, 0, 34, 4, 65, 48, 72, 32, 4, 65, 57, 74, 114, 13, 1,
-    35, 2, 65, 1, 106, 36, 2, 12, 0,
-    11, 11,
-    32, 3, 65, 1, 106, 33, 3, 12, 1,
-    11,
-    // ident 'a'..'z' (97..122) | 'A'..'Z' (65..90) | '_' (95)
-    // Note: i32.const uses signed LEB128, so 64..=127 encode as 2 bytes [val | 0x80, 0].
-    32, 4, 65, 225, 0, 78, 32, 4, 65, 250, 0, 76, 113,
-    32, 4, 65, 193, 0, 78, 32, 4, 65, 218, 0, 76, 113, 114,
-    32, 4, 65, 223, 0, 70, 114, 4, 64,
-    2, 64, 3, 64,
-    35, 2, 35, 3, 78, 13, 1,
-    35, 2, 45, 0, 0, 34, 4,
-    65, 225, 0, 78, 32, 4, 65, 250, 0, 76, 113,
-    32, 4, 65, 193, 0, 78, 32, 4, 65, 218, 0, 76, 113, 114,
-    32, 4, 65, 48, 78, 32, 4, 65, 57, 76, 113, 114,
-    32, 4, 65, 223, 0, 70, 114, 69, 13, 1,
-    35, 2, 65, 1, 106, 36, 2, 12, 0,
-    11, 11,
-    32, 3, 65, 1, 106, 33, 3, 12, 1,
-    11,
-    // single-char operators: + - * / ( ) = ; , (43,45,42,47,40,41,61,59,44)
-    32, 4, 65, 40, 78, 32, 4, 65, 47, 76, 113,
-    32, 4, 65, 59, 70, 114, 32, 4, 65, 61, 70, 114, 4, 64,
-    35, 2, 65, 1, 106, 36, 2,
-    32, 3, 65, 1, 106, 33, 3, 12, 1,
-    11,
-    // unknown character -> fail closed -1
-    65, 127, 15,
-    11, 11,
-    32, 3, 11
-];
+/// Zed0 lexer token counter (func 6): `zed_zed0_lex_count(ptr: i32, len: i32) -> i32`. Counts integer
+/// literals, identifiers, and core operators; returns `-1` on invalid/OOB input.
+ws_z0_body_lex_count() -> Vec(int) = ws_z0_hex(
+  "01037f20004100482001410048722000418080c0004a722001418080c0004a720440417f"
+    ++ "0f0b200020016a22023f004110744b0440417f0f0b200024022002240302400340100523"
+    ++ "0223034e0d0123022d00002104200441304e200441394c71044002400340230223034e0d"
+    ++ "0123022d00002204413048200441394a720d01230241016a24020c000b0b200341016a21"
+    ++ "030c010b200441e1004e200441fa004c71200441c1004e200441da004c7172200441df00"
+    ++ "4672044002400340230223034e0d0123022d0000220441e1004e200441fa004c71200441"
+    ++ "c1004e200441da004c7172200441304e200441394c7172200441df004672450d01230241"
+    ++ "016a24020c000b0b200341016a21030c010b200441284e2004412f4c712004413b467220"
+    ++ "04413d46720440230241016a2402200341016a21030c010b417f0f0b0b20030b",
+);
 
 /// Recursive-descent parser & evaluator:
 /// - func 7 = `parse_expr() -> i64` (checked `+` / `-`, overflow sets `g4 = 3`)
 /// - func 8 = `parse_term() -> i64` (checked `*` and Euclidean `/` with div-by-zero & overflow checks)
 /// - func 9 = `parse_factor() -> i64` (checked unary `-`, `(expr)`, integer literal, depth limit 64).
-ws_z0_body_parse_expr() -> Vec(int) = [
-    2, 3, 126, 1, 127,
-    16, 8, 33, 0,
-    2, 64, 3, 64,
-    35, 4, 13, 1,
-    16, 5,
-    35, 2, 35, 3, 78, 13, 1,
-    35, 2, 45, 0, 0, 34, 3,
-    // '+' with signed overflow check: ((a ^ s) & (b ^ s)) < 0 -> g4 = 3
-    65, 43, 70, 4, 64,
-    35, 2, 65, 1, 106, 36, 2,
-    16, 8, 33, 1,
-    35, 4, 4, 64, 66, 0, 15, 11,
-    32, 0, 32, 1, 124, 33, 2,
-    32, 0, 32, 2, 133, 32, 1, 32, 2, 133, 131, 66, 0, 83,
-    4, 64, 65, 3, 36, 4, 66, 0, 15, 11,
-    32, 2, 33, 0, 12, 1,
-    11,
-    // '-' with signed overflow check: ((a ^ b) & (a ^ s)) < 0 -> g4 = 3
-    32, 3, 65, 45, 70, 4, 64,
-    35, 2, 65, 1, 106, 36, 2,
-    16, 8, 33, 1,
-    35, 4, 4, 64, 66, 0, 15, 11,
-    32, 0, 32, 1, 125, 33, 2,
-    32, 0, 32, 1, 133, 32, 0, 32, 2, 133, 131, 66, 0, 83,
-    4, 64, 65, 3, 36, 4, 66, 0, 15, 11,
-    32, 2, 33, 0, 12, 1,
-    11,
-    12, 1,
-    11, 11,
-    32, 0, 11
-];
+ws_z0_body_parse_expr() -> Vec(int) = ws_z0_hex(
+  "02037e017f100821000240034023040d011005230223034e0d0123022d00002203412b46"
+    ++ "0440230241016a2402100821012304044042000f0b200020017c21022000200285200120"
+    ++ "02858342005304404103240442000f0b200221000c010b2003412d460440230241016a24"
+    ++ "02100821012304044042000f0b200020017d210220002001852000200285834200530440"
+    ++ "4103240442000f0b200221000c010b0c010b0b20000b",
+);
 
-ws_z0_body_parse_term() -> Vec(int) = [
-    2, 4, 126, 1, 127,
-    16, 9, 33, 0,
-    2, 64, 3, 64,
-    35, 4, 13, 1,
-    16, 5,
-    35, 2, 35, 3, 78, 13, 1,
-    35, 2, 45, 0, 0, 34, 4,
-    // '*' with checked overflow (guards (-1, MIN) before p / a != b) -> g4 = 3
-    65, 42, 70, 4, 64,
-    35, 2, 65, 1, 106, 36, 2,
-    16, 9, 33, 1,
-    35, 4, 4, 64, 66, 0, 15, 11,
-    32, 0, 66, 127, 81, 32, 1, 66, 128, 128, 128, 128, 128, 128, 128, 128, 128, 127, 81, 113,
-    4, 64, 65, 3, 36, 4, 66, 0, 15, 11,
-    32, 0, 32, 1, 126, 33, 2,
-    32, 0, 66, 0, 82, 4, 64,
-    32, 2, 32, 0, 127, 32, 1, 82, 4, 64, 65, 3, 36, 4, 66, 0, 15, 11,
-    11,
-    32, 2, 33, 0, 12, 1,
-    11,
-    // '/' Euclidean division with div-by-zero (g4=2) and MIN / -1 (g4=3) guards
-    32, 4, 65, 47, 70, 4, 64,
-    35, 2, 65, 1, 106, 36, 2,
-    16, 9, 33, 1,
-    35, 4, 4, 64, 66, 0, 15, 11,
-    32, 1, 80, 4, 64, 65, 2, 36, 4, 66, 0, 15, 11,
-    32, 1, 66, 127, 81, 32, 0, 66, 128, 128, 128, 128, 128, 128, 128, 128, 128, 127, 81, 113,
-    4, 64, 65, 3, 36, 4, 66, 0, 15, 11,
-    32, 0, 32, 1, 127, 33, 2,
-    32, 0, 32, 1, 129, 33, 3,
-    32, 3, 66, 0, 83, 4, 64,
-    32, 1, 66, 0, 85, 4, 64,
-    32, 2, 66, 1, 125, 33, 2,
-    5,
-    32, 2, 66, 1, 124, 33, 2,
-    11, 11,
-    32, 2, 33, 0, 12, 1,
-    11,
-    12, 1,
-    11, 11,
-    32, 0, 11
-];
+ws_z0_body_parse_term() -> Vec(int) = ws_z0_hex(
+  "02047e017f100921000240034023040d011005230223034e0d0123022d00002204412a46"
+    ++ "0440230241016a2402100921012304044042000f0b2000427f5120014280808080808080"
+    ++ "80807f517104404103240442000f0b200020017e210220004200520440200220007f2001"
+    ++ "5204404103240442000f0b0b200221000c010b2004412f460440230241016a2402100921"
+    ++ "012304044042000f0b20015004404102240442000f0b2001427f51200042808080808080"
+    ++ "8080807f517104404103240442000f0b200020017f210220002001812103200342005304"
+    ++ "4020014200550440200242017d210205200242017c21020b0b200221000c010b0c010b0b"
+    ++ "20000b",
+);
 
-ws_z0_body_parse_factor() -> Vec(int) = {
-    local head = [
-        2, 2, 126, 2, 127,
-        // recursion depth guard (g5 >= 64 -> syntax error)
-        35, 5, 65, 192, 0, 78, 4, 64, 65, 1, 36, 4, 66, 0, 15, 11,
-        16, 5,
-        35, 2, 35, 3, 78, 4, 64, 65, 1, 36, 4, 66, 0, 15, 11,
-        35, 2, 45, 0, 0, 34, 2,
-        // unary '-' with INT64_MIN negation overflow guard -> g4 = 3
-        65, 45, 70, 4, 64,
-        35, 2, 65, 1, 106, 36, 2,
-        35, 5, 65, 1, 106, 36, 5,
-        16, 9, 33, 0,
-        35, 5, 65, 1, 107, 36, 5,
-        35, 4, 4, 64, 66, 0, 15, 11,
-        32, 0, 66, 128, 128, 128, 128, 128, 128, 128, 128, 128, 127, 81,
-        4, 64, 65, 3, 36, 4, 66, 0, 15, 11,
-        66, 0, 32, 0, 125, 15,
-        11,
-        // parenthesized '(' expr ')'
-        32, 2, 65, 40, 70, 4, 64,
-        35, 2, 65, 1, 106, 36, 2,
-        35, 5, 65, 1, 106, 36, 5,
-        16, 7, 33, 0,
-        35, 5, 65, 1, 107, 36, 5,
-        35, 4, 4, 64, 66, 0, 15, 11,
-        16, 5,
-        35, 2, 35, 3, 78, 4, 64, 65, 1, 36, 4, 66, 0, 15, 11,
-        35, 2, 45, 0, 0, 65, 41, 71, 4, 64, 65, 1, 36, 4, 66, 0, 15, 11,
-        35, 2, 65, 1, 106, 36, 2,
-        32, 0, 15,
-        11,
-        // integer literal '0'..'9' with checked accumulation (acc > MAX/10 || (acc == MAX/10 && d > 7))
-        32, 2, 65, 48, 72, 32, 2, 65, 57, 74, 114, 4, 64, 65, 1, 36, 4, 66, 0, 15, 11,
-        2, 64, 3, 64,
-        35, 2, 35, 3, 78, 13, 1,
-        35, 2, 45, 0, 0, 34, 3,
-        65, 48, 72, 32, 3, 65, 57, 74, 114, 13, 1,
-        32, 3, 65, 48, 107, 173, 33, 1,
-        32, 0, 66
-    ];
-    local c1 = ws_z0_push_sleb(head, 922337203685477580);
-    local c2 = ws_z0_push_sleb(ws_z0_append(c1, [85, 32, 0, 66]), 922337203685477580);
-    ws_z0_append(c2, [
-        81, 32, 1, 66, 7, 85, 113, 114,
-        4, 64, 65, 3, 36, 4, 66, 0, 15, 11,
-        32, 0, 66, 10, 126, 32, 1, 124, 33, 0,
-        35, 2, 65, 1, 106, 36, 2, 12, 0,
-        11, 11,
-        32, 0, 11
-    ])
-};
+ws_z0_body_parse_factor() -> Vec(int) {
+  head = ws_z0_hex(
+    "02027e027f230541c0004e04404101240442000f0b1005230223034e0440410124044200"
+      ++ "0f0b23022d00002202412d460440230241016a2402230541016a24051009210023054101"
+      ++ "6b24052304044042000f0b2000428080808080808080807f5104404103240442000f0b42"
+      ++ "0020007d0f0b20024128460440230241016a2402230541016a240510072100230541016b"
+      ++ "24052304044042000f0b1005230223034e04404101240442000f0b23022d000041294704"
+      ++ "404101240442000f0b230241016a240220000f0b2002413048200241394a720440410124"
+      ++ "0442000f0b02400340230223034e0d0123022d00002203413048200341394a720d012003"
+      ++ "41306bad2101200042",
+  );
+  c1 = ws_z0_push_sleb(head, 922337203685477580);
+  c2 = ws_z0_push_sleb(ws_z0_append(c1, [85, 32, 0, 66]), 922337203685477580);
+  ws_z0_append(
+    c2,
+    ws_z0_hex("512001420755717204404103240442000f0b2000420a7e20017c2100230241016a24020c" ++ "000b0b20000b"),
+  )
+}
 
 /// Exported evaluator entrypoint (func 10): `zed_zed0_eval_expr(ptr: i32, len: i32) -> i64`.
-ws_z0_body_eval_expr() -> Vec(int) = [
-    2, 1, 126, 1, 127,
-    65, 0, 36, 4, 65, 0, 36, 5,
-    32, 0, 65, 0, 72, 32, 1, 65, 0, 72, 114,
-    32, 0, 65, 128, 128, 192, 0, 74, 114,
-    32, 1, 65, 128, 128, 192, 0, 74, 114,
-    4, 64, 65, 3, 36, 4, 66, 0, 15, 11,
-    32, 0, 32, 1, 106, 34, 3, 63, 0, 65, 16, 116, 75, 4, 64, 65, 3, 36, 4, 66, 0, 15, 11,
-    32, 0, 36, 2, 32, 3, 36, 3,
-    16, 7, 33, 2,
-    16, 5,
-    35, 4, 69, 35, 2, 35, 3, 72, 113, 4, 64, 65, 1, 36, 4, 66, 0, 15, 11,
-    35, 4, 4, 64, 66, 0, 15, 11,
-    32, 2, 11
-];
+ws_z0_body_eval_expr() -> Vec(int) = ws_z0_hex(
+  "02017e017f410024044100240520004100482001410048722000418080c0004a72200141"
+    ++ "8080c0004a7204404103240442000f0b200020016a22033f004110744b04404103240442"
+    ++ "000f0b200024022003240310072102100523044523022303487104404101240442000f0b"
+    ++ "2304044042000f0b20020b",
+);
 
 /// Assemble the complete V8-instantiable Browser Zed0 Compiler Bundle Wasm binary.
-ws_emit_browser_zed0_bundle() -> Vec(int) = {
-    // Types: 0:(i32)->i32, 1:()->i32, 2:()->(), 3:(i32,i32)->i32, 4:()->i64, 5:(i32,i32)->i64
-    local sec_type = ws_z0_section(1, [
-        6,
-        96, 1, 127, 1, 127,
-        96, 0, 1, 127,
-        96, 0, 0,
-        96, 2, 127, 127, 1, 127,
-        96, 0, 1, 126,
-        96, 2, 127, 127, 1, 126
-    ]);
-    // 11 functions: 0=alloc, 1=free, 2=handles, 3=last_err, 4=abi_ver,
-    //   5=skip_ws, 6=lex_count, 7=parse_expr, 8=parse_term, 9=parse_factor, 10=eval_expr
-    local sec_func = ws_z0_section(3, [11, 0, 0, 1, 1, 1, 2, 3, 4, 4, 4, 5]);
-    local sec_mem = ws_z0_section(5, [1, 1, 1, 16]);
-    local sec_glob = ws_z0_section(6, [
-        6,
-        127, 1, 65, 248, 7, 11,
-        127, 1, 65, 0, 11,
-        127, 1, 65, 0, 11,
-        127, 1, 65, 0, 11,
-        127, 1, 65, 0, 11,
-        127, 1, 65, 0, 11
-    ]);
-    local e0 = ws_z0_append(ws_z0_name([109, 101, 109, 111, 114, 121]), [2, 0]);
-    local e1 = ws_z0_append(ws_z0_name([122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 97, 108, 108, 111, 99]), [0, 0]);
-    local e2 = ws_z0_append(ws_z0_name([122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 102, 114, 101, 101]), [0, 1]);
-    local e3 = ws_z0_append(ws_z0_name([122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 104, 97, 110, 100, 108, 101, 95, 99, 111, 117, 110, 116]), [0, 2]);
-    local e4 = ws_z0_append(ws_z0_name([122, 101, 100, 95, 122, 101, 100, 48, 95, 108, 97, 115, 116, 95, 101, 114, 114]), [0, 3]);
-    local e5 = ws_z0_append(ws_z0_name([122, 101, 100, 95, 122, 101, 100, 48, 95, 97, 98, 105, 95, 118, 101, 114, 115, 105, 111, 110]), [0, 4]);
-    local e6 = ws_z0_append(ws_z0_name([122, 101, 100, 95, 122, 101, 100, 48, 95, 108, 101, 120, 95, 99, 111, 117, 110, 116]), [0, 6]);
-    local e7 = ws_z0_append(ws_z0_name([122, 101, 100, 95, 122, 101, 100, 48, 95, 101, 118, 97, 108, 95, 101, 120, 112, 114]), [0, 10]);
-    local ex_a = ws_z0_append(ws_z0_append(ws_z0_append([8], e0), e1), ws_z0_append(e2, e3));
-    local ex_b = ws_z0_append(ws_z0_append(e4, e5), ws_z0_append(e6, e7));
-    local sec_exp = ws_z0_section(7, ws_z0_append(ex_a, ex_b));
+ws_emit_browser_zed0_bundle() -> Vec(int) {
+  // Types: 0:(i32)->i32, 1:()->i32, 2:()->(), 3:(i32,i32)->i32, 4:()->i64, 5:(i32,i32)->i64
+  sec_type = ws_z0_section(1, ws_z0_hex("0660017f017f6000017f60000060027f7f017f6000017e60027f7f017e"));
+  // 11 functions: 0=alloc, 1=free, 2=handles, 3=last_err, 4=abi_ver, 5=skip_ws, 6=lex_count, 7=parse_expr,
+  // 8=parse_term, 9=parse_factor, 10=eval_expr
+  sec_func = ws_z0_section(3, ws_z0_hex("0b0000010101020304040405"));
+  sec_mem = ws_z0_section(5, [1, 1, 1, 16]);
+  sec_glob = ws_z0_section(6, ws_z0_hex("067f0141f8070b7f0141000b7f0141000b7f0141000b7f0141000b7f0141000b"));
+  e0 = ws_z0_append(ws_z0_name([109, 101, 109, 111, 114, 121]), [2, 0]);
+  e1 = ws_z0_append(ws_z0_name(ws_z0_hex("7a65645f62726f777365725f616c6c6f63")), [0, 0]);
+  e2 = ws_z0_append(ws_z0_name(ws_z0_hex("7a65645f62726f777365725f66726565")), [0, 1]);
+  e3 = ws_z0_append(ws_z0_name(ws_z0_hex("7a65645f62726f777365725f68616e646c655f636f756e74")), [0, 2]);
+  e4 = ws_z0_append(ws_z0_name(ws_z0_hex("7a65645f7a6564305f6c6173745f657272")), [0, 3]);
+  e5 = ws_z0_append(ws_z0_name(ws_z0_hex("7a65645f7a6564305f6162695f76657273696f6e")), [0, 4]);
+  e6 = ws_z0_append(ws_z0_name(ws_z0_hex("7a65645f7a6564305f6c65785f636f756e74")), [0, 6]);
+  e7 = ws_z0_append(ws_z0_name(ws_z0_hex("7a65645f7a6564305f6576616c5f65787072")), [0, 10]);
+  ex_a = ws_z0_append(ws_z0_append(ws_z0_append([8], e0), e1), ws_z0_append(e2, e3));
+  ex_b = ws_z0_append(ws_z0_append(e4, e5), ws_z0_append(e6, e7));
+  sec_exp = ws_z0_section(7, ws_z0_append(ex_a, ex_b));
 
-    local f0 = ws_z0_body_alloc();
-    local f1 = ws_z0_body_free();
-    local f2 = [0, 35, 1, 11];
-    local f3 = [0, 35, 4, 11];
-    local f4 = [0, 65, WS_ZED0_ABI_VERSION(), 11];
-    local f5 = ws_z0_body_skip_ws();
-    local f6 = ws_z0_body_lex_count();
-    local f7 = ws_z0_body_parse_expr();
-    local f8 = ws_z0_body_parse_term();
-    local f9 = ws_z0_body_parse_factor();
-    local f10 = ws_z0_body_eval_expr();
+  f0 = ws_z0_body_alloc();
+  f1 = ws_z0_body_free();
+  f2 = [0, 35, 1, 11];
+  f3 = [0, 35, 4, 11];
+  f4 = [0, 65, WS_ZED0_ABI_VERSION(), 11];
+  f5 = ws_z0_body_skip_ws();
+  f6 = ws_z0_body_lex_count();
+  f7 = ws_z0_body_parse_expr();
+  f8 = ws_z0_body_parse_term();
+  f9 = ws_z0_body_parse_factor();
+  f10 = ws_z0_body_eval_expr();
 
-    local c0 = ws_z0_append(ws_z0_push_uleb([11], f0.len), f0);
-    local c1 = ws_z0_append(ws_z0_push_uleb(c0, f1.len), f1);
-    local c2 = ws_z0_append(ws_z0_push_uleb(c1, f2.len), f2);
-    local c3 = ws_z0_append(ws_z0_push_uleb(c2, f3.len), f3);
-    local c4 = ws_z0_append(ws_z0_push_uleb(c3, f4.len), f4);
-    local c5 = ws_z0_append(ws_z0_push_uleb(c4, f5.len), f5);
-    local c6 = ws_z0_append(ws_z0_push_uleb(c5, f6.len), f6);
-    local c7 = ws_z0_append(ws_z0_push_uleb(c6, f7.len), f7);
-    local c8 = ws_z0_append(ws_z0_push_uleb(c7, f8.len), f8);
-    local c9 = ws_z0_append(ws_z0_push_uleb(c8, f9.len), f9);
-    local c10 = ws_z0_append(ws_z0_push_uleb(c9, f10.len), f10);
-    local sec_code = ws_z0_section(10, c10);
+  c0 = ws_z0_append(ws_z0_push_uleb([11], f0.len), f0);
+  c1 = ws_z0_append(ws_z0_push_uleb(c0, f1.len), f1);
+  c2 = ws_z0_append(ws_z0_push_uleb(c1, f2.len), f2);
+  c3 = ws_z0_append(ws_z0_push_uleb(c2, f3.len), f3);
+  c4 = ws_z0_append(ws_z0_push_uleb(c3, f4.len), f4);
+  c5 = ws_z0_append(ws_z0_push_uleb(c4, f5.len), f5);
+  c6 = ws_z0_append(ws_z0_push_uleb(c5, f6.len), f6);
+  c7 = ws_z0_append(ws_z0_push_uleb(c6, f7.len), f7);
+  c8 = ws_z0_append(ws_z0_push_uleb(c7, f8.len), f8);
+  c9 = ws_z0_append(ws_z0_push_uleb(c8, f9.len), f9);
+  c10 = ws_z0_append(ws_z0_push_uleb(c9, f10.len), f10);
+  sec_code = ws_z0_section(10, c10);
 
-    local m0 = ws_z0_append([0, 97, 115, 109, 1, 0, 0, 0], sec_type);
-    local m1 = ws_z0_append(m0, sec_func);
-    local m2 = ws_z0_append(m1, sec_mem);
-    local m3 = ws_z0_append(m2, sec_glob);
-    local m4 = ws_z0_append(m3, sec_exp);
-    ws_z0_append(m4, sec_code)
-};
+  m0 = ws_z0_append([0, 97, 115, 109, 1, 0, 0, 0], sec_type);
+  m1 = ws_z0_append(m0, sec_func);
+  m2 = ws_z0_append(m1, sec_mem);
+  m3 = ws_z0_append(m2, sec_glob);
+  m4 = ws_z0_append(m3, sec_exp);
+  ws_z0_append(m4, sec_code)
+}
 
 /// Smoke-check bundle emission returning `bundle.len + WS_ZED0_ABI_VERSION()`.
-ws_browser_zed0_self_check() -> int = {
-    local b = ws_emit_browser_zed0_bundle();
-    b.len + WS_ZED0_ABI_VERSION()
-};
+ws_browser_zed0_self_check() -> int {
+  b = ws_emit_browser_zed0_bundle();
+  b.len + WS_ZED0_ABI_VERSION()
+}

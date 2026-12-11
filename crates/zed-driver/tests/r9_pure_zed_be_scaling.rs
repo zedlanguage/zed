@@ -15,7 +15,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, check_scaling,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 
@@ -38,7 +38,8 @@ struct CompiledUnitJit {
 
 impl CompiledUnitJit {
     fn compile_src(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_source(name, src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(!unit.has_errors(), "compile errors in `{name}`");
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;
         let cfg = JitConfig {
@@ -146,14 +147,14 @@ fn r9_pure_zed_be_pmu_scaling_and_negative_controls() -> TestRes {
         read_stripped("zed/backend/x64/elf64.zed")?,
         r#"
 x64_bench_full_elf(n: int) -> int {
-    local count = if n < 4 { 4 } else { n };
-    local ir = loop i {
+    count = if n < 4 then 4 else n;
+    ir = loop i {
         while i < count;
-        initial ops: Vec(int) = [];
-        initial a0: Vec(int) = [];
-        initial a1: Vec(int) = [];
-        initial imm: Vec(int) = [];
-        initial sec: Vec(int) = [];
+        initial .ops: Vec(int) = [];
+        initial .a0: Vec(int) = [];
+        initial .a1: Vec(int) = [];
+        initial .imm: Vec(int) = [];
+        initial .sec: Vec(int) = [];
         if i == 0 {
             ops' = ops.push(1); a0' = a0.push(0); a1' = a1.push(0); imm' = imm.push(0); sec' = sec.push(0);
         } else if i == 1 {
@@ -161,12 +162,12 @@ x64_bench_full_elf(n: int) -> int {
         } else if i + 1 == count {
             ops' = ops.push(10); a0' = a0.push(i - 1); a1' = a1.push(0); imm' = imm.push(0); sec' = sec.push(0);
         } else {
-            local op = 2 + (i mod 3);
+            op = 2 + (i mod 3);
             ops' = ops.push(op); a0' = a0.push(i - 1); a1' = a1.push(i mod 2); imm' = imm.push(0); sec' = sec.push(0);
         };
     };
-    local img = x64_compile_fn(ir.ops, ir.a0, ir.a1, ir.imm, ir.sec, false, 5);
-    local elf = x64_emit_elf64(img.code, [0], [img.code.len], img.reloc_offs, false);
+    img = x64_compile_fn(ir.ops, ir.a0, ir.a1, ir.imm, ir.sec, false, 5);
+    elf = x64_emit_elf64(img.code, [0], [img.code.len], img.reloc_offs, false);
     elf.len
 }
 main() -> int = x64_bench_full_elf(8);
@@ -179,14 +180,14 @@ main() -> int = x64_bench_full_elf(8);
         read_stripped("zed/backend/arm64/macho64.zed")?,
         r#"
 arm64_bench_full_macho(n: int) -> int {
-    local count = if n < 4 { 4 } else { n };
-    local ir = loop i {
+    count = if n < 4 then 4 else n;
+    ir = loop i {
         while i < count;
-        initial ops: Vec(int) = [];
-        initial a0: Vec(int) = [];
-        initial a1: Vec(int) = [];
-        initial imm: Vec(int) = [];
-        initial sec: Vec(int) = [];
+        initial .ops: Vec(int) = [];
+        initial .a0: Vec(int) = [];
+        initial .a1: Vec(int) = [];
+        initial .imm: Vec(int) = [];
+        initial .sec: Vec(int) = [];
         if i == 0 {
             ops' = ops.push(1); a0' = a0.push(0); a1' = a1.push(0); imm' = imm.push(0); sec' = sec.push(0);
         } else if i == 1 {
@@ -194,12 +195,12 @@ arm64_bench_full_macho(n: int) -> int {
         } else if i + 1 == count {
             ops' = ops.push(10); a0' = a0.push(i - 1); a1' = a1.push(0); imm' = imm.push(0); sec' = sec.push(0);
         } else {
-            local op = 2 + (i mod 3);
+            op = 2 + (i mod 3);
             ops' = ops.push(op); a0' = a0.push(i - 1); a1' = a1.push(i mod 2); imm' = imm.push(0); sec' = sec.push(0);
         };
     };
-    local img = arm64_compile_fn(ir.ops, ir.a0, ir.a1, ir.imm, ir.sec, false, 8);
-    local mo = arm64_emit_macho64(img.code, [0], img.reloc_offs, false);
+    img = arm64_compile_fn(ir.ops, ir.a0, ir.a1, ir.imm, ir.sec, false, 8);
+    mo = arm64_emit_macho64(img.code, [0], img.reloc_offs, false);
     mo.len
 }
 main() -> int = arm64_bench_full_macho(8);

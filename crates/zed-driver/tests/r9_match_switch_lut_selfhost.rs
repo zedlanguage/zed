@@ -30,15 +30,16 @@ use std::fs;
 use std::process::Command;
 
 use helpers::{
-    COMPILER_MS_FILES, STANDALONE_MS_FILES, TempDirGuard, TestRes, assert_4way_and_elf,
-    bytes_to_js_array, call_jit_byte_vec, compile_checked_unit, compile_unit_jit,
-    decode_and_run_arm64_switch, dump_rust_clif, link_match_switch_src, read_rel, repo_root,
-    run_jit_canonical, run_node_script, strip_main, verify_exec_trace_order_proved,
-    verify_zed_file_hygiene,
+    COMPILER_MS_FILES, STANDALONE_MS_FILES, TempDirGuard, TestRes, assert_4way_and_elf_with_mode,
+    bytes_to_js_array, call_jit_byte_vec, call_jit_byte_vec_args, compile_checked_unit,
+    compile_checked_unit_with_mode, compile_unit_jit, decode_and_run_arm64_switch,
+    detect_external_mode, dump_rust_clif, link_match_switch_src, read_rel, repo_root,
+    run_jit_canonical, run_jit_canonical_with_mode, run_node_script, strip_main,
+    verify_exec_trace_order_proved_with_mode, verify_zed_file_hygiene,
 };
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_codegen::inspect_elf_summary;
-use zed_driver::{DiagFormat, PackageConfig, compile_workspace_file};
+use zed_driver::{DiagFormat, PackageConfig, SyntaxMode, compile_workspace_file};
 use zed_intern::Interner;
 use zed_resolve::parse_manifest;
 use zed_rt::RtContext;
@@ -59,8 +60,13 @@ fn selfhost_switch_files_hygiene_manifest_uniform_check_and_trace_order() -> Tes
         manifest.grants.is_empty(),
         "zed.manifest must hold PortCaps = []"
     );
+    let ws_mode = detect_external_mode(&read_rel("zed/compiler/match_switch.zed")?);
+    let pkg_cfg = PackageConfig {
+        syntax_mode: ws_mode,
+        ..PackageConfig::default()
+    };
     for rel in COMPILER_MS_FILES {
-        let cw = compile_workspace_file(&repo_root().join(rel), PackageConfig::default())?;
+        let cw = compile_workspace_file(&repo_root().join(rel), pkg_cfg)?;
         assert!(
             !cw.has_errors() && cw.diagnostics.warning_count() == 0,
             "{rel} workspace errors/warnings:\n{}",
@@ -83,13 +89,19 @@ fn selfhost_switch_files_hygiene_manifest_uniform_check_and_trace_order() -> Tes
         ),
     ] {
         let src = read_rel(rel)?;
+        let mode = if rel.starts_with("zed/backend/") {
+            SyntaxMode::DotAssign
+        } else {
+            detect_external_mode(&src)
+        };
+        let check_cfg = if mode == SyntaxMode::DotAssign {
+            CheckConfig::DOT_ASSIGN
+        } else {
+            CheckConfig::UNIFORM_BLOCKS
+        };
         let mut interner = Interner::new();
-        let (pc, rc, tc) = check_module_source_with_config(
-            FileId(0),
-            &src,
-            &mut interner,
-            CheckConfig::UNIFORM_BLOCKS,
-        );
+        let (pc, rc, tc) =
+            check_module_source_with_config(FileId(0), &src, &mut interner, check_cfg);
         assert!(
             pc.errors.is_empty() && rc.errors.is_empty() && tc.diags.is_empty(),
             "{rel} check failed: {:?} {:?} {:?}",
@@ -97,13 +109,18 @@ fn selfhost_switch_files_hygiene_manifest_uniform_check_and_trace_order() -> Tes
             rc.errors,
             tc.diags
         );
-        verify_exec_trace_order_proved(rel, &format!("{src}\n\nmain() -> int = {check_fn}();\n"))?;
+        verify_exec_trace_order_proved_with_mode(
+            rel,
+            &format!("{src}\n\nmain() -> int = {check_fn}();\n"),
+            mode,
+        )?;
     }
     let linked = format!(
         "{}\n\nmain() -> int = ms_self_check();\n",
         link_match_switch_src()?
     );
-    verify_exec_trace_order_proved("match_switch_ws", &linked)
+    let linked_mode = detect_external_mode(&linked);
+    verify_exec_trace_order_proved_with_mode("match_switch_ws", &linked, linked_mode)
 }
 
 // --- Test 2: Exact Rust-vs-Zed Strategy & 98-Arm `diag_ascii_byte` Differential Parity ---
@@ -146,16 +163,22 @@ fn rust_vs_zed_exact_strategy_and_diag_ascii_byte_256_parity() -> TestRes {
     // 2. Verify pure-Zed `zed/compiler/match_switch.zed` produces exact 4-block Utf8Str `.rodata` LUT
     //    and bit-identical bytes across ALL 0..=255 + (-1, -1000, 1000, i64::MAX).
     let ms_src = link_match_switch_src()?;
+    let ms_mode = detect_external_mode(&ms_src);
+    let (lp, dot) = if ms_mode == SyntaxMode::DotAssign {
+        ("", ".")
+    } else {
+        ("local ", "")
+    };
     let probe = format!(
         "{ms_src}\n\n\
          main() -> (int, int, int, int, [int]) = {{\n\
-             local p = ms_compile_switch(ms_build_diag_ascii_input(false));\n\
-             local out = loop i {{\n\
+             {lp}p = ms_compile_switch(ms_build_diag_ascii_input(false));\n\
+             {lp}out = loop i {{\n\
                  while i < 256;\n\
-                 initial acc: [int] = [];\n\
+                 initial {dot}acc: [int] = [];\n\
                  acc' = acc.push(ms_diag_ascii_byte_at(p, i));\n\
              }}.acc;\n\
-             local extra = out\n\
+             {lp}extra = out\n\
                  .push(ms_diag_ascii_byte_at(p, -1))\n\
                  .push(ms_diag_ascii_byte_at(p, -1000))\n\
                  .push(ms_diag_ascii_byte_at(p, 1000))\n\
@@ -171,26 +194,29 @@ fn rust_vs_zed_exact_strategy_and_diag_ascii_byte_256_parity() -> TestRes {
         "tuple:(int:0,int:2,int:4,int:118,array:[{}])",
         want_bytes.join(",")
     );
-    assert_eq!(run_jit_canonical("diag_ascii_256_zed", &probe)?, want_canon);
+    assert_eq!(
+        run_jit_canonical_with_mode("diag_ascii_256_zed", &probe, ms_mode)?,
+        want_canon
+    );
 
     // 3. Cross-check all 5 strategies + boxed `BoxedWord16` + non-uniform RC + range folding +
     //    sparse 512-arm binary search + boxed `Unknown` tag guard across workspace & bootstrap mirrors!
     let strat_probe = format!(
         "{ms_src}\n\n\
          main() -> (int, int, int, int, int, int, int, int, int, int) = {{\n\
-             local p_scal = ms_bench_plan_dense_lut(16);\n\
-             local p_mix = ms_compile_switch(ms_mk_input(0, true, false, false, true,\n\
+             {lp}p_scal = ms_bench_plan_dense_lut(16);\n\
+             {lp}p_mix = ms_compile_switch(ms_mk_input(0, true, false, false, true,\n\
                  [ms_mk_pat(0, 0, 0, 0), ms_mk_pat(0, 1, 1, 1), ms_mk_pat(0, 2, 2, 2), ms_mk_pat(0, 3, 3, 3)],\n\
                  [ms_mk_arm(0, true, 0, 2, 42, 0, 0, 7), ms_mk_arm(1, true, 1, 1, 1, 0, 0, 7),\n\
                   ms_mk_arm(2, true, 2, 4, 9, 0, 0, 7), ms_mk_arm(3, true, 0, 2, 99, 0, 0, 7)],\n\
                  ms_mk_arm(-1, true, 2, 4, 0, 0, 0, 7), []));\n\
-             local p_nonuni = ms_compile_switch(ms_mk_input(0, false, false, false, false,\n\
+             {lp}p_nonuni = ms_compile_switch(ms_mk_input(0, false, false, false, false,\n\
                  [ms_mk_pat(0, 0, 0, 0), ms_mk_pat(0, 1, 1, 1), ms_mk_pat(0, 2, 2, 2), ms_mk_pat(0, 3, 3, 3)],\n\
                  [ms_mk_arm(0, true, 0, 2, 10, 0, 0, 1), ms_mk_arm(1, true, 0, 2, 20, 0, 0, 2),\n\
                   ms_mk_arm(2, true, 0, 2, 30, 0, 0, 1), ms_mk_arm(3, true, 0, 2, 40, 0, 0, 1)],\n\
                  ms_mk_arm(-1, true, 0, 2, -1, 0, 0, 1), []));\n\
-             local p_bs512 = ms_bench_plan_sparse_bsearch(512);\n\
-             local p_sec = ms_compile_switch(ms_bench_build_dense_lut_input(8) with {{ secret_scrut = true }});\n\
+             {lp}p_bs512 = ms_bench_plan_sparse_bsearch(512);\n\
+             {lp}p_sec = ms_compile_switch(ms_bench_build_dense_lut_input(8) with {{ secret_scrut = true }});\n\
              (p_scal.strategy, p_mix.strategy, p_mix.lut_kind,\n\
               ms_query_lut_tag_o1(p_mix, 2, 1), ms_query_lut_o1(p_mix, 1, 0),\n\
               p_nonuni.strategy, p_bs512.strategy, ms_query_bsearch_ologk(p_bs512, 2, 51100000),\n\
@@ -198,7 +224,7 @@ fn rust_vs_zed_exact_strategy_and_diag_ascii_byte_256_parity() -> TestRes {
          }};\n"
     );
     assert_eq!(
-        run_jit_canonical("strat_matrix_zed", &strat_probe)?,
+        run_jit_canonical_with_mode("strat_matrix_zed", &strat_probe, ms_mode)?,
         "tuple:(int:0,int:0,int:1,int:1,int:0,int:1,int:2,int:511,int:4,int:5)"
     );
     Ok(())
@@ -243,17 +269,17 @@ fn x64_switch_emit_objdump_and_live_hardware_execution() -> TestRes {
     let elf_src = read_rel("zed/backend/x64/elf64.zed")?;
     let driver = r#"
 emit_switch_elf64() -> [int] = {
-    local f0 = x64_emit_rodata_lut_fn(10, [100, 200, 300, 400, 500, 600], -7, 2);
-    local f1 = x64_emit_jump_table_fn(0, [10, 20, 30], [0, 1, -1, 2], -5, -1);
-    local bs_k = loop i { while i < 32; initial o: [int] = []; o' = o.push(i * 100000); }.o;
-    local bs_v = loop i { while i < 32; initial o: [int] = []; o' = o.push(i * 5 + 2); }.o;
-    local f2 = x64_emit_bsearch_fn(bs_k, bs_v, -1, -1);
-    local f3 = x64_emit_cryptosafe_ct_fn([0, 1, 2, 3], [11, 22, 33, 44], -9, 2);
-    local cat = loop i { while i < f1.len; initial o = f0; o' = o.push(f1[i] else #outOfBounds -> 0); }.o;
-    local o2 = cat.len;
-    local cat2 = loop i { while i < f2.len; initial o = cat; o' = o.push(f2[i] else #outOfBounds -> 0); }.o;
-    local o3 = cat2.len;
-    local all = loop i { while i < f3.len; initial o = cat2; o' = o.push(f3[i] else #outOfBounds -> 0); }.o;
+    f0 = x64_emit_rodata_lut_fn(10, [100, 200, 300, 400, 500, 600], -7, 2);
+    f1 = x64_emit_jump_table_fn(0, [10, 20, 30], [0, 1, -1, 2], -5, -1);
+    bs_k = loop i { while i < 32; initial .o: [int] = []; o' = o.push(i * 100000); }.o;
+    bs_v = loop i { while i < 32; initial .o: [int] = []; o' = o.push(i * 5 + 2); }.o;
+    f2 = x64_emit_bsearch_fn(bs_k, bs_v, -1, -1);
+    f3 = x64_emit_cryptosafe_ct_fn([0, 1, 2, 3], [11, 22, 33, 44], -9, 2);
+    cat = loop i { while i < f1.len; initial .o = f0; o' = o.push(f1[i] else #outOfBounds -> 0); }.o;
+    o2 = cat.len;
+    cat2 = loop i { while i < f2.len; initial .o = cat; o' = o.push(f2[i] else #outOfBounds -> 0); }.o;
+    o3 = cat2.len;
+    all = loop i { while i < f3.len; initial .o = cat2; o' = o.push(f3[i] else #outOfBounds -> 0); }.o;
     x64_emit_elf64(all, [0, f0.len, o2, o3], [f0.len, f1.len, f2.len, f3.len], [], false)
 };
 main() -> int = emit_switch_elf64().len;
@@ -323,8 +349,8 @@ fn arm64_switch_emit_word_decode_and_execution() -> TestRes {
 emit_a64_lut() -> [int] = arm64_emit_rodata_lut_fn(10, [100, 200, 300, 400], -7, 2);
 emit_a64_jt() -> [int] = arm64_emit_jump_table_fn(0, [10, 20, 30], [0, 1, -1, 2], -5, 2);
 emit_a64_bs() -> [int] = {
-    local ks = loop i { while i < 32; initial o: [int] = []; o' = o.push(i * 100000); }.o;
-    local vs = loop i { while i < 32; initial o: [int] = []; o' = o.push(i * 5 + 2); }.o;
+    ks = loop i { while i < 32; initial .o: [int] = []; o' = o.push(i * 100000); }.o;
+    vs = loop i { while i < 32; initial .o: [int] = []; o' = o.push(i * 5 + 2); }.o;
     arm64_emit_bsearch_fn(ks, vs, -1, -1)
 };
 emit_a64_ct() -> [int] = arm64_emit_cryptosafe_ct_fn([0, 1, 2, 3], [11, 22, 33, 44], -9, 2);
@@ -434,30 +460,66 @@ console.log('V8_WASM_SWITCH_BR_TABLE_ALL_PASS');
 #[test]
 fn wasm_switch_br_table_and_rodata_lut_live_v8_execution() -> TestRes {
     let ms_src = link_match_switch_src()?;
+    let ms_mode = detect_external_mode(&ms_src);
     let wasm_src = read_rel("zed/backend/wasm/switch_br_table.zed")?;
-    let driver = r#"
-emit_wasm_diag_str_lut() -> [int] = {
-    local p = ms_compile_switch(ms_build_diag_ascii_input(false));
-    wasm_emit_rodata_lut_module(p.lo, p.lut_u64, p.lut_str_blob, p.default_desc, -1)
-};
+    let plan_driver = r#"
+diag_plan_lo() -> int = ms_compile_switch(ms_build_diag_ascii_input(false)).lo;
+diag_plan_u64() -> [int] = ms_compile_switch(ms_build_diag_ascii_input(false)).lut_u64;
+diag_plan_blob() -> [int] = ms_compile_switch(ms_build_diag_ascii_input(false)).lut_str_blob;
+diag_plan_def() -> int = ms_compile_switch(ms_build_diag_ascii_input(false)).default_desc;
+main() -> int = ms_self_check();
+"#;
+    let plan_unit = compile_checked_unit_with_mode(
+        "wasm_switch_v8_plan",
+        &format!("{ms_src}\n\n{plan_driver}"),
+        ms_mode,
+    )?;
+    let plan_jit = compile_unit_jit(&plan_unit)?;
+    let wasm_driver = r#"
+emit_wasm_diag_str_lut(lo: int, u64s: [int], blob: [int], def_desc: int) -> [int] =
+    wasm_emit_rodata_lut_module(lo, u64s, blob, def_desc, -1);
 emit_wasm_boxed_lut() -> [int] = wasm_emit_rodata_lut_module(10, [100, 200, 300, 400], [], -7, 2);
 emit_wasm_br_table() -> [int] = wasm_emit_br_table_module(0, [10, 20, 30], [0, 1, -1, 2], -5, 2);
 emit_wasm_bsearch() -> [int] = {
-    local ks = loop i { while i < 64; initial o: [int] = []; o' = o.push(i * 100000); }.o;
-    local vs = loop i { while i < 64; initial o: [int] = []; o' = o.push(i * 5 + 2); }.o;
+    ks = loop i { while i < 64; initial .o: [int] = []; o' = o.push(i * 100000); }.o;
+    vs = loop i { while i < 64; initial .o: [int] = []; o' = o.push(i * 5 + 2); }.o;
     wasm_emit_bsearch_module(ks, vs, -1, -1)
 };
 emit_wasm_ct() -> [int] = wasm_emit_cryptosafe_select_module([0, 1, 2, 3], [11, 22, 33, 44], -9, 2);
 main() -> int = wasm_switch_self_check();
 "#;
-    let unit = compile_checked_unit(
-        "wasm_switch_v8",
-        &format!("{ms_src}\n\n{wasm_src}\n\n{driver}"),
-    )?;
+    let unit = compile_checked_unit("wasm_switch_v8", &format!("{wasm_src}\n\n{wasm_driver}"))?;
     let jit = compile_unit_jit(&unit)?;
     let mut ctx = RtContext::default();
 
-    let diag_w = call_jit_byte_vec(&unit, &jit, &mut ctx, "emit_wasm_diag_str_lut")?;
+    let sym_lo = plan_unit.interner.get("diag_plan_lo").ok_or("missing lo")?;
+    let sym_u64 = plan_unit
+        .interner
+        .get("diag_plan_u64")
+        .ok_or("missing u64")?;
+    let sym_blob = plan_unit
+        .interner
+        .get("diag_plan_blob")
+        .ok_or("missing blob")?;
+    let sym_def = plan_unit
+        .interner
+        .get("diag_plan_def")
+        .ok_or("missing def")?;
+    let w_lo = plan_jit.call_by_name_owned(sym_lo, &mut ctx, &[])?;
+    let w_u64 = plan_jit.call_by_name_owned(sym_u64, &mut ctx, &[])?;
+    let w_blob = plan_jit.call_by_name_owned(sym_blob, &mut ctx, &[])?;
+    let w_def = plan_jit.call_by_name_owned(sym_def, &mut ctx, &[])?;
+    let diag_w = call_jit_byte_vec_args(
+        &unit,
+        &jit,
+        &mut ctx,
+        "emit_wasm_diag_str_lut",
+        &[&w_lo, &w_u64, &w_blob, &w_def],
+    )?;
+    for w in [w_lo, w_u64, w_blob, w_def] {
+        ctx.heap.release(w).map_err(|e| format!("{e:?}"))?;
+    }
+    assert_eq!(ctx.heap.live_objects(), 0, "leaked diag plan words");
     let lut_w = call_jit_byte_vec(&unit, &jit, &mut ctx, "emit_wasm_boxed_lut")?;
     let bt_w = call_jit_byte_vec(&unit, &jit, &mut ctx, "emit_wasm_br_table")?;
     let bs_w = call_jit_byte_vec(&unit, &jit, &mut ctx, "emit_wasm_bsearch")?;
@@ -494,10 +556,12 @@ main() -> int = wasm_switch_self_check();
 #[test]
 fn selfhost_switch_4way_parity_elf_audit_and_negative_controls() -> TestRes {
     let ms_src = link_match_switch_src()?;
-    assert_4way_and_elf(
+    let ms_mode = detect_external_mode(&ms_src);
+    assert_4way_and_elf_with_mode(
         "r9_ms_ws_4way",
         &format!("{ms_src}\n\nmain() -> int = ms_self_check();\n"),
         "int:1",
+        ms_mode,
     )?;
     for (tag, rel, fn_name) in [
         (
@@ -522,38 +586,49 @@ fn selfhost_switch_4way_parity_elf_audit_and_negative_controls() -> TestRes {
         ),
     ] {
         let src = read_rel(rel)?;
-        assert_4way_and_elf(
+        let mode = if rel.starts_with("zed/backend/") {
+            SyntaxMode::DotAssign
+        } else {
+            detect_external_mode(&src)
+        };
+        assert_4way_and_elf_with_mode(
             tag,
             &format!("{src}\n\nmain() -> int = {fn_name}();\n"),
             "int:1",
+            mode,
         )?;
     }
 
     // Fail-closed planner & backend negative controls (overflow, wide range, OOB, unsorted keys).
+    let lp = if ms_mode == SyntaxMode::DotAssign {
+        ""
+    } else {
+        "local "
+    };
     let neg_probe = format!(
         "{ms_src}\n\n\
          main() -> (int, int, int, int, int, int, int, int) = {{\n\
-             local base = ms_bench_build_dense_lut_input(4);\n\
-             local i64_min = -9223372036854775807 - 1;\n\
-             local i64_max = 9223372036854775807;\n\
-             local e1 = ms_compile_switch(base with {{ patterns = [ms_mk_pat(9, 0, 0, 0)] }}).err_code;\n\
-             local e2 = ms_compile_switch(base with {{ patterns = [ms_mk_pat(2, 0, 5, 5)] }}).err_code;\n\
-             local e3 = ms_compile_switch(base with {{ patterns = [ms_mk_pat(1, 0, i64_min, i64_max)] }}).err_code;\n\
-             local e5 = ms_compile_switch(base with {{ patterns = [ms_mk_pat(0, 99, 0, 0)] }}).err_code;\n\
-             local e6 = ms_compile_switch(ms_mk_input(0, false, false, false, true,\n\
+             {lp}base = ms_bench_build_dense_lut_input(4);\n\
+             {lp}i64_min = -9223372036854775807 - 1;\n\
+             {lp}i64_max = 9223372036854775807;\n\
+             {lp}e1 = ms_compile_switch(base with {{ patterns = [ms_mk_pat(9, 0, 0, 0)] }}).err_code;\n\
+             {lp}e2 = ms_compile_switch(base with {{ patterns = [ms_mk_pat(2, 0, 5, 5)] }}).err_code;\n\
+             {lp}e3 = ms_compile_switch(base with {{ patterns = [ms_mk_pat(1, 0, i64_min, i64_max)] }}).err_code;\n\
+             {lp}e5 = ms_compile_switch(base with {{ patterns = [ms_mk_pat(0, 99, 0, 0)] }}).err_code;\n\
+             {lp}e6 = ms_compile_switch(ms_mk_input(0, false, false, false, true,\n\
                  [ms_mk_pat(0, 0, 0, 0), ms_mk_pat(0, 0, 1, 1), ms_mk_pat(0, 0, 2, 2)],\n\
                  [ms_mk_arm(0, true, 4, 0, 0, 0, 99, 0)],\n\
                  ms_mk_arm(-1, true, 4, 0, 0, 0, 1, 0), [65])).err_code;\n\
-             local e7 = ms_compile_switch(base with {{ scrut_kind = 9 }}).err_code;\n\
-             local e8 = ms_compile_switch(base with {{ patterns = [] }}).err_code;\n\
-             local uns = ms_compile_switch(base with {{\n\
+             {lp}e7 = ms_compile_switch(base with {{ scrut_kind = 9 }}).err_code;\n\
+             {lp}e8 = ms_compile_switch(base with {{ patterns = [] }}).err_code;\n\
+             {lp}uns = ms_compile_switch(base with {{\n\
                  patterns = [ms_mk_pat(0, 2, 100000, 100000), ms_mk_pat(0, 1, 0, 0), ms_mk_pat(0, 3, 100000, 100000)]\n\
              }});\n\
              (e1, e2, e3, e5, e6, e7, e8, ms_query_scan(uns, 2, 100000))\n\
          }};\n"
     );
     assert_eq!(
-        run_jit_canonical("ms_neg_controls", &neg_probe)?,
+        run_jit_canonical_with_mode("ms_neg_controls", &neg_probe, ms_mode)?,
         "tuple:(int:1,int:2,int:3,int:5,int:6,int:7,int:8,int:2)"
     );
     Ok(())
@@ -564,22 +639,34 @@ fn selfhost_switch_4way_parity_elf_audit_and_negative_controls() -> TestRes {
 #[test]
 fn selfhost_edge_cases_and_bootstrap_strategy_parity() -> TestRes {
     let ms_src = link_match_switch_src()?;
+    let ms_mode = detect_external_mode(&ms_src);
     let bs_src = read_rel("zed/bootstrap_full/compiler/match_switch.zed")?;
+    let bs_mode = detect_external_mode(&bs_src);
+    let lp_ms = if ms_mode == SyntaxMode::DotAssign {
+        ""
+    } else {
+        "local "
+    };
+    let lp_bs = if bs_mode == SyntaxMode::DotAssign {
+        ""
+    } else {
+        "local "
+    };
 
     // Negative base `-2..=3`, `i64::MAX - 3..=i64::MAX`, and `i64::MIN..<i64::MIN` empty range.
     let ws_edge = format!(
         "{ms_src}\n\n\
          main() -> (int, int, int, int, int, int, int) = {{\n\
-             local base = ms_bench_build_dense_lut_input(4);\n\
-             local imin = -9223372036854775807 - 1;\n\
-             local imax = 9223372036854775807;\n\
-             local neg_p = ms_compile_switch(base with {{\n\
+             {lp_ms}base = ms_bench_build_dense_lut_input(4);\n\
+             {lp_ms}imin = -9223372036854775807 - 1;\n\
+             {lp_ms}imax = 9223372036854775807;\n\
+             {lp_ms}neg_p = ms_compile_switch(base with {{\n\
                  patterns = [ms_mk_pat(1, 0, -2, 0), ms_mk_pat(1, 1, 1, 3)],\n\
              }});\n\
-             local hi_p = ms_compile_switch(base with {{\n\
+             {lp_ms}hi_p = ms_compile_switch(base with {{\n\
                  patterns = [ms_mk_pat(1, 0, imax - 3, imax)],\n\
              }});\n\
-             local min_empty = ms_compile_switch(base with {{\n\
+             {lp_ms}min_empty = ms_compile_switch(base with {{\n\
                  patterns = [ms_mk_pat(2, 0, imin, imin)],\n\
              }});\n\
              (neg_p.strategy, neg_p.lo, ms_query_lut_o1(neg_p, 2, -2),\n\
@@ -588,7 +675,7 @@ fn selfhost_edge_cases_and_bootstrap_strategy_parity() -> TestRes {
          }};\n"
     );
     assert_eq!(
-        run_jit_canonical("ms_ws_edges", &ws_edge)?,
+        run_jit_canonical_with_mode("ms_ws_edges", &ws_edge, ms_mode)?,
         "tuple:(int:0,int:-2,int:3,int:10,int:0,int:3,int:2)"
     );
 
@@ -600,9 +687,9 @@ fn selfhost_edge_cases_and_bootstrap_strategy_parity() -> TestRes {
              val_payload: pay, str_off: 0, str_len: 0, rc_sig: 0,\n\
          );\n\
          main() -> (int, int, int, int, int, int, int, int, int) = {{\n\
-             local imin = -9223372036854775807 - 1;\n\
-             local imax = 9223372036854775807;\n\
-             local base = BsMsInput(\n\
+             {lp_bs}imin = -9223372036854775807 - 1;\n\
+             {lp_bs}imax = 9223372036854775807;\n\
+             {lp_bs}base = BsMsInput(\n\
                  scrut_kind: 0, scrut_boxed: false, cryptosafe: false, secret_scrut: false,\n\
                  out_boxed: false,\n\
                  patterns: [BsMsPat(kind: 1, arm_idx: 0, lo: -2, hi: 0),\n\
@@ -610,26 +697,26 @@ fn selfhost_edge_cases_and_bootstrap_strategy_parity() -> TestRes {
                  arms: [mk_barm(0, true, 7), mk_barm(1, true, 14)],\n\
                  default_arm: mk_barm(-1, true, -1), str_blob: [],\n\
              );\n\
-             local p0 = bs_plan_switch(base);\n\
-             local p1 = bs_plan_switch(base with {{ arms = [mk_barm(0, false, 7), mk_barm(1, true, 14)] }});\n\
-             local p2 = bs_plan_switch(base with {{\n\
+             {lp_bs}p0 = bs_plan_switch(base);\n\
+             {lp_bs}p1 = bs_plan_switch(base with {{ arms = [mk_barm(0, false, 7), mk_barm(1, true, 14)] }});\n\
+             {lp_bs}p2 = bs_plan_switch(base with {{\n\
                  patterns = [BsMsPat(kind: 0, arm_idx: 0, lo: 0, hi: 0),\n\
                              BsMsPat(kind: 0, arm_idx: 1, lo: 10000, hi: 10000),\n\
                              BsMsPat(kind: 0, arm_idx: 0, lo: 20000, hi: 20000),\n\
                              BsMsPat(kind: 0, arm_idx: 1, lo: 30000, hi: 30000),\n\
                              BsMsPat(kind: 0, arm_idx: 0, lo: 40000, hi: 40000)],\n\
              }});\n\
-             local p3 = bs_plan_switch(base with {{ patterns = [BsMsPat(kind: 0, arm_idx: 0, lo: 0, hi: 0)] }});\n\
-             local p4 = bs_plan_switch(base with {{ secret_scrut = true }});\n\
-             local hi = bs_plan_switch(base with {{ patterns = [BsMsPat(kind: 1, arm_idx: 0, lo: imax - 3, hi: imax)] }});\n\
-             local em = bs_plan_switch(base with {{ patterns = [BsMsPat(kind: 2, arm_idx: 0, lo: imin, hi: imin)] }});\n\
+             {lp_bs}p3 = bs_plan_switch(base with {{ patterns = [BsMsPat(kind: 0, arm_idx: 0, lo: 0, hi: 0)] }});\n\
+             {lp_bs}p4 = bs_plan_switch(base with {{ secret_scrut = true }});\n\
+             {lp_bs}hi = bs_plan_switch(base with {{ patterns = [BsMsPat(kind: 1, arm_idx: 0, lo: imax - 3, hi: imax)] }});\n\
+             {lp_bs}em = bs_plan_switch(base with {{ patterns = [BsMsPat(kind: 2, arm_idx: 0, lo: imin, hi: imin)] }});\n\
              (p0.strategy, p1.strategy, p2.strategy, p3.strategy, p4.strategy,\n\
               bs_eval_lut_o1(p0, 2, -2), bs_eval_bsearch(p2, 2, 30000),\n\
               bs_eval_lut_o1(hi, 2, imax), em.err_code)\n\
          }};\n"
     );
     assert_eq!(
-        run_jit_canonical("ms_bs_edges", &bs_edge)?,
+        run_jit_canonical_with_mode("ms_bs_edges", &bs_edge, bs_mode)?,
         "tuple:(int:0,int:1,int:2,int:3,int:4,int:7,int:1,int:7,int:2)"
     );
     Ok(())
@@ -645,16 +732,16 @@ fn selfhost_backends_fail_closed_negative_controls() -> TestRes {
     let probe = format!(
         "{x64_src}\n\n{arm_src}\n\n{wasm_src}\n\n\
          main() -> (int, int, int, int, int, int, int, int, int, int) = {{\n\
-             local x_tag = x64_emit_rodata_lut_fn(0, [1, 2, 3], -1, -2).len;\n\
-             local x_jt  = x64_emit_jump_table_fn(0, [10], [0, 5], -1, -1).len;\n\
-             local x_bs  = x64_emit_bsearch_fn([5, 2, 9], [1, 2, 3], -1, -1).len;\n\
-             local a_tag = arm64_emit_rodata_lut_fn(0, [1, 2, 3], -1, -2).len;\n\
-             local a_jt  = arm64_emit_jump_table_fn(0, [10], [0, -2], -1, -1).len;\n\
-             local a_bs  = arm64_emit_bsearch_fn([10, 10], [1, 2], -1, -1).len;\n\
-             local w_tag = wasm_emit_rodata_lut_module(0, [1, 2, 3], [], -1, -2).len;\n\
-             local w_str = wasm_emit_rodata_lut_module(0, [99], [65, 66], 0, -1).len;\n\
-             local w_byt = wasm_emit_rodata_lut_module(0, [1], [256], 0, -1).len;\n\
-             local w_bs  = wasm_emit_bsearch_module([9, 3], [1, 2], -1, -1).len;\n\
+             x_tag = x64_emit_rodata_lut_fn(0, [1, 2, 3], -1, -2).len;\n\
+             x_jt  = x64_emit_jump_table_fn(0, [10], [0, 5], -1, -1).len;\n\
+             x_bs  = x64_emit_bsearch_fn([5, 2, 9], [1, 2, 3], -1, -1).len;\n\
+             a_tag = arm64_emit_rodata_lut_fn(0, [1, 2, 3], -1, -2).len;\n\
+             a_jt  = arm64_emit_jump_table_fn(0, [10], [0, -2], -1, -1).len;\n\
+             a_bs  = arm64_emit_bsearch_fn([10, 10], [1, 2], -1, -1).len;\n\
+             w_tag = wasm_emit_rodata_lut_module(0, [1, 2, 3], [], -1, -2).len;\n\
+             w_str = wasm_emit_rodata_lut_module(0, [99], [65, 66], 0, -1).len;\n\
+             w_byt = wasm_emit_rodata_lut_module(0, [1], [256], 0, -1).len;\n\
+             w_bs  = wasm_emit_bsearch_module([9, 3], [1, 2], -1, -1).len;\n\
              (x_tag, x_jt, x_bs, a_tag, a_jt, a_bs, w_tag, w_str, w_byt, w_bs)\n\
          }};\n"
     );

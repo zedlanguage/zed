@@ -1,466 +1,332 @@
-// `zed::backend::mcu::cordic` (`zed/backend/mcu/cordic.zed`, `PortCaps = []`).
-// Deterministic integer-only shift-add CORDIC transcendental engine (`sin/cos`, `atan2/hypot`,
-// `sinh/cosh`, `exp`, `sqrt`, `ln`) with zero FPU/division/heap allocation, fixed iteration
-// counts, and Q40 guard precision achieving <= 1 ULP vs IEEE-754 f64 across Q1.30 and Q16.16.
+//! `zed::backend::mcu::cordic` (`zed/backend/mcu/cordic.zed`, `PortCaps = []`). Deterministic integer-only
+//! shift-add CORDIC transcendental engine (`sin/cos`, `atan2/hypot`, `sinh/cosh`, `exp`, `sqrt`, `ln`) with
+//! zero FPU/division/heap allocation, fixed iteration counts, and Q40 guard precision achieving <= 1 ULP vs
+//! IEEE-754 f64 across Q1.30 and Q16.16.
 
 // --- Error Codes (aligned with `targets.zed`) ---
 cordic_err_ok() -> int = 0;
+
 cordic_err_overflow() -> int = 13;
+
 cordic_err_domain() -> int = 15;
 
 // --- Internal Q40 Constants (`1.0 = 2^40 = 1099511627776`) ---
 cordic_one_q40() -> int = 1099511627776;
+
 cordic_half_q40() -> int = 549755813888;
+
 cordic_quarter_q40() -> int = 274877906944;
+
 cordic_k_circ_q40() -> int = 667681663043;
+
 cordic_inv_k_hyp_q40() -> int = 1327657066511;
+
 cordic_pi_q40() -> int = 3454217652358;
+
 cordic_half_pi_q40() -> int = 1727108826179;
+
 cordic_two_pi_q40() -> int = 6908435304715;
+
 cordic_ln2_q40() -> int = 762123384786;
 
 /// Dual-output CORDIC result (e.g. `(sin, cos)`, `(atan2, hypot)`, or `(sinh, cosh)`).
-struct CordicPair {
-    ok: bool,
-    err: int,
-    first: int,
-    second: int,
-}
+struct CordicPair { ok: bool, err: int, first: int, second: int }
 
 /// Single-output CORDIC result carrying `err == 0` on success or overflow/domain error codes.
-struct CordicScalar {
-    ok: bool,
-    err: int,
-    value: int,
-}
+struct CordicScalar { ok: bool, err: int, value: int }
 
 /// Exact unbiased ties-to-even arithmetic right shift (zero allocation).
-cordic_round_shift(acc: int, s: int) -> int =
-    if s <= 0 {
-        shl(acc, -s)
-    } else {
-        local sh = if s > 62 { 62 } else { s };
-        local bias = shl(1, sh - 1) - 1;
-        local lsb = bitAnd(shr(acc, sh), 1);
-        shr(acc + bias + lsb, sh)
-    };
+cordic_round_shift(acc: int, s: int) -> int = if s <= 0 { shl(acc, -s) } else {
+  sh = if s > 62 then 62 else s;
+  bias = shl(1, sh - 1) - 1;
+  lsb = bitAnd(shr(acc, sh), 1);
+  shr(acc + bias + lsb, sh)
+};
 
 /// Exact unboxed i64-safe Q40 * Q40 -> Q40 multiply via 20-bit limbs (ties-to-even, 0 alloc).
-cordic_mul_q40(a: int, b: int) -> int = {
-    local neg = (a < 0 && b > 0) || (a > 0 && b < 0);
-    local ua = abs(a);
-    local ub = abs(b);
-    local a_hi = shr(ua, 20);
-    local a_lo = bitAnd(ua, 1048575);
-    local b_hi = shr(ub, 20);
-    local b_lo = bitAnd(ub, 1048575);
-    local p_hi = a_hi * b_hi;
-    local p_mid = a_hi * b_lo + a_lo * b_hi;
-    local p_lo = a_lo * b_lo;
-    local mid_plus = p_mid + shr(p_lo, 20);
-    local rem = shl(bitAnd(mid_plus, 1048575), 20) + bitAnd(p_lo, 1048575);
-    local q0 = p_hi + shr(mid_plus, 20);
-    local half = 549755813888;
-    local q = if rem > half || (rem == half && bitAnd(q0, 1) == 1) {
-        q0 + 1
-    } else {
-        q0
-    };
-    if neg { -q } else { q }
-};
+cordic_mul_q40(a: int, b: int) -> int {
+  neg = a < 0 && b > 0 || a > 0 && b < 0;
+  ua = abs(a);
+  ub = abs(b);
+  a_hi = shr(ua, 20);
+  a_lo = bitAnd(ua, 1048575);
+  b_hi = shr(ub, 20);
+  b_lo = bitAnd(ub, 1048575);
+  p_hi = a_hi * b_hi;
+  p_mid = a_hi * b_lo + a_lo * b_hi;
+  p_lo = a_lo * b_lo;
+  mid_plus = p_mid + shr(p_lo, 20);
+  rem = shl(bitAnd(mid_plus, 1048575), 20) + bitAnd(p_lo, 1048575);
+  q0 = p_hi + shr(mid_plus, 20);
+  half = 549755813888;
+  q = if rem > half || rem == half && bitAnd(q0, 1) == 1 then q0 + 1 else q0;
+  if neg then -q else q
+}
 
-/// Exact Q40 lookup for `atan(2^-i)` (`i = 0..37`, zero heap allocation).
-/// For `i >= 14`, `round(atan(2^-i) * 2^40) == 2^(40 - i)` identically.
-cordic_atan_q40(i: int) -> int =
-    if i >= 14 {
-        if i <= 40 { shl(1, 40 - i) } else { 0 }
-    } else if i < 7 {
-        if i < 3 {
-            if i == 0 {
-                863554413089
-            } else if i == 1 {
-                509785937287
-            } else {
-                269356888665
-            }
-        } else if i < 5 {
-            if i == 3 { 136729762476 } else { 68630207382 }
-        } else {
-            if i == 5 { 34348560106 } else { 17178471287 }
-        }
-    } else if i < 11 {
-        if i < 9 {
-            if i == 7 { 8589759836 } else { 4294945451 }
-        } else {
-            if i == 9 { 2147480917 } else { 1073741483 }
-        }
-    } else {
-        if i == 11 {
-            536870869
-        } else if i == 12 {
-            268435451
-        } else {
-            134217727
-        }
-    };
+/// Exact Q40 lookup for `atan(2^-i)` (`i = 0..37`, zero heap allocation). For `i >= 14`,
+/// `round(atan(2^-i) * 2^40) == 2^(40 - i)` identically.
+cordic_atan_q40(i: int) -> int = if i >= 14 { if i <= 40 then shl(1, 40 - i) else 0 } else if i < 7 {
+  if i < 3 { if i == 0 then 863554413089 else if i == 1 then 509785937287 else 269356888665 } else if i < 5 {
+    if i == 3 then 136729762476 else 68630207382
+  } else { if i == 5 then 34348560106 else 17178471287 }
+} else if i < 11 {
+  if i < 9 { if i == 7 then 8589759836 else 4294945451 } else { if i == 9 then 2147480917 else 1073741483 }
+} else { if i == 11 then 536870869 else if i == 12 then 268435451 else 134217727 };
 
-/// Exact Q40 lookup for `atanh(2^-i)` (`i = 1..37`, zero heap allocation).
-/// For `i >= 14`, `round(atanh(2^-i) * 2^40) == 2^(40 - i)` identically.
-cordic_atanh_q40(i: int) -> int =
-    if i >= 14 {
-        if i <= 40 { shl(1, 40 - i) } else { 0 }
-    } else if i < 7 {
-        if i < 4 {
-            if i == 1 {
-                603968492904
-            } else if i == 2 {
-                280829356548
-            } else {
-                138161568061
-            }
-        } else {
-            if i == 4 {
-                68809165523
-            } else if i == 5 {
-                34370929737
-            } else {
-                17181267490
-            }
-        }
-    } else if i < 11 {
-        if i < 9 {
-            if i == 7 { 8590109361 } else { 4294989142 }
-        } else {
-            if i == 9 { 2147486379 } else { 1073742165 }
-        }
-    } else {
-        if i == 11 {
-            536870955
-        } else if i == 12 {
-            268435461
-        } else {
-            134217729
-        }
-    };
+/// Exact Q40 lookup for `atanh(2^-i)` (`i = 1..37`, zero heap allocation). For `i >= 14`,
+/// `round(atanh(2^-i) * 2^40) == 2^(40 - i)` identically.
+cordic_atanh_q40(i: int) -> int = if i >= 14 { if i <= 40 then shl(1, 40 - i) else 0 } else if i < 7 {
+  if i < 4 { if i == 1 then 603968492904 else if i == 2 then 280829356548 else 138161568061 } else {
+    if i == 4 then 68809165523 else if i == 5 then 34370929737 else 17181267490
+  }
+} else if i < 11 {
+  if i < 9 { if i == 7 then 8590109361 else 4294989142 } else { if i == 9 then 2147486379 else 1073742165 }
+} else { if i == 11 then 536870955 else if i == 12 then 268435461 else 134217729 };
 
-/// Hyperbolic step schedule (`step = 0..38`), repeating `i = 4` and `i = 13` (3k+1 rule)
-/// so the hyperbolic CORDIC convergence theorem holds across the full domain.
-cordic_hyp_shift(step: int) -> int[0..] = {
-    local raw = if step < 0 {
-        1
-    } else if step <= 3 {
-        step + 1
-    } else if step == 4 {
-        4
-    } else if step <= 13 {
-        step
-    } else if step == 14 {
-        13
-    } else {
-        step - 1
-    };
-    if raw < 0 { 0 } else { raw }
-};
+/// Hyperbolic step schedule (`step = 0..38`), repeating `i = 4` and `i = 13` (3k+1 rule) so the hyperbolic
+/// CORDIC convergence theorem holds across the full domain.
+cordic_hyp_shift(step: int) -> int[0..] {
+  raw = if step < 0 then 1 else if step <= 3 then step + 1 else if step == 4 then 4 else if step
+    <= 13 then step else if step == 14 then 13 else step - 1;
+  if raw < 0 then 0 else raw
+}
 
 // --- 1. Circular Rotation Mode: `sin` & `cos` ---
 /// Circular rotation mode returning `(sin(z_in), cos(z_in))` in Q40 after `[-pi/2, pi/2]` reduction.
-cordic_sin_cos_q40(z_in: int) -> CordicPair = {
-    local k = (z_in + cordic_pi_q40()) div 6908435304715;
-    local z0 = z_in - k * cordic_two_pi_q40();
-    local flip = z0 > cordic_half_pi_q40() || z0 < -cordic_half_pi_q40();
-    local z_red = if z0 > cordic_half_pi_q40() {
-        z0 - cordic_pi_q40()
-    } else if z0 < -cordic_half_pi_q40() {
-        z0 + cordic_pi_q40()
-    } else {
-        z0
-    };
-    local st = loop i {
-        while i < 38;
-        initial x = cordic_k_circ_q40();
-        initial y = 0;
-        initial z = z_red;
-        local d = if z >= 0 { 1 } else { -1 };
-        local dx = shr(y, i);
-        local dy = shr(x, i);
-        x' = x - d * dx;
-        y' = y + d * dy;
-        z' = z - d * cordic_atan_q40(i);
-    };
-    local sn = if flip { -st.y } else { st.y };
-    local cs = if flip { -st.x } else { st.x };
-    CordicPair(ok: true, err: cordic_err_ok(), first: sn, second: cs)
-};
+cordic_sin_cos_q40(z_in: int) -> CordicPair {
+  k = (z_in + cordic_pi_q40()) div 6908435304715;
+  z0 = z_in - k * cordic_two_pi_q40();
+  flip = z0 > cordic_half_pi_q40() || z0 < -cordic_half_pi_q40();
+  z_red = if z0 > cordic_half_pi_q40() then z0 - cordic_pi_q40() else if z0 < -cordic_half_pi_q40() then z0
+    + cordic_pi_q40() else z0;
+  st = loop i {
+    while i < 38;
+    initial .x = cordic_k_circ_q40();
+    initial .y = 0;
+    initial z = z_red;
+    d = if z >= 0 then 1 else -1;
+    dx = shr(y, i);
+    dy = shr(x, i);
+    x' = x - d * dx;
+    y' = y + d * dy;
+    z' = z - d * cordic_atan_q40(i);
+  };
+  sn = if flip then -st.y else st.y;
+  cs = if flip then -st.x else st.x;
+  CordicPair(ok: true, err: cordic_err_ok(), first: sn, second: cs)
+}
 
-cordic_sin_cos_q30(angle_q30: int) -> CordicPair = {
-    local r = cordic_sin_cos_q40(shl(angle_q30, 10));
-    CordicPair(
-        ok: true,
-        err: cordic_err_ok(),
-        first: cordic_round_shift(r.first, 10),
-        second: cordic_round_shift(r.second, 10),
-    )
-};
+cordic_sin_cos_q30(angle_q30: int) -> CordicPair {
+  r = cordic_sin_cos_q40(shl(angle_q30, 10));
+  CordicPair(
+    ok: true,
+    err: cordic_err_ok(),
+    first: cordic_round_shift(r.first, 10),
+    second: cordic_round_shift(r.second, 10),
+  )
+}
 
-cordic_sin_cos_q16(angle_q16: int) -> CordicPair = {
-    local r = cordic_sin_cos_q40(shl(angle_q16, 24));
-    CordicPair(
-        ok: true,
-        err: cordic_err_ok(),
-        first: cordic_round_shift(r.first, 24),
-        second: cordic_round_shift(r.second, 24),
-    )
-};
+cordic_sin_cos_q16(angle_q16: int) -> CordicPair {
+  r = cordic_sin_cos_q40(shl(angle_q16, 24));
+  CordicPair(
+    ok: true,
+    err: cordic_err_ok(),
+    first: cordic_round_shift(r.first, 24),
+    second: cordic_round_shift(r.second, 24),
+  )
+}
 
 // --- 2. Circular Vectoring Mode: `atan2` & `hypot` ---
-/// Circular vectoring mode returning `(atan2(y_in, x_in), hypot(x_in, y_in))` in Q40.
-/// Pre-rotates left-half-plane inputs (`x_in < 0`) by +/-pi/2 into the right half-plane.
-cordic_atan2_hypot_q40(y_in: int, x_in: int) -> CordicPair =
-    if x_in == 0 && y_in == 0 {
-        CordicPair(ok: true, err: cordic_err_ok(), first: 0, second: 0)
-    } else {
-        local x0 = if x_in < 0 {
-            if y_in >= 0 { y_in } else { -y_in }
-        } else {
-            x_in
-        };
-        local y0 = if x_in < 0 {
-            if y_in >= 0 { -x_in } else { x_in }
-        } else {
-            y_in
-        };
-        local z0 = if x_in < 0 {
-            if y_in >= 0 { cordic_half_pi_q40() } else { -cordic_half_pi_q40() }
-        } else {
-            0
-        };
-        local st = loop i {
-            while i < 38;
-            initial x = x0;
-            initial y = y0;
-            initial z = z0;
-            local d = if y < 0 { 1 } else { -1 };
-            local dx = shr(y, i);
-            local dy = shr(x, i);
-            x' = x - d * dx;
-            y' = y + d * dy;
-            z' = z - d * cordic_atan_q40(i);
-        };
-        local hyp = cordic_mul_q40(st.x, cordic_k_circ_q40());
-        CordicPair(ok: true, err: cordic_err_ok(), first: st.z, second: hyp)
-    };
-
-cordic_atan2_hypot_q30(y_q30: int, x_q30: int) -> CordicPair = {
-    local r = cordic_atan2_hypot_q40(shl(y_q30, 10), shl(x_q30, 10));
-    CordicPair(
-        ok: true,
-        err: cordic_err_ok(),
-        first: cordic_round_shift(r.first, 10),
-        second: cordic_round_shift(r.second, 10),
-    )
+/// Circular vectoring mode returning `(atan2(y_in, x_in), hypot(x_in, y_in))` in Q40. Pre-rotates
+/// left-half-plane inputs (`x_in < 0`) by +/-pi/2 into the right half-plane.
+cordic_atan2_hypot_q40(y_in: int, x_in: int) -> CordicPair = if x_in == 0 && y_in == 0 {
+  CordicPair(ok: true, err: cordic_err_ok(), first: 0, second: 0)
+} else {
+  x0 = if x_in < 0 { if y_in >= 0 then y_in else -y_in } else { x_in };
+  y0 = if x_in < 0 { if y_in >= 0 then -x_in else x_in } else { y_in };
+  z0 = if x_in < 0 { if y_in >= 0 then cordic_half_pi_q40() else -cordic_half_pi_q40() } else { 0 };
+  st = loop i {
+    while i < 38;
+    initial .x = x0;
+    initial y = y0;
+    initial .z = z0;
+    d = if y < 0 then 1 else -1;
+    dx = shr(y, i);
+    dy = shr(x, i);
+    x' = x - d * dx;
+    y' = y + d * dy;
+    z' = z - d * cordic_atan_q40(i);
+  };
+  hyp = cordic_mul_q40(st.x, cordic_k_circ_q40());
+  CordicPair(ok: true, err: cordic_err_ok(), first: st.z, second: hyp)
 };
 
-cordic_atan2_hypot_q16(y_q16: int, x_q16: int) -> CordicPair = {
-    local r = cordic_atan2_hypot_q40(shl(y_q16, 24), shl(x_q16, 24));
-    CordicPair(
-        ok: true,
-        err: cordic_err_ok(),
-        first: cordic_round_shift(r.first, 24),
-        second: cordic_round_shift(r.second, 24),
-    )
-};
+cordic_atan2_hypot_q30(y_q30: int, x_q30: int) -> CordicPair {
+  r = cordic_atan2_hypot_q40(shl(y_q30, 10), shl(x_q30, 10));
+  CordicPair(
+    ok: true,
+    err: cordic_err_ok(),
+    first: cordic_round_shift(r.first, 10),
+    second: cordic_round_shift(r.second, 10),
+  )
+}
+
+cordic_atan2_hypot_q16(y_q16: int, x_q16: int) -> CordicPair {
+  r = cordic_atan2_hypot_q40(shl(y_q16, 24), shl(x_q16, 24));
+  CordicPair(
+    ok: true,
+    err: cordic_err_ok(),
+    first: cordic_round_shift(r.first, 24),
+    second: cordic_round_shift(r.second, 24),
+  )
+}
 
 // --- 3. Hyperbolic Rotation Mode: `sinh`, `cosh`, and Range-Reduced `exp` ---
 /// Hyperbolic rotation mode returning `(sinh(z_in), cosh(z_in))` in Q40.
-cordic_hyp_rot_q40(z_in: int) -> CordicPair = {
-    local st = loop step {
-        while step < 39;
-        initial x = cordic_inv_k_hyp_q40();
-        initial y = 0;
-        initial z = z_in;
-        local sh = cordic_hyp_shift(step);
-        local d = if z >= 0 { 1 } else { -1 };
-        local dx = shr(y, sh);
-        local dy = shr(x, sh);
-        x' = x + d * dx;
-        y' = y + d * dy;
-        z' = z - d * cordic_atanh_q40(sh);
-    };
-    CordicPair(ok: true, err: cordic_err_ok(), first: st.y, second: st.x)
-};
+cordic_hyp_rot_q40(z_in: int) -> CordicPair {
+  st = loop step {
+    while step < 39;
+    initial .x = cordic_inv_k_hyp_q40();
+    initial .y = 0;
+    initial z = z_in;
+    sh = cordic_hyp_shift(step);
+    d = if z >= 0 then 1 else -1;
+    dx = shr(y, sh);
+    dy = shr(x, sh);
+    x' = x + d * dx;
+    y' = y + d * dy;
+    z' = z - d * cordic_atanh_q40(sh);
+  };
+  CordicPair(ok: true, err: cordic_err_ok(), first: st.y, second: st.x)
+}
 
-cordic_sinh_cosh_q30(x_q30: int) -> CordicPair =
-    if abs(x_q30) > 1073741824 {
-        CordicPair(ok: false, err: cordic_err_domain(), first: 0, second: 0)
-    } else {
-        local r = cordic_hyp_rot_q40(shl(x_q30, 10));
-        CordicPair(
-            ok: true,
-            err: cordic_err_ok(),
-            first: cordic_round_shift(r.first, 10),
-            second: cordic_round_shift(r.second, 10),
-        )
-    };
+cordic_sinh_cosh_q30(x_q30: int) -> CordicPair = if abs(x_q30) > 1073741824 {
+  CordicPair(ok: false, err: cordic_err_domain(), first: 0, second: 0)
+} else {
+  r = cordic_hyp_rot_q40(shl(x_q30, 10));
+  CordicPair(
+    ok: true,
+    err: cordic_err_ok(),
+    first: cordic_round_shift(r.first, 10),
+    second: cordic_round_shift(r.second, 10),
+  )
+};
 
 /// Range-reduced `exp(x_q40) = 2^k * (sinh(r) + cosh(r))` where `r = x - k * ln(2)`.
-cordic_exp_scaled(x_q40: int, out_shift: int, max_out: int) -> CordicScalar = {
-    local k = (x_q40 + shr(cordic_ln2_q40(), 1)) div 762123384786;
-    if k > 20 {
-        CordicScalar(ok: false, err: cordic_err_overflow(), value: 0)
-    } else if k < -42 {
-        CordicScalar(ok: true, err: cordic_err_ok(), value: 0)
-    } else {
-        local r = x_q40 - k * cordic_ln2_q40();
-        local hc = cordic_hyp_rot_q40(r);
-        local er_q40 = hc.first + hc.second;
-        local total_rshift = out_shift - k;
-        local val = cordic_round_shift(er_q40, total_rshift);
-        if val > max_out {
-            CordicScalar(ok: false, err: cordic_err_overflow(), value: 0)
-        } else {
-            CordicScalar(ok: true, err: cordic_err_ok(), value: val)
-        }
-    }
-};
+cordic_exp_scaled(x_q40: int, out_shift: int, max_out: int) -> CordicScalar {
+  k = (x_q40 + shr(cordic_ln2_q40(), 1)) div 762123384786;
+  if k > 20 { CordicScalar(ok: false, err: cordic_err_overflow(), value: 0) } else if k < -42 {
+    CordicScalar(ok: true, err: cordic_err_ok(), value: 0)
+  } else {
+    r = x_q40 - k * cordic_ln2_q40();
+    hc = cordic_hyp_rot_q40(r);
+    er_q40 = hc.first + hc.second;
+    total_rshift = out_shift - k;
+    val = cordic_round_shift(er_q40, total_rshift);
+    if val > max_out then CordicScalar(ok: false, err: cordic_err_overflow(), value: 0) else CordicScalar(
+      ok: true,
+      err: cordic_err_ok(),
+      value: val,
+    )
+  }
+}
 
-cordic_exp_q30(x_q30: int) -> CordicScalar =
-    cordic_exp_scaled(shl(x_q30, 10), 10, 2147483647);
+cordic_exp_q30(x_q30: int) -> CordicScalar = cordic_exp_scaled(shl(x_q30, 10), 10, 2147483647);
 
-cordic_exp_q16(x_q16: int) -> CordicScalar =
-    cordic_exp_scaled(shl(x_q16, 24), 24, 2147483647);
+cordic_exp_q16(x_q16: int) -> CordicScalar = cordic_exp_scaled(shl(x_q16, 24), 24, 2147483647);
 
 // --- 4. Hyperbolic Vectoring Mode: `sqrt` and `ln` ---
-/// Hyperbolic vectoring `sqrt` via `x = m + 1/4, y = m - 1/4` (`sqrt(x^2 - y^2) = sqrt(m)`),
-/// scaling `m` by powers of 4 into `[1/4, 1)` and rescaling the root by `2^k`.
-cordic_sqrt_scaled(x_raw: int, in_shift: int[0..]) -> CordicScalar =
-    if x_raw < 0 {
-        CordicScalar(ok: false, err: cordic_err_domain(), value: 0)
-    } else if x_raw == 0 {
-        CordicScalar(ok: true, err: cordic_err_ok(), value: 0)
-    } else {
-        local norm = loop step {
-            while step < 20;
-            initial m = shl(x_raw, in_shift);
-            initial k = 0;
-            local ge_one = m >= cordic_one_q40();
-            local lt_qtr = m < cordic_quarter_q40();
-            m' = if ge_one {
-                shr(m, 2)
-            } else if lt_qtr {
-                shl(m, 2)
-            } else {
-                m
-            };
-            k' = if ge_one {
-                k + 1
-            } else if lt_qtr {
-                k - 1
-            } else {
-                k
-            };
-        };
-        local st = loop step {
-            while step < 39;
-            initial x = norm.m + cordic_quarter_q40();
-            initial y = norm.m - cordic_quarter_q40();
-            local sh = cordic_hyp_shift(step);
-            local d = if y < 0 { 1 } else { -1 };
-            local dx = shr(y, sh);
-            local dy = shr(x, sh);
-            x' = x + d * dx;
-            y' = y + d * dy;
-        };
-        local root_m = cordic_mul_q40(st.x, cordic_inv_k_hyp_q40());
-        CordicScalar(ok: true, err: cordic_err_ok(), value: cordic_round_shift(root_m, in_shift - norm.k))
-    };
+/// Hyperbolic vectoring `sqrt` via `x = m + 1/4, y = m - 1/4` (`sqrt(x^2 - y^2) = sqrt(m)`), scaling `m` by
+/// powers of 4 into `[1/4, 1)` and rescaling the root by `2^k`.
+cordic_sqrt_scaled(x_raw: int, in_shift: int[0..]) -> CordicScalar = if x_raw < 0 {
+  CordicScalar(ok: false, err: cordic_err_domain(), value: 0)
+} else if x_raw == 0 { CordicScalar(ok: true, err: cordic_err_ok(), value: 0) } else {
+  norm = loop step {
+    while step < 20;
+    initial .m = shl(x_raw, in_shift);
+    initial .k = 0;
+    ge_one = m >= cordic_one_q40();
+    lt_qtr = m < cordic_quarter_q40();
+    m' = if ge_one then shr(m, 2) else if lt_qtr then shl(m, 2) else m;
+    k' = if ge_one then k + 1 else if lt_qtr then k - 1 else k;
+  };
+  st = loop step {
+    while step < 39;
+    initial .x = norm.m + cordic_quarter_q40();
+    initial y = norm.m - cordic_quarter_q40();
+    sh = cordic_hyp_shift(step);
+    d = if y < 0 then 1 else -1;
+    dx = shr(y, sh);
+    dy = shr(x, sh);
+    x' = x + d * dx;
+    y' = y + d * dy;
+  };
+  root_m = cordic_mul_q40(st.x, cordic_inv_k_hyp_q40());
+  CordicScalar(ok: true, err: cordic_err_ok(), value: cordic_round_shift(root_m, in_shift - norm.k))
+};
 
 cordic_sqrt_q30(x_q30: int) -> CordicScalar = cordic_sqrt_scaled(x_q30, 10);
+
 cordic_sqrt_q16(x_q16: int) -> CordicScalar = cordic_sqrt_scaled(x_q16, 24);
 
 /// Hyperbolic vectoring `ln(x_q30)` using `2 * atanh((m - 1) / (m + 1)) = ln(m)` for `m in [1/2, 1)`.
-cordic_ln_q30(x_q30: int) -> CordicScalar =
-    if x_q30 <= 0 {
-        CordicScalar(ok: false, err: cordic_err_domain(), value: 0)
-    } else {
-        local norm = loop step {
-            while step < 34;
-            initial m = shl(x_q30, 10);
-            initial k = 0;
-            local ge_one = m >= cordic_one_q40();
-            local lt_half = m < cordic_half_q40();
-            m' = if ge_one {
-                shr(m, 1)
-            } else if lt_half {
-                shl(m, 1)
-            } else {
-                m
-            };
-            k' = if ge_one {
-                k + 1
-            } else if lt_half {
-                k - 1
-            } else {
-                k
-            };
-        };
-        local st = loop step {
-            while step < 39;
-            initial x = norm.m + cordic_one_q40();
-            initial y = norm.m - cordic_one_q40();
-            initial z = 0;
-            local sh = cordic_hyp_shift(step);
-            local d = if y < 0 { 1 } else { -1 };
-            local dx = shr(y, sh);
-            local dy = shr(x, sh);
-            x' = x + d * dx;
-            y' = y + d * dy;
-            z' = z - d * cordic_atanh_q40(sh);
-        };
-        local ln_q40 = shl(st.z, 1) + norm.k * cordic_ln2_q40();
-        CordicScalar(ok: true, err: cordic_err_ok(), value: cordic_round_shift(ln_q40, 10))
-    };
-
-// Tail-recursive zero-allocation circular CORDIC `sin` in Q1.30
-// (bit-exact with `cordic_sin_cos_q30`).
-local cordic_circ_sin_tail(rem: int, i: int[0..], x: int, y: int, z: int) -> int =
-    if rem <= 0 {
-        y
-    } else {
-        local d = if z >= 0 { 1 } else { -1 };
-        local nx = x - d * shr(y, i);
-        local ny = y + d * shr(x, i);
-        local nz = z - d * cordic_atan_q40(i);
-        cordic_circ_sin_tail(rem - 1, i + 1, nx, ny, nz)
-    };
-
-/// Zero-allocation Q1.30 `sin(angle_q30)` used by constant-heap CORDIC scaling benchmarks.
-cordic_sin_q30_zero_alloc(angle_q30: int) -> int = {
-    local z_in = shl(angle_q30, 10);
-    local k = (z_in + cordic_pi_q40()) div 6908435304715;
-    local z0 = z_in - k * cordic_two_pi_q40();
-    local flip = z0 > cordic_half_pi_q40() || z0 < -cordic_half_pi_q40();
-    local z_red = if z0 > cordic_half_pi_q40() {
-        z0 - cordic_pi_q40()
-    } else if z0 < -cordic_half_pi_q40() {
-        z0 + cordic_pi_q40()
-    } else {
-        z0
-    };
-    local raw_y = cordic_circ_sin_tail(38, 0, cordic_k_circ_q40(), 0, z_red);
-    local sn = if flip { -raw_y } else { raw_y };
-    cordic_round_shift(sn, 10)
+cordic_ln_q30(x_q30: int) -> CordicScalar = if x_q30 <= 0 {
+  CordicScalar(ok: false, err: cordic_err_domain(), value: 0)
+} else {
+  norm = loop step {
+    while step < 34;
+    initial .m = shl(x_q30, 10);
+    initial .k = 0;
+    ge_one = m >= cordic_one_q40();
+    lt_half = m < cordic_half_q40();
+    m' = if ge_one then shr(m, 1) else if lt_half then shl(m, 1) else m;
+    k' = if ge_one then k + 1 else if lt_half then k - 1 else k;
+  };
+  st = loop step {
+    while step < 39;
+    initial x = norm.m + cordic_one_q40();
+    initial y = norm.m - cordic_one_q40();
+    initial .z = 0;
+    sh = cordic_hyp_shift(step);
+    d = if y < 0 then 1 else -1;
+    dx = shr(y, sh);
+    dy = shr(x, sh);
+    x' = x + d * dx;
+    y' = y + d * dy;
+    z' = z - d * cordic_atanh_q40(sh);
+  };
+  ln_q40 = shl(st.z, 1) + norm.k * cordic_ln2_q40();
+  CordicScalar(ok: true, err: cordic_err_ok(), value: cordic_round_shift(ln_q40, 10))
 };
 
-local cordic_batch_tail(rem: int, idx: int, acc: int) -> int =
-    if rem <= 0 {
-        acc
-    } else {
-        local ang = ((idx * 37) mod 628 - 314) * 10737418;
-        local s = cordic_sin_q30_zero_alloc(ang);
-        local next_acc = (acc * 31 + abs(s) + 1) mod 1000000007;
-        cordic_batch_tail(rem - 1, idx + 1, next_acc)
-    };
+// Tail-recursive zero-allocation circular CORDIC `sin` in Q1.30 (bit-exact with `cordic_sin_cos_q30`).
+local cordic_circ_sin_tail(rem: int, i: int[0..], x: int, y: int, z: int) -> int = if rem <= 0 { y } else {
+  d = if z >= 0 then 1 else -1;
+  nx = x - d * shr(y, i);
+  ny = y + d * shr(x, i);
+  nz = z - d * cordic_atan_q40(i);
+  cordic_circ_sin_tail(rem - 1, i + 1, nx, ny, nz)
+};
+
+/// Zero-allocation Q1.30 `sin(angle_q30)` used by constant-heap CORDIC scaling benchmarks.
+cordic_sin_q30_zero_alloc(angle_q30: int) -> int {
+  z_in = shl(angle_q30, 10);
+  k = (z_in + cordic_pi_q40()) div 6908435304715;
+  z0 = z_in - k * cordic_two_pi_q40();
+  flip = z0 > cordic_half_pi_q40() || z0 < -cordic_half_pi_q40();
+  z_red = if z0 > cordic_half_pi_q40() then z0 - cordic_pi_q40() else if z0 < -cordic_half_pi_q40() then z0
+    + cordic_pi_q40() else z0;
+  raw_y = cordic_circ_sin_tail(38, 0, cordic_k_circ_q40(), 0, z_red);
+  sn = if flip then -raw_y else raw_y;
+  cordic_round_shift(sn, 10)
+}
+
+local cordic_batch_tail(rem: int, idx: int, acc: int) -> int = if rem <= 0 { acc } else {
+  ang = (idx * 37 mod 628 - 314) * 10737418;
+  s = cordic_sin_q30_zero_alloc(ang);
+  next_acc = (acc * 31 + abs(s) + 1) mod 1000000007;
+  cordic_batch_tail(rem - 1, idx + 1, next_acc)
+};
 
 /// Linear O(N), zero-allocation CORDIC batch kernel for pinned hardware-PMU scaling.
-cordic_batch_checksum_q30(n: int) -> int =
-    if n <= 0 { 17 } else { cordic_batch_tail(n, 0, 17) };
+cordic_batch_checksum_q30(n: int) -> int = if n <= 0 then 17 else cordic_batch_tail(n, 0, 17);

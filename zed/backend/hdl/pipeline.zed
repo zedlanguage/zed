@@ -1,426 +1,348 @@
-// `zed::backend::hdl::pipeline` (`zed/backend/hdl/pipeline.zed`, `PortCaps = []`).
-// Wavefront Hyperplane Retiming (`TraceOrderCert` t(x) = w . x, w . d_k >= 1),
-// clocked pipeline stage scheduler, and independent tiny-TCB O(V + E) schedule verifier.
+//! `zed::backend::hdl::pipeline` (`zed/backend/hdl/pipeline.zed`, `PortCaps = []`). Wavefront Hyperplane
+//! Retiming (`TraceOrderCert` t(x) = w . x, w . d_k >= 1), clocked pipeline stage scheduler, and independent
+//! tiny-TCB O(V + E) schedule verifier.
 
-/// Clocked pipeline schedule assigning stage indices, combinational depths, retimed edge delays,
-/// and a verified zero-delay topological evaluation order.
+/// Clocked pipeline schedule assigning stage indices, combinational depths, retimed edge delays, and a
+/// verified zero-delay topological evaluation order.
 struct HdlSchedule {
-    stage: [int],
-    comb_depth: [int],
-    retimed_delay: [int],
-    topo_zero_delay: [int],
-    num_stages: int,
-    max_comb_depth: int,
-    initiation_interval: int,
-    total_pipe_regs: int,
+  stage: [int],
+  comb_depth: [int],
+  retimed_delay: [int],
+  topo_zero_delay: [int],
+  num_stages: int,
+  max_comb_depth: int,
+  initiation_interval: int,
+  total_pipe_regs: int,
 }
 
 /// Internal scheduler outcome pairing numeric error code (`0` = ok) with `HdlSchedule`.
-struct HdlSchedResult {
-    err_code: int,
-    sched: HdlSchedule,
-}
+struct HdlSchedResult { err_code: int, sched: HdlSchedule }
 
 hdl_empty_schedule() -> HdlSchedule = HdlSchedule(
-    stage: [],
-    comb_depth: [],
-    retimed_delay: [],
-    topo_zero_delay: [],
-    num_stages: 0,
-    max_comb_depth: 0,
-    initiation_interval: 1,
-    total_pipe_regs: 0,
+  stage: [],
+  comb_depth: [],
+  retimed_delay: [],
+  topo_zero_delay: [],
+  num_stages: 0,
+  max_comb_depth: 0,
+  initiation_interval: 1,
+  total_pipe_regs: 0,
 );
 
-local hdl_sched_err_impl(cfg: [int]) -> HdlSchedResult =
-    HdlSchedResult(err_code: hdl_get_i(cfg, 0, 12), sched: hdl_empty_schedule());
+local hdl_sched_err_impl(cfg: [int]) -> HdlSchedResult = HdlSchedResult(
+  err_code: hdl_get_i(cfg, 0, 12),
+  sched: hdl_empty_schedule(),
+);
 
-local hdl_dot_slice_impl(normal: [int], arr: [int], cfg: [int]) -> int = {
-    local off = hdl_get_i(cfg, 0, 0);
-    loop {
-        initial j = 0;
-        initial acc = 0;
-        while j < normal.len;
-        acc' = acc + hdl_get_i(normal, j, 0) * hdl_get_i(arr, off + j, 0);
-        j' = j + 1;
-    }.acc
-};
+local hdl_dot_slice_impl(normal: [int], arr: [int], cfg: [int]) -> int {
+  off = hdl_get_i(cfg, 0, 0);
+  loop {
+    initial j = 0;
+    initial .acc = 0;
+    while j < normal.len;
+    acc' = acc + hdl_get_i(normal, j, 0) * hdl_get_i(arr, off + j, 0);
+    j' = j + 1;
+  }.acc
+}
 
-local hdl_wf_impl(
-    normal: [int],
-    deps_flat: [int],
-    cfg: [int],
-) -> [int] | #invalidHdlTarget | #invalidWavefront | #queueBoundExceeded = {
-    local target_id = hdl_get_i(cfg, 0, 0);
-    local dims = hdl_get_i(cfg, 1, 0);
-    local ii = hdl_get_i(cfg, 2, 0);
-    local max_q = hdl_target_max_fifo(target_id) else #invalidHdlTarget -> -1;
-    if max_q < 0 {
-        #invalidHdlTarget
-    } else if dims <= 0
-        || normal.len != dims
-        || deps_flat.len == 0
-        || (deps_flat.len mod dims) != 0
-        || ii <= 0
-    {
-        #invalidWavefront
-    } else {
-        local m = deps_flat.len div dims;
-        local st = loop {
-            initial k = 0;
-            initial fifos = hdl_empty_ints();
-            initial err = 0;
-            while k < m && err == 0;
-            local dot = hdl_dot_slice_impl(normal, deps_flat, [k * dims]);
-            local qd = dot * ii;
-            local ne = if dot <= 0 { 1 } else if qd > max_q { 2 } else { 0 };
-            err' = ne;
-            fifos' = if ne == 0 { fifos.push(qd) } else { fifos };
-            k' = k + 1;
-        };
-        if st.err == 1 {
-            #invalidWavefront
-        } else if st.err == 2 {
-            #queueBoundExceeded
-        } else {
-            st.fifos
-        }
-    }
-};
+local hdl_wf_impl(normal: [int], deps_flat: [int], cfg: [int]) -> [int]
+  | #invalidHdlTarget
+  | #invalidWavefront
+  | #queueBoundExceeded {
+  target_id = hdl_get_i(cfg, 0, 0);
+  dims = hdl_get_i(cfg, 1, 0);
+  ii = hdl_get_i(cfg, 2, 0);
+  max_q = hdl_target_max_fifo(target_id) else #invalidHdlTarget -> -1;
+  if max_q < 0 { #invalidHdlTarget } else if dims <= 0
+    || normal.len != dims
+    || deps_flat.len == 0
+    || deps_flat.len mod dims != 0
+    || ii <= 0 { #invalidWavefront } else {
+    m = deps_flat.len div dims;
+    st = loop {
+      initial k = 0;
+      initial .fifos = hdl_empty_ints();
+      initial .err = 0;
+      while k < m && err == 0;
+      dot = hdl_dot_slice_impl(normal, deps_flat, [k * dims]);
+      qd = dot * ii;
+      ne = if dot <= 0 then 1 else if qd > max_q then 2 else 0;
+      err' = ne;
+      fifos' = if ne == 0 then fifos.push(qd) else fifos;
+      k' = k + 1;
+    };
+    if st.err == 1 then #invalidWavefront else if st.err == 2 then #queueBoundExceeded else st.fifos
+  }
+}
 
-/// Verify a Tier-2/3 `TraceOrderCert` d-D hyperplane wavefront normal `normal` against
-/// dependence vectors `deps_flat` (`m * dims` ints) and initiation interval `ii`,
-/// returning exact per-dependence FIFO depths `w . d_k * ii`.
-hdl_verify_hyperplane_wavefront(
-    target_id: int,
-    dims: int,
-    normal: [int],
-    deps_flat: [int],
-    ii: int,
-) -> [int] | #invalidHdlTarget | #invalidWavefront | #queueBoundExceeded =
-    hdl_wf_impl(normal, deps_flat, [target_id, dims, ii]);
+/// Verify a Tier-2/3 `TraceOrderCert` d-D hyperplane wavefront normal `normal` against dependence vectors
+/// `deps_flat` (`m * dims` ints) and initiation interval `ii`, returning exact per-dependence FIFO depths
+/// `w . d_k * ii`.
+hdl_verify_hyperplane_wavefront(target_id: int, dims: int, normal: [int], deps_flat: [int], ii: int) -> [int]
+  | #invalidHdlTarget
+  | #invalidWavefront
+  | #queueBoundExceeded = hdl_wf_impl(normal, deps_flat, [target_id, dims, ii]);
 
 /// Map lattice coordinate `coord` to wavefront schedule cycle `t(x) = normal . coord`.
-hdl_wavefront_time(normal: [int], coord: [int]) -> int | #invalidWavefront =
-    if normal.len == 0 || normal.len != coord.len {
-        #invalidWavefront
-    } else {
-        hdl_dot_slice_impl(normal, coord, [0])
-    };
+hdl_wavefront_time(normal: [int], coord: [int]) -> int | #invalidWavefront = if normal.len == 0
+  || normal.len != coord.len then #invalidWavefront else hdl_dot_slice_impl(normal, coord, [0]);
 
 // Unified O(V + E) stage/combinational-depth DP over zero-delay topological order.
 // `cfg = [max_d, allow_cut_flag]` (1 = allocate pipeline stages, 0 = verify depth <= max_d).
-local hdl_stage_dp_impl(
-    g: HdlGraph,
-    topo: [int],
-    delays: [int],
-    cfg: [int],
-) -> ([int], [int], int, int, bool) = {
-    local max_d = hdl_get_i(cfg, 0, 0);
-    local allow_cut = hdl_get_i(cfg, 1, 0) != 0;
-    local n = g.num_nodes;
-    local in_csr = hdl_build_zero_csr(n, g.edge_dst, g.edge_src, delays);
-    local st = loop {
-        initial idx = 0;
-        initial stage = hdl_fill_ints(n, 0);
-        initial depth = hdl_fill_ints(n, 0);
-        initial max_st = 0;
-        initial max_dp = 0;
-        initial bad = false;
-        while idx < n && !bad;
-        local u = hdl_get_i(topo, idx, 0);
-        local cost = hdl_op_logic_depth(hdl_get_i(g.node_op, u, -1)) else #invalidOp -> 0;
-        local p1 = hdl_get_i(in_csr.row_ptr, u + 1, 0);
-        local cand = loop {
-            initial p = hdl_get_i(in_csr.row_ptr, u, 0);
-            initial cs = 0;
-            initial cd = 0;
-            while p < p1;
-            local src = hdl_get_i(in_csr.cols, p, 0);
-            local ss = hdl_get_i(stage, src, 0);
-            local sd = hdl_get_i(depth, src, 0);
-            local take = ss > cs || (ss == cs && sd > cd);
-            cs' = if take { ss } else { cs };
-            cd' = if take { sd } else { cd };
-            p' = p + 1;
-        };
-        local raw_d = cand.cd + cost;
-        local cut = allow_cut && raw_d > max_d;
-        local fail = if allow_cut { cost > max_d } else { raw_d > max_d };
-        local su = if cut { cand.cs + 1 } else { cand.cs };
-        local du = if cut { cost } else { raw_d };
-        bad' = fail;
-        stage' = if fail || !allow_cut { stage } else { hdl_set_i(stage, u, su) };
-        depth' = if fail { depth } else { hdl_set_i(depth, u, du) };
-        max_st' = if !fail && su > max_st { su } else { max_st };
-        max_dp' = if !fail && du > max_dp { du } else { max_dp };
-        idx' = idx + 1;
+local hdl_stage_dp_impl(g: HdlGraph, topo: [int], delays: [int], cfg: [int]) -> (
+  [int],
+  [int],
+  int,
+  int,
+  bool,
+) {
+  max_d = hdl_get_i(cfg, 0, 0);
+  allow_cut = hdl_get_i(cfg, 1, 0) != 0;
+  n = g.num_nodes;
+  in_csr = hdl_build_zero_csr(n, g.edge_dst, g.edge_src, delays);
+  st = loop {
+    initial idx = 0;
+    initial .stage = hdl_fill_ints(n, 0);
+    initial .depth = hdl_fill_ints(n, 0);
+    initial .max_st = 0;
+    initial .max_dp = 0;
+    initial .bad = false;
+    while idx < n && !bad;
+    u = hdl_get_i(topo, idx, 0);
+    cost = hdl_op_logic_depth(hdl_get_i(g.node_op, u, -1)) else #invalidOp -> 0;
+    p1 = hdl_get_i(in_csr.row_ptr, u + 1, 0);
+    cand = loop {
+      initial p = hdl_get_i(in_csr.row_ptr, u, 0);
+      initial .cs = 0;
+      initial .cd = 0;
+      while p < p1;
+      src = hdl_get_i(in_csr.cols, p, 0);
+      ss = hdl_get_i(stage, src, 0);
+      sd = hdl_get_i(depth, src, 0);
+      take = ss > cs || ss == cs && sd > cd;
+      cs' = if take then ss else cs;
+      cd' = if take then sd else cd;
+      p' = p + 1;
     };
-    (st.stage, st.depth, st.max_st, st.max_dp, st.bad)
-};
+    raw_d = cand.cd + cost;
+    cut = allow_cut && raw_d > max_d;
+    fail = if allow_cut then cost > max_d else raw_d > max_d;
+    su = if cut then cand.cs + 1 else cand.cs;
+    du = if cut then cost else raw_d;
+    bad' = fail;
+    stage' = if fail || !allow_cut then stage else hdl_set_i(stage, u, su);
+    depth' = if fail then depth else hdl_set_i(depth, u, du);
+    max_st' = if !fail && su > max_st then su else max_st;
+    max_dp' = if !fail && du > max_dp then du else max_dp;
+    idx' = idx + 1;
+  };
+  (st.stage, st.depth, st.max_st, st.max_dp, st.bad)
+}
 
-// Unified O(E) retimed-edge validator & builder (`cfg = [max_q, verify_flag]`).
-// Retiming law: `dr(s -> t) = stage[t] - stage[s] + Delta(e) >= 0` (and `>= 1` into REG).
-local hdl_retimed_edges_impl(
-    g: HdlGraph,
-    stage: [int],
-    claimed_rd: [int],
-    tpos: [int],
-    cfg: [int],
-) -> ([int], int, int, bool) = {
-    local max_q = hdl_get_i(cfg, 0, 0);
-    local verify_mode = hdl_get_i(cfg, 1, 0) != 0;
-    local m = g.edge_src.len;
-    local re = loop {
-        initial e = 0;
-        initial rd = hdl_empty_ints();
-        initial tot_regs = 0;
-        initial err = 0;
-        initial topo_bad = false;
-        while e < m && err == 0;
-        local s = hdl_get_i(g.edge_src, e, 0);
-        local t = hdl_get_i(g.edge_dst, e, 0);
-        local dr = hdl_get_i(stage, t, 0)
-            - hdl_get_i(stage, s, 0)
-            + hdl_edge_clock_delay(g, e);
-        local dst_reg = hdl_get_i(g.node_op, t, -1) == 11;
-        local ne = if verify_mode && dr != hdl_get_i(claimed_rd, e, -1) {
-            12
-        } else if dr < 0 {
-            if verify_mode { 13 } else { 17 }
-        } else if dst_reg && dr < 1 {
-            if verify_mode { 14 } else { 17 }
-        } else if dr > max_q {
-            7
-        } else {
-            0
-        };
-        local extra = if dst_reg { dr - 1 } else { dr };
-        err' = ne;
-        topo_bad' = topo_bad
-            || (verify_mode && ne == 0 && dr == 0 && hdl_get_i(tpos, s, 0) >= hdl_get_i(tpos, t, 0));
-        rd' = if !verify_mode && ne == 0 { rd.push(dr) } else { rd };
-        tot_regs' = if !verify_mode && ne == 0 { tot_regs + extra } else { tot_regs };
-        e' = e + 1;
-    };
-    (re.rd, re.tot_regs, re.err, re.topo_bad)
-};
+// Unified O(E) retimed-edge validator & builder (`cfg = [max_q, verify_flag]`). Retiming law:
+// `dr(s -> t) = stage[t] - stage[s] + Delta(e) >= 0` (and `>= 1` into REG).
+local hdl_retimed_edges_impl(g: HdlGraph, stage: [int], claimed_rd: [int], tpos: [int], cfg: [int]) -> (
+  [int],
+  int,
+  int,
+  bool,
+) {
+  max_q = hdl_get_i(cfg, 0, 0);
+  verify_mode = hdl_get_i(cfg, 1, 0) != 0;
+  m = g.edge_src.len;
+  re = loop {
+    initial e = 0;
+    initial .rd = hdl_empty_ints();
+    initial .tot_regs = 0;
+    initial .err = 0;
+    initial .topo_bad = false;
+    while e < m && err == 0;
+    s = hdl_get_i(g.edge_src, e, 0);
+    t = hdl_get_i(g.edge_dst, e, 0);
+    dr = hdl_get_i(stage, t, 0) - hdl_get_i(stage, s, 0) + hdl_edge_clock_delay(g, e);
+    dst_reg = hdl_get_i(g.node_op, t, -1) == 11;
+    ne = if verify_mode && dr != hdl_get_i(claimed_rd, e, -1) { 12 } else if dr < 0 {
+      if verify_mode then 13 else 17
+    } else if dst_reg && dr < 1 { if verify_mode then 14 else 17 } else if dr > max_q { 7 } else { 0 };
+    extra = if dst_reg then dr - 1 else dr;
+    err' = ne;
+    topo_bad' = topo_bad
+      || verify_mode && ne == 0 && dr == 0 && hdl_get_i(tpos, s, 0) >= hdl_get_i(tpos, t, 0);
+    rd' = if !verify_mode && ne == 0 then rd.push(dr) else rd;
+    tot_regs' = if !verify_mode && ne == 0 then tot_regs + extra else tot_regs;
+    e' = e + 1;
+  };
+  (re.rd, re.tot_regs, re.err, re.topo_bad)
+}
 
 // Internal numeric schedule verifier (0 = ok, 1..=10 graph errors, 11..=16 schedule errors).
-local hdl_verify_schedule_impl(g: HdlGraph, sched: HdlSchedule, cfg: [int]) -> int = {
-    local target_id = hdl_get_i(cfg, 0, 0);
-    local max_stage_depth = hdl_get_i(cfg, 1, 0);
-    local gv = hdl_graph_validate_code(g, target_id);
-    local max_d = hdl_target_max_depth(target_id) else #invalidHdlTarget -> -1;
-    local max_q = hdl_target_max_fifo(target_id) else #invalidHdlTarget -> -1;
-    local n = g.num_nodes;
-    if gv != 0 {
-        if gv == 11 { 2 } else { gv }
-    } else if max_stage_depth <= 0 || max_stage_depth > max_d {
-        11
-    } else if sched.stage.len != n
-        || sched.retimed_delay.len != g.edge_src.len
-        || sched.topo_zero_delay.len != n
-        || sched.initiation_interval <= 0
-    {
-        12
-    } else {
-        local stp = loop {
-            initial i = 0;
-            initial max_st = 0;
-            initial bad_st = false;
-            initial pos = hdl_fill_ints(n, -1);
-            initial bad_tp = false;
-            while i < n && !bad_st;
-            local su = hdl_get_i(sched.stage, i, -1);
-            local u = hdl_get_i(sched.topo_zero_delay, i, -1);
-            local tp_fail = u < 0 || u >= n || hdl_get_i(pos, u, -1) != -1;
-            bad_st' = su < 0;
-            max_st' = if su > max_st { su } else { max_st };
-            bad_tp' = bad_tp || tp_fail;
-            pos' = if tp_fail { pos } else { hdl_set_i(pos, u, i) };
-            i' = i + 1;
-        };
-        if stp.bad_st {
-            13
-        } else if sched.num_stages != stp.max_st + 1 {
-            12
-        } else {
-            local ec = hdl_retimed_edges_impl(
-                g, sched.stage, sched.retimed_delay, stp.pos, [max_q, 1],
-            );
-            if ec[2] != 0 {
-                ec[2]
-            } else if stp.bad_tp || ec[3] {
-                if hdl_kahn_zero_delay(n, g.edge_src, g.edge_dst, sched.retimed_delay).visited < n {
-                    15
-                } else {
-                    12
-                }
-            } else {
-                local dp = hdl_stage_dp_impl(
-                    g, sched.topo_zero_delay, sched.retimed_delay, [max_stage_depth, 0],
-                );
-                if dp[4] { 16 } else { 0 }
-            }
-        }
+local hdl_verify_schedule_impl(g: HdlGraph, sched: HdlSchedule, cfg: [int]) -> int {
+  target_id = hdl_get_i(cfg, 0, 0);
+  max_stage_depth = hdl_get_i(cfg, 1, 0);
+  gv = hdl_graph_validate_code(g, target_id);
+  max_d = hdl_target_max_depth(target_id) else #invalidHdlTarget -> -1;
+  max_q = hdl_target_max_fifo(target_id) else #invalidHdlTarget -> -1;
+  n = g.num_nodes;
+  if gv != 0 { if gv == 11 then 2 else gv } else if max_stage_depth <= 0 || max_stage_depth > max_d {
+    11
+  } else if sched.stage.len != n
+    || sched.retimed_delay.len != g.edge_src.len
+    || sched.topo_zero_delay.len != n
+    || sched.initiation_interval <= 0 { 12 } else {
+    stp = loop {
+      initial i = 0;
+      initial .max_st = 0;
+      initial .bad_st = false;
+      initial .pos = hdl_fill_ints(n, -1);
+      initial .bad_tp = false;
+      while i < n && !bad_st;
+      su = hdl_get_i(sched.stage, i, -1);
+      u = hdl_get_i(sched.topo_zero_delay, i, -1);
+      tp_fail = u < 0 || u >= n || hdl_get_i(pos, u, -1) != -1;
+      bad_st' = su < 0;
+      max_st' = if su > max_st then su else max_st;
+      bad_tp' = bad_tp || tp_fail;
+      pos' = if tp_fail then pos else hdl_set_i(pos, u, i);
+      i' = i + 1;
+    };
+    if stp.bad_st { 13 } else if sched.num_stages != stp.max_st + 1 { 12 } else {
+      ec = hdl_retimed_edges_impl(g, sched.stage, sched.retimed_delay, stp.pos, [max_q, 1]);
+      if ec[2] != 0 { ec[2] } else if stp.bad_tp || ec[3] {
+        if hdl_kahn_zero_delay(n, g.edge_src, g.edge_dst, sched.retimed_delay).visited < n then 15 else 12
+      } else {
+        dp = hdl_stage_dp_impl(g, sched.topo_zero_delay, sched.retimed_delay, [max_stage_depth, 0]);
+        if dp[4] then 16 else 0
+      }
     }
-};
+  }
+}
 
-/// Numeric schedule verifier returning `0` on success, `1..=10` for graph errors,
-/// or `11..=16` for schedule/depth/retiming violations.
-hdl_verify_schedule_code(g: HdlGraph, sched: HdlSchedule, target_id: int, max_stage_depth: int) -> int =
-    hdl_verify_schedule_impl(g, sched, [target_id, max_stage_depth]);
+/// Numeric schedule verifier returning `0` on success, `1..=10` for graph errors, or `11..=16` for
+/// schedule/depth/retiming violations.
+hdl_verify_schedule_code(
+  g: HdlGraph,
+  sched: HdlSchedule,
+  target_id: int,
+  max_stage_depth: int,
+) -> int = hdl_verify_schedule_impl(g, sched, [target_id, max_stage_depth]);
 
 /// Shared error-code to fail-closed atom mapper (delegating `1..=10` to `hdl_graph_err_atom`).
-hdl_sched_err_atom(code: int) ->
-    #invalidHdlTarget
-    | #malformedGraph
-    | #invalidOp
-    | #bitWidthOverflow
-    | #invalidNodeId
-    | #negativeEdgeDelay
-    | #queueBoundExceeded
-    | #invalidSlot
-    | #duplicateSlot
-    | #missingOperand
-    | #invalidStageDepth
-    | #scheduleMismatch
-    | #scheduleOrderViolation
-    | #regDelayViolation
-    | #combinationalLoopRejected
-    | #logicDepthExceeded =
-    if code <= 10 {
-        match hdl_graph_err_atom(code) {
-            #widthMismatch -> #malformedGraph,
-            other -> other,
-        }
-    } else {
-        match code {
-            11 -> #invalidStageDepth,
-            12 -> #scheduleMismatch,
-            13 -> #scheduleOrderViolation,
-            14 -> #regDelayViolation,
-            15 -> #combinationalLoopRejected,
-            _ -> #logicDepthExceeded,
-        }
-    };
+hdl_sched_err_atom(code: int) -> #invalidHdlTarget
+  | #malformedGraph
+  | #invalidOp
+  | #bitWidthOverflow
+  | #invalidNodeId
+  | #negativeEdgeDelay
+  | #queueBoundExceeded
+  | #invalidSlot
+  | #duplicateSlot
+  | #missingOperand
+  | #invalidStageDepth
+  | #scheduleMismatch
+  | #scheduleOrderViolation
+  | #regDelayViolation
+  | #combinationalLoopRejected
+  | #logicDepthExceeded = if code <= 10 {
+  match hdl_graph_err_atom(code) { #widthMismatch -> #malformedGraph, other -> other }
+} else {
+  match code {
+    11 -> #invalidStageDepth,
+    12 -> #scheduleMismatch,
+    13 -> #scheduleOrderViolation,
+    14 -> #regDelayViolation,
+    15 -> #combinationalLoopRejected,
+    _ -> #logicDepthExceeded,
+  }
+};
 
 /// Independent O(V + E) tiny-TCB schedule verifier returning `sched.num_stages` or fail-closed atom.
-hdl_verify_schedule(
-    g: HdlGraph,
-    sched: HdlSchedule,
-    target_id: int,
-    max_stage_depth: int,
-) -> int
-    | #invalidHdlTarget
-    | #malformedGraph
-    | #invalidOp
-    | #bitWidthOverflow
-    | #invalidNodeId
-    | #negativeEdgeDelay
-    | #queueBoundExceeded
-    | #invalidSlot
-    | #duplicateSlot
-    | #missingOperand
-    | #invalidStageDepth
-    | #scheduleMismatch
-    | #scheduleOrderViolation
-    | #regDelayViolation
-    | #combinationalLoopRejected
-    | #logicDepthExceeded = {
-    local code = hdl_verify_schedule_code(g, sched, target_id, max_stage_depth);
-    if code == 0 { sched.num_stages } else { hdl_sched_err_atom(code) }
-};
+hdl_verify_schedule(g: HdlGraph, sched: HdlSchedule, target_id: int, max_stage_depth: int) -> int
+  | #invalidHdlTarget
+  | #malformedGraph
+  | #invalidOp
+  | #bitWidthOverflow
+  | #invalidNodeId
+  | #negativeEdgeDelay
+  | #queueBoundExceeded
+  | #invalidSlot
+  | #duplicateSlot
+  | #missingOperand
+  | #invalidStageDepth
+  | #scheduleMismatch
+  | #scheduleOrderViolation
+  | #regDelayViolation
+  | #combinationalLoopRejected
+  | #logicDepthExceeded {
+  code = hdl_verify_schedule_code(g, sched, target_id, max_stage_depth);
+  if code == 0 then sched.num_stages else hdl_sched_err_atom(code)
+}
 
 // Internal clocked pipeline scheduler returning `HdlSchedResult(err_code, sched)`.
-local hdl_schedule_pipeline_impl(g: HdlGraph, cfg: [int]) -> HdlSchedResult = {
-    local target_id = hdl_get_i(cfg, 0, 0);
-    local max_stage_depth = hdl_get_i(cfg, 1, 0);
-    local gv = hdl_graph_validate_code(g, target_id);
-    local max_d = hdl_target_max_depth(target_id) else #invalidHdlTarget -> -1;
-    local max_q = hdl_target_max_fifo(target_id) else #invalidHdlTarget -> -1;
-    if gv != 0 {
-        hdl_sched_err_impl([if gv == 11 { 2 } else { gv }])
-    } else if max_stage_depth <= 0 || max_stage_depth > max_d {
-        hdl_sched_err_impl([11])
-    } else {
-        local n = g.num_nodes;
-        local delays = hdl_compute_edge_delays(g);
-        local kr0 = hdl_kahn_zero_delay(n, g.edge_src, g.edge_dst, delays);
-        if kr0.visited < n {
-            hdl_sched_err_impl([15])
-        } else {
-            local st = hdl_stage_dp_impl(g, kr0.topo, delays, [max_stage_depth, 1]);
-            if st[4] {
-                hdl_sched_err_impl([11])
-            } else {
-                local re = hdl_retimed_edges_impl(
-                    g, st[0], hdl_empty_ints(), hdl_empty_ints(), [max_q, 0],
-                );
-                if re[2] != 0 {
-                    hdl_sched_err_impl([re[2]])
-                } else {
-                    local kr = hdl_kahn_zero_delay(n, g.edge_src, g.edge_dst, re[0]);
-                    if kr.visited < n {
-                        hdl_sched_err_impl([15])
-                    } else {
-                        local sched = HdlSchedule(
-                            stage: st[0],
-                            comb_depth: st[1],
-                            retimed_delay: re[0],
-                            topo_zero_delay: kr.topo,
-                            num_stages: st[2] + 1,
-                            max_comb_depth: st[3],
-                            initiation_interval: 1,
-                            total_pipe_regs: re[1],
-                        );
-                        local vc = hdl_verify_schedule_code(g, sched, target_id, max_stage_depth);
-                        if vc != 0 {
-                            hdl_sched_err_impl([vc])
-                        } else {
-                            HdlSchedResult(err_code: 0, sched: sched)
-                        }
-                    }
-                }
-            }
+local hdl_schedule_pipeline_impl(g: HdlGraph, cfg: [int]) -> HdlSchedResult {
+  target_id = hdl_get_i(cfg, 0, 0);
+  max_stage_depth = hdl_get_i(cfg, 1, 0);
+  gv = hdl_graph_validate_code(g, target_id);
+  max_d = hdl_target_max_depth(target_id) else #invalidHdlTarget -> -1;
+  max_q = hdl_target_max_fifo(target_id) else #invalidHdlTarget -> -1;
+  if gv != 0 { hdl_sched_err_impl([if gv == 11 then 2 else gv]) } else if max_stage_depth <= 0
+    || max_stage_depth > max_d { hdl_sched_err_impl([11]) } else {
+    n = g.num_nodes;
+    delays = hdl_compute_edge_delays(g);
+    kr0 = hdl_kahn_zero_delay(n, g.edge_src, g.edge_dst, delays);
+    if kr0.visited < n { hdl_sched_err_impl([15]) } else {
+      st = hdl_stage_dp_impl(g, kr0.topo, delays, [max_stage_depth, 1]);
+      if st[4] { hdl_sched_err_impl([11]) } else {
+        re = hdl_retimed_edges_impl(g, st[0], hdl_empty_ints(), hdl_empty_ints(), [max_q, 0]);
+        if re[2] != 0 { hdl_sched_err_impl([re[2]]) } else {
+          kr = hdl_kahn_zero_delay(n, g.edge_src, g.edge_dst, re[0]);
+          if kr.visited < n { hdl_sched_err_impl([15]) } else {
+            sched = HdlSchedule(
+              stage: st[0],
+              comb_depth: st[1],
+              retimed_delay: re[0],
+              topo_zero_delay: kr.topo,
+              num_stages: st[2] + 1,
+              max_comb_depth: st[3],
+              initiation_interval: 1,
+              total_pipe_regs: re[1],
+            );
+            vc = hdl_verify_schedule_code(g, sched, target_id, max_stage_depth);
+            if vc != 0 then hdl_sched_err_impl([vc]) else HdlSchedResult(err_code: 0, sched:)
+          }
         }
+      }
     }
-};
+  }
+}
 
 /// Fast numeric-code pipeline scheduler returning `HdlSchedResult(err_code, sched)`.
-hdl_schedule_pipeline_raw(g: HdlGraph, target_id: int, max_stage_depth: int) -> HdlSchedResult =
-    hdl_schedule_pipeline_impl(g, [target_id, max_stage_depth]);
+hdl_schedule_pipeline_raw(
+  g: HdlGraph,
+  target_id: int,
+  max_stage_depth: int,
+) -> HdlSchedResult = hdl_schedule_pipeline_impl(g, [target_id, max_stage_depth]);
 
 /// Public clocked pipeline scheduler returning verified `HdlSchedule` or fail-closed error atom.
-hdl_schedule_pipeline(
-    g: HdlGraph,
-    target_id: int,
-    max_stage_depth: int,
-) -> HdlSchedule
-    | #invalidHdlTarget
-    | #malformedGraph
-    | #invalidOp
-    | #bitWidthOverflow
-    | #invalidNodeId
-    | #negativeEdgeDelay
-    | #queueBoundExceeded
-    | #invalidSlot
-    | #duplicateSlot
-    | #missingOperand
-    | #invalidStageDepth
-    | #scheduleMismatch
-    | #scheduleOrderViolation
-    | #regDelayViolation
-    | #combinationalLoopRejected
-    | #logicDepthExceeded
-    | #retimingInfeasible = {
-    local r = hdl_schedule_pipeline_raw(g, target_id, max_stage_depth);
-    if r.err_code == 0 {
-        r.sched
-    } else if r.err_code == 17 {
-        #retimingInfeasible
-    } else {
-        hdl_sched_err_atom(r.err_code)
-    }
-};
+hdl_schedule_pipeline(g: HdlGraph, target_id: int, max_stage_depth: int) -> HdlSchedule
+  | #invalidHdlTarget
+  | #malformedGraph
+  | #invalidOp
+  | #bitWidthOverflow
+  | #invalidNodeId
+  | #negativeEdgeDelay
+  | #queueBoundExceeded
+  | #invalidSlot
+  | #duplicateSlot
+  | #missingOperand
+  | #invalidStageDepth
+  | #scheduleMismatch
+  | #scheduleOrderViolation
+  | #regDelayViolation
+  | #combinationalLoopRejected
+  | #logicDepthExceeded
+  | #retimingInfeasible {
+  r = hdl_schedule_pipeline_raw(g, target_id, max_stage_depth);
+  if r.err_code == 0 then r.sched else if r.err_code == 17 then #retimingInfeasible else hdl_sched_err_atom(
+    r.err_code,
+  )
+}

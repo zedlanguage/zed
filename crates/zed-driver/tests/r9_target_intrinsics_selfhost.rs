@@ -30,21 +30,24 @@ use std::fs;
 use std::process::Command;
 
 use helpers::{
-    COMPILER_TI_FILES, STANDALONE_TI_FILES, TempDirGuard, TestRes, assert_4way_and_elf,
-    bytes_to_js_array, call_jit_byte_vec, call_jit_i64, compile_checked_unit, compile_unit_jit,
-    decode_and_run_arm64_ti, decode_wasm_func0_opcodes, link_intrinsics_src, read_rel, repo_root,
-    run_jit_canonical, run_node_script, verify_exec_trace_order_proved, verify_zed_file_hygiene,
+    COMPILER_TI_FILES, STANDALONE_TI_FILES, TempDirGuard, TestRes, assert_4way_and_elf_with_mode,
+    bytes_to_js_array, call_jit_byte_vec, call_jit_i64, compile_checked_unit,
+    compile_checked_unit_with_mode, compile_unit_jit, decode_and_run_arm64_ti,
+    decode_wasm_func0_opcodes, detect_external_mode, link_intrinsics_src, read_rel, repo_root,
+    run_jit_canonical, run_jit_canonical_with_mode, run_node_script,
+    verify_exec_trace_order_proved_with_mode, verify_zed_file_hygiene,
 };
 use zed_check::{CheckConfig, check_unit_with_config, standard_prelude_with_collections};
 use zed_codegen::intrinsics::effective_intrinsic_lowering;
 use zed_driver::{
-    DiagFormat, PackageConfig, compile_workspace_file, load_workspace_from_file, render_diagnostics,
+    DiagFormat, PackageConfig, SyntaxMode, compile_workspace_file, load_workspace_from_file,
+    render_diagnostics,
 };
 use zed_intern::Interner;
 use zed_resolve::{parse_manifest, resolve_unit};
 use zed_rt::{OwnedWord, RtContext, select_tier_index};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 use zed_zir::{CpuTierSpec, IntrinsicId, TargetArch, cpu_feat, required_feature_mask};
 
 fn arch_code(a: TargetArch) -> i64 {
@@ -59,8 +62,18 @@ fn arch_code(a: TargetArch) -> i64 {
 
 fn check_standalone_uniform(rel: &str) -> TestRes {
     let src = read_rel(rel)?;
+    let mode = if rel.starts_with("zed/backend/") {
+        SyntaxMode::DotAssign
+    } else {
+        detect_external_mode(&src)
+    };
+    let check_cfg = if mode == SyntaxMode::DotAssign {
+        CheckConfig::DOT_ASSIGN
+    } else {
+        CheckConfig::UNIFORM_BLOCKS
+    };
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), &src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), &src, &mut interner, mode);
     assert!(parsed.errors.is_empty(), "{rel} parse err");
     let prelude = standard_prelude_with_collections(&mut interner);
     let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
@@ -75,11 +88,11 @@ fn check_standalone_uniform(rel: &str) -> TestRes {
         &resolved,
         &mut interner,
         Some(&src),
-        CheckConfig::UNIFORM_BLOCKS,
+        check_cfg,
     );
     assert!(
         checked.diags.is_empty(),
-        "{rel} uniform-blocks check err: {:?}",
+        "{rel} check err: {:?}",
         checked.diags
     );
     Ok(())
@@ -91,7 +104,12 @@ fn t1_hygiene_fmt_portcaps_and_trace_order_all_11_modules() -> TestRes {
         verify_zed_file_hygiene(rel)?;
     }
     let entry = repo_root().join("zed/compiler/intrinsics.zed");
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let ws_mode = detect_external_mode(&fs::read_to_string(&entry)?);
+    let pkg_cfg = PackageConfig {
+        syntax_mode: ws_mode,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&entry, &pkg_cfg)?;
     assert!(
         !ws.has_errors(),
         "ws err:\n{}",
@@ -102,7 +120,7 @@ fn t1_hygiene_fmt_portcaps_and_trace_order_all_11_modules() -> TestRes {
     assert!(manifest.grants.is_empty(), "expected PortCaps = []");
     assert!(ws.units.iter().any(|u| u.dotted == "libzed.src.core.ds"));
     for rel in COMPILER_TI_FILES {
-        let cw = compile_workspace_file(&repo_root().join(rel), PackageConfig::default())?;
+        let cw = compile_workspace_file(&repo_root().join(rel), pkg_cfg)?;
         assert!(
             !cw.has_errors() && cw.diagnostics.warning_count() == 0,
             "{rel} ws err:\n{}",
@@ -113,8 +131,9 @@ fn t1_hygiene_fmt_portcaps_and_trace_order_all_11_modules() -> TestRes {
         check_standalone_uniform(rel)?;
     }
     let linked = link_intrinsics_src()?;
+    let linked_mode = detect_external_mode(&linked);
     let main_compiler = format!("{linked}\nmain() -> int = ti_self_check();\n");
-    verify_exec_trace_order_proved("compiler_intrinsics", &main_compiler)?;
+    verify_exec_trace_order_proved_with_mode("compiler_intrinsics", &main_compiler, linked_mode)?;
     for (rel, call) in [
         (
             "zed/bootstrap_full/compiler/intrinsics.zed",
@@ -145,18 +164,28 @@ fn t1_hygiene_fmt_portcaps_and_trace_order_all_11_modules() -> TestRes {
             "hdl_intrinsics_self_check()",
         ),
     ] {
-        let src = format!("{}\nmain() -> int = {call};\n", read_rel(rel)?);
-        verify_exec_trace_order_proved(rel, &src)?;
+        let raw = read_rel(rel)?;
+        let mode = if rel.starts_with("zed/backend/") {
+            SyntaxMode::DotAssign
+        } else {
+            detect_external_mode(&raw)
+        };
+        let src = format!("{raw}\nmain() -> int = {call};\n");
+        verify_exec_trace_order_proved_with_mode(rel, &src, mode)?;
     }
     Ok(())
 }
 
 fn verify_arch_id_matrix(
-    unit: &zed_driver::CompiledUnit,
-    jit: &zed_codegen::JitModule,
+    ti: (&zed_driver::CompiledUnit, &zed_codegen::JitModule),
+    bs: (&zed_driver::CompiledUnit, &zed_codegen::JitModule),
+    mlir: (&zed_driver::CompiledUnit, &zed_codegen::JitModule),
     rt: &mut RtContext,
     arch: TargetArch,
 ) -> TestRes {
+    let (ti_unit, ti_jit) = ti;
+    let (bs_unit, bs_jit) = bs;
+    let (mlir_unit, mlir_jit) = mlir;
     let ac = OwnedWord::int(arch_code(arch));
     for &id in IntrinsicId::ALL {
         let ic = OwnedWord::int(i64::from(id.to_u16()));
@@ -166,9 +195,18 @@ fn verify_arch_id_matrix(
         } else {
             i64::try_from(rust_req)?
         };
-        for f in ["ti_compile_req_mask", "bs_ti_req_mask", "mlir_ti_req_mask"] {
-            assert_eq!(call_jit_i64(unit, jit, rt, f, &[&ac, &ic])?, exp_req);
-        }
+        assert_eq!(
+            call_jit_i64(ti_unit, ti_jit, rt, "ti_compile_req_mask", &[&ac, &ic])?,
+            exp_req
+        );
+        assert_eq!(
+            call_jit_i64(bs_unit, bs_jit, rt, "bs_ti_req_mask", &[&ac, &ic])?,
+            exp_req
+        );
+        assert_eq!(
+            call_jit_i64(mlir_unit, mlir_jit, rt, "mlir_ti_req_mask", &[&ac, &ic])?,
+            exp_req
+        );
         let full_mask = if rust_req == u64::MAX { 0 } else { rust_req };
         for &mask in &[0u64, full_mask] {
             let mw = OwnedWord::int(i64::try_from(mask)?);
@@ -181,10 +219,30 @@ fn verify_arch_id_matrix(
                     tier.ct_dit_active = dit;
                     let exp =
                         i64::from(effective_intrinsic_lowering(arch, &tier, id, cs).is_native());
-                    for fname in ["ti_eff_flag", "bs_eff_flag", "mlir_eff_flag"] {
-                        let got = call_jit_i64(unit, jit, rt, fname, &[&ac, &mw, &dw, &ic, &cw])?;
-                        assert_eq!(got, exp, "{fname} mismatch for {arch:?}/{id:?}");
-                    }
+                    let got_ti = call_jit_i64(
+                        ti_unit,
+                        ti_jit,
+                        rt,
+                        "ti_eff_flag",
+                        &[&ac, &mw, &dw, &ic, &cw],
+                    )?;
+                    assert_eq!(got_ti, exp, "ti_eff_flag mismatch for {arch:?}/{id:?}");
+                    let got_bs = call_jit_i64(
+                        bs_unit,
+                        bs_jit,
+                        rt,
+                        "bs_eff_flag",
+                        &[&ac, &mw, &dw, &ic, &cw],
+                    )?;
+                    assert_eq!(got_bs, exp, "bs_eff_flag mismatch for {arch:?}/{id:?}");
+                    let got_m = call_jit_i64(
+                        mlir_unit,
+                        mlir_jit,
+                        rt,
+                        "mlir_eff_flag",
+                        &[&ac, &mw, &dw, &ic, &cw],
+                    )?;
+                    assert_eq!(got_m, exp, "mlir_eff_flag mismatch for {arch:?}/{id:?}");
                 }
             }
         }
@@ -197,20 +255,39 @@ fn t2_exhaustive_5x26_rust_vs_zed_differential_matrix() -> TestRes {
     let linked = link_intrinsics_src()?;
     let bs = read_rel("zed/bootstrap_full/compiler/intrinsics.zed")?;
     let mlir = read_rel("zed/backend/mlir_llvm/intrinsics.zed")?;
-    let driver = r#"
+    let ti_mode = detect_external_mode(&linked);
+    let bs_mode = detect_external_mode(&bs);
+    let ti_driver = r#"
 ti_eff_flag(a: int, m: int, dit: int, id: int, cs: int) -> int =
     if ti_compile_effective_lowering(a, m, dit != 0, id, cs != 0).is_native { 1 } else { 0 };
+ti_sel3(h: int, r0: int, r1: int, r2: int) -> int = ti_compile_select_tier(h, [r0, r1, r2]);
+main() -> int = ti_self_check();
+"#;
+    let bs_driver = r#"
 bs_eff_flag(a: int, m: int, dit: int, id: int, cs: int) -> int =
     if bs_ti_effective_native(a, m, dit != 0, id, cs != 0) { 1 } else { 0 };
-mlir_eff_flag(a: int, m: int, dit: int, id: int, cs: int) -> int =
-    if mlir_ti_effective_lowering(a, m, dit != 0, id, cs != 0).is_native { 1 } else { 0 };
-ti_sel3(h: int, r0: int, r1: int, r2: int) -> int = ti_compile_select_tier(h, [r0, r1, r2]);
 bs_sel3(h: int, r0: int, r1: int, r2: int) -> int = bs_ti_select_tier(h, [r0, r1, r2]);
-main() -> int = ti_self_check() + bs_ti_self_check() + mlir_intrinsics_self_check();
+main() -> int = bs_ti_self_check();
 "#;
-    let combined = format!("{linked}\n\n{bs}\n\n{mlir}\n\n{driver}");
-    let unit = compile_checked_unit("r9_ti_matrix_5x26", &combined)?;
-    let jit = compile_unit_jit(&unit)?;
+    let mlir_driver = r#"
+mlir_eff_flag(a: int, m: int, dit: int, id: int, cs: int) -> int =
+    if mlir_ti_effective_lowering(a, m, dit != 0, id, cs != 0).is_native then 1 else 0;
+main() -> int = mlir_intrinsics_self_check();
+"#;
+    let ti_unit = compile_checked_unit_with_mode(
+        "r9_ti_matrix_ti",
+        &format!("{linked}\n\n{ti_driver}"),
+        ti_mode,
+    )?;
+    let ti_jit = compile_unit_jit(&ti_unit)?;
+    let bs_unit = compile_checked_unit_with_mode(
+        "r9_ti_matrix_bs",
+        &format!("{bs}\n\n{bs_driver}"),
+        bs_mode,
+    )?;
+    let bs_jit = compile_unit_jit(&bs_unit)?;
+    let mlir_unit = compile_checked_unit("r9_ti_matrix_mlir", &format!("{mlir}\n\n{mlir_driver}"))?;
+    let mlir_jit = compile_unit_jit(&mlir_unit)?;
     let mut rt = RtContext::default();
     for arch in [
         TargetArch::X86_64,
@@ -219,7 +296,13 @@ main() -> int = ti_self_check() + bs_ti_self_check() + mlir_intrinsics_self_chec
         TargetArch::Wasm32,
         TargetArch::Riscv64,
     ] {
-        verify_arch_id_matrix(&unit, &jit, &mut rt, arch)?;
+        verify_arch_id_matrix(
+            (&ti_unit, &ti_jit),
+            (&bs_unit, &bs_jit),
+            (&mlir_unit, &mlir_jit),
+            &mut rt,
+            arch,
+        )?;
     }
     let tier_reqs = [cpu_feat::SSE2, cpu_feat::X86_V3, cpu_feat::X86_V4];
     for &h in &[0u64, cpu_feat::SSE2, cpu_feat::X86_V3, cpu_feat::X86_V4] {
@@ -231,8 +314,14 @@ main() -> int = ti_self_check() + bs_ti_self_check() + mlir_intrinsics_self_chec
             OwnedWord::int(tier_reqs[2] as i64),
         ];
         let refs = [&args[0], &args[1], &args[2], &args[3]];
-        assert_eq!(call_jit_i64(&unit, &jit, &mut rt, "ti_sel3", &refs)?, exp);
-        assert_eq!(call_jit_i64(&unit, &jit, &mut rt, "bs_sel3", &refs)?, exp);
+        assert_eq!(
+            call_jit_i64(&ti_unit, &ti_jit, &mut rt, "ti_sel3", &refs)?,
+            exp
+        );
+        assert_eq!(
+            call_jit_i64(&bs_unit, &bs_jit, &mut rt, "bs_sel3", &refs)?,
+            exp
+        );
     }
     Ok(())
 }
@@ -282,8 +371,6 @@ main() -> (int, int, int, int, int, int, int, int, int) = {
         ti_mk_decl(true, true, true, 8, 2, 1, 1, -1, 1, -1),
         [], [],
     );
-    local bs_ok = bs_ti_check_query([1, 9, 3, 0], [1, 2, -1, -1], [-1, 3, -1, -1], [-1, -1, 0, -1], 0);
-    local bs_bad = bs_ti_check_query([1, 9, 0, 3], [1, 2, -1, -1], [-1, 3, -1, -1], [-1, -1, -1, 0], 0);
     local v3_nodit = ti_compile_tier_from_host(0, 1023);
     local m_cs = ti_mk_stage_mod(
         [
@@ -320,7 +407,6 @@ main() -> (int, int, int, int, int, int, int, int, int) = {
         if r_ok.ok { 1 } else { 0 },
         r_all.equiv_guard_errs,
         r_arm.restricted_errs * 100 + r_sig.sig_mismatch_errs * 10 + r_arm.equiv_guard_errs,
-        bs_ok * 10 + bs_bad,
         r_cs.fallbacks_pruned * 10 + r_cs.fallbacks_retained,
         r_mix.specialized_funcs,
         r_mix.tier_variants_created,
@@ -334,11 +420,46 @@ main() -> (int, int, int, int, int, int, int, int, int) = {
 fn t3_query_check_equivalent_and_multi_tier_staging() -> TestRes {
     let linked = link_intrinsics_src()?;
     let bs = read_rel("zed/bootstrap_full/compiler/intrinsics.zed")?;
-    let src = format!("{linked}\n\n{bs}\n\n{T3_QUERY_AND_STAGE_PROBE}");
-    let out = run_jit_canonical("r9_ti_query_and_stage", &src)?;
+    let ti_mode = detect_external_mode(&linked);
+    let bs_mode = detect_external_mode(&bs);
+    let probe = if ti_mode == SyntaxMode::DotAssign {
+        T3_QUERY_AND_STAGE_PROBE
+            .replace("    local ", "    ")
+            .replace(
+                "(int, int, int, int, int, int, int, int, int)",
+                "(int, int, int, int, int, int, int, int)",
+            )
+    } else {
+        T3_QUERY_AND_STAGE_PROBE.replace(
+            "(int, int, int, int, int, int, int, int, int)",
+            "(int, int, int, int, int, int, int, int)",
+        )
+    };
+    let out = run_jit_canonical_with_mode(
+        "r9_ti_query_and_stage",
+        &format!("{linked}\n\n{probe}"),
+        ti_mode,
+    )?;
     assert_eq!(
         out,
-        "tuple:(int:1,int:7,int:111,int:1,int:12,int:1,int:2,int:1,int:1)"
+        "tuple:(int:1,int:7,int:111,int:12,int:1,int:2,int:1,int:1)"
+    );
+    let bs_lp = if bs_mode == SyntaxMode::DotAssign {
+        ""
+    } else {
+        "local "
+    };
+    let bs_probe = format!(
+        "{bs}\n\n\
+         main() -> int = {{\n\
+             {bs_lp}bs_ok = bs_ti_check_query([1, 9, 3, 0], [1, 2, -1, -1], [-1, 3, -1, -1], [-1, -1, 0, -1], 0);\n\
+             {bs_lp}bs_bad = bs_ti_check_query([1, 9, 0, 3], [1, 2, -1, -1], [-1, 3, -1, -1], [-1, -1, -1, 0], 0);\n\
+             bs_ok * 10 + bs_bad\n\
+         }};\n"
+    );
+    assert_eq!(
+        run_jit_canonical_with_mode("r9_ti_query_and_stage_bs", &bs_probe, bs_mode)?,
+        "int:1"
     );
     Ok(())
 }
@@ -355,32 +476,32 @@ fn emit_x64_obj_bytes() -> Result<[Vec<u8>; 3], Box<dyn Error>> {
     let elf = strip_main(&read_rel("zed/backend/x64/elf64.zed")?);
     let driver = r#"
 cat_b(a: [int], b: [int]) -> [int] =
-    loop i { while i < b.len; initial v = a; v' = v.push(b[i] else #outOfBounds -> 0); }.v;
+    loop i { while i < b.len; initial .v = a; v' = v.push(b[i] else #outOfBounds -> 0); }.v;
 emit_obj_a() -> [int] = {
-    local c0 = x64_emit_ti_popcnt_fn();
-    local c1 = x64_emit_ti_lzcnt_fn();
-    local c2 = x64_emit_ti_tzcnt_fn();
-    local c3 = x64_emit_ti_bswap_fn();
-    local o1 = c0.len;
-    local o2 = o1 + c1.len;
-    local o3 = o2 + c2.len;
-    local all = cat_b(cat_b(cat_b(c0, c1), c2), c3);
+    c0 = x64_emit_ti_popcnt_fn();
+    c1 = x64_emit_ti_lzcnt_fn();
+    c2 = x64_emit_ti_tzcnt_fn();
+    c3 = x64_emit_ti_bswap_fn();
+    o1 = c0.len;
+    o2 = o1 + c1.len;
+    o3 = o2 + c2.len;
+    all = cat_b(cat_b(cat_b(c0, c1), c2), c3);
     x64_emit_elf64(all, [0, o1, o2, o3], [c0.len, c1.len, c2.len, c3.len], [], false)
 };
 emit_obj_b() -> [int] = {
-    local c0 = x64_emit_ti_rorx_imm_fn(7);
-    local c1 = x64_emit_ti_sqrtsd_fn();
-    local c2 = x64_emit_ti_vfmadd213sd_fn();
-    local c3 = x64_emit_ti_tier_dispatch_fn(1023, 16383);
-    local o1 = c0.len;
-    local o2 = o1 + c1.len;
-    local o3 = o2 + c2.len;
-    local all = cat_b(cat_b(cat_b(c0, c1), c2), c3);
+    c0 = x64_emit_ti_rorx_imm_fn(7);
+    c1 = x64_emit_ti_sqrtsd_fn();
+    c2 = x64_emit_ti_vfmadd213sd_fn();
+    c3 = x64_emit_ti_tier_dispatch_fn(1023, 16383);
+    o1 = c0.len;
+    o2 = o1 + c1.len;
+    o3 = o2 + c2.len;
+    all = cat_b(cat_b(cat_b(c0, c1), c2), c3);
     x64_emit_elf64(all, [0, o1, o2, o3], [c0.len, c1.len, c2.len, c3.len], [], false)
 };
 emit_obj_c() -> [int] = {
-    local c0 = x64_emit_ti_aesenc_fn();
-    local c1 = x64_emit_ti_pclmulqdq_fn();
+    c0 = x64_emit_ti_aesenc_fn();
+    c1 = x64_emit_ti_pclmulqdq_fn();
     x64_emit_elf64(cat_b(c0, c1), [0, c0.len], [c0.len, c1.len], [], false)
 };
 main() -> int = x64_intrinsics_self_check();
@@ -723,19 +844,19 @@ fn t7_extra_backends_mlir_gpu_and_hdl_contracts() -> TestRes {
     let hdl = read_rel("zed/backend/hdl/intrinsics.zed")?;
     let probe = r#"
 main() -> (int, int, int, int, int, int) = {
-    local m1 = mlir_emit_ti_func(0, 1023, true, 0, true);
-    local m2 = mlir_emit_ti_func(0, 1023, true, 7, true);
-    local g_cu = gpu_ti_audit_target(10, true, true, false);
-    local g_mt = gpu_ti_audit_target(12, true, true, false);
-    local h_bsw = hdl_ti_plan(0, true, 5, true);
-    local h_sq_cs = hdl_ti_plan(0, true, 7, true);
+    m1 = mlir_emit_ti_func(0, 1023, true, 0, true);
+    m2 = mlir_emit_ti_func(0, 1023, true, 7, true);
+    g_cu = gpu_ti_audit_target(10, true, true, false);
+    g_mt = gpu_ti_audit_target(12, true, true, false);
+    h_bsw = hdl_ti_plan(0, true, 5, true);
+    h_sq_cs = hdl_ti_plan(0, true, 7, true);
     (
         mlir_intrinsics_self_check() + gpu_intrinsics_self_check() + hdl_intrinsics_self_check(),
-        if m1 != "" && m2 != "" && m1 != m2 { 1 } else { 0 },
+        if m1 != "" && m2 != "" && m1 != m2 then 1 else 0,
         g_cu[0] * 100 + g_cu[1],
         g_mt[0] * 100 + g_mt[1],
         h_bsw.est_luts + h_bsw.latency_cycles,
-        if !h_sq_cs.is_hardware && h_sq_cs.isochronous { 1 } else { 0 },
+        if !h_sq_cs.is_hardware && h_sq_cs.isochronous then 1 else 0,
     )
 };
 "#;
@@ -750,10 +871,12 @@ main() -> (int, int, int, int, int, int) = {
 #[test]
 fn t8_4way_differential_parity_and_stripped_aot_elf_all_8_entrypoints() -> TestRes {
     let linked = link_intrinsics_src()?;
-    assert_4way_and_elf(
+    let ws_mode = detect_external_mode(&linked);
+    assert_4way_and_elf_with_mode(
         "ti_compiler_4way",
         &format!("{linked}\nmain() -> int = ti_self_check();\n"),
         "int:1",
+        ws_mode,
     )?;
     let entries = [
         (
@@ -793,8 +916,14 @@ fn t8_4way_differential_parity_and_stripped_aot_elf_all_8_entrypoints() -> TestR
         ),
     ];
     for (tag, rel, call) in entries {
-        let src = format!("{}\nmain() -> int = {call};\n", read_rel(rel)?);
-        assert_4way_and_elf(tag, &src, "int:1")?;
+        let raw = read_rel(rel)?;
+        let mode = if rel.starts_with("zed/backend/") {
+            SyntaxMode::DotAssign
+        } else {
+            detect_external_mode(&raw)
+        };
+        let src = format!("{raw}\nmain() -> int = {call};\n");
+        assert_4way_and_elf_with_mode(tag, &src, "int:1", mode)?;
     }
     Ok(())
 }
@@ -803,15 +932,17 @@ fn t8_4way_differential_parity_and_stripped_aot_elf_all_8_entrypoints() -> TestR
 fn t9_fail_closed_negative_controls_all_layers() -> TestRes {
     let linked = link_intrinsics_src()?;
     let bs = read_rel("zed/bootstrap_full/compiler/intrinsics.zed")?;
+    let ti_mode = detect_external_mode(&linked);
+    let bs_mode = detect_external_mode(&bs);
     let x64 = read_rel("zed/backend/x64/intrinsics.zed")?;
     let arm = read_rel("zed/backend/arm64/intrinsics.zed")?;
     let wasm = read_rel("zed/backend/wasm/intrinsics.zed")?;
     let mlir = read_rel("zed/backend/mlir_llvm/intrinsics.zed")?;
     let gpu = read_rel("zed/backend/gpu_verify/intrinsics.zed")?;
     let hdl = read_rel("zed/backend/hdl/intrinsics.zed")?;
-    let probe = r#"
-main() -> int = {
-    local ok = ti_compile_req_mask(9, 0) == -1
+    let ti_probe = r#"
+main() -> int =
+    if ti_compile_req_mask(9, 0) == -1
         && ti_compile_req_mask(0, -1) == -1
         && ti_compile_req_mask(0, 26) == -1
         && !ti_compile_tier_named(0, 99).valid
@@ -830,10 +961,18 @@ main() -> int = {
                 ti_mk_expr(0, -1, -1, -1, 0, 0, -1),
             ], [],
         ).sig_mismatch_errs == 1
-        && bs_ti_check_query([11], [0], [-1], [-1], 0) == 1
+    { 1 } else { 0 };
+"#;
+    let bs_probe = r#"
+main() -> int =
+    if bs_ti_check_query([11], [0], [-1], [-1], 0) == 1
         && bs_ti_req_mask(-1, 0) == -1
         && !bs_ti_effective_native(0, 16383, false, 0, true)
-        && x64_emit_ti_rorx_imm_fn(-1).len == 0
+    { 1 } else { 0 };
+"#;
+    let be_probe = r#"
+main() -> int = {
+    ok = x64_emit_ti_rorx_imm_fn(-1).len == 0
         && x64_emit_ti_rorx_imm_fn(64).len == 0
         && x64_emit_ti_tier_dispatch_fn(-1, 16383).len == 0
         && x64_ti_emit_gated(99, 16383, true, false).len == 0
@@ -854,18 +993,37 @@ main() -> int = {
         && gpu_ti_audit_target(9, true, true, false)[0] == -1
         && !hdl_ti_plan(9, true, 0, false).valid
         && hdl_emit_ti_verilog(0, true, 99, false) == "";
-    if ok { 1 } else { 0 }
+    if ok then 1 else 0
 };
 "#;
-    let combined = format!(
-        "{linked}\n\n{bs}\n\n{x64}\n\n{arm}\n\n{wasm}\n\n{mlir}\n\n{gpu}\n\n{hdl}\n\n{probe}"
+    assert_eq!(
+        run_jit_canonical_with_mode(
+            "r9_ti_neg_ctrls_ti",
+            &format!("{linked}\n\n{ti_probe}"),
+            ti_mode
+        )?,
+        "int:1"
     );
-    assert_eq!(run_jit_canonical("r9_ti_neg_ctrls", &combined)?, "int:1");
+    assert_eq!(
+        run_jit_canonical_with_mode(
+            "r9_ti_neg_ctrls_bs",
+            &format!("{bs}\n\n{bs_probe}"),
+            bs_mode
+        )?,
+        "int:1"
+    );
+    assert_eq!(
+        run_jit_canonical(
+            "r9_ti_neg_ctrls_be",
+            &format!("{x64}\n\n{arm}\n\n{wasm}\n\n{mlir}\n\n{gpu}\n\n{hdl}\n\n{be_probe}"),
+        )?,
+        "int:1"
+    );
     Ok(())
 }
 
 const T10_P0_REGRESSIONS_PROBE: &str = r#"
-main() -> (int, int, int, int, int, int, int, int) = {
+main() -> (int, int, int, int, int, int) = {
     // P0-1a: Single-tier `[x64_v3]` dead `else` (`clmul`) MUST prune BOTH fallbacks (`2/0`).
     local v3 = ti_compile_tier_named(0, 1);
     local r_s1 = ti_compile_stage(ti_mk_stage_mod(
@@ -922,8 +1080,6 @@ main() -> (int, int, int, int, int, int, int, int) = {
         ti_mk_expr(0, -1, -1, -1, 0, 0, -1),
     ];
     local ok_stack = if ti_compile_check_decl(d_plain, n_stack, []).ok
-        && bs_ti_check_query([1, 2, 11, 9, 3, 0], [1, 2, 3, 4, -1, -1], [-1, -1, -1, 5, -1, -1], [-1, -1, -1, -1, 0, -1], 0) == 0
-        && bs_ti_check_query([1, 9, 2, 3, 0], [1, 2, 3, -1, -1], [-1, 4, -1, -1, -1], [-1, -1, -1, 0, -1], 0) == 0
     { 1 } else { 0 };
     // P0-2b: `@equivalent match` arm guard OK, arm body REJECTED; unwrapped `match` arm guard REJECTED!
     local n_mg_ok = [
@@ -943,31 +1099,6 @@ main() -> (int, int, int, int, int, int, int, int) = {
     local ok_match = if ti_compile_check_decl(d_plain, n_mg_ok, []).ok
         && ti_compile_check_decl(d_plain, n_mb_bad, []).equiv_guard_errs == 1
         && ti_compile_check_decl(ti_mk_decl(false, false, true, -1, 0, -1, -1, -1, 0, 1), n_mg_ok, []).equiv_guard_errs == 1
-        && bs_ti_check_query([1, 10, 20, 3, 0], [1, 4, 3, -1, -1], [-1, 2, 4, -1, -1], [-1, -1, -1, 0, -1], 0) == 0
-        && bs_ti_check_query([1, 10, 20, 3, 0], [1, 4, -1, -1, -1], [-1, 2, 3, -1, -1], [-1, -1, -1, 0, -1], 0) == 1
-    { 1 } else { 0 };
-    // P0-3a: Real combinational Verilog (popcnt/clz/ctz/rotl/clmul) + blackbox wrapper (ZERO `7'd0;` / `assign y = x;`).
-    local v_pop = hdl_emit_ti_verilog(0, true, 0, true);
-    local v_clz = hdl_emit_ti_verilog(0, true, 1, true);
-    local v_ctz = hdl_emit_ti_verilog(0, true, 2, true);
-    local v_rot = hdl_emit_ti_verilog(0, true, 3, true);
-    local v_clm = hdl_emit_ti_verilog(0, true, 21, true);
-    local v_aes = hdl_emit_ti_verilog(0, true, 18, true);
-    local ok_hdl = if v_pop == "module zed_ti_popcnt64(input [63:0] x, output reg [6:0] y); integer k; always @* begin y = 7'd0; for (k = 0; k < 64; k = k + 1) y = y + {6'd0, x[k]}; end endmodule"
-        && v_clz != "" && v_ctz != "" && v_rot != "" && v_clm != ""
-        && v_aes == "module zed_ti_wrap(input [63:0] a, input [63:0] b, output [63:0] y); zed_ti_bb_aes_sbox_mixcol_round u0(.a(a), .b(b), .y(y)); endmodule"
-    { 1 } else { 0 };
-    // P0-3b: Exact arity- and type-accurate MLIR IR across unary/binary/ternary/vector/bool & `@cryptosafe` fallback.
-    local m_fma = mlir_emit_ti_func(0, 1023, true, 8, false);
-    local m_rot = mlir_emit_ti_func(0, 1023, true, 3, false);
-    local m_csq = mlir_emit_ti_func(0, 1023, true, 7, true);
-    local m_cop = mlir_emit_ti_func(0, 1023, true, 14, false);
-    local m_u8v = mlir_emit_ti_func(0, 1023, true, 23, false);
-    local ok_mlir = if m_fma == "func.func @zed_ti_call(%a: f64, %b: f64, %c: f64) -> f64 { %r = math.fma %a, %b, %c : f64; return %r : f64 }"
-        && m_rot == "func.func @zed_ti_call(%a: i64, %b: i64) -> i64 { %r = llvm.fshl.i64 %a, %a, %b : i64; return %r : i64 }"
-        && m_csq == "func.func @zed_ti_call(%a: f64) -> f64 { %r = func.call @zed_fallback(%a) : (f64) -> f64; return %r : f64 }"
-        && m_cop == "func.func @zed_ti_call(%a: f64, %b: f64) -> f64 { %r = math.copysign %a, %b : f64; return %r : f64 }"
-        && m_u8v == "func.func @zed_ti_call(%a: vector<16xi8>) -> i1 { %r = vector.utf8.swizzle %a : (vector<16xi8>) -> i1; return %r : i1 }"
     { 1 } else { 0 };
     (
         r_s1.fallbacks_pruned * 10 + r_s1.fallbacks_retained,
@@ -975,10 +1106,35 @@ main() -> (int, int, int, int, int, int, int, int) = {
         r_cb.fallbacks_pruned * 10 + r_cb.fallbacks_retained,
         ok_stack,
         ok_match,
-        ok_hdl,
-        ok_mlir,
         r_s1.pruned_gammas + r_m1.pruned_gammas + r_cb.pruned_gammas,
     )
+};
+"#;
+
+const T10_BE_REGRESSIONS_PROBE: &str = r#"
+main() -> (int, int) = {
+    v_pop = hdl_emit_ti_verilog(0, true, 0, true);
+    v_clz = hdl_emit_ti_verilog(0, true, 1, true);
+    v_ctz = hdl_emit_ti_verilog(0, true, 2, true);
+    v_rot = hdl_emit_ti_verilog(0, true, 3, true);
+    v_clm = hdl_emit_ti_verilog(0, true, 21, true);
+    v_aes = hdl_emit_ti_verilog(0, true, 18, true);
+    ok_hdl = if v_pop == "module zed_ti_popcnt64(input [63:0] x, output reg [6:0] y); integer k; always @* begin y = 7'd0; for (k = 0; k < 64; k = k + 1) y = y + {6'd0, x[k]}; end endmodule"
+        && v_clz != "" && v_ctz != "" && v_rot != "" && v_clm != ""
+        && v_aes == "module zed_ti_wrap(input [63:0] a, input [63:0] b, output [63:0] y); zed_ti_bb_aes_sbox_mixcol_round u0(.a(a), .b(b), .y(y)); endmodule"
+    then 1 else 0;
+    m_fma = mlir_emit_ti_func(0, 1023, true, 8, false);
+    m_rot = mlir_emit_ti_func(0, 1023, true, 3, false);
+    m_csq = mlir_emit_ti_func(0, 1023, true, 7, true);
+    m_cop = mlir_emit_ti_func(0, 1023, true, 14, false);
+    m_u8v = mlir_emit_ti_func(0, 1023, true, 23, false);
+    ok_mlir = if m_fma == "func.func @zed_ti_call(%a: f64, %b: f64, %c: f64) -> f64 { %r = math.fma %a, %b, %c : f64; return %r : f64 }"
+        && m_rot == "func.func @zed_ti_call(%a: i64, %b: i64) -> i64 { %r = llvm.fshl.i64 %a, %a, %b : i64; return %r : i64 }"
+        && m_csq == "func.func @zed_ti_call(%a: f64) -> f64 { %r = func.call @zed_fallback(%a) : (f64) -> f64; return %r : f64 }"
+        && m_cop == "func.func @zed_ti_call(%a: f64, %b: f64) -> f64 { %r = math.copysign %a, %b : f64; return %r : f64 }"
+        && m_u8v == "func.func @zed_ti_call(%a: vector<16xi8>) -> i1 { %r = vector.utf8.swizzle %a : (vector<16xi8>) -> i1; return %r : i1 }"
+    then 1 else 0;
+    (ok_hdl, ok_mlir)
 };
 "#;
 
@@ -986,12 +1142,36 @@ main() -> (int, int, int, int, int, int, int, int) = {
 fn t10_p0_regressions_dead_arms_equiv_unwrap_and_ir_accuracy() -> TestRes {
     let linked = link_intrinsics_src()?;
     let bs = read_rel("zed/bootstrap_full/compiler/intrinsics.zed")?;
+    let ti_mode = detect_external_mode(&linked);
+    let bs_mode = detect_external_mode(&bs);
     let mlir = read_rel("zed/backend/mlir_llvm/intrinsics.zed")?;
     let hdl = read_rel("zed/backend/hdl/intrinsics.zed")?;
-    let src = format!("{linked}\n\n{bs}\n\n{mlir}\n\n{hdl}\n\n{T10_P0_REGRESSIONS_PROBE}");
+    let ti_probe = if ti_mode == SyntaxMode::DotAssign {
+        T10_P0_REGRESSIONS_PROBE.replace("    local ", "    ")
+    } else {
+        T10_P0_REGRESSIONS_PROBE.to_owned()
+    };
+    let ti_src = format!("{linked}\n\n{ti_probe}");
     assert_eq!(
-        run_jit_canonical("r9_ti_p0_regressions", &src)?,
-        "tuple:(int:20,int:20,int:10,int:1,int:1,int:1,int:1,int:3)"
+        run_jit_canonical_with_mode("r9_ti_p0_ti", &ti_src, ti_mode)?,
+        "tuple:(int:20,int:20,int:10,int:1,int:1,int:3)"
+    );
+    let bs_probe = r#"
+main() -> int =
+    if bs_ti_check_query([1, 2, 11, 9, 3, 0], [1, 2, 3, 4, -1, -1], [-1, -1, -1, 5, -1, -1], [-1, -1, -1, -1, 0, -1], 0) == 0
+        && bs_ti_check_query([1, 9, 2, 3, 0], [1, 2, 3, -1, -1], [-1, 4, -1, -1, -1], [-1, -1, -1, 0, -1], 0) == 0
+        && bs_ti_check_query([1, 10, 20, 3, 0], [1, 4, 3, -1, -1], [-1, 2, 4, -1, -1], [-1, -1, -1, 0, -1], 0) == 0
+        && bs_ti_check_query([1, 10, 20, 3, 0], [1, 4, -1, -1, -1], [-1, 2, 3, -1, -1], [-1, -1, -1, 0, -1], 0) == 1
+    { 1 } else { 0 };
+"#;
+    assert_eq!(
+        run_jit_canonical_with_mode("r9_ti_p0_bs", &format!("{bs}\n\n{bs_probe}"), bs_mode)?,
+        "int:1"
+    );
+    let be_src = format!("{mlir}\n\n{hdl}\n\n{T10_BE_REGRESSIONS_PROBE}");
+    assert_eq!(
+        run_jit_canonical("r9_ti_p0_be", &be_src)?,
+        "tuple:(int:1,int:1)"
     );
     Ok(())
 }

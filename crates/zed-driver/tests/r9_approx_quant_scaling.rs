@@ -22,7 +22,7 @@ use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
     WorkExpectation, black_box, check_scaling,
 };
-use zed_check::{check_module_source, elaborate_unit_checked};
+use zed_check::{CheckConfig, check_module_source_with_config, elaborate_unit_checked};
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_intern::{Interner, SymId};
 use zed_opt::{PipelineOptConfig, optimize_module};
@@ -44,7 +44,8 @@ fn read_approx_quant_module(rel: &str) -> Result<String, Box<dyn Error>> {
 
 fn compile_opt_jit(src: &str, entry_name: &str) -> Result<(JitModule, SymId), Box<dyn Error>> {
     let mut interner = Interner::new();
-    let (parsed, resolved, typed) = check_module_source(FileId(0), src, &mut interner);
+    let (parsed, resolved, typed) =
+        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::DOT_ASSIGN);
     assert!(
         parsed.errors.is_empty(),
         "parse errors: {:?}",

@@ -1,180 +1,181 @@
-// Self-hosted pure-Zed WebAssembly 1.0 + SIMD128 (`0xfd`) binary intrinsic module
-// emitter (`zed/backend/wasm/intrinsics.zed`, `R9-04b/target-intrinsics-selfhost`):
-// Emits real Wasm32 binaries for `i64.popcnt (0x7b)`, `i64.clz (0x79)`, `i64.ctz (0x7a)`,
-// `i64.rotl (0x89)`, `f64.sqrt (0x9f)`, `f64.abs (0x99)`, live SIMD128 `i8x16.swizzle`
-// (`0xfd 0x0e`), and scalar vs SIMD128 tier mask dispatch.
+//! Self-hosted pure-Zed WebAssembly 1.0 + SIMD128 (`0xfd`) binary intrinsic module emitter
+//! (`zed/backend/wasm/intrinsics.zed`, `R9-04b/target-intrinsics-selfhost`): Emits real Wasm32 binaries for
+//! `i64.popcnt (0x7b)`, `i64.clz (0x79)`, `i64.ctz (0x7a)`, `i64.rotl (0x89)`, `f64.sqrt (0x9f)`,
+//! `f64.abs (0x99)`, live SIMD128 `i8x16.swizzle` (`0xfd 0x0e`), and scalar vs SIMD128 tier mask dispatch.
 
 local wst_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local wst_append(dst: [int], src: [int]) -> [int] =
-    loop i { while i < src.len; initial out = dst; out' = out.push(wst_gi(src, i, 0)); }.out;
+local wst_append(dst: [int], src: [int]) -> [int] = loop i {
+  while i < src.len;
+  initial .out = dst;
+  out' = out.push(wst_gi(src, i, 0));
+}.out;
 
-local wst_uleb(buf: [int], v: int) -> [int] =
-    if v <= 0 {
-        buf.push(0)
-    } else {
-        loop {
-            initial cur = v; initial out = buf; initial done = false;
-            while !done;
-            local b = bitAnd(cur, 127);
-            local nxt = shr(cur, 7);
-            out' = out.push(if nxt > 0 { bitOr(b, 128) } else { b });
-            cur' = nxt;
-            done' = nxt == 0;
-        }.out
-    };
+local wst_uleb(buf: [int], v: int) -> [int] = if v <= 0 then buf.push(0) else loop {
+  initial cur = v;
+  initial .out = buf;
+  initial done = false;
+  while !done;
+  b = bitAnd(cur, 127);
+  nxt = shr(cur, 7);
+  out' = out.push(if nxt > 0 then bitOr(b, 128) else b);
+  cur' = nxt;
+  done' = nxt == 0;
+}.out;
 
-local wst_sleb(buf: [int], v: int) -> [int] =
-    loop {
-        initial cur = v; initial out = buf; initial done = false;
-        while !done;
-        local b = bitAnd(cur, 127);
-        local nxt = shr(cur, 7);
-        local fin = (nxt == 0 && bitAnd(b, 64) == 0) || (nxt == -1 && bitAnd(b, 64) != 0);
-        out' = out.push(if fin { b } else { bitOr(b, 128) });
-        cur' = nxt;
-        done' = fin;
-    }.out;
+local wst_sleb(buf: [int], v: int) -> [int] = loop {
+  initial cur = v;
+  initial .out = buf;
+  initial done = false;
+  while !done;
+  b = bitAnd(cur, 127);
+  nxt = shr(cur, 7);
+  fin = nxt == 0 && bitAnd(b, 64) == 0 || nxt == -1 && bitAnd(b, 64) != 0;
+  out' = out.push(if fin then b else bitOr(b, 128));
+  cur' = nxt;
+  done' = fin;
+}.out;
 
-local wst_sec(buf: [int], sec_id: int, body: [int]) -> [int] =
-    wst_append(wst_uleb(buf.push(sec_id), body.len), body);
+local wst_sec(buf: [int], sec_id: int, body: [int]) -> [int] = wst_append(
+  wst_uleb(buf.push(sec_id), body.len),
+  body,
+);
 
 // Builds a minimal Wasm32 module exporting `"op"` (`[111, 112]`) with signature `ty_body`.
-local wst_build_mod(ty_body: [int], expr: [int], mem_bytes: [int]) -> [int] = {
-    local hdr = [0, 97, 115, 109, 1, 0, 0, 0];
-    local m1 = wst_sec(hdr, 1, ty_body);
-    local m2 = wst_sec(m1, 3, [1, 0]);
-    local has_mem = mem_bytes.len > 0;
-    local m3 = if has_mem { wst_sec(m2, 5, [1, 0, 1]) } else { m2 };
-    local m4 = wst_sec(m3, 7, [1, 2, 111, 112, 0, 0]);
-    local fn_body = wst_append([0], expr).push(11);
-    local code_sec = wst_append(wst_uleb([1], fn_body.len), fn_body);
-    local m5 = wst_sec(m4, 10, code_sec);
-    if has_mem {
-        local d0 = wst_uleb([1, 0, 65, 0, 11], mem_bytes.len);
-        wst_sec(m5, 11, wst_append(d0, mem_bytes))
-    } else {
-        m5
-    }
-};
+local wst_build_mod(ty_body: [int], expr: [int], mem_bytes: [int]) -> [int] {
+  hdr = [0, 97, 115, 109, 1, 0, 0, 0];
+  m1 = wst_sec(hdr, 1, ty_body);
+  m2 = wst_sec(m1, 3, [1, 0]);
+  has_mem = mem_bytes.len > 0;
+  m3 = if has_mem then wst_sec(m2, 5, [1, 0, 1]) else m2;
+  m4 = wst_sec(m3, 7, [1, 2, 111, 112, 0, 0]);
+  fn_body = wst_append([0], expr).push(11);
+  code_sec = wst_append(wst_uleb([1], fn_body.len), fn_body);
+  m5 = wst_sec(m4, 10, code_sec);
+  if has_mem {
+    d0 = wst_uleb([1, 0, 65, 0, 11], mem_bytes.len);
+    wst_sec(m5, 11, wst_append(d0, mem_bytes))
+  } else { m5 }
+}
 
 // --- 1. Native Wasm32 Scalar Bitwise & Exact IEEE-754 FP Emitters ---
 
-// `(i64) -> (i64)`: `0x79=clz, 0x7a=ctz, 0x7b=popcnt`
-wasm_emit_ti_i64_unary_module(opcode: int) -> [int] =
-    if opcode != 121 && opcode != 122 && opcode != 123 {
-        []
-    } else {
-        wst_build_mod([1, 96, 1, 126, 1, 126], [32, 0, opcode], [])
-    };
+/// Emits a `(i64) -> (i64)` Wasm32 module for unary [opcode] (`0x79` clz, `0x7a` ctz, `0x7b` popcnt), or
+/// `[]`.
+wasm_emit_ti_i64_unary_module(opcode: int) -> [int] = if opcode != 121
+  && opcode != 122
+  && opcode != 123 then [] else wst_build_mod([1, 96, 1, 126, 1, 126], [32, 0, opcode], []);
 
-// `(i64, i64) -> (i64)`: `0x89=rotl, 0x8a=rotr`
-wasm_emit_ti_i64_rot_module(opcode: int) -> [int] =
-    if opcode != 137 && opcode != 138 {
-        []
-    } else {
-        wst_build_mod([1, 96, 2, 126, 126, 1, 126], [32, 0, 32, 1, opcode], [])
-    };
+/// Emits a `(i64, i64) -> (i64)` Wasm32 module for rotate [opcode] (`0x89` rotl, `0x8a` rotr), or `[]`.
+wasm_emit_ti_i64_rot_module(opcode: int) -> [int] = if opcode != 137
+  && opcode != 138 then [] else wst_build_mod([1, 96, 2, 126, 126, 1, 126], [32, 0, 32, 1, opcode], []);
 
-// `(f64) -> (f64)`: `0x99=abs, 0x9b=ceil, 0x9c=floor, 0x9d=trunc, 0x9e=nearest, 0x9f=sqrt`
-wasm_emit_ti_f64_unary_module(opcode: int) -> [int] =
-    if opcode != 153 && opcode != 155 && opcode != 156
-        && opcode != 157 && opcode != 158 && opcode != 159 {
-        []
-    } else {
-        wst_build_mod([1, 96, 1, 124, 1, 124], [32, 0, opcode], [])
-    };
+/// Emits a `(f64) -> (f64)` Wasm32 module for exact IEEE-754 unary [opcode] (`0x99`, `0x9b..=0x9f`), or `[]`.
+wasm_emit_ti_f64_unary_module(opcode: int) -> [int] = if opcode != 153
+  && opcode != 155
+  && opcode != 156
+  && opcode != 157
+  && opcode != 158
+  && opcode != 159 then [] else wst_build_mod([1, 96, 1, 124, 1, 124], [32, 0, opcode], []);
 
 // --- 2. Real Wasm SIMD128 (`0xfd 0x0e` `i8x16.swizzle`) Live-Executable Module ---
 
-// Exports `op(lane: i32) -> i32`: loads `table[0..16]` and `perm[0..16]` from linear memory,
-// executes hardware `i8x16.swizzle` (`0xfd 0x0e`), stores at offset 32, and returns `out[lane]`.
-wasm_emit_ti_simd128_swizzle_module(table16: [int], perm16: [int]) -> [int] =
-    if table16.len != 16 || perm16.len != 16 {
-        []
-    } else {
-        local mem_ok = loop i {
-            while i < 16;
-            initial ok = true;
-            local a = wst_gi(table16, i, -1);
-            local b = wst_gi(perm16, i, -1);
-            ok' = ok && a >= 0 && a <= 255 && b >= 0 && b <= 255;
-        }.ok;
-        if !mem_ok {
-            []
-        } else {
-            local seg = wst_append(table16, perm16);
-            // `i32.const 32; i32.const 0; v128.load 0 0; i32.const 16; v128.load 0 0;`
-            // `i8x16.swizzle; v128.store 0 0; local.get 0; i32.const 32; i32.add; i32.load8_u 0 0`
-            local expr = [
-                65, 32,
-                65, 0, 253, 0, 0, 0,
-                65, 16, 253, 0, 0, 0,
-                253, 14,
-                253, 11, 0, 0,
-                32, 0, 65, 32, 106, 45, 0, 0,
-            ];
-            wst_build_mod([1, 96, 1, 127, 1, 127], expr, seg)
-        }
-    };
+/// Emits a live-executable Wasm SIMD128 `i8x16.swizzle` (`0xfd 0x0e`) module over 16-byte [table16] and
+/// [perm16].
+wasm_emit_ti_simd128_swizzle_module(table16: [int], perm16: [int]) -> [int] = if table16.len != 16
+  || perm16.len != 16 { [] } else {
+  mem_ok = loop i {
+    while i < 16;
+    initial .ok = true;
+    a = wst_gi(table16, i, -1);
+    b = wst_gi(perm16, i, -1);
+    ok' = ok && a >= 0 && a <= 255 && b >= 0 && b <= 255;
+  }.ok;
+  if !mem_ok { [] } else {
+    seg = wst_append(table16, perm16);
+    // `i32.const 32; i32.const 0; v128.load 0 0; i32.const 16; v128.load 0 0;`
+    // `i8x16.swizzle; v128.store 0 0; local.get 0; i32.const 32; i32.add; i32.load8_u 0 0`
+    expr = [
+      65,
+      32,
+      65,
+      0,
+      253,
+      0,
+      0,
+      0,
+      65,
+      16,
+      253,
+      0,
+      0,
+      0,
+      253,
+      14,
+      253,
+      11,
+      0,
+      0,
+      32,
+      0,
+      65,
+      32,
+      106,
+      45,
+      0,
+      0,
+    ];
+    wst_build_mod([1, 96, 1, 127, 1, 127], expr, seg)
+  }
+};
 
 // --- 3. Scalar (`0`) vs SIMD128 (`1`) Runtime Tier Dispatcher ---
 
-wasm_emit_ti_tier_dispatch_module(simd128_mask: int) -> [int] =
-    if simd128_mask < 0 {
-        []
-    } else {
-        // `(local.get 0 & simd128_mask) == simd128_mask` -> returns `i32` (`1` or `0`)
-        local e0 = wst_sleb([32, 0, 66], simd128_mask).push(131);
-        local e1 = wst_sleb(e0.push(66), simd128_mask).push(81);
-        wst_build_mod([1, 96, 1, 126, 1, 127], e1, [])
-    };
+/// Emits a Wasm32 runtime capability dispatcher returning `1` iff host bits cover [simd128_mask], else `0`.
+wasm_emit_ti_tier_dispatch_module(simd128_mask: int) -> [int] = if simd128_mask < 0 { [] } else {
+  // `(local.get 0 & simd128_mask) == simd128_mask` -> returns `i32` (`1` or `0`)
+  e0 = wst_sleb([32, 0, 66], simd128_mask).push(131);
+  e1 = wst_sleb(e0.push(66), simd128_mask).push(81);
+  wst_build_mod([1, 96, 1, 126, 1, 127], e1, [])
+};
 
 // --- 4. Tier & `@cryptosafe` Gated Emitter ---
 
-wasm_ti_emit_gated(id: int, tier_mask: int, ct_dit: bool, in_cs: bool) -> [int] =
-    if id == 0 {
-        if in_cs && !ct_dit { [] } else { wasm_emit_ti_i64_unary_module(123) }
-    } else if id == 1 {
-        if in_cs && !ct_dit { [] } else { wasm_emit_ti_i64_unary_module(121) }
-    } else if id == 2 {
-        if in_cs && !ct_dit { [] } else { wasm_emit_ti_i64_unary_module(122) }
-    } else if id == 3 {
-        if in_cs && !ct_dit { [] } else { wasm_emit_ti_i64_rot_module(137) }
-    } else if id == 4 {
-        if in_cs && !ct_dit { [] } else { wasm_emit_ti_i64_rot_module(138) }
-    } else if id == 7 {
-        if in_cs { [] } else { wasm_emit_ti_f64_unary_module(159) }
-    } else if id == 9 {
-        if in_cs { [] } else { wasm_emit_ti_f64_unary_module(153) }
-    } else if id == 24 {
-        if bitAnd(tier_mask, 1048576) != 1048576 || (in_cs && !ct_dit) {
-            []
-        } else {
-            wasm_emit_ti_simd128_swizzle_module(
-                [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160],
-                [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
-            )
-        }
-    } else {
-        []
-    };
+/// Emits a Wasm32 module for intrinsic [id] gated on [tier_mask], [ct_dit], and [in_cs], returning `[]` on
+/// fallback.
+wasm_ti_emit_gated(id: int, tier_mask: int, ct_dit: bool, in_cs: bool) -> [int] = if id == 0 {
+  if in_cs && !ct_dit then [] else wasm_emit_ti_i64_unary_module(123)
+} else if id == 1 { if in_cs && !ct_dit then [] else wasm_emit_ti_i64_unary_module(121) } else if id == 2 {
+  if in_cs && !ct_dit then [] else wasm_emit_ti_i64_unary_module(122)
+} else if id == 3 { if in_cs && !ct_dit then [] else wasm_emit_ti_i64_rot_module(137) } else if id == 4 {
+  if in_cs && !ct_dit then [] else wasm_emit_ti_i64_rot_module(138)
+} else if id == 7 { if in_cs then [] else wasm_emit_ti_f64_unary_module(159) } else if id == 9 {
+  if in_cs then [] else wasm_emit_ti_f64_unary_module(153)
+} else if id == 24 {
+  if bitAnd(tier_mask, 1048576) != 1048576
+    || in_cs && !ct_dit then [] else wasm_emit_ti_simd128_swizzle_module(
+    [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160],
+    [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+  )
+} else { [] };
 
-wasm_ti_emit_batch(ids: [int], tier_mask: int) -> int =
-    loop i {
-        while i < ids.len;
-        initial total = 0;
-        total' = total + wasm_ti_emit_gated(wst_gi(ids, i, -1), tier_mask, true, false).len;
-    }.total;
+/// Linear batch emitter summing Wasm module byte lengths across [ids] under [tier_mask] for PMU scaling.
+wasm_ti_emit_batch(ids: [int], tier_mask: int) -> int = loop i {
+  while i < ids.len;
+  initial .total = 0;
+  total' = total + wasm_ti_emit_gated(wst_gi(ids, i, -1), tier_mask, true, false).len;
+}.total;
 
-wasm_intrinsics_self_check() -> int = {
-    local ok = wasm_ti_emit_gated(0, 0, true, true).len > 20
-        && wasm_ti_emit_gated(0, 0, false, true).len == 0
-        && wasm_ti_emit_gated(7, 0, true, false).len > 20
-        && wasm_ti_emit_gated(7, 0, true, true).len == 0
-        && wasm_ti_emit_gated(24, 0, true, false).len == 0
-        && wasm_ti_emit_gated(24, 1048576, true, true).len > 50
-        && wasm_emit_ti_tier_dispatch_module(1048576).len > 20
-        && wasm_emit_ti_i64_unary_module(99).len == 0;
-    if ok { 1 } else { 0 }
-};
+/// Self-check verifying [wasm_ti_emit_gated], [wasm_emit_ti_tier_dispatch_module], and invalid-opcode
+/// rejection.
+wasm_intrinsics_self_check() -> int {
+  ok = wasm_ti_emit_gated(0, 0, true, true).len > 20
+    && wasm_ti_emit_gated(0, 0, false, true).len == 0
+    && wasm_ti_emit_gated(7, 0, true, false).len > 20
+    && wasm_ti_emit_gated(7, 0, true, true).len == 0
+    && wasm_ti_emit_gated(24, 0, true, false).len == 0
+    && wasm_ti_emit_gated(24, 1048576, true, true).len > 50
+    && wasm_emit_ti_tier_dispatch_module(1048576).len > 20
+    && wasm_emit_ti_i64_unary_module(99).len == 0;
+  if ok then 1 else 0
+}

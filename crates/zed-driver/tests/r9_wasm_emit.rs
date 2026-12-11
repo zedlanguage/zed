@@ -23,14 +23,14 @@ use std::process::Command;
 use zed_codegen::strategy::{LowerSupport, NumericCarrier, TargetKind, target_profile};
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf};
 use zed_driver::{
-    BuildConfig, CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, build_aot, compile_source,
-    inspect_elf64, verify_differential, word_to_kernel,
+    BuildConfig, CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode, build_aot,
+    compile_source_with_mode, inspect_elf64, verify_differential_with_mode, word_to_kernel,
 };
 use zed_intern::Interner;
 use zed_kernel::Value;
 use zed_rt::{OwnedWord, RtContext, Word};
 use zed_span::FileId;
-use zed_syntax::{format_module, parse_module};
+use zed_syntax::{format_source_canonical_with_mode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -65,7 +65,8 @@ fn assert_4way_with_entry(
     entry_src: &str,
 ) -> Result<String, Box<dyn Error>> {
     let full = format!("{body_src}\n{entry_src}\n");
-    let rep = verify_differential(tag, &full, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, &full, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     if rep.jit_pre_pe_canonical != rep.jit_post_pe_canonical
         || rep.jit_post_pe_canonical != rep.aot_canonical
         || rep.kernel_canonical != rep.aot_canonical
@@ -101,7 +102,12 @@ fn compile_combined_jit() -> Result<(zed_driver::CompiledUnit, JitModule), Box<d
         "{}\nmain() -> int = wasm_bin_self_check() + wasm_gc_self_check() + wasm_wasi_self_check() + wasm_emit_self_check();\n",
         load_combined_source()?
     );
-    let unit = compile_source("wasm_backend_combined.zed", &src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "wasm_backend_combined.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     if unit.has_errors() {
         return Err(format!(
             "compile failed:\n{}",
@@ -297,24 +303,24 @@ fn wasm_backend_modules_parse_format_and_check_cleanly() -> TestRes {
             return Err(format!("{rel} exceeds 500 LOC budget ({loc})").into());
         }
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(0), &src, &mut interner);
+        let parsed = parse_module_with_mode(FileId(0), &src, &mut interner, SyntaxMode::DotAssign);
         if !parsed.errors.is_empty() || parsed.top_decls.is_empty() {
             return Err(format!("{rel} parse errors: {:?}", parsed.errors).into());
         }
-        let fmt1 = format_module(&parsed.arena, &interner, &parsed.top_decls);
-        let mut interner2 = Interner::new();
-        let parsed2 = parse_module(FileId(1), &fmt1, &mut interner2);
-        if !parsed2.errors.is_empty() {
-            return Err(format!("{rel} formatted re-parse errors: {:?}", parsed2.errors).into());
+        let fmt1 = format_source_canonical_with_mode(FileId(0), &src, SyntaxMode::DotAssign)?;
+        if fmt1.changed {
+            return Err(format!("{rel}: CanonFmt(DotAssign) drift detected").into());
         }
-        let fmt2 = format_module(&parsed2.arena, &interner2, &parsed2.top_decls);
-        if fmt1 != fmt2 {
+        let fmt2 =
+            format_source_canonical_with_mode(FileId(1), &fmt1.formatted, SyntaxMode::DotAssign)?;
+        if fmt1.formatted != fmt2.formatted {
             return Err(format!("{rel}: formatter is not idempotent").into());
         }
-        let unit = compile_source(rel, &src, CompileConfig::default())?;
-        if unit.has_errors() {
+        let unit =
+            compile_source_with_mode(rel, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
+        if unit.has_errors() || unit.diagnostics.warning_count() > 0 {
             return Err(format!(
-                "{rel} compile errors:\n{}",
+                "{rel} compile diagnostics:\n{}",
                 unit.render_diagnostics(zed_driver::DiagFormat::Plain)
             )
             .into());
@@ -364,7 +370,12 @@ fn wasm_backend_4way_differential_parity_and_stripped_elf_audit() -> TestRes {
     // Build a stripped standalone AOT ELF of the combined Wasm backend and audit
     // size < 1 MB AND zero compiler symbols across BOTH defined and undefined tables!
     let full = format!("{combined}\n{combined_entry}\n");
-    let unit = compile_source("r9_wasm_combined_elf.zed", &full, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "r9_wasm_combined_elf.zed",
+        &full,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     let tmp_bin = std::env::temp_dir().join(format!("zed-r9-wasm-aot-{}", std::process::id()));
     let mut build_cfg = BuildConfig::new(&tmp_bin);
     build_cfg.opt_level = OptLevel::Speed;

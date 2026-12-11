@@ -9,7 +9,9 @@ use zed_resolve::{
     PinSource,
 };
 use zed_span::{BytePos, FileId, Span};
-use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId};
+use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, InitTarget, Stmt};
+
+use crate::workspace_fs::{find_ident_offset, is_ident_byte, push_valid_edit};
 
 /// Converts a [`ManifestError`] into a structured [`DiagDoc`] with repair hints.
 #[must_use]
@@ -371,5 +373,128 @@ fn push_reserved_if_needed(
                 .to_owned(),
         );
         diagnostics.push(doc);
+    }
+}
+
+/// Rewrites retired `Legacy` block/loop syntax (`local` prefix, un-dotted
+/// exposed `initial` and Form-2 bindings) when linking a `Legacy`-parsed unit
+/// into a [`SyntaxMode::DotAssign`] workspace (`O(|AST|)` iterative).
+pub(crate) fn collect_legacy_block_local_strip_edits(
+    source: &str,
+    arena: &AstArena,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let bytes = source.as_bytes();
+    for raw in 0..u32::try_from(arena.expr_count()).unwrap_or(u32::MAX) {
+        let Some(Expr::Block { stmts, tail }) = arena.expr(ExprId(raw)) else {
+            continue;
+        };
+        for stmt in stmts {
+            let (is_local, decl_span) = match arena.stmt(*stmt) {
+                Some(Stmt::Bind { local: true, .. }) => (true, None),
+                Some(Stmt::Bind {
+                    local: false,
+                    targets,
+                    ..
+                }) if tail.is_none() && !matches!(targets.as_slice(), [BindTarget::Wild]) => {
+                    if let Some(sp) = arena.stmt_span(*stmt) {
+                        let s = sp.start.as_usize();
+                        if !(source.get(s..s.saturating_add(3)) == Some("let")
+                            && bytes.get(s + 3).is_some_and(u8::is_ascii_whitespace))
+                        {
+                            push_dot_prefixes(source, s, sp.end.as_usize(), edits);
+                        }
+                    }
+                    continue;
+                }
+                Some(Stmt::Initial {
+                    target: InitTarget::Typed { .. } | InitTarget::Names(_),
+                    ..
+                }) => {
+                    if let Some(sp) = arena.stmt_span(*stmt) {
+                        let s = sp.start.as_usize();
+                        if source.get(s..s.saturating_add(7)) == Some("initial") {
+                            push_dot_prefixes(source, s + 7, sp.end.as_usize(), edits);
+                        }
+                    }
+                    continue;
+                }
+                Some(&Stmt::Decl(mut did)) => {
+                    while let Some(Decl::Annotated { decl, .. }) = arena.decl(did) {
+                        did = *decl;
+                    }
+                    let loc = matches!(
+                        arena.decl(did),
+                        Some(
+                            Decl::Bind { local: true, .. }
+                                | Decl::Function { local: true, .. }
+                                | Decl::Method { local: true, .. }
+                                | Decl::TypeAlias { local: true, .. }
+                                | Decl::Struct { local: true, .. }
+                        )
+                    );
+                    (loc, arena.decl_span(did))
+                }
+                _ => (false, None),
+            };
+            if !is_local {
+                continue;
+            }
+            let s = arena
+                .stmt_span(*stmt)
+                .or(decl_span)
+                .map_or(usize::MAX, |sp| sp.start.as_usize());
+            let mut probe = s;
+            if source.get(probe..probe.saturating_add(5)) != Some("local")
+                && let Some(dsp) = decl_span
+                && let Some(slice) = source.get(s..dsp.end.as_usize())
+                && let Some(rel) = find_ident_offset(slice, "local")
+            {
+                probe = s + rel;
+            }
+            if source.get(probe..probe.saturating_add(5)) == Some("local")
+                && bytes.get(probe + 5).is_some_and(u8::is_ascii_whitespace)
+            {
+                let mut end = probe + 5;
+                while bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
+                    end += 1;
+                }
+                push_valid_edit(source, probe, end, String::new(), edits);
+            }
+        }
+    }
+}
+
+fn push_dot_prefixes(
+    source: &str,
+    start: usize,
+    end: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let b = source.as_bytes();
+    let lim = end.min(b.len());
+    let mut i = start;
+    loop {
+        while i < lim && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= lim || !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
+            break;
+        }
+        let id_start = i;
+        while i < lim && is_ident_byte(b[i]) {
+            i += 1;
+        }
+        if !(i - id_start == 1 && b[id_start] == b'_') && b.get(i) != Some(&b'\'') {
+            push_valid_edit(source, id_start, id_start, ".".to_owned(), edits);
+        }
+        while i < lim && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < lim && b[i] == b',' {
+            i += 1;
+        } else {
+            break;
+        }
     }
 }

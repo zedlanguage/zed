@@ -23,8 +23,8 @@ use zed_codegen::{
     emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, format_word_surface, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, format_word_surface, inspect_elf64, verify_differential_with_mode,
 };
 use zed_rt::ffi_arena::{
     DLDataType, DLDataTypeCode, DLDeviceType, DLPACK_FLAG_BITMASK_IS_COPIED,
@@ -33,7 +33,7 @@ use zed_rt::ffi_arena::{
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{format_source_canonical_with_mode, parse_module_with_mode};
 use zed_zir::layout::{SwizzleSpec, apply_gf2_masks};
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -81,21 +81,23 @@ fn read_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
-    assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
+    const { assert!(CheckConfig::DOT_ASSIGN.dot_assign) };
     let mut interner = zed_intern::Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
     assert!(
         parsed.errors.is_empty(),
         "[{name}] parse errors: {:?}",
         parsed.errors
     );
-    let fmt1 = format_source(name, src)?;
-    let fmt2 = format_source(name, &fmt1.formatted)?;
+    let fmt1 = format_source_canonical_with_mode(FileId(0), src, SyntaxMode::DotAssign)?;
+    let fmt2 =
+        format_source_canonical_with_mode(FileId(1), &fmt1.formatted, SyntaxMode::DotAssign)?;
     assert_eq!(
         fmt1.formatted, fmt2.formatted,
         "[{name}] formatter not idempotent"
     );
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
         "[{name}] zed-check diagnostics:\n{}",
@@ -152,7 +154,12 @@ fn call_fn_surface(
 
 fn verify_four_way_and_elf_audit(tag_name: &str, src: &str, expected: &str) -> TestRes {
     let unit = compile_checked_default(&format!("{tag_name}.zed"), src)?;
-    let rep = verify_differential(tag_name, src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(
+        tag_name,
+        src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert_eq!(rep.max_check_executions, 1, "[{tag_name}] duplicated check");
     assert_eq!(rep.kernel_canonical, expected, "[{tag_name}] kernel");
     assert_eq!(rep.jit_pre_pe_canonical, expected, "[{tag_name}] pre-PE");
@@ -215,6 +222,8 @@ fn r9_mlir_llvm_all_five_modules_parse_format_and_check_cleanly() -> TestRes {
         let src = read_zed_file(rel)?;
         let loc = src.lines().count();
         assert!(loc <= 500, "{rel} exceeds 500 LOC budget ({loc} lines)");
+        let fmt = format_source_canonical_with_mode(FileId(0), &src, SyntaxMode::DotAssign)?;
+        assert!(!fmt.changed, "{rel}: CanonFmt(DotAssign) drift");
         let _ = compile_checked_default(rel, &src)?;
     }
     Ok(())
@@ -269,20 +278,20 @@ fn r9_mlir_llvm_targets_exact_rust_strategy_parity() -> TestRes {
     // Vulkan SPIR-V (13), plus fail-closed bounds, port matrix, and lowering-plan checks.
     let probe = format!(
         "{src}\nmain() -> int = {{\n\
-        local p2 = target_profile_of(2) else #targetBlocker -> MlirTargetProfile(target_id: -1);\n\
-        local p10 = target_profile_of(10) else #targetBlocker -> MlirTargetProfile(target_id: -1);\n\
-        local p11 = target_profile_of(11) else #targetBlocker -> MlirTargetProfile(target_id: -1);\n\
-        local p12 = target_profile_of(12) else #targetBlocker -> MlirTargetProfile(target_id: -1);\n\
-        local p13 = target_profile_of(13) else #targetBlocker -> MlirTargetProfile(target_id: -1);\n\
-        local bad_t = target_hook_support(14, 1) else #targetBlocker -> -99;\n\
-        local bad_c = target_hook_support(10, 7) else #targetBlocker -> -98;\n\
-        local gpu_stdio = target_check_port(10, 0) else #targetBlocker -> -97;\n\
-        local gpu_buf = target_check_port(10, 6) else #targetBlocker -> -1;\n\
-        local cs_if = target_validate_pass(2, 8, true, true, 100) else #targetBlocker -> -96;\n\
-        local non_aff = target_validate_pass(10, 6, false, false, 100) else #targetBlocker -> -95;\n\
-        local mcu_fpu = target_validate_pass(7, 4, false, true, 100) else #targetBlocker -> -94;\n\
-        local low_tau = target_validate_pass(10, 5, false, true, 20) else #targetBlocker -> -93;\n\
-        local rank_srch = target_validate_pass(10, 10, false, true, 100) else #targetBlocker -> -92;\n\
+        p2 = target_profile_of(2) else #targetBlocker -> MlirTargetProfile(target_id: -1);\n\
+        p10 = target_profile_of(10) else #targetBlocker -> MlirTargetProfile(target_id: -1);\n\
+        p11 = target_profile_of(11) else #targetBlocker -> MlirTargetProfile(target_id: -1);\n\
+        p12 = target_profile_of(12) else #targetBlocker -> MlirTargetProfile(target_id: -1);\n\
+        p13 = target_profile_of(13) else #targetBlocker -> MlirTargetProfile(target_id: -1);\n\
+        bad_t = target_hook_support(14, 1) else #targetBlocker -> -99;\n\
+        bad_c = target_hook_support(10, 7) else #targetBlocker -> -98;\n\
+        gpu_stdio = target_check_port(10, 0) else #targetBlocker -> -97;\n\
+        gpu_buf = target_check_port(10, 6) else #targetBlocker -> -1;\n\
+        cs_if = target_validate_pass(2, 8, true, true, 100) else #targetBlocker -> -96;\n\
+        non_aff = target_validate_pass(10, 6, false, false, 100) else #targetBlocker -> -95;\n\
+        mcu_fpu = target_validate_pass(7, 4, false, true, 100) else #targetBlocker -> -94;\n\
+        low_tau = target_validate_pass(10, 5, false, true, 20) else #targetBlocker -> -93;\n\
+        rank_srch = target_validate_pass(10, 10, false, true, 100) else #targetBlocker -> -92;\n\
         if p2.simd_lane_bits == 512 && p2.primary_backend == 2 && p2.dit_support == 1\n\
             && p10.warp_width == 32 && p10.fp8_support == 2 && p10.supports_f64\n\
             && p11.warp_width == 64 && p11.has_cdna3_fp8_fnuz && p11.simd_lane_bits == 2048\n\
@@ -336,36 +345,36 @@ fn r9_mlir_llvm_layout_gpu_swizzle_bank_conflicts_and_mma() -> TestRes {
     // Bank-conflict rejection vs swizzle acceptance, involution, non-affine guard, & MMA tiles.
     let probe = format!(
         "{src}\nmain() -> int = {{\n\
-        local inv_ok = swizzle_verify_involution(5, 2, 5, 12, 64);\n\
-        local bad_sw = swizzle_eval(0, 4, 0, 2, 12) else #invalidLayout -> -10;\n\
-        local non_aff = layout_check_affine_stride(3) else #nonAffineLayout -> -11;\n\
-        local c_unsw = smem_col_bank_conflicts(32, 32, 4, 0, 0, 0, 0, 12) else #invalidLayout -> -1;\n\
-        local c_sw = smem_col_bank_conflicts(32, 32, 4, 0, 5, 2, 5, 12) else #invalidLayout -> -1;\n\
-        local tile_bad = smem_plan_tile(10, 32, 32, 4, 0, 0, 0, 12)\n\
+        inv_ok = swizzle_verify_involution(5, 2, 5, 12, 64);\n\
+        bad_sw = swizzle_eval(0, 4, 0, 2, 12) else #invalidLayout -> -10;\n\
+        non_aff = layout_check_affine_stride(3) else #nonAffineLayout -> -11;\n\
+        c_unsw = smem_col_bank_conflicts(32, 32, 4, 0, 0, 0, 0, 12) else #invalidLayout -> -1;\n\
+        c_sw = smem_col_bank_conflicts(32, 32, 4, 0, 5, 2, 5, 12) else #invalidLayout -> -1;\n\
+        tile_bad = smem_plan_tile(10, 32, 32, 4, 0, 0, 0, 12)\n\
             else #invalidLayout -> SmemTilePlan(max_bank_conflicts: -1)\n\
             else #bankConflict -> SmemTilePlan(max_bank_conflicts: -20)\n\
             else #targetBlocker -> SmemTilePlan(max_bank_conflicts: -30);\n\
-        local tile_ok = smem_plan_tile(10, 32, 32, 4, 5, 2, 5, 12)\n\
+        tile_ok = smem_plan_tile(10, 32, 32, 4, 5, 2, 5, 12)\n\
             else #invalidLayout -> SmemTilePlan(max_bank_conflicts: -1)\n\
             else #bankConflict -> SmemTilePlan(max_bank_conflicts: -2)\n\
             else #targetBlocker -> SmemTilePlan(max_bank_conflicts: -3);\n\
-        local mma_cuda = mma_plan_warp_tile(10, 1, 64, 64, 32, 8)\n\
+        mma_cuda = mma_plan_warp_tile(10, 1, 64, 64, 32, 8)\n\
             else #invalidLayout -> MmaTilePlan(isa_tag: -1)\n\
             else #targetBlocker -> MmaTilePlan(isa_tag: -2);\n\
-        local mma_rocm = mma_plan_warp_tile(11, 2, 64, 64, 64, 4)\n\
+        mma_rocm = mma_plan_warp_tile(11, 2, 64, 64, 64, 4)\n\
             else #invalidLayout -> MmaTilePlan(isa_tag: -1)\n\
             else #targetBlocker -> MmaTilePlan(isa_tag: -2);\n\
-        local mma_metal_f64 = mma_plan_warp_tile(12, 3, 32, 32, 16, 4)\n\
+        mma_metal_f64 = mma_plan_warp_tile(12, 3, 32, 32, 16, 4)\n\
             else #invalidLayout -> MmaTilePlan(isa_tag: -1)\n\
             else #targetBlocker -> MmaTilePlan(isa_tag: -40);\n\
-        local mma_unbal = mma_plan_warp_tile(10, 1, 48, 8, 16, 2)\n\
+        mma_unbal = mma_plan_warp_tile(10, 1, 48, 8, 16, 2)\n\
             else #invalidLayout -> MmaTilePlan(isa_tag: -41)\n\
             else #targetBlocker -> MmaTilePlan(isa_tag: -2);\n\
-        local tile_oob_sw = smem_plan_tile(10, 64, 32, 4, 5, 2, 5, 12)\n\
+        tile_oob_sw = smem_plan_tile(10, 64, 32, 4, 5, 2, 5, 12)\n\
             else #invalidLayout -> SmemTilePlan(max_bank_conflicts: -42)\n\
             else #bankConflict -> SmemTilePlan(max_bank_conflicts: -2)\n\
             else #targetBlocker -> SmemTilePlan(max_bank_conflicts: -3);\n\
-        local tile_col1_bad = smem_plan_tile(10, 16, 17, 2, 1, 0, 1, 13)\n\
+        tile_col1_bad = smem_plan_tile(10, 16, 17, 2, 1, 0, 1, 13)\n\
             else #invalidLayout -> SmemTilePlan(max_bank_conflicts: -1)\n\
             else #bankConflict -> SmemTilePlan(max_bank_conflicts: -43)\n\
             else #targetBlocker -> SmemTilePlan(max_bank_conflicts: -3);\n\
@@ -441,48 +450,48 @@ fn r9_mlir_llvm_device_abi_and_dlpack_exact_rust_parity() -> TestRes {
 
     let probe = format!(
         "{src}\nmain() -> int = {{\n\
-        local s_cuda = device_encode_struct(10, [1, 7])\n\
+        s_cuda = device_encode_struct(10, [1, 7])\n\
             else #abiRejected -> DeviceStructLayout(total_size: -1)\n\
             else #targetBlocker -> DeviceStructLayout(total_size: -2);\n\
-        local s_rocm = device_encode_struct(11, [1, 7])\n\
+        s_rocm = device_encode_struct(11, [1, 7])\n\
             else #abiRejected -> DeviceStructLayout(total_size: -1)\n\
             else #targetBlocker -> DeviceStructLayout(total_size: -2);\n\
-        local s_vk = device_encode_struct(13, [1, 7])\n\
+        s_vk = device_encode_struct(13, [1, 7])\n\
             else #abiRejected -> DeviceStructLayout(total_size: -1)\n\
             else #targetBlocker -> DeviceStructLayout(total_size: -2);\n\
-        local s_flat = device_encode_struct(10, [3])\n\
+        s_flat = device_encode_struct(10, [3])\n\
             else #abiRejected -> DeviceStructLayout(total_size: -1)\n\
             else #targetBlocker -> DeviceStructLayout(total_size: -2);\n\
-        local metal_f64 = device_encode_struct(12, [5])\n\
+        metal_f64 = device_encode_struct(12, [5])\n\
             else #abiRejected -> DeviceStructLayout(total_size: -1)\n\
             else #targetBlocker -> DeviceStructLayout(total_size: -50);\n\
-        local metal_gptr = device_encode_struct(12, [9])\n\
+        metal_gptr = device_encode_struct(12, [9])\n\
             else #abiRejected -> DeviceStructLayout(total_size: -1)\n\
             else #targetBlocker -> DeviceStructLayout(total_size: -51);\n\
-        local sp_rm = dlpack_checked_span({f32_code}, 32, 1, [4, 8], [], 16) else #invalidDlPack -> -1;\n\
-        local sp_st = dlpack_checked_span({f32_code}, 64, 1, [3, 5], [10, 2], 8) else #invalidDlPack -> -1;\n\
-        local sp_z = dlpack_checked_span({i32_code}, 32, 1, [4, 0, 8], [], 64) else #invalidDlPack -> -1;\n\
-        local sp_r0 = dlpack_checked_span({u8_code}, 8, 1, [], [], 12) else #invalidDlPack -> -1;\n\
-        local cap_cuda = dlpack_build_device_capsule(10, 0, {f32_code}, 32, 1, [4, 8], [], 16, {span_rm})\n\
+        sp_rm = dlpack_checked_span({f32_code}, 32, 1, [4, 8], [], 16) else #invalidDlPack -> -1;\n\
+        sp_st = dlpack_checked_span({f32_code}, 64, 1, [3, 5], [10, 2], 8) else #invalidDlPack -> -1;\n\
+        sp_z = dlpack_checked_span({i32_code}, 32, 1, [4, 0, 8], [], 64) else #invalidDlPack -> -1;\n\
+        sp_r0 = dlpack_checked_span({u8_code}, 8, 1, [], [], 12) else #invalidDlPack -> -1;\n\
+        cap_cuda = dlpack_build_device_capsule(10, 0, {f32_code}, 32, 1, [4, 8], [], 16, {span_rm})\n\
             else #invalidDlPack -> DeviceDlPackDesc(flags: -1)\n\
             else #targetBlocker -> DeviceDlPackDesc(flags: -2);\n\
-        local cap_small = dlpack_build_device_capsule(10, 0, {f32_code}, 32, 1, [4, 8], [], 16, 32)\n\
+        cap_small = dlpack_build_device_capsule(10, 0, {f32_code}, 32, 1, [4, 8], [], 16, 32)\n\
             else #invalidDlPack -> DeviceDlPackDesc(flags: -60)\n\
             else #targetBlocker -> DeviceDlPackDesc(flags: -2);\n\
-        local cap_m64 = dlpack_build_device_capsule(12, 0, {f32_code}, 64, 1, [4], [], 0, 64)\n\
+        cap_m64 = dlpack_build_device_capsule(12, 0, {f32_code}, 64, 1, [4], [], 0, 64)\n\
             else #invalidDlPack -> DeviceDlPackDesc(flags: -1)\n\
             else #targetBlocker -> DeviceDlPackDesc(flags: -61);\n\
-        local cap_m128 = dlpack_build_device_capsule(12, 0, {i32_code}, 128, 1, [4], [], 0, 64)\n\
+        cap_m128 = dlpack_build_device_capsule(12, 0, {i32_code}, 128, 1, [4], [], 0, 64)\n\
             else #invalidDlPack -> DeviceDlPackDesc(flags: -1)\n\
             else #targetBlocker -> DeviceDlPackDesc(flags: -62);\n\
-        local cap_v128 = dlpack_build_device_capsule(13, 0, {u8_code}, 128, 1, [4], [], 0, 64)\n\
+        cap_v128 = dlpack_build_device_capsule(13, 0, {u8_code}, 128, 1, [4], [], 0, 64)\n\
             else #invalidDlPack -> DeviceDlPackDesc(flags: -1)\n\
             else #targetBlocker -> DeviceDlPackDesc(flags: -63);\n\
-        local imp_zc = dlpack_import_mode(1, true);\n\
-        local imp_cp = dlpack_import_mode(0, true);\n\
-        local o_cuda = s_cuda.field_offsets[1] else #outOfBounds -> -1;\n\
-        local o_rocm = s_rocm.field_offsets[1] else #outOfBounds -> -1;\n\
-        local o_vk = s_vk.field_offsets[1] else #outOfBounds -> -1;\n\
+        imp_zc = dlpack_import_mode(1, true);\n\
+        imp_cp = dlpack_import_mode(0, true);\n\
+        o_cuda = s_cuda.field_offsets[1] else #outOfBounds -> -1;\n\
+        o_rocm = s_rocm.field_offsets[1] else #outOfBounds -> -1;\n\
+        o_vk = s_vk.field_offsets[1] else #outOfBounds -> -1;\n\
         if o_cuda == 4 && s_cuda.total_size == 16 && s_cuda.struct_align == 4\n\
             && o_rocm == 16 && s_rocm.total_size == 32 && s_rocm.struct_align == 16\n\
             && o_vk == 16 && s_vk.total_size == 32 && s_vk.struct_align == 16\n\
@@ -513,7 +522,7 @@ fn r9_mlir_llvm_pipeline_and_textual_ir_emission() -> TestRes {
     ] {
         let sched_src = format!(
             "{pipe_src}\nmain() -> Utf8String = {{\n\
-            local pl = pipeline_verify_and_plan({tid}, 3, {ring}, 1, 1, 1, 4096, 1024)\n\
+            pl = pipeline_verify_and_plan({tid}, 3, {ring}, 1, 1, 1, 4096, 1024)\n\
                 else #pipelineRejected -> GpuPipelinePlan(backend_kind: -1)\n\
                 else #targetBlocker -> GpuPipelinePlan(backend_kind: -2);\n\
             pipeline_emit_mlir_schedule(pl) else #targetBlocker -> \"ERR\"\n\
@@ -529,19 +538,19 @@ fn r9_mlir_llvm_pipeline_and_textual_ir_emission() -> TestRes {
     // Negative controls on PipelineBackend: non-GPU, ROCm non-pow2 ring, deadlock ring, CUDA 0 ticks, SMEM overflow.
     let pipe_neg = format!(
         "{pipe_src}\nmain() -> int = {{\n\
-        local a = pipeline_verify_and_plan(2, 3, 4, 1, 1, 1, 4096, 1024)\n\
+        a = pipeline_verify_and_plan(2, 3, 4, 1, 1, 1, 4096, 1024)\n\
             else #pipelineRejected -> GpuPipelinePlan(backend_kind: -1)\n\
             else #targetBlocker -> GpuPipelinePlan(backend_kind: -10);\n\
-        local b = pipeline_verify_and_plan(11, 3, 3, 1, 1, 1, 4096, 0)\n\
+        b = pipeline_verify_and_plan(11, 3, 3, 1, 1, 1, 4096, 0)\n\
             else #pipelineRejected -> GpuPipelinePlan(backend_kind: -11)\n\
             else #targetBlocker -> GpuPipelinePlan(backend_kind: -2);\n\
-        local c = pipeline_verify_and_plan(10, 3, 2, 2, 2, 0, 4096, 1024)\n\
+        c = pipeline_verify_and_plan(10, 3, 2, 2, 2, 0, 4096, 1024)\n\
             else #pipelineRejected -> GpuPipelinePlan(backend_kind: -12)\n\
             else #targetBlocker -> GpuPipelinePlan(backend_kind: -2);\n\
-        local d = pipeline_verify_and_plan(10, 3, 4, 1, 1, 1, 4096, 0)\n\
+        d = pipeline_verify_and_plan(10, 3, 4, 1, 1, 1, 4096, 0)\n\
             else #pipelineRejected -> GpuPipelinePlan(backend_kind: -13)\n\
             else #targetBlocker -> GpuPipelinePlan(backend_kind: -2);\n\
-        local e = pipeline_verify_and_plan(12, 2, 4, 1, 1, 1, 16384, 0)\n\
+        e = pipeline_verify_and_plan(12, 2, 4, 1, 1, 1, 16384, 0)\n\
             else #pipelineRejected -> GpuPipelinePlan(backend_kind: -14)\n\
             else #targetBlocker -> GpuPipelinePlan(backend_kind: -2);\n\
         if a.backend_kind == -10 && b.backend_kind == -11 && c.backend_kind == -12\n\
@@ -654,19 +663,19 @@ fn r9_mlir_llvm_pipeline_and_textual_ir_emission() -> TestRes {
     // SSA i64/f64 operand mismatches, void SSA ref, negative scf.for trip count, MCU float/matmul, CPU GpuLaunch.
     let mlir_neg = format!(
         "{mlir_src}\nmain() -> int = {{\n\
-        local e1 = mlir_validate_zir_ops(2, true, true, [1], [0], [0], [1]) else #loweringRejected -> -1 else #cryptosafeViolation -> -21 else #targetBlocker -> -3;\n\
-        local e2 = mlir_validate_zir_ops(2, false, true, [1, 1, 6], [0, 0, 0], [0, 0, 1], [1, 2, 0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -22 else #targetBlocker -> -3;\n\
-        local e3 = mlir_validate_zir_ops(2, false, true, [1, 1, 10], [0, 0, 0], [0, 0, 1], [1, 2, 0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -23 else #targetBlocker -> -3;\n\
-        local e4 = mlir_validate_zir_ops(2, false, false, [1, 1, 16, 3], [0, 0, 0, 2], [0, 0, 1, 0], [1, 2, 0, 0]) else #loweringRejected -> -24 else #cryptosafeViolation -> -2 else #targetBlocker -> -3;\n\
-        local e5 = mlir_validate_zir_ops(2, false, false, [1, 13], [0, 0], [0, 0], [1, -5]) else #loweringRejected -> -25 else #cryptosafeViolation -> -2 else #targetBlocker -> -3;\n\
-        local e6 = mlir_validate_zir_ops(2, false, false, [1, 1, 17], [0, 0, 0], [0, 0, 1], [1, 2, 0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -2 else #targetBlocker -> -26;\n\
-        local e7 = mlir_validate_zir_ops(7, false, false, [14], [0], [0], [0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -2 else #targetBlocker -> -27;\n\
-        local e8 = mlir_validate_zir_ops(2, false, true, [14], [0], [0], [0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -28 else #targetBlocker -> -3;\n\
-        local e9 = mlir_validate_zir_ops(2, false, true, [1, 15], [0, 0], [0, 0], [0, 0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -29 else #targetBlocker -> -3;\n\
-        local e10 = mlir_validate_zir_ops(2, false, true, [1, 16], [0, 0], [0, 0], [0, 0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -30 else #targetBlocker -> -3;\n\
-        local e11 = mlir_validate_zir_ops(2, false, false, [2, 1, 3], [0, 0, 0], [0, 0, 1], [1, 2, 0]) else #loweringRejected -> -31 else #cryptosafeViolation -> -2 else #targetBlocker -> -3;\n\
-        local e12 = mlir_validate_zir_ops(2, false, false, [2, 13], [0, 0], [0, 0], [1, 4]) else #loweringRejected -> -32 else #cryptosafeViolation -> -2 else #targetBlocker -> -3;\n\
-        local e13 = mlir_validate_zir_ops(2, false, false, [2, 15], [0, 0], [0, 0], [1, 0]) else #loweringRejected -> -33 else #cryptosafeViolation -> -2 else #targetBlocker -> -3;\n\
+        e1 = mlir_validate_zir_ops(2, true, true, [1], [0], [0], [1]) else #loweringRejected -> -1 else #cryptosafeViolation -> -21 else #targetBlocker -> -3;\n\
+        e2 = mlir_validate_zir_ops(2, false, true, [1, 1, 6], [0, 0, 0], [0, 0, 1], [1, 2, 0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -22 else #targetBlocker -> -3;\n\
+        e3 = mlir_validate_zir_ops(2, false, true, [1, 1, 10], [0, 0, 0], [0, 0, 1], [1, 2, 0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -23 else #targetBlocker -> -3;\n\
+        e4 = mlir_validate_zir_ops(2, false, false, [1, 1, 16, 3], [0, 0, 0, 2], [0, 0, 1, 0], [1, 2, 0, 0]) else #loweringRejected -> -24 else #cryptosafeViolation -> -2 else #targetBlocker -> -3;\n\
+        e5 = mlir_validate_zir_ops(2, false, false, [1, 13], [0, 0], [0, 0], [1, -5]) else #loweringRejected -> -25 else #cryptosafeViolation -> -2 else #targetBlocker -> -3;\n\
+        e6 = mlir_validate_zir_ops(2, false, false, [1, 1, 17], [0, 0, 0], [0, 0, 1], [1, 2, 0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -2 else #targetBlocker -> -26;\n\
+        e7 = mlir_validate_zir_ops(7, false, false, [14], [0], [0], [0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -2 else #targetBlocker -> -27;\n\
+        e8 = mlir_validate_zir_ops(2, false, true, [14], [0], [0], [0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -28 else #targetBlocker -> -3;\n\
+        e9 = mlir_validate_zir_ops(2, false, true, [1, 15], [0, 0], [0, 0], [0, 0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -29 else #targetBlocker -> -3;\n\
+        e10 = mlir_validate_zir_ops(2, false, true, [1, 16], [0, 0], [0, 0], [0, 0]) else #loweringRejected -> -1 else #cryptosafeViolation -> -30 else #targetBlocker -> -3;\n\
+        e11 = mlir_validate_zir_ops(2, false, false, [2, 1, 3], [0, 0, 0], [0, 0, 1], [1, 2, 0]) else #loweringRejected -> -31 else #cryptosafeViolation -> -2 else #targetBlocker -> -3;\n\
+        e12 = mlir_validate_zir_ops(2, false, false, [2, 13], [0, 0], [0, 0], [1, 4]) else #loweringRejected -> -32 else #cryptosafeViolation -> -2 else #targetBlocker -> -3;\n\
+        e13 = mlir_validate_zir_ops(2, false, false, [2, 15], [0, 0], [0, 0], [1, 0]) else #loweringRejected -> -33 else #cryptosafeViolation -> -2 else #targetBlocker -> -3;\n\
         if e1 == -21 && e2 == -22 && e3 == -23 && e4 == -24 && e5 == -25 && e6 == -26 && e7 == -27\n\
             && e8 == -28 && e9 == -29 && e10 == -30 && e11 == -31 && e12 == -32 && e13 == -33 {{ 0 }} else {{ -1 }}\n\
         }};\n"
@@ -685,24 +694,24 @@ fn r9_mlir_llvm_composed_4way_differential_parity_and_elf_audit() -> TestRes {
     combined.push_str(
         r#"
 main() -> (int, int, int, int, int) = {
-    local p10 = target_profile_of(10) else #targetBlocker -> MlirTargetProfile(target_id: -1);
-    local tile = smem_plan_tile(10, 32, 32, 4, 5, 2, 5, 12)
+    p10 = target_profile_of(10) else #targetBlocker -> MlirTargetProfile(target_id: -1);
+    tile = smem_plan_tile(10, 32, 32, 4, 5, 2, 5, 12)
         else #invalidLayout -> SmemTilePlan(smem_bytes: -1)
         else #bankConflict -> SmemTilePlan(smem_bytes: -2)
         else #targetBlocker -> SmemTilePlan(smem_bytes: -3);
-    local mma = mma_plan_warp_tile(10, 1, 64, 64, 32, 8)
+    mma = mma_plan_warp_tile(10, 1, 64, 64, 32, 8)
         else #invalidLayout -> MmaTilePlan(k_steps: -1)
         else #targetBlocker -> MmaTilePlan(k_steps: -2);
-    local abi = device_encode_struct(11, [1, 7])
+    abi = device_encode_struct(11, [1, 7])
         else #abiRejected -> DeviceStructLayout(total_size: -1)
         else #targetBlocker -> DeviceStructLayout(total_size: -2);
-    local cap = dlpack_build_device_capsule(10, 0, 2, 32, 1, [32, 32], [], 0, 4096)
+    cap = dlpack_build_device_capsule(10, 0, 2, 32, 1, [32, 32], [], 0, 4096)
         else #invalidDlPack -> DeviceDlPackDesc(required_bytes: -1)
         else #targetBlocker -> DeviceDlPackDesc(required_bytes: -2);
-    local pl = pipeline_verify_and_plan(10, 3, 4, 1, 1, 1, 4096, 1024)
+    pl = pipeline_verify_and_plan(10, 3, 4, 1, 1, 1, 4096, 1024)
         else #pipelineRejected -> GpuPipelinePlan(sync_op_count: -1)
         else #targetBlocker -> GpuPipelinePlan(sync_op_count: -2);
-    local sc = mlir_llvm_self_check();
+    sc = mlir_llvm_self_check();
     (
         p10.warp_width * 100 + mma.k_steps,
         tile.smem_bytes + tile.max_bank_conflicts,

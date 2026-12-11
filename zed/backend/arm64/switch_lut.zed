@@ -1,398 +1,399 @@
-// `zed::backend::arm64::switch_lut` (`zed/backend/arm64/switch_lut.zed`, `PortCaps = []`).
-// ARMv8.4-A 32-bit switch emitters: PC-relative `.rodata` LUT (`ADR+LDR`), indirect jump table
-// (`ADR+LDRSW+ADD+BR`), iterative O(log K) bsearch, and `@cryptosafe` `MSR DIT` + branchless `CSEL`
-// + `EOR` scrub. All emitters optionally guard boxed `Unknown` scrutinees via `expected_tag >= 0`.
+//! `zed::backend::arm64::switch_lut` (`zed/backend/arm64/switch_lut.zed`, `PortCaps = []`). ARMv8.4-A 32-bit
+//! switch emitters: PC-relative `.rodata` LUT (`ADR+LDR`), indirect jump table (`ADR+LDRSW+ADD+BR`),
+//! iterative O(log K) bsearch, and `@cryptosafe` `MSR DIT` + branchless `CSEL`
+//! + `EOR` scrub. All emitters optionally guard boxed `Unknown` scrutinees via `expected_tag >= 0`.
 
 local a64s_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
-local a64s_si(v: [int], i: int, val: int) -> [int] =
-    if i >= 0 && i < v.len { v.set(i, val) else #outOfBounds -> [] } else { v };
 
-local a64s_push_u32(buf: [int], w: int) -> [int] = {
-    local b0 = w mod 256;
-    local q1 = w div 256;
-    local b1 = q1 mod 256;
-    local q2 = q1 div 256;
-    local b2 = q2 mod 256;
-    local b3 = (q2 div 256) mod 256;
-    buf.push(b0).push(b1).push(b2).push(b3)
-};
+local a64s_si(v: [int], i: int, val: int) -> [int] = if i >= 0 && i < v.len {
+  v.set(i, val) else #outOfBounds -> []
+} else { v };
 
-local a64s_push_u64(buf: [int], v: int) -> [int] = {
-    local lo = a64s_push_u32(buf, v);
-    local hi = (((v div 256) div 256) div 256) div 256;
-    a64s_push_u32(lo, hi)
-};
+local a64s_push_u32(buf: [int], w: int) -> [int] {
+  b0 = w mod 256;
+  q1 = w div 256;
+  b1 = q1 mod 256;
+  q2 = q1 div 256;
+  b2 = q2 mod 256;
+  b3 = q2 div 256 mod 256;
+  buf.push(b0).push(b1).push(b2).push(b3)
+}
 
-local a64s_patch_u32(buf: [int], off: int, w: int) -> [int] = {
-    local b0 = w mod 256;
-    local q1 = w div 256;
-    local b1 = q1 mod 256;
-    local q2 = q1 div 256;
-    local b2 = q2 mod 256;
-    local b3 = (q2 div 256) mod 256;
-    local c0 = a64s_si(buf, off, b0);
-    local c1 = a64s_si(c0, off + 1, b1);
-    local c2 = a64s_si(c1, off + 2, b2);
-    a64s_si(c2, off + 3, b3)
-};
+local a64s_push_u64(buf: [int], v: int) -> [int] {
+  lo = a64s_push_u32(buf, v);
+  hi = v div 256 div 256 div 256 div 256;
+  a64s_push_u32(lo, hi)
+}
+
+local a64s_patch_u32(buf: [int], off: int, w: int) -> [int] {
+  b0 = w mod 256;
+  q1 = w div 256;
+  b1 = q1 mod 256;
+  q2 = q1 div 256;
+  b2 = q2 mod 256;
+  b3 = q2 div 256 mod 256;
+  c0 = a64s_si(buf, off, b0);
+  c1 = a64s_si(c0, off + 1, b1);
+  c2 = a64s_si(c1, off + 2, b2);
+  a64s_si(c2, off + 3, b3)
+}
 
 // --- Canonical 32-Bit AArch64 Instruction Word Encoders ---
 
-local a64s_nop() -> int = 3573751839; // 0xD503201F
-local a64s_ret() -> int = 3596551104; // 0xD65F03C0
-local a64s_msr_dit(en: int) -> int = if en != 0 { 3573760351 } else { 3573760095 };
+local a64s_nop() -> int = 3573751839;  // 0xD503201F
+
+local a64s_ret() -> int = 3596551104;  // 0xD65F03C0
+
+local a64s_msr_dit(en: int) -> int = if en != 0 then 3573760351 else 3573760095;
+
 local a64s_mov_rr(xd: int, xs: int) -> int = 2852127712 + xs * 65536 + xd;
+
 local a64s_add_rr(xd: int, xn: int, xm: int) -> int = 2332033024 + xm * 65536 + xn * 32 + xd;
+
 local a64s_sub_rr(xd: int, xn: int, xm: int) -> int = 3405774848 + xm * 65536 + xn * 32 + xd;
+
 local a64s_eor_rr(xd: int, xn: int, xm: int) -> int = 3388997632 + xm * 65536 + xn * 32 + xd;
+
 local a64s_and_rr(xd: int, xn: int, xm: int) -> int = 2315255808 + xm * 65536 + xn * 32 + xd;
+
 local a64s_cmp_rr(xn: int, xm: int) -> int = 3942645791 + xm * 65536 + xn * 32;
+
 local a64s_cmp_zero(xn: int) -> int = 4043309087 + xn * 32;
+
 local a64s_cset_eq(xd: int) -> int = 2594117600 + xd;
+
 local a64s_csel_eq(xd: int, xn: int, xm: int) -> int = 2592079872 + xm * 65536 + xn * 32 + xd;
+
 local a64s_csel_ne(xd: int, xn: int, xm: int) -> int = 2592083968 + xm * 65536 + xn * 32 + xd;
-local a64s_movz(xd: int, imm16: int, hw: int) -> int =
-    3531603968 + hw * 2097152 + (imm16 mod 65536) * 32 + xd;
-local a64s_movk(xd: int, imm16: int, hw: int) -> int =
-    4068474880 + hw * 2097152 + (imm16 mod 65536) * 32 + xd;
+
+local a64s_movz(xd: int, imm16: int, hw: int) -> int = 3531603968 + hw * 2097152 + imm16 mod 65536 * 32 + xd;
+
+local a64s_movk(xd: int, imm16: int, hw: int) -> int = 4068474880 + hw * 2097152 + imm16 mod 65536 * 32 + xd;
 
 // `B.cond #imm19` (`cond`: 0=EQ, 1=NE, 2=HS/unsigned>=, 11=LT/signed<).
-local a64s_b_cond(word_delta: int, cond: int) -> int =
-    1409286144 + ((word_delta mod 524288) * 32) + cond;
+local a64s_b_cond(word_delta: int, cond: int) -> int = 1409286144 + word_delta mod 524288 * 32 + cond;
 
 // `B #imm26` (unconditional PC-relative branch).
-local a64s_b_uncond(word_delta: int) -> int =
-    335544320 + (word_delta mod 67108864);
+local a64s_b_uncond(word_delta: int) -> int = 335544320 + word_delta mod 67108864;
 
 // `ADR xd, #byte_delta` (signed 21-bit PC-relative byte offset).
-local a64s_adr(xd: int, byte_delta: int) -> int = {
-    local u21 = byte_delta mod 2097152;
-    local immlo = u21 mod 4;
-    local immhi = u21 div 4;
-    268435456 + immlo * 536870912 + immhi * 32 + xd
-};
+local a64s_adr(xd: int, byte_delta: int) -> int {
+  u21 = byte_delta mod 2097152;
+  immlo = u21 mod 4;
+  immhi = u21 div 4;
+  268435456 + immlo * 536870912 + immhi * 32 + xd
+}
 
 // `LDR x0, [x10, x9, LSL #3]` = `0xF8697940` (`4167661888`).
 local a64s_ldr_x0_x10_x9_lsl3() -> int = 4167661888;
+
 // `LDRSW x11, [x10, x9, LSL #2]` = `0xB8A9794B` (`3098114379`).
 local a64s_ldrsw_x11_x10_x9_lsl2() -> int = 3098114379;
+
 // `BR x10` = `0xD61F0140` (`3592356160`).
 local a64s_br_x10() -> int = 3592356160;
 
-local a64s_emit_imm64(buf: [int], xd: int, imm: int) -> [int] = {
-    local c0 = imm mod 65536;
-    local q1 = imm div 65536;
-    local c1 = q1 mod 65536;
-    local q2 = q1 div 65536;
-    local c2 = q2 mod 65536;
-    local c3 = (q2 div 65536) mod 65536;
-    local b0 = a64s_push_u32(buf, a64s_movz(xd, c0, 0));
-    local b1 = if c1 != 0 { a64s_push_u32(b0, a64s_movk(xd, c1, 1)) } else { b0 };
-    local b2 = if c2 != 0 { a64s_push_u32(b1, a64s_movk(xd, c2, 2)) } else { b1 };
-    if c3 != 0 { a64s_push_u32(b2, a64s_movk(xd, c3, 3)) } else { b2 }
-};
+local a64s_emit_imm64(buf: [int], xd: int, imm: int) -> [int] {
+  c0 = imm mod 65536;
+  q1 = imm div 65536;
+  c1 = q1 mod 65536;
+  q2 = q1 div 65536;
+  c2 = q2 mod 65536;
+  c3 = q2 div 65536 mod 65536;
+  b0 = a64s_push_u32(buf, a64s_movz(xd, c0, 0));
+  b1 = if c1 != 0 then a64s_push_u32(b0, a64s_movk(xd, c1, 1)) else b0;
+  b2 = if c2 != 0 then a64s_push_u32(b1, a64s_movk(xd, c2, 2)) else b1;
+  if c3 != 0 then a64s_push_u32(b2, a64s_movk(xd, c3, 3)) else b2
+}
 
 // --- 1. Zero-Relocation PC-Relative `.rodata` LUT Emitter ---
 
 /// Emits `int64_t fn(int64_t key)` (or `fn(tag, key)` when `expected_tag >= 0`) via an 8-byte-aligned
 /// PC-relative `.rodata` LUT (`ADR x10, #tbl; LDR x0, [x10, x9, LSL #3]; RET`).
 arm64_emit_rodata_lut_fn(
-    lo: int,
-    lut_vals: [int],
-    default_val: int,
-    expected_tag: int,
-) -> [int] =
-    if lut_vals.len == 0 || lut_vals.len > 4096 || expected_tag < -1 {
-        []
-    } else {
-        local span = lut_vals.len;
-        local p0 = if expected_tag >= 0 {
-            local b = a64s_push_u32(a64s_emit_imm64([], 10, expected_tag), a64s_cmp_rr(0, 10));
-            local bne_off = b.len;
-            local b2 = a64s_push_u32(a64s_push_u32(b, a64s_nop()), a64s_mov_rr(0, 1));
-            (b2, bne_off)
-        } else {
-            ([], -1)
-        };
-        // `x9 = x0 - lo; cmp x9, span; b.hs .default`.
-        local b1 = a64s_push_u32(a64s_emit_imm64(p0[0], 10, lo), a64s_sub_rr(9, 0, 10));
-        local b2 = a64s_push_u32(a64s_emit_imm64(b1, 11, span), a64s_cmp_rr(9, 11));
-        local bhs_off = b2.len;
-        local b3 = a64s_push_u32(b2, a64s_nop());
-        // `ADR x10, #tbl_off; LDR x0, [x10, x9, LSL #3]; RET`.
-        local adr_off = b3.len;
-        local b4 = a64s_push_u32(
-            a64s_push_u32(a64s_push_u32(b3, a64s_nop()), a64s_ldr_x0_x10_x9_lsl3()),
-            a64s_ret(),
-        );
-        local def_off = b4.len;
-        local b5 = a64s_push_u32(a64s_emit_imm64(b4, 0, default_val), a64s_ret());
-        local b6 = if (b5.len mod 8) != 0 { a64s_push_u32(b5, a64s_nop()) } else { b5 };
-        local tbl_off = b6.len;
-        local b7 = loop i {
-            while i < span;
-            initial out = b6;
-            out' = a64s_push_u64(out, a64s_gi(lut_vals, i, default_val));
-        }.out;
-        local r1 = a64s_patch_u32(b7, bhs_off, a64s_b_cond((def_off - bhs_off) div 4, 2));
-        local r2 = a64s_patch_u32(r1, adr_off, a64s_adr(10, tbl_off - adr_off));
-        if p0[1] >= 0 {
-            a64s_patch_u32(r2, p0[1], a64s_b_cond((def_off - p0[1]) div 4, 1))
-        } else {
-            r2
-        }
-    };
+  lo: int,
+  lut_vals: [int],
+  default_val: int,
+  expected_tag: int,
+) -> [int] = if lut_vals.len == 0 || lut_vals.len > 4096 || expected_tag < -1 { [] } else {
+  span = lut_vals.len;
+  p0 = if expected_tag >= 0 {
+    b = a64s_push_u32(a64s_emit_imm64([], 10, expected_tag), a64s_cmp_rr(0, 10));
+    bne_off = b.len;
+    b2 = a64s_push_u32(a64s_push_u32(b, a64s_nop()), a64s_mov_rr(0, 1));
+    (b2, bne_off)
+  } else { ([], -1) };
+  // `x9 = x0 - lo; cmp x9, span; b.hs .default`.
+  b1 = a64s_push_u32(a64s_emit_imm64(p0[0], 10, lo), a64s_sub_rr(9, 0, 10));
+  b2 = a64s_push_u32(a64s_emit_imm64(b1, 11, span), a64s_cmp_rr(9, 11));
+  bhs_off = b2.len;
+  b3 = a64s_push_u32(b2, a64s_nop());
+  // `ADR x10, #tbl_off; LDR x0, [x10, x9, LSL #3]; RET`.
+  adr_off = b3.len;
+  b4 = a64s_push_u32(a64s_push_u32(a64s_push_u32(b3, a64s_nop()), a64s_ldr_x0_x10_x9_lsl3()), a64s_ret());
+  def_off = b4.len;
+  b5 = a64s_push_u32(a64s_emit_imm64(b4, 0, default_val), a64s_ret());
+  b6 = if b5.len mod 8 != 0 then a64s_push_u32(b5, a64s_nop()) else b5;
+  tbl_off = b6.len;
+  b7 = loop i {
+    while i < span;
+    initial .out = b6;
+    out' = a64s_push_u64(out, a64s_gi(lut_vals, i, default_val));
+  }.out;
+  r1 = a64s_patch_u32(b7, bhs_off, a64s_b_cond((def_off - bhs_off) div 4, 2));
+  r2 = a64s_patch_u32(r1, adr_off, a64s_adr(10, tbl_off - adr_off));
+  if p0[1] >= 0 then a64s_patch_u32(r2, p0[1], a64s_b_cond((def_off - p0[1]) div 4, 1)) else r2
+};
 
 // --- 2. AArch64 Indirect Jump-Table Emitter (`ADR`/`LDRSW`/`ADD`/`BR`) ---
 
-/// Emits `int64_t fn(int64_t key, int64_t y)` (or `fn(tag, key, y)` when `expected_tag >= 0`)
-/// where arm `a` computes `y + arm_addends[a]` via `ADR + LDRSW + ADD + BR`.
+/// Emits `int64_t fn(int64_t key, int64_t y)` (or `fn(tag, key, y)` when `expected_tag >= 0`) where arm `a`
+/// computes `y + arm_addends[a]` via `ADR + LDRSW + ADD + BR`.
 arm64_emit_jump_table_fn(
-    lo: int,
-    arm_addends: [int],
-    jt_arms: [int],
-    default_addend: int,
-    expected_tag: int,
-) -> [int] =
-    if arm_addends.len == 0 || jt_arms.len == 0 || jt_arms.len > 4096 || expected_tag < -1 {
-        []
-    } else {
-        local span = jt_arms.len;
-        local m_arms = arm_addends.len;
-        local valid = loop i {
-            initial ok = true;
-            while i < span && ok;
-            local a = a64s_gi(jt_arms, i, -2);
-            ok' = a >= -1 && a < m_arms;
-        }.ok;
-        if !valid {
-            []
-        } else {
-            local p0 = if expected_tag >= 0 {
-                // Save `key` (`x1`) into `x12`, move `y` (`x2`) into `x1` so `.default` sees `y` in `x1`.
-                local b = a64s_push_u32(a64s_push_u32([], a64s_mov_rr(12, 1)), a64s_mov_rr(1, 2));
-                local b_c = a64s_push_u32(a64s_emit_imm64(b, 10, expected_tag), a64s_cmp_rr(0, 10));
-                local bne_off = b_c.len;
-                local b2 = a64s_push_u32(a64s_push_u32(b_c, a64s_nop()), a64s_mov_rr(0, 12));
-                (b2, bne_off)
-            } else {
-                ([], -1)
-            };
-            local b1 = a64s_push_u32(a64s_emit_imm64(p0[0], 10, lo), a64s_sub_rr(9, 0, 10));
-            local b2 = a64s_push_u32(a64s_emit_imm64(b1, 11, span), a64s_cmp_rr(9, 11));
-            local bhs_off = b2.len;
-            local b3 = a64s_push_u32(b2, a64s_nop());
-            // `ADR x10, #tbl; LDRSW x11, [x10, x9, LSL #2]; ADD x10, x10, x11; BR x10`.
-            local adr_off = b3.len;
-            local b4 = a64s_push_u32(
-                a64s_push_u32(
-                    a64s_push_u32(a64s_push_u32(b3, a64s_nop()), a64s_ldrsw_x11_x10_x9_lsl2()),
-                    a64s_add_rr(10, 10, 11),
-                ),
-                a64s_br_x10(),
-            );
-            local tbl_off = b4.len;
-            local b5 = loop i {
-                while i < span;
-                initial out = b4;
-                out' = a64s_push_u32(out, 0);
-            }.out;
-            // Default arm: `x12 = default_addend; add x0, x1, x12; ret`.
-            local def_off = b5.len;
-            local b6 = a64s_push_u32(
-                a64s_push_u32(a64s_emit_imm64(b5, 12, default_addend), a64s_add_rr(0, 1, 12)),
-                a64s_ret(),
-            );
-            local arms_em = loop a {
-                while a < m_arms;
-                initial out = b6;
-                initial offs: [int] = [];
-                offs' = offs.push(out.len);
-                local e1 = a64s_emit_imm64(out, 12, a64s_gi(arm_addends, a, 0));
-                out' = a64s_push_u32(a64s_push_u32(e1, a64s_add_rr(0, 1, 12)), a64s_ret());
-            };
-            local p_tbl = loop i {
-                while i < span;
-                initial out = arms_em.out;
-                local a = a64s_gi(jt_arms, i, -1);
-                local tgt = if a < 0 { def_off } else { a64s_gi(arms_em.offs, a, def_off) };
-                out' = a64s_patch_u32(out, tbl_off + i * 4, tgt - tbl_off);
-            }.out;
-            local r1 = a64s_patch_u32(p_tbl, bhs_off, a64s_b_cond((def_off - bhs_off) div 4, 2));
-            local r2 = a64s_patch_u32(r1, adr_off, a64s_adr(10, tbl_off - adr_off));
-            if p0[1] >= 0 {
-                a64s_patch_u32(r2, p0[1], a64s_b_cond((def_off - p0[1]) div 4, 1))
-            } else {
-                r2
-            }
-        }
+  lo: int,
+  arm_addends: [int],
+  jt_arms: [int],
+  default_addend: int,
+  expected_tag: int,
+) -> [int] = if arm_addends.len == 0 || jt_arms.len == 0 || jt_arms.len > 4096 || expected_tag < -1 {
+  []
+} else {
+  span = jt_arms.len;
+  m_arms = arm_addends.len;
+  valid = loop i {
+    initial .ok = true;
+    while i < span && ok;
+    a = a64s_gi(jt_arms, i, -2);
+    ok' = a >= -1 && a < m_arms;
+  }.ok;
+  if !valid { [] } else {
+    p0 = if expected_tag >= 0 {
+      // Save `key` (`x1`) into `x12`, move `y` (`x2`) into `x1` so `.default` sees `y` in `x1`.
+      b = a64s_push_u32(a64s_push_u32([], a64s_mov_rr(12, 1)), a64s_mov_rr(1, 2));
+      b_c = a64s_push_u32(a64s_emit_imm64(b, 10, expected_tag), a64s_cmp_rr(0, 10));
+      bne_off = b_c.len;
+      b2 = a64s_push_u32(a64s_push_u32(b_c, a64s_nop()), a64s_mov_rr(0, 12));
+      (b2, bne_off)
+    } else { ([], -1) };
+    b1 = a64s_push_u32(a64s_emit_imm64(p0[0], 10, lo), a64s_sub_rr(9, 0, 10));
+    b2 = a64s_push_u32(a64s_emit_imm64(b1, 11, span), a64s_cmp_rr(9, 11));
+    bhs_off = b2.len;
+    b3 = a64s_push_u32(b2, a64s_nop());
+    // `ADR x10, #tbl; LDRSW x11, [x10, x9, LSL #2]; ADD x10, x10, x11; BR x10`.
+    adr_off = b3.len;
+    b4 = a64s_push_u32(
+      a64s_push_u32(
+        a64s_push_u32(a64s_push_u32(b3, a64s_nop()), a64s_ldrsw_x11_x10_x9_lsl2()),
+        a64s_add_rr(10, 10, 11),
+      ),
+      a64s_br_x10(),
+    );
+    tbl_off = b4.len;
+    b5 = loop i {
+      while i < span;
+      initial .out = b4;
+      out' = a64s_push_u32(out, 0);
+    }.out;
+    // Default arm: `x12 = default_addend; add x0, x1, x12; ret`.
+    def_off = b5.len;
+    b6 = a64s_push_u32(
+      a64s_push_u32(a64s_emit_imm64(b5, 12, default_addend), a64s_add_rr(0, 1, 12)),
+      a64s_ret(),
+    );
+    arms_em = loop a {
+      while a < m_arms;
+      initial .out = b6;
+      initial .offs: [int] = [];
+      offs' = offs.push(out.len);
+      e1 = a64s_emit_imm64(out, 12, a64s_gi(arm_addends, a, 0));
+      out' = a64s_push_u32(a64s_push_u32(e1, a64s_add_rr(0, 1, 12)), a64s_ret());
     };
+    p_tbl = loop i {
+      while i < span;
+      initial .out = arms_em.out;
+      a = a64s_gi(jt_arms, i, -1);
+      tgt = if a < 0 then def_off else a64s_gi(arms_em.offs, a, def_off);
+      out' = a64s_patch_u32(out, tbl_off + i * 4, tgt - tbl_off);
+    }.out;
+    r1 = a64s_patch_u32(p_tbl, bhs_off, a64s_b_cond((def_off - bhs_off) div 4, 2));
+    r2 = a64s_patch_u32(r1, adr_off, a64s_adr(10, tbl_off - adr_off));
+    if p0[1] >= 0 then a64s_patch_u32(r2, p0[1], a64s_b_cond((def_off - p0[1]) div 4, 1)) else r2
+  }
+};
 
 // --- 3. Strictly Iterative Balanced `O(log K)` Binary-Search Emitter ---
 
-local a64s_keys_strict_asc(keys: [int]) -> bool =
-    loop i {
-        initial ok = true;
-        while i + 1 < keys.len && ok;
-        ok' = a64s_gi(keys, i, 0) < a64s_gi(keys, i + 1, 0);
-    }.ok;
+local a64s_keys_strict_asc(keys: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i + 1 < keys.len && ok;
+  ok' = a64s_gi(keys, i, 0) < a64s_gi(keys, i + 1, 0);
+}.ok;
+
+local a64s_patch_bsearch_jumps(
+  code: [int],
+  node_off: [int],
+  p_pos: [int],
+  p_tgt: [int],
+  p_kind: [int],
+  def_pos: [int],
+  def_off: int,
+  tag_bne_off: int,
+) -> [int] {
+  b1 = loop i {
+    while i < p_pos.len;
+    initial .out = code;
+    pos = a64s_gi(p_pos, i, 0);
+    tgt = a64s_gi(node_off, a64s_gi(p_tgt, i, 0), def_off);
+    kd = a64s_gi(p_kind, i, -1);
+    w = if kd < 0 then a64s_b_uncond((tgt - pos) div 4) else a64s_b_cond((tgt - pos) div 4, kd);
+    out' = a64s_patch_u32(out, pos, w);
+  }.out;
+  b2 = loop i {
+    while i < def_pos.len;
+    initial .out = b1;
+    pos = a64s_gi(def_pos, i, 0);
+    out' = a64s_patch_u32(out, pos, a64s_b_cond((def_off - pos) div 4, 1));
+  }.out;
+  if tag_bne_off >= 0 then a64s_patch_u32(
+    b2,
+    tag_bne_off,
+    a64s_b_cond((def_off - tag_bne_off) div 4, 1),
+  ) else b2
+}
 
 /// Emits an iterative balanced O(log K) AArch64 binary-search tree (`CMP/B.LT/B.NE/B`) over strictly
 /// ascending `(keys[i], vals[i])`; returns `[]` fail-closed on empty, unsorted, or mismatched input.
-arm64_emit_bsearch_fn(
-    keys: [int],
-    vals: [int],
-    default_val: int,
-    expected_tag: int,
-) -> [int] =
-    if keys.len == 0 || keys.len > 4096 || keys.len != vals.len
-        || expected_tag < -1 || !a64s_keys_strict_asc(keys)
-    {
-        []
+arm64_emit_bsearch_fn(keys: [int], vals: [int], default_val: int, expected_tag: int) -> [int] = if keys.len
+  == 0
+  || keys.len > 4096
+  || keys.len != vals.len
+  || expected_tag < -1
+  || !a64s_keys_strict_asc(keys) { [] } else {
+  p0 = if expected_tag >= 0 {
+    b = a64s_push_u32(a64s_emit_imm64([], 10, expected_tag), a64s_cmp_rr(0, 10));
+    bne_off = b.len;
+    b2 = a64s_push_u32(a64s_push_u32(b, a64s_nop()), a64s_mov_rr(0, 1));
+    (b2, bne_off)
+  } else { ([], -1) };
+  em = loop {
+    initial .out = p0[0];
+    initial s_lo: [int] = [0];
+    initial s_hi: [int] = [keys.len];
+    initial .node_off: [int] = [];
+    initial .p_pos: [int] = [];
+    initial .p_tgt: [int] = [];
+    initial .p_kind: [int] = [];
+    initial .def_pos: [int] = [];
+    initial head = 0;
+    while head < s_lo.len;
+    lo = a64s_gi(s_lo, head, 0);
+    hi = a64s_gi(s_hi, head, 0);
+    cnt = hi - lo;
+    no1 = node_off.push(out.len);
+    st = if cnt <= 1 {
+      b1 = a64s_push_u32(a64s_emit_imm64(out, 10, a64s_gi(keys, lo, 0)), a64s_cmp_rr(0, 10));
+      dpos = b1.len;
+      b2 = a64s_push_u32(b1, a64s_nop());
+      b3 = a64s_push_u32(a64s_emit_imm64(b2, 0, a64s_gi(vals, lo, default_val)), a64s_ret());
+      (b3, s_lo, s_hi, p_pos, p_tgt, p_kind, def_pos.push(dpos))
     } else {
-        local p0 = if expected_tag >= 0 {
-            local b = a64s_push_u32(a64s_emit_imm64([], 10, expected_tag), a64s_cmp_rr(0, 10));
-            local bne_off = b.len;
-            local b2 = a64s_push_u32(a64s_push_u32(b, a64s_nop()), a64s_mov_rr(0, 1));
-            (b2, bne_off)
-        } else {
-            ([], -1)
-        };
-        local em = loop {
-            initial out = p0[0];
-            initial s_lo: [int] = [0];
-            initial s_hi: [int] = [keys.len];
-            initial node_off: [int] = [];
-            initial p_pos: [int] = [];
-            initial p_tgt: [int] = [];
-            initial p_kind: [int] = [];
-            initial def_pos: [int] = [];
-            initial head = 0;
-            while head < s_lo.len;
-            local lo = a64s_gi(s_lo, head, 0);
-            local hi = a64s_gi(s_hi, head, 0);
-            local cnt = hi - lo;
-            local no1 = node_off.push(out.len);
-            local st = if cnt <= 1 {
-                local b1 = a64s_push_u32(a64s_emit_imm64(out, 10, a64s_gi(keys, lo, 0)), a64s_cmp_rr(0, 10));
-                local dpos = b1.len;
-                local b2 = a64s_push_u32(b1, a64s_nop());
-                local b3 = a64s_push_u32(a64s_emit_imm64(b2, 0, a64s_gi(vals, lo, default_val)), a64s_ret());
-                (b3, s_lo, s_hi, p_pos, p_tgt, p_kind, def_pos.push(dpos))
-            } else {
-                local mid = lo + (cnt div 2);
-                local l_id = s_lo.len;
-                local r_id = l_id + 1;
-                local b1 = a64s_push_u32(a64s_emit_imm64(out, 10, a64s_gi(keys, mid, 0)), a64s_cmp_rr(0, 10));
-                local blt_off = b1.len;
-                local b2 = a64s_push_u32(b1, a64s_nop());
-                local br_off = b2.len;
-                local b3 = a64s_push_u32(b2, a64s_nop());
-                (
-                    b3, s_lo.push(lo).push(mid), s_hi.push(mid).push(hi),
-                    p_pos.push(blt_off).push(br_off), p_tgt.push(l_id).push(r_id),
-                    p_kind.push(11).push(-1), def_pos,
-                )
-            };
-            out' = st[0]; s_lo' = st[1]; s_hi' = st[2]; node_off' = no1;
-            p_pos' = st[3]; p_tgt' = st[4]; p_kind' = st[5]; def_pos' = st[6];
-            head' = head + 1;
-        };
-        local def_off = em.out.len;
-        local b_def = a64s_push_u32(a64s_emit_imm64(em.out, 0, default_val), a64s_ret());
-        local b_p1 = loop i {
-            while i < em.p_pos.len;
-            initial out = b_def;
-            local pos = a64s_gi(em.p_pos, i, 0);
-            local tgt = a64s_gi(em.node_off, a64s_gi(em.p_tgt, i, 0), def_off);
-            local kd = a64s_gi(em.p_kind, i, -1);
-            local w = if kd < 0 {
-                a64s_b_uncond((tgt - pos) div 4)
-            } else {
-                a64s_b_cond((tgt - pos) div 4, kd)
-            };
-            out' = a64s_patch_u32(out, pos, w);
-        }.out;
-        local b_p2 = loop i {
-            while i < em.def_pos.len;
-            initial out = b_p1;
-            local pos = a64s_gi(em.def_pos, i, 0);
-            out' = a64s_patch_u32(out, pos, a64s_b_cond((def_off - pos) div 4, 1));
-        }.out;
-        if p0[1] >= 0 {
-            a64s_patch_u32(b_p2, p0[1], a64s_b_cond((def_off - p0[1]) div 4, 1))
-        } else {
-            b_p2
-        }
+      mid = lo + cnt div 2;
+      l_id = s_lo.len;
+      r_id = l_id + 1;
+      b1 = a64s_push_u32(a64s_emit_imm64(out, 10, a64s_gi(keys, mid, 0)), a64s_cmp_rr(0, 10));
+      blt_off = b1.len;
+      b2 = a64s_push_u32(b1, a64s_nop());
+      br_off = b2.len;
+      b3 = a64s_push_u32(b2, a64s_nop());
+      (
+        b3,
+        s_lo.push(lo).push(mid),
+        s_hi.push(mid).push(hi),
+        p_pos.push(blt_off).push(br_off),
+        p_tgt.push(l_id).push(r_id),
+        p_kind.push(11).push(-1),
+        def_pos,
+      )
     };
+    out' = st[0];
+    s_lo' = st[1];
+    s_hi' = st[2];
+    node_off' = no1;
+    p_pos' = st[3];
+    p_tgt' = st[4];
+    p_kind' = st[5];
+    def_pos' = st[6];
+    head' = head + 1;
+  };
+  def_off = em.out.len;
+  b_def = a64s_push_u32(a64s_emit_imm64(em.out, 0, default_val), a64s_ret());
+  a64s_patch_bsearch_jumps(b_def, em.node_off, em.p_pos, em.p_tgt, em.p_kind, em.def_pos, def_off, p0[1])
+};
 
 // --- 4. `@cryptosafe` `MSR DIT` + Branchless `CSEL` + Scratch Scrub (Zero Branches!) ---
 
-/// Emits `@cryptosafe` FEAT_DIT (`MSR DIT, #1`..`#0`) zero-branch `CSEL` selection with `EOR` scrub
-/// of `x9..x14`. Iterates keys in reverse (`n - 1 - i`) so earlier duplicate arms win.
+/// Emits `@cryptosafe` FEAT_DIT (`MSR DIT, #1`..`#0`) zero-branch `CSEL` selection with `EOR` scrub of
+/// `x9..x14`. Iterates keys in reverse (`n - 1 - i`) so earlier duplicate arms win.
 arm64_emit_cryptosafe_ct_fn(
-    keys: [int],
-    vals: [int],
-    default_val: int,
-    expected_tag: int,
-) -> [int] =
-    if keys.len == 0 || keys.len > 4096 || keys.len != vals.len || expected_tag < -1 {
-        []
-    } else {
-        // Enter FEAT_DIT (`MSR DIT, #1`), preserve `key` in `x13` and `tag_ok` in `x14`.
-        local b0 = a64s_push_u32([], a64s_msr_dit(1));
-        local b1 = if expected_tag >= 0 {
-            local s0 = a64s_push_u32(a64s_emit_imm64(b0, 10, expected_tag), a64s_cmp_rr(0, 10));
-            local s1 = a64s_push_u32(s0, a64s_cset_eq(14));
-            a64s_push_u32(s1, a64s_mov_rr(13, 1))
-        } else {
-            a64s_push_u32(b0, a64s_mov_rr(13, 0))
-        };
-        local b2 = a64s_emit_imm64(b1, 0, default_val);
-        local n = keys.len;
-        local b3 = loop i {
-            while i < n;
-            initial out = b2;
-            local idx = n - 1 - i;
-            local k = a64s_gi(keys, idx, 0);
-            local v = a64s_gi(vals, idx, default_val);
-            local s1 = a64s_push_u32(a64s_emit_imm64(out, 10, k), a64s_cmp_rr(13, 10));
-            local s2 = a64s_emit_imm64(s1, 11, v);
-            out' = if expected_tag >= 0 {
-                local m1 = a64s_push_u32(s2, a64s_cset_eq(9));
-                local m2 = a64s_push_u32(m1, a64s_and_rr(9, 9, 14));
-                a64s_push_u32(a64s_push_u32(m2, a64s_cmp_zero(9)), a64s_csel_ne(0, 11, 0))
-            } else {
-                a64s_push_u32(s2, a64s_csel_eq(0, 11, 0))
-            };
-        }.out;
-        // Scrub `x9..x14`, exit FEAT_DIT (`MSR DIT, #0`), `RET`.
-        local s_wipe = a64s_push_u32(
-            a64s_push_u32(
-                a64s_push_u32(
-                    a64s_push_u32(
-                        a64s_push_u32(a64s_push_u32(b3, a64s_eor_rr(9, 9, 9)), a64s_eor_rr(10, 10, 10)),
-                        a64s_eor_rr(11, 11, 11),
-                    ),
-                    a64s_eor_rr(13, 13, 13),
-                ),
-                a64s_eor_rr(14, 14, 14),
-            ),
-            a64s_msr_dit(0),
-        );
-        a64s_push_u32(s_wipe, a64s_ret())
-    };
-
-arm64_switch_self_check() -> int = {
-    local c_lut = arm64_emit_rodata_lut_fn(0, [10, 20, 30, 40], -1, -1);
-    local c_jt = arm64_emit_jump_table_fn(0, [1, 2, 3], [0, 1, -1, 2], -5, -1);
-    local c_bs = arm64_emit_bsearch_fn([0, 1000, 2000, 3000, 4000], [1, 2, 3, 4, 5], -1, -1);
-    local c_ct = arm64_emit_cryptosafe_ct_fn([0, 1, 2, 3], [10, 20, 30, 40], -1, 2);
-    local bad = arm64_emit_jump_table_fn(0, [1], [9], -1, -1);
-    local ok = c_lut.len >= 48 && (c_lut.len mod 4) == 0
-        && c_jt.len >= 48 && (c_jt.len mod 4) == 0
-        && c_bs.len >= 48 && (c_bs.len mod 4) == 0
-        && c_ct.len >= 48 && (c_ct.len mod 4) == 0
-        && bad.len == 0;
-    if ok { 1 } else { 0 }
+  keys: [int],
+  vals: [int],
+  default_val: int,
+  expected_tag: int,
+) -> [int] = if keys.len == 0 || keys.len > 4096 || keys.len != vals.len || expected_tag < -1 { [] } else {
+  // Enter FEAT_DIT (`MSR DIT, #1`), preserve `key` in `x13` and `tag_ok` in `x14`.
+  b0 = a64s_push_u32([], a64s_msr_dit(1));
+  b1 = if expected_tag >= 0 {
+    s0 = a64s_push_u32(a64s_emit_imm64(b0, 10, expected_tag), a64s_cmp_rr(0, 10));
+    s1 = a64s_push_u32(s0, a64s_cset_eq(14));
+    a64s_push_u32(s1, a64s_mov_rr(13, 1))
+  } else { a64s_push_u32(b0, a64s_mov_rr(13, 0)) };
+  b2 = a64s_emit_imm64(b1, 0, default_val);
+  n = keys.len;
+  b3 = loop i {
+    while i < n;
+    initial .out = b2;
+    idx = n - 1 - i;
+    k = a64s_gi(keys, idx, 0);
+    v = a64s_gi(vals, idx, default_val);
+    s1 = a64s_push_u32(a64s_emit_imm64(out, 10, k), a64s_cmp_rr(13, 10));
+    s2 = a64s_emit_imm64(s1, 11, v);
+    out' = if expected_tag >= 0 {
+      m1 = a64s_push_u32(s2, a64s_cset_eq(9));
+      m2 = a64s_push_u32(m1, a64s_and_rr(9, 9, 14));
+      a64s_push_u32(a64s_push_u32(m2, a64s_cmp_zero(9)), a64s_csel_ne(0, 11, 0))
+    } else { a64s_push_u32(s2, a64s_csel_eq(0, 11, 0)) };
+  }.out;
+  // Scrub `x9..x14`, exit FEAT_DIT (`MSR DIT, #0`), `RET`.
+  s_wipe = a64s_push_u32(
+    a64s_push_u32(
+      a64s_push_u32(
+        a64s_push_u32(
+          a64s_push_u32(a64s_push_u32(b3, a64s_eor_rr(9, 9, 9)), a64s_eor_rr(10, 10, 10)),
+          a64s_eor_rr(11, 11, 11),
+        ),
+        a64s_eor_rr(13, 13, 13),
+      ),
+      a64s_eor_rr(14, 14, 14),
+    ),
+    a64s_msr_dit(0),
+  );
+  a64s_push_u32(s_wipe, a64s_ret())
 };
+
+arm64_switch_self_check() -> int {
+  c_lut = arm64_emit_rodata_lut_fn(0, [10, 20, 30, 40], -1, -1);
+  c_jt = arm64_emit_jump_table_fn(0, [1, 2, 3], [0, 1, -1, 2], -5, -1);
+  c_bs = arm64_emit_bsearch_fn([0, 1000, 2000, 3000, 4000], [1, 2, 3, 4, 5], -1, -1);
+  c_ct = arm64_emit_cryptosafe_ct_fn([0, 1, 2, 3], [10, 20, 30, 40], -1, 2);
+  bad = arm64_emit_jump_table_fn(0, [1], [9], -1, -1);
+  ok = c_lut.len >= 48
+    && c_lut.len mod 4 == 0
+    && c_jt.len >= 48
+    && c_jt.len mod 4 == 0
+    && c_bs.len >= 48
+    && c_bs.len mod 4 == 0
+    && c_ct.len >= 48
+    && c_ct.len mod 4 == 0
+    && bad.len == 0;
+  if ok then 1 else 0
+}

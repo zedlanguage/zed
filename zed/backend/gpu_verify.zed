@@ -1,163 +1,151 @@
-// `zed::backend::gpu_verify` (`zed/backend/gpu_verify.zed`, `PortCaps = []`).
-// Pre-emission GPU numerical verification facade: SKU accumulator policy (blocking Hopper FP8/FP6/FP4),
-// explicit opt-in & `@cryptosafe` checks, and bit-identical IEEE-754 `1 == 2 == 4 == 8` device parity.
+//! `zed::backend::gpu_verify` (`zed/backend/gpu_verify.zed`, `PortCaps = []`). Pre-emission GPU numerical
+//! verification facade: SKU accumulator policy (blocking Hopper FP8/FP6/FP4), explicit opt-in & `@cryptosafe`
+//! checks, and bit-identical IEEE-754 `1 == 2 == 4 == 8` device parity.
 
 local gv_get_i(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
+
 local gv_get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
 
-local gv_is_non_finite(x: f64) -> bool = x != x || x == (1.0 / 0.0) || x == (-1.0 / 0.0);
+local gv_is_non_finite(x: f64) -> bool = x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0;
 
-local gv_f64_to_bits(x: f64) -> int =
-    if x != x {
-        9221120237041090560
-    } else if x == (1.0 / 0.0) {
-        9218868437227405312
-    } else if x == (-1.0 / 0.0) {
-        bitOr(shl(1, 63), 9218868437227405312)
-    } else if x == 0.0 {
-        if (1.0 / x) < 0.0 { shl(1, 63) } else { 0 }
-    } else {
-        local sign_bit = if x < 0.0 { shl(1, 63) } else { 0 };
-        local ax = if x < 0.0 { -x } else { x };
-        local norm = loop {
-            initial v = ax;
-            initial e = 0;
-            while v >= 2.0;
-            local big = v >= 65536.0;
-            v' = if big { v * 0.0000152587890625 } else { v * 0.5 };
-            e' = if big { e + 16 } else { e + 1 };
-        };
-        local norm2 = loop {
-            initial v = norm.v;
-            initial e = norm.e;
-            while v < 1.0 && e > -1022;
-            local tiny = v < 0.0000152587890625 && (e - 16) >= -1022;
-            v' = if tiny { v * 65536.0 } else { v * 2.0 };
-            e' = if tiny { e - 16 } else { e - 1 };
-        };
-        local is_sub = norm2.v < 1.0;
-        local biased = if is_sub { 0 } else { norm2.e + 1023 };
-        local f0 = if is_sub { norm2.v } else { norm2.v - 1.0 };
-        local mant = loop {
-            initial k = 0;
-            initial frac = f0;
-            initial acc = 0;
-            while k < 52;
-            local d = frac * 2.0;
-            local b = if d >= 1.0 { 1 } else { 0 };
-            acc' = acc * 2 + b;
-            frac' = if b == 1 { d - 1.0 } else { d };
-            k' = k + 1;
-        }.acc;
-        bitOr(sign_bit, bitOr(shl(biased, 52), mant))
-    };
+local gv_f64_to_bits(x: f64) -> int = if x != x { 9221120237041090560 } else if x == 1.0 / 0.0 {
+  9218868437227405312
+} else if x == -1.0 / 0.0 { bitOr(shl(1, 63), 9218868437227405312) } else if x == 0.0 {
+  if 1.0 / x < 0.0 then shl(1, 63) else 0
+} else {
+  sign_bit = if x < 0.0 then shl(1, 63) else 0;
+  ax = if x < 0.0 then -x else x;
+  norm = loop {
+    initial .v = ax;
+    initial .e = 0;
+    while v >= 2.0;
+    big = v >= 65536.0;
+    v' = if big then v * 0.0000152587890625 else v * 0.5;
+    e' = if big then e + 16 else e + 1;
+  };
+  norm2 = loop {
+    initial .v = norm.v;
+    initial .e = norm.e;
+    while v < 1.0 && e > -1022;
+    tiny = v < 0.0000152587890625 && e - 16 >= -1022;
+    v' = if tiny then v * 65536.0 else v * 2.0;
+    e' = if tiny then e - 16 else e - 1;
+  };
+  is_sub = norm2.v < 1.0;
+  biased = if is_sub then 0 else norm2.e + 1023;
+  f0 = if is_sub then norm2.v else norm2.v - 1.0;
+  mant = loop {
+    initial k = 0;
+    initial frac = f0;
+    initial .acc = 0;
+    while k < 52;
+    d = frac * 2.0;
+    b = if d >= 1.0 then 1 else 0;
+    acc' = acc * 2 + b;
+    frac' = if b == 1 then d - 1.0 else d;
+    k' = k + 1;
+  }.acc;
+  bitOr(sign_bit, bitOr(shl(biased, 52), mant))
+};
 
-// --- Pre-Emission GPU Verification Config & Policy ---
-// target_sku:  1=Blackwell_SM100, 2=Hopper_SM90, 3=Cdna4, 4=Metal_GPU, 5=Unverified
-// alphabet_id: 0=FixedPoint(cryptosafe), 1=INT8, 2=FP8_E4M3, 3=FP6_E2M3, 4=FP4_E2M1
+// --- Pre-Emission GPU Verification Config & Policy --- target_sku: 1=Blackwell_SM100, 2=Hopper_SM90,
+// 3=Cdna4, 4=Metal_GPU, 5=Unverified alphabet_id: 0=FixedPoint(cryptosafe), 1=INT8, 2=FP8_E4M3, 3=FP6_E2M3,
+// 4=FP4_E2M1
 
 struct GpuVerifyConfig {
-    target_sku: int,
-    alphabet_id: int,
-    explicit_opt_in: bool,
-    is_cryptosafe: bool,
-    debug_nan_origin: bool,
-    rel_budget: f64,
-    abs_budget: f64,
-    num_devices: int,
+  target_sku: int,
+  alphabet_id: int,
+  explicit_opt_in: bool,
+  is_cryptosafe: bool,
+  debug_nan_origin: bool,
+  rel_budget: f64,
+  abs_budget: f64,
+  num_devices: int,
 }
 
 struct GpuVerifyVerdict {
-    local _tag: #gpuVerifyVerdict = #gpuVerifyVerdict,
-    admitted: bool,
-    ozaki_accum_bits: int,
-    nan_trace_active: bool,
-    device_count: int,
-    verdict_digest: int,
+  local _tag: #gpuVerifyVerdict = #gpuVerifyVerdict,
+  admitted: bool,
+  ozaki_accum_bits: int,
+  nan_trace_active: bool,
+  device_count: int,
+  verdict_digest: int,
 }
 
-type GpuVerifyError =
-    #targetBlocker
-    | #silentPrecisionDowngrade
-    | #cryptosafeViolation
-    | #invalidDeviceCount
-    | #invalidConfig;
+type GpuVerifyError = #targetBlocker
+  | #silentPrecisionDowngrade
+  | #cryptosafeViolation
+  | #invalidDeviceCount
+  | #invalidConfig;
 
 local gv_valid_devices(d: int) -> bool = d == 1 || d == 2 || d == 4 || d == 8;
 
-/// Verifies hardware accumulator bit-width across all 5 SKUs and 4 Ozaki alphabets (`64` Fixed,
-/// `31` INT8, `24` Blackwell/CDNA4 FP8/FP4); blocks FP6 and Hopper/Metal FP8/FP4 (`#targetBlocker`).
-gpu_verify_sku_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker =
-    if sku_id < 1 || sku_id > 5 || alphabet_id < 0 || alphabet_id > 4 || alphabet_id == 3 {
-        #targetBlocker
-    } else if alphabet_id == 0 {
-        // Exact integer Fixed(m, n) requires no float tensor-core accumulator.
-        64
-    } else if alphabet_id == 1 {
-        // INT8 Ozaki II uses exact INT32 accumulation (Lambda = 2^31 - 1).
-        31
-    } else if sku_id == 1 || sku_id == 3 {
-        // Blackwell sm_100/103 and CDNA4 provide verified 24-bit integer-exact FP32 accumulation.
-        24
-    } else {
-        // Hopper sm_90 (13-14 frac bits), Metal, and unverified SKUs statically block FP8/FP6/FP4.
-        #targetBlocker
-    };
+/// Verifies hardware accumulator bit-width across all 5 SKUs and 4 Ozaki alphabets (`64` Fixed, `31` INT8,
+/// `24` Blackwell/CDNA4 FP8/FP4); blocks FP6 and Hopper/Metal FP8/FP4 (`#targetBlocker`).
+gpu_verify_sku_accum_bits(sku_id: int, alphabet_id: int) -> int | #targetBlocker = if sku_id < 1
+  || sku_id > 5
+  || alphabet_id < 0
+  || alphabet_id > 4
+  || alphabet_id == 3 { #targetBlocker } else if alphabet_id == 0 {
+  // Exact integer Fixed(m, n) requires no float tensor-core accumulator.
+  64
+} else if alphabet_id == 1 {
+  // INT8 Ozaki II uses exact INT32 accumulation (Lambda = 2^31 - 1).
+  31
+} else if sku_id == 1 || sku_id == 3 {
+  // Blackwell sm_100/103 and CDNA4 provide verified 24-bit integer-exact FP32 accumulation.
+  24
+} else {
+  // Hopper sm_90 (13-14 frac bits), Metal, and unverified SKUs statically block FP8/FP6/FP4.
+  #targetBlocker
+};
 
 /// Unified fail-closed pre-emission GPU verification policy check enforcing SKU, budget, opt-in,
 /// `@cryptosafe`, and power-of-two device count (`1, 2, 4, 8`).
-gpu_verify_pre_emission_check(cfg: GpuVerifyConfig) -> GpuVerifyVerdict | GpuVerifyError =
-    if cfg.target_sku < 1
-        || cfg.target_sku > 5
-        || cfg.alphabet_id < 0
-        || cfg.alphabet_id > 4
-        || !(cfg.rel_budget > 0.0)
-        || !(cfg.abs_budget >= 0.0)
-        || gv_is_non_finite(cfg.rel_budget)
-        || gv_is_non_finite(cfg.abs_budget)
-    {
-        #invalidConfig
-    } else if !gv_valid_devices(cfg.num_devices) {
-        #invalidDeviceCount
-    } else if !cfg.explicit_opt_in {
-        #silentPrecisionDowngrade
-    } else if cfg.is_cryptosafe {
-        #cryptosafeViolation
-    } else {
-        match gpu_verify_sku_accum_bits(cfg.target_sku, cfg.alphabet_id) {
-            #targetBlocker -> #targetBlocker,
-            acc_bits -> {
-                local dg = cfg.target_sku * 1009 + cfg.alphabet_id * 131 + cfg.num_devices * 17 + acc_bits;
-                GpuVerifyVerdict(
-                    admitted: true,
-                    ozaki_accum_bits: acc_bits,
-                    nan_trace_active: cfg.debug_nan_origin,
-                    device_count: cfg.num_devices,
-                    verdict_digest: dg,
-                )
-            },
-        }
-    };
+gpu_verify_pre_emission_check(cfg: GpuVerifyConfig) -> GpuVerifyVerdict | GpuVerifyError = if cfg.target_sku
+  < 1
+  || cfg.target_sku > 5
+  || cfg.alphabet_id < 0
+  || cfg.alphabet_id > 4
+  || !(cfg.rel_budget > 0.0)
+  || !(cfg.abs_budget >= 0.0)
+  || gv_is_non_finite(cfg.rel_budget)
+  || gv_is_non_finite(cfg.abs_budget) { #invalidConfig } else if !gv_valid_devices(cfg.num_devices) {
+  #invalidDeviceCount
+} else if !cfg.explicit_opt_in { #silentPrecisionDowngrade } else if cfg.is_cryptosafe {
+  #cryptosafeViolation
+} else {
+  match gpu_verify_sku_accum_bits(cfg.target_sku, cfg.alphabet_id) {
+    #targetBlocker -> #targetBlocker,
+    acc_bits -> {
+      dg = cfg.target_sku * 1009 + cfg.alphabet_id * 131 + cfg.num_devices * 17 + acc_bits;
+      GpuVerifyVerdict(
+        admitted: true,
+        ozaki_accum_bits: acc_bits,
+        nan_trace_active: cfg.debug_nan_origin,
+        device_count: cfg.num_devices,
+        verdict_digest: dg,
+      )
+    },
+  }
+};
 
-/// Exhaustively checks the 5-SKU x 4-alphabet Ozaki II admission matrix; returns exact admitted
-/// count (`9`: 5 INT8 + 2 Blackwell FP8/FP4 + 2 CDNA4 FP8/FP4).
+/// Exhaustively checks the 5-SKU x 4-alphabet Ozaki II admission matrix; returns exact admitted count (`9`: 5
+/// INT8 + 2 Blackwell FP8/FP4 + 2 CDNA4 FP8/FP4).
 gpu_verify_sku_matrix_count() -> int = loop {
-    initial sku = 1;
-    initial admitted = 0;
-    while sku <= 5;
-    local row = loop {
-        initial alpha = 1;
-        initial ok_cnt = 0;
-        while alpha <= 4;
-        local pass = match gpu_verify_sku_accum_bits(sku, alpha) {
-            #targetBlocker -> 0,
-            _ -> 1,
-        };
-        ok_cnt' = ok_cnt + pass;
-        alpha' = alpha + 1;
-    }.ok_cnt;
-    admitted' = admitted + row;
-    sku' = sku + 1;
+  initial sku = 1;
+  initial .admitted = 0;
+  while sku <= 5;
+  row = loop {
+    initial alpha = 1;
+    initial .ok_cnt = 0;
+    while alpha <= 4;
+    pass = match gpu_verify_sku_accum_bits(sku, alpha) { #targetBlocker -> 0, _ -> 1 };
+    ok_cnt' = ok_cnt + pass;
+    alpha' = alpha + 1;
+  }.ok_cnt;
+  admitted' = admitted + row;
+  sku' = sku + 1;
 }.admitted;
 
 // --- Bit-Exact IEEE-754 Cross-Device Balanced-Tree Parity (`1 == 2 == 4 == 8`) ---
@@ -165,116 +153,96 @@ gpu_verify_sku_matrix_count() -> int = loop {
 // Non-associative IEEE-754 combiner so any device-order divergence breaks bit identity.
 local gv_combine_f64(a: f64, b: f64) -> f64 = a * 0.5 + b * 0.25 + (a - b) * 0.125;
 
-local gv_balanced_tree_f64(vals: [f64]) -> f64 =
-    if vals.len == 0 {
-        0.0
-    } else {
-        local out = loop {
-            initial cur = vals;
-            while cur.len > 1;
-            local pairs = cur.len div 2;
-            local rem = cur.len mod 2;
-            local nxt = loop {
-                initial p = 0;
-                initial acc: [f64] = [];
-                while p < pairs;
-                acc' = acc.push(gv_combine_f64(gv_get_f(cur, p * 2), gv_get_f(cur, p * 2 + 1)));
-                p' = p + 1;
-            }.acc;
-            cur' = if rem == 1 { nxt.push(gv_get_f(cur, cur.len - 1)) } else { nxt };
-        }.cur;
-        gv_get_f(out, 0)
-    };
+local gv_balanced_tree_f64(vals: [f64]) -> f64 = if vals.len == 0 { 0.0 } else {
+  out = loop {
+    initial .cur = vals;
+    while cur.len > 1;
+    pairs = cur.len div 2;
+    rem = cur.len mod 2;
+    nxt = loop {
+      initial p = 0;
+      initial .acc: [f64] = [];
+      while p < pairs;
+      acc' = acc.push(gv_combine_f64(gv_get_f(cur, p * 2), gv_get_f(cur, p * 2 + 1)));
+      p' = p + 1;
+    }.acc;
+    cur' = if rem == 1 then nxt.push(gv_get_f(cur, cur.len - 1)) else nxt;
+  }.cur;
+  gv_get_f(out, 0)
+};
 
 local gv_next_pow2(n: int) -> int = loop {
-    initial p = 1;
-    while p < n;
-    p' = p * 2;
+  initial .p = 1;
+  while p < n;
+  p' = p * 2;
 }.p;
 
 gpu_verify_combine_f64(a: f64, b: f64) -> f64 = gv_combine_f64(a, b);
+
 gpu_verify_tree_f64(vals: [f64]) -> f64 = gv_balanced_tree_f64(vals);
+
 gpu_verify_f64_bits(x: f64) -> int = gv_f64_to_bits(x);
 
 // Device `d` reduces aligned block `[d*blk, d*blk+blk)` of the canonical padded tree.
-gpu_verify_wave_device_partials_f64(wvals: [f64], num_devices: int) -> [f64] = {
-    local nd = if num_devices < 1 { 1 } else { num_devices };
-    local cap = gv_next_pow2(wvals.len);
-    local blk = if cap >= nd { cap div nd } else { 1 };
-    loop {
-        initial d = 0;
-        initial out: [f64] = [];
-        while d < nd;
-        local lo = d * blk;
-        local hi = if lo + blk < wvals.len { lo + blk } else { wvals.len };
-        out' = if lo < wvals.len {
-            out.push(gv_balanced_tree_f64(wvals.slice(lo, hi)))
-        } else {
-            out
-        };
-        d' = d + 1;
-    }.out
-};
+gpu_verify_wave_device_partials_f64(wvals: [f64], num_devices: int) -> [f64] {
+  nd = if num_devices < 1 then 1 else num_devices;
+  cap = gv_next_pow2(wvals.len);
+  blk = if cap >= nd then cap div nd else 1;
+  loop {
+    initial d = 0;
+    initial .out: [f64] = [];
+    while d < nd;
+    lo = d * blk;
+    hi = if lo + blk < wvals.len then lo + blk else wvals.len;
+    out' = if lo < wvals.len then out.push(gv_balanced_tree_f64(wvals.slice(lo, hi))) else out;
+    d' = d + 1;
+  }.out
+}
 
-local gv_eval_waves_f64(vals: [f64], wave_offsets: [int], num_devices: int) -> f64 = {
-    local num_waves = if wave_offsets.len > 1 { wave_offsets.len - 1 } else { 0 };
-    loop {
-        initial w = 0;
-        initial acc = 0.0;
-        while w < num_waves;
-        local lo = gv_get_i(wave_offsets, w, 0);
-        local hi = gv_get_i(wave_offsets, w + 1, lo);
-        local wlen = hi - lo;
-        local wvals = loop {
-            initial pos = 0;
-            initial out: [f64] = [];
-            while pos < wlen;
-            local x = gv_get_f(vals, lo + pos);
-            out' = out.push(x * 1.125 + 0.0625);
-            pos' = pos + 1;
-        }.out;
-        local partials = gpu_verify_wave_device_partials_f64(wvals, num_devices);
-        local wd = gv_balanced_tree_f64(partials);
-        acc' = if w == 0 { wd } else { gv_combine_f64(acc, wd) };
-        w' = w + 1;
-    }.acc
-};
+local gv_eval_waves_f64(vals: [f64], wave_offsets: [int], num_devices: int) -> f64 {
+  num_waves = if wave_offsets.len > 1 then wave_offsets.len - 1 else 0;
+  loop {
+    initial w = 0;
+    initial .acc = 0.0;
+    while w < num_waves;
+    lo = gv_get_i(wave_offsets, w, 0);
+    hi = gv_get_i(wave_offsets, w + 1, lo);
+    wlen = hi - lo;
+    wvals = loop {
+      initial pos = 0;
+      initial .out: [f64] = [];
+      while pos < wlen;
+      x = gv_get_f(vals, lo + pos);
+      out' = out.push(x * 1.125 + 0.0625);
+      pos' = pos + 1;
+    }.out;
+    partials = gpu_verify_wave_device_partials_f64(wvals, num_devices);
+    wd = gv_balanced_tree_f64(partials);
+    acc' = if w == 0 then wd else gv_combine_f64(acc, wd);
+    w' = w + 1;
+  }.acc
+}
 
-local gv_wave_offsets_valid(vals_len: int, wave_offsets: [int]) -> bool =
-    if vals_len < 1
-        || wave_offsets.len < 2
-        || gv_get_i(wave_offsets, 0, -1) != 0
-        || gv_get_i(wave_offsets, wave_offsets.len - 1, -1) != vals_len
-    {
-        false
-    } else {
-        loop {
-            initial i = 1;
-            initial ok = true;
-            while i < wave_offsets.len && ok;
-            local prev = gv_get_i(wave_offsets, i - 1, -1);
-            local cur = gv_get_i(wave_offsets, i, -1);
-            ok' = prev <= cur && cur <= vals_len;
-            i' = i + 1;
-        }.ok
-    };
+local gv_wave_offsets_valid(vals_len: int, wave_offsets: [int]) -> bool = if vals_len < 1
+  || wave_offsets.len < 2
+  || gv_get_i(wave_offsets, 0, -1) != 0
+  || gv_get_i(wave_offsets, wave_offsets.len - 1, -1) != vals_len then false else loop {
+  initial i = 1;
+  initial .ok = true;
+  while i < wave_offsets.len && ok;
+  prev = gv_get_i(wave_offsets, i - 1, -1);
+  cur = gv_get_i(wave_offsets, i, -1);
+  ok' = prev <= cur && cur <= vals_len;
+  i' = i + 1;
+}.ok;
 
 /// Executes identical floating-point tensor waves across `1`, `2`, `4`, and `8` devices and verifies
 /// bit-identical IEEE-754 `f64` bit representation; fails closed with `#partitionDivergence`.
-gpu_verify_cross_device_f64_parity(
-    vals: [f64],
-    wave_offsets: [int],
-) -> int | #partitionDivergence =
-    if !gv_wave_offsets_valid(vals.len, wave_offsets) {
-        #partitionDivergence
-    } else {
-        local b1 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 1));
-        local b2 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 2));
-        local b4 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 4));
-        local b8 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 8));
-        if b1 == b2 && b2 == b4 && b4 == b8 {
-            if b1 <= 0 { 1 } else { b1 }
-        } else {
-            #partitionDivergence
-        }
-    };
+gpu_verify_cross_device_f64_parity(vals: [f64], wave_offsets: [int]) -> int
+  | #partitionDivergence = if !gv_wave_offsets_valid(vals.len, wave_offsets) { #partitionDivergence } else {
+  b1 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 1));
+  b2 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 2));
+  b4 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 4));
+  b8 = gv_f64_to_bits(gv_eval_waves_f64(vals, wave_offsets, 8));
+  if b1 == b2 && b2 == b4 && b4 == b8 { if b1 <= 0 then 1 else b1 } else { #partitionDivergence }
+};

@@ -23,7 +23,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext};
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -84,7 +84,11 @@ struct JitBundle {
 
 impl JitBundle {
     fn compile(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_source(name, src, CompileConfig::default())?;
+        Self::compile_with_mode(name, src, SyntaxMode::DotAssign)
+    }
+
+    fn compile_with_mode(name: &str, src: &str, mode: SyntaxMode) -> Result<Self, Box<dyn Error>> {
+        let unit = compile_source_with_mode(name, src, CompileConfig::default(), mode)?;
         assert!(
             !unit.has_errors(),
             "[{name}] errors:\n{}",
@@ -198,19 +202,19 @@ emit_arm64_crypto_spilled_ret() -> Vec(int) =
     arm64_compile_fn([1, 1, 2, 8, 8, 10], [0, 0, 0, 0, 1, 2], [0, 0, 1, 0, 0, 0], [0, 1, 0, 0, 0, 0], [1, 1, 1, 0, 0, 0], true, 0).code;
 
 check_arm64_hardening() -> int {
-    local pub_br = arm64_compile_fn([1, 15, 10], [0, 0, 0], [0, 0, 0], [0, 4, 0], [0, 0, 0], false, 8);
-    local sec_br = arm64_compile_fn([1, 15, 8, 10], [0, 0, 0, 0], [0, 0, 0, 0], [0, 4, 0, 0], [1, 0, 0, 0], true, 8);
-    local part_w = arm64_compile_fn([1, 1, 0, 8, 10], [0, 0, 0, 0, 2], [0, 0, 0, 0, 0], [0, 1, 7, 0, 0], [1, 1, 0, 0, 0], true, 8);
-    local post_r = arm64_compile_fn([1, 10, 8], [0, 0, 0], [0, 0, 0], [0, 0, 0], [1, 0, 0], true, 8);
-    local sec_call = arm64_compile_fn([1, 9, 8, 10], [0, 0, 0, 1], [0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0], true, 8);
-    local ok_call = arm64_compile_fn([1, 0, 9, 8, 10], [0, 0, 1, 0, 2], [0, 0, 0, 0, 0], [0, 7, 0, 0, 0], [1, 0, 0, 0, 0], true, 8);
-    local ch = loop i {
+    pub_br = arm64_compile_fn([1, 15, 10], [0, 0, 0], [0, 0, 0], [0, 4, 0], [0, 0, 0], false, 8);
+    sec_br = arm64_compile_fn([1, 15, 8, 10], [0, 0, 0, 0], [0, 0, 0, 0], [0, 4, 0, 0], [1, 0, 0, 0], true, 8);
+    part_w = arm64_compile_fn([1, 1, 0, 8, 10], [0, 0, 0, 0, 2], [0, 0, 0, 0, 0], [0, 1, 7, 0, 0], [1, 1, 0, 0, 0], true, 8);
+    post_r = arm64_compile_fn([1, 10, 8], [0, 0, 0], [0, 0, 0], [0, 0, 0], [1, 0, 0], true, 8);
+    sec_call = arm64_compile_fn([1, 9, 8, 10], [0, 0, 0, 1], [0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0], true, 8);
+    ok_call = arm64_compile_fn([1, 0, 9, 8, 10], [0, 0, 1, 0, 2], [0, 0, 0, 0, 0], [0, 7, 0, 0, 0], [1, 0, 0, 0, 0], true, 8);
+    ch = loop i {
         while i < 70;
-        initial ops: Vec(int) = [];
-        initial a0: Vec(int) = [];
-        initial a1: Vec(int) = [];
-        initial imm: Vec(int) = [];
-        initial sec: Vec(int) = [];
+        initial .ops: Vec(int) = [];
+        initial .a0: Vec(int) = [];
+        initial .a1: Vec(int) = [];
+        initial .imm: Vec(int) = [];
+        initial .sec: Vec(int) = [];
         if i == 0 {
             ops' = ops.push(1); a0' = a0.push(0); a1' = a1.push(0); imm' = imm.push(0); sec' = sec.push(0);
         } else if i == 69 {
@@ -219,7 +223,7 @@ check_arm64_hardening() -> int {
             ops' = ops.push(2); a0' = a0.push(i - 1); a1' = a1.push(0); imm' = imm.push(0); sec' = sec.push(0);
         };
     };
-    local sp_im = arm64_compile_fn(ch.ops, ch.a0, ch.a1, ch.imm, ch.sec, false, 0);
+    sp_im = arm64_compile_fn(ch.ops, ch.a0, ch.a1, ch.imm, ch.sec, false, 0);
     (if pub_br.status == -1 { 1 } else { 0 })
         + (if sec_br.status == -1 { 1 } else { 0 })
         + (if part_w.status == -1 { 1 } else { 0 })
@@ -314,7 +318,7 @@ const X64_HARDENING_DRIVER: &str = r#"
 local append_v(dst: Vec(int), src: Vec(int)) -> Vec(int) =
     loop i {
         while i < src.len;
-        initial out = dst;
+        initial .out = dst;
         out' = out.push(x64_get(src, i, 0));
     }.out;
 
@@ -333,13 +337,13 @@ local build_crypto_fn() -> X64UnitImage =
     );
 
 local build_chain_70() -> X64UnitImage {
-    local ch = loop i {
+    ch = loop i {
         while i < 70;
-        initial ops: Vec(int) = [];
-        initial a0: Vec(int) = [];
-        initial a1: Vec(int) = [];
-        initial imm: Vec(int) = [];
-        initial sec: Vec(int) = [];
+        initial .ops: Vec(int) = [];
+        initial .a0: Vec(int) = [];
+        initial .a1: Vec(int) = [];
+        initial .imm: Vec(int) = [];
+        initial .sec: Vec(int) = [];
         if i == 0 {
             ops' = ops.push(1); a0' = a0.push(0); a1' = a1.push(0); imm' = imm.push(0); sec' = sec.push(0);
         } else if i == 69 {
@@ -352,11 +356,11 @@ local build_chain_70() -> X64UnitImage {
 }
 
 emit_x64_hardening_elf() -> Vec(int) {
-    local im0 = build_div_fn();
-    local im1 = build_crypto_fn();
-    local im2 = build_chain_70();
-    local c1 = append_v(im0.code, im1.code);
-    local all = append_v(c1, im2.code);
+    im0 = build_div_fn();
+    im1 = build_crypto_fn();
+    im2 = build_chain_70();
+    c1 = append_v(im0.code, im1.code);
+    all = append_v(c1, im2.code);
     x64_emit_elf64(
         all,
         [0, im0.code.len, im0.code.len + im1.code.len],
@@ -369,11 +373,11 @@ emit_x64_hardening_elf() -> Vec(int) {
 emit_x64_crypto_bytes() -> Vec(int) = build_crypto_fn().code;
 
 check_x64_validation() -> int {
-    local pub_br = x64_compile_fn([1, 15, 10], [0, 0, 0], [0, 0, 0], [0, 4, 0], [0, 0, 0], false, 5);
-    local part_w = x64_compile_fn([1, 1, 0, 8, 10], [0, 0, 0, 0, 2], [0, 0, 0, 0, 0], [0, 1, 7, 0, 0], [1, 1, 0, 0, 0], true, 5);
-    local post_r = x64_compile_fn([1, 10, 8], [0, 0, 0], [0, 0, 0], [0, 0, 0], [1, 0, 0], true, 5);
-    local sec_call = x64_compile_fn([1, 9, 8, 10], [0, 0, 0, 1], [0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0], true, 5);
-    local ch = build_chain_70();
+    pub_br = x64_compile_fn([1, 15, 10], [0, 0, 0], [0, 0, 0], [0, 4, 0], [0, 0, 0], false, 5);
+    part_w = x64_compile_fn([1, 1, 0, 8, 10], [0, 0, 0, 0, 2], [0, 0, 0, 0, 0], [0, 1, 7, 0, 0], [1, 1, 0, 0, 0], true, 5);
+    post_r = x64_compile_fn([1, 10, 8], [0, 0, 0], [0, 0, 0], [0, 0, 0], [1, 0, 0], true, 5);
+    sec_call = x64_compile_fn([1, 9, 8, 10], [0, 0, 0, 1], [0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0], true, 5);
+    ch = build_chain_70();
     (if pub_br.status == -1 { 1 } else { 0 })
         + (if part_w.status == -1 { 1 } else { 0 })
         + (if post_r.status == -1 { 1 } else { 0 })
@@ -508,17 +512,22 @@ fn run_x64_hw_elf(elf_bytes: &[u8]) -> Result<Vec<i64>, Box<dyn Error>> {
 }
 
 fn verify_hw_against_oracle(ctx: &mut RtContext, hw: &[i64]) -> TestRes {
+    let oracle_raw = read_zed("zed/verify/self_proofs/llvm_oracle.zed")?;
+    let oracle_mode = if oracle_raw.contains("//! ") || oracle_raw.contains("initial .") {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    };
     let oracle_src = compose(
         &["zed/verify/self_proofs/llvm_oracle.zed"],
-        r#"eval_div_oracle(a: int, b: int) -> Vec(int) {
-    local tr = lo_eval_low_zir_trace([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [a, b]);
-    local last = tr.val_lo.len - 1;
-    [tr.status, tr.val_lo[last] else #outOfBounds -> 0, tr.val_hi[last] else #outOfBounds -> 0, tr.fail_atoms[last] else #outOfBounds -> 0]
-}
+        r#"eval_div_oracle_from(tr: LowZirTrace) -> Vec(int) =
+    [tr.status, tr.val_lo[tr.val_lo.len - 1] else #outOfBounds -> 0, tr.val_hi[tr.val_lo.len - 1] else #outOfBounds -> 0, tr.fail_atoms[tr.val_lo.len - 1] else #outOfBounds -> 0];
+eval_div_oracle(a: int, b: int) -> Vec(int) =
+    eval_div_oracle_from(lo_eval_low_zir_trace([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [a, b]));
 main() -> int = 0;
 "#,
     )?;
-    let ob = JitBundle::compile("a21_oracle_trace.zed", &oracle_src)?;
+    let ob = JitBundle::compile_with_mode("a21_oracle_trace.zed", &oracle_src, oracle_mode)?;
     let check_case = |ctx: &mut RtContext, a: i64, b: i64| -> Result<Vec<i64>, Box<dyn Error>> {
         ob.call_i64_vec(
             ctx,

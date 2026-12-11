@@ -463,5 +463,21 @@ fn pruning_skips_unreachable_overloads_interp_and_ufcs_without_dangling_shims() 
     assert!(edits.len() >= 2);
     let stripped = crate::workspace_fs::apply_non_overlapping_edits(src_decl, edits);
     assert!(!stripped.contains("local "));
+    let src_loop = "f() -> int = { a, b = (1, 2); _ = a; c = loop i { while i < 3; initial s, t = (0, 0); local k = i; s' = s + k; t' = t + 1; }.s; }.c;\n";
+    let p_loop = zed_syntax::parse_module_with_mode(
+        FileId(0),
+        src_loop,
+        &mut interner,
+        zed_syntax::SyntaxMode::Legacy,
+    );
+    let mut loop_edits = Vec::new();
+    crate::workspace_fs::collect_legacy_block_local_strip_edits(
+        src_loop,
+        &p_loop.arena,
+        &mut loop_edits,
+    );
+    let rewritten = crate::workspace_fs::apply_non_overlapping_edits(src_loop, loop_edits);
+    assert!(rewritten.contains(".a, .b =") && rewritten.contains("initial .s, .t ="));
+    assert!(rewritten.contains("s' = s + k;") && !rewritten.contains("local k"));
     let _ = fs::remove_dir_all(&base);
 }

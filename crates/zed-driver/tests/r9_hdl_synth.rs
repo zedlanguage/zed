@@ -12,15 +12,16 @@ use std::path::{Path, PathBuf};
 
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf};
 use zed_driver::{
-    BuildConfig, CompileConfig, CompiledUnit, MAX_STANDALONE_AOT_BYTES, OracleConfig, build_aot,
-    compile_source, inspect_elf64, verify_differential, word_to_kernel,
+    BuildConfig, CompileConfig, CompiledUnit, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    build_aot, compile_source_with_mode, inspect_elf64, verify_differential_with_mode,
+    word_to_kernel,
 };
 use zed_hash::{Domain, Hasher};
 use zed_intern::Interner;
 use zed_kernel::Value;
 use zed_rt::{OwnedWord, RtContext, Word};
 use zed_span::FileId;
-use zed_syntax::{format_module, parse_module};
+use zed_syntax::{format_source_canonical_with_mode, parse_module_with_mode};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -55,7 +56,12 @@ fn compile_with_helpers(extra_zed: &str) -> Result<(CompiledUnit, JitModule), Bo
     let mut src = combined_hdl_source()?;
     src.push_str(extra_zed);
     src.push_str("\nmain() -> int = hdl_self_check();\n");
-    let unit = compile_source("r9_hdl_combined.zed", &src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "r9_hdl_combined.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     if unit.has_errors() {
         return Err(format!(
             "HDL compile failed:\n{}",
@@ -132,7 +138,8 @@ fn value_to_bytes(v: &Value, label: &str) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 fn run_4way_parity(label: &str, src: &str) -> Result<String, Box<dyn Error>> {
-    let r = verify_differential(label, src, &OracleConfig::default())?;
+    let r =
+        verify_differential_with_mode(label, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     let eq = r.kernel_canonical == r.jit_pre_pe_canonical
         && r.jit_pre_pe_canonical == r.jit_post_pe_canonical
         && r.jit_post_pe_canonical == r.aot_canonical;
@@ -548,22 +555,20 @@ fn hdl_modules_parse_format_and_check_cleanly() -> TestRes {
         let loc = src.lines().count();
         assert!(loc <= 500, "{rel} exceeds 500 LOC budget ({loc} lines)");
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(0), &src, &mut interner);
+        let parsed = parse_module_with_mode(FileId(0), &src, &mut interner, SyntaxMode::DotAssign);
         assert!(
             parsed.errors.is_empty(),
             "{rel}: parse errors: {:?}",
             parsed.errors
         );
-        let fmt1 = format_module(&parsed.arena, &interner, &parsed.top_decls);
-        let mut interner2 = Interner::new();
-        let parsed2 = parse_module(FileId(0), &fmt1, &mut interner2);
-        assert!(
-            parsed2.errors.is_empty(),
-            "{rel}: re-parse failed: {:?}",
-            parsed2.errors
+        let fmt1 = format_source_canonical_with_mode(FileId(0), &src, SyntaxMode::DotAssign)?;
+        assert!(!fmt1.changed, "{rel}: CanonFmt(DotAssign) drift");
+        let fmt2 =
+            format_source_canonical_with_mode(FileId(1), &fmt1.formatted, SyntaxMode::DotAssign)?;
+        assert_eq!(
+            fmt1.formatted, fmt2.formatted,
+            "{rel}: formatter not idempotent"
         );
-        let fmt2 = format_module(&parsed2.arena, &interner2, &parsed2.top_decls);
-        assert_eq!(fmt1, fmt2, "{rel}: formatter not idempotent");
     }
     let _ = compile_with_helpers("")?;
     Ok(())
@@ -601,7 +606,12 @@ fn hdl_4way_differential_parity_and_stripped_elf_audit() -> TestRes {
     );
 
     // 3. Build stripped AOT ELF and verify < 1 MB and zero compiler symbols (defined + undefined).
-    let unit = compile_source("r9_hdl_elf.zed", &full, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "r9_hdl_elf.zed",
+        &full,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     let tmp_bin = std::env::temp_dir().join(format!("zed-r9-hdl-aot-{}", std::process::id()));
     let mut cfg = BuildConfig::new(&tmp_bin);
     cfg.opt_level = OptLevel::Speed;
@@ -649,40 +659,40 @@ test_comb_loop_rej() -> [int] | #combinationalLoopRejected = hdl_comb_topo_order
 test_comb_loop_witness() -> [int] =
     hdl_find_comb_cycle_witness(hdl_build_comb_loop()) else #acyclic -> hdl_empty_ints();
 test_tamper_depth() -> int = {
-    local fir = hdl_build_fir_alu_dag();
-    local z = hdl_fill_ints(fir.num_nodes, 0);
-    local topo = hdl_comb_topo_order(fir) else #combinationalLoopRejected -> z;
-    local bad = HdlSchedule(stage: z, comb_depth: z, retimed_delay: hdl_fill_ints(fir.edge_src.len, 0),
+    fir = hdl_build_fir_alu_dag();
+    z = hdl_fill_ints(fir.num_nodes, 0);
+    topo = hdl_comb_topo_order(fir) else #combinationalLoopRejected -> z;
+    bad = HdlSchedule(stage: z, comb_depth: z, retimed_delay: hdl_fill_ints(fir.edge_src.len, 0),
         topo_zero_delay: topo, num_stages: 1, max_comb_depth: 1, initiation_interval: 1, total_pipe_regs: 0);
     match hdl_verify_schedule(fir, bad, 1, 2) { #logicDepthExceeded -> 1, _ -> 0 }
 };
 test_tamper_order() -> int = {
-    local fir = hdl_build_fir_alu_dag();
-    local z = hdl_fill_ints(fir.num_nodes, 0);
-    local st = hdl_set_i(z, 0, 2);
-    local rd = loop {
-        initial e = 0; initial out = hdl_empty_ints();
+    fir = hdl_build_fir_alu_dag();
+    z = hdl_fill_ints(fir.num_nodes, 0);
+    st = hdl_set_i(z, 0, 2);
+    rd = loop {
+        initial e = 0; initial .out = hdl_empty_ints();
         while e < fir.edge_src.len;
         out' = out.push(hdl_get_i(st, hdl_get_i(fir.edge_dst, e, 0), 0) - hdl_get_i(st, hdl_get_i(fir.edge_src, e, 0), 0));
         e' = e + 1;
     }.out;
-    local bad = HdlSchedule(stage: st, comb_depth: z, retimed_delay: rd, topo_zero_delay: z,
+    bad = HdlSchedule(stage: st, comb_depth: z, retimed_delay: rd, topo_zero_delay: z,
         num_stages: 3, max_comb_depth: 1, initiation_interval: 1, total_pipe_regs: 0);
     match hdl_verify_schedule(fir, bad, 1, 6) { #scheduleOrderViolation -> 1, _ -> 0 }
 };
 chk_mm(g: HdlGraph, bad: HdlSchedule) -> int = {
-    local tr = [1, 2, 3, 4, 1];
+    tr = [1, 2, 3, 4, 1];
     (match hdl_verify_schedule(g, bad, 1, 6) { #scheduleMismatch -> 1, _ -> 0 })
         + (match hdl_emit_rtl_bytes(g, bad, 1, 6, 0) { #scheduleMismatch -> 1, _ -> 0 })
         + (match hdl_sim_cycles(g, bad, 1, 6, 5, 1, 1, tr) { #scheduleMismatch -> 1, _ -> 0 })
 };
 mk_s(s: HdlSchedule, tp: [int], ns: int) -> HdlSchedule = HdlSchedule(stage: s.stage, comb_depth: s.comb_depth, retimed_delay: s.retimed_delay, topo_zero_delay: tp, num_stages: ns, max_comb_depth: s.max_comb_depth, initiation_interval: s.initiation_interval, total_pipe_regs: s.total_pipe_regs);
 test_p0_1_sched_tampers() -> int = {
-    local fir = hdl_build_fir_alu_dag();
-    local s = hdl_schedule_pipeline_raw(fir, 1, 6).sched;
-    local n = fir.num_nodes;
-    local rev = loop {
-        initial i = n - 1; initial out = hdl_empty_ints();
+    fir = hdl_build_fir_alu_dag();
+    s = hdl_schedule_pipeline_raw(fir, 1, 6).sched;
+    n = fir.num_nodes;
+    rev = loop {
+        initial i = n - 1; initial .out = hdl_empty_ints();
         while i >= 0;
         out' = out.push(hdl_get_i(s.topo_zero_delay, i, 0));
         i' = i - 1;
@@ -692,31 +702,31 @@ test_p0_1_sched_tampers() -> int = {
         + chk_mm(fir, mk_s(s, s.topo_zero_delay, s.num_stages + 1))
 };
 test_p0_2_wide_bw() -> int = {
-    local b64 = hdl_min_bit_width(0, shl(1, 64) - 1) else (#invalidRange | #bitWidthOverflow) -> 0;
-    local b128 = hdl_min_bit_width(0, shl(1, 128) - 1) else (#invalidRange | #bitWidthOverflow) -> 0;
-    local s128 = hdl_min_bit_width(-shl(1, 127), shl(1, 127) - 1) else (#invalidRange | #bitWidthOverflow) -> 0;
-    local ov_u = match hdl_min_bit_width(0, shl(1, 128)) { #bitWidthOverflow -> 1, _ -> 0 };
-    local ov_s1 = match hdl_min_bit_width(-shl(1, 127) - 1, 0) { #bitWidthOverflow -> 1, _ -> 0 };
-    local ov_s2 = match hdl_min_bit_width(-1, shl(1, 127)) { #bitWidthOverflow -> 1, _ -> 0 };
-    local m48 = if hdl_mask_u(shl(1, 48) + 4294967296, 48) == 4294967296 { 1 } else { 0 };
+    b64 = hdl_min_bit_width(0, shl(1, 64) - 1) else (#invalidRange | #bitWidthOverflow) -> 0;
+    b128 = hdl_min_bit_width(0, shl(1, 128) - 1) else (#invalidRange | #bitWidthOverflow) -> 0;
+    s128 = hdl_min_bit_width(-shl(1, 127), shl(1, 127) - 1) else (#invalidRange | #bitWidthOverflow) -> 0;
+    ov_u = match hdl_min_bit_width(0, shl(1, 128)) { #bitWidthOverflow -> 1, _ -> 0 };
+    ov_s1 = match hdl_min_bit_width(-shl(1, 127) - 1, 0) { #bitWidthOverflow -> 1, _ -> 0 };
+    ov_s2 = match hdl_min_bit_width(-1, shl(1, 127)) { #bitWidthOverflow -> 1, _ -> 0 };
+    m48 = if hdl_mask_u(shl(1, 48) + 4294967296, 48) == 4294967296 { 1 } else { 0 };
     (if b64 == 64 { 1 } else { 0 }) + (if b128 == 128 { 1 } else { 0 })
         + (if s128 == 128 { 1 } else { 0 }) + ov_u + ov_s1 + ov_s2 + m48
 };
 test_p0_3_ports() -> int = {
-    local dup_in = HdlGraph(num_nodes: 3, node_op: [0, 0, 12], node_width: [8, 8, 8], node_param: [0, 0, 0],
+    dup_in = HdlGraph(num_nodes: 3, node_op: [0, 0, 12], node_width: [8, 8, 8], node_param: [0, 0, 0],
         edge_src: [0], edge_dst: [2], edge_slot: [0], edge_delay: [0]);
-    local dup_out = HdlGraph(num_nodes: 3, node_op: [0, 12, 12], node_width: [8, 8, 8], node_param: [0, 0, 0],
+    dup_out = HdlGraph(num_nodes: 3, node_op: [0, 12, 12], node_width: [8, 8, 8], node_param: [0, 0, 0],
         edge_src: [0, 0], edge_dst: [1, 2], edge_slot: [0, 0], edge_delay: [0, 0]);
-    local gap_in = HdlGraph(num_nodes: 2, node_op: [0, 12], node_width: [8, 8], node_param: [1, 0],
+    gap_in = HdlGraph(num_nodes: 2, node_op: [0, 12], node_width: [8, 8], node_param: [1, 0],
         edge_src: [0], edge_dst: [1], edge_slot: [0], edge_delay: [0]);
-    local gap_out = HdlGraph(num_nodes: 2, node_op: [0, 12], node_width: [8, 8], node_param: [0, 1],
+    gap_out = HdlGraph(num_nodes: 2, node_op: [0, 12], node_width: [8, 8], node_param: [0, 1],
         edge_src: [0], edge_dst: [1], edge_slot: [0], edge_delay: [0]);
-    local r1 = match hdl_graph_validate(dup_in, 1) { #malformedGraph -> 1, _ -> 0 };
-    local r2 = match hdl_graph_validate(dup_out, 1) { #malformedGraph -> 1, _ -> 0 };
-    local si = hdl_schedule_pipeline_raw(gap_in, 1, 4).sched;
-    local so = hdl_schedule_pipeline_raw(gap_out, 1, 4).sched;
-    local r3 = match hdl_sim_cycles(gap_in, si, 1, 4, 1, 1, 1, [7]) { #invalidTraceLen -> 1, _ -> 0 };
-    local r4 = match hdl_sim_cycles(gap_out, so, 1, 4, 1, 1, 1, [7]) { #invalidTraceLen -> 1, _ -> 0 };
+    r1 = match hdl_graph_validate(dup_in, 1) { #malformedGraph -> 1, _ -> 0 };
+    r2 = match hdl_graph_validate(dup_out, 1) { #malformedGraph -> 1, _ -> 0 };
+    si = hdl_schedule_pipeline_raw(gap_in, 1, 4).sched;
+    so = hdl_schedule_pipeline_raw(gap_out, 1, 4).sched;
+    r3 = match hdl_sim_cycles(gap_in, si, 1, 4, 1, 1, 1, [7]) { #invalidTraceLen -> 1, _ -> 0 };
+    r4 = match hdl_sim_cycles(gap_out, so, 1, 4, 1, 1, 1, [7]) { #invalidTraceLen -> 1, _ -> 0 };
     r1 + r2 + r3 + r4
 };
 test_retiming_infeasible() -> int =
@@ -826,11 +836,11 @@ test_retiming_infeasible() -> int =
 fn hdl_rtl_verilog_parser_blake3_and_cycle_accurate_parity() -> TestRes {
     let helpers = r#"
 emit_g(g: HdlGraph, md: int, d: int) -> [int] = {
-    local r = hdl_schedule_pipeline_raw(g, 1, md);
+    r = hdl_schedule_pipeline_raw(g, 1, md);
     if r.err_code != 0 { hdl_empty_ints() } else { hdl_emit_rtl_raw(g, r.sched, d) }
 };
 sim_g(g: HdlGraph, md: int, ni: int, no: int, nc: int, tr: [int]) -> [int] = {
-    local r = hdl_schedule_pipeline_raw(g, 1, md);
+    r = hdl_schedule_pipeline_raw(g, 1, md);
     if r.err_code != 0 { hdl_empty_ints() } else { hdl_sim_cycles_raw(g, r.sched, ni, no, nc, tr) }
 };
 emit_fir_rtl(max_d: int, dialect: int) -> [int] = emit_g(hdl_build_fir_alu_dag(), max_d, dialect);

@@ -1,273 +1,225 @@
-// `zed::backend::approx_quant` (`zed/backend/approx_quant.zed`, `PortCaps = []`).
-// Opt-in quantization, precision-contamination lattice (`#exact < #ieee < #approx < #quantized`),
-// and fail-closed Ozaki II / quantized block dispatch planner (`0=StrictIeee, 1=ApproxOzaki2,
-// 2=ExactEmulateOzaki2, 3=QuantizedBlock`).
+//! `zed::backend::approx_quant` (`zed/backend/approx_quant.zed`, `PortCaps = []`). Opt-in quantization,
+//! precision-contamination lattice (`#exact < #ieee < #approx < #quantized`), and fail-closed Ozaki II /
+//! quantized block dispatch planner (`0=StrictIeee, 1=ApproxOzaki2, 2=ExactEmulateOzaki2, 3=QuantizedBlock`).
 
+/// Fail-closed quantization and Ozaki II dispatch plan returned by [approx_quant_plan_dispatch].
 struct ApproxQuantPlan {
-    mode: int = 0,
-    precision_level: int = 1,
-    target_sku: int = 1,
-    alphabet_id: int = 1,
-    retention_bits: int = 53,
-    required_crt_bits: int = 0,
-    min_moduli_int8: int = 0,
-    crossover_ok: bool = true,
-    plan_digest: int = 0,
+  mode: int = 0,
+  precision_level: int = 1,
+  target_sku: int = 1,
+  alphabet_id: int = 1,
+  retention_bits: int = 53,
+  required_crt_bits: int = 0,
+  min_moduli_int8: int = 0,
+  crossover_ok: bool = true,
+  plan_digest: int = 0,
 }
 
 prec_exact() -> int = 0;
+
 prec_ieee() -> int = 1;
+
 prec_approx() -> int = 2;
+
 prec_quantized() -> int = 3;
 
 /// Monotone precision-contamination join (`#exact < #ieee < #approx < #quantized`).
 precision_join(a: int, b: int) -> int | #invalidPrecision {
-    if a < 0 || a > 3 || b < 0 || b > 3 {
-        #invalidPrecision
-    } else if a > b {
-        a
-    } else {
-        b
-    }
+  if a < 0 || a > 3 || b < 0 || b > 3 then #invalidPrecision else if a > b then a else b
 }
 
 /// Fail-closed assignment check refusing silent leaks from `#approx`/`#quantized` to `#ieee`/`#exact`.
-precision_check_flow(
-    src_prec: int,
-    dst_prec: int,
-    explicit_cast: bool,
-) -> int | #invalidPrecision | #silentPrecisionDowngrade {
-    if src_prec < 0 || src_prec > 3 || dst_prec < 0 || dst_prec > 3 {
-        #invalidPrecision
-    } else if src_prec > dst_prec && !explicit_cast {
-        #silentPrecisionDowngrade
-    } else {
-        dst_prec
-    }
+precision_check_flow(src_prec: int, dst_prec: int, explicit_cast: bool) -> int
+  | #invalidPrecision
+  | #silentPrecisionDowngrade {
+  if src_prec < 0 || src_prec > 3 || dst_prec < 0 || dst_prec > 3 then #invalidPrecision else if src_prec
+    > dst_prec
+    && !explicit_cast then #silentPrecisionDowngrade else dst_prec
 }
 
-local aq_ceil_log2(x: int) -> int =
-    if x <= 1 {
-        0
-    } else {
-        loop {
-            initial p = 1;
-            initial k = 0;
-            while p < x;
-            p' = p * 2;
-            k' = k + 1;
-        }.k
-    };
+local aq_ceil_log2(x: int) -> int = if x <= 1 then 0 else loop {
+  initial p = 1;
+  initial .k = 0;
+  while p < x;
+  p' = p * 2;
+  k' = k + 1;
+}.k;
 
-// Verified Ozaki II SKU accumulator check (`design/04-05 §7.2(2)`):
-// SKUs: 1=Blackwell_SM100, 2=Hopper_SM90, 3=Cdna4, 4=Metal_GPU, 5=Unverified.
-// Alphabets: 1=INT8, 2=FP8_E4M3, 3=FP6_E2M3 (blocked), 4=FP4_E2M1.
-local aq_sku_allows_alphabet(sku: int, alpha: int) -> bool =
-    if sku < 1 || sku > 5 || alpha < 1 || alpha > 4 || alpha == 3 {
-        false
-    } else if alpha == 1 {
-        true
-    } else {
-        sku == 1 || sku == 3
-    };
+// Verified Ozaki II SKU accumulator check (`design/04-05 §7.2(2)`): SKUs: 1=Blackwell_SM100, 2=Hopper_SM90,
+// 3=Cdna4, 4=Metal_GPU, 5=Unverified. Alphabets: 1=INT8, 2=FP8_E4M3, 3=FP6_E2M3 (blocked), 4=FP4_E2M1.
+local aq_sku_allows_alphabet(sku: int, alpha: int) -> bool = if sku < 1
+  || sku > 5
+  || alpha < 1
+  || alpha > 4
+  || alpha == 3 then false else if alpha == 1 then true else sku == 1 || sku == 3;
 
-local aq_kmax(alpha: int) -> int =
-    if alpha == 4 { 16384 } else if alpha == 2 { 32768 } else { 65536 };
+local aq_kmax(alpha: int) -> int = if alpha == 4 then 16384 else if alpha == 2 then 32768 else 65536;
 
-// Exact `floor(log2(lcm(1..=max_m)))`: maximum CRT bit capacity over pairwise-coprime
-// moduli `<= max_m` (`251` for INT8/FP8 -> 368 bits; `83` for 3-limb FP4 -> 122 bits).
+// Exact `floor(log2(lcm(1..=max_m)))`: maximum CRT bit capacity over pairwise-coprime moduli `<= max_m`
+// (`251` for INT8/FP8 -> 368 bits; `83` for 3-limb FP4 -> 122 bits).
 local aq_max_crt_bits(alpha: int) -> int {
-    local max_m = if alpha == 4 { 83 } else { 251 };
-    local prod = loop {
-        initial n = 2;
-        initial p = 1;
-        while n <= max_m;
-        local is_prime = loop {
-            initial d = 2;
-            initial ok = true;
-            while d * d <= n && ok;
-            ok' = (n mod d) != 0;
-            d' = d + 1;
-        }.ok;
-        local pp = if is_prime {
-            loop {
-                initial q = n;
-                while q * n <= max_m;
-                q' = q * n;
-            }.q
-        } else {
-            1
-        };
-        p' = p * pp;
-        n' = n + 1;
-    }.p;
-    loop {
-        initial cur = prod;
-        initial bits = 0;
-        while cur > 1;
-        cur' = cur div 2;
-        bits' = bits + 1;
-    }.bits
+  max_m = if alpha == 4 then 83 else 251;
+  prod = loop {
+    initial n = 2;
+    initial .p = 1;
+    while n <= max_m;
+    is_prime = loop {
+      initial d = 2;
+      initial .ok = true;
+      while d * d <= n && ok;
+      ok' = n mod d != 0;
+      d' = d + 1;
+    }.ok;
+    pp = if is_prime then loop {
+      initial .q = n;
+      while q * n <= max_m;
+      q' = q * n;
+    }.q else 1;
+    p' = p * pp;
+    n' = n + 1;
+  }.p;
+  loop {
+    initial cur = prod;
+    initial .bits = 0;
+    while cur > 1;
+    cur' = cur div 2;
+    bits' = bits + 1;
+  }.bits
 }
 
-local aq_strict_plan(target_sku: int, k_dim: int) -> ApproxQuantPlan =
-    ApproxQuantPlan(
-        mode: 0,
-        precision_level: 1,
-        target_sku: target_sku,
-        alphabet_id: 0,
-        retention_bits: 53,
-        required_crt_bits: 0,
-        min_moduli_int8: 0,
-        crossover_ok: true,
-        plan_digest: (target_sku * 97 + k_dim * 13 + 53) mod 1000000007,
-    );
+local aq_strict_plan(target_sku: int, k_dim: int) -> ApproxQuantPlan = ApproxQuantPlan(
+  mode: 0,
+  precision_level: 1,
+  target_sku:,
+  alphabet_id: 0,
+  retention_bits: 53,
+  required_crt_bits: 0,
+  min_moduli_int8: 0,
+  crossover_ok: true,
+  plan_digest: (target_sku * 97 + k_dim * 13 + 53) mod 1000000007,
+);
 
 local aq_plan_ozaki(
-    mode: int,
-    target_sku: int,
-    alphabet_id: int,
-    rel_budget: f64,
-    k_dim: int,
-    span_d: int,
+  mode: int,
+  target_sku: int,
+  alphabet_id: int,
+  rel_budget: f64,
+  k_dim: int,
+  span_d: int,
 ) -> ApproxQuantPlan | #targetBlocker | #invalidPlan {
-    if !aq_sku_allows_alphabet(target_sku, alphabet_id) {
-        #targetBlocker
-    } else if (mode == 1 && !(rel_budget > 0.0))
-        || (mode == 2 && span_d > 128)
-        || k_dim > aq_kmax(alphabet_id)
-    {
-        #invalidPlan
-    } else {
-        local ret_bits = if mode == 2 { 53 + span_d } else { 53 };
-        local crt_bits = 2 * ret_bits + aq_ceil_log2(k_dim) + 2;
-        if crt_bits > aq_max_crt_bits(alphabet_id) {
-            #invalidPlan
-        } else {
-            local cross_ok = k_dim >= aq_ozaki_min_dim(target_sku, alphabet_id);
-            if !cross_ok && target_sku != 4 {
-                // Below target-calibrated crossover on native-f64 SKUs: fall back to strict IEEE.
-                aq_strict_plan(target_sku, k_dim)
-            } else {
-                local min_q = (crt_bits + 6) div 7;
-                local prec = if mode == 2 { 1 } else { 2 };
-                local dig = (mode * 131
-                    + target_sku * 97
-                    + alphabet_id * 37
-                    + ret_bits * 19
-                    + crt_bits * 7
-                    + min_q)
-                    mod 1000000007;
-                ApproxQuantPlan(
-                    mode: mode,
-                    precision_level: prec,
-                    target_sku: target_sku,
-                    alphabet_id: alphabet_id,
-                    retention_bits: ret_bits,
-                    required_crt_bits: crt_bits,
-                    min_moduli_int8: min_q,
-                    crossover_ok: cross_ok,
-                    plan_digest: dig,
-                )
-            }
-        }
+  if !aq_sku_allows_alphabet(target_sku, alphabet_id) { #targetBlocker } else if mode == 1
+    && !(rel_budget > 0.0)
+    || mode == 2 && span_d > 128
+    || k_dim > aq_kmax(alphabet_id) { #invalidPlan } else {
+    ret_bits = if mode == 2 then 53 + span_d else 53;
+    crt_bits = 2 * ret_bits + aq_ceil_log2(k_dim) + 2;
+    if crt_bits > aq_max_crt_bits(alphabet_id) { #invalidPlan } else {
+      cross_ok = k_dim >= aq_ozaki_min_dim(target_sku, alphabet_id);
+      if !cross_ok && target_sku != 4 {
+        // Below target-calibrated crossover on native-f64 SKUs: fall back to strict IEEE.
+        aq_strict_plan(target_sku, k_dim)
+      } else {
+        min_q = (crt_bits + 6) div 7;
+        prec = if mode == 2 then 1 else 2;
+        dig = (mode * 131 + target_sku * 97 + alphabet_id * 37 + ret_bits * 19 + crt_bits * 7 + min_q)
+          mod 1000000007;
+        ApproxQuantPlan(
+          mode:,
+          precision_level: prec,
+          target_sku:,
+          alphabet_id:,
+          retention_bits: ret_bits,
+          required_crt_bits: crt_bits,
+          min_moduli_int8: min_q,
+          crossover_ok: cross_ok,
+          plan_digest: dig,
+        )
+      }
     }
+  }
 }
 
 /// Target-calibrated crossover dimension for Ozaki II (`16` on Metal without f64, `256` FP4, `128` else).
-aq_ozaki_min_dim(sku: int, alpha: int) -> int =
-    if sku == 4 {
-        // Metal lacks native fp64 entirely, so Ozaki II INT8 applies for all `k >= 16`.
-        16
-    } else if alpha == 4 {
-        256
-    } else {
-        128
-    };
+aq_ozaki_min_dim(sku: int, alpha: int) -> int = if sku == 4 {
+  // Metal lacks native fp64 entirely, so Ozaki II INT8 applies for all `k >= 16`.
+  16
+} else if alpha == 4 { 256 } else { 128 };
 
-/// Unified fail-closed dispatch planner for strict IEEE, Ozaki II (`@approx`/`@exactEmulate`),
-/// and quantized block lowering (`MXFP*`/`NVFP4`/CDNA3 FP8); enforces opt-in, SKU, and `@cryptosafe`.
+/// Unified fail-closed dispatch planner for strict IEEE, Ozaki II (`@approx`/`@exactEmulate`), and quantized
+/// block lowering (`MXFP*`/`NVFP4`/CDNA3 FP8); enforces opt-in, SKU, and `@cryptosafe`.
 approx_quant_plan_dispatch(
-    mode: int,
-    target_sku: int,
-    alphabet_id: int,
-    explicit_opt_in: bool,
-    is_cryptosafe: bool,
-    rel_budget: f64,
-    k_dim: int,
-    span_d: int,
+  mode: int,
+  target_sku: int,
+  alphabet_id: int,
+  explicit_opt_in: bool,
+  is_cryptosafe: bool,
+  rel_budget: f64,
+  k_dim: int,
+  span_d: int,
 ) -> ApproxQuantPlan | #silentPrecisionDowngrade | #cryptosafeViolation | #targetBlocker | #invalidPlan {
-    if mode < 0 || mode > 3 || target_sku < 1 || target_sku > 5 || k_dim < 1 || span_d < 0 {
-        #invalidPlan
-    } else if mode == 0 {
-        // Strict IEEE-754 default: never silently downgrades; forbidden inside `@cryptosafe`.
-        if is_cryptosafe {
-            #cryptosafeViolation
-        } else if target_sku == 4 {
-            // Metal has zero native f64: strict unannotated f64 must use `@exactEmulate(#ozaki2)`.
-            #targetBlocker
-        } else {
-            aq_strict_plan(target_sku, k_dim)
-        }
-    } else if !explicit_opt_in {
-        #silentPrecisionDowngrade
-    } else if is_cryptosafe {
-        #cryptosafeViolation
-    } else if mode == 1 || mode == 2 {
-        aq_plan_ozaki(mode, target_sku, alphabet_id, rel_budget, k_dim, span_d)
-    } else if !aq_sku_allows_alphabet(target_sku, alphabet_id) {
-        #targetBlocker
-    } else {
-        // Mode 3: Opt-in quantized block lowering (`MXFP*`/`NVFP4`/CDNA3 FP8).
-        ApproxQuantPlan(
-            mode: 3,
-            precision_level: 3,
-            target_sku: target_sku,
-            alphabet_id: alphabet_id,
-            retention_bits: 0,
-            required_crt_bits: 0,
-            min_moduli_int8: 0,
-            crossover_ok: true,
-            plan_digest: (3 * 131 + target_sku * 97 + alphabet_id * 37 + k_dim) mod 1000000007,
-        )
-    }
+  if mode < 0 || mode > 3 || target_sku < 1 || target_sku > 5 || k_dim < 1 || span_d < 0 {
+    #invalidPlan
+  } else if mode == 0 {
+    // Strict IEEE-754 default: never silently downgrades; forbidden inside `@cryptosafe`.
+    if is_cryptosafe { #cryptosafeViolation } else if target_sku == 4 {
+      // Metal has zero native f64: strict unannotated f64 must use `@exactEmulate(#ozaki2)`.
+      #targetBlocker
+    } else { aq_strict_plan(target_sku, k_dim) }
+  } else if !explicit_opt_in { #silentPrecisionDowngrade } else if is_cryptosafe {
+    #cryptosafeViolation
+  } else if mode == 1 || mode == 2 {
+    aq_plan_ozaki(mode, target_sku, alphabet_id, rel_budget, k_dim, span_d)
+  } else if !aq_sku_allows_alphabet(target_sku, alphabet_id) { #targetBlocker } else {
+    // Mode 3: Opt-in quantized block lowering (`MXFP*`/`NVFP4`/CDNA3 FP8).
+    ApproxQuantPlan(
+      mode: 3,
+      precision_level: 3,
+      target_sku:,
+      alphabet_id:,
+      retention_bits: 0,
+      required_crt_bits: 0,
+      min_moduli_int8: 0,
+      crossover_ok: true,
+      plan_digest: (3 * 131 + target_sku * 97 + alphabet_id * 37 + k_dim) mod 1000000007,
+    )
+  }
 }
 
-/// Standalone self-check covering strict IEEE, silent-downgrade refusal, `@cryptosafe`, Hopper FP8,
-/// and `@exactEmulate(#ozaki2)` dynamic-range widening.
+/// Standalone self-check covering strict IEEE, silent-downgrade refusal, `@cryptosafe`, Hopper FP8, and
+/// `@exactEmulate(#ozaki2)` dynamic-range widening.
 approx_quant_self_check() -> int {
-    local p_strict = approx_quant_plan_dispatch(0, 1, 1, false, false, 0.0, 256, 0)
-        else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
-        else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
-        else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
-        else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
-    local p_silent = approx_quant_plan_dispatch(1, 1, 1, false, false, 0.0001, 256, 0)
-        else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: 10)
-        else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
-        else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
-        else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
-    local p_cs = approx_quant_plan_dispatch(1, 1, 1, true, true, 0.0001, 256, 0)
-        else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
-        else #cryptosafeViolation -> ApproxQuantPlan(precision_level: 20)
-        else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
-        else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
-    local p_hop_fp8 = approx_quant_plan_dispatch(1, 2, 2, true, false, 0.0001, 256, 0)
-        else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
-        else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
-        else #targetBlocker -> ApproxQuantPlan(precision_level: 30)
-        else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
-    local p_exact = approx_quant_plan_dispatch(2, 1, 1, true, false, 0.0, 1024, 16)
-        else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
-        else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
-        else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
-        else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
-    local leak_rej = precision_check_flow(2, 1, false)
-        else #invalidPrecision -> -1
-        else #silentPrecisionDowngrade -> 40;
-    p_strict.precision_level * 10000
-        + p_silent.precision_level * 1000
-        + p_cs.precision_level * 100
-        + p_hop_fp8.precision_level * 10
-        + leak_rej
-        + p_exact.retention_bits
+  p_strict = approx_quant_plan_dispatch(0, 1, 1, false, false, 0.0, 256, 0)
+    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
+    else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
+    else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
+    else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
+  p_silent = approx_quant_plan_dispatch(1, 1, 1, false, false, 0.0001, 256, 0)
+    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: 10)
+    else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
+    else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
+    else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
+  p_cs = approx_quant_plan_dispatch(1, 1, 1, true, true, 0.0001, 256, 0)
+    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
+    else #cryptosafeViolation -> ApproxQuantPlan(precision_level: 20)
+    else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
+    else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
+  p_hop_fp8 = approx_quant_plan_dispatch(1, 2, 2, true, false, 0.0001, 256, 0)
+    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
+    else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
+    else #targetBlocker -> ApproxQuantPlan(precision_level: 30)
+    else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
+  p_exact = approx_quant_plan_dispatch(2, 1, 1, true, false, 0.0, 1024, 16)
+    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
+    else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
+    else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
+    else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
+  leak_rej = precision_check_flow(2, 1, false)
+    else #invalidPrecision -> -1
+    else #silentPrecisionDowngrade -> 40;
+  p_strict.precision_level * 10000
+    + p_silent.precision_level * 1000
+    + p_cs.precision_level * 100
+    + p_hop_fp8.precision_level * 10
+    + leak_rej
+    + p_exact.retention_bits
 }

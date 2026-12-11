@@ -24,11 +24,13 @@ use zed_benchkit::{
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, DiagFormat, PackageConfig, compile_source, link_workspace_to_source,
-    load_workspace_from_file, render_diagnostics,
+    CompileConfig, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics,
 };
-use zed_intern::SymId;
+use zed_intern::{Interner, SymId};
 use zed_rt::{OwnedWord, RtContext};
+use zed_span::FileId;
+use zed_syntax::parse_module_with_mode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -39,6 +41,7 @@ const DISPATCH_ITERS: usize = 64;
 
 struct CompiledSwitchJit {
     jit: JitModule,
+    be_jit: JitModule,
     build_lut_in: SymId,
     plan_dense_lut: SymId,
     plan_dense_jt: SymId,
@@ -55,33 +58,38 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn detect_external_mode(src: &str) -> SyntaxMode {
+    let mut i = Interner::new();
+    let p = parse_module_with_mode(FileId(0), src, &mut i, SyntaxMode::DotAssign);
+    if p.errors.is_empty() && !src.contains("\n    local ") && !src.contains("\n  local ") {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    }
+}
+
 fn compile_switch_bench_jit() -> Result<CompiledSwitchJit, Box<dyn Error>> {
     let entry = repo_root().join("zed/compiler/match_switch.zed");
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
+    let ext_mode = detect_external_mode(&fs::read_to_string(&entry)?);
+    let ws = load_workspace_from_file(
+        &entry,
+        &PackageConfig {
+            syntax_mode: ext_mode,
+            ..PackageConfig::default()
+        },
+    )?;
     if ws.has_errors() {
         return Err(
             render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain).into(),
         );
     }
-    let x64_src = fs::read_to_string(repo_root().join("zed/backend/x64/switch_lut.zed"))?;
-    let arm64_src = fs::read_to_string(repo_root().join("zed/backend/arm64/switch_lut.zed"))?;
-    let wasm_src = fs::read_to_string(repo_root().join("zed/backend/wasm/switch_br_table.zed"))?;
-    let suffix = r#"
-ms_bench_build_lut_table(k: int) -> [int] =
-    loop i { while i < k; initial o: [int] = []; o' = o.push(i * 7 + 3); }.o;
-ms_probe_emit_3backends(tbl: [int]) -> int = {
-    local x = x64_emit_rodata_lut_fn(0, tbl, -1, -1);
-    local a = arm64_emit_rodata_lut_fn(0, tbl, -1, -1);
-    local w = wasm_emit_rodata_lut_module(0, tbl, [], -1, -1);
-    x.len + a.len + w.len
-};
-main() -> int = 0;
-"#;
-    let combined = format!(
-        "{}\n\n{x64_src}\n\n{arm64_src}\n\n{wasm_src}\n\n{suffix}",
-        link_workspace_to_source(&ws)
-    );
-    let unit = compile_source("ms_bench_jit", &combined, CompileConfig::default())?;
+    let comp_src = format!("{}\n\nmain() -> int = 0;\n", link_workspace_to_source(&ws));
+    let unit = compile_source_with_mode(
+        "ms_bench_jit_comp",
+        &comp_src,
+        CompileConfig::default(),
+        ws.syntax_mode,
+    )?;
     assert!(
         !unit.has_errors(),
         "bench JIT compile failed:\n{}",
@@ -97,13 +105,57 @@ main() -> int = 0;
             ..JitConfig::default()
         },
     )?;
+
+    let x64_src = fs::read_to_string(repo_root().join("zed/backend/x64/switch_lut.zed"))?;
+    let arm64_src = fs::read_to_string(repo_root().join("zed/backend/arm64/switch_lut.zed"))?;
+    let wasm_src = fs::read_to_string(repo_root().join("zed/backend/wasm/switch_br_table.zed"))?;
+    let suffix = r#"
+ms_bench_build_lut_table(k: int) -> [int] =
+    loop i { while i < k; initial .o: [int] = []; o' = o.push(i * 7 + 3); }.o;
+ms_probe_emit_3backends(tbl: [int]) -> int = {
+    x = x64_emit_rodata_lut_fn(0, tbl, -1, -1);
+    a = arm64_emit_rodata_lut_fn(0, tbl, -1, -1);
+    w = wasm_emit_rodata_lut_module(0, tbl, [], -1, -1);
+    x.len + a.len + w.len
+};
+main() -> int = 0;
+"#;
+    let be_combined = format!("{x64_src}\n\n{arm64_src}\n\n{wasm_src}\n\n{suffix}");
+    let be_unit = compile_source_with_mode(
+        "ms_bench_jit_be",
+        &be_combined,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(
+        !be_unit.has_errors(),
+        "bench backend JIT compile failed:\n{}",
+        be_unit.render_diagnostics(DiagFormat::Plain)
+    );
+    let be_res = be_unit.residual().ok_or("missing backend residual ZIR")?;
+    let be_jit = JitModule::compile(
+        &be_res.residual_module,
+        &be_res.residual_rc_plan,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            atoms: be_unit.atoms,
+            ..JitConfig::default()
+        },
+    )?;
     let sym = |name: &str| -> Result<SymId, Box<dyn Error>> {
         unit.interner
             .get(name)
             .ok_or_else(|| format!("missing JIT symbol `{name}`").into())
     };
+    let be_sym = |name: &str| -> Result<SymId, Box<dyn Error>> {
+        be_unit
+            .interner
+            .get(name)
+            .ok_or_else(|| format!("missing backend JIT symbol `{name}`").into())
+    };
     Ok(CompiledSwitchJit {
         jit,
+        be_jit,
         build_lut_in: sym("ms_bench_build_dense_lut_input")?,
         plan_dense_lut: sym("ms_bench_plan_dense_lut")?,
         plan_dense_jt: sym("ms_bench_plan_dense_jt")?,
@@ -112,8 +164,8 @@ main() -> int = 0;
         probe_lut_o1: sym("ms_probe_lut_o1")?,
         probe_jt_o1: sym("ms_probe_jt_o1")?,
         probe_bs_ologk: sym("ms_probe_bsearch_ologk")?,
-        build_lut_tbl: sym("ms_bench_build_lut_table")?,
-        probe_emit_3backends: sym("ms_probe_emit_3backends")?,
+        build_lut_tbl: be_sym("ms_bench_build_lut_table")?,
+        probe_emit_3backends: be_sym("ms_probe_emit_3backends")?,
     })
 }
 
@@ -282,14 +334,16 @@ fn scaling_selfhost_sparse_bsearch_ologk_zero_alloc() -> BenchRes {
 #[test]
 fn scaling_selfhost_plan_and_emit_linear() -> BenchRes {
     let bench = compile_switch_bench_jit()?;
-    for (name, build_sym, probe_sym) in [
+    for (name, jit, build_sym, probe_sym) in [
         (
             "r9_selfhost_switch_plan_linear_64_to_512",
+            &bench.jit,
             bench.build_lut_in,
             bench.probe_plan_ok,
         ),
         (
             "r9_selfhost_switch_emit_3backends_linear_64_to_512",
+            &bench.be_jit,
             bench.build_lut_tbl,
             bench.probe_emit_3backends,
         ),
@@ -301,10 +355,7 @@ fn scaling_selfhost_plan_and_emit_linear() -> BenchRes {
             |n| {
                 let mut ctx = RtContext::default();
                 let nw = OwnedWord::int(n as i64);
-                let input_word = bench
-                    .jit
-                    .call_by_name_owned(build_sym, &mut ctx, &[&nw])
-                    .ok();
+                let input_word = jit.call_by_name_owned(build_sym, &mut ctx, &[&nw]).ok();
                 assert!(input_word.is_some());
                 InputFixture {
                     ctx: RefCell::new(ctx),
@@ -314,7 +365,7 @@ fn scaling_selfhost_plan_and_emit_linear() -> BenchRes {
             |fx| {
                 if let Some(iw) = fx.input_word.as_ref() {
                     let mut ctx = fx.ctx.borrow_mut();
-                    let v = call_i64(&bench.jit, probe_sym, &mut ctx, &[iw]);
+                    let v = call_i64(jit, probe_sym, &mut ctx, &[iw]);
                     assert!(v > 0);
                     black_box(v);
                 }

@@ -26,7 +26,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_rt::{OwnedWord, RtContext};
 use zed_zir::FuncId;
 
@@ -61,7 +61,8 @@ fn assemble_full_mcu_backend() -> Result<String, Box<dyn Error>> {
 fn compile_mcu_jit(tag: &str, driver_main: &str) -> Result<(JitModule, FuncId), Box<dyn Error>> {
     let base = assemble_full_mcu_backend()?;
     let src = format!("{base}\n\n{driver_main}\n");
-    let mut unit = compile_source(tag, &src, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "compile errors in `{tag}`:\n{}",
@@ -281,7 +282,7 @@ local o1_probe_tail(rem: int, seed: int, acc: int) -> int =
     if rem <= 0 {
         acc
     } else {
-        local next = (acc + mcu_o1_hooks_and_fixed_probe(seed)) mod 1000000007;
+        next = (acc + mcu_o1_hooks_and_fixed_probe(seed)) mod 1000000007;
         o1_probe_tail(rem - 1, seed + 1, next)
     };
 

@@ -26,13 +26,13 @@ use std::path::{Path, PathBuf};
 
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source,
-    format_source, verify_differential,
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_rt::{OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{format_source_canonical_with_mode, parse_module_with_mode};
 use zed_zir::FuncId;
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -78,13 +78,15 @@ fn bytes_literal_expr(raw: &[u8]) -> String {
 
 fn assert_4way_mcu(tag: &str, module_src: &str, driver_main: &str, expected: &str) -> TestRes {
     let full = format!("{module_src}\n\n{driver_main}\n");
-    let compiled = compile_source(tag, &full, CompileConfig::default())?;
+    let compiled =
+        compile_source_with_mode(tag, &full, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !compiled.has_errors(),
         "compile errors in `{tag}`:\n{}",
         compiled.render_diagnostics(DiagFormat::Plain)
     );
-    let rep = verify_differential(tag, &full, &OracleConfig::default())?;
+    let rep =
+        verify_differential_with_mode(tag, &full, &OracleConfig::default(), SyntaxMode::DotAssign)?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
@@ -109,7 +111,8 @@ fn compile_jit_driver(
     driver_main: &str,
 ) -> Result<(JitModule, FuncId), Box<dyn Error>> {
     let full = format!("{base_src}\n\n{driver_main}\n");
-    let mut unit = compile_source(tag, &full, CompileConfig::default())?;
+    let mut unit =
+        compile_source_with_mode(tag, &full, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "compile errors in `{tag}`:\n{}",
@@ -168,14 +171,21 @@ fn r9_mcu_all_modules_parse_format_and_check_cleanly() -> TestRes {
             "`{rel}` has {line_count} LOC (> 500 limit)"
         );
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(idx as u32 + 1), &src, &mut interner);
+        let parsed = parse_module_with_mode(
+            FileId(idx as u32 + 1),
+            &src,
+            &mut interner,
+            SyntaxMode::DotAssign,
+        );
         assert!(
             parsed.errors.is_empty(),
             "parse errors in `{rel}`: {:?}",
             parsed.errors
         );
-        let fmt1 = format_source(rel, &src)?;
-        let fmt2 = format_source(rel, &fmt1.formatted)?;
+        let fmt1 = format_source_canonical_with_mode(FileId(0), &src, SyntaxMode::DotAssign)?;
+        assert!(!fmt1.changed, "CanonFmt(DotAssign) drift on `{rel}`");
+        let fmt2 =
+            format_source_canonical_with_mode(FileId(1), &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on `{rel}`"
@@ -185,7 +195,12 @@ fn r9_mcu_all_modules_parse_format_and_check_cleanly() -> TestRes {
     for rel in MCU_SUBMODULES {
         let src = read_backend_file(rel)?;
         let with_stub = format!("{src}\n\nmain() -> int = 0;\n");
-        let cu = compile_source(rel, &with_stub, CompileConfig::default())?;
+        let cu = compile_source_with_mode(
+            rel,
+            &with_stub,
+            CompileConfig::default(),
+            SyntaxMode::DotAssign,
+        )?;
         assert!(
             !cu.has_errors(),
             "standalone zed-check errors in `{rel}`:\n{}",
@@ -194,7 +209,12 @@ fn r9_mcu_all_modules_parse_format_and_check_cleanly() -> TestRes {
     }
 
     let assembled = format!("{}\nmain() -> int = 0;\n", assemble_full_mcu_backend()?);
-    let cu_full = compile_source("mcu_assembled", &assembled, CompileConfig::default())?;
+    let cu_full = compile_source_with_mode(
+        "mcu_assembled",
+        &assembled,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     assert!(
         !cu_full.has_errors(),
         "assembled MCU zed-check errors:\n{}",
@@ -208,12 +228,12 @@ fn r9_mcu_exhaustive_target_hooks_and_static_budgets_4way_parity() -> TestRes {
     let targets_src = read_backend_file("mcu/targets.zed")?;
     let driver = r#"
 main() -> (bool, bool, bool, int, int, int, int, int, int, int) = {
-    local m0 = mcu_target_hooks(mcu_target_cortex_m0());
-    local m4 = mcu_target_hooks(mcu_target_cortex_m4_nofpu());
-    local rv = mcu_target_hooks(mcu_target_rv32im());
-    local bad = mcu_target_hooks(99);
+    m0 = mcu_target_hooks(mcu_target_cortex_m0());
+    m4 = mcu_target_hooks(mcu_target_cortex_m4_nofpu());
+    rv = mcu_target_hooks(mcu_target_rv32im());
+    bad = mcu_target_hooks(99);
 
-    local all_no_fpu_heap =
+    all_no_fpu_heap =
         m0.valid && m4.valid && rv.valid && !bad.valid
         && !m0.has_fpu && !m4.has_fpu && !rv.has_fpu
         && !m0.has_heap && !m4.has_heap && !rv.has_heap
@@ -227,7 +247,7 @@ main() -> (bool, bool, bool, int, int, int, int, int, int, int) = {
         && m0.ram_bytes == 16384 && m4.ram_bytes == 65536 && rv.ram_bytes == 65536
         && m0.max_stack_bytes == 2048 && m4.max_stack_bytes == 8192 && rv.max_stack_bytes == 8192;
 
-    local carriers_ok =
+    carriers_ok =
         mcu_carrier_disposition(1, mcu_carrier_i32()) == mcu_disp_native()
         && mcu_carrier_disposition(1, mcu_carrier_fixed()) == mcu_disp_native()
         && mcu_carrier_disposition(1, mcu_carrier_cordic()) == mcu_disp_emulated()
@@ -239,7 +259,7 @@ main() -> (bool, bool, bool, int, int, int, int, int, int, int) = {
         && mcu_carrier_blocker(3, mcu_carrier_fp8()) == mcu_err_fpu_rejected()
         && mcu_carrier_blocker(3, mcu_carrier_fixed()) == mcu_err_ok();
 
-    local ports_ok =
+    ports_ok =
         mcu_port_disposition(1, mcu_port_mmio()) == mcu_disp_native()
         && mcu_port_disposition(2, mcu_port_stdio()) == mcu_disp_emulated()
         && mcu_port_disposition(3, mcu_port_gpu_buffer()) == mcu_disp_blocker()
@@ -252,13 +272,13 @@ main() -> (bool, bool, bool, int, int, int, int, int, int, int) = {
         && mcu_carrier_disp_scalar(3, mcu_carrier_f64()) == mcu_carrier_disposition(3, mcu_carrier_f64())
         && mcu_port_disp_scalar(3, mcu_port_gpu_buffer()) == mcu_port_disposition(3, mcu_port_gpu_buffer());
 
-    local b_ok = mcu_check_budgets(1, 4096, 1024, 32768, false, false, false, false);
-    local b_fpu = mcu_check_budgets(2, 1024, 512, 4096, false, false, true, false);
-    local b_heap = mcu_check_budgets(3, 1024, 512, 4096, true, false, false, false);
-    local b_rec = mcu_check_budgets(1, 1024, 512, 4096, false, true, false, false);
-    local b_ram = mcu_check_budgets(1, 16000, 1024, 4096, false, false, false, false);
-    local b_flash = mcu_check_budgets(1, 1024, 512, 70000, false, false, false, false);
-    local b_stk = mcu_check_budgets(1, 1024, 2056, 4096, false, false, false, false);
+    b_ok = mcu_check_budgets(1, 4096, 1024, 32768, false, false, false, false);
+    b_fpu = mcu_check_budgets(2, 1024, 512, 4096, false, false, true, false);
+    b_heap = mcu_check_budgets(3, 1024, 512, 4096, true, false, false, false);
+    b_rec = mcu_check_budgets(1, 1024, 512, 4096, false, true, false, false);
+    b_ram = mcu_check_budgets(1, 16000, 1024, 4096, false, false, false, false);
+    b_flash = mcu_check_budgets(1, 1024, 512, 70000, false, false, false, false);
+    b_stk = mcu_check_budgets(1, 1024, 2056, 4096, false, false, false, false);
     (all_no_fpu_heap, carriers_ok, ports_ok, b_ok, b_fpu, b_heap, b_rec, b_ram, b_flash, b_stk)
 };
 "#;
@@ -275,14 +295,14 @@ fn r9_mcu_fixed_auto_integerization_and_rounding_4way_parity() -> TestRes {
     let fixed_src = read_backend_file("mcu/fixed.zed")?;
     let driver = r#"
 main() -> (bool, bool, bool, bool, int, int, int, int) = {
-    local q8_wrap = fixed_fmt_q8_8(fixed_mode_wrapping());
-    local q8_sat = fixed_fmt_q8_8(fixed_mode_saturating());
-    local q8_chk = fixed_fmt_q8_8(fixed_mode_checked());
-    local q16_sat = fixed_fmt_q16_16(fixed_mode_saturating());
-    local q30_chk = fixed_fmt_q1_30(fixed_mode_checked());
+    q8_wrap = fixed_fmt_q8_8(fixed_mode_wrapping());
+    q8_sat = fixed_fmt_q8_8(fixed_mode_saturating());
+    q8_chk = fixed_fmt_q8_8(fixed_mode_checked());
+    q16_sat = fixed_fmt_q16_16(fixed_mode_saturating());
+    q30_chk = fixed_fmt_q1_30(fixed_mode_checked());
 
     // Exact ties-to-even checks (positive & negative halfway ties: 0.5->0, 1.5->2, -0.5->0, -1.5->-2)
-    local tte_ok =
+    tte_ok =
         fixed_round_shift_tte(1, 1) == 0
         && fixed_round_shift_tte(3, 1) == 2
         && fixed_round_shift_tte(-1, 1) == 0
@@ -292,42 +312,42 @@ main() -> (bool, bool, bool, bool, int, int, int, int) = {
         && fixed_round_shift_tte(-6, 2) == -2;
 
     // Wrapping vs Saturating vs Checked overflow on Q8.8 (`[-32768..32767]`)
-    local w_add = fixed_add(q8_wrap, 32767, 1);
-    local s_add = fixed_add(q8_sat, 32767, 100);
-    local c_add = fixed_add(q8_chk, 32767, 1);
-    local s_sub = fixed_sub(q8_sat, -32768, 50);
-    local ovf_ok =
+    w_add = fixed_add(q8_wrap, 32767, 1);
+    s_add = fixed_add(q8_sat, 32767, 100);
+    c_add = fixed_add(q8_chk, 32767, 1);
+    s_sub = fixed_sub(q8_sat, -32768, 50);
+    ovf_ok =
         w_add.ok && w_add.overflowed && w_add.value == -32768
         && s_add.ok && s_add.overflowed && s_add.value == 32767
         && !c_add.ok && c_add.overflowed && c_add.err == fixed_err_overflow()
         && s_sub.ok && s_sub.overflowed && s_sub.value == -32768;
 
     // Multiplication & Division in Q16.16 (`1.5 * 2.25 = 3.375`, `7.5 / 2.5 = 3.0`, `#divByZero`)
-    local m1 = fixed_mul(q16_sat, 98304, 147456);
-    local d1 = fixed_div(q16_sat, 491520, 163840);
-    local d_neg = fixed_div(q16_sat, -491520, 163840);
-    local d_zero = fixed_div(q16_sat, 65536, 0);
-    local mul_div_ok =
+    m1 = fixed_mul(q16_sat, 98304, 147456);
+    d1 = fixed_div(q16_sat, 491520, 163840);
+    d_neg = fixed_div(q16_sat, -491520, 163840);
+    d_zero = fixed_div(q16_sat, 65536, 0);
+    mul_div_ok =
         m1.ok && m1.value == 221184
         && d1.ok && d1.value == 196608
         && d_neg.ok && d_neg.value == -196608
         && !d_zero.ok && d_zero.err == fixed_err_div_by_zero();
 
     // Rescaling up (`Q8.8 -> Q16.16`) and down (`Q1.30 -> Q16.16`) + truncation tracking
-    local up = fixed_rescale(q8_sat, q16_sat, 384);
-    local dn = fixed_rescale(q30_chk, q16_sat, 1610612736);
-    local dn_trunc = fixed_rescale(q30_chk, q16_sat, 1073741825);
-    local rescale_ok =
+    up = fixed_rescale(q8_sat, q16_sat, 384);
+    dn = fixed_rescale(q30_chk, q16_sat, 1610612736);
+    dn_trunc = fixed_rescale(q30_chk, q16_sat, 1073741825);
+    rescale_ok =
         up.ok && !up.truncated && up.value == 98304
         && dn.ok && !dn.truncated && dn.value == 98304
         && dn_trunc.ok && dn_trunc.truncated && dn_trunc.value == 65536;
 
     // Auto-integerization: un-annotated raw float rejected fail-closed; annotated float lowered
-    local rej_fadd = fixed_auto_integerize_op(fixed_ir_fadd(), false, q16_sat, 65536, 65536);
-    local ok_fmul = fixed_auto_integerize_op(fixed_ir_fmul(), true, q16_sat, 98304, 147456);
-    local bad_fmt = FixedFmt(m_bits: 10, n_bits: 14, signed: true, mode: fixed_mode_checked());
-    local rej_fmt = fixed_add(bad_fmt, 1, 2);
-    local ok_fdiv = fixed_auto_integerize_op(fixed_ir_fdiv(), true, q30_chk, 536870912, 1073741824);
+    rej_fadd = fixed_auto_integerize_op(fixed_ir_fadd(), false, q16_sat, 65536, 65536);
+    ok_fmul = fixed_auto_integerize_op(fixed_ir_fmul(), true, q16_sat, 98304, 147456);
+    bad_fmt = FixedFmt(m_bits: 10, n_bits: 14, signed: true, mode: fixed_mode_checked());
+    rej_fmt = fixed_add(bad_fmt, 1, 2);
+    ok_fdiv = fixed_auto_integerize_op(fixed_ir_fdiv(), true, q30_chk, 536870912, 1073741824);
     (tte_ok, ovf_ok, mul_div_ok, rescale_ok, rej_fadd.err, ok_fmul.value, rej_fmt.err, ok_fdiv.value)
 };
 "#;
@@ -595,12 +615,12 @@ main(op: int, a: int, b: int) -> int =
     let full_mcu = assemble_full_mcu_backend()?;
     let dsp_driver = r#"
 main() -> (bool, int, int, int, int, int, int) = {
-    local d = mcu_eval_dsp_kernel(mcu_target_rv32im(), fixed_mode_checked(), 562210118, 268435456, 536870912);
-    local z_sin = cordic_sin_q30_zero_alloc(562210118);
-    local bad_sqrt = cordic_sqrt_q30(-1);
-    local bad_ln = cordic_ln_q30(0);
-    local bad_exp = cordic_exp_q30(2147483647);
-    local bad_sh = cordic_sinh_cosh_q30(1200000000);
+    d = mcu_eval_dsp_kernel(mcu_target_rv32im(), fixed_mode_checked(), 562210118, 268435456, 536870912);
+    z_sin = cordic_sin_q30_zero_alloc(562210118);
+    bad_sqrt = cordic_sqrt_q30(-1);
+    bad_ln = cordic_ln_q30(0);
+    bad_exp = cordic_exp_q30(2147483647);
+    bad_sh = cordic_sinh_cosh_q30(1200000000);
     (d.ok && z_sin == d.sin_q30 && !bad_sqrt.ok && !bad_ln.ok && !bad_exp.ok && !bad_sh.ok, d.sin_q30, d.cos_q30, d.sqrt_q30, bad_sqrt.err, bad_exp.err, bad_sh.err)
 };
 "#;
@@ -790,7 +810,7 @@ fn r9_mcu_static_layout_call_stack_and_isa_emit_4way_parity() -> TestRes {
         format!(
             r#"
 main(target_id: int, idx: int) -> int = {{
-    local em = mcu_emit_ir_program(target_id, 16, {lit}, 65536);
+    em = mcu_emit_ir_program(target_id, 16, {lit}, 65536);
     if !em.ok {{
         -em.err
     }} else if idx < 0 {{
@@ -826,23 +846,23 @@ main(target_id: int, idx: int) -> int = {{
     let full_driver = format!(
         r#"
 main() -> (bool, bool, bool, int, int, int, int, int, int, int) = {{
-    local lay = mcu_layout_static_slots({slots_lit});
-    local offs_ok = lay.ok && lay.bss_bytes == 24 && lay.frame_bytes == 16
+    lay = mcu_layout_static_slots({slots_lit});
+    offs_ok = lay.ok && lay.bss_bytes == 24 && lay.frame_bytes == 16
         && (lay.offsets[0] else #outOfBounds -> -1) == 0
         && (lay.offsets[1] else #outOfBounds -> -1) == 4
         && (lay.offsets[2] else #outOfBounds -> -1) == 8
         && (lay.offsets[3] else #outOfBounds -> -1) == 0
         && (lay.offsets[4] else #outOfBounds -> -1) == 8;
 
-    local r_m0 = mcu_compile_program(mcu_target_cortex_m0(), {slots_lit}, {ir_m0_lit}, [48, 80, 32], {dag_edges_lit});
-    local r_m4 = mcu_compile_program(mcu_target_cortex_m4_nofpu(), {slots_lit}, {ir_lit}, [48, 80, 32], {dag_edges_lit});
-    local r_rv = mcu_compile_program(mcu_target_rv32im(), {slots_lit}, {ir_lit}, [48, 80, 32], {dag_edges_lit});
-    local all_ok = offs_ok && r_m0.ok && r_m4.ok && r_rv.ok
+    r_m0 = mcu_compile_program(mcu_target_cortex_m0(), {slots_lit}, {ir_m0_lit}, [48, 80, 32], {dag_edges_lit});
+    r_m4 = mcu_compile_program(mcu_target_cortex_m4_nofpu(), {slots_lit}, {ir_lit}, [48, 80, 32], {dag_edges_lit});
+    r_rv = mcu_compile_program(mcu_target_rv32im(), {slots_lit}, {ir_lit}, [48, 80, 32], {dag_edges_lit});
+    all_ok = offs_ok && r_m0.ok && r_m4.ok && r_rv.ok
         && r_m0.stack_bytes == 128 && r_m4.stack_bytes == 128 && r_rv.stack_bytes == 128
         && r_m0.flash_bytes == 28 && r_m4.flash_bytes == 30 && r_rv.flash_bytes == 52;
 
     // VFP/FP post-emit verifier regressions: VLDR, VSTR, VPUSH, VADD.F32, and RV32F OP-FP all rejected.
-    local vfp_ok =
+    vfp_ok =
         mcu_verify_emitted_words(2, [3985639936], 4096) == 2
         && mcu_verify_emitted_words(2, [3984591360], 4096) == 2
         && mcu_verify_emitted_words(2, [3979151874], 4096) == 2
@@ -850,7 +870,7 @@ main() -> (bool, bool, bool, int, int, int, int, int, int, int) = {{
         && mcu_verify_emitted_words(3, [83], 4096) == 2;
 
     // ISA regressions: M0 rejects FixedMulHi & Thumb-2; RV32IM rejects rd in {{0,1,2}}; CORDIC rejects rd == r1.
-    local isa_guard_ok =
+    isa_guard_ok =
         mcu_compile_program(1, {slots_lit}, {ir_lit}, [], Bytes()).err == 10
         && mcu_compile_program(1, {slots_lit}, {t2_ir_lit}, [], Bytes()).err == 10
         && mcu_compile_program(3, {slots_lit}, {rv_clobber_zero_lit}, [], Bytes()).err == 11
@@ -859,13 +879,13 @@ main() -> (bool, bool, bool, int, int, int, int, int, int, int) = {{
         && mcu_compile_program(3, {slots_lit}, {cordic_alias_lit}, [], Bytes()).err == 11
         && mcu_compile_program(2, {slots_lit}, {cordic_alias_lit}, [], Bytes()).err == 11;
 
-    local rej_heap_slot = mcu_compile_program(3, {heap_slots_lit}, {ir_lit}, [], Bytes());
-    local rej_fpu_ir = mcu_compile_program(3, {slots_lit}, {fpu_ir_lit}, [], Bytes());
-    local rej_heap_ir = mcu_compile_program(2, {slots_lit}, {heap_ir_lit}, [], Bytes());
-    local rej_t2_m0 = mcu_compile_program(1, {slots_lit}, {t2_ir_lit}, [], Bytes());
-    local rej_cyc = mcu_compile_program(3, {slots_lit}, {ir_lit}, [32, 32], {cyc_edges_lit});
-    local rej_self = mcu_check_call_stack_depth([16], {self_edges_lit}, 2048);
-    local rej_stk_ovf = mcu_check_call_stack_depth([1200, 1200], Bytes(0, 1), 2048);
+    rej_heap_slot = mcu_compile_program(3, {heap_slots_lit}, {ir_lit}, [], Bytes());
+    rej_fpu_ir = mcu_compile_program(3, {slots_lit}, {fpu_ir_lit}, [], Bytes());
+    rej_heap_ir = mcu_compile_program(2, {slots_lit}, {heap_ir_lit}, [], Bytes());
+    rej_t2_m0 = mcu_compile_program(1, {slots_lit}, {t2_ir_lit}, [], Bytes());
+    rej_cyc = mcu_compile_program(3, {slots_lit}, {ir_lit}, [32, 32], {cyc_edges_lit});
+    rej_self = mcu_check_call_stack_depth([16], {self_edges_lit}, 2048);
+    rej_stk_ovf = mcu_check_call_stack_depth([1200, 1200], Bytes(0, 1), 2048);
     (all_ok, vfp_ok, isa_guard_ok, rej_heap_slot.err, rej_fpu_ir.err, rej_heap_ir.err, rej_t2_m0.err, rej_cyc.err, rej_self.err, rej_stk_ovf.err)
 }};
 "#

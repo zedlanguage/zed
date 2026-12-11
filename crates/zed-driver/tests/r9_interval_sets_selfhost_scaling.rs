@@ -24,10 +24,13 @@ use zed_benchkit::{
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, PackageConfig, compile_source,
+    CompileConfig, CompiledUnit, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
     link_workspace_to_source, load_workspace_from_file, render_diagnostics,
 };
+use zed_intern::Interner;
 use zed_rt::{OwnedWord, RtContext};
+use zed_span::FileId;
+use zed_syntax::parse_module_with_mode;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -39,55 +42,114 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn build_harness_src() -> Result<String, Box<dyn Error>> {
-    let entry = repo_root().join("zed/compiler/interval_set.zed");
-    let ws = load_workspace_from_file(&entry, &PackageConfig::default())?;
-    if ws.has_errors() {
-        return Err(
-            render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain).into(),
-        );
+fn detect_external_mode(src: &str) -> SyntaxMode {
+    let mut i = Interner::new();
+    let p = parse_module_with_mode(FileId(0), src, &mut i, SyntaxMode::DotAssign);
+    if p.errors.is_empty() && !src.contains("\n    local ") && !src.contains("\n  local ") {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
     }
-    let linked = link_workspace_to_source(&ws);
-    let x64 = fs::read_to_string(repo_root().join("zed/backend/x64/interval_set.zed"))?;
-    let arm = fs::read_to_string(repo_root().join("zed/backend/arm64/interval_set.zed"))?;
-    let wasm = fs::read_to_string(repo_root().join("zed/backend/wasm/interval_set.zed"))?;
-    let glue = r#"
-is_probe_emit_3backends(ivs: [int]) -> int = {
-    local x = x64_emit_is_bsearch_fn(ivs, false, -1);
-    local a = arm64_emit_is_bsearch_fn(ivs, false, -1);
-    local w = wasm_emit_is_bsearch_module(ivs, false, -1);
-    x.len + a.len + w.len
-};
-main() -> int = is_self_check();
-"#;
-    Ok(format!("{linked}\n\n{x64}\n\n{arm}\n\n{wasm}\n\n{glue}"))
+}
+
+fn compile_pair(
+    tag: &str,
+    src: &str,
+    mode: SyntaxMode,
+) -> Result<(CompiledUnit, JitModule), Box<dyn Error>> {
+    let unit = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
+    assert!(
+        !unit.has_errors(),
+        "[{tag}] compile error:\n{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    let res = unit.residual().ok_or("missing residual ZIR")?;
+    let jit = JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            atoms: unit.atoms,
+            ..JitConfig::default()
+        },
+    )?;
+    Ok((unit, jit))
 }
 
 struct CompiledSelfhost {
-    unit: CompiledUnit,
-    jit: JitModule,
+    compiler_unit: CompiledUnit,
+    compiler_jit: JitModule,
+    backend_unit: CompiledUnit,
+    backend_jit: JitModule,
 }
 
 impl CompiledSelfhost {
     fn compile() -> Result<Self, Box<dyn Error>> {
-        let src = build_harness_src()?;
-        let unit = compile_source("r9_is_selfhost_scaling", &src, CompileConfig::default())?;
-        assert!(
-            !unit.has_errors(),
-            "compile error:\n{}",
-            unit.render_diagnostics(DiagFormat::Plain)
-        );
-        let res = unit.residual().ok_or("missing residual ZIR")?;
-        let jit = JitModule::compile(
-            &res.residual_module,
-            &res.residual_rc_plan,
-            JitConfig {
-                opt_level: OptLevel::Speed,
-                atoms: unit.atoms,
-                ..JitConfig::default()
+        let entry = repo_root().join("zed/compiler/interval_set.zed");
+        let ext_mode = detect_external_mode(&fs::read_to_string(&entry)?);
+        let ws = load_workspace_from_file(
+            &entry,
+            &PackageConfig {
+                syntax_mode: ext_mode,
+                ..PackageConfig::default()
             },
         )?;
-        Ok(Self { unit, jit })
+        if ws.has_errors() {
+            return Err(render_diagnostics(
+                ws.diagnostics.as_slice(),
+                &ws.sources,
+                DiagFormat::Plain,
+            )
+            .into());
+        }
+        let linked = format!(
+            "{}\n\nmain() -> int = is_self_check();\n",
+            link_workspace_to_source(&ws)
+        );
+        let (compiler_unit, compiler_jit) =
+            compile_pair("r9_is_selfhost_scaling_compiler", &linked, ws.syntax_mode)?;
+
+        let x64 = fs::read_to_string(repo_root().join("zed/backend/x64/interval_set.zed"))?;
+        let arm = fs::read_to_string(repo_root().join("zed/backend/arm64/interval_set.zed"))?;
+        let wasm = fs::read_to_string(repo_root().join("zed/backend/wasm/interval_set.zed"))?;
+        let glue = r#"
+is_probe_emit_3backends(ivs: [int]) -> int = {
+    x = x64_emit_is_bsearch_fn(ivs, false, -1);
+    a = arm64_emit_is_bsearch_fn(ivs, false, -1);
+    w = wasm_emit_is_bsearch_module(ivs, false, -1);
+    x.len + a.len + w.len
+};
+main() -> int = x64_interval_set_self_check();
+"#;
+        let be_src = format!("{x64}\n\n{arm}\n\n{wasm}\n\n{glue}");
+        let (backend_unit, backend_jit) = compile_pair(
+            "r9_is_selfhost_scaling_backend",
+            &be_src,
+            SyntaxMode::DotAssign,
+        )?;
+        Ok(Self {
+            compiler_unit,
+            compiler_jit,
+            backend_unit,
+            backend_jit,
+        })
+    }
+
+    fn resolve(&self, name: &str) -> Result<(&JitModule, zed_intern::SymId), Box<dyn Error>> {
+        if let Some(sym) = self.backend_unit.interner.get(name)
+            && self.backend_unit.residual().is_some_and(|r| {
+                r.residual_module
+                    .funcs
+                    .iter_enumerated()
+                    .any(|(_, f)| f.name == sym)
+            })
+        {
+            return Ok((&self.backend_jit, sym));
+        }
+        if let Some(sym) = self.compiler_unit.interner.get(name) {
+            return Ok((&self.compiler_jit, sym));
+        }
+        Err(format!("missing symbol `{name}`").into())
     }
 
     fn call_owned(
@@ -96,12 +158,8 @@ impl CompiledSelfhost {
         name: &str,
         args: &[&OwnedWord],
     ) -> Result<OwnedWord, Box<dyn Error>> {
-        let sym = self
-            .unit
-            .interner
-            .get(name)
-            .ok_or_else(|| format!("missing symbol `{name}`"))?;
-        Ok(self.jit.call_by_name_owned(sym, rt, args)?)
+        let (jit, sym) = self.resolve(name)?;
+        Ok(jit.call_by_name_owned(sym, rt, args)?)
     }
 
     fn check_sublin(
@@ -112,11 +170,7 @@ impl CompiledSelfhost {
         pair_l: (&OwnedWord, &OwnedWord),
     ) -> BenchRes {
         let (label, fn_name, small_n, max_ratio) = spec;
-        let sym = self
-            .unit
-            .interner
-            .get(fn_name)
-            .ok_or_else(|| format!("missing symbol `{fn_name}`"))?;
+        let (jit, sym) = self.resolve(fn_name)?;
         let rep = check_scaling(
             label,
             small_n,
@@ -125,8 +179,7 @@ impl CompiledSelfhost {
             |(obj, key)| {
                 let mut acc = 0_i64;
                 for _ in 0..PROBE_ITERS {
-                    let v = self
-                        .jit
+                    let v = jit
                         .call_by_name_owned(sym, rt, &[obj, key])
                         .ok()
                         .and_then(|out| {
@@ -155,19 +208,14 @@ impl CompiledSelfhost {
         small: &[&OwnedWord],
         large: &[&OwnedWord],
     ) -> BenchRes {
-        let sym = self
-            .unit
-            .interner
-            .get(fn_name)
-            .ok_or_else(|| format!("missing symbol `{fn_name}`"))?;
+        let (jit, sym) = self.resolve(fn_name)?;
         let rep = check_scaling(
             label,
             64,
             5,
             |n| if n == 64 { small } else { large },
             |args| {
-                let v = self
-                    .jit
+                let v = jit
                     .call_by_name_owned(sym, rt, args)
                     .ok()
                     .and_then(|out| {

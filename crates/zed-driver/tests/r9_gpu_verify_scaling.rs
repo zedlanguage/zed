@@ -17,7 +17,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 
@@ -38,14 +38,14 @@ gpu_bench_ozaki_and_error_batch(n: int) -> int =
     if n < 4 {
         -1
     } else {
-        local oz = loop {
+        oz = loop {
             initial k = 0;
-            initial ok = true;
-            initial acc = 0;
+            initial .ok = true;
+            initial .acc = 0;
             while k < n && ok;
-            local r3 = k mod 3;
-            local alpha = if r3 == 0 { 1 } else if r3 == 1 { 2 } else { 4 };
-            local step = match ozaki_cert_verify_builtin(1, alpha) {
+            r3 = k mod 3;
+            alpha = if r3 == 0 then 1 else if r3 == 1 then 2 else 4;
+            step = match ozaki_cert_verify_builtin(1, alpha) {
                 #targetBlocker -> -1,
                 #invalidTableShape -> -2,
                 #nonCoprimeModuli -> -3,
@@ -55,29 +55,29 @@ gpu_bench_ozaki_and_error_batch(n: int) -> int =
                 vc -> vc.modulus_count + vc.bilinear_rank,
             };
             ok' = step > 0;
-            acc' = if step > 0 { acc + step } else { acc };
+            acc' = if step > 0 then acc + step else acc;
             k' = k + 1;
         };
-        local ea = audit_bench_error_bounds(n * 4);
-        if oz.ok && ea > 0 { oz.acc + ea } else { -7 }
+        ea = audit_bench_error_bounds(n * 4);
+        if oz.ok && ea > 0 then oz.acc + ea else -7
     };
 
 gpu_bench_mk_f64_fx(n: int) -> ([f64], [int]) = {
-    local vs = loop {
+    vs = loop {
         initial i = 0;
         initial cur = 0.5;
-        initial out: [f64] = [];
+        initial .out: [f64] = [];
         while i < n;
         out' = out.push(cur);
-        cur' = if cur >= 4.5 { 0.5 } else { cur + 0.25 };
+        cur' = if cur >= 4.5 then 0.5 else cur + 0.25;
         i' = i + 1;
     }.out;
-    local offs = loop {
+    offs = loop {
         initial i = 0;
-        initial out: [int] = [0];
+        initial .out: [int] = [0];
         while i < n;
-        local nxt = i + 8;
-        out' = out.push(if nxt < n { nxt } else { n });
+        nxt = i + 8;
+        out' = out.push(if nxt < n then nxt else n);
         i' = nxt;
     }.out;
     (vs, offs)
@@ -97,7 +97,8 @@ struct CompiledUnitJit {
 
 impl CompiledUnitJit {
     fn compile_src(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_source(name, src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(!unit.has_errors(), "compile errors in `{name}`");
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;
         let cfg = JitConfig {

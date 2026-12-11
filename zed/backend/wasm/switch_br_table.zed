@@ -1,378 +1,378 @@
-// `zed::backend::wasm::switch_br_table` (`zed/backend/wasm/switch_br_table.zed`, `PortCaps = []`).
-// V8-validatable Wasm32 switch emitters: linear-memory `.rodata` scalar/UTF-8 LUT (`i64.load`),
-// dense structured `br_table` (`0x0e`), iterative O(log K) `if/else` bsearch, and `@cryptosafe`
-// branchless `select` (`0x1b`). All emitters optionally guard boxed `Unknown` via `expected_tag`.
+//! `zed::backend::wasm::switch_br_table` (`zed/backend/wasm/switch_br_table.zed`, `PortCaps = []`).
+//! V8-validatable Wasm32 switch emitters: linear-memory `.rodata` scalar/UTF-8 LUT (`i64.load`), dense
+//! structured `br_table` (`0x0e`), iterative O(log K) `if/else` bsearch, and `@cryptosafe` branchless
+//! `select` (`0x1b`). All emitters optionally guard boxed `Unknown` via `expected_tag`.
 
 local ws_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
-local ws_pop(v: [int], d: int) -> ([int], int) = {
-    local emp: [int] = [];
-    v.pop() else #empty -> (emp, d)
-};
 
-local ws_cat(dst: [int], src: [int]) -> [int] =
-    loop i {
-        while i < src.len;
-        initial out = dst;
-        out' = out.push(ws_gi(src, i, 0));
-    }.out;
+local ws_pop(v: [int], d: int) -> ([int], int) {
+  emp: [int] = [];
+  v.pop() else #empty -> (emp, d)
+}
 
-local ws_uleb(buf: [int], val: int) -> [int] =
-    loop t {
-        initial rem = val;
-        initial out = buf;
-        initial done = false;
-        while !done && t < 12;
-        local b7 = rem mod 128;
-        local nxt = rem div 128;
-        rem' = nxt;
-        out' = out.push(if nxt == 0 { b7 } else { b7 + 128 });
-        done' = nxt == 0;
-    }.out;
+local ws_cat(dst: [int], src: [int]) -> [int] = loop i {
+  while i < src.len;
+  initial .out = dst;
+  out' = out.push(ws_gi(src, i, 0));
+}.out;
 
-local ws_sleb64(buf: [int], val: int) -> [int] =
-    loop t {
-        initial rem = val;
-        initial out = buf;
-        initial done = false;
-        while !done && t < 12;
-        local b7 = rem mod 128;
-        local nxt = rem div 128;
-        local s = b7 >= 64;
-        local fin = (nxt == 0 && !s) || (nxt == -1 && s);
-        rem' = nxt;
-        out' = out.push(if fin { b7 } else { b7 + 128 });
-        done' = fin;
-    }.out;
+local ws_uleb(buf: [int], val: int) -> [int] = loop t {
+  initial rem = val;
+  initial .out = buf;
+  initial done = false;
+  while !done && t < 12;
+  b7 = rem mod 128;
+  nxt = rem div 128;
+  rem' = nxt;
+  out' = out.push(if nxt == 0 then b7 else b7 + 128);
+  done' = nxt == 0;
+}.out;
 
-local ws_push_u64_le(buf: [int], v: int) -> [int] = {
-    local b0 = v mod 256; local q1 = v div 256;
-    local b1 = q1 mod 256; local q2 = q1 div 256;
-    local b2 = q2 mod 256; local q3 = q2 div 256;
-    local b3 = q3 mod 256; local q4 = q3 div 256;
-    local b4 = q4 mod 256; local q5 = q4 div 256;
-    local b5 = q5 mod 256; local q6 = q5 div 256;
-    local b6 = q6 mod 256; local b7 = (q6 div 256) mod 256;
-    buf.push(b0).push(b1).push(b2).push(b3).push(b4).push(b5).push(b6).push(b7)
-};
+local ws_sleb64(buf: [int], val: int) -> [int] = loop t {
+  initial rem = val;
+  initial .out = buf;
+  initial done = false;
+  while !done && t < 12;
+  b7 = rem mod 128;
+  nxt = rem div 128;
+  s = b7 >= 64;
+  fin = nxt == 0 && !s || nxt == -1 && s;
+  rem' = nxt;
+  out' = out.push(if fin then b7 else b7 + 128);
+  done' = fin;
+}.out;
 
-local ws_sec(sec_id: int, payload: [int]) -> [int] =
-    ws_cat(ws_uleb([sec_id], payload.len), payload);
+local ws_push_u64_le(buf: [int], v: int) -> [int] {
+  b0 = v mod 256;
+  q1 = v div 256;
+  b1 = q1 mod 256;
+  q2 = q1 div 256;
+  b2 = q2 mod 256;
+  q3 = q2 div 256;
+  b3 = q3 mod 256;
+  q4 = q3 div 256;
+  b4 = q4 mod 256;
+  q5 = q4 div 256;
+  b5 = q5 mod 256;
+  q6 = q5 div 256;
+  b6 = q6 mod 256;
+  b7 = q6 div 256 mod 256;
+  buf.push(b0).push(b1).push(b2).push(b3).push(b4).push(b5).push(b6).push(b7)
+}
+
+local ws_sec(sec_id: int, payload: [int]) -> [int] = ws_cat(ws_uleb([sec_id], payload.len), payload);
 
 // Builds a complete Wasm32 binary module exporting `"dispatch"` (and optional `"memory"` + data).
-local ws_assemble_mod(
-    param_count: int,
-    body: [int],
-    with_mem: bool,
-    data_bytes: [int],
-) -> [int] = {
-    // Type section: func (i64 x param_count) -> (i64)
-    local t0 = loop i {
-        while i < param_count;
-        initial out: [int] = [1, 96, param_count];
-        out' = out.push(126);
-    }.out;
-    local sec_type = ws_sec(1, t0.push(1).push(126));
-    local sec_func = ws_sec(3, [1, 0]);
-    // Export `"dispatch"` + optional `"memory"`.
-    local exp_payload: [int] = if with_mem {
-        [2, 8, 100, 105, 115, 112, 97, 116, 99, 104, 0, 0,
-            6, 109, 101, 109, 111, 114, 121, 2, 0]
-    } else {
-        [1, 8, 100, 105, 115, 112, 97, 116, 99, 104, 0, 0]
-    };
-    local sec_exp = ws_sec(7, exp_payload);
-    local sec_code = ws_sec(10, ws_cat(ws_uleb([1], body.len), body));
-    local m0 = ws_cat(ws_cat([0, 97, 115, 109, 1, 0, 0, 0], sec_type), sec_func);
-    if with_mem {
-        local pages = if data_bytes.len == 0 { 1 } else { ((data_bytes.len + 65535) div 65536) };
-        local sec_mem = ws_sec(5, ws_uleb([1, 0], pages));
-        // Active data segment 0 at memory offset 0: `0x00, i32.const 0, end, len, bytes...`
-        local d0 = ws_uleb([1, 0, 65, 0, 11], data_bytes.len);
-        local sec_data = ws_sec(11, ws_cat(d0, data_bytes));
-        ws_cat(ws_cat(ws_cat(ws_cat(m0, sec_mem), sec_exp), sec_code), sec_data)
-    } else {
-        ws_cat(ws_cat(m0, sec_exp), sec_code)
-    }
-};
+local ws_assemble_mod(param_count: int, body: [int], with_mem: bool, data_bytes: [int]) -> [int] {
+  // Type section: func (i64 x param_count) -> (i64)
+  t0 = loop i {
+    while i < param_count;
+    initial .out: [int] = [1, 96, param_count];
+    out' = out.push(126);
+  }.out;
+  sec_type = ws_sec(1, t0.push(1).push(126));
+  sec_func = ws_sec(3, [1, 0]);
+  // Export `"dispatch"` + optional `"memory"`.
+  exp_payload: [int] = if with_mem then [
+    2,
+    8,
+    100,
+    105,
+    115,
+    112,
+    97,
+    116,
+    99,
+    104,
+    0,
+    0,
+    6,
+    109,
+    101,
+    109,
+    111,
+    114,
+    121,
+    2,
+    0,
+  ] else [1, 8, 100, 105, 115, 112, 97, 116, 99, 104, 0, 0];
+  sec_exp = ws_sec(7, exp_payload);
+  sec_code = ws_sec(10, ws_cat(ws_uleb([1], body.len), body));
+  m0 = ws_cat(ws_cat([0, 97, 115, 109, 1, 0, 0, 0], sec_type), sec_func);
+  if with_mem {
+    pages = if data_bytes.len == 0 then 1 else (data_bytes.len + 65535) div 65536;
+    sec_mem = ws_sec(5, ws_uleb([1, 0], pages));
+    // Active data segment 0 at memory offset 0: `0x00, i32.const 0, end, len, bytes...`
+    d0 = ws_uleb([1, 0, 65, 0, 11], data_bytes.len);
+    sec_data = ws_sec(11, ws_cat(d0, data_bytes));
+    ws_cat(ws_cat(ws_cat(ws_cat(m0, sec_mem), sec_exp), sec_code), sec_data)
+  } else { ws_cat(ws_cat(m0, sec_exp), sec_code) }
+}
 
 // --- 1. Linear-Memory `.rodata` Constant LUT Emitter (Scalar & Packed UTF-8 String) ---
 
-// Emits a Wasm32 `.rodata` LUT module (`dispatch(key)->i64` or `dispatch(tag,key)->i64`)
-// storing `lut_vals` at memory offset `0` and optional UTF-8 `str_blob` at `lut_vals.len * 8`.
-// When `str_blob.len > 0`, descriptor offsets are shifted by `lut_vals.len * 8` so V8 reads
-// strings directly from exported linear `memory` at `[off .. off + len)`.
-local ws_str_lut_valid(lut_vals: [int], str_blob: [int], def_val: int) -> bool = {
-    local bl = str_blob.len;
-    local b_ok = loop i {
-        initial ok = true;
-        while i < bl && ok;
-        local b = ws_gi(str_blob, i, -1);
-        ok' = b >= 0 && b <= 255;
-    }.ok;
-    local d_off = def_val div 4294967296;
-    local d_len = def_val mod 4294967296;
-    local d_ok = b_ok && d_off >= 0 && d_len >= 0 && d_off + d_len <= bl;
-    loop i {
-        initial ok = d_ok;
-        while i < lut_vals.len && ok;
-        local v = ws_gi(lut_vals, i, -1);
-        local o = v div 4294967296;
-        local l = v mod 4294967296;
-        ok' = o >= 0 && l >= 0 && o + l <= bl;
-    }.ok
-};
+// Emits a Wasm32 `.rodata` LUT module (`dispatch(key)->i64` or `dispatch(tag,key)->i64`) storing `lut_vals`
+// at memory offset `0` and optional UTF-8 `str_blob` at `lut_vals.len * 8`. When `str_blob.len > 0`,
+// descriptor offsets are shifted by `lut_vals.len * 8` so V8 reads strings directly from exported linear
+// `memory` at `[off .. off + len)`.
+local ws_str_lut_valid(lut_vals: [int], str_blob: [int], def_val: int) -> bool {
+  bl = str_blob.len;
+  b_ok = loop i {
+    initial .ok = true;
+    while i < bl && ok;
+    b = ws_gi(str_blob, i, -1);
+    ok' = b >= 0 && b <= 255;
+  }.ok;
+  d_off = def_val div 4294967296;
+  d_len = def_val mod 4294967296;
+  d_ok = b_ok && d_off >= 0 && d_len >= 0 && d_off + d_len <= bl;
+  loop i {
+    initial .ok = d_ok;
+    while i < lut_vals.len && ok;
+    v = ws_gi(lut_vals, i, -1);
+    o = v div 4294967296;
+    l = v mod 4294967296;
+    ok' = o >= 0 && l >= 0 && o + l <= bl;
+  }.ok
+}
 
-/// Emits a Wasm32 `.rodata` LUT module (`dispatch(key)->i64` or `dispatch(tag,key)->i64`) storing
-/// `lut_vals` at memory offset `0` and optional UTF-8 `str_blob` at `lut_vals.len * 8` (shifting
-/// packed `(off << 32 | len)` descriptors by `span * 8` so callers read linear `memory` directly).
+/// Emits a Wasm32 `.rodata` LUT module (`dispatch(key)->i64` or `dispatch(tag,key)->i64`) storing `lut_vals`
+/// at memory offset `0` and optional UTF-8 `str_blob` at `lut_vals.len * 8` (shifting packed
+/// `(off << 32 | len)` descriptors by `span * 8` so callers read linear `memory` directly).
 wasm_emit_rodata_lut_module(
-    lo: int,
-    lut_vals: [int],
-    str_blob: [int],
-    default_val: int,
-    expected_tag: int,
-) -> [int] =
-    if lut_vals.len == 0 || lut_vals.len > 4096 || expected_tag < -1
-        || (str_blob.len > 0 && !ws_str_lut_valid(lut_vals, str_blob, default_val))
-    {
-        []
-    } else {
-        local span = lut_vals.len;
-        local blob_base = span * 8;
-        local is_str = str_blob.len > 0;
-        local adj_def = if is_str {
-            ((default_val div 4294967296) + blob_base) * 4294967296 + (default_val mod 4294967296)
-        } else {
-            default_val
-        };
-        local data_tbl = loop i {
-            while i < span;
-            initial out: [int] = [];
-            local raw = ws_gi(lut_vals, i, default_val);
-            local adj = if is_str {
-                ((raw div 4294967296) + blob_base) * 4294967296 + (raw mod 4294967296)
-            } else {
-                raw
-            };
-            out' = ws_push_u64_le(out, adj);
-        }.out;
-        local data = ws_cat(data_tbl, str_blob);
-        local p_cnt = if expected_tag >= 0 { 2 } else { 1 };
-        local key_loc = if expected_tag >= 0 { 1 } else { 0 };
-        local delta_loc = p_cnt;
-        // Local `delta_loc` (`i64`): `delta = key - lo`.
-        local b0: [int] = [1, 1, 126, 32, key_loc, 66];
-        local b1 = ws_sleb64(b0, lo).push(125).push(34).push(delta_loc);
-        // `in_bounds = delta <u span` (`0x54 = 84`).
-        local b2 = ws_sleb64(b1.push(66), span).push(84);
-        // Optional boxed tag guard: `in_range = in_bounds & (tag == expected_tag)`.
-        local b3 = if expected_tag >= 0 {
-            ws_sleb64(b2.push(32).push(0).push(66), expected_tag).push(81).push(113)
-        } else {
-            b2
-        };
-        // `if (result i64) { i64.load align=3 offset=0 ((i32.wrap_i64 delta) << 3) } else { adj_def } end`
-        local b4 = b3.push(4).push(126)
-            .push(32).push(delta_loc).push(167).push(65).push(3).push(116)
-            .push(41).push(3).push(0)
-            .push(5).push(66);
-        local body = ws_sleb64(b4, adj_def).push(11).push(11);
-        ws_assemble_mod(p_cnt, body, true, data)
-    };
+  lo: int,
+  lut_vals: [int],
+  str_blob: [int],
+  default_val: int,
+  expected_tag: int,
+) -> [int] = if lut_vals.len == 0
+  || lut_vals.len > 4096
+  || expected_tag < -1
+  || str_blob.len > 0 && !ws_str_lut_valid(lut_vals, str_blob, default_val) { [] } else {
+  span = lut_vals.len;
+  blob_base = span * 8;
+  is_str = str_blob.len > 0;
+  adj_def = if is_str then (default_val div 4294967296 + blob_base) * 4294967296
+    + default_val mod 4294967296 else default_val;
+  data_tbl = loop i {
+    while i < span;
+    initial .out: [int] = [];
+    raw = ws_gi(lut_vals, i, default_val);
+    adj = if is_str then (raw div 4294967296 + blob_base) * 4294967296 + raw mod 4294967296 else raw;
+    out' = ws_push_u64_le(out, adj);
+  }.out;
+  data = ws_cat(data_tbl, str_blob);
+  p_cnt = if expected_tag >= 0 then 2 else 1;
+  key_loc = if expected_tag >= 0 then 1 else 0;
+  delta_loc = p_cnt;
+  // Local `delta_loc` (`i64`): `delta = key - lo`.
+  b0: [int] = [1, 1, 126, 32, key_loc, 66];
+  b1 = ws_sleb64(b0, lo).push(125).push(34).push(delta_loc);
+  // `in_bounds = delta <u span` (`0x54 = 84`).
+  b2 = ws_sleb64(b1.push(66), span).push(84);
+  // Optional boxed tag guard: `in_range = in_bounds & (tag == expected_tag)`.
+  b3 = if expected_tag >= 0 then ws_sleb64(b2.push(32).push(0).push(66), expected_tag)
+    .push(81)
+    .push(113) else b2;
+  // `if (result i64) { i64.load align=3 offset=0 ((i32.wrap_i64 delta) << 3) } else { adj_def } end`
+  b4 = b3
+    .push(4)
+    .push(126)
+    .push(32)
+    .push(delta_loc)
+    .push(167)
+    .push(65)
+    .push(3)
+    .push(116)
+    .push(41)
+    .push(3)
+    .push(0)
+    .push(5)
+    .push(66);
+  body = ws_sleb64(b4, adj_def).push(11).push(11);
+  ws_assemble_mod(p_cnt, body, true, data)
+};
 
 // --- 2. Structured Wasm `br_table` (`0x0e`) Jump-Table Emitter ---
 
-/// Emits a V8-validatable Wasm32 `br_table` (`0x0e`) module exporting `dispatch(key, y) -> i64`
-/// (or `dispatch(tag, key, y)` when `expected_tag >= 0`) computing `y + arm_addends[a]`.
+/// Emits a V8-validatable Wasm32 `br_table` (`0x0e`) module exporting `dispatch(key, y) -> i64` (or
+/// `dispatch(tag, key, y)` when `expected_tag >= 0`) computing `y + arm_addends[a]`.
 wasm_emit_br_table_module(
-    lo: int,
-    arm_addends: [int],
-    jt_arms: [int],
-    default_addend: int,
-    expected_tag: int,
-) -> [int] =
-    if arm_addends.len == 0 || jt_arms.len == 0 || jt_arms.len > 4096 || expected_tag < -1 {
-        []
-    } else {
-        local m_arms = arm_addends.len;
-        local span = jt_arms.len;
-        local valid = loop i {
-            initial ok = true;
-            while i < span && ok;
-            local a = ws_gi(jt_arms, i, -2);
-            ok' = a >= -1 && a < m_arms;
-        }.ok;
-        if !valid {
-            []
-        } else {
-            local p_cnt = if expected_tag >= 0 { 3 } else { 2 };
-            local key_loc = if expected_tag >= 0 { 1 } else { 0 };
-            local y_loc = if expected_tag >= 0 { 2 } else { 1 };
-            local delta_loc = p_cnt;
-            // 1 local `i64` (`delta_loc`), outer `block (result i64)` (`0x02 0x7e`),
-            // `m_arms + 1` nested void `block`s (`0x02 0x40`): `0..m_arms-1` = arms, `m_arms` = default.
-            local b0: [int] = [1, 1, 126, 2, 126];
-            local b1 = loop i {
-                while i < m_arms + 1;
-                initial out = b0;
-                out' = out.push(2).push(64);
-            }.out;
-            // Optional boxed tag guard: `if tag != expected_tag { br default_label }`.
-            local b2 = if expected_tag >= 0 {
-                ws_uleb(ws_sleb64(b1.push(32).push(0).push(66), expected_tag).push(82).push(13), m_arms)
-            } else {
-                b1
-            };
-            // Unsigned bounds guard: `delta = key - lo; if delta >=u span { br default_label }`.
-            local b3 = ws_sleb64(b2.push(32).push(key_loc).push(66), lo).push(125).push(34).push(delta_loc);
-            local b4 = ws_uleb(ws_sleb64(b3.push(66), span).push(90).push(13), m_arms);
-            // `local.get delta; i32.wrap_i64; br_table (0x0e = 14) vec(label) default_label`.
-            local b5 = ws_uleb(b4.push(32).push(delta_loc).push(167).push(14), span);
-            local b6 = loop i {
-                while i < span;
-                initial out = b5;
-                local a = ws_gi(jt_arms, i, -1);
-                out' = ws_uleb(out, if a < 0 { m_arms } else { a });
-            }.out;
-            local b7 = ws_uleb(b6, m_arms);
-            // Emit each arm `a = 0..m_arms-1`: `end; y + arm_addends[a]; br (m_arms - a)`.
-            local b8 = loop a {
-                while a < m_arms;
-                initial out = b7;
-                local e1 = ws_sleb64(out.push(11).push(32).push(y_loc).push(66), ws_gi(arm_addends, a, 0));
-                out' = ws_uleb(e1.push(124).push(12), m_arms - a);
-            }.out;
-            // Default arm: `end; local.get y; i64.const default_addend; i64.add; end; end`.
-            local b9 = ws_sleb64(b8.push(11).push(32).push(y_loc).push(66), default_addend);
-            local body = b9.push(124).push(11).push(11);
-            ws_assemble_mod(p_cnt, body, false, [])
-        }
-    };
+  lo: int,
+  arm_addends: [int],
+  jt_arms: [int],
+  default_addend: int,
+  expected_tag: int,
+) -> [int] = if arm_addends.len == 0 || jt_arms.len == 0 || jt_arms.len > 4096 || expected_tag < -1 {
+  []
+} else {
+  m_arms = arm_addends.len;
+  span = jt_arms.len;
+  valid = loop i {
+    initial .ok = true;
+    while i < span && ok;
+    a = ws_gi(jt_arms, i, -2);
+    ok' = a >= -1 && a < m_arms;
+  }.ok;
+  if !valid { [] } else {
+    p_cnt = if expected_tag >= 0 then 3 else 2;
+    key_loc = if expected_tag >= 0 then 1 else 0;
+    y_loc = if expected_tag >= 0 then 2 else 1;
+    delta_loc = p_cnt;
+    // 1 local `i64` (`delta_loc`), outer `block (result i64)` (`0x02 0x7e`), `m_arms + 1` nested void
+    // `block`s (`0x02 0x40`): `0..m_arms-1` = arms, `m_arms` = default.
+    b0: [int] = [1, 1, 126, 2, 126];
+    b1 = loop i {
+      while i < m_arms + 1;
+      initial .out = b0;
+      out' = out.push(2).push(64);
+    }.out;
+    // Optional boxed tag guard: `if tag != expected_tag { br default_label }`.
+    b2 = if expected_tag >= 0 then ws_uleb(
+      ws_sleb64(b1.push(32).push(0).push(66), expected_tag).push(82).push(13),
+      m_arms,
+    ) else b1;
+    // Unsigned bounds guard: `delta = key - lo; if delta >=u span { br default_label }`.
+    b3 = ws_sleb64(b2.push(32).push(key_loc).push(66), lo).push(125).push(34).push(delta_loc);
+    b4 = ws_uleb(ws_sleb64(b3.push(66), span).push(90).push(13), m_arms);
+    // `local.get delta; i32.wrap_i64; br_table (0x0e = 14) vec(label) default_label`.
+    b5 = ws_uleb(b4.push(32).push(delta_loc).push(167).push(14), span);
+    b6 = loop i {
+      while i < span;
+      initial .out = b5;
+      a = ws_gi(jt_arms, i, -1);
+      out' = ws_uleb(out, if a < 0 then m_arms else a);
+    }.out;
+    b7 = ws_uleb(b6, m_arms);
+    // Emit each arm `a = 0..m_arms-1`: `end; y + arm_addends[a]; br (m_arms - a)`.
+    b8 = loop a {
+      while a < m_arms;
+      initial .out = b7;
+      e1 = ws_sleb64(out.push(11).push(32).push(y_loc).push(66), ws_gi(arm_addends, a, 0));
+      out' = ws_uleb(e1.push(124).push(12), m_arms - a);
+    }.out;
+    // Default arm: `end; local.get y; i64.const default_addend; i64.add; end; end`.
+    b9 = ws_sleb64(b8.push(11).push(32).push(y_loc).push(66), default_addend);
+    body = b9.push(124).push(11).push(11);
+    ws_assemble_mod(p_cnt, body, false, [])
+  }
+};
 
 // --- 3. Strictly Iterative Balanced `O(log K)` Binary-Search Wasm Emitter ---
 
-// Emits a structured Wasm32 balanced binary-search module (`dispatch(key)->i64`
-// or `dispatch(tag,key)->i64`) built strictly iteratively with an explicit frame stack.
-local ws_keys_strict_asc(keys: [int]) -> bool =
-    loop i {
-        initial ok = true;
-        while i + 1 < keys.len && ok;
-        ok' = ws_gi(keys, i, 0) < ws_gi(keys, i + 1, 0);
-    }.ok;
+// Emits a structured Wasm32 balanced binary-search module (`dispatch(key)->i64` or `dispatch(tag,key)->i64`)
+// built strictly iteratively with an explicit frame stack.
+local ws_keys_strict_asc(keys: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i + 1 < keys.len && ok;
+  ok' = ws_gi(keys, i, 0) < ws_gi(keys, i + 1, 0);
+}.ok;
 
-/// Emits a structured Wasm32 balanced binary-search module (`dispatch(key)->i64` or `dispatch(tag,key)`)
-/// over strictly ascending `(keys, vals)`, built iteratively via an explicit frame stack.
-wasm_emit_bsearch_module(
-    keys: [int],
-    vals: [int],
-    default_val: int,
-    expected_tag: int,
-) -> [int] =
-    if keys.len == 0 || keys.len > 4096 || keys.len != vals.len
-        || expected_tag < -1 || !ws_keys_strict_asc(keys)
-    {
-        []
+/// Emits a structured Wasm32 balanced binary-search module (`dispatch(key)->i64` or `dispatch(tag,key)`) over
+/// strictly ascending `(keys, vals)`, built iteratively via an explicit frame stack.
+wasm_emit_bsearch_module(keys: [int], vals: [int], default_val: int, expected_tag: int) -> [int] = if keys.len
+  == 0
+  || keys.len > 4096
+  || keys.len != vals.len
+  || expected_tag < -1
+  || !ws_keys_strict_asc(keys) { [] } else {
+  p_cnt = if expected_tag >= 0 then 2 else 1;
+  key_loc = if expected_tag >= 0 then 1 else 0;
+  b0: [int] = if expected_tag >= 0 then ws_sleb64([0, 32, 0, 66], expected_tag)
+    .push(81)
+    .push(4)
+    .push(126) else [0];
+  // Explicit stack ops: `kind=0` expand `[lo, hi)`, `kind=1` emit `else (5)`, `kind=2` emit `end (11)`.
+  em = loop {
+    initial .out = b0;
+    initial sk: [int] = [0];
+    initial slo: [int] = [0];
+    initial shi: [int] = [keys.len];
+    while sk.len > 0;
+    pk = ws_pop(sk, 2);
+    plo = ws_pop(slo, 0);
+    phi = ws_pop(shi, 0);
+    sk1 = pk[0];
+    kind = pk[1];
+    slo1 = plo[0];
+    lo = plo[1];
+    shi1 = phi[0];
+    hi = phi[1];
+    st = if kind == 1 { (out.push(5), sk1, slo1, shi1) } else if kind == 2 {
+      (out.push(11), sk1, slo1, shi1)
+    } else if hi - lo <= 1 {
+      // Leaf: `if key == k { val } else { default_val } end`
+      e1 = ws_sleb64(out.push(32).push(key_loc).push(66), ws_gi(keys, lo, 0));
+      e2 = ws_sleb64(e1.push(81).push(4).push(126).push(66), ws_gi(vals, lo, default_val));
+      e3 = ws_sleb64(e2.push(5).push(66), default_val).push(11);
+      (e3, sk1, slo1, shi1)
     } else {
-        local p_cnt = if expected_tag >= 0 { 2 } else { 1 };
-        local key_loc = if expected_tag >= 0 { 1 } else { 0 };
-        local b0: [int] = if expected_tag >= 0 {
-            ws_sleb64([0, 32, 0, 66], expected_tag).push(81).push(4).push(126)
-        } else {
-            [0]
-        };
-        // Explicit stack ops: `kind=0` expand `[lo, hi)`, `kind=1` emit `else (5)`, `kind=2` emit `end (11)`.
-        local em = loop {
-            initial out = b0;
-            initial sk: [int] = [0];
-            initial slo: [int] = [0];
-            initial shi: [int] = [keys.len];
-            while sk.len > 0;
-            local pk = ws_pop(sk, 2);
-            local plo = ws_pop(slo, 0);
-            local phi = ws_pop(shi, 0);
-            local sk1 = pk[0]; local kind = pk[1];
-            local slo1 = plo[0]; local lo = plo[1];
-            local shi1 = phi[0]; local hi = phi[1];
-            local st = if kind == 1 {
-                (out.push(5), sk1, slo1, shi1)
-            } else if kind == 2 {
-                (out.push(11), sk1, slo1, shi1)
-            } else if hi - lo <= 1 {
-                // Leaf: `if key == k { val } else { default_val } end`
-                local e1 = ws_sleb64(out.push(32).push(key_loc).push(66), ws_gi(keys, lo, 0));
-                local e2 = ws_sleb64(e1.push(81).push(4).push(126).push(66), ws_gi(vals, lo, default_val));
-                local e3 = ws_sleb64(e2.push(5).push(66), default_val).push(11);
-                (e3, sk1, slo1, shi1)
-            } else {
-                // Internal split: `if key <s pivot { [lo, mid) } else { [mid, hi) } end`
-                local mid = lo + ((hi - lo) div 2);
-                local e1 = ws_sleb64(out.push(32).push(key_loc).push(66), ws_gi(keys, mid, 0))
-                    .push(83).push(4).push(126);
-                // Push in LIFO order: end, right, else, left.
-                (
-                    e1,
-                    sk1.push(2).push(0).push(1).push(0),
-                    slo1.push(0).push(mid).push(0).push(lo),
-                    shi1.push(0).push(hi).push(0).push(mid),
-                )
-            };
-            out' = st[0]; sk' = st[1]; slo' = st[2]; shi' = st[3];
-        };
-        local body = if expected_tag >= 0 {
-            ws_sleb64(em.out.push(5).push(66), default_val).push(11).push(11)
-        } else {
-            em.out.push(11)
-        };
-        ws_assemble_mod(p_cnt, body, false, [])
+      // Internal split: `if key <s pivot { [lo, mid) } else { [mid, hi) } end`
+      mid = lo + (hi - lo) div 2;
+      e1 = ws_sleb64(out.push(32).push(key_loc).push(66), ws_gi(keys, mid, 0)).push(83).push(4).push(126);
+      // Push in LIFO order: end, right, else, left.
+      (
+        e1,
+        sk1.push(2).push(0).push(1).push(0),
+        slo1.push(0).push(mid).push(0).push(lo),
+        shi1.push(0).push(hi).push(0).push(mid),
+      )
     };
+    out' = st[0];
+    sk' = st[1];
+    slo' = st[2];
+    shi' = st[3];
+  };
+  body = if expected_tag >= 0 then ws_sleb64(em.out.push(5).push(66), default_val)
+    .push(11)
+    .push(11) else em.out.push(11);
+  ws_assemble_mod(p_cnt, body, false, [])
+};
 
 // --- 4. `@cryptosafe` Constant-Time Branchless `select` (`0x1b`) Emitter ---
 
-/// Emits a strictly branchless `@cryptosafe` Wasm32 module using `select` (`0x1b`) across all arms
-/// (zero `br_table`/`if`/`br_if`/`load`); scans in reverse so earlier duplicate arms win.
+/// Emits a strictly branchless `@cryptosafe` Wasm32 module using `select` (`0x1b`) across all arms (zero
+/// `br_table`/`if`/`br_if`/`load`); scans in reverse so earlier duplicate arms win.
 wasm_emit_cryptosafe_select_module(
-    keys: [int],
-    vals: [int],
-    default_val: int,
-    expected_tag: int,
-) -> [int] =
-    if keys.len == 0 || keys.len > 4096 || keys.len != vals.len || expected_tag < -1 {
-        []
+  keys: [int],
+  vals: [int],
+  default_val: int,
+  expected_tag: int,
+) -> [int] = if keys.len == 0 || keys.len > 4096 || keys.len != vals.len || expected_tag < -1 { [] } else {
+  p_cnt = if expected_tag >= 0 then 2 else 1;
+  key_loc = if expected_tag >= 0 then 1 else 0;
+  // Start with `default_val` on top of stack (`i64`).
+  b0 = ws_sleb64([0, 66], default_val);
+  n = keys.len;
+  b1 = loop i {
+    while i < n;
+    initial .out = b0;
+    idx = n - 1 - i;
+    k = ws_gi(keys, idx, 0);
+    v = ws_gi(vals, idx, default_val);
+    // Stack has `acc`; push `v`, then swap? No: `select` picks `val1` if `cond != 0` else `val2`. Wait:
+    // `val1` is pushed FIRST, `val2` SECOND! Here `acc` is ALREADY `val1`, so use `i64.ne`! If `key != k` (or
+    // `!tag_ok`) keep `acc` (`val1`), else pick `v` (`val2`)!
+    e1 = ws_sleb64(out.push(66), v);
+    cond = if expected_tag >= 0 {
+      // `keep_acc = ((tag == expected_tag) & (key == k)) == 0` -> `i32.eqz` (`0x45 = 69`).
+      c1 = ws_sleb64(e1.push(32).push(0).push(66), expected_tag).push(81);
+      ws_sleb64(c1.push(32).push(key_loc).push(66), k).push(81).push(113).push(69)
     } else {
-        local p_cnt = if expected_tag >= 0 { 2 } else { 1 };
-        local key_loc = if expected_tag >= 0 { 1 } else { 0 };
-        // Start with `default_val` on top of stack (`i64`).
-        local b0 = ws_sleb64([0, 66], default_val);
-        local n = keys.len;
-        local b1 = loop i {
-            while i < n;
-            initial out = b0;
-            local idx = n - 1 - i;
-            local k = ws_gi(keys, idx, 0);
-            local v = ws_gi(vals, idx, default_val);
-            // Stack has `acc`; push `v`, then swap? No: `select` picks `val1` if `cond != 0` else `val2`.
-            // Wait: `val1` is pushed FIRST, `val2` SECOND! Here `acc` is ALREADY `val1`, so use `i64.ne`!
-            // If `key != k` (or `!tag_ok`) keep `acc` (`val1`), else pick `v` (`val2`)!
-            local e1 = ws_sleb64(out.push(66), v);
-            local cond = if expected_tag >= 0 {
-                // `keep_acc = ((tag == expected_tag) & (key == k)) == 0` -> `i32.eqz` (`0x45 = 69`).
-                local c1 = ws_sleb64(e1.push(32).push(0).push(66), expected_tag).push(81);
-                ws_sleb64(c1.push(32).push(key_loc).push(66), k).push(81).push(113).push(69)
-            } else {
-                // `keep_acc = (key != k)` (`0x52 = 82`).
-                ws_sleb64(e1.push(32).push(key_loc).push(66), k).push(82)
-            };
-            out' = cond.push(27);
-        }.out;
-        ws_assemble_mod(p_cnt, b1.push(11), false, [])
+      // `keep_acc = (key != k)` (`0x52 = 82`).
+      ws_sleb64(e1.push(32).push(key_loc).push(66), k).push(82)
     };
-
-wasm_switch_self_check() -> int = {
-    local m_lut = wasm_emit_rodata_lut_module(0, [10, 20, 30, 40], [], -1, -1);
-    local m_bt = wasm_emit_br_table_module(0, [1, 2, 3], [0, 1, -1, 2], -5, -1);
-    local m_bs = wasm_emit_bsearch_module([0, 1000, 2000, 3000, 4000], [1, 2, 3, 4, 5], -1, -1);
-    local m_ct = wasm_emit_cryptosafe_select_module([0, 1, 2, 3], [10, 20, 30, 40], -1, 2);
-    local bad = wasm_emit_br_table_module(0, [1], [9], -1, -1);
-    local ok = m_lut.len > 40 && m_bt.len > 40 && m_bs.len > 40 && m_ct.len > 40 && bad.len == 0;
-    if ok { 1 } else { 0 }
+    out' = cond.push(27);
+  }.out;
+  ws_assemble_mod(p_cnt, b1.push(11), false, [])
 };
+
+wasm_switch_self_check() -> int {
+  m_lut = wasm_emit_rodata_lut_module(0, [10, 20, 30, 40], [], -1, -1);
+  m_bt = wasm_emit_br_table_module(0, [1, 2, 3], [0, 1, -1, 2], -5, -1);
+  m_bs = wasm_emit_bsearch_module([0, 1000, 2000, 3000, 4000], [1, 2, 3, 4, 5], -1, -1);
+  m_ct = wasm_emit_cryptosafe_select_module([0, 1, 2, 3], [10, 20, 30, 40], -1, 2);
+  bad = wasm_emit_br_table_module(0, [1], [9], -1, -1);
+  ok = m_lut.len > 40 && m_bt.len > 40 && m_bs.len > 40 && m_ct.len > 40 && bad.len == 0;
+  if ok then 1 else 0
+}

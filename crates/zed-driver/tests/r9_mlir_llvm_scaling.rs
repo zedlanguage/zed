@@ -20,7 +20,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 
@@ -47,7 +47,8 @@ impl CompiledUnitJit {
             .join("../..")
             .join(rel);
         let src = fs::read_to_string(path)?;
-        let unit = compile_source(rel, &src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(rel, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(!unit.has_errors(), "compile errors in `{rel}`");
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;
         let cfg = JitConfig {

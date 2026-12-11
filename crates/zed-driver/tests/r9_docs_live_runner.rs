@@ -29,12 +29,12 @@ use zed_codegen::{
     emit_module_object, link_executable,
 };
 use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, inspect_elf64, verify_differential,
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, format_source_with_mode, inspect_elf64, verify_differential,
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext};
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -79,29 +79,37 @@ fn strip_main(src: &str) -> String {
         .join("\n")
 }
 
-fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
+fn compile_checked_with_mode(
+    name: &str,
+    src: &str,
+    mode: SyntaxMode,
+) -> Result<CompiledUnit, Box<dyn Error>> {
     assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
     let mut interner = zed_intern::Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(
         parsed.errors.is_empty(),
         "[{name}] parse errors: {:?}",
         parsed.errors
     );
-    let fmt1 = format_source(name, src)?;
-    let fmt2 = format_source(name, &fmt1.formatted)?;
+    let fmt1 = format_source_with_mode(name, src, mode)?;
+    let fmt2 = format_source_with_mode(name, &fmt1.formatted, mode)?;
     assert_eq!(
         fmt1.formatted, fmt2.formatted,
         "[{name}] formatter not idempotent"
     );
 
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit = compile_source_with_mode(name, src, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors() && unit.diagnostics.as_slice().is_empty(),
         "[{name}] zed-check diagnostics:\n{}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
     Ok(unit)
+}
+
+fn compile_checked_default(name: &str, src: &str) -> Result<CompiledUnit, Box<dyn Error>> {
+    compile_checked_with_mode(name, src, SyntaxMode::Legacy)
 }
 
 fn verify_four_way_and_elf_audit(tag_name: &str, src: &str) -> Result<String, Box<dyn Error>> {
@@ -445,7 +453,8 @@ fn reactive_playground_cross_validates_wasm_shim_and_node_browser_runner() -> Te
         "{}\n\nmain() -> int = wasm_wasi_self_check();\n",
         strip_main(&wasi_src)
     );
-    let wasi_unit = compile_checked_default("r9_wasi_shim.zed", &wasi_driver)?;
+    let wasi_unit =
+        compile_checked_with_mode("r9_wasi_shim.zed", &wasi_driver, SyntaxMode::DotAssign)?;
     let wasi_jit = compile_unit_jit(&wasi_unit)?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let shim_ints = call_jit_ints(

@@ -1,273 +1,239 @@
-// `zed::backend::mcu::fixed` (`zed/backend/mcu/fixed.zed`, `PortCaps = []`).
-// `Fixed(m, n)` auto-integerization lowering and exact arithmetic supporting `Wrapping`,
-// `Saturating`, and `Checked` overflow modes across 8/16/32-bit storage, unbiased ties-to-even
-// rounding shifts, fail-closed division by zero, rescaling, and un-annotated raw float rejection.
+//! `zed::backend::mcu::fixed` (`zed/backend/mcu/fixed.zed`, `PortCaps = []`). `Fixed(m, n)`
+//! auto-integerization lowering and exact arithmetic supporting `Wrapping`, `Saturating`, and `Checked`
+//! overflow modes across 8/16/32-bit storage, unbiased ties-to-even rounding shifts, fail-closed division by
+//! zero, rescaling, and un-annotated raw float rejection.
 
 // --- Overflow Mode Identifiers ---
 fixed_mode_wrapping() -> int = 1;
+
 fixed_mode_saturating() -> int = 2;
+
 fixed_mode_checked() -> int = 3;
 
 // --- IR Auto-Integerization Operation Codes ---
 fixed_ir_add() -> int = 1;
+
 fixed_ir_sub() -> int = 2;
+
 fixed_ir_mul() -> int = 3;
+
 fixed_ir_div() -> int = 4;
+
 fixed_ir_fadd() -> int = 5;
+
 fixed_ir_fsub() -> int = 6;
+
 fixed_ir_fmul() -> int = 7;
+
 fixed_ir_fdiv() -> int = 8;
 
 // --- Error Codes (aligned with `targets.zed`) ---
 fixed_err_ok() -> int = 0;
+
 fixed_err_fpu_rejected() -> int = 2;
+
 fixed_err_invalid_fmt() -> int = 12;
+
 fixed_err_overflow() -> int = 13;
+
 fixed_err_div_by_zero() -> int = 14;
+
 fixed_err_unknown_op() -> int = 16;
 
 /// Fixed-point format descriptor (`m_bits` integer + `n_bits` fractional bits in 8/16/32-bit lanes).
-struct FixedFmt {
-    m_bits: int,
-    n_bits: int,
-    signed: bool,
-    mode: int,
-}
+struct FixedFmt { m_bits: int, n_bits: int, signed: bool, mode: int }
 
 /// Exact outcome of a `Fixed(m, n)` operation, tracking overflow/truncation flags and error code.
-struct FixedVal {
-    ok: bool,
-    value: int,
-    err: int,
-    overflowed: bool,
-    truncated: bool,
-}
+struct FixedVal { ok: bool, value: int, err: int, overflowed: bool, truncated: bool }
 
 // Canonical Q-format constructors.
-fixed_fmt_q1_30(mode: int) -> FixedFmt = FixedFmt(m_bits: 2, n_bits: 30, signed: true, mode: mode);
-fixed_fmt_q16_16(mode: int) -> FixedFmt = FixedFmt(m_bits: 16, n_bits: 16, signed: true, mode: mode);
-fixed_fmt_q8_8(mode: int) -> FixedFmt = FixedFmt(m_bits: 8, n_bits: 8, signed: true, mode: mode);
-fixed_fmt_q1_15(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: 15, signed: true, mode: mode);
-fixed_fmt_q1_7(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: 7, signed: true, mode: mode);
+fixed_fmt_q1_30(mode: int) -> FixedFmt = FixedFmt(m_bits: 2, n_bits: 30, signed: true, mode:);
+
+fixed_fmt_q16_16(mode: int) -> FixedFmt = FixedFmt(m_bits: 16, n_bits: 16, signed: true, mode:);
+
+fixed_fmt_q8_8(mode: int) -> FixedFmt = FixedFmt(m_bits: 8, n_bits: 8, signed: true, mode:);
+
+fixed_fmt_q1_15(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: 15, signed: true, mode:);
+
+fixed_fmt_q1_7(mode: int) -> FixedFmt = FixedFmt(m_bits: 1, n_bits: 7, signed: true, mode:);
 
 /// Validate `Fixed(m, n)` descriptor: width in `{8, 16, 32}`, valid sign/frac split, valid mode.
-fixed_fmt_valid(f: FixedFmt) -> bool = {
-    local w = f.m_bits + f.n_bits;
-    local ok_w = w == 8 || w == 16 || w == 32;
-    local ok_mode = f.mode >= fixed_mode_wrapping() && f.mode <= fixed_mode_checked();
-    local ok_bits = if f.signed {
-        f.m_bits >= 1 && f.n_bits >= 0 && f.n_bits < w
-    } else {
-        f.m_bits >= 0 && f.n_bits >= 0 && f.n_bits <= w
-    };
-    ok_w && ok_mode && ok_bits
-};
+fixed_fmt_valid(f: FixedFmt) -> bool {
+  w = f.m_bits + f.n_bits;
+  ok_w = w == 8 || w == 16 || w == 32;
+  ok_mode = f.mode >= fixed_mode_wrapping() && f.mode <= fixed_mode_checked();
+  ok_bits = if f.signed then f.m_bits >= 1 && f.n_bits >= 0 && f.n_bits < w else f.m_bits >= 0
+    && f.n_bits >= 0
+    && f.n_bits <= w;
+  ok_w && ok_mode && ok_bits
+}
 
-local fixed_nn(k: int) -> int[0..] = if k < 0 { 0 } else { k };
+local fixed_nn(k: int) -> int[0..] = if k < 0 then 0 else k;
 
 fixed_width(f: FixedFmt) -> int = f.m_bits + f.n_bits;
 
-fixed_min_raw(f: FixedFmt) -> int =
-    if !f.signed {
-        0
-    } else {
-        -shl(1, fixed_nn(fixed_width(f) - 1))
-    };
+fixed_min_raw(f: FixedFmt) -> int = if !f.signed then 0 else -shl(1, fixed_nn(fixed_width(f) - 1));
 
-fixed_max_raw(f: FixedFmt) -> int =
-    if !f.signed {
-        shl(1, fixed_nn(fixed_width(f))) - 1
-    } else {
-        shl(1, fixed_nn(fixed_width(f) - 1)) - 1
-    };
+fixed_max_raw(f: FixedFmt) -> int = if !f.signed then shl(1, fixed_nn(fixed_width(f))) - 1 else shl(
+  1,
+  fixed_nn(fixed_width(f) - 1),
+)
+  - 1;
 
 /// Exact unbiased ties-to-even arithmetic right shift for `0 <= shift <= 62`.
-fixed_round_shift_tte(acc: int, shift: int) -> int =
-    if shift <= 0 {
-        acc
-    } else {
-        local s = if shift > 62 { 62 } else { shift };
-        local bias = shl(1, s - 1) - 1;
-        local q_lsb = bitAnd(shr(acc, s), 1);
-        shr(acc + bias + q_lsb, s)
-    };
+fixed_round_shift_tte(acc: int, shift: int) -> int = if shift <= 0 { acc } else {
+  s = if shift > 62 then 62 else shift;
+  bias = shl(1, s - 1) - 1;
+  q_lsb = bitAnd(shr(acc, s), 1);
+  shr(acc + bias + q_lsb, s)
+};
 
 /// Two's-complement wrap into `[min_raw, max_raw]` for width `w in {8, 16, 32}`.
-fixed_wrap_raw(f: FixedFmt, wide: int) -> int = {
-    local w = fixed_nn(fixed_width(f));
-    local mask = shl(1, w) - 1;
-    local low = bitAnd(wide, mask);
-    if !f.signed {
-        low
-    } else {
-        local sign_bit = shl(1, fixed_nn(w - 1));
-        if low >= sign_bit {
-            low - shl(1, w)
-        } else {
-            low
-        }
-    }
-};
+fixed_wrap_raw(f: FixedFmt, wide: int) -> int {
+  w = fixed_nn(fixed_width(f));
+  mask = shl(1, w) - 1;
+  low = bitAnd(wide, mask);
+  if !f.signed { low } else {
+    sign_bit = shl(1, fixed_nn(w - 1));
+    if low >= sign_bit then low - shl(1, w) else low
+  }
+}
 
 /// Apply overflow policy (`Wrapping`, `Saturating`, or `Checked`) to a wide integer result.
-fixed_apply_overflow(f: FixedFmt, wide: int, truncated: bool) -> FixedVal =
-    if !fixed_fmt_valid(f) {
-        FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: truncated)
-    } else {
-        local lo = fixed_min_raw(f);
-        local hi = fixed_max_raw(f);
-        local ovf = wide < lo || wide > hi;
-        if f.mode == fixed_mode_wrapping() {
-            FixedVal(ok: true, value: fixed_wrap_raw(f, wide), err: fixed_err_ok(), overflowed: ovf, truncated: truncated)
-        } else if f.mode == fixed_mode_saturating() {
-            local clamped = if wide < lo {
-                lo
-            } else if wide > hi {
-                hi
-            } else {
-                wide
-            };
-            FixedVal(ok: true, value: clamped, err: fixed_err_ok(), overflowed: ovf, truncated: truncated)
-        } else {
-            if ovf {
-                FixedVal(ok: false, value: 0, err: fixed_err_overflow(), overflowed: true, truncated: truncated)
-            } else {
-                FixedVal(ok: true, value: wide, err: fixed_err_ok(), overflowed: false, truncated: truncated)
-            }
-        }
-    };
+fixed_apply_overflow(f: FixedFmt, wide: int, truncated: bool) -> FixedVal = if !fixed_fmt_valid(f) {
+  FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated:)
+} else {
+  lo = fixed_min_raw(f);
+  hi = fixed_max_raw(f);
+  ovf = wide < lo || wide > hi;
+  if f.mode == fixed_mode_wrapping() {
+    FixedVal(ok: true, value: fixed_wrap_raw(f, wide), err: fixed_err_ok(), overflowed: ovf, truncated:)
+  } else if f.mode == fixed_mode_saturating() {
+    clamped = if wide < lo then lo else if wide > hi then hi else wide;
+    FixedVal(ok: true, value: clamped, err: fixed_err_ok(), overflowed: ovf, truncated:)
+  } else {
+    if ovf then FixedVal(
+      ok: false,
+      value: 0,
+      err: fixed_err_overflow(),
+      overflowed: true,
+      truncated:,
+    ) else FixedVal(ok: true, value: wide, err: fixed_err_ok(), overflowed: false, truncated:)
+  }
+};
 
-fixed_in_range(f: FixedFmt, raw: int) -> bool =
-    raw >= fixed_min_raw(f) && raw <= fixed_max_raw(f);
+fixed_in_range(f: FixedFmt, raw: int) -> bool = raw >= fixed_min_raw(f) && raw <= fixed_max_raw(f);
 
 /// Exact `Fixed(m, n)` addition under `f.mode` overflow policy.
-fixed_add(f: FixedFmt, a: int, b: int) -> FixedVal =
-    if !fixed_fmt_valid(f) {
-        FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
-    } else {
-        fixed_apply_overflow(f, a + b, false)
-    };
+fixed_add(f: FixedFmt, a: int, b: int) -> FixedVal = if !fixed_fmt_valid(f) then FixedVal(
+  ok: false,
+  value: 0,
+  err: fixed_err_invalid_fmt(),
+  overflowed: false,
+  truncated: false,
+) else fixed_apply_overflow(f, a + b, false);
 
 /// Exact `Fixed(m, n)` subtraction under `f.mode` overflow policy.
-fixed_sub(f: FixedFmt, a: int, b: int) -> FixedVal =
-    if !fixed_fmt_valid(f) {
-        FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
-    } else {
-        fixed_apply_overflow(f, a - b, false)
-    };
+fixed_sub(f: FixedFmt, a: int, b: int) -> FixedVal = if !fixed_fmt_valid(f) then FixedVal(
+  ok: false,
+  value: 0,
+  err: fixed_err_invalid_fmt(),
+  overflowed: false,
+  truncated: false,
+) else fixed_apply_overflow(f, a - b, false);
 
 /// Exact `Fixed(m, n)` multiplication with unbiased ties-to-even rounding shift.
-fixed_mul(f: FixedFmt, a: int, b: int) -> FixedVal =
-    if !fixed_fmt_valid(f) {
-        FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
-    } else {
-        local prod = a * b;
-        local trunc = if f.n_bits <= 0 {
-            false
-        } else {
-            bitAnd(prod, shl(1, fixed_nn(f.n_bits)) - 1) != 0
-        };
-        local shifted = fixed_round_shift_tte(prod, f.n_bits);
-        fixed_apply_overflow(f, shifted, trunc)
-    };
+fixed_mul(f: FixedFmt, a: int, b: int) -> FixedVal = if !fixed_fmt_valid(f) {
+  FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
+} else {
+  prod = a * b;
+  trunc = if f.n_bits <= 0 then false else bitAnd(prod, shl(1, fixed_nn(f.n_bits)) - 1) != 0;
+  shifted = fixed_round_shift_tte(prod, f.n_bits);
+  fixed_apply_overflow(f, shifted, trunc)
+};
 
 /// Exact `Fixed(m, n)` division with fail-closed `#divByZero` and unbiased ties-to-even rounding.
-fixed_div(f: FixedFmt, a: int, b: int) -> FixedVal =
-    if !fixed_fmt_valid(f) {
-        FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
-    } else if b == 0 {
-        FixedVal(ok: false, value: 0, err: fixed_err_div_by_zero(), overflowed: false, truncated: false)
-    } else {
-        local neg = (a < 0 && b > 0) || (a > 0 && b < 0);
-        local ua = abs(a);
-        local ub = abs(b);
-        if ub <= 0 {
-            FixedVal(ok: false, value: 0, err: fixed_err_div_by_zero(), overflowed: false, truncated: false)
-        } else {
-            local num = shl(ua, fixed_nn(f.n_bits));
-            local q0 = num div ub;
-            local rem = num mod ub;
-            local twice_rem = rem * 2;
-            local bump = twice_rem > ub || (twice_rem == ub && (q0 mod 2) == 1);
-            local q = if bump { q0 + 1 } else { q0 };
-            local signed_q = if neg { -q } else { q };
-            fixed_apply_overflow(f, signed_q, rem != 0)
-        }
-    };
+fixed_div(f: FixedFmt, a: int, b: int) -> FixedVal = if !fixed_fmt_valid(f) {
+  FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
+} else if b == 0 {
+  FixedVal(ok: false, value: 0, err: fixed_err_div_by_zero(), overflowed: false, truncated: false)
+} else {
+  neg = a < 0 && b > 0 || a > 0 && b < 0;
+  ua = abs(a);
+  ub = abs(b);
+  if ub <= 0 {
+    FixedVal(ok: false, value: 0, err: fixed_err_div_by_zero(), overflowed: false, truncated: false)
+  } else {
+    num = shl(ua, fixed_nn(f.n_bits));
+    q0 = num div ub;
+    rem = num mod ub;
+    twice_rem = rem * 2;
+    bump = twice_rem > ub || twice_rem == ub && q0 mod 2 == 1;
+    q = if bump then q0 + 1 else q0;
+    signed_q = if neg then -q else q;
+    fixed_apply_overflow(f, signed_q, rem != 0)
+  }
+};
 
 /// Exact `Fixed(m1, n1) -> Fixed(m2, n2)` rescaling / requantization with ties-to-even rounding.
-fixed_rescale(src: FixedFmt, dst: FixedFmt, raw: int) -> FixedVal =
-    if !fixed_fmt_valid(src) || !fixed_fmt_valid(dst) {
-        FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
-    } else if dst.n_bits >= src.n_bits {
-        local diff = fixed_nn(dst.n_bits - src.n_bits);
-        local wide = shl(raw, diff);
-        fixed_apply_overflow(dst, wide, false)
-    } else {
-        local diff = fixed_nn(src.n_bits - dst.n_bits);
-        local trunc = bitAnd(raw, shl(1, diff) - 1) != 0;
-        local wide = fixed_round_shift_tte(raw, diff);
-        fixed_apply_overflow(dst, wide, trunc)
-    };
-
-/// Auto-integerization IR lowering pass: rejects un-annotated raw float ops fail-closed,
-/// lowers annotated float/fixed IR ops onto integer `Fixed(m, n)` arithmetic.
-fixed_auto_integerize_op(
-    ir_op: int,
-    has_fixed_annot: bool,
-    f: FixedFmt,
-    a: int,
-    b: int,
-) -> FixedVal = {
-    local is_float_op = ir_op >= fixed_ir_fadd() && ir_op <= fixed_ir_fdiv();
-    if is_float_op && !has_fixed_annot {
-        FixedVal(ok: false, value: 0, err: fixed_err_fpu_rejected(), overflowed: false, truncated: false)
-    } else if !fixed_fmt_valid(f) {
-        FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
-    } else if ir_op == fixed_ir_add() || ir_op == fixed_ir_fadd() {
-        fixed_add(f, a, b)
-    } else if ir_op == fixed_ir_sub() || ir_op == fixed_ir_fsub() {
-        fixed_sub(f, a, b)
-    } else if ir_op == fixed_ir_mul() || ir_op == fixed_ir_fmul() {
-        fixed_mul(f, a, b)
-    } else if ir_op == fixed_ir_div() || ir_op == fixed_ir_fdiv() {
-        fixed_div(f, a, b)
-    } else {
-        FixedVal(ok: false, value: 0, err: fixed_err_unknown_op(), overflowed: false, truncated: false)
-    }
+fixed_rescale(src: FixedFmt, dst: FixedFmt, raw: int) -> FixedVal = if !fixed_fmt_valid(src)
+  || !fixed_fmt_valid(dst) {
+  FixedVal(ok: false, value: 0, err: fixed_err_invalid_fmt(), overflowed: false, truncated: false)
+} else if dst.n_bits >= src.n_bits {
+  diff = fixed_nn(dst.n_bits - src.n_bits);
+  wide = shl(raw, diff);
+  fixed_apply_overflow(dst, wide, false)
+} else {
+  diff = fixed_nn(src.n_bits - dst.n_bits);
+  trunc = bitAnd(raw, shl(1, diff) - 1) != 0;
+  wide = fixed_round_shift_tte(raw, diff);
+  fixed_apply_overflow(dst, wide, trunc)
 };
+
+/// Auto-integerization IR lowering pass: rejects un-annotated raw float ops fail-closed, lowers annotated
+/// float/fixed IR ops onto integer `Fixed(m, n)` arithmetic.
+fixed_auto_integerize_op(ir_op: int, has_fixed_annot: bool, f: FixedFmt, a: int, b: int) -> FixedVal {
+  is_float_op = ir_op >= fixed_ir_fadd() && ir_op <= fixed_ir_fdiv();
+  if is_float_op && !has_fixed_annot then FixedVal(
+    ok: false,
+    value: 0,
+    err: fixed_err_fpu_rejected(),
+    overflowed: false,
+    truncated: false,
+  ) else if !fixed_fmt_valid(f) then FixedVal(
+    ok: false,
+    value: 0,
+    err: fixed_err_invalid_fmt(),
+    overflowed: false,
+    truncated: false,
+  ) else if ir_op == fixed_ir_add() || ir_op == fixed_ir_fadd() then fixed_add(f, a, b) else if ir_op
+    == fixed_ir_sub()
+    || ir_op == fixed_ir_fsub() then fixed_sub(f, a, b) else if ir_op == fixed_ir_mul()
+    || ir_op == fixed_ir_fmul() then fixed_mul(f, a, b) else if ir_op == fixed_ir_div()
+    || ir_op == fixed_ir_fdiv() then fixed_div(f, a, b) else FixedVal(
+    ok: false,
+    value: 0,
+    err: fixed_err_unknown_op(),
+    overflowed: false,
+    truncated: false,
+  )
+}
 
 // Zero-allocation scalar Q-format descriptors (`kind in 0..4`: Q1.30, Q16.16, Q8.8, Q1.15, Q1.7).
-fixed_qformat_width_scalar(kind: int) -> int =
-    if kind == 0 || kind == 1 {
-        32
-    } else if kind == 2 || kind == 3 {
-        16
-    } else {
-        8
-    };
+fixed_qformat_width_scalar(kind: int) -> int = if kind == 0 || kind == 1 then 32 else if kind == 2
+  || kind == 3 then 16 else 8;
 
-fixed_qformat_frac_scalar(kind: int) -> int =
-    if kind == 0 {
-        30
-    } else if kind == 1 {
-        16
-    } else if kind == 2 {
-        8
-    } else if kind == 3 {
-        15
-    } else {
-        7
-    };
+fixed_qformat_frac_scalar(kind: int) -> int = if kind == 0 then 30 else if kind == 1 then 16 else if kind
+  == 2 then 8 else if kind == 3 then 15 else 7;
 
 /// Strictly O(1), zero-allocation Q-format descriptor and ties-to-even multiply probe.
-fixed_qformat_o1_probe(seed: int) -> int = {
-    local kind = abs(seed) mod 5;
-    local w = fixed_nn(fixed_qformat_width_scalar(kind));
-    local frac = fixed_qformat_frac_scalar(kind);
-    local lo = -shl(1, fixed_nn(w - 1));
-    local hi = shl(1, fixed_nn(w - 1)) - 1;
-    local prod = fixed_round_shift_tte((abs(seed) mod 251 + 17) * 43, frac);
-    local clamped = if prod < lo { lo } else if prod > hi { hi } else { prod };
-    abs(lo mod 997) + abs(hi mod 997) + abs(clamped) + w + frac + 1
-};
+fixed_qformat_o1_probe(seed: int) -> int {
+  kind = abs(seed) mod 5;
+  w = fixed_nn(fixed_qformat_width_scalar(kind));
+  frac = fixed_qformat_frac_scalar(kind);
+  lo = -shl(1, fixed_nn(w - 1));
+  hi = shl(1, fixed_nn(w - 1)) - 1;
+  prod = fixed_round_shift_tte((abs(seed) mod 251 + 17) * 43, frac);
+  clamped = if prod < lo then lo else if prod > hi then hi else prod;
+  abs(lo mod 997) + abs(hi mod 997) + abs(clamped) + w + frac + 1
+}

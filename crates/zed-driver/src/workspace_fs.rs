@@ -303,7 +303,7 @@ pub(crate) fn find_ident_offset(slice: &str, ident: &str) -> Option<usize> {
     None
 }
 
-const fn is_ident_byte(b: u8) -> bool {
+pub(crate) const fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
@@ -342,7 +342,7 @@ pub(crate) fn apply_non_overlapping_edits(
     out
 }
 
-use zed_syntax::ast::{AstArena, Decl, Expr, ExprId, Stmt};
+pub(crate) use crate::workspace_diags::collect_legacy_block_local_strip_edits;
 use zed_syntax::{ParseOutput, SyntaxMode, parse_module_with_mode};
 
 /// Parses a workspace unit under `mode`, automatically adopting
@@ -372,68 +372,6 @@ pub(crate) fn parse_unit_with_libzed_compat(
         };
     }
     parse_module_with_mode(file_id, source, interner, SyntaxMode::Legacy)
-}
-
-/// Strips retired block-nested `local ` prefixes from a `Legacy`-parsed unit
-/// when linking it into a [`SyntaxMode::DotAssign`] workspace alongside
-/// external `DotAssign` `libzed` modules (`O(|AST|)` iterative).
-pub(crate) fn collect_legacy_block_local_strip_edits(
-    source: &str,
-    arena: &AstArena,
-    edits: &mut Vec<(usize, usize, String)>,
-) {
-    let bytes = source.as_bytes();
-    for raw in 0..u32::try_from(arena.expr_count()).unwrap_or(u32::MAX) {
-        let Some(Expr::Block { stmts, .. }) = arena.expr(ExprId(raw)) else {
-            continue;
-        };
-        for stmt in stmts {
-            let (is_local, decl_span) = match arena.stmt(*stmt) {
-                Some(Stmt::Bind { local: true, .. }) => (true, None),
-                Some(&Stmt::Decl(mut did)) => {
-                    while let Some(Decl::Annotated { decl, .. }) = arena.decl(did) {
-                        did = *decl;
-                    }
-                    let loc = matches!(
-                        arena.decl(did),
-                        Some(
-                            Decl::Bind { local: true, .. }
-                                | Decl::Function { local: true, .. }
-                                | Decl::Method { local: true, .. }
-                                | Decl::TypeAlias { local: true, .. }
-                                | Decl::Struct { local: true, .. }
-                        )
-                    );
-                    (loc, arena.decl_span(did))
-                }
-                _ => (false, None),
-            };
-            if !is_local {
-                continue;
-            }
-            let s = arena
-                .stmt_span(*stmt)
-                .or(decl_span)
-                .map_or(usize::MAX, |sp| sp.start.as_usize());
-            let mut probe = s;
-            if source.get(probe..probe.saturating_add(5)) != Some("local")
-                && let Some(dsp) = decl_span
-                && let Some(slice) = source.get(s..dsp.end.as_usize())
-                && let Some(rel) = find_ident_offset(slice, "local")
-            {
-                probe = s + rel;
-            }
-            if source.get(probe..probe.saturating_add(5)) == Some("local")
-                && bytes.get(probe + 5).is_some_and(u8::is_ascii_whitespace)
-            {
-                let mut end = probe + 5;
-                while bytes.get(end).is_some_and(u8::is_ascii_whitespace) {
-                    end += 1;
-                }
-                push_valid_edit(source, probe, end, String::new(), edits);
-            }
-        }
-    }
 }
 
 /// Derives the workspace-wide [`SyntaxMode`]: `DotAssign` if requested or if

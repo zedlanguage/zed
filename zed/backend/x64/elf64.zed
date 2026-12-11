@@ -1,211 +1,219 @@
-// `zed::backend::x64::elf64` (`zed/backend/x64/elf64.zed`, `PortCaps = []`).
-// Patchable `UnitImage` rel32 hot-patcher (`x64_patch_rel32`) and relocatable ELF64 `.o` emitter
-// (`EM_X86_64 = 62`, `.text`, `.rela.text` `R_X86_64_PLT32`, `.symtab`, `.strtab`, `.shstrtab`).
+//! `zed::backend::x64::elf64` (`zed/backend/x64/elf64.zed`, `PortCaps = []`). Patchable `UnitImage` rel32
+//! hot-patcher (`x64_patch_rel32`) and relocatable ELF64 `.o` emitter (`EM_X86_64 = 62`, `.text`,
+//! `.rela.text` `R_X86_64_PLT32`, `.symtab`, `.strtab`, `.shstrtab`).
 
 local elf_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
+
 local elf_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
 
-local elf_push_u16(buf: Vec(int), v: int) -> Vec(int) =
-    buf.push(v mod 256).push((v div 256) mod 256);
+local elf_push_u16(buf: Vec(int), v: int) -> Vec(int) = buf.push(v mod 256).push(v div 256 mod 256);
 
 local elf_push_u32(buf: Vec(int), v: int) -> Vec(int) {
-    local b0 = v mod 256;
-    local q1 = v div 256;
-    local b1 = q1 mod 256;
-    local q2 = q1 div 256;
-    local b2 = q2 mod 256;
-    local b3 = (q2 div 256) mod 256;
-    buf.push(b0).push(b1).push(b2).push(b3)
+  b0 = v mod 256;
+  q1 = v div 256;
+  b1 = q1 mod 256;
+  q2 = q1 div 256;
+  b2 = q2 mod 256;
+  b3 = q2 div 256 mod 256;
+  buf.push(b0).push(b1).push(b2).push(b3)
 }
 
 local elf_push_u64(buf: Vec(int), v: int) -> Vec(int) {
-    local lo = elf_push_u32(buf, v);
-    local hi_v = (((v div 256) div 256) div 256) div 256;
-    elf_push_u32(lo, hi_v)
+  lo = elf_push_u32(buf, v);
+  hi_v = v div 256 div 256 div 256 div 256;
+  elf_push_u32(lo, hi_v)
 }
 
-local elf_push_zeros(buf: Vec(int), count: int) -> Vec(int) =
-    loop i {
-        while i < count;
-        initial out = buf;
-        out' = out.push(0);
-    }.out;
+local elf_push_zeros(buf: Vec(int), count: int) -> Vec(int) = loop i {
+  while i < count;
+  initial .out = buf;
+  out' = out.push(0);
+}.out;
 
-/// Patches a 32-bit LE PC-relative displacement (`disp = target_off - reloc_off + addend`) in-place
-/// inside a `UnitImage` code buffer; returns `[]` fail-closed on OOB or signed 32-bit overflow.
+/// Patches a 32-bit LE PC-relative displacement (`disp = target_off - reloc_off + addend`) in-place inside a
+/// `UnitImage` code buffer; returns `[]` fail-closed on OOB or signed 32-bit overflow.
 x64_patch_rel32(code: Vec(int), reloc_off: int, target_off: int, addend: int) -> Vec(int) {
-    local disp = target_off - reloc_off + addend;
-    if reloc_off < 0 || reloc_off + 4 > code.len || disp < -2147483648 || disp > 2147483647 {
-        []
-    } else {
-        local b0 = disp mod 256;
-        local q1 = disp div 256;
-        local b1 = q1 mod 256;
-        local q2 = q1 div 256;
-        local b2 = q2 mod 256;
-        local b3 = (q2 div 256) mod 256;
-        local c1 = elf_set(code, reloc_off, b0);
-        local c2 = elf_set(c1, reloc_off + 1, b1);
-        local c3 = elf_set(c2, reloc_off + 2, b2);
-        elf_set(c3, reloc_off + 3, b3)
-    }
+  disp = target_off - reloc_off + addend;
+  if reloc_off < 0 || reloc_off + 4 > code.len || disp < -2147483648 || disp > 2147483647 { [] } else {
+    b0 = disp mod 256;
+    q1 = disp div 256;
+    b1 = q1 mod 256;
+    q2 = q1 div 256;
+    b2 = q2 mod 256;
+    b3 = q2 div 256 mod 256;
+    c1 = elf_set(code, reloc_off, b0);
+    c2 = elf_set(c1, reloc_off + 1, b1);
+    c3 = elf_set(c2, reloc_off + 2, b2);
+    elf_set(c3, reloc_off + 3, b3)
+  }
 }
 
 local emit_elf64_shdr(
-    buf: Vec(int),
-    name_off: int,
-    sh_type: int,
-    flags: int,
-    file_off: int,
-    size: int,
-    link: int,
-    info: int,
-    align: int,
-    entsize: int,
+  buf: Vec(int),
+  name_off: int,
+  sh_type: int,
+  flags: int,
+  file_off: int,
+  size: int,
+  link: int,
+  info: int,
+  align: int,
+  entsize: int,
 ) -> Vec(int) {
-    local b0 = elf_push_u64(elf_push_u32(elf_push_u32(buf, name_off), sh_type), flags);
-    local b1 = elf_push_u64(elf_push_u64(elf_push_u64(b0, 0), file_off), size);
-    elf_push_u64(elf_push_u64(elf_push_u32(elf_push_u32(b1, link), info), align), entsize)
+  b0 = elf_push_u64(elf_push_u32(elf_push_u32(buf, name_off), sh_type), flags);
+  b1 = elf_push_u64(elf_push_u64(elf_push_u64(b0, 0), file_off), size);
+  elf_push_u64(elf_push_u64(elf_push_u32(elf_push_u32(b1, link), info), align), entsize)
 }
 
-local emit_elf64_sym(buf: Vec(int), name_off: int, info: int, shndx: int, val: int, size: int) -> Vec(int) =
-    elf_push_u64(elf_push_u64(elf_push_u16(elf_push_u32(buf, name_off).push(info).push(0), shndx), val), size);
+local emit_elf64_sym(buf: Vec(int), name_off: int, info: int, shndx: int, val: int, size: int) -> Vec(
+  int,
+) = elf_push_u64(
+  elf_push_u64(elf_push_u16(elf_push_u32(buf, name_off).push(info).push(0), shndx), val),
+  size,
+);
 
 local elf_inputs_valid(
-    code: Vec(int),
-    fn_offs: Vec(int),
-    fn_lens: Vec(int),
-    reloc_offs: Vec(int),
-    has_ext: bool,
+  code: Vec(int),
+  fn_offs: Vec(int),
+  fn_lens: Vec(int),
+  reloc_offs: Vec(int),
+  has_ext: bool,
 ) -> bool {
-    if fn_offs.len != fn_lens.len || fn_offs.len > 4 || (reloc_offs.len > 0 && !has_ext) {
-        false
-    } else {
-        local f_ok = loop i {
-            while i < fn_offs.len;
-            initial ok = 1;
-            local o = elf_get(fn_offs, i, -1);
-            local l = elf_get(fn_lens, i, -1);
-            ok' = if ok == 0 || o < 0 || l < 0 || o + l > code.len { 0 } else { 1 };
-        }.ok;
-        local r_ok = loop i {
-            while i < reloc_offs.len;
-            initial ok = f_ok;
-            local r = elf_get(reloc_offs, i, -1);
-            ok' = if ok == 0 || r < 0 || r + 4 > code.len { 0 } else { 1 };
-        }.ok;
-        local b_ok = loop i {
-            while i < code.len;
-            initial ok = r_ok;
-            local b = elf_get(code, i, -1);
-            ok' = if ok == 0 || b < 0 || b > 255 { 0 } else { 1 };
-        }.ok;
-        b_ok != 0
-    }
+  if fn_offs.len != fn_lens.len || fn_offs.len > 4 || reloc_offs.len > 0 && !has_ext { false } else {
+    f_ok = loop i {
+      while i < fn_offs.len;
+      initial .ok = 1;
+      o = elf_get(fn_offs, i, -1);
+      l = elf_get(fn_lens, i, -1);
+      ok' = if ok == 0 || o < 0 || l < 0 || o + l > code.len then 0 else 1;
+    }.ok;
+    r_ok = loop i {
+      while i < reloc_offs.len;
+      initial .ok = f_ok;
+      r = elf_get(reloc_offs, i, -1);
+      ok' = if ok == 0 || r < 0 || r + 4 > code.len then 0 else 1;
+    }.ok;
+    b_ok = loop i {
+      while i < code.len;
+      initial .ok = r_ok;
+      b = elf_get(code, i, -1);
+      ok' = if ok == 0 || b < 0 || b > 255 then 0 else 1;
+    }.ok;
+    b_ok != 0
+  }
 }
 
-/// Emits a relocatable ELF64 `.o` (`EM_X86_64 = 62`) with `.text`, `.rela.text`, `.symtab`, `.strtab`,
-/// and `.shstrtab` (up to 4 defined globals `zed_fn0..3` + optional external `zed_ext0`).
-/// Returns `[]` fail-closed on malformed symbol, relocation, or byte inputs.
+local elf_push_cstr(buf: Vec(int), s: Utf8String) -> Vec(int) {
+  n = s.byte_len;
+  loop i {
+    while i < n;
+    initial .out = buf;
+    out' = out.push(s.byte_at(i) else #outOfBounds -> 0);
+  }.out.push(0)
+}
+
+local elf_shstr_bytes() -> Vec(int) {
+  s1 = elf_push_cstr(elf_push_cstr([0], ".text"), ".rela.text");
+  s2 = elf_push_cstr(elf_push_cstr(s1, ".symtab"), ".strtab");
+  elf_push_cstr(s2, ".shstrtab")
+}
+
+local elf_strtab_bytes() -> Vec(int) {
+  s1 = elf_push_cstr(elf_push_cstr([0], "zed_fn0"), "zed_fn1");
+  s2 = elf_push_cstr(elf_push_cstr(s1, "zed_fn2"), "zed_fn3");
+  elf_push_cstr(s2, "zed_ext0")
+}
+
+/// Emits a relocatable ELF64 `.o` (`EM_X86_64 = 62`) with `.text`, `.rela.text`, `.symtab`, `.strtab`, and
+/// `.shstrtab` (up to 4 defined globals `zed_fn0..3` + optional external `zed_ext0`). Returns `[]`
+/// fail-closed on malformed symbol, relocation, or byte inputs.
 x64_emit_elf64(
-    code: Vec(int),
-    fn_offs: Vec(int),
-    fn_lens: Vec(int),
-    reloc_offs: Vec(int),
-    has_ext: bool,
+  code: Vec(int),
+  fn_offs: Vec(int),
+  fn_lens: Vec(int),
+  reloc_offs: Vec(int),
+  has_ext: bool,
 ) -> Vec(int) {
-    if !elf_inputs_valid(code, fn_offs, fn_lens, reloc_offs, has_ext) {
-        []
-    } else {
-        // `.shstrtab` (44 B): "\0.text\0.rela.text\0.symtab\0.strtab\0.shstrtab\0"
-        local shstr: Vec(int) = [
-            0, 46, 116, 101, 120, 116, 0,
-            46, 114, 101, 108, 97, 46, 116, 101, 120, 116, 0,
-            46, 115, 121, 109, 116, 97, 98, 0,
-            46, 115, 116, 114, 116, 97, 98, 0,
-            46, 115, 104, 115, 116, 114, 116, 97, 98, 0,
-        ];
-        // `.strtab` (42 B): "\0zed_fn0\0zed_fn1\0zed_fn2\0zed_fn3\0zed_ext0\0"
-        local strtab: Vec(int) = [
-            0,
-            122, 101, 100, 95, 102, 110, 48, 0,
-            122, 101, 100, 95, 102, 110, 49, 0,
-            122, 101, 100, 95, 102, 110, 50, 0,
-            122, 101, 100, 95, 102, 110, 51, 0,
-            122, 101, 100, 95, 101, 120, 116, 48, 0,
-        ];
-        local fn_cnt = fn_offs.len;
-        local ext_sym_idx = 1 + fn_cnt;
-        local sym_cnt = ext_sym_idx + (if has_ext { 1 } else { 0 });
+  if !elf_inputs_valid(code, fn_offs, fn_lens, reloc_offs, has_ext) { [] } else {
+    shstr = elf_shstr_bytes();
+    strtab = elf_strtab_bytes();
+    fn_cnt = fn_offs.len;
+    ext_sym_idx = 1 + fn_cnt;
+    sym_cnt = ext_sym_idx + (if has_ext then 1 else 0);
 
-        local text_off = 64;
-        local text_pad = (8 - (code.len mod 8)) mod 8;
-        local rela_off = text_off + code.len + text_pad;
-        local rela_sz = reloc_offs.len * 24;
-        local sym_off = rela_off + rela_sz;
-        local sym_sz = sym_cnt * 24;
-        local str_off = sym_off + sym_sz;
-        local shstr_off = str_off + strtab.len;
-        local shdr_pad = (8 - ((shstr_off + shstr.len) mod 8)) mod 8;
-        local shdr_off = shstr_off + shstr.len + shdr_pad;
+    text_off = 64;
+    text_pad = (8 - code.len mod 8) mod 8;
+    rela_off = text_off + code.len + text_pad;
+    rela_sz = reloc_offs.len * 24;
+    sym_off = rela_off + rela_sz;
+    sym_sz = sym_cnt * 24;
+    str_off = sym_off + sym_sz;
+    shstr_off = str_off + strtab.len;
+    shdr_pad = (8 - (shstr_off + shstr.len) mod 8) mod 8;
+    shdr_off = shstr_off + shstr.len + shdr_pad;
 
-        // 64-byte Elf64_Ehdr (`\x7fELF`, ELFCLASS64=2, ELFDATA2LSB=1, ET_REL=1, EM_X86_64=62)
-        local h0: Vec(int) = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        local h1 = elf_push_u32(elf_push_u16(elf_push_u16(h0, 1), 62), 1);
-        local h2 = elf_push_u32(elf_push_u64(elf_push_u64(elf_push_u64(h1, 0), 0), shdr_off), 0);
-        local h3 = elf_push_u16(elf_push_u16(elf_push_u16(elf_push_u16(elf_push_u16(elf_push_u16(h2, 64), 0), 0), 64), 6), 5);
+    // 64-byte Elf64_Ehdr (`\x7fELF`, ELFCLASS64=2, ELFDATA2LSB=1, ET_REL=1, EM_X86_64=62)
+    h0: Vec(int) = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    h1 = elf_push_u32(elf_push_u16(elf_push_u16(h0, 1), 62), 1);
+    h2 = elf_push_u32(elf_push_u64(elf_push_u64(elf_push_u64(h1, 0), 0), shdr_off), 0);
+    h3 = elf_push_u16(
+      elf_push_u16(elf_push_u16(elf_push_u16(elf_push_u16(elf_push_u16(h2, 64), 0), 0), 64), 6),
+      5,
+    );
 
-        local b_text = elf_push_zeros(
-            loop i {
-                while i < code.len;
-                initial out = h3;
-                out' = out.push(elf_get(code, i, 0));
-            }.out,
-            text_pad,
-        );
-        local b_rela = loop i {
-            while i < reloc_offs.len;
-            initial out = b_text;
-            local roff = elf_get(reloc_offs, i, 0);
-            local rinfo = ext_sym_idx * 4294967296 + 4;
-            out' = elf_push_u64(elf_push_u64(elf_push_u64(out, roff), rinfo), -4);
-        }.out;
-        local b_sym0 = emit_elf64_sym(b_rela, 0, 0, 0, 0, 0);
-        local b_sym1 = loop i {
-            while i < fn_cnt;
-            initial out = b_sym0;
-            out' = emit_elf64_sym(out, 1 + i * 8, 18, 1, elf_get(fn_offs, i, 0), elf_get(fn_lens, i, 0));
-        }.out;
-        local b_sym2 = if has_ext { emit_elf64_sym(b_sym1, 33, 16, 0, 0, 0) } else { b_sym1 };
-        local b_str = loop i {
-            while i < strtab.len;
-            initial out = b_sym2;
-            out' = out.push(elf_get(strtab, i, 0));
-        }.out;
-        local b_shstr = elf_push_zeros(
-            loop i {
-                while i < shstr.len;
-                initial out = b_str;
-                out' = out.push(elf_get(shstr, i, 0));
-            }.out,
-            shdr_pad,
-        );
-        local s0 = emit_elf64_shdr(b_shstr, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        local s1 = emit_elf64_shdr(s0, 1, 1, 6, text_off, code.len, 0, 0, 16, 0);
-        local s2 = emit_elf64_shdr(s1, 7, 4, 64, rela_off, rela_sz, 3, 1, 8, 24);
-        local s3 = emit_elf64_shdr(s2, 18, 2, 0, sym_off, sym_sz, 4, 1, 8, 24);
-        local s4 = emit_elf64_shdr(s3, 26, 3, 0, str_off, strtab.len, 0, 0, 1, 0);
-        emit_elf64_shdr(s4, 34, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
-    }
+    b_text = elf_push_zeros(
+      loop i {
+        while i < code.len;
+        initial .out = h3;
+        out' = out.push(elf_get(code, i, 0));
+      }.out,
+      text_pad,
+    );
+    b_rela = loop i {
+      while i < reloc_offs.len;
+      initial .out = b_text;
+      roff = elf_get(reloc_offs, i, 0);
+      rinfo = ext_sym_idx * 4294967296 + 4;
+      out' = elf_push_u64(elf_push_u64(elf_push_u64(out, roff), rinfo), -4);
+    }.out;
+    b_sym0 = emit_elf64_sym(b_rela, 0, 0, 0, 0, 0);
+    b_sym1 = loop i {
+      while i < fn_cnt;
+      initial .out = b_sym0;
+      out' = emit_elf64_sym(out, 1 + i * 8, 18, 1, elf_get(fn_offs, i, 0), elf_get(fn_lens, i, 0));
+    }.out;
+    b_sym2 = if has_ext then emit_elf64_sym(b_sym1, 33, 16, 0, 0, 0) else b_sym1;
+    b_str = loop i {
+      while i < strtab.len;
+      initial .out = b_sym2;
+      out' = out.push(elf_get(strtab, i, 0));
+    }.out;
+    b_shstr = elf_push_zeros(
+      loop i {
+        while i < shstr.len;
+        initial .out = b_str;
+        out' = out.push(elf_get(shstr, i, 0));
+      }.out,
+      shdr_pad,
+    );
+    s0 = emit_elf64_shdr(b_shstr, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    s1 = emit_elf64_shdr(s0, 1, 1, 6, text_off, code.len, 0, 0, 16, 0);
+    s2 = emit_elf64_shdr(s1, 7, 4, 64, rela_off, rela_sz, 3, 1, 8, 24);
+    s3 = emit_elf64_shdr(s2, 18, 2, 0, sym_off, sym_sz, 4, 1, 8, 24);
+    s4 = emit_elf64_shdr(s3, 26, 3, 0, str_off, strtab.len, 0, 0, 1, 0);
+    emit_elf64_shdr(s4, 34, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+  }
 }
 
 elf64_self_check() -> int {
-    // Minimal `call rel32; ret` stub (`E8 00 00 00 00 C3`), hot-patched & emitted as ELF64 `.o`
-    local stub: Vec(int) = [232, 0, 0, 0, 0, 195];
-    local patched = x64_patch_rel32(stub, 1, 32, -4);
-    local elf = x64_emit_elf64(stub, [0], [6], [1], true);
-    local ok = if elf_get(patched, 1, 0) == 27 && elf_get(elf, 0, 0) == 127 && elf_get(elf, 18, 0) == 62 { 1 } else { 0 };
-    ok * 10000 + elf.len
+  // Minimal `call rel32; ret` stub (`E8 00 00 00 00 C3`), hot-patched & emitted as ELF64 `.o`
+  stub: Vec(int) = [232, 0, 0, 0, 0, 195];
+  patched = x64_patch_rel32(stub, 1, 32, -4);
+  elf = x64_emit_elf64(stub, [0], [6], [1], true);
+  ok = if elf_get(patched, 1, 0) == 27
+    && elf_get(elf, 0, 0) == 127
+    && elf_get(elf, 18, 0) == 62 then 1 else 0;
+  ok * 10000 + elf.len
 }
 
 main() -> int = elf64_self_check();

@@ -1,163 +1,170 @@
-// Self-hosted pure-Zed AArch64 (ARMv8.4-A) 4-byte machine-word intrinsic emitter
-// (`zed/backend/arm64/intrinsics.zed`, `R9-04b/target-intrinsics-selfhost`):
-// Emits exact 4-byte words for `CNT/ADDV` (popcount), `CLZ`, `RBIT+CLZ` (ctz),
-// `REV`, `FMADD`, `FSQRT`, `FABS`, `AESE`, `PMULL`, plus soft-FP/CORDIC vs
-// hardware FPU/NEON/Crypto tier dispatch and `@cryptosafe` `MSR DIT` gating.
+//! Self-hosted pure-Zed AArch64 (ARMv8.4-A) 4-byte machine-word intrinsic emitter
+//! (`zed/backend/arm64/intrinsics.zed`, `R9-04b/target-intrinsics-selfhost`): Emits exact 4-byte words for
+//! `CNT/ADDV` (popcount), `CLZ`, `RBIT+CLZ` (ctz), `REV`, `FMADD`, `FSQRT`, `FABS`, `AESE`, `PMULL`, plus
+//! soft-FP/CORDIC vs hardware FPU/NEON/Crypto tier dispatch and `@cryptosafe` `MSR DIT` gating.
 
 local a64t_gi(v: [int], i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 
-local a64t_push_u32(buf: [int], w: int) -> [int] =
-    buf.push(bitAnd(w, 255))
-        .push(bitAnd(shr(w, 8), 255))
-        .push(bitAnd(shr(w, 16), 255))
-        .push(bitAnd(shr(w, 24), 255));
+local a64t_push_u32(buf: [int], w: int) -> [int] = buf
+  .push(bitAnd(w, 255))
+  .push(bitAnd(shr(w, 8), 255))
+  .push(bitAnd(shr(w, 16), 255))
+  .push(bitAnd(shr(w, 24), 255));
 
-local a64t_movz(rd: int, imm16: int, hw: int) -> int =
-    3531603968 + shl(hw, 21) + shl(bitAnd(imm16, 65535), 5) + rd;
+local a64t_movz(rd: int, imm16: int, hw: int) -> int = 3531603968
+  + shl(hw, 21)
+  + shl(bitAnd(imm16, 65535), 5)
+  + rd;
 
-local a64t_movk(rd: int, imm16: int, hw: int) -> int =
-    4068474880 + shl(hw, 21) + shl(bitAnd(imm16, 65535), 5) + rd;
+local a64t_movk(rd: int, imm16: int, hw: int) -> int = 4068474880
+  + shl(hw, 21)
+  + shl(bitAnd(imm16, 65535), 5)
+  + rd;
 
-local a64t_mov_imm64(buf: [int], rd: int, v: int) -> [int] = {
-    local b0 = a64t_push_u32(buf, a64t_movz(rd, bitAnd(v, 65535), 0));
-    local b1 = a64t_push_u32(b0, a64t_movk(rd, bitAnd(shr(v, 16), 65535), 1));
-    local b2 = a64t_push_u32(b1, a64t_movk(rd, bitAnd(shr(v, 32), 65535), 2));
-    a64t_push_u32(b2, a64t_movk(rd, bitAnd(shr(v, 48), 65535), 3))
-};
+local a64t_mov_imm64(buf: [int], rd: int, v: int) -> [int] {
+  b0 = a64t_push_u32(buf, a64t_movz(rd, bitAnd(v, 65535), 0));
+  b1 = a64t_push_u32(b0, a64t_movk(rd, bitAnd(shr(v, 16), 65535), 1));
+  b2 = a64t_push_u32(b1, a64t_movk(rd, bitAnd(shr(v, 32), 65535), 2));
+  a64t_push_u32(b2, a64t_movk(rd, bitAnd(shr(v, 48), 65535), 3))
+}
 
 local a64t_and(rd: int, rn: int, rm: int) -> int = 2315255808 + shl(rm, 16) + shl(rn, 5) + rd;
+
 local a64t_cmp(rn: int, rm: int) -> int = 3942645791 + shl(rm, 16) + shl(rn, 5);
+
 local a64t_b_ne(delta_bytes: int) -> int = 1409286145 + shl(bitAnd(shr(delta_bytes, 2), 524287), 5);
+
 local a64t_ret() -> int = 3596551104;
+
 local a64t_msr_dit_1() -> int = 3573760351;
+
 local a64t_msr_dit_0() -> int = 3573760095;
 
 // Exact AArch64 intrinsic instruction words.
 local a64t_fmov_d0_x0() -> int = 2657550336;
+
 local a64t_cnt_v0_8b() -> int = 237000704;
+
 local a64t_addv_b0_8b() -> int = 238139392;
+
 local a64t_umov_w0_b0() -> int = 234961920;
+
 local a64t_clz_x0() -> int = 3670020096;
+
 local a64t_rbit_x0() -> int = 3670016000;
+
 local a64t_rev_x0() -> int = 3670019072;
+
 local a64t_fmadd_d0() -> int = 524355584;
+
 local a64t_fsqrt_d0() -> int = 509722624;
+
 local a64t_fabs_d0() -> int = 509657088;
+
 local a64t_aese_v0_v1() -> int = 1311262752;
+
 local a64t_pmull_v0_v1() -> int = 249683968;
 
-local a64t_wrap_dit(words: [int], with_dit: bool) -> [int] = {
-    local b0 = if with_dit { a64t_push_u32([], a64t_msr_dit_1()) } else { [] };
-    local b1 = loop i {
-        while i < words.len;
-        initial cur = b0;
-        cur' = a64t_push_u32(cur, a64t_gi(words, i, 0));
-    }.cur;
-    local b2 = if with_dit { a64t_push_u32(b1, a64t_msr_dit_0()) } else { b1 };
-    a64t_push_u32(b2, a64t_ret())
-};
+local a64t_wrap_dit(words: [int], with_dit: bool) -> [int] {
+  b0 = if with_dit then a64t_push_u32([], a64t_msr_dit_1()) else [];
+  b1 = loop i {
+    while i < words.len;
+    initial .cur = b0;
+    cur' = a64t_push_u32(cur, a64t_gi(words, i, 0));
+  }.cur;
+  b2 = if with_dit then a64t_push_u32(b1, a64t_msr_dit_0()) else b1;
+  a64t_push_u32(b2, a64t_ret())
+}
 
 // --- 1. Native AArch64 Scalar Bitwise, FP & Crypto Emitters ---
 
-arm64_emit_ti_popcnt_fn(with_dit: bool) -> [int] =
-    a64t_wrap_dit([a64t_fmov_d0_x0(), a64t_cnt_v0_8b(), a64t_addv_b0_8b(), a64t_umov_w0_b0()], with_dit);
+/// Emits AArch64 `FMOV/CNT/ADDV/UMOV` popcount words, bracketing with `MSR DIT` when [with_dit] is true.
+arm64_emit_ti_popcnt_fn(with_dit: bool) -> [int] = a64t_wrap_dit(
+  [a64t_fmov_d0_x0(), a64t_cnt_v0_8b(), a64t_addv_b0_8b(), a64t_umov_w0_b0()],
+  with_dit,
+);
 
+/// Emits AArch64 `CLZ x0, x0` words, bracketing with `MSR DIT` when [with_dit] is true.
 arm64_emit_ti_clz_fn(with_dit: bool) -> [int] = a64t_wrap_dit([a64t_clz_x0()], with_dit);
 
+/// Emits AArch64 `RBIT; CLZ` trailing-zero count words, bracketing with `MSR DIT` when [with_dit] is true.
 arm64_emit_ti_ctz_fn(with_dit: bool) -> [int] = a64t_wrap_dit([a64t_rbit_x0(), a64t_clz_x0()], with_dit);
 
+/// Emits AArch64 `REV x0, x0` byte-swap words, bracketing with `MSR DIT` when [with_dit] is true.
 arm64_emit_ti_bswap_fn(with_dit: bool) -> [int] = a64t_wrap_dit([a64t_rev_x0()], with_dit);
 
+/// Emits AArch64 `FMADD d0, d0, d1, d2; RET` fused multiply-add words.
 arm64_emit_ti_fmadd_fn() -> [int] = a64t_wrap_dit([a64t_fmadd_d0()], false);
 
+/// Emits AArch64 `FSQRT d0, d0; RET` exact IEEE-754 square-root words.
 arm64_emit_ti_fsqrt_fn() -> [int] = a64t_wrap_dit([a64t_fsqrt_d0()], false);
 
+/// Emits AArch64 `FABS d0, d0; RET` exact IEEE-754 absolute-value words.
 arm64_emit_ti_fabs_fn() -> [int] = a64t_wrap_dit([a64t_fabs_d0()], false);
 
+/// Emits AArch64 `AESE v0.16b, v1.16b` crypto words, bracketing with `MSR DIT` when [with_dit] is true.
 arm64_emit_ti_aese_fn(with_dit: bool) -> [int] = a64t_wrap_dit([a64t_aese_v0_v1()], with_dit);
 
+/// Emits AArch64 `PMULL v0.1q, v0.1d, v1.1d` carryless-mul words, bracketing with `MSR DIT` when [with_dit]
+/// is true.
 arm64_emit_ti_pmull_fn(with_dit: bool) -> [int] = a64t_wrap_dit([a64t_pmull_v0_v1()], with_dit);
 
 // --- 2. Soft-FP/CORDIC (`0`) vs Hardware FPU/NEON (`1`) vs Crypto (`2`) Tier Dispatcher ---
 
-arm64_emit_ti_tier_dispatch_fn(neon_mask: int, crypto_mask: int) -> [int] =
-    if neon_mask < 0 || crypto_mask < 0 {
-        []
-    } else {
-        // Test `crypto_mask`: `MOV x10, crypto; AND x9, x0, x10; CMP x9, x10; B.NE +12; MOVZ x0, #2; RET`
-        local b0 = a64t_push_u32(
-            a64t_push_u32(a64t_mov_imm64([], 10, crypto_mask), a64t_and(9, 0, 10)),
-            a64t_cmp(9, 10),
-        );
-        local b1 = a64t_push_u32(
-            a64t_push_u32(a64t_push_u32(b0, a64t_b_ne(12)), a64t_movz(0, 2, 0)),
-            a64t_ret(),
-        );
-        // Test `neon_mask`: `MOV x10, neon; AND x9, x0, x10; CMP x9, x10; B.NE +12; MOVZ x0, #1; RET`
-        local b2 = a64t_push_u32(
-            a64t_push_u32(a64t_mov_imm64(b1, 10, neon_mask), a64t_and(9, 0, 10)),
-            a64t_cmp(9, 10),
-        );
-        local b3 = a64t_push_u32(
-            a64t_push_u32(a64t_push_u32(b2, a64t_b_ne(12)), a64t_movz(0, 1, 0)),
-            a64t_ret(),
-        );
-        // Fallback soft-FP / CORDIC (`0`): `MOVZ x0, #0; RET`
-        a64t_push_u32(a64t_push_u32(b3, a64t_movz(0, 0, 0)), a64t_ret())
-    };
+/// Emits AArch64 capability-mask dispatcher returning `2` ([crypto_mask]), `1` ([neon_mask]), or `0`
+/// (soft-FP).
+arm64_emit_ti_tier_dispatch_fn(neon_mask: int, crypto_mask: int) -> [int] = if neon_mask < 0
+  || crypto_mask < 0 { [] } else {
+  // Test `crypto_mask`: `MOV x10, crypto; AND x9, x0, x10; CMP x9, x10; B.NE +12; MOVZ x0, #2; RET`
+  b0 = a64t_push_u32(a64t_push_u32(a64t_mov_imm64([], 10, crypto_mask), a64t_and(9, 0, 10)), a64t_cmp(9, 10));
+  b1 = a64t_push_u32(a64t_push_u32(a64t_push_u32(b0, a64t_b_ne(12)), a64t_movz(0, 2, 0)), a64t_ret());
+  // Test `neon_mask`: `MOV x10, neon; AND x9, x0, x10; CMP x9, x10; B.NE +12; MOVZ x0, #1; RET`
+  b2 = a64t_push_u32(a64t_push_u32(a64t_mov_imm64(b1, 10, neon_mask), a64t_and(9, 0, 10)), a64t_cmp(9, 10));
+  b3 = a64t_push_u32(a64t_push_u32(a64t_push_u32(b2, a64t_b_ne(12)), a64t_movz(0, 1, 0)), a64t_ret());
+  // Fallback soft-FP / CORDIC (`0`): `MOVZ x0, #0; RET`
+  a64t_push_u32(a64t_push_u32(b3, a64t_movz(0, 0, 0)), a64t_ret())
+};
 
 // --- 3. Tier & `@cryptosafe` `MSR DIT` Gated Emitter ---
 
-local a64t_req_mask(id: int) -> int =
-    if id == 0 || id == 1 || id == 2 || id == 5 || id == 7 || id == 8 || id == 9 { 16384 }
-    else if id == 18 { 65536 } else if id == 21 { 262144 } else { -1 };
+local a64t_req_mask(id: int) -> int = if id == 0
+  || id == 1
+  || id == 2
+  || id == 5
+  || id == 7
+  || id == 8
+  || id == 9 then 16384 else if id == 18 then 65536 else if id == 21 then 262144 else -1;
 
 local a64t_ct_safe(id: int) -> bool = id != 7 && id != 8 && id != 9;
 
-arm64_ti_emit_gated(id: int, tier_mask: int, ct_dit: bool, in_cs: bool) -> [int] = {
-    local req = a64t_req_mask(id);
-    if req < 0 || bitAnd(tier_mask, req) != req {
-        []
-    } else if in_cs && (!a64t_ct_safe(id) || !ct_dit) {
-        []
-    } else if id == 0 {
-        arm64_emit_ti_popcnt_fn(in_cs)
-    } else if id == 1 {
-        arm64_emit_ti_clz_fn(in_cs)
-    } else if id == 2 {
-        arm64_emit_ti_ctz_fn(in_cs)
-    } else if id == 5 {
-        arm64_emit_ti_bswap_fn(in_cs)
-    } else if id == 7 {
-        arm64_emit_ti_fsqrt_fn()
-    } else if id == 8 {
-        arm64_emit_ti_fmadd_fn()
-    } else if id == 9 {
-        arm64_emit_ti_fabs_fn()
-    } else if id == 18 {
-        arm64_emit_ti_aese_fn(in_cs)
-    } else if id == 21 {
-        arm64_emit_ti_pmull_fn(in_cs)
-    } else {
-        []
-    }
-};
+/// Emits native AArch64 words for intrinsic [id] iff [tier_mask] satisfies ISA bits and, under [in_cs],
+/// [ct_dit] and constant-time safety hold; returns `[]` otherwise.
+arm64_ti_emit_gated(id: int, tier_mask: int, ct_dit: bool, in_cs: bool) -> [int] {
+  req = a64t_req_mask(id);
+  if req < 0 || bitAnd(tier_mask, req) != req then [] else if in_cs
+    && (!a64t_ct_safe(id) || !ct_dit) then [] else if id == 0 then arm64_emit_ti_popcnt_fn(in_cs) else if id
+    == 1 then arm64_emit_ti_clz_fn(in_cs) else if id == 2 then arm64_emit_ti_ctz_fn(in_cs) else if id
+    == 5 then arm64_emit_ti_bswap_fn(in_cs) else if id == 7 then arm64_emit_ti_fsqrt_fn() else if id
+    == 8 then arm64_emit_ti_fmadd_fn() else if id == 9 then arm64_emit_ti_fabs_fn() else if id
+    == 18 then arm64_emit_ti_aese_fn(in_cs) else if id == 21 then arm64_emit_ti_pmull_fn(in_cs) else []
+}
 
-arm64_ti_emit_batch(ids: [int], tier_mask: int) -> int =
-    loop i {
-        while i < ids.len;
-        initial total = 0;
-        total' = total + arm64_ti_emit_gated(a64t_gi(ids, i, -1), tier_mask, true, false).len;
-    }.total;
+/// Linear batch emitter summing emitted AArch64 byte lengths across [ids] under [tier_mask] for PMU scaling.
+arm64_ti_emit_batch(ids: [int], tier_mask: int) -> int = loop i {
+  while i < ids.len;
+  initial .total = 0;
+  total' = total + arm64_ti_emit_gated(a64t_gi(ids, i, -1), tier_mask, true, false).len;
+}.total;
 
-arm64_intrinsics_self_check() -> int = {
-    local d = arm64_emit_ti_tier_dispatch_fn(16384, 1032192);
-    local ok = arm64_ti_emit_gated(0, 16384, true, true).len == 28
-        && arm64_ti_emit_gated(0, 16384, false, true).len == 0
-        && arm64_ti_emit_gated(7, 16384, true, true).len == 0
-        && arm64_ti_emit_gated(7, 0, true, false).len == 0
-        && arm64_ti_emit_gated(18, 1032192, true, true).len == 16
-        && arm64_ti_emit_gated(21, 1032192, true, true).len == 16
-        && d.len > 48;
-    if ok { 1 } else { 0 }
-};
+/// Self-check verifying [arm64_ti_emit_gated] and [arm64_emit_ti_tier_dispatch_fn].
+arm64_intrinsics_self_check() -> int {
+  d = arm64_emit_ti_tier_dispatch_fn(16384, 1032192);
+  ok = arm64_ti_emit_gated(0, 16384, true, true).len == 28
+    && arm64_ti_emit_gated(0, 16384, false, true).len == 0
+    && arm64_ti_emit_gated(7, 16384, true, true).len == 0
+    && arm64_ti_emit_gated(7, 0, true, false).len == 0
+    && arm64_ti_emit_gated(18, 1032192, true, true).len == 16
+    && arm64_ti_emit_gated(21, 1032192, true, true).len == 16
+    && d.len > 48;
+  if ok then 1 else 0
+}

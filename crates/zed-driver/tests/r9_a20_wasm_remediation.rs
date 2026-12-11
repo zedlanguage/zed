@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source, word_to_kernel};
+use zed_driver::{
+    CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode, word_to_kernel,
+};
 use zed_kernel::Value;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext, Word};
 
@@ -29,7 +31,8 @@ fn compile_bundle(name: &str, files: &[&str]) -> Result<(CompiledUnit, JitModule
         src.push_str(&read_zed(rel)?);
         src.push('\n');
     }
-    let unit = compile_source(name, &src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, &src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "[{name}] compile errors:\n{}",

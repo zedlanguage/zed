@@ -17,7 +17,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, WorkMetric, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 
@@ -44,33 +44,33 @@ const MODULE_PATHS: [&str; 6] = [
 
 const EXTRA_BENCH_DRIVER: &str = r#"
 dist_bench_ship_and_verify(n: int) -> int = {
-    local built = loop {
-        initial i = 0; initial hashes: [int] = []; initial offs: [int] = [0];
-        initial tgts: [int] = []; initial roots: [int] = []; initial have: [int] = [];
+    built = loop {
+        initial i = 0; initial .hashes: [int] = []; initial .offs: [int] = [0];
+        initial .tgts: [int] = []; initial .roots: [int] = []; initial .have: [int] = [];
         while i < n;
         hashes' = hashes.push(100000 + i);
         roots' = if (i mod 4) == 0 { roots.push(i) } else { roots };
         have' = if (i mod 4) == 3 { have.push(100000 + i) } else { have };
-        local hc = (i mod 4) < 3 && (i + 1) < n;
+        hc = (i mod 4) < 3 && (i + 1) < n;
         tgts' = if hc { tgts.push(i + 1) } else { tgts };
         offs' = offs.push(if hc { tgts.len + 1 } else { tgts.len });
         i' = i + 1;
     };
-    local empty_m: [int] = [];
-    local missing = match ship_want_missing_ids(built.roots, built.hashes, built.offs, built.tgts, built.have) {
+    empty_m: [int] = [];
+    missing = match ship_want_missing_ids(built.roots, built.hashes, built.offs, built.tgts, built.have) {
         #malformedClosureGraph -> empty_m, ms -> ms,
     };
-    local st = loop {
-        initial k = 0; initial ok = missing.len > 0; initial total_bytes = 0; initial cache = unit_cache_new();
+    st = loop {
+        initial k = 0; initial .ok = missing.len > 0; initial .total_bytes = 0; initial .cache = unit_cache_new();
         while k < missing.len && ok;
-        local cid = missing[k] else #outOfBounds -> 0;
-        local use_t1 = (cid mod 2) == 0;
-        local frame = ship_encode_closure_frame(
+        cid = missing[k] else #outOfBounds -> 0;
+        use_t1 = (cid mod 2) == 0;
+        frame = ship_encode_closure_frame(
             16, false, false, 10, 9001, 4, [3, 5, 8, 5, 9], [1, 0, 1, 0, 1],
             [-1, 0, 0, 2, 2], [-1, -1, -1, -1, -1], if use_t1 { 1 } else { 2 },
             if use_t1 { [3, 2, 0, 0, 0, 1, 1, 0, 0, 1, 1, 2] } else { [2, 2, 2, 1, 1, 0, 1, -1] },
         );
-        local vres = match ship_verify_frame_hash(frame) {
+        vres = match ship_verify_frame_hash(frame) {
             #ok -> match ship_decode_closure_frame(frame) {
                 #corruptClosure -> -1,
                 dec -> if dec.target_hint != 10 || dec.abi_hash != 9001 { -10 } else {
@@ -87,7 +87,7 @@ dist_bench_ship_and_verify(n: int) -> int = {
             },
             _ -> -8,
         };
-        local next_cache = if vres >= 0 {
+        next_cache = if vres >= 0 {
             match unit_cache_insert(cache, UnitCacheKey(closure_hash: 100000 + cid, target_profile_id: 10, rt_abi_hash: 9001), frame.len, 0, 16) {
                 #invalidUnitImage -> cache, pair -> pair[0],
             }
@@ -97,16 +97,16 @@ dist_bench_ship_and_verify(n: int) -> int = {
     if st.ok && st.cache.entries.len == missing.len && st.total_bytes > 0 { st.cache.entries.len + st.total_bytes } else { -1 }
 };
 bench_mk_part_fx(n: int) -> ([int], [int]) = (
-    loop { initial i = 0; initial out: [int] = []; while i < n; out' = out.push(i * 7 + 3); i' = i + 1; }.out,
-    loop { initial i = 0; initial out: [int] = [0]; while i < n; local nxt = i + 8; out' = out.push(if nxt < n { nxt } else { n }); i' = nxt; }.out,
+    loop { initial i = 0; initial .out: [int] = []; while i < n; out' = out.push(i * 7 + 3); i' = i + 1; }.out,
+    loop { initial i = 0; initial .out: [int] = [0]; while i < n; nxt = i + 8; out' = out.push(if nxt < n then nxt else n); i' = nxt; }.out,
 );
 bench_run_part_fx(fx: ([int], [int])) -> int = match dist_verify_partition_invariance(fx[0], fx[1]) { #partitionDivergence -> -1, d -> d };
 bench_mk_warm_fx(n: int) -> (DistWorkerState, [int], [int], [int], [bool], [bool]) = {
-    local st = loop {
-        initial i = 0; initial m: int ->? int = Map(); initial hs: [int] = []; initial sz: [int] = [];
-        initial gm: [int] = []; initial cs: [bool] = []; initial sc: [bool] = [];
+    st = loop {
+        initial i = 0; initial .m: int ->? int = Map(); initial .hs: [int] = []; initial .sz: [int] = [];
+        initial .gm: [int] = []; initial .cs: [bool] = []; initial .sc: [bool] = [];
         while i < n;
-        local h = 1000 + i;
+        h = 1000 + i;
         m' = m.set(h, 64); hs' = hs.push(h); sz' = sz.push(64); gm' = gm.push(16); cs' = cs.push(false); sc' = sc.push(false); i' = i + 1;
     };
     (DistWorkerState(worker_id: 7, target_profile_id: 10, rt_abi_hash: 4242, allowed_caps: 16, cached_sizes: st.m, cached_count: n, total_bytes_received: n * 64, warm_hits: 0, cold_misses: 0, gc_evictions: 0), st.hs, st.sz, st.gm, st.cs, st.sc)
@@ -114,13 +114,13 @@ bench_mk_warm_fx(n: int) -> (DistWorkerState, [int], [int], [int], [bool], [bool
 bench_run_warm_fx(fx: (DistWorkerState, [int], [int], [int], [bool], [bool])) -> int =
     match dist_worker_dispatch_session(fx[0], fx[1], fx[2], fx[3], fx[4], fx[5], 4242) { (_, s) -> if s.warm_hit && s.bytes_shipped == 0 { 1 } else { -1 }, _ -> -2 };
 bench_mk_csr_fx(n: int) -> ([int], [int], [int], [int], [int]) = {
-    local st = loop {
-        initial i = 0; initial hs: [int] = []; initial offs: [int] = [0]; initial tgts: [int] = [];
+    st = loop {
+        initial i = 0; initial .hs: [int] = []; initial .offs: [int] = [0]; initial .tgts: [int] = [];
         while i < n;
-        hs' = hs.push(5000 + i); local hc = i + 1 < n;
+        hs' = hs.push(5000 + i); hc = i + 1 < n;
         tgts' = if hc { tgts.push(i + 1) } else { tgts }; offs' = offs.push(if hc { tgts.len + 1 } else { tgts.len }); i' = i + 1;
     };
-    local empty_have: [int] = [];
+    empty_have: [int] = [];
     ([0], st.hs, st.offs, st.tgts, empty_have)
 };
 bench_run_csr_fx(fx: ([int], [int], [int], [int], [int])) -> int =
@@ -134,7 +134,8 @@ struct CompiledUnitJit {
 
 impl CompiledUnitJit {
     fn compile_src(name: &str, src: &str) -> Result<Self, Box<dyn Error>> {
-        let unit = compile_source(name, src, CompileConfig::default())?;
+        let unit =
+            compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
         assert!(
             !unit.has_errors(),
             "compile errors in `{name}`:\n{}",

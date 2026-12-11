@@ -1,157 +1,169 @@
-// Pure-Zed standalone GPU (CUDA/PTX, ROCm/AMDGCN, Metal, Vulkan/SPIR-V) target
-// intrinsic lowering & warp-uniform `@cryptosafe` contract verifier
-// (`zed/backend/gpu_verify/intrinsics.zed`, `PortCaps = []`, `design/05-04 §5b`).
-//
-// GPU target IDs (matching `zed/backend/mlir_llvm/targets.zed`):
-//   10 = CUDA / PTX (`f64` + `dp4a` native)
-//   11 = ROCm / AMDGCN (`f64` + `v_dot4_i32_i8` native)
-//   12 = Metal (NO native `f64` -> fails closed to soft fallback on `7..=16`)
-//   13 = Vulkan / SPIR-V (`f64` capability-gated via `has_f64`)
+//! Pure-Zed standalone GPU (CUDA/PTX, ROCm/AMDGCN, Metal, Vulkan/SPIR-V) target intrinsic lowering &
+//! warp-uniform `@cryptosafe` contract verifier (`zed/backend/gpu_verify/intrinsics.zed`, `PortCaps = []`,
+//! `design/05-04 §5b`).
+//!
+//! GPU target IDs (matching `zed/backend/mlir_llvm/targets.zed`): 10 = CUDA / PTX (`f64` + `dp4a` native)
+//! 11 = ROCm / AMDGCN (`f64` + `v_dot4_i32_i8` native) 12 = Metal (NO native `f64` -> fails closed to soft
+//! fallback on `7..=16`) 13 = Vulkan / SPIR-V (`f64` capability-gated via `has_f64`)
 
+/// GPU intrinsic lowering disposition returned by [gpu_ti_effective_lowering].
+///
+/// ## Fields
+/// - [valid]: True iff target and intrinsic IDs are in range.
+/// - [is_native]: True iff lowered to a native GPU hardware op.
+/// - [const_time_safe]: True iff constant-time safe under `@cryptosafe`.
+/// - [warp_uniform_ok]: True iff wavefront/warp execution is uniform.
+/// - [fallback_reason]: `0` native, `1` unsupported, `2` no `f64`, `3` `@cryptosafe` blocked, `4` invalid.
+/// - [op_name]: Target GPU instruction or fallback symbol name.
 struct GpuTiLowering {
-    valid: bool,
-    is_native: bool,
-    const_time_safe: bool,
-    warp_uniform_ok: bool,
-    fallback_reason: int,
-    op_name: Utf8String,
+  valid: bool,
+  is_native: bool,
+  const_time_safe: bool,
+  warp_uniform_ok: bool,
+  fallback_reason: int,
+  op_name: Utf8String,
 }
 
-// Fallback reason codes:
-//   0 = native hardware instruction
-//   1 = unsupported on GPU (host crypto/byte ISA -> pure-Zed fallback)
-//   2 = target lacks hardware `f64` (Metal / no-Float64 SPIR-V -> soft-FP fallback)
-//   3 = `@cryptosafe` disallowed (non-CT FP op or non-uniform wavefront)
-//   4 = invalid target or intrinsic id
+// Fallback reason codes: 0 = native hardware instruction 1 = unsupported on GPU (host crypto/byte ISA ->
+// pure-Zed fallback) 2 = target lacks hardware `f64` (Metal / no-Float64 SPIR-V -> soft-FP fallback) 3 =
+// `@cryptosafe` disallowed (non-CT FP op or non-uniform wavefront) 4 = invalid target or intrinsic id
 
-local gti_is_ct(id: int) -> bool =
-    (id >= 0 && id <= 6) || (id >= 17 && id <= 21) || id == 24 || id == 25;
+local gti_is_ct(id: int) -> bool = id >= 0 && id <= 6 || id >= 17 && id <= 21 || id == 24 || id == 25;
 
-gpu_ti_op_name(target_id: int, id: int) -> Utf8String =
-    if id == 0 {
-        if target_id == 10 { "popc.b64" }
-        else if target_id == 11 { "v_bcnt_u32_b32" }
-        else if target_id == 12 { "popcount" }
-        else { "OpBitCount" }
-    } else if id == 1 {
-        if target_id == 10 { "clz.b64" } else if target_id == 12 { "clz" } else { "FindUMsb" }
-    } else if id == 2 {
-        if target_id == 10 { "brev+clz" } else if target_id == 12 { "ctz" } else { "FindILsb" }
-    } else if id == 3 { "fshl.b64" }
-    else if id == 4 { "fshr.b64" }
-    else if id == 5 { "prmt.bswap" }
-    else if id == 6 {
-        if target_id == 10 { "brev.b64" } else { "OpBitReverse" }
-    } else if id == 7 {
-        if target_id == 10 { "sqrt.rn.f64" } else { "ExtInst.Sqrt" }
-    } else if id == 8 {
-        if target_id == 10 { "fma.rn.f64" } else { "ExtInst.Fma" }
-    } else if id == 9 { "ExtInst.FAbs" }
-    else if id == 10 { "ExtInst.Floor" }
-    else if id == 11 { "ExtInst.Ceil" }
-    else if id == 12 { "ExtInst.Trunc" }
-    else if id == 13 { "ExtInst.RoundEven" }
-    else if id == 14 { "bitselect.copysign" }
-    else if id == 15 { "ExtInst.NMin" }
-    else if id == 16 { "ExtInst.NMax" }
-    else if id == 24 { "shuffle.u8x16" }
-    else if id == 25 {
-        if target_id == 10 { "dp4a.s32.s32" }
-        else if target_id == 11 { "v_dot4_i32_i8" }
-        else { "OpSDot" }
-    } else { "" };
+/// Returns the target GPU hardware opcode name for [target_id] and intrinsic [id], or `""` if none.
+gpu_ti_op_name(target_id: int, id: int) -> Utf8String = if id == 0 {
+  if target_id == 10 then "popc.b64" else if target_id == 11 then "v_bcnt_u32_b32" else if target_id
+    == 12 then "popcount" else "OpBitCount"
+} else if id == 1 {
+  if target_id == 10 then "clz.b64" else if target_id == 12 then "clz" else "FindUMsb"
+} else if id == 2 {
+  if target_id == 10 then "brev+clz" else if target_id == 12 then "ctz" else "FindILsb"
+} else if id == 3 { "fshl.b64" } else if id == 4 { "fshr.b64" } else if id == 5 { "prmt.bswap" } else if id
+  == 6 { if target_id == 10 then "brev.b64" else "OpBitReverse" } else if id == 7 {
+  if target_id == 10 then "sqrt.rn.f64" else "ExtInst.Sqrt"
+} else if id == 8 { if target_id == 10 then "fma.rn.f64" else "ExtInst.Fma" } else if id == 9 {
+  "ExtInst.FAbs"
+} else if id == 10 { "ExtInst.Floor" } else if id == 11 { "ExtInst.Ceil" } else if id == 12 {
+  "ExtInst.Trunc"
+} else if id == 13 { "ExtInst.RoundEven" } else if id == 14 { "bitselect.copysign" } else if id == 15 {
+  "ExtInst.NMin"
+} else if id == 16 { "ExtInst.NMax" } else if id == 24 { "shuffle.u8x16" } else if id == 25 {
+  if target_id == 10 then "dp4a.s32.s32" else if target_id == 11 then "v_dot4_i32_i8" else "OpSDot"
+} else { "" };
 
-// Evaluates GPU lowering disposition for `(target_id, has_f64, warp_uniform, id, in_cryptosafe)`.
+/// Evaluates GPU lowering disposition for [target_id], [has_f64], [warp_uniform], [id], and [in_cryptosafe].
 gpu_ti_effective_lowering(
-    target_id: int,
-    has_f64: bool,
-    warp_uniform: bool,
-    id: int,
-    in_cryptosafe: bool,
-) -> GpuTiLowering =
-    if target_id < 10 || target_id > 13 || id < 0 || id >= 26 {
-        GpuTiLowering(
-            valid: false, is_native: false, const_time_safe: false,
-            warp_uniform_ok: false, fallback_reason: 4, op_name: "",
-        )
-    } else {
-        local ct = gti_is_ct(id);
-        local is_fp = id >= 7 && id <= 16;
-        local target_f64 = has_f64 && target_id != 12;
-        if (id >= 17 && id <= 23) {
-            GpuTiLowering(
-                valid: true, is_native: false, const_time_safe: ct,
-                warp_uniform_ok: warp_uniform, fallback_reason: 1,
-                op_name: "zed_gpu_soft_fallback",
-            )
-        } else if is_fp && !target_f64 {
-            GpuTiLowering(
-                valid: true, is_native: false, const_time_safe: false,
-                warp_uniform_ok: warp_uniform, fallback_reason: 2,
-                op_name: "zed_gpu_soft_fp64",
-            )
-        } else if in_cryptosafe && (!ct || !warp_uniform) {
-            GpuTiLowering(
-                valid: true, is_native: false, const_time_safe: ct,
-                warp_uniform_ok: warp_uniform, fallback_reason: 3,
-                op_name: "zed_gpu_ct_fallback",
-            )
-        } else {
-            GpuTiLowering(
-                valid: true, is_native: true, const_time_safe: ct,
-                warp_uniform_ok: warp_uniform, fallback_reason: 0,
-                op_name: gpu_ti_op_name(target_id, id),
-            )
-        }
-    };
-
-// Audits all 26 intrinsics for one GPU target and returns `(native_count, fallback_count)`.
-gpu_ti_audit_target(
-    target_id: int,
-    has_f64: bool,
-    warp_uniform: bool,
-    in_cryptosafe: bool,
-) -> (int, int) =
-    if target_id < 10 || target_id > 13 {
-        (-1, -1)
-    } else {
-        local r = loop i {
-            while i < 26;
-            initial nat = 0;
-            initial fb = 0;
-            local low = gpu_ti_effective_lowering(
-                target_id, has_f64, warp_uniform, i, in_cryptosafe,
-            );
-            nat' = if low.is_native { nat + 1 } else { nat };
-            fb' = if low.is_native { fb } else { fb + 1 };
-        };
-        (r.nat, r.fb)
-    };
-
-gpu_intrinsics_self_check() -> int = {
-    local cu_pop = gpu_ti_effective_lowering(10, true, true, 0, true);
-    local cu_sqrt_cs = gpu_ti_effective_lowering(10, true, true, 7, true);
-    local cu_pop_div = gpu_ti_effective_lowering(10, true, false, 0, true);
-    local cu_fma = gpu_ti_effective_lowering(10, true, true, 8, false);
-    local cu_dot = gpu_ti_effective_lowering(10, true, true, 25, true);
-    local mt_fma = gpu_ti_effective_lowering(12, true, true, 8, false);
-    local vk_nof64 = gpu_ti_effective_lowering(13, false, true, 7, false);
-    local cu_aes = gpu_ti_effective_lowering(10, true, true, 18, true);
-    local bad = gpu_ti_effective_lowering(99, true, true, 0, false);
-    local cu_all = gpu_ti_audit_target(10, true, true, false);
-    local mt_all = gpu_ti_audit_target(12, true, true, false);
-    local cu_cs = gpu_ti_audit_target(10, true, true, true);
-    local ok = cu_pop.valid && cu_pop.is_native && cu_pop.op_name == "popc.b64"
-        && cu_sqrt_cs.valid && !cu_sqrt_cs.is_native && cu_sqrt_cs.fallback_reason == 3
-        && cu_pop_div.valid && !cu_pop_div.is_native && cu_pop_div.fallback_reason == 3
-        && cu_fma.valid && cu_fma.is_native && cu_fma.op_name == "fma.rn.f64"
-        && cu_dot.valid && cu_dot.is_native && cu_dot.op_name == "dp4a.s32.s32"
-        && mt_fma.valid && !mt_fma.is_native && mt_fma.fallback_reason == 2
-        && vk_nof64.valid && !vk_nof64.is_native && vk_nof64.fallback_reason == 2
-        && cu_aes.valid && !cu_aes.is_native && cu_aes.fallback_reason == 1
-        && !bad.valid && bad.fallback_reason == 4
-        && cu_all[0] == 19 && cu_all[1] == 7
-        && mt_all[0] == 9 && mt_all[1] == 17
-        && cu_cs[0] == 9 && cu_cs[1] == 17;
-    if ok { 1 } else { 0 }
+  target_id: int,
+  has_f64: bool,
+  warp_uniform: bool,
+  id: int,
+  in_cryptosafe: bool,
+) -> GpuTiLowering = if target_id < 10 || target_id > 13 || id < 0 || id >= 26 {
+  GpuTiLowering(
+    valid: false,
+    is_native: false,
+    const_time_safe: false,
+    warp_uniform_ok: false,
+    fallback_reason: 4,
+    op_name: "",
+  )
+} else {
+  ct = gti_is_ct(id);
+  is_fp = id >= 7 && id <= 16;
+  target_f64 = has_f64 && target_id != 12;
+  if id >= 17 && id <= 23 then GpuTiLowering(
+    valid: true,
+    is_native: false,
+    const_time_safe: ct,
+    warp_uniform_ok: warp_uniform,
+    fallback_reason: 1,
+    op_name: "zed_gpu_soft_fallback",
+  ) else if is_fp && !target_f64 then GpuTiLowering(
+    valid: true,
+    is_native: false,
+    const_time_safe: false,
+    warp_uniform_ok: warp_uniform,
+    fallback_reason: 2,
+    op_name: "zed_gpu_soft_fp64",
+  ) else if in_cryptosafe && (!ct || !warp_uniform) then GpuTiLowering(
+    valid: true,
+    is_native: false,
+    const_time_safe: ct,
+    warp_uniform_ok: warp_uniform,
+    fallback_reason: 3,
+    op_name: "zed_gpu_ct_fallback",
+  ) else GpuTiLowering(
+    valid: true,
+    is_native: true,
+    const_time_safe: ct,
+    warp_uniform_ok: warp_uniform,
+    fallback_reason: 0,
+    op_name: gpu_ti_op_name(target_id, id),
+  )
 };
+
+/// Audits all 26 intrinsics for [target_id] under [has_f64], [warp_uniform], and [in_cryptosafe], returning
+/// `(native_count, fallback_count)`.
+gpu_ti_audit_target(target_id: int, has_f64: bool, warp_uniform: bool, in_cryptosafe: bool) -> (
+  int,
+  int,
+) = if target_id < 10 || target_id > 13 { (-1, -1) } else {
+  r = loop i {
+    while i < 26;
+    initial .nat = 0;
+    initial .fb = 0;
+    low = gpu_ti_effective_lowering(target_id, has_f64, warp_uniform, i, in_cryptosafe);
+    nat' = if low.is_native then nat + 1 else nat;
+    fb' = if low.is_native then fb else fb + 1;
+  };
+  (r.nat, r.fb)
+};
+
+/// Self-check verifying [gpu_ti_effective_lowering] and [gpu_ti_audit_target] across CUDA, Metal, and Vulkan.
+gpu_intrinsics_self_check() -> int {
+  cu_pop = gpu_ti_effective_lowering(10, true, true, 0, true);
+  cu_sqrt_cs = gpu_ti_effective_lowering(10, true, true, 7, true);
+  cu_pop_div = gpu_ti_effective_lowering(10, true, false, 0, true);
+  cu_fma = gpu_ti_effective_lowering(10, true, true, 8, false);
+  cu_dot = gpu_ti_effective_lowering(10, true, true, 25, true);
+  mt_fma = gpu_ti_effective_lowering(12, true, true, 8, false);
+  vk_nof64 = gpu_ti_effective_lowering(13, false, true, 7, false);
+  cu_aes = gpu_ti_effective_lowering(10, true, true, 18, true);
+  bad = gpu_ti_effective_lowering(99, true, true, 0, false);
+  cu_all = gpu_ti_audit_target(10, true, true, false);
+  mt_all = gpu_ti_audit_target(12, true, true, false);
+  cu_cs = gpu_ti_audit_target(10, true, true, true);
+  ok = cu_pop.valid
+    && cu_pop.is_native
+    && cu_pop.op_name == "popc.b64"
+    && cu_sqrt_cs.valid
+    && !cu_sqrt_cs.is_native
+    && cu_sqrt_cs.fallback_reason == 3
+    && cu_pop_div.valid
+    && !cu_pop_div.is_native
+    && cu_pop_div.fallback_reason == 3
+    && cu_fma.valid
+    && cu_fma.is_native
+    && cu_fma.op_name == "fma.rn.f64"
+    && cu_dot.valid
+    && cu_dot.is_native
+    && cu_dot.op_name == "dp4a.s32.s32"
+    && mt_fma.valid
+    && !mt_fma.is_native
+    && mt_fma.fallback_reason == 2
+    && vk_nof64.valid
+    && !vk_nof64.is_native
+    && vk_nof64.fallback_reason == 2
+    && cu_aes.valid
+    && !cu_aes.is_native
+    && cu_aes.fallback_reason == 1
+    && !bad.valid
+    && bad.fallback_reason == 4
+    && cu_all[0] == 19
+    && cu_all[1] == 7
+    && mt_all[0] == 9
+    && mt_all[1] == 17
+    && cu_cs[0] == 9
+    && cu_cs[1] == 17;
+  if ok then 1 else 0
+}

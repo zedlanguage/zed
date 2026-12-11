@@ -15,7 +15,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, DiagFormat, compile_source, format_word_surface};
+use zed_driver::{
+    CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode, format_word_surface,
+};
 use zed_hash::FastHashSet;
 use zed_rt::{DEFAULT_STACK_LIMIT, RtContext};
 
@@ -29,7 +31,8 @@ fn read_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn eval_jit_string(name: &str, src: &str) -> Result<String, Box<dyn Error>> {
-    let unit = compile_source(name, src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(name, src, CompileConfig::default(), SyntaxMode::DotAssign)?;
     assert!(
         !unit.has_errors(),
         "[{name}] compile errors:\n{}",
@@ -435,14 +438,14 @@ fn mlir_and_llvm_exact_semantics_and_target_rejections() -> TestRes {
         "mlir_llvm_rejs",
         &format!(
             "{mlir_src}\n{llvm_src}\nmain() -> int = {{\n\
-            local r_i64 = mlir_validate_zir_ops(2, false, false, [1], [0], [0], [shl(1, 63)]) else #loweringRejected -> 1 else #cryptosafeViolation -> -1 else #targetBlocker -> -2;\n\
-            local r_self = mlir_validate_zir_ops(2, false, true, [1,1,1,11], [0,0,0,1], [0,0,0,2], [5,6,7,3]) else #loweringRejected -> 1 else #cryptosafeViolation -> -1 else #targetBlocker -> -2;\n\
-            local r_gpu_cs = mlir_validate_zir_ops(10, false, true, [1], [0], [0], [1]) else #loweringRejected -> -1 else #cryptosafeViolation -> 1 else #targetBlocker -> -2;\n\
-            local r_hdl_llvm = match llvm_emit_module_text(9, false, false, [1], [0], [0], [1]) {{ #targetBlocker -> 1, _ -> 0 }};\n\
-            local dl_arm = mlir_target_datalayout_str(3) == \"e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128\";\n\
-            local dl_wasm = mlir_target_datalayout_str(5) == \"e-m:e-p:32:32-i64:64-n32:64-S128\";\n\
-            local dl_mcu = mlir_target_datalayout_str(7) == \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\";\n\
-            local dl_rv = mlir_target_datalayout_str(8) == \"e-m:e-p:32:32-i64:64-n32:64-S128\";\n\
+            r_i64 = mlir_validate_zir_ops(2, false, false, [1], [0], [0], [shl(1, 63)]) else #loweringRejected -> 1 else #cryptosafeViolation -> -1 else #targetBlocker -> -2;\n\
+            r_self = mlir_validate_zir_ops(2, false, true, [1,1,1,11], [0,0,0,1], [0,0,0,2], [5,6,7,3]) else #loweringRejected -> 1 else #cryptosafeViolation -> -1 else #targetBlocker -> -2;\n\
+            r_gpu_cs = mlir_validate_zir_ops(10, false, true, [1], [0], [0], [1]) else #loweringRejected -> -1 else #cryptosafeViolation -> 1 else #targetBlocker -> -2;\n\
+            r_hdl_llvm = match llvm_emit_module_text(9, false, false, [1], [0], [0], [1]) {{ #targetBlocker -> 1, _ -> 0 }};\n\
+            dl_arm = mlir_target_datalayout_str(3) == \"e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128\";\n\
+            dl_wasm = mlir_target_datalayout_str(5) == \"e-m:e-p:32:32-i64:64-n32:64-S128\";\n\
+            dl_mcu = mlir_target_datalayout_str(7) == \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\";\n\
+            dl_rv = mlir_target_datalayout_str(8) == \"e-m:e-p:32:32-i64:64-n32:64-S128\";\n\
             if r_i64 == 1 && r_self == 1 && r_gpu_cs == 1 && r_hdl_llvm == 1 && dl_arm && dl_wasm && dl_mcu && dl_rv {{ 1 }} else {{ 0 }}\n\
             }};\n"
         ),

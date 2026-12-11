@@ -22,7 +22,7 @@ use zed_benchkit::{
     ScalingReport, WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
-use zed_driver::{CompileConfig, CompiledUnit, compile_source};
+use zed_driver::{CompileConfig, CompiledUnit, SyntaxMode, compile_source_with_mode};
 use zed_intern::SymId;
 use zed_rt::{OwnedWord, RtContext, Word};
 
@@ -54,7 +54,12 @@ fn build_precompiled_wasm_jit() -> Result<(CompiledUnit, JitModule), Box<dyn Err
         combined.push('\n');
     }
     combined.push_str("main() -> int = wasm_emit_self_check();\n");
-    let unit = compile_source("wasm_scaling.zed", &combined, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        "wasm_scaling.zed",
+        &combined,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     if unit.has_errors() {
         return Err(format!(
             "compile failed:\n{}",

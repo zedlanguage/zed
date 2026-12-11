@@ -1,351 +1,342 @@
-// `zed::backend::approx_quant::fast_math` (`zed/backend/approx_quant/fast_math.zed`, `PortCaps = []`).
-// Opt-in Remez minimax & Newton-Raphson `rcp`/`rsqrt`/`exp`/`log`/`tanh`/`silu`/`gelu` (ops `1..=7`,
-// tiers `1=Fast, 2=RemezMid, 3=RemezHigh`) guarded by `@approx(relErr:, absErr:)` and `@cryptosafe`.
+//! `zed::backend::approx_quant::fast_math` (`zed/backend/approx_quant/fast_math.zed`, `PortCaps = []`).
+//! Opt-in Remez minimax & Newton-Raphson `rcp`/`rsqrt`/`exp`/`log`/`tanh`/`silu`/`gelu` (ops `1..=7`, tiers
+//! `1=Fast, 2=RemezMid, 3=RemezHigh`) guarded by `@approx(relErr:, absErr:)` and `@cryptosafe`.
 
+/// Admitted `@approx` fast-math kernel certificate returned by [approx_admit_kernel].
 struct FastMathCert {
-    op_id: int = 1,
-    tier: int = 2,
-    strategy_tag: int = 1,
-    steps: int = 0,
-    cert_max_rel_err: f64 = 0.0,
-    cert_max_abs_err: f64 = 0.0,
-    admitted: bool = false,
+  op_id: int = 1,
+  tier: int = 2,
+  strategy_tag: int = 1,
+  steps: int = 0,
+  cert_max_rel_err: f64 = 0.0,
+  cert_max_abs_err: f64 = 0.0,
+  admitted: bool = false,
 }
 
-local fm_abs(x: f64) -> f64 = if x < 0.0 { -x } else { x };
+local fm_abs(x: f64) -> f64 = if x < 0.0 then -x else x;
 
-local fm_scale_pow2(v: f64, exp: int) -> f64 =
-    loop {
-        initial k = exp;
-        initial cur = v;
-        while k != 0;
-        local step = if k >= 24 {
-            { dk = -24; fac = 16777216.0; }
-        } else if k <= -24 {
-            { dk = 24; fac = 0.000000059604644775390625; }
-        } else if k > 0 {
-            { dk = -1; fac = 2.0; }
-        } else {
-            { dk = 1; fac = 0.5; }
-        };
-        k' = k + step.dk;
-        cur' = cur * step.fac;
-    }.cur;
+local fm_scale_pow2(v: f64, exp: int) -> f64 = loop {
+  initial k = exp;
+  initial .cur = v;
+  while k != 0;
+  step = if k >= 24 {
+    {
+      .dk = -24;
+      .fac = 16777216.0;
+    }
+  } else if k <= -24 {
+    {
+      .dk = 24;
+      .fac = 0.000000059604644775390625;
+    }
+  } else if k > 0 {
+    {
+      .dk = -1;
+      .fac = 2.0;
+    }
+  } else {
+    {
+      .dk = 1;
+      .fac = 0.5;
+    }
+  };
+  k' = k + step.dk;
+  cur' = cur * step.fac;
+}.cur;
 
 /// Certified worst-case relative error bound for `(op_id, tier)`.
 fast_math_cert_rel_err(op_id: int, tier: int) -> f64 | #invalidApprox {
-    if op_id < 1 || op_id > 7 || tier < 1 || tier > 3 {
-        #invalidApprox
-    } else if tier == 1 {
-        if op_id <= 2 { 0.0005 } else { 0.002 }
-    } else if tier == 2 {
-        if op_id <= 2 { 0.0000005 } else { 0.000002 }
-    } else {
-        0.00000000005
-    }
+  if op_id < 1 || op_id > 7 || tier < 1 || tier > 3 { #invalidApprox } else if tier == 1 {
+    if op_id <= 2 then 0.0005 else 0.002
+  } else if tier == 2 { if op_id <= 2 then 0.0000005 else 0.000002 } else { 0.00000000005 }
 }
 
 /// Certified worst-case absolute error bound for `(op_id, tier)`.
 fast_math_cert_abs_err(op_id: int, tier: int) -> f64 | #invalidApprox {
-    if op_id < 1 || op_id > 7 || tier < 1 || tier > 3 {
-        #invalidApprox
-    } else if tier == 1 {
-        0.002
-    } else if tier == 2 {
-        0.000002
-    } else {
-        0.00000000005
-    }
+  if op_id < 1 || op_id > 7 || tier < 1 || tier > 3 then #invalidApprox else if tier
+    == 1 then 0.002 else if tier == 2 then 0.000002 else 0.00000000005
 }
 
 /// Required Newton-Raphson refinement steps to meet certified tier bounds (`2, 3, 4` for rcp/rsqrt).
-fast_math_steps_for(op_id: int, tier: int) -> int =
-    if (op_id == 1 || op_id == 2) && tier >= 1 && tier <= 3 { tier + 1 } else { 0 };
+fast_math_steps_for(op_id: int, tier: int) -> int = if (op_id == 1 || op_id == 2)
+  && tier >= 1
+  && tier <= 3 then tier + 1 else 0;
 
 // Strategy tag: 1 = NewtonRaphson, 2 = RemezMinimaxPoly.
-local fm_strategy_tag(op_id: int, tier: int) -> int =
-    if op_id <= 2 && tier >= 1 { 1 } else { 2 };
+local fm_strategy_tag(op_id: int, tier: int) -> int = if op_id <= 2 && tier >= 1 then 1 else 2;
 
 /// Fail-closed `@approx(relErr:, absErr:)` verifier: rejects unannotated calls, `@cryptosafe`,
 /// invalid/non-finite budgets, GELU tier >= 2 (tanh approx cannot meet <= 2e-6 vs erf), or over-budget.
 approx_admit_kernel(
-    op_id: int,
-    tier: int,
-    explicit_opt_in: bool,
-    is_cryptosafe: bool,
-    max_rel_budget: f64,
-    max_abs_budget: f64,
+  op_id: int,
+  tier: int,
+  explicit_opt_in: bool,
+  is_cryptosafe: bool,
+  max_rel_budget: f64,
+  max_abs_budget: f64,
 ) -> FastMathCert | #silentPrecisionDowngrade | #cryptosafeViolation | #budgetExceeded | #invalidApprox {
-    if !explicit_opt_in {
-        #silentPrecisionDowngrade
-    } else if is_cryptosafe {
-        #cryptosafeViolation
-    } else if !(max_rel_budget > 0.0)
-        || !(max_abs_budget >= 0.0)
-        || max_rel_budget == 1.0 / 0.0
-        || max_abs_budget == 1.0 / 0.0
-    {
-        #invalidApprox
-    } else {
-        local crel = fast_math_cert_rel_err(op_id, tier) else #invalidApprox -> -1.0;
-        local cabs = fast_math_cert_abs_err(op_id, tier) else #invalidApprox -> -1.0;
-        if crel < 0.0 || cabs < 0.0 {
-            #invalidApprox
-        } else if (op_id == 7 && tier >= 2)
-            || crel > max_rel_budget
-            || (max_abs_budget > 0.0 && cabs > max_abs_budget)
-        {
-            #budgetExceeded
-        } else {
-            FastMathCert(
-                op_id: op_id,
-                tier: tier,
-                strategy_tag: fm_strategy_tag(op_id, tier),
-                steps: fast_math_steps_for(op_id, tier),
-                cert_max_rel_err: crel,
-                cert_max_abs_err: cabs,
-                admitted: true,
-            )
-        }
-    }
+  if !explicit_opt_in { #silentPrecisionDowngrade } else if is_cryptosafe {
+    #cryptosafeViolation
+  } else if !(max_rel_budget > 0.0)
+    || !(max_abs_budget >= 0.0)
+    || max_rel_budget == 1.0 / 0.0
+    || max_abs_budget == 1.0 / 0.0 { #invalidApprox } else {
+    crel = fast_math_cert_rel_err(op_id, tier) else #invalidApprox -> -1.0;
+    cabs = fast_math_cert_abs_err(op_id, tier) else #invalidApprox -> -1.0;
+    if crel < 0.0 || cabs < 0.0 then #invalidApprox else if op_id == 7 && tier >= 2
+      || crel > max_rel_budget
+      || max_abs_budget > 0.0 && cabs > max_abs_budget then #budgetExceeded else FastMathCert(
+      op_id:,
+      tier:,
+      strategy_tag: fm_strategy_tag(op_id, tier),
+      steps: fast_math_steps_for(op_id, tier),
+      cert_max_rel_err: crel,
+      cert_max_abs_err: cabs,
+      admitted: true,
+    )
+  }
 }
 
 // --- 1. Newton-Raphson reciprocal `1 / x` with exact power-of-2 range reduction ---
 
 fast_rcp_nr(x: f64, steps: int) -> f64 | #domainError {
-    if x != x || x == 0.0 || steps < 1 || steps > 6 {
-        #domainError
-    } else if fm_abs(x) == 1.0 / 0.0 {
-        if x < 0.0 { -0.0 } else { 0.0 }
-    } else {
-        local neg = x < 0.0;
-        local ax = if neg { -x } else { x };
-        // Scale `ax = m * 2^e` with `m in [0.5, 1.0)`.
-        local red = loop {
-            initial m = ax;
-            initial e = 0;
-            while m >= 1.0 || m < 0.5;
-            local st = if m >= 16777216.0 {
-                { nm = m * 0.000000059604644775390625; de = 24; }
-            } else if m < 0.000000059604644775390625 {
-                { nm = m * 16777216.0; de = -24; }
-            } else if m >= 1.0 {
-                { nm = m * 0.5; de = 1; }
-            } else {
-                { nm = m * 2.0; de = -1; }
-            };
-            m' = st.nm;
-            e' = e + st.de;
-        };
-        // Minimax linear seed on `[0.5, 1.0)` (max rel err 1/17) + `steps` quadratic Newton refinements.
-        local inv_m = loop i {
-            while i < steps;
-            initial y = 2.823529411764706 - 1.8823529411764706 * red.m;
-            y' = y * (2.0 - red.m * y);
-        }.y;
-        local mag = fm_scale_pow2(inv_m, -red.e);
-        if neg { -mag } else { mag }
-    }
+  if x != x || x == 0.0 || steps < 1 || steps > 6 { #domainError } else if fm_abs(x) == 1.0 / 0.0 {
+    if x < 0.0 then -0.0 else 0.0
+  } else {
+    neg = x < 0.0;
+    ax = if neg then -x else x;
+    // Scale `ax = m * 2^e` with `m in [0.5, 1.0)`.
+    red = loop {
+      initial .m = ax;
+      initial .e = 0;
+      while m >= 1.0 || m < 0.5;
+      st = if m >= 16777216.0 {
+        {
+          .nm = m * 0.000000059604644775390625;
+          .de = 24;
+        }
+      } else if m < 0.000000059604644775390625 {
+        {
+          .nm = m * 16777216.0;
+          .de = -24;
+        }
+      } else if m >= 1.0 {
+        {
+          .nm = m * 0.5;
+          .de = 1;
+        }
+      } else {
+        {
+          .nm = m * 2.0;
+          .de = -1;
+        }
+      };
+      m' = st.nm;
+      e' = e + st.de;
+    };
+    // Minimax linear seed on `[0.5, 1.0)` (max rel err 1/17) + `steps` quadratic Newton refinements.
+    inv_m = loop i {
+      while i < steps;
+      initial .y = 2.823529411764706 - 1.8823529411764706 * red.m;
+      y' = y * (2.0 - red.m * y);
+    }.y;
+    mag = fm_scale_pow2(inv_m, -red.e);
+    if neg then -mag else mag
+  }
 }
 
 // --- 2. Newton-Raphson inverse square root `1 / sqrt(x)` with exact even-power reduction ---
 
 fast_rsqrt_nr(x: f64, steps: int) -> f64 | #domainError {
-    if !(x > 0.0) || steps < 1 || steps > 6 {
-        #domainError
-    } else if x == 1.0 / 0.0 {
-        0.0
-    } else {
-        // Reduce `x = m * 4^h` with `m in [0.25, 1.0)`.
-        local red = loop {
-            initial m = x;
-            initial h = 0;
-            while m >= 1.0 || m < 0.25;
-            local st = if m >= 16777216.0 {
-                { nm = m * 0.000000059604644775390625; dh = 12; }
-            } else if m < 0.000000059604644775390625 {
-                { nm = m * 16777216.0; dh = -12; }
-            } else if m >= 1.0 {
-                { nm = m * 0.25; dh = 1; }
-            } else {
-                { nm = m * 4.0; dh = -1; }
-            };
-            m' = st.nm;
-            h' = h + st.dh;
-        };
-        local y0 = 2.59 - 2.66 * red.m + 1.06 * red.m * red.m;
-        local inv_sq = loop i {
-            while i < steps;
-            initial y = y0;
-            y' = y * (1.5 - 0.5 * red.m * y * y);
-        }.y;
-        fm_scale_pow2(inv_sq, -red.h)
-    }
+  if !(x > 0.0) || steps < 1 || steps > 6 { #domainError } else if x == 1.0 / 0.0 { 0.0 } else {
+    // Reduce `x = m * 4^h` with `m in [0.25, 1.0)`.
+    red = loop {
+      initial .m = x;
+      initial .h = 0;
+      while m >= 1.0 || m < 0.25;
+      st = if m >= 16777216.0 {
+        {
+          .nm = m * 0.000000059604644775390625;
+          .dh = 12;
+        }
+      } else if m < 0.000000059604644775390625 {
+        {
+          .nm = m * 16777216.0;
+          .dh = -12;
+        }
+      } else if m >= 1.0 {
+        {
+          .nm = m * 0.25;
+          .dh = 1;
+        }
+      } else {
+        {
+          .nm = m * 4.0;
+          .dh = -1;
+        }
+      };
+      m' = st.nm;
+      h' = h + st.dh;
+    };
+    y0 = 2.59 - 2.66 * red.m + 1.06 * red.m * red.m;
+    inv_sq = loop i {
+      while i < steps;
+      initial .y = y0;
+      y' = y * (1.5 - 0.5 * red.m * y * y);
+    }.y;
+    fm_scale_pow2(inv_sq, -red.h)
+  }
 }
 
 // --- 3. Range-reduced Remez/Horner `exp(x)` ---
 
 fast_exp_remez(x: f64) -> f64 {
-    if x != x {
-        x
-    } else if x > 709.78 {
-        1.0 / 0.0
-    } else if x < -745.0 {
-        0.0
-    } else {
-        local ln2 = 0.6931471805599453;
-        local half_ln2 = 0.34657359027997264;
-        local ln2_16 = 11.090354888959125;
-        local red = loop {
-            initial r = x;
-            initial k = 0;
-            while r > half_ln2 || r < -half_ln2;
-            local st = if r > ln2_16 {
-                { nr = r - ln2_16; dk = 16; }
-            } else if r < -ln2_16 {
-                { nr = r + ln2_16; dk = -16; }
-            } else if r > half_ln2 {
-                { nr = r - ln2; dk = 1; }
-            } else {
-                { nr = r + ln2; dk = -1; }
-            };
-            r' = st.nr;
-            k' = k + st.dk;
-        };
-        local r = red.r;
-        // Degree-9 Horner polynomial on `[-ln2/2, ln2/2]` (< 1e-12 relative error).
-        local p = 1.0 + r * (
-            1.0 + r * (
-                0.5 + r * (
-                    0.16666666666666666 + r * (
-                        0.041666666666666664 + r * (
-                            0.008333333333333333 + r * (
-                                0.001388888888888889 + r * (
-                                    0.0001984126984126984 + r * (
-                                        0.0000248015873015873 + r * 0.0000027557319223985893
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        );
-        fm_scale_pow2(p, red.k)
-    }
+  if x != x { x } else if x > 709.78 { 1.0 / 0.0 } else if x < -745.0 { 0.0 } else {
+    ln2 = 0.6931471805599453;
+    half_ln2 = 0.34657359027997264;
+    ln2_16 = 11.090354888959125;
+    red = loop {
+      initial .r = x;
+      initial .k = 0;
+      while r > half_ln2 || r < -half_ln2;
+      st = if r > ln2_16 {
+        {
+          .nr = r - ln2_16;
+          .dk = 16;
+        }
+      } else if r < -ln2_16 {
+        {
+          .nr = r + ln2_16;
+          .dk = -16;
+        }
+      } else if r > half_ln2 {
+        {
+          .nr = r - ln2;
+          .dk = 1;
+        }
+      } else {
+        {
+          .nr = r + ln2;
+          .dk = -1;
+        }
+      };
+      r' = st.nr;
+      k' = k + st.dk;
+    };
+    r = red.r;
+    // Degree-9 Horner polynomial on `[-ln2/2, ln2/2]` (< 1e-12 relative error).
+    p = 1.0
+      + r
+        * (1.0
+          + r
+            * (0.5
+              + r
+                * (0.16666666666666666
+                  + r
+                    * (0.041666666666666664
+                      + r
+                        * (0.008333333333333333
+                          + r
+                            * (0.001388888888888889
+                              + r
+                                * (0.0001984126984126984
+                                  + r * (0.0000248015873015873 + r * 0.0000027557319223985893))))))));
+    fm_scale_pow2(p, red.k)
+  }
 }
 
 // --- 4. Range-reduced odd-minimax `log(x)` ---
 
 fast_log_remez(x: f64) -> f64 | #domainError {
-    if !(x > 0.0) {
-        #domainError
-    } else if x == 1.0 / 0.0 {
-        x
-    } else {
-        local red = loop {
-            initial m = x;
-            initial k = 0.0;
-            while m >= 1.4142135623730951 || m < 0.7071067811865476;
-            local st = if m >= 16777216.0 {
-                { nm = m * 0.000000059604644775390625; dk = 24.0; }
-            } else if m < 0.000000059604644775390625 {
-                { nm = m * 16777216.0; dk = -24.0; }
-            } else if m >= 1.4142135623730951 {
-                { nm = m * 0.5; dk = 1.0; }
-            } else {
-                { nm = m * 2.0; dk = -1.0; }
-            };
-            m' = st.nm;
-            k' = k + st.dk;
-        };
-        local t = (red.m - 1.0) / (red.m + 1.0);
-        local t2 = t * t;
-        local poly = 1.0 + t2 * (
-            0.3333333333333333 + t2 * (
-                0.2 + t2 * (
-                    0.14285714285714285 + t2 * (
-                        0.1111111111111111 + t2 * (0.09090909090909091 + t2 * 0.07692307692307693)
-                    )
-                )
-            )
-        );
-        2.0 * t * poly + red.k * 0.6931471805599453
-    }
+  if !(x > 0.0) { #domainError } else if x == 1.0 / 0.0 { x } else {
+    red = loop {
+      initial .m = x;
+      initial .k = 0.0;
+      while m >= 1.4142135623730951 || m < 0.7071067811865476;
+      st = if m >= 16777216.0 {
+        {
+          .nm = m * 0.000000059604644775390625;
+          .dk = 24.0;
+        }
+      } else if m < 0.000000059604644775390625 {
+        {
+          .nm = m * 16777216.0;
+          .dk = -24.0;
+        }
+      } else if m >= 1.4142135623730951 {
+        {
+          .nm = m * 0.5;
+          .dk = 1.0;
+        }
+      } else {
+        {
+          .nm = m * 2.0;
+          .dk = -1.0;
+        }
+      };
+      m' = st.nm;
+      k' = k + st.dk;
+    };
+    t = (red.m - 1.0) / (red.m + 1.0);
+    t2 = t * t;
+    poly = 1.0
+      + t2
+        * (0.3333333333333333
+          + t2
+            * (0.2
+              + t2
+                * (0.14285714285714285
+                  + t2 * (0.1111111111111111 + t2 * (0.09090909090909091 + t2 * 0.07692307692307693)))));
+    2.0 * t * poly + red.k * 0.6931471805599453
+  }
 }
 
 // --- 5. Activation kernels: `tanh`, `silu`, `gelu` (overflow-safe across all `f64`) ---
 
 fast_tanh_approx(x: f64) -> f64 {
-    if x != x {
-        x
-    } else if x >= 18.0 {
-        1.0
-    } else if x <= -18.0 {
-        -1.0
-    } else if x >= 0.0 {
-        local em = fast_exp_remez(-2.0 * x);
-        (1.0 - em) / (1.0 + em)
-    } else {
-        local ep = fast_exp_remez(2.0 * x);
-        (ep - 1.0) / (ep + 1.0)
-    }
+  if x != x { x } else if x >= 18.0 { 1.0 } else if x <= -18.0 { -1.0 } else if x >= 0.0 {
+    em = fast_exp_remez(-2.0 * x);
+    (1.0 - em) / (1.0 + em)
+  } else {
+    ep = fast_exp_remez(2.0 * x);
+    (ep - 1.0) / (ep + 1.0)
+  }
 }
 
 fast_silu_approx(x: f64) -> f64 {
-    if x != x {
-        x
-    } else if x < -745.0 {
-        0.0
-    } else if x >= 0.0 {
-        x / (1.0 + fast_exp_remez(-x))
-    } else {
-        local ex = fast_exp_remez(x);
-        (x * ex) / (1.0 + ex)
-    }
+  if x != x { x } else if x < -745.0 { 0.0 } else if x >= 0.0 { x / (1.0 + fast_exp_remez(-x)) } else {
+    ex = fast_exp_remez(x);
+    x * ex / (1.0 + ex)
+  }
 }
 
 fast_gelu_approx(x: f64) -> f64 {
-    if x != x {
-        x
-    } else if x <= -15.0 {
-        0.0
-    } else if x >= 15.0 {
-        x
-    } else {
-        // Hendrycks-Gimpel tanh approximation: `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
-        local inner = 0.7978845608028654 * (x + 0.044715 * x * x * x);
-        0.5 * x * (1.0 + fast_tanh_approx(inner))
-    }
+  if x != x { x } else if x <= -15.0 { 0.0 } else if x >= 15.0 { x } else {
+    // Hendrycks-Gimpel tanh approximation: `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
+    inner = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+    0.5 * x * (1.0 + fast_tanh_approx(inner))
+  }
 }
 
 /// Evaluates an admitted `FastMathCert` at `x`, forwarding `cert.steps` to NR kernels.
 fast_math_eval(cert: FastMathCert, x: f64) -> f64 | #domainError | #invalidApprox {
-    if !cert.admitted || cert.op_id < 1 || cert.op_id > 7 {
-        #invalidApprox
-    } else if cert.op_id == 1 {
-        fast_rcp_nr(x, cert.steps)
-    } else if cert.op_id == 2 {
-        fast_rsqrt_nr(x, cert.steps)
-    } else if cert.op_id == 3 {
-        fast_exp_remez(x)
-    } else if cert.op_id == 4 {
-        fast_log_remez(x)
-    } else if cert.op_id == 5 {
-        fast_tanh_approx(x)
-    } else if cert.op_id == 6 {
-        fast_silu_approx(x)
-    } else {
-        fast_gelu_approx(x)
-    }
+  if !cert.admitted || cert.op_id < 1 || cert.op_id > 7 then #invalidApprox else if cert.op_id
+    == 1 then fast_rcp_nr(x, cert.steps) else if cert.op_id == 2 then fast_rsqrt_nr(
+    x,
+    cert.steps,
+  ) else if cert.op_id == 3 then fast_exp_remez(x) else if cert.op_id == 4 then fast_log_remez(
+    x,
+  ) else if cert.op_id == 5 then fast_tanh_approx(x) else if cert.op_id == 6 then fast_silu_approx(
+    x,
+  ) else fast_gelu_approx(x)
 }
 
 /// Constant-time O(1) zero-allocation `@approx` budget admission benchmark (`ExpectZero`).
 fast_math_bench_o1_policy(n: int) -> int {
-    local base = if n < 0 { -n } else { n };
-    local op_id = (base mod 7) + 1;
-    local tier = (base mod 3) + 1;
-    local rel = fast_math_cert_rel_err(op_id, tier) else #invalidApprox -> 1.0;
-    local ok = if rel <= 0.005 { 1 } else { 0 };
-    op_id * 10 + tier + ok
+  base = if n < 0 then -n else n;
+  op_id = base mod 7 + 1;
+  tier = base mod 3 + 1;
+  rel = fast_math_cert_rel_err(op_id, tier) else #invalidApprox -> 1.0;
+  ok = if rel <= 0.005 then 1 else 0;
+  op_id * 10 + tier + ok
 }
