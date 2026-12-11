@@ -140,7 +140,7 @@ patch_i64(buf: [int], off: int, v: int) -> [int] = patch_i32(patch_i32(buf, off,
 /// Signed integer in `-128..=127`.
 sign_extend_8(b: int) -> int = if b >= 128 then b - 256 else b;
 
-/// Reads a signed 32-bit little-endian integer at [off] in [buf].
+/// Reads a signed 32-bit little-endian integer at [off] in [buf] (clamping bytes to `0..=255`).
 ///
 /// ## Params
 /// - [buf]: Source byte buffer.
@@ -149,10 +149,10 @@ sign_extend_8(b: int) -> int = if b >= 128 then b - 256 else b;
 /// ## Returns
 /// Signed 32-bit integer in `[-2^31, 2^31 - 1]`.
 read_i32_le(buf: [int], off: int) -> int {
-  b0 = gi(buf, off, 0);
-  b1 = gi(buf, off + 1, 0);
-  b2 = gi(buf, off + 2, 0);
-  b3 = gi(buf, off + 3, 0);
+  b0 = bitAnd(gi(buf, off, 0), 255);
+  b1 = bitAnd(gi(buf, off + 1, 0), 255);
+  b2 = bitAnd(gi(buf, off + 2, 0), 255);
+  b3 = bitAnd(gi(buf, off + 3, 0), 255);
   u = b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24);
   if b3 >= 128 then u - 4294967296 else u
 }
@@ -166,14 +166,14 @@ read_i32_le(buf: [int], off: int) -> int {
 /// ## Returns
 /// Exact signed 64-bit integer in `[-2^63, 2^63 - 1]`.
 read_i64_le(buf: [int], off: int) -> int {
-  b0 = gi(buf, off, 0);
-  b1 = gi(buf, off + 1, 0);
-  b2 = gi(buf, off + 2, 0);
-  b3 = gi(buf, off + 3, 0);
-  b4 = gi(buf, off + 4, 0);
-  b5 = gi(buf, off + 5, 0);
-  b6 = gi(buf, off + 6, 0);
-  b7 = gi(buf, off + 7, 0);
+  b0 = bitAnd(gi(buf, off, 0), 255);
+  b1 = bitAnd(gi(buf, off + 1, 0), 255);
+  b2 = bitAnd(gi(buf, off + 2, 0), 255);
+  b3 = bitAnd(gi(buf, off + 3, 0), 255);
+  b4 = bitAnd(gi(buf, off + 4, 0), 255);
+  b5 = bitAnd(gi(buf, off + 5, 0), 255);
+  b6 = bitAnd(gi(buf, off + 6, 0), 255);
+  b7 = bitAnd(gi(buf, off + 7, 0), 255);
   lo = b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24);
   hi_u = b4 + shl(b5, 8) + shl(b6, 16) + shl(b7, 24);
   hi_s = if b7 >= 128 then hi_u - 4294967296 else hi_u;

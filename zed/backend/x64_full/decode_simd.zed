@@ -79,7 +79,7 @@ byte_at(buf: [int], off: int) -> int | #decodeError = if off < 0 || off >= buf.l
   if b < 0 || b > 255 then #decodeError else b
 };
 
-/// Returns `true` iff `[off, off + need)` lies strictly within [buf].
+/// Returns `true` iff `[off, off + need)` lies within [buf] and every element is a byte in `0..=255`.
 ///
 /// ## Params
 /// - [buf]: Source byte buffer.
@@ -87,8 +87,17 @@ byte_at(buf: [int], off: int) -> int | #decodeError = if off < 0 || off >= buf.l
 /// - [need]: Required byte count.
 ///
 /// ## Returns
-/// `true` iff slice fits inside [buf].
-check_len(buf: [int], off: int, need: int) -> bool = off >= 0 && off + need <= buf.len;
+/// `true` iff slice fits inside [buf] with all elements in `0..=255`.
+check_len(buf: [int], off: int, need: int) -> bool = if off < 0 || off + need > buf.len { false } else {
+  loop k {
+    initial .ok = true;
+    while k < need && ok;
+    b = gi(buf, off + k, -1);
+    if b < 0 || b > 255 {
+      ok' = false;
+    };
+  }.ok
+};
 
 /// Decodes a canonical shortest ModRM/SIB/displacement memory operand.
 ///
@@ -183,10 +192,10 @@ decode_mem_op(buf: [int], off: int, rex_r: int, rex_x: int, rex_b: int) -> MemDe
 /// ## Returns
 /// [DecodeResult] or `#decodeError`.
 dec_vex2(buf: [int], off: int) -> DecodeResult | #decodeError {
-  if !check_len(buf, off, 4) { #decodeError } else {
-    p1 = gi(buf, off + 1, 0);
-    opc = gi(buf, off + 2, 0);
-    m = gi(buf, off + 3, 0);
+  p1 = byte_at(buf, off + 1) else #decodeError -> -1;
+  opc = byte_at(buf, off + 2) else #decodeError -> -1;
+  m = byte_at(buf, off + 3) else #decodeError -> -1;
+  if p1 < 0 || opc < 0 || m < 0 { #decodeError } else {
     r = 1 - shr(p1, 7);
     vvvv = 15 - bitAnd(shr(p1, 3), 15);
     l = bitAnd(shr(p1, 2), 1);
@@ -208,11 +217,11 @@ dec_vex2(buf: [int], off: int) -> DecodeResult | #decodeError {
 /// ## Returns
 /// [DecodeResult] or `#decodeError`.
 dec_vex3(buf: [int], off: int) -> DecodeResult | #decodeError {
-  if !check_len(buf, off, 5) { #decodeError } else {
-    p1 = gi(buf, off + 1, 0);
-    p2 = gi(buf, off + 2, 0);
-    opc = gi(buf, off + 3, 0);
-    m = gi(buf, off + 4, 0);
+  p1 = byte_at(buf, off + 1) else #decodeError -> -1;
+  p2 = byte_at(buf, off + 2) else #decodeError -> -1;
+  opc = byte_at(buf, off + 3) else #decodeError -> -1;
+  m = byte_at(buf, off + 4) else #decodeError -> -1;
+  if p1 < 0 || p2 < 0 || opc < 0 || m < 0 { #decodeError } else {
     r = 1 - shr(p1, 7);
     x = 1 - bitAnd(shr(p1, 6), 1);
     b = 1 - bitAnd(shr(p1, 5), 1);
@@ -242,12 +251,12 @@ dec_vex3(buf: [int], off: int) -> DecodeResult | #decodeError {
 /// ## Returns
 /// [DecodeResult] or `#decodeError`.
 dec_evex(buf: [int], off: int) -> DecodeResult | #decodeError {
-  if !check_len(buf, off, 6) { #decodeError } else {
-    p0 = gi(buf, off + 1, 0);
-    p1 = gi(buf, off + 2, 0);
-    p2 = gi(buf, off + 3, 0);
-    opc = gi(buf, off + 4, 0);
-    m = gi(buf, off + 5, 0);
+  p0 = byte_at(buf, off + 1) else #decodeError -> -1;
+  p1 = byte_at(buf, off + 2) else #decodeError -> -1;
+  p2 = byte_at(buf, off + 3) else #decodeError -> -1;
+  opc = byte_at(buf, off + 4) else #decodeError -> -1;
+  m = byte_at(buf, off + 5) else #decodeError -> -1;
+  if p0 < 0 || p1 < 0 || p2 < 0 || opc < 0 || m < 0 { #decodeError } else {
     r = 1 - shr(p0, 7);
     x = 1 - bitAnd(shr(p0, 6), 1);
     b = 1 - bitAnd(shr(p0, 5), 1);

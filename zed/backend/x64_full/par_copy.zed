@@ -26,7 +26,8 @@ import inst.{
 
 import ir.{RegAllocPlan};
 
-/// Encodes one canonical `X64Inst` into [buf].
+/// Encodes one canonical `X64Inst` into [buf], failing closed on `#invalidInst` by appending `0x06` (invalid
+/// in 64-bit mode: `#UD` at runtime and `#decodeError` in `mop_verify`).
 ///
 /// ## Params
 /// - [buf]: Owned output byte buffer.
@@ -34,7 +35,7 @@ import ir.{RegAllocPlan};
 ///
 /// ## Returns
 /// Extended machine-code byte buffer.
-emit1(buf: [int], i: X64Inst) -> [int] = encode_inst_into(buf, i) else #invalidInst -> buf;
+emit1(buf: [int], i: X64Inst) -> [int] = encode_inst_into(buf, i) else #invalidInst -> buf.push(6);
 
 /// Computes the signed `rbp` byte displacement for spill slot [slot] (`>= 0`).
 ///

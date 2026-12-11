@@ -238,8 +238,30 @@ encode_all_opcode_samples() -> [int] {
     initial .b: [int] = [];
     while i < samples.len;
     inst = samples[i] else #outOfBounds -> empty;
-    b' = encode_inst_into(b, inst) else #invalidInst -> b;
+    b' = encode_inst_into(b, inst) else #invalidInst -> b.push(6);
   }.b
+}
+
+/// `O(N)` encode + decode round-trip benchmark over [n] instructions using pre-built [samples].
+///
+/// ## Params
+/// - [samples]: Pre-built canonical sample table from [all_opcode_samples].
+/// - [n]: Number of instructions to encode and decode.
+///
+/// ## Returns
+/// Total decoded instruction count (`== n` on full round-trip match, else `-1`).
+bench_encode_decode_samples(samples: [X64Inst], n: int) -> int {
+  slen = samples.len;
+  empty = inst_zero(OP_NOP);
+  if slen <= 0 { -1 } else {
+    buf = loop i {
+      initial .b: [int] = [];
+      while i < n;
+      inst = samples[i mod slen] else #outOfBounds -> empty;
+      b' = encode_inst_into(b, inst) else #invalidInst -> b.push(6);
+    }.b;
+    match decode_stream(buf) { #decodeError -> -1, decoded -> if decoded.len == n then decoded.len else -1 }
+  }
 }
 
 /// `O(N)` encode + decode round-trip benchmark over [n] diverse canonical instructions.
@@ -249,17 +271,4 @@ encode_all_opcode_samples() -> [int] {
 ///
 /// ## Returns
 /// Total decoded instruction count (`== n` on full round-trip match, else `-1`).
-bench_encode_decode(n: int) -> int {
-  samples = all_opcode_samples();
-  slen = samples.len;
-  empty = inst_zero(OP_NOP);
-  if slen <= 0 { -1 } else {
-    buf = loop i {
-      initial .b: [int] = [];
-      while i < n;
-      inst = samples[i mod slen] else #outOfBounds -> empty;
-      b' = encode_inst_into(b, inst) else #invalidInst -> b;
-    }.b;
-    match decode_stream(buf) { #decodeError -> -1, decoded -> if decoded.len == n then decoded.len else -1 }
-  }
-}
+bench_encode_decode(n: int) -> int = bench_encode_decode_samples(all_opcode_samples(), n);

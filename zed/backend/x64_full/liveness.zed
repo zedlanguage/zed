@@ -7,6 +7,7 @@ import bytes_util.{fill_ints, gi, si};
 
 import ir.{
   IR_BLOCK_PARAM,
+  IR_BR_IF,
   IR_JMP,
   IR_PARAM,
   IrFunc,
@@ -43,6 +44,46 @@ local seg_build(arr: [int], nb: int) -> [int] {
     rv = gi(t, idx * 2 + 1, -1);
     t' = si(t, idx, if lv >= rv then lv else rv);
     idx' = idx - 1;
+  }.t
+}
+
+/// Updates position [pos] in max segment tree [tree] of width [nb] to `max(cur, val)` in `O(log nb)`.
+local seg_update(tree: [int], nb: int, pos: int, val: int) -> [int] = if pos < 0 || pos >= nb { tree } else {
+  idx0 = nb + pos;
+  if val <= gi(tree, idx0, -1) { tree } else {
+    loop {
+      initial .t = si(tree, idx0, val);
+      initial cur = shr(idx0, 1);
+      while cur >= 1;
+      lv = gi(t, cur * 2, -1);
+      rv = gi(t, cur * 2 + 1, -1);
+      mx = if lv >= rv then lv else rv;
+      t' = si(t, cur, mx);
+      cur' = shr(cur, 1);
+    }.t
+  }
+};
+
+/// Records a backward CFG edge `cur_b -> tgt` at instruction [pos] into [hdr_end].
+local record_backedge(hdr_end: [int], cur_b: int, tgt: int, pos: int) -> [int] = if tgt >= 0
+  && tgt <= cur_b
+  && pos > gi(hdr_end, tgt, -1) then si(hdr_end, tgt, pos) else hdr_end;
+
+/// Transitively closes loop-header back-edge extents right-to-left in `O(B log B)`.
+local build_closed_loop_tree(hdr_end: [int], vblk: [int], nb: int) -> [int] {
+  t0 = seg_build(hdr_end, nb);
+  loop {
+    initial .t = t0;
+    initial b = nb - 1;
+    while b >= 0;
+    he = gi(t, nb + b, -1);
+    if he >= 0 {
+      ext = seg_query_max(t, nb, b + 1, gi(vblk, he, b));
+      if ext > he {
+        t' = seg_update(t, nb, b, ext);
+      };
+    };
+    b' = b - 1;
   }.t
 }
 
@@ -178,12 +219,15 @@ compute_liveness(fn: IrFunc, vblk: [int]) -> LiveInfo {
     if ir_is_call(op) && stk > max_stk {
       max_stk' = stk;
     };
-    if op == IR_JMP && u0 <= gi(vblk, i, 0) && i > gi(hdr_end, u0, -1) {
-      hdr_end' = si(hdr_end, u0, i);
+    cb = gi(vblk, i, 0);
+    if op == IR_JMP {
+      hdr_end' = record_backedge(hdr_end, cb, u0, i);
+    } else if op == IR_BR_IF {
+      hdr_end' = record_backedge(record_backedge(hdr_end, cb, u1, i), cb, u2, i);
     };
   };
   ep_par = extend_entry_params(fn, pass1.ep);
-  tree = seg_build(pass1.hdr_end, nb);
+  tree = build_closed_loop_tree(pass1.hdr_end, vblk, nb);
   final_res = loop i {
     initial .ep = ep_par;
     initial .cc = fill_ints(n, 0);
@@ -192,7 +236,7 @@ compute_liveness(fn: IrFunc, vblk: [int]) -> LiveInfo {
     cur_end = gi(ep, i, i);
     db = gi(vblk, i, 0);
     eb = gi(vblk, cur_end, db);
-    q_lo = if op == IR_BLOCK_PARAM then db else db + 1;
+    q_lo = if op == IR_BLOCK_PARAM || op == IR_PARAM then db else db + 1;
     loop_ext = seg_query_max(tree, nb, q_lo, eb);
     best_end = if loop_ext > cur_end then loop_ext else cur_end;
     ep' = if best_end > cur_end then si(ep, i, best_end) else ep;

@@ -23,6 +23,9 @@ import ir.{
   IR_PARAM,
   IR_POPCNT,
   IR_RODATA_LUT_LOAD,
+  IR_SAR,
+  IR_SHL,
+  IR_SHR,
   IR_STORE_I64,
   IR_TAIL_CALL,
   IR_TAIL_CALL_INDIRECT,
@@ -43,27 +46,25 @@ import ir.{
 
 import isa_tiers.{FEAT_BMI1, FEAT_LZCNT, FEAT_POPCNT, isa_has_features};
 
-/// State returned by one `#secret` taint propagation pass or phi-slice update.
-///
-/// ## Fields
-/// - [taint]: Updated per-instruction taint bit vector.
-/// - [changed]: `true` iff any vreg transitioned from `0` to `1`.
-struct PropStep { taint: [int], changed: bool }
-
-/// Marks instructions in `[bs, bs + bl)` with block index [b] and checks terminator placement.
+/// Marks instructions in `[bs, bs + bl)` with block index [b], checking terminators and param prefixes.
 local ir_fill_block(fn: IrFunc, vblk: [int], b: int, bs: int, bl: int) -> [int] | #invalidIr {
   res = loop k {
     initial .vm = vblk;
     initial .ok = true;
+    initial .seen_non_param = false;
     while k < bl && ok;
     idx = bs + k;
     op = gi(fn.ops, idx, -1);
     is_last = k + 1 == bl;
+    is_param = op == IR_PARAM || op == IR_BLOCK_PARAM;
     bad_t = is_last && !ir_is_term(op) || !is_last && ir_is_term(op);
-    if !ir_op_valid(op) || bad_t || op == IR_PARAM && b != 0 {
+    if !ir_op_valid(op) || bad_t || op == IR_PARAM && b != 0 || is_param && seen_non_param {
       ok' = false;
     } else {
       vm' = si(vm, idx, b);
+      if !is_param {
+        seen_non_param' = true;
+      };
     };
   };
   if res.ok then res.vm else #invalidIr
@@ -104,8 +105,8 @@ ir_build_block_map(fn: IrFunc) -> [int] | #invalidIr {
   }
 }
 
-/// Validates a `call_args[start .. start + len]` slice and tail-call register-arity limit.
-local ir_check_call_slice(fn: IrFunc, start: int, len: int, is_tail: bool) -> bool {
+/// Validates a `call_args[start .. start + len]` slice, def-before-use, and tail-call register limits.
+local ir_check_call_slice(fn: IrFunc, cur_i: int, start: int, len: int, is_tail: bool) -> bool {
   n = fn.ops.len;
   if start < 0 || len < 0 || start + len > fn.call_args.len { false } else {
     cs = loop k {
@@ -114,7 +115,7 @@ local ir_check_call_slice(fn: IrFunc, start: int, len: int, is_tail: bool) -> bo
       initial .xmms = 0;
       while k < len && ok;
       av = gi(fn.call_args, start + k, -1);
-      bad = av < 0 || av >= n || !ir_produces_val(gi(fn.ops, av, -1));
+      bad = av < 0 || av >= n || av >= cur_i || !ir_produces_val(gi(fn.ops, av, -1));
       is_f64 = !bad && gi(fn.types, av, TY_I64) == TY_F64;
       if bad {
         ok' = false;
@@ -126,7 +127,7 @@ local ir_check_call_slice(fn: IrFunc, start: int, len: int, is_tail: bool) -> bo
   }
 }
 
-/// Validates `IR_JMP` target block [tgt] and parallel phi edge slice `[start .. start + len)`.
+/// Validates `IR_JMP` target block [tgt] and distinct parallel phi edge slice `[start .. start + len)`.
 local ir_check_jmp_slice(fn: IrFunc, vblk: [int], tgt: int, start: int, len: int) -> bool {
   n = fn.ops.len;
   nb = fn.num_blocks;
@@ -138,20 +139,24 @@ local ir_check_jmp_slice(fn: IrFunc, vblk: [int], tgt: int, start: int, len: int
     || start + len > fn.phi_srcs.len { false } else {
     loop k {
       initial .ok = true;
+      initial .seen: Map(int, int) = Map();
       while k < len && ok;
       dv = gi(fn.phi_dsts, start + k, -1);
       sv = gi(fn.phi_srcs, start + k, -1);
       d_ok = dv >= 0 && dv < n && gi(fn.ops, dv, -1) == IR_BLOCK_PARAM && gi(vblk, dv, -1) == tgt;
       s_ok = sv >= 0 && sv < n && ir_produces_val(gi(fn.ops, sv, -1));
       ty_ok = (gi(fn.types, dv, 0) == TY_F64) == (gi(fn.types, sv, 0) == TY_F64);
-      if !d_ok || !s_ok || !ty_ok {
+      dup = (seen.get(dv) else #notFound -> 0) != 0;
+      if !d_ok || !s_ok || !ty_ok || dup {
         ok' = false;
+      } else {
+        seen' = seen.set(dv, 1);
       };
     }.ok
   }
 }
 
-/// Validates operands, call slices, phi edges, tail-call arity, and ISA feature gates.
+/// Validates operands, def-before-use, call slices, phi edges, tail-call arity, and ISA feature gates.
 local ir_check_operands(fn: IrFunc, vblk: [int]) -> bool {
   n = fn.ops.len;
   nb = fn.num_blocks;
@@ -169,6 +174,7 @@ local ir_check_operands(fn: IrFunc, vblk: [int]) -> bool {
     bad_a0 = ir_uses_a0(op) && (u0 < 0 || u0 >= n || !ir_produces_val(gi(fn.ops, u0, -1)));
     bad_a1 = ir_uses_a1(op) && (u1 < 0 || u1 >= n || !ir_produces_val(gi(fn.ops, u1, -1)));
     bad_a2 = ir_uses_a2(op) && (u2 < 0 || u2 >= n || !ir_produces_val(gi(fn.ops, u2, -1)));
+    bad_ord = ir_uses_a0(op) && u0 >= i || ir_uses_a1(op) && u1 >= i || ir_uses_a2(op) && u2 >= i;
     bad_wh = op == IR_WORD_HI && (u0 != i - 1 || gi(fn.ops, u0, -1) != IR_CALL_WORD);
     bad_cc = (op == IR_CMP || op == IR_FCMP) && (u2 < 0 || u2 > 15);
     bad_disp = (op == IR_LOAD_I64 || op == IR_STORE_I64) && !fits_i32(im);
@@ -177,12 +183,13 @@ local ir_check_operands(fn: IrFunc, vblk: [int]) -> bool {
       || op == IR_TZCNT && !isa_has_features(fn.host_features, FEAT_BMI1);
     bad_br = op == IR_BR_IF && (u1 < 0 || u1 >= nb || u2 < 0 || u2 >= nb);
     is_tail = op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT;
-    bad_ca = ir_uses_call_args(op) && !ir_check_call_slice(fn, u1, u2, is_tail);
+    bad_ca = ir_uses_call_args(op) && !ir_check_call_slice(fn, i, u1, u2, is_tail);
     bad_jmp = op == IR_JMP && !ir_check_jmp_slice(fn, vblk, u0, u1, u2);
     if bad_ty
       || bad_a0
       || bad_a1
       || bad_a2
+      || bad_ord
       || bad_wh
       || bad_cc
       || bad_disp
@@ -195,61 +202,104 @@ local ir_check_operands(fn: IrFunc, vblk: [int]) -> bool {
   }.ok
 }
 
-/// Propagates `#secret` taint across one `IR_JMP` phi slice `[ps .. ps + pl)`.
-local ir_prop_jmp_slice(fn: IrFunc, taint: [int], ps: int, pl: int) -> PropStep {
-  res = loop k {
-    initial .pt = taint;
-    initial .ch = false;
-    while k < pl;
-    dv = gi(fn.phi_dsts, ps + k, 0);
-    sv = gi(fn.phi_srcs, ps + k, 0);
-    if gi(pt, sv, 0) != 0 && gi(pt, dv, 0) == 0 {
-      pt' = si(pt, dv, 1);
-      ch' = true;
-    };
-  };
-  PropStep(taint: res.pt, changed: res.ch)
-}
-
-/// Performs one full linear sweep propagating `#secret` taint through all instructions and phis.
-local ir_prop_sweep(fn: IrFunc, taint: [int]) -> PropStep {
+/// Collects every `#secret` def-use edge `src -> dst` (operands, call args, and `IR_JMP` phi copies).
+local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
   n = fn.ops.len;
-  step = loop i {
-    initial .t = taint;
-    initial .ch = false;
+  res = loop i {
+    initial .es: [int] = [];
+    initial .ed: [int] = [];
     while i < n;
     op = gi(fn.ops, i, 0);
-    cur = gi(t, i, 0);
-    s0 = ir_uses_a0(op) && gi(t, gi(fn.a0, i, 0), 0) != 0;
-    s1 = ir_uses_a1(op) && gi(t, gi(fn.a1, i, 0), 0) != 0;
-    s2 = ir_uses_a2(op) && gi(t, gi(fn.a2, i, 0), 0) != 0;
-    if op == IR_JMP {
-      ps = ir_prop_jmp_slice(fn, t, gi(fn.a1, i, 0), gi(fn.a2, i, 0));
-      t' = ps.taint;
-      ch' = ch || ps.changed;
-    } else if cur == 0 && ir_produces_val(op) && (s0 || s1 || s2) {
-      t' = si(t, i, 1);
-      ch' = true;
+    pv = ir_produces_val(op);
+    s0 = pv && ir_uses_a0(op);
+    s1 = pv && ir_uses_a1(op);
+    s2 = pv && ir_uses_a2(op);
+    e0 = if s0 then es.push(gi(fn.a0, i, 0)) else es;
+    d0 = if s0 then ed.push(i) else ed;
+    e1 = if s1 then e0.push(gi(fn.a1, i, 0)) else e0;
+    d1 = if s1 then d0.push(i) else d0;
+    e2 = if s2 then e1.push(gi(fn.a2, i, 0)) else e1;
+    d2 = if s2 then d1.push(i) else d1;
+    is_phi = op == IR_JMP;
+    ln = if is_phi || pv && ir_uses_call_args(op) then gi(fn.a2, i, 0) else 0;
+    base = gi(fn.a1, i, 0);
+    inner = loop k {
+      initial .xs = e2;
+      initial .xd = d2;
+      while k < ln;
+      xs' = xs.push(if is_phi then gi(fn.phi_srcs, base + k, 0) else gi(fn.call_args, base + k, 0));
+      xd' = xd.push(if is_phi then gi(fn.phi_dsts, base + k, 0) else i);
     };
+    es' = inner.xs;
+    ed' = inner.xd;
   };
-  PropStep(taint: step.t, changed: step.ch)
+  (res.es, res.ed)
 }
 
-/// Propagates `#secret` taint across value edges and `IR_JMP` phi edges in linear `O(N)` sweeps.
+/// Propagates `#secret` taint to a fixpoint in exact `O(N + E)` via a CSR def-use worklist (no pass cap).
 ///
 /// ## Params
 /// - [fn]: Validated `IrFunc`.
 ///
 /// ## Returns
 /// Taint bit vector (`0` public, `1` `#secret`) of length `fn.ops.len`.
-ir_propagate_secret(fn: IrFunc) -> [int] = loop pass {
-  initial .taint = fn.secret;
-  initial .changed = true;
-  while pass < 4 && changed;
-  ps = ir_prop_sweep(fn, taint);
-  taint' = ps.taint;
-  changed' = ps.changed;
-}.taint;
+ir_propagate_secret(fn: IrFunc) -> [int] {
+  n = fn.ops.len;
+  es, ed = ir_secret_edges(fn);
+  cnt = loop e {
+    initial .c = fill_ints(n + 1, 0);
+    while e < es.len;
+    sv = gi(es, e, -1);
+    if sv >= 0 && sv < n {
+      c' = si(c, sv + 1, gi(c, sv + 1, 0) + 1);
+    };
+  }.c;
+  offs = loop v {
+    initial .o = cnt;
+    while v < n;
+    o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+  }.o;
+  csr = loop e {
+    initial .t = fill_ints(es.len, -1);
+    initial .cur = offs;
+    while e < es.len;
+    sv = gi(es, e, -1);
+    if sv >= 0 && sv < n {
+      pos = gi(cur, sv, 0);
+      t' = si(t, pos, gi(ed, e, -1));
+      cur' = si(cur, sv, pos + 1);
+    };
+  }.t;
+  seeds = loop v {
+    initial .q: [int] = [];
+    while v < n;
+    if gi(fn.secret, v, 0) != 0 {
+      q' = q.push(v);
+    };
+  }.q;
+  loop {
+    initial .taint = fill_ints(n, 0);
+    initial q = seeds;
+    initial head = 0;
+    while head < q.len;
+    u = gi(q, head, 0);
+    head' = head + 1;
+    if gi(taint, u, 1) == 0 {
+      lo = gi(offs, u, 0);
+      hi = gi(offs, u + 1, lo);
+      pushed = loop k {
+        initial .qq = q;
+        while lo + k < hi;
+        w = gi(csr, lo + k, -1);
+        if w >= 0 && w < n && gi(taint, w, 1) == 0 {
+          qq' = qq.push(w);
+        };
+      }.qq;
+      taint' = si(taint, u, 1);
+      q' = pushed;
+    };
+  }.taint
+}
 
 /// Validates strict `@cryptosafe` DOIT & cache/branch-oblivious rules against propagated [taint].
 local ir_check_cryptosafe(fn: IrFunc, taint: [int]) -> bool {
@@ -262,11 +312,13 @@ local ir_check_cryptosafe(fn: IrFunc, taint: [int]) -> bool {
     t1 = ir_uses_a1(op) && gi(taint, gi(fn.a1, i, 0), 0) != 0;
     t2 = ir_uses_a2(op) && gi(taint, gi(fn.a2, i, 0), 0) != 0;
     bad_div = op == IR_DIV || op == IR_MOD;
+    bad_bit = op == IR_POPCNT || op == IR_LZCNT || op == IR_TZCNT;
+    bad_sh = (op == IR_SHL || op == IR_SAR || op == IR_SHR) && t1;
     bad_br = op == IR_BR_IF && t0;
     bad_mem = (op == IR_LOAD_I64 || op == IR_STORE_I64 || op == IR_RODATA_LUT_LOAD) && t0;
     bad_fp = op >= IR_FADD && op <= IR_FMA && (t0 || t1 || t2);
     bad_ind = (op == IR_CALL_INDIRECT || op == IR_TAIL_CALL_INDIRECT) && t0;
-    if bad_div || bad_br || bad_mem || bad_fp || bad_ind {
+    if bad_div || bad_bit || bad_sh || bad_br || bad_mem || bad_fp || bad_ind {
       ok' = false;
     };
   }.ok

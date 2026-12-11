@@ -200,6 +200,10 @@ local lower_fcmp(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, cc: int
       inst_rr(OP_MOVZX_R64_R8, REG_RCX, REG_RCX),
     );
     store_gpr(emit1(b4, inst_rr(OP_AND_RR, REG_RAX, REG_RCX)), ra, i, REG_RAX)
+  } else if cc == CC_P || cc == CC_NP {
+    b2 = emit1(b1, inst_rr(OP_UCOMISD, 14, 15));
+    b3 = emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, cc, 0, 0));
+    store_gpr(emit1(b3, inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RAX)), ra, i, REG_RAX)
   } else {
     b2 = emit1(b1, inst_rr(OP_UCOMISD, 14, 15));
     b3 = emit1(

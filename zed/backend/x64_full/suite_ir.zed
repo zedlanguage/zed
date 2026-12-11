@@ -115,7 +115,7 @@ ir_fact() -> IrFunc = IrFunc(
   phi_srcs: [1, 1, 7, 8],
 );
 
-/// `zed_fib(n)`: cyclic `Theta` swap `(a, b, k) <- (b, a+b, k-1)` testing parallel-copy cycles.
+/// `zed_fib(n)`: iterative `Theta` loop `(a, b, k) <- (b, a+b, k-1)` via block-parameter phi chain.
 ///
 /// ## Returns
 /// Low-ZIR `IrFunc` for iterative Fibonacci.

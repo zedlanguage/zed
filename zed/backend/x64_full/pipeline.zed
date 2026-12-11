@@ -121,7 +121,13 @@ compile_and_verify_fn(
 
 /// Builds a synthetic `n`-block CFG (`n >= 4`) with block-parameter phi moves and ALU ops for `O(n log n)`
 /// regalloc + lowering + `mop_verify` + ELF64 PMU scaling benchmarks.
-local build_scaling_cfg(n_blocks: int) -> IrFunc {
+///
+/// ## Params
+/// - [n_blocks]: Basic block count (`>= 4`).
+///
+/// ## Returns
+/// Populated multi-block `IrFunc` fixture for pre-built benchmark harnesses.
+build_scaling_cfg(n_blocks: int) -> IrFunc {
   nb = if n_blocks < 4 then 4 else n_blocks;
   st = loop b {
     initial .bs: [int] = [];
@@ -194,6 +200,41 @@ local build_scaling_cfg(n_blocks: int) -> IrFunc {
   )
 }
 
+/// Compiles, verifies, and emits an ELF64 `.o` from pre-built [fn] (`O(n log n)`, zero setup noise).
+///
+/// ## Params
+/// - [fn]: Pre-built `IrFunc` from [build_scaling_cfg].
+///
+/// ## Returns
+/// Emitted ELF64 `.o` byte length on full verification, or negative error code on failure.
+compile_cfg_to_elf_len(fn: IrFunc) -> int = match compile_and_verify_fn(fn, 5, 4, 13, 0, 0) {
+  #invalidIr -> -1,
+  #cryptoViolation -> -2,
+  #decodeError -> -3,
+  #isaViolation -> -4,
+  #meetsViolation -> -5,
+  #ctViolation -> -6,
+  cert -> {
+    comp = compose_units([cert.unit]);
+    inp = Elf64Input(
+      code: comp.code,
+      rodata: [],
+      fn_offs: comp.fn_offs,
+      fn_lens: comp.fn_lens,
+      fn_names: ["zed_scale_fn"],
+      ext_names: [],
+      ro_sym_names: [],
+      ro_sym_offs: [],
+      ro_sym_lens: [],
+      reloc_offs: comp.reloc_offs,
+      reloc_kinds: comp.reloc_kinds,
+      reloc_syms: comp.reloc_syms,
+      reloc_addends: comp.reloc_addends,
+    );
+    match elf64_emit_object(inp) { #elfError -> -7, elf -> elf.len }
+  },
+};
+
 /// Runs `O(n log n)` CFG regalloc + lowering + `mop_verify` + ELF64 `.o` emission over [n] blocks.
 ///
 /// ## Params
@@ -201,36 +242,7 @@ local build_scaling_cfg(n_blocks: int) -> IrFunc {
 ///
 /// ## Returns
 /// Emitted ELF64 `.o` byte length on full verification, or negative error code on failure.
-bench_cfg_compile_elf(n: int) -> int {
-  fn = build_scaling_cfg(n);
-  match compile_and_verify_fn(fn, 5, 4, 13, 0, 0) {
-    #invalidIr -> -1,
-    #cryptoViolation -> -2,
-    #decodeError -> -3,
-    #isaViolation -> -4,
-    #meetsViolation -> -5,
-    #ctViolation -> -6,
-    cert -> {
-      comp = compose_units([cert.unit]);
-      inp = Elf64Input(
-        code: comp.code,
-        rodata: [],
-        fn_offs: comp.fn_offs,
-        fn_lens: comp.fn_lens,
-        fn_names: ["zed_scale_fn"],
-        ext_names: [],
-        ro_sym_names: [],
-        ro_sym_offs: [],
-        ro_sym_lens: [],
-        reloc_offs: comp.reloc_offs,
-        reloc_kinds: comp.reloc_kinds,
-        reloc_syms: comp.reloc_syms,
-        reloc_addends: comp.reloc_addends,
-      );
-      match elf64_emit_object(inp) { #elfError -> -7, elf -> elf.len }
-    },
-  }
-}
+bench_cfg_compile_elf(n: int) -> int = compile_cfg_to_elf_len(build_scaling_cfg(n));
 
 // --- 3. Self-Check Entrypoint (4-Way Differential Parity Target) ---
 

@@ -765,13 +765,37 @@ main() -> int = run_fail_closed();
     let cs_start = disasm
         .find("<zed_crypto_select>:")
         .ok_or("missing zed_crypto_select")?;
-    let cs_asm = &disasm[cs_start..];
+    let cs_rest = &disasm[cs_start..];
+    let cs_asm = cs_rest[1..]
+        .find("\n00000000")
+        .map_or(cs_rest, |end| &cs_rest[..end + 1]);
     assert!(
         cs_asm.contains("cmovne") && cs_asm.contains("QWORD PTR [rbp-") && cs_asm.contains("xor")
     );
     for bad in [
-        "\tje ", "\tjne ", "\tjz ", "\tjnz ", "\tjl ", "\tjg ", "\tjle ", "\tjge ", "\tidiv ",
+        "\tje ",
+        "\tjne ",
+        "\tjz ",
+        "\tjnz ",
+        "\tjl ",
+        "\tjg ",
+        "\tjle ",
+        "\tjge ",
+        "\tjb ",
+        "\tjae ",
+        "\tja ",
+        "\tjbe ",
+        "\tjs ",
+        "\tjns ",
+        "\tjo ",
+        "\tjno ",
+        "\tjp ",
+        "\tjnp ",
+        "\tidiv ",
         "\tdiv ",
+        "\tpopcnt ",
+        "\tlzcnt ",
+        "\ttzcnt ",
     ] {
         assert!(
             !cs_asm.contains(bad),
@@ -809,6 +833,399 @@ main() -> int = run_fail_closed();
         eprintln!(
             "[x64_full] native x86-64 hardware execution via {tag}: PURE_ZED_X64_FULL_HW_OK!"
         );
+    }
+    Ok(())
+}
+
+const CR1_HW_HARNESS: &str = r#"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+
+extern int64_t zed_dowhile_keep(int64_t x, int64_t *buf);
+extern int64_t zed_swap_cycle_reg(int64_t a, int64_t b, int64_t k);
+extern int64_t zed_swap_cycle_spill(int64_t a, int64_t b, int64_t k);
+extern int64_t zed_fcmp_ordered(double a, double b);
+
+int main(void) {
+    int64_t buf[2] = { 5, 0 };
+    if (zed_dowhile_keep(42, buf) != 210 || buf[0] != 0 || buf[1] != 210) return 1;
+    if (zed_swap_cycle_reg(10, 3, 0) != 7 || zed_swap_cycle_reg(10, 3, 1) != -7) return 2;
+    if (zed_swap_cycle_reg(10, 3, 2) != 7 || zed_swap_cycle_reg(10, 3, 5) != -7) return 3;
+    if (zed_swap_cycle_spill(10, 3, 0) != 7 || zed_swap_cycle_spill(10, 3, 1) != -7) return 4;
+    if (zed_swap_cycle_spill(10, 3, 2) != 7 || zed_swap_cycle_spill(10, 3, 5) != -7) return 5;
+    if (zed_fcmp_ordered(1.0, 1.0) != 1 || zed_fcmp_ordered(NAN, 1.0) != 0) return 6;
+    puts("PURE_ZED_X64_CR1_HW_OK");
+    return 0;
+}
+"#;
+
+#[test]
+fn x64_full_cr1_adversarial_ct_ir_liveness_and_live_hw_regressions() -> TestRes {
+    let driver = r#"
+import decode.{decode_inst};
+import elf64.{Elf64Input, compose_units, elf64_emit_object};
+import encode.{encode_inst_into};
+import inst.{
+  CC_E, CC_G, CC_NP, OP_ADD_RR, OP_CALL_REL32, OP_CMOVCC, OP_JMP_REG, OP_JMP_REL32, OP_LOAD_MEM,
+  OP_LZCNT, OP_MOV_RI32, OP_MOV_RR, OP_NEG_R, OP_PCLMULQDQ, OP_POPCNT, OP_POP_R, OP_PSHUFB,
+  OP_PUSH_R, OP_RET, OP_SETCC, OP_SHL_CL, OP_STORE_MEM, OP_STORE_ZERO_MEM, OP_TEST_RR, OP_TZCNT,
+  OP_XOR_RR, REG_R11, REG_R14, REG_RAX, REG_RBP, REG_RCX, REG_RDI, REG_RSP, X64Inst, inst_mem,
+  inst_ri, inst_rr, inst_zero, mk_inst,
+};
+import ir.{
+  IR_ADD, IR_BLOCK_PARAM, IR_BR_IF, IR_CMP, IR_CONST_I64, IR_FCMP, IR_JMP, IR_LOAD_I64, IR_PARAM,
+  IR_POPCNT, IR_RET, IR_SHL, IR_STORE_I64, IR_SUB, IrFunc, TY_F64, TY_I64,
+};
+import ir_validate.{ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import lower.{UnitImage};
+import mop_verify.{verify_machine_code};
+import par_copy.{emit1};
+import pipeline.{compile_and_verify_fn, compile_ir_func};
+
+local enc_seq(xs: [X64Inst]) -> [int] = loop i {
+  initial .b: [int] = [];
+  while i < xs.len;
+  ins = xs[i] else #outOfBounds -> inst_zero(OP_RET);
+  b' = encode_inst_into(b, ins) else #invalidInst -> b.push(6);
+}.b;
+
+local ct_code(
+  xs: [X64Inst],
+  rels: [int],
+  feats: int,
+  cs: bool,
+  sg: int,
+  sx: int,
+) -> int = match verify_machine_code(enc_seq(xs), rels, feats, cs, sg, sx) {
+  #decodeError -> 1,
+  #isaViolation -> 2,
+  #meetsViolation -> 3,
+  #ctViolation -> 4,
+  _ -> 0,
+};
+
+// Verifies ALL 9 adversarial CT probes (A..I), variable shift, C1-14 non-DOIT popcnt/lzcnt/tzcnt,
+// call return conservative taint, and valid positive controls (returns 18 on 100% pass).
+check_ct_probes() -> int {
+  p0 = [mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0), inst_rr(OP_MOV_RR, REG_RBP, REG_RSP)];
+  ep = [mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0), inst_zero(OP_RET)];
+  // A: direct secret load -> 4
+  pa = ct_code([inst_mem(OP_LOAD_MEM, REG_RAX, REG_RDI, 0), inst_zero(OP_RET)], [], TIER_V3_PLUS_MASK, true, 128, 0);
+  // B: spill reload taint laundering -> 4
+  pb = ct_code(
+    p0.concat([
+      inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RBP, -8),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RAX, 0),
+      inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, -8),
+    ]).concat(ep),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // C: intra-fn jmp skipping xor clear -> 4
+  pc = ct_code(
+    [
+      mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 3, 0),
+      inst_rr(OP_XOR_RR, REG_RDI, REG_RDI),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RDI, 0),
+      inst_zero(OP_RET),
+    ],
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // D: MOP_OPAQUE (pclmulqdq -> pshufb control) taint propagation -> 4; public ctrl -> 0
+  pd = ct_code(
+    [mk_inst(OP_PCLMULQDQ, 2, 1, 0, 0, 0, 0, 0), inst_rr(OP_PSHUFB, 3, 2), inst_zero(OP_RET)],
+    [], TIER_V3_PLUS_MASK, true, 0, 2,
+  );
+  pd_ok = ct_code(
+    [mk_inst(OP_PCLMULQDQ, 2, 4, 0, 0, 0, 0, 0), inst_rr(OP_PSHUFB, 3, 2), inst_zero(OP_RET)],
+    [], TIER_V3_PLUS_MASK, true, 0, 2,
+  );
+  // E: ALU flag taint -> cmove -> load -> 4
+  pe = ct_code(
+    [
+      inst_ri(OP_MOV_RI32, REG_RAX, 0),
+      inst_ri(OP_MOV_RI32, REG_RCX, 4096),
+      inst_rr(OP_ADD_RR, REG_RDI, REG_RDI),
+      mk_inst(OP_CMOVCC, REG_RAX, REG_RCX, 0, 0, CC_E, 0, 0),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RAX, 0),
+      inst_zero(OP_RET),
+    ],
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // F: push/pop taint laundering -> 4
+  pf = ct_code(
+    [
+      mk_inst(OP_PUSH_R, 0, REG_RDI, 0, 0, 0, 0, 0),
+      mk_inst(OP_POP_R, REG_RAX, 0, 0, 0, 0, 0, 0),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_RAX, 0),
+      inst_zero(OP_RET),
+    ],
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // G: neg r14 taint erasure -> 4
+  pg = ct_code(
+    [
+      inst_rr(OP_MOV_RR, REG_R14, REG_RDI),
+      mk_inst(OP_NEG_R, REG_R14, 0, 0, 0, 0, 0, 0),
+      inst_mem(OP_LOAD_MEM, REG_RAX, REG_R14, 0),
+      inst_zero(OP_RET),
+    ],
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // H: setcc partial-byte taint erasure -> 4
+  ph = ct_code(
+    [
+      inst_rr(OP_MOV_RR, REG_RAX, REG_RDI),
+      inst_rr(OP_TEST_RR, REG_RCX, REG_RCX),
+      mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, CC_E, 0, 0),
+      inst_mem(OP_LOAD_MEM, REG_RCX, REG_RAX, 0),
+      inst_zero(OP_RET),
+    ],
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  // I: skipped spill wipe -> 4; valid wipe -> 0; dirty tail jmp r11 / rel32 -> 4
+  pi1 = ct_code(
+    p0.concat([
+      inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+      mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 8, 0),
+      inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, -8),
+    ]).concat(ep),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  pi_ok = ct_code(
+    p0.concat([
+      inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+      inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, -8),
+    ]).concat(ep),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  pi_tail_reg = ct_code(
+    p0.concat([
+      inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+      mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+      mk_inst(OP_JMP_REG, 0, REG_R11, 0, 0, 0, 0, 0),
+    ]),
+    [], TIER_V3_PLUS_MASK, true, 128, 0,
+  );
+  pi_tail_rel_code = p0.concat([
+    inst_mem(OP_STORE_MEM, REG_RBP, REG_RDI, -8),
+    mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+    mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0),
+  ]);
+  pi_tail_rel_bytes = enc_seq(pi_tail_rel_code);
+  pi_tail_rel = match verify_machine_code(
+    pi_tail_rel_bytes, [pi_tail_rel_bytes.len - 4], TIER_V3_PLUS_MASK, true, 128, 0,
+  ) { #ctViolation -> 4, _ -> 0 };
+  // J: secret shift count rcx -> 4; public rcx + secret rax -> 0
+  pj_bad = ct_code([mk_inst(OP_SHL_CL, REG_RAX, 0, 0, 0, 0, 0, 0), inst_zero(OP_RET)], [], TIER_V3_PLUS_MASK, true, 2, 0);
+  pj_ok = ct_code([mk_inst(OP_SHL_CL, REG_RAX, 0, 0, 0, 0, 0, 0), inst_zero(OP_RET)], [], TIER_V3_PLUS_MASK, true, 1, 0);
+  // K (C1-14): POPCNT/LZCNT/TZCNT rejected in @cryptosafe even on public regs, allowed in non-@cryptosafe
+  pk_pop = ct_code([inst_rr(OP_POPCNT, REG_RAX, REG_RCX), inst_zero(OP_RET)], [], TIER_V3_PLUS_MASK, true, 0, 0);
+  pk_lz = ct_code([inst_rr(OP_LZCNT, REG_RAX, REG_RCX), inst_zero(OP_RET)], [], TIER_V3_PLUS_MASK, true, 0, 0);
+  pk_tz = ct_code([inst_rr(OP_TZCNT, REG_RAX, REG_RCX), inst_zero(OP_RET)], [], TIER_V3_PLUS_MASK, true, 0, 0);
+  pk_noncs = ct_code([inst_rr(OP_POPCNT, REG_RAX, REG_RCX), inst_zero(OP_RET)], [], TIER_V3_PLUS_MASK, false, 0, 0);
+  // L: call return conservatively taints rax -> load from [rax] fails closed
+  pl_seq = p0.concat([
+    mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0),
+    inst_mem(OP_LOAD_MEM, REG_RCX, REG_RAX, 0),
+  ]).concat(ep);
+  pl_bytes = enc_seq(pl_seq);
+  pl = match verify_machine_code(pl_bytes, [5], TIER_V3_PLUS_MASK, true, 0, 0) { #ctViolation -> 4, _ -> 0 };
+
+  (if pa == 4 then 1 else 0) + (if pb == 4 then 1 else 0) + (if pc == 4 then 1 else 0)
+    + (if pd == 4 && pd_ok == 0 then 1 else 0) + (if pe == 4 then 1 else 0) + (if pf == 4 then 1 else 0)
+    + (if pg == 4 then 1 else 0) + (if ph == 4 then 1 else 0) + (if pi1 == 4 && pi_ok == 0 then 1 else 0)
+    + (if pi_tail_reg == 4 && pi_tail_rel == 4 then 1 else 0) + (if pj_bad == 4 && pj_ok == 0 then 1 else 0)
+    + (if pk_pop == 4 && pk_lz == 4 && pk_tz == 4 && pk_noncs == 0 then 1 else 0) + (if pl == 4 then 1 else 0)
+}
+
+// Verifies 8-hop backward phi chain, secret IR_SHL, IR_POPCNT in @cryptosafe, def-before-use,
+// duplicate phi_dsts, non-prefix IR_PARAM, emit1 fail-closed 0x06, and out-of-range decode bytes.
+check_ir_and_enc_regressions() -> int {
+  // 8-hop backward phi chain: B0 -> B8 -> B7 -> B6 -> B5 -> B4 -> B3 -> B2 -> B1(br_if secret)
+  phi8 = IrFunc(
+    cryptosafe: true, host_features: TIER_V3_PLUS_MASK, num_blocks: 10,
+    block_start: [0, 2, 4, 6, 8, 10, 12, 14, 16, 18],
+    block_len: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+    ops: [
+      IR_PARAM, IR_JMP, IR_BLOCK_PARAM, IR_BR_IF, IR_BLOCK_PARAM, IR_JMP, IR_BLOCK_PARAM, IR_JMP,
+      IR_BLOCK_PARAM, IR_JMP, IR_BLOCK_PARAM, IR_JMP, IR_BLOCK_PARAM, IR_JMP, IR_BLOCK_PARAM, IR_JMP,
+      IR_BLOCK_PARAM, IR_JMP, IR_CONST_I64, IR_RET,
+    ],
+    types: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    a0: [0, 8, 0, 2, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 18],
+    a1: [0, 0, 0, 9, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 0],
+    a2: [0, 1, 0, 9, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0],
+    imm: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+    secret: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    call_args: [], phi_dsts: [16, 2, 4, 6, 8, 10, 12, 14], phi_srcs: [0, 4, 6, 8, 10, 12, 14, 16],
+  );
+  r_phi8 = match compile_ir_func(phi8, 5, 4, 13) { #cryptoViolation -> 1, _ -> 0 };
+  // Secret shift count & non-DOIT IR_POPCNT in @cryptosafe
+  sh_fn = IrFunc(
+    cryptosafe: true, host_features: TIER_V3_PLUS_MASK, num_blocks: 1, block_start: [0], block_len: [4],
+    ops: [IR_PARAM, IR_PARAM, IR_SHL, IR_RET], types: [0, 0, 0, 0],
+    a0: [0, 0, 0, 2], a1: [0, 0, 1, 0], a2: [0, 0, 0, 0], imm: [0, 1, 0, 0], secret: [0, 1, 0, 0],
+    call_args: [], phi_dsts: [], phi_srcs: [],
+  );
+  r_sh = match ir_validate(sh_fn) { #cryptoViolation -> 1, _ -> 0 };
+  pop_fn = IrFunc(
+    cryptosafe: true, host_features: TIER_V3_PLUS_MASK, num_blocks: 1, block_start: [0], block_len: [3],
+    ops: [IR_PARAM, IR_POPCNT, IR_RET], types: [0, 0, 0],
+    a0: [0, 0, 1], a1: [0, 0, 0], a2: [0, 0, 0], imm: [0, 0, 0], secret: [0, 0, 0],
+    call_args: [], phi_dsts: [], phi_srcs: [],
+  );
+  r_pop = match ir_validate(pop_fn) { #cryptoViolation -> 1, _ -> 0 };
+  // Non-phi def-before-use, duplicate phi_dsts, non-prefix IR_PARAM
+  ubd_fn = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 1, block_start: [0], block_len: [3],
+    ops: [IR_ADD, IR_CONST_I64, IR_RET], types: [0, 0, 0],
+    a0: [1, 0, 0], a1: [1, 0, 0], a2: [0, 0, 0], imm: [0, 5, 0], secret: [0, 0, 0],
+    call_args: [], phi_dsts: [], phi_srcs: [],
+  );
+  r_ubd = match ir_validate(ubd_fn) { #invalidIr -> 1, _ -> 0 };
+  dup_phi = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 2, block_start: [0, 2], block_len: [2, 2],
+    ops: [IR_CONST_I64, IR_JMP, IR_BLOCK_PARAM, IR_RET], types: [0, 0, 0, 0],
+    a0: [0, 1, 0, 2], a1: [0, 0, 0, 0], a2: [0, 2, 0, 0], imm: [1, 0, 0, 0], secret: [0, 0, 0, 0],
+    call_args: [], phi_dsts: [2, 2], phi_srcs: [0, 0],
+  );
+  r_dup = match ir_validate(dup_phi) { #invalidIr -> 1, _ -> 0 };
+  mid_par = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 1, block_start: [0], block_len: [3],
+    ops: [IR_CONST_I64, IR_PARAM, IR_RET], types: [0, 0, 0],
+    a0: [0, 0, 1], a1: [0, 0, 0], a2: [0, 0, 0], imm: [99, 0, 0], secret: [0, 0, 0],
+    call_args: [], phi_dsts: [], phi_srcs: [],
+  );
+  r_par = match ir_validate(mid_par) { #invalidIr -> 1, _ -> 0 };
+  // emit1 fail-closed 0x06 -> #decodeError; out-of-range VEX/imm32 byte -> #decodeError
+  bad_emit = emit1([], inst_rr(OP_MOV_RR, 99, 0));
+  r_emit = match verify_machine_code(bad_emit, [], TIER_BASELINE_MASK, false, 0, 0) { #decodeError -> 1, _ -> 0 };
+  r_oob = match decode_inst([197, 256 + 249, 87, 195], 0) { #decodeError -> 1, _ -> 0 };
+  r_phi8 + r_sh + r_pop + r_ubd + r_dup + r_par + r_emit + r_oob
+}
+
+local unwrap_u(fn: IrFunc, mc: int, mclr: int) -> UnitImage = match compile_and_verify_fn(fn, mc, mclr, 13, 0, 0) {
+  #invalidIr -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
+  #cryptoViolation -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
+  #decodeError -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
+  #isaViolation -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
+  #meetsViolation -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
+  #ctViolation -> UnitImage(code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [], callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0),
+  c -> c.unit,
+};
+
+// Emits ELF64 containing do-while IR_BR_IF loop, reg+spill 2-cycle swaps, and CC_NP fcmp.
+emit_cr1_hw_elf() -> [int] {
+  dowhile = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 3,
+    block_start: [0, 5, 19], block_len: [5, 14, 2],
+    ops: [
+      IR_PARAM, IR_PARAM, IR_CONST_I64, IR_CONST_I64, IR_JMP,
+      IR_LOAD_I64, IR_LOAD_I64, IR_ADD, IR_STORE_I64, IR_SUB, IR_STORE_I64,
+      IR_ADD, IR_ADD, IR_ADD, IR_ADD, IR_ADD, IR_ADD, IR_CMP, IR_BR_IF,
+      IR_LOAD_I64, IR_RET,
+    ],
+    types: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    a0: [0, 0, 0, 0, 1, 1, 1, 6, 1, 5, 1, 9, 11, 12, 13, 14, 15, 9, 17, 1, 19],
+    a1: [0, 0, 0, 0, 0, 0, 0, 0, 7, 2, 9, 2, 2, 2, 2, 2, 2, 3, 1, 0, 0],
+    a2: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, CC_G, 2, 0, 0],
+    imm: [0, 1, 1, 0, 0, 0, 8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0],
+    secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    call_args: [], phi_dsts: [], phi_srcs: [],
+  );
+  swap_cyc = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 4,
+    block_start: [0, 6, 11, 13], block_len: [6, 5, 2, 2],
+    ops: [
+      IR_PARAM, IR_PARAM, IR_PARAM, IR_CONST_I64, IR_CONST_I64, IR_JMP,
+      IR_BLOCK_PARAM, IR_BLOCK_PARAM, IR_BLOCK_PARAM, IR_CMP, IR_BR_IF,
+      IR_SUB, IR_JMP, IR_SUB, IR_RET,
+    ],
+    types: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    a0: [0, 0, 0, 0, 0, 1, 0, 0, 0, 8, 9, 8, 1, 6, 13],
+    a1: [0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 4, 3, 7, 0],
+    a2: [0, 0, 0, 0, 0, 3, 0, 0, 0, CC_G, 3, 0, 3, 0, 0],
+    imm: [0, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    call_args: [], phi_dsts: [6, 7, 8, 6, 7, 8], phi_srcs: [0, 1, 2, 7, 6, 11],
+  );
+  fcmp_np = IrFunc(
+    cryptosafe: false, host_features: TIER_BASELINE_MASK, num_blocks: 1,
+    block_start: [0], block_len: [4],
+    ops: [IR_PARAM, IR_PARAM, IR_FCMP, IR_RET],
+    types: [TY_F64, TY_F64, TY_I64, TY_I64],
+    a0: [0, 0, 0, 2], a1: [0, 0, 1, 0], a2: [0, 0, CC_NP, 0], imm: [0, 1, 0, 0],
+    secret: [0, 0, 0, 0], call_args: [], phi_dsts: [], phi_srcs: [],
+  );
+  u0 = unwrap_u(dowhile, 0, 2);
+  u1 = unwrap_u(swap_cyc, 5, 4);
+  u2 = unwrap_u(swap_cyc, 0, 0);
+  u3 = unwrap_u(fcmp_np, 5, 4);
+  comp = compose_units([u0, u1, u2, u3]);
+  inp = Elf64Input(
+    code: comp.code, rodata: [], fn_offs: comp.fn_offs, fn_lens: comp.fn_lens,
+    fn_names: ["zed_dowhile_keep", "zed_swap_cycle_reg", "zed_swap_cycle_spill", "zed_fcmp_ordered"],
+    ext_names: [], ro_sym_names: [], ro_sym_offs: [], ro_sym_lens: [],
+    reloc_offs: comp.reloc_offs, reloc_kinds: comp.reloc_kinds,
+    reloc_syms: comp.reloc_syms, reloc_addends: comp.reloc_addends,
+  );
+  elf64_emit_object(inp) else #elfError -> []
+}
+
+main() -> int = check_ct_probes() * 100 + check_ir_and_enc_regressions();
+"#;
+    let (_tmp_ws, entry) = stage_with_driver("cr1_regressions", driver)?;
+    let (_linked, unit) = link_and_compile_dot("cr1_regressions", &entry)?;
+    let jit = compile_unit_jit(&unit)?;
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+
+    assert_eq!(
+        call_jit_int(&jit, &unit, &mut ctx, "check_ct_probes", &[])?,
+        13,
+        "all 9 CT probes + tail-wipe + shift-cnt + C1-14 popcnt/lzcnt/tzcnt + call-taint must pass"
+    );
+    assert_eq!(
+        call_jit_int(&jit, &unit, &mut ctx, "check_ir_and_enc_regressions", &[])?,
+        8,
+        "all 8 IR/encoder/decoder CR1 regressions must fail closed"
+    );
+
+    let elf_bytes = call_jit_bytes(&jit, &unit, &mut ctx, "emit_cr1_hw_elf", &[])?;
+    assert!(elf_bytes.len() > 256 && &elf_bytes[0..4] == b"\x7fELF");
+    let tmp = TempDirGuard::new("cr1_hw")?;
+    let obj_path = tmp.path().join("cr1_hw.o");
+    let c_path = tmp.path().join("cr1_harness.c");
+    fs::write(&obj_path, &elf_bytes)?;
+    fs::write(&c_path, CR1_HW_HARNESS)?;
+    for (tag, extra) in [("gnu_ld", &[][..]), ("lld", &["-fuse-ld=lld"][..])] {
+        let exe_path = tmp.path().join(format!("run_cr1_hw_{tag}"));
+        let cc = Command::new("/usr/bin/cc")
+            .args(["-O2", "-no-pie"])
+            .args(extra)
+            .arg(&c_path)
+            .arg(&obj_path)
+            .args(["-lm", "-o"])
+            .arg(&exe_path)
+            .output()?;
+        assert!(
+            cc.status.success(),
+            "cc ({tag}) failed: {}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&exe_path).output()?;
+        assert!(
+            run.status.success(),
+            "CR1 hw run ({tag}) failed: {:?}",
+            run.status
+        );
+        assert_eq!(
+            String::from_utf8(run.stdout)?.trim(),
+            "PURE_ZED_X64_CR1_HW_OK"
+        );
+        eprintln!("[x64_full] CR1 live x86-64 hw regression via {tag}: PURE_ZED_X64_CR1_HW_OK!");
     }
     Ok(())
 }

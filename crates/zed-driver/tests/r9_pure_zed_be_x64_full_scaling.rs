@@ -208,28 +208,109 @@ fn assert_report(
     Ok(())
 }
 
+struct PrebuiltFixture {
+    ctx: RefCell<RtContext>,
+    val: Option<OwnedWord>,
+    arg_n: OwnedWord,
+    base_live: u64,
+}
+
+impl PrebuiltFixture {
+    fn build(jit: &JitModule, build_sym: SymId, args: &[OwnedWord], n: usize) -> Self {
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let refs: Vec<&OwnedWord> = args.iter().collect();
+        let res = jit.call_by_name_owned(build_sym, &mut ctx, &refs);
+        assert!(res.is_ok(), "JIT fixture builder failed");
+        let val = res.ok();
+        let base_live = ctx.heap.live_objects();
+        Self {
+            ctx: RefCell::new(ctx),
+            val,
+            arg_n: OwnedWord::int(n as i64),
+            base_live,
+        }
+    }
+}
+
+impl Drop for PrebuiltFixture {
+    fn drop(&mut self) {
+        if let Some(v) = self.val.take() {
+            let mut ctx = self.ctx.borrow_mut();
+            let _ = ctx.heap.release(v);
+        }
+    }
+}
+
+fn invoke_prebuilt(
+    jit: &JitModule,
+    sym: SymId,
+    fx: &PrebuiltFixture,
+    pass_n: bool,
+    min_val: i64,
+) -> u64 {
+    let mut ctx = fx.ctx.borrow_mut();
+    assert!(fx.val.is_some(), "missing prebuilt fixture value");
+    let Some(ref prebuilt) = fx.val else {
+        return u64::MAX;
+    };
+    let res = if pass_n {
+        let refs = [prebuilt, &fx.arg_n];
+        jit.call_by_name_owned(sym, &mut ctx, &refs)
+    } else {
+        let refs = [prebuilt];
+        jit.call_by_name_owned(sym, &mut ctx, &refs)
+    };
+    assert!(res.is_ok(), "JIT prebuilt bench call failed");
+    if let Ok(out) = res {
+        let val = out
+            .as_ref(&ctx.heap)
+            .ok()
+            .and_then(|w| w.as_word().as_int())
+            .unwrap_or(i64::MIN);
+        assert!(
+            val >= min_val,
+            "unexpected benchmark return {val} < {min_val}"
+        );
+        let rel = ctx.heap.release(out);
+        assert!(rel.is_ok(), "heap release failed");
+        let live = ctx.heap.live_objects();
+        assert_eq!(live, fx.base_live, "heap leak during PMU scaling");
+        black_box(val as u64 ^ live)
+    } else {
+        u64::MAX
+    }
+}
+
 #[test]
 fn r9_pure_zed_be_x64_full_pmu_scaling_and_negative_controls() -> TestRes {
     let driver = r#"
+import inst.{X64Inst};
+import ir.{IrFunc};
 import isa_tiers.{isa_o1_tier_doit_probe};
-import pipeline.{bench_cfg_compile_elf};
-import samples.{bench_encode_decode};
+import pipeline.{build_scaling_cfg, compile_cfg_to_elf_len};
+import samples.{all_opcode_samples, bench_encode_decode_samples};
 
-run_enc_dec(n: int) -> int = bench_encode_decode(n);
-run_cfg_elf(n: int) -> int = bench_cfg_compile_elf(n);
+make_samples() -> [X64Inst] = all_opcode_samples();
+run_enc_dec_samples(samples: [X64Inst], n: int) -> int = bench_encode_decode_samples(samples, n);
+make_cfg_fixture(n: int) -> IrFunc = build_scaling_cfg(n);
+run_compile_cfg_elf(fn: IrFunc) -> int = compile_cfg_to_elf_len(fn);
 run_o1_tier(n: int) -> int = isa_o1_tier_doit_probe(n);
-main() -> int = run_enc_dec(16) + run_cfg_elf(8) + run_o1_tier(3);
+main() -> int = run_enc_dec_samples(make_samples(), 16)
+  + run_compile_cfg_elf(make_cfg_fixture(8))
+  + run_o1_tier(3);
 "#;
     let be = CompiledBackendJit::build(driver)?;
 
-    // (a) Computed x86-64 encode + canonical shortest decode `1x -> 8x` (`256 -> 2048` insts).
-    let sym_enc_dec = be.sym("run_enc_dec")?;
+    // (a) Computed x86-64 encode + canonical shortest decode `1x -> 8x` (`256 -> 2048` insts),
+    // with `all_opcode_samples()` pre-built outside the measured closure.
+    let sym_make_samples = be.sym("make_samples")?;
+    let sym_enc_dec = be.sym("run_enc_dec_samples")?;
     let r_enc_dec = check_scaling(
         "x64_full_encode_decode_256_to_2048",
         256,
         3,
-        BenchFixture::new,
-        |fx| invoke_int(&be.jit, sym_enc_dec, fx, 256),
+        |n| PrebuiltFixture::build(&be.jit, sym_make_samples, &[], n),
+        |fx| invoke_prebuilt(&be.jit, sym_enc_dec, fx, true, 256),
     )?;
     r_enc_dec.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
     assert_report(
@@ -239,14 +320,16 @@ main() -> int = run_enc_dec(16) + run_cfg_elf(8) + run_o1_tier(3);
         PREFERRED_RATIO,
     )?;
 
-    // (b) CFG linear-scan regalloc + lowering + `mop_verify` + ELF64 `.o` emission (`32 -> 256` blocks).
-    let sym_cfg_elf = be.sym("run_cfg_elf")?;
+    // (b) CFG linear-scan regalloc + lowering + `mop_verify` + ELF64 `.o` emission (`32 -> 256` blocks),
+    // with `build_scaling_cfg(n)` pre-built OUTSIDE the measured closure.
+    let sym_make_cfg = be.sym("make_cfg_fixture")?;
+    let sym_cfg_elf = be.sym("run_compile_cfg_elf")?;
     let r_cfg_elf = check_scaling(
         "x64_full_cfg_regalloc_lower_verify_elf64_32_to_256",
         32,
         3,
-        BenchFixture::new,
-        |fx| invoke_int(&be.jit, sym_cfg_elf, fx, 256),
+        |n| PrebuiltFixture::build(&be.jit, sym_make_cfg, &[OwnedWord::int(n as i64)], n),
+        |fx| invoke_prebuilt(&be.jit, sym_cfg_elf, fx, false, 256),
     )?;
     r_cfg_elf.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
     assert_report(

@@ -294,9 +294,9 @@ isa_inst_req_features(op: int) -> int = if op >= OP_ADDSD && op <= OP_XORPD then
 /// Intel DOIT constant-time whitelist (`design/05-04 §6.3`) for `@cryptosafe` regions.
 ///
 /// Permits fixed-latency GPR ALU/shifts, `imul`, `cmovcc`, `setcc`, `mov`/`lea`, stack ops, `pclmulqdq`,
-/// `pshufb` (public control), `popcnt`, `lzcnt`, `tzcnt`, `vgf2p8affineqb`, `vpermb`, `xorpd`, `vxorpd`,
-/// `ret`, `nop`. Forbids variable-latency `idiv`/`cqo`, `ud2`, `divsd`, `sqrtsd`, FP arithmetic/comparisons
-/// on secrets, and conditional branches (`jcc`).
+/// `pshufb` (public control), `vgf2p8affineqb`, `vpermb` (public control), `xorpd`, `vxorpd`, `ret`, `nop`.
+/// Forbids variable-latency `idiv`/`cqo`, non-DOIT `popcnt`/`lzcnt`/`tzcnt`, `ud2`, `divsd`, `sqrtsd`, FP
+/// arithmetic/comparisons on secrets, and conditional branches (`jcc`).
 ///
 /// ## Params
 /// - [op]: Opcode tag from `inst.zed` (`0..=69`).
@@ -305,7 +305,7 @@ isa_inst_req_features(op: int) -> int = if op >= OP_ADDSD && op <= OP_XORPD then
 /// `true` iff [op] is permitted inside strict `@cryptosafe` DOIT machine code.
 isa_inst_is_doit_safe(op: int) -> bool = if op >= OP_ADD_RR && op <= OP_NEG_R then true else if op == OP_CQO
   || op == OP_IDIV_R then false else if op >= OP_SHL_CL && op <= OP_LOAD_SIB then true else if op == OP_XORPD
-  || op == OP_VXORPD then true else if op >= OP_POPCNT && op <= OP_PSHUFB then true else if op
+  || op == OP_VXORPD then true else if op == OP_PCLMULQDQ || op == OP_PSHUFB then true else if op
   == OP_VGF2P8AFFINEQB
   || op == OP_VPERMB then true else if op == OP_RET
   || op == OP_NOP
