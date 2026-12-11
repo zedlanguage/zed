@@ -10,22 +10,22 @@
 struct Range { lo: int, hi: int }
 
 main(m: MainArgs) {
-  w = (m.stdin[0] else (#ioError | #outOfBounds) -> "").split(" ").map(s -> int(s) else #invalid -> 0);
+  w = (m.stdin[0] else (#ioError | #outOfBounds) -> "").split(" ").map(s -> int(s) else #invalid -> 0).orderedValues;
   n = w::len;
-  cumul[i in 0..<n] = cumul[i - 1] + w[i] with cumul[-1] = 0;
-  total = cumul[n - 1] else #outOfBounds -> 0;
-  below(q, i) = i < 0 || (i < n && (cumul[i] else #outOfBounds -> 0) <= q);
-  half(q, r) = {
-    local m = (r.lo + r.hi) div 2;
-    if below(q, m) { Range(lo: m, hi: r.hi) } else { Range(lo: r.lo, hi: m) }
+  cumul[i in 0..<n] = cumul[i - 1] + (w[i] else #outOfBounds -> 0) with cumul[-1] = 0;
+  total = cumul[n - 1] else (#notFound | #outOfBounds) -> 0;
+  below(q: int, i: int) -> bool = i < 0 || (i < n && (cumul[i] else (#notFound | #outOfBounds) -> 0) <= q);
+  half(q: int, r: Range) -> Range = {
+    mid = (r.lo + r.hi) div 2;
+    if below(q, mid) { Range(lo: mid, hi: r.hi) } else { Range(lo: r.lo, hi: mid) }
   };
-  search(q) = loop {
-    initial r = Range(lo: -1, hi: n);
+  search(q: int) -> int = loop {
+    initial .r = Range(lo: -1, hi: n);
     r' = half(q, r);
     while r.hi - r.lo > 1;
   }.r.hi;
   m.stdout <- m.stdin.drop(1).map(l -> {
-    local q = int(l) else (#invalid | #ioError) -> 0;
+    q = int(l) else (#invalid | #ioError) -> 0;
     if q >= total { "${q} none" } else { "${q} ${search(q)}" }
-  });
+  }).orderedValues;
 }

@@ -2,9 +2,52 @@
 
 use std::collections::VecDeque;
 
-use zed_ds::{DiGraph, DiGraphBuilder, Id, NodeId, tarjan_scc};
+use zed_ds::{DiGraph, DiGraphBuilder, Id, NodeId, WtoElem, tarjan_scc};
 
 use crate::dag::{CompileDag, CompileNodeId, CycleWitness, DagAnalysis, EdgeKind, NodeClass};
+
+/// Iteratively flattens a Bourdoncle Weak Topological Ordering `wto` over
+/// `members` into exact `(node_id, is_wto_head)` visitation order (`O(|members|)`),
+/// returning `None` if `wto` contains out-of-bounds indices, duplicates, or omits
+/// any member of `members`.
+#[must_use]
+pub fn walk_wto_scc_members(
+    members: &[CompileNodeId],
+    wto: &[WtoElem],
+) -> Option<Vec<(CompileNodeId, bool)>> {
+    if members.is_empty() {
+        return wto.is_empty().then(Vec::new);
+    }
+    let mut seen = vec![false; members.len()];
+    let mut ordered = Vec::with_capacity(members.len());
+    let mut work: Vec<(&[WtoElem], usize)> = vec![(wto, 0)];
+    while let Some((slice, idx)) = work.pop() {
+        if idx >= slice.len() {
+            continue;
+        }
+        work.push((slice, idx + 1));
+        match &slice[idx] {
+            WtoElem::Vertex(v) => {
+                let loc = v.index();
+                if loc >= members.len() || seen[loc] {
+                    return None;
+                }
+                seen[loc] = true;
+                ordered.push((members[loc], false));
+            }
+            WtoElem::Component { head, body } => {
+                let loc = head.index();
+                if loc >= members.len() || seen[loc] {
+                    return None;
+                }
+                seen[loc] = true;
+                ordered.push((members[loc], true));
+                work.push((body, 0));
+            }
+        }
+    }
+    (ordered.len() == members.len()).then_some(ordered)
+}
 
 struct BfsScratch {
     parent: Vec<usize>,

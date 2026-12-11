@@ -347,6 +347,8 @@ impl ResidualRewriter<'_> {
                 self.builder.record_memoized(new_fid);
             }
         }
+        self.builder
+            .copy_linalg_ad_metadata(self.src, &self.func_map);
         for info in &self.src.remaps {
             if let Some(new_nid) = self.node_map.get(info.node.index()).copied().flatten() {
                 let mut cloned = info.clone();
@@ -399,5 +401,13 @@ impl ResidualRewriter<'_> {
                 self.latch(res, ());
             }
         }
+        let val_map = &self.val_map;
+        let func_map = &self.func_map;
+        zed_zir::copy_attached_plans_into_builder(
+            self.src,
+            &mut self.builder,
+            |v| val_map.get(v.index()).copied().flatten(),
+            |f| func_map.get(f.index()).copied(),
+        );
     }
 }

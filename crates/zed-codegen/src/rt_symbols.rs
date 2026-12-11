@@ -1,5 +1,4 @@
-//! Runtime C-ABI symbol registration and Cranelift module declarations for
-//! `zed_rt_*` and `zed_jit_*` entrypoints.
+//! Runtime C-ABI symbol registration and Cranelift module declarations.
 
 use cranelift_codegen::ir::{Type, types};
 use cranelift_jit::JITBuilder;
@@ -14,8 +13,15 @@ use crate::CodegenError;
 use crate::abi_map::make_sig;
 use crate::coll_ops::{CollRtSymbols, declare_coll_rt_symbols, register_coll_rt_symbols};
 use crate::join_ops::{JoinRtSymbols, declare_join_rt_symbols, register_join_rt_symbols};
+use crate::keypath_ops::{
+    KeypathRtSymbols, declare_keypath_rt_symbols, register_keypath_rt_symbols,
+};
+use crate::linalg::rt_syms::{
+    LinalgRtSymbols, declare_linalg_rt_symbols, register_linalg_rt_symbols,
+};
 use crate::pmu_ops::{PmuRtSymbols, declare_pmu_rt_symbols, register_pmu_rt_symbols};
 use crate::ssa_dbsp::{DbspRtSymbols, declare_dbsp_rt_symbols, register_dbsp_rt_symbols};
+use crate::ssa_gen::{GenRtSymbols, declare_gen_rt_symbols, register_gen_rt_symbols};
 use crate::ssa_memo::{MemoRtSymbols, declare_memo_rt_symbols, register_memo_rt_symbols};
 use crate::ssa_par_fold::{
     ParFoldRtSymbols, declare_par_fold_rt_symbols, register_par_fold_rt_symbols,
@@ -29,6 +35,7 @@ use crate::ssa_resource::{
 use crate::ssa_rpc_split::{
     RpcSplitRtSymbols, declare_rpc_split_rt_symbols, register_rpc_split_rt_symbols,
 };
+use crate::ssa_rt_compile::{R7RtSymbols, declare_r7_rt_symbols, register_r7_rt_symbols};
 use crate::str_ops::{StrRtSymbols, declare_str_rt_symbols, register_str_rt_symbols};
 use crate::{rt_arith, rt_atoms, rt_atoms_hole, rt_restitute, rt_shims};
 
@@ -167,6 +174,8 @@ pub struct RtSymbols {
     pub coll: CollRtSymbols,
     /// `R3-02b2` ordered `PamSeq`, prefix-scan, and join runtime symbols.
     pub join: JoinRtSymbols,
+    /// `R3-02a` keypath provenance, origin, shard, and entries runtime symbols.
+    pub keypath: KeypathRtSymbols,
     /// `R9-04` `Utf8String` scalar/codepoint/byte/slice runtime symbols.
     pub str_ops: StrRtSymbols,
     /// `R3-04` bit-identical parallel reduction runtime symbols.
@@ -185,6 +194,12 @@ pub struct RtSymbols {
     pub rpc_split: RpcSplitRtSymbols,
     /// `R9-02c/perceus-resources-idemp` Perceus resource lifecycle runtime symbols.
     pub resource: ResourceRtSymbols,
+    /// `R4` generation `FrameRing`/`FrameBank`, `patch`/`splice`, and wavefront symbols.
+    pub gen_ops: GenRtSymbols,
+    /// `R7` `rt-compile`, `user-grammar`, and `persist-store` runtime symbols.
+    pub(crate) r7: R7RtSymbols,
+    /// `R6-02a` native Cranelift linear-algebra marshaler symbols.
+    pub linalg: LinalgRtSymbols,
 }
 
 const I64: Type = types::I64;
@@ -192,9 +207,11 @@ const I32: Type = types::I32;
 const I16: Type = types::I16;
 const I8: Type = types::I8;
 const WORD: &[Type] = &[I64, I64];
+const I64_4: &[Type] = &[I64; 4];
+const I64_5: &[Type] = &[I64; 5];
 const CODEC_ARGS: &[Type] = &[I64, I32, I32, I32, I64, I64, I64, I64, I64, I64];
-const I64_6: &[Type] = &[I64, I64, I64, I64, I64, I64];
-const I64_8: &[Type] = &[I64, I64, I64, I64, I64, I64, I64, I64];
+const I64_6: &[Type] = &[I64; 6];
+const I64_8: &[Type] = &[I64; 8];
 const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_inc_rc", &[I64, I64, I64], &[]),
     ("zed_rt_dec_rc", &[I64, I64, I64], &[]),
@@ -206,20 +223,16 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_fuel_enter", &[I64, I32, I64], &[I64]),
     ("zed_rt_fuel_exit", &[I64, I32], &[]),
     ("zed_rt_str_new", &[I64, I64, I64], WORD),
-    ("zed_rt_str_concat", &[I64, I64, I64, I64, I64], WORD),
+    ("zed_rt_str_concat", I64_5, WORD),
     ("zed_rt_closure_fn_ptr", &[I64, I64, I64], &[I64]),
-    ("zed_rt_closure_capture", &[I64, I64, I64, I64], WORD),
-    ("zed_jit_tuple_new_owned", &[I64, I64, I64, I64], WORD),
+    ("zed_rt_closure_capture", I64_4, WORD),
+    ("zed_jit_tuple_new_owned", I64_4, WORD),
     ("zed_jit_tuple_reuse_owned", I64_6, WORD),
-    ("zed_jit_tuple_get_owned", &[I64, I64, I64, I64, I64], WORD),
-    ("zed_jit_array_new_owned", &[I64, I64, I64, I64], WORD),
+    ("zed_jit_tuple_get_owned", I64_5, WORD),
+    ("zed_jit_array_new_owned", I64_4, WORD),
     ("zed_jit_array_reuse_owned", I64_6, WORD),
     ("zed_jit_array_get_owned", I64_6, WORD),
-    (
-        "zed_jit_array_get_unchecked_owned",
-        &[I64, I64, I64, I64],
-        WORD,
-    ),
+    ("zed_jit_array_get_unchecked_owned", I64_4, WORD),
     ("zed_jit_array_slice_owned", I64_8, WORD),
     ("zed_jit_len", &[I64, I64, I64, I64], WORD),
     ("zed_jit_atom_wrap_owned", &[I64, I64, I32, I64, I64], WORD),
@@ -275,17 +288,9 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         &[],
     ),
     ("zed_jit_tuple_refill_owned", I64_6, &[]),
-    (
-        "zed_jit_pvec_set_restitute",
-        &[I64, I64, I64, I64, I64, I64, I64, I64, I64],
-        WORD,
-    ),
-    (
-        "zed_jit_pvec_pop_restitute",
-        &[I64, I64, I64, I64, I64],
-        WORD,
-    ),
-    ("zed_jit_translate_port_word", &[I64, I64, I64], WORD),
+    ("zed_jit_pvec_set_restitute", &[I64; 9], WORD),
+    ("zed_jit_pvec_pop_restitute", &[I64; 5], WORD),
+    ("zed_jit_translate_port_word", &[I64; 3], WORD),
     ("zed_jit_write_hole_slot_owned", I64_8, WORD),
     ("zed_rt_par_bool_run", &[I64, I8, I64, I64, I64, I64], WORD),
     (
@@ -317,6 +322,7 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_jit_helper_symbols(builder);
     register_coll_rt_symbols(builder);
     register_join_rt_symbols(builder);
+    register_keypath_rt_symbols(builder);
     register_str_rt_symbols(builder);
     register_par_fold_rt_symbols(builder);
     register_pmu_rt_symbols(builder);
@@ -325,38 +331,24 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_memo_rt_symbols(builder);
     register_rpc_split_rt_symbols(builder);
     register_resource_rt_symbols(builder);
+    register_gen_rt_symbols(builder);
+    register_r7_rt_symbols(builder);
+    register_linalg_rt_symbols(builder);
 }
-
 macro_rules! reg_syms {
     ($builder:expr, $mod_path:ident => [$($sym:ident),* $(,)?]) => {
         $( $builder.symbol(stringify!($sym), $mod_path::$sym as *const u8); )*
     };
 }
-
 fn register_core_rt_symbols(builder: &mut JITBuilder) {
     reg_syms!(builder, abi => [
-        zed_rt_inc_rc,
-        zed_rt_dec_rc,
-        zed_rt_promote_rc_atomic,
-        zed_rt_inc_rc_atomic,
-        zed_rt_dec_rc_atomic,
-        zed_rt_stack_enter,
-        zed_rt_stack_leave,
-        zed_rt_fuel_enter,
-        zed_rt_fuel_exit,
-        zed_rt_str_new,
-        zed_rt_str_concat,
-        zed_rt_closure_fn_ptr,
-        zed_rt_closure_capture,
-        zed_rt_codec_apply,
-        zed_rt_check_limits,
-        zed_rt_ctx_new_with_limits,
-        zed_rt_par_bool_run,
-        zed_rt_par_bool_combine_full_scan,
-        zed_rt_ctx_is_cancelled,
-        zed_rt_par_fork_all,
-        zed_rt_par_fork_spec_select,
-        zed_rt_dag_schedule_run,
+        zed_rt_inc_rc, zed_rt_dec_rc, zed_rt_promote_rc_atomic,
+        zed_rt_inc_rc_atomic, zed_rt_dec_rc_atomic,
+        zed_rt_stack_enter, zed_rt_stack_leave, zed_rt_fuel_enter, zed_rt_fuel_exit,
+        zed_rt_str_new, zed_rt_str_concat, zed_rt_closure_fn_ptr, zed_rt_closure_capture,
+        zed_rt_codec_apply, zed_rt_check_limits, zed_rt_ctx_new_with_limits,
+        zed_rt_par_bool_run, zed_rt_par_bool_combine_full_scan, zed_rt_ctx_is_cancelled,
+        zed_rt_par_fork_all, zed_rt_par_fork_spec_select, zed_rt_dag_schedule_run,
         zed_rt_cpu_features_mask,
         zed_rt_tls_match_hostname, zed_rt_tls_verify_chain, zed_rt_tls_seal_record,
     ]);
@@ -364,50 +356,28 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
 
 fn register_jit_helper_symbols(builder: &mut JITBuilder) {
     reg_syms!(builder, rt_shims => [
-        zed_jit_tuple_new_owned,
-        zed_jit_tuple_reuse_owned,
-        zed_jit_tuple_get_owned,
-        zed_jit_array_new_owned,
-        zed_jit_array_reuse_owned,
-        zed_jit_array_get_owned,
-        zed_jit_array_get_unchecked_owned,
-        zed_jit_array_slice_owned,
-        zed_jit_len,
+        zed_jit_tuple_new_owned, zed_jit_tuple_reuse_owned, zed_jit_tuple_get_owned,
+        zed_jit_array_new_owned, zed_jit_array_reuse_owned, zed_jit_array_get_owned,
+        zed_jit_array_get_unchecked_owned, zed_jit_array_slice_owned, zed_jit_len,
     ]);
     reg_syms!(builder, rt_atoms => [
-        zed_jit_atom_wrap_owned,
-        zed_jit_atom_wrap_reuse_owned,
-        zed_jit_atom_tag,
-        zed_jit_atom_payload_owned,
-        zed_jit_record_make_owned,
-        zed_jit_record_make_reuse_owned,
-        zed_jit_record_get_owned,
-        zed_jit_record_with_owned,
-        zed_jit_atom_is,
-        zed_jit_user_atom_id,
-        zed_jit_closure_new_owned,
-        zed_jit_closure_reuse_owned,
-        zed_jit_drop_words,
-        zed_jit_const_bytes,
-        zed_jit_const_str,
-        zed_jit_translate_port_word,
+        zed_jit_atom_wrap_owned, zed_jit_atom_wrap_reuse_owned,
+        zed_jit_atom_tag, zed_jit_atom_payload_owned,
+        zed_jit_record_make_owned, zed_jit_record_make_reuse_owned,
+        zed_jit_record_get_owned, zed_jit_record_with_owned,
+        zed_jit_atom_is, zed_jit_user_atom_id,
+        zed_jit_closure_new_owned, zed_jit_closure_reuse_owned,
+        zed_jit_drop_words, zed_jit_const_bytes, zed_jit_const_str, zed_jit_translate_port_word,
     ]);
     reg_syms!(builder, rt_restitute => [
-        zed_jit_record_take_owned,
-        zed_jit_tuple_take_owned,
-        zed_jit_record_refill_owned,
-        zed_jit_tuple_refill_owned,
-        zed_jit_pvec_set_restitute,
-        zed_jit_pvec_pop_restitute,
+        zed_jit_record_take_owned, zed_jit_tuple_take_owned,
+        zed_jit_record_refill_owned, zed_jit_tuple_refill_owned,
+        zed_jit_pvec_set_restitute, zed_jit_pvec_pop_restitute,
     ]);
     reg_syms!(builder, rt_atoms_hole => [zed_jit_write_hole_slot_owned]);
     reg_syms!(builder, rt_arith => [
-        zed_jit_const_bigint,
-        zed_jit_const_rat,
-        zed_jit_prim_unary,
-        zed_jit_prim_binary,
-        zed_jit_i64_div_euclid,
-        zed_jit_i64_rem_pos,
+        zed_jit_const_bigint, zed_jit_const_rat, zed_jit_prim_unary,
+        zed_jit_prim_binary, zed_jit_i64_div_euclid, zed_jit_i64_rem_pos,
     ]);
 }
 
@@ -415,8 +385,11 @@ fn register_jit_helper_symbols(builder: &mut JITBuilder) {
 pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, CodegenError> {
     let mut ids = Vec::with_capacity(RT_DECL_SPECS.len());
     for &(name, params, rets) in RT_DECL_SPECS {
-        let sig = make_sig(module, params, rets);
-        ids.push(module.declare_function(name, Linkage::Import, &sig)?);
+        ids.push(module.declare_function(
+            name,
+            Linkage::Import,
+            &make_sig(module, params, rets),
+        )?);
     }
     let ports = declare_port_rt_symbols(module)?;
     Ok(RtSymbols {
@@ -486,6 +459,7 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         cpu_features_mask: ids[57],
         coll: declare_coll_rt_symbols(module)?,
         join: declare_join_rt_symbols(module)?,
+        keypath: declare_keypath_rt_symbols(module)?,
         str_ops: declare_str_rt_symbols(module)?,
         par_fold: declare_par_fold_rt_symbols(module)?,
         ports,
@@ -495,5 +469,8 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         memo: declare_memo_rt_symbols(module)?,
         rpc_split: declare_rpc_split_rt_symbols(module)?,
         resource: declare_resource_rt_symbols(module)?,
+        gen_ops: declare_gen_rt_symbols(module)?,
+        r7: declare_r7_rt_symbols(module)?,
+        linalg: declare_linalg_rt_symbols(module)?,
     })
 }

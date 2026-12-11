@@ -92,7 +92,7 @@ pub(crate) fn prune_resolved_builtin_method_errors(
         let ResolveError::UnresolvedName { span, .. } = e else {
             return true;
         };
-        if ok_spans.contains(span) {
+        if ok_spans.contains(span) || zed_check::r7_env::is_resolved_builtin_span(typed, *span) {
             return false;
         }
         !dead_spans.iter().any(|ds| span_contains(*ds, *span))
@@ -115,7 +115,9 @@ fn collect_resolved_builtin_spans(
         let Some(span) = ast.expr_span(eid) else {
             continue;
         };
-        if typed.remap_plan(eid).is_some() {
+        if typed.remap_plan(eid).is_some()
+            || zed_check::r7_env::is_resolved_builtin_span(typed, span)
+        {
             if err_spans.contains(&span) {
                 ok_spans.insert(span);
             }

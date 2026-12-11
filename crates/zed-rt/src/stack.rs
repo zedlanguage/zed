@@ -14,8 +14,10 @@ use crate::heap::RtHeap;
 use crate::heartbeat::{HeartbeatConfig, HeartbeatError, HeartbeatScheduler};
 use crate::limits::{LimitTracker, MainLimits};
 use crate::memo::MemoScopeStack;
+use crate::persist_store_host::PersistStoreRegistry;
 use crate::pmu_port::{PmuError, PmuReading, PmuRegistry};
 use crate::ports::RtPortHost;
+use crate::rt_compile_hook::RtCompileHost;
 use crate::rt_state_ext::{RtPolicyTable, RtStoreTable};
 use crate::word::{Word, builtin_atom};
 
@@ -134,7 +136,9 @@ pub struct RtContext {
     policies: Option<Box<dyn Any>>,
     ffi: Option<Box<dyn Any>>,
     dbsp: Option<Box<dyn Any>>,
+    persist_stores: Option<Box<dyn Any>>,
     rpc_client: Option<Box<dyn crate::abi_rpc_split::RtRpcClient>>,
+    rt_compile_host: Option<Box<dyn RtCompileHost>>,
     started: Instant,
     par_fold_workers: Option<u32>,
     pub(crate) par_fold_sched: Option<(usize, HeartbeatScheduler)>,
@@ -157,6 +161,8 @@ impl fmt::Debug for RtContext {
             .field("has_ports", &self.ports.is_some())
             .field("par_fold_workers", &self.par_fold_workers)
             .field("has_ffi", &self.ffi.is_some())
+            .field("has_rt_compile_host", &self.rt_compile_host.is_some())
+            .field("has_persist_stores", &self.persist_stores.is_some())
             .finish()
     }
 }
@@ -165,26 +171,7 @@ impl RtContext {
     /// Creates a fresh runtime context with the given recursion depth limit.
     #[must_use]
     pub fn new(stack_limit: u32) -> Self {
-        let mut limits = LimitTracker::new(MainLimits::unbounded().with_stack_depth(stack_limit));
-        limits.set_start_ns(0);
-        Self {
-            heap: RtHeap::new(),
-            stack: StackGuard::new(stack_limit),
-            limits,
-            fuel: FuelScopeStack::new(),
-            pmu: PmuRegistry::new(),
-            memo: MemoScopeStack::new(),
-            cancel_token: None,
-            ports: None,
-            stores: None,
-            policies: None,
-            ffi: None,
-            dbsp: None,
-            rpc_client: None,
-            started: Instant::now(),
-            par_fold_workers: None,
-            par_fold_sched: None,
-        }
+        Self::with_main_limits(MainLimits::unbounded().with_stack_depth(stack_limit))
     }
 
     /// Creates a fresh runtime context with both a stack limit and heap byte cap.
@@ -194,26 +181,9 @@ impl RtContext {
         if let Ok(bytes) = usize::try_from(max_live_bytes) {
             main_limits = main_limits.with_heap_bytes(bytes);
         }
-        let mut limits = LimitTracker::new(main_limits);
-        limits.set_start_ns(0);
-        Self {
-            heap: RtHeap::with_memory_limit(max_live_bytes),
-            stack: StackGuard::new(stack_limit),
-            limits,
-            fuel: FuelScopeStack::new(),
-            pmu: PmuRegistry::new(),
-            memo: MemoScopeStack::new(),
-            cancel_token: None,
-            ports: None,
-            stores: None,
-            policies: None,
-            ffi: None,
-            dbsp: None,
-            rpc_client: None,
-            started: Instant::now(),
-            par_fold_workers: None,
-            par_fold_sched: None,
-        }
+        let mut ctx = Self::with_main_limits(main_limits);
+        ctx.heap = RtHeap::with_memory_limit(max_live_bytes);
+        ctx
     }
 
     /// Creates a fresh runtime context configured from [`MainLimits`].
@@ -239,7 +209,9 @@ impl RtContext {
             policies: None,
             ffi: None,
             dbsp: None,
+            persist_stores: None,
             rpc_client: None,
+            rt_compile_host: None,
             started: Instant::now(),
             par_fold_workers: None,
             par_fold_sched: None,
@@ -288,6 +260,20 @@ impl RtContext {
         self.dbsp.as_deref().and_then(<dyn Any>::downcast_ref)
     }
 
+    /// Lazily initializes and mutably borrows the per-context persistent store registry.
+    pub(crate) fn persist_stores_mut(&mut self) -> &mut PersistStoreRegistry {
+        lazy_ext_mut(&mut self.persist_stores, PersistStoreRegistry::new)
+    }
+
+    /// Attaches a capability-gated runtime `compile(...)` host (`R7-01/rt-compile`).
+    pub fn set_rt_compile_host(&mut self, host: Box<dyn RtCompileHost>) {
+        self.rt_compile_host = Some(host);
+    }
+
+    /// Detaches and returns the attached runtime `compile(...)` host, if any.
+    pub fn take_rt_compile_host(&mut self) -> Option<Box<dyn RtCompileHost>> {
+        self.rt_compile_host.take()
+    }
     /// Returns the active cooperative [`CancelToken`] attached to this context, if any.
     #[must_use]
     pub fn cancel_token(&self) -> Option<&CancelToken> {

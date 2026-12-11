@@ -5,7 +5,8 @@
 
 use zed_num::{
     CanonF32, CanonF64, f64_to_int_trunc, format_f32_canonical, format_f64_canonical,
-    int_to_f32_round, int_to_f64_round, rat_to_f32_round, rat_to_f64_round, rat_to_int_trunc,
+    int_to_f32_round, int_to_f64_round, parse_f64_str, parse_int_str, rat_to_f32_round,
+    rat_to_f64_round, rat_to_int_trunc,
 };
 
 use crate::coll_prims::take_n;
@@ -34,7 +35,7 @@ pub(crate) fn eval_cast_prim(
     }
     match prim {
         Prim::CastToInt => eval_cast_to_int(&val, atoms),
-        Prim::CastToF64 => eval_cast_to_f64(&val),
+        Prim::CastToF64 => eval_cast_to_f64(&val, atoms),
         Prim::CastToF32 => eval_cast_to_f32(&val),
         Prim::CastToStr => eval_cast_to_str(&val, false),
         Prim::CastF32ToStr => eval_cast_to_str(&val, true),
@@ -49,17 +50,24 @@ fn eval_cast_to_int(val: &Value, atoms: BuiltinAtoms) -> Result<Value, KernelErr
             Ok(f64_to_int_trunc(f.get()).map_or_else(|| Value::atom(atoms.not_finite), Value::Int))
         }
         Value::Rat(r) => Ok(Value::Int(rat_to_int_trunc(r))),
+        Value::Str(s) => {
+            Ok(parse_int_str(s).map_or_else(|| Value::atom(atoms.invalid), Value::Int))
+        }
         _ => Err(KernelError::TypeMismatch {
             prim: Prim::CastToInt,
         }),
     }
 }
 
-fn eval_cast_to_f64(val: &Value) -> Result<Value, KernelError> {
+fn eval_cast_to_f64(val: &Value, atoms: BuiltinAtoms) -> Result<Value, KernelError> {
     match val {
         Value::F64(f) => Ok(Value::F64(CanonF64::new(f.get()))),
         Value::Int(n) => Ok(Value::F64(CanonF64::new(int_to_f64_round(n)))),
         Value::Rat(r) => Ok(Value::F64(CanonF64::new(rat_to_f64_round(r)))),
+        Value::Str(s) => Ok(parse_f64_str(s).map_or_else(
+            || Value::atom(atoms.invalid),
+            |v| Value::F64(CanonF64::new(v)),
+        )),
         _ => Err(KernelError::TypeMismatch {
             prim: Prim::CastToF64,
         }),
@@ -207,6 +215,26 @@ mod tests {
             assert!(eval_prim_cast(prim, &[], atoms).is_err());
             assert!(eval_prim_cast(prim, &[Value::Unit], atoms).is_err());
         }
+        assert_eq!(
+            eval_prim_cast(Prim::CastToInt, &[Value::Str("-42".to_owned())], atoms),
+            Ok(i(-42))
+        );
+        assert_eq!(
+            eval_prim_cast(Prim::CastToInt, &[Value::Str("007".to_owned())], atoms),
+            Ok(i(7))
+        );
+        assert_eq!(
+            eval_prim_cast(Prim::CastToInt, &[Value::Str("0x1F".to_owned())], atoms),
+            Ok(Value::atom(atoms.invalid))
+        );
+        assert_eq!(
+            eval_prim_cast(Prim::CastToF64, &[Value::Str("3.5".to_owned())], atoms),
+            Ok(f(3.5))
+        );
+        assert_eq!(
+            eval_prim_cast(Prim::CastToF64, &[Value::Str("bad".to_owned())], atoms),
+            Ok(Value::atom(atoms.invalid))
+        );
         assert!(eval_prim_cast(Prim::Add, &[i(1)], atoms).is_err());
     }
 

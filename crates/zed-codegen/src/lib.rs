@@ -7,6 +7,7 @@ pub mod approx_math;
 mod atom_table;
 pub mod c_abi;
 pub mod closure_gen;
+mod closure_gen_entry;
 pub mod code_inspect;
 pub mod coll_ops;
 pub mod dwarf5;
@@ -18,6 +19,7 @@ pub mod intrinsics;
 mod intrinsics_emit;
 pub mod jit;
 pub mod join_ops;
+mod keypath_ops;
 #[cfg(test)]
 mod lib_tests;
 pub mod linalg;
@@ -46,6 +48,7 @@ pub mod proof_opts;
 mod proof_taint;
 /// Native Cranelift CPU SIMD lowering for `i1` XNOR-popcnt, `t1_58`/`i2`/`i4` dynamic shuffle LUTs, `i8` VNNI/SDOT, and `Fixed(m, n)`.
 pub mod quant_simd;
+mod root_i64;
 pub mod rt_archive;
 mod rt_archive_abi;
 mod rt_archive_src;
@@ -80,6 +83,8 @@ pub mod rt_join_seq_slice;
 pub mod rt_join_summary;
 #[cfg(test)]
 mod rt_join_tests;
+pub mod rt_linalg;
+mod rt_linalg_buf;
 #[cfg(test)]
 mod rt_oom_tests;
 pub mod rt_owned;
@@ -87,6 +92,7 @@ pub mod rt_par_fold;
 #[cfg(test)]
 mod rt_record_tests;
 pub mod rt_remap;
+pub mod rt_remap_nested;
 #[cfg(test)]
 mod rt_remap_tests;
 pub mod rt_restitute;
@@ -95,15 +101,18 @@ mod rt_restitute_tests;
 pub mod rt_shims;
 pub mod rt_str;
 pub mod rt_symbols;
+pub(crate) mod rt_type_test;
+mod rt_type_test_ops;
 #[cfg(test)]
 mod rt_unit_tests;
-/// Native Cranelift SIMD, EVL/masked-tail, 3-region stencil, `FastDiv`, and single-branch unsigned bounds lowering (`R7-02b/simd-vec`).
+/// Native Cranelift SIMD, EVL/masked-tail, 3-region stencil, `FastDiv`, and bounds lowering (`R7-02b/simd-vec`).
 pub mod simd;
 mod ssa_coll;
 pub mod ssa_ctrl;
 mod ssa_ctrl_branch;
 pub mod ssa_dbsp;
 mod ssa_entry;
+pub mod ssa_gen;
 pub mod ssa_lower;
 mod ssa_lower_ext;
 mod ssa_lower_frame;
@@ -111,6 +120,7 @@ mod ssa_lower_fuel;
 pub mod ssa_memo;
 mod ssa_par_fold;
 pub mod ssa_par_fork;
+mod ssa_persist_store;
 mod ssa_ports;
 pub mod ssa_prim;
 pub mod ssa_reactive;
@@ -118,7 +128,9 @@ pub mod ssa_resource;
 mod ssa_restitute;
 mod ssa_restitute_ops;
 pub mod ssa_rpc_split;
+mod ssa_rt_compile;
 pub mod ssa_share;
+mod ssa_user_grammar;
 pub mod ssa_vec_backends;
 mod str_ops;
 pub mod strategy;
@@ -132,12 +144,9 @@ pub use abi_map::{AtomTable, SsaVal, ValRepr};
 pub use code_inspect::{
     EmitKind, FuncCodegenInfo, InspectConfig, inspect_function_codegen, inspect_module_codegen,
 };
-use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MachMemFlags, TrapCode, Value, types};
 use cranelift_codegen::isa::OwnedTargetIsa;
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Linkage, Module, default_libcall_names};
+use cranelift_module::default_libcall_names;
 use cranelift_object::{ObjectBuilder, ObjectModule};
 pub use dwarf5::{DecodedLineEntry, DwarfSummary, inspect_dwarf5_lines};
 pub use jit::{JitConfig, JitModule};
@@ -180,6 +189,11 @@ pub use rt_archive::{
     ensure_runtime_archive,
 };
 pub use rt_archive_src::ARCHIVE_RT_MODULES;
+pub use ssa_gen::{
+    CompiledWavefrontHyperplaneKernel, compile_wavefront_hyperplane_jit,
+    emit_wavefront_hyperplane_object, exec_frame_plan_via_cabi, exec_wavefront_hyperplane_jit,
+    retention_to_abi_tag_cap,
+};
 pub use ssa_lower_fuel::{FuelLimits, FuelSccPlan};
 pub use ssa_par_fork::ParForkAuditSummary;
 pub use ssa_share::{analyze_and_verify_share_plan, derive_share_roots};
@@ -323,113 +337,13 @@ pub(crate) fn host_isa_pic(opt: OptLevel) -> Result<OwnedTargetIsa, CodegenError
     intrinsics::build_native_host_isa(opt, true)
 }
 
-fn checked_i64_binop(
-    builder: &mut FunctionBuilder<'_>,
-    op: ZirOp,
-    a: Value,
-    b: Value,
-) -> (Value, Value) {
-    let aw = builder.ins().sextend(types::I128, a);
-    let bw = builder.ins().sextend(types::I128, b);
-    let wide = match op {
-        ZirOp::AddI64 => builder.ins().iadd(aw, bw),
-        ZirOp::SubI64 => builder.ins().isub(aw, bw),
-        _ => builder.ins().imul(aw, bw),
-    };
-    let narrow = builder.ins().ireduce(types::I64, wide);
-    let back = builder.ins().sextend(types::I128, narrow);
-    let ovf = builder.ins().icmp(IntCC::NotEqual, wide, back);
-    (narrow, ovf)
-}
-
-fn build_root_i64_body(
-    func: &mut cranelift_codegen::ir::Function,
-    target_cfg: cranelift_codegen::isa::TargetFrontendConfig,
-    root: &zed_zir::ZirRegion,
-    result_id: zed_zir::NodeId,
-    ovf_out_param: bool,
-) -> Result<(), CodegenError> {
-    let mut fb_ctx = FunctionBuilderContext::new();
-    let mut builder = FunctionBuilder::new(func, &mut fb_ctx);
-    let entry = builder.create_block();
-    if ovf_out_param {
-        builder.append_block_params_for_function_params(entry);
-    }
-    builder.switch_to_block(entry);
-    builder.seal_block(entry);
-    let ovf_ptr = ovf_out_param.then(|| builder.block_params(entry)[0]);
-
-    let mut any_ovf = builder.ins().iconst(types::I8, 0);
-    let mut values = Vec::with_capacity(root.nodes.len());
-    for node in &root.nodes {
-        let val = match (node.op, node.inputs.as_slice()) {
-            (ZirOp::ConstI64(v), []) => builder.ins().iconst(types::I64, v),
-            (ZirOp::ConstBool(b), []) => builder.ins().iconst(types::I64, i64::from(b)),
-            (op @ (ZirOp::AddI64 | ZirOp::SubI64 | ZirOp::MulI64), [a, b]) => {
-                let (v, ovf) =
-                    checked_i64_binop(&mut builder, op, values[a.0 as usize], values[b.0 as usize]);
-                any_ovf = builder.ins().bor(any_ovf, ovf);
-                v
-            }
-            (op, _) => return Err(CodegenError::UnsupportedOp(op)),
-        };
-        values.push(val);
-    }
-
-    if let Some(ptr) = ovf_ptr {
-        builder
-            .ins()
-            .store(MachMemFlags::trusted(), any_ovf, ptr, 0);
-    } else {
-        builder.ins().trapnz(any_ovf, TrapCode::INTEGER_OVERFLOW);
-    }
-    let ret_val = values[result_id.0 as usize];
-    builder.ins().return_(&[ret_val]);
-    builder.finalize(target_cfg);
-    Ok(())
-}
-
-fn init_root_i64_sig(sig: &mut cranelift_codegen::ir::Signature, ovf_out_param: bool) {
-    if ovf_out_param {
-        sig.params.push(AbiParam::new(types::I64));
-    }
-    sig.returns.push(AbiParam::new(types::I64));
-}
-
-fn lower_root_i64<M: Module>(
-    module: &mut M,
-    graph: &ZirGraph,
-    ovf_out_param: bool,
-) -> Result<cranelift_module::FuncId, CodegenError> {
-    let root = graph.regions.first().ok_or(CodegenError::MissingResult)?;
-    graph.validate()?;
-    let result_id = root.result.ok_or(CodegenError::MissingResult)?;
-
-    let mut sig = module.make_signature();
-    init_root_i64_sig(&mut sig, ovf_out_param);
-    let func_id = module.declare_function("zed_root", Linkage::Export, &sig)?;
-
-    let mut ctx = module.make_context();
-    ctx.func.signature = sig;
-    build_root_i64_body(
-        &mut ctx.func,
-        module.target_config(),
-        root,
-        result_id,
-        ovf_out_param,
-    )?;
-    module.define_function(func_id, &mut ctx)?;
-    module.clear_context(&mut ctx);
-    Ok(func_id)
-}
-
 /// Compiles a pure `i64` [`ZirGraph`] with Cranelift JIT and executes `zed_root`,
 /// returning `Err(CodegenError::Runtime(_))` on signed `i64` arithmetic overflow.
 pub fn eval_i64_jit(graph: &ZirGraph, opt: OptLevel) -> Result<i64, CodegenError> {
     let isa = host_isa(opt)?;
     let builder = JITBuilder::with_isa(isa, default_libcall_names());
     let mut module = JITModule::new(builder);
-    let func_id = lower_root_i64(&mut module, graph, true)?;
+    let func_id = root_i64::lower_root_i64(&mut module, graph, true)?;
     module.finalize_definitions()?;
     let code_ptr = module.get_finalized_function(func_id);
     let mut overflowed: u8 = 0;
@@ -457,7 +371,7 @@ pub fn emit_object(graph: &ZirGraph, opt: OptLevel) -> Result<Vec<u8>, CodegenEr
     let isa = host_isa(opt)?;
     let builder = ObjectBuilder::new(isa, "zed_unit", default_libcall_names())?;
     let mut module = ObjectModule::new(builder);
-    let _func_id = lower_root_i64(&mut module, graph, false)?;
+    let _func_id = root_i64::lower_root_i64(&mut module, graph, false)?;
     module.finish().emit().map_err(backend_err)
 }
 pub(crate) trait JitEntry6 {

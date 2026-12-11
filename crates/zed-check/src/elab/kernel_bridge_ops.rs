@@ -18,7 +18,7 @@ use crate::elab::kernel_bridge_pat::{
 use crate::elab::kernel_bridge_r3::{
     enter_kr3_join, enter_kr3_order, enter_kr3_scan, run_kr3_step,
 };
-use crate::elab::kernel_bridge_rec::wrap_z_combinator;
+use crate::elab::kernel_bridge_rec::finish_klambda;
 use crate::elab::kernel_bridge_record::{
     enter_kfield, enter_krecord, enter_kwith, run_krecord_step,
 };
@@ -38,6 +38,17 @@ pub(crate) fn lower_compound_kexpr(
     work: &mut Vec<KStep>,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
+    if let Some(q) = ctx.typed.remap_wire.keypath_queries.get(&eid).cloned() {
+        return crate::elab::kernel_bridge_keypath::enter_kkeypath(ctx, q, span, work, vals);
+    }
+    if let Some(plan) = ctx.typed.remap_wire.remap_exprs.get(&eid).cloned() {
+        return crate::elab::kernel_bridge_remap_expr::enter_kremap_expr(
+            ctx, eid, plan, span, work,
+        );
+    }
+    if crate::elab::lower_r7_wire::try_enter_r7_kernel_expr(ctx, eid, &expr, span, work)? {
+        return Ok(());
+    }
     if let Some(plan) = ctx.typed.remap_plan(eid).cloned() {
         return enter_kremap_op(ctx, eid, plan, expr, span, work);
     }
@@ -178,7 +189,7 @@ fn lower_kctrl_expr(
             work.push(KStep::PushNonTail);
             Ok(())
         }
-        Expr::Lambda { params, body } => enter_klambda(ctx, &params, body, span, work),
+        Expr::Lambda { params, body } => enter_klambda(ctx, eid, &params, body, span, work),
         Expr::Block { tail, .. } => enter_kblock(
             ctx,
             BlockStmtSlice::full(ctx.ast, eid),
@@ -332,7 +343,7 @@ pub(crate) fn run_k_ctrl_step(
             body,
             self_rec_sym,
             span,
-        } => enter_klambda_impl(ctx, &params, body, self_rec_sym, span, work),
+        } => enter_klambda_impl(ctx, None, &params, body, self_rec_sym, span, work),
         KStep::BindElseArm(pat) => {
             bind_else_pat_syms(ctx, pat);
             Ok(())
@@ -362,6 +373,7 @@ pub(crate) fn run_k_ctrl_step(
         KStep::Remap(rs) => run_kremap_step(ctx, *rs, vals),
         KStep::R3(r3) => run_kr3_step(ctx, *r3, vals),
         KStep::Stream(st) => crate::elab::lower_stream::run_kstream_step(ctx, *st, vals),
+        KStep::R7(r7) => crate::elab::lower_r7_wire::run_r7_kernel_step(ctx, *r7, vals),
         KStep::Reduce(st) => crate::elab::kernel_bridge_reduce::run_kernel_reduce(ctx, *st, vals),
         KStep::FinishStringInterp(st) => {
             crate::elab::lower_interp::finish_kernel_string_interp(ctx, st, vals)
@@ -452,31 +464,24 @@ fn finish_kterm_step(
         }
         KStep::FinishLambda {
             params,
+            pat_slots,
             mark,
             prev_non_tail,
             self_rec_sym,
             span,
-        } => return finish_klambda(ctx, params, mark, prev_non_tail, self_rec_sym, span, vals),
+        } => {
+            return finish_klambda(
+                ctx,
+                params,
+                &pat_slots,
+                mark,
+                prev_non_tail,
+                self_rec_sym,
+                span,
+                vals,
+            );
+        }
         _ => {}
     }
-    Ok(())
-}
-
-fn finish_klambda(
-    ctx: &mut KernelLowerer<'_>,
-    params: Vec<zed_intern::SymId>,
-    mark: usize,
-    prev_non_tail: u32,
-    self_rec_sym: Option<zed_intern::SymId>,
-    span: Span,
-    vals: &mut Vec<TermId>,
-) -> Result<(), ElabError> {
-    let body = pop_term(vals);
-    ctx.rollback_scope(mark);
-    ctx.non_tail_depth = prev_non_tail;
-    let arity = params.len();
-    let raw = ctx.arena.alloc_spanned(Term::Lambda { params, body }, span);
-    let lam = self_rec_sym.map_or(raw, |sym| wrap_z_combinator(ctx, sym, raw, arity, span));
-    vals.push(lam);
     Ok(())
 }

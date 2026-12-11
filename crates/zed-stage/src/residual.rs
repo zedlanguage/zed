@@ -156,7 +156,8 @@ pub fn const_to_edge_fact(val: &ConstVal) -> EdgeFact {
         ConstVal::Str(_) => EdgeFact::typed(ZirType::Str),
         ConstVal::Bytes(b)
             if zed_zir::is_interval_set_spec_bytes(b)
-                || zed_zir::is_interval_set_make_marker(b) =>
+                || zed_zir::is_interval_set_make_marker(b)
+                || zed_zir::is_type_test_spec_bytes(b) =>
         {
             EdgeFact::typed(ZirType::Unit)
         }

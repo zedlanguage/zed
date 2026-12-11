@@ -35,11 +35,11 @@ fn s4_16_1_stage_error_preserves_typed_elab_and_rc_plan_variants_with_from() -> 
     // 1. Live `compile_unit_interleaved` elaboration error returns structured `ElabError`
     //    (not an erased `String`), with working `std::error::Error::source()` downcasting.
     let mut interner = Interner::new();
-    let src = "mk(x: int) -> Utf8String = show(x);\n";
+    let src = "mk(x: f64) -> int = round(x);\n";
     let err =
         match compile_unit_interleaved(FileId(900), src, &mut interner, StageLimits::default()) {
             Err(e) => e,
-            Ok(_) => return Err("unsupported `show` expression must fail elaboration".into()),
+            Ok(_) => return Err("unsupported `round` expression must fail elaboration".into()),
         };
     match &err {
         StageError::Elab(ElabError::UnsupportedExpr { kind, span }) => {

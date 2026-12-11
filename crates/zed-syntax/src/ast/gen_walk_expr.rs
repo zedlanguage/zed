@@ -144,6 +144,7 @@ impl LoopWalker<'_> {
                     self.push_call_arg_values(a, in_nested_for);
                 }
             }
+            Expr::Remap(r) => r.for_each_child_expr(|e| self.push_expr(e, in_nested_for)),
             Expr::Tuple(items)
             | Expr::Array(items)
             | Expr::ParBool {

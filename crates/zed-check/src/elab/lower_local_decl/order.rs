@@ -114,6 +114,17 @@ fn collect_zir_block_items(ctx: &ZirLowerer<'_>, work: &[LowerStep]) -> ZirBlock
                     bind_defs: bdefs,
                 });
             }
+            Some(Stmt::IndexedDef { name, .. }) => {
+                let mut bdefs = Vec::new();
+                if let Some(&d) = ctx.binder_defs.get(&(*name, sspan)) {
+                    bdefs.push(d);
+                    pending_binds.push((*name, d));
+                }
+                items.push(ZirBlockItem::Stmt {
+                    stmt_id: sid,
+                    bind_defs: bdefs,
+                });
+            }
             _ => items.push(ZirBlockItem::Stmt {
                 stmt_id: sid,
                 bind_defs: Vec::new(),

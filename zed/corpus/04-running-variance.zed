@@ -5,12 +5,12 @@
 // triple; each float `+` scan entry is the canonical-tree sum of the values so
 // far (sec:reduction), so the printed digits do not depend on the plan.
 main(m: MainArgs) {
-  xs = m.stdin.map(l -> f64(l) else (#invalid | #ioError) -> 0.0);
-  n  = xs.map(x -> 1.0).scan((+));
+  xs = m.stdin.map(l -> f64(l) else (#invalid | #ioError) -> 0.0).orderedValues;
+  n  = xs.map(x -> 1.0).orderedValues.scan((+));
   s1 = xs.scan((+));
-  s2 = xs.map(x -> x * x).scan((+));
+  s2 = xs.map(x -> x * x).orderedValues.scan((+));
   m.stdout <- for i -> x in xs {
-    local m = s1[i] / n[i];
-    "${x} ${m} ${s2[i] / n[i] - m * m}"
+    mean = (s1[i] else #outOfBounds -> 0.0) / (n[i] else #outOfBounds -> 1.0);
+    "${x} ${mean} ${(s2[i] else #outOfBounds -> 0.0) / (n[i] else #outOfBounds -> 1.0) - mean * mean}"
   };
 }

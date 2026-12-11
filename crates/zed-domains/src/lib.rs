@@ -35,6 +35,7 @@ mod interval_ops;
 /// Exact backward preimage narrowing for arithmetic and comparison guards.
 pub mod preimage;
 mod preimage_float;
+mod preimage_rel;
 /// Granger reduced product (`DomainProduct`, `IntDomain`, `ScalarDomain`).
 pub mod product;
 mod product_ops;
@@ -53,6 +54,7 @@ mod utvpi_model;
 mod utvpi_tight;
 mod utvpi_tight_search;
 /// Generic iterative Bourdoncle WTO fixpoint solver built on `zed-ds`.
+mod wto_lattice;
 pub mod wto_solver;
 
 pub use acyclic_lin::{AcyclicLinearSolver, LinearSolution};
@@ -73,7 +75,8 @@ pub use injective::{
 };
 pub use interval::{IntInterval, Interval};
 pub use preimage::{
-    Guard, PreimageOutcome, guard_to_utvpi, narrow_float_cmp_const, narrow_guard, narrow_guards,
+    Guard, PreimageOutcome, guard_to_linear, guard_to_utvpi, narrow_float_cmp_const, narrow_guard,
+    narrow_guards,
 };
 pub use product::{DomainProduct, IntDomain, ScalarDomain};
 pub use refusal::{DomainRefusal, RefusalKind};
@@ -104,4 +107,7 @@ pub use units_affine::{
     print_canonical_base_form, rat_to_f32_exact, rat_to_f64_exact,
 };
 pub use utvpi::{UtvpiSolution, UtvpiSolver};
-pub use wto_solver::{WtoConfig, WtoLattice, WtoSolveReport, solve_wto, solve_wto_all};
+pub use wto_solver::{
+    WtoConfig, WtoCtxLattice, WtoLattice, WtoSolveReport, solve_precomputed_wto_with_ctx,
+    solve_wto, solve_wto_all, solve_wto_all_with_ctx, solve_wto_with_ctx,
+};

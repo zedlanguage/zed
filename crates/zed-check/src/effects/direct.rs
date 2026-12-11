@@ -36,6 +36,15 @@ pub(crate) fn is_builtin_void_sink_name(name: &str) -> bool {
             | "rmdir"
             | "renameFile"
             | "storeWrite"
+            | "store_open"
+            | "store_begin"
+            | "store_put"
+            | "store_delete"
+            | "store_commit"
+            | "store_rollback"
+            | "store_checkpoint"
+            | "store_migrate"
+            | "store_close"
             | "commit"
             | "rollback"
     )
@@ -173,7 +182,7 @@ pub(super) fn builtin_call_effect_detail(name: &str) -> DirectEffectDetail {
         };
     }
     match name {
-        "randomBytes" | "rand" | "random" | "envVar" | "getEnv" => {
+        "randomBytes" | "rand" | "random" | "envVar" | "getEnv" | "store_get" | "store_txn_get" => {
             DirectEffectDetail::READS_ORDER_INDEP
         }
         "now" | "wallTime" | "clockNow" | "systemZone" | "clock" | "monoTime" | "instant"

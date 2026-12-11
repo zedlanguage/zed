@@ -28,7 +28,11 @@ pub(crate) fn rewrite_module(
     }
     rw.builder
         .copy_ffi_metadata_from(module, |fid| rw.func_map.get(fid.index()).copied());
-    Ok(rw.builder.finish())
+    let func_remap: Vec<Option<FuncId>> = rw.func_map.iter().copied().map(Some).collect();
+    let mut out = rw.builder.finish();
+    crate::intrinsics_tiers::remap_intrinsics_metadata(module, &func_remap, &mut out);
+    crate::linalg_ad_meta::remap_linalg_ad_metadata(module, &func_remap, &mut out);
+    Ok(out)
 }
 
 pub(crate) struct Rewriter<'a> {

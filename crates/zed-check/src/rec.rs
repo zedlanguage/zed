@@ -10,6 +10,7 @@ mod types;
 mod types_split;
 mod widen;
 mod wto;
+mod wto_bridge;
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
@@ -27,6 +28,7 @@ pub(crate) use calls::{
 };
 pub use types::lower_all_type_sccs;
 pub(crate) use wto::check_ordered_decl_sccs;
+pub use wto::infer_recursive_fn_scc_wto;
 
 /// Stable diagnostic code: unguarded (non-contractive) recursive type cycle.
 pub const E_REC_NON_CONTRACTIVE: &str = "E_REC_NON_CONTRACTIVE";
@@ -96,6 +98,10 @@ pub struct RecUnitSummary {
     pub non_total_calls: Vec<NonTotalCallSite>,
     /// Per-loop `fix` vs `gen` classifications stored for downstream `gen-zir`/`term-verify`.
     pub fix_classifications: FastHashMap<ExprId, FixClassification>,
+    /// Target arity recorded when a value-position overload selects an arm with trailing defaults.
+    pub(crate) selected_expr_arities: FastHashMap<ExprId, u32>,
+    /// Target arity recorded when a punned argument/field selects an overload arm with trailing defaults.
+    pub(crate) selected_pun_arities: FastHashMap<crate::infer_step::PunSite, u32>,
 }
 
 impl RecUnitSummary {

@@ -200,6 +200,20 @@ impl Parser<'_> {
                     buf.push_str(raw);
                 }
             }
+            TokenKind::Ident(sym)
+                if self.interner.resolve(sym) == Some("bytes")
+                    && self.peek_at(1) == TokenKind::LParen =>
+            {
+                self.bump();
+                buf.push_str("bytes");
+                let open_pos = self.pos;
+                if let Some(close_pos) = self.find_matching_paren(open_pos) {
+                    self.push_facet_tokens(buf, open_pos, close_pos);
+                    self.pos = close_pos + 1;
+                } else if let Some(open_tok) = self.expect(TokenKind::LParen) {
+                    self.expect_close("(", open_tok.span, TokenKind::RParen);
+                }
+            }
             TokenKind::Ident(sym) if self.interner.resolve(sym) != Some("sep") => {
                 self.bump();
                 if let Some(name) = self.interner.resolve(sym) {

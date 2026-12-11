@@ -66,7 +66,8 @@ pub(super) fn starts_with_block_of(arena: &AstArena, mut id: ExprId) -> bool {
                 | Expr::Else { expr: lhs, .. }
                 | Expr::With { base: lhs, .. }
                 | Expr::WithFacet { base: lhs, .. }
-                | Expr::Without { base: lhs, .. },
+                | Expr::Without { base: lhs, .. }
+                | Expr::Remap(crate::ast::RemapClause { source: lhs, .. }),
             ) => id = *lhs,
             Some(Expr::ParBool { operands, .. }) => {
                 if let Some(&first) = operands.first() {
@@ -109,6 +110,7 @@ pub(super) fn head_unsafe_of(arena: &AstArena, root: ExprId) -> bool {
             | Expr::With { base: expr, .. }
             | Expr::WithFacet { base: expr, .. }
             | Expr::Without { base: expr, .. } => stack.push(*expr),
+            Expr::Remap(r) => r.for_each_child_expr(|e| stack.push(e)),
             Expr::Range { start, end, .. } => {
                 stack.push(*start);
                 if let Some(hi) = end {
@@ -136,7 +138,9 @@ pub(super) fn expr_prec_of(arena: &AstArena, id: ExprId) -> u8 {
         Some(Expr::Annotated { .. }) => PREC_OR,
         Some(Expr::If { .. }) if arena.if_style(id) == IfStyle::ThenElse => PREC_OR,
         Some(Expr::Is { .. }) => PREC_REL,
-        Some(Expr::With { .. } | Expr::WithFacet { .. } | Expr::Without { .. }) => PREC_REDUCE,
+        Some(
+            Expr::With { .. } | Expr::WithFacet { .. } | Expr::Without { .. } | Expr::Remap(_),
+        ) => PREC_REDUCE,
         Some(Expr::Range { .. }) => PREC_RANGE,
         Some(Expr::InfixCall { .. }) => PREC_INFIX,
         Some(Expr::Unary { .. }) => PREC_PREFIX,
@@ -355,7 +359,8 @@ pub(super) fn leading_token_of(arena: &AstArena, mut id: ExprId, mut min_prec: u
             Some(
                 Expr::With { base: lhs, .. }
                 | Expr::WithFacet { base: lhs, .. }
-                | Expr::Without { base: lhs, .. },
+                | Expr::Without { base: lhs, .. }
+                | Expr::Remap(crate::ast::RemapClause { source: lhs, .. }),
             ) => {
                 min_prec = PREC_REDUCE;
                 id = *lhs;

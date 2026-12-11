@@ -202,9 +202,17 @@ pub(crate) fn lower_unit_to_zir_with_seeds_and_roots(
     register_top_decls_filtered(&mut ctx, top_decls, live_filter)?;
     crate::elab::lower_ffi::register_ffi_decls_and_exports(&mut ctx, top_decls, live_filter)?;
     lower_registered_decls_filtered(&mut ctx, top_decls, live_filter)?;
+    crate::elab::lower_ad::lower_pending_ad_inline_lambdas(&mut ctx)?;
     ctx.take_err()?;
+    let pending_ad = std::mem::take(&mut ctx.pending_ad.entries);
     let seeds = std::mem::take(&mut ctx.must_consume_seeds);
-    let (module, func_ids) = ctx.finish();
+    let (mut module, func_ids) = ctx.finish();
+    crate::elab::lower_ad_fin::finalize_pending_ad_sites(
+        &mut module,
+        &pending_ad,
+        typed.linalg_ad.not_diff_sym,
+        interner,
+    )?;
     Ok((module, func_ids, seeds))
 }
 
@@ -248,6 +256,10 @@ pub(crate) fn enter_must_consume_expr(
                     | "approx"
                     | "layout"
                     | "nonblocking"
+                    | "store"
+                    | "commit"
+                    | "commitMode"
+                    | "check"
             )
         ) || ctx.typed.user_facets.contains(facet))
     {

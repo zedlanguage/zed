@@ -5,8 +5,13 @@
 
 /// Forward-mode automatic differentiation (`jvp`) dual-number RVSDG ZIR pass (`R6-02b/fwd-jvp`).
 pub mod ad_jvp;
+/// Strictly iterative `O(V + E)` RVSDG function-subgraph splicer for AD/symbolic lowering (`R6-02b`).
+pub mod ad_splice;
+mod ad_splice_kind;
 /// Reverse-mode automatic differentiation (`vjp`, `gradient`) RVSDG ZIR pass (`R6-02b/rev-vjp`).
 pub mod ad_vjp;
+/// Attached-plan builder hooks, compaction remapping, and `CollPatch` metadata helpers.
+mod attached_plans;
 /// Scoped RVSDG builder for constructing valid flat-arena [`ZirModule`] graphs.
 pub mod builder;
 /// Versioned binary encoder and bounds-checked iterative decoder.
@@ -67,6 +72,7 @@ pub mod intrinsics;
 pub mod intrinsics_tiers;
 /// Compact `Copy` handles and flat-arena RVSDG IR types.
 pub mod ir;
+mod ir_const;
 mod ir_ops;
 /// Immutable keypath provenance descriptors and content-addressed fact addresses.
 pub mod keypath;
@@ -77,6 +83,8 @@ pub mod keypath_lineage;
 mod keypath_text;
 /// Hierarchical mixed static/dynamic `(Shape, Stride)` layout descriptors, GF(2) swizzle algebra, and Witness Catalog certification (`R6-02a/layout-facet`).
 pub mod layout;
+/// ZIR metadata side-tables for native linalg codegen and AD/symbolic transforms (`R6-02`).
+pub mod linalg_ad_meta;
 /// Authoritative fail-closed safe domain and pointer niche unboxing classifier (`design/05-01 §3.1`).
 pub mod niche;
 /// Flat N-ary parallel temporal short-circuit boolean (`&&&` / `|||`) ZIR support (`R6-00b`).
@@ -197,6 +205,8 @@ mod theta_lower_ops;
 mod theta_validate;
 /// Post-specialization iterative `O(V + E)` interprocedural IR tree-shaking (`R9-04b/tree-shake-zir-core`).
 pub mod tree_shake;
+/// Canonical dynamic runtime type-test ZIR descriptors (`ZEDTY\x01\x00\x00`, `R1-07b/lower-expr`).
+pub mod type_test;
 /// Iterative `O((V + E) log V)` structural, acyclicity, arity, and dominance validator.
 pub mod validate;
 mod validate_arity;
@@ -207,9 +217,19 @@ pub use ad_jvp::{
     JvpConfig, JvpError, JvpKinkPolicy, JvpMathCatalog, JvpMathOp, JvpMode, JvpResult, JvpStats,
     is_differentiable_zir_type, jvp_function, jvp_module, tangent_zir_type,
 };
+pub use ad_splice::{
+    compact_module_funcs, extract_func_subgraph, splice_func_from_module,
+    splice_func_from_module_with_externs, splice_func_no_compact, splice_func_no_compact_seeded,
+};
 pub use ad_vjp::{
     VjpConfig, VjpError, VjpResult, VjpStats, VjpTapePolicy, gradient_function, gradient_module,
     vjp_function, vjp_module,
+};
+pub use attached_plans::{
+    COLL_PATCH_FLAG_ARRAY_EDITS, COLL_PATCH_FLAG_CHECK_OOB, COLL_PATCH_FLAG_MAP,
+    COLL_PATCH_FLAG_MAY_UPDATE, COLL_PATCH_FLAG_RANKED, COLL_PATCH_FLAG_SPLICE,
+    coll_patch_may_update, collect_metadata_value_deps, copy_attached_plans,
+    copy_attached_plans_into_builder,
 };
 pub use builder::{ModuleBuilder, ParamSpec};
 pub use codec_bin::{
@@ -269,6 +289,9 @@ pub use layout::{
     eval_layout_linear_index, eval_layout_offset, flatten_leaves, logical_divide, remap_transpose,
     solve_layout_gf2_stack, tile, verify_grid_bijection_equiv, verify_grid_injective, width_mask,
     zipped_divide,
+};
+pub use linalg_ad_meta::{
+    ZirAdKind, ZirAdSite, ZirLinalgOp, ZirLinalgTag, ZirStructuredKind, ad_helper_sym_seed,
 };
 pub use niche::{
     CANON_F64_NAN_BITS, CanonicalNicheContext, CanonicalNicheKind, CanonicalNichePlan,
@@ -377,5 +400,9 @@ pub use theta::{
 };
 pub use tree_shake::{
     TreeShakeRoots, TreeShakeStats, compute_reachable_funcs, tree_shake_module, tree_shake_with_rc,
+};
+pub use type_test::{
+    TYPE_TEST_SPEC_MAGIC, TypeTestCarrier, TypeTestNode, TypeTestSpec, decode_type_test_spec_value,
+    is_type_test_spec_bytes, type_test_spec_bytes,
 };
 pub use validate::validate_module;

@@ -239,6 +239,39 @@ pub fn check_key_map_expr(
     evaluate_extracted(ctx, &expr, &targets, &domains, all_exact, site_span, source)
 }
 
+/// Checks an ordered list of key-level expressions (plus optional trailing
+/// input coordinate indices for reduced `as`/`into` truncation) against the
+/// injectivity catalog without synthetic source reparsing.
+#[must_use]
+pub(crate) fn check_key_map_exprs(
+    ctx: &WitnessContext<'_>,
+    exprs: &[ExprId],
+    extra_coords: &[usize],
+    site_span: Span,
+    source: Option<&str>,
+) -> KeyMapCheckResult {
+    if exprs.len() == 1 && extra_coords.is_empty() {
+        return check_key_map_expr(ctx, exprs[0], site_span, source);
+    }
+    let (domains, all_exact) = build_coord_domains(ctx);
+    let mut parts = Vec::with_capacity(exprs.len() + extra_coords.len());
+    let mut targets = Vec::new();
+    for &eid in exprs {
+        let (e, ts) = if let Some(swiz) = swizzle::try_extract_bit_swizzle(ctx, eid, &domains) {
+            (swiz, Vec::new())
+        } else {
+            extract_key_expr(ctx, eid)
+        };
+        parts.push(e);
+        targets.extend(ts);
+    }
+    for &coord in extra_coords {
+        parts.push(KeyExpr::Coord(u32::try_from(coord).unwrap_or(u32::MAX)));
+    }
+    let tup = KeyExpr::Tuple(parts);
+    evaluate_extracted(ctx, &tup, &targets, &domains, all_exact, site_span, source)
+}
+
 /// Checks a surface key-map lambda `k -> body` or `(k, v) -> body` given the
 /// source key type `key_ty`.
 #[must_use]

@@ -261,6 +261,7 @@ impl<'a> AstTensorWalker<'a> {
             Expr::Match { scrutinee, arms } => push_match(*scrutinee, arms, &mut self.expr_work),
             Expr::With { base, updates } => push_with(*base, updates, &mut self.expr_work),
             Expr::For { gens, guard, body } => push_for(gens, *guard, *body, &mut self.expr_work),
+            Expr::Remap(r) => r.for_each_child_expr_rev(|c| self.expr_work.push(c)),
             Expr::Int(_)
             | Expr::Rat(_)
             | Expr::Float(_)

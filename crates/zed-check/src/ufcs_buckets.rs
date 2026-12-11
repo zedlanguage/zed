@@ -3,10 +3,12 @@
 //! (`E_INFIX_PRECEDENCE`) with verified closed repairs for [`crate::ufcs`].
 
 mod alias_call;
+pub(crate) mod overload_defaults;
 mod value_sel;
 
 pub(crate) use self::alias_call::try_finish_alias_call;
-pub(crate) use self::value_sel::{enter_name_expr, eval_pun_arg, expected_call_arg_types_labeled};
+pub(crate) use self::overload_defaults::{TopOverloadAliases, expected_call_arg_types_labeled};
+pub(crate) use self::value_sel::{enter_name_expr, eval_pun_arg};
 
 use zed_diag::{DiagDoc, RepairOption, TextEdit};
 use zed_hash::FastHashMap;
@@ -29,15 +31,6 @@ pub(crate) enum BucketCacheKey {
     UfcsName(SymId),
     /// Per-unit index of top-level single-name `Decl::Bind` overload aliases.
     TopAliasTable,
-}
-
-/// Per-unit top-level `Decl::Bind` overload-alias index cached once on
-/// [`TypeEnv::overload_buckets`] under [`BucketCacheKey::TopAliasTable`].
-pub(crate) struct TopOverloadAliases {
-    /// Maps single-name top-level `Decl::Bind` RHS `ExprId` -> `(DefId, has_type_annotation)`.
-    pub(crate) rhs_to_def: FastHashMap<ExprId, (DefId, bool)>,
-    /// Maps top-level multi-arm overload alias `DefId` -> target `OverloadSetId`.
-    pub(crate) aliases: FastHashMap<DefId, zed_resolve::OverloadSetId>,
 }
 
 /// First-parameter dispatch bucket for `O(1)` overload filtering and `O(N log N)`

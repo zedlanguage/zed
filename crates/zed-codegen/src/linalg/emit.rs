@@ -17,6 +17,12 @@ use super::desc::LinalgLowerError;
 use super::ir_dense::{
     build_batched_gemm_ir, build_dot_ir, build_gemm_ir, build_gemv_ir, build_outer_ir,
 };
+use super::ir_dyn::{
+    build_cross3_ir, build_cross7_ir, build_dyn_batched_gemm_ir, build_dyn_dot_ir,
+    build_dyn_gemm_ir, build_dyn_gemv_ir, build_dyn_outer_ir, build_dyn_structured_matmul_ir,
+    build_dyn_structured_matvec_ir,
+};
+use super::ir_dyn_solve::build_dyn_solve_ir;
 use super::ir_structured::{build_structured_matmul_ir, build_structured_matvec_ir};
 use super::ir_tiled::build_tiled_gemm_ir;
 use super::plan::{LinalgKernelOp, LinalgKernelPlan};
@@ -60,6 +66,16 @@ fn param_count_for_op(op: &LinalgKernelOp) -> usize {
         | LinalgKernelOp::Outer { .. }
         | LinalgKernelOp::StructuredMatmul { .. }
         | LinalgKernelOp::StructuredMatvec { .. } => 3,
+        LinalgKernelOp::DynGemm
+        | LinalgKernelOp::DynBatchedGemm
+        | LinalgKernelOp::DynGemv
+        | LinalgKernelOp::DynDot
+        | LinalgKernelOp::DynOuter
+        | LinalgKernelOp::DynStructuredMatmul { .. }
+        | LinalgKernelOp::DynStructuredMatvec { .. }
+        | LinalgKernelOp::Cross3
+        | LinalgKernelOp::Cross7
+        | LinalgKernelOp::DynSolve => 4,
     }
 }
 
@@ -86,20 +102,43 @@ fn build_op_ir(func: &mut Function, target_cfg: TargetFrontendConfig, op: &Linal
         LinalgKernelOp::SwizzleAddrEval { layout } => {
             build_swizzle_addr_eval_ir(func, target_cfg, layout);
         }
+        LinalgKernelOp::DynGemm => build_dyn_gemm_ir(func, target_cfg),
+        LinalgKernelOp::DynBatchedGemm => build_dyn_batched_gemm_ir(func, target_cfg),
+        LinalgKernelOp::DynGemv => build_dyn_gemv_ir(func, target_cfg),
+        LinalgKernelOp::DynDot => build_dyn_dot_ir(func, target_cfg),
+        LinalgKernelOp::DynOuter => build_dyn_outer_ir(func, target_cfg),
+        LinalgKernelOp::DynStructuredMatmul { kind } => {
+            build_dyn_structured_matmul_ir(func, target_cfg, *kind);
+        }
+        LinalgKernelOp::DynStructuredMatvec { kind } => {
+            build_dyn_structured_matvec_ir(func, target_cfg, *kind);
+        }
+        LinalgKernelOp::Cross3 => build_cross3_ir(func, target_cfg),
+        LinalgKernelOp::Cross7 => build_cross7_ir(func, target_cfg),
+        LinalgKernelOp::DynSolve => build_dyn_solve_ir(func, target_cfg),
     }
 }
 
 /// Declares and defines a validated [`LinalgKernelPlan`] inside any Cranelift [`Module`]
-/// (`JITModule` or `ObjectModule`).
+/// (`JITModule` or `ObjectModule`) with `Linkage::Export`.
 pub fn lower_linalg_plan_into_module<M: Module>(
     module: &mut M,
     plan: &LinalgKernelPlan,
+) -> Result<ClifFuncId, LinalgLowerError> {
+    lower_linalg_plan_with_linkage(module, plan, Linkage::Export)
+}
+
+/// Declares and defines a validated [`LinalgKernelPlan`] inside `module` with explicit [`Linkage`].
+pub(crate) fn lower_linalg_plan_with_linkage<M: Module>(
+    module: &mut M,
+    plan: &LinalgKernelPlan,
+    linkage: Linkage,
 ) -> Result<ClifFuncId, LinalgLowerError> {
     plan.validate()?;
     let mut sig = module.make_signature();
     init_i64_sig(&mut sig, param_count_for_op(&plan.op));
     let fid = module
-        .declare_function(&plan.symbol, Linkage::Export, &sig)
+        .declare_function(&plan.symbol, linkage, &sig)
         .map_err(CodegenError::from)?;
     let mut ctx = module.make_context();
     ctx.func.signature = sig;

@@ -1,13 +1,46 @@
 //! Tuple, array, record, and failure-atom primitive SSA lowering helpers.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, types};
+use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::{FuncId as ClifFuncId, Module};
+use zed_rt::tag;
 use zed_zir::ValueId;
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr, unbox_from_word};
 use crate::closure_gen::pack_words_to_slot;
 use crate::ssa_lower::FuncLowerCtx;
+
+/// Unboxes an owned runtime-returned [`zed_rt::Word`] into `out_repr`, releasing
+/// any unexpected heap object (such as `#errs(PSet)` from malformed dynamic inputs)
+/// on a cold branch whenever `out_repr` is unboxed so Perceus never leaks RC heap slots.
+pub(crate) fn unbox_owned_word<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    out_repr: ValRepr,
+    rt: Value,
+    rp: Value,
+) -> SsaVal {
+    if out_repr == ValRepr::BoxedWord {
+        return SsaVal::Word(rt, rp);
+    }
+    let is_heap = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, rt, tag::HEAP_PTR as i64);
+    let dec_blk = fl.builder.create_block();
+    let cont_blk = fl.builder.create_block();
+    fl.builder.ins().brif(is_heap, dec_blk, &[], cont_blk, &[]);
+    fl.builder.switch_to_block(dec_blk);
+    fl.builder.seal_block(dec_blk);
+    let dec = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.dec_rc_atomic, fl.builder.func);
+    fl.builder.ins().call(dec, &[fl.ctx_val, rt, rp]);
+    fl.builder.ins().jump(cont_blk, &[]);
+    fl.builder.switch_to_block(cont_blk);
+    fl.builder.seal_block(cont_blk);
+    unbox_from_word(&mut fl.builder, out_repr, rt, rp)
+}
 
 pub(crate) fn emit_word_seq_alloc<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -70,7 +103,7 @@ pub(crate) fn emit_tuple_get<M: Module>(
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
     };
-    unbox_from_word(&mut fl.builder, out_repr, rt, rp)
+    unbox_owned_word(fl, out_repr, rt, rp)
 }
 
 pub(crate) fn emit_array_get<M: Module>(
@@ -107,7 +140,7 @@ pub(crate) fn emit_array_get<M: Module>(
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
     };
-    unbox_from_word(&mut fl.builder, out_repr, rt, rp)
+    unbox_owned_word(fl, out_repr, rt, rp)
 }
 
 pub(crate) fn emit_array_slice<M: Module>(
@@ -134,7 +167,7 @@ pub(crate) fn emit_array_slice<M: Module>(
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
     };
-    unbox_from_word(&mut fl.builder, out_repr, rt, rp)
+    unbox_owned_word(fl, out_repr, rt, rp)
 }
 
 pub(crate) fn emit_unary_rt_word<M: Module>(
@@ -155,7 +188,7 @@ pub(crate) fn emit_unary_rt_word<M: Module>(
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
     };
-    unbox_from_word(&mut fl.builder, out_repr, rt, rp)
+    unbox_owned_word(fl, out_repr, rt, rp)
 }
 
 pub(crate) fn emit_atom_wrap<M: Module>(
@@ -290,7 +323,7 @@ pub(crate) fn emit_record_get<M: Module>(
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
     };
-    unbox_from_word(&mut fl.builder, out_repr, ot, op)
+    unbox_owned_word(fl, out_repr, ot, op)
 }
 
 pub(crate) fn emit_record_with<M: Module>(
@@ -317,5 +350,5 @@ pub(crate) fn emit_record_with<M: Module>(
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
     };
-    unbox_from_word(&mut fl.builder, out_repr, ot, op)
+    unbox_owned_word(fl, out_repr, ot, op)
 }

@@ -157,7 +157,7 @@ pub(super) fn kprim3_vv(
 }
 
 /// Emits a `for idx in 0..limit` loop over `Term::Gen` with state `(idx, acc)`.
-pub(super) fn emit_kcounted_gen<F>(
+pub(crate) fn emit_kcounted_gen<F>(
     ctx: &mut KernelLowerer<'_>,
     limit: TermId,
     init_acc: TermId,

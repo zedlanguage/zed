@@ -101,6 +101,19 @@ pub(crate) enum CollectionOp {
     IntervalSetLen,
     IntervalSetCount,
     IntervalSetIsEmpty,
+    CollSum {
+        is_float: bool,
+    },
+    CollFirst,
+    CollLast,
+    StrJoin,
+    CollFoldl,
+    CollFlatMap,
+    CollDomain {
+        is_map: bool,
+        is_set: bool,
+    },
+    StrSliceRange,
 }
 
 /// Returns `true` when `name` is one of the built-in polymorphic collection

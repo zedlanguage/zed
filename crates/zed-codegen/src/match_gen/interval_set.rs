@@ -41,7 +41,8 @@ pub(crate) fn is_interval_set_unit_const(
 ) -> bool {
     out_vid.is_some_and(|v| zir.edge_fact(v).is_some_and(|f| f.ty == ZirType::Unit))
         && (zed_zir::is_interval_set_spec_bytes(bytes)
-            || zed_zir::is_interval_set_make_marker(bytes))
+            || zed_zir::is_interval_set_make_marker(bytes)
+            || zed_zir::is_type_test_spec_bytes(bytes))
 }
 
 /// Packs runtime `IntervalSet` constructor items prefixed with

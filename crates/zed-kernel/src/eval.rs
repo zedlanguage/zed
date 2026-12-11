@@ -1,8 +1,5 @@
 //! Explicit iterative stack-machine evaluator for the 7-generator Zed kernel.
-//!
-//! Uses a flat heap `Vec<Frame>` worklist with tail-call frame reuse so
-//! arbitrarily deep expressions and calls (50,000+ depth) never overflow the
-//! call stack and require zero fake-`async` trampolines.
+//! Uses a flat heap `Vec<Frame>` worklist with tail-call frame reuse.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,6 +74,7 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) provenance: Option<Box<ProvenanceTracker>>,
     pub(crate) func_fuel: Option<Box<FuncFuelState>>,
     pub(crate) func_memo: Option<Box<FuncMemoState>>,
+    pub(crate) ext_store_state: Option<Box<dyn std::any::Any>>,
 }
 
 pub(crate) enum FoldOpEval {
@@ -126,6 +124,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             provenance: None,
             func_fuel: None,
             func_memo: None,
+            ext_store_state: None,
         }
     }
 

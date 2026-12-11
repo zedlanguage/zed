@@ -158,6 +158,12 @@ pub(super) fn stmt_rhs_exprs(ast: &AstArena, sid: StmtId, out: &mut Vec<ExprId>)
         ) => {
             out.push(*value);
         }
+        Some(Stmt::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => push_indexed_rhs_exprs(keys, *value, boundaries, out),
         Some(Stmt::Decl(raw)) => match ast.decl(unwrap_annotated(ast, *raw)) {
             Some(Decl::Bind { value, .. } | Decl::Expr(value) | Decl::Push { value, .. }) => {
                 out.push(*value);
@@ -167,27 +173,34 @@ pub(super) fn stmt_rhs_exprs(ast: &AstArena, sid: StmtId, out: &mut Vec<ExprId>)
                 value,
                 boundaries,
                 ..
-            }) => {
-                for k in keys {
-                    match *k {
-                        zed_syntax::ast::IndexKey::Bound { iter, .. } => out.push(iter),
-                        zed_syntax::ast::IndexKey::Expr { expr, .. } => out.push(expr),
-                    }
-                }
-                out.push(*value);
-                for b in boundaries {
-                    for k in &b.keys {
-                        match *k {
-                            zed_syntax::ast::IndexKey::Bound { iter, .. } => out.push(iter),
-                            zed_syntax::ast::IndexKey::Expr { expr, .. } => out.push(expr),
-                        }
-                    }
-                    out.push(b.value);
-                }
-            }
+            }) => push_indexed_rhs_exprs(keys, *value, boundaries, out),
             _ => {}
         },
         _ => {}
+    }
+}
+
+fn push_indexed_rhs_exprs(
+    keys: &[zed_syntax::ast::IndexKey],
+    value: ExprId,
+    boundaries: &[zed_syntax::ast::BoundaryItem],
+    out: &mut Vec<ExprId>,
+) {
+    for k in keys {
+        match *k {
+            zed_syntax::ast::IndexKey::Bound { iter, .. } => out.push(iter),
+            zed_syntax::ast::IndexKey::Expr { expr, .. } => out.push(expr),
+        }
+    }
+    out.push(value);
+    for b in boundaries {
+        for k in &b.keys {
+            match *k {
+                zed_syntax::ast::IndexKey::Bound { iter, .. } => out.push(iter),
+                zed_syntax::ast::IndexKey::Expr { expr, .. } => out.push(expr),
+            }
+        }
+        out.push(b.value);
     }
 }
 

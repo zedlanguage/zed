@@ -321,19 +321,16 @@ pub(crate) fn finish_kcall_with_args(
         KCallKind::TargetHasIntrinsic => {
             ctx.arena.alloc_spanned(Term::Lit(Value::Bool(false)), span)
         }
-        KCallKind::Atom(name) => ctx.arena.alloc_spanned(
-            Term::Atom {
-                name,
-                payload: args,
-            },
-            span,
-        ),
+        KCallKind::Atom(name) => {
+            crate::elab::corpus_khelpers::emit_kernel_atom_wrap(ctx, call_id, name, args, span)
+        }
         KCallKind::Prelude {
             name,
             arg_is_str,
             cast_kind,
+            arg_ty,
         } => wrap_kcall_atom_bubbles(ctx, args, bubbles, span, |c, call_args| {
-            emit_kprelude(c, name, arg_is_str, cast_kind, &call_args, span)
+            emit_kprelude(c, name, arg_is_str, cast_kind, arg_ty, &call_args, span)
         })?,
     };
     vals.push(term);

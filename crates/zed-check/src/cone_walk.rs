@@ -91,6 +91,11 @@ fn push_children_rev(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId>) {
         }
         E::Loop { body, .. } => s.push(*body),
         E::Block { stmts, tail } => push_block_rev(ast, stmts, *tail, s),
+        E::Without { base, args, .. } => {
+            let xs = args.as_deref().unwrap_or(&[]);
+            s.extend(xs.iter().rev().filter_map(|a| a.value).chain([*base]));
+        }
+        E::Remap(r) => r.for_each_child_expr_rev(|c| s.push(c)),
         _ => {}
     }
 }

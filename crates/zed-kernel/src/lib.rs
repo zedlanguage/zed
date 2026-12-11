@@ -49,6 +49,7 @@ mod join_nway_prims;
 mod join_prims;
 pub mod keypath;
 mod keypath_hash;
+mod keypath_prims;
 pub mod lineage;
 mod lineage_hooks;
 mod pmap;
@@ -68,6 +69,8 @@ pub mod term;
 mod term_hash;
 mod term_hash_nodes;
 mod term_prim;
+pub mod type_test;
+mod type_test_dec;
 pub mod value;
 mod value_debug;
 mod value_into;
@@ -101,8 +104,9 @@ pub use crate::prim_str_ext::eval_prim_str_ext;
 pub use crate::reduce::{CanonicalTreeFold, CompensatedSum, fold_values_prim};
 pub use crate::reduce_exact::ExactSum;
 pub use crate::term::{
-    ClassesMode, DiscardMode, FixKind, FoldOp, FoldPolicy, GuardPos, KernelDagChunk, MatchArm,
-    ParBoolOp, ParForkJoinMode, Pattern, PortOp, Prim, ReindexWitness, Term, TermArena, TermId,
+    ClassesMode, DiscardMode, FixKind, FoldOp, FoldPolicy, GrammarEvaluator, GuardPos,
+    KernelDagChunk, MatchArm, ParBoolOp, ParForkJoinMode, Pattern, PortOp, Prim, ReindexWitness,
+    StoreEvaluator, Term, TermArena, TermId,
 };
 pub use crate::value::{
     Closure, FamilyId, IntRange, SurfaceOrdering, Value, ieee_order, merge_failure_atoms,

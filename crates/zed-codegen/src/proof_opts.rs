@@ -1,12 +1,4 @@
-//! Proof-driven lowering optimization analysis over [`ZirModule`] + [`ModuleRcPlan`]
-//! (`R1-08a` `proof-opts`).
-//!
-//! Runs in a single deterministic `O(V + E)` pass exploiting [`EdgeFact`] proofs:
-//! 1. Unboxed scalar register promotion (`UnboxedI64`/`F64`/`Bool`/`Unit`/`Atom`),
-//! 2. Div-by-zero, signed `i64` overflow, and array bounds trap elision,
-//! 3. Constant/singleton folding and `Gamma` dead-branch elimination,
-//! 4. Pure-region dead-code elimination (DCE) and local SSA value numbering (LVN/CSE),
-//! 5. Perceus [`RcOp::TryReuse`] lowering annotations.
+//! Proof-driven lowering optimization analysis (`R1-08a` `proof-opts`, `O(V + E)`).
 
 use zed_ds::{DenseMap, Id};
 use zed_hash::FastHashMap;
@@ -65,6 +57,8 @@ pub struct OptStats {
     pub tail_calls_lowered: usize,
     /// Union/singleton values eligible for safe niche tag elimination (`R7-00`).
     pub niche_unboxed: usize,
+    /// Native Cranelift linear-algebra kernels lowered via `zed-codegen/src/linalg/` (`R6-02a`).
+    pub linalg_kernels_lowered: usize,
 }
 
 /// Per-node optimization decisions consumed by SSA lowering.
@@ -441,6 +435,16 @@ fn analyze_prim_node(
     let Some(&out) = outputs.first() else {
         return;
     };
+    if matches!(
+        op,
+        PrimOp::RtCompile
+            | PrimOp::GrammarParse
+            | PrimOp::GrammarSerialize
+            | PrimOp::GrammarParseRecover
+            | PrimOp::StoreOp
+    ) {
+        return;
+    }
     if op == PrimOp::ArrayMake {
         st.known_array_len.insert(out, Some(inputs.len()));
         return;
@@ -470,9 +474,7 @@ fn analyze_prim_node(
             st.known_bounds
                 .insert(out, Some((i128::from(k), i128::from(k))));
         }
-        for &inp in inputs {
-            dec_use(st.use_counts, inp);
-        }
+        inputs.iter().for_each(|&v| dec_use(st.use_counts, v));
         st.stats.const_folded += 1;
         return;
     }
@@ -487,9 +489,7 @@ fn analyze_prim_node(
         if let Some(&prev) = lvn.get(&key) {
             info.cse_alias = Some(prev);
             inc_use(st.use_counts, prev);
-            for &inp in inputs {
-                dec_use(st.use_counts, inp);
-            }
+            inputs.iter().for_each(|&v| dec_use(st.use_counts, v));
             st.stats.lvn_eliminated += 1;
         } else {
             lvn.insert(key, out);

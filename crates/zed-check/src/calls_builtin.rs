@@ -63,6 +63,29 @@ pub(crate) fn try_check_builtin_method(
     if let Some(ty) = crate::stream_ops::try_check_stream_method(env, inputs, site, args) {
         return Some(ty);
     }
+    if let [recv_arg] = args
+        && let Some(ty) = crate::user_grammar_wire::try_check_grammar_instance_serialize(
+            env,
+            inputs.interner,
+            site.call_id,
+            site.callee_name,
+            recv_arg.ty,
+            false,
+            site.span,
+        )
+    {
+        return Some(ty);
+    }
+    if let Some(ty) = crate::coll_corpus::try_check_corpus_coll_method(
+        env,
+        inputs,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+    ) {
+        return Some(ty);
+    }
     crate::coll_methods::try_check_coll_method(
         env,
         inputs.ast,
@@ -105,6 +128,14 @@ pub(crate) fn try_check_builtin_callee(
             site.span,
         );
     }
+    if cname == "compile" {
+        return crate::rt_compile_wire::try_check_rt_compile_call(env, inputs, site, args);
+    }
+    if let Some(ty) =
+        crate::persist_store_wire::try_check_store_builtin_call(env, inputs, site, cname, args)
+    {
+        return Some(ty);
+    }
     if crate::coll_ops::is_builtin_coll_ctor_name(cname) {
         return Some(crate::coll_ops::check_coll_ctor(
             env,
@@ -125,6 +156,14 @@ pub(crate) fn try_check_builtin_callee(
             args,
             site.span,
         ));
+    }
+    if let Some(ty) =
+        crate::ad::wire::try_check_poly_numeric_builtin(env, inputs, site, cname, args)
+    {
+        return Some(ty);
+    }
+    if let Some(ty) = crate::ad::wire::try_check_ad_or_sym_callee(env, inputs, site, cname, args) {
+        return Some(ty);
     }
     if let Some(ty) = crate::join::try_check_join_callee(env, inputs, site, cname, cspan, args) {
         return Some(ty);

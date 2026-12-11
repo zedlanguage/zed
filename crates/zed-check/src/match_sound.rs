@@ -7,12 +7,13 @@
 //! undiscriminated union variants.
 
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Pat, PatId};
+use zed_syntax::ast::{AstArena, Pat, PatField, PatId};
 use zed_types::{
     Carrier, MatchTracker, PatArena, TypeId, TypeNode, is_subtype, narrow_union_type,
     project_atom_payload, project_tuple_elem,
 };
 
+use crate::atom_fields::AtomFieldSlotPlan;
 use crate::diag::undiscriminated_pat_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
@@ -154,30 +155,16 @@ fn check_pat_node(
             name,
             positional,
             fields,
-        } => {
-            let pay_ty = match atom_index {
-                Some(idx) if idx.source_ty() == cur_ty => {
-                    idx.project_payload(&mut env.arena, *name)
-                }
-                _ => project_atom_payload(&mut env.arena, cur_ty, *name),
-            };
-            if pay_ty == env.arena.never {
-                return;
-            }
-            if !fields.is_empty() {
-                check_record_node(env, inputs, pats, lowered, pid, fields, None, pay_ty, work);
-            } else if positional.len() == 1 {
-                work.push((positional[0], pay_ty));
-            } else if positional.len() > 1 {
-                if pay_ty == env.arena.any {
-                    for &sub in positional.iter().rev() {
-                        work.push((sub, pay_ty));
-                    }
-                } else {
-                    check_tuple_node(env, inputs, pats, lowered, pid, positional, pay_ty, work);
-                }
-            }
-        }
+        } => check_atom_node(
+            env,
+            inputs,
+            pats,
+            lowered,
+            atom_index,
+            (pid, *name, cur_ty),
+            (positional, fields),
+            work,
+        ),
         Pat::Range { .. } => check_range_node(env, inputs, pid, cur_ty),
         Pat::Tuple(items) if items.is_empty() => check_scalar_lit_guard(env, pid, pat, cur_ty),
         Pat::Tuple(items) => {
@@ -193,6 +180,54 @@ fn check_pat_node(
             );
         }
         lit => check_scalar_lit_guard(env, pid, lit, cur_ty),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "atom pattern soundness dispatcher threads env, inputs, lowered maps, atom index, and worklist"
+)]
+fn check_atom_node(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    pats: &PatArena,
+    lowered: &LoweredArmPat,
+    atom_index: Option<&FlatAtomUnionIndex>,
+    (pid, name, cur_ty): (PatId, zed_intern::SymId, TypeId),
+    (positional, fields): (&[PatId], &[PatField]),
+    work: &mut Vec<(PatId, TypeId)>,
+) {
+    let pay_ty = match atom_index {
+        Some(idx) if idx.source_ty() == cur_ty => idx.project_payload(&mut env.arena, name),
+        _ => project_atom_payload(&mut env.arena, cur_ty, name),
+    };
+    if pay_ty == env.arena.never {
+        return;
+    }
+    if !fields.is_empty() {
+        if let Some(plan) = env.atom_fields.pat_slot_plan(pid).cloned() {
+            check_atom_field_slots(
+                env,
+                inputs,
+                pats,
+                lowered,
+                pid,
+                (fields, &plan, pay_ty),
+                work,
+            );
+        } else {
+            check_record_node(env, inputs, pats, lowered, pid, fields, None, pay_ty, work);
+        }
+    } else if positional.len() == 1 {
+        work.push((positional[0], pay_ty));
+    } else if positional.len() > 1 {
+        if pay_ty == env.arena.any {
+            for &sub in positional.iter().rev() {
+                work.push((sub, pay_ty));
+            }
+        } else {
+            check_tuple_node(env, inputs, pats, lowered, pid, positional, pay_ty, work);
+        }
     }
 }
 
@@ -229,6 +264,57 @@ fn check_scalar_lit_guard(env: &mut TypeEnv, pid: PatId, pat: &Pat, cur_ty: Type
     }
 }
 
+fn validate_tuple_carrier_arity(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    pid: PatId,
+    arity: usize,
+    cur_ty: TypeId,
+) -> Option<TypeId> {
+    let carriers = env.arena.carriers(cur_ty);
+    if !carriers.contains(Carrier::Tuple) {
+        return None;
+    }
+    if !carriers
+        .diff(Carrier::Tuple.mask().union(Carrier::Atom.mask()))
+        .is_empty()
+    {
+        refuse_pat(
+            env,
+            inputs,
+            pid,
+            "tuple pattern cannot be distinguished from non-tuple non-atom values",
+            cur_ty,
+        );
+        return None;
+    }
+    let has_atom = carriers.contains(Carrier::Atom);
+    let tup_ty = if has_atom {
+        let not_atom = env.arena.neg(env.arena.any_atom);
+        narrow_union_type(&mut env.arena, cur_ty, not_atom).unwrap_or(env.arena.never)
+    } else {
+        cur_ty
+    };
+    if tup_ty == env.arena.never {
+        return None;
+    }
+    let shape = env.arena.tuple(vec![env.arena.any; arity]);
+    if is_subtype(&env.arena, tup_ty, shape) != Ok(true) {
+        refuse_pat(
+            env,
+            inputs,
+            pid,
+            "tuple pattern length cannot be distinguished dynamically across mixed tuple arities",
+            tup_ty,
+        );
+        return None;
+    }
+    if has_atom {
+        env.pat_guard_plans.insert(pid, PatGuardPlan::not_atom());
+    }
+    Some(tup_ty)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "tuple pattern soundness check validates carrier, arity, and progressive element narrowing"
@@ -243,47 +329,9 @@ fn check_tuple_node(
     cur_ty: TypeId,
     work: &mut Vec<(PatId, TypeId)>,
 ) {
-    let carriers = env.arena.carriers(cur_ty);
-    if !carriers.contains(Carrier::Tuple) {
+    let Some(tup_ty) = validate_tuple_carrier_arity(env, inputs, pid, items.len(), cur_ty) else {
         return;
-    }
-    if !carriers
-        .diff(Carrier::Tuple.mask().union(Carrier::Atom.mask()))
-        .is_empty()
-    {
-        refuse_pat(
-            env,
-            inputs,
-            pid,
-            "tuple pattern cannot be distinguished from non-tuple non-atom values",
-            cur_ty,
-        );
-        return;
-    }
-    let has_atom = carriers.contains(Carrier::Atom);
-    let tup_ty = if has_atom {
-        let not_atom = env.arena.neg(env.arena.any_atom);
-        narrow_union_type(&mut env.arena, cur_ty, not_atom).unwrap_or(env.arena.never)
-    } else {
-        cur_ty
     };
-    if tup_ty == env.arena.never {
-        return;
-    }
-    let shape = env.arena.tuple(vec![env.arena.any; items.len()]);
-    if is_subtype(&env.arena, tup_ty, shape) != Ok(true) {
-        refuse_pat(
-            env,
-            inputs,
-            pid,
-            "tuple pattern length cannot be distinguished dynamically across mixed tuple arities",
-            tup_ty,
-        );
-        return;
-    }
-    if has_atom {
-        env.pat_guard_plans.insert(pid, PatGuardPlan::not_atom());
-    }
     if let Some(TypeNode::Tuple(elems)) = env.arena.get(tup_ty).cloned() {
         for (&sub, &ety) in items.iter().zip(elems.iter()).rev() {
             work.push((sub, ety));
@@ -300,6 +348,51 @@ fn check_tuple_node(
             let (acc, _) = pats.pat_types(&mut env.arena, sub_idx);
             let mut mask = vec![env.arena.any; items.len()];
             mask[idx] = acc;
+            let filter = env.arena.tuple(mask);
+            cur = narrow_union_type(&mut env.arena, cur, filter).unwrap_or(cur);
+        }
+    }
+}
+
+fn check_atom_field_slots(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    pats: &PatArena,
+    lowered: &LoweredArmPat,
+    pid: PatId,
+    (fields, plan, pay_ty): (&[PatField], &AtomFieldSlotPlan, TypeId),
+    work: &mut Vec<(PatId, TypeId)>,
+) {
+    if plan.total_arity == 1 {
+        if let Some(sub) = fields.first().and_then(|f| f.pat) {
+            work.push((sub, pay_ty));
+        }
+        return;
+    }
+    if pay_ty == env.arena.any {
+        for f in fields.iter().rev() {
+            if let Some(sub) = f.pat {
+                work.push((sub, pay_ty));
+            }
+        }
+        return;
+    }
+    let Some(mut cur) = validate_tuple_carrier_arity(env, inputs, pid, plan.total_arity, pay_ty)
+    else {
+        return;
+    };
+    for (f, &slot) in fields.iter().zip(&plan.field_slots) {
+        let Some(sub) = f.pat else {
+            continue;
+        };
+        let ety = project_tuple_elem(&mut env.arena, cur, plan.total_arity, slot);
+        work.push((sub, ety));
+        if is_active_subpat(inputs.ast, sub)
+            && let Some(&sub_idx) = lowered.ast_to_pat.get(&sub)
+        {
+            let (acc, _) = pats.pat_types(&mut env.arena, sub_idx);
+            let mut mask = vec![env.arena.any; plan.total_arity];
+            mask[slot] = acc;
             let filter = env.arena.tuple(mask);
             cur = narrow_union_type(&mut env.arena, cur, filter).unwrap_or(cur);
         }

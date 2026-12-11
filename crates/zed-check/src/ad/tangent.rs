@@ -106,6 +106,15 @@ fn classify_enter(
             frames.push(ClassFrame::Combine(cur, 1));
             frames.push(ClassFrame::Enter(elem));
         }
+        TypeNode::Morphism {
+            guarantee,
+            permission,
+            val,
+            finite: true,
+        } if is_sized_array_morphism(arena, guarantee, permission) => {
+            frames.push(ClassFrame::Combine(cur, 1));
+            frames.push(ClassFrame::Enter(val));
+        }
         TypeNode::Union(arms) => classify_union(arena, cur, &arms, memo, frames, results),
         TypeNode::Fn { params, ret } => {
             frames.push(ClassFrame::Combine(cur, params.len() + 1));
@@ -150,8 +159,13 @@ enum TanBuild {
     Tuple(TypeId, usize),
     Record(TypeId, Vec<SymId>, bool),
     Array(TypeId, Option<zed_domains::IntDomain>),
+    SizedMorphism(TypeId, TypeId, TypeId),
     Union(TypeId, usize),
     Fn(TypeId, Vec<TypeId>, TypeId),
+}
+
+fn is_sized_array_morphism(arena: &TypeArena, guarantee: TypeId, permission: TypeId) -> bool {
+    guarantee == permission && matches!(arena.get(guarantee), Some(TypeNode::Int(_)))
 }
 
 enum TanFrame {
@@ -226,6 +240,17 @@ fn enter_tangent_node(
             frames.push(TanFrame::Build(TanBuild::Array(cur, len)));
             frames.push(TanFrame::Enter(elem));
         }
+        TypeNode::Morphism {
+            guarantee,
+            permission,
+            val,
+            finite: true,
+        } if is_sized_array_morphism(arena, guarantee, permission) => {
+            frames.push(TanFrame::Build(TanBuild::SizedMorphism(
+                cur, guarantee, permission,
+            )));
+            frames.push(TanFrame::Enter(val));
+        }
         TypeNode::Union(arms) => enter_tangent_union(arena, cur, &arms, memo, frames, out),
         TypeNode::Fn { params, ret } => {
             let p_vec: Vec<TypeId> = params.to_vec();
@@ -290,6 +315,16 @@ fn build_tangent_frame(
             let tid = arena.intern(TypeNode::Array {
                 elem: elem_tan,
                 len,
+            });
+            push_tan_leaf(cur, tid, memo, out);
+        }
+        TanBuild::SizedMorphism(cur, guarantee, permission) => {
+            let elem_tan = out.pop().unwrap_or(arena.unit);
+            let tid = arena.intern(TypeNode::Morphism {
+                guarantee,
+                permission,
+                val: elem_tan,
+                finite: true,
             });
             push_tan_leaf(cur, tid, memo, out);
         }

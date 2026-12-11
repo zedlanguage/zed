@@ -11,9 +11,10 @@ use zed_span::Span;
 use zed_syntax::ast::{Pat, PatField, PatId};
 use zed_types::{
     PatArena, PatIdx, TypeArena, TypeId, TypeNode, narrow_union_type, project_atom_payload,
-    project_record_field, project_tuple_elem,
+    project_tuple_elem,
 };
 
+use crate::atom_fields::{AtomFieldSlotPlan, project_atom_field_ty};
 use crate::diag::or_pat_binding_mismatch_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
@@ -216,20 +217,16 @@ fn visit_bind_pat(
             let arity = items.len();
             for (i, &sub) in items.iter().enumerate().rev() {
                 let elem_ty = project_tuple_elem(&mut env.arena, ty, arity, i);
-                work.push(BindStep::Visit {
-                    pid: sub,
-                    ty: elem_ty,
-                    in_top_or_chain: false,
-                });
+                push_sub_visit(work, sub, elem_ty);
             }
         }
         Pat::Atom {
             name,
             fields,
             positional,
-        } => bind_atom_in_pat(env, *name, fields, positional, ty, cur_scope, work),
+        } => bind_atom_in_pat(env, (pid, *name), fields, positional, ty, cur_scope, work),
         Pat::Record(fields) | Pat::Ctor { fields, .. } => {
-            bind_fields_in_pat(env, fields, ty, cur_scope, work);
+            bind_fields_in_pat(env, fields, ty, None, cur_scope, work);
         }
         Pat::Or(alts) => visit_bind_or(inputs, lowered, pid, alts, ty, in_top_or_chain, work),
         Pat::List { items, rest } => {
@@ -278,7 +275,7 @@ fn visit_bind_or(
 
 fn bind_atom_in_pat(
     env: &mut TypeEnv,
-    name: SymId,
+    (pid, name): (PatId, SymId),
     fields: &[PatField],
     positional: &[PatId],
     ty: TypeId,
@@ -289,24 +286,24 @@ fn bind_atom_in_pat(
         return;
     }
     let pay_ty = project_atom_payload(&mut env.arena, ty, name);
-    bind_fields_in_pat(env, fields, pay_ty, cur_scope, work);
+    let slot_plan = env.atom_fields.pat_slot_plan(pid).cloned();
+    bind_fields_in_pat(env, fields, pay_ty, slot_plan.as_ref(), cur_scope, work);
     if positional.len() == 1 {
-        work.push(BindStep::Visit {
-            pid: positional[0],
-            ty: pay_ty,
-            in_top_or_chain: false,
-        });
+        push_sub_visit(work, positional[0], pay_ty);
     } else {
-        let arity = positional.len();
         for (i, &sub) in positional.iter().enumerate().rev() {
-            let elem_ty = project_tuple_elem(&mut env.arena, pay_ty, arity, i);
-            work.push(BindStep::Visit {
-                pid: sub,
-                ty: elem_ty,
-                in_top_or_chain: false,
-            });
+            let elem_ty = project_tuple_elem(&mut env.arena, pay_ty, positional.len(), i);
+            push_sub_visit(work, sub, elem_ty);
         }
     }
+}
+
+fn push_sub_visit(work: &mut Vec<BindStep>, pid: PatId, ty: TypeId) {
+    work.push(BindStep::Visit {
+        pid,
+        ty,
+        in_top_or_chain: false,
+    });
 }
 
 #[expect(
@@ -336,11 +333,7 @@ fn bind_list_in_pat(
         record_binding(cur_scope, sym, def_id, rest_ty);
     }
     for &sub in items.iter().rev() {
-        work.push(BindStep::Visit {
-            pid: sub,
-            ty: elem_ty,
-            in_top_or_chain: false,
-        });
+        push_sub_visit(work, sub, elem_ty);
     }
 }
 
@@ -348,17 +341,14 @@ fn bind_fields_in_pat(
     env: &mut TypeEnv,
     fields: &[PatField],
     rec_ty: TypeId,
+    slot_plan: Option<&AtomFieldSlotPlan>,
     cur_scope: &mut BindMap,
     work: &mut Vec<BindStep>,
 ) {
-    for f in fields.iter().rev() {
-        let f_ty = project_record_field(&mut env.arena, rec_ty, f.name);
+    for (idx, f) in fields.iter().enumerate().rev() {
+        let f_ty = project_atom_field_ty(&mut env.arena, rec_ty, f.name, idx, slot_plan);
         if let Some(sub) = f.pat {
-            work.push(BindStep::Visit {
-                pid: sub,
-                ty: f_ty,
-                in_top_or_chain: false,
-            });
+            push_sub_visit(work, sub, f_ty);
         } else {
             let def_id = env.binder_defs.get(&(f.name, f.span)).copied();
             record_binding(cur_scope, f.name, def_id, f_ty);

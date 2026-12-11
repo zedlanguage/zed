@@ -214,32 +214,13 @@ fn dwarf5_left_edge_and_no_lp_units_port_caps_roundtrip_and_failed_archive_build
         }),
         Err(CodegenError::Io(_))
     ));
-    for f in [
-        "rt_shims.rs",
-        "rt_atoms.rs",
-        "rt_atoms_hole.rs",
-        "rt_arith.rs",
-        "rt_cmp.rs",
-        "rt_coll.rs",
-        "rt_coll_seq.rs",
-        "rt_coll_map.rs",
-        "rt_discard.rs",
-        "rt_restitute.rs",
-        "rt_join_seq.rs",
-        "rt_join_seq_ops.rs",
-        "rt_join_seq_slice.rs",
-        "rt_join_summary.rs",
-        "rt_join_scan.rs",
-        "rt_join_scan_par.rs",
-        "rt_join_scan_par_tuple.rs",
-        "rt_join_ops.rs",
-        "rt_join_nway.rs",
-        "rt_remap.rs",
-        "rt_cli.rs",
-        "rt_str.rs",
-        "rt_cast_str.rs",
-    ] {
-        fs::write(fake_ws.join("crates/zed-codegen/src").join(f), "")?;
+    for name in zed_codegen::ARCHIVE_RT_MODULES {
+        fs::write(
+            fake_ws
+                .join("crates/zed-codegen/src")
+                .join(format!("{name}.rs")),
+            "",
+        )?;
     }
 
     // 3c. Missing Cargo.lock fails during archive key hashing

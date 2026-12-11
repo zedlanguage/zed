@@ -65,16 +65,19 @@ impl DagExecutor for WaveDagExecutor<'_> {
         &mut self,
         dag: &CompileDag,
         members: &[CompileNodeId],
-        _wto: &[WtoElem],
+        wto: &[WtoElem],
     ) -> bool {
-        for &m in members {
+        let Some(ordered) = crate::pe_barrier::walk_wto_scc_members(members, wto) else {
+            return false;
+        };
+        for &(m, _) in &ordered {
             if !all_upstream_pe_settled(dag, m, self.pe_nodes, &self.pe_done) {
                 self.quiescence_ok = false;
             }
         }
-        let spec_members: Vec<usize> = members
+        let spec_members: Vec<usize> = ordered
             .iter()
-            .filter_map(|&m| self.fact_node_to_spec[m.index()])
+            .filter_map(|&(m, _)| self.fact_node_to_spec[m.index()])
             .collect();
         if !spec_members.is_empty() {
             self.solve_scc_wto(&spec_members);

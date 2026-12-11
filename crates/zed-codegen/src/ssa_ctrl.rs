@@ -16,7 +16,9 @@ use crate::ssa_ctrl_branch::{find_gamma_node, lower_gamma_selector};
 use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
 use crate::ssa_lower_ext::{emit_direct_call_or_fueled, emit_theta_branch_with_fuel};
 pub use crate::ssa_ports::emit_port_call;
-use crate::ssa_restitute::{emit_else_unhandled_drops, emit_extra_callee_tag_drops};
+use crate::ssa_restitute::{
+    emit_else_unhandled_drops, emit_extra_callee_tag_drops, release_discarded_else_body_results,
+};
 use crate::tail_lower::{
     RegionOutcome, append_merge_params, finish_lazy_merge, jump_to_lazy_merge, jump_with_results,
     unpack_block_results,
@@ -166,9 +168,7 @@ pub fn emit_theta<M: Module>(
         .active_frame_slots
         .init_scope_slots(&mut fl.builder, body);
 
-    let body_res = if let Some(res) =
-        crate::loop_gen_body_ssa::try_lower_theta_loop_gen(fl, body, &body_params)
-    {
+    let body_res = if let Some(res) = crate::ssa_gen::try_lower_theta_gen(fl, body, &body_params) {
         res
     } else {
         lower_region(fl, body)?
@@ -402,6 +402,7 @@ fn emit_else_arm<M: Module>(
 ) -> Result<(), CodegenError> {
     let released =
         release_untracked_handler_atom(fl, ectx.body, handler, ectx.caught.0, ectx.caught.1);
+    release_discarded_else_body_results(fl, ectx.body, handler, ectx.body_res);
     let first = if released {
         SsaVal::Atom(ectx.atom_id_val)
     } else {

@@ -57,8 +57,8 @@ pub use poly::Poly;
 pub use poly_expand::expand;
 pub use poly_mono::Monomial;
 pub use simplify::{domain_proves_nonzero, simplify};
-pub use zir::{ZirSymBundle, from_zir_region};
-pub use zir_lower::to_zir_region;
+pub use zir::{ZirSymBundle, from_zir_region, from_zir_region_with_math};
+pub use zir_lower::{to_zir_region, to_zir_region_with_math};
 
 /// Default bit-width cap for exact constant integer/rational exponentiation.
 pub const MAX_EXACT_POW_BITS: u64 = DEFAULT_POW_MAX_BITS;

@@ -1,5 +1,5 @@
 //! Extended payload-free [`PrimOp`] binary wire tags and canonical text names
-//! (tags `50..=89` and `91..=111`; tag `90` is reserved for parameterized
+//! (tags `50..=89` and `91..=122`; tag `90` is reserved for parameterized
 //! [`PrimOp::TargetHasIntrinsic`]) split from [`crate::prim_meta`] to keep metadata compact.
 
 #![forbid(unsafe_code)]
@@ -69,6 +69,17 @@ pub(crate) const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str
         PrimOp::DbspApply => Some((111, "dbsp-apply")),
         PrimOp::StrTrim => Some((108, "str-trim")),
         PrimOp::ParFold => Some((110, "par-fold")),
+        PrimOp::CollPatch => Some((112, "coll-patch")),
+        PrimOp::KeypathShow => Some((113, "keypath-show")),
+        PrimOp::KeypathOrigin => Some((114, "keypath-origin")),
+        PrimOp::KeypathOriginShow => Some((115, "keypath-origin-show")),
+        PrimOp::KeypathShard => Some((116, "keypath-shard")),
+        PrimOp::KeypathEntries => Some((117, "keypath-entries")),
+        PrimOp::RtCompile => Some((118, "rt-compile")),
+        PrimOp::GrammarParse => Some((119, "grammar-parse")),
+        PrimOp::GrammarSerialize => Some((120, "grammar-serialize")),
+        PrimOp::GrammarParseRecover => Some((121, "grammar-parse-recover")),
+        PrimOp::StoreOp => Some((122, "store-op")),
         _ => None,
     }
 }
@@ -136,6 +147,17 @@ pub(crate) const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
         111 => Some(PrimOp::DbspApply),
         108 => Some(PrimOp::StrTrim),
         110 => Some(PrimOp::ParFold),
+        112 => Some(PrimOp::CollPatch),
+        113 => Some(PrimOp::KeypathShow),
+        114 => Some(PrimOp::KeypathOrigin),
+        115 => Some(PrimOp::KeypathOriginShow),
+        116 => Some(PrimOp::KeypathShard),
+        117 => Some(PrimOp::KeypathEntries),
+        118 => Some(PrimOp::RtCompile),
+        119 => Some(PrimOp::GrammarParse),
+        120 => Some(PrimOp::GrammarSerialize),
+        121 => Some(PrimOp::GrammarParseRecover),
+        122 => Some(PrimOp::StoreOp),
         _ => None,
     }
 }
@@ -203,6 +225,17 @@ pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
         "dbsp-apply" => Some(PrimOp::DbspApply),
         "str-trim" => Some(PrimOp::StrTrim),
         "par-fold" => Some(PrimOp::ParFold),
+        "coll-patch" => Some(PrimOp::CollPatch),
+        "keypath-show" => Some(PrimOp::KeypathShow),
+        "keypath-origin" => Some(PrimOp::KeypathOrigin),
+        "keypath-origin-show" => Some(PrimOp::KeypathOriginShow),
+        "keypath-shard" => Some(PrimOp::KeypathShard),
+        "keypath-entries" => Some(PrimOp::KeypathEntries),
+        "rt-compile" => Some(PrimOp::RtCompile),
+        "grammar-parse" => Some(PrimOp::GrammarParse),
+        "grammar-serialize" => Some(PrimOp::GrammarSerialize),
+        "grammar-parse-recover" => Some(PrimOp::GrammarParseRecover),
+        "store-op" => Some(PrimOp::StoreOp),
         _ => None,
     }
 }
@@ -213,7 +246,7 @@ mod tests {
 
     #[test]
     fn ext_simple_prims_round_trip_tags_and_names() {
-        for tag in (50u8..=89).chain(91u8..=111) {
+        for tag in (50u8..=89).chain(91u8..=122) {
             let op = prim_from_ext_tag(tag);
             assert!(op.is_some());
             if let Some(op) = op {
@@ -227,7 +260,8 @@ mod tests {
         }
         assert_eq!(prim_from_ext_tag(49), None);
         assert_eq!(prim_from_ext_tag(90), None);
-        assert_eq!(prim_from_ext_tag(112), None);
+        assert_eq!(prim_from_ext_tag(123), None);
+        assert_eq!(prim_from_ext_tag(u8::MAX), None);
         assert_eq!(prim_from_ext_text("no-such-prim"), None);
         assert_eq!(prim_ext_simple_meta(PrimOp::Add), None);
     }

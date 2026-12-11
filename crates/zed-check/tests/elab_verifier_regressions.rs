@@ -242,13 +242,21 @@ main() -> int = {
 
 #[test]
 fn defect_5_refuses_dynamic_non_atom_is_and_unsupported_prelude_stubs() -> TestRes {
-    let cases = [
+    let ok_wave2_cases = [
         "dyn_is(x: int | Utf8String) -> bool = x is int;\n",
         "dyn_is_not(x: int | Utf8String) -> bool = x is not int;\n",
         "use_show(x: int) -> Utf8String = show(x);\n",
-        "use_round(x: f64) -> int = round(x);\n",
     ];
-    for src in cases {
+    for src in ok_wave2_cases {
+        let mut interner = Interner::new();
+        let res = elaborate_module_source(FileId(0), src, &mut interner);
+        assert!(
+            res.is_ok(),
+            "Wave-2 `{src}` must elaborate cleanly, got {res:?}"
+        );
+    }
+    let unsupported_cases = ["use_round(x: f64) -> int = round(x);\n"];
+    for src in unsupported_cases {
         let mut interner = Interner::new();
         let res = elaborate_module_source(FileId(0), src, &mut interner);
         assert!(

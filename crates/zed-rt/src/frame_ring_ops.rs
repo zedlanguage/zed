@@ -346,6 +346,33 @@ impl FrameBank {
         Ok(())
     }
 
+    pub(crate) fn push_step_raw_words(
+        &mut self,
+        heap: &mut RtHeap,
+        values: &[Word],
+    ) -> Result<(), FrameRingError> {
+        if values.len() != self.vars.len() {
+            return Err(FrameRingError::SlotCountMismatch {
+                expected: self.vars.len(),
+                actual: values.len(),
+            });
+        }
+        for (ring, &w) in self.vars.iter().zip(values.iter()) {
+            ring.check_ring_heap(heap)?;
+            if w.is_heap_ptr() {
+                heap.header_inner(w)?;
+                ring.check_word_heap_id(heap, w)?;
+            }
+        }
+        let total_delta = self.reserve_combined_full_history_budget(heap)?;
+        if let Err(err) = retain_slice_atomic(heap, values) {
+            heap.release_host_bytes(total_delta);
+            return Err(err);
+        }
+        self.commit_bank_words(heap, values);
+        Ok(())
+    }
+
     /// Reads relative lookback `frames[-k]` for variable `var_idx` in `O(1)`.
     pub fn get_var_relative(&self, var_idx: usize, k: u64) -> Result<Word, FrameRingError> {
         self.var_ring(var_idx)?.get_relative_slot(k, 0)

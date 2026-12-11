@@ -98,7 +98,7 @@ pub(crate) fn finish_read_facet(
 
     let loop_expr = resolve_loop_plan_expr(env, inputs, receiver);
     match inputs.interner.resolve(facet).unwrap_or("") {
-        "len" => finish_len_facet(env, id, loop_expr, recv_ty, vals),
+        "len" => finish_len_facet(env, inputs.interner, id, facet, loop_expr, recv_ty, vals),
         "frames" => finish_frames_facet(env, id, loop_expr, span, vals),
         "readsExternal" | "writesExternal" => record(env, id, env.arena.bool_ty, vals),
         _ => record(env, id, env.arena.any, vals),
@@ -115,7 +115,9 @@ pub(crate) fn is_loop_facet_receiver(
 
 fn finish_len_facet(
     env: &mut TypeEnv,
+    interner: &zed_intern::Interner,
     id: ExprId,
+    facet: SymId,
     loop_expr: Option<ExprId>,
     recv_ty: TypeId,
     vals: &mut Vec<TypeId>,
@@ -130,6 +132,10 @@ fn finish_len_facet(
         } else {
             env.arena.int_interval(Interval::at_least(Int::zero()))
         }
+    } else if let Some(ty) =
+        crate::coll_corpus::try_check_corpus_read_facet(env, interner, id, recv_ty, Some(facet))
+    {
+        ty
     } else {
         let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
         let atoms = extract_atoms(&mut env.arena, recv_ty);

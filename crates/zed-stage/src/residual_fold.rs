@@ -69,6 +69,14 @@ pub(crate) fn compute_pure_funcs(
     for imp in &module.foreign_imports {
         mark_impure(imp.func.index(), &mut is_pure, &mut impure_q);
     }
+    for tag in &module.linalg_tags {
+        mark_impure(tag.func.index(), &mut is_pure, &mut impure_q);
+    }
+    for site in &module.ad_sites {
+        if !site.lowered {
+            mark_impure(site.func.index(), &mut is_pure, &mut impure_q);
+        }
+    }
 
     for (fid, func) in module.funcs.iter_enumerated() {
         let fidx = fid.index();
@@ -434,10 +442,7 @@ fn step_fold_apply(
     if let Some(cached_ref) = ctx.cache.calls.get(&key) {
         return insert_top_local_ref(stack, outs, cached_ref, ctx.budget);
     }
-    let Some(body) = ctx.module.funcs.get(callee).map(|f| f.body) else {
-        return false;
-    };
-    let Some(sub) = make_region_frame(ctx, body, &call_refs, Some(outs[0]), Some(key)) else {
+    let Some(sub) = make_call_frame(ctx, callee, &call_refs, Some(outs[0]), Some(key)) else {
         return false;
     };
     stack.push(sub);
@@ -451,13 +456,8 @@ fn make_call_frame(
     target_out: Option<ValueId>,
     memo_key: Option<(FuncId, Digest)>,
 ) -> Option<EvalFrame> {
-    make_region_frame(
-        ctx,
-        ctx.module.funcs.get(fid)?.body,
-        args,
-        target_out,
-        memo_key,
-    )
+    let body = ctx.module.funcs.get(fid)?.body;
+    make_region_frame(ctx, body, args, target_out, memo_key)
 }
 
 fn make_region_frame(

@@ -12,11 +12,13 @@
 // Input lines: "open id", "dep id amount", "wd id amount".
 type Tx = #open(id: Utf8String) | #deposit(id: Utf8String, amt: int) | #withdraw(id: Utf8String, amt: int) | #bad;
 
-parse(l) = {
-  local w = l.split(" ");
-  local kind = w[0] else (#ioError | #outOfBounds) -> "";
-  local id = w[1] else (#ioError | #outOfBounds) -> "";
-  local amt = int(w[2] else (#ioError | #outOfBounds) -> "") else #invalid -> 0;
+type Balance = int | #insufficient(tx: int, short: int) | #exists | #missing;
+
+parse(l: Utf8String) -> Tx = {
+  w = l.split(" ");
+  kind = w[0] else (#ioError | #outOfBounds) -> "";
+  id = w[1] else (#ioError | #outOfBounds) -> "";
+  amt = int(w[2] else (#ioError | #outOfBounds) -> "") else #invalid -> 0;
   if kind == "open" { #open(id:) }
   else if kind == "dep" { #deposit(id:, amt:) }
   else if kind == "wd" { #withdraw(id:, amt:) }
@@ -25,23 +27,25 @@ parse(l) = {
 
 // Maps transaction `tx` at step `t` to a ledger patch; `#withdraw` guards on `b is int`
 // so an existing `#insufficient` balance passes through `+`/`-` unchanged.
-edits(tx, t) = match tx {
+edits(tx: Tx, t: int) = match tx {
   #open(id:) -> ({ id -> #insert(0) }),
-  #deposit(id:, amt:) -> ({ id -> #update(b -> b + amt) }),
-  #withdraw(id:, amt:) -> ({ id -> #update(b -> if b is int && amt > b { #insufficient(tx: t, short: amt - b) } else { b - amt }) }),
+  #deposit(id:, amt:) -> ({ id -> #update((b: Balance) -> if b is int { b + amt } else { b }) }),
+  #withdraw(id:, amt:) -> ({ id -> #update((b: Balance) -> if b is int { if amt > b { #insufficient(tx: t, short: amt - b) } else { b - amt } } else { b }) }),
   #bad -> ({}),
 };
 
-show(id, v) = match v {
+show(id: Utf8String, v: Balance) -> Utf8String = match v {
   #insufficient(tx:, short:) -> "${id}: insufficient at tx ${tx}, short ${short}",
+  #exists -> "${id}: duplicate open",
+  #missing -> "${id}: missing account",
   b -> "${id}: ${b}",
 };
 
 main(m: MainArgs) {
-  txs  = m.stdin.map(l -> parse(l));
+  txs  = m.stdin.map(l -> parse(l)).orderedValues;
   book = loop t {
-    initial accts = {};
-    accts' = accts.patch(edits(txs[t], t));
+    initial .accts: Map(Utf8String, Balance) = {};
+    accts' = accts.patch(edits(txs[t] else #outOfBounds -> #bad, t));
     while t in txs::domain;
   };
   closing = book.accts;

@@ -118,28 +118,12 @@ fn schedule_guarded_item(
     span: Span,
     work: &mut Vec<PatWork>,
 ) {
-    let (sub, proj_val, sub_ty) = match &items[idx] {
-        GuardedProj::Field(name, sub, sub_ty, fspan) => {
-            let fv = ctx.emit_prim(
-                ctx.cur_region,
-                PrimOp::RecordGet(*name),
-                &[scrut],
-                EdgeFact::unknown(),
-                *fspan,
-            );
-            (*sub, fv, sub_ty.clone())
-        }
-        GuardedProj::Elem(pos, sub, sub_ty, espan) => {
-            let ev = ctx.emit_prim(
-                ctx.cur_region,
-                PrimOp::TupleGet(*pos),
-                &[scrut],
-                EdgeFact::unknown(),
-                *espan,
-            );
-            (*sub, ev, sub_ty.clone())
-        }
+    let (op, sub, sub_ty, sp) = match &items[idx] {
+        GuardedProj::Field(name, sub, sub_ty, sp) => (PrimOp::RecordGet(*name), *sub, sub_ty, *sp),
+        GuardedProj::Elem(pos, sub, sub_ty, sp) => (PrimOp::TupleGet(*pos), *sub, sub_ty, *sp),
     };
+    let sub_ty = sub_ty.clone();
+    let proj_val = ctx.emit_prim(ctx.cur_region, op, &[scrut], EdgeFact::unknown(), sp);
     if idx + 1 < items.len() {
         work.push(PatWork::StepGuardedSeq {
             scrut,
@@ -456,10 +440,51 @@ fn eval_atom_pat(
     }
     let pay_ty = ty.project_atom_payload(&ctx.typed.arena, name);
     if !fields.is_empty() {
-        eval_record_fields_pred(ctx, pid, fields, pay, &pay_ty, bool_f, span, work, preds);
+        if let Some(plan) = ctx.typed.atom_pat_slot_plan(pid) {
+            eval_atom_slot_pred(
+                ctx,
+                (fields, plan),
+                (pay, pay_ty),
+                bool_f,
+                span,
+                work,
+                preds,
+            );
+        } else {
+            eval_record_fields_pred(ctx, pid, fields, pay, &pay_ty, bool_f, span, work, preds);
+        }
     } else if positional.len() == 1 {
         work.push(PatWork::Eval(positional[0], pay, pay_ty, false));
     } else {
         eval_tuple_items_pred(ctx, positional, pay, &pay_ty, bool_f, span, work, preds);
+    }
+}
+
+fn eval_atom_slot_pred(
+    ctx: &mut ZirLowerer<'_>,
+    (fields, plan): (&[PatField], &crate::atom_fields::AtomFieldSlotPlan),
+    (pay, pay_ty): (ValueId, PatType),
+    bool_f: &EdgeFact,
+    span: Span,
+    work: &mut Vec<PatWork>,
+    preds: &mut Vec<ValueId>,
+) {
+    if plan.total_arity == 1 {
+        if let Some(sub) = fields.first().and_then(|f| f.pat) {
+            work.push(PatWork::Eval(sub, pay, pay_ty, false));
+        } else {
+            preds.push(ctx.emit_const(ctx.cur_region, ConstVal::Bool(true), bool_f.clone(), span));
+        }
+        return;
+    }
+    let active: Vec<GuardedProj> =
+        crate::elab::corpus_helpers::collect_atom_slot_active_checks(ctx, fields, plan, &pay_ty)
+            .into_iter()
+            .map(|(p, s, t, sp)| GuardedProj::Elem(p, s, t, sp))
+            .collect();
+    if active.is_empty() {
+        preds.push(ctx.emit_const(ctx.cur_region, ConstVal::Bool(true), bool_f.clone(), span));
+    } else {
+        schedule_guarded_item(ctx, pay, active, 0, span, work);
     }
 }

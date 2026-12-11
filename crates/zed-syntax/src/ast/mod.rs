@@ -1,9 +1,5 @@
 //! Flat owning arena AST with `Copy` `u32` handles for Zed L0–L2+ syntax.
-//!
-//! Zero `Box<Expr>` recursion and zero `Rc`/`Arc`: dropping an [`AstArena`]
-//! frees flat `Vec` buffers in `O(1)` stack space, eliminating mutual-recursion
-//! `Drop` stack overflows by construction.
-
+//! Zero `Box<Expr>` recursion and zero `Rc`/`Arc`.
 mod decl;
 mod dot_assign;
 mod expr;
@@ -12,9 +8,9 @@ mod gen_ast;
 mod gen_dot;
 mod gen_walk;
 mod gen_walk_expr;
+mod remap;
 mod spec_meta;
 mod ty_pat;
-
 use zed_intern::SymId;
 use zed_span::Span;
 
@@ -33,6 +29,7 @@ pub use gen_ast::{
     analyze_loop_syntax, extract_mut_root_var, is_primed_name, primed_base_name,
 };
 pub use gen_dot::{DotLoopSyntaxSummary, analyze_loop_syntax_ext};
+pub use remap::{RemapBinder, RemapClause, RemapOutLevel};
 pub use spec_meta::StructLaw;
 pub use ty_pat::{
     ArrowParam, BracketRefineItem, FloatClass, MeasureConstraint, Pat, PatField, RefineCmpOp,

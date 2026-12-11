@@ -23,10 +23,10 @@ use zed_codegen::{
 use zed_driver::oracle::{MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_differential};
 use zed_driver::value_codec::{format_word_canonical, kernel_to_word};
 use zed_driver::{
-    BuildConfig, CompileConfig, CompiledUnit, PackageConfig, RunConfig, build_aot,
+    BuildConfig, CompileConfig, CompiledUnit, PackageConfig, RunConfig, SyntaxMode, build_aot,
     build_workspace_aot, compile_source, compile_workspace_file, emit_aot_object, format_source,
-    inspect_elf64, link_aot_object, load_workspace_from_file, run_workspace_jit, run_zir_jit,
-    verify_compiled_trace_order,
+    format_source_with_mode, inspect_elf64, link_aot_object, load_workspace_from_file,
+    run_workspace_jit, run_zir_jit, verify_compiled_trace_order,
 };
 use zed_hash::{Digest, Domain, FastHashSet, Hasher};
 use zed_intern::Interner;
@@ -34,7 +34,7 @@ use zed_resolve::resolve_unit;
 use zed_rt::{OwnedWord, RtContext};
 use zed_span::FileId;
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, ProgramLayout, load_corpus};
-use zed_syntax::parse_module;
+use zed_syntax::{parse_module, parse_module_with_mode};
 use zed_verify::{Grade, verify_trace_order_cert};
 use zed_zir::FuncId;
 
@@ -855,10 +855,12 @@ fn check_corpus_unit(
     tcfg: &TaintConfig,
 ) -> Result<(String, usize), Box<dyn Error>> {
     let mut int = Interner::new();
-    let p = parse_module(fid, src, &mut int);
+    let m = SyntaxMode::DotAssign;
+    let p = parse_module_with_mode(fid, src, &mut int, m);
     assert!(p.errors.is_empty(), "parse `{lbl}`: {:?}", p.errors);
-    let f1 = format_source(lbl, src)?;
-    assert_eq!(f1.formatted, format_source(lbl, &f1.formatted)?.formatted);
+    let f1 = format_source_with_mode(lbl, src, m)?;
+    let f2 = format_source_with_mode(lbl, &f1.formatted, m)?;
+    assert_eq!(f1.formatted, f2.formatted);
     let prel = standard_prelude_with_collections(&mut int);
     let r = resolve_unit(&p.arena, &p.top_decls, &int, &prel);
     let e = analyze_unit_effects(&p.arena, &p.top_decls, &r, &mut int);
@@ -873,16 +875,17 @@ fn audit_corpus_31(
 ) -> Result<(Digest, usize, usize), Box<dyn Error>> {
     let manifest = load_corpus(&repo_root().join("zed/corpus"))?;
     assert_eq!(manifest.entries.len(), EXPECTED_CORPUS_COUNT);
-    let mut seen = FastHashSet::default();
-    let mut h = Hasher::new(Domain::Module);
+    let (mut seen, mut h) = (FastHashSet::default(), Hasher::new(Domain::Module));
     h.write_str("zed.ddc.corpus31.v1");
     let (mut units, mut c20) = (0usize, 0usize);
+    let dot_pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
     for entry in &manifest.entries {
         assert!(seen.insert(entry.number));
-        let (inp, outp) = (
-            fs::read_to_string(&entry.input_path)?,
-            fs::read_to_string(&entry.expected_output_path)?,
-        );
+        let inp = fs::read_to_string(&entry.input_path)?;
+        let outp = fs::read_to_string(&entry.expected_output_path)?;
         assert!(!inp.is_empty() && !outp.is_empty());
         h.write_u64(u64::from(entry.number));
         h.write_str(&entry.slug);
@@ -892,18 +895,16 @@ fn audit_corpus_31(
             ProgramLayout::SingleFile(p) => {
                 let mut src = fs::read_to_string(p)?;
                 if tamper && entry.number == 1 {
-                    src.push_str("\nlocal _tamper_marker = 1;\n");
+                    src.push_str("\n_tamper_marker = 1;\n");
                 }
-                let (canon, san) =
-                    check_corpus_unit(FileId(u32::from(entry.number)), &entry.slug, &src, tcfg)?;
-                if entry.number == 20 {
-                    c20 = san;
-                }
+                let fid = FileId(u32::from(entry.number));
+                let (canon, san) = check_corpus_unit(fid, &entry.slug, &src, tcfg)?;
+                c20 = if entry.number == 20 { san } else { c20 };
                 h.write_str(&canon);
                 units += 1;
             }
             ProgramLayout::Package { main, .. } => {
-                let ws = load_workspace_from_file(main, &PackageConfig::default())?;
+                let ws = load_workspace_from_file(main, &dot_pkg)?;
                 assert!(ws.package_root.is_some() && ws.units.len() == ws.compile_order.len());
                 for (i, u) in ws.units.iter().enumerate() {
                     let fid = FileId(u32::from(entry.number) * 100 + u32::try_from(i)?);
@@ -935,8 +936,8 @@ fn r8_ddc_corpus_all_31_parity() -> TestRes {
     );
     let mut ti = Interner::new();
     let tp = parse_module(FileId(20), &unsan, &mut ti);
-    let prel = standard_prelude_with_collections(&mut ti);
-    let tr = resolve_unit(&tp.arena, &tp.top_decls, &ti, &prel);
+    let tprel = standard_prelude_with_collections(&mut ti);
+    let tr = resolve_unit(&tp.arena, &tp.top_decls, &ti, &tprel);
     let te = analyze_unit_effects(&tp.arena, &tp.top_decls, &tr, &mut ti);
     let tt = analyze_unit_taint_with_config(&tp.arena, &tp.top_decls, &tr, None, &te, &ti, &tcfg);
     assert!(
@@ -980,20 +981,14 @@ fn r8_ddc_corpus_all_31_parity() -> TestRes {
     }
     let (ch, h1a, h1b, h2) = (da.to_hex(), "a".repeat(64), "b".repeat(64), "c".repeat(64));
     let ds: [&str; 9] = [&h1a, &h1b, &h2, &h2, &h2, &h2, &h1a, &h1b, &ch];
-    let d_ok = eval_tcb_json(
-        ds,
-        [935_000, 929_000, 936_000, 373, 42, 4, 0, 4, 6, 31],
-        true,
-    )?;
-    let d_bad = eval_tcb_json(
-        ds,
-        [935_000, 929_000, 936_000, 373, 42, 4, 0, 4, 6, 30],
-        true,
-    )?;
-    assert!(
-        jfield(&d_ok, "ok")? == &JsonVal::Bool(true)
-            && jfield(&d_bad, "error_code")? == &JsonVal::Int(7)
+    let ok_m = [935_000, 929_000, 936_000, 373, 42, 4, 0, 4, 6, 31];
+    let bad_m = [935_000, 929_000, 936_000, 373, 42, 4, 0, 4, 6, 30];
+    let (d_ok, d_bad) = (
+        eval_tcb_json(ds, ok_m, true)?,
+        eval_tcb_json(ds, bad_m, true)?,
     );
+    assert_eq!(jfield(&d_ok, "ok")?, &JsonVal::Bool(true));
+    assert_eq!(jfield(&d_bad, "error_code")?, &JsonVal::Int(7));
     eprintln!("[r8_ddc_audit] 31/31 corpus parity PASS: 39/39 units, manifest_blake3={ch}");
     Ok(())
 }

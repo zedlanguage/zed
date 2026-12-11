@@ -222,7 +222,7 @@ impl<'a> KernelLowerer<'a> {
         }
     }
 
-    fn is_overload_alias_type(&self, def_id: DefId) -> bool {
+    pub(crate) fn is_overload_alias_type(&self, def_id: DefId) -> bool {
         let ty = self.typed.def_type(def_id);
         matches!(
             ty.and_then(|t| self.typed.arena.get(t)),
@@ -455,39 +455,7 @@ impl<'a> KernelLowerer<'a> {
                 Ok(())
             }
             Expr::Name(sym) => {
-                let def_id = match self.typed.selected_call(eid) {
-                    Some(d) => d,
-                    None => match self.resolved.expr_resolution(eid) {
-                        Some(Resolution::Single(d)) if !self.overload_alias_defs.contains(d) => *d,
-                        Some(Resolution::Single(_) | Resolution::Overload(_)) => {
-                            let n = work.len();
-                            if n >= 2
-                                && matches!(work[n - 1], KStep::PopNonTail)
-                                && let KStep::BindKStmt { targets, span: bs } = &work[n - 2]
-                                && let [BindTarget::Name(bsym)] = targets.as_slice()
-                                && let Some(&tdef) = self.binder_defs.get(&(*bsym, *bs))
-                                && self.is_overload_alias_type(tdef)
-                            {
-                                self.overload_alias_defs.insert(tdef);
-                                vals.push(self.arena.alloc_spanned(Term::Lit(Value::Unit), span));
-                                return Ok(());
-                            }
-                            return Err(ElabError::UnsupportedExpr {
-                                kind: "multi-arm overload value",
-                                span,
-                            });
-                        }
-                        _ => return Err(ElabError::UnresolvedBinding { name: sym, span }),
-                    },
-                };
-                let sym_out = self
-                    .gen_state
-                    .def_rebinds
-                    .get(&def_id)
-                    .copied()
-                    .unwrap_or_else(|| def_sym(def_id));
-                vals.push(self.arena.alloc_spanned(Term::Var(sym_out), span));
-                Ok(())
+                crate::elab::corpus_khelpers::lower_kname(self, eid, sym, span, work, vals)
             }
             other => {
                 if try_enter_kgen_or_rec(self, eid, &other, span, work, vals)? {

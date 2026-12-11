@@ -421,7 +421,7 @@ fn link_child_reg(g: &mut KinkGraph, parent: RegionId, child: RegionId) {
     }
 }
 
-fn for_each_child_region(src: &ZirModule, kind: NodeKind, mut f: impl FnMut(RegionId)) {
+pub(crate) fn for_each_child_region(src: &ZirModule, kind: NodeKind, mut f: impl FnMut(RegionId)) {
     match kind {
         NodeKind::Gamma { branches } => {
             for &b in src.gamma_branches(branches).unwrap_or(&[]) {

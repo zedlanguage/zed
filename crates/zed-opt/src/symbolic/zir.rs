@@ -5,7 +5,8 @@
 
 use zed_hash::FastHashMap;
 use zed_zir::{
-    ConstVal, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
+    ApplyTarget, ConstVal, JvpMathCatalog, JvpMathOp, NodeId, NodeKind, PrimOp, Purity, RegionId,
+    ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
 use super::arena::SymArena;
@@ -27,6 +28,17 @@ pub fn from_zir_region(
     module: &ZirModule,
     region: RegionId,
     arena: &mut SymArena,
+) -> Result<ZirSymBundle, SymRefusal> {
+    from_zir_region_with_math(module, region, arena, &JvpMathCatalog::new())
+}
+
+/// Lifts the pure single-result numeric/Boolean subgraph of `region` into `arena`,
+/// recognizing elementary transcendental calls (`exp`, `log`, `sin`, `cos`) in `math`.
+pub fn from_zir_region_with_math(
+    module: &ZirModule,
+    region: RegionId,
+    arena: &mut SymArena,
+    math: &JvpMathCatalog,
 ) -> Result<ZirSymBundle, SymRefusal> {
     let reg = module
         .regions
@@ -60,7 +72,7 @@ pub fn from_zir_region(
     }
 
     let root_vid = reg.results[0];
-    let expr = lift_value_dag(module, region, root_vid, &mut assumptions, arena)?;
+    let expr = lift_value_dag(module, region, root_vid, &mut assumptions, arena, math)?;
     let result_carrier = arena.carrier(expr).unwrap_or(SymCarrier::Int);
     Ok(ZirSymBundle {
         expr,
@@ -99,6 +111,7 @@ fn lift_value_dag(
     root: ValueId,
     assumptions: &mut BinderAssumptions,
     arena: &mut SymArena,
+    math: &JvpMathCatalog,
 ) -> Result<SymId, SymRefusal> {
     let mut state: FastHashMap<ValueId, bool> = FastHashMap::default();
     let mut stack = vec![(root, false)];
@@ -106,7 +119,7 @@ fn lift_value_dag(
 
     while let Some((vid, ready)) = stack.pop() {
         if ready {
-            let sym = lift_single_value(module, region, vid, assumptions, &lifted, arena)?;
+            let sym = lift_single_value(module, region, vid, assumptions, &lifted, arena, math)?;
             lifted.insert(vid, sym);
             continue;
         }
@@ -133,6 +146,7 @@ fn lift_single_value(
     assumptions: &mut BinderAssumptions,
     lifted: &FastHashMap<ValueId, SymId>,
     arena: &mut SymArena,
+    math: &JvpMathCatalog,
 ) -> Result<SymId, SymRefusal> {
     let fact = module.edge_fact(vid).cloned().unwrap_or_default();
     if fact.purity != Purity::Pure {
@@ -149,7 +163,7 @@ fn lift_single_value(
             Ok(arena.var(index, carrier))
         }
         Some(ValueOrigin::NodeOutput { node, .. }) => {
-            lift_node(module, region, node, assumptions, lifted, arena)
+            lift_node(module, region, node, assumptions, lifted, arena, math)
         }
         _ => Err(SymRefusal::UnsupportedZirRegion {
             region,
@@ -165,6 +179,7 @@ fn lift_node(
     assumptions: &mut BinderAssumptions,
     lifted: &FastHashMap<ValueId, SymId>,
     arena: &mut SymArena,
+    math: &JvpMathCatalog,
 ) -> Result<SymId, SymRefusal> {
     let Some(node) = module.nodes.get(nid).filter(|n| n.region == region) else {
         return Err(SymRefusal::UnsupportedZirNode {
@@ -211,9 +226,44 @@ fn lift_node(
             }),
         },
         NodeKind::Prim(op) => lift_prim_op(nid, op, inputs, lifted, arena),
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(fid),
+        } => lift_math_apply(nid, fid, inputs, lifted, arena, math),
         _ => Err(SymRefusal::UnsupportedZirNode {
             node: nid,
             reason: "control/port node outside pure symbolic fragment",
+        }),
+    }
+}
+
+fn lift_math_apply(
+    nid: NodeId,
+    fid: zed_zir::FuncId,
+    inputs: &[ValueId],
+    lifted: &FastHashMap<ValueId, SymId>,
+    arena: &mut SymArena,
+    math: &JvpMathCatalog,
+) -> Result<SymId, SymRefusal> {
+    let Some(op) = math.lookup_func(fid) else {
+        return Err(SymRefusal::UnsupportedZirNode {
+            node: nid,
+            reason: "direct call outside elementary symbolic math catalog",
+        });
+    };
+    let Some(&arg) = inputs.first().and_then(|v| lifted.get(v)) else {
+        return Err(SymRefusal::UnsupportedZirNode {
+            node: nid,
+            reason: "elementary math call missing unary argument",
+        });
+    };
+    match op {
+        JvpMathOp::Exp => Ok(arena.exp(arg)),
+        JvpMathOp::Log => Ok(arena.log(arg)),
+        JvpMathOp::Sin => Ok(arena.sin(arg)),
+        JvpMathOp::Cos => Ok(arena.cos(arg)),
+        _ => Err(SymRefusal::UnsupportedZirNode {
+            node: nid,
+            reason: "math op outside symbolic elementary fragment",
         }),
     }
 }

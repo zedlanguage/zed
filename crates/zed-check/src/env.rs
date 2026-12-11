@@ -14,6 +14,7 @@ use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
 use zed_types::{TypeArena, TypeId};
 
+use crate::atom_fields::AtomFieldTable;
 use crate::block_check::{BlockTable, CheckConfig};
 use crate::effects::EffectTable;
 use crate::intrinsics::IntrinsicCheckConfig;
@@ -85,13 +86,16 @@ pub struct TypedUnit {
     pub(crate) indirect_call_arg_order: FastHashMap<ExprId, Vec<usize>>,
     pub(crate) interp_holes: FastHashMap<ExprId, Vec<InterpHolePlan>>,
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
+    pub(crate) atom_fields: AtomFieldTable,
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
     pub(crate) is_test_types: FastHashMap<ExprId, TypeId>,
     pub(crate) pat_is_types: FastHashMap<PatId, TypeId>,
     pub(crate) remaps: FastHashMap<ExprId, RemapPlan>,
+    pub(crate) remap_wire: crate::keypath_check::RemapWireTable,
     pub(crate) unit_rewrites: FastHashMap<ExprId, crate::unit_rewrite::UnitRewrite>,
-    /// Accepted user facets, whose facts elaboration erases (`design/04-04 §2.2`).
     pub(crate) user_facets: FastHashSet<SymId>,
+    /// Checked `R7` `rt-compile`, `user-grammar`, and `persist-store` tables.
+    pub r7: crate::r7_env::R7TypedState,
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
     pub(crate) joins: JoinTable,
@@ -101,6 +105,7 @@ pub struct TypedUnit {
     pub(crate) rec_fold: RecFoldTable,
     pub(crate) termination: TerminationTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
+    pub(crate) linalg_ad: crate::ad::wire::LinalgAdUnitData,
     /// Compiler-inferred `readsExternal`/`writesExternal` facts (`design/03-06 §6.1`).
     pub effects: EffectTable,
     /// Four-form block classifications (`design/03-02 §2.1`).
@@ -116,30 +121,10 @@ impl TypedUnit {
         self.structs.get(&def)
     }
 
-    pub(crate) fn coll_op(&self, eid: ExprId) -> Option<CollectionOp> {
-        self.coll_ops.get(&eid).copied()
-    }
-
-    pub(crate) fn is_test_type(&self, eid: ExprId) -> Option<TypeId> {
-        self.is_test_types.get(&eid).copied()
-    }
-
-    pub(crate) fn pat_is_type(&self, pid: PatId) -> Option<TypeId> {
-        self.pat_is_types.get(&pid).copied()
-    }
-
     /// Returns the checked [`RemapPlan`] for expression `eid`, if any.
     #[must_use]
     pub fn remap_plan(&self, eid: ExprId) -> Option<&RemapPlan> {
         self.remaps.get(&eid)
-    }
-
-    pub(crate) fn unit_rewrite(&self, eid: ExprId) -> Option<&crate::unit_rewrite::UnitRewrite> {
-        self.unit_rewrites.get(&eid)
-    }
-
-    pub(crate) fn pat_guard_plan(&self, pid: PatId) -> Option<&PatGuardPlan> {
-        self.pat_guard_plans.get(&pid)
     }
 
     pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> AtomBubblePolicy {
@@ -148,7 +133,6 @@ impl TypedUnit {
             .cloned()
             .unwrap_or(AtomBubblePolicy::None)
     }
-
     /// Returns per-parameter-slot runtime atom-bubbling policies for call `call_id`, if any.
     #[must_use]
     pub fn call_arg_bubbles(&self, call_id: ExprId) -> Option<&[AtomBubblePolicy]> {
@@ -223,9 +207,11 @@ pub struct TypeEnv {
     pub(crate) call_arg_bubbles: FastHashMap<ExprId, Vec<AtomBubblePolicy>>,
     pub(crate) interp_holes: FastHashMap<ExprId, Vec<InterpHolePlan>>,
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
+    pub(crate) atom_fields: AtomFieldTable,
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
     pub(crate) is_test_types: FastHashMap<ExprId, TypeId>,
     pub(crate) pat_is_types: FastHashMap<PatId, TypeId>,
+    pub(crate) r7: crate::r7_env::R7EnvState,
     pub(crate) remaps: RemapTable,
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
@@ -236,6 +222,7 @@ pub struct TypeEnv {
     pub(crate) rec_fold: RecFoldTable,
     pub(crate) termination: TerminationTable,
     pub(crate) resolved_builtin_spans: FastHashSet<Span>,
+    pub(crate) linalg_ad: crate::ad::wire::LinalgAdUnitData,
     pub(crate) effects: EffectTable,
     pub(crate) blocks: BlockTable,
     pub(crate) config: CheckConfig,
@@ -321,10 +308,12 @@ impl TypeEnv {
     }
 
     fn with_builtins(interner: &mut Interner) -> Self {
-        let b = crate::prelude_seed::init_env_builtins(interner);
+        let mut b = crate::prelude_seed::init_env_builtins(interner);
+        let r7 = crate::r7_env::R7EnvState::init(&mut b.arena, interner);
         Self {
             arena: b.arena,
             codec_facts: Default::default(),
+            linalg_ad: Default::default(),
             def_types: DenseMap::new(),
             narrowed: DenseMap::new(),
             domains: DenseMap::new(),
@@ -343,9 +332,11 @@ impl TypeEnv {
             call_arg_bubbles: FastHashMap::default(),
             interp_holes: FastHashMap::default(),
             pat_guard_plans: FastHashMap::default(),
+            atom_fields: AtomFieldTable::new(interner),
             coll_ops: FastHashMap::default(),
             is_test_types: FastHashMap::default(),
             pat_is_types: FastHashMap::default(),
+            r7,
             remaps: b.remaps,
             orders: OrderTable::new(),
             scans: ScanTable::new(),
@@ -449,6 +440,8 @@ impl TypeEnv {
     pub fn into_typed_unit(self) -> TypedUnit {
         let mut diags = DiagBag::new();
         self.diags.into_iter().for_each(|d| diags.push(d));
+        let mut linalg_ad = self.linalg_ad;
+        linalg_ad.trusted_prelude_start = self.intrinsic_config.trusted_prelude_start;
         TypedUnit {
             contracts: Default::default(),
             theories: None,
@@ -463,12 +456,15 @@ impl TypeEnv {
             indirect_call_arg_order: self.arrow_shapes.indirect_call_arg_order,
             interp_holes: self.interp_holes,
             pat_guard_plans: self.pat_guard_plans,
+            atom_fields: self.atom_fields,
             coll_ops: self.coll_ops,
             is_test_types: self.is_test_types,
             pat_is_types: self.pat_is_types,
             remaps: self.remaps.plans,
+            remap_wire: self.remaps.wire,
             unit_rewrites: FastHashMap::default(),
             user_facets: FastHashSet::default(),
+            r7: self.r7.into_typed(),
             orders: self.orders,
             scans: self.scans,
             joins: self.joins,
@@ -478,6 +474,7 @@ impl TypeEnv {
             rec_fold: self.rec_fold,
             termination: self.termination,
             resolved_builtin_spans: self.resolved_builtin_spans,
+            linalg_ad,
             effects: self.effects,
             blocks: self.blocks,
             diags,

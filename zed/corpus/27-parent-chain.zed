@@ -7,24 +7,25 @@
 struct Link { child: Utf8String, parent: Utf8String }
 
 main(m: MainArgs) {
-  links = m.stdin.map(l -> { local w = l.split(" "); Link(child: w[0] else (#ioError | #outOfBounds) -> "", parent: w[1] else (#ioError | #outOfBounds) -> "-") });
-  par   = links.group(e -> e.child).map(g -> g.first.parent);
-  up(v) = if (par[v] else #notFound -> "-") == "-" { v } else { par[v] else #notFound -> v };
+  links = m.stdin.map(l -> { w = l.split(" "); Link(child: w[0] else (#ioError | #outOfBounds) -> "", parent: w[1] else (#ioError | #outOfBounds) -> "-") }).orderedValues;
+  par   = links.group(e -> e.child).map(g -> (g.first else #none -> Link(child: "", parent: "-")).parent);
+  up(v: Utf8String) -> Utf8String = if (par[v] else #notFound -> "-") == "-" { v } else { par[v] else #notFound -> v };
   n = par::card;
 
-  rootRec(v) = if up(v) == v { v } else { rootRec(up(v)) };
-  depthRec(v) = if up(v) == v { 0 } else { 1 + depthRec(up(v)) };
+  rootRec(v: Utf8String) -> Utf8String = if up(v) == v { v } else { rootRec(up(v)) };
+  depthRec(v: Utf8String) -> int = if up(v) == v { 0 } else { 1 + depthRec(up(v)) };
 
-  rootLoop(v0) = loop { initial v = v0; v' = up(v); until v' == v; }.v;
+  rootLoop(v0: Utf8String) -> Utf8String = loop { initial .v = v0; v' = up(v); until v' == v; }.v;
 
-  anc[k in 0..=n][v in par::domain] = if k == 0 { v } else { up(anc[k - 1][v]) };
-  rootIdx(v) = anc[n][v];
-  depthIdx(v) = (0..<n).where(k -> anc[k][v] != anc[k + 1][v]).count;
+  nodes = par::domain.orderedValues;
+  anc[k in 1..=n][i in 0..<n] = up(anc[k - 1][i]) with anc[0][i in 0..<n] = nodes[i] else #outOfBounds -> "";
+  rootIdx(idx: int) -> Utf8String = anc[n][idx] else #notFound -> "";
+  depthIdx(idx: int) -> int = (0..<n).where(k -> (anc[k][idx] else #notFound -> "") != (anc[k + 1][idx] else #notFound -> "")).count;
 
-  m.stdout <- for v -> _ in par {
-    local r = rootRec(v);
-    local d = depthRec(v);
-    local ok = r == rootLoop(v) && r == rootIdx(v) && d == depthIdx(v);
+  m.stdout <- for idx -> v in nodes {
+    r = rootRec(v);
+    d = depthRec(v);
+    ok = r == rootLoop(v) && r == rootIdx(idx) && d == depthIdx(idx);
     "${v} ${r} ${d}${if ok { "" } else { " MISMATCH" }}"
   };
 }

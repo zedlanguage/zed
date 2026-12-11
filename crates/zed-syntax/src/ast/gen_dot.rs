@@ -423,6 +423,7 @@ impl NestedLoopScanner<'_> {
                     self.push_call_args(a, in_nested_loop);
                 }
             }
+            Expr::Remap(r) => r.for_each_child_expr(|e| self.push_expr(e, in_nested_loop)),
             Expr::Else { expr: base, arms } => {
                 self.push_expr(*base, in_nested_loop);
                 for arm in arms {

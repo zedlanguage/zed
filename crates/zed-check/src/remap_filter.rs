@@ -16,7 +16,8 @@ use crate::diag::{
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
-use crate::remap::{CollShape, RemapOpKind, RemapPlan, extract_collection_shape, wrap_atoms};
+use crate::order::extract_order_coll_shape;
+use crate::remap::{CollShape, RemapOpKind, RemapPlan, wrap_atoms};
 use crate::remap_lit::synthesize_identity_cert;
 use crate::remap_topdown::{
     apply_boundary_atom_typing, top_down_input_types, type_top_down_discard,
@@ -229,7 +230,7 @@ pub(crate) fn expected_remap_method_param_types(
     let mname = inputs.interner.resolve(method)?;
     let rty = recv_ty?;
     let pure = without_atoms(&mut env.arena, rty);
-    let shape = extract_collection_shape(&mut env.arena, pure)?;
+    let shape = extract_order_coll_shape(&mut env.arena, pure)?;
     let any = env.arena.any;
     let bool_ty = env.arena.bool_ty;
     let bin = (shape.permission, shape.val);

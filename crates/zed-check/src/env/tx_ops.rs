@@ -5,15 +5,39 @@
 use zed_diag::DiagDoc;
 use zed_domains::ScalarDomain;
 use zed_resolve::DefId;
-use zed_syntax::ast::ExprId;
+use zed_syntax::ast::{ExprId, PatId};
 use zed_types::TypeId;
 
 use crate::atom_bubble::AtomBubblePolicy;
+use crate::coll_ops::CollectionOp;
 use crate::effects::DeadBranchReason;
+use crate::match_sound::PatGuardPlan;
 use crate::ops_num::type_to_scalar_domain;
 use crate::tx::{TxMark, TxTables, UndoEntry};
 
-use super::TypeEnv;
+use super::{TypeEnv, TypedUnit};
+
+impl TypedUnit {
+    pub(crate) fn coll_op(&self, eid: ExprId) -> Option<CollectionOp> {
+        self.coll_ops.get(&eid).copied()
+    }
+
+    pub(crate) fn is_test_type(&self, eid: ExprId) -> Option<TypeId> {
+        self.is_test_types.get(&eid).copied()
+    }
+
+    pub(crate) fn pat_is_type(&self, pid: PatId) -> Option<TypeId> {
+        self.pat_is_types.get(&pid).copied()
+    }
+
+    pub(crate) fn unit_rewrite(&self, eid: ExprId) -> Option<&crate::unit_rewrite::UnitRewrite> {
+        self.unit_rewrites.get(&eid)
+    }
+
+    pub(crate) fn pat_guard_plan(&self, pid: PatId) -> Option<&PatGuardPlan> {
+        self.pat_guard_plans.get(&pid)
+    }
+}
 
 impl TypeEnv {
     /// Begins a nested undo-log transaction covering all mutable tables and diagnostics.

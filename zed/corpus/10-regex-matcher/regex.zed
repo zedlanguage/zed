@@ -5,7 +5,7 @@ type Re = #void | #eps | #lit(c: char32) | #range(lo: char32, hi: char32)
         | #seq(a: Re, b: Re) | #alt(a: Re, b: Re) | #star(r: Re);
 
 // True iff `re` accepts the empty string.
-nullable(re) = match re {
+nullable(re: Re) -> bool = match re {
   #void -> false,
   #eps -> true,
   #lit(c: _) -> false,
@@ -16,7 +16,7 @@ nullable(re) = match re {
 };
 
 // Brzozowski derivative D_ch(re): residual regex remaining after matching code point `ch`.
-deriv(re, ch) = match re {
+deriv(re: Re, ch: char32) -> Re = match re {
   #void -> #void,
   #eps -> #void,
   #lit(c:) -> if c == ch { #eps } else { #void },
@@ -28,4 +28,4 @@ deriv(re, ch) = match re {
 };
 
 // Full-string match by folding `deriv` across code points and checking `nullable`.
-matches(re, s) = nullable(s::codepoints.foldl(re, (r, c) -> deriv(r, c)));
+matches(re: Re, s: Utf8String) -> bool = nullable(s::codepoints.foldl(re, (r, c) -> deriv(r, c)));

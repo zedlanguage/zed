@@ -29,12 +29,16 @@ use crate::witness::{InjectivityCertificate, hash_witness_with_tables};
 
 pub use crate::elab::lower_as_into::{ElaboratedAsInto, lower_as_into_to_zir_and_kernel};
 
-/// Remap lowering completion frame owned by this module.
-pub(crate) struct RemapStep {
-    pub(crate) plan: RemapPlan,
-    pub(crate) count: usize,
-    pub(crate) fact: EdgeFact,
-    pub(crate) span: Span,
+/// Remap and keypath provenance lowering completion frame owned by this module.
+pub(crate) enum RemapStep {
+    Plan {
+        plan: RemapPlan,
+        count: usize,
+        fact: EdgeFact,
+        span: Span,
+    },
+    Keypath(crate::elab::lower_expr_keypath::KeypathZirStep),
+    RemapExpr(crate::elab::lower_expr_remap::RemapExprZirStep),
 }
 
 /// Iteratively converts a checked [`InjectivityCertificate`] into a self-contained
@@ -217,7 +221,7 @@ pub(crate) fn enter_remap_op(
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
     let sources = collect_remap_sources(expr, span)?;
-    work.push(LowerStep::Remap(Box::new(RemapStep {
+    work.push(LowerStep::Remap(Box::new(RemapStep::Plan {
         plan,
         count: sources.len(),
         fact,
@@ -273,62 +277,67 @@ pub(crate) fn run_remap_step(
     step: RemapStep,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
-    let args = drain_vals(vals, step.count);
+    let (plan, count, fact, span) = match step {
+        RemapStep::Plan {
+            plan,
+            count,
+            fact,
+            span,
+        } => (plan, count, fact, span),
+        RemapStep::Keypath(ks) => {
+            return crate::elab::lower_expr_keypath::run_zir_keypath_step(ctx, ks, vals);
+        }
+        RemapStep::RemapExpr(rs) => {
+            return crate::elab::lower_expr_remap::run_zir_remap_expr_step(ctx, rs, vals);
+        }
+    };
+    let args = drain_vals(vals, count);
     let src = args.first().copied().unwrap_or(ValueId(0));
     let kp = ValueKeyPath::derived(
         ValueId(0),
         src,
-        step.plan.lineage.clone(),
+        plan.lineage.clone(),
         KeyPath::root(),
-        OriginDescriptor::with_span(step.span),
+        OriginDescriptor::with_span(span),
     );
-    let out = match step.plan.op {
+    let out = match plan.op {
         RemapOpKind::Rekey {
             move_kind,
             value_only,
             ..
-        } => emit_zir_rekey(
-            ctx, &args, &step.plan, move_kind, value_only, kp, step.fact, step.span,
-        ),
+        } => emit_zir_rekey(ctx, &args, &plan, move_kind, value_only, kp, fact, span),
         RemapOpKind::Group { .. } => emit_zir_group(
             ctx,
             src,
             args.get(1).copied().unwrap_or(ValueId(0)),
-            &step.plan,
+            &plan,
             kp,
-            step.fact,
-            step.span,
+            fact,
+            span,
         ),
         RemapOpKind::Discard { top_down, .. } => emit_zir_discard(
             ctx,
             src,
             args.get(1).copied().unwrap_or(ValueId(0)),
             top_down,
-            step.plan.empty_level_policy,
+            plan.empty_level_policy,
             kp,
-            step.fact,
-            step.span,
+            fact,
+            span,
         ),
         RemapOpKind::Inverse => emit_zir_unary(
             ctx,
             ZirRemapOp::Inverse,
             src,
-            step.plan.cert.as_ref().map(lower_cert_to_zir),
-            step.plan.may_collide,
+            plan.cert.as_ref().map(lower_cert_to_zir),
+            plan.may_collide,
             kp,
-            step.fact,
-            step.span,
+            fact,
+            span,
         ),
-        RemapOpKind::Image => emit_zir_unary(
-            ctx,
-            ZirRemapOp::Image,
-            src,
-            None,
-            false,
-            kp,
-            step.fact,
-            step.span,
-        ),
+        RemapOpKind::Image => {
+            emit_zir_unary(ctx, ZirRemapOp::Image, src, None, false, kp, fact, span)
+        }
         RemapOpKind::Classes { mode } => emit_zir_unary(
             ctx,
             ZirRemapOp::Classes(mode),
@@ -336,8 +345,8 @@ pub(crate) fn run_remap_step(
             None,
             false,
             kp,
-            step.fact,
-            step.span,
+            fact,
+            span,
         ),
     };
     vals.push(out);

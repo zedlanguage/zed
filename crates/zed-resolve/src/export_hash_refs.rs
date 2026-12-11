@@ -283,6 +283,7 @@ fn push_ref_expr(
         Expr::Without { base, args, .. } => {
             crate::walk_spec::push_ref_without(*base, args.as_deref(), alpha, out, work);
         }
+        Expr::Remap(r) => crate::walk_remap::push_ref_remap(r, work),
         Expr::MethodCall {
             receiver,
             method,

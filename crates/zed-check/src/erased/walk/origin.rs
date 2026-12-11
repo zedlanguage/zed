@@ -344,6 +344,10 @@ fn step_expr_origin(
         } => step_method_origin(state, *receiver, *method, args, kids),
         Expr::MutMethodCall { .. } => CallableOrigin::Impure,
         Expr::Loop { body, .. } => step_loop_origin(state, *body, kids),
+        Expr::Remap(r) => {
+            r.for_each_child_expr(|c| kids.push(c));
+            CallableOrigin::KnownPure
+        }
         Expr::Int(_)
         | Expr::Rat(_)
         | Expr::Float(_)

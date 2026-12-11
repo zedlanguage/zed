@@ -311,16 +311,25 @@ fn prim_pure_total_with_table(
         P::ArrayGet | P::ArrayPop | P::ArraySet | P::ArraySlice => false,
         P::MapGet | P::MapInverse | P::RangeGet | P::RangeSlice => false,
         P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary | P::ParFold => false,
-        P::PrefixScan | P::JoinDiff | P::JoinNWay => false,
-        P::BoxAllocZeroed | P::WriteHoleSlot => false,
+        P::PrefixScan | P::JoinDiff | P::JoinNWay | P::CollPatch => false,
+        P::BoxAllocZeroed | P::WriteHoleSlot | P::KeypathEntries => false,
         P::StrFromCodepoint
         | P::StrCharAt
         | P::StrByteAt
         | P::CodecApply
         | P::DbspApply
+        | P::RtCompile
+        | P::GrammarParse
+        | P::GrammarSerialize
+        | P::GrammarParseRecover
+        | P::StoreOp
         | P::StrFromBytes
         | P::CastToInt => false,
-        P::StrLen
+        P::KeypathShow
+        | P::KeypathOrigin
+        | P::KeypathOriginShow
+        | P::KeypathShard
+        | P::StrLen
         | P::StrByteLen
         | P::StrBytes
         | P::StrSlice
@@ -437,24 +446,14 @@ pub(crate) fn for_each_child_region(module: &ZirModule, nid: NodeId, mut f: impl
     };
     match kind {
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => f(body),
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                 f(br);
-            }
-        }
-        NodeKind::ParBool { branches, .. } => {
-            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
-                f(br);
-            }
-        }
-        NodeKind::ParFork { branches, .. } => {
-            for &br in module.par_fork_branches(branches).unwrap_or(&[]) {
-                f(br);
-            }
-        }
-        NodeKind::DagSchedule { chunks, .. } => {
-            for &ch in module.dag_schedule_chunks(chunks).unwrap_or(&[]) {
-                f(ch);
             }
         }
         NodeKind::ElseHandle {

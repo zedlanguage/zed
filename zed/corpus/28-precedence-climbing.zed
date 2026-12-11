@@ -9,19 +9,19 @@
 // Input: one expression per line, tokens separated by single spaces.
 struct Stacks { vals: [int], ops: [Utf8String] }
 
-wrap(x) = x mod 65536;
+wrap(x: int) -> int = x mod 65536;
 
-prec(o) = if o == "+" || o == "-" { 1 } else if o == "*" { 2 } else { 3 };
+prec(o: Utf8String) -> int = if o == "+" || o == "-" { 1 } else if o == "*" { 2 } else { 3 };
 
-isOp(tok) = tok == "+" || tok == "-" || tok == "*" || tok == "^";
+isOp(tok: Utf8String) -> bool = tok == "+" || tok == "-" || tok == "*" || tok == "^";
 
-pow(a, b) = if b <= 0 { 1 } else { wrap(a * pow(a, b - 1)) };
+pow(a: int, b: int) -> int = if b <= 0 { 1 } else { wrap(a * pow(a, b - 1)) };
 
-apply(o, a, b) = wrap(
+apply(o: Utf8String, a: int, b: int) -> int = wrap(
   if o == "+" { a + b } else if o == "-" { a - b } else if o == "*" { a * b } else { pow(a, b) });
 
 // Pops the top operator and its two operands, pushing the mod-65536 wrapped result.
-reduce1(s) = {
+reduce1(s: Stacks) -> Stacks = {
   b = s.vals.last else #none -> 0;
   a = s.vals[s.vals::len - 2] else #outOfBounds -> 0;
   o = s.ops.last else #none -> "+";
@@ -29,24 +29,24 @@ reduce1(s) = {
 };
 
 // Left-associative ops pop on `>=` precedence; right-associative `^` pops only on `>`.
-pops(s, o) =
+pops(s: Stacks, o: Utf8String) -> bool =
   if s.ops::len == 0 { false }
   else if prec(s.ops.last else #none -> "+") > prec(o) { true }
   else { prec(s.ops.last else #none -> "+") == prec(o) && o != "^" };
 
-reduceFor(s, o) = if pops(s, o) { reduceFor(reduce1(s), o) } else { s };
+reduceFor(s: Stacks, o: Utf8String) -> Stacks = if pops(s, o) { reduceFor(reduce1(s), o) } else { s };
 
-flush(s) = if s.ops::len == 0 { s } else { flush(reduce1(s)) };
+flush(s: Stacks) -> Stacks = if s.ops::len == 0 { s } else { flush(reduce1(s)) };
 
-step(s, tok) =
+step(s: Stacks, tok: Utf8String) -> Stacks =
   if isOp(tok) { r = reduceFor(s, tok); Stacks(vals: r.vals, ops: r.ops ++ [tok]) }
   else { Stacks(vals: s.vals ++ [wrap(int(tok) else #invalid -> 0)], ops: s.ops) };
 
 // Runs `t in 0..=toks::len` so the final step `t == toks::len` flushes pending operators.
-evalLine(l) = {
+evalLine(l: Utf8String) -> int = {
   toks = l.split(" ");
   run = loop t {
-    initial s = Stacks(vals: [], ops: []);
+    initial .s = Stacks(vals: [], ops: []);
     s' = if t == toks::len { flush(s) } else { step(s, toks[t] else (#ioError | #outOfBounds) -> "") };
     while t <= toks::len;
   };
@@ -54,5 +54,5 @@ evalLine(l) = {
 };
 
 main(m: MainArgs) {
-  m.stdout <- m.stdin.map(l -> "${l} = ${evalLine(l)}");
+  m.stdout <- m.stdin.map(l -> "${l} = ${evalLine(l)}").orderedValues;
 }

@@ -32,6 +32,34 @@ pub(crate) fn predeclare_primal_clones(
             entries.push((fid, None));
         }
     }
+    let mut seen: zed_hash::FastHashSet<FuncId> = entries.iter().map(|&(f, _)| f).collect();
+    let mut queue: Vec<FuncId> = entries.iter().map(|&(f, _)| f).collect();
+    let mut reg_stack: Vec<crate::ir::RegionId> = Vec::new();
+    while let Some(fid) = queue.pop() {
+        if let Some(fdef) = st.src.funcs.get(fid) {
+            reg_stack.push(fdef.body);
+        }
+        while let Some(rid) = reg_stack.pop() {
+            for &nid in st.src.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+                let Some(kind) = st.src.nodes.get(nid).map(|n| n.kind) else {
+                    continue;
+                };
+                if let crate::ir::NodeKind::Apply {
+                    target: crate::ir::ApplyTarget::Direct(callee),
+                } = kind
+                {
+                    if seen.insert(callee) {
+                        entries.push((callee, None));
+                        queue.push(callee);
+                    }
+                } else {
+                    crate::ad_jvp::analyze::for_each_child_region(st.src, kind, |ch| {
+                        reg_stack.push(ch);
+                    });
+                }
+            }
+        }
+    }
     entries.sort_by_key(|(f, _)| *f);
     for (orig_fid, math_op) in entries {
         if st.primal_func_map.contains_key(&orig_fid) {
@@ -69,6 +97,7 @@ pub(crate) fn predeclare_primal_clones(
             orig_rid: fdef.body,
             dst_rid: clone_body,
             dst_params: clone_params,
+            parent_map: zed_hash::FastHashMap::default(),
         });
     }
 }

@@ -26,23 +26,7 @@ use crate::tail_lower::tail_return_call::{
     compute_transfer_owned_flag, finish_caller_tail_cleanup, snapshot_tail_cleanup,
 };
 
-/// Drops a slice of direct SSA `(tag, payload)` words without allocating a stack slot.
-pub(crate) fn emit_direct_word_drops<M: Module>(
-    mctx: &mut LowerModuleCtx<'_, M>,
-    builder: &mut FunctionBuilder<'_>,
-    ctx_val: Value,
-    words: &[(Value, Value)],
-    use_atomic: bool,
-) {
-    if words.is_empty() {
-        return;
-    }
-    let dec_sym = mctx.share.rc_dec_for_flag(&mctx.rt, use_atomic);
-    let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
-    for &(wt, wp) in words {
-        builder.ins().call(dec, &[ctx_val, wt, wp]);
-    }
-}
+pub(crate) use crate::closure_gen_entry::emit_direct_word_drops;
 
 /// Drops direct SSA `(tag, payload)` words using each argument's `SharePlan` RC symbol.
 pub(crate) fn emit_direct_arg_drops<M: Module>(
@@ -232,14 +216,14 @@ fn emit_indirect_arity_and_call<M: Module>(
 
     fl.builder.switch_to_block(call_blk);
     fl.builder.seal_block(call_blk);
-    let desc_addr = fl.builder.ins().band_imm_s(fn_ptr, !1_i64);
-    let tail_fn = fl
-        .builder
-        .ins()
-        .load(types::I64, MachMemFlags::trusted(), desc_addr, 0);
+    let (tail_blk, c_blk) = crate::closure_gen::emit_split_closure_dispatch(fl, fn_ptr);
+    fl.builder.switch_to_block(tail_blk);
+    fl.builder.seal_block(tail_blk);
+    let tail_fn = fl.builder.block_params(tail_blk)[0];
     let clo_owned = fl.builder.ins().iconst(types::I8, 0);
-    let sig = closure_tail_sig(fl.mctx.clif, arg_vids.len());
-    let sig_ref = fl.builder.import_signature(sig);
+    let sig_ref = fl
+        .builder
+        .import_signature(closure_tail_sig(fl.mctx.clif, arg_vids.len()));
     let mut call_args = Vec::with_capacity(4 + arg_words.len() * 2);
     call_args.extend_from_slice(&[fl.ctx_val, ct, cp, clo_owned]);
     for &(at, ap) in arg_words {
@@ -252,6 +236,13 @@ fn emit_indirect_arity_and_call<M: Module>(
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
+    fl.builder.switch_to_block(c_blk);
+    fl.builder.seal_block(c_blk);
+    let c_fn = fl.builder.block_params(c_blk)[0];
+    let (crt, crp) = crate::closure_gen::emit_c_abi_closure_call(fl, c_fn, (ct, cp), arg_words);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(crt), BlockArg::Value(crp)]);
 }
 
 fn emit_indirect_bad_callee<M: Module>(
@@ -312,10 +303,10 @@ pub(crate) fn emit_indirect_tail_call<M: Module>(
     let (&clo_vid, arg_vids) = crate::need(inputs.split_first(), "indirect tail missing callee")?;
     let clo_val = fl.val(clo_vid);
     let (ct, cp) = box_to_word(&mut fl.builder, clo_val);
-    let arg_vals = fl.vals(arg_vids);
-    let arg_words: Vec<(Value, Value)> = arg_vals
-        .iter()
-        .map(|&v| box_to_word(&mut fl.builder, v))
+    let arg_words: Vec<_> = fl
+        .vals(arg_vids)
+        .into_iter()
+        .map(|v| box_to_word(&mut fl.builder, v))
         .collect();
     let (caller_slots, needs_stack_guard, lambda_clo, mut cleanups) = snapshot_tail_cleanup(fl)?;
     let mut forwarded = vec![false; caller_slots.len()];
@@ -388,13 +379,13 @@ fn emit_indirect_tail_dispatch<M: Module>(
 
     fl.builder.switch_to_block(call_blk);
     fl.builder.seal_block(call_blk);
-    let desc_addr = fl.builder.ins().band_imm_s(fn_ptr, !1_i64);
-    let tail_fn = fl
+    let (tail_blk, c_blk) = crate::closure_gen::emit_split_closure_dispatch(fl, fn_ptr);
+    fl.builder.switch_to_block(tail_blk);
+    fl.builder.seal_block(tail_blk);
+    let tail_fn = fl.builder.block_params(tail_blk)[0];
+    let sig_ref = fl
         .builder
-        .ins()
-        .load(types::I64, MachMemFlags::trusted(), desc_addr, 0);
-    let sig = closure_tail_sig(fl.mctx.clif, arg_vids.len());
-    let sig_ref = fl.builder.import_signature(sig);
+        .import_signature(closure_tail_sig(fl.mctx.clif, arg_vids.len()));
     let mut call_args = Vec::with_capacity(4 + arg_words.len() * 2);
     call_args.extend_from_slice(&[fl.ctx_val, ct, cp, next_clo_owned]);
     for &(at, ap) in arg_words {
@@ -404,6 +395,40 @@ fn emit_indirect_tail_dispatch<M: Module>(
     fl.builder
         .ins()
         .return_call_indirect(sig_ref, tail_fn, &call_args);
+    fl.builder.switch_to_block(c_blk);
+    fl.builder.seal_block(c_blk);
+    let c_fn = fl.builder.block_params(c_blk)[0];
+    let (crt, crp) = crate::closure_gen::emit_c_abi_closure_call(fl, c_fn, (ct, cp), arg_words);
+    emit_conditional_clo_drop(
+        fl.mctx,
+        &mut fl.builder,
+        fl.ctx_val,
+        ct,
+        cp,
+        next_clo_owned,
+        clo_atomic,
+    );
+    fl.builder.ins().return_(&[crt, crp]);
+}
+
+fn emit_drop_clo_and_return_atom<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    (ct, cp, owned): (Value, Value, Value),
+    clo_atomic: bool,
+    atom_id: u32,
+) {
+    emit_conditional_clo_drop(
+        fl.mctx,
+        &mut fl.builder,
+        fl.ctx_val,
+        ct,
+        cp,
+        owned,
+        clo_atomic,
+    );
+    let et = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
+    let ep = fl.builder.ins().iconst(types::I64, i64::from(atom_id));
+    fl.builder.ins().return_(&[et, ep]);
 }
 
 fn emit_indirect_tail_arity_err<M: Module>(
@@ -414,21 +439,7 @@ fn emit_indirect_tail_arity_err<M: Module>(
     arg_words: &[(Value, Value)],
 ) {
     emit_direct_arg_drops(fl, arg_vids, arg_words);
-    emit_conditional_clo_drop(
-        fl.mctx,
-        &mut fl.builder,
-        fl.ctx_val,
-        clo.0,
-        clo.1,
-        clo.2,
-        clo_atomic,
-    );
-    let et = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
-    let ep = fl
-        .builder
-        .ins()
-        .iconst(types::I64, i64::from(fl.mctx.atoms.arity_mismatch));
-    fl.builder.ins().return_(&[et, ep]);
+    emit_drop_clo_and_return_atom(fl, clo, clo_atomic, fl.mctx.atoms.arity_mismatch);
 }
 
 fn emit_indirect_tail_bad_callee<M: Module>(
@@ -470,19 +481,5 @@ fn emit_indirect_tail_bad_callee<M: Module>(
 
     fl.builder.switch_to_block(tm_blk);
     fl.builder.seal_block(tm_blk);
-    emit_conditional_clo_drop(
-        fl.mctx,
-        &mut fl.builder,
-        fl.ctx_val,
-        ct,
-        cp,
-        next_clo_owned,
-        clo_atomic,
-    );
-    let err_t = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
-    let err_p = fl
-        .builder
-        .ins()
-        .iconst(types::I64, i64::from(fl.mctx.atoms.type_mismatch));
-    fl.builder.ins().return_(&[err_t, err_p]);
+    emit_drop_clo_and_return_atom(fl, clo, clo_atomic, fl.mctx.atoms.type_mismatch);
 }

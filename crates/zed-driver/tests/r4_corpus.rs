@@ -23,16 +23,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zed_check::{FixDomainKind, IterationOrder, check_module_source};
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, OptLevel, check_standalone_elf};
 use zed_driver::{
-    BuildConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, RunConfig,
-    build_workspace_aot, compile_workspace_file, discover_package_root, format_source,
-    load_workspace_from_file, run_workspace_jit, verify_differential,
+    BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
+    RunConfig, SyntaxMode, build_workspace_aot, compile_source_with_mode, compile_workspace_file,
+    discover_package_root, format_source_with_mode, load_workspace_from_file, run_workspace_jit,
+    verify_differential,
 };
 use zed_intern::Interner;
 use zed_resolve::{PreludeConfig, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::ast::{Expr, ExprId};
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, load_corpus};
-use zed_syntax::parser::parse_module;
+use zed_syntax::parser::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -170,10 +171,16 @@ fn r4_cumulative_21_of_31_corpus_manifest_parse_format_and_packages() -> TestRes
         );
 
         let is_r4 = R4_CORPUS_NUMS.contains(&num);
+        let is_clean_single = !entry.layout.is_package() && !matches!(num, 12 | 23);
         for src_path in entry.layout.all_source_files() {
             let src = fs::read_to_string(src_path)?;
             let mut interner = Interner::new();
-            let parsed = parse_module(FileId(u32::from(num)), &src, &mut interner);
+            let parsed = parse_module_with_mode(
+                FileId(u32::from(num)),
+                &src,
+                &mut interner,
+                SyntaxMode::DotAssign,
+            );
             if !parsed.errors.is_empty() {
                 unexpected_parse_failures.push(format!(
                     "#{:02} {}: {:?}",
@@ -187,8 +194,8 @@ fn r4_cumulative_21_of_31_corpus_manifest_parse_format_and_packages() -> TestRes
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("<corpus>");
-            let fmt1 = format_source(name_tag, &src)?;
-            let fmt2 = format_source(name_tag, &fmt1.formatted)?;
+            let fmt1 = format_source_with_mode(name_tag, &src, SyntaxMode::DotAssign)?;
+            let fmt2 = format_source_with_mode(name_tag, &fmt1.formatted, SyntaxMode::DotAssign)?;
             assert_eq!(
                 fmt1.formatted,
                 fmt2.formatted,
@@ -201,6 +208,19 @@ fn r4_cumulative_21_of_31_corpus_manifest_parse_format_and_packages() -> TestRes
                 &interner,
                 &PreludeConfig::default(),
             );
+            if is_clean_single {
+                let compiled = compile_source_with_mode(
+                    name_tag,
+                    &src,
+                    CompileConfig::default(),
+                    SyntaxMode::DotAssign,
+                )?;
+                assert!(
+                    !compiled.has_errors(),
+                    "DotAssign compile failed on #{num:02} ({name_tag}):\n{}",
+                    compiled.render_diagnostics(DiagFormat::Plain)
+                );
+            }
             parsed_files += 1;
             if is_r4 {
                 r4_parsed_files += 1;
@@ -213,7 +233,12 @@ fn r4_cumulative_21_of_31_corpus_manifest_parse_format_and_packages() -> TestRes
             let root = discover_package_root(main_file)
                 .ok_or_else(|| format!("missing package root for #{}", entry.number))?;
             assert!(root.join("zed.manifest").is_file());
-            let ws = load_workspace_from_file(main_file, &PackageConfig::default())?;
+            let dot_pkg = PackageConfig {
+                syntax_mode: SyntaxMode::DotAssign,
+                grant_policy: zed_driver::GrantPolicy::DependenciesOnly,
+                ..PackageConfig::default()
+            };
+            let ws = load_workspace_from_file(main_file, &dot_pkg)?;
             let want_units = match num {
                 13 | 21 => 2,
                 31 => 3,
@@ -224,6 +249,12 @@ fn r4_cumulative_21_of_31_corpus_manifest_parse_format_and_packages() -> TestRes
                 want_units,
                 "unit count mismatch for package #{}",
                 entry.number
+            );
+            let cw = compile_workspace_file(main_file, dot_pkg)?;
+            assert!(
+                !cw.has_errors(),
+                "DotAssign workspace compile failed on #{num:02}:\n{}",
+                cw.render_diagnostics(DiagFormat::Plain)
             );
         }
     }

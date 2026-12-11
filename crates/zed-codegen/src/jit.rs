@@ -138,6 +138,7 @@ impl JitModule {
         )?;
         prep.opt_plan.stats.contified_lambdas = prep.prepared.contify_stats().lambdas_contified;
         prep.opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
+        prep.opt_plan.stats.linalg_kernels_lowered = lowered.linalg_kernels_lowered;
         prep.jit.finalize_definitions()?;
         Ok(finalize_jit_module(prep, lowered))
     }

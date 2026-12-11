@@ -176,9 +176,8 @@ main() -> int = run_deep(100000);
 fn kernel_bridge_rejects_unsupported_for_expr() {
     for bad in [
         "f(x: int) -> int = 1 + (if x < 0 { return -1; } else { x });\n",
-        "f(x: int) -> Utf8String = show(x);\n",
+        "f(x: f64) -> int = round(x);\n",
         "f(x: [int]) -> int = match x { [a] -> a, _ -> 0, };\n",
-        "f(x: int | Utf8String) -> bool = x is int;\n",
     ] {
         let mut i = Interner::new();
         let (p2, r2, t2) = check_module_source(FileId(0), bad, &mut i);
@@ -187,9 +186,16 @@ fn kernel_bridge_rejects_unsupported_for_expr() {
             Err(ElabError::UnsupportedExpr { .. })
         ));
     }
-    let mut i3 = Interner::new();
-    let ok_src =
-        "f(x: any) -> int = match x { #a -> 1, #b(0) -> 2, #c(0, 1) -> 3, () -> 4, _ -> 5, };\n";
-    let (p3, r3, t3) = check_module_source(FileId(0), ok_src, &mut i3);
-    assert!(lower_unit_to_kernel(&p3.arena, &p3.top_decls, &r3, &t3, &i3).is_ok());
+    for ok_src in [
+        "f(x: int) -> Utf8String = show(x);\n",
+        "f(x: int | Utf8String) -> bool = x is int;\n",
+        "f(x: any) -> int = match x { #a -> 1, #b(0) -> 2, #c(0, 1) -> 3, () -> 4, _ -> 5, };\n",
+    ] {
+        let mut i3 = Interner::new();
+        let (p3, r3, t3) = check_module_source(FileId(0), ok_src, &mut i3);
+        assert!(
+            lower_unit_to_kernel(&p3.arena, &p3.top_decls, &r3, &t3, &i3).is_ok(),
+            "expected kernel lowering Ok for `{ok_src}`"
+        );
+    }
 }

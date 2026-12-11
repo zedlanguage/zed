@@ -32,7 +32,8 @@ use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Type, TypeId};
 use crate::effects::EffectTable;
 use crate::env::TypedUnit;
 use crate::taint::{
-    check_typed_unit_taint, direct_external_source_taint, publish_taint_summaries_into_effects,
+    TaintConfig, analyze_unit_taint_with_config, check_typed_unit_taint,
+    direct_external_source_taint, publish_taint_summaries_into_effects,
 };
 use crate::tensor::check_ast_tensor_shapes;
 use crate::unit_check::{UnitCheckEnv, check_ast_unit_annotations};
@@ -165,6 +166,19 @@ pub fn check_typed_unit_facets(
     resolved: &ResolvedUnit,
     interner: &mut Interner,
 ) {
+    check_typed_unit_facets_with_taint(typed, ast, top_decls, resolved, interner, None);
+}
+
+/// Runs [`check_typed_unit_facets`] using an optional custom [`TaintConfig`]
+/// lattice/sink configuration (`None` selects [`TaintConfig::standard`]).
+pub fn check_typed_unit_facets_with_taint(
+    typed: &mut TypedUnit,
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    interner: &mut Interner,
+    taint_cfg: Option<&TaintConfig>,
+) {
     let (facets, diags) = user_facets::check_user_facets(ast, top_decls, interner);
     extend_new(typed, diags);
     if !facets.is_empty() {
@@ -174,7 +188,12 @@ pub fn check_typed_unit_facets(
         typed.unit_rewrites.extend(rewrites);
     }
     typed.user_facets = facets.into_keys().collect();
+    typed.linalg_ad.linalg_atoms = Some((
+        interner.intern("dimensionMismatch"),
+        interner.intern("singularMatrix"),
+    ));
     let used = scan_facet_use(ast, interner);
+    let mut active_unit_env = None;
     if (used.units || used.shapes || used.algebras)
         && let Ok(mut env) = UnitCheckEnv::with_prelude(interner)
     {
@@ -190,16 +209,42 @@ pub fn check_typed_unit_facets(
             check_call_shapes(ast, top_decls, resolved, interner, &mut typed.diags);
         }
         families::check_env_families(used, &mut env, typed, (ast, top_decls), interner);
+        active_unit_env = Some(env);
     }
     families::check_typed_families(used, typed, (ast, top_decls), resolved, interner);
-    // Run taint whenever any taint/secret/sanitizer/cryptosafe/foreign facet or
-    // implicit external port read exists (`design/04-04 §6.1`); pure units with
-    // zero taint sources are provably `#clean` with zero taint diagnostics.
-    if used.taint || unit_may_carry_taint(ast, resolved, &typed.effects, interner) {
-        let table = check_typed_unit_taint(ast, top_decls, resolved, typed, interner);
+    crate::ad::wire_post::check_unit_ad_post_facets(
+        typed,
+        ast,
+        top_decls,
+        resolved,
+        active_unit_env.as_mut(),
+        interner,
+    );
+    // Run taint whenever any taint/secret/sanitizer/cryptosafe/foreign facet,
+    // implicit external port read, or `compile(...)` call exists (`design/04-04 §6.1`).
+    if used.taint
+        || !typed.r7.rt_compile_sites.is_empty()
+        || unit_may_carry_taint(ast, resolved, &typed.effects, interner)
+    {
+        let table = match taint_cfg {
+            Some(cfg) => analyze_unit_taint_with_config(
+                ast,
+                top_decls,
+                resolved,
+                Some(&typed.selected_calls),
+                &typed.effects,
+                interner,
+                cfg,
+            ),
+            None => check_typed_unit_taint(ast, top_decls, resolved, typed, interner),
+        };
         extend_new(typed, table.diags.as_slice().iter().cloned());
         publish_taint_summaries_into_effects(&table, &mut typed.effects, interner);
+        crate::rt_compile_wire::check_unit_rt_compile_security(
+            typed, ast, top_decls, resolved, &table, interner,
+        );
     }
+    crate::persist_store_wire::check_unit_persist_stores(typed, ast, top_decls, resolved, interner);
 }
 
 /// Exact `O(|AST|)` check returning `true` iff the unit contains any taint,

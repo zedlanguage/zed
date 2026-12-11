@@ -457,9 +457,8 @@ mod tests {
             );
         }
         for bad in [
-            "f(x: int | bool) -> int = match x { (n is int) -> n, _ -> 0 };",
-            "f(x: (int, int)) -> int = match x { (is (int, int)) -> 1 };",
-            "struct S { x: int }\nf(x: S) -> int = match x { (is S) -> 1 };",
+            "struct Node { next: Node | #none }\nf(x: Node | int) -> int = match x { (is Node) -> 1, _ -> 0 };",
+            "f(x: int) -> int = match x { (is int[0..=100000000000000000000]) -> 1, _ -> 0 };",
             "f(x: any) -> int = match x { ({ a: 1 }, [a, ..rest]) -> 2, _ -> 0 };",
             "f(x: any) -> int = match x { ([a, ..rest], 1) -> 1, (#ok([a, ..rest]) | #err) -> 2, _ -> 0 };",
             r#"f(x: int) -> int = match x { ("a"..=5) -> 1, _ -> 0 };"#,
@@ -469,11 +468,15 @@ mod tests {
             let (p2, r2, t2) = check_module_source(FileId(0), bad, &mut i2);
             assert!(lower_unit_to_kernel(&p2.arena, &p2.top_decls, &r2, &t2, &i2).is_err());
         }
-        // Always-false `is` carrier + full R2 `is`/range/or patterns in direct unit-test kernel lowering.
+        // Always-false `is` carrier + full R2/dynamic `is`, range, and or patterns in kernel lowering.
         let mut i3 = Interner::new();
         let (p3, r3, t3) = check_module_source(
             FileId(0),
             r#"
+struct S { x: int }
+f_dyn(x: int | bool) -> int = match x { (n is int) -> n, _ -> 0 };
+f_tup(x: (int, int)) -> int = match x { (is (int, int)) -> 1 };
+f_rec(x: S) -> int = match x { (is S) -> 1 };
 f_false(x: int) -> int = match x { (is bool) -> 1, _ -> 0 };
 f_all(u: int | #ok, f: f64 | #none, f3: f32 | #none, q: rat | #none, s: Utf8String | #none, b: Bytes | #none, un: () | #none, k: int, v: { tag: #a, x: int } | { tag: #b, x: int }) -> int = {
     a = match u { (is #_) -> 1, (n is int) -> n };

@@ -229,17 +229,25 @@ pub(crate) fn emit_is_pat_pred(
         }
         Some(AstType::Name(path)) if path.len() == 1 => {
             let name = ctx.interner.resolve(path[0]).unwrap_or("");
-            emit_named_is_pred(ctx, scrut, scrut_ty, name, bool_f, span)
+            emit_named_is_pred(ctx, pid, scrut, scrut_ty, name, bool_f, span)
         }
-        _ => Err(ElabError::UnsupportedExpr {
-            kind: "dynamic non-atom `is` match pattern",
-            span,
-        }),
+        _ => {
+            if let Some(spec) = crate::elab::lower_is::classify_dynamic_is_pat(ctx.typed, pid) {
+                return Ok(crate::elab::lower_is::emit_zir_type_test(
+                    ctx, &spec, scrut, span,
+                ));
+            }
+            Err(ElabError::UnsupportedExpr {
+                kind: "dynamic non-atom `is` match pattern",
+                span,
+            })
+        }
     }
 }
 
 fn emit_named_is_pred(
     ctx: &mut ZirLowerer<'_>,
+    pid: PatId,
     scrut: ValueId,
     scrut_ty: &PatType,
     name: &str,
@@ -258,6 +266,11 @@ fn emit_named_is_pred(
         _ => None,
     };
     let Some(carrier) = target_carrier else {
+        if let Some(spec) = crate::elab::lower_is::classify_dynamic_is_pat(ctx.typed, pid) {
+            return Ok(crate::elab::lower_is::emit_zir_type_test(
+                ctx, &spec, scrut, span,
+            ));
+        }
         return Err(ElabError::UnsupportedExpr {
             kind: "dynamic non-atom `is` match pattern",
             span,
@@ -286,11 +299,10 @@ fn emit_named_is_pred(
             span,
         ));
     }
-    if scrut_ty.is_any(&ctx.typed.arena) {
-        return Err(ElabError::UnsupportedExpr {
-            kind: "dynamic non-atom `is` match pattern",
-            span,
-        });
+    if let Some(spec) = crate::elab::lower_is::classify_dynamic_is_pat(ctx.typed, pid) {
+        return Ok(crate::elab::lower_is::emit_zir_type_test(
+            ctx, &spec, scrut, span,
+        ));
     }
     Err(ElabError::UnsupportedExpr {
         kind: "dynamic multi-carrier `is` match pattern",

@@ -58,6 +58,8 @@ pub(crate) fn start_match(
     work: &mut Vec<Step>,
 ) {
     let span = inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic);
+    let _ =
+        crate::keypath_check::check_origin_not_matched(env, inputs.interner, scrutinee_ty, span);
     let tracker = match MatchTracker::new(&mut env.arena, scrutinee_ty) {
         Ok(t) => t,
         Err(refusal) => {
@@ -101,7 +103,7 @@ pub(crate) fn step_next_match_arm(
     } else {
         None
     };
-    let lowered = lower_ast_pat(env, inputs, &mut st.pats, arm.pat);
+    let lowered = lower_ast_pat(env, inputs, &mut st.pats, arm.pat, st.scrutinee_ty);
     check_arm_pat_soundness(env, inputs, &st.tracker, &st.pats, &lowered, arm.pat);
     let outcome = match st.tracker.check_arm(
         &mut env.arena,

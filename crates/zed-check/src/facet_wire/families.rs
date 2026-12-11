@@ -38,6 +38,7 @@ pub(super) fn check_env_families(
 ) {
     if used.shapes {
         let report = check_ast_linalg(env, ast, top_decls, interner);
+        crate::ad::wire_post::harvest_linalg_shapes(ast, &report, interner, typed);
         extend_new(typed, report.diagnostics);
     }
     if used.algebras {
@@ -78,6 +79,9 @@ pub(super) fn check_typed_families(
     }
     if used.layout {
         let report = check_ast_layouts(ast, top_decls, interner);
+        crate::ad::wire_post::harvest_linalg_layouts(
+            ast, top_decls, resolved, &report, interner, typed,
+        );
         extend_new(typed, report.diagnostics);
     }
 }

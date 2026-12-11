@@ -183,11 +183,12 @@ pub(super) struct ParForkPlanSummary {
 
 pub(super) fn plan_tier_vectors(
     module: &ZirModule,
+    cert: Option<&zed_verify::TraceOrderCert>,
     elem: SimdElemKind,
     is_cryptosafe: bool,
 ) -> Result<TierVectorSummary, DriverError> {
     let plans = if !module.cpu_tiers.is_empty() {
-        plan_multi_tier_vectorization(module, None, elem, is_cryptosafe).map_err(rt_err)?
+        plan_multi_tier_vectorization(module, cert, elem, is_cryptosafe).map_err(rt_err)?
     } else {
         let mask = active_cpu_feature_mask();
         let tier = if TargetArch::host() == TargetArch::X86_64 {
@@ -195,7 +196,7 @@ pub(super) fn plan_tier_vectors(
         } else {
             CpuTierSpec::from_host_mask(TargetArch::host(), mask)
         };
-        vec![plan_tier_vectorization(module, &tier, None, elem, is_cryptosafe).map_err(rt_err)?]
+        vec![plan_tier_vectorization(module, &tier, cert, elem, is_cryptosafe).map_err(rt_err)?]
     };
 
     let primary_vec = plans.first().map_or(0, |p| {

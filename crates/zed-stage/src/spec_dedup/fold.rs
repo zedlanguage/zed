@@ -170,6 +170,13 @@ pub(crate) fn build_candidate_module(
     folder.lower_base_funcs(&policy.protected_base_fids);
     folder.lower_clone_funcs();
     folder.propagate_intrinsic_and_cryptosafe_tags();
+    let base_fids = &folder.base_cand_fids;
+    zed_zir::copy_attached_plans_into_builder(
+        folder.src,
+        &mut folder.builder,
+        |_| None,
+        |f| base_fids.get(f.index()).copied(),
+    );
     if let Some(err) = folder.first_err {
         return Err(err);
     }
@@ -223,6 +230,8 @@ impl CandidateFolder<'_> {
                 }
             }
         }
+        self.builder
+            .copy_linalg_ad_metadata(self.src, &self.base_cand_fids);
     }
     pub(crate) fn latch_zir<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
         match res {

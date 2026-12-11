@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::unit_link_shims::OverloadShimRegistry;
 use crate::unit_link_ufcs::resolve_mangled_target;
 use zed_intern::Interner;
 use zed_resolve::{DefId, UnitId};
@@ -42,7 +43,6 @@ fn collect_decl_edits(
     let mut rc = MethodRecvCache::default();
     collect_decl_edits_cached(unit, raw_id, is_entry, (unit_res, ctx), &mut rc, edits);
 }
-
 #[test]
 fn covers_unit_link_fallback_helpers() {
     let empty = CompiledWorkspace {
@@ -165,6 +165,7 @@ fn covers_unit_link_fallback_helpers() {
         resolved: None,
         compile_order: Vec::new(),
         pin_mismatches: Vec::new(),
+        syntax_mode: zed_syntax::SyntaxMode::Legacy,
         diagnostics: DiagBag::new(),
     };
     assert!(link_workspace_to_source(&unresolved).is_empty());

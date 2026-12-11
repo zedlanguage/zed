@@ -27,7 +27,8 @@ pub use arith::{
 };
 pub use convert_cast::{
     f64_to_int_trunc, format_f32_canonical, format_f64_canonical, int_to_f32_round,
-    int_to_f64_round, rat_to_f32_round, rat_to_f64_round, rat_to_int_trunc,
+    int_to_f64_round, parse_f64_str, parse_int_str, rat_to_f32_round, rat_to_f64_round,
+    rat_to_int_trunc,
 };
 pub use float::{
     CANON_F32_NAN_BITS, CANON_F64_NAN_BITS, CanonF32, CanonF64, FloatClass, float_pow_int,

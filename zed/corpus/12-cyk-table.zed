@@ -10,28 +10,29 @@
 struct Cell { s: bool, t: bool, l: bool, r: bool }
 
 noCell = Cell(s: false, t: false, l: false, r: false);
-leaf(c) = Cell(s: false, t: false, l: c == char32("("), r: c == char32(")"));
+leaf(c: char32) -> Cell = Cell(s: false, t: false, l: c == char32("("), r: c == char32(")"));
 // Applies CNF binary rules: S -> L R | L T | S S and T -> S R.
-join2(x, y) =
+join2(x: Cell, y: Cell) -> Cell =
   Cell(s: x.l && (y.r || y.t) || x.s && y.s, t: x.s && y.r, l: false, r: false);
 // Pointwise union of nonterminal sets across split points.
-orCell(x, y) =
+orCell(x: Cell, y: Cell) -> Cell =
   Cell(s: x.s || y.s, t: x.t || y.t, l: x.l || y.l, r: x.r || y.r);
 
 // Builds CYK table `cyk[w][i]` for substrings `s[i..<i+w]` by increasing width `w`.
-table(s) = {
-  n = s::len;
-  cyk[w in 1..=n][i in 0..=n - w] =
-    if w == 1 { leaf(s[i]) }
-    else { (for k in 1..<w { join2(cyk[k][i], cyk[w - k][i + k]) }) >< orCell else #empty -> noCell };
+table(s: Utf8String) = {
+  cps = s::codepoints;
+  n = cps::len;
+  cyk[w in 2..=n][i in 0..=n - w] =
+    (for k in 1..<w { join2(cyk[k][i], cyk[w - k][i + k]) }) >< orCell else #empty -> noCell
+    with cyk[1][i in 0..<n] = leaf(cps[i] else #outOfBounds -> 0);
   cyk
 };
 
 main(m: MainArgs) {
   m.stdout <- m.stdin.map(l -> {
     cyk = table(l);
-    whole = if l::len == 0 { false } else { (cyk[l::len][0] else (#ioError | #outOfBounds) -> noCell).s };
-    count = (for w -> row in cyk { row.where(c -> c.s).count }).sum;
+    whole = if l::len == 0 { false } else { (cyk[l::len][0] else (#ioError | #notFound | #outOfBounds) -> noCell).s };
+    count = (for _ -> row in cyk { row.where(c -> c.s).count }).sum;
     "${if whole { "balanced" } else { "unbalanced" }} ${count} ${l}"
-  });
+  }).orderedValues;
 }

@@ -45,6 +45,10 @@ pub(crate) fn enter_kmust_consume(
                     | "approx"
                     | "layout"
                     | "nonblocking"
+                    | "store"
+                    | "commit"
+                    | "commitMode"
+                    | "check"
             )
         ) || ctx.typed.user_facets.contains(facet))
     {

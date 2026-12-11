@@ -95,7 +95,7 @@ pub(crate) fn exec_local_decl(
         Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. } => {
             crate::infer_decl::spec_decls::exec_local_spec_decl(env, inputs, decl_id, decl);
         }
-        Decl::Signature { ty, .. } => exec_local_sig(env, inputs, decl_id, *ty),
+        Decl::Signature { name, ty, .. } => exec_local_sig(env, inputs, decl_id, *name, *ty),
         Decl::Expr(e) => exec_local_discard_expr(*e, work),
         Decl::Push { value: e, .. } => exec_local_push(env, inputs, decl_id, *e, dspan, work),
         Decl::UnitAnnot(annot) => {
@@ -150,11 +150,13 @@ fn exec_local_sig(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     decl_id: DeclId,
+    name: SymId,
     ty: zed_syntax::ast::TypeId,
 ) {
     let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, ty);
     if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
         env.set_def_type(def_id, lowered);
+        env.bind_scope_sym(name, def_id);
     }
 }
 

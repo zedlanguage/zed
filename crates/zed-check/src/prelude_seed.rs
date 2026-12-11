@@ -41,11 +41,15 @@ pub(crate) fn lower_prelude_named_type(
     if is_user_def {
         return None;
     }
+    if let Some(ty) = crate::prelude_corpus::lower_corpus_prelude_type(env, name, span) {
+        return Some(ty);
+    }
     // `Fixed(m, n)`/`UFixed(m, n)` values are dyadic rationals and lower to
     // `rat`; a `Quant(...)` value lowers to its dequantized `f32`. The `quant`
     // checker enforces the descriptor rules (`design/04-05 §5-§6`).
     let ty = match name {
         "MainArgs" => env.main_args_ty,
+        "Origin" => env.remaps.wire.origin_ty,
         "Fixed" | "UFixed" => env.arena.rat_ty,
         "Quant" => env.arena.f32_ty,
         // A user facet declaration is a compile-time value (`design/04-04 §2.2`).
@@ -77,6 +81,9 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
         "UFixed",
         "Quant",
         "Facet",
+        "Origin",
+        "char32",
+        "Lines",
     ] {
         prelude.types.push(interner.intern(name));
     }
@@ -98,6 +105,14 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
         "rangeDiff",
         "join3",
         "diff",
+        "jvp",
+        "vjp",
+        "grad",
+        "gradient",
+        "hvp",
+        "derivative",
+        "simplify",
+        "expand",
         "bitXor",
         "bitAnd",
         "bitOr",
@@ -111,6 +126,10 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
         "pmu_close",
         "heap_alloc_bytes",
         "heap_live_objects",
+        "keypaths",
+        "keypath_shard",
+        "char32",
+        "mix",
     ]
     .into_iter()
     .chain(crate::stream_ops::STREAM_PRELUDE_FUNCS.iter().copied())
@@ -164,6 +183,9 @@ pub(crate) fn seed_prelude_func(
     span: Span,
     referenced: bool,
 ) {
+    if crate::prelude_corpus::seed_corpus_prelude_func(env, def_id, sym, name, span) {
+        return;
+    }
     let a = &mut env.arena;
     let (int_ty, f64_ty, f32_ty, str_ty, any_ty, unit_ty) =
         (a.int_ty, a.f64_ty, a.f32_ty, a.str_ty, a.any, a.unit);
@@ -173,7 +195,8 @@ pub(crate) fn seed_prelude_func(
     let high_scalar = a.int_interval(Interval::from_i64(0xE000, 0x10_FFFF));
     let unicode_scalar_ty = a.union([low_scalar, high_scalar]);
     let str_or_bad_enc = a.union([str_ty, env.bad_encoding_ty]);
-    let int_or_not_finite = a.union([int_ty, env.not_finite_ty]);
+    let int_cast_ret = a.union([int_ty, env.not_finite_ty, env.remaps.invalid_ty]);
+    let f64_cast_ret = a.union([f64_ty, env.remaps.invalid_ty]);
     let pmu_unavail_ty = interner
         .get("pmuUnavailable")
         .map_or(a.any_atom, |s| a.atom(s));
@@ -185,6 +208,7 @@ pub(crate) fn seed_prelude_func(
     let pmu_read_res = a.union([non_neg_int, pmu_unavail_ty, pmu_mux_ty]);
     let heap_stat_res = a.union([non_neg_int, pmu_unavail_ty]);
     let num_ty = a.union([int_ty, a.rat_ty, f64_ty, f32_ty]);
+    let num_or_str = a.union([num_ty, str_ty]);
     let str_cast_arg = a.union([int_ty, a.rat_ty, f64_ty, f32_ty, a.bool_ty, str_ty]);
     let (arr_any, set_any, map_any, rng_any) = (
         a.array(any_ty),
@@ -210,8 +234,8 @@ pub(crate) fn seed_prelude_func(
         "round" | "floor" | "ceil" | "trunc" => (vec![f64_ty], int_ty),
         "show" => (vec![any_ty], str_ty),
         "print" => (vec![any_ty], unit_ty),
-        "int" => (vec![num_ty], int_or_not_finite),
-        "f64" => (vec![num_ty], f64_ty),
+        "int" => (vec![num_or_str], int_cast_ret),
+        "f64" => (vec![num_or_str], f64_cast_ret),
         "f32" => (vec![num_ty], f32_ty),
         "Utf8String" => (vec![str_cast_arg], str_ty),
         "from_codepoint" => (vec![unicode_scalar_ty], str_ty),
@@ -221,6 +245,12 @@ pub(crate) fn seed_prelude_func(
         "pmu_start" | "pmu_close" => (vec![int_ty], pmu_unit_res),
         "pmu_stop_read" => (vec![int_ty], pmu_read_res),
         "heap_alloc_bytes" | "heap_live_objects" => (vec![], heap_stat_res),
+        "keypath_shard" => (vec![any_ty, int_ty, int_ty], int_ty),
+        "keypaths" => {
+            let coll = a.union([arr_any, set_any, map_any, rng_any]);
+            let str_arr = a.array(str_ty);
+            (vec![coll], str_arr)
+        }
         _ => {
             if !referenced {
                 return;
@@ -290,6 +320,13 @@ pub(crate) fn init_env_builtins(interner: &mut Interner) -> EnvBuiltins {
         "quantized",
         "pmuUnavailable",
         "pmuMultiplexed",
+        "notDifferentiable",
+        "dimensionMismatch",
+        "singularMatrix",
+        "reals",
+        "strictIeee",
+        "zero",
+        "atom",
     ] {
         let _ = interner.intern(tag);
     }

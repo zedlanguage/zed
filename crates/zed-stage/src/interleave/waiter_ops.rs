@@ -176,10 +176,16 @@ impl InterleaveDagScheduler {
         }
         let wto = dag.compute_iterable_wto(&active);
         let ok = executor.solve_iterable_scc(dag, &active, &wto);
-        for &m in &active {
-            if ok {
-                self.settle_node(dag, m, NodeStatus::FinalDynamic, executor);
-            } else {
+        if let Some(ordered) = crate::pe_barrier::walk_wto_scc_members(&active, &wto) {
+            for (m, _) in ordered {
+                if ok {
+                    self.settle_node(dag, m, NodeStatus::FinalDynamic, executor);
+                } else {
+                    self.poison_from(dag, m, executor);
+                }
+            }
+        } else {
+            for &m in &active {
                 self.poison_from(dag, m, executor);
             }
         }

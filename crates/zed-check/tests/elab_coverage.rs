@@ -449,16 +449,23 @@ main() -> int = run_rich(3);
     let (z_unit, mut z_int) = eval_src("type MyInt = int;\n")?;
     assert_eq!(z_unit.kernel.eval_entry(&mut z_int)?, None);
 
-    // 4. Direct `lower_unit_to_zir` on unsupported `Expr::Display` -> `ElabError::UnsupportedExpr`.
+    // 4. Direct `lower_unit_to_zir` on unsupported prelude `round` -> `ElabError::UnsupportedExpr`,
+    //    while Wave-2 `show(x)` now lowers cleanly.
     let mut u_int = Interner::new();
-    let (up, ur, ut) = check_module_source(
-        FileId(0),
-        "f(x: int) -> Utf8String = show(x);\n",
-        &mut u_int,
-    );
+    let (up, ur, ut) = check_module_source(FileId(0), "f(x: f64) -> int = round(x);\n", &mut u_int);
     let zir_err =
         zed_check::elab::lower_expr::lower_unit_to_zir(&up.arena, &up.top_decls, &ur, &ut, &u_int);
     assert!(matches!(zir_err, Err(ElabError::UnsupportedExpr { .. })));
+    let mut s_int = Interner::new();
+    let (sp, sr, st) = check_module_source(
+        FileId(0),
+        "f(x: int) -> Utf8String = show(x);\n",
+        &mut s_int,
+    );
+    assert!(
+        zed_check::elab::lower_expr::lower_unit_to_zir(&sp.arena, &sp.top_decls, &sr, &st, &s_int)
+            .is_ok()
+    );
 
     // 5. Kernel lowering rejects standalone generation statement (`break;`) and handles unit-ending guard `if`.
     let mut b_int = Interner::new();

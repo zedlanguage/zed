@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, OptLevel, check_standalone_elf};
 use zed_driver::{
     BuildConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, RunConfig,
-    build_workspace_aot, compile_workspace_file, format_source, load_workspace_from_file,
-    run_workspace_jit, verify_differential,
+    SyntaxMode, build_workspace_aot, compile_workspace_file, format_source_with_mode,
+    load_workspace_from_file, run_workspace_jit, verify_differential,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -107,7 +107,11 @@ fn checked_in_corpus31_package_loads_parses_formats_and_verifies_unit_graph() ->
     // executes the R4-typed 3-unit package over checked-in `31-typechecker.{in,out}` across
     // all 4 backends.
     let main_disk = corpus_dir().join("31-typechecker/main.zed");
-    let ws = load_workspace_from_file(&main_disk, &PackageConfig::default())?;
+    let dot_pkg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(&main_disk, &dot_pkg)?;
     assert!(
         ws.package_root.is_some(),
         "expected zed/corpus/31-typechecker/zed.manifest package root"
@@ -123,8 +127,8 @@ fn checked_in_corpus31_package_loads_parses_formats_and_verifies_unit_graph() ->
             u.dotted,
             u.parsed.errors
         );
-        let fmt1 = format_source(&u.dotted, &u.source)?;
-        let fmt2 = format_source(&u.dotted, &fmt1.formatted)?;
+        let fmt1 = format_source_with_mode(&u.dotted, &u.source, SyntaxMode::DotAssign)?;
+        let fmt2 = format_source_with_mode(&u.dotted, &fmt1.formatted, SyntaxMode::DotAssign)?;
         assert_eq!(
             fmt1.formatted, fmt2.formatted,
             "formatter not idempotent on checked-in `{}`",

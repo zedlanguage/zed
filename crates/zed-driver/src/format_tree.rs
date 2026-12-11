@@ -9,7 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use zed_span::{FileId, SourceMap};
-use zed_syntax::{CanonicalFormatError, format_source_canonical, verify_formatted_ast_equality};
+use zed_syntax::{
+    CanonicalFormatError, SyntaxMode, format_source_canonical, format_source_canonical_with_mode,
+    verify_formatted_ast_equality,
+};
 
 use crate::diag_bridge::{DiagFormat, render_diagnostics, syntax_errors_to_docs};
 /// Result of canonical source formatting via [`crate::format_source`].
@@ -126,6 +129,24 @@ fn map_canonical_format_error(
             error_count: 1,
             rendered: format!("{file_name}: {other}"),
         },
+    }
+}
+
+/// Formats `source` under an explicit [`SyntaxMode`] (`Legacy` or `DotAssign`)
+/// with lossless comment trivia preservation and fail-closed AST equality verification.
+pub fn format_source_verified_with_mode(
+    file_name: &str,
+    source: &str,
+    mode: SyntaxMode,
+) -> Result<FormatOutput, DriverError> {
+    let mut sources = SourceMap::new();
+    let file_id = sources.add_file_raw(file_name, source).map_err(io_err)?;
+    match format_source_canonical_with_mode(file_id, source, mode) {
+        Ok(out) => Ok(FormatOutput {
+            formatted: out.formatted,
+            changed: out.changed,
+        }),
+        Err(err) => Err(map_canonical_format_error(file_name, &sources, err)),
     }
 }
 

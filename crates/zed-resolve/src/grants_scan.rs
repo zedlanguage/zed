@@ -325,6 +325,7 @@ fn step_scan_expr(
             }
             work.push(ScanWork::Expr(*base));
         }
+        Expr::Remap(r) => r.for_each_child_expr_rev(|e| work.push(ScanWork::Expr(e))),
         Expr::Record(fields) => scan_record_fields(ctx, id, fields, caps, callees, work),
         other => push_expr_children(other, work),
     }

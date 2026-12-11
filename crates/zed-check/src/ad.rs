@@ -13,6 +13,9 @@ mod check;
 mod surface;
 mod tangent;
 mod units;
+pub mod wire;
+pub(crate) mod wire_post;
+mod wire_rules;
 
 use thiserror::Error;
 use zed_diag::DiagDoc;

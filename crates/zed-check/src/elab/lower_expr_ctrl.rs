@@ -8,7 +8,7 @@ use zed_zir::{ConstVal, EdgeFact, ParamSpec, RegionId, RegionKind, ValueId, ZirT
 
 use crate::elab::ElabError;
 use crate::elab::block_plan::BranchSpec;
-use crate::elab::lower_closure::{CaptureInputs, CaptureSet, compute_lambda_captures_typed};
+use crate::elab::lower_closure::{CaptureInputs, CaptureSet, compute_lambda_captures_for_expr};
 use crate::elab::lower_expr_else::step_else_or_match;
 use crate::elab::lower_expr_step::{LowerStep, SavedLambdaEnv, ScopeMark, ZirLowerer, pop_val};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
@@ -98,11 +98,12 @@ pub(crate) fn step_control_flow(
             ctx, parent, cond_val, then_rid, else_rid, else_mark, fact, span, vals,
         ),
         LowerStep::EnterLambda {
+            id,
             params,
             body,
             fn_fact,
             span,
-        } => enter_lambda(ctx, &params, body, fn_fact, span, work),
+        } => enter_lambda(ctx, id, &params, body, fn_fact, span, work),
         LowerStep::FinishLambda {
             saved,
             body_rid,
@@ -316,6 +317,7 @@ fn finish_if_else(
 
 fn enter_lambda(
     ctx: &mut ZirLowerer<'_>,
+    id: Option<ExprId>,
     params: &[Param],
     body: ExprId,
     fn_fact: EdgeFact,
@@ -330,9 +332,10 @@ fn enter_lambda(
         outer_scope_syms: &ctx.scope_syms,
         has_this: ctx.this_val.is_some(),
     };
-    let captures = compute_lambda_captures_typed(
+    let captures = compute_lambda_captures_for_expr(
         &cap_inputs,
         Some(ctx.typed),
+        id,
         params,
         body,
         &mut ctx.capture_scratch,
@@ -340,6 +343,15 @@ fn enter_lambda(
     let (specs, cap_vids) = build_lambda_specs(ctx, params, &captures);
     let (body_rid, body_params) = ctx.create_region(RegionKind::Lambda, &specs);
     let saved = swap_in_lambda_env(ctx, body_rid, &body_params, params, &captures);
+    if let Some(lam_id) = id {
+        crate::elab::corpus_helpers::bind_zir_lambda_param_pats(
+            ctx,
+            lam_id,
+            params,
+            &body_params,
+            span,
+        );
+    }
 
     let param_count = u32::try_from(params.len()).unwrap_or(u32::MAX);
     work.push(LowerStep::FinishLambda {

@@ -46,12 +46,13 @@ pub(crate) use crate::elab::kernel_call_args::finish_kcall;
 
 pub(crate) fn enter_klambda(
     ctx: &mut KernelLowerer<'_>,
+    lambda_id: ExprId,
     params: &[Param],
     body: ExprId,
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
-    enter_klambda_impl(ctx, params, body, None, span, work)
+    enter_klambda_impl(ctx, Some(lambda_id), params, body, None, span, work)
 }
 
 pub(crate) fn enter_kblock(
@@ -156,26 +157,27 @@ pub(crate) fn push_kprefix_stmt(
             ]);
             items.push(classify_kdiscard_item(ctx, e, sspan));
         }
-        Stmt::Push { target, value: e } => destruct::push_kpush_stmt(
+        Stmt::Push { target, value: e } => {
+            let ack = ctx.ast.stmt_ack_target(sid);
+            destruct::push_kpush_stmt(ctx, Some(&target), ack, e, sspan, items, stmt_chunks);
+        }
+        Stmt::Emit { target, value: e } => {
+            destruct::push_kpush_stmt(ctx, target.as_ref(), None, e, sspan, items, stmt_chunks);
+        }
+        Stmt::Decl(did) => enter_kernel_local_decl(ctx, did, sspan, items, stmt_chunks)?,
+        Stmt::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+        } => crate::elab::lower_local_decl::enter_kernel_indexed_def(
             ctx,
-            Some(&target),
-            ctx.ast.stmt_ack_target(sid),
-            e,
-            sspan,
+            (None, name, sspan),
+            (&keys, value, &boundaries),
             items,
             stmt_chunks,
-        ),
-        Stmt::Emit { target, value: e } => {
-            destruct::push_kpush_stmt(ctx, target.as_ref(), None, e, sspan, items, stmt_chunks)
-        }
-        Stmt::Decl(did) => {
-            enter_kernel_local_decl(ctx, did, sspan, items, stmt_chunks)?;
-        }
-        Stmt::Initial { .. }
-        | Stmt::While(_)
-        | Stmt::Until(_)
-        | Stmt::Break
-        | Stmt::IndexedDef { .. } => {
+        )?,
+        Stmt::Initial { .. } | Stmt::While(_) | Stmt::Until(_) | Stmt::Break => {
             return Err(ElabError::UnsupportedExpr {
                 kind: "generation statement",
                 span: sspan,
@@ -419,6 +421,7 @@ pub(crate) fn enter_kselected_call(
                 name: info.name,
                 arg_is_str,
                 cast_kind,
+                arg_ty: first_ty,
             },
             arg_count: sources.len(),
             span,

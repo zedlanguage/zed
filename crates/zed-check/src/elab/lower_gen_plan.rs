@@ -10,11 +10,12 @@ use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, ExprId};
 use zed_zir::{
-    ThetaCheckpointSlot, ThetaError, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind,
-    ThetaLoopPlan, ThetaRetentionSpec, ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopKind,
-    ThetaStopSpec, validate_theta_plan,
+    FrameAccessKind, FramePlanError, FrameWindowPlan, ThetaCheckpointSlot, ThetaError,
+    ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec,
+    ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopKind, ThetaStopSpec, validate_theta_plan,
 };
 
+use crate::elab::lower_expr_step::ZirLowerer;
 use crate::elab::lower_gen_break::collect_expr_ident_syms;
 use crate::elab::lower_gen_parse::ParsedLoopBody;
 use crate::elab::lower_ty::lower_type_to_edge_fact;
@@ -80,6 +81,58 @@ pub fn extract_unit_theta_plans(
         }
     }
     Ok(out)
+}
+
+/// Synthesizes a validated [`FrameWindowPlan`] from a validated [`ThetaLoopPlan`],
+/// returning `Ok(None)` when the loop carries zero generation variables.
+pub fn build_frame_plan_from_theta(
+    theta: &ThetaLoopPlan,
+    interner: &Interner,
+) -> Result<Option<FrameWindowPlan>, FramePlanError> {
+    if theta.gen_vars.is_empty() {
+        return Ok(None);
+    }
+    let mut sites = Vec::new();
+    for gv in &theta.gen_vars {
+        if gv.max_lookback >= 1 {
+            sites.push((
+                gv.slot,
+                FrameAccessKind::RelativeLookback {
+                    dist: gv.max_lookback,
+                },
+                0,
+                theta.span,
+            ));
+        }
+        if let Some(bound) = theta.demanded_bound
+            && bound >= 1
+            && !gv.local
+            && gv.retention.covers_lookback(bound)
+        {
+            sites.push((
+                gv.slot,
+                FrameAccessKind::SliceLastK { k: bound },
+                0,
+                theta.span,
+            ));
+        }
+    }
+    FrameWindowPlan::from_theta_plan(theta, &sites, interner).map(Some)
+}
+
+/// Extracts and attaches validated [`ThetaLoopPlan`] and [`FrameWindowPlan`]
+/// metadata for live lowered loop/for expression `eid` onto `ctx.builder`.
+pub(crate) fn attach_loop_plans_to_builder(ctx: &mut ZirLowerer<'_>, eid: ExprId) {
+    let Some(gp) = ctx.typed.gen_loop_plan(eid) else {
+        return;
+    };
+    let Ok(theta) = build_theta_plan_from_gen(ctx.ast, ctx.typed, gp, ctx.interner) else {
+        return;
+    };
+    if let Ok(Some(fp)) = build_frame_plan_from_theta(&theta, ctx.interner) {
+        ctx.builder.attach_frame_plan(fp);
+    }
+    ctx.builder.attach_theta_plan(theta);
 }
 
 /// Topologically orders `slots` in `O(|slots| log |slots| + |AST_edges|)` time

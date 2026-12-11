@@ -145,6 +145,7 @@ impl EqCtx<'_> {
             (Some(Expr::Without { .. }), Some(Expr::Without { .. })) => {
                 self.step_expr_without(e1, e2, x, y)
             }
+            (Some(Expr::Remap(_)), Some(Expr::Remap(_))) => self.step_expr_remap(x, y),
             _ => self.step_expr_loops(x, y),
         }
     }

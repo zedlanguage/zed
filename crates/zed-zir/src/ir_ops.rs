@@ -1,63 +1,12 @@
 //! Constant literals, primitive operations, and RVSDG node opcodes.
 
 use zed_intern::SymId;
-use zed_num::{CanonF32, CanonF64, Int, Rat};
 
 use crate::intrinsics::IntrinsicId;
 use crate::ir::{ConstId, FuncId, IdSpan, RegionId};
+pub use crate::ir_const::{ConstVal, PrimArity};
 pub use crate::par_bool::ParBoolOp;
 pub use crate::par_fork::{ForkMode, JoinMode};
-
-/// Constant literal payload pooled in [`crate::ZirModule::consts`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConstVal {
-    /// Unit literal `()`.
-    Unit,
-    /// Boolean literal.
-    Bool(bool),
-    /// Exact arbitrary-precision integer literal.
-    Int(Int),
-    /// Exact canonical rational literal.
-    Rat(Rat),
-    /// Canonical IEEE 754 `f64` literal.
-    F64(CanonF64),
-    /// Canonical IEEE 754 `f32` literal.
-    F32(CanonF32),
-    /// UTF-8 string literal (`Utf8String`).
-    Str(String),
-    /// Raw byte sequence literal (`Bytes`).
-    Bytes(Vec<u8>),
-    /// Interned atom literal (`#name`).
-    Atom(SymId),
-}
-
-/// Input arity specification for a [`PrimOp`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrimArity {
-    /// Exact required number of inputs.
-    Exact(usize),
-    /// Minimum required number of inputs (variadic).
-    AtLeast(usize),
-}
-
-impl PrimArity {
-    /// Returns `true` when `got` satisfies this arity requirement.
-    #[must_use]
-    pub const fn matches(self, got: usize) -> bool {
-        match self {
-            Self::Exact(n) => got == n,
-            Self::AtLeast(min) => got >= min,
-        }
-    }
-
-    /// Returns the nominal expected input count for diagnostics.
-    #[must_use]
-    pub const fn expected_count(self) -> usize {
-        match self {
-            Self::Exact(n) | Self::AtLeast(n) => n,
-        }
-    }
-}
 
 /// Primitive scalar, aggregate, and atom-payload operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -293,6 +242,29 @@ pub enum PrimOp {
     ParFold,
     /// Apply a DBSP Z-set/stream/window/delay/wave/nested-fix operator `(op, a, b, c)`.
     DbspApply,
+    /// Persistent `O(|Delta| log n)` batch `patch` or positional `splice` wave
+    /// `(coll, delta, flags_const, set_a, insert_a, delete_a, update_a, exists_a, missing_a, oob_a)`.
+    CollPatch,
+    /// Runtime keypath diagnostic formatting `(target_val, step_kind, step_val, ...) -> Utf8String` (`R3-02a`).
+    KeypathShow,
+    /// Runtime opaque origin construction `(target_val, anchor, kind, step_kind, step_val, ...) -> Origin` (`R3-02a`).
+    KeypathOrigin,
+    /// Runtime opaque origin diagnostic string projection `(origin) -> Utf8String` (`R3-02a`).
+    KeypathOriginShow,
+    /// Deterministic BLAKE3 keypath prefix sharding `(kp, prefix_len, shard_count) -> int` (`R3-02a`).
+    KeypathShard,
+    /// Canonical sorted collection keypath enumeration `(coll) -> [Utf8String]` (`R3-02a`).
+    KeypathEntries,
+    /// In-language runtime specialization `compile(target, static_args...)` (`R7-01/rt-compile`).
+    RtCompile,
+    /// Parse text/bytes with compiled `ZUG1` user grammar (`R7-03b/user-grammar`).
+    GrammarParse,
+    /// Serialize value with compiled `ZUG1` user grammar (`R7-03b/user-grammar`).
+    GrammarSerialize,
+    /// Parse delimited text records with linear error recovery (`R7-03b/user-grammar`).
+    GrammarParseRecover,
+    /// Dispatch a persistent WAL/snapshot store operation (`R7-03b/persist-store`).
+    StoreOp,
 }
 
 impl PrimOp {
@@ -337,7 +309,9 @@ impl PrimOp {
             | Self::AtomPayload
             | Self::AtomIs(_)
             | Self::IsAnyAtom
-            | Self::RecordGet(_) => PrimArity::Exact(1),
+            | Self::RecordGet(_)
+            | Self::KeypathOriginShow
+            | Self::KeypathEntries => PrimArity::Exact(1),
             Self::ArraySlice
             | Self::ArraySet
             | Self::MapSet
@@ -348,8 +322,11 @@ impl PrimOp {
             | Self::SeqRangeSummary
             | Self::JoinDiff
             | Self::CodecApply
+            | Self::KeypathShard
+            | Self::GrammarParse
+            | Self::GrammarSerialize
             | Self::WriteHoleSlot => PrimArity::Exact(3),
-            Self::DbspApply => PrimArity::Exact(4),
+            Self::DbspApply | Self::GrammarParseRecover => PrimArity::Exact(4),
             Self::TupleMake
             | Self::ArrayMake
             | Self::RecordMake
@@ -357,11 +334,17 @@ impl PrimOp {
             | Self::SetMake
             | Self::BytesMake
             | Self::SeqMake => PrimArity::AtLeast(0),
-            Self::AtomWrap(_) => PrimArity::AtLeast(1),
-            Self::Reindex | Self::SeqSort | Self::BoxAllocZeroed => PrimArity::AtLeast(2),
-            Self::SeqSliceByKey | Self::PrefixScan | Self::Join3 | Self::JoinNWay => {
-                PrimArity::AtLeast(3)
+            Self::AtomWrap(_) | Self::KeypathShow => PrimArity::AtLeast(1),
+            Self::Reindex | Self::SeqSort | Self::BoxAllocZeroed | Self::StoreOp => {
+                PrimArity::AtLeast(2)
             }
+            Self::SeqSliceByKey
+            | Self::PrefixScan
+            | Self::Join3
+            | Self::JoinNWay
+            | Self::CollPatch
+            | Self::KeypathOrigin => PrimArity::AtLeast(3),
+            Self::RtCompile => PrimArity::AtLeast(4),
             _ => PrimArity::Exact(2),
         }
     }

@@ -92,9 +92,12 @@ impl ModuleOutcomes {
             }
             NodeKind::Apply {
                 target: ApplyTarget::Direct(fid),
-            } => self
-                .func_summary(fid)
-                .is_some_and(|s| s.is_param_untouched(slot, tag)),
+            } => {
+                module.linalg_tag_of(fid).is_none()
+                    && self
+                        .func_summary(fid)
+                        .is_some_and(|s| s.is_param_untouched(slot, tag))
+            }
             _ => false,
         }
     }
@@ -118,9 +121,14 @@ impl ModuleOutcomes {
             }
             NodeKind::Apply {
                 target: ApplyTarget::Direct(fid),
-            } => self
-                .func_summary(fid)
-                .map_or_else(Vec::new, |s| s.untouched_tags_for_param(slot)),
+            } => {
+                if module.linalg_tag_of(fid).is_some() {
+                    Vec::new()
+                } else {
+                    self.func_summary(fid)
+                        .map_or_else(Vec::new, |s| s.untouched_tags_for_param(slot))
+                }
+            }
             _ => Vec::new(),
         }
     }

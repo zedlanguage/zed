@@ -15,6 +15,7 @@ use crate::abi_map::{
 };
 use crate::rt_cast_str;
 use crate::rt_str;
+use crate::rt_type_test;
 use crate::ssa_lower::FuncLowerCtx;
 
 /// Declared Cranelift `FuncId` handles for `Utf8String` and cast runtime shims.
@@ -54,6 +55,8 @@ pub struct StrRtSymbols {
     pub upper: ClifFuncId,
     /// `zed_jit_str_trim_owned(ctx, atoms, s) -> Word`
     pub trim: ClifFuncId,
+    /// `zed_jit_type_test(ctx, spec_ptr, spec_len, w) -> u8`
+    pub type_test: ClifFuncId,
 }
 
 const I64: Type = types::I64;
@@ -62,6 +65,7 @@ const W1: &[Type] = &[I64, I64, I64, I64];
 const W1_B: &[Type] = &[I64, I64, I64, I64, types::I8];
 const W2: &[Type] = &[I64, I64, I64, I64, I64, I64];
 const W3: &[Type] = &[I64, I64, I64, I64, I64, I64, I64, I64];
+const TY_TEST: &[Type] = &[I64, I64, I64, I64, I64];
 
 const STR_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_str_from_codepoint_owned", W1, WORD),
@@ -81,6 +85,7 @@ const STR_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_str_lower_owned", W1, WORD),
     ("zed_jit_str_upper_owned", W1, WORD),
     ("zed_jit_str_trim_owned", W1, WORD),
+    ("zed_jit_type_test", TY_TEST, &[types::I8]),
 ];
 
 /// Registers all `Utf8String` and cast primitive C-ABI symbols with Cranelift JIT.
@@ -151,6 +156,10 @@ pub(crate) fn register_str_rt_symbols(builder: &mut JITBuilder) {
             "zed_jit_str_trim_owned",
             rt_cast_str::zed_jit_str_trim_owned as *const u8,
         ),
+        (
+            "zed_jit_type_test",
+            rt_type_test::zed_jit_type_test as *const u8,
+        ),
     ];
     for &(name, ptr) in entries {
         builder.symbol(name, ptr);
@@ -184,6 +193,7 @@ pub(crate) fn declare_str_rt_symbols<M: Module>(
         lower: ids[14],
         upper: ids[15],
         trim: ids[16],
+        type_test: ids[17],
     })
 }
 

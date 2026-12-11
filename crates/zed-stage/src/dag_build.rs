@@ -19,6 +19,7 @@ pub(crate) struct BuiltUnitDag {
     pub(crate) pure_fns: PureFnTable,
     pub(crate) bind_defs: Vec<(DefId, CompileNodeId)>,
     pub(crate) def_sig_nodes: FastHashMap<DefId, CompileNodeId>,
+    pub(crate) def_to_decl: FastHashMap<DefId, DeclId>,
     pub(crate) arm_parent_if: FastHashMap<CompileNodeId, ExprId>,
     pub(crate) if_join_nodes: FastHashMap<CompileNodeId, IfJoinInfo>,
     pub(crate) guard_prune_subtrees: FastHashMap<CompileNodeId, Vec<CompileNodeId>>,
@@ -38,14 +39,15 @@ pub(crate) struct DagBuilderState<'a> {
     interner: &'a Interner,
     binder_index: FastHashMap<(SymId, Span), DefId>,
     pub(crate) dag: CompileDag,
-    def_sig_node: FastHashMap<DefId, CompileNodeId>,
-    fn_body_done: FastHashMap<DefId, CompileNodeId>,
-    fn_idx_by_def: FastHashMap<DefId, usize>,
-    fn_defs: Vec<DefId>,
-    fn_has_ret_ann: Vec<bool>,
-    bind_def_node: FastHashMap<DefId, CompileNodeId>,
+    pub(crate) def_sig_node: FastHashMap<DefId, CompileNodeId>,
+    pub(crate) def_to_decl: FastHashMap<DefId, DeclId>,
+    pub(crate) fn_body_done: FastHashMap<DefId, CompileNodeId>,
+    pub(crate) fn_idx_by_def: FastHashMap<DefId, usize>,
+    pub(crate) fn_defs: Vec<DefId>,
+    pub(crate) fn_has_ret_ann: Vec<bool>,
+    pub(crate) bind_def_node: FastHashMap<DefId, CompileNodeId>,
     bind_defs: Vec<(DefId, CompileNodeId)>,
-    alias_def_node: FastHashMap<DefId, CompileNodeId>,
+    pub(crate) alias_def_node: FastHashMap<DefId, CompileNodeId>,
     pub(crate) arm_parent_if: FastHashMap<CompileNodeId, ExprId>,
     pub(crate) if_join_nodes: FastHashMap<CompileNodeId, IfJoinInfo>,
     pub(crate) guard_prune_subtrees: FastHashMap<CompileNodeId, Vec<CompileNodeId>>,
@@ -72,6 +74,7 @@ pub(crate) fn build_unit_compile_dag(
         binder_index,
         dag: CompileDag::new(),
         def_sig_node: FastHashMap::default(),
+        def_to_decl: FastHashMap::default(),
         fn_body_done: FastHashMap::default(),
         fn_idx_by_def: FastHashMap::default(),
         fn_defs: Vec::new(),
@@ -97,6 +100,7 @@ pub(crate) fn build_unit_compile_dag(
         pure_fns,
         bind_defs: st.bind_defs,
         def_sig_nodes: st.def_sig_node,
+        def_to_decl: st.def_to_decl,
         arm_parent_if: st.arm_parent_if,
         if_join_nodes: st.if_join_nodes,
         guard_prune_subtrees: st.guard_prune_subtrees,
@@ -226,6 +230,7 @@ impl DagBuilderState<'_> {
                 .dag
                 .add_node(CompileNodeKind::Sig(d), format!("{label}::sig"), span);
             self.def_sig_node.insert(d, sid);
+            self.def_to_decl.insert(d, inner);
             self.fn_idx_by_def.insert(d, self.fn_defs.len());
             self.fn_defs.push(d);
             self.fn_has_ret_ann.push(has_ret_ann);
@@ -311,6 +316,7 @@ impl DagBuilderState<'_> {
                     .add_edge(done, pe_ready_scc[cid], EdgeKind::PePrecondition);
             }
         }
+        self.wire_wto_sig_sccs(&scc, &call_edges, &collected);
         for (ci, ti) in call_edges {
             let cc = scc.component_of[ci] as usize;
             let tc = scc.component_of[ti] as usize;

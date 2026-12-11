@@ -1,5 +1,7 @@
 //! Shared constant-stack ZIR test VM and differential parity harness.
 
+mod coll_patch;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
@@ -35,7 +37,7 @@ pub(crate) enum V {
 }
 
 impl V {
-    fn as_int(&self) -> Result<i64, String> {
+    pub(super) fn as_int(&self) -> Result<i64, String> {
         match *self {
             Self::Int(n) => Ok(n),
             _ => Err(format!("expected Int, got {self:?}")),
@@ -223,21 +225,45 @@ fn eval_zir_fn(
     interner: &Interner,
 ) -> Result<V, String> {
     let func = module.funcs.get(fid).ok_or("missing func")?;
-    let body_reg = module.regions.get(func.body).ok_or("missing body")?;
+    let mut atom_heap: Vec<Vec<V>> = Vec::new();
+    eval_zir_region(module, func.body, args, interner, &mut atom_heap)
+}
+
+fn eval_zir_closure(
+    module: &ZirModule,
+    body: RegionId,
+    captures: &[V],
+    arg: V,
+    interner: &Interner,
+    atom_heap: &mut Vec<Vec<V>>,
+) -> Result<V, String> {
+    let mut full = Vec::with_capacity(1 + captures.len());
+    full.push(arg);
+    full.extend_from_slice(captures);
+    eval_zir_region(module, body, &full, interner, atom_heap)
+}
+
+fn eval_zir_region(
+    module: &ZirModule,
+    entry_body: RegionId,
+    args: &[V],
+    interner: &Interner,
+    atom_heap: &mut Vec<Vec<V>>,
+) -> Result<V, String> {
+    let body_reg = module.regions.get(entry_body).ok_or("missing body")?;
     let cross = compute_cross_region_vids(module);
     let mut reads = vec![0u32; module.values.len()];
-    let mut atom_heap: Vec<Vec<V>> = Vec::new();
     let mut env: Vec<Option<V>> = vec![None; module.values.len()];
     for (&pid, arg) in body_reg.params.iter().zip(args.iter()) {
         env[pid.index()] = Some(arg.clone());
     }
-    init_region_reads(module, func.body, &cross, &mut reads);
+    init_region_reads(module, entry_body, &cross, &mut reads);
     let oob = interner.get("outOfBounds").unwrap_or(SymId(0));
     let nf = interner.get("notFound").unwrap_or(SymId(0));
     let empty_a = interner.get("empty").unwrap_or(SymId(0));
     let dz = interner.get("divByZero").unwrap_or(SymId(0));
     let mut frames = vec![ZFrame::Region {
-        rid: func.body,
+        rid: entry_body,
         next_node: 0,
     }];
 
@@ -357,13 +383,19 @@ fn eval_zir_fn(
                             captures: inputs,
                         });
                     }
-                    NodeKind::Prim(op) => {
-                        env[outputs[0].index()] = Some(eval_zprim(
-                            op,
+                    NodeKind::Prim(PrimOp::CollPatch) => {
+                        let out_v = coll_patch::eval_coll_patch(
+                            module,
                             &inputs,
-                            (oob, nf, empty_a, dz),
-                            &mut atom_heap,
-                        )?);
+                            interner,
+                            atom_heap,
+                            &mut eval_zir_closure,
+                        )?;
+                        env[outputs[0].index()] = Some(out_v);
+                    }
+                    NodeKind::Prim(op) => {
+                        env[outputs[0].index()] =
+                            Some(eval_zprim(op, &inputs, (oob, nf, empty_a, dz), atom_heap)?);
                     }
                     NodeKind::Gamma { branches } => {
                         let brs = module.gamma_branches(branches).ok_or("gamma branches")?;

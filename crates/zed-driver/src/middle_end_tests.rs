@@ -468,3 +468,132 @@ fn newton_cost_and_cryptosafe_modes_in_egraph_pass() {
     assert!(checked.certs[0].is_cryptosafe);
     assert!(checked.certs[0].verify_report.root_is_secret);
 }
+
+#[test]
+fn middle_end_and_ddg_and_validate_helper_propagate_errors_and_vector_par_replans() {
+    let mut unit = unoptimized();
+    let mut bad_mod = broken(residual_of(&unit));
+    assert!(validate_and_plan_rc(&mut bad_mod).is_err());
+
+    // `run_middle_end_and_ddg` propagates `run_middle_end_with_certs` error on corrupted residual.
+    if let Some(res) = unit.staged.residual.as_mut() {
+        res.residual_module.entry = Some(FuncId(99));
+    }
+    let empty_diags = zed_diag::DiagBag::new();
+    assert!(
+        run_middle_end_and_ddg(
+            &mut unit.staged,
+            &empty_diags,
+            &unit.interner,
+            MiddleEndLevel::Release
+        )
+        .is_err()
+    );
+
+    // `run_middle_end_and_ddg` propagates `attach_compiled_ddg_certs` error on corrupted elaborated.
+    let mut unit_elab_bad = unoptimized();
+    if let Some(elab) = unit_elab_bad.staged.elaborated.as_mut() {
+        elab.module.entry = Some(FuncId(99));
+    }
+    assert!(
+        run_middle_end_and_ddg(
+            &mut unit_elab_bad.staged,
+            &empty_diags,
+            &unit_elab_bad.interner,
+            MiddleEndLevel::Off,
+        )
+        .is_err()
+    );
+
+    // Invalid attached `StreamPlan` propagates fail-closed through `run_stream_fuse_pass` (L429).
+    let simple = crate::compile_source(
+        "stream_err.zed",
+        "main() -> int = 1 + 2;\n",
+        CompileConfig::at(MiddleEndLevel::Off),
+    )
+    .unwrap();
+    let mut bad_stream = residual_of(&simple);
+    bad_stream.ddg_ranks.clear();
+    bad_stream.stream_plans.push(zed_zir::StreamPlan {
+        stages: Vec::new(),
+        outputs: vec![zed_zir::StreamStageId(99)],
+    });
+    assert!(optimize_residual(&bad_stream, &simple.interner, MiddleEndLevel::Release).is_err());
+
+    // Directly exercise both Ok and Err paths of `validate_and_plan_rc`.
+    let mut ok_mod = residual_of(&simple);
+    assert!(validate_and_plan_rc(&mut ok_mod).is_ok());
+    let mut err_mod = broken(residual_of(&simple));
+    assert!(validate_and_plan_rc(&mut err_mod).is_err());
+
+    // Unsupported-table + `ad_sites` path propagates `validate_and_plan_rc` failure (L367).
+    let mut bad_ad_mod = residual_of(&simple);
+    bad_ad_mod.ad_sites.push(zed_zir::ZirAdSite {
+        func: FuncId(0),
+        primal_func: FuncId(0),
+        kind: zed_zir::ZirAdKind::Jvp,
+        axis: 0,
+        use_reals: false,
+        kinks_zero: false,
+        checkpoints: None,
+        steps: None,
+        lowered: true,
+    });
+    bad_ad_mod.entry = Some(FuncId(99));
+    assert!(optimize_residual(&bad_ad_mod, &simple.interner, MiddleEndLevel::Release).is_err());
+
+    // Exercise `vector_par_pass::run_vector_par_passes` promotion error / RC re-plan path via
+    // heavy ParBool inside `optimize_residual`.
+    let mut interner = Interner::new();
+    let sp = zed_span::Span::synthetic();
+    let f_int = zed_zir::EdgeFact::typed(zed_zir::ZirType::Int);
+    let f_bool = zed_zir::EdgeFact::typed(zed_zir::ZirType::Bool);
+    let mut pb = zed_zir::ModuleBuilder::new();
+    let (fid, rid, ps) = pb
+        .begin_function(
+            interner.intern("heavy_pb"),
+            &[zed_zir::ParamSpec::new(f_int.clone())],
+            true,
+            sp,
+        )
+        .unwrap();
+    pb.set_entry(fid);
+    let mut branches = Vec::new();
+    for _ in 0..2 {
+        let (arid, bp) = pb
+            .create_region(
+                zed_zir::RegionKind::ParBoolBranch,
+                &[zed_zir::ParamSpec::new(f_int.clone())],
+            )
+            .unwrap();
+        let mut acc = bp[0];
+        for _ in 0..200 {
+            let (_, nxt) = pb
+                .emit_prim(arid, PrimOp::Mul, &[acc, bp[0]], f_int.clone(), sp)
+                .unwrap();
+            acc = nxt;
+        }
+        let (_, z) = pb
+            .emit_const(arid, ConstVal::Int(Int::zero()), f_int.clone(), sp)
+            .unwrap();
+        let (_, cmp) = pb
+            .emit_prim(arid, PrimOp::Gt, &[acc, z], f_bool.clone(), sp)
+            .unwrap();
+        pb.set_region_results(arid, &[cmp]).unwrap();
+        branches.push(arid);
+    }
+    let (_, pb_out) = pb
+        .emit_par_bool(
+            rid,
+            zed_zir::ParBoolOp::Or,
+            false,
+            &[ps[0]],
+            &branches,
+            f_bool,
+            sp,
+        )
+        .unwrap();
+    pb.set_region_results(rid, &[pb_out]).unwrap();
+    let pb_mod = pb.finish();
+    let _ = optimize_residual(&pb_mod, &interner, MiddleEndLevel::Release);
+}

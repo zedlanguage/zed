@@ -303,7 +303,9 @@ g() -> int = if true { k + 4 } else { 0 };
         let empty_arms = FastHashMap::default();
         let empty_joins = FastHashMap::default();
         let empty_subtrees = FastHashMap::default();
+        let empty_def_to_decl = zed_hash::FastHashMap::default();
         let mut exec = InterleavedExecutor {
+            def_to_decl: &empty_def_to_decl,
             inputs,
             env: &mut env,
             known,

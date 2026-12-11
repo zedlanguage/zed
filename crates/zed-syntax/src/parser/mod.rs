@@ -20,6 +20,7 @@ mod if_expr;
 mod param_arg;
 mod pat;
 mod recover;
+mod remap;
 mod stmt;
 mod ty;
 mod ty_ext;

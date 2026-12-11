@@ -222,8 +222,11 @@ pub fn unbox_from_word(
     match target {
         ValRepr::UnboxedUnit => SsaVal::Unit,
         ValRepr::UnboxedBool => {
+            let bool_tag = builder.ins().iconst(types::I64, tag::BOOL as i64);
+            let is_bool = builder.ins().icmp(IntCC::Equal, tag_val, bool_tag);
             let zero = builder.ins().iconst(types::I64, 0);
-            SsaVal::Bool(builder.ins().icmp(IntCC::NotEqual, payload, zero))
+            let is_nz = builder.ins().icmp(IntCC::NotEqual, payload, zero);
+            SsaVal::Bool(builder.ins().band(is_bool, is_nz))
         }
         ValRepr::UnboxedI64 => SsaVal::I64(payload),
         ValRepr::UnboxedF32 => {

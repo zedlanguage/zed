@@ -29,9 +29,14 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_join_ops",
     "rt_join_nway",
     "rt_remap",
+    "rt_remap_nested",
     "rt_str",
     "rt_cast_str",
     "rt_par_fold",
+    "rt_type_test_ops",
+    "rt_type_test",
+    "rt_linalg_buf",
+    "rt_linalg",
 ];
 
 pub(crate) fn render_archive_cargo_toml(ws_root: &Path) -> String {
@@ -213,6 +218,44 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         166 => abi::zed_rt_resource_on_error as *const () as usize,
         167 => abi::zed_rt_resource_is_closed as *const () as usize,
         168 => abi::zed_rt_resource_stats as *const () as usize,
+        169..=189 => zed_aot_rt_anchor_gen(idx - 169),
+        190 => abi::zed_rt_keypath_show as *const () as usize,
+        191 => abi::zed_rt_keypath_origin as *const () as usize,
+        192 => abi::zed_rt_keypath_origin_show as *const () as usize,
+        193 => abi::zed_rt_keypath_shard as *const () as usize,
+        194 => abi::zed_rt_keypath_entries as *const () as usize,
+        195 => abi::zed_rt_compile_bind as *const () as usize,
+        196 => abi::zed_rt_user_grammar_parse as *const () as usize,
+        197 => abi::zed_rt_user_grammar_serialize as *const () as usize,
+        198 => abi::zed_rt_user_grammar_parse_recover as *const () as usize,
+        199 => abi::zed_rt_persist_store_op as *const () as usize,
+        _ => 0,
+    }
+}
+
+fn zed_aot_rt_anchor_gen(idx: usize) -> usize {
+    match idx {
+        0 => abi::zed_rt_frame_ring_new as *const () as usize,
+        1 => abi::zed_rt_frame_ring_push as *const () as usize,
+        2 => abi::zed_rt_frame_ring_push_sentinel as *const () as usize,
+        3 => abi::zed_rt_frame_ring_get_rel as *const () as usize,
+        4 => abi::zed_rt_frame_ring_get_abs as *const () as usize,
+        5 => abi::zed_rt_frame_ring_len as *const () as usize,
+        6 => abi::zed_rt_frame_ring_retained as *const () as usize,
+        7 => abi::zed_rt_frame_ring_snapshot as *const () as usize,
+        8 => abi::zed_rt_frame_ring_free as *const () as usize,
+        9 => abi::zed_rt_frame_bank_new as *const () as usize,
+        10 => abi::zed_rt_frame_bank_push as *const () as usize,
+        11 => abi::zed_rt_frame_bank_get_rel as *const () as usize,
+        12 => abi::zed_rt_frame_bank_get_abs as *const () as usize,
+        13 => abi::zed_rt_frame_bank_free as *const () as usize,
+        14 => abi::zed_rt_pvec_patch as *const () as usize,
+        15 => abi::zed_rt_pvec_splice as *const () as usize,
+        16 => abi::zed_rt_pmap_patch as *const () as usize,
+        17 => abi::zed_rt_wavefront_hyperplane_run as *const () as usize,
+        18 => abi::zed_rt_wavefront_grid_2d_run as *const () as usize,
+        19 => abi::zed_rt_wavefront_stencil_1d_run as *const () as usize,
+        20 => abi::zed_rt_wavefront_edit_distance as *const () as usize,
         _ => 0,
     }
 }
@@ -363,6 +406,7 @@ export_shim!(zed_jit_join3_owned => rt_join_ops::zed_jit_join3_owned : (c: *mut 
 export_shim!(zed_jit_join_diff_owned => rt_join_ops::zed_jit_join_diff_owned : (c: *mut RtContext, a: *const AtomTable, ot: u64, op: u64, nt: u64, np: u64, mt: u64, mp: u64) -> Word);
 export_shim!(zed_jit_join_nway_owned => rt_join_ops::zed_jit_join_nway_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_reindex_owned => rt_remap::zed_jit_reindex_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_reindex_nested_owned => rt_remap_nested::zed_jit_reindex_nested_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize, id: u32, od: u32) -> Word);
 export_shim!(zed_jit_group_owned => rt_remap::zed_jit_group_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, ft: u64, fp: u64) -> Word);
 export_shim!(zed_jit_map_inverse_owned => rt_remap::zed_jit_map_inverse_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
 export_shim!(zed_jit_map_image_owned => rt_remap::zed_jit_map_image_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
@@ -385,6 +429,9 @@ export_shim!(zed_jit_str_lower_owned => rt_cast_str::zed_jit_str_lower_owned : (
 export_shim!(zed_jit_str_upper_owned => rt_cast_str::zed_jit_str_upper_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_trim_owned => rt_cast_str::zed_jit_str_trim_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_par_fold_bigint_fallback => rt_par_fold::zed_jit_par_fold_bigint_fallback : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, op: u8, ea: u8) -> Word);
+export_shim!(zed_jit_type_test => rt_type_test::zed_jit_type_test : (c: *const RtContext, p: *const u8, l: usize, wt: u64, wp: u64) -> u8);
+export_shim!(zed_jit_linalg_dyn_f64 => rt_linalg::zed_jit_linalg_dyn_f64 : (c: *mut RtContext, a: *const AtomTable, kf: usize, op: u32, da: u32, sa: u32, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_linalg_tiled_gemm_f64 => rt_linalg::zed_jit_linalg_tiled_gemm_f64 : (c: *mut RtContext, a: *const AtomTable, kf: usize, sf: usize, m: i64, k: i64, n: i64, da: u32, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
 
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
 #[unsafe(no_mangle)]

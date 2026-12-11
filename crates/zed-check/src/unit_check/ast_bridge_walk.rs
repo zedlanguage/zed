@@ -206,6 +206,7 @@ pub(super) fn push_expr_children(expr: &Expr, ast: &AstArena, q: &mut AstWorkQue
         Expr::Match { scrutinee, arms } => push_match_arms(*scrutinee, arms, &mut q.exprs),
         Expr::With { base, updates } => push_field_updates(*base, updates, &mut q.exprs),
         Expr::For { gens, guard, body } => push_for_expr(gens, *guard, *body, &mut q.exprs),
+        Expr::Remap(r) => r.for_each_child_expr_rev(|c| q.exprs.push(c)),
         Expr::Int(_)
         | Expr::Rat(_)
         | Expr::Float(_)

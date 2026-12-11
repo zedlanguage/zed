@@ -1,21 +1,27 @@
 //! Publish specialized code and the settled call-graph facts for a checked unit.
 #![forbid(unsafe_code)]
 
-use zed_check::TypedUnit;
+use zed_check::{TypedUnit, check_top_level_indexed_defs_unit};
 use zed_intern::Interner;
 use zed_resolve::ResolvedUnit;
 use zed_syntax::ParseOutput;
+use zed_syntax::ast::ExprId;
 use zed_zir::ZirModule;
 
 use crate::bta::{BtaError, analyze_bta, extract_staged_bta_seeds};
+use crate::dag::{CompileDag, CompileNodeId, CompileNodeKind};
 use crate::dag_build::BuiltUnitDag;
 use crate::eval_r1::PureFnTable;
 use crate::fact_wave::{FactWaveError, FactWaveReport, verify_staged_fact_waves};
 use crate::interleave::CallableResidualView;
 use crate::mix::{MixConfig, MixError, MixOutput, mix_classified};
+use crate::pipeline::InterleavedExecutor;
 use crate::pipeline_pe::{elaborate_and_verify_folded, run_unit_specialization};
-use crate::rec_effects::RecEffectsTable;
+use crate::rec_effects::{
+    RecEffectsTable, enforce_verified_rec_effects, publish_rec_effects_from_typed,
+};
 use crate::unit_env::ElabFoldOut;
+use crate::unit_env_prune::prune_resolved_builtin_method_errors;
 use crate::{MixResidualCache, StageError, StageLimits, StagedUnit};
 
 /// Results of the production partial evaluator, indexed in the original unit.
@@ -198,6 +204,8 @@ fn mix_can_rebuild(module: &ZirModule) -> bool {
         && module.tier_variants.is_empty()
         && module.foreign_imports.is_empty()
         && module.c_exports.is_empty()
+        && module.linalg_tags.is_empty()
+        && module.ad_sites.is_empty()
 }
 
 fn mix_error(error: MixError) -> StageError {
@@ -235,6 +243,65 @@ pub fn mix_staged_unit(
         interner,
     )
     .map(Some)
+}
+
+/// Finalizes contracts, top-level indexed defs, pruned-branch diagnostics,
+/// user facets, and verified recursive effect summaries on a checked unit.
+pub(crate) fn finalize_unit_effects(
+    (parsed, resolved, source, interner): (
+        &ParseOutput,
+        &mut ResolvedUnit,
+        Option<&str>,
+        &mut Interner,
+    ),
+    (pruned_dead_exprs, dag, typed): (&[ExprId], &mut CompileDag, &mut TypedUnit),
+    taint_cfg: Option<&zed_check::taint::TaintConfig>,
+) -> RecEffectsTable {
+    let (ast, decls) = (&parsed.arena, parsed.top_decls.as_slice());
+    zed_check::contracts::check_contracts(typed, ast, decls, resolved, interner, source);
+    check_top_level_indexed_defs_unit(typed, ast, decls, resolved, interner, source);
+    zed_check::ffi::wire::wire_check_unit_ffi(typed, ast, decls, interner);
+    prune_resolved_builtin_method_errors(ast, typed, interner, pruned_dead_exprs, resolved);
+    zed_check::facet_wire::check_typed_unit_facets_with_taint(
+        typed, ast, decls, resolved, interner, taint_cfg,
+    );
+    zed_check::theories_wire::check_unit_theories(typed, ast, decls, resolved, interner);
+    let rec_effects = publish_rec_effects_from_typed(
+        &parsed.arena,
+        &parsed.top_decls,
+        resolved,
+        typed,
+        interner,
+        dag,
+    );
+    enforce_verified_rec_effects(typed, &rec_effects, interner);
+    rec_effects
+}
+
+/// Solves a purely `Iterable` `Sig(DefId)` SCC via `zed-check`'s Bourdoncle
+/// WTO return-type fixpoint before downstream single-pass body checks execute.
+pub(crate) fn solve_sig_iterable_scc(
+    exec: &mut InterleavedExecutor<'_>,
+    dag: &CompileDag,
+    members: &[CompileNodeId],
+    wto: &[zed_ds::WtoElem],
+) -> bool {
+    let mut scc_decls = Vec::with_capacity(members.len());
+    for &m in members {
+        let Some(CompileNodeKind::Sig(def_id)) = dag.node(m).map(|n| &n.kind) else {
+            return true;
+        };
+        let Some(&decl_id) = exec.def_to_decl.get(def_id) else {
+            return true;
+        };
+        scc_decls.push(decl_id);
+    }
+    if scc_decls.is_empty() {
+        return true;
+    }
+    let scc_graph = dag.build_iterable_subgraph(members);
+    zed_check::rec::infer_recursive_fn_scc_wto(exec.env, &exec.inputs, &scc_decls, &scc_graph, wto);
+    true
 }
 
 #[cfg(test)]

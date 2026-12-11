@@ -105,8 +105,9 @@ f(s: Set(Map(int, int))) -> Set(Map(int, int)) =
     );
 
     // 4. Mixed-child soundness guard: on `Map(int, int | Map(int, int))`,
-    //    `k is int` MUST NOT fold statically to `true` (elaboration must see a
-    //    genuine dynamic non-atom `is` test rather than silently miscompiling).
+    //    `k is int` MUST NOT fold statically to `true` (static type must stay
+    //    dynamic `bool`, and dynamic execution must filter out tuple key `(1, 2)`
+    //    while retaining top-level integer keys `1` and `2`).
     let mixed_is_src = "\
 by_type(m: Map(int, int | Map(int, int))) -> Map(int, int | Map(int, int)) =
     discardTopDown(m, (k, _v) -> k is int);
@@ -116,17 +117,40 @@ main() -> Map(int, int | Map(int, int)) = {
 };
 ";
     let mut mixed_interner = Interner::new();
-    let mixed_elab = elaborate_module_source(FileId(0), mixed_is_src, &mut mixed_interner);
-    assert!(
-        matches!(
-            mixed_elab,
-            Err(zed_check::elab::ElabError::UnsupportedExpr {
-                kind: "dynamic non-atom `is` type test",
-                ..
-            })
+    let (mixed_parsed, _, mixed_typed, mixed_elab) =
+        elaborate_module_source(FileId(0), mixed_is_src, &mut mixed_interner)
+            .expect("dynamic non-atom `k is int` elaborates cleanly");
+    let is_eid = (0..mixed_parsed.arena.expr_count())
+        .map(|i| zed_syntax::ast::ExprId(i as u32))
+        .find(|&e| {
+            matches!(
+                mixed_parsed.arena.expr(e),
+                Some(zed_syntax::ast::Expr::Is { .. })
+            )
+        })
+        .expect("k is int expr");
+    assert_eq!(
+        mixed_typed.expr_type(is_eid),
+        Some(mixed_typed.arena.bool_ty),
+        "k is int on mixed child map must NOT statically fold to BoolLit(true)"
+    );
+    assert!(validate_module(&mixed_elab.module).is_ok());
+    assert!(verify_rc_balance(&mixed_elab.module, &mixed_elab.rc_plan).is_ok());
+    let got_mixed = mixed_elab
+        .kernel
+        .eval_entry(&mut mixed_interner)
+        .expect("kernel eval")
+        .expect("main result");
+    let want_mixed = Value::Family(std::collections::BTreeMap::from([
+        (
+            Value::Int(Int::from(1)),
+            Value::Family(std::collections::BTreeMap::new()),
         ),
-        "k is int on mixed child map must NOT statically fold to true; got {:?}",
-        mixed_elab.err()
+        (Value::Int(Int::from(2)), Value::Int(Int::from(9))),
+    ]));
+    assert_eq!(
+        got_mixed, want_mixed,
+        "dynamic `k is int` must drop inner keypath `(1, 2)` and keep top-level int keys"
     );
 
     // 5. Opaque family child (`Map(int, Any)`), recursive `Mu` child (`type Tree = int | Map(int, Tree)`),

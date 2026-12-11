@@ -67,10 +67,10 @@ pub(crate) enum CallFinishKind {
     Indirect,
     AtomWrap(SymId),
     TargetHasIntrinsic(zed_zir::IntrinsicId),
+    AdCall(Box<crate::elab::lower_ad::AdCallFinish>),
     Prelude {
         name: SymId,
-        arg_is_str: bool,
-        cast_kind: Option<crate::elab::lower_cast::PreludeCastKind>,
+        meta: crate::elab::lower_cast::PreludeCallMeta,
     },
 }
 
@@ -210,6 +210,7 @@ pub(crate) enum LowerStep {
     },
     ParBool(Box<crate::elab::lower_par_bool::ZirParBoolStep>),
     Reduce(Box<crate::elab::lower_reduce::ZirReduceStep>),
+    R7(Box<crate::elab::lower_r7_wire::ZirR7Step>),
     AfterIfCond {
         then_br: BranchSpec,
         else_br: BranchSpec,
@@ -235,6 +236,7 @@ pub(crate) enum LowerStep {
         span: Span,
     },
     EnterLambda {
+        id: Option<ExprId>,
         params: Vec<Param>,
         body: ExprId,
         fn_fact: EdgeFact,
@@ -301,6 +303,7 @@ pub(crate) struct ZirLowerer<'a> {
     pub(crate) port_states: FastHashMap<(RegionId, SymId), ValueId>,
     pub(crate) stream_plans: crate::elab::lower_stream::StreamPlanCollector,
     pub(crate) ty_cache: TypeFactCache,
+    pub(crate) pending_ad: crate::elab::lower_ad::PendingAdState,
     pub(crate) first_err: Option<ElabError>,
 }
 
@@ -338,6 +341,7 @@ impl<'a> ZirLowerer<'a> {
             port_states: FastHashMap::default(),
             stream_plans: crate::elab::lower_stream::StreamPlanCollector::default(),
             ty_cache: TypeFactCache::new(),
+            pending_ad: crate::elab::lower_ad::PendingAdState::default(),
             first_err: None,
         }
     }
@@ -409,23 +413,22 @@ mod tests {
     use crate::check_module_source;
     use zed_span::FileId;
     use zed_zir::{RegionKind, ZirType};
-
     #[test]
     fn literal_emitters_and_scope_rollback_cover_bytes_and_invalid_lits() {
         let mut interner = Interner::new();
         let (p, r, t) = check_module_source(FileId(0), "f() -> int = 1;\n", &mut interner);
-        let (bad, ok_str) = (interner.intern("not_a_num"), interner.intern("\"ab\""));
+        let (bad, ok) = (interner.intern("not_a_num"), interner.intern("\"ab\""));
         let mut ctx = ZirLowerer::new(&p.arena, &r, &t, &interner);
         ctx.cur_region = ctx.create_region(RegionKind::Function, &[]).0;
         let (mut vals, sp) = (Vec::new(), Span::synthetic());
-        assert!(emit_int_lit(&mut ctx, bad, EdgeFact::unknown(), sp, &mut vals).is_err());
-        assert!(emit_rat_lit(&mut ctx, bad, EdgeFact::unknown(), sp, &mut vals).is_err());
-        assert!(emit_float_lit(&mut ctx, bad, EdgeFact::unknown(), sp, &mut vals).is_err());
-        let bytes_fact = EdgeFact::typed(ZirType::Bytes);
-        assert!(emit_str_lit(&mut ctx, ok_str, bytes_fact, sp, &mut vals).is_ok());
-        ctx.bind_local(DefId(0), Some(ok_str), ValueId(1));
+        let (u, b) = (EdgeFact::unknown(), EdgeFact::typed(ZirType::Bytes));
+        assert!(emit_int_lit(&mut ctx, bad, u.clone(), sp, &mut vals).is_err());
+        assert!(emit_rat_lit(&mut ctx, bad, u.clone(), sp, &mut vals).is_err());
+        assert!(emit_float_lit(&mut ctx, bad, u, sp, &mut vals).is_err());
+        assert!(emit_str_lit(&mut ctx, ok, b, sp, &mut vals).is_ok());
+        ctx.bind_local(DefId(0), Some(ok), ValueId(1));
         let mark = ctx.mark_scope();
-        ctx.bind_local(DefId(0), Some(ok_str), ValueId(2));
+        ctx.bind_local(DefId(0), Some(ok), ValueId(2));
         ctx.rollback_scope(mark);
         assert_eq!(ctx.def_values.get(&DefId(0)), Some(&ValueId(1)));
     }

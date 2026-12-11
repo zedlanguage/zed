@@ -12,9 +12,11 @@ use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId};
 use zed_types::{TypeArena, TypeId, TypeNode};
 
+pub(crate) use self::patch::emit_kcounted_gen;
 use crate::coll_ops::CollectionOp;
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_step::{KStep, drain_terms};
+use crate::elab::kernel_coll_corpus::{KCollPrimPlan, emit_corpus_kcoll_prim, plan_kcoll_prim};
 use crate::elab::lower_expr_coll::collect_coll_sources;
 use crate::elab::{ArgSource, ElabError};
 
@@ -257,94 +259,6 @@ fn enter_kmap_make(
     Ok(())
 }
 
-enum KCollPrimPlan {
-    Simple(Prim, bool, bool),
-    MapPatch(bool),
-    ArrayPatch(bool, bool),
-    ArraySplice(bool, bool, bool),
-    FnPatch(bool),
-    IntervalSet,
-}
-
-const fn plan_kcoll_prim(op: CollectionOp) -> KCollPrimPlan {
-    match op {
-        CollectionOp::ArrayGet => KCollPrimPlan::Simple(Prim::TupleGet, false, false),
-        CollectionOp::ArrayLen => KCollPrimPlan::Simple(Prim::ArrayLen, false, false),
-        CollectionOp::ArrayPush => KCollPrimPlan::Simple(Prim::ArrayPush, false, false),
-        CollectionOp::ArrayPop => KCollPrimPlan::Simple(Prim::ArrayPop, false, false),
-        CollectionOp::ArraySet => KCollPrimPlan::Simple(Prim::ArraySet, false, false),
-        CollectionOp::ArraySlice => KCollPrimPlan::Simple(Prim::ArraySlice, false, false),
-        CollectionOp::ArrayConcat => KCollPrimPlan::Simple(Prim::ArrayConcat, false, false),
-        CollectionOp::MapMake => KCollPrimPlan::Simple(Prim::MapMake, false, false),
-        CollectionOp::MapGet | CollectionOp::SetGet => {
-            KCollPrimPlan::Simple(Prim::MapGet, false, false)
-        }
-        CollectionOp::RangeGet => KCollPrimPlan::Simple(Prim::RangeGet, false, false),
-        CollectionOp::MapSet => KCollPrimPlan::Simple(Prim::MapSet, false, false),
-        CollectionOp::MapRemove => KCollPrimPlan::Simple(Prim::MapRemove, false, false),
-        CollectionOp::MapLen | CollectionOp::SetLen | CollectionOp::RangeLen => {
-            KCollPrimPlan::Simple(Prim::Count, false, false)
-        }
-        CollectionOp::MapContains | CollectionOp::SetContains => {
-            KCollPrimPlan::Simple(Prim::ContainsKey, true, false)
-        }
-        CollectionOp::MapNotContains | CollectionOp::SetNotContains => {
-            KCollPrimPlan::Simple(Prim::ContainsKey, true, true)
-        }
-        CollectionOp::RangeContains => KCollPrimPlan::Simple(Prim::RangeContains, false, false),
-        CollectionOp::RangeNotContains => KCollPrimPlan::Simple(Prim::RangeContains, false, true),
-        CollectionOp::MapKeys => KCollPrimPlan::Simple(Prim::MapKeys, false, false),
-        CollectionOp::MapValues => KCollPrimPlan::Simple(Prim::MapValues, false, false),
-        CollectionOp::SetMake => KCollPrimPlan::Simple(Prim::SetMake, false, false),
-        CollectionOp::SetInsert => KCollPrimPlan::Simple(Prim::SetInsert, false, false),
-        CollectionOp::SetRemove => KCollPrimPlan::Simple(Prim::SetRemove, false, false),
-        CollectionOp::SetUnion => KCollPrimPlan::Simple(Prim::SetUnion, false, false),
-        CollectionOp::SetInter => KCollPrimPlan::Simple(Prim::SetInter, false, false),
-        CollectionOp::SetDiff => KCollPrimPlan::Simple(Prim::SetDiff, false, false),
-        CollectionOp::BytesMake => KCollPrimPlan::Simple(Prim::BytesMake, false, false),
-        CollectionOp::BytesGet => KCollPrimPlan::Simple(Prim::BytesGet, false, false),
-        CollectionOp::BytesLen => KCollPrimPlan::Simple(Prim::BytesLen, false, false),
-        CollectionOp::BytesSlice => KCollPrimPlan::Simple(Prim::BytesSlice, false, false),
-        CollectionOp::BytesConcat => KCollPrimPlan::Simple(Prim::BytesConcat, false, false),
-        CollectionOp::StrLen => KCollPrimPlan::Simple(Prim::StrLen, false, false),
-        CollectionOp::StrByteLen => KCollPrimPlan::Simple(Prim::StrByteLen, false, false),
-        CollectionOp::StrCharAt => KCollPrimPlan::Simple(Prim::StrCharAt, false, false),
-        CollectionOp::StrSlice => KCollPrimPlan::Simple(Prim::StrSlice, false, false),
-        CollectionOp::StrByteAt => KCollPrimPlan::Simple(Prim::StrByteAt, false, false),
-        CollectionOp::StrBytes => KCollPrimPlan::Simple(Prim::StrBytes, false, false),
-        CollectionOp::StrCodepoints => KCollPrimPlan::Simple(Prim::StrCodepoints, false, false),
-        CollectionOp::StrSplit => KCollPrimPlan::Simple(Prim::StrSplit, false, false),
-        CollectionOp::StrLower => KCollPrimPlan::Simple(Prim::StrLower, false, false),
-        CollectionOp::StrUpper => KCollPrimPlan::Simple(Prim::StrUpper, false, false),
-        CollectionOp::StrTrim => KCollPrimPlan::Simple(Prim::StrTrim, false, false),
-        CollectionOp::RangeSlice => KCollPrimPlan::Simple(Prim::RangeSlice, false, false),
-        CollectionOp::SeqMake => KCollPrimPlan::Simple(Prim::SeqMake, false, false),
-        CollectionOp::SeqConcat => KCollPrimPlan::Simple(Prim::SeqConcat, false, false),
-        CollectionOp::SeqRangeSummary => KCollPrimPlan::Simple(Prim::SeqRangeSummary, false, false),
-        CollectionOp::MapPatch { ranked } => KCollPrimPlan::MapPatch(ranked),
-        CollectionOp::ArrayPatch { ranked, check_oob } => {
-            KCollPrimPlan::ArrayPatch(ranked, check_oob)
-        }
-        CollectionOp::ArraySplice {
-            ranked,
-            array_edits,
-            check_oob,
-        } => KCollPrimPlan::ArraySplice(ranked, array_edits, check_oob),
-        CollectionOp::FnPatch { ranked } => KCollPrimPlan::FnPatch(ranked),
-        CollectionOp::IntervalSetEmpty
-        | CollectionOp::IntervalSetMake
-        | CollectionOp::IntervalSetFromRange
-        | CollectionOp::IntervalSetContains
-        | CollectionOp::IntervalSetNotContains
-        | CollectionOp::IntervalSetUnion
-        | CollectionOp::IntervalSetIntersect
-        | CollectionOp::IntervalSetDiff
-        | CollectionOp::IntervalSetLen
-        | CollectionOp::IntervalSetCount
-        | CollectionOp::IntervalSetIsEmpty => KCollPrimPlan::IntervalSet,
-    }
-}
-
 fn emit_kcoll_prim(
     ctx: &mut KernelLowerer<'_>,
     op: CollectionOp,
@@ -393,6 +307,7 @@ fn emit_kcoll_prim(
         KCollPrimPlan::IntervalSet => {
             crate::interval_set::emit_kernel_interval_set_op(ctx, op, args, span)
         }
+        KCollPrimPlan::Corpus => emit_corpus_kcoll_prim(ctx, op, &args, span),
     }
 }
 

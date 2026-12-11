@@ -128,7 +128,11 @@ pub(crate) fn collect_unit_string_interp_edits(
                 }
                 emit_inter_hole_edits(source, arena, parts, (s, e), &mangled, ctx, edits);
             } else if !is_entry && all_builtin {
-                let open = "({ local Utf8String(__zed_s: Utf8String) -> Utf8String = __zed_s; ";
+                let open = if ws.syntax_mode == zed_syntax::SyntaxMode::DotAssign {
+                    "({ Utf8String(__zed_s: Utf8String) -> Utf8String = __zed_s; "
+                } else {
+                    "({ local Utf8String(__zed_s: Utf8String) -> Utf8String = __zed_s; "
+                };
                 push_valid_edit(source, s, s, open.to_owned(), edits);
                 push_valid_edit(source, e, e, " })".to_owned(), edits);
             }

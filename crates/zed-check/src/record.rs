@@ -112,6 +112,7 @@ pub fn register_struct_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut dec
 pub fn lower_all_structs(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top_decls: &[DeclId]) {
     crate::rec::lower_all_type_sccs(env, inputs, top_decls);
     crate::infer_decl::spec_decls::lower_all_interfaces(env, inputs, top_decls);
+    crate::user_grammar_wire::register_unit_grammars(env, inputs, top_decls);
 }
 
 /// Resolves a `Type.method(...)` receiver name against lowered `struct`s,

@@ -39,6 +39,33 @@ impl EqCtx<'_> {
             }
     }
 
+    pub(super) fn step_expr_remap(&mut self, x: Option<&Expr>, y: Option<&Expr>) -> bool {
+        let (Some(Expr::Remap(r1)), Some(Expr::Remap(r2))) = (x, y) else {
+            return false;
+        };
+        if r1.input_tupled != r2.input_tupled
+            || r1.output_tupled != r2.output_tupled
+            || r1.key_binders.len() != r2.key_binders.len()
+            || r1.out_keys.len() != r2.out_keys.len()
+            || !self.opt_sym_eq(r1.val_binder.name, r2.val_binder.name)
+            || !self.opt_sym_eq(r1.val_label, r2.val_label)
+        {
+            return false;
+        }
+        let kb_ok = r1
+            .key_binders
+            .iter()
+            .zip(&r2.key_binders)
+            .all(|(a, b)| self.opt_sym_eq(a.name, b.name));
+        let ok_ok = r1.out_keys.iter().zip(&r2.out_keys).all(|(a, b)| {
+            self.work.push(EqTask::Expr(a.expr, b.expr));
+            self.opt_sym_eq(a.label, b.label)
+        });
+        self.work.push(EqTask::Expr(r1.source, r2.source));
+        self.work.push(EqTask::Expr(r1.out_val, r2.out_val));
+        kb_ok && ok_ok && self.push_opt_expr(r1.reducer, r2.reducer)
+    }
+
     pub(super) fn push_plain_params(&mut self, p1: &[Param], p2: &[Param]) -> bool {
         p1.len() == p2.len()
             && p1.iter().zip(p2).all(|(x, y)| {

@@ -9,8 +9,9 @@ use std::path::Path;
 
 use zed_intern::Interner;
 use zed_span::FileId;
+use zed_syntax::SyntaxMode;
 use zed_syntax::lexer::lex;
-use zed_syntax::parser::{parse_expr, parse_module, parse_pat, parse_type};
+use zed_syntax::parser::{parse_expr, parse_module, parse_module_with_mode, parse_pat, parse_type};
 use zed_syntax::peg::{PegExpr, PegGrammar, parse_peg};
 use zed_syntax::token::{Token, TokenKind};
 
@@ -612,11 +613,11 @@ g(p: Pt(int)) -> int {
             let src = fs::read_to_string(path).expect("read corpus file");
             let toks = lex(FileId(0), &src, &mut interner).expect("lex corpus");
             let peg_ok = peg_r4.matches_full("Unit", &src, &toks);
-            let out = parse_module(FileId(0), &src, &mut interner);
+            let out = parse_module_with_mode(FileId(0), &src, &mut interner, SyntaxMode::DotAssign);
             assert!(peg_ok, "syntax.peg rejected corpus file {}", path.display());
             assert!(
                 out.errors.is_empty(),
-                "parse_module rejected corpus file {}: {:?}",
+                "parse_module_with_mode(DotAssign) rejected corpus file {}: {:?}",
                 path.display(),
                 out.errors
             );
@@ -724,4 +725,55 @@ fn differential_syntax_peg_vs_parser_on_types() {
             "differential mismatch on Type `{src}`: syntax.peg={peg_ok}, parse_type={parser_ok} ({errs:?})"
         );
     }
+}
+
+#[test]
+fn differential_peg_l8_as_into_remap_parity() -> Result<(), Box<dyn std::error::Error>> {
+    let peg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zed/grammar/syntax.peg");
+    let peg_src = fs::read_to_string(&peg_path)?;
+    let grammar = parse_peg(&peg_src).map_err(|e| format!("parse peg: {e:?}"))?;
+    let peg = TokenPeg::compile(&grammar, 8);
+    let mut interner = Interner::new();
+
+    let cases: &[(&str, bool)] = &[
+        ("m as k -> v into (k + 1) -> (v * 2)", true),
+        ("m as (k -> v) into ((k + 1) -> (v * 2))", true),
+        ("m as k1 -> k2 -> v into k2 -> k1 -> v", true),
+        (
+            "m as k1 -> k2 -> v into outer: k2 -> inner: k1 -> val: v",
+            true,
+        ),
+        ("m as (a, b) -> v into (b, a) -> v", true),
+        ("m as (a, _) -> v into (a, 0) -> v", true),
+        ("m as k1 -> k2 -> v into k1 -> v >< +", true),
+        ("m as k1 -> k2 -> v into k1 -> v >< (*)", true),
+        ("m as k1 -> k2 -> v into k1 -> v >< ++", true),
+        ("m as k1 -> k2 -> v into k1 -> v >< &&", true),
+        ("m as k1 -> k2 -> v into k1 -> v >< ||", true),
+        ("m as k1 -> k2 -> v into k1 -> v >< add_fn", true),
+        ("m as k -> v into v -> k else #collision -> Map()", true),
+        ("m as (k -> v) into (k -> v).len", true),
+        // Negative cases — both L8 syntax.peg and parse_expr MUST reject:
+        ("m as k into k -> v", false),
+        ("m as k -> v", false),
+        ("m as () -> v into k -> v", false),
+        ("m as k -> v into k", false),
+        ("xs >< -f", false),
+    ];
+
+    for &(src, expect_ok) in cases {
+        let toks = lex(FileId(0), src, &mut interner)?;
+        let peg_ok = peg.matches_full("Expr", src, &toks);
+        let (_, _, errs) = parse_expr(FileId(0), src, &mut interner);
+        let parser_ok = errs.is_empty();
+        assert_eq!(
+            peg_ok, expect_ok,
+            "L8 syntax.peg unexpected verdict for `{src}`"
+        );
+        assert_eq!(
+            parser_ok, peg_ok,
+            "L8 differential mismatch on `{src}`: syntax.peg={peg_ok}, parse_expr={parser_ok} ({errs:?})"
+        );
+    }
+    Ok(())
 }

@@ -1,13 +1,13 @@
 // unit stats (21-stats-module/stats.zed): population mean, standard deviation
 // and covariance. Each field of the result is pruned on its own; dx is shared
 // by sd and cov.
-stats(xs, ys) {
-  local n   = f64(xs::len);
-  local mx  = xs.sum / n;
-  local my  = ys.sum / n;
-  local dx  = xs.map(x -> x - mx);
-  local dy  = ys.map(y -> y - my);
-  local sd  = (dx.map(d -> d * d).sum / n).sqrt;
-  local cov = (for i -> d in dx { d * (dy[i] else #outOfBounds -> 0.0) }).sum / n;
+stats(xs: [f64], ys: [f64]) -> { mean: f64, sd: f64, cov: f64 } {
+  n   = f64(xs::len);
+  mx  = xs.sum / n;
+  my  = ys.sum / n;
+  dx  = xs.map(x -> x - mx).orderedValues;
+  dy  = ys.map(y -> y - my).orderedValues;
+  sd  = (dx.map(d -> d * d).sum / n).sqrt;
+  cov = (for i -> d in dx { d * (dy[i] else #outOfBounds -> 0.0) }).sum / n;
   return { mean: mx, sd:, cov: };
 }

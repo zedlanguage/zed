@@ -38,7 +38,20 @@ pub(crate) fn enter_facet_expr(
             push_synth_rev(&[*receiver], work);
             true
         }
-        Expr::WithFacet { base, args, .. } => {
+        Expr::WithFacet { base, facet, args } => {
+            if matches!(
+                inputs.interner.resolve(*facet),
+                Some("store" | "commit" | "commitMode" | "check")
+            ) {
+                work.push(Step::FinishFacet {
+                    id,
+                    arg_count: 0,
+                    keep_base: true,
+                    facet: None,
+                });
+                push_synth_rev(&[*base], work);
+                return true;
+            }
             let arg_exprs: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
             work.push(Step::FinishFacet {
                 id,
@@ -97,13 +110,14 @@ pub(crate) fn enter_facet_expr(
 /// `ReadFacet` queries.
 pub(crate) fn finish_facet_expr(
     env: &mut TypeEnv,
-    interner: &Interner,
+    inputs: &CheckInputs<'_>,
     id: ExprId,
     arg_count: usize,
     keep_base: bool,
     facet: Option<SymId>,
     vals: &mut Vec<TypeId>,
 ) {
+    let interner = inputs.interner;
     let arg_start = vals.len().saturating_sub(arg_count);
     vals.truncate(arg_start);
     let base_ty = vals.pop().unwrap_or(env.arena.never);
@@ -128,7 +142,15 @@ pub(crate) fn finish_facet_expr(
         } else {
             env.arena.any_atom
         }
+    } else if let Some(ty) =
+        crate::keypath_check::try_check_keypath_read_facet(env, inputs, id, base_ty, facet)
+    {
+        ty
     } else if let Some(ty) = try_check_str_read_facet(env, interner, id, base_ty, facet) {
+        ty
+    } else if let Some(ty) =
+        crate::coll_corpus::try_check_corpus_read_facet(env, interner, id, base_ty, facet)
+    {
         ty
     } else {
         env.arena.any

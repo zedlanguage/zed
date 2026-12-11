@@ -270,6 +270,7 @@ fn push_expr_children_for_queries(expr: &Expr, stack: &mut Vec<QueryWalkFrame>) 
             }
         }),
         Expr::For { gens, guard, body } => push_for_children(gens, *guard, *body, stack),
+        Expr::Remap(r) => r.for_each_child_expr(|c| push_f(stack, c, false)),
     }
 }
 

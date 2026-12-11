@@ -16,50 +16,50 @@
 // Units: 31-typechecker/zed.manifest marks the package root, so `ast` is
 // ast.zed and `check` is check.zed beside this file.
 import ast.{Decl, parseDecl};
-import check.{fv, infer, tyName};
+import check.{Ty, fv, infer, tyName};
+
+type SymEntry = #none | #one(decl: Decl) | #collision(first: int, again: [int]);
 
 // Collapses grouped same-name declarations into `#one` or `#collision(first:, again:)`.
-symbol(g) = g.foldl(#none, (acc, d) -> match acc {
+symbol(g: Map(int, Decl)) -> SymEntry = g.foldl(#none, (acc: SymEntry, d: Decl) -> match acc {
   #none -> #one(decl: d),
   #one(decl:) -> #collision(first: decl.line, again: [d.line]),
   #collision(first:, again:) -> #collision(first:, again: again ++ [d.line]),
 });
 
-note(cond, msg) = if cond { [msg] } else { [] };
+note(cond: bool, msg: Utf8String) -> [Utf8String] = if cond { [msg] } else { [] };
 
 main(m: MainArgs) {
   decls = for i -> l in m.stdin { parseDecl(i + 1, l) };
   syms  = decls.group(d -> d.name).map(g -> symbol(g));
 
   ty = loop {
-    initial ty = for n -> _ in syms { #unknown };
-    ty' = for n -> s in syms {
-      match s { #one(decl:) -> infer(decl.expr, ty), _ -> #error }
-    };
+    initial .ty: Map(Utf8String, Ty) = syms.map(s -> #unknown);
+    ty' = syms.map(s -> match s { #one(decl:) -> infer(decl.expr, ty), _ -> #error });
     until ty' == ty;
   }.ty;
 
-  bound(x) = match syms[x] { #one(decl:) -> true, _ -> false };
-  clean(x) = bound(x) && ty[x] != #error;
+  bound(x: Utf8String) -> bool = match syms[x] { #one(decl: _) -> true, _ -> false };
+  clean(x: Utf8String) -> bool = bound(x) && (ty[x] else #notFound -> #error) != #error;
 
   // Suppresses cascading `typ` errors when any referenced name is unbound or errored.
-  diagsOf(d) = {
+  diagsOf(d: Decl) -> [Utf8String] = {
     s    = syms[d.name];
     mine = match s { #one(decl:) -> decl.line == d.line, _ -> false };
     dup  = match s {
-      #collision(first:, again:) -> note(d.line != first, "line ${d.line}: duplicate ${d.name} (first at line ${first})"),
+      #collision(first:, again: _) -> note(d.line != first, "line ${d.line}: duplicate ${d.name} (first at line ${first})"),
       _ -> [],
     };
     names = fv(d.expr);
     ub    = names.where(x -> syms[x] is #notFound);
-    cyc   = note(mine && ty[d.name] == #unknown, "line ${d.line}: ${d.name} is cyclic");
+    cyc   = note(mine && (ty[d.name] else #notFound -> #error) == #unknown, "line ${d.line}: ${d.name} is cyclic");
     mal   = note(d.expr == #bad, "line ${d.line}: malformed ${d.name}");
-    typ   = note(mine && d.expr != #bad && ty[d.name] == #error && names.where(x -> clean(x) == false).count == 0,
+    typ   = note(mine && d.expr != #bad && (ty[d.name] else #notFound -> #error) == #error && names.where(x -> clean(x) == false).count == 0,
                  "line ${d.line}: type error in ${d.name}");
     unb   = note(ub.count > 0, "line ${d.line}: unbound ${ub.concat(", ")}");
     cyc ++ dup ++ mal ++ typ ++ unb       // the check names in code-point order: cyclic, duplicate, malformed, type, unbound
   };
 
-  typings = for n -> _ in syms { "${n} : ${tyName(ty[n])}" };
+  typings = for n -> _ in syms { "${n} : ${tyName(ty[n] else #notFound -> #error)}" };
   m.stdout <- typings.orderedValues ++ decls.flatMap(d -> diagsOf(d)).orderedValues;
 }

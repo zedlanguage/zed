@@ -24,7 +24,11 @@ use zed_codegen::linalg::{
     verify_tiled_layout_partition,
 };
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, OptLevel, find_disallowed_symbols};
-use zed_driver::{MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_differential};
+use zed_driver::{
+    BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig,
+    SyntaxMode, build_aot, compile_source, compile_source_with_mode, run_jit, verify_differential,
+    verify_differential_with_mode,
+};
 use zed_intern::Interner;
 use zed_span::FileId;
 use zed_syntax::parse_module;
@@ -67,6 +71,41 @@ fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
     assert_eq!(rep.aot_canonical, want);
+    Ok(())
+}
+
+fn to_dot_assign(src: &str) -> String {
+    src.replace("local ", "")
+}
+
+fn assert_4way_both_modes(tag: &str, src: &str, want: &str) -> TestRes {
+    for (suffix, mode) in [
+        ("legacy", SyntaxMode::Legacy),
+        ("dot", SyntaxMode::DotAssign),
+    ] {
+        let mode_src = if mode == SyntaxMode::DotAssign {
+            to_dot_assign(src)
+        } else {
+            src.to_owned()
+        };
+        let rep = verify_differential_with_mode(
+            &format!("{tag}_{suffix}"),
+            &mode_src,
+            &OracleConfig::default(),
+            mode,
+        )?;
+        assert_eq!(rep.max_check_executions, 1);
+        assert!(
+            rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
+            "{tag}_{suffix}: stripped AOT ELF {} >= {}",
+            rep.aot_size_bytes,
+            MAX_STANDALONE_AOT_BYTES
+        );
+        assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
+        assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
+        assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
+        assert_eq!(rep.aot_canonical, want);
+    }
     Ok(())
 }
 
@@ -597,5 +636,220 @@ fn r6_linalg_layout_access_injectivity_bounds_and_ref_carrier_regressions() -> T
             Err(LinalgLowerError::CarrierMismatch { .. })
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn r6_linalg_wired_codegen_4way_and_negative_controls() -> TestRes {
+    // 1. Dense, batched 3D, structured (Diagonal/Upper/Lower/Symmetric), matvec, dot, outer,
+    //    cross3, cross7, solve (with pivoting), inv, and runtime failure atoms (#dimensionMismatch,
+    //    #singularMatrix) all routed through `zed-codegen/src/linalg/` with 4-way parity in BOTH
+    //    `Legacy` and `DotAssign` syntax modes.
+    let full_src = r#"
+approx(a: f64, b: f64) -> bool = {
+    local d = a - b;
+    (if d < 0.0 { -d } else { d }) < 1.0e-11
+};
+
+main() -> (bool, bool, bool, bool, bool, bool, bool, bool, bool) = {
+    local a = [[1.0, 2.0], [3.0, 4.0]];
+    local b = [[5.0, 6.0], [7.0, 8.0]];
+    local ok_mm = match matmul(a, b) {
+        #dimensionMismatch -> false,
+        c -> approx(c[0][0] else #outOfBounds -> 0.0, 19.0)
+            && approx(c[0][1] else #outOfBounds -> 0.0, 22.0)
+            && approx(c[1][0] else #outOfBounds -> 0.0, 43.0)
+            && approx(c[1][1] else #outOfBounds -> 0.0, 50.0),
+    };
+    local ba = [[[1.0, 2.0], [3.0, 4.0]], [[2.0, 0.0], [0.0, 3.0]]];
+    local bb = [[[1.0, 0.0], [0.0, 1.0]], [[4.0, 1.0], [2.0, 5.0]]];
+    local ok_batch = match batched_matmul(ba, bb) {
+        #dimensionMismatch -> false,
+        bc -> approx(bc[0][1][1] else #outOfBounds -> 0.0, 4.0)
+            && approx(bc[1][0][0] else #outOfBounds -> 0.0, 8.0)
+            && approx(bc[1][1][1] else #outOfBounds -> 0.0, 15.0),
+    };
+    local ok_vec = match dot([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]) {
+        #dimensionMismatch -> false,
+        s -> approx(s, 32.0),
+    } && match matvec(a, [2.0, -1.0]) {
+        #dimensionMismatch -> false,
+        y -> approx(y[0] else #outOfBounds -> 0.0, 0.0)
+            && approx(y[1] else #outOfBounds -> 0.0, 2.0),
+    } && {
+        local o = outer([2.0, 3.0], [5.0, 7.0]);
+        approx(o[0][1] else #outOfBounds -> 0.0, 14.0)
+            && approx(o[1][0] else #outOfBounds -> 0.0, 15.0)
+    };
+    local ok_cross = match cross3([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]) {
+        #dimensionMismatch -> false,
+        v3 -> approx(v3[2] else #outOfBounds -> 0.0, 1.0),
+    } && match cross7([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]) {
+        #dimensionMismatch -> false,
+        v7 -> approx(v7[2] else #outOfBounds -> 0.0, 1.0),
+    };
+    local d = Diagonal(diag: [2.0, 3.0]);
+    local u = UpperTriangular(rows: [[2.0, 1.0], [99.0, 3.0]]);
+    local l = LowerTriangular(rows: [[2.0, 99.0], [1.0, 3.0]]);
+    local s = Symmetric(rows: [[2.0, 1.0], [1.0, 3.0]]);
+    local ok_struct = match matvec(d, [4.0, 5.0]) {
+        #dimensionMismatch -> false,
+        y -> approx(y[0] else #outOfBounds -> 0.0, 8.0)
+            && approx(y[1] else #outOfBounds -> 0.0, 15.0),
+    } && match matmul(d, b) {
+        #dimensionMismatch -> false,
+        m -> approx(m[0][0] else #outOfBounds -> 0.0, 10.0)
+            && approx(m[1][1] else #outOfBounds -> 0.0, 24.0),
+    } && match matmul(u, [[1.0], [2.0]]) {
+        #dimensionMismatch -> false,
+        m -> approx(m[0][0] else #outOfBounds -> 0.0, 4.0)
+            && approx(m[1][0] else #outOfBounds -> 0.0, 6.0),
+    } && match matmul(l, [[1.0], [2.0]]) {
+        #dimensionMismatch -> false,
+        m -> approx(m[0][0] else #outOfBounds -> 0.0, 2.0)
+            && approx(m[1][0] else #outOfBounds -> 0.0, 7.0),
+    } && match matvec(s, [1.0, 2.0]) {
+        #dimensionMismatch -> false,
+        y -> approx(y[0] else #outOfBounds -> 0.0, 4.0)
+            && approx(y[1] else #outOfBounds -> 0.0, 7.0),
+    } && match matmul(s, [[1.0], [2.0]]) {
+        #dimensionMismatch -> false,
+        m -> approx(m[0][0] else #outOfBounds -> 0.0, 4.0)
+            && approx(m[1][0] else #outOfBounds -> 0.0, 7.0),
+    };
+    local ok_solve = match solve([[0.0, 2.0], [1.0, 1.0]], [4.0, 3.0]) {
+        #dimensionMismatch -> false,
+        #singularMatrix -> false,
+        x -> approx(x[0] else #outOfBounds -> 0.0, 1.0)
+            && approx(x[1] else #outOfBounds -> 0.0, 2.0),
+    };
+    local ok_inv = match inv([[4.0, 7.0], [2.0, 6.0]]) {
+        #dimensionMismatch -> false,
+        #singularMatrix -> false,
+        ai -> approx(ai[0][0] else #outOfBounds -> 0.0, 0.6)
+            && approx(ai[0][1] else #outOfBounds -> 0.0, -0.7)
+            && approx(ai[1][0] else #outOfBounds -> 0.0, -0.2)
+            && approx(ai[1][1] else #outOfBounds -> 0.0, 0.4),
+    };
+    local ok_dim_err = match matmul([[1.0, 2.0]], [[1.0], [2.0], [3.0]]) {
+        #dimensionMismatch -> true,
+        _ -> false,
+    };
+    local ok_sing_err = match solve([[1.0, 2.0], [2.0, 4.0]], [3.0, 6.0]) {
+        #singularMatrix -> true,
+        _ -> false,
+    };
+    (ok_mm, ok_batch, ok_vec, ok_cross, ok_struct, ok_solve, ok_inv, ok_dim_err, ok_sing_err)
+};
+"#;
+    let want_all = "tuple:(bool:true,bool:true,bool:true,bool:true,bool:true,bool:true,bool:true,bool:true,bool:true)";
+    assert_4way_both_modes("r6_linalg_wired_all_ops", full_src, want_all)?;
+    verify_wired_linalg_kernel_counts(full_src, 10)?;
+    Ok(())
+}
+
+fn verify_wired_linalg_kernel_counts(src: &str, min_kernels: usize) -> TestRes {
+    let unit = compile_source("wired_linalg.zed", src, CompileConfig::default())?;
+    assert!(
+        !unit.has_errors(),
+        "{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    let jit_pre = run_jit(
+        &unit,
+        &RunConfig {
+            use_residual: false,
+            ..RunConfig::default()
+        },
+        None,
+    )?;
+    let jit_post = run_jit(
+        &unit,
+        &RunConfig {
+            use_residual: true,
+            ..RunConfig::default()
+        },
+        None,
+    )?;
+    assert!(
+        jit_pre.opt_stats.linalg_kernels_lowered >= min_kernels,
+        "expected >= {min_kernels} pre-PE linalg kernels, got {}",
+        jit_pre.opt_stats.linalg_kernels_lowered
+    );
+    assert!(
+        jit_post.opt_stats.linalg_kernels_lowered >= min_kernels,
+        "expected >= {min_kernels} post-PE linalg kernels, got {}",
+        jit_post.opt_stats.linalg_kernels_lowered
+    );
+    assert_eq!(jit_pre.live_objects, 0);
+    assert_eq!(jit_post.live_objects, 0);
+    let tmp = TempDirGuard::new("wired_aot")?;
+    let aot = build_aot(&unit, &BuildConfig::new(tmp.0.join("wired_linalg")))?;
+    assert!(aot.opt_stats.linalg_kernels_lowered >= min_kernels);
+    assert!(aot.binary.size_bytes < MAX_STANDALONE_AOT_BYTES);
+    Ok(())
+}
+
+#[test]
+fn r6_linalg_wired_swizzled_tiled_and_negative_controls() -> TestRes {
+    // Static-shape tiled GEMM + GF(2) XOR swizzled layout end-to-end through `compile_source`.
+    let tiled_sw_src = r#"
+type Sw4 = [[f64]] with layout(((4, 4), (4, 1)), swizzle(2, 0, 2, 4));
+type Mat4 = [[f64]] with layout(((4, 4), (4, 1)));
+
+run_sw(a: Sw4, b: Mat4) -> [[f64]] | #dimensionMismatch = matmul(a, b);
+
+main() -> bool = {
+    local a: Sw4 = [
+        [1.0, 2.0, 0.0, 1.0],
+        [0.0, 1.0, 3.0, 0.0],
+        [2.0, 0.0, 1.0, 2.0],
+        [1.0, 1.0, 1.0, 1.0]
+    ];
+    local b: Mat4 = [
+        [1.0, 0.0, 2.0, 0.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [1.0, 2.0, 1.0, 0.0],
+        [0.0, 1.0, 1.0, 2.0]
+    ];
+    match run_sw(a, b) {
+        #dimensionMismatch -> false,
+        c -> (c[0][0] else #outOfBounds -> 0.0) == 1.0
+            && (c[0][2] else #outOfBounds -> 0.0) == 3.0
+            && (c[1][1] else #outOfBounds -> 0.0) == 7.0
+            && (c[3][3] else #outOfBounds -> 0.0) == 3.0,
+    }
+};
+"#;
+    assert_4way_both_modes(
+        "r6_linalg_wired_swizzled_tiled_4x4",
+        tiled_sw_src,
+        "bool:true",
+    )?;
+    let tiled_sw_dot = to_dot_assign(tiled_sw_src);
+    let sw_unit = compile_source_with_mode(
+        "swizzled_4x4.zed",
+        &tiled_sw_dot,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(
+        !sw_unit.has_errors(),
+        "{}",
+        sw_unit.render_diagnostics(DiagFormat::Plain)
+    );
+    let sw_run = run_jit(&sw_unit, &RunConfig::default(), None)?;
+    assert!(sw_run.opt_stats.linalg_kernels_lowered >= 1);
+    assert_eq!(sw_run.live_objects, 0);
+
+    // Static negative control: compile-time mismatched matrix contraction shapes MUST be rejected.
+    let bad_shape = r#"
+bad_mm(a: [f64; 3, 4], b: [f64; 5, 2]) -> [[f64]] | #dimensionMismatch = matmul(a, b);
+"#;
+    let bad_unit = compile_source("bad_mm.zed", bad_shape, CompileConfig::default())?;
+    assert!(
+        bad_unit.has_errors(),
+        "mismatched static shapes [3,4] * [5,2] must fail type/shape checking"
+    );
     Ok(())
 }

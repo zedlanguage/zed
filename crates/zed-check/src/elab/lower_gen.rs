@@ -40,7 +40,7 @@ use crate::elab::lower_gen_break::{
 use crate::elab::lower_gen_for::{ForLowerState, enter_for_zir};
 use crate::elab::lower_gen_loop_ops::{new_loop_lower_state, step_loop_init_eval};
 use crate::elab::lower_gen_parse::parse_loop_body;
-use crate::elab::lower_gen_plan::extract_unit_theta_plans;
+use crate::elab::lower_gen_plan::{attach_loop_plans_to_builder, extract_unit_theta_plans};
 use crate::elab::{ElabError, collect_top_decls};
 use crate::env::TypedUnit;
 use crate::gen_check::GenLoopPlan;
@@ -71,21 +71,17 @@ pub fn lower_gen_unit_to_zir(
     typed: &TypedUnit,
     interner: &Interner,
 ) -> Result<LoweredGenUnit, ElabError> {
-    let type_errors = typed.diags.error_count();
-    let resolve_errors = count_blocking_resolve_errors(ast, resolved, typed, interner);
-    if type_errors > 0 || resolve_errors > 0 {
-        return Err(ElabError::UntypecheckedInput {
-            error_count: type_errors.saturating_add(resolve_errors),
-        });
+    let error_count =
+        typed.diags.error_count() + count_blocking_resolve_errors(ast, resolved, typed, interner);
+    if error_count > 0 {
+        return Err(ElabError::UntypecheckedInput { error_count });
     }
-
     let theta_plans = extract_unit_theta_plans(ast, typed, interner)?;
     let (mut module, func_ids) = lower_unit_to_zir(ast, top_decls, resolved, typed, interner)?;
     validate_module(&module)?;
     let rc_plan = plan_module_rc(&module)?;
     apply_alias_facts(&mut module, &rc_plan);
     verify_rc_balance(&module, &rc_plan)?;
-
     Ok(LoweredGenUnit {
         module,
         rc_plan,
@@ -288,6 +284,7 @@ pub(crate) fn try_enter_gen_expr(
             let Some(plan) = ctx.typed.gen_loop_plan(eid).cloned() else {
                 return false;
             };
+            attach_loop_plans_to_builder(ctx, eid);
             enter_loop_zir(ctx, eid, plan, body, fact, span, work, gen_state);
             true
         }
@@ -295,6 +292,7 @@ pub(crate) fn try_enter_gen_expr(
             if ctx.typed.gen_loop_plan(eid).is_none() || gens.is_empty() {
                 return false;
             }
+            attach_loop_plans_to_builder(ctx, eid);
             enter_for_zir(
                 ctx,
                 gens,
@@ -310,6 +308,7 @@ pub(crate) fn try_enter_gen_expr(
         }
         Expr::ReadFacet { receiver, facet }
             if ctx.typed.coll_op(eid).is_none()
+                && !ctx.typed.remap_wire.keypath_queries.contains_key(&eid)
                 && (matches!(ctx.interner.resolve(facet), Some("len" | "frames"))
                     || is_known_loop_receiver(ctx, receiver)) =>
         {
@@ -464,37 +463,32 @@ mod tests {
 
     #[test]
     fn classify_bare_eval_site_parsed_break_and_self_lookback_cases() {
-        assert_eq!(outer_bare_site("f() -> int = 0;\n"), None);
-        assert_eq!(outer_bare_site("f() = loop i { while i < 1; };\n"), None);
-        assert_eq!(
-            outer_bare_site(
+        let cases = [
+            ("f() -> int = 0;\n", None),
+            ("f() = loop i { while i < 1; };\n", None),
+            (
                 "f() -> int { w = loop i { initial acc = 0; while i < 2; acc' = acc + 1; loop j { initial s = acc; while j < 2; s' = s + 1; w::frames[0] else #outOfBounds -> s } }; w }\n",
+                Some(BareEvalSite::PerStepPostCommit),
             ),
-            Some(BareEvalSite::PerStepPostCommit),
-        );
-        assert_eq!(
-            outer_bare_site(
+            (
                 "f() -> int = loop i { initial acc = 0; while i < 3; acc' = acc + 1; { k = if acc == 2 { break; 0 } else { 1 }; acc + k } };\n",
+                Some(BareEvalSite::PerStepPostCommit),
             ),
-            Some(BareEvalSite::PerStepPostCommit),
-        );
-        assert_eq!(
-            outer_bare_site(
+            (
                 "f() -> int = loop i { initial acc = 0; while i < 3; acc' = acc + 1; acc + if acc == 2 { break; 0 } else { 1 } };\n",
+                Some(BareEvalSite::PerStepPostCommit),
             ),
-            Some(BareEvalSite::PerStepPostCommit),
-        );
-        assert_eq!(
-            outer_bare_site(
+            (
                 "f() -> int = loop i { initial acc = 10; while i < 0; acc' = acc + 1; loop j { initial s = acc; while j < 2; s' = s + 1; until s' >= 12; s } };\n",
+                Some(BareEvalSite::PostTheta),
             ),
-            Some(BareEvalSite::PostTheta),
-        );
-        assert_eq!(
-            outer_bare_site(
+            (
                 "f() -> int = loop i { initial acc = 4; while i < 2; acc' = acc + 1; { h(x: int) -> int { return x + acc; } lam = (y: int) -> { return y + acc; }; h(1) + lam(2) } };\n",
+                Some(BareEvalSite::PostTheta),
             ),
-            Some(BareEvalSite::PostTheta),
-        );
+        ];
+        for (src, want) in cases {
+            assert_eq!(outer_bare_site(src), want);
+        }
     }
 }

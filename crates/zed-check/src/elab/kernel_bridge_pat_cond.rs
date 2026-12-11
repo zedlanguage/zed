@@ -12,6 +12,7 @@ use zed_types::Carrier;
 use crate::elab::ElabError;
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_pat_ext::PatObligation;
+use crate::elab::lower_is::emit_kdynamic_is_pat_or_err;
 use crate::elab::lower_ty::{parse_rat_lit, unescape_string_lit};
 use crate::elab::pat_ty::PatType;
 use crate::lit::{parse_float_lexeme, parse_int_lexeme};
@@ -418,17 +419,17 @@ pub(crate) fn emit_kis_pat_cond(
         }
         Some(AstType::Name(path)) if path.len() == 1 => {
             let name = ctx.interner.resolve(path[0]).unwrap_or("");
-            emit_knamed_is_cond(ctx, val, scrut_ty, name, span)
+            emit_knamed_is_cond(ctx, pid, val, scrut_ty, name, span)
         }
-        _ => Err(ElabError::UnsupportedExpr {
-            kind: "dynamic non-atom `is` match pattern",
-            span,
-        }),
+        _ => {
+            emit_kdynamic_is_pat_or_err(ctx, pid, val, "dynamic non-atom `is` match pattern", span)
+        }
     }
 }
 
 fn emit_knamed_is_cond(
     ctx: &mut KernelLowerer<'_>,
+    pid: PatId,
     val: TermId,
     scrut_ty: &PatType,
     name: &str,
@@ -446,10 +447,13 @@ fn emit_knamed_is_cond(
         _ => None,
     };
     let Some(carrier) = target_carrier else {
-        return Err(ElabError::UnsupportedExpr {
-            kind: "dynamic non-atom `is` match pattern",
+        return emit_kdynamic_is_pat_or_err(
+            ctx,
+            pid,
+            val,
+            "dynamic non-atom `is` match pattern",
             span,
-        });
+        );
     };
     let scrut_carriers = scrut_ty.carriers(&ctx.typed.arena);
     if !scrut_carriers.contains(carrier) {
@@ -478,8 +482,11 @@ fn emit_knamed_is_cond(
             span,
         ));
     }
-    Err(ElabError::UnsupportedExpr {
-        kind: "dynamic multi-carrier `is` match pattern",
+    emit_kdynamic_is_pat_or_err(
+        ctx,
+        pid,
+        val,
+        "dynamic multi-carrier `is` match pattern",
         span,
-    })
+    )
 }

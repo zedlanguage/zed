@@ -204,13 +204,20 @@ pub(crate) fn prepare_vec_backends<M: Module>(
     })
 }
 
+fn plan_and_verify_dual_raw(
+    zir: &ZirModule,
+    cfg: &DualLoweringConfig,
+) -> Result<DualLoweringPlan, AbiDualError> {
+    let plan = plan_module_dual_lowering(zir, cfg)?;
+    verify_dual_lowering_plan(zir, &plan, cfg)?;
+    Ok(plan)
+}
+
 fn plan_and_verify_dual(
     zir: &ZirModule,
     cfg: &DualLoweringConfig,
 ) -> Result<DualLoweringPlan, CodegenError> {
-    let plan = plan_module_dual_lowering(zir, cfg).map_err(map_dual_err)?;
-    verify_dual_lowering_plan(zir, &plan, cfg).map_err(map_dual_err)?;
-    Ok(plan)
+    plan_and_verify_dual_raw(zir, cfg).map_err(map_dual_err)
 }
 
 /// Runs `abi_dual` planning and independent boundary verification fail-closed
@@ -220,6 +227,7 @@ pub(crate) fn finalize_vec_backends<M: Module>(
     zir: &ZirModule,
     clif: &M,
     bundle: Option<&BackendKernelBundle>,
+    strict_zir: bool,
     prep: PreparedVecBackends,
 ) -> Result<VecBackendSummary, CodegenError> {
     let opt_level = opt_level_from_clif(clif.isa().flags().opt_level());
@@ -238,19 +246,32 @@ pub(crate) fn finalize_vec_backends<M: Module>(
             .polymorphic_funcs
             .extend(b.polymorphic_funcs.iter().copied());
     }
-    let dual_plan = plan_and_verify_dual(zir, &dual_cfg)?;
+    let dual_plan = match plan_and_verify_dual_raw(zir, &dual_cfg) {
+        Ok(plan) => Some(plan),
+        Err(AbiDualError::InvalidZir(_)) if !strict_zir && bundle.is_none() => None,
+        Err(err) => return Err(map_dual_err(err)),
+    };
+
+    let (dual_niched_values, dual_witness_funcs, dual_exported_boundaries) = match dual_plan {
+        Some(plan) => (
+            plan.niched_i64_count
+                + plan.niched_ptr_count
+                + plan.niched_f64_count
+                + plan.unboxed_singleton_count,
+            plan.witness_table_func_count,
+            dual_cfg.abi_export_funcs.len(),
+        ),
+        None => (0, 0, 0),
+    };
 
     Ok(VecBackendSummary {
         isa_tier: prep.isa_tier,
         simd_kernels_lowered: prep.simd_kernels_lowered,
         quant_kernels_lowered: prep.quant_kernels_lowered,
         approx_kernels_lowered: prep.approx_kernels_lowered,
-        dual_niched_values: dual_plan.niched_i64_count
-            + dual_plan.niched_ptr_count
-            + dual_plan.niched_f64_count
-            + dual_plan.unboxed_singleton_count,
-        dual_witness_funcs: dual_plan.witness_table_func_count,
-        dual_exported_boundaries: dual_cfg.abi_export_funcs.len(),
+        dual_niched_values,
+        dual_witness_funcs,
+        dual_exported_boundaries,
         par_fork_audit: prep.par_fork_audit,
     })
 }

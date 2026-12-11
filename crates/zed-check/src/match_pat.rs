@@ -9,8 +9,12 @@ use zed_num::{Int, Rat};
 use zed_resolve::Resolution;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Pat, PatField, PatId, RangeKind};
-use zed_types::{PatArena, PatIdx, PatNode, TypeId};
+use zed_types::{
+    PatArena, PatIdx, PatNode, TypeId, project_atom_payload, project_record_field,
+    project_tuple_elem,
+};
 
+use crate::atom_fields::{AtomFieldSlotPlan, build_atom_slot_pat_payload, project_atom_field_ty};
 use crate::diag::{E_DUPLICATE_FIELD, E_INVALID_RANGE, E_UNKNOWN_FIELD};
 use crate::elab::lower_ty::parse_rat_lit;
 use crate::env::TypeEnv;
@@ -27,13 +31,14 @@ pub(crate) struct LoweredArmPat {
 }
 
 enum LowerPatStep {
-    Enter(PatId),
+    Enter(PatId, TypeId),
     PushWild,
     FinishAtom {
         pid: PatId,
         name: SymId,
         pos_len: usize,
         field_names: Vec<SymId>,
+        slot_plan: Option<AtomFieldSlotPlan>,
     },
     FinishTuple {
         pid: PatId,
@@ -57,18 +62,19 @@ pub(crate) fn lower_ast_pat(
     inputs: &CheckInputs<'_>,
     pat_arena: &mut PatArena,
     root_pid: PatId,
+    root_ty: TypeId,
 ) -> LoweredArmPat {
     let mut ast_to_pat = FastHashMap::default();
-    let mut work = vec![LowerPatStep::Enter(root_pid)];
+    let mut work = vec![LowerPatStep::Enter(root_pid, root_ty)];
     let mut vals: Vec<PatIdx> = Vec::new();
     while let Some(step) = work.pop() {
         match step {
-            LowerPatStep::Enter(pid) => {
+            LowerPatStep::Enter(pid, cur_ty) => {
                 enter_lower_pat(
                     env,
                     inputs,
                     pat_arena,
-                    pid,
+                    (pid, cur_ty),
                     &mut ast_to_pat,
                     &mut work,
                     &mut vals,
@@ -82,13 +88,12 @@ pub(crate) fn lower_ast_pat(
                 name,
                 pos_len,
                 field_names,
+                slot_plan,
             } => {
                 finish_atom_step(
                     pat_arena,
-                    pid,
-                    name,
-                    pos_len,
-                    field_names,
+                    (pid, name),
+                    (pos_len, field_names, slot_plan),
                     &mut ast_to_pat,
                     &mut vals,
                 );
@@ -130,17 +135,17 @@ pub(crate) fn lower_ast_pat(
 
 fn finish_atom_step(
     pat_arena: &mut PatArena,
-    pid: PatId,
-    name: SymId,
-    pos_len: usize,
-    field_names: Vec<SymId>,
+    (pid, name): (PatId, SymId),
+    (pos_len, field_names, slot_plan): (usize, Vec<SymId>, Option<AtomFieldSlotPlan>),
     ast_to_pat: &mut FastHashMap<PatId, PatIdx>,
     vals: &mut Vec<PatIdx>,
 ) {
     let total = pos_len + field_names.len();
     let start = vals.len().saturating_sub(total);
     let subs: Vec<PatIdx> = vals.drain(start..).collect();
-    let payload = if pos_len == 1 && field_names.is_empty() {
+    let payload = if let Some(plan) = slot_plan {
+        build_atom_slot_pat_payload(pat_arena, subs, plan)
+    } else if pos_len == 1 && field_names.is_empty() {
         subs.first().copied()
     } else if !field_names.is_empty() {
         let fields: Vec<(SymId, PatIdx)> = field_names.into_iter().zip(subs).collect();
@@ -160,7 +165,7 @@ fn enter_lower_pat(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     pat_arena: &mut PatArena,
-    pid: PatId,
+    (pid, cur_ty): (PatId, TypeId),
     ast_to_pat: &mut FastHashMap<PatId, PatIdx>,
     work: &mut Vec<LowerPatStep>,
     vals: &mut Vec<PatIdx>,
@@ -217,7 +222,16 @@ fn enter_lower_pat(
         vals.push(idx);
         return;
     }
-    enter_compound_pat(env, inputs, pat_arena, pid, pat, ast_to_pat, work, vals);
+    enter_compound_pat(
+        env,
+        inputs,
+        pat_arena,
+        (pid, cur_ty),
+        pat,
+        ast_to_pat,
+        work,
+        vals,
+    );
 }
 
 #[expect(
@@ -228,7 +242,7 @@ fn enter_compound_pat(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     pat_arena: &mut PatArena,
-    pid: PatId,
+    (pid, cur_ty): (PatId, TypeId),
     pat: &Pat,
     ast_to_pat: &mut FastHashMap<PatId, PatIdx>,
     work: &mut Vec<LowerPatStep>,
@@ -240,15 +254,23 @@ fn enter_compound_pat(
             fields,
             positional,
         } => enter_atom_pat(
-            pat_arena, pid, *name, fields, positional, ast_to_pat, work, vals,
+            env,
+            inputs,
+            pat_arena,
+            (pid, *name, cur_ty),
+            (fields, positional),
+            ast_to_pat,
+            work,
+            vals,
         ),
         Pat::Tuple(items) => {
             work.push(LowerPatStep::FinishTuple {
                 pid,
                 len: items.len(),
             });
-            for &sub in items.iter().rev() {
-                work.push(LowerPatStep::Enter(sub));
+            for (i, &sub) in items.iter().enumerate().rev() {
+                let ety = project_tuple_elem(&mut env.arena, cur_ty, items.len(), i);
+                work.push(LowerPatStep::Enter(sub, ety));
             }
         }
         Pat::Record(fields) => {
@@ -260,7 +282,8 @@ fn enter_compound_pat(
                 names,
             });
             for f in fields.iter().rev() {
-                push_field_pat_lower(f, work);
+                let fty = project_record_field(&mut env.arena, cur_ty, f.name);
+                push_field_pat_lower(f, fty, work);
             }
         }
         Pat::Ctor { path, fields } => {
@@ -271,8 +294,10 @@ fn enter_compound_pat(
                 struct_ty,
                 names,
             });
+            let rec_ty = struct_ty.unwrap_or(cur_ty);
             for f in fields.iter().rev() {
-                push_field_pat_lower(f, work);
+                let fty = project_record_field(&mut env.arena, rec_ty, f.name);
+                push_field_pat_lower(f, fty, work);
             }
         }
         Pat::Or(alts) => {
@@ -281,16 +306,16 @@ fn enter_compound_pat(
                 len: alts.len(),
             });
             for &alt in alts.iter().rev() {
-                work.push(LowerPatStep::Enter(alt));
+                work.push(LowerPatStep::Enter(alt, cur_ty));
             }
         }
         _ => {}
     }
 }
 
-fn push_field_pat_lower(field: &PatField, work: &mut Vec<LowerPatStep>) {
+fn push_field_pat_lower(field: &PatField, fty: TypeId, work: &mut Vec<LowerPatStep>) {
     if let Some(sub) = field.pat {
-        work.push(LowerPatStep::Enter(sub));
+        work.push(LowerPatStep::Enter(sub, fty));
     } else {
         work.push(LowerPatStep::PushWild);
     }
@@ -298,14 +323,14 @@ fn push_field_pat_lower(field: &PatField, work: &mut Vec<LowerPatStep>) {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "atom pattern lowering helper sharing arena, mapping, worklist, and result stack"
+    reason = "atom pattern lowering helper sharing env, arena, mapping, worklist, and result stack"
 )]
 fn enter_atom_pat(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
     pat_arena: &mut PatArena,
-    pid: PatId,
-    name: SymId,
-    fields: &[PatField],
-    positional: &[PatId],
+    (pid, name, cur_ty): (PatId, SymId, TypeId),
+    (fields, positional): (&[PatField], &[PatId]),
     ast_to_pat: &mut FastHashMap<PatId, PatIdx>,
     work: &mut Vec<LowerPatStep>,
     vals: &mut Vec<PatIdx>,
@@ -319,18 +344,33 @@ fn enter_atom_pat(
         vals.push(idx);
         return;
     }
+    let pay_ty = project_atom_payload(&mut env.arena, cur_ty, name);
+    let slot_plan = if !fields.is_empty() && positional.is_empty() {
+        check_dup_pat_fields(env, inputs.interner, fields);
+        env.atom_fields
+            .resolve_pat_slot_plan(&env.arena, pid, name, fields, pay_ty)
+    } else {
+        None
+    };
     let field_names: Vec<SymId> = fields.iter().map(|f| f.name).collect();
     work.push(LowerPatStep::FinishAtom {
         pid,
         name,
         pos_len: positional.len(),
         field_names,
+        slot_plan: slot_plan.clone(),
     });
-    for f in fields.iter().rev() {
-        push_field_pat_lower(f, work);
+    for (idx, f) in fields.iter().enumerate().rev() {
+        let fty = project_atom_field_ty(&mut env.arena, pay_ty, f.name, idx, slot_plan.as_ref());
+        push_field_pat_lower(f, fty, work);
     }
-    for &p in positional.iter().rev() {
-        work.push(LowerPatStep::Enter(p));
+    for (i, &p) in positional.iter().enumerate().rev() {
+        let pty = if positional.len() == 1 {
+            pay_ty
+        } else {
+            project_tuple_elem(&mut env.arena, pay_ty, positional.len(), i)
+        };
+        work.push(LowerPatStep::Enter(p, pty));
     }
 }
 
@@ -352,7 +392,7 @@ fn lower_range_pat(
     };
     let hi_bound = match (kind, high) {
         (RangeKind::Open, _) => Bound::PosInf,
-        (RangeKind::Through, Some(h)) => {
+        (RangeKind::Through | RangeKind::Below, Some(h)) => {
             let Some(hi_int) = extract_int_pat(inputs.ast, inputs.interner, h) else {
                 env.push_diag(DiagDoc::error(
                     E_INVALID_RANGE,
@@ -361,18 +401,12 @@ fn lower_range_pat(
                 ));
                 return PatNode::Opaque(env.arena.int_ty);
             };
-            Bound::Finite(hi_int)
-        }
-        (RangeKind::Below, Some(h)) => {
-            let Some(hi_int) = extract_int_pat(inputs.ast, inputs.interner, h) else {
-                env.push_diag(DiagDoc::error(
-                    E_INVALID_RANGE,
-                    span,
-                    "range pattern upper bound must be an integer literal",
-                ));
-                return PatNode::Opaque(env.arena.int_ty);
+            let hi_val = if matches!(kind, RangeKind::Below) {
+                hi_int.sub(&Int::one())
+            } else {
+                hi_int
             };
-            Bound::Finite(hi_int.sub(&Int::one()))
+            Bound::Finite(hi_val)
         }
         _ => Bound::PosInf,
     };

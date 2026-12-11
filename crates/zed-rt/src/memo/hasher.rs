@@ -311,6 +311,15 @@ impl FactHasher {
         Ok(h.finish())
     }
 
+    /// Writes an enum variant tag paired with its framed payload and closing sentinel,
+    /// matching `zed_hash::Hasher::write_variant` byte-for-byte.
+    #[inline]
+    pub(crate) fn write_variant(&mut self, tag: u8, encode_payload: impl FnOnce(&mut Self)) {
+        self.inner.update(&[KIND_VARIANT, tag]);
+        encode_payload(self);
+        self.inner.update(&[KIND_END]);
+    }
+
     #[inline]
     pub(super) fn write_raw(&mut self, bytes: &[u8]) {
         self.inner.update(bytes);

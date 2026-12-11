@@ -294,6 +294,10 @@ pub struct ZirModule {
     pub foreign_imports: Vec<crate::ffi_meta::ZirForeignImport>,
     /// Optional `@export("c")` C-ABI export descriptors (`R7-03a`).
     pub c_exports: Vec<crate::ffi_meta::ZirCExport>,
+    /// Optional function-level linear-algebra kernel tags (`R6-02a/linalg-lower`).
+    pub linalg_tags: Vec<crate::ZirLinalgTag>,
+    /// Optional function-level automatic and symbolic differentiation sites (`R6-02b`).
+    pub ad_sites: Vec<crate::ZirAdSite>,
 }
 
 impl ZirModule {
@@ -329,6 +333,8 @@ impl ZirModule {
             tier_variants: Vec::new(),
             foreign_imports: Vec::new(),
             c_exports: Vec::new(),
+            linalg_tags: Vec::new(),
+            ad_sites: Vec::new(),
         }
     }
 
@@ -449,11 +455,22 @@ impl ZirModule {
     pub fn is_cryptosafe_func(&self, func: FuncId) -> bool {
         self.cryptosafe_funcs.contains(&func)
     }
-
     /// Returns `true` iff `func` is tagged `@memoized`.
     #[must_use]
     pub fn is_memoized_func(&self, func: FuncId) -> bool {
         self.memoized_funcs.contains(&func)
+    }
+
+    /// Returns the attached [`crate::ZirLinalgTag`] for `func`, if any.
+    #[must_use]
+    pub fn linalg_tag_of(&self, func: FuncId) -> Option<&crate::ZirLinalgTag> {
+        self.linalg_tags.iter().find(|t| t.func == func)
+    }
+
+    /// Returns `true` iff any attached AD / symbolic site is still pending Layer-4 lowering.
+    #[must_use]
+    pub fn has_pending_ad_sites(&self) -> bool {
+        self.ad_sites.iter().any(|s| !s.lowered)
     }
 }
 
@@ -467,28 +484,4 @@ impl crate::builder::ModuleBuilder {
     }
 }
 
-pub(crate) fn mix_memoized_digest(base: zed_hash::Digest, funcs: &[FuncId]) -> zed_hash::Digest {
-    if funcs.is_empty() {
-        return base;
-    }
-    let mut h = zed_hash::Hasher::new(zed_hash::Domain::Zir);
-    h.write_tag(0xA8);
-    h.write_digest(base);
-    h.write_u64(funcs.len() as u64);
-    for &fid in funcs {
-        h.write_u32(fid.0);
-    }
-    h.finish()
-}
-
-pub(crate) fn remap_func_id_list(
-    src: &[FuncId],
-    func_remap: &[Option<FuncId>],
-    dst: &mut Vec<FuncId>,
-) {
-    for &fid in src {
-        if let Some(new_fid) = func_remap.get(fid.index()).copied().flatten() {
-            dst.push(new_fid);
-        }
-    }
-}
+pub(crate) use crate::ir_const::{mix_memoized_digest, remap_func_id_list};

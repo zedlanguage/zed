@@ -229,12 +229,42 @@ fn finalize_jvp_result(st: JvpState<'_>) -> Result<JvpResult, JvpError> {
 }
 
 fn predeclare_math_clones(st: &mut JvpState<'_>) {
-    let mut entries: Vec<(FuncId, JvpMathOp)> = st.config.math.iter_funcs().collect();
+    let mut entries: Vec<(FuncId, Option<JvpMathOp>)> = st
+        .config
+        .math
+        .iter_funcs()
+        .filter(|(_, op)| !matches!(op, JvpMathOp::Min | JvpMathOp::Max))
+        .map(|(f, op)| (f, Some(op)))
+        .collect();
     entries.sort_by_key(|(fid, _)| *fid);
-    for (orig_fid, op) in entries {
-        if matches!(op, JvpMathOp::Min | JvpMathOp::Max) {
-            continue;
+    let mut seen: zed_hash::FastHashSet<FuncId> = entries.iter().map(|&(f, _)| f).collect();
+    let mut queue: Vec<FuncId> = entries.iter().map(|&(f, _)| f).collect();
+    let mut reg_stack: Vec<RegionId> = Vec::new();
+    while let Some(fid) = queue.pop() {
+        if let Some(fdef) = st.src.funcs.get(fid) {
+            reg_stack.push(fdef.body);
         }
+        while let Some(rid) = reg_stack.pop() {
+            for &nid in st.src.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+                let Some(kind) = st.src.nodes.get(nid).map(|n| n.kind) else {
+                    continue;
+                };
+                if let NodeKind::Apply {
+                    target: crate::ir::ApplyTarget::Direct(callee),
+                } = kind
+                {
+                    if seen.insert(callee) {
+                        entries.push((callee, None));
+                        queue.push(callee);
+                    }
+                } else {
+                    super::analyze::for_each_child_region(st.src, kind, |ch| reg_stack.push(ch));
+                }
+            }
+        }
+    }
+    entries.sort_by_key(|(fid, _)| *fid);
+    for (orig_fid, op_opt) in entries {
         let Some((fdef, body_reg)) = st
             .src
             .funcs
@@ -262,7 +292,9 @@ fn predeclare_math_clones(st: &mut JvpState<'_>) {
         for (&orig_p, &dst_p) in body_reg.params.iter().zip(clone_params.iter()) {
             st.clone_values.insert(orig_p, dst_p);
         }
-        st.math_primal_clones.insert(op, clone_fid);
+        if let Some(op) = op_opt {
+            st.math_primal_clones.insert(op, clone_fid);
+        }
         st.math_orig_to_clone.insert(orig_fid, clone_fid);
         st.worklist.push(RegionWorkItem::Verbatim {
             orig_rid: fdef.body,

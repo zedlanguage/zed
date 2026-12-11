@@ -10,9 +10,12 @@
 pub(crate) mod block_elab;
 pub(crate) mod block_plan;
 pub(crate) mod call_reorder;
+mod corpus_helpers;
+mod corpus_khelpers;
 pub(crate) mod kernel_bridge;
 mod kernel_bridge_coll;
 mod kernel_bridge_flow;
+mod kernel_bridge_keypath;
 mod kernel_bridge_ops;
 mod kernel_bridge_pat;
 mod kernel_bridge_pat_cond;
@@ -24,17 +27,22 @@ mod kernel_bridge_rec;
 mod kernel_bridge_record;
 mod kernel_bridge_reduce;
 mod kernel_bridge_remap;
+mod kernel_bridge_remap_expr;
 mod kernel_bridge_step;
 mod kernel_bridge_with;
 mod kernel_call_args;
+mod kernel_coll_corpus;
 mod kernel_unit_rw;
+mod lower_ad;
+mod lower_ad_fin;
 mod lower_as_into;
-mod lower_as_into_fold;
+pub(crate) mod lower_as_into_fold;
 mod lower_as_into_kernel;
 mod lower_call_args;
 mod lower_cast;
 pub mod lower_closure;
 mod lower_closure_walk;
+mod lower_coll_corpus;
 mod lower_discard;
 pub mod lower_expr;
 mod lower_expr_call;
@@ -43,10 +51,13 @@ mod lower_expr_ctrl;
 mod lower_expr_decl;
 mod lower_expr_else;
 mod lower_expr_enter;
+mod lower_expr_keypath;
 mod lower_expr_pat;
 mod lower_expr_pat_bind;
 mod lower_expr_pat_pred;
 mod lower_expr_record;
+mod lower_expr_remap;
+mod lower_expr_remap_key;
 pub(crate) mod lower_expr_step;
 mod lower_expr_with;
 mod lower_ffi;
@@ -63,13 +74,21 @@ pub mod lower_gen_plan;
 mod lower_gen_tree;
 mod lower_interp;
 pub(crate) mod lower_intrinsic;
+pub(crate) mod lower_is;
+mod lower_linalg;
 mod lower_local_decl;
+mod lower_overload_val;
 mod lower_par_bool;
 pub(crate) mod lower_ports;
 mod lower_r3_finish;
 mod lower_r3_ops;
+mod lower_r7_wire;
+mod lower_r7_wire_kernel;
 mod lower_reduce;
 pub mod lower_remap;
+mod lower_show_kernel;
+mod lower_show_plan;
+mod lower_show_zir;
 pub mod lower_stream;
 mod lower_stream_plan;
 pub mod lower_ty;
@@ -83,6 +102,8 @@ mod reach_walk;
 pub(crate) mod reduce_par_lower;
 pub(crate) mod reduce_plan;
 pub mod verify;
+pub mod zir_to_kernel;
+mod zir_to_kernel_ops;
 
 use std::collections::BTreeMap;
 
@@ -105,7 +126,9 @@ pub use kernel_bridge::lower_unit_to_kernel;
 pub use lower_closure::{CaptureScratch, CaptureSet, compute_lambda_captures};
 pub use lower_expr_with::lower_unit_to_zir;
 pub use lower_gen::{LoweredGenUnit, lower_gen_checked, lower_gen_unit_to_zir};
-pub use lower_gen_plan::{build_theta_plan_from_gen, extract_unit_theta_plans};
+pub use lower_gen_plan::{
+    build_frame_plan_from_theta, build_theta_plan_from_gen, extract_unit_theta_plans,
+};
 pub use lower_remap::{ElaboratedAsInto, lower_as_into_to_zir_and_kernel, lower_cert_to_zir};
 pub use lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
 pub use reach::{ElabReachRoots, ElabReachSummary, compute_live_top_decls};
@@ -113,6 +136,7 @@ pub use verify::{
     elaborate_checked, elaborate_module_source, elaborate_unit_checked,
     elaborate_unit_checked_with_roots,
 };
+pub use zir_to_kernel::zir_module_to_kernel_oracle;
 
 /// Errors emitted when elaborating a typed R1 unit into ZIR and kernel terms.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

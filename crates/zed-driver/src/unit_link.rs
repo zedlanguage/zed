@@ -469,7 +469,5 @@ fn collect_decl_edits_cached(
 }
 
 #[cfg(test)]
-use crate::unit_link_shims::OverloadShimRegistry;
-#[cfg(test)]
 #[path = "unit_link_tests.rs"]
 mod tests;

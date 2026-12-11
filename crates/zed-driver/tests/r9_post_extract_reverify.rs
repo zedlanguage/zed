@@ -38,18 +38,20 @@ use zed_check::{CheckConfig, check_module_source_with_config, standard_prelude_w
 use zed_codegen::{AtomTable, JitModule};
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, OracleConfig, PackageConfig, RunConfig,
-    build_workspace_aot, compile_source, compile_workspace_file, format_source,
-    link_workspace_to_source, load_workspace_from_file, render_diagnostics, run_workspace_jit,
-    verify_differential,
+    SyntaxMode, build_workspace_aot, compile_source, compile_workspace_file, format_source,
+    format_source_with_mode, link_workspace_to_source, load_workspace_from_file,
+    render_diagnostics, run_workspace_jit, verify_differential,
 };
 use zed_hash::Hasher;
 use zed_intern::Interner;
 use zed_resolve::resolve_unit;
 use zed_rt::RtContext;
 use zed_span::FileId;
-use zed_syntax::ast_eq::check_modules_structurally_equal;
+use zed_syntax::ast_eq::{
+    check_modules_structurally_equal, check_modules_structurally_equal_with_mode,
+};
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, ProgramLayout, load_corpus};
-use zed_syntax::parse_module;
+use zed_syntax::{parse_module, parse_module_with_mode};
 use zed_zir::FuncId;
 
 const CORE_SCHEDULE: [usize; 5] = [1, 2, 4, 8, 16];
@@ -496,7 +498,11 @@ fn verify_31_corpus_equivalence(
     let mut s_agg = Hasher::with_domain("pev_corp_r8");
     for prog in &manifest.entries {
         if let ProgramLayout::Package { main, .. } = &prog.layout {
-            let ws = load_workspace_from_file(main, &PackageConfig::default())?;
+            let dot_pkg = PackageConfig {
+                syntax_mode: SyntaxMode::DotAssign,
+                ..PackageConfig::default()
+            };
+            let ws = load_workspace_from_file(main, &dot_pkg)?;
             assert!(ws.units.len() >= 2, "corpus `{}` < 2 units", prog.slug);
         }
         let mut payload = Vec::new();
@@ -505,20 +511,26 @@ fn verify_31_corpus_equivalence(
             let lbl = format!("corpus #{:02} {}[{idx}]", prog.number, prog.slug);
             let src = fs::read_to_string(path)?;
             let mut i1 = Interner::new();
-            let p1 = parse_module(FileId(idx as u32), &src, &mut i1);
+            let p1 =
+                parse_module_with_mode(FileId(idx as u32), &src, &mut i1, SyntaxMode::DotAssign);
             assert!(p1.errors.is_empty(), "[{lbl}] parse: {:?}", p1.errors);
-            let fmt1 = format_source(&lbl, &src)?.formatted;
+            let fmt1 = format_source_with_mode(&lbl, &src, SyntaxMode::DotAssign)?.formatted;
             let mut i2 = Interner::new();
-            let p2 = parse_module(FileId(idx as u32), &fmt1, &mut i2);
+            let p2 =
+                parse_module_with_mode(FileId(idx as u32), &fmt1, &mut i2, SyntaxMode::DotAssign);
             assert!(p2.errors.is_empty());
-            assert_eq!(fmt1, format_source(&lbl, &fmt1)?.formatted);
-            check_modules_structurally_equal(
+            assert_eq!(
+                fmt1,
+                format_source_with_mode(&lbl, &fmt1, SyntaxMode::DotAssign)?.formatted
+            );
+            check_modules_structurally_equal_with_mode(
                 &p1.arena,
                 &i1,
                 &p1.top_decls,
                 &p2.arena,
                 &i2,
                 &p2.top_decls,
+                SyntaxMode::DotAssign,
             )?;
             let prelude = standard_prelude_with_collections(&mut i1);
             let resolved = resolve_unit(&p1.arena, &p1.top_decls, &i1, &prelude);

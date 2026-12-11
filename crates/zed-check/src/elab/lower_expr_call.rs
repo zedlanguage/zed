@@ -1,24 +1,22 @@
 //! Call, overload, UFCS, prelude, and pattern-binding helpers for [`ZirLowerer`].
 
 use zed_intern::SymId;
-use zed_resolve::{DefId, DefKind};
+use zed_resolve::DefKind;
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, CallArg, Expr, ExprId};
-use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, FuncId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId,
-    ZirType,
-};
+use zed_zir::{ApplyTarget, EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::atom_bubble::{AtomBubblePolicy, prelude_arg_flags};
 use crate::elab::block_elab::stdio_push::{emit_if_gamma_with_ports, inherit_parent_port_states};
+use crate::elab::corpus_helpers::emit_zir_atom_wrap;
 use crate::elab::lower_call_args::{enter_zir_two_phase_call, raw_arg_sources};
-use crate::elab::lower_cast::{classify_prelude_cast, resolve_arg_source_type};
+use crate::elab::lower_cast::{PreludeCallMeta, classify_prelude_cast, resolve_arg_source_type};
 use crate::elab::lower_expr_record::{emit_atom_bubble_pred, enter_struct_ctor};
 use crate::elab::lower_expr_step::{CallFinishKind, LowerStep, ZirLowerer, drain_vals, pop_val};
 use crate::elab::lower_intrinsic::try_enter_target_has_intrinsic_zir;
+use crate::elab::lower_overload_val::eval_pun_source;
 use crate::elab::lower_ports::emit_prelude_call;
 use crate::elab::{ArgSource, ElabError};
-use crate::infer_step::PunSite;
 
 pub(crate) fn enter_call(
     ctx: &mut ZirLowerer<'_>,
@@ -32,39 +30,24 @@ pub(crate) fn enter_call(
     if let Some(r) = try_enter_target_has_intrinsic_zir(ctx, call_id, callee, args, span, work) {
         return r;
     }
-    if let Some(Expr::Atom(tag)) = ctx.ast.expr(callee) {
-        let sources = raw_arg_sources(call_id, 0, args);
-        work.push(LowerStep::FinishCall {
-            call_id,
-            kind: CallFinishKind::AtomWrap(*tag),
-            arg_count: sources.len(),
-            ret_fact,
-            span,
-        });
-        work.push(LowerStep::PopNonTail);
-        ctx.non_tail_depth += 1;
-        for src in sources.into_iter().rev() {
-            work.push(LowerStep::EvalArg(src));
-        }
-        return Ok(());
+    if let Some(r) =
+        crate::elab::lower_ad::try_enter_ad_call(ctx, call_id, ret_fact.clone(), span, work)
+    {
+        return r;
     }
-    if ctx.typed.selected_call(call_id).is_some() {
+    let is_atom = match ctx.ast.expr(callee) {
+        Some(Expr::Atom(tag)) => Some(*tag),
+        _ => None,
+    };
+    if is_atom.is_none() && ctx.typed.selected_call(call_id).is_some() {
         return enter_selected_call(ctx, call_id, None, args, ret_fact, span, work);
     }
+    let kind = is_atom.map_or(CallFinishKind::Indirect, CallFinishKind::AtomWrap);
     let sources = raw_arg_sources(call_id, 0, args);
-    work.push(LowerStep::FinishCall {
-        call_id,
-        kind: CallFinishKind::Indirect,
-        arg_count: sources.len(),
-        ret_fact,
-        span,
-    });
-    work.push(LowerStep::PopNonTail);
-    ctx.non_tail_depth += 1;
-    for src in sources.into_iter().rev() {
-        work.push(LowerStep::EvalArg(src));
+    push_selected_call(ctx, call_id, kind, sources, ret_fact, span, work);
+    if is_atom.is_none() {
+        work.push(LowerStep::EnterExpr(callee));
     }
-    work.push(LowerStep::EnterExpr(callee));
     Ok(())
 }
 
@@ -129,8 +112,11 @@ pub(crate) fn enter_selected_call(
         let cast_kind = classify_prelude_cast(&ctx.typed.arena, name_text, first_ty);
         let kind = CallFinishKind::Prelude {
             name: info.name,
-            arg_is_str,
-            cast_kind,
+            meta: PreludeCallMeta {
+                arg_is_str,
+                cast_kind,
+                arg_ty: first_ty,
+            },
         };
         push_selected_call(ctx, call_id, kind, sources, ret_fact, span, work);
         return Ok(());
@@ -179,56 +165,6 @@ pub(crate) fn eval_arg_source(
     }
 }
 
-fn eval_pun_source(
-    ctx: &mut ZirLowerer<'_>,
-    sym: SymId,
-    span: Span,
-    site: Option<PunSite>,
-    work: &mut Vec<LowerStep>,
-    vals: &mut Vec<ValueId>,
-) -> Result<(), ElabError> {
-    let sel = site.and_then(|st| ctx.typed.selected_pun_entry(st));
-    let target = match sel {
-        Some(Some(d)) => Some(d),
-        Some(None) => None,
-        None => {
-            if let Some(&d) = ctx.scope_syms.get(&sym) {
-                Some(d)
-            } else {
-                ctx.top_syms.get(&sym).copied()
-            }
-        }
-    };
-    if sel == Some(None) || target.is_some_and(|d| ctx.overload_alias_defs.contains(&d)) {
-        return Err(ElabError::UnsupportedExpr {
-            kind: "multi-arm overload value",
-            span,
-        });
-    }
-    if let Some(def_id) = target {
-        if let Some(&val) = ctx.def_values.get(&def_id) {
-            vals.push(val);
-            return Ok(());
-        }
-        if let Some(tb) = ctx.top_binds.get(&def_id).cloned() {
-            work.push(LowerStep::FinishTopBind {
-                def_id,
-                tuple_slot: tb.tuple_slot,
-                fact: tb.fact,
-                span: tb.span,
-            });
-            work.push(LowerStep::EnterExpr(tb.value_expr));
-            return Ok(());
-        }
-        if let Some(&fid) = ctx.func_ids.get(def_id) {
-            let lam = eta_wrap_func(ctx, def_id, fid, span)?;
-            vals.push(lam);
-            return Ok(());
-        }
-    }
-    Err(ElabError::UnresolvedBinding { name: sym, span })
-}
-
 pub(crate) fn finish_call(
     ctx: &mut ZirLowerer<'_>,
     call_id: ExprId,
@@ -259,9 +195,17 @@ pub(crate) fn finish_call_with_args(
     let bubbles = bubbles_override.or_else(|| ctx.typed.call_arg_bubbles(call_id));
     let out_res: Result<ValueId, ElabError> = match kind {
         CallFinishKind::Direct(fid) => {
+            let eff = crate::elab::lower_linalg::maybe_specialize_linalg_call(
+                ctx, call_id, fid, &ret_fact, span,
+            );
             emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, &mut |c| {
-                let target = ApplyTarget::Direct(fid);
-                Ok(c.emit_apply(c.cur_region, target, &args, &ret_fact, span))
+                Ok(c.emit_apply(
+                    c.cur_region,
+                    ApplyTarget::Direct(eff),
+                    &args,
+                    &ret_fact,
+                    span,
+                ))
             })
         }
         CallFinishKind::LocalClosure(callee, use_perm) => {
@@ -282,26 +226,26 @@ pub(crate) fn finish_call_with_args(
             ret_fact,
             span,
         )),
-        CallFinishKind::AtomWrap(tag) => Ok(if args.is_empty() {
-            ctx.emit_const(ctx.cur_region, ConstVal::Atom(tag), ret_fact, span)
-        } else {
-            ctx.emit_prim(ctx.cur_region, PrimOp::AtomWrap(tag), &args, ret_fact, span)
-        }),
-        CallFinishKind::Prelude {
-            name,
-            arg_is_str,
-            cast_kind,
-        } => emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, &mut |c| {
-            emit_prelude_call(
-                c,
-                name,
-                arg_is_str,
-                cast_kind,
-                &args,
-                ret_fact.clone(),
-                span,
-            )
-        }),
+        CallFinishKind::AdCall(ad) => {
+            crate::elab::lower_ad::finish_ad_call(ctx, *ad, &args, &ret_fact, span)
+        }
+        CallFinishKind::AtomWrap(tag) => {
+            Ok(emit_zir_atom_wrap(ctx, call_id, tag, &args, ret_fact, span))
+        }
+        CallFinishKind::Prelude { name, meta } => {
+            emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, &mut |c| {
+                emit_prelude_call(
+                    c,
+                    name,
+                    meta.arg_is_str,
+                    meta.cast_kind,
+                    meta.arg_ty,
+                    &args,
+                    ret_fact.clone(),
+                    span,
+                )
+            })
+        }
     };
     vals.push(out_res?);
     Ok(())
@@ -380,55 +324,24 @@ pub(crate) fn emit_guarded_call(
     Ok(inner)
 }
 
-pub(crate) fn eta_wrap_func(
-    ctx: &mut ZirLowerer<'_>,
-    def_id: DefId,
-    fid: FuncId,
-    span: Span,
-) -> Result<ValueId, ElabError> {
-    let (param_facts, ret_fact) = {
-        let Some(meta) = ctx.func_meta.get(&def_id) else {
-            return Err(ElabError::UnresolvedBinding {
-                name: SymId(0),
-                span,
-            });
-        };
-        (meta.param_facts.clone(), meta.ret_fact.clone())
-    };
-    let specs: Vec<ParamSpec> = param_facts.iter().cloned().map(ParamSpec::new).collect();
-    let (lam_rid, p_vids) = ctx.create_region(RegionKind::Lambda, &specs);
-    let out = ctx.emit_apply(lam_rid, ApplyTarget::Direct(fid), &p_vids, &ret_fact, span);
-    ctx.set_region_results(lam_rid, &[out]);
-    let fn_fact = EdgeFact::typed(ZirType::Function {
-        params: param_facts.into_iter().map(|f| f.ty).collect(),
-        results: vec![ret_fact.ty],
-    });
-    let p_cnt = u32::try_from(p_vids.len()).unwrap_or(u32::MAX);
-    Ok(ctx.emit_lambda(ctx.cur_region, lam_rid, p_cnt, 1, &[], fn_fact, span))
-}
-
 pub(crate) fn bind_targets(
     ctx: &mut ZirLowerer<'_>,
     targets: &[BindTarget],
     val: ValueId,
     span: Span,
 ) {
-    if targets.len() == 1 {
-        if let BindTarget::Name(sym) = targets[0]
-            && let Some(&def_id) = ctx.binder_defs.get(&(sym, span))
-        {
-            ctx.bind_local(def_id, Some(sym), val);
-        }
-        return;
-    }
     for (i, target) in targets.iter().enumerate() {
         if let BindTarget::Name(sym) = *target
             && let Some(&def_id) = ctx.binder_defs.get(&(sym, span))
         {
-            let ef = ctx.def_fact(def_id);
-            let idx = u32::try_from(i).unwrap_or(u32::MAX);
-            let elem = ctx.emit_prim(ctx.cur_region, PrimOp::TupleGet(idx), &[val], ef, span);
-            ctx.bind_local(def_id, Some(sym), elem);
+            let v = if targets.len() == 1 {
+                val
+            } else {
+                let idx = u32::try_from(i).unwrap_or(u32::MAX);
+                let ef = ctx.def_fact(def_id);
+                ctx.emit_prim(ctx.cur_region, PrimOp::TupleGet(idx), &[val], ef, span)
+            };
+            ctx.bind_local(def_id, Some(sym), v);
         }
     }
 }

@@ -30,16 +30,19 @@ use zed_benchkit::{
 };
 use zed_check::effects::analyze_unit_effects;
 use zed_check::standard_prelude_with_collections;
+use zed_check::taint::{TaintConfig, TaintLabelId, TaintLattice};
 use zed_check::theories::{
     ChainDerivation, ChainLinkKind, ChainRelation, ChainStep, TheoryExpr, TheoryPath,
     TheoryRegistry, TheoryRewriteDir, comm_ring_theory, non_comm_ring_theory,
     verify_chain_derivation,
 };
-use zed_driver::format_source;
 use zed_driver::rpc_split::{
     CORPUS_30_ROUTE_ID, RpcFrameKind, RpcWireFrame, build_corpus_30_split_plan,
     decode_wire_frame_bounded, encode_wire_frame, open_corpus_30_price_store,
     validate_corpus_30_store_schema,
+};
+use zed_driver::{
+    CompileConfig, SyntaxMode, compile_source_with_mode_and_taint, format_source_with_mode,
 };
 use zed_hash::{Domain, FastHashMap, Hasher};
 use zed_intern::Interner;
@@ -48,7 +51,7 @@ use zed_rt::persist_store::PersistTxn;
 use zed_rt::{StoreRow, StoreValue};
 use zed_span::{FileId, Span};
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, load_corpus};
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 use zed_syntax::user_grammar::{compile_corpus_json_grammar, run_corpus_json_lines};
 use zed_types::TypeArena;
 
@@ -123,7 +126,12 @@ fn corpus_all_31_batch_parse_format_and_check_linear_scaling() -> TestRes {
             for _ in 0..batches {
                 for (fid, label, src) in &sources {
                     let mut interner = Interner::new();
-                    let parsed = parse_module(FileId(*fid), black_box(src.as_str()), &mut interner);
+                    let parsed = parse_module_with_mode(
+                        FileId(*fid),
+                        black_box(src.as_str()),
+                        &mut interner,
+                        SyntaxMode::DotAssign,
+                    );
                     let prel = standard_prelude_with_collections(&mut interner);
                     let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prel);
                     let eff = analyze_unit_effects(
@@ -132,7 +140,7 @@ fn corpus_all_31_batch_parse_format_and_check_linear_scaling() -> TestRes {
                         &resolved,
                         &mut interner,
                     );
-                    if let Ok(fmt) = format_source(label, src) {
+                    if let Ok(fmt) = format_source_with_mode(label, src, SyntaxMode::DotAssign) {
                         total_decls = total_decls
                             .wrapping_add(parsed.top_decls.len())
                             .wrapping_add(eff.def_effects.len())
@@ -142,6 +150,65 @@ fn corpus_all_31_batch_parse_format_and_check_linear_scaling() -> TestRes {
             }
             assert!(total_decls > 0);
             black_box(total_decls)
+        },
+    )?;
+    assert_linear_report(&report)
+}
+
+#[test]
+fn corpus_all_31_dot_assign_compile_multi_program_linear_scaling() -> TestRes {
+    // Pre-load cleanly compiling single-file disk corpus programs strictly outside the closure.
+    let dir = corpus_dir();
+    let files = [
+        "01-word-count.zed",
+        "02-histogram.zed",
+        "04-running-variance.zed",
+        "05-max-prefix-sum.zed",
+        "06-matrix-multiply.zed",
+        "09-canonical-equal.zed",
+        "20-taint.zed",
+        "22-top-k.zed",
+        "25-autocorrelation.zed",
+    ];
+    let mut progs: Vec<(String, String, bool)> = Vec::with_capacity(files.len());
+    for rel in files {
+        progs.push((
+            rel.to_owned(),
+            fs::read_to_string(dir.join(rel))?,
+            rel == "20-taint.zed",
+        ));
+    }
+    let mut lat = TaintLattice::standard();
+    let user_id = lat.register_label("user")?;
+    lat.add_order(TaintLabelId::UNTRUSTED, user_id)?;
+    let taint_cfg = TaintConfig::standard().with_lattice(lat);
+
+    let report = check_scaling(
+        "corpus31_dot_assign_real_compile_1x_to_8x",
+        1,
+        RUNS,
+        |n| n,
+        |&batches| {
+            let mut compiled_funcs = 0usize;
+            for _ in 0..batches {
+                for (name, src, needs_taint) in &progs {
+                    let tcfg = needs_taint.then_some(&taint_cfg);
+                    if let Ok(unit) = compile_source_with_mode_and_taint(
+                        name,
+                        black_box(src.as_str()),
+                        CompileConfig::default(),
+                        SyntaxMode::DotAssign,
+                        tcfg,
+                    ) {
+                        assert!(!unit.has_errors(), "compile failed on {name}");
+                        if let Some(elab) = unit.elaborated() {
+                            compiled_funcs = compiled_funcs.wrapping_add(elab.module.funcs.len());
+                        }
+                    }
+                }
+            }
+            assert!(compiled_funcs > 0);
+            black_box(compiled_funcs)
         },
     )?;
     assert_linear_report(&report)

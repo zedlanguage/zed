@@ -113,7 +113,11 @@ pub fn elaborate_unit_checked_with_roots(
     apply_alias_facts(&mut module, &rc_plan);
     verify_rc_balance(&module, &rc_plan)?;
 
-    let kernel = lower_unit_to_kernel(ast, top_decls, resolved, typed, interner)?;
+    let kernel = if module.ad_sites.is_empty() {
+        lower_unit_to_kernel(ast, top_decls, resolved, typed, interner)?
+    } else {
+        crate::elab::zir_to_kernel::zir_module_to_kernel_oracle(&module, interner)?
+    };
     Ok(ElaboratedUnit {
         module,
         rc_plan,
@@ -248,9 +252,19 @@ mod tests {
         let bad_ty = elaborate_module_source(FileId(0), "f() -> bool = 1;\n", &mut i2);
         assert!(matches!(bad_ty, Err(ElabError::UntypecheckedInput { .. })));
 
+        let mut i3_show = Interner::new();
+        assert!(
+            elaborate_module_source(
+                FileId(0),
+                "f(x: int) -> Utf8String = show(x);\n",
+                &mut i3_show
+            )
+            .is_ok()
+        );
+
         let mut i3 = Interner::new();
         let bad_elab =
-            elaborate_module_source(FileId(0), "f(x: int) -> Utf8String = show(x);\n", &mut i3);
+            elaborate_module_source(FileId(0), "f(x: f64) -> int = round(x);\n", &mut i3);
         assert!(matches!(bad_elab, Err(ElabError::UnsupportedExpr { .. })));
 
         let mut i4 = Interner::new();

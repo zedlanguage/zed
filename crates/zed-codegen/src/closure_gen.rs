@@ -5,26 +5,23 @@
 use std::fmt::Write as _;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, SourceLoc, StackSlotData, StackSlotKind, Value, types};
+use cranelift_codegen::ir::{
+    Block, BlockArg, InstBuilder, MachMemFlags, SourceLoc, StackSlotData, StackSlotKind, Value,
+    types,
+};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, FuncId as ClifFuncId, Linkage, Module};
 use zed_ds::Id;
 use zed_hash::FastHashMap;
-use zed_rt::tag;
 use zed_span::Span;
 use zed_zir::{NodeId, NodeKind, RegionId, ValueId, ZirModule};
 
 use crate::CodegenError;
-use crate::abi_map::{
-    SsaVal, box_to_word, closure_tail_sig, closure_trampoline_sig, unbox_from_word,
-};
-use crate::ssa_ctrl_branch::emit_lambda_param_tag_guard;
-use crate::ssa_entry::{expected_word_tag, param_i64_bounds};
-use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region_outcome};
+use crate::abi_map::{SsaVal, box_to_word, closure_tail_sig, closure_trampoline_sig};
+use crate::closure_gen_entry::{emit_lambda_stack_guard, load_lambda_params};
+use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx, lower_region_outcome};
 use crate::tail_call::{analyze_lambda_tail_calls, region_has_non_tail_calls};
-use crate::tail_lower::tail_return_indirect::{
-    emit_c_closure_wrapper, emit_conditional_clo_drop, emit_direct_word_drops,
-};
+use crate::tail_lower::tail_return_indirect::emit_c_closure_wrapper;
 use crate::tail_lower::{
     LambdaCloOwned, RegionOutcome, TailLoopState, emit_tail_borrowed_exit_drops,
 };
@@ -123,6 +120,70 @@ pub fn pack_words_to_slot(builder: &mut FunctionBuilder<'_>, vals: &[SsaVal]) ->
     }
     let ptr = builder.ins().stack_addr(types::I64, slot, 0);
     (ptr, len)
+}
+
+/// Emits descriptor decoding on `fn_ptr`, splitting control flow into:
+/// - `tail_blk(tail_fn: I64)` for compiled `CallConv::Tail` closures (`desc[0] != 0`),
+/// - `c_blk(c_fn: I64)` for SystemV C-ABI closures (`(fn_ptr & 1) == 0` or `desc[0] == 0`).
+pub(crate) fn emit_split_closure_dispatch<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    fn_ptr: Value,
+) -> (Block, Block) {
+    let is_desc = fl.builder.ins().band_imm_s(fn_ptr, 1);
+    let desc_blk = fl.builder.create_block();
+    let tail_blk = fl.builder.create_block();
+    let c_blk = fl.builder.create_block();
+    fl.builder.append_block_param(tail_blk, types::I64);
+    fl.builder.append_block_param(c_blk, types::I64);
+    fl.builder
+        .ins()
+        .brif(is_desc, desc_blk, &[], c_blk, &[BlockArg::Value(fn_ptr)]);
+
+    fl.builder.switch_to_block(desc_blk);
+    fl.builder.seal_block(desc_blk);
+    let desc_addr = fl.builder.ins().band_imm_s(fn_ptr, !1_i64);
+    let tail_fn = fl
+        .builder
+        .ins()
+        .load(types::I64, MachMemFlags::trusted(), desc_addr, 0);
+    let has_tail = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, tail_fn, 0);
+    let c_load_blk = fl.builder.create_block();
+    fl.builder.ins().brif(
+        has_tail,
+        tail_blk,
+        &[BlockArg::Value(tail_fn)],
+        c_load_blk,
+        &[],
+    );
+
+    fl.builder.switch_to_block(c_load_blk);
+    fl.builder.seal_block(c_load_blk);
+    let c_fn = fl
+        .builder
+        .ins()
+        .load(types::I64, MachMemFlags::trusted(), desc_addr, 8);
+    fl.builder.ins().jump(c_blk, &[BlockArg::Value(c_fn)]);
+    (tail_blk, c_blk)
+}
+
+/// Packs `arg_words` onto an explicit stack slot and invokes an untagged
+/// SystemV C-ABI closure trampoline `(ctx, ct, cp, args_ptr, args_len) -> Word`.
+pub(crate) fn emit_c_abi_closure_call<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    fn_ptr: Value,
+    (ct, cp): (Value, Value),
+    arg_words: &[(Value, Value)],
+) -> (Value, Value) {
+    let vals: Vec<SsaVal> = arg_words.iter().map(|&(t, p)| SsaVal::Word(t, p)).collect();
+    let (ptr, len) = pack_words_to_slot(&mut fl.builder, &vals);
+    let c_sig = closure_trampoline_sig(fl.mctx.clif);
+    let sig_ref = fl.builder.import_signature(c_sig);
+    let call = fl
+        .builder
+        .ins()
+        .call_indirect(sig_ref, fn_ptr, &[fl.ctx_val, ct, cp, ptr, len]);
+    let res = fl.builder.inst_results(call);
+    (res[0], res[1])
 }
 
 /// Emits the tagged pointer `(desc_addr | 1)` stored in closure `fn_ptr` slots.
@@ -360,102 +421,4 @@ fn finish_lambda_body<M: Module>(
     let val_map = fl.val_map;
     fl.mctx.return_val_map(val_map);
     Ok(())
-}
-
-fn emit_lambda_stack_guard<M: Module>(
-    mctx: &mut LowerModuleCtx<'_, M>,
-    builder: &mut FunctionBuilder<'_>,
-    ctx_val: Value,
-    clo: (Value, Value, Value),
-    clo_atomic: bool,
-    arg_words: &[(Value, Value)],
-    args_atomic: bool,
-) {
-    let (clo_t, clo_p, clo_owned) = clo;
-    let enter_fn = mctx
-        .clif
-        .declare_func_in_func(mctx.rt.stack_enter, builder.func);
-    let call = builder.ins().call(enter_fn, &[ctx_val]);
-    let (st, sp) = {
-        let r = builder.inst_results(call);
-        (r[0], r[1])
-    };
-    let ok = builder.ins().icmp_imm_s(IntCC::Equal, st, tag::UNIT as i64);
-    let is_cancel = builder.ins().icmp_imm_s(
-        IntCC::Equal,
-        sp,
-        i64::from(zed_rt::abi::PAR_BOOL_CANCELLED_ATOM),
-    );
-    let ovf_id = builder
-        .ins()
-        .iconst(types::I64, i64::from(mctx.atoms.stack_overflow));
-    let ret_p = builder.ins().select(is_cancel, sp, ovf_id);
-
-    let (body_blk, fail_blk) = (builder.create_block(), builder.create_block());
-    builder.ins().brif(ok, body_blk, &[], fail_blk, &[]);
-    builder.switch_to_block(fail_blk);
-    builder.seal_block(fail_blk);
-    emit_direct_word_drops(mctx, builder, ctx_val, arg_words, args_atomic);
-    emit_conditional_clo_drop(mctx, builder, ctx_val, clo_t, clo_p, clo_owned, clo_atomic);
-    builder.ins().return_(&[st, ret_p]);
-    builder.switch_to_block(body_blk);
-    builder.seal_block(body_blk);
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "unpacks direct-arg closure parameters with tag validation and captured environment slots into SSA registers"
-)]
-fn load_lambda_params<M: Module>(
-    mctx: &mut LowerModuleCtx<'_, M>,
-    builder: &mut FunctionBuilder<'_>,
-    meta: LambdaMeta,
-    region_params: &[ValueId],
-    needs_stack_guard: bool,
-    ctx_val: Value,
-    clo: (Value, Value, Value),
-    clo_atomic: bool,
-    arg_words: &[(Value, Value)],
-) -> FuncValMap {
-    let (clo_t, clo_p, _) = clo;
-    let param_count = meta.param_count as usize;
-    let mut val_map = mctx.take_val_map();
-    let par_body = mctx.share.is_region_parallel(meta.body);
-    for (idx, &pvid) in region_params.iter().enumerate() {
-        let repr = mctx.opt.repr(pvid);
-        let (wt, wp) = if idx < param_count {
-            let (wt, wp) = arg_words[idx];
-            if let Some(want_tag) = expected_word_tag(repr) {
-                let bounds = param_i64_bounds(mctx.zir, pvid, repr);
-                let use_atomic = par_body || mctx.share.value_is_shared(pvid);
-                emit_lambda_param_tag_guard(
-                    mctx,
-                    builder,
-                    want_tag,
-                    bounds,
-                    needs_stack_guard,
-                    use_atomic,
-                    ctx_val,
-                    clo,
-                    clo_atomic,
-                    arg_words,
-                    wt,
-                    wp,
-                );
-            }
-            (wt, wp)
-        } else {
-            let cap_idx = builder.ins().iconst(types::I64, (idx - param_count) as i64);
-            let cap_fn = mctx
-                .clif
-                .declare_func_in_func(mctx.rt.closure_capture, builder.func);
-            let call = builder
-                .ins()
-                .call(cap_fn, &[ctx_val, clo_t, clo_p, cap_idx]);
-            let res = builder.inst_results(call);
-            (res[0], res[1])
-        };
-        val_map.insert(pvid, unbox_from_word(builder, repr, wt, wp));
-    }
-    val_map
 }

@@ -6,7 +6,7 @@
 use zed_hash::{Digest, FastHashMap, FastHashSet};
 use zed_num::Int;
 use zed_zir::{
-    ApplyTarget, ConstVal, FuncId, NodeKind, PrimOp, Purity, Region, ValueId, ZirModule, ZirType,
+    ApplyTarget, ConstVal, FuncId, NodeKind, PrimOp, Purity, Region, ValueId, ZirModule,
 };
 
 use super::codec::{
@@ -17,7 +17,9 @@ use super::codec::{
 use super::error::{EGraphVerifyError, EGraphVerifyReport};
 use super::policy::VerifyPolicy;
 use super::term::{CertAcOp, CertBinOp, CertNode, CertSort, CertTermId, CertUnaryOp};
-use super::trace_preserve::compute_all_flat_ac_digests;
+use super::trace_preserve::{
+    compute_all_flat_ac_digests, modules_metadata_equal, zir_type_to_cert_sort,
+};
 use super::types::EGraphCert;
 
 const TAG_IEEE_FADD: u32 = 0x1001;
@@ -49,17 +51,6 @@ impl LoweredFuncDag {
     }
     fn matches_digest(&self, target: (Digest, Digest)) -> bool {
         self.node_matches(self.raw_root.0 as usize, target)
-    }
-}
-
-fn zir_type_to_cert_sort(ty: &ZirType) -> Option<CertSort> {
-    match ty {
-        ZirType::Int => Some(CertSort::Int),
-        ZirType::Rat => Some(CertSort::Rat),
-        ZirType::F64 => Some(CertSort::F64),
-        ZirType::F32 => Some(CertSort::F32),
-        ZirType::Bool => Some(CertSort::Bool),
-        _ => None,
     }
 }
 
@@ -381,20 +372,17 @@ fn lower_module_pair(
         ) else {
             return Err(bind_err("missing function body region"));
         };
-        let facts_eq = breg.params.len() == areg.params.len()
-            && breg.results.len() == areg.results.len()
-            && breg
-                .params
-                .iter()
-                .zip(&areg.params)
-                .chain(breg.results.iter().zip(&areg.results))
-                .all(|(bv, av)| {
-                    edge_fact_sound_after(
-                        before_module.edge_facts.get(bv.0 as usize),
-                        after_module.edge_facts.get(av.0 as usize),
-                    )
-                });
-        if !facts_eq {
+        let ok_pair = |(bv, av): (&ValueId, &ValueId)| {
+            edge_fact_sound_after(
+                before_module.edge_facts.get(bv.0 as usize),
+                after_module.edge_facts.get(av.0 as usize),
+            )
+        };
+        if breg.params.len() != areg.params.len()
+            || breg.results.len() != areg.results.len()
+            || !breg.params.iter().zip(&areg.params).all(ok_pair)
+            || !breg.results.iter().zip(&areg.results).all(ok_pair)
+        {
             return Err(bind_err(
                 "function parameter or result sorts or edge facts changed",
             ));
@@ -405,9 +393,9 @@ fn lower_module_pair(
         ) else {
             return Err(bind_err("function body cannot lower to pure CertNode DAG"));
         };
-        let _ = TAG_APPLY_BASE
-            .checked_add(fid.0)
-            .map(|tag| op_sigs.insert(tag, (b_dag.param_sorts.clone(), b_dag.result_sort)));
+        if let Some(tag) = TAG_APPLY_BASE.checked_add(fid.0) {
+            op_sigs.insert(tag, (b_dag.param_sorts.clone(), b_dag.result_sort));
+        }
         lowered.push((fid, b_dag, a_dag));
     }
     Ok((lowered, op_sigs))
@@ -423,16 +411,7 @@ pub(crate) fn verify_module_cert_binding(
     before_module: &ZirModule,
     after_module: &ZirModule,
 ) -> Result<EGraphVerifyReport, EGraphVerifyError> {
-    if before_module.funcs.len() != after_module.funcs.len()
-        || before_module.entry != after_module.entry
-        || before_module.cryptosafe_funcs != after_module.cryptosafe_funcs
-        || before_module.memoized_funcs != after_module.memoized_funcs
-        || before_module.intrinsics != after_module.intrinsics
-        || before_module.cpu_tiers != after_module.cpu_tiers
-        || before_module.tier_variants != after_module.tier_variants
-        || before_module.foreign_imports != after_module.foreign_imports
-        || before_module.c_exports != after_module.c_exports
-    {
+    if !modules_metadata_equal(before_module, after_module) {
         return Err(bind_err("modules differ in functions, entry, or metadata"));
     }
     let Some(cert_flat) = compute_all_flat_ac_digests(&cert.terms) else {
@@ -461,13 +440,13 @@ pub(crate) fn verify_module_cert_binding(
         };
         let is_cs = cs_set.contains(fid);
         let cache_key = (b_dag.param_sorts.as_slice(), root_sort, is_cs);
-        if let Some(cached) = bound_cache.get(&cache_key) {
-            if let Some(rep) = cached {
+        match bound_cache.get(&cache_key) {
+            Some(Some(rep)) => {
                 matched_report = Some(*rep);
                 continue;
-            } else if same {
-                continue;
             }
+            Some(None) if same => continue,
+            _ => {}
         }
         let bound_res = if check_var_sorts_against_params(cert, &b_dag.param_sorts) {
             reverify_cert_bound(cert, policy, &b_dag.param_sorts, &op_sigs, root_sort, is_cs)

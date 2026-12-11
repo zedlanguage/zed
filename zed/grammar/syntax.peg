@@ -185,7 +185,9 @@ InTest        = Reduce 'not'? 'in' Reduce                                       
 Reduce        = Reduce ReduceTail                                                  L2
               | ~Range                                                             L1
 ReduceTail    = '><' Postfix ReducePolicy?                                         L3
-              | 'as' '(' InPattern ')' Suffix*                                     L8
+              | 'as' '(' RemapInPattern ')' 'into' RemapOutTail Suffix*            L8
+              | 'as' RemapInPattern 'into' RemapOutTail Suffix*                    L8
+              | 'as' '(' RemapInPattern ')' Suffix*                                L8
               | 'into' '(' nest(OutPattern) ')' Suffix*                            L8
               | 'with' '{' nest(WithItem % ',' ','?) '}' Suffix*                   L2
               | 'with' FacetCall Suffix*                                           L7
@@ -311,9 +313,14 @@ SignedLit     = '-'? (INT | FLOAT | RAT) | STRING | 'true' | 'false'            
 
 InPattern     = Binder ('->' Binder)*                                              L3
 Binder        = Name | WILD                                                        L3
-OutPattern    = Level ('->' Level)*                                                L8
+RemapInPattern = RemapBinder ('->' RemapBinder)+                                   L8
+RemapBinder   = '(' Binder (',' Binder)+ ','? ')'                                  L8
+              | Binder                                                             L8
+RemapOutTail  = '(' nest(OutPattern) ')'                                           L8
+              | OutPattern                                                         L8
+OutPattern    = Level ('->' Level)+                                                L8
 Level         = SortKey (',' SortKey)+ (',' &')')?                                 L8
-              | ('asc' | 'desc')? JoinTerm ('><' Postfix ReducePolicy?)?           L8
+              | ('asc' | 'desc')? JoinTerm ('><' (Postfix | '+' | '*' | '++' | '&&' | '||') ReducePolicy?)? L8
 SortKey       = ('asc' | 'desc') JoinTerm                                          L8
 JoinTerm      = ~AndJoin                                                           L8
               | KeyTerm ('||' KeyTerm)+                                            L8
@@ -328,6 +335,7 @@ JoinExpr      = And ('||' And)+                                                 
               | Relation '==' Relation                                             L8
               | '(' nest(JoinExpr) ')'                                             L8
 Key           = Name ':' Additive                                                  L8
+              | '(' nest(Key (',' Key)+ ','?) ')'                                  L8
               | WILD | Additive                                                    L8
 KeyOp         = '(' | '[' | '.' | '?.' | '*.' | '::' | '^' | '*' | '/' | 'div' | 'mod' | '+' | '-' | '++'   L8
 

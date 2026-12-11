@@ -14,8 +14,8 @@
 struct Reading { id: Utf8String, t: int, v: int }
 
 // Parses `"id t value"`; uses `t = -1` as a sentinel so malformed lines are filtered out.
-parse(l) = {
-  local w = l.split(" ");
+parse(l: Utf8String) -> Reading = {
+  w = l.split(" ");
   Reading(id: w[0] else #outOfBounds -> "", t: int(w[1] else #outOfBounds -> "") else #invalid -> -1, v: int(w[2] else #outOfBounds -> "") else #invalid -> 0)
 };
 

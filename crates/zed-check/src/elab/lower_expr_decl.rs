@@ -122,6 +122,7 @@ fn register_top_fn_or_method(
     if crate::effects::decl_has_memoized_annot(ctx.ast, ctx.interner, raw_id).is_some() {
         ctx.builder.record_memoized(fid);
     }
+    crate::elab::lower_linalg::record_decl_linalg_tag(ctx, def_id, name, fid, span);
     Ok(Some(fid))
 }
 

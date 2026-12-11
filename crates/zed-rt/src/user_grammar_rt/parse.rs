@@ -1,0 +1,332 @@
+//! Strictly iterative `O(N)` packrat & guarded left-recursive PEG text parser
+//! driver for `ZUG1` user-grammar bytecode.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+
+use super::parse_step::{enter_expr, push_rule_call, resume_frame};
+use super::{
+    RtGrammarOutcome, RtGrammarProgram, RtGrammarSyntaxError, RtGrammarVal, RtRepeatKind,
+    RtRuleKind,
+};
+
+#[derive(Clone, Debug)]
+pub(super) struct MatchRes {
+    pub(super) end: usize,
+    pub(super) val: RtGrammarVal,
+    pub(super) fields: Vec<(u32, RtGrammarVal)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum MemoEntry {
+    Active,
+    Done(Option<MatchRes>),
+}
+
+pub(super) struct ItemResume {
+    pub(super) capture_sym: Option<u32>,
+    pub(super) primary: u32,
+    pub(super) repeat: RtRepeatKind,
+    pub(super) sep: Option<u32>,
+    pub(super) start: usize,
+    pub(super) cur: usize,
+    pub(super) phrase: bool,
+    pub(super) vals: Vec<RtGrammarVal>,
+    pub(super) fields: Vec<(u32, RtGrammarVal)>,
+    pub(super) expecting_sep: bool,
+    pub(super) pre_sep_pos: usize,
+}
+
+impl ItemResume {
+    pub(super) fn new(
+        capture_sym: Option<u32>,
+        primary: u32,
+        repeat: RtRepeatKind,
+        sep: Option<u32>,
+        start: usize,
+        phrase: bool,
+    ) -> Self {
+        Self {
+            capture_sym,
+            primary,
+            repeat,
+            sep,
+            start,
+            cur: start,
+            phrase,
+            vals: Vec::new(),
+            fields: Vec::new(),
+            expecting_sep: false,
+            pre_sep_pos: start,
+        }
+    }
+
+    pub(super) fn finish_with_end(self, input: &str, end: usize) -> MatchRes {
+        let is_list = self.capture_sym.is_some()
+            && matches!(
+                self.repeat,
+                RtRepeatKind::ZeroOrMore | RtRepeatKind::OneOrMore
+            );
+        let val = if is_list {
+            RtGrammarVal::List(self.vals)
+        } else {
+            RtGrammarVal::Str(input.get(self.start..end).unwrap_or("").to_owned())
+        };
+        let fields = self
+            .capture_sym
+            .map_or(self.fields, |sym| vec![(sym, val.clone())]);
+        MatchRes { end, val, fields }
+    }
+}
+
+pub(super) enum Frame<'a> {
+    Rule {
+        rule_idx: u32,
+        start: usize,
+        prev_phrase: bool,
+        is_lr: bool,
+        lr_best: Option<MatchRes>,
+        lr_seeded: bool,
+    },
+    Seq {
+        children: &'a [u32],
+        idx: usize,
+        start: usize,
+        phrase: bool,
+        fields: Vec<(u32, RtGrammarVal)>,
+    },
+    Choice {
+        children: &'a [u32],
+        idx: usize,
+        start: usize,
+        phrase: bool,
+    },
+    Item(Box<ItemResume>),
+}
+
+pub(super) struct TextParser<'a> {
+    pub(super) prog: &'a RtGrammarProgram,
+    pub(super) input: &'a str,
+    pub(super) bytes: &'a [u8],
+    pub(super) memo: HashMap<(u32, usize), MemoEntry>,
+    pub(super) far_byte: usize,
+    pub(super) far_expected: &'a str,
+}
+
+impl<'a> TextParser<'a> {
+    pub(super) fn skip_ws(&self, mut pos: usize) -> usize {
+        while pos < self.bytes.len() && matches!(self.bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        }
+        pos
+    }
+
+    pub(super) fn note_fail(&mut self, pos: usize, expected: &'a str) {
+        if pos >= self.far_byte {
+            self.far_byte = pos;
+            self.far_expected = expected;
+        }
+    }
+
+    fn run_rule(&mut self, root_rule: u32, start: usize) -> Option<MatchRes> {
+        let mut stack: Vec<Frame<'a>> = Vec::with_capacity(64);
+        let mut phrase = false;
+        let mut cur_res: Option<MatchRes> = None;
+        let mut entering: Option<(u32, usize, bool)> = None;
+        push_rule_call(
+            self,
+            root_rule,
+            start,
+            phrase,
+            &mut stack,
+            &mut entering,
+            &mut cur_res,
+        );
+        let max_steps = self
+            .bytes
+            .len()
+            .saturating_add(1)
+            .saturating_mul(self.prog.exprs.len().max(1))
+            .saturating_mul(32)
+            .max(4096);
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > max_steps {
+                return None;
+            }
+            if let Some((expr_idx, pos, expr_phrase)) = entering.take() {
+                phrase = expr_phrase;
+                enter_expr(
+                    self,
+                    expr_idx,
+                    pos,
+                    phrase,
+                    &mut stack,
+                    &mut entering,
+                    &mut cur_res,
+                );
+                continue;
+            }
+            let Some(frame) = stack.pop() else {
+                return cur_res;
+            };
+            resume_frame(
+                self,
+                frame,
+                &mut phrase,
+                &mut stack,
+                &mut entering,
+                &mut cur_res,
+            );
+        }
+    }
+}
+
+pub(super) fn parse_text_impl(
+    prog: &RtGrammarProgram,
+    rule_idx: u32,
+    input: &str,
+) -> RtGrammarOutcome {
+    let Some(rule) = prog.rules.get(rule_idx as usize) else {
+        return RtGrammarOutcome::Invalid;
+    };
+    let mut p = TextParser {
+        prog,
+        input,
+        bytes: input.as_bytes(),
+        memo: HashMap::new(),
+        far_byte: 0,
+        far_expected: rule.name.as_str(),
+    };
+    let start = if rule.kind == RtRuleKind::StructPhrase {
+        p.skip_ws(0)
+    } else {
+        0
+    };
+    if let Some(m) = p.run_rule(rule_idx, start) {
+        let end = if matches!(rule.kind, RtRuleKind::StructPhrase | RtRuleKind::Union) {
+            p.skip_ws(m.end)
+        } else {
+            m.end
+        };
+        if end == p.bytes.len() {
+            return RtGrammarOutcome::Ok(m.val);
+        }
+        p.note_fail(end, "end of input");
+    }
+    let clamped = p.far_byte.min(input.len());
+    let char_pos = input
+        .get(..clamped)
+        .map_or(clamped, |prefix| prefix.chars().count());
+    RtGrammarOutcome::SyntaxError(RtGrammarSyntaxError {
+        pos: char_pos as i64,
+        expected: p.far_expected.to_owned(),
+    })
+}
+
+pub(super) fn parse_text_recovering_impl(
+    prog: &RtGrammarProgram,
+    rule_idx: u32,
+    input: &str,
+    delim: &str,
+) -> Vec<RtGrammarOutcome> {
+    if delim.is_empty() {
+        return vec![parse_text_impl(prog, rule_idx, input)];
+    }
+    let trimmed = input.strip_suffix(delim).unwrap_or(input);
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    trimmed
+        .split(delim)
+        .map(|rec| parse_text_impl(prog, rule_idx, rec))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::user_grammar_rt::{RtEndian, RtGExpr, RtGrammarMode, RtGrammarRule};
+
+    fn single_rule_prog(exprs: Vec<RtGExpr>, root_expr: u32) -> RtGrammarProgram {
+        RtGrammarProgram {
+            mode: RtGrammarMode::Text,
+            syntax_error_sym: 1,
+            pos_sym: 2,
+            expected_sym: 3,
+            none_sym: 4,
+            rules: vec![RtGrammarRule {
+                name: "R".to_owned(),
+                kind: RtRuleKind::Token,
+                is_lr: false,
+                root_expr,
+                field_syms: Vec::new(),
+            }],
+            exprs,
+            children: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+
+    fn item_expr(primary: u32, repeat: RtRepeatKind, sep: Option<u32>) -> RtGExpr {
+        RtGExpr::Item {
+            capture_sym: None,
+            primary,
+            repeat,
+            sep,
+            endian: RtEndian::None,
+            length_field_sym: None,
+            tagged_field_sym: None,
+            tags_start: 0,
+            tags_len: 0,
+        }
+    }
+
+    #[test]
+    fn zero_width_repeat_sep_and_cyclic_expr_terminate_linearly() {
+        let star_empty = single_rule_prog(
+            vec![
+                RtGExpr::Literal(String::new()),
+                item_expr(0, RtRepeatKind::ZeroOrMore, None),
+            ],
+            1,
+        );
+        assert_eq!(
+            parse_text_impl(&star_empty, 0, ""),
+            RtGrammarOutcome::Ok(RtGrammarVal::Str(String::new()))
+        );
+
+        let plus_empty = single_rule_prog(
+            vec![
+                RtGExpr::Literal(String::new()),
+                item_expr(0, RtRepeatKind::OneOrMore, None),
+            ],
+            1,
+        );
+        assert!(matches!(
+            parse_text_impl(&plus_empty, 0, ""),
+            RtGrammarOutcome::SyntaxError(_)
+        ));
+
+        let empty_sep = single_rule_prog(
+            vec![
+                RtGExpr::Literal("a".to_owned()),
+                RtGExpr::Literal(String::new()),
+                item_expr(0, RtRepeatKind::ZeroOrMore, Some(1)),
+            ],
+            2,
+        );
+        assert_eq!(
+            parse_text_impl(&empty_sep, 0, "a"),
+            RtGrammarOutcome::Ok(RtGrammarVal::Str("a".to_owned()))
+        );
+
+        let cyclic = single_rule_prog(vec![item_expr(0, RtRepeatKind::Once, None)], 0);
+        assert!(matches!(
+            parse_text_impl(&cyclic, 0, "x"),
+            RtGrammarOutcome::SyntaxError(_)
+        ));
+    }
+}

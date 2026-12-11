@@ -327,13 +327,18 @@ pub(crate) fn compute_overload_set_type(
     }
     let all_same_ret = sigs.iter().all(|s| s.ret_ty == sigs[0].ret_ty);
     if all_same_ret || sigs.len() == 1 {
-        let arm_tys: Vec<TypeId> = sigs
-            .iter()
-            .map(|s| {
-                let ps: Vec<TypeId> = s.params.iter().map(|p| p.ty).collect();
-                env.arena.func(ps, s.ret_ty)
-            })
-            .collect();
+        let mut arm_tys: Vec<TypeId> = Vec::with_capacity(sigs.len());
+        for s in &sigs {
+            let ps: Vec<TypeId> = s.params.iter().map(|p| p.ty).collect();
+            arm_tys.push(env.arena.func(ps, s.ret_ty));
+            crate::ufcs_buckets::overload_defaults::push_disjoint_default_prefix_arrows(
+                &mut env.arena,
+                s,
+                &sigs,
+                s.ret_ty,
+                &mut arm_tys,
+            );
+        }
         return env.arena.inter(arm_tys);
     }
 
@@ -353,6 +358,13 @@ pub(crate) fn compute_overload_set_type(
             env.arena.union(rets)
         };
         arm_tys.push(env.arena.func(ps, ret));
+        crate::ufcs_buckets::overload_defaults::push_disjoint_default_prefix_arrows(
+            &mut env.arena,
+            si,
+            &sigs,
+            ret,
+            &mut arm_tys,
+        );
     }
     env.arena.inter(arm_tys)
 }

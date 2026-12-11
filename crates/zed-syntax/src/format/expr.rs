@@ -78,6 +78,7 @@ impl Fmt<'_> {
             Expr::Loop { step_var, body } => self.expand_loop(*step_var, *body, ind),
             Expr::ParBool { op, operands } => self.expand_par_bool(*op, operands, ind),
             Expr::Annotated { annots, expr } => self.expand_annotated_expr(id, annots, *expr, ind),
+            Expr::Remap(r) => self.expand_remap(r, ind),
             Expr::OpFunc(op) => {
                 self.push_char('(');
                 self.push_str(op.as_str());

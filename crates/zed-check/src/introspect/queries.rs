@@ -111,7 +111,9 @@ pub fn classify_double_colon_read(
             Some(DoubleColonCategory::StaticStructure)
         }
         "domain" | "card" | "len" | "u8" | "chars" | "codepoints" | "nfc" | "nfd" | "nfkc"
-        | "nfkd" => Some(DoubleColonCategory::CollectionLevelMeta),
+        | "nfkd" | "keypath" | "keypaths" | "origin" => {
+            Some(DoubleColonCategory::CollectionLevelMeta)
+        }
         other => {
             if registry.get_by_name(other).is_some() || registry.lookup_lang_fact(other).is_some() {
                 Some(DoubleColonCategory::AttachedFact)

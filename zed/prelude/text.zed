@@ -78,3 +78,35 @@ local bytes_to_hex_step(bs: Bytes, i: int[0..], rem: int[0..], acc: Utf8String) 
 // Encodes an arbitrary `Bytes` sequence into a lowercase hexadecimal
 // `Utf8String` of exact length `2 * bs.len` (`""` for empty `Bytes`).
 bytes_to_hex(bs: Bytes) -> Utf8String = bytes_to_hex_step(bs, 0, bs.len, "");
+
+// Escapes a single character for HTML text and attribute safety (`& < > " '`).
+local html_escape_char(ch: Utf8String) -> Utf8String = if ch == "&" {
+    "&amp;"
+} else if ch == "<" {
+    "&lt;"
+} else if ch == ">" {
+    "&gt;"
+} else if ch == "\"" {
+    "&quot;"
+} else if ch == "'" {
+    "&#39;"
+} else {
+    ch
+};
+
+local html_escape_step(s: Utf8String, i: int[0..], rem: int[0..], acc: Utf8String) -> Utf8String =
+    if rem <= 0 {
+        acc
+    } else {
+        html_escape_step(
+            s,
+            i + 1,
+            rem - 1,
+            acc ++ html_escape_char(s.char_at(i) else #outOfBounds -> "")
+        )
+    };
+
+// HTML-escapes the five markup-significant characters (`&`, `<`, `>`, `"`, `'`)
+// to lower untrusted input taint to `#clean` (`design/04-04 §6.1`).
+@sanitizer
+sanitize(s: Utf8String) -> Utf8String = html_escape_step(s, 0, s.len, "");

@@ -114,11 +114,14 @@ pub trait DagSettleHooks {
     /// `true` on convergence or `false` to poison the SCC.
     fn solve_iterable_scc(
         &mut self,
-        _dag: &CompileDag,
-        _members: &[CompileNodeId],
-        _wto: &[WtoElem],
+        dag: &CompileDag,
+        members: &[CompileNodeId],
+        wto: &[WtoElem],
     ) -> bool {
-        true
+        let Some(ordered) = crate::pe_barrier::walk_wto_scc_members(members, wto) else {
+            return false;
+        };
+        ordered.iter().all(|&(node, _)| dag.node(node).is_some())
     }
 }
 

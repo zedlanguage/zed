@@ -9,12 +9,18 @@
 // Output: the rows at t = 0, 1, 2, then the row at t = T.
 main(m: MainArgs) {
   steps = int(m.stdin[0] else (#ioError | #outOfBounds) -> "") else #invalid -> 0;
-  init  = (m.stdin[1] else (#ioError | #outOfBounds) -> "").split(" ").map(s -> int(s) else #invalid -> 0);
+  init  = (m.stdin[1] else (#ioError | #outOfBounds) -> "").split(" ").map(s -> int(s) else #invalid -> 0).orderedValues;
   n     = init::len;
-  u[t in 0..=steps][i in 0..<n] =
-    if t == 0 { init[i] }
-    else if i == 0 || i == n - 1 { u[t - 1][i] }
-    else { u[t - 1][i] + (u[t - 1][i - 1] - 2 * u[t - 1][i] + u[t - 1][i + 1]) div 4 };
-  row(t) = "t=${t}: ${(for i in 0..<n { "${u[t][i]}" }).concat(" ")}";
-  m.stdout <- [row(0), row(1), row(2), row(steps)];
+  out   = if n >= 2 {
+    u[t in 1..=steps][i in 1..<n - 1] =
+      u[t - 1][i] + (u[t - 1][i - 1] - 2 * u[t - 1][i] + u[t - 1][i + 1]) div 4
+      with u[0][i in 0..<n] = init[i] else #outOfBounds -> 0,
+           u[t in 1..=steps][0] = init[0] else #outOfBounds -> 0,
+           u[t in 1..=steps][n - 1] = init[n - 1] else #outOfBounds -> 0;
+    row(t: int) -> Utf8String = "t=${t}: ${(for i in 0..<n { "${u[t][i] else #notFound -> 0}" }).concat(" ")}";
+    [row(0), row(1), row(2), row(steps)]
+  } else {
+    []
+  };
+  m.stdout <- out;
 }

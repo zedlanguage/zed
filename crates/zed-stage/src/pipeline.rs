@@ -10,7 +10,7 @@ pub(crate) mod settle;
 use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::{
     CheckInputs, CheckMode, FnContext, IntrinsicCheckConfig, TypeEnv, TypedUnit,
-    check_struct_defaults, check_top_level_indexed_defs_unit, run_unit_post_checks,
+    check_struct_defaults, run_unit_post_checks,
 };
 use zed_diag::Severity;
 use zed_hash::{FastHashMap, FastHashSet};
@@ -27,15 +27,11 @@ use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable};
 pub use crate::intrinsics_stage::compile_unit_interleaved;
 use crate::pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome};
 use crate::pipeline_pe::bind_and_check_fn_params;
-use crate::rec_effects::{
-    RecEffectsTable, enforce_verified_rec_effects, publish_rec_effects_from_typed,
-};
 use crate::stage_guard::{check_stage_limit_errors, emit_blocked_check_diag};
 use crate::unit_env::{
     check_top_bind_decl, finalize_staged_if_join_blocks, fn_return_ctx, seed_unit_headers,
     verify_fn_return,
 };
-use crate::unit_env_prune::prune_resolved_builtin_method_errors;
 use crate::{StageError, StageLimits};
 
 /// Optional post-check hook invoked after frontend contract checks and before ZIR elaboration.
@@ -43,7 +39,8 @@ pub type PostCheckHook<'a> =
     &'a mut dyn FnMut(&ParseOutput, &ResolvedUnit, &mut TypedUnit, &Interner);
 
 /// Runs the interleaved `Check <-> PE` compilation DAG and residual ZIR builder
-/// over an already-parsed and already-resolved unit with explicit intrinsic config.
+/// over an already-parsed and already-resolved unit with explicit intrinsic and
+/// optional custom taint configuration.
 pub(crate) fn compile_parsed_unit_with_intrinsics(
     parsed: ParseOutput,
     mut resolved: ResolvedUnit,
@@ -51,6 +48,7 @@ pub(crate) fn compile_parsed_unit_with_intrinsics(
     (intrinsic_cfg, limits, settle_production): (IntrinsicCheckConfig, StageLimits, bool),
     interner: &mut Interner,
     post_check_hook: Option<PostCheckHook<'_>>,
+    taint_cfg: Option<&zed_check::taint::TaintConfig>,
 ) -> Result<StagedUnit, StageError> {
     let mut built = build_unit_compile_dag(&parsed.arena, &parsed.top_decls, &resolved, interner);
     let mut active_pure_fns = PureFnTable {
@@ -76,14 +74,10 @@ pub(crate) fn compile_parsed_unit_with_intrinsics(
             &dag_out.pruned_dead_exprs,
         );
     }
-    let mut rec_effects = finalize_unit_effects(
-        &parsed,
-        &mut resolved,
-        source,
-        interner,
-        &dag_out.pruned_dead_exprs,
-        &mut built.dag,
-        &mut typed,
+    let mut rec_effects = settle::finalize_unit_effects(
+        (&parsed, &mut resolved, source, interner),
+        (&dag_out.pruned_dead_exprs, &mut built.dag, &mut typed),
+        taint_cfg,
     );
     if let Some(hook) = post_check_hook {
         hook(&parsed, &resolved, &mut typed, interner);
@@ -118,40 +112,6 @@ pub(crate) fn compile_parsed_unit_with_intrinsics(
     } else {
         Ok(unit)
     }
-}
-
-fn finalize_unit_effects(
-    parsed: &ParseOutput,
-    resolved: &mut ResolvedUnit,
-    source: Option<&str>,
-    interner: &mut Interner,
-    pruned_dead_exprs: &[ExprId],
-    dag: &mut CompileDag,
-    typed: &mut TypedUnit,
-) -> RecEffectsTable {
-    let (ast, decls) = (&parsed.arena, parsed.top_decls.as_slice());
-    zed_check::contracts::check_contracts(typed, ast, decls, resolved, interner, source);
-    check_top_level_indexed_defs_unit(typed, ast, decls, resolved, interner, source);
-    zed_check::ffi::wire::wire_check_unit_ffi(typed, ast, decls, interner);
-    prune_resolved_builtin_method_errors(
-        &parsed.arena,
-        typed,
-        interner,
-        pruned_dead_exprs,
-        resolved,
-    );
-    zed_check::facet_wire::check_typed_unit_facets(typed, ast, decls, resolved, interner);
-    zed_check::theories_wire::check_unit_theories(typed, ast, decls, resolved, interner);
-    let rec_effects = publish_rec_effects_from_typed(
-        &parsed.arena,
-        &parsed.top_decls,
-        resolved,
-        typed,
-        interner,
-        dag,
-    );
-    enforce_verified_rec_effects(typed, &rec_effects, interner);
-    rec_effects
 }
 
 struct InterleavedDagOut {
@@ -201,6 +161,7 @@ fn run_interleaved_dag(
         barrier,
         all_pure_fns: &built.pure_fns,
         active_pure_fns,
+        def_to_decl: &built.def_to_decl,
         arm_parent_if: &built.arm_parent_if,
         if_join_nodes: &built.if_join_nodes,
         guard_prune_subtrees: &built.guard_prune_subtrees,
@@ -254,6 +215,7 @@ pub(crate) struct InterleavedExecutor<'a> {
     pub(crate) barrier: PendingPeBarrier,
     pub(crate) all_pure_fns: &'a PureFnTable,
     pub(crate) active_pure_fns: &'a mut PureFnTable,
+    pub(crate) def_to_decl: &'a FastHashMap<DefId, DeclId>,
     pub(crate) arm_parent_if: &'a FastHashMap<CompileNodeId, ExprId>,
     pub(crate) if_join_nodes: &'a FastHashMap<CompileNodeId, IfJoinInfo>,
     pub(crate) guard_prune_subtrees: &'a FastHashMap<CompileNodeId, Vec<CompileNodeId>>,
@@ -310,6 +272,15 @@ impl DagExecutor for InterleavedExecutor<'_> {
             self.errored_nodes.insert(node_id);
         }
         out
+    }
+
+    fn solve_iterable_scc(
+        &mut self,
+        dag: &CompileDag,
+        members: &[CompileNodeId],
+        wto: &[zed_ds::WtoElem],
+    ) -> bool {
+        settle::solve_sig_iterable_scc(self, dag, members, wto)
     }
 }
 

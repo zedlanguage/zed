@@ -194,11 +194,7 @@ pub(super) fn preserve_module_side_tables(
             rank.version_rank,
         ));
     }
-    out.theta_plans = module.theta_plans.clone();
-    out.frame_plans = module.frame_plans.clone();
-    out.patch_plans = module.patch_plans.clone();
-    out.splice_plans = module.splice_plans.clone();
-    out.stream_plans = module.stream_plans.clone();
+    zed_zir::copy_attached_plans(module, out, &map_live, Some);
     out.intrinsics = module.intrinsics.clone();
     out.cryptosafe_funcs = module.cryptosafe_funcs.clone();
     out.memoized_funcs = module.memoized_funcs.clone();
@@ -206,6 +202,8 @@ pub(super) fn preserve_module_side_tables(
     out.tier_variants = module.tier_variants.clone();
     out.foreign_imports = module.foreign_imports.clone();
     out.c_exports = module.c_exports.clone();
+    out.linalg_tags = module.linalg_tags.clone();
+    out.ad_sites = module.ad_sites.clone();
 }
 
 /// Clones the attached [`DagSchedulePlan`] for a cloned `DagSchedule` node, updating chunk

@@ -26,9 +26,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use zed_driver::{
-    CompileConfig, ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeError,
-    DirtyConeGraph, DirtyConeReplayLog, MAX_STANDALONE_AOT_BYTES, NodeMode, OracleConfig,
-    PackageConfig, ReplayBoundaryMode, WaveBatch, WaveScriptStep, compile_source, format_source,
+    CompileConfig, ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DiagFormat, DirtyConeEngine,
+    DirtyConeError, DirtyConeGraph, DirtyConeReplayLog, MAX_STANDALONE_AOT_BYTES, NodeMode,
+    OracleConfig, PackageConfig, ReplayBoundaryMode, SyntaxMode, WaveBatch, WaveScriptStep,
+    compile_source, compile_source_with_mode, compile_workspace_file, format_source_with_mode,
     load_workspace_from_file, record_waves, replay_waves, verify_compiled_trace_order,
     verify_differential,
 };
@@ -42,7 +43,7 @@ use zed_rt::{
     ReplayFormatVersion, ReplayWaveStamp, RtHeap,
 };
 use zed_span::{FileId, Span};
-use zed_syntax::parse_module;
+use zed_syntax::parse_module_with_mode;
 use zed_verify::{Grade, TraceOrderCert, WaveDelayWitness, verify_trace_order_cert};
 use zed_zir::{
     ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, OrderTag, ParamSpec, PrimOp, StreamEffect,
@@ -129,58 +130,61 @@ fn cell_addr(tag: u64) -> FactAddr {
 
 #[test]
 fn r5_corpus_all_27_disk_inventory_parse_and_idempotent_format() -> TestRes {
+    let mode = SyntaxMode::DotAssign;
     let mut verified_ids: Vec<u32> = Vec::with_capacity(27);
-
-    // 1. All 24 single-unit core corpus fixtures: `.zed` + `.in` + `.out`, 0 parse errors,
-    //    and strict formatter fixed-point idempotency (`fmt(fmt(s)) == fmt(s)`).
     for &(id, stem) in SINGLE_UNIT_CORE_24 {
-        let zed_src = read_fixture(&format!("{stem}.zed"))?;
-        let in_txt = read_fixture(&format!("{stem}.in"))?;
-        let out_txt = read_fixture(&format!("{stem}.out"))?;
+        let (zed_src, in_txt, out_txt) = (
+            read_fixture(&format!("{stem}.zed"))?,
+            read_fixture(&format!("{stem}.in"))?,
+            read_fixture(&format!("{stem}.out"))?,
+        );
         assert!(!zed_src.is_empty() && !in_txt.is_empty() && !out_txt.is_empty());
-
         let mut interner = Interner::new();
-        let parsed = parse_module(FileId(id), &zed_src, &mut interner);
-        assert!(
-            parsed.errors.is_empty(),
-            "parse errors in `{stem}.zed`: {:?}",
-            parsed.errors
-        );
-        let fmt1 = format_source(stem, &zed_src)?;
-        let fmt2 = format_source(stem, &fmt1.formatted)?;
-        assert_eq!(
-            fmt1.formatted, fmt2.formatted,
-            "formatter not idempotent on `{stem}.zed`"
-        );
+        let parsed = parse_module_with_mode(FileId(id), &zed_src, &mut interner, mode);
+        assert!(parsed.errors.is_empty(), "`{stem}`: {:?}", parsed.errors);
+        let fmt1 = format_source_with_mode(stem, &zed_src, mode)?;
+        let fmt2 = format_source_with_mode(stem, &fmt1.formatted, mode)?;
+        assert_eq!(fmt1.formatted, fmt2.formatted, "idempotent `{stem}`");
+        if !matches!(id, 12 | 15 | 16 | 17 | 18 | 23 | 29) {
+            let compiled =
+                compile_source_with_mode(stem, &zed_src, CompileConfig::default(), mode)?;
+            assert!(
+                !compiled.has_errors(),
+                "compile `{stem}`:\n{}",
+                compiled.render_diagnostics(DiagFormat::Plain)
+            );
+        }
         verified_ids.push(id);
     }
-
-    // 2. All 3 multi-unit core corpus packages (`13`, `21`, `31`): manifest discovery,
-    //    unit count, acyclic compile order, zero parse errors, and idempotent formatting.
     for &(id, stem, expected_units) in MULTI_UNIT_CORE_3 {
         let in_txt = read_fixture(&format!("{stem}.in"))?;
         let out_txt = read_fixture(&format!("{stem}.out"))?;
         assert!(!in_txt.is_empty() && !out_txt.is_empty());
-
         let main_path = corpus_dir().join(format!("{stem}/main.zed"));
-        let ws = load_workspace_from_file(&main_path, &PackageConfig::default())?;
-        assert!(ws.package_root.is_some(), "missing zed.manifest in {stem}");
-        assert_eq!(ws.units.len(), expected_units, "unit count mismatch {stem}");
+        let dot_pkg = PackageConfig {
+            syntax_mode: mode,
+            grant_policy: zed_driver::GrantPolicy::DependenciesOnly,
+            ..PackageConfig::default()
+        };
+        let ws = load_workspace_from_file(&main_path, &dot_pkg)?;
+        assert!(ws.package_root.is_some() && ws.units.len() == expected_units);
         assert_eq!(ws.compile_order.len(), expected_units);
         for u in &ws.units {
-            assert!(
-                u.parsed.errors.is_empty(),
-                "parse errors in `{stem}/{}`: {:?}",
-                u.dotted,
-                u.parsed.errors
+            assert!(u.parsed.errors.is_empty(), "`{stem}/{}`", u.dotted);
+            let f1 = format_source_with_mode(&u.dotted, &u.source, mode)?;
+            assert_eq!(
+                f1.formatted,
+                format_source_with_mode(&u.dotted, &f1.formatted, mode)?.formatted
             );
-            let fmt1 = format_source(&u.dotted, &u.source)?;
-            let fmt2 = format_source(&u.dotted, &fmt1.formatted)?;
-            assert_eq!(fmt1.formatted, fmt2.formatted);
         }
+        let cw = compile_workspace_file(&main_path, dot_pkg)?;
+        assert!(
+            !cw.has_errors(),
+            "compile `{stem}`:\n{}",
+            cw.render_diagnostics(DiagFormat::Plain)
+        );
         verified_ids.push(id);
     }
-
     verified_ids.sort_unstable();
     assert_eq!(
         verified_ids,

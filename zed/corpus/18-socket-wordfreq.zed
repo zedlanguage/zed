@@ -10,12 +10,12 @@ sock: Stream(Utf8String);
 
 main(m: MainArgs) {
   msgs = sock.map(l -> {
-    local w = l.split(" ");
+    w = l.split(" ");
     (int(w[0] else #outOfBounds -> "") else #invalid -> -1, w.drop(1))
   }).where(msg -> msg[0] >= 0);
   wins = msgs.window(width: 5, time: msg -> msg[0]);
   m.stdout <- for w -> win in wins {
-    local counts = win.flatMap(msg -> msg[1]).where(x -> x != "").group(x -> x.lower).count;
+    counts = win.flatMap(msg -> msg[1]).where(x -> x != "").group(x -> x.lower).map(g -> g.count);
     "${w}: ${(for x -> n in counts { "${x}=${n}" }).concat(" ")}"
   };
 }

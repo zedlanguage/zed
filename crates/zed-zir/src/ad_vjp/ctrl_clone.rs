@@ -140,15 +140,15 @@ pub(crate) fn collect_direct_helper_callees(
     sorted
 }
 
-/// Clones `orig_rid` verbatim into `dst_rid` using a fresh local `val_map`.
+/// Clones `orig_rid` verbatim into `dst_rid` inheriting outer lexical value mappings.
 pub(crate) fn clone_region_verbatim(
     st: &mut VjpState<'_>,
     orig_rid: RegionId,
     dst_rid: RegionId,
     dst_params: &[ValueId],
+    mut val_map: FastHashMap<ValueId, ValueId>,
 ) -> Result<(), VjpError> {
     let (orig_params, orig_nodes, orig_results) = region_parts(st.src, orig_rid);
-    let mut val_map: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     for (&op, &dp) in orig_params.iter().zip(dst_params.iter()) {
         val_map.insert(op, dp);
     }
@@ -212,7 +212,9 @@ pub(crate) fn clone_node_verbatim(
         NodeKind::Apply { target } => {
             clone_apply_verbatim(st, dst_rid, nid, target, &mapped_in, &out_facts, span)?
         }
-        _ => clone_ctrl_verbatim(st, dst_rid, kind, &mapped_in, &out_facts, first, span),
+        _ => clone_ctrl_verbatim(
+            st, dst_rid, kind, &mapped_in, &out_facts, first, val_map, span,
+        ),
     };
     for (&ov, &dv) in orig_out.iter().zip(dst_outs.iter()) {
         val_map.insert(ov, dv);
@@ -220,6 +222,10 @@ pub(crate) fn clone_node_verbatim(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verbatim compound cloner forwards parent lexical map into child regions"
+)]
 fn clone_ctrl_verbatim(
     st: &mut VjpState<'_>,
     dst_rid: RegionId,
@@ -227,6 +233,7 @@ fn clone_ctrl_verbatim(
     mapped_in: &[ValueId],
     out_facts: &[EdgeFact],
     first: EdgeFact,
+    val_map: &FastHashMap<ValueId, ValueId>,
     span: Span,
 ) -> Vec<ValueId> {
     match kind {
@@ -235,13 +242,13 @@ fn clone_ctrl_verbatim(
             let (&sel, fwd) = mapped_in.split_first().unwrap_or((&ValueId(0), &[]));
             let dst_brs: Vec<RegionId> = orig_brs
                 .into_iter()
-                .map(|b| alloc_verbatim_child(st, b))
+                .map(|b| alloc_verbatim_child(st, b, val_map))
                 .collect();
             st.builder
                 .emit_gamma(dst_rid, sel, fwd, &dst_brs, out_facts, span)
         }
         NodeKind::Theta { body } => {
-            let dst_b = alloc_verbatim_child(st, body);
+            let dst_b = alloc_verbatim_child(st, body, val_map);
             st.builder
                 .emit_theta(dst_rid, dst_b, mapped_in, out_facts, span)
         }
@@ -250,7 +257,7 @@ fn clone_ctrl_verbatim(
             param_count,
             result_count,
         } => {
-            let dst_b = alloc_verbatim_child(st, body);
+            let dst_b = alloc_verbatim_child(st, body, val_map);
             vec![st.builder.emit_lambda(
                 dst_rid,
                 dst_b,
@@ -267,15 +274,15 @@ fn clone_ctrl_verbatim(
             default_arm,
         } => {
             let orig_arms = st.src.else_arms(arms).unwrap_or(&[]).to_vec();
-            let dst_body = alloc_verbatim_child(st, body);
+            let dst_body = alloc_verbatim_child(st, body, val_map);
             let dst_arms: Vec<ElseArm> = orig_arms
                 .into_iter()
                 .map(|a| ElseArm {
                     atom: a.atom,
-                    handler: alloc_verbatim_child(st, a.handler),
+                    handler: alloc_verbatim_child(st, a.handler, val_map),
                 })
                 .collect();
-            let dst_def = default_arm.map(|d| alloc_verbatim_child(st, d));
+            let dst_def = default_arm.map(|d| alloc_verbatim_child(st, d, val_map));
             st.builder.emit_else_handle(
                 dst_rid, dst_body, &dst_arms, dst_def, mapped_in, out_facts, span,
             )
@@ -328,7 +335,11 @@ fn clone_apply_verbatim(
     }
 }
 
-fn alloc_verbatim_child(st: &mut VjpState<'_>, orig_rid: RegionId) -> RegionId {
+fn alloc_verbatim_child(
+    st: &mut VjpState<'_>,
+    orig_rid: RegionId,
+    parent_map: &FastHashMap<ValueId, ValueId>,
+) -> RegionId {
     let orig_reg = st.src.regions.get(orig_rid);
     let kind = orig_reg.map_or(RegionKind::Function, |r| r.kind);
     let orig_params = orig_reg.map(|r| r.params.clone()).unwrap_or_default();
@@ -348,6 +359,7 @@ fn alloc_verbatim_child(st: &mut VjpState<'_>, orig_rid: RegionId) -> RegionId {
         orig_rid,
         dst_rid,
         dst_params,
+        parent_map: parent_map.clone(),
     });
     dst_rid
 }

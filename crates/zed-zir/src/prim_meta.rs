@@ -276,6 +276,15 @@ pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
         | PrimOp::StrBytes
         | PrimOp::CodecApply
         | PrimOp::DbspApply
+        | PrimOp::KeypathShow
+        | PrimOp::KeypathOrigin
+        | PrimOp::KeypathOriginShow
+        | PrimOp::KeypathShard
+        | PrimOp::KeypathEntries
+        | PrimOp::GrammarParse
+        | PrimOp::GrammarSerialize
+        | PrimOp::GrammarParseRecover
+        | PrimOp::StoreOp
         | PrimOp::StrFromBytes
         | PrimOp::CastToInt
         | PrimOp::CastToF64
@@ -302,6 +311,7 @@ pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
         | PrimOp::IsAnyAtom
         | PrimOp::ParFold => true,
         PrimOp::MapGet => slot == 0,
+        PrimOp::RtCompile => slot < 3,
         PrimOp::ArraySet | PrimOp::MapRemove | PrimOp::SetRemove => slot == 1,
         _ => false,
     }

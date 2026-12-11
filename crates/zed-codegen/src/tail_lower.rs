@@ -406,6 +406,7 @@ pub(crate) fn define_top_function<M: Module>(
 ) -> Result<(), CodegenError> {
     if crate::intrinsics_emit::try_define_tier_dispatcher(mctx, meta, fb_ctx)?
         || crate::ffi_call::lower_ssa::try_define_foreign_stub(mctx, meta, fb_ctx)?
+        || crate::linalg::lower_bridge::try_define_linalg_func(mctx, meta, fb_ctx)?
     {
         return Ok(());
     }

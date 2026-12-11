@@ -422,16 +422,36 @@ pub(crate) fn push_display_expr(display: &DisplayExpr, work: &mut Vec<Work>) {
     }
 }
 
-pub(crate) fn push_lambda(params: &[Param], body: ExprId, span: Span, work: &mut Vec<Work>) {
-    work.push(Work::ExitScope);
-    work.push(Work::Expr(body));
-    for p in params.iter().rev() {
-        work.push(Work::BindParam(*p));
+impl WalkCtx<'_> {
+    pub(crate) fn push_lambda_with_pats(
+        &self,
+        expr_id: ExprId,
+        params: &[Param],
+        body: ExprId,
+        span: Span,
+        work: &mut Vec<Work>,
+    ) {
+        work.push(Work::ExitScope);
+        work.push(Work::Expr(body));
+        for (idx, p) in params.iter().enumerate().rev() {
+            let pidx = u32::try_from(idx).unwrap_or(u32::MAX);
+            if let Some(pat_id) = self.arena.expr_param_pat(expr_id, pidx) {
+                work.push(Work::Pat {
+                    id: pat_id,
+                    allow_or_rebind: false,
+                });
+                if let Some(ty) = p.ty {
+                    work.push(Work::Type(ty));
+                }
+            } else {
+                work.push(Work::BindParam(*p));
+            }
+        }
+        work.push(Work::EnterScope {
+            kind: ScopeKind::Lambda,
+            span,
+        });
     }
-    work.push(Work::EnterScope {
-        kind: ScopeKind::Lambda,
-        span,
-    });
 }
 
 pub(crate) fn push_else(expr: ExprId, arms: &[ElseArm], work: &mut Vec<Work>) {

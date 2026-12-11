@@ -13,7 +13,7 @@ use super::def_refs::{
     MSG_STMT_FN_CYCLE, build_sibling_sccs, collect_expr_def_refs_with_defaults,
     expr_has_causal_effect,
 };
-use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
+use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_flow::eval_karg;
 use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
 use crate::elab::{ArgSource, ElabError};
@@ -186,13 +186,11 @@ pub(crate) fn eval_kpun_arg(
 ) -> Result<(), ElabError> {
     match site.and_then(|st| ctx.typed.selected_pun_entry(st)) {
         Some(Some(sel_def)) if !ctx.overload_alias_defs.contains(&sel_def) => {
-            let sym_out = ctx
-                .gen_state
-                .def_rebinds
-                .get(&sel_def)
-                .copied()
-                .unwrap_or_else(|| def_sym(sel_def));
-            vals.push(ctx.arena.alloc_spanned(Term::Var(sym_out), span));
+            let arity = site
+                .and_then(|st| ctx.typed.rec_summary.selected_pun_arities.get(&st).copied())
+                .map(|a| a as usize);
+            let term = crate::elab::lower_overload_val::eta_wrap_kfunc(ctx, sel_def, arity, span)?;
+            vals.push(term);
             Ok(())
         }
         Some(_) => Err(ElabError::UnsupportedExpr {

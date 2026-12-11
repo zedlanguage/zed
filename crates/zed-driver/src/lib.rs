@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod ad_lower;
 mod agent_ast_walk;
 pub mod agent_dev;
 pub mod agent_edit;
@@ -34,6 +35,7 @@ mod codec_eval;
 mod dbsp_eval;
 pub mod ddg_emit;
 mod ddg_emit_rec;
+mod ddg_emit_tier3;
 pub mod diag_bridge;
 pub mod dirty_cone;
 pub mod doc_site;
@@ -59,10 +61,12 @@ pub mod pin_ops_diamond;
 mod pin_ops_diamond_model;
 pub mod pin_workflow;
 pub mod pipeline;
+mod pipeline_aot;
 pub mod port_replay;
 pub mod prelude;
 mod prelude_scan;
 pub mod proof_discharge;
+mod r7_wire_eval;
 pub mod remarks;
 mod replay_host;
 pub mod rpc_split;
@@ -159,7 +163,7 @@ pub use doc_site::{
 };
 pub use format_tree::{
     FormatFileOutcome, FormatFileStatus, FormatTreeReport, discover_zed_files, format_path,
-    format_path_with, format_source_verified,
+    format_path_with, format_source_verified, format_source_verified_with_mode,
 };
 pub use incremental_session::{
     CutoffGranularity, IncrementalSessionConfig, IncrementalUnitInput, IncrementalWaveSummary,
@@ -233,10 +237,20 @@ pub use pin_ops::{
 pub use pin_workflow::pin_workspace;
 pub use pipeline::{
     BuildConfig, BuildOutput, CompileConfig, CompiledUnit, FormatOutput, ReplayOutput, RunConfig,
-    RunOutput, build_aot, compile_source_with_mode, emit_aot_object, format_source,
-    link_aot_object, replay_jit, replay_zir, run_jit, run_jit_recorded, run_zir_jit,
-    run_zir_recorded,
+    RunOutput, build_aot, compile_source_with_mode_and_taint, emit_aot_object, format_source,
+    format_source_with_mode, link_aot_object, replay_jit, replay_zir, run_jit, run_jit_recorded,
+    run_zir_jit, run_zir_recorded,
 };
+
+/// Compiles `source` under an explicit [`SyntaxMode`] (`Legacy` or `DotAssign`).
+pub fn compile_source_with_mode(
+    file_name: &str,
+    source: &str,
+    config: CompileConfig,
+    mode: SyntaxMode,
+) -> Result<CompiledUnit, DriverError> {
+    compile_source_with_mode_and_taint(file_name, source, config, mode, None)
+}
 
 /// Compiles `source` under `file_name` through the interleaved `Check <-> PE`
 /// compilation DAG with zero hidden global state.

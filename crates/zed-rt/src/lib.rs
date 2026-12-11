@@ -30,11 +30,17 @@ pub mod abi_dbsp_state;
 pub mod abi_dbsp_wave;
 pub mod abi_dbsp_word;
 pub mod abi_fuel;
+pub mod abi_gen;
+pub mod abi_gen_patch;
+mod abi_gen_patch_map;
+pub mod abi_gen_wave;
+pub mod abi_keypath;
 pub mod abi_maps;
 pub mod abi_memo;
 mod abi_memo_par;
 pub mod abi_objects;
 pub mod abi_par_fold;
+pub mod abi_persist_store;
 pub mod abi_ports;
 pub mod abi_ports_ext;
 pub mod abi_ports_net;
@@ -46,8 +52,10 @@ pub mod abi_resource;
 mod abi_resource_table;
 pub mod abi_rpc_split;
 pub mod abi_rpc_transport;
+pub mod abi_rt_compile;
 pub mod abi_str;
 pub mod abi_tls;
+pub mod abi_user_grammar;
 pub mod bytes;
 pub mod cancel_group;
 pub mod cancel_group_abi;
@@ -103,6 +111,8 @@ mod iter_drop_raw;
 mod iter_drop_resources;
 mod iter_drop_retire;
 pub mod join;
+mod keypath_fmt;
+mod keypath_shard;
 pub mod limits;
 pub mod memo;
 pub mod objects;
@@ -139,6 +149,7 @@ mod patch_seq_apply;
 mod patch_seq_plan;
 mod patch_vec;
 pub mod persist_store;
+pub mod persist_store_host;
 pub mod pmap;
 mod pmap_balance;
 mod pmap_ops;
@@ -180,6 +191,7 @@ pub mod rope;
 mod rope_balance;
 mod rope_ops;
 mod rope_text;
+pub mod rt_compile_hook;
 pub mod rt_state_ext;
 pub mod seq;
 mod seq_bounds;
@@ -198,6 +210,7 @@ mod store_schema;
 mod store_txn;
 pub mod tls_chain;
 pub mod tls_tcp;
+pub mod user_grammar_rt;
 pub mod vfs;
 pub mod wavefront;
 mod wavefront_grid;
@@ -348,6 +361,10 @@ pub use patch::{
     patch_pam_tree, patch_pam_tree_budgeted, patch_pam_tree_by_budgeted, patch_pmap_owned,
     patch_pvec_owned, splice_pvec_owned,
 };
+pub use persist_store_host::{
+    PersistOpCode, PersistStoreRegistry, RtStoreVal, StoreAtomKind, StoreSymTable, ZST1_MAGIC,
+    parse_migration_plan_spec, parse_versioned_schema_spec,
+};
 pub use pmu_port::{
     MAX_OPEN_PMU_HANDLES, PmuError, PmuReading, PmuRegistry, ScriptedPmuPlan, ScriptedPmuStep,
     map_linux_read_error, validate_pmu_reading,
@@ -382,6 +399,7 @@ pub use resource::{
     ResourceAccessError, ResourceDropQueueStats, ResourceEvent, ResourceEventKind,
     ResourceHookMeta, ResourceRegistry, ResourceSpec, ResourceTracker, drop_queue_stats,
 };
+pub use rt_compile_hook::{RtCompileHookResult, RtCompileHost};
 pub use seq::{
     OrderTag, Seq, SeqChunk, SeqError, SeqIter, SeqRevIter, SortStrategy, decide_sort_strategy,
 };
@@ -407,12 +425,21 @@ pub use tls_tcp::{
     hkdf_expand_label, hkdf_extract, hmac_sha256, poly1305_mac, tls_record_nonce, wipe_bytes,
     x25519, x25519_public_key,
 };
+pub use user_grammar_rt::{
+    RtCharClass, RtEndian, RtGExpr, RtGrammarMode, RtGrammarOutcome, RtGrammarProgram,
+    RtGrammarRule, RtGrammarSyntaxError, RtGrammarVal, RtRepeatKind, RtRuleKind, RtScalarType,
+    ZUG1_MAGIC, decode_zug1, parse_bytes as rt_grammar_parse_bytes,
+    parse_text as rt_grammar_parse_text, parse_text_recovering as rt_grammar_parse_text_recovering,
+    serialize_bytes as rt_grammar_serialize_bytes, serialize_text as rt_grammar_serialize_text,
+};
 pub use wavefront::{
-    CellOutcome, DpDep2D, PAR_CELL_THRESHOLD, SkewSchedule2D, Stencil2DConfig, StencilDep1D,
-    StencilHalo1D, StencilRing1D, UnswitchedRegions1D, UnswitchedRegions2D, WavefrontError,
+    CellOutcome, DpDep2D, HyperplanePlan, HyperplaneSchedule, HyperplaneWorkspace,
+    PAR_CELL_THRESHOLD, SkewSchedule2D, Stencil2DConfig, StencilDep1D, StencilHalo1D,
+    StencilRing1D, UnswitchedRegions1D, UnswitchedRegions2D, WavefrontError,
     edit_distance_memo_pull, edit_distance_wavefront, par_patch_pvec_owned, par_seq_update,
-    par_stencil_1d_step_unswitched, plan_wavefront_skew_2d, tile_middle_unswitch_boundaries,
-    tile_middle_unswitch_boundaries_2d, validate_stencil_deps_1d, wavefront_grid_step,
+    par_stencil_1d_step_unswitched, plan_wavefront_hyperplane, plan_wavefront_skew_2d,
+    tile_middle_unswitch_boundaries, tile_middle_unswitch_boundaries_2d, validate_stencil_deps_1d,
+    wavefront_grid_step, wavefront_grid_step_general, wavefront_hyperplane_step,
     wavefront_stencil_2d_step,
 };
 pub use word::{CANON_NAN_BITS, Word, builtin_atom, tag};
@@ -454,6 +481,7 @@ impl Scheduler for SerialScheduler {
         (fa(), fb())
     }
 }
+pub use crate::abi_gen_wave::WavefrontCellCb;
 
 #[cfg(test)]
 extern crate self as zed_rt;
@@ -461,3 +489,6 @@ extern crate self as zed_rt;
 #[cfg(test)]
 #[path = "../tests/cov_unit/mod.rs"]
 mod wave1b_cov_unit;
+
+#[cfg(test)]
+mod wave2_cov_tests;

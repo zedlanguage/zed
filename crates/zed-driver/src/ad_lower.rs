@@ -1,0 +1,356 @@
+//! Layer-4 driver lowering for pending symbolic (`diff`, `simplify`, `expand`)
+//! and higher-order (`hvp`) AD sites plus Griewank–Walther Revolve checkpoint
+//! schedule verification (`R6-02b`).
+
+#![forbid(unsafe_code)]
+
+use zed_intern::{Interner, SymId};
+use zed_opt::ad_opt::{HvpConfig, hvp_function, plan_revolve, simulate_revolve_plan};
+use zed_opt::symbolic::{
+    AlgebraLaws, SymArena, WorkBudget, derivative, expand, from_zir_region_with_math, simplify,
+    to_zir_region_with_math,
+};
+use zed_stage::StagedUnit;
+use zed_zir::{
+    FuncId, JvpConfig, JvpKinkPolicy, JvpMathCatalog, JvpMathOp, JvpMode, ModuleRcPlan, VjpConfig,
+    VjpTapePolicy, ZirAdKind, ZirAdSite, ZirModule, ad_helper_sym_seed, apply_alias_facts,
+    compact_module_funcs, extract_func_subgraph, gradient_function, jvp_function, plan_module_rc,
+    splice_func_no_compact_seeded, validate_module, verify_rc_balance, vjp_function,
+};
+
+use crate::{DriverError, rt_err};
+
+#[derive(Clone, Copy)]
+enum SymSiteKind {
+    Diff,
+    Simplify,
+    Expand,
+}
+
+#[derive(Clone, Copy)]
+enum DeferredAdKind {
+    Jvp,
+    Vjp,
+    Grad,
+}
+
+/// Completes all pending Layer-4 symbolic/HVP AD sites across both
+/// `elaborated.module` (Pre-PE) and `residual.residual_module` (Post-PE),
+/// validates any configured Revolve checkpoint schedules, re-verifies Perceus
+/// RC balance, and refreshes `elaborated.kernel` from the finalized ZIR.
+pub(crate) fn lower_staged_ad_sites(
+    staged: &mut StagedUnit,
+    interner: &Interner,
+) -> Result<(), DriverError> {
+    let Some(elab) = staged.elaborated.as_mut() else {
+        return Ok(());
+    };
+    if elab.module.ad_sites.is_empty() {
+        return Ok(());
+    }
+    verify_revolve_schedules(&elab.module.ad_sites)?;
+
+    let mut lowered_elab = false;
+    if elab.module.has_pending_ad_sites() {
+        lower_pending_sites_in_module(&mut elab.module, interner)?;
+        elab.rc_plan = revalidate_and_plan_rc(&mut elab.module)?;
+        elab.kernel =
+            zed_check::elab::zir_module_to_kernel_oracle(&elab.module, interner).map_err(rt_err)?;
+        lowered_elab = true;
+    }
+
+    if let Some(res) = staged.residual.as_mut()
+        && (res.residual_module.has_pending_ad_sites() || lowered_elab)
+    {
+        if res.residual_module.has_pending_ad_sites() {
+            lower_pending_sites_in_module(&mut res.residual_module, interner)?;
+        }
+        res.residual_rc_plan = revalidate_and_plan_rc(&mut res.residual_module)?;
+    }
+    Ok(())
+}
+
+fn verify_revolve_schedules(sites: &[ZirAdSite]) -> Result<(), DriverError> {
+    for site in sites {
+        if let (Some(slots), Some(steps)) = (site.checkpoints, site.steps) {
+            let plan = plan_revolve(steps, slots.max(1)).map_err(rt_err)?;
+            let sim = simulate_revolve_plan(&plan).map_err(rt_err)?;
+            if !sim.exact_reverse_order || sim.peak_live_slots > plan.max_slots {
+                return Err(rt_err("Revolve checkpoint simulation invariant violated"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn math_catalog_roots(catalog: &JvpMathCatalog) -> Vec<FuncId> {
+    [
+        JvpMathOp::Sin,
+        JvpMathOp::Cos,
+        JvpMathOp::Tan,
+        JvpMathOp::Exp,
+        JvpMathOp::Log,
+        JvpMathOp::Sqrt,
+        JvpMathOp::Fma,
+    ]
+    .into_iter()
+    .filter_map(|op| catalog.lookup_op(op))
+    .collect()
+}
+
+fn lower_pending_sites_in_module(
+    module: &mut ZirModule,
+    interner: &Interner,
+) -> Result<(), DriverError> {
+    let math_full = JvpMathCatalog::from_module(module, interner);
+    let math_roots = math_catalog_roots(&math_full);
+    let mut helper_sym = ad_helper_sym_seed(module);
+    let site_count = module.ad_sites.len();
+    let mut spliced_any = false;
+    for idx in 0..site_count {
+        let site = module.ad_sites[idx].clone();
+        if site.lowered {
+            continue;
+        }
+        match site.kind {
+            ZirAdKind::SymDiff => {
+                lower_symbolic_site(module, site, SymSiteKind::Diff, &math_full, &mut helper_sym)
+            }
+            ZirAdKind::SymSimplify => lower_symbolic_site(
+                module,
+                site,
+                SymSiteKind::Simplify,
+                &math_full,
+                &mut helper_sym,
+            ),
+            ZirAdKind::SymExpand => lower_symbolic_site(
+                module,
+                site,
+                SymSiteKind::Expand,
+                &math_full,
+                &mut helper_sym,
+            ),
+            ZirAdKind::Hvp => lower_hvp_site(module, site, &math_roots, interner, &mut helper_sym),
+            ZirAdKind::Jvp => lower_deferred_first_order_site(
+                module,
+                site,
+                DeferredAdKind::Jvp,
+                &math_roots,
+                interner,
+                &mut helper_sym,
+            ),
+            ZirAdKind::Vjp => lower_deferred_first_order_site(
+                module,
+                site,
+                DeferredAdKind::Vjp,
+                &math_roots,
+                interner,
+                &mut helper_sym,
+            ),
+            ZirAdKind::Grad => lower_deferred_first_order_site(
+                module,
+                site,
+                DeferredAdKind::Grad,
+                &math_roots,
+                interner,
+                &mut helper_sym,
+            ),
+        }?;
+        spliced_any = true;
+        module.ad_sites[idx].lowered = true;
+    }
+    if spliced_any {
+        compact_module_funcs(module).map_err(rt_err)?;
+    }
+    Ok(())
+}
+
+fn lower_symbolic_site(
+    module: &mut ZirModule,
+    site: ZirAdSite,
+    sym_kind: SymSiteKind,
+    math: &JvpMathCatalog,
+    helper_sym: &mut u32,
+) -> Result<(), DriverError> {
+    let Some(fdef) = module.funcs.get(site.primal_func).copied() else {
+        return Err(rt_err("symbolic AD primal function out of bounds"));
+    };
+    let mut arena = SymArena::new();
+    let bundle = from_zir_region_with_math(module, fdef.body, &mut arena, math).map_err(rt_err)?;
+    let laws = if site.use_reals {
+        AlgebraLaws::Reals
+    } else {
+        AlgebraLaws::StrictIeee
+    };
+    let root_expr = match sym_kind {
+        SymSiteKind::Diff => {
+            let axis = u32::try_from(site.axis).unwrap_or(0);
+            let d = derivative(&mut arena, bundle.expr, axis, laws, WorkBudget::DEFAULT)
+                .map_err(rt_err)?;
+            if !arena.contains_float(d.expr) || laws == AlgebraLaws::Reals {
+                simplify(
+                    &mut arena,
+                    d.expr,
+                    &bundle.assumptions,
+                    laws,
+                    WorkBudget::DEFAULT,
+                )
+                .map_or(d.expr, |s| s.expr)
+            } else {
+                d.expr
+            }
+        }
+        SymSiteKind::Simplify => {
+            simplify(
+                &mut arena,
+                bundle.expr,
+                &bundle.assumptions,
+                laws,
+                WorkBudget::DEFAULT,
+            )
+            .map_err(rt_err)?
+            .expr
+        }
+        SymSiteKind::Expand => {
+            expand(&mut arena, bundle.expr, laws, WorkBudget::DEFAULT)
+                .map_err(rt_err)?
+                .1
+                .expr
+        }
+    };
+    let Some(dst_def) = module.funcs.get(site.func).copied() else {
+        return Err(rt_err("symbolic AD target function out of bounds"));
+    };
+    let (sym_mod, extern_map) = to_zir_region_with_math(
+        &arena,
+        root_expr,
+        &bundle.assumptions,
+        dst_def.name,
+        dst_def.span,
+        math,
+    )
+    .map_err(rt_err)?;
+    splice_func_no_compact_seeded(
+        module,
+        site.func,
+        &sym_mod,
+        FuncId(0),
+        &extern_map,
+        helper_sym,
+    )
+    .map_err(rt_err)
+}
+
+fn lower_hvp_site(
+    module: &mut ZirModule,
+    site: ZirAdSite,
+    math_roots: &[FuncId],
+    interner: &Interner,
+    helper_sym: &mut u32,
+) -> Result<(), DriverError> {
+    let (sub_mod, sub_root) =
+        extract_func_subgraph(module, site.primal_func, math_roots).map_err(rt_err)?;
+    let math = JvpMathCatalog::from_module(&sub_mod, interner);
+    let nd_sym = interner.get("notDifferentiable").unwrap_or(SymId(0));
+    let mut cfg = if site.use_reals {
+        HvpConfig::reals(nd_sym)
+    } else {
+        HvpConfig::strict_ieee(nd_sym)
+    }
+    .with_math(math)
+    .with_ad_opt(true)
+    .with_return_grad_and_hvp(false);
+    if site.kinks_zero {
+        cfg.vjp.kink_policy = JvpKinkPolicy::ZeroSubgradient;
+    }
+    if let Some(slots) = site.checkpoints {
+        cfg = cfg.with_tape_policy(VjpTapePolicy::Checkpointed {
+            max_slots: slots.max(1),
+            step_hint: site.steps,
+        });
+    }
+    let res = hvp_function(&sub_mod, sub_root, &cfg).map_err(rt_err)?;
+    splice_func_no_compact_seeded(
+        module,
+        site.func,
+        &res.module,
+        res.hvp_func,
+        &[],
+        helper_sym,
+    )
+    .map_err(rt_err)
+}
+
+fn lower_deferred_first_order_site(
+    module: &mut ZirModule,
+    site: ZirAdSite,
+    ad_kind: DeferredAdKind,
+    math_roots: &[FuncId],
+    interner: &Interner,
+    helper_sym: &mut u32,
+) -> Result<(), DriverError> {
+    let (sub_mod, sub_root) =
+        extract_func_subgraph(module, site.primal_func, math_roots).map_err(rt_err)?;
+    let math = JvpMathCatalog::from_module(&sub_mod, interner);
+    let mode = if site.use_reals {
+        JvpMode::Reals
+    } else {
+        JvpMode::StrictIeee
+    };
+    let nd_sym = interner.get("notDifferentiable").unwrap_or(SymId(0));
+    let kink_policy = if site.kinks_zero {
+        JvpKinkPolicy::ZeroSubgradient
+    } else {
+        JvpKinkPolicy::NotDifferentiableAtom(nd_sym)
+    };
+    match ad_kind {
+        DeferredAdKind::Jvp => {
+            let cfg = JvpConfig {
+                mode,
+                kink_policy,
+                math,
+            };
+            let res = jvp_function(&sub_mod, sub_root, &cfg).map_err(rt_err)?;
+            let root = res.jvp_func_of(sub_root).unwrap_or(FuncId(0));
+            splice_func_no_compact_seeded(module, site.func, &res.module, root, &[], helper_sym)
+                .map_err(rt_err)
+        }
+        DeferredAdKind::Vjp | DeferredAdKind::Grad => {
+            let tape_policy = match site.checkpoints {
+                Some(slots) => VjpTapePolicy::Checkpointed {
+                    max_slots: slots.max(1),
+                    step_hint: site.steps,
+                },
+                None => VjpTapePolicy::LinearTape,
+            };
+            let cfg = VjpConfig {
+                mode,
+                kink_policy,
+                math,
+                tape_policy,
+                tape_budget_bytes: 64 * 1024,
+            };
+            let raw = if matches!(ad_kind, DeferredAdKind::Grad) {
+                gradient_function(&sub_mod, sub_root, &cfg)
+            } else {
+                vjp_function(&sub_mod, sub_root, &cfg)
+            };
+            let res = raw.map_err(rt_err)?;
+            let root = res.vjp_func_of(sub_root).unwrap_or(FuncId(0));
+            splice_func_no_compact_seeded(module, site.func, &res.module, root, &[], helper_sym)
+                .map_err(rt_err)
+        }
+    }
+}
+
+fn revalidate_and_plan_rc(module: &mut ZirModule) -> Result<ModuleRcPlan, DriverError> {
+    validate_module(module).map_err(rt_err)?;
+    let rc_plan = plan_module_rc(module).map_err(rt_err)?;
+    apply_alias_facts(module, &rc_plan);
+    verify_rc_balance(module, &rc_plan).map_err(rt_err)?;
+    Ok(rc_plan)
+}
+
+#[cfg(test)]
+#[path = "ad_lower_tests.rs"]
+mod tests;

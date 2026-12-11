@@ -305,8 +305,19 @@ impl WalkCtx<'_> {
         if let Some(rt) = ret_ty {
             work.push(Work::Type(rt));
         }
-        for p in params.iter().rev() {
-            work.push(Work::BindParam(*p));
+        for (idx, p) in params.iter().enumerate().rev() {
+            let pidx = u32::try_from(idx).unwrap_or(u32::MAX);
+            if let Some(pat_id) = self.arena.decl_param_pat(decl_id, pidx) {
+                work.push(Work::Pat {
+                    id: pat_id,
+                    allow_or_rebind: false,
+                });
+                if let Some(ty) = p.ty {
+                    work.push(Work::Type(ty));
+                }
+            } else {
+                work.push(Work::BindParam(*p));
+            }
         }
         work.push(Work::EnterScope { kind, span });
         if let Some(def_id) = owner_def {

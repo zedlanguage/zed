@@ -4,6 +4,6 @@
 // groups wrongly, or if the push into stdout loses the key order.
 main(m: MainArgs) {
   words  = m.stdin.concat(" ").split(" ").where(w -> w != "");   // empty pieces from runs of spaces dropped
-  counts = words.group(w -> w.lower).count;                    // Lower ->? int
+  counts = words.group(w -> w.lower).map(g -> g.count);          // Lower ->? int
   m.stdout <- for w -> n in counts { "${w} ${n}" };
 }

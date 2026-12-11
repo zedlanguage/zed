@@ -11,7 +11,7 @@ use zed_types::{TypeArena, TypeId, TypeNode, format_type, is_subtype};
 use super::tangent::{DiffClass, classify_differentiability, jvp_curried_type};
 use super::units::{check_jvp_shapes, check_jvp_units};
 use super::{
-    AdCheckError, E_AD_ARITY_MISMATCH, E_AD_IMPURE_CALLEE, E_AD_NON_DIFFERENTIABLE_CALLEE,
+    AdCheckError, AdShape, E_AD_ARITY_MISMATCH, E_AD_IMPURE_CALLEE, E_AD_NON_DIFFERENTIABLE_CALLEE,
     E_AD_NON_DIFFERENTIABLE_TYPE, E_AD_TANGENT_MISMATCH, JvpCheckRequest, JvpTypedCall,
 };
 
@@ -173,7 +173,15 @@ fn check_applied_args(
         .zip(param_tans.iter().zip(tangent_args))
         .enumerate()
     {
-        if !is_subtype(arena, got_p, expected_p).unwrap_or(false) {
+        let p_shape =
+            static_shape_of_type(arena, got_p).or_else(|| static_shape_of_type(arena, expected_p));
+        let t_shape = static_shape_of_type(arena, got_t);
+        if let (Some(x_sh), Some(dx_sh)) = (&p_shape, &t_shape)
+            && x_sh != dx_sh
+        {
+            check_jvp_shapes(&[Some(x_sh.clone())], &[Some(dx_sh.clone())], None, span)?;
+        }
+        if !ad_arg_compatible(arena, got_p, expected_p) {
             return Err(Box::new(DiagDoc::error(
                 E_AD_NON_DIFFERENTIABLE_TYPE,
                 span,
@@ -184,7 +192,7 @@ fn check_applied_args(
                 ),
             )));
         }
-        if !is_subtype(arena, got_t, expected_t).unwrap_or(false) {
+        if !ad_arg_compatible(arena, got_t, expected_t) {
             return Err(Box::new(
                 DiagDoc::error(
                     E_AD_TANGENT_MISMATCH,
@@ -200,6 +208,62 @@ fn check_applied_args(
         }
     }
     Ok(())
+}
+
+fn ad_arg_compatible(arena: &TypeArena, got: TypeId, expected: TypeId) -> bool {
+    if is_subtype(arena, got, expected).unwrap_or(false) {
+        return true;
+    }
+    let (Some((g_sh, g_el)), Some((e_sh, e_el))) = (
+        static_shape_and_elem(arena, got),
+        static_shape_and_elem(arena, expected),
+    ) else {
+        return false;
+    };
+    g_sh == e_sh && is_subtype(arena, g_el, e_el).unwrap_or(false)
+}
+
+fn static_shape_of_type(arena: &TypeArena, ty: TypeId) -> Option<AdShape> {
+    static_shape_and_elem(arena, ty).map(|(sh, _)| sh)
+}
+
+fn static_shape_and_elem(arena: &TypeArena, mut ty: TypeId) -> Option<(AdShape, TypeId)> {
+    let mut dims = Vec::new();
+    for _ in 0..32 {
+        match arena.get(ty)? {
+            TypeNode::Array {
+                elem,
+                len: Some(dom),
+            } => {
+                let n = dom
+                    .interval()
+                    .as_singleton()
+                    .and_then(|v| v.to_i64())
+                    .and_then(|v| usize::try_from(v).ok())?;
+                dims.push(n);
+                ty = *elem;
+            }
+            TypeNode::Morphism {
+                guarantee,
+                permission,
+                val,
+                finite: true,
+            } if guarantee == permission => {
+                let Some(TypeNode::Int(dom)) = arena.get(*guarantee) else {
+                    break;
+                };
+                let n = dom
+                    .interval()
+                    .width()
+                    .and_then(|v| v.to_i64())
+                    .and_then(|v| usize::try_from(v).ok())?;
+                dims.push(n);
+                ty = *val;
+            }
+            _ => break,
+        }
+    }
+    (!dims.is_empty()).then_some((AdShape::new(dims), ty))
 }
 
 fn ad_err_to_diag(

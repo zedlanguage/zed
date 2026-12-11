@@ -10,27 +10,30 @@ use std::path::Path;
 
 use zed_intern::Interner;
 use zed_span::FileId;
+use zed_syntax::SyntaxMode;
 use zed_syntax::ast::{Decl, Expr, Pat, SortDir};
-use zed_syntax::format::{format_expr, format_module, format_pat, format_stmt, format_type};
-use zed_syntax::parser::{parse_expr, parse_module, parse_pat, parse_type};
+use zed_syntax::format::{
+    format_expr, format_module_with_mode, format_pat, format_stmt, format_type,
+};
+use zed_syntax::parser::{parse_expr, parse_module, parse_module_with_mode, parse_pat, parse_type};
 
 use eq_decl::decl_eq;
 use eq_expr::expr_eq;
 use eq_ty_pat::{pat_eq, ty_eq};
 
-fn assert_module_roundtrip(src: &str) {
+fn assert_module_roundtrip_with_mode(src: &str, mode: SyntaxMode) {
     let mut interner = Interner::new();
-    let out1 = parse_module(FileId(0), src, &mut interner);
+    let out1 = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(
         out1.errors.is_empty(),
-        "parse1 errors for:\n{src}\n{:?}",
+        "parse1 ({mode:?}) errors for:\n{src}\n{:?}",
         out1.errors
     );
-    let formatted = format_module(&out1.arena, &interner, &out1.top_decls);
-    let out2 = parse_module(FileId(1), &formatted, &mut interner);
+    let formatted = format_module_with_mode(&out1.arena, &interner, &out1.top_decls, mode);
+    let out2 = parse_module_with_mode(FileId(1), &formatted, &mut interner, mode);
     assert!(
         out2.errors.is_empty(),
-        "parse2 errors for formatted:\n{formatted}\n{:?}",
+        "parse2 ({mode:?}) errors for formatted:\n{formatted}\n{:?}",
         out2.errors
     );
     assert_eq!(out1.top_decls.len(), out2.top_decls.len());
@@ -40,8 +43,12 @@ fn assert_module_roundtrip(src: &str) {
             "AST mismatch!\nORIG:\n{src}\nFMT:\n{formatted}"
         );
     }
-    let formatted2 = format_module(&out2.arena, &interner, &out2.top_decls);
+    let formatted2 = format_module_with_mode(&out2.arena, &interner, &out2.top_decls, mode);
     assert_eq!(formatted, formatted2, "formatter is not idempotent!");
+}
+
+fn assert_module_roundtrip(src: &str) {
+    assert_module_roundtrip_with_mode(src, SyntaxMode::Legacy);
 }
 
 #[test]
@@ -325,7 +332,7 @@ r1_showcase(xs: [int], ys: [int]) {
         "21-stats-module/stats.zed",
     ] {
         let src = fs::read_to_string(corpus_dir.join(rel)).unwrap();
-        assert_module_roundtrip(&src);
+        assert_module_roundtrip_with_mode(&src, SyntaxMode::DotAssign);
     }
 }
 
@@ -474,7 +481,7 @@ run(es: [int]) = es.sort(desc e -> e, asc e -> -e).map(((a, b)) -> a * b);
             .expect("corpus entry exists");
         for path in entry.layout.all_source_files() {
             let src = fs::read_to_string(path).expect("read corpus source");
-            assert_module_roundtrip(&src);
+            assert_module_roundtrip_with_mode(&src, SyntaxMode::DotAssign);
             checked_files += 1;
         }
     }
@@ -537,7 +544,7 @@ f(xs: [int] with bound(16)) -> int with taint(#clean) {
         let read_res = fs::read_to_string(corpus_dir.join(rel));
         assert!(read_res.is_ok(), "failed to read {rel}: {read_res:?}");
         if let Ok(src) = read_res {
-            assert_module_roundtrip(&src);
+            assert_module_roundtrip_with_mode(&src, SyntaxMode::DotAssign);
         }
     }
 }

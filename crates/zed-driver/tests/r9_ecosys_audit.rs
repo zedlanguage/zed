@@ -43,8 +43,8 @@ use zed_check::{
     plan_adjacent_write_coalescing,
 };
 use zed_driver::{
-    MAX_STANDALONE_AOT_BYTES, OracleConfig, compute_package_bytes_digest, format_source,
-    verify_differential,
+    MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode, compute_package_bytes_digest,
+    format_source_with_mode, verify_differential,
 };
 use zed_hash::FastHashSet;
 use zed_intern::Interner;
@@ -64,9 +64,9 @@ use zed_rt::{
     WriteIdempotencyPolicy,
 };
 use zed_span::{BytePos, FileId, Span};
-use zed_syntax::ast_eq::check_modules_structurally_equal;
+use zed_syntax::ast_eq::check_modules_structurally_equal_with_mode;
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, load_corpus};
-use zed_syntax::parse_module;
+use zed_syntax::{parse_module, parse_module_with_mode};
 
 const EXPECTED_CORE_MODS: &str = "core/brand sys/cli codec/base text/diag core/ds sys/fs algo/graph core/hash core/intern text/log math/num sys/parallel sys/proc text/text";
 const EXPECTED_PUSHDOWN_MODS: &str = "algo/incremental algo/peg algo/fixpoint algo/egraph math/tensor_ad sys/cache algo/diff_patch proto/json_rpc";
@@ -624,19 +624,22 @@ fn collect_live_corpus_and_pushdown() -> Result<LiveCorpusPushdown, Box<dyn std:
         for (idx, path) in files.iter().enumerate() {
             let src = fs::read_to_string(path)?;
             let name = path.to_string_lossy();
+            let mode = SyntaxMode::DotAssign;
             let mut interner = Interner::new();
-            let parsed = parse_module(FileId(idx as u32), &src, &mut interner);
-            let f1 = format_source(&name, &src)?;
-            let f2 = format_source(&name, &f1.formatted)?;
+            let parsed = parse_module_with_mode(FileId(idx as u32), &src, &mut interner, mode);
+            let f1 = format_source_with_mode(&name, &src, mode)?;
+            let f2 = format_source_with_mode(&name, &f1.formatted, mode)?;
             let mut re_interner = Interner::new();
-            let reparsed = parse_module(FileId(idx as u32), &f1.formatted, &mut re_interner);
-            let ast_ok = check_modules_structurally_equal(
+            let reparsed =
+                parse_module_with_mode(FileId(idx as u32), &f1.formatted, &mut re_interner, mode);
+            let ast_ok = check_modules_structurally_equal_with_mode(
                 &parsed.arena,
                 &interner,
                 &parsed.top_decls,
                 &reparsed.arena,
                 &re_interner,
                 &reparsed.top_decls,
+                mode,
             )
             .is_ok();
             if !parsed.errors.is_empty()

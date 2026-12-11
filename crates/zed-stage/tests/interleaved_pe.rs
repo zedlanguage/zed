@@ -416,7 +416,7 @@ maybe_one(b: bool) = if b { stderr <- \"1\"; };
             .any(|t| *t == StageTag::StaticConst(ConstVal::Int(Int::from(42))))
     );
 
-    let elab_err_src = "mk(x: int) -> Utf8String = show(x);\n";
+    let elab_err_src = "mk(x: f64) -> int = round(x);\n";
     let err = compile_unit_interleaved(
         FileId(17),
         elab_err_src,

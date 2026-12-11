@@ -80,7 +80,22 @@ pub(crate) fn resolve_call_with_source(
     if let Some(ce) = site.callee_expr
         && let Some(Expr::Atom(tag)) = inputs.ast.expr(ce)
     {
-        return synth_atom_ctor(env, *tag, args);
+        return synth_atom_ctor(env, site.call_id, *tag, args);
+    }
+
+    if let Some(ce) = site.callee_expr
+        && let Some(Expr::MethodCall { method, .. }) = inputs.ast.expr(site.call_id)
+        && let Some(ty) = crate::user_grammar_wire::try_check_grammar_static_call(
+            env,
+            inputs,
+            site.call_id,
+            ce,
+            *method,
+            args,
+            site.span,
+        )
+    {
+        return ty;
     }
 
     if let Some(struct_def) = resolve_struct_ctor_def(env, inputs, site.callee_expr) {
@@ -92,7 +107,7 @@ pub(crate) fn resolve_call_with_source(
     }
 
     if let Some(ty) = try_resolve_direct_call(env, inputs, site, args) {
-        return ty;
+        return crate::prelude_corpus::prune_const_cast_invalid(env, inputs, site.call_id, ty);
     }
 
     if site.callee_expr.is_none()
@@ -318,8 +333,19 @@ pub(crate) fn resolve_struct_ctor_def(
     None
 }
 
-fn synth_atom_ctor(env: &mut TypeEnv, tag: SymId, args: &[ResolvedCallArg]) -> TypeId {
-    let payload_tys: Vec<TypeId> = args.iter().map(|a| a.ty).collect();
+fn synth_atom_ctor(
+    env: &mut TypeEnv,
+    call_id: ExprId,
+    tag: SymId,
+    args: &[ResolvedCallArg],
+) -> TypeId {
+    let order = env
+        .atom_fields
+        .canonicalize_ctor_args(&env.arena, call_id, tag, args);
+    let payload_tys: Vec<TypeId> = match order {
+        Some(perm) => perm.into_iter().map(|i| args[i].ty).collect(),
+        None => args.iter().map(|a| a.ty).collect(),
+    };
     match payload_tys.as_slice() {
         [] => env.arena.atom(tag),
         [only] => env.arena.atom_payload(tag, *only),

@@ -283,6 +283,7 @@ fn push_expr_children(
         }
         Match { scrutinee, arms } => push_match_arms(*scrutinee, arms, exprs),
         For { gens, guard, body } => push_for_children(gens, *guard, *body, exprs),
+        zed_syntax::ast::Expr::Remap(r) => r.for_each_child_expr(|c| exprs.push(c)),
     }
 }
 

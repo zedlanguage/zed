@@ -82,6 +82,7 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
         E::For { gens, guard, body } => {
             s.extend(gens.iter().map(|g| g.iter).chain(*guard).chain([*body]));
         }
+        E::Remap(r) => r.for_each_child_expr(|c| s.push(c)),
         E::Loop { body, .. } => s.push(*body),
         E::Block { stmts, tail } => {
             s.extend(*tail);

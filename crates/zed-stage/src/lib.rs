@@ -19,6 +19,7 @@ mod eval_memo;
 mod eval_ops;
 pub mod eval_r1;
 mod eval_r1_call;
+mod eval_r1_kernel;
 pub mod fact_wave;
 pub mod grammar_mix;
 pub mod interleave;
@@ -107,6 +108,7 @@ pub use mix::{
     RewritePlan, apply_structural_rewrite, mix_function, mix_module, mix_staged_unit,
     verify_mix_equivalence, verify_source_rewrite_equivalence,
 };
+pub use pe_barrier::walk_wto_scc_members;
 pub use pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome, ScheduleMetrics};
 pub use pipeline::{PostCheckHook, compile_unit_interleaved};
 
@@ -132,6 +134,38 @@ pub fn compile_unit_interleaved_with_mode_and_hook(
         (intrinsic_cfg, limits, true),
         interner,
         Some(post_check_hook),
+        None,
+    )
+}
+
+/// [`compile_unit_interleaved_with_taint`] invoking `post_check_hook`
+/// immediately after frontend contract checks and before ZIR elaboration.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "interleaved compilation driver accepts file, source, intrinsic/taint configs, interner, limits, mode, and post-check hook"
+)]
+pub fn compile_unit_interleaved_with_taint_and_hook(
+    file: zed_span::FileId,
+    source: &str,
+    intrinsic_cfg: zed_check::IntrinsicCheckConfig,
+    interner: &mut zed_intern::Interner,
+    limits: StageLimits,
+    mode: zed_syntax::SyntaxMode,
+    taint_cfg: Option<&zed_check::taint::TaintConfig>,
+    post_check_hook: PostCheckHook<'_>,
+) -> Result<StagedUnit, StageError> {
+    let start = intrinsic_cfg.trusted_prelude_start;
+    let parsed = zed_syntax::parse_module_with_prelude(file, source, interner, mode, start);
+    let prelude = zed_check::standard_prelude_with_collections(interner);
+    let resolved = zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    pipeline::compile_parsed_unit_with_intrinsics(
+        parsed,
+        resolved,
+        Some(source),
+        (intrinsic_cfg, limits, true),
+        interner,
+        Some(post_check_hook),
+        taint_cfg,
     )
 }
 pub use rec_effects::{
@@ -201,6 +235,37 @@ pub struct StagedUnit {
     pub spec: SpecializedUnit,
     /// Post-fold Level-2 canonical specialization sharing table and deduplicated call targets.
     pub spec_dedup: DeduplicatedSpecUnit,
+}
+
+/// Like [`compile_unit_interleaved_with_mode`], additionally passing a custom
+/// [`zed_check::taint::TaintConfig`] lattice/sink configuration (`design/04-04 §6.1`).
+pub fn compile_unit_interleaved_with_taint(
+    file: zed_span::FileId,
+    source: &str,
+    intrinsic_cfg: zed_check::IntrinsicCheckConfig,
+    interner: &mut zed_intern::Interner,
+    limits: StageLimits,
+    mode: zed_syntax::SyntaxMode,
+    taint_cfg: Option<&zed_check::taint::TaintConfig>,
+) -> Result<StagedUnit, StageError> {
+    let parsed = zed_syntax::parse_module_with_prelude(
+        file,
+        source,
+        interner,
+        mode,
+        intrinsic_cfg.trusted_prelude_start,
+    );
+    let prelude = zed_check::standard_prelude_with_collections(interner);
+    let resolved = zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    crate::pipeline::compile_parsed_unit_with_intrinsics(
+        parsed,
+        resolved,
+        Some(source),
+        (intrinsic_cfg, limits, true),
+        interner,
+        None,
+        taint_cfg,
+    )
 }
 
 /// Default work limit `W = 10^8` steps for partial evaluation.
@@ -379,3 +444,6 @@ mod tests {
         assert!(!unit_env_prune::type_contains_collection(&arena, diff_miss));
     }
 }
+
+#[cfg(test)]
+mod wave2_cov_tests;

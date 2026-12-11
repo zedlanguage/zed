@@ -320,6 +320,75 @@ local la_matvec_lower(l: [[f64]], x: [f64], i: int, acc: [f64]) -> [f64] =
         la_matvec_lower(l, x, i + 1, acc.push(val))
     };
 
+local la_sym_at(a: [[f64]], i: int, k: int) -> f64 =
+    if i <= k { la_at(a, i, k) } else { la_at(a, k, i) };
+
+local la_matvec_sym_row(a: [[f64]], x: [f64], i: int, k: int, n: int, acc: f64) -> f64 =
+    if k >= n {
+        acc
+    } else {
+        la_matvec_sym_row(a, x, i, k + 1, n, acc + la_sym_at(a, i, k) * la_get(x, k))
+    };
+
+local la_matvec_sym(a: [[f64]], x: [f64], i: int, acc: [f64]) -> [f64] =
+    if i >= a.len {
+        acc
+    } else {
+        local val = la_matvec_sym_row(a, x, i, 0, x.len, 0.0);
+        la_matvec_sym(a, x, i + 1, acc.push(val))
+    };
+
+local la_matmul_upper(u: [[f64]], b: [[f64]], inner: int, cols: int, i: int, acc: [[f64]]) -> [[f64]] =
+    if i >= u.len {
+        acc
+    } else {
+        local row = la_matmul_row(la_row(u, i), b, cols, i, inner, 0, []);
+        la_matmul_upper(u, b, inner, cols, i + 1, acc.push(row))
+    };
+
+local la_matmul_lower(l: [[f64]], b: [[f64]], cols: int, i: int, acc: [[f64]]) -> [[f64]] =
+    if i >= l.len {
+        acc
+    } else {
+        local row = la_matmul_row(la_row(l, i), b, cols, 0, i + 1, 0, []);
+        la_matmul_lower(l, b, cols, i + 1, acc.push(row))
+    };
+
+local la_matmul_sym_cell(a: [[f64]], b: [[f64]], i: int, j: int, k: int, n: int, acc: f64) -> f64 =
+    if k >= n {
+        acc
+    } else {
+        la_matmul_sym_cell(a, b, i, j, k + 1, n, acc + la_sym_at(a, i, k) * la_at(b, k, j))
+    };
+
+local la_matmul_sym_row(a: [[f64]], b: [[f64]], i: int, j: int, cols: int, acc: [f64]) -> [f64] =
+    if j >= cols {
+        acc
+    } else {
+        local cell = la_matmul_sym_cell(a, b, i, j, 0, a.len, 0.0);
+        la_matmul_sym_row(a, b, i, j + 1, cols, acc.push(cell))
+    };
+
+local la_matmul_sym(a: [[f64]], b: [[f64]], cols: int, i: int, acc: [[f64]]) -> [[f64]] =
+    if i >= a.len {
+        acc
+    } else {
+        local row = la_matmul_sym_row(a, b, i, 0, cols, []);
+        la_matmul_sym(a, b, cols, i + 1, acc.push(row))
+    };
+
+local la_batch_slice(t: [[[f64]]], b: int) -> [[f64]] = t[b] else #outOfBounds -> [];
+
+local la_matmul_batched_step(a: [[[f64]]], b: [[[f64]]], idx: int, acc: [[[f64]]]) -> [[[f64]]] | #dimensionMismatch =
+    if idx >= a.len {
+        acc
+    } else {
+        match matmul(la_batch_slice(a, idx), la_batch_slice(b, idx)) {
+            #dimensionMismatch -> #dimensionMismatch,
+            prod -> la_matmul_batched_step(a, b, idx + 1, acc.push(prod)),
+        }
+    };
+
 local la_matvec_banded(a: [[f64]], x: [f64], lbw: int, ubw: int, i: int, acc: [f64]) -> [f64] =
     if i >= a.len {
         acc
@@ -758,6 +827,13 @@ matvec(l: LowerTriangular, x: [f64]) -> [f64] | #dimensionMismatch =
         la_matvec_lower(l.rows, x, 0, [])
     };
 
+matvec(s: Symmetric, x: [f64]) -> [f64] | #dimensionMismatch =
+    if !la_is_square(s.rows) || s.rows.len != x.len {
+        #dimensionMismatch
+    } else {
+        la_matvec_sym(s.rows, x, 0, [])
+    };
+
 matvec(q: Orthogonal, x: [f64]) -> [f64] | #dimensionMismatch = matvec(q.rows, x);
 
 matvec(a: Banded, x: [f64]) -> [f64] | #dimensionMismatch =
@@ -778,6 +854,13 @@ matmul(a: [[f64]], b: [[f64]]) -> [[f64]] | #dimensionMismatch =
         } else {
             la_matmul_dense(a, b, inner, cols, 0, [])
         }
+    };
+
+batched_matmul(a: [[[f64]]], b: [[[f64]]]) -> [[[f64]]] | #dimensionMismatch =
+    if a.len == 0 || a.len != b.len {
+        #dimensionMismatch
+    } else {
+        la_matmul_batched_step(a, b, 0, [])
     };
 
 local la_map_row_to_arr(row: Map(int, f64), cols: int, j: int, acc: [f64]) -> [f64] | #dimensionMismatch =
@@ -863,6 +946,42 @@ matmul(a: LowerTriangular, b: LowerTriangular) -> LowerTriangular | #dimensionMi
     match matmul(a.rows, b.rows) {
         #dimensionMismatch -> #dimensionMismatch,
         prod -> LowerTriangular(rows: prod),
+    };
+
+matmul(u: UpperTriangular, b: [[f64]]) -> [[f64]] | #dimensionMismatch =
+    if !la_is_square(u.rows) || b.len != u.rows.len || b.len == 0 {
+        #dimensionMismatch
+    } else {
+        local cols = la_row(b, 0).len;
+        if !la_is_rect(b, cols, 0) {
+            #dimensionMismatch
+        } else {
+            la_matmul_upper(u.rows, b, u.rows.len, cols, 0, [])
+        }
+    };
+
+matmul(l: LowerTriangular, b: [[f64]]) -> [[f64]] | #dimensionMismatch =
+    if !la_is_square(l.rows) || b.len != l.rows.len || b.len == 0 {
+        #dimensionMismatch
+    } else {
+        local cols = la_row(b, 0).len;
+        if !la_is_rect(b, cols, 0) {
+            #dimensionMismatch
+        } else {
+            la_matmul_lower(l.rows, b, cols, 0, [])
+        }
+    };
+
+matmul(s: Symmetric, b: [[f64]]) -> [[f64]] | #dimensionMismatch =
+    if !la_is_square(s.rows) || b.len != s.rows.len || b.len == 0 {
+        #dimensionMismatch
+    } else {
+        local cols = la_row(b, 0).len;
+        if !la_is_rect(b, cols, 0) {
+            #dimensionMismatch
+        } else {
+            la_matmul_sym(s.rows, b, cols, 0, [])
+        }
     };
 
 matmul(a: Banded, b: [[f64]]) -> [[f64]] | #dimensionMismatch =

@@ -1,6 +1,7 @@
 //! Iterative `if` / `else if` / trivial-block chain decomposition and
 //! `GuardSelect` node emission for [`crate::dag_build`].
 
+use zed_ds::SccResult;
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId};
@@ -246,6 +247,101 @@ impl DagBuilderState<'_> {
                 .add_edge(nodes.guard_id, e_entry, EdgeKind::PeOutcome);
             self.dag.add_edge(e_join, nodes.join_id, EdgeKind::HardDep);
             self.arm_parent_if.insert(e_join, level.if_expr);
+        }
+    }
+
+    /// For every cyclic call-graph SCC containing at least one unannotated
+    /// callable, wires intra-SCC `callee_sig -> caller_sig` `HardDep` edges
+    /// (forming a purely `Iterable` WTO SCC) plus external `HardDep` inputs
+    /// into each member's `Sig` node so upstream constants and callees settle
+    /// before Bourdoncle WTO return-type inference executes.
+    pub(crate) fn wire_wto_sig_sccs(
+        &mut self,
+        scc: &SccResult,
+        call_edges: &[(usize, usize)],
+        collected: &[(NodeRole, CompileNodeId, Vec<DefId>)],
+    ) {
+        let mut self_loop_scc = vec![false; scc.components.len()];
+        for &(ci, ti) in call_edges {
+            if ci == ti {
+                self_loop_scc[scc.component_of[ci] as usize] = true;
+            }
+        }
+        let needs_wto: Vec<bool> = scc
+            .components
+            .iter()
+            .enumerate()
+            .map(|(cid, comp)| {
+                (comp.len() > 1 || self_loop_scc[cid])
+                    && comp.iter().any(|&u| !self.fn_has_ret_ann[u.index()])
+            })
+            .collect();
+        if !needs_wto.iter().any(|&b| b) {
+            return;
+        }
+        for &(ci, ti) in call_edges {
+            let cc = scc.component_of[ci] as usize;
+            let tc = scc.component_of[ti] as usize;
+            if cc == tc
+                && needs_wto[cc]
+                && let (Some(&callee_sig), Some(&caller_sig)) = (
+                    self.def_sig_node.get(&self.fn_defs[ti]),
+                    self.def_sig_node.get(&self.fn_defs[ci]),
+                )
+            {
+                self.dag.add_edge(callee_sig, caller_sig, EdgeKind::HardDep);
+            }
+        }
+        for (role, _, refs) in collected {
+            let (NodeRole::FnBody(caller_d) | NodeRole::FnGuard(caller_d)) = *role else {
+                continue;
+            };
+            let Some(&ci) = self.fn_idx_by_def.get(&caller_d) else {
+                continue;
+            };
+            let caller_scc = scc.component_of[ci] as usize;
+            if !needs_wto[caller_scc] {
+                continue;
+            }
+            let Some(&caller_sig) = self.def_sig_node.get(&caller_d) else {
+                continue;
+            };
+            for &dep in refs {
+                self.wire_sig_external_dep(caller_sig, caller_scc, dep, &scc.component_of);
+            }
+        }
+    }
+
+    fn wire_sig_external_dep(
+        &mut self,
+        caller_sig: CompileNodeId,
+        caller_scc: usize,
+        dep: DefId,
+        fn_scc: &[u32],
+    ) {
+        if let Some(&bnode) = self.bind_def_node.get(&dep) {
+            self.dag.add_edge(bnode, caller_sig, EdgeKind::HardDep);
+            return;
+        }
+        if let Some(&callee_idx) = self.fn_idx_by_def.get(&dep) {
+            if fn_scc[callee_idx] as usize != caller_scc {
+                let src = if self.fn_has_ret_ann[callee_idx] {
+                    self.def_sig_node.get(&dep).copied()
+                } else {
+                    self.fn_body_done.get(&dep).copied()
+                };
+                if let Some(s) = src
+                    && s != caller_sig
+                {
+                    self.dag.add_edge(s, caller_sig, EdgeKind::HardDep);
+                }
+            }
+            return;
+        }
+        if let Some(&anode) = self.alias_def_node.get(&dep)
+            && anode != caller_sig
+        {
+            self.dag.add_edge(anode, caller_sig, EdgeKind::HardDep);
         }
     }
 }

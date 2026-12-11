@@ -104,6 +104,11 @@ pub(crate) enum Step {
         rhs: ExprId,
         span: Span,
     },
+    AfterRemapSource {
+        id: ExprId,
+        span: Span,
+    },
+    FinishRemap(Box<crate::remap_expr::RemapFinishState>),
     FinishIs {
         id: ExprId,
         negated: bool,

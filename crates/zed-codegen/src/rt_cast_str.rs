@@ -8,7 +8,8 @@
 
 use zed_num::{
     CanonF32, f64_to_int_trunc, format_f32_canonical, format_f64_canonical, int_to_f32_round,
-    int_to_f64_round, rat_to_f32_round, rat_to_f64_round, rat_to_int_trunc,
+    int_to_f64_round, parse_f64_str, parse_int_str, rat_to_f32_round, rat_to_f64_round,
+    rat_to_int_trunc,
 };
 use zed_rt::{RtContext, Word, builtin_atom};
 
@@ -47,6 +48,15 @@ pub(crate) unsafe extern "C" fn zed_jit_cast_to_int_owned(
         if let Some(r) = word_to_rat(c, w) {
             return int_to_word_with_atom(c, &rat_to_int_trunc(&r), tbl.alloc_failed);
         }
+        if is_rope(c, w) {
+            let Ok(text) = c.heap.rope_to_string(w) else {
+                return Word::atom(tbl.invalid);
+            };
+            return match parse_int_str(&text) {
+                Some(n) => int_to_word_with_atom(c, &n, tbl.alloc_failed),
+                None => Word::atom(tbl.invalid),
+            };
+        }
         Word::atom(tbl.type_mismatch)
     }
 }
@@ -76,6 +86,15 @@ pub(crate) unsafe extern "C" fn zed_jit_cast_to_f64(
         }
         if let Some(r) = word_to_rat(c, w) {
             return Word::f64(rat_to_f64_round(&r));
+        }
+        if is_rope(c, w) {
+            let Ok(text) = c.heap.rope_to_string(w) else {
+                return Word::atom(tbl.invalid);
+            };
+            return match parse_f64_str(&text) {
+                Some(v) => Word::f64(v),
+                None => Word::atom(tbl.invalid),
+            };
         }
         Word::atom(tbl.type_mismatch)
     }
@@ -359,6 +378,16 @@ mod tests {
                 zed_jit_cast_to_str_owned(ctx_p, at_p, unit.tag(), unit.payload_bits(), 0),
                 Word::atom(at.type_mismatch)
             );
+            let s_int = ctx.heap.alloc_rope_str("-42").unwrap_or(unit);
+            let s_f64 = ctx.heap.alloc_rope_str("3.25").unwrap_or(unit);
+            let s_bad = ctx.heap.alloc_rope_str("nope").unwrap_or(unit);
+            assert_eq!(c_int(s_int), Word::int(-42));
+            assert_eq!(c_int(s_bad), Word::atom(at.invalid));
+            assert_eq!(c_f64(s_f64), Word::f64(3.25));
+            assert_eq!(c_f64(s_bad), Word::atom(at.invalid));
+            let _ = ctx.heap.dec_rc(s_int);
+            let _ = ctx.heap.dec_rc(s_f64);
+            let _ = ctx.heap.dec_rc(s_bad);
             let _ = ctx.heap.dec_rc(rat_w);
         }
         assert_eq!(ctx.heap.live_objects(), 0);

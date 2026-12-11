@@ -3,132 +3,18 @@
 //! Reuses `zed_ds::{DiGraph, NodeId, WtoElem, bourdoncle_wto, bourdoncle_wto_all}`
 //! and runs Bourdoncle's canonical two-phase iteration strategy on an explicit
 //! heap frame stack (`Vec<WtoFrame>`) with **zero empirical iteration budgets**:
-//! - Phase 1 (Ascending): joins on first component-head entry and widens on
-//!   subsequent growing revisits until post-fixpoint stability.
+//! - Phase 1 (Ascending): joins during initial entry and any configured
+//!   unrolling delay (`widen_delay`), then invokes landmark-guided widening
+//!   [`WtoLattice::widen_with`] at component heads until post-fixpoint stability.
 //! - Phase 2 (Descending): synchronous double-buffered narrowing rounds over
 //!   each component against finite landmarks until exact fixpoint stability.
+
+use std::marker::PhantomData;
 
 use zed_ds::{DiGraph, DsError, NodeId, WtoElem, bourdoncle_wto, bourdoncle_wto_all};
 use zed_num::Int;
 
-use crate::float_interval::{CanonFloat, FloatInterval};
-use crate::interval::Interval;
-use crate::product::ScalarDomain;
-
-/// Abstract lattice interface required by [`solve_wto`] and [`solve_wto_all`].
-pub trait WtoLattice: Clone + Eq {
-    /// Bottom element (`⊥`).
-    fn bottom() -> Self;
-    /// Partial order check `self ⊑ other`.
-    fn is_leq(&self, other: &Self) -> bool;
-    /// Least upper bound `self ⊔ other`.
-    fn join(&self, other: &Self) -> Self;
-    /// Widening operator `self ∇ next` ensuring finite ascending chains.
-    fn widen(&self, next: &Self) -> Self;
-    /// Landmark-guided widening `self ∇_L next` using sorted ascending `landmarks`.
-    /// Defaults to [`Self::widen`] for lattices without integer landmarks.
-    fn widen_with(&self, next: &Self, _landmarks: &[Int]) -> Self {
-        self.widen(next)
-    }
-    /// Descending finite-landmark narrowing operator `self Δ next` satisfying
-    /// `(self ⊓ next) ⊑ (self Δ next) ⊑ self` with finite descending chains.
-    fn narrow(&self, _next: &Self) -> Self {
-        self.clone()
-    }
-}
-
-impl WtoLattice for Interval {
-    fn bottom() -> Self {
-        Self::Empty
-    }
-
-    fn is_leq(&self, other: &Self) -> bool {
-        self.is_subset_of(other)
-    }
-
-    fn join(&self, other: &Self) -> Self {
-        Self::join(self, other)
-    }
-
-    fn widen(&self, next: &Self) -> Self {
-        Self::widen(self, next)
-    }
-
-    fn widen_with(&self, next: &Self, landmarks: &[Int]) -> Self {
-        Self::widen_with(self, next, landmarks)
-    }
-
-    fn narrow(&self, next: &Self) -> Self {
-        Self::narrow(self, next)
-    }
-}
-
-impl<F: CanonFloat> WtoLattice for FloatInterval<F> {
-    fn bottom() -> Self {
-        Self::empty()
-    }
-
-    fn is_leq(&self, other: &Self) -> bool {
-        self.is_subset_of(*other)
-    }
-
-    fn join(&self, other: &Self) -> Self {
-        Self::join(*self, *other)
-    }
-
-    fn widen(&self, next: &Self) -> Self {
-        Self::widen(*self, *next)
-    }
-
-    fn narrow(&self, next: &Self) -> Self {
-        Self::narrow(*self, *next)
-    }
-}
-
-impl WtoLattice for ScalarDomain {
-    fn bottom() -> Self {
-        Self::Bottom
-    }
-
-    fn is_leq(&self, other: &Self) -> bool {
-        self.is_subset_of(other)
-    }
-
-    fn join(&self, other: &Self) -> Self {
-        Self::join(self, other)
-    }
-
-    fn widen(&self, next: &Self) -> Self {
-        Self::widen(self, next)
-    }
-
-    fn narrow(&self, next: &Self) -> Self {
-        Self::narrow(self, next)
-    }
-}
-
-/// Canonical zero-budget configuration marker for [`solve_wto`] and [`solve_wto_all`].
-///
-/// Per `design/04-02` (§3.1, §4.1), WTO iteration uses no empirical iteration
-/// caps or precision-altering budgets: Phase 1 widens at component heads on
-/// revisit and Phase 2 narrows against finite landmarks to an exact fixpoint.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WtoConfig {
-    _private: (),
-}
-
-/// Result returned by [`solve_wto`] and [`solve_wto_all`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WtoSolveReport<L> {
-    /// Converged abstract state at every vertex `0..graph.node_count()`.
-    pub states: Vec<L>,
-    /// Total node evaluations performed.
-    pub evaluations: u64,
-    /// Number of widening applications performed at component heads.
-    pub widenings: u64,
-    /// Number of narrowing updates performed after ascending convergence.
-    pub narrowings: u64,
-}
+pub use crate::wto_lattice::{WtoConfig, WtoCtxLattice, WtoLattice, WtoSolveReport};
 
 /// Computes the canonical Bourdoncle WTO fixpoint over all vertices reachable from `entry`.
 ///
@@ -137,25 +23,153 @@ pub struct WtoSolveReport<L> {
 pub fn solve_wto<L, F>(
     graph: &DiGraph,
     entry: NodeId,
-    _config: WtoConfig,
-    transfer: F,
+    config: WtoConfig,
+    mut transfer: F,
 ) -> Result<WtoSolveReport<L>, DsError>
 where
     L: WtoLattice,
     F: FnMut(NodeId, &[NodeId], &[L]) -> L,
 {
     let wto = bourdoncle_wto(graph, entry)?;
-    Ok(run_wto(graph, &wto, transfer))
+    let mut unit = ();
+    Ok(run_wto_engine::<L, (), PlainOps<L>, _>(
+        graph,
+        &wto,
+        &mut unit,
+        &config,
+        |node, preds, states, ()| transfer(node, preds, states),
+    ))
 }
 
 /// Computes the canonical Bourdoncle WTO fixpoint over every vertex in `graph`.
-pub fn solve_wto_all<L, F>(graph: &DiGraph, _config: WtoConfig, transfer: F) -> WtoSolveReport<L>
+pub fn solve_wto_all<L, F>(graph: &DiGraph, config: WtoConfig, mut transfer: F) -> WtoSolveReport<L>
 where
     L: WtoLattice,
     F: FnMut(NodeId, &[NodeId], &[L]) -> L,
 {
     let wto = bourdoncle_wto_all(graph);
-    run_wto(graph, &wto, transfer)
+    let mut unit = ();
+    run_wto_engine::<L, (), PlainOps<L>, _>(
+        graph,
+        &wto,
+        &mut unit,
+        &config,
+        |node, preds, states, ()| transfer(node, preds, states),
+    )
+}
+
+/// Computes the canonical Bourdoncle WTO fixpoint over all vertices reachable
+/// from `entry` for a context-backed [`WtoCtxLattice`].
+pub fn solve_wto_with_ctx<L, Ctx, F>(
+    graph: &DiGraph,
+    entry: NodeId,
+    ctx: &mut Ctx,
+    config: &WtoConfig,
+    transfer: F,
+) -> Result<WtoSolveReport<L>, DsError>
+where
+    L: WtoCtxLattice<Ctx>,
+    F: FnMut(NodeId, &[NodeId], &[L], &mut Ctx) -> L,
+{
+    let wto = bourdoncle_wto(graph, entry)?;
+    Ok(run_wto_engine::<L, Ctx, CtxOps<L>, _>(
+        graph, &wto, ctx, config, transfer,
+    ))
+}
+
+/// Computes the canonical Bourdoncle WTO fixpoint over every vertex in `graph`
+/// for a context-backed [`WtoCtxLattice`].
+pub fn solve_wto_all_with_ctx<L, Ctx, F>(
+    graph: &DiGraph,
+    ctx: &mut Ctx,
+    config: &WtoConfig,
+    transfer: F,
+) -> WtoSolveReport<L>
+where
+    L: WtoCtxLattice<Ctx>,
+    F: FnMut(NodeId, &[NodeId], &[L], &mut Ctx) -> L,
+{
+    let wto = bourdoncle_wto_all(graph);
+    run_wto_engine::<L, Ctx, CtxOps<L>, _>(graph, &wto, ctx, config, transfer)
+}
+
+/// Runs the canonical Bourdoncle WTO fixpoint over a caller-precomputed `wto`
+/// decomposition for `graph`, avoiding redundant WTO construction.
+pub fn solve_precomputed_wto_with_ctx<L, Ctx, F>(
+    graph: &DiGraph,
+    wto: &[WtoElem],
+    ctx: &mut Ctx,
+    config: &WtoConfig,
+    transfer: F,
+) -> WtoSolveReport<L>
+where
+    L: WtoCtxLattice<Ctx>,
+    F: FnMut(NodeId, &[NodeId], &[L], &mut Ctx) -> L,
+{
+    run_wto_engine::<L, Ctx, CtxOps<L>, _>(graph, wto, ctx, config, transfer)
+}
+
+trait LatticeOps<L, Ctx> {
+    fn bottom(ctx: &mut Ctx) -> L;
+    fn is_leq(a: &L, b: &L, ctx: &mut Ctx) -> bool;
+    fn join(a: &L, b: &L, ctx: &mut Ctx) -> L;
+    fn widen_with(a: &L, b: &L, landmarks: &[Int], round: usize, ctx: &mut Ctx) -> L;
+    fn narrow(a: &L, b: &L, ctx: &mut Ctx) -> L;
+    fn on_update(node: NodeId, val: &L, ctx: &mut Ctx);
+}
+
+struct PlainOps<L>(PhantomData<L>);
+
+impl<L: WtoLattice> LatticeOps<L, ()> for PlainOps<L> {
+    fn bottom((): &mut ()) -> L {
+        L::bottom()
+    }
+
+    fn is_leq(a: &L, b: &L, (): &mut ()) -> bool {
+        a.is_leq(b)
+    }
+
+    fn join(a: &L, b: &L, (): &mut ()) -> L {
+        a.join(b)
+    }
+
+    fn widen_with(a: &L, b: &L, landmarks: &[Int], _round: usize, (): &mut ()) -> L {
+        a.widen_with(b, landmarks)
+    }
+
+    fn narrow(a: &L, b: &L, (): &mut ()) -> L {
+        a.narrow(b)
+    }
+
+    fn on_update(_node: NodeId, _val: &L, (): &mut ()) {}
+}
+
+struct CtxOps<L>(PhantomData<L>);
+
+impl<L: WtoCtxLattice<Ctx>, Ctx> LatticeOps<L, Ctx> for CtxOps<L> {
+    fn bottom(ctx: &mut Ctx) -> L {
+        L::bottom(ctx)
+    }
+
+    fn is_leq(a: &L, b: &L, ctx: &mut Ctx) -> bool {
+        a.is_leq(b, ctx)
+    }
+
+    fn join(a: &L, b: &L, ctx: &mut Ctx) -> L {
+        a.join(b, ctx)
+    }
+
+    fn widen_with(a: &L, b: &L, landmarks: &[Int], round: usize, ctx: &mut Ctx) -> L {
+        a.widen_with(b, landmarks, round, ctx)
+    }
+
+    fn narrow(a: &L, b: &L, ctx: &mut Ctx) -> L {
+        a.narrow(b, ctx)
+    }
+
+    fn on_update(node: NodeId, val: &L, ctx: &mut Ctx) {
+        L::on_update(node, val, ctx);
+    }
 }
 
 enum WtoFrame<'a> {
@@ -166,7 +180,7 @@ enum WtoFrame<'a> {
     Component {
         head: NodeId,
         body: &'a [WtoElem],
-        revisited: bool,
+        revisits: usize,
         phase: ComponentPhase,
     },
 }
@@ -177,9 +191,11 @@ enum ComponentPhase {
     NarrowComponent,
 }
 
-struct WtoRunner<'a, L, F> {
+struct WtoRunner<'a, 'c, L, Ctx, Ops, F> {
     graph: &'a DiGraph,
     rev: DiGraph,
+    ctx: &'c mut Ctx,
+    config: &'a WtoConfig,
     states: Vec<L>,
     comp_stamp: Vec<u64>,
     queued_stamp: Vec<u64>,
@@ -190,23 +206,29 @@ struct WtoRunner<'a, L, F> {
     narrowings: u64,
     transfer: F,
     stack: Vec<WtoFrame<'a>>,
+    _ops: PhantomData<Ops>,
 }
 
-impl<'a, L: WtoLattice, F: FnMut(NodeId, &[NodeId], &[L]) -> L> WtoRunner<'a, L, F> {
+impl<'a, L, Ctx, Ops, F> WtoRunner<'a, '_, L, Ctx, Ops, F>
+where
+    L: Clone + Eq,
+    Ops: LatticeOps<L, Ctx>,
+    F: FnMut(NodeId, &[NodeId], &[L], &mut Ctx) -> L,
+{
     fn step_component(
         &mut self,
         head: NodeId,
         body: &'a [WtoElem],
-        revisited: bool,
+        revisits: usize,
         phase: ComponentPhase,
     ) {
         match phase {
-            ComponentPhase::AscendHead => self.step_ascend_head(head, body, revisited),
+            ComponentPhase::AscendHead => self.step_ascend_head(head, body, revisits),
             ComponentPhase::AscendAfterBody => {
                 self.stack.push(WtoFrame::Component {
                     head,
                     body,
-                    revisited: true,
+                    revisits,
                     phase: ComponentPhase::AscendHead,
                 });
             }
@@ -214,30 +236,37 @@ impl<'a, L: WtoLattice, F: FnMut(NodeId, &[NodeId], &[L]) -> L> WtoRunner<'a, L,
         }
     }
 
-    fn step_ascend_head(&mut self, head: NodeId, body: &'a [WtoElem], revisited: bool) {
-        let next = (self.transfer)(head, self.rev.successors(head), &self.states);
+    fn step_ascend_head(&mut self, head: NodeId, body: &'a [WtoElem], revisits: usize) {
+        let next = (self.transfer)(head, self.rev.successors(head), &self.states, self.ctx);
         self.evaluations += 1;
         let old = &self.states[head.index()];
-        if revisited && next.is_leq(old) {
-            self.stack.push(WtoFrame::Component {
-                head,
-                body,
-                revisited: true,
-                phase: ComponentPhase::NarrowComponent,
-            });
+        if revisits > 0 && Ops::is_leq(&next, old, self.ctx) {
+            if self.config.narrowing {
+                self.stack.push(WtoFrame::Component {
+                    head,
+                    body,
+                    revisits,
+                    phase: ComponentPhase::NarrowComponent,
+                });
+            }
             return;
         }
-        let updated = if revisited {
+        let updated = if revisits > self.config.widen_delay {
             self.widenings += 1;
-            old.widen(&next)
+            let widen_round = revisits - self.config.widen_delay - 1;
+            Ops::widen_with(old, &next, &self.config.landmarks, widen_round, self.ctx)
         } else {
-            old.join(&next)
+            Ops::join(old, &next, self.ctx)
         };
+        let changed = updated != *old;
         self.states[head.index()] = updated;
+        if changed {
+            Ops::on_update(head, &self.states[head.index()], self.ctx);
+        }
         self.stack.push(WtoFrame::Component {
             head,
             body,
-            revisited: true,
+            revisits: revisits + 1,
             phase: ComponentPhase::AscendAfterBody,
         });
         self.stack.push(WtoFrame::Seq {
@@ -250,8 +279,7 @@ impl<'a, L: WtoLattice, F: FnMut(NodeId, &[NodeId], &[L]) -> L> WtoRunner<'a, L,
     /// `(head, body)` using a frontier of nodes whose inputs changed on the
     /// preceding round: every transfer evaluates against the unmodified
     /// start-of-round `&self.states` snapshot, all updates commit simultaneously,
-    /// and total work stays `O(H · (|C| + |E_C|))` (avoiding `Θ(|C|^2)` on long
-    /// single loops).
+    /// and total work stays `O(H · (|C| + |E_C|))`.
     fn step_narrow_component(&mut self, head: NodeId, body: &'a [WtoElem]) {
         let mut frontier = collect_component_nodes(head, body);
         self.comp_gen += 1;
@@ -259,15 +287,14 @@ impl<'a, L: WtoLattice, F: FnMut(NodeId, &[NodeId], &[L]) -> L> WtoRunner<'a, L,
         for &node in &frontier {
             self.comp_stamp[node.index()] = comp_id;
         }
-
         let mut updates: Vec<(NodeId, L)> = Vec::new();
         let mut next_frontier: Vec<NodeId> = Vec::new();
         loop {
             updates.clear();
             for &node in &frontier {
-                let next = (self.transfer)(node, self.rev.successors(node), &self.states);
+                let next = (self.transfer)(node, self.rev.successors(node), &self.states, self.ctx);
                 self.evaluations += 1;
-                let narrowed = self.states[node.index()].narrow(&next);
+                let narrowed = Ops::narrow(&self.states[node.index()], &next, self.ctx);
                 if narrowed != self.states[node.index()] {
                     updates.push((node, narrowed));
                 }
@@ -280,6 +307,7 @@ impl<'a, L: WtoLattice, F: FnMut(NodeId, &[NodeId], &[L]) -> L> WtoRunner<'a, L,
             next_frontier.clear();
             for (node, val) in updates.drain(..) {
                 self.states[node.index()] = val;
+                Ops::on_update(node, &self.states[node.index()], self.ctx);
                 self.narrowings += 1;
                 enqueue_in_component(
                     node,
@@ -344,16 +372,26 @@ fn collect_component_nodes(head: NodeId, body: &[WtoElem]) -> Vec<NodeId> {
     nodes
 }
 
-fn run_wto<L, F>(graph: &DiGraph, wto: &[WtoElem], transfer: F) -> WtoSolveReport<L>
+fn run_wto_engine<L, Ctx, Ops, F>(
+    graph: &DiGraph,
+    wto: &[WtoElem],
+    ctx: &mut Ctx,
+    config: &WtoConfig,
+    transfer: F,
+) -> WtoSolveReport<L>
 where
-    L: WtoLattice,
-    F: FnMut(NodeId, &[NodeId], &[L]) -> L,
+    L: Clone + Eq,
+    Ops: LatticeOps<L, Ctx>,
+    F: FnMut(NodeId, &[NodeId], &[L], &mut Ctx) -> L,
 {
     let n = graph.node_count();
-    let mut runner = WtoRunner {
+    let bot = Ops::bottom(ctx);
+    let mut runner = WtoRunner::<L, Ctx, Ops, F> {
         graph,
         rev: graph.reverse(),
-        states: vec![L::bottom(); n],
+        ctx,
+        config,
+        states: vec![bot; n],
         comp_stamp: vec![0; n],
         queued_stamp: vec![0; n],
         comp_gen: 0,
@@ -366,6 +404,7 @@ where
             elems: wto,
             next_idx: 0,
         }],
+        _ops: PhantomData,
     };
 
     while let Some(frame) = runner.stack.pop() {
@@ -380,15 +419,24 @@ where
                 });
                 match &elems[next_idx] {
                     WtoElem::Vertex(v) => {
-                        let next = (runner.transfer)(*v, runner.rev.successors(*v), &runner.states);
+                        let next = (runner.transfer)(
+                            *v,
+                            runner.rev.successors(*v),
+                            &runner.states,
+                            runner.ctx,
+                        );
+                        let changed = next != runner.states[v.index()];
                         runner.states[v.index()] = next;
+                        if changed {
+                            Ops::on_update(*v, &runner.states[v.index()], runner.ctx);
+                        }
                         runner.evaluations += 1;
                     }
                     WtoElem::Component { head, body } => {
                         runner.stack.push(WtoFrame::Component {
                             head: *head,
                             body,
-                            revisited: false,
+                            revisits: 0,
                             phase: ComponentPhase::AscendHead,
                         });
                     }
@@ -397,9 +445,9 @@ where
             WtoFrame::Component {
                 head,
                 body,
-                revisited,
+                revisits,
                 phase,
-            } => runner.step_component(head, body, revisited, phase),
+            } => runner.step_component(head, body, revisits, phase),
         }
     }
 

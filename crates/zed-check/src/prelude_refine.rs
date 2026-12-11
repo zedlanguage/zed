@@ -31,6 +31,9 @@ pub(crate) fn refine_prelude_return(
     let Some(name) = interner.resolve(sig.name) else {
         return sig.ret_ty;
     };
+    if let Some(ty) = crate::prelude_corpus::refine_corpus_prelude_return(env, name, args) {
+        return ty;
+    }
     match (name, args) {
         ("int", [a]) => {
             let non_atom = env.arena.carriers(a.ty).diff(Carrier::Atom.mask());
@@ -38,8 +41,10 @@ pub(crate) fn refine_prelude_return(
                 without_atoms(&mut env.arena, a.ty)
             } else if non_atom.diff(Carrier::Rat.mask()).is_empty() {
                 env.arena.int_ty
-            } else {
+            } else if non_atom.contains(Carrier::Utf8String) {
                 sig.ret_ty
+            } else {
+                env.arena.union([env.arena.int_ty, env.not_finite_ty])
             }
         }
         ("abs", [a]) => extract_int_domain(&env.arena, a.ty)

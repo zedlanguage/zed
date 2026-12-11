@@ -344,6 +344,7 @@ fn push_compound_owned(
                 );
             }
         }
+        Expr::Remap(r) => r.for_each_child_expr(|c| work.push((c, owner))),
         Expr::Int(_) | Expr::Unary { .. } | Expr::Is { .. } | Expr::Field { .. } => {}
         Expr::Name(_) | Expr::SafeField { .. } | Expr::ReadFacet { .. } | Expr::Loop { .. } => {}
         Expr::Bool(_) | Expr::Binary { .. } | Expr::InfixCall { .. } | Expr::Index { .. } => {}

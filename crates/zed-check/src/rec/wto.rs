@@ -8,7 +8,7 @@
 //! intermediate iterations never leak spurious diagnostics, followed by a
 //! clean final checking/narrowing pass.
 
-use zed_ds::WtoElem;
+use zed_ds::{DiGraph, WtoElem, bourdoncle_wto_all};
 use zed_resolve::DefId;
 use zed_syntax::ast::{Decl, DeclId};
 use zed_types::{TypeId, is_subtype};
@@ -17,15 +17,13 @@ use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 use crate::infer_decl::check_top_decl;
 use crate::infer_decl::order::{
-    DeclScc, build_scc_wto, collect_wto_head_indices, emit_value_cycle_diag,
+    DeclScc, build_scc_digraph, collect_wto_head_indices, emit_value_cycle_diag,
     invalidate_overload_cache, is_value_bind_decl, order_top_decls_sccs,
 };
 
 use super::FnSccInfo;
 use super::widen::widen_type;
-
-/// Exact unrolling steps before deterministic widening engages at WTO heads.
-const UNROLL_STEPS: usize = 2;
+use super::wto_bridge::solve_scc_types_via_wto;
 
 /// Checks all top-level declarations in callee-first Tarjan SCC order.
 pub(crate) fn check_ordered_decl_sccs(
@@ -61,7 +59,8 @@ fn check_recursive_decl_scc(
 ) {
     let members_meta = collect_scc_members(inputs, top_decls, &scc.decl_indices);
     let has_unannotated = members_meta.iter().any(|m| m.is_unannotated);
-    let wto = build_scc_wto(scc.decl_indices.len(), &scc.local_edges);
+    let scc_graph = build_scc_digraph(scc.decl_indices.len(), &scc.local_edges);
+    let wto = bourdoncle_wto_all(&scc_graph);
     let wto_heads: Vec<DefId> = collect_wto_head_indices(&wto)
         .into_iter()
         .filter_map(|idx| members_meta.get(idx).and_then(|m| m.def_id))
@@ -75,36 +74,69 @@ fn check_recursive_decl_scc(
         return;
     }
 
-    let mut state = WtoState {
-        cur_tys: init_unannotated_bottoms(env, inputs, &members_meta),
-        head_rounds: vec![0usize; members_meta.len()],
-        total_iters: 0,
-        widened: false,
-    };
-
-    run_wto_fixpoint(env, inputs, &wto, &members_meta, &mut state);
+    let _ = init_unannotated_bottoms(env, inputs, &members_meta);
+    let mut outcome = solve_scc_types_via_wto(env, inputs, &scc_graph, &wto, &members_meta);
     run_final_narrowing_pass(
         env,
         inputs,
         &members_meta,
-        &state.cur_tys,
-        &mut state.widened,
+        &outcome.types,
+        &mut outcome.widened,
     );
     record_fn_scc_info(
         env,
         &members_meta,
         wto_heads,
-        state.total_iters.max(1),
-        state.widened,
+        outcome.iterations.max(1),
+        outcome.widened,
+    );
+}
+
+/// Infers converged post-fixpoint return types for a recursive callable SCC
+/// (`scc_decls` aligned `1:1` with `scc_graph` and `wto`) via Bourdoncle WTO
+/// inside transactional `TrialTx` scopes, installing the converged signatures
+/// into `env` without emitting diagnostics.
+pub fn infer_recursive_fn_scc_wto(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    scc_decls: &[DeclId],
+    scc_graph: &DiGraph,
+    wto: &[WtoElem],
+) {
+    let indices: Vec<usize> = (0..scc_decls.len()).collect();
+    let members_meta = collect_scc_members(inputs, scc_decls, &indices);
+    let wto_heads: Vec<DefId> = collect_wto_head_indices(wto)
+        .into_iter()
+        .filter_map(|idx| members_meta.get(idx).and_then(|m| m.def_id))
+        .collect();
+    if !members_meta.iter().any(|m| m.is_unannotated) {
+        record_fn_scc_info(env, &members_meta, wto_heads, 1, false);
+        return;
+    }
+    let _ = init_unannotated_bottoms(env, inputs, &members_meta);
+    let outcome = solve_scc_types_via_wto(env, inputs, scc_graph, wto, &members_meta);
+    for (i, &m) in members_meta.iter().enumerate() {
+        if let Some(def_id) = m.def_id.filter(|_| m.is_unannotated)
+            && let Some(&ty) = outcome.types.get(i)
+        {
+            install_member_type(env, inputs, m, def_id, ty);
+        }
+    }
+    record_fn_scc_info(
+        env,
+        &members_meta,
+        wto_heads,
+        outcome.iterations.max(1),
+        outcome.widened,
     );
 }
 
 #[derive(Clone, Copy)]
-struct SccMember {
-    decl_id: DeclId,
-    def_id: Option<DefId>,
-    is_callable: bool,
-    is_unannotated: bool,
+pub(super) struct SccMember {
+    pub(super) decl_id: DeclId,
+    pub(super) def_id: Option<DefId>,
+    pub(super) is_callable: bool,
+    pub(super) is_unannotated: bool,
 }
 
 fn collect_scc_members(
@@ -152,7 +184,7 @@ fn init_unannotated_bottoms(
     cur
 }
 
-fn install_member_type(
+pub(super) fn install_member_type(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     member: SccMember,
@@ -175,159 +207,12 @@ fn install_member_type(
     }
 }
 
-struct CompFrame<'a> {
-    head: usize,
-    body: &'a [WtoElem],
-    next_child: usize,
-    changed_in_round: bool,
-    ever_changed: bool,
-}
-
-struct WtoState {
-    cur_tys: Vec<TypeId>,
-    head_rounds: Vec<usize>,
-    total_iters: usize,
-    widened: bool,
-}
-
-/// Strictly iterative Bourdoncle WTO fixpoint driver (zero native recursion).
-fn run_wto_fixpoint(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    wto: &[WtoElem],
-    members: &[SccMember],
-    state: &mut WtoState,
-) {
-    let mut top_idx = 0usize;
-    let mut stack: Vec<CompFrame<'_>> = Vec::new();
-
-    loop {
-        let next_elem = if let Some(frame) = stack.last_mut() {
-            if frame.next_child < frame.body.len() {
-                let elem = &frame.body[frame.next_child];
-                frame.next_child += 1;
-                Some((elem, true))
-            } else {
-                step_comp_end(env, inputs, members, &mut stack, state);
-                continue;
-            }
-        } else if top_idx < wto.len() {
-            let elem = &wto[top_idx];
-            top_idx += 1;
-            Some((elem, false))
-        } else {
-            break;
-        };
-
-        if let Some((elem, in_comp)) = next_elem {
-            match elem {
-                WtoElem::Vertex(v) => {
-                    if !in_comp {
-                        state.total_iters += 1;
-                    }
-                    let ch = eval_and_update_member(env, inputs, members, v.index(), false, state);
-                    if ch && let Some(parent) = stack.last_mut() {
-                        parent.changed_in_round = true;
-                        parent.ever_changed = true;
-                    }
-                }
-                WtoElem::Component { head, body } => {
-                    let h = head.index();
-                    state.total_iters += 1;
-                    let ch = eval_and_update_member(env, inputs, members, h, true, state);
-                    stack.push(CompFrame {
-                        head: h,
-                        body,
-                        next_child: 0,
-                        changed_in_round: ch,
-                        ever_changed: ch,
-                    });
-                }
-            }
-        }
-    }
-}
-
-fn step_comp_end(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    members: &[SccMember],
-    stack: &mut Vec<CompFrame<'_>>,
-    state: &mut WtoState,
-) {
-    if let Some(frame) = stack.last_mut() {
-        let h = frame.head;
-        if frame.changed_in_round {
-            state.total_iters += 1;
-            let ch = eval_and_update_member(env, inputs, members, h, true, state);
-            frame.next_child = 0;
-            frame.changed_in_round = ch;
-            frame.ever_changed |= ch;
-        } else {
-            let any_ch = frame.ever_changed;
-            stack.pop();
-            if any_ch && let Some(parent) = stack.last_mut() {
-                parent.changed_in_round = true;
-                parent.ever_changed = true;
-            }
-        }
-    }
-}
-
-fn read_member_ty(env: &TypeEnv, member: SccMember, def_id: DefId) -> Option<TypeId> {
+pub(super) fn read_member_ty(env: &TypeEnv, member: SccMember, def_id: DefId) -> Option<TypeId> {
     if member.is_callable {
         env.fn_sigs.get(&def_id).map(|s| s.ret_ty)
     } else {
         env.def_types.get(def_id).copied()
     }
-}
-
-fn eval_and_update_member(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    members: &[SccMember],
-    idx: usize,
-    is_head: bool,
-    state: &mut WtoState,
-) -> bool {
-    let Some(&member) = members.get(idx) else {
-        return false;
-    };
-    let Some(def_id) = member.def_id.filter(|_| member.is_unannotated) else {
-        return false;
-    };
-    let prev = state.cur_tys[idx];
-    let saved_ret = env.fn_sigs.get(&def_id).map(|s| s.ret_ty);
-    let mark = env.begin_tx();
-    check_top_decl(env, inputs, member.decl_id);
-    let computed = read_member_ty(env, member, def_id).unwrap_or(env.arena.never);
-    env.rollback_tx(mark);
-    if let Some(orig) = saved_ret
-        && let Some(sig) = env.fn_sigs.get_mut(&def_id)
-    {
-        sig.ret_ty = orig;
-    }
-
-    if is_subtype(&env.arena, computed, prev).unwrap_or(false) {
-        return false;
-    }
-
-    let round = state.head_rounds[idx];
-    let next = if prev == env.arena.never {
-        computed
-    } else if is_head && round >= UNROLL_STEPS {
-        state.widened = true;
-        widen_type(&mut env.arena, prev, computed, round - UNROLL_STEPS)
-    } else {
-        env.arena.union([prev, computed])
-    };
-    state.head_rounds[idx] = round + 1;
-    if is_subtype(&env.arena, next, prev).unwrap_or(false) {
-        return false;
-    }
-    state.cur_tys[idx] = next;
-    install_member_type(env, inputs, member, def_id, next);
-    true
 }
 
 /// Runs one clean checking pass at a verified post-fixpoint so diagnostics,
@@ -438,62 +323,5 @@ fn record_fn_scc_info(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{collect_scc_members, init_unannotated_bottoms, run_final_narrowing_pass};
-    use crate::{
-        env::{FnSig, TypeEnv},
-        infer::CheckInputs,
-        standard_prelude_with_collections,
-    };
-    use zed_intern::Interner;
-    use zed_num::Int;
-    use zed_resolve::{DefId, resolve_unit};
-    use zed_span::FileId;
-    use zed_syntax::parse_module;
-    use zed_types::is_subtype;
-
-    #[test]
-    fn final_narrowing_pass_widens_underapproximated_candidate() {
-        let src = "cond: bool;\ngrow() = if cond { 42 } else { grow() + 1 };";
-        let mut interner = Interner::new();
-        let parsed = parse_module(FileId(0), src, &mut interner);
-        let prelude = standard_prelude_with_collections(&mut interner);
-        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
-        let mut env = TypeEnv::new(&resolved, &mut interner);
-        if let Some(d) = resolved.decl_def(parsed.top_decls[0]) {
-            env.set_def_type(d, env.arena.bool_ty);
-        }
-        if let Some(d) = resolved.decl_def(parsed.top_decls[1])
-            && let Some(info) = resolved.def(d)
-        {
-            let fn_ty = env.arena.func(Vec::new(), env.arena.any);
-            env.set_def_type(d, fn_ty);
-            let sig = FnSig {
-                def_id: d,
-                name: info.name,
-                params: Vec::new(),
-                ret_ty: env.arena.any,
-                is_method: false,
-                is_prelude: false,
-                span: info.span,
-                ret_span: None,
-            };
-            env.fn_sigs.insert(d, sig);
-        }
-        let inputs = CheckInputs {
-            ast: &parsed.arena,
-            resolved: &resolved,
-            interner: &interner,
-            source: Some(src),
-        };
-        let members = collect_scc_members(&inputs, &parsed.top_decls, &[1]);
-        let bottoms = init_unannotated_bottoms(&mut env, &inputs, &members);
-        let mut widened = false;
-        run_final_narrowing_pass(&mut env, &inputs, &members, &bottoms, &mut widened);
-        assert!(widened);
-        let d = members[0].def_id.unwrap_or(DefId(0));
-        let got = env.fn_sigs.get(&d).map_or(env.arena.never, |s| s.ret_ty);
-        let i42 = env.arena.int_singleton(Int::from(42i64));
-        assert!(is_subtype(&env.arena, i42, got).unwrap_or(false));
-    }
-}
+#[path = "wto_tests.rs"]
+mod tests;

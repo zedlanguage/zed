@@ -1,12 +1,17 @@
-//! Canonical RVSDG ZIR lowering for dynamic `m.patch(delta)`, `xs.patch(delta)`,
-//! and `f.patch(delta)` (`design/03-04 §4.5`, `R5-03/ddg-static-gen-b`, `F-12`).
+//! Canonical RVSDG ZIR lowering for `O(|Delta| log n)` `m.patch(delta)` plus
+//! shared [`PrimOp::CollPatch`] emission and [`PatchPlan`]/[`SplicePlan`]
+//! attachment helpers (`design/03-04 §4.5`, `R4-01b/patch-splice`).
+
+#![forbid(unsafe_code)]
 
 use zed_intern::SymId;
 use zed_num::Int;
 use zed_span::Span;
+use zed_syntax::ast::{DisplayExpr, Expr, ExprId};
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, NodeId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId,
-    ZirType,
+    COLL_PATCH_FLAG_MAP, COLL_PATCH_FLAG_MAY_UPDATE, COLL_PATCH_FLAG_RANKED, ConstVal,
+    DynamicPatchSpec, EdgeFact, NodeId, ParamSpec, PatchDomainPrune, PatchOpKind, PatchPlan,
+    PatchTargetKind, PrimOp, RegionId, RegionKind, SplicePlan, ValueId, ZirType,
 };
 
 use crate::elab::lower_expr_step::ZirLowerer;
@@ -121,256 +126,190 @@ where
     ctx.emit_gamma(reg, has_any, &[], &[br_skip, br_run], acc_fact, span)
 }
 
-/// Emits ZIR for dynamic `m.patch(delta)` (`MapPatch`).
+/// Conservatively determines in `O(|delta AST|)` iterative time whether the
+/// delta argument of a `.patch`/`.splice` call may contain `#update(closure)`.
+pub(super) fn delta_expr_may_update(ctx: &ZirLowerer<'_>, call_eid: ExprId) -> bool {
+    let delta_arg = match ctx.ast.expr(call_eid) {
+        Some(Expr::MethodCall { args, .. }) => args.first(),
+        Some(Expr::Call { args, .. }) => args.get(1),
+        _ => None,
+    };
+    let Some(root) = delta_arg.and_then(|a| a.value) else {
+        return true;
+    };
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        match ctx.ast.expr(eid) {
+            Some(Expr::Display(DisplayExpr::Empty)) => {}
+            Some(Expr::Display(DisplayExpr::Map(pairs))) => {
+                for &(_, v) in pairs {
+                    stack.push(v);
+                }
+            }
+            Some(Expr::Array(items)) | Some(Expr::Display(DisplayExpr::Set(items))) => {
+                stack.extend_from_slice(items);
+            }
+            Some(Expr::Atom(sym)) => {
+                if ctx.interner.resolve(*sym) != Some("delete") {
+                    return true;
+                }
+            }
+            Some(Expr::Call { callee, .. }) => {
+                let is_pure_edit = matches!(
+                    ctx.ast.expr(*callee),
+                    Some(Expr::Atom(sym))
+                        if matches!(ctx.interner.resolve(*sym), Some("set" | "insert"))
+                );
+                if !is_pure_edit {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Emits a single `O(|Delta| log n)` [`PrimOp::CollPatch`] node passing
+/// `(coll, delta, flags_const, set_a, insert_a, delete_a, update_a, exists_a, missing_a, oob_a)`.
+pub(super) fn emit_coll_patch_node(
+    ctx: &mut ZirLowerer<'_>,
+    coll_v: ValueId,
+    delta_v: ValueId,
+    flags: u32,
+    fact: EdgeFact,
+    span: Span,
+) -> ValueId {
+    let reg = ctx.cur_region;
+    let atoms = PatchAtoms::lookup(ctx);
+    let flags_v = emit_int(ctx, reg, i64::from(flags), span);
+    let set_v = emit_atom(ctx, reg, atoms.set, span);
+    let ins_v = emit_atom(ctx, reg, atoms.insert, span);
+    let del_v = emit_atom(ctx, reg, atoms.delete, span);
+    let upd_v = emit_atom(ctx, reg, atoms.update, span);
+    let ex_v = emit_atom(ctx, reg, atoms.exists, span);
+    let ms_v = emit_atom(ctx, reg, atoms.missing, span);
+    let oob_v = emit_atom(ctx, reg, atoms.oob, span);
+    ctx.emit_prim(
+        reg,
+        PrimOp::CollPatch,
+        &[
+            coll_v, delta_v, flags_v, set_v, ins_v, del_v, upd_v, ex_v, ms_v, oob_v,
+        ],
+        fact,
+        span,
+    )
+}
+
+/// Attaches a validated dynamic [`PatchPlan`] or [`SplicePlan`] to `ctx.builder`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "plan attachment records op kind, target, version edges, delta flags, and span"
+)]
+pub(super) fn attach_dynamic_patch_plan(
+    ctx: &mut ZirLowerer<'_>,
+    op_kind: PatchOpKind,
+    target_kind: PatchTargetKind,
+    coll_v: ValueId,
+    delta_v: ValueId,
+    out_v: ValueId,
+    may_update: bool,
+    check_oob: bool,
+    span: Span,
+) {
+    let base_ty = ctx
+        .builder
+        .module()
+        .edge_fact(coll_v)
+        .map_or(ZirType::Unknown, |f| f.ty.clone());
+    let (key_ty, val_ty) = match (&target_kind, base_ty) {
+        (PatchTargetKind::RankArray, ZirType::Array(v)) => (ZirType::Int, *v),
+        (PatchTargetKind::RankArray, _) => (ZirType::Int, ZirType::Unknown),
+        (_, ZirType::Map(k, v)) => (*k, *v),
+        (_, ZirType::Function { params, results }) => (
+            params.first().cloned().unwrap_or(ZirType::Unknown),
+            results.first().cloned().unwrap_or(ZirType::Unknown),
+        ),
+        _ => (ZirType::Unknown, ZirType::Unknown),
+    };
+    let is_map_or_fn = matches!(
+        target_kind,
+        PatchTargetKind::Map | PatchTargetKind::FunctionOverride
+    );
+    let domain_prune = PatchDomainPrune {
+        may_emit_exists: op_kind == PatchOpKind::Patch && is_map_or_fn,
+        may_emit_missing: is_map_or_fn,
+        may_emit_oob: target_kind == PatchTargetKind::RankArray && check_oob,
+    };
+    let mut spec = DynamicPatchSpec::new(delta_v);
+    spec.may_contain_insert = op_kind == PatchOpKind::Splice || is_map_or_fn;
+    spec.may_contain_delete = op_kind == PatchOpKind::Splice || is_map_or_fn;
+    spec.may_contain_update = may_update;
+    spec.keys_statically_in_domain = target_kind == PatchTargetKind::RankArray && !check_oob;
+    if coll_v != out_v && coll_v != delta_v && out_v != delta_v {
+        spec = spec.with_version_edges(coll_v, out_v);
+    }
+    if op_kind == PatchOpKind::Splice {
+        let plan = SplicePlan::new(
+            target_kind,
+            key_ty,
+            val_ty,
+            None,
+            domain_prune,
+            Vec::new(),
+            None,
+            span,
+            ctx.interner,
+        )
+        .with_dynamic_delta(spec, ctx.interner);
+        ctx.builder.attach_splice_plan(plan);
+    } else {
+        let plan = PatchPlan::new(
+            PatchOpKind::Patch,
+            target_kind,
+            key_ty,
+            val_ty,
+            None,
+            domain_prune,
+            Vec::new(),
+            None,
+            span,
+            ctx.interner,
+        )
+        .with_dynamic_delta(spec, ctx.interner);
+        ctx.builder.attach_patch_plan(plan);
+    }
+}
+
+/// Emits `O(|Delta| log(n / |Delta| + 1))` ZIR for dynamic `m.patch(delta)` (`MapPatch`).
 pub(super) fn emit_map_patch(
     ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
     map_v: ValueId,
     delta_v: ValueId,
     ranked: bool,
     fact: EdgeFact,
     span: Span,
 ) -> ValueId {
-    let reg = ctx.cur_region;
-    let atoms = PatchAtoms::lookup(ctx);
-    let keys = ctx.emit_prim(reg, PrimOp::MapKeys, &[delta_v], EdgeFact::unknown(), span);
-    let n_keys = ctx.emit_prim(reg, PrimOp::ArrayLen, &[keys], int_f(), span);
-    emit_counted_theta(ctx, reg, n_keys, map_v, &fact, span, |c, th, idx, acc| {
-        let k = c.emit_prim(
-            th,
-            PrimOp::ArrayGet,
-            &[keys, idx],
-            EdgeFact::unknown(),
-            span,
-        );
-        let raw_e = c.emit_prim(th, PrimOp::MapGet, &[delta_v, k], EdgeFact::unknown(), span);
-        if ranked {
-            let edits = c.emit_prim(th, PrimOp::MapValues, &[raw_e], EdgeFact::unknown(), span);
-            let n_ed = c.emit_prim(th, PrimOp::ArrayLen, &[edits], int_f(), span);
-            emit_counted_theta(c, th, n_ed, acc, &fact, span, |c2, th2, eidx, acc2| {
-                let ed = c2.emit_prim(
-                    th2,
-                    PrimOp::ArrayGet,
-                    &[edits, eidx],
-                    EdgeFact::unknown(),
-                    span,
-                );
-                emit_apply_map_edit(c2, th2, acc2, k, ed, atoms, &fact, span)
-            })
-        } else {
-            emit_apply_map_edit(c, th, acc, k, raw_e, atoms, &fact, span)
-        }
-    })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single map edit emission needs lowerer, region, map, key, edit, atoms, fact, and span"
-)]
-fn emit_apply_map_edit(
-    ctx: &mut ZirLowerer<'_>,
-    reg: RegionId,
-    acc: ValueId,
-    key: ValueId,
-    edit: ValueId,
-    atoms: PatchAtoms,
-    fact: &EdgeFact,
-    span: Span,
-) -> ValueId {
-    let is_set = ctx.emit_prim(reg, PrimOp::AtomIs(atoms.set), &[edit], bool_f(), span);
-    let (br_set, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let sv = ctx.emit_prim(
-        br_set,
-        PrimOp::AtomPayload,
-        &[edit],
-        EdgeFact::unknown(),
+    let may_update = delta_expr_may_update(ctx, eid);
+    let mut flags = COLL_PATCH_FLAG_MAP;
+    if ranked {
+        flags |= COLL_PATCH_FLAG_RANKED;
+    }
+    if may_update {
+        flags |= COLL_PATCH_FLAG_MAY_UPDATE;
+    }
+    let out_v = emit_coll_patch_node(ctx, map_v, delta_v, flags, fact, span);
+    attach_dynamic_patch_plan(
+        ctx,
+        PatchOpKind::Patch,
+        PatchTargetKind::Map,
+        map_v,
+        delta_v,
+        out_v,
+        may_update,
+        false,
         span,
     );
-    let after_set = ctx.emit_prim(br_set, PrimOp::MapSet, &[acc, key, sv], fact.clone(), span);
-    ctx.set_region_results(br_set, &[after_set]);
-
-    let (br_not_set, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let is_ins = ctx.emit_prim(
-        br_not_set,
-        PrimOp::AtomIs(atoms.insert),
-        &[edit],
-        bool_f(),
-        span,
-    );
-    let (br_ins, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let after_ins = emit_map_insert_op(ctx, br_ins, acc, key, edit, atoms, fact, span);
-    ctx.set_region_results(br_ins, &[after_ins]);
-
-    let (br_del_or_upd, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let is_del = ctx.emit_prim(
-        br_del_or_upd,
-        PrimOp::AtomIs(atoms.delete),
-        &[edit],
-        bool_f(),
-        span,
-    );
-    let (br_del, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let after_del = emit_map_delete_op(ctx, br_del, acc, key, atoms, fact, span);
-    ctx.set_region_results(br_del, &[after_del]);
-
-    let (br_upd, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let after_upd = emit_map_update_op(ctx, br_upd, acc, key, edit, atoms, fact, span);
-    ctx.set_region_results(br_upd, &[after_upd]);
-
-    let r_du = ctx.emit_gamma(br_del_or_upd, is_del, &[], &[br_upd, br_del], fact, span);
-    ctx.set_region_results(br_del_or_upd, &[r_du]);
-    let r_ns = ctx.emit_gamma(
-        br_not_set,
-        is_ins,
-        &[],
-        &[br_del_or_upd, br_ins],
-        fact,
-        span,
-    );
-    ctx.set_region_results(br_not_set, &[r_ns]);
-    ctx.emit_gamma(reg, is_set, &[], &[br_not_set, br_set], fact, span)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "sticky map insert helper threads lowerer, region, map, key, edit, atoms, fact, and span"
-)]
-fn emit_map_insert_op(
-    ctx: &mut ZirLowerer<'_>,
-    reg: RegionId,
-    acc: ValueId,
-    key: ValueId,
-    edit: ValueId,
-    atoms: PatchAtoms,
-    fact: &EdgeFact,
-    span: Span,
-) -> ValueId {
-    let has_k = ctx.emit_prim(reg, PrimOp::MapContains, &[acc, key], bool_f(), span);
-    let (br_abs, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let iv = ctx.emit_prim(
-        br_abs,
-        PrimOp::AtomPayload,
-        &[edit],
-        EdgeFact::unknown(),
-        span,
-    );
-    let inserted = ctx.emit_prim(br_abs, PrimOp::MapSet, &[acc, key, iv], fact.clone(), span);
-    ctx.set_region_results(br_abs, &[inserted]);
-
-    let (br_pres, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let old = ctx.emit_prim(
-        br_pres,
-        PrimOp::MapGet,
-        &[acc, key],
-        EdgeFact::unknown(),
-        span,
-    );
-    let sticky = emit_is_patch_failure(ctx, br_pres, old, atoms, span);
-    let (br_keep, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    ctx.set_region_results(br_keep, &[acc]);
-    let (br_fail, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let ex = emit_atom(ctx, br_fail, atoms.exists, span);
-    let marked = ctx.emit_prim(br_fail, PrimOp::MapSet, &[acc, key, ex], fact.clone(), span);
-    ctx.set_region_results(br_fail, &[marked]);
-    let pres_out = ctx.emit_gamma(br_pres, sticky, &[], &[br_fail, br_keep], fact, span);
-    ctx.set_region_results(br_pres, &[pres_out]);
-    ctx.emit_gamma(reg, has_k, &[], &[br_abs, br_pres], fact, span)
-}
-
-fn emit_map_delete_op(
-    ctx: &mut ZirLowerer<'_>,
-    reg: RegionId,
-    acc: ValueId,
-    key: ValueId,
-    atoms: PatchAtoms,
-    fact: &EdgeFact,
-    span: Span,
-) -> ValueId {
-    let has_k = ctx.emit_prim(reg, PrimOp::MapContains, &[acc, key], bool_f(), span);
-    let (br_abs, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let miss = emit_atom(ctx, br_abs, atoms.missing, span);
-    let marked = ctx.emit_prim(
-        br_abs,
-        PrimOp::MapSet,
-        &[acc, key, miss],
-        fact.clone(),
-        span,
-    );
-    ctx.set_region_results(br_abs, &[marked]);
-
-    let (br_pres, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let old = ctx.emit_prim(
-        br_pres,
-        PrimOp::MapGet,
-        &[acc, key],
-        EdgeFact::unknown(),
-        span,
-    );
-    let sticky = emit_is_patch_failure(ctx, br_pres, old, atoms, span);
-    let (br_keep, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    ctx.set_region_results(br_keep, &[acc]);
-    let (br_rm, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let removed = ctx.emit_prim(br_rm, PrimOp::MapRemove, &[acc, key], fact.clone(), span);
-    ctx.set_region_results(br_rm, &[removed]);
-    let pres_out = ctx.emit_gamma(br_pres, sticky, &[], &[br_rm, br_keep], fact, span);
-    ctx.set_region_results(br_pres, &[pres_out]);
-    ctx.emit_gamma(reg, has_k, &[], &[br_abs, br_pres], fact, span)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "sticky map update helper threads lowerer, region, map, key, edit, atoms, fact, and span"
-)]
-fn emit_map_update_op(
-    ctx: &mut ZirLowerer<'_>,
-    reg: RegionId,
-    acc: ValueId,
-    key: ValueId,
-    edit: ValueId,
-    atoms: PatchAtoms,
-    fact: &EdgeFact,
-    span: Span,
-) -> ValueId {
-    let has_k = ctx.emit_prim(reg, PrimOp::MapContains, &[acc, key], bool_f(), span);
-    let (br_abs, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let miss = emit_atom(ctx, br_abs, atoms.missing, span);
-    let marked = ctx.emit_prim(
-        br_abs,
-        PrimOp::MapSet,
-        &[acc, key, miss],
-        fact.clone(),
-        span,
-    );
-    ctx.set_region_results(br_abs, &[marked]);
-
-    let (br_pres, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let old = ctx.emit_prim(
-        br_pres,
-        PrimOp::MapGet,
-        &[acc, key],
-        EdgeFact::unknown(),
-        span,
-    );
-    let sticky = emit_is_patch_failure(ctx, br_pres, old, atoms, span);
-    let (br_keep, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    ctx.set_region_results(br_keep, &[acc]);
-    let (br_call, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let fn_v = ctx.emit_prim(
-        br_call,
-        PrimOp::AtomPayload,
-        &[edit],
-        EdgeFact::unknown(),
-        span,
-    );
-    let nv = ctx.emit_apply(
-        br_call,
-        ApplyTarget::Indirect,
-        &[fn_v, old],
-        &EdgeFact::unknown(),
-        span,
-    );
-    let updated = ctx.emit_prim(br_call, PrimOp::MapSet, &[acc, key, nv], fact.clone(), span);
-    ctx.set_region_results(br_call, &[updated]);
-    let pres_out = ctx.emit_gamma(br_pres, sticky, &[], &[br_call, br_keep], fact, span);
-    ctx.set_region_results(br_pres, &[pres_out]);
-    ctx.emit_gamma(reg, has_k, &[], &[br_abs, br_pres], fact, span)
+    out_v
 }

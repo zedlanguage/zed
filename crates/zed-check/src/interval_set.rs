@@ -42,10 +42,15 @@ pub const INTERVAL_SET_BRAND_ATOM: &str = "intervalSet";
 pub(crate) enum IsTestKind {
     /// Dynamic atom tag test (`x is #tag` / `x is not #tag`).
     Atom(SymId),
+    /// Dynamic universal atom test (`x is #_` with `invert = false`, or non-atom
+    /// complement test `x is T` on `T | #atoms` with `invert = true`).
+    AnyAtom { invert: bool },
     /// Statically decided boolean result (`BoolLit(b)`).
     Const(bool),
     /// Static canonical multi-interval integer test (`TestIntervalSet`).
     IntervalSet(TestIntervalSetSpec),
+    /// Dynamic runtime tag/shape/interval type test (`ZEDTY\x01\x00\x00`).
+    TypeTest(zed_zir::TypeTestSpec),
 }
 
 /// Constructs the canonical branded `IntervalSet` [`TypeId`] in `arena`.
@@ -103,7 +108,13 @@ pub(crate) fn classify_is_expr(
     if let Some(TypeNode::BoolLit(b)) = typed.expr_type(eid).and_then(|t| typed.arena.get(t)) {
         return Some(IsTestKind::Const(*b));
     }
-    extract_is_expr_spec(typed, eid, negated).map(IsTestKind::IntervalSet)
+    if let Some(invert) = crate::prelude_corpus::classify_atom_complement_is(typed, ast, eid) {
+        return Some(IsTestKind::AnyAtom { invert });
+    }
+    if let Some(spec) = extract_is_expr_spec(typed, eid, negated) {
+        return Some(IsTestKind::IntervalSet(spec));
+    }
+    crate::elab::lower_is::classify_dynamic_is_expr(typed, eid, negated).map(IsTestKind::TypeTest)
 }
 
 /// Extracts a finite `i64` [`TestIntervalSetSpec`] for an `is` expression, if applicable.

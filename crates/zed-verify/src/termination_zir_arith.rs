@@ -287,6 +287,16 @@ pub(crate) fn prim_allocates_heap(op: PrimOp, arity: usize) -> bool {
         | PrimOp::StrBytes
         | PrimOp::CodecApply
         | PrimOp::DbspApply
+        | PrimOp::KeypathShow
+        | PrimOp::KeypathOrigin
+        | PrimOp::KeypathOriginShow
+        | PrimOp::KeypathShard
+        | PrimOp::KeypathEntries
+        | PrimOp::RtCompile
+        | PrimOp::GrammarParse
+        | PrimOp::GrammarSerialize
+        | PrimOp::GrammarParseRecover
+        | PrimOp::StoreOp
         | PrimOp::StrFromBytes
         | PrimOp::CastToInt
         | PrimOp::CastToStr
@@ -313,7 +323,8 @@ pub(crate) fn prim_allocates_heap(op: PrimOp, arity: usize) -> bool {
         | PrimOp::PrefixScan
         | PrimOp::Join3
         | PrimOp::JoinDiff
-        | PrimOp::JoinNWay => true,
+        | PrimOp::JoinNWay
+        | PrimOp::CollPatch => true,
         _ => false,
     }
 }

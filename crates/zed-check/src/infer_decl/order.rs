@@ -5,9 +5,7 @@
 use std::collections::VecDeque;
 
 use zed_diag::DiagDoc;
-use zed_ds::{
-    DiGraph, DiGraphBuilder, NodeId as DsNodeId, WtoElem, bourdoncle_wto_all, tarjan_scc,
-};
+use zed_ds::{DiGraph, DiGraphBuilder, NodeId as DsNodeId, WtoElem, tarjan_scc};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, OverloadSetId, Resolution, ResolvedUnit};
@@ -166,15 +164,15 @@ fn extract_local_edges(
     local_edges
 }
 
-/// Builds the intra-SCC dataflow graph (`callee -> caller`) and its Bourdoncle WTO.
-pub(crate) fn build_scc_wto(k: usize, local_edges: &[(usize, usize)]) -> Vec<WtoElem> {
+/// Builds the intra-SCC dataflow graph (`callee -> caller`).
+pub(crate) fn build_scc_digraph(k: usize, local_edges: &[(usize, usize)]) -> DiGraph {
     let mut gb = DiGraphBuilder::with_nodes(k);
     for &(caller, callee) in local_edges {
         if caller < k && callee < k {
             gb.add_edge(DsNodeId(callee as u32), DsNodeId(caller as u32));
         }
     }
-    bourdoncle_wto_all(&gb.build())
+    gb.build()
 }
 
 /// Collects all WTO head node indices in pre-order iteratively.

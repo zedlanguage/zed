@@ -372,7 +372,7 @@ fn plan_tier_vectors_dag_schedules_and_par_fork_promotion_edges() {
         vector_width_bits: 128,
         ct_dit_active: false,
     });
-    let tv = plan_tier_vectors(&module, SimdElemKind::I64, false).expect("multi-tier");
+    let tv = plan_tier_vectors(&module, None, SimdElemKind::I64, false).expect("multi-tier");
     assert_eq!(tv.plans.len(), 1);
     assert!(tv.intrinsic_vec_rewrites >= 2);
 
@@ -384,7 +384,7 @@ fn plan_tier_vectors_dag_schedules_and_par_fork_promotion_edges() {
         exported: true,
         span: sp,
     });
-    assert!(plan_tier_vectors(&bad_mod, SimdElemKind::I64, false).is_err());
+    assert!(plan_tier_vectors(&bad_mod, None, SimdElemKind::I64, false).is_err());
     bad_mod.cpu_tiers.push(CpuTierSpec {
         name: "baseline".to_owned(),
         arch: TargetArch::host(),
@@ -392,7 +392,7 @@ fn plan_tier_vectors_dag_schedules_and_par_fork_promotion_edges() {
         vector_width_bits: 128,
         ct_dit_active: false,
     });
-    assert!(plan_tier_vectors(&bad_mod, SimdElemKind::I64, false).is_err());
+    assert!(plan_tier_vectors(&bad_mod, None, SimdElemKind::I64, false).is_err());
 
     // Real vectorizable loop exercises `tile_bytes >= 16 && tier_vec > 0` and I64 ThetaBody check.
     let loop_src = "sum_loop(n: int) -> int = loop { initial i = 0; initial acc = 0; while i < n; acc' = acc + i; i' = i + 1; }.acc;\n";
@@ -400,7 +400,7 @@ fn plan_tier_vectors_dag_schedules_and_par_fork_promotion_edges() {
         .expect("compile");
     let loop_mod = &loop_u.residual().expect("res").residual_module;
     assert_eq!(detect_simd_elem_kind(loop_mod, false), SimdElemKind::I64);
-    assert!(plan_tier_vectors(loop_mod, SimdElemKind::I64, false).is_ok());
+    assert!(plan_tier_vectors(loop_mod, None, SimdElemKind::I64, false).is_ok());
 
     // Two parallel ParBools trigger DAG coarsening (`parallel_tasks.len() >= 2`).
     let mut fork_cfg = ForkPlanConfig::default();

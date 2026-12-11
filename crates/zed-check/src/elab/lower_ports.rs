@@ -19,9 +19,7 @@ use zed_zir::port_ops::{
     OP_STDIN_READ_BYTES, OP_STDIN_READ_LINE, OP_STORE_BEGIN, OP_STORE_COMMIT, OP_STORE_DELETE,
     OP_STORE_GEN, OP_STORE_GET, OP_STORE_NEW, OP_STORE_PUT, OP_STORE_ROLLBACK,
 };
-use zed_zir::{
-    ConstVal, EdgeFact, NodeId, PortOp as ZirPortOp, PrimOp, RegionKind, ValueId, ZirType,
-};
+use zed_zir::{ConstVal, EdgeFact, NodeId, PortOp as ZirPortOp, PrimOp, ValueId, ZirType};
 
 use crate::cone_walk::walk_expr_preorder;
 use crate::elab::ElabError;
@@ -282,11 +280,16 @@ fn emit_kernel_port_spec(
 }
 
 /// Lowers any resolved standard prelude builtin call (casts, Phase-2 ports, math, bitops, strings).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "prelude emitter threads lowerer, symbol name, string flag, cast kind, arg type, args, return fact, and span"
+)]
 pub(crate) fn emit_prelude_call(
     ctx: &mut ZirLowerer<'_>,
     name: SymId,
     arg_is_str: bool,
     cast_kind: Option<PreludeCastKind>,
+    arg_ty: Option<zed_types::TypeId>,
     args: &[ValueId],
     ret_fact: EdgeFact,
     span: Span,
@@ -296,10 +299,21 @@ pub(crate) fn emit_prelude_call(
     if let (Some(kind), [x]) = (cast_kind, args) {
         return Ok(emit_zir_prelude_cast(ctx, kind, *x, ret_fact, span));
     }
+    if let Some(v) = crate::elab::lower_expr_keypath::try_emit_keypath_prelude_call(
+        ctx, text, args, &ret_fact, span,
+    ) {
+        return Ok(v);
+    }
     if let Some(res) = try_emit_zir_port_prelude(ctx, text, args, ret_fact.clone(), span) {
         return res;
     }
     match (text, args) {
+        ("show", [x]) => Ok(crate::elab::lower_show_zir::emit_zir_show(
+            ctx, *x, arg_ty, span,
+        )),
+        ("char32", [x]) => Ok(crate::elab::corpus_helpers::emit_zir_char32(
+            ctx, *x, arg_is_str, ret_fact, span,
+        )),
         ("abs", [x]) => Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Abs, &[*x], ret_fact, span)),
         ("codec_apply", [_, _, _]) => {
             Ok(ctx.emit_prim(ctx.cur_region, PrimOp::CodecApply, args, ret_fact, span))
@@ -325,20 +339,14 @@ pub(crate) fn emit_prelude_call(
         ("len", [x]) if arg_is_str => {
             Ok(ctx.emit_prim(ctx.cur_region, PrimOp::StrLen, &[*x], ret_fact, span))
         }
-        ("min" | "max", [a, b]) => {
-            let op = if text == "min" {
-                PrimOp::Lt
-            } else {
-                PrimOp::Gt
-            };
-            let r = ctx.cur_region;
-            let pred = ctx.emit_prim(r, op, &[*a, *b], EdgeFact::typed(ZirType::Bool), span);
-            let (br_f, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            ctx.set_region_results(br_f, &[*b]);
-            let (br_t, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            ctx.set_region_results(br_t, &[*a]);
-            Ok(ctx.emit_gamma(r, pred, &[], &[br_f, br_t], &ret_fact, span))
-        }
+        ("min" | "max", [a, b]) => Ok(crate::elab::lower_ad::emit_min_max_gamma(
+            ctx,
+            text == "min",
+            *a,
+            *b,
+            ret_fact,
+            span,
+        )),
         _ => Err(ElabError::UnsupportedExpr {
             kind: "unsupported prelude function",
             span,

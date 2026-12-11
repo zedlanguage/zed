@@ -31,7 +31,7 @@ enum LowerStep {
     FinishRefine(AstTypeId),
     FinishStruct(StructLowerPlan),
     FinishRecord(Vec<SymId>),
-    FinishAtomApply(SymId, usize),
+    FinishAtomApply(SymId, Vec<Option<SymId>>),
     FinishArray,
     FinishPtr,
     FinishSizedArray(AstTypeId),
@@ -185,15 +185,11 @@ fn step_lower(ctx: &mut LowerCtx<'_>, step: LowerStep) {
             ctx.out
                 .push(ctx.env.arena.record(names.into_iter().zip(field_tys)));
         }
-        LowerStep::FinishAtomApply(tag, n) => {
-            let start = ctx.out.len().saturating_sub(n);
+        LowerStep::FinishAtomApply(tag, labels) => {
+            let start = ctx.out.len().saturating_sub(labels.len());
             let args: Vec<TypeId> = ctx.out.drain(start..).collect();
-            let payload = match args.as_slice() {
-                [] => ctx.env.arena.any,
-                [only] => *only,
-                _ => ctx.env.arena.tuple(args),
-            };
-            ctx.out.push(ctx.env.arena.atom_payload(tag, payload));
+            let ty = crate::prelude_corpus::finish_atom_apply_type(ctx.env, tag, labels, args);
+            ctx.out.push(ty);
         }
         LowerStep::FinishRange(low, kind, high, span) => {
             let base = ctx.out.pop().unwrap_or(ctx.env.arena.never);
@@ -357,7 +353,8 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
 fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, ty: &AstType, span: Span) {
     match ty {
         AstType::AtomApply { name, args } => {
-            ctx.work.push(LowerStep::FinishAtomApply(*name, args.len()));
+            let labels: Vec<Option<SymId>> = args.iter().map(|a| a.name).collect();
+            ctx.work.push(LowerStep::FinishAtomApply(*name, labels));
             for arg in args.iter().rev() {
                 ctx.work.push(LowerStep::Enter(arg.ty));
             }

@@ -34,8 +34,8 @@ pub use strategy_driver::{
     select_strategy_mode, validate_cryptosafe_fast_path, validate_strategy_for_mode,
 };
 
-use guard::optimize_and_check;
 pub use guard::unsupported_table;
+use guard::{optimize_and_check, run_ad_opt_pass};
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
 use zed_opt::{
@@ -141,6 +141,8 @@ pub struct MiddleEndReport {
     pub par_fork_chunks: usize,
     /// Verified antichain multicore CPU / GPU placement decisions (`zed_opt::placement`).
     pub placement_decisions: usize,
+    /// AD algebraic identities, tuple projections, and dead nodes eliminated by `ad_opt`.
+    pub ad_nodes_eliminated: usize,
     /// Node count of the residual module before optimization.
     pub nodes_before: usize,
     /// Node count of the residual module after optimization.
@@ -160,58 +162,6 @@ impl MiddleEndReport {
     #[must_use]
     pub const fn rewrites(&self) -> usize {
         self.law_rewrites + self.fusions
-    }
-}
-
-impl std::fmt::Display for MiddleEndReport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "middle-end: level={:?} applied={} law_rewrites={} fusions={} deforested={} \
-             cert_steps={} fold_plans={} egraph_funcs={} egraph_merges={} \
-             reuse_tokens_paired={} trmc_lowered={} rec_fusions_verified={} \
-             proof_unlocks={} niche_unboxed={} ddg_vec={} \
-             vectorized_loops={} intrinsic_vec_rewrites={} bilinear_lowerings={} \
-             par_fork_chunks={} placement_decisions={} strategy=",
-            self.level,
-            self.applied,
-            self.law_rewrites,
-            self.fusions,
-            self.deforested,
-            self.cert_steps,
-            self.fold_plans,
-            self.egraph_funcs,
-            self.egraph_merges,
-            self.reuse_tokens_paired,
-            self.trmc_lowered,
-            self.rec_fusions_verified,
-            self.proof_unlocks,
-            self.niche_unboxed,
-            self.ddg_vectorizable,
-            self.vectorized_loops,
-            self.intrinsic_vec_rewrites,
-            self.bilinear_lowerings,
-            self.par_fork_chunks,
-            self.placement_decisions,
-        )?;
-        for byte in &self.strategy_digest[..8] {
-            write!(f, "{byte:02x}")?;
-        }
-        write!(
-            f,
-            " nodes={}->{} reactive_hot={} reactive_hoisted={} reactive_luts={} reactive_memos={} retained_ports={}",
-            self.nodes_before,
-            self.nodes_after,
-            self.reactive.hot_path_nodes,
-            self.reactive.hoisted_nodes,
-            self.reactive.static_luts,
-            self.reactive.memo_checkpoints,
-            self.reactive.retained_ports_admitted,
-        )?;
-        match self.skipped {
-            Some(reason) => write!(f, " skipped={reason}"),
-            None => Ok(()),
-        }
     }
 }
 
@@ -359,6 +309,11 @@ pub(crate) fn optimize_residual_with(
     optimize_residual_inner(module, interner, level, optimizer, true)
 }
 
+fn validate_and_plan_rc(module: &mut ZirModule) -> Result<ModuleRcPlan, DriverError> {
+    validate_module(module).map_err(OptError::from)?;
+    plan_and_verify_opt_rc(module)
+}
+
 fn optimize_residual_inner(
     module: &ZirModule,
     interner: &Interner,
@@ -384,7 +339,9 @@ fn optimize_residual_inner(
         MiddleEndLevel::Debug => OptStrategyMode::Debug,
         MiddleEndLevel::Release => OptStrategyMode::R7EGraphSpeed,
     };
+    let ad_cleaned = run_ad_opt_pass(module, &mut report)?;
     if let Some(table) = unsupported_table(module) {
+        let mut early_opt = ad_cleaned;
         if table == "cryptosafe_funcs" {
             let fast = validate_cryptosafe_fast_path(host_target_kind())?;
             report.strategy_digest = fast.strategy_digest;
@@ -395,19 +352,20 @@ fn optimize_residual_inner(
             let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;
             report.fold_plans = fp.total_plans;
             if fp.changed {
-                validate_module(&opt).map_err(OptError::from)?;
-                let rc = plan_and_verify_opt_rc(&mut opt)?;
-                report.nodes_after = opt.nodes.len();
-                report.applied = true;
-                report.skipped = Some(table);
-                return Ok(MiddleEndOutput {
-                    optimized: Some((opt, rc)),
-                    report,
-                    egraph_certs: Vec::new(),
-                });
+                early_opt = Some(opt);
             }
         }
         report.skipped = Some(table);
+        if let Some(mut early) = early_opt {
+            let rc = validate_and_plan_rc(&mut early)?;
+            report.nodes_after = early.nodes.len();
+            report.applied = true;
+            return Ok(MiddleEndOutput {
+                optimized: Some((early, rc)),
+                report,
+                egraph_certs: Vec::new(),
+            });
+        }
         return Ok(MiddleEndOutput {
             optimized: None,
             report,
@@ -420,15 +378,13 @@ fn optimize_residual_inner(
     } else {
         PipelineOptConfig::debug_fast()
     };
-    let (mut opt, mut rc) = optimize_and_check(module, interner, &cfg, optimizer, &mut report)?;
+    let opt_input = ad_cleaned.as_ref().unwrap_or(module);
+    let (mut opt, mut rc) = optimize_and_check(opt_input, interner, &cfg, optimizer, &mut report)?;
     let mut egraph_certs = Vec::new();
     if schedule.run_egraph {
         let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;
         report.fold_plans = fp.total_plans;
-        if fp.changed {
-            validate_module(&opt).map_err(OptError::from)?;
-            rc = plan_and_verify_opt_rc(&mut opt)?;
-        }
+        let mut needs_rc = fp.changed;
         let eg_cfg = EGraphPassConfig {
             run_newton_cost_check: schedule.run_newton_fix,
             ..EGraphPassConfig::default()
@@ -439,10 +395,9 @@ fn optimize_residual_inner(
         report.egraph_certs_verified = eg.certs.len();
         report.egraph_newton_sccs = eg.newton_sccs;
         egraph_certs = eg.certs;
-        if let Some(mut spliced) = eg.module {
-            validate_module(&spliced).map_err(OptError::from)?;
-            rc = plan_and_verify_opt_rc(&mut spliced)?;
+        if let Some(spliced) = eg.module {
             opt = spliced;
+            needs_rc = true;
         }
         let rf = reuse_fuse_pass::run_reuse_fuse_pass_opts(&opt, interner, allow_rec_transform)?;
         reuse_fuse_pass::record_report(&mut report, rf.stats);
@@ -466,8 +421,9 @@ fn optimize_residual_inner(
         report.stream_plans_fused = sf.plans_optimized;
         report.stream_fuse_certs_verified = sf.certs_verified;
         report.stream_stages_eliminated = sf.stages_eliminated;
-        if vector_par_pass::run_vector_par_passes(&mut opt, interner, &mut report)? {
-            rc = plan_and_verify_opt_rc(&mut opt)?;
+        needs_rc |= vector_par_pass::run_vector_par_passes(&mut opt, interner, &mut report)?;
+        if needs_rc {
+            rc = validate_and_plan_rc(&mut opt)?;
         }
     }
     let unlocks = compute_module_proof_unlocks(&opt, None, &schedule)?;

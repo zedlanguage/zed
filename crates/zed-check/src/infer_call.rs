@@ -1,5 +1,4 @@
-//! Iterative lambda, direct call, UFCS method call, and payload atom constructor
-//! steps for [`crate::infer::check_expr_iter`].
+//! Iterative lambda, direct call, UFCS method call, and payload atom constructor steps.
 
 use zed_intern::SymId;
 use zed_span::Span;
@@ -12,7 +11,8 @@ use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, recor
 use crate::infer_step::{PunSite, unrouted_step};
 use crate::rec::peel_mu_head;
 use crate::ty_lower::lower_type;
-use crate::ufcs_buckets::{check_infix_precedence, expected_call_arg_types_labeled};
+use crate::ufcs_buckets::check_infix_precedence;
+use crate::ufcs_buckets::overload_defaults::expected_method_arg_types;
 
 pub(crate) fn enter_infix_call(
     env: &mut TypeEnv,
@@ -86,7 +86,7 @@ pub(crate) fn step_lambda_and_calls(
             method,
             args,
             span,
-        } => enter_method_call(inputs, id, receiver, method, args, span, work),
+        } => enter_method_call(env, inputs, (id, span), receiver, method, args, work),
         Step::AfterMethodRecv {
             id,
             method,
@@ -178,10 +178,7 @@ fn enter_lambda(
                 .and_then(|v| v.get(i).copied())
                 .unwrap_or(env.arena.any),
         };
-        if let Some(def_id) = env.binder_def(p.name, p.span) {
-            env.set_def_type(def_id, pty);
-            env.bind_scope_sym(p.name, def_id);
-        }
+        crate::prelude_corpus::bind_lambda_param(env, inputs, id, i, p, pty);
         param_tys.push(pty);
     }
     let this_ty = callables.last().and_then(|frame| frame.ctx.this_ty);
@@ -295,7 +292,9 @@ fn resolve_builtin_coll_ctor(inputs: &CheckInputs<'_>, callee: ExprId) -> Option
     let (sym, name) = unshadowed_builtin_callee(inputs, callee)?;
     (crate::coll_ops::is_builtin_coll_ctor_name(name)
         || crate::join::is_builtin_join_fn_name(name)
-        || crate::stream_ops::is_builtin_stream_fn_name(name))
+        || crate::stream_ops::is_builtin_stream_fn_name(name)
+        || name == "compile"
+        || crate::persist_store_wire::StoreOpKind::from_builtin_name(name).is_some())
     .then_some(sym)
 }
 
@@ -306,7 +305,6 @@ fn resolve_builtin_remap_fn<'a>(
     let (sym, name) = unshadowed_builtin_callee(inputs, callee)?;
     crate::remap::is_builtin_remap_fn_name(name).then_some((sym, name))
 }
-
 fn unshadowed_builtin_callee<'a>(
     inputs: &'a CheckInputs<'_>,
     callee: ExprId,
@@ -411,17 +409,19 @@ fn finish_call(
 }
 
 fn enter_method_call(
+    env: &TypeEnv,
     inputs: &CheckInputs<'_>,
-    id: ExprId,
+    site: (ExprId, Span),
     receiver: ExprId,
     method: SymId,
     args: Vec<CallArg>,
-    span: Span,
     work: &mut Vec<Step>,
 ) {
-    if unshadowed_builtin_callee(inputs, receiver).is_some_and(|(_, n)| n == "IntervalSet") {
-        push_direct_call_steps(id, receiver, method, &args, None, span, work);
-        return;
+    let (id, span) = site;
+    if unshadowed_builtin_callee(inputs, receiver).is_some_and(|(_, n)| n == "IntervalSet")
+        || crate::user_grammar_wire::is_grammar_static_method(env, inputs, receiver, method)
+    {
+        return push_direct_call_steps(id, receiver, method, &args, None, span, work);
     }
     let recv_span = inputs.ast.expr_span(receiver).unwrap_or(span);
     work.push(Step::AfterMethodRecv {
@@ -446,8 +446,8 @@ fn after_method_recv(
     work: &mut Vec<Step>,
 ) {
     let (id, method, recv_span, span) = call;
-    let expected_params =
-        expected_call_arg_types_labeled(env, inputs.resolved, id, None, args, true).or_else(|| {
+    let expected_params = expected_method_arg_types(env, inputs.resolved, id, recv_ty, args)
+        .or_else(|| {
             crate::order::expected_builtin_method_param_types(env, inputs, method, recv_ty, args)
         });
     crate::arrow_names::expr_shapes::set_expected_method_arg_shapes(env, inputs, id, args);
@@ -465,7 +465,6 @@ fn after_method_recv(
     let arg_offset = usize::from(matches!(inputs.ast.expr(id), Some(Expr::Call { .. })));
     push_call_arg_steps(id, args, arg_offset, expected_params.as_deref(), work);
 }
-
 fn collect_arg_meta(args: &[CallArg]) -> Vec<(Option<SymId>, Span)> {
     args.iter()
         .filter(|a| a.value.is_some() || a.label.is_some())

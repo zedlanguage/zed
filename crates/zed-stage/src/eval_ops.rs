@@ -1,10 +1,12 @@
-//! Pure R1 scalar/prelude operations, IEEE 754 surface equality, `zed-kernel`
-//! value conversion, lexical scope frames, and labeled call argument binding.
+//! Pure R1 scalar/prelude operations, `zed-kernel` value conversion, metered
+//! kernel evaluation entrypoints, lexical scope frames, and labeled call
+//! argument binding (delegating arithmetic and prelude semantics directly to
+//! [`crate::eval_r1_kernel`] -> `zed-kernel`).
 
 use zed_check::lit::{parse_float_lexeme, parse_int_lexeme};
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
-use zed_kernel::{BuiltinAtoms, EvalConfig, MemoryPorts, Value, eval_with_ports};
+use zed_kernel::{BuiltinAtoms, Value};
 use zed_num::{CanonF32, CanonF64, Int};
 use zed_syntax::ast::{BinOp, CallArg, UnaryOp};
 use zed_types::FloatKind;
@@ -12,7 +14,12 @@ use zed_zir::{ConstVal, PrimOp, ValueId};
 
 use crate::StageLimits;
 pub use crate::eval_cache::PeCache;
-use crate::eval_r1::{PeEvalOutcome, ResidualReason};
+use crate::eval_r1::PeEvalOutcome;
+use crate::eval_r1::ResidualReason;
+use crate::eval_r1_kernel::{
+    eval_binary_metered, eval_kernel_term_metered_with_atoms, eval_prelude_metered,
+    eval_surface_eq_kernel, eval_unary_metered, synthetic_builtin_atoms,
+};
 
 /// Converts a `zed-kernel` [`Value`] to a ZIR [`ConstVal`] when representable.
 #[must_use]
@@ -46,8 +53,8 @@ pub fn const_to_kernel_value(val: &ConstVal) -> Value {
     }
 }
 
-/// Evaluates a `zed-kernel` [`zed_kernel::TermId`] under [`StageLimits::work_limit`]
-/// for direct differential checking against `zed-kernel`.
+/// Evaluates a `zed-kernel` [`zed_kernel::TermId`] under [`StageLimits`]
+/// `(W, M)` for direct differential checking and kernel-backed PE.
 #[must_use]
 pub fn eval_kernel_term_metered(
     arena: &zed_kernel::TermArena,
@@ -56,31 +63,7 @@ pub fn eval_kernel_term_metered(
     limits: StageLimits,
 ) -> PeEvalOutcome {
     let atoms = BuiltinAtoms::from_interner(interner);
-    let mut env = std::collections::BTreeMap::new();
-    let mut ports = MemoryPorts::new();
-    let cfg = EvalConfig {
-        fuel: Some(limits.work_limit),
-        ..EvalConfig::default()
-    };
-    match eval_with_ports(arena, root, &mut env, &mut ports, atoms, cfg) {
-        Ok(val) => match kernel_value_to_const(&val) {
-            Some(c) if const_val_mem_bytes(&c) <= limits.mem_limit_bytes => {
-                PeEvalOutcome::Evaluated(c)
-            }
-            Some(_) => PeEvalOutcome::Residualized {
-                reason: ResidualReason::MemoryLimitExceeded,
-            },
-            None => PeEvalOutcome::Residualized {
-                reason: ResidualReason::RuntimeFailure,
-            },
-        },
-        Err(zed_kernel::KernelError::OutOfFuel) => PeEvalOutcome::Residualized {
-            reason: ResidualReason::WorkLimitExceeded,
-        },
-        Err(_) => PeEvalOutcome::Residualized {
-            reason: ResidualReason::RuntimeFailure,
-        },
-    }
+    eval_kernel_term_metered_with_atoms(arena, root, atoms, limits)
 }
 
 /// Estimates heap/word footprint of `val` in bytes in strict `O(1)` time for
@@ -111,6 +94,71 @@ fn int_payload_bytes(n: &Int) -> usize {
 
 fn int_mem_bytes(n: &Int) -> usize {
     16 + int_payload_bytes(n)
+}
+
+/// Step and live-byte resource budget enforcing [`StageLimits`] `(W, M)` inside `eval_r1`.
+pub(crate) struct EvalBudget {
+    steps_used: u64,
+    work_limit: u64,
+    pub(crate) mem_used: usize,
+    mem_limit: usize,
+}
+
+impl EvalBudget {
+    pub(crate) const fn new(limits: StageLimits) -> Self {
+        Self {
+            steps_used: 0,
+            work_limit: limits.work_limit,
+            mem_used: 0,
+            mem_limit: limits.mem_limit_bytes,
+        }
+    }
+
+    pub(crate) fn tick(&mut self) -> Result<(), ResidualReason> {
+        self.steps_used = self.steps_used.saturating_add(1);
+        if self.steps_used > self.work_limit {
+            Err(ResidualReason::WorkLimitExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), ResidualReason> {
+        self.mem_used = self.mem_used.saturating_add(bytes);
+        if self.mem_used > self.mem_limit {
+            Err(ResidualReason::MemoryLimitExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn release_bytes(&mut self, bytes: usize) {
+        self.mem_used = self.mem_used.saturating_sub(bytes);
+    }
+
+    pub(crate) fn charge_val(&mut self, val: &ConstVal) -> Result<(), ResidualReason> {
+        self.charge_bytes(const_val_mem_bytes(val))
+    }
+
+    pub(crate) fn release_val(&mut self, val: &ConstVal) {
+        self.release_bytes(const_val_mem_bytes(val));
+    }
+
+    pub(crate) fn max_pow_bits(&self) -> u64 {
+        let rem = self.mem_limit.saturating_sub(self.mem_used);
+        let payload = rem.saturating_sub(16);
+        (payload as u64)
+            .saturating_mul(8)
+            .min(zed_num::DEFAULT_POW_MAX_BITS)
+    }
+
+    pub(crate) fn remaining_kernel_limits(&self) -> StageLimits {
+        let rem_steps = self.work_limit.saturating_sub(self.steps_used);
+        StageLimits {
+            work_limit: rem_steps.saturating_mul(8).max(8),
+            mem_limit_bytes: self.mem_limit.saturating_sub(self.mem_used),
+        }
+    }
 }
 
 /// Lexically scoped call and block environment frames for `eval_r1`, tracking
@@ -223,41 +271,25 @@ pub(crate) fn match_call_args_partial(
     Ok(assigned)
 }
 
-/// IEEE 754 surface equality matching `zed-kernel` (`-0.0 == +0.0`, `NaN != NaN`).
+/// IEEE 754 surface equality delegated directly to `zed-kernel` (`-0.0 == +0.0`, `NaN != NaN`).
 #[must_use]
 pub(crate) fn const_surface_eq(a: &ConstVal, b: &ConstVal) -> bool {
-    let as_f64 = |v: &ConstVal| match v {
-        ConstVal::F64(x) => Some(x.get()),
-        ConstVal::F32(x) => Some(f64::from(x.get())),
-        _ => None,
-    };
-    if let (Some(x), Some(y)) = (as_f64(a), as_f64(b)) {
-        x == y
-    } else {
-        a == b
-    }
+    eval_surface_eq_kernel(a, b)
 }
 
+/// Evaluates a pure prelude function via `zed-kernel` under default stage limits.
 pub(crate) fn eval_prelude_const(
     name: &str,
     args: &[ConstVal],
 ) -> Result<ConstVal, ResidualReason> {
-    match (name, args) {
-        ("abs", [ConstVal::Int(a)]) => Ok(ConstVal::Int(if a.is_negative() {
-            a.neg()
-        } else {
-            a.clone()
-        })),
-        ("min", [ConstVal::Int(a), ConstVal::Int(b)]) => {
-            Ok(ConstVal::Int(if a <= b { a.clone() } else { b.clone() }))
-        }
-        ("max", [ConstVal::Int(a), ConstVal::Int(b)]) => {
-            Ok(ConstVal::Int(if a >= b { a.clone() } else { b.clone() }))
-        }
-        ("len", [ConstVal::Str(s)]) => Ok(ConstVal::Int(Int::from(s.chars().count() as u64))),
-        ("Utf8String", [ConstVal::Str(s)]) => Ok(ConstVal::Str(s.clone())),
-        _ => Err(ResidualReason::NonStaticOperand),
-    }
+    eval_prelude_metered(
+        name,
+        args,
+        None,
+        synthetic_builtin_atoms(),
+        StageLimits::default(),
+        zed_num::DEFAULT_POW_MAX_BITS,
+    )
 }
 
 pub(crate) fn parse_int_const(interner: &Interner, sym: SymId) -> Result<ConstVal, ResidualReason> {
@@ -284,13 +316,7 @@ pub(crate) fn parse_float_const(
 }
 
 pub(crate) fn apply_unary(op: UnaryOp, val: ConstVal) -> Result<ConstVal, ResidualReason> {
-    match (op, val) {
-        (UnaryOp::Neg, ConstVal::Int(n)) => Ok(ConstVal::Int(n.neg())),
-        (UnaryOp::Neg, ConstVal::F64(f)) => Ok(ConstVal::F64(CanonF64::new(-f.get()))),
-        (UnaryOp::Neg, ConstVal::F32(f)) => Ok(ConstVal::F32(CanonF32::new(-f.get()))),
-        (UnaryOp::Not, ConstVal::Bool(b)) => Ok(ConstVal::Bool(!b)),
-        _ => Err(ResidualReason::RuntimeFailure),
-    }
+    eval_unary_metered(op, val, synthetic_builtin_atoms(), StageLimits::default())
 }
 
 pub(crate) fn apply_binary(
@@ -299,70 +325,18 @@ pub(crate) fn apply_binary(
     rhs: ConstVal,
     max_pow_bits: u64,
 ) -> Result<ConstVal, ResidualReason> {
-    match (op, lhs, rhs) {
-        (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a.add(&b))),
-        (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a.sub(&b))),
-        (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a.mul(&b))),
-        (BinOp::Div | BinOp::IntDiv, ConstVal::Int(a), ConstVal::Int(b)) => a
-            .div_euclid(&b)
-            .map(ConstVal::Int)
-            .map_err(|_| ResidualReason::RuntimeFailure),
-        (BinOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) => a
-            .rem_positive(&b)
-            .map(ConstVal::Int)
-            .map_err(|_| ResidualReason::RuntimeFailure),
-        (BinOp::Pow, ConstVal::Int(a), ConstVal::Int(b)) if !b.is_negative() => a
-            .pow_checked(&b, max_pow_bits)
-            .map(ConstVal::Int)
-            .map_err(|_| ResidualReason::MemoryLimitExceeded),
-        (BinOp::Add, ConstVal::F64(a), ConstVal::F64(b)) => {
-            Ok(ConstVal::F64(CanonF64::new(a.get() + b.get())))
-        }
-        (BinOp::Sub, ConstVal::F64(a), ConstVal::F64(b)) => {
-            Ok(ConstVal::F64(CanonF64::new(a.get() - b.get())))
-        }
-        (BinOp::Mul, ConstVal::F64(a), ConstVal::F64(b)) => {
-            Ok(ConstVal::F64(CanonF64::new(a.get() * b.get())))
-        }
-        (BinOp::Div, ConstVal::F64(a), ConstVal::F64(b)) => {
-            Ok(ConstVal::F64(CanonF64::new(a.get() / b.get())))
-        }
-        (BinOp::Add, ConstVal::F32(a), ConstVal::F32(b)) => {
-            Ok(ConstVal::F32(CanonF32::new(a.get() + b.get())))
-        }
-        (BinOp::Sub, ConstVal::F32(a), ConstVal::F32(b)) => {
-            Ok(ConstVal::F32(CanonF32::new(a.get() - b.get())))
-        }
-        (BinOp::Mul, ConstVal::F32(a), ConstVal::F32(b)) => {
-            Ok(ConstVal::F32(CanonF32::new(a.get() * b.get())))
-        }
-        (BinOp::Div, ConstVal::F32(a), ConstVal::F32(b)) => {
-            Ok(ConstVal::F32(CanonF32::new(a.get() / b.get())))
-        }
-        (BinOp::Eq, a, b) => Ok(ConstVal::Bool(const_surface_eq(&a, &b))),
-        (BinOp::Ne, a, b) => Ok(ConstVal::Bool(!const_surface_eq(&a, &b))),
-        (BinOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a < b)),
-        (BinOp::Le, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a <= b)),
-        (BinOp::Gt, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a > b)),
-        (BinOp::Ge, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a >= b)),
-        (BinOp::Lt, ConstVal::F64(a), ConstVal::F64(b)) => Ok(ConstVal::Bool(a.get() < b.get())),
-        (BinOp::Le, ConstVal::F64(a), ConstVal::F64(b)) => Ok(ConstVal::Bool(a.get() <= b.get())),
-        (BinOp::Gt, ConstVal::F64(a), ConstVal::F64(b)) => Ok(ConstVal::Bool(a.get() > b.get())),
-        (BinOp::Ge, ConstVal::F64(a), ConstVal::F64(b)) => Ok(ConstVal::Bool(a.get() >= b.get())),
-        (BinOp::Lt, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() < b.get())),
-        (BinOp::Le, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() <= b.get())),
-        (BinOp::Gt, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() > b.get())),
-        (BinOp::Ge, ConstVal::F32(a), ConstVal::F32(b)) => Ok(ConstVal::Bool(a.get() >= b.get())),
-        (BinOp::Add | BinOp::Concat, ConstVal::Str(mut a), ConstVal::Str(b)) => {
-            a.push_str(&b);
-            Ok(ConstVal::Str(a))
-        }
-        _ => Err(ResidualReason::RuntimeFailure),
-    }
+    eval_binary_metered(
+        op,
+        lhs,
+        rhs,
+        synthetic_builtin_atoms(),
+        StageLimits::default(),
+        max_pow_bits,
+    )
 }
 
 /// Shared scalar [`PrimOp`] constant folder used by `residual.rs` so ZIR folding
-/// stays 100% consistent with `eval_r1` (`div_euclid`, `rem_positive`, IEEE 754 `==`, `Pow`).
+/// stays 100% consistent with `zed-kernel` (`div_euclid`, `rem_positive`, IEEE 754 `==`, `Pow`).
 pub(crate) fn eval_zir_prim_const<'a>(
     op: PrimOp,
     ins: &[ValueId],
@@ -372,7 +346,7 @@ pub(crate) fn eval_zir_prim_const<'a>(
     match (op, ins) {
         (PrimOp::Neg, &[a]) => apply_unary(UnaryOp::Neg, lookup(a)?.clone()).ok(),
         (PrimOp::Not, &[a]) => apply_unary(UnaryOp::Not, lookup(a)?.clone()).ok(),
-        (PrimOp::Abs, &[a]) => eval_prelude_const("abs", &[lookup(a)?.clone()]).ok(),
+        (PrimOp::Abs, &[a]) => eval_prelude_const("abs", std::slice::from_ref(lookup(a)?)).ok(),
         (PrimOp::And, &[a, b]) => match (lookup(a)?, lookup(b)?) {
             (ConstVal::Bool(x), ConstVal::Bool(y)) => Some(ConstVal::Bool(*x && *y)),
             _ => None,

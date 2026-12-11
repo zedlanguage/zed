@@ -12,6 +12,7 @@ use zed_ds::{Id, WtoElem};
 use zed_zir::ConstVal;
 
 use crate::dag::{CompileDag, CompileNodeId, CycleWitness, DagAnalysis, NodeStatus};
+pub use crate::dag_cycle::walk_wto_scc_members;
 use crate::dag_cycle::{compute_initial_degrees, propagate_initial_pe_dirty};
 
 /// Result returned by [`DagExecutor::execute_check`] for a checker node.
@@ -61,10 +62,18 @@ pub trait DagExecutor {
     /// Solves a purely iterable SCC once using its Bourdoncle WTO; returns `true` on success.
     fn solve_iterable_scc(
         &mut self,
-        _dag: &CompileDag,
-        _members: &[CompileNodeId],
-        _wto: &[WtoElem],
+        dag: &CompileDag,
+        members: &[CompileNodeId],
+        wto: &[WtoElem],
     ) -> bool {
+        let Some(ordered) = walk_wto_scc_members(members, wto) else {
+            return false;
+        };
+        for (node, _is_head) in ordered {
+            if matches!(self.execute_check(dag, node), CheckOutcome::Poisoned) {
+                return false;
+            }
+        }
         true
     }
 }

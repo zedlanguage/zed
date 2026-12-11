@@ -27,6 +27,7 @@ pub(crate) enum KCallKind {
         name: SymId,
         arg_is_str: bool,
         cast_kind: Option<PreludeCastKind>,
+        arg_ty: Option<zed_types::TypeId>,
     },
 }
 
@@ -121,6 +122,7 @@ pub(crate) enum KStep {
     },
     FinishLambda {
         params: Vec<SymId>,
+        pat_slots: Vec<(zed_syntax::ast::PatId, SymId)>,
         mark: usize,
         prev_non_tail: u32,
         self_rec_sym: Option<SymId>,
@@ -147,6 +149,7 @@ pub(crate) enum KStep {
     Remap(Box<KRemapStep>),
     R3(Box<KR3Step>),
     Stream(Box<crate::elab::lower_stream::KStreamStep>),
+    R7(Box<crate::elab::lower_r7_wire::KR7Step>),
     Reduce(Box<crate::elab::kernel_bridge_reduce::KReduceStep>),
     FinishStringInterp(crate::elab::lower_interp::KInterpStep),
 }
@@ -310,11 +313,22 @@ pub(crate) fn finish_kis(
             }
             t
         }
+        crate::interval_set::IsTestKind::AnyAtom { invert } => {
+            crate::elab::corpus_khelpers::emit_kernel_is_any_atom(
+                ctx,
+                target,
+                invert ^ negated,
+                span,
+            )
+        }
         crate::interval_set::IsTestKind::Const(b) => {
             ctx.arena.alloc_spanned(Term::Lit(Value::Bool(b)), span)
         }
         crate::interval_set::IsTestKind::IntervalSet(spec) => {
             crate::interval_set::emit_kernel_test_interval_set(ctx, &spec, target, span)
+        }
+        crate::interval_set::IsTestKind::TypeTest(spec) => {
+            crate::elab::lower_is::emit_kernel_type_test(ctx, &spec, target, span)
         }
     };
     vals.push(term);
@@ -351,6 +365,7 @@ pub(crate) fn emit_kprelude(
     sym: SymId,
     arg_is_str: bool,
     cast_kind: Option<PreludeCastKind>,
+    arg_ty: Option<zed_types::TypeId>,
     args: &[TermId],
     span: Span,
 ) -> Result<TermId, ElabError> {
@@ -367,12 +382,20 @@ pub(crate) fn emit_kprelude(
         return res;
     }
     match (text, args) {
+        ("show", [x]) => Ok(crate::elab::lower_show_kernel::emit_kernel_show(
+            ctx, *x, arg_ty, span,
+        )),
         ("abs", [x]) => Ok(kprim(ctx, Prim::Abs, vec![*x], span)),
+        ("char32", [x]) => Ok(crate::elab::corpus_khelpers::emit_kernel_char32(
+            ctx, *x, arg_is_str, span,
+        )),
         ("min", [a, b]) => Ok(kprim(ctx, Prim::Min, vec![*a, *b], span)),
         ("max", [a, b]) => Ok(kprim(ctx, Prim::Max, vec![*a, *b], span)),
         ("len", [x]) if arg_is_str => Ok(kprim(ctx, Prim::StrLen, vec![*x], span)),
         ("from_codepoint", [cp]) => Ok(kprim(ctx, Prim::StrFromCodepoint, vec![*cp], span)),
         ("codec_apply", [_, _, _]) => Ok(kprim(ctx, Prim::CodecApply, args.to_vec(), span)),
+        ("keypath_shard", [_, _, _]) => Ok(kprim(ctx, Prim::KeypathShard, args.to_vec(), span)),
+        ("keypaths", [coll]) => Ok(kprim(ctx, Prim::KeypathEntries, vec![*coll], span)),
         ("str_from_bytes", [bs]) => Ok(kprim(ctx, Prim::StrFromBytes, vec![*bs], span)),
         _ => Err(ElabError::UnsupportedExpr {
             kind: "unsupported prelude function",

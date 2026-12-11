@@ -134,32 +134,47 @@ pub struct RemapTable {
     pub boundary_ty: TypeId,
     /// Pre-interned `#boundary | #boundary(..)` union type for overlap checks.
     pub boundary_any_ty: TypeId,
+    /// `R3-02a` keypath provenance, opaque `Origin`, `Expr::Remap`, and `::names` side-table.
+    pub wire: crate::keypath_check::RemapWireTable,
+    /// Pre-interned `#invalid` atom symbol.
+    pub(crate) invalid_sym: SymId,
+    /// Pre-interned `#invalid` atom type.
+    pub(crate) invalid_ty: TypeId,
+    /// Pre-interned `#none` atom type.
+    pub(crate) none_ty: TypeId,
 }
 
 impl RemapTable {
     /// Initializes an empty remap table with pre-interned `#collision`,
-    /// `#emptyLevelDropped`, and `#boundary` symbols and atom types.
+    /// `#emptyLevelDropped`, `#boundary`, `#invalid`, and `#none` symbols and atom types.
     #[must_use]
     pub fn new(arena: &mut TypeArena, interner: &mut Interner) -> Self {
-        let collision_sym = interner.intern("collision");
-        let collision_ty = arena.atom(collision_sym);
-        let empty_level_dropped_sym = interner.intern("emptyLevelDropped");
-        let empty_level_dropped_ty = arena.atom(empty_level_dropped_sym);
-        let boundary_sym = interner.intern("boundary");
+        let (collision_sym, empty_level_dropped_sym, boundary_sym, invalid_sym, none_sym) = (
+            interner.intern("collision"),
+            interner.intern("emptyLevelDropped"),
+            interner.intern("boundary"),
+            interner.intern("invalid"),
+            interner.intern("none"),
+        );
         let boundary_ty = arena.atom(boundary_sym);
         let boundary_pay = arena.atom_any_payload(boundary_sym);
         let boundary_any_ty = arena.union([boundary_ty, boundary_pay]);
+        let wire = crate::keypath_check::RemapWireTable::new(arena, interner);
         Self {
             plans: FastHashMap::default(),
             injective_fns: FastHashMap::default(),
             unique_fields: FastHashMap::default(),
             collision_sym,
-            collision_ty,
+            collision_ty: arena.atom(collision_sym),
             empty_level_dropped_sym,
-            empty_level_dropped_ty,
+            empty_level_dropped_ty: arena.atom(empty_level_dropped_sym),
             boundary_sym,
             boundary_ty,
             boundary_any_ty,
+            wire,
+            invalid_sym,
+            invalid_ty: arena.atom(invalid_sym),
+            none_ty: arena.atom(none_sym),
         }
     }
 }
@@ -242,22 +257,17 @@ pub fn extract_collection_shape(arena: &mut TypeArena, ty: TypeId) -> Option<Col
     let norm = join_morphism_union(arena, ty).unwrap_or(ty);
     match arena.get(norm)?.clone() {
         TypeNode::Morphism {
-            guarantee,
-            permission,
-            val,
+            guarantee: g,
+            permission: p,
+            val: v,
             finite,
-        } => Some(CollShape::new(
-            guarantee, permission, val, finite, false, false,
-        )),
+        } => Some(CollShape::new(g, p, v, finite, false, false)),
         TypeNode::Array { elem, len } => {
             let (g, p) = match len.and_then(|d| d.interval().as_singleton().cloned()) {
                 Some(n) if n.is_zero() => (arena.never, arena.never),
                 Some(n) if n.is_positive() => {
-                    let hi = n.sub(&Int::one());
-                    let d = arena.int_interval(Interval::closed(
-                        Bound::Finite(Int::zero()),
-                        Bound::Finite(hi),
-                    ));
+                    let hi = Bound::Finite(n.sub(&Int::one()));
+                    let d = arena.int_interval(Interval::closed(Bound::Finite(Int::zero()), hi));
                     (d, d)
                 }
                 _ => (
@@ -267,15 +277,10 @@ pub fn extract_collection_shape(arena: &mut TypeArena, ty: TypeId) -> Option<Col
             };
             Some(CollShape::new(g, p, elem, true, true, false))
         }
-        TypeNode::Set(elem) => Some(CollShape::new(arena.never, elem, elem, true, false, true)),
-        TypeNode::Range { elem, finite } => Some(CollShape::new(
-            arena.never,
-            elem,
-            elem,
-            finite,
-            false,
-            false,
-        )),
+        TypeNode::Set(e) => Some(CollShape::new(arena.never, e, e, true, false, true)),
+        TypeNode::Range { elem: e, finite } => {
+            Some(CollShape::new(arena.never, e, e, finite, false, false))
+        }
         _ => None,
     }
 }
@@ -310,8 +315,7 @@ pub fn check_truncate_conservation(
     if dom.is_empty() || dom.is_singleton() {
         return ConservationOutcome::CollisionFree(synthesize_identity_cert());
     }
-    let has_concrete_witness = !matches!(dom, KeyDomain::Unbounded);
-    let diag = if has_concrete_witness {
+    let diag = if !matches!(dom, KeyDomain::Unbounded) {
         build_truncate_collision(env, kept_key_ty, dropped_key_ty, span, interner, source)
     } else {
         let refusal = InjectivityRefusal {
@@ -362,7 +366,7 @@ pub(crate) fn try_check_remap_field(
     }
     let atoms_r = extract_atoms(&mut env.arena, recv_ty);
     let pure_r = without_atoms(&mut env.arena, recv_ty);
-    let shape = extract_collection_shape(&mut env.arena, pure_r)?;
+    let shape = crate::order::extract_order_coll_shape(&mut env.arena, pure_r)?;
     let recv_expr = match inputs.ast.expr(id) {
         Some(Expr::Field { receiver, .. } | Expr::SafeField { receiver, .. }) => Some(*receiver),
         _ => None,
@@ -379,6 +383,18 @@ pub(crate) fn try_check_remap_field(
 /// Checks built-in remap, grouping, and filtering methods:
 /// `.rekey`, `.inverse`, `.image`, `.group`, `.where`, `.map`, and calculus
 /// `reindex`, `discard`, `discardTopDown`.
+const REMAP_METHODS: &[&str] = &[
+    "rekey",
+    "reindex",
+    "inverse",
+    "image",
+    "group",
+    "where",
+    "discard",
+    "discardTopDown",
+    "map",
+];
+
 pub(crate) fn try_check_remap_method(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
@@ -388,25 +404,14 @@ pub(crate) fn try_check_remap_method(
     span: Span,
 ) -> Option<TypeId> {
     let mname = inputs.interner.resolve(method)?;
-    if !matches!(
-        mname,
-        "rekey"
-            | "reindex"
-            | "inverse"
-            | "image"
-            | "group"
-            | "where"
-            | "discard"
-            | "discardTopDown"
-            | "map"
-    ) {
+    if !REMAP_METHODS.contains(&mname) {
         return None;
     }
     let recv_arg = args.first()?;
     let rest = &args[1..];
     let atoms_r = extract_atoms(&mut env.arena, recv_arg.ty);
     let pure_r = without_atoms(&mut env.arena, recv_arg.ty);
-    let shape = extract_collection_shape(&mut env.arena, pure_r)?;
+    let shape = crate::order::extract_order_coll_shape(&mut env.arena, pure_r)?;
 
     let (recv_expr, arg_exprs) = extract_call_arg_exprs_aligned(inputs.ast, call_id);
     let core = match mname {

@@ -156,6 +156,9 @@ fn route_step(
         Step::AfterReduceLhs { .. } | Step::FinishReduce { .. } => {
             crate::ops_reduce::step_reduce(env, inputs, step, work, vals);
         }
+        Step::AfterRemapSource { .. } | Step::FinishRemap(_) => {
+            crate::remap_expr::step_remap_expr(env, inputs, step, work, vals);
+        }
         Step::EnterBlock { .. }
         | Step::ExecStmt(_)
         | Step::FinishBindStmt { .. }
@@ -216,7 +219,7 @@ fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals:
         facet,
     } = step
     {
-        finish_facet_expr(env, inputs.interner, id, arg_count, keep_base, facet, vals);
+        finish_facet_expr(env, inputs, id, arg_count, keep_base, facet, vals);
         return;
     }
     if matches!(step, Step::PopDiscard) {
@@ -394,6 +397,7 @@ fn enter_op_or_coll(
             push_synth_rev(items, work);
         }
         Expr::ParBool { .. } | Expr::Index { .. } => enter_par_or_index(id, expr, span, work),
+        Expr::Remap(r) => crate::remap_expr::enter_remap_expr(id, r, span, work),
         _ => return false,
     }
     true

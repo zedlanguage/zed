@@ -158,6 +158,7 @@ fn ssa_emit_helpers_reactive_resource_rpc_lower_cleanly_to_object() -> TestRes {
         inspect_capture: None,
         tail_calls_lowered: 0,
         loop_gen_thetas_lowered: 0,
+        linalg_kernels_lowered: 0,
         val_map_scratch: FuncValMap::with_len(zir.values.len()),
         ext,
         par_bool,

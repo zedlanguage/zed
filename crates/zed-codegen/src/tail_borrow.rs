@@ -199,7 +199,15 @@ pub(crate) fn can_direct_tail_call(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> bool {
-    if zir.intrinsic_of(target_fid).is_some() || rc.restituted_call(nid).is_some() {
+    if zir.intrinsic_of(target_fid).is_some()
+        || rc.restituted_call(nid).is_some()
+        || rc
+            .callee_restitute()
+            .propagated_calls
+            .range((nid, 0)..=(nid, u32::MAX))
+            .next()
+            .is_some()
+    {
         return false;
     }
     let Some(callee_def) = zir.funcs.get(target_fid) else {

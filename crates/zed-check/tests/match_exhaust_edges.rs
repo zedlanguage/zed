@@ -439,20 +439,35 @@ main() -> int = {
 
 #[test]
 fn unsupported_dynamic_is_and_range_and_list_patterns_return_clean_elab_errors() {
-    // All inputs are WELL-TYPED (zero check errors) so elaboration reaches ZIR & Kernel pattern lowering!
-    let cases = [
+    // Dynamic `is` on multi-carrier unions, `any`, tuples, and structs now elaborates cleanly in Wave 2.
+    let ok_cases = [
         // Multi-carrier dynamic `is` (`int | bool`)
         "f(x: int | bool) -> int = match x { (n is int) -> n, _ -> 0 };",
-        // `is` on `any`
-        "f(x: any) -> int = match x { (n is int) -> n, _ -> 0 };",
-        // Unsupported compound type in `is` (tuple type)
+        // Compound type in `is` (tuple type)
         "f(x: (int, int)) -> int = match x { (is (int, int)) -> 1 };",
-        // Unsupported named struct type in `is`
+        // Named struct type in `is`
         "struct S { x: int }\nf(x: S) -> int = match x { (is S) -> 1 };",
-        // List pattern inside a match that also has a Range arm (hits kernel_bridge_pat_ext unsupported)
+    ];
+    for src in ok_cases {
+        let mut interner = Interner::new();
+        let (parsed, resolved, typed) = check_module_source(FileId(0), src, &mut interner);
+        assert!(
+            !typed.has_errors(),
+            "expected well-typed case:\n{src}\ndiags: {:?}",
+            typed.diags.as_slice()
+        );
+        let res = elaborate_checked(&parsed.arena, &resolved, &typed, &interner);
+        assert!(
+            res.is_ok(),
+            "expected Wave-2 elaboration Ok for:\n{src}\ngot: {res:?}"
+        );
+    }
+    // Unresolved `any` and list+range match arm combinations still return clean ElabErrors.
+    let err_cases = [
+        "f(x: any) -> int = match x { (n is int) -> n, _ -> 0 };",
         "f(x: [int] | #a(int)) -> int = match x { #a(0..=5) -> 1, [a, ..rest] -> 2, _ -> 0 };",
     ];
-    for src in cases {
+    for src in err_cases {
         let mut interner = Interner::new();
         let (parsed, resolved, typed) = check_module_source(FileId(0), src, &mut interner);
         assert!(
@@ -464,12 +479,11 @@ fn unsupported_dynamic_is_and_range_and_list_patterns_return_clean_elab_errors()
         assert!(res.is_err(), "expected clean ElabError for:\n{src}");
     }
 
-    // Exercise `lower_unit_to_zir` directly for non-integer range bounds, always-false `is` carrier,
-    // and tuple sub-pattern `any` carrier refusal in `lower_expr_pat_bind`.
+    // Exercise `lower_unit_to_zir` directly for non-integer range bounds (still rejected),
+    // while dynamic `is` inside tuple sub-pattern and always-false `is` carrier now lower cleanly.
     for bad_zir in [
         r#"f(x: int) -> int = match x { ("a"..=5) -> 1, _ -> 0 };"#,
         "f(x: int) -> int = match x { (0..=1.5) -> 1, _ -> 0 };",
-        "f(t: (int, any)) -> int = match t { (1, (is int)) -> 1, _ -> 0 };",
     ] {
         let mut interner = Interner::new();
         let (parsed, resolved, typed) = check_module_source(FileId(0), bad_zir, &mut interner);
@@ -482,14 +496,16 @@ fn unsupported_dynamic_is_and_range_and_list_patterns_return_clean_elab_errors()
         );
         assert!(res.is_err(), "expected ZIR ElabError for:\n{bad_zir}");
     }
-    let mut i_false = Interner::new();
-    let (p_f, r_f, t_f) = check_module_source(
-        FileId(0),
+    for ok_zir in [
+        "f(t: (int, any)) -> int = match t { (1, (is int)) -> 1, _ -> 0 };",
         "f(x: int) -> int = match x { (is bool) -> 1, _ -> 0 };",
-        &mut i_false,
-    );
-    assert!(
-        zed_check::elab::lower_unit_to_zir(&p_f.arena, &p_f.top_decls, &r_f, &t_f, &i_false)
-            .is_ok()
-    );
+    ] {
+        let mut i_ok = Interner::new();
+        let (p_ok, r_ok, t_ok) = check_module_source(FileId(0), ok_zir, &mut i_ok);
+        assert!(
+            zed_check::elab::lower_unit_to_zir(&p_ok.arena, &p_ok.top_decls, &r_ok, &t_ok, &i_ok)
+                .is_ok(),
+            "expected ZIR lowering Ok for:\n{ok_zir}"
+        );
+    }
 }

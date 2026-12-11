@@ -8,8 +8,8 @@ use zed_syntax::ast::{AstArena, Expr, ExprId};
 
 use crate::env::TypeEnv;
 use crate::gen_check::boundary::boundary_sym::{
-    SymBoundaryBox, SymReadDemand, check_sym_boundary_collisions, check_sym_box_overlap,
-    check_sym_read_obligation, extract_index_key_sym_interval, extract_sym_endpoint,
+    SymBoundaryBox, SymReadDemand, check_sym_box_overlap, check_sym_read_obligation,
+    extract_index_key_sym_interval, extract_sym_endpoint,
 };
 use crate::gen_check::boundary::hyperplane::{HyperplaneOutcome, solve_hyperplane_wavefront};
 use crate::gen_check::boundary::{
@@ -206,7 +206,9 @@ fn report_md_collisions(
         );
         emit_gen_error(env, E_GEN_BOUNDARY_COLLISION, col.second_span, msg);
     }
-    for (span, witness) in check_sym_boundary_collisions(sym_bounds) {
+    for (span, witness) in
+        super::indexed_bounds_1d::check_sym_boundary_collisions_env(env, sym_bounds)
+    {
         let msg = format!("duplicate multi-dimensional boundary for `{name}` at {witness:?}");
         emit_gen_error(env, E_GEN_BOUNDARY_COLLISION, span, msg);
     }

@@ -2,10 +2,10 @@
 //! strictly by [`crate::StageLimits`] `(W, M)` with content-addressed BLAKE3
 //! memoization and `zed-kernel` value interop.
 
-use zed_check::elab::unescape_string_lit;
+use zed_check::elab::{parse_rat_lit, unescape_string_lit};
 use zed_hash::{Digest, FastHashMap};
 use zed_intern::{Interner, SymId};
-use zed_num::DEFAULT_POW_MAX_BITS;
+use zed_kernel::BuiltinAtoms;
 use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, Decl, DeclId, Expr, ExprId, Stmt, UnaryOp};
 use zed_zir::{ConstVal, Purity};
@@ -13,10 +13,12 @@ use zed_zir::{ConstVal, Purity};
 use crate::StageLimits;
 use crate::ast_walk::unwrap_decl_id;
 use crate::eval_memo::CallMemo;
-use crate::eval_ops::{ScopeFrames, apply_binary, apply_unary, parse_float_const, parse_int_const};
+pub(crate) use crate::eval_ops::EvalBudget;
+use crate::eval_ops::{ScopeFrames, parse_float_const, parse_int_const};
 use crate::eval_r1_call::{
     check_call_frame_bubbles, enter_eval_string_interp, finish_eval_call, finish_eval_string_interp,
 };
+use crate::eval_r1_kernel::{builtin_atoms_from_ref, eval_binary_metered, eval_unary_metered};
 use crate::purity::{is_expr_syntactically_pure, propagate_transitive_impurity};
 
 pub use crate::eval_memo::{eval_r1_expr, eval_r1_expr_with_cache};
@@ -128,60 +130,6 @@ fn decl_has_fuel_annot(ast: &AstArena, interner: &Interner, mut decl_id: DeclId)
     false
 }
 
-pub(crate) struct EvalBudget {
-    steps_used: u64,
-    work_limit: u64,
-    mem_used: usize,
-    mem_limit: usize,
-}
-
-impl EvalBudget {
-    const fn new(limits: StageLimits) -> Self {
-        Self {
-            steps_used: 0,
-            work_limit: limits.work_limit,
-            mem_used: 0,
-            mem_limit: limits.mem_limit_bytes,
-        }
-    }
-
-    fn tick(&mut self) -> Result<(), ResidualReason> {
-        self.steps_used = self.steps_used.saturating_add(1);
-        if self.steps_used > self.work_limit {
-            Err(ResidualReason::WorkLimitExceeded)
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), ResidualReason> {
-        self.mem_used = self.mem_used.saturating_add(bytes);
-        if self.mem_used > self.mem_limit {
-            Err(ResidualReason::MemoryLimitExceeded)
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn release_bytes(&mut self, bytes: usize) {
-        self.mem_used = self.mem_used.saturating_sub(bytes);
-    }
-
-    fn charge_val(&mut self, val: &ConstVal) -> Result<(), ResidualReason> {
-        self.charge_bytes(const_val_mem_bytes(val))
-    }
-
-    fn release_val(&mut self, val: &ConstVal) {
-        self.release_bytes(const_val_mem_bytes(val));
-    }
-
-    fn max_pow_bits(&self) -> u64 {
-        let rem = self.mem_limit.saturating_sub(self.mem_used);
-        let payload = rem.saturating_sub(16);
-        (payload as u64).saturating_mul(8).min(DEFAULT_POW_MAX_BITS)
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "internal evaluation entry threads AST, resolution, interner, root expr, known consts, pure table, limits, and optional call memo"
@@ -202,6 +150,7 @@ pub(crate) fn eval_r1_expr_inner(
         ast,
         resolved,
         interner,
+        atoms: builtin_atoms_from_ref(interner),
         known_consts,
         pure_fns,
     };
@@ -215,6 +164,7 @@ pub(crate) struct EvalCtx<'a> {
     pub(crate) ast: &'a AstArena,
     pub(crate) resolved: &'a ResolvedUnit,
     pub(crate) interner: &'a Interner,
+    pub(crate) atoms: BuiltinAtoms,
     pub(crate) known_consts: &'a FastHashMap<DefId, ConstVal>,
     pub(crate) pure_fns: &'a PureFnTable,
 }
@@ -291,13 +241,21 @@ fn step_eval_work(
             push_val(v, vals, budget)?;
         }
         EvalStep::Unary(op) => {
-            let out = apply_unary(op, pop_val(vals, budget)?)?;
+            let operand = pop_val(vals, budget)?;
+            let out = eval_unary_metered(op, operand, ctx.atoms, budget.remaining_kernel_limits())?;
             push_val(out, vals, budget)?;
         }
         EvalStep::Binary(op) => {
             let r = pop_val(vals, budget)?;
             let l = pop_val(vals, budget)?;
-            let out = apply_binary(op, l, r, budget.max_pow_bits())?;
+            let out = eval_binary_metered(
+                op,
+                l,
+                r,
+                ctx.atoms,
+                budget.remaining_kernel_limits(),
+                budget.max_pow_bits(),
+            )?;
             push_val(out, vals, budget)?;
         }
         EvalStep::ShortLhs(op, rhs) => {
@@ -360,6 +318,11 @@ fn enter_eval_expr(
     let expr = ctx.ast.expr(eid).ok_or(ResidualReason::RuntimeFailure)?;
     match expr {
         Expr::Int(sym) => push_val(parse_int_const(ctx.interner, *sym)?, vals, budget),
+        Expr::Rat(sym) => {
+            let raw = resolve_sym(ctx, *sym)?;
+            let r = parse_rat_lit(raw).ok_or(ResidualReason::RuntimeFailure)?;
+            push_val(ConstVal::Rat(r), vals, budget)
+        }
         Expr::Float(sym) => push_val(parse_float_const(ctx.interner, *sym)?, vals, budget),
         Expr::Bool(b) => push_val(ConstVal::Bool(*b), vals, budget),
         Expr::String(sym) => {

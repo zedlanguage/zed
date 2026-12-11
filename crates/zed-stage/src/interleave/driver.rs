@@ -205,6 +205,7 @@ fn compile_interleave_base(
         (Default::default(), limits, false),
         interner,
         None,
+        None,
     )?)
 }
 

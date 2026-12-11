@@ -46,20 +46,28 @@ impl CandidateFolder<'_> {
         decl_meta: &DeclMeta,
         preserve_base: &[bool],
     ) -> Result<(), StageError> {
-        let intrinsic_fids: FastHashSet<FuncId> = self
+        let mut protected_fids: FastHashSet<FuncId> = self
             .src
             .intrinsics
             .iter()
             .map(|t| t.func)
             .chain(self.src.foreign_imports.iter().map(|i| i.func))
             .collect();
+        protected_fids.extend(self.src.linalg_tags.iter().map(|t| t.func));
+        protected_fids.extend(
+            self.src
+                .ad_sites
+                .iter()
+                .filter(|s| !s.lowered)
+                .map(|s| s.func),
+        );
         for (ci, outcome) in self.input.spec.specs.iter().enumerate() {
             let base_fn = (!preserve_base.get(ci).copied().unwrap_or(false))
                 .then(|| {
                     self.input
                         .func_ids
                         .get(outcome.def)
-                        .filter(|fid| !intrinsic_fids.contains(fid))
+                        .filter(|fid| !protected_fids.contains(fid))
                         .and_then(|&fid| self.src.funcs.get(fid))
                 })
                 .flatten();

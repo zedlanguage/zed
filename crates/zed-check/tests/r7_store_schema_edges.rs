@@ -13,6 +13,7 @@ use zed_check::store_schema::{
     StoreBackendKind, StoreColumnSpec, StoreFieldType, VersionedStoreSchema,
     check_schema_migration, extract_store_facet_from_ast, validate_store_schema,
 };
+use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_intern::Interner;
 use zed_span::{FileId, Span};
 use zed_syntax::ast::Decl;
@@ -295,5 +296,55 @@ fn ast_extract_rejects_duplicate_facets_and_extra_args_and_validate_blocks_case_
 
     let ok_local = mk_schema(&mut interner, 1, "local://sessions", vec![id_col]);
     assert!(validate_store_schema(&ok_local, &arena, &interner).is_ok());
+    Ok(())
+}
+
+#[test]
+fn non_store_facet_tags_do_not_trigger_persist_store_binding_contract() -> TestRes {
+    for facet_src in [
+        r#"f(x: int) -> int = { local y = x with store("kv"); y };"#,
+        r#"f(x: int) -> int = { local y = x with store(); y };"#,
+    ] {
+        let mut interner = Interner::new();
+        let (_, _, typed) = check_module_source_with_config(
+            FileId(0),
+            facet_src,
+            &mut interner,
+            CheckConfig::default(),
+        );
+        let codes: Vec<&str> = typed.diags.as_slice().iter().map(|d| d.code.0).collect();
+        assert!(
+            !codes.contains(&E_STORE_BINDING_CONTRACT) && !codes.contains(&E_STORE_SCHEMA_INVALID),
+            "ordinary R6 facet `{facet_src}` must not fire persistent-store diagnostics: {codes:?}"
+        );
+    }
+
+    for (bad_src, expected) in [
+        (
+            r#"bad = {} with store(file("data/bad.zdb", lossy));"#,
+            E_STORE_BINDING_CONTRACT,
+        ),
+        (
+            r#"bad = {} with store(postgres("postgres://prod.db/orders"));"#,
+            E_STORE_SCHEMA_INVALID,
+        ),
+        (
+            r#"bad = {} with store(kv("local://x"), "extra");"#,
+            E_STORE_BINDING_CONTRACT,
+        ),
+    ] {
+        let mut interner = Interner::new();
+        let (_, _, typed) = check_module_source_with_config(
+            FileId(0),
+            bad_src,
+            &mut interner,
+            CheckConfig::default(),
+        );
+        let codes: Vec<&str> = typed.diags.as_slice().iter().map(|d| d.code.0).collect();
+        assert!(
+            codes.contains(&expected),
+            "expected `{expected}` for `{bad_src}`, got {codes:?}"
+        );
+    }
     Ok(())
 }

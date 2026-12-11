@@ -81,6 +81,11 @@ impl LinalgEvalCtx<'_> {
             Expr::StringInterp { parts, .. } => self.enter_interp(parts),
             Expr::With { base, updates } => self.enter_with(*base, updates),
             Expr::For { gens, guard, body } => self.enter_for(gens, *guard, *body),
+            Expr::Remap(r) => {
+                let mut kids = Vec::with_capacity(r.out_keys.len() + 3);
+                r.for_each_child_expr(|c| kids.push(c));
+                self.enter_discard(&kids);
+            }
             Expr::Rat(_)
             | Expr::String(_)
             | Expr::Bool(_)

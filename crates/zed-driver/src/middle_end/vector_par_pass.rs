@@ -201,14 +201,20 @@ pub fn analyze_module_vector_par(
     cfg: &VectorParConfig,
 ) -> Result<VectorParPlanBundle, DriverError> {
     let mut work_mod = module.clone();
-    if work_mod.ddg_ranks.is_empty() {
-        let _ = crate::ddg_emit::emit_module_ddg_ranks(&mut work_mod, interner)?;
-    }
-    analyze_with_populated_ddg(&work_mod, cfg)
+    let cert = if work_mod.ddg_ranks.is_empty() {
+        Some(crate::ddg_emit::emit_module_ddg_ranks(
+            &mut work_mod,
+            interner,
+        )?)
+    } else {
+        None
+    };
+    analyze_with_populated_ddg(&work_mod, cert.as_ref(), cfg)
 }
 
 fn analyze_with_populated_ddg(
     module: &ZirModule,
+    cert: Option<&zed_verify::TraceOrderCert>,
     cfg: &VectorParConfig,
 ) -> Result<VectorParPlanBundle, DriverError> {
     let is_cryptosafe = !module.cryptosafe_funcs.is_empty();
@@ -217,7 +223,7 @@ fn analyze_with_populated_ddg(
         plans: tier_plans,
         vectorized_loops,
         intrinsic_vec_rewrites,
-    } = helpers::plan_tier_vectors(module, elem, is_cryptosafe)?;
+    } = helpers::plan_tier_vectors(module, cert, elem, is_cryptosafe)?;
 
     let bil_policy = BilinearLoweringPolicy::standard(cfg.strassen_crossover_n, is_cryptosafe);
     for (cert, scheme, carrier) in &cfg.custom_bilinear_certs {
@@ -277,10 +283,12 @@ pub(crate) fn run_vector_par_passes(
     let cfg = VectorParConfig::default();
     let promoted = promote_admitted_par_forks(module, &cfg.fork_config)?;
     let had_ddg = !module.ddg_ranks.is_empty();
-    if !had_ddg {
-        let _ = crate::ddg_emit::emit_module_ddg_ranks(module, interner)?;
-    }
-    let res = analyze_with_populated_ddg(module, &cfg);
+    let cert = if !had_ddg {
+        Some(crate::ddg_emit::emit_module_ddg_ranks(module, interner)?)
+    } else {
+        None
+    };
+    let res = analyze_with_populated_ddg(module, cert.as_ref(), &cfg);
     if !had_ddg {
         module.ddg_ranks.clear();
     }

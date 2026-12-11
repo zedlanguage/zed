@@ -243,7 +243,12 @@ impl WalkCtx<'_> {
             Decl::Push { target, value } => {
                 self.step_decl_push(id, target, *value, is_top, span, work)
             }
-            Decl::Signature { ty, .. } => work.push(Work::Type(*ty)),
+            Decl::Signature { local, name, ty } => {
+                if !is_top && !self.env.is_bound_in_current_scope(*name) {
+                    let _ = self.bind_nested_value(*name, DefKind::Value, *local, span, false, id);
+                }
+                work.push(Work::Type(*ty));
+            }
             Decl::UnitAnnot(annot) => push_annot_args(annot, work),
             Decl::Expr(expr) => work.push(Work::Expr(*expr)),
             Decl::Import { path, kind, pin } if !is_top => {

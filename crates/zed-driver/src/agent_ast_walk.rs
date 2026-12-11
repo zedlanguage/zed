@@ -270,6 +270,7 @@ fn push_ctrl_expr_children(expr: &Expr, stack: &mut Vec<WalkItem>) {
             stack.push(WalkItem::Expr(*body));
         }
         Expr::Loop { body, .. } => stack.push(WalkItem::Expr(*body)),
+        Expr::Remap(r) => r.for_each_child_expr(|c| stack.push(WalkItem::Expr(c))),
         _ => {}
     }
 }

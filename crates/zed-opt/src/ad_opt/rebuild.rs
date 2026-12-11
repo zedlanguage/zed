@@ -245,6 +245,13 @@ pub(crate) fn rebuild_module_into_builder(
     if let Some(entry) = src.entry {
         b.set_entry(entry);
     }
+    let id_map: Vec<FuncId> = (0..src.funcs.len())
+        .map(|i| FuncId(u32::try_from(i).unwrap_or(u32::MAX)))
+        .collect();
+    b.inner.copy_linalg_ad_metadata(src, &id_map);
+    for tag in &src.intrinsics {
+        b.inner.record_intrinsic(tag.func, tag.id);
+    }
     while let Some(job) = worklist.pop() {
         copy_region_filtered(
             src,

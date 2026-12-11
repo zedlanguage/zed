@@ -49,6 +49,11 @@ pub(crate) fn expected_builtin_method_param_types(
     {
         return Some(join_exp);
     }
+    if let Some(corpus_exp) =
+        crate::coll_corpus::expected_corpus_method_param_types(env, inputs, method, recv_ty, args)
+    {
+        return Some(corpus_exp);
+    }
     crate::remap::expected_remap_method_param_types(env, inputs, method, recv_ty, args)
 }
 

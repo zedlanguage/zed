@@ -3,7 +3,7 @@
 use zed_intern::SymId;
 use zed_span::Span;
 
-use super::{Annot, BindTarget, ExprId, PatId, StmtId, TypeId};
+use super::{Annot, BindTarget, ExprId, PatId, RemapClause, StmtId, TypeId};
 
 /// Unary prefix operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -480,6 +480,8 @@ pub enum Expr {
         /// Annotated expression.
         expr: ExprId,
     },
+    /// Calculus-register collection remap `m as k1 -> k2 -> v into e1 -> e2 -> v' [>< op]`.
+    Remap(RemapClause),
     /// Operator-as-function value such as `(+)`, `(*)`, `(==)`.
     OpFunc(BinOp),
     /// Recovery placeholder emitted when expression parsing fails.

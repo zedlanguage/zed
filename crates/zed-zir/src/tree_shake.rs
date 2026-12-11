@@ -205,6 +205,11 @@ fn compute_reachability(
                 enqueue_func(vfid, f_count, &mut reach, &mut func_queue)?;
             }
         }
+        for site in &module.ad_sites {
+            if !site.lowered && site.func == fid {
+                enqueue_func(site.primal_func, f_count, &mut reach, &mut func_queue)?;
+            }
+        }
         region_stack.push(fdef.body);
         walk_region_worklist(
             module,

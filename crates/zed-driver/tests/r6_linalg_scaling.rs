@@ -10,11 +10,16 @@
 //! 3. `r6_linalg_lower_tile_stride_zero_alloc_1024_to_8192`: `O(N)` strictly
 //!    zero-allocation `check_tile_and_stride_zero_alloc` + `check_non_aliasing_output`
 //!    (`ExpectZero` `0 -> 0 B`, `<= 9.0x` work).
-//! 4. Quadratic (`WorkLimitExceeded`) & allocating-in-`ExpectZero` (`UnexpectedAllocation`)
+//! 4. `r6_linalg_wired_dot_jit_1024_to_8192`: `O(N)` real-`.zed` `dot` compiled
+//!    through `compile_source` into a native Cranelift linalg kernel
+//!    (`linalg_kernels_lowered >= 1`), measured on pre-built vectors (`MustAllocate`,
+//!    `<= 9.0x` work & bytes, zero Perceus RC leaks).
+//! 5. Quadratic (`WorkLimitExceeded`) & allocating-in-`ExpectZero` (`UnexpectedAllocation`)
 //!    negative controls proving every check can fail.
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::error::Error;
 
 use zed_benchkit::{
@@ -26,6 +31,9 @@ use zed_codegen::linalg::{
     check_non_aliasing_output, check_tile_and_stride_zero_alloc, dump_linalg_kernel_clif,
     plan_swizzle_addr_eval, plan_tiled_matmul,
 };
+use zed_codegen::{JitConfig, JitModule, OptLevel};
+use zed_driver::{CompileConfig, compile_source};
+use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 use zed_zir::layout::{LayoutDim, LayoutSwizzle, SwizzleSpec, ZirLayout};
 
 #[global_allocator]
@@ -194,6 +202,48 @@ fn build_stride_items(n: usize) -> Vec<StrideBenchItem> {
     items
 }
 
+struct DotBenchCtx {
+    rt: RtContext,
+    wa: Option<OwnedWord>,
+    wb: Option<OwnedWord>,
+    base_live: u64,
+}
+
+impl Drop for DotBenchCtx {
+    fn drop(&mut self) {
+        if let Some(w) = self.wa.take() {
+            let _ = self.rt.heap.release(w);
+        }
+        if let Some(w) = self.wb.take() {
+            let _ = self.rt.heap.release(w);
+        }
+    }
+}
+
+fn build_dot_bench_ctx(n: usize) -> RefCell<DotBenchCtx> {
+    let mut rt = RtContext::new(DEFAULT_STACK_LIMIT);
+    let ea: Vec<OwnedWord> = (0..n)
+        .map(|i| OwnedWord::f64((i % 13) as f64 * 0.25))
+        .collect();
+    let eb: Vec<OwnedWord> = (0..n)
+        .map(|i| OwnedWord::f64((i % 7) as f64 * 0.5))
+        .collect();
+    let ra: Vec<&OwnedWord> = ea.iter().collect();
+    let rb: Vec<&OwnedWord> = eb.iter().collect();
+    let wa = rt.heap.alloc_pvec_owned(&ra).ok();
+    let wb = rt.heap.alloc_pvec_owned(&rb).ok();
+    for w in ea.into_iter().chain(eb) {
+        let _ = rt.heap.release(w);
+    }
+    let base_live = rt.heap.live_objects();
+    RefCell::new(DotBenchCtx {
+        rt,
+        wa,
+        wb,
+        base_live,
+    })
+}
+
 #[test]
 fn r6_linalg_lower_pmu_scaling_and_negative_controls() -> TestRes {
     // 1. `O(N)` tiled GEMM layout certification + Cranelift CLIF SSA lowering (64 -> 512, MustAllocate).
@@ -317,5 +367,55 @@ fn r6_linalg_lower_pmu_scaling_and_negative_controls() -> TestRes {
         ),
         "allocating negative control must fail ExpectZero"
     );
+    Ok(())
+}
+
+#[test]
+fn r6_linalg_wired_dot_pmu_scaling_1024_to_8192() -> TestRes {
+    // `O(N)` wired real-`.zed` `dot` compiled through `compile_source` + native Cranelift linalg
+    // kernel (`linalg_kernels_lowered >= 1`), measured on pre-built vectors (`1,024 -> 8,192`).
+    let dot_src = "run_dot(a: [f64], b: [f64]) -> f64 | #dimensionMismatch = dot(a, b);\n";
+    let dot_unit = compile_source("scale_dot.zed", dot_src, CompileConfig::default())?;
+    assert!(!dot_unit.has_errors());
+    let res = dot_unit.residual().ok_or("missing residual")?;
+    let jit = JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+            atoms: dot_unit.atoms,
+        },
+    )?;
+    assert!(jit.opt_stats().linalg_kernels_lowered >= 1);
+    let dot_sym = dot_unit.interner.get("run_dot").ok_or("missing run_dot")?;
+    let rep_wired = check_scaling(
+        "r6_linalg_wired_dot_jit_1024_to_8192",
+        1_024,
+        7,
+        build_dot_bench_ctx,
+        |cell| {
+            let mut guard = cell.borrow_mut();
+            let st = &mut *guard;
+            let (Some(wa), Some(wb)) = (st.wa.as_ref(), st.wb.as_ref()) else {
+                return black_box(0u64);
+            };
+            let args = [wa, wb];
+            let Ok(out) = jit.call_by_name_owned(dot_sym, &mut st.rt, &args) else {
+                return black_box(0u64);
+            };
+            let bits = out
+                .as_ref(&st.rt.heap)
+                .ok()
+                .and_then(|w| w.as_f64())
+                .map_or(0u64, f64::to_bits);
+            assert_ne!(bits, 0u64, "wired dot must return non-zero f64");
+            let _ = st.rt.heap.release(out);
+            assert_eq!(st.rt.heap.live_objects(), st.base_live);
+            black_box(bits)
+        },
+    )?;
+    log_report(&rep_wired);
+    assert_linear_alloc(&rep_wired);
     Ok(())
 }

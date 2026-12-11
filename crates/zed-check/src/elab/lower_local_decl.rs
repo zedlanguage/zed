@@ -106,24 +106,30 @@ pub(crate) fn exec_zir_local_decl(
             value,
             boundaries,
             ..
-        } => {
-            let def_id = ctx
-                .resolved
-                .decl_def(decl_id)
-                .or_else(|| ctx.binder_defs.get(&(name, dspan)).copied())
-                .ok_or(ElabError::UnresolvedBinding { name, span: dspan })?;
-            indexed::lower_zir_local_indexed_def(
-                ctx,
-                def_id,
-                name,
-                &keys,
-                value,
-                &boundaries,
-                dspan,
-            )
-        }
+        } => exec_zir_indexed_def(
+            ctx,
+            (Some(decl_id), name, dspan),
+            (&keys, value, &boundaries),
+        ),
         _ => Ok(()),
     }
+}
+
+/// Lowers a block-local `Stmt::IndexedDef` or `Decl::IndexedDef` in [`ZirLowerer`].
+pub(crate) fn exec_zir_indexed_def(
+    ctx: &mut ZirLowerer<'_>,
+    (decl_id, name, span): (Option<DeclId>, SymId, Span),
+    (keys, value, boundaries): (
+        &[zed_syntax::ast::IndexKey],
+        ExprId,
+        &[zed_syntax::ast::BoundaryItem],
+    ),
+) -> Result<(), ElabError> {
+    let def_id = decl_id
+        .and_then(|d| ctx.resolved.decl_def(d))
+        .or_else(|| ctx.binder_defs.get(&(name, span)).copied())
+        .ok_or(ElabError::UnresolvedBinding { name, span })?;
+    indexed::lower_zir_local_indexed_def(ctx, def_id, name, keys, value, boundaries, span)
 }
 
 fn enter_zir_local_fn(
@@ -159,6 +165,7 @@ fn enter_zir_local_fn(
     ctx.local_fn_params.insert(def_id, params.clone());
     work.push(LowerStep::BindLocalDef { def_id, name });
     work.push(LowerStep::EnterLambda {
+        id: None,
         params,
         body,
         fn_fact,
@@ -275,9 +282,9 @@ pub(crate) fn enter_kernel_local_decl(
             value,
             boundaries,
             ..
-        } => enter_kernel_indexed_decl(
+        } => enter_kernel_indexed_def(
             ctx,
-            (decl_id, name, dspan),
+            (Some(decl_id), name, dspan),
             (&keys, value, &boundaries),
             items,
             stmt_chunks,
@@ -306,9 +313,9 @@ fn push_kbind_stmt(
     items.push(classify_kbind_item(ctx, targets, value, dspan));
 }
 
-fn enter_kernel_indexed_decl(
+pub(crate) fn enter_kernel_indexed_def(
     ctx: &mut KernelLowerer<'_>,
-    meta: (DeclId, SymId, Span),
+    (decl_id, name, dspan): (Option<DeclId>, SymId, Span),
     parts: (
         &[zed_syntax::ast::IndexKey],
         ExprId,
@@ -317,10 +324,8 @@ fn enter_kernel_indexed_decl(
     items: &mut Vec<KBlockItem>,
     stmt_chunks: &mut Vec<Vec<KStep>>,
 ) -> Result<(), ElabError> {
-    let (decl_id, name, dspan) = meta;
-    let def_id = ctx
-        .resolved
-        .decl_def(decl_id)
+    let def_id = decl_id
+        .and_then(|d| ctx.resolved.decl_def(d))
         .or_else(|| ctx.binder_defs.get(&(name, dspan)).copied())
         .ok_or(ElabError::UnresolvedBinding { name, span: dspan })?;
     indexed_kernel::lower_kernel_local_indexed_def(
@@ -391,37 +396,7 @@ fn enter_kernel_local_fn(
     Ok(())
 }
 
-/// Enters a lambda (or block-local function with optional self-recursion) in
-/// [`KernelLowerer`].
-pub(crate) fn enter_klambda_impl(
-    ctx: &mut KernelLowerer<'_>,
-    params: &[Param],
-    body: ExprId,
-    self_rec_sym: Option<(SymId, SymId)>,
-    span: Span,
-    work: &mut Vec<KStep>,
-) -> Result<(), ElabError> {
-    let mark = ctx.sym_undo.len();
-    let prev_non_tail = std::mem::replace(&mut ctx.non_tail_depth, 0);
-    if let Some((surface, synth)) = self_rec_sym {
-        ctx.bind_scope(surface, synth);
-    }
-    let mut psyms = Vec::with_capacity(params.len());
-    for p in params {
-        let s = ctx.binder_or_fresh(p.name, p.span);
-        ctx.bind_scope(p.name, s);
-        psyms.push(s);
-    }
-    work.push(KStep::FinishLambda {
-        params: psyms,
-        mark,
-        prev_non_tail,
-        self_rec_sym: self_rec_sym.map(|(_, synth)| synth),
-        span,
-    });
-    work.push(KStep::EnterExpr(body));
-    Ok(())
-}
+pub(crate) use crate::elab::corpus_khelpers::enter_klambda_impl;
 
 /// Wraps `body` in a single `Term::Let` binding `sym = val_term`, substituting
 /// pre-lowered local `IndexedDef` terms and expanding mutual local-function SCC packs.

@@ -5,8 +5,8 @@ use zed_intern::SymId;
 use zed_resolve::Resolution;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, BoundaryItem, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Param,
-    Pat, PatId, PushTarget, Stmt, StmtId,
+    BindTarget, BoundaryItem, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Pat,
+    PatId, PushTarget, Stmt, StmtId,
 };
 
 use crate::elab::lower_closure::{CapWork, CaptureInputs, CaptureScratch};
@@ -37,6 +37,7 @@ pub(crate) fn visit_compound_expr(
             }
             scratch.push_work(CapWork::Expr(*base));
         }
+        Expr::Remap(r) => crate::elab::lower_expr_remap::visit_remap_captures(r, scratch),
         Expr::Tuple(items)
         | Expr::Array(items)
         | Expr::ParBool {
@@ -186,7 +187,14 @@ pub(crate) fn bind_lambda_params(
     scratch: &mut CaptureScratch,
 ) {
     if let Some(Expr::Lambda { params, .. }) = inputs.ast.expr(eid) {
-        bind_param_slice(inputs, params, bound_names, scratch);
+        crate::elab::corpus_helpers::bind_capture_param_slice(
+            inputs,
+            params,
+            bound_names,
+            scratch,
+            Some(eid),
+            None,
+        );
     }
 }
 
@@ -198,21 +206,14 @@ pub(crate) fn bind_decl_params(
 ) {
     if let Some(Decl::Function { params, .. } | Decl::Method { params, .. }) = inputs.ast.decl(did)
     {
-        bind_param_slice(inputs, params, bound_names, scratch);
-    }
-}
-
-fn bind_param_slice(
-    inputs: &CaptureInputs<'_>,
-    params: &[Param],
-    bound_names: &mut Vec<SymId>,
-    scratch: &mut CaptureScratch,
-) {
-    for p in params {
-        bound_names.push(p.name);
-        if let Some(&def_id) = inputs.binder_defs.get(&(p.name, p.span)) {
-            scratch.mark_bound(def_id);
-        }
+        crate::elab::corpus_helpers::bind_capture_param_slice(
+            inputs,
+            params,
+            bound_names,
+            scratch,
+            None,
+            Some(did),
+        );
     }
 }
 
@@ -435,17 +436,18 @@ pub(crate) fn visit_pat(
             binder: Some(sym), ..
         } => {
             bound_names.push(*sym);
-            if let Some(Resolution::Single(def_id)) = inputs.resolved.pat_resolution(pid) {
-                scratch.mark_bound(*def_id);
+            if let Some(Resolution::Single(d)) = inputs.resolved.pat_resolution(pid) {
+                scratch.mark_bound(*d);
             }
         }
         Pat::Atom {
             fields, positional, ..
         } => {
             visit_pat_fields(inputs, fields, bound_names, scratch);
-            for &sub in positional.iter().rev() {
-                scratch.push_work(CapWork::Pat(sub));
-            }
+            positional
+                .iter()
+                .rev()
+                .for_each(|&s| scratch.push_work(CapWork::Pat(s)));
         }
         Pat::Record(fields) | Pat::Ctor { fields, .. } => {
             visit_pat_fields(inputs, fields, bound_names, scratch);
@@ -453,24 +455,26 @@ pub(crate) fn visit_pat(
         Pat::List { items, rest } => {
             if let Some(sym) = rest {
                 bound_names.push(*sym);
-                let span = inputs.ast.pat_span(pid).unwrap_or_else(Span::synthetic);
-                let rest_span = if items.is_empty() {
-                    span
+                let sp = inputs.ast.pat_span(pid).unwrap_or_else(Span::synthetic);
+                let rsp = if items.is_empty() {
+                    sp
                 } else {
-                    Span::new(span.file, span.end, span.end)
+                    Span::new(sp.file, sp.end, sp.end)
                 };
-                if let Some(&def_id) = inputs.binder_defs.get(&(*sym, rest_span)) {
-                    scratch.mark_bound(def_id);
+                if let Some(&d) = inputs.binder_defs.get(&(*sym, rsp)) {
+                    scratch.mark_bound(d);
                 }
             }
-            for &sub in items.iter().rev() {
-                scratch.push_work(CapWork::Pat(sub));
-            }
+            items
+                .iter()
+                .rev()
+                .for_each(|&s| scratch.push_work(CapWork::Pat(s)));
         }
         Pat::Tuple(items) | Pat::Or(items) => {
-            for &sub in items.iter().rev() {
-                scratch.push_work(CapWork::Pat(sub));
-            }
+            items
+                .iter()
+                .rev()
+                .for_each(|&s| scratch.push_work(CapWork::Pat(s)));
         }
         _ => {}
     }
@@ -485,11 +489,11 @@ fn visit_pat_fields(
     for f in fields.iter().rev() {
         if let Some(sub) = f.pat {
             scratch.push_work(CapWork::Pat(sub));
-        } else {
-            bound_names.push(f.name);
-            if let Some(&def_id) = inputs.binder_defs.get(&(f.name, f.span)) {
-                scratch.mark_bound(def_id);
-            }
+            continue;
+        }
+        bound_names.push(f.name);
+        if let Some(&d) = inputs.binder_defs.get(&(f.name, f.span)) {
+            scratch.mark_bound(d);
         }
     }
 }

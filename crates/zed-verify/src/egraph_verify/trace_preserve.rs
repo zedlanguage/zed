@@ -5,7 +5,7 @@
 
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::Interner;
-use zed_zir::{ValueId, VersionRank, ZirModule};
+use zed_zir::{ValueId, VersionRank, ZirModule, ZirType};
 
 use crate::Grade;
 use crate::trace_order::{TraceOrderCert, verify_trace_order_cert};
@@ -14,7 +14,7 @@ use super::codec::{hash_compound_node, hash_scalar_node};
 use super::error::{EGraphTraceVerifyReport, EGraphVerifyError};
 use super::policy::VerifyPolicy;
 use super::replay::verify_egraph_cert;
-use super::term::{CertAcOp, CertNode};
+use super::term::{CertAcOp, CertNode, CertSort};
 use super::trace_bind::verify_module_cert_binding;
 use super::types::{EGraphCert, TraceOrderPreservationWitness};
 use super::{EGRAPH_TERM_HASH_TAG, MAX_CERT_PRESERVED_VERSIONS};
@@ -250,4 +250,29 @@ pub(crate) fn compute_all_flat_ac_digests(terms: &[CertNode]) -> Option<Vec<Dige
         accums.push(acc);
     }
     Some(digests)
+}
+
+pub(super) fn zir_type_to_cert_sort(ty: &ZirType) -> Option<CertSort> {
+    match ty {
+        ZirType::Int => Some(CertSort::Int),
+        ZirType::Rat => Some(CertSort::Rat),
+        ZirType::F64 => Some(CertSort::F64),
+        ZirType::F32 => Some(CertSort::F32),
+        ZirType::Bool => Some(CertSort::Bool),
+        _ => None,
+    }
+}
+
+pub(super) fn modules_metadata_equal(before: &ZirModule, after: &ZirModule) -> bool {
+    before.funcs.len() == after.funcs.len()
+        && before.entry == after.entry
+        && before.cryptosafe_funcs == after.cryptosafe_funcs
+        && before.memoized_funcs == after.memoized_funcs
+        && before.intrinsics == after.intrinsics
+        && before.cpu_tiers == after.cpu_tiers
+        && before.tier_variants == after.tier_variants
+        && before.foreign_imports == after.foreign_imports
+        && before.c_exports == after.c_exports
+        && before.linalg_tags == after.linalg_tags
+        && before.ad_sites == after.ad_sites
 }

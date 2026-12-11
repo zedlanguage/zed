@@ -11,31 +11,32 @@ use std::path::Path;
 
 use zed_intern::{Interner, SymId};
 use zed_span::FileId;
+use zed_syntax::SyntaxMode;
 use zed_syntax::ast::{
     Decl, Expr, GenVarUpdateKind, IndexKey, InitTarget, LoopKind, Stmt, StopKind,
     analyze_loop_syntax, extract_mut_root_var, is_primed_name, primed_base_name,
 };
 use zed_syntax::diag::syntax_errors_to_diags;
 use zed_syntax::error::SyntaxError;
-use zed_syntax::format::{format_expr, format_module, format_stmt};
-use zed_syntax::parser::{parse_expr, parse_module};
+use zed_syntax::format::{format_expr, format_module, format_module_with_mode, format_stmt};
+use zed_syntax::parser::{parse_expr, parse_module, parse_module_with_mode};
 
-fn assert_module_roundtrip(src: &str) -> String {
+fn assert_module_roundtrip_with_mode(src: &str, mode: SyntaxMode) -> String {
     let mut interner = Interner::new();
-    let p1 = parse_module(FileId(0), src, &mut interner);
+    let p1 = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(
         p1.errors.is_empty(),
-        "initial parse errors for:\n{src}\nerrors: {:?}",
+        "initial parse ({mode:?}) errors for:\n{src}\nerrors: {:?}",
         p1.errors
     );
-    let fmt1 = format_module(&p1.arena, &interner, &p1.top_decls);
-    let p2 = parse_module(FileId(1), &fmt1, &mut interner);
+    let fmt1 = format_module_with_mode(&p1.arena, &interner, &p1.top_decls, mode);
+    let p2 = parse_module_with_mode(FileId(1), &fmt1, &mut interner, mode);
     assert!(
         p2.errors.is_empty(),
-        "re-parse errors for formatted:\n{fmt1}\nerrors: {:?}",
+        "re-parse ({mode:?}) errors for formatted:\n{fmt1}\nerrors: {:?}",
         p2.errors
     );
-    let fmt2 = format_module(&p2.arena, &interner, &p2.top_decls);
+    let fmt2 = format_module_with_mode(&p2.arena, &interner, &p2.top_decls, mode);
     assert_eq!(fmt1, fmt2, "formatter not idempotent on:\n{src}");
     assert_eq!(
         p1.top_decls.len(),
@@ -43,6 +44,10 @@ fn assert_module_roundtrip(src: &str) -> String {
         "top_decls count mismatch after round-trip"
     );
     fmt1
+}
+
+fn assert_module_roundtrip(src: &str) -> String {
+    assert_module_roundtrip_with_mode(src, SyntaxMode::Legacy)
 }
 
 fn assert_expr_roundtrip(src: &str) -> String {
@@ -290,7 +295,7 @@ fn real_corpus_loop_and_indexed_programs_parse_and_roundtrip_cleanly() {
     for rel in programs {
         let path = corpus_dir.join(rel);
         let src = fs::read_to_string(&path).expect("read corpus file");
-        let _ = assert_module_roundtrip(&src);
+        let _ = assert_module_roundtrip_with_mode(&src, SyntaxMode::DotAssign);
     }
 }
 

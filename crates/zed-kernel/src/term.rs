@@ -4,35 +4,15 @@
 use zed_intern::SymId;
 use zed_span::Span;
 
-pub use crate::term_prim::{ClassesMode, Prim};
+pub use crate::term_prim::{
+    ClassesMode, CodecEvaluator, DbspEvaluator, DiscardMode, GrammarEvaluator, Prim,
+    ReindexWitness, StoreEvaluator,
+};
 use crate::value::Value;
 
 /// Compact `Copy` arena handle for a kernel [`Term`] inside [`TermArena`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TermId(pub u32);
-
-/// Witness attached to a [`Term::Reindex`] node.
-///
-/// The reference evaluator records the witness for inspection and law checks
-/// but always verifies keypath injectivity dynamically on collision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ReindexWitness {
-    /// Key map is the identity `(k, v) -> k` (pure value `map`).
-    Identity,
-    /// Injectivity is established by a written residue key.
-    Residue,
-    /// Injectivity is established by a named catalog witness.
-    Catalog(SymId),
-}
-
-/// Selection mode for [`Term::Discard`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DiscardMode {
-    /// Single-level lazy filter (`where(p)`).
-    Shallow,
-    /// Multi-level top-down prefix-closed selector preserving emptied inner levels.
-    TopDown,
-}
 
 /// Binary reduction operator for [`Term::Fold`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -439,11 +419,6 @@ pub enum Term {
     },
 }
 
-/// Host-supplied pure implementation of a configured codec instruction.
-pub type CodecEvaluator = fn(i64, i64, Value, crate::BuiltinAtoms) -> Value;
-/// Host-supplied pure implementation of a DBSP stream/Z-set operation.
-pub type DbspEvaluator = fn(i64, Value, Value, Value, crate::BuiltinAtoms) -> Value;
-
 /// Flat owning arena of kernel terms with parallel source spans.
 #[derive(Clone, Debug, Default)]
 pub struct TermArena {
@@ -451,6 +426,10 @@ pub struct TermArena {
     pub codec_eval: Option<CodecEvaluator>,
     /// Pure DBSP evaluator installed by the host.
     pub dbsp_eval: Option<DbspEvaluator>,
+    /// Host-installed `ZUG1` user-grammar evaluator.
+    pub grammar_eval: Option<GrammarEvaluator>,
+    /// Host-installed per-session persistent store evaluator.
+    pub store_eval: Option<StoreEvaluator>,
     terms: Vec<Term>,
     spans: Vec<Span>,
 }
@@ -462,6 +441,8 @@ impl TermArena {
         Self {
             codec_eval: None,
             dbsp_eval: None,
+            grammar_eval: None,
+            store_eval: None,
             terms: Vec::new(),
             spans: Vec::new(),
         }

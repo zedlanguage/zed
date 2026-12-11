@@ -14,13 +14,14 @@ use crate::elab::block_elab::finish_zir_block;
 use crate::elab::lower_discard::{enter_zir_block, run_discard_guard_step};
 use crate::elab::lower_expr_call::{eval_arg_source, finish_call};
 use crate::elab::lower_expr_ctrl::step_control_flow;
-use crate::elab::lower_expr_enter::{enter_expr, exec_stmt, finish_is};
+use crate::elab::lower_expr_enter::{enter_expr, exec_stmt};
 use crate::elab::lower_expr_record::run_record_step;
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, drain_vals, pop_val};
 use crate::elab::lower_expr_with::finish_must_consume;
 use crate::elab::lower_gen::{GenLowerState, drain_gen_frames, try_enter_gen_expr};
 use crate::elab::lower_gen_break::expr_frames_demand_mode;
 use crate::elab::lower_interp::finish_zir_string_interp;
+use crate::elab::lower_is::finish_is;
 use crate::elab::lower_local_decl::finish_zir_local_func;
 use crate::elab::lower_par_bool::step_zir_par_bool;
 use crate::elab::lower_r3_ops::run_r3_step;
@@ -111,6 +112,7 @@ fn run_step(
         LowerStep::Remap(rs) => run_remap_step(ctx, *rs, vals),
         LowerStep::R3(r3) => run_r3_step(ctx, *r3, vals),
         LowerStep::Stream(st) => crate::elab::lower_stream::run_stream_step(ctx, *st, vals),
+        LowerStep::R7(r7) => crate::elab::lower_r7_wire::run_r7_zir_step(ctx, *r7, vals),
         LowerStep::Reduce(st) => run_zir_reduce(ctx, *st, vals),
         LowerStep::FinishStringInterp(st) => finish_zir_string_interp(ctx, st, vals),
         LowerStep::DiscardGuard(dg) => run_discard_guard_step(ctx, *dg, work, vals),

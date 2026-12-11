@@ -27,6 +27,7 @@ mod expr;
 #[path = "gen.rs"]
 mod gen_fmt;
 mod prec;
+mod remap;
 mod trivia;
 mod ty_pat;
 

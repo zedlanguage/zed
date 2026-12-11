@@ -5,12 +5,13 @@
 // component.
 struct Edge { a: int, b: int }
 
-components(n, edges) = loop {
-  initial label = for v in 0..<n { v };
+components(n: int, edges: [Edge]) -> [int] = loop {
+  initial .label = for v in 0..<n { v };
   label' = for v in 0..<n {
-    min(label[v], (for e in edges where e.a == v || e.b == v {
-      label[if e.a == v { e.b } else { e.a }]
-    }) >< min else (#empty | #outOfBounds) -> label[v])
+    cur = label[v] else #outOfBounds -> v;
+    min(cur, (for e in edges where e.a == v || e.b == v {
+      label[if e.a == v { e.b } else { e.a }] else #outOfBounds -> cur
+    }) >< min else (#empty | #outOfBounds) -> cur)
   };
   until label' == label;
 }.label;

@@ -372,22 +372,13 @@ fn match_lt_array_len(
     let [lt_a, lt_b] = module.node_inputs(cont_nid).unwrap_or(&[]) else {
         return None;
     };
-    if module
-        .nodes
-        .get(cont_nid)
-        .is_none_or(|n| n.kind != NodeKind::Prim(PrimOp::Lt))
-        || *lt_a != next_idx
-        || value_defined_in_region(module, *lt_b, body)
-    {
+    let is_lt = module.nodes.get(cont_nid)?.kind == NodeKind::Prim(PrimOp::Lt);
+    if !is_lt || *lt_a != next_idx || value_defined_in_region(module, *lt_b, body) {
         return None;
     }
     let len_nid = idx.producer(*lt_b)?;
-    (module
-        .nodes
-        .get(len_nid)
-        .is_some_and(|n| n.kind == NodeKind::Prim(PrimOp::ArrayLen))
-        && module.node_inputs(len_nid).unwrap_or(&[]) == [arr])
-    .then_some(*lt_b)
+    let is_len = module.nodes.get(len_nid)?.kind == NodeKind::Prim(PrimOp::ArrayLen);
+    (is_len && module.node_inputs(len_nid).unwrap_or(&[]) == [arr]).then_some(*lt_b)
 }
 
 fn theta_region_guards_non_empty(
@@ -396,36 +387,32 @@ fn theta_region_guards_non_empty(
     theta_region: RegionId,
     len_val: ValueId,
 ) -> bool {
-    let Some(parent) = idx
+    let parent_id = idx
         .region_parent
         .get(theta_region.index())
         .copied()
-        .flatten()
-        .and_then(|rid| module.regions.get(rid))
-    else {
+        .flatten();
+    let Some(parent) = parent_id.and_then(|rid| module.regions.get(rid)) else {
         return false;
     };
     let is_zero = |v: ValueId| const_i64(module, idx, v) == Some(0);
+    let eq_zero = |a, b| (a == len_val && is_zero(b)) || (b == len_val && is_zero(a));
     parent.nodes.iter().any(|&nid| {
         let Some(NodeKind::Gamma { branches }) = module.nodes.get(nid).map(|n| n.kind) else {
             return false;
         };
         let brs = module.gamma_branches(branches).unwrap_or(&[]);
-        let Some(pnid) = module
+        let pnid = module
             .node_inputs(nid)
             .and_then(|s| s.first())
-            .and_then(|&p| idx.producer(p))
-        else {
-            return false;
-        };
-        let Some(pnode) = module.nodes.get(pnid) else {
+            .and_then(|&p| idx.producer(p));
+        let Some((pnid, pnode)) = pnid.and_then(|id| Some((id, module.nodes.get(id)?))) else {
             return false;
         };
         if brs.len() != 2 {
             return false;
         }
         let pin = module.node_inputs(pnid).unwrap_or(&[]);
-        let eq_zero = |a, b| (a == len_val && is_zero(b)) || (b == len_val && is_zero(a));
         let ne_true = match (pnode.kind, pin) {
             (NodeKind::Prim(PrimOp::Lt), [a, b]) => *b == len_val && is_zero(*a),
             (NodeKind::Prim(PrimOp::Gt), [a, b]) => *a == len_val && is_zero(*b),
@@ -451,9 +438,10 @@ fn value_defined_in_region(module: &ZirModule, vid: ValueId, region: RegionId) -
 }
 
 fn const_i64(module: &ZirModule, idx: &ModuleIndex, vid: ValueId) -> Option<i64> {
-    match idx.const_of(module, vid)? {
-        ConstVal::Int(n) => n.to_i64(),
-        _ => None,
+    if let ConstVal::Int(n) = idx.const_of(module, vid)? {
+        n.to_i64()
+    } else {
+        None
     }
 }
 
@@ -492,10 +480,10 @@ const fn zir_scalar_carrier(ty: &ZirType) -> Option<FoldCarrier> {
 }
 
 fn fact_or_unknown(module: &ZirModule, vid: ValueId) -> EdgeFact {
-    match module.edge_fact(vid) {
-        Some(f) => f.clone(),
-        None => EdgeFact::typed(ZirType::Unknown),
-    }
+    module
+        .edge_fact(vid)
+        .cloned()
+        .unwrap_or_else(|| EdgeFact::typed(ZirType::Unknown))
 }
 
 #[cfg(test)]

@@ -448,6 +448,12 @@ pub(super) const fn is_fallible_node(kind: NodeKind) -> bool {
                 | PrimOp::StrFromCodepoint
                 | PrimOp::StrCharAt
                 | PrimOp::StrByteAt
+                | PrimOp::CodecApply
+                | PrimOp::RtCompile
+                | PrimOp::GrammarParse
+                | PrimOp::GrammarSerialize
+                | PrimOp::GrammarParseRecover
+                | PrimOp::StoreOp
                 | PrimOp::StrFromBytes
                 | PrimOp::CastToInt
                 | PrimOp::RangeGet

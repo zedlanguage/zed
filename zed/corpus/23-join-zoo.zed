@@ -10,14 +10,14 @@
 // Input lines: "O id amount" (an order) or "P id amount" (a payment).
 struct Row { side: Utf8String, id: int, n: int }
 
-parse(l) = {
-  local w = l.split(" ");
+parse(l: Utf8String) -> Row = {
+  w = l.split(" ");
   Row(side: w[0] else (#ioError | #outOfBounds) -> "", id: int(w[1] else (#ioError | #outOfBounds) -> "") else #invalid -> -1, n: int(w[2] else (#ioError | #outOfBounds) -> "") else #invalid -> 0)
 };
 
-opt(x) = match x { #notFound -> "-", n -> "${n}" };
+opt(x: int | #notFound) -> Utf8String = match x { #notFound -> "-", n -> "${n}" };
 
-ids(s) = (for k in s { "${k}" }).concat(" ");
+ids(s: Set(int)) -> Utf8String = (for k in s { "${k}" }).concat(" ");
 
 main(m: MainArgs) {
   rows   = m.stdin.map(l -> parse(l));

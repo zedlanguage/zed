@@ -68,12 +68,12 @@ fn compiler_rejects_multi_result_guarded_fn_bad_arity_64_restitute_params_and_bo
             &[EdgeFact::unknown(), EdgeFact::unknown()],
             sp,
         )?;
-        b1.set_region_results(rid, &[c[0], c[1]])?;
+        b1.set_region_results(rid, &[c[1], c[0]])?;
         let m1 = b1.finish();
         let rc1 = plan_module_rc(&m1)?;
         assert!(matches!(
             JitModule::compile(&m1, &rc1, JitConfig::default()),
-            Err(CodegenError::Backend(_))
+            Err(CodegenError::Backend(ref msg)) if msg.contains("stack-guarded")
         ));
 
         // 2. DomainSummary::bottom() does not fold to (0, 0) or UnboxedI64.

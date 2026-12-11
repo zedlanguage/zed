@@ -24,6 +24,11 @@ pub(crate) fn try_check_coll_field(
     recv_ty: TypeId,
     span: Span,
 ) -> Option<TypeId> {
+    if let Some(ty) =
+        crate::coll_corpus::try_check_corpus_coll_field(env, interner, id, field, recv_ty, span)
+    {
+        return Some(ty);
+    }
     let fname = interner.resolve(field)?;
     let atoms = extract_atoms(&mut env.arena, recv_ty);
     let raw_pure = without_atoms(&mut env.arena, recv_ty);

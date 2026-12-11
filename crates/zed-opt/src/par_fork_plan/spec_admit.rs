@@ -322,6 +322,7 @@ const fn is_impure_or_callback_spec_prim(op: PrimOp) -> bool {
             | PrimOp::SeqChunkBy
             | PrimOp::PrefixScan
             | PrimOp::Join3
+            | PrimOp::CollPatch
     )
 }
 

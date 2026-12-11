@@ -52,6 +52,8 @@ pub struct LoweredModule {
     pub frame_callables_lowered: usize,
     /// Count of scalar `Theta` loop bodies lowered via `loop_gen` fast path.
     pub loop_gen_thetas_lowered: usize,
+    /// Count of native Cranelift linalg kernels lowered via `zed-codegen/src/linalg/`.
+    pub linalg_kernels_lowered: usize,
     /// `true` when the module compiled at least one `NodeKind::Lambda` trampoline.
     pub has_lambdas: bool,
     /// `true` when the module contains at least one `ApplyTarget::Indirect` site.
@@ -110,6 +112,8 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub tail_calls_lowered: usize,
     /// Running count of scalar `Theta` loop bodies lowered via `loop_gen` fast path.
     pub loop_gen_thetas_lowered: usize,
+    /// Running count of native Cranelift linalg kernels lowered via `zed-codegen/src/linalg/`.
+    pub linalg_kernels_lowered: usize,
     /// Reusable per-function SSA value binding scratch table.
     pub(crate) val_map_scratch: FuncValMap,
     /// Per-module `FrameCallable` stack-slot and `@fuel(n)` lowering state.
@@ -175,10 +179,7 @@ impl<M: Module> FuncLowerCtx<'_, '_, M> {
         intern_blob_in_func(self, bytes)
     }
 }
-
 /// Lowers every top-level function, closure trampoline, and C-ABI wrapper into `clif`.
-/// Production entrypoints (`JitModule::compile`, `emit_module_object`, `lower_module_aot`,
-/// `dump_module_clif`) enforce `strict_share: true` unconditionally.
 pub fn lower_module<M: Module>(
     zir: &ZirModule,
     rc: &ModuleRcPlan,
@@ -283,6 +284,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         inspect_capture: opts.inspect,
         tail_calls_lowered: 0,
         loop_gen_thetas_lowered: 0,
+        linalg_kernels_lowered: 0,
         val_map_scratch: FuncValMap::with_len(zir.values.len()),
         ext,
         par_bool,
@@ -300,7 +302,8 @@ pub(crate) fn lower_module_inner<M: Module>(
         define_lambda_function(&mut mctx, lmeta, &mut fb_ctx)?;
     }
     define_par_bool_thunks(&mut mctx, &mut fb_ctx)?;
-    let vec_backends = finalize_vec_backends(zir, mctx.clif, opts.backends, vec_prep)?;
+    let vec_backends =
+        finalize_vec_backends(zir, mctx.clif, opts.backends, opts.strict_share, vec_prep)?;
     let (dump, inspect) = (mctx.clif_dump.unwrap_or_default(), mctx.inspect_capture);
     let (share_plan, share_stats) = mctx.share.into_plan_and_stats();
     let lowered = LoweredModule {
@@ -310,6 +313,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         tail_calls_lowered: mctx.tail_calls_lowered,
         frame_callables_lowered: mctx.ext.frame_index.lowered_count,
         loop_gen_thetas_lowered: mctx.loop_gen_thetas_lowered,
+        linalg_kernels_lowered: mctx.linalg_kernels_lowered,
         has_lambdas,
         has_indirect_apply,
         share_plan,

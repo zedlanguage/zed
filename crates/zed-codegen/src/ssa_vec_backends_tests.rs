@@ -304,6 +304,15 @@ fn ssa_vec_backends_cryptosafe_simd_approx_and_valid_gated_compiles() -> TestRes
         approx_kernels_lowered: 0,
         par_fork_audit: ParForkAuditSummary::default(),
     };
-    assert!(finalize_vec_backends(&bad_zir, &clif, None, prep).is_err());
+    assert!(finalize_vec_backends(&bad_zir, &clif, None, true, prep).is_err());
+    let fallback = finalize_vec_backends(&bad_zir, &clif, None, false, prep)?;
+    assert_eq!(
+        (
+            fallback.dual_niched_values,
+            fallback.dual_witness_funcs,
+            fallback.dual_exported_boundaries,
+        ),
+        (0, 0, 0)
+    );
     Ok(())
 }

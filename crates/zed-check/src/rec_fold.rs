@@ -31,7 +31,7 @@ use zed_types::{TypeArena, TypeId, TypeNode, extract_atoms, without_atoms};
 use crate::calls::{CallSite, ResolvedCallArg};
 use crate::env::{TypeEnv, TypedUnit};
 use crate::infer::CheckInputs;
-use crate::remap::extract_collection_shape;
+use crate::order::extract_order_coll_shape;
 
 use self::fold::check_rec_fold;
 use self::index::{
@@ -221,7 +221,7 @@ pub(crate) fn try_check_rec_fold_or_map(
         _ => None,
     };
 
-    let is_coll = extract_collection_shape(&mut env.arena, prelim_pure).is_some()
+    let is_coll = extract_order_coll_shape(&mut env.arena, prelim_pure).is_some()
         || prelim_pure == env.arena.str_ty
         || prelim_pure == env.arena.bytes_ty;
     if is_coll {

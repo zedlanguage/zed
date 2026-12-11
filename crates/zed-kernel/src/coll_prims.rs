@@ -42,6 +42,13 @@ impl EvalSession<'_, '_> {
             Prim::MapInverse | Prim::MapImage | Prim::Classes(_) | Prim::ArrayToFamily => {
                 return self.eval_remap_prim(prim, args).map(EvalOutcome::Value);
             }
+            Prim::KeypathShow
+            | Prim::KeypathOrigin
+            | Prim::KeypathOriginShow
+            | Prim::KeypathShard
+            | Prim::KeypathEntries => {
+                return self.eval_keypath_prim(prim, args).map(EvalOutcome::Value);
+            }
             Prim::ArrayLen
             | Prim::ArrayPush
             | Prim::ArrayPop
@@ -55,6 +62,13 @@ impl EvalSession<'_, '_> {
             | Prim::BytesConcat => eval_bytes_prim(&mut self.families, prim, args, self.atoms),
             Prim::CodecApply => self.eval_codec_apply_prim(args)?,
             Prim::DbspApply => self.eval_dbsp_apply_prim(args)?,
+            Prim::RtCompile => self.eval_rt_compile_prim(args),
+            Prim::GrammarParse | Prim::GrammarSerialize | Prim::GrammarParseRecover => {
+                return self.eval_grammar_prim(prim, args).map(EvalOutcome::Value);
+            }
+            Prim::StoreOp => {
+                return self.eval_store_prim(args).map(EvalOutcome::Value);
+            }
             Prim::RangeGet => eval_range_get(args, self.atoms),
             Prim::RangeContains => eval_range_contains(args, self.atoms),
             Prim::RangeSlice => eval_range_slice(args, self.atoms),
@@ -62,7 +76,9 @@ impl EvalSession<'_, '_> {
                 crate::interval_set::eval_interval_set_make(&self.families, args, self.atoms)
             }
             Prim::IntervalSetCount => crate::interval_set::eval_interval_set_count(args),
-            Prim::TestIntervalSet => crate::interval_set::eval_test_interval_set(args),
+            Prim::TestIntervalSet => {
+                crate::type_test::eval_test_or_interval_set(&self.families, args)
+            }
             Prim::StrFromCodepoint
             | Prim::StrCharAt
             | Prim::StrSlice
@@ -134,6 +150,101 @@ impl EvalSession<'_, '_> {
         })
     }
 
+    fn eval_rt_compile_prim(&self, args: Vec<Value>) -> Result<Value, KernelError> {
+        let mut it = args.into_iter();
+        let (Some(_fid), Some(work_v), Some(mem_v), Some(mut target_v)) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            return Err(KernelError::TypeMismatch {
+                prim: Prim::RtCompile,
+            });
+        };
+        let invalid_lim = self
+            .interner
+            .and_then(|i| i.get("invalidLimit"))
+            .unwrap_or(self.atoms.invalid);
+        let (Value::Int(wl), Value::Int(ml)) = (&work_v, &mem_v) else {
+            return Ok(Value::atom(invalid_lim));
+        };
+        if wl.to_i64().is_none_or(|v| v <= 0) || ml.to_i64().is_none_or(|v| v <= 0) {
+            return Ok(Value::atom(invalid_lim));
+        }
+        let Value::Closure(clo) = &mut target_v else {
+            return Ok(Value::atom(self.atoms.invalid));
+        };
+        let static_args: Vec<Value> = it.collect();
+        if static_args.len() > clo.params.len() {
+            return Ok(Value::atom(self.atoms.invalid));
+        }
+        let bound_params: Vec<_> = clo.params.drain(..static_args.len()).collect();
+        for (param_sym, val) in bound_params.into_iter().zip(static_args) {
+            clo.captures.insert(param_sym, val);
+        }
+        Ok(target_v)
+    }
+
+    fn eval_grammar_prim(&mut self, prim: Prim, args: Vec<Value>) -> Result<Value, EvalBreak> {
+        let eval = self
+            .arena
+            .grammar_eval
+            .ok_or(KernelError::TypeMismatch { prim })?;
+        let op: u8 = match prim {
+            Prim::GrammarParse => 0,
+            Prim::GrammarSerialize => 1,
+            _ => 2,
+        };
+        let mut it = args.into_iter();
+        let (Some(blob_v), Some(rule_v)) = (it.next(), it.next()) else {
+            return Ok(Value::atom(self.atoms.invalid));
+        };
+        let blob_val = self.materialize_value(blob_v)?;
+        let Value::Bytes(blob) = &blob_val else {
+            return Ok(Value::atom(self.atoms.invalid));
+        };
+        let Value::Int(rule_n) = &rule_v else {
+            return Ok(Value::atom(self.atoms.invalid));
+        };
+        let Some(rule_idx) = rule_n.to_i64().and_then(|v| u32::try_from(v).ok()) else {
+            return Ok(Value::atom(self.atoms.invalid));
+        };
+        let mut rest = Vec::new();
+        for v in it {
+            rest.push(self.materialize_value(v)?);
+        }
+        Ok((eval.0)(op, blob.as_slice(), rule_idx, rest, self.atoms))
+    }
+
+    fn eval_store_prim(&mut self, args: Vec<Value>) -> Result<Value, EvalBreak> {
+        let eval = self.arena.store_eval.ok_or(KernelError::TypeMismatch {
+            prim: Prim::StoreOp,
+        })?;
+        let mut it = args.into_iter();
+        let (Some(op_v), Some(sym_v)) = (it.next(), it.next()) else {
+            return Ok(Value::atom(self.atoms.invalid));
+        };
+        let Value::Int(op_n) = &op_v else {
+            return Ok(Value::atom(self.atoms.invalid));
+        };
+        let Some(op) = op_n.to_i64().and_then(|v| u8::try_from(v).ok()) else {
+            return Ok(Value::atom(self.atoms.invalid));
+        };
+        let sym_val = self.materialize_value(sym_v)?;
+        let Value::Bytes(sym_blob) = &sym_val else {
+            return Ok(Value::atom(self.atoms.invalid));
+        };
+        let mut rest = Vec::new();
+        for v in it {
+            rest.push(self.materialize_value(v)?);
+        }
+        Ok((eval.0)(
+            &mut self.ext_store_state,
+            op,
+            sym_blob.as_slice(),
+            rest,
+            self.atoms,
+            self.interner,
+        ))
+    }
     fn materialize_checked(
         &mut self,
         prim: Prim,
@@ -160,25 +271,16 @@ impl EvalSession<'_, '_> {
         op_name: &'static str,
         val: Value,
     ) -> Result<u32, EvalBreak> {
-        match val {
-            Value::Lazy(fid) => {
-                if self.families.pvec_root(fid).is_some()
-                    || self.families.pbytes_root(fid).is_some()
-                {
-                    return Err(KernelError::TypeMismatch { prim }.into());
-                }
-                if let Some(LazyFamilyNode::PMap { root }) = self.families.get(fid) {
-                    return Ok(*root);
-                }
-                let map = self.materialize_checked(prim, op_name, Value::Lazy(fid))?;
-                Ok(self.families.pmaps.build_from_btree(&map))
+        if let Value::Lazy(fid) = val {
+            if self.families.pvec_root(fid).is_some() || self.families.pbytes_root(fid).is_some() {
+                return Err(KernelError::TypeMismatch { prim }.into());
             }
-            Value::Family(ref map) => Ok(self.families.pmaps.build_from_btree(map)),
-            other => {
-                let map = self.materialize_checked(prim, op_name, other)?;
-                Ok(self.families.pmaps.build_from_btree(&map))
+            if let Some(LazyFamilyNode::PMap { root }) = self.families.get(fid) {
+                return Ok(*root);
             }
         }
+        let map = self.materialize_checked(prim, op_name, val)?;
+        Ok(self.families.pmaps.build_from_btree(&map))
     }
 
     fn eval_map_set_prim(&mut self, prim: Prim, args: Vec<Value>) -> Result<Value, EvalBreak> {
@@ -209,22 +311,18 @@ impl EvalSession<'_, '_> {
                 if base.is_atom() {
                     return Ok(base);
                 }
-                let op_name = if prim == Prim::MapKeys {
-                    "keys"
-                } else {
-                    "values"
-                };
-                let map = self.materialize_checked(prim, op_name, base)?;
+                let is_keys = prim == Prim::MapKeys;
+                let map =
+                    self.materialize_checked(prim, if is_keys { "keys" } else { "values" }, base)?;
                 let elems = if let Some(interner) = self.interner
                     && map_has_symbol_key(&map)
                 {
                     let sorted = canonical_sorted_entries(&map, interner);
-                    if prim == Prim::MapKeys {
-                        sorted.into_iter().map(|(k, _)| k).collect()
-                    } else {
-                        sorted.into_iter().map(|(_, v)| v).collect()
-                    }
-                } else if prim == Prim::MapKeys {
+                    sorted
+                        .into_iter()
+                        .map(|(k, v)| if is_keys { k } else { v })
+                        .collect()
+                } else if is_keys {
                     map.into_keys().collect()
                 } else {
                     map.into_values().collect()
@@ -251,18 +349,17 @@ impl EvalSession<'_, '_> {
             return Ok(base);
         }
         let key = self.normalize_key_if_lazy(key)?;
+        let nf_sym = self.atoms.not_found;
+        let nf = || Value::atom(nf_sym);
         match base {
-            Value::Family(ref map) => Ok(map
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| Value::atom(self.atoms.not_found))),
+            Value::Family(ref map) => Ok(map.get(&key).cloned().unwrap_or_else(nf)),
             Value::Range(ref r) => {
                 if r.is_unbounded() {
                     return Err(KernelError::UnboundedFamily("map.get").into());
                 }
                 Ok(match &key {
                     Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
-                    _ => Value::atom(self.atoms.not_found),
+                    _ => nf(),
                 })
             }
             Value::Lazy(fid) => {
@@ -277,13 +374,13 @@ impl EvalSession<'_, '_> {
                         .pmaps
                         .get(*root, &key)
                         .cloned()
-                        .unwrap_or_else(|| Value::atom(self.atoms.not_found)));
+                        .unwrap_or_else(nf));
                 }
                 if self.families.is_unbounded(fid) {
                     return Err(KernelError::UnboundedFamily("map.get").into());
                 }
                 if !self.family_contains_key(fid, &key)? {
-                    return Ok(Value::atom(self.atoms.not_found));
+                    return Ok(nf());
                 }
                 self.demand_lookup(fid, &key)
             }
@@ -293,22 +390,17 @@ impl EvalSession<'_, '_> {
 
     fn eval_set_binary(&mut self, prim: Prim, args: Vec<Value>) -> Result<Value, EvalBreak> {
         let [lhs, rhs] = take_n::<2>(args, prim)?;
-        if matches!(lhs, Value::IntervalSet(_) | Value::Range(_))
-            || matches!(rhs, Value::IntervalSet(_) | Value::Range(_))
-        {
+        let is_interval = |v: &Value| matches!(v, Value::IntervalSet(_) | Value::Range(_));
+        if is_interval(&lhs) || is_interval(&rhs) {
             return crate::interval_set::eval_interval_set_binary(prim, lhs, rhs, self.atoms)
                 .map_err(EvalBreak::Err);
         }
         if lhs.is_atom() || rhs.is_atom() {
-            return propagate_args(
-                prim,
-                &[
-                    (&lhs, self.families.is_family_value(&lhs)),
-                    (&rhs, self.families.is_family_value(&rhs)),
-                ],
-                self.atoms,
-            )
-            .map_err(EvalBreak::Err);
+            let pair = [
+                (&lhs, self.families.is_family_value(&lhs)),
+                (&rhs, self.families.is_family_value(&rhs)),
+            ];
+            return propagate_args(prim, &pair, self.atoms).map_err(EvalBreak::Err);
         }
         let op_name = match prim {
             Prim::SetUnion => "set.union",
@@ -356,20 +448,21 @@ fn retain_sorted_set(
     rm: &BTreeMap<Value, Value>,
     keep_matches: bool,
 ) {
+    use std::cmp::Ordering;
     let mut rit = rm.keys().peekable();
     lm.retain(|k, _| {
         let mut found = false;
         while let Some(&rk) = rit.peek() {
             match rk.cmp(k) {
-                std::cmp::Ordering::Less => {
+                Ordering::Less => {
                     rit.next();
                 }
-                std::cmp::Ordering::Equal => {
+                Ordering::Equal => {
                     rit.next();
                     found = true;
                     break;
                 }
-                std::cmp::Ordering::Greater => break,
+                Ordering::Greater => break,
             }
         }
         found == keep_matches

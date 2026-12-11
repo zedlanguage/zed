@@ -6,8 +6,8 @@
 // the events one by one instead clamps in between and prints other positions.
 struct Ev { tick: int, player: Utf8String, dx: int }
 
-parse(l) = {
-  local w = l.split(" ");
+parse(l: Utf8String) -> Ev = {
+  w = l.split(" ");
   Ev(tick: int(w[0] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0, player: w[1] else (#badEncoding | #ioError | #outOfBounds) -> "", dx: int(w[2] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0)
 };
 
@@ -18,7 +18,7 @@ main(m: MainArgs) {
   players = evs.group(e -> e.player);
   last = evs.map(e -> e.tick) >< max else #empty -> -1;
   game = loop t {
-    initial pos = for p -> _ in players { 5 };
+    initial .pos = for p -> _ in players { 5 };
     pos' = for p -> x in pos { min(10, max(0, x + (moves[t][p] else #notFound -> 0))) };
     while t <= last;
   };

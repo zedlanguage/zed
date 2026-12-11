@@ -176,6 +176,7 @@ fn derive_manifest_and_workspace_policies_cover_fallback_root() {
         compile_order: Vec::new(),
         pin_mismatches: Vec::new(),
         diagnostics: DiagBag::new(),
+        syntax_mode: zed_syntax::SyntaxMode::Legacy,
     };
     let ws_with_manifest = CompiledWorkspace {
         workspace: Some(loaded),

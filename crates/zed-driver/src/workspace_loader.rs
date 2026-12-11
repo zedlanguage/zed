@@ -122,6 +122,8 @@ pub struct LoadedWorkspace {
     pub compile_order: Vec<UnitId>,
     /// Recorded pin mismatches (also mirrored into [`Self::diagnostics`]).
     pub pin_mismatches: Vec<PinMismatch>,
+    /// Surface syntax mode used to parse and link units in this workspace.
+    pub syntax_mode: SyntaxMode,
     /// Sorted, deduplicated diagnostics across all units, manifest, grants, and pins.
     pub diagnostics: DiagBag,
 }
@@ -224,6 +226,7 @@ pub(crate) fn load_workspace_with_overlays_opts(
         resolved,
         compile_order,
         pin_mismatches,
+        syntax_mode: st.syntax_mode,
         diagnostics: st.diagnostics,
     })
 }
@@ -292,12 +295,9 @@ fn enqueue_manifest_prelude(
             .and_then(|m| m.key_spans.get("prelude").copied())
             .unwrap_or_else(Span::synthetic);
         let avail = discover_all_zed_units(&root);
-        st.diagnostics.push(missing_unit_file_doc(
-            &p_dotted,
-            &p_file.display().to_string(),
-            span,
-            &avail,
-        ));
+        let p_disp = p_file.display().to_string();
+        st.diagnostics
+            .push(missing_unit_file_doc(&p_dotted, &p_disp, span, &avail));
         return Ok(1);
     }
     if !st.loaded_by_dotted.contains_key(&p_dotted) {
@@ -313,17 +313,13 @@ fn discover_transitive_units(
 ) -> Result<usize, DriverError> {
     let mut available_cache: Option<Vec<String>> = None;
     let mut missing_reported: BTreeSet<(String, Span)> = BTreeSet::new();
-
     while let Some((cur_segs, is_prelude)) = queue.pop_front() {
         let cur_dotted = cur_segs.join(".");
         let Some(&cur_uid) = st.loaded_by_dotted.get(&cur_dotted) else {
             continue;
         };
-        let all_imports = extract_all_imports_from_ast(
-            &st.units[cur_uid.index()].parsed.arena,
-            &st.units[cur_uid.index()].parsed.top_decls,
-        );
-        for spec in all_imports {
+        let parsed = &st.units[cur_uid.index()].parsed;
+        for spec in extract_all_imports_from_ast(&parsed.arena, &parsed.top_decls) {
             let raw_segs: Vec<String> = spec
                 .path
                 .iter()
@@ -485,7 +481,6 @@ fn register_and_load_unit(
             &mut st.diagnostics,
         )?;
     }
-
     st.units.push(LoadedUnit {
         id: uid,
         path: segs.to_vec(),

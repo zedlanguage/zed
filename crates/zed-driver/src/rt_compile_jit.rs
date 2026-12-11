@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod host_bridge;
 mod invoke;
 mod surface;
 

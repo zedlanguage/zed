@@ -16,7 +16,8 @@ pub(crate) const fn prim_aliases_slot(op: PrimOp, slot: usize) -> bool {
     match op {
         PrimOp::ArraySet | PrimOp::WriteHoleSlot => slot == 0 || slot == 2,
         PrimOp::BoxAllocZeroed => slot >= 1,
-        PrimOp::JoinDiff => slot == 0 || slot == 1,
+        PrimOp::RtCompile => slot >= 3,
+        PrimOp::JoinDiff | PrimOp::CollPatch => slot == 0 || slot == 1,
         PrimOp::SeqSort => slot == 0 || slot >= 2,
         PrimOp::SeqSliceByKey => slot == 0 || slot >= 4,
         PrimOp::ArrayGet
@@ -27,7 +28,8 @@ pub(crate) const fn prim_aliases_slot(op: PrimOp, slot: usize) -> bool {
         | PrimOp::SetRemove
         | PrimOp::SetDiff
         | PrimOp::BytesSlice
-        | PrimOp::StrSlice => slot == 0,
+        | PrimOp::StrSlice
+        | PrimOp::KeypathOriginShow => slot == 0,
         PrimOp::TupleMake
         | PrimOp::TupleGet(_)
         | PrimOp::ArrayMake
@@ -108,6 +110,14 @@ const fn prim_is_non_aliasing_scalar(op: PrimOp) -> bool {
             | PrimOp::StrBytes
             | PrimOp::CodecApply
             | PrimOp::DbspApply
+            | PrimOp::KeypathShow
+            | PrimOp::KeypathOrigin
+            | PrimOp::KeypathShard
+            | PrimOp::KeypathEntries
+            | PrimOp::GrammarParse
+            | PrimOp::GrammarSerialize
+            | PrimOp::GrammarParseRecover
+            | PrimOp::StoreOp
             | PrimOp::StrFromBytes
             | PrimOp::CastToF64
             | PrimOp::CastToF32

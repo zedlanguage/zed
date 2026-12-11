@@ -24,7 +24,8 @@ use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
 use crate::ssa_lower_fuel::{ActiveFuelCtx, define_fuel_trampoline_sig, emit_fuel_shadow_inc};
 pub(crate) use crate::ssa_restitute_ops::{
     emit_else_unhandled_drops, emit_extra_callee_tag_drops, emit_region_refills,
-    has_dismantle_take, try_emit_pvec_pop_restitute, try_emit_pvec_set_restitute,
+    has_dismantle_take, release_discarded_else_body_results, try_emit_pvec_pop_restitute,
+    try_emit_pvec_set_restitute,
 };
 
 /// Declares companion `zed_fn_{fid}_rest(..., restitute_mask: I64)` functions

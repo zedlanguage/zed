@@ -340,6 +340,7 @@ fn differential_canonical_formatter_and_idempotence() -> TestRes {
         .enumerate()
         .map(|(i, t)| (format!("dot_{i}"), (*t).to_owned()))
         .collect();
+    dot_cases.extend(inputs::budget(inputs::zed_sources("zed/corpus")?, 14_000));
     dot_cases.extend(inputs::budget(
         inputs::zed_sources("zed/selfhost/span")?,
         10_000,

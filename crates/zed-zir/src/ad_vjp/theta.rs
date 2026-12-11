@@ -212,6 +212,7 @@ fn fwd_theta_discrete(
             orig_rid: orig_body,
             dst_rid: dst_body,
             dst_params: body_params,
+            parent_map: zed_hash::FastHashMap::default(),
         });
     }
     let inits: Vec<ValueId> = inputs.iter().map(|&v| fwd.primal(v)).collect();

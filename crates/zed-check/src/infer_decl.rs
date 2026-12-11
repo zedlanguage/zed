@@ -318,6 +318,7 @@ fn bind_callable_params(
                 env, inputs, fn_def, slot, def_expr, dspan, ann_sp,
             );
         }
+        crate::prelude_corpus::bind_decl_param_pat(env, inputs, decl.decl_id, i, pty);
         if let Some(pdef) = env.binder_def(p.name, p.span) {
             env.set_def_type(pdef, pty);
             env.bind_scope_sym(p.name, pdef);

@@ -461,7 +461,17 @@ fn step_katom_obligation(
     }
     let pay_ty = ty.project_atom_payload(&ctx.typed.arena, name);
     if !fields.is_empty() {
-        push_kfield_obligations(ctx, pid, fields, pay_var, &pay_ty, sym_map, queue);
+        if let Some(plan) = ctx.typed.atom_pat_slot_plan(pid) {
+            crate::elab::corpus_khelpers::push_katom_slot_obligations(
+                ctx,
+                (fields, plan),
+                (pay_var, &pay_ty),
+                sym_map,
+                queue,
+            );
+        } else {
+            push_kfield_obligations(ctx, pid, fields, pay_var, &pay_ty, sym_map, queue);
+        }
     } else if positional.len() == 1 {
         queue.push(PatObligation::Sub(positional[0], pay_var, pay_ty));
     } else {

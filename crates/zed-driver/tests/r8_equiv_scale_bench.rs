@@ -27,18 +27,18 @@ use zed_check::{CheckConfig, check_module_source_with_config, standard_prelude_w
 use zed_codegen::{AtomTable, JitModule};
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, OracleConfig, PackageConfig, RunConfig,
-    build_workspace_aot, compile_source, compile_workspace_file, format_source,
-    format_source_verified, link_workspace_to_source, load_workspace_from_file, run_workspace_jit,
-    verify_differential,
+    SyntaxMode, build_workspace_aot, compile_source, compile_workspace_file, format_source,
+    format_source_verified, format_source_with_mode, link_workspace_to_source,
+    load_workspace_from_file, run_workspace_jit, verify_differential,
 };
 use zed_hash::Hasher;
 use zed_intern::Interner;
 use zed_resolve::resolve_unit;
 use zed_rt::RtContext;
 use zed_span::FileId;
-use zed_syntax::ast_eq::check_modules_structurally_equal;
+use zed_syntax::ast_eq::check_modules_structurally_equal_with_mode;
 use zed_syntax::corpus::{EXPECTED_CORPUS_COUNT, ProgramLayout, load_corpus};
-use zed_syntax::{format_module, parse_module};
+use zed_syntax::{format_module_with_mode, parse_module_with_mode};
 use zed_zir::FuncId;
 
 const SELF_COMPILER_UNITS: &str = "zed/compiler/check.zed zed/compiler/clif_shim.zed zed/compiler/diag.zed zed/compiler/domains.zed zed/compiler/driver.zed zed/compiler/driver/cost.zed zed/compiler/driver/dag.zed zed/compiler/driver/graph.zed zed/compiler/driver/pins.zed zed/compiler/ds.zed zed/compiler/hash.zed zed/compiler/intern.zed zed/compiler/kernel.zed zed/compiler/num.zed zed/compiler/opt.zed zed/compiler/resolve.zed zed/compiler/span.zed zed/compiler/stage.zed zed/compiler/syntax.zed zed/compiler/types.zed zed/compiler/verify.zed zed/compiler/zedc.zed zed/compiler/zedc/args.zed zed/compiler/zir.zed zed/rt/libzed.zed";
@@ -271,14 +271,25 @@ fn verify_corpus_file_semantics(
     taint_cfg: &TaintConfig,
 ) -> Res<(String, i64)> {
     let mut i1 = Interner::new();
-    let p1 = parse_module(file_id, src, &mut i1);
+    let p1 = parse_module_with_mode(file_id, src, &mut i1, SyntaxMode::DotAssign);
     assert!(p1.errors.is_empty(), "[{label}] parse: {:?}", p1.errors);
-    let fmt1 = format_source(label, src)?.formatted;
+    let fmt1 = format_source_with_mode(label, src, SyntaxMode::DotAssign)?.formatted;
     let mut i2 = Interner::new();
-    let p2 = parse_module(file_id, &fmt1, &mut i2);
+    let p2 = parse_module_with_mode(file_id, &fmt1, &mut i2, SyntaxMode::DotAssign);
     assert!(p2.errors.is_empty(), "[{label}] reparse: {:?}", p2.errors);
-    assert_eq!(fmt1, format_source(label, &fmt1)?.formatted);
-    check_modules_structurally_equal(&p1.arena, &i1, &p1.top_decls, &p2.arena, &i2, &p2.top_decls)?;
+    assert_eq!(
+        fmt1,
+        format_source_with_mode(label, &fmt1, SyntaxMode::DotAssign)?.formatted
+    );
+    check_modules_structurally_equal_with_mode(
+        &p1.arena,
+        &i1,
+        &p1.top_decls,
+        &p2.arena,
+        &i2,
+        &p2.top_decls,
+        SyntaxMode::DotAssign,
+    )?;
     let prelude = standard_prelude_with_collections(&mut i1);
     let resolved = resolve_unit(&p1.arena, &p1.top_decls, &i1, &prelude);
     let effects = analyze_unit_effects(&p1.arena, &p1.top_decls, &resolved, &mut i1);
@@ -317,7 +328,11 @@ fn collect_31_corpus_pairs(
     let mut out = Vec::with_capacity(31);
     for prog in &manifest.entries {
         if let ProgramLayout::Package { main, .. } = &prog.layout {
-            let ws = load_workspace_from_file(main, &PackageConfig::default())?;
+            let dot_pkg = PackageConfig {
+                syntax_mode: SyntaxMode::DotAssign,
+                ..PackageConfig::default()
+            };
+            let ws = load_workspace_from_file(main, &dot_pkg)?;
             assert!(ws.units.len() >= 2, "corpus `{}` <2 units", prog.slug);
         }
         let mut payload = Vec::new();
@@ -756,10 +771,15 @@ fn verify_repo_78_units_cross_core_invariance() -> TestRes {
                         if idx >= units_ref.len() {
                             break;
                         }
+                        let mode = if units_ref[idx].0.starts_with("corpus/") {
+                            SyntaxMode::DotAssign
+                        } else {
+                            SyntaxMode::Legacy
+                        };
                         let mut i = Interner::new();
-                        let p = parse_module(FileId(0), &units_ref[idx].1, &mut i);
+                        let p = parse_module_with_mode(FileId(0), &units_ref[idx].1, &mut i, mode);
                         assert!(p.errors.is_empty());
-                        let fmt = format_module(&p.arena, &i, &p.top_decls);
+                        let fmt = format_module_with_mode(&p.arena, &i, &p.top_decls, mode);
                         out.push((idx, rust_esb1_hex(fmt.as_bytes())));
                     }
                     out

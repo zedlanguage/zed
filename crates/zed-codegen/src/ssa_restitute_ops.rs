@@ -235,3 +235,39 @@ fn call_rest_unbox<M: Module>(
     };
     unbox_from_word(&mut fl.builder, out_repr, rt, rp)
 }
+
+/// Releases secondary owned results (`body_res[1..]`, such as VJP pullback closures)
+/// produced by an `ElseHandle` body when a handler arm intercepts `body_res[0]` and
+/// replaces all merged outputs with the handler's own results.
+pub(crate) fn release_discarded_else_body_results<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    handler: RegionId,
+    body_res: &[SsaVal],
+) {
+    if body_res.len() <= 1 {
+        return;
+    }
+    let body_res_vids: Vec<ValueId> = fl
+        .mctx
+        .zir
+        .regions
+        .get(body)
+        .map_or_else(Vec::new, |r| r.results.clone());
+    let par = fl.mctx.share.is_region_parallel(handler);
+    for (idx, &val) in body_res.iter().enumerate().skip(1) {
+        if let SsaVal::Word(wt, wp) = val
+            && body_res_vids
+                .get(idx)
+                .is_none_or(|&v| fl.mctx.zir.edge_fact(v).is_none_or(|f| f.needs_rc()))
+        {
+            let atomic = par
+                || body_res_vids
+                    .get(idx)
+                    .is_some_and(|&v| fl.mctx.share.is_atomic(fl.mctx.zir, v));
+            let sym = fl.mctx.share.rc_dec_for_flag(&fl.mctx.rt, atomic);
+            let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+            fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
+        }
+    }
+}

@@ -105,7 +105,7 @@ fn zedc_replay_verifies_recorded_log_and_rejects_port_event_replay_mismatch() ->
     let prog = tmp.write("prog.zed", "main() -> int = 42;\n")?;
     let log_path = tmp.0.join("recorded.zedrlog");
 
-    // 1. Subprocess `zedc run --replay-record` writes a valid `ZEDRLOG2` file and
+    // 1. Subprocess `zedc run --replay-record` writes a valid `ZEDRLOG3` file and
     //    `zedc replay` reproduces the exact return value against it.
     let run_rec = Command::new(bin)
         .args(["run", "--replay-record"])
@@ -120,7 +120,7 @@ fn zedc_replay_verifies_recorded_log_and_rejects_port_event_replay_mismatch() ->
     let rec_stdout = String::from_utf8_lossy(&run_rec.stdout);
     assert!(rec_stdout.contains("42"), "got stdout: {rec_stdout}");
     let rec_bytes = fs::read(&log_path)?;
-    assert!(rec_bytes.starts_with(b"ZEDRLOG2"));
+    assert!(rec_bytes.starts_with(b"ZEDRLOG3"));
     let decoded = ReplayLog::decode(&rec_bytes)?;
     assert!(decoded.is_empty());
 

@@ -1,66 +1,10 @@
 //! Prelude configuration, canonical [`OverloadInterner`], and backwards-compatible
 //! [`ScopeStack`].
 
-use zed_hash::FastHashMap;
 use zed_intern::{StringInterner, SymId};
 
-use crate::model::{BindingId, ResolveError};
 pub use crate::overload::{CandidateSlice, OverloadInterner};
-
-/// Backwards-compatible lexical scope stack keyed by [`SymId`].
-#[derive(Clone, Debug, Default)]
-pub struct ScopeStack {
-    frames: Vec<FastHashMap<SymId, BindingId>>,
-    next_id: u32,
-}
-
-impl ScopeStack {
-    /// Creates a stack with one root scope frame.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            frames: vec![FastHashMap::default()],
-            next_id: 0,
-        }
-    }
-
-    /// Enters a nested lexical scope.
-    pub fn push_scope(&mut self) {
-        self.frames.push(FastHashMap::default());
-    }
-
-    /// Exits the innermost lexical scope (preserving the root scope).
-    pub fn pop_scope(&mut self) {
-        if self.frames.len() > 1 {
-            self.frames.pop();
-        }
-    }
-
-    /// Binds `name` in the current innermost scope.
-    pub fn define(&mut self, name: SymId) -> Result<BindingId, ResolveError> {
-        let Some(top) = self.frames.last_mut() else {
-            return Err(ResolveError::UnboundName(name));
-        };
-        if top.contains_key(&name) {
-            return Err(ResolveError::DuplicateBinding(name));
-        }
-        let id = BindingId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
-        top.insert(name, id);
-        Ok(id)
-    }
-
-    /// Resolves `name` from innermost to outermost scope.
-    #[must_use]
-    pub fn lookup(&self, name: SymId) -> Option<BindingId> {
-        for frame in self.frames.iter().rev() {
-            if let Some(&id) = frame.get(&name) {
-                return Some(id);
-            }
-        }
-        None
-    }
-}
+pub use crate::scope_stack::ScopeStack;
 
 /// Standard built-in primitive types registered in the default Zed prelude.
 pub const STANDARD_PRELUDE_TYPES: &[&str] = &[
@@ -113,6 +57,18 @@ pub const STANDARD_PRELUDE_FUNCS: &[&str] = &[
     "from_codepoint",
     "codec_apply",
     "str_from_bytes",
+    "compile",
+    "store_open",
+    "store_begin",
+    "store_put",
+    "store_delete",
+    "store_txn_get",
+    "store_commit",
+    "store_rollback",
+    "store_get",
+    "store_checkpoint",
+    "store_migrate",
+    "store_close",
 ];
 
 /// Sorted canonical list of public export names exposed by the embedded standard prelude.
@@ -176,6 +132,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "always",
     "and_then_option",
     "ascii_str",
+    "batched_matmul",
     "bin_base64",
     "bin_delimited",
     "bin_f32",
@@ -225,6 +182,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "complex",
     "conj",
     "copysign",
+    "cos",
     "cpow",
     "cross3",
     "cross7",
@@ -240,6 +198,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "encode",
     "err_message",
     "escaped",
+    "exp",
     "expm1",
     "fabs",
     "factorial",
@@ -289,6 +248,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "lerp",
     "lines",
     "linesCrlf",
+    "log",
     "log1p",
     "map_option",
     "map_result",
@@ -317,12 +277,15 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "rotl",
     "rotr",
     "round_even",
+    "sanitize",
     "sat_sub",
     "sign",
+    "sin",
     "solve",
     "sqrt",
     "square",
     "swap_pair",
+    "tan",
     "tar",
     "textDelimited",
     "textLines",
@@ -474,22 +437,18 @@ impl PreludeConfig {
     pub fn add_type(&mut self, name: SymId) {
         self.types.push(name);
     }
-
     /// Adds a custom overloadable prelude function symbol.
     pub fn add_func(&mut self, name: SymId) {
         self.funcs.push(name);
     }
-
     /// Adds a Tier-4 prelude-unit exported type symbol.
     pub fn add_unit_type(&mut self, name: SymId) {
         self.unit_types.push(name);
     }
-
     /// Adds a Tier-4 prelude-unit exported struct symbol.
     pub fn add_unit_struct(&mut self, name: SymId) {
         self.unit_structs.push(name);
     }
-
     /// Adds a Tier-4 prelude-unit exported value/function symbol.
     pub fn add_unit_value(&mut self, name: SymId) {
         self.unit_values.push(name);

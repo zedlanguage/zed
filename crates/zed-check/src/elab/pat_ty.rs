@@ -61,6 +61,7 @@ impl PatType {
         mask
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn is_any(&self, arena: &TypeArena) -> bool {
         self.as_slice()

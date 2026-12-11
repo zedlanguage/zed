@@ -1,4 +1,47 @@
-//! Core primitive operator enum ([`Prim`]) for the reference kernel.
+//! Core primitive operator enum ([`Prim`]) and host evaluator hooks for the reference kernel.
+
+use std::any::Any;
+
+use crate::error::BuiltinAtoms;
+use crate::value::Value;
+
+/// Function signature for a host-supplied compiled `ZUG1` user-grammar evaluator.
+pub type GrammarEvalFn = fn(u8, &[u8], u32, Vec<Value>, BuiltinAtoms) -> Value;
+
+/// Host-supplied pure implementation of a compiled `ZUG1` user-grammar operation
+/// (`op`: `0` = parse, `1` = serialize, `2` = parse_recover).
+#[derive(Clone, Copy)]
+pub struct GrammarEvaluator(pub GrammarEvalFn);
+
+impl std::fmt::Debug for GrammarEvaluator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GrammarEvaluator(..)")
+    }
+}
+
+/// Opaque per-session host state slot used by [`StoreEvaluator`].
+pub type StoreStateSlot = Option<Box<dyn Any>>;
+
+/// Function signature for a host-supplied persistent store evaluator.
+pub type StoreEvalFn = fn(
+    &mut StoreStateSlot,
+    u8,
+    &[u8],
+    Vec<Value>,
+    BuiltinAtoms,
+    Option<&zed_intern::Interner>,
+) -> Value;
+
+/// Host-supplied per-session implementation of persistent WAL/snapshot store
+/// operations (`R7-03b/persist-store`), storing session-scoped state in `state`.
+#[derive(Clone, Copy)]
+pub struct StoreEvaluator(pub StoreEvalFn);
+
+impl std::fmt::Debug for StoreEvaluator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoreEvaluator(..)")
+    }
+}
 
 /// Core primitive operations in the kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,6 +116,16 @@ pub enum Prim {
     CodecApply,
     /// Apply a DBSP Z-set/stream/window/delay/wave/nested-fix operator `(op, a, b, c)`.
     DbspApply,
+    /// In-language runtime specialization `compile(target, static_args...)`.
+    RtCompile,
+    /// Parse text/bytes with compiled `ZUG1` user grammar.
+    GrammarParse,
+    /// Serialize value with compiled `ZUG1` user grammar.
+    GrammarSerialize,
+    /// Parse delimited text records with linear error recovery.
+    GrammarParseRecover,
+    /// Dispatch a persistent WAL/snapshot store operation.
+    StoreOp,
 
     /// Numeric cast `int(x) -> int | #notFinite` (truncates finite floats/rats toward zero).
     CastToInt,
@@ -224,6 +277,16 @@ pub enum Prim {
     IntervalSetCount,
     /// Static canonical interval-set membership test `(ZEDIS_bytes, scrutinee)`.
     TestIntervalSet,
+    /// Runtime keypath diagnostic formatting `(target_val, step_kind, step_val, ...) -> Utf8String`.
+    KeypathShow,
+    /// Runtime opaque origin handle construction `(target_val, anchor, kind, step_kind, step_val, ...) -> Origin`.
+    KeypathOrigin,
+    /// Runtime opaque origin diagnostic string projection `(origin) -> Utf8String`.
+    KeypathOriginShow,
+    /// Deterministic BLAKE3 keypath prefix sharding `(kp, prefix_len, shard_count) -> int`.
+    KeypathShard,
+    /// Canonical sorted collection keypath enumeration `(coll) -> [Utf8String]`.
+    KeypathEntries,
 }
 
 /// Static graph input encoding mode for [`Prim::Classes`].
@@ -241,6 +304,35 @@ pub enum ClassesMode {
     /// Adjacency map from node to set or array of neighbor nodes (`Map(T, Set(T) | [T])`).
     AdjMap,
 }
+
+/// Witness attached to a [`crate::Term::Reindex`] node.
+///
+/// The reference evaluator records the witness for inspection and law checks
+/// but always verifies keypath injectivity dynamically on collision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReindexWitness {
+    /// Key map is the identity `(k, v) -> k` (pure value `map`).
+    Identity,
+    /// Injectivity is established by a written residue key.
+    Residue,
+    /// Injectivity is established by a named catalog witness.
+    Catalog(zed_intern::SymId),
+}
+
+/// Selection mode for [`crate::Term::Discard`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiscardMode {
+    /// Single-level lazy filter (`where(p)`).
+    Shallow,
+    /// Multi-level top-down prefix-closed selector preserving emptied inner levels.
+    TopDown,
+}
+
+/// Host-supplied pure implementation of a configured codec instruction.
+pub type CodecEvaluator = fn(i64, i64, crate::Value, crate::BuiltinAtoms) -> crate::Value;
+/// Host-supplied pure implementation of a DBSP stream/Z-set operation.
+pub type DbspEvaluator =
+    fn(i64, crate::Value, crate::Value, crate::Value, crate::BuiltinAtoms) -> crate::Value;
 
 impl Prim {
     /// Returns `true` when this primitive is handled by `EvalSession::eval_coll_prim`.
@@ -290,6 +382,11 @@ impl Prim {
                 | Self::StrBytes
                 | Self::CodecApply
                 | Self::DbspApply
+                | Self::RtCompile
+                | Self::GrammarParse
+                | Self::GrammarSerialize
+                | Self::GrammarParseRecover
+                | Self::StoreOp
                 | Self::StrFromBytes
                 | Self::CastToInt
                 | Self::CastToF64
@@ -301,6 +398,11 @@ impl Prim {
                 | Self::StrLower
                 | Self::StrUpper
                 | Self::StrTrim
+                | Self::KeypathShow
+                | Self::KeypathOrigin
+                | Self::KeypathOriginShow
+                | Self::KeypathShard
+                | Self::KeypathEntries
         )
     }
 

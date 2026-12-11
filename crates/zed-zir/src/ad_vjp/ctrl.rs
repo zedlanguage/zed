@@ -8,11 +8,11 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 
 use crate::ad_jvp::analyze::{
-    analyze_kink_propagation, check_no_state_tokens, collect_target_funcs,
+    analyze_kink_propagation, check_no_state_tokens, collect_target_funcs, for_each_child_region,
 };
 use crate::ad_jvp::emit::JvpBuilder;
 use crate::facts::ZirType;
-use crate::ir::{FuncId, NodeId, RegionId, ValueId, ZirModule};
+use crate::ir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::validate::validate_module;
 
 use super::cotan::cotan_type_for;
@@ -94,6 +94,7 @@ pub(crate) enum RegionJob {
         orig_rid: RegionId,
         dst_rid: RegionId,
         dst_params: Vec<ValueId>,
+        parent_map: FastHashMap<ValueId, ValueId>,
     },
 }
 
@@ -194,6 +195,7 @@ pub(crate) fn run_vjp(
     let target_funcs = collect_target_funcs(src, root, &jvp_cfg);
     let mut lift_funcs: FastHashSet<FuncId> = target_funcs.iter().copied().collect();
     lift_funcs.extend(config.math.iter_funcs().map(|(f, _)| f));
+    expand_transitive_direct_callees(src, &mut lift_funcs);
     let lifted_opt = lift_lexical_outer_refs(src, &lift_funcs)?;
     let eff_src = lifted_opt.as_ref().map_or(src, |l| &l.module);
     check_no_state_tokens(eff_src, root, &target_funcs, &jvp_cfg)?;
@@ -221,6 +223,33 @@ pub(crate) fn run_vjp(
         remap_lifted_vjp_maps(src, &lifted.orig_to_lifted, &mut res);
     }
     Ok(res)
+}
+
+fn expand_transitive_direct_callees(src: &ZirModule, funcs: &mut FastHashSet<FuncId>) {
+    let mut queue: Vec<FuncId> = funcs.iter().copied().collect();
+    let mut reg_stack: Vec<RegionId> = Vec::new();
+    while let Some(fid) = queue.pop() {
+        if let Some(fdef) = src.funcs.get(fid) {
+            reg_stack.push(fdef.body);
+        }
+        while let Some(rid) = reg_stack.pop() {
+            for &nid in src.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+                let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
+                    continue;
+                };
+                if let NodeKind::Apply {
+                    target: ApplyTarget::Direct(callee),
+                } = kind
+                {
+                    if funcs.insert(callee) {
+                        queue.push(callee);
+                    }
+                } else {
+                    for_each_child_region(src, kind, |ch| reg_stack.push(ch));
+                }
+            }
+        }
+    }
 }
 
 fn remap_lifted_vjp_maps(
@@ -327,7 +356,8 @@ fn dispatch_region_job(st: &mut VjpState<'_>, job: RegionJob) -> Result<(), VjpE
             orig_rid,
             dst_rid,
             dst_params,
-        } => clone_region_verbatim(st, orig_rid, dst_rid, &dst_params),
+            parent_map,
+        } => clone_region_verbatim(st, orig_rid, dst_rid, &dst_params, parent_map),
         RegionJob::Theta(tj) => dispatch_theta_job(st, tj),
     }
 }

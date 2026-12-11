@@ -8,24 +8,25 @@
 // dirty set prints a stale value. An empty cell reads as 0; the input has no
 // reference cycle.
 // Parses `"name = formula"` into a single-cell `#set` patch map.
-edit(l) = {
-  local parts = l.split(" = ");
+edit(l: Utf8String) -> Map(Utf8String, #set(Utf8String)) = {
+  parts = l.split(" = ");
   { (parts[0] else (#badEncoding | #ioError | #outOfBounds) -> "") -> #set(parts[1] else (#badEncoding | #ioError | #outOfBounds) -> "0") }
 };
 
 // Evaluates a cell's `+`-separated formula recursively; absent cells default to 0.
-valueOf(sheet, name) = match sheet[name] {
+valueOf(sheet: Map(Utf8String, Utf8String), name: Utf8String) -> int = match sheet[name] {
   #notFound -> 0,
   f -> f.split("+").map(t -> int(t) else #invalid -> valueOf(sheet, t)).sum,
 };
 
-show(sheet) = (for c -> _ in sheet { "${c}=${valueOf(sheet, c)}" }).concat(" ");
+show(sheet: Map(Utf8String, Utf8String)) -> Utf8String =
+  (for c -> _ in sheet { "${c}=${valueOf(sheet, c)}" }).concat(" ");
 
 main(m: MainArgs) {
   run = loop t {
-    initial sheet = {};
-    sheet' = sheet.patch(edit(m.stdin[t]));
+    initial .sheet = {};
+    sheet' = sheet.patch(edit(m.stdin[t] else (#badEncoding | #ioError | #outOfBounds) -> ""));
     while t in m.stdin::domain;
   };
-  m.stdout <- run::frames.map(f -> show(f.sheet));
+  m.stdout <- run::frames.map(f -> show(f.sheet)).orderedValues;
 }

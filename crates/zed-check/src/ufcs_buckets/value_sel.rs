@@ -8,13 +8,12 @@
 use zed_diag::DiagDoc;
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, OverloadSetId, Resolution, ResolvedUnit};
+use zed_resolve::{DefId, OverloadSetId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, CallArg, Decl, DeclId, Expr, ExprId};
+use zed_syntax::ast::{BindTarget, Decl, DeclId, Expr, ExprId};
 use zed_types::{TypeId, TypeNode, is_disjoint, is_subtype};
 
-use crate::calls::expected_call_param_types;
-
+use super::overload_defaults::record_trailing_arity;
 use crate::diag::{E_AMBIGUOUS_CALL, E_UNBOUND};
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::{FnSig, TypeEnv};
@@ -270,42 +269,14 @@ fn resolve_overload_pun(
     }
     if let Some(chosen) = select_unique_overload_arm(env, inputs, set_id, exp_params, exp_ret) {
         env.selected_puns.insert(site, Some(chosen));
+        record_trailing_arity(env, chosen, exp_params.len(), |e, k| {
+            e.rec.selected_pun_arities.insert(site, k);
+        });
         return inter;
     }
     env.selected_puns.insert(site, None);
     emit_ambiguous_overload_value(env, inputs.interner, sym, span);
     env.arena.never
-}
-
-/// Computes expected parameter types for call arguments, matching labeled/punned
-/// arguments by parameter name when a single callee signature is known.
-pub(crate) fn expected_call_arg_types_labeled(
-    env: &TypeEnv,
-    resolved: &ResolvedUnit,
-    call_id: ExprId,
-    callee_ty: Option<TypeId>,
-    args: &[CallArg],
-    is_method: bool,
-) -> Option<Vec<TypeId>> {
-    if args.iter().any(|a| a.label.is_some()) {
-        let sig = match resolved.expr_resolution(call_id) {
-            Some(Resolution::Single(d)) => env.fn_sigs.get(d),
-            Some(Resolution::Ufcs { candidates, .. }) => resolved
-                .overload_candidates(*candidates)
-                .single()
-                .and_then(|d| env.fn_sigs.get(&d)),
-            _ => None,
-        };
-        if let Some(sig) = sig {
-            let params = sig.params.get(usize::from(is_method)..)?;
-            return Some(crate::arrow_names::dispatch::match_labeled_sig_arg_types(
-                params,
-                args,
-                env.arena.any,
-            ));
-        }
-    }
-    expected_call_param_types(env, resolved, call_id, callee_ty, args.len())
 }
 
 /// Resolves an overloaded identifier (or overload-alias binding) in value position.
@@ -368,6 +339,9 @@ pub(crate) fn resolve_overload_value_expr(
     }
     if let Some(chosen) = select_unique_overload_arm(env, inputs, set_id, &exp_params, exp_ret) {
         env.set_selected_call(id, chosen);
+        record_trailing_arity(env, chosen, exp_params.len(), |e, k| {
+            e.rec.selected_expr_arities.insert(id, k);
+        });
         return inter;
     }
     if try_bind_overload_alias(env, inputs, id, set_id, work, aliases, false) {
@@ -445,9 +419,11 @@ fn select_unique_overload_arm(
                         .all(|(cp, op)| is_subtype(&env.arena, cp.ty, op.ty).unwrap_or(false))
             })
     })?;
-    if winner.params.len() != arg_tys.len()
-        || !is_subtype(&env.arena, winner.ret_ty, exp_ret).unwrap_or(false)
-    {
+    let trailing_ok = winner
+        .params
+        .get(arg_tys.len()..)
+        .is_some_and(|rest| rest.iter().all(|p| p.has_default));
+    if !trailing_ok || !is_subtype(&env.arena, winner.ret_ty, exp_ret).unwrap_or(false) {
         return None;
     }
     Some(winner.def_id)

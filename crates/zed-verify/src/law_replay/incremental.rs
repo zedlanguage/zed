@@ -94,18 +94,8 @@ impl IncrementalReplayState {
         let f_len = module.funcs.len();
         let has_any_unique_conflict =
             !crate::fuse_check::find_multi_use_unique_values(&module).is_empty();
-        let keypath_deps = module
-            .keypaths
-            .iter()
-            .flat_map(|kp| {
-                kp.source.into_iter().chain(
-                    kp.keypath
-                        .as_slice()
-                        .iter()
-                        .filter_map(|s| s.dynamic_value()),
-                )
-            })
-            .collect();
+        let mut keypath_deps = FxHashSet::default();
+        zed_zir::collect_metadata_value_deps(&module, &mut keypath_deps);
 
         let mut state = Self {
             module,

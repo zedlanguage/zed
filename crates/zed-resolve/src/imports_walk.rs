@@ -269,6 +269,7 @@ fn step_expr_ops(expr: &Expr, work: &mut Vec<ImpWork>) {
             }
             work.push(ImpWork::Expr(*base));
         }
+        Expr::Remap(r) => r.for_each_child_expr_rev(|e| work.push(ImpWork::Expr(e))),
         Expr::Binary { lhs, rhs, .. }
         | Expr::InfixCall { lhs, rhs, .. }
         | Expr::Index {

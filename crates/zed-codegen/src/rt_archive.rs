@@ -5,7 +5,9 @@
 //! helpers (`rt_shims`, `rt_atoms`, `rt_arith`, `rt_cmp`) plus `zed_aot_run` —
 //! ZERO compiler, kernel, ZIR, or Cranelift crates are linked.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,12 +114,67 @@ fn resolve_archive_dirs(config: &RuntimeArchiveConfig) -> (PathBuf, PathBuf) {
     (ws_root, cache_root)
 }
 
+fn toolchain_candidates(env_var: &str, name: &str) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(4);
+    if let Some(val) = std::env::var_os(env_var)
+        && !val.is_empty()
+    {
+        out.push(val);
+    }
+    out.push(OsString::from(name));
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        && !cargo_home.is_empty()
+    {
+        out.push(
+            PathBuf::from(cargo_home)
+                .join("bin")
+                .join(name)
+                .into_os_string(),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        out.push(
+            PathBuf::from(home)
+                .join(".cargo")
+                .join("bin")
+                .join(name)
+                .into_os_string(),
+        );
+    }
+    out
+}
+
+fn is_existing_bin(cand: &OsStr, name: &str) -> bool {
+    let path = Path::new(cand);
+    if path.components().count() > 1 {
+        path.is_file()
+    } else {
+        std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+    }
+}
+
+fn resolve_toolchain_bin(env_var: &str, name: &str) -> OsString {
+    toolchain_candidates(env_var, name)
+        .into_iter()
+        .find(|cand| is_existing_bin(cand, name))
+        .unwrap_or_else(|| OsString::from(name))
+}
+
 fn query_rustc_version() -> Result<Vec<u8>, CodegenError> {
-    let out = Command::new("rustc")
-        .arg("--version")
-        .output()
-        .map_err(io_err)?;
-    Ok(out.stdout)
+    let mut last_err = None;
+    for bin in toolchain_candidates("RUSTC", "rustc") {
+        match Command::new(&bin).arg("--version").output() {
+            Ok(out) => return Ok(out.stdout),
+            Err(err) if err.kind() == ErrorKind::NotFound => last_err = Some(err),
+            Err(err) => return Err(io_err(err)),
+        }
+    }
+    Err(io_err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(ErrorKind::NotFound, "rustc not found")
+    })))
 }
 
 fn ensure_runtime_archive_with_rustc(
@@ -283,10 +340,14 @@ fn build_archive_into(
     stage_archive_crate(ws_root, &stage, cargo_toml, lib_rs).map_err(io_err)?;
 
     let target_dir = stage.join("target");
-    let out = Command::new("cargo")
+    let cargo_bin = resolve_toolchain_bin("CARGO", "cargo");
+    let rustc_bin = resolve_toolchain_bin("RUSTC", "rustc");
+    let out = Command::new(&cargo_bin)
         .args(["build", "--offline", "--release", "--lib"])
         .current_dir(&stage)
         .env("CARGO_TARGET_DIR", &target_dir)
+        .env("RUSTC", &rustc_bin)
+        .env_remove("CARGO_BUILD_TARGET")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("LLVM_PROFILE_FILE")

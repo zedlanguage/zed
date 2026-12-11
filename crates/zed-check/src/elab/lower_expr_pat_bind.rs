@@ -67,7 +67,7 @@ fn bind_pat_with_or_map(
             } if !positional.is_empty() || !fields.is_empty() => {
                 bind_atom_pat(
                     ctx,
-                    name,
+                    (cur_pid, name),
                     &positional,
                     &fields,
                     cur_val,
@@ -119,11 +119,11 @@ fn bind_tuple_pat(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "atom payload binder helper threads lowerer, tag, sub-patterns, scrutinee value/type, or-map, span, and stack"
+    reason = "atom payload binder helper threads lowerer, pat/tag, sub-patterns, scrutinee value/type, or-map, span, and stack"
 )]
 fn bind_atom_pat(
     ctx: &mut ZirLowerer<'_>,
-    name: SymId,
+    (pid, name): (PatId, SymId),
     positional: &[PatId],
     fields: &[PatField],
     cur_val: ValueId,
@@ -141,7 +141,11 @@ fn bind_atom_pat(
     );
     let pay_ty = cur_ty.project_atom_payload(&ctx.typed.arena, name);
     if !fields.is_empty() {
-        bind_field_pats(ctx, fields, pay, &pay_ty, or_sym_defs, stack);
+        if let Some(plan) = ctx.typed.atom_pat_slot_plan(pid) {
+            bind_atom_slot_fields(ctx, (fields, plan), (pay, &pay_ty), or_sym_defs, stack);
+        } else {
+            bind_field_pats(ctx, fields, pay, &pay_ty, or_sym_defs, stack);
+        }
     } else if positional.len() == 1 {
         stack.push((positional[0], pay, pay_ty));
     } else {
@@ -156,6 +160,60 @@ fn bind_atom_pat(
                 span,
             );
             stack.push((sub, elem, sub_ty));
+        }
+    }
+}
+
+fn bind_atom_slot_fields(
+    ctx: &mut ZirLowerer<'_>,
+    (fields, plan): (&[PatField], &crate::atom_fields::AtomFieldSlotPlan),
+    (pay, pay_ty): (ValueId, &PatType),
+    or_sym_defs: &FastHashMap<SymId, DefId>,
+    stack: &mut Vec<(PatId, ValueId, PatType)>,
+) {
+    let mut cur_ty = pay_ty.clone();
+    let mut field_tys = Vec::with_capacity(fields.len());
+    for (f, &slot) in fields.iter().zip(&plan.field_slots) {
+        let fty = if plan.total_arity == 1 {
+            cur_ty.clone()
+        } else {
+            cur_ty.project_tuple_elem(&ctx.typed.arena, plan.total_arity, slot)
+        };
+        field_tys.push(fty);
+        if plan.total_arity >= 2
+            && let Some(sub) = f.pat
+        {
+            cur_ty = cur_ty.filter_tuple_elem(
+                &ctx.typed.arena,
+                ctx.ast,
+                ctx.interner,
+                plan.total_arity,
+                slot,
+                sub,
+            );
+        }
+    }
+    for ((f, &slot), fty) in fields.iter().zip(&plan.field_slots).zip(field_tys).rev() {
+        let fv = if plan.total_arity == 1 {
+            pay
+        } else {
+            let idx = u32::try_from(slot).unwrap_or(u32::MAX);
+            ctx.emit_prim(
+                ctx.cur_region,
+                PrimOp::TupleGet(idx),
+                &[pay],
+                EdgeFact::unknown(),
+                f.span,
+            )
+        };
+        if let Some(sub) = f.pat {
+            stack.push((sub, fv, fty));
+        } else if let Some(def_id) = or_sym_defs
+            .get(&f.name)
+            .copied()
+            .or_else(|| ctx.binder_defs.get(&(f.name, f.span)).copied())
+        {
+            ctx.bind_local(def_id, Some(f.name), fv);
         }
     }
 }

@@ -80,7 +80,7 @@ pub fn compute_live_top_decls(
 ) -> ElabReachSummary {
     let idx = index_top_decls(ast, top_decls, resolved, typed, interner);
     let callables_total = idx.all_callable_defs.len();
-    let (seed_defs, seed_exprs, fallback) = select_seed_roots(&idx, roots);
+    let (mut seed_defs, seed_exprs, fallback) = select_seed_roots(&idx, roots);
     if fallback {
         let live_defs: FastHashSet<DefId> = idx.all_callable_defs.iter().copied().collect();
         return ElabReachSummary {
@@ -92,6 +92,13 @@ pub fn compute_live_top_decls(
         };
     }
 
+    if !typed.linalg_ad.ad_calls.is_empty() {
+        seed_defs.extend(crate::elab::lower_ad_fin::collect_ad_companion_math_defs(
+            &idx.all_callable_defs,
+            resolved,
+            interner,
+        ));
+    }
     let live_defs = trace_live_defs(ast, resolved, typed, &idx, seed_defs, seed_exprs);
     let callables_live = idx
         .all_callable_defs

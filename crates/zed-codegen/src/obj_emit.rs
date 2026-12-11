@@ -457,6 +457,7 @@ fn emit_module_object_inner(
     )?;
     opt_plan.stats.contified_lambdas = prep.prepared.contify_stats().lambdas_contified;
     opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
+    opt_plan.stats.linalg_kernels_lowered = lowered.linalg_kernels_lowered;
     let exit_reclaim = ov
         .exit_reclaim
         .unwrap_or(ExitReclaimPolicy::FullTeardownVerify);

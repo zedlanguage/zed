@@ -8,7 +8,7 @@ use zed_syntax::ast::{
 
 use crate::model::{Resolution, ResolveError, ScopeKind, UnitId};
 use crate::walk::{PunSite, WalkCtx, Work};
-use crate::walk_gen::{push_display_expr, push_else, push_for, push_lambda, push_match};
+use crate::walk_gen::{push_display_expr, push_else, push_for, push_match};
 
 impl WalkCtx<'_> {
     pub(crate) fn step_stmt(&mut self, id: StmtId, work: &mut Vec<Work>) {
@@ -171,7 +171,9 @@ impl WalkCtx<'_> {
                 push_block(stmts, *tail, work);
                 self.enter_block_with_local_fns(stmts, span);
             }
-            Expr::Lambda { params, body } => push_lambda(params, *body, span, work),
+            Expr::Lambda { params, body } => {
+                self.push_lambda_with_pats(id, params, *body, span, work)
+            }
             Expr::If {
                 cond,
                 then_branch,
@@ -180,8 +182,10 @@ impl WalkCtx<'_> {
                 push_if(*cond, *then_branch, *else_branch, work);
             }
             Expr::With { base, updates } => push_with(*base, updates, work),
-            Expr::WithFacet { base, args, .. } => {
-                push_call_args(Some(id), args, work);
+            Expr::WithFacet { base, facet, args } => {
+                if !crate::walk_r7::is_store_descriptor_facet(self.interner, *facet) {
+                    push_call_args(Some(id), args, work);
+                }
                 work.push(Work::Expr(*base));
             }
             Expr::Without { base, args, .. } => {
@@ -190,6 +194,7 @@ impl WalkCtx<'_> {
                 }
                 work.push(Work::Expr(*base));
             }
+            Expr::Remap(r) => crate::walk_remap::push_remap(r, span, work),
             Expr::Else { expr, arms } => push_else(*expr, arms, work),
             Expr::Match { scrutinee, arms } => push_match(*scrutinee, arms, work),
             Expr::For { gens, guard, body } => push_for(gens, *guard, *body, span, work),
@@ -415,7 +420,9 @@ impl crate::walk::WalkCtx<'_> {
         // callable record/struct fields (`h.on_click(42)`) reach typechecking.
         self.record_ufcs_resolution(call_id, method);
         push_call_args(Some(call_id), args, work);
-        work.push(Work::Expr(receiver));
+        if !self.try_resolve_grammar_type_receiver(receiver, method) {
+            work.push(Work::Expr(receiver));
+        }
     }
 
     pub(crate) fn step_field_access(

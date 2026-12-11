@@ -48,6 +48,7 @@ mod prelude_interface_verify;
 pub mod prelude_load;
 pub mod prelude_scan;
 pub mod prelude_tables;
+mod scope_stack;
 pub mod scopes;
 mod suggest;
 pub mod units;
@@ -56,6 +57,8 @@ mod walk_aux;
 mod walk_dot;
 mod walk_expr;
 mod walk_gen;
+mod walk_r7;
+mod walk_remap;
 mod walk_spec;
 mod walk_unused;
 

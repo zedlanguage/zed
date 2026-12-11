@@ -13,7 +13,7 @@ pub(crate) const BP_OR: u8 = 2;
 const BP_AND: u8 = 4;
 const BP_EQ: u8 = 6;
 const BP_REL: u8 = 8;
-const BP_REDUCE: u8 = 10;
+pub(crate) const BP_REDUCE: u8 = 10;
 const BP_RANGE: u8 = 12;
 const BP_INFIX: u8 = 14;
 const BP_ADD: u8 = 16;
@@ -336,6 +336,9 @@ impl Parser<'_> {
             }
             if self.at_kw(Keyword::Without) {
                 return Some((self.parse_without_tail(start, lhs), BP_REDUCE, None));
+            }
+            if self.at_kw(Keyword::As) {
+                return Some((self.parse_remap_tail(start, lhs, in_head), BP_REDUCE, None));
             }
             if self.eat(TokenKind::Reduce).is_some() {
                 let rhs = self.parse_postfix(in_head);

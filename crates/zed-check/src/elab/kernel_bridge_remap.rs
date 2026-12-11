@@ -15,16 +15,21 @@ use crate::elab::kernel_bridge_step::{KStep, drain_terms};
 use crate::elab::lower_remap::collect_remap_sources;
 use crate::remap::{RemapOpKind, RemapPlan};
 
-/// Kernel lowering completion frame for checked [`RemapPlan`] expressions.
-pub(crate) struct KRemapStep {
-    pub(crate) plan: RemapPlan,
-    pub(crate) count: usize,
-    pub(crate) span: Span,
+/// Kernel lowering completion frame for checked remap and keypath expressions.
+pub(crate) enum KRemapStep {
+    Plan {
+        plan: RemapPlan,
+        count: usize,
+        may_be_array: bool,
+        span: Span,
+    },
+    Keypath(crate::elab::kernel_bridge_keypath::KeypathKernelStep),
+    RemapExpr(crate::elab::kernel_bridge_remap_expr::RemapExprKernelStep),
 }
 
 /// Enqueues `zed-kernel` lowering for a checked [`RemapPlan`] expression.
 pub(crate) fn enter_kremap_op(
-    _ctx: &KernelLowerer<'_>,
+    ctx: &KernelLowerer<'_>,
     _eid: ExprId,
     plan: RemapPlan,
     expr: Expr,
@@ -32,9 +37,19 @@ pub(crate) fn enter_kremap_op(
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
     let sources = collect_remap_sources(expr, span)?;
-    work.push(KStep::Remap(Box::new(KRemapStep {
+    let may_be_array = sources.first().is_some_and(|src| match *src {
+        crate::elab::ArgSource::Expr(se) => ctx.typed.expr_type(se).is_some_and(|t| {
+            ctx.typed
+                .arena
+                .carriers(t)
+                .contains(zed_types::Carrier::Array)
+        }),
+        _ => false,
+    });
+    work.push(KStep::Remap(Box::new(KRemapStep::Plan {
         plan,
         count: sources.len(),
+        may_be_array,
         span,
     })));
     work.push(KStep::PopNonTail);
@@ -51,9 +66,22 @@ pub(crate) fn run_kremap_step(
     step: KRemapStep,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
-    let args = drain_terms(vals, step.count);
-    let span = step.span;
-    let out = match step.plan.op {
+    let (plan, count, may_be_array, span) = match step {
+        KRemapStep::Plan {
+            plan,
+            count,
+            may_be_array,
+            span,
+        } => (plan, count, may_be_array, span),
+        KRemapStep::Keypath(ks) => {
+            return crate::elab::kernel_bridge_keypath::run_kkeypath_step(ctx, ks, vals);
+        }
+        KRemapStep::RemapExpr(rs) => {
+            return crate::elab::kernel_bridge_remap_expr::run_kremap_expr_step(ctx, rs, vals);
+        }
+    };
+    let args = drain_terms(vals, count);
+    let out = match plan.op {
         RemapOpKind::Rekey {
             key_two_arg,
             val_two_arg,
@@ -63,11 +91,11 @@ pub(crate) fn run_kremap_step(
         } => emit_krekey(
             ctx,
             &args,
-            &step.plan,
+            &plan,
             key_two_arg,
             val_two_arg,
             value_only,
-            is_array_src,
+            is_array_src || may_be_array,
             span,
         ),
         RemapOpKind::Group { .. } => {
@@ -85,7 +113,14 @@ pub(crate) fn run_kremap_step(
             top_down,
             two_arg,
             is_array_src,
-        } => emit_kdiscard(ctx, &args, top_down, two_arg, is_array_src, span),
+        } => emit_kdiscard(
+            ctx,
+            &args,
+            top_down,
+            two_arg,
+            is_array_src || may_be_array,
+            span,
+        ),
         RemapOpKind::Inverse => emit_kunary(ctx, Prim::MapInverse, &args, span),
         RemapOpKind::Image => emit_kunary(ctx, Prim::MapImage, &args, span),
         RemapOpKind::Classes { mode } => {

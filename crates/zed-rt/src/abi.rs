@@ -27,6 +27,19 @@ pub use crate::abi_dbsp::{
     zed_rt_zset_negate, zed_rt_zset_new, zed_rt_zset_weight_of,
 };
 pub use crate::abi_fuel::{zed_rt_cpu_features_mask, zed_rt_fuel_enter, zed_rt_fuel_exit};
+pub use crate::abi_gen::{
+    WavefrontCellCb, zed_rt_frame_bank_free, zed_rt_frame_bank_get_abs, zed_rt_frame_bank_get_rel,
+    zed_rt_frame_bank_new, zed_rt_frame_bank_push, zed_rt_frame_ring_free,
+    zed_rt_frame_ring_get_abs, zed_rt_frame_ring_get_rel, zed_rt_frame_ring_len,
+    zed_rt_frame_ring_new, zed_rt_frame_ring_push, zed_rt_frame_ring_push_sentinel,
+    zed_rt_frame_ring_retained, zed_rt_frame_ring_snapshot, zed_rt_pmap_patch, zed_rt_pvec_patch,
+    zed_rt_pvec_splice, zed_rt_wavefront_edit_distance, zed_rt_wavefront_grid_2d_run,
+    zed_rt_wavefront_hyperplane_run, zed_rt_wavefront_stencil_1d_run,
+};
+pub use crate::abi_keypath::{
+    zed_rt_keypath_entries, zed_rt_keypath_origin, zed_rt_keypath_origin_show,
+    zed_rt_keypath_shard, zed_rt_keypath_show,
+};
 pub use crate::abi_maps::{
     zed_rt_pmap_contains, zed_rt_pmap_diff, zed_rt_pmap_empty, zed_rt_pmap_get, zed_rt_pmap_insert,
     zed_rt_pmap_intersect, zed_rt_pmap_len, zed_rt_pmap_remove, zed_rt_pmap_union,
@@ -54,6 +67,7 @@ pub use crate::abi_par_fold::{
     zed_rt_par_fold_seq_f64_canonical, zed_rt_par_fold_seq_f64_compensated,
     zed_rt_par_fold_seq_f64_exact, zed_rt_par_fold_set_workers,
 };
+pub use crate::abi_persist_store::zed_rt_persist_store_op;
 pub use crate::abi_ports::{
     zed_rt_check_limits, zed_rt_ctx_new_with_limits, zed_rt_port_clock_monotonic_ns,
     zed_rt_port_clock_now, zed_rt_port_clock_wall_ns, zed_rt_port_file_read,
@@ -93,6 +107,7 @@ pub use crate::abi_resource::{
     zed_rt_resource_on_error, zed_rt_resource_stats,
 };
 pub use crate::abi_rpc_split::{zed_rt_rpc_call, zed_rt_rpc_frame_decode, zed_rt_rpc_frame_encode};
+pub use crate::abi_rt_compile::zed_rt_compile_bind;
 pub use crate::abi_str::{
     zed_rt_str_char_at, zed_rt_str_codepoints, zed_rt_str_from_bytes, zed_rt_str_from_codepoint,
     zed_rt_str_lower, zed_rt_str_slice, zed_rt_str_split_sep, zed_rt_str_to_bytes, zed_rt_str_trim,
@@ -100,6 +115,9 @@ pub use crate::abi_str::{
 };
 pub use crate::abi_tls::{
     zed_rt_tls_match_hostname, zed_rt_tls_seal_record, zed_rt_tls_verify_chain,
+};
+pub use crate::abi_user_grammar::{
+    zed_rt_user_grammar_parse, zed_rt_user_grammar_parse_recover, zed_rt_user_grammar_serialize,
 };
 pub use crate::cancel_group_abi::{
     PAR_BOOL_CANCELLED_ATOM, ParBoolLaneFn, zed_rt_ctx_is_cancelled,

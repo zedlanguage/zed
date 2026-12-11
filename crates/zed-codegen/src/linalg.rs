@@ -9,10 +9,14 @@
 pub mod desc;
 pub mod emit;
 mod ir_dense;
+mod ir_dyn;
+mod ir_dyn_solve;
 mod ir_structured;
 mod ir_tiled;
+pub(crate) mod lower_bridge;
 pub mod plan;
 pub mod reference;
+pub mod rt_syms;
 pub mod swizzle_ir;
 pub mod tiling;
 

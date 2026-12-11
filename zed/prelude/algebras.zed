@@ -757,6 +757,12 @@ log1p(x: f64) -> f64 =
         alg_f_ln(1.0 + x)
     };
 
+sin(x: f64) -> f64 = alg_f_sin(x);
+cos(x: f64) -> f64 = alg_f_cos(x);
+tan(x: f64) -> f64 = alg_f_sin(x) / alg_f_cos(x);
+exp(x: f64) -> f64 = alg_f_exp(x);
+log(x: f64) -> f64 = alg_f_ln(x);
+
 // --- C99 principal-branch complex elementary functions (`complex(f64)`) ---
 
 csqrt(z: ComplexF64) -> ComplexF64 = {

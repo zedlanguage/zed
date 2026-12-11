@@ -453,10 +453,12 @@ fn remap_metadata(
             });
         }
     }
-    out.stream_plans = module.stream_plans.clone();
     out.memoized_funcs = module.memoized_funcs.clone();
     out.foreign_imports = module.foreign_imports.clone();
     out.c_exports = module.c_exports.clone();
+    out.linalg_tags = module.linalg_tags.clone();
+    out.ad_sites = module.ad_sites.clone();
+    zed_zir::copy_attached_plans(module, out, map_live, Some);
 }
 
 #[cfg(test)]

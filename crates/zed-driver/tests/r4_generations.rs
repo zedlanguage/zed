@@ -15,13 +15,18 @@ use zed_codegen::{
     exec_edit_distance_jit, exec_stencil_1d_jit, exec_stencil_2d_jit, find_disallowed_symbols,
     inspect_elf_summary,
 };
-use zed_driver::{MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_differential};
+use zed_driver::{
+    CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source_with_mode,
+    verify_compiled_trace_order, verify_differential, verify_differential_with_mode,
+};
 use zed_intern::Interner;
 use zed_rt::{
     CellOutcome, DpDep2D, HeartbeatConfig, HeartbeatScheduler, RtHeap, StencilDep1D, StencilRing1D,
     Word, edit_distance_memo_pull, edit_distance_wavefront, validate_stencil_deps_1d,
 };
 use zed_span::Span;
+use zed_syntax::SyntaxMode;
+use zed_verify::Grade;
 use zed_zir::{
     FrameAccessKind, FrameEvalInput, FrameWindowPlan, ThetaEvalInput, ThetaGenVarSpec,
     ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec, ThetaStepCountSpec,
@@ -581,6 +586,96 @@ main() -> (Vec(int), Vec(int), Vec(int)) = {
             expected_2d
         );
         sched.shutdown();
+    }
+    Ok(())
+}
+
+#[test]
+fn real_zed_theta_frame_patch_splice_and_trace_cert_both_modes() -> TestResult {
+    let legacy_src = r#"
+fib_loop(n: int) -> int = {
+    local fib = loop t {
+        initial x = 1;
+        initial fib::frames[-2].x = 0;
+        while t < n;
+        x' = x + (fib::frames[t - 2].x else #outOfBounds -> 0);
+    };
+    fib.x
+};
+
+patch_splice_demo(xs: Vec(int)) -> Vec(int) = {
+    local s1 = xs.splice({ 1 -> [#set(5), #insert(7)] }) else #outOfBounds -> xs;
+    s1.patch({ 0 -> #set(99) }) else #outOfBounds -> s1
+};
+
+main() -> (int, Vec(int)) = (fib_loop(6), patch_splice_demo([1, 2, 3]));
+"#;
+    let dot_src = r#"
+fib_loop(n: int) -> int {
+    fib = loop t {
+        initial .x = 1;
+        initial fib::frames[-2].x = 0;
+        while t < n;
+        x' = x + (fib::frames[t - 2].x else #outOfBounds -> 0);
+    };
+    fib.x
+}
+
+patch_splice_demo(xs: Vec(int)) -> Vec(int) {
+    s1 = xs.splice({ 1 -> [#set(5), #insert(7)] }) else #outOfBounds -> xs;
+    s1.patch({ 0 -> #set(99) }) else #outOfBounds -> s1
+}
+
+main() -> (int, Vec(int)) = (fib_loop(6), patch_splice_demo([1, 2, 3]));
+"#;
+    let want = "tuple:(int:13,array:[int:99,int:7,int:5,int:3])";
+    for (tag, src, mode) in [
+        ("r4_real_zed_legacy", legacy_src, SyntaxMode::Legacy),
+        ("r4_real_zed_dot", dot_src, SyntaxMode::DotAssign),
+    ] {
+        let cu = compile_source_with_mode(tag, src, CompileConfig::default(), mode)?;
+        assert!(!cu.has_errors(), "[{tag}] {:?}", cu.diagnostics);
+        let elab = &cu.elaborated().ok_or("missing elab")?.module;
+        let res = &cu.residual().ok_or("missing residual")?.residual_module;
+        assert!(!elab.theta_plans.is_empty(), "[{tag}] empty theta_plans");
+        assert!(!elab.frame_plans.is_empty(), "[{tag}] empty frame_plans");
+        assert!(!elab.patch_plans.is_empty(), "[{tag}] empty patch_plans");
+        assert!(!elab.splice_plans.is_empty(), "[{tag}] empty splice_plans");
+        assert!(
+            !res.theta_plans.is_empty(),
+            "[{tag}] empty residual theta_plans"
+        );
+        assert!(
+            !res.frame_plans.is_empty(),
+            "[{tag}] empty residual frame_plans"
+        );
+        let pre_cert = cu
+            .pre_spec_trace_order_cert
+            .as_ref()
+            .ok_or("missing pre cert")?;
+        assert!(
+            !pre_cert.gen_lag_witnesses.is_empty(),
+            "[{tag}] empty gen_lag_witnesses"
+        );
+        assert!(
+            !pre_cert.hyperplane_witnesses.is_empty(),
+            "[{tag}] empty hyperplane_witnesses"
+        );
+        let pre_rep = verify_compiled_trace_order(&cu, false)?;
+        let res_rep = verify_compiled_trace_order(&cu, true)?;
+        assert_eq!(pre_rep.grade, Grade::Proved, "[{tag}] pre grade");
+        assert_eq!(res_rep.grade, Grade::Proved, "[{tag}] res grade");
+        assert!(
+            pre_rep.tier3_count >= 2,
+            "[{tag}] expected Tier-3 lag + hyperplane"
+        );
+
+        let diff = verify_differential_with_mode(tag, src, &OracleConfig::default(), mode)?;
+        assert_eq!(diff.kernel_canonical, want);
+        assert_eq!(diff.jit_pre_pe_canonical, want);
+        assert_eq!(diff.jit_post_pe_canonical, want);
+        assert_eq!(diff.aot_canonical, want);
+        assert!(diff.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
     }
     Ok(())
 }

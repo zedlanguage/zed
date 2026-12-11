@@ -190,6 +190,11 @@ fn finish_field_access(
     vals: &mut Vec<TypeId>,
 ) {
     let recv_ty = vals.pop().unwrap_or(env.arena.never);
+    if let Some(r) =
+        crate::keypath_check::try_check_origin_field(env, inputs, id, field, recv_ty, span)
+    {
+        return record(env, id, r, vals);
+    }
     let atoms = extract_atoms(&mut env.arena, recv_ty);
     let pure = without_atoms(&mut env.arena, recv_ty);
 
@@ -200,8 +205,7 @@ fn finish_field_access(
             env.arena.union([fty, atoms])
         };
         crate::arrow_names::expr_shapes::finish_field_shape(env, inputs, id, field);
-        record(env, id, res, vals);
-        return;
+        return record(env, id, res, vals);
     }
 
     if !safe
@@ -269,13 +273,13 @@ fn try_field_coll_or_ufcs(
     });
     if !has_user_ufcs
         && let Some(ret_ty) =
-            crate::remap::try_check_remap_field(env, inputs, id, field, recv_ty, span)
-    {
-        return Some(ret_ty);
-    }
-    if !has_user_ufcs
-        && let Some(ret_ty) =
-            crate::order::try_check_order_field(env, inputs, id, field, recv_ty, span)
+            crate::user_grammar_wire::try_check_grammar_field(env, inputs, id, field, recv_ty, span)
+                .or_else(|| {
+                    crate::remap::try_check_remap_field(env, inputs, id, field, recv_ty, span)
+                })
+                .or_else(|| {
+                    crate::order::try_check_order_field(env, inputs, id, field, recv_ty, span)
+                })
     {
         return Some(ret_ty);
     }

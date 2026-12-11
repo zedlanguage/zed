@@ -427,14 +427,17 @@ impl<'a> CallGraphScan<'a> {
 
     fn scan_ho_prim(&mut self, src: usize, nid: NodeId, op: PrimOp) {
         let ins = self.lidx.module.node_inputs(nid).unwrap_or(&[]);
+        if op == PrimOp::CollPatch {
+            self.has_unresolved_indirect |= zed_zir::coll_patch_may_update(self.lidx.module, ins);
+            return;
+        }
         for &fn_v in higher_order_closure_args(op, ins) {
-            if is_const_value(self.lidx.module, fn_v) {
-                continue;
-            }
-            if let Some(&lam_v) = self.lidx.val_to_lambda.get(fn_v) {
-                self.add_call(src, lam_v);
-            } else {
-                self.has_unresolved_indirect = true;
+            if !is_const_value(self.lidx.module, fn_v) {
+                if let Some(&lam_v) = self.lidx.val_to_lambda.get(fn_v) {
+                    self.add_call(src, lam_v);
+                } else {
+                    self.has_unresolved_indirect = true;
+                }
             }
         }
     }

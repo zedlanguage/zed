@@ -303,3 +303,28 @@ fn z_half(ctx: &mut KernelLowerer<'_>, f_sym: SymId, arity: Option<usize>, span:
     let call_f = alloc_app(ctx, f_ref, vec![wrapped], span);
     alloc_lam(ctx, vec![x_sym], call_f, span)
 }
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "kernel lambda finisher closes parameter scope, tuple destructuring lets, and Z-combinator"
+)]
+pub(crate) fn finish_klambda(
+    ctx: &mut KernelLowerer<'_>,
+    params: Vec<SymId>,
+    pat_slots: &[(zed_syntax::ast::PatId, SymId)],
+    mark: usize,
+    prev_non_tail: u32,
+    self_rec_sym: Option<SymId>,
+    span: Span,
+    vals: &mut Vec<TermId>,
+) -> Result<(), ElabError> {
+    let raw_body = crate::elab::kernel_bridge_step::pop_term(vals);
+    let body = crate::elab::corpus_khelpers::wrap_kparam_pats(ctx, pat_slots, raw_body, span);
+    ctx.rollback_scope(mark);
+    ctx.non_tail_depth = prev_non_tail;
+    let arity = params.len();
+    let raw = ctx.arena.alloc_spanned(Term::Lambda { params, body }, span);
+    let lam = self_rec_sym.map_or(raw, |sym| wrap_z_combinator(ctx, sym, raw, arity, span));
+    vals.push(lam);
+    Ok(())
+}

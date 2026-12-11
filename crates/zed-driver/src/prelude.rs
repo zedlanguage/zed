@@ -135,7 +135,7 @@ pub fn prepare_source_with_mode<'a>(
 
     let (user_top_vals, user_top_types) =
         collect_user_top_names(&user_parsed.arena, &user_parsed.top_decls, &interner);
-    let (needed_public, forced) = collect_referenced_prelude_names(
+    let (mut needed_public, forced) = collect_referenced_prelude_names(
         &user_parsed.arena,
         &user_res,
         &interner,
@@ -143,6 +143,7 @@ pub fn prepare_source_with_mode<'a>(
         &user_top_vals,
         &user_top_types,
     );
+    expand_ad_math_companions(source, &preds, &mut needed_public);
     if needed_public.is_empty() {
         return PreparedPreludeSource::unchanged(source);
     }
@@ -225,7 +226,7 @@ pub fn prepare_source_with_custom_interface<'a>(
 
     let (user_top_vals, user_top_types) =
         collect_user_top_names(&user_parsed.arena, &user_parsed.top_decls, &interner);
-    let (needed_public, forced) = collect_referenced_prelude_names(
+    let (mut needed_public, forced) = collect_referenced_prelude_names(
         &user_parsed.arena,
         &user_res,
         &interner,
@@ -233,6 +234,7 @@ pub fn prepare_source_with_custom_interface<'a>(
         &user_top_vals,
         &user_top_types,
     );
+    expand_ad_math_companions(source, &preds, &mut needed_public);
     if needed_public.is_empty() {
         return PreparedPreludeSource::unchanged(source);
     }
@@ -259,7 +261,7 @@ pub fn compile_source_with_prelude_interface(
     interface: &PreludeInterface,
 ) -> Result<CompiledUnit, DriverError> {
     let prepared = prepare_source_with_interface(source, config.use_prelude, mode, interface);
-    compile_prepared_source(file_name, prepared, config, mode)
+    compile_prepared_source(file_name, prepared, config, mode, None)
 }
 
 #[expect(
@@ -301,6 +303,33 @@ fn finish_prepared_source<'a>(
     }
 }
 
+fn expand_ad_math_companions(source: &str, preds: &ExportPreds<'_>, needed: &mut BTreeSet<String>) {
+    let mentions_ad = [
+        "jvp(",
+        "vjp(",
+        "grad(",
+        "gradient(",
+        "hvp(",
+        "diff(",
+        "derivative(",
+    ]
+    .iter()
+    .any(|kw| source.contains(kw));
+    if !mentions_ad {
+        return;
+    }
+    let pairs = [
+        ("sin", "cos"),
+        ("cos", "sin"),
+        ("tan", "cos"),
+        ("tan", "sin"),
+    ];
+    for (src_name, companion) in pairs {
+        if needed.contains(src_name) && preds.is_export(companion) {
+            needed.insert(companion.to_owned());
+        }
+    }
+}
 fn collect_referenced_prelude_names(
     arena: &AstArena,
     resolved: &ResolvedUnit,

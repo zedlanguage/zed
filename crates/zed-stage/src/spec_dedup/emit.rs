@@ -413,6 +413,8 @@ impl CompactEmitter<'_> {
                 self.builder.record_memoized(new_fid);
             }
         }
+        self.builder
+            .copy_linalg_ad_metadata(self.src, self.cand_to_final_fid);
         for info in &self.src.remaps {
             if let Some(new_nid) = self.node_map.get(info.node.index()).copied().flatten() {
                 let mut cloned = info.clone();
@@ -429,72 +431,10 @@ impl CompactEmitter<'_> {
             });
             self.latch(res, ());
         }
+        self.builder.extend_static_plans(self.src);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compact_emitter_latches_first_zir_error_without_panicking() {
-        let m = ModuleBuilder::new().finish();
-        let mut em = CompactEmitter {
-            src: &m,
-            cand_to_final_fid: &[],
-            topo_deps: ModuleTopoDeps::build(&m),
-            builder: ModuleBuilder::new(),
-            val_map: Vec::new(),
-            node_map: Vec::new(),
-            stack: Vec::new(),
-            first_err: None,
-        };
-        assert_eq!(
-            em.latch(
-                Err(ZirError::FuncOutOfBounds {
-                    func: FuncId(0),
-                    count: 0,
-                }),
-                7usize,
-            ),
-            7
-        );
-        assert_eq!(
-            em.latch(
-                Err(ZirError::ValueOutOfBounds {
-                    value: ValueId(0),
-                    count: 0,
-                }),
-                9usize,
-            ),
-            9
-        );
-        assert!(matches!(
-            em.first_err,
-            Some(ZirError::FuncOutOfBounds { .. })
-        ));
-        assert_eq!(em.map_val(ValueId(99)), ValueId(0));
-        em.copy_func_body(FuncId(99), RegionId(0));
-        em.finish_copy_region(empty_copy_region());
-        let mut cr = empty_copy_region();
-        em.step_copy_node(&mut cr, NodeId(99));
-        em.step_copy_leaf(
-            &mut cr,
-            NodeId(0),
-            NodeKind::Const(zed_zir::ConstId(99)),
-            &[],
-            &[],
-            &[],
-            Span::synthetic(),
-        );
-        em.step_copy_leaf(
-            &mut cr,
-            NodeId(0),
-            NodeKind::Theta { body: RegionId(0) },
-            &[],
-            &[],
-            &[],
-            Span::synthetic(),
-        );
-    }
-}
+#[path = "emit_tests.rs"]
+mod tests;

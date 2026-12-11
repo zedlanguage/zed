@@ -330,6 +330,36 @@ impl FrameRing {
         self.push_validated_sentinel(heap, slots)
     }
 
+    pub(crate) fn push_raw_words(
+        &mut self,
+        heap: &mut RtHeap,
+        slots: &[Word],
+    ) -> Result<(), FrameRingError> {
+        self.check_slot_len(slots.len())?;
+        for &w in slots {
+            if w.is_heap_ptr() {
+                heap.header_inner(w)?;
+                self.check_word_heap_id(heap, w)?;
+            }
+        }
+        self.push_validated_words(heap, slots)
+    }
+
+    pub(crate) fn push_raw_sentinel(
+        &mut self,
+        heap: &mut RtHeap,
+        slots: &[Word],
+    ) -> Result<(), FrameRingError> {
+        self.check_slot_len(slots.len())?;
+        for &w in slots {
+            if w.is_heap_ptr() {
+                heap.header_inner(w)?;
+                self.check_word_heap_id(heap, w)?;
+            }
+        }
+        self.push_validated_sentinel(heap, slots)
+    }
+
     pub(crate) fn check_slot_len(&self, actual: usize) -> Result<(), FrameRingError> {
         if actual != self.slot_count {
             return Err(FrameRingError::SlotCountMismatch {

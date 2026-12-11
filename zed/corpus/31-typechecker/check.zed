@@ -2,8 +2,12 @@
 // operator's transfer is monotone in the lattice #unknown < #int, #bool <
 // #error: an #error operand gives #error, else an #unknown operand gives
 // #unknown, else the rule decides, so the fix in main converges.
+import ast.{Expr};
+
+type Ty = #unknown | #int | #bool | #error;
+
 // Collects all free variable references in `e` in left-to-right AST order.
-fv(e) = match e {
+fv(e: Expr) -> [Utf8String] = match e {
   #var(name:) -> [name],
   #add(l:, r:) -> fv(l) ++ fv(r),
   #eq(l:, r:) -> fv(l) ++ fv(r),
@@ -12,20 +16,20 @@ fv(e) = match e {
 };
 
 // Monotone lattice lift: `#error` dominates `#unknown`, which dominates concrete `ok`.
-lift(a, b, ok) =
+lift(a: Ty, b: Ty, ok: Ty) -> Ty =
   if a == #error || b == #error { #error }
   else if a == #unknown || b == #unknown { #unknown }
   else { ok };
 
-arith(a, b) = lift(a, b, if a == #int && b == #int { #int } else { #error });
-same(a, b)  = lift(a, b, if a == b { #bool } else { #error });
-cond(c, a, b) =
+arith(a: Ty, b: Ty) -> Ty = lift(a, b, if a == #int && b == #int { #int } else { #error });
+same(a: Ty, b: Ty) -> Ty = lift(a, b, if a == b { #bool } else { #error });
+cond(c: Ty, a: Ty, b: Ty) -> Ty =
   lift(c, lift(a, b, a), if c == #bool && a == b { a } else { #error });
 
 // Infers the lattice type of `e` under symbol map `ty` (`#notFound` -> `#error`).
-infer(e, ty) = match e {
-  #num(n:) -> #int,
-  #bool(b:) -> #bool,
+infer(e: Expr, ty: Map(Utf8String, Ty)) -> Ty = match e {
+  #num(n: _) -> #int,
+  #bool(b: _) -> #bool,
   #var(name:) -> match ty[name] { #notFound -> #error, t -> t },
   #add(l:, r:) -> arith(infer(l, ty), infer(r, ty)),
   #eq(l:, r:) -> same(infer(l, ty), infer(r, ty)),
@@ -33,6 +37,6 @@ infer(e, ty) = match e {
   #bad -> #error,
 };
 
-tyName(t) = match t {
+tyName(t: Ty) -> Utf8String = match t {
   #int -> "int", #bool -> "bool", #unknown -> "unknown", _ -> "error",
 };

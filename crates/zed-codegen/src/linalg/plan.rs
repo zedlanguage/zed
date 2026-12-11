@@ -206,6 +206,32 @@ pub enum LinalgKernelOp {
         /// Certified layout access plan.
         layout: Box<LayoutAccessPlan>,
     },
+    /// Dynamic-dimension cache-blocked tiled `f64` GEMM `(a, b, c, [m, k, n]) -> 0`.
+    DynGemm,
+    /// Dynamic-dimension batched 3D `f64` GEMM `(a, b, c, [batch, m, k, n]) -> 0`.
+    DynBatchedGemm,
+    /// Dynamic-dimension dense `f64` GEMV `(a, x, y, [m, k]) -> 0`.
+    DynGemv,
+    /// Dynamic-dimension `f64` dot product `(u, v, out, [k]) -> 0`.
+    DynDot,
+    /// Dynamic-dimension `f64` outer product `(u, v, out, [m, n]) -> 0`.
+    DynOuter,
+    /// Dynamic-dimension structured `f64` matmul `(a, b, c, [n, p]) -> 0`.
+    DynStructuredMatmul {
+        /// Matrix structure kind.
+        kind: StructuredKind,
+    },
+    /// Dynamic-dimension structured `f64` matvec `(a, x, y, [n]) -> 0`.
+    DynStructuredMatvec {
+        /// Matrix structure kind.
+        kind: StructuredKind,
+    },
+    /// Unrolled 3D cross product `(u, v, out, _) -> 0`.
+    Cross3,
+    /// Unrolled 7D octonionic cross product `(u, v, out, _) -> 0`.
+    Cross7,
+    /// Partial-pivoting Gaussian elimination + back-substitution `(aug, x, tol, [n]) -> status`.
+    DynSolve,
 }
 
 /// Validated kernel lowering plan pairing an exported C-ABI symbol with its op.
@@ -392,5 +418,15 @@ fn validate_kernel_op(op: &LinalgKernelOp) -> Result<(), LinalgLowerError> {
             validate_gemv_dims("structured_matvec", *a, *x, *y)
         }
         LinalgKernelOp::SwizzleAddrEval { layout } => layout.validate_for_lowering(),
+        LinalgKernelOp::DynGemm
+        | LinalgKernelOp::DynBatchedGemm
+        | LinalgKernelOp::DynGemv
+        | LinalgKernelOp::DynDot
+        | LinalgKernelOp::DynOuter
+        | LinalgKernelOp::DynStructuredMatmul { .. }
+        | LinalgKernelOp::DynStructuredMatvec { .. }
+        | LinalgKernelOp::Cross3
+        | LinalgKernelOp::Cross7
+        | LinalgKernelOp::DynSolve => Ok(()),
     }
 }

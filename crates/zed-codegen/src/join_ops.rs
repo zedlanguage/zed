@@ -10,13 +10,16 @@ use zed_zir::{EmptyLevelPolicy, NodeId, PrimOp, ValueId, ZirClassesMode, ZirRema
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, make_sig, unbox_from_word};
 use crate::closure_gen::pack_words_to_slot;
+use crate::keypath_ops::emit_reindex_prim;
 use crate::rt_discard::{DISCARD_FLAG_DROP_EMPTY, DISCARD_FLAG_TOP_DOWN};
 use crate::rt_remap::{
     CLASSES_MODE_ADJ_MAP, CLASSES_MODE_LINK_MAP, CLASSES_MODE_PAIR_SEQ, CLASSES_MODE_PAIR_SET,
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_fuel::emit_post_non_scc_fuel_check;
-use crate::{rt_discard, rt_join_ops, rt_join_scan, rt_join_seq, rt_join_summary, rt_remap};
+use crate::{
+    rt_discard, rt_join_ops, rt_join_scan, rt_join_seq, rt_join_summary, rt_remap, rt_remap_nested,
+};
 
 /// Declared Cranelift `FuncId` handles for `R3-02b2` join/seq/scan and remap runtime shims.
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +52,8 @@ pub struct JoinRtSymbols {
     pub join_nway: ClifFuncId,
     /// `zed_jit_reindex_owned` handle.
     pub reindex: ClifFuncId,
+    /// `zed_jit_reindex_nested_owned` handle.
+    pub reindex_nested: ClifFuncId,
     /// `zed_jit_group_owned` handle.
     pub group: ClifFuncId,
     /// `zed_jit_map_inverse_owned` handle.
@@ -60,9 +65,11 @@ pub struct JoinRtSymbols {
 }
 
 const I64: Type = types::I64;
+const I32: Type = types::I32;
 const I8: Type = types::I8;
 const WORD: &[Type] = &[I64, I64];
 const W1: &[Type] = &[I64, I64, I64, I64];
+const W1_D2: &[Type] = &[I64, I64, I64, I64, I32, I32];
 const W1_U8: &[Type] = &[I64, I64, I64, I64, I8];
 const W2: &[Type] = &[I64, I64, I64, I64, I64, I64];
 const W2_U8: &[Type] = &[I64, I64, I64, I64, I64, I64, I8];
@@ -84,6 +91,7 @@ const JOIN_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_join_diff_owned", W3, WORD),
     ("zed_jit_join_nway_owned", W1, WORD),
     ("zed_jit_reindex_owned", W1, WORD),
+    ("zed_jit_reindex_nested_owned", W1_D2, WORD),
     ("zed_jit_group_owned", W2, WORD),
     ("zed_jit_map_inverse_owned", W1, WORD),
     ("zed_jit_map_image_owned", W1, WORD),
@@ -92,83 +100,32 @@ const JOIN_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
 
 /// Registers all `R3-02b2` join/seq/scan and remap C-ABI symbols with Cranelift JIT.
 pub(crate) fn register_join_rt_symbols(builder: &mut JITBuilder) {
-    let entries: &[(&str, *const u8)] = &[
-        (
-            "zed_jit_seq_make_owned",
-            rt_join_seq::zed_jit_seq_make_owned as *const u8,
-        ),
-        (
-            "zed_jit_seq_concat_owned",
-            rt_join_seq::zed_jit_seq_concat_owned as *const u8,
-        ),
-        (
-            "zed_jit_seq_slice_owned",
-            rt_join_seq::zed_jit_seq_slice_owned as *const u8,
-        ),
-        (
-            "zed_jit_seq_slice_by_key_owned",
-            rt_join_seq::zed_jit_seq_slice_by_key_owned as *const u8,
-        ),
-        (
-            "zed_jit_seq_sort_owned",
-            rt_join_seq::zed_jit_seq_sort_owned as *const u8,
-        ),
-        (
-            "zed_jit_seq_chunk_by_owned",
-            rt_join_seq::zed_jit_seq_chunk_by_owned as *const u8,
-        ),
-        (
-            "zed_jit_seq_range_summary_hinted_owned",
-            rt_join_summary::zed_jit_seq_range_summary_hinted_owned as *const u8,
-        ),
-        (
-            "zed_jit_seq_ordered_values_owned",
-            rt_join_seq::zed_jit_seq_ordered_values_owned as *const u8,
-        ),
-        (
-            "zed_jit_discard_owned",
-            rt_discard::zed_jit_discard_owned as *const u8,
-        ),
-        (
-            "zed_jit_prefix_scan_owned",
-            rt_join_scan::zed_jit_prefix_scan_owned as *const u8,
-        ),
-        (
-            "zed_jit_join3_owned",
-            rt_join_ops::zed_jit_join3_owned as *const u8,
-        ),
-        (
-            "zed_jit_join_diff_owned",
-            rt_join_ops::zed_jit_join_diff_owned as *const u8,
-        ),
-        (
-            "zed_jit_join_nway_owned",
-            rt_join_ops::zed_jit_join_nway_owned as *const u8,
-        ),
-        (
-            "zed_jit_reindex_owned",
-            rt_remap::zed_jit_reindex_owned as *const u8,
-        ),
-        (
-            "zed_jit_group_owned",
-            rt_remap::zed_jit_group_owned as *const u8,
-        ),
-        (
-            "zed_jit_map_inverse_owned",
-            rt_remap::zed_jit_map_inverse_owned as *const u8,
-        ),
-        (
-            "zed_jit_map_image_owned",
-            rt_remap::zed_jit_map_image_owned as *const u8,
-        ),
-        (
-            "zed_jit_classes_owned",
-            rt_remap::zed_jit_classes_owned as *const u8,
-        ),
-    ];
-    for &(name, ptr) in entries {
-        builder.symbol(name, ptr);
+    macro_rules! reg {
+        ($m:ident => [$($s:ident),* $(,)?]) => {
+            $( builder.symbol(stringify!($s), $m::$s as *const u8); )*
+        };
     }
+    reg!(rt_join_seq => [
+        zed_jit_seq_make_owned,
+        zed_jit_seq_concat_owned,
+        zed_jit_seq_slice_owned,
+        zed_jit_seq_slice_by_key_owned,
+        zed_jit_seq_sort_owned,
+        zed_jit_seq_chunk_by_owned,
+        zed_jit_seq_ordered_values_owned,
+    ]);
+    reg!(rt_join_summary => [zed_jit_seq_range_summary_hinted_owned]);
+    reg!(rt_discard => [zed_jit_discard_owned]);
+    reg!(rt_join_scan => [zed_jit_prefix_scan_owned]);
+    reg!(rt_join_ops => [zed_jit_join3_owned, zed_jit_join_diff_owned, zed_jit_join_nway_owned]);
+    reg!(rt_remap => [
+        zed_jit_reindex_owned,
+        zed_jit_group_owned,
+        zed_jit_map_inverse_owned,
+        zed_jit_map_image_owned,
+        zed_jit_classes_owned,
+    ]);
+    reg!(rt_remap_nested => [zed_jit_reindex_nested_owned]);
 }
 
 /// Declares all `R3-02b2` join/seq/scan and remap C-ABI symbols in `module`.
@@ -195,10 +152,11 @@ pub(crate) fn declare_join_rt_symbols<M: Module>(
         join_diff: ids[11],
         join_nway: ids[12],
         reindex: ids[13],
-        group: ids[14],
-        map_inverse: ids[15],
-        map_image: ids[16],
-        classes: ids[17],
+        reindex_nested: ids[14],
+        group: ids[15],
+        map_inverse: ids[16],
+        map_image: ids[17],
+        classes: ids[18],
     })
 }
 
@@ -232,7 +190,7 @@ pub(crate) fn try_emit_r3_join_prim<M: Module>(
         PrimOp::Join3 => emit_pack(fl, j.join3, inputs, out_repr),
         PrimOp::JoinDiff => emit_w3(fl, j.join_diff, inputs, out_repr),
         PrimOp::JoinNWay => emit_pack(fl, j.join_nway, inputs, out_repr),
-        PrimOp::Reindex => emit_pack(fl, j.reindex, inputs, out_repr),
+        PrimOp::Reindex => emit_reindex_prim(fl, nid, inputs, out_repr),
         PrimOp::Group => emit_w2(fl, j.group, inputs, out_repr),
         PrimOp::MapInverse => emit_w1(fl, j.map_inverse, inputs, out_repr),
         PrimOp::MapImage => emit_w1(fl, j.map_image, inputs, out_repr),

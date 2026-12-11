@@ -4,18 +4,21 @@ use zed_intern::SymId;
 use zed_resolve::Resolution;
 use zed_span::Span;
 use zed_syntax::ast::{BinOp, CallArg, Expr, ExprId, RangeKind, Stmt, StmtId};
-use zed_zir::{ConstVal, EdgeFact, PrimOp, ValueId, ZirType};
+use zed_zir::{ConstVal, EdgeFact, ValueId, ZirType};
 
 use crate::elab::ElabError;
 use crate::elab::block_elab::destruct::push_zir_push_stmt;
 use crate::elab::block_plan::BlockStmtSlice;
-use crate::elab::lower_expr_call::{enter_call, enter_selected_call, eta_wrap_func};
+use crate::elab::lower_expr_call::{enter_call, enter_selected_call};
 use crate::elab::lower_expr_coll::{CollStep, enter_coll_op};
 use crate::elab::lower_expr_record::{enter_field_access, enter_record_lit, enter_with_expr};
+use crate::elab::lower_expr_remap::try_enter_r3_wire_expr;
 use crate::elab::lower_expr_step::{
-    LowerStep, ZirLowerer, emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit, pop_val,
+    LowerStep, ZirLowerer, emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit,
 };
 use crate::elab::lower_expr_with::enter_must_consume_expr;
+use crate::elab::lower_local_decl::{exec_zir_indexed_def, exec_zir_local_decl};
+use crate::elab::lower_overload_val::eta_wrap_func;
 use crate::elab::lower_r3_ops::{enter_r3_join, enter_r3_order, enter_r3_scan};
 use crate::elab::lower_remap::enter_remap_op;
 use crate::elab::reach::{enter_if_expr, is_pruned_short_circuit_rhs};
@@ -45,13 +48,11 @@ pub(crate) fn enter_expr(
             crate::elab::lower_interp::enter_zir_string_interp(ctx, eid, parts, fact, span, work)
         }
         Expr::Bool(b) => {
-            let v = ctx.emit_const(ctx.cur_region, ConstVal::Bool(b), fact, span);
-            vals.push(v);
+            vals.push(ctx.emit_const(ctx.cur_region, ConstVal::Bool(b), fact, span));
             Ok(())
         }
         Expr::Atom(sym) => {
-            let v = ctx.emit_const(ctx.cur_region, ConstVal::Atom(sym), fact, span);
-            vals.push(v);
+            vals.push(ctx.emit_const(ctx.cur_region, ConstVal::Atom(sym), fact, span));
             Ok(())
         }
         Expr::This => {
@@ -102,11 +103,17 @@ fn enter_name(
         return Ok(());
     }
     if let Some(&fid) = ctx.func_ids.get(def_id) {
-        let lam = eta_wrap_func(ctx, def_id, fid, span)?;
+        let arity = ctx
+            .typed
+            .rec_summary
+            .selected_expr_arities
+            .get(&eid)
+            .map(|&a| a as usize);
+        let lam = eta_wrap_func(ctx, def_id, fid, arity, span)?;
         vals.push(lam);
         return Ok(());
     }
-    Err(ElabError::UnresolvedBinding { name: sym, span })
+    crate::elab::corpus_helpers::lower_zir_prelude_name(ctx, def_id, sym, span, vals)
 }
 
 fn enter_op_or_coll_expr(
@@ -118,6 +125,12 @@ fn enter_op_or_coll_expr(
     work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
+    if try_enter_r3_wire_expr(ctx, eid, fact.clone(), span, work, vals)? {
+        return Ok(());
+    }
+    if crate::elab::lower_r7_wire::try_enter_r7_zir_expr(ctx, eid, &expr, &fact, span, work)? {
+        return Ok(());
+    }
     if let Some(plan) = ctx.typed.remap_plan(eid).cloned() {
         return enter_remap_op(ctx, eid, plan, expr, fact, span, work);
     }
@@ -327,6 +340,7 @@ fn enter_ctrl_or_call_expr(
         }
         Expr::Lambda { params, body } => {
             work.push(LowerStep::EnterLambda {
+                id: Some(eid),
                 params,
                 body,
                 fn_fact: fact,
@@ -399,40 +413,6 @@ fn enter_infix_call(
     enter_selected_call(ctx, eid, None, &args, fact, span, work)
 }
 
-pub(crate) fn finish_is(
-    ctx: &mut ZirLowerer<'_>,
-    negated: bool,
-    kind: crate::interval_set::IsTestKind,
-    fact: EdgeFact,
-    span: Span,
-    vals: &mut Vec<ValueId>,
-) -> Result<(), ElabError> {
-    let target = pop_val(vals);
-    let out = match kind {
-        crate::interval_set::IsTestKind::Atom(tag) => {
-            let mut tested = ctx.emit_prim(
-                ctx.cur_region,
-                PrimOp::AtomIs(tag),
-                &[target],
-                EdgeFact::typed(ZirType::Bool),
-                span,
-            );
-            if negated {
-                tested = ctx.emit_prim(ctx.cur_region, PrimOp::Not, &[tested], fact, span);
-            }
-            tested
-        }
-        crate::interval_set::IsTestKind::Const(b) => {
-            ctx.emit_const(ctx.cur_region, ConstVal::Bool(b), fact, span)
-        }
-        crate::interval_set::IsTestKind::IntervalSet(spec) => {
-            crate::interval_set::emit_zir_test_interval_set(ctx, &spec, target, span)
-        }
-    };
-    vals.push(out);
-    Ok(())
-}
-
 pub(crate) fn exec_stmt(
     ctx: &mut ZirLowerer<'_>,
     sid: StmtId,
@@ -475,14 +455,14 @@ pub(crate) fn exec_stmt(
         Stmt::Emit { target, value: e } => {
             push_zir_push_stmt(ctx, target.as_ref(), None, e, span, work, vals);
         }
-        Stmt::Decl(did) => {
-            crate::elab::lower_local_decl::exec_zir_local_decl(ctx, did, span, work, vals)?;
-        }
-        Stmt::Initial { .. }
-        | Stmt::While(_)
-        | Stmt::Until(_)
-        | Stmt::Break
-        | Stmt::IndexedDef { .. } => {
+        Stmt::Decl(did) => exec_zir_local_decl(ctx, did, span, work, vals)?,
+        Stmt::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+        } => exec_zir_indexed_def(ctx, (None, name, span), (&keys, value, &boundaries))?,
+        Stmt::Initial { .. } | Stmt::While(_) | Stmt::Until(_) | Stmt::Break => {
             return Err(ElabError::UnsupportedExpr {
                 kind: "generation statement",
                 span,

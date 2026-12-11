@@ -16,6 +16,14 @@ use crate::elab::{ArgSource, ElabError};
 use crate::env::TypedUnit;
 use crate::infer_step::PunSite;
 
+/// Packed metadata carried by `CallFinishKind::Prelude`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreludeCallMeta {
+    pub(crate) arg_is_str: bool,
+    pub(crate) cast_kind: Option<PreludeCastKind>,
+    pub(crate) arg_ty: Option<TypeId>,
+}
+
 /// Lowering classification for a prelude type-application cast (`int(x)`,
 /// `f64(x)`, `f32(x)`, `Utf8String(x)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

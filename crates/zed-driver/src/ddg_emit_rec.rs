@@ -6,8 +6,11 @@
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_stage::RecEffectsTable;
-use zed_verify::TerminationCert;
-use zed_zir::{ApplyTarget, FuncId, NodeKind, RegionId, ZirModule};
+use zed_verify::{DisjointWriteWitness, TerminationCert};
+use zed_zir::{
+    ApplyTarget, ConstVal, DdgEdgeRank, FuncId, NodeKind, PrimOp, RegionId, RegionKind, ValueId,
+    ValueOrigin, ZirModule,
+};
 
 /// Collects callee-first verified [`TerminationCert`]s covering every recursive
 /// SCC in `module` (plus transitive external callees) and maps each certified
@@ -245,6 +248,113 @@ fn scan_func_calls(
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+fn resolve_const_u64(module: &ZirModule, vid: ValueId) -> Option<u64> {
+    let ValueOrigin::NodeOutput { node, .. } = module.values.get(vid)?.origin else {
+        return None;
+    };
+    let NodeKind::Const(cid) = module.nodes.get(node)?.kind else {
+        return None;
+    };
+    match module.consts.get(cid)? {
+        ConstVal::Int(i) => u64::try_from(i.to_i128()?).ok(),
+        _ => None,
+    }
+}
+
+/// Extracts Tier-2 disjoint-write witnesses strictly for live reachable
+/// `ThetaBody` regions whose keyed collection updates target distinct constant keys.
+pub(crate) fn extract_disjoint_write_witnesses(
+    module: &mut ZirModule,
+    theta_bodies: &[RegionId],
+    rank_idx: &FastHashMap<ValueId, usize>,
+    claimed: &mut FastHashSet<ValueId>,
+    out: &mut Vec<DisjointWriteWitness>,
+) {
+    let live_theta_bodies: FastHashSet<RegionId> = theta_bodies
+        .iter()
+        .copied()
+        .filter(|&rid| {
+            module
+                .regions
+                .get(rid)
+                .is_some_and(|r| r.kind == RegionKind::ThetaBody)
+        })
+        .collect();
+    if live_theta_bodies.is_empty() {
+        return;
+    }
+    let mut per_region: FastHashMap<RegionId, Option<(Vec<u64>, ValueId)>> = FastHashMap::default();
+    let mut region_order: Vec<RegionId> = Vec::new();
+    for (nid, node) in module.nodes.iter_enumerated() {
+        let NodeKind::Prim(op) = node.kind else {
+            continue;
+        };
+        if !live_theta_bodies.contains(&node.region) {
+            continue;
+        }
+        if op == PrimOp::WriteHoleSlot {
+            per_region.insert(node.region, None);
+            continue;
+        }
+        if !matches!(
+            op,
+            PrimOp::ArraySet
+                | PrimOp::MapSet
+                | PrimOp::MapRemove
+                | PrimOp::SetInsert
+                | PrimOp::SetRemove
+        ) {
+            continue;
+        }
+        let key = module
+            .node_inputs(nid)
+            .and_then(|ins| ins.get(1).copied())
+            .and_then(|kv| resolve_const_u64(module, kv));
+        let target = module
+            .node_outputs(nid)
+            .and_then(|outs| outs.first().copied());
+        let entry = per_region.entry(node.region).or_insert_with(|| {
+            region_order.push(node.region);
+            Some((Vec::new(), ValueId(0)))
+        });
+        match (entry, key, target) {
+            (Some((keys, last_v)), Some(k), Some(tv)) => {
+                keys.push(k);
+                *last_v = tv;
+            }
+            (slot, _, _) => *slot = None,
+        }
+    }
+    for rid in region_order {
+        let Some(Some((mut keys, target_value))) = per_region.remove(&rid) else {
+            continue;
+        };
+        keys.sort_unstable();
+        let valid_target = module
+            .values
+            .get(target_value)
+            .is_some_and(|v| v.region == rid);
+        if keys.len() < 2
+            || keys.windows(2).any(|w| w[0] == w[1])
+            || claimed.contains(&target_value)
+            || !valid_target
+        {
+            continue;
+        }
+        if let Some(&r_pos) = rank_idx.get(&target_value) {
+            let witness_id = u32::try_from(out.len()).unwrap_or(u32::MAX);
+            module.ddg_ranks[r_pos].edge_rank = DdgEdgeRank::Tier2DisjointWrite { witness_id };
+            claimed.insert(target_value);
+            out.push(DisjointWriteWitness {
+                witness_id,
+                target_value,
+                region: rid,
+                partition_keys: keys,
+            });
         }
     }
 }

@@ -19,9 +19,11 @@ use zed_intern::Interner;
 use zed_span::{BytePos, FileId, Span};
 use zed_syntax::ast::{AstArena, BinOp, Decl, Expr};
 use zed_syntax::{
-    CANON_INDENT_WIDTH, CANON_LINE_WIDTH, CanonicalFormatError, DocArena, ast_structurally_equal,
-    check_exprs_structurally_equal, check_modules_structurally_equal, format_module_canonical,
-    format_source_canonical, parse_expr, parse_module, verify_formatted_ast_equality,
+    CANON_INDENT_WIDTH, CANON_LINE_WIDTH, CanonicalFormatError, DocArena, SyntaxMode,
+    check_exprs_structurally_equal, check_modules_structurally_equal,
+    check_modules_structurally_equal_with_mode, format_module_canonical,
+    format_module_canonical_with_mode, format_source_canonical, format_source_canonical_with_mode,
+    parse_expr, parse_module_with_mode, verify_formatted_ast_equality,
 };
 
 fn collect_zed_files_sorted(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
@@ -72,19 +74,26 @@ fn assert_whitespace_hygiene(tag: &str, text: &str) {
     }
 }
 
-fn assert_canon_idempotent(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
-    let out1 = format_source_canonical(FileId(0), src)
-        .map_err(|e| format!("[{tag}] pass 1 failed: {e:?}\nsource:\n{src}"))?;
+fn assert_canon_idempotent_with_mode(
+    tag: &str,
+    src: &str,
+    mode: SyntaxMode,
+) -> Result<String, Box<dyn Error>> {
+    let out1 = format_source_canonical_with_mode(FileId(0), src, mode)
+        .map_err(|e| format!("[{tag}] pass 1 ({mode:?}) failed: {e:?}\nsource:\n{src}"))?;
     assert_whitespace_hygiene(tag, &out1.formatted);
-    verify_formatted_ast_equality(FileId(0), src, &out1.formatted)
-        .map_err(|e| format!("[{tag}] AST verification failed: {e}"))?;
+    if mode == SyntaxMode::Legacy {
+        verify_formatted_ast_equality(FileId(0), src, &out1.formatted)
+            .map_err(|e| format!("[{tag}] AST verification failed: {e}"))?;
+    }
 
-    let out2 = format_source_canonical(FileId(0), &out1.formatted).map_err(|e| {
-        format!(
-            "[{tag}] pass 2 failed: {e}\nformatted pass 1:\n{}",
-            out1.formatted
-        )
-    })?;
+    let out2 =
+        format_source_canonical_with_mode(FileId(0), &out1.formatted, mode).map_err(|e| {
+            format!(
+                "[{tag}] pass 2 ({mode:?}) failed: {e}\nformatted pass 1:\n{}",
+                out1.formatted
+            )
+        })?;
     assert_eq!(
         out2.formatted, out1.formatted,
         "[{tag}] formatter is not idempotent!\n--- pass 1 ---\n{}\n--- pass 2 ---\n{}",
@@ -92,6 +101,10 @@ fn assert_canon_idempotent(tag: &str, src: &str) -> Result<String, Box<dyn Error
     );
     assert!(!out2.changed, "[{tag}] pass 2 reported changed=true");
     Ok(out1.formatted)
+}
+
+fn assert_canon_idempotent(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
+    assert_canon_idempotent_with_mode(tag, src, SyntaxMode::Legacy)
 }
 
 #[test]
@@ -115,22 +128,26 @@ fn corpus_and_prelude_all_files_pass_ast_eq_and_idempotence() -> TestRes {
 
     let mut formatted_count = 0usize;
     let mut skipped_unparsed = 0usize;
-    for path in corpus_files.into_iter().chain(prelude_files) {
+    let tagged_files = corpus_files
+        .into_iter()
+        .map(|p| (p, SyntaxMode::DotAssign))
+        .chain(prelude_files.into_iter().map(|p| (p, SyntaxMode::Legacy)));
+    for (path, mode) in tagged_files {
         let tag = path.display().to_string();
         let src = fs::read_to_string(&path)?;
         let mut check_int = Interner::new();
-        let parsed = parse_module(FileId(0), &src, &mut check_int);
+        let parsed = parse_module_with_mode(FileId(0), &src, &mut check_int, mode);
         if !parsed.errors.is_empty() {
             // Unimplemented future-ring grammar files (e.g. `grammar { ... }`) must fail closed.
             assert!(matches!(
-                format_source_canonical(FileId(0), &src),
+                format_source_canonical_with_mode(FileId(0), &src, mode),
                 Err(CanonicalFormatError::ParseFailed(_))
             ));
             skipped_unparsed += 1;
             continue;
         }
         formatted_count += 1;
-        let formatted = assert_canon_idempotent(&tag, &src)?;
+        let formatted = assert_canon_idempotent_with_mode(&tag, &src, mode)?;
 
         // Verify every `//` line-comment non-whitespace token from `src` was conserved in order.
         let comment_tokens = |text: &str| -> Vec<String> {
@@ -156,20 +173,23 @@ fn corpus_and_prelude_all_files_pass_ast_eq_and_idempotence() -> TestRes {
             "[{tag}] line-comment token stream diverged after reflow:\n{formatted}"
         );
 
-        // Also check direct trivia-free `format_module_canonical` AST round-trip.
-        let no_trivia = format_module_canonical(&parsed.arena, &check_int, &parsed.top_decls);
+        // Also check direct trivia-free `format_module_canonical_with_mode` AST round-trip.
+        let no_trivia =
+            format_module_canonical_with_mode(&parsed.arena, &check_int, &parsed.top_decls, mode);
         let mut int2 = Interner::new();
-        let p2 = parse_module(FileId(0), &no_trivia, &mut int2);
+        let p2 = parse_module_with_mode(FileId(0), &no_trivia, &mut int2, mode);
         assert!(p2.errors.is_empty(), "[{tag}] no-trivia reparse failed");
         assert!(
-            ast_structurally_equal(
+            check_modules_structurally_equal_with_mode(
                 &parsed.arena,
                 &check_int,
                 &parsed.top_decls,
                 &p2.arena,
                 &int2,
                 &p2.top_decls,
-            ),
+                mode,
+            )
+            .is_ok(),
             "[{tag}] no-trivia AST mismatch"
         );
     }

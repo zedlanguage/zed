@@ -2,19 +2,21 @@
 //!
 //! Tightens [`ScalarDomain`] environments under `x op c`, `x + y op c`,
 //! `x - y op c`, `k * x op c`, `x % m == r`, and `x op y` guards, and converts
-//! relational guards into [`UtvpiConstraint`]s for joint relational solving.
+//! relational guards into [`crate::UtvpiConstraint`]s for joint relational solving.
 
 use zed_num::{DEFAULT_CRT_MAX_BITS, Int, ceil_div, floor_div};
 
 use crate::acyclic_lin::exclude_int;
 use crate::congruence::Congruence;
-use crate::constraint::{CmpOp, UtvpiConstraint, VarId};
+use crate::constraint::{CmpOp, LinearConstraint, VarId};
 use crate::interval::Interval;
 use crate::preimage_float::{narrow_float_same_var, narrow_float_var_cmp_var};
+use crate::preimage_rel::{solve_relational_guards, validate_linear_guard};
 use crate::product::{IntDomain, ScalarDomain};
 use crate::refusal::DomainRefusal;
 
 pub use crate::preimage_float::narrow_float_cmp_const;
+pub use crate::preimage_rel::{guard_to_linear, guard_to_utvpi};
 
 /// Guard expression whose truth tightens variable domains via backward preimage.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -79,6 +81,9 @@ pub enum Guard {
         /// Right variable.
         y: VarId,
     },
+    /// General multi-variable linear guard `Σ (c_i * x_i) op rhs` narrowed via
+    /// [`crate::UtvpiSolver`] / [`crate::AcyclicLinearSolver`].
+    Linear(LinearConstraint),
 }
 
 /// Result of backward preimage narrowing over a [`ScalarDomain`] environment.
@@ -92,17 +97,12 @@ pub enum PreimageOutcome {
 
 /// Tightens `env` by taking the sound backward preimage of `guard`.
 pub fn narrow_guard(env: &[ScalarDomain], guard: &Guard) -> Result<PreimageOutcome, DomainRefusal> {
-    let mut next = env.to_vec();
-    if next.iter().any(ScalarDomain::is_bottom) {
-        return Ok(PreimageOutcome::Empty);
-    }
-    if !apply_guard_in_place(&mut next, guard)? {
-        return Ok(PreimageOutcome::Empty);
-    }
-    Ok(PreimageOutcome::Narrowed(next))
+    narrow_guards(env, std::slice::from_ref(guard))
 }
 
-/// Sequentially narrows `env` by every guard in `guards` until empty or complete.
+/// Narrowing over a conjunction of `guards` using scalar reduced-product
+/// preimages coupled with joint [`crate::UtvpiSolver`] and
+/// [`crate::AcyclicLinearSolver`] relational propagation in `<= O((k + m) log k)`.
 pub fn narrow_guards(
     env: &[ScalarDomain],
     guards: &[Guard],
@@ -116,59 +116,29 @@ pub fn narrow_guards(
             return Ok(PreimageOutcome::Empty);
         }
     }
+    let (sat, changed) = solve_relational_guards(&mut next, guards)?;
+    if !sat {
+        return Ok(PreimageOutcome::Empty);
+    }
+    if changed {
+        for guard in guards {
+            if needs_post_rel_recheck(guard) && !apply_guard_in_place(&mut next, guard)? {
+                return Ok(PreimageOutcome::Empty);
+            }
+        }
+    }
     Ok(PreimageOutcome::Narrowed(next))
 }
 
-/// Translates a relational [`Guard`] into zero or more exact [`UtvpiConstraint`]s
-/// when it fits cleanly inside the UTVPI fragment.
-#[must_use]
-pub fn guard_to_utvpi(guard: &Guard) -> Vec<UtvpiConstraint> {
+const fn needs_post_rel_recheck(guard: &Guard) -> bool {
     match guard {
-        Guard::VarCmpConst { var, op, rhs } => match op {
-            CmpOp::Le => vec![UtvpiConstraint::upper(*var, rhs.clone())],
-            CmpOp::Lt => vec![UtvpiConstraint::upper(*var, rhs.sub(&Int::one()))],
-            CmpOp::Ge => vec![UtvpiConstraint::lower(*var, rhs.clone())],
-            CmpOp::Gt => vec![UtvpiConstraint::lower(*var, rhs.add(&Int::one()))],
-            CmpOp::Eq => vec![
-                UtvpiConstraint::upper(*var, rhs.clone()),
-                UtvpiConstraint::lower(*var, rhs.clone()),
-            ],
-            CmpOp::Ne => Vec::new(),
-        },
-        Guard::AddCmpConst { x, y, op, rhs } => match op {
-            CmpOp::Le => vec![UtvpiConstraint::sum(*x, *y, rhs.clone())],
-            CmpOp::Lt => vec![UtvpiConstraint::sum(*x, *y, rhs.sub(&Int::one()))],
-            CmpOp::Ge => vec![UtvpiConstraint::neg_sum(*x, *y, rhs.neg())],
-            CmpOp::Gt => vec![UtvpiConstraint::neg_sum(*x, *y, rhs.add(&Int::one()).neg())],
-            CmpOp::Eq => vec![
-                UtvpiConstraint::sum(*x, *y, rhs.clone()),
-                UtvpiConstraint::neg_sum(*x, *y, rhs.neg()),
-            ],
-            CmpOp::Ne => Vec::new(),
-        },
-        Guard::SubCmpConst { x, y, op, rhs } => match op {
-            CmpOp::Le => vec![UtvpiConstraint::diff(*x, *y, rhs.clone())],
-            CmpOp::Lt => vec![UtvpiConstraint::diff(*x, *y, rhs.sub(&Int::one()))],
-            CmpOp::Ge => vec![UtvpiConstraint::diff(*y, *x, rhs.neg())],
-            CmpOp::Gt => vec![UtvpiConstraint::diff(*y, *x, rhs.add(&Int::one()).neg())],
-            CmpOp::Eq => vec![
-                UtvpiConstraint::diff(*x, *y, rhs.clone()),
-                UtvpiConstraint::diff(*y, *x, rhs.neg()),
-            ],
-            CmpOp::Ne => Vec::new(),
-        },
-        Guard::VarCmpVar { x, op, y } => match op {
-            CmpOp::Le => vec![UtvpiConstraint::diff(*x, *y, Int::zero())],
-            CmpOp::Lt => vec![UtvpiConstraint::diff(*x, *y, Int::from(-1))],
-            CmpOp::Ge => vec![UtvpiConstraint::diff(*y, *x, Int::zero())],
-            CmpOp::Gt => vec![UtvpiConstraint::diff(*y, *x, Int::from(-1))],
-            CmpOp::Eq => vec![
-                UtvpiConstraint::diff(*x, *y, Int::zero()),
-                UtvpiConstraint::diff(*y, *x, Int::zero()),
-            ],
-            CmpOp::Ne => Vec::new(),
-        },
-        Guard::ScaleCmpConst { .. } | Guard::ModEq { .. } => Vec::new(),
+        Guard::ModEq { .. } => true,
+        Guard::VarCmpConst { op, .. }
+        | Guard::ScaleCmpConst { op, .. }
+        | Guard::AddCmpConst { op, .. }
+        | Guard::SubCmpConst { op, .. }
+        | Guard::VarCmpVar { op, .. } => matches!(op, CmpOp::Ne | CmpOp::Eq),
+        Guard::Linear(_) => false,
     }
 }
 
@@ -240,6 +210,10 @@ fn apply_guard_in_place(env: &mut [ScalarDomain], guard: &Guard) -> Result<bool,
         Guard::AddCmpConst { x, y, op, rhs } => narrow_add_sub(env, *x, *y, *op, rhs, true),
         Guard::SubCmpConst { x, y, op, rhs } => narrow_add_sub(env, *x, *y, *op, rhs, false),
         Guard::VarCmpVar { x, op, y } => narrow_var_cmp_var(env, *x, *op, *y),
+        Guard::Linear(lc) => {
+            validate_linear_guard(env, lc)?;
+            Ok(true)
+        }
     }
 }
 

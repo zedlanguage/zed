@@ -12,6 +12,7 @@ pub mod algebras;
 pub mod approx;
 pub mod arrow_names;
 mod atom_bubble;
+mod atom_fields;
 mod atom_split_policy;
 pub mod block_check;
 pub mod call_bound;
@@ -19,6 +20,7 @@ pub mod calls;
 mod calls_builtin;
 mod calls_match;
 pub mod codec;
+mod coll_corpus;
 mod coll_methods;
 mod coll_ops;
 mod coll_seq;
@@ -64,6 +66,7 @@ pub mod interval_set;
 pub mod intrinsics;
 pub mod introspect;
 pub mod join;
+pub mod keypath_check;
 pub mod layout;
 pub mod linalg;
 pub mod lit;
@@ -85,23 +88,29 @@ mod ops_reduce;
 mod ops_reduce_coll;
 pub mod order;
 pub mod order_facet;
+pub mod persist_store_wire;
 pub mod ports;
 mod ports_consume;
+mod prelude_corpus;
 mod prelude_refine;
 mod prelude_seed;
 mod prelude_seed_ports;
 pub mod quant;
+pub mod r7_env;
 pub mod rec;
 pub mod rec_fold;
 pub mod record;
 mod record_ctor;
 mod record_expr;
 pub mod remap;
+pub mod remap_expr;
+mod remap_expr_law;
 mod remap_filter;
 mod remap_lit;
 mod remap_ops;
 mod remap_topdown;
 pub mod repairs;
+pub mod rt_compile_wire;
 pub mod scan;
 pub mod store_schema;
 mod stream_ops;
@@ -118,6 +127,8 @@ mod ufcs_buckets;
 mod ufcs_coherence;
 pub mod unit_check;
 mod unit_rewrite;
+mod user_grammar_encode;
+pub mod user_grammar_wire;
 #[cfg(test)]
 mod wave1b_cov_final_tests;
 #[cfg(test)]
@@ -364,6 +375,7 @@ pub use order::{
     classify_piecewise_monotonicity, classify_witness_monotonicity, discharge_sort_pruning,
     propagate_monotone_order, synthesize_chunk_by_cert,
 };
+pub use persist_store_wire::{StoreOpCall, StoreOpKind};
 pub use ports::{
     Commutes, E_PORT_CONTRACT, E_UNCONSUMED_RESOURCE, MustConsumeDecl, PortCommitStrength,
     PortDirection, PortFailureAction, PortKind, PortOverflowPolicy, PortSpec, PureRegionKind,
@@ -387,6 +399,10 @@ pub use record::{
 pub use remap::{
     CollShape, ConservationOutcome, RemapOpKind, RemapPlan, build_widen_certificate,
     check_truncate_conservation, extract_collection_shape, type_empty_level_filter,
+};
+pub use rt_compile_wire::{
+    DEFAULT_RT_COMPILE_MEM_LIMIT, DEFAULT_RT_COMPILE_WORK_LIMIT, E_RT_COMPILE_REFUSED,
+    RtCompileSitePlan,
 };
 pub use scan::{
     CheckedScanPlan, E_SCAN_MISSING_IDENTITY, E_SCAN_NON_ASSOCIATIVE, E_SCAN_UNLIFTED_ATOMS,
@@ -413,6 +429,9 @@ pub use unit_check::{
     check_ternary_op, check_unary_op, check_unit_comparison, check_unit_expr, check_unit_fn_decl,
     check_with_units, check_without_units, fn_param_subtype_ok, fn_return_subtype_ok,
     instantiate_poly_call, propagate_assumed_flag,
+};
+pub use user_grammar_wire::{
+    CheckedGrammarRule, E_USER_GRAMMAR_INVALID, GrammarOpCall, GrammarOpKind, UnitGrammarTable,
 };
 pub use witness::{
     E_REMAP_COLLISION, E_REMAP_UNPROVED_INJECTIVE, InjectiveFnInfo, InjectivityCertificate,

@@ -83,6 +83,7 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
         | Expr::Match { .. }
         | Expr::For { .. }
         | Expr::Loop { .. } => push_ctrl_children(expr, stack),
+        Expr::Remap(r) => r.for_each_child_expr(|c| stack.push(c)),
     }
 }
 

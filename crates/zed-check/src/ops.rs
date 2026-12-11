@@ -131,6 +131,9 @@ pub fn synth_binary(env: &mut TypeEnv, interner: &Interner, input: BinOpInput) -
             input.span,
         );
     }
+    if crate::keypath_check::check_origin_binop(env, interner, input) {
+        return env.arena.bool_ty;
+    }
     if matches!(input.op, BinOp::Eq | BinOp::Ne) {
         check_eq_finiteness(
             env,
@@ -169,7 +172,19 @@ pub fn synth_binary(env: &mut TypeEnv, interner: &Interner, input: BinOpInput) -
         | BinOp::IntDiv
         | BinOp::Mod
         | BinOp::Pow => synth_arith(env, interner, input, pure_l, pure_r),
-        BinOp::In | BinOp::NotIn | BinOp::Eq | BinOp::Ne | BinOp::Reduce => env.arena.any,
+        BinOp::Reduce => {
+            let d = invalid_op_diag(
+                &env.arena,
+                interner,
+                input.span,
+                "><",
+                &[pure_l, pure_r],
+                "reduction `><` must be checked via collection-reduction path",
+            );
+            push_constrained_diag(env, interner, d);
+            env.arena.never
+        }
+        BinOp::In | BinOp::NotIn | BinOp::Eq | BinOp::Ne => env.arena.bool_ty,
     };
     if bubbled == env.arena.never {
         core
@@ -406,14 +421,7 @@ fn synth_arith(
         && !matches!(input.op, BinOp::IntDiv | BinOp::Mod)
     {
         if matches!(input.op, BinOp::Div) {
-            env.div_origins.insert(
-                input.expr_id.0,
-                DivZeroOrigin {
-                    expr_span: input.span,
-                    divisor_span: input.rhs_span,
-                },
-            );
-            return env.arena.union([env.arena.rat_ty, env.div_by_zero_ty]);
+            return record_div_or_base(env, input, env.arena.rat_ty, false);
         }
         return env.arena.rat_ty;
     }
@@ -430,6 +438,20 @@ fn synth_arith(
     env.arena.never
 }
 
+fn record_div_or_base(env: &mut TypeEnv, input: BinOpInput, base: TypeId, proved: bool) -> TypeId {
+    if proved {
+        return base;
+    }
+    env.div_origins.insert(
+        input.expr_id.0,
+        DivZeroOrigin {
+            expr_span: input.span,
+            divisor_span: input.rhs_span,
+        },
+    );
+    env.arena.union([base, env.div_by_zero_ty])
+}
+
 fn synth_int_arith(env: &mut TypeEnv, input: BinOpInput, lhs: TypeId, rhs: TypeId) -> TypeId {
     let dl = extract_int_domain(&env.arena, lhs).unwrap_or_else(IntDomain::top);
     let dr = extract_int_domain(&env.arena, rhs).unwrap_or_else(IntDomain::top);
@@ -443,18 +465,7 @@ fn synth_int_arith(env: &mut TypeEnv, input: BinOpInput, lhs: TypeId, rhs: TypeI
             let base = dl
                 .div_euclid(&dr)
                 .map_or(env.arena.never, |d| env.arena.int_domain(d));
-            if proved_nonzero {
-                base
-            } else {
-                env.div_origins.insert(
-                    input.expr_id.0,
-                    DivZeroOrigin {
-                        expr_span: input.span,
-                        divisor_span: input.rhs_span,
-                    },
-                );
-                env.arena.union([base, env.div_by_zero_ty])
-            }
+            record_div_or_base(env, input, base, proved_nonzero)
         }
         BinOp::Mod => {
             let pos_iv = Interval::at_least(Int::one());
@@ -468,18 +479,7 @@ fn synth_int_arith(env: &mut TypeEnv, input: BinOpInput, lhs: TypeId, rhs: TypeI
                 IntDomain::reduce(out_iv, Congruence::top(), None)
                     .map_or(env.arena.never, |d| env.arena.int_domain(d))
             };
-            if proved_pos {
-                base
-            } else {
-                env.div_origins.insert(
-                    input.expr_id.0,
-                    DivZeroOrigin {
-                        expr_span: input.span,
-                        divisor_span: input.rhs_span,
-                    },
-                );
-                env.arena.union([base, env.div_by_zero_ty])
-            }
+            record_div_or_base(env, input, base, proved_pos)
         }
         BinOp::Pow => {
             if let Some(exp) = dr

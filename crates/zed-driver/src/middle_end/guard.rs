@@ -17,10 +17,6 @@ use crate::oracle_opt::{check_r3_opt_audit, plan_and_verify_opt_rc};
 pub fn unsupported_table(m: &ZirModule) -> Option<&'static str> {
     let tables = [
         (m.ddg_ranks.is_empty(), "ddg_ranks"),
-        (m.theta_plans.is_empty(), "theta_plans"),
-        (m.frame_plans.is_empty(), "frame_plans"),
-        (m.patch_plans.is_empty(), "patch_plans"),
-        (m.splice_plans.is_empty(), "splice_plans"),
         (m.dag_schedules.is_empty(), "dag_schedules"),
         (m.intrinsics.is_empty(), "intrinsics"),
         (m.cryptosafe_funcs.is_empty(), "cryptosafe_funcs"),
@@ -66,4 +62,77 @@ fn untrusted_unique(module: &ZirModule) -> ZirModule {
         }
     }
     out
+}
+
+pub(super) fn run_ad_opt_pass(
+    module: &ZirModule,
+    report: &mut MiddleEndReport,
+) -> Result<Option<ZirModule>, DriverError> {
+    if module.ad_sites.is_empty() {
+        return Ok(None);
+    }
+    let ad_cfg = if module.ad_sites.iter().all(|s| s.use_reals) {
+        zed_opt::ad_opt::AdOptConfig::reals()
+    } else {
+        zed_opt::ad_opt::AdOptConfig::strict_ieee()
+    };
+    let mut ad_out = zed_opt::ad_opt::optimize_ad_module(module, &ad_cfg)
+        .map_err(|e| crate::rt_err(format!("AD middle-end pass failed: {e}")))?;
+    report.ad_nodes_eliminated = ad_out.stats.identities_folded
+        + ad_out.stats.tuple_projections_folded
+        + ad_out.stats.dead_nodes_eliminated;
+    ad_out.module.ad_sites.retain(|s| !s.lowered);
+    Ok(Some(ad_out.module))
+}
+
+impl std::fmt::Display for MiddleEndReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "middle-end: level={:?} applied={} law_rewrites={} fusions={} deforested={} \
+             cert_steps={} fold_plans={} egraph_funcs={} egraph_merges={} \
+             reuse_tokens_paired={} trmc_lowered={} rec_fusions_verified={} \
+             proof_unlocks={} niche_unboxed={} ddg_vec={} \
+             vectorized_loops={} intrinsic_vec_rewrites={} bilinear_lowerings={} \
+             par_fork_chunks={} placement_decisions={} strategy=",
+            self.level,
+            self.applied,
+            self.law_rewrites,
+            self.fusions,
+            self.deforested,
+            self.cert_steps,
+            self.fold_plans,
+            self.egraph_funcs,
+            self.egraph_merges,
+            self.reuse_tokens_paired,
+            self.trmc_lowered,
+            self.rec_fusions_verified,
+            self.proof_unlocks,
+            self.niche_unboxed,
+            self.ddg_vectorizable,
+            self.vectorized_loops,
+            self.intrinsic_vec_rewrites,
+            self.bilinear_lowerings,
+            self.par_fork_chunks,
+            self.placement_decisions,
+        )?;
+        for byte in &self.strategy_digest[..8] {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(
+            f,
+            " nodes={}->{} reactive_hot={} reactive_hoisted={} reactive_luts={} reactive_memos={} retained_ports={}",
+            self.nodes_before,
+            self.nodes_after,
+            self.reactive.hot_path_nodes,
+            self.reactive.hoisted_nodes,
+            self.reactive.static_luts,
+            self.reactive.memo_checkpoints,
+            self.reactive.retained_ports_admitted,
+        )?;
+        match self.skipped {
+            Some(reason) => write!(f, " skipped={reason}"),
+            None => Ok(()),
+        }
+    }
 }

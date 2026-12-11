@@ -1,21 +1,32 @@
-//! ZIR lowering for dynamic rank-level array `xs.patch(delta)` (`ArrayPatch`)
-//! and function override `f.patch(delta)` (`FnPatch`) (`F-12`).
+//! ZIR lowering for `O(|Delta| log n)` rank-level array `xs.patch(delta)`
+//! (`ArrayPatch`) and lazy function override `f.patch(delta)` (`FnPatch`)
+//! (`design/03-04 §4.5`, `R4-01b/patch-splice`).
 
 #![forbid(unsafe_code)]
 
 use zed_span::Span;
+use zed_syntax::ast::ExprId;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, NodeId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId,
+    ApplyTarget, COLL_PATCH_FLAG_CHECK_OOB, COLL_PATCH_FLAG_MAY_UPDATE, COLL_PATCH_FLAG_RANKED,
+    EdgeFact, NodeId, ParamSpec, PatchOpKind, PatchTargetKind, PrimOp, RegionId, RegionKind,
+    ValueId,
 };
 
 use super::patch::{
-    PatchAtoms, bool_f, emit_atom, emit_counted_theta, emit_int, emit_is_patch_failure, int_f,
+    PatchAtoms, attach_dynamic_patch_plan, bool_f, delta_expr_may_update, emit_atom,
+    emit_coll_patch_node, emit_counted_theta, emit_int, emit_is_patch_failure, int_f,
 };
 use crate::elab::lower_expr_step::ZirLowerer;
 
-/// Emits ZIR for dynamic rank-level array `xs.patch(delta)` (`ArrayPatch`).
+/// Emits `O(|Delta| log n)` ZIR for dynamic rank-level array `xs.patch(delta)`
+/// (`ArrayPatch`) and attaches a validated [`zed_zir::PatchPlan`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "array patch lowering threads lowerer, expr id, array, delta, mode flags, fact, and span"
+)]
 pub(super) fn emit_array_patch(
     ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
     arr_v: ValueId,
     delta_v: ValueId,
     ranked: bool,
@@ -23,150 +34,37 @@ pub(super) fn emit_array_patch(
     fact: EdgeFact,
     span: Span,
 ) -> ValueId {
-    let reg = ctx.cur_region;
-    let atoms = PatchAtoms::lookup(ctx);
-    let keys = ctx.emit_prim(reg, PrimOp::MapKeys, &[delta_v], EdgeFact::unknown(), span);
-    let n_keys = ctx.emit_prim(reg, PrimOp::ArrayLen, &[keys], int_f(), span);
-    if !check_oob {
-        return emit_array_patch_loop(
-            ctx, reg, arr_v, delta_v, keys, n_keys, ranked, atoms, &fact, span,
-        );
+    let may_update = delta_expr_may_update(ctx, eid);
+    let mut flags = 0u32;
+    if ranked {
+        flags |= COLL_PATCH_FLAG_RANKED;
     }
-    let arr_len = ctx.emit_prim(reg, PrimOp::ArrayLen, &[arr_v], int_f(), span);
-    let init_ok = ctx.emit_const(reg, ConstVal::Bool(true), bool_f(), span);
-    let all_ok = emit_counted_theta(
+    if check_oob {
+        flags |= COLL_PATCH_FLAG_CHECK_OOB;
+    }
+    if may_update {
+        flags |= COLL_PATCH_FLAG_MAY_UPDATE;
+    }
+    let out_v = emit_coll_patch_node(ctx, arr_v, delta_v, flags, fact, span);
+    attach_dynamic_patch_plan(
         ctx,
-        reg,
-        n_keys,
-        init_ok,
-        &bool_f(),
+        PatchOpKind::Patch,
+        PatchTargetKind::RankArray,
+        arr_v,
+        delta_v,
+        out_v,
+        may_update,
+        check_oob,
         span,
-        |c, th, idx, ok| {
-            let k = c.emit_prim(th, PrimOp::ArrayGet, &[keys, idx], int_f(), span);
-            let z = emit_int(c, th, 0, span);
-            let ge0 = c.emit_prim(th, PrimOp::Ge, &[k, z], bool_f(), span);
-            let ltn = c.emit_prim(th, PrimOp::Lt, &[k, arr_len], bool_f(), span);
-            let in_b = c.emit_prim(th, PrimOp::And, &[ge0, ltn], bool_f(), span);
-            c.emit_prim(th, PrimOp::And, &[ok, in_b], bool_f(), span)
-        },
     );
-    let (br_oob, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let oob = emit_atom(ctx, br_oob, atoms.oob, span);
-    ctx.set_region_results(br_oob, &[oob]);
-    let (br_ok, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let patched = emit_array_patch_loop(
-        ctx, br_ok, arr_v, delta_v, keys, n_keys, ranked, atoms, &fact, span,
-    );
-    ctx.set_region_results(br_ok, &[patched]);
-    ctx.emit_gamma(reg, all_ok, &[], &[br_oob, br_ok], &fact, span)
+    out_v
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "array patch loop threads lowerer, region, array, delta, keys, count, ranked flag, atoms, fact, and span"
-)]
-fn emit_array_patch_loop(
-    ctx: &mut ZirLowerer<'_>,
-    reg: RegionId,
-    arr_v: ValueId,
-    delta_v: ValueId,
-    keys: ValueId,
-    n_keys: ValueId,
-    ranked: bool,
-    atoms: PatchAtoms,
-    fact: &EdgeFact,
-    span: Span,
-) -> ValueId {
-    emit_counted_theta(ctx, reg, n_keys, arr_v, fact, span, |c, th, idx, acc| {
-        let k = c.emit_prim(th, PrimOp::ArrayGet, &[keys, idx], int_f(), span);
-        let raw_e = c.emit_prim(th, PrimOp::MapGet, &[delta_v, k], EdgeFact::unknown(), span);
-        if ranked {
-            let edits = c.emit_prim(th, PrimOp::MapValues, &[raw_e], EdgeFact::unknown(), span);
-            let n_ed = c.emit_prim(th, PrimOp::ArrayLen, &[edits], int_f(), span);
-            emit_counted_theta(c, th, n_ed, acc, fact, span, |c2, th2, eidx, acc2| {
-                let ed = c2.emit_prim(
-                    th2,
-                    PrimOp::ArrayGet,
-                    &[edits, eidx],
-                    EdgeFact::unknown(),
-                    span,
-                );
-                emit_apply_array_edit(c2, th2, acc2, k, ed, atoms, fact, span)
-            })
-        } else {
-            emit_apply_array_edit(c, th, acc, k, raw_e, atoms, fact, span)
-        }
-    })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "array single-edit helper threads lowerer, region, array, key, edit, atoms, fact, and span"
-)]
-fn emit_apply_array_edit(
-    ctx: &mut ZirLowerer<'_>,
-    reg: RegionId,
-    acc: ValueId,
-    key: ValueId,
-    edit: ValueId,
-    atoms: PatchAtoms,
-    fact: &EdgeFact,
-    span: Span,
-) -> ValueId {
-    let is_set = ctx.emit_prim(reg, PrimOp::AtomIs(atoms.set), &[edit], bool_f(), span);
-    let (br_set, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let sv = ctx.emit_prim(
-        br_set,
-        PrimOp::AtomPayload,
-        &[edit],
-        EdgeFact::unknown(),
-        span,
-    );
-    let s_out = ctx.emit_prim(
-        br_set,
-        PrimOp::ArraySet,
-        &[acc, key, sv],
-        fact.clone(),
-        span,
-    );
-    ctx.set_region_results(br_set, &[s_out]);
-
-    let (br_upd, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let old = ctx.emit_prim(
-        br_upd,
-        PrimOp::ArrayGet,
-        &[acc, key],
-        EdgeFact::unknown(),
-        span,
-    );
-    let fn_v = ctx.emit_prim(
-        br_upd,
-        PrimOp::AtomPayload,
-        &[edit],
-        EdgeFact::unknown(),
-        span,
-    );
-    let nv = ctx.emit_apply(
-        br_upd,
-        ApplyTarget::Indirect,
-        &[fn_v, old],
-        &EdgeFact::unknown(),
-        span,
-    );
-    let u_out = ctx.emit_prim(
-        br_upd,
-        PrimOp::ArraySet,
-        &[acc, key, nv],
-        fact.clone(),
-        span,
-    );
-    ctx.set_region_results(br_upd, &[u_out]);
-    ctx.emit_gamma(reg, is_set, &[], &[br_upd, br_set], fact, span)
-}
-
-/// Emits ZIR closure for function override `f.patch(delta)` (`FnPatch`).
+/// Emits ZIR closure for function override `f.patch(delta)` (`FnPatch`) and
+/// attaches a validated [`zed_zir::PatchPlan`].
 pub(super) fn emit_fn_patch(
     ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
     fn_v: ValueId,
     delta_v: ValueId,
     ranked: bool,
@@ -204,7 +102,20 @@ pub(super) fn emit_fn_patch(
     let lam_res = ctx
         .builder
         .emit_lambda(reg, lam_rid, 1, 1, &[fn_v, delta_v], fact, span);
-    ctx.try_zir(lam_res, (NodeId(0), ValueId(0))).1
+    let out_v = ctx.try_zir(lam_res, (NodeId(0), ValueId(0))).1;
+    let may_update = delta_expr_may_update(ctx, eid);
+    attach_dynamic_patch_plan(
+        ctx,
+        PatchOpKind::Patch,
+        PatchTargetKind::FunctionOverride,
+        fn_v,
+        delta_v,
+        out_v,
+        may_update,
+        false,
+        span,
+    );
+    out_v
 }
 
 fn emit_unranked_fn_hit(

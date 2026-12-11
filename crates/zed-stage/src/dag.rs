@@ -380,10 +380,10 @@ impl CompileDag {
         (iterable_sccs, node_iterable_scc)
     }
 
-    /// Computes Bourdoncle Weak Topological Ordering (`zed_ds::bourdoncle_wto_all`)
-    /// for a purely iterable SCC's member list in `O(|members| + |E_scc|)`.
+    /// Builds the local `0..members.len()` CSR [`DiGraph`] induced by `members`
+    /// inside this compilation DAG in `O(|members| + |E_scc|)`.
     #[must_use]
-    pub fn compute_iterable_wto(&self, members: &[CompileNodeId]) -> Vec<WtoElem> {
+    pub fn build_iterable_subgraph(&self, members: &[CompileNodeId]) -> DiGraph {
         let mut local_idx: FastHashMap<CompileNodeId, u32> =
             FastHashMap::with_capacity_and_hasher(members.len(), Default::default());
         for (idx, &m) in members.iter().enumerate() {
@@ -397,7 +397,14 @@ impl CompileDag {
                 }
             }
         }
-        bourdoncle_wto_all(&b.build())
+        b.build()
+    }
+
+    /// Computes Bourdoncle Weak Topological Ordering (`zed_ds::bourdoncle_wto_all`)
+    /// for a purely iterable SCC's member list in `O(|members| + |E_scc|)`.
+    #[must_use]
+    pub fn compute_iterable_wto(&self, members: &[CompileNodeId]) -> Vec<WtoElem> {
+        bourdoncle_wto_all(&self.build_iterable_subgraph(members))
     }
 
     /// Isolates every bottom waiting SCC containing at least one [`NodeClass::Once`]

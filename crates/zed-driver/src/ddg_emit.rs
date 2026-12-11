@@ -56,11 +56,14 @@ pub fn emit_module_ddg_ranks_with_effects(
         None => (Vec::new(), FastHashMap::default()),
     };
     populate_topological_ddg_ranks(module, &rec_func_scc);
+    let witnesses = crate::ddg_emit_tier3::apply_tier2_and_tier3_witnesses(module);
     let alpha = alpha_hash_module(module, interner).map_err(rt_err)?;
-    Ok(TraceOrderCert::new(
+    Ok(TraceOrderCert::new_with_bindings(
         alpha,
-        Vec::new(),
-        Vec::new(),
+        witnesses.disjoint,
+        witnesses.hyperplanes,
+        witnesses.gen_lags,
+        witnesses.wave_delays,
         term_certs,
     ))
 }
@@ -106,6 +109,11 @@ pub(crate) fn attach_compiled_ddg_certs(
     let pre_cert = if let Some(elab) = staged.elaborated.as_mut() {
         elab.kernel.arena.codec_eval = Some(crate::codec_eval::apply);
         elab.kernel.arena.dbsp_eval = Some(crate::dbsp_eval::apply);
+        elab.kernel.arena.grammar_eval = Some(zed_kernel::GrammarEvaluator(
+            crate::r7_wire_eval::eval_grammar,
+        ));
+        elab.kernel.arena.store_eval =
+            Some(zed_kernel::StoreEvaluator(crate::r7_wire_eval::eval_store));
         let cert = emit_module_ddg_ranks_with_effects(
             &mut elab.module,
             Some(&staged.rec_effects),
@@ -406,7 +414,8 @@ fn classify_node_edge(
         | PrimOp::BytesGet
         | PrimOp::RangeGet
         | PrimOp::StrCharAt
-        | PrimOp::StrByteAt,
+        | PrimOp::StrByteAt
+        | PrimOp::CollPatch,
     ) = kind
         && let Some(&coll_v) = inputs.first()
         && let Some(coll_rank) = rank_by_val.get(coll_v.0 as usize).copied().flatten()

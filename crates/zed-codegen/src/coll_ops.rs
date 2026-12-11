@@ -2,6 +2,9 @@
 //! persistent collections (`PVec`, `PMap`, `PSet`), zero-copy `Bytes`, and
 //! exact integer `Range` primitives (`coll-codegen`).
 
+#[path = "ssa_type_test.rs"]
+mod ssa_type_test;
+
 use cranelift_codegen::ir::{InstBuilder, Type, types};
 use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
@@ -323,6 +326,10 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
                 && let Some(spec) = zed_zir::decode_test_interval_set_value(fl.mctx.zir, inputs[0])
             {
                 emit_test_interval_set_ssa(fl, nid, &spec, inputs[1], out_repr)?
+            } else if inputs.len() == 2
+                && let Some(raw) = zed_zir::type_test_spec_bytes(fl.mctx.zir, inputs[0])
+            {
+                ssa_type_test::emit_type_test_ssa(fl, raw, inputs[1], out_repr)?
             } else {
                 emit_w2(fl, c.range_contains, inputs, out_repr)
             }
