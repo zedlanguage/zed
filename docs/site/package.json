@@ -1,4 +1,13 @@
 {
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "verify": "node tests/verify_site.mjs",
+    "build:wasm": "node tests/build_wasm.mjs",
+    "check:mathjax": "node check_mathjax.mjs",
+    "test:workbench": "node test_workbench.mjs",
+    "test:runtime": "node runtime/test_reactive_runner.mjs && node runtime/test_reactive_regressions.mjs",
+    "test:visualizers": "node visualizers/test_visualizers.mjs",
+    "test": "npm run verify && npm run test:workbench && npm run test:runtime && npm run test:visualizers"
+  }
 }
