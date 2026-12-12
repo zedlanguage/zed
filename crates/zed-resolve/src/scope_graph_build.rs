@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 use zed_ds::Arena;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{StringInterner, SymId};
 
 use crate::imports::extract_imports_from_ast;
@@ -167,11 +167,12 @@ fn build_csr_and_binding_maps(
     graph.scope_edge_offsets = Vec::with_capacity(s_len + 1);
     let total: usize = per_scope_edges.iter().map(Vec::len).sum();
     graph.scope_edges = Vec::with_capacity(total);
-    for edges in &per_scope_edges {
+    for mut edges in per_scope_edges {
+        edges.sort_by_key(|e| e.edge.specificity_rank());
         graph
             .scope_edge_offsets
             .push(u32::try_from(graph.scope_edges.len()).unwrap_or(u32::MAX));
-        graph.scope_edges.extend_from_slice(edges);
+        graph.scope_edges.extend_from_slice(&edges);
     }
     graph
         .scope_edge_offsets
@@ -179,24 +180,31 @@ fn build_csr_and_binding_maps(
 
     let mut grouped: FastHashMap<(Namespace, SymId), (ScopeEdgeKind, Vec<DefId>)> =
         FastHashMap::default();
+    let mut group_order: Vec<(Namespace, SymId)> = Vec::new();
+    let mut seen_defs: FastHashSet<(Namespace, SymId, DefId)> = FastHashSet::default();
     for &sid in dfs_order {
         let s_idx = sid.index();
         let s_tin = graph.tin[s_idx];
         grouped.clear();
+        group_order.clear();
+        seen_defs.clear();
         let start = graph.scope_edge_offsets[s_idx] as usize;
         let end = graph.scope_edge_offsets[s_idx + 1] as usize;
         for e in &graph.scope_edges[start..end] {
-            let entry = grouped
-                .entry((e.namespace, e.name))
-                .or_insert_with(|| (e.edge, Vec::new()));
-            if e.edge.specificity_rank() < entry.0.specificity_rank() {
-                entry.0 = e.edge;
-            }
-            if !entry.1.contains(&e.def_id) {
+            let key = (e.namespace, e.name);
+            let entry = grouped.entry(key).or_insert_with(|| {
+                group_order.push(key);
+                (e.edge, Vec::new())
+            });
+            if seen_defs.insert((e.namespace, e.name, e.def_id)) {
                 entry.1.push(e.def_id);
             }
         }
-        for ((ns, name), (edge, def_list)) in grouped.drain() {
+        for key in group_order.drain(..) {
+            let Some((edge, def_list)) = grouped.remove(&key) else {
+                continue;
+            };
+            let (ns, name) = key;
             let defs_start = u32::try_from(graph.binding_defs.len()).unwrap_or(u32::MAX);
             let defs_len = u32::try_from(def_list.len()).unwrap_or(u32::MAX);
             if let Some(&first_def) = def_list.first()

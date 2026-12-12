@@ -167,7 +167,12 @@ fn region_contains_theta(module: &ZirModule, root: RegionId) -> bool {
             };
             match node.kind {
                 NodeKind::Theta { .. } => return true,
-                NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+                NodeKind::Gamma { branches }
+                | NodeKind::ParBool { branches, .. }
+                | NodeKind::ParFork { branches, .. }
+                | NodeKind::DagSchedule {
+                    chunks: branches, ..
+                } => {
                     stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
                 }
                 NodeKind::ElseHandle {

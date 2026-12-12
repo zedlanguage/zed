@@ -3,9 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 
+use crate::contify::ZirTypeRef;
 use crate::facts::ZirType;
 use crate::ir::{ConstVal, ValueId};
 
@@ -293,18 +295,18 @@ pub(crate) fn join_scalar_tangent_ty(
 }
 
 fn collapse_union_types(raw: Vec<ZirType>) -> ZirType {
-    let mut dedup: Vec<ZirType> = Vec::with_capacity(raw.len());
-    for ty in raw {
+    let mut flat: Vec<&ZirType> = Vec::with_capacity(raw.len());
+    let mut stack: Vec<&ZirType> = raw.iter().rev().collect();
+    let mut seen: FastHashSet<ZirTypeRef<'_>> =
+        FastHashSet::with_capacity_and_hasher(raw.len(), Default::default());
+    while let Some(ty) = stack.pop() {
         if let ZirType::Union(inner) = ty {
-            for arm in inner {
-                if !dedup.contains(&arm) {
-                    dedup.push(arm);
-                }
-            }
-        } else if !dedup.contains(&ty) {
-            dedup.push(ty);
+            stack.extend(inner.iter().rev());
+        } else if seen.insert(ZirTypeRef(ty)) {
+            flat.push(ty);
         }
     }
+    let mut dedup: Vec<ZirType> = flat.into_iter().cloned().collect();
     match dedup.len() {
         0 => ZirType::Unit,
         1 => dedup.pop().unwrap_or(ZirType::Unit),

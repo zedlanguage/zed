@@ -55,7 +55,12 @@ pub(crate) fn cmd_cover(args: CoverArgs) -> Result<String> {
 
 pub(crate) fn push_child_regions(module: &ZirModule, kind: &NodeKind, stack: &mut Vec<RegionId>) {
     match kind {
-        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             if let Some(bslice) = module.gamma_branches(*branches) {
                 stack.extend(bslice.iter().copied());
             }

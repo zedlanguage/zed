@@ -7,6 +7,7 @@
 
 use std::fmt::Write as _;
 
+use zed_hash::FastHashSet;
 use zed_resolve::{DefId, DefKind, Resolution};
 
 pub use super::span_lookup::SpanLookupIndex;
@@ -385,6 +386,7 @@ pub fn collect_inlay_facts(
 
 fn extract_failure_atoms_from_type_str(ty: &str) -> Vec<String> {
     let mut atoms = Vec::new();
+    let mut seen = FastHashSet::default();
     let bytes = ty.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -395,9 +397,9 @@ fn extract_failure_atoms_from_type_str(ty: &str) -> Vec<String> {
                 i += 1;
             }
             if i > start + 1 {
-                let atom = ty[start..i].to_owned();
-                if !atoms.contains(&atom) {
-                    atoms.push(atom);
+                let slice = &ty[start..i];
+                if seen.insert(slice) {
+                    atoms.push(slice.to_owned());
                 }
             }
         } else {

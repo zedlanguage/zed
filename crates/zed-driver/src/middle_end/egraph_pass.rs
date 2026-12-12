@@ -166,15 +166,20 @@ pub fn egraph_pass_with_config(
     let (mut funcs, mut merges, mut cryptosafe_skipped, mut newton_sccs) = (0usize, 0usize, 0, 0);
     let mut certs = Vec::new();
     let mut replacements: Vec<(FuncId, ExtractedDag)> = Vec::new();
-
-    for idx in 0..module.funcs.len() {
+    let mut is_cs = vec![false; module.funcs.len()];
+    for &cf in &module.cryptosafe_funcs {
+        if let Some(slot) = is_cs.get_mut(cf.0 as usize) {
+            *slot = true;
+        }
+    }
+    for (idx, &cs) in is_cs.iter().enumerate() {
         let fid = FuncId(u32::try_from(idx).unwrap_or(u32::MAX));
-        if cfg.skip_cryptosafe && module.is_cryptosafe_func(fid) {
+        if cfg.skip_cryptosafe && cs {
             cryptosafe_skipped += 1;
             continue;
         }
         let Some((entry, extracted, should_replace)) =
-            converge_single_func(module, fid, cfg, interner)?
+            converge_single_func_cs(module, fid, cs, cfg, interner)?
         else {
             continue;
         };
@@ -186,18 +191,10 @@ pub fn egraph_pass_with_config(
             replacements.push((fid, extracted));
         }
     }
-
     let replaced_funcs = replacements.len();
-    let spliced = if replacements.is_empty() {
-        None
-    } else {
-        Some(splice_and_verify_boundaries(
-            module,
-            &replacements,
-            interner,
-        )?)
-    };
-
+    let spliced = (!replacements.is_empty())
+        .then(|| splice_and_verify_boundaries(module, &replacements, interner))
+        .transpose()?;
     Ok(EGraphPassOutput {
         funcs,
         merges,
@@ -247,9 +244,20 @@ struct FuncConvergeCtx<'a> {
     result_type: &'a ZirType,
 }
 
+#[cfg(test)]
 pub(super) fn converge_single_func(
     module: &ZirModule,
     fid: FuncId,
+    cfg: &EGraphPassConfig,
+    interner: &Interner,
+) -> Result<Option<(EGraphCertEntry, ExtractedDag, bool)>, DriverError> {
+    converge_single_func_cs(module, fid, module.is_cryptosafe_func(fid), cfg, interner)
+}
+
+fn converge_single_func_cs(
+    module: &ZirModule,
+    fid: FuncId,
+    is_cryptosafe: bool,
     cfg: &EGraphPassConfig,
     interner: &Interner,
 ) -> Result<Option<(EGraphCertEntry, ExtractedDag, bool)>, DriverError> {
@@ -262,8 +270,6 @@ pub(super) fn converge_single_func(
     if region.results.len() != 1 {
         return Ok(None);
     }
-
-    let is_cryptosafe = module.is_cryptosafe_func(fid);
     let secret_params = collect_secret_params(is_cryptosafe, region.params.len(), cfg);
     let mut eg = EGraph::with_capacity(region.nodes.len() * 4 + 16, cfg.converge.limits)
         .map_err(egraph_err_val)?;
@@ -410,11 +416,7 @@ fn collect_secret_params(
 ) -> Vec<u32> {
     let mut secrets = cfg.converge.secret_params.clone();
     if is_cryptosafe {
-        for idx in 0..param_count {
-            if let Ok(slot) = u32::try_from(idx) {
-                secrets.push(slot);
-            }
-        }
+        secrets.extend((0..param_count).filter_map(|i| u32::try_from(i).ok()));
     }
     secrets.sort_unstable();
     secrets.dedup();
@@ -473,19 +475,12 @@ pub(super) fn derive_var_sorts(param_types: &[ZirType]) -> Vec<(u32, CertSort)> 
 }
 
 fn region_has_ac_op(module: &ZirModule, region: &Region) -> bool {
+    use PrimOp::{Add, And, BitAnd, BitOr, BitXor, Mul, Or};
     region.nodes.iter().any(|&nid| {
         module.nodes.get(nid).is_some_and(|n| {
             matches!(
                 n.kind,
-                NodeKind::Prim(
-                    PrimOp::Add
-                        | PrimOp::Mul
-                        | PrimOp::BitAnd
-                        | PrimOp::BitOr
-                        | PrimOp::BitXor
-                        | PrimOp::And
-                        | PrimOp::Or
-                )
+                NodeKind::Prim(Add | Mul | BitAnd | BitOr | BitXor | And | Or)
             )
         })
     })

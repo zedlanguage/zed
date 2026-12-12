@@ -310,13 +310,13 @@ pub(crate) fn collect_func_regions_iter(module: &ZirModule, root: RegionId) -> V
             };
             match node.kind {
                 NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(body),
-                NodeKind::Gamma { branches } => {
+                NodeKind::Gamma { branches }
+                | NodeKind::ParBool { branches, .. }
+                | NodeKind::ParFork { branches, .. }
+                | NodeKind::DagSchedule {
+                    chunks: branches, ..
+                } => {
                     if let Some(list) = module.gamma_branches(branches) {
-                        stack.extend(list.iter().copied());
-                    }
-                }
-                NodeKind::ParBool { branches, .. } => {
-                    if let Some(list) = module.par_bool_branches(branches) {
                         stack.extend(list.iter().copied());
                     }
                 }

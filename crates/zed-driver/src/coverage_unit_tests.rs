@@ -653,4 +653,384 @@ fn oracle_internal_helpers_diagnose_mismatch_and_bad_binary() {
         assert!(verify_standalone_aot_hygiene(bytes, path, true).is_err());
     }
     assert!(TempDirGuard::new("bad\0tag").is_err());
+
+    // Cover `agent_size_chains` dynamic-patch `update_lambda` retention chains, `Div`/`Mod`/`Map`
+    // runtime helper attribution, `c_exports` seeding, and unstripped binary `classify_binary_sym`.
+    let mut interner = zed_intern::Interner::new();
+    let sp = zed_span::Span::synthetic();
+    let int_f = zed_zir::EdgeFact::typed(zed_zir::ZirType::Int);
+    let mut bm = zed_zir::ModuleBuilder::new();
+    let (f_main, r_main, _) = bm
+        .begin_function(interner.intern("main"), &[], true, sp)
+        .unwrap();
+    let (f_lam, r_lam, _) = bm
+        .begin_function(interner.intern("upd_lam"), &[], false, sp)
+        .unwrap();
+    let (f_cexp, r_cexp, _) = bm
+        .begin_function(interner.intern("c_api"), &[], true, sp)
+        .unwrap();
+    let (f_dead, r_dead, _) = bm
+        .begin_function(zed_intern::SymId::from_index(999).unwrap(), &[], false, sp)
+        .unwrap();
+    let (_, c1) = bm
+        .emit_const(r_main, zed_zir::ConstVal::Int(1.into()), int_f.clone(), sp)
+        .unwrap();
+    let (_, c2) = bm
+        .emit_const(r_main, zed_zir::ConstVal::Int(2.into()), int_f.clone(), sp)
+        .unwrap();
+    let (_, d1) = bm
+        .emit_prim(r_main, zed_zir::PrimOp::Div, &[c1, c2], int_f.clone(), sp)
+        .unwrap();
+    let (_, m1) = bm
+        .emit_prim(r_main, zed_zir::PrimOp::Mod, &[d1, c2], int_f.clone(), sp)
+        .unwrap();
+    let (_, mp) = bm
+        .emit_prim(
+            r_main,
+            zed_zir::PrimOp::MapMake,
+            &[],
+            zed_zir::EdgeFact::typed(zed_zir::ZirType::Map(
+                Box::new(zed_zir::ZirType::Int),
+                Box::new(zed_zir::ZirType::Int),
+            )),
+            sp,
+        )
+        .unwrap();
+    let _ = (m1, mp);
+    bm.set_region_results(r_main, &[c1]).unwrap();
+    let (_, cl) = bm
+        .emit_const(r_lam, zed_zir::ConstVal::Int(9.into()), int_f.clone(), sp)
+        .unwrap();
+    bm.set_region_results(r_lam, &[cl]).unwrap();
+    let (_, ce) = bm
+        .emit_const(r_cexp, zed_zir::ConstVal::Int(8.into()), int_f.clone(), sp)
+        .unwrap();
+    bm.set_region_results(r_cexp, &[ce]).unwrap();
+    let (_, cd) = bm
+        .emit_const(r_dead, zed_zir::ConstVal::Int(7.into()), int_f, sp)
+        .unwrap();
+    bm.set_region_results(r_dead, &[cd]).unwrap();
+    let _ = f_dead;
+    bm.set_entry(f_main);
+    bm.record_c_export(zed_zir::ZirCExport {
+        func: f_cexp,
+        c_symbol: "c_api".to_owned(),
+        zed_name: "c_api".to_owned(),
+        arena_mode: false,
+    });
+    let mut zm = bm.finish();
+    let mut pp = zed_zir::PatchPlan::new(
+        zed_zir::PatchOpKind::Patch,
+        zed_zir::PatchTargetKind::Map,
+        zed_zir::ZirType::Int,
+        zed_zir::ZirType::Int,
+        None,
+        zed_zir::PatchDomainPrune::default(),
+        Vec::new(),
+        None,
+        sp,
+        &interner,
+    );
+    pp.dynamic_delta = Some(zed_zir::DynamicPatchSpec {
+        delta_src: c1,
+        update_lambda: Some(f_lam),
+        base_version_edge: None,
+        post_version_edge: None,
+        max_dynamic_edits: Some(4),
+        may_contain_insert: false,
+        may_contain_delete: false,
+        may_contain_update: true,
+        keys_statically_in_domain: true,
+    });
+    zm.patch_plans.push(pp.clone());
+    zm.splice_plans.push(zed_zir::SplicePlan { inner: pp });
+    let chains = crate::agent_size_chains::compute_zir_retention_chains(&zm, &interner);
+    assert!(chains.get(&f_lam).is_some_and(|s| s.contains("upd_lam")));
+    assert!(chains.get(&f_cexp).is_some_and(|s| s.contains("export")));
+    let rt_r = crate::agent_size_chains::infer_runtime_helper_reasons(&zm, &interner, &chains);
+    assert!(rt_r.contains_key("zed_jit_i64_div_euclid"));
+    assert!(rt_r.contains_key("zed_jit_i64_rem_pos"));
+    assert!(rt_r.contains_key("zed_jit_map_new_owned"));
+    let mut zm_no_entry = zm.clone();
+    zm_no_entry.entry = None;
+    let chains_ne = crate::agent_size_chains::compute_zir_retention_chains(&zm_no_entry, &interner);
+    assert!(chains_ne.contains_key(&f_cexp));
+    let (cat, _) = crate::agent_size::classify_binary_sym("main", ".text");
+    assert_eq!(cat, "entry_shim");
+    assert_eq!(
+        crate::agent_size::classify_binary_sym("zed_entry_0", ".text").0,
+        "entry_shim"
+    );
+    assert_eq!(
+        crate::agent_size::classify_binary_sym("zed_aot_run", ".text").0,
+        "entry_shim"
+    );
+    assert_eq!(
+        crate::agent_size::classify_binary_sym("zed_rt_alloc", ".text").0,
+        "runtime_helper"
+    );
+    assert_eq!(
+        crate::agent_size::classify_binary_sym("zed_jit_len", ".text").0,
+        "runtime_helper"
+    );
+    assert_eq!(
+        crate::agent_size::classify_binary_sym("zed_fn_0", ".text").0,
+        "user_fn"
+    );
+    assert_eq!(
+        crate::agent_size::classify_binary_sym("misc_sym", ".data").0,
+        "other"
+    );
+    let rep_ok = crate::agent_size::size_source("ok_unit.zed", "main() -> int = 1;").unwrap();
+    assert!(!crate::agent_size::render_size_report(&rep_ok, false).is_empty());
+    assert!(!crate::agent_size::render_size_report(&rep_ok, true).is_empty());
+
+    // Cover `ddg_emit_rec::topo_ordered_dag_chunks` fallback (missing plan & cyclic plan),
+    // `extract_disjoint_write_witnesses` (`WriteHoleSlot` & all `resolve_const_u64` None paths),
+    // and `ddg_emit_tier3` defensive malformed-region/stream-stage guards.
+    let mut b2 = zed_zir::ModuleBuilder::new();
+    let int_f2 = zed_zir::EdgeFact::typed(zed_zir::ZirType::Int);
+    let bool_f2 = zed_zir::EdgeFact::typed(zed_zir::ZirType::Bool);
+    let (f_t, r_t, p_t) = b2
+        .begin_function(
+            interner.intern("t3_cov"),
+            &[zed_zir::ParamSpec::new(int_f2.clone())],
+            true,
+            sp,
+        )
+        .unwrap();
+    b2.set_entry(f_t);
+    let (r_tb, p_tb) = b2
+        .create_region(
+            zed_zir::RegionKind::ThetaBody,
+            &[zed_zir::ParamSpec::new(int_f2.clone())],
+        )
+        .unwrap();
+    let (_, c_f) = b2
+        .emit_const(r_tb, zed_zir::ConstVal::Bool(false), bool_f2, sp)
+        .unwrap();
+    let (_, c_k) = b2
+        .emit_const(r_tb, zed_zir::ConstVal::Int(1.into()), int_f2.clone(), sp)
+        .unwrap();
+    let (_, c_neg) = b2
+        .emit_const(
+            r_tb,
+            zed_zir::ConstVal::Int((-1).into()),
+            int_f2.clone(),
+            sp,
+        )
+        .unwrap();
+    let huge_bi = zed_num::Int::from(i128::MAX).mul(&zed_num::Int::from(4i64));
+    let (_, c_huge) = b2
+        .emit_const(r_tb, zed_zir::ConstVal::Int(huge_bi), int_f2.clone(), sp)
+        .unwrap();
+    let (_, add_v) = b2
+        .emit_prim(
+            r_tb,
+            zed_zir::PrimOp::Add,
+            &[p_tb[0], c_k],
+            int_f2.clone(),
+            sp,
+        )
+        .unwrap();
+    let (_, _hs) = b2
+        .emit_prim(
+            r_tb,
+            zed_zir::PrimOp::WriteHoleSlot,
+            &[c_k, p_tb[0]],
+            int_f2.clone(),
+            sp,
+        )
+        .unwrap();
+    let (_, _as1) = b2
+        .emit_prim(
+            r_tb,
+            zed_zir::PrimOp::ArraySet,
+            &[p_tb[0], c_f, c_k],
+            int_f2.clone(),
+            sp,
+        )
+        .unwrap();
+    let (_, _as2) = b2
+        .emit_prim(
+            r_tb,
+            zed_zir::PrimOp::ArraySet,
+            &[p_tb[0], p_tb[0], c_k],
+            int_f2.clone(),
+            sp,
+        )
+        .unwrap();
+    let (_, _as3) = b2
+        .emit_prim(
+            r_tb,
+            zed_zir::PrimOp::ArraySet,
+            &[p_tb[0], add_v, c_k],
+            int_f2.clone(),
+            sp,
+        )
+        .unwrap();
+    let (_, _as4) = b2
+        .emit_prim(
+            r_tb,
+            zed_zir::PrimOp::ArraySet,
+            &[p_tb[0], c_neg, c_k],
+            int_f2.clone(),
+            sp,
+        )
+        .unwrap();
+    let (_, _as5) = b2
+        .emit_prim(
+            r_tb,
+            zed_zir::PrimOp::ArraySet,
+            &[p_tb[0], c_huge, c_k],
+            int_f2.clone(),
+            sp,
+        )
+        .unwrap();
+    b2.set_region_results(r_tb, &[c_f, p_tb[0]]).unwrap();
+    let (_, th_o) = b2
+        .emit_theta(r_t, r_tb, &[p_t[0]], std::slice::from_ref(&int_f2), sp)
+        .unwrap();
+    b2.set_region_results(r_t, &th_o).unwrap();
+    let mut m2 = b2.finish();
+    let raw_regs = [r_t, r_tb];
+    let raw_span = zed_zir::IdSpan::new(
+        u32::try_from(m2.region_pool.len()).unwrap(),
+        u32::try_from(raw_regs.len()).unwrap(),
+    );
+    m2.region_pool.extend_from_slice(&raw_regs);
+    assert_eq!(
+        crate::ddg_emit_rec::topo_ordered_dag_chunks(&m2, raw_span, 99),
+        raw_regs
+    );
+    let cm = |region| zed_zir::DagChunkMeta {
+        region,
+        quantum: zed_zir::WorkQuantum::constant(1, 1, 0),
+        heft_rank: 1,
+        lpt_rank: 1,
+        heft_lane: 0,
+        input_sources: Vec::new(),
+        result_count: 1,
+    };
+    m2.dag_schedules.push(zed_zir::DagSchedulePlan {
+        node: zed_zir::NodeId(0),
+        fork_mode: zed_zir::ForkMode::Inline,
+        chunks: vec![cm(r_t), cm(r_tb)],
+        edges: vec![
+            zed_zir::DagChunkEdge {
+                from_chunk: 0,
+                to_chunk: 1,
+            },
+            zed_zir::DagChunkEdge {
+                from_chunk: 1,
+                to_chunk: 0,
+            },
+        ],
+        output_sources: vec![(0, 0)],
+    });
+    assert_eq!(
+        crate::ddg_emit_rec::topo_ordered_dag_chunks(&m2, raw_span, 0),
+        raw_regs
+    );
+    let tp = zed_zir::ThetaLoopPlan::new(
+        zed_zir::ThetaLoopKind::GenLoop,
+        vec![zed_zir::ThetaGenVarSpec {
+            slot: 0,
+            ty: zed_zir::ZirType::Int,
+            local: false,
+            carry_forward: false,
+            max_lookback: 1,
+            retention: zed_zir::ThetaRetentionSpec::FixedRing(2),
+            may_carry_skipped_sentinel: false,
+            debug_name: Some(interner.intern("x")),
+        }],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        zed_zir::ThetaStepCountSpec::RuntimeTested { min_steps: 0 },
+        None,
+        zed_zir::ThetaKeyOnlySplit::default(),
+        false,
+        None,
+        sp,
+        &interner,
+    );
+    m2.theta_plans.push(tp.clone());
+    m2.theta_plans.push(tp);
+    let _ = crate::ddg_emit::emit_module_ddg_ranks(&mut m2, &interner).unwrap();
+
+    // Also test a Theta whose body has ONLY Const + Return so `pick_theta_hyperplane_value`
+    // returns `None` once its single output is claimed by a Tier-3 gen-lag witness.
+    let mut b3 = zed_zir::ModuleBuilder::new();
+    let (f3, r3, p3) = b3
+        .begin_function(
+            interner.intern("t3_const_only"),
+            &[zed_zir::ParamSpec::new(int_f2.clone())],
+            true,
+            sp,
+        )
+        .unwrap();
+    b3.set_entry(f3);
+    let (r3b, p3b) = b3
+        .create_region(
+            zed_zir::RegionKind::ThetaBody,
+            &[zed_zir::ParamSpec::new(int_f2.clone())],
+        )
+        .unwrap();
+    let (_, c3f) = b3
+        .emit_const(
+            r3b,
+            zed_zir::ConstVal::Bool(false),
+            zed_zir::EdgeFact::typed(zed_zir::ZirType::Bool),
+            sp,
+        )
+        .unwrap();
+    b3.set_region_results(r3b, &[c3f, p3b[0]]).unwrap();
+    let (_, th3) = b3
+        .emit_theta(r3, r3b, &[p3[0]], std::slice::from_ref(&int_f2), sp)
+        .unwrap();
+    b3.set_region_results(r3, &th3).unwrap();
+    let mut m3 = b3.finish();
+    m3.theta_plans.push(m2.theta_plans[0].clone());
+    let _ = crate::ddg_emit::emit_module_ddg_ranks(&mut m3, &interner).unwrap();
+
+    // Exercise defensive guards in `ddg_emit_tier3` and `ddg_emit_rec`: non-`ThetaBody`
+    // region, duplicate & out-of-bounds branch regions, out-of-bounds node IDs, and stream stage.
+    let mut m4 = m3.clone();
+    let bad_span = zed_zir::IdSpan::new(u32::try_from(m4.region_pool.len()).unwrap(), 3);
+    m4.region_pool
+        .extend_from_slice(&[r3b, r3b, zed_zir::RegionId(999)]);
+    if let Some(node) = m4.nodes.get_mut(zed_zir::NodeId(0)) {
+        node.kind = zed_zir::NodeKind::Gamma { branches: bad_span };
+    }
+    if let Some(reg) = m4.regions.get_mut(r3) {
+        reg.nodes.push(zed_zir::NodeId(999));
+    }
+    if let Some(reg) = m4.regions.get_mut(r3b) {
+        reg.nodes.push(zed_zir::NodeId(999));
+    }
+    m4.stream_plans.push(zed_zir::StreamPlan {
+        stages: vec![zed_zir::StreamStage {
+            id: zed_zir::StreamStageId(0),
+            region_id: 999,
+            scope: zed_zir::WaveScopeDepth(0),
+            order: zed_zir::OrderTag::Lex,
+            effect: zed_zir::StreamEffect::Pure,
+            kind: zed_zir::StreamStageKind::Delay {
+                input: zed_zir::StreamStageId(0),
+                depth: 1,
+            },
+        }],
+        outputs: Vec::new(),
+    });
+    let _ = crate::ddg_emit_rec::collect_verified_rec_certs(
+        &m4,
+        &zed_stage::RecEffectsTable::default(),
+        &interner,
+    );
+    let _ = crate::ddg_emit_tier3::apply_tier2_and_tier3_witnesses(&mut m4);
+    if let Some(reg) = m4.regions.get_mut(r3b) {
+        reg.kind = zed_zir::RegionKind::GammaBranch;
+    }
+    let _ = crate::ddg_emit_tier3::apply_tier2_and_tier3_witnesses(&mut m4);
 }

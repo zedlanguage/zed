@@ -215,6 +215,11 @@ pub(crate) fn cmd_context(args: ContextArgs) -> Result<String> {
     let (label, source) = read_source(&args.file)?;
     let mode = syntax_mode(args.dot_assign);
     let spec = extract_module_spec(&label, &source, mode)?;
+    if let Some(req_entry) = args.entry.as_deref()
+        && !spec.functions.iter().any(|f| f.name == req_entry)
+    {
+        bail!("unknown `--entry` function `{req_entry}` in `{label}`");
+    }
     let digest = pack_context_bfs(&spec, args.entry.as_deref(), args.budget);
     if args.json {
         return Ok(render_context_json(&digest));
@@ -339,6 +344,19 @@ fn validate_source_or_zir(path: &std::path::Path, mode: SyntaxMode) -> Result<&'
         let label = path.display().to_string();
         let _ = extract_module_spec(&label, src, mode)?;
         return Ok("zed-source");
+    }
+    if raw.starts_with(&zed_zir::BINARY_MAGIC) {
+        let mut interner = zed_intern::Interner::new();
+        let _ = zed_zir::decode_binary(&raw, &mut interner)
+            .with_context(|| format!("invalid binary ZIR artifact `{}`", path.display()))?;
+        return Ok("zir-artifact");
+    }
+    if let Ok(text) = std::str::from_utf8(&raw)
+        && text.trim_start().starts_with("(zir-module")
+    {
+        let mut interner = zed_intern::Interner::new();
+        let _ = zed_zir::decode_text(text, &mut interner)
+            .with_context(|| format!("invalid text ZIR artifact `{}`", path.display()))?;
     }
     Ok("zir-artifact")
 }

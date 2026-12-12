@@ -288,7 +288,7 @@ pub(crate) fn mix_linalg_ad_digest(
         return base;
     }
     let mut h = Hasher::new(Domain::Zir);
-    h.write_tag(0xA8);
+    h.write_tag(0xAA);
     h.write_digest(base);
 
     let mut linalg_entries: Vec<Digest> = Vec::with_capacity(module.linalg_tags.len());

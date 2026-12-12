@@ -223,6 +223,43 @@ fn dwarf5_writer_and_srcloc_helpers_cover_constant_reloc_and_empty_funcs() {
         crate::dwarf5::emit_dwarf5_sections(&mut product, &dbg_funcs, Some(&sm), ".", "u").unwrap();
     assert_eq!(summary.functions, 2);
     assert_eq!(summary.line_rows, 3);
+    // Verify CU emits `.debug_rnglists` (`DW_AT_ranges`) and DWARF5 file table Entry 1
+    // (satisfying GNU binutils `addr2line`, `llvm-symbolizer`, and `eu-addr2line`).
+    let obj_bytes = product.emit().unwrap();
+    let parsed_obj = object::File::parse(&*obj_bytes).unwrap();
+    assert!(
+        parsed_obj.section_by_name(".debug_rnglists").is_some(),
+        "DWARF5 CU must emit .debug_rnglists for DW_AT_ranges"
+    );
+    let lines = crate::dwarf5::inspect_dwarf5_lines(&obj_bytes).unwrap();
+    assert_eq!(lines.len(), 3);
+    assert!(lines.iter().all(|l| l.file == "u.zed"));
+
+    // Cover non-dot `comp_dir` branch (`entry_dir = "."`) and empty-ranges branch (`code_size == 0`).
+    let mut product_abs = ObjectModule::new(
+        ObjectBuilder::new(
+            host_isa_pic(OptLevel::Fast).unwrap(),
+            "abs_dir",
+            default_libcall_names(),
+        )
+        .unwrap(),
+    )
+    .finish();
+    let empty_summary = crate::dwarf5::emit_dwarf5_sections(
+        &mut product_abs,
+        &[crate::ssa_lower::FuncDebugInfo {
+            clif_id: f_span,
+            name: "f_zero".to_owned(),
+            span: Span::synthetic(),
+            code_size: 0,
+            line_locs: vec![],
+        }],
+        Some(&sm),
+        "/tmp/zed_comp_dir",
+        "u",
+    )
+    .unwrap();
+    assert_eq!(empty_summary.functions, 0);
 
     // Cover resolve_reloc_symbol missing symbol & missing section error branches.
     let empty_secs = zed_hash::FastHashMap::default();

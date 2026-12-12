@@ -40,11 +40,9 @@ enum BlockPhase {
         sid: StmtId,
         hits: Vec<(usize, LoopBindProj)>,
         bind_targets: bool,
+        rhs_sub: Option<(ExprId, usize)>,
     },
-    AfterBindThenSubExpr {
-        rhs: ExprId,
-        sub_idx: usize,
-    },
+    AfterBindThenSubExpr(ExprId, usize),
     AfterSubExpr(usize),
 }
 
@@ -167,6 +165,7 @@ pub(crate) fn resume_gen_tree_val(
                 sid,
                 hits,
                 bind_targets,
+                rhs_sub,
             } = std::mem::replace(&mut bf.phase, BlockPhase::NextStmt)
             {
                 if bind_targets && let Some((targets, _, _, bspan)) = stmt_bind_parts(ctx.ast, sid)
@@ -179,6 +178,9 @@ pub(crate) fn resume_gen_tree_val(
                         st.cur_vals[slot] =
                             project_zir_loop_val(ctx, ctx.cur_region, val, proj, fact, st.span);
                     }
+                }
+                if let Some((rhs, sub_idx)) = rhs_sub {
+                    bf.phase = BlockPhase::AfterBindThenSubExpr(rhs, sub_idx);
                 }
             }
         }
@@ -328,7 +330,7 @@ fn step_block_frame(
     mut bf: BlockFrame,
     break_levels: &FastHashMap<StmtId, u32>,
 ) -> Option<TreeStep> {
-    if let BlockPhase::AfterBindThenSubExpr { rhs, sub_idx } = bf.phase {
+    if let BlockPhase::AfterBindThenSubExpr(rhs, sub_idx) = bf.phase {
         bf.phase = BlockPhase::AfterSubExpr(sub_idx);
         st.frames.push(TreeFrame::Block(bf));
         return enter_tree_node(ctx, st, rhs, break_levels);
@@ -423,16 +425,14 @@ fn step_block_bind_stmt(
                 sid,
                 hits,
                 bind_targets: bneed,
+                rhs_sub: ract.then_some((val_expr, cur_idx)),
             };
             st.frames.push(TreeFrame::Block(bf));
             return Some(TreeStep::EvalExpr(val_expr));
         }
     }
     if bneed && ract {
-        bf.phase = BlockPhase::AfterBindThenSubExpr {
-            rhs: val_expr,
-            sub_idx: cur_idx,
-        };
+        bf.phase = BlockPhase::AfterBindThenSubExpr(val_expr, cur_idx);
         st.frames.push(TreeFrame::Block(bf));
         return Some(TreeStep::ExecStmt(sid));
     }

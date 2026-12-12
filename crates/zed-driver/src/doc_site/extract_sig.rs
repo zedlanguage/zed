@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 
+use zed_hash::FastHashSet;
 use zed_intern::Interner;
 use zed_syntax::ast::{AstArena, InterfaceMember, Param, StructField, Type, TypeId, TypeParamDecl};
 use zed_syntax::{SyntaxMode, format_expr_with_mode, format_type};
@@ -179,13 +180,13 @@ pub(super) fn collect_failure_atoms(
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut seen = FastHashSet::default();
     let mut stack = vec![root];
     while let Some(tid) = stack.pop() {
         match ast.ty(tid) {
             Some(Type::Atom(s)) | Some(Type::AtomApply { name: s, .. }) => {
-                let atom = format!("#{}", interner.resolve_or_empty(*s));
-                if !out.contains(&atom) {
-                    out.push(atom);
+                if seen.insert(*s) {
+                    out.push(format!("#{}", interner.resolve_or_empty(*s)));
                 }
             }
             Some(Type::Or(items)) | Some(Type::And(items)) => {

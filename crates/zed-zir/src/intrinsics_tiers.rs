@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_hash::{Digest, Domain, Hasher};
+use zed_hash::Digest;
 
 use crate::error::ZirError;
 use crate::intrinsics::{IntrinsicId, cpu_feat};
@@ -27,6 +27,19 @@ pub enum TargetArch {
 }
 
 impl TargetArch {
+    /// Canonical stable discriminant tag for α-invariant digest hashing.
+    #[inline]
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::X86_64 => 1,
+            Self::Aarch64 => 2,
+            Self::ArmSoftfp => 3,
+            Self::Wasm32 => 4,
+            Self::Riscv64 => 5,
+        }
+    }
+
     /// Returns the compile-host [`TargetArch`].
     #[must_use]
     pub const fn host() -> Self {
@@ -392,43 +405,16 @@ pub(crate) fn validate_intrinsics_metadata(module: &ZirModule) -> Result<(), Zir
     Ok(())
 }
 
-/// Mixes intrinsic, `@cryptosafe`, `@memoized`, and multi-tier side-tables into the module digest
+/// Mixes intrinsic, `@cryptosafe`, `@memoized`, and multi-tier side-tables
+/// α-invariantly into the module digest using finalized `func_digests`
 /// (returns `base` unchanged when all five tables are empty).
 #[must_use]
-pub(crate) fn mix_intrinsics_digest(mut base: Digest, module: &ZirModule) -> Digest {
-    if !(module.intrinsics.is_empty()
-        && module.cryptosafe_funcs.is_empty()
-        && module.cpu_tiers.is_empty()
-        && module.tier_variants.is_empty())
-    {
-        let mut h = Hasher::new(Domain::Zir);
-        h.write_tag(0xA7);
-        h.write_digest(base);
-        h.write_u64(module.intrinsics.len() as u64);
-        for tag in &module.intrinsics {
-            h.write_u32(tag.func.0);
-            h.write_u32(u32::from(tag.id.to_u16()));
-        }
-        h.write_u64(module.cryptosafe_funcs.len() as u64);
-        for &fid in &module.cryptosafe_funcs {
-            h.write_u32(fid.0);
-        }
-        h.write_u64(module.cpu_tiers.len() as u64);
-        for tier in &module.cpu_tiers {
-            h.write_str(&tier.name);
-            h.write_u64(tier.req_mask);
-            h.write_u32(u32::from(tier.vector_width_bits));
-            h.write_bool(tier.ct_dit_active);
-        }
-        h.write_u64(module.tier_variants.len() as u64);
-        for tv in &module.tier_variants {
-            h.write_u32(tv.base_func.0);
-            h.write_u32(u32::from(tv.tier_idx));
-            h.write_u32(tv.variant_func.0);
-        }
-        base = h.finish();
-    }
-    crate::ir::mix_memoized_digest(base, &module.memoized_funcs)
+pub(crate) fn mix_intrinsics_digest(
+    base: Digest,
+    module: &ZirModule,
+    func_digests: &zed_ds::DenseMap<FuncId, Digest>,
+) -> Digest {
+    crate::ir_const::mix_intrinsics_and_memoized_digest(base, module, func_digests)
 }
 
 /// Compacts and remaps intrinsic, `@cryptosafe`, and multi-tier dispatch side-tables

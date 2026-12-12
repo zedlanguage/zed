@@ -2,6 +2,10 @@
 //! semantics (`design/03-04 §4.1–§4.4, §4.6`), verifying exact semantic parity
 //! with RVSDG `Theta` lowering (`eval_lowered_theta_zir`).
 
+use std::collections::VecDeque;
+
+use zed_hash::FastHashSet;
+
 use crate::facts::ZirType;
 use crate::theta::{ThetaLoopPlan, ThetaRetentionSpec, ThetaStopKind};
 use crate::theta_validate::{ThetaError, validate_theta_plan};
@@ -139,9 +143,17 @@ pub fn eval_theta_plan_ref(
         });
     }
     let retention_cap = effective_retention_cap(plan);
+    let mut break_set: FastHashSet<(u64, u32)> =
+        FastHashSet::with_capacity_and_hasher(input.break_triggers.len(), Default::default());
+    for tr in &input.break_triggers {
+        break_set.insert((tr.step, tr.level));
+    }
     let mut cur_gen = input.init_gen_vars.clone();
     let mut final_locals = vec![ThetaVal::OutOfBounds; plan.step_locals.len()];
-    let mut retained: Vec<ThetaFrameSnapshot> = Vec::new();
+    let init_cap = retention_cap
+        .unwrap_or(0)
+        .min(usize::try_from(input.max_steps).unwrap_or(0));
+    let mut retained: VecDeque<ThetaFrameSnapshot> = VecDeque::with_capacity(init_cap);
     let mut t: u64 = 0;
 
     loop {
@@ -151,7 +163,7 @@ pub fn eval_theta_plan_ref(
                 t,
                 cur_gen,
                 final_locals,
-                retained,
+                Vec::from(retained),
                 reason,
                 atom,
             ));
@@ -162,7 +174,7 @@ pub fn eval_theta_plan_ref(
             });
         }
 
-        let (mut step_locals, broke_at) = run_checkpoint_barriers(plan, input, t, &cur_gen);
+        let (mut step_locals, broke_at) = run_checkpoint_barriers(plan, &break_set, t, &cur_gen);
         if let Some(level) = broke_at {
             push_retained(&mut retained, retention_cap, t, &cur_gen, &step_locals);
             return Ok(finish_result(
@@ -170,7 +182,7 @@ pub fn eval_theta_plan_ref(
                 t + 1,
                 cur_gen,
                 step_locals,
-                retained,
+                Vec::from(retained),
                 ThetaExitReason::BreakLevel(level),
                 None,
             ));
@@ -191,7 +203,7 @@ pub fn eval_theta_plan_ref(
                 t + 1,
                 cur_gen,
                 final_locals,
-                retained,
+                Vec::from(retained),
                 reason,
                 atom,
             ));
@@ -230,7 +242,7 @@ fn check_pre_step_stop(
 
 fn run_checkpoint_barriers(
     plan: &ThetaLoopPlan,
-    input: &ThetaEvalInput,
+    break_set: &FastHashSet<(u64, u32)>,
     t: u64,
     cur_gen: &[ThetaVal],
 ) -> (Vec<ThetaVal>, Option<u32>) {
@@ -240,11 +252,7 @@ fn run_checkpoint_barriers(
             let idx = slot as usize;
             step_locals[idx] = eval_step_local_ref(plan, idx, t, cur_gen);
         }
-        if input
-            .break_triggers
-            .iter()
-            .any(|tr| tr.step == t && tr.level == cp.level)
-        {
+        if break_set.contains(&(t, cp.level)) {
             return (step_locals, Some(cp.level));
         }
     }
@@ -329,7 +337,7 @@ fn effective_retention_cap(plan: &ThetaLoopPlan) -> Option<usize> {
 }
 
 fn push_retained(
-    retained: &mut Vec<ThetaFrameSnapshot>,
+    retained: &mut VecDeque<ThetaFrameSnapshot>,
     cap: Option<usize>,
     step: u64,
     gen_vars: &[ThetaVal],
@@ -341,9 +349,9 @@ fn push_retained(
     if let Some(limit) = cap
         && retained.len() >= limit
     {
-        retained.remove(0);
+        let _ = retained.pop_front();
     }
-    retained.push(ThetaFrameSnapshot {
+    retained.push_back(ThetaFrameSnapshot {
         step,
         gen_vars: gen_vars.to_vec(),
         step_locals: step_locals.to_vec(),

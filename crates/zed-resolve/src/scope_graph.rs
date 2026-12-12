@@ -350,7 +350,13 @@ impl<'a> ScopeGraphView<'a> {
                 Some(ScopeKind::Unit | ScopeKind::Prelude)
             );
             let mut tier_shadow: Vec<SymId> = Vec::new();
+            let mut prev_rank: Option<u8> = None;
             for e in &self.graph.scope_edges[start as usize..end as usize] {
+                let rank = e.edge.specificity_rank();
+                if prev_rank.is_some_and(|r| r != rank) {
+                    shadowed.extend(tier_shadow.drain(..));
+                }
+                prev_rank = Some(rank);
                 if e.namespace != ns || shadowed.contains(&e.name) {
                     continue;
                 }
@@ -372,9 +378,7 @@ impl<'a> ScopeGraphView<'a> {
                     tier_shadow.push(e.name);
                 }
             }
-            for sym in tier_shadow {
-                shadowed.insert(sym);
-            }
+            shadowed.extend(tier_shadow);
             cur = self.parent(sid);
             dist = dist.saturating_add(1);
         }

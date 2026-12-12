@@ -57,9 +57,17 @@ fn detect_trmc_candidates_with_liveness(
         }
     }
     let func_impure = compute_func_impure_mask(module);
+    let mut is_cryptosafe = vec![false; module.funcs.len()];
+    for &cfid in &module.cryptosafe_funcs {
+        if let Some(slot) = is_cryptosafe.get_mut(cfid.index()) {
+            *slot = true;
+        }
+    }
     let mut out = Vec::new();
     for (fid, func) in module.funcs.iter_enumerated() {
-        if func_impure.get(fid.index()).copied().unwrap_or(true) || module.is_cryptosafe_func(fid) {
+        if func_impure.get(fid.index()).copied().unwrap_or(true)
+            || is_cryptosafe.get(fid.index()).copied().unwrap_or(false)
+        {
             continue;
         }
         if let Some(cand) = analyze_trmc_func(
@@ -338,6 +346,7 @@ pub fn lower_trmc_module(
 
     let mut e = TrmcEmitter::new();
     let mut scratch = CloneScratch::for_module(module);
+    let mut func_remap: Vec<Option<FuncId>> = vec![None; module.funcs.len()];
     let mut lowered = Vec::new();
     for (fid, func) in module.funcs.iter_enumerated() {
         let Some(orig_reg) = module.regions.get(func.body) else {
@@ -350,6 +359,7 @@ pub fn lower_trmc_module(
             .collect();
         let (new_fid, new_body, new_params) =
             e.begin_function(func.name, &param_specs, func.exported, func.span);
+        func_remap[fid.index()] = Some(new_fid);
         scratch.rmap.insert(func.body, new_body);
         if module.entry == Some(fid) {
             e.set_entry(new_fid);
@@ -386,7 +396,9 @@ pub fn lower_trmc_module(
     }
     remap_module_metadata(module, &mut e, &scratch);
     let mut out = e.finish()?;
-    out.cryptosafe_funcs = module.cryptosafe_funcs.clone();
+    crate::intrinsics_tiers::remap_intrinsics_metadata(module, &func_remap, &mut out);
+    crate::ffi_meta::remap_ffi_metadata(module, &func_remap, &mut out);
+    crate::linalg_ad_meta::remap_linalg_ad_metadata(module, &func_remap, &mut out);
     for ef in &mut out.edge_facts {
         if let AliasClass::Region(old_rid) = ef.alias {
             ef.alias = scratch

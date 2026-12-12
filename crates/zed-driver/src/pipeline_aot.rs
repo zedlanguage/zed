@@ -14,6 +14,7 @@ use zed_rt::{DEFAULT_STACK_LIMIT, ExitReclaimPolicy, MainLimits, PortCaps};
 
 use crate::DriverError;
 use crate::oracle::fuel_bridge::emit_aot_for_unit;
+use crate::oracle::tree_shake_bridge::emit_aot_shaken_with_module;
 use crate::pipeline::CompiledUnit;
 
 /// Configuration for standalone native ELF AOT builds via [`build_aot`].
@@ -89,6 +90,16 @@ pub fn emit_aot_object(
 ) -> Result<AotObject, DriverError> {
     let (module, rc_plan) = unit.select_zir(true)?;
     emit_aot_for_unit(unit, module, rc_plan, config)
+}
+
+/// Emits a relocatable ELF object for `unit` and returns the post-shake [`zed_zir::ZirModule`]
+/// when executable tree-shaking compacted `FuncId` indices.
+pub(crate) fn emit_aot_object_with_shaken(
+    unit: &CompiledUnit,
+    config: &BuildConfig,
+) -> Result<(AotObject, Option<zed_zir::ZirModule>), DriverError> {
+    let (module, rc_plan) = unit.select_zir(true)?;
+    emit_aot_shaken_with_module(unit, module, rc_plan, config)
 }
 
 /// Links `obj` via LLVM LLD and verifies standalone ELF hygiene (`< 1 MB` stripped).

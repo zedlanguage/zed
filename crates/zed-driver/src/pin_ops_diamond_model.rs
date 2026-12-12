@@ -125,12 +125,9 @@ impl DepPurity {
                     has_ffi_libraries: of,
                 },
             ) => {
-                for g in og {
-                    if !grants.contains(g) {
-                        grants.push(g.clone());
-                    }
-                }
+                grants.extend(og.iter().cloned());
                 grants.sort();
+                grants.dedup();
                 *has_ffi_libraries |= *of;
             }
             (slot @ Self::Pure, Self::AmbientCapabilities { .. }) => *slot = other.clone(),

@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::Id;
+use zed_ds::{DenseMap, Id};
 use zed_intern::SymId;
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 
-use crate::ir::FuncId;
+use crate::ir::{FuncId, ZirModule};
 
 /// Constant literal payload pooled in [`crate::ZirModule::consts`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,16 +59,94 @@ impl PrimArity {
     }
 }
 
-pub(crate) fn mix_memoized_digest(base: zed_hash::Digest, funcs: &[FuncId]) -> zed_hash::Digest {
+pub(crate) fn mix_intrinsics_and_memoized_digest(
+    mut base: zed_hash::Digest,
+    module: &ZirModule,
+    func_digests: &DenseMap<FuncId, zed_hash::Digest>,
+) -> zed_hash::Digest {
+    if !(module.intrinsics.is_empty()
+        && module.cryptosafe_funcs.is_empty()
+        && module.cpu_tiers.is_empty()
+        && module.tier_variants.is_empty())
+    {
+        let mut h = zed_hash::Hasher::new(zed_hash::Domain::Zir);
+        h.write_tag(0xA7);
+        h.write_digest(base);
+        write_sorted_digests(
+            &mut h,
+            module.intrinsics.iter().map(|tag| {
+                let mut eh = zed_hash::Hasher::new(zed_hash::Domain::Zir);
+                eh.write_tag(0x5B);
+                let fd = func_digests.get(tag.func).copied();
+                eh.write_option(fd.as_ref(), |eh, &d| eh.write_digest(d));
+                eh.write_u32(u32::from(tag.id.to_u16()));
+                eh.finish()
+            }),
+        );
+        let mut cs: Vec<Option<zed_hash::Digest>> = module
+            .cryptosafe_funcs
+            .iter()
+            .map(|&fid| func_digests.get(fid).copied())
+            .collect();
+        cs.sort_unstable();
+        h.write_u64(cs.len() as u64);
+        for d in cs {
+            h.write_option(d.as_ref(), |h, &dig| h.write_digest(dig));
+        }
+        h.write_u64(module.cpu_tiers.len() as u64);
+        for tier in &module.cpu_tiers {
+            h.write_tag(tier.arch.tag());
+            h.write_str(&tier.name);
+            h.write_u64(tier.req_mask);
+            h.write_u32(u32::from(tier.vector_width_bits));
+            h.write_bool(tier.ct_dit_active);
+        }
+        write_sorted_digests(
+            &mut h,
+            module.tier_variants.iter().map(|tv| {
+                let mut eh = zed_hash::Hasher::new(zed_hash::Domain::Zir);
+                eh.write_tag(0x5C);
+                let bd = func_digests.get(tv.base_func).copied();
+                let vd = func_digests.get(tv.variant_func).copied();
+                eh.write_option(bd.as_ref(), |eh, &d| eh.write_digest(d));
+                eh.write_u32(u32::from(tv.tier_idx));
+                eh.write_option(vd.as_ref(), |eh, &d| eh.write_digest(d));
+                eh.finish()
+            }),
+        );
+        base = h.finish();
+    }
+    mix_memoized_digest(base, &module.memoized_funcs, func_digests)
+}
+
+fn write_sorted_digests(h: &mut zed_hash::Hasher, iter: impl Iterator<Item = zed_hash::Digest>) {
+    let mut entries: Vec<zed_hash::Digest> = iter.collect();
+    entries.sort_unstable();
+    h.write_u64(entries.len() as u64);
+    for d in entries {
+        h.write_digest(d);
+    }
+}
+
+pub(crate) fn mix_memoized_digest(
+    base: zed_hash::Digest,
+    funcs: &[FuncId],
+    func_digests: &DenseMap<FuncId, zed_hash::Digest>,
+) -> zed_hash::Digest {
     if funcs.is_empty() {
         return base;
     }
+    let mut entries: Vec<Option<zed_hash::Digest>> = funcs
+        .iter()
+        .map(|&fid| func_digests.get(fid).copied())
+        .collect();
+    entries.sort_unstable();
     let mut h = zed_hash::Hasher::new(zed_hash::Domain::Zir);
     h.write_tag(0xA8);
     h.write_digest(base);
-    h.write_u64(funcs.len() as u64);
-    for &fid in funcs {
-        h.write_u32(fid.0);
+    h.write_u64(entries.len() as u64);
+    for d in entries {
+        h.write_option(d.as_ref(), |h, &dig| h.write_digest(dig));
     }
     h.finish()
 }

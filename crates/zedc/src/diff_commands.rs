@@ -12,7 +12,7 @@ use clap::Args;
 use zed_driver::{CompileConfig, JsonWriter, SyntaxMode, compile_source_with_mode};
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::ast::{Decl, StructField};
+use zed_syntax::ast::{BindTarget, Decl, InterfaceMember, StructField};
 
 use crate::agent_review_extract::extract_module_spec;
 use crate::agent_review_pack::{
@@ -140,7 +140,10 @@ fn resolve_diff_paths(old: &str, new: Option<&Path>) -> Result<(PathBuf, PathBuf
     if let Some(n) = new {
         return Ok((PathBuf::from(old), n.to_path_buf()));
     }
-    if let Some((a, b)) = old.split_once("..") {
+    if let Some((a, b)) = old.split_once("..")
+        && !a.is_empty()
+        && !b.is_empty()
+    {
         return Ok((PathBuf::from(a), PathBuf::from(b)));
     }
     bail!("expected `<old> <new>` or `<old>..<new>` for `zedc diff`")
@@ -158,7 +161,7 @@ pub(crate) fn compute_semantic_diff(
     let old_zir = try_alpha_func_hashes(old_src, mode);
     let new_zir = try_alpha_func_hashes(new_src, mode);
     let mut changes = Vec::new();
-    for (name, (kind, old_sig, old_body)) in &old_map {
+    for (name, (kind, old_sigs, old_bodies)) in &old_map {
         match new_map.get(name) {
             None => changes.push(SemanticChange {
                 name: name.clone(),
@@ -167,17 +170,19 @@ pub(crate) fn compute_semantic_diff(
                 breaking: true,
                 repair_safety: "manual-review",
             }),
-            Some((_, new_sig, _)) if old_sig != new_sig => changes.push(SemanticChange {
-                name: name.clone(),
-                kind,
-                change: "signature-changed",
-                breaking: true,
-                repair_safety: "needs-callsite-update",
-            }),
-            Some((_, _, new_body)) => {
+            Some((new_kind, new_sigs, _)) if new_kind != kind || old_sigs != new_sigs => {
+                changes.push(SemanticChange {
+                    name: name.clone(),
+                    kind,
+                    change: "signature-changed",
+                    breaking: true,
+                    repair_safety: "needs-callsite-update",
+                });
+            }
+            Some((_, _, new_bodies)) => {
                 let body_changed = match (old_zir.get(name), new_zir.get(name)) {
                     (Some(a), Some(b)) => a != b,
-                    _ => old_body != new_body,
+                    _ => old_bodies != new_bodies,
                 };
                 if body_changed {
                     changes.push(SemanticChange {
@@ -205,8 +210,8 @@ pub(crate) fn compute_semantic_diff(
     Ok(changes)
 }
 
-fn try_alpha_func_hashes(source: &str, mode: SyntaxMode) -> BTreeMap<String, String> {
-    let mut hashes = BTreeMap::new();
+fn try_alpha_func_hashes(source: &str, mode: SyntaxMode) -> BTreeMap<String, Vec<String>> {
+    let mut hashes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let Ok(unit) = compile_source_with_mode("diff.zed", source, CompileConfig::default(), mode)
     else {
         return hashes;
@@ -223,16 +228,18 @@ fn try_alpha_func_hashes(source: &str, mode: SyntaxMode) -> BTreeMap<String, Str
     for (fid, func) in res.residual_module.funcs.iter_enumerated() {
         if let Some(d) = digests.get(fid) {
             let name = unit.interner.resolve_or_empty(func.name).to_owned();
-            hashes.insert(name, d.to_hex());
+            hashes.entry(name).or_default().push(d.to_hex());
         }
+    }
+    for list in hashes.values_mut() {
+        list.sort();
     }
     hashes
 }
 
-fn index_canonical_decls(
-    source: &str,
-    mode: SyntaxMode,
-) -> Result<BTreeMap<String, (&'static str, String, String)>> {
+type IndexedDecls = BTreeMap<String, (&'static str, Vec<String>, Vec<String>)>;
+
+fn index_canonical_decls(source: &str, mode: SyntaxMode) -> Result<IndexedDecls> {
     let mut interner = Interner::new();
     let parsed = zed_syntax::parse_module_with_mode(FileId(0), source, &mut interner, mode);
     if !parsed.errors.is_empty() {
@@ -241,69 +248,167 @@ fn index_canonical_decls(
             parsed.errors.len()
         );
     }
-    let mut map = BTreeMap::new();
+    let mut map: IndexedDecls = BTreeMap::new();
     for &raw in &parsed.top_decls {
         let id = unwrap_annotated_id(&parsed.arena, raw);
-        let (kind, name, sig, body) = match parsed.arena.decl(id) {
-            Some(Decl::Function {
-                name,
-                params,
-                ret_ty,
-                body,
-                local: false,
-                ..
-            }) => {
-                let n = interner.resolve_or_empty(*name).to_owned();
-                let p_str: Vec<String> = params
-                    .iter()
-                    .map(|p| match p.ty {
-                        Some(t) => zed_syntax::format::format_type(&parsed.arena, &interner, t),
-                        None => "_".to_owned(),
-                    })
-                    .collect();
-                let r_str = match ret_ty {
-                    Some(t) => zed_syntax::format::format_type(&parsed.arena, &interner, *t),
-                    None => "()".to_owned(),
-                };
-                let b_str = zed_syntax::format::format_expr(&parsed.arena, &interner, *body);
-                ("fn", n, format!("({})->{r_str}", p_str.join(",")), b_str)
-            }
-            Some(Decl::Struct {
-                name,
-                fields,
-                local: false,
-                ..
-            }) => {
-                let n = interner.resolve_or_empty(*name).to_owned();
-                let f_str: Vec<String> = fields
-                    .iter()
-                    .filter_map(|f| match f {
-                        StructField::Typed { name, ty, .. } => Some(format!(
-                            "{}:{}",
-                            interner.resolve_or_empty(*name),
-                            zed_syntax::format::format_type(&parsed.arena, &interner, *ty)
-                        )),
-                        _ => None,
-                    })
-                    .collect();
-                let sig = f_str.join(",");
-                ("struct", n, sig.clone(), sig)
-            }
-            Some(Decl::TypeAlias {
-                name,
-                ty,
-                local: false,
-                ..
-            }) => {
-                let n = interner.resolve_or_empty(*name).to_owned();
-                let t = zed_syntax::format::format_type(&parsed.arena, &interner, *ty);
-                ("type", n, t.clone(), t)
-            }
-            _ => continue,
-        };
-        map.insert(name, (kind, sig, body));
+        let entries = extract_public_decl_entries(&parsed.arena, id, &interner, mode);
+        for (kind, name, sig, body) in entries {
+            let slot = map
+                .entry(name)
+                .or_insert_with(|| (kind, Vec::new(), Vec::new()));
+            slot.1.push(sig);
+            slot.2.push(body);
+        }
+    }
+    for (_, sigs, bodies) in map.values_mut() {
+        sigs.sort();
+        bodies.sort();
     }
     Ok(map)
+}
+
+fn extract_public_decl_entries(
+    arena: &zed_syntax::ast::AstArena,
+    id: zed_syntax::ast::DeclId,
+    interner: &Interner,
+    mode: SyntaxMode,
+) -> Vec<(&'static str, String, String, String)> {
+    match arena.decl(id) {
+        Some(Decl::Function {
+            name,
+            params,
+            ret_ty,
+            body,
+            local: false,
+            ..
+        }) => {
+            let n = interner.resolve_or_empty(*name).to_owned();
+            let (sig, b_str) =
+                format_callable_sig_body(arena, interner, params, *ret_ty, *body, mode);
+            vec![("fn", n, sig, b_str)]
+        }
+        Some(Decl::Method {
+            receiver,
+            name,
+            params,
+            ret_ty,
+            body,
+            local: false,
+            ..
+        }) => {
+            let n = format!(
+                "{}.{}",
+                interner.resolve_or_empty(*receiver),
+                interner.resolve_or_empty(*name)
+            );
+            let (sig, b_str) =
+                format_callable_sig_body(arena, interner, params, *ret_ty, *body, mode);
+            vec![("method", n, sig, b_str)]
+        }
+        Some(Decl::Struct {
+            name,
+            fields,
+            local: false,
+            ..
+        }) => {
+            let n = interner.resolve_or_empty(*name).to_owned();
+            let f_str: Vec<String> = fields
+                .iter()
+                .filter_map(|f| match f {
+                    StructField::Typed { name, ty, .. } => Some(format!(
+                        "{}:{}",
+                        interner.resolve_or_empty(*name),
+                        zed_syntax::format::format_type(arena, interner, *ty)
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let sig = f_str.join(",");
+            vec![("struct", n, sig.clone(), sig)]
+        }
+        Some(Decl::TypeAlias {
+            name,
+            ty,
+            local: false,
+            ..
+        }) => {
+            let n = interner.resolve_or_empty(*name).to_owned();
+            let t = zed_syntax::format::format_type(arena, interner, *ty);
+            vec![("type", n, t.clone(), t)]
+        }
+        Some(Decl::Interface {
+            name,
+            members,
+            local: false,
+            ..
+        }) => {
+            let n = interner.resolve_or_empty(*name).to_owned();
+            let m_str: Vec<String> = members
+                .iter()
+                .filter_map(|m| match m {
+                    InterfaceMember::Field { name, ty, .. } => Some(format!(
+                        "{}:{}",
+                        interner.resolve_or_empty(*name),
+                        zed_syntax::format::format_type(arena, interner, *ty)
+                    )),
+                    InterfaceMember::Law { name, .. } => {
+                        Some(format!("law:{}", interner.resolve_or_empty(*name)))
+                    }
+                    InterfaceMember::Import { .. } => None,
+                })
+                .collect();
+            let sig = m_str.join(",");
+            vec![("interface", n, sig.clone(), sig)]
+        }
+        Some(Decl::Bind {
+            targets,
+            ty,
+            value,
+            local: false,
+        }) => {
+            let sig = ty.map_or_else(
+                || "_".to_owned(),
+                |t| zed_syntax::format::format_type(arena, interner, t),
+            );
+            let b_str = zed_syntax::format::format_expr_with_mode(arena, interner, *value, mode);
+            targets
+                .iter()
+                .filter_map(|t| match t {
+                    BindTarget::Name(sym) => Some((
+                        "value",
+                        interner.resolve_or_empty(*sym).to_owned(),
+                        sig.clone(),
+                        b_str.clone(),
+                    )),
+                    BindTarget::Wild => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn format_callable_sig_body(
+    arena: &zed_syntax::ast::AstArena,
+    interner: &Interner,
+    params: &[zed_syntax::ast::Param],
+    ret_ty: Option<zed_syntax::ast::TypeId>,
+    body: zed_syntax::ast::ExprId,
+    mode: SyntaxMode,
+) -> (String, String) {
+    let p_str: Vec<String> = params
+        .iter()
+        .map(|p| match p.ty {
+            Some(t) => zed_syntax::format::format_type(arena, interner, t),
+            None => "_".to_owned(),
+        })
+        .collect();
+    let r_str = match ret_ty {
+        Some(t) => zed_syntax::format::format_type(arena, interner, t),
+        None => "()".to_owned(),
+    };
+    let b_str = zed_syntax::format::format_expr_with_mode(arena, interner, body, mode);
+    (format!("({})->{r_str}", p_str.join(",")), b_str)
 }
 
 fn render_diff_json(

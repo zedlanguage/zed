@@ -20,7 +20,7 @@ use zed_intern::Interner;
 use zed_syntax::ast::{AstArena, DeclId};
 use zed_zir::ZirModule;
 
-use crate::commands::{CliExitCode, RunArgs, write_bytes};
+use crate::commands::{CliExitCode, RunArgs, nonzero_exit_u8, write_bytes};
 use crate::{abi_and_proof, cover_and_ports, doc_commands, lsp_commands, merge_driver};
 
 /// Optional port test-double, replay, and resource-limit flags for `zedc run`.
@@ -213,7 +213,7 @@ fn run_live_mode(
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     if out.cli_entry && out.exit_code != 0 {
-        return (nan, Err(CliExitCode((out.exit_code & 0xff) as u8).into()));
+        return (nan, Err(CliExitCode(nonzero_exit_u8(out.exit_code)).into()));
     }
     let text = if out.suppress_return_print {
         String::new()

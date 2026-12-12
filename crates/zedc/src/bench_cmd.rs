@@ -245,7 +245,7 @@ fn measure_bench_case(
     }
     let pmu_handle = match rt.pmu_open() {
         Ok(h) => Some(h),
-        Err(PmuError::Unavailable) if spec.require_pmu => {
+        Err(_) if spec.require_pmu => {
             return Ok(fail_case(
                 spec,
                 BenchMetric::RetiredInstructions,

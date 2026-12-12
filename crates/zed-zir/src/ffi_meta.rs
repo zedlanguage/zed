@@ -4,8 +4,9 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::Id;
+use zed_ds::{DenseMap, Id};
 use zed_hash::{Digest, Domain, Hasher};
+use zed_intern::{Interner, SymId};
 
 use crate::builder::ModuleBuilder;
 use crate::error::ZirError;
@@ -224,48 +225,90 @@ pub(crate) fn validate_ffi_metadata(module: &ZirModule) -> Result<(), ZirError> 
     Ok(())
 }
 
-/// Mixes FFI import and C export side-tables into `base` (returns `base`
+/// Mixes FFI import and C export side-tables α-invariantly into `base` using
+/// finalized `func_digests` and interner-resolved atom names (returns `base`
 /// unchanged when both tables are empty so pure modules keep identical digests).
 #[must_use]
-pub(crate) fn mix_ffi_digest(base: Digest, module: &ZirModule) -> Digest {
+pub(crate) fn mix_ffi_digest(
+    base: Digest,
+    module: &ZirModule,
+    interner: &Interner,
+    func_digests: &DenseMap<FuncId, Digest>,
+) -> Digest {
     if module.foreign_imports.is_empty() && module.c_exports.is_empty() {
         return base;
     }
     let mut h = Hasher::new(Domain::Zir);
-    h.write_tag(0xA8);
+    h.write_tag(0xA9);
     h.write_digest(base);
-    h.write_u64(module.foreign_imports.len() as u64);
-    for imp in &module.foreign_imports {
-        h.write_u32(imp.func.0);
-        h.write_str(&imp.library);
-        h.write_str(&imp.symbol);
-        h.write_bool(imp.isolated);
-        h.write_bool(imp.commutes_all);
-        h.write_u64(imp.params.len() as u64);
-        for &p in &imp.params {
-            h.write_tag(p.tag());
-        }
-        h.write_u64(imp.param_consumes.len() as u64);
-        for &c in &imp.param_consumes {
-            h.write_bool(c);
-        }
-        h.write_tag(imp.ret.tag());
-        h.write_bool(imp.ret_must_consume);
-        h.write_bool(imp.release_symbol.is_some());
-        if let Some(rel) = &imp.release_symbol {
-            h.write_str(rel);
-        }
-        h.write_u32(imp.lost_atom);
-        h.write_u32(imp.signal_atom);
-        h.write_u32(imp.exit_atom);
-        h.write_u32(imp.none_atom);
+
+    let mut imp_entries: Vec<Digest> = module
+        .foreign_imports
+        .iter()
+        .map(|imp| hash_foreign_import(imp, interner, func_digests))
+        .collect();
+    imp_entries.sort_unstable();
+    h.write_u64(imp_entries.len() as u64);
+    for d in imp_entries {
+        h.write_digest(d);
     }
-    h.write_u64(module.c_exports.len() as u64);
-    for exp in &module.c_exports {
-        h.write_u32(exp.func.0);
-        h.write_str(&exp.c_symbol);
-        h.write_str(&exp.zed_name);
-        h.write_bool(exp.arena_mode);
+
+    let mut exp_entries: Vec<Digest> = module
+        .c_exports
+        .iter()
+        .map(|exp| {
+            let mut eh = Hasher::new(Domain::Zir);
+            eh.write_tag(0x5E);
+            let fd = func_digests.get(exp.func).copied();
+            eh.write_option(fd.as_ref(), |eh, &d| eh.write_digest(d));
+            eh.write_str(&exp.c_symbol);
+            eh.write_str(&exp.zed_name);
+            eh.write_bool(exp.arena_mode);
+            eh.finish()
+        })
+        .collect();
+    exp_entries.sort_unstable();
+    h.write_u64(exp_entries.len() as u64);
+    for d in exp_entries {
+        h.write_digest(d);
+    }
+    h.finish()
+}
+
+fn hash_foreign_import(
+    imp: &ZirForeignImport,
+    interner: &Interner,
+    func_digests: &DenseMap<FuncId, Digest>,
+) -> Digest {
+    let mut h = Hasher::new(Domain::Zir);
+    h.write_tag(0x5D);
+    let fd = func_digests.get(imp.func).copied();
+    h.write_option(fd.as_ref(), |h, &d| h.write_digest(d));
+    h.write_str(&imp.library);
+    h.write_str(&imp.symbol);
+    h.write_bool(imp.isolated);
+    h.write_bool(imp.commutes_all);
+    h.write_u64(imp.params.len() as u64);
+    for &p in &imp.params {
+        h.write_tag(p.tag());
+    }
+    h.write_u64(imp.param_consumes.len() as u64);
+    for &c in &imp.param_consumes {
+        h.write_bool(c);
+    }
+    h.write_tag(imp.ret.tag());
+    h.write_bool(imp.ret_must_consume);
+    h.write_bool(imp.release_symbol.is_some());
+    if let Some(rel) = &imp.release_symbol {
+        h.write_str(rel);
+    }
+    for raw in [imp.lost_atom, imp.signal_atom, imp.exit_atom, imp.none_atom] {
+        if raw == u32::MAX {
+            h.write_bool(false);
+        } else {
+            h.write_bool(true);
+            h.write_str(interner.resolve_or_empty(SymId(raw)));
+        }
     }
     h.finish()
 }

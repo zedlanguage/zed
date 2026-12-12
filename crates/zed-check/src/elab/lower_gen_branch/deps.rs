@@ -310,16 +310,8 @@ fn step_backward_stmt(
         let hit = targets
             .iter()
             .any(|t| matches!(t, BindTarget::Name(s) if needed.contains(s)));
-        if targets_write_primed(mode, targets) {
-            for t in targets {
-                if let BindTarget::Name(s) = *t {
-                    needed.remove(&s);
-                }
-            }
-            add_full_expr_syms(ast, value, needed);
-            return (true, hit, false, true);
-        }
-        if hit {
+        let primed = targets_write_primed(mode, targets);
+        if primed || hit {
             for t in targets {
                 if let BindTarget::Name(s) = *t {
                     needed.remove(&s);
@@ -332,7 +324,7 @@ fn step_backward_stmt(
             needed.extend(syms.iter().copied());
         }
         let ract = rhs_syms.is_some();
-        return (hit || ract, hit, ract, ract);
+        return (primed || hit || ract, hit, ract, primed || ract);
     }
     if let Some(e) = stmt_expr_part(ast, sid) {
         return if let Some(syms) = child_syms.get(&e) {

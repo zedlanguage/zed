@@ -481,3 +481,85 @@ fn pruning_skips_unreachable_overloads_interp_and_ufcs_without_dangling_shims() 
     assert!(rewritten.contains("s' = s + k;") && !rewritten.contains("local k"));
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn external_manifest_grants_canonicalize_capability_aliases() {
+    let mut interner = Interner::new();
+    let app_root = PathBuf::from("/tmp/zed_canon_app");
+    let lz_root = PathBuf::from("/tmp/zed_canon_lz");
+    let app_src = "import libzed.sys.helper.{tag};\nmain() -> int = tag();\n";
+    let lz_src = "tag() -> int = 1;\n";
+    let p_app = zed_syntax::parse_module(FileId(0), app_src, &mut interner);
+    let p_lz = zed_syntax::parse_module(FileId(1), lz_src, &mut interner);
+    let units = vec![
+        LoadedUnit {
+            id: UnitId(0),
+            path: vec!["main".to_owned()],
+            dotted: "main".to_owned(),
+            file_id: FileId(0),
+            disk_path: app_root.join("main.zed"),
+            package_root: app_root,
+            source: app_src.to_owned(),
+            parsed: p_app,
+            export_address: zed_hash::Digest::ZERO,
+            is_dependency: false,
+            is_prelude: false,
+        },
+        LoadedUnit {
+            id: UnitId(1),
+            path: vec![
+                "libzed".to_owned(),
+                "src".to_owned(),
+                "sys".to_owned(),
+                "helper".to_owned(),
+            ],
+            dotted: "libzed.src.sys.helper".to_owned(),
+            file_id: FileId(1),
+            disk_path: lz_root.join("src/sys/helper.zed"),
+            package_root: lz_root.clone(),
+            source: lz_src.to_owned(),
+            parsed: p_lz,
+            export_address: zed_hash::Digest::ZERO,
+            is_dependency: true,
+            is_prelude: false,
+        },
+    ];
+    let dep_m = prefix_external_manifest(
+        LIBZED_PKG_NAME,
+        parse_manifest(FileId(2), "grants = \"src.sys.helper: fs, clock;\";\n").unwrap_or_default(),
+    );
+    let mut dep_manifests = BTreeMap::new();
+    dep_manifests.insert(lz_root, dep_m);
+
+    let root_ok = parse_manifest(
+        FileId(3),
+        "grants = \"libzed.src.sys.helper: port(Files), port(Clock);\";\n",
+    )
+    .unwrap_or_default();
+    assert!(
+        check_external_manifest_grants(
+            UnitId(0),
+            Some(&root_ok),
+            &units,
+            &dep_manifests,
+            &interner
+        )
+        .is_empty(),
+        "canonical port(Files)/port(Clock) grants must satisfy external fs/clock"
+    );
+
+    let root_missing = parse_manifest(
+        FileId(4),
+        "grants = \"libzed.src.sys.helper: port(Files);\";\n",
+    )
+    .unwrap_or_default();
+    let viols = check_external_manifest_grants(
+        UnitId(0),
+        Some(&root_missing),
+        &units,
+        &dep_manifests,
+        &interner,
+    );
+    assert_eq!(viols.len(), 1);
+    assert_eq!(viols[0].capability.to_string(), "clock");
+}

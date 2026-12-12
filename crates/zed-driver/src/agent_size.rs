@@ -14,7 +14,8 @@ use crate::agent_json::JsonWriter;
 use crate::agent_size_chains::{compute_zir_retention_chains, infer_runtime_helper_reasons};
 use crate::diag_bridge::DiagFormat;
 use crate::oracle::MAX_STANDALONE_AOT_BYTES;
-use crate::pipeline::{BuildConfig, CompileConfig, CompiledUnit, compile_source, emit_aot_object};
+use crate::pipeline::{BuildConfig, CompileConfig, CompiledUnit, compile_source};
+use crate::pipeline_aot::emit_aot_object_with_shaken;
 use crate::prelude::PRELUDE_MANGLE_PREFIX;
 use crate::unit_link::compile_workspace_file;
 use crate::workspace_loader::PackageConfig;
@@ -95,11 +96,12 @@ pub(crate) fn size_compiled_unit(
 ) -> Result<SizeReport, DriverError> {
     let mut bcfg = BuildConfig::new("<size-probe>");
     bcfg.emit_dwarf = false;
-    let obj = emit_aot_object(unit, &bcfg)?;
+    let (obj, shaken_opt) = emit_aot_object_with_shaken(unit, &bcfg)?;
     let elf = inspect_elf64(&obj.bytes)?;
     let res = unit.residual().ok_or(DriverError::MissingEntry)?;
-    let chains = compute_zir_retention_chains(&res.residual_module, &unit.interner);
-    let rt_reasons = infer_runtime_helper_reasons(&res.residual_module, &unit.interner, &chains);
+    let eff_mod = shaken_opt.as_ref().unwrap_or(&res.residual_module);
+    let chains = compute_zir_retention_chains(eff_mod, &unit.interner);
+    let rt_reasons = infer_runtime_helper_reasons(eff_mod, &unit.interner, &chains);
 
     let mut items = Vec::new();
     let mut prelude_count = 0usize;
@@ -107,13 +109,7 @@ pub(crate) fn size_compiled_unit(
         if sym.size == 0 && !sym.name.starts_with("zed_") && sym.name != "main" {
             continue;
         }
-        let item = classify_object_sym(
-            &sym.name,
-            sym.size,
-            &res.residual_module,
-            &unit.interner,
-            &chains,
-        );
+        let item = classify_object_sym(&sym.name, sym.size, eff_mod, &unit.interner, &chains);
         if item.category == "prelude_fn" {
             prelude_count += 1;
         }

@@ -270,7 +270,17 @@ fn analyze_and_run_vector_par_cover_ddg_certs_errors_and_promotion() {
     let promoted = run_vector_par_passes(&mut m_pb, &interner, &mut rep).expect("run par_bool");
     assert!(promoted);
 
-    // Without pre-populated DDG, emit_module_ddg_ranks on promoted ParFork hits error `?` branch cleanly.
+    // Without pre-populated DDG, emit_module_ddg_ranks now ranks promoted ParFork cleanly (`D4` fix)!
     let mut m_pb_no_ddg = build_heavy_par_bool_module(&mut interner, ParBoolOp::Or);
-    assert!(run_vector_par_passes(&mut m_pb_no_ddg, &interner, &mut rep).is_err());
+    assert!(
+        run_vector_par_passes(&mut m_pb_no_ddg, &interner, &mut rep).expect("run par_bool no ddg")
+    );
+
+    // Invalid ConstId passes `plan_module_par_forks` and hits `emit_module_ddg_ranks` error `?` branch.
+    let mut m_bad_const = build_mul_module(&mut interner, 2, false);
+    let r0 = m_bad_const.funcs.get(zed_zir::FuncId(0)).expect("f0").body;
+    let nid = m_bad_const.regions.get(r0).expect("r0").nodes[0];
+    m_bad_const.nodes.get_mut(nid).expect("n0").kind =
+        zed_zir::NodeKind::Const(zed_zir::ConstId(999));
+    assert!(run_vector_par_passes(&mut m_bad_const, &interner, &mut rep).is_err());
 }

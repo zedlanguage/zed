@@ -885,5 +885,42 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
     );
 
     let _ = fs::remove_dir_all(&dir);
+    assert_eq!(crate::commands::nonzero_exit_u8(1), 1);
+    assert_eq!(crate::commands::nonzero_exit_u8(42), 42);
+    assert_eq!(crate::commands::nonzero_exit_u8(256), 1);
+    assert_eq!(crate::commands::nonzero_exit_u8(512), 1);
+    assert_eq!(crate::commands::nonzero_exit_u8(-256), 1);
+
+    // Cover `cover_and_ports::audit_zir_ports` when `module.entry` is `None` (exported root BFS).
+    let mut interner = zed_intern::Interner::new();
+    let sp = zed_span::Span::synthetic();
+    let int_f = zed_zir::EdgeFact::typed(zed_zir::ZirType::Int);
+    let mut bm = zed_zir::ModuleBuilder::new();
+    let (f_helper, r_h, _) = bm.begin_function(interner.intern("port_leaf"), &[], false, sp)?;
+    let (_f_exp, r_e, _) = bm.begin_function(interner.intern("api_root"), &[], true, sp)?;
+    let port_sym = interner.intern("Stdout");
+    let (_, c0) = bm.emit_const(r_h, zed_zir::ConstVal::Int(1.into()), int_f.clone(), sp)?;
+    let (_, pc) = bm.emit_port_call(
+        r_h,
+        port_sym,
+        zed_zir::PortOp::Push,
+        &[c0],
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+    bm.set_region_results(r_h, &pc)?;
+    let (_, call_h) = bm.emit_apply(
+        r_e,
+        zed_zir::ApplyTarget::Direct(f_helper),
+        &[],
+        &[int_f],
+        sp,
+    )?;
+    bm.set_region_results(r_e, &call_h)?;
+    let zm = bm.finish();
+    let audit = crate::cover_and_ports::audit_zir_ports(&zm, &interner);
+    assert_eq!(audit.len(), 1);
+    assert!(format!("{audit:?}").contains("Stdout"));
+    assert!(format!("{audit:?}").contains("api_root"));
     Ok(())
 }

@@ -159,7 +159,6 @@ impl ResolvedUnit {
             .iter()
             .map(|(raw, res)| (ExprId(raw), res))
     }
-
     /// Iterates over all type resolutions in deterministic ascending [`TypeId`] order.
     pub fn type_resolutions(&self) -> impl DoubleEndedIterator<Item = (TypeId, &Resolution)> {
         self.tables
@@ -167,7 +166,6 @@ impl ResolvedUnit {
             .iter()
             .map(|(raw, res)| (TypeId(raw), res))
     }
-
     /// Iterates over all pattern resolutions in deterministic ascending [`PatId`] order.
     pub fn pat_resolutions(&self) -> impl DoubleEndedIterator<Item = (PatId, &Resolution)> {
         self.tables
@@ -175,19 +173,23 @@ impl ResolvedUnit {
             .iter()
             .map(|(raw, res)| (PatId(raw), res))
     }
-
+    pub(crate) fn extra_resolutions(&self) -> impl Iterator<Item = &Resolution> {
+        let t = &self.tables;
+        t.call_arg_pun_res
+            .values()
+            .chain(t.record_field_pun_res.values())
+            .chain(t.struct_import_res.values())
+    }
     /// Resolves a documentation/external reference strictly against public exports.
     #[must_use]
     pub fn lookup_public_doc(&self, name: SymId) -> Option<Vec<DefId>> {
         self.exports.lookup_public_doc(name)
     }
-
     /// Returns `true` when resolution emitted at least one error.
     #[must_use]
     pub fn has_errors(&self) -> bool {
         !self.errors.is_empty()
     }
-
     /// Borrows the immutable Scope Graph query view for this resolved unit.
     #[inline]
     #[must_use]

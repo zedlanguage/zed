@@ -20,9 +20,10 @@ struct HopMeta {
     depth: usize,
 }
 
-/// Computes shortest BFS reachability chains from `entry` and exported
-/// functions to every reachable [`FuncId`] in `module` in `O(V + E)` time
-/// and `O(V)` output size (middle-eliding chains deeper than 6 hops).
+/// Computes shortest BFS reachability chains from `entry` (plus explicit C
+/// exports), then any remaining unvisited exported library roots, to every
+/// reachable [`FuncId`] in `module` in `O(V + E)` time and `O(V)` output size
+/// (middle-eliding chains deeper than 6 hops).
 pub(crate) fn compute_zir_retention_chains(
     module: &ZirModule,
     interner: &Interner,
@@ -31,29 +32,49 @@ pub(crate) fn compute_zir_retention_chains(
     let mut meta: BTreeMap<FuncId, HopMeta> = BTreeMap::new();
     let mut queue: VecDeque<(FuncId, HopMeta)> = VecDeque::new();
     if let Some(entry) = module.entry {
+        seed_root(&mut meta, &mut queue, entry, "entry");
+    }
+    for exp in &module.c_exports {
+        seed_root(&mut meta, &mut queue, exp.func, "export");
+    }
+    drain_bfs(&adj, &mut meta, &mut queue);
+    for (fid, fdef) in module.funcs.iter_enumerated() {
+        if fdef.exported && !meta.contains_key(&fid) {
+            seed_root(&mut meta, &mut queue, fid, "export");
+        }
+    }
+    drain_bfs(&adj, &mut meta, &mut queue);
+    let mut chains = BTreeMap::new();
+    for (&fid, &hop) in &meta {
+        chains.insert(fid, format_hop_chain(fid, hop, &meta, module, interner));
+    }
+    chains
+}
+
+fn seed_root(
+    meta: &mut BTreeMap<FuncId, HopMeta>,
+    queue: &mut VecDeque<(FuncId, HopMeta)>,
+    fid: FuncId,
+    root_kind: &'static str,
+) {
+    if let Entry::Vacant(slot) = meta.entry(fid) {
         let root_meta = HopMeta {
-            root: entry,
-            root_kind: "entry",
+            root: fid,
+            root_kind,
             first_hop: None,
             parent: None,
             depth: 0,
         };
-        meta.insert(entry, root_meta);
-        queue.push_back((entry, root_meta));
+        slot.insert(root_meta);
+        queue.push_back((fid, root_meta));
     }
-    for (fid, fdef) in module.funcs.iter_enumerated() {
-        if fdef.exported && !meta.contains_key(&fid) {
-            let root_meta = HopMeta {
-                root: fid,
-                root_kind: "export",
-                first_hop: None,
-                parent: None,
-                depth: 0,
-            };
-            meta.insert(fid, root_meta);
-            queue.push_back((fid, root_meta));
-        }
-    }
+}
+
+fn drain_bfs(
+    adj: &BTreeMap<FuncId, BTreeSet<FuncId>>,
+    meta: &mut BTreeMap<FuncId, HopMeta>,
+    queue: &mut VecDeque<(FuncId, HopMeta)>,
+) {
     while let Some((cur, cur_meta)) = queue.pop_front() {
         for &callee in adj.get(&cur).into_iter().flatten() {
             if let Entry::Vacant(slot) = meta.entry(callee) {
@@ -74,18 +95,34 @@ pub(crate) fn compute_zir_retention_chains(
             }
         }
     }
-    let mut chains = BTreeMap::new();
-    for (&fid, &hop) in &meta {
-        chains.insert(fid, format_hop_chain(fid, hop, &meta, module, interner));
-    }
-    chains
 }
 
 fn build_direct_call_graph(module: &ZirModule) -> BTreeMap<FuncId, BTreeSet<FuncId>> {
+    let mut patch_by_region: BTreeMap<zed_zir::RegionId, Vec<FuncId>> = BTreeMap::new();
+    for spec in module
+        .patch_plans
+        .iter()
+        .filter_map(|p| p.dynamic_delta.as_ref())
+        .chain(
+            module
+                .splice_plans
+                .iter()
+                .filter_map(|p| p.inner.dynamic_delta.as_ref()),
+        )
+    {
+        if let Some(callee) = spec.update_lambda
+            && let Some(def) = module.values.get(spec.delta_src)
+        {
+            patch_by_region.entry(def.region).or_default().push(callee);
+        }
+    }
     let mut adj: BTreeMap<FuncId, BTreeSet<FuncId>> = BTreeMap::new();
     for (fid, fdef) in module.funcs.iter_enumerated() {
         let mut callees = BTreeSet::new();
         for rid in collect_func_regions_iter(module, fdef.body) {
+            if let Some(extra) = patch_by_region.get(&rid) {
+                callees.extend(extra.iter().copied());
+            }
             for node in module
                 .regions
                 .get(rid)

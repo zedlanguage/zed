@@ -330,7 +330,7 @@ fn push_union_members<'a>(
 /// Borrowed structural hash wrapper over [`ZirType`] using an explicit iterative
 /// stack for `O(1)` amortized union-member deduplication without native recursion.
 #[derive(Clone, Copy)]
-struct ZirTypeRef<'a>(&'a ZirType);
+pub(crate) struct ZirTypeRef<'a>(pub(crate) &'a ZirType);
 
 impl PartialEq for ZirTypeRef<'_> {
     fn eq(&self, other: &Self) -> bool {

@@ -166,7 +166,7 @@ pub(super) fn emit_multiple_bare_expressions(
         "first bare (non-assignment) expression in this block",
     )
     .with_note(
-        "a block may contain at most one bare (non-assignment) expression; bind intermediate values with `local`, discard with `_ = ...;`, or remove the redundant expression",
+        "a block may contain at most one bare (non-assignment) expression; bind intermediate values with `name = expr;`, discard with `_ = ...;`, or remove the redundant expression",
     );
     set_primary_label(
         &mut diag,

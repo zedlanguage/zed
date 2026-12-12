@@ -1333,10 +1333,20 @@ fn vector_par_helpers_and_pass_cover_cryptosafe_bilinear_tiers_dag_and_promote()
         let promoted_again = promote_admitted_par_forks(&mut module, &ForkPlanConfig::default())?;
         assert_eq!(promoted_again, 0);
 
-        // Error-path coverage for `vector_par_pass.rs` (`?` arms on lines 208, 230, 235, 247, 251)
-        // and `vector_par_helpers.rs` (`?` arms on lines 248, 306 & OOB cryptosafe func line 36):
+        // Promoted ParFork without pre-populated DDG now succeeds cleanly (`D4` fix);
+        // trigger `analyze_module_vector_par` error path with an actually invalid ConstId.
+        let mut clean_no_ddg = module.clone();
+        clean_no_ddg.ddg_ranks.clear();
+        assert!(
+            analyze_module_vector_par(&clean_no_ddg, &interner, &VectorParConfig::default())
+                .is_ok()
+        );
         let mut bad_ddg_mod = module.clone();
         bad_ddg_mod.ddg_ranks.clear();
+        let bad_r = bad_ddg_mod.funcs.get(FuncId(0)).ok_or("f0")?.body;
+        let bad_n = bad_ddg_mod.regions.get(bad_r).ok_or("r0")?.nodes[0];
+        bad_ddg_mod.nodes.get_mut(bad_n).ok_or("n0")?.kind =
+            zed_zir::NodeKind::Const(zed_zir::ConstId(999));
         assert!(
             analyze_module_vector_par(&bad_ddg_mod, &interner, &VectorParConfig::default())
                 .is_err()
@@ -2004,7 +2014,13 @@ fn wave2_middle_end_par_fork_and_error_paths() -> TestRes {
     )?;
     pb.set_region_results(rid, &[pb_out])?;
     let pb_mod = pb.finish();
-    assert!(optimize_residual(&pb_mod, &interner, MiddleEndLevel::Release).is_err());
+    // Promoted heavy `ParBool` now optimizes cleanly at `Release` (`D4` fix)!
+    assert!(optimize_residual(&pb_mod, &interner, MiddleEndLevel::Release).is_ok());
+    let mut pb_bad = pb_mod;
+    let pb_nid = pb_bad.regions.get(rid).ok_or("rid")?.nodes[0];
+    pb_bad.nodes.get_mut(pb_nid).ok_or("pb_nid")?.kind =
+        zed_zir::NodeKind::Const(zed_zir::ConstId(999));
+    assert!(optimize_residual(&pb_bad, &interner, MiddleEndLevel::Release).is_err());
 
     // Pure arithmetic e-graph rewrite (`x - x -> 0`) sets `needs_rc = true` without
     // triggering reuse/reactive replacement, hitting the final `validate_and_plan_rc(&mut opt)` path.

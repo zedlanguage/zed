@@ -70,8 +70,7 @@ pub(crate) fn rewrite_import_spec(
 /// Locates the external `libzed` package root containing `zed.manifest`.
 #[must_use]
 pub fn discover_libzed_root(package_root: &Path) -> Option<PathBuf> {
-    let env_dir = std::env::var_os("ZED_LIBZED_DIR");
-    discover_libzed_root_with_env(package_root, env_dir.as_deref())
+    discover_libzed_root_with_env(package_root, std::env::var_os("ZED_LIBZED_DIR").as_deref())
 }
 
 pub(crate) fn discover_libzed_root_with_env(
@@ -88,10 +87,7 @@ pub(crate) fn discover_libzed_root_with_env(
             .then(|| fs::canonicalize(&cand).ok())
             .flatten();
     }
-    let mut cur = match fs::canonicalize(package_root) {
-        Ok(p) => p,
-        Err(_) => package_root.to_path_buf(),
-    };
+    let mut cur = fs::canonicalize(package_root).unwrap_or_else(|_| package_root.to_path_buf());
     loop {
         let sib = cur.join(LIBZED_PKG_NAME);
         if sib.join("zed.manifest").is_file() {
@@ -106,8 +102,11 @@ pub(crate) fn discover_libzed_root_with_env(
 /// Resolves a dependency unit path strictly confined within its owning package root.
 #[must_use]
 pub(crate) fn resolve_dep_unit_file(package_root: &Path, dep_segs: &[String]) -> Option<PathBuf> {
-    let env_dir = std::env::var_os("ZED_LIBZED_DIR");
-    resolve_dep_unit_file_with_env(package_root, dep_segs, env_dir.as_deref())
+    resolve_dep_unit_file_with_env(
+        package_root,
+        dep_segs,
+        std::env::var_os("ZED_LIBZED_DIR").as_deref(),
+    )
 }
 
 pub(crate) fn resolve_dep_unit_file_with_env(
@@ -243,10 +242,7 @@ pub(crate) fn check_external_manifest_grants(
         .map_or_else(String::new, |u| u.dotted.clone());
     let mut violations = Vec::new();
     for u in units {
-        if !u.is_dependency
-            || u.is_prelude
-            || u.path.first().map(String::as_str) != Some(LIBZED_PKG_NAME)
-        {
+        if !is_external_libzed_unit(u) || u.is_prelude {
             continue;
         }
         let Some(dep_m) = dep_manifests.get(&u.package_root) else {
@@ -256,21 +252,28 @@ pub(crate) fn check_external_manifest_grants(
         if declared.is_empty() {
             continue;
         }
-        let root_granted = active_root.granted_for_unit(&u.path);
-        let import_span = find_import_span_for_target(units, &u.path, interner);
-        for cap in declared {
-            if !root_granted.contains(&cap) {
-                violations.push(GrantViolation {
-                    unit: u.id,
-                    unit_path: u.dotted.clone(),
-                    suggested_grant_line: active_root.format_grant_addition(&u.dotted, &cap),
-                    capability: cap,
-                    decl_name: u.dotted.clone(),
-                    call_chain: vec![entry_dotted.clone(), u.dotted.clone()],
-                    span: import_span,
-                    denying_package: None,
-                });
-            }
+        let root_granted: BTreeSet<_> = active_root
+            .granted_for_unit(&u.path)
+            .into_iter()
+            .map(|c| c.canonical())
+            .collect();
+        let mut import_span = None;
+        for cap in declared
+            .into_iter()
+            .filter(|c| !root_granted.contains(&c.canonical()))
+        {
+            let span = *import_span
+                .get_or_insert_with(|| find_import_span_for_target(units, &u.path, interner));
+            violations.push(GrantViolation {
+                unit: u.id,
+                unit_path: u.dotted.clone(),
+                suggested_grant_line: active_root.format_grant_addition(&u.dotted, &cap),
+                capability: cap,
+                decl_name: u.dotted.clone(),
+                call_chain: vec![entry_dotted.clone(), u.dotted.clone()],
+                span,
+                denying_package: None,
+            });
         }
     }
     violations
@@ -283,7 +286,7 @@ fn find_import_span_for_target(
 ) -> Span {
     for u in units {
         for spec in extract_all_imports_from_ast(&u.parsed.arena, &u.parsed.top_decls) {
-            let raw: Vec<String> = spec
+            let raw: Vec<_> = spec
                 .path
                 .iter()
                 .map(|&s| interner.resolve_or_empty(s).to_owned())
@@ -364,29 +367,28 @@ fn record_unit_refs(
     };
     for raw in 0..u32::try_from(arena.expr_count()).unwrap_or(u32::MAX) {
         let eid = ExprId(raw);
-        let Some(sp) = arena.expr_span(eid) else {
-            continue;
-        };
-        let pos = sp.start.as_usize();
-        if let Some(r) = ures.expr_resolution(eid) {
-            record(pos, r);
-        }
-        match arena.expr(eid) {
-            Some(Expr::Record(fields)) => {
-                for idx in 0..fields.len() {
-                    if let Some(r) = ures.record_field_pun_resolution(eid, idx) {
-                        record(pos, r);
+        if let Some(sp) = arena.expr_span(eid) {
+            let pos = sp.start.as_usize();
+            if let Some(r) = ures.expr_resolution(eid) {
+                record(pos, r);
+            }
+            match arena.expr(eid) {
+                Some(Expr::Record(fields)) => {
+                    for idx in 0..fields.len() {
+                        if let Some(r) = ures.record_field_pun_resolution(eid, idx) {
+                            record(pos, r);
+                        }
                     }
                 }
-            }
-            Some(Expr::Call { args, .. } | Expr::MethodCall { args, .. }) => {
-                for idx in 0..args.len() {
-                    if let Some(r) = ures.call_arg_pun_resolution(eid, idx) {
-                        record(pos, r);
+                Some(Expr::Call { args, .. } | Expr::MethodCall { args, .. }) => {
+                    for idx in 0..args.len() {
+                        if let Some(r) = ures.call_arg_pun_resolution(eid, idx) {
+                            record(pos, r);
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
     for &did in &unit.parsed.top_decls {
@@ -403,14 +405,15 @@ fn record_unit_refs(
         }
     }
     for raw in 0..u32::try_from(arena.type_count()).unwrap_or(u32::MAX) {
-        let tid = TypeId(raw);
-        if let (Some(sp), Some(r)) = (arena.type_span(tid), ures.type_resolution(tid)) {
+        if let (Some(sp), Some(r)) = (
+            arena.type_span(TypeId(raw)),
+            ures.type_resolution(TypeId(raw)),
+        ) {
             record(sp.start.as_usize(), r);
         }
     }
     for raw in 0..u32::try_from(arena.pat_count()).unwrap_or(u32::MAX) {
-        let pid = PatId(raw);
-        if let (Some(sp), Some(r)) = (arena.pat_span(pid), ures.pat_resolution(pid)) {
+        if let (Some(sp), Some(r)) = (arena.pat_span(PatId(raw)), ures.pat_resolution(PatId(raw))) {
             record(sp.start.as_usize(), r);
         }
     }
@@ -429,22 +432,17 @@ pub(crate) fn compute_reachable_libzed_defs(
     }
     let (mut seeds, mut edges) = (Vec::new(), BTreeMap::<DefId, Vec<DefId>>::new());
     for unit in &ws.units {
-        let Some(ures) = resolved.units.get(unit.id) else {
-            continue;
-        };
-        let spans = if unit.id != ws.entry_unit {
-            prunable_decl_spans(unit, ures)
-        } else {
-            Vec::new()
-        };
-        record_unit_refs(unit, ures, resolved, &spans, &mut seeds, &mut edges);
-    }
-    let (mut reachable, mut q) = (BTreeSet::new(), VecDeque::new());
-    for d in seeds {
-        if reachable.insert(d) {
-            q.push_back(d);
+        if let Some(ures) = resolved.units.get(unit.id) {
+            let spans = if unit.id != ws.entry_unit {
+                prunable_decl_spans(unit, ures)
+            } else {
+                Vec::new()
+            };
+            record_unit_refs(unit, ures, resolved, &spans, &mut seeds, &mut edges);
         }
     }
+    let mut reachable = BTreeSet::new();
+    let mut q: VecDeque<_> = seeds.into_iter().filter(|&d| reachable.insert(d)).collect();
     while let Some(cur) = q.pop_front() {
         for &nxt in edges.get(&cur).into_iter().flatten() {
             if reachable.insert(nxt) {
@@ -463,14 +461,13 @@ pub(crate) fn compute_erased_decl_spans(
     ures: &UnitResolution,
     reachable: Option<&BTreeSet<DefId>>,
 ) -> Vec<(usize, usize)> {
-    let Some(keep) = reachable else {
-        return Vec::new();
-    };
-    prunable_decl_spans(unit, ures)
-        .into_iter()
-        .filter(|&(_, _, def)| !keep.contains(&def))
-        .map(|(s, e, _)| (s, e))
-        .collect()
+    reachable.map_or_else(Vec::new, |keep| {
+        prunable_decl_spans(unit, ures)
+            .into_iter()
+            .filter(|&(_, _, def)| !keep.contains(&def))
+            .map(|(s, e, _)| (s, e))
+            .collect()
+    })
 }
 
 /// Returns `true` if `(s, e)` overlaps or sits strictly inside any sorted erased span.

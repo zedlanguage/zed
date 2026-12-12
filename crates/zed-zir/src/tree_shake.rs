@@ -298,26 +298,25 @@ fn build_extra_callees(module: &ZirModule) -> Result<Vec<Vec<FuncId>>, ZirError>
     }
     let f_count = module.funcs.len();
     let mut by_base = vec![Vec::new(); f_count];
+    let check = |func: FuncId| -> Result<(), ZirError> {
+        if func.index() >= f_count {
+            return Err(ZirError::FuncOutOfBounds {
+                func,
+                count: f_count,
+            });
+        }
+        Ok(())
+    };
     for tv in &module.tier_variants {
-        if tv.base_func.index() >= f_count {
-            return Err(ZirError::FuncOutOfBounds {
-                func: tv.base_func,
-                count: f_count,
-            });
-        }
-        if tv.variant_func.index() >= f_count {
-            return Err(ZirError::FuncOutOfBounds {
-                func: tv.variant_func,
-                count: f_count,
-            });
-        }
+        check(tv.base_func)?;
+        check(tv.variant_func)?;
         by_base[tv.base_func.index()].push(tv.variant_func);
     }
     for site in &module.ad_sites {
-        if !site.lowered
-            && let Some(slot) = by_base.get_mut(site.func.index())
-        {
-            slot.push(site.primal_func);
+        if !site.lowered {
+            check(site.func)?;
+            check(site.primal_func)?;
+            by_base[site.func.index()].push(site.primal_func);
         }
     }
     Ok(by_base)

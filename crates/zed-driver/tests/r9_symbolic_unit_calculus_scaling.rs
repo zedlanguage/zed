@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, black_box, check_scaling,
+    WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_check::{CheckConfig, check_module_source_with_config};
 use zed_intern::Interner;
@@ -132,16 +132,16 @@ fn build_unit_calculus_module(n: usize) -> String {
 
 #[test]
 fn scaling_integral_and_bool_normal_forms_linear() -> TestRes {
-    let rep_int = check_scaling(
+    let rep_int = check_scaling_fresh(
         "r9_sym_integral_poly_32_to_256",
         32,
         5,
         build_poly_sum,
-        |(arena, root, ass)| {
-            let mut a = arena.clone();
-            let res = integral(&mut a, *root, 0, 1, ass, WorkBudget::new(8192));
+        |(mut a, root, ass)| {
+            let res = integral(&mut a, root, 0, 1, &ass, WorkBudget::new(8192));
             assert!(res.is_ok(), "integral failed: {:?}", res.err());
-            black_box(res.map(|r| r.expr.0).unwrap_or(0))
+            let id = res.map(|r| r.expr.0).unwrap_or(0);
+            black_box((a, id))
         },
     )?;
     assert_linear(
@@ -152,17 +152,17 @@ fn scaling_integral_and_bool_normal_forms_linear() -> TestRes {
         PREFERRED_RATIO,
     )?;
 
-    let rep_bool = check_scaling(
+    let rep_bool = check_scaling_fresh(
         "r9_sym_nnf_collect_32_to_256",
         32,
         5,
         build_bool_chain,
-        |(arena, root, ass)| {
-            let mut a = arena.clone();
-            let n = nnf(&mut a, *root, WorkBudget::new(16384)).ok();
-            let c = n.and_then(|r| collect(&mut a, r.expr, ass, WorkBudget::new(16384)).ok());
+        |(mut a, root, ass)| {
+            let n = nnf(&mut a, root, WorkBudget::new(16384)).ok();
+            let c = n.and_then(|r| collect(&mut a, r.expr, &ass, WorkBudget::new(16384)).ok());
             assert!(c.is_some());
-            black_box(c.map(|r| r.expr.0).unwrap_or(0))
+            let id = c.map(|r| r.expr.0).unwrap_or(0);
+            black_box((a, id))
         },
     )?;
     assert_linear(

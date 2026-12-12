@@ -224,6 +224,14 @@ fn emit_region_entry(
     }
 }
 
+fn push_enter(
+    stack: &mut Vec<EmitWork>,
+    rid: RegionId,
+    param_sources: Option<(NodeId, usize, usize)>,
+) {
+    stack.push(EmitWork::EnterRegion { rid, param_sources });
+}
+
 fn push_node_children(
     module: &ZirModule,
     nid: NodeId,
@@ -235,62 +243,49 @@ fn push_node_children(
         return;
     };
     match node.kind {
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. } => {
+            let off = usize::from(matches!(
+                node.kind,
+                NodeKind::Gamma { .. }
+                    | NodeKind::ParFork {
+                        fork_mode: zed_zir::ForkMode::Guarded,
+                        ..
+                    }
+            ));
             for &br in module.gamma_branches(branches).unwrap_or(&[]).iter().rev() {
-                stack.push(EmitWork::EnterRegion {
-                    rid: br,
-                    param_sources: Some((nid, 1, 0)),
-                });
+                push_enter(stack, br, Some((nid, off, 0)));
             }
         }
-        NodeKind::ParBool { branches, .. } => {
-            for &br in module
-                .par_bool_branches(branches)
-                .unwrap_or(&[])
-                .iter()
+        NodeKind::DagSchedule {
+            chunks,
+            schedule_idx,
+            ..
+        } => {
+            for rid in crate::ddg_emit_rec::topo_ordered_dag_chunks(module, chunks, schedule_idx)
+                .into_iter()
                 .rev()
             {
-                stack.push(EmitWork::EnterRegion {
-                    rid: br,
-                    param_sources: Some((nid, 0, 0)),
-                });
+                push_enter(stack, rid, None);
             }
         }
-        NodeKind::Theta { body } => {
-            stack.push(EmitWork::EnterRegion {
-                rid: body,
-                param_sources: Some((nid, 0, 0)),
-            });
-        }
+        NodeKind::Theta { body } => push_enter(stack, body, Some((nid, 0, 0))),
         NodeKind::Lambda {
             body, param_count, ..
-        } => {
-            stack.push(EmitWork::EnterRegion {
-                rid: body,
-                param_sources: Some((nid, 0, param_count as usize)),
-            });
-        }
+        } => push_enter(stack, body, Some((nid, 0, param_count as usize))),
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
         } => {
             if let Some(def_r) = default_arm {
-                stack.push(EmitWork::EnterRegion {
-                    rid: def_r,
-                    param_sources: Some((nid, 0, 1)),
-                });
+                push_enter(stack, def_r, Some((nid, 0, 1)));
             }
             for arm in module.else_arms(arms).unwrap_or(&[]).iter().rev() {
-                stack.push(EmitWork::EnterRegion {
-                    rid: arm.handler,
-                    param_sources: Some((nid, 0, 1)),
-                });
+                push_enter(stack, arm.handler, Some((nid, 0, 1)));
             }
-            stack.push(EmitWork::EnterRegion {
-                rid: body,
-                param_sources: Some((nid, 0, 0)),
-            });
+            push_enter(stack, body, Some((nid, 0, 0)));
         }
         _ => {}
     }
@@ -361,13 +356,13 @@ fn latest_dependency(
         }
     };
     match kind {
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                absorb(br);
-            }
-        }
-        NodeKind::ParBool { branches, .. } => {
-            for &br in module.par_bool_branches(branches).unwrap_or(&[]) {
                 absorb(br);
             }
         }

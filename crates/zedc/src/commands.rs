@@ -80,6 +80,14 @@ impl From<CliOutputMode> for AotOutputMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CliExitCode(pub(crate) u8);
 
+/// Maps a non-zero process/program exit code to a non-zero POSIX `u8` status
+/// (`1..=255`), preventing multiples of `256` from silently truncating to `0`.
+#[inline]
+pub(crate) const fn nonzero_exit_u8(code: i32) -> u8 {
+    let low = (code & 0xff) as u8;
+    if low == 0 { 1 } else { low }
+}
+
 impl std::fmt::Display for CliExitCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "program exited with status {}", self.0)
@@ -418,7 +426,7 @@ pub(super) fn run_wasm(args: &RunArgs<'_>, verify_pins: bool) -> Result<String> 
     )?;
     let status = zed_codegen::wasm::run_wasi(&bytes, args.file, args.cli_args)?;
     if !status.success() {
-        return Err(CliExitCode(status.code().unwrap_or(1) as u8).into());
+        return Err(CliExitCode(nonzero_exit_u8(status.code().unwrap_or(1))).into());
     }
     Ok(String::new())
 }

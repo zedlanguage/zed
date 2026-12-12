@@ -484,4 +484,4 @@ impl crate::builder::ModuleBuilder {
     }
 }
 
-pub(crate) use crate::ir_const::{mix_memoized_digest, remap_func_id_list};
+pub(crate) use crate::ir_const::remap_func_id_list;

@@ -202,7 +202,11 @@ fn scan_func_calls(
 ) {
     work.clear();
     work.push(root);
+    let mut seen: FastHashSet<RegionId> = FastHashSet::default();
     while let Some(rid) = work.pop() {
+        if !seen.insert(rid) {
+            continue;
+        }
         let Some(reg) = module.regions.get(rid) else {
             continue;
         };
@@ -220,13 +224,13 @@ fn scan_func_calls(
                         has_self[src] = true;
                     }
                 }
-                NodeKind::Gamma { branches } => {
+                NodeKind::Gamma { branches }
+                | NodeKind::ParBool { branches, .. }
+                | NodeKind::ParFork { branches, .. }
+                | NodeKind::DagSchedule {
+                    chunks: branches, ..
+                } => {
                     if let Some(brs) = module.gamma_branches(branches) {
-                        work.extend_from_slice(brs);
-                    }
-                }
-                NodeKind::ParBool { branches, .. } => {
-                    if let Some(brs) = module.par_bool_branches(branches) {
                         work.extend_from_slice(brs);
                     }
                 }
@@ -250,6 +254,47 @@ fn scan_func_calls(
             }
         }
     }
+}
+
+/// Returns `DagSchedule` chunk [`RegionId`]s in Kahn topological execution order
+/// so producer chunks are ranked strictly before consumer chunks (`O(C + E)`).
+pub(crate) fn topo_ordered_dag_chunks(
+    module: &ZirModule,
+    chunks: zed_zir::IdSpan,
+    schedule_idx: u32,
+) -> Vec<RegionId> {
+    let raw = module.dag_schedule_chunks(chunks).unwrap_or(&[]);
+    let n = raw.len();
+    if let Some(plan) = module.dag_schedule_plan(schedule_idx)
+        && n > 1
+        && plan.chunks.len() == n
+    {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indeg = vec![0usize; n];
+        for e in &plan.edges {
+            let (u, v) = (e.from_chunk as usize, e.to_chunk as usize);
+            if u < n && v < n && u != v {
+                adj[u].push(v);
+                indeg[v] += 1;
+            }
+        }
+        let mut queue: std::collections::VecDeque<usize> =
+            (0..n).filter(|&i| indeg[i] == 0).collect();
+        let mut out = Vec::with_capacity(n);
+        while let Some(u) = queue.pop_front() {
+            out.push(raw[u]);
+            for &v in &adj[u] {
+                indeg[v] = indeg[v].saturating_sub(1);
+                if indeg[v] == 0 {
+                    queue.push_back(v);
+                }
+            }
+        }
+        if out.len() == n {
+            return out;
+        }
+    }
+    raw.to_vec()
 }
 
 fn resolve_const_u64(module: &ZirModule, vid: ValueId) -> Option<u64> {

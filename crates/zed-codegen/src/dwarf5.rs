@@ -9,7 +9,7 @@ use cranelift_module::FuncId as ClifFuncId;
 use cranelift_object::ObjectProduct;
 use gimli::write::{
     Address, AttributeValue, CommonInformationEntry, DwarfUnit, EndianVec, FileId as DwarfFileId,
-    FrameTable, LineProgram, LineString, Sections, Writer,
+    FrameTable, LineProgram, LineString, Range, RangeList, Sections, Writer,
 };
 use gimli::{Encoding, Format, LineEncoding, LittleEndian, SectionId as GimliSection};
 use object::SectionKind;
@@ -196,10 +196,11 @@ pub fn emit_dwarf5_sections_with_cfi(
     let mut dwarf = init_dwarf_unit(encoding, &dir_clean, &file_clean);
     let root = dwarf.unit.root();
     let (file_map, fallback_dfid) =
-        register_dwarf_files(&mut dwarf, encoding, sources, &file_clean);
+        register_dwarf_files(&mut dwarf, encoding, sources, &dir_clean, &file_clean);
 
     let mut sym_table: Vec<SymbolId> = Vec::with_capacity(funcs.len());
     let mut frame_entries: Vec<(ClifFuncId, usize)> = Vec::with_capacity(funcs.len());
+    let mut cu_ranges: Vec<Range> = Vec::with_capacity(funcs.len());
     let mut summary = DwarfSummary {
         functions: 0,
         line_rows: 0,
@@ -213,6 +214,13 @@ pub fn emit_dwarf5_sections_with_cfi(
         let sym_idx = sym_table.len();
         sym_table.push(product.function_symbol(fdbg.clif_id));
         frame_entries.push((fdbg.clif_id, sym_idx));
+        cu_ranges.push(Range::StartLength {
+            begin: Address::Symbol {
+                symbol: sym_idx,
+                addend: 0,
+            },
+            length: u64::from(fdbg.code_size),
+        });
         emit_subprogram_and_lines(
             &mut dwarf,
             root,
@@ -222,6 +230,19 @@ pub fn emit_dwarf5_sections_with_cfi(
             &file_map,
             fallback_dfid,
             &mut summary,
+        );
+    }
+
+    if !cu_ranges.is_empty() {
+        let range_list_id = dwarf.unit.ranges.add(RangeList(cu_ranges));
+        let root_entry = dwarf.unit.get_mut(root);
+        root_entry.set(
+            gimli::DW_AT_low_pc,
+            AttributeValue::Address(Address::Constant(0)),
+        );
+        root_entry.set(
+            gimli::DW_AT_ranges,
+            AttributeValue::RangeListRef(range_list_id),
         );
     }
 
@@ -261,21 +282,32 @@ fn register_dwarf_files(
     dwarf: &mut DwarfUnit,
     encoding: Encoding,
     sources: Option<&SourceMap>,
+    dir_clean: &str,
     file_clean: &str,
 ) -> (FastHashMap<FileId, DwarfFileId>, DwarfFileId) {
     let mut file_map: FastHashMap<FileId, DwarfFileId> = FastHashMap::default();
-    let default_dir = dwarf.unit.line_program.default_directory();
+    // DWARF5 §6.2.2 initializes the line-program `file` register to `1` on
+    // sequence start/end; adding a secondary relative directory entry ensures
+    // single-file units populate file table Entry 1 alongside Entry 0 so GNU
+    // binutils `addr2line`, `llvm-symbolizer`, and `eu-addr2line` all resolve
+    // cleanly without `bad file number` errors.
+    let entry_dir_bytes: &[u8] = if dir_clean == "." { b"./" } else { b"." };
+    let entry_dir = dwarf.unit.line_program.add_directory(LineString::new(
+        entry_dir_bytes,
+        encoding,
+        &mut dwarf.line_strings,
+    ));
     if let Some(sm) = sources {
         for sf in sm.files() {
             let clean = sanitize_dwarf_str(sf.name(), "<zed>");
             let ls = LineString::new(clean.as_bytes(), encoding, &mut dwarf.line_strings);
-            let dfid = dwarf.unit.line_program.add_file(ls, default_dir, None);
+            let dfid = dwarf.unit.line_program.add_file(ls, entry_dir, None);
             file_map.insert(sf.id(), dfid);
         }
     }
     let fallback_dfid = dwarf.unit.line_program.add_file(
         LineString::new(file_clean.as_bytes(), encoding, &mut dwarf.line_strings),
-        default_dir,
+        entry_dir,
         None,
     );
     (file_map, fallback_dfid)

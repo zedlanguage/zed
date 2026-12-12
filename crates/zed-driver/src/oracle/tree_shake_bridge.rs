@@ -14,6 +14,7 @@ use zed_codegen::{
     AotConfig, AotObject, FuelLimits, JitConfig, JitModule, emit_module_object_with_exit_reclaim,
     emit_module_object_with_fuel_and_exit_reclaim,
 };
+use zed_hash::FastHashSet;
 use zed_stage::{TreeShakeStats, executable_entry_roots, shake_residual_module};
 use zed_syntax::ast::{AstArena, Decl, DeclId};
 use zed_zir::{FuncId, ModuleRcPlan, ZirModule, compute_reachable_funcs};
@@ -35,6 +36,7 @@ pub(crate) fn collect_explicit_export_fids(unit: &CompiledUnit) -> Vec<FuncId> {
     let parsed = &unit.staged.parsed;
     let resolved = &unit.staged.resolved;
     let mut out = Vec::new();
+    let mut seen = FastHashSet::default();
     for &raw_id in &parsed.top_decls {
         if !decl_has_export_annot(&parsed.arena, raw_id, &unit.interner) {
             continue;
@@ -51,7 +53,7 @@ pub(crate) fn collect_explicit_export_fids(unit: &CompiledUnit) -> Vec<FuncId> {
             None => Some(pre_fid),
         };
         if let Some(fid) = mapped
-            && !out.contains(&fid)
+            && seen.insert(fid)
         {
             out.push(fid);
         }
@@ -167,6 +169,19 @@ pub(crate) fn emit_aot_shaken(
     rc_plan: &ModuleRcPlan,
     config: &BuildConfig,
 ) -> Result<AotObject, DriverError> {
+    emit_aot_shaken_with_module(unit, module, rc_plan, config).map(|(obj, _)| obj)
+}
+
+/// Emits a relocatable AOT object for `unit` and also returns the post-shake
+/// [`ZirModule`] when executable tree-shaking compacted `FuncId`s, so callers
+/// like `zedc size` align ELF `zed_fn_K` / `zed_entry_K` symbols with the exact
+/// shaken function table.
+pub(crate) fn emit_aot_shaken_with_module(
+    unit: &CompiledUnit,
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    config: &BuildConfig,
+) -> Result<(AotObject, Option<ZirModule>), DriverError> {
     let shaken = shake_for_executable_lowering(Some(unit), module, true)?;
     let (eff_mod, eff_rc, exec_remap) = match &shaken {
         Some((m, rc, stats)) => (m, rc, Some(stats.func_remap.as_slice())),
@@ -213,7 +228,8 @@ pub(crate) fn emit_aot_shaken(
             config.exit_reclaim,
         )
     };
-    res.map_err(DriverError::from)
+    let obj = res.map_err(DriverError::from)?;
+    Ok((obj, shaken.map(|(m, _, _)| m)))
 }
 
 #[cfg(test)]

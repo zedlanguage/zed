@@ -1068,3 +1068,78 @@ main() -> int = batch_cond(6) + ordered_cond_primed(4) + per_step_private_locals
     );
     Ok(())
 }
+
+#[test]
+fn t11_batched_condtree_nested_primed_in_primed_rhs_4way_parity() -> TestRes {
+    let src = r#"
+nested_primed(k: int) -> int {
+    r = loop i {
+        initial .a = 0;
+        initial .b = 0;
+        while i < 1;
+        if k >= 0 {
+            b' = if k == 0 {
+                a' = 10;
+                100
+            } else {
+                a' = 20;
+                200
+            };
+        };
+    };
+    r.a * 1000 + r.b
+}
+
+main() -> int {
+    nested_primed(0) + nested_primed(1) * 100000 + nested_primed(-1)
+}
+"#;
+    // nested_primed(0) = 10*1000 + 100 = 10100
+    // nested_primed(1) = 20*1000 + 200 = 20200 -> * 100000 = 2020000000
+    // nested_primed(-1) = 0
+    let _ = assert_four_way_dot("batched_condtree_nested_primed", src, "int:2020010100")?;
+    Ok(())
+}
+
+#[test]
+fn t12_condtree_deps_annotated_match_local_fn_and_mixed_branches_4way_parity() -> TestRes {
+    let src = r#"
+deps_branches(mode: int) -> int {
+    r = loop i {
+        initial .a = 0;
+        initial .b = 0;
+        initial .c = 0;
+        while i < 3;
+        if mode == 0 {
+            c' = c + 1;
+        } else {
+            @inline {
+                type LocalVal = int;
+                @pure add_d(v: LocalVal, d: int = 3) -> int = v + d;
+                _unused_fn(v: int) -> int = v * 9;
+                if i == 2 { break; };
+                tmp = match mode {
+                    1 -> { 5 },
+                    _ -> {
+                        a' = add_d(a + i);
+                        10
+                    },
+                };
+                b' = b + tmp;
+            };
+        };
+    };
+    r.a * 100 + r.b + r.c
+}
+
+main() -> int {
+    deps_branches(0) + deps_branches(1) * 1000 + deps_branches(2)
+}
+"#;
+    // mode=0: i=0,1,2 -> c=3, a=0, b=0 -> 3
+    // mode=1: i=0 -> b=5; i=1 -> b=10; i=2 -> break => a=0, b=10, c=0 -> *1000 = 10000
+    // mode=2: i=0 -> a=3, b=10; i=1 -> a=7, b=20; i=2 -> break => 7*100 + 20 = 720
+    // total = 10723
+    let _ = assert_four_way_dot("condtree_deps_annotated_match_local_fn", src, "int:10723")?;
+    Ok(())
+}
