@@ -17,7 +17,7 @@ use crate::infer::CheckInputs;
 
 use super::check::check_jvp_call;
 use super::tangent::{DiffClass, classify_differentiability, tangent_space_type};
-use super::wire::{AdInvokeMode, AdOptions, AdSurfaceKind, AdTarget, E_SYM_FLOAT_LAWS};
+use super::wire::{AdInvokeMode, AdTarget};
 use super::{
     E_AD_ARITY_MISMATCH, E_AD_NON_DIFFERENTIABLE_TYPE, E_AD_TANGENT_MISMATCH, JvpCheckRequest,
 };
@@ -260,17 +260,7 @@ pub(super) fn check_hvp_surface(
             }
         }
     }
-    let hv_ty = match pack_cotangents(&mut env.arena, param_tys, not_diff, may_kink) {
-        Ok(t) => t,
-        Err(e) => {
-            env.push_diag(DiagDoc::error(
-                E_AD_NON_DIFFERENTIABLE_TYPE,
-                span,
-                e.to_string(),
-            ));
-            return None;
-        }
-    };
+    let hv_ty = pack_cotangents(&mut env.arena, param_tys, not_diff, may_kink).ok()?;
     if pos_tys.is_empty() {
         let mut all_p = param_tys.to_vec();
         all_p.extend(t_params);
@@ -293,68 +283,7 @@ pub(super) fn check_hvp_surface(
     None
 }
 
-pub(super) fn check_sym_surface(
-    env: &mut TypeEnv,
-    kind: AdSurfaceKind,
-    param_tys: &[TypeId],
-    ret_ty: TypeId,
-    pos_tys: &[TypeId],
-    opts: &AdOptions,
-    span: Span,
-) -> Option<(AdInvokeMode, TypeId)> {
-    let base_ret = without_atoms(&mut env.arena, ret_ty);
-    let is_float = |t: TypeId| matches!(env.arena.get(t), Some(TypeNode::Float(_)));
-    let has_float = is_float(base_ret) || param_tys.iter().any(|&t| is_float(t));
-    if matches!(kind, AdSurfaceKind::SymSimplify | AdSurfaceKind::SymExpand)
-        && has_float
-        && !opts.use_reals
-    {
-        env.push_diag(DiagDoc::error(
-            E_SYM_FLOAT_LAWS,
-            span,
-            format!(
-                "symbolic `{}` on floating-point carriers requires explicit `laws: #reals` opt-in",
-                kind.name()
-            ),
-        ));
-        return None;
-    }
-    if kind == AdSurfaceKind::SymDiff && opts.axis >= param_tys.len() && !param_tys.is_empty() {
-        env.push_diag(DiagDoc::error(
-            E_AD_ARITY_MISMATCH,
-            span,
-            format!(
-                "symbolic `diff` axis {} out of bounds for {} parameters",
-                opts.axis,
-                param_tys.len()
-            ),
-        ));
-        return None;
-    }
-    if pos_tys.is_empty() {
-        return Some((
-            AdInvokeMode::Curried,
-            env.arena.func(param_tys.iter().copied(), ret_ty),
-        ));
-    }
-    if pos_tys.len() == param_tys.len() {
-        check_arg_slice(env, pos_tys, param_tys, "argument", span)?;
-        return Some((AdInvokeMode::Applied, ret_ty));
-    }
-    env.push_diag(DiagDoc::error(
-        E_AD_ARITY_MISMATCH,
-        span,
-        format!(
-            "`{}` expects 0 or {} value arguments, got {}",
-            kind.name(),
-            param_tys.len(),
-            pos_tys.len()
-        ),
-    ));
-    None
-}
-
-fn check_arg_slice(
+pub(super) fn check_arg_slice(
     env: &mut TypeEnv,
     actual: &[TypeId],
     expected: &[TypeId],

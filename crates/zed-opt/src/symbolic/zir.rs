@@ -162,9 +162,16 @@ fn lift_single_value(
                 .map_or(SymCarrier::Int, |s| s.carrier);
             Ok(arena.var(index, carrier))
         }
-        Some(ValueOrigin::NodeOutput { node, .. }) => {
-            lift_node(module, region, node, assumptions, lifted, arena, math)
-        }
+        Some(ValueOrigin::NodeOutput { node, .. }) => lift_node(
+            module,
+            region,
+            region,
+            node,
+            assumptions,
+            lifted,
+            arena,
+            math,
+        ),
         _ => Err(SymRefusal::UnsupportedZirRegion {
             region,
             reason: "captured outer-region or invalid value handle",
@@ -172,8 +179,13 @@ fn lift_single_value(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "node lifting carries module, root/current regions, assumptions, memo map, arena, and math catalog"
+)]
 fn lift_node(
     module: &ZirModule,
+    root_region: RegionId,
     region: RegionId,
     nid: NodeId,
     assumptions: &mut BinderAssumptions,
@@ -229,6 +241,17 @@ fn lift_node(
         NodeKind::Apply {
             target: ApplyTarget::Direct(fid),
         } => lift_math_apply(nid, fid, inputs, lifted, arena, math),
+        NodeKind::Gamma { branches } => lift_bool_shortcircuit_gamma(
+            module,
+            root_region,
+            nid,
+            branches,
+            inputs,
+            assumptions,
+            lifted,
+            arena,
+            math,
+        ),
         _ => Err(SymRefusal::UnsupportedZirNode {
             node: nid,
             reason: "control/port node outside pure symbolic fragment",
@@ -296,4 +319,179 @@ fn lift_prim_op(
             reason: "primitive op outside symbolic fragment",
         }),
     }
+}
+
+/// Lifts pure short-circuit Boolean `Gamma` nodes (`a && b` = `if a { b } else { false }`,
+/// `a || b` = `if a { true } else { b }`) into `SymNode::And` / `SymNode::Or`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors lift_node context for inspecting Gamma branch sub-regions"
+)]
+fn lift_bool_shortcircuit_gamma(
+    module: &ZirModule,
+    outer_region: RegionId,
+    nid: NodeId,
+    branches_span: zed_zir::IdSpan,
+    inputs: &[ValueId],
+    assumptions: &mut BinderAssumptions,
+    lifted: &FastHashMap<ValueId, SymId>,
+    arena: &mut SymArena,
+    math: &JvpMathCatalog,
+) -> Result<SymId, SymRefusal> {
+    let bad = || SymRefusal::UnsupportedZirNode {
+        node: nid,
+        reason: "control/port node outside pure symbolic fragment",
+    };
+    let Some(branches) = module.gamma_branches(branches_span) else {
+        return Err(bad());
+    };
+    let ([else_rid, then_rid], Some(&pred_vid)) = (branches, inputs.first()) else {
+        return Err(bad());
+    };
+    let Some(&pred_sym) = lifted.get(&pred_vid) else {
+        return Err(bad());
+    };
+    if arena.carrier(pred_sym) != Some(SymCarrier::Bool) {
+        return Err(bad());
+    }
+    let (rhs_rid, is_and) = match (
+        region_const_bool(module, *else_rid),
+        region_const_bool(module, *then_rid),
+    ) {
+        (Some(false), None) => (*then_rid, true),
+        (None, Some(true)) => (*else_rid, false),
+        _ => return Err(bad()),
+    };
+    let rhs = lift_gamma_branch(
+        module,
+        outer_region,
+        rhs_rid,
+        &inputs[1..],
+        assumptions,
+        lifted,
+        arena,
+        math,
+    )?;
+    if arena.carrier(rhs) != Some(SymCarrier::Bool) {
+        return Err(bad());
+    }
+    Ok(if is_and {
+        arena.and(pred_sym, rhs)
+    } else {
+        arena.or(pred_sym, rhs)
+    })
+}
+
+fn region_const_bool(module: &ZirModule, rid: RegionId) -> Option<bool> {
+    let reg = module.regions.get(rid)?;
+    let &[res] = reg.results.as_slice() else {
+        return None;
+    };
+    let vdef = module.values.get(res)?;
+    let ValueOrigin::NodeOutput { node, .. } = vdef.origin else {
+        return None;
+    };
+    let NodeKind::Const(cid) = module.nodes.get(node)?.kind else {
+        return None;
+    };
+    match module.consts.get(cid) {
+        Some(ConstVal::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lifts a Gamma branch region with forwarded parent inputs into SymArena"
+)]
+fn lift_gamma_branch(
+    module: &ZirModule,
+    outer_region: RegionId,
+    branch_rid: RegionId,
+    forwarded_inputs: &[ValueId],
+    assumptions: &mut BinderAssumptions,
+    outer_lifted: &FastHashMap<ValueId, SymId>,
+    arena: &mut SymArena,
+    math: &JvpMathCatalog,
+) -> Result<SymId, SymRefusal> {
+    let reg = module
+        .regions
+        .get(branch_rid)
+        .ok_or(SymRefusal::UnsupportedZirRegion {
+            region: branch_rid,
+            reason: "gamma branch region out of bounds",
+        })?;
+    let &[root] = reg.results.as_slice() else {
+        return Err(SymRefusal::UnsupportedZirRegion {
+            region: branch_rid,
+            reason: "gamma branch must return single boolean value",
+        });
+    };
+    let mut local_lifted = outer_lifted.clone();
+    for (pidx, &pvid) in reg.params.iter().enumerate() {
+        if let Some(&outer_vid) = forwarded_inputs.get(pidx)
+            && let Some(&sym) = outer_lifted.get(&outer_vid)
+        {
+            local_lifted.insert(pvid, sym);
+        }
+    }
+    let mut state: FastHashMap<ValueId, bool> = FastHashMap::default();
+    let mut stack = vec![(root, false)];
+    while let Some((vid, ready)) = stack.pop() {
+        if local_lifted.contains_key(&vid) {
+            continue;
+        }
+        if ready {
+            let sym = match module.values.get(vid).map(|v| v.origin) {
+                Some(ValueOrigin::RegionParam { region: pr, index }) if pr == outer_region => {
+                    let carrier = assumptions
+                        .get(index)
+                        .map_or(SymCarrier::Bool, |s| s.carrier);
+                    arena.var(index, carrier)
+                }
+                Some(ValueOrigin::NodeOutput { node, .. }) => {
+                    let node_reg = module.nodes.get(node).map_or(branch_rid, |n| n.region);
+                    lift_node(
+                        module,
+                        outer_region,
+                        node_reg,
+                        node,
+                        assumptions,
+                        &local_lifted,
+                        arena,
+                        math,
+                    )?
+                }
+                _ => {
+                    return Err(SymRefusal::UnsupportedZirRegion {
+                        region: branch_rid,
+                        reason: "unsupported value in boolean gamma branch",
+                    });
+                }
+            };
+            local_lifted.insert(vid, sym);
+            continue;
+        }
+        if state.insert(vid, true).is_some() {
+            continue;
+        }
+        stack.push((vid, true));
+        if let Some(vdef) = module.values.get(vid)
+            && let ValueOrigin::NodeOutput { node, .. } = vdef.origin
+            && let Some(inps) = module.node_inputs(node)
+        {
+            for &inp in inps.iter().rev() {
+                if !local_lifted.contains_key(&inp) {
+                    stack.push((inp, false));
+                }
+            }
+        }
+    }
+    local_lifted
+        .get(&root)
+        .copied()
+        .ok_or(SymRefusal::UnsupportedZirRegion {
+            region: branch_rid,
+            reason: "missing lifted gamma branch root",
+        })
 }

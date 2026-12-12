@@ -9,10 +9,10 @@ Every Rust source file in the workspace is accounted for in **Section 5** below 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
 | `PARITY_COMPLETE_R8_01` | 2831 | 1010683 | Ported 1-to-1 and post-audit delta-synced in `R8-01` (`zed/selfhost/` 4,307 modules, `libzed/src/`). |
-| `POST_R8_SEALED_PORT_NOW` | 147 | 53261 | Post-`R8-01` sealed subsystems (formatter, reactive, hoist, live-eval/patch, codecs, VFS, taint) mirrored 1-to-1 in `zed/selfhost/` & `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
+| `POST_R8_SEALED_PORT_NOW` | 151 | 54740 | Post-`R8-01` sealed subsystems (formatter, reactive, hoist, live-eval/patch, codecs, VFS, taint, symbolic unit calculus) mirrored 1-to-1 in `zed/selfhost/` & `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `POST_R8_INFLIGHT_PORT_NEXT` | 0 | 0 | Zero remaining in-flight Rust files (`R8-01` 6/6 delta sync 100% complete). |
 | `HOST_ONLY_INFRA` | 17 | 6707 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`; even `zedc` is now 100% mirrored in `zed/selfhost/zedc/`). |
-| **Total Rust Source** | **2995** | **1070651** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
+| **Total Rust Source** | **2999** | **1072130** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
 
 Pure-Zed codebase footprint at `c1652dc27`:
 - Repository `zed/**/*.zed`: **4771 files** (**1413351 LOC**) across `zed/{selfhost,compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/` (`0` files `> 500` LOC).
@@ -24,7 +24,7 @@ Pure-Zed codebase footprint at `c1652dc27`:
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `xtask` | 11 | 4555 | 0 | 0 | 0 | 11 | Host-only Cargo DAG, hygiene, and coverage task runner |
 | `zed-benchkit` | 6 | 2152 | 0 | 0 | 0 | 6 | Host-only Linux perf_event_open PMU scaling harness |
-| `zed-check` | 767 | 285389 | 765 | 2 | 0 | 0 | `zed/selfhost/check/` (1,025 modules), `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
+| `zed-check` | 769 | 286155 | 765 | 4 | 0 | 0 | `zed/selfhost/check/` (1,027 modules), `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
 | `zed-codegen` | 271 | 93321 | 271 | 0 | 0 | 0 | `zed/selfhost/codegen/` (296 modules), `zed/backend/{x64_full,arm64_full,wasm_full,gpu_full}/` |
 | `zed-diag` | 23 | 7646 | 23 | 0 | 0 | 0 | `zed/selfhost/diag/` (30 modules), `libzed/src/text/diag.zed` |
 | `zed-domains` | 69 | 22156 | 69 | 0 | 0 | 0 | `zed/selfhost/domains/` (133 modules) |
@@ -34,7 +34,7 @@ Pure-Zed codebase footprint at `c1652dc27`:
 | `zed-intern` | 12 | 3549 | 12 | 0 | 0 | 0 | `zed/selfhost/intern/` (15 modules), `libzed/src/core/intern.zed` |
 | `zed-kernel` | 66 | 23761 | 66 | 0 | 0 | 0 | `zed/selfhost/kernel/` (121 modules) |
 | `zed-num` | 13 | 3753 | 13 | 0 | 0 | 0 | `zed/selfhost/num/` (21 modules), `libzed/src/math/num.zed` |
-| `zed-opt` | 190 | 64666 | 186 | 4 | 0 | 0 | `zed/selfhost/opt/` (349 modules), `zed/bootstrap_full/compiler/hoist.zed` |
+| `zed-opt` | 192 | 65379 | 186 | 6 | 0 | 0 | `zed/selfhost/opt/` (351 modules), `zed/bootstrap_full/compiler/hoist.zed` |
 | `zed-resolve` | 44 | 17009 | 44 | 0 | 0 | 0 | `zed/selfhost/resolve/` (108 modules) |
 | `zed-rt` | 397 | 135233 | 341 | 56 | 0 | 0 | `zed/selfhost/rt/` (206 modules), `libzed/src/{sys,codec,vfs}/`, `zed/lib/net/tls13.zed` |
 | `zed-span` | 4 | 1069 | 4 | 0 | 0 | 0 | `zed/selfhost/span/` (7 modules) |
@@ -128,6 +128,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-check` | `crates/zed-check/src/ad/wire.rs` | 484 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/ad/wire.zed`, `zed/selfhost/check/ad/wire_types.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/ad/wire_post.rs` | 497 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/ad/wire_post.zed`, `zed/selfhost/check/ad/wire_post_linalg.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/ad/wire_rules.rs` | 440 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/ad/wire_kinks.zed`, `zed/selfhost/check/ad/wire_rules.zed` | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/ad/wire_sym.rs` | 268 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/check/ad/wire_sym.zed` | `R9-04/symbolic-surface-and-unit-calculus` |
 | `zed-check` | `crates/zed-check/src/ad/wire_tests.rs` | 107 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/ad/wire.zed`, `zed/selfhost/check/ad/wire_types.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/algebras.rs` | 55 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/algebras.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/algebras/ast_check.rs` | 442 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/algebras/ast_check.zed` | `R8-01/sealed` |
@@ -463,6 +464,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-check` | `crates/zed-check/src/facet_wire/families.rs` | 126 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/facet_wire/families.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/facet_wire/shapes.rs` | 272 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/facet_wire/shapes.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/facet_wire/units_lower.rs` | 156 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/facet_wire/units_lower.zed` | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/facet_wire/units_lower/ad_units.rs` | 498 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/check/facet_wire/units_lower/ad_units.zed` | `R9-04/symbolic-surface-and-unit-calculus` |
 | `zed-check` | `crates/zed-check/src/facet_wire/units_lower/plan.rs` | 282 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/facet_wire/units_lower/plan.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/facet_wire/units_lower/rewrites.rs` | 152 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/facet_wire/units_lower/rewrites.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/facet_wire/units_lower/sigs.rs` | 339 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/facet_wire/units_lower/sigs.zed` | `R8-01/sealed` |
@@ -1762,6 +1764,8 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-opt` | `crates/zed-opt/src/symbolic/bool_nf.rs` | 395 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/symbolic/bool_clause.zed`, `zed/selfhost/opt/symbolic/bool_nf.zed` | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/symbolic/bool_nnf.rs` | 160 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/symbolic/bool_nnf.zed` | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/symbolic/deriv.rs` | 415 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/symbolic/deriv.zed`, `zed/selfhost/opt/symbolic/deriv_ops.zed` | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/integral.rs` | 232 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/opt/symbolic/integral.zed` | `R9-04/symbolic-surface-and-unit-calculus` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/integral_elem.rs` | 481 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/opt/symbolic/integral_elem.zed` | `R9-04/symbolic-surface-and-unit-calculus` |
 | `zed-opt` | `crates/zed-opt/src/symbolic/poly.rs` | 423 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/symbolic/poly.zed`, `zed/selfhost/opt/symbolic/poly_map.zed` | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/symbolic/poly_expand.rs` | 396 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/symbolic/poly_expand.zed`, `zed/selfhost/opt/symbolic/poly_expand_eval.zed` | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/symbolic/poly_mono.rs` | 161 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/symbolic/poly_mono.zed` | `R8-01/sealed` |

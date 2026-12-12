@@ -141,6 +141,18 @@ pub enum ZirAdKind {
     SymSimplify,
     /// Symbolic polynomial expansion (`expand`).
     SymExpand,
+    /// Symbolic indefinite antiderivative (`integral`).
+    SymIntegral,
+    /// Boolean / bit-word negation normal form (`nnf`).
+    SymNnf,
+    /// Boolean / bit-word algebraic normal form (`anf`).
+    SymAnf,
+    /// Boolean / bit-word disjunctive normal form (`dnf`).
+    SymDnf,
+    /// Boolean / bit-word conjunctive normal form (`cnf`).
+    SymCnf,
+    /// Common-literal factoring (`collect`).
+    SymCollect,
 }
 
 impl ZirAdKind {
@@ -155,6 +167,12 @@ impl ZirAdKind {
             Self::SymDiff => 5,
             Self::SymSimplify => 6,
             Self::SymExpand => 7,
+            Self::SymIntegral => 8,
+            Self::SymNnf => 9,
+            Self::SymAnf => 10,
+            Self::SymDnf => 11,
+            Self::SymCnf => 12,
+            Self::SymCollect => 13,
         }
     }
 }

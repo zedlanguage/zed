@@ -1,0 +1,54 @@
+//! Elementary linear-substitution antiderivative classification (`exp`, `sin`, `cos`, `log`, `1/(a*x+b)`,
+//! `(a*x+b)^n`) and Liouville `#notElementary` witnesses (`design/04-05 §9.2`).
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/integral_elem.rs in pure `SyntaxMode::DotAssign` Zed.
+
+import opt.symbolic.integral.{NoClosedFormReason};
+
+/// Elementary integrand shape matched by the linear-substitution table.
+type ElemShape = #expLinear(int)
+  | #sinLinear(int)
+  | #cosLinear(int)
+  | #logLinear(int)
+  | #invLinear(int)
+  | #powLinear(int, int)
+  | #expNonlinear
+  | #liouvilleQuotient
+  | #other(int);
+
+/// Closed-form symbolic antiderivative tag produced by [classify_elem_integral].
+type ElemAntideriv = #expScaled(int)
+  | #negCosScaled(int)
+  | #sinScaled(int)
+  | #uLogUMinusU(int)
+  | #logScaled(int)
+  | #powScaled(int, int);
+
+/// Classifies an elementary integrand [shape] in target carrier [is_float] (`true` for `f64`/`f32`, `false`
+/// for exact `int`/`rat`), returning its antiderivative tag or fail-closed [NoClosedFormReason].
+///
+/// ## Params
+/// - [shape]: Matched elementary integrand shape.
+/// - [is_float]: `true` for IEEE float carriers (`f64`/`f32`); `false` for `int`/`rat`.
+/// - [is_int]: `true` specifically for `int` carrier exact-divisibility checks.
+///
+/// ## Returns
+/// Antiderivative recipe [ElemAntideriv] or fail-closed [NoClosedFormReason].
+classify_elem_integral(shape: ElemShape, is_float: bool, is_int: bool) -> ElemAntideriv
+  | NoClosedFormReason = match shape {
+  #expLinear(a) -> if is_float then #expScaled(a) else #notInCarrier,
+  #sinLinear(a) -> if is_float then #negCosScaled(a) else #notInCarrier,
+  #cosLinear(a) -> if is_float then #sinScaled(a) else #notInCarrier,
+  #logLinear(a) -> if is_float then #uLogUMinusU(a) else #notInCarrier,
+  #invLinear(a) -> if is_float then #logScaled(a) else #notInCarrier,
+  #powLinear(a, n) -> if n == -1 { if is_float then #logScaled(a) else #notInCarrier } else {
+    next_n = n + 1;
+    denom = a * next_n;
+    if is_int && (next_n < 0 || denom != 1 && denom != -1) { #notInCarrier } else {
+      #powScaled(denom, next_n)
+    }
+  },
+  #expNonlinear -> #notElementary,
+  #liouvilleQuotient -> #notElementary,
+  #other(node_id) -> #outsideFragment(node_id),
+};

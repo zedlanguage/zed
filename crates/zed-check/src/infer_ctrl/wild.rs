@@ -328,6 +328,7 @@ pub(crate) fn bind_targets_inner(
                 env.orders.bind_def_from_expr(def_id, ve);
                 crate::keypath_check::propagate_def_level_names(env, inputs, def_id, ve);
                 crate::persist_store_wire::record_store_bind_row_type(env, inputs, def_id, ve);
+                crate::ad::wire::record_local_fn_binding(env, inputs, def_id, ve);
             }
         }
         return;

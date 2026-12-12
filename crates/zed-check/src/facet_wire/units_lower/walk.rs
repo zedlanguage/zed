@@ -68,11 +68,13 @@ pub(super) enum Node {
     Return,
     Opaque(usize),
     Call(super::walk_call::CallPlan),
+    TupleProj(QuantityType),
 }
 
 pub(super) enum Step {
     Enter(ExprId),
     Build(ExprId, Node),
+    PushLit(ExprId, QuantityType),
     /// Binds the value on top of the stack to a block statement.
     Bind {
         def: Option<DefId>,
@@ -105,6 +107,8 @@ pub(super) struct Walker<'s, 'a> {
     pub(super) sh: &'s mut Shared<'a>,
     /// Definitions bound in the IR scope, with their IR names.
     pub(super) known: FastHashMap<DefId, SymId>,
+    /// Local variables bound to tuple-returning AD calls (`g = gradient(f, x, y)`).
+    pub(super) tuple_defs: FastHashMap<DefId, Vec<Option<QuantityType>>>,
     /// Expected result of the checked function (`None` = not checked).
     pub(super) ret: Option<QuantityType>,
     pub(super) lambda_depth: u32,
@@ -125,6 +129,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         Self {
             sh,
             known,
+            tuple_defs: FastHashMap::default(),
             ret,
             lambda_depth: 0,
             arena: UnitArena::new(),
@@ -142,6 +147,9 @@ impl<'s, 'a> Walker<'s, 'a> {
             match step {
                 Step::Enter(e) => self.enter(e),
                 Step::Build(e, node) => self.build(e, node),
+                Step::PushLit(e, q) => {
+                    self.push(e, UnitExpr::Lit(q), false);
+                }
                 Step::Bind {
                     def,
                     declared,
@@ -275,6 +283,11 @@ impl<'s, 'a> Walker<'s, 'a> {
                     self.enter_opaque(e);
                 }
             }
+            Some(Expr::Field { .. } | Expr::Index { .. }) => {
+                if !self.enter_tuple_proj(e) {
+                    self.enter_opaque(e);
+                }
+            }
             Some(Expr::Lambda { .. }) => {
                 self.work.push(Step::Lambda(false));
                 self.enter_opaque(e);
@@ -380,7 +393,30 @@ impl<'s, 'a> Walker<'s, 'a> {
             }
             return;
         }
+        if ty.is_none()
+            && targets.len() > 1
+            && let Some(ts) = self.expr_tuple_units(value)
+            && ts.len() == targets.len()
+        {
+            steps.extend([Step::Enter(value), hole(span)]);
+            for (t, elem_q) in targets.iter().zip(ts) {
+                if let (Some(def), Some(q)) = (self.sh.target_def(t, span), elem_q) {
+                    steps.extend([
+                        Step::PushLit(value, q),
+                        Step::Bind {
+                            def: Some(def),
+                            declared: None,
+                            span,
+                        },
+                    ]);
+                }
+            }
+            return;
+        }
         let (def, declared) = self.sh.local_binding(targets, ty, span);
+        if let (Some(d), Some(ts)) = (def, self.expr_tuple_units(value)) {
+            self.tuple_defs.insert(d, ts);
+        }
         steps.extend([
             Step::Enter(value),
             Step::Bind {
@@ -417,6 +453,7 @@ fn bin_kind(op: BinOp) -> Option<Result<BinaryUnitOp, CmpKind>> {
         BinOp::Mul => Ok(BinaryUnitOp::Mul),
         BinOp::Div => Ok(BinaryUnitOp::Div),
         BinOp::IntDiv => Ok(BinaryUnitOp::IntDiv),
+        BinOp::Pow => Ok(BinaryUnitOp::Pow),
         BinOp::Eq => Err(CmpKind::Eq),
         BinOp::Ne => Err(CmpKind::Ne),
         BinOp::Lt => Err(CmpKind::Lt),

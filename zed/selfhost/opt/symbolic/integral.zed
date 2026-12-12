@@ -1,0 +1,99 @@
+//! Self-certified symbolic antiderivatives (`integral`, `design/04-05 §9.2`).
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/integral.rs in pure `SyntaxMode::DotAssign` Zed, computing exact
+//! polynomial antiderivatives via `Poly` in $O(T \log T)$ time, delegating elementary linear-substitution
+//! terms (`exp`, `sin`, `cos`, `log`, `1/(a*x+b)`, `(a*x+b)^n`) to `opt.symbolic.integral_elem`, certifying
+//! `derivative(F) == p`, and failing closed with `#noClosedForm(why: ...)` when unclosed.
+
+/// Normative refusal reason carried inside `#noClosedForm(why: ...)` (`design/04-05 §9.2`).
+type NoClosedFormReason = #notInCarrier | #notElementary | #outsideFragment(int);
+
+/// Canonical Zed failure-reason atom spelling for a [NoClosedFormReason].
+///
+/// ## Params
+/// - [reason]: Closed-form refusal tag.
+///
+/// ## Returns
+/// Canonical failure atom string (`"#notInCarrier"`, `"#notElementary"`, or `"#outsideFragment"`).
+no_closed_form_atom(reason: NoClosedFormReason) -> Utf8String = match reason {
+  #notInCarrier -> "#notInCarrier",
+  #notElementary -> "#notElementary",
+  #outsideFragment(_) -> "#outsideFragment",
+};
+
+/// Result of a polynomial term antiderivative step (`coeff / (exp + 1)` with exponent `exp + 1`).
+struct PolyTermIntegral {
+  /// New exponent of the integration variable (`exp + 1`).
+  new_exp: int,
+  /// Numerator of the integrated rational coefficient.
+  coeff_num: int,
+  /// Positive denominator of the integrated rational coefficient (`den * (exp + 1)`).
+  coeff_den: int,
+}
+
+/// Integrates one polynomial term `(coeff_num / coeff_den) * x^exp` with respect to `x`.
+///
+/// Fails closed with `#notInCarrier` when [is_int_carrier] is `true` and `(exp + 1)` does not divide
+/// `coeff_num` evenly (`design/04-05 §9.2`).
+///
+/// ## Params
+/// - [coeff_num]: Rational numerator of the term coefficient.
+/// - [coeff_den]: Positive rational denominator of the term coefficient (`1` for integers).
+/// - [var_exp]: Non-negative exponent of the integration variable.
+/// - [is_int_carrier]: `true` when the target carrier is exact `int`.
+///
+/// ## Returns
+/// Integrated [PolyTermIntegral] or `#notInCarrier`.
+integrate_poly_term(coeff_num: int, coeff_den: int, var_exp: int, is_int_carrier: bool) -> PolyTermIntegral
+  | NoClosedFormReason {
+  new_exp = var_exp + 1;
+  raw_den = coeff_den * new_exp;
+  if is_int_carrier {
+    rem = coeff_num mod raw_den else #divByZero -> 1;
+    if rem != 0 {
+      return #notInCarrier;
+    };
+    q = coeff_num div raw_den else #divByZero -> 0;
+    PolyTermIntegral(new_exp:, coeff_num: q, coeff_den: 1)
+  } else { PolyTermIntegral(new_exp:, coeff_num:, coeff_den: raw_den) }
+}
+
+/// Integrates all polynomial terms in a single $O(T)$ pass, preserving sorted grlex order and failing closed
+/// on the first `#notInCarrier` term.
+///
+/// ## Params
+/// - [terms]: Parallel arrays `(coeff_num, coeff_den, var_exp)` of polynomial terms.
+/// - [is_int_carrier]: `true` when the target carrier is exact `int`.
+///
+/// ## Returns
+/// Integrated term list or `#notInCarrier`.
+integrate_poly_terms(terms: [(int, int, int)], is_int_carrier: bool) -> [PolyTermIntegral]
+  | NoClosedFormReason {
+  out = loop i {
+    initial acc: [PolyTermIntegral] = [];
+    initial fail: int = 0;
+    while i < terms.len;
+    (cn, cd, ve) = terms[i] else #outOfBounds -> (0, 1, 0);
+    step = integrate_poly_term(cn, cd, ve, is_int_carrier);
+    match step {
+      #notInCarrier -> {
+        fail' = 1;
+        break;
+      },
+      #notElementary -> {
+        fail' = 1;
+        break;
+      },
+      #outsideFragment(_) -> {
+        fail' = 1;
+        break;
+      },
+      t -> {
+        acc' = acc.push(t);
+      },
+    };
+    (acc', fail')
+  };
+  (acc_res, failed) = out;
+  if failed != 0 { #notInCarrier } else { acc_res }
+}

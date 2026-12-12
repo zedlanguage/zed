@@ -50,6 +50,7 @@ pub(super) fn declared(numeric: NumericKind, g: GradedUnit) -> QuantityType {
 
 /// A function or method with at least one unit-annotated numeric parameter
 /// or result.
+#[derive(Clone)]
 pub(super) struct UnitCallee {
     /// Name of its signature in the checker context.
     pub(super) sym: SymId,
@@ -62,6 +63,8 @@ pub(super) struct UnitCallee {
     pub(super) param_q: Vec<QuantityType>,
     /// Declared result quantity, if the result is unit-annotated.
     pub(super) ret: Option<QuantityType>,
+    /// Per-element tuple return quantities for multi-output AD operators (`gradient`, `jvp`, `vjp`, `hvp`).
+    pub(super) tuple_ret: Option<Vec<Option<QuantityType>>>,
 }
 
 /// One function or method body to check.
@@ -81,6 +84,8 @@ pub(super) struct Shared<'a> {
     pub(super) binders: FastHashMap<(SymId, Span), DefId>,
     pub(super) values: FastHashMap<DefId, QuantityType>,
     pub(super) callees: FastHashMap<DefId, UnitCallee>,
+    pub(super) ad_expr_callees: FastHashMap<ExprId, UnitCallee>,
+    pub(super) fn_bodies: FastHashMap<DefId, (ExprId, Vec<(DefId, QuantityType)>)>,
     pub(super) def_syms: FastHashMap<DefId, SymId>,
     /// Name of discarded `Let` bindings; never read.
     pub(super) hole_sym: SymId,
@@ -154,7 +159,7 @@ pub(super) fn facet_texts(
     out
 }
 
-fn grade(
+pub(super) fn grade(
     env: &mut UnitCheckEnv,
     interner: &mut Interner,
     (units, assumed): (Option<String>, Option<String>),
@@ -270,6 +275,9 @@ pub(super) fn register_fn(
     );
     valid &= g.is_some();
     out.ret = ret_numeric.zip(g.flatten()).map(|(n, g)| declared(n, g));
+    if let Some(def) = fn_def {
+        sh.fn_bodies.insert(def, (body, out.params.clone()));
+    }
     let has_units = !sig_params.is_empty() || out.ret.is_some();
     if let Some(def) = fn_def.filter(|_| valid && has_units) {
         let callee = UnitCallee {
@@ -279,6 +287,7 @@ pub(super) fn register_fn(
             slot_sig,
             param_q: sig_params,
             ret: out.ret.clone(),
+            tuple_ret: None,
         };
         sh.callees.insert(def, callee);
     }

@@ -1,0 +1,86 @@
+//! Symbolic algebra surface typing rules (`diff`/`derivative`, `integral`, `simplify`, `expand`, `nnf`,
+//! `anf`, `dnf`, `cnf`, `collect`) and local callable binding tracking (`design/04-05 §9.1–§9.2`).
+//!
+//! Mirrors: crates/zed-check/src/ad/wire_sym.rs in pure `SyntaxMode::DotAssign` Zed.
+
+/// Surface symbolic algebra operator kind recognized by the checker.
+type SymSurfaceOp = #symDiff
+  | #symIntegral
+  | #symSimplify
+  | #symExpand
+  | #symNnf
+  | #symAnf
+  | #symDnf
+  | #symCnf
+  | #symCollect;
+
+/// Canonical surface operator name for diagnostics.
+///
+/// ## Params
+/// - [op]: Symbolic operator variant.
+///
+/// ## Returns
+/// Canonical surface identifier string.
+sym_surface_op_name(op: SymSurfaceOp) -> Utf8String = match op {
+  #symDiff -> "diff",
+  #symIntegral -> "integral",
+  #symSimplify -> "simplify",
+  #symExpand -> "expand",
+  #symNnf -> "nnf",
+  #symAnf -> "anf",
+  #symDnf -> "dnf",
+  #symCnf -> "cnf",
+  #symCollect -> "collect",
+};
+
+/// Arity & carrier check verdict for a surface `integral` or Boolean normal-form call.
+type SymCheckVerdict = #curried | #applied | #errArity | #errCarrier | #errFloatLaws;
+
+/// Validates arity and carrier rules for surface `integral(f)` / `integral(f, x, c)`.
+///
+/// Enforces single-parameter numeric callee (`param_count == 1`), scalar numeric parameter/return carriers,
+/// and 0 (curried) or 2 (`x, c` applied) value arguments (`design/04-05 §9.2`).
+///
+/// ## Params
+/// - [param_count]: Number of parameters on the target function/lambda.
+/// - [pos_arg_count]: Number of extra positional value arguments supplied at the call site.
+/// - [param_is_num]: `true` when parameter 0 has scalar numeric carrier (`int`/`rat`/`f64`/`f32`).
+/// - [ret_is_num]: `true` when the return type has scalar numeric carrier.
+///
+/// ## Returns
+/// [SymCheckVerdict] indicating `#curried`, `#applied`, or a fail-closed error tag.
+check_integral_arity_and_carrier(
+  param_count: int,
+  pos_arg_count: int,
+  param_is_num: bool,
+  ret_is_num: bool,
+) -> SymCheckVerdict {
+  if param_count != 1 {
+    return #errArity;
+  };
+  if !param_is_num || !ret_is_num {
+    return #errCarrier;
+  };
+  if pos_arg_count == 0 { #curried } else if pos_arg_count == 2 { #applied } else { #errArity }
+}
+
+/// Validates arity and carrier rules for surface Boolean / bit-word operators (`nnf`, `anf`, `dnf`, `cnf`,
+/// `collect`).
+///
+/// ## Params
+/// - [param_count]: Number of parameters on the target function/lambda.
+/// - [pos_arg_count]: Number of extra positional value arguments supplied at the call site.
+/// - [ret_is_bool_or_int]: `true` when the return carrier is `bool` or bit-word `int`.
+///
+/// ## Returns
+/// [SymCheckVerdict] indicating `#curried`, `#applied`, or a fail-closed error tag.
+check_bool_sym_arity_and_carrier(
+  param_count: int,
+  pos_arg_count: int,
+  ret_is_bool_or_int: bool,
+) -> SymCheckVerdict {
+  if !ret_is_bool_or_int {
+    return #errCarrier;
+  };
+  if pos_arg_count == 0 { #curried } else if pos_arg_count == param_count { #applied } else { #errArity }
+}

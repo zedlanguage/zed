@@ -33,6 +33,9 @@ pub mod bool_nf;
 mod bool_nnf;
 /// Iterative DAG-memoized symbolic differentiation (`derivative`).
 pub mod deriv;
+/// Self-certified symbolic antiderivatives (`integral`, `§9.2`).
+pub mod integral;
+mod integral_elem;
 /// Exact sparse multivariate polynomials in graded lexicographic positional order.
 pub mod poly;
 mod poly_expand;
@@ -53,6 +56,7 @@ pub use bool_anf::{anf, collect};
 pub use bool_nf::{cnf, dnf};
 pub use bool_nnf::nnf;
 pub use deriv::derivative;
+pub use integral::{NoClosedFormReason, integral};
 pub use poly::Poly;
 pub use poly_expand::expand;
 pub use poly_mono::Monomial;
@@ -268,6 +272,12 @@ pub enum SymRewriteRule {
     BoolCnf,
     /// Greedy common-literal factoring (`collect`).
     BoolCollect,
+    /// Polynomial term-wise antiderivative (`integral`).
+    IntegralPoly,
+    /// Elementary linear-substitution antiderivative (`integral`).
+    IntegralElementary,
+    /// Integration constant addition (`F(x) + c`).
+    IntegralConstAdd,
 }
 
 /// One atomic proof-carrying symbolic rewrite step (`§9.1` Rule 1).
@@ -380,4 +390,10 @@ pub enum SymRefusal {
     /// Underlying ZIR builder/validator error.
     #[error("invalid ZIR module: {0}")]
     InvalidZir(#[from] zed_zir::ZirError),
+    /// Symbolic integration failed closed with `#noClosedForm(why: reason)` (`§9.2`).
+    #[error("#noClosedForm(why: {reason})")]
+    NoClosedForm {
+        /// Normative refusal reason (`#notInCarrier`, `#notElementary`, `#outsideFragment`).
+        reason: NoClosedFormReason,
+    },
 }

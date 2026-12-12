@@ -382,6 +382,22 @@ h = hvp(loss);  // (w: [f64], v: [f64]) -> v.map(y -> y + y)
 
 **Non-differentiable kinks and ties (normative):** Comparisons and piecewise operations (`abs`, `min`, `max`, `floor`, integer casts) differentiate along the taken branch on every open neighborhood where that branch is invariant. Exactly at a kink or tie of differentiated values, the derivative returns `#notDifferentiable(at: site)` rather than silently picking an arbitrary one-sided subgradient.
 
+### 9.4 Unified Functorial Dimensional-Unit Propagation
+
+Because physical units form a multiplicative abelian group over the SI base dimensions — with affine point scales such as `degC` stripping to their linear difference scale $\Delta(\mathrm{degC}) = \mathrm{K}$ under differentiation and integration, and logarithmic scales such as `log10(W)` failing closed (`E_AD_UNIT_MISMATCH`) — every algebraic and calculus operator propagates units functorially from primal parameter units $(U_0, \dots, U_{m-1})$ and primal output unit $U_y$:
+
+| Operator | Derived Signature & Unit Law | Physical Example |
+|---|---|---|
+| `simplify`, `expand`, `collect` | $(U_0, \dots) \to U_y$ (unit-preserving) | `(x + 0 m) * 1` preserves `m` |
+| `derivative` / `diff` (axis $k$) | $(U_0, \dots) \to \Delta(U_y) \cdot \Delta(U_k)^{-1}$ | $d(\text{m})/d(\text{s}) \mapsto \text{m/s}$; 2nd deriv $\mapsto \text{m/s}^2$; $d(\text{degC})/d(\text{s}) \mapsto \text{K/s}$ |
+| `integral` | $(U_0,\, c:\,\Delta(U_y) \cdot \Delta(U_0)) \to \Delta(U_y) \cdot \Delta(U_0)$ | $\int (\text{m/s})\,d\text{s} \mapsto \text{m}$ (constrains $c : \text{m}$) |
+| `gradient` / `grad` | $(U_0, \dots) \to (\Delta(U_y) \cdot \Delta(U_0)^{-1}, \dots, \Delta(U_y) \cdot \Delta(U_{m-1})^{-1})$ | $\nabla E(x:\text{m}, t:\text{s}) \mapsto (\text{N}, \text{W})$ (heterogeneous per-axis tuple) |
+| `jvp` | $(U_0, \dots, \Delta(U_0), \dots) \to (U_y, \Delta(U_y))$ | Primal in $\text{m}$, tangent $df(x)\cdot v$ in $\text{m}$ |
+| `vjp` | $(U_0, \dots, u: U_u) \to (U_y, U_u \cdot \Delta(U_y) \cdot \Delta(U_0)^{-1}, \dots)$ | Chain-rule cancellation $(U_L/U_y)\cdot(U_y/U_i) = U_L/U_i$ |
+| `hvp` | $(U_0, \dots, \Delta(U_0), \dots) \to (\Delta(U_y) \cdot \Delta(U_0)^{-1}, \dots)$ | Same heterogeneous per-axis unit tuple as `gradient` |
+
+Derived callables preserve lossless input rescaling (e.g., calling `vel(3000.0 with units("ms"))` rescales `ms` to `s` before evaluation), runtime `::units` queries, `.to(...)` conversions, and higher-order chains (`pos -> derivative -> vel -> derivative -> acc`, `integral(vel) -> pos`).
+
 ---
 
 ## 10. Hardware Target Matrix and Phased Layer Mapping (`R6`–`R9`)

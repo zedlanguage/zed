@@ -237,6 +237,12 @@ const fn surface_to_zir_ad_kind(kind: AdSurfaceKind) -> ZirAdKind {
         AdSurfaceKind::SymDiff => ZirAdKind::SymDiff,
         AdSurfaceKind::SymSimplify => ZirAdKind::SymSimplify,
         AdSurfaceKind::SymExpand => ZirAdKind::SymExpand,
+        AdSurfaceKind::SymIntegral => ZirAdKind::SymIntegral,
+        AdSurfaceKind::SymNnf => ZirAdKind::SymNnf,
+        AdSurfaceKind::SymAnf => ZirAdKind::SymAnf,
+        AdSurfaceKind::SymDnf => ZirAdKind::SymDnf,
+        AdSurfaceKind::SymCnf => ZirAdKind::SymCnf,
+        AdSurfaceKind::SymCollect => ZirAdKind::SymCollect,
     }
 }
 

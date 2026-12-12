@@ -6,7 +6,9 @@
 use zed_resolve::{DefId, Resolution};
 use zed_syntax::ast::{CallArg, Expr, ExprId};
 
+use super::sigs::UnitCallee;
 use super::walk::{Node, Site, V, Walker};
+use crate::ad::wire::AdInvokeMode;
 use crate::elab::lower_unit_rw::is_builtin_to;
 use crate::elab::{ArgSource, match_call_args};
 use crate::unit_check::{QuantityType, UnitExpr, UnitExprId, extract_single_str_arg};
@@ -42,6 +44,16 @@ impl Walker<'_, '_> {
                 self.enter_unit_call(e, def, Some(*receiver), args)
             }
             Some(Expr::Call { callee, args }) => {
+                if let Some(plan) = self.sh.typed.linalg_ad.ad_calls.get(&e)
+                    && plan.mode == AdInvokeMode::Applied
+                    && let Some(c) = self.sh.ad_expr_callees.get(&e).cloned()
+                {
+                    return self.enter_positional_callee(e, &c, &plan.arg_exprs);
+                }
+                if let Some(c) = self.sh.ad_expr_callees.get(callee).cloned() {
+                    let arg_exprs: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
+                    return self.enter_positional_callee(e, &c, &arg_exprs);
+                }
                 let def = self.callee_def(e, *callee);
                 self.enter_unit_call(e, def, None, args)
             }
@@ -65,9 +77,13 @@ impl Walker<'_, '_> {
         receiver: Option<ExprId>,
         args: &[CallArg],
     ) -> bool {
-        let Some(c) = def.and_then(|d| self.sh.callees.get(&d)) else {
+        let Some(c) = def.and_then(|d| self.sh.callees.get(&d)).cloned() else {
             return false;
         };
+        if c.params.is_empty() && !c.is_method && !c.slot_sig.is_empty() {
+            let arg_exprs: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
+            return self.enter_positional_callee(e, &c, &arg_exprs);
+        }
         let slots = match_call_args(&c.params, c.is_method, receiver, args);
         if slots.len() != c.slot_sig.len() {
             return false;
@@ -87,10 +103,98 @@ impl Walker<'_, '_> {
             sym: c.sym,
             kids: kids.len(),
             args: plan_args,
+            params: c.param_q,
+            ret_units: c.ret.is_some(),
+        };
+        self.build_children(e, Node::Call(plan), &kids);
+        true
+    }
+
+    fn enter_positional_callee(&mut self, e: ExprId, c: &UnitCallee, arg_exprs: &[ExprId]) -> bool {
+        if arg_exprs.len() != c.slot_sig.len() {
+            return false;
+        }
+        let mut kids = Vec::with_capacity(arg_exprs.len());
+        let mut plan_args = vec![None; c.param_q.len()];
+        for (&x, sig) in arg_exprs.iter().zip(&c.slot_sig) {
+            if let Some(k) = *sig {
+                plan_args[k] = Some((x, kids.len()));
+            }
+            kids.push(x);
+        }
+        let plan = CallPlan {
+            sym: c.sym,
+            kids: kids.len(),
+            args: plan_args,
             params: c.param_q.clone(),
             ret_units: c.ret.is_some(),
         };
         self.build_children(e, Node::Call(plan), &kids);
+        true
+    }
+
+    /// Resolves known per-element tuple units produced by an expression (such as
+    /// `gradient(f, x, y)`, `jvp(f, x, dx)`, `vjp(f, x, u)`, `hvp(f, x, v)`, or a
+    /// local variable bound to one).
+    pub(super) fn expr_tuple_units(&self, e: ExprId) -> Option<Vec<Option<QuantityType>>> {
+        if let Some(plan) = self.sh.typed.linalg_ad.ad_calls.get(&e)
+            && plan.mode == AdInvokeMode::Applied
+            && let Some(c) = self.sh.ad_expr_callees.get(&e)
+        {
+            return c.tuple_ret.clone();
+        }
+        match self.sh.ast.expr(e) {
+            Some(Expr::Call { callee, .. }) => {
+                if let Some(c) = self.sh.ad_expr_callees.get(callee) {
+                    return c.tuple_ret.clone();
+                }
+                let def = self.callee_def(e, *callee)?;
+                self.sh.callees.get(&def)?.tuple_ret.clone()
+            }
+            Some(Expr::Name(_)) => {
+                let Some(Resolution::Single(d)) = self.sh.resolved.expr_resolution(e) else {
+                    return None;
+                };
+                self.tuple_defs.get(d).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    /// Enters a tuple index projection `base[0]` or `base.0` when `base` has known
+    /// per-element tuple units.
+    pub(super) fn enter_tuple_proj(&mut self, e: ExprId) -> bool {
+        let (base, idx) = match self.sh.ast.expr(e) {
+            Some(Expr::Field { receiver, field }) => (
+                *receiver,
+                self.sh
+                    .interner
+                    .resolve(*field)
+                    .and_then(|s| s.parse::<usize>().ok()),
+            ),
+            Some(Expr::Index { receiver, index }) => (
+                *receiver,
+                match self.sh.ast.expr(*index) {
+                    Some(Expr::Int(s)) => self
+                        .sh
+                        .interner
+                        .resolve(*s)
+                        .and_then(|t| t.parse::<usize>().ok()),
+                    _ => None,
+                },
+            ),
+            _ => return false,
+        };
+        let Some(k) = idx else {
+            return false;
+        };
+        let Some(elem_q) = self
+            .expr_tuple_units(base)
+            .and_then(|ts| ts.get(k).cloned().flatten())
+        else {
+            return false;
+        };
+        self.build_children(e, Node::TupleProj(elem_q), &[base]);
         true
     }
 

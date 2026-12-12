@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+mod ad_units;
 mod plan;
 mod rewrites;
 mod sigs;
@@ -62,6 +63,8 @@ pub fn check_unit_bodies(
             binders: build_binder_index(resolved),
             values: FastHashMap::default(),
             callees: FastHashMap::default(),
+            ad_expr_callees: FastHashMap::default(),
+            fn_bodies: FastHashMap::default(),
             def_syms: FastHashMap::default(),
             hole_sym,
         };
@@ -78,6 +81,7 @@ pub fn check_unit_bodies(
         for c in sh.callees.values() {
             ctx.fns.insert(c.sym, callee_sig(c));
         }
+        ad_units::register_ad_unit_callees(&mut sh, env, &mut ctx, &mut out.diags);
         for f in fns {
             check_body(&mut sh, env, &mut ctx, f, &mut out);
         }

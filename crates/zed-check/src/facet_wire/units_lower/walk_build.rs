@@ -49,6 +49,17 @@ impl Walker<'_, '_> {
                 self.opaque(e, parts);
             }
             Node::Call(plan) => self.build_call(e, plan),
+            Node::TupleProj(result) => {
+                let base = self.pop();
+                self.push(
+                    e,
+                    UnitExpr::Opaque {
+                        result,
+                        parts: vec![base.id],
+                    },
+                    false,
+                );
+            }
         }
     }
 

@@ -1,0 +1,137 @@
+//! Unified functorial dimensional-unit propagation across all algebraic and calculus operators
+//! (`derivative`/`diff`, `integral`, `gradient`/`grad`, `jvp`, `vjp`, `hvp`, `simplify`, `expand`, `collect`)
+//! (`R9-04`, `design/04-05 §9.1–§9.3`).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower/ad_units.rs in pure `SyntaxMode::DotAssign` Zed.
+
+/// Compact integer exponent vector over the 7 SI base dimensions `[m, s, kg, A, K, mol, cd]`.
+struct DimExponents {
+  /// Length exponent (`m`).
+  m: int,
+  /// Time exponent (`s`).
+  s: int,
+  /// Mass exponent (`kg`).
+  kg: int,
+  /// Electric current exponent (`A`).
+  a: int,
+  /// Thermodynamic temperature delta exponent (`K`).
+  k: int,
+  /// Amount of substance exponent (`mol`).
+  mol: int,
+  /// Luminous intensity exponent (`cd`).
+  cd: int,
+}
+
+/// Dimensionless identity exponent vector (`1`).
+dim_one() -> DimExponents = DimExponents(m: 0, s: 0, kg: 0, a: 0, k: 0, mol: 0, cd: 0);
+
+/// Multiplies two physical dimensions (`u * v`, summing exponents).
+///
+/// ## Params
+/// - [u]: Left dimension vector.
+/// - [v]: Right dimension vector.
+///
+/// ## Returns
+/// Product dimension vector `u * v`.
+dim_mul(u: DimExponents, v: DimExponents) -> DimExponents = DimExponents(
+  m: u.m + v.m,
+  s: u.s + v.s,
+  kg: u.kg + v.kg,
+  a: u.a + v.a,
+  k: u.k + v.k,
+  mol: u.mol + v.mol,
+  cd: u.cd + v.cd,
+);
+
+/// Divides two physical dimensions (`u / v`, subtracting exponents).
+///
+/// ## Params
+/// - [u]: Numerator dimension vector.
+/// - [v]: Denominator dimension vector.
+///
+/// ## Returns
+/// Quotient dimension vector `u * v^-1`.
+dim_div(u: DimExponents, v: DimExponents) -> DimExponents = DimExponents(
+  m: u.m - v.m,
+  s: u.s - v.s,
+  kg: u.kg - v.kg,
+  a: u.a - v.a,
+  k: u.k - v.k,
+  mol: u.mol - v.mol,
+  cd: u.cd - v.cd,
+);
+
+/// Unit form classification for calculus delta extraction (affine points strip to linear deltas; logarithmic
+/// units are rejected fail-closed).
+type UnitFormKind = #linear | #affinePoint | #logarithmic;
+
+/// Functorial calculus operator kind for dimensional-unit derivation.
+type CalculusUnitOp = #diff(int) | #integral | #gradient | #jvp | #vjp | #hvp | #preserve;
+
+/// Result of deriving output unit dimensions for a calculus or algebraic operator.
+type DerivedUnitOutcome = #scalar(DimExponents) | #tuple([DimExponents]) | #errLogUnit;
+
+/// Applies the unified functorial dimensional-unit law to primal parameter dimensions [param_dims] and return
+/// dimension [ret_dim] (`design/04-05 §9.1–§9.3`).
+///
+/// - `#diff(axis)` -> `Δ(U_y) * Δ(U_axis)^-1` (e.g. `m` w.r.t. `s` -> `m s^-1`).
+/// - `#integral` -> `Δ(U_y) * Δ(U_0)` (e.g. `m s^-1` w.r.t. `s` -> `m`, matching constant `c: m`).
+/// - `#gradient` / `#hvp` -> heterogeneous per-axis tuple `[Δ(U_y) * Δ(U_i)^-1]`.
+/// - `#jvp` -> `(U_y, Δ(U_y))`.
+/// - `#vjp` -> `(U_y, Δ(U_y) * Δ(U_0)^-1)` for scalar input.
+/// - `#preserve` (`simplify`, `expand`, `collect`) -> `U_y` unchanged.
+///
+/// ## Params
+/// - [op]: Calculus or algebraic operator kind.
+/// - [param_dims]: Delta dimensions of each primal parameter.
+/// - [ret_dim]: Delta dimension of the primal output.
+/// - [ret_form]: Unit form of the primal output (`#logarithmic` fails closed).
+///
+/// ## Returns
+/// Derived [DerivedUnitOutcome] or `#errLogUnit`.
+derive_calculus_units(
+  op: CalculusUnitOp,
+  param_dims: [DimExponents],
+  ret_dim: DimExponents,
+  ret_form: UnitFormKind,
+) -> DerivedUnitOutcome {
+  if ret_form == #logarithmic {
+    return #errLogUnit;
+  };
+  match op {
+    #diff(axis) -> {
+      x_dim = param_dims[axis] else #outOfBounds -> dim_one();
+      #scalar(dim_div(ret_dim, x_dim))
+    },
+    #integral -> {
+      x_dim = param_dims[0] else #outOfBounds -> dim_one();
+      #scalar(dim_mul(ret_dim, x_dim))
+    },
+    #gradient -> {
+      grads = loop i {
+        initial acc: [DimExponents] = [];
+        while i < param_dims.len;
+        p = param_dims[i] else #outOfBounds -> dim_one();
+        acc' = acc.push(dim_div(ret_dim, p));
+        acc'
+      };
+      if grads.len == 1 { #scalar(grads[0] else #outOfBounds -> dim_one()) } else { #tuple(grads) }
+    },
+    #jvp -> #tuple([ret_dim, ret_dim]),
+    #vjp -> {
+      x0 = param_dims[0] else #outOfBounds -> dim_one();
+      #tuple([ret_dim, dim_div(ret_dim, x0)])
+    },
+    #hvp -> {
+      grads = loop i {
+        initial acc: [DimExponents] = [];
+        while i < param_dims.len;
+        p = param_dims[i] else #outOfBounds -> dim_one();
+        acc' = acc.push(dim_div(ret_dim, p));
+        acc'
+      };
+      if grads.len == 1 { #scalar(grads[0] else #outOfBounds -> dim_one()) } else { #tuple(grads) }
+    },
+    #preserve -> #scalar(ret_dim),
+  }
+}

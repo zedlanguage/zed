@@ -19,8 +19,12 @@ use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 
 use super::wire_rules::{
-    check_grad_surface, check_hvp_surface, check_jvp_surface, check_sym_surface, check_vjp_surface,
+    check_grad_surface, check_hvp_surface, check_jvp_surface, check_vjp_surface,
     target_calls_kink_prim,
+};
+pub(crate) use super::wire_sym::record_local_fn_binding;
+use super::wire_sym::{
+    check_bool_sym_surface, check_integral_surface, check_sym_surface, parse_ad_options,
 };
 use super::{E_AD_ARITY_MISMATCH, E_AD_NON_DIFFERENTIABLE_CALLEE};
 
@@ -57,13 +61,25 @@ pub enum AdSurfaceKind {
     SymSimplify,
     /// Symbolic polynomial expansion `expand`.
     SymExpand,
+    /// Symbolic indefinite antiderivative `integral`.
+    SymIntegral,
+    /// Boolean / bit-word normal forms (`nnf`, `anf`, `dnf`, `cnf`, `collect`).
+    SymNnf,
+    /// Zhegalkin / `BoolRing` algebraic normal form (`anf`).
+    SymAnf,
+    /// Disjunctive normal form (`dnf`).
+    SymDnf,
+    /// Conjunctive normal form (`cnf`).
+    SymCnf,
+    /// Common-literal factoring (`collect`).
+    SymCollect,
 }
 
 impl AdSurfaceKind {
-    /// Returns `true` for symbolic algebra operators (`diff`/`derivative`/`simplify`/`expand`).
+    /// Returns `true` for symbolic algebra operators (`diff`/`derivative`/`integral`/`simplify`/`expand`/Boolean).
     #[must_use]
     pub const fn is_symbolic(self) -> bool {
-        matches!(self, Self::SymDiff | Self::SymSimplify | Self::SymExpand)
+        !matches!(self, Self::Jvp | Self::Vjp | Self::Grad | Self::Hvp)
     }
 
     /// Canonical operator display name.
@@ -77,6 +93,12 @@ impl AdSurfaceKind {
             Self::SymDiff => "diff",
             Self::SymSimplify => "simplify",
             Self::SymExpand => "expand",
+            Self::SymIntegral => "integral",
+            Self::SymNnf => "nnf",
+            Self::SymAnf => "anf",
+            Self::SymDnf => "dnf",
+            Self::SymCnf => "cnf",
+            Self::SymCollect => "collect",
         }
     }
 }
@@ -152,6 +174,8 @@ pub struct LinalgAdUnitData {
     pub linalg_call_sites: FastHashMap<ExprId, LinalgCallSite>,
     /// Checked surface AD and symbolic call plans keyed by call `ExprId`.
     pub ad_calls: FastHashMap<ExprId, AdCallPlan>,
+    /// Bindings whose RHS is a lambda or curried AD/symbolic call (`p = (x) -> ...; d = derivative(p);`).
+    pub local_fn_bindings: FastHashMap<DefId, ExprId>,
     /// Interned `#notDifferentiable` symbol populated when AD calls exist.
     pub not_diff_sym: Option<SymId>,
 }
@@ -223,8 +247,14 @@ fn classify_surface_kind(
         "grad" | "gradient" => Some(AdSurfaceKind::Grad),
         "hvp" => Some(AdSurfaceKind::Hvp),
         "derivative" => Some(AdSurfaceKind::SymDiff),
+        "integral" => Some(AdSurfaceKind::SymIntegral),
         "simplify" => Some(AdSurfaceKind::SymSimplify),
         "expand" => Some(AdSurfaceKind::SymExpand),
+        "nnf" => Some(AdSurfaceKind::SymNnf),
+        "anf" => Some(AdSurfaceKind::SymAnf),
+        "dnf" => Some(AdSurfaceKind::SymDnf),
+        "cnf" => Some(AdSurfaceKind::SymCnf),
+        "collect" => Some(AdSurfaceKind::SymCollect),
         "diff" => {
             let first = raw_args.first()?.value?;
             if is_zir_facet_read(inputs.ast, inputs.interner, first) {
@@ -245,80 +275,13 @@ fn is_zir_facet_read(ast: &AstArena, interner: &Interner, eid: ExprId) -> bool {
     )
 }
 
-fn unwrap_zir_facet(ast: &AstArena, interner: &Interner, eid: ExprId) -> ExprId {
+pub(super) fn unwrap_zir_facet(ast: &AstArena, interner: &Interner, eid: ExprId) -> ExprId {
     if let Some(Expr::ReadFacet { receiver, facet }) = ast.expr(eid)
         && interner.resolve(*facet) == Some("zir")
     {
         return *receiver;
     }
     eid
-}
-
-fn parse_ad_options(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    raw_args: &[CallArg],
-    args: &[ResolvedCallArg],
-) -> (Vec<ExprId>, Vec<TypeId>, AdOptions) {
-    let mut pos_exprs = Vec::new();
-    let mut pos_tys = Vec::new();
-    let mut opts = AdOptions::default();
-    for (raw, resolved) in raw_args.iter().zip(args.iter()).skip(1) {
-        let Some(val_eid) = raw.value else {
-            continue;
-        };
-        let Some(lbl_sym) = resolved.label else {
-            pos_exprs.push(val_eid);
-            pos_tys.push(resolved.ty);
-            continue;
-        };
-        match inputs.interner.resolve(lbl_sym) {
-            Some("laws") => {
-                if let Some(Expr::Atom(tag)) = inputs.ast.expr(val_eid) {
-                    opts.use_reals = inputs.interner.resolve(*tag) == Some("reals");
-                }
-            }
-            Some("kinks") => {
-                if let Some(Expr::Atom(tag)) = inputs.ast.expr(val_eid) {
-                    opts.kinks_zero = inputs.interner.resolve(*tag) == Some("zero");
-                }
-            }
-            Some("axis") => {
-                if let Some(n) = parse_nonneg_int_lit(inputs.ast, inputs.interner, val_eid) {
-                    opts.axis = n;
-                }
-            }
-            Some("checkpoints") => {
-                opts.checkpoints = parse_nonneg_int_lit(inputs.ast, inputs.interner, val_eid);
-                if opts.checkpoints == Some(0) {
-                    env.push_diag(DiagDoc::error(
-                        E_AD_ARITY_MISMATCH,
-                        resolved.span,
-                        "Revolve `checkpoints` budget must be >= 1",
-                    ));
-                }
-            }
-            Some("steps") => {
-                opts.steps = parse_nonneg_int_lit(inputs.ast, inputs.interner, val_eid);
-            }
-            _ => {
-                pos_exprs.push(val_eid);
-                pos_tys.push(resolved.ty);
-            }
-        }
-    }
-    (pos_exprs, pos_tys, opts)
-}
-
-fn parse_nonneg_int_lit(ast: &AstArena, interner: &Interner, eid: ExprId) -> Option<usize> {
-    if let Some(Expr::Int(sym)) = ast.expr(eid) {
-        return interner
-            .resolve(*sym)?
-            .replace('_', "")
-            .parse::<usize>()
-            .ok();
-    }
-    None
 }
 
 fn resolve_ad_target(
@@ -340,6 +303,14 @@ fn resolve_ad_target(
         return Some((AdTarget::InlineLambda(target_expr), ty));
     }
     if let Some(Resolution::Single(def_id)) = inputs.resolved.expr_resolution(target_expr) {
+        if let Some(&bound_rhs) = env.linalg_ad.local_fn_bindings.get(def_id) {
+            if env.linalg_ad.ad_calls.contains_key(&bound_rhs) {
+                return Some((AdTarget::NestedAd(bound_rhs), ty));
+            }
+            if matches!(inputs.ast.expr(bound_rhs), Some(Expr::Lambda { .. })) {
+                return Some((AdTarget::InlineLambda(bound_rhs), ty));
+            }
+        }
         return Some((AdTarget::TopFunc(*def_id), ty));
     }
     None
@@ -422,6 +393,14 @@ fn dispatch_ad_surface_check(
         }
         AdSurfaceKind::SymDiff | AdSurfaceKind::SymSimplify | AdSurfaceKind::SymExpand => {
             check_sym_surface(env, kind, param_tys, ret_ty, pos_tys, opts, span)
+        }
+        AdSurfaceKind::SymIntegral => check_integral_surface(env, param_tys, ret_ty, pos_tys, span),
+        AdSurfaceKind::SymNnf
+        | AdSurfaceKind::SymAnf
+        | AdSurfaceKind::SymDnf
+        | AdSurfaceKind::SymCnf
+        | AdSurfaceKind::SymCollect => {
+            check_bool_sym_surface(env, kind, param_tys, ret_ty, pos_tys, span)
         }
     }
 }

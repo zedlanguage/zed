@@ -7,8 +7,8 @@
 use zed_intern::{Interner, SymId};
 use zed_opt::ad_opt::{HvpConfig, hvp_function, plan_revolve, simulate_revolve_plan};
 use zed_opt::symbolic::{
-    AlgebraLaws, SymArena, WorkBudget, derivative, expand, from_zir_region_with_math, simplify,
-    to_zir_region_with_math,
+    AlgebraLaws, BinderSpec, SymArena, WorkBudget, anf, cnf, collect, derivative, dnf, expand,
+    from_zir_region_with_math, integral, nnf, simplify, to_zir_region_with_math,
 };
 use zed_stage::StagedUnit;
 use zed_zir::{
@@ -25,6 +25,12 @@ enum SymSiteKind {
     Diff,
     Simplify,
     Expand,
+    Integral,
+    Nnf,
+    Anf,
+    Dnf,
+    Cnf,
+    Collect,
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +104,21 @@ fn math_catalog_roots(catalog: &JvpMathCatalog) -> Vec<FuncId> {
     .collect()
 }
 
+const fn sym_site_kind(kind: ZirAdKind) -> Option<SymSiteKind> {
+    match kind {
+        ZirAdKind::SymDiff => Some(SymSiteKind::Diff),
+        ZirAdKind::SymSimplify => Some(SymSiteKind::Simplify),
+        ZirAdKind::SymExpand => Some(SymSiteKind::Expand),
+        ZirAdKind::SymIntegral => Some(SymSiteKind::Integral),
+        ZirAdKind::SymNnf => Some(SymSiteKind::Nnf),
+        ZirAdKind::SymAnf => Some(SymSiteKind::Anf),
+        ZirAdKind::SymDnf => Some(SymSiteKind::Dnf),
+        ZirAdKind::SymCnf => Some(SymSiteKind::Cnf),
+        ZirAdKind::SymCollect => Some(SymSiteKind::Collect),
+        ZirAdKind::Jvp | ZirAdKind::Vjp | ZirAdKind::Grad | ZirAdKind::Hvp => None,
+    }
+}
+
 fn lower_pending_sites_in_module(
     module: &mut ZirModule,
     interner: &Interner,
@@ -112,50 +133,40 @@ fn lower_pending_sites_in_module(
         if site.lowered {
             continue;
         }
-        match site.kind {
-            ZirAdKind::SymDiff => {
-                lower_symbolic_site(module, site, SymSiteKind::Diff, &math_full, &mut helper_sym)
+        if let Some(sk) = sym_site_kind(site.kind) {
+            lower_symbolic_site(module, site, sk, &math_full, &mut helper_sym)?;
+        } else {
+            match site.kind {
+                ZirAdKind::Hvp => {
+                    lower_hvp_site(module, site, &math_roots, interner, &mut helper_sym)?;
+                }
+                ZirAdKind::Jvp => lower_deferred_first_order_site(
+                    module,
+                    site,
+                    DeferredAdKind::Jvp,
+                    &math_roots,
+                    interner,
+                    &mut helper_sym,
+                )?,
+                ZirAdKind::Vjp => lower_deferred_first_order_site(
+                    module,
+                    site,
+                    DeferredAdKind::Vjp,
+                    &math_roots,
+                    interner,
+                    &mut helper_sym,
+                )?,
+                ZirAdKind::Grad => lower_deferred_first_order_site(
+                    module,
+                    site,
+                    DeferredAdKind::Grad,
+                    &math_roots,
+                    interner,
+                    &mut helper_sym,
+                )?,
+                _ => {}
             }
-            ZirAdKind::SymSimplify => lower_symbolic_site(
-                module,
-                site,
-                SymSiteKind::Simplify,
-                &math_full,
-                &mut helper_sym,
-            ),
-            ZirAdKind::SymExpand => lower_symbolic_site(
-                module,
-                site,
-                SymSiteKind::Expand,
-                &math_full,
-                &mut helper_sym,
-            ),
-            ZirAdKind::Hvp => lower_hvp_site(module, site, &math_roots, interner, &mut helper_sym),
-            ZirAdKind::Jvp => lower_deferred_first_order_site(
-                module,
-                site,
-                DeferredAdKind::Jvp,
-                &math_roots,
-                interner,
-                &mut helper_sym,
-            ),
-            ZirAdKind::Vjp => lower_deferred_first_order_site(
-                module,
-                site,
-                DeferredAdKind::Vjp,
-                &math_roots,
-                interner,
-                &mut helper_sym,
-            ),
-            ZirAdKind::Grad => lower_deferred_first_order_site(
-                module,
-                site,
-                DeferredAdKind::Grad,
-                &math_roots,
-                interner,
-                &mut helper_sym,
-            ),
-        }?;
+        }
         spliced_any = true;
         module.ad_sites[idx].lowered = true;
     }
@@ -163,6 +174,47 @@ fn lower_pending_sites_in_module(
         compact_module_funcs(module).map_err(rt_err)?;
     }
     Ok(())
+}
+
+fn eval_symbolic_op(
+    arena: &mut SymArena,
+    bundle: &mut zed_opt::symbolic::ZirSymBundle,
+    site: &ZirAdSite,
+    sym_kind: SymSiteKind,
+    laws: AlgebraLaws,
+) -> Result<zed_opt::symbolic::SymId, DriverError> {
+    let b = WorkBudget::DEFAULT;
+    let res = match sym_kind {
+        SymSiteKind::Diff => {
+            let axis = u32::try_from(site.axis).unwrap_or(0);
+            derivative(arena, bundle.expr, axis, laws, b).map(|d| {
+                if !arena.contains_float(d.expr) || laws == AlgebraLaws::Reals {
+                    simplify(arena, d.expr, &bundle.assumptions, laws, b).map_or(d.expr, |s| s.expr)
+                } else {
+                    d.expr
+                }
+            })
+        }
+        SymSiteKind::Simplify => {
+            simplify(arena, bundle.expr, &bundle.assumptions, laws, b).map(|r| r.expr)
+        }
+        SymSiteKind::Expand => expand(arena, bundle.expr, laws, b).map(|r| r.1.expr),
+        SymSiteKind::Integral => {
+            let const_idx = u32::try_from(bundle.assumptions.specs().len()).unwrap_or(1);
+            integral(arena, bundle.expr, 0, const_idx, &bundle.assumptions, b).map(|r| {
+                bundle
+                    .assumptions
+                    .push(BinderSpec::new(bundle.result_carrier));
+                r.expr
+            })
+        }
+        SymSiteKind::Nnf => nnf(arena, bundle.expr, b).map(|r| r.expr),
+        SymSiteKind::Anf => anf(arena, bundle.expr, &bundle.assumptions, b).map(|r| r.expr),
+        SymSiteKind::Dnf => dnf(arena, bundle.expr, &bundle.assumptions, b).map(|r| r.expr),
+        SymSiteKind::Cnf => cnf(arena, bundle.expr, &bundle.assumptions, b).map(|r| r.expr),
+        SymSiteKind::Collect => collect(arena, bundle.expr, &bundle.assumptions, b).map(|r| r.expr),
+    };
+    res.map_err(rt_err)
 }
 
 fn lower_symbolic_site(
@@ -176,48 +228,14 @@ fn lower_symbolic_site(
         return Err(rt_err("symbolic AD primal function out of bounds"));
     };
     let mut arena = SymArena::new();
-    let bundle = from_zir_region_with_math(module, fdef.body, &mut arena, math).map_err(rt_err)?;
+    let mut bundle =
+        from_zir_region_with_math(module, fdef.body, &mut arena, math).map_err(rt_err)?;
     let laws = if site.use_reals {
         AlgebraLaws::Reals
     } else {
         AlgebraLaws::StrictIeee
     };
-    let root_expr = match sym_kind {
-        SymSiteKind::Diff => {
-            let axis = u32::try_from(site.axis).unwrap_or(0);
-            let d = derivative(&mut arena, bundle.expr, axis, laws, WorkBudget::DEFAULT)
-                .map_err(rt_err)?;
-            if !arena.contains_float(d.expr) || laws == AlgebraLaws::Reals {
-                simplify(
-                    &mut arena,
-                    d.expr,
-                    &bundle.assumptions,
-                    laws,
-                    WorkBudget::DEFAULT,
-                )
-                .map_or(d.expr, |s| s.expr)
-            } else {
-                d.expr
-            }
-        }
-        SymSiteKind::Simplify => {
-            simplify(
-                &mut arena,
-                bundle.expr,
-                &bundle.assumptions,
-                laws,
-                WorkBudget::DEFAULT,
-            )
-            .map_err(rt_err)?
-            .expr
-        }
-        SymSiteKind::Expand => {
-            expand(&mut arena, bundle.expr, laws, WorkBudget::DEFAULT)
-                .map_err(rt_err)?
-                .1
-                .expr
-        }
-    };
+    let root_expr = eval_symbolic_op(&mut arena, &mut bundle, &site, sym_kind, laws)?;
     let Some(dst_def) = module.funcs.get(site.func).copied() else {
         return Err(rt_err("symbolic AD target function out of bounds"));
     };

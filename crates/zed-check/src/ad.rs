@@ -16,6 +16,7 @@ mod units;
 pub mod wire;
 pub(crate) mod wire_post;
 mod wire_rules;
+mod wire_sym;
 
 use thiserror::Error;
 use zed_diag::DiagDoc;

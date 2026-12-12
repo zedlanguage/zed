@@ -278,9 +278,19 @@ fn ad_func_signature(ctx: &ZirLowerer<'_>, plan: &AdCallPlan) -> (Vec<EdgeFact>,
             );
             (ps, EdgeFact::typed(dx_packed()))
         }
-        AdSurfaceKind::SymDiff | AdSurfaceKind::SymSimplify | AdSurfaceKind::SymExpand => {
-            (primal_params, primal_ret)
+        AdSurfaceKind::SymIntegral => {
+            let mut ps = primal_params;
+            ps.push(primal_ret.clone());
+            (ps, primal_ret)
         }
+        AdSurfaceKind::SymDiff
+        | AdSurfaceKind::SymSimplify
+        | AdSurfaceKind::SymExpand
+        | AdSurfaceKind::SymNnf
+        | AdSurfaceKind::SymAnf
+        | AdSurfaceKind::SymDnf
+        | AdSurfaceKind::SymCnf
+        | AdSurfaceKind::SymCollect => (primal_params, primal_ret),
     }
 }
 

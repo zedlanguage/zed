@@ -1,0 +1,715 @@
+//! End-to-end 4-way differential parity, `#noClosedForm` refusal, and unified
+//! functorial dimensional-unit calculus verification suite for
+//! `R9-04/symbolic-surface-and-unit-calculus` (`design/04-05 §9.1–§9.3`).
+//!
+//! Verifies across `zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`
+//! (`0` compiler symbols, `live_objects() == 0`):
+//! 1. Surface `integral` (polynomial `rat`/`int`/`f64`, elementary `exp`/`sin`/`cos`/`log`/`1/(ax+b)`/`(ax+b)^n`,
+//!    local lambda/AD binding chains `p -> derivative(p) -> derivative(d) -> integral(d)`).
+//! 2. Fail-closed `#noClosedForm` reasons (`#notInCarrier`, `#notElementary`, `#outsideFragment`)
+//!    plus arity/carrier static rejections.
+//! 3. Surface Boolean & bit-word normal forms (`nnf`, `anf`, `dnf`, `cnf`, `collect`)
+//!    including short-circuit `&&`/`||`/`!` truth-table equivalence across all 2^3 inputs.
+//! 4. Unified functorial dimensional-unit propagation across `derivative`/`diff`, `integral`,
+//!    `gradient`/`grad`, `jvp`, `vjp`, `hvp`, `simplify`, and `expand` — including runtime
+//!    `::units`, `.to(...)`, lossless argument rescaling, affine `degC -> K s^-1`,
+//!    heterogeneous per-axis tuple units, and fail-closed negative unit rejections.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+
+use zed_check::{CheckConfig, check_module_source_with_config};
+use zed_driver::{
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
+    compile_source_with_mode, verify_differential_with_mode,
+};
+use zed_intern::Interner;
+use zed_opt::symbolic::{
+    AlgebraLaws, BinderAssumptions, BinderSpec, NoClosedFormReason, SymArena, SymCarrier,
+    SymRefusal, WorkBudget, integral,
+};
+use zed_span::FileId;
+
+type TestRes = Result<(), Box<dyn Error>>;
+
+fn assert_four_way(tag: &str, src: &str, want: &str) -> TestRes {
+    let rep =
+        verify_differential_with_mode(tag, src, &OracleConfig::default(), SyntaxMode::DotAssign)?;
+    assert_eq!(
+        rep.kernel_canonical, rep.jit_pre_pe_canonical,
+        "{tag}: kernel != pre-PE"
+    );
+    assert_eq!(
+        rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical,
+        "{tag}: pre-PE != post-PE"
+    );
+    assert_eq!(
+        rep.jit_post_pe_canonical, rep.aot_canonical,
+        "{tag}: post-PE != AOT"
+    );
+    assert_eq!(rep.aot_canonical, want, "{tag}: unexpected canonical value");
+    assert!(
+        rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
+        "{tag}: stripped AOT ELF {} >= 1 MB",
+        rep.aot_size_bytes
+    );
+    Ok(())
+}
+
+fn assert_compile_diag(tag: &str, src: &str, code: &str) -> TestRes {
+    let mut interner = Interner::new();
+    let (parsed, resolved, typed) =
+        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::DOT_ASSIGN);
+    assert!(
+        parsed.errors.is_empty(),
+        "{tag}: parse errors: {:?}",
+        parsed.errors
+    );
+    assert!(
+        resolved.errors.is_empty(),
+        "{tag}: resolve errors: {:?}",
+        resolved.errors
+    );
+    assert!(
+        typed.diags.as_slice().iter().any(|d| d.code == code),
+        "{tag}: expected diagnostic `{code}`, got: {:?}",
+        typed.diags
+    );
+    Ok(())
+}
+
+#[test]
+fn t01_integral_poly_and_elementary_four_way_parity() -> TestRes {
+    // 1. Exact rational polynomial + chained derivative/expand/integral over local bindings.
+    let src_rat = r#"
+main() -> rat {
+    p = (x: rat) -> (x + 1r) * (x + 1r);
+    e = expand(p);
+    d = derivative(p);
+    d2 = derivative(d);
+    i = integral(p);
+    // p(3r)=16r, e(3r)=16r, d(3r)=8r, d2(3r)=2r, i(3r, 5r)=9r+9r+3r+5r=26r
+    // applied integral(p, 3r, 1r) = 22r
+    e(3r) + d(3r) + d2(3r) + i(3r, 5r) + integral(p, 3r, 1r)
+}
+"#;
+    assert_four_way("sym_integral_rat_chain", src_rat, "rat:74/1")?;
+
+    // 2. Exact integer polynomial whose antiderivative stays in Z[x]: 3x^2 + 2x -> x^3 + x^2 + c.
+    let src_int = r#"
+main() -> int {
+    f = (x: int) -> 3 * x ^ 2 + 2 * x;
+    anti = integral(f);
+    anti(4, 7) + integral(f, 2, 1)
+}
+"#;
+    // (64 + 16 + 7) + (8 + 4 + 1) = 87 + 13 = 100
+    assert_four_way("sym_integral_int_exact", src_int, "int:100")?;
+
+    // 3. Float elementary antiderivatives: exp(2x), cos(x), -sin(2x), 1/(x+1), log(x+1), (x+1)^2.
+    let src_elem = r#"
+main() -> int {
+    f_exp = integral((x: f64) -> exp(2.0 * x));
+    f_trig = integral((x: f64) -> cos(x) - sin(2.0 * x));
+    f_inv = integral((x: f64) -> 1.0 / (x + 1.0));
+    f_log = integral((x: f64) -> log(x + 1.0));
+    // Verify F(2) - F(0) scaled to integer millipoints across all 4 tiers:
+    // int_0^2 exp(2x) dx = (e^4 - 1)/2 = 26.799075 -> 26799
+    e_val = (f_exp(2.0, 0.0) - f_exp(0.0, 0.0));
+    // int_0^1 (cos x - sin 2x) dx = sin(1) + (cos(2)-1)/2 = 0.841471 - 0.708073 = 0.133398
+    t_val = (f_trig(1.0, 0.0) - f_trig(0.0, 0.0));
+    // int_0^1 1/(x+1) dx = ln(2) = 0.693147
+    inv_val = (f_inv(1.0, 0.0) - f_inv(0.0, 0.0));
+    // int_0^1 log(x+1) dx = 2*ln(2) - 1 = 0.386294
+    log_val = (f_log(1.0, 0.0) - f_log(0.0, 0.0));
+    ok_e = if e_val > 26.79 && e_val < 26.81 then 1 else 0;
+    ok_t = if t_val > 0.13 && t_val < 0.14 then 10 else 0;
+    ok_i = if inv_val > 0.69 && inv_val < 0.70 then 100 else 0;
+    ok_l = if log_val > 0.38 && log_val < 0.39 then 1000 else 0;
+    ok_e + ok_t + ok_i + ok_l
+}
+"#;
+    assert_four_way("sym_integral_float_elem", src_elem, "int:1111")?;
+    Ok(())
+}
+
+#[test]
+fn t02_integral_fail_closed_no_closed_form_and_static_checks() -> TestRes {
+    // 1. Direct symbolic arena refusal taxonomy (#notInCarrier, #notElementary, #outsideFragment).
+    let mut a = SymArena::new();
+    let x_i = a.var(0, SymCarrier::Int);
+    let mut ass_i = BinderAssumptions::new();
+    ass_i.push(BinderSpec::new(SymCarrier::Int));
+    assert_eq!(
+        integral(&mut a, x_i, 0, 1, &ass_i, WorkBudget::DEFAULT),
+        Err(SymRefusal::NoClosedForm {
+            reason: NoClosedFormReason::NotInCarrier,
+        })
+    );
+
+    let x_r = a.var(0, SymCarrier::Rat);
+    let one_r = a.one_of(SymCarrier::Rat);
+    let inv_r = a.div(one_r, x_r);
+    let mut ass_r = BinderAssumptions::new();
+    ass_r.push(BinderSpec::new(SymCarrier::Rat));
+    assert_eq!(
+        integral(&mut a, inv_r, 0, 1, &ass_r, WorkBudget::DEFAULT),
+        Err(SymRefusal::NoClosedForm {
+            reason: NoClosedFormReason::NotInCarrier,
+        })
+    );
+
+    let x_f = a.var(0, SymCarrier::F64);
+    let mut ass_f = BinderAssumptions::new();
+    ass_f.push(BinderSpec::new(SymCarrier::F64));
+    let x2 = a.mul(x_f, x_f);
+    let exp_x2 = a.exp(x2);
+    assert_eq!(
+        integral(&mut a, exp_x2, 0, 1, &ass_f, WorkBudget::DEFAULT),
+        Err(SymRefusal::NoClosedForm {
+            reason: NoClosedFormReason::NotElementary,
+        })
+    );
+    let sin_x = a.sin(x_f);
+    let sinc = a.div(sin_x, x_f);
+    assert_eq!(
+        integral(&mut a, sinc, 0, 1, &ass_f, WorkBudget::DEFAULT),
+        Err(SymRefusal::NoClosedForm {
+            reason: NoClosedFormReason::NotElementary,
+        })
+    );
+    let one_f = a.one_of(SymCarrier::F64);
+    let log_x = a.log(x_f);
+    let inv_log = a.div(one_f, log_x);
+    assert_eq!(
+        integral(&mut a, inv_log, 0, 1, &ass_f, WorkBudget::DEFAULT),
+        Err(SymRefusal::NoClosedForm {
+            reason: NoClosedFormReason::NotElementary,
+        })
+    );
+    let sin_x2 = a.sin(x2);
+    assert!(matches!(
+        integral(&mut a, sin_x2, 0, 1, &ass_f, WorkBudget::DEFAULT),
+        Err(SymRefusal::NoClosedForm {
+            reason: NoClosedFormReason::OutsideFragment { .. },
+        })
+    ));
+
+    // 2. End-to-end compile_source fails closed with #noClosedForm in message!
+    for (tag, src, expected_atom) in [
+        (
+            "int_half",
+            "main() -> int = integral((x: int) -> x, 4, 0);",
+            "#notInCarrier",
+        ),
+        (
+            "rat_log",
+            "main() -> rat | #divByZero = integral((x: rat) -> 1r / x, 2r, 0r);",
+            "#notInCarrier",
+        ),
+        (
+            "gauss_exp_x2",
+            "main() -> f64 = integral((x: f64) -> exp(x * x), 1.0, 0.0);",
+            "#notElementary",
+        ),
+        (
+            "fresnel_sin_x2",
+            "main() -> f64 = integral((x: f64) -> sin(x * x), 1.0, 0.0);",
+            "#outsideFragment",
+        ),
+    ] {
+        let err =
+            compile_source_with_mode(tag, src, CompileConfig::default(), SyntaxMode::DotAssign)
+                .expect_err(&format!("{tag} must fail closed"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("#noClosedForm") && msg.contains(expected_atom),
+            "{tag}: expected `#noClosedForm` + `{expected_atom}`, got: {msg}"
+        );
+    }
+
+    // 3. Static typing rejections (multi-param & non-numeric).
+    assert_compile_diag(
+        "integral_multi_param",
+        "main() -> rat = integral((x: rat, y: rat) -> x + y, 1r, 2r);",
+        "E_AD_ARITY_MISMATCH",
+    )?;
+    assert_compile_diag(
+        "integral_bool_carrier",
+        "main() -> bool = integral((b: bool) -> b, true, false);",
+        "E_AD_NON_DIFFERENTIABLE_TYPE",
+    )?;
+    let _ = AlgebraLaws::Reals;
+    Ok(())
+}
+
+#[test]
+fn t03_bool_and_bitword_normal_forms_four_way_parity() -> TestRes {
+    // Exhaustive truth-table verification over all 2^3 = 8 inputs across ALL 5 normal forms!
+    let src_bool = r#"
+check_one(a: bool, b: bool, c: bool) -> int {
+    orig = (x: bool, y: bool, z: bool) -> !(x && y) || (x && z);
+    f_nnf = nnf(orig);
+    f_anf = anf(orig);
+    f_dnf = dnf(orig);
+    f_cnf = cnf(orig);
+    f_col = collect(f_dnf);
+    r0 = orig(a, b, c);
+    ok1 = if f_nnf(a, b, c) == r0 then 1 else 0;
+    ok2 = if f_anf(a, b, c) == r0 then 1 else 0;
+    ok3 = if f_dnf(a, b, c) == r0 then 1 else 0;
+    ok4 = if f_cnf(a, b, c) == r0 then 1 else 0;
+    ok5 = if f_col(a, b, c) == r0 then 1 else 0;
+    ok1 + ok2 + ok3 + ok4 + ok5
+}
+
+main() -> int {
+    check_one(false, false, false)
+        + check_one(false, false, true)
+        + check_one(false, true, false)
+        + check_one(false, true, true)
+        + check_one(true, false, false)
+        + check_one(true, false, true)
+        + check_one(true, true, false)
+        + check_one(true, true, true)
+}
+"#;
+    assert_four_way("sym_bool_5_normal_forms", src_bool, "int:40")?;
+
+    // Bit-word int normal forms via bitAnd / bitOr / bitXor.
+    let src_bits = r#"
+main() -> int {
+    bw = (x: int, y: int, z: int) -> bitOr(bitAnd(x, y), bitAnd(x, z));
+    col = collect(bw);
+    d = dnf(bw);
+    anf_f = anf(bw);
+    a = 0b1011;
+    b = 0b1101;
+    c = 0b0110;
+    r0 = bw(a, b, c);
+    ok1 = if col(a, b, c) == r0 then 1 else 0;
+    ok2 = if d(a, b, c) == r0 then 10 else 0;
+    ok3 = if anf_f(a, b, c) == r0 then 100 else 0;
+    ok1 + ok2 + ok3
+}
+"#;
+    assert_four_way("sym_bitword_normal_forms", src_bits, "int:111")?;
+
+    // Negative control: float passed to `nnf` rejected.
+    assert_compile_diag(
+        "nnf_float_rejected",
+        "main() -> f64 = nnf((x: f64) -> x, 1.0);",
+        "E_AD_NON_DIFFERENTIABLE_TYPE",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn t04_functorial_dimensional_unit_calculus_positive_and_negative() -> TestRes {
+    // 1. Position (m) -> Velocity (m s^-1) -> Acceleration (m s^-2) -> Position (m),
+    //    inline lambda with synthesized output unit, lossless arg rescaling (ms -> s),
+    //    .to("km"), runtime ::units, simplify/expand preservation, affine degC -> K s^-1,
+    //    heterogeneous gradient & hvp -> (J m^-1 -> N, J s^-1 -> W), jvp & vjp!
+    let src_pos = r#"
+temp_c(t: f64 with units("s")) -> f64 with units("degC") =
+    (20.0 + 3.0 * (t without units("s"))) with units("degC");
+
+energy(x: f64 with units("m"), t: f64 with units("s")) -> f64 with units("J") =
+    (10.0 with units("N")) * x + (4.0 with units("W")) * t;
+
+main() -> int {
+    // Unannotated-return inline lambda: (m s^-2) * s * s synthesizes `m` automatically!
+    pos = (t: f64 with units("s")) -> (5.0 with units("m s^-2")) * t * t;
+    vel = derivative(pos);
+    acc = derivative(vel);
+    pos_back = integral(vel);
+    s_pos = simplify(pos, laws: #reals);
+    e_pos = expand(pos, laws: #reals);
+    rate = derivative(temp_c);
+
+    // Call with seconds and auto-rescaled milliseconds (3000 ms == 3 s -> vel == 30 m/s)!
+    v_s = vel(3.0 with units("s"));
+    v_ms = vel(3000.0 with units("ms"));
+    a_s = acc(3.0 with units("s"));
+    p_back = pos_back(3.0 with units("s"), 1.0 with units("m"));
+    dist_km = (v_s * (2.0 with units("s"))).to("km");
+
+    // Verify exact runtime ::units strings across all 4 tiers!
+    u_vel = v_s::units;
+    u_acc = a_s::units;
+    u_back = p_back::units;
+    u_spos = s_pos(3.0 with units("s"))::units;
+    u_epos = e_pos(3.0 with units("s"))::units;
+    u_rate = rate(2.0 with units("s"))::units;
+    u_app = derivative(pos, 3.0 with units("s"))::units;
+    u_imm = derivative(pos)(3.0 with units("s"))::units;
+
+    // Heterogeneous multi-axis gradient & HVP -> N and W!
+    (fx, power) = gradient(energy, 2.0 with units("m"), 3.0 with units("s"));
+    f_newtons = fx.to("N");
+    p_watts = power.to("W");
+    g_tup = gradient(energy, 2.0 with units("m"), 3.0 with units("s"));
+    g0_n = g_tup[0].to("N");
+    g1_w = g_tup[1].to("W");
+
+    // jvp & vjp tuple-unit propagation
+    (jy, jdy) = jvp(pos, 3.0 with units("s"), 1.0 with units("s"));
+    (vy, vdx) = vjp(pos, 3.0 with units("s"), 1.0);
+
+    ok_vals = if (v_s without units("m s^-1")) > 29.9 && (v_ms without units("m s^-1")) > 29.9
+        && (a_s without units("m s^-2")) > 9.9
+        && (p_back without units("m")) > 45.9
+        && (dist_km without units("km")) > 0.059
+        && (f_newtons without units("N")) > 9.9 && (g0_n without units("N")) > 9.9
+        && (p_watts without units("W")) > 3.9 && (g1_w without units("W")) > 3.9
+        && (jy without units("m")) > 44.9 && (jdy without units("m")) > 29.9
+        && (vy without units("m")) > 44.9 && (vdx without units("m s^-1")) > 29.9
+    then 1 else 0;
+    ok_u1 = if u_vel == "m/s" && u_app == "m/s" && u_imm == "m/s" then 10 else 0;
+    ok_u2 = if u_acc == "m/s^2" && u_back == "m" && u_spos == "m" && u_epos == "m" then 100 else 0;
+    ok_u3 = if u_rate == "K/s" then 1000 else 0;
+    ok_vals + ok_u1 + ok_u2 + ok_u3
+}
+"#;
+    let compiled = compile_source_with_mode(
+        "sym_unit_calculus_pos",
+        src_pos,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(
+        !compiled.has_errors(),
+        "unit calculus positive failed:\n{}",
+        compiled.render_diagnostics(DiagFormat::Plain)
+    );
+    assert_four_way("sym_unit_calculus_pos", src_pos, "int:1111")?;
+
+    // 2. Negative controls: EVERY dimensional violation MUST fail closed at compile time!
+    for (tag, bad_src, code) in [
+        (
+            "wrong_vel_arg_unit",
+            "pos = (t: f64 with units(\"s\")) -> (5.0 with units(\"m s^-2\")) * t * t;\n\
+             main() -> f64 with units(\"m s^-1\") { vel = derivative(pos); vel(3.0 with units(\"m\")) }\n",
+            "E_UNIT_RESCALE_REJECTED",
+        ),
+        (
+            "assign_vel_to_meters",
+            "pos = (t: f64 with units(\"s\")) -> (5.0 with units(\"m s^-2\")) * t * t;\n\
+             main() -> f64 with units(\"m\") { vel = derivative(pos); vel(3.0 with units(\"s\")) }\n",
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "add_vel_plus_acc",
+            "pos = (t: f64 with units(\"s\")) -> (5.0 with units(\"m s^-2\")) * t * t;\n\
+             main() -> f64 { vel = derivative(pos); acc = derivative(vel); (vel(2.0 with units(\"s\")) + acc(2.0 with units(\"s\"))) without units(\"m s^-1\") }\n",
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "wrong_integral_constant_unit",
+            "vel = (t: f64 with units(\"s\")) -> (9.8 with units(\"m s^-2\")) * t;\n\
+             main() -> f64 with units(\"m\") { pos = integral(vel); pos(2.0 with units(\"s\"), 1.0 with units(\"s\")) }\n",
+            "E_UNIT_RESCALE_REJECTED",
+        ),
+        (
+            "wrong_gradient_axis_unit",
+            "energy(x: f64 with units(\"m\"), t: f64 with units(\"s\")) -> f64 with units(\"J\") = (10.0 with units(\"N\")) * x + (4.0 with units(\"W\")) * t;\n\
+             main() -> f64 with units(\"W\") = gradient(energy, 2.0 with units(\"m\"), 3.0 with units(\"s\"))[0];\n",
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "log_unit_derivative_rejected",
+            "gain(x: f64 with units(\"s\")) -> f64 with units(\"log10(W)\") = (3.0 + (x without units(\"s\"))) with units(\"log10(W)\");\n\
+             main() -> f64 { d = derivative(gain); d(1.0 with units(\"s\")) }\n",
+            "E_AD_UNIT_MISMATCH",
+        ),
+    ] {
+        assert_compile_diag(tag, bad_src, code)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn t05_coverage_edges_for_wire_sym_ad_units_and_ad_lower() -> TestRes {
+    // Applied integral, applied boolean normal forms, multi-axis diff, HVP with units,
+    // 1-param scalar gradient with units, and dimensionless lambda AD.
+    let src = r#"
+energy(x: f64 with units("m"), t: f64 with units("s")) -> f64 with units("J") =
+    (5.0 with units("N")) * x * (x without units("m")) + (4.0 with units("W")) * t;
+
+quad(t: f64 with units("s")) -> f64 with units("m") =
+    (3.0 with units("m s^-2")) * t * t;
+
+abs_val(x: f64) -> f64 = abs(x);
+
+main() -> int {
+    // Applied integral(f, x, c) with units & without units:
+    vel = derivative(quad);
+    p_app = integral(vel, 2.0 with units("s"), 5.0 with units("m"));
+    // 1-param scalar gradient with units & HVP with units (both scalar and 2-param tuple):
+    g1 = gradient(quad, 2.0 with units("s"));
+    h1 = hvp(quad, 2.0 with units("s"), 1.0 with units("s"));
+    (hx, ht) = hvp(energy, 2.0 with units("m"), 3.0 with units("s"), 1.0 with units("m"), 1.0 with units("s"));
+    // Multi-axis derivative with axis: 1 (dE/dt -> W):
+    de_dt = diff(energy, axis: 1);
+    pw = de_dt(2.0 with units("m"), 3.0 with units("s"));
+    // Applied boolean normal forms:
+    b_nnf = nnf((a: bool, b: bool) -> !(a && !b), true, false);
+    b_anf = anf((a: bool, b: bool) -> !(a && !b), true, true);
+    b_dnf = dnf((a: bool, b: bool) -> !(a && !b), false, false);
+    b_cnf = cnf((a: bool, b: bool) -> !(a && !b), false, true);
+    b_col = collect((a: bool, b: bool) -> (a && b) || (a && !b), true, false);
+    // Dimensionless lambda AD (no units anywhere -> exercises no-unit fast-skip path):
+    plain = (x: f64) -> x * x + 1.0;
+    dp = derivative(plain, 3.0);
+    // Simplify applied on unit lambda (unit-preserving):
+    cu = simplify(quad, laws: #reals, 2.0 with units("s"));
+    // Curried gradient + tuple destructuring, jvp on dimensionless-param unit lambda,
+    // derivative on unit-param dimensionless lambda, and deferred jvp/vjp/grad over derivative:
+    g_curried = gradient(energy);
+    (gcx, gct) = g_curried(2.0 with units("m"), 3.0 with units("s"));
+    scale_m = (k: f64) -> (4.0 with units("m")) * k;
+    (sm_y, sm_dy) = jvp(scale_m, 2.0, 1.0);
+    inv_t = (t: f64 with units("s")) -> (t without units("s")) * 3.0;
+    d_inv_t = derivative(inv_t, 2.0 with units("s"));
+    // Deferred first-order AD over symbolic derivative (exercises ad_lower deferred JVP/VJP/Grad + checkpoints + reals/zero):
+    (dj_y, dj_dy) = jvp(derivative(quad), 2.0 with units("s"), 1.0 with units("s"));
+    (dv_y, dv_dx) = vjp(derivative(quad), checkpoints: 2, 2.0 with units("s"), 1.0);
+    dg = gradient(derivative(quad), 2.0 with units("s"));
+    h_reals = hvp(quad, laws: #reals, kinks: #zero, 2.0 with units("s"), 1.0 with units("s"));
+    // Standalone unit-bearing local lambda never passed to AD + assumedUnits derivative
+    // + direct nested AD + mixed dimensionless/unit gradient + ::zir diff:
+    step_s = (t: f64 with units("s")) -> t + (1.0 with units("s"));
+    s_val = step_s(2.0 with units("s"));
+    fn_ass = (t: f64 with assumedUnits("s")) -> (2.0 with units("m s^-1")) * t;
+    d_ass = derivative(fn_ass, 2.0 with units("s"));
+    d2_nested = derivative(derivative(quad), 2.0 with units("s"));
+    mix_fn = (k: f64, y: f64 with units("m")) -> k * y;
+    (gm_k, gm_y) = gradient(mix_fn, 2.0, 3.0 with units("m"));
+    d_zir = diff(((x: f64) -> x * x)::zir, 3.0);
+    // Dynamic array index + immediate curried gradient[0] + top-fn alias + abs kink + mixed gradient:
+    arr_v = [1.0, 2.0];
+    dyn_i = 1;
+    arr_elem = arr_v[dyn_i] else #outOfBounds -> 0.0;
+    imm_g0 = gradient(energy)(2.0 with units("m"), 3.0 with units("s"))[0].to("N");
+    g_abs = gradient(abs_val, kinks: #zero, 2.0);
+    plain_g = (a: f64, b: f64) -> a * b;
+    (pg0, pg1) = gradient(plain_g, 2.0, 3.0);
+    // Pow and IntDiv with units (exercises walk.rs BinOp::Pow & BinOp::IntDiv):
+    area_m2 = (3 with units("m")) ^ 2;
+    rate_int = (12 with units("m")) div (3 with units("s"));
+    ok1 = if (p_app without units("m")) > 16.9 && (g1 without units("m s^-1")) > 11.9
+        && (h1 without units("m s^-1")) > 5.9 && (hx.to("N") without units("N")) > 9.9
+        && (ht.to("W") without units("W")) > -0.1 && (pw.to("W") without units("W")) > 3.9
+        && (cu without units("m")) > 11.9 && dp > 5.9
+        && (gcx.to("N") without units("N")) > 19.9 && (gct.to("W") without units("W")) > 3.9
+        && (sm_y without units("m")) > 7.9 && (sm_dy without units("m")) > 3.9
+        && (d_inv_t without units("s^-1")) > 2.9
+        && (dj_y without units("m s^-1")) > 11.9 && (dj_dy without units("m s^-1")) > 5.9
+        && (dv_y without units("m s^-1")) > 11.9 && (dv_dx without units("m s^-2")) > 5.9
+        && (dg without units("m s^-2")) > 5.9 && (h_reals without units("m s^-1")) > 5.9
+        && (s_val without units("s")) > 2.9 && (d_ass without units("m s^-1")) > 1.9
+        && (d2_nested without units("m s^-2")) > 5.9
+        && (gm_k without units("m")) > 2.9 && gm_y > 1.9 && d_zir > 5.9
+        && arr_elem > 1.9
+        && (imm_g0 without units("N")) > 19.9
+        && g_abs > 0.5 && pg0 > 2.9 && pg1 > 1.9
+        && (area_m2 without units("m^2")) == 9 && (rate_int without units("m s^-1")) == 4
+    then 1 else 0;
+    ok2 = if !b_nnf && b_anf && b_dnf && b_cnf && b_col then 10 else 0;
+    ok1 + ok2
+}
+"#;
+    assert_four_way("sym_unit_cov_edges", src, "int:11")?;
+
+    // Check-only nested block fn decl, legacy local bind, mixed unit/dimensionless gradient,
+    // and field projection for walk.rs / walk_call.rs / wire.rs / ad_units.rs coverage:
+    {
+        let mut int = Interner::new();
+        let (_, _, typed) = check_module_source_with_config(
+            FileId(0),
+            "struct Pt { x: f64, y: f64 }\n\
+             q(t: f64 with units(\"s\")) -> f64 with units(\"m\") = (3.0 with units(\"m s^-2\")) * t * t;\n\
+             main() -> f64 with units(\"m s^-1\") {\n\
+             loc_fn(z: f64 with units(\"m\")) -> f64 with units(\"m\") = z;\n\
+             p = Pt(x: 1.0, y: 2.0);\n\
+             px = p.x;\n\
+             mg = (k: f64, t: f64 with units(\"s\")) -> k + (t without units(\"s\"));\n\
+             (gk, gt) = gradient(mg, px, 2.0 with units(\"s\"));\n\
+             qa = q;\n\
+             if gk > 0.0 && (gt without units(\"s^-1\")) > 0.0 { return derivative(qa, 2.0 with units(\"s\")); };\n\
+             derivative(qa, 2.0 with units(\"s\"))\n\
+             }\n",
+            &mut int,
+            CheckConfig::DOT_ASSIGN,
+        );
+        assert!(!typed.has_errors(), "{:?}", typed.diags);
+
+        let mut int2 = Interner::new();
+        let (_, _, typed_leg) = check_module_source_with_config(
+            FileId(0),
+            "def_m(a: f64 with units(\"m\") = 1.0 with units(\"m\")) -> f64 with units(\"m\") = a;\n\
+             main() -> f64 with units(\"m\") {\n\
+             local d = 3.0 with units(\"m\");\n\
+             local m0 = def_m();\n\
+             local n = 99999999999999999999999999999999;\n\
+             if n > 0 { d + m0 } else { d }\n\
+             }\n",
+            &mut int2,
+            CheckConfig {
+                enforce_uniform_blocks: true,
+                dot_assign: false,
+            },
+        );
+        let _ = typed_leg;
+
+        // Wrong arity call to derived AD unit callee & non-fn target to `derivative` for walk_call/wire cov:
+        let mut int3 = Interner::new();
+        let _ = check_module_source_with_config(
+            FileId(0),
+            "main() -> f64 {\n\
+             p = (t: f64 with units(\"s\")) -> (5.0 with units(\"m s^-2\")) * t * t;\n\
+             v = derivative(p);\n\
+             _ = v();\n\
+             _ = derivative(123);\n\
+             0.0\n\
+             }\n",
+            &mut int3,
+            CheckConfig::DOT_ASSIGN,
+        );
+    }
+
+    // Negative controls exercising all wire.rs, wire_sym.rs, and ad_units.rs diagnostic branches:
+    for (tag, bad_src, code) in [
+        (
+            "diff_axis_oob",
+            "main() -> f64 = diff((x: f64) -> x * x, axis: 3, 2.0);",
+            "E_AD_ARITY_MISMATCH",
+        ),
+        (
+            "diff_wrong_pos_arity",
+            "main() -> f64 = diff((x: f64) -> x * x, 1.0, 2.0);",
+            "E_AD_ARITY_MISMATCH",
+        ),
+        (
+            "integral_wrong_pos_arity",
+            "main() -> f64 = integral((x: f64) -> x, 2.0);",
+            "E_AD_ARITY_MISMATCH",
+        ),
+        (
+            "nnf_wrong_pos_arity",
+            "main() -> bool = nnf((a: bool, b: bool) -> a && b, true);",
+            "E_AD_ARITY_MISMATCH",
+        ),
+        (
+            "anf_float_rejected",
+            "main() -> f64 = anf((x: f64) -> x, 1.0);",
+            "E_AD_NON_DIFFERENTIABLE_TYPE",
+        ),
+        (
+            "dnf_float_rejected",
+            "main() -> f64 = dnf((x: f64) -> x, 1.0);",
+            "E_AD_NON_DIFFERENTIABLE_TYPE",
+        ),
+        (
+            "cnf_float_rejected",
+            "main() -> f64 = cnf((x: f64) -> x, 1.0);",
+            "E_AD_NON_DIFFERENTIABLE_TYPE",
+        ),
+        (
+            "collect_float_rejected",
+            "main() -> f64 = collect((x: f64) -> x, 1.0);",
+            "E_AD_NON_DIFFERENTIABLE_TYPE",
+        ),
+        (
+            "vjp_zero_checkpoints",
+            "main() -> (f64, f64) = vjp((x: f64) -> x * x, checkpoints: 0, 2.0, 1.0);",
+            "E_AD_ARITY_MISMATCH",
+        ),
+        (
+            "grad_non_diff_bool_rejected",
+            "main() -> bool = gradient((x: bool) -> x, true);",
+            "E_AD_NON_DIFFERENTIABLE_TYPE",
+        ),
+        (
+            "hvp_wrong_arity",
+            "main() -> f64 = hvp((x: f64) -> x * x, 2.0);",
+            "E_AD_ARITY_MISMATCH",
+        ),
+        (
+            "hvp_tangent_mismatch",
+            "main() -> f64 = hvp((x: f64) -> x * x, 2.0, true);",
+            "E_AD_TANGENT_MISMATCH",
+        ),
+        (
+            "hvp_non_diff_bool",
+            "main() -> bool = hvp((x: bool) -> x, true, true);",
+            "E_AD_NON_DIFFERENTIABLE_TYPE",
+        ),
+        (
+            "jvp_wrong_arity",
+            "main() -> (f64, f64) = jvp((x: f64) -> x * x, 2.0);",
+            "E_AD_ARITY_MISMATCH",
+        ),
+        (
+            "vjp_wrong_arity",
+            "main() -> (f64, f64) = vjp((x: f64) -> x * x, 2.0, 1.0, 1.0);",
+            "E_AD_ARITY_MISMATCH",
+        ),
+        (
+            "grad_non_scalar_return",
+            "main() -> f64 = gradient((x: f64) -> (x, x), 2.0);",
+            "E_AD_NON_DIFFERENTIABLE_TYPE",
+        ),
+        (
+            "hvp_non_scalar_return",
+            "main() -> f64 = hvp((x: f64) -> (x, x), 2.0, 1.0);",
+            "E_AD_NON_DIFFERENTIABLE_TYPE",
+        ),
+        (
+            "diff_non_fn_arg",
+            "main() -> int = diff(123);",
+            "E_ARITY_MISMATCH",
+        ),
+        (
+            "diff_zero_args",
+            "main() -> int = diff();",
+            "E_ARITY_MISMATCH",
+        ),
+        (
+            "vjp_cotangent_mismatch",
+            "main() -> (f64, f64) = vjp((x: f64) -> x * x, 2.0, true);",
+            "E_AD_TANGENT_MISMATCH",
+        ),
+        (
+            "grad_wrong_arity",
+            "main() -> f64 = gradient((x: f64) -> x * x, 2.0, 3.0);",
+            "E_AD_ARITY_MISMATCH",
+        ),
+        (
+            "log_input_unit_rejected",
+            "f(p: f64 with units(\"log10(W)\")) -> f64 with units(\"m\") = (1.0 + (p without units(\"log10(W)\"))) with units(\"m\");\n\
+             main() -> f64 { d = derivative(f); d(1.0 with units(\"log10(W)\")) }\n",
+            "E_AD_UNIT_MISMATCH",
+        ),
+    ] {
+        assert_compile_diag(tag, bad_src, code)?;
+    }
+
+    // Tuple destructuring bind with units & curried vjp (exercises walk.rs tuple-bind & wire_rules curried vjp):
+    let src_tuple_units = r#"
+main() -> f64 {
+    dist, dt = (12.0 with units("m"), 3.0 with units("s"));
+    spd: f64 with units("m s^-1") = dist / dt;
+    cur = vjp((x: f64) -> x * x);
+    (_, g) = cur(3.0, 1.0);
+    (spd without units("m s^-1")) + g
+}
+"#;
+    assert_four_way(
+        "tuple_units_and_curried_vjp",
+        src_tuple_units,
+        "f64:0x4024000000000000",
+    )?;
+    Ok(())
+}
