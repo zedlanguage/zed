@@ -181,7 +181,7 @@ function verifyTocPagesAndAnchors() {
   // Zero-CDN / host-path hygiene check across static site shell assets.
   // Outbound navigation anchors to official Zed repositories/Marketplace are allowed only in index.html.
   const allowedNavLinks = [
-    /https:\/\/github\.com\/zedlanguage\/[A-Za-z0-9._/-]+/g,
+    /https:\/\/github\.com\/ZedPL\/[A-Za-z0-9._/-]+/g,
     /https:\/\/marketplace\.visualstudio\.com\/items\?itemName=zedlang\.zed/g,
   ];
   for (const rel of ['index.html', 'styles.css', 'app.js', 'landing.js', 'highlight.js', 'toc.json']) {

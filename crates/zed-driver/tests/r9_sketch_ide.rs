@@ -499,8 +499,9 @@ fn r9_sketch_ide_all_5_modules_parse_format_check_and_hygiene() -> TestRes {
 #[test]
 fn r9_sketch_ide_vscode_manifest_and_tm_grammar_rfc8259_strict() -> TestRes {
     let allowed_pkg_urls = [
-        "https://github.com/zedlanguage/zed.git",
-        "https://github.com/zedlanguage/zed/issues",
+        "https://github.com/ZedPL/zedc.git",
+        "https://github.com/ZedPL/zedc/issues",
+        "https://zedlang.org/",
         "https://zed-live-docs.web.app",
     ];
     for &rel in VSCODE_FILES {

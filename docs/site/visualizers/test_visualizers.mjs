@@ -143,7 +143,7 @@ function testCurriculumAndStaticAssets() {
     'visualizers/data_viz.js',
   ];
   const allowedNavLinks = [
-    /https:\/\/github\.com\/zedlanguage\/[A-Za-z0-9._/-]+/g,
+    /https:\/\/github\.com\/ZedPL\/[A-Za-z0-9._/-]+/g,
     /https:\/\/marketplace\.visualstudio\.com\/items\?itemName=zedlang\.zed/g,
   ];
   for (const rel of siteFiles) {

@@ -741,8 +741,8 @@ fn vscode_extension_manifest_entrypoints_and_node_smoke_suite() -> TestRes {
     let proto_http = ["http", "://"].concat();
     let proto_https = ["https", "://"].concat();
     let allowed_pkg_urls = [
-        "https://github.com/zedlanguage/zed.git",
-        "https://github.com/zedlanguage/zed/issues",
+        "https://github.com/ZedPL/zedc.git",
+        "https://github.com/ZedPL/zedc/issues",
         "https://zedlang.org/",
     ];
     for rel in required_files {

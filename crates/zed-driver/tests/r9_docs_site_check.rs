@@ -286,9 +286,9 @@ fn docs_site_files_exist_and_satisfy_hygiene_and_loc_budgets() -> Result<(), Str
     let https_scheme = ["ht", "tps://"].concat();
     let private_home = ["/", "home", "/"].concat();
     let allowed_nav_links = [
-        "https://github.com/zedlanguage/zed",
-        "https://github.com/zedlanguage/libzed",
-        "https://github.com/zedlanguage/zed-benchmarks",
+        "https://github.com/ZedPL/zedc",
+        "https://github.com/ZedPL/libzed",
+        "https://github.com/ZedPL/zed-benchmarks",
         "https://marketplace.visualstudio.com/items?itemName=zedlang.zed",
     ];
 

@@ -1,9 +1,9 @@
 # Zed Language for Visual Studio Code
 
-Official language support and `zedc lsp` client for the [Zed programming language](https://github.com/zedlanguage/zed).
+Official language support and `zedc lsp` client for the [Zed programming language](https://github.com/ZedPL/zedc).
 
 - **Live Documentation & Interactive Playground:** <https://zedlang.org/>
-- **Source Repository & Spec:** <https://github.com/zedlanguage/zed>
+- **Source Repository & Spec:** <https://github.com/ZedPL/zedc>
 
 ## Features
 

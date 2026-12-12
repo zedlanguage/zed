@@ -38,7 +38,7 @@ exclude = ["zed/corpus/ref", "docs/site/wasm/playground_crate"]
 version = "0.1.0"
 edition = "2024"
 license-file = "LICENSE"
-repository = "https://github.com/zedlanguage/zed"
+repository = "https://github.com/ZedPL/zedc"
 publish = false
 
 [workspace.dependencies]
