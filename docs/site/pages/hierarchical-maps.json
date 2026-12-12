@@ -4,12 +4,12 @@
   "tierId": "collections",
   "bfsLevel": 2,
   "anchor": "#hierarchical-maps",
-  "title": "Multi-Level Maps & Hierarchical `colspan` Tables",
-  "summary": "Nested Zed maps and indexed families (`sales[region][quarter][sku]`) form keypath trees. The interactive table visualizer below groups shared ancestor keys with exact HTML `colspan` (and `rowspan` for ragged paths) across arbitrary nesting depths.",
+  "title": "Nested Tables & Multi-Level Rollups",
+  "summary": "Organize structured metrics across nested dimensions (like region -> quarter -> revenue) and roll them up cleanly into totals and pivot summaries.",
   "highlights": [
-    "Shared keypath prefixes collapse into spanning header cells (`colspan`) automatically.",
-    "Hover any leaf cell or ancestor header to inspect its full Zed keypath `map[k1][k2][k3]`.",
-    "Edit the JSON/keypath dataset live below to test 1-, 2-, 3-, and 4-level hierarchies including ragged maps."
+    "Nested keypaths represent multi-dimensional tables cleanly without fragile string-concatenated keys.",
+    "Roll up sub-totals across regions or quarters with simple composable helpers.",
+    "Explore the interactive hierarchical table visualizer below to switch between nested column trees and row/column pivots."
   ],
   "prerequisites": [
     "morphisms-maps",
@@ -21,40 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "Nested Maps as Keypath Trees With `colspan` Grouping",
-      "body": "Multi-level Zed maps (`sales[region][subregion][quarter]`) naturally form keypath trees. Rendering them in tabular form groups shared higher-level keys with exact HTML `colspan` spans and fills ragged depths with `rowspan`, so readers immediately see both hierarchy and leaf values.",
+      "heading": "From Hierarchical Data to Interactive Pivot Tables",
+      "body": "Real-world telemetry and financial reports naturally form trees: regions contain quarters, and quarters contain product lines. In Zed, multi-level maps keep that tree structure intact so you can slice a single region or roll up an entire global total cleanly.",
       "keyPoints": [
-        "Every ancestor header's `colspan` equals the exact sum of leaf columns beneath it.",
-        "Ragged mixed-depth maps preserve both direct leaves and deeper nested sub-trees without dropping values.",
-        "Hovering any cell highlights its full keypath prefix chain up to the root."
+        "Choose a region below (`North`, `South`, or `All Regions`) and adjust the Q4 growth boost to see the rolled-up annual revenue.",
+        "Scroll down to hover any cell in the interactive nested-table visualizer and inspect its exact multi-level keypath."
       ]
     }
   ],
   "examples": [
     {
       "id": "hier-region-rollup",
-      "title": "Roll up two regional records",
-      "description": "Read two quarter fields from each region and sum the four revenues.",
+      "title": "Regional quarterly revenue rollup",
+      "description": "Rolls up quarterly figures for North, South, or both regions with an adjustable Q4 bonus.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "quarterPair(q1: int, q2: int) { .q1 = q1; .q2 = q2; }\nmain() -> int = {\n  north = quarterPair(q1: 140 + input(), q2: 168);\n  south = quarterPair(q1: 95, q2: 112);\n  north.q1 + north.q2 + south.q1 + south.q2\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
-      "expectedOutput": "int:517",
+      "code": "//@control region select options=\"0:All regions|1:North only|2:South only\" label=\"Region filter\"\n//@control q4Boost slider min=0 max=50 step=10 label=\"Q4 seasonal boost\"\n//@output result number label=\"Rolled-up revenue\" unit=\"k$\"\nrollupRegion(q1: int, q2: int, q3: int, q4: int, boost: int) -> int =\n  q1 + q2 + q3 + (q4 + boost);\n\nmain() -> int = {\n  region = 0;\n  q4Boost = 20;\n  north = rollupRegion(q1: 30, q2: 40, q3: 45, q4: 55, boost: q4Boost);\n  south = rollupRegion(q1: 25, q2: 35, q3: 30, q4: 40, boost: q4Boost);\n  if region == 1 then north else if region == 2 then south else north + south\n};",
+      "expectedOutput": "int:340",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "hier-region-rollup"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "hierarchical-maps-change-input",
-      "title": "Change the first quarter adjustment",
-      "prompt": "Set the first quarter adjustment to 5 and predict the result before running.",
-      "hint": "Compare the result with the original input of 2.",
+      "title": "Isolate the North region with a 40k Q4 boost",
+      "prompt": "Select `region = 1` (North only) and `q4Boost = 40` to verify `30 + 40 + 45 + (55 + 40) = 210`.",
+      "hint": "Notice how both regions reuse the exact same `rollupRegion` helper.",
       "mode": "executable",
-      "tryCode": "quarterPair(q1: int, q2: int) { .q1 = q1; .q2 = q2; }\nmain() -> int = {\n  north = quarterPair(q1: 140 + input(), q2: 168);\n  south = quarterPair(q1: 95, q2: 112);\n  north.q1 + north.q2 + south.q1 + south.q2\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
-      "expectedOutput": "int:520",
-      "wasm": "hier-region-rollup"
+      "tryCode": "//@control region select options=\"0:All regions|1:North only|2:South only\" label=\"Region filter\"\n//@control q4Boost slider min=0 max=50 step=10 label=\"Q4 seasonal boost\"\n//@output result number label=\"Rolled-up revenue\" unit=\"k$\"\nrollupRegion(q1: int, q2: int, q3: int, q4: int, boost: int) -> int =\n  q1 + q2 + q3 + (q4 + boost);\n\nmain() -> int = {\n  region = 1;\n  q4Boost = 40;\n  north = rollupRegion(q1: 30, q2: 40, q3: 45, q4: 55, boost: q4Boost);\n  south = rollupRegion(q1: 25, q2: 35, q3: 30, q4: 40, boost: q4Boost);\n  if region == 1 then north else if region == 2 then south else north + south\n};",
+      "expectedOutput": "int:210"
     }
   ],
   "visualizer": {

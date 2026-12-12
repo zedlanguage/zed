@@ -5,8 +5,12 @@
   "bfsLevel": 1,
   "anchor": "#hello-ports",
   "title": "Programs & Capability Ports",
-  "summary": "Programs with I/O receive capability ports through MainArgs. Pure computations can use main() without ports.",
-  "highlights": [],
+  "summary": "In Zed, side effects never happen behind your back. Programs that write output or read files receive explicit capability ports through `main(m: MainArgs)`.",
+  "highlights": [
+    "A function without port parameters is guaranteed to be pure — it cannot print, touch disk, or call the network.",
+    "Push output to standard output cleanly using `m.stdout <- \"Hello, Zed!\\n\";`.",
+    "Because ports are ordinary arguments, testing I/O code needs no mocking frameworks."
+  ],
   "prerequisites": [
     "showcase-overview"
   ],
@@ -16,59 +20,59 @@
   ],
   "sections": [
     {
-      "heading": "Explicit Capability Ports Replace Ambient Globals",
-      "body": "Zed programs never access global `stdout`, filesystem, clock, or network handles implicitly. Executables receive explicit capability ports through `main(m: MainArgs)` and push values with the port operator `<-`. The companion below computes how many bytes a batch of lines will write.",
+      "heading": "Explicit Capabilities Keep Programs Honest",
+      "body": "If you read a Zed function signature and do not see a port parameter, you know immediately that calling it cannot modify files, read environment variables, or talk to the network. Only entry points like `main(m: MainArgs)` receive system ports, and you pass down only the specific ports each helper truly needs.",
       "keyPoints": [
-        "Functions without port parameters are guaranteed pure and safe to parallelize or memoize.",
-        "Port pushes (`m.stdout <- line`) compose cleanly with deterministic test doubles."
+        "Use `m.stdout <- text;` to write UTF-8 text to standard output.",
+        "Pure helper functions (like `bannerSize` in the second tab) run without `MainArgs` at all.",
+        "Try the live `main(m: MainArgs)` example below and pick different greetings to see captured standard output appear immediately!"
       ],
-      "surfaceCode": "main(m: MainArgs) { m.stdout <- \"ready\\n\"; }"
+      "surfaceCode": "main(m: MainArgs) {\n  m.stdout <- \"Hello, Zed!\\n\";\n}"
     }
   ],
   "examples": [
     {
       "id": "ports-stdout-push",
-      "title": "Size a batch of output lines",
-      "description": "Each ready line occupies five text bytes and one newline.",
+      "title": "Write a greeting to stdout",
+      "description": "Pushes a live message through the explicit `m.stdout` capability port and returns its byte length.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "lineBytes(lines: int) -> int = lines * \"ready\".byte_len + lines;\nmain() -> int = lineBytes(lines: input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+      "code": "//@control greeting select options=\"\\\"Hello, Zed!\\\\n\\\":Hello, Zed!|\\\"Ready to build!\\\\n\\\":Ready to build!|\\\"Ports keep I/O explicit.\\\\n\\\":Ports keep I/O explicit.\" label=\"Message to print\"\n//@output stdout text label=\"Captured stdout\"\n//@output result number label=\"Bytes written\" unit=\"bytes\"\nmain(m: MainArgs) -> int = {\n  greeting = \"Hello, Zed!\\n\";\n  m.stdout <- greeting;\n  greeting.byte_len\n};",
       "expectedOutput": "int:12",
       "expectedTypes": [
-        "main: () -> int"
+        "main: ({ args: [Utf8String], env: Map(Utf8String, Utf8String), stderr: [Utf8String], stdin: [Utf8String], stdout: [Utf8String] }) -> int"
       ],
-      "wasm": "ports-stdout-push"
+      "expectedStdout": "Hello, Zed!\n"
     },
     {
       "id": "ports-pure-helper",
-      "title": "Size repeated banners",
-      "description": "Multiply the byte length of one message by the number of messages.",
+      "title": "Pure helper with no ports",
+      "description": "Pure functions omit MainArgs completely — the compiler guarantees zero hidden side effects.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "main() -> int = input() * 14;\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control lines slider min=1 max=10 step=1 label=\"Lines to send\"\n//@output result number label=\"Estimated size\" unit=\"bytes\"\nestimateBytes(lines: int) -> int = lines * (\"ready\\n\".byte_len);\n\nmain() -> int = {\n  lines = 4;\n  estimateBytes(lines:)\n};",
+      "expectedOutput": "int:24",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "ports-pure-helper"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "hello-ports-change-input",
-      "title": "Change the lines to write",
-      "prompt": "Set the lines to write to 3 and predict the result before running.",
-      "hint": "Compare the result with the original input of 2.",
+      "title": "Print a two-line status report",
+      "prompt": "Write two separate messages to `m.stdout` and return the combined byte length.",
+      "hint": "Each `m.stdout <- ...;` appends to stdout in exact program order.",
       "mode": "executable",
-      "tryCode": "lineBytes(lines: int) -> int = lines * \"ready\".byte_len + lines;\nmain() -> int = lineBytes(lines: input());\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:18",
-      "wasm": "ports-stdout-push"
+      "tryCode": "//@output stdout text label=\"Captured stdout\"\n//@output result number label=\"Total bytes\" unit=\"bytes\"\nmain(m: MainArgs) -> int = {\n  first = \"Step 1: ok\\n\";\n  second = \"Step 2: done\\n\";\n  m.stdout <- first;\n  m.stdout <- second;\n  first.byte_len + second.byte_len\n};",
+      "expectedOutput": "int:24",
+      "expectedStdout": "Step 1: ok\nStep 2: done\n"
     },
     {
       "id": "ports-try-dead-effectless",
-      "title": "Verify that a pure Form-0 block is statically rejected",
-      "prompt": "Try writing a Form-0 block containing only `_unused = 1;` with no port write, and observe `E_DEAD_EFFECTLESS_BLOCK`.",
-      "hint": "Every Form-0 block must perform a genuine external write (`writesExternal`); pure dead blocks never compile silently.",
+      "title": "Pure block with no return value and no I/O",
+      "prompt": "A block that neither returns a value nor writes to an output port does nothing at all — Zed flags it immediately.",
+      "hint": "Either return a value (or dot-exposed field) from the block, or perform an output write on a port.",
       "mode": "expected_error",
       "tryCode": "noop() {\n  _unused = 1;\n}",
       "expectedErrorCode": "E_DEAD_EFFECTLESS_BLOCK"

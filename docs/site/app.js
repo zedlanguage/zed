@@ -17,9 +17,12 @@ import {
   renderTypeLatticeSvg,
   renderUnitsSvg,
 } from './visualizers/data_viz.js';
-import { sourceDigit } from './runtime/lesson_wasm.js';
-import { evaluateWorkbench, formatWorkbenchOutput, resetWorkbenchSession } from './workbench.js';
+import { highlightZed } from './highlight.js';
 import { initLandingShowcase } from './landing.js';
+import { mountCodeEditor } from './runtime/code_editor.js';
+import { renderControlsBar, renderOutputPanel } from './runtime/controls_ui.js';
+import { parseDirectives, writeBindingValue } from './runtime/directives.js';
+import { createPlaygroundRunner } from './runtime/playground_wasm.js';
 
 const state = {
   toc: null,
@@ -28,17 +31,19 @@ const state = {
   expandedTiers: new Set(),
 };
 
-function getRunner() {
-  if (typeof window !== 'undefined' && window.ZedDocsRunner && typeof window.ZedDocsRunner.evaluateTopic === 'function') {
-    return window.ZedDocsRunner;
+function getPlayground() {
+  if (typeof window !== 'undefined' && window.ZedPlayground && typeof window.ZedPlayground.evaluate === 'function') {
+    return window.ZedPlayground;
   }
-  return null;
+  const runner = createPlaygroundRunner();
+  if (typeof window !== 'undefined') window.ZedPlayground = runner;
+  return runner;
 }
 
 function updateRunnerBadge() {
   const el = document.getElementById('runner-badge');
   if (!el) return;
-  el.textContent = getRunner() ? 'Standalone WebAssembly' : 'Runner unavailable';
+  el.textContent = 'Live Zed Compiler (Wasm)';
 }
 
 function buildFlatTopics(toc) {
@@ -176,8 +181,8 @@ function mountVisualizer(container, vizSpec) {
     const redraw = () => {
       stage.innerHTML = renderDdgSvg({ parallelBool });
       readout.textContent = parallelBool
-        ? 'Independent DDG lanes + cooperative &&& short-circuit cancellation.'
-        : 'Sequential evaluation baseline without parallel boolean lanes.';
+        ? 'Independent expressions run side by side in parallel, and &&& cancels the sibling branch as soon as either side returns false.'
+        : 'Sequential evaluation baseline: each branch waits for the previous one to finish.';
     };
     controls.querySelector('[data-toggle]').addEventListener('click', (e) => {
       parallelBool = !parallelBool;
@@ -315,6 +320,15 @@ function renderTopic(index) {
   const highlights = (topic.highlights || [])
     .map((h) => `<li>${escapeHtml(h)}</li>`)
     .join('');
+  const examples = Array.isArray(topic.examples) && topic.examples.length > 0
+    ? topic.examples
+    : [topic.example];
+  const hasMultipleExamples = examples.length > 1;
+  const experiments = Array.isArray(topic.experiments) && topic.experiments.length > 0
+    ? topic.experiments
+    : [topic.experiment].filter(Boolean);
+  const runnableExp = experiments.find((e) => e.mode === 'executable') || experiments[0];
+  const errorExps = experiments.filter((e) => e.mode === 'expected_error');
 
   view.innerHTML = `
     <header class="topic-header">
@@ -325,99 +339,142 @@ function renderTopic(index) {
     ${highlights ? `<ul class="highlight-list">${highlights}</ul>` : ''}
     <section class="card" data-example-card>
       <div class="card-head">
-        <h2>Run a lesson</h2>
+        <h2>Interactive Playground</h2>
         <div class="viz-toolbar">
-          <select class="mini-btn" data-profile aria-label="ReactivityProfile"><option value="#tiny">#tiny</option><option value="#balanced">#balanced</option><option value="#throughput">#throughput</option><option value="#playground" selected>#playground</option></select>
           <button class="mini-btn" type="button" data-run>Run</button>
+          <button class="mini-btn" type="button" data-format>Format</button>
           <button class="mini-btn" type="button" data-reset>Reset</button>
         </div>
       </div>
-      <p data-description></p>
-      <div class="lesson-controls"><label>Example <select data-example>${topic.examples.map((e,i) => `<option value="${i}">${escapeHtml(e.title)}</option>`).join('')}</select></label>
-      <label>Input (whole units reach the lesson) <input type="range" min="0" max="99" step="1" data-input><output data-position></output></label>
-      <label>Reference input <input type="number" min="0" max="9" step="1" data-reference></label></div>
-      <textarea class="code-editor" spellcheck="false" aria-label="Editable Zed code example">${escapeHtml(topic.example.code)}</textarea>
+      ${hasMultipleExamples ? `<div class="example-tabs" role="tablist" aria-label="Examples" data-example-tabs>${examples.map((e, i) => `<button type="button" role="tab" class="example-tab${i === 0 ? ' is-active' : ''}" aria-selected="${i === 0}" data-example-idx="${i}">${escapeHtml(e.title)}</button>`).join('')}</div>` : ''}
+      <p class="lesson-desc" data-description></p>
+      <div class="controls-bar" data-controls hidden></div>
+      <div data-editor-host></div>
       <div class="output-pane">
-        <div class="output-label">Output</div>
-        <pre data-output></pre>
-        <div class="inlay-strip" data-inlays></div>
-        <div class="viz-stage" data-reactive-dag></div>
-        <div data-live-table></div><figure><figcaption>Recent Wasm results</figcaption><div data-history></div></figure>
+        <div class="output-label">Live Output</div>
+        <div data-output-panel></div>
+        <details class="types-details" data-types-wrap hidden>
+          <summary>Inferred types</summary>
+          <div class="types-list" data-inlays></div>
+        </details>
       </div>
     </section>
-    ${topic.sections.map(s => `<section class="card"><h2>${escapeHtml(s.heading)}</h2><p>${escapeHtml(s.body)}</p><ul>${s.keyPoints.map(k => `<li>${escapeHtml(k)}</li>`).join('')}</ul>${s.surfaceCode ? `<pre><code>${escapeHtml(s.surfaceCode)}</code></pre>` : ''}</section>`).join('')}
-    ${topic.experiments.filter(e => e.mode === 'expected_error').map(e => `<details class="card"><summary>${escapeHtml(e.title)}</summary><p>${escapeHtml(e.prompt)}</p><pre><code>${escapeHtml(e.tryCode)}</code></pre><p>Compiler diagnostic <code>${escapeHtml(e.expectedErrorCode)}</code></p></details>`).join('')}
-    <section class="card experiment-card">
+    ${topic.sections.map((s) => `<section class="card"><h2>${escapeHtml(s.heading)}</h2><p>${escapeHtml(s.body)}</p><ul>${s.keyPoints.map((k) => `<li>${escapeHtml(k)}</li>`).join('')}</ul>${s.surfaceCode ? `<pre class="lesson-code-block"><code>${highlightZed(s.surfaceCode)}</code></pre>` : ''}</section>`).join('')}
+    ${errorExps.map((e, i) => `<details class="card"><summary>${escapeHtml(e.title)} &mdash; <code>${escapeHtml(e.expectedErrorCode)}</code></summary><p>${escapeHtml(e.prompt)}</p><pre class="lesson-code-block"><code>${highlightZed(parseDirectives(e.tryCode).visibleCode)}</code></pre><p class="experiment-hint"><strong>Why Zed catches this:</strong> ${escapeHtml(e.hint)}</p><button class="mini-btn" type="button" data-load-err="${i}">Try in Playground</button></details>`).join('')}
+    ${runnableExp ? `<section class="card experiment-card">
       <div class="card-head">
-        <h2>Guided In-Place Experiment</h2>
-        <button class="mini-btn" type="button" data-load-exp>Load Experiment into Editor</button>
+        <h2>Try It Yourself</h2>
+        <button class="mini-btn" type="button" data-load-exp>Load Challenge into Editor</button>
       </div>
-      <p>${escapeHtml(topic.experiment.prompt)}</p>
-      <p class="experiment-hint"><strong>Hint:</strong> ${escapeHtml(topic.experiment.hint)}</p>
-    </section>
+      <p>${escapeHtml(runnableExp.prompt)}</p>
+      <p class="experiment-hint"><strong>Hint:</strong> ${escapeHtml(runnableExp.hint)}</p>
+    </section>` : ''}
   `;
 
-  const editor = view.querySelector('.code-editor');
-  const outputEl = view.querySelector('[data-output]');
-  const inlayEl = view.querySelector('[data-inlays]');
-  const dagEl = view.querySelector('[data-reactive-dag]');
-  const profEl = view.querySelector('[data-profile]');
-  const slider = view.querySelector('[data-input]');
+  const controlsEl = view.querySelector('[data-controls]');
+  const editorHost = view.querySelector('[data-editor-host]');
+  const outputPanel = view.querySelector('[data-output-panel]');
+  const typesWrap = view.querySelector('[data-types-wrap]');
+  const inlaysEl = view.querySelector('[data-inlays]');
   const description = view.querySelector('[data-description]');
-  description.textContent = topic.example.description;
-  const reference = view.querySelector('[data-reference]');
-  reference.value = sourceDigit(editor.value);
-  const exampleSelect = view.querySelector('[data-example]');
-  const table = view.querySelector('[data-live-table]');
-  const history = view.querySelector('[data-history]');
-  const position = view.querySelector('[data-position]');
-  let request = 0;
-  async function runEval() {
-    const ticket = ++request;
-    const ticks = Number(slider.value);
-    position.textContent = (ticks / 10).toFixed(1);
+
+  let activeExampleIdx = 0;
+  let activeSpec = parseDirectives(examples[0].code);
+  let activeCtrlHandle = { syncFromCode() {} };
+  let requestSeq = 0;
+  let debounceTimer = null;
+
+  const editor = mountCodeEditor(editorHost, activeSpec.visibleCode, {
+    ariaLabel: 'Editable Zed code example',
+    onChange(code) {
+      activeCtrlHandle.syncFromCode(code);
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => runEval(code), 140);
+    },
+    onRun() {
+      runEval(editor.getValue());
+    },
+  });
+
+  async function runEval(sourceCode = editor.getValue()) {
+    const ticket = ++requestSeq;
     try {
-      const result = await evaluateWorkbench(getRunner(), topic, editor.value, profEl.value, ticks, reference.valueAsNumber);
-      if (ticket !== request) return;
-      outputEl.textContent = formatWorkbenchOutput(result.res);
-      inlayEl.textContent = (result.res.inlays ?? []).join(' · ');
-      dagEl.innerHTML = result.svg;
-      table.innerHTML = result.table;
-      history.innerHTML = result.chart;
-    } catch (error) {
-      if (ticket !== request) return;
-      outputEl.textContent = 'Error: ' + error.message;
-      for (const el of [inlayEl, dagEl, table, history]) el.replaceChildren();
+      const res = await getPlayground().evaluate(sourceCode);
+      if (ticket !== requestSeq) return;
+      renderOutputPanel(outputPanel, res, activeSpec.outputs);
+      const inlays = Array.isArray(res.inlays) ? res.inlays : [];
+      if (res.ok && inlays.length > 0) {
+        typesWrap.hidden = false;
+        inlaysEl.innerHTML = inlays.map((t) => `<span class="type-chip">${escapeHtml(t)}</span>`).join('');
+      } else {
+        typesWrap.hidden = true;
+        inlaysEl.innerHTML = '';
+      }
+    } catch (err) {
+      if (ticket !== requestSeq) return;
+      renderOutputPanel(outputPanel, { ok: false, error: String(err?.message || err) }, []);
+      typesWrap.hidden = true;
     }
   }
-  function syncEditor() {
-    const digit = sourceDigit(editor.value);
-    if (digit !== null) slider.value = digit * 10;
-    runEval();
+
+  function loadRawSource(rawCode, descText) {
+    activeSpec = parseDirectives(rawCode);
+    description.textContent = descText || '';
+    editor.setValue(activeSpec.visibleCode, { silent: true });
+    activeCtrlHandle = renderControlsBar(controlsEl, activeSpec.controls, {
+      onControlChange(varName, literal) {
+        const updated = writeBindingValue(editor.getValue(), varName, literal);
+        editor.setValue(updated, { silent: true });
+        runEval(updated);
+      },
+    });
+    runEval(activeSpec.visibleCode);
   }
-  function selectSource(code) {
-    description.textContent = topic.examples[exampleSelect.value].description;
-    resetWorkbenchSession(getRunner(), topic);
-    editor.value = code;
-    reference.value = sourceDigit(code);
-    syncEditor();
+
+  function selectExample(idx) {
+    activeExampleIdx = idx;
+    for (const btn of view.querySelectorAll('[data-example-idx]')) {
+      const isCur = Number(btn.getAttribute('data-example-idx')) === idx;
+      btn.classList.toggle('is-active', isCur);
+      btn.setAttribute('aria-selected', String(isCur));
+    }
+    loadRawSource(examples[idx].code, examples[idx].description);
   }
-  syncEditor();
-  editor.addEventListener('input', syncEditor);
-  reference.addEventListener('input', runEval);
-  slider.addEventListener('input', () => {
-    editor.value = editor.value.replace(/"dial:\d"/, '"dial:' + Math.floor(slider.value / 10) + '"');
-    runEval();
+
+  selectExample(0);
+
+  for (const btn of view.querySelectorAll('[data-example-idx]')) {
+    btn.addEventListener('click', () => selectExample(Number(btn.getAttribute('data-example-idx'))));
+  }
+  view.querySelector('[data-run]')?.addEventListener('click', () => runEval(editor.getValue()));
+  view.querySelector('[data-format]')?.addEventListener('click', async () => {
+    try {
+      const res = await getPlayground().format(editor.getValue());
+      if (res.ok && typeof res.formatted === 'string') {
+        editor.setValue(res.formatted, { silent: true });
+        activeCtrlHandle.syncFromCode(res.formatted);
+        runEval(res.formatted);
+      } else {
+        renderOutputPanel(outputPanel, res, []);
+      }
+    } catch (err) {
+      renderOutputPanel(outputPanel, { ok: false, error: String(err?.message || err) }, []);
+    }
   });
-  exampleSelect.addEventListener('change', () => selectSource(topic.examples[exampleSelect.value].code));
-  view.querySelector('[data-run]').addEventListener('click', runEval);
-  profEl.addEventListener('change', runEval);
-  view.querySelector('[data-reset]').addEventListener('click', () => selectSource(topic.examples[exampleSelect.value].code));
-  view.querySelector('[data-load-exp]').addEventListener('click', () => {
-    exampleSelect.value = 0;
-    selectSource(topic.experiment.tryCode);
+  view.querySelector('[data-reset]')?.addEventListener('click', () => selectExample(activeExampleIdx));
+  view.querySelector('[data-load-exp]')?.addEventListener('click', () => {
+    loadRawSource(runnableExp.tryCode, runnableExp.prompt);
     editor.focus();
   });
+  for (const btn of view.querySelectorAll('[data-load-err]')) {
+    btn.addEventListener('click', () => {
+      const errExp = errorExps[Number(btn.getAttribute('data-load-err'))];
+      if (!errExp) return;
+      loadRawSource(errExp.tryCode, `${errExp.title}: ${errExp.prompt}`);
+      editor.focus();
+      view.querySelector('[data-example-card]')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
   if (topic.visualizer) mountVisualizer(view, topic.visualizer);
 
   const prevBtn = document.getElementById('prev-topic');
@@ -425,7 +482,7 @@ function renderTopic(index) {
   const progress = document.getElementById('bfs-progress');
   if (prevBtn) prevBtn.disabled = index === 0;
   if (nextBtn) nextBtn.disabled = index === state.flatTopics.length - 1;
-  if (progress) progress.textContent = `BFS Topic ${index + 1} of ${state.flatTopics.length}`;
+  if (progress) progress.textContent = `Topic ${index + 1} of ${state.flatTopics.length}`;
 
   if (window.location.hash !== topic.anchor) {
     window.history.replaceState(null, '', topic.anchor);

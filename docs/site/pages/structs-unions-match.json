@@ -4,9 +4,13 @@
   "tierId": "essentials",
   "bfsLevel": 1,
   "anchor": "#structs-unions-match",
-  "title": "Structs, `with`, Structural Unions & `match`",
-  "summary": "Structs are immutable structural records updated via `with { ... }`. Structural unions combine structs and atoms with `|`, and `match` verifies exhaustiveness while narrowing each branch.",
-  "highlights": [],
+  "title": "Structs, `with` Updates & Exhaustive `match`",
+  "summary": "Model domain data with immutable structs, produce updated copies cleanly using `with { ... }`, and handle every variant safely using exhaustive `match` expressions.",
+  "highlights": [
+    "Structs are immutable values — `point with { x: 10 }` returns an updated copy without mutating the original.",
+    "Structural unions combine tags and structs naturally using `|`.",
+    "`match` checks at compile time that every possible case is covered."
+  ],
   "prerequisites": [
     "bindings-blocks",
     "functions-ufcs"
@@ -17,40 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "Immutable Structs, `with` Updates, and Structural Subtyping",
-      "body": "Structs declare named immutable fields with optional defaults and methods (`Point.manhattan()`). Update fields persistently using `p with { x = ... }` while leaving `p` untouched. Functions taking structural record types `{ x: int, y: int }` accept any struct carrying those fields.",
+      "heading": "Immutable Updates Without Boilerplate",
+      "body": "When updating one field of a struct, `with { ... }` copies only what changed — and under the hood, Zed reuses the memory in place whenever nobody else holds a reference to the old value. Combining structs with `match` makes state transitions concise and impossible to leave half-handled.",
       "keyPoints": [
-        "Struct construction always uses named fields: `Point(x: 10, y: 20)`.",
-        "`with { ... }` creates an updated copy (reusing memory in place when refcount == 1).",
-        "`match` checks exhaustiveness across literals, ranges, atoms, and tuples."
+        "Use the radio control below to move the robot north, east, or sprint diagonally and watch its Manhattan distance from the origin update.",
+        "Try adding a new direction atom like `#west` to the union — Zed will tell you right away if you forget to handle it in `match`!"
       ]
     }
   ],
   "examples": [
     {
       "id": "structs-with-and-match",
-      "title": "Immutable struct update with `with` and method call",
-      "description": "Constructs `Point`, updates `x` persistently with `with`, and sums coordinates via a method.",
+      "title": "Move a 2D point using `with` and `match`",
+      "description": "Applies a chosen movement command to an immutable Point struct and computes its distance from (0, 0).",
       "mode": "executable",
       "parityCheck": false,
-      "code": "struct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\nmain() -> int = {\n  p = Point(x: 10, y: 20);\n  q = shift(p:, dx: 10 + input());\n  q.manhattan()\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control stepSize slider min=1 max=10 step=1 label=\"Step size\"\n//@control moveDir radio options=\"#east:East (+x)|#north:North (+y)|#diag:Diagonal (+x,+y)\" label=\"Direction\"\n//@output result number label=\"Manhattan distance from origin\"\nstruct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\ntype Move = #east | #north | #diag;\n\nstep(p: Point, dir: Move, dist: int) -> Point = match dir {\n  #east -> p with { x = p.x + dist },\n  #north -> p with { y = p.y + dist },\n  #diag -> p with { x = p.x + dist, y = p.y + dist },\n};\n\nmain() -> int = {\n  origin = Point(x: 3, y: 4);\n  stepSize = 5;\n  moveDir = #east;\n  moved = step(p: origin, dir: moveDir, dist: stepSize);\n  moved.manhattan()\n};",
+      "expectedOutput": "int:12",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "structs-with-and-match"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "structs-unions-match-change-input",
-      "title": "Change the shift offset",
-      "prompt": "Set the shift offset to 5 and predict the result before running.",
-      "hint": "Compare the result with the original input of 2.",
+      "title": "Move diagonally by 6 steps",
+      "prompt": "Switch `moveDir` to `#diag` and `stepSize` to `6`, updating both `x` and `y` at once.",
+      "hint": "Origin (3, 4) shifted diagonally by 6 becomes (9, 10), giving `9 + 10 = 19`.",
       "mode": "executable",
-      "tryCode": "struct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\nmain() -> int = {\n  p = Point(x: 10, y: 20);\n  q = shift(p:, dx: 10 + input());\n  q.manhattan()\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
-      "expectedOutput": "int:45",
-      "wasm": "structs-with-and-match"
+      "tryCode": "//@control stepSize slider min=1 max=10 step=1 label=\"Step size\"\n//@control moveDir radio options=\"#east:East (+x)|#north:North (+y)|#diag:Diagonal (+x,+y)\" label=\"Direction\"\n//@output result number label=\"Manhattan distance from origin\"\nstruct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\ntype Move = #east | #north | #diag;\n\nstep(p: Point, dir: Move, dist: int) -> Point = match dir {\n  #east -> p with { x = p.x + dist },\n  #north -> p with { y = p.y + dist },\n  #diag -> p with { x = p.x + dist, y = p.y + dist },\n};\n\nmain() -> int = {\n  origin = Point(x: 3, y: 4);\n  stepSize = 6;\n  moveDir = #diag;\n  moved = step(p: origin, dir: moveDir, dist: stepSize);\n  moved.manhattan()\n};",
+      "expectedOutput": "int:19"
     }
   ]
 }

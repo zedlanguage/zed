@@ -484,11 +484,11 @@ fn reactive_playground_cross_validates_wasm_shim_and_node_browser_runner() -> Te
         !runner_js.contains("DEFAULT_BROWSER_SHIM_WASM"),
         "reactive_runner.js must not reintroduce the legacy DEFAULT_BROWSER_SHIM_WASM stub"
     );
-    let quantize_wasm = fs::read(repo_root().join("docs/site/wasm/quantize.wasm"))?;
+    let playground_wasm = fs::read(repo_root().join("docs/site/wasm/zed_playground.wasm"))?;
     assert_eq!(
-        &quantize_wasm[0..4],
+        &playground_wasm[0..4],
         b"\0asm",
-        "docs/site/wasm/quantize.wasm must be a real Wasm binary"
+        "docs/site/wasm/zed_playground.wasm must be a real Wasm binary"
     );
 
     let tmp = TempDirGuard::new("wasm_shim")?;
@@ -565,6 +565,11 @@ fn docs_runtime_assets_satisfy_loc_and_offline_hygiene() -> TestRes {
         "docs/site/runtime/min_heap.js",
         "docs/site/runtime/reactive_parser.js",
         "docs/site/runtime/reactive_runner.js",
+        "docs/site/runtime/playground_wasm.js",
+        "docs/site/runtime/directives.js",
+        "docs/site/runtime/code_editor.js",
+        "docs/site/runtime/controls_ui.js",
+        "docs/site/runtime/lesson_wasm.js",
         "docs/site/runtime/zed0_runner.js",
         "docs/site/runtime/test_reactive_runner.mjs",
         "docs/site/runtime/test_reactive_regressions.mjs",
@@ -587,8 +592,8 @@ fn docs_runtime_assets_satisfy_loc_and_offline_hygiene() -> TestRes {
     }
     let index_html = read_repo_file("docs/site/index.html")?;
     assert!(
-        index_html.contains("runtime/reactive_runner.js"),
-        "index.html must wire runtime/reactive_runner.js"
+        index_html.contains("runtime/playground_wasm.js"),
+        "index.html must wire runtime/playground_wasm.js"
     );
     Ok(())
 }

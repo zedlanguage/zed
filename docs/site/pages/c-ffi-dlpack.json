@@ -4,9 +4,13 @@
   "tierId": "systems",
   "bfsLevel": 4,
   "anchor": "#c-ffi-dlpack",
-  "title": "Symmetric `O(N)` DAG C FFI, DLPack & Isolation",
-  "summary": "Zed exports self-contained C11/C++11 headers (`<prefix>.h`) with compiler-verified `_Static_assert` layouts, `O(N)` shared-DAG arenas freed in `O(1)`, read-only DLPack v1.0 tensors, and Landlock+seccomp process isolation.",
-  "highlights": [],
+  "title": "Clean C Interop, Headers & Overflow Safety",
+  "summary": "Export Zed functions directly to C and C++ with `@export(\"c\")`. Zed generates verified C11 headers and checks fixed-width boundaries so integer overflows cannot sneak across the FFI boundary.",
+  "highlights": [
+    "Fixed-width types like `i32` map directly onto standard C types (`int32_t`) with checked ranges.",
+    "Trying to return an unchecked `a + b` as `i32` when inputs could overflow is rejected at compile time.",
+    "Widening the return type (`(a: i32, b: i32) -> i64`) lets Zed prove zero overflow across every possible 32-bit input."
+  ],
   "prerequisites": [
     "showcase-ad-proofs-ffi",
     "contracts-erased"
@@ -17,45 +21,43 @@
   ],
   "sections": [
     {
-      "heading": "Symmetric `O(N)` DAG C FFI, DLPack v1.0, and Process Isolation",
-      "body": "Zed generates standalone C11 headers (`<prefix>.h`) with compiler-emitted `_Static_assert` layout checks and canonical BLAKE3 ABI digests. Shared-DAG values marshal in `O(N)` arena time with `O(1)` release, read-only DLPack v1.0 tensors cross zero-copy, and untrusted foreign libraries run inside Landlock + seccomp workers returning `#lost` or `#signal` on crash.",
+      "heading": "Safe Fixed-Width Math Across Language Boundaries",
+      "body": "In C, signed 32-bit integer overflow is undefined behavior. In Zed, fixed-width types like `i32` and `i64` are exact subsets of mathematical `int`. Widening the return type of `addSafe(a: i32, b: i32) -> i64` proves every possible 32-bit sum fits cleanly with zero overflow!",
       "keyPoints": [
-        "Untrusted `@foreign` calls declare `#lost` in their return union so worker faults never crash the host.",
-        "`@export(\"c\")` functions expose clean C-ABI signatures with zero compiler runtime leakage."
+        "Use the sliders below to add two bounded integers cleanly.",
+        "Open the \"Try in Playground\" error example below to see Zed statically refuse an unchecked `i32 + i32 -> i32` overflow!"
       ]
     }
   ],
   "examples": [
     {
       "id": "ffi-export-and-foreign-contract",
-      "title": "Compute the result of an exported addition",
-      "description": "The native C export accepts two i32 values. The browser calls the same addition through the standalone Wasm entry.",
+      "title": "Overflow-checked C-exportable addition",
+      "description": "Adds two range-bounded values whose sum is statically guaranteed to fit in a 32-bit C integer.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "@export(\"c\")\naddExport(a: i32, b: i32) -> i64 = a + b;\nmain() -> int = addExport(a: 39, b: input());\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+      "code": "//@control left slider min=-100 max=100 step=10 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=10 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = 30;\n  right = 12;\n  addSafe(a: left, b: right)\n};",
       "expectedOutput": "int:42",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "ffi-export-and-foreign-contract"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "c-ffi-dlpack-change-input",
-      "title": "Change the right operand",
-      "prompt": "Set the right operand to 4 and predict the result before running.",
-      "hint": "Compare the result with the original input of 3.",
+      "title": "Add negative and positive bounded values",
+      "prompt": "Set `left = -40` and `right = 90` — widening to `i64` handles every `i32` pair cleanly, producing `50`.",
+      "hint": "Because every `i32 + i32` fits strictly inside `i64`, Zed proves zero overflow at compile time.",
       "mode": "executable",
-      "tryCode": "@export(\"c\")\naddExport(a: i32, b: i32) -> i64 = a + b;\nmain() -> int = addExport(a: 39, b: input());\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
-      "expectedOutput": "int:43",
-      "wasm": "ffi-export-and-foreign-contract"
+      "tryCode": "//@control left slider min=-100 max=100 step=10 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=10 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = -40;\n  right = 90;\n  addSafe(a: left, b: right)\n};",
+      "expectedOutput": "int:50"
     },
     {
       "id": "ffi-try-narrow-overflow",
-      "title": "Watch interval refinement catch silent 32-bit overflow",
-      "prompt": "Try narrowing the return type of `a + b` from `i64` back to `i32`, and watch Zed reject the overflow statically with `E_RETURN_TYPE_MISMATCH`.",
-      "hint": "Because `i32` is the exact interval refinement `int[-2147483648..=2147483647]`, `a + b` widens to `int[-4294967296..=4294967294]`.",
+      "title": "Unbounded i32 addition rejected at compile time",
+      "prompt": "Adding two arbitrary `i32` values could overflow `2^31 - 1`, so Zed rejects returning `a + b` directly as `i32`.",
+      "hint": "Narrow the input bounds (like `int[-1000..=1000]`) or widen the return type to `i64` / `int`.",
       "mode": "expected_error",
       "tryCode": "@export(\"c\")\naddNarrow(a: i32, b: i32) -> i32 = a + b;",
       "expectedErrorCode": "E_RETURN_TYPE_MISMATCH"

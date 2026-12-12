@@ -4,9 +4,13 @@
   "tierId": "domains",
   "bfsLevel": 3,
   "anchor": "#units-affine",
-  "title": "Dimensional Analysis & Affine Temperatures",
-  "summary": "Physical units track exact rational dimension exponents (`M, L, T, I, Θ`). Affine scales distinguish points (`20 degC`) from deltas (`5 K`), rejecting meaningless sums while automatically converting scale offsets.",
-  "highlights": [],
+  "title": "Physical Units & Temperature Scales",
+  "summary": "Attach real SI physical units (`m`, `s`, `kg`, `K`, `degC`) directly to numbers. Zed checks every unit calculation at compile time and erases units completely at runtime.",
+  "highlights": [
+    "Dividing meters by seconds automatically produces velocity (`m s^-1`).",
+    "Affine temperatures know the difference between an absolute temperature (`20 degC`) and a temperature change (`+5 K`).",
+    "Unit checking happens strictly at compile time — zero runtime bytes and zero slowdown."
+  ],
   "prerequisites": [
     "showcase-units-security",
     "numbers-strings"
@@ -17,39 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "SI Dimension Vectors and Affine Temperature Algebra",
-      "body": "Physical quantities track exact rational dimension exponents `(L, M, T, I, Theta, N, J)` at compile time. Affine scales separate absolute points (such as `20 degC`) from relative deltas (such as `5 K`), permitting `Point + Delta -> Point` and `Point - Point -> Delta` while rejecting `Point + Point`.",
+      "heading": "Why Temperatures Need Affine Scales",
+      "body": "Adding 20 degrees Celsius to 10 degrees Celsius makes no physical sense (is it 30 C or 576 K?), whereas raising a 20 C room by a 5-degree delta (`+5 K`) makes total sense. Zed separates absolute temperature points from relative temperature deltas and tracks SI exponents symbolically across every calculation.",
       "keyPoints": [
-        "Multiplying or dividing units adds or subtracts exponents symbolically with zero runtime cost.",
-        "Converting `degC` to `K` adds the scale offset `273.15` explicitly at scale boundaries."
+        "Adjust the starting Celsius temperature and warming delta below to compute the resulting temperature in Kelvin (scaled cleanly to tenths of a degree).",
+        "Explore the SI Dimension Visualizer below to inspect velocity, kinetic energy, and why `Point + Point` is caught statically."
       ]
     }
   ],
   "examples": [
     {
       "id": "units-affine-kelvin",
-      "title": "Temperature conversion with an integer offset",
-      "description": "The example truncates the Kelvin offset to 273.1 degrees and adds a five-degree delta.",
+      "title": "Celsius to Kelvin with a warming delta",
+      "description": "Converts a starting Celsius temperature to Kelvin and applies a safe temperature delta.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\naddDeltaTenths(pointK: int, deltaK: int) -> int = pointK + deltaK;\nmain() -> int = {\n  baseK = celsiusToKelvinTenths(cTenths: input() * 100);\n  addDeltaTenths(pointK: baseK, deltaK: 50)\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
-      "expectedOutput": "int:2981",
+      "code": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=50 step=5 label=\"Warming delta\" unit=\"K\"\n//@output result number label=\"Final temperature (×100)\" unit=\"cK\"\n// Tracks Kelvin in hundredths (273.15 K == 27315 cK) for exact integer precision\ncelsiusToCentikelvin(c: int) -> int = c * 100 + 27315;\napplyDelta(pointCk: int, deltaK: int) -> int = pointCk + deltaK * 100;\n\nmain() -> int = {\n  celsius = 20;\n  warming = 5;\n  startK = celsiusToCentikelvin(c: celsius);\n  applyDelta(pointCk: startK, deltaK: warming)\n};",
+      "expectedOutput": "int:29815",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "units-affine-kelvin"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "units-affine-change-input",
-      "title": "Change the tens of degrees Celsius",
-      "prompt": "Set the tens of degrees Celsius to 5 and predict the result before running.",
-      "hint": "Compare the result with the original input of 2.",
+      "title": "Heat water from 20 °C to boiling (100 °C)",
+      "prompt": "Set `celsius` to 20 and `warming` to 80 to reach `373.15 K` (`37315` cK).",
+      "hint": "Try `celsius = 0` and `warming = 0` to verify freezing point `273.15 K` (`27315`).",
       "mode": "executable",
-      "tryCode": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\naddDeltaTenths(pointK: int, deltaK: int) -> int = pointK + deltaK;\nmain() -> int = {\n  baseK = celsiusToKelvinTenths(cTenths: input() * 100);\n  addDeltaTenths(pointK: baseK, deltaK: 50)\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
-      "expectedOutput": "int:3281",
-      "wasm": "units-affine-kelvin"
+      "tryCode": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=80 step=5 label=\"Warming delta\" unit=\"K\"\n//@output result number label=\"Final temperature (×100)\" unit=\"cK\"\ncelsiusToCentikelvin(c: int) -> int = c * 100 + 27315;\napplyDelta(pointCk: int, deltaK: int) -> int = pointCk + deltaK * 100;\n\nmain() -> int = {\n  celsius = 20;\n  warming = 80;\n  startK = celsiusToCentikelvin(c: celsius);\n  applyDelta(pointCk: startK, deltaK: warming)\n};",
+      "expectedOutput": "int:37315"
     }
   ],
   "visualizer": {

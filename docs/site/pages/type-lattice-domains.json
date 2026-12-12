@@ -4,9 +4,13 @@
   "tierId": "internals",
   "bfsLevel": 5,
   "anchor": "#type-lattice-domains",
-  "title": "Set-Theoretic Subtyping & Domain Lattice",
-  "summary": "Zed decides `S <: T` by checking emptiness of `S \\ T` across reduced integer intervals, congruences, bit-masks, and structural products/unions — enabling exact dead-branch pruning and automatic bounds elimination.",
-  "highlights": [],
+  "title": "Flow-Sensitive Narrowing & Range Types",
+  "summary": "Zed tracks exact integer intervals and automatically narrows variable types inside every `if` and `match` branch — eliminating redundant checks and proving branches safe.",
+  "highlights": [
+    "Checking `if x > 0` narrows `x` to `int[1..]` inside the `then` branch automatically.",
+    "Checking `else if x < 0` leaves `x` narrowed to the exact singleton `0` in the final `else` branch!",
+    "Explore the type lattice visualizer below to inspect subset and difference relationships."
+  ],
   "prerequisites": [
     "showcase-types-failures",
     "failure-as-data"
@@ -17,39 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "Semantic Subtyping `S <: T iff empty(S \\ T)` & Refinement Types",
-      "body": "Rather than nominal subclass hierarchies, Zed represents types and refinement domains in a hash-consed disjunctive normal form over carrier masks, exact integer intervals (`u8 = int[0..=255]`), modular congruences, and structural records. Subtyping reduces directly to semantic emptiness of `S & !T`, enabling exact occurrence typing, overflow-free interval refinement checking, and dead-branch elimination.",
+      "heading": "How Branches Narrow Types Automatically",
+      "body": "In Zed, types are mathematical sets of values. When you write `if x > 0 then ... else if x < 0 then ... else ...`, the compiler intersects `x`'s set with each condition. By the time execution reaches the final `else`, Zed knows mathematically that `x` can ONLY be `0` — no casts or assertions needed.",
       "keyPoints": [
-        "Every conditional branch narrows variables via set intersection (`x > 0`) and complement (`x <= 0`).",
-        "Integer refinement domains track reduced products of intervals and stride congruences in `O(1)` per operation."
+        "Slide `x` across negative, zero, and positive values below to see how each narrowed branch responds.",
+        "Because `x` is proven non-zero inside the `x > 0` and `x < 0` branches, dividing by `x` there never even needs a `#divByZero` handler!"
       ]
     }
   ],
   "examples": [
     {
       "id": "lattice-occurrence-narrowing",
-      "title": "Exact trichotomy narrowing across conditional arms",
-      "description": "Narrows `x: int` into positive, negative, and exact singleton `0` across branches.",
+      "title": "Automatic non-zero narrowing eliminates `#divByZero`",
+      "description": "Divides 100 by `x` cleanly inside narrowed branches where Zed proves `x != 0` statically.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "classify(x: int) -> int = if x > 0 then 1 else if x < 0 then -1 else 0;\nmain() -> int = classify(x: input() - 5) + 41;\n\ninput() -> i32 = \"dial:9\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control value slider min=-10 max=10 step=1 label=\"Input x (try negative, 0, positive)\"\n//@output result badge label=\"Narrowed result\"\n// Inside `x != 0`, Zed proves `x` cannot be zero, so `100 div x` needs no fallback!\nsafeScale(x: int) -> int =\n  if x != 0 then 100 div x else 0;\n\nmain() -> int = {\n  value = 5;\n  safeScale(x: value)\n};",
+      "expectedOutput": "int:20",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "lattice-occurrence-narrowing"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "type-lattice-domains-change-input",
-      "title": "Change the offset from five",
-      "prompt": "Set the offset from five to 3 and predict the result before running.",
-      "hint": "Compare the result with the original input of 9.",
+      "title": "Test a negative input with zero fallback boilerplate",
+      "prompt": "Slide `value` to `-4` to pass `x != 0` and compute `100 div -4 = -25` with zero runtime `#divByZero` check.",
+      "hint": "Notice there is not a single `else #divByZero` anywhere in `safeScale` — the type checker proved division safe!",
       "mode": "executable",
-      "tryCode": "classify(x: int) -> int = if x > 0 then 1 else if x < 0 then -1 else 0;\nmain() -> int = classify(x: input() - 5) + 41;\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:40",
-      "wasm": "lattice-occurrence-narrowing"
+      "tryCode": "//@control value slider min=-10 max=10 step=1 label=\"Input x (try negative, 0, positive)\"\n//@output result badge label=\"Narrowed result\"\nsafeScale(x: int) -> int =\n  if x != 0 then 100 div x else 0;\n\nmain() -> int = {\n  value = -4;\n  safeScale(x: value)\n};",
+      "expectedOutput": "int:-25"
     }
   ],
   "visualizer": {

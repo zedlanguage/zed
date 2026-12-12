@@ -4,9 +4,13 @@
   "tierId": "systems",
   "bfsLevel": 4,
   "anchor": "#perceus-persistent",
-  "title": "Perceus Reuse & Persistent PAM/PVec Sharing",
-  "summary": "Zed's collections use weight-balanced `WB(3,2)` persistent trees and 32-way radix `PVec`s. Updates copy only `O(log n)` spine nodes when shared, and mutate directly in place when Perceus proves refcount == 1.",
-  "highlights": [],
+  "title": "Perceus Reuse & Persistent Snapshots",
+  "summary": "Enjoy safe immutable snapshots without paying full-copy costs: shared collections copy only `O(log n)` path nodes, while unshared values reuse memory directly in place.",
+  "highlights": [
+    "Keep an older snapshot alive while building a modified version — zero accidental aliasing bugs.",
+    "When nobody else holds a reference (`rc == 1`), Perceus reuses the old allocation in place automatically.",
+    "Explore the persistent tree visualizer below to see structural sharing in action."
+  ],
   "prerequisites": [
     "morphisms-maps",
     "showcase-parallel-memory"
@@ -17,39 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "Precise Perceus Reuse & `WB(3,2)` Persistent Collections",
-      "body": "Zed's collections back onto weight-balanced `WB(3,2)` PAM trees and 32-way radix `PVec`s. When an older snapshot stays live, updates copy only the `O(log n)` spine and share unchanged subtrees in `O(1)`. When Perceus statically or dynamically observes `rc == 1`, the update mutates the node directly in place with zero allocation.",
+      "heading": "Best of Both Worlds: Value Safety Plus In-Place Speed",
+      "body": "Taking a snapshot of a list in Zed is `O(1)` because values are immutable. When you append an item to create `next`, `base` stays completely intact — so you can compare before and after safely. And whenever `base` is no longer needed afterward, the compiler automatically reuses its buffer in place!",
       "keyPoints": [
-        "Deterministic immediate drop (`live_objects() == 0` on exit) with zero GC pauses.",
-        "Zero-allocation iterative teardown prevents stack overflow on arbitrarily deep structures."
+        "Slide `newItem` below to append a different number to `next` while `base` remains untouched.",
+        "Toggle `keepSnapshot` to compare summing both versions vs. summing just the updated list."
       ]
     }
   ],
   "examples": [
     {
       "id": "perceus-persistent-snapshot",
-      "title": "Retaining an older snapshot while transforming a sequence",
-      "description": "Keeps `base` alive while producing `next`, summing both without aliasing bugs.",
+      "title": "Immutable snapshot vs. updated collection",
+      "description": "Appends a new value to produce `next` while keeping the original `base` snapshot completely intact.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "sumAll(xs: Vec(int)) -> int = {\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\nmain() -> int = {\n  base = [10, 20, 30];\n  offset = input();\n  next = loop i {\n    initial .items: Vec(int) = [];\n    while i < base.len;\n    v = base[i] else #outOfBounds -> 0;\n    items' = items.push(v + offset);\n  }.items;\n  sumAll(xs: base) + sumAll(xs: next)\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
-      "expectedOutput": "int:123",
+      "code": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  base = [10, 20, 30];\n  newItem = 15;\n  keepSnapshot = true;\n  next = base ++ [newItem];\n  if keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)\n};",
+      "expectedOutput": "int:135",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "perceus-persistent-snapshot"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "perceus-persistent-change-input",
-      "title": "Change the increment per element",
-      "prompt": "Set the increment per element to 4 and predict the result before running.",
-      "hint": "Compare the result with the original input of 1.",
+      "title": "Compare snapshot-retained vs. updated-only totals",
+      "prompt": "Set `newItem` to 40 and `keepSnapshot` to `false` so only `next` (`10 + 20 + 30 + 40 = 100`) is summed.",
+      "hint": "When `base` is dead after creating `next`, Perceus can reuse its storage without copying.",
       "mode": "executable",
-      "tryCode": "sumAll(xs: Vec(int)) -> int = {\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\nmain() -> int = {\n  base = [10, 20, 30];\n  offset = input();\n  next = loop i {\n    initial .items: Vec(int) = [];\n    while i < base.len;\n    v = base[i] else #outOfBounds -> 0;\n    items' = items.push(v + offset);\n  }.items;\n  sumAll(xs: base) + sumAll(xs: next)\n};\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
-      "expectedOutput": "int:132",
-      "wasm": "perceus-persistent-snapshot"
+      "tryCode": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  base = [10, 20, 30];\n  newItem = 40;\n  keepSnapshot = false;\n  next = base ++ [newItem];\n  if keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)\n};",
+      "expectedOutput": "int:100"
     }
   ],
   "visualizer": {

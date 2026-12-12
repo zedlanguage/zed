@@ -9,7 +9,7 @@
       "tierId": "showcase",
       "bfsLevel": 0,
       "anchor": "#showcase-overview",
-      "title": "Why Zed? Scripting Ergonomics, Systems Speed",
+      "title": "Why Zed? Friendly Syntax, Native Speed",
       "path": "pages/showcase-overview.json",
       "visualizerKind": null
     },
@@ -18,7 +18,7 @@
       "tierId": "showcase",
       "bfsLevel": 0,
       "anchor": "#showcase-blocks-records",
-      "title": "Block Results and Dot-Exposed Fields",
+      "title": "Block Results & Dot-Exposed Fields",
       "path": "pages/showcase-blocks-records.json",
       "visualizerKind": null
     },
@@ -27,7 +27,7 @@
       "tierId": "showcase",
       "bfsLevel": 0,
       "anchor": "#showcase-types-failures",
-      "title": "Set-Theoretic Types & Failure-as-Data",
+      "title": "Exact Types & Failure-as-Data",
       "path": "pages/showcase-types-failures.json",
       "visualizerKind": "type_lattice"
     },
@@ -36,7 +36,7 @@
       "tierId": "showcase",
       "bfsLevel": 0,
       "anchor": "#showcase-units-security",
-      "title": "Physical Units, Affine Scales & Security Facets",
+      "title": "Physical Units & Constant-Time Security",
       "path": "pages/showcase-units-security.json",
       "visualizerKind": "units"
     },
@@ -45,7 +45,7 @@
       "tierId": "showcase",
       "bfsLevel": 0,
       "anchor": "#showcase-parallel-memory",
-      "title": "Deterministic Perceus Memory & Fearless Parallelism",
+      "title": "Automatic Parallelism & Deterministic Memory",
       "path": "pages/showcase-parallel-memory.json",
       "visualizerKind": "dag"
     },
@@ -54,7 +54,7 @@
       "tierId": "showcase",
       "bfsLevel": 0,
       "anchor": "#showcase-ad-proofs-ffi",
-      "title": "Automatic Differentiation, Staging & O(N) DAG C FFI",
+      "title": "Automatic Calculus, Staging & C Interop",
       "path": "pages/showcase-ad-proofs-ffi.json",
       "visualizerKind": null
     },
@@ -81,7 +81,7 @@
       "tierId": "essentials",
       "bfsLevel": 1,
       "anchor": "#numbers-strings",
-      "title": "Exact `int`/`rat`, IEEE `f64`, and Strings",
+      "title": "Exact Integers, Floats & UTF-8 Strings",
       "path": "pages/numbers-strings.json",
       "visualizerKind": null
     },
@@ -90,7 +90,7 @@
       "tierId": "essentials",
       "bfsLevel": 1,
       "anchor": "#functions-ufcs",
-      "title": "Functions, Named Args, UFCS & `~infix~`",
+      "title": "Functions, Named Arguments & Dot-Chaining",
       "path": "pages/functions-ufcs.json",
       "visualizerKind": null
     },
@@ -99,7 +99,7 @@
       "tierId": "essentials",
       "bfsLevel": 1,
       "anchor": "#structs-unions-match",
-      "title": "Structs, `with`, Structural Unions & `match`",
+      "title": "Structs, `with` Updates & Exhaustive `match`",
       "path": "pages/structs-unions-match.json",
       "visualizerKind": null
     },
@@ -117,7 +117,7 @@
       "tierId": "collections",
       "bfsLevel": 2,
       "anchor": "#morphisms-maps",
-      "title": "Sequences, Sets & Maps as Morphisms",
+      "title": "Lists, Sets & Maps as Unified Collections",
       "path": "pages/morphisms-maps.json",
       "visualizerKind": null
     },
@@ -126,7 +126,7 @@
       "tierId": "collections",
       "bfsLevel": 2,
       "anchor": "#remapping-grouping",
-      "title": "Grouping, Multi-Key Sorting & Projection",
+      "title": "Grouping, Bucketing & Aggregation",
       "path": "pages/remapping-grouping.json",
       "visualizerKind": null
     },
@@ -135,7 +135,7 @@
       "tierId": "collections",
       "bfsLevel": 2,
       "anchor": "#hierarchical-maps",
-      "title": "Multi-Level Maps & Hierarchical `colspan` Tables",
+      "title": "Nested Tables & Multi-Level Rollups",
       "path": "pages/hierarchical-maps.json",
       "visualizerKind": "map_table"
     },
@@ -144,7 +144,7 @@
       "tierId": "collections",
       "bfsLevel": 2,
       "anchor": "#indexed-families",
-      "title": "Indexed Families & Anti-Diagonal Wavefronts",
+      "title": "Dynamic Programming & Wavefront Grids",
       "path": "pages/indexed-families.json",
       "visualizerKind": "wavefront"
     },
@@ -153,7 +153,7 @@
       "tierId": "domains",
       "bfsLevel": 3,
       "anchor": "#ddg-parallelism",
-      "title": "DDG Auto-Parallelism & Canonical Reductions",
+      "title": "Auto-Parallel Expressions & Deterministic Sums",
       "path": "pages/ddg-parallelism.json",
       "visualizerKind": "dag"
     },
@@ -162,7 +162,7 @@
       "tierId": "domains",
       "bfsLevel": 3,
       "anchor": "#frames-dbsp",
-      "title": "Bounded Frame Rings (`frames[-k]`) & DBSP Waves",
+      "title": "Sliding Windows & Incremental Streams",
       "path": "pages/frames-dbsp.json",
       "visualizerKind": "frame_ring"
     },
@@ -171,7 +171,7 @@
       "tierId": "domains",
       "bfsLevel": 3,
       "anchor": "#units-affine",
-      "title": "Dimensional Analysis & Affine Temperatures",
+      "title": "Physical Units & Temperature Scales",
       "path": "pages/units-affine.json",
       "visualizerKind": "units"
     },
@@ -180,7 +180,7 @@
       "tierId": "domains",
       "bfsLevel": 3,
       "anchor": "#tensors-ad",
-      "title": "Tensor Layouts & Automatic Differentiation",
+      "title": "Exact Calculus & Automatic Differentiation",
       "path": "pages/tensors-ad.json",
       "visualizerKind": "tensor_layout"
     },
@@ -189,7 +189,7 @@
       "tierId": "systems",
       "bfsLevel": 4,
       "anchor": "#perceus-persistent",
-      "title": "Perceus Reuse & Persistent PAM/PVec Sharing",
+      "title": "Perceus Reuse & Persistent Snapshots",
       "path": "pages/perceus-persistent.json",
       "visualizerKind": "persistent_tree"
     },
@@ -198,7 +198,7 @@
       "tierId": "systems",
       "bfsLevel": 4,
       "anchor": "#contracts-erased",
-      "title": "Contracts, `@law`, `@erased` & `@approx`",
+      "title": "Zero-Cost Contracts & `@erased` Ghost Fields",
       "path": "pages/contracts-erased.json",
       "visualizerKind": null
     },
@@ -207,7 +207,7 @@
       "tierId": "systems",
       "bfsLevel": 4,
       "anchor": "#c-ffi-dlpack",
-      "title": "Symmetric `O(N)` DAG C FFI, DLPack & Isolation",
+      "title": "Clean C Interop, Headers & Overflow Safety",
       "path": "pages/c-ffi-dlpack.json",
       "visualizerKind": "dbsp"
     },
@@ -216,7 +216,7 @@
       "tierId": "internals",
       "bfsLevel": 5,
       "anchor": "#type-lattice-domains",
-      "title": "Set-Theoretic Subtyping & Domain Lattice",
+      "title": "Flow-Sensitive Narrowing & Range Types",
       "path": "pages/type-lattice-domains.json",
       "visualizerKind": "type_lattice"
     },
@@ -225,7 +225,7 @@
       "tierId": "internals",
       "bfsLevel": 5,
       "anchor": "#interleaved-pe",
-      "title": "Interleaved Checking, `mix` & Futamura Projections",
+      "title": "Compile-Time Partial Evaluation (`mix`)",
       "path": "pages/interleaved-pe.json",
       "visualizerKind": null
     },
@@ -234,7 +234,7 @@
       "tierId": "internals",
       "bfsLevel": 5,
       "anchor": "#egraph-certs-zir",
-      "title": "E-Graphs, Farkas Proof Certificates & RVSDG ZIR",
+      "title": "Certified Optimizations & Machine-Checked Safety",
       "path": "pages/egraph-certs-zir.json",
       "visualizerKind": null
     }

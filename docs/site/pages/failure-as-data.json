@@ -5,8 +5,12 @@
   "bfsLevel": 1,
   "anchor": "#failure-as-data",
   "title": "Failure-as-Data & Exhaustive Recovery",
-  "summary": "Operations that can fail return unions carrying descriptive failure atoms (`#divByZero`, `#outOfBounds`, `#notFound`, `#invalid`). Handle them locally with `else`, propagate them naturally, or eliminate them statically.",
-  "highlights": [],
+  "summary": "Chain fallible steps cleanly without nested `if` ladders or hidden exceptions. Handle each failure atom explicitly with `else` or `match`, and Zed verifies nothing slips through.",
+  "highlights": [
+    "A function returning `int | #empty | #tooLarge` documents every possible failure right in its type.",
+    "Chained `else` clauses let you handle specific failures differently — or recover with sensible defaults.",
+    "Adding a new failure tag automatically highlights every caller that needs to decide what to do."
+  ],
   "prerequisites": [
     "showcase-types-failures",
     "structs-unions-match"
@@ -17,39 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "Explicit Failure Atoms and Local Recovery",
-      "body": "Instead of throwing hidden exceptions, fallible operations return tagged unions such as `int | #divByZero` or `int | #outOfBounds`. Callers either recover inline with `expr else #atom -> defaultVal`, match exhaustively, or propagate the atom in their own return type.",
+      "heading": "Readable Happy Paths With Guaranteed Error Handling",
+      "body": "When you combine multiple steps that might fail (like looking up an item in a list and dividing by its value), Zed unions their possible failure tags automatically. You can write the happy path cleanly and attach targeted `else` handlers right where recovery makes sense.",
       "keyPoints": [
-        "Multiple failure atoms compose cleanly in unions (`int | #outOfBounds | #divByZero`).",
-        "Because failure atoms are ordinary values, control flow stays 100% explicit and optimizable."
+        "Slide `slot` outside `0..2` to trigger `#outOfBounds`, or pick slot `1` (which holds `0`) to trigger `#divByZero`!",
+        "Each failure tag can return its own distinct recovery value or message."
       ]
     }
   ],
   "examples": [
     {
       "id": "failure-chained-else",
-      "title": "Composing `#outOfBounds` and `#divByZero` handlers",
-      "description": "Handles both array bounds and integer division failures locally using `else`.",
+      "title": "Two-step lookup and divide with distinct recovery",
+      "description": "Looks up a divisor by index and divides 120 by it — handling both `#outOfBounds` and `#divByZero` cleanly.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 0\n};\nmain() -> int = safeFetchDiv(xs: [10, 20], idx: input(), d: 2);\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 valid; slot 1 is 0)\"\n//@output result badge label=\"Recovered result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\nmain() -> int = {\n  divisors = [6, 0, 12];\n  slot = 0;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> -1\n    else #divByZero -> 0\n};",
+      "expectedOutput": "int:20",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "failure-chained-else"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "failure-as-data-change-input",
-      "title": "Change the array index",
-      "prompt": "Set the array index to 1 and predict the result before running.",
-      "hint": "Compare the result with the original input of 5.",
+      "title": "Hit the #outOfBounds recovery branch",
+      "prompt": "Set `slot` to `4` (past the end of the 3-element list) and watch `#outOfBounds -> -1` handle it safely.",
+      "hint": "Try `slot = 1` too — it hits `#divByZero -> 0` instead!",
       "mode": "executable",
-      "tryCode": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 0\n};\nmain() -> int = safeFetchDiv(xs: [10, 20], idx: input(), d: 2);\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
-      "expectedOutput": "int:10",
-      "wasm": "failure-chained-else"
+      "tryCode": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 valid; slot 1 is 0)\"\n//@output result badge label=\"Recovered result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\nmain() -> int = {\n  divisors = [6, 0, 12];\n  slot = 4;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> -1\n    else #divByZero -> 0\n};",
+      "expectedOutput": "int:-1"
     }
   ]
 }

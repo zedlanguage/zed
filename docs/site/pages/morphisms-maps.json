@@ -4,9 +4,13 @@
   "tierId": "collections",
   "bfsLevel": 2,
   "anchor": "#morphisms-maps",
-  "title": "Sequences, Sets & Maps as Morphisms",
-  "summary": "Every collection is a keyed morphism (`K -> V`). Arrays/sequences are keyed by `0..<len`, ordered maps preserve sorted key order, and `.slice` retains original keys.",
-  "highlights": [],
+  "title": "Lists, Sets & Maps as Unified Collections",
+  "summary": "In Zed, sequences `[T]` and maps `K -> V` share one clean conceptual model: both map keys to values, so indexing, filtering, transforming, and folding feel completely uniform.",
+  "highlights": [
+    "A list `[10, 20, 30]` is simply a mapping from integer indices `0, 1, 2` to values.",
+    "Comprehensions and structured loops transform and aggregate collections concisely without manual index boilerplate.",
+    "Bounds-checked indexing ensures you can never read past the end of a collection."
+  ],
   "prerequisites": [
     "bindings-blocks",
     "failure-as-data"
@@ -18,40 +22,37 @@
   ],
   "sections": [
     {
-      "heading": "Collections as Keyed Morphisms",
-      "body": "Sequences, arrays, sets, and ordered maps share a unified morphism model `K -> V`. Sequences map integer indices `0..<len` to values, indexing safely returns `V | #outOfBounds`, and `for` comprehensions build transformed sequences without mutating the source.",
+      "heading": "One Mental Model Across Lists and Maps",
+      "body": "Instead of memorizing completely different APIs for arrays, lists, and dictionaries, Zed treats collections uniformly as finite mappings from keys to values. Filtering and accumulating over a list works cleanly with `loop` and `initial`, and the compiler lowers these loops directly into tight native code.",
       "keyPoints": [
-        "Indexing `xs[i]` is always bounds-checked unless the index domain proves `0 <= i < len(xs)`.",
-        "`for i in 0..<n { expr }` constructs a new persistent sequence directly.",
-        "Persistent slices share backing storage without copying unchanged elements."
+        "Move the `minItem` slider to filter which prices qualify, and toggle `includeTax` to add 10% to each matching item.",
+        "Notice how `total' = total + ...` makes the state transition from one iteration to the next crystal clear."
       ]
     }
   ],
   "examples": [
     {
       "id": "morphisms-comprehension-sum",
-      "title": "Build and sum a transformed sequence",
-      "description": "Doubles each element into a new sequence and sums the result in a loop.",
+      "title": "Filter and sum a price list",
+      "description": "Sums all cart prices at or above a chosen threshold, with an optional 10% tax toggle.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "main() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  doubled = loop i {\n    initial .items: Vec(int) = [];\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    items' = items.push(if v > threshold then v * 2 else 0);\n  }.items;\n  r = loop i {\n    initial .total = 0;\n    while i < doubled.len;\n    v = doubled[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:0\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 20;\n  includeTax = false;\n  res = loop i {\n    initial .total = 0;\n    while i < prices.len;\n    p = prices[i] else #outOfBounds -> 0;\n    adjusted = if includeTax then p + (p div 10 else #divByZero -> 0) else p;\n    total' = if p >= minPrice then total + adjusted else total;\n  };\n  res.total\n};",
+      "expectedOutput": "int:140",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "morphisms-comprehension-sum"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "morphisms-maps-change-input",
-      "title": "Change the filter threshold",
-      "prompt": "Set the filter threshold to 3 and predict the result before running.",
-      "hint": "Compare the result with the original input of 0.",
+      "title": "Enable 10% tax on items priced 30 and up",
+      "prompt": "Set `minPrice` to 30 and `includeTax` to `true`, summing `33 + 44 + 55 = 132`.",
+      "hint": "Items 10 and 20 are filtered out because they are below `minPrice`.",
       "mode": "executable",
-      "tryCode": "main() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  doubled = loop i {\n    initial .items: Vec(int) = [];\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    items' = items.push(if v > threshold then v * 2 else 0);\n  }.items;\n  r = loop i {\n    initial .total = 0;\n    while i < doubled.len;\n    v = doubled[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:38",
-      "wasm": "morphisms-comprehension-sum"
+      "tryCode": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 30;\n  includeTax = true;\n  res = loop i {\n    initial .total = 0;\n    while i < prices.len;\n    p = prices[i] else #outOfBounds -> 0;\n    adjusted = if includeTax then p + (p div 10 else #divByZero -> 0) else p;\n    total' = if p >= minPrice then total + adjusted else total;\n  };\n  res.total\n};",
+      "expectedOutput": "int:132"
     }
   ]
 }

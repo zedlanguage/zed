@@ -4,9 +4,13 @@
   "tierId": "collections",
   "bfsLevel": 2,
   "anchor": "#indexed-families",
-  "title": "Indexed Families & Anti-Diagonal Wavefronts",
-  "summary": "Write dynamic programming directly as recurrence equations over index domains (`d[i in 0..=n][j in 0..=m] = ...`). Zed analyzes the dependency stencil and schedules each anti-diagonal wavefront in parallel.",
-  "highlights": [],
+  "title": "Dynamic Programming & Wavefront Grids",
+  "summary": "Express grid recurrences (like shortest paths or Pascal's triangle) directly as mathematical equations — and let Zed schedule independent diagonal cells in parallel.",
+  "highlights": [
+    "Grid recurrences like `paths(r, c) = paths(r - 1, c) + paths(r, c - 1)` read just like math.",
+    "Cells along each anti-diagonal (`r + c == step`) depend only on earlier diagonals, so they can run concurrently.",
+    "Explore the interactive wavefront grid below to step through each parallel anti-diagonal."
+  ],
   "prerequisites": [
     "morphisms-maps"
   ],
@@ -16,39 +20,37 @@
   ],
   "sections": [
     {
-      "heading": "Dynamic Programming as Recurrence Families",
-      "body": "Dynamic programming problems express directly as indexed recurrences over a rectangular domain. When cell `(i, j)` depends only on `(i - 1, j)` and `(i, j - 1)`, the compiler certifies a positive hyperplane normal `n = (1, 1)` so every cell along anti-diagonal `i + j == t` runs in parallel.",
+      "heading": "Counting Lattice Paths Clearly",
+      "body": "Suppose a robot starts at the top-left corner `(0, 0)` of a grid and can move only right or down. The number of distinct routes to cell `(r, c)` is simply the sum of routes arriving from above `(r - 1, c)` and from the left `(r, c - 1)`.",
       "keyPoints": [
-        "Strict hyperplane progress (`n . d_k >= 1`) guarantees acyclicity and deterministic wavefront barriers.",
-        "Zero manual thread synchronization is needed when writing recurrences."
+        "Adjust the grid rows and columns sliders below to count exact lattice paths instantly.",
+        "Use the wavefront visualizer below to see how every highlighted diagonal can compute in parallel once the previous diagonal completes."
       ]
     }
   ],
   "examples": [
     {
       "id": "families-binomial-grid",
-      "title": "Lattice-path recurrence (central binomial `C(6, 3)`)",
-      "description": "Computes Pascal/lattice paths `d(i, j) = d(i - 1, j) + d(i, j - 1)` for a `3 x 3` grid.",
+      "title": "Grid path counter (Pascal's triangle)",
+      "description": "Counts the exact number of down-and-right paths across an adjustable rows × cols grid.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 then 1\n  else paths(i: i - 1, j:) + paths(i:, j: j - 1);\nmain() -> int = paths(i: input(), j: 3);\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+      "code": "//@control rows slider min=1 max=6 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=6 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\npaths(r: int, c: int) -> int =\n  if r <= 0 || c <= 0 then 1 else paths(r: r - 1, c:) + paths(r:, c: c - 1);\n\nmain() -> int = {\n  rows = 3;\n  cols = 3;\n  paths(r: rows, c: cols)\n};",
       "expectedOutput": "int:20",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "families-binomial-grid"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "indexed-families-change-input",
-      "title": "Change the grid rows",
-      "prompt": "Set the grid rows to 4 and predict the result before running.",
-      "hint": "Compare the result with the original input of 3.",
+      "title": "Expand to a 4 × 3 grid",
+      "prompt": "Increase `rows` to 4 while keeping `cols` at 3 — Pascal's triangle gives `C(7, 3) = 35` routes.",
+      "hint": "Notice how symmetric the grid is: `(4, 3)` and `(3, 4)` always have the exact same number of paths!",
       "mode": "executable",
-      "tryCode": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 then 1\n  else paths(i: i - 1, j:) + paths(i:, j: j - 1);\nmain() -> int = paths(i: input(), j: 3);\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
-      "expectedOutput": "int:35",
-      "wasm": "families-binomial-grid"
+      "tryCode": "//@control rows slider min=1 max=6 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=6 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\npaths(r: int, c: int) -> int =\n  if r <= 0 || c <= 0 then 1 else paths(r: r - 1, c:) + paths(r:, c: c - 1);\n\nmain() -> int = {\n  rows = 4;\n  cols = 3;\n  paths(r: rows, c: cols)\n};",
+      "expectedOutput": "int:35"
     }
   ],
   "visualizer": {

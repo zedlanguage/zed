@@ -4,9 +4,13 @@
   "tierId": "internals",
   "bfsLevel": 5,
   "anchor": "#egraph-certs-zir",
-  "title": "E-Graphs, Farkas Proof Certificates & RVSDG ZIR",
-  "summary": "Optimizing rewrites and linear-inequality proofs emit compact certificates checked by a tiny, dependency-free Trusted Computing Base (`zed-verify`) whose soundness is machine-checked in Lean 4 (`--trust=0`).",
-  "highlights": [],
+  "title": "Certified Optimizations & Machine-Checked Safety",
+  "summary": "Every algebraic simplification and bounds proof in Zed's optimizer produces a compact certificate checked by a tiny verifier whose soundness is formally proved in Lean 4.",
+  "highlights": [
+    "Algebraic rewrites (like `(x + x) + (x * 0) -> 2 * x`) are checked against formal rewrite certificates.",
+    "A tiny independent verifier validates optimizer output before native code generation.",
+    "You get aggressive optimization without blindly trusting thousands of lines of compiler rewrite rules."
+  ],
   "prerequisites": [
     "interleaved-pe",
     "type-lattice-domains"
@@ -17,40 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "Congruence-Closure E-Graphs, Tiny Lean-Verified TCB, and Self-Hosting",
-      "body": "Algebraic rewrites run in a flat-arena congruence-closure e-graph with Knuth-Dijkstra acyclic cost extraction. Rather than trusting optimizer heuristics, rewrites, Farkas linear-inequality bounds, and DDG `TraceOrderCert` schedules emit compact certificates replayed by the tiny dependency-free `zed-verify` Trusted Computing Base, whose core soundness theorems are verified in Lean 4 (`--trust=0`).",
+      "heading": "Fast Code You Can Independently Verify",
+      "body": "Compiler optimizer bugs are notoriously subtle. Zed takes a proof-carrying approach: the optimizer explores equivalent algebraic forms using an e-graph and emits a compact step-by-step witness that a small, formally verified checker validates in milliseconds.",
       "keyPoints": [
-        "Strict IEEE-754 float ops and `@cryptosafe` wipe regions are guarded against unsound algebraic rewrites.",
-        "All RVSDG ZIR lowering, Perceus RC insertion, and backend emission preserve 4-way differential parity.",
-        "Zed's compiler passes and bootstrap standard library (`libzed`) are progressively self-hosted in pure Zed."
+        "Slide `x` below to verify that the unsimplified algebraic formula and its simplified form always agree (`100%` match!).",
+        "Try changing the expression in the editor — for example `(x * 3) - x` vs `x * 2` — and see it verify live."
       ]
     }
   ],
   "examples": [
     {
       "id": "egraph-certified-identity",
-      "title": "Evaluate an algebraic identity",
-      "description": "Compare the result of (x + x) + (x * 0) with twice the input.",
+      "title": "Algebraic equivalence check",
+      "description": "Compares `(x + x) + (x * 0)` against `2 * x` and confirms they stay equal for every input.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\nmain() -> int = linearIdentity(x: 20 + input());\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control x slider min=-20 max=20 step=1 label=\"Test value x\"\n//@output result status label=\"Algebraic identity holds?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() -> bool = {\n  x = 9;\n  unsimplified(x:) == simplified(x:)\n};",
+      "expectedOutput": "bool:true",
       "expectedTypes": [
-        "main: () -> int"
-      ],
-      "wasm": "egraph-certified-identity"
+        "main: () -> bool"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "egraph-certs-zir-change-input",
-      "title": "Change the offset from twenty",
-      "prompt": "Set the offset from twenty to 2 and predict the result before running.",
-      "hint": "Compare the result with the original input of 1.",
+      "title": "Check negative values too",
+      "prompt": "Slide `x` to `-14` and verify the algebraic identity holds for negative integers as well.",
+      "hint": "Try editing `simplified` to `x * 3` in the editor — the output badge immediately flips to `false`!",
       "mode": "executable",
-      "tryCode": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\nmain() -> int = linearIdentity(x: 20 + input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
-      "expectedOutput": "int:44",
-      "wasm": "egraph-certified-identity"
+      "tryCode": "//@control x slider min=-20 max=20 step=1 label=\"Test value x\"\n//@output result status label=\"Algebraic identity holds?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() -> bool = {\n  x = -14;\n  unsimplified(x:) == simplified(x:)\n};",
+      "expectedOutput": "bool:true"
     }
   ]
 }

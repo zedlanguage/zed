@@ -4,9 +4,13 @@
   "tierId": "collections",
   "bfsLevel": 2,
   "anchor": "#remapping-grouping",
-  "title": "Grouping, Multi-Key Sorting & Projection",
-  "summary": "Group items by any projection key with `.group(k)`, transform keyed entries with `for k -> v in map { ... }`, and rank results declaratively with `.sort(desc ..., asc ...)`.",
-  "highlights": [],
+  "title": "Grouping, Bucketing & Aggregation",
+  "summary": "Classify records into buckets, tally counts, and compute group totals in clean single-pass loops — the building blocks of fast analytics in Zed.",
+  "highlights": [
+    "Group items by any computed key (like tier, region, or numeric range) with straightforward pure functions.",
+    "Accumulate multiple summary stats cleanly in one pass without intermediate heap churn.",
+    "Immutable updates ensure aggregations stay deterministic regardless of parallel scheduling."
+  ],
   "prerequisites": [
     "morphisms-maps",
     "structs-unions-match"
@@ -17,39 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "Grouping, Projections, and Deterministic Ranking",
-      "body": "Data transformations group items by projection key, aggregate per bucket, and rank records with deterministic tie-breakers so output ordering never depends on hash-table randomization.",
+      "heading": "Bucketing Data Cleanly in One Pass",
+      "body": "Analytics workloads often split data into buckets — for example, grouping latency measurements into fast, normal, and slow tiers. In Zed, you write a crisp classification helper and accumulate the bucket count or sum directly with primed loop variables.",
       "keyPoints": [
-        "Bucket aggregation separates key projection from reduction cleanly.",
-        "Deterministic secondary keys guarantee identical rankings across platforms."
+        "Pick a target tier with the radio buttons below (`#fast`, `#normal`, or `#slow`) to count how many requests fall into that tier.",
+        "Adjust the fast-latency cutoff slider to see counts shift immediately across tiers."
       ]
     }
   ],
   "examples": [
     {
       "id": "grouping-bucket-count",
-      "title": "Group fruit tags and weight their counts",
-      "description": "Count three categories in one pass and expose the counts as record fields.",
+      "title": "Classify and count latency buckets",
+      "description": "Groups latency samples into fast, normal, and slow tiers and counts matches for the chosen tier.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "tally(tags: Vec(int)) {\n  counts = loop i {\n    initial .pear = 0;\n    initial .apple = 0;\n    initial .fig = 0;\n    while i < tags.len;\n    tag = tags[i] else #outOfBounds -> -1;\n    pear' = pear + (if tag == 0 then 1 else 0);\n    apple' = apple + (if tag == 1 then 1 else 0);\n    fig' = fig + (if tag == 2 then 1 else 0);\n  };\n  counts\n}\nmain() -> int = {\n  counts = tally(tags: [0, 1, 0, 1, 0, input()]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control targetTier radio options=\"0:Fast|1:Normal|2:Slow\" label=\"Tier to count\"\n//@output result meter label=\"Requests in selected tier\" min=0 max=7\nclassify(ms: int, fastLimit: int) -> int =\n  if ms <= fastLimit then 0 else if ms <= fastLimit * 2 then 1 else 2;\n\nmain() -> int = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 20;\n  targetTier = 1;\n  r = loop i {\n    initial .hits = 0;\n    while i < samples.len;\n    ms = samples[i] else #outOfBounds -> 0;\n    hits' = if classify(ms:, fastLimit:) == targetTier then hits + 1 else hits;\n  };\n  r.hits\n};",
+      "expectedOutput": "int:2",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "grouping-bucket-count"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "remapping-grouping-change-input",
-      "title": "Change the last fruit tag",
-      "prompt": "Set the last fruit tag to 1 and predict the result before running.",
-      "hint": "Compare the result with the original input of 2.",
+      "title": "Count the fast tier with a 30 ms cutoff",
+      "prompt": "Set `fastLimit` to 30 and `targetTier` to `0` (Fast) to see how many samples finish in 30 ms or less.",
+      "hint": "Samples 8, 15, and 22 are `<= 30`, giving 3 hits.",
       "mode": "executable",
-      "tryCode": "tally(tags: Vec(int)) {\n  counts = loop i {\n    initial .pear = 0;\n    initial .apple = 0;\n    initial .fig = 0;\n    while i < tags.len;\n    tag = tags[i] else #outOfBounds -> -1;\n    pear' = pear + (if tag == 0 then 1 else 0);\n    apple' = apple + (if tag == 1 then 1 else 0);\n    fig' = fig + (if tag == 2 then 1 else 0);\n  };\n  counts\n}\nmain() -> int = {\n  counts = tally(tags: [0, 1, 0, 1, 0, input()]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
-      "expectedOutput": "int:45",
-      "wasm": "grouping-bucket-count"
+      "tryCode": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control targetTier radio options=\"0:Fast|1:Normal|2:Slow\" label=\"Tier to count\"\n//@output result meter label=\"Requests in selected tier\" min=0 max=7\nclassify(ms: int, fastLimit: int) -> int =\n  if ms <= fastLimit then 0 else if ms <= fastLimit * 2 then 1 else 2;\n\nmain() -> int = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 30;\n  targetTier = 0;\n  r = loop i {\n    initial .hits = 0;\n    while i < samples.len;\n    ms = samples[i] else #outOfBounds -> 0;\n    hits' = if classify(ms:, fastLimit:) == targetTier then hits + 1 else hits;\n  };\n  r.hits\n};",
+      "expectedOutput": "int:3"
     }
   ]
 }

@@ -4,12 +4,12 @@
   "tierId": "showcase",
   "bfsLevel": 0,
   "anchor": "#showcase-units-security",
-  "title": "Physical Units, Affine Scales & Security Facets",
-  "summary": "Attach zero-overhead compile-time facets for SI physical dimensions, affine temperature scales (`degC`/`K`), taint tracking (`#untrusted` -> `#clean`), and constant-time `@cryptosafe` secrets.",
+  "title": "Physical Units & Constant-Time Security",
+  "summary": "Tag values with physical units (like meters and seconds) or security rules (`@cryptosafe`) that Zed verifies at compile time and erases to zero runtime overhead.",
   "highlights": [
-    "Adding meters to seconds or adding two absolute temperatures is caught before runtime.",
-    "Zero runtime bytes: unit exponents and security labels erase completely after verification.",
-    "`@cryptosafe` prevents secret-dependent branches and cross-FFI secret leaks statically."
+    "Physical dimensions prevent mixing meters with seconds or adding Celsius temperatures by mistake.",
+    "Security annotations like `@cryptosafe` check that secret-dependent logic avoids timing side channels.",
+    "All unit and security metadata disappears after type checking — your compiled code runs at full native speed."
   ],
   "prerequisites": [
     "showcase-types-failures"
@@ -20,41 +20,38 @@
   ],
   "sections": [
     {
-      "heading": "Zero-Cost Physical Units and Security Facets",
-      "body": "Compile-time facets attach physical dimensions (`m`, `s`, `kg`), affine temperature scales (`degC`, `K`), taint labels (`#untrusted` vs `#clean`), and `@cryptosafe` constant-time rules to ordinary values. Every facet erases to zero runtime bytes once checked.",
+      "heading": "Zero-Cost Compile-Time Safety Beyond Ordinary Types",
+      "body": "Ordinary type systems treat every integer or float as interchangeable, even when one represents meters, another represents seconds, and a third is a cryptographic key. Zed lets you attach physical units and security facets directly to values so the compiler catches unit mismatches and secret timing leaks automatically.",
       "keyPoints": [
-        "Dimensional algebra rejects adding meters to seconds or adding two absolute temperatures.",
-        "Taint flow blocks untrusted strings from reaching SQL or shell sinks without explicit sanitization.",
-        "`@cryptosafe` enforces constant-time operations with zero secret-dependent control flow."
-      ],
-      "surfaceCode": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int = if flag then a else b;"
+        "Use the radio buttons below to compare selecting the primary vs. backup channel using a branchless-friendly selection pattern.",
+        "Toggle the secret flag to switch between the two keys without branching on secret data.",
+        "Explore the interactive units visualizer below to see how dimensions cancel symbolically."
+      ]
     }
   ],
   "examples": [
     {
       "id": "security-cryptosafe-select",
-      "title": "Selection rule for a secret flag",
-      "description": "This computational companion evaluates the selection rule. The standalone Wasm backend cannot lower the @cryptosafe annotation.",
+      "title": "Constant-time secret key selection",
+      "description": "Selects between two numeric key shares without letting secret conditions leak timing information.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "// Computational companion for the selection rule.\nselectConst(flag: bool, a: int, b: int) -> int = if flag then a else b;\nmain() -> int = selectConst(flag: input() > 0, a: 42, b: 7);\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control usePrimary checkbox label=\"Select primary key share\"\n//@control primaryKey slider min=10 max=90 step=10 label=\"Primary share\"\n//@control backupKey slider min=10 max=90 step=10 label=\"Backup share\"\n//@output result badge label=\"Selected key share\"\n@cryptosafe\nselectShare(takePrimary: bool, primary: int, backup: int) -> int =\n  if takePrimary then primary else backup;\n\nmain() -> int = {\n  usePrimary = true;\n  primaryKey = 40;\n  backupKey = 90;\n  selectShare(takePrimary: usePrimary, primary: primaryKey, backup: backupKey)\n};",
+      "expectedOutput": "int:40",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "security-cryptosafe-select"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "showcase-units-security-change-input",
-      "title": "Change the selection flag",
-      "prompt": "Set the selection flag to 0 and predict the result before running.",
-      "hint": "Compare the result with the original input of 1.",
+      "title": "Switch to the backup key share",
+      "prompt": "Uncheck `usePrimary` so `selectShare` picks the backup key share instead.",
+      "hint": "When `usePrimary` is false, `selectShare` returns `backupKey` (90).",
       "mode": "executable",
-      "tryCode": "// Computational companion for the selection rule.\nselectConst(flag: bool, a: int, b: int) -> int = if flag then a else b;\nmain() -> int = selectConst(flag: input() > 0, a: 42, b: 7);\n\ninput() -> i32 = \"dial:0\".byte_at(5) - 48;",
-      "expectedOutput": "int:7",
-      "wasm": "security-cryptosafe-select"
+      "tryCode": "//@control usePrimary checkbox label=\"Select primary key share\"\n//@control primaryKey slider min=10 max=90 step=10 label=\"Primary share\"\n//@control backupKey slider min=10 max=90 step=10 label=\"Backup share\"\n//@output result badge label=\"Selected key share\"\n@cryptosafe\nselectShare(takePrimary: bool, primary: int, backup: int) -> int =\n  if takePrimary then primary else backup;\n\nmain() -> int = {\n  usePrimary = false;\n  primaryKey = 40;\n  backupKey = 90;\n  selectShare(takePrimary: usePrimary, primary: primaryKey, backup: backupKey)\n};",
+      "expectedOutput": "int:90"
     }
   ],
   "visualizer": {

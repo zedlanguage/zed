@@ -4,12 +4,12 @@
   "tierId": "showcase",
   "bfsLevel": 0,
   "anchor": "#showcase-overview",
-  "title": "Why Zed? Scripting Ergonomics, Systems Speed",
-  "summary": "Zed spans rapid data scripting and proved-safe native systems code in one small, orthogonal language: zero null pointers, zero hidden exceptions, zero GC pauses, and automatic multicore parallelism.",
+  "title": "Why Zed? Friendly Syntax, Native Speed",
+  "summary": "Write clean, readable expressions like a modern scripting language and compile straight to tiny, fast native binaries — with no null pointers, no surprise exceptions, and no garbage-collector pauses.",
   "highlights": [
-    "Write concise data pipelines like Python or SQL, compile to stripped < 1 MB native binaries.",
-    "Every array index, division, unit conversion, and failure path is checked statically via semantic domain types.",
-    "Immutable values + Perceus in-place reuse eliminate data races and borrow-checker friction together."
+    "Clean, expression-oriented syntax that stays easy to read as programs grow.",
+    "Catches division-by-zero, out-of-bounds indexing, and unit mistakes before your program runs.",
+    "Compiles directly to standalone binaries under 1 MB or runs right here in your browser."
   ],
   "prerequisites": [],
   "seeAlso": [
@@ -19,61 +19,59 @@
   ],
   "sections": [
     {
-      "heading": "One Language From Rapid Data Scripts to Verified Native Code",
-      "body": "Zed combines concise expression-oriented ergonomics with ahead-of-time native execution. Every expression is pure by default, I/O flows only through explicit capability ports, and memory is reclaimed deterministically with Perceus reference counting.",
+      "heading": "Readable Code That Compiles to Fast Machine Code",
+      "body": "In Zed, almost everything is an expression that produces a value. Functions without I/O ports are pure by default, meaning the same inputs always give the same answer. You write straightforward logic, and the compiler handles memory reuse and multicore scheduling automatically.",
       "keyPoints": [
-        "Zero null pointers, zero hidden exceptions, and zero garbage-collection pauses.",
-        "Every division, array index, and unit conversion is checked statically by semantic set-theoretic types.",
-        "Compiled executables link into stripped standalone native binaries under 1 MB with zero compiler symbols."
+        "No null pointers and no hidden exceptions: every possible failure is handled visibly in your code.",
+        "Numbers, ranges, and array bounds are checked at compile time so safe code runs without extra checks.",
+        "Programs compile to self-contained native executables under 1 MB with instant startup."
       ]
     },
     {
-      "heading": "Predictable Execution Across Interpreter, JIT, and AOT",
-      "body": "The exact same Zed program produces bit-identical canonical values across the reference kernel evaluator, Cranelift JIT before and after partial evaluation, and standalone AOT machine code.",
+      "heading": "How This Example Works Step by Step",
+      "body": "The score function inspects each sensor reading in a list. Readings above the cutoff earn double points, and turning on the bonus flag adds a flat reward for every passing reading. Try moving the cutoff slider or toggling the bonus checkbox — watch both the code and the live score gauge update instantly.",
       "keyPoints": [
-        "Pure functions compose cleanly with uniform call syntax (`x.step`).",
-        "Structured loops and comprehensions compile to tight unboxed loops without losing safety."
+        "The loop starts with an exposed accumulator (.total = 0) and computes each next value with a prime (total').",
+        "Indexing xs[i] requires an explicit fallback (else #outOfBounds -> 0), making out-of-range crashes impossible.",
+        "You can edit any line in the editor — add another reading to xs or change the multiplier — and Zed recompiles live."
       ]
     }
   ],
   "examples": [
     {
       "id": "overview-score-pipeline",
-      "title": "Pure data scoring pipeline",
-      "description": "Computes a bounded weighted score over a sequence using Form-3 bindings and a loop.",
+      "title": "Weighted sensor score",
+      "description": "Scores a list of readings against an adjustable cutoff and optional bonus toggle.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "weight(x: int, threshold: int) -> int = if x > threshold then x * 2 else 0;\nmain() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    x = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(x:, threshold:);\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:38",
+      "code": "//@control cutoff slider min=0 max=10 step=1 label=\"Score cutoff\"\n//@control bonus checkbox label=\"Add +3 bonus per match\"\n//@output result meter label=\"Total score\" min=0 max=60 unit=\"pts\"\nscoreReading(reading: int, cutoff: int, bonus: bool) -> int = {\n  extra = if bonus then 3 else 0;\n  if reading > cutoff then reading * 2 + extra else 0\n};\n\nmain() -> int = {\n  readings = [2, 4, 6, 9, 10];\n  cutoff = 4;\n  bonus = true;\n  r = loop i {\n    initial .total = 0;\n    while i < readings.len;\n    val = readings[i] else #outOfBounds -> 0;\n    total' = total + scoreReading(reading: val, cutoff:, bonus:);\n  };\n  r.total\n};",
+      "expectedOutput": "int:59",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "overview-score-pipeline"
+      ]
     },
     {
       "id": "overview-port-script",
-      "title": "Compute the size of a log batch",
-      "description": "Multiply the byte length of one message by the number of messages.",
+      "title": "Batch message size estimator",
+      "description": "Pick a batch size from the dropdown to calculate total UTF-8 bytes.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "main() -> int = input() * \"zed\".byte_len;\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:9",
+      "code": "//@control count select options=\"1:Single (1)|5:Small (5)|25:Medium (25)|100:Large (100)\" label=\"Batch size\"\n//@output result number label=\"Total payload\" unit=\"bytes\"\nmain() -> int = {\n  message = \"hello, zed!\\n\";\n  count = 5;\n  count * message.byte_len\n};",
+      "expectedOutput": "int:60",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "overview-port-script"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "showcase-overview-change-input",
-      "title": "Change the scoring threshold",
-      "prompt": "Set the scoring threshold to 5 and predict the result before running.",
-      "hint": "Compare the result with the original input of 3.",
+      "title": "Raise the cutoff and disable the bonus",
+      "prompt": "Raise the cutoff to 6 and turn off the bonus so only readings strictly above 6 count.",
+      "hint": "Only 9 and 10 are strictly greater than 6: (9 * 2) + (10 * 2) = 38.",
       "mode": "executable",
-      "tryCode": "weight(x: int, threshold: int) -> int = if x > threshold then x * 2 else 0;\nmain() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    x = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(x:, threshold:);\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
-      "expectedOutput": "int:30",
-      "wasm": "overview-score-pipeline"
+      "tryCode": "//@control cutoff slider min=0 max=10 step=1 label=\"Score cutoff\"\n//@control bonus checkbox label=\"Add +3 bonus per match\"\n//@output result meter label=\"Total score\" min=0 max=60 unit=\"pts\"\nscoreReading(reading: int, cutoff: int, bonus: bool) -> int = {\n  extra = if bonus then 3 else 0;\n  if reading > cutoff then reading * 2 + extra else 0\n};\n\nmain() -> int = {\n  readings = [2, 4, 6, 9, 10];\n  cutoff = 6;\n  bonus = false;\n  r = loop i {\n    initial .total = 0;\n    while i < readings.len;\n    val = readings[i] else #outOfBounds -> 0;\n    total' = total + scoreReading(reading: val, cutoff:, bonus:);\n  };\n  r.total\n};",
+      "expectedOutput": "int:38"
     }
   ]
 }

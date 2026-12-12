@@ -4,9 +4,13 @@
   "tierId": "essentials",
   "bfsLevel": 1,
   "anchor": "#functions-ufcs",
-  "title": "Functions, Named Args, UFCS & `~infix~`",
-  "summary": "Named arguments identify parameters at the call site. UFCS passes the receiver as the first argument.",
-  "highlights": [],
+  "title": "Functions, Named Arguments & Dot-Chaining",
+  "summary": "Call any function with clear named arguments, chain transformations left-to-right with dot syntax (UFCS), or write binary helpers cleanly between operands with `~name~`.",
+  "highlights": [
+    "Named arguments (`clamp(val:, lo: 0, hi: 100)`) make call sites self-documenting and prevent swapped-parameter bugs.",
+    "Uniform Function Call Syntax (UFCS) lets you write `x.double().clamp(lo: 0, hi: 100)` without wrapping helper functions in classes.",
+    "When a variable already has the same name as a parameter, shorthand `lo:` passes `lo: lo` cleanly."
+  ],
   "prerequisites": [
     "bindings-blocks"
   ],
@@ -16,40 +20,38 @@
   ],
   "sections": [
     {
-      "heading": "Named Arguments by Default & Uniform Call Syntax (UFCS)",
-      "body": "Use x.double.clamp(lo: 0, hi: 42) to double an input and pass the result to clamp.",
+      "heading": "Read Data Pipelines Left to Right",
+      "body": "Deeply nested calls like `clamp(addBoost(scale(speed, 2), 10), 0, 100)` force you to read inside out. In Zed, any ordinary function can be called as a method on its first argument (`speed.scale(factor: 2).addBoost(amount: 10).clamp(lo: 0, hi: 100)`), letting pipelines read naturally from left to right.",
       "keyPoints": [
-        "Arguments identified by name may appear in any order.",
-        "Named arguments make multi-parameter calls self-documenting at every call site.",
-        "Traits pair interface methods with verifiable algebraic `@law` specifications checked statically."
+        "No boilerplate traits or extension-method wrappers needed — plain top-level functions work with dot chaining immediately.",
+        "Adjust the input level, multiplier, and ceiling below to watch the pipeline clamp values smoothly.",
+        "Try chaining an extra `.scale(factor: 2)` step directly in the editor!"
       ]
     }
   ],
   "examples": [
     {
       "id": "ufcs-chain-clamp",
-      "title": "Left-to-right UFCS chaining",
-      "description": "Chains `double` and `clamp` cleanly on an integer value.",
+      "title": "Left-to-right signal scaling and clamping pipeline",
+      "description": "Chains ordinary functions with dot syntax and named arguments to boost and clamp a sensor level.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo then lo else if v > hi then hi else v;\nmain() -> int = (input() * 5).double.clamp(lo: 0, hi: 42);\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control level slider min=-20 max=80 step=5 label=\"Raw sensor level\"\n//@control gain radio options=\"1:1x|2:2x|3:3x\" label=\"Gain multiplier\"\n//@control ceiling select options=\"50:Cap at 50|100:Cap at 100|150:Cap at 150\" label=\"Upper cap\"\n//@output result meter label=\"Clamped output\" min=0 max=150\nscale(x: int, factor: int) -> int = x * factor;\naddOffset(x: int, bias: int) -> int = x + bias;\nclampRange(x: int, lo: int, hi: int) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nmain() -> int = {\n  level = 25;\n  gain = 2;\n  ceiling = 100;\n  level\n    .scale(factor: gain)\n    .addOffset(bias: 10)\n    .clampRange(lo: 0, hi: ceiling)\n};",
+      "expectedOutput": "int:60",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "ufcs-chain-clamp"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "functions-ufcs-change-input",
-      "title": "Change the groups of five",
-      "prompt": "Set the groups of five to 3 and predict the result before running.",
-      "hint": "Compare the result with the original input of 5.",
+      "title": "Saturate the upper cap",
+      "prompt": "Switch `gain` to `3` and `ceiling` to `100` so `45 * 3 + 10 = 145` clamps cleanly down to `100`.",
+      "hint": "Notice how every stage of the pipeline reads from top to bottom.",
       "mode": "executable",
-      "tryCode": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo then lo else if v > hi then hi else v;\nmain() -> int = (input() * 5).double.clamp(lo: 0, hi: 42);\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:30",
-      "wasm": "ufcs-chain-clamp"
+      "tryCode": "//@control level slider min=-20 max=80 step=5 label=\"Raw sensor level\"\n//@control gain radio options=\"1:1x|2:2x|3:3x\" label=\"Gain multiplier\"\n//@control ceiling select options=\"50:Cap at 50|100:Cap at 100|150:Cap at 150\" label=\"Upper cap\"\n//@output result meter label=\"Clamped output\" min=0 max=150\nscale(x: int, factor: int) -> int = x * factor;\naddOffset(x: int, bias: int) -> int = x + bias;\nclampRange(x: int, lo: int, hi: int) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nmain() -> int = {\n  level = 45;\n  gain = 3;\n  ceiling = 100;\n  level\n    .scale(factor: gain)\n    .addOffset(bias: 10)\n    .clampRange(lo: 0, hi: ceiling)\n};",
+      "expectedOutput": "int:100"
     }
   ]
 }

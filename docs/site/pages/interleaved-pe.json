@@ -4,9 +4,13 @@
   "tierId": "internals",
   "bfsLevel": 5,
   "anchor": "#interleaved-pe",
-  "title": "Interleaved Checking, `mix` & Futamura Projections",
-  "summary": "Type-checking, proof discharge, and memoized partial evaluation (`mix`) execute in an interleaved DAG. Static interpreter inputs specialize away dispatch loops (1st Futamura projection) while preserving exact semantics.",
-  "highlights": [],
+  "title": "Compile-Time Partial Evaluation (`mix`)",
+  "summary": "Write clean, general, parameterized code and let Zed specialize known configuration constants at compile time — turning flexible helpers into zero-overhead fast paths.",
+  "highlights": [
+    "Repeated calls with constant settings fold away at compile time without duplicating source code.",
+    "Algebraic identities like `x + 0 == x` and `x * 1 == x` simplify automatically during specialization.",
+    "Both before and after partial evaluation, Zed guarantees bit-identical answers."
+  ],
   "prerequisites": [
     "type-lattice-domains",
     "ddg-parallelism"
@@ -17,39 +21,36 @@
   ],
   "sections": [
     {
-      "heading": "Interleaved `CompileDag`, Binding-Time Analysis, and `mix`",
-      "body": "Type-checking, proof discharge, and memoized partial evaluation (`mix`) run as fact-level tasks in one interleaved `CompileDag` with a zero-duplication `peDirty` barrier. Binding-time analysis separates static compile-time inputs from dynamic runtime inputs (while strictly preventing `#secret` and `#untrusted` folding), specializing interpreters via the 1st Futamura projection.",
+      "heading": "Write Once, Specialize Automatically",
+      "body": "In many languages, you have to choose between clean configurable helpers and hand-specialized fast paths. Zed interleaves type checking with partial evaluation so known parameters (like a fixed scaling factor or filter mode) collapse directly into specialized arithmetic.",
       "keyPoints": [
-        "Memoized `mix` operates under explicit `StageLimits(W, M)` work and memory bounds.",
-        "Tarjan Wait-SCC detection catches cyclic staging dependencies fail-closed."
+        "Pick a scaling mode and input value below to see how a general affine formula simplifies cleanly when `offset == 0` or `factor == 1`."
       ]
     }
   ],
   "examples": [
     {
       "id": "pe-static-multiplier",
-      "title": "Scale two quantities with a shared factor",
-      "description": "The two calls use the same factor. Adding zero and multiplying by one preserve the scaled value.",
+      "title": "Specializing a parameterized linear filter",
+      "description": "Applies a general `scaleAndShift` helper where constant parameters specialize cleanly at compile time.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\nmain() -> int = {\n  k = input();\n  scale(k:, x: 10) + scale(k:, x: 4)\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control inputVal slider min=1 max=20 step=1 label=\"Input sample\"\n//@control factor radio options=\"1:Identity (1x)|3:Triple (3x)|5:5x Boost\" label=\"Compile-time factor\"\n//@output result number label=\"Specialized output\"\nscaleAndShift(x: int, factor: int, shift: int) -> int =\n  (x * factor + shift) + (x * 0);\n\nmain() -> int = {\n  inputVal = 7;\n  factor = 3;\n  a = scaleAndShift(x: inputVal, factor:, shift: 0);\n  b = scaleAndShift(x: inputVal + 1, factor:, shift: 0);\n  a + b\n};",
+      "expectedOutput": "int:45",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "pe-static-multiplier"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "interleaved-pe-change-input",
-      "title": "Change the scale factor",
-      "prompt": "Set the scale factor to 1 and predict the result before running.",
-      "hint": "Compare the result with the original input of 3.",
+      "title": "Switch to the 5x Boost factor",
+      "prompt": "Select `factor = 5` with `inputVal = 7` to compute `(7 * 5) + (8 * 5) = 75`.",
+      "hint": "Even with `+ (x * 0)` in the formula, the optimizer proves it equals `0` and eliminates it cleanly.",
       "mode": "executable",
-      "tryCode": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\nmain() -> int = {\n  k = input();\n  scale(k:, x: 10) + scale(k:, x: 4)\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
-      "expectedOutput": "int:14",
-      "wasm": "pe-static-multiplier"
+      "tryCode": "//@control inputVal slider min=1 max=20 step=1 label=\"Input sample\"\n//@control factor radio options=\"1:Identity (1x)|3:Triple (3x)|5:5x Boost\" label=\"Compile-time factor\"\n//@output result number label=\"Specialized output\"\nscaleAndShift(x: int, factor: int, shift: int) -> int =\n  (x * factor + shift) + (x * 0);\n\nmain() -> int = {\n  inputVal = 7;\n  factor = 5;\n  a = scaleAndShift(x: inputVal, factor:, shift: 0);\n  b = scaleAndShift(x: inputVal + 1, factor:, shift: 0);\n  a + b\n};",
+      "expectedOutput": "int:75"
     }
   ]
 }

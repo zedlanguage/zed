@@ -6,7 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { PROFILES, createReactiveRunner } from '../runtime/reactive_runner.js';
-import { loadModule, sourceDigit } from '../runtime/lesson_wasm.js';
+import { loadPlaygroundCompiler } from '../runtime/playground_wasm.js';
+import { parseDirectives, readBindingValue, snapNumericLiteral, writeBindingValue } from '../runtime/directives.js';
 import { siteSources } from './site_sources.mjs';
 import * as zed0Entry from '../runtime/zed0_runner.js';
 import {
@@ -376,37 +377,58 @@ async function verifyReactivePlaygroundAndWasm() {
   assert.equal(typeof zed0Entry.createReactiveRunner, 'function');
   assert.equal(PROFILES.size, 4);
   const runner = createReactiveRunner();
-  const ids = new Set();
-  for (const {id, code, expected} of siteSources()) {
-    const fn = await loadModule(id);
-    const digit = id === 'quantize' ? 0 : sourceDigit(code);
-    assert.equal('int:' + fn(digit), expected, id);
-    if (!ids.has(id)) {
-      const alternatives = id === 'quantize' ? [10] : [0,1,2,3,4,5,6,7,8,9];
-      assert.ok(alternatives.some(value => 'int:' + fn(value) !== expected), id + ' ignores its input');
+  const compiler = await loadPlaygroundCompiler();
+
+  // Verify every single shipped curriculum snippet compiles & evaluates live in zed_playground.wasm.
+  const seenSources = new Set();
+  for (const { id, code, expected, expectedStdout, origin } of siteSources()) {
+    assert.ok(!code.includes('dial:') && !code.includes('byte_at(5)'), `${origin}: legacy dial hack found`);
+    const parsed = parseDirectives(code);
+    assert.ok(!parsed.visibleCode.includes('//@control'), `${origin}: //@control not stripped`);
+    assert.ok(!parsed.visibleCode.includes('//@output'), `${origin}: //@output not stripped`);
+    if (seenSources.has(code)) continue;
+    seenSources.add(code);
+    const res = compiler.evaluate(code);
+    assert.equal(res.ok, true, `${origin}/${id} failed: ${res.error}`);
+    assert.equal(res.canonical, expected, `${origin}/${id} output mismatch`);
+    if (expectedStdout !== undefined) {
+      assert.equal(res.stdout, expectedStdout, `${origin}/${id} stdout mismatch`);
     }
-    ids.add(id);
+    for (const ctrl of parsed.controls) {
+      assert.notEqual(readBindingValue(parsed.visibleCode, ctrl.name), null, `${origin}: missing binding ${ctrl.name}`);
+      if (ctrl.kind === 'slider') {
+        assert.equal(snapNumericLiteral(ctrl.min + 0.4, ctrl), String(ctrl.min), `${origin}: slider must snap cleanly`);
+      }
+    }
   }
-  const files = fs.readdirSync(path.join(siteDir,'wasm')).filter(f => f.endsWith('.wasm'));
-  assert.deepEqual(files.sort(), [...ids].map(id => id + '.wasm').sort());
-  const bytes = files.reduce((sum,file) => sum + fs.statSync(path.join(siteDir,'wasm',file)).size, 0);
-  assert.ok(bytes < 150000);
-  for (const file of ['toc.json', ...fs.readdirSync(path.join(siteDir,'pages')).map(f => 'pages/' + f)]) {
-    assert.doesNotMatch(fs.readFileSync(path.join(siteDir,file),'utf8'), /\blocal\s|position(?:al)/);
+
+  // Arbitrary live edits (new functions, live type diagnostics, and canonical formatting) must work in-browser.
+  const customEdit = compiler.evaluate('triple(n: int) -> int = n * 3;\nmain() -> int = triple(n: 14);\n');
+  assert.equal(customEdit.ok, true);
+  assert.equal(customEdit.canonical, 'int:42');
+  const liveErr = compiler.evaluate('main() -> int = 1 + "oops";\n');
+  assert.equal(liveErr.ok, false);
+  assert.ok(liveErr.diagnostics.some((d) => d.code === 'E_INVALID_OPERATOR'));
+  const formatted = compiler.format('main() -> int = 1 + 2;');
+  assert.equal(formatted.ok, true);
+
+  // Verify app.js hides Example tabs when only 1 example exists and omits internal reactive clutter.
+  const appSrc = fs.readFileSync(path.join(siteDir, 'app.js'), 'utf8');
+  assert.ok(appSrc.includes('hasMultipleExamples'), 'app.js must hide example selector for single-example pages');
+  assert.ok(!appSrc.includes('Recent Wasm results'), 'app.js must not show internal Recent Wasm results chart');
+  assert.ok(!appSrc.includes('data-reference'), 'app.js must not show internal Reference input');
+
+  const wasmFiles = fs.readdirSync(path.join(siteDir, 'wasm')).filter((f) => f.endsWith('.wasm'));
+  assert.deepEqual(wasmFiles, ['zed_playground.wasm']);
+  const bytes = fs.statSync(path.join(siteDir, 'wasm/zed_playground.wasm')).size;
+  assert.ok(bytes > 100000, 'zed_playground.wasm unexpectedly small');
+
+  for (const file of ['toc.json', ...fs.readdirSync(path.join(siteDir, 'pages')).map((f) => 'pages/' + f)]) {
+    assert.doesNotMatch(fs.readFileSync(path.join(siteDir, file), 'utf8'), /\blocal\s|position(?:al)/);
   }
-  assert.doesNotMatch(fs.readFileSync(path.join(siteDir,'runtime/reactive_runner.js'),'utf8'), /DEFAULT_BROWSER_SHIM_WASM|zed_browser_eval/);
-  const lesson = JSON.parse(fs.readFileSync(path.join(siteDir, 'toc.json'))).tiers[0].topics[0];
+  assert.doesNotMatch(fs.readFileSync(path.join(siteDir, 'runtime/reactive_runner.js'), 'utf8'), /DEFAULT_BROWSER_SHIM_WASM|zed_browser_eval/);
+
   const wasmProfiles = {};
-  for (const profile of PROFILES_ORDER) {
-    const options = {sessionId:profile, profile, ticks:30};
-    const example = await runner.evaluateTopic(lesson, lesson.example.code, options);
-    assert.equal(example.output, lesson.example.expectedOutput);
-    const stable = await runner.evaluateTopic(lesson, lesson.example.code, {...options, ticks:31});
-    assert.equal(stable.output, example.output);
-    assert.equal(stable.dagViz.summary.evalCount, 1);
-    assert.equal(stable.dagViz.summary.earlyCutoffHits, 1);
-    wasmProfiles[profile] = stable.dagViz.summary;
-  }
   const profileOutputs = {};
   const profileCutoffs = {};
   const profileActions = {};
@@ -478,7 +500,7 @@ async function verifyReactivePlaygroundAndWasm() {
     profileOutputs,
     profileCutoffs,
     profileActions,
-    wasmModules: ids.size, wasmBytes: bytes, wasmProfiles,
+    wasmModules: wasmFiles.length, wasmBytes: bytes, wasmProfiles,
   };
 }
 

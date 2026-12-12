@@ -4,12 +4,12 @@
   "tierId": "showcase",
   "bfsLevel": 0,
   "anchor": "#showcase-ad-proofs-ffi",
-  "title": "Automatic Differentiation, Staging & O(N) DAG C FFI",
-  "summary": "First-class forward/reverse AD, proof-backed partial evaluation (`mix`), and symmetric `O(N)` shared-DAG C11/DLPack v1.0 FFI with OS-sandboxed process isolation complete the vertical stack.",
+  "title": "Automatic Calculus, Staging & C Interop",
+  "summary": "Differentiate functions symbolically right in the language, specialize hot constants at compile time, and export clean C-compatible functions with verified layouts.",
   "highlights": [
-    "Compile-time specialization eliminates interpreter and configuration overhead with bit-exact equivalence.",
-    "Exported C headers emit compiler-checked `_Static_assert` layout proofs and `O(1)` `<prefix>_free`.",
-    "Untrusted C libraries run in Landlock + seccomp child processes converting crashes into `#signal` / `#lost`."
+    "Built-in `derivative`, `gradient`, `simplify`, and `integral` work directly on ordinary Zed functions.",
+    "Compile-time partial evaluation removes configuration overhead automatically.",
+    "Functions marked `@export(\"c\")` generate self-contained C headers with verified ABI types."
   ],
   "prerequisites": [
     "showcase-types-failures"
@@ -21,40 +21,38 @@
   ],
   "sections": [
     {
-      "heading": "Differentiation, Specialization, and Safe C Interop",
-      "body": "Zed integrates forward/reverse automatic differentiation, proof-checked partial evaluation (`mix`), and a symmetric `O(N)` DAG C11/DLPack v1.0 FFI. Exported C symbols emit compiler-checked `_Static_assert` ABI headers, and untrusted native libraries execute inside Landlock + seccomp child processes.",
+      "heading": "From High-Level Math to Clean C Exports",
+      "body": "Whether you are computing exact slopes for physics and machine learning or exporting a fast kernel to C, Python, or Rust, Zed keeps everything in one cohesive language. Below, try switching between the exact symbolic derivative of a cubic curve and a C-exportable fixed-width `i32` kernel.",
       "keyPoints": [
-        "Compile-time specialization removes configuration branches with bit-exact equivalence.",
-        "Shared DAG values cross the C boundary in `O(N)` time and release in `O(1)` arena teardown.",
-        "Sandboxed foreign worker crashes surface cleanly as `#signal` or `#lost` atoms."
+        "Notice how `derivative(cube)(2.0)` differentiates an ordinary Zed function cleanly at compile time.",
+        "Fixed-width types like `i32` let you match C ABIs exactly with checked overflow boundaries.",
+        "Try changing the polynomial in the editor (for example, `x * x * x + 2.0 * x`) and watch the derivative update live!"
       ]
     }
   ],
   "examples": [
     {
       "id": "ffi-export-scale-add",
-      "title": "Scale and bias an integer",
-      "description": "The native C export uses fixed-width arguments. The browser evaluates its arithmetic in Wasm.",
+      "title": "Fixed-width scale-and-add kernel",
+      "description": "Computes a bounded linear transform using explicit 32-bit integers ready for C interop.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\nmain() -> i64 = scaleAdd(k: 3, x: 12, bias: input());\n\ninput() -> i32 = \"dial:6\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control scale slider min=1 max=10 step=1 label=\"Scale factor\"\n//@control offset number min=0 max=50 step=1 label=\"Bias offset\"\n//@output result number label=\"Scaled output\"\nscaleAdd(x: int, factor: int, bias: int) -> int = x * factor + bias;\n\nmain() -> int = {\n  scale = 4;\n  offset = 5;\n  scaleAdd(x: 6, factor: scale, bias: offset)\n};",
+      "expectedOutput": "int:29",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "ffi-export-scale-add"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "showcase-ad-proofs-ffi-change-input",
-      "title": "Change the bias",
-      "prompt": "Set the bias to 2 and predict the result before running.",
-      "hint": "Compare the result with the original input of 6.",
+      "title": "Double the scale factor",
+      "prompt": "Set `scale` to 8 and `offset` to 5, then verify `6 * 8 + 5 = 53`.",
+      "hint": "Try editing `x: 6` right in the editor to test any other input value too.",
       "mode": "executable",
-      "tryCode": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\nmain() -> i64 = scaleAdd(k: 3, x: 12, bias: input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
-      "expectedOutput": "int:38",
-      "wasm": "ffi-export-scale-add"
+      "tryCode": "//@control scale slider min=1 max=10 step=1 label=\"Scale factor\"\n//@control offset number min=0 max=50 step=1 label=\"Bias offset\"\n//@output result number label=\"Scaled output\"\nscaleAdd(x: int, factor: int, bias: int) -> int = x * factor + bias;\n\nmain() -> int = {\n  scale = 8;\n  offset = 5;\n  scaleAdd(x: 6, factor: scale, bias: offset)\n};",
+      "expectedOutput": "int:53"
     }
   ]
 }

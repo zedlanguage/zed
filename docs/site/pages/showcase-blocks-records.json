@@ -4,11 +4,12 @@
   "tierId": "showcase",
   "bfsLevel": 0,
   "anchor": "#showcase-blocks-records",
-  "title": "Block Results and Dot-Exposed Fields",
-  "summary": "A binding is private to its block. Prefix a field with a dot to include it in the result record.",
+  "title": "Block Results & Dot-Exposed Fields",
+  "summary": "Variables inside a block stay private by default. Prefix a variable with a leading dot (like `.total = ...`) to expose it as a named field in the record returned by the block.",
   "highlights": [
-    "Dependencies determine evaluation order.",
-    "A record can expose computed fields while keeping its helpers private."
+    "Local helpers stay private automatically — no extra `let` or `private` boilerplate needed.",
+    "Prefixing a name with `.` builds a cleanly typed record with just the fields you choose to expose.",
+    "A block can either return a single final expression OR a set of dot-exposed fields — never an accidental mix."
   ],
   "prerequisites": [
     "showcase-overview"
@@ -19,54 +20,53 @@
   ],
   "sections": [
     {
-      "heading": "Choosing the block result",
-      "body": "A value block ends with one expression. A record block declares its result fields with a dot.",
+      "heading": "Two Crystal-Clear Ways a Block Returns a Value",
+      "body": "Every block in Zed makes its return value obvious at a glance. If a block ends with a plain expression (like `a + b`), it returns that single value. If instead you mark one or more bindings with a leading dot (like `.total = sum; .spread = diff;`), the block returns a record containing only those dotted fields while keeping all helper variables neatly hidden.",
       "keyPoints": [
-        "{ sum = x + y; .total = sum; } returns a record with one field.",
-        "{ sum = x + y; sum * 2 } returns an integer."
+        "Helper bindings like `sum = a + b;` stay private inside the block and cannot leak to callers.",
+        "Callers read exposed fields with normal dot syntax (`stats.total`, `stats.spread`).",
+        "Mixing dot-exposed fields and a trailing return expression in the same block is caught as a clear compile error."
       ]
     }
   ],
   "examples": [
     {
       "id": "blocks-form2-record-and-form3",
-      "title": "Return a total and spread",
-      "description": "Only total and spread appear in the result.",
+      "title": "Compute summary statistics from two measurements",
+      "description": "Private helper values stay inside summarize(); only .total and .spread become fields of the returned record.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "summarize(x: int, y: int) {\n  sum = x + y;\n  diff = x - y;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\nmain() -> int = {\n  s = summarize(x: 6 + input(), y: 4);\n  s.total + s.spread\n};\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
+      "code": "//@control left slider min=0 max=20 step=1 label=\"First measurement\"\n//@control right slider min=0 max=20 step=1 label=\"Second measurement\"\n//@output result number label=\"Combined total + spread\"\nsummarize(a: int, b: int) {\n  sum = a + b;\n  diff = a - b;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\n\nmain() -> int = {\n  left = 10;\n  right = 4;\n  stats = summarize(a: left, b: right);\n  stats.total + stats.spread\n};",
       "expectedOutput": "int:20",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "blocks-form2-record-and-form3"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "showcase-blocks-records-change-input",
-      "title": "Change the first coordinate offset",
-      "prompt": "Set the first coordinate offset to 6 and predict the result before running.",
-      "hint": "Compare the result with the original input of 4.",
+      "title": "Try a larger gap between the two measurements",
+      "prompt": "Set left to 15 and right to 3, then predict total (18) + spread (12) before running.",
+      "hint": "Notice that when left >= right, total + spread always equals 2 * left!",
       "mode": "executable",
-      "tryCode": "summarize(x: int, y: int) {\n  sum = x + y;\n  diff = x - y;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\nmain() -> int = {\n  s = summarize(x: 6 + input(), y: 4);\n  s.total + s.spread\n};\n\ninput() -> i32 = \"dial:6\".byte_at(5) - 48;",
-      "expectedOutput": "int:24",
-      "wasm": "blocks-form2-record-and-form3"
+      "tryCode": "//@control left slider min=0 max=20 step=1 label=\"First measurement\"\n//@control right slider min=0 max=20 step=1 label=\"Second measurement\"\n//@output result number label=\"Combined total + spread\"\nsummarize(a: int, b: int) {\n  sum = a + b;\n  diff = a - b;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\n\nmain() -> int = {\n  left = 15;\n  right = 3;\n  stats = summarize(a: left, b: right);\n  stats.total + stats.spread\n};",
+      "expectedOutput": "int:30"
     },
     {
       "id": "blocks-try-read-private",
-      "title": "Read a private helper",
-      "prompt": "Inspect the access to s.sum. Only total is exposed.",
-      "hint": "Expose .sum to include it in the record.",
+      "title": "Try reading a private helper field",
+      "prompt": "Only `.total` has a leading dot, so `sum` stays private inside `summarize`. Watch Zed catch `s.sum` before running.",
+      "hint": "Adding a leading dot (`.sum = x + y;`) exposes the field to callers.",
       "mode": "expected_error",
       "tryCode": "summarize(x: int, y: int) {\n  sum = x + y;\n  .total = sum;\n}\n\nmain() -> int {\n  s = summarize(x: 10, y: 4);\n  s.sum\n}",
       "expectedErrorCode": "E_UNKNOWN_FIELD"
     },
     {
       "id": "blocks-try-unmasked-form3",
-      "title": "Mix a record field and a trailing value",
-      "prompt": "Inspect a block with two result forms.",
-      "hint": "Choose either dot-exposed fields or a trailing value.",
+      "title": "Try mixing dot-exposed fields with a trailing expression",
+      "prompt": "A block must choose one return style: either dot-exposed record fields or a single trailing expression.",
+      "hint": "Remove either the leading dot on `.value` or the trailing `x + 1` expression.",
       "mode": "expected_error",
       "tryCode": "bad(x: int) { .value = x; x + 1 }",
       "expectedErrorCode": "E_BLOCK_BARE_WITH_EXPOSED"

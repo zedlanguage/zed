@@ -4,9 +4,13 @@
   "tierId": "domains",
   "bfsLevel": 3,
   "anchor": "#frames-dbsp",
-  "title": "Bounded Frame Rings (`frames[-k]`) & DBSP Waves",
-  "summary": "Temporal recurrences that only inspect the last `k` steps (`frames[-1]`, `frames[-2]`) lower to `O(1)` ring buffers. Streaming collections process incremental `ZSet` weight deltas (`+1`/`-1`) via DBSP waves.",
-  "highlights": [],
+  "title": "Sliding Windows & Incremental Streams",
+  "summary": "Many simulations and streaming computations only ever look back a few steps (like the last two Fibonacci values). Zed keeps only that tiny sliding window in constant `O(1)` memory.",
+  "highlights": [
+    "Loops that only need the last `k` states run in constant memory — zero unbounded history arrays.",
+    "Primed updates (`prev' = curr; curr' = prev + curr;`) express step-by-step recurrences clearly with zero aliasing bugs.",
+    "Step the interactive ring-buffer visualizer below to see slots wrap around cleanly in `O(1)` space."
+  ],
   "prerequisites": [
     "ddg-parallelism",
     "indexed-families"
@@ -17,39 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "Bounded `frames[-k]` Ring Buffers & Incremental DBSP Z-Set Waves",
-      "body": "When a recurrence or temporal loop looks back at most `k` ticks, Zed lowers history storage to an `O(1)` fixed-size ring buffer instead of keeping unbounded arrays. For streaming queries, DBSP propagates signed weight deltas (`+1` insert, `-1` retract) incrementally in `O(|delta|)` work.",
+      "heading": "Constant-Memory Recurrences With Primed Updates",
+      "body": "In a traditional imperative loop, updating `prev` and `curr` at the same time is easy to get wrong if you overwrite `prev` before reading it. In Zed, unprimed names (`prev`, `curr`) ALWAYS refer to the start of the current iteration, while primed names (`prev'`, `curr'`) define the next iteration cleanly.",
       "keyPoints": [
-        "Lookback depth `k` determines exact ring capacity statically with zero heap growth per tick.",
-        "DBSP delay operators (`z^-1`) enforce positive cycle delay `Delta(C) > 0` before execution."
+        "Slide `steps` up to 20 to watch the Fibonacci sequence grow using just two integer registers!",
+        "Because `prev` never changes mid-iteration, you can even swap the order of `prev' = curr;` and `curr' = prev + curr;` and get the exact same answer."
       ]
     }
   ],
   "examples": [
     {
       "id": "frames-fib-window",
-      "title": "Depth-2 sliding recurrence in `O(1)` state",
-      "description": "Tracks only the last two Fibonacci states across `n` loop ticks without allocating history.",
+      "title": "Constant-memory Fibonacci sliding window",
+      "description": "Advances a two-slot window across N steps using unambiguous primed updates.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "fibWindow(n: int) -> int = {\n  r = loop t {\n    initial .prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\nmain() -> int = fibWindow(n: 1 + input());\n\ninput() -> i32 = \"dial:8\".byte_at(5) - 48;",
-      "expectedOutput": "int:34",
+      "code": "//@control steps slider min=0 max=20 step=1 label=\"Fibonacci step N\"\n//@output result number label=\"Fib(N)\"\nfib(n: int) -> int = {\n  r = loop i {\n    initial .prev = 0;\n    initial .curr = 1;\n    while i < n;\n    prev' = curr;\n    curr' = prev + curr;\n  };\n  r.prev\n};\n\nmain() -> int = {\n  steps = 10;\n  fib(n: steps)\n};",
+      "expectedOutput": "int:55",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "frames-fib-window"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "frames-dbsp-change-input",
-      "title": "Change the additional ticks",
-      "prompt": "Set the additional ticks to 9 and predict the result before running.",
-      "hint": "Compare the result with the original input of 8.",
+      "title": "Compute the 15th Fibonacci number",
+      "prompt": "Slide `steps` to 15 to compute `Fib(15) = 610` in constant memory.",
+      "hint": "Try starting with `.prev = 2; .curr = 1;` in the editor to switch to Lucas numbers!",
       "mode": "executable",
-      "tryCode": "fibWindow(n: int) -> int = {\n  r = loop t {\n    initial .prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\nmain() -> int = fibWindow(n: 1 + input());\n\ninput() -> i32 = \"dial:9\".byte_at(5) - 48;",
-      "expectedOutput": "int:55",
-      "wasm": "frames-fib-window"
+      "tryCode": "//@control steps slider min=0 max=20 step=1 label=\"Fibonacci step N\"\n//@output result number label=\"Fib(N)\"\nfib(n: int) -> int = {\n  r = loop i {\n    initial .prev = 0;\n    initial .curr = 1;\n    while i < n;\n    prev' = curr;\n    curr' = prev + curr;\n  };\n  r.prev\n};\n\nmain() -> int = {\n  steps = 15;\n  fib(n: steps)\n};",
+      "expectedOutput": "int:610"
     }
   ],
   "visualizer": {

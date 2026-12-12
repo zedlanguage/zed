@@ -4,9 +4,13 @@
   "tierId": "domains",
   "bfsLevel": 3,
   "anchor": "#ddg-parallelism",
-  "title": "DDG Auto-Parallelism & Canonical Reductions",
-  "summary": "Because expressions are pure, the compiler lifts independent computations into a Data-Dependency Graph (DDG) scheduled by a Chase-Lev heartbeat work-stealer, while canonical tree folds keep reductions deterministic.",
-  "highlights": [],
+  "title": "Auto-Parallel Expressions & Deterministic Sums",
+  "summary": "Write ordinary, clean expressions with zero threads or mutexes. Zed analyzes which bindings are independent, runs them concurrently when worthwhile, and keeps reductions bit-identical.",
+  "highlights": [
+    "No manual thread spawning, locks, or race conditions: purity tells the compiler what can run concurrently.",
+    "Parallel reductions combine values in a fixed canonical tree shape so results never vary by core count.",
+    "Small tasks stay inline with zero overhead while larger workloads fan out smoothly across cores."
+  ],
   "prerequisites": [
     "showcase-parallel-memory",
     "indexed-families"
@@ -17,39 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "DDG Extraction, Heartbeat Work-Stealing, and Canonical Tree Folds",
-      "body": "Pure data-dependency graphs expose latent fork-join concurrency without explicit thread pools or locks. The runtime schedules independent tasks onto Chase-Lev deques using amortized heartbeat promotion and combines parallel reductions in canonical balanced-tree order.",
+      "heading": "How Zed Finds Parallel Work Automatically",
+      "body": "In the function below, `branchA` and `branchB` both read `seed`, yet neither depends on the other. Because Zed guarantees neither branch mutates shared state, the compiler can evaluate `branchA` and `branchB` concurrently and combine them once both finish.",
       "keyPoints": [
-        "Independent bindings `a = ...; b = ...;` automatically become parallel sibling lanes.",
-        "Canonical tree reductions keep floating-point and integer folds bit-identical across 1..N cores."
+        "Adjust `seed` and `weight` below to see both independent branches recalculate and combine.",
+        "Toggle the interactive visualizer below to compare parallel execution against a sequential baseline."
       ]
     }
   ],
   "examples": [
     {
       "id": "ddg-independent-branches",
-      "title": "Independent sibling tasks merged deterministically",
-      "description": "Computes `branchA` and `branchB` with zero cross-dependency before summing their results.",
+      "title": "Two independent branches combined deterministically",
+      "description": "Computes two side-effect-free calculations independently and joins their results.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\nmain() -> int = {\n  a = branchA(x: input());\n  b = branchB(x: 5);\n  a + b\n};\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
-      "expectedOutput": "int:44",
+      "code": "//@control seed slider min=1 max=12 step=1 label=\"Input seed\"\n//@control weight radio options=\"1:Light (1x)|2:Medium (2x)|4:Heavy (4x)\" label=\"Branch weight\"\n//@output result number label=\"Combined parallel sum\"\nworkA(n: int, w: int) -> int = n * n + w * 3;\nworkB(n: int, w: int) -> int = n * 5 + w * 7;\n\nmain() -> int = {\n  seed = 4;\n  weight = 2;\n  // Independent pure bindings — safe to run concurrently\n  branchA = workA(n: seed, w: weight);\n  branchB = workB(n: seed, w: weight);\n  branchA + branchB\n};",
+      "expectedOutput": "int:56",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "ddg-independent-branches"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "ddg-parallelism-change-input",
-      "title": "Change the first branch input",
-      "prompt": "Set the first branch input to 5 and predict the result before running.",
-      "hint": "Compare the result with the original input of 4.",
+      "title": "Increase seed to 6 with Heavy weight",
+      "prompt": "Set `seed` to 6 and `weight` to 4 (`workA = 48`, `workB = 58`, total = `106`).",
+      "hint": "Try adding a third independent branch `branchC = seed * 10;` in the editor and include it in the sum!",
       "mode": "executable",
-      "tryCode": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\nmain() -> int = {\n  a = branchA(x: input());\n  b = branchB(x: 5);\n  a + b\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
-      "expectedOutput": "int:53",
-      "wasm": "ddg-independent-branches"
+      "tryCode": "//@control seed slider min=1 max=12 step=1 label=\"Input seed\"\n//@control weight radio options=\"1:Light (1x)|2:Medium (2x)|4:Heavy (4x)\" label=\"Branch weight\"\n//@output result number label=\"Combined parallel sum\"\nworkA(n: int, w: int) -> int = n * n + w * 3;\nworkB(n: int, w: int) -> int = n * 5 + w * 7;\n\nmain() -> int = {\n  seed = 6;\n  weight = 4;\n  branchA = workA(n: seed, w: weight);\n  branchB = workB(n: seed, w: weight);\n  branchA + branchB\n};",
+      "expectedOutput": "int:106"
     }
   ],
   "visualizer": {

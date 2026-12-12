@@ -90,15 +90,16 @@ const runner = createReactiveRunner();
   assert.match(zeroMod.error, /#divByZero/);
 }
 
-// Editing the input in compiled code runs Wasm. Other edits need compilation.
+// Arbitrary live edits compile and run directly in WebAssembly; syntax errors surface real compiler diagnostics.
 {
   const toc = JSON.parse(fs.readFileSync(new URL('../toc.json', import.meta.url), 'utf8'));
   const topic = toc.tiers.flatMap(t => t.topics).find(t => t.id === 'numbers-strings');
   const initial = await runner.evaluateTopic(topic, topic.example.code);
+  assert.equal(initial.ok, true);
   assert.equal(initial.mode, 'wasm');
   const edited = await runner.evaluateTopic(topic, topic.example.code + '\nbroken = ;');
   assert.equal(edited.ok, false);
-  assert.match(edited.error, /requires zedc/);
+  assert.match(edited.error, /E_SYN_/);
   const trial = await runner.evaluateTopic(topic, topic.experiment.tryCode);
   assert.equal(trial.output, topic.experiment.expectedOutput);
 }

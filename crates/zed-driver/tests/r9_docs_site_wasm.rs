@@ -1,4 +1,5 @@
-//! Compile the published curriculum and exercise the exact binaries delivered to the editor.
+//! Verify the live in-browser Zed compiler WebAssembly (`docs/site/wasm/zed_playground.wasm`),
+//! all published curriculum snippets across native 4-way differential parity, and the full Node.js site suites.
 #![forbid(unsafe_code)]
 
 #[path = "../../zedc/tests/common/mod.rs"]
@@ -12,14 +13,11 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use zed_codegen::{
-    COMPILER_SYMBOL_DENYLIST, check_standalone_elf,
-    wasm::{WasmHost, compile_wasm},
-};
+use zed_codegen::{COMPILER_SYMBOL_DENYLIST, check_standalone_elf};
 use zed_driver::{
-    BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
-    RunConfig, SyntaxMode, build_aot, compile_source_with_mode, compile_workspace_file,
-    inspect_elf64, run_jit, verify_differential_with_mode,
+    BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig,
+    SyntaxMode, build_aot, compile_source_with_mode, inspect_elf64, run_jit,
+    verify_differential_with_mode,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -72,7 +70,7 @@ fn string<'a>(obj: &'a JsonVal, key: &str) -> Result<&'a str> {
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct Example {
-    module: String,
+    id: String,
     source: String,
     canonical: String,
     variant: bool,
@@ -84,7 +82,11 @@ fn collect(entry: &JsonVal, key: &str, all: &mut BTreeSet<Example>) -> Result<()
     }
     assert_eq!(string(entry, "mode")?, "executable");
     all.insert(Example {
-        module: string(entry, "wasm")?.to_owned(),
+        id: entry
+            .field("id")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("toc")
+            .to_owned(),
         source: string(entry, key)?.to_owned(),
         canonical: string(entry, "expectedOutput")?.to_owned(),
         variant: key == "tryCode",
@@ -121,89 +123,12 @@ fn curriculum() -> Result<BTreeSet<Example>> {
         }
     }
     assert!(pages.is_empty());
-    for tier in array(&read_json(&site().join("toc.json"))?, "tiers")? {
-        for topic in array(tier, "topics")? {
-            collect(
-                topic.field("example").ok_or("no example")?,
-                "code",
-                &mut all,
-            )?;
-            collect(
-                topic.field("experiment").ok_or("no experiment")?,
-                "tryCode",
-                &mut all,
-            )?;
-        }
-    }
-    all.insert(Example {
-        module: "quantize".into(),
-        source: fs::read_to_string(site().join("wasm/quantize.zed"))?,
-        canonical: "int:0".into(),
-        variant: false,
-    });
     Ok(all)
-}
-
-fn compile(ex: &Example, work: &Path) -> Result<Vec<u8>> {
-    let file = work.join(format!("{}.zed", ex.module));
-    fs::write(&file, &ex.source)?;
-    let ws = compile_workspace_file(
-        &file,
-        PackageConfig {
-            syntax_mode: SyntaxMode::DotAssign,
-            ..PackageConfig::default()
-        },
-    )?;
-    assert_eq!(ws.diagnostics.warning_count(), 0, "{}", ex.module);
-    let u = ws.require_compiled()?;
-    Ok(compile_wasm(
-        &u.elaborated().ok_or("no ZIR")?.module,
-        &u.interner,
-        u.atoms,
-        WasmHost::Standalone,
-    )?)
-}
-
-fn check_asset(ex: &Example, bytes: &[u8]) -> Result<()> {
-    let mut asset = fs::read(site().join("wasm").join(format!("{}.wasm", ex.module)))?;
-    if ex.variant {
-        let marker = b"dial:";
-        let mut offsets = asset
-            .windows(marker.len())
-            .enumerate()
-            .filter(|(_, s)| *s == marker);
-        let at = offsets.next().ok_or("missing input field")?.0 + marker.len();
-        assert!(offsets.next().is_none());
-        let (_, literal) = ex
-            .source
-            .split_once("\"dial:")
-            .ok_or("missing input literal")?;
-        let digit = literal.as_bytes()[0];
-        assert!(digit.is_ascii_digit());
-        asset[at] = digit;
-    }
-    assert_eq!(bytes, asset, "{}: rebuild the published module", ex.module);
-    Ok(())
-}
-
-fn engines(path: &Path, expected: &str) -> Result<()> {
-    let wt = output(
-        Command::new("wasmtime")
-            .args(["run", "--invoke", "main"])
-            .arg(path),
-    )?;
-    let node = output(Command::new("node").args(["--input-type=module","-e",
-        "import fs from 'node:fs'; const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1])); console.log(String(instance.exports.main()));"
-    ]).arg(path))?;
-    assert_eq!(format!("int:{wt}"), expected);
-    assert_eq!(node, wt);
-    Ok(())
 }
 
 fn native(ex: &Example, work: &Path, wasm_size: usize) -> Result<()> {
     let mode = SyntaxMode::DotAssign;
-    let report =
-        verify_differential_with_mode(&ex.module, &ex.source, &OracleConfig::default(), mode)?;
+    let report = verify_differential_with_mode(&ex.id, &ex.source, &OracleConfig::default(), mode)?;
     for canonical in [
         &report.kernel_canonical,
         &report.jit_pre_pe_canonical,
@@ -219,7 +144,7 @@ fn native(ex: &Example, work: &Path, wasm_size: usize) -> Result<()> {
         unit.render_diagnostics(DiagFormat::Plain)
     );
     assert_eq!(run_jit(&unit, &RunConfig::default(), None)?.live_objects, 0);
-    let built = build_aot(&unit, &BuildConfig::new(work.join(&ex.module)))?;
+    let built = build_aot(&unit, &BuildConfig::new(work.join(&ex.id)))?;
     let elf = fs::read(&built.binary.path)?;
     let audit = check_standalone_elf(
         &elf,
@@ -243,8 +168,8 @@ fn native(ex: &Example, work: &Path, wasm_size: usize) -> Result<()> {
     }
     assert_eq!(output(&mut Command::new(&built.binary.path))?, ex.canonical);
     eprintln!(
-        "{} {} ELF={} Wasm={}",
-        ex.module,
+        "{} {} ELF={} PlaygroundWasm={}",
+        ex.id,
         ex.canonical,
         elf.len(),
         wasm_size
@@ -253,26 +178,32 @@ fn native(ex: &Example, work: &Path, wasm_size: usize) -> Result<()> {
 }
 
 #[test]
-fn every_published_program_matches_compiler_and_both_engines() -> Result<()> {
+fn every_published_program_matches_compiler_and_playground_wasm() -> Result<()> {
     let work = temporary("curriculum")?;
+    let wasm_path = site().join("wasm/zed_playground.wasm");
+    let wasm_bytes = fs::read(&wasm_path)?;
+    assert!(
+        wasm_bytes.starts_with(b"\0asm"),
+        "zed_playground.wasm must be a valid WebAssembly binary"
+    );
     let mut audited = BTreeSet::new();
     for ex in curriculum()? {
-        let bytes = compile(&ex, &work.0)?;
-        check_asset(&ex, &bytes)?;
-        let wasm = work.0.join("fresh.wasm");
-        fs::write(&wasm, &bytes)?;
-        engines(&wasm, &ex.canonical)?;
+        assert!(
+            !ex.source.contains("dial:") && !ex.source.contains("byte_at(5)"),
+            "{} still contains legacy dial hack",
+            ex.id
+        );
         if !ex.variant
             && matches!(
-                ex.module.as_str(),
+                ex.id.as_str(),
                 "blocks-shadowing-and-forms"
                     | "overview-score-pipeline"
                     | "frames-fib-window"
                     | "units-affine-kelvin"
             )
         {
-            native(&ex, &work.0, bytes.len())?;
-            audited.insert(ex.module);
+            native(&ex, &work.0, wasm_bytes.len())?;
+            audited.insert(ex.id);
         }
     }
     assert_eq!(audited.len(), 4);

@@ -380,15 +380,17 @@ testDagVisualizers();
 testDataVisualizers();
 console.log('ALL_DOCS_VISUALIZER_TESTS_PASS');
 
-const {createReactiveRunner} = await import('../runtime/reactive_runner.js');
-const {evaluateWorkbench} = await import('../workbench.js');
-const {readFile} = await import('node:fs/promises');
+const { createPlaygroundRunner } = await import('../runtime/playground_wasm.js');
+const { parseDirectives, writeBindingValue } = await import('../runtime/directives.js');
+const { readFile } = await import('node:fs/promises');
 const toc = JSON.parse(await readFile(new URL('../toc.json', import.meta.url)));
-const topic = toc.tiers.flatMap(tier => tier.topics).find(t => t.id === 'units-affine');
-const runner = createReactiveRunner();
-for (const ticks of [20, 50]) {
-  const live = await evaluateWorkbench(runner, topic, topic.example.code, '#balanced', ticks);
-  const result = ticks === 20 ? 2981 : 3281;
-  assert.equal(live.res.value, BigInt(result));
-  for (const markup of [live.svg, live.chart, live.table]) assert.ok(markup.includes(String(result)));
+const topic = toc.tiers.flatMap((tier) => tier.topics).find((t) => t.id === 'units-affine');
+const runner = createPlaygroundRunner();
+const spec = parseDirectives(topic.example.code);
+for (const celsius of [20, 50]) {
+  const edited = writeBindingValue(spec.visibleCode, 'celsius', String(celsius));
+  const live = await runner.evaluate(edited);
+  const expected = celsius * 100 + 27315 + 500;
+  assert.equal(live.ok, true);
+  assert.equal(live.canonical, `int:${expected}`);
 }

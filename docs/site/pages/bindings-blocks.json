@@ -5,8 +5,12 @@
   "bfsLevel": 1,
   "anchor": "#bindings-blocks",
   "title": "Single Assignment, Shadowing & Blocks",
-  "summary": "Bindings are immutable. Inner blocks can shadow an outer name and return a value or a record with dot-exposed fields.",
-  "highlights": [],
+  "summary": "Every name in a block is assigned once and never mutated in place. Inner blocks can safely shadow an outer name to refine a value without affecting the outer scope.",
+  "highlights": [
+    "Every variable has one clear definition in its block — no hunting for hidden reassignments.",
+    "Inner blocks can shadow an outer variable cleanly while leaving the outer value untouched.",
+    "Blocks are ordinary expressions, so you can assign a block directly to a variable."
+  ],
   "prerequisites": [
     "hello-ports",
     "showcase-blocks-records"
@@ -17,47 +21,44 @@
   ],
   "sections": [
     {
-      "heading": "Immutable Single Assignment & Clean Nested Shadowing",
-      "body": "Bindings in Zed are immutable single assignments. Within the same block scope, each identifier binds once; nested blocks may cleanly shadow outer names without mutating the outer binding.",
+      "heading": "Why Single Assignment Makes Code Easier to Follow",
+      "body": "When a variable cannot be overwritten halfway down a function, you can read any line and know immediately where every value came from. If you want a transformed version inside a nested calculation, an inner block can shadow the name locally while the outer binding stays intact.",
       "keyPoints": [
-        "Form 0: effect-only `{ m.stdout <- v; }` returning `()` (empty `{}` in value position fails with `E_EMPTY_BLOCK_VALUE`).",
-        "Form 1: single bare expression `{ x * 2 }` or `{ x * 2; }` (two bare expressions fail with `E_MULTIPLE_BARE_EXPRESSIONS`).",
-        "A record block exposes named fields, as in `{ t = x + 1; .a = t; .b = t * 2; }`.",
-        "A value block can bind helpers, as in `{ y = x + 1; y * 2 }`."
+        "Inside the inner block below, `price` is shadowed with a discounted value, while the outer `price` stays unchanged afterward.",
+        "Assigning a block with a dot-exposed field (`.finalPrice = ...`) creates a tiny self-documenting record.",
+        "Every binding must be used (or prefixed with `_`), preventing forgotten typos."
       ]
     }
   ],
   "examples": [
     {
       "id": "blocks-shadowing-and-forms",
-      "title": "Nested shadowing across Form-3 and Form-2 blocks",
-      "description": "The inner y shadows its outer binding. The wrapper exposes one field.",
+      "title": "Scoped shadowing inside a pricing block",
+      "description": "Computes a discounted inner price without altering the outer base price, then returns both combined.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "wrap(v: int) { .val = v; }\nexample(x: int) -> int = {\n  y = x + 1;\n  z = { y = 10; y * 2 };\n  box = wrap(v: y + z);\n  box.val\n};\nmain() -> int = example(x: 20 + input());\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control price slider min=10 max=100 step=5 label=\"Base price\"\n//@control discount slider min=0 max=25 step=5 label=\"Inner discount\"\n//@output result number label=\"Base + wrapped discounted price\"\nmain() -> int = {\n  price = 40;\n  discount = 10;\n  discounted = {\n    // Shadows `price` only inside this inner block\n    price = price - discount;\n    price * 2\n  };\n  // Outer `price` is still 40 here!\n  summary = { .finalPrice = discounted + price; };\n  summary.finalPrice\n};",
+      "expectedOutput": "int:100",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "blocks-shadowing-and-forms"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "bindings-blocks-change-input",
-      "title": "Change the outer offset",
-      "prompt": "Set the outer offset to 3 and predict the result before running.",
-      "hint": "Compare the result with the original input of 1.",
+      "title": "Change the discount and base price",
+      "prompt": "Set `price` to 60 and `discount` to 15. Inner `discounted` becomes `(60 - 15) * 2 = 90`, plus outer `60` = `150`.",
+      "hint": "Notice how the outer `price` stays 60 even though the inner block shadowed `price`.",
       "mode": "executable",
-      "tryCode": "wrap(v: int) { .val = v; }\nexample(x: int) -> int = {\n  y = x + 1;\n  z = { y = 10; y * 2 };\n  box = wrap(v: y + z);\n  box.val\n};\nmain() -> int = example(x: 20 + input());\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:44",
-      "wasm": "blocks-shadowing-and-forms"
+      "tryCode": "//@control price slider min=10 max=100 step=5 label=\"Base price\"\n//@control discount slider min=0 max=25 step=5 label=\"Inner discount\"\n//@output result number label=\"Base + wrapped discounted price\"\nmain() -> int = {\n  price = 60;\n  discount = 15;\n  discounted = {\n    price = price - discount;\n    price * 2\n  };\n  summary = { .finalPrice = discounted + price; };\n  summary.finalPrice\n};",
+      "expectedOutput": "int:150"
     },
     {
       "id": "blocks-try-multiple-bare",
-      "title": "Trigger `E_MULTIPLE_BARE_EXPRESSIONS`",
-      "prompt": "Try placing two bare expressions in one block (`x + 1; x + 2`) and observe how Zed rejects silently discarded pure values.",
-      "hint": "Bind an intermediate expression to a name or expose it as a record field.",
+      "title": "Try leaving two bare expressions in one block",
+      "prompt": "If a block has two loose expressions (`x + 1;` and `x + 2`), the first result would be silently thrown away. Zed catches this bug at compile time.",
+      "hint": "Bind the first result (`a = x + 1;`) or remove the unused expression.",
       "mode": "expected_error",
       "tryCode": "bad(x: int) -> int {\n  x + 1;\n  x + 2\n}\nmain() -> int = bad(x: 5);",
       "expectedErrorCode": "E_MULTIPLE_BARE_EXPRESSIONS"

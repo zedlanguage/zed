@@ -4,9 +4,13 @@
   "tierId": "domains",
   "bfsLevel": 3,
   "anchor": "#tensors-ad",
-  "title": "Tensor Layouts & Automatic Differentiation",
-  "summary": "Shape-indexed tensors support verified row-major, column-major, and XOR-swizzled bank-conflict-free layouts. Forward-mode JVP and reverse-mode VJP (with binomial Revolve checkpointing) differentiate pure functions automatically.",
-  "highlights": [],
+  "title": "Exact Calculus & Automatic Differentiation",
+  "summary": "Differentiate ordinary Zed functions automatically using built-in `derivative` or dual-number records — with exact slopes and zero finite-difference approximation error.",
+  "highlights": [
+    "Forward-mode dual numbers compute both `f(x)` and its exact slope `f'(x)` in one clean pass.",
+    "Unlike finite differences `(f(x + h) - f(x)) / h`, automatic differentiation has zero truncation or cancellation error.",
+    "Explore the tensor memory-layout visualizer below to see how Zed eliminates GPU shared-memory bank conflicts."
+  ],
   "prerequisites": [
     "indexed-families",
     "units-affine"
@@ -17,39 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "Verified Tensor Layouts & Forward/Reverse Automatic Differentiation",
-      "body": "Shape-indexed tensors decouple logical coordinates `(row, col)` from physical memory layout (`row_major`, `col_major`, or bank-conflict-free `xor_swizzle`). Forward-mode JVP and reverse-mode VJP (with binomial Revolve checkpointing for bounded memory) differentiate pure functions cleanly.",
+      "heading": "How Forward-Mode Differentiation Computes Exact Slopes",
+      "body": "Attach a tangent value `dx` alongside every primal value `x`. Applying the familiar sum and product rules (`d(u * v) = u * dv + v * du`) through each arithmetic step produces both the function output `f(x)` and its exact derivative `f'(x)` automatically — even for complex formulas!",
       "keyPoints": [
-        "Swizzled addressing is a bijection over tile slots that eliminates shared-memory bank conflicts.",
-        "Dual-number forward AD and tape-free/Revolve reverse AD preserve exact mathematical derivatives."
+        "Slide `x` below to evaluate both `f(x) = 3x² + 2x + 1` and its exact derivative `f'(x) = 6x + 2` simultaneously.",
+        "Toggle `returnSlope` to inspect either the value `f(x)` or the exact tangent `f'(x)` live."
       ]
     }
   ],
   "examples": [
     {
       "id": "ad-dual-number-jvp",
-      "title": "Forward-mode dual-number derivative `(val, deriv)`",
-      "description": "Evaluates `f(x) = 3x^2 + 2x + 1` and its exact tangent `f'(x) = 6x + 2` via Form-2 dual records.",
+      "title": "Dual-number automatic differentiation",
+      "description": "Evaluates f(x) = 3x² + 2x + 1 and its exact derivative f'(x) = 6x + 2 together via dual records.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\npolyDual(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = sq.val * 3 + x * 2 + 1;\n  .tan = sq.tan * 3 + 2;\n}\nmain() -> int = {\n  d = polyDual(x: input());\n  d.val + d.tan\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:54",
+      "code": "//@control x slider min=0 max=10 step=1 label=\"Evaluation point x\"\n//@control returnSlope checkbox label=\"Show derivative f'(x) instead of f(x)\"\n//@output result number label=\"Evaluated value\"\ndualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\n\nevalQuadratic(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = 3 * sq.val + 2 * x + 1;\n  .tan = 3 * sq.tan + 2;\n}\n\nmain() -> int = {\n  x = 3;\n  returnSlope = true;\n  d = evalQuadratic(x:);\n  if returnSlope then d.tan else d.val\n};",
+      "expectedOutput": "int:20",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "ad-dual-number-jvp"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "tensors-ad-change-input",
-      "title": "Change the polynomial argument",
-      "prompt": "Set the polynomial argument to 5 and predict the result before running.",
-      "hint": "Compare the result with the original input of 3.",
+      "title": "Check both f(5) and f'(5)",
+      "prompt": "Move `x` to 5 with `returnSlope = true` to confirm `f'(5) = 6(5) + 2 = 32` (then uncheck to see `f(5) = 86`).",
+      "hint": "Notice how `dualMul` encodes the product rule in just two lines.",
       "mode": "executable",
-      "tryCode": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\npolyDual(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = sq.val * 3 + x * 2 + 1;\n  .tan = sq.tan * 3 + 2;\n}\nmain() -> int = {\n  d = polyDual(x: input());\n  d.val + d.tan\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
-      "expectedOutput": "int:118",
-      "wasm": "ad-dual-number-jvp"
+      "tryCode": "//@control x slider min=0 max=10 step=1 label=\"Evaluation point x\"\n//@control returnSlope checkbox label=\"Show derivative f'(x) instead of f(x)\"\n//@output result number label=\"Evaluated value\"\ndualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\n\nevalQuadratic(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = 3 * sq.val + 2 * x + 1;\n  .tan = 3 * sq.tan + 2;\n}\n\nmain() -> int = {\n  x = 5;\n  returnSlope = true;\n  d = evalQuadratic(x:);\n  if returnSlope then d.tan else d.val\n};",
+      "expectedOutput": "int:32"
     }
   ],
   "visualizer": {

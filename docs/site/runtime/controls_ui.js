@@ -1,0 +1,296 @@
+// Renders declarative //@control input widgets and //@output display cards
+// for the interactive Zed documentation playground (zero external dependencies).
+
+import { highlightZed } from '../highlight.js';
+import { escapeHtml } from '../visualizers/map_table.js';
+import { readBindingValue, snapNumericLiteral } from './directives.js';
+
+export function renderControlsBar(container, controls, { onControlChange } = {}) {
+  container.innerHTML = '';
+  if (!controls || controls.length === 0) {
+    container.hidden = true;
+    return { syncFromCode() {} };
+  }
+  container.hidden = false;
+
+  const syncers = [];
+
+  for (const ctrl of controls) {
+    const field = document.createElement('div');
+    field.className = `ctrl-item ctrl-${ctrl.kind}`;
+    const id = `ctrl-${ctrl.name}-${Math.random().toString(36).slice(2, 7)}`;
+    const unitSuffix = ctrl.unit ? ` ${ctrl.unit}` : '';
+
+    if (ctrl.kind === 'slider') {
+      const initial = snapNumericLiteral(ctrl.initialValue, ctrl);
+      field.innerHTML = `
+        <label class="ctrl-label" for="${id}">
+          <span>${escapeHtml(ctrl.label)}</span>
+          <output class="ctrl-value" data-out>${escapeHtml(initial)}${escapeHtml(unitSuffix)}</output>
+        </label>
+        <input id="${id}" class="ctrl-range" type="range" min="${ctrl.min}" max="${ctrl.max}" step="${ctrl.step}" value="${escapeHtml(initial)}">
+      `;
+      const input = field.querySelector('input');
+      const out = field.querySelector('[data-out]');
+      input.addEventListener('input', () => {
+        const snapped = snapNumericLiteral(input.value, ctrl);
+        out.textContent = snapped + unitSuffix;
+        onControlChange?.(ctrl.name, snapped);
+      });
+      syncers.push((code) => {
+        const cur = readBindingValue(code, ctrl.name);
+        if (cur !== null && Number.isFinite(Number(cur))) {
+          const snapped = snapNumericLiteral(cur, ctrl);
+          input.value = snapped;
+          out.textContent = snapped + unitSuffix;
+        }
+      });
+    } else if (ctrl.kind === 'number') {
+      const initial = snapNumericLiteral(ctrl.initialValue, ctrl);
+      field.innerHTML = `
+        <label class="ctrl-label" for="${id}">
+          <span>${escapeHtml(ctrl.label)}${ctrl.unit ? ` <small>(${escapeHtml(ctrl.unit)})</small>` : ''}</span>
+        </label>
+        <input id="${id}" class="ctrl-number" type="number" min="${ctrl.min}" max="${ctrl.max}" step="${ctrl.step}" value="${escapeHtml(initial)}">
+      `;
+      const input = field.querySelector('input');
+      input.addEventListener('input', () => {
+        if (input.value === '' || !Number.isFinite(Number(input.value))) return;
+        const snapped = snapNumericLiteral(input.value, ctrl);
+        onControlChange?.(ctrl.name, snapped);
+      });
+      syncers.push((code) => {
+        const cur = readBindingValue(code, ctrl.name);
+        if (cur !== null && Number.isFinite(Number(cur)) && document.activeElement !== input) {
+          input.value = snapNumericLiteral(cur, ctrl);
+        }
+      });
+    } else if (ctrl.kind === 'checkbox') {
+      const checked = ctrl.initialValue === 'true';
+      field.innerHTML = `
+        <label class="ctrl-check-wrap" for="${id}">
+          <input id="${id}" class="ctrl-checkbox" type="checkbox"${checked ? ' checked' : ''}>
+          <span class="ctrl-check-text">${escapeHtml(ctrl.label)}</span>
+        </label>
+      `;
+      const input = field.querySelector('input');
+      input.addEventListener('change', () => {
+        onControlChange?.(ctrl.name, input.checked ? 'true' : 'false');
+      });
+      syncers.push((code) => {
+        const cur = readBindingValue(code, ctrl.name);
+        if (cur === 'true' || cur === 'false') {
+          input.checked = cur === 'true';
+        }
+      });
+    } else if (ctrl.kind === 'radio') {
+      const groupName = `${id}-group`;
+      field.innerHTML = `
+        <fieldset class="ctrl-radio-group">
+          <legend class="ctrl-label">${escapeHtml(ctrl.label)}</legend>
+          <div class="ctrl-radio-pills">
+            ${ctrl.options
+              .map(
+                (opt, i) => `
+              <label class="ctrl-radio-pill">
+                <input type="radio" name="${groupName}" value="${escapeHtml(opt.value)}"${opt.value === ctrl.initialValue || (i === 0 && !ctrl.options.some((o) => o.value === ctrl.initialValue)) ? ' checked' : ''}>
+                <span>${escapeHtml(opt.label)}</span>
+              </label>`,
+              )
+              .join('')}
+          </div>
+        </fieldset>
+      `;
+      for (const radio of field.querySelectorAll('input[type="radio"]')) {
+        radio.addEventListener('change', () => {
+          if (radio.checked) onControlChange?.(ctrl.name, radio.value);
+        });
+      }
+      syncers.push((code) => {
+        const cur = readBindingValue(code, ctrl.name);
+        if (cur === null) return;
+        for (const radio of field.querySelectorAll('input[type="radio"]')) {
+          radio.checked = radio.value === cur;
+        }
+      });
+    } else if (ctrl.kind === 'select' || ctrl.kind === 'combobox') {
+      field.innerHTML = `
+        <label class="ctrl-label" for="${id}">${escapeHtml(ctrl.label)}</label>
+        <select id="${id}" class="ctrl-select">
+          ${ctrl.options
+            .map(
+              (opt) =>
+                `<option value="${escapeHtml(opt.value)}"${opt.value === ctrl.initialValue ? ' selected' : ''}>${escapeHtml(opt.label)}</option>`,
+            )
+            .join('')}
+        </select>
+      `;
+      const select = field.querySelector('select');
+      select.addEventListener('change', () => {
+        onControlChange?.(ctrl.name, select.value);
+      });
+      syncers.push((code) => {
+        const cur = readBindingValue(code, ctrl.name);
+        if (cur !== null && [...select.options].some((o) => o.value === cur)) {
+          select.value = cur;
+        }
+      });
+    }
+
+    container.appendChild(field);
+  }
+
+  return {
+    syncFromCode(code) {
+      for (const fn of syncers) fn(code);
+    },
+  };
+}
+
+function isFailureAtom(surface) {
+  return typeof surface === 'string' && surface.startsWith('#') && surface !== '#ok';
+}
+
+function renderSingleOutputWidget(spec, entry, stdout) {
+  const label = escapeHtml(spec.label);
+  const unit = spec.unit ? ` <span class="out-unit">${escapeHtml(spec.unit)}</span>` : '';
+
+  if (spec.name === 'stdout') {
+    return `
+      <div class="out-card out-card-text">
+        <div class="out-card-label">${label}</div>
+        <pre class="out-card-pre">${escapeHtml(stdout || '(no output)')}</pre>
+      </div>
+    `;
+  }
+
+  if (!entry) {
+    return `
+      <div class="out-card out-card-muted">
+        <div class="out-card-label">${label}</div>
+        <div class="out-card-value">&mdash;</div>
+      </div>
+    `;
+  }
+
+  const surface = String(entry.surface ?? '');
+  if (spec.display === 'meter') {
+    const num = typeof entry.number === 'number' ? entry.number : Number(surface);
+    const span = spec.max - spec.min || 1;
+    const pct = Number.isFinite(num)
+      ? Math.max(0, Math.min(100, ((num - spec.min) / span) * 100))
+      : 0;
+    return `
+      <div class="out-card out-card-meter">
+        <div class="out-card-row">
+          <span class="out-card-label">${label}</span>
+          <span class="out-card-num">${escapeHtml(surface)}${unit}</span>
+        </div>
+        <div class="out-meter-track" role="meter" aria-valuemin="${spec.min}" aria-valuemax="${spec.max}" aria-valuenow="${Number.isFinite(num) ? num : 0}">
+          <div class="out-meter-fill" style="width:${pct.toFixed(1)}%"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (spec.display === 'badge' || spec.display === 'status') {
+    const tone =
+      entry.bool === false || isFailureAtom(surface)
+        ? 'tone-warn'
+        : entry.bool === true || surface === '#ok'
+          ? 'tone-ok'
+          : 'tone-info';
+    return `
+      <div class="out-card out-card-badge">
+        <div class="out-card-label">${label}</div>
+        <span class="out-pill ${tone}">${escapeHtml(surface)}${unit}</span>
+      </div>
+    `;
+  }
+
+  if (spec.display === 'number') {
+    return `
+      <div class="out-card out-card-number">
+        <div class="out-card-label">${label}</div>
+        <div class="out-card-big">${escapeHtml(surface)}${unit}</div>
+      </div>
+    `;
+  }
+
+  if (spec.display === 'text') {
+    return `
+      <div class="out-card out-card-text">
+        <div class="out-card-label">${label}</div>
+        <div class="out-card-copy">${escapeHtml(surface)}${unit}</div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="out-card out-card-code">
+      <div class="out-card-label">${label}</div>
+      <pre class="out-card-pre"><code>${highlightZed(surface)}</code></pre>
+    </div>
+  `;
+}
+
+export function renderOutputPanel(container, result, outputSpecs) {
+  if (!result) {
+    container.innerHTML = '<div class="out-empty">Run the example to see live output.</div>';
+    return;
+  }
+
+  if (!result.ok) {
+    const diags = Array.isArray(result.diagnostics) ? result.diagnostics : [];
+    if (diags.length > 0) {
+      container.innerHTML = `
+        <div class="diag-list">
+          ${diags
+            .map(
+              (d) => `
+            <div class="diag-card diag-${escapeHtml(d.severity || 'error')}">
+              <div class="diag-head">
+                <span class="diag-code">${escapeHtml(d.code || 'ERROR')}</span>
+                <span class="diag-loc">Line ${Number(d.line) || 1}, Col ${Number(d.col) || 1}</span>
+              </div>
+              <p class="diag-msg">${escapeHtml(d.message || '')}</p>
+            </div>`,
+            )
+            .join('')}
+        </div>
+      `;
+    } else {
+      container.innerHTML = `<div class="diag-card diag-error"><p class="diag-msg">${escapeHtml(result.error || 'Evaluation failed')}</p></div>`;
+    }
+    return;
+  }
+
+  const fields = result.fields || {};
+  const stdout = result.stdout || '';
+
+  let html = '';
+  if (outputSpecs && outputSpecs.length > 0) {
+    html += `<div class="out-grid">`;
+    for (const spec of outputSpecs) {
+      html += renderSingleOutputWidget(spec, fields[spec.name], stdout);
+    }
+    html += `</div>`;
+  } else {
+    html += `<div class="out-default">`;
+    if (stdout) {
+      html += `<div class="out-card out-card-text"><div class="out-card-label">Standard Output</div><pre class="out-card-pre">${escapeHtml(stdout)}</pre></div>`;
+    }
+    html += `
+      <div class="out-card out-card-code">
+        <div class="out-card-label">Result</div>
+        <pre class="out-card-pre"><code>${highlightZed(String(result.value ?? ''))}</code></pre>
+      </div>
+    </div>`;
+  }
+
+  if (stdout && outputSpecs && outputSpecs.length > 0 && !outputSpecs.some((s) => s.name === 'stdout')) {
+    html += `<div class="out-card out-card-text" style="margin-top:0.65rem"><div class="out-card-label">Standard Output</div><pre class="out-card-pre">${escapeHtml(stdout)}</pre></div>`;
+  }
+
+  container.innerHTML = html;
+}

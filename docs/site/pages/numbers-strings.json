@@ -4,9 +4,13 @@
   "tierId": "essentials",
   "bfsLevel": 1,
   "anchor": "#numbers-strings",
-  "title": "Exact `int`/`rat`, IEEE `f64`, and Strings",
-  "summary": "Zed separates exact unbounded `int` (`div`, `mod`), exact rationals (`1r / 3r`), and strict IEEE 754 floats (`f64`, `f32`) with zero implicit numeric coercions. Strings are UTF-8 morphisms with `::len` and `++`.",
-  "highlights": [],
+  "title": "Exact Integers, Floats & UTF-8 Strings",
+  "summary": "Zed distinguishes exact integers (`int` with Euclidean `div` and `mod`), exact fractions (`rat`), IEEE floating-point numbers (`f64`), and UTF-8 strings — with no surprising automatic conversions.",
+  "highlights": [
+    "Exact `int` arithmetic never silently wraps around or loses precision.",
+    "Euclidean `mod` always produces a non-negative remainder (`0 <= r < |b|`), making clock and index wrap-around bug-free.",
+    "Strings are immutable UTF-8 values supporting concatenation (`++`) and exact byte length (`.byte_len`)."
+  ],
   "prerequisites": [
     "bindings-blocks"
   ],
@@ -16,40 +20,38 @@
   ],
   "sections": [
     {
-      "heading": "Exact Integers, Euclidean Division, and Strict IEEE Floats",
-      "body": "Zed separates unbounded exact `int` (`div`, `mod`, `^`) from strict IEEE 754 `f64` with zero implicit numeric coercions. Euclidean `mod` always yields a non-negative remainder `0 <= (a mod b) < |b|`.",
+      "heading": "Clean Math Without Negative-Remainder Surprises",
+      "body": "In many languages, `-7 % 4` gives `-3`, forcing you to write awkward `((x % n) + n) % n` workarounds for wrap-around math like clocks or circular buffers. Zed's `div` and `mod` follow Euclidean division: `a == b * (a div b) + (a mod b)` with `0 <= (a mod b) < |b|` always.",
       "keyPoints": [
-        "`int` never silently overflows; fixed-width types like `u8` and `i32` are refined subsets of `int`.",
-        "Division and modulo by a non-constant divisor return `int | #divByZero`.",
-        "Strings are UTF-8 values with exact byte/character operations."
+        "Drag the offset slider into negative numbers (like `-3` hours) and watch the 24-hour clock wrap cleanly to `21`!",
+        "Integer division (`div`) and modulo (`mod`) explicitly surface `#divByZero` unless the divisor is known non-zero.",
+        "Strings concatenate cleanly with `++` and never silently coerce numbers."
       ]
     }
   ],
   "examples": [
     {
       "id": "numbers-euclidean-div-mod",
-      "title": "Euclidean integer arithmetic",
-      "description": "Combine a Euclidean quotient, the remainder of a negative dividend, and a power of two.",
+      "title": "24-hour clock wrap-around with Euclidean `mod`",
+      "description": "Adds a positive or negative hour shift to a starting hour using Euclidean modulo so the result is always 0..23.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "main() -> int = {\n  q = 45 div 2;\n  r = -7 mod 2;\n  p = 2 * 2 * 2 * 2;\n  q + r + p + input()\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  ((hour + delta) mod 24) else #divByZero -> 0;\n\nmain() -> int = {\n  startHour = 2;\n  shiftHours = -5;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
+      "expectedOutput": "int:21",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "numbers-euclidean-div-mod"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "numbers-strings-change-input",
-      "title": "Change the final addend",
-      "prompt": "Set the final addend to 6 and predict the result before running.",
-      "hint": "Compare the result with the original input of 3.",
+      "title": "Roll forward past midnight",
+      "prompt": "Set `startHour` to 22 and `shiftHours` to 7 to cross midnight into `5:00`.",
+      "hint": "Euclidean `(22 + 7) mod 24 = 29 mod 24 = 5`.",
       "mode": "executable",
-      "tryCode": "main() -> int = {\n  q = 45 div 2;\n  r = -7 mod 2;\n  p = 2 * 2 * 2 * 2;\n  q + r + p + input()\n};\n\ninput() -> i32 = \"dial:6\".byte_at(5) - 48;",
-      "expectedOutput": "int:45",
-      "wasm": "numbers-euclidean-div-mod"
+      "tryCode": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  ((hour + delta) mod 24) else #divByZero -> 0;\n\nmain() -> int = {\n  startHour = 22;\n  shiftHours = 7;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
+      "expectedOutput": "int:5"
     }
   ]
 }

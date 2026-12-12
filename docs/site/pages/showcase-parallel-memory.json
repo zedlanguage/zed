@@ -4,12 +4,12 @@
   "tierId": "showcase",
   "bfsLevel": 0,
   "anchor": "#showcase-parallel-memory",
-  "title": "Deterministic Perceus Memory & Fearless Parallelism",
-  "summary": "Zed derives parallelism directly from the Data-Dependency Graph (DDG) and parallel boolean operators (`&&&`, `|||`), paired with precise Perceus reference counting and in-place reuse.",
+  "title": "Automatic Parallelism & Deterministic Memory",
+  "summary": "Because Zed expressions are pure and immutable by default, the compiler finds independent work automatically and frees memory immediately without garbage-collection pauses.",
   "highlights": [
-    "Independent subexpressions and wavefront diagonals run across cores automatically with bit-identical results.",
-    "Canonical balanced-tree reductions make floating-point sums independent of core count.",
-    "Precise RC frees dead values immediately without GC stalls or manual lifetime annotations."
+    "Independent calculations run in parallel across CPU cores with zero locks and zero data races.",
+    "Parallel `&&&` checks both conditions at once and cancels the other branch as soon as either side is false.",
+    "Every run produces the exact same answer whether it executes on 1 core or 32 cores."
   ],
   "prerequisites": [
     "showcase-blocks-records"
@@ -20,39 +20,38 @@
   ],
   "sections": [
     {
-      "heading": "Automatic Parallelism From Purity",
-      "body": "Because Zed bindings are immutable and side-effect free, the compiler extracts a Data-Dependency Graph (DDG) directly from ordinary expressions. Independent bindings and parallel boolean operators (`&&&`, `|||`) schedule across worker cores with bit-identical results.",
+      "heading": "How Purity Makes Parallelism Effortless",
+      "body": "In imperative languages, running two lines of code in parallel is risky because one might mutate memory the other is reading. In Zed, block bindings are immutable. When two bindings like `scaledItems` and `handlingFee` do not depend on each other, the compiler knows they are safe to compute side by side — and when you write `condA &&& condB`, both checks can run concurrently.",
       "keyPoints": [
-        "`p &&& q` evaluates both predicates concurrently and cancels the sibling cooperatively on `false`.",
-        "Precise Perceus RC reuses memory in place when refcount == 1 and frees dead values immediately."
+        "Adjust the order value slider below: when it falls inside the valid range (`1..=100`), both `baseCost` and `serviceFee` are calculated independently and summed.",
+        "Push the slider above 100 (or down to 0) to see `inRange` fail fast with `&&&` and return `0`.",
+        "Dead values are freed as soon as their last use finishes — no stop-the-world GC pauses."
       ]
     }
   ],
   "examples": [
     {
       "id": "parallel-and-branches",
-      "title": "Parallel conjunction `&&&` with independent Form-3 lanes",
-      "description": "Evaluates `left` and `right` as independent DDG siblings guarded by parallel `&&&`.",
+      "title": "Independent cost branches with parallel `&&&` guard",
+      "description": "Validates an order amount with parallel `&&&` and computes two independent cost components cleanly.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = {\n  left = x * 3;\n  right = x + 12;\n  if inRange(x:) then left + right else 0\n};\nmain() -> int = compute(x: input() * 10);\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
-      "expectedOutput": "int:52",
+      "code": "//@control orderValue slider min=0 max=120 step=10 label=\"Order amount (valid: 10..100)\"\n//@output result number label=\"Total charge\" unit=\"credits\"\ninValidRange(amount: int) -> bool = amount > 0 &&& amount <= 100;\n\nquoteOrder(amount: int) -> int = {\n  // These two bindings do not depend on each other,\n  // so Zed can evaluate them in parallel safely.\n  scaledItems = amount * 3;\n  handlingFee = amount + 12;\n  if inValidRange(amount:) then scaledItems + handlingFee else 0\n};\n\nmain() -> int = {\n  orderValue = 20;\n  quoteOrder(amount: orderValue)\n};",
+      "expectedOutput": "int:92",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "parallel-and-branches"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "showcase-parallel-memory-change-input",
-      "title": "Change the groups of ten",
-      "prompt": "Set the groups of ten to 2 and predict the result before running.",
-      "hint": "Compare the result with the original input of 1.",
+      "title": "Test an out-of-range order amount",
+      "prompt": "Slide `orderValue` to 110 (above the 100 limit) and see `inValidRange` reject it cleanly.",
+      "hint": "When `orderValue > 100`, `inValidRange` returns `false`, so `quoteOrder` returns `0`.",
       "mode": "executable",
-      "tryCode": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = {\n  left = x * 3;\n  right = x + 12;\n  if inRange(x:) then left + right else 0\n};\nmain() -> int = compute(x: input() * 10);\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
-      "expectedOutput": "int:92",
-      "wasm": "parallel-and-branches"
+      "tryCode": "//@control orderValue slider min=0 max=120 step=10 label=\"Order amount (valid: 10..100)\"\n//@output result number label=\"Total charge\" unit=\"credits\"\ninValidRange(amount: int) -> bool = amount > 0 &&& amount <= 100;\n\nquoteOrder(amount: int) -> int = {\n  scaledItems = amount * 3;\n  handlingFee = amount + 12;\n  if inValidRange(amount:) then scaledItems + handlingFee else 0\n};\n\nmain() -> int = {\n  orderValue = 110;\n  quoteOrder(amount: orderValue)\n};",
+      "expectedOutput": "int:0"
     }
   ],
   "visualizer": {

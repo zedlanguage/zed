@@ -4,12 +4,12 @@
   "tierId": "showcase",
   "bfsLevel": 0,
   "anchor": "#showcase-types-failures",
-  "title": "Set-Theoretic Types & Failure-as-Data",
-  "summary": "Types are mathematical sets of values refined by exact domains (`int[1..=65535]`, `u8 = int[0..=255]`). Partial operations return union types with singleton atoms (`int | #divByZero`) handled cleanly by `else`.",
+  "title": "Exact Types & Failure-as-Data",
+  "summary": "In Zed, types describe exact sets of values (like `int[1..=100]`), and operations that can fail return ordinary union values (like `int | #divByZero`) instead of throwing exceptions.",
   "highlights": [
-    "Zero null pointer dereferences and zero uncaught exceptions.",
-    "Branch conditions automatically narrow types (flow-sensitive set intersection & difference).",
-    "Fixed-width machine types are ordinary integer domain aliases, eliminating ad-hoc integer subtyping."
+    "Division never crashes at runtime: `a div b` returns `int | #divByZero` unless Zed already knows `b` cannot be zero.",
+    "Handle failures right where they happen with a concise `else #divByZero -> ...` clause.",
+    "Once you handle `#divByZero`, Zed narrows the result cleanly back to a plain `int`."
   ],
   "prerequisites": [
     "showcase-overview"
@@ -20,53 +20,44 @@
   ],
   "sections": [
     {
-      "heading": "Types as Mathematical Sets",
-      "body": "In Zed, every type denotes a set of runtime values. Unions (`A | B`), intersections, and exact integer domains (`u8 = int[0..=255]`, `int[1..]`) obey set algebra directly, so subtyping is decided by emptiness of `S \\ T`.",
+      "heading": "No Surprise Crashes: Failures Are Ordinary Values",
+      "body": "Many languages hide runtime errors behind exceptions or return sentinel values like -1 or null. Zed instead represents failures as lightweight named tags starting with `#` (called atoms), such as `#divByZero` or `#outOfBounds`. Because they live right in the return type, the compiler ensures you never forget to handle one.",
       "keyPoints": [
-        "Machine integers are ordinary subsets of exact mathematical `int`.",
-        "Branch conditions narrow variable types automatically via set intersection and difference."
-      ]
-    },
-    {
-      "heading": "Failure-as-Data Without Exceptions",
-      "body": "Partial operations return a union carrying a singleton failure atom such as `#divByZero` or `#outOfBounds`. Handling the atom with `else #divByZero -> defaultVal` subtracts `#divByZero` from the result type statically.",
-      "keyPoints": [
-        "Forgetting to handle a failure atom is a compile-time error (`E_UNHANDLED_FAILURE`).",
-        "Proving the denominator is non-zero eliminates `#divByZero` before execution."
+        "Slide the divisor all the way down to 0 to watch `else #divByZero -> fallback` kick in cleanly.",
+        "Try deleting the `else #divByZero -> ...` clause in the editor: Zed refuses to compile until the zero case is handled.",
+        "Named fallback values keep error recovery readable without deeply nested `try`/`catch` blocks."
       ]
     }
   ],
   "examples": [
     {
       "id": "types-safe-division",
-      "title": "Set-difference recovery with `else #divByZero`",
-      "description": "Recovers cleanly when dividing by zero while returning exact `int`.",
+      "title": "Safe integer division with explicit fallback",
+      "description": "Divide a numerator by an adjustable divisor — drag the divisor to 0 to see safe recovery in action.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "safeRatio(a: int, b: int) -> int = (a div b) else #divByZero -> 0;\nmain() -> int = safeRatio(a: 84, b: input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control numerator slider min=10 max=120 step=10 label=\"Numerator\"\n//@control divisor slider min=0 max=10 step=1 label=\"Divisor (try 0!)\"\n//@control fallback number min=0 max=999 step=1 label=\"Fallback on zero\"\n//@output result number label=\"Safe quotient\"\nsafeDivide(a: int, b: int, fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = {\n  numerator = 80;\n  divisor = 4;\n  fallback = 0;\n  safeDivide(a: numerator, b: divisor, fallback:)\n};",
+      "expectedOutput": "int:20",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "types-safe-division"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "showcase-types-failures-change-input",
-      "title": "Change the divisor",
-      "prompt": "Set the divisor to 0 and predict the result before running.",
-      "hint": "Compare the result with the original input of 2.",
+      "title": "Trigger the #divByZero fallback",
+      "prompt": "Set divisor to 0 and fallback to 99 so the #divByZero branch runs and returns your safe default.",
+      "hint": "Because `#divByZero` is handled with `else`, the function still guarantees an `int` return value.",
       "mode": "executable",
-      "tryCode": "safeRatio(a: int, b: int) -> int = (a div b) else #divByZero -> 0;\nmain() -> int = safeRatio(a: 84, b: input());\n\ninput() -> i32 = \"dial:0\".byte_at(5) - 48;",
-      "expectedOutput": "int:0",
-      "wasm": "types-safe-division"
+      "tryCode": "//@control numerator slider min=10 max=120 step=10 label=\"Numerator\"\n//@control divisor slider min=0 max=10 step=1 label=\"Divisor (try 0!)\"\n//@control fallback number min=0 max=999 step=1 label=\"Fallback on zero\"\n//@output result number label=\"Safe quotient\"\nsafeDivide(a: int, b: int, fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = {\n  numerator = 80;\n  divisor = 0;\n  fallback = 99;\n  safeDivide(a: numerator, b: divisor, fallback:)\n};",
+      "expectedOutput": "int:99"
     },
     {
       "id": "types-omit-div-handler",
-      "title": "Omit the `#divByZero` recovery handler",
-      "prompt": "Try returning `a div b` directly from a function declared `-> int` and watch `zed-check` report `E_UNHANDLED_FAILURE`.",
-      "hint": "Add `else #divByZero -> 0` or widen the return type to `int | #divByZero`.",
+      "title": "Try forgetting to handle #divByZero",
+      "prompt": "Here `unsafeRatio` promises to return a plain `int`, but `b` could be 0. Zed catches the unhandled `#divByZero` at compile time.",
+      "hint": "Add `else #divByZero -> 0` or narrow `b` to a non-zero type.",
       "mode": "expected_error",
       "tryCode": "unsafeRatio(a: int, b: int) -> int = a div b;\nmain() -> int = unsafeRatio(a: 84, b: 2);",
       "expectedErrorCode": "E_UNHANDLED_FAILURE"

@@ -4,9 +4,13 @@
   "tierId": "systems",
   "bfsLevel": 4,
   "anchor": "#contracts-erased",
-  "title": "Contracts, `@law`, `@erased` & `@approx`",
-  "summary": "Attach mathematical specifications directly to code: `@erased` ghost fields occupy 0 runtime bytes, `@law` assertions verify algebraic invariants, and `@approx` tracks explicit floating-point error budgets.",
-  "highlights": [],
+  "title": "Zero-Cost Contracts & `@erased` Ghost Fields",
+  "summary": "Attach proof witnesses and algebraic contracts directly to structs and functions. Fields marked `@erased` help the compiler verify invariants and occupy zero bytes at runtime.",
+  "highlights": [
+    "`@erased` fields are checked at compile time and stripped away completely before code generation.",
+    "You cannot accidentally branch on or print an `@erased` value — Zed guarantees ghost data stays ghost.",
+    "Algebraic laws (`@law`) document and verify properties like commutativity or associativity."
+  ],
   "prerequisites": [
     "showcase-units-security",
     "perceus-persistent"
@@ -17,40 +21,37 @@
   ],
   "sections": [
     {
-      "heading": "Zero-Byte `@erased` Ghost State, Trait `@law`s, and `@approx`",
-      "body": "Proof witnesses and ghost structures marked `@erased` exist strictly during static verification and occupy zero runtime bytes. Algebraic `@law` specifications on traits and functions, refinement postconditions (`@ensure`), and `@approx` floating-point error budgets verify invariants without adding production overhead.",
+      "heading": "Proof Metadata With Zero Runtime Footprint",
+      "body": "Sometimes you want to attach extra proof context to a packet or data structure — like an audit checksum witness or origin proof — without bloating the in-memory layout. Marking a field `@erased` lets the type checker track it statically while guaranteeing it takes 0 bytes in your compiled binary.",
       "keyPoints": [
-        "`@erased` types and fields are stripped before ABI layout solving so C struct sizes and hashes stay identical.",
-        "Non-erased runtime expressions cannot observe `@erased` ghost state.",
-        "Trait laws (`@law`) and `@ensure` refinement obligations discharge statically before codegen."
+        "Notice `Packet` below carries an `@erased audit: int` witness alongside its real `tag` and `payload` fields.",
+        "Adjust `tag` and `payload` below: only the runtime fields contribute to the final result."
       ]
     }
   ],
   "examples": [
     {
       "id": "contracts-erased-packet",
-      "title": "Packet score and erased audit data",
-      "description": "The packet contributes its tag and value to the sum. The audit witness is erased.",
+      "title": "Packet with an `@erased` zero-byte audit witness",
+      "description": "Constructs a struct carrying a compile-time-only `@erased` field alongside live runtime fields.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, val: int }\nmain() -> int = {\n  p = Packet(tag: input(), val: 41);\n  p.tag + p.val\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
-      "expectedOutput": "int:42",
+      "code": "//@control tag select options=\"1:Header (1)|2:Data (2)|3:Heartbeat (3)\" label=\"Packet tag\"\n//@control payload slider min=10 max=100 step=10 label=\"Payload size\"\n//@output result number label=\"Runtime checksum\"\n@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, payload: int }\n\nmain() -> int = {\n  tag = 2;\n  payload = 40;\n  pkt = Packet(tag:, payload:);\n  // GhostAudit exists for compile-time verification only (0 runtime bytes).\n  pkt.tag * 100 + pkt.payload\n};",
+      "expectedOutput": "int:240",
       "expectedTypes": [
         "main: () -> int"
-      ],
-      "wasm": "contracts-erased-packet"
+      ]
     }
   ],
   "experiments": [
     {
       "id": "contracts-erased-change-input",
-      "title": "Change the packet tag",
-      "prompt": "Set the packet tag to 2 and predict the result before running.",
-      "hint": "Compare the result with the original input of 1.",
+      "title": "Switch to a Heartbeat packet",
+      "prompt": "Select `tag = 3` (Heartbeat) and `payload = 80` to compute `3 * 100 + 80 = 380`.",
+      "hint": "Try reading `pkt.audit` in the editor — Zed rejects runtime reads of `@erased` fields!",
       "mode": "executable",
-      "tryCode": "@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, val: int }\nmain() -> int = {\n  p = Packet(tag: input(), val: 41);\n  p.tag + p.val\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
-      "expectedOutput": "int:43",
-      "wasm": "contracts-erased-packet"
+      "tryCode": "//@control tag select options=\"1:Header (1)|2:Data (2)|3:Heartbeat (3)\" label=\"Packet tag\"\n//@control payload slider min=10 max=100 step=10 label=\"Payload size\"\n//@output result number label=\"Runtime checksum\"\n@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, payload: int }\n\nmain() -> int = {\n  tag = 3;\n  payload = 80;\n  pkt = Packet(tag:, payload:);\n  pkt.tag * 100 + pkt.payload\n};",
+      "expectedOutput": "int:380"
     }
   ]
 }
