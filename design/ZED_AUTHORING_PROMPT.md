@@ -409,6 +409,7 @@ main() -> int {
    - `xs.set(i, v) else #outOfBounds -> xs` → bounds-check first + `else #outOfBounds -> []` (`RC=1`).
    - `e else fallback` or `e else _ -> fallback` → explicit atom `e else #outOfBounds -> fallback` (`E_SYN_BARE_ELSE`; `else _ ->` is banned in `zed/selfhost/` hygiene).
    - `S(x: x, y: y)` → `S(x:, y:)` (`CanonFmt` punning).
+   - **No trivial 1-line constructor/method-forwarding wrappers:** Never define tiny boilerplate passthroughs such as `interval_set_empty() = IntervalSet.empty()`, `interval_set_union(a, b) = a.union(b)`, or `foo_new(x) = Foo(x:)` — call `IntervalSet.empty()`, `a.union(b)`, and `Foo(x:)` directly inline at the use site!
    - `import libzed.foo;` → domain-qualified `import libzed.<domain>.<mod>;` (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`).
 
 ## 9. Formatting (`CanonFmt`), `ZedDoc` (`--strict-links`), & `zed/selfhost/` Porting Rules ([`02-03 §4–§6`](./02-lexical-and-syntax/03-canonical-formatting.md#4-canonical-layout-spacing-and-punctuation-rules), [`03-06 §6.1`](./03-core-calculus-and-semantics/06-ports-capabilities-and-units.md#61-ports-purity-commit-strength-and-the-determinism-contract), [`06-01 §1.1–§1.2`](./06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes), [`06-02 §2.1`](./06-tooling-and-architecture/02-self-hosting-and-bootstrap.md#21-bootstrap-philosophy-and-scope))
@@ -466,6 +467,6 @@ main(m: MainArgs) {
 5. Zero redundant `x' = x;` writes (`W_REDUNDANT_SELF_NEXT_ASSIGN`); at most one `x' = ...` per path (`E_DUPLICATE_NEXT_STATE_ASSIGN`).
 6. Zero unused bare locals or discarded expr statements (`W_UNUSED_VALUE`); use `_ = e;` deliberately.
 7. Bounds-check before `.set` with `else #outOfBounds -> []` (`RC=1` in-place reuse); iterative flat-arena algorithms strictly `<= O(n log n)`.
-8. Canonical punning (`name:` not `name: name`), parenthesized operator patterns (`(a | b)`, `(0..=9)`), and `is int[...]` / `IntervalSet`.
+8. Canonical punning (`name:` not `name: name`), parenthesized operator patterns (`(a | b)`, `(0..=9)`), `is int[...]` / `IntervalSet` methods directly inline, and zero trivial 1-line constructor/forwarding wrapper functions.
 9. Pure modules (`PortCaps = []`) separated from `main(m: MainArgs)` / `libzed-io-sys`; selective imports & `libzed.<domain>.<mod>`; `//! Mirrors:` header in `zed/selfhost/`.
 10. `CanonFmt(DotAssign)` 0-drift (`2`-space indent, `<= 110` cols, `<= 500` LOC/file, `<= 80` LOC/fn) + `///` docs passing `zedc doc --test --document-private --strict-links --dot-assign` (wrap non-link `[...]` in backticks).

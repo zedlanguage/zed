@@ -47,10 +47,10 @@ probe_tables() -> Utf8String = str_join(
   ";",
 );
 
-/// Bundle hash of the nine embedded units, given their export addresses as comma-separated hex.
+/// Bundle hash of the eight embedded units, given their export addresses as comma-separated hex.
 ///
 /// ## Params
-/// - [s0]..[s8]: Unit sources, in embedded order.
+/// - [s0]..[s7]: Unit sources, in embedded order.
 /// - [addrs]: Export addresses as comma-separated hex, in the same order.
 ///
 /// ## Returns
@@ -64,10 +64,9 @@ probe_bundle(
   s5: Utf8String,
   s6: Utf8String,
   s7: Utf8String,
-  s8: Utf8String,
   addrs: Utf8String,
 ) -> Utf8String {
-  units = embedded_prelude_units([s0, s1, s2, s3, s4, s5, s6, s7, s8]);
+  units = embedded_prelude_units([s0, s1, s2, s3, s4, s5, s6, s7]);
   hexes = str_split_byte(addrs, 44);
   entries = loop i {
     initial .out: [(Utf8String, Utf8String, Digest)] = [];
@@ -83,7 +82,7 @@ probe_bundle(
 /// Sorted public export names of the loaded embedded prelude, joined with `,`.
 ///
 /// ## Params
-/// - [s0]..[s8]: Unit sources, in embedded order.
+/// - [s0]..[s7]: Unit sources, in embedded order.
 ///
 /// ## Returns
 /// The joined names.
@@ -96,9 +95,8 @@ probe_names(
   s5: Utf8String,
   s6: Utf8String,
   s7: Utf8String,
-  s8: Utf8String,
 ) -> Utf8String {
-  loaded = load_embedded_prelude([s0, s1, s2, s3, s4, s5, s6, s7, s8], interner_new(), 0);
+  loaded = load_embedded_prelude([s0, s1, s2, s3, s4, s5, s6, s7], interner_new(), 0);
   str_join(loaded_prelude_exported_names(loaded[1], loaded[0]), ",")
 }
 

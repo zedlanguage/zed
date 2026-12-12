@@ -35,9 +35,6 @@ pub const EMBEDDED_PRELUDE_ALGEBRAS_SOURCE: &str =
     include_str!("../../../zed/prelude/algebras.zed");
 /// Embedded source of `zed/prelude/linalg.zed`.
 pub const EMBEDDED_PRELUDE_LINALG_SOURCE: &str = include_str!("../../../zed/prelude/linalg.zed");
-/// Embedded source of `zed/prelude/interval_set.zed`.
-pub const EMBEDDED_PRELUDE_INTERVAL_SET_SOURCE: &str =
-    include_str!("../../../zed/prelude/interval_set.zed");
 /// Embedded source of `zed/prelude/text.zed`.
 pub const EMBEDDED_PRELUDE_TEXT_SOURCE: &str = include_str!("../../../zed/prelude/text.zed");
 
@@ -71,7 +68,6 @@ pub const EMBEDDED_PRELUDE_UNITS: &[EmbeddedPreludeUnit] = &[
     embedded_unit!("codec_text", EMBEDDED_PRELUDE_CODEC_TEXT_SOURCE),
     embedded_unit!("algebras", EMBEDDED_PRELUDE_ALGEBRAS_SOURCE),
     embedded_unit!("linalg", EMBEDDED_PRELUDE_LINALG_SOURCE),
-    embedded_unit!("interval_set", EMBEDDED_PRELUDE_INTERVAL_SET_SOURCE),
     embedded_unit!("text", EMBEDDED_PRELUDE_TEXT_SOURCE),
 ];
 

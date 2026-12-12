@@ -213,7 +213,7 @@ local embedded_export_names_p1() -> [Utf8String] = [
   "bin_u32",
 ];
 
-/// Part 2 of 3 of the sorted embedded prelude public export names (`bin_u64..=interval_set_len`).
+/// Part 2 of 4 of the sorted embedded prelude public export names (`bin_u64..=int_to_dec`).
 ///
 /// ## Returns
 /// The second third of `EMBEDDED_PRELUDE_EXPORT_NAMES`, in sorted order.
@@ -286,26 +286,13 @@ local embedded_export_names_p2() -> [Utf8String] = [
   "im",
   "in_range",
   "int_to_dec",
-  "interval_set_contains",
-  "interval_set_count",
-  "interval_set_diff",
-  "interval_set_empty",
-  "interval_set_from_range",
-  "interval_set_intersect",
-  "interval_set_is_disjoint",
-  "interval_set_is_empty",
-  "interval_set_is_subset",
-  "interval_set_len",
 ];
 
-/// Part 3 of 4 of the sorted embedded prelude export names (`interval_set_singleton..=quat4`).
+/// Part 3 of 4 of the sorted embedded prelude export names (`inv..=quat4`).
 ///
 /// ## Returns
 /// Sorted slice of `EMBEDDED_PRELUDE_EXPORT_NAMES`.
 local embedded_export_names_p3() -> [Utf8String] = [
-  "interval_set_singleton",
-  "interval_set_sym_diff",
-  "interval_set_union",
   "inv",
   "invertibility_meet",
   "invertibility_rank",

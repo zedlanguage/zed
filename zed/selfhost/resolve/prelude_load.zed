@@ -4,7 +4,7 @@
 //! Mirrors `EmbeddedPreludeUnit`, `EMBEDDED_PRELUDE_UNITS`, `load_embedded_prelude`, `load_prelude_units`,
 //! and `compute_embedded_prelude_hash` in `crates/zed-resolve/src/prelude_load.rs` 1-to-1.
 //!
-//! Port constraint: Zed has no `include_str!`, so the embedded loaders take the nine prelude source texts as
+//! Port constraint: Zed has no `include_str!`, so the embedded loaders take the eight prelude source texts as
 //! an argument, in the order given by [embedded_prelude_unit_names]. Parsing uses `deps.mini_parse`, this
 //! package's model of `zed_syntax::parse_module`.
 //!
@@ -44,7 +44,7 @@ local u32_max() -> int = 0xFFFF_FFFF;
 /// - [source]: UTF-8 Zed source text of the unit.
 struct EmbeddedPreludeUnit { path: [Utf8String], dotted: Utf8String, source: Utf8String }
 
-/// Returns the short names of the nine embedded prelude units in canonical order.
+/// Returns the short names of the eight embedded prelude units in canonical order.
 ///
 /// ## Returns
 /// Unit names; unit `n` has path `["prelude", n]` and dotted name `"prelude.n"`.
@@ -56,7 +56,6 @@ embedded_prelude_unit_names() -> [Utf8String] = [
   "codec_text",
   "algebras",
   "linalg",
-  "interval_set",
   "text",
 ];
 

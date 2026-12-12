@@ -111,8 +111,8 @@ fn build_minimal_unit_payload(
 
 #[test]
 fn prelude_interface_static_tables_and_fresh_load_exact_parity() {
-    assert_eq!(EMBEDDED_PRELUDE_UNITS.len(), 9);
-    assert_eq!(EMBEDDED_PRELUDE_UNIT_EXPORTS.len(), 9);
+    assert_eq!(EMBEDDED_PRELUDE_UNITS.len(), 8);
+    assert_eq!(EMBEDDED_PRELUDE_UNIT_EXPORTS.len(), 8);
     assert!(
         EMBEDDED_PRELUDE_UNARY_FUNCS.windows(2).all(|w| w[0] < w[1]),
         "EMBEDDED_PRELUDE_UNARY_FUNCS must stay strictly sorted"
@@ -125,7 +125,7 @@ fn prelude_interface_static_tables_and_fresh_load_exact_parity() {
     assert_eq!(built, from_loaded);
     assert_eq!(built.format_version(), PRELUDE_INTERFACE_VERSION);
     assert_eq!(built.content_hash(), loaded.content_hash);
-    assert_eq!(built.units().len(), 9);
+    assert_eq!(built.units().len(), 8);
     assert!(built.unit(0).is_some());
     assert!(built.unit(99).is_none());
     assert!(built.decl(0).is_some());
@@ -417,7 +417,7 @@ fn prelude_interface_binary_roundtrip_and_fail_closed_tamper_controls() -> TestR
         decoded.verify_against_sources(&[]),
         Err(PreludeInterfaceError::UnitCountMismatch {
             expected: 0,
-            actual: 9
+            actual: 8
         })
     ));
     let mut wrong_path: Vec<(&[&str], &str, &str)> = EMBEDDED_PRELUDE_UNITS

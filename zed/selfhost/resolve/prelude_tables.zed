@@ -76,10 +76,6 @@ local embedded_prelude_unary_funcs_p2() -> [Utf8String] = [
   "ilog2",
   "im",
   "int_to_dec",
-  "interval_set_count",
-  "interval_set_is_empty",
-  "interval_set_len",
-  "interval_set_singleton",
   "inv",
   "invertibility_rank",
   "is_eq",
@@ -367,25 +363,8 @@ local unit_6_linalg_exports() -> [Utf8String] = [
   "transpose",
 ];
 
-/// Sorted public exports of embedded prelude unit 7 (`prelude.interval_set`).
-local unit_7_interval_set_exports() -> [Utf8String] = [
-  "interval_set_contains",
-  "interval_set_count",
-  "interval_set_diff",
-  "interval_set_empty",
-  "interval_set_from_range",
-  "interval_set_intersect",
-  "interval_set_is_disjoint",
-  "interval_set_is_empty",
-  "interval_set_is_subset",
-  "interval_set_len",
-  "interval_set_singleton",
-  "interval_set_sym_diff",
-  "interval_set_union",
-];
-
-/// Sorted public exports of embedded prelude unit 8 (`prelude.text`).
-local unit_8_text_exports() -> [Utf8String] = [
+/// Sorted public exports of embedded prelude unit 7 (`prelude.text`).
+local unit_7_text_exports() -> [Utf8String] = [
   "ascii_str",
   "byte_to_hex",
   "bytes_to_hex",
@@ -396,7 +375,7 @@ local unit_8_text_exports() -> [Utf8String] = [
   "sanitize",
 ];
 
-/// Per-unit sorted public export tables aligned 1-to-1 with embedded prelude units `0..=8`.
+/// Per-unit sorted public export tables aligned 1-to-1 with embedded prelude units `0..=7`.
 embedded_prelude_unit_exports() -> [[Utf8String]] = [
   unit_0_core_exports(),
   unit_1_math_exports(),
@@ -405,12 +384,11 @@ embedded_prelude_unit_exports() -> [[Utf8String]] = [
   unit_4_codec_text_exports(),
   unit_5_algebras_exports(),
   unit_6_linalg_exports(),
-  unit_7_interval_set_exports(),
-  unit_8_text_exports(),
+  unit_7_text_exports(),
 ];
 
-/// Conservative transitive dependency bitmask for each embedded prelude unit `0..=8`.
-embedded_prelude_unit_dep_masks() -> [int] = [1, 2, 4, 12, 28, 98, 98, 128, 256];
+/// Conservative transitive dependency bitmask for each embedded prelude unit `0..=7`.
+embedded_prelude_unit_dep_masks() -> [int] = [1, 2, 4, 12, 28, 98, 98, 128];
 
 /// Returns `true` when [name] is a public export of the embedded standard prelude.
 is_embedded_prelude_export(name: Utf8String) -> bool = binary_search_str_contains(

@@ -6,7 +6,7 @@ Every document in this specification is synchronized with the executable artifac
 
 - **LLM & Quick-Reference Authoring Prompt (Canonical `DotAssign` Idiomatic Zed, also served verbatim via `zedc skill --full`):** [`ZED_AUTHORING_PROMPT.md`](ZED_AUTHORING_PROMPT.md)
 - **Normative PEG Grammars:** [`../zed/grammar/lexical.peg`](../zed/grammar/lexical.peg), [`../zed/grammar/syntax.peg`](../zed/grammar/syntax.peg), and [`../zed/grammar/notation.peg`](../zed/grammar/notation.peg)
-- **Standard Prelude (in Zed):** [`../zed/prelude/`](../zed/prelude/) (`core.zed`, `math.zed`, `text.zed`, `interval_set.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`)
+- **Standard Prelude (in Zed):** [`../zed/prelude/`](../zed/prelude/) (`core.zed`, `math.zed`, `text.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`)
 - **Reference Corpus (31 End-to-End Programs):** [`../zed/corpus/`](../zed/corpus/)
 - **Implementation Plan DAG (`R0`–`R9`):** [`../docs/plan_dag.md`](../docs/plan_dag.md)
 - **Workspace Engineering Standards:** [`../RUST_STANDARDS.md`](../RUST_STANDARDS.md)

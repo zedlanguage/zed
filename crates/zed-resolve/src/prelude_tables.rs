@@ -68,10 +68,6 @@ pub const EMBEDDED_PRELUDE_UNARY_FUNCS: &[&str] = &[
     "ilog2",
     "im",
     "int_to_dec",
-    "interval_set_count",
-    "interval_set_is_empty",
-    "interval_set_len",
-    "interval_set_singleton",
     "inv",
     "invertibility_rank",
     "is_eq",
@@ -348,23 +344,7 @@ const UNIT_6_LINALG_EXPORTS: &[&str] = &[
     "transpose",
 ];
 
-const UNIT_7_INTERVAL_SET_EXPORTS: &[&str] = &[
-    "interval_set_contains",
-    "interval_set_count",
-    "interval_set_diff",
-    "interval_set_empty",
-    "interval_set_from_range",
-    "interval_set_intersect",
-    "interval_set_is_disjoint",
-    "interval_set_is_empty",
-    "interval_set_is_subset",
-    "interval_set_len",
-    "interval_set_singleton",
-    "interval_set_sym_diff",
-    "interval_set_union",
-];
-
-const UNIT_8_TEXT_EXPORTS: &[&str] = &[
+const UNIT_7_TEXT_EXPORTS: &[&str] = &[
     "ascii_str",
     "byte_to_hex",
     "bytes_to_hex",
@@ -384,8 +364,7 @@ pub const EMBEDDED_PRELUDE_UNIT_EXPORTS: &[&[&str]] = &[
     UNIT_4_CODEC_TEXT_EXPORTS,
     UNIT_5_ALGEBRAS_EXPORTS,
     UNIT_6_LINALG_EXPORTS,
-    UNIT_7_INTERVAL_SET_EXPORTS,
-    UNIT_8_TEXT_EXPORTS,
+    UNIT_7_TEXT_EXPORTS,
 ];
 
 /// Conservative transitive unit-index dependency bitmask for each unit in
@@ -399,7 +378,6 @@ pub const EMBEDDED_PRELUDE_UNIT_DEP_MASKS: &[u16] = &[
     (1 << 1) | (1 << 5) | (1 << 6),
     (1 << 1) | (1 << 5) | (1 << 6),
     1 << 7,
-    1 << 8,
 ];
 
 /// Returns `true` when `name` is a public export of the embedded standard prelude.

@@ -170,7 +170,7 @@ pub fn prepare_source_with_mode<'a>(
     )
 }
 
-const EMBEDDED_PRELUDE_SOURCES: [&str; 9] = [
+const EMBEDDED_PRELUDE_SOURCES: [&str; 8] = [
     EMBEDDED_PRELUDE_UNITS[0].source,
     EMBEDDED_PRELUDE_UNITS[1].source,
     EMBEDDED_PRELUDE_UNITS[2].source,
@@ -179,7 +179,6 @@ const EMBEDDED_PRELUDE_SOURCES: [&str; 9] = [
     EMBEDDED_PRELUDE_UNITS[5].source,
     EMBEDDED_PRELUDE_UNITS[6].source,
     EMBEDDED_PRELUDE_UNITS[7].source,
-    EMBEDDED_PRELUDE_UNITS[8].source,
 ];
 
 /// Demand-driven hygienic prelude preparation backed by a precompiled embedded
