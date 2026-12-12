@@ -260,6 +260,7 @@ pub use group::{
     propagate_level_names, reduction_op_word,
 };
 pub use infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
+pub use infer_ctrl::record_single_bind_metadata;
 pub use infer_ctrl::wild::{has_explicit_loose_atoms, tuple_slot_has_loose_atoms};
 pub use infer_lit::E_INEXACT_LITERAL;
 pub use introspect::{

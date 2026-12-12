@@ -243,3 +243,10 @@ walk_build_call(st0: UnitWalkState, e: ExprId, plan: CallPlan) -> UnitWalkState 
     st3
   }
 }
+
+/// Returns `true` when a curried or applied AD call (`jvp`/`hvp`/`vjp`/`derivative`/`integral`/`gradient`)
+/// requires dimensional parameter rescaling/checking on its arguments (`B5`).
+///
+/// Mirrors AD call unit-plan resolution in `units_lower/walk_call.rs`.
+ad_call_requires_unit_args(has_primal_units: bool, is_vjp_cotangent_unitless: bool) -> bool = has_primal_units
+  || !is_vjp_cotangent_unitless;

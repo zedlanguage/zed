@@ -423,6 +423,36 @@ main() -> int {
              main() -> f64 { d = derivative(gain); d(1.0 with units(\"s\")) }\n",
             "E_AD_UNIT_MISMATCH",
         ),
+        (
+            "log_unit_integral_rejected",
+            "gain(x: f64 with units(\"s\")) -> f64 with units(\"log10(W)\") = (3.0 + (x without units(\"s\"))) with units(\"log10(W)\");\n\
+             main() -> f64 { p = integral(gain); p(1.0 with units(\"s\"), 0.0) }\n",
+            "E_AD_UNIT_MISMATCH",
+        ),
+        (
+            "log_unit_jvp_rejected",
+            "gain(x: f64 with units(\"s\")) -> f64 with units(\"log10(W)\") = (3.0 + (x without units(\"s\"))) with units(\"log10(W)\");\n\
+             main() -> f64 { (_, dy) = jvp(gain, 1.0 with units(\"s\"), 1.0 with units(\"s\")); dy without units(\"log10(W)\") }\n",
+            "E_AD_UNIT_MISMATCH",
+        ),
+        (
+            "log_unit_vjp_rejected",
+            "gain(x: f64 with units(\"s\")) -> f64 with units(\"log10(W)\") = (3.0 + (x without units(\"s\"))) with units(\"log10(W)\");\n\
+             main() -> f64 { (_, dx) = vjp(gain, 1.0 with units(\"s\"), 1.0); dx }\n",
+            "E_AD_UNIT_MISMATCH",
+        ),
+        (
+            "log_unit_hvp_rejected",
+            "gain(x: f64 with units(\"s\")) -> f64 with units(\"log10(W)\") = (3.0 + (x without units(\"s\"))) with units(\"log10(W)\");\n\
+             main() -> f64 { h = hvp(gain, 1.0 with units(\"s\"), 1.0 with units(\"s\")); h }\n",
+            "E_AD_UNIT_MISMATCH",
+        ),
+        (
+            "log_unit_gradient_rejected",
+            "gain(x: f64 with units(\"s\")) -> f64 with units(\"log10(W)\") = (3.0 + (x without units(\"s\"))) with units(\"log10(W)\");\n\
+             main() -> f64 { g = gradient(gain, 1.0 with units(\"s\")); g }\n",
+            "E_AD_UNIT_MISMATCH",
+        ),
     ] {
         assert_compile_diag(tag, bad_src, code)?;
     }
@@ -711,5 +741,165 @@ main() -> f64 {
         src_tuple_units,
         "f64:0x4024000000000000",
     )?;
+    Ok(())
+}
+
+#[test]
+fn t06_lambda_units_ad_integrals_and_selfhost() -> TestRes {
+    // 1. B4 + B5 negative controls: inline lambda mismatch, top-level Decl::Bind lambda mismatch,
+    //    curried jvp/hvp tangent mismatch, logarithmic primal param, and multi-param vjp mismatch.
+    for (tag, bad_src, expected_code) in [
+        (
+            "b4_inline_lambda_unit_mismatch",
+            r#"main() -> f64 {
+    bad = (t: f64 with units("s"), m: f64 with units("kg")) -> t + m;
+    bad(1.0 with units("s"), 2.0 with units("kg"))
+}"#,
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "b4_top_bind_lambda_mismatch",
+            r#"pos = (t: f64 with units("s")) -> (3.0 with units("m s^-2")) * t * t;
+main() -> f64 {
+    bad: f64 with units("kg") = pos(2.0 with units("s"));
+    bad without units("kg")
+}"#,
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "b5_curried_jvp_tangent_mismatch",
+            r#"pos(t: f64 with units("s")) -> f64 with units("m") = (3.0 with units("m s^-2")) * t * t;
+main() -> f64 {
+    j = jvp(pos);
+    (_, dy) = j(2.0 with units("s"), 1.0 with units("kg"));
+    dy without units("m")
+}"#,
+            "E_UNIT_RESCALE_REJECTED",
+        ),
+        (
+            "b5_curried_hvp_tangent_mismatch",
+            r#"pos(t: f64 with units("s")) -> f64 with units("m") = (3.0 with units("m s^-2")) * t * t;
+main() -> f64 {
+    h = hvp(pos);
+    r = h(2.0 with units("s"), 1.0 with units("kg"));
+    r without units("m s^-1")
+}"#,
+            "E_UNIT_RESCALE_REJECTED",
+        ),
+        (
+            "b5_vjp_cotangent_scaled_mismatch",
+            r#"pos(t: f64 with units("s")) -> f64 with units("m") = (3.0 with units("m s^-2")) * t * t;
+main() -> f64 {
+    (_, p) = vjp(pos, 2.0 with units("s"), 5.0 with units("N"));
+    bad: f64 with units("m") = p;
+    bad without units("m")
+}"#,
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "b5_multiparam_vjp_indexed_mismatch",
+            r#"work(d: f64 with units("m"), t: f64 with units("s")) -> f64 with units("J") =
+    (2.0 with units("N")) * d + (3.0 with units("W")) * t;
+main() -> f64 {
+    bad: f64 with units("kg") = vjp(work, 2.0 with units("m"), 3.0 with units("s"), 1.0)[1][0];
+    bad without units("kg")
+}"#,
+            "E_UNIT_MISMATCH",
+        ),
+    ] {
+        assert_compile_diag(tag, bad_src, expected_code)?;
+    }
+
+    // 2. B4 + B5 positive 4-way parity: inline lambda `.to("ms")`, top-level bind lambda + `derivative(pos)`,
+    //    compatible jvp tangent rescaling (`500 ms -> 0.5 s`), vjp cotangent scaling (`2 s, 5 N -> 60 W`),
+    //    and multi-param vjp destructuring + chained `[1][0]` indexing!
+    let src_b4_b5 = r#"
+pos_top = (t: f64 with units("s")) -> (3.0 with units("m s^-2")) * t * t;
+work_2d(d: f64 with units("m"), t: f64 with units("s")) -> f64 with units("J") =
+    (2.0 with units("N")) * d + (3.0 with units("W")) * t;
+plain_pair(x: int) -> (int, int) = (x, x + 1);
+vjp_ungraded_seed(s: f64) -> f64 {
+    a = vjp(pos_top, 2.0 with units("s"), s)[1];
+    b = vjp(work_2d, 4.0 with units("m"), 5.0 with units("s"), s)[1][0];
+    c = if s > 0.0 { plain_pair(2)[0] } else { 0 };
+    (a without units("m s^-1")) + (b without units("N")) + (if c == 2 then 0.0 else 1.0)
+}
+
+main() -> f64 {
+    to_ms = (t: f64 with units("s")) -> t.to("ms");
+    ms_v: f64 with units("ms") = to_ms(2.0 with units("s"));
+    vel = derivative(pos_top);
+    v_top: f64 with units("m s^-1") = vel(2.0 with units("s"));
+    j = jvp(pos_top);
+    (p0, dy) = j(2.0 with units("s"), 500.0 with units("ms"));
+    p0_m: f64 with units("m") = p0;
+    dy_m: f64 with units("m") = dy;
+    (_, pwr) = vjp(pos_top, 2.0 with units("s"), 5.0 with units("N"));
+    pwr_w: f64 with units("W") = pwr;
+    // Curried VJP tuple projection via `[1]` and named pair `[0]`, plus ungraded param seed (`u_v.unknown`):
+    vp = vjp(pos_top);
+    pwr_dot: f64 with units("W") = vp(2.0 with units("s"), 5.0 with units("N"))[1];
+    vp_pair = vp(2.0 with units("s"), 5.0 with units("N"));
+    vp_primal: f64 with units("m") = vp_pair[0];
+    v_ungraded = vjp_ungraded_seed(1.0);
+    (_, gs) = vjp(work_2d, 4.0 with units("m"), 5.0 with units("s"), 1.0);
+    (gd, gt) = gs;
+    gd_n: f64 with units("N") = gd;
+    gt_w: f64 with units("W") = gt;
+    gd_idx: f64 with units("N") = vjp(work_2d, 4.0 with units("m"), 5.0 with units("s"), 1.0)[1][0];
+    // Non-def lambda call tuple projection & hex index literal (exercises `walk_call` fallback paths):
+    lam_p = ((z: f64) -> (z, z))(0.0)[0];
+    hex_i = [0.0, 1.0][0x0] else #outOfBounds -> 0.0;
+    (ms_v without units("ms"))
+        + (v_top without units("m s^-1"))
+        + (p0_m without units("m"))
+        + (dy_m without units("m"))
+        + (pwr_w without units("W"))
+        + (pwr_dot without units("W"))
+        + (vp_primal without units("m"))
+        + v_ungraded
+        + (gd_n without units("N"))
+        + (gt_w without units("W"))
+        + (gd_idx without units("N"))
+        + lam_p
+        + hex_i
+}
+"#;
+    // 2000 + 12 + 12 + 6 + 60 + 60 + 12 + (12 + 2) + 2 + 3 + 2 = 2183.0 (0x40a10e0000000000)
+    assert_four_way(
+        "b4_b5_lambda_to_jvp_rescale_vjp_multiparam",
+        src_b4_b5,
+        "f64:0x40a10e0000000000",
+    )?;
+
+    // 3. B6 positive 4-way parity: negative-domain and narrow-domain `log` integrals.
+    let src_b6 = r#"
+main() -> int {
+    f1 = integral((x: f64) -> log(1.0 - x), 0.0, 0.0);
+    f2 = integral((x: f64) -> log(-x), -1.0, 0.0);
+    f3 = integral((x: f64) -> log(x - 1.5) + log(1.9 - x), 1.7, 0.0);
+    ok1 = if abs(f1 - 1.0) < 1.0e-9 then 1 else 0;
+    ok2 = if abs(f2 - 1.0) < 1.0e-9 then 10 else 0;
+    ok3 = if abs(f3 - 0.0) < 10.0 then 100 else 0;
+    ok1 + ok2 + ok3
+}
+"#;
+    assert_four_way("b6_log_neg_and_narrow_domain_integrals", src_b6, "int:111")?;
+
+    // 4. B7 live execution of selfhost `integral.zed` and `ad_units.zed` mirrors across all 4 tiers.
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sh_int = std::fs::read_to_string(root.join("zed/selfhost/opt/symbolic/integral.zed"))?;
+    let sh_int_driver = format!(
+        "{sh_int}\nmain() -> int {{\n  r_bad = integrate_poly_terms([(1, 1, 1)], true);\n  ok_bad = match r_bad {{ #notInCarrier -> 1, _ -> 0 }};\n  r_ok = integrate_poly_terms([(2, 1, 1)], true);\n  ok_good = match r_ok {{ #notInCarrier -> 0, #notElementary -> 0, #outsideFragment(_) -> 0, xs -> xs.len() * 10 }};\n  ok_bad + ok_good\n}}\n"
+    );
+    assert_four_way("b7_selfhost_integral_fail_closed", &sh_int_driver, "int:11")?;
+
+    let sh_ad = std::fs::read_to_string(
+        root.join("zed/selfhost/check/facet_wire/units_lower/ad_units.zed"),
+    )?;
+    let sh_ad_driver = format!(
+        "{sh_ad}\nmain() -> int {{\n  m_dim = DimExponents(m: 1, s: 0, kg: 0, a: 0, k: 0, mol: 0, cd: 0);\n  s_dim = DimExponents(m: 0, s: 1, kg: 0, a: 0, k: 0, mol: 0, cd: 0);\n  j_dim = DimExponents(m: 2, s: -2, kg: 1, a: 0, k: 0, mol: 0, cd: 0);\n  r_log = derive_calculus_units_full(#diff(0), [s_dim], [#logarithmic], m_dim, #linear, dim_one());\n  ok_log = match r_log {{ #errLogUnit -> 1, _ -> 0 }};\n  r_vjp = derive_calculus_units_full(#vjp, [m_dim, s_dim], [#linear, #linear], j_dim, #linear, dim_one());\n  ok_vjp = match r_vjp {{ #tuple(ds) -> ds.len() * 10, _ -> 0 }};\n  ok_log + ok_vjp\n}}\n"
+    );
+    assert_four_way("b7_selfhost_ad_units_full", &sh_ad_driver, "int:31")?;
     Ok(())
 }

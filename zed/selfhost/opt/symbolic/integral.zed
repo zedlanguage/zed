@@ -78,20 +78,18 @@ integrate_poly_terms(terms: [(int, int, int)], is_int_carrier: bool) -> [PolyTer
     match step {
       #notInCarrier -> {
         fail' = 1;
-        break;
       },
       #notElementary -> {
         fail' = 1;
-        break;
       },
       #outsideFragment(_) -> {
         fail' = 1;
-        break;
       },
       t -> {
         acc' = acc.push(t);
       },
     };
+    until fail' != 0;
     (acc', fail')
   };
   (acc_res, failed) = out;

@@ -341,6 +341,7 @@ pub(crate) fn bind_top_targets(
             env.set_def_type(def_id, val_ty);
             if let BindTarget::Name(sym) = targets[0] {
                 env.bind_scope_sym(sym, def_id);
+                zed_check::record_single_bind_metadata(env, inputs, def_id, value);
             }
             defs.push(def_id);
         }

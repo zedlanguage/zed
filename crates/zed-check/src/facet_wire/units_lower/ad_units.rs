@@ -17,18 +17,20 @@
 #![forbid(unsafe_code)]
 
 use zed_diag::DiagDoc;
-use zed_domains::units::{Unit, UnitForm};
 use zed_domains::units_affine::NumericKind;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_span::Span;
 use zed_syntax::ast::{Expr, ExprId, Param};
 
-use super::sigs::{Shared, UnitCallee, callee_sig, declared, facet_texts, grade, numeric_of_ty};
+use super::sigs::{
+    Shared, TupleElemUnit, build_derived_callee, callee_sig, declared, facet_texts, grade,
+    numeric_of_ty,
+};
 use super::walk::Walker;
-use crate::ad::E_AD_UNIT_MISMATCH;
+use super::{combine_delta, delta_quantity};
 use crate::ad::wire::{AdCallPlan, AdSurfaceKind, AdTarget};
 use crate::unit_check::{
-    AssumedUnitPosition, QuantityType, UnitCheckContext, UnitCheckEnv, UnitCheckMode, UnitOrigin,
+    AssumedUnitPosition, QuantityType, UnitCheckContext, UnitCheckEnv, UnitCheckMode,
     check_unit_expr,
 };
 
@@ -36,7 +38,8 @@ use crate::unit_check::{
 struct DerivedFnUnits {
     params: Vec<Option<QuantityType>>,
     ret_scalar: Option<QuantityType>,
-    ret_tuple: Option<Vec<Option<QuantityType>>>,
+    ret_tuple: Option<Vec<Option<TupleElemUnit>>>,
+    is_vjp: bool,
     fallback_num: NumericKind,
 }
 
@@ -56,12 +59,28 @@ pub(super) fn register_ad_unit_callees(
     ctx: &mut UnitCheckContext,
     diags: &mut Vec<DiagDoc>,
 ) {
-    if sh.typed.linalg_ad.ad_calls.is_empty() && sh.typed.linalg_ad.local_fn_bindings.is_empty() {
+    if sh.typed.linalg_ad.ad_calls.is_empty()
+        && sh.typed.linalg_ad.local_fn_bindings.is_empty()
+        && sh.top_fn_bindings.is_empty()
+    {
         return;
     }
     let order = topo_order_ad_calls(&sh.typed.linalg_ad.ad_calls);
     let mut derived: FastHashMap<ExprId, DerivedFnUnits> = FastHashMap::default();
     let mut lambda_cache: FastHashMap<ExprId, DerivedFnUnits> = FastHashMap::default();
+    let mut bindings: Vec<_> = sh
+        .typed
+        .linalg_ad
+        .local_fn_bindings
+        .iter()
+        .map(|(&d, &e)| (d, e))
+        .collect();
+    bindings.extend(sh.top_fn_bindings.iter().copied());
+
+    // Register bound lambdas first so AD calls targeting top-level or local lambda
+    // bindings (e.g. `pos_top = (t: f64 with units("s")) -> ...; derivative(pos_top)`)
+    // resolve their primal parameter and return units cleanly.
+    register_bound_lambdas(sh, env, ctx, &bindings, &mut lambda_cache);
 
     for call_id in order {
         let Some(plan) = sh.typed.linalg_ad.ad_calls.get(&call_id).cloned() else {
@@ -78,7 +97,13 @@ pub(super) fn register_ad_unit_callees(
             Ok(Some(sig)) => {
                 let sym_name = format!("%ad_u{}", call_id.0);
                 let sym = sh.interner.intern(&sym_name);
-                let callee = build_unit_callee(sym, &sig);
+                let callee = build_derived_callee(
+                    sym,
+                    &sig.params,
+                    sig.ret_scalar.clone(),
+                    sig.ret_tuple.clone(),
+                    sig.is_vjp,
+                );
                 ctx.fns.insert(sym, callee_sig(&callee));
                 sh.ad_expr_callees.insert(call_id, callee);
                 derived.insert(call_id, sig);
@@ -88,28 +113,40 @@ pub(super) fn register_ad_unit_callees(
         }
     }
 
-    let bindings: Vec<_> = sh
-        .typed
-        .linalg_ad
-        .local_fn_bindings
-        .iter()
-        .map(|(&d, &e)| (d, e))
-        .collect();
     for (def_id, rhs) in bindings {
         if let Some(callee) = sh.ad_expr_callees.get(&rhs).cloned() {
             sh.callees.insert(def_id, callee);
-            continue;
         }
+    }
+}
+
+fn register_bound_lambdas(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    ctx: &mut UnitCheckContext,
+    bindings: &[(zed_resolve::DefId, ExprId)],
+    lambda_cache: &mut FastHashMap<ExprId, DerivedFnUnits>,
+) {
+    for &(def_id, rhs) in bindings {
         if matches!(sh.ast.expr(rhs), Some(Expr::Lambda { .. })) {
             let sig = lambda_cache
                 .get(&rhs)
                 .cloned()
                 .or_else(|| extract_lambda_units(sh, env, ctx, rhs));
-            if let Some(sig) = sig.filter(DerivedFnUnits::has_any_unit) {
-                let sym = sh.def_sym(def_id);
-                let callee = build_unit_callee(sym, &sig);
-                ctx.fns.insert(sym, callee_sig(&callee));
-                sh.callees.insert(def_id, callee);
+            if let Some(sig) = sig {
+                lambda_cache.insert(rhs, sig.clone());
+                if sig.has_any_unit() {
+                    let sym = sh.def_sym(def_id);
+                    let callee = build_derived_callee(
+                        sym,
+                        &sig.params,
+                        sig.ret_scalar.clone(),
+                        sig.ret_tuple.clone(),
+                        sig.is_vjp,
+                    );
+                    ctx.fns.insert(sym, callee_sig(&callee));
+                    sh.callees.insert(def_id, callee);
+                }
             }
         }
     }
@@ -130,9 +167,7 @@ fn topo_order_ad_calls(calls: &FastHashMap<ExprId, AdCallPlan>) -> Vec<ExprId> {
                 out.push(id);
                 continue;
             }
-            if !visited.insert(id) {
-                continue;
-            }
+            visited.insert(id);
             stack.push((id, true));
             if let Some(plan) = calls.get(&id)
                 && let AdTarget::NestedAd(inner) = plan.target
@@ -185,6 +220,7 @@ fn extract_target_units(
                 params,
                 ret_scalar,
                 ret_tuple: None,
+                is_vjp: false,
                 fallback_num,
             })
         }
@@ -226,6 +262,7 @@ fn extract_lambda_units(
         params: param_units,
         ret_scalar,
         ret_tuple: None,
+        is_vjp: false,
         fallback_num: body_num.unwrap_or(NumericKind::F64),
     })
 }
@@ -279,70 +316,21 @@ fn synth_body_unit(
     res
 }
 
-fn extract_delta_unit(
+fn with_tangent_params(
     env: &UnitCheckEnv,
-    q: &QuantityType,
+    primal_params: &[Option<QuantityType>],
     span: Span,
     interner: &zed_intern::Interner,
-) -> Result<Unit, Box<DiagDoc>> {
-    let u = q.effective_unit();
-    match u.form {
-        UnitForm::Linear => Ok(u),
-        UnitForm::Point { axis, .. } => Ok(env
-            .registry()
-            .resolved_by_axis(axis)
-            .map(|r| r.underlying_linear.clone())
-            .unwrap_or_else(Unit::one)),
-        UnitForm::Log { .. } => Err(Box::new(DiagDoc::error(
-            E_AD_UNIT_MISMATCH,
-            span,
-            format!(
-                "logarithmic unit `{}` cannot be differentiated or integrated directly",
-                env.format_unit_diag(&u, interner),
-            ),
-        ))),
+) -> Result<Vec<Option<QuantityType>>, Box<DiagDoc>> {
+    let mut out = primal_params.to_vec();
+    for p in primal_params {
+        let tang = p
+            .as_ref()
+            .map(|q| delta_quantity(env, q, span, interner))
+            .transpose()?;
+        out.push(tang);
     }
-}
-
-fn combine_delta(
-    env: &UnitCheckEnv,
-    y_opt: Option<&QuantityType>,
-    x_opt: Option<&QuantityType>,
-    is_div: bool,
-    fallback: NumericKind,
-    span: Span,
-    interner: &zed_intern::Interner,
-) -> Result<Option<QuantityType>, Box<DiagDoc>> {
-    if y_opt.is_none() && x_opt.is_none() {
-        return Ok(None);
-    }
-    let num = y_opt
-        .map(|q| q.numeric)
-        .or_else(|| x_opt.map(|q| q.numeric))
-        .unwrap_or(fallback);
-    let uy = match y_opt {
-        Some(q) => extract_delta_unit(env, q, span, interner)?,
-        None => Unit::one(),
-    };
-    let ux = match x_opt {
-        Some(q) => extract_delta_unit(env, q, span, interner)?,
-        None => Unit::one(),
-    };
-    let out_vec = if is_div {
-        uy.vec.div(&ux.vec)
-    } else {
-        uy.vec.mul(&ux.vec)
-    };
-    let out_kind = if uy.kind == ux.kind { None } else { uy.kind };
-    let unit = Unit::linear(out_vec, out_kind);
-    let assumed = y_opt.is_some_and(|q| q.unit.as_ref().is_some_and(|g| g.assumed))
-        || x_opt.is_some_and(|q| q.unit.as_ref().is_some_and(|g| g.assumed));
-    let qty = if assumed {
-        QuantityType::assumed(num, unit, UnitOrigin::Derived)
-    } else {
-        QuantityType::strict(num, unit, UnitOrigin::Derived)
-    };
-    Ok(Some(qty))
+    Ok(out)
 }
 
 fn derive_ad_sig(
@@ -358,73 +346,51 @@ fn derive_ad_sig(
         AdSurfaceKind::SymDiff => {
             let xk = primal.params.get(plan.axis).and_then(Option::as_ref);
             let ret = combine_delta(env, y, xk, true, fb, sp, interner)?;
-            DerivedFnUnits {
-                params: primal.params.clone(),
-                ret_scalar: ret,
-                ret_tuple: None,
-                fallback_num: fb,
-            }
+            scalar_derived(primal.params.clone(), ret, fb)
         }
         AdSurfaceKind::SymIntegral => {
             let x0 = primal.params.first().and_then(Option::as_ref);
             let u_int = combine_delta(env, y, x0, false, fb, sp, interner)?;
-            let params = vec![x0.cloned(), u_int.clone()];
-            DerivedFnUnits {
-                params,
-                ret_scalar: u_int,
-                ret_tuple: None,
-                fallback_num: fb,
-            }
+            scalar_derived(vec![x0.cloned(), u_int.clone()], u_int, fb)
         }
         AdSurfaceKind::Grad => {
-            let grads = derive_grad_vec(env, primal, sp, interner)?;
-            let (ret_scalar, ret_tuple) = split_scalar_or_tuple(grads);
+            let (ret_scalar, ret_tuple) =
+                split_scalar_or_tuple(derive_grad_vec(env, primal, sp, interner)?);
             DerivedFnUnits {
                 params: primal.params.clone(),
                 ret_scalar,
                 ret_tuple,
+                is_vjp: false,
                 fallback_num: fb,
             }
         }
         AdSurfaceKind::Jvp => {
-            let dy = match y {
-                Some(q) => Some(QuantityType::strict(
-                    q.numeric,
-                    extract_delta_unit(env, q, sp, interner)?,
-                    UnitOrigin::Derived,
-                )),
-                None => None,
-            };
-            let mut params = primal.params.clone();
-            params.extend(vec![None; primal.params.len()]);
+            let dy = y
+                .map(|q| delta_quantity(env, q, sp, interner))
+                .transpose()?;
+            let params = with_tangent_params(env, &primal.params, sp, interner)?;
+            let ret_tuple = Some(vec![
+                y.cloned().map(TupleElemUnit::Scalar),
+                dy.map(TupleElemUnit::Scalar),
+            ]);
             DerivedFnUnits {
                 params,
                 ret_scalar: None,
-                ret_tuple: Some(vec![y.cloned(), dy]),
+                ret_tuple,
+                is_vjp: false,
                 fallback_num: fb,
             }
         }
-        AdSurfaceKind::Vjp => {
-            let grads = derive_grad_vec(env, primal, sp, interner)?;
-            let dx_slot = (grads.len() == 1).then(|| grads[0].clone()).flatten();
-            let mut params = primal.params.clone();
-            params.push(None);
-            DerivedFnUnits {
-                params,
-                ret_scalar: None,
-                ret_tuple: Some(vec![y.cloned(), dx_slot]),
-                fallback_num: fb,
-            }
-        }
+        AdSurfaceKind::Vjp => derive_vjp_sig(env, primal, sp, interner)?,
         AdSurfaceKind::Hvp => {
-            let grads = derive_grad_vec(env, primal, sp, interner)?;
-            let (ret_scalar, ret_tuple) = split_scalar_or_tuple(grads);
-            let mut params = primal.params.clone();
-            params.extend(vec![None; primal.params.len()]);
+            let (ret_scalar, ret_tuple) =
+                split_scalar_or_tuple(derive_grad_vec(env, primal, sp, interner)?);
+            let params = with_tangent_params(env, &primal.params, sp, interner)?;
             DerivedFnUnits {
                 params,
                 ret_scalar,
                 ret_tuple,
+                is_vjp: false,
                 fallback_num: fb,
             }
         }
@@ -437,6 +403,39 @@ fn derive_ad_sig(
         | AdSurfaceKind::SymCnf => primal.clone(),
     };
     Ok(out.has_any_unit().then_some(out))
+}
+
+fn derive_vjp_sig(
+    env: &UnitCheckEnv,
+    primal: &DerivedFnUnits,
+    sp: Span,
+    interner: &zed_intern::Interner,
+) -> Result<DerivedFnUnits, Box<DiagDoc>> {
+    let grads = derive_grad_vec(env, primal, sp, interner)?;
+    let dx_slot = if grads.len() == 1 {
+        grads[0]
+            .clone()
+            .map(|base| TupleElemUnit::CotangentScaled { base, seed: None })
+    } else {
+        Some(TupleElemUnit::Nested(
+            grads
+                .into_iter()
+                .map(|g| g.map(|base| TupleElemUnit::CotangentScaled { base, seed: None }))
+                .collect(),
+        ))
+    };
+    let mut params = primal.params.clone();
+    params.push(None);
+    Ok(DerivedFnUnits {
+        params,
+        ret_scalar: None,
+        ret_tuple: Some(vec![
+            primal.ret_scalar.clone().map(TupleElemUnit::Scalar),
+            dx_slot,
+        ]),
+        is_vjp: true,
+        fallback_num: primal.fallback_num,
+    })
 }
 
 fn derive_grad_vec(
@@ -463,32 +462,32 @@ fn derive_grad_vec(
 
 fn split_scalar_or_tuple(
     mut elems: Vec<Option<QuantityType>>,
-) -> (Option<QuantityType>, Option<Vec<Option<QuantityType>>>) {
+) -> (Option<QuantityType>, Option<Vec<Option<TupleElemUnit>>>) {
     if elems.len() == 1 {
         (elems.pop().flatten(), None)
     } else {
-        (None, Some(elems))
+        (
+            None,
+            Some(
+                elems
+                    .into_iter()
+                    .map(|e| e.map(TupleElemUnit::Scalar))
+                    .collect(),
+            ),
+        )
     }
 }
 
-fn build_unit_callee(sym: zed_intern::SymId, sig: &DerivedFnUnits) -> UnitCallee {
-    let mut slot_sig = Vec::with_capacity(sig.params.len());
-    let mut param_q = Vec::new();
-    for p in &sig.params {
-        if let Some(q) = p {
-            slot_sig.push(Some(param_q.len()));
-            param_q.push(q.clone());
-        } else {
-            slot_sig.push(None);
-        }
-    }
-    UnitCallee {
-        sym,
-        params: Vec::new(),
-        is_method: false,
-        slot_sig,
-        param_q,
-        ret: sig.ret_scalar.clone(),
-        tuple_ret: sig.ret_tuple.clone(),
+fn scalar_derived(
+    params: Vec<Option<QuantityType>>,
+    ret_scalar: Option<QuantityType>,
+    fallback_num: NumericKind,
+) -> DerivedFnUnits {
+    DerivedFnUnits {
+        params,
+        ret_scalar,
+        ret_tuple: None,
+        is_vjp: false,
+        fallback_num,
     }
 }

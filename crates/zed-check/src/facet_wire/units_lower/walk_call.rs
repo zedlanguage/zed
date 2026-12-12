@@ -6,7 +6,7 @@
 use zed_resolve::{DefId, Resolution};
 use zed_syntax::ast::{CallArg, Expr, ExprId};
 
-use super::sigs::UnitCallee;
+use super::sigs::{TupleElemUnit, UnitCallee};
 use super::walk::{Node, Site, V, Walker};
 use crate::ad::wire::AdInvokeMode;
 use crate::elab::lower_unit_rw::is_builtin_to;
@@ -135,21 +135,47 @@ impl Walker<'_, '_> {
 
     /// Resolves known per-element tuple units produced by an expression (such as
     /// `gradient(f, x, y)`, `jvp(f, x, dx)`, `vjp(f, x, u)`, `hvp(f, x, v)`, or a
-    /// local variable bound to one).
-    pub(super) fn expr_tuple_units(&self, e: ExprId) -> Option<Vec<Option<QuantityType>>> {
+    /// local variable bound to one), peeling nested tuple projections iteratively.
+    pub(super) fn expr_tuple_units(&self, e: ExprId) -> Option<Vec<Option<TupleElemUnit>>> {
+        let mut cur = e;
+        let mut proj_indices = Vec::new();
+        while !self.sh.typed.linalg_ad.ad_calls.contains_key(&cur)
+            && let Some((base, k)) = self.tuple_proj_target(cur)
+        {
+            proj_indices.push(k);
+            cur = base;
+        }
+        let mut cur_tuple = self.base_expr_tuple_units(cur)?;
+        for k in proj_indices.into_iter().rev() {
+            match cur_tuple.get(k).cloned().flatten() {
+                Some(TupleElemUnit::Nested(inner)) => cur_tuple = inner,
+                _ => return None,
+            }
+        }
+        Some(cur_tuple)
+    }
+
+    fn base_expr_tuple_units(&self, e: ExprId) -> Option<Vec<Option<TupleElemUnit>>> {
         if let Some(plan) = self.sh.typed.linalg_ad.ad_calls.get(&e)
             && plan.mode == AdInvokeMode::Applied
             && let Some(c) = self.sh.ad_expr_callees.get(&e)
         {
-            return c.tuple_ret.clone();
+            let seed = c.is_vjp.then(|| call_last_arg(self.sh.ast, e)).flatten();
+            return attach_vjp_seed(c.tuple_ret.clone(), seed);
         }
         match self.sh.ast.expr(e) {
-            Some(Expr::Call { callee, .. }) => {
-                if let Some(c) = self.sh.ad_expr_callees.get(callee) {
-                    return c.tuple_ret.clone();
-                }
-                let def = self.callee_def(e, *callee)?;
-                self.sh.callees.get(&def)?.tuple_ret.clone()
+            Some(Expr::Call { callee, args }) => {
+                let c = if let Some(c) = self.sh.ad_expr_callees.get(callee) {
+                    c
+                } else {
+                    let def = self.callee_def(e, *callee)?;
+                    self.sh.callees.get(&def)?
+                };
+                let seed = c
+                    .is_vjp
+                    .then(|| args.last().and_then(|a| a.value))
+                    .flatten();
+                attach_vjp_seed(c.tuple_ret.clone(), seed)
             }
             Some(Expr::Name(_)) => {
                 let Some(Resolution::Single(d)) = self.sh.resolved.expr_resolution(e) else {
@@ -161,41 +187,47 @@ impl Walker<'_, '_> {
         }
     }
 
-    /// Enters a tuple index projection `base[0]` or `base.0` when `base` has known
+    fn tuple_proj_target(&self, e: ExprId) -> Option<(ExprId, usize)> {
+        let Some(Expr::Index { receiver, index }) = self.sh.ast.expr(e) else {
+            return None;
+        };
+        let Some(Expr::Int(s)) = self.sh.ast.expr(*index) else {
+            return None;
+        };
+        let k = self.sh.interner.resolve_or_empty(*s).parse().ok()?;
+        Some((*receiver, k))
+    }
+
+    /// Enters a tuple index projection `base[0]` when `base` has known
     /// per-element tuple units.
     pub(super) fn enter_tuple_proj(&mut self, e: ExprId) -> bool {
-        let (base, idx) = match self.sh.ast.expr(e) {
-            Some(Expr::Field { receiver, field }) => (
-                *receiver,
-                self.sh
-                    .interner
-                    .resolve(*field)
-                    .and_then(|s| s.parse::<usize>().ok()),
-            ),
-            Some(Expr::Index { receiver, index }) => (
-                *receiver,
-                match self.sh.ast.expr(*index) {
-                    Some(Expr::Int(s)) => self
-                        .sh
-                        .interner
-                        .resolve(*s)
-                        .and_then(|t| t.parse::<usize>().ok()),
-                    _ => None,
-                },
-            ),
-            _ => return false,
-        };
-        let Some(k) = idx else {
+        let Some((base, k)) = self.tuple_proj_target(e) else {
             return false;
         };
-        let Some(elem_q) = self
+        let Some(elem) = self
             .expr_tuple_units(base)
             .and_then(|ts| ts.get(k).cloned().flatten())
         else {
             return false;
         };
-        self.build_children(e, Node::TupleProj(elem_q), &[base]);
-        true
+        match elem {
+            TupleElemUnit::Scalar(q)
+            | TupleElemUnit::CotangentScaled {
+                base: q,
+                seed: None,
+            } => {
+                self.build_children(e, Node::TupleProj(q), &[base]);
+                true
+            }
+            TupleElemUnit::CotangentScaled {
+                base: q,
+                seed: Some(u_eid),
+            } => {
+                self.build_children(e, Node::TupleProjCotangent(q), &[base, u_eid]);
+                true
+            }
+            TupleElemUnit::Nested(_) => false,
+        }
     }
 
     /// Builds `CallConcrete` over the checked arguments. Unknown arguments are
@@ -266,4 +298,39 @@ impl Walker<'_, '_> {
             self.opaque(e, vec![v]);
         }
     }
+}
+
+fn call_last_arg(ast: &zed_syntax::ast::AstArena, e: ExprId) -> Option<ExprId> {
+    match ast.expr(e)? {
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+            args.last().and_then(|a| a.value)
+        }
+        _ => None,
+    }
+}
+
+fn attach_vjp_seed(
+    elems: Option<Vec<Option<TupleElemUnit>>>,
+    seed: Option<ExprId>,
+) -> Option<Vec<Option<TupleElemUnit>>> {
+    let elems = elems?;
+    if seed.is_none() {
+        return Some(elems);
+    }
+    Some(
+        elems
+            .into_iter()
+            .map(|opt| {
+                opt.map(|el| match el {
+                    TupleElemUnit::CotangentScaled { base, .. } => {
+                        TupleElemUnit::CotangentScaled { base, seed }
+                    }
+                    TupleElemUnit::Nested(inner) => TupleElemUnit::Nested(
+                        attach_vjp_seed(Some(inner), seed).unwrap_or_default(),
+                    ),
+                    other => other,
+                })
+            })
+            .collect(),
+    )
 }

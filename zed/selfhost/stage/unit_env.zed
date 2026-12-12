@@ -21,7 +21,7 @@ import stage.residual.{ResidualZir, build_residual_zir_with_limits_and_impure};
 
 import stage.unit_env_prune.{PruneTypedView, build_pruned_ast_for_elab};
 
-import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty, arena_type_span};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_ty, arena_type_span};
 
 import syntax.ast.expr_ops.{Param};
 
@@ -141,6 +141,20 @@ seed_unit_headers(ast: AstArena, top_decls: [DeclId], resolved: StageResolvedVie
     };
   }.tbl
 }
+
+/// Returns `true` when top-level `Decl::Bind` RHS [value] is an inline lambda or AD/symbolic call that must
+/// be registered in `local_fn_bindings` during staged checking so `derivative`/`jvp`/`vjp` resolve it.
+///
+/// Mirrors `zed_check::record_single_bind_metadata` called from `unit_env::bind_top_targets`.
+record_stage_top_fn_binding(
+  bindings: Map(int, ExprId),
+  def_id: DefId,
+  ast: AstArena,
+  value: ExprId,
+  is_ad_call: bool,
+) -> Map(int, ExprId) = if is_ad_call || arena_expr(ast, value) is #lambda(_) {
+  bindings.set(def_id.raw, value)
+} else { bindings };
 
 /// Extracts parameter list of callable [decl_id] after unwrapping `#annotated` layers.
 ///

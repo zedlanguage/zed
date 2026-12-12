@@ -26,6 +26,8 @@ import check.s5a_core.types_ops.{span_key};
 
 import span.types.{Span};
 
+import syntax.ast.{arena_expr};
+
 import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.ids.{ExprId};
@@ -243,3 +245,12 @@ finish_if_else_step(
   );
   (type_env_set_expr_type(env2, id, u.id), u.id)
 }
+
+/// Returns `true` when single-target binding RHS [val_expr] is an inline lambda that must propagate into
+/// `local_fn_bindings` across both `zed-check` and `zed-stage`.
+///
+/// Mirrors `infer_ctrl::record_single_bind_metadata`.
+is_single_bind_lambda_rhs(inputs: CheckInputs, val_expr: ExprId) -> bool = arena_expr(
+  inputs.ast,
+  val_expr,
+) is #lambda(_);

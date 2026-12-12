@@ -468,3 +468,17 @@ pub(crate) fn bind_targets_to_type(
 ) {
     wild::bind_targets_inner(env, inputs, targets, ty, val_expr, stmt_span, false);
 }
+
+/// Records order, keypath, persist-store, and AD/symbolic callable metadata for
+/// a single-target binding (`def_id = val_expr`) in both `zed-check` and `zed-stage`.
+pub fn record_single_bind_metadata(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    def_id: zed_resolve::DefId,
+    val_expr: ExprId,
+) {
+    env.orders.bind_def_from_expr(def_id, val_expr);
+    crate::keypath_check::propagate_def_level_names(env, inputs, def_id, val_expr);
+    crate::persist_store_wire::record_store_bind_row_type(env, inputs, def_id, val_expr);
+    crate::ad::wire::record_local_fn_binding(env, inputs, def_id, val_expr);
+}

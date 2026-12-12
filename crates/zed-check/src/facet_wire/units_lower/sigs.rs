@@ -9,7 +9,7 @@ use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, ExprId, Param, TypeId};
+use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Param, TypeId};
 use zed_types::{FloatDomain, TypeArena, TypeId as TyId, TypeNode};
 
 use crate::env::TypedUnit;
@@ -48,6 +48,17 @@ pub(super) fn declared(numeric: NumericKind, g: GradedUnit) -> QuantityType {
     }
 }
 
+/// Per-element unit descriptor for tuple-returning AD operators (`gradient`, `jvp`, `vjp`, `hvp`).
+#[derive(Clone, Debug)]
+pub(super) enum TupleElemUnit {
+    Scalar(QuantityType),
+    CotangentScaled {
+        base: QuantityType,
+        seed: Option<ExprId>,
+    },
+    Nested(Vec<Option<TupleElemUnit>>),
+}
+
 /// A function or method with at least one unit-annotated numeric parameter
 /// or result.
 #[derive(Clone)]
@@ -56,6 +67,7 @@ pub(super) struct UnitCallee {
     pub(super) sym: SymId,
     pub(super) params: Vec<Param>,
     pub(super) is_method: bool,
+    pub(super) is_vjp: bool,
     /// Per argument slot (receiver first for methods): index of the checked
     /// signature parameter, if the slot is unit-annotated.
     pub(super) slot_sig: Vec<Option<usize>>,
@@ -64,7 +76,7 @@ pub(super) struct UnitCallee {
     /// Declared result quantity, if the result is unit-annotated.
     pub(super) ret: Option<QuantityType>,
     /// Per-element tuple return quantities for multi-output AD operators (`gradient`, `jvp`, `vjp`, `hvp`).
-    pub(super) tuple_ret: Option<Vec<Option<QuantityType>>>,
+    pub(super) tuple_ret: Option<Vec<Option<TupleElemUnit>>>,
 }
 
 /// One function or method body to check.
@@ -86,6 +98,8 @@ pub(super) struct Shared<'a> {
     pub(super) callees: FastHashMap<DefId, UnitCallee>,
     pub(super) ad_expr_callees: FastHashMap<ExprId, UnitCallee>,
     pub(super) fn_bodies: FastHashMap<DefId, (ExprId, Vec<(DefId, QuantityType)>)>,
+    pub(super) lambda_params: FastHashMap<ExprId, Vec<(DefId, QuantityType)>>,
+    pub(super) top_fn_bindings: Vec<(DefId, ExprId)>,
     pub(super) def_syms: FastHashMap<DefId, SymId>,
     /// Name of discarded `Let` bindings; never read.
     pub(super) hole_sym: SymId,
@@ -233,35 +247,8 @@ pub(super) fn register_fn(
         _ => return None,
     };
     let span = sh.ast.decl_span(did).unwrap_or_else(Span::synthetic);
-    let mut out = FnBody {
-        body,
-        params: Vec::new(),
-        ret: None,
-    };
-    let mut sig_params = Vec::new();
-    let mut slot_sig = vec![None; usize::from(is_method)];
-    let mut valid = true;
-    for p in params {
-        let texts = facet_texts(sh.ast, sh.interner, p.ty);
-        let def = sh.binders.get(&(p.name, p.span)).copied();
-        let numeric = def.and_then(|d| sh.numeric_of_def(d));
-        let g = grade(
-            env,
-            sh.interner,
-            texts,
-            AssumedUnitPosition::ParamOrStructField,
-            p.span,
-        );
-        valid &= g.is_some();
-        let (Some(def), Some(numeric), Some(Some(g))) = (def, numeric, g) else {
-            slot_sig.push(None);
-            continue;
-        };
-        let q = declared(numeric, g);
-        slot_sig.push(Some(sig_params.len()));
-        sig_params.push(q.clone());
-        out.params.push((def, q));
-    }
+    let (mut out, sig_params, slot_sig, mut valid) =
+        grade_fn_params(sh, env, params, body, is_method);
     let fn_def = sh.resolved.decl_def(did);
     let ret_numeric = fn_def.and_then(|d| sh.ret_numeric(d));
     let mut ret_texts = facet_texts(sh.ast, sh.interner, ret_ty);
@@ -284,6 +271,7 @@ pub(super) fn register_fn(
             sym: sh.def_sym(def),
             params: params.clone(),
             is_method,
+            is_vjp: false,
             slot_sig,
             param_q: sig_params,
             ret: out.ret.clone(),
@@ -344,5 +332,113 @@ pub(super) fn register_value(
     if let (Some(d), Some(q)) = (def, &q) {
         sh.values.insert(d, q.clone());
     }
+    if let Some(d) = def
+        && (matches!(sh.ast.expr(*value), Some(Expr::Lambda { .. }))
+            || sh.typed.linalg_ad.ad_calls.contains_key(value))
+    {
+        sh.top_fn_bindings.push((d, *value));
+    }
     Some((*value, q))
+}
+
+/// Pre-grades unit-annotated parameters of all inline `Expr::Lambda` nodes.
+pub(super) fn register_lambdas(sh: &mut Shared<'_>, env: &mut UnitCheckEnv) {
+    for raw in 0..sh.ast.expr_count() {
+        let eid = ExprId(u32::try_from(raw).unwrap_or(u32::MAX));
+        let Some(Expr::Lambda { params, .. }) = sh.ast.expr(eid).cloned() else {
+            continue;
+        };
+        let mut graded = Vec::new();
+        for p in &params {
+            let texts = facet_texts(sh.ast, sh.interner, p.ty);
+            let Some(def) = sh.binders.get(&(p.name, p.span)).copied() else {
+                continue;
+            };
+            let Some(numeric) = sh.numeric_of_def(def) else {
+                continue;
+            };
+            let Some(Some(g)) = grade(
+                env,
+                sh.interner,
+                texts,
+                AssumedUnitPosition::ParamOrStructField,
+                p.span,
+            ) else {
+                continue;
+            };
+            graded.push((def, declared(numeric, g)));
+        }
+        if !graded.is_empty() {
+            sh.lambda_params.insert(eid, graded);
+        }
+    }
+}
+
+/// Builds a synthetic [`UnitCallee`] from derived AD/lambda parameter and return units.
+pub(super) fn build_derived_callee(
+    sym: SymId,
+    params: &[Option<QuantityType>],
+    ret: Option<QuantityType>,
+    tuple_ret: Option<Vec<Option<TupleElemUnit>>>,
+    is_vjp: bool,
+) -> UnitCallee {
+    let mut slot_sig = Vec::with_capacity(params.len());
+    let mut param_q = Vec::new();
+    for p in params {
+        if let Some(q) = p {
+            slot_sig.push(Some(param_q.len()));
+            param_q.push(q.clone());
+        } else {
+            slot_sig.push(None);
+        }
+    }
+    UnitCallee {
+        sym,
+        params: Vec::new(),
+        is_method: false,
+        is_vjp,
+        slot_sig,
+        param_q,
+        ret,
+        tuple_ret,
+    }
+}
+
+fn grade_fn_params(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    params: &[Param],
+    body: ExprId,
+    is_method: bool,
+) -> (FnBody, Vec<QuantityType>, Vec<Option<usize>>, bool) {
+    let mut out = FnBody {
+        body,
+        params: Vec::new(),
+        ret: None,
+    };
+    let mut sig_params = Vec::new();
+    let mut slot_sig = vec![None; usize::from(is_method)];
+    let mut valid = true;
+    for p in params {
+        let texts = facet_texts(sh.ast, sh.interner, p.ty);
+        let def = sh.binders.get(&(p.name, p.span)).copied();
+        let numeric = def.and_then(|d| sh.numeric_of_def(d));
+        let g = grade(
+            env,
+            sh.interner,
+            texts,
+            AssumedUnitPosition::ParamOrStructField,
+            p.span,
+        );
+        valid &= g.is_some();
+        let (Some(def), Some(numeric), Some(Some(g))) = (def, numeric, g) else {
+            slot_sig.push(None);
+            continue;
+        };
+        let q = declared(numeric, g);
+        slot_sig.push(Some(sig_params.len()));
+        sig_params.push(q.clone());
+        out.params.push((def, q));
+    }
+    (out, sig_params, slot_sig, valid)
 }

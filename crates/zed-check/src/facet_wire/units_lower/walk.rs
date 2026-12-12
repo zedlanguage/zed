@@ -17,11 +17,10 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{
-    AstArena, BinOp, BindTarget, Decl, Expr, ExprId, Stmt, StmtId, TypeId, UnaryOp,
-};
+use zed_syntax::ast::{BindTarget, Expr, ExprId, Stmt, StmtId, TypeId, UnaryOp};
 
-use super::sigs::{Shared, numeric_of_ty};
+use super::sigs::{Shared, TupleElemUnit, numeric_of_ty};
+use super::walk_build::{bin_kind, bind_parts, hole};
 use crate::effects::walk::{push_non_block_children, push_stmt_body_exprs};
 use crate::lit::parse_int_lexeme;
 use crate::unit_check::{
@@ -69,6 +68,12 @@ pub(super) enum Node {
     Opaque(usize),
     Call(super::walk_call::CallPlan),
     TupleProj(QuantityType),
+    TupleProjCotangent(QuantityType),
+    CotangentMul(QuantityType),
+    Lambda {
+        param_count: usize,
+        default_count: usize,
+    },
 }
 
 pub(super) enum Step {
@@ -84,6 +89,11 @@ pub(super) enum Step {
     /// Adjusts the depth of enclosing lambdas (returns inside a lambda belong
     /// to the lambda, not to the checked function).
     Lambda(bool),
+    PushLambdaParam {
+        eid: ExprId,
+        def: DefId,
+        qty: QuantityType,
+    },
 }
 
 /// One lowered block statement, folded into a `Let` when the block is built.
@@ -108,7 +118,8 @@ pub(super) struct Walker<'s, 'a> {
     /// Definitions bound in the IR scope, with their IR names.
     pub(super) known: FastHashMap<DefId, SymId>,
     /// Local variables bound to tuple-returning AD calls (`g = gradient(f, x, y)`).
-    pub(super) tuple_defs: FastHashMap<DefId, Vec<Option<QuantityType>>>,
+    pub(super) tuple_defs: FastHashMap<DefId, Vec<Option<TupleElemUnit>>>,
+    pub(super) lambda_lets: Vec<(SymId, UnitExprId, Span)>,
     /// Expected result of the checked function (`None` = not checked).
     pub(super) ret: Option<QuantityType>,
     pub(super) lambda_depth: u32,
@@ -130,6 +141,7 @@ impl<'s, 'a> Walker<'s, 'a> {
             sh,
             known,
             tuple_defs: FastHashMap::default(),
+            lambda_lets: Vec::new(),
             ret,
             lambda_depth: 0,
             arena: UnitArena::new(),
@@ -161,6 +173,19 @@ impl<'s, 'a> Walker<'s, 'a> {
                     } else {
                         self.lambda_depth.saturating_sub(1)
                     };
+                }
+                Step::PushLambdaParam { eid, def, qty } => {
+                    let sym = self.sh.def_sym(def);
+                    self.known.insert(def, sym);
+                    let sp = self.span(eid);
+                    let init = self.arena.alloc(
+                        UnitExpr::Opaque {
+                            result: qty,
+                            parts: Vec::new(),
+                        },
+                        sp,
+                    );
+                    self.lambda_lets.push((sym, init, sp));
                 }
             }
         }
@@ -288,11 +313,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                     self.enter_opaque(e);
                 }
             }
-            Some(Expr::Lambda { .. }) => {
-                self.work.push(Step::Lambda(false));
-                self.enter_opaque(e);
-                self.work.push(Step::Lambda(true));
-            }
+            Some(Expr::Lambda { params, body }) => self.enter_lambda(e, params, *body),
             _ => self.enter_opaque(e),
         }
     }
@@ -395,22 +416,8 @@ impl<'s, 'a> Walker<'s, 'a> {
         }
         if ty.is_none()
             && targets.len() > 1
-            && let Some(ts) = self.expr_tuple_units(value)
-            && ts.len() == targets.len()
+            && self.try_bind_tuple_units(steps, targets, value, span)
         {
-            steps.extend([Step::Enter(value), hole(span)]);
-            for (t, elem_q) in targets.iter().zip(ts) {
-                if let (Some(def), Some(q)) = (self.sh.target_def(t, span), elem_q) {
-                    steps.extend([
-                        Step::PushLit(value, q),
-                        Step::Bind {
-                            def: Some(def),
-                            declared: None,
-                            span,
-                        },
-                    ]);
-                }
-            }
             return;
         }
         let (def, declared) = self.sh.local_binding(targets, ty, span);
@@ -444,57 +451,4 @@ impl<'s, 'a> Walker<'s, 'a> {
             span,
         });
     }
-}
-
-fn bin_kind(op: BinOp) -> Option<Result<BinaryUnitOp, CmpKind>> {
-    Some(match op {
-        BinOp::Add => Ok(BinaryUnitOp::Add),
-        BinOp::Sub => Ok(BinaryUnitOp::Sub),
-        BinOp::Mul => Ok(BinaryUnitOp::Mul),
-        BinOp::Div => Ok(BinaryUnitOp::Div),
-        BinOp::IntDiv => Ok(BinaryUnitOp::IntDiv),
-        BinOp::Pow => Ok(BinaryUnitOp::Pow),
-        BinOp::Eq => Err(CmpKind::Eq),
-        BinOp::Ne => Err(CmpKind::Ne),
-        BinOp::Lt => Err(CmpKind::Lt),
-        BinOp::Le => Err(CmpKind::Le),
-        BinOp::Gt => Err(CmpKind::Gt),
-        BinOp::Ge => Err(CmpKind::Ge),
-        _ => return None,
-    })
-}
-
-/// A step that evaluates the value on top of the stack and discards it.
-const fn hole(span: Span) -> Step {
-    Step::Bind {
-        def: None,
-        declared: None,
-        span,
-    }
-}
-
-/// `(targets, type, value, binder span)` of a block binding, in either the
-/// statement form or the declaration form the resolver keys by its own span.
-fn bind_parts(
-    ast: &AstArena,
-    s: StmtId,
-    stmt_span: Span,
-) -> Option<(&[BindTarget], Option<TypeId>, ExprId, Span)> {
-    let stmt = ast.stmt(s)?;
-    if let Stmt::Bind {
-        targets, ty, value, ..
-    } = stmt
-    {
-        return Some((targets, *ty, *value, stmt_span));
-    }
-    let Stmt::Decl(d) = stmt else {
-        return None;
-    };
-    let Decl::Bind {
-        targets, ty, value, ..
-    } = ast.decl(*d)?
-    else {
-        return None;
-    };
-    Some((targets, *ty, *value, ast.decl_span(*d).unwrap_or(stmt_span)))
 }

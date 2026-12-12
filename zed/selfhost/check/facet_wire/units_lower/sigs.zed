@@ -23,7 +23,7 @@ import resolve.model.{DefId};
 
 import span.types.{Span};
 
-import syntax.ast.{AstArena, arena_decl};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
 
 import syntax.ast.decl_annot.{Annot, BindTarget};
 
@@ -214,3 +214,18 @@ local units_annot_text(ast: AstArena, interner: StringInterner, annots: [Annot])
     } else { #none },
   };
 }.found;
+
+/// Collects top-level `Decl::Bind` declarations whose RHS is an inline lambda so `ad_units` registers
+/// top-level bound lambdas before deriving `derivative`/`jvp`/`vjp` signatures.
+///
+/// Mirrors `sh.top_fn_bindings` collection in `units_lower/sigs.rs`.
+all_top_lambda_bind_decls(ast: AstArena) -> [(DeclId, ExprId)] = loop raw {
+  initial .out: [(DeclId, ExprId)] = [];
+  while raw < ast.decls.len;
+  out' = match arena_decl(ast, raw) {
+    #bind(b) -> if b.targets.len == 1 && arena_expr(ast, b.value) is #lambda(_) {
+      out.push((raw, b.value))
+    } else { out },
+    _ -> out,
+  };
+}.out;

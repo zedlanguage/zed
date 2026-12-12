@@ -4,9 +4,12 @@
 #![forbid(unsafe_code)]
 
 use zed_domains::units_affine::{CmpKind, NumericKind};
-use zed_syntax::ast::{Expr, ExprId};
+use zed_span::Span;
+use zed_syntax::ast::{
+    AstArena, BinOp, BindTarget, Decl, Expr, ExprId, Param, Stmt, StmtId, TypeId,
+};
 
-use super::walk::{Node, Site, V, Walker};
+use super::walk::{Node, Site, Step, V, Walker};
 use crate::unit_check::{BinaryUnitOp, QuantityType, UnaryUnitOp, UnitExpr};
 
 impl Walker<'_, '_> {
@@ -59,6 +62,20 @@ impl Walker<'_, '_> {
                     },
                     false,
                 );
+            }
+            Node::TupleProjCotangent(base_q) => {
+                let k = self.pop_n(2);
+                self.build_cotangent_pair(e, k[1], Some(k[0]), base_q);
+            }
+            Node::CotangentMul(base_q) => {
+                let u_v = self.pop();
+                self.build_cotangent_pair(e, u_v, None, base_q);
+            }
+            Node::Lambda {
+                param_count,
+                default_count,
+            } => {
+                self.build_lambda(e, param_count, default_count);
             }
         }
     }
@@ -219,5 +236,202 @@ impl Walker<'_, '_> {
             };
         }
         self.vals.push(body);
+    }
+
+    pub(super) fn enter_lambda(&mut self, e: ExprId, params: &[Param], body: ExprId) {
+        let graded = self.sh.lambda_params.get(&e).cloned().unwrap_or_default();
+        let defaults: Vec<ExprId> = params.iter().filter_map(|p| p.default).collect();
+        self.work.push(Step::Lambda(false));
+        self.work.push(Step::Build(
+            e,
+            Node::Lambda {
+                param_count: graded.len(),
+                default_count: defaults.len(),
+            },
+        ));
+        self.work.push(Step::Enter(body));
+        for (def, qty) in graded.into_iter().rev() {
+            self.work.push(Step::PushLambdaParam { eid: e, def, qty });
+        }
+        self.work.push(Step::Lambda(true));
+        for d in defaults.into_iter().rev() {
+            self.work.push(Step::Enter(d));
+        }
+    }
+
+    fn build_lambda(&mut self, e: ExprId, param_count: usize, default_count: usize) {
+        let mut body = self.pop();
+        let start = self.lambda_lets.len().saturating_sub(param_count);
+        let params = self.lambda_lets.split_off(start);
+        for (name, init, span) in params.into_iter().rev() {
+            let node = UnitExpr::Let {
+                name,
+                declared_units: None,
+                declared_assumed: None,
+                init,
+                body: body.id,
+            };
+            body = V {
+                id: self.arena.alloc(node, span),
+                unknown: body.unknown,
+            };
+        }
+        let mut parts = self.pop_n(default_count);
+        parts.push(body);
+        self.opaque(e, parts);
+    }
+
+    fn build_cotangent_pair(&mut self, e: ExprId, u_v: V, extra: Option<V>, base_q: QuantityType) {
+        if u_v.unknown {
+            let mut parts = vec![u_v.id];
+            if let Some(ex) = extra {
+                parts.push(ex.id);
+            }
+            self.push(
+                e,
+                UnitExpr::Opaque {
+                    result: base_q,
+                    parts,
+                },
+                false,
+            );
+            return;
+        }
+        let sp = self.span(e);
+        let rhs = self.arena.alloc(UnitExpr::Lit(base_q), sp);
+        let mul = self.arena.alloc(
+            UnitExpr::Binary {
+                op: BinaryUnitOp::Mul,
+                lhs: u_v.id,
+                rhs,
+            },
+            sp,
+        );
+        let top = if let Some(ex) = extra {
+            self.arena.alloc(
+                UnitExpr::Let {
+                    name: self.sh.hole_sym,
+                    declared_units: None,
+                    declared_assumed: None,
+                    init: ex.id,
+                    body: mul,
+                },
+                sp,
+            )
+        } else {
+            mul
+        };
+        self.vals.push(V {
+            id: top,
+            unknown: false,
+        });
+    }
+}
+
+pub(super) fn bin_kind(op: BinOp) -> Option<Result<BinaryUnitOp, CmpKind>> {
+    Some(match op {
+        BinOp::Add => Ok(BinaryUnitOp::Add),
+        BinOp::Sub => Ok(BinaryUnitOp::Sub),
+        BinOp::Mul => Ok(BinaryUnitOp::Mul),
+        BinOp::Div => Ok(BinaryUnitOp::Div),
+        BinOp::IntDiv => Ok(BinaryUnitOp::IntDiv),
+        BinOp::Pow => Ok(BinaryUnitOp::Pow),
+        BinOp::Eq => Err(CmpKind::Eq),
+        BinOp::Ne => Err(CmpKind::Ne),
+        BinOp::Lt => Err(CmpKind::Lt),
+        BinOp::Le => Err(CmpKind::Le),
+        BinOp::Gt => Err(CmpKind::Gt),
+        BinOp::Ge => Err(CmpKind::Ge),
+        _ => return None,
+    })
+}
+
+pub(super) const fn hole(span: Span) -> Step {
+    Step::Bind {
+        def: None,
+        declared: None,
+        span,
+    }
+}
+
+pub(super) fn bind_parts(
+    ast: &AstArena,
+    s: StmtId,
+    stmt_span: Span,
+) -> Option<(&[BindTarget], Option<TypeId>, ExprId, Span)> {
+    let stmt = ast.stmt(s)?;
+    if let Stmt::Bind {
+        targets, ty, value, ..
+    } = stmt
+    {
+        return Some((targets, *ty, *value, stmt_span));
+    }
+    let Stmt::Decl(d) = stmt else { return None };
+    let Decl::Bind {
+        targets, ty, value, ..
+    } = ast.decl(*d)?
+    else {
+        return None;
+    };
+    Some((targets, *ty, *value, ast.decl_span(*d).unwrap_or(stmt_span)))
+}
+
+impl Walker<'_, '_> {
+    pub(super) fn try_bind_tuple_units(
+        &mut self,
+        steps: &mut Vec<super::walk::Step>,
+        targets: &[zed_syntax::ast::BindTarget],
+        value: ExprId,
+        span: Span,
+    ) -> bool {
+        use super::sigs::TupleElemUnit;
+        use super::walk::{Node, Step};
+        let Some(ts) = self.expr_tuple_units(value) else {
+            return false;
+        };
+        if ts.len() != targets.len() {
+            return false;
+        }
+        steps.extend([Step::Enter(value), hole(span)]);
+        for (t, elem) in targets.iter().zip(ts) {
+            let Some(def) = self.sh.target_def(t, span) else {
+                continue;
+            };
+            match elem {
+                Some(TupleElemUnit::Scalar(q))
+                | Some(TupleElemUnit::CotangentScaled {
+                    base: q,
+                    seed: None,
+                }) => {
+                    steps.extend([
+                        Step::PushLit(value, q),
+                        Step::Bind {
+                            def: Some(def),
+                            declared: None,
+                            span,
+                        },
+                    ]);
+                }
+                Some(TupleElemUnit::CotangentScaled {
+                    base,
+                    seed: Some(u_eid),
+                }) => {
+                    steps.extend([
+                        Step::Enter(u_eid),
+                        Step::Build(value, Node::CotangentMul(base)),
+                        Step::Bind {
+                            def: Some(def),
+                            declared: None,
+                            span,
+                        },
+                    ]);
+                }
+                Some(TupleElemUnit::Nested(inner)) => {
+                    self.tuple_defs.insert(def, inner);
+                }
+                None => {}
+            }
+        }
+        true
     }
 }

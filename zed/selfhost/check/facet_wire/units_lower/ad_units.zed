@@ -118,10 +118,7 @@ derive_calculus_units(
       if grads.len == 1 { #scalar(grads[0] else #outOfBounds -> dim_one()) } else { #tuple(grads) }
     },
     #jvp -> #tuple([ret_dim, ret_dim]),
-    #vjp -> {
-      x0 = param_dims[0] else #outOfBounds -> dim_one();
-      #tuple([ret_dim, dim_div(ret_dim, x0)])
-    },
+    #vjp -> derive_vjp_units(param_dims, ret_dim, dim_one()),
     #hvp -> {
       grads = loop i {
         initial acc: [DimExponents] = [];
@@ -133,5 +130,72 @@ derive_calculus_units(
       if grads.len == 1 { #scalar(grads[0] else #outOfBounds -> dim_one()) } else { #tuple(grads) }
     },
     #preserve -> #scalar(ret_dim),
+  }
+}
+
+/// Computes VJP output dimensions `(U_y, U_u * Δ(U_y) / Δ(U_0), ...)` for one or more primal parameters.
+///
+/// ## Params
+/// - [param_dims]: Delta dimensions of each primal parameter.
+/// - [ret_dim]: Delta dimension of the primal output.
+/// - [cot_seed_dim]: Dimension of the reverse-mode cotangent seed `U_u`.
+///
+/// ## Returns
+/// `#tuple` containing `ret_dim` followed by each cotangent-scaled gradient dimension.
+derive_vjp_units(
+  param_dims: [DimExponents],
+  ret_dim: DimExponents,
+  cot_seed_dim: DimExponents,
+) -> DerivedUnitOutcome {
+  out = loop i {
+    initial acc: [DimExponents] = [ret_dim];
+    while i < param_dims.len;
+    p = param_dims[i] else #outOfBounds -> dim_one();
+    acc' = acc.push(dim_mul(dim_div(ret_dim, p), cot_seed_dim));
+    acc'
+  };
+  #tuple(out)
+}
+
+/// Full functorial dimensional-unit derivation validating both parameter and return unit forms and scaling
+/// reverse-mode `#vjp` cotangents by [cot_seed_dim].
+///
+/// ## Params
+/// - [op]: Calculus or algebraic operator kind.
+/// - [param_dims]: Delta dimensions of each primal parameter.
+/// - [param_forms]: Unit form of each primal parameter (`#logarithmic` fails closed).
+/// - [ret_dim]: Delta dimension of the primal output.
+/// - [ret_form]: Unit form of the primal output (`#logarithmic` fails closed).
+/// - [cot_seed_dim]: Cotangent seed dimension (used for `#vjp`; `dim_one()` otherwise).
+///
+/// ## Returns
+/// Derived [DerivedUnitOutcome] or `#errLogUnit`.
+derive_calculus_units_full(
+  op: CalculusUnitOp,
+  param_dims: [DimExponents],
+  param_forms: [UnitFormKind],
+  ret_dim: DimExponents,
+  ret_form: UnitFormKind,
+  cot_seed_dim: DimExponents,
+) -> DerivedUnitOutcome {
+  if ret_form == #logarithmic {
+    return #errLogUnit;
+  };
+  has_log_param = loop i {
+    initial bad = false;
+    while i < param_forms.len;
+    f = param_forms[i] else #outOfBounds -> #linear;
+    if f == #logarithmic {
+      bad' = true;
+    };
+    until bad';
+    bad'
+  };
+  if has_log_param {
+    return #errLogUnit;
+  };
+  match op {
+    #vjp -> derive_vjp_units(param_dims, ret_dim, cot_seed_dim),
+    _ -> derive_calculus_units(op, param_dims, ret_dim, ret_form),
   }
 }

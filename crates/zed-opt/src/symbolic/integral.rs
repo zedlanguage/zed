@@ -202,23 +202,59 @@ fn certify_antiderivative(
     })
 }
 
+fn check_sample_point(
+    arena: &SymArena,
+    got: SymId,
+    want: SymId,
+    var_idx: u32,
+    x: f64,
+    valid: &mut usize,
+) -> bool {
+    let (Some(vg), Some(vw)) = (
+        eval_f64(arena, got, var_idx, x),
+        eval_f64(arena, want, var_idx, x),
+    ) else {
+        return false;
+    };
+    if vg.is_finite() != vw.is_finite() {
+        return false;
+    }
+    if !vg.is_finite() {
+        return true;
+    }
+    let scale = vg.abs().max(vw.abs()).max(1.0);
+    if (vg - vw).abs() > 1e-6 * scale {
+        return false;
+    }
+    *valid += 1;
+    true
+}
+
 fn is_numerically_zero_sample(arena: &SymArena, got: SymId, want: SymId, var_idx: u32) -> bool {
-    for x in [0.73_f64, 1.37_f64, 2.19_f64, 3.11_f64] {
-        let (Some(vg), Some(vw)) = (
-            eval_f64(arena, got, var_idx, x),
-            eval_f64(arena, want, var_idx, x),
-        ) else {
-            return false;
-        };
-        if !vg.is_finite() || !vw.is_finite() {
-            return false;
-        }
-        let scale = vg.abs().max(vw.abs()).max(1.0);
-        if (vg - vw).abs() > 1e-6 * scale {
+    const GRID: [f64; 12] = [
+        -3.11, -2.19, -1.37, -0.73, -0.41, -0.19, 0.19, 0.41, 0.73, 1.37, 2.19, 3.11,
+    ];
+    let mut valid = 0usize;
+    for x in GRID {
+        if !check_sample_point(arena, got, want, var_idx, x, &mut valid) {
             return false;
         }
     }
-    true
+    if valid >= 4 {
+        return true;
+    }
+    // Narrow-domain fallback (e.g. `log(x - 1.5) + log(1.9 - x)` valid only on `(1.5, 1.9)`):
+    // scan a bounded dense offset grid over `(-4, 4)` avoiding integer poles.
+    for k in -64_i32..=63_i32 {
+        let x = (f64::from(k) + 0.37) * 0.0625;
+        if !check_sample_point(arena, got, want, var_idx, x, &mut valid) {
+            return false;
+        }
+        if valid >= 4 {
+            return true;
+        }
+    }
+    valid >= 4
 }
 
 #[cfg(test)]
@@ -248,6 +284,31 @@ mod tests {
                 reason: NoClosedFormReason::OutsideFragment { .. }
             })
         ));
+        // Multi-domain elementary integrals on `x < 1`, `x < 0`, and narrow `(1.5, 1.9)` certify cleanly.
+        let one = a.f64(CanonF64::new(1.0));
+        let neg_x = a.neg(x);
+        let one_minus_x = a.sub(one, x);
+        let log_1mx = a.log(one_minus_x);
+        let log_nx = a.log(neg_x);
+        assert!(
+            integral(&mut a, log_1mx, 0, 1, &ass, WorkBudget::new(256)).is_ok(),
+            "integral(log(1 - x)) must certify on x < 1"
+        );
+        assert!(
+            integral(&mut a, log_nx, 0, 1, &ass, WorkBudget::new(256)).is_ok(),
+            "integral(log(-x)) must certify on x < 0"
+        );
+        let c15 = a.f64(CanonF64::new(1.5));
+        let c19 = a.f64(CanonF64::new(1.9));
+        let xm15 = a.sub(x, c15);
+        let c19mx = a.sub(c19, x);
+        let log_a = a.log(xm15);
+        let log_b = a.log(c19mx);
+        let narrow = a.add(log_a, log_b);
+        assert!(
+            integral(&mut a, narrow, 0, 1, &ass, WorkBudget::new(512)).is_ok(),
+            "narrow-domain integral(log(x - 1.5) + log(1.9 - x)) must certify on (1.5, 1.9)"
+        );
         // Exact symbolic match in certifier hits direct digest equality path:
         assert!(certify_antiderivative(&mut a, ex, ex, 0, &ass, WorkBudget::new(256)).is_ok());
         // Numeric sampler fails closed on non-numeric node, NaN/Inf, and mismatch.
