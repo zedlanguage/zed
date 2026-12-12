@@ -135,14 +135,24 @@ function testCurriculumAndStaticAssets() {
     'index.html',
     'styles.css',
     'app.js',
+    'landing.js',
+    'highlight.js',
     'toc.json',
     'visualizers/map_table.js',
     'visualizers/dag_viz.js',
     'visualizers/data_viz.js',
   ];
+  const allowedNavLinks = [
+    /https:\/\/github\.com\/zedlanguage\/[A-Za-z0-9._/-]+/g,
+    /https:\/\/marketplace\.visualstudio\.com\/items\?itemName=zedlang\.zed/g,
+  ];
   for (const rel of siteFiles) {
     const content = fs.readFileSync(path.join(siteDir, rel), 'utf8');
-    const withoutSvgNs = content.replaceAll('xmlns="http://www.w3.org/2000/svg"', '');
+    let withoutSvgNs = content.replaceAll('xmlns="http://www.w3.org/2000/svg"', '');
+    if (rel === 'index.html') {
+      assert.ok(!/<(?:script|link|img|iframe)\b[^>]*https?:\/\//i.test(content), 'External CDN/asset URL in index.html');
+      for (const re of allowedNavLinks) withoutSvgNs = withoutSvgNs.replace(re, '');
+    }
     assert.ok(!/https?:\/\/[^\s"'<>]+/i.test(withoutSvgNs), `External URL found in ${rel}`);
     assert.ok(!/\/home\//i.test(content), `Host path leaked in ${rel}`);
     if (rel.startsWith('visualizers/') && rel.endsWith('.js')) {

@@ -1,0 +1,37 @@
+name: Deploy Docs to Firebase Hosting
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/site/**"
+      - "firebase.json"
+      - ".firebaserc"
+      - ".github/workflows/deploy-docs-firebase.yml"
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Verify & Deploy zed-live-docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run docs site verification suite
+        working-directory: docs/site
+        run: npm test
+
+      - name: Deploy to Firebase Hosting (zed-live-docs)
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_ZED_LIVE_DOCS }}
+          channelId: live
+          projectId: zed-live-docs

@@ -1,0 +1,105 @@
+name: Publish VS Code Extension
+
+on:
+  push:
+    tags:
+      - "vscode-v*"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      pre_release:
+        description: "Publish as a VS Code Marketplace pre-release"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Verify and package VSIX artifact without publishing"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Verify, Package & Publish (zedlang.zed)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify TextMate grammar and language configuration sync
+        run: |
+          diff -u editors/textmate/zed.tmLanguage.json zed/tooling/vscode_ext/syntaxes/zed.tmLanguage.json
+          diff -u editors/textmate/language-configuration.json zed/tooling/vscode_ext/language-configuration.json
+
+      - name: Run TextMate and VS Code extension smoke tests
+        run: |
+          node editors/textmate/verify_grammar.mjs
+          node zed/tooling/vscode_ext/test/smoke.test.js
+
+      - name: Validate extension manifest metadata
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("zed/tooling/vscode_ext/package.json", "utf8"));
+            if (pkg.publisher !== "zedlang") throw new Error("Expected publisher zedlang, got " + pkg.publisher);
+            const tag = process.env.GITHUB_REF_NAME || "";
+            if (tag.startsWith("vscode-v")) {
+              const expected = tag.slice("vscode-v".length);
+              if (pkg.version !== expected) {
+                throw new Error("Tag " + tag + " does not match package.json version " + pkg.version);
+              }
+            }
+            console.log("Manifest verified:", pkg.publisher + "." + pkg.name + "@" + pkg.version);
+          '
+
+      - name: Package VSIX
+        working-directory: zed/tooling/vscode_ext
+        run: |
+          PRE_FLAG=""
+          if [ "${{ inputs.pre_release }}" = "true" ]; then
+            PRE_FLAG="--pre-release"
+          fi
+          npx --yes @vscode/vsce@latest package --no-dependencies $PRE_FLAG --out zed-vscode.vsix
+          ls -lh zed-vscode.vsix
+
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-vscode-vsix
+          path: zed/tooling/vscode_ext/zed-vscode.vsix
+          retention-days: 30
+
+      - name: Publish to Visual Studio Marketplace
+        if: ${{ inputs.dry_run != true }}
+        working-directory: zed/tooling/vscode_ext
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          PRE_FLAG=""
+          if [ "${{ inputs.pre_release }}" = "true" ]; then
+            PRE_FLAG="--pre-release"
+          fi
+          if [ -n "$VSCE_PAT" ]; then
+            npx --yes @vscode/vsce@latest publish --packagePath zed-vscode.vsix --pat "$VSCE_PAT" $PRE_FLAG
+          else
+            # Passwordless Trusted Publishing via GitHub OIDC (no stored PAT required)
+            npx --yes @vscode/vsce@latest publish --packagePath zed-vscode.vsix --oidc $PRE_FLAG
+          fi
+
+      - name: Publish to Open VSX Registry (optional)
+        if: ${{ inputs.dry_run != true && secrets.OVSX_PAT != '' }}
+        working-directory: zed/tooling/vscode_ext
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          npx --yes ovsx@latest publish zed-vscode.vsix -p "$OVSX_PAT"

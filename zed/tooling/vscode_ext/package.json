@@ -1,15 +1,38 @@
 {
-  "name": "zed-sketchbook-ide",
-  "displayName": "Zed Language & Reactive Sketchbook",
-  "description": "Offline language support, TextMate syntax grammar, visual DAG margin, live documents, pure watch probes, and reactive .znb sketchbook notebooks for Zed.",
+  "name": "zed",
+  "displayName": "Zed Language",
+  "description": "Official Zed language support: zedc LSP (diagnostics, hover, goto-definition, completion, formatting, live comment reflow), TextMate syntax grammar, visual DAG margin, pure watch probes, and reactive .znb sketchbook notebooks.",
   "version": "0.1.0",
-  "publisher": "zedlanguage",
+  "publisher": "zedlang",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "homepage": "https://zed-live-docs.web.app",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zedlanguage/zed.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zedlanguage/zed/issues"
+  },
+  "galleryBanner": {
+    "color": "#0c111b",
+    "theme": "dark"
+  },
+  "keywords": [
+    "zed",
+    "zedlang",
+    "lsp",
+    "language-server",
+    "notebook",
+    "reactive"
+  ],
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
     "Programming Languages",
     "Notebooks",
+    "Formatters",
     "Visualization"
   ],
   "activationEvents": [
@@ -17,6 +40,10 @@
     "onNotebook:zed-sketchbook-notebook"
   ],
   "main": "./src/extension.js",
+  "scripts": {
+    "test": "node test/smoke.test.js",
+    "package": "vsce package --no-dependencies"
+  },
   "contributes": {
     "languages": [
       {
@@ -30,7 +57,8 @@
           ".znb",
           ".zmd"
         ],
-        "firstLine": "^#!.*\\bzedc\\b"
+        "firstLine": "^#!.*\\bzedc\\b",
+        "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [

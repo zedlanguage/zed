@@ -3,29 +3,185 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Zed Language Documentation — Breadth-First Interactive Guide</title>
-  <meta name="description" content="Interactive breadth-first user documentation for the Zed programming language with live editable examples, multi-level Map colspan tables, and graphical visualizers.">
+  <title>Zed Programming Language — Live Documentation &amp; Interactive Playground</title>
+  <meta name="description" content="Zed programming language: set-theoretic refinement types, deterministic dataflow parallelism, Perceus memory reuse, dimensional units & exact calculus, and < 1 MB self-hosted native binaries. Explore the live interactive WebAssembly playground.">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header class="topbar" role="banner">
     <div class="topbar-brand">
-      <button id="sidebar-toggle" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="true">&#9776;</button>
-      <a class="brand-link" href="#showcase-overview">
-        <span class="brand-mark" aria-hidden="true">Z</span>
+      <button id="sidebar-toggle" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="true" hidden>&#9776;</button>
+      <a class="brand-link" href="#home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 128 128" width="22" height="22" focusable="false">
+            <g transform="translate(64,64) scale(3.35) translate(-179.35,-139.38)">
+              <path fill="currentColor" d="m 169.31096,126.98632 v 1.80449 h 18.10293 l -11.19463,18.80189 h 2.06776 l 11.10175,-18.80189 v -1.80449 z m 11.30412,4.30248 -11.24503,18.68025 v 1.8047 h 20.0513 v -1.8047 H 171.4132 l 11.1835,-18.68025 z"/>
+            </g>
+          </svg>
+        </span>
         <span class="brand-text">
-          <strong>Zed Docs</strong>
-          <small>Breadth-First Interactive Guide</small>
+          <strong>Zed</strong>
+          <small>Language &amp; Live Playground</small>
         </span>
       </a>
+      <nav class="topbar-nav" aria-label="Primary navigation">
+        <a id="nav-home" class="nav-pill is-active" href="#home">Overview</a>
+        <a id="nav-docs" class="nav-pill" href="#showcase-overview">Live Docs &amp; Playground</a>
+        <a class="nav-link" href="https://github.com/zedlanguage/zed/tree/main/design" target="_blank" rel="noopener noreferrer">Design Spec</a>
+        <a class="nav-link" href="https://github.com/zedlanguage/zed-benchmarks" target="_blank" rel="noopener noreferrer">Benchmarks</a>
+        <a class="nav-link" href="https://marketplace.visualstudio.com/items?itemName=zedlang.zed" target="_blank" rel="noopener noreferrer">VS Code</a>
+        <a class="nav-link" href="https://github.com/zedlanguage/zed" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
     </div>
     <div class="topbar-actions">
-      <span id="runner-badge" class="status-pill" title="Client-side Wasm Zed0 runner status">Loading runner</span>
+      <span id="runner-badge" class="status-pill" title="Client-side Wasm Zed runner status">Loading runner</span>
       <button id="theme-toggle" class="action-btn" type="button" aria-label="Switch color theme">Light Mode</button>
     </div>
   </header>
 
-  <div class="layout">
+  <section id="landing-view" class="landing-view" aria-label="Zed Language Overview">
+    <div class="landing-shell">
+      <div class="hero">
+        <div class="hero-eyebrow">Self-Hosted &bull; Zero-GC &bull; Lean 4 Verified Core</div>
+        <h1 class="hero-title">
+          Mathematical clarity.<br>
+          <span class="hero-gradient">Native hardware speed.</span>
+        </h1>
+        <p class="hero-subtitle">
+          Zed is a compiled, expression-oriented language that combines set-theoretic refinement types,
+          deterministic dataflow parallelism, Perceus in-place memory reuse, first-class dimensional units
+          &amp; exact calculus, and capability-gated I/O &mdash; compiling to standalone <code>&lt; 1 MB</code> native
+          binaries and WebAssembly.
+        </p>
+        <div class="hero-cta">
+          <a class="btn-primary" href="#showcase-overview">Launch Live Docs &amp; Playground &rarr;</a>
+          <a class="btn-secondary" href="https://github.com/zedlanguage/zed" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+          <a class="btn-secondary" href="https://github.com/zedlanguage/zed/blob/main/design/ZED_AUTHORING_PROMPT.md" target="_blank" rel="noopener noreferrer">Language Quick Reference</a>
+        </div>
+        <div class="metrics-strip" aria-label="Verified compiler and benchmark highlights">
+          <div class="metric-item">
+            <strong>483&ndash;568 KiB</strong>
+            <span>Stripped standalone AOT ELFs (0 compiler symbols)</span>
+          </div>
+          <div class="metric-item">
+            <strong>0.94&times; vs GCC -O3 C</strong>
+            <span>Faster than C on <code>fannkuch_redux</code>; 7.31&times; faster than Python</span>
+          </div>
+          <div class="metric-item">
+            <strong>stage2 == stage3</strong>
+            <span>Bit-identical self-hosted compiler bootstrap (~5s rebuild)</span>
+          </div>
+          <div class="metric-item">
+            <strong>26 Live Topics</strong>
+            <span>29 WebAssembly lessons &amp; 12 interactive visualizers</span>
+          </div>
+        </div>
+      </div>
+
+      <section class="showcase-section" aria-labelledby="showcase-heading">
+        <div class="section-head">
+          <div>
+            <span class="topic-kicker">See Zed in Action</span>
+            <h2 id="showcase-heading">Four ideas that click immediately</h2>
+          </div>
+          <a class="section-link" href="#showcase-overview">Open all 26 interactive topics &rarr;</a>
+        </div>
+        <div id="showcase-tabs" class="showcase-tabs" role="tablist" aria-label="Zed showcase examples"></div>
+        <div id="showcase-panel" class="showcase-card" role="tabpanel">
+          <div class="showcase-meta">
+            <span class="topic-kicker" data-showcase-kicker></span>
+            <h3 data-showcase-title></h3>
+            <p class="showcase-blurb" data-showcase-blurb></p>
+            <div class="showcase-footer">
+              <div class="showcase-output">
+                <span class="output-label">zedc run output</span>
+                <code data-showcase-output></code>
+              </div>
+              <a class="btn-primary btn-sm" data-showcase-cta href="#showcase-overview">Try in Live Playground &rarr;</a>
+            </div>
+          </div>
+          <div class="showcase-code-wrap">
+            <div class="code-chrome">
+              <span class="chrome-dot"></span><span class="chrome-dot"></span><span class="chrome-dot"></span>
+              <span class="chrome-label">Canonical DotAssign Zed (verified with zedc)</span>
+            </div>
+            <pre class="zed-code"><code data-showcase-code></code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section class="features-section" aria-labelledby="features-heading">
+        <div class="section-head">
+          <div>
+            <span class="topic-kicker">Core Architecture</span>
+            <h2 id="features-heading">Designed so every guarantee is checkable</h2>
+          </div>
+        </div>
+        <div class="feature-grid">
+          <a class="feature-card" href="#type-lattice-domains">
+            <h3>Set-Theoretic Refinement Lattice</h3>
+            <p>Integer intervals (<code>int[0..=255]</code>), union/intersection/difference types, and occurrence narrowing eliminate bounds, division, and null bugs before code runs.</p>
+            <span class="feature-cta">Explore Type Lattice &rarr;</span>
+          </a>
+          <a class="feature-card" href="#ddg-parallelism">
+            <h3>Deterministic Dataflow Parallelism</h3>
+            <p>Independent subexpressions schedule in parallel automatically with guaranteed bit-identical 1-core == N-core results and zero data races.</p>
+            <span class="feature-cta">Explore DDG Visualizer &rarr;</span>
+          </a>
+          <a class="feature-card" href="#perceus-persistent">
+            <h3>Perceus Memory Reuse (Zero GC)</h3>
+            <p>Static reference-counting plans turn immutable updates into in-place allocations whenever <code>rc == 1</code>, combining value semantics with predictable latency.</p>
+            <span class="feature-cta">Explore Perceus Reuse &rarr;</span>
+          </a>
+          <a class="feature-card" href="#units-affine">
+            <h3>Dimensional Units &amp; Exact Calculus</h3>
+            <p>Physical units (including affine <code>degC</code>/<code>K</code>) propagate across <code>derivative</code>, <code>integral</code>, <code>gradient</code>, and <code>jvp</code>/<code>vjp</code>, erasing at compile time.</p>
+            <span class="feature-cta">Explore Units &amp; AD &rarr;</span>
+          </a>
+          <a class="feature-card" href="#failure-as-data">
+            <h3>Failure-as-Data &amp; Capability Ports</h3>
+            <p>No exceptions or ambient authority: failures are typed <code>#atom</code> unions handled via <code>else</code>, and side effects pass through explicit capability ports.</p>
+            <span class="feature-cta">Explore Failures &amp; Ports &rarr;</span>
+          </a>
+          <a class="feature-card" href="#interleaved-pe">
+            <h3>Interleaved Partial Evaluation &amp; Multi-Target</h3>
+            <p>Specialize invariants at compile time into native x86-64/ARM64 (with <code>--cpu-tiers</code>), WebAssembly, MLIR/LLVM, or GPU CUDA/Vulkan kernels.</p>
+            <span class="feature-cta">Explore Partial Evaluation &rarr;</span>
+          </a>
+        </div>
+      </section>
+
+      <section class="ecosystem-section" aria-labelledby="ecosystem-heading">
+        <div class="section-head">
+          <div>
+            <span class="topic-kicker">Ecosystem &amp; Tooling</span>
+            <h2 id="ecosystem-heading">Start building with Zed</h2>
+          </div>
+        </div>
+        <div class="ecosystem-grid">
+          <div class="eco-card">
+            <h3>CLI &amp; Native Toolchain</h3>
+            <p>Single compiler binary covering formatting, checking, running, AOT builds, LSP, MCP, coverage, live debugging, and hardware-PMU scaling benchmarks.</p>
+            <pre class="cli-snippet"><code>zedc run hello.zed
+zedc build --release app.zed -o app
+zedc lsp &amp;&amp; zedc bench --require-pmu</code></pre>
+          </div>
+          <div class="eco-card">
+            <h3>Repositories &amp; Editor Support</h3>
+            <ul class="eco-links">
+              <li><a href="https://github.com/zedlanguage/zed" target="_blank" rel="noopener noreferrer"><strong>zedlanguage/zed</strong> &mdash; Compiler, self-hosted core &amp; formal design spec</a></li>
+              <li><a href="https://github.com/zedlanguage/libzed" target="_blank" rel="noopener noreferrer"><strong>zedlanguage/libzed</strong> &mdash; 8-domain pure-Zed standard library</a></li>
+              <li><a href="https://github.com/zedlanguage/zed-benchmarks" target="_blank" rel="noopener noreferrer"><strong>zedlanguage/zed-benchmarks</strong> &mdash; 8&times;8 cross-language PMU benchmarks</a></li>
+              <li><a href="https://marketplace.visualstudio.com/items?itemName=zedlang.zed" target="_blank" rel="noopener noreferrer"><strong>VS Code Extension (<code>zedlang.zed</code>)</strong> &mdash; LSP, DAG margin &amp; <code>.znb</code> notebooks</a></li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <div id="docs-layout" class="layout" hidden>
     <aside id="sidebar" class="sidebar" aria-label="Documentation curriculum">
       <div class="sidebar-tools">
         <label class="sr-only" for="toc-filter">Filter topics</label>

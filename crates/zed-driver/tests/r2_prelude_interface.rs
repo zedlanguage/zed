@@ -728,9 +728,11 @@ fn vscode_extension_manifest_entrypoints_and_node_smoke_suite() -> TestRes {
     let ext_root = repo_root().join("zed/tooling/vscode_ext");
     let required_files = [
         "package.json",
+        "language-configuration.json",
         "syntaxes/zed.tmLanguage.json",
         "src/extension.js",
         "src/lspClient.js",
+        "src/lspProviders.js",
         "src/dagMargin.js",
         "src/notebookController.js",
         "out/renderer.js",
@@ -738,6 +740,11 @@ fn vscode_extension_manifest_entrypoints_and_node_smoke_suite() -> TestRes {
     ];
     let proto_http = ["http", "://"].concat();
     let proto_https = ["https", "://"].concat();
+    let allowed_pkg_urls = [
+        "https://github.com/zedlanguage/zed.git",
+        "https://github.com/zedlanguage/zed/issues",
+        "https://zed-live-docs.web.app",
+    ];
     for rel in required_files {
         let full = ext_root.join(rel);
         assert!(
@@ -745,7 +752,12 @@ fn vscode_extension_manifest_entrypoints_and_node_smoke_suite() -> TestRes {
             "missing vscode_ext file: {}",
             full.display()
         );
-        let text = fs::read_to_string(&full)?;
+        let mut text = fs::read_to_string(&full)?;
+        if rel == "package.json" {
+            for allowed in allowed_pkg_urls {
+                text = text.replace(allowed, "");
+            }
+        }
         assert!(
             !text.contains(&proto_http) && !text.contains(&proto_https),
             "external URL found in {rel}"
@@ -755,6 +767,7 @@ fn vscode_extension_manifest_entrypoints_and_node_smoke_suite() -> TestRes {
     for js_rel in [
         "src/extension.js",
         "src/lspClient.js",
+        "src/lspProviders.js",
         "src/dagMargin.js",
         "src/notebookController.js",
         "out/renderer.js",

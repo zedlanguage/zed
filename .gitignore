@@ -31,8 +31,11 @@ verify/lean/.lake/
 *.olean
 *.ilean
 
-# Node.js and VS Code extension packaging artifacts.
+# Node.js, Firebase Hosting cache, and VS Code extension packaging artifacts.
 node_modules/
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
 *.vsix
 
 # Editors and operating systems.

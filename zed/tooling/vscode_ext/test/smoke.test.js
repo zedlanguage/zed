@@ -341,6 +341,51 @@ assert.strictEqual(el3.textContent, "hello");
 
   nbCtrl.dispose();
   await ext.deactivate();
+
+  // 9. Verify standard LSP providers (hover, definition, completion, diagnostics).
+  const providers = require("../src/lspProviders");
+  const regSubs = [];
+  const diagMap = new Map();
+  let hoverProv = null;
+  let defProv = null;
+  let compProv = null;
+  const mockLspVs = {
+    Position: mockVs.Position,
+    Range: mockVs.Range,
+    DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+    Uri: { parse: (s) => s },
+    languages: {
+      createDiagnosticCollection: () => ({ set: (u, ds) => diagMap.set(u, ds), dispose() {} }),
+      registerHoverProvider: (_lang, p) => {
+        hoverProv = p;
+        return { dispose() {} };
+      },
+      registerDefinitionProvider: (_lang, p) => {
+        defProv = p;
+        return { dispose() {} };
+      },
+      registerCompletionItemProvider: (_lang, p) => {
+        compProv = p;
+        return { dispose() {} };
+      },
+    },
+  };
+  const stubClient = {
+    hover: async () => ({ contents: { value: "inc: int -> int" } }),
+    definition: async () => ({ uri: "file:///a.zed", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } } }),
+    completion: async () => ({ items: [{ label: "inc", kind: 3, detail: "int -> int" }] }),
+  };
+  const dcoll = providers.registerLspLanguageProviders(mockLspVs, { subscriptions: regSubs }, () => stubClient);
+  assert.ok(dcoll && hoverProv && defProv && compProv);
+  assert.strictEqual((await hoverProv.provideHover(mockVs.mockEditor.document, new mockVs.Position(0, 1))).contents, "inc: int -> int");
+  assert.strictEqual((await defProv.provideDefinition(mockVs.mockEditor.document, new mockVs.Position(0, 1))).length, 1);
+  assert.strictEqual((await compProv.provideCompletionItems(mockVs.mockEditor.document, new mockVs.Position(0, 1)))[0].label, "inc");
+  providers.applyPublishedDiagnostics(mockLspVs, dcoll, {
+    uri: "file:///a.zed",
+    diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, message: "E_TEST", severity: 1 }],
+  });
+  assert.strictEqual(diagMap.get("file:///a.zed").length, 1);
+
   console.log("VSCODE_EXT_SMOKE_OK");
 })().catch((err) => {
   console.error(err);

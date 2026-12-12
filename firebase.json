@@ -1,0 +1,56 @@
+{
+  "hosting": {
+    "public": "docs/site",
+    "cleanUrls": true,
+    "trailingSlash": false,
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**",
+      "package.json",
+      "**/*.mjs",
+      "tests/**",
+      "wasm/*.zed"
+    ],
+    "redirects": [
+      {
+        "source": "/docs",
+        "destination": "/#showcase-overview",
+        "type": 302
+      },
+      {
+        "source": "/playground",
+        "destination": "/#showcase-overview",
+        "type": 302
+      }
+    ],
+    "headers": [
+      {
+        "source": "**/*.wasm",
+        "headers": [
+          {
+            "key": "Content-Type",
+            "value": "application/wasm"
+          },
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=3600"
+          }
+        ]
+      },
+      {
+        "source": "**",
+        "headers": [
+          {
+            "key": "X-Content-Type-Options",
+            "value": "nosniff"
+          },
+          {
+            "key": "Referrer-Policy",
+            "value": "strict-origin-when-cross-origin"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -273,6 +273,8 @@ fn docs_site_files_exist_and_satisfy_hygiene_and_loc_budgets() -> Result<(), Str
         "index.html",
         "styles.css",
         "app.js",
+        "landing.js",
+        "highlight.js",
         "toc.json",
         "visualizers/map_table.js",
         "visualizers/dag_viz.js",
@@ -283,6 +285,12 @@ fn docs_site_files_exist_and_satisfy_hygiene_and_loc_budgets() -> Result<(), Str
     let http_scheme = ["ht", "tp://"].concat();
     let https_scheme = ["ht", "tps://"].concat();
     let private_home = ["/", "home", "/"].concat();
+    let allowed_nav_links = [
+        "https://github.com/zedlanguage/zed",
+        "https://github.com/zedlanguage/libzed",
+        "https://github.com/zedlanguage/zed-benchmarks",
+        "https://marketplace.visualstudio.com/items?itemName=zedlang.zed",
+    ];
 
     for rel in required {
         let full = site.join(rel);
@@ -297,7 +305,12 @@ fn docs_site_files_exist_and_satisfy_hygiene_and_loc_budgets() -> Result<(), Str
                 return Err(format!("{rel} exceeds 500 LOC budget ({loc} lines)"));
             }
         }
-        let cleaned = text.replace(&svg_ns, "");
+        let mut cleaned = text.replace(&svg_ns, "");
+        if rel == "index.html" {
+            for allowed in allowed_nav_links {
+                cleaned = cleaned.replace(allowed, "");
+            }
+        }
         if cleaned.contains(&http_scheme) || cleaned.contains(&https_scheme) {
             return Err(format!("External network/CDN URL found in {rel}"));
         }

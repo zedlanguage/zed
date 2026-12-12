@@ -177,10 +177,19 @@ function verifyTocPagesAndAnchors() {
     }
   }
 
-  // Offline / host-path hygiene check across static site shell assets.
-  for (const rel of ['index.html', 'styles.css', 'app.js', 'toc.json']) {
+  // Zero-CDN / host-path hygiene check across static site shell assets.
+  // Outbound navigation anchors to official Zed repositories/Marketplace are allowed only in index.html.
+  const allowedNavLinks = [
+    /https:\/\/github\.com\/zedlanguage\/[A-Za-z0-9._/-]+/g,
+    /https:\/\/marketplace\.visualstudio\.com\/items\?itemName=zedlang\.zed/g,
+  ];
+  for (const rel of ['index.html', 'styles.css', 'app.js', 'landing.js', 'highlight.js', 'toc.json']) {
     const raw = fs.readFileSync(path.join(siteDir, rel), 'utf8');
-    const cleaned = raw.replace(/xmlns="[^"]*w3\.org\/2000\/svg"/g, '');
+    let cleaned = raw.replace(/xmlns="[^"]*w3\.org\/2000\/svg"/g, '');
+    if (rel === 'index.html') {
+      assert.ok(!/<(?:script|link|img|iframe)\b[^>]*https?:\/\//i.test(raw), 'External CDN/asset URL in index.html');
+      for (const re of allowedNavLinks) cleaned = cleaned.replace(re, '');
+    }
     assert.ok(!/https?:\/\/[^\s"'<>]+/i.test(cleaned), `External URL in ${rel}`);
     assert.ok(!/\/home\//i.test(raw), `Host path in ${rel}`);
   }

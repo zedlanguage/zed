@@ -33,6 +33,11 @@ const {
   topoSortCells,
 } = require("./notebookController");
 
+const {
+  applyPublishedDiagnostics,
+  registerLspLanguageProviders,
+} = require("./lspProviders");
+
 let vscode = null;
 try {
   vscode = require("vscode");
@@ -150,6 +155,7 @@ let activeClient = null;
 let activeMcp = null;
 let activeDagMargin = null;
 let activeNotebook = null;
+let activeDiagnostics = null;
 const timersByUri = new Map();
 
 function readConfig(vs) {
@@ -176,6 +182,9 @@ function getClient(vs) {
         activeDagMargin.applyWatchProbeNotification(params);
       });
     }
+    activeClient.onNotification("textDocument/publishDiagnostics", (params) => {
+      applyPublishedDiagnostics(vs, activeDiagnostics, params);
+    });
   }
   return activeClient;
 }
@@ -290,6 +299,7 @@ function activate(context, vscodeOverride) {
     );
   }
   context.subscriptions.push(activeDagMargin, activeNotebook);
+  activeDiagnostics = registerLspLanguageProviders(vs, context, getClient);
 
   if (vs.languages && typeof vs.languages.registerDocumentFormattingEditProvider === "function") {
     context.subscriptions.push(
@@ -426,6 +436,7 @@ function deactivate() {
     activeMcp.close();
     activeMcp = null;
   }
+  activeDiagnostics = null;
   if (activeClient) {
     const client = activeClient;
     activeClient = null;

@@ -19,6 +19,7 @@ import {
 } from './visualizers/data_viz.js';
 import { sourceDigit } from './runtime/lesson_wasm.js';
 import { evaluateWorkbench, formatWorkbenchOutput, resetWorkbenchSession } from './workbench.js';
+import { initLandingShowcase } from './landing.js';
 
 const state = {
   toc: null,
@@ -432,14 +433,34 @@ function renderTopic(index) {
   renderTree(document.getElementById('toc-filter')?.value ?? '');
 }
 
+function setViewMode(mode) {
+  const isHome = mode === 'home';
+  const landing = document.getElementById('landing-view');
+  const layout = document.getElementById('docs-layout');
+  const sidebarToggle = document.getElementById('sidebar-toggle');
+  const navHome = document.getElementById('nav-home');
+  const navDocs = document.getElementById('nav-docs');
+  if (landing) landing.hidden = !isHome;
+  if (layout) layout.hidden = isHome;
+  if (sidebarToggle) sidebarToggle.hidden = isHome;
+  if (navHome) navHome.classList.toggle('is-active', isHome);
+  if (navDocs) navDocs.classList.toggle('is-active', !isHome);
+}
+
 function selectByHash() {
-  const hash = window.location.hash || '#showcase-overview';
+  const hash = window.location.hash || '';
+  if (!hash || hash === '#home' || hash === '#intro') {
+    setViewMode('home');
+    return;
+  }
+  setViewMode('docs');
   const idx = state.flatTopics.findIndex(({ topic, tier }) => topic.anchor === hash || tier.anchor === hash);
   renderTopic(idx >= 0 ? idx : 0);
 }
 
 async function init() {
   updateRunnerBadge();
+  initLandingShowcase();
   try {
     const resp = await fetch('toc.json');
     if (!resp.ok) {

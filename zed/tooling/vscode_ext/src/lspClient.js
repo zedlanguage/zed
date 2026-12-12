@@ -282,6 +282,30 @@ class ZedLspClient {
     return this.request("textDocument/formatting", params);
   }
 
+  async hover(uri, line, character) {
+    await this.initialize();
+    return this.request("textDocument/hover", {
+      textDocument: { uri },
+      position: { line, character },
+    });
+  }
+
+  async definition(uri, line, character) {
+    await this.initialize();
+    return this.request("textDocument/definition", {
+      textDocument: { uri },
+      position: { line, character },
+    });
+  }
+
+  async completion(uri, line, character) {
+    await this.initialize();
+    return this.request("textDocument/completion", {
+      textDocument: { uri },
+      position: { line, character },
+    });
+  }
+
   async shutdownAndExit() {
     if (!this.proc) {
       return;
