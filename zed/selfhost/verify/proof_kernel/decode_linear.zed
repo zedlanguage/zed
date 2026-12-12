@@ -43,10 +43,10 @@ local read_linear_ineq(r: Reader) -> #ok(ReadLinearIneq) | #err(CertError) = mat
   #err(e) -> #err(e),
   #ok(rc) -> {
     res = loop i {
-      initial cur = rc.reader;
-      initial terms: [LinearTerm] = [];
-      initial ok = true;
-      initial err: CertError = #badMagic;
+      initial .cur = rc.reader;
+      initial .terms: [LinearTerm] = [];
+      initial .ok = true;
+      initial .err: CertError = #badMagic;
       while i < rc.val && ok;
       match reader_u32v(cur) {
         #err(e) -> {
@@ -64,12 +64,6 @@ local read_linear_ineq(r: Reader) -> #ok(ReadLinearIneq) | #err(CertError) = mat
           },
         },
       };
-      {
-        .ok = ok;
-        .err = err;
-        .cur = cur;
-        .terms = terms;
-      }
     };
     if !res.ok { #err(res.err) } else {
       match reader_int(res.cur) {
@@ -92,10 +86,10 @@ local read_var_domains(r: Reader) -> #ok({ reader: Reader, domains: [VarDomain] 
   #err(e) -> #err(e),
   #ok(dn) -> {
     res = loop i {
-      initial cur = dn.reader;
-      initial domains: [VarDomain] = [];
-      initial ok = true;
-      initial err: CertError = #badMagic;
+      initial .cur = dn.reader;
+      initial .domains: [VarDomain] = [];
+      initial .ok = true;
+      initial .err: CertError = #badMagic;
       while i < dn.val && ok;
       off = cur.pos;
       match reader_byte(cur) {
@@ -114,12 +108,6 @@ local read_var_domains(r: Reader) -> #ok({ reader: Reader, domains: [VarDomain] 
           err' = #invalidTag(off, tb.val);
         },
       };
-      {
-        .ok = ok;
-        .err = err;
-        .cur = cur;
-        .domains = domains;
-      }
     };
     if res.ok {
       #ok(
@@ -145,10 +133,10 @@ read_linear_problem(r: Reader) -> #ok(ReadLinearProblem) | #err(CertError) = mat
     #err(e) -> #err(e),
     #ok(pm) -> {
       prem_res = loop i {
-        initial cur = pm.reader;
-        initial prems: [LinearIneq] = [];
-        initial ok = true;
-        initial err: CertError = #badMagic;
+        initial .cur = pm.reader;
+        initial .prems: [LinearIneq] = [];
+        initial .ok = true;
+        initial .err: CertError = #badMagic;
         while i < pm.val && ok;
         match read_linear_ineq(cur) {
           #err(e) -> {
@@ -160,12 +148,6 @@ read_linear_problem(r: Reader) -> #ok(ReadLinearProblem) | #err(CertError) = mat
             prems' = prems.push(ri.ineq);
           },
         };
-        {
-          .ok = ok;
-          .err = err;
-          .cur = cur;
-          .prems = prems;
-        }
       };
       if !prem_res.ok { #err(prem_res.err) } else {
         match read_flag(prem_res.cur) {
@@ -253,10 +235,10 @@ read_farkas_cert(r: Reader) -> #ok(ReadFarkasCert) | #err(CertError) = match rea
   #err(e) -> #err(e),
   #ok(rc) -> {
     res = loop i {
-      initial cur = rc.reader;
-      initial steps: [FarkasStep] = [];
-      initial ok = true;
-      initial err: CertError = #badMagic;
+      initial .cur = rc.reader;
+      initial .steps: [FarkasStep] = [];
+      initial .ok = true;
+      initial .err: CertError = #badMagic;
       while i < rc.val && ok;
       off = cur.pos;
       match reader_byte(cur) {
@@ -294,12 +276,6 @@ read_farkas_cert(r: Reader) -> #ok(ReadFarkasCert) | #err(CertError) = match rea
           err' = #invalidTag(off, tb.val);
         },
       };
-      {
-        .ok = ok;
-        .err = err;
-        .cur = cur;
-        .steps = steps;
-      }
     };
     if res.ok { #ok(ReadFarkasCert(reader: res.cur, cert: FarkasCert(steps: res.steps))) } else {
       #err(res.err)

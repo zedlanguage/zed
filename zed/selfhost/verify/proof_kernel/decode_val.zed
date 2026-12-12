@@ -202,11 +202,11 @@ local read_val_head(r: Reader, frames: [ValFrame], vals: [ProofVal]) -> #ok(ValH
 /// `#ok(ReadVal)` or `#err(CertError)`.
 read_val(r: Reader) -> #ok(ReadVal) | #err(CertError) {
   res = loop {
-    initial cur = r;
+    initial .cur = r;
     initial frames: [ValFrame] = [#read];
-    initial vals: [ProofVal] = [];
-    initial ok = true;
-    initial err: CertError = #badMagic;
+    initial .vals: [ProofVal] = [];
+    initial .ok = true;
+    initial .err: CertError = #badMagic;
     while frames.len > 0 && ok;
     match frames.pop() {
       #empty -> {
@@ -232,12 +232,6 @@ read_val(r: Reader) -> #ok(ReadVal) | #err(CertError) {
         },
       },
     };
-    {
-      .ok = ok;
-      .err = err;
-      .cur = cur;
-      .vals = vals;
-    }
   };
   if !res.ok { #err(res.err) } else {
     top = match res.vals.pop() { #empty -> #bool(false), (_r, v) -> v };

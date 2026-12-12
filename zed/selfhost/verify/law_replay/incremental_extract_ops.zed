@@ -140,9 +140,9 @@ populate_extracted_values(
     old_reg = m.regions[ent.old_rid] else #outOfBounds -> default_region();
     // Allocate new parameter ValueDefs for `ent.new_rid`.
     pst = loop pi {
-      initial vals = cur.values;
-      initial facts = cur.edge_facts;
-      initial nps: [int] = [];
+      initial .vals = cur.values;
+      initial .facts = cur.edge_facts;
+      initial .nps: [int] = [];
       while pi < old_reg.params.len;
       old_p = old_reg.params[pi] else #outOfBounds -> -1;
       nv = vals.len;
@@ -151,41 +151,28 @@ populate_extracted_values(
       );
       facts' = facts.push(remap_extracted_fact(edge_fact_of(m, old_p), region_map));
       nps' = nps.push(nv);
-      {
-        .vals = vals;
-        .facts = facts;
-        .nps = nps;
-      }
     };
     regs1 = cur.regions.push(Region(kind: old_reg.kind, params: pst.nps, nodes: [], results: []));
     // Allocate new node output ValueDefs in exact BFS node order.
     ost = loop j {
-      initial vals = pst.vals;
-      initial facts = pst.facts;
+      initial .vals = pst.vals;
+      initial .facts = pst.facts;
       while j < ent.live_nodes.len;
       old_nid = ent.live_nodes[j] else #outOfBounds -> -1;
       new_nid = node_map.get(old_nid) else #notFound -> 0;
       outs = node_outputs_arr(m, old_nid);
       inner = loop oi {
-        initial vs = vals;
-        initial fs = facts;
+        initial .vs = vals;
+        initial .fs = facts;
         while oi < outs.len;
         old_v = outs[oi] else #outOfBounds -> -1;
         vs' = vs.push(
           ValueDef(region: ent.new_rid, origin: #nodeOutput(new_nid, oi), name: value_name_of(m, old_v)),
         );
         fs' = fs.push(remap_extracted_fact(edge_fact_of(m, old_v), region_map));
-        {
-          .vs = vs;
-          .fs = fs;
-        }
       };
       vals' = inner.vs;
       facts' = inner.fs;
-      {
-        .vals = vals;
-        .facts = facts;
-      }
     };
     cur' = cur with { regions = regs1, values = ost.vals, edge_facts = ost.facts };
   };
@@ -395,7 +382,7 @@ populate_extracted_nodes(
   out: ZirModule,
 ) -> ZirModule {
   st = loop i {
-    initial cur = out;
+    initial .cur = out;
     initial cmap: Map(int, int) = Map();
     while i < order.len;
     ent = order[i] else #outOfBounds -> extracted_entry_empty();
@@ -403,9 +390,9 @@ populate_extracted_nodes(
       old_reg = m.regions[ent.old_rid] else #outOfBounds -> default_region();
       new_results = push_mapped_values([], value_map, old_reg.results);
       nst = loop j {
-        initial cm = cur;
-        initial cm_map = cmap;
-        initial new_nodes: [int] = [];
+        initial .cm = cur;
+        initial .cm_map = cmap;
+        initial .new_nodes: [int] = [];
         while j < ent.live_nodes.len;
         old_nid = ent.live_nodes[j] else #outOfBounds -> -1;
         if old_nid >= 0 && old_nid < m.nodes.len {
@@ -415,11 +402,6 @@ populate_extracted_nodes(
           cm' = en.out;
           cm_map' = en.const_map;
         };
-        {
-          .cm = cm;
-          .cm_map = cm_map;
-          .new_nodes = new_nodes;
-        }
       };
       // Install the dense node list and remapped exit values on the target region.
       cur_reg = nst.cm.regions[ent.new_rid] else #outOfBounds -> default_region();
@@ -427,9 +409,6 @@ populate_extracted_nodes(
       cur' = nst.cm with { regions = set_region_slot(nst.cm.regions, ent.new_rid, upd_reg) };
       cmap' = nst.cm_map;
     };
-    {
-      .cur = cur;
-    }
   };
   st.cur
 }

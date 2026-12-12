@@ -67,8 +67,8 @@ digest_multiset_empty() -> DigestMultiset = DigestMultiset(entries: []);
 /// Updated [DigestMultiset].
 digest_multiset_insert(ms: DigestMultiset, d: Digest) -> DigestMultiset {
   st = loop i {
-    initial out: [(Digest, int)] = [];
-    initial placed = false;
+    initial .out: [(Digest, int)] = [];
+    initial .placed = false;
     while i < ms.entries.len;
     pair = ms.entries[i] else #outOfBounds -> (digest_zero(), 0);
     (cur_d, cur_c) = pair;
@@ -86,10 +86,6 @@ digest_multiset_insert(ms: DigestMultiset, d: Digest) -> DigestMultiset {
         out' = out.push((cur_d, cur_c));
       };
     };
-    {
-      .out = out;
-      .placed = placed;
-    }
   };
   DigestMultiset(entries: if st.placed then st.out else st.out.push((d, 1)))
 }

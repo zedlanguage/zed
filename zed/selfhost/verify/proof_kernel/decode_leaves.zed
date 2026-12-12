@@ -98,8 +98,8 @@ local scalar_to_str(cp: int) -> #some(Utf8String) | #none = if cp >= 0 && cp <= 
 local decode_utf8_strict(raw: [int], str_offset: int) -> #ok(Utf8String) | #err(CertError) {
   res = loop {
     initial i = 0;
-    initial out = "";
-    initial ok = true;
+    initial .out = "";
+    initial .ok = true;
     while i < raw.len && ok;
     b0 = get_int(raw, i, -1);
     if b0 >= 0 && b0 <= 127 {
@@ -164,10 +164,6 @@ local decode_utf8_strict(raw: [int], str_offset: int) -> #ok(Utf8String) | #err(
     } else {
       ok' = false;
     };
-    {
-      .ok = ok;
-      .out = out;
-    }
   };
   if res.ok then #ok(res.out) else #err(#invalidTag(str_offset, get_int(raw, 0, 0)))
 }
@@ -206,10 +202,10 @@ read_eval_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_u32v
     #err(e) -> #err(e),
     #ok(rc) -> {
       res = loop i {
-        initial cur = rc.reader;
-        initial domains: [EvalBinding] = [];
-        initial ok = true;
-        initial err: CertError = #badMagic;
+        initial .cur = rc.reader;
+        initial .domains: [EvalBinding] = [];
+        initial .ok = true;
+        initial .err: CertError = #badMagic;
         while i < rc.val && ok;
         match reader_u32v(cur) {
           #err(e) -> {
@@ -227,12 +223,6 @@ read_eval_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_u32v
             },
           },
         };
-        {
-          .ok = ok;
-          .err = err;
-          .cur = cur;
-          .domains = domains;
-        }
       };
       if res.ok {
         #ok(ReadTerm(reader: res.cur, term: #eval(EvalTerm(domains: res.domains, max_points: mp.val))))
@@ -285,10 +275,10 @@ read_rewrite_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_u
             #err(e) -> #err(e),
             #ok(rc) -> {
               res = loop i {
-                initial cur = rc.reader;
-                initial binds: [SymExprBind] = [];
-                initial ok = true;
-                initial err: CertError = #badMagic;
+                initial .cur = rc.reader;
+                initial .binds: [SymExprBind] = [];
+                initial .ok = true;
+                initial .err: CertError = #badMagic;
                 while i < rc.val && ok;
                 match reader_u32v(cur) {
                   #err(e) -> {
@@ -306,12 +296,6 @@ read_rewrite_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_u
                     },
                   },
                 };
-                {
-                  .ok = ok;
-                  .err = err;
-                  .cur = cur;
-                  .binds = binds;
-                }
               };
               if res.ok {
                 #ok(
@@ -344,10 +328,10 @@ read_use_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_u32v(
     #err(e) -> #err(e),
     #ok(ac) -> {
       res = loop i {
-        initial cur = ac.reader;
-        initial args: [ProofExpr] = [];
-        initial ok = true;
-        initial err: CertError = #badMagic;
+        initial .cur = ac.reader;
+        initial .args: [ProofExpr] = [];
+        initial .ok = true;
+        initial .err: CertError = #badMagic;
         while i < ac.val && ok;
         match read_expr(cur) {
           #err(e) -> {
@@ -359,12 +343,6 @@ read_use_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) = match reader_u32v(
             args' = args.push(re.expr);
           },
         };
-        {
-          .ok = ok;
-          .err = err;
-          .cur = cur;
-          .args = args;
-        }
       };
       if res.ok {
         #ok(ReadTerm(reader: res.cur, term: #use(UseTerm(rule: LawId(raw: ri.val), args: res.args))))

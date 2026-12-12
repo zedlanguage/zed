@@ -264,8 +264,8 @@ local scan_subtree_refs(m: ZirModule, root: int) -> OuterRefScan = loop {
         #some(reg) -> {
           // Record region exit results and every node's inputs, pushing child regions onto the stack.
           step = loop i {
-            initial s = rest;
-            initial refs = concat_ints(referenced, reg.results);
+            initial .s = rest;
+            initial .refs = concat_ints(referenced, reg.results);
             while i < reg.nodes.len;
             nid = reg.nodes[i] else #outOfBounds -> -1;
             refs' = concat_ints(refs, node_inputs_arr(m, nid));
@@ -273,10 +273,6 @@ local scan_subtree_refs(m: ZirModule, root: int) -> OuterRefScan = loop {
               #none -> s,
               #some(nd) -> concat_ints(s, unfold_child_regions(m, nd)),
             };
-            {
-              .s = s;
-              .refs = refs;
-            }
           };
           stack' = step.s;
           referenced' = step.refs;

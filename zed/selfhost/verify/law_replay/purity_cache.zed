@@ -105,13 +105,13 @@ local compute_postorder(m: ZirModule, idx: ReplayIndex) -> [int] {
   r_len = m.regions.len;
   st = loop root {
     initial state = fill_ints(r_len, 0);
-    initial post: [int] = [];
+    initial .post: [int] = [];
     while root < r_len;
     if get_int(state, root, 2) == 0 {
       dfs = loop {
         initial stk = [(root, false)];
-        initial st_arr = state;
-        initial out = post;
+        initial .st_arr = state;
+        initial .out = post;
         while stk.len > 0;
         match stk.pop() {
           #empty -> {
@@ -135,17 +135,10 @@ local compute_postorder(m: ZirModule, idx: ReplayIndex) -> [int] {
             };
           },
         };
-        {
-          .st_arr = st_arr;
-          .out = out;
-        }
       };
       state' = dfs.st_arr;
       post' = dfs.out;
     };
-    {
-      .post = post;
-    }
   };
   st.post
 }
@@ -171,16 +164,16 @@ local evaluate_regions_postorder(
   rc0: [int],
 ) -> ReplayPurityCache {
   st = loop i {
-    initial np = np0;
-    initial rp = rp0;
-    initial rc = rc0;
+    initial .np = np0;
+    initial .rp = rp0;
+    initial .rc = rc0;
     while i < postorder.len;
     rid = postorder[i] else #outOfBounds -> -1;
     if rid >= 0 && rid < m.regions.len {
       reg = m.regions[rid] else #outOfBounds -> default_region();
       nst = loop j {
-        initial np_cur = np;
-        initial bad = 0;
+        initial .np_cur = np;
+        initial .bad = 0;
         while j < reg.nodes.len;
         nid = reg.nodes[j] else #outOfBounds -> -1;
         ok = node_pure_total_with_table(m, idx, nid, rp);
@@ -188,20 +181,11 @@ local evaluate_regions_postorder(
         if !ok {
           bad' = bad + 1;
         };
-        {
-          .np_cur = np_cur;
-          .bad = bad;
-        }
       };
       np' = nst.np_cur;
       rc' = set_int(rc, rid, nst.bad);
       rp' = set_bool(rp, rid, nst.bad == 0);
     };
-    {
-      .np = np;
-      .rp = rp;
-      .rc = rc;
-    }
   };
   ReplayPurityCache(node_pure: st.np, region_pure_total: st.rp, region_impure_count: st.rc)
 }
@@ -240,7 +224,7 @@ purity_cache_build(m: ZirModule, idx: ReplayIndex) -> ReplayPurityCache {
 local collect_func_postorder(m: ZirModule, idx: ReplayIndex, root: int) -> [int] {
   dfs = loop {
     initial seen: Map(int, bool) = Map();
-    initial post: [int] = [];
+    initial .post: [int] = [];
     initial stk = [(root, false)];
     while stk.len > 0;
     match stk.pop() {
@@ -269,9 +253,6 @@ local collect_func_postorder(m: ZirModule, idx: ReplayIndex, root: int) -> [int]
         };
       },
     };
-    {
-      .post = post;
-    }
   };
   dfs.post
 }

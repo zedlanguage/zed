@@ -218,7 +218,7 @@ acc_used_only_structurally(
               };
             };
             {
-              .stk = stk;
+              .stk = stk';
               .ok = rok';
             }
           };
@@ -306,7 +306,7 @@ acc_used_only_at_sites(
               };
             };
             {
-              .stk = stk;
+              .stk = stk';
               .ok = rok';
             }
           };
@@ -358,8 +358,8 @@ body_uses_idx_outside_skip(m: ZirModule, body: int, idx_param: int, skip_nodes: 
           used' = true;
         } else {
           scan = loop ni {
-            initial stk = rest;
-            initial hit = false;
+            initial .stk = rest;
+            initial .hit = false;
             while ni < reg.nodes.len && !hit;
             nid = get_int(reg.nodes, ni, -1);
             is_skip = rid == body && (skip_set.get(nid) else #notFound -> false);
@@ -374,10 +374,6 @@ body_uses_idx_outside_skip(m: ZirModule, body: int, idx_param: int, skip_nodes: 
                 stk' = concat_ints(stk, collect_child_regions(m, nid));
               };
             };
-            {
-              .stk = stk;
-              .hit = hit;
-            }
           };
           stack' = scan.stk;
           if scan.hit {

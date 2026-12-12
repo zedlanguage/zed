@@ -54,8 +54,8 @@ fenwick_empty() -> Fenwick = Fenwick(tree: [0], total: 0);
 fenwick_build(counts: [int]) -> Fenwick {
   n = counts.len;
   st = loop idx {
-    initial tree = fill_ints(n + 1, 0);
-    initial total = 0;
+    initial .tree = fill_ints(n + 1, 0);
+    initial .total = 0;
     while idx < n;
     c = counts[idx] else #outOfBounds -> 0;
     i = idx + 1;
@@ -66,10 +66,6 @@ fenwick_build(counts: [int]) -> Fenwick {
     t2 = if p <= n { set_int(t1, p, get_int(t1, p, 0) + cur_i) } else { t1 };
     tree' = t2;
     total' = total + c;
-    {
-      .tree = tree;
-      .total = total;
-    }
   };
   Fenwick(tree: st.tree, total: st.total)
 }
@@ -126,8 +122,8 @@ fenwick_find(fw: Fenwick, target: int) -> #some((int, int)) | #none = if target 
     bit'
   };
   st = loop {
-    initial pos = 0;
-    initial acc = 0;
+    initial .pos = 0;
+    initial .acc = 0;
     initial bit = start_bit;
     while bit > 0;
     next = pos + bit;
@@ -139,10 +135,6 @@ fenwick_find(fw: Fenwick, target: int) -> #some((int, int)) | #none = if target 
       };
     };
     bit' = shr(bit, 1);
-    {
-      .pos = pos;
-      .acc = acc;
-    }
   };
   #some((st.pos, target - st.acc))
 };
@@ -158,21 +150,17 @@ fenwick_find(fw: Fenwick, target: int) -> #some((int, int)) | #none = if target 
 local build_leaf_level(t: RegionNodeTree, slice: [int]) {
   chunk_sz = btree_build_chunk();
   loop {
-    initial cur_t = t;
+    initial .tree = t;
     initial offset = 0;
-    initial level: [(int, int)] = [];
+    initial .level: [(int, int)] = [];
     while offset < slice.len;
     end = min(offset + chunk_sz, slice.len);
     chunk = slice.slice(offset, end);
-    alloc = bnode_alloc(cur_t, #leaf(chunk));
+    alloc = bnode_alloc(tree, #leaf(chunk));
     owners = set_leaf_owners(alloc.tree.leaf_of_node, chunk, alloc.id);
-    cur_t' = alloc.tree with { leaf_of_node = owners };
+    tree' = alloc.tree with { leaf_of_node = owners };
     level' = level.push((alloc.id, chunk.len));
     offset' = end;
-    {
-      .tree = cur_t';
-      .level = level;
-    }
   }
 }
 
@@ -194,20 +182,15 @@ local build_branch_level(t: RegionNodeTree, level: [(int, int)]) {
     end = min(offset + chunk_sz, level.len);
     // Unpack child IDs and subtree sizes for this branch chunk.
     grp = loop j {
-      initial ch: [int] = [];
-      initial cnts: [int] = [];
-      initial total = 0;
+      initial .ch: [int] = [];
+      initial .cnts: [int] = [];
+      initial .total = 0;
       while offset + j < end;
       pair = level[offset + j] else #outOfBounds -> (0, 0);
       (cid, cnt) = pair;
       ch' = ch.push(cid);
       cnts' = cnts.push(cnt);
       total' = total + cnt;
-      {
-        .ch = ch;
-        .cnts = cnts;
-        .total = total;
-      }
     };
     alloc = bnode_alloc(cur_t, #branch(grp.ch, grp.cnts));
     ps = set_children_parent(alloc.tree.parent, grp.ch, alloc.id);
@@ -235,16 +218,12 @@ local build_region_tree(t: RegionNodeTree, slice: [int]) -> AllocBNodeOut = if s
   leaves = build_leaf_level(t, slice);
   // Fold branch levels upward until a single root B-node remains.
   top = loop {
-    initial cur_t = leaves.tree;
-    initial cur_lvl = leaves.level;
-    while cur_lvl.len > 1;
-    up = build_branch_level(cur_t, cur_lvl);
-    cur_t' = up.tree;
-    cur_lvl' = up.level;
-    {
-      .tree = cur_t';
-      .level = cur_lvl';
-    }
+    initial .tree = leaves.tree;
+    initial .level = leaves.level;
+    while level.len > 1;
+    up = build_branch_level(tree, level);
+    tree' = up.tree;
+    level' = up.level;
   };
   root_pair = top.level[0] else #outOfBounds -> (btree_no_parent(), 0);
   (root_id, _) = root_pair;
@@ -322,7 +301,7 @@ region_node_tree_nth(t: RegionNodeTree, rid: int, pos: int) -> #some(int) | #non
       initial cur = root;
       initial rem = pos;
       initial done = false;
-      initial found = -1;
+      initial .found = -1;
       while !done;
       bnode = t.nodes[cur] else #outOfBounds -> bnode_empty();
       match bnode {
@@ -333,8 +312,8 @@ region_node_tree_nth(t: RegionNodeTree, rid: int, pos: int) -> #some(int) | #non
         #branch(children, counts) -> {
           // Locate the first child subtree spanning `rem`.
           step = loop j {
-            initial r = rem;
-            initial next_c = -1;
+            initial .r = rem;
+            initial .next_c = -1;
             while j < children.len && next_c < 0;
             c = get_int(counts, j, 0);
             if r < c {
@@ -342,10 +321,6 @@ region_node_tree_nth(t: RegionNodeTree, rid: int, pos: int) -> #some(int) | #non
             } else {
               r' = r - c;
             };
-            {
-              .r = r;
-              .next_c = next_c;
-            }
           };
           if step.next_c < 0 {
             done' = true;
@@ -355,9 +330,6 @@ region_node_tree_nth(t: RegionNodeTree, rid: int, pos: int) -> #some(int) | #non
           };
         },
       };
-      {
-        .found = found;
-      }
     };
     if st.found >= 0 then #some(st.found) else #none
   }

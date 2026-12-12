@@ -201,8 +201,8 @@ local parse_bracket_digests(tok: Utf8String, prefix: Utf8String, line_no: int) -
           #err(#textParse(line_no, "digest list exceeds MAX_KEY_DIGESTS"))
         } else {
           st = loop i {
-            initial out: [Digest] = [];
-            initial ok = true;
+            initial .out: [Digest] = [];
+            initial .ok = true;
             while i < items.len && ok;
             it = items[i] else #outOfBounds -> "";
             match parse_lower_digest(it) {
@@ -213,10 +213,6 @@ local parse_bracket_digests(tok: Utf8String, prefix: Utf8String, line_no: int) -
                 out' = out.push(d);
               },
             };
-            {
-              .out = out;
-              .ok = ok;
-            }
           };
           if st.ok { #ok(st.out) } else { #err(#textParse(line_no, "invalid lowercase digest in list")) }
         }
@@ -304,9 +300,9 @@ local parse_subject_lists(parts: [Utf8String], sdig: Digest, odig: Digest, kv: i
 local decode_text_tables(lines: [Utf8String], kv: int, exp_w: int, exp_s: int) -> #ok(ZedProofArtifact)
   | #err(ReplayError) {
   wst = loop i {
-    initial out: [WitnessBlock] = [];
-    initial ok = true;
-    initial err: ReplayError = #textParse(1, "");
+    initial .out: [WitnessBlock] = [];
+    initial .ok = true;
+    initial .err: ReplayError = #textParse(1, "");
     while i < exp_w && ok;
     ln = lines[1 + i] else #outOfBounds -> "";
     match parse_witness_line(2 + i, ln) {
@@ -318,17 +314,12 @@ local decode_text_tables(lines: [Utf8String], kv: int, exp_w: int, exp_s: int) -
         out' = out.push(wb);
       },
     };
-    {
-      .out = out;
-      .ok = ok;
-      .err = err;
-    }
   };
   if !wst.ok { #err(wst.err) } else {
     sst = loop i {
-      initial out: [ProofSubjectBinding] = [];
-      initial ok = true;
-      initial err: ReplayError = #textParse(1, "");
+      initial .out: [ProofSubjectBinding] = [];
+      initial .ok = true;
+      initial .err: ReplayError = #textParse(1, "");
       while i < exp_s && ok;
       ln = lines[1 + exp_w + i] else #outOfBounds -> "";
       match parse_subject_line(2 + exp_w + i, ln) {
@@ -340,11 +331,6 @@ local decode_text_tables(lines: [Utf8String], kv: int, exp_w: int, exp_s: int) -
           out' = out.push(sb);
         },
       };
-      {
-        .out = out;
-        .ok = ok;
-        .err = err;
-      }
     };
     if sst.ok { #ok(ZedProofArtifact(kernel_version: kv, subjects: sst.out, witnesses: wst.out)) } else {
       #err(sst.err)

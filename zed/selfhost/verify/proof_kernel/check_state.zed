@@ -127,8 +127,8 @@ local buckets_inc(buckets: Map(Utf8String, [HypEntry]), hyp: ProofExpr) -> Map(U
   empty: [HypEntry] = [];
   bucket = buckets.get(key) else #notFound -> empty;
   res = loop i {
-    initial out: [HypEntry] = [];
-    initial found = false;
+    initial .out: [HypEntry] = [];
+    initial .found = false;
     while i < bucket.len;
     e = bucket[i] else #outOfBounds -> HypEntry(expr: expr_bool(false), count: 0);
     if !found && expr_eq(e.expr, hyp) {
@@ -137,10 +137,6 @@ local buckets_inc(buckets: Map(Utf8String, [HypEntry]), hyp: ProofExpr) -> Map(U
     } else {
       out' = out.push(e);
     };
-    {
-      .out = out;
-      .found = found;
-    }
   };
   next_bucket = if res.found then res.out else res.out.push(HypEntry(expr: hyp, count: 1));
   buckets.set(key, next_bucket)
@@ -279,9 +275,9 @@ check_state_add_dep(st: CheckState, id: LawId) -> CheckState = st with {
 /// [HideHypsOut] containing updated state and hidden guards in ascending index order.
 check_state_remove_nonneg_hyps(st: CheckState, on: SymId) -> HideHypsOut {
   res = loop idx {
-    initial kept: [ProofExpr] = [];
-    initial removed: [HiddenHyp] = [];
-    initial buckets = st.hyp_buckets;
+    initial .kept: [ProofExpr] = [];
+    initial .removed: [HiddenHyp] = [];
+    initial .buckets = st.hyp_buckets;
     while idx < st.hyps.len;
     h = st.hyps[idx] else #outOfBounds -> expr_bool(false);
     if is_nonneg_guard(h, on) {
@@ -290,11 +286,6 @@ check_state_remove_nonneg_hyps(st: CheckState, on: SymId) -> HideHypsOut {
     } else {
       kept' = kept.push(h);
     };
-    {
-      .kept = kept;
-      .removed = removed;
-      .buckets = buckets;
-    }
   };
   next_st = CheckState(
     ctx: st.ctx,
@@ -319,32 +310,23 @@ check_state_remove_nonneg_hyps(st: CheckState, on: SymId) -> HideHypsOut {
 /// Updated [CheckState] with hidden guards restored in place.
 check_state_restore_hidden(st: CheckState, hidden: [HiddenHyp]) -> CheckState {
   merged_res = loop hi {
-    initial merged: [ProofExpr] = [];
-    initial ki = 0;
-    initial buckets = st.hyp_buckets;
+    initial .merged: [ProofExpr] = [];
+    initial .ki = 0;
+    initial .buckets = st.hyp_buckets;
     while hi < hidden.len;
     entry = hidden[hi] else #outOfBounds -> HiddenHyp(index: 0, hyp: expr_bool(false));
     // Emit kept hypotheses up to `entry.index`, then re-insert `entry.hyp`.
     fill = loop {
-      initial m = merged;
-      initial k = ki;
+      initial .m = merged;
+      initial .k = ki;
       while m.len < entry.index && k < st.hyps.len;
       h = st.hyps[k] else #outOfBounds -> expr_bool(false);
       m' = m.push(h);
       k' = k + 1;
-      {
-        .m = m;
-        .k = k;
-      }
     };
     merged' = fill.m.push(entry.hyp);
     ki' = fill.k;
     buckets' = buckets_inc(buckets, entry.hyp);
-    {
-      .merged = merged;
-      .ki = ki;
-      .buckets = buckets;
-    }
   };
   // Append any remaining kept hypotheses after the final hidden slot.
   final_hyps = loop {

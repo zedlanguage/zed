@@ -110,14 +110,14 @@ local visit_live_nodes(
 ) {
   (nr0, nn0, nv0) = ids0;
   loop j {
-    initial rmap = rmap0;
-    initial nmap = nmap0;
-    initial vm = vm0;
-    initial nr = nr0;
-    initial nn = nn0;
-    initial nv = nv0;
-    initial q = q0;
-    initial nok = true;
+    initial .rmap = rmap0;
+    initial .nmap = nmap0;
+    initial .vm = vm0;
+    initial .nr = nr0;
+    initial .nn = nn0;
+    initial .nv = nv0;
+    initial .q = q0;
+    initial .nok = true;
     while j < live_nodes.len && nok;
     nid = live_nodes[j] else #outOfBounds -> -1;
     if nid < 0 || nid >= m.nodes.len {
@@ -141,16 +141,6 @@ local visit_live_nodes(
         q' = enq.queue;
       };
     };
-    {
-      .rmap = rmap;
-      .nmap = nmap;
-      .vm = vm;
-      .nr = nr;
-      .nn = nn;
-      .nv = nv;
-      .q = q;
-      .nok = nok;
-    }
   }
 }
 
@@ -169,16 +159,16 @@ local visit_live_nodes(
 local discover_func_bfs(m: ZirModule, node_tree: RegionNodeTree, body_rid: int) {
   rm0: Map(int, int) = Map();
   loop {
-    initial region_map = rm0.set(body_rid, 0);
-    initial node_map: Map(int, int) = Map();
-    initial value_map: Map(int, int) = Map();
-    initial order: [ExtractedRegionEntry] = [];
+    initial .region_map = rm0.set(body_rid, 0);
+    initial .node_map: Map(int, int) = Map();
+    initial .value_map: Map(int, int) = Map();
+    initial .order: [ExtractedRegionEntry] = [];
     initial queue = [body_rid];
     initial head = 0;
     initial next_r = 1;
     initial next_n = 0;
     initial next_v = 0;
-    initial ok = true;
+    initial .ok = true;
     while head < queue.len && ok;
     rid = queue[head] else #outOfBounds -> -1;
     head' = head + 1;
@@ -213,13 +203,6 @@ local discover_func_bfs(m: ZirModule, node_tree: RegionNodeTree, body_rid: int) 
         order' = order.push(ExtractedRegionEntry(old_rid: rid, new_rid:, live_nodes:));
       };
     };
-    {
-      .ok = ok;
-      .region_map = region_map;
-      .node_map = node_map;
-      .value_map = value_map;
-      .order = order;
-    }
   }
 }
 

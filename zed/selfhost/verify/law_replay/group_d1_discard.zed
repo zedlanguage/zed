@@ -168,8 +168,8 @@ local filter_static_map(
     // Evaluate each `(k, v)` pair in order, aborting cleanly if any target is non-constant.
     res = loop {
       initial j = 0;
-      initial ok = true;
-      initial kept: [int] = [];
+      initial .ok = true;
+      initial .kept: [int] = [];
       while j + 1 < fam_in.len && ok;
       k_vid = fam_in[j] else #outOfBounds -> -1;
       v_vid = fam_in[j + 1] else #outOfBounds -> -1;
@@ -187,10 +187,6 @@ local filter_static_map(
         },
       };
       j' = j + 2;
-      {
-        .ok = ok;
-        .kept = kept;
-      }
     };
     if !res.ok { #none } else {
       em = replay_batch_emit_prim(st.batch, m, site, #mapMake, res.kept, out_fact);
@@ -237,10 +233,10 @@ local filter_static_seq(
       },
     };
     {
-      .ok = ok;
+      .ok = ok';
       .b = cur_b';
       .m = cur_m';
-      .kept = kept;
+      .kept = kept';
     }
   };
   if !res.ok { #none } else {

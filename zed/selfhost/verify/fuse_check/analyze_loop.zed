@@ -124,7 +124,7 @@ find_sole_theta_in_region(m: ZirModule, reg: Region) -> #some(SoleTheta) | #none
       };
     };
     {
-      .ok = ok;
+      .ok = ok';
       .nid = found_nid';
       .body = found_body';
     }
@@ -283,9 +283,9 @@ match_source_read(
         if kind_tag == 0 || !value_is_loop_invariant(m, idx, body, src) { #none } else {
           is_range = kind_tag == 2;
           scan = loop ni {
-            initial ok = true;
-            initial gnid = -1;
-            initial eval = -1;
+            initial .ok = true;
+            initial .gnid = -1;
+            initial .eval = -1;
             while ni < reg.nodes.len && ok;
             nid = get_int(reg.nodes, ni, -1);
             if nid >= 0 && nid < m.nodes.len {
@@ -311,11 +311,6 @@ match_source_read(
                 };
               };
             };
-            {
-              .ok = ok;
-              .gnid = gnid;
-              .eval = eval;
-            }
           };
           if scan.ok && scan.gnid >= 0 {
             #some(

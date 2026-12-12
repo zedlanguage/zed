@@ -72,8 +72,8 @@ local splice_insertions(m: ZirModule, insertions: [InsertBefore]) -> ZirModule =
 } else {
   // Group inserted helpers by anchor `NodeId` and count insertions per region.
   indexed = loop i {
-    initial by_anchor: Map(int, [int]) = Map();
-    initial reg_cnt = fill_ints(m.regions.len, 0);
+    initial .by_anchor: Map(int, [int]) = Map();
+    initial .reg_cnt = fill_ints(m.regions.len, 0);
     while i < insertions.len;
     ins = insertions[i] else #outOfBounds -> InsertBefore(region: -1, anchor: -1, helper: -1);
     if ins.anchor >= 0 && ins.region >= 0 && ins.region < reg_cnt.len {
@@ -81,10 +81,6 @@ local splice_insertions(m: ZirModule, insertions: [InsertBefore]) -> ZirModule =
       by_anchor' = by_anchor.set(ins.anchor, prev.push(ins.helper));
       reg_cnt' = set_int(reg_cnt, ins.region, get_int(reg_cnt, ins.region, 0) + 1);
     };
-    {
-      .by_anchor = by_anchor;
-      .reg_cnt = reg_cnt;
-    }
   };
   regs1 = loop rid {
     initial regs = m.regions;
@@ -129,8 +125,8 @@ flatten_substitutions(subst: [int]) -> [int] {
       } else {
         // Walk until root (`< 0`), an already-done slot, self-loop, or length cap.
         walk = loop {
-          initial cur = first;
-          initial trail = [start];
+          initial .cur = first;
+          initial .trail = [start];
           initial stop = false;
           while !stop;
           nxt = get_int(fs.subst, cur, -1);
@@ -143,10 +139,6 @@ flatten_substitutions(subst: [int]) -> [int] {
             trail' = trail.push(cur);
             cur' = nxt;
           };
-          {
-            .cur = cur;
-            .trail = trail;
-          }
         };
         fs' = loop ti {
           initial sub = fs.subst;
@@ -201,16 +193,12 @@ local visit_region_contents(m: ZirModule, batch: EditBatch, rid: int, st0: Reach
   reg = m.regions[rid] else #outOfBounds -> region_empty();
   // Map region entry parameters first to match `allocate_skeleton_arenas` order.
   after_params = loop pi {
-    initial vm = st0.value_map;
-    initial nv = st0.next_v;
+    initial .vm = st0.value_map;
+    initial .nv = st0.next_v;
     while pi < reg.params.len;
     p = get_int(reg.params, pi, -1);
     vm' = set_int(vm, p, nv);
     nv' = nv + 1;
-    {
-      .vm = vm;
-      .nv = nv;
-    }
   };
   st_p = ReachState(
     region_map: st0.region_map,
@@ -230,16 +218,12 @@ local visit_region_contents(m: ZirModule, batch: EditBatch, rid: int, st0: Reach
       nm1 = set_int(st.node_map, nid, st.next_n);
       outs = node_outs(m, nid);
       after_outs = loop oi {
-        initial vm = st.value_map;
-        initial nv = st.next_v;
+        initial .vm = st.value_map;
+        initial .nv = st.next_v;
         while oi < outs.len;
         ov = get_int(outs, oi, -1);
         vm' = set_int(vm, ov, nv);
         nv' = nv + 1;
-        {
-          .vm = vm;
-          .nv = nv;
-        }
       };
       st1 = ReachState(
         region_map: st.region_map,

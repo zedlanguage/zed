@@ -374,10 +374,10 @@ local step_control_work(st: CheckState, item: Work, rest: [Work]) -> RuleStateWo
 /// `#ok(Theorem)` when every check succeeds, or `#err(ProofError)` on the first failure.
 verify_proof(ctx: LawContext, goal: ProofExpr, term: ProofTerm) -> #ok(Theorem) | #err(ProofError) {
   res = loop {
-    initial st = check_state_new(ctx);
+    initial .st = check_state_new(ctx);
     initial work: [Work] = [#verify(VerifyWork(goal:, term:))];
-    initial ok = true;
-    initial err: ProofError = #emptyAssumeReason;
+    initial .ok = true;
+    initial .err: ProofError = #emptyAssumeReason;
     while work.len > 0 && ok;
     match work.pop() {
       #empty -> {
@@ -402,11 +402,6 @@ verify_proof(ctx: LawContext, goal: ProofExpr, term: ProofTerm) -> #ok(Theorem) 
         },
       },
     };
-    {
-      .ok = ok;
-      .err = err;
-      .st = st;
-    }
   };
   if !res.ok { #err(res.err) } else {
     sorted_raws = sort_ints(res.st.law_deps.keys);

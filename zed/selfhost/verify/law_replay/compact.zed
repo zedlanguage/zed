@@ -32,8 +32,8 @@ flatten_substitutions(subst: Map(int, int)) -> Map(int, int) {
     if !done.contains(start) {
       // A completed suffix needs only one lookup. The length bound also terminates cyclic input.
       walk = loop {
-        initial cur = flat.get(start) else #notFound -> start;
-        initial trail = [start];
+        initial .cur = flat.get(start) else #notFound -> start;
+        initial .trail = [start];
         initial stop = false;
         while !stop;
         match flat.get(cur) {
@@ -50,23 +50,15 @@ flatten_substitutions(subst: Map(int, int)) -> Map(int, int) {
             cur' = next;
           },
         };
-        {
-          .cur = cur;
-          .trail = trail;
-        }
       };
       // Store the common representative once for each predecessor visited on this walk.
       update = loop j {
-        initial table = flat;
-        initial seen = done;
+        initial .table = flat;
+        initial .seen = done;
         while j < walk.trail.len;
         key = walk.trail[j] else #outOfBounds -> start;
         table' = table.set(key, walk.cur);
         seen' = seen.set(key, true);
-        {
-          .table = table;
-          .seen = seen;
-        }
       };
       flat' = update.table;
       done' = update.seen;

@@ -274,8 +274,8 @@ classify_merger_order(
   reg = m.regions[body] else #outOfBounds -> region_empty();
   cnt = min(acc_params.len, min(acc_inits.len, acc_nexts.len));
   res = loop i {
-    initial ok = true;
-    initial needs_float = false;
+    initial .ok = true;
+    initial .needs_float = false;
     while i < cnt && ok;
     cls = classify_one_merger_slot(
       m,
@@ -291,10 +291,6 @@ classify_merger_order(
     } else if cls == 2 {
       needs_float' = true;
     };
-    {
-      .ok = ok;
-      .needs_float = needs_float;
-    }
   };
   if !res.ok { #orderSensitive } else if res.needs_float { #floatRelaxedOnly } else { #exactOrderIndependent }
 };

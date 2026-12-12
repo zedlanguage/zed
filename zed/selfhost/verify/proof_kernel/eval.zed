@@ -276,9 +276,9 @@ eval_expr(expr: ProofExpr, initial_env: Map(int, ProofVal)) -> #ok(ProofVal) | #
     initial env = initial_env;
     initial undo: [ShadowUndo] = [];
     initial tasks: [EvalTask] = [#eval(expr)];
-    initial vals: [ProofVal] = [];
-    initial ok = true;
-    initial err: ProofError = eval_err("internal evaluation error");
+    initial .vals: [ProofVal] = [];
+    initial .ok = true;
+    initial .err: ProofError = eval_err("internal evaluation error");
     while tasks.len > 0 && ok;
     match tasks.pop() {
       #empty -> {
@@ -309,11 +309,6 @@ eval_expr(expr: ProofExpr, initial_env: Map(int, ProofVal)) -> #ok(ProofVal) | #
         },
       },
     };
-    {
-      .ok = ok;
-      .err = err;
-      .vals = vals;
-    }
   };
   if !res.ok { #err(res.err) } else {
     (_r, top) = pop_eval_val(res.vals);

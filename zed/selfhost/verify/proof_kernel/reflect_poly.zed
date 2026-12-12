@@ -79,8 +79,8 @@ local mul_monomials(a: [MonoPow], b: [MonoPow]) -> #some([MonoPow]) | #none {
   res = loop {
     initial i = 0;
     initial j = 0;
-    initial out: [MonoPow] = [];
-    initial ok = true;
+    initial .out: [MonoPow] = [];
+    initial .ok = true;
     while (i < a.len || j < b.len) && ok;
     has_a = i < a.len;
     has_b = j < b.len;
@@ -102,10 +102,6 @@ local mul_monomials(a: [MonoPow], b: [MonoPow]) -> #some([MonoPow]) | #none {
       out' = out.push(pb);
       j' = j + 1;
     };
-    {
-      .ok = ok;
-      .out = out;
-    }
   };
   if res.ok then #some(res.out) else #none
 }
@@ -164,8 +160,8 @@ local poly_add(a: SparsePoly, b: SparsePoly, subtract: bool) -> #some(SparsePoly
   res = loop {
     initial i = 0;
     initial j = 0;
-    initial out: [PolyTerm] = [];
-    initial ok = true;
+    initial .out: [PolyTerm] = [];
+    initial .ok = true;
     while (i < a.terms.len || j < b.terms.len) && ok;
     has_a = i < a.terms.len;
     has_b = j < b.terms.len;
@@ -200,10 +196,6 @@ local poly_add(a: SparsePoly, b: SparsePoly, subtract: bool) -> #some(SparsePoly
         j' = j + 1;
       };
     };
-    {
-      .ok = ok;
-      .out = out;
-    }
   };
   if res.ok then #some(SparsePoly(terms: res.out)) else #none
 }
@@ -218,8 +210,8 @@ local poly_add(a: SparsePoly, b: SparsePoly, subtract: bool) -> #some(SparsePoly
 /// `#some(SparsePoly)` or `#none` on exponent overflow or monomial blowup.
 local poly_mul(a: SparsePoly, b: SparsePoly) -> #some(SparsePoly) | #none {
   res = loop i {
-    initial acc = SparsePoly(terms: []);
-    initial ok = true;
+    initial .acc = SparsePoly(terms: []);
+    initial .ok = true;
     while i < a.terms.len && ok;
     ta = a.terms[i] else #outOfBounds -> PolyTerm(mono: [], coeff: 0);
     inner = loop j {
@@ -245,7 +237,7 @@ local poly_mul(a: SparsePoly, b: SparsePoly) -> #some(SparsePoly) | #none {
       };
       {
         .ok = j_ok';
-        .cur = cur;
+        .cur = cur';
       }
     };
     if !inner.ok {
@@ -253,10 +245,6 @@ local poly_mul(a: SparsePoly, b: SparsePoly) -> #some(SparsePoly) | #none {
     } else {
       acc' = inner.cur;
     };
-    {
-      .ok = ok;
-      .acc = acc;
-    }
   };
   if res.ok then #some(res.acc) else #none
 }
@@ -350,8 +338,8 @@ local visit_poly_node(node: ProofExpr, tasks: [PolyTask], vals: [SparsePoly]) ->
 local normalize_poly(expr: ProofExpr) -> #some(SparsePoly) | #none {
   res = loop {
     initial tasks: [PolyTask] = [#visit(expr)];
-    initial vals: [SparsePoly] = [];
-    initial ok = true;
+    initial .vals: [SparsePoly] = [];
+    initial .ok = true;
     while tasks.len > 0 && ok;
     match tasks.pop() {
       #empty -> {
@@ -410,10 +398,6 @@ local normalize_poly(expr: ProofExpr) -> #some(SparsePoly) | #none {
         },
       },
     };
-    {
-      .ok = ok;
-      .vals = vals;
-    }
   };
   if !res.ok { #none } else {
     (_r, top) = pop_poly_pair(res.vals);

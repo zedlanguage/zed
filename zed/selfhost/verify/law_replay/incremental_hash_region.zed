@@ -47,8 +47,8 @@ local tag_region() -> int = 32;
 local hash_region_params(h: Hasher, m: ZirModule, reg: Region, interner: StringInterner) -> #some(Hasher)
   | #none {
   pst = loop i {
-    initial cur = h;
-    initial ok = true;
+    initial .cur = h;
+    initial .ok = true;
     while i < reg.params.len && ok;
     p = reg.params[i] else #outOfBounds -> -1;
     // A parameter outside the edge-fact table fails closed.
@@ -65,10 +65,6 @@ local hash_region_params(h: Hasher, m: ZirModule, reg: Region, interner: StringI
         },
       };
     };
-    {
-      .cur = cur;
-      .ok = ok;
-    }
   };
   if pst.ok then #some(pst.cur) else #none
 }
@@ -85,8 +81,8 @@ local hash_region_params(h: Hasher, m: ZirModule, reg: Region, interner: StringI
 local hash_region_results(h: Hasher, results: [int], value_digests: [#some(Digest) | #none]) -> #some(Hasher)
   | #none {
   rst = loop i {
-    initial cur = h.write_u64(results.len);
-    initial ok = true;
+    initial .cur = h.write_u64(results.len);
+    initial .ok = true;
     while i < results.len && ok;
     rv = results[i] else #outOfBounds -> -1;
     // Every result must already have a cached digest.
@@ -98,10 +94,6 @@ local hash_region_results(h: Hasher, results: [int], value_digests: [#some(Diges
         ok' = false;
       },
     };
-    {
-      .cur = cur;
-      .ok = ok;
-    }
   };
   if rst.ok then #some(rst.cur) else #none
 }
@@ -117,8 +109,8 @@ local hash_region_results(h: Hasher, results: [int], value_digests: [#some(Diges
 local collect_effect_digests(effect_nodes: [int], node_digests: [#some(Digest) | #none]) -> #some([Digest])
   | #none {
   est = loop i {
-    initial eds: [Digest] = [];
-    initial ok = true;
+    initial .eds: [Digest] = [];
+    initial .ok = true;
     while i < effect_nodes.len && ok;
     enid = effect_nodes[i] else #outOfBounds -> -1;
     // Every order-sensitive node must already have a cached digest.
@@ -130,10 +122,6 @@ local collect_effect_digests(effect_nodes: [int], node_digests: [#some(Digest) |
         ok' = false;
       },
     };
-    {
-      .eds = eds;
-      .ok = ok;
-    }
   };
   if est.ok then #some(est.eds) else #none
 }

@@ -175,9 +175,9 @@ local check_point(
 ) -> #ok | #err(ProofError) {
   // Evaluate all hypotheses first; any `false` hypothesis vacuously discharges this point.
   hyp_res = loop i {
-    initial active = true;
-    initial ok = true;
-    initial err: ProofError = #evalFailed("hypothesis did not evaluate to bool");
+    initial .active = true;
+    initial .ok = true;
+    initial .err: ProofError = #evalFailed("hypothesis did not evaluate to bool");
     while i < hyps.len && active && ok;
     h = hyps[i] else #outOfBounds -> expr_bool(false);
     match eval_expr(h, env) {
@@ -195,11 +195,6 @@ local check_point(
         },
       },
     };
-    {
-      .active = active;
-      .ok = ok;
-      .err = err;
-    }
   };
   if !hyp_res.ok { #err(hyp_res.err) } else if !hyp_res.active { #ok } else {
     match eval_expr(goal, env) {
@@ -261,11 +256,11 @@ local collect_domains(domains: [EvalBinding], limit: int) -> #ok(
 )
   | #err(ProofError) {
   res = loop i {
-    initial seen: Map(int, bool) = Map();
-    initial dvals: [DomainVals] = [];
-    initial total = 1;
-    initial ok = true;
-    initial err: ProofError = #evalFailed("domain check");
+    initial .seen: Map(int, bool) = Map();
+    initial .dvals: [DomainVals] = [];
+    initial .total = 1;
+    initial .ok = true;
+    initial .err: ProofError = #evalFailed("domain check");
     while i < domains.len && ok;
     b = domains[i] else #outOfBounds -> EvalBinding(var: SymId(raw: 0), domain: #bool);
     if seen.contains(b.var.raw) {
@@ -291,13 +286,6 @@ local collect_domains(domains: [EvalBinding], limit: int) -> #ok(
         },
       };
     };
-    {
-      .ok = ok;
-      .err = err;
-      .seen = seen;
-      .dvals = dvals;
-      .total = total;
-    }
   };
   if !res.ok { #err(res.err) } else if limit <= 0 {
     #err(#evalDomainTooLarge(EvalTooLargeErr(points: res.total, limit:)))
@@ -332,8 +320,8 @@ eval_exhaustive(domains: [EvalBinding], max_points: int, hyps: [ProofExpr], goal
     #ok(collected) -> {
       // Verify every declared domain is justified by active hypotheses.
       just = loop i {
-        initial ok = true;
-        initial err: ProofError = #evalFailed("unjustified");
+        initial .ok = true;
+        initial .err: ProofError = #evalFailed("unjustified");
         while i < domains.len && ok;
         b = domains[i] else #outOfBounds -> EvalBinding(var: SymId(raw: 0), domain: #bool);
         dv = collected.domain_vals[i] else #outOfBounds -> empty_domain_vals();
@@ -346,10 +334,6 @@ eval_exhaustive(domains: [EvalBinding], max_points: int, hyps: [ProofExpr], goal
             },
           };
         };
-        {
-          .ok = ok;
-          .err = err;
-        }
       };
       if !just.ok { #err(just.err) } else {
         match ensure_all_vars_bound(goal, hyps, collected.seen_vars) {
@@ -359,8 +343,8 @@ eval_exhaustive(domains: [EvalBinding], max_points: int, hyps: [ProofExpr], goal
             run = loop {
               initial indices = fill_ints(collected.domain_vals.len, 0);
               initial more = true;
-              initial ok = true;
-              initial err: ProofError = #evalFailed("eval loop");
+              initial .ok = true;
+              initial .err: ProofError = #evalFailed("eval loop");
               while more && ok;
               env = loop slot {
                 initial m: Map(int, ProofVal) = Map();
@@ -382,10 +366,6 @@ eval_exhaustive(domains: [EvalBinding], max_points: int, hyps: [ProofExpr], goal
                   more' = step.has_next;
                 },
               };
-              {
-                .ok = ok;
-                .err = err;
-              }
             };
             if run.ok then #ok else #err(run.err)
           },

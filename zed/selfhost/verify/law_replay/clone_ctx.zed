@@ -352,17 +352,13 @@ drain_clone_worklist(ctx: CloneCtx) -> CloneCtx = loop {
         c0.module.regions[item.src_rid] else #outOfBounds -> default_region()
       } else { default_region() };
       nst = loop i {
-        initial c = c0;
-        initial vm = item.val_map;
+        initial .c = c0;
+        initial .vm = item.val_map;
         while i < s_reg.nodes.len;
         s_nid = s_reg.nodes[i] else #outOfBounds -> -1;
         step = clone_node(c, s_nid, item.dst_rid, #none, vm);
         c' = step.ctx;
         vm' = step.val_map;
-        {
-          .c = c;
-          .vm = vm;
-        }
       };
       d_results = loop i {
         initial acc: [int] = [];

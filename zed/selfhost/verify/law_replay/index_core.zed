@@ -186,7 +186,7 @@ local index_keypaths(val_len: int, keypaths: [ValueKeyPath], counts: [int]) = lo
   };
   ucs' = uc2;
   {
-    .by_val = by_val;
+    .by_val = by_val';
     .counts = ucs';
   }
 };
@@ -199,8 +199,8 @@ local index_keypaths(val_len: int, keypaths: [ValueKeyPath], counts: [int]) = lo
 /// ## Returns
 /// Record carrying `.vp` (`value_producer`) and `.vc` (`value_const`).
 local build_producer_tables(m: ZirModule) = loop vid {
-  initial vp = fill_ints(m.values.len, -1);
-  initial vc = fill_ints(m.values.len, -1);
+  initial .vp = fill_ints(m.values.len, -1);
+  initial .vc = fill_ints(m.values.len, -1);
   while vid < m.values.len;
   vd = m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
   nid = match vd.origin { #nodeOutput(n_id, _) -> n_id, #regionParam(_, _) -> -1 };
@@ -214,10 +214,6 @@ local build_producer_tables(m: ZirModule) = loop vid {
       };
     };
   };
-  {
-    .vp = vp;
-    .vc = vc;
-  }
 };
 
 /// Scans all regions of [m] to accumulate `use_counts` and `region_parent` in $O(V + E)$.
@@ -228,13 +224,13 @@ local build_producer_tables(m: ZirModule) = loop vid {
 /// ## Returns
 /// Record carrying `.uc` (`use_counts`) and `.rp` (`region_parent`).
 local scan_region_uses(m: ZirModule) = loop rid {
-  initial uc = fill_ints(m.values.len, 0);
-  initial rp = fill_ints(m.regions.len, -1);
+  initial .uc = fill_ints(m.values.len, 0);
+  initial .rp = fill_ints(m.regions.len, -1);
   while rid < m.regions.len;
   reg = m.regions[rid] else #outOfBounds -> default_region();
   nst = loop j {
-    initial u0 = uc;
-    initial p0 = rp;
+    initial .u0 = uc;
+    initial .p0 = rp;
     while j < reg.nodes.len;
     nid = reg.nodes[j] else #outOfBounds -> -1;
     n = m.nodes[nid] else #outOfBounds -> default_node();
@@ -261,10 +257,6 @@ local scan_region_uses(m: ZirModule) = loop rid {
         uu'
       };
     };
-    {
-      .u0 = u0;
-      .p0 = p0;
-    }
   };
   uc' = loop k {
     initial uu = nst.u0;
@@ -273,10 +265,6 @@ local scan_region_uses(m: ZirModule) = loop rid {
     uu'
   };
   rp' = nst.p0;
-  {
-    .uc = uc;
-    .rp = rp;
-  }
 };
 
 /// Builds the structural tables of [ReplayIndex] in $O(V + E)$ time (with empty `purity`).

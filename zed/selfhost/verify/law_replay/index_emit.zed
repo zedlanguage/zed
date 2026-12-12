@@ -92,10 +92,10 @@ replay_batch_emit_node(
   out_start = vp1.len;
   // Allocate one ValueDef + EdgeFact + value_pool slot per output edge.
   ost = loop i {
-    initial vals = m.values;
-    initial facts = m.edge_facts;
-    initial vp = vp1;
-    initial outs: [int] = [];
+    initial .vals = m.values;
+    initial .facts = m.edge_facts;
+    initial .vp = vp1;
+    initial .outs: [int] = [];
     while i < out_facts.len;
     ef = out_facts[i] else #outOfBounds -> edge_fact_unknown();
     vid = vals.len;
@@ -103,12 +103,6 @@ replay_batch_emit_node(
     facts' = facts.push(ef);
     vp' = vp.push(vid);
     outs' = outs.push(vid);
-    {
-      .vals = vals;
-      .facts = facts;
-      .vp = vp;
-      .outs = outs;
-    }
   };
   out_span = IdSpan(start: out_start, len: ost.outs.len);
   new_node = Node(region: site.region, kind:, inputs: in_span, outputs: out_span);
@@ -232,20 +226,15 @@ replay_batch_create_region(
 ) -> CreateRegionOut {
   rid = m.regions.len;
   pst = loop i {
-    initial vals = m.values;
-    initial facts = m.edge_facts;
-    initial params: [int] = [];
+    initial .vals = m.values;
+    initial .facts = m.edge_facts;
+    initial .params: [int] = [];
     while i < param_facts.len;
     ef = param_facts[i] else #outOfBounds -> edge_fact_unknown();
     vid = vals.len;
     vals' = vals.push(ValueDef(region: rid, origin: #regionParam(rid, i), name: #none));
     facts' = facts.push(ef);
     params' = params.push(vid);
-    {
-      .vals = vals;
-      .facts = facts;
-      .params = params;
-    }
   };
   reg = Region(kind:, params: pst.params, nodes: [], results: []);
   next_m = m with { regions = m.regions.push(reg), values = pst.vals, edge_facts = pst.facts };

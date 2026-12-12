@@ -47,8 +47,8 @@ sort_dedup_digests(digests: [Digest]) -> [Digest] = loop i {
   while i < digests.len;
   d = digests[i] else #outOfBounds -> digest_zero();
   ins = loop j {
-    initial acc: [Digest] = [];
-    initial done = false;
+    initial .acc: [Digest] = [];
+    initial .done = false;
     while j < sorted.len;
     cur = sorted[j] else #outOfBounds -> digest_zero();
     cmp = digest_cmp(d, cur);
@@ -61,10 +61,6 @@ sort_dedup_digests(digests: [Digest]) -> [Digest] = loop i {
     } else {
       acc' = acc.push(cur);
     };
-    {
-      .acc = acc;
-      .done = done;
-    }
   };
   sorted' = if ins.done then ins.acc else ins.acc.push(d);
   sorted'
@@ -189,9 +185,9 @@ local insert_subject_sorted(subjects: [ProofSubjectBinding], item: ProofSubjectB
 )
   | #err(ReplayError) {
   res = loop i {
-    initial out: [ProofSubjectBinding] = [];
-    initial inserted = false;
-    initial dup = false;
+    initial .out: [ProofSubjectBinding] = [];
+    initial .inserted = false;
+    initial .dup = false;
     while i < subjects.len && !dup;
     cur = subjects[i] else #outOfBounds -> empty_subject_binding();
     cmp = digest_cmp(item.subject_digest, cur.subject_digest);
@@ -203,11 +199,6 @@ local insert_subject_sorted(subjects: [ProofSubjectBinding], item: ProofSubjectB
     } else {
       out' = out.push(cur);
     };
-    {
-      .out = out;
-      .inserted = inserted;
-      .dup = dup;
-    }
   };
   if res.dup { #err(#duplicateSubject(item.subject_digest)) } else if res.inserted { #ok(res.out) } else {
     #ok(res.out.push(item))
@@ -224,8 +215,8 @@ local insert_subject_sorted(subjects: [ProofSubjectBinding], item: ProofSubjectB
 /// Updated sorted deduplicated witness array.
 local insert_witness_dedup(witnesses: [WitnessBlock], blk: WitnessBlock) -> [WitnessBlock] {
   res = loop i {
-    initial out: [WitnessBlock] = [];
-    initial done = false;
+    initial .out: [WitnessBlock] = [];
+    initial .done = false;
     while i < witnesses.len;
     cur = witnesses[i] else #outOfBounds -> empty_witness_block();
     cmp = digest_cmp(blk.witness_digest, cur.witness_digest);
@@ -238,10 +229,6 @@ local insert_witness_dedup(witnesses: [WitnessBlock], blk: WitnessBlock) -> [Wit
     } else {
       out' = out.push(cur);
     };
-    {
-      .out = out;
-      .done = done;
-    }
   };
   if res.done then res.out else res.out.push(blk)
 }
@@ -263,10 +250,10 @@ proof_artifact_build(kernel_version: int, entries: [(Digest, ProofCacheKey, Witn
 )
   | #err(ReplayError) {
   st = loop i {
-    initial subjects: [ProofSubjectBinding] = [];
-    initial witnesses: [WitnessBlock] = [];
-    initial ok = true;
-    initial err: ReplayError = #unsortedSubjects(0);
+    initial .subjects: [ProofSubjectBinding] = [];
+    initial .witnesses: [WitnessBlock] = [];
+    initial .ok = true;
+    initial .err: ReplayError = #unsortedSubjects(0);
     while i < entries.len && ok;
     triple = entries[i]
       else #outOfBounds -> (digest_zero(), empty_subject_binding().cache_key, empty_witness_block());
@@ -287,12 +274,6 @@ proof_artifact_build(kernel_version: int, entries: [(Digest, ProofCacheKey, Witn
         },
       };
     };
-    {
-      .subjects = subjects;
-      .witnesses = witnesses;
-      .ok = ok;
-      .err = err;
-    }
   };
   if st.ok { #ok(ZedProofArtifact(kernel_version:, subjects: st.subjects, witnesses: st.witnesses)) } else {
     #err(st.err)

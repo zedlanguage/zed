@@ -54,8 +54,8 @@ local copy_keypath(
       };
       if !src_st.ok { acc } else {
         steps_st = loop i {
-          initial out: [KeyStep] = [];
-          initial ok = true;
+          initial .out: [KeyStep] = [];
+          initial .ok = true;
           while i < kp.keypath.steps.len && ok;
           st = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
           match st {
@@ -71,10 +71,6 @@ local copy_keypath(
               out' = out.push(other);
             },
           };
-          {
-            .out = out;
-            .ok = ok;
-          }
         };
         if steps_st.ok {
           acc.push(

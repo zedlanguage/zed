@@ -254,7 +254,7 @@ local synth_key_only_pred_body(
     {
       .b = cur_b';
       .m = cur_m';
-      .caps = caps;
+      .caps = caps';
     }
   };
   (side_k, side_v) = match side_ty {

@@ -218,11 +218,11 @@ local apply_expr_build(frame: ExprFrame, exprs: [ProofExpr]) -> [ProofExpr] = ma
 /// `#ok(ReadExpr)` or `#err(CertError)`.
 read_expr(r: Reader) -> #ok(ReadExpr) | #err(CertError) {
   res = loop {
-    initial cur = r;
+    initial .cur = r;
     initial frames: [ExprFrame] = [#read];
-    initial exprs: [ProofExpr] = [];
-    initial ok = true;
-    initial err: CertError = #badMagic;
+    initial .exprs: [ProofExpr] = [];
+    initial .ok = true;
+    initial .err: CertError = #badMagic;
     while frames.len > 0 && ok;
     match frames.pop() {
       #empty -> {
@@ -247,12 +247,6 @@ read_expr(r: Reader) -> #ok(ReadExpr) | #err(CertError) {
         },
       },
     };
-    {
-      .ok = ok;
-      .err = err;
-      .cur = cur;
-      .exprs = exprs;
-    }
   };
   if !res.ok { #err(res.err) } else {
     (_r, top) = pop_dec_expr(res.exprs);

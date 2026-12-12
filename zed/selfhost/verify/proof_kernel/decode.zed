@@ -99,10 +99,10 @@ local read_chain_head(r: Reader, frames: [TermFrame]) -> #ok({ reader: Reader, f
         #err(e) -> #err(e),
         #ok(cc) -> {
           c_res = loop i {
-            initial cur = cc.reader;
-            initial claims: [ProofExpr] = [];
-            initial ok = true;
-            initial err: CertError = #badMagic;
+            initial .cur = cc.reader;
+            initial .claims: [ProofExpr] = [];
+            initial .ok = true;
+            initial .err: CertError = #badMagic;
             while i < cc.val && ok;
             match read_expr(cur) {
               #err(e) -> {
@@ -114,12 +114,6 @@ local read_chain_head(r: Reader, frames: [TermFrame]) -> #ok({ reader: Reader, f
                 claims' = claims.push(re.expr);
               },
             };
-            {
-              .ok = ok;
-              .err = err;
-              .cur = cur;
-              .claims = claims;
-            }
           };
           if !c_res.ok { #err(c_res.err) } else {
             match reader_count(c_res.cur) {
@@ -365,12 +359,12 @@ local apply_term_build(frame: TermFrame, terms: [ProofTerm], arm_vals: [ProofVal
 /// `#ok(ReadTerm)` or `#err(CertError)`.
 read_proof_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) {
   res = loop {
-    initial cur = r;
+    initial .cur = r;
     initial frames: [TermFrame] = [#readTerm];
-    initial terms: [ProofTerm] = [];
+    initial .terms: [ProofTerm] = [];
     initial arm_vals: [ProofVal] = [];
-    initial ok = true;
-    initial err: CertError = #badMagic;
+    initial .ok = true;
+    initial .err: CertError = #badMagic;
     while frames.len > 0 && ok;
     match frames.pop() {
       #empty -> {
@@ -417,12 +411,6 @@ read_proof_term(r: Reader) -> #ok(ReadTerm) | #err(CertError) {
         },
       },
     };
-    {
-      .ok = ok;
-      .err = err;
-      .cur = cur;
-      .terms = terms;
-    }
   };
   if !res.ok { #err(res.err) } else {
     match pop_term_checked(res.terms, res.cur.pos) {

@@ -402,8 +402,8 @@ find_multi_use_unique_values(m: ZirModule) -> [int] {
   v_len = m.values.len;
   // Build dense `AliasClass::Unique` mask and fast-exit when no unique edges exist.
   mask_pass = loop vid {
-    initial mask: [bool] = [];
-    initial any = false;
+    initial .mask: [bool] = [];
+    initial .any = false;
     while vid < v_len;
     is_u = if vid < m.edge_facts.len {
       ef = m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
@@ -413,10 +413,6 @@ find_multi_use_unique_values(m: ZirModule) -> [int] {
     if is_u {
       any' = true;
     };
-    {
-      .mask = mask;
-      .any = any;
-    }
   };
   if !mask_pass.any { [] } else {
     owners = build_region_owners(m);

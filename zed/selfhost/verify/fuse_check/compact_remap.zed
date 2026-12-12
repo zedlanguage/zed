@@ -225,8 +225,8 @@ local remap_one_keypath(batch: EditBatch, maps: CompactMaps, kp: ValueKeyPath) -
   (src_ok, new_src) = src_st;
   if new_val < 0 || !src_ok { #none } else {
     st = loop i {
-      initial steps: [KeyStep] = [];
-      initial valid = true;
+      initial .steps: [KeyStep] = [];
+      initial .valid = true;
       while i < kp.keypath.steps.len && valid;
       step = kp.keypath.steps[i] else #outOfBounds -> #rank(0);
       match step {
@@ -242,10 +242,6 @@ local remap_one_keypath(batch: EditBatch, maps: CompactMaps, kp: ValueKeyPath) -
           steps' = steps.push(other);
         },
       };
-      {
-        .steps = steps;
-        .valid = valid;
-      }
     };
     if st.valid {
       #some(
@@ -371,8 +367,8 @@ local copy_attached_plans_local(
 /// Output `ZirModule` with remapped `remaps` and `keypaths`.
 remap_metadata(m: ZirModule, batch: EditBatch, maps: CompactMaps, out: ZirModule) -> ZirModule {
   res = loop i {
-    initial seen = fill_bools(out.nodes.len, false);
-    initial remaps = out.remaps;
+    initial .seen = fill_bools(out.nodes.len, false);
+    initial .remaps = out.remaps;
     while i < m.remaps.len;
     info = m.remaps[i] else #outOfBounds -> remap_info_empty();
     new_nid = get_int(maps.node_map, info.node, -1);
@@ -380,10 +376,6 @@ remap_metadata(m: ZirModule, batch: EditBatch, maps: CompactMaps, out: ZirModule
       seen' = set_bool(seen, new_nid, true);
       remaps' = remaps.push(info with { node = new_nid });
     };
-    {
-      .seen = seen;
-      .remaps = remaps;
-    }
   };
   kps = loop i {
     initial acc = out.keypaths;

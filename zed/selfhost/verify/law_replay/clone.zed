@@ -79,8 +79,8 @@ inline_region_into(
     vm'
   };
   nst = loop i {
-    initial c = ctx0;
-    initial vm = vm0;
+    initial .c = ctx0;
+    initial .vm = vm0;
     while i < src_reg.nodes.len;
     s_nid = src_reg.nodes[i] else #outOfBounds -> -1;
     lp_idx = if s_nid >= 0 && s_nid < c.module.nodes.len {
@@ -97,10 +97,6 @@ inline_region_into(
       c' = step.ctx;
       vm' = step.val_map;
     };
-    {
-      .c = c;
-      .vm = vm;
-    }
   };
   drained = drain_clone_worklist(nst.c);
   results = loop i {
@@ -186,8 +182,8 @@ region_tree_uses_any_set(m: ZirModule, root: int, needles: Map(int, bool)) -> bo
         stack' = rest;
       } else {
         nst = loop i {
-          initial s = rest;
-          initial hit = false;
+          initial .s = rest;
+          initial .hit = false;
           while i < reg.nodes.len && !hit;
           nid = reg.nodes[i] else #outOfBounds -> -1;
           if any_in_map(node_inputs_arr(m, nid), needles) {
@@ -202,10 +198,6 @@ region_tree_uses_any_set(m: ZirModule, root: int, needles: Map(int, bool)) -> bo
               sk'
             };
           };
-          {
-            .s = s;
-            .hit = hit;
-          }
         };
         if nst.hit {
           found' = true;

@@ -261,8 +261,8 @@ local visit_affine_node(
 extract_affine(expr: ProofExpr, var_to_idx: Map(int, int)) -> #some(AffineForm) | #none {
   res = loop {
     initial tasks: [AffineTask] = [#visit(expr)];
-    initial vals: [AffineForm] = [];
-    initial ok = true;
+    initial .vals: [AffineForm] = [];
+    initial .ok = true;
     while tasks.len > 0 && ok;
     match tasks.pop() {
       #empty -> {
@@ -302,10 +302,6 @@ extract_affine(expr: ProofExpr, var_to_idx: Map(int, int)) -> #some(AffineForm) 
         },
       },
     };
-    {
-      .ok = ok;
-      .vals = vals;
-    }
   };
   if !res.ok { #none } else {
     (_r, top) = pop_affine_pair(res.vals);

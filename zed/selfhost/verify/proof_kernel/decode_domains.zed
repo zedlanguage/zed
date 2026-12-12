@@ -54,10 +54,10 @@ read_syms(r: Reader) -> #ok(ReadSyms) | #err(CertError) = match reader_count(r) 
   #err(e) -> #err(e),
   #ok(rc) -> {
     res = loop i {
-      initial cur = rc.reader;
-      initial out: [SymId] = [];
-      initial ok = true;
-      initial err: CertError = #badMagic;
+      initial .cur = rc.reader;
+      initial .out: [SymId] = [];
+      initial .ok = true;
+      initial .err: CertError = #badMagic;
       while i < rc.val && ok;
       match reader_u32v(cur) {
         #err(e) -> {
@@ -69,12 +69,6 @@ read_syms(r: Reader) -> #ok(ReadSyms) | #err(CertError) = match reader_count(r) 
           out' = out.push(SymId(raw: ri.val));
         },
       };
-      {
-        .ok = ok;
-        .err = err;
-        .cur = cur;
-        .out = out;
-      }
     };
     if res.ok then #ok(ReadSyms(reader: res.cur, syms: res.out)) else #err(res.err)
   },
@@ -104,10 +98,10 @@ read_eval_domain(r: Reader) -> #ok(ReadEvalDomain) | #err(CertError) {
         #err(e) -> #err(e),
         #ok(rc) -> {
           res = loop i {
-            initial cur = rc.reader;
-            initial vals: [ProofVal] = [];
-            initial ok = true;
-            initial err: CertError = #badMagic;
+            initial .cur = rc.reader;
+            initial .vals: [ProofVal] = [];
+            initial .ok = true;
+            initial .err: CertError = #badMagic;
             while i < rc.val && ok;
             match read_val(cur) {
               #err(e) -> {
@@ -119,12 +113,6 @@ read_eval_domain(r: Reader) -> #ok(ReadEvalDomain) | #err(CertError) {
                 vals' = vals.push(rv.val);
               },
             };
-            {
-              .ok = ok;
-              .err = err;
-              .cur = cur;
-              .vals = vals;
-            }
           };
           if res.ok { #ok(ReadEvalDomain(reader: res.cur, domain: #finiteVals(res.vals))) } else {
             #err(res.err)
@@ -231,10 +219,10 @@ read_path(r: Reader) -> #ok(ReadPath) | #err(CertError) = match reader_count(r) 
   #err(e) -> #err(e),
   #ok(rc) -> {
     res = loop i {
-      initial cur = rc.reader;
-      initial steps: [PathStep] = [];
-      initial ok = true;
-      initial err: CertError = #badMagic;
+      initial .cur = rc.reader;
+      initial .steps: [PathStep] = [];
+      initial .ok = true;
+      initial .err: CertError = #badMagic;
       while i < rc.val && ok;
       match read_path_step(cur) {
         #err(e) -> {
@@ -246,12 +234,6 @@ read_path(r: Reader) -> #ok(ReadPath) | #err(CertError) = match reader_count(r) 
           steps' = steps.push(ps.step);
         },
       };
-      {
-        .ok = ok;
-        .err = err;
-        .cur = cur;
-        .steps = steps;
-      }
     };
     if res.ok then #ok(ReadPath(reader: res.cur, path: ProofPath(steps: res.steps))) else #err(res.err)
   },

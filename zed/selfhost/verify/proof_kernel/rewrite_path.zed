@@ -215,11 +215,11 @@ rewrite_at_path(root: ProofExpr, path: ProofPath, expected: ProofExpr, replaceme
 )
   | #err(ProofError) {
   walk = loop i {
-    initial cur = root;
-    initial zipper: [ZipFrame] = [];
-    initial bound_above: Map(int, bool) = Map();
-    initial ok = true;
-    initial err: ProofError = #invalidRewritePath;
+    initial .cur = root;
+    initial .zipper: [ZipFrame] = [];
+    initial .bound_above: Map(int, bool) = Map();
+    initial .ok = true;
+    initial .err: ProofError = #invalidRewritePath;
     while i < path.steps.len && ok;
     step = path.steps[i] else #outOfBounds -> #unaryArg;
     match descend_step(cur, step, bound_above) {
@@ -233,13 +233,6 @@ rewrite_at_path(root: ProofExpr, path: ProofPath, expected: ProofExpr, replaceme
         bound_above' = d.bound_above;
       },
     };
-    {
-      .ok = ok;
-      .err = err;
-      .cur = cur;
-      .zipper = zipper;
-      .bound_above = bound_above;
-    }
   };
   if !walk.ok { #err(walk.err) } else {
     // Check capture against enclosing Let binders BEFORE pattern equality, matching Rust.

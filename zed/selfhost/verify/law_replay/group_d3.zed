@@ -254,8 +254,8 @@ local lookup_map_make(st: BatchModOut, idx: ReplayIndex, prod: int, key: int) ->
       || !value_non_atom_pure(m, idx, key) { #none } else {
       res = loop {
         initial j = 0;
-        initial ok = true;
-        initial matched = -1;
+        initial .ok = true;
+        initial .matched = -1;
         while j + 1 < pairs.len && ok;
         k_vid = pairs[j] else #outOfBounds -> -1;
         v_vid = pairs[j + 1] else #outOfBounds -> -1;
@@ -274,10 +274,6 @@ local lookup_map_make(st: BatchModOut, idx: ReplayIndex, prod: int, key: int) ->
           },
         };
         j' = j + 2;
-        {
-          .ok = ok;
-          .matched = matched;
-        }
       };
       if res.ok && res.matched >= 0 {
         #some(FamLookupOut(st:, vid: replay_batch_resolve(st.batch, res.matched), req_prob: #none))

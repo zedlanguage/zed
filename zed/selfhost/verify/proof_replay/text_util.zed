@@ -39,8 +39,8 @@ uint_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
 /// `#some(value)` or `#none` on empty or non-digit input.
 parse_uint_str(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none } else {
   st = loop i {
-    initial acc = 0;
-    initial ok = true;
+    initial .acc = 0;
+    initial .ok = true;
     while i < s.byte_len && ok;
     b = s.byte_at(i) else #outOfBounds -> -1;
     if b < 48 || b > 57 {
@@ -48,10 +48,6 @@ parse_uint_str(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none
     } else {
       acc' = acc * 10 + (b - 48);
     };
-    {
-      .acc = acc;
-      .ok = ok;
-    }
   };
   if st.ok then #some(st.acc) else #none
 };
@@ -100,8 +96,8 @@ decode_lower_hex(hex: Utf8String, max_bytes: int) -> #some([int]) | #none {
   if n mod 2 != 0 || n div 2 > max_bytes { #none } else {
     pairs = n div 2;
     st = loop i {
-      initial out: [int] = [];
-      initial ok = true;
+      initial .out: [int] = [];
+      initial .ok = true;
       while i < pairs && ok;
       hb = hex.byte_at(i * 2) else #outOfBounds -> -1;
       lb = hex.byte_at(i * 2 + 1) else #outOfBounds -> -1;
@@ -112,10 +108,6 @@ decode_lower_hex(hex: Utf8String, max_bytes: int) -> #some([int]) | #none {
       } else {
         out' = out.push(bitOr(shl(hi, 4), lo));
       };
-      {
-        .out = out;
-        .ok = ok;
-      }
     };
     if st.ok then #some(st.out) else #none
   }
@@ -170,18 +162,14 @@ join_digests(ds: [Digest]) -> Utf8String = loop i {
 split_by_byte(s: Utf8String, sep: int) -> [Utf8String] {
   n = s.byte_len;
   st = loop i {
-    initial start = 0;
-    initial out: [Utf8String] = [];
+    initial .start = 0;
+    initial .out: [Utf8String] = [];
     while i < n;
     b = s.byte_at(i) else #outOfBounds -> -1;
     if b == sep {
       out' = out.push(s.slice(start, i));
       start' = i + 1;
     };
-    {
-      .start = start;
-      .out = out;
-    }
   };
   st.out.push(s.slice(st.start, n))
 }
@@ -196,8 +184,8 @@ split_by_byte(s: Utf8String, sep: int) -> [Utf8String] {
 split_lines(text: Utf8String) -> [Utf8String] = if text.byte_len == 0 { [] } else {
   n = text.byte_len;
   st = loop i {
-    initial start = 0;
-    initial out: [Utf8String] = [];
+    initial .start = 0;
+    initial .out: [Utf8String] = [];
     while i < n;
     b = text.byte_at(i) else #outOfBounds -> -1;
     if b == 10 {
@@ -206,10 +194,6 @@ split_lines(text: Utf8String) -> [Utf8String] = if text.byte_len == 0 { [] } els
       out' = out.push(text.slice(start, end));
       start' = i + 1;
     };
-    {
-      .start = start;
-      .out = out;
-    }
   };
   if st.start < n then st.out.push(text.slice(st.start, n)) else st.out
 };

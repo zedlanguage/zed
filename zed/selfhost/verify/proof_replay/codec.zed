@@ -157,10 +157,10 @@ local read_digest_list(r: Reader, total_len: int) -> #ok((Reader, [Digest]))
   #ok(pair) -> {
     (r0, cnt) = pair;
     st = loop i {
-      initial cur = r0;
-      initial out: [Digest] = [];
-      initial ok = true;
-      initial err: CertError = #badMagic;
+      initial .cur = r0;
+      initial .out: [Digest] = [];
+      initial .ok = true;
+      initial .err: CertError = #badMagic;
       while i < cnt && ok;
       match reader_digest(cur) {
         #err(e) -> {
@@ -172,12 +172,6 @@ local read_digest_list(r: Reader, total_len: int) -> #ok((Reader, [Digest]))
           out' = out.push(rd.digest);
         },
       };
-      {
-        .cur = cur;
-        .out = out;
-        .ok = ok;
-        .err = err;
-      }
     };
     if st.ok then #ok((st.cur, st.out)) else #err(st.err)
   },
@@ -246,10 +240,10 @@ local read_subjects(r: Reader, total_len: int) -> #ok((Reader, [ProofSubjectBind
   #ok(pair) -> {
     (r0, cnt) = pair;
     st = loop i {
-      initial cur = r0;
-      initial out: [ProofSubjectBinding] = [];
-      initial ok = true;
-      initial err: CertError = #badMagic;
+      initial .cur = r0;
+      initial .out: [ProofSubjectBinding] = [];
+      initial .ok = true;
+      initial .err: CertError = #badMagic;
       while i < cnt && ok;
       match read_one_subject(cur, total_len) {
         #err(e) -> {
@@ -262,12 +256,6 @@ local read_subjects(r: Reader, total_len: int) -> #ok((Reader, [ProofSubjectBind
           out' = out.push(sb);
         },
       };
-      {
-        .cur = cur;
-        .out = out;
-        .ok = ok;
-        .err = err;
-      }
     };
     if st.ok then #ok((st.cur, st.out)) else #err(st.err)
   },
@@ -319,10 +307,10 @@ local read_witnesses(r: Reader, total_len: int) -> #ok((Reader, [WitnessBlock]))
   #ok(pair) -> {
     (r0, cnt) = pair;
     st = loop i {
-      initial cur = r0;
-      initial out: [WitnessBlock] = [];
-      initial ok = true;
-      initial err: CertError = #badMagic;
+      initial .cur = r0;
+      initial .out: [WitnessBlock] = [];
+      initial .ok = true;
+      initial .err: CertError = #badMagic;
       while i < cnt && ok;
       match read_one_witness(cur, total_len) {
         #err(e) -> {
@@ -335,12 +323,6 @@ local read_witnesses(r: Reader, total_len: int) -> #ok((Reader, [WitnessBlock]))
           out' = out.push(blk);
         },
       };
-      {
-        .cur = cur;
-        .out = out;
-        .ok = ok;
-        .err = err;
-      }
     };
     if st.ok then #ok((st.cur, st.out)) else #err(st.err)
   },

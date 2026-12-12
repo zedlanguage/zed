@@ -175,8 +175,8 @@ local hash_node_kind(
   #gamma(brs) -> {
     slice = region_slice_arr(m, brs);
     st = loop i {
-      initial cur = h.write_tag(6).write_u64(slice.len);
-      initial ok = true;
+      initial .cur = h.write_tag(6).write_u64(slice.len);
+      initial .ok = true;
       while i < slice.len && ok;
       br = slice[i] else #outOfBounds -> -1;
       match get_opt_digest(region_digests, br) {
@@ -187,10 +187,6 @@ local hash_node_kind(
           ok' = false;
         },
       };
-      {
-        .cur = cur;
-        .ok = ok;
-      }
     };
     if st.ok then #some(st.cur) else #none
   },
@@ -229,8 +225,8 @@ local hash_node_input_digests(h: Hasher, inputs: [int], value_digests: [#some(Di
 )
   | #none {
   st = loop i {
-    initial cur = h.write_u64(inputs.len);
-    initial ok = true;
+    initial .cur = h.write_u64(inputs.len);
+    initial .ok = true;
     while i < inputs.len && ok;
     iv = inputs[i] else #outOfBounds -> -1;
     match get_opt_digest(value_digests, iv) {
@@ -241,10 +237,6 @@ local hash_node_input_digests(h: Hasher, inputs: [int], value_digests: [#some(Di
         ok' = false;
       },
     };
-    {
-      .cur = cur;
-      .ok = ok;
-    }
   };
   if st.ok then #some(st.cur) else #none
 }
@@ -288,9 +280,9 @@ hash_node_and_outputs(
           #none -> #none,
           #some(h3) -> {
             ost = loop i {
-              initial cur = h3.write_u64(outputs.len);
-              initial facts: [EdgeFact] = [];
-              initial ok = true;
+              initial .cur = h3.write_u64(outputs.len);
+              initial .facts: [EdgeFact] = [];
+              initial .ok = true;
               while i < outputs.len && ok;
               ov = outputs[i] else #outOfBounds -> -1;
               if !(replay_index_keypath_of(idx, ov) is #none) || ov < 0 || ov >= m.edge_facts.len {
@@ -307,11 +299,6 @@ hash_node_and_outputs(
                   },
                 };
               };
-              {
-                .cur = cur;
-                .facts = facts;
-                .ok = ok;
-              }
             };
             if !ost.ok { #none } else {
               nd = ost.cur.finish;

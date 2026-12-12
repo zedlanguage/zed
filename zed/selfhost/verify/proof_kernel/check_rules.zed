@@ -74,8 +74,8 @@ local build_rewrite_bindings(rule_id: LawId, binders: [SymId], bindings: [SymExp
 )
   | #err(ProofError) {
   built = loop i {
-    initial m: Map(int, ProofExpr) = Map();
-    initial dup = -1;
+    initial .m: Map(int, ProofExpr) = Map();
+    initial .dup = -1;
     while i < bindings.len && dup < 0;
     b = bindings[i] else #outOfBounds -> SymExprBind(var: SymId(raw: 0), expr: expr_bool(false));
     if m.contains(b.var.raw) {
@@ -83,10 +83,6 @@ local build_rewrite_bindings(rule_id: LawId, binders: [SymId], bindings: [SymExp
     } else {
       m' = m.set(b.var.raw, b.expr);
     };
-    {
-      .m = m;
-      .dup = dup;
-    }
   };
   if built.dup >= 0 { #err(#duplicateBinder(SymId(raw: built.dup))) } else if built.m.len != binders.len {
     #err(#rewriteBindingsMismatch(rule_id))
@@ -121,8 +117,8 @@ local check_law_premises(
   bind_map: Map(int, ProofExpr),
 ) -> #ok | #err(ProofError) {
   res = loop idx {
-    initial ok = true;
-    initial err: ProofError = #unsatisfiedLawPremise(UnsatisfiedPremiseErr(law_id: rule_id, index: 0));
+    initial .ok = true;
+    initial .err: ProofError = #unsatisfiedLawPremise(UnsatisfiedPremiseErr(law_id: rule_id, index: 0));
     while idx < premises.len && ok;
     prem = premises[idx] else #outOfBounds -> expr_bool(false);
     match subst_expr(prem, bind_map) {
@@ -135,10 +131,6 @@ local check_law_premises(
         err' = #unsatisfiedLawPremise(UnsatisfiedPremiseErr(law_id: rule_id, index: idx));
       },
     };
-    {
-      .ok = ok;
-      .err = err;
-    }
   };
   if res.ok then #ok else #err(res.err)
 }
@@ -228,8 +220,8 @@ local expected_case_values(hyps: [ProofExpr], on: ProofExpr, domain: CaseDomain)
   } else {
     built = loop i {
       initial seen: Map(int, bool) = Map();
-      initial vals = val_set_empty();
-      initial ok = true;
+      initial .vals = val_set_empty();
+      initial .ok = true;
       while i < atoms.len && ok;
       a = atoms[i] else #outOfBounds -> SymId(raw: 0);
       if seen.contains(a.raw) {
@@ -238,10 +230,6 @@ local expected_case_values(hyps: [ProofExpr], on: ProofExpr, domain: CaseDomain)
         seen' = seen.set(a.raw, true);
         vals' = val_set_insert(vals, #atom(a));
       };
-      {
-        .ok = ok;
-        .vals = vals;
-      }
     };
     if !built.ok || !hyps_justify_finite_atoms(hyps, on, atoms) { #err(#unjustifiedCaseDomain) } else {
       #ok(built.vals)
@@ -374,8 +362,8 @@ check_induction(
   goal_split = split_induction_guard(goal, on);
   // Scan ambient hypotheses: nonneg guards satisfy precondition, any other mention of `on` fails.
   hyp_scan = loop i {
-    initial has_hyp_guard = false;
-    initial leaked = false;
+    initial .has_hyp_guard = false;
+    initial .leaked = false;
     while i < st.hyps.len && !leaked;
     h = st.hyps[i] else #outOfBounds -> expr_bool(false);
     if is_nonneg_guard(h, on) {
@@ -386,10 +374,6 @@ check_induction(
         leaked' = true;
       };
     };
-    {
-      .has_hyp_guard = has_hyp_guard;
-      .leaked = leaked;
-    }
   };
   if hyp_scan.leaked || !goal_split.has_goal_guard && !hyp_scan.has_hyp_guard {
     #err(#invalidInduction(on))

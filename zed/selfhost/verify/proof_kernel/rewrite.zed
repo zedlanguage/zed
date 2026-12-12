@@ -226,9 +226,9 @@ subst_expr(expr: ProofExpr, bindings: Map(int, ProofExpr)) -> #ok(ProofExpr)
   res = loop {
     initial shadowed: Map(int, int) = Map();
     initial tasks: [SubstTask] = [#visit(expr)];
-    initial out: [ProofExpr] = [];
-    initial ok = true;
-    initial err: ProofError = #invalidRewritePath;
+    initial .out: [ProofExpr] = [];
+    initial .ok = true;
+    initial .err: ProofError = #invalidRewritePath;
     while tasks.len > 0 && ok;
     match tasks.pop() {
       #empty -> {
@@ -269,11 +269,6 @@ subst_expr(expr: ProofExpr, bindings: Map(int, ProofExpr)) -> #ok(ProofExpr)
         },
       },
     };
-    {
-      .ok = ok;
-      .err = err;
-      .out = out;
-    }
   };
   if !res.ok { #err(res.err) } else {
     (_r, top) = pop_subst_expr(res.out);

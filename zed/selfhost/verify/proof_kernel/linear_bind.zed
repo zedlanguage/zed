@@ -105,8 +105,8 @@ verify_domain_step(
 ) -> #ok | #err(ProofError) = if var_map.len != problem.domains.len { #err(#domainInvalidVarMap) } else {
   // Validate every variable is `#int` and symbols are pairwise distinct.
   vm = loop idx {
-    initial var_to_idx: Map(int, int) = Map();
-    initial ok = true;
+    initial .var_to_idx: Map(int, int) = Map();
+    initial .ok = true;
     while idx < var_map.len && ok;
     sym = var_map[idx] else #outOfBounds -> SymId(raw: -1);
     dom = problem.domains[idx] else #outOfBounds -> #ratDom;
@@ -115,10 +115,6 @@ verify_domain_step(
     } else {
       var_to_idx' = var_to_idx.set(sym.raw, idx);
     };
-    {
-      .ok = ok;
-      .var_to_idx = var_to_idx;
-    }
   };
   if !vm.ok { #err(#domainInvalidVarMap) } else {
     // Collect all canonical linear rows justified by active hypotheses.
