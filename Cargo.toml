@@ -32,7 +32,7 @@ members = [
 ]
 # Corpus reference implementations are retained as ground-truth fixtures and
 # integrated at the corpus-runner milestone.
-exclude = ["zed/corpus/ref"]
+exclude = ["zed/corpus/ref", "docs/site/wasm/playground_crate"]
 
 [workspace.package]
 version = "0.1.0"

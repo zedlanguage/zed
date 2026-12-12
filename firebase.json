@@ -10,7 +10,8 @@
       "package.json",
       "**/*.mjs",
       "tests/**",
-      "wasm/*.zed"
+      "wasm/*.zed",
+      "wasm/playground_crate/**"
     ],
     "redirects": [
       {

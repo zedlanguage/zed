@@ -1,0 +1,32 @@
+[package]
+name = "zed-playground-wasm"
+description = "Standalone WebAssembly in-browser Zed compiler, checker, formatter, and kernel evaluator for zedlang.org"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zed-check = { path = "../../../../crates/zed-check" }
+zed-diag = { path = "../../../../crates/zed-diag" }
+zed-hash = { path = "../../../../crates/zed-hash" }
+zed-intern = { path = "../../../../crates/zed-intern" }
+zed-kernel = { path = "../../../../crates/zed-kernel" }
+zed-opt = { path = "../../../../crates/zed-opt" }
+zed-resolve = { path = "../../../../crates/zed-resolve" }
+zed-span = { path = "../../../../crates/zed-span" }
+zed-stage = { path = "../../../../crates/zed-stage" }
+zed-syntax = { path = "../../../../crates/zed-syntax" }
+zed-types = { path = "../../../../crates/zed-types" }
+zed-zir = { path = "../../../../crates/zed-zir" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
