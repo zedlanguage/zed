@@ -10,7 +10,7 @@ use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId, SymSet};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, DotBindMeta, Expr, ExprId, GenVarUpdateKind,
+    AstArena, BindTarget, Decl, DeclId, DotBindMeta, Expr, ExprId, GenVarUpdateKind, InitTarget,
     LoopSyntaxSummary, Stmt, StmtId, analyze_loop_syntax,
 };
 
@@ -22,6 +22,8 @@ use crate::infer::CheckInputs;
 pub(crate) struct LoopGenExposure {
     /// Base generation symbols exposed via `initial .x`.
     pub(crate) base_exposed: SymSet,
+    /// Generation symbols declared by a keyed `initial self[k].x = ...;` boundary.
+    pub(crate) frame_boundary: SymSet,
     /// Map from base generation symbol `x` to its dot-exposed primed symbol `x'` (`.x' = ...;`).
     pub(crate) primed_exposed: FastHashMap<SymId, SymId>,
 }
@@ -34,9 +36,15 @@ pub(crate) fn collect_loop_gen_exposure(
     summary: &LoopSyntaxSummary,
 ) -> LoopGenExposure {
     let mut base_exposed = SymSet::new();
+    let mut frame_boundary = SymSet::new();
     for init in &summary.initials {
         for sym in ast.stmt_exposed_names(init.stmt) {
             base_exposed.insert(sym);
+        }
+        if let Some(Stmt::Initial { target, .. }) = ast.stmt(init.stmt)
+            && let InitTarget::FrameBoundary { field, .. } = target
+        {
+            frame_boundary.insert(*field);
         }
     }
     let mut primed_exposed = FastHashMap::default();
@@ -52,6 +60,7 @@ pub(crate) fn collect_loop_gen_exposure(
     }
     LoopGenExposure {
         base_exposed,
+        frame_boundary,
         primed_exposed,
     }
 }

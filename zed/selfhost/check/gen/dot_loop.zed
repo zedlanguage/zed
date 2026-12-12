@@ -71,47 +71,75 @@ stmt_binds_exposed(ast: AstArena, sid: StmtId, name: SymId) -> bool = match aren
   _ -> false,
 };
 
-/// Collects generation variables exposed via `initial .x` or a top-level dot-exposed primed binding.
-local exposed_gen_vars(ast: AstArena, summary: LoopSyntaxSummary) -> Set(int) {
-  s0 = loop i {
-    initial .exp: Set(int) = Set();
+/// Per-generation-variable dot exposure sets (`initial .x`, keyed frame boundaries, and top-level
+/// `.x' = ...;`).
+///
+/// Mirrors `dot_loop::LoopGenExposure`.
+///
+/// ## Fields
+/// - [base_exposed]: Raw `SymId`s exposed via `initial .x`.
+/// - [frame_boundary]: Raw `SymId`s declared by a keyed `initial self[k].x = ...;` boundary.
+/// - [primed_exposed]: Map from base generation raw `SymId` to its dot-exposed primed symbol `x'`.
+struct LoopGenExposure { base_exposed: Set(int), frame_boundary: Set(int), primed_exposed: Map(int, SymId) }
+
+/// Collects separate `initial .x` base exposures, keyed frame boundaries, and top-level `.x' = ...;` primed
+/// exposures for a `loop` summary in `O(|initials| + |gen_updates|)`.
+///
+/// Mirrors `dot_loop::collect_loop_gen_exposure`.
+///
+/// ## Params
+/// - [ast]: Owning `AstArena`.
+/// - [summary]: Structural `LoopSyntaxSummary`.
+///
+/// ## Returns
+/// Populated [LoopGenExposure].
+collect_loop_gen_exposure(ast: AstArena, summary: LoopSyntaxSummary) -> LoopGenExposure {
+  inits = loop i {
+    initial .base: Set(int) = Set();
+    initial .fb: Set(int) = Set();
     while i < summary.initials.len;
-    exp' = match summary.initials[i] {
-      #outOfBounds -> exp,
+    (base', fb') = match summary.initials[i] {
+      #outOfBounds -> (base, fb),
       init -> {
         names = arena_stmt_exposed_names(ast, init.stmt);
-        loop j {
-          initial .e = exp;
+        b1 = loop j {
+          initial .e = base;
           while j < names.len;
           e' = e.insert((names[j] else #outOfBounds -> SymId(raw: -1)).raw);
-        }.e
+        }.e;
+        f1 = match arena_stmt(ast, init.stmt) {
+          #initial(ini) -> match ini.target { #frameBoundary(b) -> fb.insert(b.field.raw), _ -> fb },
+          _ -> fb,
+        };
+        (b1, f1)
       },
     };
-  }.exp;
-  loop i {
-    initial .exp = s0;
+  };
+  primed = loop i {
+    initial .pm: Map(int, SymId) = Map();
     while i < summary.gen_updates.len;
-    exp' = match summary.gen_updates[i] {
-      #outOfBounds -> exp,
+    pm' = match summary.gen_updates[i] {
+      #outOfBounds -> pm,
       upd -> {
         is_pb = upd.kind is #primedBind;
         if upd.top_level && is_pb {
           match upd.stmt {
-            #none -> exp,
+            #none -> pm,
             sid -> if stmt_binds_exposed(ast, sid, upd.sym) {
               base = match upd.base_sym { #none -> upd.sym, b -> b };
-              exp.insert(base.raw)
-            } else { exp },
+              if pm.contains(base.raw) then pm else pm.set(base.raw, upd.sym)
+            } else { pm },
           }
-        } else { exp }
+        } else { pm }
       },
     };
-  }.exp
+  }.pm;
+  LoopGenExposure(base_exposed: inits.base, frame_boundary: inits.fb, primed_exposed: primed)
 }
 
 /// Rewrites `is_local`, `local_hidden`, and `carry_forward` flags to `DotAssign` default-local polarity.
 local apply_dot_assign_polarity(ast: AstArena, summary: LoopSyntaxSummary) -> LoopSyntaxSummary {
-  exposed = exposed_gen_vars(ast, summary);
+  exp = collect_loop_gen_exposure(ast, summary);
   updates = loop i {
     initial .out: [GenVarUpdate] = [];
     while i < summary.gen_updates.len;
@@ -119,7 +147,8 @@ local apply_dot_assign_polarity(ast: AstArena, summary: LoopSyntaxSummary) -> Lo
       #outOfBounds -> out,
       upd -> {
         base = match upd.base_sym { #none -> upd.sym, b -> b };
-        out.push(upd with { is_local = !exposed.contains(base.raw) })
+        loc = !exp.base_exposed.contains(base.raw) && !exp.primed_exposed.contains(base.raw);
+        out.push(upd with { is_local = loc })
       },
     };
   }.out;
@@ -128,7 +157,7 @@ local apply_dot_assign_polarity(ast: AstArena, summary: LoopSyntaxSummary) -> Lo
     initial .hord: [SymId] = [];
     while i < summary.gen_vars.len;
     gv = summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
-    if !exposed.contains(gv.raw) && !hset.contains(gv.raw) {
+    if !exp.base_exposed.contains(gv.raw) && !exp.primed_exposed.contains(gv.raw) && !hset.contains(gv.raw) {
       hset' = hset.insert(gv.raw);
       hord' = hord.push(gv);
     };

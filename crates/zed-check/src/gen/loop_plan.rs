@@ -5,7 +5,7 @@ use zed_domains::Interval;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_syntax::ast::{ExprId, IndexKey, InitTarget, Stmt, primed_base_name};
+use zed_syntax::ast::{ExprId, IndexKey, InitTarget, primed_base_name};
 use zed_types::{TypeArena, TypeId, is_subtype};
 
 use crate::env::TypeEnv;
@@ -322,12 +322,9 @@ fn build_gen_var_plans(
     let mut out = Vec::with_capacity(state.summary.gen_vars.len());
     for &gv in &state.summary.gen_vars {
         let ty = var_tys.get(&gv).copied().unwrap_or(env.arena.any);
-        let has_fb = state.summary.initials.iter().any(|ini| {
-            matches!(inputs.ast.stmt(ini.stmt), Some(Stmt::Initial { target: InitTarget::FrameBoundary { field, .. }, .. }) if *field == gv)
-        });
         let (expose_base, expose_primed) = match &dot_exp {
             Some(exp) => (
-                exp.base_exposed.contains(gv) || has_fb,
+                exp.base_exposed.contains(gv) || exp.frame_boundary.contains(gv),
                 exp.primed_exposed.get(&gv).copied(),
             ),
             None => (!local_hidden.contains(&gv), None),

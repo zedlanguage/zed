@@ -321,7 +321,7 @@ pub(crate) fn finish_loop_uniform(
         finalize_empty_loop(env, &loop_in, scan.has_loop_or_stream_effect, plan);
         return;
     }
-    let bare_ty = scan.bare_exprs[0].2;
+    let (bare_eid, _, bare_ty) = scan.bare_exprs[0];
     let form = if scan.has_local_bind || !local_hidden.is_empty() {
         BlockForm::MaskedBareExpr
     } else {
@@ -329,10 +329,21 @@ pub(crate) fn finish_loop_uniform(
     };
     env.blocks.block_forms.insert(loop_in.id, form);
     plan.frame_ty = bare_ty;
+    let exit_ty = bare_eid.map_or(bare_ty, |bare| {
+        super::widen_step_dependent_bare(
+            env,
+            inputs.ast,
+            inputs.interner,
+            loop_in.summary,
+            plan,
+            bare,
+            bare_ty,
+        )
+    });
     plan.result_ty = if plan.guard_atoms != env.arena.never {
-        env.arena.union([bare_ty, plan.guard_atoms])
+        env.arena.union([exit_ty, plan.guard_atoms])
     } else {
-        bare_ty
+        exit_ty
     };
 }
 

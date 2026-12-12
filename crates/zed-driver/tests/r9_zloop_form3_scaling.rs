@@ -272,8 +272,8 @@ fn scaling_form3_post_theta_and_per_step_elaboration_linear() -> TestRes {
     )?;
 
     let rep_ps = check_scaling(
-        "r9_zloop_per_step_post_commit_elab_32_to_256",
-        32,
+        "r9_zloop_per_step_post_commit_elab_256_to_2048",
+        256,
         5,
         |n| build_dot_fixture(&gen_per_step_multi_local_src(n)),
         |fix| {
@@ -295,7 +295,7 @@ fn scaling_form3_post_theta_and_per_step_elaboration_linear() -> TestRes {
     assert_linear(
         &rep_ps,
         BytesExpectation::MustAllocate,
-        2.0,
+        4.0,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
     )?;

@@ -706,7 +706,7 @@ fn rust_vs_zed_block_check_dot_assign_12row_and_gen_single_write_parity() -> Tes
         ),
         (
             "form3_hetero_union_and_outer_prime",
-            "f(n: int) -> int | Utf8String | bool = loop i { initial acc = 0; while i < n; out = if i == 0 { acc' = acc + 1; \"hi\" } else if i == 1 { true } else { acc }; out };\nmain() -> int { r = f(3); match r { (v is int) -> v, _ -> 0 } }\n",
+            "f(n: int) -> int | Utf8String | bool | #outOfBounds = loop i { initial acc = 0; while i < n; out = if i == 0 { acc' = acc + 1; \"hi\" } else if i == 1 { true } else { acc }; out };\nmain() -> int { r = f(3); match r { (v is int) -> v, _ -> 0 } }\n",
         ),
         (
             "shadowed_local_self_next",

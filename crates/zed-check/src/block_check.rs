@@ -23,9 +23,14 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, ExprId, SyntaxMode};
+use zed_syntax::ast::{
+    AstArena, BindTarget, Decl, Expr, ExprId, LoopSyntaxSummary, Stmt, SyntaxMode, primed_base_name,
+};
+use zed_types::TypeId;
 
-use crate::env::TypedUnit;
+use crate::cone_walk::walk_expr_preorder;
+use crate::env::{TypeEnv, TypedUnit};
+use crate::gen_check::GenLoopPlan;
 
 pub(crate) use self::analyze::finish_uniform_block;
 pub(crate) use self::branches::{
@@ -317,5 +322,176 @@ impl TypedUnit {
     #[must_use]
     pub fn block_form(&self, expr: ExprId) -> Option<&BlockForm> {
         self.blocks.block_form(expr)
+    }
+}
+
+/// Result type of a Form 1 / Form 3 `loop` bare expression (`design/03-04
+/// §4.1`, `§4.3`). A bare expression that reads a step-local, the step index,
+/// or the loop's own name — or carries per-step loop control/mutation at loop
+/// depth 0 (`BareEvalSite::PerStepInStep`) — has no value when no step ran and
+/// is not computed when `break;` ends the final step; lowering yields
+/// `#outOfBounds` and `#skippedByBreak` there, so the type carries the same
+/// atoms. Returns `bare_ty` unchanged for any other bare expression. `O(|bare|)`.
+fn widen_step_dependent_bare(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    interner: &zed_intern::Interner,
+    summary: &LoopSyntaxSummary,
+    plan: &GenLoopPlan,
+    bare: ExprId,
+    bare_ty: TypeId,
+) -> TypeId {
+    let may_zero = plan.step_count.may_be_zero;
+    let has_breaks = !plan.checkpoints.break_levels.is_empty();
+    if !(may_zero || has_breaks) || !bare_reads_step(ast, interner, summary, plan, bare) {
+        return bare_ty;
+    }
+    let mut parts = vec![bare_ty];
+    if may_zero {
+        parts.push(env.out_of_bounds_ty);
+    }
+    if has_breaks {
+        parts.push(env.gen_plans.skipped_by_break_ty);
+    }
+    env.arena.union(parts)
+}
+
+/// True iff `bare` mentions a step-local, the step index, or the loop's own
+/// name (directly or via punned call argument / record field), or performs
+/// depth-0 loop mutation/control (`MutMethodCall`, `break`, `push`, `emit`,
+/// `return`, primed bind) matching `classify_bare_eval_site`. Conservative by
+/// symbol name so a nested rebinding only widens, never narrows.
+fn bare_reads_step(
+    ast: &AstArena,
+    interner: &zed_intern::Interner,
+    summary: &LoopSyntaxSummary,
+    plan: &GenLoopPlan,
+    bare: ExprId,
+) -> bool {
+    let mut names: FastHashSet<SymId> = summary.step_locals.iter().map(|sl| sl.name).collect();
+    names.extend(plan.step_var);
+    names.extend(plan.loop_name);
+    let mut work: Vec<(ExprId, u32, u32)> = vec![(bare, 0, 0)];
+    let mut fn_roots: FastHashSet<ExprId> = FastHashSet::default();
+    let mut hit = false;
+    while !hit && let Some((root, loop_d, fn_d)) = work.pop() {
+        walk_expr_preorder(ast, root, |eid| {
+            if eid != root && fn_roots.remove(&eid) {
+                work.push((eid, loop_d, fn_d + 1));
+                return false;
+            }
+            hit = hit
+                || expr_is_step_dependent(ast, interner, &names, eid, loop_d, fn_d, &mut fn_roots);
+            if hit {
+                return false;
+            }
+            defer_bare_nested_scope(ast, eid, loop_d, fn_d, &mut work)
+        });
+    }
+    hit
+}
+
+fn has_step_pun_arg(args: &[zed_syntax::ast::CallArg], names: &FastHashSet<SymId>) -> bool {
+    args.iter()
+        .any(|a| a.value.is_none() && a.label.is_some_and(|l| names.contains(&l)))
+}
+
+fn expr_is_step_dependent(
+    ast: &AstArena,
+    interner: &zed_intern::Interner,
+    names: &FastHashSet<SymId>,
+    eid: ExprId,
+    loop_d: u32,
+    fn_d: u32,
+    fn_roots: &mut FastHashSet<ExprId>,
+) -> bool {
+    match ast.expr(eid) {
+        Some(Expr::Name(sym)) => names.contains(sym),
+        Some(Expr::MutMethodCall { args, .. }) => loop_d == 0 || has_step_pun_arg(args, names),
+        Some(
+            Expr::Call { args, .. } | Expr::MethodCall { args, .. } | Expr::WithFacet { args, .. },
+        ) => has_step_pun_arg(args, names),
+        Some(Expr::Record(fields)) => fields
+            .iter()
+            .any(|rf| rf.value.is_none() && names.contains(&rf.name)),
+        Some(Expr::Block { stmts, .. }) => {
+            block_has_step_taint(ast, interner, stmts, loop_d, fn_d, fn_roots)
+        }
+        _ => false,
+    }
+}
+
+fn block_has_step_taint(
+    ast: &AstArena,
+    interner: &zed_intern::Interner,
+    stmts: &[zed_syntax::ast::StmtId],
+    loop_d: u32,
+    fn_d: u32,
+    fn_roots: &mut FastHashSet<ExprId>,
+) -> bool {
+    let has_primed = |ts: &[BindTarget]| {
+        ts.iter()
+            .any(|t| matches!(t, BindTarget::Name(s) if primed_base_name(interner, *s).is_some()))
+    };
+    for &sid in stmts {
+        match ast.stmt(sid) {
+            Some(Stmt::Break | Stmt::Push { .. } | Stmt::Emit { .. }) if loop_d == 0 => {
+                return true;
+            }
+            Some(Stmt::Return(_)) if fn_d == 0 => return true,
+            Some(Stmt::Bind { targets, .. }) if loop_d == 0 && has_primed(targets) => return true,
+            Some(Stmt::Decl(did)) => match ast.decl(crate::elab::unwrap_annotated(ast, *did)) {
+                Some(Decl::Push { .. }) if loop_d == 0 => return true,
+                Some(Decl::Bind { targets, .. }) if loop_d == 0 && has_primed(targets) => {
+                    return true;
+                }
+                Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
+                    fn_roots.insert(*body);
+                    for p in params {
+                        if let Some(d) = p.default {
+                            fn_roots.insert(d);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+fn defer_bare_nested_scope(
+    ast: &AstArena,
+    eid: ExprId,
+    loop_d: u32,
+    fn_d: u32,
+    work: &mut Vec<(ExprId, u32, u32)>,
+) -> bool {
+    match ast.expr(eid) {
+        Some(Expr::Loop { body, .. }) => {
+            work.push((*body, loop_d + 1, fn_d));
+            false
+        }
+        Some(Expr::For { gens, guard, body }) => {
+            work.push((*body, loop_d + 1, fn_d));
+            if let Some(g) = *guard {
+                work.push((g, loop_d + 1, fn_d));
+            }
+            for g in gens.iter().rev() {
+                work.push((g.iter, loop_d, fn_d));
+            }
+            false
+        }
+        Some(Expr::Lambda { params, body }) => {
+            work.push((*body, loop_d, fn_d + 1));
+            for p in params.iter().rev() {
+                if let Some(d) = p.default {
+                    work.push((d, loop_d, fn_d + 1));
+                }
+            }
+            false
+        }
+        _ => true,
     }
 }

@@ -427,7 +427,7 @@ main() -> int {
 #[test]
 fn t03a_per_step_post_commit_step_sum_and_index_frames_parity() -> TestRes {
     let src = r#"
-step_sum(xs: [int]) -> int = loop i {
+step_sum(xs: [int]) -> int | #outOfBounds = loop i {
     initial acc = 0;
     while i < xs.len();
     v = xs[i] else #outOfBounds -> 0;
@@ -467,9 +467,9 @@ idx_and_frames() -> int {
 }
 
 main() -> int {
-    s1 = step_sum([15]);
-    s2 = step_sum([15, 20]);
-    s3 = step_sum([5, 12, 3]);
+    s1 = step_sum([15]) else #outOfBounds -> 0;
+    s2 = step_sum([15, 20]) else #outOfBounds -> 0;
+    s3 = step_sum([5, 12, 3]) else #outOfBounds -> 0;
     s0 = step_sum_or_oob([]) else #outOfBounds -> 99;
     s1 + s2 + s3 + s0 + idx_and_frames()
 }
@@ -740,7 +740,7 @@ break_on_primed_rollback(xs: [int], limit: int) -> int = loop i {
 };
 
 // 7. Conditional primed update read by downstream step-local & string interpolation `${acc'}`.
-cond_primed_and_interp(xs: [int]) -> int = loop i {
+cond_primed_and_interp(xs: [int]) -> int | #outOfBounds = loop i {
     initial acc = 0;
     while i < xs.len();
     v = xs[i] else #outOfBounds -> 0;
@@ -963,7 +963,7 @@ ordered_cond_primed(n: int) -> int = loop i {
     x' * 100 + y'
 };
 
-per_step_private_locals(n: int) -> int = loop i {
+per_step_private_locals(n: int) -> int | #outOfBounds = loop i {
     initial s = 0;
     while i < n;
     t1 = i * 3;
@@ -980,7 +980,7 @@ dot_exposed_local(n: int) -> int = loop i {
     s' = s + priv;
 }.last_priv else #outOfBounds -> 0;
 
-guarded_match_cond(n: int) -> int = loop i {
+guarded_match_cond(n: int) -> int | #outOfBounds = loop i {
     initial a = 0;
     while i < n;
     hit = match i {
@@ -990,7 +990,11 @@ guarded_match_cond(n: int) -> int = loop i {
     a' + hit
 };
 
-main() -> int = batch_cond(6) + ordered_cond_primed(4) + per_step_private_locals(4) + dot_exposed_local(4) + guarded_match_cond(5);
+main() -> int {
+    ps = per_step_private_locals(4) else #outOfBounds -> 0;
+    gm = guarded_match_cond(5) else #outOfBounds -> 0;
+    batch_cond(6) + ordered_cond_primed(4) + ps + dot_exposed_local(4) + gm
+}
 "#;
     // guarded_match_cond(5): i=0 (+1), i=2 (+3), i=4 (+5, hit=1) => 10; 10804 + 10 = 10814.
     let _ = assert_four_way_dot("cond_tree_batch_and_dead_locals", src, "int:10814")?;
@@ -1492,5 +1496,148 @@ main() -> int {
 }
 "#;
     let _ = assert_four_way_dot("b3_default_param_pun_bubble", src_part4, "int:121")?;
+    Ok(())
+}
+
+/// A Form 3 bare expression that reads a step-local, the step index, or performs
+/// depth-0 per-step mutation/control has no value when no step ran and is skipped
+/// when `break;` ends the final step. The loop type must carry `#outOfBounds` /
+/// `#skippedByBreak`, so a plain `-> int` annotation is rejected; state-only bare
+/// expressions stay `int`.
+#[test]
+fn t15_step_dependent_bare_expr_carries_zero_step_and_break_atoms() -> TestRes {
+    for (label, src, rejected) in [
+        (
+            "step_local",
+            "f(n: int) -> int = loop i { initial acc = 0; while i < n; t = 5; acc' = acc + t; t };",
+            true,
+        ),
+        (
+            "step_index",
+            "f(n: int) -> int = loop i { initial acc = 0; while i < n; acc' = acc + 1; acc + i };",
+            true,
+        ),
+        (
+            "primed_plus_step_local",
+            "f(n: int) -> int = loop i { initial acc = 0; while i < n; t = acc + 1; acc' = t; acc' + t };",
+            true,
+        ),
+        (
+            "break_skips_step_local",
+            "f() -> int = loop i { initial acc = 0; t = acc + 1; if i == 1 { break; }; acc' = t; until acc' > 5; t };",
+            true,
+        ),
+        (
+            "call_pun_step_local",
+            "id_t(t: int) -> int = t;\nf(n: int) -> int = loop i { initial acc = 0; while i < n; t = acc + 1; acc' = t; id_t(t:) };",
+            true,
+        ),
+        (
+            "record_pun_step_local",
+            "f(n: int) -> int = loop i { initial acc = 0; while i < n; t = acc + 1; acc' = t; { t: }.t };",
+            true,
+        ),
+        (
+            "bare_block_primed_taint",
+            "f(n: int) -> int = loop i { initial acc = 0; while i < n; { acc' = acc + 1; acc' } };",
+            true,
+        ),
+        (
+            "bare_mut_method_taint",
+            "struct C { n: int }\nC.inc() -> (C, int) = (C(n: this.n + 1), this.n);\nf(n: int) -> int = loop i { initial c = C(n: 0); while i < n; { c*.inc(); c.n } };",
+            true,
+        ),
+        (
+            "bare_nested_mut_method_pun",
+            "struct C { n: int }\nC.add(t: int) -> (C, int) = (C(n: this.n + t), this.n);\nf(n: int) -> int = loop i { initial acc = 0; while i < n; t = 5; acc' = acc + t; loop j { initial c = C(n: 0); while j < 1; { c*.add(t:); c.n } } };",
+            true,
+        ),
+        (
+            "bare_block_decl_primed_taint",
+            "f(n: int) -> int = loop i { initial acc = 0; while i < n; { @pure acc' = acc + 1; acc' } };",
+            true,
+        ),
+        (
+            "state_only_nested_fn_return",
+            "f(n: int) -> int = loop i { initial acc = 0; while i < n; acc' = acc + 1; { h(x: int = 1) -> int { return x + acc'; } h(2) } };",
+            false,
+        ),
+        (
+            "state_only_bare",
+            "f(n: int) -> int = loop i { initial acc = 0; while i < n; t = 5; acc' = acc + t; acc };",
+            false,
+        ),
+        (
+            "state_only_primed",
+            "f(n: int) -> int = loop i { initial acc = 0; while i < n; t = 5; acc' = acc + t; acc' };",
+            false,
+        ),
+        (
+            "state_only_nested_loop_and_lambda",
+            "f(n: int) -> int = loop i { initial acc = 0; while i < n; acc' = acc + 1; ((k: int = 1) -> loop j { initial s = k; while j < 2; s' = s + 1; s' })(acc') };",
+            false,
+        ),
+        (
+            "state_only_nested_for",
+            "f(n: int) -> [int] = loop i { initial acc = 0; while i < n; acc' = acc + 1; for k in 0..<2 where k >= 0 { acc' + k } };",
+            false,
+        ),
+        (
+            "until_only_step_local",
+            "f(n: int) -> int = loop i { initial acc = 0; t = acc + 1; acc' = t; until acc' >= n; t };",
+            false,
+        ),
+    ] {
+        let mut interner = Interner::new();
+        let (parsed, _, typed) =
+            check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::DOT_ASSIGN);
+        assert!(
+            parsed.errors.is_empty(),
+            "[{label}] parse: {:?}",
+            parsed.errors
+        );
+        let unhandled = typed
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code == zed_check::diag::E_UNHANDLED_FAILURE);
+        assert_eq!(unhandled, rejected, "[{label}] diags: {:?}", typed.diags);
+        assert_eq!(
+            typed.has_errors(),
+            rejected,
+            "[{label}] diags: {:?}",
+            typed.diags
+        );
+    }
+
+    let src = r#"
+zero_or_last(n: int) -> int | #outOfBounds = loop i {
+    initial acc = 0;
+    while i < n;
+    t = 5;
+    acc' = acc + t;
+    t
+};
+
+skipped(n: int) -> int | #outOfBounds | #skippedByBreak = loop i {
+    initial acc = 0;
+    while i < n;
+    if i == 1 { break; };
+    t = acc + 1;
+    acc' = t;
+    t
+};
+
+main() -> int {
+    z0 = zero_or_last(0) else #outOfBounds -> 70;
+    z3 = zero_or_last(3) else #outOfBounds -> 70;
+    s0 = skipped(0) else #outOfBounds -> 100 else #skippedByBreak -> 200;
+    s1 = skipped(1) else #outOfBounds -> 100 else #skippedByBreak -> 200;
+    s3 = skipped(3) else #outOfBounds -> 100 else #skippedByBreak -> 200;
+    z0 * 10000 + z3 * 1000 + s0 + s1 + s3
+}
+"#;
+    // 70 * 10000 + 5 * 1000 + 100 + 1 + 200 = 705301
+    let _ = assert_four_way_dot("step_dependent_bare_atoms", src, "int:705301")?;
     Ok(())
 }

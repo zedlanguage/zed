@@ -3,7 +3,11 @@
 //!
 //! Mirrors: crates/zed-check/src/gen/loop_plan.rs
 
+import check.block_check.types.{dot_assign_active};
+
 import check.gen.boundary_expr.{extract_index_key_const_interval};
+
+import check.gen.dot_loop.{collect_loop_gen_exposure};
 
 import check.gen.state.{GenTable, LoopBodyState};
 
@@ -249,6 +253,60 @@ local build_step_local_plans(
   (slp.a, slp.out, slp.ff, slp.rf)
 }
 
+/// Builds per-generation-variable plans and exposed frame/result record fields for [state].
+local build_gen_var_plans(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  state: LoopBodyState,
+  var_tys: Map(int, TypeId),
+  carry_fallback_vars: Set(int),
+  retention: Map(int, RetentionWindow),
+) -> ([GenVarPlan], [RecordField], [RecordField]) {
+  local_hidden = loop i {
+    initial .s: Set(int) = Set();
+    while i < state.summary.local_hidden.len;
+    s' = s.insert((state.summary.local_hidden[i] else #outOfBounds -> SymId(raw: -1)).raw);
+  }.s;
+  dot_exp = if dot_assign_active(inputs.ast) {
+    #some(collect_loop_gen_exposure(inputs.ast, state.summary))
+  } else { #none };
+  gvp = loop i {
+    initial .out: [GenVarPlan] = [];
+    initial .ff: [RecordField] = [];
+    initial .rf: [RecordField] = [];
+    while i < state.summary.gen_vars.len;
+    gv = state.summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
+    ty = var_tys.get(gv.raw) else #notFound -> env.arena.any;
+    (exp_base, exp_primed) = match dot_exp {
+      #some(exp) -> (
+        exp.base_exposed.contains(gv.raw) || exp.frame_boundary.contains(gv.raw),
+        match exp.primed_exposed.get(gv.raw) { #notFound -> #none, ps -> #some(ps) },
+      ),
+      #none -> (!local_hidden.contains(gv.raw), #none),
+    };
+    loc = !exp_base && exp_primed is #none;
+    ret_w = retention.get(gv.raw) else #notFound -> #inPlaceZero;
+    out' = out.push(
+      GenVarPlan(
+        name: gv,
+        ty:,
+        is_local: loc,
+        carry_forward: state.carry_forward_vars.contains(gv.raw),
+        uses_carry_forward_fallback: carry_fallback_vars.contains(gv.raw),
+        retention: ret_w,
+      ),
+    );
+    (ff1, rf1) = if exp_base {
+      (ff.push(RecordField(name: gv.raw, ty:)), rf.push(RecordField(name: gv.raw, ty:)))
+    } else { (ff, rf) };
+    (ff', rf') = match exp_primed {
+      #some(psym) -> (ff1.push(RecordField(name: psym.raw, ty:)), rf1.push(RecordField(name: psym.raw, ty:))),
+      #none -> (ff1, rf1),
+    };
+  };
+  (gvp.out, gvp.ff, gvp.rf)
+}
+
 /// Synthesizes the complete `GenLoopPlan`, `Frame` record type, and final post-loop result type.
 ///
 /// ## Params
@@ -278,43 +336,15 @@ synthesize_loop_plan(
   retention: Map(int, RetentionWindow),
 ) -> (CheckEnv, GenLoopPlan) {
   (e1, var_tys) = collect_all_gen_var_types(env, gen_tbl, inputs, state);
-  local_hidden = loop i {
-    initial .s: Set(int) = Set();
-    while i < state.summary.local_hidden.len;
-    s' = s.insert((state.summary.local_hidden[i] else #outOfBounds -> SymId(raw: -1)).raw);
-  }.s;
-  gvp = loop i {
-    initial .out: [GenVarPlan] = [];
-    initial .ff: [RecordField] = [];
-    initial .rf: [RecordField] = [];
-    while i < state.summary.gen_vars.len;
-    gv = state.summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
-    ty = var_tys.get(gv.raw) else #notFound -> e1.arena.any;
-    loc = local_hidden.contains(gv.raw);
-    ret_w = retention.get(gv.raw) else #notFound -> #inPlaceZero;
-    out' = out.push(
-      GenVarPlan(
-        name: gv,
-        ty:,
-        is_local: loc,
-        carry_forward: state.carry_forward_vars.contains(gv.raw),
-        uses_carry_forward_fallback: carry_fallback_vars.contains(gv.raw),
-        retention: ret_w,
-      ),
-    );
-    if !loc {
-      ff' = ff.push(RecordField(name: gv.raw, ty:));
-      rf' = rf.push(RecordField(name: gv.raw, ty:));
-    };
-  };
+  (gv_plans, gv_ff, gv_rf) = build_gen_var_plans(e1, inputs, state, var_tys, carry_fallback_vars, retention);
   (a0, sl_plans, ff_all, rf_all) = build_step_local_plans(
     e1,
     gen_tbl,
     state,
     checkpoints,
     step_count,
-    gvp.ff,
-    gvp.rf,
+    gv_ff,
+    gv_rf,
   );
   r_frame = arena_closed_record(a0, ff_all);
   r_base = arena_closed_record(r_frame.arena, rf_all);
@@ -327,7 +357,7 @@ synthesize_loop_plan(
     is_loop: true,
     step_var: state.step_var,
     loop_name: state.loop_name,
-    gen_vars: gvp.out,
+    gen_vars: gv_plans,
     step_locals: sl_plans,
     guards:,
     checkpoints:,
