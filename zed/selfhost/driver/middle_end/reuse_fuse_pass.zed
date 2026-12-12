@@ -146,6 +146,16 @@ staged_has_fuel_bounds(defs: [FuelDefSummary]) -> bool = loop i {
   found' = match defs[i] { #outOfBounds -> false, d -> d.is_fuel_bounded || d.has_fuel_limit };
 }.found;
 
+/// Returns `true` when any attached `ThetaLoopPlan` carries a `@cryptosafe` padded step bound.
+local has_cryptosafe_theta_plan(m: ZirModule) -> bool = loop i {
+  initial .found = false;
+  while i < m.theta_plans.len && !found;
+  found' = match m.theta_plans[i] {
+    #outOfBounds -> false,
+    p -> match p.key_only_split.cryptosafe_padded_bound { #some(_) -> true, #none -> false },
+  };
+}.found;
+
 /// Returns `true` when [m] must be isolated untouched by recursive fusion and TRMC lowering.
 ///
 /// Mirrors `crates/zed-driver/src/middle_end/reuse_fuse_pass.rs::is_isolated_module`.
@@ -154,15 +164,14 @@ staged_has_fuel_bounds(defs: [FuelDefSummary]) -> bool = loop i {
 /// - [m]: Candidate `ZirModule`.
 ///
 /// ## Returns
-/// `true` iff `@cryptosafe`, attached plans, `par_fork_plans`, or unsupported compaction tables exist.
+/// `true` iff `@cryptosafe`, patch/splice/stream plans, `par_fork_plans`, or unsupported tables exist.
 is_isolated_module(m: ZirModule) -> bool {
-  has_attached = m.theta_plans.len > 0
-    || m.frame_plans.len > 0
-    || m.patch_plans.len > 0
+  has_blocking_plans = m.patch_plans.len > 0
     || m.splice_plans.len > 0
-    || m.stream_plans.len > 0;
+    || m.stream_plans.len > 0
+    || has_cryptosafe_theta_plan(m);
   has_unsup = match unsupported_table(m) { #none -> false, _ -> true };
-  m.cryptosafe_funcs.len > 0 || has_attached || m.par_fork_plans.len > 0 || has_unsup
+  m.cryptosafe_funcs.len > 0 || has_blocking_plans || m.par_fork_plans.len > 0 || has_unsup
 }
 
 /// Returns `true` iff [m] contains any `#parBool`, `#parFork`, or `#dagSchedule` parallel node.
@@ -317,8 +326,10 @@ local apply_verified_rec_fuse(
   }
 };
 
-/// Audits [reused] against [working], downgrades multi-use unique edges, and verifies ZIR + Perceus RC.
+/// Audits [reused] against [working], restores detached loop plans, downgrades multi-use unique edges, and
+/// verifies ZIR + Perceus RC.
 local finalize_reuse_outcome(
+  orig: ZirModule,
   working: ZirModule,
   reused: ReuseOptResult,
   rec_fusions_verified: int,
@@ -326,7 +337,10 @@ local finalize_reuse_outcome(
 ) -> #ok(ReuseFuseOutcome) | #err(DriverError) = match verify_reuse_opt_result(working, reused, interner) {
   #err(e) -> #err(e),
   #ok(reuse_audit) -> {
-    final_mod = downgrade_shared_container_aliases(reused.module);
+    restored = if orig.theta_plans.len > 0 || orig.frame_plans.len > 0 {
+      reused.module with { theta_plans = orig.theta_plans, frame_plans = orig.frame_plans }
+    } else { reused.module };
+    final_mod = downgrade_shared_container_aliases(restored);
     match validate_module(final_mod) {
       #err(e) -> #err(#errOpt(zir_error_show(e))),
       #ok -> match verify_rc_balance(final_mod, reused.rc_plan) {
@@ -375,7 +389,10 @@ run_reuse_fuse_pass_with(
       #err(e) -> #err(#errOpt(zir_error_show(e))),
       #ok -> {
         can_reshape = allow_rec_transform && !has_unclonable_parallel_nodes(m);
-        clean_in = downgrade_shared_container_aliases(m);
+        stripped = if m.theta_plans.len > 0 || m.frame_plans.len > 0 {
+          m with { theta_plans = [], frame_plans = [] }
+        } else { m };
+        clean_in = downgrade_shared_container_aliases(stripped);
         match apply_verified_rec_fuse(clean_in, interner, can_reshape, rec_fuse_opt) {
           #err(e) -> #err(e),
           #ok((working, rec_fusions_verified)) -> {
@@ -385,7 +402,7 @@ run_reuse_fuse_pass_with(
             };
             match reused_res {
               #err(e) -> #err(e),
-              #ok(reused) -> finalize_reuse_outcome(working, reused, rec_fusions_verified, interner),
+              #ok(reused) -> finalize_reuse_outcome(m, working, reused, rec_fusions_verified, interner),
             }
           },
         }

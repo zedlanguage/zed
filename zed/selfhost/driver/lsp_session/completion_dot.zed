@@ -5,6 +5,8 @@
 
 import driver.lsp_session.completion.{CompletionItemKind, LspCompletionItem, completion_sort_priority};
 
+import driver.s1_core.text.{str_starts_with};
+
 /// Lightweight descriptor of one field or method available on a receiver `struct` type.
 ///
 /// ## Fields
@@ -29,25 +31,22 @@ build_dot_member_completions(members: [DotMemberSpec], prefix: Utf8String) -> [L
   st = loop i {
     initial .out: [LspCompletionItem] = [];
     while i < members.len;
-    match members[i] {
-      #outOfBounds -> {},
-      m -> {
-        if prefix == "" || m.name.starts_with(prefix) {
-          kind: CompletionItemKind = if m.is_method then #compMethod else #compField;
-          prio = completion_sort_priority(m.type_matches_expected, if m.is_method then 1 else 0);
-          out' = out.push(
-            LspCompletionItem(
-              label: m.name,
-              kind:,
-              detail: m.detail,
-              type_matches_expected: m.type_matches_expected,
-              sort_priority: prio,
-            ),
-          );
-        };
-      },
+    out' = match members[i] {
+      #outOfBounds -> out,
+      m -> if prefix == "" || str_starts_with(m.name, prefix) {
+        kind: CompletionItemKind = if m.is_method then #compMethod else #compField;
+        prio = completion_sort_priority(m.type_matches_expected, if m.is_method then 1 else 0);
+        out.push(
+          LspCompletionItem(
+            label: m.name,
+            kind:,
+            detail: m.detail,
+            type_matches_expected: m.type_matches_expected,
+            sort_priority: prio,
+          ),
+        )
+      } else { out },
     };
-    i' = i + 1;
   };
   st.out
 }
@@ -63,7 +62,6 @@ extract_dot_member_prefix(line_prefix: Utf8String) -> #none | #some(Utf8String) 
     if b == 46 {
       dot_pos' = i;
     };
-    i' = i + 1;
   };
-  if st.dot_pos < 0 { #none } else { #some(line_prefix.slice(st.dot_pos + 1, n) else #outOfBounds -> "") }
+  if st.dot_pos < 0 { #none } else { #some(line_prefix.slice(st.dot_pos + 1, n)) }
 }

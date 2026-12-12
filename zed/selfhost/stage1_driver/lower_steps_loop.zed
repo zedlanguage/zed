@@ -42,6 +42,7 @@ import stage1_driver.lower_loop_util.{
   bind_loop_vals,
   build_next_loop_vregs,
   close_loop_exit_block,
+  concat_vregs,
   emit_until_split,
 };
 
@@ -93,10 +94,14 @@ local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
   bad_mix = has_exp && match lif.tail { #none -> false, _ -> true };
   if bad_mix { err_check("cannot mix `initial .x` with bare return expression in loop") } else {
     flat_inits = flatten_all_vals(lif.init_vals);
+    track_prev = match lif.tail { #none -> false, _ -> true };
     (b1, entry_jmp) = irb_emit_jmp_placeholder(m.st.b);
     (b2, hdr_blk) = irb_open_block(b1);
-    (b3, hdr_vs) = alloc_block_params_like(b2, flat_inits);
-    b4 = irb_patch_jmp_phi(b3, entry_jmp, hdr_blk, hdr_vs, flat_inits);
+    (b3a, hdr_vs) = alloc_block_params_like(b2, flat_inits);
+    (b3, prev_hdr_vs) = if track_prev { alloc_block_params_like(b3a, flat_inits) } else { (b3a, []) };
+    entry_dst = if track_prev then concat_vregs(hdr_vs, prev_hdr_vs) else hdr_vs;
+    entry_src = if track_prev then concat_vregs(flat_inits, flat_inits) else flat_inits;
+    b4 = irb_patch_jmp_phi(b3, entry_jmp, hdr_blk, entry_dst, entry_src);
     lbf = LoopBodyFrame(
       outer_env: m.st.env,
       outer_primed: m.st.primed,
@@ -113,6 +118,7 @@ local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
       exposed_flags: lif.exposed_flags,
       hdr_blk:,
       hdr_vs:,
+      prev_hdr_vs:,
       while_br: -1,
       has_step: lif.has_step,
       tail: lif.tail,
@@ -233,7 +239,12 @@ local step_loop_body_done(ro: LowerRo, m: Machine, lbf: LoopBodyFrame) -> Machin
       match lbf.parts.until_cond {
         #none -> {
           (b1, bj) = irb_emit_jmp_placeholder(st_nx.b);
-          b2 = irb_patch_jmp_phi(b1, bj, lbf.hdr_blk, lbf.hdr_vs, next_vs);
+          back_dst = if lbf.prev_hdr_vs.len > 0 then concat_vregs(
+            lbf.hdr_vs,
+            lbf.prev_hdr_vs,
+          ) else lbf.hdr_vs;
+          back_src = if lbf.prev_hdr_vs.len > 0 then concat_vregs(next_vs, lbf.hdr_vs) else next_vs;
+          b2 = irb_patch_jmp_phi(b1, bj, lbf.hdr_blk, back_dst, back_src);
           match close_loop_exit_block(ro, lbf, b2, -1, next_vs, st_nx) {
             #err(e) -> #err(e),
             (ex_st, ag) -> finish_loop_tail(lbf, ex_st, ag, m.frames, vs),
@@ -399,7 +410,14 @@ step_loop_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Compil
     (vs, uv) -> match expect_bool_vreg(uv, "until condition") {
       #err(e) -> #err(e),
       v_stop -> {
-        (b_after, u_jmp) = emit_until_split(m.st.b, v_stop, lbf.hdr_blk, lbf.hdr_vs, next_vs);
+        (b_after, u_jmp) = emit_until_split(
+          m.st.b,
+          v_stop,
+          lbf.hdr_blk,
+          lbf.hdr_vs,
+          lbf.prev_hdr_vs,
+          next_vs,
+        );
         match close_loop_exit_block(ro, lbf, b_after, u_jmp, next_vs, m.st) {
           #err(e) -> #err(e),
           (ex_st, ag) -> finish_loop_tail(lbf, ex_st, ag, m.frames, vs),

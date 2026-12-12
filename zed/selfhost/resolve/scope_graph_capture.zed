@@ -4,7 +4,7 @@
 
 import resolve.deps.intern.{SymId};
 
-import resolve.model.{DefId, DefInfo, Namespace, Resolution, ScopeId};
+import resolve.model.{DefId, DefInfo, DefKind, Namespace, Resolution, ScopeId};
 
 import resolve.scope_graph.{
   CaptureConflictKind,
@@ -14,7 +14,23 @@ import resolve.scope_graph.{
   scope_graph_parent,
 };
 
-import span.types.{Span};
+import span.types.{BytePos, Span};
+
+/// Maps a definition's [DefKind] to its lexical [Namespace].
+///
+/// ## Params
+/// - [kind]: Definition kind tag.
+///
+/// ## Returns
+/// Lexical [Namespace] (`#nsType`, `#nsUnit`, or `#nsValue`).
+def_kind_namespace(kind: DefKind) -> Namespace = match kind {
+  #dkType -> #nsType,
+  #dkTypeParam -> #nsType,
+  #dkStruct -> #nsType,
+  #dkImport(ii) -> if ii.target_def < 0 then #nsUnit else #nsValue,
+  #dkPrelude(is_fn) -> if is_fn then #nsValue else #nsType,
+  _ -> #nsValue,
+};
 
 /// Checks whether [ancestor] is equal to or an ancestor of [descendant] along `P*` links.
 ///
@@ -33,7 +49,6 @@ scope_is_ancestor_of(graph: ScopeGraph, ancestor: ScopeId, descendant: ScopeId) 
       #some(p) -> {
         cur' = p;
         matched' = p.raw == ancestor.raw;
-        step' = step + 1;
       },
     };
   };
@@ -67,27 +82,22 @@ would_capture_rename(
     same_st = loop i {
       initial .hit: #none | #some(RenameCaptureConflict) = #none;
       while i < defs.len && match hit { #none -> true, #some(_) -> false };
-      match defs[i] {
-        #outOfBounds -> {
-          hit' = hit;
-        },
-        d -> {
-          if i != target_def.raw
-            && d.scope.raw == def_scope.raw
-            && d.name.raw == new_name.raw
-            && d.namespace == namespace {
-            hit' = #some(
-              RenameCaptureConflict(
-                kind: #sameScopeCollision,
-                conflict_scope: def_scope,
-                conflict_def: #some(DefId(raw: i)),
-                conflict_span: d.span,
-              ),
-            );
-          };
-        },
+      hit' = match defs[i] {
+        #outOfBounds -> hit,
+        d -> if i != target_def.raw
+          && d.scope.raw == def_scope.raw
+          && d.name.raw == new_name.raw
+          && def_kind_namespace(d.kind) == namespace {
+          #some(
+            RenameCaptureConflict(
+              kind: #sameScopeCollision,
+              conflict_scope: def_scope,
+              conflict_def: #some(DefId(raw: i)),
+              conflict_span: d.span,
+            ),
+          )
+        } else { hit },
       };
-      i' = i + 1;
     };
     match same_st.hit {
       #some(c) -> #some(c),
@@ -95,36 +105,31 @@ would_capture_rename(
         ref_st = loop j {
           initial .hit: #none | #some(RenameCaptureConflict) = #none;
           while j < graph.refs.len && match hit { #none -> true, #some(_) -> false };
-          match graph.refs[j] {
-            #outOfBounds -> {
-              hit' = hit;
-            },
-            r -> {
-              if r.name.raw == new_name.raw
-                && r.namespace == namespace
-                && scope_is_ancestor_of(graph, def_scope, r.scope) {
-                captures_outer = match r.resolution {
-                  #resSingle(rid) -> rid.raw != target_def.raw,
-                  _ -> false,
-                };
-                if captures_outer {
-                  hit' = #some(
-                    RenameCaptureConflict(
-                      kind: #capturesOuterRef,
-                      conflict_scope: r.scope,
-                      conflict_def: #none,
-                      conflict_span: Span(
-                        file: target_info.span.file,
-                        start: r.byte_offset,
-                        end: r.byte_offset,
-                      ),
-                    ),
-                  );
-                };
+          hit' = match graph.refs[j] {
+            #outOfBounds -> hit,
+            r -> if r.name.raw == new_name.raw
+              && r.namespace == namespace
+              && scope_is_ancestor_of(graph, def_scope, r.scope) {
+              captures_outer = match r.resolution {
+                #resSingle(rid) -> rid.raw != target_def.raw,
+                _ -> false,
               };
-            },
+              if captures_outer {
+                #some(
+                  RenameCaptureConflict(
+                    kind: #capturesOuterRef,
+                    conflict_scope: r.scope,
+                    conflict_def: #none,
+                    conflict_span: Span(
+                      file: target_info.span.file,
+                      start: BytePos(raw: r.byte_offset),
+                      end: BytePos(raw: r.byte_offset),
+                    ),
+                  ),
+                )
+              } else { hit }
+            } else { hit },
           };
-          j' = j + 1;
         };
         ref_st.hit
       },

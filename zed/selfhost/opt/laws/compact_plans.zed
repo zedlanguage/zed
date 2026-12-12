@@ -1,8 +1,9 @@
 //! `#elseHandle`, `#parFork`, `#dagSchedule`, and side-table compaction and cloning helpers.
 //!
 //! Mirrors: crates/zed-opt/src/laws/compact_plans.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, handling
-//! child-region BFS enqueuing, branch/arm/chunk span remapping, attached `ParForkPlan` / `DagSchedulePlan`
-//! cloning and preservation, and `ddg_ranks` / side-table preservation across compaction.
+//! Mirrors: crates/zed-opt/src/laws/compact_ddg.rs child-region BFS enqueuing, branch/arm/chunk span
+//! remapping, attached `ParForkPlan` / `DagSchedulePlan` cloning and preservation, and `ddg_ranks` /
+//! side-table preservation across compaction.
 
 import ds.id.{set_int};
 

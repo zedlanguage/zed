@@ -56,7 +56,6 @@ extract_unit_symbol_queries(
         out' = out.push(entry);
       };
     };
-    i' = i + 1;
   };
   unit_symbol_queries_from_entries(st.out)
 }

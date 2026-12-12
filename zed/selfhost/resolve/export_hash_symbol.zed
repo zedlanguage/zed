@@ -5,7 +5,7 @@
 
 import hash.digest.{Digest, digest_eq, digest_zero};
 
-import hash.hasher.{hasher_finish, hasher_new, hasher_write_digest, hasher_write_str, hasher_write_tag};
+import hash.hasher.{hasher_new};
 
 import resolve.deps.arr.{get_int};
 
@@ -35,12 +35,9 @@ struct DefFingerprint { digest: Digest }
 /// Canonical domain-separated sentinel denoting an absent (or `local`-only) export.
 ///
 /// Mirrors `DefFingerprint::absent`.
-def_fingerprint_absent() -> DefFingerprint {
-  h0 = hasher_new(1);
-  h1 = hasher_write_tag(h0, 240);
-  h2 = hasher_write_str(h1, "zed.export.absent.v1");
-  DefFingerprint(digest: hasher_finish(h2))
-}
+def_fingerprint_absent() -> DefFingerprint = DefFingerprint(
+  digest: hasher_new(#module).write_tag(240).write_str("zed.export.absent.v1").finish,
+);
 
 /// Returns `true` when [fp] equals [def_fingerprint_absent].
 ///
@@ -89,23 +86,17 @@ unit_export_fingerprints_from_summaries(summaries: [ExportSummary]) -> UnitExpor
     initial .vmap: Map(Utf8String, DefFingerprint) = Map();
     initial .tmap: Map(Utf8String, DefFingerprint) = Map();
     while i < summaries.len;
-    match summaries[i] {
-      #outOfBounds -> {
-        vmap' = vmap;
-      },
+    (vmap', tmap') = match summaries[i] {
+      #outOfBounds -> (vmap, tmap),
       item -> {
         fp = DefFingerprint(digest: item.digest);
         if item.kind == "type" || item.kind == "struct" || item.kind == "trait" || item.kind == "enum" {
-          tmap' = tmap.insert(item.name, fp);
-          if item.kind == "struct" {
-            vmap' = vmap.insert(item.name, fp);
-          };
-        } else {
-          vmap' = vmap.insert(item.name, fp);
-        };
+          next_t = tmap.set(item.name, fp);
+          next_v = if item.kind == "struct" then vmap.set(item.name, fp) else vmap;
+          (next_v, next_t)
+        } else { (vmap.set(item.name, fp), tmap) }
       },
     };
-    i' = i + 1;
   };
   UnitExportFingerprints(value_fps: st.vmap, type_fps: st.tmap, unit_fps: Map(), absent:)
 }
@@ -126,13 +117,9 @@ unit_export_fingerprint_get(
 /// Folds an upstream query-set [salt] into one export fingerprint.
 ///
 /// Mirrors `UnitExportFingerprints::with_dependency_salt`.
-salt_def_fingerprint(base: DefFingerprint, salt: Digest) -> DefFingerprint {
-  h0 = hasher_new(1);
-  h1 = hasher_write_tag(h0, 242);
-  h2 = hasher_write_digest(h1, base.digest);
-  h3 = hasher_write_digest(h2, salt);
-  DefFingerprint(digest: hasher_finish(h3))
-}
+salt_def_fingerprint(base: DefFingerprint, salt: Digest) -> DefFingerprint = DefFingerprint(
+  digest: hasher_new(#module).write_tag(242).write_digest(base.digest).write_digest(salt).finish,
+);
 
 /// Canonical sorted set of outgoing symbol queries recorded by one compilation unit.
 ///
@@ -144,22 +131,18 @@ struct UnitSymbolQueries { entries: [SymbolQueryEntry], digest: Digest }
 /// Mirrors `UnitSymbolQueries::from_entries`.
 unit_symbol_queries_from_entries(entries: [SymbolQueryEntry]) -> UnitSymbolQueries {
   st = loop i {
-    initial .h = hasher_write_tag(hasher_new(1), 243);
+    initial .h = hasher_new(#module).write_tag(243);
     while i < entries.len;
-    match entries[i] {
-      #outOfBounds -> {
-        h' = h;
-      },
-      e -> {
-        h1 = hasher_write_str(h, e.key.target_unit);
-        h2 = hasher_write_str(h1, e.key.symbol_name);
-        h3 = hasher_write_tag(h2, ns_index(e.key.namespace));
-        h' = hasher_write_digest(h3, e.fingerprint.digest);
-      },
+    h' = match entries[i] {
+      #outOfBounds -> h,
+      e -> h
+        .write_str(e.key.target_unit)
+        .write_str(e.key.symbol_name)
+        .write_tag(ns_index(e.key.namespace))
+        .write_digest(e.fingerprint.digest),
     };
-    i' = i + 1;
   };
-  UnitSymbolQueries(entries:, digest: if entries.len == 0 then digest_zero() else hasher_finish(st.h))
+  UnitSymbolQueries(entries:, digest: if entries.len == 0 then digest_zero() else st.h.finish)
 }
 
 /// Checks whether every recorded query in [queries] matches the current upstream table in `O(|queries|)`
@@ -174,21 +157,16 @@ unit_symbol_queries_all_unchanged(
   st = loop i {
     initial .ok = true;
     while i < queries.entries.len && ok;
-    match queries.entries[i] {
-      #outOfBounds -> {
-        ok' = ok;
-      },
+    ok' = match queries.entries[i] {
+      #outOfBounds -> ok,
       e -> {
         cur = match upstream[e.key.target_unit] {
           #notFound -> absent,
           fps -> unit_export_fingerprint_get(fps, e.key.symbol_name, e.key.namespace),
         };
-        if !digest_eq(cur.digest, e.fingerprint.digest) {
-          ok' = false;
-        };
+        ok && digest_eq(cur.digest, e.fingerprint.digest)
       },
     };
-    i' = i + 1;
   };
   st.ok
 }
@@ -322,21 +300,21 @@ compute_closed_export_summaries(
     sorted_mems = sort_export_summaries(acc.mems);
     sorted_succs = sort_digests(acc.succs);
     h_mem = loop mi {
-      initial .h = hasher_write_tag(hasher_new(1), 0xF4);
+      initial .h = hasher_new(#module).write_tag(0xF4);
       while mi < sorted_mems.len;
       h' = match sorted_mems[mi] {
         #outOfBounds -> h,
-        it -> hasher_write_digest(hasher_write_str(hasher_write_str(h, it.name), it.kind), it.digest),
+        it -> h.write_str(it.name).write_str(it.kind).write_digest(it.digest),
       };
     }.h;
     h_fin = loop si {
-      initial .h = hasher_write_tag(h_mem, 0xF5);
+      initial .h = h_mem.write_tag(0xF5);
       while si < sorted_succs.len;
       d = sorted_succs[si] else #outOfBounds -> digest_zero();
       dup = si > 0 && digest_eq(d, sorted_succs[si - 1] else #outOfBounds -> digest_zero());
-      h' = if dup then h else hasher_write_digest(h, d);
+      h' = if dup then h else h.write_digest(d);
     }.h;
-    cds' = cds.push(hasher_finish(h_fin));
+    cds' = cds.push(h_fin.finish);
   }.cds;
   loop i {
     initial .out: [ExportSummary] = [];
@@ -352,12 +330,7 @@ compute_closed_export_summaries(
               c = get_int(scc.component_of, u, -1);
               match comp_digests[c] {
                 #outOfBounds -> item.digest,
-                cl -> hasher_finish(
-                  hasher_write_digest(
-                    hasher_write_digest(hasher_write_tag(hasher_new(1), 0xF6), item.digest),
-                    cl,
-                  ),
-                ),
+                cl -> hasher_new(#module).write_tag(0xF6).write_digest(item.digest).write_digest(cl).finish,
               }
             },
           },

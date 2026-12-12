@@ -1,6 +1,8 @@
 //! ZIR lowering for batch array `.patch` and index-edit `.splice` waves (`design/03-04 §4.5`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_splice_fuel.rs
 
 import span.types.{Span};
 

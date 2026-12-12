@@ -1,6 +1,8 @@
 //! Shared ZIR `patch` atom constants and counted `Theta` wave-edit loop builders for map/array/fn updates.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch.rs
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_fuel.rs
 
 import intern.interner.{StringInterner, SymId, interner_get};
 

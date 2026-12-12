@@ -272,7 +272,7 @@ lookup_price(item: Utf8String) -> int =
     else { -1 };
 
 quote_local(item: Utf8String, qty: int) -> Utf8String = {
-    local p = lookup_price(item);
+    p = lookup_price(item);
     if p < 0 { "missing:${item}" } else { "${item}=${nat_to_str(p * qty)}" }
 };
 
@@ -280,12 +280,12 @@ answer_line(ok: bool, item: Utf8String, qty: int, err_pos: int) -> Utf8String =
     if ok { quote_local(item, qty) } else { "bad request at ${nat_to_str(err_pos)}" };
 
 main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = {
-    local r0 = answer_line(true, "apple", 1, 0);
-    local r1 = answer_line(true, "pear", 4, 0);
-    local r2 = answer_line(true, "kiwi", 1, 0);
-    local r3 = answer_line(true, "plum", 10, 0);
-    local r4 = answer_line(false, "", 0, 0);
-    local r5 = answer_line(false, "", 0, 3);
+    r0 = answer_line(true, "apple", 1, 0);
+    r1 = answer_line(true, "pear", 4, 0);
+    r2 = answer_line(true, "kiwi", 1, 0);
+    r3 = answer_line(true, "plum", 10, 0);
+    r4 = answer_line(false, "", 0, 0);
+    r5 = answer_line(false, "", 0, 3);
     (r0, r1, r2, r3, r4, r5)
 };
 "#
@@ -321,7 +321,7 @@ server_handle_rpc(peer_digest: Utf8String, has_store_cap: bool, nonce: int, last
     else if nonce <= 0 || nonce <= last_nonce {{ "#rpcReplayDetected" }}
     else if qty < 0 {{ "#rpcUntrustedPayload" }}
     else {{
-        local p = server_store_price(item);
+        p = server_store_price(item);
         if p < 0 {{ "missing:${{item}}" }} else {{ "${{item}}=${{nat_to_str(p * qty)}}" }}
     }};
 
@@ -330,12 +330,12 @@ client_stub_call(ok: bool, nonce: int, item: Utf8String, qty: int, err_pos: int)
     else {{ "bad request at ${{nat_to_str(err_pos)}}" }};
 
 main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = {{
-    local r0 = client_stub_call(true, 1, "apple", 1, 0);
-    local r1 = client_stub_call(true, 2, "pear", 4, 0);
-    local r2 = client_stub_call(true, 3, "kiwi", 1, 0);
-    local r3 = client_stub_call(true, 4, "plum", 10, 0);
-    local r4 = client_stub_call(false, 5, "", 0, 0);
-    local r5 = client_stub_call(false, 6, "", 0, 3);
+    r0 = client_stub_call(true, 1, "apple", 1, 0);
+    r1 = client_stub_call(true, 2, "pear", 4, 0);
+    r2 = client_stub_call(true, 3, "kiwi", 1, 0);
+    r3 = client_stub_call(true, 4, "plum", 10, 0);
+    r4 = client_stub_call(false, 5, "", 0, 0);
+    r5 = client_stub_call(false, 6, "", 0, 3);
     (r0, r1, r2, r3, r4, r5)
 }};
 "##

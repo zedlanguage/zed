@@ -39,51 +39,66 @@ collect_member_span_facts(
   st = loop i {
     initial .out: [SpanFactEntry] = [];
     while i < sites.len;
-    match sites[i] {
-      #outOfBounds -> {},
+    out' = match sites[i] {
+      #outOfBounds -> out,
       site -> {
         entry_opt: #none | #some(SpanFactEntry) = match member_res_table_get(table, site.expr_id) {
           #some(#memberStructField(_, _, fname, fspan, _)) -> #some(
             SpanFactEntry(
-              start: site.start,
-              end: site.end,
+              start_byte: site.start,
+              end_byte: site.end,
+              line: 0,
+              col: 0,
               name: interner_resolve_or_empty(interner, fname),
               kind: "field",
-              def_start: fspan.start,
-              def_end: fspan.end,
+              inferred_type: #none,
+              failure_atoms: [],
+              def_line: 0,
+              def_col: 0,
+              def_start_byte: fspan.start.raw,
+              def_end_byte: fspan.end.raw,
+              is_def: false,
             ),
           ),
           #some(#memberRecordField(fname, _)) -> #some(
             SpanFactEntry(
-              start: site.start,
-              end: site.end,
+              start_byte: site.start,
+              end_byte: site.end,
+              line: 0,
+              col: 0,
               name: interner_resolve_or_empty(interner, fname),
               kind: "field",
-              def_start: site.start,
-              def_end: site.end,
+              inferred_type: #none,
+              failure_atoms: [],
+              def_line: 0,
+              def_col: 0,
+              def_start_byte: site.start,
+              def_end_byte: site.end,
+              is_def: false,
             ),
           ),
           #some(#memberMethod(_, mname, mspan, _)) -> #some(
             SpanFactEntry(
-              start: site.start,
-              end: site.end,
+              start_byte: site.start,
+              end_byte: site.end,
+              line: 0,
+              col: 0,
               name: interner_resolve_or_empty(interner, mname),
               kind: "method",
-              def_start: mspan.start,
-              def_end: mspan.end,
+              inferred_type: #none,
+              failure_atoms: [],
+              def_line: 0,
+              def_col: 0,
+              def_start_byte: mspan.start.raw,
+              def_end_byte: mspan.end.raw,
+              is_def: false,
             ),
           ),
           #none -> #none,
         };
-        match entry_opt {
-          #some(e) -> {
-            out' = out.push(e);
-          },
-          #none -> {},
-        };
+        match entry_opt { #some(e) -> out.push(e), #none -> out }
       },
     };
-    i' = i + 1;
   };
   st.out
 }

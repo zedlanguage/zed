@@ -9,6 +9,8 @@ import driver.s1_core.error.{DriverError, rt_err};
 
 import driver.s1_core.sort.{ByteEdit};
 
+import driver.s1_core.text.{str_ends_with};
+
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
 
 import resolve.model.{DefId, DefInfo, Namespace};
@@ -40,7 +42,7 @@ def_matches_selector(
   #outOfBounds -> false,
   info -> {
     name = interner_resolve_or_empty(interner, info.name);
-    name == selector || selector.ends_with(".${name}")
+    name == selector || str_ends_with(selector, "." ++ name)
   },
 };
 
@@ -70,24 +72,19 @@ collect_member_rename_edits(
   st = loop i {
     initial .edits: [ByteEdit] = [];
     while i < expr_ids.len && i < expr_ends.len;
-    matched = match (expr_ids[i], expr_ends[i]) {
-      (#outOfBounds, _) -> false,
-      (_, #outOfBounds) -> false,
-      (eid, end_off) -> {
-        ok = match member_res_table_get(table, eid) {
-          #some(#memberStructField(_, _, fname, _, _)) -> fname.raw == target_member.raw,
-          #some(#memberRecordField(fname, _)) -> fname.raw == target_member.raw,
-          #some(#memberMethod(_, mname, _, _)) -> mname.raw == target_member.raw,
-          #none -> false,
-        };
-        if ok && end_off >= old_len {
-          edits' = edits.push(ByteEdit(start: end_off - old_len, end: end_off, text: new_name));
-        };
-        ok
-      },
+    eid = expr_ids[i] else #outOfBounds -> -1;
+    end_off = expr_ends[i] else #outOfBounds -> -1;
+    if eid >= 0 && end_off >= old_len {
+      ok = match member_res_table_get(table, eid) {
+        #some(#memberStructField(_, _, fname, _, _)) -> fname.raw == target_member.raw,
+        #some(#memberRecordField(fname, _)) -> fname.raw == target_member.raw,
+        #some(#memberMethod(_, mname, _, _)) -> mname.raw == target_member.raw,
+        #none -> false,
+      };
+      if ok {
+        edits' = edits.push(ByteEdit(start: end_off - old_len, end: end_off, replacement: new_name));
+      };
     };
-    _ = matched;
-    i' = i + 1;
   };
   st.edits
 }
@@ -103,5 +100,5 @@ check_scope_graph_capture_avoiding(
   namespace: Namespace,
 ) -> #ok | #err(DriverError) = match would_capture_rename(graph, defs, target_def, new_sym, namespace) {
   #none -> #ok,
-  #some(c) -> #err(rt_err("rename capture hazard: ${capture_conflict_as_str(c.kind)}")),
+  #some(c) -> #err(rt_err("rename capture hazard: " ++ capture_conflict_as_str(c.kind))),
 };

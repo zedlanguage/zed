@@ -144,7 +144,8 @@ pub fn run_reuse_fuse_pass_with(
     }
     validate_module(module).map_err(zed_opt::OptError::from)?;
     let can_reshape = allow_rec_transform && !has_unclonable_parallel_nodes(module);
-    let clean_in = sanitize_multi_use_unique(module);
+    let has_loop_plans = !module.theta_plans.is_empty() || !module.frame_plans.is_empty();
+    let clean_in = prepare_reuse_input(module, has_loop_plans);
 
     let (working, rec_fusions_verified) = if can_reshape {
         run_verified_rec_fuse(clean_in.as_ref(), interner, rec_fuse_fn)?
@@ -163,6 +164,10 @@ pub fn run_reuse_fuse_pass_with(
     let reuse_audit = verify_reuse_opt_result(working.as_ref(), &reused, interner)?;
 
     let mut final_mod = reused.module;
+    if has_loop_plans {
+        final_mod.theta_plans = module.theta_plans.clone();
+        final_mod.frame_plans = module.frame_plans.clone();
+    }
     let final_rc = reused.rc_plan;
     downgrade_conflicting_unique_in_place(&mut final_mod);
     validate_module(&final_mod).map_err(zed_opt::OptError::from)?;
@@ -249,7 +254,13 @@ fn run_verified_rec_fuse<'a>(
 
 fn is_isolated_module(module: &ZirModule) -> bool {
     !module.cryptosafe_funcs.is_empty()
-        || module.has_attached_plans()
+        || !module.patch_plans.is_empty()
+        || !module.splice_plans.is_empty()
+        || !module.stream_plans.is_empty()
+        || module
+            .theta_plans
+            .iter()
+            .any(|p| p.key_only_split.cryptosafe_padded_bound.is_some())
         || module.has_par_fork_plans()
         || unsupported_table(module).is_some()
 }
@@ -263,12 +274,21 @@ fn has_unclonable_parallel_nodes(module: &ZirModule) -> bool {
     })
 }
 
-fn sanitize_multi_use_unique(module: &ZirModule) -> Cow<'_, ZirModule> {
-    if find_multi_use_unique_values(module).is_empty() {
+fn prepare_reuse_input(module: &ZirModule, strip_loop_plans: bool) -> Cow<'_, ZirModule> {
+    let multi = find_multi_use_unique_values(module);
+    if multi.is_empty() && !strip_loop_plans {
         return Cow::Borrowed(module);
     }
     let mut cleaned = module.clone();
-    downgrade_conflicting_unique_in_place(&mut cleaned);
+    for vid in multi {
+        if let Some(ef) = cleaned.edge_facts.get_mut(vid.0 as usize) {
+            ef.alias = AliasClass::Shared;
+        }
+    }
+    if strip_loop_plans {
+        cleaned.theta_plans.clear();
+        cleaned.frame_plans.clear();
+    }
     Cow::Owned(cleaned)
 }
 

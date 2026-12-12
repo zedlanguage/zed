@@ -38,7 +38,7 @@ select_affected_subscribers(changed_keys: [Utf8String], subscribers: Map(Utf8Str
     initial .out: [ConeNodeId] = [];
     while i < changed_keys.len;
     key = changed_keys[i] else #outOfBounds -> "";
-    subs = subscribers[key] else #notFound -> [];
+    subs: [int] = subscribers[key] else #notFound -> [];
     inner = loop j {
       initial .s = seen;
       initial .acc = out;
@@ -48,11 +48,9 @@ select_affected_subscribers(changed_keys: [Utf8String], subscribers: Map(Utf8Str
         s' = s.insert(nid);
         acc' = acc.push(cone_node_id(nid));
       };
-      j' = j + 1;
     };
     seen' = inner.s;
     out' = inner.acc;
-    i' = i + 1;
   };
   st.out
 }

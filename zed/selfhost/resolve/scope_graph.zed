@@ -9,7 +9,7 @@ import resolve.deps.intern.{SymId};
 
 import resolve.model.{DefId, Namespace, Resolution, ScopeId, UnitId};
 
-import span.types.{Span};
+import span.types.{Span, span_synthetic};
 
 /// Normative Scope Graph edge label (`design/02-02 §2.5`).
 ///
@@ -208,14 +208,13 @@ scope_graph_scope_at_offset(graph: ScopeGraph, byte_offset: int) -> ScopeId {
     initial .best = graph.root_scope;
     initial .best_len = 2147483647;
     while i < graph.spans.len;
-    sp = graph.spans[i] else #outOfBounds -> Span(file: 0, start: 0, end: 0);
-    covers = sp.start <= byte_offset && byte_offset <= sp.end;
-    span_len = sp.end - sp.start;
+    sp = graph.spans[i] else #outOfBounds -> span_synthetic();
+    covers = sp.start.raw <= byte_offset && byte_offset <= sp.end.raw;
+    span_len = sp.end.raw - sp.start.raw;
     if covers && span_len <= best_len {
       best' = ScopeId(raw: i);
       best_len' = span_len;
     };
-    i' = i + 1;
   };
   st.best
 }

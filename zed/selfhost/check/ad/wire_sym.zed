@@ -1,7 +1,7 @@
 //! Symbolic algebra surface typing rules (`diff`/`derivative`, `integral`, `simplify`, `expand`, `nnf`,
 //! `anf`, `dnf`, `cnf`, `collect`) and local callable binding tracking (`design/04-05 §9.1–§9.2`).
 //!
-//! Mirrors: crates/zed-check/src/ad/wire_sym.rs in pure `SyntaxMode::DotAssign` Zed.
+//! Mirrors: crates/zed-check/src/ad/wire_sym.rs
 
 /// Surface symbolic algebra operator kind recognized by the checker.
 type SymSurfaceOp = #symDiff

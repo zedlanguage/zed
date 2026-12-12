@@ -15,6 +15,8 @@ import resolve.scope_graph.{
   scope_edge_specificity_rank,
 };
 
+import resolve.scope_graph_capture.{def_kind_namespace};
+
 import span.types.{Span};
 
 /// Computes iterative lexical nesting depths from a flat [parents] table in `O(S)`.
@@ -43,12 +45,10 @@ compute_scope_depths(parents: [#none | #some(ScopeId)]) -> [int] {
         #some(pid) -> {
           cur' = pid.raw;
           acc' = acc + 1;
-          step' = step + 1;
         },
       };
     }.acc;
     depths' = depths.push(d);
-    i' = i + 1;
   };
   st.depths
 }
@@ -80,35 +80,27 @@ build_scope_graph(
   decl_st = loop i {
     initial .edges: [ScopeDeclEdge] = [];
     while i < defs.len;
-    match defs[i] {
-      #outOfBounds -> {
-        edges' = edges;
-      },
-      info -> {
-        edge = ScopeDeclEdge(
+    edges' = match defs[i] {
+      #outOfBounds -> edges,
+      info -> edges.push(
+        ScopeDeclEdge(
           name: info.name,
-          namespace: info.namespace,
+          namespace: def_kind_namespace(info.kind),
           edge: #edgeDecl,
           def_id: DefId(raw: i),
-        );
-        edges' = edges.push(edge);
-      },
+        ),
+      ),
     };
-    i' = i + 1;
   };
   imp_st = loop j {
     initial .edges = decl_st.edges;
     while j < log.import_edges.len;
-    match log.import_edges[j] {
-      #outOfBounds -> {
-        edges' = edges;
-      },
-      ie -> {
-        edge = ScopeDeclEdge(name: ie.name, namespace: ie.namespace, edge: ie.edge, def_id: ie.def_id);
-        edges' = edges.push(edge);
-      },
+    edges' = match log.import_edges[j] {
+      #outOfBounds -> edges,
+      ie -> edges.push(
+        ScopeDeclEdge(name: ie.name, namespace: ie.namespace, edge: ie.edge, def_id: ie.def_id),
+      ),
     };
-    j' = j + 1;
   };
   ScopeGraph(root_scope:, parents:, depths:, spans:, decl_edges: imp_st.edges, refs:)
 }
@@ -148,17 +140,10 @@ scope_edges_has_name(edges: [ScopeDeclEdge], name: SymId, ns: Namespace) -> bool
   st = loop i {
     initial .found = false;
     while i < edges.len && !found;
-    match edges[i] {
-      #outOfBounds -> {
-        found' = found;
-      },
-      e -> {
-        if e.name.raw == name.raw && e.namespace == ns {
-          found' = true;
-        };
-      },
+    found' = match edges[i] {
+      #outOfBounds -> found,
+      e -> found || e.name.raw == name.raw && e.namespace == ns,
     };
-    i' = i + 1;
   };
   st.found
 }

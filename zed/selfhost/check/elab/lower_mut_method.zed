@@ -3,6 +3,10 @@
 //! injective `for`-wave updates inside `loop` bodies).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_mut_method/mod.rs
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_mut_method/gen_wire.rs
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_mut_method/kernel.rs
 
 import intern.interner.{SymId};
 

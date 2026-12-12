@@ -1,7 +1,7 @@
 //! Surface AD and symbolic transform metadata (`LinalgCallSite`, `AdSurfaceKind`, `AdInvokeMode`, `AdTarget`,
 //! `AdCallPlan`, `LinalgAdUnitData`, `AdOptions`) (`R6-02a` & `R6-02b`).
 //!
-//! Mirrors: crates/zed-check/src/ad/wire.rs
+//! Helper split from `check.ad.wire` (covering `crates/zed-check/src/ad/wire.rs` shared plan/data structs).
 
 import intern.interner.{SymId};
 

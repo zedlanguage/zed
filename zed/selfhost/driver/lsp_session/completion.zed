@@ -3,6 +3,8 @@
 //!
 //! Mirrors: crates/zed-driver/src/lsp_session/completion.rs
 
+import driver.s1_core.text.{str_starts_with};
+
 /// Standard LSP `CompletionItemKind` classification for Zed completions.
 ///
 /// Mirrors `lsp_session::completion::CompletionItemKind`.
@@ -82,15 +84,10 @@ filter_completions_by_prefix(
   st = loop i {
     initial .out: [LspCompletionItem] = [];
     while i < items.len;
-    match items[i] {
-      #outOfBounds -> {},
-      item -> {
-        if item.label.starts_with(prefix) {
-          out' = out.push(item);
-        };
-      },
+    out' = match items[i] {
+      #outOfBounds -> out,
+      item -> if str_starts_with(item.label, prefix) then out.push(item) else out,
     };
-    i' = i + 1;
   };
   st.out
 };

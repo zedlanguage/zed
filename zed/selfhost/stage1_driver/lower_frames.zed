@@ -371,6 +371,7 @@ struct LoopBodyFrame {
   exposed_flags: [bool],
   hdr_blk: int,
   hdr_vs: [int],
+  prev_hdr_vs: [int],
   while_br: int,
   has_step: bool,
   tail: ExprId | #none,

@@ -214,8 +214,16 @@ local build_exposed_loop_agg(ro: LowerRo, em_in: Emit, fr: LoopBodyFrame, final_
   }
 }
 
+/// Concatenates two flat vreg arrays [a] and [b] in `O(|b|)`.
+concat_vregs(a: [int], b: [int]) -> [int] = loop j {
+  initial .out = a;
+  while j < b.len;
+  out' = out.push(gi(b, j, 0));
+}.out;
+
 /// Wires loop exit block (`exit_blk` with `IR_BLOCK_PARAM`s when `until` or `break` is present), exposing
-/// strictly `initial .x` fields on the Form 2 loop result.
+/// strictly `initial .x` fields on the Form 2 loop result and binding pre-update (`x`) vs post-update (`x'`)
+/// loop variables for Form 3 bare tails.
 close_loop_exit_block(
   ro: LowerRo,
   fr: LoopBodyFrame,
@@ -225,10 +233,11 @@ close_loop_exit_block(
   st_end: LowerSt,
 ) -> (LowerSt, AggVal) | CompileErr {
   need_phi = until_jmp >= 0 || st_end.break_jmps.len > 0;
-  (b_fin, final_vs) = if !need_phi {
+  track_prev = fr.prev_hdr_vs.len > 0;
+  (b_fin, final_vs, prev_final_vs) = if !need_phi {
     (b_ex, exit_blk) = irb_open_block(b_after);
     b_ex2 = if fr.while_br >= 0 then irb_patch_br_else(b_ex, fr.while_br, exit_blk) else b_ex;
-    (b_ex2, fr.hdr_vs)
+    (b_ex2, fr.hdr_vs, if track_prev then fr.prev_hdr_vs else fr.hdr_vs)
   } else {
     (b_wt, w_jmp) = if fr.while_br >= 0 {
       tramp_blk = b_after.block_start.len;
@@ -237,23 +246,24 @@ close_loop_exit_block(
       irb_emit_jmp_placeholder(b2)
     } else { (b_after, -1) };
     (b_ex, exit_blk) = irb_open_block(b_wt);
-    (b_ex1, exit_phis) = alloc_block_params_like(b_ex, fr.hdr_vs);
-    b_ex2 = if w_jmp >= 0 then irb_patch_jmp_phi(b_ex1, w_jmp, exit_blk, exit_phis, fr.hdr_vs) else b_ex1;
-    b_ex3 = if until_jmp >= 0 then irb_patch_jmp_phi(
-      b_ex2,
-      until_jmp,
-      exit_blk,
-      exit_phis,
-      next_vs,
-    ) else b_ex2;
+    (b_ex1a, exit_phis) = alloc_block_params_like(b_ex, fr.hdr_vs);
+    (b_ex1, prev_phis) = if track_prev { alloc_block_params_like(b_ex1a, fr.prev_hdr_vs) } else {
+      (b_ex1a, [])
+    };
+    all_phis = if track_prev then concat_vregs(exit_phis, prev_phis) else exit_phis;
+    w_src = if track_prev then concat_vregs(fr.hdr_vs, fr.prev_hdr_vs) else fr.hdr_vs;
+    u_src = if track_prev then concat_vregs(next_vs, fr.hdr_vs) else next_vs;
+    b_ex2 = if w_jmp >= 0 then irb_patch_jmp_phi(b_ex1, w_jmp, exit_blk, all_phis, w_src) else b_ex1;
+    b_ex3 = if until_jmp >= 0 then irb_patch_jmp_phi(b_ex2, until_jmp, exit_blk, all_phis, u_src) else b_ex2;
     b_ex4 = loop k {
       initial .b = b_ex3;
       while k < st_end.break_jmps.len;
       bj = gi(st_end.break_jmps, k, -1);
       sn = st_end.break_snaps[k] else #outOfBounds -> fr.hdr_vs;
-      b' = irb_patch_jmp_phi(b, bj, exit_blk, exit_phis, sn);
+      b_src = if track_prev then concat_vregs(sn, fr.prev_hdr_vs) else sn;
+      b' = irb_patch_jmp_phi(b, bj, exit_blk, all_phis, b_src);
     }.b;
-    (b_ex4, exit_phis)
+    (b_ex4, exit_phis, if track_prev then prev_phis else exit_phis)
   };
   match build_exposed_loop_agg(ro, Emit(b: b_fin, exts: st_end.exts), fr, final_vs) {
     #err(e) -> #err(e),
@@ -263,7 +273,7 @@ close_loop_exit_block(
         while k < fr.names.len;
         out' = out.push((fr.names[k] else #outOfBounds -> "") ++ "'");
       }.out;
-      ex_env0 = bind_loop_vals(fr.outer_env, fr.names, fr.shapes, final_vs);
+      ex_env0 = bind_loop_vals(fr.outer_env, fr.names, fr.shapes, prev_final_vs);
       ex_env = bind_loop_vals(ex_env0, p_names, fr.shapes, final_vs);
       (
         LowerSt(
@@ -300,7 +310,14 @@ close_loop_exit_block(
 ///
 /// ## Returns
 /// Pair `(updated_builder, until_exit_jmp_idx)`.
-emit_until_split(b: IrBuilder, v_stop: int, hdr_blk: int, hdr_vs: [int], next_vs: [int]) -> (IrBuilder, int) {
+emit_until_split(
+  b: IrBuilder,
+  v_stop: int,
+  hdr_blk: int,
+  hdr_vs: [int],
+  prev_hdr_vs: [int],
+  next_vs: [int],
+) -> (IrBuilder, int) {
   u_tramp = b.block_start.len;
   (b1, ubr) = irb_emit_br_placeholder(b, v_stop, u_tramp);
   (b2, _ut) = irb_open_block(b1);
@@ -309,5 +326,7 @@ emit_until_split(b: IrBuilder, v_stop: int, hdr_blk: int, hdr_vs: [int], next_vs
   b4 = irb_patch_br_else(b3, ubr, back_blk);
   (b5, _bb) = irb_open_block(b4);
   (b6, bj) = irb_emit_jmp_placeholder(b5);
-  (irb_patch_jmp_phi(b6, bj, hdr_blk, hdr_vs, next_vs), u_exit_jmp)
+  all_hdr = if prev_hdr_vs.len > 0 then concat_vregs(hdr_vs, prev_hdr_vs) else hdr_vs;
+  all_nxt = if prev_hdr_vs.len > 0 then concat_vregs(next_vs, hdr_vs) else next_vs;
+  (irb_patch_jmp_phi(b6, bj, hdr_blk, all_hdr, all_nxt), u_exit_jmp)
 }
