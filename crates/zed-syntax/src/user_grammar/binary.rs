@@ -298,11 +298,13 @@ impl<'a> DecodeState<'a> {
             BinaryItemPlan::CountedRepeat {
                 field,
                 count_field,
+                min_count,
                 elem_bit_width,
                 elem,
             } => self.decode_counted_repeat(
                 *field,
                 *count_field,
+                *min_count,
                 *elem_bit_width,
                 elem,
                 reader,
@@ -394,10 +396,15 @@ impl<'a> DecodeState<'a> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "counted repeat decoder checks min_count, bit bounds, and pushes element tasks"
+    )]
     fn decode_counted_repeat(
         &mut self,
         field: SymId,
         count_field: SymId,
+        min_count: usize,
         elem_bit_width: u64,
         elem: &'a BinaryItemPlan,
         reader: &BitReader<'_>,
@@ -407,6 +414,9 @@ impl<'a> DecodeState<'a> {
         let Ok(count) = usize::try_from(count_i) else {
             return Err(self.field_err(reader, "non-negative count", field));
         };
+        if count < min_count {
+            return Err(self.field_err(reader, "non-empty counted repeat", field));
+        }
         let needed = (count as u64).checked_mul(elem_bit_width);
         if needed.is_none_or(|n| n > reader.remaining_bits()) {
             return Err(binary_syntax_error(

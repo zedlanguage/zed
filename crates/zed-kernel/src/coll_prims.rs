@@ -358,6 +358,7 @@ impl EvalSession<'_, '_> {
                     return Err(KernelError::UnboundedFamily("map.get").into());
                 }
                 Ok(match &key {
+                    Value::Atom { .. } => key,
                     Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
                     _ => nf(),
                 })

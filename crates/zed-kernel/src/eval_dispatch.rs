@@ -103,6 +103,7 @@ impl EvalSession<'_, '_> {
                     tid,
                     next_idx: 1,
                     acc_bool: identity,
+                    saw_absorbing: false,
                     first_atom: None,
                 });
                 Ok(StepTarget::Eval(first))
@@ -128,6 +129,7 @@ impl EvalSession<'_, '_> {
             tid,
             next_idx,
             mut acc_bool,
+            mut saw_absorbing,
             mut first_atom,
         } = frame
         else {
@@ -143,15 +145,20 @@ impl EvalSession<'_, '_> {
                     ParBoolOp::And => acc_bool && b,
                     ParBoolOp::Or => acc_bool || b,
                 };
-                if !full_scan && b == absorbing {
-                    return Ok(FrameResult::Next(StepTarget::Apply(Value::Bool(absorbing))));
+                if b == absorbing {
+                    if !full_scan {
+                        return Ok(FrameResult::Next(StepTarget::Apply(Value::Bool(absorbing))));
+                    }
+                    if first_atom.is_none() {
+                        saw_absorbing = true;
+                    }
                 }
             }
             Value::Atom { .. } => {
                 if !full_scan {
                     return Ok(FrameResult::Next(StepTarget::Apply(val)));
                 }
-                if first_atom.is_none() {
+                if !saw_absorbing && first_atom.is_none() {
                     first_atom = Some(val);
                 }
             }
@@ -172,6 +179,7 @@ impl EvalSession<'_, '_> {
                 tid,
                 next_idx: next_idx + 1,
                 acc_bool,
+                saw_absorbing,
                 first_atom,
             });
             return Ok(FrameResult::Next(StepTarget::Eval(next_op)));
@@ -332,6 +340,7 @@ impl EvalSession<'_, '_> {
                 .cloned()
                 .unwrap_or_else(|| Value::atom(self.atoms.not_found)))),
             (Prim::At, Value::Range(r)) => Some(Ok(match idx_val {
+                Value::Atom { .. } => idx_val.clone(),
                 Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
                 _ => Value::atom(self.atoms.out_of_bounds),
             })),

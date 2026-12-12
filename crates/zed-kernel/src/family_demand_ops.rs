@@ -353,6 +353,7 @@ impl EvalSession<'_, '_> {
                     .unwrap_or_else(|| self.miss_atom_for(fid)),
             ),
             LazyFamilyNode::Range(r) => LookupPlan::Ready(match key {
+                Value::Atom { .. } => key.clone(),
                 Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
                 _ => Value::atom(self.atoms.out_of_bounds),
             }),

@@ -306,8 +306,16 @@ impl Fmt<'_> {
             self.push_char('\n');
         }
         if let Some(t) = tail {
+            let wrap_lambda =
+                stmts.is_empty() && matches!(self.arena.expr(t), Some(Expr::Lambda { .. }));
             self.push_indent(ind + 1);
+            if wrap_lambda {
+                self.push_char('(');
+            }
             self.push_expr(t, PREC_LAMBDA, ind + 1, false);
+            if wrap_lambda {
+                self.push_char(')');
+            }
             self.push_char('\n');
         }
         self.push_indent(ind);

@@ -155,27 +155,22 @@ impl EvalSession<'_, '_> {
                     .families
                     .pvec_root(*fid)
                     .unwrap_or(crate::pseq::EMPTY_SEQ);
-                let len = self.families.pvecs.to_vec(root).len();
+                let len = self.families.pvecs.len(root);
                 (0..len).map(|i| Value::Str(format!("[{i}]"))).collect()
             }
             Value::Range(r) => {
-                let Some(end) = &r.end else {
+                if r.is_unbounded() {
+                    return Ok(Value::atom(self.atoms.invalid));
+                }
+                let Some(last) = r.last() else {
+                    return Ok(Value::Tuple(Vec::new()));
+                };
+                let (Some(start), Some(stop)) = (r.start.to_i64(), last.to_i64()) else {
                     return Ok(Value::atom(self.atoms.invalid));
                 };
-                let start = r.start.to_i64().unwrap_or(0);
-                let stop = end.to_i64().unwrap_or(0);
-                let last = if r.inclusive {
-                    stop
-                } else {
-                    stop.saturating_sub(1)
-                };
-                if start <= last {
-                    (start..=last)
-                        .map(|k| Value::Str(format!("[{k}]")))
-                        .collect()
-                } else {
-                    Vec::new()
-                }
+                (start..=stop)
+                    .map(|k| Value::Str(format!("[{k}]")))
+                    .collect()
             }
             _ => {
                 let mut mat = self.materialize_value(coll)?;

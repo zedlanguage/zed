@@ -80,8 +80,8 @@ impl EvalSession<'_, '_> {
         let entries = self.materialize_coll_entries(Prim::MapImage, "image", base)?;
         let mut img = BTreeMap::new();
         for (_, v) in entries {
-            let vk = self.normalize_key_if_lazy(v.clone())?;
-            img.insert(vk, v);
+            let vk = self.normalize_key_if_lazy(v)?;
+            img.insert(vk.clone(), vk);
         }
         Ok(Value::Family(img))
     }
@@ -238,23 +238,32 @@ fn build_min_key_classes(nodes: &[Value], edges: &[(Value, Value)]) -> Value {
         node_idx.insert(node, idx);
     }
     let mut parent: Vec<usize> = (0..n).collect();
+    let mut rank: Vec<u8> = vec![0; n];
+    let mut min_node: Vec<usize> = (0..n).collect();
     for (a, b) in edges {
         if let (Some(&ia), Some(&ib)) = (node_idx.get(a), node_idx.get(b)) {
             let ra = uf_find(&mut parent, ia);
             let rb = uf_find(&mut parent, ib);
-            // `nodes` is sorted ascending in canonical key order, so attaching the
-            // larger root to the smaller guarantees each component's root is its minimum key.
-            if ra < rb {
-                parent[rb] = ra;
-            } else if rb < ra {
-                parent[ra] = rb;
+            if ra != rb {
+                let rep_min = min_node[ra].min(min_node[rb]);
+                if rank[ra] < rank[rb] {
+                    parent[ra] = rb;
+                    min_node[rb] = rep_min;
+                } else {
+                    parent[rb] = ra;
+                    min_node[ra] = rep_min;
+                    if rank[ra] == rank[rb] {
+                        rank[ra] = rank[ra].saturating_add(1);
+                    }
+                }
             }
         }
     }
     let mut buckets: Vec<Vec<(Value, Value)>> = vec![Vec::new(); n];
     for (idx, node) in nodes.iter().enumerate() {
         let root = uf_find(&mut parent, idx);
-        buckets[root].push((node.clone(), Value::Unit));
+        let key_idx = min_node[root];
+        buckets[key_idx].push((node.clone(), Value::Unit));
     }
     let out = buckets
         .into_iter()

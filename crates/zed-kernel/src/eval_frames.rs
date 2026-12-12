@@ -104,6 +104,7 @@ pub(crate) enum Frame {
         tid: TermId,
         next_idx: usize,
         acc_bool: bool,
+        saw_absorbing: bool,
         first_atom: Option<Value>,
     },
     ParFork {
@@ -318,9 +319,9 @@ pub(crate) fn apply_range_start(
     if val.is_atom() {
         return Ok(FrameResult::Next(StepTarget::Apply(val)));
     }
-    let Ok(start) = val.into_int() else {
-        return Err(KernelError::TypeMismatch { prim: Prim::Lt });
-    };
+    let start = val
+        .into_int()
+        .map_err(|_| KernelError::TypeMismatch { prim: Prim::Lt })?;
     Ok(FrameResult::Next(StepTarget::Apply(Value::Range(
         IntRange::open(start),
     ))))
@@ -333,13 +334,24 @@ pub(crate) fn range_end(
     atoms: BuiltinAtoms,
 ) -> Result<FrameResult, KernelError> {
     if start.is_atom() || val.is_atom() {
-        let found: Vec<Value> = [start, val].into_iter().filter(Value::is_atom).collect();
-        let merged = merge_failure_atoms(found, atoms);
-        return Ok(FrameResult::Next(StepTarget::Apply(merged)));
+        let mut found = Vec::new();
+        for v in [start, val] {
+            match v {
+                Value::Atom { .. } => found.push(v),
+                Value::Int(_) => {}
+                _ => return Err(KernelError::TypeMismatch { prim: Prim::Lt }),
+            }
+        }
+        return Ok(FrameResult::Next(StepTarget::Apply(merge_failure_atoms(
+            found, atoms,
+        ))));
     }
-    let (Ok(lo), Ok(hi)) = (start.into_int(), val.into_int()) else {
-        return Err(KernelError::TypeMismatch { prim: Prim::Lt });
-    };
+    let lo = start
+        .into_int()
+        .map_err(|_| KernelError::TypeMismatch { prim: Prim::Lt })?;
+    let hi = val
+        .into_int()
+        .map_err(|_| KernelError::TypeMismatch { prim: Prim::Lt })?;
     let range = if inclusive {
         IntRange::closed(lo, hi)
     } else {
@@ -464,29 +476,21 @@ impl EvalSession<'_, '_> {
     }
 }
 
-fn first_update_sym(updates: &[(SymId, TermId)]) -> SymId {
-    updates.first().map_or(SymId(0), |&(n, _)| n)
-}
-
 pub(crate) fn apply_record_with(
     updates: &[(SymId, TermId)],
     vals: Vec<Value>,
 ) -> Result<FrameResult, KernelError> {
     let mut iter = vals.into_iter();
-    let Some(mut base) = iter.next() else {
-        return Err(KernelError::MissingField(first_update_sym(updates)));
-    };
+    let fallback_sym = updates.first().map_or(SymId(0), |&(n, _)| n);
+    let mut base = iter.next().ok_or(KernelError::MissingField(fallback_sym))?;
     match base {
         Value::Atom { .. } => Ok(FrameResult::Next(StepTarget::Apply(base))),
         Value::Record(ref mut map) => {
             for (&(name, _), val) in updates.iter().zip(iter) {
-                let Some(slot) = map.get_mut(&name) else {
-                    return Err(KernelError::MissingField(name));
-                };
-                *slot = val;
+                *map.get_mut(&name).ok_or(KernelError::MissingField(name))? = val;
             }
             Ok(FrameResult::Next(StepTarget::Apply(base)))
         }
-        _ => Err(KernelError::MissingField(first_update_sym(updates))),
+        _ => Err(KernelError::MissingField(fallback_sym)),
     }
 }

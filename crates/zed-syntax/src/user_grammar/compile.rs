@@ -116,6 +116,7 @@ pub(crate) enum BinaryItemPlan {
     CountedRepeat {
         field: SymId,
         count_field: SymId,
+        min_count: usize,
         elem_bit_width: u64,
         elem: Box<BinaryItemPlan>,
     },

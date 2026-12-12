@@ -14,29 +14,13 @@ const F32_FMA_SAFE_MIN: f32 = 1.262_177_4e-29; // 2^-96 (>> 2^-102)
 /// Exact IEEE 754 round-to-nearest-ties-to-even conversion of an arbitrary [`Rat`] to `f64`.
 #[must_use]
 pub fn rat_to_f64_exact(r: &Rat) -> f64 {
-    if r.is_zero() {
-        return 0.0;
-    }
-    let neg = r.is_negative();
-    let num = r.num_ref().abs();
-    let den = r.den_ref();
-    let bits = pack_ieee_from_ratio(&num, den, 53, -1022, 1023, 1023);
-    let sign = if neg { 1u64 << 63 } else { 0 };
-    f64::from_bits(sign | bits)
+    r.to_f64_rne()
 }
 
 /// Exact IEEE 754 round-to-nearest-ties-to-even conversion of an arbitrary [`Rat`] to `f32`.
 #[must_use]
 pub fn rat_to_f32_exact(r: &Rat) -> f32 {
-    if r.is_zero() {
-        return 0.0;
-    }
-    let neg = r.is_negative();
-    let num = r.num_ref().abs();
-    let den = r.den_ref();
-    let bits = pack_ieee_from_ratio(&num, den, 24, -126, 127, 127) as u32;
-    let sign = if neg { 1u32 << 31 } else { 0 };
-    f32::from_bits(sign | bits)
+    r.to_f32_rne()
 }
 
 /// Evaluates the symbolic composite factor of `ratio_exp` (`r * pi^k * prod(b_i^q_i)`)
@@ -174,81 +158,6 @@ pub fn cmp_float_affine_f32(
     let xr = f32_to_exact_rat(x);
     let yr = f32_to_exact_rat(y);
     Some(xr.mul(s1).add(o1).cmp(&yr.mul(s2).add(o2)))
-}
-
-fn pack_ieee_from_ratio(num: &Int, den: &Int, prec: i32, e_min: i32, e_max: i32, bias: i32) -> u64 {
-    let diff = num.bit_len() as i64 - den.bit_len() as i64;
-    if diff > i64::from(e_max) + 1 {
-        return ((e_max + bias + 1) as u64) << (prec - 1);
-    }
-    if diff < i64::from(e_min - prec) {
-        return 0;
-    }
-    let mut e = diff as i32;
-    if cmp_shifted(num, den, e) == Ordering::Less {
-        e -= 1;
-    }
-    if e > e_max {
-        return ((e_max + bias + 1) as u64) << (prec - 1);
-    }
-    if e < e_min - prec {
-        return 0;
-    }
-    let subnormal = e < e_min;
-    let shift = if subnormal {
-        e_min - (prec - 1)
-    } else {
-        e - (prec - 1)
-    };
-    let (q, rem, denom) = div_rem_shifted(num, den, shift);
-    let two_rem = rem.add(&rem);
-    let round_up = match two_rem.cmp(&denom) {
-        Ordering::Greater => true,
-        Ordering::Equal => q.is_odd(),
-        Ordering::Less => false,
-    };
-    let mut sig = q.as_small().unwrap_or(0) as u64;
-    if round_up {
-        sig += 1;
-    }
-    let limit = 1u64 << prec;
-    if subnormal {
-        return if sig >= (limit >> 1) {
-            1u64 << (prec - 1)
-        } else {
-            sig
-        };
-    }
-    let mut exp = e;
-    if sig >= limit {
-        sig >>= 1;
-        exp += 1;
-        if exp > e_max {
-            return ((e_max + bias + 1) as u64) << (prec - 1);
-        }
-    }
-    let biased = (exp + bias) as u64;
-    let mant_mask = (1u64 << (prec - 1)) - 1;
-    (biased << (prec - 1)) | (sig & mant_mask)
-}
-
-fn cmp_shifted(num: &Int, den: &Int, e: i32) -> Ordering {
-    if e >= 0 {
-        num.cmp(&mul_pow2(den, e as u32))
-    } else {
-        mul_pow2(num, (-e) as u32).cmp(den)
-    }
-}
-
-fn div_rem_shifted(num: &Int, den: &Int, shift: i32) -> (Int, Int, Int) {
-    let (n, d) = if shift >= 0 {
-        (num.clone(), mul_pow2(den, shift as u32))
-    } else {
-        (mul_pow2(num, (-shift) as u32), den.clone())
-    };
-    let q = n.div_euclid(&d).unwrap_or(Int::zero());
-    let rem = n.sub(&q.mul(&d));
-    (q, rem, d)
 }
 
 pub(crate) fn mul_pow2(x: &Int, mut shift: u32) -> Int {

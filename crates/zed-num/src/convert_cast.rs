@@ -63,7 +63,7 @@ pub fn int_to_f32_round(value: &Int) -> f32 {
 /// Truncates an exact canonical [`Rat`] toward zero into an [`Int`].
 #[must_use]
 pub fn rat_to_int_trunc(value: &Rat) -> Int {
-    Int::from_bigint(value.num().as_bigint() / value.den().as_bigint())
+    value.trunc()
 }
 
 /// Converts an exact canonical [`Rat`] to IEEE 754 `f64` with exact

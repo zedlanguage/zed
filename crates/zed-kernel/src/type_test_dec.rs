@@ -69,7 +69,7 @@ pub(crate) fn decode_spec(bytes: &[u8]) -> Option<KTypeSpec> {
     for _ in 0..count {
         nodes.push(decode_node(bytes, &mut cur, count)?);
     }
-    if cur != bytes.len() {
+    if cur != bytes.len() || !is_acyclic_type_dag(&nodes, root) {
         return None;
     }
     Some(KTypeSpec {
@@ -77,6 +77,58 @@ pub(crate) fn decode_spec(bytes: &[u8]) -> Option<KTypeSpec> {
         root,
         nodes,
     })
+}
+
+fn visit_type_child(child: usize, color: &[u8], stack: &mut Vec<(usize, bool)>) -> bool {
+    if color[child] == 1 {
+        return false;
+    }
+    if color[child] == 0 {
+        stack.push((child, false));
+    }
+    true
+}
+
+fn is_acyclic_type_dag(nodes: &[KTypeNode], root: usize) -> bool {
+    // Iterative 3-color DFS (0 = unvisited, 1 = active, 2 = done) over `root`'s reachable DAG.
+    let mut color = vec![0u8; nodes.len()];
+    let mut stack: Vec<(usize, bool)> = vec![(root, false)];
+    while let Some((idx, finish)) = stack.pop() {
+        if finish {
+            color[idx] = 2;
+            continue;
+        }
+        if color[idx] == 2 {
+            continue;
+        }
+        color[idx] = 1;
+        stack.push((idx, true));
+        let ok = match &nodes[idx] {
+            KTypeNode::AtomPayload { payload: child, .. }
+            | KTypeNode::Array(child)
+            | KTypeNode::Not(child) => visit_type_child(*child, &color, &mut stack),
+            KTypeNode::Tuple(children)
+            | KTypeNode::Union(children)
+            | KTypeNode::Inter(children) => children
+                .iter()
+                .all(|&c| visit_type_child(c, &color, &mut stack)),
+            KTypeNode::Record { fields, .. } => fields
+                .iter()
+                .all(|&(_, c)| visit_type_child(c, &color, &mut stack)),
+            KTypeNode::Carrier(_)
+            | KTypeNode::BoolLit(_)
+            | KTypeNode::IntBound { .. }
+            | KTypeNode::IntMod { .. }
+            | KTypeNode::IntSet(_)
+            | KTypeNode::FloatBound { .. }
+            | KTypeNode::AtomTag(_)
+            | KTypeNode::AtomBare(_) => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn read_u8(b: &[u8], c: &mut usize) -> Option<u8> {
@@ -173,11 +225,16 @@ fn decode_int_set(b: &[u8], c: &mut usize) -> Option<KTypeNode> {
     if b.len().saturating_sub(*c) < len.checked_mul(16)? {
         return None;
     }
-    let mut ivs = Vec::with_capacity(len);
+    let mut ivs: Vec<(i64, i64)> = Vec::with_capacity(len);
     for _ in 0..len {
         let lo = read_i64(b, c)?;
         let hi = read_i64(b, c)?;
         if lo > hi {
+            return None;
+        }
+        if let Some(&(_, prev_hi)) = ivs.last()
+            && i128::from(lo) <= i128::from(prev_hi) + 1
+        {
             return None;
         }
         ivs.push((lo, hi));

@@ -74,6 +74,7 @@ impl EvalSession<'_, '_> {
                 Ok(EvalOutcome::Value(Value::atom(miss)))
             }
             Value::Range(r) => Ok(EvalOutcome::Value(match &key {
+                Value::Atom { .. } => key,
                 Value::Int(k) if r.contains_int(k) => Value::Int(k.clone()),
                 _ => Value::atom(self.atoms.out_of_bounds),
             })),

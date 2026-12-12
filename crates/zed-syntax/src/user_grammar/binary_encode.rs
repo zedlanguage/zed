@@ -170,9 +170,19 @@ impl CompiledUserGrammar {
             BinaryItemPlan::CountedRepeat {
                 field,
                 count_field,
+                min_count,
                 elem,
                 ..
-            } => self.encode_counted(*field, *count_field, elem, val, struct_ctx, doc, tasks),
+            } => self.encode_counted(
+                *field,
+                *count_field,
+                *min_count,
+                elem,
+                val,
+                struct_ctx,
+                doc,
+                tasks,
+            ),
             BinaryItemPlan::TaggedUnion {
                 field,
                 tag_field,
@@ -228,12 +238,13 @@ impl CompiledUserGrammar {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "counted repeat serializer verifies relational count field and schedules element tasks"
+        reason = "counted repeat serializer verifies relational count field, min_count, and schedules element tasks"
     )]
     fn encode_counted<'a>(
         &'a self,
         field: SymId,
         count_field: SymId,
+        min_count: usize,
         elem: &'a BinaryItemPlan,
         val: ParsedValueId,
         struct_ctx: Option<ParsedValueId>,
@@ -251,6 +262,12 @@ impl CompiledUserGrammar {
                 detail: "expected List node for counted repeat".to_owned(),
             });
         };
+        if (items_len as usize) < min_count {
+            return Err(GrammarExecError::SerializeMismatch {
+                rule: self.sym_str(field).to_owned(),
+                detail: "non-empty counted repeat requires at least 1 item".to_owned(),
+            });
+        }
         if let Some(sid) = struct_ctx
             && let Some(cf_val) = doc.field_by_name(sid, self.sym_str(count_field))
             && let Some(ParsedNode::Scalar(sv)) = doc.node(cf_val)

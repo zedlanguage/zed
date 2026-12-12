@@ -230,6 +230,9 @@ impl EvalSession<'_, '_> {
                 Ok(None)
             }
             LookupAction::TakeSlice(source, start, end) => {
+                if key.is_atom() && self.try_range_domain(source).is_some() {
+                    return Ok(Some(key.clone()));
+                }
                 if !self.take_slice_contains_key(fid, source, start, end, key)? {
                     return Ok(Some(self.miss_atom_for(fid)));
                 }

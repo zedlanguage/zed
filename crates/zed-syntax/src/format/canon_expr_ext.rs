@@ -258,11 +258,18 @@ impl CanonFmt<'_> {
             && let Some(t) = tail
             && !matches!(self.arena.expr(t), Some(Expr::Block { .. }))
         {
+            let wrap_lambda = matches!(self.arena.expr(t), Some(Expr::Lambda { .. }));
             self.begin_frame();
             self.push_char('{');
             self.begin_frame();
             self.push_line();
+            if wrap_lambda {
+                self.push_char('(');
+            }
             self.push_expr(t, PREC_LAMBDA, false);
+            if wrap_lambda {
+                self.push_char(')');
+            }
             self.end_nest();
             self.push_line();
             self.push_char('}');
@@ -299,11 +306,19 @@ impl CanonFmt<'_> {
         if let Some(t) = tail {
             let tstart = self.expr_start(t);
             let tend = self.expr_end(t);
+            let wrap_lambda =
+                stmts.is_empty() && matches!(self.arena.expr(t), Some(Expr::Lambda { .. }));
             if !stmts.is_empty() {
                 self.push_hard_line();
             }
             self.push_drain_leading(tstart, false, prev_end, false);
+            if wrap_lambda {
+                self.push_char('(');
+            }
             self.push_expr(t, PREC_LAMBDA, false);
+            if wrap_lambda {
+                self.push_char(')');
+            }
             self.push_drain_trailing(tend, block_end, true);
             prev_end = Some(tend);
         }

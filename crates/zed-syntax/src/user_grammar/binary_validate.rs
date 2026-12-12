@@ -280,10 +280,18 @@ impl<'a> ValidateState<'a> {
             ),
             BinaryItemPlan::CountedRepeat {
                 count_field,
+                min_count,
                 elem_bit_width,
                 elem,
                 ..
-            } => self.validate_counted(*count_field, *elem_bit_width, elem, rule, reader),
+            } => self.validate_counted(
+                *count_field,
+                *min_count,
+                *elem_bit_width,
+                elem,
+                rule,
+                reader,
+            ),
             BinaryItemPlan::TaggedUnion {
                 tag_field,
                 sorted_tags,
@@ -364,6 +372,7 @@ impl<'a> ValidateState<'a> {
     fn validate_counted(
         &mut self,
         count_field: SymId,
+        min_count: usize,
         elem_bit_width: u64,
         elem: &'a BinaryItemPlan,
         rule: UserRuleId,
@@ -374,6 +383,13 @@ impl<'a> ValidateState<'a> {
             .lookup_scope(count_field)
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| binary_syntax_error(reader.byte_pos(), "non-negative count", rname))?;
+        if count < min_count {
+            return Err(binary_syntax_error(
+                reader.byte_pos(),
+                "non-empty counted repeat",
+                rname,
+            ));
+        }
         let needed = (count as u64).checked_mul(elem_bit_width);
         if needed.is_none_or(|n| n > reader.remaining_bits()) {
             return Err(binary_syntax_error(

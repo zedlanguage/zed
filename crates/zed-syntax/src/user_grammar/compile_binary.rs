@@ -8,7 +8,9 @@ use zed_intern::SymId;
 
 use super::compile::{BinaryItemPlan, BinaryRulePlan, CompiledUserGrammar};
 use super::error::GrammarVerifyError;
-use super::ir::{BitOrder, Endianness, GExpr, GExprId, GrammarFacet, RuleKind, UserGrammarSpec};
+use super::ir::{
+    BitOrder, Endianness, GExpr, GExprId, GrammarFacet, RepeatKind, RuleKind, UserGrammarSpec,
+};
 use super::verify::GrammarVerifyReport;
 
 impl CompiledUserGrammar {
@@ -59,6 +61,7 @@ impl CompiledUserGrammar {
         let GExpr::Item {
             capture,
             primary,
+            repeat,
             facets_start,
             facets_len,
             ..
@@ -95,9 +98,11 @@ impl CompiledUserGrammar {
             let elem =
                 self.lower_binary_primary(spec, rname, field, primary, bits_opt, endian, bitorder)?;
             let elem_bit_width = self.binary_plan_bit_width(report, &elem).unwrap_or(8);
+            let min_count = usize::from(repeat == RepeatKind::OneOrMore);
             BinaryItemPlan::CountedRepeat {
                 field,
                 count_field,
+                min_count,
                 elem_bit_width,
                 elem: Box::new(elem),
             }

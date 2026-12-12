@@ -184,11 +184,14 @@ impl EvalSession<'_, '_> {
                 got: args.len(),
             });
         }
-        let memo_store = match self.lookup_memo_call(closure.body, &args) {
-            MemoLookup::Hit(cached) => return Ok(FrameResult::Next(StepTarget::Apply(cached))),
-            MemoLookup::Miss { fn_id, key_digest } => Some(Frame::MemoStore { fn_id, key_digest }),
-            MemoLookup::NotMemoized | MemoLookup::Skip => None,
-        };
+        let memo_store =
+            match self.lookup_memo_call_with_captures(closure.body, &closure.captures, &args) {
+                MemoLookup::Hit(cached) => return Ok(FrameResult::Next(StepTarget::Apply(cached))),
+                MemoLookup::Miss { fn_id, key_digest } => {
+                    Some(Frame::MemoStore { fn_id, key_digest })
+                }
+                MemoLookup::NotMemoized | MemoLookup::Skip => None,
+            };
         let action = self.check_func_fuel_on_call(closure.body, frames);
         let boundary = match action {
             FuelCallAction::Exhausted(atom) => {
@@ -207,11 +210,11 @@ impl EvalSession<'_, '_> {
             }
             self.env = callee_env;
         } else {
-            if let Some(ms) = memo_store {
-                frames.push(ms);
-            }
             if let Some(bf) = boundary {
                 frames.push(bf);
+            }
+            if let Some(ms) = memo_store {
+                frames.push(ms);
             }
             let saved = std::mem::replace(&mut self.env, callee_env);
             self.active_cap_fids.push(None);
@@ -348,6 +351,13 @@ impl EvalSession<'_, '_> {
             scope.rem -= 1;
         }
         Ok(())
+    }
+
+    /// Returns `true` if any active `@fuel(n)` SCC scope on the call stack has tripped.
+    pub(crate) fn any_fuel_scope_tripped(&self) -> bool {
+        self.func_fuel
+            .as_ref()
+            .is_some_and(|st| st.scopes.iter().any(|s| s.tripped))
     }
 
     /// Returns the exhaustion atom if the currently executing fueled SCC frame has tripped.

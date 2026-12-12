@@ -6,7 +6,7 @@ use zed_ds::UnionFind;
 use zed_hash::FastHashMap;
 use zed_num::{Int, Rat};
 
-use crate::acyclic_lin::{AcyclicLinearSolver, LinearSolution};
+use crate::acyclic_lin::{AcyclicLinearSolver, LinearSolution, tighten_unary};
 use crate::bound::Bound;
 use crate::constraint::{CmpOp, LinearConstraint, LinearTerm, UtvpiConstraint, VarId};
 use crate::interval::Interval;
@@ -318,6 +318,61 @@ fn to_linear_constraint(
         });
     }
     LinearConstraint::new(terms, op, Rat::from_int(expr.constant.neg()))
+}
+
+/// Absorbs constant (`0`-term) and unary (`1`-term) affine inequalities into
+/// `bounds`, returning `(absorbed, bounds_changed)`.
+///
+/// Constant contradictions and empty unary domains fail immediately with
+/// [`ShapeError::UnsatConstraints`]. Non-endpoint disequalities (`v != c` with
+/// `c` strictly inside `bounds[v]`) remain active (`absorbed = false`) so later
+/// singleton narrowing still checks them.
+pub(super) fn handle_collapsed_ineq(
+    bounds: &mut [Interval],
+    expr: &AffineSize,
+    op: CmpOp,
+) -> Result<(bool, bool), ShapeError> {
+    match expr.terms.as_slice() {
+        [] => {
+            if eval_cmp_zero(&expr.constant, op) {
+                Ok((true, false))
+            } else {
+                Err(unsat_err(
+                    format!(
+                        "contradictory size inequality `{} {:?} 0`",
+                        expr.constant, op
+                    ),
+                    format!("size inequality `{expr} {op:?} 0` is false"),
+                ))
+            }
+        }
+        [(v, c)] => {
+            let idx = v.0 as usize;
+            let prev = bounds[idx].clone();
+            let coeff = Rat::from_int(c.clone());
+            let rhs = Rat::from_int(expr.constant.neg());
+            let term = LinearTerm {
+                var: VarId(v.0),
+                coeff: coeff.clone(),
+            };
+            if !tighten_unary(bounds, &term, op, &rhs) {
+                return Err(unsat_err(
+                    format!("unsatisfiable unary size inequality `{expr} {op:?} 0`"),
+                    format!("size variable `{v}` has empty domain under `{expr} {op:?} 0`"),
+                ));
+            }
+            let changed = bounds[idx] != prev;
+            let absorbed = if op == CmpOp::Ne {
+                rhs.div(&coeff)
+                    .ok()
+                    .is_none_or(|r| !r.is_integer() || !bounds[idx].contains(&r.floor()))
+            } else {
+                true
+            };
+            Ok((absorbed, changed))
+        }
+        _ => Ok((false, false)),
+    }
 }
 
 pub(super) fn verify_solved_singletons(

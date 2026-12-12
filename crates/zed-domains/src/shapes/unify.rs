@@ -14,7 +14,9 @@ use crate::refusal::DomainRefusal;
 
 use super::expr::{AffineSize, SizeExpr};
 use super::offset_uf::OffsetUnionFind;
-use super::unify_solve::{gcd_normalize_eq, solve_active_constraints, verify_solved_singletons};
+use super::unify_solve::{
+    gcd_normalize_eq, handle_collapsed_ineq, solve_active_constraints, verify_solved_singletons,
+};
 use super::{ShapeError, ShapeProofObligation, ShapeWitness, SizeVarId};
 
 /// Solved affine tensor-size environment with exact tightened `int[0..]` bounds
@@ -267,9 +269,9 @@ impl ShapeUnifier {
             let mut next_ineqs = Vec::with_capacity(active_ineqs.len());
             for (expr, op) in &active_ineqs {
                 let rw = rewrite_via_uf(&mut uf, &bounds, expr);
-                if handle_collapsed_ineq(&rw, *op)? {
-                    progress = true;
-                } else {
+                let (absorbed, narrowed) = handle_collapsed_ineq(&mut bounds, &rw, *op)?;
+                progress |= narrowed;
+                if !absorbed {
                     next_ineqs.push((rw, *op));
                 }
             }
@@ -452,31 +454,5 @@ fn handle_collapsed_eq(bounds: &mut [Interval], eq: &AffineSize) -> Result<bool,
             Ok(true)
         }
         _ => Ok(false),
-    }
-}
-
-fn handle_collapsed_ineq(expr: &AffineSize, op: CmpOp) -> Result<bool, ShapeError> {
-    if !expr.terms.is_empty() {
-        return Ok(false);
-    }
-    let z = Int::zero();
-    let ok = match op {
-        CmpOp::Lt => expr.constant < z,
-        CmpOp::Le => expr.constant <= z,
-        CmpOp::Eq => expr.constant == z,
-        CmpOp::Ne => expr.constant != z,
-        CmpOp::Ge => expr.constant >= z,
-        CmpOp::Gt => expr.constant > z,
-    };
-    if ok {
-        Ok(true)
-    } else {
-        Err(ShapeError::UnsatConstraints {
-            witness: ShapeWitness::constant(format!(
-                "contradictory size inequality `{} {:?} 0`",
-                expr.constant, op
-            )),
-            detail: format!("size inequality `{expr} {op:?} 0` is false"),
-        })
     }
 }

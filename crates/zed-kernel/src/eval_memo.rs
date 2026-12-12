@@ -238,8 +238,19 @@ fn value_contains_closure(root: &Value) -> bool {
     false
 }
 
+#[cfg(test)]
 fn hash_memo_args(
     fn_id: u32,
+    args: &[Value],
+    families: &FamilyArena,
+    interner: Option<&Interner>,
+) -> Option<Digest> {
+    hash_memo_call_key(fn_id, &BTreeMap::new(), args, families, interner)
+}
+
+fn hash_memo_call_key(
+    fn_id: u32,
+    captures: &BTreeMap<SymId, Value>,
     args: &[Value],
     families: &FamilyArena,
     interner: Option<&Interner>,
@@ -247,6 +258,26 @@ fn hash_memo_args(
     let mut h = Hasher::new(Domain::Value);
     h.write_tag(0x5B);
     h.write_u32(fn_id);
+    if captures.values().any(|v| !matches!(v, Value::Closure(_))) {
+        let mut non_clo: Vec<(Option<&str>, SymId, &Value)> = captures
+            .iter()
+            .filter(|(_, v)| !matches!(v, Value::Closure(_)))
+            .map(|(&k, v)| (interner.map(|i| i.resolve_or_empty(k)), k, v))
+            .collect();
+        non_clo.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        h.write_tag(0x5C);
+        h.write_u64(non_clo.len() as u64);
+        for (name, sym, val) in non_clo {
+            if let Some(s) = name {
+                h.write_str(s);
+            } else {
+                h.write_u32(sym.0);
+            }
+            let resolved = resolve_for_memo_hash(val, families)?;
+            let digest = try_value_digest(&resolved, interner).ok()?;
+            h.write_digest(digest);
+        }
+    }
     h.write_u64(args.len() as u64);
     for arg in args {
         let resolved = resolve_for_memo_hash(arg, families)?;
@@ -274,21 +305,32 @@ impl EvalSession<'_, '_> {
             .map_or((0, 0), |s| (s.hits, s.misses))
     }
 
+    #[cfg(test)]
     pub(crate) fn lookup_memo_call(&mut self, body: TermId, args: &[Value]) -> MemoLookup {
-        let fn_id = {
-            let Some(state) = self.func_memo.as_ref() else {
-                return MemoLookup::NotMemoized;
-            };
-            let Some(&id) = state.table.fn_bodies.get(&body) else {
-                return MemoLookup::NotMemoized;
-            };
-            id
-        };
-        let Some(key_digest) = hash_memo_args(fn_id, args, &self.families, self.interner) else {
-            return MemoLookup::Skip;
-        };
-        let Some(state) = self.func_memo.as_mut() else {
+        self.lookup_memo_call_with_captures(body, &BTreeMap::new(), args)
+    }
+
+    pub(crate) fn lookup_memo_call_with_captures(
+        &mut self,
+        body: TermId,
+        captures: &BTreeMap<SymId, Value>,
+        args: &[Value],
+    ) -> MemoLookup {
+        let Self {
+            func_memo,
+            families,
+            interner,
+            ..
+        } = self;
+        let Some(state) = func_memo.as_mut() else {
             return MemoLookup::NotMemoized;
+        };
+        let Some(&fn_id) = state.table.fn_bodies.get(&body) else {
+            return MemoLookup::NotMemoized;
+        };
+        let Some(key_digest) = hash_memo_call_key(fn_id, captures, args, families, *interner)
+        else {
+            return MemoLookup::Skip;
         };
         if let Some(cached) = state.cache.get(&(fn_id, key_digest)).cloned() {
             state.hits += 1;
@@ -299,7 +341,12 @@ impl EvalSession<'_, '_> {
     }
 
     pub(crate) fn store_memo_result(&mut self, fn_id: u32, key_digest: Digest, val: &Value) {
-        if value_contains_fix_pending(val) || value_contains_closure(val) {
+        if self.any_fuel_scope_tripped()
+            || self.in_fix_discovery()
+            || self.tx_journal_depth > 0
+            || value_contains_fix_pending(val)
+            || value_contains_closure(val)
+        {
             return;
         }
         if let Some(state) = self.func_memo.as_mut() {

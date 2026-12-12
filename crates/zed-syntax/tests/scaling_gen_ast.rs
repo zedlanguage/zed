@@ -33,7 +33,7 @@ fn generate_gen_module(n: usize) -> String {
                  initial vel: int = 1 with carryForward;\n    \
                  initial w::frames[-2].pos = -1;\n    \
                  while t < n;\n    \
-                 local tmp = pos + vel;\n    \
+                 tmp = pos + vel;\n    \
                  pos' = pos + tmp;\n    \
                  vel' = vel + 1;\n    \
                  hist'[t + 1] <- pos;\n    \
@@ -55,7 +55,7 @@ fn generate_single_giant_loop(n: usize) -> String {
         let _ = writeln!(
             out,
             "    initial g{i} = {i};\n    \
-             local tmp{i} = g{i} + t;\n    \
+             tmp{i} = g{i} + t;\n    \
              g{i}' = g{i} + tmp{i};\n    \
              p{i}*.step(w::frames[t - 2].g{i});"
         );

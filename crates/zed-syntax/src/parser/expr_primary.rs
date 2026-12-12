@@ -354,6 +354,7 @@ impl Parser<'_> {
             errors,
             self.depth(),
         );
+        sub.mode = self.mode;
         sub.interp_plan = plan;
         sub.interp_cursor = cursor;
         let expr_id = if sub.at_eof() {

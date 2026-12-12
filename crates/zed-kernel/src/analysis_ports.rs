@@ -20,7 +20,8 @@ pub fn has_eager_port_push(arena: &TermArena, root: TermId, ports: &dyn PortHost
 }
 
 /// Memoized eager-port-push detector that also follows
-/// invoked `Lambda` bodies, local `Let`-bound lambdas, and captured `Closure`s.
+/// invoked `Lambda` bodies, local `Let`-bound lambdas, and captured `Closure`s
+/// in strictly `O(V + E)` by deduplicating borrowed capture maps by identity.
 #[must_use]
 pub(crate) fn has_eager_port_push_with_captures(
     arena: &TermArena,
@@ -31,6 +32,8 @@ pub(crate) fn has_eager_port_push_with_captures(
     let mut visited: FastHashSet<(TermId, bool, usize)> = FastHashSet::default();
     let mut local_defs: FastHashMap<SymId, Vec<TermId>> = FastHashMap::default();
     let mut closure_caps: Vec<&BTreeMap<SymId, Value>> = vec![captures];
+    let mut cap_intern: FastHashMap<*const BTreeMap<SymId, Value>, usize> = FastHashMap::default();
+    cap_intern.insert(std::ptr::from_ref(captures), 0);
     let mut work: Vec<(TermId, bool, usize)> = vec![(root, false, 0)];
 
     while let Some((id, call_pos, cap_idx)) = work.pop() {
@@ -47,6 +50,7 @@ pub(crate) fn has_eager_port_push_with_captures(
             ports,
             &mut local_defs,
             &mut closure_caps,
+            &mut cap_intern,
             &mut work,
         ) {
             return true;
@@ -55,13 +59,18 @@ pub(crate) fn has_eager_port_push_with_captures(
     false
 }
 
-fn step_eager_push_term(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal traversal state avoids allocating a wrapper struct per call"
+)]
+fn step_eager_push_term<'a>(
     term: &Term,
     call_pos: bool,
     cap_idx: usize,
     ports: &dyn PortHost,
     local_defs: &mut FastHashMap<SymId, Vec<TermId>>,
-    closure_caps: &mut Vec<&BTreeMap<SymId, Value>>,
+    closure_caps: &mut Vec<&'a BTreeMap<SymId, Value>>,
+    cap_intern: &mut FastHashMap<*const BTreeMap<SymId, Value>, usize>,
     work: &mut Vec<(TermId, bool, usize)>,
 ) -> bool {
     match term {
@@ -84,8 +93,13 @@ fn step_eager_push_term(
                 }
             }
             if let Some(Value::Closure(cl)) = closure_caps[cap_idx].get(sym) {
-                let next_cap = closure_caps.len();
-                closure_caps.push(&cl.captures);
+                let cap_ref: &'a BTreeMap<SymId, Value> = &cl.captures;
+                let ptr = std::ptr::from_ref(cap_ref);
+                let next_cap = *cap_intern.entry(ptr).or_insert_with(|| {
+                    let idx = closure_caps.len();
+                    closure_caps.push(cap_ref);
+                    idx
+                });
                 work.push((cl.body, false, next_cap));
             }
         }
