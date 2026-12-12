@@ -6,7 +6,7 @@
   "publisher": "zedlang",
   "license": "MIT",
   "icon": "images/icon.png",
-  "homepage": "https://zed-live-docs.web.app",
+  "homepage": "https://zedlang.org/",
   "repository": {
     "type": "git",
     "url": "https://github.com/zedlanguage/zed.git"

@@ -2,7 +2,7 @@
 
 Official language support and `zedc lsp` client for the [Zed programming language](https://github.com/zedlanguage/zed).
 
-- **Live Documentation & Interactive Playground:** <https://zed-live-docs.web.app>
+- **Live Documentation & Interactive Playground:** <https://zedlang.org/>
 - **Source Repository & Spec:** <https://github.com/zedlanguage/zed>
 
 ## Features
