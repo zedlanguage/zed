@@ -20,7 +20,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "22"
 
@@ -28,7 +28,20 @@ jobs:
         working-directory: docs/site
         run: npm test
 
+      - name: Check Firebase deploy credentials
+        id: fb_auth
+        env:
+          FIREBASE_SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_ZED_LIVE_DOCS }}
+        run: |
+          if [ -n "$FIREBASE_SA" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Secret FIREBASE_SERVICE_ACCOUNT_ZED_LIVE_DOCS is not configured yet; docs tests passed, skipping live Firebase deploy."
+          fi
+
       - name: Deploy to Firebase Hosting (zed-live-docs)
+        if: steps.fb_auth.outputs.configured == 'true'
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}

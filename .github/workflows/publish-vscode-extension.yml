@@ -32,7 +32,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: "22"
 
@@ -97,9 +97,13 @@ jobs:
           fi
 
       - name: Publish to Open VSX Registry (optional)
-        if: ${{ inputs.dry_run != true && secrets.OVSX_PAT != '' }}
+        if: ${{ inputs.dry_run != true }}
         working-directory: zed/tooling/vscode_ext
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
-          npx --yes ovsx@latest publish zed-vscode.vsix -p "$OVSX_PAT"
+          if [ -n "$OVSX_PAT" ]; then
+            npx --yes ovsx@latest publish zed-vscode.vsix -p "$OVSX_PAT"
+          else
+            echo "OVSX_PAT not set; skipping optional Open VSX publish."
+          fi
