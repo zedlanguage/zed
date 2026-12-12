@@ -7,18 +7,91 @@ use crate::heap::{RtError, RtHeap};
 use crate::heartbeat::{HeartbeatScheduler, WorkerCtx, canonical_tree_split};
 use crate::pam_f64::ExactF64Acc;
 use crate::pam_monoid::canon_f64;
-use crate::par_fold::{F64ReduceOp, MAX_CANON_DEPTH, NeumaierPair, par_fold_map, try_par_fold_map};
+use crate::par_fold::{
+    F64ReduceOp, MAX_CANON_DEPTH, NeumaierPair, try_par_fold_map_scaled, try_reduce_canonical_leaf,
+};
 use crate::par_fold_rt::{
     ParFoldCfg, decode_f64_op, empty_result_word, par_fold_carrier, par_fold_op, par_fold_policy,
     resolve_par_fold_workers,
 };
-use crate::stack::RtContext;
+use crate::pvec::PVEC_BRANCH;
+use crate::stack::{ParFoldSchedSlot, RtContext};
 use crate::word::{Word, builtin_atom};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ElemKind {
+    Int,
+    F64,
+    Bool,
+}
+
+pub(crate) fn infer_fast_kind(first: Word, carrier: u8) -> Option<ElemKind> {
+    match carrier {
+        par_fold_carrier::INT => Some(ElemKind::Int),
+        par_fold_carrier::F64 => Some(ElemKind::F64),
+        par_fold_carrier::BOOL => Some(ElemKind::Bool),
+        _ if first.as_int().is_some() => Some(ElemKind::Int),
+        _ if first.as_f64().is_some() => Some(ElemKind::F64),
+        _ if first.as_bool().is_some() => Some(ElemKind::Bool),
+        _ => None,
+    }
+}
+
+pub(crate) const fn op_valid_for_kind(op: u8, policy: u8, kind: ElemKind) -> bool {
+    if policy != par_fold_policy::CANONICAL_TREE {
+        return matches!(kind, ElemKind::F64) && op == par_fold_op::ADD;
+    }
+    match kind {
+        ElemKind::Int => matches!(
+            op,
+            par_fold_op::ADD
+                | par_fold_op::MUL
+                | par_fold_op::MIN
+                | par_fold_op::MAX
+                | par_fold_op::BIT_AND
+                | par_fold_op::BIT_OR
+                | par_fold_op::BIT_XOR
+        ),
+        ElemKind::F64 => decode_f64_op(op).is_some(),
+        ElemKind::Bool => matches!(op, par_fold_op::AND | par_fold_op::OR),
+    }
+}
+
+pub(crate) fn try_reduce_pvec_leaves(
+    sched_cache: &mut ParFoldSchedSlot,
+    ctx_workers: Option<u32>,
+    len: usize,
+    leaves: &[&[Word]],
+    cfg: ParFoldCfg,
+) -> Option<FoldOut> {
+    let first = *leaves.first()?.first()?;
+    let kind = infer_fast_kind(first, cfg.carrier)?;
+    if !op_valid_for_kind(cfg.op, cfg.policy, kind) {
+        return Some(FoldOut::Word(Word::atom(cfg.type_err_atom)));
+    }
+    let w = resolve_par_fold_workers(ctx_workers, cfg.req_workers, len);
+    let Ok(sched) = RtContext::ensure_par_fold_scheduler(sched_cache, w) else {
+        return Some(FoldOut::Word(Word::atom(builtin_atom::ALLOC_FAILED)));
+    };
+    try_reduce_source_checked(sched, WordSliceSource::Chunks(leaves), kind, cfg).ok()
+}
 
 pub(crate) enum FoldOut {
     Word(Word),
     Int128(i128),
     RetainAtom(Word),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastFoldErr {
+    Overflow,
+    NonHomogeneous,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WordSliceSource<'a> {
+    Flat(&'a [Word]),
+    Chunks(&'a [&'a [Word]]),
 }
 
 pub(crate) fn finish_fold_outcome(heap: &mut RtHeap, out: FoldOut) -> Word {
@@ -43,66 +116,127 @@ pub(crate) fn finish_fold_outcome(heap: &mut RtHeap, out: FoldOut) -> Word {
     }
 }
 
-pub(crate) fn reduce_f64_words(sched: &HeartbeatScheduler, items: &[Word], cfg: ParFoldCfg) -> f64 {
+fn try_fold_source<R, M, C>(
+    sched: &HeartbeatScheduler,
+    src: WordSliceSource<'_>,
+    map: &M,
+    combine: &C,
+) -> Result<R, FastFoldErr>
+where
+    R: Send,
+    M: Fn(&Word) -> Result<R, FastFoldErr> + Sync,
+    C: Fn(R, R) -> Result<R, FastFoldErr> + Sync,
+{
+    sched.scope(|ctx| match src {
+        WordSliceSource::Flat(items) => {
+            try_par_fold_map_scaled(ctx, items, ctx.min_grain(), 1, map, combine)
+        }
+        WordSliceSource::Chunks(leaves) => {
+            let chunk_grain = ctx.min_grain().div_ceil(PVEC_BRANCH).max(1);
+            try_par_fold_map_scaled(
+                ctx,
+                leaves,
+                chunk_grain,
+                PVEC_BRANCH,
+                &|chunk| try_reduce_canonical_leaf(chunk, map, combine),
+                combine,
+            )
+        }
+    })
+}
+
+/// Fused single-pass checked parallel reduction over flat `&[Word]` or radix-32
+/// `PVec` leaf slices, rejecting any non-homogeneous element or integer overflow
+/// so the caller can run the exact slow-path atom/BigInt/type-error classifier.
+pub(crate) fn try_reduce_source_checked(
+    sched: &HeartbeatScheduler,
+    src: WordSliceSource<'_>,
+    kind: ElemKind,
+    cfg: ParFoldCfg,
+) -> Result<FoldOut, FastFoldErr> {
+    match kind {
+        ElemKind::F64 => reduce_f64_checked(sched, src, cfg).map(|v| FoldOut::Word(Word::f64(v))),
+        ElemKind::Int => reduce_i64_checked(sched, src, cfg.op),
+        ElemKind::Bool => {
+            reduce_bool_checked(sched, src, cfg.op).map(|b| FoldOut::Word(Word::bool(b)))
+        }
+    }
+}
+
+fn reduce_f64_checked(
+    sched: &HeartbeatScheduler,
+    src: WordSliceSource<'_>,
+    cfg: ParFoldCfg,
+) -> Result<f64, FastFoldErr> {
     match cfg.policy {
-        par_fold_policy::COMPENSATED_F64 => par_fold_map(
+        par_fold_policy::COMPENSATED_F64 => try_fold_source(
             sched,
-            items,
-            NeumaierPair::from_f64(-0.0),
-            &|w| NeumaierPair::from_f64(w.as_f64().unwrap_or(0.0)),
-            &NeumaierPair::combine,
+            src,
+            &|w| {
+                w.as_f64()
+                    .map(NeumaierPair::from_f64)
+                    .ok_or(FastFoldErr::NonHomogeneous)
+            },
+            &|a, b| Ok(a.combine(b)),
         )
-        .finish(),
-        par_fold_policy::EXACT_F64 => par_fold_map(
+        .map(NeumaierPair::finish),
+        par_fold_policy::EXACT_F64 => try_fold_source(
             sched,
-            items,
-            ExactF64Acc::identity(),
-            &|w| ExactF64Acc::from_f64(w.as_f64().unwrap_or(0.0)),
-            &|a, b| a.combine(&b),
+            src,
+            &|w| {
+                w.as_f64()
+                    .map(ExactF64Acc::from_f64)
+                    .ok_or(FastFoldErr::NonHomogeneous)
+            },
+            &|a, b| Ok(a.combine(&b)),
         )
-        .to_f64(),
+        .map(|acc| acc.to_f64()),
         _ => {
             let op = decode_f64_op(cfg.op).unwrap_or(F64ReduceOp::Add);
-            par_fold_map(
+            try_fold_source(
                 sched,
-                items,
-                op.empty_identity().unwrap_or(0.0),
-                &|w| canon_f64(w.as_f64().unwrap_or(0.0)),
-                &|a, b| op.apply(a, b),
+                src,
+                &|w| w.as_f64().map(canon_f64).ok_or(FastFoldErr::NonHomogeneous),
+                &|a, b| Ok(op.apply(a, b)),
             )
         }
     }
 }
 
-pub(crate) fn reduce_i64_words(sched: &HeartbeatScheduler, items: &[Word], op: u8) -> FoldOut {
+fn reduce_i64_checked(
+    sched: &HeartbeatScheduler,
+    src: WordSliceSource<'_>,
+    op: u8,
+) -> Result<FoldOut, FastFoldErr> {
     if op == par_fold_op::ADD {
-        return match try_par_fold_map(
+        return try_fold_source(
             sched,
-            items,
-            0i128,
-            &|w| Ok(i128::from(w.as_int().unwrap_or(0))),
-            &|a, b| a.checked_add(b).ok_or(()),
-        ) {
-            Ok(v) => FoldOut::Int128(v),
-            Err(()) => FoldOut::Word(Word::atom(builtin_atom::INT_OVERFLOW)),
-        };
+            src,
+            &|w| {
+                w.as_int()
+                    .map(i128::from)
+                    .ok_or(FastFoldErr::NonHomogeneous)
+            },
+            &|a, b| a.checked_add(b).ok_or(FastFoldErr::Overflow),
+        )
+        .map(FoldOut::Int128);
     }
     if op == par_fold_op::MUL {
-        return match try_par_fold_map(
+        return try_fold_source(
             sched,
-            items,
-            1i64,
-            &|w| Ok(w.as_int().unwrap_or(0)),
-            &|a, b| a.checked_mul(b).ok_or(()),
-        ) {
-            Ok(v) => FoldOut::Word(Word::int(v)),
-            Err(()) => FoldOut::Word(Word::atom(builtin_atom::INT_OVERFLOW)),
-        };
+            src,
+            &|w| w.as_int().ok_or(FastFoldErr::NonHomogeneous),
+            &|a, b| a.checked_mul(b).ok_or(FastFoldErr::Overflow),
+        )
+        .map(|v| FoldOut::Word(Word::int(v)));
     }
-    let val = par_fold_map(sched, items, 0i64, &|w| w.as_int().unwrap_or(0), &|a, b| {
-        apply_i64_infallible(op, a, b)
-    });
-    FoldOut::Word(Word::int(val))
+    try_fold_source(
+        sched,
+        src,
+        &|w| w.as_int().ok_or(FastFoldErr::NonHomogeneous),
+        &|a, b| Ok(apply_i64_infallible(op, a, b)),
+    )
+    .map(|v| FoldOut::Word(Word::int(v)))
 }
 
 #[inline]
@@ -116,14 +250,17 @@ pub(crate) fn apply_i64_infallible(op: u8, a: i64, b: i64) -> i64 {
     }
 }
 
-pub(crate) fn reduce_bool_words(sched: &HeartbeatScheduler, items: &[Word], op: u8) -> bool {
+fn reduce_bool_checked(
+    sched: &HeartbeatScheduler,
+    src: WordSliceSource<'_>,
+    op: u8,
+) -> Result<bool, FastFoldErr> {
     let is_and = op == par_fold_op::AND;
-    par_fold_map(
+    try_fold_source(
         sched,
-        items,
-        is_and,
-        &|w| w.as_bool().unwrap_or(false),
-        &|a, b| if is_and { a && b } else { a || b },
+        src,
+        &|w| w.as_bool().ok_or(FastFoldErr::NonHomogeneous),
+        &|a, b| Ok(if is_and { a && b } else { a || b }),
     )
 }
 
@@ -155,7 +292,7 @@ pub(crate) fn reduce_range_inner(
     let (start, step, op) = (i128::from(body.start), i128::from(body.step), cfg.op);
     Ok(sched.scope(|wctx| {
         if op == par_fold_op::ADD {
-            match par_fold_range_ctx(wctx, start, step, len, &Ok, &|a, b| {
+            match par_fold_range_ctx(wctx, start, step, len, &|v| v, &|a, b| {
                 a.checked_add(b).ok_or(())
             }) {
                 Ok(v) => FoldOut::Int128(v),
@@ -169,14 +306,7 @@ pub(crate) fn reduce_range_inner(
                     Ok(apply_i64_infallible(op, a, b))
                 }
             };
-            match par_fold_range_ctx(
-                wctx,
-                start,
-                step,
-                len,
-                &|v| i64::try_from(v).map_err(|_| ()),
-                &combine,
-            ) {
+            match par_fold_range_ctx(wctx, start, step, len, &|v| v as i64, &combine) {
                 Ok(v) => FoldOut::Word(Word::int(v)),
                 Err(()) => FoldOut::Word(Word::atom(builtin_atom::INT_OVERFLOW)),
             }
@@ -190,6 +320,54 @@ enum RangeFrame<R: Copy> {
     LeftReady(R),
 }
 
+fn reduce_range_leaf<R, L, C>(
+    start: i128,
+    step: i128,
+    len: usize,
+    leaf: &L,
+    combine: &C,
+) -> Result<R, ()>
+where
+    R: Copy,
+    L: Fn(i128) -> R,
+    C: Fn(R, R) -> Result<R, ()>,
+{
+    let mut blocks: [Option<R>; MAX_CANON_DEPTH] = [None; MAX_CANON_DEPTH];
+    let mut mask = 0u64;
+    let mut val = start;
+    for _ in 0..len - 1 {
+        let mut cur = leaf(val);
+        val += step;
+        let mut h = 0usize;
+        while (mask >> h) & 1 != 0 {
+            mask &= !(1u64 << h);
+            if let Some(prev) = blocks[h].take() {
+                cur = combine(prev, cur)?;
+            }
+            h += 1;
+        }
+        blocks[h] = Some(cur);
+        mask |= 1u64 << h;
+    }
+    let mut cur = leaf(val);
+    let mut h = 0usize;
+    while (mask >> h) & 1 != 0 {
+        mask &= !(1u64 << h);
+        if let Some(prev) = blocks[h].take() {
+            cur = combine(prev, cur)?;
+        }
+        h += 1;
+    }
+    while mask != 0 {
+        let k = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if let Some(prev) = blocks[k].take() {
+            cur = combine(prev, cur)?;
+        }
+    }
+    Ok(cur)
+}
+
 fn par_fold_range_ctx<R, L, C>(
     ctx: &WorkerCtx<'_>,
     start: i128,
@@ -200,28 +378,29 @@ fn par_fold_range_ctx<R, L, C>(
 ) -> Result<R, ()>
 where
     R: Copy + Send,
-    L: Fn(i128) -> Result<R, ()> + Sync,
+    L: Fn(i128) -> R + Sync,
     C: Fn(R, R) -> Result<R, ()> + Sync,
 {
+    let grain = ctx.min_grain();
     let mut frames: [Option<RangeFrame<R>>; MAX_CANON_DEPTH] = [None; MAX_CANON_DEPTH];
     let mut sp = 0usize;
     let (mut cur_start, mut cur_len) = (start, len);
     loop {
         let mut cur_val = loop {
-            if cur_len <= 1 {
-                break leaf(cur_start)?;
+            if cur_len <= grain {
+                break reduce_range_leaf(cur_start, step, cur_len, leaf, combine)?;
             }
             let p = canonical_tree_split(cur_len);
             let r_start = cur_start + step * (p as i128);
             let r_len = cur_len - p;
-            if ctx.should_promote() {
+            if ctx.should_promote_coarse(r_len) {
                 let (lo, ro) = ctx.join_forced_promote(
                     |c| par_fold_range_ctx(c, cur_start, step, p, leaf, combine),
                     |c| par_fold_range_ctx(c, r_start, step, r_len, leaf, combine),
                 );
                 break combine(lo?, ro?)?;
             }
-            ctx.pool().record_inline_join();
+            ctx.record_inline_join();
             frames[sp] = Some(RangeFrame::RightPending(r_start, r_len));
             sp += 1;
             cur_len = p;

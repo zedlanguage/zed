@@ -14,12 +14,11 @@ use crate::pam_monoid::canon_f64;
 use crate::par_fold::MAX_CANON_DEPTH;
 use crate::word::CANON_NAN_BITS;
 
-/// Sequential leaf grain size for allocation-free `f64` canonical/compensated/exact
-/// leaf loops (`<= 64` fits in 7 binary-decomposition heights).
+/// Minimum sequential leaf grain size for allocation-free `f64` leaf loops.
 const F64_LEAF_GRAIN: usize = 64;
 
-/// Fixed height capacity for leaf bit-mask reducers (`2^7 = 128 >= F64_LEAF_GRAIN`).
-const LEAF_HEIGHT: usize = 8;
+/// Fixed height capacity for leaf bit-mask reducers covering any 64-bit slice.
+const LEAF_HEIGHT: usize = MAX_CANON_DEPTH;
 
 /// Built-in IEEE-754 `f64` reduction operators supported on Zed's canonical tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -223,20 +222,20 @@ enum F64Frame<'a, R: Copy> {
     LeftReady(R),
 }
 
-/// Zero-allocation canonical leaf reduction (`1 <= slice.len() <= F64_LEAF_GRAIN`).
+/// Zero-allocation canonical leaf reduction (`slice.len() >= 1`).
 fn reduce_f64_canonical_leaf(slice: &[f64], op: F64ReduceOp) -> f64 {
     let mut blocks = [0.0f64; LEAF_HEIGHT];
-    let mut mask = 0u32;
+    let mut mask = 0u64;
     for &raw in slice {
         let mut cur = canon_f64(raw);
         let mut h = 0usize;
         while (mask >> h) & 1 != 0 {
-            mask &= !(1u32 << h);
+            mask &= !(1u64 << h);
             cur = op.apply(blocks[h], cur);
             h += 1;
         }
         blocks[h] = cur;
-        mask |= 1u32 << h;
+        mask |= 1u64 << h;
     }
     let low = mask.trailing_zeros() as usize;
     mask &= mask - 1;
@@ -249,20 +248,20 @@ fn reduce_f64_canonical_leaf(slice: &[f64], op: F64ReduceOp) -> f64 {
     acc
 }
 
-/// Zero-allocation Neumaier leaf reduction (`1 <= slice.len() <= F64_LEAF_GRAIN`).
+/// Zero-allocation Neumaier leaf reduction (`slice.len() >= 1`).
 fn reduce_f64_neumaier_leaf(slice: &[f64]) -> NeumaierPair {
     let mut blocks = [NeumaierPair::from_f64(0.0); LEAF_HEIGHT];
-    let mut mask = 0u32;
+    let mut mask = 0u64;
     for &raw in slice {
         let mut cur = NeumaierPair::from_f64(raw);
         let mut h = 0usize;
         while (mask >> h) & 1 != 0 {
-            mask &= !(1u32 << h);
+            mask &= !(1u64 << h);
             cur = blocks[h].combine(cur);
             h += 1;
         }
         blocks[h] = cur;
-        mask |= 1u32 << h;
+        mask |= 1u64 << h;
     }
     let low = mask.trailing_zeros() as usize;
     mask &= mask - 1;
@@ -280,24 +279,25 @@ pub(crate) fn par_fold_f64_canonical_ctx(
     slice: &[f64],
     op: F64ReduceOp,
 ) -> f64 {
+    let grain = ctx.min_grain().max(F64_LEAF_GRAIN);
     let mut frames: [Option<F64Frame<'_, f64>>; MAX_CANON_DEPTH] = [None; MAX_CANON_DEPTH];
     let mut sp = 0usize;
     let mut cur_slice = slice;
     loop {
         let mut cur_val = loop {
-            if cur_slice.len() <= F64_LEAF_GRAIN {
+            if cur_slice.len() <= grain {
                 break reduce_f64_canonical_leaf(cur_slice, op);
             }
             let p = canonical_tree_split(cur_slice.len());
             let (left, right) = cur_slice.split_at(p);
-            if ctx.should_promote() {
+            if ctx.should_promote_coarse(right.len()) {
                 let (lo, ro) = ctx.join_forced_promote(
                     |c| par_fold_f64_canonical_ctx(c, left, op),
                     |c| par_fold_f64_canonical_ctx(c, right, op),
                 );
                 break op.apply(lo, ro);
             }
-            ctx.pool().record_inline_join();
+            ctx.record_inline_join();
             frames[sp] = Some(F64Frame::RightPending(right));
             sp += 1;
             cur_slice = left;
@@ -325,24 +325,25 @@ pub(crate) fn par_fold_f64_canonical_ctx(
 }
 
 pub(crate) fn par_fold_f64_neumaier_ctx(ctx: &WorkerCtx<'_>, slice: &[f64]) -> NeumaierPair {
+    let grain = ctx.min_grain().max(F64_LEAF_GRAIN);
     let mut frames: [Option<F64Frame<'_, NeumaierPair>>; MAX_CANON_DEPTH] = [None; MAX_CANON_DEPTH];
     let mut sp = 0usize;
     let mut cur_slice = slice;
     loop {
         let mut cur_val = loop {
-            if cur_slice.len() <= F64_LEAF_GRAIN {
+            if cur_slice.len() <= grain {
                 break reduce_f64_neumaier_leaf(cur_slice);
             }
             let p = canonical_tree_split(cur_slice.len());
             let (left, right) = cur_slice.split_at(p);
-            if ctx.should_promote() {
+            if ctx.should_promote_coarse(right.len()) {
                 let (lo, ro) = ctx.join_forced_promote(
                     |c| par_fold_f64_neumaier_ctx(c, left),
                     |c| par_fold_f64_neumaier_ctx(c, right),
                 );
                 break lo.combine(ro);
             }
-            ctx.pool().record_inline_join();
+            ctx.record_inline_join();
             frames[sp] = Some(F64Frame::RightPending(right));
             sp += 1;
             cur_slice = left;
@@ -370,15 +371,16 @@ pub(crate) fn par_fold_f64_neumaier_ctx(ctx: &WorkerCtx<'_>, slice: &[f64]) -> N
 }
 
 pub(crate) fn par_fold_f64_exact_ctx(ctx: &WorkerCtx<'_>, slice: &[f64]) -> ExactF64Acc {
+    let grain = ctx.min_grain().max(F64_LEAF_GRAIN);
     let mut pending: [Option<&[f64]>; MAX_CANON_DEPTH] = [None; MAX_CANON_DEPTH];
     let mut sp = 0usize;
     let mut acc = ExactF64Acc::identity();
     let mut cur = slice;
     loop {
-        while cur.len() > F64_LEAF_GRAIN {
+        while cur.len() > grain {
             let p = canonical_tree_split(cur.len());
             let (left, right) = cur.split_at(p);
-            if ctx.should_promote() {
+            if ctx.should_promote_coarse(right.len()) {
                 let (la, ra) = ctx.join_forced_promote(
                     |c| par_fold_f64_exact_ctx(c, left),
                     |c| par_fold_f64_exact_ctx(c, right),
@@ -387,7 +389,7 @@ pub(crate) fn par_fold_f64_exact_ctx(ctx: &WorkerCtx<'_>, slice: &[f64]) -> Exac
                 cur = &[];
                 break;
             }
-            ctx.pool().record_inline_join();
+            ctx.record_inline_join();
             pending[sp] = Some(right);
             sp += 1;
             cur = left;

@@ -56,7 +56,7 @@ pub(crate) unsafe extern "C" fn zed_jit_par_fold_bigint_fallback(
             ints.push(n);
         }
         let workers = resolve_par_fold_workers(c.par_fold_workers(), 0, ints.len());
-        let Ok(sched) = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1)) else {
+        let Ok(sched) = HeartbeatScheduler::new(HeartbeatConfig::with_workers(workers)) else {
             return Word::atom(at.alloc_failed);
         };
         let Some(res) = reduce_bigints(&sched, &ints, op) else {

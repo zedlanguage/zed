@@ -34,6 +34,10 @@ pub const DEFAULT_INITIAL_DEQUE_CAP: usize = 64;
 /// Default maximum per-worker Chase–Lev deque capacity.
 pub const DEFAULT_MAX_DEQUE_CAP: usize = 65_536;
 
+/// Default minimum leaf work quantum (elements) below which data-parallel loops
+/// run sequentially inline with zero heartbeat polls, splits, or promotions.
+pub const DEFAULT_MIN_GRAIN: usize = 4_096;
+
 /// Heartbeat promotion policy controlling when sequential tasks are promoted
 /// into stealable Chase–Lev deque entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +87,9 @@ pub struct HeartbeatConfig {
     pub max_deque_capacity: usize,
     /// Bounded unfolding depth `k` capping active promoted nesting per worker.
     pub max_unfolding_depth: usize,
+    /// Minimum leaf work quantum (element count) below which data-parallel
+    /// loops execute inline without splitting or promoting (`>= 1`).
+    pub min_grain: usize,
 }
 
 impl Default for HeartbeatConfig {
@@ -93,13 +100,14 @@ impl Default for HeartbeatConfig {
             initial_deque_capacity: DEFAULT_INITIAL_DEQUE_CAP,
             max_deque_capacity: DEFAULT_MAX_DEQUE_CAP,
             max_unfolding_depth: DEFAULT_MAX_UNFOLDING_DEPTH,
+            min_grain: DEFAULT_MIN_GRAIN,
         }
     }
 }
 
 impl HeartbeatConfig {
     /// Creates a configuration with `worker_count` total concurrency and default
-    /// `100 µs` timed heartbeat promotion.
+    /// `100 µs` timed heartbeat promotion (`min_grain = DEFAULT_MIN_GRAIN`).
     #[must_use]
     pub fn with_workers(worker_count: usize) -> Self {
         Self {
@@ -108,24 +116,35 @@ impl HeartbeatConfig {
         }
     }
 
-    /// Creates a deterministic tick-driven configuration with zero wall-clock syscalls.
+    /// Creates a deterministic tick-driven configuration with zero wall-clock syscalls
+    /// (`min_grain = 1` for exact tick-level scheduling).
     #[must_use]
     pub fn deterministic(worker_count: usize, ticks_per_pulse: u64) -> Self {
         Self {
             worker_count,
             mode: HeartbeatMode::DeterministicTicks { ticks_per_pulse },
+            min_grain: 1,
             ..Self::default()
         }
     }
 
-    /// Creates a manual mock-clock configuration for exact deterministic unit tests.
+    /// Creates a manual mock-clock configuration for exact deterministic unit tests
+    /// (`min_grain = 1` for exact pulse-level scheduling).
     #[must_use]
     pub fn manual(worker_count: usize, interval: Duration) -> Self {
         Self {
             worker_count,
             mode: HeartbeatMode::Manual { interval },
+            min_grain: 1,
             ..Self::default()
         }
+    }
+
+    /// Overrides the minimum data-parallel leaf work quantum (`>= 1`).
+    #[must_use]
+    pub const fn with_min_grain(mut self, min_grain: usize) -> Self {
+        self.min_grain = min_grain;
+        self
     }
 
     /// Validates all configuration invariants before spawning any worker threads.
@@ -139,6 +158,11 @@ impl HeartbeatConfig {
         if !(1..=65_536).contains(&self.max_unfolding_depth) {
             return Err(HeartbeatError::InvalidConfig {
                 reason: "max_unfolding_depth must be in 1..=65536",
+            });
+        }
+        if self.min_grain == 0 {
+            return Err(HeartbeatError::InvalidConfig {
+                reason: "min_grain must be >= 1",
             });
         }
         match self.mode {

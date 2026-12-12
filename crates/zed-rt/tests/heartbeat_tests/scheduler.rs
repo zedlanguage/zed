@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use zed_rt::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_INITIAL_DEQUE_CAP, DEFAULT_MAX_DEQUE_CAP,
-    DEFAULT_MAX_UNFOLDING_DEPTH, DEFAULT_TIMED_CHECK_STRIDE, DequeError, HeartbeatConfig,
-    HeartbeatError, HeartbeatMode, HeartbeatScheduler, MAX_HEARTBEAT_WORKERS, Scheduler,
-    SerialScheduler, SplitResult, WorkerCtx, is_deterministic_mode,
+    DEFAULT_MAX_UNFOLDING_DEPTH, DEFAULT_MIN_GRAIN, DEFAULT_TIMED_CHECK_STRIDE, DequeError,
+    HeartbeatConfig, HeartbeatError, HeartbeatMode, HeartbeatScheduler, MAX_HEARTBEAT_WORKERS,
+    Scheduler, SerialScheduler, SplitResult, WorkerCtx, is_deterministic_mode,
 };
 
 #[test]
@@ -20,6 +20,13 @@ fn config_validation_all_error_branches_and_defaults() {
     assert_eq!(def.initial_deque_capacity, DEFAULT_INITIAL_DEQUE_CAP);
     assert_eq!(def.max_deque_capacity, DEFAULT_MAX_DEQUE_CAP);
     assert_eq!(def.max_unfolding_depth, DEFAULT_MAX_UNFOLDING_DEPTH);
+    assert_eq!(def.min_grain, DEFAULT_MIN_GRAIN);
+    assert_eq!(HeartbeatConfig::deterministic(2, 4).min_grain, 1);
+    assert_eq!(
+        HeartbeatConfig::manual(2, Duration::from_micros(10)).min_grain,
+        1
+    );
+    assert_eq!(def.with_min_grain(512).min_grain, 512);
     assert_eq!(
         def.mode,
         HeartbeatMode::Timed {
@@ -42,6 +49,7 @@ fn config_validation_all_error_branches_and_defaults() {
             max_unfolding_depth: 0,
             ..def
         },
+        def.with_min_grain(0),
         HeartbeatConfig {
             mode: HeartbeatMode::Timed {
                 interval: Duration::ZERO,
@@ -113,8 +121,19 @@ fn single_worker_zero_background_threads_inline_fast_path() {
     assert_eq!(stats.promoted_tasks, 0);
     assert_eq!(stats.heartbeats_fired, 0);
     assert_eq!(stats.total_joins, stats.inline_joins);
-    assert!(stats.total_joins >= 5);
+    assert_eq!(stats.total_joins, 2);
     sched.shutdown();
+
+    // Fine-grained min_grain = 1 splits small slices inline too.
+    let fine = HeartbeatScheduler::new(HeartbeatConfig::with_workers(1).with_min_grain(1)).unwrap();
+    let fine_sum = fine.scope(|ctx| {
+        let mut arr = [1u64, 2, 3, 4];
+        ctx.par_for_each_mut(&mut arr, &|x| *x *= 2);
+        ctx.par_reduce_canonical_tree(&arr, 0u64, &|x| *x, &|l, r| l + r)
+    });
+    assert_eq!(fine_sum, 20);
+    assert!(fine.stats().total_joins >= 5);
+    fine.shutdown();
 }
 
 #[test]

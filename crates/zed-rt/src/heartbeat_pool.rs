@@ -43,8 +43,11 @@ pub(crate) struct PoolState {
     pub(crate) clock: Arc<SharedClock>,
     pub(crate) stats: AtomicHeartbeatStats,
     stealers: Vec<RawWorkStealer>,
+    external_deque: Mutex<Option<RawWorkWorker>>,
     injector: Mutex<VecDeque<QueuedJob>>,
+    injector_len: AtomicUsize,
     speculative_injector: Mutex<VecDeque<QueuedJob>>,
+    speculative_len: AtomicUsize,
     pending_tasks: AtomicIsize,
     busy_workers: AtomicUsize,
     sleeping_workers: AtomicUsize,
@@ -57,7 +60,11 @@ pub(crate) struct PoolState {
 }
 
 impl PoolState {
-    fn new(config: HeartbeatConfig, stealers: Vec<RawWorkStealer>) -> Arc<Self> {
+    fn new(
+        config: HeartbeatConfig,
+        stealers: Vec<RawWorkStealer>,
+        external_deque: Option<RawWorkWorker>,
+    ) -> Arc<Self> {
         let injector_cap = config
             .max_unfolding_depth
             .saturating_mul(config.worker_count)
@@ -67,8 +74,11 @@ impl PoolState {
             config,
             stats: AtomicHeartbeatStats::new(),
             stealers,
+            external_deque: Mutex::new(external_deque),
             injector: Mutex::new(VecDeque::with_capacity(injector_cap)),
+            injector_len: AtomicUsize::new(0),
             speculative_injector: Mutex::new(VecDeque::with_capacity(injector_cap)),
+            speculative_len: AtomicUsize::new(0),
             pending_tasks: AtomicIsize::new(0),
             busy_workers: AtomicUsize::new(0),
             sleeping_workers: AtomicUsize::new(0),
@@ -81,10 +91,25 @@ impl PoolState {
         })
     }
 
+    /// Flushes a thread-local batch of inline fork-join sites into shared stats.
     #[inline]
-    pub(crate) fn record_inline_join(&self) {
-        self.stats.total_joins.fetch_add(1, Ordering::Relaxed);
-        self.stats.inline_joins.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn record_inline_joins(&self, count: u64) {
+        self.stats.total_joins.fetch_add(count, Ordering::Relaxed);
+        self.stats.inline_joins.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Checks out the dedicated lock-free external caller Chase–Lev deque if available.
+    pub(crate) fn checkout_external_deque(&self) -> Option<(usize, RawWorkWorker)> {
+        if self.config.worker_count <= 1 {
+            return None;
+        }
+        let deque = lock_unpoison(&self.external_deque).take()?;
+        Some((self.config.worker_count - 1, deque))
+    }
+
+    /// Returns the checked-out external caller deque on scope exit.
+    pub(crate) fn return_external_deque(&self, deque: RawWorkWorker) {
+        *lock_unpoison(&self.external_deque) = Some(deque);
     }
 
     /// Reserves one pending-task token before publishing onto a deque or injector.
@@ -137,10 +162,12 @@ impl PoolState {
             TaskPriority::Mandatory => {
                 let mut q = lock_unpoison(&self.injector);
                 q.push_back(QueuedJob(ptr));
+                self.injector_len.fetch_add(1, Ordering::SeqCst);
             }
             TaskPriority::Speculative => {
                 let mut q = lock_unpoison(&self.speculative_injector);
                 q.push_back(QueuedJob(ptr));
+                self.speculative_len.fetch_add(1, Ordering::SeqCst);
             }
         }
         self.wake_one_if_sleeping();
@@ -149,37 +176,48 @@ impl PoolState {
     /// Removes `ptr` from either injector queue if no worker has popped it yet.
     pub(crate) fn try_reclaim_injector(&self, ptr: NonNull<JobHeader>) -> bool {
         let target = QueuedJob(ptr);
-        {
+        if self.injector_len.load(Ordering::Acquire) > 0 {
             let mut q = lock_unpoison(&self.injector);
             if let Some(pos) = q.iter().rposition(|&item| item == target) {
                 let _ = q.remove(pos);
+                self.injector_len.fetch_sub(1, Ordering::SeqCst);
                 drop(q);
                 self.record_work_taken();
                 return true;
             }
         }
-        let mut sq = lock_unpoison(&self.speculative_injector);
-        if let Some(pos) = sq.iter().rposition(|&item| item == target) {
-            let _ = sq.remove(pos);
-            drop(sq);
-            self.record_work_taken();
-            true
-        } else {
-            false
+        if self.speculative_len.load(Ordering::Acquire) > 0 {
+            let mut sq = lock_unpoison(&self.speculative_injector);
+            if let Some(pos) = sq.iter().rposition(|&item| item == target) {
+                let _ = sq.remove(pos);
+                self.speculative_len.fetch_sub(1, Ordering::SeqCst);
+                drop(sq);
+                self.record_work_taken();
+                return true;
+            }
         }
+        false
     }
 
     fn pop_injector(&self) -> Option<NonNull<JobHeader>> {
+        if self.injector_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let mut q = lock_unpoison(&self.injector);
         let job = q.pop_front()?;
+        self.injector_len.fetch_sub(1, Ordering::SeqCst);
         drop(q);
         self.record_work_taken();
         Some(job.0)
     }
 
     fn pop_speculative_injector(&self) -> Option<NonNull<JobHeader>> {
+        if self.speculative_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let mut q = lock_unpoison(&self.speculative_injector);
         let job = q.pop_front()?;
+        self.speculative_len.fetch_sub(1, Ordering::SeqCst);
         drop(q);
         self.record_work_taken();
         Some(job.0)
@@ -281,13 +319,21 @@ impl HeartbeatScheduler {
         config.validate()?;
         let bg_count = config.worker_count.saturating_sub(1);
         let mut workers = Vec::with_capacity(bg_count);
-        let mut stealers = Vec::with_capacity(bg_count);
+        let mut stealers = Vec::with_capacity(bg_count + usize::from(bg_count > 0));
         for _ in 0..bg_count {
             let (w, s) = raw_work_deque(config.initial_deque_capacity, config.max_deque_capacity)?;
             workers.push(w);
             stealers.push(s);
         }
-        let state = PoolState::new(config, stealers);
+        let external_deque = if bg_count > 0 {
+            let (ew, es) =
+                raw_work_deque(config.initial_deque_capacity, config.max_deque_capacity)?;
+            stealers.push(es);
+            Some(ew)
+        } else {
+            None
+        };
+        let state = PoolState::new(config, stealers, external_deque);
         let clock_handle = HeartbeatClockHandle::new(Arc::clone(&state.clock));
         let mut handles = Vec::with_capacity(bg_count);
         for (idx, deque) in workers.into_iter().enumerate() {

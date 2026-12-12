@@ -21,8 +21,9 @@ pub use crate::cancel_group::{
 };
 pub use crate::heartbeat_clock::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_INITIAL_DEQUE_CAP, DEFAULT_MAX_DEQUE_CAP,
-    DEFAULT_MAX_UNFOLDING_DEPTH, DEFAULT_TIMED_CHECK_STRIDE, HeartbeatClockHandle, HeartbeatConfig,
-    HeartbeatError, HeartbeatMode, HeartbeatStats, MAX_HEARTBEAT_WORKERS,
+    DEFAULT_MAX_UNFOLDING_DEPTH, DEFAULT_MIN_GRAIN, DEFAULT_TIMED_CHECK_STRIDE,
+    HeartbeatClockHandle, HeartbeatConfig, HeartbeatError, HeartbeatMode, HeartbeatStats,
+    MAX_HEARTBEAT_WORKERS,
 };
 pub use crate::heartbeat_ctx::WorkerCtx;
 pub use crate::heartbeat_deque::{
@@ -83,6 +84,45 @@ pub const fn canonical_tree_split(n: usize) -> usize {
 }
 
 impl WorkerCtx<'_> {
+    /// Returns the minimum leaf work quantum configured on the parent scheduler (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn min_grain(&self) -> usize {
+        self.pool().config.min_grain
+    }
+
+    /// Checks whether a coarse data-parallel split with `right_len` elements on
+    /// the right branch should promote onto a stealable deque.
+    ///
+    /// - Never promotes runt tails (`right_len < min_grain`).
+    /// - In [`HeartbeatMode::Timed`] with coarse grain (`min_grain >= 64`),
+    ///   promotes immediately iff at least one background worker is idle
+    ///   (`idle_workers() > 0`), yielding `O(P)` balanced top-of-tree promotions
+    ///   without clock syscalls or promotion storms.
+    /// - In deterministic/manual modes (or tiny timed grain `< 64`), strictly
+    ///   honors exact heartbeat tick/pulse promotion.
+    #[inline]
+    pub(crate) fn should_promote_coarse(&self, right_len: usize) -> bool {
+        let cfg = self.pool().config;
+        if right_len < cfg.min_grain
+            || cfg.worker_count <= 1
+            || self.unfolding_depth() >= cfg.max_unfolding_depth
+        {
+            return false;
+        }
+        if matches!(cfg.mode, HeartbeatMode::Timed { .. }) && cfg.min_grain >= 64 {
+            if self.pool().idle_workers() == 0 {
+                return false;
+            }
+            self.pool()
+                .stats
+                .heartbeats_fired
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        self.should_promote()
+    }
+
     /// Runs `fa` and `fb` with heartbeat-throttled work-stealing parallelism.
     ///
     /// Executes sequentially inline with zero deque traffic unless a heartbeat
@@ -157,7 +197,7 @@ impl WorkerCtx<'_> {
                             let (lo, ro) = self.join_promoted_dc(left, right, split, base, combine);
                             break combine(lo, ro);
                         }
-                        self.pool().record_inline_join();
+                        self.record_inline_join();
                         frames.push(DcFrame::RightPending(right));
                         cur_input = left;
                     }
@@ -211,12 +251,13 @@ impl WorkerCtx<'_> {
         if slice.is_empty() {
             return;
         }
+        let grain = self.min_grain();
         let mut stack: [Option<&mut [T]>; 64] = std::array::from_fn(|_| None);
         let mut top = 0usize;
         let mut cur = slice;
         loop {
-            if cur.len() <= 1 {
-                if let Some(item) = cur.first_mut() {
+            if cur.len() <= grain {
+                for item in &mut *cur {
                     f(item);
                 }
                 if top == 0 {
@@ -229,7 +270,7 @@ impl WorkerCtx<'_> {
             } else {
                 let mid = cur.len() / 2;
                 let (left, right) = std::mem::take(&mut cur).split_at_mut(mid);
-                if self.should_promote() {
+                if self.should_promote_coarse(right.len()) {
                     let _ = self.join_forced_promote(
                         |ctx| ctx.par_for_each_mut(left, f),
                         |ctx| ctx.par_for_each_mut(right, f),
@@ -242,7 +283,7 @@ impl WorkerCtx<'_> {
                         cur = next;
                     }
                 } else {
-                    self.pool().record_inline_join();
+                    self.record_inline_join();
                     stack[top] = Some(right);
                     top += 1;
                     cur = left;
@@ -270,6 +311,9 @@ impl WorkerCtx<'_> {
     {
         if slice.is_empty() {
             return identity;
+        }
+        if self.min_grain() > 1 {
+            return crate::par_fold::par_fold_map_ctx(self, slice, identity, map, combine);
         }
         self.divide_and_conquer(
             slice,

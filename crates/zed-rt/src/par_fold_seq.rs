@@ -341,14 +341,14 @@ where
             }
             let p = canonical_tree_split(cur_slice.len());
             let (left, right) = cur_slice.split_at_mut(p);
-            if ctx.should_promote() {
+            if ctx.should_promote_coarse(right.len()) {
                 let (lo, ro) = ctx.join_forced_promote(
                     |c| reduce_frontier_ctx(c, left, map, combine),
                     |c| reduce_frontier_ctx(c, right, map, combine),
                 );
                 break lo.zip(ro).map(|(l, r)| combine(l, r));
             }
-            ctx.pool().record_inline_join();
+            ctx.record_inline_join();
             frames[sp] = Some(FrontierFrame::RightPending(right));
             sp += 1;
             cur_slice = left;

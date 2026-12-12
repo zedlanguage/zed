@@ -14,7 +14,7 @@ use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_resolve::DefId;
-use zed_rt::{HeartbeatConfig, HeartbeatMode, RtHeap};
+use zed_rt::{HeartbeatConfig, RtHeap};
 use zed_span::{FileId, Span};
 use zed_stage::fact_wave::{
     FactWaveCache, FactWaveInput, SpecFactSeed, hash_settled_facts, run_fact_waves,
@@ -280,11 +280,7 @@ fn heartbeat_cone_runner_one_vs_n_thread_bit_exact_dag_and_workspace_parity() ->
 
     let mut shuffled = units.clone();
     shuffled.reverse();
-    let cfg4 = HeartbeatConfig {
-        worker_count: 4,
-        mode: HeartbeatMode::DeterministicTicks { ticks_per_pulse: 1 },
-        ..HeartbeatConfig::default()
-    };
+    let cfg4 = HeartbeatConfig::deterministic(4, 1);
     let r4 = HeartbeatConeRunner::with_config(cfg4)?;
     let rep4 = compile_units_interleaved_parallel(&shuffled, &deps, icfg, ccfg, &r4)?;
     assert_eq!(rep4.worker_count, 4);

@@ -10,10 +10,18 @@ use crate::heap::{RcHeader, RtError, RtHeap};
 use crate::heap_coll::PVecRootBody;
 use crate::pvec::chunk_tree::{
     CHUNK_SLOT_ELEMS, CHUNK_SLOT_LEN, CHUNK_SLOT_NODE, CHUNK_SLOT_SHIFT, CHUNK_TUPLE_LEN,
-    ChunkPayload, MAX_CHUNK_DEPTH,
+    ChunkPayload, MAX_CHUNK_DEPTH, PVEC_MODE_CHUNK_TREE,
 };
 use crate::pvec::{MAX_PVEC_DEPTH, PVEC_BITS, PVEC_BRANCH, PVEC_MASK};
 use crate::word::Word;
+
+/// Zero-copy borrowed leaf view of a persistent vector for direct parallel reduction.
+pub(crate) enum PVecView<'a> {
+    Empty,
+    Single(&'a [Word]),
+    Leaves(usize, Vec<&'a [Word]>),
+    ChunkTree,
+}
 
 const MAX_CHUNK_RADIX_SHIFT: u32 = ((MAX_PVEC_DEPTH as u32) - 1) * PVEC_BITS;
 
@@ -205,5 +213,43 @@ impl RtHeap {
             level -= PVEC_BITS;
         }
         None
+    }
+
+    /// Borrows a zero-copy leaf view of a `PVecRoot` for direct parallel reduction.
+    ///
+    /// For standard radix-32 vectors, every leaf except possibly the last holds
+    /// exactly `32 = 2^5` elements, so canonical tree splitting over the leaf
+    /// headers is bit-identical to splitting over all elements directly.
+    pub(crate) fn pvec_view_inner(&self, word: Word) -> Result<PVecView<'_>, RtError> {
+        let (_, body) = self.pvec_root_body(word)?;
+        if body.len == 0 {
+            return Ok(PVecView::Empty);
+        }
+        if body.pad == PVEC_MODE_CHUNK_TREE {
+            return Ok(PVecView::ChunkTree);
+        }
+        let tail = self.pvec_node_words_opt(body.tail);
+        let Some(root_ptr) = Self::opt_ptr(body.root) else {
+            return Ok(PVecView::Single(tail));
+        };
+        let len = usize::try_from(body.len).unwrap_or(0);
+        let mut leaves = Vec::with_capacity(len.div_ceil(PVEC_BRANCH));
+        let mut stack = vec![(root_ptr, body.shift)];
+        while let Some((ptr, level)) = stack.pop() {
+            let items = self.pvec_node_words(ptr);
+            if level == 0 {
+                leaves.push(items);
+            } else {
+                for &child in items.iter().rev() {
+                    if let Some(child_ptr) = Self::opt_ptr(child) {
+                        stack.push((child_ptr, level - PVEC_BITS));
+                    }
+                }
+            }
+        }
+        if !tail.is_empty() {
+            leaves.push(tail);
+        }
+        Ok(PVecView::Leaves(len, leaves))
     }
 }

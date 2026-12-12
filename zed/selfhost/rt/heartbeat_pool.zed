@@ -79,6 +79,56 @@ pool_record_inline_join(pool: PoolState) -> PoolState = pool with {
   },
 };
 
+/// Flushes a thread-local batch of [count] inline fork-join sites into [pool] stats.
+///
+/// ## Params
+/// - [pool]: Owned [PoolState].
+/// - [count]: Non-negative number of batched inline joins.
+///
+/// ## Returns
+/// Updated [PoolState].
+pool_record_inline_joins(pool: PoolState, count: int) -> PoolState = if count <= 0 { pool } else {
+  pool with {
+    stats = pool.stats with {
+      total_joins = pool.stats.total_joins + count,
+      inline_joins = pool.stats.inline_joins + count,
+    },
+  }
+};
+
+/// Returns an `O(1)` count of spare idle background workers in [pool].
+///
+/// ## Params
+/// - [pool]: Current [PoolState].
+///
+/// ## Returns
+/// Spare idle worker count (`0` when single-threaded, saturated, or shut down).
+pool_idle_workers(pool: PoolState) -> int {
+  bg = if pool.config.worker_count > 1 then pool.config.worker_count - 1 else 0;
+  if bg == 0 || pool.shutdown { 0 } else {
+    pending = if pool.pending_tasks > 0 then pool.pending_tasks else 0;
+    busy = if pool.busy_workers > 0 then pool.busy_workers else 0;
+    rem = bg - (busy + pending);
+    if rem > 0 then rem else 0
+  }
+}
+
+/// Decides whether a coarse data-parallel split with [right_len] elements should promote.
+///
+/// ## Params
+/// - [pool]: Current [PoolState].
+/// - [right_len]: Element count of the right split branch.
+/// - [depth]: Current unfolding depth on this worker.
+///
+/// ## Returns
+/// `true` iff the split satisfies the minimum grain, unfolding depth, and idle-worker gate.
+pool_should_promote_coarse(pool: PoolState, right_len: int, depth: int) -> bool {
+  cfg = pool.config;
+  if right_len < cfg.min_grain || cfg.worker_count <= 1 || depth >= cfg.max_unfolding_depth {
+    false
+  } else if cfg.mode.kind == 1 && cfg.min_grain >= 64 { pool_idle_workers(pool) > 0 } else { true }
+}
+
 /// Explicitly owned heartbeat work-stealing scheduler and worker pool.
 ///
 /// ## Fields

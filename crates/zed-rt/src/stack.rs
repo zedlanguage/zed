@@ -261,7 +261,7 @@ impl RtContext {
         match cache {
             Some(slot) => Ok(&slot.as_ref_val().1),
             slot @ None => {
-                let sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1))?;
+                let sched = HeartbeatScheduler::new(HeartbeatConfig::with_workers(workers))?;
                 let boxed: Box<dyn ErasedSubsystem<(usize, HeartbeatScheduler)>> =
                     Box::new(SubsystemBox((workers, sched)));
                 Ok(&slot.insert(boxed).as_ref_val().1)

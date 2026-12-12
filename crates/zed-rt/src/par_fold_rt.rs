@@ -17,9 +17,10 @@ use crate::par_fold::{
     F64ReduceOp, par_fold_f64_canonical, par_fold_f64_compensated, par_fold_f64_exact,
 };
 use crate::par_fold_rt_ops::{
-    FoldOut, finish_fold_outcome, reduce_bool_words, reduce_f64_words, reduce_i64_words,
-    reduce_range_inner,
+    ElemKind, FoldOut, WordSliceSource, finish_fold_outcome, infer_fast_kind, op_valid_for_kind,
+    reduce_range_inner, try_reduce_pvec_leaves, try_reduce_source_checked,
 };
+use crate::pvec::chunk_inplace::PVecView;
 use crate::stack::{ParFoldSchedSlot, RtContext};
 use crate::word::{CANON_NAN_BITS, Word, builtin_atom};
 
@@ -28,7 +29,7 @@ pub const PAR_FOLD_WORKERS_ENV: &str = "ZED_RT_WORKERS";
 
 /// Minimum element count for automatic multi-worker promotion when no explicit
 /// worker override is set via argument, [`RtContext`], or [`PAR_FOLD_WORKERS_ENV`].
-pub const PAR_FOLD_MIN_PARALLEL_ELEMS: usize = 256;
+pub const PAR_FOLD_MIN_PARALLEL_ELEMS: usize = 16_384;
 
 /// Bit flag in `flags`: return `#empty` atom on empty collection instead of identity.
 pub const PAR_FOLD_FLAG_EMPTY_ATOM: u32 = 1 << 8;
@@ -274,16 +275,35 @@ fn run_coll_inner(ctx: &mut RtContext, coll: Word, cfg: ParFoldCfg) -> Result<Fo
             ))
         }
         ObjTag::Range => reduce_range_inner(ctx, coll, cfg),
-        ObjTag::PVecRoot => {
-            let items = ctx.heap.pvec_to_vec_inner(coll)?;
-            Ok(reduce_words_borrowed(
+        ObjTag::PVecRoot => match ctx.heap.pvec_view_inner(coll)? {
+            PVecView::Empty => Ok(FoldOut::Word(empty_result_word(cfg))),
+            PVecView::Single(items) => Ok(reduce_words_borrowed(
                 &ctx.heap,
                 &mut ctx.par_fold_sched,
                 ctx_workers,
-                &items,
+                items,
                 cfg,
-            ))
-        }
+            )),
+            PVecView::Leaves(len, leaves) => {
+                if let Some(out) =
+                    try_reduce_pvec_leaves(&mut ctx.par_fold_sched, ctx_workers, len, &leaves, cfg)
+                {
+                    return Ok(out);
+                }
+                let items = ctx.heap.pvec_to_vec_inner(coll)?;
+                Ok(reduce_words_slow(&ctx.heap, &items, cfg))
+            }
+            PVecView::ChunkTree => {
+                let items = ctx.heap.pvec_to_vec_inner(coll)?;
+                Ok(reduce_words_borrowed(
+                    &ctx.heap,
+                    &mut ctx.par_fold_sched,
+                    ctx_workers,
+                    &items,
+                    cfg,
+                ))
+            }
+        },
         ObjTag::PMap => {
             let vals: Vec<Word> = ctx
                 .heap
@@ -351,13 +371,6 @@ pub(crate) fn empty_result_word(cfg: ParFoldCfg) -> Word {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ElemKind {
-    Int,
-    F64,
-    Bool,
-}
-
 fn classify_items(
     heap: &RtHeap,
     items: &[Word],
@@ -405,16 +418,7 @@ fn classify_items(
     Ok((expected, first_atom, has_bigint))
 }
 
-fn reduce_words_borrowed(
-    heap: &RtHeap,
-    sched_cache: &mut ParFoldSchedSlot,
-    ctx_workers: Option<u32>,
-    items: &[Word],
-    cfg: ParFoldCfg,
-) -> FoldOut {
-    if items.is_empty() {
-        return FoldOut::Word(empty_result_word(cfg));
-    }
+fn reduce_words_slow(heap: &RtHeap, items: &[Word], cfg: ParFoldCfg) -> FoldOut {
     let (kind, first_atom, has_bigint) = match classify_items(heap, items, cfg) {
         Ok(triple) => triple,
         Err(err) => return FoldOut::Word(err),
@@ -429,41 +433,33 @@ fn reduce_words_borrowed(
     if let Some(atom) = first_atom {
         return FoldOut::RetainAtom(atom);
     }
-    if has_bigint {
-        return FoldOut::Word(Word::atom(builtin_atom::INT_OVERFLOW));
-    }
-    let Some(kind) = kind else {
-        return FoldOut::Word(Word::atom(cfg.type_err_atom));
-    };
-    let w = resolve_par_fold_workers(ctx_workers, cfg.req_workers, items.len());
-    let Ok(sched) = RtContext::ensure_par_fold_scheduler(sched_cache, w) else {
-        return FoldOut::Word(Word::atom(builtin_atom::ALLOC_FAILED));
-    };
-    match kind {
-        ElemKind::F64 => FoldOut::Word(Word::f64(reduce_f64_words(sched, items, cfg))),
-        ElemKind::Int => reduce_i64_words(sched, items, cfg.op),
-        ElemKind::Bool => FoldOut::Word(Word::bool(reduce_bool_words(sched, items, cfg.op))),
-    }
+    debug_assert!(has_bigint || kind.is_some());
+    FoldOut::Word(Word::atom(builtin_atom::INT_OVERFLOW))
 }
 
-const fn op_valid_for_kind(op: u8, policy: u8, kind: ElemKind) -> bool {
-    if policy != par_fold_policy::CANONICAL_TREE {
-        return matches!(kind, ElemKind::F64) && op == par_fold_op::ADD;
+fn reduce_words_borrowed(
+    heap: &RtHeap,
+    sched_cache: &mut ParFoldSchedSlot,
+    ctx_workers: Option<u32>,
+    items: &[Word],
+    cfg: ParFoldCfg,
+) -> FoldOut {
+    if items.is_empty() {
+        return FoldOut::Word(empty_result_word(cfg));
     }
-    match kind {
-        ElemKind::Int => matches!(
-            op,
-            par_fold_op::ADD
-                | par_fold_op::MUL
-                | par_fold_op::MIN
-                | par_fold_op::MAX
-                | par_fold_op::BIT_AND
-                | par_fold_op::BIT_OR
-                | par_fold_op::BIT_XOR
-        ),
-        ElemKind::F64 => decode_f64_op(op).is_some(),
-        ElemKind::Bool => matches!(op, par_fold_op::AND | par_fold_op::OR),
+    if let Some(kind) = infer_fast_kind(items[0], cfg.carrier) {
+        if !op_valid_for_kind(cfg.op, cfg.policy, kind) {
+            return FoldOut::Word(Word::atom(cfg.type_err_atom));
+        }
+        let w = resolve_par_fold_workers(ctx_workers, cfg.req_workers, items.len());
+        let Ok(sched) = RtContext::ensure_par_fold_scheduler(sched_cache, w) else {
+            return FoldOut::Word(Word::atom(builtin_atom::ALLOC_FAILED));
+        };
+        if let Ok(out) = try_reduce_source_checked(sched, WordSliceSource::Flat(items), kind, cfg) {
+            return out;
+        }
     }
+    reduce_words_slow(heap, items, cfg)
 }
 
 #[cfg(test)]

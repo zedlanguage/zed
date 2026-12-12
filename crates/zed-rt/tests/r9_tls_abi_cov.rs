@@ -12,7 +12,9 @@ use zed_rt::tls_chain::{
     verify_certificate_chain,
 };
 use zed_rt::tls_tcp::record::{TLS_CT_APPLICATION_DATA, TlsRecordLayer};
-use zed_rt::{RtContext, Word, builtin_atom, resolve_par_fold_workers};
+use zed_rt::{
+    PAR_FOLD_MIN_PARALLEL_ELEMS, RtContext, Word, builtin_atom, resolve_par_fold_workers,
+};
 
 const RSA_E: &[u8] = &[0x01, 0x00, 0x01];
 const ROOT_N_HEX: &str = "96711d0e65ccdbc9d447942689efde19deeb8dc535bf713ef64a86a08be9b703de4f0f117bd76a287d5beba231b44abd9fb93a665a72135401ae0260f59971ff3547fc5c60835269a7bfd648337c0619e6748213c0671f033bc7d550497ffdef840cb979ce1f684651c8c30f03c22589b3ca93b33bcdc3bb95f1c0446dba519688d73f6c65d837ee8e9f5540ab8f48a6234c80f492ac393577c7deb1e067d756ad1f9bef1abbff5c5616e3d096cc9c00c400eb4b833a11019979a847414a9e7e977824e0bda44869e8e97733d0f40e825a92d18e1085c079db58f7c6258d044daf12532892c2e80a1f8db341ee7ded6e38a69d2cb08b6804c1f29d0e6a7f0613";
@@ -249,5 +251,9 @@ fn abi_tls_full_cabi_and_par_fold_workers_integration_coverage() {
     assert_eq!(resolve_par_fold_workers(Some(1), 4, 1024), 4);
     assert_eq!(resolve_par_fold_workers(Some(2), 0, 1024), 2);
     assert_eq!(resolve_par_fold_workers(None, 0, 10), 1);
-    assert!(resolve_par_fold_workers(None, 0, 1024) >= 2);
+    assert_eq!(
+        resolve_par_fold_workers(None, 0, PAR_FOLD_MIN_PARALLEL_ELEMS - 1),
+        1
+    );
+    assert!(resolve_par_fold_workers(None, 0, PAR_FOLD_MIN_PARALLEL_ELEMS) >= 2);
 }

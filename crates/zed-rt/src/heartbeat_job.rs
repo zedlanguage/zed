@@ -157,6 +157,7 @@ where
         if res.is_err() {
             pool.stats.panics_caught.fetch_add(1, Ordering::Relaxed);
         }
+        ctx.flush_local_stats();
         #[expect(
             unsafe_code,
             reason = "writing JobSlot::result via raw pointer and publishing JOB_COMPLETED with Release (zero &mut created)"

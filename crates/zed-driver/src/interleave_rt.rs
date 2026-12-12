@@ -20,7 +20,7 @@ use zed_diag::{DiagBag, DiagDoc};
 use zed_hash::{Digest, Domain, FastHashSet, Hasher};
 use zed_intern::Interner;
 use zed_kernel::BuiltinAtoms;
-use zed_rt::{HeartbeatConfig, HeartbeatError, HeartbeatMode, HeartbeatScheduler, HeartbeatStats};
+use zed_rt::{HeartbeatConfig, HeartbeatError, HeartbeatScheduler, HeartbeatStats};
 use zed_span::SourceMap;
 use zed_stage::fact_wave::{FactWaveCache, FactWaveReport};
 use zed_stage::interleave::{
@@ -52,14 +52,9 @@ pub struct HeartbeatConeRunner {
 impl HeartbeatConeRunner {
     /// Creates a deterministic heartbeat cone runner with `worker_count` total
     /// workers (`1` = inline single-threaded; `P >= 2` = `P - 1` background
-    /// heartbeat workers using [`HeartbeatMode::DeterministicTicks`]).
+    /// heartbeat workers using [`zed_rt::HeartbeatMode::DeterministicTicks`]).
     pub fn new(worker_count: usize) -> Result<Self, HeartbeatError> {
-        let cfg = HeartbeatConfig {
-            worker_count,
-            mode: HeartbeatMode::DeterministicTicks { ticks_per_pulse: 1 },
-            ..HeartbeatConfig::default()
-        };
-        Self::with_config(cfg)
+        Self::with_config(HeartbeatConfig::deterministic(worker_count, 1))
     }
 
     /// Creates a heartbeat cone runner from an explicit validated [`HeartbeatConfig`].

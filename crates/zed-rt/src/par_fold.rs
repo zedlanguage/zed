@@ -145,6 +145,94 @@ enum CanonFrame<'a, T, R> {
     LeftReady(R),
 }
 
+/// Zero-atomic, zero-allocation sequential canonical binary-decomposition leaf
+/// reducer (`p = max 2^k < n`), bit-identical to recursive canonical splitting.
+pub(crate) fn reduce_canonical_leaf<T, R, M, C>(slice: &[T], map: &M, combine: &C) -> R
+where
+    M: Fn(&T) -> R,
+    C: Fn(R, R) -> R,
+{
+    let mut blocks: [Option<R>; MAX_CANON_DEPTH] = [const { None }; MAX_CANON_DEPTH];
+    let mut mask = 0u64;
+    let last_idx = slice.len() - 1;
+    for item in &slice[..last_idx] {
+        let mut cur = map(item);
+        let mut h = 0usize;
+        while (mask >> h) & 1 != 0 {
+            mask &= !(1u64 << h);
+            if let Some(prev) = blocks[h].take() {
+                cur = combine(prev, cur);
+            }
+            h += 1;
+        }
+        blocks[h] = Some(cur);
+        mask |= 1u64 << h;
+    }
+    let mut cur = map(&slice[last_idx]);
+    let mut h = 0usize;
+    while (mask >> h) & 1 != 0 {
+        mask &= !(1u64 << h);
+        if let Some(prev) = blocks[h].take() {
+            cur = combine(prev, cur);
+        }
+        h += 1;
+    }
+    while mask != 0 {
+        let k = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if let Some(prev) = blocks[k].take() {
+            cur = combine(prev, cur);
+        }
+    }
+    cur
+}
+
+/// Zero-atomic, zero-allocation fallible canonical leaf reducer executing in
+/// exact left-to-right canonical post-order (preserving leftmost error/panic).
+pub(crate) fn try_reduce_canonical_leaf<T, R, E, M, C>(
+    slice: &[T],
+    map: &M,
+    combine: &C,
+) -> Result<R, E>
+where
+    M: Fn(&T) -> Result<R, E>,
+    C: Fn(R, R) -> Result<R, E>,
+{
+    let mut blocks: [Option<R>; MAX_CANON_DEPTH] = [const { None }; MAX_CANON_DEPTH];
+    let mut mask = 0u64;
+    let last_idx = slice.len() - 1;
+    for item in &slice[..last_idx] {
+        let mut cur = map(item)?;
+        let mut h = 0usize;
+        while (mask >> h) & 1 != 0 {
+            mask &= !(1u64 << h);
+            if let Some(prev) = blocks[h].take() {
+                cur = combine(prev, cur)?;
+            }
+            h += 1;
+        }
+        blocks[h] = Some(cur);
+        mask |= 1u64 << h;
+    }
+    let mut cur = map(&slice[last_idx])?;
+    let mut h = 0usize;
+    while (mask >> h) & 1 != 0 {
+        mask &= !(1u64 << h);
+        if let Some(prev) = blocks[h].take() {
+            cur = combine(prev, cur)?;
+        }
+        h += 1;
+    }
+    while mask != 0 {
+        let k = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if let Some(prev) = blocks[k].take() {
+            cur = combine(prev, cur)?;
+        }
+    }
+    Ok(cur)
+}
+
 pub(crate) fn par_fold_map_nonempty<T, R, M, C>(
     ctx: &WorkerCtx<'_>,
     slice: &[T],
@@ -157,25 +245,30 @@ where
     M: Fn(&T) -> R + Sync,
     C: Fn(R, R) -> R + Sync,
 {
+    let grain = ctx.min_grain();
     let mut frames: [Option<CanonFrame<'_, T, R>>; MAX_CANON_DEPTH] =
         [const { None }; MAX_CANON_DEPTH];
     let mut sp = 0usize;
     let mut cur_slice = slice;
     loop {
         let mut cur_val = loop {
-            if cur_slice.len() <= 1 {
-                break map(&cur_slice[0]);
+            if cur_slice.len() <= grain {
+                break if cur_slice.len() == 1 {
+                    map(&cur_slice[0])
+                } else {
+                    reduce_canonical_leaf(cur_slice, map, combine)
+                };
             }
             let p = canonical_tree_split(cur_slice.len());
             let (left, right) = cur_slice.split_at(p);
-            if ctx.should_promote() {
+            if ctx.should_promote_coarse(right.len()) {
                 let (lo, ro) = ctx.join_forced_promote(
                     |c| par_fold_map_nonempty(c, left, map, combine),
                     |c| par_fold_map_nonempty(c, right, map, combine),
                 );
                 break combine(lo, ro);
             }
-            ctx.pool().record_inline_join();
+            ctx.record_inline_join();
             frames[sp] = Some(CanonFrame::RightPending(right));
             sp += 1;
             cur_slice = left;
@@ -253,21 +346,45 @@ where
     M: Fn(&T) -> Result<R, E> + Sync,
     C: Fn(R, R) -> Result<R, E> + Sync,
 {
+    try_par_fold_map_scaled(ctx, slice, ctx.min_grain(), 1, map, combine)
+}
+
+/// Fallible canonical-tree reduction with explicit leaf grain and per-item
+/// element weight `elem_scale` (e.g., `32` for radix-32 `PVec` leaf slices).
+pub(crate) fn try_par_fold_map_scaled<T, R, E, M, C>(
+    ctx: &WorkerCtx<'_>,
+    slice: &[T],
+    grain: usize,
+    elem_scale: usize,
+    map: &M,
+    combine: &C,
+) -> Result<R, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send,
+    M: Fn(&T) -> Result<R, E> + Sync,
+    C: Fn(R, R) -> Result<R, E> + Sync,
+{
     let mut frames: [Option<CanonFrame<'_, T, R>>; MAX_CANON_DEPTH] =
         [const { None }; MAX_CANON_DEPTH];
     let mut sp = 0usize;
     let mut cur_slice = slice;
     loop {
         let mut cur_res: Result<R, E> = loop {
-            if cur_slice.len() <= 1 {
-                break map(&cur_slice[0]);
+            if cur_slice.len() <= grain {
+                break if cur_slice.len() == 1 {
+                    map(&cur_slice[0])
+                } else {
+                    try_reduce_canonical_leaf(cur_slice, map, combine)
+                };
             }
             let p = canonical_tree_split(cur_slice.len());
             let (left, right) = cur_slice.split_at(p);
-            if ctx.should_promote() {
+            if ctx.should_promote_coarse(right.len().saturating_mul(elem_scale)) {
                 let (lr, rr_opt) = ctx.join_forced_promote_fallible(
-                    |c| try_par_fold_map_nonempty(c, left, map, combine),
-                    |c| try_par_fold_map_nonempty(c, right, map, combine),
+                    |c| try_par_fold_map_scaled(c, left, grain, elem_scale, map, combine),
+                    |c| try_par_fold_map_scaled(c, right, grain, elem_scale, map, combine),
                     Result::is_err,
                 );
                 break match rr_opt {
@@ -275,7 +392,7 @@ where
                     None => lr,
                 };
             }
-            ctx.pool().record_inline_join();
+            ctx.record_inline_join();
             frames[sp] = Some(CanonFrame::RightPending(right));
             sp += 1;
             cur_slice = left;

@@ -309,10 +309,10 @@ pub use heap_pam_diff::PMapDiffAtoms;
 pub use heap_raw::object_layout;
 pub use heartbeat::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_INITIAL_DEQUE_CAP, DEFAULT_MAX_DEQUE_CAP,
-    DEFAULT_MAX_UNFOLDING_DEPTH, DEFAULT_TIMED_CHECK_STRIDE, DequeError, HeartbeatClockHandle,
-    HeartbeatConfig, HeartbeatError, HeartbeatMode, HeartbeatScheduler, HeartbeatStats,
-    MAX_HEARTBEAT_WORKERS, MIN_DEQUE_CAPACITY, SplitResult, Steal, WorkStealer, WorkWorker,
-    WorkerCtx, canonical_tree_split, is_deterministic_mode, work_deque,
+    DEFAULT_MAX_UNFOLDING_DEPTH, DEFAULT_MIN_GRAIN, DEFAULT_TIMED_CHECK_STRIDE, DequeError,
+    HeartbeatClockHandle, HeartbeatConfig, HeartbeatError, HeartbeatMode, HeartbeatScheduler,
+    HeartbeatStats, MAX_HEARTBEAT_WORKERS, MIN_DEQUE_CAPACITY, SplitResult, Steal, WorkStealer,
+    WorkWorker, WorkerCtx, canonical_tree_split, is_deterministic_mode, work_deque,
 };
 pub use interval_set::{RT_INTERVAL_LINEAR_LIMIT, RtInterval};
 pub use iter_drop::{

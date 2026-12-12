@@ -40,6 +40,12 @@ default_initial_deque_cap() -> int = 64;
 /// Constant `65536`.
 default_max_deque_cap() -> int = 65536;
 
+/// Default minimum leaf work quantum (elements) below which data-parallel loops run inline (`4096`).
+///
+/// ## Returns
+/// Constant `4096`.
+default_min_grain() -> int = 4096;
+
 /// Heartbeat promotion policy controlling when sequential tasks are promoted.
 ///
 /// ## Fields
@@ -82,12 +88,14 @@ heartbeat_mode_manual(interval_ns: int) -> HeartbeatMode = HeartbeatMode(
 /// - [initial_deque_capacity]: Initial per-worker deque ring capacity (power of two `>= 4`).
 /// - [max_deque_capacity]: Maximum per-worker deque ring capacity (power of two).
 /// - [max_unfolding_depth]: Bounded unfolding depth `k >= 1`.
+/// - [min_grain]: Minimum leaf work quantum (element count `>= 1`) before parallel splitting.
 struct HeartbeatConfig {
   worker_count: int,
   mode: HeartbeatMode,
   initial_deque_capacity: int,
   max_deque_capacity: int,
   max_unfolding_depth: int,
+  min_grain: int,
 }
 
 /// Returns default single-worker [HeartbeatConfig].
@@ -100,9 +108,38 @@ heartbeat_config_default() -> HeartbeatConfig = HeartbeatConfig(
   initial_deque_capacity: default_initial_deque_cap(),
   max_deque_capacity: default_max_deque_cap(),
   max_unfolding_depth: default_max_unfolding_depth(),
+  min_grain: default_min_grain(),
 );
 
-/// Creates a manual mock-clock [HeartbeatConfig].
+/// Creates a timed [HeartbeatConfig] with [worker_count] concurrency and default leaf quantum.
+///
+/// ## Params
+/// - [worker_count]: Total concurrency.
+///
+/// ## Returns
+/// Timed [HeartbeatConfig].
+heartbeat_config_with_workers(worker_count: int) -> HeartbeatConfig = heartbeat_config_default() with {
+  worker_count = worker_count,
+};
+
+/// Creates a deterministic tick-driven [HeartbeatConfig] (`min_grain = 1`).
+///
+/// ## Params
+/// - [worker_count]: Total concurrency.
+/// - [ticks_per_pulse]: Exact join ticks per promotion pulse (`>= 1`).
+///
+/// ## Returns
+/// Deterministic [HeartbeatConfig].
+heartbeat_config_deterministic(
+  worker_count: int,
+  ticks_per_pulse: int,
+) -> HeartbeatConfig = heartbeat_config_default() with {
+  worker_count = worker_count,
+  mode = HeartbeatMode(kind: 2, interval_ns: 0, check_stride: 0, ticks_per_pulse:),
+  min_grain = 1,
+};
+
+/// Creates a manual mock-clock [HeartbeatConfig] (`min_grain = 1`).
 ///
 /// ## Params
 /// - [worker_count]: Total concurrency.
@@ -116,6 +153,7 @@ heartbeat_config_manual(
 ) -> HeartbeatConfig = heartbeat_config_default() with {
   worker_count = worker_count,
   mode = heartbeat_mode_manual(interval_ns),
+  min_grain = 1,
 };
 
 /// Structured error returned by checked heartbeat scheduler construction.
@@ -174,7 +212,8 @@ heartbeat_config_validate(cfg: HeartbeatConfig) -> bool | HeartbeatError = if cf
   )
 } else if cfg.max_unfolding_depth <= 0 || cfg.max_unfolding_depth > 65536 {
   heartbeat_err_invalid_config("max_unfolding_depth must be in 1..=65536")
-} else if cfg.mode.kind == 1 {
+} else if cfg.min_grain <= 0 { heartbeat_err_invalid_config("min_grain must be >= 1") } else if cfg.mode.kind
+  == 1 {
   if cfg.mode.interval_ns <= 0 || cfg.mode.check_stride <= 0 {
     heartbeat_err_invalid_config("Timed mode requires non-zero interval and check_stride >= 1")
   } else { true }

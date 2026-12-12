@@ -355,3 +355,24 @@ par_fold_f64_compensated(values: [f64]) -> f64 = par_fold_f64_compensated_with_i
 /// ## Returns
 /// Unsigned 64-bit IEEE-754 bit pattern.
 par_fold_f64_bits(value: f64) -> int = if !(value == value) { canon_nan_bits() } else { f64_to_bits(value) };
+
+/// Minimum element count for automatic multi-worker parallel-fold promotion (`16384`).
+///
+/// ## Returns
+/// Constant `16384`.
+par_fold_min_parallel_elems() -> int = 16384;
+
+/// Resolves deterministic worker concurrency for a parallel reduction of [len] elements.
+///
+/// ## Params
+/// - [ctx_override]: Context worker override (`0` when unset).
+/// - [requested]: Explicit per-call worker request (`0` when unset).
+/// - [len]: Total collection length.
+/// - [avail_parallelism]: Host hardware parallelism count (`>= 1`).
+///
+/// ## Returns
+/// Resolved worker count clamped to `1..=256`.
+resolve_par_fold_workers(ctx_override: int, requested: int, len: int, avail_parallelism: int) -> int = if len
+  <= 1 { 1 } else if requested > 0 { min(256, max(1, requested)) } else if ctx_override > 0 {
+  min(256, max(1, ctx_override))
+} else if len < par_fold_min_parallel_elems() { 1 } else { min(4, max(2, avail_parallelism)) };
