@@ -384,7 +384,7 @@ h = hvp(loss);  // (w: [f64], v: [f64]) -> v.map(y -> y + y)
 
 ### 9.4 Unified Functorial Dimensional-Unit Propagation
 
-Because physical units form a multiplicative abelian group over the SI base dimensions — with affine point scales such as `degC` stripping to their linear difference scale $\Delta(\mathrm{degC}) = \mathrm{K}$ under differentiation and integration, and logarithmic scales such as `log10(W)` failing closed (`E_AD_UNIT_MISMATCH`) — every algebraic and calculus operator propagates units functorially from primal parameter units $(U_0, \dots, U_{m-1})$ and primal output unit $U_y$:
+Because physical units form a multiplicative abelian group over the SI base dimensions — with affine point scales such as `degC` stripping to their linear difference scale $\Delta(\mathrm{degC}) = \mathrm{K}$ under differentiation (and in the axis unit $\Delta(U_0)$ of `integral`), `integral` of a point-unit output $U_y$ failing closed (`E_AD_UNIT_MISMATCH`, offering `.to(...)`) because the sum $\sum y_i \, \Delta t_i$ is a product involving a point unit ([Facets, Units, and Security §4.10](./04-facets-units-and-security.md#410-affine-point-units) rule 3), and logarithmic scales such as `log10(W)` failing closed (`E_AD_UNIT_MISMATCH`) — every algebraic and calculus operator propagates units functorially from primal parameter units $(U_0, \dots, U_{m-1})$ and primal output unit $U_y$:
 
 | Operator | Derived Signature & Unit Law | Physical Example |
 |---|---|---|

@@ -333,6 +333,11 @@ pub(crate) fn lower_prim(
         PrimOp::AtomIs(_) | PrimOp::IsAnyAtom | PrimOp::Div | PrimOp::Shl | PrimOp::Shr => {
             Ok(lower_atom_or_div_prim(ctx, op, ins, args, span))
         }
+        // String interpolation concatenates with a `Str`-typed `Add`.
+        PrimOp::Add if ctx.is_str(ins.first()) => {
+            let prim = Prim::Concat;
+            Ok(ctx.alloc(Term::Prim { prim, args }, span))
+        }
         other => lower_simple_prim(ctx, other, args, span),
     }
 }

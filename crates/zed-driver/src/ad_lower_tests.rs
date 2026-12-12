@@ -69,6 +69,7 @@ fn ad_lower_error_paths_fail_closed_cleanly() {
             make_site(dst_fid, FuncId(99), ZirAdKind::SymDiff),
             SymSiteKind::Diff,
             &math,
+            None,
             &mut helper_sym,
         )
         .is_err()
@@ -79,6 +80,7 @@ fn ad_lower_error_paths_fail_closed_cleanly() {
             make_site(dst_fid, primal_fid, ZirAdKind::SymDiff),
             SymSiteKind::Diff,
             &math,
+            None,
             &mut helper_sym,
         )
         .is_err()
@@ -108,6 +110,7 @@ fn ad_lower_error_paths_fail_closed_cleanly() {
             make_site(FuncId(99), f_id, ZirAdKind::SymDiff),
             SymSiteKind::Diff,
             &math2,
+            None,
             &mut helper_sym,
         )
         .is_err()
@@ -119,6 +122,7 @@ fn ad_lower_error_paths_fail_closed_cleanly() {
             make_site(FuncId(99), f_id, ZirAdKind::SymSimplify),
             SymSiteKind::Simplify,
             &math2,
+            None,
             &mut helper_sym,
         )
         .is_err()
@@ -129,6 +133,7 @@ fn ad_lower_error_paths_fail_closed_cleanly() {
             make_site(FuncId(99), f_id, ZirAdKind::SymExpand),
             SymSiteKind::Expand,
             &math2,
+            None,
             &mut helper_sym,
         )
         .is_err()
@@ -195,6 +200,12 @@ fn ad_lower_error_paths_fail_closed_cleanly() {
     for kind in [
         ZirAdKind::SymSimplify,
         ZirAdKind::SymExpand,
+        ZirAdKind::SymIntegral,
+        ZirAdKind::SymNnf,
+        ZirAdKind::SymAnf,
+        ZirAdKind::SymDnf,
+        ZirAdKind::SymCnf,
+        ZirAdKind::SymCollect,
         ZirAdKind::Hvp,
         ZirAdKind::Jvp,
         ZirAdKind::Vjp,
@@ -202,11 +213,11 @@ fn ad_lower_error_paths_fail_closed_cleanly() {
     ] {
         let mut m_err = m.clone();
         m_err.ad_sites.push(make_site(dst_fid, primal_fid, kind));
-        assert!(lower_pending_sites_in_module(&mut m_err, &interner).is_err());
+        assert!(lower_pending_sites_in_module(&mut m_err, &interner, None).is_err());
     }
 
     // `lower_pending_sites_in_module` on empty/already-lowered sites skips compaction cleanly.
-    assert!(lower_pending_sites_in_module(&mut m2, &interner).is_ok());
+    assert!(lower_pending_sites_in_module(&mut m2, &interner, None).is_ok());
 
     // `revalidate_and_plan_rc` fails closed on invalid ZIR module.
     let mut broken = m.clone();
@@ -258,14 +269,14 @@ main() -> f64 {
         s.steps = Some(0);
         e.module.ad_sites.push(s);
     }
-    assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner).is_err());
+    assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner, None).is_err());
     if let Some(e) = ad_unit.staged.elaborated.as_mut() {
         e.module.ad_sites.pop();
         e.module
             .ad_sites
             .push(make_site(FuncId(0), FuncId(999), ZirAdKind::Hvp));
     }
-    assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner).is_err());
+    assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner, None).is_err());
     if let Some(e) = ad_unit.staged.elaborated.as_mut() {
         e.module.ad_sites.pop();
     }
@@ -274,7 +285,7 @@ main() -> f64 {
             .ad_sites
             .push(make_site(FuncId(0), FuncId(999), ZirAdKind::Hvp));
     }
-    assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner).is_err());
+    assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner, None).is_err());
     if let Some(r) = ad_unit.staged.residual.as_mut() {
         r.residual_module.ad_sites.pop();
         r.residual_module.entry = Some(FuncId(999));
@@ -288,7 +299,7 @@ main() -> f64 {
     {
         first.lowered = false;
     }
-    assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner).is_err());
+    assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner, None).is_err());
     ad_unit.staged.elaborated = None;
-    assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner).is_ok());
+    assert!(super::lower_staged_ad_sites(&mut ad_unit.staged, &ad_unit.interner, None).is_ok());
 }

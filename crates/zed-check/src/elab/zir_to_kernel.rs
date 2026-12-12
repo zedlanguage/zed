@@ -11,11 +11,13 @@
 use zed_ds::{DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
-use zed_kernel::{Prim, Term, TermArena, TermId, Value};
+use zed_kernel::{PortOp as KernelPortOp, Prim, Term, TermArena, TermId, Value};
 use zed_num::Int;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
+use zed_zir::{
+    ApplyTarget, FuncId, NodeId, NodeKind, PortOp, RegionId, ValueId, ZirModule, ZirType,
+};
 
 use crate::elab::zir_to_kernel_ops::{
     lower_const, lower_else_handle, lower_gamma, lower_lambda, lower_prim, lower_theta,
@@ -43,6 +45,12 @@ impl<'a> ZirKernelCtx<'a> {
             arena: TermArena::new(),
             next_fresh: 0xC000_0000,
         }
+    }
+
+    /// Whether `v` carries a `Str`-typed edge fact. `O(1)`.
+    pub(crate) fn is_str(&self, v: Option<&ValueId>) -> bool {
+        let fact = v.and_then(|&v| self.module.edge_fact(v));
+        fact.is_some_and(|f| f.ty == ZirType::Str)
     }
 
     pub(crate) fn fresh_sym(&mut self) -> SymId {
@@ -425,6 +433,22 @@ fn lower_node(
             reg_terms,
             span,
         )),
+        NodeKind::PortCall {
+            port,
+            op: PortOp::Push,
+        } => {
+            let value = if let Some(&v) = ins.get(1) {
+                ctx.val_var(v, span)
+            } else {
+                ctx.alloc(Term::Lit(Value::Unit), span)
+            };
+            let op = KernelPortOp::Push {
+                port,
+                key: None,
+                value,
+            };
+            Ok(ctx.alloc(Term::Port(op), span))
+        }
         _ => Err(ElabError::UnsupportedExpr {
             kind: "unsupported ZIR node in AD kernel oracle",
             span,

@@ -898,8 +898,62 @@ main() -> int {
         root.join("zed/selfhost/check/facet_wire/units_lower/ad_units.zed"),
     )?;
     let sh_ad_driver = format!(
-        "{sh_ad}\nmain() -> int {{\n  m_dim = DimExponents(m: 1, s: 0, kg: 0, a: 0, k: 0, mol: 0, cd: 0);\n  s_dim = DimExponents(m: 0, s: 1, kg: 0, a: 0, k: 0, mol: 0, cd: 0);\n  j_dim = DimExponents(m: 2, s: -2, kg: 1, a: 0, k: 0, mol: 0, cd: 0);\n  r_log = derive_calculus_units_full(#diff(0), [s_dim], [#logarithmic], m_dim, #linear, dim_one());\n  ok_log = match r_log {{ #errLogUnit -> 1, _ -> 0 }};\n  r_vjp = derive_calculus_units_full(#vjp, [m_dim, s_dim], [#linear, #linear], j_dim, #linear, dim_one());\n  ok_vjp = match r_vjp {{ #tuple(ds) -> ds.len() * 10, _ -> 0 }};\n  ok_log + ok_vjp\n}}\n"
+        "{sh_ad}\nmain() -> int {{\n  m_dim = DimExponents(m: 1, s: 0, kg: 0, a: 0, k: 0, mol: 0, cd: 0);\n  s_dim = DimExponents(m: 0, s: 1, kg: 0, a: 0, k: 0, mol: 0, cd: 0);\n  k_dim = DimExponents(m: 0, s: 0, kg: 0, a: 0, k: 1, mol: 0, cd: 0);\n  j_dim = DimExponents(m: 2, s: -2, kg: 1, a: 0, k: 0, mol: 0, cd: 0);\n  r_log = derive_calculus_units_full(#diff(0), [s_dim], [#logarithmic], m_dim, #linear, dim_one());\n  ok_log = match r_log {{ #errLogUnit -> 1, _ -> 0 }};\n  r_vjp = derive_calculus_units_full(#vjp, [m_dim, s_dim], [#linear, #linear], j_dim, #linear, dim_one());\n  ok_vjp = match r_vjp {{ #tuple(ds) -> ds.len() * 10, _ -> 0 }};\n  r_pt = derive_calculus_units_full(#integral, [s_dim], [#linear], k_dim, #affinePoint, dim_one());\n  ok_pt = match r_pt {{ #errPointIntegral -> 100, _ -> 0 }};\n  ok_log + ok_vjp + ok_pt\n}}\n"
     );
-    assert_four_way("b7_selfhost_ad_units_full", &sh_ad_driver, "int:31")?;
+    assert_four_way("b7_selfhost_ad_units_full", &sh_ad_driver, "int:131")?;
+    Ok(())
+}
+
+#[test]
+fn t06_transform_units_with_port_push_point_integral_and_coded_diag() -> TestRes {
+    // A unit that both applies a transform and pushes to `stdout` (constant and
+    // interpolated payloads) lowers its kernel oracle and keeps 4-way parity.
+    let src = r#"
+sq(x: f64 with units("s")) -> f64 with units("m") = (2.0 with units("m s^-2")) * x * x;
+main() -> int {
+    stdout <- "start\n";
+    v = derivative(sq, 3.0 with units("s"));
+    stdout <- "v=${v without units("m s^-1")} [${v::units}]\n";
+    if (v without units("m s^-1")) > 11.9 then 7 else 1
+}
+"#;
+    assert_four_way("sym_unit_port_push", src, "int:7")?;
+
+    // The integral of a point-unit reading is rejected: `degC` and `K` readings
+    // of one temperature would otherwise integrate to different `K s` values.
+    assert_compile_diag(
+        "point_unit_integral_rejected",
+        "temp_c(t: f64 with units(\"s\")) -> f64 with units(\"degC\") = (20.0 + 3.0 * (t without units(\"s\"))) with units(\"degC\");\n\
+         main() -> f64 { ic = integral(temp_c); ic(1.0 with units(\"s\"), 0.0 with units(\"K s\")) without units(\"K s\") }\n",
+        "E_AD_UNIT_MISMATCH",
+    )?;
+    // The derivative of the same reading stays accepted (`K/s`), and nested
+    // second-order unit derivative (`m -> m s^-1 -> m s^-2`) propagates cleanly.
+    let ok = "temp_c(t: f64 with units(\"s\")) -> f64 with units(\"degC\") = (20.0 + 3.0 * (t without units(\"s\"))) with units(\"degC\");\n\
+              pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = (2.0 with units(\"m s^-2\")) * t * t;\n\
+              main() -> int {\n\
+                  r = derivative(temp_c, 2.0 with units(\"s\"));\n\
+                  a = derivative(derivative(pos), 1.0 with units(\"s\"));\n\
+                  if (r without units(\"K s^-1\")) > 2.9 && (a without units(\"m s^-2\")) > 3.9 then 3 else 1\n\
+              }\n";
+    assert_four_way("point_unit_derivative_kept", ok, "int:3")?;
+
+    // Symbolic lowering refusal on a helper-calling body must report coded
+    // `E_AD_UNSUPPORTED` with the exact `integral(...)` call span (`N2`).
+    let helper_src = "helper(x: f64) -> f64 = x + 1.0;\n\
+                      wrap(x: f64) -> f64 = helper(x);\n\
+                      main() -> f64 = integral(wrap, 2.0, 0.0);\n";
+    let err = compile_source_with_mode(
+        "sym_helper_unsupported.zed",
+        helper_src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )
+    .expect_err("helper-calling integral must fail closed with coded diagnostic");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("E_AD_UNSUPPORTED") && msg.contains("sym_helper_unsupported.zed:3:"),
+        "expected coded `E_AD_UNSUPPORTED` with call-site line 3 span, got:\n{msg}"
+    );
     Ok(())
 }

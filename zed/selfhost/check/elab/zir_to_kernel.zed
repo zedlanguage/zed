@@ -217,6 +217,15 @@ local lower_node_term(
       };
       zk_val_var(ctx, pvid, span)
     },
+    #portCall(port, pop) -> match pop {
+      #push -> {
+        (c1, val_t) = if ins.len > 1 { zk_val_var(ctx, ins[1] else #outOfBounds -> 0, span) } else {
+          lower_const(ctx, #unit, span)
+        };
+        zk_alloc(c1, #port(#push(port, #none, val_t)), span)
+      },
+      _ -> lower_const(ctx, #unit, span),
+    },
     _ -> lower_const(ctx, #unit, span),
   }
 }

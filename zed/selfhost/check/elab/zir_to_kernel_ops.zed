@@ -29,7 +29,7 @@ import num.int.{int_from_zed};
 
 import span.types.{Span};
 
-import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
 
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
@@ -385,7 +385,13 @@ lower_prim(ctx: ZirKernelCtx, op: PrimOp, ins: [ValueId], span: Span) -> (ZirKer
     #recordGet(fsym) -> zk_alloc(c0, #field(ts[0] else #outOfBounds -> TermId(raw: 0), fsym), span),
     _ -> {
       kprim: Prim = match op {
-        #add -> #add,
+        #add -> match ins[0] {
+          #outOfBounds -> #add,
+          v0 -> match zir_edge_fact(c0.module, v0) {
+            #none -> #add,
+            #some(f) -> match f.ty { #str -> #concat, _ -> #add },
+          },
+        },
         #sub -> #sub,
         #mul -> #mul,
         #div -> #div,

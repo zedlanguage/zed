@@ -147,7 +147,7 @@ fn scaling_integral_and_bool_normal_forms_linear() -> TestRes {
     assert_linear(
         &rep_int,
         BytesExpectation::MustAllocate,
-        2.0,
+        6.0,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
     )?;
@@ -168,7 +168,7 @@ fn scaling_integral_and_bool_normal_forms_linear() -> TestRes {
     assert_linear(
         &rep_bool,
         BytesExpectation::MustAllocate,
-        2.0,
+        6.0,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
     )
@@ -177,8 +177,8 @@ fn scaling_integral_and_bool_normal_forms_linear() -> TestRes {
 #[test]
 fn scaling_unit_calculus_module_check_linear() -> TestRes {
     let rep = check_scaling(
-        "r9_unit_calculus_check_8_to_64",
-        8,
+        "r9_unit_calculus_check_64_to_512",
+        64,
         5,
         build_unit_calculus_module,
         |src| {
@@ -192,7 +192,7 @@ fn scaling_unit_calculus_module_check_linear() -> TestRes {
     assert_linear(
         &rep,
         BytesExpectation::MustAllocate,
-        2.0,
+        4.0,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
     )

@@ -2,7 +2,8 @@
 //! (`derivative`/`diff`, `integral`, `gradient`/`grad`, `jvp`, `vjp`, `hvp`, `simplify`, `expand`, `collect`)
 //! (`R9-04`, `design/04-05 §9.1–§9.3`).
 //!
-//! Mirrors: crates/zed-check/src/facet_wire/units_lower/ad_units.rs in pure `SyntaxMode::DotAssign` Zed.
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower/ad_units.rs
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower/ad_units/ad_sig.rs
 
 /// Compact integer exponent vector over the 7 SI base dimensions `[m, s, kg, A, K, mol, cd]`.
 struct DimExponents {
@@ -69,7 +70,7 @@ type UnitFormKind = #linear | #affinePoint | #logarithmic;
 type CalculusUnitOp = #diff(int) | #integral | #gradient | #jvp | #vjp | #hvp | #preserve;
 
 /// Result of deriving output unit dimensions for a calculus or algebraic operator.
-type DerivedUnitOutcome = #scalar(DimExponents) | #tuple([DimExponents]) | #errLogUnit;
+type DerivedUnitOutcome = #scalar(DimExponents) | #tuple([DimExponents]) | #errLogUnit | #errPointIntegral;
 
 /// Applies the unified functorial dimensional-unit law to primal parameter dimensions [param_dims] and return
 /// dimension [ret_dim] (`design/04-05 §9.1–§9.3`).
@@ -103,7 +104,7 @@ derive_calculus_units(
       x_dim = param_dims[axis] else #outOfBounds -> dim_one();
       #scalar(dim_div(ret_dim, x_dim))
     },
-    #integral -> {
+    #integral -> if ret_form == #affinePoint { #errPointIntegral } else {
       x_dim = param_dims[0] else #outOfBounds -> dim_one();
       #scalar(dim_mul(ret_dim, x_dim))
     },

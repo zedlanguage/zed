@@ -42,6 +42,9 @@ E_AD_NON_DIFFERENTIABLE_CALLEE: Utf8String = "E_AD_NON_DIFFERENTIABLE_CALLEE";
 /// Permanent diagnostic code for wrong argument count in a `jvp` call.
 E_AD_ARITY_MISMATCH: Utf8String = "E_AD_ARITY_MISMATCH";
 
+/// Permanent diagnostic code when symbolic calculus lowering fails on an unsupported or non-closed-form body.
+E_AD_UNSUPPORTED: Utf8String = "E_AD_UNSUPPORTED";
+
 /// Complete typing request for one `jvp(f)` (curried) or `jvp(f, x..., dx...)` (applied) call.
 ///
 /// ## Fields

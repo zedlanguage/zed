@@ -49,6 +49,8 @@ pub const E_AD_UNIT_MISMATCH: &str = "E_AD_UNIT_MISMATCH";
 pub const E_AD_SHAPE_MISMATCH: &str = "E_AD_SHAPE_MISMATCH";
 /// Permanent diagnostic code for wrong argument count in a `jvp` call.
 pub const E_AD_ARITY_MISMATCH: &str = "E_AD_ARITY_MISMATCH";
+/// Permanent diagnostic code when symbolic calculus lowering fails on an unsupported or non-closed-form integrand/body.
+pub const E_AD_UNSUPPORTED: &str = "E_AD_UNSUPPORTED";
 
 /// Static shape descriptor for multidimensional array/tensor operands in `jvp`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

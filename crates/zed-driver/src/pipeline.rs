@@ -154,7 +154,7 @@ pub(crate) fn compile_prepared_source(
     )?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
     if !diagnostics.has_errors() {
-        crate::ad_lower::lower_staged_ad_sites(&mut staged, &interner)?;
+        crate::ad_lower::lower_staged_ad_sites(&mut staged, &interner, Some(&sources))?;
         crate::intrinsics_driver::stage_unit_default_intrinsics(&mut staged)?;
     }
     let me = crate::middle_end::run_middle_end_and_ddg(

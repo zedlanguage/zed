@@ -4,12 +4,15 @@
 
 #![forbid(unsafe_code)]
 
+use zed_check::ad::E_AD_UNSUPPORTED;
+use zed_diag::DiagDoc;
 use zed_intern::{Interner, SymId};
 use zed_opt::ad_opt::{HvpConfig, hvp_function, plan_revolve, simulate_revolve_plan};
 use zed_opt::symbolic::{
     AlgebraLaws, BinderSpec, SymArena, WorkBudget, anf, cnf, collect, derivative, dnf, expand,
     from_zir_region_with_math, integral, nnf, simplify, to_zir_region_with_math,
 };
+use zed_span::{SourceMap, Span};
 use zed_stage::StagedUnit;
 use zed_zir::{
     FuncId, JvpConfig, JvpKinkPolicy, JvpMathCatalog, JvpMathOp, JvpMode, ModuleRcPlan, VjpConfig,
@@ -18,6 +21,7 @@ use zed_zir::{
     splice_func_no_compact_seeded, validate_module, verify_rc_balance, vjp_function,
 };
 
+use crate::diag_bridge::{DiagFormat, render_diagnostics};
 use crate::{DriverError, rt_err};
 
 #[derive(Clone, Copy)]
@@ -31,6 +35,45 @@ enum SymSiteKind {
     Dnf,
     Cnf,
     Collect,
+}
+
+impl SymSiteKind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Diff => "derivative",
+            Self::Simplify => "simplify",
+            Self::Expand => "expand",
+            Self::Integral => "integral",
+            Self::Nnf => "nnf",
+            Self::Anf => "anf",
+            Self::Dnf => "dnf",
+            Self::Cnf => "cnf",
+            Self::Collect => "collect",
+        }
+    }
+}
+
+fn sym_diag_err(
+    sym_kind: SymSiteKind,
+    span: Span,
+    sources: Option<&SourceMap>,
+    err: impl std::fmt::Display,
+) -> DriverError {
+    let msg = format!("symbolic `{}` failed: {err}", sym_kind.name());
+    let doc = DiagDoc::error(E_AD_UNSUPPORTED, span, msg);
+    let empty;
+    let map = match sources {
+        Some(s) => s,
+        None => {
+            empty = SourceMap::new();
+            &empty
+        }
+    };
+    let rendered = render_diagnostics(&[doc], map, DiagFormat::Plain);
+    DriverError::CompileFailed {
+        error_count: 1,
+        rendered,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +90,7 @@ enum DeferredAdKind {
 pub(crate) fn lower_staged_ad_sites(
     staged: &mut StagedUnit,
     interner: &Interner,
+    sources: Option<&SourceMap>,
 ) -> Result<(), DriverError> {
     let Some(elab) = staged.elaborated.as_mut() else {
         return Ok(());
@@ -58,7 +102,7 @@ pub(crate) fn lower_staged_ad_sites(
 
     let mut lowered_elab = false;
     if elab.module.has_pending_ad_sites() {
-        lower_pending_sites_in_module(&mut elab.module, interner)?;
+        lower_pending_sites_in_module(&mut elab.module, interner, sources)?;
         elab.rc_plan = revalidate_and_plan_rc(&mut elab.module)?;
         elab.kernel =
             zed_check::elab::zir_module_to_kernel_oracle(&elab.module, interner).map_err(rt_err)?;
@@ -69,7 +113,7 @@ pub(crate) fn lower_staged_ad_sites(
         && (res.residual_module.has_pending_ad_sites() || lowered_elab)
     {
         if res.residual_module.has_pending_ad_sites() {
-            lower_pending_sites_in_module(&mut res.residual_module, interner)?;
+            lower_pending_sites_in_module(&mut res.residual_module, interner, sources)?;
         }
         res.residual_rc_plan = revalidate_and_plan_rc(&mut res.residual_module)?;
     }
@@ -122,6 +166,7 @@ const fn sym_site_kind(kind: ZirAdKind) -> Option<SymSiteKind> {
 fn lower_pending_sites_in_module(
     module: &mut ZirModule,
     interner: &Interner,
+    sources: Option<&SourceMap>,
 ) -> Result<(), DriverError> {
     let math_full = JvpMathCatalog::from_module(module, interner);
     let math_roots = math_catalog_roots(&math_full);
@@ -134,7 +179,7 @@ fn lower_pending_sites_in_module(
             continue;
         }
         if let Some(sk) = sym_site_kind(site.kind) {
-            lower_symbolic_site(module, site, sk, &math_full, &mut helper_sym)?;
+            lower_symbolic_site(module, site, sk, &math_full, sources, &mut helper_sym)?;
         } else {
             match site.kind {
                 ZirAdKind::Hvp => {
@@ -182,6 +227,8 @@ fn eval_symbolic_op(
     site: &ZirAdSite,
     sym_kind: SymSiteKind,
     laws: AlgebraLaws,
+    site_span: Span,
+    sources: Option<&SourceMap>,
 ) -> Result<zed_opt::symbolic::SymId, DriverError> {
     let b = WorkBudget::DEFAULT;
     let res = match sym_kind {
@@ -214,7 +261,7 @@ fn eval_symbolic_op(
         SymSiteKind::Cnf => cnf(arena, bundle.expr, &bundle.assumptions, b).map(|r| r.expr),
         SymSiteKind::Collect => collect(arena, bundle.expr, &bundle.assumptions, b).map(|r| r.expr),
     };
-    res.map_err(rt_err)
+    res.map_err(|err| sym_diag_err(sym_kind, site_span, sources, err))
 }
 
 fn lower_symbolic_site(
@@ -222,20 +269,33 @@ fn lower_symbolic_site(
     site: ZirAdSite,
     sym_kind: SymSiteKind,
     math: &JvpMathCatalog,
+    sources: Option<&SourceMap>,
     helper_sym: &mut u32,
 ) -> Result<(), DriverError> {
     let Some(fdef) = module.funcs.get(site.primal_func).copied() else {
         return Err(rt_err("symbolic AD primal function out of bounds"));
     };
+    let site_span = module
+        .funcs
+        .get(site.func)
+        .map_or(fdef.span, |dst| dst.span);
     let mut arena = SymArena::new();
-    let mut bundle =
-        from_zir_region_with_math(module, fdef.body, &mut arena, math).map_err(rt_err)?;
+    let mut bundle = from_zir_region_with_math(module, fdef.body, &mut arena, math)
+        .map_err(|err| sym_diag_err(sym_kind, site_span, sources, err))?;
     let laws = if site.use_reals {
         AlgebraLaws::Reals
     } else {
         AlgebraLaws::StrictIeee
     };
-    let root_expr = eval_symbolic_op(&mut arena, &mut bundle, &site, sym_kind, laws)?;
+    let root_expr = eval_symbolic_op(
+        &mut arena,
+        &mut bundle,
+        &site,
+        sym_kind,
+        laws,
+        site_span,
+        sources,
+    )?;
     let Some(dst_def) = module.funcs.get(site.func).copied() else {
         return Err(rt_err("symbolic AD target function out of bounds"));
     };
