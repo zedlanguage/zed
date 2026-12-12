@@ -81,7 +81,7 @@ walk_fn() {
     initial walk::frames[i in -3..<-1].p = -i * 100;
     .p' = walk::frames[t - 3].p + walk::frames[t - 1].p;
   };
-  (walk.p, walk::len)
+  (walk.p', walk::len)
 }
 
 main() = walk_fn();

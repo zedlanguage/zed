@@ -54,7 +54,7 @@ write_remaps_section(m: ZirModule, interner: StringInterner) -> Utf8String {
       initial out = "  (remaps";
       while i < m.remaps.len;
       out' = match m.remaps[i] { #outOfBounds -> out, info -> out ++ write_remap_text(info, interner) };
-      out
+      out'
     };
     body ++ ")\n"
   }
@@ -159,7 +159,7 @@ write_cert_text_iter(root: ZirInjectivityCert, interner: StringInterner) -> Utf8
           while i < cert.sub_witnesses.len;
           idx = cert.sub_witnesses.len - 1 - i;
           st' = match cert.sub_witnesses[idx] { #outOfBounds -> st, c -> st.push(#open(c)) };
-          st
+          st'
         };
         (out ++ hdr, pushed)
       },
@@ -172,7 +172,7 @@ write_cert_text_iter(root: ZirInjectivityCert, interner: StringInterner) -> Utf8
     } else { "" };
     out' = o1 ++ sep;
     stk' = s1;
-    out
+    out'
   }
 }
 
@@ -192,7 +192,7 @@ local write_detail_text(detail: ZirWitnessDetail, interner: StringInterner) -> U
       initial acc = "perm";
       while i < order.len;
       acc' = acc ++ " " ++ int_dec_str(get_int(order, i, 0));
-      acc
+      acc'
     },
     #componentProduct(g) -> "product " ++ int_dec_str(g),
     #residue(a) -> "residue " ++ int_dec_str(a),

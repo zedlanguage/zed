@@ -57,7 +57,7 @@ index_insertions_by_region(insertions: [InsertBefore]) -> Map(int, [int]) = loop
     prev: [int] = by_reg.get(ins.region) else #notFound -> [];
     by_reg' = by_reg.set(ins.region, prev.push(ins.helper));
   };
-  by_reg
+  by_reg'
 };
 
 /// Enqueues [rid] into [rq] if in bounds and not previously visited.
@@ -134,9 +134,9 @@ local bump_keypath_uses(m: ZirModule, batch: EditBatch, live_uses: [int]) -> [in
       #some(dv) -> bump_use(cur, edit_batch_resolve(batch, dv)),
       #none -> cur,
     };
-    cur
+    cur'
   };
-  lu
+  lu'
 };
 
 /// Computes live use counts and reachable-region flags over all live functions and helpers.
@@ -157,7 +157,7 @@ compute_live_use_counts(m: ZirModule, batch: EditBatch, by_region: Map(int, [int
     while fid < m.funcs.len;
     fn_def = m.funcs[fid] else #outOfBounds -> func_def_empty();
     rq' = enqueue_region(fn_def.body, rq);
-    rq
+    rq'
   };
   tables = loop {
     initial head = 0;
@@ -172,7 +172,7 @@ compute_live_use_counts(m: ZirModule, batch: EditBatch, by_region: Map(int, [int
         initial cur = lu;
         while ri < reg.results.len;
         cur' = bump_use(cur, edit_batch_resolve(batch, get_int(reg.results, ri, -1)));
-        cur
+        cur'
       };
       extras: [int] = by_region.get(rid) else #notFound -> [];
       all_nodes = concat_ints(reg.nodes, extras);
@@ -187,25 +187,25 @@ compute_live_use_counts(m: ZirModule, batch: EditBatch, by_region: Map(int, [int
             initial u = cur_lu;
             while k < ins.len;
             u' = bump_use(u, edit_batch_resolve(batch, get_int(ins, k, -1)));
-            u
+            u'
           };
           kids = collect_child_regions(m, nid);
           cur_rq' = loop ci {
             initial q = cur_rq;
             while ci < kids.len;
             q' = enqueue_region(get_int(kids, ci, -1), q);
-            q
+            q'
           };
         };
         {
-          .lu = cur_lu;
-          .rq = cur_rq;
+          .lu = cur_lu';
+          .rq = cur_rq';
         }
       };
       lu' = step.lu;
       rq' = step.rq;
     };
-    LiveUseTables(live_uses: lu, live_regions: rq.visited)
+    LiveUseTables(live_uses: lu', live_regions: rq'.visited)
   };
   // Keypath values, sources, and dynamic keys stay live, as in the Rust keypath loop.
   tables with { live_uses = bump_keypath_uses(m, batch, tables.live_uses) }
@@ -232,7 +232,7 @@ seed_dead_node_inputs(m: ZirModule, batch: EditBatch) -> [int] {
         initial cur = wl;
         while k < ins.len;
         cur' = cur.push(edit_batch_resolve(batch, get_int(ins, k, -1)));
-        cur
+        cur'
       };
       dead_regs' = concat_ints(dead_regs, collect_child_regions(m, nid));
     };
@@ -255,7 +255,7 @@ seed_dead_node_inputs(m: ZirModule, batch: EditBatch) -> [int] {
           initial cur = wl;
           while ri < reg.results.len;
           cur' = cur.push(edit_batch_resolve(batch, get_int(reg.results, ri, -1)));
-          cur
+          cur'
         };
         walk = loop ni {
           initial cur_wl = wl_res;
@@ -267,12 +267,12 @@ seed_dead_node_inputs(m: ZirModule, batch: EditBatch) -> [int] {
             initial w = cur_wl;
             while k < ins.len;
             w' = w.push(edit_batch_resolve(batch, get_int(ins, k, -1)));
-            w
+            w'
           };
           cur_r' = concat_ints(cur_r, collect_child_regions(m, cnid));
           {
-            .wl = cur_wl;
-            .regs = cur_r;
+            .wl = cur_wl';
+            .regs = cur_r';
           }
         };
         wl' = walk.wl;
@@ -281,7 +281,7 @@ seed_dead_node_inputs(m: ZirModule, batch: EditBatch) -> [int] {
         regs' = rest;
       },
     };
-    wl
+    wl'
   }
 }
 
@@ -310,7 +310,7 @@ decrement_node_uses(
     initial cur = st0;
     while k < ins0.len;
     cur' = dec_use(cur, edit_batch_resolve(batch, get_int(ins0, k, -1)));
-    cur
+    cur'
   };
   loop {
     initial st = st1;
@@ -331,7 +331,7 @@ decrement_node_uses(
           initial cur = st_mark;
           while ri < reg.results.len;
           cur' = dec_use(cur, edit_batch_resolve(batch, get_int(reg.results, ri, -1)));
-          cur
+          cur'
         };
         extras: [int] = by_region.get(rid) else #notFound -> [];
         all_nodes = concat_ints(reg.nodes, extras);
@@ -346,13 +346,13 @@ decrement_node_uses(
               initial cs = cur_st;
               while k < ins.len;
               cs' = dec_use(cs, edit_batch_resolve(batch, get_int(ins, k, -1)));
-              cs
+              cs'
             };
             cur_r' = concat_ints(cur_r, collect_child_regions(m, cnid));
           };
           {
-            .st = cur_st;
-            .regs = cur_r;
+            .st = cur_st';
+            .regs = cur_r';
           }
         };
         st' = walk.st;
@@ -361,6 +361,6 @@ decrement_node_uses(
         regs' = rest;
       },
     };
-    st
+    st'
   }
 }

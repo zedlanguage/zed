@@ -145,13 +145,13 @@ main() -> int {
         initial acc = 1;
         while i < 4;
         tmp, acc' = step(acc);
-        tmp + acc
+        tmp + acc'
     };
     r = sum_form2(6);
     a * 100 + r.total
 }
 "#;
-    // a: i=3 has pre acc=10, tmp=20, committed acc'=13 -> post-commit tmp + acc = 33.
+    // a: i=3 has pre acc=10, tmp=20, committed acc'=13 -> tmp + acc' = 33.
     // r.total: i=0 (total'=1,h'=3), i=1 (4,5), i=2 (9,7), i=3 break -> r.total=9 -> 3309.
     assert_four_way_parity("dot_loop_multi_form2", src_multi, "int:3309")?;
 
@@ -167,7 +167,7 @@ main() -> int {
             { dx, dy } = mk(i);
             acc' = acc + dx + dy;
         };
-        acc
+        acc'
     };
     s * 10 + xs[3].v else #outOfBounds -> 0
 }
@@ -631,12 +631,12 @@ main() -> int = loop i {
     { tmp: t2, acc: a2 } = step_rec(tmp);
     @checked extra = t2 + a2;
     bonus' = bonus + tmp + extra;
-    acc + bonus
+    acc' + bonus'
 };
 ";
     // i=0: tmp=1, acc'=10, extra=13, bonus'=14
     // i=1: tmp=11, acc'=20, extra=33, bonus'=58
-    // i=2: tmp=21, acc'=30, extra=53, bonus'=132 -> post-Theta acc + bonus = 30 + 132 = 162.
+    // i=2: tmp=21, acc'=30, extra=53, bonus'=132 -> acc' + bonus' = 30 + 132 = 162.
     assert_four_way_parity("dot_rec_loop_only", rec_only, "int:162")?;
     let pair_and_rhs = "\
 step_pair(v: int) -> (int, int) = (v + 2, v + 5);

@@ -43,7 +43,7 @@ local push_unvisited_regions(stack: [(int, bool)], rids: [int], state: [int]) ->
   if cr >= 0 && cr < state.len && get_int(state, cr, 2) == 0 {
     s' = s.push((cr, false));
   };
-  s
+  s'
 };
 
 /// Pushes region IDs from [rids] not yet present in [seen] onto DFS [stack].
@@ -62,7 +62,7 @@ local push_unseen_regions(stack: [(int, bool)], rids: [int], seen: Map(int, bool
   if cr >= 0 && !seen.contains(cr) {
     s' = s.push((cr, false));
   };
-  s
+  s'
 };
 
 /// Expands one unvisited region [rid] by pushing all child and HOF-lambda regions onto [base].
@@ -87,7 +87,7 @@ local expand_region_state(m: ZirModule, idx: ReplayIndex, rid: int, base: [(int,
     nid = reg.nodes[j] else #outOfBounds -> -1;
     s1 = push_unvisited_regions(s, for_each_child_region_ids(m, nid), state);
     s' = push_unvisited_regions(s1, outer_lambda_bodies_of_node(m, idx, nid), state);
-    s
+    s'
   }
 }
 
@@ -264,7 +264,7 @@ local collect_func_postorder(m: ZirModule, idx: ReplayIndex, root: int) -> [int]
             nid = reg.nodes[j] else #outOfBounds -> -1;
             s1 = push_unseen_regions(s, for_each_child_region_ids(m, nid), seen1);
             s' = push_unseen_regions(s1, outer_lambda_bodies_of_node(m, idx, nid), seen1);
-            s
+            s'
           };
         };
       },
@@ -289,7 +289,7 @@ local grow_bools(xs: [bool], target_len: int, val: bool) -> [bool] = loop {
   initial out = xs;
   while out.len < target_len;
   out' = out.push(val);
-  out
+  out'
 };
 
 /// Extends an `[int]` array with [val] until its length reaches at least [target_len].
@@ -305,7 +305,7 @@ local grow_ints(xs: [int], target_len: int, val: int) -> [int] = loop {
   initial out = xs;
   while out.len < target_len;
   out' = out.push(val);
-  out
+  out'
 };
 
 /// Recomputes cached purity for a single function's reachable regions in $O(|F_{fid}|)$ time.
@@ -364,7 +364,7 @@ region_cannot_fail_cached(m: ZirModule, idx: ReplayIndex, root: int) -> bool = i
         ok' = false;
       };
     };
-    ok
+    ok'
   }
 };
 

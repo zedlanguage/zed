@@ -234,7 +234,7 @@ appender_create_region(a: ZirAppender, kind: RegionKind, params: [ParamSpec]) ->
     );
     cur' = c2;
     pids' = pids.push(vid);
-    (cur, pids)
+    (cur', pids')
   };
   m1 = cur.module;
   a1 = if rid < m1.regions.len {
@@ -322,7 +322,7 @@ emit_node(
     (c2, vid) = push_value(c1, ValueDef(region:, origin: #nodeOutput(nid, slot), name: #none), fact);
     cur' = c2;
     ids' = ids.push(vid);
-    (cur, ids)
+    (cur', ids')
   };
   (a4, out_span) = push_val_pool(a3, out_ids);
   m = a4.module;

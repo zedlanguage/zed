@@ -27,21 +27,30 @@ pub fn analyze_loop_syntax(
     interner: &Interner,
     loop_expr: ExprId,
 ) -> LoopSyntaxSummary {
-    let mut summary = LoopSyntaxSummary::default();
-    let body = match arena.expr(loop_expr) {
-        Some(Expr::Loop { step_var, body }) => {
-            summary.kind = Some(LoopKind::Loop {
+    let (kind, body) = match arena.expr(loop_expr) {
+        Some(Expr::Loop { step_var, body }) => (
+            LoopKind::Loop {
                 step_var: *step_var,
-            });
-            *body
-        }
-        Some(Expr::For { body, .. }) => {
-            summary.kind = Some(LoopKind::For);
-            *body
-        }
-        _ => return summary,
+            },
+            *body,
+        ),
+        Some(Expr::For { body, .. }) => (LoopKind::For, *body),
+        _ => return LoopSyntaxSummary::default(),
     };
+    let mut summary = analyze_loop_body_syntax(arena, interner, body);
+    summary.kind = Some(kind);
+    summary
+}
 
+/// Iteratively analyzes a `loop` body expression directly without requiring its
+/// enclosing [`Expr::Loop`] handle.
+#[must_use]
+pub fn analyze_loop_body_syntax(
+    arena: &AstArena,
+    interner: &Interner,
+    body: ExprId,
+) -> LoopSyntaxSummary {
+    let mut summary = LoopSyntaxSummary::default();
     let mut work: Vec<WalkTask> = Vec::new();
     match arena.expr(body) {
         Some(Expr::Block { stmts, tail }) => {

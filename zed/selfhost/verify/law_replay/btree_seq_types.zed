@@ -124,7 +124,7 @@ array_find_int(xs: [int], target: int) -> int = loop i {
   if v == target {
     found' = i;
   };
-  found
+  found'
 };
 
 /// Inserts [val] into [xs] at index [pos] (`0 <= pos <= xs.len`), preserving order.
@@ -145,7 +145,7 @@ array_insert_int(xs: [int], pos: int, val: int) -> [int] = loop i {
     src_i = if i < pos then i else i - 1;
     out' = out.push(xs[src_i] else #outOfBounds -> 0);
   };
-  out
+  out'
 };
 
 /// Removes element at index [pos] from [xs], preserving order of remaining elements.
@@ -162,7 +162,7 @@ array_remove_int(xs: [int], pos: int) -> [int] = loop i {
   if i != pos {
     out' = out.push(xs[i] else #outOfBounds -> 0);
   };
-  out
+  out'
 };
 
 /// Extends [xs] with [fill_val] until `xs.len >= target_len`.
@@ -178,7 +178,7 @@ resize_ints(xs: [int], target_len: int, fill_val: int) -> [int] = loop {
   initial out = xs;
   while out.len < target_len;
   out' = out.push(fill_val);
-  out
+  out'
 };
 
 /// Sums all integers in [xs].
@@ -192,7 +192,7 @@ sum_ints(xs: [int]) -> int = loop i {
   initial acc = 0;
   while i < xs.len;
   acc' = acc + (xs[i] else #outOfBounds -> 0);
-  acc
+  acc'
 };
 
 /// Updates leaf backpointers in [leaf_of_node] for every `NodeId` in [items] to [leaf_id].
@@ -209,7 +209,7 @@ set_leaf_owners(leaf_of_node: [int], items: [int], leaf_id: int) -> [int] = loop
   while i < items.len;
   nid = items[i] else #outOfBounds -> -1;
   owners' = set_int(owners, nid, leaf_id);
-  owners
+  owners'
 };
 
 /// Updates parent backpointers in [parent] for every child B-node in [children] to [parent_id].
@@ -226,5 +226,5 @@ set_children_parent(parent: [int], children: [int], parent_id: int) -> [int] = l
   while i < children.len;
   cid = children[i] else #outOfBounds -> -1;
   ps' = set_int(ps, cid, parent_id);
-  ps
+  ps'
 };

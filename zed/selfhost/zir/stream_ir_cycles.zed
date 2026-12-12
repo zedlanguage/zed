@@ -211,7 +211,7 @@ local has_surviving_self_loop(stages: [StreamStage], g: ForwardAdj, root: int, m
       initial found = false;
       while i < hi - lo && !found;
       found' = get_int(g.targets, lo + i, -1) == root;
-      found
+      found'
     }
   }
 }
@@ -249,7 +249,7 @@ local tarjan_pop_scc(
     ons' = set_int(ons, w, 0);
     comp' = comp.push(w);
     done' = w == root;
-    (stk, ons, comp)
+    (stk', ons', comp')
   };
   sc1 = sc with { tarjan_stack = stk2, on_stack = ons2 };
   is_cyclic = scc.len >= 2 || scc.len == 1 && has_surviving_self_loop(stages, g, root, min_depth);
@@ -266,7 +266,7 @@ local tarjan_pop_scc(
         best_d' = st.scope;
         best_id' = st.id;
       };
-      (best_d, best_id)
+      (best_d', best_id')
     };
     // A surviving cycle touching min_depth has zero advancement at its outermost scope.
     if scc_min == min_depth { #err(#zeroDelayCycle(offender)) } else { #ok((sc1, worklist.push(scc))) }
@@ -351,7 +351,7 @@ local run_tarjan(
         sc' = sc_par;
       };
     };
-    (sc, wl, err)
+    (sc', wl', err')
   };
   match err_fin { #some(e) -> #err(e), #none -> #ok((sc_fin, wl_fin)) }
 }
@@ -383,7 +383,7 @@ local peel_level(
     while i < nodes.len;
     u = get_int(nodes, i, 0);
     me' = set_int(me, u, ep);
-    me
+    me'
   };
   sc1 = sc0 with { epoch = ep, member_epoch = mem_ep, next_disc = 1 };
   // Launch Tarjan DFS from every unvisited node in the active component.
@@ -404,7 +404,7 @@ local peel_level(
         },
       };
     };
-    (sc, wl, err)
+    (sc', wl', err')
   };
   match err_fin { #some(e) -> #err(e), #none -> #ok((sc_fin, wl_fin)) }
 }
@@ -426,7 +426,7 @@ validate_stream_cycles(plan: StreamPlan, has_back_edge: bool) -> #ok | #err(Stre
       initial acc: [int] = [];
       while i < n;
       acc' = acc.push(i);
-      acc
+      acc'
     };
     // Drain worklist of surviving cyclic sub-components at strictly increasing min_depth.
     err_fin = loop _step {
@@ -445,7 +445,7 @@ validate_stream_cycles(plan: StreamPlan, has_back_edge: bool) -> #ok | #err(Stre
           u = get_int(nodes, j, 0);
           d = (plan.stages[u] else #outOfBounds -> empty_stage()).scope;
           best' = min(best, d);
-          best
+          best'
         }
       };
       match peel_level(sc, plan.stages, g, nodes, min_depth, wl_rest) {
@@ -458,7 +458,7 @@ validate_stream_cycles(plan: StreamPlan, has_back_edge: bool) -> #ok | #err(Stre
           wl' = wl_n;
         },
       };
-      err
+      err'
     };
     match err_fin { #some(e) -> #err(e), #none -> #ok }
   }

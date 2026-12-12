@@ -97,7 +97,7 @@ local collect_horizontal_slots(cluster: [CountedLoop]) -> HorizSlots = loop i {
         } else f0;
         fs' = fs.push(f);
         us' = us.push(f.alias is #unique);
-        (fs, us)
+        (fs', us')
       };
       (fs, us) = facts;
       hs with {
@@ -110,7 +110,7 @@ local collect_horizontal_slots(cluster: [CountedLoop]) -> HorizSlots = loop i {
       }
     },
   };
-  hs
+  hs'
 };
 
 /// Emits the fused guarded `Theta` of one horizontal cluster.
@@ -172,12 +172,12 @@ emit_horizontal_cluster(
               initial bb = b;
               while j < cl.out_vals.len && lo + j < hi;
               bb' = edit_batch_substitute(bb, get_int(cl.out_vals, j, -1), get_int(g.outs, lo + j, -1));
-              bb
+              bb'
             };
             edit_batch_mark_dead(bs, cl.outer_node)
           },
         };
-        b
+        b'
       };
       th = ThetaSlots(node: g.theta_nid, slots: slots.slot_unique);
       #ok(
@@ -243,5 +243,5 @@ local inline_cluster_bodies(
       ValsOut(module: r.module, batch: r.batch, vals: out.vals ++ r.values)
     },
   };
-  out
+  out'
 };

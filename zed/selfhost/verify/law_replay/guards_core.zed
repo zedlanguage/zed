@@ -181,7 +181,7 @@ local push_types(stack: [ZirType], elems: [ZirType]) -> [ZirType] = loop i {
   initial s = stack;
   while i < elems.len;
   s' = s.push(elems[i] else #outOfBounds -> #unit);
-  s
+  s'
 };
 
 /// Iteratively returns `true` iff [ty] contains or is an IEEE float (`#f64`/`#f32`).
@@ -232,7 +232,7 @@ is_float_type(ty: ZirType) -> bool = loop {
           while i < fields.len;
           rf = fields[i] else #outOfBounds -> ZirRecordField(field: SymId(raw: 0), ty: #unit);
           s' = s.push(rf.ty);
-          s
+          s'
         };
       },
       _ -> {
@@ -240,7 +240,7 @@ is_float_type(ty: ZirType) -> bool = loop {
       },
     },
   };
-  found
+  found'
 };
 
 /// Iteratively returns `true` iff [ty] may hold a bare or payloaded failure atom.
@@ -279,7 +279,7 @@ type_admits_atom(ty: ZirType) -> bool = loop {
       },
     },
   };
-  found
+  found'
 };
 
 /// Returns the static atom `SymId` if [vid] is produced by `#const(#atom)` or `#atomWrap`.

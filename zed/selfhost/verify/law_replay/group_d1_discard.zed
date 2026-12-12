@@ -76,7 +76,7 @@ replay_discard_fam_fusion_impl(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (rid, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) then try_discard_fam_one(st, idx, rid, nid) else st;
-    st
+    st'
   }
 }
 
@@ -86,7 +86,7 @@ local all_non_atom_pure(m: ZirModule, idx: ReplayIndex, vals: [int]) -> bool = l
   while i < vals.len && ok;
   v = vals[i] else #outOfBounds -> -1;
   ok' = value_non_atom_pure(m, idx, v);
-  ok
+  ok'
 };
 
 /// Attempts Law 20 fusion at a single matched `Discard` node [nid].
@@ -238,8 +238,8 @@ local filter_static_seq(
     };
     {
       .ok = ok;
-      .b = cur_b;
-      .m = cur_m;
+      .b = cur_b';
+      .m = cur_m';
       .kept = kept;
     }
   };
@@ -278,7 +278,7 @@ local bucket_contains_const(bucket: [ConstVal], cv: ConstVal) -> bool = loop i {
   if const_val_eq(cur, cv) {
     hit' = true;
   };
-  hit
+  hit'
 };
 
 /// Returns `true` iff every key operand in `MapMake` slice [fam_in] is a distinct constant literal.
@@ -306,7 +306,7 @@ local map_keys_statically_distinct(m: ZirModule, idx: ReplayIndex, fam_in: [int]
     },
   };
   j' = j + 2;
-  ok
+  ok'
 };
 
 /// Returns `true` iff [op] is one of the six integer comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`).
@@ -324,7 +324,7 @@ local find_param_pos(params: [int], needle: int) -> int = loop i {
   if (params[i] else #outOfBounds -> -2) == needle {
     pos' = i;
   };
-  pos
+  pos'
 };
 
 /// Recognizes a pure-total 1- or 2-arg lambda returning either a constant bool or `param <cmp> const_int`.

@@ -123,7 +123,7 @@ local check_branch_result_states(s: ParametricSolver, rid: RegionId, nid: NodeId
       br = get_int(checked, bi, -1);
       res0 = match region_get(s.m, br) { #some(r) -> get_int(r.results, 0, -1), #none -> -1 };
       hit' = if res0 >= 0 && get_bool(s.state, res0, false) then res0 else -1;
-      hit
+      hit'
     };
     if bad >= 0 { #err(port_err(rid, nid, bad, MSG_BAD_OUT)) } else { #ok }
   },
@@ -158,7 +158,7 @@ local check_directed_edges(s: ParametricSolver, rid: RegionId, nid: NodeId, edge
         #some(port_err(rid, nid, bad, MSG_BAD_OUT))
       } else { #some(port_err(rid, nid, e.src, MSG_BAD_IN)) },
     };
-    err
+    err'
   };
   match first_err { #some(x) -> #err(x), #none -> #ok }
 }
@@ -259,7 +259,7 @@ absorb_branches(c: LinCtx, st: LinState, brs: [RegionId], fwd: [ValueId], is_boo
         cur' = nxt;
       },
     };
-    (cur, err)
+    (cur', err')
   };
   match first_err { #some(e) -> #err(e), #none -> #ok(st_end) }
 }

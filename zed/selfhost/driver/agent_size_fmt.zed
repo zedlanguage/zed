@@ -80,7 +80,7 @@ local merge_size_items_into(cur: [SizeItem], lo: int, mid: int, hi: int, acc: [S
         j' = j + 1;
       };
     };
-    out
+    out'
   }
 }
 
@@ -103,7 +103,7 @@ sort_size_items(xs: [SizeItem]) -> [SizeItem] {
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }

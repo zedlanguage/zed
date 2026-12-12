@@ -43,7 +43,7 @@ indep_check_no_uncaptured_lambda_refs(live: IndepLiveness, m: ZirModule) -> RcCh
       _ -> res,
     },
   };
-  res
+  res'
 };
 
 /// Returns the smaller of the first differing pair of two sorted lists, or the first extra element (Rust
@@ -66,7 +66,7 @@ local first_sorted_diff(a: [ValueId], b: [ValueId]) -> ValueId {
       found' = if x < y then x else y;
       done' = true;
     };
-    (found, done)
+    (found', done')
   };
   if found >= 0 { found } else if a.len > b.len { get_int(a, b.len, -1) } else { get_int(b, a.len, -1) }
 }
@@ -84,7 +84,7 @@ local int_lists_equal(a: [int], b: [int]) -> bool = a.len == b.len
     initial same = true;
     while same && i < a.len;
     same' = get_int(a, i, -1) == get_int(b, i, -1);
-    same
+    same'
   };
 
 /// Cross-checks a planner-supplied liveness against the independent walk (Rust `cross_check_liveness`).
@@ -110,7 +110,7 @@ indep_cross_check_liveness(live: IndepLiveness, assumed: ModuleLiveness) -> RcCh
       if !int_list_contains(assumed.region_postorder, rid) {
         found' = rid;
       };
-      found
+      found'
     };
     #err(#missingRegionPlan(if missing >= 0 then missing else 0))
   } else {
@@ -125,7 +125,7 @@ indep_cross_check_liveness(live: IndepLiveness, assumed: ModuleLiveness) -> RcCh
           #err(#useAfterDrop(rid, first_sorted_diff(expected, reg.outer_live_in), #none))
         },
       };
-      res
+      res'
     }
   }
 }

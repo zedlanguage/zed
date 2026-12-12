@@ -213,7 +213,7 @@ local trailing_zeros_pos(x: int) -> int = loop {
   while cur > 0 && bitAnd(cur, 1) == 0;
   cur' = shr(cur, 1);
   tz' = tz + 1;
-  tz
+  tz'
 };
 
 /// Canonicalizes any IEEE `f64` `NaN` to canonical quiet `NaN` (`CanonF64::new(v).get()`).
@@ -276,7 +276,7 @@ canonical_f64_tree_push(tree: CanonicalF64Tree, value: f64) -> CanonicalF64Tree 
     cur' = canon_f64(combine(get_f64(tree.blocks, h, 0.0), cur));
     bit' = bit * 2;
     final_h' = h + 1;
-    { cur:, m:, bit:, final_h: }
+    { cur: cur', m: m', bit: bit', final_h: final_h' }
   };
   if merged.final_h < 64 {
     next_blocks = set_f64(tree.blocks, merged.final_h, merged.cur);
@@ -303,7 +303,7 @@ canonical_f64_tree_finish(tree: CanonicalF64Tree) -> OptF64 = if tree.mask == 0 
     h = trailing_zeros_pos(rem);
     rem' = bitAnd(rem, rem - 1);
     acc' = canon_f64(combine(get_f64(tree.blocks, h, 0.0), acc));
-    acc
+    acc'
   };
   opt_f64_some(final_acc)
 };
@@ -393,7 +393,7 @@ local exec_f64_compensated(values: [f64], init: OptF64) -> OptF64 {
     initial t = neu.neumaier_f64_tree_new();
     while i < values.len;
     t' = neu.neumaier_f64_tree_push(t, get_f64(values, i, 0.0));
-    t
+    t'
   };
   fp = neu.neumaier_f64_tree_finish_pair(tree);
   if init.has_val && fp.has_pair {
@@ -429,7 +429,7 @@ fold_f64(plan: FoldPlan, values: [f64], init: OptF64) -> OptF64 | FoldPlanError 
             cur' = if cur.has_val { opt_f64_some(canon_f64(combine(cur.val, x))) } else {
               opt_f64_some(canon_f64(x))
             };
-            cur
+            cur'
           };
           if acc.has_val then acc else empty_identity(spec.op)
         },
@@ -448,7 +448,7 @@ fold_f64(plan: FoldPlan, values: [f64], init: OptF64) -> OptF64 | FoldPlanError 
             initial a = acc0;
             while i < values.len;
             a' = exact_f64_push(a, get_f64(values, i, 0.0));
-            a
+            a'
           };
           opt_f64_some(exact_f64_to_f64(acc))
         },
@@ -465,7 +465,7 @@ fold_f64(plan: FoldPlan, values: [f64], init: OptF64) -> OptF64 | FoldPlanError 
             initial t = canonical_f64_tree_new(combine);
             while i < values.len;
             t' = canonical_f64_tree_push(t, get_f64(values, i, 0.0));
-            t
+            t'
           };
           reduced = canonical_f64_tree_finish(tree);
           if init.has_val && reduced.has_val {

@@ -265,16 +265,15 @@ fn check_init_name_ref(
         Some(Resolution::Error) | None => forbidden.contains(&sym),
         _ => false,
     };
-    if in_loop_def || primed_base_name(inputs.interner, sym).is_some() {
+    let own_primed = primed_base_name(inputs.interner, sym)
+        .and_then(|b| inputs.interner.get(b))
+        .is_some_and(|bsym| forbidden.contains(&bsym));
+    if in_loop_def || own_primed {
         let name = inputs.interner.resolve(sym).unwrap_or("?");
-        emit_gen_error(
-            env,
-            E_GEN_INITIAL_SCOPE,
-            espan,
-            format!(
-                "`initial` expression may only read outer-scope names; `{name}` belongs to the loop"
-            ),
+        let msg = format!(
+            "`initial` expression may only read outer-scope names; `{name}` belongs to the loop"
         );
+        emit_gen_error(env, E_GEN_INITIAL_SCOPE, espan, msg);
     }
 }
 

@@ -128,9 +128,31 @@ pub(crate) fn finish_loop_initials(
     }
 
     let mut cur_carriers: FastHashMap<SymId, TypeId> = FastHashMap::default();
+    let mut primed_defs: FastHashMap<SymId, (SymId, DefId)> = FastHashMap::default();
     for &gv in &state.summary.gen_vars {
         let seed = init_var_tys.get(&gv).copied().unwrap_or(env.arena.never);
         cur_carriers.insert(gv, seed);
+        if let Some(text) = inputs.interner.resolve(gv)
+            && let Some(psym) = inputs.interner.get(&format!("{text}'"))
+            && let Some(pdef) = env.binder_def(psym, state.span)
+        {
+            let init_ty = if seed == env.arena.never {
+                env.arena.any
+            } else {
+                seed
+            };
+            env.set_def_type(pdef, init_ty);
+            env.bind_scope_sym(psym, pdef);
+            primed_defs.insert(gv, (psym, pdef));
+        }
+    }
+    for upd in &state.summary.gen_updates {
+        if upd.base_sym.is_none()
+            && let Some(pdef) = env.binder_def(upd.sym, state.span)
+        {
+            env.set_def_type(pdef, env.arena.any);
+            env.bind_scope_sym(upd.sym, pdef);
+        }
     }
 
     let prelim_frame = build_prelim_frame_ty(env, state.loop_name, &state.summary, &cur_carriers);
@@ -156,6 +178,7 @@ pub(crate) fn finish_loop_initials(
         init_var_tys,
         declared_var_tys,
         var_defs,
+        primed_defs,
         cur_carriers,
         while_stops: while_stops.clone(),
         until_stops: until_stops.clone(),
@@ -374,7 +397,10 @@ fn emit_flow_diagnostics(env: &mut TypeEnv, interner: &Interner, flow: &LoopFlow
     }
     for &(sym, span) in &flow.illegal_primed_reads {
         let name = interner.resolve(sym).unwrap_or("?");
-        let msg = format!("primed variable `{name}` may only be read in `until` guards");
+        let base = primed_base_name(interner, sym).unwrap_or(name);
+        let msg = format!(
+            "primed variable `{name}` cannot be read in a pre-step `while` guard (use `{base}` in `while` or move the check to `until`)"
+        );
         emit_gen_error(env, E_GEN_PRIMED_READ, span, msg);
     }
     for &(sym, span) in &flow.unprimed_loop_pushes {

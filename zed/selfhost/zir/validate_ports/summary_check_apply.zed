@@ -188,7 +188,7 @@ local check_apply_same_scc(
         port_err(rid, nid, arg, MSG_BAD_IN),
       ) else #none,
     };
-    err
+    err'
   };
   n_out = min(outs.len, min(cinfo.result_count, creg.results.len));
   match in_err {
@@ -206,7 +206,7 @@ local check_apply_same_scc(
             #some(port_err(rid, nid, if solver_is_bad_concrete_val(s, ov) then ov else rv, MSG_BAD_OUT))
           } else { #none },
         };
-        err
+        err'
       };
       match out_err { #some(e) -> #err(e), #none -> #ok }
     },
@@ -253,7 +253,7 @@ local check_apply_summary(
     slot = sum.param_slots[i] else #outOfBounds -> #concreteNonState;
     // For a parameter the argument is both the probe and the value blamed.
     err' = check_summary_slot(s, rid, nid, arg, get_int(creg.params, i, -1), arg, slot, viols, MSG_BAD_IN);
-    err
+    err'
   };
   n_out = min(min(outs.len, sum.result_slots.len), min(cinfo.result_count, creg.results.len));
   match in_err {
@@ -276,7 +276,7 @@ local check_apply_summary(
           viols,
           MSG_BAD_OUT,
         );
-        err
+        err'
       };
       match out_err { #some(e) -> #err(e), #none -> #ok }
     },
@@ -373,7 +373,7 @@ local check_apply_fn_sig(
       #err(e) -> #some(e),
       #ok -> #none,
     };
-    err
+    err'
   };
   match first_err { #some(e) -> #err(e), #none -> #ok }
 }

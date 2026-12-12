@@ -113,7 +113,7 @@ verify_closure_sites(m: ZirModule, rc_plan: ModuleRcPlan, escapes: [bool], sites
         (s, f) -> (err, s, f),
       },
     };
-    (err, seen, fv)
+    (err', seen', fv')
   };
   err1 = match err0 { #none -> first_unseen_lambda(m, seen), e -> e };
   err2 = match err1 { #none -> frame_try_reuse(rc_plan, sites, frame_vals), e -> e };
@@ -205,7 +205,7 @@ local lambda_node_of(sites: [FrameCallableSite], from: ValueId) -> NodeId {
       #outOfBounds -> (found, lam),
       s -> if s.lambda_value == from then (true, s.lambda_node) else (found, lam),
     };
-    (found, lam)
+    (found', lam')
   };
   lam
 }

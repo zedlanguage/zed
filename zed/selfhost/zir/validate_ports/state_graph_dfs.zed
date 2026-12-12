@@ -172,7 +172,7 @@ compute_region_intervals(m: ZirModule, lambda_callable: [int]) -> RegionInterval
         rest.push(fr with { expanded = true }),
       );
     };
-    RegionIntervals(tin:, tout:, reg_callable:, encl_lam:)
+    RegionIntervals(tin: tin', tout: tout', reg_callable: reg_callable', encl_lam: encl_lam')
   }
 }
 
@@ -276,11 +276,11 @@ local scan_region_escape_and_refs(
         ce' = mark_lambda_escape(m, raw_v, ce);
       };
       co' = record_outer_lam_ref(m, raw_v, lam_opt, iv, co);
-      (ce, co)
+      (ce', co')
     };
     esc' = e2;
     oref' = o2;
-    (esc, oref)
+    (esc', oref')
   };
   // Scan all region results (any lambda yielded from a region escapes).
   loop ri {
@@ -290,7 +290,7 @@ local scan_region_escape_and_refs(
     raw_v = get_int(reg.results, ri, -1);
     esc' = mark_lambda_escape(m, raw_v, esc);
     oref' = record_outer_lam_ref(m, raw_v, lam_opt, iv, oref);
-    (esc, oref)
+    (esc', oref')
   }
 }
 
@@ -311,6 +311,6 @@ collect_escape_and_outer_lam_refs(m: ZirModule, lambda_callable: [int]) -> ([boo
     (e2, o2) = scan_region_escape_and_refs(m, rid, iv, esc, oref);
     esc' = e2;
     oref' = o2;
-    (esc, oref)
+    (esc', oref')
   }
 }

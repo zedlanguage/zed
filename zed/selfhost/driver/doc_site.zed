@@ -148,7 +148,7 @@ local sort_doc_modules(xs: [DocModule]) -> [DocModule] {
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }

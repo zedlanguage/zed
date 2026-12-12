@@ -331,17 +331,13 @@ impl Parser<'_> {
             .get(&base_sym)
             .copied()
             .map(|sp| Span::new(sp.file, sp.start, sp.start));
-        if frame.block_depth != self.in_block_depth || init_at.is_some() {
+        if frame.block_depth != self.in_block_depth {
             self.push_error(SyntaxError::DotOnStateUpdate {
                 dot_span,
                 name: base_owned,
                 init_name_start: init_at,
                 span: full_span,
             });
-        } else {
-            frame
-                .pending_primed_dots
-                .push((base_sym, dot_span, full_span));
         }
     }
 

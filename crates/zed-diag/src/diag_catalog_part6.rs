@@ -52,12 +52,12 @@ pub(crate) const RULES_PART6: &[RuleExplain] = &[
     },
     RuleExplain {
         code: "E_GEN_BREAK_CHECKPOINT_CYCLE",
-        title: "Cyclic intra-step `break` checkpoint dependency",
+        title: "Cyclic intra-step loop dependency or `break` checkpoint cycle",
         severity: ERR,
-        summary: "A `break;` decision depends on a primed `x'` variable or creates a cycle across intra-step checkpoints.",
+        summary: "Intra-step bindings, primed updates (`x'`), or `break;` checkpoints form a dependency cycle.",
         spec_ref: SPEC_GEN_3,
-        bad_example: "loop i { initial x = 0; x' = x + 1; if x' > 3 { break; }; x }",
-        good_example: "Test committed state (`if x + 1 > 3 { break; }`) before updating `x'`.",
+        bad_example: "loop i { initial a = 0; initial b = 0; a' = b' + 1; b' = a' + 1; a' }",
+        good_example: "Break the cycle so every primed update and `break;` guard depends only on acyclic predecessors.",
         typical_safety: LOCAL,
     },
     RuleExplain {
@@ -162,12 +162,12 @@ pub(crate) const RULES_PART6: &[RuleExplain] = &[
     },
     RuleExplain {
         code: "E_GEN_PRIMED_READ",
-        title: "Primed variable `x'` read inside loop body outside `until`",
+        title: "Primed variable `x'` read inside pre-step `while` guard",
         severity: ERR,
-        summary: "Inside a loop step, primed `x'` is write-only (except inside `until`); read the committed generation via `x` or bind a local.",
+        summary: "A pre-step `while` guard executes before step `t` computes `x'`; read the committed value `x` in `while` or move the check to `until`.",
         spec_ref: SPEC_GEN_1,
-        bad_example: "loop i { initial x = 0; while i < 3; x' = x + 1; y = x'; y }",
-        good_example: "loop i { initial x = 0; while i < 3; next = x + 1; x' = next; next }",
+        bad_example: "loop i { initial x = 0; while x' < 3; x' = x + 1; x' }",
+        good_example: "loop i { initial x = 0; while x < 3; x' = x + 1; x' }",
         typical_safety: PRES,
     },
     RuleExplain {

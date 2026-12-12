@@ -64,7 +64,7 @@ replay_order_preserving_reindex(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) 
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (rid, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) { order_preserving_one(st, idx, rid, nid) } else { st };
-    st
+    st'
   }
 }
 

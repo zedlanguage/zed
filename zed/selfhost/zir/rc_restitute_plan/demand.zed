@@ -66,7 +66,7 @@ local demand_list_from_pairs(packed: [int], stride: int) -> DemandList {
       ts' = ts.push(t);
       cs' = cs.push(c);
     };
-    (ts, cs)
+    (ts', cs')
   };
   ctd_min = if ctds.len > 16 then build_rmq_min(ctds) else [ctds];
   DemandList(tins:, ctd_min:)
@@ -84,7 +84,7 @@ local bit_length(n: int) -> int = loop b {
   initial len = 0;
   while rest > 0;
   (rest', len') = (rest div 2, len + 1);
-  len
+  len'
 };
 
 /// Builds the sparse range-minimum table of [base] (Rust `build_rmq_min`).
@@ -108,10 +108,10 @@ build_rmq_min(base: [int]) -> [[int]] {
       initial r: [int] = [];
       while i < len;
       r' = r.push(min(get_int(prev, i, 0), get_int(prev, i + half, 0)));
-      r
+      r'
     };
     (tbl', half') = (tbl.push(row), half * 2);
-    tbl
+    tbl'
   }
 }
 
@@ -134,7 +134,7 @@ local lower_bound(xs: [int], x: int) -> int {
     } else {
       hi' = mid;
     };
-    (lo, hi)
+    (lo', hi')
   };
   lo
 }
@@ -161,7 +161,7 @@ local demand_list_has_demand_in(list: DemandList, lo_t: int, hi_t: int, root_dep
       initial hit = false;
       while start + i < end && !hit;
       hit' = get_int(row0, start + i, root_depth + 1) <= root_depth;
-      hit
+      hit'
     }
   } else {
     // Two overlapping power-of-two windows cover `[start, end)`.
@@ -170,7 +170,7 @@ local demand_list_has_demand_in(list: DemandList, lo_t: int, hi_t: int, root_dep
       initial s = 1;
       while j < k;
       s' = s * 2;
-      s
+      s'
     };
     row = list.ctd_min[k] else #outOfBounds -> empty_row;
     min(get_int(row, start, root_depth + 1), get_int(row, end - span, root_depth + 1)) <= root_depth
@@ -202,7 +202,7 @@ local chain_top_depths(m: ZirModule, liveness: ModuleLiveness) -> [int] {
       match liveness_region_parent(liveness, rid) { #some(p) -> get_int(ct, p, 0), #none -> depth }
     } else { depth };
     ct' = set_int(ct, rid, top);
-    ct
+    ct'
   }
 }
 
@@ -238,7 +238,7 @@ owned_demand_index_build(m: ZirModule, liveness: ModuleLiveness, borrows: Borrow
       initial mx = 0;
       while i < chain_top.len;
       mx' = max(mx, get_int(chain_top, i, 0));
-      mx
+      mx'
     };
   empty_n: [NodeId] = [];
   empty_v: [ValueId] = [];
@@ -252,7 +252,7 @@ owned_demand_index_build(m: ZirModule, liveness: ModuleLiveness, borrows: Borrow
       initial rw = raw;
       while i < results.len;
       rw' = raw_push(rw, m, get_int(results, i, -1), rec);
-      rw
+      rw'
     };
     raw' = loop ni {
       initial rw = r1;
@@ -266,11 +266,11 @@ owned_demand_index_build(m: ZirModule, liveness: ModuleLiveness, borrows: Borrow
         if modes_slot_owned(modes, s) {
           w' = raw_push(w, m, get_int(ins, s, -1), rec);
         };
-        w
+        w'
       };
-      rw
+      rw'
     };
-    raw
+    raw'
   };
   keys = all_raw.keys();
   per_val = loop i {
@@ -278,7 +278,7 @@ owned_demand_index_build(m: ZirModule, liveness: ModuleLiveness, borrows: Borrow
     while i < keys.len;
     v = keys[i] else #outOfBounds -> -1;
     pv' = pv.set(v, demand_list_from_pairs(all_raw.get(v) else #notFound -> empty_v, stride));
-    pv
+    pv'
   };
   OwnedDemandIndex(per_val:)
 }
@@ -331,12 +331,12 @@ owned_demand_index_branches_demand_owned(
     initial h = false;
     while b < brs.len && !h;
     h' = owned_demand_index_region_demands(idx, liveness, get_int(brs, b, -1), ov);
-    h
+    h'
   };
   if hit {
     out' = out.push(ov);
   };
-  out
+  out'
 };
 
 /// Single-value subtree owned-demand query used before the index exists (Rust `region_demands_owned`).
@@ -374,7 +374,7 @@ region_demands_owned(
         (found', stack') = (hit, pushed);
       },
     };
-    found
+    found'
   }
 }
 
@@ -428,7 +428,7 @@ local scan_region_demand(
         initial ok = false;
         while s < ins.len && !ok;
         ok' = get_int(ins, s, -1) == ov && modes_slot_owned(modes, s);
-        ok
+        ok'
       };
     if owned_use {
       hit' = true;
@@ -441,9 +441,9 @@ local scan_region_demand(
         if liveness_region_subtree_uses(liveness, kr, ov) {
           s2' = s2.push(kr);
         };
-        s2
+        s2'
       };
     };
-    (hit, stk)
+    (hit', stk')
   }
 }

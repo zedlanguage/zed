@@ -76,9 +76,9 @@ hash_cert_iter(
       while i < cert.sub_witnesses.len;
       idx = cert.sub_witnesses.len - 1 - i;
       st' = st.push(cert.sub_witnesses[idx] else #outOfBounds -> root);
-      st
+      st'
     };
-    cur
+    cur'
   }
 }
 

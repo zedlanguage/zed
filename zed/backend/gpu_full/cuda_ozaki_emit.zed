@@ -34,7 +34,7 @@ local cu_oz_int_str(n: int) -> Utf8String {
       ch = from_codepoint(if d >= 0 && d < 10 then 48 + d else 48);
       cur' = cur div 10;
       out' = ch ++ out;
-      out
+      out'
     }
   }
 }
@@ -45,7 +45,7 @@ local cu_oz_join_ints(xs: [int]) -> Utf8String = loop i {
   while i < xs.len;
   sep = if i == 0 then "" else ", ";
   out' = out ++ sep ++ cu_oz_int_str(cu_oz_get_i(xs, i, 0));
-  out
+  out'
 };
 
 /// Iterative Euclidean GCD for validating pairwise-coprime Ozaki II CRT moduli.
@@ -55,7 +55,7 @@ local cu_oz_gcd(a0: int, b0: int) -> int = loop {
   while b > 0;
   a' = b;
   b' = if b > 0 then a mod b else 0;
-  a
+  a'
 };
 
 /// Returns `2^128` iteratively for checking `ZedU128` CRT modulus product headroom.
@@ -63,7 +63,7 @@ local cu_oz_u128_cap() -> int = loop i {
   initial p = 1;
   while i < 128;
   p' = p * 2;
-  p
+  p'
 };
 
 /// Validates moduli bounds (`2..=251`), pairwise coprimality, `prod < 2^128`, and exact Garner inverses.
@@ -88,7 +88,7 @@ local cu_oz_table_valid(moduli: [int], invs: [int]) -> bool {
       } else {
         prod' = np;
       };
-      ok
+      ok'
     }
   }
 }
@@ -292,7 +292,7 @@ cu_oz_bench_emit_linear(n: int) -> int {
         s -> s.byte_len,
       };
       acc' = acc + b;
-      acc
+      acc'
     }
   }
 }

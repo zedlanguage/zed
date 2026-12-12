@@ -98,7 +98,7 @@ local build_rewrite_bindings(rule_id: LawId, binders: [SymId], bindings: [SymExp
       if !built.m.contains(sym.raw) {
         ok' = false;
       };
-      ok
+      ok'
     };
     if all_present then #ok(built.m) else #err(#rewriteBindingsMismatch(rule_id))
   }
@@ -256,7 +256,7 @@ local expected_case_values(hyps: [ProofExpr], on: ProofExpr, domain: CaseDomain)
         initial s = val_set_empty();
         while i < span;
         s' = val_set_insert(s, #int(lo + i));
-        s
+        s'
       };
       #ok(vals)
     }
@@ -298,7 +298,7 @@ check_cases(
       } else {
         covered' = val_set_insert(covered, arm.value);
       };
-      ok
+      ok'
     };
     if !cover_ok { #err(#nonExhaustiveCases) } else {
       is_bool = domain is #bool;
@@ -445,7 +445,7 @@ check_use(st: CheckState, goal: ProofExpr, rule_id: LawId, args: [ProofExpr]) ->
       b = entry.binders[i] else #outOfBounds -> SymId(raw: 0);
       a = args[i] else #outOfBounds -> expr_bool(false);
       m' = m.set(b.raw, a);
-      m
+      m'
     };
     match subst_expr(entry.full_prop, bind_map) {
       #err(e) -> #err(e),

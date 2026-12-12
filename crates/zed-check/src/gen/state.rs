@@ -112,6 +112,7 @@ pub(crate) struct LoopBodyState {
     pub(crate) init_var_tys: FastHashMap<SymId, TypeId>,
     pub(crate) declared_var_tys: FastHashMap<SymId, (TypeId, Option<Span>)>,
     pub(crate) var_defs: FastHashMap<SymId, Vec<DefId>>,
+    pub(crate) primed_defs: FastHashMap<SymId, (SymId, DefId)>,
     pub(crate) cur_carriers: FastHashMap<SymId, TypeId>,
     pub(crate) while_stops: Vec<(StmtId, ExprId, Span)>,
     pub(crate) until_stops: Vec<(StmtId, ExprId, Span)>,

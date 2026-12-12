@@ -40,7 +40,7 @@ verify_trmc_funcs(m: ZirModule, trmc_funcs: [TrmcLoweredFunc]) -> #ok | #err(Reu
       #outOfBounds -> (err, seen),
       tf -> match verify_one_trmc(m, tf, seen) { #err(e) -> (#some(e), seen), s -> (err, s) },
     };
-    (err, seen)
+    (err', seen')
   };
   match err { #none -> #ok, #some(e) -> #err(e) }
 }

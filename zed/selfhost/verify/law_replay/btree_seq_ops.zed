@@ -54,7 +54,7 @@ local bump_ancestors(t: RegionNodeTree, start_child: int, delta: int) -> RegionN
     #leaf(_) -> cur_t,
   };
   child' = p;
-  cur_t
+  cur_t'
 };
 
 /// Result of splitting one overfull leaf or branch B-node into left and right halves.
@@ -162,7 +162,7 @@ local split_upward(t: RegionNodeTree, rid: int, start_node: int) -> RegionNodeTr
       },
     };
   };
-  cur_t
+  cur_t'
 };
 
 /// Unlinks an emptied leaf or branch B-node upward and collapses single-child roots.
@@ -208,7 +208,7 @@ local unlink_empty(t: RegionNodeTree, rid: int, start_node: int) -> RegionNodeTr
       running' = false;
     },
   };
-  cur_t
+  cur_t'
 };
 
 /// Inserts [new_nid] immediately before [anchor] inside region [rid] in $O(\log |R|)$ time.

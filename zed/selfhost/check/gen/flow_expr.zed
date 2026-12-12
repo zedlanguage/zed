@@ -119,12 +119,13 @@ local record_name_read(
   if is_loop_self { out with { self_loop_reads = out.self_loop_reads.push(span) } } else {
     is_pr = primed_base_name(ctx.interner, sym) is not #none;
     if is_pr {
-      if in_until { out } else {
-        o1 = out with { illegal_primed_reads = out.illegal_primed_reads.push((sym, span)) };
-        match owner {
-          #stepLocal(idx) -> mutate_dag_binding(o1, idx, true, false, -1),
-          (#whileGuard | #untilGuard | #primedUpdate(_) | #general) -> o1,
-        }
+      match owner {
+        #whileGuard -> out with { illegal_primed_reads = out.illegal_primed_reads.push((sym, span)) },
+        #stepLocal(owner_idx) -> match out.binding_index.get(sym.raw) {
+          #notFound -> out,
+          dep_idx -> mutate_dag_binding(out, owner_idx, false, false, dep_idx),
+        },
+        (#untilGuard | #primedUpdate(_) | #general) -> out,
       }
     } else {
       o1 = match out.binding_index.get(sym.raw) {

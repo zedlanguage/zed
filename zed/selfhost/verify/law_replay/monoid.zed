@@ -98,7 +98,7 @@ is_collection_type(ty: ZirType) -> bool = loop {
           initial s = rest;
           while i < arms.len;
           s' = s.push(arms[i] else #outOfBounds -> #unit);
-          s
+          s'
         };
       },
       _ -> {
@@ -106,7 +106,7 @@ is_collection_type(ty: ZirType) -> bool = loop {
       },
     },
   };
-  found
+  found'
 };
 
 /// Checks whether `#rangeMake(inc)` with `[lo_v, hi_v]` defines an empty `i64` range.

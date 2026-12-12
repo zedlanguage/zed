@@ -66,7 +66,7 @@ collect_remap_syms(m: ZirModule, syms: SymEncoder) -> SymEncoder {
       #outOfBounds -> stk,
       info -> match info.cert { #none -> stk, #some(c) -> stk.push(c) },
     };
-    stk
+    stk'
   };
   empty_stk: [ZirInjectivityCert] = [];
   loop {
@@ -84,7 +84,7 @@ collect_remap_syms(m: ZirModule, syms: SymEncoder) -> SymEncoder {
       while j < cert.sub_witnesses.len;
       s' = match cert.sub_witnesses[j] { #outOfBounds -> s, sub -> s.push(sub) };
     }.s;
-    enc
+    enc'
   }
 }
 
@@ -103,7 +103,7 @@ write_remaps(out: [int], m: ZirModule, syms: SymEncoder) -> [int] {
     initial buf = b0;
     while i < m.remaps.len;
     buf' = match m.remaps[i] { #outOfBounds -> buf, info -> write_remap_info(buf, info, syms) };
-    buf
+    buf'
   }
 }
 
@@ -177,9 +177,9 @@ write_cert_iter(out: [int], root: ZirInjectivityCert, syms: SymEncoder) -> [int]
       initial st = rest;
       while i < cert.sub_witnesses.len;
       st' = match cert.sub_witnesses[cert.sub_witnesses.len - 1 - i] { #outOfBounds -> st, c -> st.push(c) };
-      st
+      st'
     };
-    buf
+    buf'
   }
 }
 
@@ -231,7 +231,7 @@ local write_perm_detail(out: [int], order: [int]) -> [int] {
     initial buf = b0;
     while i < order.len;
     buf' = write_u32(buf, get_int(order, i, 0));
-    buf
+    buf'
   }
 }
 

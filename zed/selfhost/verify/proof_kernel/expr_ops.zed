@@ -77,7 +77,7 @@ val_eq(a: ProofVal, b: ProofVal) -> bool = loop {
             vx = xs[i] else #outOfBounds -> #bool(false);
             vy = ys[i] else #outOfBounds -> #bool(false);
             acc' = acc.push(ValPair(left: vx, right: vy));
-            acc
+            acc'
           };
           stack' = next_stack;
         },
@@ -88,7 +88,7 @@ val_eq(a: ProofVal, b: ProofVal) -> bool = loop {
       },
     },
   };
-  eq
+  eq'
 };
 
 /// Checks elementwise equality of two [ProofVal] slices.
@@ -108,7 +108,7 @@ val_list_eq(xs: [ProofVal], ys: [ProofVal]) -> bool = if xs.len != ys.len { fals
     if !val_eq(vx, vy) {
       ok' = false;
     };
-    ok
+    ok'
   }
 };
 
@@ -143,7 +143,7 @@ local push_expr_pairs(xs: [ProofExpr], ys: [ProofExpr], stack: [ExprPair]) -> Ex
     ex = xs[i] else #outOfBounds -> expr_bool(false);
     ey = ys[i] else #outOfBounds -> expr_bool(false);
     acc' = acc.push(ExprPair(left: ex, right: ey));
-    acc
+    acc'
   };
   ExprEqStep(ok: true, stack: next)
 };
@@ -245,7 +245,7 @@ expr_eq(a: ProofExpr, b: ProofExpr) -> bool = loop {
       eq' = step.ok;
     },
   };
-  eq
+  eq'
 };
 
 /// Alias of [expr_eq] avoiding name collisions when importing `expr.expr_eq` alongside `expr_ops`.
@@ -275,6 +275,6 @@ expr_list_eq(xs: [ProofExpr], ys: [ProofExpr]) -> bool = if xs.len != ys.len { f
     if !expr_eq(ex, ey) {
       ok' = false;
     };
-    ok
+    ok'
   }
 };

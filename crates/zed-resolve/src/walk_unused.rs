@@ -255,13 +255,16 @@ impl WalkCtx<'_> {
     /// pushed since `mark` that was never read, unwinding the stack to `mark`.
     pub(crate) fn check_unread_since(&mut self, mark: usize) {
         let start = mark.min(self.must_read_defs.len());
-        for &def_id in &self.must_read_defs[start..] {
-            let was_read = def_id
-                .index()
-                .checked_sub(self.base_def_idx)
-                .and_then(|rel| self.read_defs.get(rel))
-                .copied()
-                .unwrap_or(false);
+        let loop_span = self
+            .env
+            .scopes
+            .get(self.env.current_scope())
+            .filter(|sc| sc.kind == ScopeKind::ForLoop)
+            .map(|sc| sc.span);
+        for i in start..self.must_read_defs.len() {
+            let def_id = self.must_read_defs[i];
+            let was_read = self.is_def_marked_read(def_id)
+                || loop_span.is_some_and(|ls| self.is_loop_primed_read(def_id, ls));
             if !was_read && let Some(info) = self.env.defs.get(def_id) {
                 self.errors.push(ResolveError::UnusedBinding {
                     name: info.name,
@@ -270,6 +273,35 @@ impl WalkCtx<'_> {
             }
         }
         self.must_read_defs.truncate(start);
+    }
+
+    fn is_def_marked_read(&self, def_id: DefId) -> bool {
+        def_id
+            .index()
+            .checked_sub(self.base_def_idx)
+            .and_then(|rel| self.read_defs.get(rel))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn is_loop_primed_read(&mut self, def_id: DefId, loop_span: Span) -> bool {
+        let Some(info) = self.env.defs.get(def_id) else {
+            return false;
+        };
+        let Some(name) = self.interner.resolve(info.name) else {
+            return false;
+        };
+        let Some(psym) = self.interner.get(&format!("{name}'")) else {
+            return false;
+        };
+        let Some(Resolution::Single(pdef)) = self.env.lookup_value(psym) else {
+            return false;
+        };
+        self.env
+            .defs
+            .get(pdef)
+            .is_some_and(|pinfo| pinfo.span == loop_span)
+            && self.is_def_marked_read(pdef)
     }
 
     #[expect(

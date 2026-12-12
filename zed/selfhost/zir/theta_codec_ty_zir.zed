@@ -380,7 +380,7 @@ local drain_tys(vals: [ZirType], n: int) -> ([ZirType], [ZirType]) {
     (r1, t) = rem.pop() else #empty -> (empty, #unknown);
     rem' = r1;
     rev' = rev.push(t);
-    (rem, rev)
+    (rem', rev')
   };
   tail = loop i {
     initial .acc: [ZirType] = [];

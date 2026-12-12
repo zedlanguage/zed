@@ -224,7 +224,7 @@ local verify_dag_acyclic(adj: [[int]], in_deg: [int]) -> #ok | #err(ScanError) {
       nd = (dd[v] else #outOfBounds -> 1) - 1;
       dd' = set_int(dd, v, nd);
       q' = if nd == 0 then q.push(v) else q;
-      (q, dd)
+      (q', dd')
     };
     queue' = q2;
     deg' = d2;

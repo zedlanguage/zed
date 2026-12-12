@@ -47,7 +47,7 @@ check_forged_unique_aliases(
     while i < exp.len && found < 0;
     e = exp[i] else #outOfBounds -> ThetaSlots(node: -1, slots: []);
     found' = if e.node == fused_nid then i else -1;
-    found
+    found'
   };
   pi = if pick >= 0 then pick else 0;
   r0 = if exp.len > 0 {
@@ -67,7 +67,7 @@ check_forged_unique_aliases(
       #theta(body) -> check_theta_slot_aliases(after, e.node, body, e.slots, branch_gamma),
       _ -> #ok,
     };
-    r
+    r'
   };
   if r1 is #err {
     return r1;
@@ -76,7 +76,7 @@ check_forged_unique_aliases(
     initial r: #ok | #err(FuseCheckError) = #ok;
     while fid < after.funcs.len && r is #ok;
     r' = check_func_results(after, replayed.module, fid);
-    r
+    r'
   }
 }
 
@@ -96,9 +96,9 @@ local build_branch_gamma(after: ZirModule) -> [int] = loop nid {
     initial t = bg;
     while k < brs.len;
     t' = set_int(t, get_int(brs, k, -1), nid);
-    t
+    t'
   };
-  bg
+  bg'
 };
 
 /// Rejects a result of function [fid] that is `#unique` in [after] but not in [replayed].
@@ -132,7 +132,7 @@ local check_func_results(after: ZirModule, replayed: ZirModule, fid: int) -> #ok
           res' = if is_unique(after, av) && !is_unique(replayed, rv) { #err(#forgedUniqueAlias(av)) } else {
             #ok
           };
-          res
+          res'
         }
       },
     },
@@ -196,7 +196,7 @@ local check_vals(m: ZirModule, vals: [int], skip: int, allowed: [bool]) -> #ok
   while skip + i < vals.len && i < allowed.len && r is #ok;
   vid = get_int(vals, skip + i, -1);
   r' = if !get_bool(allowed, i, true) && is_unique(m, vid) { #err(#forgedUniqueAlias(vid)) } else { #ok };
-  r
+  r'
 };
 
 /// `true` iff [vid] has an edge fact whose alias class is `#unique`.

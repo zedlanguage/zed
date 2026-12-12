@@ -25,7 +25,7 @@ local mapped_param_set(xs: [SymId]) -> (Map(int, bool), #none | #some(SymId)) = 
     #outOfBounds -> (seen, dup),
     x -> match seen.get(x.raw) { #notFound -> (seen.set(x.raw, true), dup), _ -> (seen, #some(x)) },
   };
-  (seen, dup)
+  (seen', dup')
 };
 
 /// Validates one member's variants and slots (the inner loops of Rust `validate_euler_plan`).
@@ -52,7 +52,7 @@ local validate_member(member: EulerMemberSpec, member_count: int, mapped_set: Ma
           _ -> (seen, #err(#duplicateVariant(member.name, v.tag))),
         },
       };
-      (seen, r)
+      (seen', r')
     };
     res
   }
@@ -83,7 +83,7 @@ local validate_slots(member: SymId, v: EulerVariantSpec, member_count: int, mapp
     },
     #scalarPayload(_) -> r,
   };
-  r
+  r'
 };
 
 /// Validates the structural invariants of [plan] in `O(members + variants + slots)` (Rust
@@ -131,7 +131,7 @@ local validate_members(members: [EulerMemberSpec], mapped_set: Map(int, bool)) -
         _ -> (seen, #err(#duplicateMember(m.name))),
       },
     };
-    (seen, r)
+    (seen', r')
   };
   res
 }

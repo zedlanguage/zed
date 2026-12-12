@@ -566,13 +566,14 @@ outer binding**, NOT a new exposed block binding. Therefore:
 
 ```zed
 // (a) Form 3 bare-return `loop`: `initial acc` is loop-local, `acc' = ...` updates it, and the bare final
-// expression `acc` is the loop's return value (no `.acc` field!).
+// expression `acc'` returns the final updated sum (bare `acc` always holds the pre-update value of step `i`
+// and would return the penultimate sum!).
 sum_positive(xs: [int]) -> int = loop i {
   initial acc = 0;
   while i < xs.len();
   v = xs[i] else #outOfBounds -> 0;
   acc' = if v > 0 { acc + v } else { acc };
-  acc
+  acc'
 };
 
 // (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'` on one branch only (automatic
@@ -587,7 +588,7 @@ step_sum(xs: [int]) -> int = loop i {
   } else {
     0  // `acc` carries forward automatically — no `acc' = acc;` needed!
   };
-  acc + bonus
+  acc' + bonus
 };
 
 // (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `total'` on one branch only:

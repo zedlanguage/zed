@@ -70,7 +70,7 @@ local find_min_captured(fvs: Map(int, bool), shadowed: Map(int, int)) -> int {
         min_id' = raw;
       };
     };
-    min_id
+    min_id'
   }
 }
 
@@ -88,7 +88,7 @@ local push_rev_subst(elems: [ProofExpr], tasks: [SubstTask]) -> [SubstTask] = lo
   rev = elems.len - 1 - i;
   e = elems[rev] else #outOfBounds -> expr_bool(false);
   acc' = acc.push(#visit(e));
-  acc
+  acc'
 };
 
 /// Visits one node during [subst_expr], enforcing lexical shadowing and capture freedom.
@@ -205,7 +205,7 @@ local precompute_rhs_free(bindings: Map(int, ProofExpr)) -> Map(int, Map(int, bo
     rhs = bindings.get(k) else #notFound -> expr_bool(false);
     fvs = collect_free_vars(rhs, Map());
     acc' = acc.set(k, fvs);
-    acc
+    acc'
   }
 }
 

@@ -98,7 +98,7 @@ local materialize_with_hash(node: NormNode, op: SymId, identity: SymId | #none) 
           acc_e' = theory_call(op, [cur[1], acc_e]);
           acc_h' = mix64(bitXor(bitXor(opk, rotl64(cur[0], 13)), rotl64(acc_h, 29)));
           i' = i - 1;
-          (acc_e, acc_h)
+          (acc_e', acc_h')
         }
       }
     },

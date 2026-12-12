@@ -5,7 +5,7 @@ use zed_domains::Interval;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_syntax::ast::{ExprId, IndexKey, InitTarget, LoopSyntaxSummary, StmtId, primed_base_name};
+use zed_syntax::ast::{ExprId, IndexKey, InitTarget, Stmt, primed_base_name};
 use zed_types::{TypeArena, TypeId, is_subtype};
 
 use crate::env::TypeEnv;
@@ -274,7 +274,6 @@ pub(crate) fn synthesize_loop_plan(
     );
     let step_locals = build_step_local_plans(
         env,
-        inputs,
         state,
         &checkpoints,
         &step_count,
@@ -318,14 +317,28 @@ fn build_gen_var_plans(
 ) -> Vec<GenVarPlan> {
     let var_tys = collect_all_gen_var_types(env, inputs, state);
     let local_hidden: FastHashSet<SymId> = state.summary.local_hidden.iter().copied().collect();
+    let dot_exp = crate::block_check::dot_assign_active(inputs.ast)
+        .then(|| crate::gen_check::dot_loop::collect_loop_gen_exposure(inputs.ast, &state.summary));
     let mut out = Vec::with_capacity(state.summary.gen_vars.len());
     for &gv in &state.summary.gen_vars {
         let ty = var_tys.get(&gv).copied().unwrap_or(env.arena.any);
-        let local = local_hidden.contains(&gv);
+        let has_fb = state.summary.initials.iter().any(|ini| {
+            matches!(inputs.ast.stmt(ini.stmt), Some(Stmt::Initial { target: InitTarget::FrameBoundary { field, .. }, .. }) if *field == gv)
+        });
+        let (expose_base, expose_primed) = match &dot_exp {
+            Some(exp) => (
+                exp.base_exposed.contains(gv) || has_fb,
+                exp.primed_exposed.get(&gv).copied(),
+            ),
+            None => (!local_hidden.contains(&gv), None),
+        };
+        let local = !expose_base && expose_primed.is_none();
         out.push(GenVarPlan {
             name: gv,
             ty,
             local,
+            expose_base,
+            expose_primed,
             carry_forward: state.carry_forward_vars.contains(&gv),
             uses_carry_forward_fallback: carry_fallback_vars.contains(&gv),
             retention: retention
@@ -333,9 +346,13 @@ fn build_gen_var_plans(
                 .copied()
                 .unwrap_or(RetentionWindow::InPlaceZero),
         });
-        if !local {
+        if expose_base {
             frame_fields.push((gv, ty));
             result_fields.push((gv, ty));
+        }
+        if let Some(psym) = expose_primed {
+            frame_fields.push((psym, ty));
+            result_fields.push((psym, ty));
         }
     }
     out
@@ -343,7 +360,6 @@ fn build_gen_var_plans(
 
 fn build_step_local_plans(
     env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
     state: &LoopBodyState,
     checkpoints: &BreakCheckpointPlan,
     step_count: &StepCountPlan,
@@ -356,7 +372,7 @@ fn build_step_local_plans(
     let mut out = Vec::with_capacity(state.summary.step_locals.len());
 
     for (idx, sl) in state.summary.step_locals.iter().enumerate() {
-        let base_ty = lookup_step_local_type(env, inputs, sl.name, sl.stmt, sl.span);
+        let base_ty = lookup_step_local_type(env, sl.name, sl.span);
         let in_u1 = !has_breaks || checkpoints.in_u1(idx);
         let frame_ty = if has_breaks && !in_u1 {
             env.arena.union([base_ty, skipped_ty])
@@ -448,23 +464,9 @@ fn fold_gen_var_parts(arena: &mut TypeArena, parts: &[TypeId]) -> TypeId {
     acc
 }
 
-pub(crate) fn first_update_spans(summary: &LoopSyntaxSummary) -> FastHashMap<SymId, Span> {
-    let mut spans = FastHashMap::default();
-    for upd in &summary.gen_updates {
-        if let Some(gv) = upd.base_sym {
-            spans.entry(gv).or_insert(upd.span);
-        }
-    }
-    spans
-}
+pub(crate) use crate::gen_check::dot_loop::first_update_spans;
 
-fn lookup_step_local_type(
-    env: &TypeEnv,
-    _inputs: &CheckInputs<'_>,
-    name: SymId,
-    _stmt: StmtId,
-    span: Span,
-) -> TypeId {
+fn lookup_step_local_type(env: &TypeEnv, name: SymId, span: Span) -> TypeId {
     env.binder_def(name, span)
         .and_then(|def_id| env.def_types.get(def_id).copied())
         .unwrap_or(env.arena.any)

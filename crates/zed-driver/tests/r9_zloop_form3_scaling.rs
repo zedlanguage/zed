@@ -128,7 +128,7 @@ fn gen_post_theta_multi_gv_src(n: usize) -> String {
         let _ = writeln!(src, "    a{j}' = a{j} + 1;");
     }
     let last = n - 1;
-    let _ = writeln!(src, "    a0 + a{last}");
+    let _ = writeln!(src, "    a0' + a{last}'");
     let _ = writeln!(src, "}};");
     src
 }
@@ -145,7 +145,26 @@ fn gen_per_step_multi_local_src(n: usize) -> String {
     }
     let last = n - 1;
     let _ = writeln!(src, "    acc' = acc + v{last};");
-    let _ = writeln!(src, "    acc + v{last}");
+    let _ = writeln!(src, "    acc' + v{last}");
+    let _ = writeln!(src, "}};");
+    src
+}
+
+fn gen_primed_dag_chain_src(n: usize) -> String {
+    let mut src = String::with_capacity(n * 88 + 160);
+    let _ = writeln!(src, "main() -> int = loop i {{");
+    for j in 0..n {
+        let _ = writeln!(src, "    initial a{j} = {j};");
+    }
+    let _ = writeln!(src, "    while i < 4;");
+    // Reverse source order so topological DAG scheduling must reorder all N edges `a{k}' -> a{k-1}'`.
+    for j in (1..n).rev() {
+        let prev = j - 1;
+        let _ = writeln!(src, "    a{j}' = a{prev}' + a{j} + 1;");
+    }
+    let _ = writeln!(src, "    a0' = a0 + 1;");
+    let last = n - 1;
+    let _ = writeln!(src, "    a{last}'");
     let _ = writeln!(src, "}};");
     src
 }
@@ -191,7 +210,7 @@ fn scaling_post_theta_form3_jit_loops_linear_and_zero_alloc() -> TestRes {
                  initial acc = 0;\n\
                  while i < {iters};\n\
                  if i mod 2 == 0 {{ acc' = acc + i; }};\n\
-                 acc\n\
+                 acc'\n\
              }};\n"
         )
     };
@@ -275,6 +294,35 @@ fn scaling_form3_post_theta_and_per_step_elaboration_linear() -> TestRes {
     )?;
     assert_linear(
         &rep_ps,
+        BytesExpectation::MustAllocate,
+        2.0,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    )?;
+
+    let rep_dag = check_scaling(
+        "r9_zloop_primed_dag_chain_elab_32_to_256",
+        32,
+        5,
+        |n| build_dot_fixture(&gen_primed_dag_chain_src(n)),
+        |fix| {
+            let elab = elaborate_unit_checked(
+                &fix.parsed.arena,
+                &fix.parsed.top_decls,
+                &fix.resolved,
+                &fix.typed,
+                &fix.interner,
+            );
+            assert!(
+                elab.is_ok(),
+                "Primed DAG chain elab failed: {:?}",
+                elab.err()
+            );
+            black_box(elab)
+        },
+    )?;
+    assert_linear(
+        &rep_dag,
         BytesExpectation::MustAllocate,
         2.0,
         PREFERRED_RATIO,

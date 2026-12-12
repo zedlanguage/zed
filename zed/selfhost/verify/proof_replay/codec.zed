@@ -59,7 +59,7 @@ local write_digest_list(w: Writer, ds: [Digest]) -> Writer = loop i {
   while i < ds.len;
   d = ds[i] else #outOfBounds -> digest_zero();
   cur' = writer_digest(cur, d);
-  cur
+  cur'
 };
 
 /// Encodes the canonical payload of [artifact] onto [w] (without `b"ZEDVCERT"` header).
@@ -83,7 +83,7 @@ local write_artifact_payload(w: Writer, artifact: ZedProofArtifact) -> Writer {
     c1 = write_digest_list(c0, s.cache_key.decides_digests);
     c2 = write_digest_list(c1, s.cache_key.interface_digests);
     cur' = writer_digest(c2, s.witness_digest);
-    cur
+    cur'
   };
   loop i {
     initial cur = writer_count(w1, artifact.witnesses.len);
@@ -91,7 +91,7 @@ local write_artifact_payload(w: Writer, artifact: ZedProofArtifact) -> Writer {
     blk = artifact.witnesses[i] else #outOfBounds -> empty_witness_block();
     c0 = writer_tag(writer_digest(cur, blk.witness_digest), witness_kind_to_tag(blk.kind));
     cur' = writer_raw(writer_count(c0, blk.payload.len), blk.payload);
-    cur
+    cur'
   }
 }
 

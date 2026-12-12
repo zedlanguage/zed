@@ -145,7 +145,7 @@ local all_return_nodes(m: ZirModule, reg: Region) -> bool = loop i {
   nd = m.nodes[n] else #outOfBounds -> node_empty();
   // An out-of-bounds node counts as a mismatch, like `nodes.get(n)` returning `None`.
   ok' = n >= 0 && n < m.nodes.len && nd.kind is #returnNode;
-  ok
+  ok'
 };
 
 /// Tests element-wise equality of two `ValueId` lists.
@@ -163,7 +163,7 @@ local ids_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
     x = a[i] else #outOfBounds -> -1;
     y = b[i] else #outOfBounds -> -2;
     ok' = x == y;
-    ok
+    ok'
   }
 };
 
@@ -402,7 +402,7 @@ local finish_counted_loop(
         while i < out_vals.len;
         v = out_vals[i] else #outOfBounds -> -1;
         fs' = fs.push(m.edge_facts[v] else #outOfBounds -> edge_fact_unknown());
-        fs
+        fs'
       };
       idx_param = reg.params[0] else #outOfBounds -> -1;
       #ok(

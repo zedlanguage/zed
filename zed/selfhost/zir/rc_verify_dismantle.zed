@@ -361,7 +361,7 @@ verify_region_refills(
       #outOfBounds -> res,
       rf -> match res { #ok(s) -> apply_refill(m, ext, rid, rf, s), e -> e },
     };
-    res
+    res'
   }
 }
 
@@ -487,7 +487,7 @@ verify_else_shell_parent_step(
           e -> e,
         },
       };
-      res
+      res'
     }
   },
 };

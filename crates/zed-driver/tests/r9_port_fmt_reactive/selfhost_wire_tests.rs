@@ -174,7 +174,7 @@ fn real_selfhost_format_wire_byte_for_byte_parity_on_multiconstruct_zed() -> Tes
             true,
         ),
         (
-            "sum_evens(n:int)->int=loop i{initial acc=0;while i<n;if i mod 2==0{acc'=acc+i;};acc};\n",
+            "sum_evens(n:int)->int=loop i{initial acc=0;while i<n;if i mod 2==0{acc'=acc+i;};acc'};\n",
             true,
         ),
         (
@@ -309,7 +309,7 @@ main() -> int = 0;
 fn real_selfhost_reactive_hoist_rdag_and_retained_port_wire_parity() -> TestRes {
     // 1. Compile a real Zed program to ZIR, serialize via `encode_binary`, and compare
     //    `zed/bootstrap_full/compiler/reactive/selfhost_wire.zed` against Rust `plan_reactivity` + `hoist_invariant_subgraphs`!
-    let prog = "main(x: int) -> int = loop i {\n  initial acc = 0;\n  while i < 8;\n  acc' = acc + x + (2 * 3);\n  acc\n};\n";
+    let prog = "main(x: int) -> int = loop i {\n  initial acc = 0;\n  while i < 8;\n  acc' = acc + x + (2 * 3);\n  acc'\n};\n";
     let compiled = compile_source_with_mode(
         "wire_zir_sample",
         prog,

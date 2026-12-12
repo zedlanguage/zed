@@ -39,13 +39,23 @@ type Nibble = int[0..=15];
 hex_digit(n: Nibble) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
 
 summarize(xs: [int]) {
+  // Form 3 bare-return loop: `acc` always holds the pre-update value entering step `i` (ending with bare
+  // `acc` returns the penultimate value); `acc'` is DAG-scheduled after `acc' = acc + v` computes and returns
+  // the final updated total.
   total = loop i {
     initial acc = 0;
     while i < xs.len;
     v = xs[i] else #outOfBounds -> 0;
     acc' = acc + v;
-    acc
+    acc'
   };
+  // Equivalently, Form 2 dot-exposes `.acc'` directly and projects `.acc'` on exit:
+  .last_acc = loop i {
+    initial acc = 0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    .acc' = acc + v;
+  }.acc';
   .count = xs.len;
   .sum = total;
 }
@@ -53,7 +63,7 @@ summarize(xs: [int]) {
 main() -> int {
   stats = summarize([1, 2, 3, 4]);
   _ = hex_digit(10);
-  stats.count + stats.sum
+  stats.count + stats.sum + stats.last_acc
 }
 ```
 

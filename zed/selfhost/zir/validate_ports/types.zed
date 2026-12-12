@@ -358,7 +358,7 @@ solver_find(s: ParametricSolver, v: ValueId) -> (ParametricSolver, int) {
     initial cur = v;
     while get_int(s.uf_parent, cur, cur) != cur;
     cur' = get_int(s.uf_parent, cur, cur);
-    cur
+    cur'
   };
   // Pass 2: compress path directly to root in place.
   p2 = loop _k {
@@ -368,7 +368,7 @@ solver_find(s: ParametricSolver, v: ValueId) -> (ParametricSolver, int) {
     nxt = get_int(par, cur, root);
     par' = set_int(par, cur, root);
     cur' = nxt;
-    par
+    par'
   };
   (s with { uf_parent = p2 }, root)
 }

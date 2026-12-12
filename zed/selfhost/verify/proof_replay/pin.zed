@@ -28,7 +28,7 @@ local validate_package_name(pkg: Utf8String) -> #ok | #err(ReplayError) {
       if b < 33 || b > 126 {
         valid' = false;
       };
-      valid
+      valid'
     };
     if ok then #ok else #err(#invalidPinFormat(msg))
   }

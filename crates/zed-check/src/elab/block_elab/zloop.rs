@@ -186,7 +186,7 @@ pub(crate) fn step_zir_loop_post_primed(
     let eval_bare = match st.body_mode {
         LoopBodyMode::BareExpr {
             expr,
-            site: BareEvalSite::PerStepPostCommit,
+            site: BareEvalSite::PerStepInStep | BareEvalSite::PerStepStateOnly,
         } => Some(expr),
         LoopBodyMode::BareExpr {
             expr,
@@ -195,8 +195,6 @@ pub(crate) fn step_zir_loop_post_primed(
         _ => None,
     };
     if let Some(bare_eid) = eval_bare {
-        st.bare_scope_mark = Some(ctx.mark_scope());
-        bind_loop_gen_vars_only(ctx, st, &st.next_gen_vals);
         st.stage = LoopStage::AfterBareExpr;
         return LoopAdvance::PushExprs(vec![bare_eid]);
     }

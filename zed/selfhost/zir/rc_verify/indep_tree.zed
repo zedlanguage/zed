@@ -76,7 +76,7 @@ push_direct_children(m: ZirModule, kind: NodeKind) -> [RegionId] {
         initial out = empty_r.push(body);
         while i < arms.len;
         out' = match arms[i] { #outOfBounds -> out, arm -> out.push(arm.handler) };
-        out
+        out'
       };
       match default_arm { #some(d) -> with_arms.push(d), #none -> with_arms }
     },
@@ -144,11 +144,11 @@ local build_children_and_parent(m: ZirModule) -> (Map(int, [RegionId]), [int]) {
           p' = set_int(p, child, rid);
           c' = map_list_push(c, rid, child);
         };
-        (c, p)
+        (c', p')
       };
-      (ch, pa)
+      (ch', pa')
     };
-    (children, parent)
+    (children', parent')
   }
 }
 
@@ -222,7 +222,7 @@ local walk_visit(
       };
       st' = st.push((child, false));
     };
-    (a, st)
+    (a', st')
   }
 };
 
@@ -260,10 +260,10 @@ local walk_postorder_and_euler(m: ZirModule, children: Map(int, [RegionId]), par
         (rest, top) = stack.pop() else #empty -> (empty_s, (-1, true));
         (rid, expanded) = top;
         (a', stack') = walk_visit(m, children, parent, a, rest, rid, expanded);
-        a
+        a'
       };
     };
-    acc
+    acc'
   }
 }
 
@@ -284,7 +284,7 @@ local build_lift_table(parent: [int], depth: [int]) -> [[int]] {
     if d > mx {
       mx' = d;
     };
-    mx
+    mx'
   };
   // `levels` is the bit length of `max_d` (Rust `32 - leading_zeros`).
   levels = loop _step {
@@ -293,7 +293,7 @@ local build_lift_table(parent: [int], depth: [int]) -> [[int]] {
     while rest > 0;
     n' = n + 1;
     rest' = shr(rest, 1);
-    n
+    n'
   };
   empty_up: [[int]] = [];
   if r_count == 0 || max_d == 0 { empty_up } else {
@@ -302,7 +302,7 @@ local build_lift_table(parent: [int], depth: [int]) -> [[int]] {
       while i < r_count;
       p = get_int(parent, i, -1);
       row' = row.push(if p >= 0 then p else i);
-      row
+      row'
     };
     loop k {
       initial up = empty_up.push(l0);
@@ -312,11 +312,11 @@ local build_lift_table(parent: [int], depth: [int]) -> [[int]] {
         initial row: [int] = [];
         while i < r_count;
         row' = row.push(get_int(prev, get_int(prev, i, i), i));
-        row
+        row'
       };
       up' = up.push(cur);
       prev' = cur;
-      up
+      up'
     }
   }
 }
@@ -366,7 +366,7 @@ indep_lift_to(t: IndepTree, rid: RegionId, target_depth: int) -> RegionId {
     };
     diff' = shr(diff, 1);
     bit' = bit + 1;
-    (cur, diff, bit)
+    (cur', diff', bit')
   };
   cur
 }

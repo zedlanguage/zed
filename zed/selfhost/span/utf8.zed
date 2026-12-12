@@ -142,7 +142,7 @@ clamp_source_len_bytes(bs: Bytes, max_len: int) -> int {
       initial pos = max_len;
       while pos > 0 && is_utf8_cont_byte(bs.get(pos) else #outOfBounds -> 0);
       pos' = pos - 1;
-      pos
+      pos'
     };
     if len > 0
       && (bs.get(len - 1) else #outOfBounds -> 0) == 13

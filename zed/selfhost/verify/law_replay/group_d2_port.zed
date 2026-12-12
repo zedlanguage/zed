@@ -98,7 +98,7 @@ replay_port_commutation_barrier_impl(
         i' = i + 1;
       },
     };
-    st
+    st'
   }
 }
 
@@ -180,7 +180,7 @@ local slice_contains_int(xs: [int], start: int, needle: int) -> bool = loop {
     hit' = true;
   };
   j' = j + 1;
-  hit
+  hit'
 };
 
 /// Returns `true` iff any output of the first call feeds a non-threaded input of the second call.
@@ -198,7 +198,7 @@ local has_non_state_data_dep(pair: PortPairInfo) -> bool {
     } else {
       dep' = slice_contains_int(pair.in2, 0, v);
     };
-    dep
+    dep'
   }
 }
 
@@ -231,7 +231,7 @@ local resolve_all(b: ReplayBatch, vals: [int]) -> [int] = loop i {
   initial acc: [int] = [];
   while i < vals.len;
   acc' = acc.push(replay_batch_resolve(b, vals[i] else #outOfBounds -> -1));
-  acc
+  acc'
 };
 
 /// Collects `EdgeFact` metadata for every `ValueId` in [vals].
@@ -239,7 +239,7 @@ local facts_for_values(m: ZirModule, vals: [int]) -> [EdgeFact] = loop i {
   initial acc: [EdgeFact] = [];
   while i < vals.len;
   acc' = acc.push(fact_at(m, vals[i] else #outOfBounds -> -1));
-  acc
+  acc'
 };
 
 /// Emits the swapped `PortCall` pair before [anchor] in [rid], re-threading linear port state if shared.
@@ -284,7 +284,7 @@ local emit_swapped_ports(st: BatchModOut, rid: int, anchor: int, pair: PortPairI
       new_v = em1.outs[oi] else #outOfBounds -> -1;
       cur' = replay_batch_substitute(cur, old_v, new_v);
     };
-    cur
+    cur'
   };
   em1_st = em1.outs[state_idx1] else #outOfBounds -> -1;
   b2 = loop oi {
@@ -293,7 +293,7 @@ local emit_swapped_ports(st: BatchModOut, rid: int, anchor: int, pair: PortPairI
     old_v = pair.out2[oi] else #outOfBounds -> -1;
     new_v = if threaded && oi == state_idx2 then em1_st else (em2.outs[oi] else #outOfBounds -> -1);
     cur' = replay_batch_substitute(cur, old_v, new_v);
-    cur
+    cur'
   };
   BatchModOut(batch: b2, module: em1.module)
 }
@@ -336,6 +336,6 @@ local region_inside_theta(m: ZirModule, idx: ReplayIndex, rid: int) -> bool {
         steps' = steps + 1;
       };
     };
-    inside
+    inside'
   }
 }

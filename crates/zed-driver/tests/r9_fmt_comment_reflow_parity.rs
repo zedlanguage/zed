@@ -198,7 +198,7 @@ tri_sum(n: int) -> int = loop i {
   initial acc = 0;
   while i < n;
   acc' = acc + i;  // trailing comment preserved
-  acc
+  acc'
 };
 
 main() -> int = tri_sum(6) + tri_sum(10);

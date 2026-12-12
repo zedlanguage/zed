@@ -118,7 +118,7 @@ clone_map_vals(e: TrmcEmitter, vmap: DenseMap, olds: [ValueId]) -> (TrmcEmitter,
   while i < olds.len;
   (em', v) = trmc_emitter_map_val(em, vmap, olds[i] else #outOfBounds -> -1);
   out' = out.push(v);
-  (em, out)
+  (em', out')
 };
 
 /// Returns the fact of every value of [vals], defaulting to the unknown fact.

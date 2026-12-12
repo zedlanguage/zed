@@ -107,7 +107,7 @@ local emit_member_tag_map(
         (e2, acc.push(k).push(v))
       },
     };
-    (e, acc)
+    (e', acc')
   };
   rec_emit_prim(em_kv, region, #mapMake, kv_args, tys.tag_map_f, span)
 }
@@ -141,7 +141,7 @@ local build_member_tag_maps(
         (e1, acc.push(mv))
       },
     };
-    (e, acc)
+    (e', acc')
   };
   rec_emit_prim(em1, region, #arrayMake, maps, tys.tag_maps_f, span)
 }
@@ -305,7 +305,7 @@ local emit_theta_dispatch_gamma(
     initial acc: [ParamSpec] = [];
     while i < fwd_facts.len;
     acc' = match fwd_facts[i] { #outOfBounds -> acc, f -> acc.push(param_spec_new(f)) };
-    acc
+    acc'
   };
   // Enter branch: enter_fn(work, node, member_idx, tag_maps) -> work; res passes through.
   (e0, br_enter, pe) = rec_create_region(em, #gammaBranch, fwd_specs);

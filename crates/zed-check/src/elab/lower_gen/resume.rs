@@ -337,7 +337,7 @@ mod tests {
     }
 
     fn build_taint_cases(a: &mut AstArena, lit0: ExprId, s: [SymId; 5], sp: Span) -> Vec<ExprId> {
-        let [sym_i, _, sym_xp, sym_w, sym_m] = s;
+        let [sym_i, _, _, sym_w, sym_m] = s;
         let pun_arg = CallArg {
             label: Some(sym_i),
             value: None,
@@ -345,7 +345,6 @@ mod tests {
         };
         let mut cases = build_taint_stmts(a, lit0, s, sp);
         cases.extend([
-            a.alloc_expr(Expr::Name(sym_xp), sp),
             a.alloc_expr(Expr::Name(sym_w), sp),
             a.alloc_expr(Expr::Name(sym_i), sp),
             a.alloc_expr(
@@ -486,13 +485,14 @@ mod tests {
         let [inner_loop, for_ok, lam_ret, fn_ret, for_brk] =
             build_depth_cases(&mut p.arena, lit0, syms, sp);
         taints.push(for_brk);
+        let e_xp = p.arena.alloc_expr(Expr::Name(syms[2]), sp);
         let site =
             |e| classify_bare_eval_site(&p.arena, &r, &t, &interner, &defs, &plan, &parsed, sp, e);
-        for ok_e in [lit0, inner_loop, for_ok, lam_ret, fn_ret] {
+        for ok_e in [lit0, e_xp, inner_loop, for_ok, lam_ret, fn_ret] {
             assert_eq!(site(ok_e), BareEvalSite::PostTheta);
         }
         for bad_e in taints {
-            assert_eq!(site(bad_e), BareEvalSite::PerStepPostCommit);
+            assert_eq!(site(bad_e), BareEvalSite::PerStepInStep);
         }
     }
 }

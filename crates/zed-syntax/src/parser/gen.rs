@@ -456,33 +456,15 @@ impl Parser<'_> {
             self.loop_frames.push(LoopFrame {
                 block_depth: self.in_block_depth + 1,
                 inits: BTreeMap::new(),
-                pending_primed_dots: Vec::new(),
             });
         }
     }
 
-    /// Pops and validates the active loop frame (kept out-of-line for minimal stack frames).
+    /// Pops the active loop frame (kept out-of-line for minimal stack frames).
     #[inline(never)]
     pub(crate) fn pop_and_finalize_loop_frame(&mut self) {
-        if self.is_dot_assign()
-            && let Some(frame) = self.loop_frames.pop()
-        {
-            self.finalize_loop_frame(frame);
-        }
-    }
-
-    fn finalize_loop_frame(&mut self, frame: LoopFrame) {
-        for (base_sym, dot_span, full_span) in frame.pending_primed_dots {
-            if let Some(&init_sp) = frame.inits.get(&base_sym) {
-                let name = self.interner.resolve(base_sym).unwrap_or("_").to_owned();
-                let init_at = Span::new(init_sp.file, init_sp.start, init_sp.start);
-                self.push_error(SyntaxError::DotOnStateUpdate {
-                    dot_span,
-                    name,
-                    init_name_start: Some(init_at),
-                    span: full_span,
-                });
-            }
+        if self.is_dot_assign() {
+            let _ = self.loop_frames.pop();
         }
     }
 

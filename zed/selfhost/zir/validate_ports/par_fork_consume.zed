@@ -193,7 +193,7 @@ local check_all_par_fork_consume(
         v = get_int(ks, ki, -1);
         sp_c = read_ctx_spec_of(c, v);
         vs' = if sp_c >= 0 then read_ctx_record(c, vs, sp_c, #branchConsumptionMismatch, site, v) else vs;
-        vs
+        vs'
       }
     } else { st1.viols };
     (consumed', vs1) = mark_all_once(c, site, union_val_sets(moved, rset), consumed, vs0);
@@ -210,7 +210,7 @@ local check_all_par_fork_consume(
       if target >= 0 then target else fb,
     ) else vs1;
     st' = st1 with { viols = vs2 };
-    (st, consumed)
+    (st', consumed')
   }
 }
 
@@ -246,7 +246,7 @@ local check_dag_schedule_consume(
       (st_a, moved, used') = collect_dag_chunk_consume(c, st, site, plan, meta, outer, fb, used);
       (consumed', vs) = mark_all_once(c, site, moved, consumed, st_a.viols);
       st' = st_a with { viols = vs };
-      (st, consumed, used)
+      (st', consumed', used')
     };
     (st1 with { viols = check_dag_schedule_outputs(c, st1, site, plan, fb, inter_used) }, consumed1)
   },
@@ -305,7 +305,7 @@ local collect_dag_chunk_consume(
         used' = used.set(key, true);
       },
     };
-    (moved, used, vs)
+    (moved', used', vs')
   };
   (st1 with { viols = vsx }, mv, us)
 }
@@ -349,7 +349,7 @@ local check_dag_schedule_outputs(
         used.set(key, true),
       );
     };
-    (vs, used)
+    (vs', used')
   };
   // Every tagged chunk result must be read by a later chunk or exposed as an output.
   loop ci {
@@ -365,9 +365,9 @@ local check_dag_schedule_outputs(
       v2' = if sp >= 0 && !used.contains(pair_key(ci, ri)) {
         read_ctx_record(c, v2, sp, #unconsumedAtExit, site, get_int(res, ri, fb))
       } else { v2 };
-      v2
+      v2'
     };
-    vs
+    vs'
   }
 }
 

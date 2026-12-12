@@ -108,7 +108,7 @@ step_record_fields(
     },
   };
   i' = i - 1;
-  (cur, w)
+  (cur', w')
 };
 
 /// Pushes binding target checks, struct-to-record coercions, and local bindings.

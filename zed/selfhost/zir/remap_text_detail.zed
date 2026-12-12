@@ -166,7 +166,7 @@ local parse_perm_text(lex: TextLexer) -> (TextLexer, ZirWitnessDetail) | #err(Co
         },
       };
     };
-    (cur, xs, err)
+    (cur', xs', err')
   };
   (l_end, xs, err_opt) = res;
   match err_opt { #some(e) -> #err(e), #none -> (l_end, #permutation(xs)) }

@@ -86,7 +86,7 @@ plan_restitutions(m: ZirModule, liveness: ModuleLiveness, borrows: BorrowPlan, o
     initial a = RestituteAcc(plan: restitution_plan_new(m), borrows:);
     while k < post.len;
     a' = plan_region_restitutions(m, get_int(post, post.len - 1 - k, -1), liveness, outcomes, demand_idx, a);
-    a
+    a'
   };
   (acc.plan, acc.borrows)
 }
@@ -120,7 +120,7 @@ local collect_owned_in_region(m: ZirModule, rid: RegionId, borrows: BorrowPlan, 
     if value_needs_rc(m, p) && modes_slot_owned(pmodes, i) {
       o' = o.set(p, true);
     };
-    o
+    o'
   };
   o2 = loop ni {
     initial o = o1;
@@ -133,9 +133,9 @@ local collect_owned_in_region(m: ZirModule, rid: RegionId, borrows: BorrowPlan, 
       if value_needs_rc(m, ov) {
         oo' = oo.set(ov, true);
       };
-      oo
+      oo'
     };
-    o
+    o'
   };
   moved = plan.region_owned_outer.get(rid) else #notFound -> empty_v;
   rest = match plan.region_restituted.get(rid) {
@@ -144,7 +144,7 @@ local collect_owned_in_region(m: ZirModule, rid: RegionId, borrows: BorrowPlan, 
       initial vs: [ValueId] = [];
       while i < rs.len;
       vs' = match rs[i] { #outOfBounds -> vs, e -> vs.push(e.value) };
-      vs
+      vs'
     },
   };
   outer = concat_ints(moved, rest);
@@ -152,7 +152,7 @@ local collect_owned_in_region(m: ZirModule, rid: RegionId, borrows: BorrowPlan, 
     initial o = o2;
     while i < outer.len;
     o' = o.set(get_int(outer, i, -1), true);
-    o
+    o'
   };
   (owned, sort_dedup_ints(outer))
 }
@@ -198,7 +198,7 @@ local plan_region_restitutions(
         initial po: Map(int, int) = Map();
         while p < rl.node_order.len;
         po' = po.set(get_int(rl.node_order, p, -1), p);
-        po
+        po'
       };
       loop pos {
         initial .a = acc;
@@ -282,9 +282,9 @@ local plan_gamma_node(
       if keep {
         cc' = cc.push(ov);
       };
-      cc
+      cc'
     };
-    cs
+    cs'
   };
   demanded = owned_demand_index_branches_demand_owned(demand_idx, c.liveness, brs, sort_dedup_ints(cands));
   plan = loop i {
@@ -295,9 +295,9 @@ local plan_gamma_node(
       initial pp = restitution_plan_push_moved_outer(p, nid, ov);
       while b < brs.len;
       pp' = restitution_plan_push_owned_outer(pp, get_int(brs, b, -1), ov);
-      pp
+      pp'
     };
-    p
+    p'
   };
   (a1 with { plan = plan }, use_idx1)
 }
@@ -314,5 +314,5 @@ local child_uses_map(uses: [ChildTrackedUses]) -> Map(int, [ValueId]) = loop i {
   initial out: Map(int, [ValueId]) = Map();
   while i < uses.len;
   out' = match uses[i] { #outOfBounds -> out, u -> out.set(u.child, u.values) };
-  out
+  out'
 };

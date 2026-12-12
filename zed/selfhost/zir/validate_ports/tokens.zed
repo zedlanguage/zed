@@ -107,7 +107,7 @@ union_sets(dst: TokenSet, src: TokenSet) -> TokenSet {
       while i < ks.len;
       k = get_int(ks, i, 0);
       out' = out.set(k, true);
-      out
+      out'
     }
   }
 }
@@ -175,7 +175,7 @@ local partition_region_states(m: ZirModule, rid: RegionId, params: [ValueId], st
     while i < params.len;
     pv = get_int(params, i, -1);
     acc' = if token_set_contains(states, #val(pv)) then acc.push(i) else acc;
-    acc
+    acc'
   };
   reg = m.regions[rid] else #outOfBounds -> default_region();
   if states.len() <= reg.params.len + reg.nodes.len {
@@ -189,7 +189,7 @@ local partition_region_states(m: ZirModule, rid: RegionId, params: [ValueId], st
         #val(v) -> match value_get(m, v) { #some(vd) -> vd.region != rid, #none -> false },
       };
       out' = if keep then out.set(k, true) else out;
-      out
+      out'
     };
     (param_indices, outer)
   } else {
@@ -197,7 +197,7 @@ local partition_region_states(m: ZirModule, rid: RegionId, params: [ValueId], st
       initial cur = states;
       while i < reg.params.len;
       cur' = cur.remove(linear_token_key(#val(get_int(reg.params, i, -1))));
-      cur
+      cur'
     };
     empty_v: [ValueId] = [];
     s2 = loop ni {
@@ -209,9 +209,9 @@ local partition_region_states(m: ZirModule, rid: RegionId, params: [ValueId], st
         initial inner = cur;
         while oi < outs.len;
         inner' = inner.remove(linear_token_key(#val(get_int(outs, oi, -1))));
-        inner
+        inner'
       };
-      cur
+      cur'
     };
     (param_indices, s2)
   }

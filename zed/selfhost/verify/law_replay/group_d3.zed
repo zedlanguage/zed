@@ -87,9 +87,9 @@ replay_lookup_through_fam(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> Bat
       cur' = if replay_batch_can_fire_one(cur.batch, nid) {
         try_lookup_fam_one(cur, idx, rid, nid, op)
       } else { cur };
-      cur
+      cur'
     };
-    st
+    st'
   }
 }
 
@@ -231,7 +231,7 @@ local lookup_array_make(st: BatchModOut, idx: ReplayIndex, prod: int, key: int) 
           if i != k {
             ok' = value_non_atom_pure(m, idx, elems[i] else #outOfBounds -> -1);
           };
-          ok
+          ok'
         };
         if !others_pure { #none } else {
           ek = elems[k] else #outOfBounds -> -1;

@@ -51,7 +51,7 @@ instantiate_summary(s: ParametricSolver, cid: int, args: [ValueId], outs: [Value
     while a.len < tbl.len;
     a' = a.push(0);
     b' = b.push(0);
-    (a, b)
+    (a', b')
   };
   cur_stamp = s.stamp + 1;
   s0 = s with { poly_rep_stamp = rs, poly_rep_val = rv, stamp = cur_stamp };
@@ -84,7 +84,7 @@ local bind_slots(
     while i < n;
     slot: SlotClass = slots[i] else #outOfBounds -> #concreteNonState;
     cur' = bind_summary_slot(cur, tbl, get_int(vals, i, -1), slot, cur_stamp);
-    cur
+    cur'
   }
 }
 

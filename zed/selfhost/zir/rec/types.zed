@@ -155,7 +155,7 @@ euler_variant_recursive_child_count(v: EulerVariantSpec) -> int = loop i {
   initial n = 0;
   while i < v.slots.len;
   n' = match v.slots[i] { #recursiveChild(_) -> n + 1, _ -> n };
-  n
+  n'
 };
 
 /// One member of a single or mutually recursive type SCC (Rust `EulerMemberSpec`).

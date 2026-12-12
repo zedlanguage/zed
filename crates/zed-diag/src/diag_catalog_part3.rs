@@ -72,10 +72,10 @@ pub(crate) const RULES_PART3: &[RuleExplain] = &[
         code: "E_DOT_ON_STATE_UPDATE",
         title: "Leading `.` on a next-state update (`x'`) or frame boundary",
         severity: ERR,
-        summary: "Exposure of a loop-carried variable is declared on `initial .x = ...;`, not on nested or `initial`-backed next-state updates `.x' = ...;` or `::frames[-k]` boundaries.",
+        summary: "Exposure of a loop-carried variable is declared at loop top level (`initial .x = ...;` or `.x' = ...;`), not on nested/non-loop `.x' = ...;` updates or `::frames[-k]` boundaries.",
         spec_ref: SPEC_1_2,
-        bad_example: "loop i { initial x = 0; while i < 4; .x' = x + 1; }",
-        good_example: "loop i { initial .x = 0; while i < 4; x' = x + 1; }",
+        bad_example: "loop i { initial x = 0; while i < 4; if i > 0 { .x' = x + 1; }; }",
+        good_example: "loop i { initial .x = 0; while i < 4; if i > 0 { x' = x + 1; }; }",
         typical_safety: PRES,
     },
     RuleExplain {

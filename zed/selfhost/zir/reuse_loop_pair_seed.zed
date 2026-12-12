@@ -54,7 +54,7 @@ seed_non_unique_base(
     if !value_needs_rc(m, vid) || shared {
       (nu', q') = mark_not_unique(vid, nu, q);
     };
-    (nu, q)
+    (nu', q')
   };
   (nu2, q2) = loop i {
     initial nu = nu1;
@@ -67,7 +67,7 @@ seed_non_unique_base(
         #heapRc -> (nu, q),
       },
     };
-    (nu, q)
+    (nu', q')
   };
   (nu3, q3) = loop r {
     initial nu = nu2;
@@ -80,7 +80,7 @@ seed_non_unique_base(
         mark_dup_targets(rp.exit_ops, nu_e, q_e)
       },
     };
-    (nu, q)
+    (nu', q')
   };
   (nu4, q4) = loop n {
     initial nu = nu3;
@@ -93,7 +93,7 @@ seed_non_unique_base(
         mark_dup_targets(nops.post, nu_p, q_p)
       },
     };
-    (nu, q)
+    (nu', q')
   };
   seed_non_unique_params(m, rc_plan, nu4, q4)
 }
@@ -113,7 +113,7 @@ local mark_dup_targets(ops: [RcOp], not_unique: [bool], queue: [ValueId]) -> ([b
   initial q = queue;
   while i < ops.len;
   (nu', q') = match ops[i] { #outOfBounds -> (nu, q), #dup(v) -> mark_not_unique(v, nu, q), _ -> (nu, q) };
-  (nu, q)
+  (nu', q')
 };
 
 /// Seeds the parameters that cannot be statically unique (Rust `seed_non_unique_params`).
@@ -167,13 +167,13 @@ seed_non_unique_params(m: ZirModule, rc_plan: ModuleRcPlan, not_unique: [bool], 
               if external || !owned {
                 (a', b') = mark_not_unique(reg.params[slot] else #outOfBounds -> -1, a, b);
               };
-              (a, b)
+              (a', b')
             }
           },
         }
       },
     };
-    (nu, q)
+    (nu', q')
   };
   loop rid {
     initial nu = nu1;
@@ -192,7 +192,7 @@ seed_non_unique_params(m: ZirModule, rc_plan: ModuleRcPlan, not_unique: [bool], 
       ) else (nu, q),
       _ -> (nu, q),
     };
-    (nu, q)
+    (nu', q')
   }
 }
 
@@ -210,7 +210,7 @@ local mark_values(vals: [ValueId], not_unique: [bool], queue: [ValueId]) -> ([bo
   initial q = queue;
   while i < vals.len;
   (nu', q') = mark_not_unique(vals[i] else #outOfBounds -> -1, nu, q);
-  (nu, q)
+  (nu', q')
 };
 
 /// Returns, per value, whether it is the aggregate of a `#dismantleTake` or `#dropResidual` op in any node's

@@ -97,9 +97,9 @@ local tags_all_named(tags: [SymId], arm_slice: [ElseArm]) -> bool = loop i {
     initial hit = false;
     while !hit && k < arm_slice.len;
     hit' = match arm_slice[k] { #outOfBounds -> false, a -> sym_id_eq(a.atom, t) };
-    hit
+    hit'
   };
-  ok
+  ok'
 };
 
 /// Returns how many times [x] occurs in [xs].
@@ -116,7 +116,7 @@ local count_of(xs: [int], x: int) -> int = loop i {
   if get_int(xs, i, -1) == x {
     n' = n + 1;
   };
-  n
+  n'
 };
 
 /// Returns whether [inp] is captured by the body or any handler of an `ElseHandle`.
@@ -141,7 +141,7 @@ local else_outer_captured(
     initial hit = false;
     while !hit && k < arm_slice.len;
     hit' = match arm_slice[k] { #outOfBounds -> false, a -> outer_live_contains(liveness, a.handler, inp) };
-    hit
+    hit'
   }
   || match default_arm { #some(d) -> outer_live_contains(liveness, d, inp), #none -> false };
 
@@ -180,7 +180,7 @@ local mark_handler_params_dead(
       },
     };
     acc' = match hp { #none -> acc, #some(key) -> acc.set(key, true) };
-    acc
+    acc'
   };
   ext with { dead_on_entry = d }
 }
@@ -291,7 +291,7 @@ record_else_owned_fwd(
         ),
         e -> e,
       };
-      res
+      res'
     }
   }
 }

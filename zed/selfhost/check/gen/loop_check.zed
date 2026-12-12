@@ -157,7 +157,7 @@ emit_flow_diagnostics(env: CheckEnv, interner: StringInterner, flow: LoopFlowAna
       e,
       E_GEN_PRIMED_READ,
       sp,
-      "primed variable `" ++ name ++ "` may only be read in `until` guards",
+      "primed variable `" ++ name ++ "` cannot be read in pre-step `while` guards",
     );
   }.e;
   loop i {

@@ -733,9 +733,7 @@ edge_loops(c: bool, n: int, grid: [int]) = {
             .any(|d| d.code == E_GEN_SELF_LOOP_FIELD)
     );
 
-    let t_primed = check_module(
-        "f() = loop t { initial .x = 0; while t < 3; x' = x + 1; if x' > 0 { break; }; };",
-    );
+    let t_primed = check_module("f() = loop t { initial .x = 0; while x' < 3; x' = x + 1; };");
     assert!(
         t_primed
             .diags
@@ -856,18 +854,18 @@ f(cell: int) = { out[i in 0..<2] = cell*.bump(i); out };
         check_module("f() = loop { initial .x = missing_outer_val; while x < 2; x' = x + 1; };");
     assert!(t_init_err.has_errors());
 
-    // String interpolation inside a loop triggers `E_GEN_PRIMED_READ` on `${x'}` hole.
+    // String interpolation `${x'}`, lambdas, and nested `for` reading `x'` are now legal
+    // (DAG-scheduled after `x' = ...`); reading `x'` in a pre-step `while` guard still emits
+    // `E_GEN_PRIMED_READ`.
     let t_interp_primed =
         check_module("f() = loop t { initial .x = 0; while t < 2; x' = x + 1; s = \"v=${x'}\"; };");
     assert!(
-        t_interp_primed
-            .diags
-            .as_slice()
-            .iter()
-            .any(|d| d.code == E_GEN_PRIMED_READ)
+        !t_interp_primed.has_errors(),
+        "primed read in string interpolation should succeed: {:?}",
+        t_interp_primed.diags
     );
 
-    // Soundness regressions: lambda capture in `initial`, lambda/for primed read, and empty/breaking `for`.
+    // Soundness regressions: lambda capture in `initial`, primed reads in `while` guard, and empty/breaking `for`.
     let t_init_lam = check_module(
         "f() = loop t { initial .h = () -> t; initial .x = 0; while t < 2; x' = x + 1; h' = h; };",
     );
@@ -881,17 +879,22 @@ f(cell: int) = { out[i in 0..<2] = cell*.bump(i); out };
     let t_lam_primed =
         check_module("f() = loop t { initial .x = 0; while t < 2; x' = x + 1; h = () -> x'; };");
     assert!(
-        t_lam_primed
-            .diags
-            .as_slice()
-            .iter()
-            .any(|d| d.code == E_GEN_PRIMED_READ)
+        !t_lam_primed.has_errors(),
+        "primed read in lambda inside loop body should succeed: {:?}",
+        t_lam_primed.diags
     );
     let t_for_primed = check_module(
-        "f() = loop t { initial .x = 0; while t < 2; x' = x + 1; for i in 0..<2 where i >= 0 { y = x'; }; };",
+        "f() = loop t { initial .x = 0; while t < 2; x' = x + 1; .vals = for i in 0..<2 where i >= 0 { x' + i }; };",
     );
     assert!(
-        t_for_primed
+        !t_for_primed.has_errors(),
+        "primed read inside nested for body should succeed: {:?}",
+        t_for_primed.diags
+    );
+    let t_while_primed =
+        check_module("f() = loop t { initial .x = 0; while x' < 2; x' = x + 1; };");
+    assert!(
+        t_while_primed
             .diags
             .as_slice()
             .iter()

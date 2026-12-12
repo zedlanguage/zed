@@ -14,13 +14,15 @@ use zed_intern::{Interner, SymId};
 use zed_kernel::{Term, TermId, Value};
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, CallArg, Expr, ExprId, RecordField, primed_base_name};
+use zed_syntax::ast::{AstArena, CallArg, Expr, ExprId, RecordField};
 
 use crate::elab::ElabError;
 use crate::elab::block_elab::{LoopBodyMode, attach_loop_body_mode, classify_loop_body_mode};
 use crate::elab::kernel_bridge::KernelLowerer;
-use crate::elab::kernel_bridge_flow::gen_loop::{kint, kprim, kvar};
-use crate::elab::kernel_bridge_flow::gen_loop_step_ops::{LoopDefs, bind_kloop_gen_vars};
+use crate::elab::kernel_bridge_flow::gen_loop::kvar;
+use crate::elab::kernel_bridge_flow::gen_loop_step_ops::{
+    LoopDefs, bind_kloop_gen_vars, bind_kloop_primed_vars,
+};
 use crate::elab::lower_gen::finish_ops::BareEvalSite;
 use crate::elab::lower_gen_parse::ParsedLoopBody;
 use crate::gen_check::GenLoopPlan;
@@ -61,7 +63,7 @@ pub(crate) fn build_kloop_mode(
     attach_loop_body_mode(parsed, mode);
     let LoopBodyMode::BareExpr {
         expr: bare_eid,
-        site: BareEvalSite::PostTheta,
+        site: site @ (BareEvalSite::PostTheta | BareEvalSite::PerStepStateOnly),
     } = mode
     else {
         return Ok(KLoopMode {
@@ -76,7 +78,10 @@ pub(crate) fn build_kloop_mode(
     };
     let mark = ctx.sym_undo.len();
     let rmark = ctx.gen_state.rebind_undo.len();
-    bind_kloop_gen_vars(ctx, plan, loop_defs, &params);
+    bind_kloop_primed_vars(ctx, loop_defs, &params);
+    if matches!(site, BareEvalSite::PerStepStateOnly) {
+        bind_kloop_gen_vars(ctx, plan, loop_defs, &params);
+    }
     let body = ctx.lower_expr_iter(bare_eid);
     ctx.gen_state.rollback_rebinds(rmark);
     ctx.rollback_scope(mark);
@@ -145,8 +150,10 @@ pub(crate) fn build_kloop_value(
         LoopBodyMode::BareExpr { site, .. } => match bare_sym {
             Some(s) => kvar(s, span, ctx),
             None => {
-                if matches!(site, BareEvalSite::PostTheta)
-                    && let Some(fn_sym) = kmode.exit_bare_fn
+                if matches!(
+                    site,
+                    BareEvalSite::PostTheta | BareEvalSite::PerStepStateOnly
+                ) && let Some(fn_sym) = kmode.exit_bare_fn
                 {
                     return call_kexit_bare(ctx, fn_sym, gv_syms, span);
                 }
@@ -176,8 +183,11 @@ fn build_kloop_record(
     let mut fields: Vec<(SymId, TermId)> =
         Vec::with_capacity(plan.gen_vars.len() + plan.step_locals.len());
     for (i, gv) in plan.gen_vars.iter().enumerate() {
-        if !gv.local {
+        if gv.expose_base {
             fields.push((gv.name, kvar(gv_syms[i], span, ctx)));
+        }
+        if let Some(psym) = gv.expose_primed {
+            fields.push((psym, kvar(gv_syms[i], span, ctx)));
         }
     }
     for (slot, sl) in plan.step_locals.iter().enumerate() {
@@ -224,16 +234,7 @@ pub(crate) fn eval_kloop_effects_and_bare(
 ) -> Result<Option<SymId>, ElabError> {
     let pmark = ctx.sym_undo.len();
     let prmark = ctx.gen_state.rebind_undo.len();
-    for (upd, &ngs) in parsed
-        .primed_updates
-        .iter()
-        .filter_map(|u| next_gv_syms.get(u.gv_idx).map(|s| (u, s)))
-    {
-        ctx.bind_scope(upd.primed_sym, ngs);
-        if let Some(&pdef) = ctx.binder_defs.get(&(upd.primed_sym, upd.span)) {
-            ctx.gen_state.rebind_def(pdef, ngs);
-        }
-    }
+    bind_kloop_primed_vars(ctx, loop_defs, next_gv_syms);
     let res = eval_kloop_effects_and_bare_inner(
         ctx,
         plan,
@@ -280,9 +281,9 @@ fn eval_kloop_effects_and_bare_inner(
     match kmode.mode {
         LoopBodyMode::BareExpr {
             expr,
-            site: BareEvalSite::PerStepPostCommit,
+            site: BareEvalSite::PerStepInStep | BareEvalSite::PerStepStateOnly,
         } => {
-            bind_kloop_gen_vars(ctx, plan, loop_defs, next_gv_syms);
+            let _ = (plan, loop_defs);
             let term = ctx.lower_expr_iter(expr)?;
             let bs = ctx.fresh_sym();
             let_binds.push((bs, term));
@@ -304,84 +305,25 @@ fn eval_kloop_effects_and_bare_inner(
     }
 }
 
-/// Appends `next_t = t + 1` and `next_frames = frames.set(t, frame_rec)` onto
-/// `let_binds` and returns `(next_t_sym, next_fr_sym, done_rec)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "step frame binder threads ctx, plan, kmode, step/state syms, bare sym, atoms, binds, and span"
-)]
-pub(crate) fn append_kloop_step_frame(
-    ctx: &mut KernelLowerer<'_>,
-    plan: &GenLoopPlan,
-    kmode: KLoopMode,
-    step_syms: (SymId, SymId, &[SymId], &[SymId]),
-    bare_sym: Option<SymId>,
-    atoms: (SymId, SymId),
-    let_binds: &mut Vec<(SymId, TermId)>,
-    span: Span,
-) -> (SymId, SymId, TermId) {
-    let (t_sym, fr_sym, next_gv_syms, sl_syms) = step_syms;
-    let (oob_atom, skipped_atom) = atoms;
-    let next_t_sym = ctx.fresh_sym();
-    let t_plus_1 = kprim(
-        zed_kernel::Prim::Add,
-        vec![kvar(t_sym, span, ctx), kint(1, span, ctx)],
-        span,
-        ctx,
-    );
-    let_binds.push((next_t_sym, t_plus_1));
-    let src = KStepLocalsSource::AllComputed(sl_syms);
-    let frame_rec = build_kloop_value(
-        ctx,
-        plan,
-        kmode,
-        next_gv_syms,
-        src,
-        bare_sym,
-        oob_atom,
-        skipped_atom,
-        span,
-    );
-    let next_fr_sym = ctx.fresh_sym();
-    let fr_ins = kprim(
-        zed_kernel::Prim::MapSet,
-        vec![kvar(fr_sym, span, ctx), kvar(t_sym, span, ctx), frame_rec],
-        span,
-        ctx,
-    );
-    let_binds.push((next_fr_sym, fr_ins));
-    let done_rec = build_kloop_value(
-        ctx,
-        plan,
-        kmode,
-        next_gv_syms,
-        src,
-        bare_sym,
-        oob_atom,
-        skipped_atom,
-        span,
-    );
-    (next_t_sym, next_fr_sym, done_rec)
-}
-
 /// Depth-aware taint context used by
 /// [`crate::elab::lower_gen::finish_ops::classify_bare_eval_site`] to decide
 /// whether a Form 1/3 bare expression depends on per-step loop state.
 pub(crate) struct BareSiteCtx<'a> {
     ast: &'a AstArena,
     resolved: &'a ResolvedUnit,
-    interner: &'a Interner,
     plan: &'a GenLoopPlan,
     loop_span: Span,
     step_defs: FastHashSet<DefId>,
     step_names: FastHashSet<SymId>,
+    gen_defs: FastHashSet<DefId>,
+    gen_names: FastHashSet<SymId>,
 }
 
 impl<'a> BareSiteCtx<'a> {
     pub(crate) fn new(
         ast: &'a AstArena,
         resolved: &'a ResolvedUnit,
-        interner: &'a Interner,
+        _interner: &'a Interner,
         binder_defs: &FastHashMap<(SymId, Span), DefId>,
         plan: &'a GenLoopPlan,
         parsed: &ParsedLoopBody,
@@ -389,6 +331,8 @@ impl<'a> BareSiteCtx<'a> {
     ) -> Self {
         let mut step_defs: FastHashSet<DefId> = FastHashSet::default();
         let mut step_names: FastHashSet<SymId> = FastHashSet::default();
+        let mut gen_defs: FastHashSet<DefId> = FastHashSet::default();
+        let mut gen_names: FastHashSet<SymId> = FastHashSet::default();
         if let Some(sv) = plan.step_var {
             step_names.insert(sv);
             if let Some(&d) = binder_defs.get(&(sv, loop_span)) {
@@ -403,73 +347,100 @@ impl<'a> BareSiteCtx<'a> {
                 step_defs.insert(d);
             }
         }
+        for (idx, gv) in plan.gen_vars.iter().enumerate() {
+            gen_names.insert(gv.name);
+            if let Some(span) = parsed.init_span_by_gv.get(idx).copied().flatten()
+                && let Some(&d) = binder_defs.get(&(gv.name, span))
+            {
+                gen_defs.insert(d);
+            }
+        }
         Self {
             ast,
             resolved,
-            interner,
             plan,
             loop_span,
             step_defs,
             step_names,
+            gen_defs,
+            gen_names,
         }
     }
 
-    fn res_taints(&self, res: Option<&Resolution>) -> bool {
+    fn res_taints(&self, res: Option<&Resolution>) -> (bool, bool) {
         let Some(Resolution::Single(d)) = res else {
-            return false;
+            return (false, false);
         };
         if self.step_defs.contains(d) {
-            return true;
+            return (true, false);
         }
-        self.plan.loop_name.is_some_and(|lname| {
+        if self.gen_defs.contains(d) {
+            return (false, true);
+        }
+        let is_loop_self = self.plan.loop_name.is_some_and(|lname| {
             self.resolved.def(*d).is_some_and(|info| {
                 info.name == lname
                     && info.span.file == self.loop_span.file
                     && info.span.start <= self.loop_span.start
                     && info.span.end >= self.loop_span.end
             })
-        })
+        });
+        (is_loop_self, false)
     }
 
-    fn sym_taints(&self, sym: SymId, res: Option<&Resolution>, loop_d: u32) -> bool {
-        if self.res_taints(res) {
-            return true;
+    fn sym_taints(&self, sym: SymId, res: Option<&Resolution>, loop_d: u32) -> (bool, bool) {
+        let (st, ug) = self.res_taints(res);
+        if st || ug {
+            return (st, ug);
         }
-        loop_d == 0
-            && (primed_base_name(self.interner, sym).is_some()
-                || (res.is_none()
-                    && (Some(sym) == self.plan.loop_name || self.step_names.contains(&sym))))
+        if loop_d == 0 && res.is_none() {
+            let step = Some(sym) == self.plan.loop_name || self.step_names.contains(&sym);
+            let is_gen = self.gen_names.contains(&sym);
+            return (step, is_gen);
+        }
+        (false, false)
     }
 
-    fn call_puns_taint(&self, eid: ExprId, args: &[CallArg], loop_d: u32) -> bool {
-        args.iter().enumerate().any(|(idx, a)| {
-            a.value.is_none()
-                && a.label.is_some_and(|lbl| {
-                    self.sym_taints(lbl, self.resolved.call_arg_pun_resolution(eid, idx), loop_d)
-                })
-        })
+    fn call_puns_taint(&self, eid: ExprId, args: &[CallArg], loop_d: u32) -> (bool, bool) {
+        let mut acc = (false, false);
+        for (idx, a) in args.iter().enumerate() {
+            if a.value.is_none()
+                && let Some(lbl) = a.label
+            {
+                let t =
+                    self.sym_taints(lbl, self.resolved.call_arg_pun_resolution(eid, idx), loop_d);
+                acc = (acc.0 || t.0, acc.1 || t.1);
+            }
+        }
+        acc
     }
 
-    fn record_puns_taint(&self, eid: ExprId, fields: &[RecordField], loop_d: u32) -> bool {
-        fields.iter().enumerate().any(|(idx, rf)| {
-            rf.value.is_none()
-                && self.sym_taints(
+    fn record_puns_taint(&self, eid: ExprId, fields: &[RecordField], loop_d: u32) -> (bool, bool) {
+        let mut acc = (false, false);
+        for (idx, rf) in fields.iter().enumerate() {
+            if rf.value.is_none() {
+                let t = self.sym_taints(
                     rf.name,
                     self.resolved.record_field_pun_resolution(eid, idx),
                     loop_d,
-                )
-        })
+                );
+                acc = (acc.0 || t.0, acc.1 || t.1);
+            }
+        }
+        acc
     }
 
-    pub(crate) fn node_taints(&self, eid: ExprId, loop_d: u32) -> bool {
+    pub(crate) fn node_taints_split(&self, eid: ExprId, loop_d: u32) -> (bool, bool) {
         let res = self.resolved.expr_resolution(eid);
-        if self.res_taints(res) {
-            return true;
+        let base = self.res_taints(res);
+        if base.0 {
+            return base;
         }
-        match self.ast.expr(eid) {
+        let extra = match self.ast.expr(eid) {
             Some(Expr::Name(sym)) => self.sym_taints(*sym, res, loop_d),
             Some(Expr::MutMethodCall { args, .. }) => {
-                loop_d == 0 || self.call_puns_taint(eid, args, loop_d)
+                let p = self.call_puns_taint(eid, args, loop_d);
+                (loop_d == 0 || p.0, p.1)
             }
             Some(
                 Expr::Call { args, .. }
@@ -477,7 +448,8 @@ impl<'a> BareSiteCtx<'a> {
                 | Expr::WithFacet { args, .. },
             ) => self.call_puns_taint(eid, args, loop_d),
             Some(Expr::Record(fields)) => self.record_puns_taint(eid, fields, loop_d),
-            _ => false,
-        }
+            _ => (false, false),
+        };
+        (base.0 || extra.0, base.1 || extra.1)
     }
 }

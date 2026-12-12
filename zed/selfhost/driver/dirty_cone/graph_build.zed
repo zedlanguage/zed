@@ -153,13 +153,13 @@ local sort_edges_key(xs: [ConeEdgeSpec], by_src: bool) -> [ConeEdgeSpec] {
               j' = j + 1;
             };
           };
-          out
+          out'
         };
         lo' = hi;
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }
@@ -267,13 +267,13 @@ sort_ddg_ranks(xs: [ValueDdgRank]) -> [ValueDdgRank] {
               j' = j + 1;
             };
           };
-          out
+          out'
         };
         lo' = hi;
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }

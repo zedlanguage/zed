@@ -148,7 +148,7 @@ verify_ctrl_eq_zip(
   initial r: ShareCheck = #ok;
   while k < xs.len && k < ys.len && verify_is_ok(r);
   r' = verify_require_ctrl_eq(c, nid, rid, get_int(xs, k, -1), get_int(ys, k, -1));
-  r
+  r'
 };
 
 /// Runs [verify_require_ctrl_eq] on `x, ys[k]` for every `k`.
@@ -175,7 +175,7 @@ verify_ctrl_eq_each(
   initial r: ShareCheck = #ok;
   while k < ys.len && verify_is_ok(r);
   r' = verify_require_ctrl_eq(c, nid, rid, x, get_int(ys, k, -1));
-  r
+  r'
 };
 
 /// Requires every value of [vals] to be shared.
@@ -202,7 +202,7 @@ verify_shared_each(
   initial r: ShareCheck = #ok;
   while k < vals.len && verify_is_ok(r);
   r' = verify_require_shared(c, rid, #some(nid), get_int(vals, k, -1), reason);
-  r
+  r'
 };
 
 /// Returns `xs[k..]`, or an empty array when [k] is past the end.

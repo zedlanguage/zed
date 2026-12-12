@@ -85,7 +85,7 @@ local push_rev_evals(elems: [ProofExpr], tasks: [EvalTask]) -> [EvalTask] = loop
   rev = elems.len - 1 - i;
   e = elems[rev] else #outOfBounds -> expr_bool(false);
   acc' = acc.push(#eval(e));
-  acc
+  acc'
 };
 
 /// Dispatches one expression node during [eval_expr] mirroring `dispatch_eval`.

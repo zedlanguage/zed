@@ -77,7 +77,7 @@ replay_failure_bubbling(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> Batch
     while i < matched.len;
     nid = matched[i] else #outOfBounds -> -1;
     st' = if replay_batch_can_fire_one(st.batch, nid) then try_bubble_failure_one(st, idx, nid) else st;
-    st
+    st'
   }
 }
 
@@ -103,7 +103,7 @@ local find_first_fail_operand(m: ZirModule, idx: ReplayIndex, b: ReplayBatch, in
     #some(sym) -> #some(FailOperand(idx: i, val: rv, sym:)),
     #none -> found,
   };
-  found
+  found'
 };
 
 /// Checks that every sibling operand other than [fail] is pure non-atom or an identical bare failure atom.
@@ -133,7 +133,7 @@ local siblings_safe_for_bubbling(
     rv = replay_batch_resolve(b, v);
     ok' = value_non_atom_pure(m, idx, rv) || fail_is_bare && is_bare_const_atom(m, idx, rv, fail.sym);
   };
-  ok
+  ok'
 };
 
 /// Attempts Law 16 failure bubbling on a single matched node [nid].
@@ -208,7 +208,7 @@ replay_else_recovery(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchMod
       },
       #none -> acc,
     };
-    acc
+    acc'
   };
   empty_cand = ElseCandidate(rid: -1, nid: -1, body: -1, arms: IdSpan(start: 0, len: 0), default_arm: #none);
   loop i {
@@ -216,7 +216,7 @@ replay_else_recovery(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchMod
     while i < cands.len;
     cand = cands[i] else #outOfBounds -> empty_cand;
     st' = if replay_batch_can_fire_one(st.batch, cand.nid) then try_else_recovery_one(st, idx, cand) else st;
-    st
+    st'
   }
 }
 
@@ -240,7 +240,7 @@ local find_else_handler(m: ZirModule, arms: IdSpan, default_arm: OptRegionId, sy
     if a.atom.raw == sym.raw {
       h' = #some(a.handler);
     };
-    h
+    h'
   };
   match found {
     #some(hr) -> #some(hr),
@@ -307,7 +307,7 @@ local finish_else_elim(st: BatchModOut, nid: int, outputs: [int], repls: [int]) 
     ov = outputs[j] else #outOfBounds -> -1;
     nv = repls[j] else #outOfBounds -> -1;
     bb' = replay_batch_substitute(bb, ov, nv);
-    bb
+    bb'
   };
   b2 = replay_batch_mark_covered(replay_batch_mark_dead(b1, nid), nid);
   st with { batch = b2 }

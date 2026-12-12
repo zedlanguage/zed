@@ -7,6 +7,7 @@
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
+use zed_span::Span;
 use zed_syntax::ast::{AstArena, CallArg, DisplayExpr, Expr, ExprId, StmtId, StringPart};
 
 use super::collect::{CollectCtx, LoopFrame, Work};
@@ -38,6 +39,7 @@ pub(super) fn step_expr(
             let mut frame = LoopFrame {
                 binding_sym: (bsym != SymId(u32::MAX)).then_some(bsym),
                 binding_def: bdef,
+                loop_span: ctx.inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic),
                 vars: FastHashMap::default(),
             };
             prebind_loop_initials(ctx, *body, depth, &mut frame);

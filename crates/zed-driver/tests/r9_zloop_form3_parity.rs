@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use zed_check::gen_check::checkpoint::E_GEN_BREAK_CHECKPOINT_CYCLE;
 use zed_check::{CheckConfig, check_module_source_with_config, elaborate_unit_checked};
 use zed_codegen::{
     AotConfig, AotOutputMode, AtomTable, COMPILER_SYMBOL_DENYLIST, LinkConfig, OptLevel,
@@ -219,14 +220,14 @@ sum_evens(n: int) -> int = loop i {
     if i mod 2 == 0 {
         acc' = acc + i;
     };
-    acc
+    acc'
 };
 
 popcount_loop8(x: int[0..=255]) -> int = loop i {
     initial acc = 0;
     while i < 8;
     acc' = acc + bitAnd(shr(x, i), 1);
-    acc
+    acc'
 };
 
 sum_positive(xs: [int]) -> int = loop i {
@@ -234,7 +235,7 @@ sum_positive(xs: [int]) -> int = loop i {
     while i < xs.len();
     v = xs[i] else #outOfBounds -> 0;
     acc' = if v > 0 { acc + v } else { acc };
-    acc
+    acc'
 };
 
 main() -> int {
@@ -322,7 +323,7 @@ compound_outer(n: int, bias: int) -> int = loop i {
     while i < n;
     acc' = acc + i + 1;
     cnt' = cnt + 1;
-    finalize(acc, cnt) + bias
+    finalize(acc', cnt') + bias
 };
 
 zero_gv_const(n: int) -> int = loop i {
@@ -338,7 +339,7 @@ break_post_theta(limit: int, stop_at: int) -> int {
             break;
         };
         acc' = acc + i + 1;
-        acc
+        acc'
     };
     f0 = r::frames[0] else #notFound -> 0;
     f2 = r::frames[2] else #notFound -> 0;
@@ -353,7 +354,7 @@ bounded_break_frames() -> int {
             break;
         };
         acc' = acc + 2;
-        acc
+        acc'
     };
     recent = r::frames with bound(2);
     f3 = recent[3];
@@ -383,7 +384,7 @@ until_only_fixpoint() -> int = loop {
     initial x = 1;
     x' = if x < 5 { x + 1 } else { x };
     until x' == x;
-    x
+    x'
 };
 
 maybe_lt(i: int, n: int, fail_at: int) -> bool | #stop =
@@ -393,7 +394,7 @@ fallible_no_frames(n: int, fail_at: int) -> int | #stop = loop i {
     initial acc = 5;
     while maybe_lt(i, n, fail_at);
     acc' = acc + 3;
-    acc
+    acc'
 };
 
 fallible_with_frames(n: int, fail_at: int) -> int | #stop {
@@ -402,7 +403,7 @@ fallible_with_frames(n: int, fail_at: int) -> int | #stop {
         while maybe_lt(i, n, fail_at);
         if i == 3 { break; };
         acc' = acc + 4;
-        acc
+        acc'
     };
     f1 = r::frames[1] else #notFound -> 0;
     r + f1
@@ -436,7 +437,7 @@ step_sum(xs: [int]) -> int = loop i {
     } else {
         0
     };
-    acc + bonus
+    acc' + bonus
 };
 
 step_sum_or_oob(xs: [int]) -> int | #outOfBounds = loop i {
@@ -449,7 +450,7 @@ step_sum_or_oob(xs: [int]) -> int | #outOfBounds = loop i {
     } else {
         0
     };
-    acc + bonus
+    acc' + bonus
 };
 
 idx_and_frames() -> int {
@@ -457,7 +458,7 @@ idx_and_frames() -> int {
         initial acc = 0;
         while i < 3;
         acc' = acc + i + 1;
-        acc * 10 + i
+        acc' * 10 + i
     };
     f0 = r::frames[0] else #outOfBounds -> 0;
     f1 = r::frames[1] else #outOfBounds -> 0;
@@ -487,7 +488,7 @@ per_step_break_and_until() -> int {
         while i < 5;
         if i == 2 { break; };
         acc' = acc + 3;
-        acc + i
+        acc' + i
     };
     b_val = rb else #skippedByBreak -> 77 else #outOfBounds -> 0;
     bf1 = rb::frames[1] else #outOfBounds -> 0;
@@ -495,7 +496,7 @@ per_step_break_and_until() -> int {
         initial acc = 1;
         acc' = if acc < 4 { acc + 1 } else { acc };
         until acc' == acc;
-        acc * 10 + i
+        acc' * 10 + i
     };
     b_val + bf1 + ru
 }
@@ -505,13 +506,13 @@ heap_post_theta_and_per_step() -> int {
         initial out = [1];
         while i < 3;
         out' = out.push(i + 2);
-        out
+        out'
     };
     ys_len = loop i {
         initial buf = [10];
         while i < 2;
         buf' = buf.push(i + 20);
-        buf.len() + i
+        buf'.len() + i
     };
     xs.len() * 10 + ys_len
 }
@@ -639,28 +640,28 @@ nested_loop_bare(n: int) -> int = loop i {
     initial acc = 10;
     while i < n;
     acc' = acc + 1;
-    loop j { initial s = acc; while j < 2; s' = s + 1; until s' >= 12; s }
+    loop j { initial s = acc'; while j < 2; s' = s + 1; until s' >= 12; s' }
 };
 nested_fn_and_lambda_ret(n: int) -> int = loop i {
     initial acc = 4;
     while i < n;
     acc' = acc + 3;
     {
-        helper(x: int) -> int { return x + acc; }
-        lam = (y: int) -> { return y + acc; };
+        helper(x: int) -> int { return x + acc'; }
+        lam = (y: int) -> { return y + acc'; };
         helper(1) + lam(2)
     }
 };
 punned_post_theta_and_per_step(n: int) -> int {
-    a = loop i { initial acc = 5; while i < n; acc' = acc + 2; { acc: }.acc };
-    b = loop i { initial acc = 1; while i < 3; acc' = acc + 2; add1(i:) + { i: }.i + acc };
+    a = loop i { initial acc = 5; while i < n; acc' = acc + 2; { acc: acc' }.acc };
+    b = loop i { initial acc = 1; while i < 3; acc' = acc + 2; add1(i:) + { i: }.i + acc' };
     a * 100 + b
 }
 nested_loop_capturing_step_var() -> int = loop i {
     initial acc = 1;
     while i < 3;
     acc' = acc + 1;
-    loop j { initial s = acc; while j < 2; s' = s + i; s }
+    loop j { initial s = acc'; while j < 2; s' = s + i; s' }
 };
 main() -> int {
     nested_loop_bare(0) + nested_loop_bare(3)
@@ -671,5 +672,263 @@ main() -> int {
 "#;
     // 12 + 14 + 11 + 23 + 512 + 912 + 8 = 1492
     let _ = assert_four_way_dot("bare_site_nesting_and_puns", src, "int:1492")?;
+    Ok(())
+}
+
+#[test]
+fn t07_primed_unification_penultimate_dag_break_and_form2_dot_primed_parity() -> TestRes {
+    let src = r#"
+// 1. Bare `acc` ALWAYS reads the pre-update value of step `i` -> returns PENULTIMATE value!
+sum_penultimate(xs: [int]) -> int = loop i {
+    initial acc = 0;
+    while i < xs.len();
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+    acc
+};
+
+// 2. Trailing `acc'` returns the FINAL updated value (0-step returns sentinel 0).
+sum_final(xs: [int]) -> int = loop i {
+    initial acc = 0;
+    while i < xs.len();
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+    acc'
+};
+
+// 3. Returning `(acc, acc')` returns `(penultimate, final)` on N >= 1 and `(0, 0)` on N = 0!
+sum_pair(xs: [int]) -> (int, int) = loop i {
+    initial acc = 0;
+    while i < xs.len();
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+    (acc, acc')
+};
+
+// 4. Form 2 dot-exposed `.acc'` exposes field `.acc'` directly.
+sum_form2_dot_primed(xs: [int]) -> int = loop i {
+    initial acc = 0;
+    while i < xs.len();
+    v = xs[i] else #outOfBounds -> 0;
+    .acc' = acc + v;
+}.acc';
+
+// 5. Intra-step DAG scheduling: forward step-local & chained primed reads (`b' = a' * 2; a' = a + 1;`).
+dag_primed_reads(n: int) -> int {
+    r = loop i {
+        initial .a = 0;
+        initial .b = 0;
+        while i < n;
+        .doubled = a' * 2;
+        b' = a' * 2 + 1;
+        a' = a + 1;
+    };
+    d = r.doubled else #outOfBounds -> 0;
+    r.a * 100 + r.b * 10 + d
+}
+
+// 6. Primed read inside `break;` guard with atomic rollback (preserves pre-break committed value!).
+break_on_primed_rollback(xs: [int], limit: int) -> int = loop i {
+    initial acc = 0;
+    while i < xs.len();
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+    if acc' > limit {
+        break;
+    };
+    acc'
+};
+
+// 7. Conditional primed update read by downstream step-local & string interpolation `${acc'}`.
+cond_primed_and_interp(xs: [int]) -> int = loop i {
+    initial acc = 0;
+    while i < xs.len();
+    v = xs[i] else #outOfBounds -> 0;
+    if v > 2 {
+        acc' = acc + v;
+    };
+    tag = "v=${acc'}";
+    acc' + tag.len()
+};
+
+// 8. Nested loop assigned to primed update (`acc' = loop j { ... }`), bare `break;`,
+//    and record/call field punning `{ acc: }` / `pick(acc:)`.
+pick(acc: int) -> int = acc;
+nested_primed_loop_and_puns() -> int {
+    nested = loop i {
+        initial acc = 0;
+        while i < 2;
+        acc' = loop j {
+            initial s = acc;
+            while j < 3;
+            s' = s + 1;
+            s'
+        };
+        acc'
+    };
+    bare_brk = loop i {
+        initial acc = 5;
+        while i < 4;
+        break;
+        acc' = acc + 1;
+        acc'
+    };
+    p_rec = loop i {
+        initial acc = 1;
+        while i < 2;
+        acc' = acc + 2;
+        { acc: }
+    };
+    p_call = loop i {
+        initial acc = 2;
+        while i < 2;
+        acc' = acc + 3;
+        pick(acc:)
+    };
+    stmt_brk = loop i {
+        initial acc = 0;
+        while i < 5;
+        if i == 2 {
+            tmp = acc + 1;
+            _ = tmp;
+            break;
+        };
+        acc' = acc + i + 1;
+        acc'
+    };
+    nested + bare_brk + p_rec.acc + p_call + stmt_brk
+}
+
+main() -> int {
+    // sum_penultimate: [1,2,3,4] -> 6, [5] -> 0, [] -> 0
+    p4 = sum_penultimate([1, 2, 3, 4]);
+    p1 = sum_penultimate([5]);
+    p0 = sum_penultimate([]);
+    // sum_final: [1,2,3,4] -> 10, [5] -> 5, [] -> 0
+    f4 = sum_final([1, 2, 3, 4]);
+    f1 = sum_final([5]);
+    f0 = sum_final([]);
+    // sum_pair: [1,2,3,4] -> (6, 10), [5] -> (0, 5), [] -> (0, 0)
+    (pa4, pb4) = sum_pair([1, 2, 3, 4]);
+    (pa1, pb1) = sum_pair([5]);
+    (pa0, pb0) = sum_pair([]);
+    // Form 2 .acc': [1,2,3,4] -> 10, [] -> 0
+    d4 = sum_form2_dot_primed([1, 2, 3, 4]);
+    d0 = sum_form2_dot_primed([]);
+    // dag_primed_reads(3): step 2 has a'=3, b'=7, doubled=6 -> 300 + 70 + 6 = 376
+    dg = dag_primed_reads(3);
+    // break_on_primed_rollback([1,2,3,4], 6): breaks on step 3 (acc'=10 > 6), rolls back to 6!
+    bk = break_on_primed_rollback([1, 2, 3, 4], 6);
+    // cond_primed_and_interp([1, 3, 4]): final acc'=7, tag="v=7" (len 3) -> 10
+    ci = cond_primed_and_interp([1, 3, 4]) else #outOfBounds -> 0;
+    // nested_primed_loop_and_puns(): nested=6, bare_brk=5, p_rec.acc=3, p_call=5, stmt_brk=3 -> 22
+    np = nested_primed_loop_and_puns();
+    p4 * 10000 + (p1 + p0 + f0 + pa0 + pb0 + d0) * 1000
+        + f4 * 100 + f1 * 10
+        + pa4 + pb4 + pa1 + pb1 + d4 + dg + bk + ci + np
+}
+"#;
+    // p4*10000 = 60000, zeros=0, f4*100 = 1000, f1*10 = 50
+    // pa4+pb4+pa1+pb1+d4+dg+bk+ci+np = 6 + 10 + 0 + 5 + 10 + 376 + 6 + 10 + 22 = 445
+    // total = 61495
+    let _ = assert_four_way_dot("primed_unification_all_cases", src, "int:61495")?;
+
+    // 9. Cover live `stdout <- "${acc'}\n"` + legacy `stdout <- acc'`, multi-var break-after-primed,
+    //    and Legacy/for/nested primed-loop resolver paths.
+    {
+        let mut bi = Interner::new();
+        let (p_io, r_io, t_io) = check_module_source_with_config(
+            FileId(0),
+            concat!(
+                "main() -> int {\n",
+                "    s1 = loop i { initial acc = 0; while i < 2; acc' = acc + 1; stdout <- acc'; stdout <- \"${acc'}\\n\"; acc' };\n",
+                "    s2 = loop i { initial a = 0; initial b = 0; while i < 5; a' = a + 1; if a' == 3 { break; }; b' = b + a'; a' + b' };\n",
+                "    s1 + s2\n",
+                "}\n",
+            ),
+            &mut bi,
+            CheckConfig::DOT_ASSIGN,
+        );
+        assert!(
+            p_io.errors.is_empty() && !t_io.has_errors(),
+            "{:?}",
+            t_io.diags
+        );
+        let _ = zed_check::elaborate_unit_checked(&p_io.arena, &p_io.top_decls, &r_io, &t_io, &bi)?;
+        for (mode, src_res) in [
+            (
+                CheckConfig::LEGACY_BLOCKS,
+                "main() -> int { local r = loop i { initial acc = 0; while i < 2; acc' = loop j { initial k = 0; while j < 2; k' = k + 1; }; }; r.acc }\n",
+            ),
+            (
+                CheckConfig::LEGACY_BLOCKS,
+                "main() -> int { local r = loop i { initial a = 0; while i < 2; local inner = loop j { while j < 1; a' = a + 1; }; a' = a + 1; }; r.a }\n",
+            ),
+            (
+                CheckConfig::DOT_ASSIGN,
+                "main() -> int { xs = [1, 2]; out = for x in xs { tmp' = loop j { initial k = 0; while j < 1; k' = k + x; k' }; tmp' }; out[0] else #outOfBounds -> 0 }\n",
+            ),
+            (
+                CheckConfig::DOT_ASSIGN,
+                "main() -> int { top' = loop j { initial k = 0; while j < 1; k' = k + 1; k' }; top' }\n",
+            ),
+        ] {
+            let mut li = Interner::new();
+            let (p_leg, _r_leg, _t_leg) =
+                check_module_source_with_config(FileId(0), src_res, &mut li, mode);
+            assert!(p_leg.errors.is_empty(), "{:?}", p_leg.errors);
+        }
+    }
+
+    // 8. Negative compile-time controls: `while x'` -> E_GEN_PRIMED_READ; cycles -> E_GEN_BREAK_CHECKPOINT_CYCLE.
+    for (label, bad_src, expected_code) in [
+        (
+            "while_primed",
+            "f() -> int = loop i { initial x = 0; while x' < 3; x' = x + 1; x' };",
+            zed_check::E_GEN_PRIMED_READ,
+        ),
+        (
+            "mutual_primed_cycle",
+            "f() -> int = loop i { initial a = 0; initial b = 0; while i < 3; a' = b' + 1; b' = a' + 1; a' };",
+            E_GEN_BREAK_CHECKPOINT_CYCLE,
+        ),
+        (
+            "self_primed_cycle",
+            "f() -> int = loop i { initial a = 0; while i < 3; a' = a' + 1; a' };",
+            E_GEN_BREAK_CHECKPOINT_CYCLE,
+        ),
+        (
+            "local_primed_cycle",
+            "f() -> int = loop i { initial a = 0; while i < 3; y = a' + 1; a' = y + 1; a' };",
+            E_GEN_BREAK_CHECKPOINT_CYCLE,
+        ),
+        (
+            "cond_primed_cycle",
+            "f() -> int = loop i { initial a = 0; while i < 3; flag = a' > 0; if flag { a' = 1; }; a' };",
+            E_GEN_BREAK_CHECKPOINT_CYCLE,
+        ),
+    ] {
+        let mut interner = Interner::new();
+        let (parsed, _, typed) = check_module_source_with_config(
+            FileId(0),
+            bad_src,
+            &mut interner,
+            CheckConfig::DOT_ASSIGN,
+        );
+        assert!(
+            parsed.errors.is_empty(),
+            "[{label}] parse: {:?}",
+            parsed.errors
+        );
+        assert!(
+            typed
+                .diags
+                .as_slice()
+                .iter()
+                .any(|d| d.code == expected_code),
+            "[{label}] expected `{expected_code}`, got: {:?}",
+            typed.diags
+        );
+    }
     Ok(())
 }

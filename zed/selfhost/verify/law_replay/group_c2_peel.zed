@@ -107,7 +107,7 @@ replay_gen_unfolding_peel_impl(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -
     while i < cands.len;
     (rid, nid) = cands[i] else #outOfBounds -> (-1, -1);
     st' = if replay_batch_can_fire_one(st.batch, nid) then try_peel_gen_one(st, idx, rid, nid) else st;
-    st
+    st'
   }
 }
 
@@ -339,7 +339,7 @@ local peel_literal_seq(st: BatchModOut, idx: ReplayIndex, site: EmitSite, coll_n
       while i + 1 < elems.len;
       v = elems[i + 1] else #outOfBounds -> -1;
       acc' = acc.push(replay_batch_resolve(st.batch, v));
-      acc
+      acc'
     };
     coll_fact = fact_at(m, out0(m, coll_nid));
     e_rest = replay_batch_emit_prim(st.batch, m, site, op, rest, coll_fact);

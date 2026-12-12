@@ -104,7 +104,7 @@ local record_val_tokens(
     #val(v) -> lin_ctx_record_poly_viol(c, pv, v, reason),
     #rootPort(_) -> pv,
   };
-  pv
+  pv'
 };
 
 /// Checks linear token use across a `#theta` loop node, mirroring `check_theta_lin`. The body runs an unknown
@@ -174,7 +174,7 @@ local first_unit_input(c: LinCtx, idxs: [int], ins: [ValueId]) -> #some(ValueId)
     while found < 0 && i < idxs.len;
     fv = get_int(ins, get_int(idxs, i, -1), -1);
     found' = if fv >= 0 && is_root_unit_const(c.m, fv) then fv else -1;
-    found
+    found'
   };
   if hit >= 0 { #some(hit) } else { #none }
 }
@@ -206,7 +206,7 @@ local record_unit_params(
   if fv >= 0 && bp >= 0 && is_root_unit_const(c.m, fv) {
     pv' = lin_ctx_record_poly_viol(c, pv, bp, MSG_BAD_IN);
   };
-  pv
+  pv'
 };
 
 /// Checks linear token use across an `#elseHandle` node, mirroring `check_else_lin`. The body and the arms
@@ -247,7 +247,7 @@ check_else_lin(
         initial hs: [RegionId] = [];
         while ai < arm_list.len;
         hs' = hs.push((arm_list[ai] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1)).handler);
-        hs
+        hs'
       };
       all = match default_arm { #some(d) -> handlers.push(d), #none -> handlers };
       match else_arm_union(c, st1 with { pv = pv1 }, all, fwd) {
@@ -302,7 +302,7 @@ local else_arm_union(c: LinCtx, st: LinState, handlers: [RegionId], fwd: [ValueI
         cur' = nxt;
       },
     };
-    (fu, pu, cur, err)
+    (fu', pu', cur', err')
   };
   match first_err { #some(e) -> #err(e), #none -> #ok((arms_m, p_arms_m, st_end)) }
 }
@@ -343,7 +343,7 @@ local else_merge(
     while hit < 0 && i < arm_keys.len;
     k = get_int(arm_keys, i, -1);
     hit' = if k >= 0 && body_c0.contains(k) then k else -1;
-    hit
+    hit'
   };
   if both >= 0 {
     #err(lin_ctx_err(c, linear_token_error_val(linear_token_from_key(both)), MSG_ELSE_BOTH))
@@ -357,7 +357,7 @@ local else_merge(
       if p_body_c0.contains(k) {
         ks' = ks.push(k);
       };
-      ks
+      ks'
     };
     pv1 = record_val_tokens(c, st.pv, overlap, MSG_ELSE_BOTH);
     match lin_ctx_consume_all(c, body_c0, bfix.returned_outer, MSG_ALIAS_CHILD) {
@@ -407,7 +407,7 @@ local consume_fwd_params(c: LinCtx, set0: TokenSet, idxs: [int], fwd: [ValueId])
         },
       };
     };
-    (set, err)
+    (set', err')
   };
   match first_err { #some(e) -> #err(e), #none -> #ok(set_end) }
 }
@@ -436,7 +436,7 @@ local consume_fwd_params_poly(c: LinCtx, set0: TokenSet, idxs: [int], fwd: [Valu
     set' = nxt;
     pv' = pv2;
   };
-  (set, pv)
+  (set', pv')
 };
 
 /// Checks that a `#lambda` node neither captures a linear token nor consumes outer tokens in its body,
@@ -466,7 +466,7 @@ check_lambda_lin(c: LinCtx, st: LinState, body: RegionId, param_count: int, ins:
     } else {
       pv' = lin_ctx_record_poly_viol(c, pv, cap, MSG_LAM_CAP);
     };
-    (bad, pv)
+    (bad', pv')
   };
   creg = match region_get(c.m, body) { #some(r) -> r, #none -> default_region() };
   bad_param = loop k {
@@ -474,7 +474,7 @@ check_lambda_lin(c: LinCtx, st: LinState, body: RegionId, param_count: int, ins:
     while hit < 0 && param_count + k < creg.params.len;
     p = get_int(creg.params, param_count + k, -1);
     hit' = if get_bool(c.state, p, false) then p else -1;
-    hit
+    hit'
   };
   sub = match st.sums.get(body) { #notFound -> empty_region_state_summary(), s -> s };
   if bad_cap >= 0 { #err(lin_ctx_err(c, bad_cap, MSG_LAM_CAP)) } else if bad_param >= 0 {

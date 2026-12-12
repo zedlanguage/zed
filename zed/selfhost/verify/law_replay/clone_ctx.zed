@@ -119,7 +119,7 @@ queue_child_clone(ctx: CloneCtx, src_rid: int, kind: RegionKind, outer_map: Map(
     while i < old_params.len;
     pv = old_params[i] else #outOfBounds -> -1;
     out' = out.push(remap_fact(ctx1, pv));
-    out
+    out'
   };
   cr = replay_batch_create_region(ctx1.batch, ctx1.module, kind, param_facts);
   child_map = loop i {
@@ -128,7 +128,7 @@ queue_child_clone(ctx: CloneCtx, src_rid: int, kind: RegionKind, outer_map: Map(
     op = old_params[i] else #outOfBounds -> -1;
     np = cr.params[i] else #outOfBounds -> -1;
     vm' = vm.set(op, np);
-    vm
+    vm'
   };
   next_ctx = ctx1 with {
     batch = cr.batch,
@@ -161,7 +161,7 @@ local clone_branch_span(ctx: CloneCtx, old_span: IdSpan, rkind: RegionKind, val_
     q = queue_child_clone(c, br, rkind, val_map);
     pool1 = q.ctx.module.region_pool.push(q.rid);
     c' = q.ctx with { module = q.ctx.module with { region_pool = pool1 } };
-    c
+    c'
   };
   span = IdSpan(start:, len: st.module.region_pool.len - start);
   {
@@ -208,7 +208,7 @@ local clone_else_handle_kind(
     ea = ElseArm(atom: arm.atom, handler: qh.rid);
     ap1 = qh.ctx.module.else_arm_pool.push(ea);
     c' = qh.ctx with { module = qh.ctx.module with { else_arm_pool = ap1 } };
-    c
+    c'
   };
   new_arms = IdSpan(start:, len: st.module.else_arm_pool.len - start);
   match default_arm {
@@ -298,14 +298,14 @@ clone_node(
       initial acc: [int] = [];
       while i < raw_ins.len;
       acc' = acc.push(map_or_resolve(ctx, val_map, raw_ins[i] else #outOfBounds -> -1));
-      acc
+      acc'
     };
     old_outs = node_outputs_arr(ctx.module, src_nid);
     out_facts = loop i {
       initial acc: [EdgeFact] = [];
       while i < old_outs.len;
       acc' = acc.push(remap_fact(ctx, old_outs[i] else #outOfBounds -> -1));
-      acc
+      acc'
     };
     prep = prepare_cloned_kind(ctx, src_node.kind, val_map);
     site = EmitSite(region: dst_region, anchor:, span: sp);
@@ -316,7 +316,7 @@ clone_node(
       ov = old_outs[i] else #outOfBounds -> -1;
       nv = em.outs[i] else #outOfBounds -> -1;
       vm' = vm.set(ov, nv);
-      vm
+      vm'
     };
     // Clone any attached NodeRemapInfo record onto the newly emitted NodeId.
     next_mod = match replay_index_remap_of(prep.ctx.idx, em.module, src_nid) {
@@ -369,10 +369,10 @@ drain_clone_worklist(ctx: CloneCtx) -> CloneCtx = loop {
         while i < s_reg.results.len;
         rv = s_reg.results[i] else #outOfBounds -> -1;
         acc' = acc.push(map_or_resolve(nst.c, nst.vm, rv));
-        acc
+        acc'
       };
       cur' = nst.c with { module = set_region_results(nst.c.module, item.dst_rid, d_results) };
     },
   };
-  cur
+  cur'
 };

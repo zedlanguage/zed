@@ -135,7 +135,7 @@ local stamp_inputs(pool: ReusePool, inputs: [ValueId]) -> ReusePool {
     inp = inputs[i] else #outOfBounds -> -1;
     // `set_int` leaves out-of-range ids untouched, like Rust's `get_mut`.
     tab' = set_int(tab, inp, stamp);
-    tab
+    tab'
   };
   pool with { input_stamp = stamped, cur_stamp = stamp }
 }
@@ -204,7 +204,7 @@ local pop_non_input(stack: [int], pool: ReusePool, stamp: int) -> (
     kept' = if stamped then kept.push(id) else kept;
     found' = if live && !stamped then id else -1;
     popped' = k + 1;
-    (kept, found, popped)
+    (kept', found', popped')
   };
   // Skipped ids were popped top first; pushing them back in reverse restores their order.
   base = stack.slice(0, stack.len - popped);
@@ -212,7 +212,7 @@ local pop_non_input(stack: [int], pool: ReusePool, stamp: int) -> (
     initial out = base;
     while j < kept.len;
     out' = out.push(kept[kept.len - 1 - j] else #outOfBounds -> -1);
-    out
+    out'
   };
   if found >= 0 {
     (restored, set_bool(pool.taken, found, true), #some(pool.candidates[found] else #outOfBounds -> dummy))

@@ -64,7 +64,7 @@ encode_proof_artifact_text(artifact: ZedProofArtifact) -> Utf8String {
       ++ encode_lower_hex(w.payload)
       ++ "\n";
     out' = out ++ line;
-    out
+    out'
   };
   loop i {
     initial out = with_w;
@@ -84,7 +84,7 @@ encode_proof_artifact_text(artifact: ZedProofArtifact) -> Utf8String {
       ++ s.witness_digest.to_hex
       ++ "\n";
     out' = out ++ line;
-    out
+    out'
   }
 }
 
@@ -126,7 +126,7 @@ local parse_text_header(line: Utf8String) -> #ok((int, int, int))
       if tok.byte_len > 0 {
         acc' = acc.push(tok);
       };
-      acc
+      acc'
     };
     if parts.len != 3 { #err(#textParse(1, "expected `kernel=<v> subjects=<n> witnesses=<m>`")) } else {
       p0 = parts[0] else #outOfBounds -> "";

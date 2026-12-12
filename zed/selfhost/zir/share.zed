@@ -411,7 +411,7 @@ share_plan_stats(p: SharePlan, m: ZirModule) -> ShareStats {
     if p.region_parallel[i] else #outOfBounds -> false {
       n' = n + 1;
     };
-    n
+    n'
   };
   par_funcs = loop i {
     initial n = 0;
@@ -420,7 +420,7 @@ share_plan_stats(p: SharePlan, m: ZirModule) -> ShareStats {
     if hit {
       n' = n + 1;
     };
-    n
+    n'
   };
   // Classify every module value by its RC specialization exhaustively.
   (scal, loc, shr) = loop v {
@@ -439,7 +439,7 @@ share_plan_stats(p: SharePlan, m: ZirModule) -> ShareStats {
         c_a' = c_a + 1;
       },
     };
-    (c_s, c_l, c_a)
+    (c_s', c_l', c_a')
   };
   ShareStats(
     local_heap_values: loc,

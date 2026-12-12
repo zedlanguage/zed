@@ -30,7 +30,7 @@ local spv_int_str(n: int) -> Utf8String {
       ch = from_codepoint(if d >= 0 && d < 10 then 48 + d else 48);
       cur' = cur div 10;
       out' = ch ++ out;
-      out
+      out'
     }
   }
 }
@@ -389,7 +389,7 @@ spv_bench_emit_batch_linear(n: int) -> int {
         s -> s.byte_len,
       };
       acc' = acc + b;
-      acc
+      acc'
     }
   }
 }

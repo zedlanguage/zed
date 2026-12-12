@@ -169,7 +169,7 @@ local prim_inputs_compat(b: ZirModule, a: ZirModule, bn: int, an: int) -> bool {
         },
         #none -> true,
       };
-      ok
+      ok'
     }
   }
 }
@@ -282,7 +282,7 @@ local else_handles_iso(
       ax: ElseArm = a_arms[i] else #outOfBounds -> ElseArm(atom: SymId(raw: -1), handler: -1);
       ok' = bx.atom.raw == ax.atom.raw;
       cur' = if bx.atom.raw == ax.atom.raw then iso_enqueue(cur, bx.handler, ax.handler) else cur;
-      IsoStep(ok:, st: cur)
+      IsoStep(ok: ok', st: cur')
     };
     if !arms.ok { arms } else {
       match bd {
@@ -360,7 +360,7 @@ local gammas_iso(b_brs: [int], a_brs: [int], st: IsoState) -> IsoStep = if b_brs
     initial cur = st;
     while i < b_brs.len;
     cur' = iso_enqueue(cur, get_int(b_brs, i, -1), get_int(a_brs, i, -1));
-    cur
+    cur'
   };
   IsoStep(ok: true, st: queued)
 };

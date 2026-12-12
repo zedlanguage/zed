@@ -67,7 +67,7 @@ wire_uniqueness_edges(
     while rid < m.regions.len;
     reg = m.regions[rid] else #outOfBounds -> def_empty_region();
     (stamp', seen', nu', q') = mark_duplicate_values(reg.results, stamp, seen, nu, q);
-    (stamp, seen, nu, q)
+    (stamp', seen', nu', q')
   };
   (_, _, nu_out, ed_out, q_out) = loop nid {
     initial stamp = st0;
@@ -84,7 +84,7 @@ wire_uniqueness_edges(
     (nu', ed', q') = wire_node_uniqueness(m, node.region, node.kind, ins, outs, in_modes, nu1, ed, q1);
     stamp' = stamp1;
     seen' = seen1;
-    (stamp, seen, nu, ed, q)
+    (stamp', seen', nu', ed', q')
   };
   (nu_out, ed_out, q_out)
 }
@@ -123,7 +123,7 @@ mark_duplicate_values(
         seen' = set_int(seen, v, s);
       };
     };
-    (seen, nu, q)
+    (seen', nu', q')
   };
   (s, seen_out, nu_out, q_out)
 }
@@ -249,7 +249,7 @@ local wire_prim_unique(
     if !prim_consumes_slot(op, slot) && !prim_slot_is_non_retaining_read(m, ins, op, slot) {
       (nu', q') = mark_not_unique(ins[slot] else #outOfBounds -> -1, nu, q);
     };
-    (nu, q)
+    (nu', q')
   }
 }
 
@@ -330,7 +330,7 @@ mark_atom_passthrough_reads(
       mark_passthrough_inputs(m, layouts, op, ins, nu, q)
     },
   };
-  (nu, q)
+  (nu', q')
 };
 
 /// Marks the atom-carrying non-retaining-read inputs of one primitive node (the inner loop of Rust
@@ -362,7 +362,7 @@ local mark_passthrough_inputs(
     && (is_atom_payload(layouts, inp) || value_may_be_atom(m, inp)) {
     (nu', q') = mark_not_unique(inp, nu, q);
   };
-  (nu, q)
+  (nu', q')
 };
 
 /// Returns whether the inferred layout of [v] is `#atomPayload`.

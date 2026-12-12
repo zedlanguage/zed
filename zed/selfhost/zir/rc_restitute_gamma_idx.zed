@@ -75,7 +75,7 @@ region_use_index_build(m: ZirModule, node_order: [NodeId]) -> RegionUseIndex {
           db' = bucket_push_unique_pos(db, slot, pos);
         },
       };
-      (vs, db)
+      (vs', db')
     };
     val_slot' = vs1;
     direct_buckets' = db1;
@@ -87,7 +87,7 @@ region_use_index_build(m: ZirModule, node_order: [NodeId]) -> RegionUseIndex {
       initial co = child_owner_pos;
       while k < kids.len;
       co' = co.set(get_int(kids, k, -1), pos);
-      co
+      co'
     };
   };
   empty_cu: Map(int, [int]) = Map();

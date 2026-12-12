@@ -165,14 +165,14 @@ local queue_child_clone(
     initial fs: [EdgeFact] = [];
     while i < old_params.len;
     fs' = fs.push(remap_fact(ctx_rm, get_int(old_params, i, -1)));
-    fs
+    fs'
   };
   created = edit_batch_create_region(ctx_rm.batch, ctx_rm.module, kind, param_facts);
   child_map = loop i {
     initial cm = outer_map;
     while i < old_params.len && i < created.params.len;
     cm' = cm.set(get_int(old_params, i, -1), get_int(created.params, i, -1));
-    cm
+    cm'
   };
   wl1 = ctx_rm.worklist.push(CloneWork(src_rid:, dst_rid: created.rid, vmap: child_map));
   ctx1 = CloneCtx(
@@ -216,7 +216,7 @@ local clone_region_span(
       worklist: q.ctx.worklist,
       region_map: q.ctx.region_map,
     );
-    cur
+    cur'
   };
   span_len = fin.module.region_pool.len - start;
   ClonedSpan(ctx: fin, span: IdSpan(start:, len: span_len))
@@ -259,7 +259,7 @@ local clone_else_handle_kind(
       worklist: qh.ctx.worklist,
       region_map: qh.ctx.region_map,
     );
-    cur
+    cur'
   };
   span_len = after_arms.module.else_arm_pool.len - start;
   match def_arm {
@@ -338,14 +338,14 @@ clone_single_node(
       initial acc: [int] = [];
       while i < old_ins.len;
       acc' = acc.push(clone_map_or_resolve(val_map, ctx.batch, get_int(old_ins, i, -1)));
-      acc
+      acc'
     };
     old_outs = node_outs(ctx.module, src_nid);
     out_facts = loop i {
       initial fs: [EdgeFact] = [];
       while i < old_outs.len;
       fs' = fs.push(remap_fact(ctx, get_int(old_outs, i, -1)));
-      fs
+      fs'
     };
     ck = prepare_cloned_kind(ctx, src_node.kind, val_map);
     em = edit_batch_emit_node(
@@ -362,7 +362,7 @@ clone_single_node(
       initial vm = val_map;
       while i < old_outs.len && i < em.outs.len;
       vm' = vm.set(get_int(old_outs, i, -1), get_int(em.outs, i, -1));
-      vm
+      vm'
     };
     m_final = match idx_remap_of(ck.ctx.idx, em.module, src_nid) {
       #none -> em.module,

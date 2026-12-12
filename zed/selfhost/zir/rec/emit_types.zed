@@ -66,7 +66,7 @@ local uniform_result_ty(plan: EulerTourPlan) -> ZirType = match plan.members[0] 
       initial ok = true;
       while i < plan.members.len && ok;
       ok' = match plan.members[i] { #outOfBounds -> ok, m -> zir_type_eq(m.result_ty, first.result_ty) };
-      ok
+      ok'
     };
     if all_same then first.result_ty else #unknown
   },

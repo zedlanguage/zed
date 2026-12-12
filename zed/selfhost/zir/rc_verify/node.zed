@@ -110,7 +110,7 @@ local verify_moved_outer_inputs(ctx: VerifyCtx, rid: RegionId, nid: NodeId, st: 
         )
       } else { #ok(verify_state_take_owned(s, ov)) },
     };
-    res
+    res'
   }
 }
 
@@ -153,7 +153,7 @@ local verify_node_child_captures(
         concat_ints(acc, indep_top_captures(ctx.indep_live, child)),
         map_list_get(moved_child_uses, child),
       );
-      acc
+      acc'
     };
     loop i {
       initial res: VsResult = #ok(s);
@@ -168,7 +168,7 @@ local verify_node_child_captures(
       } else if !vs_borrowed(s, ov) && vs_owned(s, ov) == 0 {
         #err(#useAfterDrop(rid, ov, #some(nid)))
       } else { res };
-      res
+      res'
     }
   },
 };
@@ -217,7 +217,7 @@ local consume_operands(
       }
     },
   };
-  res
+  res'
 };
 
 /// Returns the first `Borrowed` RC operand that is no longer alive (the second input loop of Rust
@@ -246,7 +246,7 @@ local first_dead_borrow(
     && mode_is_borrowed_at(modes, slot)
     && !vs_borrowed(st, inp)
     && vs_owned(st, inp) == 0 { inp } else { -1 };
-  dead
+  dead'
 };
 
 /// Consumes the region parameter a `LoadParam` transfers (the `LoadParam` arm of Rust `verify_node_inputs`).
@@ -380,7 +380,7 @@ verify_node_step(
           while k < outputs.len;
           out = get_int(outputs, k, -1);
           s' = if value_needs_rc(ctx.m, out) then verify_state_give_owned(s, out) else s;
-          s
+          s'
         };
         // A partly refilled shell passes its remaining mask on to output 0.
         s3 = if out_res >= 0 && outputs.len > 0 {

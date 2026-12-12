@@ -147,7 +147,7 @@ local branch_edges(m: ZirModule, span: IdSpan, owner: OptNodeId, is_par: bool) -
     initial out: [ChildRegionEdge] = [];
     while i < brs.len;
     out' = out.push(plain_edge(get_int(brs, i, 0), owner, is_par));
-    out
+    out'
   }
 }
 
@@ -288,13 +288,13 @@ local collect_child_edges(m: ZirModule, par_node: [bool], marked: [bool]) -> (
       hp' = set_bool(hp, e.child, true);
       pb' = if e.is_par_edge then set_bool(pb, e.child, true) else pb;
     };
-    (ps, es, hp, pb)
+    (ps', es', hp', pb')
   };
   parents' = ps;
   edges' = es;
   has_parent' = hp;
   is_pb' = pb;
-  (parents, edges, has_parent, is_pb)
+  (parents', edges', has_parent', is_pb')
 };
 
 /// Groups [edges] by parent region into CSR form with a stable counting sort (`O(R + E)`).
@@ -315,13 +315,13 @@ local group_by_parent(r_count: int, parents: [RegionId], edges: [ChildRegionEdge
     while i < parents.len;
     p = get_int(parents, i, 0);
     c' = set_int(c, p + 1, get_int(c, p + 1, 0) + 1);
-    c
+    c'
   };
   start = loop r {
     initial acc = counts;
     while r < r_count;
     acc' = set_int(acc, r + 1, get_int(acc, r + 1, 0) + get_int(acc, r, 0));
-    acc
+    acc'
   };
   // `next[r]` is the next free CSR slot of region `r`; `perm[slot]` is the edge index stored there.
   (_next, perm) = loop i {
@@ -332,13 +332,13 @@ local group_by_parent(r_count: int, parents: [RegionId], edges: [ChildRegionEdge
     slot = get_int(next, p, 0);
     next' = set_int(next, p, slot + 1);
     perm' = set_int(perm, slot, i);
-    (next, perm)
+    (next', perm')
   };
   grouped = loop k {
     initial out: [ChildRegionEdge] = [];
     while k < perm.len;
     out' = out.push(edges[get_int(perm, k, 0)] else #outOfBounds -> plain_edge(-1, #none, false));
-    out
+    out'
   };
   (start, grouped)
 }
@@ -359,21 +359,21 @@ collect_region_forest(m: ZirModule, roots: ShareRoots) -> RegionForest {
     initial b = fill_bools(r_count, false);
     while i < region_ids.len;
     b' = set_bool(b, get_int(region_ids, i, -1), true);
-    b
+    b'
   };
   node_ids = roots.parallel_nodes.keys();
   par_node = loop i {
     initial b = fill_bools(m.nodes.len, false);
     while i < node_ids.len;
     b' = set_bool(b, get_int(node_ids, i, -1), true);
-    b
+    b'
   };
   func_ids = roots.parallel_funcs.keys();
   par_func = loop i {
     initial b = fill_bools(f_count, false);
     while i < func_ids.len;
     b' = set_bool(b, get_int(func_ids, i, -1), true);
-    b
+    b'
   };
   (parents, edges, has_parent, pb0) = collect_child_edges(m, par_node, marked);
   (child_start, children) = group_by_parent(r_count, parents, edges);
@@ -383,7 +383,7 @@ collect_region_forest(m: ZirModule, roots: ShareRoots) -> RegionForest {
       initial acc: [OptFuncId] = [];
       while r < r_count;
       acc' = acc.push(#none);
-      acc
+      acc'
     };
     initial pb = pb0;
     while fid < f_count;
@@ -397,7 +397,7 @@ collect_region_forest(m: ZirModule, roots: ShareRoots) -> RegionForest {
       entry_flags' = set_bool(entry_flags, fid, true);
       pb' = if in_r then set_bool(pb, fd.body, true) else pb;
     };
-    (entry_flags, owner_func, pb)
+    (entry_flags', owner_func', pb')
   };
   RegionForest(
     child_start:,

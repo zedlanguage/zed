@@ -44,7 +44,7 @@ local oz_pow2(k: int[0..]) -> int = loop i {
   initial p = 1;
   while i < k;
   p' = p * 2;
-  p
+  p'
 };
 
 /// Iterative Euclidean GCD for arbitrary signed integers [a0] and [b0].
@@ -54,7 +54,7 @@ oz_gcd(a0: int, b0: int) -> int = loop {
   while b > 0;
   a' = b;
   b' = if b > 0 then a mod b else 0;
-  a
+  a'
 };
 
 /// Iterative extended Euclidean modular inverse `a0^{-1} mod m` (`-1` when not coprime).
@@ -84,7 +84,7 @@ oz_garner_invs(moduli: [int]) -> [int] = loop j {
   mj = oz_get_i(moduli, j, 1);
   invs' = invs.push(if j == 0 then 1 else oz_mod_inv(pref, mj));
   pref' = pref * mj;
-  invs
+  invs'
 };
 
 /// Checked-in pairwise-coprime CRT moduli for Ozaki II alphabet [alpha].
@@ -169,14 +169,14 @@ oz_verify_bilinear_form(
             while r < rank;
             uv = oz_get_i(u_flat, i * rank + r, 0) * oz_get_i(v_flat, j * rank + r, 0);
             acc' = acc + uv * oz_get_i(w_flat, k * rank + r, 0);
-            acc
+            acc'
           };
           ok_k' = s == (if i + j == k then scale else 0);
-          ok_k
+          ok_k'
         };
-        ok_j
+        ok_j'
       };
-      ok
+      ok'
     }
   }
 }
@@ -190,11 +190,11 @@ local oz_max_eval(dim_l: int, rank: int, fac: [int], max_limb: int) -> int = loo
     while i < dim_l;
     v = oz_get_i(fac, i * rank + r, 0);
     acc' = acc + (if v < 0 then -v else v);
-    acc
+    acc'
   };
   ev = col_sum * max_limb;
   best' = if ev > best then ev else best;
-  best
+  best'
 };
 
 /// Checks pairwise coprimality, scale coprimality, ceiling `<= max_m`, and Garner inverses.

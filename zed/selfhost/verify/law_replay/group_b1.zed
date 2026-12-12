@@ -73,7 +73,7 @@ replay_empty_fold(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModOut
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (rid, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) then empty_fold_one(st, idx, rid, nid) else st;
-    st
+    st'
   }
 }
 
@@ -163,7 +163,7 @@ replay_singleton_fold(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchMo
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (rid, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) then try_singleton_scan_one(st, idx, rid, nid) else st;
-    st
+    st'
   };
   replay_singleton_theta(scanned.module, idx, scanned.batch)
 }
@@ -300,7 +300,7 @@ local replay_singleton_theta(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> 
     st' = if replay_batch_can_fire_one(st.batch, nid) && theta_single_trip(st.module, idx, body) {
       singleton_theta_one(st, idx, rid, nid, body)
     } else { st };
-    st
+    st'
   }
 }
 
@@ -346,7 +346,7 @@ local singleton_theta_one(st: BatchModOut, idx: ReplayIndex, rid: int, nid: int,
       old_out = outputs[j] else #outOfBounds -> -1;
       new_out = inl.results[j + 1] else #outOfBounds -> -1;
       bb' = replay_batch_substitute(bb, old_out, new_out);
-      bb
+      bb'
     };
     b2 = replay_batch_mark_covered(replay_batch_mark_dead(b1, nid), nid);
     BatchModOut(batch: b2, module: inl.module)

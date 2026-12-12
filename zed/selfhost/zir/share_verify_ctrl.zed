@@ -86,7 +86,7 @@ local verify_branch_io(
         #ok -> verify_ctrl_eq_zip(c, nid, rid, outs, breg.results),
       },
     };
-    r
+    r'
   }
 }
 
@@ -189,7 +189,7 @@ verify_par_or_dag(
     while i < bvals.len && verify_is_ok(r);
     b = bvals[i] else #outOfBounds -> ParBoundaryVal(value: -1, role: "");
     r' = verify_require_shared(c, rid, #some(nid), b.value, b.role);
-    r
+    r'
   };
   edges = try_for_each_par_or_dag_io_edge(c.m, kind, ins, outs);
   loop i {
@@ -197,7 +197,7 @@ verify_par_or_dag(
     while i < edges.len && verify_is_ok(r);
     e = edges[i] else #outOfBounds -> ParEdge(first: -1, second: -1);
     r' = verify_require_ctrl_eq(c, nid, rid, e.first, e.second);
-    r
+    r'
   }
 }
 
@@ -248,7 +248,7 @@ verify_theta(
           #ok -> verify_require_ctrl_eq(c, nid, rid, next, get_int(outs, k, -1)),
         },
       };
-      r
+      r'
     }
   },
 };
@@ -301,7 +301,7 @@ local verify_else_hub(
         initial r: ShareCheck = #ok;
         while k < breg.results.len && verify_is_ok(r);
         r' = verify_require_ctrl_eq(c, nid, rid, get_int(breg.results, k, -1), h0);
-        r
+        r'
       }
     } else { p2 },
     #none -> p2,
@@ -374,7 +374,7 @@ verify_else_handle(
         if verify_is_ok(h2) then verify_ctrl_eq_zip(c, nid, rid, outs, hreg.results) else h2
       },
     };
-    r
+    r'
   }
 }
 

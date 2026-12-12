@@ -44,7 +44,7 @@ local ints_equal(a: [int], b: [int]) -> bool = a.len == b.len
     initial ok = true;
     while i < a.len && ok;
     ok' = get_int(a, i, -1) == get_int(b, i, -1);
-    ok
+    ok'
   };
 
 /// Tests two symbol lists for element-wise equality.
@@ -63,7 +63,7 @@ local syms_equal(a: [SymId], b: [SymId]) -> bool = a.len == b.len
       #outOfBounds -> false,
       x -> match b[i] { #outOfBounds -> false, y -> sym_id_eq(x, y) },
     };
-    ok
+    ok'
   };
 
 /// Tests two bit sets for equality with trailing zero words ignored (Rust `BitSet::eq`).
@@ -80,7 +80,7 @@ local bitsets_equal(a: BitSet, b: BitSet) -> bool {
     initial ok = true;
     while i < n && ok;
     ok' = get_int(a.words, i, 0) == get_int(b.words, i, 0);
-    ok
+    ok'
   }
 }
 
@@ -105,7 +105,7 @@ local summaries_equal(a: FuncOutcomeSummary, b: FuncOutcomeSummary) -> bool {
         #notFound -> false,
         x -> match b.untouched_by_tag.get(tag) { #notFound -> false, y -> bitsets_equal(x, y) },
       };
-      ok
+      ok'
     }
 }
 
@@ -162,7 +162,7 @@ local first_outcome_diff(actual: ModuleOutcomes, expected: ModuleOutcomes) -> #n
       #none -> #none,
       #some(exp) -> if summary_matches(actual, fid, exp) then #none else #some(fid),
     };
-    found
+    found'
   }
 }
 
@@ -207,7 +207,7 @@ local widen_keys(t: Map((int, int), int)) -> Map((int, int, int), int) {
       #outOfBounds -> acc,
       (a, b) -> match t.get((a, b)) { #notFound -> acc, v -> acc.set((a, b, 0), v) },
     };
-    acc
+    acc'
   }
 }
 
@@ -234,7 +234,7 @@ local first_map_diff_key(a: Map((int, int, int), int), b: Map((int, int, int), i
         y -> match a.get(k) { #notFound -> #some(k), x -> if x == y then #none else #some(k) },
       },
     };
-    hit
+    hit'
   };
   kb = b.keys();
   match in_a {
@@ -243,7 +243,7 @@ local first_map_diff_key(a: Map((int, int, int), int), b: Map((int, int, int), i
       initial hit: #some((int, int, int)) | #none = #none;
       while i < kb.len && match hit { #none -> true, #some(_) -> false };
       hit' = match kb[i] { #outOfBounds -> #none, k -> if a.contains(k) then #none else #some(k) };
-      hit
+      hit'
     },
   }
 }
@@ -263,7 +263,7 @@ local first_missing(a: Map((RegionId, ValueId), bool), b: Map((RegionId, ValueId
     initial hit: #some((int, int)) | #none = #none;
     while i < ka.len && match hit { #none -> true, #some(_) -> false };
     hit' = match ka[i] { #outOfBounds -> #none, k -> if b.contains(k) then #none else #some(k) };
-    hit
+    hit'
   }
 }
 

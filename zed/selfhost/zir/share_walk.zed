@@ -36,7 +36,7 @@ local none_ids(n: int) -> [#none | #some(int)] = loop i {
   initial out: [#none | #some(int)] = [];
   while i < n;
   out' = out.push(#none);
-  out
+  out'
 };
 
 /// Builds `n` copies of `#none` for the boundary-owner array.
@@ -50,7 +50,7 @@ local none_owners(n: int) -> [OptParOwner] = loop i {
   initial out: [OptParOwner] = [];
   while i < n;
   out' = out.push(#none);
-  out
+  out'
 };
 
 /// Linearly updates index [idx] in [xs] to [val] without `RC=2` copying.
@@ -95,7 +95,7 @@ local seed_walk(forest: RegionForest, r_count: int) -> (
     func' = set_opt_int(func, r, owner);
     stack' = stack.push(r);
   };
-  (stack, nearest, par, func)
+  (stack', nearest', par', func')
 };
 
 /// Lambda bookkeeping for one child edge: a `Lambda` edge opens a new lambda one level deeper, any other edge
@@ -199,7 +199,7 @@ walk_region_forest(m: ZirModule, forest: RegionForest) -> WalkResult {
         stack' = stack.push(c);
       };
     };
-    (stack, nearest, parent_pb, owner, reg_lam, lam_depth, lambdas, enc_else, reg_par, reg_func)
+    (stack', nearest', parent_pb', owner', reg_lam', lam_depth', lambdas', enc_else', reg_par', reg_func')
   };
   WalkResult(
     nearest_par_boundary: nearest,

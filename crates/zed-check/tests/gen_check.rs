@@ -480,7 +480,7 @@ fn negative_controls_cover_all_sixteen_e_gen_error_codes() {
             E_GEN_SELF_LOOP_FIELD,
         ),
         (
-            "f() = loop { initial .x = 0; x' = x + 1; y = x' + 1; until x' > 10; };",
+            "f() = loop { initial .x = 0; while x' < 10; x' = x + 1; };",
             E_GEN_PRIMED_READ,
         ),
         (

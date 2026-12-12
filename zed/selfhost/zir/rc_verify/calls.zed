@@ -110,7 +110,7 @@ local verify_restituted_call_slot(
           initial ts = tags_acc;
           while t < slot_tags.len;
           ts' = match slot_tags[t] { #outOfBounds -> ts, tag -> ts.set(tag.raw, true) };
-          ts
+          ts'
         };
         if obs.gamma_slots.contains((call_nid, slot)) { #ok((tags2, unhandled)) } else {
           match obs.else_owner_of_call.get(call_nid) {
@@ -157,7 +157,7 @@ local tag_sets_equal(a: Map(int, bool), b: Map(int, bool)) -> bool {
       initial ok = true;
       while i < ka.len && ok;
       ok' = match ka[i] { #outOfBounds -> false, k -> b.contains(k) };
-      ok
+      ok'
     }
 }
 
@@ -176,7 +176,7 @@ local pair_sets_equal(a: Map((ValueId, int), bool), b: Map((ValueId, int), bool)
       initial ok = true;
       while i < ka.len && ok;
       ok' = match ka[i] { #outOfBounds -> false, k -> b.contains(k) };
-      ok
+      ok'
     }
 }
 
@@ -231,7 +231,7 @@ local verify_single_restituted_call(
           e -> e,
         }
       };
-      res
+      res'
     };
     match derived {
       #err(e) -> #err(e),
@@ -240,13 +240,13 @@ local verify_single_restituted_call(
           initial s: Map(int, bool) = Map();
           while i < site.tags.len;
           s' = match site.tags[i] { #outOfBounds -> s, t -> s.set(t.raw, true) };
-          s
+          s'
         };
         actual_unhandled = loop i {
           initial s: Map((ValueId, int), bool) = Map();
           while i < site.unhandled_drops.len;
           s' = match site.unhandled_drops[i] { #outOfBounds -> s, d -> s.set((d.value, d.tag.raw), true) };
-          s
+          s'
         };
         // A duplicate entry shrinks the set below the list length, which Rust rejects too.
         if actual_tags.keys().len != site.tags.len || !tag_sets_equal(actual_tags, expected_tags) {
@@ -302,7 +302,7 @@ verify_published_restituted_calls(
     initial u = obs.gamma_slots;
     while i < else_keys.len;
     u' = match else_keys[i] { #outOfBounds -> u, k -> u.set(k, true) };
-    u
+    u'
   };
   keys = all_slots.keys();
   omitted = loop i {
@@ -327,7 +327,7 @@ verify_published_restituted_calls(
         }
       },
     };
-    res
+    res'
   };
   // Published entries are sorted by node, matching the Rust `BTreeMap` order.
   loop i {
@@ -337,6 +337,6 @@ verify_published_restituted_calls(
       #outOfBounds -> res,
       e -> verify_single_restituted_call(m, plan, outcomes, ext, obs, e.node, e.site),
     };
-    res
+    res'
   }
 }

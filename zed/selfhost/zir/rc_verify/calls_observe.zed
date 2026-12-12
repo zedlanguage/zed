@@ -108,9 +108,9 @@ local collect_gamma_observed(
           _ -> inner,
         },
       };
-      inner
+      inner'
     };
-    acc
+    acc'
   }
 }
 
@@ -141,7 +141,7 @@ local collect_else_observed(
     initial hs: [RegionId] = [];
     while i < arm_slice.len;
     hs' = match arm_slice[i] { #outOfBounds -> hs, a -> hs.push(a.handler) };
-    hs
+    hs'
   };
   handlers = match owner.default_arm { #none -> arm_handlers, #some(def_rid) -> arm_handlers.push(def_rid) };
   loop h {
@@ -173,9 +173,9 @@ local collect_else_observed(
           _ -> inner,
         },
       };
-      inner
+      inner'
     };
-    acc
+    acc'
   }
 }
 
@@ -226,5 +226,5 @@ collect_observed_restitutions(
       _ -> obs,
     },
   };
-  obs
+  obs'
 };

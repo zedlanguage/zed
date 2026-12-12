@@ -98,7 +98,7 @@ impl WalkCtx<'_> {
         span: Span,
         work: &mut Vec<Work>,
     ) {
-        if !is_top && self.is_dot_assign() {
+        if !is_top {
             let meta = self.arena.decl_dot_meta(id);
             self.push_scoped_bind(local, targets, ty, value, true, meta, span, work);
         } else {

@@ -163,7 +163,7 @@ local build_enter_fn(
         (rec_set_region_results(eb, mbr, [out_work]), brs.push(mbr))
       },
     };
-    (e, brs)
+    (e', brs')
   };
   member_idx = get_int(p, 2, 0);
   fwd = [get_int(p, 0, 0), get_int(p, 1, 0), member_idx, get_int(p, 3, 0)];
@@ -217,7 +217,7 @@ local emit_member_enter(
         (rec_set_region_results(eb, vbr, [next_work]), brs.push(vbr))
       },
     };
-    (e, brs)
+    (e', brs')
   };
   fwd = [get_int(mp, 0, 0), node, get_int(mp, 2, 0)];
   (e2, out) = rec_emit_gamma(e1, region, tag_idx, fwd, var_branches, [tys.work_f], span);
@@ -307,6 +307,6 @@ local emit_variant_child_pushes(
       #scalarPayload(_) -> (e, cur),
       #mappedParam(_) -> (e, cur),
     };
-    (e, cur)
+    (e', cur')
   }
 }

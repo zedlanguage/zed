@@ -366,16 +366,25 @@ fn negative_leading_dot_state_update_missing_semi_and_if_repairs() -> TestRes {
     let (_, _, e_errs) = parse_expr_with_mode(FileId(0), ".", &mut e_int, SyntaxMode::DotAssign);
     assert_eq!(syntax_error_to_diag(&e_errs[0]).code, "E_LEADING_DOT_EXPR");
 
-    assert_dot_err_and_repairs(
-        "f() { loop i { initial x = 0; while i < 4; .x' = x + 1; } }",
-        "E_DOT_ON_STATE_UPDATE",
-        &[0, 1],
-    )?;
-    assert_dot_err_and_repairs(
-        "f() { loop i { .x' = x + 1; initial x = 0; while i < 4; } }",
-        "E_DOT_ON_STATE_UPDATE",
-        &[0, 1],
-    )?;
+    // Top-level `.x' = ...;` inside a `loop` body is valid (Form 2 exposing `.x'`),
+    // regardless of declaration order relative to `initial x = ...;`.
+    let _ = parse_dot_ok("f() { loop i { initial x = 0; while i < 4; .x' = x + 1; }.x' }")?;
+    let _ = parse_dot_ok("f() { loop i { .x' = x + 1; initial x = 0; while i < 4; }.x' }")?;
+    // Recovery paths in `parse_init_target` and `consume_initial_name_list`.
+    for bad_init in [
+        "f() { loop { initial _ = 0; 0 } }",
+        "f() { loop { initial 123 = 0; 0 } }",
+        "f() { loop { initial a, 123 = (1, 2); 0 } }",
+        "f() { loop { initial w::123[-1].456 = 0; 0 } }",
+    ] {
+        let mut bi = Interner::new();
+        let po =
+            zed_syntax::parse_module_with_mode(FileId(0), bad_init, &mut bi, SyntaxMode::Legacy);
+        assert!(
+            !po.errors.is_empty(),
+            "expected parse error for `{bad_init}`"
+        );
+    }
     assert_dot_err_and_repairs(
         "f(c: bool) { loop i { initial x = 0; while i < 4; if c { .x' = x + 1; }; } }",
         "E_DOT_ON_STATE_UPDATE",

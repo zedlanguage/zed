@@ -65,7 +65,7 @@ scrub_frame_callable_reuses(rc_plan: ModuleRcPlan, closure_sites: [FrameCallable
         #heapRc -> (any, flags),
       },
     };
-    (any, flags)
+    (any', flags')
   };
   if !any_frame { rc_plan } else {
     ops = loop n {
@@ -256,9 +256,9 @@ prove_static_uniqueness(
       initial b = rest;
       while j < succ.len;
       (a', b') = mark_not_unique((succ[j] else #outOfBounds -> node_id(-1)).raw, a, b);
-      (a, b)
+      (a', b')
     };
-    (nu, q)
+    (nu', q')
   };
   loop i {
     initial .out: [bool] = [];

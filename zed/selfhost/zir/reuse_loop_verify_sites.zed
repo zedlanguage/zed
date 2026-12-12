@@ -91,7 +91,7 @@ verify_reuse_sites(
         s -> (err, s),
       },
     };
-    (err, seen)
+    (err', seen')
   };
   err1 = match err0 { #none -> first_unpaired_try_reuse(m, rc_plan, seen_targets), e -> e };
   match err1 { #none -> #ok, #some(e) -> #err(e) }

@@ -102,7 +102,7 @@ replay_fix_fusion_impl(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchM
     } else { FuseOut(st:, fused: false) };
     st' = res.st;
     i' = if res.fused then i + 2 else i + 1;
-    st
+    st'
   }
 }
 
@@ -143,7 +143,7 @@ local any_in_set(xs: [int], set: Map(int, bool)) -> bool = loop i {
   if set.contains(xs[i] else #outOfBounds -> -1) {
     hit' = true;
   };
-  hit
+  hit'
 };
 
 /// Attempts to fuse two adjacent pure-total lockstep `Theta` loops into one.
@@ -179,7 +179,7 @@ local try_fuse_lockstep_thetas(
     initial acc: Map(int, bool) = Map();
     while i < out1.len;
     acc' = acc.set(out1[i] else #outOfBounds -> -1, true);
-    acc
+    acc'
   };
   in1_0 = in1[0] else #outOfBounds -> -1;
   in2_0 = in2[0] else #outOfBounds -> -1;
@@ -232,7 +232,7 @@ local finish_fused_theta(
     o = out1[j + 1] else #outOfBounds -> -1;
     fo = fused_outs[j + 1] else #outOfBounds -> -1;
     bb' = replay_batch_substitute(bb, o, fo);
-    bb
+    bb'
   };
   b3 = replay_batch_substitute(b2, out2[0] else #outOfBounds -> -1, fo0);
   // Map loop-carried accumulators of the second loop to slots `in1_len..`.
@@ -242,7 +242,7 @@ local finish_fused_theta(
     o = out2[j + 1] else #outOfBounds -> -1;
     fo = fused_outs[in1_len + j] else #outOfBounds -> -1;
     bb' = replay_batch_substitute(bb, o, fo);
-    bb
+    bb'
   };
   b5 = replay_batch_mark_dead(replay_batch_mark_dead(b4, t1), t2);
   b6 = replay_batch_mark_covered_pair(b5, t2, t1);
@@ -261,7 +261,7 @@ local resolve_all(b: ReplayBatch, xs: [int]) -> [int] = loop i {
   initial acc: [int] = [];
   while i < xs.len;
   acc' = acc.push(replay_batch_resolve(b, xs[i] else #outOfBounds -> -1));
-  acc
+  acc'
 };
 
 /// Collects `EdgeFact`s for each `ValueId` in [xs] from [m].
@@ -276,7 +276,7 @@ local facts_of(m: ZirModule, xs: [int]) -> [EdgeFact] = loop i {
   initial acc: [EdgeFact] = [];
   while i < xs.len;
   acc' = acc.push(fact_at(m, xs[i] else #outOfBounds -> -1));
-  acc
+  acc'
 };
 
 /// Constructs and emits the fused `Theta` body and node for two lockstep loops.

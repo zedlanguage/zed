@@ -99,13 +99,13 @@ local desc_order(regions: [int], poss: [int]) -> [int] {
     while i < n;
     p = get_int(poss, i, 0);
     mx' = if p > mx then p else mx;
-    mx + 1
+    mx' + 1
   };
   enc = loop i {
     initial out = [];
     while i < n;
     out' = out.push((get_int(regions, i, 0) * w + get_int(poss, i, 0)) * n + (n - 1 - i));
-    out
+    out'
   };
   sorted = sort_ints(enc);
   // Reading the sorted codes backward yields descending keys; the low digit recovers the index.
@@ -115,7 +115,7 @@ local desc_order(regions: [int], poss: [int]) -> [int] {
     code = get_int(sorted, n - 1 - k, 0);
     low = code mod n else #divByZero -> 0;
     perm' = perm.push(n - 1 - low);
-    perm
+    perm'
   }
 }
 
@@ -132,14 +132,14 @@ sort_thetas_desc(xs: [CountedLoop]) -> [CountedLoop] {
     while i < xs.len;
     c = xs[i] else #outOfBounds -> #none;
     out' = match c { #none -> out, cl -> out.push(cl.region) };
-    out
+    out'
   };
   poss = loop i {
     initial out = [];
     while i < xs.len;
     c = xs[i] else #outOfBounds -> #none;
     out' = match c { #none -> out, cl -> out.push(cl.pos_in_region) };
-    out
+    out'
   };
   perm = desc_order(regions, poss);
   loop k {
@@ -147,7 +147,7 @@ sort_thetas_desc(xs: [CountedLoop]) -> [CountedLoop] {
     while k < perm.len;
     c = xs[get_int(perm, k, -1)] else #outOfBounds -> #none;
     out' = match c { #none -> out, cl -> out.push(cl) };
-    out
+    out'
   }
 }
 
@@ -164,14 +164,14 @@ sort_highs_desc(xs: [HighNode]) -> [HighNode] {
     while i < xs.len;
     h = xs[i] else #outOfBounds -> #none;
     out' = match h { #none -> out, hn -> out.push(hn.region) };
-    out
+    out'
   };
   poss = loop i {
     initial out = [];
     while i < xs.len;
     h = xs[i] else #outOfBounds -> #none;
     out' = match h { #none -> out, hn -> out.push(hn.pos_in_region) };
-    out
+    out'
   };
   perm = desc_order(regions, poss);
   loop k {
@@ -179,7 +179,7 @@ sort_highs_desc(xs: [HighNode]) -> [HighNode] {
     while k < perm.len;
     h = xs[get_int(perm, k, -1)] else #outOfBounds -> #none;
     out' = match h { #none -> out, hn -> out.push(hn) };
-    out
+    out'
   }
 }
 
@@ -229,7 +229,7 @@ collect_vertical_chain(
     );
     while !w.done;
     w' = chain_walk_step(before, idx, prod_map, rid, w, step_idx);
-    w
+    w'
   };
   match walk.err {
     #some(e) -> #err(e),
@@ -272,7 +272,7 @@ local reverse_stages(xs: [ProducerStage]) -> [ProducerStage] = loop i {
   while i < xs.len;
   s = xs[xs.len - 1 - i] else #outOfBounds -> #none;
   out' = match s { #none -> out, stg -> out.push(stg) };
-  out
+  out'
 };
 
 /// Advances the chain walk by one producer.

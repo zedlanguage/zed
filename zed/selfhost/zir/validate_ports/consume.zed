@@ -85,7 +85,7 @@ local index_specs(specs: [MustConsumeSpec]) -> (Map(int, int), [ValSet], [Consum
     initial s: ValSet = Map();
     while k < spec.consumers.len;
     s' = s.set((spec.consumers[k] else #outOfBounds -> sym_id(-1)).raw, true);
-    s
+    s'
   };
   has_on_abort = match spec.on_abort { #some(_) -> true, #none -> false };
   if set.len() == 0 {
@@ -106,7 +106,7 @@ local index_specs(specs: [MustConsumeSpec]) -> (Map(int, int), [ValSet], [Consum
     by_tag' = by_tag.set(spec.resource_tag.raw, idx);
   };
   sets' = sets.push(set);
-  (by_tag, sets, viols)
+  (by_tag', sets', viols')
 };
 
 /// Verifies single consumption of every declared `mustConsume` token across all paths of [m] in $O(n \log n)$
@@ -130,7 +130,7 @@ validate_must_consume(m: ZirModule, specs: [MustConsumeSpec]) -> #ok | #err([Con
       initial found = false;
       while i < val_spec.len && !found;
       found' = get_int(val_spec, i, -1) >= 0;
-      found
+      found'
     };
     if !any_tagged { if viols0.len == 0 then #ok else #err(viols0) } else {
       post = compute_region_postorder(m, order_func_roots_callees_first(m));
@@ -139,7 +139,7 @@ validate_must_consume(m: ZirModule, specs: [MustConsumeSpec]) -> #ok | #err([Con
         while f < m.funcs.len;
         fdef = m.funcs[f] else #outOfBounds -> default_func_def();
         fb' = fb.set(fdef.body, f);
-        fb
+        fb'
       };
       c = ReadCtx(m:, specs:, consumer_sets:, val_spec:, func_by_body:);
       // Regions are checked children first, so every child summary is ready before its parent reads it.
@@ -149,7 +149,7 @@ validate_must_consume(m: ZirModule, specs: [MustConsumeSpec]) -> #ok | #err([Con
         rid = get_int(post, i, -1);
         (sum, st2) = check_region(c, st, rid);
         st' = st2 with { sums = st2.sums.set(rid, sum) };
-        st
+        st'
       };
       if fin.viols.len == 0 then #ok else #err(sort_consume_violations(fin.viols))
     }
@@ -174,7 +174,7 @@ local check_region(c: ReadCtx, st0: ConsumeState, rid: RegionId) -> (ConsumeRegi
     initial returned: ValSet = Map();
     while ni < reg.nodes.len;
     (st', consumed', returned') = check_node(c, st, rid, get_int(reg.nodes, ni, -1), consumed, returned);
-    (st, consumed, returned)
+    (st', consumed', returned')
   };
   exit = Site(rid:, nid: first_nid);
   (returned2, vs1) = check_exit_returns(c, exit, reg.results, consumed, returned, st1.viols);
@@ -237,9 +237,9 @@ local check_unconsumed_at_exit(
       sp = read_ctx_spec_of(c, out);
       dropped = sp >= 0 && !consumed.contains(out) && !returned.contains(out);
       v2' = if dropped then read_ctx_record(c, v2, sp, #unconsumedAtExit, Site(rid:, nid:), out) else v2;
-      v2
+      v2'
     };
-    vs
+    vs'
   };
   match c.func_by_body.get(rid) {
     #notFound -> vs1,
@@ -261,7 +261,7 @@ local check_unconsumed_at_exit(
           Site(rid:, nid: first_nid),
           pv,
         ) else vs;
-        vs
+        vs'
       }
     },
   }
@@ -371,7 +371,7 @@ local record_packed(
   initial vs = viols;
   while i < ins.len;
   vs' = record_if_tagged(c, vs, #packedIntoPrimitive, site, get_int(ins, i, -1));
-  vs
+  vs'
 };
 
 /// Checks an `#apply` node: the callee's tagged result slots must reach the outputs, and every tagged
@@ -436,7 +436,7 @@ local check_apply(
         };
       };
     };
-    (consumed, vs)
+    (consumed', vs')
   };
   (st with { viols = vs }, consumed)
 }

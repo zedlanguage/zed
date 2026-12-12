@@ -324,6 +324,7 @@ join_multi_arms(
         initial .b = b1;
         initial .pd = res_phis;
         initial .pm = base_primed;
+        initial .je = base_env;
         initial .chg_lvs: [int] = [];
         while k < st_in.loop_vars.len;
         lv_nm = st_in.loop_vars[k] else #outOfBounds -> "";
@@ -345,6 +346,7 @@ join_multi_arms(
             acc' = acc.push(gi(pvs, j, 0));
           }.acc;
           pm' = pm.set(lv_nm, merged_lv);
+          je' = je.set(lv_nm ++ "'", merged_lv);
           chg_lvs' = chg_lvs.push(k);
         };
       };
@@ -363,7 +365,7 @@ join_multi_arms(
         st: st_in with {
           b = b_done,
           exts = em_prep.exts,
-          env = base_env,
+          env = lp.je,
           primed = lp.pm,
           primed_written = merged_written,
           terminated = false,

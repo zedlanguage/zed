@@ -39,7 +39,7 @@ validate_port_linearity(m: ZirModule) -> #ok | #err(ZirError) {
     while nid < m.nodes.len && !hit;
     nd = m.nodes[nid] else #outOfBounds -> default_node();
     hit' = match nd.kind { #portCall(_, _) -> true, _ -> false };
-    hit
+    hit'
   };
   // Otherwise only a state-carrying edge fact can introduce a token.
   has_port_state = has_port_call
@@ -47,7 +47,7 @@ validate_port_linearity(m: ZirModule) -> #ok | #err(ZirError) {
       initial hit = false;
       while i < m.edge_facts.len && !hit;
       hit' = match zir_edge_fact(m, i) { #some(f) -> type_has_state(f.ty), #none -> false };
-      hit
+      hit'
     };
   if !has_port_state { #ok } else { solver_solve_all(solver_new(m)) }
 }

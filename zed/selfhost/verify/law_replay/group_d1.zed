@@ -87,9 +87,9 @@ replay_empty_singleton_fam(
       cur' = if replay_batch_can_fire_one(cur.batch, nid) {
         try_empty_singleton_one(cur, idx, ctx, rid, nid, op)
       } else { cur };
-      cur
+      cur'
     };
-    st
+    st'
   }
 }
 
@@ -348,7 +348,7 @@ local simplify_small_len(st: BatchModOut, idx: ReplayIndex, site: EmitSite, op: 
             initial ok = true;
             while i < p_in.len && ok;
             ok' = value_non_atom_pure(m, idx, p_in[i] else #outOfBounds -> -1);
-            ok
+            ok'
           };
           if !pure_ok { #none } else {
             em = replay_batch_emit_const(st.batch, m, site, #int(count), edge_fact_typed(#int));

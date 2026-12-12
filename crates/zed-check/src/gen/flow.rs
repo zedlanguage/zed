@@ -13,18 +13,20 @@ use zed_syntax::ast::{
 };
 
 use crate::gen_check::checkpoint::{BindingNodeInput, BreakDagInput, BreakNodeInput};
-use crate::gen_check::flow_expr::scan_expr;
+use crate::gen_check::flow_expr::{classify_bind_owner, record_cond_primed_deps, scan_expr};
 
 /// Violation sites and dataflow facts extracted from one loop or `for` body.
 #[derive(Clone, Debug, Default)]
 pub struct LoopFlowAnalysis {
     /// Input graph for `O(b + v + e)` `U_k` checkpoint computation.
     pub break_dag: BreakDagInput,
-    /// Map from top-level step-local `SymId` -> index in `break_dag.bindings`.
+    /// Map from top-level step-local `SymId` (and primed `x'` `SymId`) -> index in `break_dag.bindings`.
     pub binding_index: FastHashMap<SymId, u32>,
+    /// Map from base generation variable `SymId` -> its primed DAG node index (`S + gv_idx`).
+    pub primed_node_index: FastHashMap<SymId, u32>,
     /// Reads of the enclosing loop binding as a field or bare value (`walk.x`, `walk`).
     pub self_loop_reads: Vec<Span>,
-    /// Reads of a primed identifier `x'` outside `until` guards.
+    /// Reads of a primed identifier `x'` inside a pre-step `while` guard.
     pub illegal_primed_reads: Vec<(SymId, Span)>,
     /// Unprimed keyed pushes (`x[k] <- e`) inside a `loop` body.
     pub unprimed_loop_pushes: Vec<(SymId, Span)>,
@@ -105,6 +107,24 @@ pub fn analyze_loop_flow(
             stmt: sl.stmt,
             deps: Vec::new(),
             reads_gen_or_frames: false,
+            reads_primed: false,
+        });
+    }
+    let sl_base = summary.step_locals.len();
+    for (gv_idx, &gv) in summary.gen_vars.iter().enumerate() {
+        let u = u32::try_from(sl_base + gv_idx).unwrap_or(u32::MAX);
+        out.primed_node_index.insert(gv, u);
+        let psym = interner
+            .resolve(gv)
+            .and_then(|s| interner.get(&format!("{s}'")));
+        if let Some(p) = psym {
+            out.binding_index.insert(p, u);
+        }
+        out.break_dag.bindings.push(BindingNodeInput {
+            name: psym.unwrap_or(gv),
+            stmt: StmtId(0),
+            deps: Vec::new(),
+            reads_gen_or_frames: true,
             reads_primed: false,
         });
     }
@@ -228,6 +248,7 @@ fn scan_stmt(
     let in_nested = nested_owner.is_some();
     match stmt {
         Stmt::Bind { targets, value, .. } => {
+            record_cond_primed_deps(ctx, targets, cond_stack, out);
             let owner = resolve_stmt_owner(ctx, targets, top_level, nested_owner, out);
             push_expr_task(*value, owner, false, tasks);
         }
@@ -285,7 +306,9 @@ fn scan_stmt(
                 push_expr_task(e, owner, false, tasks);
             }
         }
-        Stmt::Decl(did) => scan_local_decl(ctx, *did, top_level, nested_owner, tasks, out),
+        Stmt::Decl(did) => {
+            scan_local_decl(ctx, *did, top_level, nested_owner, cond_stack, tasks, out)
+        }
     }
 }
 
@@ -382,14 +405,16 @@ fn scan_local_decl(
     mut did: DeclId,
     top_level: bool,
     nested_owner: Option<ReadOwner>,
+    cond_stack: &[CondFrame],
     tasks: &mut Vec<ScanTask>,
-    out: &LoopFlowAnalysis,
+    out: &mut LoopFlowAnalysis,
 ) {
     while let Some(Decl::Annotated { decl, .. }) = ctx.arena.decl(did) {
         did = *decl;
     }
     match ctx.arena.decl(did) {
         Some(Decl::Bind { targets, value, .. }) => {
+            record_cond_primed_deps(ctx, targets, cond_stack, out);
             let owner = nested_owner.unwrap_or_else(|| {
                 classify_bind_owner(ctx, targets, top_level, &out.binding_index)
             });
@@ -406,13 +431,9 @@ fn scan_local_decl(
             boundaries,
             ..
         }) => {
+            let target = [BindTarget::Name(*name)];
             let owner = nested_owner.unwrap_or_else(|| {
-                classify_bind_owner(
-                    ctx,
-                    &[BindTarget::Name(*name)],
-                    top_level,
-                    &out.binding_index,
-                )
+                classify_bind_owner(ctx, &target, top_level, &out.binding_index)
             });
             push_indexed_scan(keys, *value, boundaries, owner, tasks);
         }
@@ -462,24 +483,4 @@ fn push_key_scan(key: IndexKey, owner: ReadOwner, tasks: &mut Vec<ScanTask>) {
         owner,
         in_until: false,
     });
-}
-
-fn classify_bind_owner(
-    ctx: &FlowScanCtx<'_>,
-    targets: &[BindTarget],
-    top_level: bool,
-    binding_index: &FastHashMap<SymId, u32>,
-) -> ReadOwner {
-    if let [BindTarget::Name(sym)] = targets {
-        if let Some(base) = is_primed_name(ctx.interner, *sym) {
-            return ReadOwner::PrimedUpdate(Some(base));
-        }
-        if primed_base_name(ctx.interner, *sym).is_some() {
-            return ReadOwner::PrimedUpdate(None);
-        }
-        if top_level && let Some(&idx) = binding_index.get(sym) {
-            return ReadOwner::StepLocal(idx);
-        }
-    }
-    ReadOwner::General
 }

@@ -256,7 +256,7 @@ main() -> int {
     initial s = 0;
     local s' = s + t;
     until t == 3;
-    s + t
+    s' + t
   };
   local r_loc_gv = loop t {
     while t < 3;

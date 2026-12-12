@@ -231,7 +231,7 @@ local build_driver_fn(
     (it_n, sym) = interner_intern(it, labels[i] else #outOfBounds -> "");
     it' = it_n;
     ps' = ps.push(ParamSpec(name: #some(sym), fact: int_f));
-    (it, ps)
+    (it', ps')
   };
   params = loop i {
     initial .ps = ctrl_params;

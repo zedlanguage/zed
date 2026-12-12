@@ -189,5 +189,5 @@ sequential_scan_monoid(
       (next, out.push(next))
     },
   };
-  (out, acc)
+  (out', acc')
 };

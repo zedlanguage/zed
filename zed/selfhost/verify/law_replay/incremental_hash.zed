@@ -80,7 +80,7 @@ is_order_sensitive(m: ZirModule, nid: int) -> bool = if nid < 0 || nid >= m.node
           impure' = true;
         };
       };
-      impure
+      impure'
     }
   }
 };
@@ -322,7 +322,7 @@ hash_node_and_outputs(
                 ef = ost.facts[slot] else #outOfBounds -> edge_fact_unknown();
                 vh0 = hasher_new(#zir).write_tag(tag_output()).write_digest(nd).write_u32(slot);
                 ds' = ds.push(hash_edge_fact(vh0, ef, interner, no_depths).finish);
-                ds
+                ds'
               };
               #some((nd, out_ds))
             }
@@ -346,5 +346,5 @@ write_digest_slice(h: Hasher, ds: [Digest]) -> Hasher = loop i {
   while i < ds.len;
   d = ds[i] else #outOfBounds -> digest_zero();
   cur' = hasher_write_end(cur.write_digest(d));
-  cur
+  cur'
 };

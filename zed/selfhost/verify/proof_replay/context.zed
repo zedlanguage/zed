@@ -215,7 +215,7 @@ replay_context_with_cost_cert_inputs(ctx: ReplayContext, inputs: [(Digest, Diges
     while i < inputs.len;
     (subj, exp) = inputs[i] else #outOfBounds -> (Digest(bytes: []), Digest(bytes: []));
     m' = m.set(subj.to_hex, exp);
-    m
+    m'
   };
   ctx with { cost_cert_inputs = m2 }
 }
@@ -251,7 +251,7 @@ replay_context_with_termination_cert_inputs(ctx: ReplayContext, inputs: [(Digest
     while i < inputs.len;
     (subj, exp) = inputs[i] else #outOfBounds -> (Digest(bytes: []), Digest(bytes: []));
     m' = m.set(subj.to_hex, #trustedDigest(exp));
-    m
+    m'
   };
   ctx with { termination_cert_inputs = m2 }
 }

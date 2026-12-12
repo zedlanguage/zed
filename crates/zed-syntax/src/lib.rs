@@ -32,8 +32,9 @@ pub use ast::{
     BindDestructShape, BoundaryItem, DotBindMeta, DotLoopSyntaxSummary, FrameLookbackSite,
     GenVarUpdate, GenVarUpdateKind, IfStyle, IndexKey, InitTarget, InitialInfo, InterfaceMember,
     LoopKind, LoopSyntaxSummary, PatId, RecDestructField, SortDir, StepLocalInfo, StmtId, StopKind,
-    StopSite, StructLaw, SyntaxMode, TypeId, analyze_loop_syntax, analyze_loop_syntax_ext,
-    extract_mut_root_var, is_primed_name, primed_base_name,
+    StopSite, StructLaw, SyntaxMode, TypeId, analyze_loop_body_syntax, analyze_loop_syntax,
+    analyze_loop_syntax_ext, collect_loop_primed_targets, extract_mut_root_var, is_primed_name,
+    primed_base_name,
 };
 pub use ast_eq::{
     AstMismatch, ast_structurally_equal, check_exprs_structurally_equal,

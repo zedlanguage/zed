@@ -94,7 +94,7 @@ dlp_c_strides(shape: [int]) -> [int] | #invalidShape {
       initial out: [int] = [];
       while i < n;
       out' = out.push(0);
-      out
+      out'
     };
     st = loop k {
       initial .cur = init;
@@ -175,7 +175,7 @@ dlp_is_c_contiguous(shape: [int], strides: [int]) -> bool {
           };
           expected' = expected * d;
         };
-        ok
+        ok'
       }
     }
   }
@@ -209,7 +209,7 @@ dlp_is_f_contiguous(shape: [int], strides: [int]) -> bool {
           };
           expected' = expected * d;
         };
-        ok
+        ok'
       }
     }
   }
@@ -253,7 +253,7 @@ dlp_has_broadcast_alias(shape: [int], strides: [int]) -> bool {
         initial p = i - 1;
         while p >= 0 && dlp_get_i(ss, p, 0) > ks;
         p' = p - 1;
-        p
+        p'
       }
         + 1;
       sd' = dlp_set_i(ins.cd, pos, kd);
@@ -270,7 +270,7 @@ dlp_has_broadcast_alias(shape: [int], strides: [int]) -> bool {
       } else {
         reach' = reach + (dj - 1) * sj;
       };
-      aliased
+      aliased'
     }
   }
 }
@@ -410,13 +410,13 @@ dlp_encode_managed_words(mt: DlManagedTensor) -> [int] {
     initial out = hdr;
     while i < t.shape.len;
     out' = out.push(dlp_get_i(t.shape, i, 0));
-    out
+    out'
   };
   loop i {
     initial out = with_shape;
     while i < t.strides.len;
     out' = out.push(dlp_get_i(t.strides, i, 0));
-    out
+    out'
   }
 }
 

@@ -208,14 +208,14 @@ local value_type_any(m: ZirModule, val: ValueId, pred: ZirType -> bool) -> bool 
           initial acc = rest;
           while j < arms.len;
           acc' = acc.push(arms[j] else #outOfBounds -> #unit);
-          acc
+          acc'
         },
       ),
       _ -> (pred(cur), rest),
     };
     found' = f2;
     stack' = s2;
-    (found, stack)
+    (found', stack')
   };
   hit
 }

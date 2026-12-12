@@ -48,7 +48,7 @@ rec_specs_of(facts: [EdgeFact]) -> [ParamSpec] = loop i {
   initial acc: [ParamSpec] = [];
   while i < facts.len;
   acc' = match facts[i] { #outOfBounds -> acc, f -> acc.push(param_spec_new(f)) };
-  acc
+  acc'
 };
 
 /// Emits `exit_fn(res, node, member_idx, tag_idx, callables...) -> res` (Rust `build_exit_fn`).
@@ -106,7 +106,7 @@ build_exit_fn(em: RecEmitter, plan: EulerTourPlan, tys: EulerTypes, it: StringIn
         (rec_set_region_results(eb, mbr, [next_res]), brs.push(mbr))
       },
     };
-    (e, brs)
+    (e', brs')
   };
   forwarded = concat_ints([get_int(p, 0, 0), get_int(p, 1, 0), get_int(p, 3, 0)], callables);
   (e2, out) = rec_emit_gamma(e1, body, get_int(p, 2, 0), forwarded, member_branches, [tys.res_stack_f], span);
@@ -168,7 +168,7 @@ local emit_member_exit(
         (rec_set_region_results(eb, vbr, [next_res]), brs.push(vbr))
       },
     };
-    (e, brs)
+    (e', brs')
   };
   (e2, out) = rec_emit_gamma(e1, region, get_int(mp, 2, 0), var_fwd, var_branches, [tys.res_stack_f], span);
   (e2, get_int(out, 0, 0))
@@ -291,14 +291,14 @@ local pop_recursive_children(
     e' = e3;
     cur' = rest;
     acc' = acc.push(child_val);
-    (e, cur, acc)
+    (e', cur', acc')
   };
   // The last child was pushed last, so it pops first; reverse into slot order.
   children = loop i {
     initial out: [ValueId] = [];
     while i < rev.len;
     out' = out.push(get_int(rev, rev.len - 1 - i, 0));
-    out
+    out'
   };
   (e_out, res_out, children)
 }

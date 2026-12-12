@@ -93,7 +93,7 @@ finish_replay(
     ts = pre_thetas[i] else #outOfBounds -> ThetaSlots(node: -1, slots: []);
     nm = co.node_map[ts.node] else #outOfBounds -> -1;
     out' = out.push(ts with { node = if nm < 0 then ts.node else nm });
-    out
+    out'
   };
   if mapped.len == 0 { #err(replay_mismatch(step_idx, "replay produced zero fused Theta nodes")) } else {
     fused = loop i {
@@ -101,7 +101,7 @@ finish_replay(
       while i < mapped.len;
       ts = mapped[i] else #outOfBounds -> ThetaSlots(node: -1, slots: []);
       out' = out.push(ts.node);
-      out
+      out'
     };
     #ok(
       ReplayedFusion(
@@ -138,7 +138,7 @@ verify_stage_properties(stages: [ProducerStage], step_idx: int) -> #ok(StageProp
     #err(e) -> #err(e),
     #ok(p) -> match s { #none -> #ok(p), stg -> step_stage_props(stg, p, step_idx) },
   };
-  out
+  out'
 };
 
 /// Applies one stage to the running [StageProps].
@@ -235,7 +235,7 @@ slot_unique_flags(facts: [EdgeFact]) -> [bool] = loop i {
   while i < facts.len;
   f = facts[i] else #outOfBounds -> edge_fact_unknown();
   out' = out.push(f.alias is #unique);
-  out
+  out'
 };
 
 /// Marks every `NodeId` in [nodes] dead in [batch].
@@ -250,5 +250,5 @@ mark_all_dead(batch: EditBatch, nodes: [int]) -> EditBatch = loop i {
   initial b = batch;
   while i < nodes.len;
   b' = edit_batch_mark_dead(b, get_int(nodes, i, -1));
-  b
+  b'
 };

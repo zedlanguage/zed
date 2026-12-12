@@ -6,7 +6,7 @@ use zed_span::Span;
 
 use super::{AstArena, Expr, ExprId, StmtId, TypeId};
 
-pub use super::gen_walk::analyze_loop_syntax;
+pub use super::gen_walk::{analyze_loop_body_syntax, analyze_loop_syntax};
 
 /// Index key inside `a[i in 0..<n]`, `a[-1]`, or `walk::frames[i in -k..<-1].x`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,4 +306,47 @@ impl LoopSyntaxSummary {
     pub fn break_stops(&self) -> impl Iterator<Item = &StopSite> {
         self.stops.iter().filter(|s| s.kind == StopKind::Break)
     }
+}
+
+/// Collects every primed variable symbol (`x'`) owned by a `loop` body together
+/// with whether its base `x` is declared by an `initial` in that same loop.
+#[must_use]
+pub fn collect_loop_primed_targets(
+    arena: &AstArena,
+    interner: &Interner,
+    body: ExprId,
+) -> Vec<(SymId, bool)> {
+    let summary = analyze_loop_body_syntax(arena, interner, body);
+    let mut init_bases = zed_intern::SymSet::new();
+    for init in &summary.initials {
+        if let Some(super::Stmt::Initial { target, .. }) = arena.stmt(init.stmt) {
+            match target {
+                InitTarget::Typed { name, .. }
+                | InitTarget::FrameBoundary { field: name, .. }
+                | InitTarget::Indexed { name, .. } => {
+                    init_bases.insert(*name);
+                }
+                InitTarget::Names(ns) => ns.iter().for_each(|&s| {
+                    init_bases.insert(s);
+                }),
+            }
+        }
+    }
+    let mut seen = zed_intern::SymSet::new();
+    let mut out = Vec::new();
+    for upd in &summary.gen_updates {
+        if primed_base_name(interner, upd.sym).is_some() && seen.insert(upd.sym) {
+            let owned = upd.base_sym.is_some_and(|b| init_bases.contains(b));
+            out.push((upd.sym, owned));
+        }
+    }
+    for &gv in &summary.gen_vars {
+        if let Some(text) = interner.resolve(gv)
+            && let Some(psym) = interner.get(&format!("{text}'"))
+            && seen.insert(psym)
+        {
+            out.push((psym, init_bases.contains(gv)));
+        }
+    }
+    out
 }

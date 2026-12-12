@@ -300,7 +300,7 @@ union_val_sets(dst: ValSet, src: ValSet) -> ValSet {
       initial out = big;
       while i < ks.len;
       out' = out.set(get_int(ks, i, 0), true);
-      out
+      out'
     }
   }
 }
@@ -330,7 +330,7 @@ mark_all_once(c: ReadCtx, site: Site, toks: ValSet, set: ValSet, viols: [Consume
       initial vs = viols;
       while i < ks.len;
       (out', vs') = mark_once(c, site, get_int(ks, i, 0), out, vs);
-      (out, vs)
+      (out', vs')
     }
   }
 }
@@ -466,8 +466,8 @@ sort_consume_violations(xs: [ConsumeViolation]) -> [ConsumeViolation] = loop pas
     hi = min(lo + 2 * width, cur.len);
     acc' = merge_runs_into(acc, cur, lo, mid, hi);
     lo' = hi;
-    acc
+    acc'
   };
   width' = width * 2;
-  cur
+  cur'
 };

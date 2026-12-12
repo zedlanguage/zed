@@ -76,7 +76,7 @@ replay_discard_reindex_commutation(m: ZirModule, idx: ReplayIndex, b: ReplayBatc
         #some(cm) -> try_commute_discard_reindex(st, idx, rid, n_disc, cm),
       }
     };
-    st
+    st'
   }
 }
 
@@ -106,7 +106,7 @@ replay_disjoint_union_distribution(m: ZirModule, idx: ReplayIndex, b: ReplayBatc
       rid,
       nid,
     ) else st;
-    st
+    st'
   }
 }
 
@@ -375,7 +375,7 @@ local emit_union_dist(
     rv = replay_batch_resolve(cur.batch, fn_v);
     cur' = replay_batch_downgrade_unique(cur.batch, cur.module, rv);
     args' = args.push(rv);
-    (cur, args)
+    (cur', args')
   };
   (s1, args) = fns;
   // A shared union source also loses `#unique` on both halves.
@@ -446,7 +446,7 @@ local match_union_dist(
           while ok && j + 1 < inputs.len;
           f = inputs[j + 1] else #outOfBounds -> -1;
           ok' = is_pure_total_lambda_val(m, idx, f);
-          ok
+          ok'
         };
       prod = if head then replay_index_producer(idx, in0) else #none;
       match prod {

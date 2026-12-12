@@ -70,7 +70,7 @@ local clone_exprs(xs: [ProofExpr]) -> [ProofExpr] = loop i {
   while i < xs.len;
   e = xs[i] else #outOfBounds -> expr_bool(false);
   out' = out.push(expr_clone(e));
-  out
+  out'
 };
 
 /// Deeply clones every rewrite binding in [xs] iteratively.
@@ -85,7 +85,7 @@ local clone_sym_expr_binds(xs: [SymExprBind]) -> [SymExprBind] = loop i {
   while i < xs.len;
   b = xs[i] else #outOfBounds -> SymExprBind(var: SymId(raw: 0), expr: expr_bool(false));
   out' = out.push(SymExprBind(var: b.var, expr: expr_clone(b.expr)));
-  out
+  out'
 };
 
 /// Deeply clones every [EvalBinding] in [xs] iteratively.
@@ -108,13 +108,13 @@ local clone_eval_bindings(xs: [EvalBinding]) -> [EvalBinding] = loop i {
         while j < vs.len;
         v = vs[j] else #outOfBounds -> #bool(false);
         acc' = acc.push(val_clone(v));
-        acc
+        acc'
       };
       #finiteVals(cloned_vs)
     },
   };
   out' = out.push(EvalBinding(var: b.var, domain: dom));
-  out
+  out'
 };
 
 /// Attempts to clone a leaf [ProofTerm] directly without pushing child term tasks.
@@ -161,7 +161,7 @@ local push_branch_clone(node: ProofTerm, tasks: [TermCloneTask]) -> [TermCloneTa
       rev = ch.steps.len - 1 - i;
       s = ch.steps[rev] else #outOfBounds -> #assume(AssumeTerm(why: ""));
       acc' = acc.push(#visit(s));
-      acc
+      acc'
     }
   },
   #cases(cs) -> {
@@ -170,7 +170,7 @@ local push_branch_clone(node: ProofTerm, tasks: [TermCloneTask]) -> [TermCloneTa
       while i < cs.arms.len;
       arm = cs.arms[i] else #outOfBounds -> CaseArm(value: #bool(false), body: #assume(AssumeTerm(why: "")));
       vs' = vs.push(val_clone(arm.value));
-      vs
+      vs'
     };
     t0 = tasks.push(#buildCases(BuildCasesTask(on: expr_clone(cs.on), domain: cs.domain, vals:)));
     loop i {
@@ -180,7 +180,7 @@ local push_branch_clone(node: ProofTerm, tasks: [TermCloneTask]) -> [TermCloneTa
       arm = cs.arms[rev]
         else #outOfBounds -> CaseArm(value: #bool(false), body: #assume(AssumeTerm(why: "")));
       acc' = acc.push(#visit(arm.body));
-      acc
+      acc'
     }
   },
   #induction(ind) -> tasks.push(#buildInduction(ind.on)).push(#visit(ind.step)).push(#visit(ind.base)),
@@ -241,7 +241,7 @@ term_clone(term: ProofTerm) -> ProofTerm {
             v = bc.vals[i] else #outOfBounds -> #bool(false);
             p = proofs[i] else #outOfBounds -> #assume(AssumeTerm(why: ""));
             acc' = acc.push(CaseArm(value: v, body: p));
-            acc
+            acc'
           };
           tasks' = rest;
           out' = out.slice(0, start).push(#cases(CasesTerm(on: bc.on, domain: bc.domain, arms:)));
@@ -259,7 +259,7 @@ term_clone(term: ProofTerm) -> ProofTerm {
         },
       },
     };
-    out
+    out'
   };
   (_r, top) = pop_term_pair(final_out);
   top

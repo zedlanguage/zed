@@ -77,7 +77,7 @@ replay_fam_reindex_fusion(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> Bat
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (rid, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) then try_fam_reindex_one(st, idx, rid, nid) else st;
-    st
+    st'
   }
 }
 
@@ -253,7 +253,7 @@ local fuse_map_make_affine(st: BatchModOut, idx: ReplayIndex, fm: FamReindexMatc
         #some(#int(k)) -> acc.push((fm.slope * k + fm.offset, replay_batch_resolve(st.batch, v_vid))),
         _ -> acc,
       };
-      (acc, ok)
+      (acc', ok')
     };
     (pairs, all_const) = mapped;
     if !all_const { #none } else {
@@ -267,7 +267,7 @@ local fuse_map_make_affine(st: BatchModOut, idx: ReplayIndex, fm: FamReindexMatc
         ec = replay_batch_emit_const(cur.batch, cur.module, fm.site, #int(new_k), edge_fact_typed(#int));
         cur' = BatchModOut(batch: ec.batch, module: ec.module);
         flat' = flat.push(ec.vid).push(v_val);
-        (cur, flat)
+        (cur', flat')
       };
       (cur, flat) = emitted;
       #some(replay_batch_emit_prim(cur.batch, cur.module, fm.site, #mapMake, flat, fm.out_fact))

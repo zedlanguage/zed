@@ -131,10 +131,10 @@ local propagate_gamma(
       if slot < params.len {
         cur' = fill_verified_if_unknown(m, cur, get_int(params, slot, -1), layout);
       };
-      cur
+      cur'
     },
   };
-  lay
+  lay'
 };
 
 /// Forwards `Theta` init layouts to body params whose layout survives the loop.
@@ -168,7 +168,7 @@ local propagate_theta(
       if keeps then fill_verified_if_unknown(m, lay, param, init_layout) else lay
     } else { lay },
   };
-  lay
+  lay'
 };
 
 /// Forwards known layouts from [nid] into its child region params (Rust `propagate_verified_child_layouts`).
@@ -218,7 +218,7 @@ compute_independent_layouts(m: ZirModule, live: IndepLiveness) -> Map(int, Reuse
       #outOfBounds -> acc,
       vd -> match direct_verified_layout(m, vid, vd.origin) { #some(l) -> acc.set(vid, l), #none -> acc },
     };
-    acc
+    acc'
   };
   // Reverse postorder visits parents first, so forwarded layouts reach nested params.
   order = indep_region_postorder(live);
@@ -231,9 +231,9 @@ compute_independent_layouts(m: ZirModule, live: IndepLiveness) -> Map(int, Reuse
       initial cur = lay;
       while j < nodes.len;
       cur' = propagate_verified_child_layouts(m, get_int(nodes, j, -1), cur);
-      cur
+      cur'
     };
-    lay
+    lay'
   }
 }
 
@@ -298,7 +298,7 @@ local check_node_reuse(
         _ -> res,
       },
     };
-    res
+    res'
   }
 }
 
@@ -330,8 +330,8 @@ cross_check_reuse_layouts(
       initial r: RcCheck = #ok;
       while j < order.len && match r { #ok -> true, #err(_) -> false };
       r' = check_node_reuse(m, plan, indep, assumed, rid, get_int(order, j, -1));
-      r
+      r'
     };
-    res
+    res'
   }
 }

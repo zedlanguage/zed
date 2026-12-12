@@ -123,7 +123,7 @@ local plan_with_analyses(
     initial res: RegionsResult = #ok(start);
     while k < post.len && regions_ok(res);
     res' = match res { #err(e) -> #err(e), #ok(st) -> plan_region_into(ctx, get_int(post, k, -1), st) };
-    res
+    res'
   };
   match planned { #err(e) -> #err(e), #ok(st) -> #ok(finish_module_plan(ctx, outcomes, aliases0, st)) }
 }

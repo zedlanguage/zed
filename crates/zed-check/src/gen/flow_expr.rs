@@ -3,7 +3,9 @@
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, UnaryOp, primed_base_name};
+use zed_syntax::ast::{
+    AstArena, BindTarget, Expr, ExprId, UnaryOp, is_primed_name, primed_base_name,
+};
 
 use crate::gen_check::boundary_expr::push_expr_children;
 use crate::gen_check::flow::{CondFrame, FlowScanCtx, LoopFlowAnalysis, ReadOwner, ScanTask};
@@ -224,28 +226,38 @@ fn record_name_read(
     sym: SymId,
     span: Span,
     owner: ReadOwner,
-    in_until: bool,
+    _in_until: bool,
     out: &mut LoopFlowAnalysis,
 ) {
     if ctx.loop_name == Some(sym) {
         out.self_loop_reads.push(span);
         return;
     }
+    let owner_node = match owner {
+        ReadOwner::StepLocal(idx) => Some((idx, false)),
+        ReadOwner::PrimedUpdate(Some(base)) => {
+            out.primed_node_index.get(&base).copied().map(|i| (i, true))
+        }
+        _ => None,
+    };
     if primed_base_name(ctx.interner, sym).is_some() {
-        if !in_until {
+        if matches!(owner, ReadOwner::WhileGuard) {
             out.illegal_primed_reads.push((sym, span));
-            if let ReadOwner::StepLocal(idx) = owner
-                && let Some(b) = out.break_dag.bindings.get_mut(idx as usize)
-            {
-                b.reads_primed = true;
-            }
+            return;
+        }
+        if let Some(&dep_idx) = out.binding_index.get(&sym)
+            && let Some((owner_idx, allow_self)) = owner_node
+            && (allow_self || dep_idx != owner_idx)
+            && let Some(b) = out.break_dag.bindings.get_mut(owner_idx as usize)
+        {
+            b.deps.push(dep_idx);
         }
         return;
     }
     if let Some(&dep_idx) = out.binding_index.get(&sym)
-        && let ReadOwner::StepLocal(owner_idx) = owner
-        && let Some(b) = out.break_dag.bindings.get_mut(owner_idx as usize)
+        && let Some((owner_idx, _)) = owner_node
         && dep_idx != owner_idx
+        && let Some(b) = out.break_dag.bindings.get_mut(owner_idx as usize)
     {
         b.deps.push(dep_idx);
     }
@@ -279,21 +291,17 @@ fn record_name_read(
 
 fn collect_expr_binding_refs(
     arena: &AstArena,
-    interner: &Interner,
+    _interner: &Interner,
     root: ExprId,
     binding_index: &FastHashMap<SymId, u32>,
 ) -> (Vec<u32>, bool) {
     let mut binds = Vec::new();
-    let mut primed = false;
     let mut stack = vec![root];
     while let Some(eid) = stack.pop() {
         let Some(expr) = arena.expr(eid) else {
             continue;
         };
         if let Expr::Name(sym) = expr {
-            if primed_base_name(interner, *sym).is_some() {
-                primed = true;
-            }
             if let Some(&idx) = binding_index.get(sym) {
                 binds.push(idx);
             }
@@ -301,7 +309,7 @@ fn collect_expr_binding_refs(
             push_expr_children(arena, expr, &mut stack);
         }
     }
-    (binds, primed)
+    (binds, false)
 }
 
 fn push_expr_children_scan(
@@ -320,4 +328,46 @@ fn push_expr_children_scan(
             in_until,
         });
     }
+}
+
+pub(super) fn record_cond_primed_deps(
+    ctx: &FlowScanCtx<'_>,
+    targets: &[BindTarget],
+    cond_stack: &[CondFrame],
+    out: &mut LoopFlowAnalysis,
+) {
+    if cond_stack.is_empty() {
+        return;
+    }
+    for t in targets {
+        if let BindTarget::Name(sym) = *t
+            && let Some(base) = is_primed_name(ctx.interner, sym)
+            && let Some(&oidx) = out.primed_node_index.get(&base)
+            && let Some(node) = out.break_dag.bindings.get_mut(oidx as usize)
+        {
+            for fr in cond_stack {
+                node.deps.extend(fr.binds.iter().copied());
+            }
+        }
+    }
+}
+
+pub(super) fn classify_bind_owner(
+    ctx: &FlowScanCtx<'_>,
+    targets: &[BindTarget],
+    top_level: bool,
+    binding_index: &FastHashMap<SymId, u32>,
+) -> ReadOwner {
+    if let [BindTarget::Name(sym)] = targets {
+        if let Some(base) = is_primed_name(ctx.interner, *sym) {
+            return ReadOwner::PrimedUpdate(Some(base));
+        }
+        if primed_base_name(ctx.interner, *sym).is_some() {
+            return ReadOwner::PrimedUpdate(None);
+        }
+        if top_level && let Some(&idx) = binding_index.get(sym) {
+            return ReadOwner::StepLocal(idx);
+        }
+    }
+    ReadOwner::General
 }

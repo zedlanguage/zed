@@ -67,7 +67,7 @@ local contains_int(xs: [int], target: int) -> bool = loop i {
   if get_int(xs, i, -1) == target {
     found' = true;
   };
-  found
+  found'
 };
 
 /// Resolves [v] through [val_map], falling back to `edit_batch_resolve(batch, v)`.
@@ -111,14 +111,14 @@ local seed_inline_map(
     p = get_int(src_params, i, -1);
     arg = get_int(arg_vals, i, -1);
     vm' = vm.set(p, edit_batch_resolve(batch, arg));
-    vm
+    vm'
   };
   loop i {
     initial vm = vm1;
     while i < extra_map.len;
     b = extra_map[i] else #outOfBounds -> ValBind(old_val: -1, new_val: -1);
     vm' = vm.set(b.old_val, edit_batch_resolve(batch, b.new_val));
-    vm
+    vm'
   }
 }
 
@@ -153,14 +153,14 @@ local drain_clone_ctx(ctx0: CloneCtx) -> CloneCtx = loop {
         initial cn = ClonedNode(ctx: c0, val_map: work.vmap);
         while ni < s_reg.nodes.len;
         cn' = clone_single_node(cn.ctx, get_int(s_reg.nodes, ni, -1), work.dst_rid, cn.val_map);
-        cn
+        cn'
       };
       d_results = loop ri {
         initial acc: [int] = [];
         while ri < s_reg.results.len;
         rv = get_int(s_reg.results, ri, -1);
         acc' = acc.push(clone_map_or_resolve(after_nodes.val_map, after_nodes.ctx.batch, rv));
-        acc
+        acc'
       };
       m1 = set_region_results(after_nodes.ctx.module, work.dst_rid, d_results);
       ctx' = CloneCtx(
@@ -172,7 +172,7 @@ local drain_clone_ctx(ctx0: CloneCtx) -> CloneCtx = loop {
       );
     },
   };
-  ctx
+  ctx'
 };
 
 /// Iteratively clones a filtered subset of [src_region] into [dst_region].
@@ -237,7 +237,7 @@ inline_region_filtered_with_map(
         #none -> clone_single_node(cn.ctx, src_nid, dst_region, cn.val_map),
       };
     };
-    cn
+    cn'
   };
   drained = drain_clone_ctx(after_top.ctx);
   InlineMapOut(batch: drained.batch, module: drained.module, val_map: after_top.val_map)
@@ -288,7 +288,7 @@ inline_region_filtered(
     while i < query_vals.len;
     v = get_int(query_vals, i, -1);
     acc' = acc.push(lookup_mapped(res.val_map, res.batch, v));
-    acc
+    acc'
   };
   InlineValsOut(batch: res.batch, module: res.module, values: mapped)
 }
@@ -336,13 +336,13 @@ eval_lambda_in_region(
             initial acc: [int] = [];
             while i < args.len;
             acc' = acc.push(edit_batch_resolve(batch, get_int(args, i, -1)));
-            acc
+            acc'
           };
           all_args = loop i {
             initial acc = args_res;
             while i < captures.len;
             acc' = acc.push(edit_batch_resolve(batch, get_int(captures, i, -1)));
-            acc
+            acc'
           };
           src_results: [int] = if body >= 0 && body < m.regions.len {
             reg = m.regions[body] else #outOfBounds -> region_empty();

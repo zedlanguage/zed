@@ -46,13 +46,13 @@ write_bit_swizzle_text(bs: BitSwizzleDetail) -> Utf8String {
     initial acc = s0;
     while i < bs.basis_masks.len;
     acc' = acc ++ " " ++ int_dec_str(get_int(bs.basis_masks, i, 0));
-    acc
+    acc'
   };
   s2 = loop i {
     initial acc = s1 ++ ") (inv";
     while i < bs.inverse_masks.len;
     acc' = acc ++ " " ++ int_dec_str(get_int(bs.inverse_masks, i, 0));
-    acc
+    acc'
   };
   match bs.outer_affine {
     #none -> s2 ++ ") (outer none)",
@@ -159,7 +159,7 @@ local parse_u64_list_clause(lex: TextLexer, kw: Utf8String) -> (TextLexer, [int]
             },
           };
         };
-        (cur, vals, err)
+        (cur', vals', err')
       };
       (l3, vals, err_opt) = res;
       match err_opt {
@@ -184,14 +184,14 @@ write_bit_swizzle_detail(out: [int], bs: BitSwizzleDetail) -> [int] {
     initial acc = b0;
     while i < bs.basis_masks.len;
     acc' = write_u64(acc, get_int(bs.basis_masks, i, 0));
-    acc
+    acc'
   };
   b2 = write_len(b1, bs.inverse_masks.len);
   b3 = loop i {
     initial acc = b2;
     while i < bs.inverse_masks.len;
     acc' = write_u64(acc, get_int(bs.inverse_masks, i, 0));
-    acc
+    acc'
   };
   match bs.outer_affine {
     #none -> b3.push(0),
@@ -274,7 +274,7 @@ local read_u64_vec(r: BinReader) -> (BinReader, [int]) | #err(CodecError) = matc
           xs' = xs.push(v);
         },
       };
-      (cur, xs, err)
+      (cur', xs', err')
     };
     (r2, xs, err_opt) = res;
     match err_opt { #some(e) -> #err(e), #none -> (r2, xs) }

@@ -39,7 +39,7 @@ local validate_problem_rows(problem: LinearProblem) -> #ok | #err(OmegaRefusal) 
     if !(chk is #ok) {
       res' = #err(#malformedProblem(#malformedPremise(i, chk)));
     };
-    res
+    res'
   };
   match prem_chk {
     #err(e) -> #err(e),
@@ -54,7 +54,7 @@ local validate_problem_rows(problem: LinearProblem) -> #ok | #err(OmegaRefusal) 
           if !(dom is #intDom) {
             res' = #err(#nonIntegerGoal(t.var));
           };
-          res
+          res'
         },
         defect -> #err(#malformedProblem(#malformedGoal(defect))),
       },
@@ -95,7 +95,7 @@ local ingest_goal_and_seed_heap(state: SolverState) -> #ok((SolverState, #some(i
             pd = s2.pos_deg[v] else #outOfBounds -> 0;
             nd = s2.neg_deg[v] else #outOfBounds -> 0;
             h' = heap_push(h, HeapEntry(score: pd * nd, var: v));
-            h
+            h'
           };
           #ok((s2 with { heap = hp2 }, #none))
         },
@@ -167,7 +167,7 @@ local alive_rows_in_bucket(rows: [TrackedRow], bucket: [int]) -> [int] = loop i 
   if tr.alive {
     out' = out.push(r);
   };
-  out
+  out'
 };
 
 /// Combines every alive positive/negative row pair on [var] and deactivates them.
@@ -240,14 +240,14 @@ state_eliminate_var(state: SolverState, var: int) -> #ok((SolverState, #some(int
           while i < pos.len;
           r = pos[i] else #outOfBounds -> 0;
           s' = state_deactivate_row(s, r);
-          s
+          s'
         };
         s_neg = loop i {
           initial s = s_pos;
           while i < neg.len;
           r = neg[i] else #outOfBounds -> 0;
           s' = state_deactivate_row(s, r);
-          s
+          s'
         };
         #ok((s_neg, #none))
       },

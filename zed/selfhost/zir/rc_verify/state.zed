@@ -80,7 +80,7 @@ verify_state_stamp_moved(st: VerifyState, moved: [ValueId]) -> VerifyState {
     initial s = st.moved_stamp;
     while i < moved.len;
     s' = set_int(s, get_int(moved, i, -1), mark);
-    s
+    s'
   };
   st with { moved_stamp = stamps, cur_moved = mark }
 }
@@ -236,7 +236,7 @@ verify_state_reset(st: VerifyState) -> VerifyState {
     b' = set_bool(b, v, false);
     o' = set_int(o, v, 0);
     r' = set_int(r, v, -1);
-    (b, o, r)
+    (b', o', r')
   };
   empty_v: [ValueId] = [];
   st with { borrowed = b, owned = o, residual = r, touched = empty_v, step_agg = -1, step_mask = 0 }

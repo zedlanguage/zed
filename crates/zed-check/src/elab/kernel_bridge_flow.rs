@@ -4,7 +4,7 @@
 
 pub(crate) mod gen_loop;
 mod gen_loop_facets;
-mod gen_loop_init;
+pub(crate) mod gen_loop_init;
 mod gen_loop_inline;
 pub(crate) mod gen_loop_step;
 pub(crate) mod gen_loop_step_ops;

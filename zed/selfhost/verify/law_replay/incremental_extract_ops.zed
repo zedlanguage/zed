@@ -189,7 +189,7 @@ populate_extracted_values(
     };
     cur' = cur with { regions = regs1, values = ost.vals, edge_facts = ost.facts };
   };
-  cur
+  cur'
 };
 
 /// Result pair returned when remapping a `NodeKind` into the extracted `ZirModule`.
@@ -217,7 +217,7 @@ local remap_region_span(m: ZirModule, span: IdSpan, region_map: Map(int, int), o
     initial p = out.region_pool;
     while i < brs.len;
     p' = p.push(map_rid(region_map, brs[i] else #outOfBounds -> -1));
-    p
+    p'
   };
   {
     .out = out with { region_pool = pool1 };
@@ -286,7 +286,7 @@ local remap_kind(
       while i < old_arms.len;
       arm = old_arms[i] else #outOfBounds -> else_arm_empty();
       p' = p.push(ElseArm(atom: arm.atom, handler: map_rid(region_map, arm.handler)));
-      p
+      p'
     };
     new_def = match def_arm { #none -> #none, #some(d) -> #some(map_rid(region_map, d)) };
     new_arms = IdSpan(start:, len: ap1.len - start);
@@ -313,7 +313,7 @@ local push_mapped_values(pool: [int], value_map: Map(int, int), ids: [int]) -> [
   while k < ids.len;
   // `-1` marks an unmapped value, matching `map_vid`.
   p' = p.push(map_vid(value_map, ids[k] else #outOfBounds -> -1));
-  p
+  p'
 };
 
 /// Appends one remapped node, its value-pool spans, span, and remap info to [cm].

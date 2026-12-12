@@ -74,7 +74,7 @@ local indep_type_admits_atom(ty: ZirType) -> bool {
       #union(arms) -> (false, push_types(rest, arms)),
       _ -> (false, rest),
     };
-    (found, stack)
+    (found', stack')
   };
   found
 }
@@ -123,7 +123,7 @@ local indep_range_has_atom_edge(m: ZirModule, nid: NodeId) -> bool {
     initial any = false;
     while !any && i < edges.len;
     any' = indep_value_may_be_atom(m, get_int(edges, i, -1));
-    any
+    any'
   }
 }
 
@@ -238,7 +238,7 @@ edge_fact_allows_layout(fact: EdgeFact, layout: ReuseLayout) -> bool {
         #union(arms) -> (false, push_types(rest, arms)),
         _ -> (type_node_allows(cur, layout), rest),
       };
-      (found, stack)
+      (found', stack')
     };
     found
   }

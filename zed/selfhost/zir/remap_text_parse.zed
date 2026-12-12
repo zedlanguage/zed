@@ -101,7 +101,7 @@ parse_remaps_body(lex: TextLexer, m: ZirModule, interner: StringInterner) -> (
         },
       };
     };
-    (cur, remaps, it, err)
+    (cur', remaps', it', err')
   };
   (l_end, remaps, it_end, err_opt) = res;
   match err_opt {
@@ -387,7 +387,7 @@ local parse_cert_tree_loop(lex: TextLexer, start_cur: ZirInjectivityCert, intern
         },
       };
     };
-    (l, done_c, it, err)
+    (l', done_c', it', err')
   };
   (l_end, dc, it_end, err_opt) = res;
   match err_opt { #some(e) -> #err(e), #none -> (l_end, dc, it_end) }

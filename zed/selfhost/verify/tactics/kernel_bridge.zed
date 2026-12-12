@@ -92,7 +92,7 @@ local lin_form_neg(lf: LinForm) -> LinForm {
     v = ks[i] else #outOfBounds -> 0;
     c = lf.coeffs.get(v) else #notFound -> 0;
     m' = m.set(v, -c);
-    m
+    m'
   };
   LinForm(coeffs: m2, constant: -lf.constant)
 }
@@ -113,7 +113,7 @@ local lin_form_scale(lf: LinForm, factor: int) -> LinForm = if factor == 0 { lin
     v = ks[i] else #outOfBounds -> 0;
     c = lf.coeffs.get(v) else #notFound -> 0;
     m' = m.set(v, c * factor);
-    m
+    m'
   };
   LinForm(coeffs: m2, constant: lf.constant * factor)
 };
@@ -135,7 +135,7 @@ local lin_form_add(a: LinForm, b: LinForm) -> LinForm {
     cb = b.coeffs.get(v) else #notFound -> 0;
     next = match m.get(v) { #notFound -> cb, prev -> prev + cb };
     m' = if next == 0 then m.remove(v) else m.set(v, next);
-    m
+    m'
   };
   LinForm(coeffs: m2, constant: a.constant + b.constant)
 }
@@ -155,7 +155,7 @@ local lin_form_into_le_zero(lf: LinForm) -> LinearIneq {
     v = ks[i] else #outOfBounds -> 0;
     c = lf.coeffs.get(v) else #notFound -> 0;
     out' = out.push(LinearTerm(var: v, coeff: c));
-    out
+    out'
   };
   LinearIneq(terms:, bound: -lf.constant)
 }
@@ -357,7 +357,7 @@ local collect_hyp_premises(hyps: [ProofExpr], sym_map: Map(int, int)) -> ([Linea
               initial acc = ps;
               while r < rows.len;
               acc' = acc.push(rows[r] else #outOfBounds -> ineq_const(0));
-              acc
+              acc'
             };
           },
         };
@@ -425,7 +425,7 @@ local remap_negated_goal_steps(cert: FarkasCert, negated_index: int) -> FarkasCe
       #combine(c) -> #combine(c),
     };
     out' = out.push(mapped);
-    out
+    out'
   };
   FarkasCert(steps:)
 }
@@ -459,7 +459,7 @@ prove_presburger_with_kernel(
           initial ds: [VarDomain] = [];
           while i < var_map.len;
           ds' = ds.push(#intDom);
-          ds
+          ds'
         };
         goal_row = goal_rows[0] else #outOfBounds -> ineq_const(0);
         negated_index = lh.premises.len;

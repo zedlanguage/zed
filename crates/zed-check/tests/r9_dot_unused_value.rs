@@ -727,7 +727,7 @@ fn advanced_constructs_puns_loops_facets_annots_and_sinks() -> TestRes {
              .acc' = i + 1;\n\
              until i >= n;\n\
            };\n\
-           r.acc\n\
+           r.acc'\n\
          }",
     ];
     for src in positive {

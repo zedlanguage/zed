@@ -32,7 +32,7 @@ strictly_ascending_digests(digests: [Digest]) -> bool = loop i {
   if digest_cmp(da, db) >= 0 {
     ok' = false;
   };
-  ok
+  ok'
 };
 
 /// Sorts and deduplicates [digests] into canonical strictly ascending order.
@@ -67,7 +67,7 @@ sort_dedup_digests(digests: [Digest]) -> [Digest] = loop i {
     }
   };
   sorted' = if ins.done then ins.acc else ins.acc.push(d);
-  sorted
+  sorted'
 };
 
 /// Constructs a canonical [ProofCacheKey] with sorted, deduplicated digest lists.
@@ -139,14 +139,14 @@ proof_cache_key_digest(key: ProofCacheKey) -> Digest {
     while i < key.decides_digests.len;
     d = key.decides_digests[i] else #outOfBounds -> digest_zero();
     cur' = cur.write_digest(d);
-    cur
+    cur'
   };
   h2 = loop i {
     initial cur = h1.write_u64(key.interface_digests.len);
     while i < key.interface_digests.len;
     d = key.interface_digests[i] else #outOfBounds -> digest_zero();
     cur' = cur.write_digest(d);
-    cur
+    cur'
   };
   h2.finish
 }

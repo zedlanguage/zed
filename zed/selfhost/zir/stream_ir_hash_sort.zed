@@ -56,7 +56,7 @@ fill_zero_sigs(n: int) -> [NodeSig] {
     initial out: [NodeSig] = [];
     while i < n;
     out' = out.push(z);
-    out
+    out'
   }
 }
 
@@ -156,7 +156,7 @@ min_heap_push(heap: [int], val: int) -> [int] {
     } else {
       done' = true;
     };
-    h
+    h'
   }
 }
 
@@ -196,7 +196,7 @@ min_heap_pop(heap: [int]) -> #empty | #some(([int], int)) {
           done' = true;
         };
       };
-      h
+      h'
     };
     #some((h_fin, top))
   }
@@ -220,7 +220,7 @@ sort_indices_by_digest(order: [int], digests: [Digest]) -> [int] {
       while width < n;
       cur' = merge_pass_digest(cur, digests, width);
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }
@@ -244,7 +244,7 @@ local merge_pass_digest(xs: [int], digests: [Digest], width: int) -> [int] {
     end = min(start + width * 2, n);
     out' = merge_two_digest(xs, digests, start, mid, end, out);
     start' = end;
-    out
+    out'
   }
 }
 
@@ -278,7 +278,7 @@ local merge_two_digest(xs: [int], digests: [Digest], lo: int, mid: int, hi: int,
       out' = out.push(get_int(xs, j, 0));
       j' = j + 1;
     };
-    out
+    out'
   }
 }
 
@@ -299,7 +299,7 @@ sort_nodes_by_sig(xs: [int], sigs: [NodeSig]) -> [int] {
       while width < n;
       cur' = merge_pass_sig(cur, sigs, width);
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }
@@ -323,7 +323,7 @@ local merge_pass_sig(xs: [int], sigs: [NodeSig], width: int) -> [int] {
     end = min(start + width * 2, n);
     out' = merge_two_sig(xs, sigs, start, mid, end, out);
     start' = end;
-    out
+    out'
   }
 }
 
@@ -358,7 +358,7 @@ local merge_two_sig(xs: [int], sigs: [NodeSig], lo: int, mid: int, hi: int, acc:
       out' = out.push(get_int(xs, j, 0));
       j' = j + 1;
     };
-    out
+    out'
   }
 }
 
@@ -378,7 +378,7 @@ sort_canon_edges(edges: [CanonEdge]) -> [CanonEdge] {
       while width < n;
       cur' = merge_pass_edges(cur, width);
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }
@@ -401,7 +401,7 @@ local merge_pass_edges(xs: [CanonEdge], width: int) -> [CanonEdge] {
     end = min(start + width * 2, n);
     out' = merge_two_edges(xs, start, mid, end, out);
     start' = end;
-    out
+    out'
   }
 }
 
@@ -433,6 +433,6 @@ local merge_two_edges(xs: [CanonEdge], lo: int, mid: int, hi: int, acc: [CanonEd
       out' = out.push(eb);
       j' = j + 1;
     };
-    out
+    out'
   }
 }

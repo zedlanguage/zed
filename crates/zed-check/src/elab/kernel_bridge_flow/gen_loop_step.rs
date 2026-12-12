@@ -8,28 +8,23 @@ use zed_intern::SymId;
 use zed_kernel::{Prim, Term, TermId};
 use zed_span::Span;
 use zed_syntax::ast::{Expr, ExprId};
-use zed_zir::EdgeFact;
 
 use crate::elab::ElabError;
 use crate::elab::block_elab::kloop::{
-    KLoopMode, KStepLocalsSource, append_kloop_step_frame, build_kloop_mode, build_kloop_value,
-    eval_kloop_effects_and_bare,
+    KLoopMode, KStepLocalsSource, build_kloop_mode, build_kloop_value, eval_kloop_effects_and_bare,
 };
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_rec::wrap_z_combinator;
-use crate::elab::lower_gen_branch::TreeMode;
-use crate::elab::lower_gen_branch::deps::TreeDepCache;
-use crate::elab::lower_gen_parse::{ParsedLoopBody, PrimedUpdateKind, parse_loop_body_ast};
-use crate::elab::lower_gen_plan::topo_sort_step_local_slots;
+use crate::elab::lower_gen_parse::{ParsedLoopBody, parse_loop_body_ast};
+use crate::elab::lower_gen_plan::{StepItem, topo_sort_step_items};
 use crate::gen_check::GenLoopPlan;
 
 use super::gen_loop::{kint, kprim, kvar};
-use super::gen_loop_init::eval_kloop_initials;
+use super::gen_loop_init::{append_kloop_step_frame, eval_kloop_initials, eval_kstep_items};
 use super::gen_loop_step_ops::{
     LoopDefs, bind_kloop_vars, build_kbroken_exit_tuple, collect_loop_defs, emit_klazy_guards,
-    eval_klevel_breaks, eval_kstep_local_slot, finish_kstep_guards, push_kactive_loop, wrap_klets,
+    eval_klevel_breaks, finish_kstep_guards, push_kactive_loop, wrap_klets,
 };
-use super::gen_loop_tree::lower_ktree_expr;
 
 type KLetBinds = Vec<(SymId, TermId)>;
 type KLevelChunk = (KLetBinds, TermId, TermId);
@@ -221,6 +216,9 @@ fn build_kloop_step_fn(
     let mark = ctx.sym_undo.len();
     let rmark = ctx.gen_state.rebind_undo.len();
     bind_kloop_vars(ctx, plan, loop_defs, t_sym, &gv_syms);
+    let mut next_gv_syms: Vec<SymId> = gv_syms.clone();
+    let mut computed_primed = vec![false; plan.gen_vars.len()];
+    super::gen_loop_step_ops::bind_kloop_primed_vars(ctx, loop_defs, &next_gv_syms);
 
     let level_chunks = collect_kcheckpoint_levels(
         ctx,
@@ -229,6 +227,7 @@ fn build_kloop_step_fn(
         kmode,
         loop_defs,
         (t_sym, &gv_syms, fr_sym, &sl_syms),
+        (&mut next_gv_syms, &mut computed_primed),
         (oob_atom, skipped_atom),
         span,
     )?;
@@ -240,6 +239,7 @@ fn build_kloop_step_fn(
         loop_defs,
         step_fn_sym,
         (t_sym, &gv_syms, fr_sym, &sl_syms),
+        (&mut next_gv_syms, &mut computed_primed),
         (neg_map_syms, gen_var_idx, oob_atom, skipped_atom),
         span,
     )?;
@@ -272,7 +272,7 @@ fn build_kloop_step_fn(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "checkpoint level collector threads ctx, plan, parsed, body mode, defs, state syms, atoms, and span"
+    reason = "checkpoint level collector threads ctx, plan, parsed, body mode, defs, state syms, primed state, atoms, and span"
 )]
 fn collect_kcheckpoint_levels(
     ctx: &mut KernelLowerer<'_>,
@@ -281,41 +281,56 @@ fn collect_kcheckpoint_levels(
     kmode: KLoopMode,
     loop_defs: &LoopDefs,
     state_syms: (SymId, &[SymId], SymId, &[SymId]),
+    primed_state: (&mut [SymId], &mut [bool]),
     atoms: (SymId, SymId),
     span: Span,
 ) -> Result<Vec<KLevelChunk>, ElabError> {
     let (t_sym, gv_syms, fr_sym, sl_syms) = state_syms;
+    let (next_gv_syms, computed_primed) = primed_state;
     let num_levels = plan.checkpoints.checkpoints.len();
     if num_levels == 0 {
         return Ok(Vec::new());
     }
+    let sl_len = plan.step_locals.len();
     let step_local_idx: FastHashMap<SymId, usize> = plan
         .step_locals
         .iter()
         .enumerate()
         .map(|(i, s)| (s.name, i))
         .collect();
-    let mut computed = vec![false; plan.step_locals.len()];
+    let mut computed = vec![false; sl_len];
     let mut level_chunks: Vec<KLevelChunk> = Vec::with_capacity(num_levels);
     for k in 0..num_levels {
         let level = u32::try_from(k + 1).unwrap_or(1);
-        let mut ordered: Vec<usize> = plan.checkpoints.checkpoints[k]
-            .new_bindings
-            .iter()
-            .map(|&idx| idx as usize)
-            .filter(|&slot| !computed.get(slot).copied().unwrap_or(true))
-            .collect();
-        topo_sort_step_local_slots(ctx.ast, &step_local_idx, parsed, &mut ordered);
-        let mut sl_binds = Vec::with_capacity(ordered.len());
-        for slot in ordered {
-            computed[slot] = true;
-            let vterm = eval_kstep_local_slot(ctx, parsed, slot, span)?;
-            ctx.bind_scope(plan.step_locals[slot].name, sl_syms[slot]);
-            if let Some(sdef) = loop_defs.step_locals[slot] {
-                ctx.gen_state.rebind_def(sdef, sl_syms[slot]);
+        let mut items = Vec::new();
+        for &raw in &plan.checkpoints.checkpoints[k].new_bindings {
+            let idx = raw as usize;
+            if idx < sl_len {
+                if !computed[idx] {
+                    items.push(StepItem::Local(idx));
+                }
+            } else {
+                let gv_idx = idx - sl_len;
+                for (u_idx, upd) in parsed.primed_updates.iter().enumerate() {
+                    if upd.gv_idx == gv_idx && !computed_primed.get(gv_idx).copied().unwrap_or(true)
+                    {
+                        items.push(StepItem::Primed(u_idx));
+                    }
+                }
             }
-            sl_binds.push((sl_syms[slot], vterm));
         }
+        topo_sort_step_items(ctx.ast, &step_local_idx, parsed, &mut items);
+        let mut sl_binds = Vec::with_capacity(items.len());
+        eval_kstep_items(
+            ctx,
+            plan,
+            parsed,
+            loop_defs,
+            &items,
+            (sl_syms, &mut computed, next_gv_syms, computed_primed),
+            &mut sl_binds,
+            span,
+        )?;
         let broke_cond = eval_klevel_breaks(ctx, parsed, k, level, span)?;
         let break_tup = build_kbroken_exit_tuple(
             ctx,
@@ -343,22 +358,30 @@ fn build_kpost_checkpoint_tail(
     loop_defs: &LoopDefs,
     step_fn_sym: SymId,
     state_syms: (SymId, &[SymId], SymId, &[SymId]),
+    primed_state: (&mut [SymId], &mut [bool]),
     act_info: (&[Option<SymId>], &FastHashMap<SymId, usize>, SymId, SymId),
     span: Span,
 ) -> Result<TermId, ElabError> {
-    let (t_sym, gv_syms, fr_sym, sl_syms) = state_syms;
+    let (t_sym, _gv_syms, fr_sym, sl_syms) = state_syms;
+    let (next_gv_syms, computed_primed) = primed_state;
     let (neg_map_syms, gen_var_idx, oob_atom, skipped_atom) = act_info;
     let mark = ctx.sym_undo.len();
     let rmark = ctx.gen_state.rebind_undo.len();
-    let (mut let_binds, next_gv_syms) =
-        eval_kpost_locals_and_primed(ctx, plan, parsed, loop_defs, (gv_syms, sl_syms), span)?;
+    let mut let_binds = eval_kpost_locals_and_primed(
+        ctx,
+        plan,
+        parsed,
+        loop_defs,
+        (sl_syms, next_gv_syms, computed_primed),
+        span,
+    )?;
     let bare_sym = eval_kloop_effects_and_bare(
         ctx,
         plan,
         parsed,
         kmode,
         loop_defs,
-        &next_gv_syms,
+        next_gv_syms,
         &mut let_binds,
         span,
     )?;
@@ -366,7 +389,7 @@ fn build_kpost_checkpoint_tail(
         ctx,
         plan,
         kmode,
-        (t_sym, fr_sym, &next_gv_syms, sl_syms),
+        (t_sym, fr_sym, next_gv_syms, sl_syms),
         bare_sym,
         (oob_atom, skipped_atom),
         &mut let_binds,
@@ -379,7 +402,7 @@ fn build_kpost_checkpoint_tail(
         loop_defs,
         step_fn_sym,
         done_rec,
-        (t_sym, next_t_sym, next_fr_sym, &next_gv_syms),
+        (t_sym, next_t_sym, next_fr_sym, next_gv_syms),
         (neg_map_syms, gen_var_idx, oob_atom),
         span,
     )?;
@@ -393,10 +416,10 @@ fn eval_kpost_locals_and_primed(
     plan: &GenLoopPlan,
     parsed: &ParsedLoopBody,
     loop_defs: &LoopDefs,
-    syms: (&[SymId], &[SymId]),
+    state: (&[SymId], &mut [SymId], &mut [bool]),
     span: Span,
-) -> Result<(KLetBinds, Vec<SymId>), ElabError> {
-    let (gv_syms, sl_syms) = syms;
+) -> Result<KLetBinds, ElabError> {
+    let (sl_syms, next_gv_syms, computed_primed) = state;
     let step_local_idx: FastHashMap<SymId, usize> = plan
         .step_locals
         .iter()
@@ -419,47 +442,26 @@ fn eval_kpost_locals_and_primed(
             }
         }
     }
-    let mut post_ordered: Vec<usize> = (0..plan.step_locals.len())
+    let mut items: Vec<StepItem> = (0..plan.step_locals.len())
         .filter(|&s| !pre_computed[s])
+        .map(StepItem::Local)
         .collect();
-    topo_sort_step_local_slots(ctx.ast, &step_local_idx, parsed, &mut post_ordered);
-    let mut binds: Vec<(SymId, TermId)> = Vec::new();
-    for slot in post_ordered {
-        let vt = eval_kstep_local_slot(ctx, parsed, slot, span)?;
-        ctx.bind_scope(plan.step_locals[slot].name, sl_syms[slot]);
-        if let Some(sdef) = loop_defs.step_locals[slot] {
-            ctx.gen_state.rebind_def(sdef, sl_syms[slot]);
+    for (u_idx, upd) in parsed.primed_updates.iter().enumerate() {
+        if !computed_primed.get(upd.gv_idx).copied().unwrap_or(false) {
+            items.push(StepItem::Primed(u_idx));
         }
-        binds.push((sl_syms[slot], vt));
     }
-    let mut next_gv_syms: Vec<SymId> = gv_syms.to_vec();
-    for upd in &parsed.primed_updates {
-        let carry = kvar(next_gv_syms[upd.gv_idx], span, ctx);
-        let uterm = match upd.kind {
-            PrimedUpdateKind::Direct { expr: rhs, proj } => {
-                let raw = ctx.lower_expr_iter(rhs)?;
-                crate::elab::block_elab::destruct::project_kernel_loop_val(ctx, raw, proj, upd.span)
-            }
-            PrimedUpdateKind::CondTree(root) => {
-                let mode = TreeMode::Primed {
-                    primed_sym: upd.primed_sym,
-                    fact: Box::new(EdgeFact::unknown()),
-                };
-                let mut primed_cache = TreeDepCache::default();
-                lower_ktree_expr(
-                    ctx,
-                    root,
-                    &mode,
-                    carry,
-                    &parsed.break_stmt_levels,
-                    &mut primed_cache,
-                    upd.span,
-                )?
-            }
-        };
-        let ns = ctx.fresh_sym();
-        binds.push((ns, uterm));
-        next_gv_syms[upd.gv_idx] = ns;
-    }
-    Ok((binds, next_gv_syms))
+    topo_sort_step_items(ctx.ast, &step_local_idx, parsed, &mut items);
+    let mut binds: Vec<(SymId, TermId)> = Vec::new();
+    eval_kstep_items(
+        ctx,
+        plan,
+        parsed,
+        loop_defs,
+        &items,
+        (sl_syms, &mut pre_computed, next_gv_syms, computed_primed),
+        &mut binds,
+        span,
+    )?;
+    Ok(binds)
 }

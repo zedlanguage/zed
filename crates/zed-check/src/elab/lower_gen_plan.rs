@@ -10,14 +10,17 @@ use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, ExprId};
 use zed_zir::{
-    FrameAccessKind, FramePlanError, FrameWindowPlan, ThetaCheckpointSlot, ThetaError,
+    EdgeFact, FrameAccessKind, FramePlanError, FrameWindowPlan, ThetaCheckpointSlot, ThetaError,
     ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec,
-    ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopKind, ThetaStopSpec, validate_theta_plan,
+    ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopKind, ThetaStopSpec, ZirType,
+    validate_theta_plan,
 };
 
-use crate::elab::lower_expr_step::ZirLowerer;
+use crate::elab::lower_expr_step::{LowerStep, ZirLowerer};
+use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
+use crate::elab::lower_gen_body::LoopLowerState;
 use crate::elab::lower_gen_break::collect_expr_ident_syms;
-use crate::elab::lower_gen_parse::ParsedLoopBody;
+use crate::elab::lower_gen_parse::{ParsedLoopBody, PrimedUpdateKind};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::env::TypedUnit;
 use crate::gen_check::{ClosedFormLen, GenLoopPlan, GuardPos, StepCountKind};
@@ -135,44 +138,74 @@ pub(crate) fn attach_loop_plans_to_builder(ctx: &mut ZirLowerer<'_>, eid: ExprId
     ctx.builder.attach_theta_plan(theta);
 }
 
-/// Topologically orders `slots` in `O(|slots| log |slots| + |AST_edges|)` time
-/// so intra-level data dependencies (`y` referencing `x` declared later in the
-/// same `U_k \ U_{k-1}` or post-checkpoint batch) evaluate before consumers,
-/// breaking ties deterministically by ascending slot index.
-pub(crate) fn topo_sort_step_local_slots(
+/// Unified intra-step DAG node: either a top-level step-local slot (`0..S`) or
+/// an index into `ParsedLoopBody::primed_updates`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum StepItem {
+    Local(usize),
+    Primed(usize),
+}
+
+/// Topologically orders intra-step `items` (step-locals and primed updates) in
+/// `O(|items| log |items| + |AST_edges|)` time so every producer (`x` or `x'`)
+/// evaluates before any consumer in the same checkpoint level or post-checkpoint
+/// batch, breaking ties deterministically by ascending input position.
+pub(crate) fn topo_sort_step_items(
     ast: &AstArena,
     step_local_idx: &FastHashMap<SymId, usize>,
     parsed: &ParsedLoopBody,
-    slots: &mut Vec<usize>,
+    items: &mut Vec<StepItem>,
 ) {
-    slots.sort_unstable();
-    slots.dedup();
-    let n = slots.len();
+    let n = items.len();
     if n <= 1 {
         return;
     }
-    let pos_by_slot: FastHashMap<usize, usize> =
-        slots.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+    let mut pos_by_local: FastHashMap<usize, usize> = FastHashMap::default();
+    let mut pos_by_primed: FastHashMap<SymId, usize> = FastHashMap::default();
+    for (pos, &item) in items.iter().enumerate() {
+        match item {
+            StepItem::Local(s) => {
+                pos_by_local.insert(s, pos);
+            }
+            StepItem::Primed(u) => {
+                if let Some(upd) = parsed.primed_updates.get(u) {
+                    pos_by_primed.entry(upd.primed_sym).or_insert(pos);
+                }
+            }
+        }
+    }
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg: Vec<u32> = vec![0; n];
     let mut syms = Vec::new();
     let mut seen = FastHashSet::default();
-    for (idx, &slot) in slots.iter().enumerate() {
-        let Some(stmt_pos) = parsed.step_local_by_slot.get(slot).copied().flatten() else {
+    let mut edge_seen = FastHashSet::default();
+    for (idx, &item) in items.iter().enumerate() {
+        let root = match item {
+            StepItem::Local(slot) => parsed
+                .step_local_by_slot
+                .get(slot)
+                .copied()
+                .flatten()
+                .map(|p| parsed.step_local_stmts[p].value),
+            StepItem::Primed(u) => parsed.primed_updates.get(u).map(|upd| match upd.kind {
+                PrimedUpdateKind::Direct { expr, .. } | PrimedUpdateKind::CondTree(expr) => expr,
+            }),
+        };
+        let Some(expr) = root else {
             continue;
         };
         syms.clear();
         seen.clear();
-        collect_expr_ident_syms(
-            ast,
-            &[parsed.step_local_stmts[stmt_pos].value],
-            &mut syms,
-            &mut seen,
-        );
+        edge_seen.clear();
+        collect_expr_ident_syms(ast, &[expr], &mut syms, &mut seen);
         for &sym in &syms {
-            if let Some(&dep_slot) = step_local_idx.get(&sym)
-                && let Some(&dep_idx) = pos_by_slot.get(&dep_slot)
+            let dep_opt = step_local_idx
+                .get(&sym)
+                .and_then(|s| pos_by_local.get(s).copied())
+                .or_else(|| pos_by_primed.get(&sym).copied());
+            if let Some(dep_idx) = dep_opt
                 && dep_idx != idx
+                && edge_seen.insert(dep_idx)
             {
                 adj[dep_idx].push(idx);
                 indeg[idx] += 1;
@@ -189,7 +222,7 @@ pub(crate) fn topo_sort_step_local_slots(
     let mut emitted = vec![false; n];
     while let Some(Reverse(u)) = ready.pop() {
         emitted[u] = true;
-        ordered.push(slots[u]);
+        ordered.push(items[u]);
         for &v in &adj[u] {
             indeg[v] -= 1;
             if indeg[v] == 0 {
@@ -198,13 +231,13 @@ pub(crate) fn topo_sort_step_local_slots(
         }
     }
     if ordered.len() < n {
-        for (idx, &slot) in slots.iter().enumerate() {
+        for (idx, &item) in items.iter().enumerate() {
             if !emitted[idx] {
-                ordered.push(slot);
+                ordered.push(item);
             }
         }
     }
-    *slots = ordered;
+    *items = ordered;
 }
 
 fn classify_loop_kind(plan: &GenLoopPlan) -> ThetaLoopKind {
@@ -314,7 +347,7 @@ fn translate_checkpoints(plan: &GenLoopPlan) -> (Vec<ThetaCheckpointSlot>, Vec<O
             break_count: u32::try_from(cp.breaks.len().max(1)).unwrap_or(u32::MAX),
             new_step_locals,
             depends_on_levels,
-            reads_primed: plan.checkpoints.primed_in_decision_closure,
+            reads_primed: false,
         });
     }
     (out, assigned)
@@ -391,4 +424,53 @@ fn translate_key_only_split(
         key_only_slots: slots,
         cryptosafe_padded_bound: None,
     }
+}
+
+pub(crate) fn push_pre_while_step(
+    ctx: &mut ZirLowerer<'_>,
+    st: LoopLowerState,
+    cond_expr: ExprId,
+    work: &mut Vec<LowerStep>,
+    gen_state: &mut GenLowerState,
+) {
+    let resume_at = work.len();
+    gen_state.frames.push(GenLowerFrame {
+        resume_at,
+        kind: GenFrameKind::AfterLoopPreWhile(Box::new(st)),
+    });
+    work.push(LowerStep::PopNonTail);
+    ctx.non_tail_depth += 1;
+    work.push(LowerStep::EnterExpr(cond_expr));
+}
+
+pub(crate) fn build_loop_carried_facts(
+    gen_state_fact: &EdgeFact,
+    locals_state_fact: &EdgeFact,
+    frames_state_fact: &EdgeFact,
+    hist_state_fact: &EdgeFact,
+) -> ([EdgeFact; 8], [EdgeFact; 9]) {
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let carried = [
+        int_f.clone(),
+        int_f,
+        gen_state_fact.clone(),
+        locals_state_fact.clone(),
+        frames_state_fact.clone(),
+        hist_state_fact.clone(),
+        bool_f.clone(),
+        EdgeFact::unknown(),
+    ];
+    let theta_res = [
+        bool_f,
+        carried[0].clone(),
+        carried[1].clone(),
+        carried[2].clone(),
+        carried[3].clone(),
+        carried[4].clone(),
+        carried[5].clone(),
+        carried[6].clone(),
+        carried[7].clone(),
+    ];
+    (carried, theta_res)
 }

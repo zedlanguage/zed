@@ -45,7 +45,7 @@ local outputs_all_dead(outputs: [int], idx: ReplayIndex, removed: Map(int, int))
   v = outputs[i] else #outOfBounds -> -1;
   count = removed.get(v) else #notFound -> 0;
   dead' = replay_index_use_count(idx, v) <= count;
-  dead
+  dead'
 };
 
 /// Stores the pending deletions and the consumer edges already removed.
@@ -81,7 +81,7 @@ local release_inputs(st: PruneState, m: ZirModule, idx: ReplayIndex, inputs: [in
     }
   } else { cur.ready };
   cur' = cur with { ready = next, removed = counts };
-  cur
+  cur'
 };
 
 /// Checks the additional nonzero-divisor obligation for exact division and remainder.
@@ -163,7 +163,7 @@ replay_dead_pruning(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModO
     if outputs_all_dead(node_outputs_arr(m, nid), idx, empty) {
       found' = found.push(nid);
     };
-    found
+    found'
   };
   // The order of the initial stack matches the original matched-node sequence.
   final = loop {
@@ -177,7 +177,7 @@ replay_dead_pruning(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> BatchModO
         st' = prune_one(st with { ready = rest }, m, idx, nid);
       },
     };
-    st
+    st'
   };
   BatchModOut(batch: final.batch, module: m)
 }

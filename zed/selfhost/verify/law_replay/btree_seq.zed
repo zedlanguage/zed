@@ -99,7 +99,7 @@ fenwick_add(fw: Fenwick, idx: int, delta: int) -> Fenwick {
     while i > 0 && i < tree.len;
     tree' = set_int(tree, i, get_int(tree, i, 0) + delta);
     i' = i + bitAnd(i, -i);
-    tree
+    tree'
   };
   Fenwick(tree: next_tree, total: fw.total + delta)
 }
@@ -123,7 +123,7 @@ fenwick_find(fw: Fenwick, target: int) -> #some((int, int)) | #none = if target 
     initial bit = 1;
     while shl(bit, 1) <= n;
     bit' = shl(bit, 1);
-    bit
+    bit'
   };
   st = loop {
     initial pos = 0;
@@ -170,7 +170,7 @@ local build_leaf_level(t: RegionNodeTree, slice: [int]) {
     level' = level.push((alloc.id, chunk.len));
     offset' = end;
     {
-      .tree = cur_t;
+      .tree = cur_t';
       .level = level;
     }
   }
@@ -215,8 +215,8 @@ local build_branch_level(t: RegionNodeTree, level: [(int, int)]) {
     next_level' = next_level.push((alloc.id, grp.total));
     offset' = end;
     {
-      .tree = cur_t;
-      .level = next_level;
+      .tree = cur_t';
+      .level = next_level';
     }
   }
 }
@@ -242,8 +242,8 @@ local build_region_tree(t: RegionNodeTree, slice: [int]) -> AllocBNodeOut = if s
     cur_t' = up.tree;
     cur_lvl' = up.level;
     {
-      .tree = cur_t;
-      .level = cur_lvl;
+      .tree = cur_t';
+      .level = cur_lvl';
     }
   };
   root_pair = top.level[0] else #outOfBounds -> (btree_no_parent(), 0);
@@ -277,7 +277,7 @@ region_node_tree_build(m: ZirModule, bfs_regions: [int]) -> RegionNodeTree {
       built = build_region_tree(t1, reg.nodes);
       cur_t' = built.tree with { roots = set_int(built.tree.roots, rid, built.id) };
     };
-    cur_t
+    cur_t'
   }
 }
 
@@ -395,13 +395,13 @@ region_node_tree_rank_of(t: RegionNodeTree, nid: int) -> #some(int) | #none {
             } else {
               acc' = acc + get_int(counts, j, 0);
             };
-            acc
+            acc'
           },
           #leaf(_) -> 0,
         };
         rank' = rank + add_left;
         cur' = p;
-        rank
+        rank'
       };
       #some(total_rank)
     }
@@ -469,14 +469,14 @@ region_node_tree_collect_region(t: RegionNodeTree, rid: int) -> [int] {
                 while j < children.len;
                 rev_idx = children.len - 1 - j;
                 s' = s.push(get_int(children, rev_idx, -1));
-                s
+                s'
               };
               stack' = next_stk;
             },
           };
         },
       };
-      out
+      out'
     }
   }
 }

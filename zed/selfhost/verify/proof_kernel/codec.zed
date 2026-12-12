@@ -82,7 +82,7 @@ local write_chain_node(
     while i < claims.len;
     c = claims[i] else #outOfBounds -> expr_bool(false);
     cur' = write_expr_iter(cur, c);
-    cur
+    cur'
   };
   w_out = writer_count(w_claims, steps.len);
   next_stack = loop i {
@@ -91,7 +91,7 @@ local write_chain_node(
     rev = steps.len - 1 - i;
     s = steps[rev] else #outOfBounds -> #assume(AssumeTerm(why: ""));
     acc' = acc.push(#term(s));
-    acc
+    acc'
   };
   WriteStep(writer: w_out, stack: next_stack)
 }
@@ -122,7 +122,7 @@ local write_cases_node(
     arm = arms[rev] else #outOfBounds -> CaseArm(value: #bool(false), body: #assume(AssumeTerm(why: "")));
     // Push body before value so LIFO emits `value` followed by `body` for each arm.
     acc' = acc.push(#term(arm.body)).push(#val(arm.value));
-    acc
+    acc'
   };
   WriteStep(writer: w_out, stack: next_stack)
 }
@@ -156,7 +156,7 @@ local write_term_node(w: Writer, term: ProofTerm, stack: [EncodeItem]) -> WriteS
       while i < u.args.len;
       a = u.args[i] else #outOfBounds -> expr_bool(false);
       cur' = write_expr_iter(cur, a);
-      cur
+      cur'
     };
     WriteStep(writer: w_out, stack:)
   },
@@ -200,7 +200,7 @@ local write_proof_term(w: Writer, root: ProofTerm) -> Writer = loop {
       stack' = step.stack;
     },
   };
-  cur
+  cur'
 };
 
 /// Computes the canonical framed `Domain::Cert` BLAKE3-256 digest of [term].

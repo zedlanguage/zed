@@ -100,10 +100,10 @@ local finish_result(
         while i < plan.key_only_split.key_only_slots.len;
         slot = plan.key_only_split.key_only_slots[i] else #outOfBounds -> 0;
         vals' = vals.push(#int(wrapping_i64(min(t, I64_MAX) * 10 + slot)));
-        vals
+        vals'
       };
       out' = out.push(row);
-      out
+      out'
     };
     #some(all)
   };
@@ -143,7 +143,7 @@ local run_step(plan: ThetaLoopPlan, input: ThetaEvalInput, t: int, gen: [ThetaVa
         v -> match v.checkpoint_level { #none -> true, #some(_) -> false },
       };
       out' = if late then (out.set(i, eval_step_local_ref(plan, i, t, gen)) else #outOfBounds -> []) else out;
-      out
+      out'
     };
     (eval_next_gen_vars_ref(plan, t, gen), locals, check_post_step_stop(plan, input, t))
   }
@@ -168,7 +168,7 @@ eval_theta_plan_ref(plan: ThetaLoopPlan, input: ThetaEvalInput) -> #ok(ThetaEval
       initial vs: [ThetaVal] = [];
       while i < plan.step_locals.len;
       vs' = vs.push(#frameOutOfBounds);
-      vs
+      vs'
     };
     (t, gen, locals, history, exit_reason) = loop _frame {
       initial t = 0;
@@ -184,7 +184,7 @@ eval_theta_plan_ref(plan: ThetaLoopPlan, input: ThetaEvalInput) -> #ok(ThetaEval
       t' = t + 1;
       gen' = gs;
       locals' = vs;
-      (t, gen, locals, history, exit_reason)
+      (t', gen', locals', history', exit_reason')
     };
     match exit_reason {
       #some(r) -> #ok(finish_result(plan, t, gen, locals, history, r)),

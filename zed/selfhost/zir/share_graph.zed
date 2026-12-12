@@ -159,7 +159,7 @@ compute_deepest_shared_lambdas(
       deepest.push(own)
     },
   };
-  deepest
+  deepest'
 };
 
 /// Returns `(lam_nid, lam_val)` of the deepest `#maybeShared` enclosing lambda crossed when referencing [val]
@@ -324,7 +324,7 @@ local compute_call_graph_sccs(
     initial b = fill_bools(m.nodes.len, false);
     while i < ids.len;
     b' = set_bool(b, get_int(ids, i, -1), true);
-    b
+    b'
   };
   (builder, fp0) = collect_call_edges(m, par_node, region_parallel, region_func, func_is_parallel_entry);
   call_graph = digraph_builder_build(builder);
@@ -339,18 +339,18 @@ local compute_call_graph_sccs(
           initial acc: [FuncId] = [];
           while k < comp.len;
           acc' = acc.push((comp[k] else #outOfBounds -> node_id(0)).raw);
-          acc
+          acc'
         };
         out.push(ids)
       },
     };
-    out
+    out'
   };
   seeds = loop i {
     initial st: [int] = [];
     while i < fp0.len;
     st' = if get_bool(fp0, i, false) then st.push(i) else st;
-    st
+    st'
   };
   empty: [int] = [];
   // Propagate parallelism to every function reachable over call edges (worklist, each node pushed once).
@@ -369,11 +369,11 @@ local compute_call_graph_sccs(
         f' = set_bool(f, v, true);
         st' = st.push(v);
       };
-      (st, f)
+      (st', f')
     };
     stack' = st;
     fp' = fp2;
-    (stack, fp)
+    (stack', fp')
   };
   (func_parallel, scc.component_of, call_scc_order)
 }

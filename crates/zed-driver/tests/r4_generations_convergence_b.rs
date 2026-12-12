@@ -139,9 +139,9 @@ fn r4_generations_adversarial_and_failure_as_data_controls() -> TestResult {
         Err(WavefrontError::NonPositiveTimeDependence { dt: -1, dx: 0 })
     ));
 
-    // 3. Cyclic dependence rejection (surface `gen-check` + 1D stencil `dt == 0` + 2D DP cycle).
+    // 3. Pre-step primed read & cyclic dependence rejection (surface `gen-check` + 1D/2D DP cycles).
     assert_gen_check_code(
-        "f() = loop { initial .x = 0; x' = x + 1; y = x' + 1; until x' > 10; };",
+        "f() = loop { initial .x = 0; while x' < 10; x' = x + 1; };",
         E_GEN_PRIMED_READ,
     );
     assert!(matches!(

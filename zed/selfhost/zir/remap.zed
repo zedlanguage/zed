@@ -282,7 +282,7 @@ is_zir_diagonal_identity(width_bits: int, basis_masks: [int]) -> bool {
       while j < width_bits && ok;
       ok' = get_int(basis_masks, j, -1) == bit;
       bit' = bit * 2;
-      ok
+      ok'
     }
   }
 }
@@ -305,7 +305,7 @@ local apply_gf2(bits: int, masks: [int]) -> int {
       acc' = bitXor(acc, get_int(masks, j, 0));
     };
     cur' = cur div 2;
-    acc
+    acc'
   }
 }
 
@@ -330,7 +330,7 @@ verify_zir_gf2_inverse(width_bits: int, basis_masks: [int], inverse_masks: [int]
       bm = get_int(basis_masks, j, -1);
       im = get_int(inverse_masks, j, -1);
       ok' = bm >= 0 && bm < limit && im >= 0 && im < limit;
-      ok
+      ok'
     };
     if !bounds_ok { false } else {
       loop j {
@@ -341,7 +341,7 @@ verify_zir_gf2_inverse(width_bits: int, basis_masks: [int], inverse_masks: [int]
         im = get_int(inverse_masks, j, 0);
         ok' = apply_gf2(bm, inverse_masks) == e && apply_gf2(im, basis_masks) == e;
         e' = e * 2;
-        ok
+        ok'
       }
     }
   }
@@ -359,7 +359,7 @@ local pow2_exact(n: int) -> int {
     initial p = 1;
     while i < n;
     p' = p * 2;
-    p
+    p'
   }
 }
 
@@ -405,7 +405,7 @@ zir_cert_is_affine(root: ZirInjectivityCert) -> bool {
           while i < cert.sub_witnesses.len;
           sub = cert.sub_witnesses[i] else #outOfBounds -> root;
           stk' = stk.push(sub);
-          stk
+          stk'
         };
       },
       _ -> {
@@ -413,7 +413,7 @@ zir_cert_is_affine(root: ZirInjectivityCert) -> bool {
         ok' = detail_is_affine_leaf(cert.detail);
       },
     };
-    ok
+    ok'
   }
 }
 

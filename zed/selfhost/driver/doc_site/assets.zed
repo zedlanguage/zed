@@ -189,13 +189,13 @@ local sort_search_rows(xs: [SearchRow]) -> [SearchRow] {
               j' = j + 1;
             };
           };
-          out
+          out'
         };
         lo' = hi;
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }

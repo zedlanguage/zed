@@ -203,7 +203,7 @@ port_keypaths_disjoint(m: ZirModule, idx: ReplayIndex, n1: int, n2: int) -> bool
               st1 = k1.keypath.steps[i] else #outOfBounds -> #rank(0);
               st2 = k2.keypath.steps[i] else #outOfBounds -> #rank(0);
               status' = compare_key_steps(m, idx, st1, st2);
-              status
+              status'
             };
             res == 1
           }

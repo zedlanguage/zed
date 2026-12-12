@@ -94,9 +94,9 @@ replay_gen_key_only_split(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> Bat
         nid,
         op,
       ) else cur;
-      cur
+      cur'
     };
-    st
+    st'
   }
 }
 

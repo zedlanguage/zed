@@ -255,7 +255,7 @@ local emit_checkpoint(
     };
     app' = a0;
     buf' = b0;
-    (app, buf)
+    (app', buf')
   };
   c = st.ctrl;
   (a2, brk_fires) = emit_break_pred(a1, st.cur_reg, st.t, get_int(c, 3, 0), get_int(c, 4, 0), cp.level, span);
@@ -428,7 +428,7 @@ local fill_normal_post_checkpoint(
     };
     app' = a0;
     buf' = b0;
-    (app, buf)
+    (app', buf')
   };
   c0 = get_int(ctrl, 0, 0);
   c1 = get_int(ctrl, 1, 0);

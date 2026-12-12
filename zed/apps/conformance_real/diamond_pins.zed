@@ -280,7 +280,7 @@ pin_key_fp(bs: [int], seed: int[0..=4398046511103]) -> int[0..=4398046511103] = 
   initial h: int[0..=4398046511103] = seed;
   while i < bs.len;
   h' = bitAnd(bitXor(h, bp_get(bs, i)) * 1000003 + 1469598103, 4398046511103);
-  h
+  h'
 };
 
 /// Builds a power-of-2 open-addressed [DiamondPinTable] in `O(N)` for `O(1)` zero-alloc lookups.
@@ -289,7 +289,7 @@ build_pin_index_o1(pins: [PinRecord]) -> DiamondPinTable {
     initial c = 16;
     while c < pins.len * 4 && c < 1048576;
     c' = c * 2;
-    c
+    c'
   };
   cap: int[16..=1048576] = if raw_cap < 16 then 16 else if raw_cap > 1048576 then 1048576 else raw_cap;
   neg1 = for _ in 0..<cap { -1 };
@@ -363,7 +363,7 @@ lookup_pin_index_o1(tbl: DiamondPinTable, hi: int[0..=4398046511103], lo: int[0.
               idx' = if idx + 1 == cap then 0 else idx + 1;
               rem' = rem - 1;
             };
-            res
+            res'
           };
           if found == -2 then -1 else found
         }

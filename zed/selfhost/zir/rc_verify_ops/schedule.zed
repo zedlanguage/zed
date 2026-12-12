@@ -32,7 +32,7 @@ local clear_pos(pos_of: [int], nodes: [NodeId]) -> [int] = loop i {
   if nid >= 0 && nid < acc.len {
     acc' = set_int(acc, nid, -1);
   };
-  acc
+  acc'
 };
 
 /// Returns whether any local producer of [nid] is not scheduled before it (the closure passed to Rust
@@ -67,7 +67,7 @@ local has_late_producer(
       // An unset position is Rust's `u32::MAX`, which is never earlier than the consumer.
       p = get_int(pos_of, get_int(prods, i, -1), -1);
       bad' = p < 0 || p >= u_pos;
-      bad
+      bad'
     },
   ),
 };
@@ -113,7 +113,7 @@ verify_node_schedule(
     } else {
       acc' = set_int(acc, nid, pos);
     };
-    (acc, bad)
+    (acc', bad')
   };
   missing = loop i {
     initial miss = -1;
@@ -122,7 +122,7 @@ verify_node_schedule(
     if get_int(filled, nid, -1) < 0 {
       miss' = nid;
     };
-    miss
+    miss'
   };
   if bad_nid >= 0 { #err(#nodeOrderMismatch(rid, bad_nid)) } else if missing >= 0 {
     #err(#nodeOrderMismatch(rid, missing))

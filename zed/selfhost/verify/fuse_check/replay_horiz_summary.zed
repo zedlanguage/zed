@@ -93,7 +93,7 @@ horiz_summary_build(m: ZirModule) -> ModuleHorizSummary {
     initial st = d0;
     while i < roots.len;
     st' = dfs_region_tree(m, get_int(roots, i, -1), st);
-    st
+    st'
   };
   empty_prefixes: [[int]] = [];
   ModuleHorizSummary(
@@ -103,7 +103,7 @@ horiz_summary_build(m: ZirModule) -> ModuleHorizSummary {
       initial ps = empty_prefixes;
       while i < nr;
       ps' = ps.push([]);
-      ps
+      ps'
     },
     has_prefix: fill_bools(nr, false),
   )
@@ -132,7 +132,7 @@ horiz_ensure_prefix(s: ModuleHorizSummary, m: ZirModule, rid: int) -> ModuleHori
     nxt = if get_int(s.node_impure, get_int(nodes, i, -1), -1) >= 0 then running + 1 else running;
     running' = nxt;
     out' = out.push(nxt);
-    out
+    out'
   };
   s with {
     barrier_prefixes = s.barrier_prefixes.set(rid, prefix) else #outOfBounds -> [],
@@ -172,7 +172,7 @@ horiz_first_barrier_between(
         initial found = -1;
         while lo + 1 + i < hi && found < 0;
         found' = get_int(s.node_impure, get_int(nodes, lo + 1 + i, -1), -1);
-        found
+        found'
       }
     }
   }
@@ -205,15 +205,15 @@ local find_root_regions(m: ZirModule, nr: int) -> [int] {
       initial h = hp;
       while j < children.len;
       h' = set_bool(h, get_int(children, j, -1), true);
-      h
+      h'
     };
-    hp
+    hp'
   };
   loop i {
     initial out = [];
     while i < nr;
     out' = if get_bool(has_parent, i, true) then out else out.push(i);
-    out
+    out'
   }
 }
 
@@ -255,7 +255,7 @@ local dfs_region_tree(m: ZirModule, root: int, dfs: HorizDfs) -> HorizDfs = loop
       st' = dfs_frame(m, st with { stack = rest }, fr);
     },
   };
-  st
+  st'
 };
 
 /// Processes one [HorizFrame].
@@ -280,7 +280,7 @@ local dfs_frame(m: ZirModule, d: HorizDfs, fr: HorizFrame) -> HorizDfs = match f
         initial e = d1.earliest_use;
         while i < reg.results.len;
         e' = record_use(m, d1.active_pos, e, get_int(reg.results, i, -1));
-        e
+        e'
       };
       d1 with { earliest_use = eu }
     },
@@ -291,7 +291,7 @@ local dfs_frame(m: ZirModule, d: HorizDfs, fr: HorizFrame) -> HorizDfs = match f
       initial ci = -1;
       while i < child_len && ci < 0;
       ci' = get_int(d.region_impure, get_int(d.child_pool, child_start + i, -1), -1);
-      ci
+      ci'
     };
     own = get_int(d.node_impure, nid, -1);
     impure = if own >= 0 then own else child_impure;
@@ -326,7 +326,7 @@ local dfs_step_node(m: ZirModule, d: HorizDfs, rid: int, pos: int, nid: int) -> 
     initial e = d.earliest_use;
     while i < ins.len;
     e' = record_use(m, ap, e, get_int(ins, i, -1));
-    e
+    e'
   };
   direct = if is_node_directly_impure(m, nid) then nid else -1;
   d1 = d with {
@@ -349,7 +349,7 @@ local dfs_step_node(m: ZirModule, d: HorizDfs, rid: int, pos: int, nid: int) -> 
       initial s = st1;
       while j < children.len;
       s' = s.push(#enterRegion(get_int(children, children.len - 1 - j, -1)));
-      s
+      s'
     };
     d1 with { child_pool = d1.child_pool ++ children, stack = st2 }
   }

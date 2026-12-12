@@ -303,7 +303,7 @@ is_non_letter_alphabetic(cp: int) -> bool = if cp < 0x0345 || cp > 0x1F189 { fal
     } else {
       hi' = mid;
     };
-    lo
+    lo'
   };
   if idx >= NLA_PACKED.len() { false } else {
     packed = NLA_PACKED[idx] else #outOfBounds -> 0;

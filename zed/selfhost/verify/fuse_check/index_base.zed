@@ -153,7 +153,7 @@ collect_kind_children(m: ZirModule, kind: NodeKind) -> [int] = match kind {
       while i < arms.len;
       arm = arms[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
       out' = out.push(arm.handler);
-      out
+      out'
     };
     match def_arm { #none -> with_arms, #some(dr) -> with_arms.push(dr) }
   },
@@ -241,7 +241,7 @@ local record_child_parents(m: ZirModule, parent: int, kind: NodeKind, region_par
     if child >= 0 && child < rp.len {
       rp' = set_int(rp, child, parent);
     };
-    rp
+    rp'
   }
 }
 
@@ -278,7 +278,7 @@ local build_value_tables(m: ZirModule) -> ValueTables = loop vid {
       vc' = set_int(vc, vid, cid);
     };
   };
-  ValueTables(value_producer: vp, value_const: vc)
+  ValueTables(value_producer: vp', value_const: vc')
 };
 
 /// Processes one region during [verify_index_core_build], updating use counts and parents.
@@ -308,17 +308,17 @@ local scan_region_tables(m: ZirModule, rid: int, acc: RegTables) -> RegTables {
         initial cur_uc = nuc;
         while k < ins.len;
         cur_uc' = inc_use(cur_uc, get_int(ins, k, -1));
-        cur_uc
+        cur_uc'
       };
     };
-    RegTables(uc: nuc, rp: nrp, np: nnp)
+    RegTables(uc: nuc', rp: nrp', np: nnp')
   };
   // Count every exit result edge of the region.
   uc_done = loop ri {
     initial cur_uc = after_nodes.uc;
     while ri < reg.results.len;
     cur_uc' = inc_use(cur_uc, get_int(reg.results, ri, -1));
-    cur_uc
+    cur_uc'
   };
   RegTables(uc: uc_done, rp: after_nodes.rp, np: after_nodes.np)
 }
@@ -345,9 +345,9 @@ local count_keypath_uses(m: ZirModule, counts: [int]) -> [int] = loop i {
     while k < kp.keypath.steps.len;
     step = kp.keypath.steps[k] else #outOfBounds -> #rank(0);
     cur' = match key_step_dynamic_value(step) { #some(dep) -> inc_use(cur, dep), #none -> cur };
-    cur
+    cur'
   };
-  uc
+  uc'
 };
 
 /// Builds all six structural tables of [VerifyIndexCore] in a single `O(V + E)` pass.
@@ -368,7 +368,7 @@ verify_index_core_build(m: ZirModule) -> VerifyIndexCore {
     initial rt = init_rt;
     while rid < m.regions.len;
     rt' = scan_region_tables(m, rid, rt);
-    rt
+    rt'
   };
   // Keypath sources and dynamic keys count as uses, as in `VerifyIndex::build`.
   uc_kp = count_keypath_uses(m, reg_pass.uc);
@@ -379,7 +379,7 @@ verify_index_core_build(m: ZirModule) -> VerifyIndexCore {
     if info.node >= 0 && info.node < tbl.len {
       tbl' = set_int(tbl, info.node, ri);
     };
-    tbl
+    tbl'
   };
   VerifyIndexCore(
     value_producer: vt.value_producer,
@@ -474,5 +474,5 @@ core_is_in_region_subtree(core: VerifyIndexCore, root: int, target: int) -> bool
     cur' = get_int(core.region_parent, cur, -1);
     steps' = steps + 1;
   };
-  found
+  found'
 };

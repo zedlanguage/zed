@@ -467,24 +467,28 @@ mod tests {
             ("f() -> int = 0;\n", None),
             ("f() = loop i { while i < 1; };\n", None),
             (
-                "f() -> int { w = loop i { initial acc = 0; while i < 2; acc' = acc + 1; loop j { initial s = acc; while j < 2; s' = s + 1; w::frames[0] else #outOfBounds -> s } }; w }\n",
-                Some(BareEvalSite::PerStepPostCommit),
+                "f() -> int { w = loop i { initial acc = 0; while i < 2; acc' = acc + 1; loop j { initial s = acc; while j < 2; s' = s + 1; w::frames[0] else #outOfBounds -> s' } }; w }\n",
+                Some(BareEvalSite::PerStepInStep),
             ),
             (
                 "f() -> int = loop i { initial acc = 0; while i < 3; acc' = acc + 1; { k = if acc == 2 { break; 0 } else { 1 }; acc + k } };\n",
-                Some(BareEvalSite::PerStepPostCommit),
+                Some(BareEvalSite::PerStepInStep),
             ),
             (
                 "f() -> int = loop i { initial acc = 0; while i < 3; acc' = acc + 1; acc + if acc == 2 { break; 0 } else { 1 } };\n",
-                Some(BareEvalSite::PerStepPostCommit),
+                Some(BareEvalSite::PerStepInStep),
             ),
             (
-                "f() -> int = loop i { initial acc = 10; while i < 0; acc' = acc + 1; loop j { initial s = acc; while j < 2; s' = s + 1; until s' >= 12; s } };\n",
+                "f() -> int = loop i { initial acc = 10; while i < 0; acc' = acc + 1; loop j { initial s = acc'; while j < 2; s' = s + 1; until s' >= 12; s' } };\n",
                 Some(BareEvalSite::PostTheta),
             ),
             (
-                "f() -> int = loop i { initial acc = 4; while i < 2; acc' = acc + 1; { h(x: int) -> int { return x + acc; } lam = (y: int) -> { return y + acc; }; h(1) + lam(2) } };\n",
+                "f() -> int = loop i { initial acc = 4; while i < 2; acc' = acc + 1; { h(x: int) -> int { return x + acc'; } lam = (y: int) -> { return y + acc'; }; h(1) + lam(2) } };\n",
                 Some(BareEvalSite::PostTheta),
+            ),
+            (
+                "f() -> int = loop i { initial acc = 4; while i < 2; acc' = acc + 1; acc };\n",
+                Some(BareEvalSite::PerStepStateOnly),
             ),
         ];
         for (src, want) in cases {

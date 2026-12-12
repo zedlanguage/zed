@@ -145,7 +145,7 @@ lin_ctx_consume_all(c: LinCtx, consumed: TokenSet, toks: TokenSet, reason: Utf8S
           err' = #some(e);
         },
       };
-      (cur, err)
+      (cur', err')
     };
     (final_set, err_opt) = res;
     match err_opt { #some(e) -> #err(e), #none -> #ok(final_set) }
@@ -234,7 +234,7 @@ lin_ctx_consume_poly_all(
       if !inserted {
         pv' = match tok { #val(v) -> lin_ctx_record_poly_viol(c, pv, v, reason), #rootPort(_) -> pv };
       };
-      (cur, pv)
+      (cur', pv')
     }
   }
 }
@@ -279,7 +279,7 @@ child_used_owned(c: LinCtx, s: TokenSummary, include_ret: bool, fwd: [ValueId], 
             },
           };
         };
-        (used, err)
+        (used', err')
       };
       (used_f, err_opt) = res;
       match err_opt { #some(e) -> #err(e), #none -> #ok(used_f) }
@@ -326,6 +326,6 @@ child_used_poly_owned(
       used' = u2;
       pv' = pv2;
     };
-    (used, pv)
+    (used', pv')
   }
 }

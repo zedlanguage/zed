@@ -44,7 +44,7 @@ local push_type_pairs(stk: [TypePair], xs: [ZirType], ys: [ZirType]) -> [TypePai
     ta = xs[i] else #outOfBounds -> #unknown;
     tb = ys[i] else #outOfBounds -> #unknown;
     out' = out.push(TypePair(a: ta, b: tb));
-    out
+    out'
   }
 }
 
@@ -70,7 +70,7 @@ local push_record_pairs(stk: [TypePair], fa: [ZirRecordField], fb: [ZirRecordFie
       } else {
         out' = out.push(TypePair(a: a.ty, b: b.ty));
       };
-      (out, ok)
+      (out', ok')
     }
   }
 }
@@ -140,7 +140,7 @@ zir_type_eq(a: ZirType, b: ZirType) -> bool {
     (nxt, ok) = step_zir_type_eq(p.a, p.b, rest);
     stk' = nxt;
     eq' = ok;
-    eq
+    eq'
   }
 }
 
@@ -158,7 +158,7 @@ local push_fields(stk: [ZirType], fields: [ZirRecordField]) -> [ZirType] {
     while i < fields.len;
     f = fields[i] else #outOfBounds -> ZirRecordField(field: sym_id(-1), ty: #unknown);
     out' = out.push(f.ty);
-    out
+    out'
   }
 }
 
@@ -235,7 +235,7 @@ fn_type_has_state(ty: ZirType) -> bool {
           stk' = rest;
         },
       };
-      hit
+      hit'
     }
   }
 }
@@ -316,7 +316,7 @@ fn_sig_has_unknown(params: [ZirType], results: [ZirType]) -> bool {
         stk' = rest;
       },
     };
-    hit
+    hit'
   }
 }
 
@@ -349,9 +349,9 @@ mark_initial_non_token_origins(
       if !get_bool(cls_fixed_state, ov, false) && is_non_token_output(m, nid, slot) {
         inner' = set_bool(inner, ov, true);
       };
-      inner
+      inner'
     };
-    cur
+    cur'
   };
   // Pass 2: mark every ElseHandler exception-atom param 0.
   loop rid {
@@ -365,7 +365,7 @@ mark_initial_non_token_origins(
         cur' = set_bool(cur, p0, true);
       };
     };
-    cur
+    cur'
   }
 }
 
@@ -391,7 +391,7 @@ local check_fn_sig_lists(stk: [TypePair], xs: [ZirType], ys: [ZirType]) -> ([Typ
     } else if (type_has_state(x) || type_has_state(y)) && !zir_type_eq(x, y) {
       ok' = false;
     };
-    (out, ok)
+    (out', ok')
   }
 }
 
@@ -431,6 +431,6 @@ fn_state_types_compatible(a: ZirType, b: ZirType) -> bool {
     };
     stk' = nxt;
     ok' = step_ok;
-    ok
+    ok'
   }
 }

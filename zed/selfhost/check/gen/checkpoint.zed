@@ -439,38 +439,15 @@ check_break_checkpoint_acyclicity(
   plan: BreakCheckpointPlan,
   dag: BreakDagInput,
   fallback_span: Span,
-) -> CheckEnv {
-  e1 = if !plan.acyclic {
-    sp = if dag.breaks.len > 0 { match dag.breaks[0] { #outOfBounds -> fallback_span, b -> b.span } } else {
-      fallback_span
-    };
-    emit_gen_error_with_note(
-      env,
-      E_GEN_BREAK_CHECKPOINT_CYCLE,
-      sp,
-      "cyclic intra-step break-checkpoint dependency graph is forbidden",
-      "break the dependency cycle between step-local bindings and `break;` guards",
-    )
-  } else { env };
-  if plan.primed_in_decision_closure {
-    sp = loop i {
-      initial .f = fallback_span;
-      initial done = false;
-      while !done && i < dag.breaks.len;
-      (f', done') = match dag.breaks[i] {
-        #outOfBounds -> (f, done),
-        b -> if b.direct_reads_primed then (b.span, true) else (f, done),
-      };
-    }.f;
-    sp2 = if sp.start.raw == fallback_span.start.raw && dag.breaks.len > 0 {
-      match dag.breaks[0] { #outOfBounds -> fallback_span, b -> b.span }
-    } else { sp };
-    emit_gen_error_with_note(
-      e1,
-      E_GEN_BREAK_CHECKPOINT_CYCLE,
-      sp2,
-      "primed variable entered a `break;` checkpoint decision closure",
-      "move primed checks into `until` guards or read the previous-frame unprimed variable",
-    )
-  } else { e1 }
-}
+) -> CheckEnv = if !plan.acyclic {
+  sp = if dag.breaks.len > 0 { match dag.breaks[0] { #outOfBounds -> fallback_span, b -> b.span } } else {
+    fallback_span
+  };
+  emit_gen_error_with_note(
+    env,
+    E_GEN_BREAK_CHECKPOINT_CYCLE,
+    sp,
+    "cyclic intra-step loop dependency or break-checkpoint graph is forbidden",
+    "break the dependency cycle between step-locals, primed updates (`x'`), and `break;` guards",
+  )
+} else { env };

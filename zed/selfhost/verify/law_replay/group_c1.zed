@@ -86,7 +86,7 @@ replay_fix_unfolding(m: ZirModule, idx: ReplayIndex, ctx: LawReplayContext, b: R
       nid,
       body,
     ) else st;
-    st
+    st'
   }
 }
 
@@ -138,7 +138,7 @@ local any_const_input(m: ZirModule, idx: ReplayIndex, inputs: [int]) -> bool = l
   if !(replay_index_const_of(idx, m, v) is #none) {
     hit' = true;
   };
-  hit
+  hit'
 };
 
 /// Attempts a one-step peel of one matched `Theta` node.
@@ -195,7 +195,7 @@ local try_unfold_theta_one(
         old_o = outputs[j] else #outOfBounds -> -1;
         new_o = g.outs[j] else #outOfBounds -> -1;
         bb' = replay_batch_substitute(bb, old_o, new_o);
-        bb
+        bb'
       };
       b2 = replay_batch_mark_covered(replay_batch_mark_dead(b1, nid), nid);
       BatchModOut(batch: b2, module: g.module)
@@ -222,7 +222,7 @@ local unfold_child_regions(m: ZirModule, n: Node) -> [int] = match n.kind {
       while i < arm_list.len;
       a = arm_list[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
       acc' = acc.push(a.handler);
-      acc
+      acc'
     };
     match default_arm { #some(dr) -> with_arms.push(dr), #none -> with_arms }
   },
@@ -284,7 +284,7 @@ local scan_subtree_refs(m: ZirModule, root: int) -> OuterRefScan = loop {
       };
     },
   };
-  OuterRefScan(inner:, referenced:)
+  OuterRefScan(inner: inner', referenced: referenced')
 };
 
 /// Downgrades any outer `#unique` values referenced by [root] because peeling duplicates their uses.
@@ -310,7 +310,7 @@ local downgrade_outer_unique_refs(st: BatchModOut, root: int) -> BatchModOut {
         cur' = replay_batch_downgrade_unique(cur.batch, cur.module, rv);
       };
     };
-    cur
+    cur'
   }
 }
 
@@ -326,7 +326,7 @@ local facts_for_values(m: ZirModule, xs: [int]) -> [EdgeFact] = loop i {
   initial acc: [EdgeFact] = [];
   while i < xs.len;
   acc' = acc.push(fact_at(m, xs[i] else #outOfBounds -> -1));
-  acc
+  acc'
 };
 
 /// Emits the post-peel two-branch `Gamma` (done pass-through vs residual cloned `Theta`).

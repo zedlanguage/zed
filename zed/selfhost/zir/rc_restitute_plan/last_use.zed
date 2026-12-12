@@ -40,7 +40,7 @@ compute_local_outer_last_use(
     initial out: Map(int, LastUseSite) = Map();
     while i < tracked.len;
     out' = out.set(get_int(tracked, i, -1), #unused);
-    out
+    out'
   };
   match m.regions[rid] {
     #outOfBounds -> init,
@@ -56,7 +56,7 @@ compute_local_outer_last_use(
           if out_has(out, res) {
             out' = out.set(res, #regionExit);
           };
-          out
+          out'
         };
         scan_last_uses(m, rl.node_order, moved_child_uses, at_exit)
       },
@@ -124,9 +124,9 @@ local scan_last_uses(
       while c < kids.len;
       ovs = moved_child_uses.get(get_int(kids, c, -1)) else #notFound -> empty_v;
       o' = mark_unset(o, ovs, site);
-      o
+      o'
     };
-    out
+    out'
   }
 }
 
@@ -149,7 +149,7 @@ local mark_unset(out: Map(int, LastUseSite), vals: [ValueId], site: LastUseSite)
   if is_unset(o, v) {
     o' = o.set(v, site);
   };
-  o
+  o'
 };
 
 /// Tests whether [vid] is live strictly after position [pos] of [rid] (Rust `is_live_after_in`).

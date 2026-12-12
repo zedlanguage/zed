@@ -663,7 +663,7 @@ fn r9_self_proofs_ecosys_live_cranelift_and_llvm_conformance_and_abc() -> TestRe
                initial acc = 0;\n\
                while i < n;\n\
                acc' = acc + i * i;\n\
-               acc\n\
+               acc'\n\
              };\n\
              main() -> int = sum_sq(12);\n",
             SyntaxMode::DotAssign,

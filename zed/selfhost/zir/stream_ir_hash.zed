@@ -113,7 +113,7 @@ compute_stage_alpha_digests(plan: StreamPlan) -> [Digest] {
     } else {
       acc' = acc.push(ops_hash_acyclic_stage(st, acc));
     };
-    (back, acc)
+    (back', acc')
   };
   if has_back_edge { compute_cyclic_stage_alpha_digests(plan) } else { digests }
 }
@@ -181,14 +181,14 @@ compute_stream_plan_digest(plan: StreamPlan) -> Digest {
     while i < plan.stages.len;
     st = plan.stages[i] else #outOfBounds -> empty_stage();
     h' = write_stage_kind_structural(ops_write_stage_header(h.write_u32(st.id), st), st.kind);
-    h
+    h'
   };
   // Hash observable plan output stage IDs.
   h2 = loop i {
     initial h = h1.write_u64(plan.outputs.len);
     while i < plan.outputs.len;
     h' = h.write_u32(get_int(plan.outputs, i, 0));
-    h
+    h'
   };
   h2.finish
 }

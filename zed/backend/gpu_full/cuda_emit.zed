@@ -30,7 +30,7 @@ local cu_int_str(n: int) -> Utf8String {
       ch = from_codepoint(if d >= 0 && d < 10 then 48 + d else 48);
       cur' = cur div 10;
       out' = ch ++ out;
-      out
+      out'
     }
   }
 }
@@ -391,7 +391,7 @@ cu_bench_emit_batch_linear(n: int) -> int {
       );
       b = match cu_emit_tiled_gemm(spec) { #invalidTileSpec -> 0, #smemLimitExceeded -> 0, s -> s.byte_len };
       acc' = acc + b;
-      acc
+      acc'
     }
   }
 }

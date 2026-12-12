@@ -48,7 +48,7 @@ local emit_identity_entries(e: ScanEmitter, region: RegionId, states: int, span:
     (e1, v) = scan_emitter_emit_const(em, region, #int(s), edge_fact_typed(#int), span);
     (e1, acc.push(v))
   };
-  (em, acc)
+  (em', acc')
 };
 
 /// Emits the lifted form of one element: the element for direct monoids, `(1̄, elem)` for affine maps, the
@@ -93,9 +93,9 @@ emit_atomic_lift(e: ScanEmitter, region: RegionId, atom: AtomicCombiner, elem: V
           (eb, v) = emit_semiring_finite(ea, region, semiring, carrier, raw, span);
           (eb, row.push(v))
         } else { (er, row.push(zero)) };
-        (er, row)
+        (er', row')
       };
-      (em, acc)
+      (em', acc')
     };
     scan_emitter_emit_prim(e_n, region, #arrayMake, cells, edge_fact_typed(atomic_lifted_type(atom)), span)
   },
@@ -136,7 +136,7 @@ local emit_fsm_compose_entries(
       (e3, dst) = scan_emitter_emit_prim(e2, region, #arrayGet, [rhs, mid], int_f, span);
       (e3, acc.push(dst))
     };
-    (em, acc)
+    (em', acc')
   }
 }
 
@@ -263,13 +263,13 @@ local emit_matrix_mul(
             );
             emit_semiring_oplus(ea, region, semiring, carrier, cell_acc, prod, span)
           };
-          (ek, cell_acc)
+          (ek', cell_acc')
         };
         (e2, row.push(cell))
       };
-      (er, row)
+      (er', row')
     };
-    (em, acc)
+    (em', acc')
   };
   scan_emitter_emit_prim(e_n, region, #arrayMake, out_cells, edge_fact_typed(#array(entry_ty)), span)
 }
@@ -409,7 +409,7 @@ local emit_matrix_project_row(
       (ee, prod) = emit_semiring_otimes(ed, region, semiring, carrier, mv, sv, span);
       emit_semiring_oplus(ee, region, semiring, carrier, prod, a, span)
     };
-    (em, a)
+    (em', a')
   };
   if uses_extended_carrier(semiring, carrier) {
     scan_emitter_emit_prim(e3, region, #tupleGet(1), [acc], sf, span)
@@ -446,7 +446,7 @@ local emit_matrix_project(
       (e1, v) = emit_matrix_project_row(em, region, mat, r, seed, lifted, span);
       (e1, acc.push(v))
     };
-    (em, acc)
+    (em', acc')
   };
   state_f = edge_fact_typed(atomic_state_type(#matrixAffine(semiring, carrier, dim)));
   scan_emitter_emit_prim(e_n, region, #tupleMake, vals, state_f, span)

@@ -143,7 +143,7 @@ local plan_else_outer_restitutions(c: RegionRestituteCtx, acc: RestituteAcc, sit
         ) then a with { plan = commit_else_restitute_outer(a.plan, site, call_slot, v, tags) } else a,
       };
     };
-    a
+    a'
   }
 }
 
@@ -180,7 +180,7 @@ local plan_else_fwd_restitutions(
     if get_int(site.eh_inputs, j, -1) == v {
       n' = n + 1;
     };
-    n
+    n'
   };
   v_body = get_int(body_params, k, -1);
   eligible = ctx_owns(c, v)
@@ -207,7 +207,7 @@ local plan_else_fwd_restitutions(
       ) then commit_else_restitute_fwd(c.m, a, site, call_slot, k, v, tags) else a,
     };
   };
-  a
+  a'
 };
 
 /// Checks that the body's final call consumes [v_body] in exactly one owned slot below 64, returns it
@@ -244,7 +244,7 @@ local check_else_body_consumer(
       if get_int(call_inputs, s, -1) == v_body {
         found' = if found >= 0 || s >= 64 || !modes_slot_owned(call_modes, s) then -2 else s;
       };
-      found
+      found'
     };
     tags = if call_slot >= 0 then module_outcomes_node_untouched_tags(
       outcomes,
@@ -295,7 +295,7 @@ local body_nodes_interfere(
       if get_int(border, p, -1) == call_nid {
         at' = p;
       };
-      at
+      at'
     };
     empty_v: [ValueId] = [];
     call_pos < 0
@@ -309,7 +309,7 @@ local body_nodes_interfere(
           initial ok = false;
           while s < ins.len && !ok;
           ok' = get_int(ins, s, -1) == v_body && modes_slot_owned(modes, s);
-          ok
+          ok'
         };
         // The call itself is skipped; the later-node test also rejects borrowed uses.
         if nid != call_nid {
@@ -317,7 +317,7 @@ local body_nodes_interfere(
             || node_children_mention(m, liveness, nid, v_body) else owned_before
             || node_children_mention(m, liveness, nid, v_body);
         };
-        bad
+        bad'
       }
   },
 };
@@ -355,7 +355,7 @@ local commit_else_restitute_outer(
       arm.handler,
       RestituteEntry(value: v, source_node: site.call_nid, tag: arm.atom),
     ) else restitution_plan_insert_dead(p, arm.handler, v);
-    p
+    p'
   };
   p3 = match site.default_arm { #none -> p2, #some(def_rid) -> restitution_plan_insert_dead(p2, def_rid, v) };
   register_restituted_call(p3, site.call_nid, call_slot, tags, unhandled_drops(site, tags, v))
@@ -399,7 +399,7 @@ local commit_else_restitute_fwd(
         RestituteEntry(value: hp, source_node: site.call_nid, tag: arm.atom),
       ) else restitution_plan_insert_dead(p, arm.handler, hp),
     };
-    p
+    p'
   };
   p2 = match site.default_arm {
     #none -> p1,

@@ -79,7 +79,7 @@ all_bilinear_catalog_certs() -> [(BilinearCatalogKind, BilinearCert)] {
     while i < kinds.len;
     k = kinds[i] else #outOfBounds -> #gaussComplex3Mul;
     out' = out.push((k, bilinear_catalog_cert(k)));
-    out
+    out'
   }
 }
 
@@ -122,7 +122,7 @@ local eval_factor_forms(rank_count: int, entries: [FactorEntry], vec: [int]) -> 
   cur = acc[e.rank] else #outOfBounds -> 0;
   v = vec[e.index] else #outOfBounds -> 0;
   acc' = set_int(acc, e.rank, cur + e.value * v);
-  acc
+  acc'
 };
 
 /// Independently verifies [cert] and evaluates `c[k] = (sum_r W[k,r] * (U_r·a) * (V_r·b)) / D`.
@@ -150,7 +150,7 @@ eval_bilinear_cert_exact(cert: BilinearCert, a: [int], b: [int]) -> #ok([int])
       vr = v_vals[e.rank] else #outOfBounds -> 0;
       cur = acc[e.index] else #outOfBounds -> 0;
       acc' = set_int(acc, e.index, cur + e.value * (ur * vr));
-      acc
+      acc'
     };
     out = loop i {
       initial res: [int] = [];
@@ -158,7 +158,7 @@ eval_bilinear_cert_exact(cert: BilinearCert, a: [int], b: [int]) -> #ok([int])
       num = numerators[i] else #outOfBounds -> 0;
       q = int_div_floor(num, cert.scale) else #divByZero -> 0;
       res' = res.push(q);
-      res
+      res'
     };
     #ok(out)
   },
@@ -194,7 +194,7 @@ build_bilinear_catalog_proof_artifact() -> #ok((ZedProofArtifact, Utf8String)) |
           while i < packed.expected_subjects.len;
           subj = packed.expected_subjects[i] else #outOfBounds -> digest_zero();
           c' = replay_context_with_expected_subject(c, subj);
-          c
+          c'
         };
         match verify_proof_artifact_replay_only(artifact, ctx) {
           #err(e) -> #err(#replay(e)),

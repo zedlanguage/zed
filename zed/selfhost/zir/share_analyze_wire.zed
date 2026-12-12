@@ -74,7 +74,7 @@ share_seed_all(s: ShareSolver, vs: [ValueId]) -> ShareSolver = loop i {
   initial acc = s;
   while i < vs.len;
   acc' = share_seed(acc, get_int(vs, i, -1));
-  acc
+  acc'
 };
 
 /// Adds the directed edge `from -> to` unless it is a self-loop or an endpoint is out of range (Rust
@@ -121,7 +121,7 @@ local link_zip(s: ShareSolver, xs: [ValueId], ys: [ValueId]) -> ShareSolver = lo
   initial acc = s;
   while k < xs.len && k < ys.len;
   acc' = share_link_bi(acc, get_int(xs, k, -1), get_int(ys, k, -1));
-  acc
+  acc'
 };
 
 /// Links one value bidirectionally with every value of [ys].
@@ -137,7 +137,7 @@ local link_each(s: ShareSolver, x: ValueId, ys: [ValueId]) -> ShareSolver = loop
   initial acc = s;
   while k < ys.len;
   acc' = share_link_bi(acc, x, get_int(ys, k, -1));
-  acc
+  acc'
 };
 
 /// Returns `xs[k..]`, or an empty array when [k] is past the end (Rust `get(k..).unwrap_or(&[])` and
@@ -194,7 +194,7 @@ share_wire_prim(
     if prim_slot_aliases(s.m, op, ins, out, slot) {
       acc' = share_link_bi(acc, get_int(ins, slot, -1), out);
     };
-    acc
+    acc'
   };
   is_wrap = match op { #atomWrap(_) -> true, _ -> false };
   if is_wrap {
@@ -230,7 +230,7 @@ share_wire_lambda(
       initial acc = s0;
       while p < param_count && p < breg.params.len;
       acc' = share_link_bi(acc, lam_val, get_int(breg.params, p, -1));
-      acc
+      acc'
     };
     s2 = loop j {
       initial acc = s1;
@@ -240,7 +240,7 @@ share_wire_lambda(
       // Capture `j` binds body parameter `param_count + j`, when that parameter exists.
       cp = get_int(breg.params, param_count + j, -1);
       acc' = if param_count + j < breg.params.len then share_link_bi(a1, cap, cp) else a1;
-      acc
+      acc'
     };
     link_each(s2, lam_val, breg.results)
   },
@@ -308,7 +308,7 @@ share_wire_branch_io(s: ShareSolver, branches: IdSpan, fwd: [ValueId], outs: [Va
       #outOfBounds -> acc,
       breg -> link_zip(link_zip(acc, fwd, breg.params), outs, breg.results),
     };
-    acc
+    acc'
   }
 }
 
@@ -363,7 +363,7 @@ share_wire_theta(
       next = get_int(nexts, k, -1);
       a1 = share_link_bi(acc, get_int(ins, k, -1), param);
       acc' = share_link_bi(share_link_bi(a1, param, next), next, get_int(outs, k, -1));
-      acc
+      acc'
     }
   },
 };
@@ -416,7 +416,7 @@ share_wire_else_handle(
         initial acc = h2;
         while k < body_results.len;
         acc' = share_link_bi(acc, get_int(body_results, k, -1), h0);
-        acc
+        acc'
       }
     },
   };
@@ -437,7 +437,7 @@ share_wire_else_handle(
         link_zip(link_zip(a1, ins, tail_from(hreg.params, 1)), outs, hreg.results)
       },
     };
-    acc
+    acc'
   }
 }
 
@@ -481,13 +481,13 @@ share_wire_par_or_dag(s: ShareSolver, kind: NodeKind, ins: [ValueId], outs: [Val
     initial acc = s;
     while i < bvals.len;
     acc' = match bvals[i] { #outOfBounds -> acc, bv -> share_seed(acc, bv.value) };
-    acc
+    acc'
   };
   edges = try_for_each_par_or_dag_io_edge(s.m, kind, ins, outs);
   loop i {
     initial acc = s1;
     while i < edges.len;
     acc' = match edges[i] { #outOfBounds -> acc, e -> share_link_bi(acc, e.first, e.second) };
-    acc
+    acc'
   }
 }

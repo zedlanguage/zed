@@ -163,7 +163,7 @@ local write_fused_stage_kind(
       #mapStep(op, eff) -> write_effect(write_map_op(buf.push(0), op), eff),
       #whereStep(pred, eff) -> write_effect(write_pred_op(buf.push(1), pred), eff),
     };
-    buf
+    buf'
   };
   match terminal_fold {
     #none -> o1.push(0),
@@ -422,7 +422,7 @@ local read_fused_stage_kind(r: BinReader) -> #ok((BinReader, StreamStageKind))
             acc' = acc.push(st);
           },
         };
-        (cur_r, acc, err)
+        (cur_r', acc', err')
       };
       match err_s {
         #some(e) -> #err(e),

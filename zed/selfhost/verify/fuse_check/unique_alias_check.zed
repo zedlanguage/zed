@@ -295,7 +295,7 @@ local summarize_consuming_sites(
         #consuming(opt_ur, pos) -> step_consume_acc(m, def_reg, def_scope, opt_ur, pos, owners, acc),
       };
     };
-    acc
+    acc'
   };
   if !fin.ok { #none } else if fin.has_multi {
     #some(#gammaBranches(fin.gamma_nid, fin.gamma_pos, fin.branches))
@@ -469,7 +469,7 @@ unique_use_sites_conflict(m: ZirModule, vid: int, use_sites: [UseSite], owners: 
             },
           };
         };
-        conflict
+        conflict'
       },
     }
   }

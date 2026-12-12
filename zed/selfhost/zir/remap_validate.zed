@@ -46,7 +46,7 @@ local pow2_int(n: int) -> int {
     initial p = 1;
     while i < n;
     p' = p * 2;
-    p
+    p'
   }
 }
 
@@ -74,7 +74,7 @@ local ints_eq(a: [int], b: [int]) -> bool {
       initial ok = true;
       while i < a.len && ok;
       ok' = get_int(a, i, 0) == get_int(b, i, 0);
-      ok
+      ok'
     }
   }
 }
@@ -156,10 +156,10 @@ zir_cert_eq(a: ZirInjectivityCert, b: ZirInjectivityCert) -> bool {
         sub_a = ca.sub_witnesses[i] else #outOfBounds -> a;
         sub_b = cb.sub_witnesses[i] else #outOfBounds -> b;
         stk' = stk.push((sub_a, sub_b));
-        stk
+        stk'
       };
     };
-    ok
+    ok'
   }
 }
 
@@ -189,10 +189,10 @@ zir_cert_verify_structure(root: ZirInjectivityCert) -> bool {
         while i < cert.sub_witnesses.len;
         sub = cert.sub_witnesses[i] else #outOfBounds -> root;
         stk' = stk.push(sub);
-        stk
+        stk'
       };
     };
-    ok
+    ok'
   }
 }
 

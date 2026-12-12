@@ -29,10 +29,18 @@ sim = loop {
 
 - `loop t { ... }` binds the explicit step index `t = 0, 1, ...`; `loop { ... }`
   leaves `t` implicit.
-- Inside step `t`, bare `x` reads generation `t - 1` (frame `-1` sentinel at
-  `t = 0`), and `x'` defines generation `t`. Old values stand on the right and
-  new values on the left, making intra-step data races syntactically
-  unwritable.
+- Inside step `t`, bare `x` **always** denotes the single pre-update value from
+  generation `t - 1` (frame `-1` sentinel at `t = 0`), and `x'` defines
+  generation `t`. Any statement or expression inside the loop body — including
+  other primed updates (`b' = a' * 2;`), step-locals (`doubled = acc' * 2;`),
+  branches, `break;` guards, `until` guards, and a Form 3 bare return tail —
+  may read `x'`; readers of `x'` are DAG-scheduled strictly after `x' = ...`
+  computes, and intra-step dependency cycles fail closed with
+  `E_GEN_BREAK_CHECKPOINT_CYCLE`. Only pre-step `while` guards cannot read `x'`
+  (`E_GEN_PRIMED_READ`). Because bare `x` never silently aliases `x'`, a Form 3
+  loop ending with bare `acc` returns the **penultimate** value (`s_{N-1}` for
+  `N >= 1`, `s_0` for `N = 0`), whereas ending with `acc'` returns the final
+  computed value (`s_N`, or `s_0` on `0` steps).
 - **Entries vs steps:** Inside a `loop` body, `x[k]` ALWAYS indexes entry `k`
   of the value `x` from step `t - 1` (never step `k`). Reading `k >= 2` steps
   back requires binding the loop to a name (`walk = loop t { ... }`) and
@@ -45,12 +53,14 @@ sim = loop {
   **step-local** at keypath `(loop, t, name)`.
 - **Frame fields and dot-exposure (`DotAssign`):** For every executed step `t`
   (`0 <= t < sim::len`), `sim::frames[t]` is a record containing every
-  dot-exposed generation variable (`initial .x = ...;`, its committed value
-  after step `t`) and every dot-exposed top-level step binding (`.y = ...;`).
-  Bare `initial h = ...;` and bare `tmp = ...;` are block-local by default and
-  are hidden from both the frame and the loop result (`local` inside loop/block
-  bodies is rejected with `E_RETIRED_LOCAL_BINDING`, and leading `.` on a next-state
-  update `.x' = ...;` is rejected with `E_DOT_ON_STATE_UPDATE`; see
+  dot-exposed generation variable — exposed either as `.x` via `initial .x = ...;`
+  or directly as `.x'` via a top-level `.x' = ...;` in the loop body (e.g.
+  `last_acc = loop i { initial acc = 0; ... .acc' = acc + v; }.acc';`) — and
+  every dot-exposed top-level step binding (`.y = ...;`). Bare `initial h = ...;`
+  and bare `tmp = ...;` are block-local by default and hidden from both the
+  frame and the loop result (`local` inside loop/block bodies is rejected with
+  `E_RETIRED_LOCAL_BINDING`, and `.x' = ...;` nested inside `if`/`match` or
+  outside a `loop` is rejected with `E_DOT_ON_STATE_UPDATE`; see
   [Chapter III.5b](./05-default-local-and-dot-exposed-blocks.md)). Bindings in
   nested blocks are never frame fields.
 
@@ -201,9 +211,12 @@ intra-step execution without relying on statement line order:
 1. **Reach condition:** The conjunction of `if` / `match` conditions guarding a
    `break;`.
 2. **Decision closure:** The reach condition together with every step binding
-   read directly or transitively to compute it. Because primed updates `x'` are
-   unreadable inside the step (except by `until`), **no primed state update
-   ever enters any `break`'s decision closure**.
+   and primed update (`x'`) read directly or transitively to compute it.
+   Because primed updates participate as nodes in the unified intra-step DAG,
+   a `break;` guard may read `x'` (scheduled strictly after `x' = ...` computes
+   the candidate next value); if the `break;` fires, **atomic rollback still
+   preserves every generation variable's pre-step value `t - 1`** without
+   committing the candidate `x'`.
 3. **Checkpoint DAG and levels:** `b2` depends on `b1` iff `b2`'s reach
    condition reads `b1`'s reach condition (directly or through bindings).
    Because intra-step dataflow is acyclic (Theorem 1), the `break`s form a DAG.
@@ -224,15 +237,15 @@ intra-step execution without relying on statement line order:
      and plain `T` wherever `t < ::len - 1` is statically proved; bindings in
      `U_1` never skip and keep plain `T`).
    - Only after all checkpoints pass without firing do the remaining
-     step-locals, primed updates `x' = ...`, remaining port operations, and
-     `until` guards execute and commit frame `t`.
+     step-locals, remaining primed updates `x' = ...`, remaining port
+     operations, and `until` guards execute and commit frame `t`.
 
 Computing checkpoint levels takes two linear `O(b + e)` topological passes and
-is immune to deadlocks and core-count races. Checkpoint DAG acyclicity is a
-**mandatory fail-closed compile-time check**: if any cycle is detected in the
-checkpoint dependency graph (or if any primed update enters a break decision
-closure), compilation **MUST** reject the loop rather than falling back to
-source statement order.
+is immune to deadlocks and core-count races. Intra-step and checkpoint DAG
+acyclicity is a **mandatory fail-closed compile-time check**: if any cycle is
+detected among step-locals, primed updates (`x'`), or `break;` checkpoints,
+compilation **MUST** reject the loop with `E_GEN_BREAK_CHECKPOINT_CYCLE` rather
+than falling back to source statement order.
 
 #### Worked Checkpoint Examples
 

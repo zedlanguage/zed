@@ -73,7 +73,7 @@ mark_all_not_unique(outs: [ValueId], not_unique: [bool], queue: [ValueId]) -> ([
   initial q = queue;
   while i < outs.len;
   (nu', q') = mark_not_unique(outs[i] else #outOfBounds -> -1, nu, q);
-  (nu, q)
+  (nu', q')
 };
 
 /// Adds the forward edges `srcs[s_off + i] -> dsts[i]` for every index present in both lists (the Rust `zip`
@@ -153,7 +153,7 @@ wire_region_inputs(
     (nu1, q1) = mark_not_unique(arg, nu, q);
     (nu', q') = mark_not_unique(pv, nu1, q1);
   };
-  (nu, ed, q)
+  (nu', ed', q')
 };
 
 /// Wires a direct call: arguments to the callee body's parameters and its results to the call outputs (Rust
@@ -232,7 +232,7 @@ wire_gamma_unique(
       ed' = add_fwd_zip(reg.results, 0, outs, ed1);
       q' = q1;
     };
-    (nu, ed, q)
+    (nu', ed', q')
   }
 }
 
@@ -329,6 +329,6 @@ wire_else_unique(
       ed' = add_fwd_zip(hreg.results, 0, outs, ed1);
       q' = q1;
     };
-    (nu, ed, q)
+    (nu', ed', q')
   }
 }

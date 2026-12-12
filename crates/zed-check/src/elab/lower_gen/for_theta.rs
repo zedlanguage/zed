@@ -14,10 +14,15 @@ use crate::elab::block_elab::stdio_push::{
 };
 use crate::elab::block_elab::{for_body_has_fallible_discard, split_for_body_uniform};
 use crate::elab::lower_expr_step::ZirLowerer;
+use crate::elab::lower_gen::finish_ops::PostThetaBareFrame;
+use crate::elab::lower_gen::loop_guards::insert_and_trim_frame_map_raw;
+use crate::elab::lower_gen_body::{LoopAdvance, LoopLowerState, LoopStage};
+use crate::elab::lower_gen_branch::{GenTreeState, TreeStep};
 use crate::elab::lower_gen_for::{ForLowerState, ForStage};
 use crate::elab::lower_gen_for_ops::{
     ForBodyItem, classify_for_iter_fact, close_for_iter_atom_guard, strip_union_atoms,
 };
+use crate::elab::lower_gen_tree::commit_primed_val;
 
 pub(crate) fn finish_for_theta(
     ctx: &mut ZirLowerer<'_>,
@@ -356,4 +361,75 @@ fn for_theta_res_facts(st: &ForLowerState) -> Vec<EdgeFact> {
     let mut out = vec![EdgeFact::typed(ZirType::Bool)];
     out.extend(for_carried_facts(st));
     out
+}
+
+pub(crate) fn maybe_append_broken_post_theta_frame(
+    ctx: &mut ZirLowerer<'_>,
+    frame: &PostThetaBareFrame,
+    bare_val: ValueId,
+) -> ValueId {
+    if !frame.track_frames || !frame.has_barriers {
+        return frame.frames_map;
+    }
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let specs = [
+        ParamSpec::new(int_f.clone()),
+        ParamSpec::new(frame.frames_state_fact.clone()),
+        ParamSpec::new(frame.bare_fact.clone()),
+    ];
+    let (br_false, pf) = ctx.create_region(RegionKind::GammaBranch, &specs);
+    ctx.set_region_results(br_false, &[pf[1]]);
+    let (br_true, pt) = ctx.create_region(RegionKind::GammaBranch, &specs);
+    let one = ctx.emit_const(
+        br_true,
+        ConstVal::Int(Int::from(1)),
+        int_f.clone(),
+        frame.span,
+    );
+    let brk_key = ctx.emit_prim(br_true, PrimOp::Sub, &[pt[0], one], int_f, frame.span);
+    let updated = insert_and_trim_frame_map_raw(
+        ctx,
+        br_true,
+        frame.frame_bound,
+        &frame.frames_state_fact,
+        frame.span,
+        pt[1],
+        brk_key,
+        pt[2],
+    );
+    ctx.set_region_results(br_true, &[updated]);
+    ctx.emit_gamma(
+        frame.eval_reg,
+        frame.broke,
+        &[frame.steps, frame.frames_map, bare_val],
+        &[br_false, br_true],
+        &frame.frames_state_fact,
+        frame.span,
+    )
+}
+
+pub(crate) fn dispatch_primed_tree_step(
+    ctx: &mut ZirLowerer<'_>,
+    st: &mut LoopLowerState,
+    tree: GenTreeState,
+    step: TreeStep,
+) -> Option<LoopAdvance> {
+    match step {
+        TreeStep::EvalExpr(e) => {
+            st.active_tree = Some(tree);
+            st.stage = LoopStage::EvalPrimedVal;
+            Some(LoopAdvance::PushExprs(vec![e]))
+        }
+        TreeStep::ExecStmt(sid) => {
+            st.active_tree = Some(tree);
+            st.stage = LoopStage::EvalPrimedStmt;
+            Some(LoopAdvance::ExecStmt(sid))
+        }
+        TreeStep::Done(final_val) => {
+            if let Some(upd) = st.parsed.primed_updates.get(st.active_upd_idx) {
+                commit_primed_val(ctx, st, upd.gv_idx, upd.primed_sym, upd.span, final_val);
+            }
+            None
+        }
+    }
 }

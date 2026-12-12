@@ -61,7 +61,7 @@ affine_neg(a: AffineForm) -> AffineForm {
     if c != 0 {
       out' = out.set(k, -c);
     };
-    out
+    out'
   };
   AffineForm(coeffs: neg_coeffs, constant: -a.constant)
 }
@@ -85,7 +85,7 @@ affine_scale(a: AffineForm, factor: int) -> AffineForm = if factor == 0 { affine
     if prod != 0 {
       out' = out.set(k, prod);
     };
-    out
+    out'
   };
   AffineForm(coeffs: scaled, constant: a.constant * factor)
 };
@@ -112,7 +112,7 @@ affine_add(a: AffineForm, b: AffineForm) -> AffineForm {
     } else {
       out' = out.set(k, next);
     };
-    out
+    out'
   };
   AffineForm(coeffs: merged, constant: a.constant + b.constant)
 }
@@ -144,7 +144,7 @@ affine_into_le_zero(a: AffineForm) -> LinearIneq {
     if c != 0 {
       out' = out.push(LinearTerm(var: v, coeff: c));
     };
-    out
+    out'
   };
   LinearIneq(terms:, bound: -a.constant)
 }

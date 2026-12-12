@@ -93,7 +93,7 @@ local analyze_all(
       #ok(a) -> #ok(mp.set(nid, a)),
     },
   };
-  r
+  r'
 };
 
 /// `true` iff the step is a horizontal fusion of sibling loops over a shared source.
@@ -128,7 +128,7 @@ local is_horizontal_step(
       #highNode(_) -> false,
       #none -> false,
     };
-    hit
+    hit'
   };
   all_loops && !fed
 }
@@ -160,6 +160,6 @@ local all_loop_nodes(m: Map(int, AnalyzedNode)) -> bool {
     while i < keys.len && ok;
     a = m.get(get_int(keys, i, -1)) else #notFound -> #none;
     ok' = a is #loopNode;
-    ok
+    ok'
   }
 }

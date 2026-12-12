@@ -83,7 +83,7 @@ local push_unvisited_regions(rids: [int], state: [int], stack: [PostFrame]) -> [
   if r >= 0 && r < state.len && get_int(state, r, 2) == 0 {
     st' = st.push(PostFrame(rid: r, expanded: false));
   };
-  st
+  st'
 };
 
 /// Runs one iterative DFS component starting from unvisited [root] region.
@@ -132,12 +132,12 @@ local dfs_postorder_component(
           nid = get_int(reg.nodes, ni, -1);
           cur1 = push_unvisited_regions(collect_child_regions(m, nid), st1, cur);
           cur' = push_unvisited_regions(outer_lambda_bodies(m, core, nid), st1, cur1);
-          cur
+          cur'
         };
       };
     },
   };
-  PostState(state: st, post: po)
+  PostState(state: st', post: po')
 };
 
 /// Computes iterative postorder over all regions (including outer-lambda dependencies).
@@ -158,7 +158,7 @@ local compute_postorder(m: ZirModule, core: VerifyIndexCore) -> [int] {
     if get_int(ps.state, root, 2) == 0 {
       ps' = dfs_postorder_component(m, core, root, ps);
     };
-    ps
+    ps'
   };
   res.post
 }
@@ -184,7 +184,7 @@ local values_non_atom(m: ZirModule, core: VerifyIndexCore, vals: [int]) -> bool 
       ok' = false;
     };
   };
-  ok
+  ok'
 };
 
 /// Checks whether node [nid] is plain fuse-safe (no whitelisted special nodes or atoms).
@@ -261,13 +261,13 @@ local compute_purity_pass1(m: ZirModule, core: VerifyIndexCore, post: [int]) -> 
       if !node_pure_total_with_tables(m, core, nid, r_pure, r_no_fail) {
         ok' = false;
       };
-      ok
+      ok'
     };
     no_fail = pure && values_non_atom(m, core, reg.results);
     r_pure' = set_bool(r_pure, rid, pure);
     r_no_fail' = set_bool(r_no_fail, rid, no_fail);
   };
-  PurityPass1(r_pure:, r_no_fail:)
+  PurityPass1(r_pure: r_pure', r_no_fail: r_no_fail')
 };
 
 /// Computes bottom-up purity and plain fuse-safety tables for [m] in `O(V + E)` time.
@@ -289,7 +289,7 @@ verify_purity_cache_build(m: ZirModule, core: VerifyIndexCore) -> VerifyPurityCa
     while fid < m.funcs.len;
     fn_def = m.funcs[fid] else #outOfBounds -> func_def_empty();
     fp' = set_bool(fp, fid, get_bool(pass1.r_no_fail, fn_def.body, false));
-    fp
+    fp'
   };
   // Compute `region_plain_fuse_safe` bottom-up in postorder.
   plain_safe = loop i {
@@ -305,11 +305,11 @@ verify_purity_cache_build(m: ZirModule, core: VerifyIndexCore) -> VerifyPurityCa
         if !node_plain_fuse_safe(m, core, nid, pass1.r_pure, pass1.r_no_fail, func_pure, ps) {
           ok' = false;
         };
-        ok
+        ok'
       };
       ps' = set_bool(ps, rid, safe);
     };
-    ps
+    ps'
   };
   VerifyPurityCache(
     region_pure_total: pass1.r_pure,

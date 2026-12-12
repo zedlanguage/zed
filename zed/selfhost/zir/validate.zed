@@ -351,7 +351,7 @@ local push_record_fields(stack: [ZirType], fields: [ZirRecordField]) -> ([ZirTyp
     dup' = seen.contains(f.field.raw);
     seen' = seen.set(f.field.raw, true);
     acc' = acc.push(f.ty);
-    (acc, seen, dup)
+    (acc', seen', dup')
   };
   (acc, dup)
 }
@@ -427,7 +427,7 @@ local check_remap_table(m: ZirModule) -> #ok | #err(ZirError) {
         };
       },
     };
-    (seen, err)
+    (seen', err')
   };
   match first_err { #some(e) -> #err(e), #none -> #ok }
 }
@@ -488,7 +488,7 @@ local check_keypath_table(m: ZirModule) -> #ok | #err(ZirError) {
         };
       },
     };
-    (seen, err)
+    (seen', err')
   };
   match first_err { #some(e) -> #err(e), #none -> #ok }
 }

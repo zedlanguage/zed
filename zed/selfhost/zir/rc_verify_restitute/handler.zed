@@ -76,12 +76,12 @@ local verify_default_else_restitute(
       initial hit = false;
       while !hit && k < arm_slice.len;
       hit' = match arm_slice[k] { #outOfBounds -> false, arm -> sym_id_eq(arm.atom, a) };
-      hit
+      hit'
     };
     if !caught {
       acc' = acc.push(a);
     };
-    acc
+    acc'
   };
   // Every uncaught atom must be proven to leave the slot untouched.
   all_clean = loop j {
@@ -94,7 +94,7 @@ local verify_default_else_restitute(
       call_slot,
       uncaught[j] else #outOfBounds -> sym_id(0),
     );
-    ok
+    ok'
   };
   if !unknown && uncaught.len > 0 && syms_contain(uncaught, tag) && all_clean { #ok } else {
     #err(
@@ -121,7 +121,7 @@ local has_explicit_arm(arm_slice: [ElseArm], rid: RegionId, tag: SymId) -> bool 
   initial hit = false;
   while !hit && k < arm_slice.len;
   hit' = match arm_slice[k] { #outOfBounds -> false, a -> a.handler == rid && sym_id_eq(a.atom, tag) };
-  hit
+  hit'
 };
 
 /// Checks a `Restitute` in an `ElseHandle` handler region (Rust `verify_else_handler_restitute`).

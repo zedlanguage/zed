@@ -256,7 +256,7 @@ callable_index_build(m: ZirModule) -> CallableIndex {
     cs' = cs2;
     lc' = lc2;
     rco' = rco2;
-    (cs, lc, rco)
+    (cs', lc', rco')
   };
   // Collect each callable's post-order regions (stopping at nested #lambda boundaries).
   callable_regions = loop cid {

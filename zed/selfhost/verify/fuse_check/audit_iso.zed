@@ -103,7 +103,7 @@ local steps_iso(cx: IsoCtx, st: IsoState, b_steps: [KeyStep], a_steps: [KeyStep]
       },
       _ -> IsoStep(ok: key_step_eq(bs, as_), st: acc.st),
     };
-    acc
+    acc'
   }
 };
 
@@ -175,7 +175,7 @@ local vals_match(cx: IsoCtx, st: IsoState, bs: [int], as_: [int]) -> IsoStep = l
   initial acc = IsoStep(ok: true, st:);
   while i < bs.len && acc.ok;
   acc' = val_matches(cx, acc.st, get_int(bs, i, -1), get_int(as_, i, -1));
-  acc
+  acc'
 };
 
 /// Checks the facts and keypaths of paired defined values, then records each pair in `vmap`.
@@ -200,7 +200,7 @@ local bind_defs(cx: IsoCtx, st: IsoState, bs: [int], as_: [int]) -> IsoStep = lo
     // A pair is recorded only once it has passed both checks; later pairs may refer to it.
     if kp.ok { IsoStep(ok: true, st: kp.st with { vmap = kp.st.vmap.set(bv, av) }) } else { kp }
   };
-  acc
+  acc'
 };
 
 /// Compares `before` node [bn] with `after` node [an] and records their outputs.
@@ -262,7 +262,7 @@ local check_region(cx: IsoCtx, st: IsoState, br_id: int, ar_id: int) -> IsoStep 
       initial acc = params;
       while i < br.nodes.len && acc.ok;
       acc' = check_node(cx, acc.st, get_int(br.nodes, i, -1), get_int(ar.nodes, i, -1));
-      acc
+      acc'
     };
     if !nodes.ok { nodes } else { vals_match(cx, nodes.st, br.results, ar.results) }
   }
@@ -310,7 +310,7 @@ regions_isomorphic(
     initial acc = IsoStep(ok: true, st: st0);
     while head < acc.st.queue_b.len && acc.ok;
     acc' = check_region(cx, acc.st, get_int(acc.st.queue_b, head, -1), get_int(acc.st.queue_a, head, -1));
-    acc
+    acc'
   };
   done.ok
 }

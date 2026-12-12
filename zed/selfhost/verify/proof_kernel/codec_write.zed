@@ -53,7 +53,7 @@ local push_rev_val_enc(xs: [ProofVal], stack: [EncodeItem]) -> [EncodeItem] = lo
   rev = xs.len - 1 - i;
   v = xs[rev] else #outOfBounds -> #bool(false);
   acc' = acc.push(#val(v));
-  acc
+  acc'
 };
 
 /// Pushes [ProofExpr] elements onto [stack] in reverse order so LIFO emits left-to-right.
@@ -70,7 +70,7 @@ local push_rev_expr_enc(xs: [ProofExpr], stack: [EncodeItem]) -> [EncodeItem] = 
   rev = xs.len - 1 - i;
   e = xs[rev] else #outOfBounds -> expr_bool(false);
   acc' = acc.push(#expr(e));
-  acc
+  acc'
 };
 
 /// Encodes one [ProofVal] node into [w] and pushes any tuple children onto [stack].
@@ -154,7 +154,7 @@ write_val_iter(w: Writer, root: ProofVal) -> Writer = loop {
       },
     },
   };
-  cur
+  cur'
 };
 
 /// Encodes an entire [ProofExpr] tree strictly iteratively into [w].
@@ -189,7 +189,7 @@ write_expr_iter(w: Writer, root: ProofExpr) -> Writer = loop {
       },
     },
   };
-  cur
+  cur'
 };
 
 /// Encodes a length-prefixed `SymId` slice into [w].
@@ -205,7 +205,7 @@ write_syms(w: Writer, syms: [SymId]) -> Writer = loop i {
   while i < syms.len;
   s = syms[i] else #outOfBounds -> SymId(raw: 0);
   cur' = writer_u32v(cur, s.raw);
-  cur
+  cur'
 };
 
 /// Encodes an [EvalDomain] into [w].
@@ -224,7 +224,7 @@ write_eval_domain(w: Writer, dom: EvalDomain) -> Writer = match dom {
     while i < vals.len;
     v = vals[i] else #outOfBounds -> #bool(false);
     cur' = write_val_iter(cur, v);
-    cur
+    cur'
   },
 };
 
@@ -266,7 +266,7 @@ write_path(w: Writer, path: ProofPath) -> Writer = loop i {
     #letValue -> writer_tag(cur, 8),
     #letBody -> writer_tag(cur, 9),
   };
-  cur
+  cur'
 };
 
 /// Encodes a [LinearIneq] into [w].
@@ -283,7 +283,7 @@ write_linear_ineq(w: Writer, row: LinearIneq) -> Writer {
     while i < row.terms.len;
     t = row.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
     cur' = writer_int(writer_u32v(cur, t.var), t.coeff);
-    cur
+    cur'
   };
   writer_int(w_terms, row.bound)
 }
@@ -302,14 +302,14 @@ write_linear_problem(w: Writer, problem: LinearProblem) -> Writer {
     while i < problem.domains.len;
     d = problem.domains[i] else #outOfBounds -> #intDom;
     cur' = writer_tag(cur, domain_tag(d));
-    cur
+    cur'
   };
   w2 = loop i {
     initial cur = writer_count(w1, problem.premises.len);
     while i < problem.premises.len;
     p = problem.premises[i] else #outOfBounds -> ineq_const(0);
     cur' = write_linear_ineq(cur, p);
-    cur
+    cur'
   };
   match problem.goal { #some(g) -> write_linear_ineq(writer_tag(w2, 1), g), #none -> writer_tag(w2, 0) }
 }
@@ -334,7 +334,7 @@ write_farkas_cert(w: Writer, cert: FarkasCert) -> Writer = loop i {
       match c.divisor { #some(d) -> writer_int(writer_tag(w1, 1), d), #none -> writer_tag(w1, 0) }
     },
   };
-  cur
+  cur'
 };
 
 /// Encodes an `#eval` term node (tag `0`) into [w].
@@ -351,7 +351,7 @@ write_eval_node(w: Writer, domains: [EvalBinding], max_points: int) -> Writer = 
   while i < domains.len;
   b = domains[i] else #outOfBounds -> EvalBinding(var: SymId(raw: 0), domain: #bool);
   cur' = write_eval_domain(writer_u32v(cur, b.var.raw), b.domain);
-  cur
+  cur'
 };
 
 /// Encodes a `#rewrite` term node (tag `2`) into [w].
@@ -382,6 +382,6 @@ write_rewrite_node(
     while i < bindings.len;
     b = bindings[i] else #outOfBounds -> SymExprBind(var: SymId(raw: 0), expr: expr_bool(false));
     cur' = write_expr_iter(writer_u32v(cur, b.var.raw), b.expr);
-    cur
+    cur'
   }
 }

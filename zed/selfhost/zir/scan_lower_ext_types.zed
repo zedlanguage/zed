@@ -43,7 +43,7 @@ local repeat_type(ty: ZirType, n: int) -> [ZirType] = loop i {
   initial acc: [ZirType] = [];
   while i < n;
   acc' = acc.push(ty);
-  acc
+  acc'
 };
 
 /// User-visible state type of one atomic combiner.
@@ -93,7 +93,7 @@ combiner_state_type(comb: AssociativeCombiner) -> ZirType = match comb {
       initial acc: [ZirType] = [];
       while i < slots.len;
       acc' = match slots[i] { #outOfBounds -> acc, s -> acc.push(atomic_state_type(s.combiner)) };
-      acc
+      acc'
     },
   ),
 };
@@ -112,7 +112,7 @@ combiner_lifted_type(comb: AssociativeCombiner) -> ZirType = match comb {
       initial acc: [ZirType] = [];
       while i < slots.len;
       acc' = match slots[i] { #outOfBounds -> acc, s -> acc.push(atomic_lifted_type(s.combiner)) };
-      acc
+      acc'
     },
   ),
 };

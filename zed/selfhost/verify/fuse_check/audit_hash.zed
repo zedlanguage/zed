@@ -78,7 +78,7 @@ check_uninvolved_funcs_linear(
         },
       };
     };
-    res
+    res'
   }
 }
 
@@ -167,7 +167,7 @@ local contains_int(xs: [int], x: int) -> bool = loop i {
   initial found = false;
   while i < xs.len && !found;
   found' = get_int(xs, i, -1) == x;
-  found
+  found'
 };
 
 /// Verifies [declared_fused] identifies a synthesized outer fused `Theta` with exact canonical outer
@@ -300,7 +300,7 @@ local candidate_body(
         true,
       ) { #some(body) } else { #none },
     };
-    out
+    out'
   };
   match found {
     #some(b) -> #some(b),
@@ -359,7 +359,7 @@ local check_renumbered_fused_theta(
           _ -> false,
         };
       out' = if hit then out + 1 else out;
-      out
+      out'
     };
     if same_body_count > expected_count {
       #err(
@@ -405,7 +405,7 @@ map_regions_to_funcs(m: ZirModule) -> [int] {
       q_rid: st.q_rid.push(f.body),
       q_fid: st.q_fid.push(fid),
     );
-    st
+    st'
   };
   done = loop head {
     initial st = seeded;
@@ -416,7 +416,7 @@ map_regions_to_funcs(m: ZirModule) -> [int] {
     reg = if rid >= 0 && rid < m.regions.len then (m.regions[rid]
       else #outOfBounds -> region_empty()) else region_empty();
     st' = claim_children(m, reg.nodes, fid, st);
-    st
+    st'
   };
   done.owner
 }
@@ -451,9 +451,9 @@ local claim_children(m: ZirModule, nodes: [int], fid: int, st: RegionBfs) -> Reg
     acc' = if cr >= 0 && get_int(acc.owner, cr, 0) == -1 {
       RegionBfs(owner: set_int(acc.owner, cr, fid), q_rid: acc.q_rid.push(cr), q_fid: acc.q_fid.push(fid))
     } else { acc };
-    acc
+    acc'
   };
-  out
+  out'
 };
 
 /// Builds the `NodeId -> remap index` table of [m] (`-1` when a node has no remap).
@@ -468,7 +468,7 @@ local index_remaps(m: ZirModule) -> [int] = loop i {
   while i < m.remaps.len;
   node = (m.remaps[i] else #outOfBounds -> remap_info_empty()).node;
   out' = set_int(out, node, i);
-  out
+  out'
 };
 
 /// Builds the `ValueId -> keypath index` table of [m] (`-1` when a value has no keypath).
@@ -483,5 +483,5 @@ local index_keypaths(m: ZirModule) -> [int] = loop i {
   while i < m.keypaths.len;
   value = (m.keypaths[i] else #outOfBounds -> value_keypath_empty()).value;
   out' = set_int(out, value, i);
-  out
+  out'
 };

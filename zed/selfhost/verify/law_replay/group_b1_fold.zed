@@ -93,7 +93,7 @@ replay_fold_disjoint_union(
       #some(n) -> match n.kind { #gamma(branches) -> acc.push((n.region, nid, branches)), _ -> acc },
       #none -> acc,
     };
-    acc
+    acc'
   };
   loop i {
     initial st = BatchModOut(batch: b, module: m);
@@ -108,7 +108,7 @@ replay_fold_disjoint_union(
       nid,
       branches,
     ) else st;
-    st
+    st'
   }
 }
 

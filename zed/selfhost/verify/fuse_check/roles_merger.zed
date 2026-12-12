@@ -91,7 +91,7 @@ local position_of(xs: [int], v: int) -> #some(int) | #none = loop i {
   if x == v {
     found' = #some(i);
   };
-  found
+  found'
 };
 
 /// Finds the first `#mapGet` on the accumulator (or its forwarded parameter) inside an else body.
@@ -127,7 +127,7 @@ local find_map_get_in(
       found' = #some(enid);
     };
   };
-  found
+  found'
 };
 
 /// Tests whether an else-handle catches `#notFound` (via a default arm or a named arm).
@@ -152,7 +152,7 @@ local catches_not_found(
     while k < arm_list.len && !hit;
     arm = arm_list[k] else #outOfBounds -> ElseArm(atom: SymId(raw: -1), handler: -1);
     hit' = interner_resolve_or_empty(interner, arm.atom) == "notFound";
-    hit
+    hit'
   };
   has_default = match default_arm { #some(_d) -> true, #none -> false };
   has_default || named
@@ -209,7 +209,7 @@ local find_guarded_map_get(
       done' = false;
     },
   };
-  res
+  res'
 };
 
 /// Matches a VecMerger: `#arraySet`/`#mapSet` updating the accumulator in place.
@@ -285,5 +285,5 @@ local collect_acc_array_gets(m: ZirModule, reg: Region, acc_param: int, acc: [in
   if nid >= 0 && nid < m.nodes.len && kind_is_prim(nd.kind, #arrayGet) && ins.len > 0 && first == acc_param {
     out' = out.push(nid);
   };
-  out
+  out'
 };

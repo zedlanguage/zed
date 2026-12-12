@@ -180,7 +180,7 @@ lin_absorb_exclusive(c: LinCtx, st: LinState, brs: [RegionId], fwd: [ValueId], r
         cur' = nxt;
       },
     };
-    (uf_acc, up_acc, cur, err)
+    (uf_acc', up_acc', cur', err')
   };
   match first_err {
     #some(e) -> #err(e),

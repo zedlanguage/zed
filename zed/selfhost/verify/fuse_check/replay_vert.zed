@@ -132,7 +132,7 @@ replay_vertical(
           cl -> replay_theta_consumer(before, idx, ctx, prod_map, cl, st, step_idx),
         },
       };
-      res
+      res'
     };
     hi = loop j {
       initial res = th;
@@ -145,7 +145,7 @@ replay_vertical(
           hn -> replay_high_consumer(before, idx, prod_map, hn, st, step_idx),
         },
       };
-      res
+      res'
     };
     match hi {
       #err(e) -> #err(e),
@@ -298,7 +298,7 @@ local collect_sorted_consumers(fusion: FusionCert, cons_map: Map(int, AnalyzedNo
         },
       },
     };
-    out
+    out'
   };
   match res {
     #err(e) -> #err(e),
@@ -454,7 +454,7 @@ local emit_vertical_theta(
           initial b = g.batch;
           while i < consumer.out_vals.len && i < g.outs.len;
           b' = edit_batch_substitute(b, get_int(consumer.out_vals, i, -1), get_int(g.outs, i, -1));
-          b
+          b'
         };
         b2 = mark_all_dead(edit_batch_mark_dead(b1, consumer.outer_node), chain.producer_nodes);
         #ok(VertEmitOut(module: g.module, batch: b2, theta_nid: g.theta_nid, slot_unique:, u_pres:, chain:))

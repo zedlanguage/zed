@@ -84,7 +84,7 @@ replay_lookup_through_group_impl(
     st' = if replay_batch_can_fire_one(st.batch, nid) { try_lookup_group_one(st, idx, ctx, rid, nid) } else {
       st
     };
-    st
+    st'
   }
 }
 
@@ -274,7 +274,7 @@ local single_non_atom_union_arm(ty: ZirType) -> #some(ZirType) | #none = match t
       if !type_admits_atom(arm) {
         acc' = acc.push(arm);
       };
-      acc
+      acc'
     };
     if non_atoms.len == 1 then #some(non_atoms[0] else #outOfBounds -> #unknown) else #none
   },

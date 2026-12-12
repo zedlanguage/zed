@@ -72,7 +72,7 @@ check_port_sync_consume(
         vs' = read_ctx_record(c, vs, sp, #packedIntoPrimitive, site, v);
       };
     };
-    (consumed, vs)
+    (consumed', vs')
   }
 }
 

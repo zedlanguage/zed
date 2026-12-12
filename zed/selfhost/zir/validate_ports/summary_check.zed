@@ -77,11 +77,11 @@ local scc_values(s: ParametricSolver, comp: [int]) -> [ValueId] = loop ci {
         #none -> [],
       };
       b' = concat_ints(b, outs);
-      b
+      b'
     };
-    a
+    a'
   };
-  acc
+  acc'
 };
 
 /// Copies each union-find class's fixed-state flag onto its values, then checks the lambda signatures, node
@@ -107,7 +107,7 @@ solver_materialize_and_check_scc(s: ParametricSolver, scc_idx: int, comp: [int])
     v = get_int(vals, i, -1);
     (nxt, r) = solver_find(cur, v);
     cur' = nxt with { state = set_bool(nxt.state, v, get_bool(nxt.cls_fixed_state, r, false)) };
-    cur
+    cur'
   };
   first_err = loop ci {
     initial err: #none | #some(ZirError) = #none;
@@ -124,11 +124,11 @@ solver_materialize_and_check_scc(s: ParametricSolver, scc_idx: int, comp: [int])
             #err(e) -> #some(e),
             #ok -> #none,
           };
-          rerr
+          rerr'
         }
       },
     };
-    err
+    err'
   };
   match first_err { #some(e) -> #err(e), #none -> check_scc_inherited_violations(s1, vals) }
 }
@@ -154,7 +154,7 @@ local check_scc_inherited_violations(s: ParametricSolver, vals: [ValueId]) -> #o
     res = check_fixed_root_violation(cur, get_int(vals, i, -1));
     cur' = match res { #ok(nxt) -> nxt, #err(_) -> cur };
     err' = match res { #ok(_) -> #none, #err(e) -> #some(e) };
-    (cur, err)
+    (cur', err')
   };
   match first_err { #some(e) -> #err(e), #none -> #ok(s_end) }
 }
@@ -224,7 +224,7 @@ local check_lambda_sig_types(s: ParametricSolver, cid: int) -> #ok | #err(ZirErr
               #some(port_err(lam_reg, lam_nid, v, msg))
             } else { #none },
           };
-          err
+          err'
         };
         match first_err { #some(e) -> #err(e), #none -> #ok }
       },
@@ -256,7 +256,7 @@ local check_region_state_types(s: ParametricSolver, scc_idx: int, rid: RegionId)
       #err(e) -> #some(e),
       #ok -> #none,
     };
-    err
+    err'
   };
   match first_err { #some(e) -> #err(e), #none -> #ok }
 }
@@ -306,7 +306,7 @@ local check_node_state_types(
         initial acc: [RegionId] = [body];
         while ai < arms.len;
         acc' = acc.push((arms[ai] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1)).handler);
-        acc
+        acc'
       };
       all = match default_arm { #some(d) -> hs.push(d), #none -> hs };
       loop hi {
@@ -324,7 +324,7 @@ local check_node_state_types(
           0,
           false,
         );
-        res
+        res'
       }
     },
     #lambda(body, param_count, _) -> check_lambda_captures(s, rid, nid, body, param_count, ins),
@@ -372,7 +372,7 @@ local check_lambda_captures(
       get_int(ins, i, -1),
       get_int(breg.params, param_count + i, -1),
     );
-    res
+    res'
   }
 }
 
@@ -397,7 +397,7 @@ local check_no_fn_state(s: ParametricSolver, rid: RegionId, nid: NodeId, vals: [
     while hit < 0 && i < vals.len;
     v = get_int(vals, i, -1);
     hit' = match zir_edge_fact(s.m, v) { #some(f) -> if fn_type_has_state(f.ty) then v else -1, #none -> -1 };
-    hit
+    hit'
   };
   if bad >= 0 { #err(port_err(rid, nid, bad, MSG_ESC_LAM_SIG)) } else { #ok }
 }

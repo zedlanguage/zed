@@ -96,7 +96,7 @@ local assign_region_owners(m: ZirModule) -> ([OptInt], [bool]) {
     } else {
       stk' = rest;
     };
-    (stk, owner, th)
+    (stk', owner', th')
   };
   (owner_out, theta_out)
 }

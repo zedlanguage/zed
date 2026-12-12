@@ -26,6 +26,7 @@ use super::gen_loop_tree::lower_ktree_expr;
 pub(crate) struct LoopDefs {
     pub(crate) step_var: Option<DefId>,
     pub(crate) gen_vars: Vec<Vec<DefId>>,
+    pub(crate) primed_gen_vars: Vec<Option<(SymId, DefId)>>,
     pub(crate) step_locals: Vec<Option<DefId>>,
 }
 
@@ -75,9 +76,19 @@ pub(super) fn collect_loop_defs(
             step_locals[slot] = ctx.binder_defs.get(&(sl.name, sl_stmt.span)).copied();
         }
     }
+    let mut primed_gen_vars = vec![None; plan.gen_vars.len()];
+    for (idx, gv) in plan.gen_vars.iter().enumerate() {
+        if let Some(base) = ctx.interner.resolve(gv.name)
+            && let Some(psym) = ctx.interner.get(&format!("{base}'"))
+            && let Some(&pdef) = ctx.binder_defs.get(&(psym, loop_span))
+        {
+            primed_gen_vars[idx] = Some((psym, pdef));
+        }
+    }
     LoopDefs {
         step_var,
         gen_vars,
+        primed_gen_vars,
         step_locals,
     }
 }
@@ -281,6 +292,21 @@ pub(super) fn build_kbroken_exit_tuple(
     }
 }
 
+pub(crate) fn bind_kloop_primed_vars(
+    ctx: &mut KernelLowerer<'_>,
+    loop_defs: &LoopDefs,
+    gv_syms: &[SymId],
+) {
+    for (i, opt) in loop_defs.primed_gen_vars.iter().enumerate() {
+        if let Some((psym, pdef)) = *opt
+            && let Some(&val_sym) = gv_syms.get(i)
+        {
+            ctx.bind_scope(psym, val_sym);
+            ctx.gen_state.rebind_def(pdef, val_sym);
+        }
+    }
+}
+
 pub(crate) fn bind_kloop_gen_vars(
     ctx: &mut KernelLowerer<'_>,
     plan: &GenLoopPlan,
@@ -395,6 +421,7 @@ pub(super) fn finish_kstep_guards(
     }
     let umark = ctx.sym_undo.len();
     let urmark = ctx.gen_state.rebind_undo.len();
+    bind_kloop_primed_vars(ctx, loop_defs, next_gv_syms);
     for upd in &parsed.primed_updates {
         if let Some(&ngs) = next_gv_syms.get(upd.gv_idx) {
             ctx.bind_scope(upd.primed_sym, ngs);

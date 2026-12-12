@@ -88,7 +88,7 @@ eval_trmc_reference(input: [int], prog: ValueHoleProgram) -> ValueHoleEvalResult
     pending' = match action { #keep(y) -> pending.push(y), (#skip | #fail(_)) -> pending };
     failure' = match action { #fail(a) -> #some(a), (#keep(_) | #skip) -> #none };
     depth' = i + 2;
-    (pending, failure, depth)
+    (pending', failure', depth')
   };
   out: #ok([int]) | #err(int) = match failure { #some(a) -> #err(a), #none -> #ok(pending) };
   n = match failure { #none -> pending.len, #some(_) -> 0 };
@@ -127,7 +127,7 @@ local drop_partial_chain(cells: [ValueHoleNode], head: int, unique: bool) -> (
   cur' = match cell.tail { #some(n) -> n, #none -> -1 };
   arena' = arena.set(cur, cell with { rc = 0, tail = #none }) else #outOfBounds -> [];
   freed' = if unique then freed else freed + 1;
-  (arena, freed)
+  (arena', freed')
 };
 
 /// Fills the current constructor or allocates a new open hole.
@@ -194,7 +194,7 @@ eval_trmc_value_hole_in_place(
     } else {
       stats with { heap_cell_allocs = stats.heap_cell_allocs + 1, live_objects = stats.live_objects + 1 }
     };
-    (arena, first, fail, stats)
+    (arena', first', fail', stats')
   };
   if fail >= 0 {
     (a, freed) = drop_partial_chain(arena, first, prog.input_unique);
@@ -227,7 +227,7 @@ eval_trmc_value_hole(cells: [ValueHoleNode], input_head: #some(int) | #none, pro
         cell = arena[cur] else #outOfBounds -> ValueHoleNode(head: 0, tail: #none, rc: 0);
         vals' = vals.push(cell.head);
         cur' = match cell.tail { #none -> -1, #some(n) -> n };
-        vals
+        vals'
       };
       (a, freed) = drop_partial_chain(arena, first, prog.input_unique);
       (

@@ -92,7 +92,7 @@ local push_rev_vals(xs: [ProofVal], stack: [DigestItem]) -> [DigestItem] = loop 
   rev = xs.len - 1 - i;
   v = xs[rev] else #outOfBounds -> #bool(false);
   acc' = acc.push(#val(v));
-  acc
+  acc'
 };
 
 /// Pushes child [ProofExpr] items onto [stack] in reverse so pops visit left-to-right.
@@ -109,7 +109,7 @@ local push_rev_exprs(xs: [ProofExpr], stack: [DigestItem]) -> [DigestItem] = loo
   rev = xs.len - 1 - i;
   e = xs[rev] else #outOfBounds -> expr_bool(false);
   acc' = acc.push(#expr(e));
-  acc
+  acc'
 };
 
 /// Hashes one [ProofVal] node into [h] and queues any nested tuple children.
@@ -195,7 +195,7 @@ expr_digest(expr: ProofExpr) -> Digest {
         stack' = step.stack;
       },
     };
-    h
+    h'
   };
   final_h.finish
 }
@@ -228,7 +228,7 @@ val_digest(val: ProofVal) -> Digest {
         stack' = step.stack;
       },
     };
-    h
+    h'
   };
   final_h.finish
 }
@@ -255,7 +255,7 @@ local push_rev_fv_visits(elems: [ProofExpr], stack: [FvAction]) -> [FvAction] = 
   rev = elems.len - 1 - i;
   e = elems[rev] else #outOfBounds -> expr_bool(false);
   acc' = acc.push(#visit(e));
-  acc
+  acc'
 };
 
 /// Collects all free variable symbol raw IDs of [expr] into [out] strictly iteratively.
@@ -325,5 +325,5 @@ collect_free_vars(expr: ProofExpr, out: Map(int, bool)) -> Map(int, bool) = loop
       },
     },
   };
-  acc
+  acc'
 };

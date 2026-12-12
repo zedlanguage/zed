@@ -78,7 +78,7 @@ local materialize_domain(binding: EvalBinding, limit: int) -> #ok([ProofVal])
         initial acc: [ProofVal] = [];
         while i < span;
         acc' = acc.push(#int(lo + i));
-        acc
+        acc'
       };
       #ok(out)
     }
@@ -109,7 +109,7 @@ local ensure_domain_justified(binding: EvalBinding, values: [ProofVal], hyps: [P
         while i < values.len;
         v = values[i] else #outOfBounds -> #bool(false);
         s' = val_set_insert(s, v);
-        s
+        s'
       };
       hyps_justify_finite_vals(hyps, target, allowed)
     },
@@ -136,7 +136,7 @@ local ensure_all_vars_bound(goal: ProofExpr, hyps: [ProofExpr], bound: Map(int, 
     while i < hyps.len;
     h = hyps[i] else #outOfBounds -> expr_bool(false);
     acc' = collect_free_vars(h, acc);
-    acc
+    acc'
   };
   ks = needed.keys;
   min_missing = loop i {
@@ -148,7 +148,7 @@ local ensure_all_vars_bound(goal: ProofExpr, hyps: [ProofExpr], bound: Map(int, 
         best' = raw;
       };
     };
-    best
+    best'
   };
   if min_missing >= 0 then #err(#unboundEvalVar(SymId(raw: min_missing))) else #ok
 }
@@ -213,7 +213,7 @@ local check_point(
             idx = get_int(indices, slot, 0);
             val = dv.vals[idx] else #outOfBounds -> #bool(false);
             out' = out.push(SymValBind(var: dv.var, val:));
-            out
+            out'
           };
           #err(#evalCounterexample(bindings))
         },
@@ -245,7 +245,7 @@ local advance_mixed_radix(indices: [int], domain_vals: [DomainVals]) -> RadixSte
     cur' = set_int(cur, slot, 0);
     slot' = slot - 1;
   };
-  RadixStep(has_next: advanced, indices: cur)
+  RadixStep(has_next: advanced', indices: cur')
 };
 
 /// Materializes and checks cardinality of all bindings in [domains].
@@ -369,7 +369,7 @@ eval_exhaustive(domains: [EvalBinding], max_points: int, hyps: [ProofExpr], goal
                 idx = get_int(indices, slot, 0);
                 val = dv.vals[idx] else #outOfBounds -> #bool(false);
                 m' = m.set(dv.var.raw, val);
-                m
+                m'
               };
               match check_point(collected.domain_vals, indices, env, hyps, goal) {
                 #err(e) -> {

@@ -232,7 +232,7 @@ pub(crate) fn finish_loop_theta(
     ctx.cur_region = st.parent;
     if let LoopBodyMode::BareExpr {
         expr: bare_eid,
-        site: BareEvalSite::PostTheta,
+        site: BareEvalSite::PostTheta | BareEvalSite::PerStepStateOnly,
     } = st.body_mode
     {
         schedule_post_theta_bare_expr(ctx, st, final_6, bare_eid, work, gen_state);
@@ -419,14 +419,26 @@ fn build_frame_record(
             continue;
         }
         let v = emit_array_get(ctx, reg, gen_buf, idx, &st.gen_facts[idx], st.span);
-        let tag = ctx.emit_const(
-            reg,
-            ConstVal::Atom(gv.name),
-            EdgeFact::typed(ZirType::Atom(Some(gv.name))),
-            st.span,
-        );
-        ops.push(tag);
-        ops.push(v);
+        if gv.expose_base {
+            let tag = ctx.emit_const(
+                reg,
+                ConstVal::Atom(gv.name),
+                EdgeFact::typed(ZirType::Atom(Some(gv.name))),
+                st.span,
+            );
+            ops.push(tag);
+            ops.push(v);
+        }
+        if let Some(psym) = gv.expose_primed {
+            let tag = ctx.emit_const(
+                reg,
+                ConstVal::Atom(psym),
+                EdgeFact::typed(ZirType::Atom(Some(psym))),
+                st.span,
+            );
+            ops.push(tag);
+            ops.push(v);
+        }
     }
     for (idx, sl) in st.plan.step_locals.iter().enumerate() {
         if sl.local {
@@ -467,7 +479,7 @@ fn build_zir_loop_non_record_value(
             ..
         } => st.step_bare_val,
         LoopBodyMode::BareExpr {
-            site: BareEvalSite::PerStepPostCommit,
+            site: BareEvalSite::PerStepInStep | BareEvalSite::PerStepStateOnly,
             ..
         } => {
             let slot = st.local_facts.len();

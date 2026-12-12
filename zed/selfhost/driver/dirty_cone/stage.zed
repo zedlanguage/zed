@@ -99,7 +99,7 @@ wave_queue_push(heap: [QueueItem], item: QueueItem) -> [QueueItem] {
     } else {
       idx' = 0;
     };
-    h
+    h'
   }
 }
 
@@ -135,7 +135,7 @@ wave_queue_pop(heap: [QueueItem]) -> ([QueueItem], QueueItem | #none) {
             done' = true;
           };
         };
-        h
+        h'
       };
       (h_fin, root)
     },
@@ -158,7 +158,7 @@ precheck_arena_budget(cur_len: int, cur_cap: int, limits: MemoLimits, new_insert
       initial c = cap0;
       while target * 10 > c * 7 && c < arena_slot_empty();
       c' = c * 2;
-      c
+      c'
     };
     requested = cap * 4 + target * memo_entry_byte_size();
     if requested > limits.max_bytes then #err(#memo("memo byte budget exceeded")) else #ok
@@ -204,13 +204,13 @@ sort_deltas_by_node(xs: [(ConeNodeId, int)]) -> [(ConeNodeId, int)] {
               j' = j + 1;
             };
           };
-          out
+          out'
         };
         lo' = hi;
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }
@@ -342,13 +342,13 @@ sort_digest_pairs(xs: [(ConeNodeId, FactAddr)]) -> [(ConeNodeId, FactAddr)] {
               j' = j + 1;
             };
           };
-          out
+          out'
         };
         lo' = hi;
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }

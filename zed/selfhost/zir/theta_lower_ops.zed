@@ -211,7 +211,7 @@ emit_next_gen_state(
       };
       app' = a3;
       updated' = updated.push(v);
-      (app, updated)
+      (app', updated')
     };
     appender_emit_prim(app, reg, #arrayMake, updated, facts.gen_state, span)
   }

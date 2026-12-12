@@ -78,7 +78,7 @@ local fill_int_lists(n: int) -> [[int]] = loop i {
   while i < n;
   empty: [int] = [];
   out' = out.push(empty);
-  out
+  out'
 };
 
 /// Updates element [idx] of an `[[int]]` array at `RC=1`.
@@ -167,7 +167,7 @@ local row_bits_ok(row: LinearIneq, max_bits: int) -> bool = if int_bit_len(row.b
     if int_bit_len(t.coeff) > max_bits {
       ok' = false;
     };
-    ok
+    ok'
   }
 };
 
@@ -187,7 +187,7 @@ local all_vars_int(domains: [VarDomain], row: LinearIneq) -> bool = loop i {
   if !(dom is #intDom) {
     ok' = false;
   };
-  ok
+  ok'
 };
 
 /// Indexes [ineq] into per-variable adjacency lists and lazy min-heap.

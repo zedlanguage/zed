@@ -302,7 +302,7 @@ local first_out_of_bounds(ids: [int], bound: int) -> #none | #some(int) = loop i
   if id < 0 || id >= bound {
     found' = #some(id);
   };
-  found
+  found'
 };
 
 /// Validates that every handle referenced in [r] is in bounds for [m] (Rust `ShareRoots::validate`).

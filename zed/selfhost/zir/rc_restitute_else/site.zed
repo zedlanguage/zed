@@ -58,7 +58,7 @@ arms_use(liveness: ModuleLiveness, arms: [ElseArm], v: ValueId) -> bool = loop i
   while i < arms.len && !hit;
   arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
   hit' = liveness_region_subtree_uses(liveness, arm.handler, v);
-  hit
+  hit'
 };
 
 /// Checks that every handler using the target runs only under a restituting tag, and that a default arm
@@ -83,7 +83,7 @@ check_else_handlers_sound(
     while i < site.arms.len && ok;
     arm = site.arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
     ok' = !(handler_uses(liveness, target, arm.handler) && !syms_contain(tags, arm.atom));
-    ok
+    ok'
   };
   default_ok = match site.default_arm {
     #none -> true,
@@ -92,7 +92,7 @@ check_else_handlers_sound(
         initial all = true;
         while t < tags.len && all;
         all' = arm_for_tag(site.arms, tags[t] else #outOfBounds -> sym_id(0));
-        all
+        all'
       },
   };
   arms_ok && default_ok
@@ -128,7 +128,7 @@ local arm_for_tag(arms: [ElseArm], tag: SymId) -> bool = loop i {
   while i < arms.len && !hit;
   arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
   hit' = sym_id_eq(arm.atom, tag);
-  hit
+  hit'
 };
 
 /// Lists `(value, tag)` for every tag no arm handles, when there is no default arm (the `unhandled` loop of
@@ -150,6 +150,6 @@ unhandled_drops(site: ElseSite, tags: [SymId], v: ValueId) -> [UnhandledDropPair
     if !arm_for_tag(site.arms, tag) {
       out' = out.push(UnhandledDropPair(value: v, tag:));
     };
-    out
+    out'
   }
 }

@@ -91,7 +91,7 @@ unwrap_annotated(arena: AstArena, id: DeclId) -> DeclId {
         done' = true;
       },
     };
-    cur
+    cur'
   }
 }
 

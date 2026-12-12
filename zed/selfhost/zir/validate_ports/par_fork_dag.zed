@@ -162,7 +162,7 @@ local absorb_dag_chunks(c: LinCtx, st: LinState, plan: DagSchedulePlan, outer: [
         },
       },
     };
-    (cur, inter_fixed, inter_poly, err)
+    (cur', inter_fixed', inter_poly', err')
   };
   match first_err { #some(e) -> #err(e), #none -> #ok((st_end, i_fix, i_poly)) }
 }
@@ -212,7 +212,7 @@ local check_dag_output_sources(
       inter_poly' = nxt;
       pv' = pv2;
     };
-    (pv, inter_fixed, inter_poly, err)
+    (pv', inter_fixed', inter_poly', err')
   };
   match first_err { #some(e) -> #err(e), #none -> #ok(pv_end) }
 }
@@ -288,7 +288,7 @@ local collect_dag_chunk_fixed(
           };
         },
       };
-      (used, inter, err)
+      (used', inter', err')
     };
     match first_err { #some(e) -> #err(e), #none -> #ok((used_f, inter_f)) }
   },
@@ -347,6 +347,6 @@ local collect_dag_chunk_poly(
         };
       },
     };
-    (used, inter, pv)
+    (used', inter', pv')
   }
 }

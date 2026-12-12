@@ -49,7 +49,7 @@ prune_farkas_cert(steps: [FarkasStep], root_step: int) -> FarkasCert {
         },
       };
     };
-    marked
+    marked'
   };
   // Emit reachable steps in topological order while remapping child indices.
   out = loop old_idx {
@@ -145,7 +145,7 @@ verify_integer_assignment(problem: LinearProblem, env: [int]) -> bool = if env.l
         ok' = false;
       },
     };
-    ok
+    ok'
   };
   if !prems_ok { false } else {
     // When a goal is present, a counterexample must strictly violate `a·x <= b`.

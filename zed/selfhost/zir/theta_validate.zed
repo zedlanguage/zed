@@ -220,7 +220,7 @@ local validate_stops_and_step_count(plan: ThetaLoopPlan) -> #ok | #err(ThetaErro
     } else if !s.is_presburger {
       non_p' = true;
     };
-    (non_p, err)
+    (non_p', err')
   };
   match stop_err {
     #some(e) -> #err(e),
@@ -268,7 +268,7 @@ local validate_gen_vars(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) {
     } else if retained >= 0 && !gv.local_var && demanded > 0 && retained < demanded {
       err' = #some(#retentionBelowDemandedBound(ThetaRetentionBoundErr(slot: gv.slot, demanded:, retained:)));
     };
-    err
+    err'
   };
   match res { #some(e) -> #err(e), #none -> #ok }
 }
@@ -308,7 +308,7 @@ local validate_checkpoints(plan: ThetaLoopPlan) -> #ok([int]) | #err(ThetaError)
         },
       };
     };
-    (assigned, err)
+    (assigned', err')
   };
   match err_opt { #some(e) -> #err(e), #none -> #ok(assigned_f) }
 }
@@ -336,7 +336,7 @@ local check_checkpoint_deps(cp: ThetaCheckpointSlot, cap: int) -> #ok | #err(The
         err' = #some(#cyclicCheckpointDep(cp.level, dep));
       };
     };
-    (seen, err)
+    (seen', err')
   };
   match dep_err {
     #some(e) -> #err(e),
@@ -374,7 +374,7 @@ local assign_checkpoint_slots(cp: ThetaCheckpointSlot, assigned: [int]) -> #ok([
         a' = set_int(a, slot, cp.level);
       };
     };
-    (a, err)
+    (a', err')
   };
   match err_opt { #some(e) -> #err(e), #none -> #ok(a_out) }
 }
@@ -413,7 +413,7 @@ local validate_step_locals(plan: ThetaLoopPlan, assigned: [int]) -> #ok | #err(T
     } else if !sl.skippable {
       err' = #some(#postBreakLocalNotSkippable(sl.slot, sl.checkpoint_level));
     };
-    err
+    err'
   };
   match res { #some(e) -> #err(e), #none -> #ok }
 }
@@ -433,7 +433,7 @@ local validate_key_only_split(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) {
       while i < plan.stops.len && !hit;
       st = plan.stops[i] else #outOfBounds -> empty_stop();
       hit' = !st.is_presburger;
-      hit
+      hit'
     };
     has_runtime = theta_step_count_has_runtime_stops(plan.step_count)
       || theta_plan_has_breaks(plan)
@@ -456,7 +456,7 @@ local validate_key_only_split(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) {
             err' = #some(#keyOnlySplitInvalidSlot(slot));
           };
         };
-        err
+        err'
       };
       match res { #some(e) -> #err(e), #none -> #ok }
     }

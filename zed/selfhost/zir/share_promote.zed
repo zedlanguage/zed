@@ -144,7 +144,7 @@ local push_parallel_boundary_sites(
         }
       },
     };
-    (seen, acc, cur, emitted_non_pb, done)
+    (seen', acc', cur', emitted_non_pb', done')
   };
   (ctx with { seen_par_outer = seen_out }, out)
 }
@@ -220,7 +220,7 @@ local push_slice(
   acc' = if value_needs_rc(ctx.m, v) {
     acc.push(PromoteSite(region: rid, node: #some(nid), slot: base_slot + idx, value: v, kind:))
   } else { acc };
-  acc
+  acc'
 };
 
 /// Returns `true` when some region of `brs` is listed in `parallel_regions`.
@@ -238,7 +238,7 @@ local any_par_branch(ctx: PromoteCtx, span: IdSpan) -> bool {
     initial hit = false;
     while i < brs.len && !hit;
     hit' = ctx.roots.parallel_regions.contains(get_int(brs, i, -1));
-    hit
+    hit'
   }
 }
 
@@ -263,7 +263,7 @@ local node_enters_parallel_region(ctx: PromoteCtx, kind: NodeKind) -> bool = mat
       initial hit = false;
       while i < arm_list.len && !hit;
       hit' = match arm_list[i] { #outOfBounds -> false, a -> ctx.roots.parallel_regions.contains(a.handler) };
-      hit
+      hit'
     };
     def_hit = match default_arm { #some(d) -> ctx.roots.parallel_regions.contains(d), #none -> false };
     ctx.roots.parallel_regions.contains(body) || arm_hit || def_hit
@@ -353,7 +353,7 @@ local collect_node(ctx: PromoteCtx, nid: NodeId, sites: [PromoteSite]) -> (Promo
       initial acc = sites;
       while i < inputs.len;
       (c', acc') = push_outer_ref(c, rid, #some(nid), OUTER_REF_SLOT, get_int(inputs, i, -1), acc);
-      (c, acc)
+      (c', acc')
     }
   };
   s2 = if ctx1.roots.parallel_nodes.contains(nid) {
@@ -390,7 +390,7 @@ collect_required_promote_sites(
     initial acc: [PromoteSite] = [];
     while nid < m.nodes.len;
     (c', acc') = collect_node(c, nid, acc);
-    (c, acc)
+    (c', acc')
   };
   // Region results are outer references with no node.
   (_ctx2, all) = loop rid {
@@ -404,10 +404,10 @@ collect_required_promote_sites(
         initial a2 = acc;
         while slot < reg.results.len;
         (c2', a2') = push_outer_ref(c2, rid, #none, slot, get_int(reg.results, slot, -1), a2);
-        (c2, a2)
+        (c2', a2')
       },
     };
-    (c, acc)
+    (c', acc')
   };
   // `None < Some(_)` in Rust's derived order; node handles are non-negative, so `-1` keys `#none` first.
   sorted = all.sortBy(s -> (s.region, node_key(s.node), s.slot, s.value, promote_kind_tag(s.kind)));
@@ -423,7 +423,7 @@ collect_required_promote_sites(
         }
       },
     };
-    out
+    out'
   }
 }
 

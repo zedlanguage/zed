@@ -33,7 +33,7 @@ local fill_none_ints(n: int) -> [OptInt] = loop i {
   initial out: [OptInt] = [];
   while i < n;
   out' = out.push(#none);
-  out
+  out'
 };
 
 /// Updates slot [idx] of an `[OptInt]` vector at `RC=1`.
@@ -71,7 +71,7 @@ local collect_all_rows(state: SolverState) -> [LinearIneq] = loop i {
   while i < state.rows.len;
   tr = state.rows[i] else #outOfBounds -> tracked_row_empty();
   out' = out.push(tr.ineq);
-  out
+  out'
 };
 
 /// Flat forward-star index mapping each variable ID to the inequality rows mentioning it.
@@ -205,7 +205,7 @@ local unwrap_assigned_env(assigned: [OptInt]) -> [int] = loop i {
   slot = assigned[i] else #outOfBounds -> #none;
   val = match slot { #some(v) -> v, #none -> 0 };
   out' = out.push(val);
-  out
+  out'
 };
 
 /// Attempts exact integer back-substitution in reverse elimination order.
@@ -259,7 +259,7 @@ bounded_gray_box_search(state: SolverState) -> #some([int]) | #none {
     if !(dom is #intDom) {
       ok' = false;
     };
-    ok
+    ok'
   };
   if !all_int || state.elim_order.len == 0 { #none } else {
     last_var = state.elim_order[state.elim_order.len - 1] else #outOfBounds -> 0;
@@ -334,6 +334,6 @@ local probe_gray_slices(
         };
       };
     };
-    found
+    found'
   }
 }

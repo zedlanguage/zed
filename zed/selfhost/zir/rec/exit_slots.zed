@@ -59,7 +59,7 @@ build_variant_tagged_val(
       #scalarPayload(_) -> true,
       #mappedParam(_) -> true,
     };
-    any
+    any'
   };
   (e0, payload): (RecEmitter, #none | #some(ValueId)) = if needs_payload {
     (ea, pv) = rec_emit_prim(em, region, #atomPayload, [node], tys.node_f, span);
@@ -101,7 +101,7 @@ build_variant_tagged_val(
         child_cursor + 1,
       ),
     };
-    (e, vals, tys_acc, child_cursor)
+    (e', vals', tys_acc', child_cursor')
   };
   wrap_variant_slots(e1, region, variant.tag, slot_vals, slot_tys, span)
 }
@@ -171,7 +171,7 @@ local emit_mapped_slot(
     while i < plan.mapped_params.len && pos == #none;
     p = plan.mapped_params[i] else #outOfBounds -> sym_id(0);
     pos' = if p.raw == param.raw { #some(i) } else { pos };
-    pos
+    pos'
   };
   pidx = match found { #some(k) -> k, #none -> 0 };
   (e1, idx_c) = rec_emit_const(em, region, #int(pidx), tys.int_f, span);

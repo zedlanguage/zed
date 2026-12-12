@@ -250,7 +250,7 @@ const SYNTAX_AND_BLOCK_NEG_CASES: &[(&str, i64)] = &[
     ("f(r) { .{ a: _, b: _ } = r; }", D_EMPTY_DOT),
     ("f() { x = 1; y = .x + 1; y }", D_LEAD_DOT_EXPR),
     (
-        "f() { loop i { initial x = 0; while i < 4; .x' = x + 1; } }",
+        "f(c: bool) { loop i { initial x = 0; while i < 4; if c { .x' = x + 1; }; } }",
         D_DOT_STATE_UPD,
     ),
     ("f(c: bool) { if c then 1; }", D_IF_MISSING_ELSE),

@@ -11,6 +11,7 @@ use zed_syntax::ast::{ExprId, StmtId};
 use zed_zir::{ConstVal, EdgeFact, RegionId, ValueId, ZirType};
 
 use crate::elab::block_elab::LoopBodyMode;
+use crate::elab::block_elab::destruct::{LoopBindProj, project_zir_loop_val};
 use crate::elab::block_elab::zloop::{finish_zir_loop_bare_expr, step_zir_loop_post_primed};
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, pop_val};
 pub(crate) use crate::elab::lower_gen::loop_guards::{
@@ -28,22 +29,21 @@ use crate::elab::lower_gen_loop_ops::{
     push_loop_exprs, schedule_next_while_or_finish, step_after_next_while, step_guard_chain,
 };
 use crate::elab::lower_gen_parse::{BreakEntry, ParsedLoopBody, PrimedUpdateKind};
-use crate::elab::lower_gen_plan::topo_sort_step_local_slots;
-use crate::elab::lower_gen_tree::{bind_completed_local, commit_primed_val, peek_next_local_expr};
+use crate::elab::lower_gen_plan::{StepItem, topo_sort_step_items};
+use crate::elab::lower_gen_tree::{bind_completed_local_slot, commit_primed_val};
 use crate::gen_check::GenLoopPlan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoopStage {
     StartLevel(u32),
-    AfterLevelLocals(u32),
+    NextItem,
+    AfterLocalItem(usize),
+    AfterPrimedDirect(usize, LoopBindProj),
+    EvalPrimedVal,
+    EvalPrimedStmt,
     EvalBreakVal(u32),
     EvalBreakStmt(u32),
     StartPostCheckpoint,
-    AfterPostLocals,
-    StartPrimedUpd,
-    AfterPrimedDirect,
-    EvalPrimedVal,
-    EvalPrimedStmt,
     AfterEffectStmt,
     AfterBareExpr,
     AfterUntilGuards,
@@ -57,6 +57,7 @@ pub(crate) struct LoopLowerState {
     pub(crate) body_mode: LoopBodyMode,
     pub(crate) bare_fact: EdgeFact,
     pub(crate) bare_slot: Option<usize>,
+    pub(crate) primed_buf_base: Option<usize>,
     pub(crate) bare_scope_mark: Option<ScopeMark>,
     pub(crate) step_bare_val: Option<ValueId>,
     pub(crate) effect_idx: usize,
@@ -101,6 +102,7 @@ pub(crate) struct LoopLowerState {
     pub(crate) cur_frames_map: ValueId,
     pub(crate) cur_hist_state: ValueId,
     pub(crate) computed_locals: Vec<bool>,
+    pub(crate) computed_primed: Vec<bool>,
     pub(crate) old_gen_vals: Vec<ValueId>,
     pub(crate) next_gen_vals: Vec<ValueId>,
     pub(crate) next_gen_state: ValueId,
@@ -110,8 +112,9 @@ pub(crate) struct LoopLowerState {
     pub(crate) after_until: ValueId,
     pub(crate) step_fail_atom: ValueId,
     pub(crate) next_while_gamma: Option<(RegionId, RegionId, RegionId, ScopeMark)>,
-    pub(crate) pending_slots: Vec<usize>,
-    pub(crate) pending_upd_idx: usize,
+    pub(crate) pending_items: Vec<StepItem>,
+    pub(crate) in_level: Option<u32>,
+    pub(crate) active_upd_idx: usize,
     pub(crate) level_breaks: Vec<BreakEntry>,
     pub(crate) level_break_idx: usize,
     pub(crate) level_break_vals: Vec<ValueId>,
@@ -181,36 +184,24 @@ fn step_loop_stage(
 ) -> LoopAdvance {
     match st.stage {
         LoopStage::StartLevel(level) => step_start_level(ctx, st, level),
-        LoopStage::AfterLevelLocals(level) => step_after_level_locals(ctx, st, level, vals),
-        LoopStage::EvalBreakVal(level) => {
-            let v = pop_val(vals);
-            step_resume_break_tree(ctx, st, level, Some(v))
+        LoopStage::NextItem => step_next_item(ctx, st),
+        LoopStage::AfterLocalItem(slot) => {
+            bind_completed_local_slot(ctx, st, slot, vals);
+            st.stage = LoopStage::NextItem;
+            LoopAdvance::Continue
         }
-        LoopStage::EvalBreakStmt(level) => step_resume_break_tree(ctx, st, level, None),
-        LoopStage::StartPostCheckpoint => step_start_post_checkpoint(ctx, st),
-        LoopStage::AfterPostLocals => step_after_post_locals(ctx, st, vals),
-        LoopStage::StartPrimedUpd => step_start_primed_upd(ctx, st),
-        LoopStage::AfterPrimedDirect => {
+        LoopStage::AfterPrimedDirect(upd_idx, proj) => {
             let raw = pop_val(vals);
-            if let Some(upd) = st.parsed.primed_updates.get(st.pending_upd_idx) {
-                let proj = match upd.kind {
-                    PrimedUpdateKind::Direct { proj, .. } => proj,
-                    PrimedUpdateKind::CondTree(_) => {
-                        crate::elab::block_elab::destruct::LoopBindProj::Whole
-                    }
-                };
+            if let Some(upd) = st.parsed.primed_updates.get(upd_idx) {
                 let fact = st
                     .gen_facts
                     .get(upd.gv_idx)
                     .cloned()
                     .unwrap_or_else(EdgeFact::unknown);
-                let val = crate::elab::block_elab::destruct::project_zir_loop_val(
-                    ctx, st.cur_reg, raw, proj, fact, upd.span,
-                );
+                let val = project_zir_loop_val(ctx, st.cur_reg, raw, proj, fact, upd.span);
                 commit_primed_val(ctx, st, upd.gv_idx, upd.primed_sym, upd.span, val);
             }
-            st.pending_upd_idx += 1;
-            st.stage = LoopStage::StartPrimedUpd;
+            st.stage = LoopStage::NextItem;
             LoopAdvance::Continue
         }
         LoopStage::EvalPrimedVal => {
@@ -218,6 +209,12 @@ fn step_loop_stage(
             step_resume_primed_tree(ctx, st, Some(v))
         }
         LoopStage::EvalPrimedStmt => step_resume_primed_tree(ctx, st, None),
+        LoopStage::EvalBreakVal(level) => {
+            let v = pop_val(vals);
+            step_resume_break_tree(ctx, st, level, Some(v))
+        }
+        LoopStage::EvalBreakStmt(level) => step_resume_break_tree(ctx, st, level, None),
+        LoopStage::StartPostCheckpoint => step_start_post_checkpoint(ctx, st),
         LoopStage::AfterEffectStmt => {
             if let Some(&eid) = st.parsed.effect_exprs.get(st.effect_idx.saturating_sub(1))
                 && let Some(&(port, pspan, qual)) = st.parsed.effect_ports.get(&eid)
@@ -244,47 +241,95 @@ fn step_start_level(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState, level: u3
         return LoopAdvance::Continue;
     }
     let cp_idx = (level - 1) as usize;
-    let mut slots: Vec<usize> = st.plan.checkpoints.checkpoints[cp_idx]
-        .new_bindings
-        .iter()
-        .map(|&s| s as usize)
-        .filter(|&s| {
-            st.parsed
+    let sl_len = st.plan.step_locals.len();
+    let mut items = Vec::new();
+    for &raw in &st.plan.checkpoints.checkpoints[cp_idx].new_bindings {
+        let idx = raw as usize;
+        if idx < sl_len {
+            if st
+                .parsed
                 .step_local_by_slot
-                .get(s)
+                .get(idx)
                 .copied()
                 .flatten()
                 .is_some()
-        })
-        .collect();
-    topo_sort_step_local_slots(ctx.ast, &st.step_local_idx, &st.parsed, &mut slots);
-    materialize_level_refs(ctx, st, &slots, cp_idx);
-    slots.reverse();
-    st.pending_slots = slots;
-    st.stage = LoopStage::AfterLevelLocals(level);
-    peek_next_local_expr(st).map_or(LoopAdvance::Continue, |e| LoopAdvance::PushExprs(vec![e]))
+            {
+                items.push(StepItem::Local(idx));
+            }
+        } else {
+            let gv_idx = idx - sl_len;
+            for (u_idx, upd) in st.parsed.primed_updates.iter().enumerate() {
+                if upd.gv_idx == gv_idx && !st.computed_primed.get(gv_idx).copied().unwrap_or(false)
+                {
+                    items.push(StepItem::Primed(u_idx));
+                }
+            }
+        }
+    }
+    topo_sort_step_items(ctx.ast, &st.step_local_idx, &st.parsed, &mut items);
+    materialize_level_refs(ctx, st, &items, cp_idx);
+    items.reverse();
+    st.pending_items = items;
+    st.in_level = Some(level);
+    st.stage = LoopStage::NextItem;
+    LoopAdvance::Continue
 }
 
-fn step_after_level_locals(
-    ctx: &mut ZirLowerer<'_>,
-    st: &mut LoopLowerState,
-    level: u32,
-    vals: &mut Vec<ValueId>,
-) -> LoopAdvance {
-    bind_completed_local(ctx, st, vals);
-    if let Some(expr) = peek_next_local_expr(st) {
-        return LoopAdvance::PushExprs(vec![expr]);
+fn step_next_item(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdvance {
+    while let Some(item) = st.pending_items.pop() {
+        match item {
+            StepItem::Local(slot) => {
+                if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
+                    let expr = st.parsed.step_local_stmts[pos].value;
+                    st.stage = LoopStage::AfterLocalItem(slot);
+                    return LoopAdvance::PushExprs(vec![expr]);
+                }
+            }
+            StepItem::Primed(upd_idx) => {
+                let Some(upd) = st.parsed.primed_updates.get(upd_idx) else {
+                    continue;
+                };
+                match upd.kind {
+                    PrimedUpdateKind::Direct { expr, proj } => {
+                        st.stage = LoopStage::AfterPrimedDirect(upd_idx, proj);
+                        return LoopAdvance::PushExprs(vec![expr]);
+                    }
+                    PrimedUpdateKind::CondTree(root) => {
+                        let (gv_idx, primed_sym, span) = (upd.gv_idx, upd.primed_sym, upd.span);
+                        let fact = st
+                            .gen_facts
+                            .get(gv_idx)
+                            .cloned()
+                            .unwrap_or_else(EdgeFact::unknown);
+                        let Some(&carry) = st.next_gen_vals.get(gv_idx) else {
+                            continue;
+                        };
+                        st.active_upd_idx = upd_idx;
+                        let mut tree = GenTreeState::new_primed(primed_sym, fact, carry, span);
+                        let step =
+                            start_gen_tree(ctx, &mut tree, root, &st.parsed.break_stmt_levels);
+                        if let Some(adv) = dispatch_primed_tree_step(ctx, st, tree, step) {
+                            return adv;
+                        }
+                    }
+                }
+            }
+        }
     }
-    let cp_idx = (level - 1) as usize;
-    st.level_breaks = st
-        .parsed
-        .breaks_by_level
-        .get(cp_idx)
-        .cloned()
-        .unwrap_or_default();
-    st.level_break_idx = 0;
-    st.level_break_vals.clear();
-    advance_level_breaks(ctx, st, level)
+    if let Some(level) = st.in_level.take() {
+        let cp_idx = (level - 1) as usize;
+        st.level_breaks = st
+            .parsed
+            .breaks_by_level
+            .get(cp_idx)
+            .cloned()
+            .unwrap_or_default();
+        st.level_break_idx = 0;
+        st.level_break_vals.clear();
+        advance_level_breaks(ctx, st, level)
+    } else {
+        step_zir_loop_post_primed(ctx, st)
+    }
 }
 
 fn advance_level_breaks(
@@ -363,70 +408,24 @@ fn dispatch_break_tree_step(
 
 fn step_start_post_checkpoint(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdvance {
     materialize_post_checkpoint(ctx, st);
-    let mut slots: Vec<usize> = st
+    let mut items: Vec<StepItem> = st
         .parsed
         .step_local_stmts
         .iter()
-        .filter(|stmt| {
-            st.plan
-                .checkpoints
-                .binding_min_level
-                .get(stmt.slot)
-                .copied()
-                .flatten()
-                .is_none()
-        })
-        .map(|stmt| stmt.slot)
+        .filter(|stmt| !st.computed_locals.get(stmt.slot).copied().unwrap_or(false))
+        .map(|stmt| StepItem::Local(stmt.slot))
         .collect();
-    topo_sort_step_local_slots(ctx.ast, &st.step_local_idx, &st.parsed, &mut slots);
-    slots.reverse();
-    st.pending_slots = slots;
-    st.stage = LoopStage::AfterPostLocals;
-    peek_next_local_expr(st).map_or(LoopAdvance::Continue, |e| LoopAdvance::PushExprs(vec![e]))
-}
-
-fn step_after_post_locals(
-    ctx: &mut ZirLowerer<'_>,
-    st: &mut LoopLowerState,
-    vals: &mut Vec<ValueId>,
-) -> LoopAdvance {
-    bind_completed_local(ctx, st, vals);
-    if let Some(expr) = peek_next_local_expr(st) {
-        return LoopAdvance::PushExprs(vec![expr]);
-    }
-    st.next_gen_vals = st.old_gen_vals.clone();
-    st.pending_upd_idx = 0;
-    st.stage = LoopStage::StartPrimedUpd;
-    LoopAdvance::Continue
-}
-
-fn step_start_primed_upd(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdvance {
-    while st.pending_upd_idx < st.parsed.primed_updates.len() {
-        let upd = &st.parsed.primed_updates[st.pending_upd_idx];
-        match upd.kind {
-            PrimedUpdateKind::Direct { expr, .. } => {
-                st.stage = LoopStage::AfterPrimedDirect;
-                return LoopAdvance::PushExprs(vec![expr]);
-            }
-            PrimedUpdateKind::CondTree(root) => {
-                let gv_idx = upd.gv_idx;
-                let primed_sym = upd.primed_sym;
-                let span = upd.span;
-                let fact = st
-                    .gen_facts
-                    .get(gv_idx)
-                    .cloned()
-                    .unwrap_or_else(EdgeFact::unknown);
-                let carry = st.next_gen_vals.get(gv_idx).copied().unwrap_or(ValueId(0));
-                let mut tree = GenTreeState::new_primed(primed_sym, fact, carry, span);
-                let step = start_gen_tree(ctx, &mut tree, root, &st.parsed.break_stmt_levels);
-                if let Some(adv) = dispatch_primed_tree_step(ctx, st, tree, step) {
-                    return adv;
-                }
-            }
+    for (u_idx, upd) in st.parsed.primed_updates.iter().enumerate() {
+        if !st.computed_primed.get(upd.gv_idx).copied().unwrap_or(false) {
+            items.push(StepItem::Primed(u_idx));
         }
     }
-    step_zir_loop_post_primed(ctx, st)
+    topo_sort_step_items(ctx.ast, &st.step_local_idx, &st.parsed, &mut items);
+    items.reverse();
+    st.pending_items = items;
+    st.in_level = None;
+    st.stage = LoopStage::NextItem;
+    LoopAdvance::Continue
 }
 
 fn step_resume_primed_tree(
@@ -443,36 +442,11 @@ fn step_resume_primed_tree(
             return adv;
         }
     }
-    st.stage = LoopStage::StartPrimedUpd;
+    st.stage = LoopStage::NextItem;
     LoopAdvance::Continue
 }
 
-fn dispatch_primed_tree_step(
-    ctx: &mut ZirLowerer<'_>,
-    st: &mut LoopLowerState,
-    tree: GenTreeState,
-    step: TreeStep,
-) -> Option<LoopAdvance> {
-    match step {
-        TreeStep::EvalExpr(e) => {
-            st.active_tree = Some(tree);
-            st.stage = LoopStage::EvalPrimedVal;
-            Some(LoopAdvance::PushExprs(vec![e]))
-        }
-        TreeStep::ExecStmt(sid) => {
-            st.active_tree = Some(tree);
-            st.stage = LoopStage::EvalPrimedStmt;
-            Some(LoopAdvance::ExecStmt(sid))
-        }
-        TreeStep::Done(final_val) => {
-            if let Some(upd) = st.parsed.primed_updates.get(st.pending_upd_idx) {
-                commit_primed_val(ctx, st, upd.gv_idx, upd.primed_sym, upd.span, final_val);
-            }
-            st.pending_upd_idx += 1;
-            None
-        }
-    }
-}
+use crate::elab::lower_gen::for_theta::dispatch_primed_tree_step;
 
 fn step_after_until(
     ctx: &mut ZirLowerer<'_>,

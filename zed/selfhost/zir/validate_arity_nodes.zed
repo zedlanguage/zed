@@ -321,7 +321,7 @@ local check_else_arms(
         #ok -> #none,
       };
     };
-    (err, seen_atoms)
+    (err', seen_atoms')
   };
   match first_err { #some(e) -> #err(e), #none -> #ok }
 }

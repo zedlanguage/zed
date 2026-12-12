@@ -59,7 +59,7 @@ local register_else_shells(
     initial res = base;
     while i < arm_list.len;
     res' = match arm_list[i] { #outOfBounds -> res, arm -> res.set(arm.handler, (found, false)) };
-    res
+    res'
   };
   // The default arm, when present, is a handler like the explicit arms.
   res_shells = match default_arm {
@@ -168,7 +168,7 @@ local scan_body_node(
         _ -> res,
       },
     };
-    res
+    res'
   }
 }
 
@@ -208,7 +208,7 @@ record_else_outer_shell(
         #ok(f) -> scan_body_node(m, plan, ext, nid, body, call_nid, get_int(breg.nodes, j, -1), f),
         e -> e,
       };
-      res
+      res'
     };
     match scanned {
       #err(e) -> #err(e),

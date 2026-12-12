@@ -113,13 +113,13 @@ local seed_roots(s: ShareSolver) -> ShareSolver {
       #outOfBounds -> acc,
       f -> if entry then seed_region_boundary(acc, f.body) else acc,
     };
-    acc
+    acc'
   };
   s3 = loop i {
     initial acc = s2;
     while i < regions.len;
     acc' = seed_region_boundary(acc, get_int(regions, i, -1));
-    acc
+    acc'
   };
   empty_v: [ValueId] = [];
   loop i {
@@ -129,7 +129,7 @@ local seed_roots(s: ShareSolver) -> ShareSolver {
     ins = match zir_node_inputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
     outs = match zir_node_outputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
     acc' = share_seed_all(share_seed_all(acc, ins), outs);
-    acc
+    acc'
   }
 }
 
@@ -170,13 +170,13 @@ local collect_constraints(s: ShareSolver) -> ShareSolver {
         wire_node(a1, nid, node.region, node.kind, ins, outs)
       },
     };
-    acc
+    acc'
   };
   loop rid {
     initial acc = s1;
     while rid < s.m.regions.len;
     acc' = match s.m.regions[rid] { #outOfBounds -> acc, reg -> wire_outer_refs(acc, rid, reg.results) };
-    acc
+    acc'
   }
 }
 
@@ -193,7 +193,7 @@ local wire_outer_refs(s: ShareSolver, rid: RegionId, vals: [ValueId]) -> ShareSo
   initial acc = s;
   while i < vals.len;
   acc' = wire_outer_ref(acc, rid, get_int(vals, i, -1));
-  acc
+  acc'
 };
 
 /// Seeds a use that crosses a parallel boundary, and links the innermost crossed lambda's closure value to
@@ -300,9 +300,9 @@ local solve_monotone(s: ShareSolver) -> [bool] {
       if v >= 0 && !get_bool(sh, v, true) {
         (sh', w') = (set_bool(sh, v, true), w.push(v));
       };
-      (sh, w)
+      (sh', w')
     };
-    (shared, wl)
+    (shared', wl')
   };
   fin
 }
@@ -333,7 +333,7 @@ local modes_of(shared: [bool], vals: [ValueId]) -> [ShareMode] = loop i {
   initial out: [ShareMode] = [];
   while i < vals.len;
   out' = out.push(mode_of(shared, get_int(vals, i, -1)));
-  out
+  out'
 };
 
 /// Materializes the [SharePlan](share.zed): value modes, function summaries in bottom-up SCC order, region
@@ -352,7 +352,7 @@ local materialize_plan(m: ZirModule, roots: ShareRoots, meta: RegionShareMeta, s
     initial out: [ValueId] = [];
     while v < m.values.len;
     out' = out.push(v);
-    out
+    out'
   };
   value_modes = modes_of(shared, all_vals);
   // Summaries are inserted in SCC order; a later insert for the same function replaces the earlier one.
@@ -380,9 +380,9 @@ local materialize_plan(m: ZirModule, roots: ShareRoots, meta: RegionShareMeta, s
           ),
         },
       };
-      a2
+      a2'
     };
-    acc
+    acc'
   };
   func_summaries = loop f {
     initial out: [FuncShareSummary] = [];
@@ -397,7 +397,7 @@ local materialize_plan(m: ZirModule, roots: ShareRoots, meta: RegionShareMeta, s
           call_scc: -1,
         ),
     );
-    out
+    out'
   };
   plan = SharePlan(
     value_modes:,

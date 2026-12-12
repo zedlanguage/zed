@@ -26,7 +26,7 @@ uint_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
     ch = digits.char_at(d) else #outOfBounds -> "0";
     out' = ch ++ out;
     cur' = cur div 10;
-    out
+    out'
   }
 };
 
@@ -72,7 +72,7 @@ encode_lower_hex(bytes: [int]) -> Utf8String {
     hi = hex.char_at(bitAnd(shr(b, 4), 15)) else #outOfBounds -> "0";
     lo = hex.char_at(bitAnd(b, 15)) else #outOfBounds -> "0";
     out' = out ++ hi ++ lo;
-    out
+    out'
   }
 }
 
@@ -136,7 +136,7 @@ parse_lower_digest(s: Utf8String) -> #some(Digest) | #none = if s.byte_len != 64
     if lower_nibble(b) < 0 {
       ok' = false;
     };
-    ok
+    ok'
   };
   if !all_lower { #none } else {
     match digest_from_hex(s) { #invalidLength(_) -> #none, #invalidHexByte(_, _) -> #none, d -> #some(d) }
@@ -156,7 +156,7 @@ join_digests(ds: [Digest]) -> Utf8String = loop i {
   d = ds[i] else #outOfBounds -> digest_zero();
   sep = if i > 0 then "," else "";
   out' = out ++ sep ++ d.to_hex;
-  out
+  out'
 };
 
 /// Splits [s] on single ASCII separator byte [sep] (preserving empty tokens).

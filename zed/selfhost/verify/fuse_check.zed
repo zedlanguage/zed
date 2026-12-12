@@ -192,7 +192,7 @@ local cert_steps(
     (nxt, res) = out;
     current' = nxt;
     r' = res;
-    (current, r)
+    (current', r')
   };
   (_, r) = walk;
   r
@@ -344,7 +344,7 @@ local trace_steps(
       },
     };
     prev' = match next { #none -> prev, nm -> nm };
-    (prev, r)
+    (prev', r')
   };
   (_, r) = walk;
   r

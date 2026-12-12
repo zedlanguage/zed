@@ -60,7 +60,7 @@ emit_lifted_identity(e: ScanEmitter, region: RegionId, plan: ScanPlan, seed: Val
           (e2, acc.push(v))
         },
       };
-      (em, acc)
+      (em', acc')
     };
     tf = edge_fact_typed(combiner_lifted_type(plan.combiner));
     scan_emitter_emit_prim(e_n, region, #tupleMake, slot_ids, tf, span)
@@ -88,7 +88,7 @@ local emit_state_range(e: ScanEmitter, region: RegionId, states: int, span: Span
     (e1, v) = scan_emitter_emit_const(em, region, #int(s), edge_fact_typed(#int), span);
     (e1, acc.push(v))
   };
-  (em, acc)
+  (em', acc')
 };
 
 /// Emits the lifted identity of one atomic combiner.
@@ -136,9 +136,9 @@ local emit_atomic_lifted_identity(
         initial row = acc;
         while c < side;
         row' = row.push(if r == c then one else zero);
-        row
+        row'
       };
-      acc
+      acc'
     };
     scan_emitter_emit_prim(e2, region, #arrayMake, cells, edge_fact_typed(atomic_lifted_type(atom)), span)
   },

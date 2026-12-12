@@ -435,7 +435,7 @@ main() -> int {
   ok_qf = dot_i1 == 4 && (u_i2[0] else #outOfBounds -> 0) == -2 && (u_i4[0] else #outOfBounds -> 0) == -7
     && (u_i4[1] else #outOfBounds -> 0) == 6 && q_i8 == 6 && fx_ok == 16384 && fx_ovf && ufx_ok == 256
     && fp4_v == 4.0 && fp4_exact == 3.0 && fp6_len == 3 && no_alias && pol_rej;
-  b32 = loop j { initial out: [f64] = []; while j < 32; out' = out.push(if j mod 2 == 0 then 1.5 else -0.75); out };
+  b32 = loop j { initial out: [f64] = []; while j < 32; out' = out.push(if j mod 2 == 0 then 1.5 else -0.75); out' };
   mx8 = qm_mxfp8_quantize_pack(b32) else #invalidBlock -> QmMxBlock(kind: 0, e8m0_scale: 0, packed_bytes: []);
   dq8 = qm_mxfp8_unpack_dequant(mx8) else #invalidBlock -> [];
   ulp_ok = match qm_verify_ulp_bounds(b32, dq8, 3, 1.0, true) { (#invalidBlock | #invalidScale | #invalidUlpBudget | #nonFiniteSample | #ulpBoundExceeded | #silentPrecisionDowngrade) -> false, a -> a.passed && a.sample_count == 32 && a.max_f64_ulps == 0 };
@@ -448,7 +448,7 @@ main() -> int {
   dot_oz = oze_certified_fp64_dot([1.5, -2.25, 4.0], [2.0, 4.0, 0.5], m16, g16, false, true, true) else #silentPrecisionDowngrade -> 0.0 else #unverifiedOzakiCert -> 0.0 else #invalidTableShape -> 0.0;
   dot_rej = match oze_certified_fp64_dot([1.0], [1.0], m16, g16, false, false, true) { #unverifiedOzakiCert -> true, _ -> false };
   g0 = if qf_float_encode(9, 1.0 / 0.0) == 127 && qf_float_encode(9, -1.0 / 0.0) == 255 then 1 else 0;
-  z32 = loop j { initial out: [int] = []; while j < 32; out' = out.push(128); out };
+  z32 = loop j { initial out: [int] = []; while j < 32; out' = out.push(128); out' };
   dq_nz: [f64] = qm_mxfp8_unpack_dequant(QmMxBlock(kind: 1, e8m0_scale: 127, packed_bytes: z32)) else #invalidBlock -> [];
   nz0 = dq_nz[0] else #outOfBounds -> 1.0;
   g1 = if nz0 == 0.0 && 1.0 / nz0 < 0.0 then 2 else 0;
@@ -460,10 +460,10 @@ main() -> int {
   g6 = match oz_verify_table_cert(5, 1, m17, oz_garner_invs(m17), 65536, 53, 1, 1, 1, [1], [1], [1]) { #invalidTableShape -> 64, _ -> 0 };
   g7 = match oze_certified_fp64_dot([100.0], [100.0], [3, 5], [1, 2], false, true, true) { #invalidTableShape -> 128, _ -> 0 };
   g8 = match qf_quant_i8(1.0 / 0.0, 1.0) { #invalidCode -> 256, _ -> 0 };
-  b500 = loop j { initial out: [f64] = []; while j < 32; out' = out.push(if j == 0 then 500.0 else -0.0); out };
+  b500 = loop j { initial out: [f64] = []; while j < 32; out' = out.push(if j == 0 then 500.0 else -0.0); out' };
   mx500 = qm_mxfp8_quantize_pack(b500) else #invalidBlock -> QmMxBlock(kind: 1, e8m0_scale: 0, packed_bytes: []);
   pb500: [int] = mx500.packed_bytes;
-  b_ovf = loop j { initial out: [f64] = []; while j < 32; out' = out.push(1.0e100); out };
+  b_ovf = loop j { initial out: [f64] = []; while j < 32; out' = out.push(1.0e100); out' };
   g9 = if mx500.e8m0_scale == 128 && (pb500[1] else #outOfBounds -> 0) == 128
     && match qm_mxfp8_quantize_pack(b_ovf) { #invalidBlock -> true, _ -> false } then 512 else 0;
   if ok_qf && ok_qm && oz_ok && oz_blk && oz_tamp && dot_oz == -4.0 && dot_rej then g0 + g1 + g2 + g3 + g4 + g5 + g6 + g7 + g8 + g9 else -1
@@ -575,7 +575,7 @@ check_live_mxfp8_block0_scale(_unused: int) -> int {
     while j < 32;
     v = if j mod 4 == 0 then 3.0 else if j mod 4 == 1 then -2.5 else if j mod 4 == 2 then 1.5 else -0.5;
     out' = out.push(v);
-    out
+    out'
   };
   blk = qm_mxfp8_quantize_pack(vals) else #invalidBlock -> QmMxBlock(kind: 1, e8m0_scale: 127, packed_bytes: []);
   deq = qm_mxfp8_unpack_dequant(blk) else #invalidBlock -> [];

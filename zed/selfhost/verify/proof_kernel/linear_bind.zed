@@ -59,7 +59,7 @@ val_set_contains(set: ValSet, val: ProofVal) -> bool {
       if val_eq(cand, val) {
         found' = true;
       };
-      found
+      found'
     },
   }
 }
@@ -127,7 +127,7 @@ verify_domain_step(
       while i < hyps.len;
       h = hyps[i] else #outOfBounds -> expr_bool(false);
       rows' = collect_hyp_linear_rows(h, vm.var_to_idx, rows);
-      rows
+      rows'
     };
     missing = loop i {
       initial bad = -1;
@@ -136,7 +136,7 @@ verify_domain_step(
       if !ineq_set_contains(hyp_rows, p) {
         bad' = i;
       };
-      bad
+      bad'
     };
     if missing >= 0 { #err(#domainUnboundPremise(missing)) } else {
       goal_ok = match problem.goal {
@@ -238,7 +238,7 @@ hyps_justify_int_range(hyps: [ProofExpr], on: ProofExpr, lo: int, hi: int) -> bo
       };
     },
   };
-  has_lo && has_hi
+  has_lo' && has_hi'
 };
 
 /// Extracts `#val(v)` from [expr], or returns `#none`.
@@ -303,7 +303,7 @@ local is_val_membership_disjunction(expr: ProofExpr, on: ProofExpr, allowed_vals
       },
     },
   };
-  ok && saw_any
+  ok' && saw_any'
 };
 
 /// Checks whether active [hyps] contain a disjunction constraining [on] to [allowed_vals].
@@ -337,7 +337,7 @@ hyps_justify_finite_vals(hyps: [ProofExpr], on: ProofExpr, allowed_vals: ValSet)
       };
     },
   };
-  justified
+  justified'
 };
 
 /// Checks whether active [hyps] contain a disjunction constraining [on] to [allowed_atoms].
@@ -357,7 +357,7 @@ hyps_justify_finite_atoms(hyps: [ProofExpr], on: ProofExpr, allowed_atoms: [SymI
     while i < allowed_atoms.len;
     a = allowed_atoms[i] else #outOfBounds -> SymId(raw: 0);
     acc' = val_set_insert(acc, #atom(a));
-    acc
+    acc'
   };
   hyps_justify_finite_vals(hyps, on, allowed_vals)
 }

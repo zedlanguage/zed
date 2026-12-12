@@ -11,7 +11,6 @@ use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, Value
 
 use crate::elab::block_elab::stdio_push::{ensure_and_collect_ports, seed_region_ports};
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, pop_val};
-use crate::elab::lower_gen::finish_ops::PostThetaBareFrame;
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
 use crate::elab::lower_gen_body::{LoopAdvance, LoopLowerState, LoopStage, advance_loop_theta};
 use crate::elab::lower_gen_loop_ops::push_pre_while_step;
@@ -331,7 +330,12 @@ pub(crate) fn emit_filled_locals_buf(
     st: &LoopLowerState,
     atom: SymId,
 ) -> ValueId {
-    let slot_count = st.local_facts.len() + usize::from(st.bare_slot.is_some());
+    let primed_extra = if st.primed_buf_base.is_some() {
+        st.gen_facts.len()
+    } else {
+        0
+    };
+    let slot_count = st.local_facts.len() + usize::from(st.bare_slot.is_some()) + primed_extra;
     if slot_count == 0 {
         return ctx.emit_const(reg, ConstVal::Unit, st.locals_state_fact.clone(), st.span);
     }
@@ -452,49 +456,4 @@ pub(crate) fn insert_and_trim_frame_map_raw(
     )
 }
 
-/// Appends the pre-break bare value to `frame.frames_map` when a post-`Theta`
-/// Form-3 loop tracks frames and exited via a `break;` barrier.
-pub(crate) fn maybe_append_broken_post_theta_frame(
-    ctx: &mut ZirLowerer<'_>,
-    frame: &PostThetaBareFrame,
-    bare_val: ValueId,
-) -> ValueId {
-    if !frame.track_frames || !frame.has_barriers {
-        return frame.frames_map;
-    }
-    let int_f = EdgeFact::typed(ZirType::Int);
-    let specs = [
-        ParamSpec::new(int_f.clone()),
-        ParamSpec::new(frame.frames_state_fact.clone()),
-        ParamSpec::new(frame.bare_fact.clone()),
-    ];
-    let (br_false, pf) = ctx.create_region(RegionKind::GammaBranch, &specs);
-    ctx.set_region_results(br_false, &[pf[1]]);
-    let (br_true, pt) = ctx.create_region(RegionKind::GammaBranch, &specs);
-    let one = ctx.emit_const(
-        br_true,
-        ConstVal::Int(Int::from(1)),
-        int_f.clone(),
-        frame.span,
-    );
-    let brk_key = ctx.emit_prim(br_true, PrimOp::Sub, &[pt[0], one], int_f, frame.span);
-    let updated = insert_and_trim_frame_map_raw(
-        ctx,
-        br_true,
-        frame.frame_bound,
-        &frame.frames_state_fact,
-        frame.span,
-        pt[1],
-        brk_key,
-        pt[2],
-    );
-    ctx.set_region_results(br_true, &[updated]);
-    ctx.emit_gamma(
-        frame.eval_reg,
-        frame.broke,
-        &[frame.steps, frame.frames_map, bare_val],
-        &[br_false, br_true],
-        &frame.frames_state_fact,
-        frame.span,
-    )
-}
+pub(crate) use crate::elab::lower_gen::for_theta::maybe_append_broken_post_theta_frame;

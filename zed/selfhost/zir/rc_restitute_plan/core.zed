@@ -89,7 +89,7 @@ restitution_plan_new(m: ZirModule) -> RestitutionPlan {
     initial d: Map(int, Map(int, bool)) = Map();
     while rid < m.regions.len;
     (o', r', d') = (o.set(rid, empty_v), r.set(rid, empty_e), d.set(rid, empty_s));
-    (o, r, d)
+    (o', r', d')
   };
   RestitutionPlan(
     moved_outer: Map(),
@@ -301,7 +301,7 @@ local modes_with(modes: [OwnershipMode], k: int, mode: OwnershipMode) -> [Owners
   while i < modes.len;
   old = modes[i] else #outOfBounds -> #borrowed;
   out' = out.push(if i == k then mode else old);
-  out
+  out'
 };
 
 /// Sets input slot [k] of [nid] to [mode] when both exist (Rust `node_input_modes.get_mut(nid)` then
@@ -361,7 +361,7 @@ ids_contain(xs: [int], x: int) -> bool = loop i {
   initial hit = false;
   while i < xs.len && !hit;
   hit' = get_int(xs, i, -1) == x;
-  hit
+  hit'
 };
 
 /// Returns the direct child regions of [nid], or an empty array (Rust `collect_child_regions` with the error
@@ -399,7 +399,7 @@ node_children_mention(m: ZirModule, liveness: ModuleLiveness, nid: NodeId, vid: 
     initial hit = false;
     while i < kids.len && !hit;
     hit' = liveness_region_subtree_uses(liveness, get_int(kids, i, -1), vid);
-    hit
+    hit'
   }
 }
 

@@ -108,7 +108,7 @@ local collect_direct_refs(m: ZirModule, region: Region, seen: [bool]) -> ([bool]
     initial acc = (seen, empty_v);
     while i < region.results.len;
     acc' = record_ref(m, acc, get_int(region.results, i, -1));
-    acc
+    acc'
   };
   loop ni {
     initial acc = after_results;
@@ -119,7 +119,7 @@ local collect_direct_refs(m: ZirModule, region: Region, seen: [bool]) -> ([bool]
       initial a = acc;
       while k < ins.len;
       a' = record_ref(m, a, get_int(ins, k, -1));
-      a
+      a'
     };
     // `LoadParam` reads a parameter of this same region.
     acc' = match m.nodes[nid] {
@@ -132,7 +132,7 @@ local collect_direct_refs(m: ZirModule, region: Region, seen: [bool]) -> ([bool]
         _ -> with_ins,
       },
     };
-    acc
+    acc'
   }
 }
 
@@ -179,7 +179,7 @@ local record_use(
         outer' = map_list_push(outer, cur, vid);
         p = get_int(tree.parent, cur, -1);
         cur' = if p >= 0 then get_int(tree.nearest_lam, p, -1) else -1;
-        outer
+        outer'
       };
       a0 with { top = top2, outer = o3 }
     },
@@ -202,7 +202,7 @@ local normalize_lists(mp: Map(int, [int]), dedup: bool) -> Map(int, [int]) {
     k = get_int(ks, i, -1);
     xs = map_list_get(mp, k);
     out' = out.set(k, if dedup then sort_dedup_ints(xs) else sort_ints(xs));
-    out
+    out'
   }
 }
 
@@ -236,11 +236,11 @@ local populate_sparse_outer(m: ZirModule, tree: IndepTree, stride: int) -> (
           // Clear the mark so the next region starts clean.
           a1 = a with { seen = set_bool(a.seen, vid, false) };
           a' = record_use(m, tree, a1, rid, enc, vid);
-          a
+          a'
         }
       },
     };
-    acc
+    acc'
   };
   (normalize_lists(fin.top, true), normalize_lists(fin.outer, true), normalize_lists(fin.uses, false))
 }
@@ -278,7 +278,7 @@ local lower_bound(xs: [int], x: int) -> int {
     } else {
       hi' = mid;
     };
-    (lo, hi)
+    (lo', hi')
   };
   lo
 }
@@ -330,9 +330,9 @@ indep_child_uses_for_tracked(live: IndepLiveness, rid: RegionId, tracked: [Value
       } else {
         pos' = pos + 1;
       };
-      (o, pos)
+      (o', pos')
     };
-    out
+    out'
   };
   normalize_lists(raw, true)
 }
@@ -380,7 +380,7 @@ indep_region_tracked_child_uses(
         _ -> tracked,
       },
     };
-    tracked
+    tracked'
   };
   // Shells of a non-handler region are tracked too (Rust `Some((shells, false))`).
   with_shells = match verify_ext_else_shells_for_region(ext, rid) {
@@ -393,7 +393,7 @@ indep_region_tracked_child_uses(
         if defined_outside(m, agg, rid) {
           tracked' = tracked.push(agg);
         };
-        tracked
+        tracked'
       }
     },
     _ -> with_rest,

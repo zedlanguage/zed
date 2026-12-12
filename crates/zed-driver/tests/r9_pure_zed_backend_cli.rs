@@ -153,13 +153,13 @@ const PARITY_PROGRAMS: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "03_loops_dot_assign",
-        "sum_to(n: int) -> int = loop {\n  initial i = 1;\n  initial acc = 0;\n  while i <= n;\n  acc' = acc + i;\n  i' = i + 1;\n  acc\n};\nsum_even_capped(n: int, cap: int) -> int {\n  r = loop i {\n    initial .acc = 0;\n    while i <= n;\n    if acc >= cap { break; };\n    if i mod 2 == 0 { acc' = acc + i; };\n  };\n  r.acc\n}\nmain() -> int = sum_to(100) + sum_even_capped(30, 50);\n",
+        "sum_to(n: int) -> int = loop {\n  initial i = 1;\n  initial acc = 0;\n  while i <= n;\n  acc' = acc + i;\n  i' = i + 1;\n  acc'\n};\nsum_even_capped(n: int, cap: int) -> int {\n  r = loop i {\n    initial .acc = 0;\n    while i <= n;\n    if acc >= cap { break; };\n    if i mod 2 == 0 { acc' = acc + i; };\n  };\n  r.acc\n}\nmain() -> int = sum_to(100) + sum_even_capped(30, 50);\n",
         "5106",
         true,
     ),
     (
         "04_structs_records_arrays",
-        "struct Acc3 { sum: int, count: int, max_v: int }\nstep_acc(st: Acc3, v: int) -> Acc3 = st with {\n  sum = st.sum + v,\n  count = st.count + 1,\n  max_v = if v > st.max_v then v else st.max_v,\n};\nbuild_buf(n: int) -> [int] = loop i {\n  initial xs: [int] = [];\n  while i < n;\n  xs' = xs.push((i * 17 + 5) mod 256);\n  xs\n};\nfold_buf(buf: [int]) -> int {\n  st = loop i {\n    initial acc: Acc3 = Acc3(sum: 0, count: 0, max_v: -1);\n    initial oob_hits = 0;\n    while i < buf.len + 2;\n    v = buf[i] else #outOfBounds -> -1;\n    if v < 0 { oob_hits' = oob_hits + 1; } else { acc' = step_acc(acc, v); };\n    acc.sum + acc.count * 10 + acc.max_v + oob_hits * 100\n  };\n  neg_probe = buf[-1] else #outOfBounds -> 77;\n  st + neg_probe\n}\nmain() -> int {\n  base = [10, 20, 30];\n  ext = base.push(40);\n  rec0 = { lo: 3, hi: 9 };\n  rec1 = rec0 with { hi = rec0.hi + 3 };\n  fold_buf(build_buf(6)) + base.len * 1000 + ext.len * 100 + base[1] + rec1.lo + rec1.hi\n}\n",
+        "struct Acc3 { sum: int, count: int, max_v: int }\nstep_acc(st: Acc3, v: int) -> Acc3 = st with {\n  sum = st.sum + v,\n  count = st.count + 1,\n  max_v = if v > st.max_v then v else st.max_v,\n};\nbuild_buf(n: int) -> [int] = loop i {\n  initial xs: [int] = [];\n  while i < n;\n  xs' = xs.push((i * 17 + 5) mod 256);\n  xs'\n};\nfold_buf(buf: [int]) -> int {\n  st = loop i {\n    initial acc: Acc3 = Acc3(sum: 0, count: 0, max_v: -1);\n    initial oob_hits = 0;\n    while i < buf.len + 2;\n    v = buf[i] else #outOfBounds -> -1;\n    if v < 0 { oob_hits' = oob_hits + 1; } else { acc' = step_acc(acc, v); };\n    acc'.sum + acc'.count * 10 + acc'.max_v + oob_hits' * 100\n  };\n  neg_probe = buf[-1] else #outOfBounds -> 77;\n  st + neg_probe\n}\nmain() -> int {\n  base = [10, 20, 30];\n  ext = base.push(40);\n  rec0 = { lo: 3, hi: 9 };\n  rec1 = rec0 with { hi = rec0.hi + 3 };\n  fold_buf(build_buf(6)) + base.len * 1000 + ext.len * 100 + base[1] + rec1.lo + rec1.hi\n}\n",
         "4147",
         false,
     ),
@@ -171,7 +171,7 @@ const PARITY_PROGRAMS: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "06_for_comprehensions",
-        "sum_arr(xs: [int]) -> int = loop i {\n  initial acc = 0;\n  while i < xs.len;\n  acc' = acc + (xs[i] else #outOfBounds -> 0);\n  acc\n};\nmain() -> int {\n  a = for x in 1..=6 { x * x };\n  b = for x in 0..<10 where x mod 2 == 1 { x * 3 };\n  c = for v in a where v > 5 { v + 1 };\n  d = for x in 1..=3, y in [10, 20] { x * 100 + y };\n  e = for _ in 0..<4 { 11 };\n  sum_arr(a) + sum_arr(b) + sum_arr(c) + sum_arr(d) + sum_arr(e)\n}\n",
+        "sum_arr(xs: [int]) -> int = loop i {\n  initial acc = 0;\n  while i < xs.len;\n  acc' = acc + (xs[i] else #outOfBounds -> 0);\n  acc'\n};\nmain() -> int {\n  a = for x in 1..=6 { x * x };\n  b = for x in 0..<10 where x mod 2 == 1 { x * 3 };\n  c = for v in a where v > 5 { v + 1 };\n  d = for x in 1..=3, y in [10, 20] { x * 100 + y };\n  e = for _ in 0..<4 { 11 };\n  sum_arr(a) + sum_arr(b) + sum_arr(c) + sum_arr(d) + sum_arr(e)\n}\n",
         "1590",
         false,
     ),
@@ -195,7 +195,7 @@ const PARITY_PROGRAMS: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "10_closures_and_hof",
-        "apply_twice(f: (int) -> int, x: int) -> int = f(f(x));\nadd10(x: int) -> int = x + 10;\nmake_adder(base: int) -> (int) -> int = (x: int) -> x + base;\nfold_arr(xs: [int], init: int, step: (int, int) -> int) -> int = loop i {\n  initial acc = init;\n  while i < xs.len;\n  v = xs[i] else #outOfBounds -> 0;\n  acc' = step(acc, v);\n  acc\n};\nmain() -> int {\n  bias = 7;\n  bump = (x: int) -> x * 2 + bias;\n  adder = make_adder(100);\n  scale = 3;\n  nested = (k: int) -> {\n    inner = (m: int) -> m + k + bias;\n    inner(k * 2)\n  };\n  apply_twice(bump, 3) + apply_twice(add10, 5) + adder(23) + adder(1) + fold_arr([1, 2, 3, 4], 10, (acc: int, v: int) -> acc + v * scale) + nested(5)\n}\n",
+        "apply_twice(f: (int) -> int, x: int) -> int = f(f(x));\nadd10(x: int) -> int = x + 10;\nmake_adder(base: int) -> (int) -> int = (x: int) -> x + base;\nfold_arr(xs: [int], init: int, step: (int, int) -> int) -> int = loop i {\n  initial acc = init;\n  while i < xs.len;\n  v = xs[i] else #outOfBounds -> 0;\n  acc' = step(acc, v);\n  acc'\n};\nmain() -> int {\n  bias = 7;\n  bump = (x: int) -> x * 2 + bias;\n  adder = make_adder(100);\n  scale = 3;\n  nested = (k: int) -> {\n    inner = (m: int) -> m + k + bias;\n    inner(k * 2)\n  };\n  apply_twice(bump, 3) + apply_twice(add10, 5) + adder(23) + adder(1) + fold_arr([1, 2, 3, 4], 10, (acc: int, v: int) -> acc + v * scale) + nested(5)\n}\n",
         "344",
         false,
     ),

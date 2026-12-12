@@ -165,7 +165,7 @@ local unwind_zipper(replacement: ProofExpr, zipper: [ZipFrame]) -> ProofExpr = l
       };
     },
   };
-  cur
+  cur'
 };
 
 /// Finds the smallest captured free variable of [expected] or [replacement] in [bound_above].
@@ -193,7 +193,7 @@ local find_path_capture(
         min_id' = raw;
       };
     };
-    min_id
+    min_id'
   }
 };
 

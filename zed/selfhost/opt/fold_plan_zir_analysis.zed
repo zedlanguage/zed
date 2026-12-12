@@ -108,11 +108,11 @@ zir_use_counts(m: ZirModule) -> [int] {
           initial c = cnt;
           while j < ins.len;
           c' = bump_count(c, get_int(ins, j, -1));
-          c
+          c'
         }
       },
     };
-    cnt
+    cnt'
   };
   // Pass 2: tally every region result value as a live semantic use.
   loop rid {
@@ -123,9 +123,9 @@ zir_use_counts(m: ZirModule) -> [int] {
       initial c = cnt;
       while j < reg.results.len;
       c' = bump_count(c, get_int(reg.results, j, -1));
-      c
+      c'
     };
-    cnt
+    cnt'
   }
 }
 
@@ -165,7 +165,7 @@ local record_executed_children(
     while i < branches.len;
     child = get_int(m.region_pool, branches.start + i, -1);
     acc' = link_region_edge(m, acc, child, parent);
-    acc
+    acc'
   },
   #theta(body) -> link_region_edge(m, g, body, parent),
   #elseHandle(body, arms, default_arm) -> {
@@ -176,7 +176,7 @@ local record_executed_children(
       while i < arms.len;
       arm = m.else_arm_pool[arms.start + i] else #outOfBounds -> def_arm;
       acc' = link_region_edge(m, acc, arm.handler, parent);
-      acc
+      acc'
     };
     match default_arm { #none -> g2, #some(def_reg) -> link_region_edge(m, g2, def_reg, parent) }
   },
@@ -219,7 +219,7 @@ local node_is_directly_impure(m: ZirModule, nid: int, nd: Node) -> bool {
       if is_impure {
         imp' = true;
       };
-      imp
+      imp'
     }
   }
 }
@@ -247,7 +247,7 @@ zir_compute_region_purity(m: ZirModule) -> [bool] {
       };
       rev_g' = record_executed_children(m, r_idx, nd.kind, rev_g);
     };
-    { pure:, rev_g: }
+    { pure: pure', rev_g: rev_g' }
   };
   csr = digraph_builder_build(scan.rev_g);
   // Pass 2: iterative worklist propagation of impurity upwards to parent regions.
@@ -257,7 +257,7 @@ zir_compute_region_purity(m: ZirModule) -> [bool] {
     if !get_bool(scan.pure, r, true) {
       st' = st.push(r);
     };
-    st
+    st'
   };
   empty_st: [int] = [];
   loop {
@@ -276,10 +276,10 @@ zir_compute_region_purity(m: ZirModule) -> [bool] {
         p' = set_bool(p, par, false);
         st' = st.push(par);
       };
-      { p:, st: }
+      { p: p', st: st' }
     };
     pure' = step.p;
     stack' = step.st;
-    pure
+    pure'
   }
 }

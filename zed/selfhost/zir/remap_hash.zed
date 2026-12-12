@@ -45,7 +45,7 @@ build_remap_index(m: ZirModule) -> Map(int, int) {
     initial mp: Map(int, int) = Map();
     while idx < m.remaps.len;
     mp' = match m.remaps[idx] { #outOfBounds -> mp, info -> mp.set(info.node, idx) };
-    mp
+    mp'
   }
 }
 

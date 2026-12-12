@@ -130,13 +130,13 @@ compute_escape_fixpoint(m: ZirModule) -> [bool] {
           iv = ins[j] else #outOfBounds -> -1;
           outer = match m.values[iv] { #outOfBounds -> false, vd -> vd.region != rid };
           (ea', qa') = if outer then mark_escaping(iv, ea, qa) else (ea, qa);
-          (ea, qa)
+          (ea', qa')
         }
       } else { (e, qq) };
       (e', qq', d') = collect_node_escape_constraints(m, rid, nid, e0, qq0, d);
-      (e, qq, d)
+      (e', qq', d')
     };
-    (esc, q, ed)
+    (esc', q', ed')
   };
   rev = digraph_from_edges(v_len, edges);
   (esc2, q2) = propagate_theta_local_escapes(m, rev, escapes, queue);
@@ -171,9 +171,9 @@ local drain_escape_queue(rev: DiGraph, escapes: [bool], queue: [ValueId]) -> [bo
       while j < srcs.len;
       src = (srcs[j] else #outOfBounds -> node_id(-1)).raw;
       (e', qq') = mark_escaping(src, e, qq);
-      (e, qq)
+      (e', qq')
     };
-    (esc, q)
+    (esc', q')
   };
   esc
 }
@@ -193,7 +193,7 @@ local mark_all(vs: [ValueId], from: int, escapes: [bool], queue: [ValueId]) -> (
   initial q = queue;
   while from + i < vs.len;
   (e', q') = mark_escaping(vs[from + i] else #outOfBounds -> -1, e, q);
-  (e, q)
+  (e', q')
 };
 
 /// Records that [src] flows into [dst], so escape of [dst] implies escape of [src].

@@ -79,9 +79,9 @@ solver_wire_scc_edges(s: ParametricSolver, scc_idx: int, comp: [int]) -> Paramet
       initial c2 = c1;
       while ri < regs.len;
       c2' = wire_region_nodes(c2, scc_idx, get_int(regs, ri, -1));
-      c2
+      c2'
     };
-    cur
+    cur'
   }
 }
 
@@ -130,7 +130,7 @@ local wire_region_nodes(s: ParametricSolver, scc_idx: int, rid: RegionId) -> Par
     initial cur = s;
     while ni < reg.nodes.len;
     cur' = wire_node(cur, scc_idx, reg, get_int(reg.nodes, ni, -1));
-    cur
+    cur'
   }
 }
 
@@ -185,7 +185,7 @@ local union_branches(s: ParametricSolver, brs: IdSpan, fwd: [ValueId], outs: [Va
     initial cur = s;
     while bi < regs.len;
     cur' = solver_union_child_io(cur, get_int(regs, bi, -1), fwd, outs, 0, 0, false);
-    cur
+    cur'
   }
 }
 
@@ -207,7 +207,7 @@ local union_io_edges(s: ParametricSolver, edges: [ParDirectedEdge]) -> Parametri
   cur' = if e.is_output_edge { solver_union_vals(cur, e.dst, e.src) } else {
     solver_union_vals(cur, e.src, e.dst)
   };
-  cur
+  cur'
 };
 
 /// Wires an `#elseHandle` node: the body sees the inputs at parameter 0, and each handler arm (then the
@@ -239,7 +239,7 @@ local wire_else_handle(
     while ai < arm_list.len;
     arm = arm_list[ai] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
     cur' = solver_union_child_io(cur, arm.handler, ins, outs, 1, 0, false);
-    cur
+    cur'
   };
   match default_arm { #some(d) -> solver_union_child_io(s2, d, ins, outs, 1, 0, false), #none -> s2 }
 }
@@ -273,7 +273,7 @@ local wire_lambda_captures(
       && has_unknown_fact(cur.m, cap) {
       cur' = solver_mark_fixed_state(cur, cap, #none);
     };
-    cur
+    cur'
   }
 }
 
@@ -351,14 +351,14 @@ local union_same_scc_call(
     initial cur = s;
     while i < n_p;
     cur' = solver_union(cur, get_int(args, i, -1), get_int(creg.params, i, -1));
-    cur
+    cur'
   };
   n_r = min(min(cinfo.result_count, creg.results.len), outs.len);
   loop j {
     initial cur = s1;
     while j < n_r;
     cur' = solver_union(cur, get_int(creg.results, j, -1), get_int(outs, j, -1));
-    cur
+    cur'
   }
 }
 
@@ -391,13 +391,13 @@ local wire_opaque_call(
     initial cur = s1;
     while i < args.len;
     cur' = mark_declared_slot(cur, get_int(args, i, -1), ptys, i);
-    cur
+    cur'
   };
   loop j {
     initial cur = s2;
     while j < outs.len;
     cur' = mark_declared_slot(cur, get_int(outs, j, -1), rtys, j);
-    cur
+    cur'
   }
 }
 

@@ -73,7 +73,7 @@ local replay_join3_equiv(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> Batc
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (rid, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) then join3_equiv_one(st, idx, rid, nid) else st;
-    st
+    st'
   }
 }
 
@@ -160,7 +160,7 @@ local replay_join_diff_equiv(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> 
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (rid, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) then join_diff_equiv_one(st, idx, rid, nid) else st;
-    st
+    st'
   }
 }
 
@@ -211,7 +211,7 @@ local replay_join_nway_equiv(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> 
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (rid, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) then join_nway_equiv_one(st, idx, rid, nid) else st;
-    st
+    st'
   }
 }
 

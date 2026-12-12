@@ -77,7 +77,7 @@ sort_strs(xs: [Utf8String]) -> [Utf8String] {
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }
@@ -159,7 +159,7 @@ sort_str_idx(xs: [(Utf8String, int)]) -> [(Utf8String, int)] {
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }
@@ -218,7 +218,7 @@ sort_int_pairs(xs: [(int, int)]) -> [(int, int)] {
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }
@@ -276,7 +276,7 @@ sort_byte_edits(edits: [ByteEdit]) -> [ByteEdit] {
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }

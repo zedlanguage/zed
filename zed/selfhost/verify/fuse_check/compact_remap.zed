@@ -119,7 +119,7 @@ local remap_region_span(m: ZirModule, branches: IdSpan, maps: CompactMaps, out: 
     initial rp = out.region_pool;
     while i < brs.len;
     rp' = rp.push(compact_map_reg_id(maps, get_int(brs, i, -1)));
-    rp
+    rp'
   };
   span_len = rpool1.len - start;
   out1 = out with { region_pool = rpool1 };
@@ -170,7 +170,7 @@ remap_node_kind(
       while i < arms.len;
       arm = arms[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
       ap' = ap.push(ElseArm(atom: arm.atom, handler: compact_map_reg_id(maps, arm.handler)));
-      ap
+      ap'
     };
     span_len = apool1.len - start;
     new_def: #some(int) | #none = match def_arm {
@@ -390,7 +390,7 @@ remap_metadata(m: ZirModule, batch: EditBatch, maps: CompactMaps, out: ZirModule
     while i < m.keypaths.len;
     kp = m.keypaths[i] else #outOfBounds -> value_keypath_empty();
     acc' = match remap_one_keypath(batch, maps, kp) { #some(nk) -> acc.push(nk), #none -> acc };
-    acc
+    acc'
   };
   copy_attached_plans_local(m, batch, maps, out with { remaps = res.remaps, keypaths = kps })
 }

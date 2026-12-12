@@ -81,14 +81,14 @@ encode_stream_plan(plan: StreamPlan) -> [int] {
     st = plan.stages[i] else #outOfBounds -> empty_stage();
     o1 = write_u16(write_u32(write_u32(out, st.id), st.region_id), st.scope);
     out' = write_stage_kind(write_effect(write_order(o1, st.order), st.effect), st.kind);
-    out
+    out'
   };
   // Encode observable output stage ID table.
   loop i {
     initial out = write_len(b1, plan.outputs.len);
     while i < plan.outputs.len;
     out' = write_u32(out, get_int(plan.outputs, i, 0));
-    out
+    out'
   }
 }
 
@@ -156,7 +156,7 @@ local read_stages(r0: BinReader, stage_count: int) -> #ok((BinReader, [StreamSta
         acc' = acc.push(st);
       },
     };
-    (r, acc, err)
+    (r', acc', err')
   };
   match err_fin { #some(e) -> #err(e), #none -> #ok((r_fin, stages)) }
 }
@@ -184,7 +184,7 @@ local read_outputs(r0: BinReader, out_count: int) -> #ok((BinReader, [StreamStag
         acc' = acc.push(oid);
       },
     };
-    (r, acc, err)
+    (r', acc', err')
   };
   match err_fin { #some(e) -> #err(e), #none -> #ok((r_fin, outs)) }
 }
@@ -282,7 +282,7 @@ write_stream_plans(out: [int], plans: [StreamPlan]) -> [int] {
     while i < plans.len;
     p = plans[i] else #outOfBounds -> empty_plan();
     buf' = write_stream_plan(buf, p);
-    buf
+    buf'
   }
 }
 
@@ -312,7 +312,7 @@ read_stream_plans(r: BinReader) -> #ok((BinReader, [StreamPlan]))
           acc' = acc.push(p);
         },
       };
-      (cur_r, acc, err)
+      (cur_r', acc', err')
     };
     match err_fin { #some(e) -> #err(e), #none -> #ok((r_fin, plans)) }
   },

@@ -141,7 +141,7 @@ local validate_ids_and_inputs(stages: [StreamStage]) -> #ok(bool) | #err(StreamI
         },
       };
     };
-    (back, err)
+    (back', err')
   };
   match err_fin { #some(e) -> #err(e), #none -> #ok(has_back) }
 }
@@ -239,7 +239,7 @@ local validate_fused_steps(sid: int, steps: [FusedChainStep]) -> #ok(#none | #so
         },
       };
     };
-    (active, err)
+    (active', err')
   };
   match err_fin { #some(e) -> #err(e), #none -> #ok(active_fin) }
 }
@@ -448,7 +448,7 @@ validate_stream_plan(plan: StreamPlan) -> #ok | #err(StreamIrError) {
           #ok -> validate_stage_scope(st, plan.stages),
         };
         err' = match res { #err(e) -> #some(e), #ok -> #none };
-        err
+        err'
       };
       match stage_err {
         #some(e) -> #err(e),
@@ -461,7 +461,7 @@ validate_stream_plan(plan: StreamPlan) -> #ok | #err(StreamIrError) {
             if oid < 0 || oid >= n {
               err' = #some(#invalidOutput(oid));
             };
-            err
+            err'
           };
           // Pass 4: verify every directed cycle has strictly positive delay advancement.
           match out_err { #some(e) -> #err(e), #none -> validate_stream_cycles(plan, has_back_edge) }

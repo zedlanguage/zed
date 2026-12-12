@@ -3,17 +3,32 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashMap;
-use zed_intern::SymId;
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::{Interner, SymId};
 use zed_kernel::{Prim, TermId};
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
+use zed_syntax::ast::{AstArena, BindTarget, Decl, Expr, ExprId, Stmt, primed_base_name};
+use zed_zir::EdgeFact;
 
+use crate::cone_walk::walk_expr_preorder;
 use crate::elab::ElabError;
+use crate::elab::block_elab::kloop::{
+    BareSiteCtx, KLoopMode, KStepLocalsSource, build_kloop_value,
+};
 use crate::elab::kernel_bridge::KernelLowerer;
-use crate::elab::lower_gen_parse::{InitTargetKind, ParsedLoopBody};
+use crate::elab::lower_gen::finish_ops::BareEvalSite;
+use crate::elab::lower_gen_branch::TreeMode;
+use crate::elab::lower_gen_branch::deps::TreeDepCache;
+use crate::elab::lower_gen_parse::{InitTargetKind, ParsedLoopBody, PrimedUpdateKind};
+use crate::elab::lower_gen_plan::StepItem;
+use crate::elab::unwrap_annotated;
+use crate::env::TypedUnit;
 use crate::gen_check::GenLoopPlan;
 
 use super::gen_loop::{kint, klet, kprim, ktuple_get, kvar};
+use super::gen_loop_step_ops::{LoopDefs, eval_kstep_local_slot};
+use super::gen_loop_tree::lower_ktree_expr;
 
 pub(super) fn eval_kloop_initials(
     ctx: &mut KernelLowerer<'_>,
@@ -140,4 +155,279 @@ fn build_kneg_maps(
         }
     }
     neg_map_syms
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates topo-sorted step-locals and primed updates in lockstep for Kernel lowering"
+)]
+pub(super) fn eval_kstep_items(
+    ctx: &mut KernelLowerer<'_>,
+    plan: &GenLoopPlan,
+    parsed: &ParsedLoopBody,
+    loop_defs: &LoopDefs,
+    items: &[StepItem],
+    state: (&[SymId], &mut [bool], &mut [SymId], &mut [bool]),
+    binds: &mut Vec<(SymId, TermId)>,
+    span: Span,
+) -> Result<(), ElabError> {
+    let (sl_syms, computed_sl, next_gv_syms, computed_primed) = state;
+    for &item in items {
+        match item {
+            StepItem::Local(slot) => {
+                computed_sl[slot] = true;
+                let vt = eval_kstep_local_slot(ctx, parsed, slot, span)?;
+                ctx.bind_scope(plan.step_locals[slot].name, sl_syms[slot]);
+                if let Some(sdef) = loop_defs.step_locals[slot] {
+                    ctx.gen_state.rebind_def(sdef, sl_syms[slot]);
+                }
+                binds.push((sl_syms[slot], vt));
+            }
+            StepItem::Primed(u_idx) => {
+                let Some(upd) = parsed.primed_updates.get(u_idx) else {
+                    continue;
+                };
+                let carry = kvar(next_gv_syms[upd.gv_idx], span, ctx);
+                let uterm = match upd.kind {
+                    PrimedUpdateKind::Direct { expr: rhs, proj } => {
+                        let raw = ctx.lower_expr_iter(rhs)?;
+                        crate::elab::block_elab::destruct::project_kernel_loop_val(
+                            ctx, raw, proj, upd.span,
+                        )
+                    }
+                    PrimedUpdateKind::CondTree(root) => {
+                        let mode = TreeMode::Primed {
+                            primed_sym: upd.primed_sym,
+                            fact: Box::new(EdgeFact::unknown()),
+                        };
+                        let mut primed_cache = TreeDepCache::default();
+                        lower_ktree_expr(
+                            ctx,
+                            root,
+                            &mode,
+                            carry,
+                            &parsed.break_stmt_levels,
+                            &mut primed_cache,
+                            upd.span,
+                        )?
+                    }
+                };
+                let ns = ctx.fresh_sym();
+                binds.push((ns, uterm));
+                next_gv_syms[upd.gv_idx] = ns;
+                if let Some(flag) = computed_primed.get_mut(upd.gv_idx) {
+                    *flag = true;
+                }
+                ctx.bind_scope(upd.primed_sym, ns);
+                if let Some(Some((_, pdef))) = loop_defs.primed_gen_vars.get(upd.gv_idx) {
+                    ctx.gen_state.rebind_def(*pdef, ns);
+                }
+                if let Some(&pdef) = ctx.binder_defs.get(&(upd.primed_sym, upd.span)) {
+                    ctx.gen_state.rebind_def(pdef, ns);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Increments `t_sym`, appends the current step's frame record into `fr_sym`,
+/// and returns `(next_t_sym, next_fr_sym, done_rec)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "step frame binder threads ctx, plan, kmode, step/state syms, bare sym, atoms, binds, and span"
+)]
+pub(super) fn append_kloop_step_frame(
+    ctx: &mut KernelLowerer<'_>,
+    plan: &GenLoopPlan,
+    kmode: KLoopMode,
+    step_syms: (SymId, SymId, &[SymId], &[SymId]),
+    bare_sym: Option<SymId>,
+    atoms: (SymId, SymId),
+    let_binds: &mut Vec<(SymId, TermId)>,
+    span: Span,
+) -> (SymId, SymId, TermId) {
+    let (t_sym, fr_sym, next_gv_syms, sl_syms) = step_syms;
+    let (oob_atom, skipped_atom) = atoms;
+    let next_t_sym = ctx.fresh_sym();
+    let t_plus_1 = kprim(
+        Prim::Add,
+        vec![kvar(t_sym, span, ctx), kint(1, span, ctx)],
+        span,
+        ctx,
+    );
+    let_binds.push((next_t_sym, t_plus_1));
+    let src = KStepLocalsSource::AllComputed(sl_syms);
+    let frame_rec = build_kloop_value(
+        ctx,
+        plan,
+        kmode,
+        next_gv_syms,
+        src,
+        bare_sym,
+        oob_atom,
+        skipped_atom,
+        span,
+    );
+    let next_fr_sym = ctx.fresh_sym();
+    let fr_ins = kprim(
+        Prim::MapSet,
+        vec![kvar(fr_sym, span, ctx), kvar(t_sym, span, ctx), frame_rec],
+        span,
+        ctx,
+    );
+    let_binds.push((next_fr_sym, fr_ins));
+    let done_rec = build_kloop_value(
+        ctx,
+        plan,
+        kmode,
+        next_gv_syms,
+        src,
+        bare_sym,
+        oob_atom,
+        skipped_atom,
+        span,
+    );
+    (next_t_sym, next_fr_sym, done_rec)
+}
+
+/// Classifies whether a Form 1/3 loop's `bare_eid` evaluates once post-`Theta`
+/// (`PostTheta`), per-step with state-only zero/break fallback (`PerStepStateOnly`),
+/// or per-step with step-local/step-var semantics (`PerStepInStep`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bare-site classifier inspects ast, resolution, effects, binder defs, loop plan, parsed body, loop span, and bare expr"
+)]
+#[must_use]
+pub(crate) fn classify_bare_eval_site(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    interner: &Interner,
+    binder_defs: &FastHashMap<(SymId, Span), DefId>,
+    plan: &GenLoopPlan,
+    parsed: &ParsedLoopBody,
+    loop_span: Span,
+    bare_eid: ExprId,
+) -> BareEvalSite {
+    let eff = typed.effects.expr_effects(bare_eid);
+    if eff.writes_external || eff.reads_external {
+        return BareEvalSite::PerStepInStep;
+    }
+    let ctx = BareSiteCtx::new(
+        ast,
+        resolved,
+        interner,
+        binder_defs,
+        plan,
+        parsed,
+        loop_span,
+    );
+    let mut work: Vec<(ExprId, u32, u32)> = vec![(bare_eid, 0, 0)];
+    let mut fn_roots: FastHashSet<ExprId> = FastHashSet::default();
+    let mut uses_step = false;
+    let mut uses_unprimed_gen = false;
+    while !uses_step && let Some((sub_root, loop_d, fn_d)) = work.pop() {
+        walk_expr_preorder(ast, sub_root, |eid| {
+            if uses_step {
+                return false;
+            }
+            if eid != sub_root && fn_roots.remove(&eid) {
+                work.push((eid, loop_d, fn_d + 1));
+                return false;
+            }
+            let (st, ug) = ctx.node_taints_split(eid, loop_d);
+            uses_unprimed_gen |= ug;
+            if st || block_taints_and_record_fns(ast, interner, eid, loop_d, fn_d, &mut fn_roots) {
+                uses_step = true;
+                return false;
+            }
+            defer_nested_scope(ast, eid, loop_d, fn_d, &mut work)
+        });
+    }
+    if uses_step {
+        BareEvalSite::PerStepInStep
+    } else if uses_unprimed_gen {
+        BareEvalSite::PerStepStateOnly
+    } else {
+        BareEvalSite::PostTheta
+    }
+}
+
+fn block_taints_and_record_fns(
+    ast: &AstArena,
+    interner: &Interner,
+    eid: ExprId,
+    loop_d: u32,
+    fn_d: u32,
+    fn_roots: &mut FastHashSet<ExprId>,
+) -> bool {
+    let Some(Expr::Block { stmts, .. }) = ast.expr(eid) else {
+        return false;
+    };
+    let has_primed = |ts: &[BindTarget]| {
+        ts.iter()
+            .any(|t| matches!(t, BindTarget::Name(s) if primed_base_name(interner, *s).is_some()))
+    };
+    for &sid in stmts {
+        match ast.stmt(sid) {
+            Some(Stmt::Break | Stmt::Push { .. } | Stmt::Emit { .. }) if loop_d == 0 => {
+                return true;
+            }
+            Some(Stmt::Return(_)) if fn_d == 0 => return true,
+            Some(Stmt::Bind { targets, .. }) if loop_d == 0 && has_primed(targets) => return true,
+            Some(Stmt::Decl(did)) => match ast.decl(unwrap_annotated(ast, *did)) {
+                Some(Decl::Push { .. }) if loop_d == 0 => return true,
+                Some(Decl::Bind { targets, .. }) if loop_d == 0 && has_primed(targets) => {
+                    return true;
+                }
+                Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
+                    fn_roots.insert(*body);
+                    for p in params {
+                        if let Some(d) = p.default {
+                            fn_roots.insert(d);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
+fn defer_nested_scope(
+    ast: &AstArena,
+    eid: ExprId,
+    loop_d: u32,
+    fn_d: u32,
+    work: &mut Vec<(ExprId, u32, u32)>,
+) -> bool {
+    match ast.expr(eid) {
+        Some(Expr::Loop { body, .. }) => {
+            work.push((*body, loop_d + 1, fn_d));
+            false
+        }
+        Some(Expr::For { gens, guard, body }) => {
+            work.push((*body, loop_d + 1, fn_d));
+            if let Some(g) = *guard {
+                work.push((g, loop_d + 1, fn_d));
+            }
+            for g in gens.iter().rev() {
+                work.push((g.iter, loop_d, fn_d));
+            }
+            false
+        }
+        Some(Expr::Lambda { params, body }) => {
+            work.push((*body, loop_d, fn_d + 1));
+            for p in params.iter().rev() {
+                if let Some(d) = p.default {
+                    work.push((d, loop_d, fn_d + 1));
+                }
+            }
+            false
+        }
+        _ => true,
+    }
 }

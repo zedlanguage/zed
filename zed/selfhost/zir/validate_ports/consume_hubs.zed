@@ -65,10 +65,10 @@ hub_layout_build(m: ZirModule) -> HubLayout {
       };
       ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
       a' = if is_ret then max(a, ins.len) else a;
-      a
+      a'
     };
     (base', len', next') = (base.push(next), len.push(arity), next + arity);
-    (base, len, next)
+    (base', len', next')
   };
   HubLayout(base:, len:, total_nodes: next)
 }
@@ -171,7 +171,7 @@ add_par_or_dag_tag_edges(
     d = des[i] else #outOfBounds -> ParDirectedEdge(src: -1, dst: -1, is_output_edge: false);
     ea = if !(d.is_output_edge && bool_reduce) then tag_edge(e, d.src, d.dst, -1) else e;
     e' = if !d.is_output_edge && is_unknown_ty(m, d.src) then tag_edge(ea, d.dst, d.src, -1) else ea;
-    e
+    e'
   };
   match kind {
     #parFork(join_mode, _, _, branches) -> {
@@ -188,7 +188,7 @@ add_par_or_dag_tag_edges(
         };
         hub = hub_slot(hubs, get_int(brs, idx, -1), 0);
         e' = if hub >= 0 && target_out >= 0 then tag_edge(e, hub, target_out, -1) else e;
-        e
+        e'
       }
     },
     #dagSchedule(_, _, schedule_idx) -> add_dag_hub_tag_edges(m, hubs, e1, schedule_idx, outs),
@@ -225,7 +225,7 @@ local add_dag_hub_tag_edges(
         #some(creg) -> add_chunk_param_edges(hubs, e, plan, meta, creg),
         #none -> e,
       };
-      e
+      e'
     };
     n = min(outs.len, plan.output_sources.len);
     loop k {
@@ -235,7 +235,7 @@ local add_dag_hub_tag_edges(
       (chunk, ridx) = (src.chunk_idx, src.result_idx);
       hub = producer_hub(hubs, plan, chunk, ridx);
       e' = if hub >= 0 then tag_edge(e, hub, get_int(outs, k, -1), -1) else e;
-      e
+      e'
     }
   },
 };
@@ -284,5 +284,5 @@ local add_chunk_param_edges(
     },
     #outerInput(_) -> e,
   };
-  e
+  e'
 };

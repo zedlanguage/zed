@@ -121,7 +121,7 @@ local verify_prim(
     if prim_slot_aliases(c.m, op, ins, out, slot) && !verify_same_mode(c, inp, out) {
       r' = #err(#containerShareMismatch(ContainerShareErr(node: nid, slot:, input: inp, output: out)));
     };
-    r
+    r'
   };
   is_wrap = match op { #atomWrap(_) -> true, _ -> false };
   eh: OptNodeId = if is_wrap then (c.meta.enclosing_else[rid] else #outOfBounds -> #none) else #none;
@@ -244,7 +244,7 @@ local verify_lambda_slots(
     if !verify_same_mode(c, lam_val, fp) {
       r' = closure_err(nid, lam_val, fp, "lambda closure and formal parameter share modes disagree");
     };
-    r
+    r'
   };
   caps = loop j {
     initial r = formals;
@@ -256,7 +256,7 @@ local verify_lambda_slots(
     } else if param_count + j < params.len && !verify_same_mode(c, cap, cp) {
       closure_err(nid, cap, cp, "lambda capture input and body param share modes disagree")
     } else { #ok };
-    r
+    r'
   };
   loop k {
     initial r = caps;
@@ -265,7 +265,7 @@ local verify_lambda_slots(
     if !verify_same_mode(c, lam_val, res) {
       r' = closure_err(nid, lam_val, res, "lambda closure and result share modes disagree");
     };
-    r
+    r'
   }
 }
 
@@ -323,7 +323,7 @@ local call_zip(c: VerifyCtx, nid: NodeId, fid: int, xs: [ValueId], ys: [ValueId]
   if !verify_same_mode(c, a, b) {
     r' = #err(#callShareMismatch(CallShareErr(node: nid, callee: fid, caller_val: a, callee_val: b)));
   };
-  r
+  r'
 };
 
 /// Checks that an indirect call's callee value has the mode of every argument and output (Rust
@@ -355,7 +355,7 @@ local verify_indirect_apply(
     if !verify_same_mode(c, arg, callee) {
       r' = closure_err(nid, callee, arg, "indirect apply callee and argument share modes disagree");
     };
-    r
+    r'
   };
   loop k {
     initial r = r1;
@@ -364,6 +364,6 @@ local verify_indirect_apply(
     if !verify_same_mode(c, out, callee) {
       r' = closure_err(nid, callee, out, "indirect apply callee and result share modes disagree");
     };
-    r
+    r'
   }
 };

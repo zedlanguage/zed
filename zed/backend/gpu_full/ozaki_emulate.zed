@@ -19,7 +19,7 @@ local oze_pow2_f64(exp: int) -> f64 = loop {
   fac = if k >= 16 then 65536.0 else if k <= -16 then 0.0000152587890625 else if k > 0 then 2.0 else 0.5;
   k' = k + dk;
   v' = v * fac;
-  v
+  v'
 };
 
 /// Converts signed exact integer [n] to `f64` iteratively.
@@ -33,7 +33,7 @@ local oze_int_to_f64(n: int) -> f64 {
     acc' = if cur mod 2 != 0 then acc + p else acc;
     p' = p * 2.0;
     cur' = cur div 2;
-    acc
+    acc'
   };
   if neg then -v else v
 }
@@ -116,10 +116,10 @@ oze_dot_int8_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int | #inval
         initial acc = 0;
         while k < a.len;
         acc' = acc + oze_center_mod(oze_get_i(a, k, 0), ms) * oze_center_mod(oze_get_i(b, k, 0), ms);
-        acc
+        acc'
       };
       out' = out.push(ds);
-      out
+      out'
     };
     oze_garner_reconstruct(moduli, invs, res_v)
   }
@@ -152,7 +152,7 @@ oze_dot_fp8_karatsuba_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int
         p2' = p2 + (a0 + a1) * (b0 + b1);
       };
       out' = out.push(kacc.p0 + 16 * (kacc.p2 - kacc.p0 - kacc.p1) + 256 * kacc.p1);
-      out
+      out'
     };
     oze_garner_reconstruct(moduli, invs, res_v)
   }
@@ -193,12 +193,12 @@ oze_split_f64_scaled(xs: [f64], frac_bits: int[0..=30]) -> [int] {
       } else {
         hi' = mid - 1;
       };
-      lo
+      lo'
     };
     rem = av - oze_int_to_f64(q);
     rq = if rem > 0.5 || rem == 0.5 && q mod 2 == 1 then q + 1 else q;
     out' = out.push(if neg then -rq else rq);
-    out
+    out'
   }
 }
 
@@ -214,7 +214,7 @@ local oze_vec_in_range(xs: [f64], frac_bits: int[0..=30]) -> bool {
     if x != x || ax == 1.0 / 0.0 || ax * scale > lim {
       ok' = false;
     };
-    ok
+    ok'
   }
 }
 

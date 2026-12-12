@@ -368,7 +368,7 @@ theta_plan_has_while_guards(plan: ThetaLoopPlan) -> bool {
         reads_primed: false,
       );
     found' = match s.kind { #whileBefore -> true, #untilAfter -> false };
-    found
+    found'
   }
 }
 
@@ -391,7 +391,7 @@ theta_plan_has_until_guards(plan: ThetaLoopPlan) -> bool {
         reads_primed: false,
       );
     found' = match s.kind { #untilAfter -> true, #whileBefore -> false };
-    found
+    found'
   }
 }
 

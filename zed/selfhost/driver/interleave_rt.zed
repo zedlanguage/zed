@@ -412,7 +412,7 @@ local sort_units_by_id(xs: [UnitSource]) -> [UnitSource] {
       }.acc;
       cur' = next;
       width' = width * 2;
-      cur
+      cur'
     }
   }
 }

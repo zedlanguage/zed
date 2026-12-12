@@ -94,7 +94,7 @@ local first_out_of_bounds(ids: [int], count: int) -> #some(int) | #none = loop i
   while i < ids.len && hit is #none;
   id = get_int(ids, i, -1);
   hit' = if id < 0 || id >= count then #some(id) else #none;
-  hit
+  hit'
 };
 
 /// Merges two strictly ascending sets, rejecting a shared element.
@@ -120,7 +120,7 @@ local merge_disjoint(prods: [int], conss: [int]) -> #ok([int]) | #err(FuseCheckE
     out' = if p < c then out.push(p) else if p > c then out.push(c) else out;
     i' = if p < c then i + 1 else i;
     j' = if p > c then j + 1 else j;
-    (out, i, j, clash)
+    (out', i', j', clash')
   };
   (out, i, j, clash) = merged;
   match clash {
@@ -157,7 +157,7 @@ check_function_signatures(before: ZirModule, after: ZirModule) -> #ok | #err(Fus
     initial r: #ok | #err(FuseCheckError) = #ok;
     while fid < before.funcs.len && r is #ok;
     r' = check_one_signature(before, after, fid);
-    r
+    r'
   }
 }
 
@@ -233,7 +233,7 @@ local types_match(b: ZirModule, bvals: [int], a: ZirModule, avals: [int]) -> boo
   bf = if bv >= 0 then (b.edge_facts[bv] else #outOfBounds -> #none) else #none;
   af = if av >= 0 then (a.edge_facts[av] else #outOfBounds -> #none) else #none;
   ok' = match bf { #none -> af is #none, x -> match af { #none -> false, y -> zir_type_eq(x.ty, y.ty) } };
-  ok
+  ok'
 };
 
 /// Rejects any module containing a conflicting multi-use `#unique` value.
@@ -387,7 +387,7 @@ local compute_touched_funcs(before: ZirModule, fusion: FusionCert) -> [bool] {
       get_int(reg_func, nd.region, -1)
     } else { -1 };
     touched' = if fid >= 0 then set_bool(touched, fid, true) else touched;
-    touched
+    touched'
   }
 }
 
@@ -432,7 +432,7 @@ local count_container_allocs(module: ZirModule) -> int = loop i {
     _ -> false,
   };
   n' = if hit then n + 1 else n;
-  n
+  n'
 };
 
 /// Rejects replacement of a replayed non-affine (XOR swizzle or call) body by linear stride arithmetic.
@@ -449,7 +449,7 @@ local check_non_affine_tampering(
     tn = get_int(replayed.fused_thetas, i, -1);
     nd = if tn >= 0 then (rm.nodes[tn] else #outOfBounds -> node_empty()) else node_empty();
     any' = match nd.kind { #theta(body) -> region_has_non_affine_op(rm, body), _ -> false };
-    any
+    any'
   };
   if rep_has_xor && !region_has_non_affine_op(after, after_body) {
     #err(
@@ -484,12 +484,12 @@ local region_has_non_affine_op(module: ZirModule, root: int) -> bool {
         nd = if nid >= 0 then (module.nodes[nid] else #outOfBounds -> node_empty()) else node_empty();
         hit' = match nd.kind { #prim(op) -> op is #bitXor, #apply(_) -> true, _ -> false };
         st' = st ++ collect_child_regions(module, nid);
-        (st, hit)
+        (st', hit')
       };
       (st, hit) = scan;
       stack' = st;
       found' = hit;
     };
-    found
+    found'
   }
 }

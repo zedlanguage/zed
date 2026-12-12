@@ -111,7 +111,7 @@ ineq_bucket_key(row: LinearIneq) -> Utf8String {
     while i < row.terms.len;
     t = row.terms[i] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
     h' = h.write_u64(t.var).write_bytes(int_to_signed_le_minimal(t.coeff));
-    h
+    h'
   };
   h1.write_bytes(int_to_signed_le_minimal(row.bound)).finish.to_hex
 }
@@ -137,7 +137,7 @@ ineq_set_contains(rows: Map(Utf8String, [LinearIneq]), row: LinearIneq) -> bool 
     if ineq_eq(cand, row) {
       found' = true;
     };
-    found
+    found'
   }
 }
 
@@ -175,7 +175,7 @@ local ineq_set_insert_all(acc: Map(Utf8String, [LinearIneq]), rs: [LinearIneq]) 
   while j < rs.len;
   r = rs[j] else #outOfBounds -> ineq_const(0);
   m' = ineq_set_insert(m, r);
-  m
+  m'
 };
 
 /// Extracts all linear inequality rows entailed by conjunctions inside [hyp] iteratively.
@@ -211,5 +211,5 @@ collect_hyp_linear_rows(hyp: ProofExpr, var_to_idx: Map(int, int), out: Map(Utf8
       };
     },
   };
-  acc
+  acc'
 };

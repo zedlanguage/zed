@@ -68,7 +68,7 @@ local push_n_expr_reads(frames: [ExprFrame], n: int) -> [ExprFrame] = loop i {
   initial acc = frames;
   while i < n;
   acc' = acc.push(#read);
-  acc
+  acc'
 };
 
 /// Pops one decoded [ProofExpr] from [exprs], falling back to `false` on empty stack.

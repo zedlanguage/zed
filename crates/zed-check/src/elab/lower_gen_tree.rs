@@ -364,8 +364,27 @@ pub(crate) fn commit_primed_val(
     if gv_idx < st.next_gen_vals.len() {
         st.next_gen_vals[gv_idx] = val;
     }
-    if let Some(&def_id) = ctx.binder_defs.get(&(primed_sym, span)) {
+    if gv_idx < st.computed_primed.len() {
+        st.computed_primed[gv_idx] = true;
+    }
+    if let Some(&def_id) = ctx.binder_defs.get(&(primed_sym, st.span)) {
         ctx.bind_local(def_id, Some(primed_sym), val);
+    }
+    if span != st.span
+        && let Some(&def_id) = ctx.binder_defs.get(&(primed_sym, span))
+    {
+        ctx.bind_local(def_id, Some(primed_sym), val);
+    }
+    if let Some(base) = st.primed_buf_base {
+        st.cur_locals_buf = emit_array_set(
+            ctx,
+            st.cur_reg,
+            st.cur_locals_buf,
+            base + gv_idx,
+            val,
+            &st.locals_state_fact,
+            st.span,
+        );
     }
 }
 
@@ -375,6 +394,7 @@ pub(crate) fn build_loop_state_facts(
     skipped_atom: SymId,
     oob_atom: SymId,
     bare_fact: Option<&EdgeFact>,
+    include_primed_slots: bool,
 ) -> (Vec<EdgeFact>, Vec<EdgeFact>, EdgeFact, EdgeFact) {
     let gen_facts: Vec<EdgeFact> = plan
         .gen_vars
@@ -387,70 +407,39 @@ pub(crate) fn build_loop_state_facts(
         .map(|sl| lower_type_to_edge_fact(&ctx.typed.arena, sl.result_ty))
         .collect();
     let gen_state_fact = dedup_array_fact(gen_facts.iter().map(|f| f.ty.clone()));
-    let locals_state_fact = if local_facts.is_empty() && bare_fact.is_none() {
-        EdgeFact::typed(ZirType::Unit)
-    } else {
-        let extra = [
-            ZirType::Atom(Some(skipped_atom)),
-            ZirType::Atom(Some(oob_atom)),
-        ];
-        dedup_array_fact(
-            local_facts
-                .iter()
-                .map(|f| f.ty.clone())
-                .chain(bare_fact.map(|f| f.ty.clone()))
-                .chain(extra),
-        )
-    };
+    let locals_state_fact =
+        if local_facts.is_empty() && bare_fact.is_none() && !include_primed_slots {
+            EdgeFact::typed(ZirType::Unit)
+        } else {
+            let extra = [
+                ZirType::Atom(Some(skipped_atom)),
+                ZirType::Atom(Some(oob_atom)),
+            ];
+            dedup_array_fact(
+                local_facts
+                    .iter()
+                    .map(|f| f.ty.clone())
+                    .chain(bare_fact.map(|f| f.ty.clone()))
+                    .chain(
+                        include_primed_slots
+                            .then(|| gen_facts.iter().map(|f| f.ty.clone()))
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .chain(extra),
+            )
+        };
     (gen_facts, local_facts, gen_state_fact, locals_state_fact)
 }
 
-pub(crate) fn build_loop_carried_facts(
-    gen_state_fact: &EdgeFact,
-    locals_state_fact: &EdgeFact,
-    frames_state_fact: &EdgeFact,
-    hist_state_fact: &EdgeFact,
-) -> ([EdgeFact; 8], [EdgeFact; 9]) {
-    let int_f = EdgeFact::typed(ZirType::Int);
-    let bool_f = EdgeFact::typed(ZirType::Bool);
-    let carried = [
-        int_f.clone(),
-        int_f,
-        gen_state_fact.clone(),
-        locals_state_fact.clone(),
-        frames_state_fact.clone(),
-        hist_state_fact.clone(),
-        bool_f.clone(),
-        EdgeFact::unknown(),
-    ];
-    let theta_res = [
-        bool_f,
-        carried[0].clone(),
-        carried[1].clone(),
-        carried[2].clone(),
-        carried[3].clone(),
-        carried[4].clone(),
-        carried[5].clone(),
-        carried[6].clone(),
-        carried[7].clone(),
-    ];
-    (carried, theta_res)
-}
+pub(crate) use crate::elab::lower_gen_plan::build_loop_carried_facts;
 
-pub(crate) fn peek_next_local_expr(st: &LoopLowerState) -> Option<ExprId> {
-    let &slot = st.pending_slots.last()?;
-    let pos = st.parsed.step_local_by_slot.get(slot).copied().flatten()?;
-    Some(st.parsed.step_local_stmts[pos].value)
-}
-
-pub(crate) fn bind_completed_local(
+pub(crate) fn bind_completed_local_slot(
     ctx: &mut ZirLowerer<'_>,
     st: &mut LoopLowerState,
+    slot: usize,
     vals: &mut Vec<ValueId>,
 ) {
-    let Some(slot) = st.pending_slots.pop() else {
-        return;
-    };
     let raw = pop_val(vals);
     let val = if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
         let stmt = &st.parsed.step_local_stmts[pos];

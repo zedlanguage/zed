@@ -42,7 +42,7 @@ type_admits_atom(ty: ZirType) -> bool = loop {
           while i < arms.len;
           arm = arms[i] else #outOfBounds -> #unknown;
           st' = st.push(arm);
-          st
+          st'
         };
       },
       _ -> {
@@ -50,5 +50,5 @@ type_admits_atom(ty: ZirType) -> bool = loop {
       },
     },
   };
-  admits
+  admits'
 };

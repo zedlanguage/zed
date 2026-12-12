@@ -122,7 +122,7 @@ child_consumed_and_returned(
     if k >= 0 && k < fwd.len {
       (cset', vs') = mark_once(c, site, canon_val(c.m, get_int(fwd, k, -1)), cset, vs);
     };
-    (cset, vs)
+    (cset', vs')
   };
   ck = cset.keys();
   r0 = if cset.len() > 0 && s.returned_outer.len() > 0 {
@@ -130,7 +130,7 @@ child_consumed_and_returned(
       initial r = s.returned_outer;
       while i < ck.len;
       r' = r.remove(get_int(ck, i, -1));
-      r
+      r'
     }
   } else { s.returned_outer };
   rp = s.returned_params.keys();
@@ -151,7 +151,7 @@ child_consumed_and_returned(
         (r', vs') = mark_once(c, site, cv, r, vs);
       };
     };
-    (r, vs)
+    (r', vs')
   };
   (st1 with { viols = vs2 }, cset, ronly)
 }
@@ -182,7 +182,7 @@ children_consumed_and_returned(
   while i < rids.len;
   (st2, c1, r1) = child_consumed_and_returned(c, st, site, get_int(rids, i, -1), fwd, off);
   (st', cs', rs') = (st2, cs.push(c1), rs.push(r1));
-  (st, cs, rs)
+  (st', cs', rs')
 };
 
 /// Returns the index of the largest set, preferring the last on ties like `Iterator::max_by_key`.
@@ -200,7 +200,7 @@ local last_max_index(sets: [ValSet]) -> int = loop i {
   if n >= best_len {
     (best', best_len') = (i, n);
   };
-  best
+  best'
 };
 
 /// Intersects branch move sets, recording `#branchConsumptionMismatch` for each value that only some branches
@@ -227,7 +227,7 @@ merge_gamma_branch_sets(c: ReadCtx, site: Site, sets: [ValSet], viols: [ConsumeV
       while i < sets.len && !bad;
       si: ValSet = sets[i] else #outOfBounds -> Map();
       bad' = i != max_idx && (si.len() != base.len() || !set_within(si, base));
-      bad
+      bad'
     };
     if !mismatch { (base, viols) } else {
       bk = base.keys();
@@ -235,7 +235,7 @@ merge_gamma_branch_sets(c: ReadCtx, site: Site, sets: [ValSet], viols: [ConsumeV
         initial cnt: Map(int, int) = Map();
         while i < bk.len;
         cnt' = cnt.set(get_int(bk, i, -1), 1);
-        cnt
+        cnt'
       };
       (uni, counts) = loop i {
         initial uni = base;
@@ -244,7 +244,7 @@ merge_gamma_branch_sets(c: ReadCtx, site: Site, sets: [ValSet], viols: [ConsumeV
         if i != max_idx {
           (uni', cnt') = add_counts(sets[i] else #outOfBounds -> Map(), uni, cnt);
         };
-        (uni, cnt)
+        (uni', cnt')
       };
       ck = counts.keys();
       loop i {
@@ -255,7 +255,7 @@ merge_gamma_branch_sets(c: ReadCtx, site: Site, sets: [ValSet], viols: [ConsumeV
         if (counts.get(tok) else #notFound -> 0) < sets.len {
           (u', vs') = (u.remove(tok), record_if_tagged(c, vs, #branchConsumptionMismatch, site, tok));
         };
-        (u, vs)
+        (u', vs')
       }
     }
   }
@@ -275,7 +275,7 @@ local set_within(a: ValSet, b: ValSet) -> bool {
     initial ok = true;
     while i < ks.len && ok;
     ok' = b.contains(get_int(ks, i, -1));
-    ok
+    ok'
   }
 }
 
@@ -296,7 +296,7 @@ local add_counts(s: ValSet, uni: ValSet, cnt: Map(int, int)) -> (ValSet, Map(int
     while i < ks.len;
     tok = get_int(ks, i, -1);
     (u', cn') = (u.set(tok, true), cn.set(tok, (cn.get(tok) else #notFound -> 0) + 1));
-    (u, cn)
+    (u', cn')
   }
 }
 
@@ -335,7 +335,7 @@ check_branch_slots(
       region_results(c.m, br),
       vs,
     );
-    vs
+    vs'
   };
   check_exposed_outputs(c, site, first_slots, site_outputs(c.m, site), get_int(fwd, 0, 0), agreed)
 };
@@ -383,7 +383,7 @@ check_theta(c: ReadCtx, st0: ConsumeState, site: Site, body: RegionId, fwd: [Val
     initial vs = st0.viols;
     while i < leaked.len;
     vs' = record_if_tagged(c, vs, #leakedInLoop, site, get_int(leaked, i, -1));
-    vs
+    vs'
   };
   st1 = match st0.sums.get(body) {
     #notFound -> st0 with { viols = vs0 },
@@ -449,7 +449,7 @@ local check_theta_carried(
     moved = sub.consumed_params.contains(i) || sub.returned_params.contains(i);
     dropped = in_spec >= 0 && (!moved || back_spec == in_spec && out_spec != in_spec);
     vs' = if dropped then read_ctx_record(c, vb, in_spec, #unconsumedAtExit, site, fv) else vb;
-    vs
+    vs'
   }
 }
 
@@ -488,13 +488,13 @@ check_lambda(
     while i < cand.len;
     v = get_int(cand, i, -1);
     b' = if read_ctx_spec_of(c, v) >= 0 then b.set(v, true) else b;
-    b
+    b'
   };
   bk = bad.keys();
   loop i {
     initial vs = st.viols;
     while i < bk.len;
     vs' = record_if_tagged(c, vs, #capturedByLambda, site, get_int(bk, i, -1));
-    vs
+    vs'
   }
 }

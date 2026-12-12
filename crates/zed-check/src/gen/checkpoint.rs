@@ -145,8 +145,8 @@ pub fn compute_break_checkpoints(input: &BreakDagInput) -> BreakCheckpointPlan {
     }
 }
 
-/// Enforces `checkpoints.acyclic` and primed-closure isolation fail-closed for
-/// both `loop` and `for` bodies (`design/03-04 §4.3`).
+/// Enforces `checkpoints.acyclic` fail-closed for both `loop` and `for` bodies
+/// (`design/03-04 §4.3`).
 pub(crate) fn check_break_checkpoint_acyclicity(
     env: &mut TypeEnv,
     plan: &BreakCheckpointPlan,
@@ -159,23 +159,8 @@ pub(crate) fn check_break_checkpoint_acyclicity(
             env,
             E_GEN_BREAK_CHECKPOINT_CYCLE,
             span,
-            "cyclic intra-step break-checkpoint dependency graph is forbidden".to_owned(),
-            "break the dependency cycle between step-local bindings and `break;` guards".to_owned(),
-        );
-    }
-    if plan.primed_in_decision_closure {
-        let span = dag
-            .breaks
-            .iter()
-            .find(|b| b.direct_reads_primed)
-            .or_else(|| dag.breaks.first())
-            .map_or(fallback_span, |b| b.span);
-        emit_gen_error_with_note(
-            env,
-            E_GEN_BREAK_CHECKPOINT_CYCLE,
-            span,
-            "primed variable entered a `break;` checkpoint decision closure".to_owned(),
-            "move primed checks into `until` guards or read the previous-frame unprimed variable"
+            "cyclic intra-step dependency or `break;` checkpoint graph is forbidden".to_owned(),
+            "break the dependency cycle between step-local bindings, primed updates, and `break;` guards"
                 .to_owned(),
         );
     }

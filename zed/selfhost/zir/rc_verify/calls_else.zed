@@ -100,7 +100,7 @@ local handler_has_restitute(
         _ -> false,
       },
     };
-    hit
+    hit'
   },
 };
 
@@ -187,7 +187,7 @@ local check_matching_arms(
       }
     },
   };
-  res
+  res'
 };
 
 /// Checks that every tag in [slot_tags] is restituted by the arms or default arm, or recorded as an unhandled
@@ -261,7 +261,7 @@ verify_else_call_slot_coverage(
           },
         },
       };
-      res
+      res'
     }
   },
 };

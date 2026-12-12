@@ -63,7 +63,7 @@ val_clone(val: ProofVal) -> ProofVal {
               rev = xs.len - 1 - idx;
               elem = xs[rev] else #outOfBounds -> #bool(false);
               acc' = acc.push(#visit(elem));
-              acc
+              acc'
             };
             tasks' = next_tasks;
           },
@@ -76,7 +76,7 @@ val_clone(val: ProofVal) -> ProofVal {
         },
       },
     };
-    out
+    out'
   };
   match res.pop() { #empty -> #bool(false), (_rest, v) -> v }
 }
@@ -120,7 +120,7 @@ local push_rev_expr_visits(elems: [ProofExpr], tasks: [ExprCloneTask]) -> [ExprC
   rev = elems.len - 1 - i;
   e = elems[rev] else #outOfBounds -> expr_bool(false);
   acc' = acc.push(#visit(e));
-  acc
+  acc'
 };
 
 /// Expands one `#visit` task during iterative [expr_clone].
@@ -234,7 +234,7 @@ expr_clone(expr: ProofExpr) -> ProofExpr {
         },
       },
     };
-    out
+    out'
   };
   (_r, top) = pop_expr_pair(final_out);
   top

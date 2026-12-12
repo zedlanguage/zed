@@ -96,7 +96,7 @@ single_owned_call_slot(m: ZirModule, plan: ModuleRcPlan, call_nid: NodeId, val: 
             found' = #some(slot);
           };
         };
-        (found, bad)
+        (found', bad')
       };
       if bad then #none else found
     },
@@ -134,7 +134,7 @@ value_used_after_node_in_region(
       if get_int(order, i, -1) == target_nid {
         p' = i;
       };
-      p
+      p'
     };
     pos < 0
       || loop k {
@@ -143,7 +143,7 @@ value_used_after_node_in_region(
         nid = get_int(order, pos + 1 + k, -1);
         direct = match zir_node_inputs(m, nid) { #some(ins) -> int_list_contains(ins, val), #none -> false };
         hit' = direct || node_children_mention(m, liveness, nid, val);
-        hit
+        hit'
       }
   },
 };
@@ -169,7 +169,7 @@ else_shell_body_dst_is(
       initial hit = false;
       while i < keys.len && !hit;
       hit' = match shs.get(get_int(keys, i, -1)) { #notFound -> false, sh -> sh.body_dst == value };
-      hit
+      hit'
     }
   },
 };

@@ -123,7 +123,7 @@ local is_blank_utf8(s: Utf8String) -> bool = loop {
     blank' = false;
     i' = i + 4;
   };
-  blank
+  blank'
 };
 
 /// Validates a `#chain` transitivity step and queues step `0` on [work].
@@ -307,7 +307,7 @@ local compute_theorem_digest(ctx: LawContext, prop: ProofExpr, grade: Grade, law
     id = law_deps[i] else #outOfBounds -> LawId(raw: 0);
     h_id = h.write_u64(id.raw);
     h' = match law_context_get(ctx, id) { #none -> h_id, #some(entry) -> h_id.write_digest(entry.digest) };
-    h
+    h'
   };
   final_h.finish
 }
@@ -329,7 +329,7 @@ local step_control_work(st: CheckState, item: Work, rest: [Work]) -> RuleStateWo
       while i < hs.len;
       h = hs[i] else #outOfBounds -> expr_bool(false);
       acc' = check_state_push_hyp(acc, h);
-      acc
+      acc'
     };
     RuleStateWork(state: next_st, work: rest)
   },
@@ -415,7 +415,7 @@ verify_proof(ctx: LawContext, goal: ProofExpr, term: ProofTerm) -> #ok(Theorem) 
       while i < sorted_raws.len;
       raw = sorted_raws[i] else #outOfBounds -> 0;
       out' = out.push(LawId(raw:));
-      out
+      out'
     };
     digest = compute_theorem_digest(ctx, goal, res.st.grade, law_deps);
     #ok(theorem_seal(goal, res.st.grade, digest, law_deps))

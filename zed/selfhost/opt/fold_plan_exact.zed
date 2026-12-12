@@ -152,7 +152,7 @@ local add_shifted(limbs: [int], mant: int, shift: int, neg: bool) -> [int] {
       done' = true;
     };
     idx' = idx + 1;
-    ls
+    ls'
   }
 }
 
@@ -216,7 +216,7 @@ exact_f64_combine(a: ExactF64Accumulator, b: ExactF64Accumulator) -> ExactF64Acc
     sum = get_int(a.limbs, i, 0) + get_int(b.limbs, i, 0) + carry;
     out' = out.push(bitAnd(sum, mask32));
     carry' = shr(sum, 32);
-    out
+    out'
   };
   ExactF64Accumulator(
     limbs:,
@@ -256,7 +256,7 @@ local negate_limbs(limbs: [int]) -> [int] {
     sum = mask32 - get_int(limbs, i, 0) + carry;
     out' = out.push(bitAnd(sum, mask32));
     carry' = shr(sum, 32);
-    out
+    out'
   }
 }
 
@@ -289,7 +289,7 @@ local any_below(mag: [int], idx: int) -> bool {
       if get_int(mag, i, 0) != 0 {
         found' = true;
       };
-      found
+      found'
     }
   }
 }
@@ -307,7 +307,7 @@ local highest_bit_32(word: int) -> int = loop {
   while v > 1;
   v' = shr(v, 1);
   pos' = pos + 1;
-  pos
+  pos'
 };
 
 /// Extracts the 53-bit significand starting at bit index [lsb] from positive magnitude [mag].
@@ -356,7 +356,7 @@ local round_to_f64(limbs: [int], pos_zero: bool) -> f64 {
     if get_int(mag, idx, 0) != 0 {
       found' = idx;
     };
-    found
+    found'
   };
   if top < 0 { if pos_zero then 0.0 else -0.0 } else {
     sign = if neg then shl(1, 63) else 0;

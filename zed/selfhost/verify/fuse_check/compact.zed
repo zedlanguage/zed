@@ -97,12 +97,12 @@ local splice_insertions(m: ZirModule, insertions: [InsertBefore]) -> ZirModule =
         nid = get_int(reg.nodes, ni, -1);
         helpers: [int] = indexed.by_anchor.get(nid) else #notFound -> [];
         acc' = concat_ints(acc, helpers).push(nid);
-        acc
+        acc'
       };
       upd = Region(kind: reg.kind, params: reg.params, nodes: rebuilt, results: reg.results);
       regs' = regs.set(rid, upd) else #outOfBounds -> [];
     };
-    regs
+    regs'
   };
   m with { regions = regs1 }
 };
@@ -155,11 +155,11 @@ flatten_substitutions(subst: [int]) -> [int] {
           idx = get_int(walk.trail, ti, -1);
           sub' = set_int(sub, idx, walk.cur);
           dn' = set_bool(dn, idx, true);
-          FlattenState(subst: sub, done: dn)
+          FlattenState(subst: sub', done: dn')
         };
       };
     };
-    fs
+    fs'
   };
   fin.subst
 }
@@ -257,10 +257,10 @@ local visit_region_contents(m: ZirModule, batch: EditBatch, rid: int, st0: Reach
         initial cur = st1;
         while ci < kids.len;
         cur' = visit_region(get_int(kids, ci, -1), cur);
-        cur
+        cur'
       };
     };
-    st
+    st'
   }
 }
 
@@ -290,7 +290,7 @@ local assign_reachable_ids(m: ZirModule, batch: EditBatch) -> CompactMaps {
     while fid < m.funcs.len;
     fn_def = m.funcs[fid] else #outOfBounds -> func_def_empty();
     st' = visit_region(fn_def.body, st);
-    st
+    st'
   };
   fin = loop {
     initial head = 0;
@@ -309,7 +309,7 @@ local assign_reachable_ids(m: ZirModule, batch: EditBatch) -> CompactMaps {
       queue: st.queue,
     );
     st' = if rid >= 0 && rid < m.regions.len { visit_region_contents(m, batch, rid, st_rec) } else { st_rec };
-    st
+    st'
   };
   CompactMaps(
     region_map: fin.region_map,
@@ -355,7 +355,7 @@ compact_flat_edits(m: ZirModule, flat_batch: EditBatch) -> CompactOut {
     nb = get_int(maps.region_map, f.body, -1);
     new_body = if nb >= 0 then nb else f.body;
     acc' = acc.push(FuncDef(name: f.name, body: new_body, exported: f.exported, span: f.span));
-    acc
+    acc'
   };
   out0 = zir_module_new() with { entry = m_spliced.entry, funcs = funcs1, consts = m_spliced.consts };
   out1 = allocate_skeleton_arenas(m_spliced, maps, out0);

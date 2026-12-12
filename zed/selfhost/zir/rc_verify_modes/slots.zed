@@ -74,7 +74,7 @@ expect_borrowed_range(
     #outOfBounds -> res,
     md -> if mode_eq(md, #borrowed) then res else #err(mode_mismatch(rid, nid, slot, #borrowed, md)),
   };
-  res
+  res'
 };
 
 /// Requires every RC-tracked input from [start] on to be Owned (Rust `expect_rc_owned_slots`).
@@ -110,7 +110,7 @@ expect_rc_owned_slots(
       md -> if mode_eq(md, #owned) then res else #err(mode_mismatch(rid, nid, slot, #owned, md)),
     };
   };
-  res
+  res'
 };
 
 /// Requires every scalar input slot to be Borrowed (the first loop of Rust `verify_node_modes`).
@@ -140,7 +140,7 @@ expect_scalar_inputs_borrowed(
       #err(mode_mismatch(rid, nid, slot, #borrowed, md))
     } else { res },
   };
-  res
+  res'
 };
 
 /// Requires each primitive operand to be Owned exactly when it is RC-tracked and consumed (Rust
@@ -173,7 +173,7 @@ verify_prim_modes(
     #outOfBounds -> res,
     got -> if mode_eq(got, expected) then res else #err(mode_mismatch(rid, nid, slot, expected, got)),
   };
-  res
+  res'
 };
 
 /// Requires the modes of inputs forwarded into [child] to match its parameter modes (Rust
@@ -226,7 +226,7 @@ check_forwarded_modes(
           },
         };
       };
-      res
+      res'
     },
   }
 }
@@ -247,5 +247,5 @@ modes_equal(a: [OwnershipMode], b: [OwnershipMode]) -> bool = a.len == b.len
       #outOfBounds -> false,
       x -> match b[i] { #outOfBounds -> false, y -> mode_eq(x, y) },
     };
-    same
+    same'
   };

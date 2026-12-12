@@ -75,7 +75,7 @@ local verify_theta_modes(
               md -> if mode_eq(md, #owned) then res else #err(mode_mismatch(body, nid, slot, #owned, md)),
             };
           };
-          res
+          res'
         };
         match params_ok {
           #err(e) -> #err(e),
@@ -149,7 +149,7 @@ local verify_else_modes(
       initial res: RcCheck = #ok;
       while i < arms.len && match res { #ok -> true, #err(_) -> false };
       res' = match arms[i] { #outOfBounds -> res, a -> verify_handler_modes(m, plan, nid, a.handler) };
-      res
+      res'
     };
     match arms_ok {
       #err(e) -> #err(e),
@@ -201,7 +201,7 @@ local verify_lambda_modes(
             res
           },
         };
-        res
+        res'
       },
     },
   }
@@ -237,7 +237,7 @@ local verify_par_modes(
         #err(e) -> #err(e),
         #ok((_, bplan)) -> expect_borrowed_range(br, nid, bplan.param_modes, 0, bplan.param_modes.len),
       };
-      res
+      res'
     },
   }
 }
@@ -293,7 +293,7 @@ local verify_gamma_modes(
       initial res: RcCheck = #ok;
       while i < brs.len && match res { #ok -> true, #err(_) -> false };
       res' = check_forwarded_modes(m, plan, site, get_int(brs, i, -1), inputs, in_modes, 1, 0);
-      res
+      res'
     },
   }
 }
@@ -418,7 +418,7 @@ local verify_func_and_scalar_param_modes(m: ZirModule, plan: ModuleRcPlan) -> Rc
         },
       },
     };
-    res
+    res'
   };
   match funcs_ok {
     #err(e) -> #err(e),
@@ -432,7 +432,7 @@ local verify_func_and_scalar_param_modes(m: ZirModule, plan: ModuleRcPlan) -> Rc
           #some(rp) -> expect_scalar_inputs_borrowed(m, rid, 0, reg.params, rp.param_modes),
         },
       };
-      res
+      res'
     },
   }
 }
@@ -478,9 +478,9 @@ verify_cross_region_modes(m: ZirModule, plan: ModuleRcPlan) -> RcCheck {
             ),
           },
         };
-        acc
+        acc'
       };
-      res
+      res'
     },
   }
 }

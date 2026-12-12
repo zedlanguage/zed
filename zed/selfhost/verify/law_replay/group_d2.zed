@@ -82,7 +82,7 @@ replay_predicate_pushdown(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> Bat
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (rid, n_disc) = cand;
     st' = if replay_batch_can_fire_one(st.batch, n_disc) then try_pushdown_one(st, idx, rid, n_disc) else st;
-    st
+    st'
   }
 }
 
@@ -252,8 +252,8 @@ local synth_key_only_pred_body(
     cur_m' = dg.module;
     caps' = caps.push(c);
     {
-      .b = cur_b;
-      .m = cur_m;
+      .b = cur_b';
+      .m = cur_m';
       .caps = caps;
     }
   };
@@ -291,7 +291,7 @@ local synth_key_only_pred_body(
           };
         };
         j' = j + 1;
-        facts
+        facts'
       };
       m_upd = cl.module with { edge_facts = ef2 };
       #some(replay_batch_emit_lambda(cl.batch, m_upd, site, cl.rid, cap_st.caps, [k_ty, side_v], [#bool]))

@@ -89,7 +89,7 @@ replay_batch_new(
     while i < matched_nodes.len;
     nid = matched_nodes[i] else #outOfBounds -> -1;
     acc' = acc.set(nid, true);
-    acc
+    acc'
   };
   ReplayBatch(
     subst: Map(),
@@ -239,7 +239,7 @@ replay_batch_first_uncovered(b: ReplayBatch) -> #some(int) | #none {
     if !b.covered_matched.contains(phys) {
       out' = b.matched_compact[i] else #outOfBounds -> -1;
     };
-    out
+    out'
   };
   if found >= 0 then #some(found) else #none
 }
@@ -265,7 +265,7 @@ replay_batch_substitute(b: ReplayBatch, old_vid: int, new_vid: int) -> ReplayBat
     pair = b.subst_order[i] else #outOfBounds -> (-1, -1);
     (k, v) = pair;
     acc' = acc.push(if k == old_vid then (k, new_vid) else (k, v));
-    acc
+    acc'
   };
   b with { subst = b.subst.set(old_vid, new_vid), subst_order = next_ord }
 };
@@ -292,6 +292,6 @@ replay_batch_resolve(b: ReplayBatch, vid: int) -> int {
       cur' = next_v;
       hops' = hops + 1;
     };
-    cur
+    cur'
   }
 }

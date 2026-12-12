@@ -26,7 +26,8 @@ pub use expr::{
 pub use gen_ast::{
     BoundaryItem, FrameLookbackSite, GenVarUpdate, GenVarUpdateKind, IndexKey, InitTarget,
     InitialInfo, LoopKind, LoopSyntaxSummary, StepLocalInfo, StopKind, StopSite,
-    analyze_loop_syntax, extract_mut_root_var, is_primed_name, primed_base_name,
+    analyze_loop_body_syntax, analyze_loop_syntax, collect_loop_primed_targets,
+    extract_mut_root_var, is_primed_name, primed_base_name,
 };
 pub use gen_dot::{DotLoopSyntaxSummary, analyze_loop_syntax_ext};
 pub use remap::{RemapBinder, RemapClause, RemapOutLevel};

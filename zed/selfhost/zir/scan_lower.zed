@@ -203,7 +203,7 @@ local build_lift_fn(e: ScanEmitter, plan: ScanPlan, state_ty: ZirType, it: Strin
             (eb, acc.push(v))
           },
         };
-        (em, acc)
+        (em', acc')
       };
       tf = pure_fact(combiner_lifted_type(plan.combiner), #constant(1));
       scan_emitter_emit_prim(e_n, body, #tupleMake, lifted_slots, tf, span)
@@ -255,7 +255,7 @@ local build_combine_fn(
             (ec, acc.push(v))
           },
         };
-        (em, acc)
+        (em', acc')
       };
       scan_emitter_emit_prim(e_n, body, #tupleMake, merged, pure_fact(lifted_ty, #constant(1)), span)
     },
@@ -311,7 +311,7 @@ local build_project_fn(
             (ec, acc.push(v))
           },
         };
-        (em, acc)
+        (em', acc')
       };
       scan_emitter_emit_prim(e_n, body, #tupleMake, projected, pure_fact(state_ty, #constant(1)), span)
     },

@@ -235,11 +235,11 @@ build_tag_tables(plan: EulerTourPlan) -> [Map(int, int)] = loop mi {
         initial tbl: Map(int, int) = Map();
         while vi < m.variants.len;
         tbl' = match m.variants[vi] { #outOfBounds -> tbl, v -> tbl.set(v.tag.raw, vi) };
-        tbl
+        tbl'
       },
     ),
   };
-  tables
+  tables'
 };
 
 /// Finds the variant of [node] through its member's tag table and checks the field arity (Rust

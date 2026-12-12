@@ -70,9 +70,9 @@ local record_gamma_branches(brs: [int], nid: int, pos: int, bfs: OwnerBfs) -> Ow
     gp' = set_int(gp, br, pos);
   };
   OwnerBfs(
-    gamma_nid: gn,
-    gamma_bi: gb,
-    gamma_pos: gp,
+    gamma_nid: gn',
+    gamma_bi: gb',
+    gamma_pos: gp',
     ctrl_reg: bfs.ctrl_reg,
     ctrl_nid: bfs.ctrl_nid,
     ctrl_pos: bfs.ctrl_pos,
@@ -136,12 +136,12 @@ local enqueue_node_children(
       gamma_nid: bfs.gamma_nid,
       gamma_bi: bfs.gamma_bi,
       gamma_pos: bfs.gamma_pos,
-      ctrl_reg: cr,
-      ctrl_nid: cn,
-      ctrl_pos: cp,
-      non_branch: nb,
-      lam_owner: lo,
-      queue: q,
+      ctrl_reg: cr',
+      ctrl_nid: cn',
+      ctrl_pos: cp',
+      non_branch: nb',
+      lam_owner: lo',
+      queue: q',
     )
   }
 }
@@ -187,7 +187,7 @@ local build_region_owners(m: ZirModule) -> RegionOwners {
         queue: bfs.queue.push(body),
       );
     };
-    bfs
+    bfs'
   };
   // Drain BFS queue across nested regions.
   fin = loop {
@@ -214,10 +214,10 @@ local build_region_owners(m: ZirModule) -> RegionOwners {
           }
         } else { cur };
         cur' = enqueue_node_children(m, rid, nid, pos, owner, lam_owner, cur1);
-        cur
+        cur'
       };
     };
-    bfs
+    bfs'
   };
   RegionOwners(
     gamma_owner_nid: fin.gamma_nid,
@@ -287,11 +287,11 @@ local collect_region_use_sites(m: ZirModule, is_unique: [bool]) -> Map(int, [Use
             #consuming(#some(rid), pos)
           };
           cur' = push_site_if_unique(cur, is_unique, iv, site);
-          cur
+          cur'
         };
       };
     };
-    s
+    s'
   };
   // Region results consume their yielded values at `I64_MAX` (after all nodes in `rid`).
   sites' = loop ri {
@@ -299,9 +299,9 @@ local collect_region_use_sites(m: ZirModule, is_unique: [bool]) -> Map(int, [Use
     while ri < reg.results.len;
     rv = get_int(reg.results, ri, -1);
     cur' = push_site_if_unique(cur, is_unique, rv, #consuming(#some(rid), I64_MAX));
-    cur
+    cur'
   };
-  sites
+  sites'
 };
 
 /// Returns `true` when the node producing [kp_val] already takes [src] as a direct input.
@@ -326,7 +326,7 @@ local keypath_source_is_producer_input(m: ZirModule, kp_val: int, src: int) -> b
         initial found = false;
         while i < ins.len && !found;
         found' = get_int(ins, i, -1) == src;
-        found
+        found'
       }
     },
     #regionParam(_, _) -> false,
@@ -366,9 +366,9 @@ local push_keypath_sites(m: ZirModule, is_unique: [bool], sites: Map(int, [UseSi
       #some(dv) -> push_site_if_unique(cur, is_unique, dv, #consuming(#none, I64_MAX)),
       #none -> cur,
     };
-    cur
+    cur'
   };
-  acc
+  acc'
 };
 
 /// Collects all consuming and borrowed use sites for every unique value across [m].
@@ -430,7 +430,7 @@ find_multi_use_unique_values(m: ZirModule) -> [int] {
           multi' = multi.push(vid);
         };
       };
-      multi
+      multi'
     }
   }
 }
@@ -464,7 +464,7 @@ downgrade_shared_container_aliases(m: ZirModule) -> ZirModule {
         );
         fs' = fs.set(vid, upd) else #outOfBounds -> [];
       };
-      fs
+      fs'
     };
     m with { edge_facts = facts1 }
   }

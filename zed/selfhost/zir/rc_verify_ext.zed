@@ -79,7 +79,7 @@ local mark_handlers_dead(
     initial acc = ext.dead_on_entry;
     while i < arm_slice.len;
     acc' = match arm_slice[i] { #outOfBounds -> acc, a -> acc.set((a.handler, v), true) };
-    acc
+    acc'
   };
   ext with { dead_on_entry = match default_arm { #none -> d, #some(def_rid) -> d.set((def_rid, v), true) } }
 }
@@ -127,7 +127,7 @@ local verify_one_moved_outer(
             initial hit = false;
             while !hit && i < brs.len;
             hit' = outer_live_contains(liveness, get_int(brs, i, -1), ov);
-            hit
+            hit'
           };
           if !live_any {
             #err(rest_err(r, #some(nid), ov, "Gamma moved_outer value is not live in any branch"))
@@ -137,7 +137,7 @@ local verify_one_moved_outer(
               initial acc = ext.region_moved_outer;
               while i < brs.len;
               acc' = push_under(acc, get_int(brs, i, -1), ov);
-              acc
+              acc'
             };
             #ok(ext with { region_moved_outer = rmo })
           }
@@ -190,12 +190,12 @@ local verify_moved_outer_table(
               #ok(x) -> verify_one_moved_outer(m, liveness, nid, moved.slice(0, j), get_int(moved, j, -1), x),
               e2 -> e2,
             };
-            acc
+            acc'
           },
         }
       },
     };
-    res
+    res'
   }
 }
 
@@ -239,7 +239,7 @@ local verify_else_nodes_ext(
       _ -> res,
     },
   };
-  res
+  res'
 };
 
 /// Builds and independently verifies the `moved_outer` table, `Restitute` eligibility, and `ElseHandle`
@@ -283,7 +283,7 @@ build_verify_ext(
       #outOfBounds -> bad,
       e -> match m.regions[e.region] { #outOfBounds -> #some(e.region), _ -> bad },
     };
-    bad
+    bad'
   };
   match missing {
     #some(rid) -> #err(#missingRegionPlan(rid)),

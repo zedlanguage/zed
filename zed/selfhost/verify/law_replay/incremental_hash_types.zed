@@ -117,7 +117,7 @@ digest_multiset_remove(ms: DigestMultiset, d: Digest) -> DigestMultiset {
     } else {
       acc' = acc.push((cur_d, cur_c));
     };
-    acc
+    acc'
   };
   DigestMultiset(entries: out)
 }
@@ -138,9 +138,9 @@ digest_multiset_to_flat(ms: DigestMultiset) -> [Digest] = loop i {
     initial acc = out;
     while j < c;
     acc' = acc.push(d);
-    acc
+    acc'
   };
-  out
+  out'
 };
 
 /// Returns an empty `FuncDigestTrie`.
@@ -239,7 +239,7 @@ local hash_lineage(h: Hasher, lt: LineageTransform) -> Hasher = match lt {
       while i < perm.len;
       axis = perm[i] else #outOfBounds -> 0;
       cur' = hasher_write_end(cur.write_u32(axis));
-      cur
+      cur'
     };
     hasher_write_end(body)
   },

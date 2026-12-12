@@ -68,11 +68,11 @@ local claim_func_regions(m: ZirModule, fidx: int, body: RegionId, owner0: [int])
             (cl3, push_child_regions(child_region_list(m, n.kind), st2))
           },
         };
-        (cl2, st2)
+        (cl2', st2')
       };
       owner' = set_int(owner, rid, fidx);
     };
-    (owner, cl, stk)
+    (owner', cl', stk')
   };
   (owner, cl)
 }
@@ -90,7 +90,7 @@ local push_child_regions(kids: [ChildRegionRef], stk: [RegionId]) -> [RegionId] 
   while i < kids.len;
   k = kids[i] else #outOfBounds -> ChildRegionRef(region: -1, expected_kind: #function);
   s' = s.push(k.region);
-  s
+  s'
 };
 
 /// Function DFS frame: `expanded` is `false` on entry and `true` on post-order exit.
@@ -137,10 +137,10 @@ local func_postorder_from(m: ZirModule, callees: [[int]], start: int, vis0: [boo
         while k < cl.len;
         callee = get_int(cl, k, -1);
         s' = if !get_bool(vis, callee, true) then s.push(FnFrame(fidx: callee, expanded: false)) else s;
-        s
+        s'
       };
     };
-    (vis, ord, stk)
+    (vis', ord', stk')
   };
   (vis, ord)
 }
@@ -162,7 +162,7 @@ order_func_roots_callees_first(m: ZirModule) -> [RegionId] {
     fdef = m.funcs[fidx] else #outOfBounds -> default_func_def();
     (owner', cl) = claim_func_regions(m, fidx, fdef.body, owner);
     callees' = callees.push(cl);
-    (owner, callees)
+    (owner', callees')
   };
   (_vis, order) = loop start {
     initial vis = fill_bools(fcount, false);
@@ -171,7 +171,7 @@ order_func_roots_callees_first(m: ZirModule) -> [RegionId] {
     if !get_bool(vis, start, true) {
       (vis', order') = func_postorder_from(m, callees, start, vis, order);
     };
-    (vis, order)
+    (vis', order')
   };
   order
 }
@@ -191,7 +191,7 @@ partition_region_vals(m: ZirModule, rid: RegionId, params: [ValueId], vals: ValS
     initial acc: ValSet = Map();
     while i < params.len;
     acc' = if vals.contains(get_int(params, i, -1)) then acc.set(i, true) else acc;
-    acc
+    acc'
   };
   reg = m.regions[rid] else #outOfBounds -> default_region();
   if vals.len() <= reg.params.len + reg.nodes.len {
@@ -203,7 +203,7 @@ partition_region_vals(m: ZirModule, rid: RegionId, params: [ValueId], vals: ValS
       v = get_int(ks, i, -1);
       keep = match value_get(m, v) { #some(vd) -> vd.region != rid, #none -> false };
       out' = if keep then out.set(v, true) else out;
-      out
+      out'
     };
     (param_indices, outer)
   } else {
@@ -212,7 +212,7 @@ partition_region_vals(m: ZirModule, rid: RegionId, params: [ValueId], vals: ValS
       initial cur = vals;
       while i < reg.params.len;
       cur' = cur.remove(get_int(reg.params, i, -1));
-      cur
+      cur'
     };
     empty_v: [ValueId] = [];
     s2 = loop ni {
@@ -226,9 +226,9 @@ partition_region_vals(m: ZirModule, rid: RegionId, params: [ValueId], vals: ValS
         initial inner = cur;
         while oi < outs.len;
         inner' = inner.remove(get_int(outs, oi, -1));
-        inner
+        inner'
       };
-      cur
+      cur'
     };
     (param_indices, s2)
   }
@@ -263,7 +263,7 @@ check_exposed_outputs(
   vs' = if want >= 0 && got != want {
     read_ctx_record(c, vs, want, #unconsumedAtExit, site, if j < outs.len then ov else fb)
   } else { vs };
-  vs
+  vs'
 };
 
 /// Records `#branchConsumptionMismatch` when two slots disagree on their spec, mirroring
@@ -320,7 +320,7 @@ check_val_slice_agreement(
   sa = if av >= 0 then read_ctx_spec_of(c, av) else -1;
   sb = if bv >= 0 then read_ctx_spec_of(c, bv) else -1;
   vs' = record_slot_mismatch(c, site, sa, sb, av, bv, vs);
-  vs
+  vs'
 };
 
 /// Compares two slot spec lists slot by slot, mirroring `check_slot_agreement`.
@@ -350,7 +350,7 @@ check_slot_agreement(
   sa = get_int(a_specs, j, -1);
   sb = get_int(b_specs, j, -1);
   vs' = record_slot_mismatch(c, site, sa, sb, get_int(a_vals, j, -1), get_int(b_vals, j, -1), vs);
-  vs
+  vs'
 };
 
 /// Records tagged exit values as returned, flagging any value already consumed or returned twice at this
@@ -389,7 +389,7 @@ check_exit_returns(
         (ret', seen') = (ret.set(cv, true), seen.set(cv, true));
       };
     };
-    (ret, vs, seen)
+    (ret', vs', seen')
   };
   (ret, vs)
 }
@@ -413,7 +413,7 @@ collect_and_check_region_slots(c: ReadCtx, rid: RegionId, viols: [ConsumeViolati
     initial acc: [int] = [];
     while j < reg.results.len;
     acc' = acc.push(read_ctx_spec_of(c, get_int(reg.results, j, -1)));
-    acc
+    acc'
   };
   base0: #some([ValueId]) | #none = if reg.results.len > 0 then #some(reg.results) else #none;
   empty_v: [ValueId] = [];
@@ -434,7 +434,7 @@ collect_and_check_region_slots(c: ReadCtx, rid: RegionId, viols: [ConsumeViolati
         initial mg = concat_ints(merged, fill_ints(max(0, ins.len - merged.len), -1));
         while j < ins.len;
         mg' = if get_int(mg, j, -1) < 0 then set_int(mg, j, read_ctx_spec_of(c, get_int(ins, j, -1))) else mg;
-        mg
+        mg'
       };
       match base {
         #some(b) -> {
@@ -445,7 +445,7 @@ collect_and_check_region_slots(c: ReadCtx, rid: RegionId, viols: [ConsumeViolati
         },
       };
     };
-    (merged, vs, base)
+    (merged', vs', base')
   };
   (merged, vs)
 }

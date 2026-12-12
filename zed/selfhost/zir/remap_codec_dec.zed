@@ -98,7 +98,7 @@ read_remaps(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule)
           remaps' = remaps.push(info);
         },
       };
-      (cur, remaps, err)
+      (cur', remaps', err')
     };
     (r2, remaps, err_opt) = res;
     match err_opt { #some(e) -> #err(e), #none -> (r2, m with { remaps = remaps }) }
@@ -285,7 +285,7 @@ read_cert_iter(r: BinReader, syms: [SymId]) -> (BinReader, ZirInjectivityCert) |
             next_c = par.cert with { sub_witnesses = par.cert.sub_witnesses.push(cf.cert) };
             cf' = CertFrame(cert: next_c, remaining: par.remaining - 1);
           };
-          (ps, done_res, inner_err)
+          (ps', done_res', inner_err')
         };
         (ps_n, dr_n, ie_n) = unwound;
         parents' = ps_n;
@@ -293,7 +293,7 @@ read_cert_iter(r: BinReader, syms: [SymId]) -> (BinReader, ZirInjectivityCert) |
         err' = ie_n;
       },
     };
-    (cur_r, result, err)
+    (cur_r', result', err')
   };
   (r_end, res_opt, err_opt) = res;
   match err_opt {
@@ -448,7 +448,7 @@ local read_perm_detail(r: BinReader) -> (BinReader, ZirWitnessDetail)
           xs' = xs.push(v);
         },
       };
-      (cur, xs, err)
+      (cur', xs', err')
     };
     (r2, xs, err_opt) = res;
     match err_opt { #some(e) -> #err(e), #none -> (r2, #permutation(xs)) }

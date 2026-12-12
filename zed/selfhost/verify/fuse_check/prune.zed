@@ -102,7 +102,7 @@ local is_orphan_prunable(m: ZirModule, nid: int) -> bool = if nid < 0 || nid >= 
         ok' = false;
       };
     };
-    ok
+    ok'
   };
   if !pure_outs { false } else {
     nd = m.nodes[nid] else #outOfBounds -> node_empty();
@@ -148,7 +148,7 @@ local node_has_live_output(m: ZirModule, ps: PruneState, def_nid: int) -> bool {
     if get_int(ps.live_uses, o, 0) > 0 || get_int(ps.live_uses, ro, 0) > 0 {
       live' = true;
     };
-    live
+    live'
   }
 }
 
@@ -224,7 +224,7 @@ prune_orphaned_pure_defs(m: ZirModule, batch: EditBatch) -> EditBatch {
         ps' = step_prune_value(m, by_region, ps, rest, v);
       },
     };
-    ps
+    ps'
   };
   fin.batch
 }

@@ -77,7 +77,7 @@ replay_identity_reindex(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -> Batch
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (_, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) then identity_reindex_one(st, idx, nid) else st;
-    st
+    st'
   }
 }
 
@@ -147,7 +147,7 @@ replay_reindex_fusion(
         },
       }
     };
-    st
+    st'
   }
 }
 

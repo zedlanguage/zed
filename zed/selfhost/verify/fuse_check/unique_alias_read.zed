@@ -112,7 +112,7 @@ is_borrowed_read_slot(m: ZirModule, ins: [int], vid: int, kind: NodeKind, slot: 
       if !value_is_numeric_non_atom(m, get_int(ins, i, -1)) {
         ok' = false;
       };
-      ok
+      ok'
     },
   #prim(op) -> prim_is_non_retaining_read_slot(op, slot)
     && (is_atom_inspection_op(op) || !value_may_be_atom(m, vid)),

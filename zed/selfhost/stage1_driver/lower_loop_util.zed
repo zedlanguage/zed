@@ -257,26 +257,35 @@ close_loop_exit_block(
   };
   match build_exposed_loop_agg(ro, Emit(b: b_fin, exts: st_end.exts), fr, final_vs) {
     #err(e) -> #err(e),
-    (em2, ag) -> (
-      LowerSt(
-        b: em2.b,
-        env: bind_loop_vals(fr.outer_env, fr.names, fr.shapes, final_vs),
-        primed: fr.outer_primed,
-        primed_written: fr.outer_written,
-        loop_vars: fr.outer_lvs,
-        loop_shapes: fr.outer_shapes,
-        loop_step_var: fr.outer_step_var,
-        in_loop: fr.outer_in_loop,
-        break_jmps: fr.outer_bjs,
-        break_snaps: fr.outer_bsn,
-        consts: st_end.consts,
-        exts: em2.exts,
-        rodata: st_end.rodata,
-        pending_closures: st_end.pending_closures,
-        terminated: false,
-      ),
-      ag,
-    ),
+    (em2, ag) -> {
+      p_names = loop k {
+        initial .out: [Utf8String] = [];
+        while k < fr.names.len;
+        out' = out.push((fr.names[k] else #outOfBounds -> "") ++ "'");
+      }.out;
+      ex_env0 = bind_loop_vals(fr.outer_env, fr.names, fr.shapes, final_vs);
+      ex_env = bind_loop_vals(ex_env0, p_names, fr.shapes, final_vs);
+      (
+        LowerSt(
+          b: em2.b,
+          env: ex_env,
+          primed: fr.outer_primed,
+          primed_written: fr.outer_written,
+          loop_vars: fr.outer_lvs,
+          loop_shapes: fr.outer_shapes,
+          loop_step_var: fr.outer_step_var,
+          in_loop: fr.outer_in_loop,
+          break_jmps: fr.outer_bjs,
+          break_snaps: fr.outer_bsn,
+          consts: st_end.consts,
+          exts: em2.exts,
+          rodata: st_end.rodata,
+          pending_closures: st_end.pending_closures,
+          terminated: false,
+        ),
+        ag,
+      )
+    },
   }
 }
 

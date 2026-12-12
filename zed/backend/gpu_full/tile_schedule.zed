@@ -145,7 +145,7 @@ ts_smem_col_conflicts(rows: int, cols: int, pad: int, elem_bytes: int) -> int | 
       initial out: [int] = [];
       while i < 32;
       out' = out.push(0);
-      out
+      out'
     };
     st = loop r {
       initial .counts = init_banks;
@@ -358,6 +358,6 @@ ts_bench_plan_batch_linear(n: int) -> int {
       },
     };
     acc' = (acc + score) mod 1000000007;
-    acc
+    acc'
   }
 }

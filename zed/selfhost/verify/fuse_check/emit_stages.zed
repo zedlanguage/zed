@@ -98,7 +98,7 @@ emit_pipeline_body(
       #none -> out,
       stg -> apply_stage(out.module, out.batch, idx, stg, acc_facts, out.cur, span),
     };
-    out
+    out'
   };
   c = st.cur;
   leaf = emit_terminal_step(st.module, st.batch, idx, c.region, c.idx, c.key, c.elem, c.accs, terminal, span);
@@ -355,7 +355,7 @@ local unwind_open_frames(
       };
     },
   };
-  out
+  out'
 };
 
 /// Closes one flatMap frame: finishes the inner Theta body, emits the Theta, and wraps it in its guard Gamma.

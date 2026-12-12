@@ -83,7 +83,7 @@ replay_horizontal(
       #ok(st) -> replay_group(before, idx, declared, items.slice(start, end), st, step_idx),
     };
     start' = end;
-    r
+    r'
   };
   match res {
     #err(e) -> #err(e),
@@ -106,7 +106,7 @@ local loop_items(map: Map(int, AnalyzedNode), is_prod: bool) -> [HorizItem] {
     while i < keys.len;
     a = map.get(get_int(keys, i, -1)) else #notFound -> #none;
     out' = match a { #loopNode(cl) -> out.push(HorizItem(cl:, is_prod:)), _ -> out };
-    out
+    out'
   }
 }
 
@@ -129,14 +129,14 @@ local sort_items(items: [HorizItem]) -> [HorizItem] {
     while i < n;
     it = items[i] else #outOfBounds -> #none;
     mx' = match it { #none -> mx, x -> if x.cl.src > mx then x.cl.src else mx };
-    mx + 1
+    mx' + 1
   };
   wp = loop i {
     initial mx = 0;
     while i < n;
     it = items[i] else #outOfBounds -> #none;
     mx' = match it { #none -> mx, x -> if x.cl.pos_in_region > mx then x.cl.pos_in_region else mx };
-    mx + 1
+    mx' + 1
   };
   enc = loop i {
     initial out = [];
@@ -146,7 +146,7 @@ local sort_items(items: [HorizItem]) -> [HorizItem] {
       #none -> out,
       x -> out.push(((x.cl.region * ws + x.cl.src) * wp + x.cl.pos_in_region) * n + i),
     };
-    out
+    out'
   };
   sorted = sort_ints(enc);
   loop k {
@@ -155,7 +155,7 @@ local sort_items(items: [HorizItem]) -> [HorizItem] {
     code = get_int(sorted, k, 0);
     it = items[code mod n else #divByZero -> 0] else #outOfBounds -> #none;
     out' = match it { #none -> out, x -> out.push(x) };
-    out
+    out'
   }
 }
 
@@ -171,7 +171,7 @@ local group_end(items: [HorizItem], start: int) -> int = loop {
   initial e = start + 1;
   while e < items.len && same_group(items, start, e);
   e' = e + 1;
-  e
+  e'
 };
 
 /// `true` iff items [a] and [b] share `(region, src)`.
@@ -226,7 +226,7 @@ local replay_group(
       while c < clusters.len && r is #ok;
       cluster = clusters[c] else #outOfBounds -> [];
       r' = verify_horizontal_cluster(summary, before, rid, cluster, declared, step_idx);
-      r
+      r'
     };
     match checked {
       #err(e) -> #err(e),
@@ -238,7 +238,7 @@ local replay_group(
           #err(e) -> #err(e),
           #ok(s) -> emit_horizontal_cluster(s, idx, rid, src, cluster, step_idx),
         };
-        r
+        r'
       },
     }
   },
@@ -281,7 +281,7 @@ local split_horizontal_clusters(items: [HorizItem], step_idx: int) -> #ok([[Coun
         }
       },
     };
-    r
+    r'
   };
   match walk {
     #err(e) -> #err(e),
@@ -340,7 +340,7 @@ local verify_horizontal_cluster(
             },
           },
         };
-        r
+        r'
       };
       match walk {
         #err(e) -> #err(e),
@@ -369,7 +369,7 @@ local min_earliest_use(summary: ModuleHorizSummary, vals: [int], start: int) -> 
   while i < vals.len;
   u = horiz_earliest_use(summary, get_int(vals, i, -1));
   mn' = if u < mn then u else mn;
-  mn
+  mn'
 };
 
 /// Picks the strongest builder kind present in a cluster.
@@ -399,7 +399,7 @@ local pick_horizontal_builder(cluster: [CountedLoop]) -> BuilderKind {
       },
     };
     rank' = if r > rank then r else rank;
-    rank
+    rank'
   };
   match best { 4 -> #dictMerger, 3 -> #groupMerger, 2 -> #vecMerger, 1 -> #appender, _ -> #merger }
 }

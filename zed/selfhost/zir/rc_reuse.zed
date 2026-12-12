@@ -144,7 +144,7 @@ local push_drops(
   eligible = v >= 0 && !callee_restitute_is_restitutable_value(t.callee_restitute, rid, v);
   src = if nid < 0 then #entry(idx) else #post(nid, idx);
   p' = if eligible then push_candidate(t, v, src, p) else p;
-  p
+  p'
 };
 
 /// Removes the ops at [indices] from [ops]; [indices] may be unsorted and contain duplicates (Rust
@@ -168,12 +168,12 @@ remove_indices(ops: [RcOp], indices: [int]) -> [RcOp] {
         initial q = rem;
         while q < sorted.len && get_int(sorted, q, 0) < cur;
         q' = q + 1;
-        q
+        q'
       };
       drop_this = rem2 < sorted.len && get_int(sorted, rem2, -1) == cur;
       out' = if drop_this then out else out.push(ops[cur] else #outOfBounds -> #dup(-1));
       rem' = rem2;
-      out
+      out'
     }
   }
 }
@@ -293,7 +293,7 @@ pair_region_reuse(
     while k < node_order.len;
     nid = node_order[k] else #outOfBounds -> -1;
     acc' = pair_node(m, t, rid, st.post, nid, acc);
-    acc
+    acc'
   };
   // Removal happens after the scan, so post-op positions recorded above stay valid.
   srcs = fin.removed_post.keys();
@@ -303,7 +303,7 @@ pair_region_reuse(
     src = srcs[j] else #outOfBounds -> -1;
     idxs = fin.removed_post.get(src) else #notFound -> empty_i;
     post' = match post.get(src) { #notFound -> post, ops -> post.set(src, remove_indices(ops, idxs)) };
-    post
+    post'
   };
   ReuseOps(
     pool: fin.pool,
@@ -350,7 +350,7 @@ run_module_reuse_pairing(
         (regs.set(rid, plan with { entry_ops = out.entry_ops }), out)
       },
     };
-    (regs, st)
+    (regs', st')
   };
   (regs, fin.pre, fin.post)
 }

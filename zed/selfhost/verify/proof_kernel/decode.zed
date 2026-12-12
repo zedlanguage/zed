@@ -130,7 +130,7 @@ local read_chain_head(r: Reader, frames: [TermFrame]) -> #ok({ reader: Reader, f
                   initial acc = f0;
                   while i < sc.val;
                   acc' = acc.push(#readTerm);
-                  acc
+                  acc'
                 };
                 #ok(
                   {
@@ -169,7 +169,7 @@ local read_cases_head(r: Reader, frames: [TermFrame]) -> #ok({ reader: Reader, f
           while i < ac.val;
           // Push `#readTerm` before `#readCaseArmVal` so LIFO decodes value then proof.
           acc' = acc.push(#readTerm).push(#readCaseArmVal);
-          acc
+          acc'
         };
         #ok(
           {
@@ -317,7 +317,7 @@ local apply_term_build(frame: TermFrame, terms: [ProofTerm], arm_vals: [ProofVal
         v = vals[i] else #outOfBounds -> #bool(false);
         p = proofs[i] else #outOfBounds -> #assume(AssumeTerm(why: ""));
         acc' = acc.push(CaseArm(value: v, body: p));
-        acc
+        acc'
       };
       #ok(
         {

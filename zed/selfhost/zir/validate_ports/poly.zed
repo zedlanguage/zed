@@ -60,7 +60,7 @@ solver_assign_poly_slots(s: ParametricSolver, comp: [int]) -> (ParametricSolver,
     cur' = c2;
     vt' = v2;
     ps' = ps.push(SlotPair(params: p_slots, results: r_slots));
-    (cur, vt, ps)
+    (cur', vt', ps')
   };
   (s2, tbl2) = mark_scc_poly_values(s1, comp, cur_stamp, tbl);
   (s2, PolySlotAssign(violations: tbl2, slots: pairs))
@@ -94,7 +94,7 @@ local classify_list(
     cur' = c1;
     vt' = v1;
     out' = out.push(cls);
-    (cur, vt, out)
+    (cur', vt', out')
   }
 }
 
@@ -171,12 +171,12 @@ local mark_scc_poly_values(s: ParametricSolver, comp: [int], cur_stamp: int, vio
       initial c = cur;
       while ri < regs.len;
       c' = mark_region_poly(c, get_int(regs, ri, -1), cur_stamp);
-      c
+      c'
     };
     cur' = c1;
     // Capture parameters must never carry a state token, so a polymorphic one is a deferred violation.
     vt' = record_capture_viols(c1, cid, vt);
-    (cur, vt)
+    (cur', vt')
   }
 }
 
@@ -196,7 +196,7 @@ local mark_region_poly(s: ParametricSolver, rid: RegionId, cur_stamp: int) -> Pa
     initial cur = s;
     while pi < reg.params.len;
     cur' = mark_poly_val(cur, get_int(reg.params, pi, -1), cur_stamp);
-    cur
+    cur'
   };
   loop ni {
     initial cur = s1;
@@ -209,9 +209,9 @@ local mark_region_poly(s: ParametricSolver, rid: RegionId, cur_stamp: int) -> Pa
       initial c = cur;
       while oi < outs.len;
       c' = mark_poly_val(c, get_int(outs, oi, -1), cur_stamp);
-      c
+      c'
     };
-    cur
+    cur'
   }
 }
 
@@ -255,7 +255,7 @@ local record_capture_viols(s: ParametricSolver, cid: int, viols: PolyViolTable) 
       cap_pv = get_int(breg.params, info.call_param_count + k, -1);
       viol = PortViolation(region: lam_reg, node: lam_nid, value: cap_pv, reason: MSG_LAM_CAP);
       vt' = poly_viol_table_set_if_absent(vt, get_int(s.val_poly_slot, cap_pv, -1), viol);
-      vt
+      vt'
     }
   }
 }

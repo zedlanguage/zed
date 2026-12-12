@@ -45,7 +45,7 @@ fill_f64s(n: int, val: f64) -> [f64] = loop i {
   initial out: [f64] = [];
   while i < n;
   out' = out.push(val);
-  out
+  out'
 };
 
 /// Reads element [idx] of `f64` array [xs], returning [def] when out of bounds.
@@ -122,7 +122,7 @@ local trailing_zeros_pos(x: int) -> int = loop {
   while cur > 0 && bitAnd(cur, 1) == 0;
   cur' = shr(cur, 1);
   tz' = tz + 1;
-  tz
+  tz'
 };
 
 /// Canonicalizes any IEEE `f64` `NaN` to canonical quiet `NaN`.
@@ -207,7 +207,7 @@ neumaier_f64_tree_push(tree: NeumaierF64Tree, value: f64) -> NeumaierF64Tree {
     cur' = neumaier_combine(left, cur);
     bit' = bit * 2;
     final_h' = h + 1;
-    { cur:, m:, bit:, final_h: }
+    { cur: cur', m: m', bit: bit', final_h: final_h' }
   };
   if merged.final_h < 64 {
     next_sums = set_f64(tree.sums, merged.final_h, merged.cur.sum);
@@ -238,7 +238,7 @@ neumaier_f64_tree_finish_pair(tree: NeumaierF64Tree) -> OptNeumaierPair = if tre
     rem' = bitAnd(rem, rem - 1);
     left = NeumaierPair(sum: get_f64(tree.sums, h, 0.0), comp: get_f64(tree.comps, h, 0.0));
     acc' = neumaier_combine(left, acc);
-    acc
+    acc'
   };
   OptNeumaierPair(has_pair: true, pair: final_pair)
 };

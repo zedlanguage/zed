@@ -163,7 +163,7 @@ local check_regions_owned(m: ZirModule) -> #ok(BitSet) | #err(ZirError) {
         };
       },
     };
-    (owned, err)
+    (owned', err')
   };
   match err { #some(e) -> #err(e), #none -> #ok(owned) }
 }
@@ -239,7 +239,7 @@ local check_region_nodes(m: ZirModule, rid: RegionId, reg: Region, owned0: BitSe
       };
     },
   };
-  (owned, err)
+  (owned', err')
 };
 
 /// Checks that every handle in [vals] indexes `m.values`.

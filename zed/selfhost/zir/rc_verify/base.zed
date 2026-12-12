@@ -76,7 +76,7 @@ int_list_contains(xs: [int], x: int) -> bool = loop i {
   initial hit = false;
   while i < xs.len && !hit;
   hit' = get_int(xs, i, -1) == x;
-  hit
+  hit'
 };
 
 /// Returns the outer values moved into [rid] (Rust `VerifyExt::moved_outer_for`).

@@ -7,7 +7,6 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_num::Int;
 use zed_span::Span;
-use zed_syntax::ast::ExprId;
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ZirType};
 
 use crate::elab::block_elab::LoopBodyMode;
@@ -43,16 +42,28 @@ pub(crate) fn new_loop_lower_state(
     let (bare_fact, bare_slot) = match body_mode {
         LoopBodyMode::BareExpr { expr, site } => (
             ctx.expr_fact(expr),
-            matches!(site, BareEvalSite::PerStepPostCommit).then_some(plan.step_locals.len()),
+            matches!(
+                site,
+                BareEvalSite::PerStepInStep | BareEvalSite::PerStepStateOnly
+            )
+            .then_some(plan.step_locals.len()),
         ),
         LoopBodyMode::Record | LoopBodyMode::Empty => (EdgeFact::typed(ZirType::Unit), None),
     };
+    let sl_len = plan.step_locals.len();
+    let any_primed_in_cp = plan
+        .checkpoints
+        .checkpoints
+        .iter()
+        .any(|cp| cp.new_bindings.iter().any(|&b| (b as usize) >= sl_len));
+    let primed_buf_base = any_primed_in_cp.then_some(sl_len + usize::from(bare_slot.is_some()));
     let (gen_facts, local_facts, gen_state_fact, locals_state_fact) = build_loop_state_facts(
         ctx,
         &plan,
         skipped_atom,
         oob_atom,
         bare_slot.map(|_| &bare_fact),
+        primed_buf_base.is_some(),
     );
     let (track_frames, frame_bound) =
         resolve_frame_tracking(&plan, parsed.unbounded_self_frames, ext_demand);
@@ -86,6 +97,7 @@ pub(crate) fn new_loop_lower_state(
         body_mode,
         bare_fact,
         bare_slot,
+        primed_buf_base,
         gen_var_idx,
         step_local_idx,
         out_fact,
@@ -115,6 +127,7 @@ struct LoopStateSeed {
     body_mode: LoopBodyMode,
     bare_fact: EdgeFact,
     bare_slot: Option<usize>,
+    primed_buf_base: Option<usize>,
     gen_var_idx: FastHashMap<SymId, usize>,
     step_local_idx: FastHashMap<SymId, usize>,
     out_fact: EdgeFact,
@@ -143,6 +156,7 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
         LoopStage::StartPostCheckpoint
     };
     let sl_len = s.plan.step_locals.len();
+    let gv_len = s.plan.gen_vars.len();
     LoopLowerState {
         parent: s.parent,
         plan: s.plan,
@@ -150,6 +164,7 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
         body_mode: s.body_mode,
         bare_fact: s.bare_fact,
         bare_slot: s.bare_slot,
+        primed_buf_base: s.primed_buf_base,
         bare_scope_mark: None,
         step_bare_val: None,
         effect_idx: 0,
@@ -194,6 +209,7 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
         cur_frames_map: ValueId(0),
         cur_hist_state: ValueId(0),
         computed_locals: vec![false; sl_len],
+        computed_primed: vec![false; gv_len],
         old_gen_vals: Vec::new(),
         next_gen_vals: Vec::new(),
         next_gen_state: ValueId(0),
@@ -203,8 +219,9 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
         after_until: ValueId(0),
         step_fail_atom: ValueId(0),
         next_while_gamma: None,
-        pending_slots: Vec::new(),
-        pending_upd_idx: 0,
+        pending_items: Vec::new(),
+        in_level: None,
+        active_upd_idx: 0,
         level_breaks: Vec::new(),
         level_break_idx: 0,
         level_break_vals: Vec::new(),
@@ -469,19 +486,4 @@ fn build_neg_and_ring_buffers(
         emit_array_pack_or_unit(ctx, reg, &ring_elems, &st.hist_state_fact, st.span);
 }
 
-pub(crate) fn push_pre_while_step(
-    ctx: &mut ZirLowerer<'_>,
-    st: LoopLowerState,
-    cond_expr: ExprId,
-    work: &mut Vec<LowerStep>,
-    gen_state: &mut GenLowerState,
-) {
-    let resume_at = work.len();
-    gen_state.frames.push(GenLowerFrame {
-        resume_at,
-        kind: GenFrameKind::AfterLoopPreWhile(Box::new(st)),
-    });
-    work.push(LowerStep::PopNonTail);
-    ctx.non_tail_depth += 1;
-    work.push(LowerStep::EnterExpr(cond_expr));
-}
+pub(crate) use crate::elab::lower_gen_plan::push_pre_while_step;

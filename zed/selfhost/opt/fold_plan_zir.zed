@@ -202,7 +202,7 @@ module_fold_digest(folds: [ExtractedFold]) -> Digest {
     while i < folds.len;
     f = folds[i] else #outOfBounds -> def_f;
     h' = h.write_u32(f.slot).write_digest(f.digest);
-    h
+    h'
   };
   h_fin.finish
 }
@@ -393,12 +393,12 @@ extract_fold_plans(m: ZirModule, determinism: Determinism) -> [ExtractedFold]
             if res.has_fold {
               acc' = acc.push(res.fold);
             };
-            acc
+            acc'
           }
         },
         _ -> out,
       };
-      out
+      out'
     }
   },
 };

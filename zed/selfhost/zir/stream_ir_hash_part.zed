@@ -87,7 +87,7 @@ partition_from_init(init_digests: [Digest]) -> PartitionState {
     initial acc: [int] = [];
     while i < k;
     acc' = acc.push(i);
-    acc
+    acc'
   };
   order = sort_indices_by_digest(raw_order, init_digests);
   // Group contiguous runs with identical initial digests into canonical class IDs 0, 1, ...
@@ -121,7 +121,7 @@ partition_from_init(init_digests: [Digest]) -> PartitionState {
       } else {
         same' = false;
       };
-      (c, cf, pi, mem)
+      (c', cf', pi', mem')
     };
     cursor' = next_cur;
     cof' = cof1;
@@ -130,7 +130,7 @@ partition_from_init(init_digests: [Digest]) -> PartitionState {
     cinit' = cinit.push(d);
     inq' = inq.push(true);
     q' = min_heap_push(q, cid);
-    (cof, pic, classes, cinit, inq, q)
+    (cof', pic', classes', cinit', inq', q')
   };
   PartitionState(
     class_of: cof_fin,
@@ -165,7 +165,7 @@ local detach_touched(cls_b: [int], pos_in_class: [int], touched: [int]) -> ([int
     } else {
       cls' = rest;
     };
-    (cls, pic)
+    (cls', pic')
   }
 }
 
@@ -199,7 +199,7 @@ local enqueue_split_children(
         best_len' = clen;
         best' = cid;
       };
-      (best, best_len)
+      (best', best_len')
     };
     best_id
   };
@@ -213,7 +213,7 @@ local enqueue_split_children(
       inq' = set_bool(inq, cid, true);
       q' = min_heap_push(q, cid);
     };
-    (inq, q)
+    (inq', q')
   };
   part with { in_queue = inq2, queue = q2 }
 }
@@ -275,7 +275,7 @@ local split_class(part: PartitionState, b: int, touched_raw: [int], sig_val: [No
         } else {
           same' = false;
         };
-        (c, cf, pi, g)
+        (c', cf', pi', g')
       };
       cursor' = next_cur;
       first_grp' = false;
@@ -289,7 +289,7 @@ local split_class(part: PartitionState, b: int, touched_raw: [int], sig_val: [No
         inq' = inq.push(false);
         sids' = sids.push(target_cid);
       };
-      (cof, pic, cls, cin, inq, sids)
+      (cof', pic', cls', cin', inq', sids')
     };
     part_next = part with {
       class_of = cof2,
@@ -347,7 +347,7 @@ local collect_splitter_sigs(
       se' = if is_new { set_int(se, v, ep) } else { se };
       sv' = set_node_sig(sv, v, nsig);
       tn' = if is_new { tn.push(v) } else { tn };
-      (se, sv, tn)
+      (se', sv', tn')
     };
     // Incoming neighbors w of u: increment outgoing-to-splitter slot counter.
     ins = in_adj[u] else #outOfBounds -> def_in;
@@ -360,7 +360,7 @@ local collect_splitter_sigs(
     sep' = sep3;
     sval' = sval3;
     tnodes' = tn3;
-    (sep, sval, tnodes)
+    (sep', sval', tnodes')
   }
 }
 
@@ -414,7 +414,7 @@ partition_refine(part0: PartitionState, in_adj: [SccInEdges], out_adj: [[SccOutE
             bks_p = set_int_list(bks, bidx, empty_ints());
             bks' = set_int_list(bks_p, bidx, cur_b.push(x));
           };
-          (ce, cb, ids, bks)
+          (ce', cb', ids', bks')
         };
         sorted_ids = sort_ints(tids);
         // Split each touched class in strictly ascending class ID order.
@@ -425,7 +425,7 @@ partition_refine(part0: PartitionState, in_adj: [SccInEdges], out_adj: [[SccOutE
           bidx = get_int(cbidx1, b, 0);
           members = tbuckets[bidx] else #outOfBounds -> empty_ints();
           pt' = split_class(pt, b, members, sval1);
-          pt
+          pt'
         };
         part' = part_after;
         sig_ep' = sep1;
@@ -435,6 +435,6 @@ partition_refine(part0: PartitionState, in_adj: [SccInEdges], out_adj: [[SccOutE
         ep' = ep_next;
       },
     };
-    part
+    part'
   }
 }

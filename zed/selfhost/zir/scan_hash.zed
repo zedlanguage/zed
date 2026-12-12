@@ -118,7 +118,7 @@ local write_slot(h: Hasher, slot: ScanCombineSlot) -> Hasher {
     initial state = write_identity_iter(atom, slot.identity).write_u64(slot.depends_on_slots.len);
     while i < slot.depends_on_slots.len;
     state' = state.write_u32(slot.depends_on_slots[i] else #outOfBounds -> 0);
-    state
+    state'
   }
 }
 
@@ -136,7 +136,7 @@ local write_associative_combiner(h: Hasher, comb: AssociativeCombiner) -> Hasher
     initial state = h.write_u8(2).write_u64(xs.len);
     while i < xs.len;
     state' = match xs[i] { #outOfBounds -> state, slot -> write_slot(state, slot) };
-    state
+    state'
   },
 };
 
@@ -183,7 +183,7 @@ compute_scan_lowered_digest(
     initial state = h.write_u64(phases.len);
     while i < phases.len;
     state' = state.write_u8(blelloch_phase_tag(phases[i] else #outOfBounds -> #lift));
-    state
+    state'
   };
   (lift, combine, project, driver) = funcs;
   ph

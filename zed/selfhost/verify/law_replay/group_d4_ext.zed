@@ -84,7 +84,7 @@ local replay_sort_bijection_cancel(m: ZirModule, idx: ReplayIndex, b: ReplayBatc
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (_, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) then sort_bijection_cancel_one(st, idx, nid) else st;
-    st
+    st'
   }
 }
 
@@ -159,7 +159,7 @@ local replay_inverse_reindex_cancel(m: ZirModule, idx: ReplayIndex, b: ReplayBat
     st' = if replay_batch_can_fire_one(st.batch, n2) { inverse_reindex_cancel_one(st, idx, rid, n2) } else {
       st
     };
-    st
+    st'
   }
 }
 
@@ -244,7 +244,7 @@ replay_order_reversal_dual_fold_impl(
     st' = if replay_batch_can_fire_one(st.batch, nid) { try_dual_fold_one(st, idx, ctx, rid, nid) } else {
       st
     };
-    st
+    st'
   }
 }
 

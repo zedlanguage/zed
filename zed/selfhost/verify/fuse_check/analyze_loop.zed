@@ -125,8 +125,8 @@ find_sole_theta_in_region(m: ZirModule, reg: Region) -> #some(SoleTheta) | #none
     };
     {
       .ok = ok;
-      .nid = found_nid;
-      .body = found_body;
+      .nid = found_nid';
+      .body = found_body';
     }
   };
   if res.ok && res.nid >= 0 { #some(SoleTheta(theta_nid: res.nid, body: res.body)) } else { #none }

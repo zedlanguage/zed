@@ -302,42 +302,17 @@ pop_and_finalize_loop_frame(p: Parser) -> Parser = if !is_dot_assign(
   (rest, frame) -> finalize_loop_frame(p with { loop_frames = rest }, frame),
 };
 
-/// Reports each pending `.x'` update whose name has an `initial` in [frame].
+/// Finalizes a popped loop frame (top-level `.x' = ...;` is valid with or without `initial x`).
 ///
-/// Mirrors `Parser::finalize_loop_frame`. Updates are checked in the order they were queued; the error's fix
-/// points at the start of the `initial` name. Errors share one cursor position, so `push_error` keeps only
-/// the first of them, as in Rust.
+/// Mirrors `Parser::finalize_loop_frame`.
 ///
 /// ## Params
 /// - [p]: Parser state.
-/// - [frame]: The popped frame.
+/// - [_frame]: The popped frame.
 ///
 /// ## Returns
-/// The parser with the errors recorded.
-finalize_loop_frame(p: Parser, frame: LoopFrame) -> Parser {
-  pending = frame.pending_primed_dots;
-  // One lookup per pending update.
-  loop i {
-    initial .q: Parser = p;
-    while i < pending.len;
-    q' = match pending[i] else #outOfBounds -> #none {
-      #none -> q,
-      (base_sym, dot_span, full_span) -> match frame.inits.get(base_sym.raw) else #notFound -> #none {
-        #none -> q,
-        init_sp -> {
-          name = match interner_resolve(q.interner, base_sym) { #none -> "_", text -> text };
-          init_name_start = span_new(init_sp.file, init_sp.start, init_sp.start);
-          push_error(
-            q,
-            #dotOnStateUpdate(
-              SyntaxErrorDotOnStateUpdate(dot_span:, name:, init_name_start:, span: full_span),
-            ),
-          )
-        },
-      },
-    };
-  }.q
-}
+/// The unchanged parser state.
+finalize_loop_frame(p: Parser, _frame: LoopFrame) -> Parser = p;
 
 /// Records the first `initial` of [sym] in the innermost loop frame.
 ///

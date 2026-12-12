@@ -28,7 +28,7 @@ theta_eval_input_for_plan(plan: ThetaLoopPlan, bound: int) -> ThetaEvalInput {
       v -> match v.ty { #int -> #int(0), #bool -> #bool(false), #array(_) -> #intArray([]), _ -> #unit },
     };
     acc' = acc.push(value);
-    acc
+    acc'
   };
   ThetaEvalInput(
     init_gen_vars: init,
@@ -77,7 +77,7 @@ run_checkpoint_barriers(plan: ThetaLoopPlan, input: ThetaEvalInput, step: int, g
     initial acc: [ThetaVal] = [];
     while i < plan.step_locals.len;
     acc' = acc.push(#skippedByBreak);
-    acc
+    acc'
   };
   loop i {
     initial vals = skipped;
@@ -91,7 +91,7 @@ run_checkpoint_barriers(plan: ThetaLoopPlan, input: ThetaEvalInput, step: int, g
           while j < cp.new_step_locals.len;
           idx = cp.new_step_locals[j] else #outOfBounds -> -1;
           buf' = buf.set(idx, eval_step_local_ref(plan, idx, step, gen)) else #outOfBounds -> [];
-          buf
+          buf'
         };
         // A break at this level sees the locals evaluated at this barrier.
         hit = loop j {
@@ -101,14 +101,14 @@ run_checkpoint_barriers(plan: ThetaLoopPlan, input: ThetaEvalInput, step: int, g
             #outOfBounds -> false,
             b -> b.step == step && b.level == cp.level,
           };
-          found
+          found'
         };
         (updated, if hit then cp.level else -1)
       },
     };
     vals' = next;
     level' = stop;
-    (vals, level)
+    (vals', level')
   }
 }
 
@@ -138,7 +138,7 @@ eval_next_gen_vars_ref(plan: ThetaLoopPlan, step: int, gen: [ThetaVal]) -> [Thet
     },
   };
   out' = out.push(v);
-  out
+  out'
 };
 
 /// Computes the shared frame retention limit.
@@ -153,7 +153,7 @@ effective_retention_cap(plan: ThetaLoopPlan) -> int = loop i {
   while i < plan.gen_vars.len && cap >= 0;
   k = match plan.gen_vars[i] { #outOfBounds -> #some(0), gv -> theta_retention_frames(gv.retention) };
   cap' = match k { #none -> -1, #some(n) -> max(cap, n) };
-  cap
+  cap'
 };
 
 /// Appends a retained snapshot and trims the oldest frame when the window is full.

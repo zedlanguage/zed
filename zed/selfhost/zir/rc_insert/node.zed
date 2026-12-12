@@ -274,7 +274,7 @@ local emit_used_value_ops(
       s,
     );
     post_acc' = if drop_after then post_acc.push(#drop(vid)) else post_acc;
-    (pre_acc, post_acc, s)
+    (pre_acc', post_acc', s')
   }
 }
 

@@ -168,7 +168,7 @@ local verify_region_flags(c: VerifyCtx) -> ShareCheck = verify_check_of(
     if got != expected {
       err' = #some(#regionParallelMismatch(RegionParallelErr(region: rid, expected:, got:)));
     };
-    err
+    err'
   },
 );
 
@@ -193,7 +193,7 @@ local verify_roots(c: VerifyCtx) -> ShareCheck {
     v = get_int(values, i, -1);
     rid = match c.m.values[v] { #outOfBounds -> 0, d -> d.region };
     err' = verify_err_of(verify_require_shared(c, rid, #none, v, "explicit shared_values root"));
-    err
+    err'
   };
   e2 = loop fid {
     initial err = e1;
@@ -204,7 +204,7 @@ local verify_roots(c: VerifyCtx) -> ShareCheck {
         f -> verify_err_of(verify_region_boundary_shared(c, f.body, "parallel entrypoint function")),
       };
     };
-    err
+    err'
   };
   e3 = loop i {
     initial err = e2;
@@ -212,14 +212,14 @@ local verify_roots(c: VerifyCtx) -> ShareCheck {
     err' = verify_err_of(
       verify_region_boundary_shared(c, get_int(regions, i, -1), "parallel_regions boundary"),
     );
-    err
+    err'
   };
   verify_check_of(
     loop i {
       initial err = e3;
       while i < nodes.len && match err { #none -> true, #some(_) -> false };
       err' = verify_err_of(verify_parallel_node(c, get_int(nodes, i, -1)));
-      err
+      err'
     },
   )
 }
@@ -271,7 +271,7 @@ local require_all_shared(
     initial err: #none | #some(ShareError) = #none;
     while i < vals.len && match err { #none -> true, #some(_) -> false };
     err' = verify_err_of(verify_require_shared(c, rid, nid, get_int(vals, i, -1), reason));
-    err
+    err'
   },
 );
 
@@ -329,7 +329,7 @@ local verify_all_nodes(c: VerifyCtx) -> ShareCheck {
           }
         },
       };
-      err
+      err'
     },
   )
 }
@@ -352,7 +352,7 @@ local verify_region_results(c: VerifyCtx) -> ShareCheck = verify_check_of(
       #outOfBounds -> #none,
       reg -> verify_err_of(verify_outer_refs(c, rid, #none, reg.results)),
     };
-    err
+    err'
   },
 );
 
@@ -379,7 +379,7 @@ local verify_outer_refs(
     initial err: #none | #some(ShareError) = #none;
     while i < vals.len && match err { #none -> true, #some(_) -> false };
     err' = verify_err_of(verify_outer_ref(c, rid, nid, get_int(vals, i, -1)));
-    err
+    err'
   },
 );
 

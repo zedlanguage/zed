@@ -240,7 +240,7 @@ child_regions_of_node(m: ZirModule, n: Node) -> [int] = match n.kind {
       while i < arm_list.len;
       a = arm_list[i] else #outOfBounds -> ElseArm(atom: SymId(raw: 0), handler: -1);
       acc' = acc.push(a.handler);
-      acc
+      acc'
     };
     match def_arm { #some(dr) -> with_arms.push(dr), #none -> with_arms }
   },

@@ -791,10 +791,15 @@ f() = {
             .find(|s| s.name == inner_sym)
             .is_some_and(|s| !s.key_only && !s.parallel_fam_eligible)
     );
-    assert!(has_code(
-        &check_src(
+    assert!(
+        !check_src(
             "f() = loop t { initial .p = 0; while t < 2; p' = p + 1; inner = loop s { initial .y = p'; while s < 1; y' = y + 1; }; };"
-        ),
+        )
+        .typed
+        .has_errors()
+    );
+    assert!(has_code(
+        &check_src("f() = loop t { initial .p = 0; while p' < 2; p' = p + 1; };"),
         E_GEN_PRIMED_READ
     ));
     assert!(has_code(

@@ -175,7 +175,7 @@ plan_region_exit(ctx: RegionPlanCtx, step: RegionStep, results: [ValueId], sc: R
     borrowed = is_borrowed_in_region(ctx, step.rid, vid, step.param_modes);
     dups = if borrowed then needed else if needed > 0 then needed - 1 else 0;
     (ops', s') = if dups > 0 then (push_dups(ops, vid, dups), scratch_mark_duped(s, vid)) else (ops, s);
-    (ops, s)
+    (ops', s')
   }
 }
 
@@ -192,7 +192,7 @@ local plan_region_nodes(
   initial res: BuffersResult = #ok(bufs);
   while i < order.len && buffers_ok(res);
   res' = match res { #err(e) -> #err(e), #ok(b) -> plan_single_node(ctx, step, get_int(order, i, -1), i, b) };
-  res
+  res'
 };
 
 /// Plans region [rid]: entry ops, the ops of every node in liveness order, and exit ops (Rust

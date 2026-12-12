@@ -134,7 +134,7 @@ local push_n_val_reads(frames: [ValFrame], n: int) -> [ValFrame] = loop i {
   initial acc = frames;
   while i < n;
   acc' = acc.push(#read);
-  acc
+  acc'
 };
 
 /// Pops the trailing [n] elements from [stack] returning `(prefix, popped)`.

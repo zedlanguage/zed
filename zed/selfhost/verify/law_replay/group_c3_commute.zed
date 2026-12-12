@@ -146,7 +146,7 @@ local replay_const_gamma_elim(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) ->
       #some(n) -> match n.kind { #gamma(branches) -> acc.push((n.region, nid, branches)), _ -> acc },
       #none -> acc,
     };
-    acc
+    acc'
   };
   loop i {
     initial st = BatchModOut(batch: b, module: m);
@@ -167,14 +167,14 @@ local replay_const_gamma_elim(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) ->
             ov = outputs[j] else #outOfBounds -> -1;
             nv = inl.results[j] else #outOfBounds -> -1;
             bb' = replay_batch_substitute(bb, ov, nv);
-            bb
+            bb'
           };
           b2 = replay_batch_mark_covered(replay_batch_mark_dead(b1, nid), nid);
           BatchModOut(batch: b2, module: inl.module)
         },
       }
     } else { st };
-    st
+    st'
   }
 }
 
@@ -201,7 +201,7 @@ local replay_strict_context_commute(m: ZirModule, idx: ReplayIndex, b: ReplayBat
         #none -> st,
       }
     } else { st };
-    st
+    st'
   }
 }
 
@@ -223,7 +223,7 @@ local extra_operands_ok(m: ZirModule, idx: ReplayIndex, e_in: [int], g_pos: int)
     const_or_param = !(replay_index_const_of(idx, m, v) is #none) || replay_index_producer(idx, v) is #none;
     ok' = const_or_param && value_non_atom_pure(m, idx, v);
   };
-  ok
+  ok'
 };
 
 /// Returns `true` iff every branch region in [brs] exists and yields exactly one result.
@@ -239,7 +239,7 @@ local all_branches_single_result(m: ZirModule, brs: [int]) -> bool = loop i {
   while i < brs.len && ok;
   br = brs[i] else #outOfBounds -> -1;
   ok' = match region_opt(m, br) { #some(r) -> r.results.len == 1, #none -> false };
-  ok
+  ok'
 };
 
 /// Attempts to push one strict pure primitive [e_nid] into its single-use 2-branch `Gamma` operand.
@@ -322,7 +322,7 @@ local commute_with_gamma(
       while i < gm.brs.len;
       br = gm.brs[i] else #outOfBounds -> -1;
       cur' = clone_branch_with_prim(cur, idx, br, spec);
-      cur
+      cur'
     };
     em = replay_batch_emit_node(
       st1.batch,
@@ -372,7 +372,7 @@ local clone_branch_with_prim(
     v = spec.e_in[i] else #outOfBounds -> -1;
     arg = if i == spec.g_pos then br_val else replay_batch_resolve(cl.batch, v);
     acc' = acc.push(arg);
-    acc
+    acc'
   };
   em = replay_batch_emit_prim(
     cl.batch,
@@ -437,7 +437,7 @@ local find_single_use_gamma_input(
   (next_res, next_stop) = step;
   res' = next_res;
   stop' = next_stop;
-  res
+  res'
 };
 
 /// Returns `true` iff at least one branch in [brs] returns a statically known constant value.
@@ -465,5 +465,5 @@ local any_branch_returns_const(m: ZirModule, idx: ReplayIndex, brs: [int]) -> bo
   if is_c {
     hit' = true;
   };
-  hit
+  hit'
 };

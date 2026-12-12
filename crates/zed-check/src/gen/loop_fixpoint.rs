@@ -348,6 +348,10 @@ fn bind_carrier_defs(env: &mut TypeEnv, state: &LoopBodyState, gv: SymId, ty: Ty
             env.bind_scope_sym(gv, def_id);
         }
     }
+    if let Some(&(psym, pdef)) = state.primed_defs.get(&gv) {
+        env.set_def_type(pdef, ty);
+        env.bind_scope_sym(psym, pdef);
+    }
 }
 
 /// Fallback full-body widening check used after the committed body pass.

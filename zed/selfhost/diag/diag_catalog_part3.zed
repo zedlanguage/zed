@@ -52,11 +52,11 @@ local rules_part3_c1() -> [RuleExplain] = [
     "E_DOT_ON_STATE_UPDATE",
     "Leading `.` on a next-state update (`x'`) or frame boundary",
     #error,
-    "Exposure of a loop-carried variable is declared on `initial .x = ...;`, not on nested or `in"
-      ++ "itial`-backed next-state updates `.x' = ...;` or `::frames[-k]` boundaries.",
+    "Exposure of a loop-carried variable is declared at loop top level (`initial .x = ...;` or `."
+      ++ "x' = ...;`), not on nested/non-loop `.x' = ...;` updates or `::frames[-k]` boundaries.",
     "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md \u{00a7}1.2",
-    "loop i { initial x = 0; while i < 4; .x' = x + 1; }",
-    "loop i { initial .x = 0; while i < 4; x' = x + 1; }",
+    "loop i { initial x = 0; while i < 4; if i > 0 { .x' = x + 1; }; }",
+    "loop i { initial .x = 0; while i < 4; if i > 0 { x' = x + 1; }; }",
     #behaviorPreserving,
   ),
 ];

@@ -108,7 +108,7 @@ local seed_params(
       #borrowed -> verify_state_set_borrowed(s, param),
     }
   };
-  s
+  s'
 };
 
 /// Seeds the ownership state on entry to [rid] (Rust `seed_region_entry_state`).
@@ -138,7 +138,7 @@ local seed_region_entry_state(
     while i < moved.len;
     ov = get_int(moved, i, -1);
     s' = if value_needs_rc(ctx.m, ov) then verify_state_give_owned(s, ov) else s;
-    s
+    s'
   };
   // Every other live outer value is only borrowed inside the region.
   outer = indep_outer_live_in(ctx.indep_live, rid);
@@ -148,7 +148,7 @@ local seed_region_entry_state(
     ov = get_int(outer, i, -1);
     keep = live_rc_on_entry(ctx, rid, ov) && !verify_ext_is_moved_outer_in(ctx.ext, rid, ov);
     s' = if keep then verify_state_set_borrowed(s, ov) else s;
-    s
+    s'
   };
   // A handler region starts with each outer shell holding the slots the body did not take.
   match verify_ext_handler_shells(ctx.ext, rid) {
@@ -162,7 +162,7 @@ local seed_region_entry_state(
           #notFound -> s,
           sh -> verify_state_set_residual(s, sh.agg, shell_remaining(sh)),
         };
-        s
+        s'
       }
     },
   }
@@ -199,7 +199,7 @@ local consume_results(
       #ok(verify_state_take_owned(s, rv))
     },
   };
-  res
+  res'
 };
 
 /// Returns the residual mask [vid] must hold at the exit of [rid], or `-1` for none.
@@ -249,7 +249,7 @@ local verify_region_exit(ctx: VerifyCtx, rid: RegionId, results: [ValueId], st: 
           != expected_exit_mask(ctx, rid, vid) {
           #err(dis_err(rid, #none, vid, "unreleased or inconsistent residual shell at region exit"))
         } else { res };
-        res
+        res'
       };
       match checked { #err(e) -> #err(e), #ok(s) -> #ok(verify_state_reset(s)) }
     },
@@ -291,7 +291,7 @@ local verify_region_body(
         #some(nops) -> verify_node_step(ctx, rid, nid, nops, moved_child_uses, s, seen),
       },
     };
-    res
+    res'
   }
 }
 

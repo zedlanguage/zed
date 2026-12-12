@@ -125,7 +125,7 @@ local qf_pow2_f64(exp: int) -> f64 = loop {
   fac = if k >= 16 then 65536.0 else if k <= -16 then 0.0000152587890625 else if k > 0 then 2.0 else 0.5;
   k' = k + dk;
   v' = v * fac;
-  v
+  v'
 };
 
 /// Converts signed exact integer [n] into `f64` via iterative binary expansion.
@@ -139,7 +139,7 @@ local qf_int_to_f64(n: int) -> f64 {
     acc' = if cur mod 2 != 0 then acc + p else acc;
     p' = p * 2.0;
     cur' = cur div 2;
-    acc
+    acc'
   };
   if neg then -v else v
 }
@@ -159,7 +159,7 @@ local qf_round_ties_even(u: f64, max_q: int) -> int {
     } else {
       hi' = mid - 1;
     };
-    lo
+    lo'
   };
   frac = u - qf_int_to_f64(fl);
   if frac > 0.5 || frac == 0.5 && fl mod 2 == 1 then fl + 1 else fl
@@ -173,7 +173,7 @@ qf_pack_i1(vals: [int]) -> int | QfError {
       while i < vals.len;
       b = if qf_get_i(vals, i, 0) > 0 then 1 else 0;
       word' = bitOr(word, shl(b, i));
-      word
+      word'
     }
   }
 }
@@ -185,7 +185,7 @@ qf_unpack_i1(word: int, width: int) -> [int] | QfError {
       initial out: [int] = [];
       while i < width;
       out' = out.push(if bitAnd(shr(word, i), 1) == 1 then 1 else -1);
-      out
+      out'
     }
   }
 }
@@ -199,7 +199,7 @@ qf_i1_xnor_popcnt_dot(a_word: int, b_word: int, width: int) -> int | QfError {
       initial acc = 0;
       while i < width;
       acc' = acc + bitAnd(shr(xnor_bits, i), 1);
-      acc
+      acc'
     };
     2 * ones - width
   }

@@ -352,7 +352,7 @@ stage_use_counts(plan: StreamPlan) -> [int] {
     (in0, in1) = stage_inputs(st.kind);
     c_a = if in0 >= 0 && in0 < n { set_int(counts, in0, get_int(counts, in0, 0) + 1) } else { counts };
     counts' = if in1 >= 0 && in1 < n { set_int(c_a, in1, get_int(c_a, in1, 0) + 1) } else { c_a };
-    counts
+    counts'
   };
   // Pass 2: count references from plan outputs.
   loop i {
@@ -360,6 +360,6 @@ stage_use_counts(plan: StreamPlan) -> [int] {
     while i < plan.outputs.len;
     oid = get_int(plan.outputs, i, -1);
     counts' = if oid >= 0 && oid < n { set_int(counts, oid, get_int(counts, oid, 0) + 1) } else { counts };
-    counts
+    counts'
   }
 }

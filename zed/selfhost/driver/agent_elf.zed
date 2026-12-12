@@ -113,7 +113,7 @@ local read_cstr(bytes: [int], tab_lo: int, tab_hi: int, off: int) -> Utf8String 
         b = raw_bs[i] else #outOfBounds -> 0;
         ch = if b >= 0 && b <= 127 then from_codepoint(b) else "?";
         acc' = acc ++ ch;
-        acc
+        acc'
       }
     }
   }
@@ -138,7 +138,7 @@ local parse_section_headers(bytes: [int], shoff: int, shentsize: int, shnum: int
         entsize: le_u64(bytes, base + 56),
       );
       out' = out.push(hdr);
-      out
+      out'
     };
     #ok(hdrs)
   }

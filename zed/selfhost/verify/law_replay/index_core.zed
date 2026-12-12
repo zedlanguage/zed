@@ -182,12 +182,12 @@ local index_keypaths(val_len: int, keypaths: [ValueKeyPath], counts: [int]) = lo
     while j < kp.keypath.steps.len;
     st = kp.keypath.steps[j] else #outOfBounds -> #rank(0);
     acc' = match key_step_dynamic_value(st) { #some(dep) -> inc_use(acc, dep), #none -> acc };
-    acc
+    acc'
   };
   ucs' = uc2;
   {
     .by_val = by_val;
-    .counts = ucs;
+    .counts = ucs';
   }
 };
 
@@ -244,7 +244,7 @@ local scan_region_uses(m: ZirModule) = loop rid {
       while k < kids.len;
       cr = kids[k] else #outOfBounds -> -1;
       pp' = if cr >= 0 && cr < pp.len then set_int(pp, cr, rid) else pp;
-      pp
+      pp'
     };
     if !(n.kind is #returnNode) {
       u1 = match n.kind {
@@ -258,7 +258,7 @@ local scan_region_uses(m: ZirModule) = loop rid {
         initial uu = u1;
         while k < ins.len;
         uu' = inc_use(uu, ins[k] else #outOfBounds -> -1);
-        uu
+        uu'
       };
     };
     {
@@ -270,7 +270,7 @@ local scan_region_uses(m: ZirModule) = loop rid {
     initial uu = nst.u0;
     while k < reg.results.len;
     uu' = inc_use(uu, reg.results[k] else #outOfBounds -> -1);
-    uu
+    uu'
   };
   rp' = nst.p0;
   {
@@ -298,7 +298,7 @@ replay_index_build_raw(m: ZirModule) -> ReplayIndex {
     while i < m.remaps.len;
     info = m.remaps[i] else #outOfBounds -> default_remap_info();
     tbl' = if info.node >= 0 && info.node < tbl.len then set_int(tbl, info.node, i) else tbl;
-    tbl
+    tbl'
   };
   ReplayIndex(
     value_producer: prod_st.vp,

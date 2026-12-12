@@ -712,16 +712,25 @@ fn f08_break_checkpoint_acyclicity_and_primed_closure_fail_closed() {
         })
         .acyclic
     );
-    let _ = assert_has_code(
+    // Reading `x'` in a `break;` guard is legal (DAG-scheduled after `x' = ...` with atomic
+    // rollback on break), while intra-step cycles between primed updates and step-locals
+    // fail closed with `E_GEN_BREAK_CHECKPOINT_CYCLE`.
+    let _ = assert_ok(
         "f() = loop t { initial .x = 0; while t < 5; x' = x + 1; if x' > 3 { break; }; };\n",
-        E_GEN_BREAK_CHECKPOINT_CYCLE,
     );
-    let _ = assert_has_code(
+    let _ = assert_ok(
         "f() = loop t { initial .x = 0; while t < 5; x' = x + 1; stop = x' > 3; if stop { break; }; };\n",
+    );
+    let _ = assert_has_code(
+        "f() = loop t { initial .a = 0; initial .b = 0; while t < 5; a' = b' + 1; b' = a' + 1; };\n",
         E_GEN_BREAK_CHECKPOINT_CYCLE,
     );
     let _ = assert_has_code(
-        "f() = for i in 0..<5 { initial .s = 0; s' = s + i; if s' > 3 { break; }; };\n",
+        "f() = loop t { initial .a = 0; while t < 5; y = a' + 1; a' = y + 1; };\n",
+        E_GEN_BREAK_CHECKPOINT_CYCLE,
+    );
+    let _ = assert_has_code(
+        "f() = loop t { initial .a = 0; while t < 5; a' = a' + 1; };\n",
         E_GEN_BREAK_CHECKPOINT_CYCLE,
     );
     let _ = assert_ok(

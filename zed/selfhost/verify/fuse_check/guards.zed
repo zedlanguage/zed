@@ -230,7 +230,7 @@ is_node_directly_impure(m: ZirModule, nid: int) -> bool = if nid < 0 || nid >= m
           bad' = true;
         };
       };
-      bad
+      bad'
     }
   }
 };
@@ -256,7 +256,7 @@ local scan_region_impure(m: ZirModule, rid: int, rest: [int]) -> ImpureScan {
     } else {
       stk' = concat_ints(stk, collect_child_regions(m, cnid));
     };
-    ImpureScan(stk:, imp:)
+    ImpureScan(stk: stk', imp: imp')
   }
 }
 
@@ -293,7 +293,7 @@ first_impure_node(m: ZirModule, root_nid: int) -> #some(int) | #none = if is_nod
         };
       },
     };
-    found
+    found'
   };
   if res >= 0 then #some(res) else #none
 };

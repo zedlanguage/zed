@@ -83,7 +83,7 @@ replay_discard_identity_fusion(m: ZirModule, idx: ReplayIndex, b: ReplayBatch) -
     cand = cands[i] else #outOfBounds -> (-1, -1);
     (rid, nid) = cand;
     st' = if replay_batch_can_fire_one(st.batch, nid) then discard_identity_one(st, idx, rid, nid) else st;
-    st
+    st'
   }
 }
 
@@ -327,7 +327,7 @@ local emit_conj_pred_lambda(
     initial fs: [EdgeFact] = [];
     while i < arity;
     fs' = fs.push(edge_fact_unknown());
-    fs
+    fs'
   };
   cr = replay_batch_create_region(b, m, #lambda, arg_facts ++ [fact_at(m, p_cap), fact_at(m, q_cap)]);
   args = cr.params.slice(0, arity);
@@ -356,7 +356,7 @@ local emit_conj_pred_lambda(
     initial ts: [ZirType] = [];
     while i < arity;
     ts' = ts.push(#unknown);
-    ts
+    ts'
   };
   replay_batch_emit_lambda(conj.batch, m2, site, cr.rid, [p_cap, q_cap], param_tys, [#bool])
 }

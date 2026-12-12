@@ -63,7 +63,7 @@ farkas_cert_eq(a: FarkasCert, b: FarkasCert) -> bool = if a.steps.len != b.steps
     if !farkas_step_eq(sa, sb) {
       ok' = false;
     };
-    ok
+    ok'
   }
 };
 
@@ -147,7 +147,7 @@ local proof_branch_eq(a: ProofTerm, b: ProofTerm, stack: [TermPair]) -> TermEqSt
         s1 = c1.steps[i] else #outOfBounds -> #assume(AssumeTerm(why: ""));
         s2 = c2.steps[i] else #outOfBounds -> #assume(AssumeTerm(why: ""));
         acc' = acc.push(TermPair(left: s1, right: s2));
-        acc
+        acc'
       };
       TermEqStep(ok: true, stack: next)
     },
@@ -168,7 +168,7 @@ local proof_branch_eq(a: ProofTerm, b: ProofTerm, stack: [TermPair]) -> TermEqSt
         } else {
           acc' = acc.push(TermPair(left: a1.body, right: a2.body));
         };
-        TermEqStep(ok:, stack: acc)
+        TermEqStep(ok: ok', stack: acc')
       }
     },
     _ -> TermEqStep(ok: false, stack:),
@@ -217,5 +217,5 @@ term_eq(a: ProofTerm, b: ProofTerm) -> bool = loop {
       },
     },
   };
-  eq
+  eq'
 };

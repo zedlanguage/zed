@@ -361,7 +361,7 @@ local verify_branch_restitutions(
         _ -> res,
       },
     };
-    res
+    res'
   }
 }
 
@@ -415,13 +415,13 @@ verify_gamma_restitutions_ext(
               #ok((x, idxs)) -> verify_branch_restitutions(m, plan, liveness, outcomes, site, x, idxs),
               e -> e,
             };
-            acc
+            acc'
           }
         },
         _ -> res,
       },
     };
-    res
+    res'
   };
   match fin { #err(e) -> #err(e), #ok((x, _)) -> #ok(x) }
 }

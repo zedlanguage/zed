@@ -67,7 +67,7 @@ check_no_uncaptured_lambda_refs(m: ZirModule, liveness: ModuleLiveness) -> RcChe
       _ -> res,
     },
   };
-  res
+  res'
 };
 
 /// Checks target match, uniqueness, non-aliasing, RC-tracked output, and layout compatibility for a
@@ -343,5 +343,5 @@ apply_ops(
   // Only an accepted `TryReuse` marks the list; a failure ends the loop anyway.
   saw_reuse' = saw_reuse
     || match ops[i] { #outOfBounds -> false, op -> match op { #tryReuse(_) -> true, _ -> false } };
-  res
+  res'
 };

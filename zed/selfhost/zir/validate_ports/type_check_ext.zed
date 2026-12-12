@@ -153,9 +153,9 @@ solver_check_non_token_origins(s: ParametricSolver) -> #ok | #err(ZirError) {
         vdef = s.m.values[ov] else #outOfBounds -> default_value_def();
         e' = #some(port_err(vdef.region, nid, ov, MSG_STATE_ORIGIN));
       };
-      e
+      e'
     };
-    err
+    err'
   };
   match e1 {
     #some(e) -> #err(e),
@@ -175,7 +175,7 @@ solver_check_non_token_origins(s: ParametricSolver) -> #ok | #err(ZirError) {
             err' = #some(port_err(rid, nid, p0, MSG_STATE_ORIGIN));
           };
         };
-        err
+        err'
       };
       match e2 { #some(e) -> #err(e), #none -> #ok }
     },
@@ -220,11 +220,11 @@ solver_scc_has_internal_call(s: ParametricSolver, scc_idx: int, comp: [int]) -> 
           },
           _ -> false,
         };
-        h2
+        h2'
       };
-      h1
+      h1'
     };
-    hit
+    hit'
   }
 }
 
@@ -257,7 +257,7 @@ solver_store_scc_summaries(
       cid,
       CallableSummary(param_slots: pair.params, result_slots: pair.results, root_minted_ports:),
     );
-    mp
+    mp'
   };
   s with { scc_poly_violations = s.scc_poly_violations.set(scc_idx, assign.violations), summaries = sums }
 }
@@ -282,7 +282,7 @@ local callable_body_has_state(s: ParametricSolver, cid: int) -> bool {
     v = get_int(breg.params, i, -1);
     hit' = get_bool(s.state, v, false)
       || match zir_edge_fact(s.m, v) { #some(f) -> type_has_state(f.ty), #none -> false };
-    hit
+    hit'
   };
   if p_hit { true } else {
     loop i {
@@ -291,7 +291,7 @@ local callable_body_has_state(s: ParametricSolver, cid: int) -> bool {
       v = get_int(breg.results, i, -1);
       hit' = get_bool(s.state, v, false)
         || match zir_edge_fact(s.m, v) { #some(f) -> type_has_state(f.ty), #none -> false };
-      hit
+      hit'
     }
   }
 }

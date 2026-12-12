@@ -112,7 +112,7 @@ local node_scalars(node: EulerTreeNode) -> [EulerScalar] = loop i {
   initial acc: [EulerScalar] = [];
   while i < node.fields.len;
   acc' = match node.fields[i] { #scalar(s) -> acc.push(s), #child(_) -> acc, #outOfBounds -> acc };
-  acc
+  acc'
 };
 
 /// Evaluates a regular parameterized `.map` into a new arena in constant native call depth (Rust

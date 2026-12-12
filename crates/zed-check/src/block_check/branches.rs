@@ -11,7 +11,6 @@ use zed_syntax::ast::{
 };
 use zed_types::TypeId;
 
-use crate::effects::is_builtin_or_unresolved_callee;
 use crate::env::TypeEnv;
 use crate::gen_check::GenLoopPlan;
 use crate::infer::CheckInputs;
@@ -344,10 +343,32 @@ fn collect_loop_exposed_bindings(
     local_hidden: &FastHashSet<SymId>,
 ) -> Vec<UnmaskedBindingInfo> {
     let initial_spans = index_initial_stmt_spans(ast, &summary.initials);
+    let dot_exp = super::dot_assign_active(ast)
+        .then(|| crate::gen_check::dot_loop::collect_loop_gen_exposure(ast, summary));
     let mut exposed = Vec::new();
     for &gv in &summary.gen_vars {
-        if !local_hidden.contains(&gv) {
-            let sp = initial_spans.get(&gv).copied().unwrap_or(loop_span);
+        let sp = initial_spans.get(&gv).copied().unwrap_or(loop_span);
+        if let Some(exp) = &dot_exp {
+            if exp.base_exposed.contains(gv) {
+                exposed.push(UnmaskedBindingInfo {
+                    name: gv,
+                    stmt_span: sp,
+                    can_prepend_local: false,
+                });
+            }
+            if let Some(&psym) = exp.primed_exposed.get(&gv) {
+                let psp = summary
+                    .gen_updates
+                    .iter()
+                    .find(|u| u.sym == psym)
+                    .map_or(sp, |u| u.span);
+                exposed.push(UnmaskedBindingInfo {
+                    name: psym,
+                    stmt_span: psp,
+                    can_prepend_local: false,
+                });
+            }
+        } else if !local_hidden.contains(&gv) {
             exposed.push(UnmaskedBindingInfo {
                 name: gv,
                 stmt_span: sp,
@@ -437,53 +458,4 @@ fn index_initial_stmt_spans(ast: &AstArena, initials: &[InitialInfo]) -> FastHas
     map
 }
 
-pub(super) fn expr_has_loop_or_stream_effect(
-    env: &TypeEnv,
-    inputs: &CheckInputs<'_>,
-    eid: ExprId,
-) -> bool {
-    let mut stack = vec![eid];
-    while let Some(cur) = stack.pop() {
-        if let Some(chk) = env.blocks.deferred_empty_blocks.get(&cur)
-            && chk.has_loop_or_stream_effect
-        {
-            return true;
-        }
-        let Some(expr) = inputs.ast.expr(cur) else {
-            continue;
-        };
-        match expr {
-            Expr::MutMethodCall { .. } => return true,
-            Expr::Call { callee, .. } => {
-                if is_builtin_or_unresolved_callee(inputs.resolved, *callee)
-                    && matches!(inputs.ast.expr(*callee), Some(Expr::Name(s)) if inputs.interner.resolve(*s) == Some("emit"))
-                {
-                    return true;
-                }
-            }
-            Expr::MethodCall { method, .. } => {
-                if inputs.interner.resolve(*method) == Some("emit") {
-                    return true;
-                }
-            }
-            Expr::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                stack.push(*then_branch);
-                if let Some(eb) = else_branch {
-                    stack.push(*eb);
-                }
-            }
-            Expr::Match { arms, .. } => {
-                for arm in arms {
-                    stack.push(arm.body);
-                }
-            }
-            Expr::For { body, .. } | Expr::Loop { body, .. } => stack.push(*body),
-            _ => {}
-        }
-    }
-    false
-}
+pub(super) use super::sinks::expr_has_loop_or_stream_effect;

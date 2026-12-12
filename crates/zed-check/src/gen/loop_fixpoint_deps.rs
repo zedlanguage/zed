@@ -334,6 +334,12 @@ fn visit_dep_expr(
             {
                 out.reads_gen.push(v_idx);
             }
+            if let Some(base) = is_primed_name(interner, *sym)
+                && let Some(&v_idx) = gen_idx.get(&base)
+                && seen_gen.insert(v_idx)
+            {
+                out.reads_gen.push(v_idx);
+            }
             if local_def_stmt.contains_key(sym) && seen_loc.insert(*sym) {
                 out.reads_local.push(*sym);
             }

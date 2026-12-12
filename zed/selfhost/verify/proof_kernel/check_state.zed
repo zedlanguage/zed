@@ -173,7 +173,7 @@ local buckets_dec(buckets: Map(Utf8String, [HypEntry]), hyp: ProofExpr) -> Map(U
     } else {
       out' = out.push(e);
     };
-    out
+    out'
   };
   if next_bucket.len == 0 then buckets.remove(key) else buckets.set(key, next_bucket)
 }
@@ -215,7 +215,7 @@ check_state_pop_hyps(st: CheckState, count: int) -> CheckState = loop i {
       buckets' = buckets_dec(buckets, h);
     },
   };
-  CheckState(ctx: st.ctx, hyps:, hyp_buckets: buckets, grade: st.grade, law_deps: st.law_deps)
+  CheckState(ctx: st.ctx, hyps: hyps', hyp_buckets: buckets', grade: st.grade, law_deps: st.law_deps)
 };
 
 /// Checks in `O(1)` amortized time whether [expr] is structurally active in [st].
@@ -237,7 +237,7 @@ check_state_has_hyp(st: CheckState, expr: ProofExpr) -> bool {
     if e.count > 0 && expr_eq(e.expr, expr) {
       found' = true;
     };
-    found
+    found'
   }
 }
 
@@ -354,7 +354,7 @@ check_state_restore_hidden(st: CheckState, hidden: [HiddenHyp]) -> CheckState {
     h = st.hyps[k] else #outOfBounds -> expr_bool(false);
     m' = m.push(h);
     k' = k + 1;
-    m
+    m'
   };
   CheckState(
     ctx: st.ctx,

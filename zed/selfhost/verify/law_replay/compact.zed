@@ -71,7 +71,7 @@ flatten_substitutions(subst: Map(int, int)) -> Map(int, int) {
       flat' = update.table;
       done' = update.seen;
     };
-    flat
+    flat'
   }
 }
 
@@ -93,7 +93,7 @@ compact_module(m: ZirModule, batch: ReplayBatch) -> ZirModule {
     while i < batch.insert_before.len;
     (region, anchor, helper) = batch.insert_before[i] else #outOfBounds -> (-1, -1, -1);
     out' = out.push(InsertBefore(region:, anchor:, helper:));
-    out
+    out'
   };
   edits = EditBatch(subst: replacements, dead_nodes: deleted, insert_before: insertions);
   downgrade_shared_container_aliases(compact_flat_edits(m, edits).module)

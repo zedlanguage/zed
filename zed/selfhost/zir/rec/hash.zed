@@ -71,7 +71,7 @@ local write_euler_variant(h: Hasher, v: EulerVariantSpec, it: StringInterner) ->
   initial acc = h.write_str(interner_resolve_or_empty(it, v.tag)).write_u64(v.slots.len);
   while i < v.slots.len;
   acc' = match v.slots[i] { #outOfBounds -> acc, slot -> write_slot(acc, slot, it) };
-  acc
+  acc'
 };
 
 /// Hashes one member: its name text, result type, variant count, and variants.
@@ -89,7 +89,7 @@ local write_member(h: Hasher, m: EulerMemberSpec, it: StringInterner) -> Hasher 
     initial acc = h1.write_u64(m.variants.len);
     while i < m.variants.len;
     acc' = match m.variants[i] { #outOfBounds -> acc, v -> write_euler_variant(acc, v, it) };
-    acc
+    acc'
   }
 }
 
@@ -114,13 +114,13 @@ compute_euler_plan_digest(plan: EulerTourPlan, it: StringInterner) -> Digest {
     while i < plan.mapped_params.len;
     p = plan.mapped_params[i] else #outOfBounds -> sym_id(0);
     acc' = acc.write_str(interner_resolve_or_empty(it, p));
-    acc
+    acc'
   };
   h5 = loop i {
     initial acc = h4.write_u64(plan.members.len);
     while i < plan.members.len;
     acc' = match plan.members[i] { #outOfBounds -> acc, m -> write_member(acc, m, it) };
-    acc
+    acc'
   };
   h5.finish
 }
@@ -141,7 +141,7 @@ compute_euler_lowered_digest(plan_digest: Digest, funcs: [FuncId], module_alpha_
     initial acc = h0;
     while i < funcs.len;
     acc' = acc.write_u32(get_int(funcs, i, 0));
-    acc
+    acc'
   };
   h1.write_bytes(module_alpha_hash.as_bytes).finish
 }

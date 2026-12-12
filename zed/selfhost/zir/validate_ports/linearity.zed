@@ -111,7 +111,7 @@ summarize_region(
         cur' = nxt;
       },
     };
-    (cur, err)
+    (cur', err')
   };
   match node_err {
     #some(e) -> #err(e),
@@ -172,7 +172,7 @@ local check_exit_values(c: LinCtx, st: LinState, vals: [ValueId]) -> #ok(LinStat
       seen_poly' = nxt;
       pv' = if inserted then pv1 else lin_ctx_record_poly_viol(c, pv1, raw_v, MSG_RET_DUP);
     };
-    (seen_fixed, seen_poly, pv, err)
+    (seen_fixed', seen_poly', pv', err')
   };
   match first_err {
     #some(e) -> #err(e),
@@ -343,7 +343,7 @@ local consume_apply_args(c: LinCtx, st: LinState, args: [ValueId]) -> #ok(LinSta
       (nxt, pv) = lin_ctx_consume_poly(c, cur.acc.consumed_poly, cur.pv, v, MSG_FORK);
       cur' = cur with { acc = cur.acc with { consumed_poly = nxt }, pv = pv };
     };
-    (cur, err)
+    (cur', err')
   };
   match first_err { #some(e) -> #err(e), #none -> #ok(st_end) }
 }
@@ -372,7 +372,7 @@ local check_no_prim_state(c: LinCtx, st: LinState, vals: [ValueId]) -> #ok(LinSt
     } else {
       pv' = lin_ctx_record_poly_viol(c, pv, v, MSG_PRIM_PACK);
     };
-    (hit, pv)
+    (hit', pv')
   };
   if bad >= 0 { #err(lin_ctx_err(c, bad, MSG_PRIM_PACK)) } else { #ok(st with { pv = pv_end }) }
 }

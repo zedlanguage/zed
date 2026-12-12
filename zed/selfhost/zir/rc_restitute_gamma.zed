@@ -107,7 +107,7 @@ try_gamma_tag_restitution(
         if get_int(gamma_inputs, s + 1, -1) == v {
           fs' = fs.push(s);
         };
-        fs
+        fs'
       };
       if fwd_slots.len == 0 {
         (a', done') = try_gamma_outer_restitution(
@@ -137,7 +137,7 @@ try_gamma_tag_restitution(
         );
       };
     };
-    (a, use_idx, done)
+    (a', use_idx', done')
   }
 }
 
@@ -221,7 +221,7 @@ local is_gamma_slot_eligible(
     if get_int(src_inputs, i, -1) == v {
       n' = n + 1;
     };
-    n
+    n'
   };
   // The source must return the operand untouched under the guard tag and no other tag.
   tags = module_outcomes_node_untouched_tags(c.outcomes, c.m, guard.source_node, slot);

@@ -53,7 +53,7 @@ fn live_rtx3050_cuda_and_vulkan_cli_match_kernel_oracle_bit_for_bit() -> Res {
         ),
         (
             "tiled_dot_dotassign",
-            "dot4(a: [int], b: [int]) -> int {\n  loop i {\n    initial acc = 0;\n    while i < 4;\n    acc' = acc + (a[i] else _ -> 0) * (b[i] else _ -> 0);\n    acc\n  }\n}\nmain() -> int {\n  r0 = dot4([3, -2, 5, 7], [4, 1, -3, 2]);\n  r1 = dot4([1, 6, -4, 8], [2, -1, 5, 3]);\n  r0 * 100 + r1\n}",
+            "dot4(a: [int], b: [int]) -> int {\n  loop i {\n    initial acc = 0;\n    while i < 4;\n    acc' = acc + (a[i] else _ -> 0) * (b[i] else _ -> 0);\n    acc'\n  }\n}\nmain() -> int {\n  r0 = dot4([3, -2, 5, 7], [4, 1, -3, 2]);\n  r1 = dot4([1, 6, -4, 8], [2, -1, 5, 3]);\n  r0 * 100 + r1\n}",
             SyntaxMode::DotAssign,
             "900",
         ),

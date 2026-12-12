@@ -142,7 +142,7 @@ canonical_tree_reducer_push(
         height' = height + 1;
       },
     };
-    { hs:, vs:, height:, cur:, has_err:, err_msg: }
+    { hs: hs', vs: vs', height: height', cur: cur', has_err: has_err', err_msg: err_msg' }
   };
   if step.has_err { #combine(step.err_msg) } else {
     CanonicalTreeReducer(heights: step.hs.push(step.height), values: step.vs.push(step.cur))
@@ -182,7 +182,7 @@ canonical_tree_reducer_current_prefix(
           acc' = merged;
         },
       };
-      { acc:, has_err:, err_msg: }
+      { acc: acc', has_err: has_err', err_msg: err_msg' }
     };
     if res.has_err then #combine(res.err_msg) else opt_fold_val_some(res.acc)
   }
@@ -228,7 +228,7 @@ reduce_canonical_tree(
         tree' = next_t;
       },
     };
-    { tree:, has_err:, err_msg: }
+    { tree: tree', has_err: has_err', err_msg: err_msg' }
   };
   if built.has_err { #combine(built.err_msg) } else { canonical_tree_reducer_finish(built.tree, combine) }
 }
@@ -261,7 +261,7 @@ reduce_left_to_right(
         acc' = merged;
       },
     };
-    { acc:, has_err:, err_msg: }
+    { acc: acc', has_err: has_err', err_msg: err_msg' }
   };
   if res.has_err then #combine(res.err_msg) else opt_fold_val_some(res.acc)
 };
@@ -280,7 +280,7 @@ local reverse_fold_vals(items: [FoldVal]) -> [FoldVal] {
     while i < n;
     v = items[n - 1 - i] else #outOfBounds -> #vInt(0);
     out' = out.push(v);
-    out
+    out'
   }
 }
 
@@ -320,7 +320,7 @@ local exec_left_to_right(
         },
       };
     };
-    { acc:, has_err:, err_msg: }
+    { acc: acc', has_err: has_err', err_msg: err_msg' }
   };
   if res.has_err then #combine(res.err_msg) else res.acc
 }

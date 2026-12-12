@@ -54,7 +54,7 @@ local else_handlers(c: ReadCtx, arm_span: IdSpan, default_arm: OptRegionId) -> [
     while i < arms.len;
     arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
     hs' = hs.push(arm.handler);
-    hs
+    hs'
   };
   match default_arm { #some(d) -> listed.push(d), #none -> listed }
 }
@@ -105,7 +105,7 @@ check_else(
         st_a.viols,
       );
       (st', cu', rs') = (st_a with { viols = vs }, union_val_sets(cu, hr_c), rs.push(hr_r));
-      (st, cu, rs)
+      (st', cu', rs')
     };
     vs1 = check_else_consumed(c, site, body_c, hr_c_union, ret_sets.slice(1, ret_sets.len), st_h.viols);
     (merged, vs2) = merge_gamma_branch_sets(c, site, ret_sets, vs1);
@@ -148,9 +148,9 @@ local check_else_consumed(
       while k < rk.len;
       tok = get_int(rk, k, -1);
       h' = if body_c.contains(tok) then h.set(tok, true) else h;
-      h
+      h'
     };
-    hit
+    hit'
   };
   bk = body_c.keys();
   vs1 = loop i {
@@ -161,7 +161,7 @@ local check_else_consumed(
     vs' = if both { record_if_tagged(c, vs, #doubleConsumed, site, tok) } else {
       record_if_tagged(c, vs, #branchConsumptionMismatch, site, tok)
     };
-    vs
+    vs'
   };
   hk = hr_c_union.keys();
   loop i {
@@ -175,6 +175,6 @@ local check_else_consumed(
       site,
       tok,
     ) else vs;
-    vs
+    vs'
   }
 }

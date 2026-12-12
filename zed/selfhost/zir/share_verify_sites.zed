@@ -38,7 +38,7 @@ local modes_eq(a: [ShareMode], b: [ShareMode]) -> bool = a.len == b.len
     while i < a.len && same;
     same' = share_mode_tag(a[i] else #outOfBounds -> #local)
       == share_mode_tag(b[i] else #outOfBounds -> #local);
-    same
+    same'
   };
 
 /// Maps each value of [vals] to its planned mode.
@@ -53,7 +53,7 @@ local modes_of(c: VerifyCtx, vals: [ValueId]) -> [ShareMode] = loop i {
   initial out: [ShareMode] = [];
   while i < vals.len;
   out' = out.push(verify_mode(c, get_int(vals, i, -1)));
-  out
+  out'
 };
 
 /// Checks every function summary against its body's planned modes, parallel reachability, and SCC index (Rust
@@ -90,7 +90,7 @@ verify_func_summaries(c: VerifyCtx) -> ShareCheck = verify_check_of(
         }
       },
     };
-    err
+    err'
   },
 );
 
@@ -110,7 +110,7 @@ local sites_contain(xs: [PromoteSite], s: PromoteSite) -> bool {
     mid = lo + (hi - lo) div 2;
     below = promote_site_cmp(xs[mid] else #outOfBounds -> s, s) < 0;
     (lo', hi') = if below then (mid + 1, hi) else (lo, mid);
-    (lo, hi)
+    (lo', hi')
   };
   lo < xs.len && promote_site_cmp(xs[lo] else #outOfBounds -> s, s) == 0
 }
@@ -137,7 +137,7 @@ verify_promote_sites(c: VerifyCtx) -> ShareCheck {
     if promote_site_cmp(a, b) >= 0 {
       err' = #some(#invalidPromoteSite(b, "promote_to_atomic must be strictly sorted and deduplicated"));
     };
-    err
+    err'
   };
   e2 = loop i {
     initial err = e1;
@@ -151,7 +151,7 @@ verify_promote_sites(c: VerifyCtx) -> ShareCheck {
         #some(#invalidPromoteSite(site, "promoted value is still marked Local"))
       } else { #none },
     };
-    err
+    err'
   };
   match e2 { #some(e) -> #err(e), #none -> check_required_sites(c, xs, dummy) }
 }
@@ -174,7 +174,7 @@ local check_required_sites(c: VerifyCtx, xs: [PromoteSite], dummy: PromoteSite) 
     initial out: [ValueId] = [];
     while v < c.m.values.len;
     out' = out.push(v);
-    out
+    out'
   };
   required = collect_required_promote_sites(c.m, c.roots, c.meta, modes_of(c, all_vals));
   missing = loop i {
@@ -184,7 +184,7 @@ local check_required_sites(c: VerifyCtx, xs: [PromoteSite], dummy: PromoteSite) 
     if !sites_contain(xs, req) {
       err' = #some(#missingPromoteSite(req));
     };
-    err
+    err'
   };
   // Extra sites are searched only when the lengths differ, as in the Rust code.
   extra = if xs.len == required.len { missing } else {
@@ -197,7 +197,7 @@ local check_required_sites(c: VerifyCtx, xs: [PromoteSite], dummy: PromoteSite) 
           #invalidPromoteSite(site, "unexpected promotion site not required by any share boundary"),
         );
       };
-      err
+      err'
     }
   };
   verify_check_of(extra)

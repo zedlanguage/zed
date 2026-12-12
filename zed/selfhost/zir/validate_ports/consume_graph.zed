@@ -93,7 +93,7 @@ local add_tag_edges(
       ea = tag_edge(e, fv, pv, cfg.blocker);
       e' = if is_unknown_ty(m, fv) then tag_edge(ea, pv, fv, -1) else ea;
     };
-    e
+    e'
   };
   slot_count = max(0, hub_len(hubs, child) - cfg.r_off);
   loop j {
@@ -105,7 +105,7 @@ local add_tag_edges(
       // A loop result also flows back into the next iteration's parameter.
       e' = if cfg.back && j < creg.params.len then tag_edge(eo, hub, get_int(creg.params, j, -1), -1) else eo;
     };
-    e
+    e'
   }
 }
 
@@ -134,7 +134,7 @@ local add_tag_edges_all(
   initial e = e0;
   while i < rids.len;
   e' = add_tag_edges(m, hubs, e, get_int(rids, i, -1), fwd, outs, cfg);
-  e
+  e'
 };
 
 /// Adds the edges of an `elseHandle` node: its body, then every handler region.
@@ -168,7 +168,7 @@ local add_else_tag_edges(
     while i < arms.len;
     arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(-1), handler: -1);
     hs' = hs.push(arm.handler);
-    hs
+    hs'
   };
   all_h = match default_arm { #some(d) -> handlers.push(d), #none -> handlers };
   eb = add_tag_edges(m, hubs, e, body, ins, outs, plain);
@@ -252,7 +252,7 @@ local collect_node_tag_edges(
         while j < ins.len;
         h = hub_slot(hubs, rid, j);
         acc' = if h >= 0 then tag_edge(acc, get_int(ins, j, -1), h, -1) else acc;
-        acc
+        acc'
       },
       #apply(target) -> add_apply_tag_edges(m, hubs, e, target, ins, outs),
       #gamma(branches) -> {
@@ -351,15 +351,15 @@ local collect_all_tag_edges(m: ZirModule, hubs: HubLayout) -> TagEdges = loop ri
     while j < reg.results.len;
     h = hub_slot(hubs, ri, j);
     acc' = if h >= 0 then tag_edge(acc, get_int(reg.results, j, -1), h, -1) else acc;
-    acc
+    acc'
   };
   e' = loop ni {
     initial acc = er;
     while ni < reg.nodes.len;
     acc' = collect_node_tag_edges(m, hubs, acc, ri, reg, get_int(reg.nodes, ni, -1));
-    acc
+    acc'
   };
-  e
+  e'
 };
 
 /// Compressed adjacency arrays: the edges of node `u` are `tgt[off[u]..off[u + 1]]` with blockers
@@ -400,13 +400,13 @@ local build_tag_adj(e: TagEdges, total: int) -> TagAdj {
       s + 1,
       get_int(c, s + 1, 0) + 1,
     ) else c;
-    c
+    c'
   };
   off = loop u {
     initial o = counts;
     while u < total;
     o' = set_int(o, u + 1, get_int(o, u + 1, 0) + get_int(o, u, 0));
-    o
+    o'
   };
   n_ok = get_int(off, total, 0);
   (tgt, blockers, _cur) = loop k {
@@ -424,7 +424,7 @@ local build_tag_adj(e: TagEdges, total: int) -> TagAdj {
         set_int(cur, s, pos + 1),
       );
     };
-    (tgt, blockers, cur)
+    (tgt', blockers', cur')
   };
   TagAdj(off:, tgt:, blockers:)
 }
@@ -457,14 +457,14 @@ propagate_must_consume_tags(
       #none -> -1,
     };
     ns' = if sp >= 0 then set_int(ns, i, sp) else ns;
-    ns
+    ns'
   };
   adj = build_tag_adj(collect_all_tag_edges(m, hubs), total);
   work0 = loop i {
     initial w: [int] = [];
     while i < total;
     w' = if get_int(seeds, i, -1) >= 0 then w.push(i) else w;
-    w
+    w'
   };
   empty_i: [int] = [];
   node_spec = loop _step {
@@ -484,9 +484,9 @@ propagate_must_consume_tags(
         && get_int(ns2, v, 0) < 0 {
         (ns2', w2') = (set_int(ns2, v, sp), w2.push(v));
       };
-      (ns2, w2)
+      (ns2', w2')
     };
-    ns
+    ns'
   };
   node_spec.slice(0, min(m.values.len, node_spec.len))
 }

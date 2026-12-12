@@ -99,7 +99,7 @@ local validate_subjects(subjects: [ProofSubjectBinding], expected_kernel_version
     || !digest_eq(subj.cache_key.obligation_hash, subj.subject_digest) {
     res' = #err(#nonCanonicalCacheKey(subj.subject_digest));
   };
-  res
+  res'
 };
 
 /// Binary-searches sorted [subjects] for [target] subject digest.
@@ -125,7 +125,7 @@ local subjects_contains_digest(subjects: [ProofSubjectBinding], target: Digest) 
   } else {
     hi' = mid;
   };
-  found
+  found'
 };
 
 /// Verifies that every digest in [expected] appears in sorted [subjects].
@@ -144,7 +144,7 @@ local ensure_expected_subjects_present(subjects: [ProofSubjectBinding], expected
   if !subjects_contains_digest(subjects, req) {
     res' = #err(#missingExpectedSubject(req));
   };
-  res
+  res'
 };
 
 /// Replays every subject witness binding and tracks per-witness reference counts.
@@ -313,7 +313,7 @@ proof_artifact_cache_from_verified(artifact: ZedProofArtifact, ctx: ReplayContex
           while idx < artifact.witnesses.len;
           w = artifact.witnesses[idx] else #outOfBounds -> empty_witness_block();
           m' = m.set(w.witness_digest.to_hex, idx);
-          m
+          m'
         };
         cache = ProofArtifactCache(artifact:, by_cache_key: ck.m, by_witness: by_w);
         #ok((cache, report))

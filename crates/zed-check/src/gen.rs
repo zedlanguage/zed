@@ -82,7 +82,7 @@ use state::GenFrame;
 /// Diagnostic code: illegal field or value read of an enclosing loop's own binding
 /// inside its body (`walk.x`; only `walk::frames[...]` is legal inside `walk`).
 pub const E_GEN_SELF_LOOP_FIELD: &str = "E_GEN_SELF_LOOP_FIELD";
-/// Diagnostic code: reading a primed variable `x'` inside a loop step outside `until`.
+/// Diagnostic code: reading a primed variable `x'` inside a pre-step `while` guard.
 pub const E_GEN_PRIMED_READ: &str = "E_GEN_PRIMED_READ";
 /// Diagnostic code: unprimed keyed push `x[k] <- e` inside a `loop` (repair: `x'[k] <- e`).
 pub const E_GEN_UNPRIMED_LOOP_PUSH: &str = "E_GEN_UNPRIMED_LOOP_PUSH";
@@ -143,8 +143,12 @@ pub struct GenVarPlan {
     pub name: SymId,
     /// Committed un-skipped semantic type `T`.
     pub ty: TypeId,
-    /// True when hidden from frames and loop result via `local`.
+    /// True when hidden from frames and loop result (neither base nor primed exposed).
     pub local: bool,
+    /// True when exposed under its base field name `x` (`initial .x` or legacy non-`local`).
+    pub expose_base: bool,
+    /// Primed field symbol `x'` when exposed via top-level `.x' = ...;`.
+    pub expose_primed: Option<SymId>,
     /// True when declared `with carryForward`.
     pub carry_forward: bool,
     /// True when implicit `x' = x` fallback is synthesized on un-updated paths.
@@ -449,22 +453,7 @@ pub(crate) fn check_top_level_indexed_defs(
 /// Lazily indexes top-level `Decl::Bind { value: Expr::Loop { .. } }` loop binding
 /// names once per checking session (`O(decls)` once, `O(1)` thereafter).
 pub(crate) fn ensure_top_loop_bindings_indexed(env: &mut TypeEnv, inputs: &CheckInputs<'_>) {
-    if env.gen_plans.decl_loops_indexed {
-        return;
-    }
-    env.gen_plans.decl_loops_indexed = true;
-    for raw in 0..inputs.ast.decl_count() {
-        let did = DeclId(u32::try_from(raw).unwrap_or(u32::MAX));
-        if let Some(Decl::Bind { targets, value, .. }) = inputs.ast.decl(did)
-            && let [BindTarget::Name(sym)] = targets.as_slice()
-            && matches!(inputs.ast.expr(*value), Some(Expr::Loop { .. }))
-        {
-            env.gen_plans.loop_bindings.entry(*value).or_insert(*sym);
-            if let Some(def_id) = inputs.resolved.decl_def(did) {
-                env.gen_plans.loop_def_plans.entry(def_id).or_insert(*value);
-            }
-        }
-    }
+    dot_loop::ensure_top_loop_bindings_indexed(env, inputs);
 }
 
 /// Materializes any pending dirty piecewise family type before reading `sym`.

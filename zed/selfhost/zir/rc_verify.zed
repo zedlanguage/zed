@@ -127,7 +127,7 @@ local verify_all_regions(ctx: VerifyCtx, post: [RegionId]) -> RcCheck {
     step = verify_region(ctx, get_int(post, i, -1), st, pos);
     res' = match step { #ok(_) -> res, #err(e) -> #err(e) };
     cur' = match step { #ok(next) -> next, #err(_) -> cur };
-    (res, cur)
+    (res', cur')
   };
   bad
 }

@@ -267,18 +267,15 @@ check_primed_in_frame(
 ) -> Parser = match p.loop_frames.pop() {
   #empty -> push_dot_on_state_update(p, dot_span, base_owned, #none, full_span),
   (rest, frame) -> {
-    // A matching `initial` gives the fix-it a zero-width point at the start of its name.
+    // Top-level `.x' = ...;` inside any `loop` body is legal and exposes field `x'`;
+    // only nested `.x' = ...;` inside an inner `if`/`match`/block is rejected.
     init_at = match frame.inits.get(base_sym.raw) else #notFound -> #none {
       #none -> #none,
       sp -> span_new(sp.file, sp.start, sp.start),
     };
-    if frame.block_depth != p.in_block_depth || span_is_some(init_at) {
+    if frame.block_depth != p.in_block_depth {
       push_dot_on_state_update(p, dot_span, base_owned, init_at, full_span)
-    } else {
-      // The update is valid so far; the loop-close check decides once all `initial`s are known.
-      pending = frame.pending_primed_dots.push((base_sym, dot_span, full_span));
-      p with { loop_frames = rest.push(frame with { pending_primed_dots = pending }) }
-    }
+    } else { p with { loop_frames = rest.push(frame) } }
   },
 };
 

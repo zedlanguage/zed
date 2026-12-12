@@ -47,7 +47,7 @@ local push_types(stack: [ZirType], elems: [ZirType]) -> [ZirType] = loop i {
   while i < elems.len;
   t = elems[i] else #outOfBounds -> #unknown;
   st' = st.push(t);
-  st
+  st'
 };
 
 /// Iteratively returns `true` iff [ty] contains an IEEE float (`#f64` or `#f32`).
@@ -101,7 +101,7 @@ is_float_type(ty: ZirType) -> bool = loop {
           while i < fields.len;
           rf = fields[i] else #outOfBounds -> ZirRecordField(field: SymId(raw: 0), ty: #unknown);
           st' = st.push(rf.ty);
-          st
+          st'
         };
       },
       _ -> {
@@ -109,7 +109,7 @@ is_float_type(ty: ZirType) -> bool = loop {
       },
     },
   };
-  found
+  found'
 };
 
 /// Independent monoid algebra classification for `Merger` and `PrefixScan` soundness.

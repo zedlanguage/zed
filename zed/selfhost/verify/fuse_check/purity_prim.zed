@@ -46,7 +46,7 @@ all_regions_true(rids: [int], table: [bool]) -> bool = loop i {
   if !get_bool(table, get_int(rids, i, -1), false) {
     ok' = false;
   };
-  ok
+  ok'
 };
 
 /// Collects outer lambda body regions passed as closure arguments to high-level prims.
@@ -84,7 +84,7 @@ outer_lambda_bodies(m: ZirModule, core: VerifyIndexCore, nid: int) -> [int] = if
           b = match opt { #some(rid) -> rid };
           bodies' = bodies.push(b);
         };
-        bodies
+        bodies'
       }
     },
     _ -> [],
@@ -185,7 +185,7 @@ local all_lambdas_cannot_fail(
     #some(b) -> get_bool(region_no_fail, b, false),
     #none -> false,
   };
-  ok
+  ok'
 };
 
 /// Checks remap-op purity: collision-free remap metadata and non-failing closure arguments.
@@ -284,7 +284,7 @@ local all_outputs_pure(m: ZirModule, nid: int) -> bool {
         ok' = false;
       };
     };
-    ok
+    ok'
   }
 }
 

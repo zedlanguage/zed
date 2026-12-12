@@ -226,5 +226,5 @@ bench_e2e_eval_interval_plan_batch(plan: IntervalLoweringPlan, stride: int, iter
   if eval_interval_lowering_plan(plan, i * stride) {
     hits' = hits + 1;
   };
-  hits
+  hits'
 };

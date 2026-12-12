@@ -182,7 +182,7 @@ local peel_implications(prop: ProofExpr) -> PeeledImplies = loop {
       peeling' = false;
     },
   };
-  PeeledImplies(premises: prems, conclusion: cur)
+  PeeledImplies(premises: prems', conclusion: cur')
 };
 
 /// Computes the canonical `Domain::Cert` BLAKE3 digest of an axiom or checked law.
@@ -206,7 +206,7 @@ local compute_law_digest(grade: Grade, binders: [SymId], prop: ProofExpr) -> Dig
     while i < binders.len;
     b = binders[i] else #outOfBounds -> SymId(raw: 0);
     h' = h.write_u64(b.raw);
-    h
+    h'
   };
   h2.write_digest(expr_digest(prop)).finish
 }
@@ -239,7 +239,7 @@ local push_registered_law(
     } else {
       seen' = seen.set(b.raw, true);
     };
-    found
+    found'
   };
   if dup >= 0 { #err(#duplicateBinder(SymId(raw: dup))) } else {
     peeled = peel_implications(full_prop);

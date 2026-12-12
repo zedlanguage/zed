@@ -227,10 +227,11 @@ pub(super) fn handle_bind(
         if let Some(base_str) = primed_base_name(ctx.inputs.interner, sym)
             && !ctx.loops.is_empty()
         {
+            let exposed = meta.is_some_and(|m| m.target_exposed(i));
             handle_primed_bind_target(
                 ctx,
                 (sym, base_str),
-                (targets.len() == 1, stmt_span),
+                (targets.len() == 1, exposed, stmt_span),
                 (owner, depth, rhs_node),
             );
             continue;
@@ -279,24 +280,40 @@ pub(super) fn handle_bind(
 fn handle_primed_bind_target(
     ctx: &mut CollectCtx<'_>,
     (sym, base_str): (SymId, &str),
-    (single_target, stmt_span): (bool, Span),
+    (single_target, exposed, stmt_span): (bool, bool, Span),
     (owner, depth, rhs_node): (u32, u32, u32),
 ) {
     let base_info = ctx
         .inputs
         .interner
         .get(base_str)
-        .and_then(|bs| ctx.lookup_loop_var(bs));
-    if let Some((base_def, base_node)) = base_info {
+        .and_then(|bs| ctx.lookup_loop_var_with_span(bs));
+    let mut base_node_opt = None;
+    let mut loop_span_opt = None;
+    if let Some((base_def, base_node, loop_span)) = base_info {
+        base_node_opt = Some(base_node);
+        loop_span_opt = Some(loop_span);
         ctx.graph.add_edge(base_node, rhs_node);
+        if exposed {
+            ctx.graph.add_edge(owner, base_node);
+            ctx.graph.add_edge(owner, rhs_node);
+        }
         ctx.graph
             .record_loop_update(base_def, stmt_span, single_target);
     } else {
         ctx.graph.add_edge(owner, rhs_node);
     }
-    if let Some(pdef) = ctx.env.binder_def(sym, stmt_span) {
-        let pnode = ctx.graph.set_def_depth(pdef, depth);
-        ctx.graph.add_edge(pnode, rhs_node);
+    for sp in [Some(stmt_span), loop_span_opt].into_iter().flatten() {
+        if let Some(pdef) = ctx.env.binder_def(sym, sp) {
+            let pnode = ctx.graph.set_def_depth(pdef, depth);
+            ctx.graph.add_edge(pnode, rhs_node);
+            if let Some(base_node) = base_node_opt {
+                ctx.graph.add_edge(pnode, base_node);
+            }
+            if exposed {
+                ctx.graph.add_edge(owner, pnode);
+            }
+        }
     }
 }
 

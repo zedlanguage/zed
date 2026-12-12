@@ -494,7 +494,7 @@ main() -> int = 0;
 
     let dot = TempZedFile::new(
         "dot_fallback",
-        "bench(n: int) -> int {\n  acc = loop i {\n    initial s = 0;\n    while i < n * 16;\n    s' = s + i;\n    s\n  };\n  acc\n}\nmain() -> int = 0;\n",
+        "bench(n: int) -> int {\n  acc = loop i {\n    initial s = 0;\n    while i < n * 16;\n    s' = s + i;\n    s'\n  };\n  acc\n}\nmain() -> int = 0;\n",
     )?;
     let mut dot_args = default_args(dot.0.clone());
     dot_args.dot_assign = true;

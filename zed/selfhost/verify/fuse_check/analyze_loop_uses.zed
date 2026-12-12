@@ -28,7 +28,7 @@ local list_contains(xs: [int], target: int) -> bool = loop i {
   if get_int(xs, i, -1) == target {
     found' = true;
   };
-  found
+  found'
 };
 
 /// Collects [base_val] plus outputs of all `#loadParam(param_index)` nodes in [root_body].
@@ -60,7 +60,7 @@ local collect_param_aliases(m: ZirModule, root_body: int, base_val: int, param_i
           };
         };
       };
-      aliases
+      aliases'
     }
   }
 }
@@ -105,10 +105,10 @@ local extend_else_forward_aliases(m: ZirModule, else_nid: int, aliases0: Map(int
                 };
               };
             };
-            cur
+            cur'
           };
         };
-        al
+        al'
       }
     },
     _ -> aliases0,
@@ -129,7 +129,7 @@ local any_in_map(vals: [int], aliases: Map(int, bool)) -> bool = loop i {
   if aliases.get(get_int(vals, i, -1)) else #notFound -> false {
     hit' = true;
   };
-  hit
+  hit'
 };
 
 /// Returns `true` iff an optional `NodeId`/`RegionId` equals [target].
@@ -209,7 +209,7 @@ acc_used_only_structurally(
                     sok' = false;
                   };
                 };
-                sok
+                sok'
               };
               if !slot_ok {
                 rok' = false;
@@ -219,7 +219,7 @@ acc_used_only_structurally(
             };
             {
               .stk = stk;
-              .ok = rok;
+              .ok = rok';
             }
           };
           stack' = scan.stk;
@@ -229,7 +229,7 @@ acc_used_only_structurally(
         };
       },
     };
-    ok
+    ok'
   }
 }
 
@@ -297,7 +297,7 @@ acc_used_only_at_sites(
                     sok' = false;
                   };
                 };
-                sok
+                sok'
               };
               if !slot_ok {
                 rok' = false;
@@ -307,7 +307,7 @@ acc_used_only_at_sites(
             };
             {
               .stk = stk;
-              .ok = rok;
+              .ok = rok';
             }
           };
           stack' = scan.stk;
@@ -317,7 +317,7 @@ acc_used_only_at_sites(
         };
       },
     };
-    ok
+    ok'
   }
 }
 
@@ -339,7 +339,7 @@ body_uses_idx_outside_skip(m: ZirModule, body: int, idx_param: int, skip_nodes: 
     initial s: Map(int, bool) = Map();
     while i < skip_nodes.len;
     s' = s.set(get_int(skip_nodes, i, -1), true);
-    s
+    s'
   };
   loop {
     initial stack = [body];
@@ -386,6 +386,6 @@ body_uses_idx_outside_skip(m: ZirModule, body: int, idx_param: int, skip_nodes: 
         };
       },
     };
-    used
+    used'
   }
 }

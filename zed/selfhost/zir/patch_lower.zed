@@ -233,7 +233,7 @@ local preintern_custom_atoms(plan: PatchPlan, atoms0: LowerAtoms, interner0: Str
       _ -> (a, it),
     },
   };
-  (a, it)
+  (a', it')
 };
 
 /// Validates [plan], verifies its α-invariant digest, appends an $O(E)$ structured RVSDG driver into

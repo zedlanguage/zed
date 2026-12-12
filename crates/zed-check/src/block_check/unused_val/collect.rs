@@ -6,6 +6,7 @@
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
+use zed_span::Span;
 use zed_syntax::ast::{
     Annot, CallArg, Decl, DeclId, ExprId, IndexKey, Param, StmtId, StructField, TestCase,
 };
@@ -22,6 +23,7 @@ use super::{ROOT_NODE, UnusedGraph};
 pub(super) struct LoopFrame {
     pub(super) binding_sym: Option<SymId>,
     pub(super) binding_def: Option<DefId>,
+    pub(super) loop_span: Span,
     pub(super) vars: FastHashMap<SymId, (DefId, u32)>,
 }
 
@@ -123,6 +125,15 @@ impl<'a> CollectCtx<'a> {
         for frame in self.loops.iter().rev() {
             if let Some(&pair) = frame.vars.get(&base_sym) {
                 return Some(pair);
+            }
+        }
+        None
+    }
+
+    pub(super) fn lookup_loop_var_with_span(&self, base_sym: SymId) -> Option<(DefId, u32, Span)> {
+        for frame in self.loops.iter().rev() {
+            if let Some(&(def_id, node)) = frame.vars.get(&base_sym) {
+                return Some((def_id, node, frame.loop_span));
             }
         }
         None

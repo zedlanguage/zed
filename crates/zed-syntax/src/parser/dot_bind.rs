@@ -16,11 +16,10 @@ use crate::error::SyntaxError;
 use crate::parser::Parser;
 use crate::token::TokenKind;
 
-/// Enclosing `loop` frame tracking `initial` declarations for `.x'` validation.
+/// Enclosing `loop` frame tracking `initial` declarations for nested `.x'` validation.
 pub(crate) struct LoopFrame {
     pub(crate) block_depth: u32,
     pub(crate) inits: BTreeMap<SymId, Span>,
-    pub(crate) pending_primed_dots: Vec<(SymId, Span, Span)>,
 }
 
 impl Parser<'_> {

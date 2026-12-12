@@ -191,7 +191,7 @@ witness_kind_parse_str(s: Utf8String) -> #some(WitnessKind) | #none {
     if nm == s {
       idx' = i;
     };
-    idx
+    idx'
   };
   if found >= 0 { #some(kinds[found] else #outOfBounds -> #proofKernel) } else { #none }
 }

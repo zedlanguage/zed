@@ -73,7 +73,7 @@ check_branch_state_types(
       initial res: #ok | #err(ZirError) = #ok;
       while bi < brs.len && match res { #ok -> true, #err(_) -> false };
       res' = check_child_state_types(s, rid, nid, get_int(brs, bi, -1), fwd, outs, 0, 0, false);
-      res
+      res'
     }
   }
 }
@@ -162,7 +162,7 @@ check_child_state_types(
         },
       };
     };
-    err
+    err'
   };
   match in_err {
     #some(e) -> #err(e),
@@ -178,7 +178,7 @@ check_child_state_types(
         get_int(creg.params, j, -1),
         back,
       );
-      res
+      res'
     },
   }
 }

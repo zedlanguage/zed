@@ -114,7 +114,7 @@ allocate_skeleton_arenas(m: ZirModule, maps: CompactMaps, out0: ZirModule) -> Zi
       );
       fs' = fs.push(remapped_fact_of(m, maps, old_p));
       ids' = ids.push(new_v);
-      SkeletonVals(vals: vs, facts: fs, ids:)
+      SkeletonVals(vals: vs', facts: fs', ids: ids')
     };
     regs1 = out.regions.push(Region(kind: old_reg.kind, params: p_alloc.ids, nodes: [], results: []));
     o_alloc = loop ni {
@@ -134,16 +134,16 @@ allocate_skeleton_arenas(m: ZirModule, maps: CompactMaps, out0: ZirModule) -> Zi
             ValueDef(region: new_rid, origin: #nodeOutput(new_nid, oi), name: value_name_of(m, old_v)),
           );
           ofs' = ofs.push(remapped_fact_of(m, maps, old_v));
-          SkeletonVals(vals: ovs, facts: ofs, ids: empty_ids)
+          SkeletonVals(vals: ovs', facts: ofs', ids: empty_ids)
         };
         vs' = step.vals;
         fs' = step.facts;
       };
-      SkeletonVals(vals: vs, facts: fs, ids: empty_ids)
+      SkeletonVals(vals: vs', facts: fs', ids: empty_ids)
     };
     out' = out with { regions = regs1, values = o_alloc.vals, edge_facts = o_alloc.facts };
   };
-  out
+  out'
 };
 
 /// Appends one materialized live node [old_nid] into [st] inside destination region [new_rid].
@@ -177,7 +177,7 @@ local materialize_one_node(
       initial vp = rk.out.value_pool;
       while k < old_ins.len;
       vp' = vp.push(map_val_id(batch, maps, get_int(old_ins, k, -1)));
-      vp
+      vp'
     }
   };
   in_len = vp_in.len - in_start;
@@ -189,7 +189,7 @@ local materialize_one_node(
     ov = get_int(old_outs, k, -1);
     mv = get_int(maps.value_map, ov, -1);
     vp' = vp.push(if mv >= 0 then mv else ov);
-    vp
+    vp'
   };
   out_len = vp_out.len - out_start;
   new_nid = rk.out.nodes.len;
@@ -234,7 +234,7 @@ local materialize_one_region(
     initial acc: [int] = [];
     while ri < old_reg.results.len;
     acc' = acc.push(map_val_id(batch, maps, get_int(old_reg.results, ri, -1)));
-    acc
+    acc'
   };
   empty_nodes: [int] = [];
   mat = loop ni {
@@ -244,7 +244,7 @@ local materialize_one_region(
     if get_int(maps.node_map, old_nid, -1) >= 0 && old_nid >= 0 && old_nid < m.nodes.len {
       st' = materialize_one_node(m, batch, maps, old_nid, new_rid, new_results, st);
     };
-    st
+    st'
   };
   if new_rid >= 0 && new_rid < mat.out.regions.len {
     nreg = mat.out.regions[new_rid] else #outOfBounds -> region_empty();
@@ -278,5 +278,5 @@ materialize_regions_and_nodes(
   if old_rid >= 0 && old_rid < m.regions.len {
     out' = materialize_one_region(m, batch, maps, old_rid, out);
   };
-  out
+  out'
 };

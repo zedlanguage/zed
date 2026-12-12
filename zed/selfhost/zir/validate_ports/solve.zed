@@ -73,7 +73,7 @@ solver_solve_all(s: ParametricSolver) -> #ok | #err(ZirError) {
         err' = #some(e);
       },
     };
-    (cur, err)
+    (cur', err')
   };
   match err {
     #some(e) -> #err(e),
@@ -83,7 +83,7 @@ solver_solve_all(s: ParametricSolver) -> #ok | #err(ZirError) {
         initial le: #none | #some(ZirError) = #none;
         while cid < s1.idx.callables.len && match le { #none -> true, #some(_) -> false };
         le' = match solver_check_escaping_lambda_state(s1, cid) { #err(e) -> #some(e), #ok -> #none };
-        le
+        le'
       };
       match lam_err { #some(e) -> #err(e), #none -> solver_check_non_token_origins(s1) }
     },
@@ -111,7 +111,7 @@ local solve_scc(s: ParametricSolver, scc_idx: int) -> #ok(ParametricSolver) | #e
     initial acc: [int] = [];
     while i < members.len;
     acc' = acc.push((members[i] else #outOfBounds -> node_id(-1)).raw);
-    acc
+    acc'
   };
   s1 = solver_wire_scc_edges(s, scc_idx, comp);
   match solver_materialize_and_check_scc(s1, scc_idx, comp) {
@@ -162,9 +162,9 @@ local check_outer_lam_refs(s: ParametricSolver, comp: [int], tbl: PolyViolTable)
         viol = PortViolation(region: r.lam_reg, node: r.lam_nid, value: r.value, reason: MSG_LAM_OUTER);
         v2' = poly_viol_table_set_if_absent(v2, get_int(s.val_poly_slot, r.value, -1), viol);
       };
-      (v2, e2)
+      (v2', e2')
     };
-    (vt, err)
+    (vt', err')
   };
   match err { #some(e) -> #err(e), #none -> #ok(vt) }
 }
@@ -208,9 +208,9 @@ local summarize_scc_regions(s: ParametricSolver, comp: [int], tbl: PolyViolTable
           v2' = pv;
         },
       };
-      (c, v2, e2)
+      (c', v2', e2')
     };
-    (cur, vt, err)
+    (cur', vt', err')
   };
   match err { #some(e) -> #err(e), #none -> #ok((s1, vt)) }
 }
@@ -276,15 +276,15 @@ local scc_minted_ports(s: ParametricSolver, comp: [int]) -> [SymId] {
       if k mod 2 == 1 {
         a' = a.push(k div 2);
       };
-      a
+      a'
     };
-    acc
+    acc'
   };
   uniq = sort_dedup_ints(all);
   loop i {
     initial out: [SymId] = [];
     while i < min(2, uniq.len);
     out' = out.push(sym_id(get_int(uniq, i, -1)));
-    out
+    out'
   }
 }

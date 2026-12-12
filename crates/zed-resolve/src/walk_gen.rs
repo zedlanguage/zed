@@ -5,11 +5,20 @@ use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
     BindTarget, BoundaryItem, Decl, DeclId, DisplayExpr, ElseArm, Expr, ExprId, ForGen, IndexKey,
-    InitTarget, MatchArm, Param, Stmt, StmtId, TypeId, primed_base_name,
+    InitTarget, MatchArm, Param, Stmt, StmtId, TypeId, collect_loop_primed_targets,
+    primed_base_name,
 };
 
-use crate::model::{DefId, DefKind, ScopeKind, Visibility};
+use crate::model::{DefId, DefKind, Resolution, ScopeKind, Visibility};
 use crate::walk::{WalkCtx, Work};
+
+fn bind_unmarked(sym: SymId, span: Span) -> Work {
+    Work::BindLocal {
+        target: BindTarget::Name(sym),
+        span,
+        must_read: false,
+    }
+}
 
 pub(crate) fn push_for(
     gens: &[ForGen],
@@ -95,7 +104,15 @@ impl WalkCtx<'_> {
             } else {
                 default_must_read && (local || !is_primed)
             };
-            if let Some(def_id) = self.define_loop_self_local(*loop_sym, span, must_read) {
+            let def_opt = if is_primed && self.in_for_or_loop_scope() {
+                match self.env.lookup_value(*loop_sym) {
+                    Some(Resolution::Single(d)) => Some(d),
+                    _ => self.define_loop_self_local(*loop_sym, span, must_read),
+                }
+            } else {
+                self.define_loop_self_local(*loop_sym, span, must_read)
+            };
+            if let Some(def_id) = def_opt {
                 work.push(Work::LeaveDeclBody(def_id));
                 work.push(Work::Expr(value));
                 work.push(Work::EnterDeclBody(def_id));
@@ -105,20 +122,28 @@ impl WalkCtx<'_> {
                 return;
             }
         }
-
         let mut in_loop: Option<bool> = None;
         for (idx, target) in targets.iter().enumerate().rev() {
             let exposed = dot_assign && meta.is_some_and(|m| m.target_exposed(idx));
-            let is_primed_update = (dot_assign || !local)
-                && matches!(
-                    target,
-                    BindTarget::Name(sym) if primed_base_name(self.interner, *sym).is_some()
-                )
-                && *in_loop.get_or_insert_with(|| self.in_for_or_loop_scope());
+            let psym = match target {
+                BindTarget::Name(s) if primed_base_name(self.interner, *s).is_some() => Some(*s),
+                _ => None,
+            };
+            let is_primed =
+                psym.is_some() && *in_loop.get_or_insert_with(|| self.in_for_or_loop_scope());
+            if is_primed
+                && let Some(s) = psym
+                && let Some(res) = self.env.lookup_value(s)
+            {
+                if exposed {
+                    self.mark_resolution_read(res);
+                }
+                continue;
+            }
             let must_read = if dot_assign {
-                !exposed && !is_primed_update
+                !exposed && !is_primed
             } else {
-                default_must_read && !is_primed_update
+                default_must_read && !is_primed
             };
             work.push(Work::BindLocal {
                 target: *target,
@@ -185,6 +210,7 @@ impl WalkCtx<'_> {
             self.step_bind_local(BindTarget::Name(t), span, false);
         }
         self.prebind_loop_block_fns(&stmts_vec, body_span);
+        self.prebind_loop_primed_vars(body, span);
         let first_keyed = self.collect_first_keyed_loop_inits(&stmts_vec);
 
         work.push(Work::ExitScope);
@@ -229,6 +255,21 @@ impl WalkCtx<'_> {
         out
     }
 
+    fn prebind_loop_primed_vars(&mut self, body: ExprId, loop_span: Span) {
+        for (psym, owned) in collect_loop_primed_targets(self.arena, self.interner, body) {
+            if owned || self.env.lookup_value(psym).is_none() {
+                let _ = self.env.define_value(
+                    psym,
+                    DefKind::Local,
+                    Visibility::Local,
+                    loop_span,
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+
     fn prebind_loop_block_fns(&mut self, stmts: &[StmtId], fallback_span: Span) {
         for &stmt_id in stmts {
             let Some(Stmt::Decl(raw_decl)) = self.arena.stmt(stmt_id) else {
@@ -262,61 +303,18 @@ impl WalkCtx<'_> {
                 ty,
                 value,
             } => {
-                let local_flag = *local;
-                let targets_vec = targets.clone();
-                let ty_opt = *ty;
-                let val_expr = *value;
+                let (lf, ts, t_opt, val) = (*local, targets.clone(), *ty, *value);
                 let meta = self.arena.stmt_dot_meta(sid);
-                self.push_scoped_bind(
-                    local_flag,
-                    &targets_vec,
-                    ty_opt,
-                    val_expr,
-                    local_flag,
-                    meta,
-                    span,
-                    work,
-                );
-            }
-            Stmt::Decl(did) => {
-                if !self.is_dot_assign()
-                    && let Some(Decl::Bind {
-                        local: false,
-                        targets,
-                        ty,
-                        value,
-                    }) = self.arena.decl(*did)
-                {
-                    let dspan = self.arena.decl_span(*did).unwrap_or(span);
-                    let targets_vec = targets.clone();
-                    let ty_opt = *ty;
-                    let val_expr = *value;
-                    self.push_scoped_bind(
-                        false,
-                        &targets_vec,
-                        ty_opt,
-                        val_expr,
-                        false,
-                        None,
-                        dspan,
-                        work,
-                    );
-                } else {
-                    work.push(Work::Stmt(sid));
-                }
+                self.push_scoped_bind(lf, &ts, t_opt, val, lf, meta, span, work);
             }
             Stmt::Initial { target, value, .. } if first_keyed.contains(&sid) => {
                 let sym = match target {
-                    InitTarget::FrameBoundary { field, .. } => Some(*field),
-                    InitTarget::Indexed { name, .. } => Some(*name),
+                    InitTarget::FrameBoundary { field, .. }
+                    | InitTarget::Indexed { name: field, .. } => Some(*field),
                     _ => None,
                 };
                 if let Some(s) = sym {
-                    work.push(Work::BindLocal {
-                        target: BindTarget::Name(s),
-                        span,
-                        must_read: false,
-                    });
+                    work.push(bind_unmarked(s, span));
                 }
                 push_initial(target, *value, span, work);
             }
@@ -328,21 +326,13 @@ impl WalkCtx<'_> {
 pub(crate) fn push_initial(target: &InitTarget, value: ExprId, span: Span, work: &mut Vec<Work>) {
     match target {
         InitTarget::Typed { name, ty } => {
-            work.push(Work::BindLocal {
-                target: BindTarget::Name(*name),
-                span,
-                must_read: false,
-            });
+            work.push(bind_unmarked(*name, span));
             work.push(Work::Expr(value));
             work.push(Work::Type(*ty));
         }
         InitTarget::Names(names) => {
             for &name in names.iter().rev() {
-                work.push(Work::BindLocal {
-                    target: BindTarget::Name(name),
-                    span,
-                    must_read: false,
-                });
+                work.push(bind_unmarked(name, span));
             }
             work.push(Work::Expr(value));
         }
@@ -389,11 +379,7 @@ fn push_scoped_index_body(keys: &[IndexKey], value: ExprId, span: Span, work: &m
                 iter,
                 span: kspan,
             } => {
-                work.push(Work::BindLocal {
-                    target: BindTarget::Name(name),
-                    span: kspan,
-                    must_read: false,
-                });
+                work.push(bind_unmarked(name, kspan));
                 work.push(Work::Expr(iter));
             }
             IndexKey::Expr { expr, .. } => work.push(Work::Expr(expr)),

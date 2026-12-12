@@ -70,7 +70,7 @@ compute_theta_plan_digest(plan: ThetaLoopPlan, it: StringInterner) -> Digest {
         debug_name: #none,
       );
     h' = write_gen_var(h, gv, it);
-    h
+    h'
   };
   // Hash step-local specs.
   h3 = loop i {
@@ -88,7 +88,7 @@ compute_theta_plan_digest(plan: ThetaLoopPlan, it: StringInterner) -> Digest {
         debug_name: #none,
       );
     h' = write_step_local(h, sl, it);
-    h
+    h'
   };
   // Hash stop guards and break checkpoints.
   h4 = loop i {
@@ -102,7 +102,7 @@ compute_theta_plan_digest(plan: ThetaLoopPlan, it: StringInterner) -> Digest {
         reads_primed: false,
       );
     h' = write_stop(h, st);
-    h
+    h'
   };
   h5 = loop i {
     initial h = h4.write_u64(plan.checkpoints.len);
@@ -116,7 +116,7 @@ compute_theta_plan_digest(plan: ThetaLoopPlan, it: StringInterner) -> Digest {
         reads_primed: false,
       );
     h' = write_checkpoint(h, cp);
-    h
+    h'
   };
   h6 = write_key_only_split(write_step_count(h5, plan.step_count), plan.key_only_split);
   h6.finish
@@ -298,13 +298,13 @@ local write_checkpoint(h: Hasher, cp: ThetaCheckpointSlot) -> Hasher {
     initial cur = h1.write_u64(cp.new_step_locals.len);
     while i < cp.new_step_locals.len;
     cur' = cur.write_u32(get_int(cp.new_step_locals, i, 0));
-    cur
+    cur'
   };
   loop i {
     initial cur = h2.write_u64(cp.depends_on_levels.len);
     while i < cp.depends_on_levels.len;
     cur' = cur.write_u32(get_int(cp.depends_on_levels, i, 0));
-    cur
+    cur'
   }
 }
 
@@ -340,7 +340,7 @@ local write_key_only_split(h: Hasher, split: ThetaKeyOnlySplit) -> Hasher {
     initial cur = h1;
     while i < split.key_only_slots.len;
     cur' = cur.write_u32(get_int(split.key_only_slots, i, 0));
-    cur
+    cur'
   };
   match split.cryptosafe_padded_bound {
     #none -> h2.write_option(false, hn -> hn),

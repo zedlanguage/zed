@@ -82,7 +82,7 @@ outer_lambda_bodies_of_node(m: ZirModule, idx: ReplayIndex, nid: int) -> [int] =
         if body >= 0 {
           out' = out.push(body);
         };
-        out
+        out'
       }
     },
     _ -> [],
@@ -111,7 +111,7 @@ local outputs_pure(m: ZirModule, nid: int) -> bool {
         ok' = false;
       };
     };
-    ok
+    ok'
   }
 }
 
@@ -130,7 +130,7 @@ local all_regions_pure(rids: [int], region_pure: [bool]) -> bool = loop i {
   if !get_bool(region_pure, rid, false) {
     ok' = false;
   };
-  ok
+  ok'
 };
 
 /// Exhaustive static purity category for all live `zir.ir_ops.PrimOp` variants.
@@ -359,7 +359,7 @@ local hof_remap_pure(
       if !body_ok {
         ok' = false;
       };
-      ok
+      ok'
     }
   },
 };
@@ -455,7 +455,7 @@ node_pure_total_with_table(m: ZirModule, idx: ReplayIndex, nid: int, region_pure
           if !get_bool(region_pure, arm.handler, false) {
             ok' = false;
           };
-          ok
+          ok'
         };
         def_ok = match def_arm { #none -> true, #some(d) -> get_bool(region_pure, d, false) };
         arms_ok && def_ok

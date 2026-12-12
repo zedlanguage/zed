@@ -77,7 +77,7 @@ solver_new(m: ZirModule) -> ParametricSolver {
     } else if is_concrete_non_state(ty) && !callable_is_lambda_capture_val(idx, m, i) {
       cn' = set_bool(cn, i, true);
     };
-    (fx, tm, cn)
+    (fx', tm', cn')
   };
   // Non-token producers can never carry a state token.
   conc2 = mark_initial_non_token_origins(m, fixed, conc);
@@ -86,7 +86,7 @@ solver_new(m: ZirModule) -> ParametricSolver {
     initial ps: [int] = [];
     while i < v_len;
     ps' = ps.push(i);
-    ps
+    ps'
   };
   ParametricSolver(
     m:,
@@ -210,7 +210,7 @@ solver_hint_zip(s: ParametricSolver, vals: [ValueId], take: int, tys: [ZirType])
     while i < n;
     ty: ZirType = tys[i] else #outOfBounds -> #unknown;
     cur' = solver_apply_ty_hint(cur, get_int(vals, i, -1), ty);
-    cur
+    cur'
   }
 }
 
@@ -254,7 +254,7 @@ solver_union_child_io(
         cur' = solver_union_vals(cur, fv, pv);
       };
     };
-    cur
+    cur'
   };
   // Results from r_off onward flow into the node outputs (and back into parameters for loops).
   n_res = max(creg.results.len - r_off, 0);
@@ -266,6 +266,6 @@ solver_union_child_io(
     cur' = if back && j < creg.params.len { solver_union_vals(c1, rv, get_int(creg.params, j, -1)) } else {
       c1
     };
-    cur
+    cur'
   }
 }

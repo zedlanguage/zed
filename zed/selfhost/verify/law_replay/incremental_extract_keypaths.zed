@@ -120,7 +120,7 @@ populate_extracted_keypaths(
         initial kps = acc;
         while pi < old_reg.params.len;
         kps' = copy_keypath(idx, old_reg.params[pi] else #outOfBounds -> -1, value_map, kps);
-        kps
+        kps'
       }
     } else { acc };
     acc' = loop j {
@@ -131,10 +131,10 @@ populate_extracted_keypaths(
         initial inner = kps;
         while oi < outs.len;
         inner' = copy_keypath(idx, outs[oi] else #outOfBounds -> -1, value_map, inner);
-        inner
+        inner'
       };
-      kps
+      kps'
     };
-    acc
+    acc'
   }
 };

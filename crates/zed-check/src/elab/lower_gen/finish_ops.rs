@@ -5,45 +5,44 @@
 #![forbid(unsafe_code)]
 
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BindTarget, Decl, Expr, ExprId, Stmt, primed_base_name};
+use zed_syntax::ast::{ExprId, primed_base_name};
 use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
-use crate::cone_walk::walk_expr_preorder;
 use crate::elab::block_elab::LoopBodyMode;
-use crate::elab::block_elab::kloop::BareSiteCtx;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, pop_val};
 use crate::elab::lower_gen::loop_guards::maybe_append_broken_post_theta_frame;
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
 use crate::elab::lower_gen_body::LoopLowerState;
 use crate::elab::lower_gen_break::collect_expr_ident_syms;
 use crate::elab::lower_gen_loop_ops::emit_array_get;
-use crate::elab::lower_gen_parse::{
-    BreakEntry, ParsedLoopBody, PrimedUpdateKind, bind_loop_scope_vars,
-};
-use crate::elab::unwrap_annotated;
-use crate::env::TypedUnit;
-use crate::gen_check::GenLoopPlan;
+use crate::elab::lower_gen_parse::{BreakEntry, PrimedUpdateKind, bind_loop_scope_vars};
+use crate::elab::lower_gen_plan::StepItem;
+
+pub(crate) use crate::elab::kernel_bridge_flow::gen_loop_init::classify_bare_eval_site;
 
 /// Evaluation site for a Form 1 / Form 3 loop's trailing bare expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BareEvalSite {
-    /// Bare expression reads only `initial` generation variables and outer
-    /// scope (pure, no `step_var`, no `step_locals`, no primed names, no
-    /// self-lookback, no in-step mutation/push/break/return). Evaluated once
-    /// post-`Theta` on the final committed generation state.
+    /// Pure tail reading only primed `x'` and/or outer scope (no unprimed `x`,
+    /// no `step_var`, no `step_locals`, no `::frames`, no effects). Evaluated
+    /// once post-`Theta` on the final committed generation state (`s_N`, or `s_0`
+    /// on 0 steps). Zero per-step bare slot!
     PostTheta,
-    /// Bare expression reads `step_var`, a `step_local`, primed state,
-    /// self-lookback, or carries an in-step effect/control form. Evaluated per
-    /// completed step after primed updates commit so generation variables read
-    /// their committed post-step values.
-    PerStepPostCommit,
+    /// Pure tail reading unprimed `x` (and optionally `x'` / outer scope), with
+    /// no `step_var`, no `step_locals`, no `::frames`, no effects. Evaluated per
+    /// completed step on `(x := s_i, x' := s_{i+1})` so `x` returns the
+    /// penultimate value `s_{N-1}`, with post-`Theta` `(s_0, s_0)` / `(s_k, s_k)`
+    /// fallback on 0 steps or `break;`.
+    PerStepStateOnly,
+    /// Tail reading `step_var`, `step_locals`, `::frames`, or carrying effects /
+    /// control flow. Evaluated per completed step on `(x := s_i, x' := s_{i+1})`
+    /// (zero-step `#outOfBounds`, broken-step `#skippedByBreak`).
+    PerStepInStep,
 }
 
-/// Continuation frame for evaluating a pure [`BareEvalSite::PostTheta`] Form-3
-/// bare expression once after `Theta` (and any zero-step `outer_gamma`) exits.
+/// Continuation frame for evaluating a post-`Theta` Form-3 bare expression (or
+/// `PerStepStateOnly` zero-step/break fallback) after `Theta` exits.
 pub(crate) struct PostThetaBareFrame {
     pub(crate) parent: RegionId,
     pub(crate) eval_reg: RegionId,
@@ -52,6 +51,7 @@ pub(crate) struct PostThetaBareFrame {
     pub(crate) steps: ValueId,
     pub(crate) frames_map: ValueId,
     pub(crate) broke: ValueId,
+    pub(crate) fallback_locals: Option<(ValueId, usize)>,
     pub(crate) track_frames: bool,
     pub(crate) has_barriers: bool,
     pub(crate) frame_bound: Option<u64>,
@@ -61,144 +61,6 @@ pub(crate) struct PostThetaBareFrame {
     pub(crate) pre_val_len: usize,
     pub(crate) scope_mark: ScopeMark,
     pub(crate) span: Span,
-}
-
-/// Classifies whether a Form 1/3 loop's `bare_eid` can evaluate once
-/// post-`Theta` on the final committed generation state or must evaluate per
-/// completed step after primed updates commit.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bare-site classifier inspects ast, resolution, effects, binder defs, loop plan, parsed body, loop span, and bare expr"
-)]
-#[must_use]
-pub(crate) fn classify_bare_eval_site(
-    ast: &AstArena,
-    resolved: &ResolvedUnit,
-    typed: &TypedUnit,
-    interner: &Interner,
-    binder_defs: &FastHashMap<(SymId, Span), DefId>,
-    plan: &GenLoopPlan,
-    parsed: &ParsedLoopBody,
-    loop_span: Span,
-    bare_eid: ExprId,
-) -> BareEvalSite {
-    let eff = typed.effects.expr_effects(bare_eid);
-    if eff.writes_external || eff.reads_external {
-        return BareEvalSite::PerStepPostCommit;
-    }
-    let ctx = BareSiteCtx::new(
-        ast,
-        resolved,
-        interner,
-        binder_defs,
-        plan,
-        parsed,
-        loop_span,
-    );
-    let mut work: Vec<(ExprId, u32, u32)> = vec![(bare_eid, 0, 0)];
-    let mut fn_roots: FastHashSet<ExprId> = FastHashSet::default();
-    let mut uses_step = false;
-    while !uses_step && let Some((sub_root, loop_d, fn_d)) = work.pop() {
-        walk_expr_preorder(ast, sub_root, |eid| {
-            if uses_step {
-                return false;
-            }
-            if eid != sub_root && fn_roots.remove(&eid) {
-                work.push((eid, loop_d, fn_d + 1));
-                return false;
-            }
-            if ctx.node_taints(eid, loop_d)
-                || block_taints_and_record_fns(ast, interner, eid, loop_d, fn_d, &mut fn_roots)
-            {
-                uses_step = true;
-                return false;
-            }
-            defer_nested_scope(ast, eid, loop_d, fn_d, &mut work)
-        });
-    }
-    if uses_step {
-        BareEvalSite::PerStepPostCommit
-    } else {
-        BareEvalSite::PostTheta
-    }
-}
-
-fn block_taints_and_record_fns(
-    ast: &AstArena,
-    interner: &Interner,
-    eid: ExprId,
-    loop_d: u32,
-    fn_d: u32,
-    fn_roots: &mut FastHashSet<ExprId>,
-) -> bool {
-    let Some(Expr::Block { stmts, .. }) = ast.expr(eid) else {
-        return false;
-    };
-    let has_primed = |ts: &[BindTarget]| {
-        ts.iter()
-            .any(|t| matches!(t, BindTarget::Name(s) if primed_base_name(interner, *s).is_some()))
-    };
-    for &sid in stmts {
-        match ast.stmt(sid) {
-            Some(Stmt::Break | Stmt::Push { .. } | Stmt::Emit { .. }) if loop_d == 0 => {
-                return true;
-            }
-            Some(Stmt::Return(_)) if fn_d == 0 => return true,
-            Some(Stmt::Bind { targets, .. }) if loop_d == 0 && has_primed(targets) => return true,
-            Some(Stmt::Decl(did)) => match ast.decl(unwrap_annotated(ast, *did)) {
-                Some(Decl::Push { .. }) if loop_d == 0 => return true,
-                Some(Decl::Bind { targets, .. }) if loop_d == 0 && has_primed(targets) => {
-                    return true;
-                }
-                Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
-                    fn_roots.insert(*body);
-                    for p in params {
-                        if let Some(d) = p.default {
-                            fn_roots.insert(d);
-                        }
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    false
-}
-
-fn defer_nested_scope(
-    ast: &AstArena,
-    eid: ExprId,
-    loop_d: u32,
-    fn_d: u32,
-    work: &mut Vec<(ExprId, u32, u32)>,
-) -> bool {
-    match ast.expr(eid) {
-        Some(Expr::Loop { body, .. }) => {
-            work.push((*body, loop_d + 1, fn_d));
-            false
-        }
-        Some(Expr::For { gens, guard, body }) => {
-            work.push((*body, loop_d + 1, fn_d));
-            if let Some(g) = *guard {
-                work.push((g, loop_d + 1, fn_d));
-            }
-            for g in gens.iter().rev() {
-                work.push((g.iter, loop_d, fn_d));
-            }
-            false
-        }
-        Some(Expr::Lambda { params, body }) => {
-            work.push((*body, loop_d, fn_d + 1));
-            for p in params.iter().rev() {
-                if let Some(d) = p.default {
-                    work.push((d, loop_d, fn_d + 1));
-                }
-            }
-            false
-        }
-        _ => true,
-    }
 }
 
 /// Binds only `plan.gen_vars` in `ctx`'s scope (leaving `step_var`,
@@ -217,8 +79,25 @@ pub(crate) fn bind_loop_gen_vars_only(
     }
 }
 
-/// Schedules strictly iterative post-`Theta` evaluation of a pure Form-3 bare
-/// expression on the final committed `gen_buf` (`final_6[1]`).
+/// Binds every generation variable's canonical primed `DefId` (`(x', loop_span)`)
+/// to `gen_vals[idx]`.
+pub(crate) fn bind_loop_primed_vars(
+    ctx: &mut ZirLowerer<'_>,
+    st: &LoopLowerState,
+    gen_vals: &[ValueId],
+) {
+    for (idx, gv) in st.plan.gen_vars.iter().enumerate() {
+        if let Some(base) = ctx.interner.resolve(gv.name)
+            && let Some(psym) = ctx.interner.get(&format!("{base}'"))
+            && let Some(&def_id) = ctx.binder_defs.get(&(psym, st.span))
+        {
+            ctx.bind_local(def_id, Some(psym), gen_vals[idx]);
+        }
+    }
+}
+
+/// Schedules strictly iterative post-`Theta` evaluation of a pure `PostTheta`
+/// or `PerStepStateOnly` Form-3 bare expression on `final_6[1]`.
 pub(crate) fn schedule_post_theta_bare_expr(
     ctx: &mut ZirLowerer<'_>,
     st: LoopLowerState,
@@ -250,7 +129,17 @@ pub(crate) fn schedule_post_theta_bare_expr(
             ctx, eval_reg, final_6[1], idx, fact, st.span,
         ));
     }
-    bind_loop_gen_vars_only(ctx, &st, &final_gen_vals);
+    bind_loop_primed_vars(ctx, &st, &final_gen_vals);
+    let fallback_locals = match st.body_mode {
+        LoopBodyMode::BareExpr {
+            site: BareEvalSite::PerStepStateOnly,
+            ..
+        } => {
+            bind_loop_gen_vars_only(ctx, &st, &final_gen_vals);
+            st.bare_slot.map(|slot| (final_6[2], slot))
+        }
+        _ => None,
+    };
     let frame = PostThetaBareFrame {
         parent: st.parent,
         eval_reg,
@@ -259,6 +148,7 @@ pub(crate) fn schedule_post_theta_bare_expr(
         steps: final_6[0],
         frames_map: final_6[3],
         broke: final_6[4],
+        fallback_locals,
         track_frames: st.track_frames,
         has_barriers: st.has_barriers,
         frame_bound: st.frame_bound,
@@ -279,16 +169,62 @@ pub(crate) fn schedule_post_theta_bare_expr(
     work.push(LowerStep::EnterExpr(bare_eid));
 }
 
-/// Finalizes a post-`Theta` Form-3 bare expression, appending any broken-step
-/// frame record, closing any fallible guard `Gamma`, and recording facet slots.
+/// Finalizes a post-`Theta` Form-3 bare expression (or `PerStepStateOnly`
+/// zero-step/break fallback), appending any broken-step frame record, closing
+/// any fallible guard `Gamma`, and recording facet slots.
 pub(crate) fn finish_post_theta_bare_expr(
     ctx: &mut ZirLowerer<'_>,
     frame: PostThetaBareFrame,
     vals: &mut Vec<ValueId>,
     facet_slots: &mut FastHashMap<ValueId, (ValueId, Option<ValueId>)>,
 ) {
-    let bare_val = pop_val(vals);
+    let post_val = pop_val(vals);
     ctx.rollback_scope(frame.scope_mark);
+    let bare_val = if let Some((locals_buf, bare_slot)) = frame.fallback_locals {
+        let zero = ctx.emit_const(
+            frame.eval_reg,
+            ConstVal::Int(zed_num::Int::from(0)),
+            EdgeFact::typed(ZirType::Int),
+            frame.span,
+        );
+        let bool_f = EdgeFact::typed(ZirType::Bool);
+        let is_zero = ctx.emit_prim(
+            frame.eval_reg,
+            PrimOp::Eq,
+            &[frame.steps, zero],
+            bool_f.clone(),
+            frame.span,
+        );
+        let use_fb = ctx.emit_prim(
+            frame.eval_reg,
+            PrimOp::Or,
+            &[is_zero, frame.broke],
+            bool_f,
+            frame.span,
+        );
+        let (br_step, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+        let step_v = emit_array_get(
+            ctx,
+            br_step,
+            locals_buf,
+            bare_slot,
+            &frame.bare_fact,
+            frame.span,
+        );
+        ctx.set_region_results(br_step, &[step_v]);
+        let (br_fb, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+        ctx.set_region_results(br_fb, &[post_val]);
+        ctx.emit_gamma(
+            frame.eval_reg,
+            use_fb,
+            &[],
+            &[br_step, br_fb],
+            &frame.bare_fact,
+            frame.span,
+        )
+    } else {
+        post_val
+    };
     let frames_ok = maybe_append_broken_post_theta_frame(ctx, &frame, bare_val);
     if let Some((is_err, br_ok, br_err)) = frame.guard_gamma {
         ctx.cur_region = frame.parent;
@@ -364,7 +300,7 @@ fn materialize_fresh_facet_val(
 pub(crate) fn materialize_level_refs(
     ctx: &mut ZirLowerer<'_>,
     st: &LoopLowerState,
-    level_slots: &[usize],
+    level_items: &[StepItem],
     cp_idx: usize,
 ) {
     if let Some(t_sym) = st.plan.step_var
@@ -372,10 +308,22 @@ pub(crate) fn materialize_level_refs(
     {
         ctx.bind_local(def_id, Some(t_sym), st.cur_t);
     }
-    let mut roots: Vec<ExprId> = Vec::with_capacity(level_slots.len() + 2);
-    for &slot in level_slots {
-        if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
-            roots.push(st.parsed.step_local_stmts[pos].value);
+    let mut roots: Vec<ExprId> = Vec::with_capacity(level_items.len() + 2);
+    for &item in level_items {
+        match item {
+            StepItem::Local(slot) => {
+                if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
+                    roots.push(st.parsed.step_local_stmts[pos].value);
+                }
+            }
+            StepItem::Primed(u) => {
+                if let Some(upd) = st.parsed.primed_updates.get(u) {
+                    match upd.kind {
+                        PrimedUpdateKind::Direct { expr: e, .. }
+                        | PrimedUpdateKind::CondTree(e) => roots.push(e),
+                    }
+                }
+            }
         }
     }
     if let Some(entries) = st.parsed.breaks_by_level.get(cp_idx) {
@@ -401,6 +349,33 @@ pub(crate) fn materialize_level_refs(
                 &st.gen_facts[gv_idx],
                 st.span,
             );
+            ctx.bind_local(def_id, Some(sym), v);
+        } else if let Some(base_str) = primed_base_name(ctx.interner, sym)
+            && let Some(base_sym) = ctx.interner.get(base_str)
+            && let Some(&gv_idx) = st.gen_var_idx.get(&base_sym)
+            && let Some(&def_id) = ctx.binder_defs.get(&(sym, st.span))
+        {
+            let v = if st.computed_primed.get(gv_idx).copied().unwrap_or(false)
+                && let Some(base) = st.primed_buf_base
+            {
+                emit_array_get(
+                    ctx,
+                    st.cur_reg,
+                    st.cur_locals_buf,
+                    base + gv_idx,
+                    &st.gen_facts[gv_idx],
+                    st.span,
+                )
+            } else {
+                emit_array_get(
+                    ctx,
+                    st.cur_reg,
+                    st.cur_gen_state,
+                    gv_idx,
+                    &st.gen_facts[gv_idx],
+                    st.span,
+                )
+            };
             ctx.bind_local(def_id, Some(sym), v);
         } else {
             load_computed_local_sym(ctx, st, sym);
@@ -441,7 +416,24 @@ pub(crate) fn materialize_post_checkpoint(ctx: &mut ZirLowerer<'_>, st: &mut Loo
         ));
     }
     bind_loop_scope_vars(ctx, st, st.cur_t, &old_gen);
+    let mut next_gen = old_gen.clone();
+    if let Some(base) = st.primed_buf_base {
+        for (gv_idx, fact) in st.gen_facts.iter().enumerate() {
+            if st.computed_primed.get(gv_idx).copied().unwrap_or(false) {
+                next_gen[gv_idx] = emit_array_get(
+                    ctx,
+                    st.cur_reg,
+                    st.cur_locals_buf,
+                    base + gv_idx,
+                    fact,
+                    st.span,
+                );
+            }
+        }
+    }
+    bind_loop_primed_vars(ctx, st, &next_gen);
     st.old_gen_vals = old_gen;
+    st.next_gen_vals = next_gen;
 
     let mut roots: Vec<ExprId> = Vec::new();
     for stmt in &st.parsed.step_local_stmts {
@@ -468,7 +460,7 @@ pub(crate) fn materialize_post_checkpoint(ctx: &mut ZirLowerer<'_>, st: &mut Loo
     roots.extend(st.parsed.while_conds.iter().copied());
     if let LoopBodyMode::BareExpr {
         expr: bare,
-        site: BareEvalSite::PerStepPostCommit,
+        site: BareEvalSite::PerStepInStep | BareEvalSite::PerStepStateOnly,
     } = st.body_mode
     {
         roots.push(bare);

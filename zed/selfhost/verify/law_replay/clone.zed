@@ -76,7 +76,7 @@ inline_region_into(
     p = src_reg.params[i] else #outOfBounds -> -1;
     a = arg_vals[i] else #outOfBounds -> -1;
     vm' = vm.set(p, replay_batch_resolve(ctx0.batch, a));
-    vm
+    vm'
   };
   nst = loop i {
     initial c = ctx0;
@@ -108,7 +108,7 @@ inline_region_into(
     while i < src_reg.results.len;
     rv = src_reg.results[i] else #outOfBounds -> -1;
     acc' = acc.push(map_or_resolve(drained, nst.vm, rv));
-    acc
+    acc'
   };
   InlineRegionOut(batch: drained.batch, module: drained.module, results:)
 }
@@ -155,7 +155,7 @@ local any_in_map(vals: [int], needles: Map(int, bool)) -> bool = loop i {
   if needles.contains(vals[i] else #outOfBounds -> -1) {
     hit' = true;
   };
-  hit
+  hit'
 };
 
 /// Iteratively checks whether [root] or any nested child region references any value in [needles].
@@ -199,7 +199,7 @@ region_tree_uses_any_set(m: ZirModule, root: int, needles: Map(int, bool)) -> bo
               initial sk = s;
               while k < kids.len;
               sk' = sk.push(kids[k] else #outOfBounds -> -1);
-              sk
+              sk'
             };
           };
           {
@@ -214,7 +214,7 @@ region_tree_uses_any_set(m: ZirModule, root: int, needles: Map(int, bool)) -> bo
       };
     },
   };
-  found
+  found'
 };
 
 /// Returns `true` iff [pred] is a 2-arg `(k, v) -> bool` lambda whose value parameter is unused.
@@ -253,7 +253,7 @@ is_key_only_binary_pred(m: ZirModule, idx: ReplayIndex, pred: int) -> bool = mat
               if is_lp1 {
                 ok' = false;
               };
-              ok
+              ok'
             }
           }
         }

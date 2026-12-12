@@ -265,8 +265,8 @@ bad_hole(x: int) -> int = ?;                                          // ✗ E_T
 
 ## 5. Loops, Generations, Carry-Forward, & `::frames` Lookback ([`03-04 §4.1–§4.6`](./03-core-calculus-and-semantics/04-generations-and-recursion.md#41-mutable-state-as-gen---t), [`03-05b §3`](./03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md#3-path-sensitive-single-mutation-per-loop-iteration-enforcement))
 
-- **Generations:** `loop [t] { initial [.]acc = 0; while c; | until c; [if stop { break; };] acc' = next; [tail] }` (Form 3 returns bare `tail`; Form 2 exposes `.x` fields on the result, commonly extracted inline via `loop i { initial .out: [int] = []; while i < n; out' = out.push(i); }.out`). `for x in xs { ... }` also supports `while`/`until`/`break;` stops.
-- **Carry-forward & single-write:** Unwritten state carries forward automatically — **never** write `x' = x;` (`W_REDUNDANT_SELF_NEXT_ASSIGN`; shadowed local `x = f(); x' = x;` is clean). Writing `x'` twice on one path fails (`E_DUPLICATE_NEXT_STATE_ASSIGN`), as does `.x' = ...;` (`E_DOT_ON_STATE_UPDATE`).
+- **Generations:** `loop [t] { initial [.]acc = 0; while c; | until c; [if stop { break; };] [.]acc' = next; [tail] }` (Form 3 returns bare `tail` — write `acc'` for the final value since bare `acc` always holds the pre-update value of step `t` and returns the penultimate value; Form 2 exposes `.x` via `initial .x` or `.x'` via top-level `.x' = ...;`, commonly extracted inline via `loop i { initial .out: [int] = []; while i < n; out' = out.push(i); }.out` or `loop i { initial acc = 0; ... .acc' = acc + v; }.acc'`). Any statement or expression inside the loop body (except pre-step `while` guards, which emit `E_GEN_PRIMED_READ`) may read `acc'`, DAG-scheduled strictly after `acc' = ...` computes (cycles fail closed with `E_GEN_BREAK_CHECKPOINT_CYCLE`). `for x in xs { ... }` also supports `while`/`until`/`break;` stops.
+- **Carry-forward & single-write:** Unwritten state carries forward automatically — **never** write `x' = x;` (`W_REDUNDANT_SELF_NEXT_ASSIGN`; shadowed local `x = f(); x' = x;` is clean). Writing `x'` twice on one path fails (`E_DUPLICATE_NEXT_STATE_ASSIGN`), as does nested/non-loop `.x' = ...;` (`E_DOT_ON_STATE_UPDATE`).
 - **Lookback, retention, & disjoint mutation:** Inside a named loop `w = loop t { ... }`, read earlier steps with proved lag `k >= 1` via `w::frames[t - k].x` and seed negative sentinels via `initial w::frames[-2].p = -1;`. Outside the loop, bound retained history with `w::frames with bound(k)` (`O(k)` ring; zero history allocated unless `::frames` is demanded in runtime code). `break;` checkpoints tag skipped step fields with `#skippedByBreak`. Disjoint in-place mutation uses `xs*.push(v)` / `g[j]*.relax(d)` with static injectivity proofs.
 
 ```zed
@@ -280,7 +280,7 @@ sum_evens(n: int) -> int = loop i {
   if i mod 2 == 0 {
     acc' = acc + i;
   };
-  acc
+  acc'
 };
 
 // Form 2 loop exposing `.total` while keeping `cur` private; early exit via `break` at `i == 3`.
@@ -304,11 +304,11 @@ main() -> int {
 ```zed
 // ✗ Rejected (exact diagnostics):
 // ✗ E_DUPLICATE_NEXT_STATE_ASSIGN
-f() -> int = loop i { initial x = 0; while i < 3; x' = x + 1; x' = x + 2; x };
+f() -> int = loop i { initial x = 0; while i < 3; x' = x + 1; x' = x + 2; x' };
 // ✗ W_REDUNDANT_SELF_NEXT_ASSIGN
-f(c: bool) -> int = loop i { initial x = 0; while i < 3; if c { x' = x + 1; } else { x' = x; }; x };
+f(c: bool) -> int = loop i { initial x = 0; while i < 3; if c { x' = x + 1; } else { x' = x; }; x' };
 // ✗ E_DOT_ON_STATE_UPDATE
-f() -> int = loop i { initial x = 0; while i < 3; .x' = x + 1; x };
+f(c: bool) -> int = loop i { initial x = 0; while i < 3; if c { .x' = x + 1; }; x' };
 ```
 
 ## 6. Collections, `as`/`into` Remaps, `><` Reductions, `.patch`/`.splice`, & `Stream`/DBSP ([`03-03 §3.1–§3.5`](./03-core-calculus-and-semantics/03-collections-and-remapping.md#31-the-remap-conservation-law), [`03-04 §4.5`](./03-core-calculus-and-semantics/04-generations-and-recursion.md#45-batch-mutation-patch-and-positional-edits-splice), [`03-05 §5.1–§5.3`](./03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md#51-unbounded-streams-and-hierarchical-wave-stamps))
@@ -368,7 +368,7 @@ popcount_loop8(x: int[0..=255]) -> int = loop i {
   initial acc = 0;
   while i < 8;
   acc' = acc + bitAnd(shr(x, i), 1);
-  acc
+  acc'
 };
 
 // Target-adaptive dispatch verified equivalent across both distinct implementations.

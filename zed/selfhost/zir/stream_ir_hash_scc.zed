@@ -129,7 +129,7 @@ local fill_zero_digests(n: int) -> [Digest] {
     initial out: [Digest] = [];
     while i < n;
     out' = out.push(z);
-    out
+    out'
   }
 }
 
@@ -145,7 +145,7 @@ local fill_empty_out_adj(k: int) -> [[SccOutEdge]] {
     initial out: [[SccOutEdge]] = [];
     while i < k;
     out' = out.push(empty_out_edges());
-    out
+    out'
   }
 }
 
@@ -244,7 +244,7 @@ local compute_scc_canonical_digest(k: int, part: PartitionState, in_adj: [SccInE
     members = part.classes[c] else #outOfBounds -> empty_ints();
     cinit = part.class_init[c] else #outOfBounds -> zero_digest();
     h' = h.write_u64(members.len).write_bytes(cinit.as_bytes);
-    h
+    h'
   };
   // Collect and sort all canonical intra-SCC quotient edges (src_class, slot, dst_class).
   def_in = SccInEdges(src0: -1, src1: -1);
@@ -255,7 +255,7 @@ local compute_scc_canonical_digest(k: int, part: PartitionState, in_adj: [SccInE
     ins = in_adj[dst] else #outOfBounds -> def_in;
     acc1 = maybe_push_canon_edge(acc, ins.src0, 0, dst_c, part.class_of);
     acc' = maybe_push_canon_edge(acc1, ins.src1, 1, dst_c, part.class_of);
-    acc
+    acc'
   };
   sorted = sort_canon_edges(raw_edges);
   def_e = CanonEdge(src_c: 0, slot: 0, dst_c: 0);
@@ -264,7 +264,7 @@ local compute_scc_canonical_digest(k: int, part: PartitionState, in_adj: [SccInE
     while i < sorted.len;
     e = sorted[i] else #outOfBounds -> def_e;
     h' = h.write_u32(e.src_c).write_tag(e.slot).write_u32(e.dst_c);
-    h
+    h'
   };
   h2.finish
 }
@@ -298,7 +298,7 @@ local hash_cyclic_scc(
     u = comp_at(comp, i);
     le' = set_int(le, u, epoch);
     li' = set_int(li, u, i);
-    (le, li)
+    (le', li')
   };
   // Compute initial per-vertex SCC digests and build intra-SCC in/out adjacency tables.
   (init_digs, in_adj, out_adj) = loop i {
@@ -319,7 +319,7 @@ local hash_cyclic_scc(
     digs' = digs.push(h2.finish);
     ina' = ina.push(ie2);
     outa' = outa2;
-    (digs, ina, outa)
+    (digs', ina', outa')
   };
   // Refine partition to canonical 1-WL fixed point and derive each member's α-digest.
   part = partition_refine(partition_from_init(init_digs), in_adj, out_adj);
@@ -334,7 +334,7 @@ local hash_cyclic_scc(
       .write_bytes(scc_bytes)
       .write_u32(get_int(part.class_of, i, 0));
     ds' = set_digest(ds, u, h.finish);
-    ds
+    ds'
   };
   (lep, lidx, digs_fin)
 }
@@ -374,6 +374,6 @@ compute_cyclic_stage_alpha_digests(plan: StreamPlan) -> [Digest] {
         digests' = digs2;
       };
     };
-    digests
+    digests'
   }
 }

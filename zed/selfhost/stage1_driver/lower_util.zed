@@ -292,6 +292,7 @@ local assign_primed_var(ro: LowerRo, st: LowerSt, nm: Utf8String, base: Utf8Stri
         (em1, cv) -> st with {
           b = em1.b,
           exts = em1.exts,
+          env = st.env.set(nm, cv),
           primed = st.primed.set(base, cv),
           primed_written = st.primed_written.insert(base),
         },

@@ -164,7 +164,7 @@ edit_batch_resolve(batch: EditBatch, vid: int) -> int = loop {
     cur' = nxt;
     hops' = hops + 1;
   };
-  cur
+  cur'
 };
 
 /// Extends [xs] with [fill_val] until its length reaches at least [target_len].
@@ -180,7 +180,7 @@ local grow_ints(xs: [int], target_len: int, fill_val: int) -> [int] = loop {
   initial out = xs;
   while out.len < target_len;
   out' = out.push(fill_val);
-  out
+  out'
 };
 
 /// Extends [xs] with [fill_val] until its length reaches at least [target_len].
@@ -196,7 +196,7 @@ local grow_bools(xs: [bool], target_len: int, fill_val: bool) -> [bool] = loop {
   initial out = xs;
   while out.len < target_len;
   out' = out.push(fill_val);
-  out
+  out'
 };
 
 /// Allocates output values and edge facts for node [nid] inside [region].
@@ -228,7 +228,7 @@ local alloc_node_outputs(
   facts' = facts.push(f);
   vp' = vp.push(vid);
   outs' = outs.push(vid);
-  OutputAlloc(vals:, facts:, vp:, outs:)
+  OutputAlloc(vals: vals', facts: facts', vp: vp', outs: outs')
 };
 
 /// Places newly emitted [nid] either into `insert_before` (anchored) or `regions[region]`.
@@ -392,7 +392,7 @@ edit_batch_create_region(
     vals' = vals.push(ValueDef(region: rid, origin: #regionParam(rid, i), name: #none));
     facts' = facts.push(f);
     params' = params.push(vid);
-    ParamAlloc(vals:, facts:, params:)
+    ParamAlloc(vals: vals', facts: facts', params: params')
   };
   regs1 = m.regions.push(Region(kind:, params: p_state.params, nodes: [], results: []));
   subst1 = grow_ints(batch.subst, p_state.vals.len, -1);
