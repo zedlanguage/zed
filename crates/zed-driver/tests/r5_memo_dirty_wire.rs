@@ -274,7 +274,7 @@ main() -> (Utf8String, int) = {
     // Verify direct Pre-PE JIT execution on heap-param + heap-return has zero leaks & real hits!
     let unit = compile_source(
         "memo_heap_jit.zed",
-        heap_legacy,
+        heap_dot,
         CompileConfig::at(MiddleEndLevel::Off),
     )?;
     let elab = unit.elaborated().ok_or("missing elaborated")?;

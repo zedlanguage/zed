@@ -10,7 +10,7 @@ expression ending in a value. Prefix internal helpers with `local`.
 local add_bias(x: int, bias: int) -> int = x + bias;
 
 compute(n: int) -> int = {
-    local doubled = n * 2;
+    doubled = n * 2;
     add_bias(doubled, 3)
 };
 

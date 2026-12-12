@@ -39,8 +39,8 @@ struct Point {
 shift_x(p: Point, dx: int) -> Point = p with { x = p.x + dx };
 
 main() -> int = {
-    local p0 = Point(x: 3, y: 4);
-    local p1 = shift_x(p0, 7);
+    p0 = Point(x: 3, y: 4);
+    p1 = shift_x(p0, 7);
     p1.x + p1.y
 };
 ```

@@ -230,6 +230,10 @@ fn b3_o1_tier_lookup_simd_target_and_tile_unroll_expect_zero() -> BenchRes {
     )?;
     log_report(&rep_from);
     rep_from.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+    rep_from.assert_bytes(BytesExpectation::MustAllocate)?;
+    if let Some(br) = rep_from.bytes_ratio {
+        assert!(br <= 1.5, "from_name lookup bytes ratio {br:.2}x > 1.5x");
+    }
     Ok(())
 }
 
