@@ -417,9 +417,7 @@ impl crate::walk::WalkCtx<'_> {
             push_call_args(Some(call_id), args, work);
             return;
         }
-        // C3-10: Do not emit UnresolvedName when UFCS candidates are empty so
-        // callable record/struct fields (`h.on_click(42)`) reach typechecking.
-        self.record_ufcs_resolution(call_id, method);
+        self.record_ufcs_resolution(call_id, method, span);
         push_call_args(Some(call_id), args, work);
         if !self.try_resolve_grammar_type_receiver(receiver, method) {
             work.push(Work::Expr(receiver));
@@ -442,19 +440,18 @@ impl crate::walk::WalkCtx<'_> {
             let _ = self.expr_res.insert(expr_id.0, res);
             return;
         }
-        self.record_ufcs_resolution(expr_id, field);
+        self.record_ufcs_resolution(expr_id, field, span);
         work.push(Work::Expr(receiver));
     }
 
-    fn record_ufcs_resolution(&mut self, expr_id: ExprId, method_name: SymId) {
+    fn record_ufcs_resolution(&mut self, expr_id: ExprId, method_name: SymId, span: Span) {
         if let Some(set_id) = self.env.lookup_ufcs_set(method_name) {
-            let _ = self.expr_res.insert(
-                expr_id.0,
-                Resolution::Ufcs {
-                    method_name,
-                    candidates: set_id,
-                },
-            );
+            let res = Resolution::Ufcs {
+                method_name,
+                candidates: set_id,
+            };
+            let _ = self.expr_res.insert(expr_id.0, res);
+            self.record_scope_ref(method_name, crate::model::Namespace::Value, span, res);
             self.mark_overload_set_read(set_id);
         }
     }

@@ -1,0 +1,136 @@
+//! Strictly iterative `O(S + D + R)` builder for immutable scope graphs.
+//!
+//! Mirrors: crates/zed-resolve/src/scope_graph_build.rs
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId, DefInfo, Namespace, ScopeId};
+
+import resolve.scope_graph.{
+  ScopeDeclEdge,
+  ScopeEdgeKind,
+  ScopeGraph,
+  ScopeGraphLog,
+  ScopeRefRecord,
+  scope_edge_specificity_rank,
+};
+
+import span.types.{Span};
+
+/// Computes iterative lexical nesting depths from a flat [parents] table in `O(S)`.
+///
+/// Mirrors depth computation in `scope_graph_build::build_scope_graph`.
+///
+/// ## Params
+/// - [parents]: Parent scope index per scope (`#none` for root).
+///
+/// ## Returns
+/// Dense array of lexical depths aligned 1-to-1 with [parents].
+compute_scope_depths(parents: [#none | #some(ScopeId)]) -> [int] {
+  st = loop i {
+    initial .depths: [int] = [];
+    while i < parents.len;
+    d = loop step {
+      initial .cur = i;
+      initial .acc = 0;
+      initial .done = false;
+      while !done && step < parents.len;
+      p = parents[cur] else #outOfBounds -> #none;
+      match p {
+        #none -> {
+          done' = true;
+        },
+        #some(pid) -> {
+          cur' = pid.raw;
+          acc' = acc + 1;
+          step' = step + 1;
+        },
+      };
+    }.acc;
+    depths' = depths.push(d);
+    i' = i + 1;
+  };
+  st.depths
+}
+
+/// Builds an immutable [ScopeGraph] from lexical scope parent links, spans, definitions, import log edges,
+/// and recorded references in strictly iterative `O(S + D + R)` time.
+///
+/// Mirrors `scope_graph_build::build_scope_graph`.
+///
+/// ## Params
+/// - [root_scope]: Root unit scope identifier.
+/// - [parents]: Parent link per scope.
+/// - [spans]: Source byte span per scope.
+/// - [defs]: Definition table for the resolved unit.
+/// - [log]: Accumulated import and wildcard edge log.
+/// - [refs]: Recorded identifier reference sites.
+///
+/// ## Returns
+/// Immutable [ScopeGraph] ready for IDE visibility and capture queries.
+build_scope_graph(
+  root_scope: ScopeId,
+  parents: [#none | #some(ScopeId)],
+  spans: [Span],
+  defs: [DefInfo],
+  log: ScopeGraphLog,
+  refs: [ScopeRefRecord],
+) -> ScopeGraph {
+  depths = compute_scope_depths(parents);
+  decl_st = loop i {
+    initial .edges: [ScopeDeclEdge] = [];
+    while i < defs.len;
+    match defs[i] {
+      #outOfBounds -> {},
+      info -> {
+        edge = ScopeDeclEdge(
+          name: info.name,
+          namespace: info.namespace,
+          edge: #edgeDecl,
+          def_id: DefId(raw: i),
+        );
+        edges' = edges.push(edge);
+      },
+    };
+    i' = i + 1;
+  };
+  imp_st = loop j {
+    initial .edges = decl_st.edges;
+    while j < log.import_edges.len;
+    match log.import_edges[j] {
+      #outOfBounds -> {},
+      ie -> {
+        edge = ScopeDeclEdge(name: ie.name, namespace: ie.namespace, edge: ie.edge, def_id: ie.def_id);
+        edges' = edges.push(edge);
+      },
+    };
+    j' = j + 1;
+  };
+  ScopeGraph(root_scope:, parents:, depths:, spans:, decl_edges: imp_st.edges, refs:)
+}
+
+/// Selects the higher-specificity [ScopeEdgeKind] according to `D < P < I < W`.
+///
+/// Mirrors specificity tie-breaking in `scope_graph_build::resolve_unit_in_env`.
+prefer_higher_specificity(
+  a: ScopeEdgeKind,
+  b: ScopeEdgeKind,
+) -> ScopeEdgeKind = if scope_edge_specificity_rank(a) <= scope_edge_specificity_rank(b) then a else b;
+
+/// Checks whether a candidate declaration `(name, ns)` already appears in [edges].
+scope_edges_has_name(edges: [ScopeDeclEdge], name: SymId, ns: Namespace) -> bool {
+  st = loop i {
+    initial .found = false;
+    while i < edges.len && !found;
+    match edges[i] {
+      #outOfBounds -> {},
+      e -> {
+        if e.name.raw == name.raw && e.namespace == ns {
+          found' = true;
+        };
+      },
+    };
+    i' = i + 1;
+  };
+  st.found
+}

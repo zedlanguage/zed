@@ -68,6 +68,13 @@ pub(crate) fn write_semantic_capabilities(w: &mut JsonWriter) {
     w.field_bool("hoverProvider", true);
     w.field_bool("definitionProvider", true);
     w.field_bool("inlayHintProvider", true);
+    w.begin_field_obj("completionProvider");
+    w.begin_field_arr("triggerCharacters");
+    w.str_val(".");
+    w.str_val("?");
+    w.end_arr();
+    w.field_bool("resolveProvider", false);
+    w.end_obj();
     w.begin_field_obj("semanticTokensProvider");
     w.begin_field_obj("legend");
     w.begin_field_arr("tokenTypes");
@@ -106,6 +113,7 @@ pub(crate) fn dispatch_session_request(
     match method {
         "textDocument/hover" => Some(handle_hover(session, docs, id, params)),
         "textDocument/definition" => Some(handle_definition(session, docs, id, params)),
+        "textDocument/completion" => Some(handle_completion(session, docs, id, params)),
         "textDocument/semanticTokens/full" => {
             Some(handle_semantic_tokens(session, docs, id, params))
         }
@@ -225,6 +233,41 @@ fn handle_definition(
     );
     w.end_obj();
     w.end_obj();
+    w.end_obj();
+    w.end_obj();
+    w.finish()
+}
+
+fn handle_completion(
+    session: &mut LspWorkspaceSession,
+    docs: &zed_hash::FastHashMap<String, String>,
+    id: &RpcId,
+    params: Option<&JsonVal>,
+) -> String {
+    let (uri, src) = match sync_doc_from_params(session, docs, id, params) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let (line, col) = match resolve_scalar_pos(&src, id, params) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let items = session.complete(&uri, line, col);
+    let mut w = begin_rpc_response(128 + items.len() * 128, id);
+    w.begin_field_obj("result");
+    w.field_bool("isIncomplete", false);
+    w.begin_field_arr("items");
+    for (rank, it) in items.iter().enumerate() {
+        w.begin_obj();
+        w.field_str("label", &it.label);
+        w.field_usize("kind", it.kind.lsp_code() as usize);
+        w.field_opt_str("detail", it.detail.as_deref());
+        w.field_str("insertText", &it.insert_text);
+        w.field_str("sortText", &format!("{rank:05}"));
+        w.field_bool("subtypeCompatible", it.subtype_compatible);
+        w.end_obj();
+    }
+    w.end_arr();
     w.end_obj();
     w.end_obj();
     w.finish()

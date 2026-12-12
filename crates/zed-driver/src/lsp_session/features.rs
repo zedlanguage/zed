@@ -175,6 +175,13 @@ pub fn build_span_index(unit: &CompiledUnit, user_byte_len: usize) -> Vec<SpanFa
             is_def: false,
         });
     }
+    super::member_spans::append_member_resolution_spans(
+        unit,
+        sf,
+        sf.text(),
+        user_byte_len,
+        &mut entries,
+    );
     entries.sort_by_key(|e| (e.start_byte, e.end_byte, !e.is_def));
     entries
 }

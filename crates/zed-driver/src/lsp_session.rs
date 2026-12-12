@@ -6,8 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod completion;
+mod completion_dot;
 pub mod features;
 mod live_ops;
+mod member_spans;
 mod span_lookup;
 pub mod tokens;
 pub mod types;
@@ -26,6 +29,7 @@ use crate::live_eval::{
 use crate::live_patch::{LivePatchCap, LivePatchEngine};
 use crate::pipeline::{CompileConfig, CompiledUnit, compile_source_with_mode};
 
+pub use completion::{CompletionItemKind, LspCompletionItem};
 pub use features::{
     InlayFact, InlayFactKind, LspHoverInfo, LspLocation, SpanFactEntry, SpanLookupIndex,
 };
@@ -297,6 +301,29 @@ impl LspWorkspaceSession {
             start_byte: entry.def_start_byte,
             end_byte: entry.def_end_byte,
         })
+    }
+
+    /// Type-directed completion at 0-based `(line, col)` in `uri`, backed by
+    /// `ResolvedUnit`'s immutable scope graph and `TypedUnit` (without re-parsing).
+    #[must_use]
+    pub fn complete(&self, uri: &str, line: usize, col: usize) -> Vec<LspCompletionItem> {
+        let Some(&idx) = self.by_uri.get(uri) else {
+            return Vec::new();
+        };
+        let slot = &self.units[idx];
+        let byte_off = features::line_col_to_byte_offset(&slot.source, line, col);
+        let upstream: Vec<completion::UpstreamUnitView<'_>> = slot
+            .deps
+            .iter()
+            .filter_map(|&dep_idx| self.units.get(dep_idx))
+            .filter(|u| !u.closed)
+            .map(|u| completion::UpstreamUnitView {
+                uri: &u.uri,
+                compiled: &u.compiled,
+                decls: &u.decls,
+            })
+            .collect();
+        completion::complete_at_offset(&slot.compiled, &slot.source, byte_off, &upstream)
     }
 
     /// `O(T)` delta-encoded LSP semantic tokens for `uri`.

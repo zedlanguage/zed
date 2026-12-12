@@ -309,6 +309,13 @@ fn finalize_overload_selection(
 
     env.set_selected_call(site.call_id, chosen.def_id);
     let ret = refine_prelude_return(env, interner, &chosen, effective_args);
+    crate::member_res::record_selected_call_member(
+        env,
+        site.call_id,
+        site.callee_expr.is_none(),
+        &chosen,
+        ret,
+    );
     let Some(raw) = raw_args else {
         env.set_call_arg_bubbles(site.call_id, Vec::new());
         return ret;

@@ -9,6 +9,7 @@ mod engine;
 mod evict;
 mod graph;
 mod replay;
+mod selective;
 mod stage;
 
 use thiserror::Error;

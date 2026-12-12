@@ -2320,4 +2320,282 @@ def p7CachePoisoning : ProofArtifactModel :=
     subjects := [⟨10, mkInterfacePinnedKey 999 1 [11] [100] 1001, 3042⟩] }
 #guard verifyProofArtifact 1 sampleHashWitness sampleReplayWitness p7CachePoisoning = false
 
+/-!
+  =============================================================================
+  Scope Graph Reachability, Specificity (`D < P < I < W`), Shadowing, and
+  Per-Symbol Incremental Early Cutoff Soundness (`design/02-02 §2.5`)
+  =============================================================================
+-/
+
+/-- Zed's four normative Scope Graph edge labels (`design/02-02 §2.5`). -/
+inductive ScopeEdgeLabel where
+  | D  -- Direct declaration
+  | P  -- Lexical parent
+  | I  -- Explicit unit / selective import
+  | W  -- Wildcard / prelude import
+  deriving Repr, DecidableEq
+
+/-- Disjoint symbol namespaces enforcing one-meaning-per-category isolation. -/
+inductive ScopeNs where
+  | value
+  | type
+  | unit
+  deriving Repr, DecidableEq
+
+/-- Canonical specificity rank encoding `D < P < I < W`. -/
+def scopeEdgeRank : ScopeEdgeLabel → Nat
+  | .D => 0
+  | .P => 1
+  | .I => 2
+  | .W => 3
+
+/-- Strict edge specificity relation `a < b` (`D < P < I < W`). -/
+def scopeEdgeLt (a b : ScopeEdgeLabel) : Prop :=
+  scopeEdgeRank a < scopeEdgeRank b
+
+/-- Inductive path well-formedness matching regex `P* (I | W)? D`. -/
+inductive ScopePathWF : List ScopeEdgeLabel → Prop where
+  | decl : ScopePathWF [.D]
+  | importDecl : ScopePathWF [.I, .D]
+  | wildDecl : ScopePathWF [.W, .D]
+  | parent {rest : List ScopeEdgeLabel} : ScopePathWF rest → ScopePathWF (.P :: rest)
+
+/-- Executable boolean recognizer for path well-formedness regex `P* (I | W)? D`. -/
+def scopePathWFCheck : List ScopeEdgeLabel → Bool
+  | [.D] => true
+  | [.I, .D] => true
+  | [.W, .D] => true
+  | .P :: rest => scopePathWFCheck rest
+  | _ => false
+
+theorem scopePathWF_iff_check : ∀ p : List ScopeEdgeLabel,
+    ScopePathWF p ↔ scopePathWFCheck p = true
+  | [] => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | [.D] => ⟨(fun _ => rfl), (fun _ => .decl)⟩
+  | [.P] => ⟨(fun h => by cases h with | parent h0 => cases h0), (fun h => Bool.noConfusion h)⟩
+  | [.I] => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | [.W] => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | [.I, .D] => ⟨(fun _ => rfl), (fun _ => .importDecl)⟩
+  | [.W, .D] => ⟨(fun _ => rfl), (fun _ => .wildDecl)⟩
+  | .P :: rest => by
+      constructor
+      · intro h
+        cases h with
+        | parent hr => exact (scopePathWF_iff_check rest).mp hr
+      · intro h
+        exact .parent ((scopePathWF_iff_check rest).mpr h)
+  | .D :: _ :: _ => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | .I :: .D :: _ :: _ => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | .I :: .P :: _ => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | .I :: .I :: _ => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | .I :: .W :: _ => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | .W :: .D :: _ :: _ => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | .W :: .P :: _ => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | .W :: .I :: _ => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+  | .W :: .W :: _ => ⟨(fun h => by cases h), (fun h => Bool.noConfusion h)⟩
+
+/-- Decidability of `ScopePathWF` (`P* (I | W)? D`) witnessed directly by `scopePathWFCheck`. -/
+theorem scope_path_well_formed_decidable (p : List ScopeEdgeLabel) :
+    (ScopePathWF p ↔ scopePathWFCheck p = true) ∧ (ScopePathWF p ∨ ¬ ScopePathWF p) := by
+  have hIff := scopePathWF_iff_check p
+  refine ⟨hIff, ?_⟩
+  cases h : scopePathWFCheck p
+  · exact Or.inr (fun hw => by rw [hIff.mp hw] at h; exact Bool.noConfusion h)
+  · exact Or.inl (hIff.mpr h)
+
+/-- `scopeEdgeLt` is a strict total order on `{D, P, I, W}` with exact chain `D < P < I < W`. -/
+theorem specificity_strict_total_order :
+    (scopeEdgeLt .D .P ∧ scopeEdgeLt .P .I ∧ scopeEdgeLt .I .W) ∧
+    (∀ a, ¬ scopeEdgeLt a a) ∧
+    (∀ a b, scopeEdgeLt a b → ¬ scopeEdgeLt b a) ∧
+    (∀ a b c, scopeEdgeLt a b → scopeEdgeLt b c → scopeEdgeLt a c) ∧
+    (∀ a b, scopeEdgeLt a b ∨ a = b ∨ scopeEdgeLt b a) := by
+  refine ⟨⟨by simp [scopeEdgeLt, scopeEdgeRank], by simp [scopeEdgeLt, scopeEdgeRank], by simp [scopeEdgeLt, scopeEdgeRank]⟩, ?_, ?_, ?_, ?_⟩
+  · intro a h; unfold scopeEdgeLt at h; omega
+  · intro a b h1 h2; unfold scopeEdgeLt at h1 h2; omega
+  · intro a b c h1 h2; unfold scopeEdgeLt at h1 h2 ⊢; omega
+  · intro a b
+    cases a <;> cases b <;> first
+      | exact Or.inl (by dsimp [scopeEdgeLt, scopeEdgeRank]; decide)
+      | exact Or.inr (Or.inl rfl)
+      | exact Or.inr (Or.inr (by dsimp [scopeEdgeLt, scopeEdgeRank]; decide))
+
+/-- Lexicographic path specificity induced by `D < P < I < W`. -/
+def pathLexLt : List ScopeEdgeLabel → List ScopeEdgeLabel → Bool
+  | [], _ :: _ => true
+  | _, [] => false
+  | a :: xs, b :: ys =>
+      if scopeEdgeRank a < scopeEdgeRank b then true
+      else if scopeEdgeRank b < scopeEdgeRank a then false
+      else pathLexLt xs ys
+
+/-- Pure lexical path `P^k D` of `k` parent hops followed by declaration `D`. -/
+def lexicalPath (k : Nat) : List ScopeEdgeLabel :=
+  List.replicate k .P ++ [.D]
+
+/-- Retains only specificity-minimal paths from a candidate path set. -/
+def minimalPaths (cands : List (List ScopeEdgeLabel)) : List (List ScopeEdgeLabel) :=
+  cands.filter (fun p => !cands.any (fun q => pathLexLt q p))
+
+theorem lexicalPath_wf (k : Nat) : ScopePathWF (lexicalPath k) := by
+  induction k with
+  | zero => exact .decl
+  | succ n ih => exact .parent ih
+
+theorem lexicalPath_lt_import (k : Nat) :
+    pathLexLt (lexicalPath k) [.I, .D] = true ∧ pathLexLt [.I, .D] (lexicalPath k) = false := by
+  cases k with
+  | zero => constructor <;> rfl
+  | succ _ => constructor <;> rfl
+
+theorem lexicalPath_lt_wild (k : Nat) :
+    pathLexLt (lexicalPath k) [.W, .D] = true ∧ pathLexLt [.W, .D] (lexicalPath k) = false := by
+  cases k with
+  | zero => constructor <;> rfl
+  | succ _ => constructor <;> rfl
+
+/-- Any lexical binding `P^k D` strictly beats both explicit imports (`I D`) and
+    wildcard/prelude imports (`W D`), and import paths never survive minimization
+    when a lexical binding is present in the candidate set. -/
+theorem local_shadows_import_never_ambiguous
+    (k : Nat)
+    (cands : List (List ScopeEdgeLabel))
+    (hLoc : lexicalPath k ∈ cands) :
+    ScopePathWF (lexicalPath k) ∧
+    pathLexLt (lexicalPath k) [.I, .D] = true ∧
+    pathLexLt (lexicalPath k) [.W, .D] = true ∧
+    [.I, .D] ∉ minimalPaths cands ∧
+    [.W, .D] ∉ minimalPaths cands := by
+  have hI := (lexicalPath_lt_import k).1
+  have hW := (lexicalPath_lt_wild k).1
+  refine ⟨lexicalPath_wf k, hI, hW, ?_, ?_⟩
+  · intro hMem
+    unfold minimalPaths at hMem
+    have hPred := (List.mem_filter.mp hMem).2
+    have hAny : cands.any (fun q => pathLexLt q [.I, .D]) = true :=
+      List.any_eq_true.mpr ⟨lexicalPath k, hLoc, hI⟩
+    rw [hAny] at hPred
+    exact Bool.noConfusion hPred
+  · intro hMem
+    unfold minimalPaths at hMem
+    have hPred := (List.mem_filter.mp hMem).2
+    have hAny : cands.any (fun q => pathLexLt q [.W, .D]) = true :=
+      List.any_eq_true.mpr ⟨lexicalPath k, hLoc, hW⟩
+    rw [hAny] at hPred
+    exact Bool.noConfusion hPred
+
+/-- Outgoing per-symbol dependency query `(target_unit, symbol_name, Namespace)`. -/
+structure SymbolQueryModel where
+  unitId : Nat
+  symId : Nat
+  ns : ScopeNs
+  deriving Repr, DecidableEq
+
+/-- Per-export alpha-normalized fingerprint oracle `(unit, sym, ns) ↦ DefFingerprint`. -/
+abbrev ExportFingerprintTable := Nat → Nat → ScopeNs → Nat
+
+/-- Resolved outgoing binding vector for a downstream unit's query table. -/
+def resolveQueriedBindings
+    (exports : ExportFingerprintTable)
+    (queries : List SymbolQueryModel) : List (SymbolQueryModel × Nat) :=
+  queries.map (fun q => (q, exports q.unitId q.symId q.ns))
+
+/-- Soundness of `CutoffGranularity::PerSymbolQuery`:
+    if every outgoing `(unit, sym, ns)` query recorded by a downstream unit
+    has an identical `DefFingerprint` after an upstream edit (including absent
+    fingerprints for wildcard/shadowing queries), the downstream unit's resolved
+    binding table is bit-for-bit identical (`=`) and safely cuts off without
+    recompilation. -/
+theorem per_symbol_cutoff_sound
+    (oldExports newExports : ExportFingerprintTable)
+    (queries : List SymbolQueryModel)
+    (hUnchanged : ∀ q, q ∈ queries →
+      oldExports q.unitId q.symId q.ns = newExports q.unitId q.symId q.ns) :
+    resolveQueriedBindings oldExports queries = resolveQueriedBindings newExports queries := by
+  unfold resolveQueriedBindings
+  induction queries with
+  | nil => rfl
+  | cons q qs ih =>
+      simp only [List.map]
+      have hHead : oldExports q.unitId q.symId q.ns = newExports q.unitId q.symId q.ns :=
+        hUnchanged q (List.Mem.head qs)
+      have hTail :
+          qs.map (fun x => (x, oldExports x.unitId x.symId x.ns)) =
+          qs.map (fun x => (x, newExports x.unitId x.symId x.ns)) :=
+        ih (fun x hx => hUnchanged x (List.Mem.tail q hx))
+      rw [hHead, hTail]
+
+/--
+info: 'ZedVerify.scope_path_well_formed_decidable' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms scope_path_well_formed_decidable
+
+/--
+info: 'ZedVerify.specificity_strict_total_order' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms specificity_strict_total_order
+
+/--
+info: 'ZedVerify.local_shadows_import_never_ambiguous' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms local_shadows_import_never_ambiguous
+
+/--
+info: 'ZedVerify.per_symbol_cutoff_sound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms per_symbol_cutoff_sound
+
+/-! ### Conformance Vectors for Scope Graph & Per-Symbol Cutoff (`SG1`–`SG8`) -/
+
+-- Positive path well-formedness (`P* (I | W)? D`)
+#guard scopePathWFCheck [.D] = true
+#guard scopePathWFCheck [.P, .D] = true
+#guard scopePathWFCheck [.P, .P, .I, .D] = true
+#guard scopePathWFCheck [.P, .W, .D] = true
+
+-- Negative path well-formedness (rejects empty, missing `D`, transitive `I I D` / `W I D` / `I P D`)
+#guard scopePathWFCheck [] = false
+#guard scopePathWFCheck [.P] = false
+#guard scopePathWFCheck [.I, .I, .D] = false
+#guard scopePathWFCheck [.W, .I, .D] = false
+#guard scopePathWFCheck [.I, .P, .D] = false
+#guard scopePathWFCheck [.D, .P] = false
+
+-- Specificity & shadowing (`D < P D < P P D < I D < W D`)
+#guard pathLexLt [.D] [.P, .D] = true
+#guard pathLexLt [.P, .D] [.P, .P, .D] = true
+#guard pathLexLt [.P, .P, .D] [.I, .D] = true
+#guard pathLexLt [.I, .D] [.W, .D] = true
+#guard pathLexLt [.W, .D] [.I, .D] = false
+#guard minimalPaths [[.I, .D], [.W, .D], [.P, .D]] == [[.P, .D]]
+#guard minimalPaths [[.I, .D], [.W, .D]] == [[.I, .D]]
+
+-- Per-symbol cutoff positive (editing unqueried export `sym 2` leaves `sym 1` queries identical)
+private def sgOldExports : ExportFingerprintTable
+  | 1, 1, .value => 101
+  | 1, 2, .value => 202
+  | _, _, _ => 0
+
+private def sgNewExportsUnqueriedEdit : ExportFingerprintTable
+  | 1, 1, .value => 101
+  | 1, 2, .value => 999
+  | _, _, _ => 0
+
+private def sgNewExportsQueriedEdit : ExportFingerprintTable
+  | 1, 1, .value => 777
+  | 1, 2, .value => 202
+  | _, _, _ => 0
+
+private def sgDownstreamQueries : List SymbolQueryModel :=
+  [⟨1, 1, .value⟩, ⟨1, 3, .type⟩]
+
+#guard resolveQueriedBindings sgOldExports sgDownstreamQueries ==
+       resolveQueriedBindings sgNewExportsUnqueriedEdit sgDownstreamQueries
+#guard resolveQueriedBindings sgOldExports sgDownstreamQueries !=
+       resolveQueriedBindings sgNewExportsQueriedEdit sgDownstreamQueries
+
 end ZedVerify

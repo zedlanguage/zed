@@ -1,0 +1,92 @@
+//! Unified post-check Member Resolution Table (`MemberResTable`) persisted on typed units
+//! (`R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-check/src/member_res.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import types.ids.{TypeId};
+
+/// Resolved target of a struct field projection, record field projection, or method/UFCS call.
+///
+/// Mirrors `member_res::MemberResolution`.
+///
+/// ## Variants
+/// - `#memberStructField`: Declared `struct` field (`p.x`, `this.x`, `p?.x`).
+/// - `#memberRecordField`: Structural anonymous record field (`r.x`).
+/// - `#memberMethod`: Uniquely resolved method or UFCS callable (`p.len()`, `p.scale(2)`).
+type MemberResolution = #memberStructField(
+  struct_def: DefId,
+  field_def: #none | #some(DefId),
+  field_name: SymId,
+  field_span: Span,
+  field_ty: TypeId,
+)
+  | #memberRecordField(field_name: SymId, field_ty: TypeId)
+  | #memberMethod(method_def: DefId, method_name: SymId, method_span: Span, ret_ty: TypeId);
+
+/// Compact post-check member resolution table persisted on a checked unit.
+///
+/// Mirrors `member_res::MemberResTable`.
+///
+/// ## Fields
+/// - [entries]: Map from expression handle (`ExprId.raw`) to resolved member target.
+/// - [expr_struct_origins]: Map from expression handle to nominal owning `struct` `DefId`.
+struct MemberResTable { entries: Map(int, MemberResolution), expr_struct_origins: Map(int, DefId) }
+
+/// Creates an empty [MemberResTable].
+///
+/// Mirrors `MemberResTable::new`.
+member_res_table_new() -> MemberResTable = MemberResTable(entries: Map(), expr_struct_origins: Map());
+
+/// Inserts or replaces the resolved member target for [expr] in `O(1)`.
+///
+/// Mirrors `MemberResTable::insert`.
+member_res_table_insert(
+  table: MemberResTable,
+  expr: ExprId,
+  res: MemberResolution,
+) -> MemberResTable = MemberResTable(
+  entries: table.entries.insert(expr.raw, res),
+  expr_struct_origins: table.expr_struct_origins,
+);
+
+/// Records the nominal owning `struct` [struct_def] for [expr] in `O(1)`.
+///
+/// Mirrors `MemberResTable::insert_struct_origin`.
+member_res_table_insert_struct_origin(
+  table: MemberResTable,
+  expr: ExprId,
+  struct_def: DefId,
+) -> MemberResTable = MemberResTable(
+  entries: table.entries,
+  expr_struct_origins: table.expr_struct_origins.insert(expr.raw, struct_def),
+);
+
+/// Looks up the resolved member target for [expr] in `O(1)`.
+///
+/// Mirrors `MemberResTable::get`.
+member_res_table_get(table: MemberResTable, expr: ExprId) -> #none
+  | #some(MemberResolution) = match table.entries[expr.raw] { #notFound -> #none, res -> #some(res) };
+
+/// Looks up the nominal owning `struct` of [expr] in `O(1)`.
+///
+/// Mirrors `MemberResTable::expr_struct_owner`.
+member_res_table_expr_struct_owner(table: MemberResTable, expr: ExprId) -> #none
+  | #some(DefId) = match table.expr_struct_origins[expr.raw] { #notFound -> #none, owner -> #some(owner) };
+
+/// Returns the number of recorded member resolutions in [table].
+///
+/// Mirrors `MemberResTable::len`.
+member_res_table_len(table: MemberResTable) -> int = table.entries.len;
+
+/// Returns `true` when [table] contains no member resolutions.
+///
+/// Mirrors `MemberResTable::is_empty`.
+member_res_table_is_empty(table: MemberResTable) -> bool = table.entries.len == 0;

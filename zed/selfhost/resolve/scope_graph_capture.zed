@@ -1,0 +1,137 @@
+//! `O(depth + log R)` capture-avoiding rename verification backed by [ScopeGraph].
+//!
+//! Mirrors: crates/zed-resolve/src/scope_graph_capture.rs
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId, DefInfo, Namespace, Resolution, ScopeId};
+
+import resolve.scope_graph.{
+  CaptureConflictKind,
+  RenameCaptureConflict,
+  ScopeGraph,
+  scope_graph_depth,
+  scope_graph_parent,
+};
+
+import span.types.{Span};
+
+/// Checks whether [ancestor] is equal to or an ancestor of [descendant] along `P*` links.
+///
+/// Mirrors ancestor traversal in `scope_graph_capture`.
+scope_is_ancestor_of(graph: ScopeGraph, ancestor: ScopeId, descendant: ScopeId) -> bool {
+  target_depth = scope_graph_depth(graph, ancestor);
+  st = loop step {
+    initial .cur = descendant;
+    initial .matched = descendant.raw == ancestor.raw;
+    initial .done = false;
+    while !done && !matched && scope_graph_depth(graph, cur) > target_depth && step <= graph.parents.len;
+    match scope_graph_parent(graph, cur) {
+      #none -> {
+        done' = true;
+      },
+      #some(p) -> {
+        cur' = p;
+        matched' = p.raw == ancestor.raw;
+        step' = step + 1;
+      },
+    };
+  };
+  st.matched
+}
+
+/// Verifies whether renaming [target_def] to [new_name] in [namespace] introduces any same-scope collision,
+/// inner-scope shadowing, or outer-reference capture hazard.
+///
+/// Mirrors `scope_graph_capture::would_capture_rename`.
+///
+/// ## Params
+/// - [graph]: Immutable unit scope graph.
+/// - [defs]: Unit definition table.
+/// - [target_def]: Definition being renamed.
+/// - [new_name]: Proposed replacement identifier symbol.
+/// - [namespace]: Target symbol namespace.
+///
+/// ## Returns
+/// `#none` when the rename is capture-safe, or `#some(conflict)` witnessing the hazard.
+would_capture_rename(
+  graph: ScopeGraph,
+  defs: [DefInfo],
+  target_def: DefId,
+  new_name: SymId,
+  namespace: Namespace,
+) -> #none | #some(RenameCaptureConflict) = match defs[target_def.raw] {
+  #outOfBounds -> #none,
+  target_info -> {
+    def_scope = target_info.scope;
+    same_st = loop i {
+      initial .hit: #none | #some(RenameCaptureConflict) = #none;
+      while i < defs.len && match hit { #none -> true, #some(_) -> false };
+      match defs[i] {
+        #outOfBounds -> {},
+        d -> {
+          if i != target_def.raw
+            && d.scope.raw == def_scope.raw
+            && d.name.raw == new_name.raw
+            && d.namespace == namespace {
+            hit' = #some(
+              RenameCaptureConflict(
+                kind: #sameScopeCollision,
+                conflict_scope: def_scope,
+                conflict_def: #some(DefId(raw: i)),
+                conflict_span: d.span,
+              ),
+            );
+          };
+        },
+      };
+      i' = i + 1;
+    };
+    match same_st.hit {
+      #some(c) -> #some(c),
+      #none -> {
+        ref_st = loop j {
+          initial .hit: #none | #some(RenameCaptureConflict) = #none;
+          while j < graph.refs.len && match hit { #none -> true, #some(_) -> false };
+          match graph.refs[j] {
+            #outOfBounds -> {},
+            r -> {
+              if r.name.raw == new_name.raw
+                && r.namespace == namespace
+                && scope_is_ancestor_of(graph, def_scope, r.scope) {
+                captures_outer = match r.resolution {
+                  #resSingle(rid) -> rid.raw != target_def.raw,
+                  _ -> false,
+                };
+                if captures_outer {
+                  hit' = #some(
+                    RenameCaptureConflict(
+                      kind: #capturesOuterRef,
+                      conflict_scope: r.scope,
+                      conflict_def: #none,
+                      conflict_span: Span(
+                        file: target_info.span.file,
+                        start: r.byte_offset,
+                        end: r.byte_offset,
+                      ),
+                    ),
+                  );
+                };
+              };
+            },
+          };
+          j' = j + 1;
+        };
+        ref_st.hit
+      },
+    }
+  },
+};
+
+/// Returns `true` when [kind] indicates a shadowing or outer-capture hazard rather than a direct same-scope
+/// collision.
+is_cross_scope_capture(kind: CaptureConflictKind) -> bool = match kind {
+  #sameScopeCollision -> false,
+  #shadowedByInner -> true,
+  #capturesOuterRef -> true,
+};

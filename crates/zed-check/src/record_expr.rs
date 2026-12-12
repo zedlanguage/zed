@@ -204,6 +204,7 @@ fn finish_field_access(
         } else {
             env.arena.union([fty, atoms])
         };
+        crate::member_res::record_field_projection(env, inputs, id, field, pure, fty);
         crate::arrow_names::expr_shapes::finish_field_shape(env, inputs, id, field);
         return record(env, id, res, vals);
     }
@@ -257,7 +258,6 @@ fn finish_field_access(
     };
     record(env, id, fallback, vals);
 }
-
 fn try_field_coll_or_ufcs(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
@@ -297,7 +297,6 @@ fn try_field_coll_or_ufcs(
     }
     try_zero_arg_ufcs(env, inputs, id, field, recv_ty, recv_span, span)
 }
-
 fn enter_with_expr(
     id: ExprId,
     base: ExprId,
@@ -318,7 +317,6 @@ fn enter_with_expr(
         mode: CheckMode::Synth,
     });
 }
-
 fn finish_with_expr(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
@@ -350,6 +348,7 @@ fn finish_with_expr(
     } else {
         env.arena.union([updated_pure, atoms])
     };
+    crate::member_res::record_with_origin(env, inputs, id);
     crate::where_refine::propagate_with_expr_refinement(env, inputs, id, updates);
     crate::arrow_names::expr_shapes::finish_with_shape(env, inputs, id, updates);
     record(env, id, res, vals);

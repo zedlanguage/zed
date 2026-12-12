@@ -1,0 +1,96 @@
+//! Type-directed LSP `textDocument/completion` powered by `ScopeGraph` and `TypedUnit`
+//! (`R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session/completion.rs
+
+/// Standard LSP `CompletionItemKind` classification for Zed completions.
+///
+/// Mirrors `lsp_session::completion::CompletionItemKind`.
+///
+/// ## Variants
+/// - `#compFunction`: Function declaration (`LSP 3`).
+/// - `#compMethod`: Struct or trait method (`LSP 2`).
+/// - `#compField`: Struct or record field (`LSP 5`).
+/// - `#compVariable`: Local binding or parameter (`LSP 6`).
+/// - `#compStruct`: Struct type (`LSP 22`).
+/// - `#compModule`: Imported unit or module alias (`LSP 9`).
+/// - `#compTypeParam`: Type or generic parameter (`LSP 25`).
+type CompletionItemKind = #compFunction
+  | #compMethod
+  | #compField
+  | #compVariable
+  | #compStruct
+  | #compModule
+  | #compTypeParam;
+
+/// Returns the numeric LSP protocol `CompletionItemKind` code.
+///
+/// Mirrors `CompletionItemKind::lsp_code`.
+completion_kind_lsp_code(kind: CompletionItemKind) -> int = match kind {
+  #compMethod -> 2,
+  #compFunction -> 3,
+  #compField -> 5,
+  #compVariable -> 6,
+  #compModule -> 9,
+  #compStruct -> 22,
+  #compTypeParam -> 25,
+};
+
+/// Returns the canonical lowercase string label for [kind].
+///
+/// Mirrors `CompletionItemKind::as_str`.
+completion_kind_as_str(kind: CompletionItemKind) -> Utf8String = match kind {
+  #compMethod -> "method",
+  #compFunction -> "function",
+  #compField -> "field",
+  #compVariable -> "variable",
+  #compModule -> "module",
+  #compStruct -> "struct",
+  #compTypeParam -> "type_parameter",
+};
+
+/// Structured completion candidate returned by type-directed `textDocument/completion`.
+///
+/// Mirrors `lsp_session::completion::LspCompletionItem`.
+///
+/// ## Fields
+/// - [label]: Identifier inserted on completion acceptance.
+/// - [kind]: LSP completion item kind.
+/// - [detail]: Formatted semantic type or signature string.
+/// - [type_matches_expected]: `true` when the item is assignable to the typed-hole expected type.
+/// - [sort_priority]: Deterministic lexicographic ranking tier (`0` = type-matched local).
+struct LspCompletionItem {
+  label: Utf8String,
+  kind: CompletionItemKind,
+  detail: Utf8String,
+  type_matches_expected: bool,
+  sort_priority: int,
+}
+
+/// Computes deterministic ranking priority for a completion candidate: type-matched items always rank before
+/// non-matching items, then closer lexical depth wins.
+completion_sort_priority(
+  type_matches_expected: bool,
+  depth_distance: int,
+) -> int = (if type_matches_expected then 0 else 1000) + depth_distance;
+
+/// Filters completion candidates to those matching an optional identifier [prefix].
+filter_completions_by_prefix(
+  items: [LspCompletionItem],
+  prefix: Utf8String,
+) -> [LspCompletionItem] = if prefix == "" { items } else {
+  st = loop i {
+    initial .out: [LspCompletionItem] = [];
+    while i < items.len;
+    match items[i] {
+      #outOfBounds -> {},
+      item -> {
+        if item.label.starts_with(prefix) {
+          out' = out.push(item);
+        };
+      },
+    };
+    i' = i + 1;
+  };
+  st.out
+};

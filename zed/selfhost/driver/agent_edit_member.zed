@@ -1,0 +1,107 @@
+//! Unified `MemberResTable`-backed struct-field / method rename planning and `O(depth)` `ScopeGraph`
+//! capture-avoiding rename verification (`R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-driver/src/agent_edit_member.rs
+
+import check.member_res.{MemberResTable, MemberResolution, member_res_table_get};
+
+import driver.s1_core.error.{DriverError, rt_err};
+
+import driver.s1_core.sort.{ByteEdit};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.model.{DefId, DefInfo, Namespace};
+
+import resolve.scope_graph.{ScopeGraph, capture_conflict_as_str};
+
+import resolve.scope_graph_capture.{would_capture_rename};
+
+import syntax.ast.ids.{ExprId};
+
+/// Checks whether a definition matches a structured `Struct.field` or `Type.method` selector.
+///
+/// Mirrors `agent_edit_member::def_matches_selector`.
+///
+/// ## Params
+/// - [defs]: Unit definition table.
+/// - [interner]: String interner.
+/// - [def_id]: Candidate definition handle.
+/// - [selector]: Dotted or bare selector string (e.g., `"Point.x"`).
+///
+/// ## Returns
+/// `true` when [def_id] matches [selector].
+def_matches_selector(
+  defs: [DefInfo],
+  interner: StringInterner,
+  def_id: DefId,
+  selector: Utf8String,
+) -> bool = match defs[def_id.raw] {
+  #outOfBounds -> false,
+  info -> {
+    name = interner_resolve_or_empty(interner, info.name);
+    name == selector || selector.ends_with(".${name}")
+  },
+};
+
+/// Collects byte-range rename edits for every member-projection or method-call expression targeting
+/// [target_struct] / [target_member] using [table].
+///
+/// Mirrors `agent_edit_member::collect_member_rename_edits`.
+///
+/// ## Params
+/// - [expr_ids]: Candidate expression handles in source order.
+/// - [expr_ends]: Ending byte offset of each expression's member identifier.
+/// - [table]: Post-check [MemberResTable].
+/// - [target_member]: Original member symbol being renamed.
+/// - [old_len]: Byte length of the old member name.
+/// - [new_name]: Replacement identifier text.
+///
+/// ## Returns
+/// Array of planned [ByteEdit] replacements.
+collect_member_rename_edits(
+  expr_ids: [ExprId],
+  expr_ends: [int],
+  table: MemberResTable,
+  target_member: SymId,
+  old_len: int,
+  new_name: Utf8String,
+) -> [ByteEdit] {
+  st = loop i {
+    initial .edits: [ByteEdit] = [];
+    while i < expr_ids.len && i < expr_ends.len;
+    matched = match (expr_ids[i], expr_ends[i]) {
+      (#outOfBounds, _) -> false,
+      (_, #outOfBounds) -> false,
+      (eid, end_off) -> {
+        ok = match member_res_table_get(table, eid) {
+          #some(#memberStructField(_, _, fname, _, _)) -> fname.raw == target_member.raw,
+          #some(#memberRecordField(fname, _)) -> fname.raw == target_member.raw,
+          #some(#memberMethod(_, mname, _, _)) -> mname.raw == target_member.raw,
+          #none -> false,
+        };
+        if ok && end_off >= old_len {
+          edits' = edits.push(ByteEdit(start: end_off - old_len, end: end_off, text: new_name));
+        };
+        ok
+      },
+    };
+    _ = matched;
+    i' = i + 1;
+  };
+  st.edits
+}
+
+/// Runs `O(depth + log R)` Scope Graph capture-avoiding verification before committing a rename.
+///
+/// Mirrors `agent_edit_member::check_scope_graph_capture_avoiding`.
+check_scope_graph_capture_avoiding(
+  graph: ScopeGraph,
+  defs: [DefInfo],
+  target_def: DefId,
+  new_sym: SymId,
+  namespace: Namespace,
+) -> #ok | #err(DriverError) = match would_capture_rename(graph, defs, target_def, new_sym, namespace) {
+  #none -> #ok,
+  #some(c) -> #err(rt_err("rename capture hazard: ${capture_conflict_as_str(c.kind)}")),
+};

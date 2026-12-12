@@ -1,0 +1,98 @@
+//! Per-symbol / per-query incremental early cutoff state and wave executor for `IncrementalWorkspaceSession`
+//! (`CutoffGranularity::PerSymbolQuery`, `R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-driver/src/incremental_session_symbol.rs
+
+import driver.dirty_cone.{ConeNodeId};
+
+import driver.dirty_cone.selective.{SelectiveWaveSummary, compute_cutoff_count, select_affected_subscribers};
+
+import resolve.export_hash_symbol.{
+  UnitExportFingerprints,
+  UnitSymbolQueries,
+  unit_export_fingerprints_empty,
+  unit_symbol_queries_all_unchanged,
+};
+
+/// Per-unit cached symbol export fingerprints, outgoing query sets, and reverse subscriber adjacency table
+/// for `CutoffGranularity::PerSymbolQuery`.
+///
+/// Mirrors `incremental_session_symbol::PerSymbolState`.
+///
+/// ## Fields
+/// - [unit_names]: Canonical dotted unit names aligned with dense unit indices.
+/// - [exports]: Per-unit [UnitExportFingerprints] map keyed by unit name.
+/// - [queries]: Per-unit [UnitSymbolQueries] array indexed by dense unit index.
+/// - [subscribers]: Reverse index from `"unit::ns::symbol"` to subscribed unit indices.
+struct PerSymbolState {
+  unit_names: [Utf8String],
+  exports: Map(Utf8String, UnitExportFingerprints),
+  queries: [UnitSymbolQueries],
+  subscribers: Map(Utf8String, [int]),
+}
+
+/// Creates a fresh [PerSymbolState] for [unit_names].
+///
+/// Mirrors `PerSymbolState::new`.
+per_symbol_state_new(unit_names: [Utf8String]) -> PerSymbolState {
+  st = loop i {
+    initial .ex: Map(Utf8String, UnitExportFingerprints) = Map();
+    while i < unit_names.len;
+    match unit_names[i] {
+      #outOfBounds -> {},
+      uname -> {
+        ex' = ex.insert(uname, unit_export_fingerprints_empty());
+      },
+    };
+    i' = i + 1;
+  };
+  PerSymbolState(unit_names:, exports: st.ex, queries: [], subscribers: Map())
+}
+
+/// Looks up cached outgoing [UnitSymbolQueries] for dense unit index [idx].
+///
+/// Mirrors `PerSymbolState::unit_queries`.
+per_symbol_state_unit_queries(state: PerSymbolState, idx: int) -> #none
+  | #some(UnitSymbolQueries) = match state.queries[idx] { #outOfBounds -> #none, q -> #some(q) };
+
+/// Looks up cached [UnitExportFingerprints] for dense unit index [idx].
+///
+/// Mirrors `PerSymbolState::unit_exports`.
+per_symbol_state_unit_exports(state: PerSymbolState, idx: int) -> #none
+  | #some(UnitExportFingerprints) = match state.unit_names[idx] {
+  #outOfBounds -> #none,
+  uname -> match state.exports[uname] { #notFound -> #none, fps -> #some(fps) },
+};
+
+/// Determines which downstream subscribers must re-evaluate after [changed_keys] mutate in an incremental
+/// wave, cutting off every unit whose recorded queries remain unchanged.
+///
+/// Mirrors `PerSymbolState::commit_per_symbol_wave`.
+commit_per_symbol_wave(
+  state: PerSymbolState,
+  changed_keys: [Utf8String],
+  total_dependents: int,
+) -> SelectiveWaveSummary {
+  candidates = select_affected_subscribers(changed_keys, state.subscribers);
+  st = loop i {
+    initial .evals: [ConeNodeId] = [];
+    while i < candidates.len;
+    match candidates[i] {
+      #outOfBounds -> {},
+      cid -> {
+        needs_eval = match per_symbol_state_unit_queries(state, cid.raw) {
+          #none -> true,
+          #some(q) -> !unit_symbol_queries_all_unchanged(q, state.exports),
+        };
+        if needs_eval {
+          evals' = evals.push(cid);
+        };
+      },
+    };
+    i' = i + 1;
+  };
+  SelectiveWaveSummary(
+    evaluated_nodes: st.evals,
+    cutoff_nodes: compute_cutoff_count(total_dependents, st.evals.len),
+  )
+}

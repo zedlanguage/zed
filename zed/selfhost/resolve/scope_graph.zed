@@ -1,0 +1,221 @@
+//! Lightweight immutable Scope Graph query view persisted on resolved compilation units.
+//!
+//! Mirrors: crates/zed-resolve/src/scope_graph.rs
+//!
+//! Encodes Zed's four normative scope-graph edge labels (`D` declaration, `P` parent, `I` import, `W`
+//! wildcard/prelude) with strict specificity order `D < P < I < W` (`design/02-02 §2.5`).
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId, Namespace, Resolution, ScopeId, UnitId};
+
+import span.types.{Span};
+
+/// Normative Scope Graph edge label (`design/02-02 §2.5`).
+///
+/// Mirrors `scope_graph::ScopeEdgeKind`.
+///
+/// ## Variants
+/// - `#edgeDecl`: Direct declaration inside the current scope (`D`, rank 0).
+/// - `#edgeParent`: Lexical parent scope transition (`P`, rank 1).
+/// - `#edgeImport`: Explicit unit or selective import edge (`I`, rank 2).
+/// - `#edgeWildcard`: Wildcard or standard prelude import edge (`W`, rank 3).
+type ScopeEdgeKind = #edgeDecl | #edgeParent | #edgeImport | #edgeWildcard;
+
+/// Canonical specificity rank implementing strict total order `D < P < I < W`.
+///
+/// Mirrors `ScopeEdgeKind::specificity_rank`.
+scope_edge_specificity_rank(edge: ScopeEdgeKind) -> int = match edge {
+  #edgeDecl -> 0,
+  #edgeParent -> 1,
+  #edgeImport -> 2,
+  #edgeWildcard -> 3,
+};
+
+/// One definition visible from a queried lexical scope along a well-formed path `P* (I | W)? D`.
+///
+/// Mirrors `scope_graph::VisibleDef`.
+///
+/// ## Fields
+/// - [def_id]: Target definition handle.
+/// - [name]: Surface identifier symbol bound in the visible scope.
+/// - [namespace]: Namespace in which this binding is visible.
+/// - [scope]: Scope introducing this binding or import tier.
+/// - [edge]: Edge label classifying how the binding enters [scope].
+/// - [depth_distance]: Number of `P` parent transitions from the query scope.
+struct VisibleDef {
+  def_id: DefId,
+  name: SymId,
+  namespace: Namespace,
+  scope: ScopeId,
+  edge: ScopeEdgeKind,
+  depth_distance: int,
+}
+
+/// Category of capture or collision hazard detected by capture-avoiding rename checks.
+///
+/// Mirrors `scope_graph::CaptureConflictKind`.
+///
+/// ## Variants
+/// - `#sameScopeCollision`: New name is already declared in the same scope.
+/// - `#shadowedByInner`: Inner scope binds the new name, shadowing a reference.
+/// - `#capturesOuterRef`: Renaming captures an existing outer reference.
+type CaptureConflictKind = #sameScopeCollision | #shadowedByInner | #capturesOuterRef;
+
+/// Human-readable short description for structured rename conflict diagnostics.
+///
+/// Mirrors `CaptureConflictKind::as_str`.
+capture_conflict_as_str(kind: CaptureConflictKind) -> Utf8String = match kind {
+  #sameScopeCollision -> "same-scope collision",
+  #shadowedByInner -> "inner-scope shadowing capture",
+  #capturesOuterRef -> "outer-reference capture",
+};
+
+/// Zero-allocation conflict witness returned by capture-avoiding rename verification.
+///
+/// Mirrors `scope_graph::RenameCaptureConflict`.
+///
+/// ## Fields
+/// - [kind]: Specific capture or collision hazard category.
+/// - [conflict_scope]: Scope where the collision or capture occurs.
+/// - [conflict_def]: Existing colliding, shadowing, or captured definition, if available.
+/// - [conflict_span]: Source span of the conflicting definition or reference.
+struct RenameCaptureConflict {
+  kind: CaptureConflictKind,
+  conflict_scope: ScopeId,
+  conflict_def: #none | #some(DefId),
+  conflict_span: Span,
+}
+
+/// Recorded import or wildcard binding edge emitted during lexical scope walking.
+///
+/// Mirrors `scope_graph::ScopeImportEdge`.
+struct ScopeImportEdge {
+  scope: ScopeId,
+  edge: ScopeEdgeKind,
+  namespace: Namespace,
+  name: SymId,
+  def_id: DefId,
+}
+
+/// Recorded whole-unit alias import edge emitted during scope walking.
+///
+/// Mirrors `scope_graph::ScopeUnitAliasEdge`.
+struct ScopeUnitAliasEdge { scope: ScopeId, alias: SymId, unit: UnitId }
+
+/// Append-only log of import and unit-alias edges accumulated during resolution.
+///
+/// Mirrors `scope_graph::ScopeGraphLog`.
+struct ScopeGraphLog { import_edges: [ScopeImportEdge], unit_alias_edges: [ScopeUnitAliasEdge] }
+
+/// Creates an empty [ScopeGraphLog].
+scope_graph_log_new() -> ScopeGraphLog = ScopeGraphLog(import_edges: [], unit_alias_edges: []);
+
+/// Appends one import or wildcard edge to [log].
+///
+/// Mirrors `ScopeGraphLog::record_import`.
+scope_graph_log_record_import(
+  log: ScopeGraphLog,
+  scope: ScopeId,
+  edge: ScopeEdgeKind,
+  namespace: Namespace,
+  name: SymId,
+  def_id: DefId,
+) -> ScopeGraphLog = ScopeGraphLog(
+  import_edges: log.import_edges.push(ScopeImportEdge(scope:, edge:, namespace:, name:, def_id:)),
+  unit_alias_edges: log.unit_alias_edges,
+);
+
+/// Appends one wildcard edge (`#edgeWildcard`) to [log].
+///
+/// Mirrors `ScopeGraphLog::record_wildcard`.
+scope_graph_log_record_wildcard(
+  log: ScopeGraphLog,
+  scope: ScopeId,
+  namespace: Namespace,
+  name: SymId,
+  def_id: DefId,
+) -> ScopeGraphLog = scope_graph_log_record_import(log, scope, #edgeWildcard, namespace, name, def_id);
+
+/// Appends one whole-unit alias edge to [log].
+///
+/// Mirrors `ScopeGraphLog::record_unit_alias`.
+scope_graph_log_record_unit_alias(
+  log: ScopeGraphLog,
+  scope: ScopeId,
+  alias: SymId,
+  unit: UnitId,
+) -> ScopeGraphLog = ScopeGraphLog(
+  import_edges: log.import_edges,
+  unit_alias_edges: log.unit_alias_edges.push(ScopeUnitAliasEdge(scope:, alias:, unit:)),
+);
+
+/// Recorded reference site inside a lexical scope.
+///
+/// Mirrors `scope_graph::ScopeRefRecord`.
+struct ScopeRefRecord {
+  scope: ScopeId,
+  name: SymId,
+  namespace: Namespace,
+  byte_offset: int,
+  resolution: Resolution,
+}
+
+/// Contiguous slice descriptor for one `(scope, name, namespace)` binding bucket.
+///
+/// Mirrors `scope_graph::ScopeBindingSlot`.
+struct ScopeBindingSlot { edge: ScopeEdgeKind, defs_start: int, defs_len: int }
+
+/// Flattened declaration or visibility edge stored in the immutable scope graph.
+///
+/// Mirrors `scope_graph::ScopeDeclEdge`.
+struct ScopeDeclEdge { name: SymId, namespace: Namespace, edge: ScopeEdgeKind, def_id: DefId }
+
+/// Compact immutable Scope Graph persisted on a resolved unit for `O(log S)` offset lookup,
+/// `O(depth + |visible|)` visibility queries, and `O(depth + log R)` capture checks.
+///
+/// Mirrors `scope_graph::ScopeGraph`.
+struct ScopeGraph {
+  root_scope: ScopeId,
+  parents: [#none | #some(ScopeId)],
+  depths: [int],
+  spans: [Span],
+  decl_edges: [ScopeDeclEdge],
+  refs: [ScopeRefRecord],
+}
+
+/// Returns the total number of lexical scopes stored in [graph].
+///
+/// Mirrors `ScopeGraph::scope_count`.
+scope_graph_scope_count(graph: ScopeGraph) -> int = graph.parents.len;
+
+/// Returns the parent scope of [scope] in [graph], or `#none` for the root scope.
+///
+/// Mirrors `ScopeGraph::parent`.
+scope_graph_parent(graph: ScopeGraph, scope: ScopeId) -> #none | #some(ScopeId) = graph.parents[scope.raw]
+  else #outOfBounds -> #none;
+
+/// Returns the lexical nesting depth of [scope] (`0` for the unit root).
+///
+/// Mirrors `ScopeGraph::depth`.
+scope_graph_depth(graph: ScopeGraph, scope: ScopeId) -> int = graph.depths[scope.raw] else #outOfBounds -> 0;
+
+/// Returns the innermost lexical scope covering [byte_offset] via iterative span narrowing.
+///
+/// Mirrors `ScopeGraphView::scope_at_offset`.
+scope_graph_scope_at_offset(graph: ScopeGraph, byte_offset: int) -> ScopeId {
+  st = loop i {
+    initial .best = graph.root_scope;
+    initial .best_len = 2147483647;
+    while i < graph.spans.len;
+    sp = graph.spans[i] else #outOfBounds -> Span(file: 0, start: 0, end: 0);
+    covers = sp.start <= byte_offset && byte_offset <= sp.end;
+    span_len = sp.end - sp.start;
+    if covers && span_len <= best_len {
+      best' = ScopeId(raw: i);
+      best_len' = span_len;
+    };
+    i' = i + 1;
+  };
+  st.best
+}

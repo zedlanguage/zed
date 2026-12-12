@@ -1,0 +1,68 @@
+//! Outgoing `(target_unit, symbol_name, Namespace) -> DefFingerprint` query extraction from resolved units
+//! (`R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-resolve/src/export_hash_queries.rs
+
+import resolve.export_hash_symbol.{
+  SymbolQueryEntry,
+  SymbolQueryKey,
+  UnitExportFingerprints,
+  UnitSymbolQueries,
+  def_fingerprint_absent,
+  unit_export_fingerprint_get,
+  unit_symbol_queries_from_entries,
+};
+
+import resolve.model.{Namespace};
+
+/// Lightweight descriptor of one cross-unit symbol reference collected during resolution.
+struct CrossUnitRefSpec { target_unit: Utf8String, symbol_name: Utf8String, namespace: Namespace }
+
+/// Extracts a deduplicated [UnitSymbolQueries] table from cross-unit references and the current upstream
+/// [UnitExportFingerprints] map.
+///
+/// Mirrors `export_hash_queries::extract_unit_symbol_queries`.
+///
+/// ## Params
+/// - [refs]: Cross-unit symbol references recorded during resolution.
+/// - [upstream]: Per-unit export fingerprint maps indexed by canonical unit path.
+///
+/// ## Returns
+/// Deterministic [UnitSymbolQueries] capturing every observed upstream fingerprint (including
+/// [def_fingerprint_absent] for negative/absent queries).
+extract_unit_symbol_queries(
+  refs: [CrossUnitRefSpec],
+  upstream: Map(Utf8String, UnitExportFingerprints),
+) -> UnitSymbolQueries {
+  absent = def_fingerprint_absent();
+  st = loop i {
+    initial .seen: Set(Utf8String) = Set();
+    initial .out: [SymbolQueryEntry] = [];
+    while i < refs.len;
+    match refs[i] {
+      #outOfBounds -> {},
+      r -> {
+        ns_tag = match r.namespace { #nsValue -> "V", #nsType -> "T", #nsUnit -> "U" };
+        dedup_key = "${r.target_unit}::${ns_tag}::${r.symbol_name}";
+        if !seen.contains(dedup_key) {
+          seen' = seen.insert(dedup_key);
+          fp = match upstream[r.target_unit] {
+            #notFound -> absent,
+            fps -> unit_export_fingerprint_get(fps, r.symbol_name, r.namespace),
+          };
+          entry = SymbolQueryEntry(
+            key: SymbolQueryKey(
+              target_unit: r.target_unit,
+              symbol_name: r.symbol_name,
+              namespace: r.namespace,
+            ),
+            fingerprint: fp,
+          );
+          out' = out.push(entry);
+        };
+      },
+    };
+    i' = i + 1;
+  };
+  unit_symbol_queries_from_entries(st.out)
+}

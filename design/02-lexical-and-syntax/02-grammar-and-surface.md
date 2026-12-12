@@ -67,6 +67,43 @@ Inside a block, a line **MAY** reference a local name only if that name is a par
 
 This rule governs **textual readability only**: runtime evaluation order follows data dependency edges, never line order.
 
+### 2.5 Scope Graph Reachability & Visibility Table (Normative)
+
+Name resolution across lexical blocks, compilation units, selective/qualified imports, and the standard prelude forms an immutable **Scope Graph** whose edges carry four normative labels and strict specificity order `D < P < I < W`:
+
+| Edge Label | Meaning | Specificity Rank | Reachability Role |
+|---|---|---:|---|
+| **`D`** | Direct declaration | `0` (highest) | Binds a symbol directly in its declaring lexical or unit scope. |
+| **`P`** | Lexical parent | `1` | Transitions from an inner scope (`Block`, `Function`, `Method`, `Lambda`, `MatchArm`, `ForLoop`, `Struct`, `TypeAlias`) to its enclosing scope. |
+| **`I`** | Unit / selective import | `2` | Binds explicit selective imports (`import u.{x}`) or qualified unit aliases (`import u [as alias]`) at the unit's import tier. |
+| **`W`** | Wildcard / prelude import | `3` (lowest) | Binds implicit wildcard or standard prelude exports (`core`, `math`, `codec`, `text`, etc.) at the root prelude tier. |
+
+Normative reachability, isolation, and refactoring laws:
+
+1. **Path Well-Formedness (`P* (I | W)? D`):** A reference in scope `s` reaches a declaration `d` if and only if there exists a directed path matching the regular expression `P* (I | W)? D` whose final declaration `d` carries the queried `(name, Namespace)`. Non-transitive import chains (`I I D`, `W I D`, `I P D`) are **FORBIDDEN**: re-exporting an imported symbol requires an explicit declaration.
+2. **Exact Specificity Order (`D < P < I < W`):** Well-formed paths compare lexicographically under the strict total order `D < P < I < W`. Consequently, every lexical binding `D` or `P* D` strictly beats any explicit import `I D` or prelude binding `W D` (never ambiguous), an inner lexical binding shadows outer non-overloadable bindings (`D < P D < P P D`), and explicit imports `I D` strictly beat wildcard/prelude bindings `W D`. Function/method overload sets merge across unit and prelude tiers while inner block scopes shadow cleanly.
+3. **One-Meaning-Per-Category Namespace Isolation:** Resolution partitions bindings into three disjoint namespaces — **`Value`** (values, functions, methods, parameters, locals), **`Type`** (structs, type aliases, type parameters, primitive types), and **`Unit`** (imported unit qualifiers) — so bindings in distinct categories never collide. Struct fields belong strictly to their owning `struct`'s member table and **NEVER** enter lexical `Value` scope.
+4. **Capture-Avoiding Rename Invariant:** Renaming a definition `target_def` declared in scope `S` from `old` to `new` in namespace `N` is **ADMISSIBLE** if and only if:
+   - *No same-scope collision:* `S` contains no conflicting declaration of `(new, N)` (and for `struct` fields, the owning `struct` declares no field named `new`);
+   - *No downward shadowing:* no descendant scope `S' ⊂ S` containing a reference to `target_def` declares `(new, N)`;
+   - *No upward capture:* no existing reference to `(new, N)` reachable from `target_def`'s scope region currently resolves to an enclosing, imported, or prelude declaration outside `S`.
+   Any violation **MUST** fail closed with a structured collision diagnostic without silent capture.
+5. **Per-Symbol Incremental Cutoff Invariant:** A downstream unit's resolved bindings depend exclusively on the alpha-normalized per-symbol fingerprints of its outgoing `(target_unit, symbol_name, Namespace)` queries (including absent-symbol queries for wildcard/import tiers). Whenever every queried entry has an identical fingerprint after an upstream edit, downstream resolution is bit-for-bit identical and cuts off without recompilation.
+
+```zed
+struct Point { x: int, y: int }
+
+Point.norm -> int = this.x + this.y;
+
+scope_demo(p: Point) -> int {
+  inner = {
+    x = p.x + 1;
+    x + p.norm()
+  };
+  inner
+}
+```
+
 ---
 
 ## 3. Expression Precedence and Associativity Ladder

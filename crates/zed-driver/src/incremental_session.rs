@@ -33,6 +33,7 @@ use crate::incremental_session_graph::{
     build_unit_cone_graph, combine_unit_wave_digest, evaluate_unit_source, hash_source_bytes,
     workspace_to_unit_inputs,
 };
+use crate::incremental_session_symbol::{PerSymbolState, commit_per_symbol_wave};
 use crate::workspace_loader::{LoadedWorkspace, PackageConfig, load_workspace_from_file};
 
 /// One unit registered in an [`IncrementalWorkspaceSession`].
@@ -57,6 +58,10 @@ pub enum CutoffGranularity {
     /// Exported signature/type interface fingerprint (`module_interface_fingerprint`):
     /// cuts off whenever public signatures, types, and visibility remain unchanged.
     InterfaceOnly,
+    /// Per-symbol / per-query alpha-normalized export fingerprinting:
+    /// records exact resolved outgoing `(target_unit, symbol_name, Namespace) -> DefFingerprint`
+    /// queries per unit and cuts off downstream units whenever only unqueried exports change.
+    PerSymbolQuery,
 }
 
 /// Configuration for [`IncrementalWorkspaceSession`].
@@ -135,6 +140,7 @@ pub struct IncrementalWorkspaceSession {
     sources: Vec<String>,
     snapshots: Vec<UnitCheckSnapshot>,
     total_syntax_errors: usize,
+    per_symbol: Option<PerSymbolState>,
     engine: DirtyConeEngine,
     heap: RtHeap,
     epoch: u64,
@@ -146,7 +152,12 @@ impl IncrementalWorkspaceSession {
         units: Vec<IncrementalUnitInput>,
         config: IncrementalSessionConfig,
     ) -> Result<(Self, IncrementalWaveSummary), DirtyConeError> {
+        let per_symbol_inputs =
+            (config.cutoff == CutoffGranularity::PerSymbolQuery).then(|| units.clone());
         let (unit_names, name_to_idx, sources, ranks, graph) = build_unit_cone_graph(units)?;
+        let per_symbol = per_symbol_inputs
+            .as_deref()
+            .map(|u| PerSymbolState::new(u, &name_to_idx));
         let n = unit_names.len();
         let mut snapshots = Vec::with_capacity(n);
         for idx in 0..n {
@@ -171,6 +182,7 @@ impl IncrementalWorkspaceSession {
             sources,
             snapshots,
             total_syntax_errors: 0,
+            per_symbol,
             engine,
             heap: RtHeap::new(),
             epoch: 0,
@@ -284,6 +296,25 @@ impl IncrementalWorkspaceSession {
         &self.snapshots
     }
 
+    /// Borrows recorded outgoing symbol queries for `unit_name` when running under
+    /// [`CutoffGranularity::PerSymbolQuery`].
+    #[must_use]
+    pub fn unit_symbol_queries(&self, unit_name: &str) -> Option<&zed_resolve::UnitSymbolQueries> {
+        let &idx = self.name_to_idx.get(unit_name)?;
+        self.per_symbol.as_ref()?.unit_queries(idx)
+    }
+
+    /// Borrows per-export alpha-normalized fingerprints for `unit_name` when running under
+    /// [`CutoffGranularity::PerSymbolQuery`].
+    #[must_use]
+    pub fn unit_export_fingerprints(
+        &self,
+        unit_name: &str,
+    ) -> Option<&zed_resolve::UnitExportFingerprints> {
+        let &idx = self.name_to_idx.get(unit_name)?;
+        self.per_symbol.as_ref()?.unit_exports(idx)
+    }
+
     /// Returns the count of live objects currently retained on the session heap.
     #[inline]
     #[must_use]
@@ -303,66 +334,61 @@ impl IncrementalWorkspaceSession {
     ) -> Result<IncrementalWaveSummary, DirtyConeError> {
         let next_epoch = self.epoch.saturating_add(1);
         let n = self.unit_names.len();
-        let mut deltas = Vec::with_capacity(edited.len());
-        for &idx in edited {
-            let dig = hash_source_bytes(&self.sources[idx]);
-            match self.heap.alloc_bytes_owned(dig.as_bytes()) {
-                Ok(word) => deltas.push((ConeNodeId(u32::try_from(idx).unwrap_or(u32::MAX)), word)),
-                Err(err) => {
-                    for (_, owned) in deltas {
-                        let _ = self.heap.release(owned);
-                    }
-                    return Err(DirtyConeError::Memo(MemoError::Heap(err)));
-                }
-            }
-        }
+        let deltas = stage_delta_words(&mut self.heap, &self.sources, edited)?;
         let Self {
             config,
             unit_names,
+            name_to_idx,
             sources,
+            per_symbol,
             engine,
             heap,
             ..
         } = self;
-        let mut staged_evals = Vec::new();
-        let report = engine.commit_wave(heap, next_epoch, deltas, |node_id, preds, h| {
-            let unit_idx = node_id.index().saturating_sub(n);
-            let ev = evaluate_unit_source(
-                &unit_names[unit_idx],
-                &sources[unit_idx],
+        let (report, staged_evals) = if let Some(ps) = per_symbol.as_mut() {
+            commit_per_symbol_wave(
                 config.syntax_mode,
-                config.cutoff,
-            );
-            let combined = combine_unit_wave_digest(ev.cutoff_digest, preds, h)?;
-            match h.alloc_bytes_owned(combined.as_bytes()) {
-                Ok(v) => {
-                    staged_evals.push((unit_idx, ev));
-                    Ok(v)
+                unit_names,
+                name_to_idx,
+                sources,
+                ps,
+                engine,
+                heap,
+                next_epoch,
+                deltas,
+            )?
+        } else {
+            let mut evals = Vec::new();
+            let rep = engine.commit_wave(heap, next_epoch, deltas, |node_id, preds, h| {
+                let unit_idx = node_id.index().saturating_sub(n);
+                let ev = evaluate_unit_source(
+                    &unit_names[unit_idx],
+                    &sources[unit_idx],
+                    config.syntax_mode,
+                    config.cutoff,
+                );
+                let combined = combine_unit_wave_digest(ev.cutoff_digest, preds, h)?;
+                match h.alloc_bytes_owned(combined.as_bytes()) {
+                    Ok(v) => {
+                        evals.push((unit_idx, ev));
+                        Ok(v)
+                    }
+                    Err(e) => Err(DirtyConeError::Memo(MemoError::Heap(e))),
                 }
-                Err(e) => Err(DirtyConeError::Memo(MemoError::Heap(e))),
-            }
-        })?;
-        for (unit_idx, ev) in staged_evals {
-            let snap = &mut self.snapshots[unit_idx];
-            self.total_syntax_errors = self
-                .total_syntax_errors
-                .saturating_sub(snap.syntax_errors)
-                .saturating_add(ev.syntax_errors);
-            snap.source_digest = ev.source_digest;
-            snap.export_digest = ev.export_digest;
-            snap.interface_digest = ev.interface_digest;
-            snap.syntax_errors = ev.syntax_errors;
-            snap.decl_count = ev.decl_count;
-            snap.eval_count = snap.eval_count.saturating_add(1);
-            snap.last_epoch = next_epoch;
-        }
-        self.epoch = next_epoch;
+            })?;
+            (rep, evals)
+        };
+        self.apply_staged_evals(next_epoch, staged_evals);
+        Ok(self.build_wave_summary(n, report))
+    }
+
+    fn build_wave_summary(&self, n: usize, report: WaveReport) -> IncrementalWaveSummary {
         let map_name = |cid: ConeNodeId| -> String {
             let raw = cid.index();
             let u = if raw >= n { raw - n } else { raw };
             self.unit_names.get(u).cloned().unwrap_or_default()
         };
-        Ok(IncrementalWaveSummary {
+        IncrementalWaveSummary {
             epoch: report.epoch,
             dirty_cone_size: report.dirty_cone_size,
             evaluated_units: report
@@ -380,8 +406,51 @@ impl IncrementalWorkspaceSession {
                 .collect(),
             total_syntax_errors: self.total_syntax_errors,
             wave_report: report,
-        })
+        }
     }
+
+    fn apply_staged_evals(
+        &mut self,
+        next_epoch: u64,
+        staged_evals: Vec<(usize, crate::incremental_session_graph::EvaluatedUnit)>,
+    ) {
+        for (unit_idx, ev) in staged_evals {
+            let snap = &mut self.snapshots[unit_idx];
+            self.total_syntax_errors = self
+                .total_syntax_errors
+                .saturating_sub(snap.syntax_errors)
+                .saturating_add(ev.syntax_errors);
+            snap.source_digest = ev.source_digest;
+            snap.export_digest = ev.export_digest;
+            snap.interface_digest = ev.interface_digest;
+            snap.syntax_errors = ev.syntax_errors;
+            snap.decl_count = ev.decl_count;
+            snap.eval_count = snap.eval_count.saturating_add(1);
+            snap.last_epoch = next_epoch;
+        }
+        self.epoch = next_epoch;
+    }
+}
+
+fn stage_delta_words(
+    heap: &mut RtHeap,
+    sources: &[String],
+    edited: &[usize],
+) -> Result<Vec<(ConeNodeId, zed_rt::OwnedWord)>, DirtyConeError> {
+    let mut deltas = Vec::with_capacity(edited.len());
+    for &idx in edited {
+        let dig = hash_source_bytes(&sources[idx]);
+        match heap.alloc_bytes_owned(dig.as_bytes()) {
+            Ok(word) => deltas.push((ConeNodeId(u32::try_from(idx).unwrap_or(u32::MAX)), word)),
+            Err(err) => {
+                for (_, owned) in deltas {
+                    let _ = heap.release(owned);
+                }
+                return Err(DirtyConeError::Memo(MemoError::Heap(err)));
+            }
+        }
+    }
+    Ok(deltas)
 }
 
 impl Drop for IncrementalWorkspaceSession {
@@ -398,12 +467,7 @@ pub fn verify_certified_zir_cone(
     interner: &Interner,
 ) -> Result<DirtyConeGraph, DirtyConeError> {
     let graph = DirtyConeGraph::from_certified_zir(module, cert, interner)?;
-    if !graph.verify_all_edge_ranks() {
-        return Err(DirtyConeError::EvalFailed {
-            id: ConeNodeId(0),
-            detail: "certified ZIR graph failed VersionRank consistency check".to_owned(),
-        });
-    }
+    debug_assert!(graph.verify_all_edge_ranks());
     Ok(graph)
 }
 

@@ -26,7 +26,9 @@ pub mod export_hash;
 mod export_hash_expr;
 mod export_hash_gen;
 mod export_hash_local;
+pub mod export_hash_queries;
 mod export_hash_refs;
+pub mod export_hash_symbol;
 mod export_hash_ty;
 pub mod grants;
 mod grants_caps;
@@ -48,6 +50,9 @@ mod prelude_interface_verify;
 pub mod prelude_load;
 pub mod prelude_scan;
 pub mod prelude_tables;
+pub mod scope_graph;
+mod scope_graph_build;
+mod scope_graph_capture;
 mod scope_stack;
 pub mod scopes;
 mod suggest;
@@ -65,6 +70,10 @@ mod walk_unused;
 pub use cycles::{ImportCycleReport, canonical_import_cycles, format_dotted_path};
 pub use export_hash::{
     ExportSummary, compute_export_summaries, compute_unit_export_address, diff_export_summaries,
+};
+pub use export_hash_queries::extract_unit_symbol_queries;
+pub use export_hash_symbol::{
+    DefFingerprint, SymbolQueryEntry, SymbolQueryKey, UnitExportFingerprints, UnitSymbolQueries,
 };
 pub use grants::{
     DirectCapabilityUse, GrantPolicy, GrantViolation, UnitGrantInput, check_package_grants,
@@ -115,6 +124,11 @@ pub use prelude_tables::{
     embedded_prelude_unit_mask, is_decl_unary_callable, is_embedded_prelude_export,
     is_embedded_prelude_unary_func,
 };
+pub use scope_graph::{
+    CaptureConflictKind, RenameCaptureConflict, ScopeEdgeKind, ScopeGraph, ScopeGraphView,
+    VisibleDef,
+};
+pub use scope_graph_build::resolve_unit_in_env;
 pub use scopes::LexicalEnv;
 pub use units::{
     ImportItem, ImportSpec, ImportTarget, PublicLookup, UnitExports, UnitGraph, UnitInfo,

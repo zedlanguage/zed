@@ -91,6 +91,7 @@ pub struct LexicalEnv {
     pub(crate) ty_spelling: Option<SpellingIndex>,
     pub(crate) pending_val_spelling: Vec<SymId>,
     pub(crate) pending_ty_spelling: Vec<SymId>,
+    pub(crate) sg_log: crate::scope_graph::ScopeGraphLog,
 }
 
 impl LexicalEnv {
@@ -115,6 +116,7 @@ impl LexicalEnv {
             ty_spelling: None,
             pending_val_spelling: Vec::new(),
             pending_ty_spelling: Vec::new(),
+            sg_log: crate::scope_graph::ScopeGraphLog::default(),
         };
         let sp = Span::synthetic();
         let _ = env.enter_scope(ScopeKind::Prelude, UnitId(0), sp);

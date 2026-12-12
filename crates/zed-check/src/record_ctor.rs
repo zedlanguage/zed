@@ -245,6 +245,7 @@ pub(crate) fn check_struct_ctor_call(
     }
 
     env.set_selected_call(call_id, struct_def);
+    crate::member_res::record_ctor_origin(env, inputs, call_id, struct_def);
     crate::arrow_names::sites::record_struct_ctor_result_shape(env, call_id, struct_def);
     let rec_ty = env.arena.closed_record(result_fields);
     if bubbled_atoms.is_empty() {

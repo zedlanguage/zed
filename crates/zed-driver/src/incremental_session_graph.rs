@@ -48,7 +48,7 @@ pub(crate) fn evaluate_unit_source(
     let parsed = parse_module_with_mode(FileId(0), source, &mut interner, mode);
     let export_digest = compute_unit_export_address(&parsed.arena, &parsed.top_decls, &interner);
     let interface_digest = match cutoff {
-        CutoffGranularity::ExportAddress => export_digest,
+        CutoffGranularity::ExportAddress | CutoffGranularity::PerSymbolQuery => export_digest,
         CutoffGranularity::InterfaceOnly => {
             let mut sm = SourceMap::new();
             let iface_str = sm
@@ -72,7 +72,7 @@ pub(crate) fn evaluate_unit_source(
         }
     };
     let cutoff_digest = match cutoff {
-        CutoffGranularity::ExportAddress => export_digest,
+        CutoffGranularity::ExportAddress | CutoffGranularity::PerSymbolQuery => export_digest,
         CutoffGranularity::InterfaceOnly => interface_digest,
     };
     EvaluatedUnit {

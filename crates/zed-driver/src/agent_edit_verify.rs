@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use zed_check::standard_prelude_with_collections;
 use zed_hash::FastHashMap;
 use zed_intern::Interner;
-use zed_resolve::{DefId, DefKind, Resolution, ResolveError, ResolvedUnit, resolve_unit};
+use zed_resolve::{DefId, Resolution, ResolveError, ResolvedUnit, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::ast::{AstArena, Expr, Pat, Type};
 use zed_syntax::parse_module;
@@ -45,13 +45,14 @@ pub(crate) struct RenameVerifyInput<'a> {
     pub(crate) sites: &'a [RenameSite],
 }
 
-/// Checks pre-rewrite collision risk and post-rewrite capture safety for a
-/// planned `old -> new` rename over `source` in `O(n log n)` time.
+/// Checks scope-graph capture safety (`O(depth)` without re-parsing) and
+/// post-rewrite reference preservation for a planned `old -> new` rename.
 pub(crate) fn verify_rename_capture_safe(input: &RenameVerifyInput<'_>) -> Result<(), DriverError> {
-    check_pre_rename_top_collision(
+    crate::agent_edit_member::check_scope_graph_capture_avoiding(
         input.orig_resolved,
         input.orig_interner,
         input.targets,
+        input.sites,
         input.old,
         input.new,
     )?;
@@ -105,54 +106,6 @@ pub(crate) fn verify_rename_capture_safe(input: &RenameVerifyInput<'_>) -> Resul
             return Err(DriverError::Runtime(format!(
                 "rename `{}` -> `{}` would capture an existing reference to `{}`",
                 input.old, input.new, input.new
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn check_pre_rename_top_collision(
-    resolved: &ResolvedUnit,
-    interner: &Interner,
-    targets: &BTreeSet<DefId>,
-    old: &str,
-    new: &str,
-) -> Result<(), DriverError> {
-    let mut target_top_val = false;
-    let mut target_top_ty = false;
-    let mut target_method_receivers = BTreeSet::new();
-    for &id in targets {
-        let Some(info) = resolved.def(id) else {
-            continue;
-        };
-        if !info.is_top {
-            continue;
-        }
-        match info.kind {
-            DefKind::Method { receiver } => {
-                target_method_receivers.insert(interner.resolve_or_empty(receiver));
-            }
-            DefKind::Struct | DefKind::Type => target_top_ty = true,
-            _ => target_top_val = true,
-        }
-    }
-    for (def_id, info) in resolved.defs.iter_enumerated() {
-        if targets.contains(&def_id) || !info.is_top || info.span.is_synthetic() {
-            continue;
-        }
-        if interner.resolve_or_empty(info.name) != new {
-            continue;
-        }
-        let collides = match info.kind {
-            DefKind::Method { receiver } => {
-                target_method_receivers.contains(interner.resolve_or_empty(receiver))
-            }
-            DefKind::Struct | DefKind::Type => target_top_ty,
-            _ => target_top_val,
-        };
-        if collides {
-            return Err(DriverError::Runtime(format!(
-                "rename `{old}` -> `{new}` collides with existing top-level definition `{new}`"
             )));
         }
     }

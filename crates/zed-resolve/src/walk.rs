@@ -49,6 +49,7 @@ pub(crate) struct WalkCtx<'a> {
     pub(crate) must_read_defs: Vec<DefId>,
     pub(crate) scope_must_read_marks: Vec<usize>,
     pub(crate) active_decl_counts: Vec<u32>,
+    pub(crate) ref_records: Vec<crate::scope_graph::ScopeRefRecord>,
     pub(crate) errors: Vec<ResolveError>,
 }
 

@@ -1,0 +1,307 @@
+//! Per-symbol alpha-normalized export fingerprints and query-set verification
+//! for `CutoffGranularity::PerSymbolQuery` (`R9-02c/scope-graph-resolver`).
+//!
+//! Backed by namespace-sharded `FastHashMap<String, DefFingerprint>` tables so
+//! [`UnitExportFingerprints::fingerprint`] and [`UnitSymbolQueries::all_unchanged`]
+//! run in strictly `O(1)` / `O(|queries|)` with zero heap allocations.
+
+#![forbid(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use zed_hash::{Digest, Domain, FastHashMap, Hasher};
+use zed_intern::StringInterner;
+use zed_syntax::ast::{AstArena, DeclId};
+
+use crate::export_hash::{ExportSummary, compute_export_summaries};
+use crate::model::Namespace;
+
+/// Alpha-normalized BLAKE3 fingerprint for one `(symbol_name, Namespace)` export
+/// slot in a compilation unit (capturing presence, absence, and full overload set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DefFingerprint(pub Digest);
+
+impl DefFingerprint {
+    /// Canonical domain-separated sentinel denoting an absent (or `local`-only) export.
+    #[must_use]
+    pub fn absent() -> Self {
+        let mut h = Hasher::new(Domain::Module);
+        h.write_tag(0xF0);
+        h.write_str("zed.export.absent.v1");
+        Self(h.finish())
+    }
+
+    /// Returns `true` when this fingerprint equals [`Self::absent`].
+    #[must_use]
+    pub fn is_absent(self) -> bool {
+        self == Self::absent()
+    }
+}
+
+/// Canonical outgoing symbol dependency key queried by a downstream unit.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SymbolQueryKey {
+    /// Dotted canonical name of the queried upstream unit.
+    pub target_unit: String,
+    /// Queried exported symbol identifier name.
+    pub symbol_name: String,
+    /// Target symbol namespace (`Value`, `Type`, or `Unit`).
+    pub namespace: Namespace,
+}
+
+/// One recorded outgoing query and its observed [`DefFingerprint`] at resolution time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolQueryEntry {
+    /// Target `(unit, symbol, namespace)` key.
+    pub key: SymbolQueryKey,
+    /// Observed alpha-normalized fingerprint (including [`DefFingerprint::absent`]).
+    pub fingerprint: DefFingerprint,
+}
+
+/// Per-export alpha-normalized fingerprint table for a single compilation unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitExportFingerprints {
+    by_ns: [FastHashMap<String, DefFingerprint>; 3],
+    sorted_keys: Vec<(String, Namespace)>,
+    absent: DefFingerprint,
+}
+
+impl Default for UnitExportFingerprints {
+    fn default() -> Self {
+        Self {
+            by_ns: [
+                FastHashMap::default(),
+                FastHashMap::default(),
+                FastHashMap::default(),
+            ],
+            sorted_keys: Vec::new(),
+            absent: DefFingerprint::absent(),
+        }
+    }
+}
+
+impl UnitExportFingerprints {
+    /// Computes per-export alpha-normalized fingerprints directly from a parsed unit.
+    #[must_use]
+    pub fn from_ast(arena: &AstArena, top_decls: &[DeclId], interner: &StringInterner) -> Self {
+        let summaries = compute_export_summaries(arena, top_decls, interner);
+        Self::from_summaries(&summaries)
+    }
+
+    /// Builds a per-export fingerprint table from canonical [`ExportSummary`] entries.
+    #[must_use]
+    pub fn from_summaries(summaries: &[ExportSummary]) -> Self {
+        let mut grouped: BTreeMap<(String, Namespace), Vec<(&'static str, Digest)>> =
+            BTreeMap::new();
+        for item in summaries {
+            for &ns in summary_namespaces(item.kind) {
+                grouped
+                    .entry((item.name.clone(), ns))
+                    .or_default()
+                    .push((item.kind, item.digest));
+            }
+        }
+        let mut out = Self::default();
+        out.sorted_keys.reserve(grouped.len());
+        for ((name, ns), mut parts) in grouped {
+            parts.sort_unstable();
+            let fp = hash_export_slot(ns, &parts);
+            out.by_ns[ns_index(ns)].insert(name.clone(), fp);
+            out.sorted_keys.push((name, ns));
+        }
+        out
+    }
+
+    /// Folds an upstream query-set salt into every exported symbol fingerprint so
+    /// transitive semantic edits invalidate downstream subscribers cleanly.
+    #[must_use]
+    pub fn with_dependency_salt(&self, salt: Digest) -> Self {
+        if self.sorted_keys.is_empty() {
+            return self.clone();
+        }
+        let mut out = Self {
+            by_ns: [
+                FastHashMap::default(),
+                FastHashMap::default(),
+                FastHashMap::default(),
+            ],
+            sorted_keys: self.sorted_keys.clone(),
+            absent: self.absent,
+        };
+        for (name, ns) in &self.sorted_keys {
+            let base = self.fingerprint(name, *ns);
+            let mut h = Hasher::new(Domain::Module);
+            h.write_tag(0xF2);
+            h.write_digest(base.0);
+            h.write_digest(salt);
+            out.by_ns[ns_index(*ns)].insert(name.clone(), DefFingerprint(h.finish()));
+        }
+        out
+    }
+
+    /// `O(1)` zero-allocation lookup of `(name, ns)` returning [`DefFingerprint::absent`]
+    /// if the symbol is not publicly exported in `ns`.
+    #[inline]
+    #[must_use]
+    pub fn fingerprint(&self, name: &str, ns: Namespace) -> DefFingerprint {
+        self.by_ns[ns_index(ns)]
+            .get(name)
+            .copied()
+            .unwrap_or(self.absent)
+    }
+
+    /// Returns the number of exported `(symbol, Namespace)` slots.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.sorted_keys.len()
+    }
+
+    /// Returns `true` when this unit exports zero public symbols.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sorted_keys.is_empty()
+    }
+
+    /// Iterates over all `(symbol_name, Namespace, DefFingerprint)` slots in
+    /// deterministic sorted order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Namespace, DefFingerprint)> {
+        self.sorted_keys
+            .iter()
+            .map(|(name, ns)| (name.as_str(), *ns, self.fingerprint(name, *ns)))
+    }
+
+    /// Computes all `(symbol_name, Namespace)` keys added, removed, or changed
+    /// between `self` and `other` via a linear `O(|self| + |other|)` two-pointer merge.
+    #[must_use]
+    pub fn diff_changed(&self, other: &Self) -> Vec<(String, Namespace)> {
+        let (a, b) = (&self.sorted_keys, &other.sorted_keys);
+        let (mut i, mut j) = (0usize, 0usize);
+        let mut changed = Vec::new();
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                Ordering::Less => {
+                    changed.push(a[i].clone());
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    changed.push(b[j].clone());
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    let (ref name, ns) = a[i];
+                    if self.fingerprint(name, ns) != other.fingerprint(name, ns) {
+                        changed.push(a[i].clone());
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        changed.extend(a[i..].iter().cloned());
+        changed.extend(b[j..].iter().cloned());
+        changed
+    }
+}
+
+/// Deterministic sorted set of outgoing symbol queries recorded for one unit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnitSymbolQueries {
+    entries: Vec<SymbolQueryEntry>,
+}
+
+impl UnitSymbolQueries {
+    /// Builds a sorted, deduplicated [`UnitSymbolQueries`] table.
+    #[must_use]
+    pub fn from_entries(mut entries: Vec<SymbolQueryEntry>) -> Self {
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        entries.dedup_by(|a, b| a.key == b.key);
+        Self { entries }
+    }
+
+    /// Borrows all recorded outgoing queries in canonical sorted order.
+    #[inline]
+    #[must_use]
+    pub fn entries(&self) -> &[SymbolQueryEntry] {
+        &self.entries
+    }
+
+    /// Number of recorded outgoing queries.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no outgoing symbol queries were recorded.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Strictly `O(|queries|)` zero-allocation check returning `true` iff every
+    /// queried `(target_unit, symbol_name, Namespace)` still produces the exact
+    /// same [`DefFingerprint`] against the current upstream export tables.
+    #[must_use]
+    pub fn all_unchanged<'a>(
+        &self,
+        lookup_unit: impl Fn(&str) -> Option<&'a UnitExportFingerprints>,
+    ) -> bool {
+        let absent = DefFingerprint::absent();
+        for entry in &self.entries {
+            let cur = lookup_unit(&entry.key.target_unit).map_or(absent, |table| {
+                table.fingerprint(&entry.key.symbol_name, entry.key.namespace)
+            });
+            if cur != entry.fingerprint {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Computes a canonical BLAKE3 digest over all recorded `(key, fingerprint)` entries.
+    #[must_use]
+    pub fn digest(&self) -> Digest {
+        let mut h = Hasher::new(Domain::Module);
+        h.write_tag(0xF3);
+        h.write_u64(u64::try_from(self.entries.len()).unwrap_or(u64::MAX));
+        for e in &self.entries {
+            h.write_str(&e.key.target_unit);
+            h.write_str(&e.key.symbol_name);
+            h.write_u8(ns_index(e.key.namespace) as u8);
+            h.write_digest(e.fingerprint.0);
+        }
+        h.finish()
+    }
+}
+
+pub(crate) const fn ns_index(ns: Namespace) -> usize {
+    match ns {
+        Namespace::Value => 0,
+        Namespace::Type => 1,
+        Namespace::Unit => 2,
+    }
+}
+
+fn summary_namespaces(kind: &str) -> &'static [Namespace] {
+    match kind {
+        "struct" => &[Namespace::Type, Namespace::Value],
+        "type" | "interface" => &[Namespace::Type],
+        _ => &[Namespace::Value],
+    }
+}
+
+fn hash_export_slot(ns: Namespace, parts: &[(&'static str, Digest)]) -> DefFingerprint {
+    let mut h = Hasher::new(Domain::Module);
+    h.write_tag(0xF1);
+    h.write_u8(ns_index(ns) as u8);
+    h.write_u64(u64::try_from(parts.len()).unwrap_or(u64::MAX));
+    for &(kind, digest) in parts {
+        h.write_str(kind);
+        h.write_digest(digest);
+    }
+    DefFingerprint(h.finish())
+}

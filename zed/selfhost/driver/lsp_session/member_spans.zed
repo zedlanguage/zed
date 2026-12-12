@@ -1,0 +1,89 @@
+//! `MemberResTable`-backed span indexing for `LspWorkspaceSession` (`hover` and `goto-definition` on `p.x`
+//! and `p.len()`, `R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session/member_spans.rs
+
+import check.member_res.{MemberResTable, MemberResolution, member_res_table_get};
+
+import driver.lsp_session.features_sort.{SpanFactEntry};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import syntax.ast.ids.{ExprId};
+
+/// Descriptor pairing one member-access expression handle with its member identifier span.
+///
+/// ## Fields
+/// - [expr_id]: Expression handle in the checked unit.
+/// - [start]: Start byte offset of the member identifier token.
+/// - [end]: Exclusive end byte offset of the member identifier token.
+struct MemberSpanSite { expr_id: ExprId, start: int, end: int }
+
+/// Emits [SpanFactEntry] hover/go-to-definition facts for every member-projection or method-call site
+/// resolved in [table].
+///
+/// Mirrors member span indexing in `lsp_session::member_spans`.
+///
+/// ## Params
+/// - [sites]: Member-access sites in source order.
+/// - [table]: Post-check [MemberResTable].
+/// - [interner]: String interner for resolving member names.
+///
+/// ## Returns
+/// Array of [SpanFactEntry] facts ready to merge into the sorted span index.
+collect_member_span_facts(
+  sites: [MemberSpanSite],
+  table: MemberResTable,
+  interner: StringInterner,
+) -> [SpanFactEntry] {
+  st = loop i {
+    initial .out: [SpanFactEntry] = [];
+    while i < sites.len;
+    match sites[i] {
+      #outOfBounds -> {},
+      site -> {
+        entry_opt: #none | #some(SpanFactEntry) = match member_res_table_get(table, site.expr_id) {
+          #some(#memberStructField(_, _, fname, fspan, _)) -> #some(
+            SpanFactEntry(
+              start: site.start,
+              end: site.end,
+              name: interner_resolve_or_empty(interner, fname),
+              kind: "field",
+              def_start: fspan.start,
+              def_end: fspan.end,
+            ),
+          ),
+          #some(#memberRecordField(fname, _)) -> #some(
+            SpanFactEntry(
+              start: site.start,
+              end: site.end,
+              name: interner_resolve_or_empty(interner, fname),
+              kind: "field",
+              def_start: site.start,
+              def_end: site.end,
+            ),
+          ),
+          #some(#memberMethod(_, mname, mspan, _)) -> #some(
+            SpanFactEntry(
+              start: site.start,
+              end: site.end,
+              name: interner_resolve_or_empty(interner, mname),
+              kind: "method",
+              def_start: mspan.start,
+              def_end: mspan.end,
+            ),
+          ),
+          #none -> #none,
+        };
+        match entry_opt {
+          #some(e) -> {
+            out' = out.push(e);
+          },
+          #none -> {},
+        };
+      },
+    };
+    i' = i + 1;
+  };
+  st.out
+}

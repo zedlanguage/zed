@@ -40,7 +40,7 @@ pub struct DirtyConeEngine {
     pub(super) initialized_count: usize,
     pub(super) evict: EvictState,
     pub(super) wave_stamp: u64,
-    stats: DirtyConeStats,
+    pub(super) stats: DirtyConeStats,
 }
 
 impl DirtyConeEngine {
@@ -236,7 +236,7 @@ impl DirtyConeEngine {
         Ok(released)
     }
 
-    fn stage_wave_deltas(
+    pub(super) fn stage_wave_deltas(
         &mut self,
         heap: &mut RtHeap,
         deltas: Vec<(ConeNodeId, OwnedWord)>,
@@ -297,7 +297,7 @@ impl DirtyConeEngine {
         Ok(())
     }
 
-    fn stage_node_value(
+    pub(super) fn stage_node_value(
         &mut self,
         heap: &mut RtHeap,
         id: ConeNodeId,
@@ -349,7 +349,7 @@ impl DirtyConeEngine {
         Ok((new_digest, true))
     }
 
-    fn commit_staged(
+    pub(super) fn commit_staged(
         &mut self,
         heap: &mut RtHeap,
         epoch: u64,
@@ -389,7 +389,7 @@ impl DirtyConeEngine {
         Ok(())
     }
 
-    fn validate_wave_deltas(
+    pub(super) fn validate_wave_deltas(
         &mut self,
         epoch: u64,
         stamp: u64,
@@ -419,7 +419,7 @@ impl DirtyConeEngine {
         Ok(())
     }
 
-    fn eval_node(
+    pub(super) fn eval_node(
         &mut self,
         heap: &mut RtHeap,
         node_id: ConeNodeId,

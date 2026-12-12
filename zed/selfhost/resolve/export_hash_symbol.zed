@@ -1,0 +1,172 @@
+//! Per-symbol alpha-normalized export fingerprints and query-set verification for
+//! `CutoffGranularity::PerSymbolQuery` (`R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-resolve/src/export_hash_symbol.rs
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_finish, hasher_new, hasher_write_digest, hasher_write_str, hasher_write_tag};
+
+import resolve.export_hash_core.{ExportSummary};
+
+import resolve.model.{Namespace};
+
+/// Alpha-normalized BLAKE3 fingerprint for one `(symbol_name, Namespace)` export slot.
+///
+/// Mirrors `export_hash_symbol::DefFingerprint`.
+struct DefFingerprint { digest: Digest }
+
+/// Canonical domain-separated sentinel denoting an absent (or `local`-only) export.
+///
+/// Mirrors `DefFingerprint::absent`.
+def_fingerprint_absent() -> DefFingerprint {
+  h0 = hasher_new(1);
+  h1 = hasher_write_tag(h0, 240);
+  h2 = hasher_write_str(h1, "zed.export.absent.v1");
+  DefFingerprint(digest: hasher_finish(h2))
+}
+
+/// Returns `true` when [fp] equals [def_fingerprint_absent].
+///
+/// Mirrors `DefFingerprint::is_absent`.
+def_fingerprint_is_absent(fp: DefFingerprint) -> bool = digest_eq(fp.digest, def_fingerprint_absent().digest);
+
+/// Maps a [Namespace] variant to its dense shard index (`0`, `1`, or `2`).
+///
+/// Mirrors `export_hash_symbol::ns_index`.
+ns_index(ns: Namespace) -> int = match ns { #nsValue -> 0, #nsType -> 1, #nsUnit -> 2 };
+
+/// Canonical outgoing symbol dependency key queried by a downstream compilation unit.
+///
+/// Mirrors `export_hash_symbol::SymbolQueryKey`.
+struct SymbolQueryKey { target_unit: Utf8String, symbol_name: Utf8String, namespace: Namespace }
+
+/// One recorded outgoing query and its observed [DefFingerprint] at resolution time.
+///
+/// Mirrors `export_hash_symbol::SymbolQueryEntry`.
+struct SymbolQueryEntry { key: SymbolQueryKey, fingerprint: DefFingerprint }
+
+/// Per-export alpha-normalized fingerprint table for a single compilation unit.
+///
+/// Mirrors `export_hash_symbol::UnitExportFingerprints`.
+struct UnitExportFingerprints {
+  value_fps: Map(Utf8String, DefFingerprint),
+  type_fps: Map(Utf8String, DefFingerprint),
+  unit_fps: Map(Utf8String, DefFingerprint),
+  absent: DefFingerprint,
+}
+
+/// Creates an empty [UnitExportFingerprints] table.
+unit_export_fingerprints_empty() -> UnitExportFingerprints = UnitExportFingerprints(
+  value_fps: Map(),
+  type_fps: Map(),
+  unit_fps: Map(),
+  absent: def_fingerprint_absent(),
+);
+
+/// Builds a [UnitExportFingerprints] table from canonical [ExportSummary] entries.
+///
+/// Mirrors `UnitExportFingerprints::from_summaries`.
+unit_export_fingerprints_from_summaries(summaries: [ExportSummary]) -> UnitExportFingerprints {
+  absent = def_fingerprint_absent();
+  st = loop i {
+    initial .vmap: Map(Utf8String, DefFingerprint) = Map();
+    initial .tmap: Map(Utf8String, DefFingerprint) = Map();
+    while i < summaries.len;
+    match summaries[i] {
+      #outOfBounds -> {},
+      item -> {
+        fp = DefFingerprint(digest: item.digest);
+        if item.kind == "type" || item.kind == "struct" || item.kind == "trait" || item.kind == "enum" {
+          tmap' = tmap.insert(item.name, fp);
+          if item.kind == "struct" {
+            vmap' = vmap.insert(item.name, fp);
+          };
+        } else {
+          vmap' = vmap.insert(item.name, fp);
+        };
+      },
+    };
+    i' = i + 1;
+  };
+  UnitExportFingerprints(value_fps: st.vmap, type_fps: st.tmap, unit_fps: Map(), absent:)
+}
+
+/// Looks up `(name, ns)` in `O(1)`, returning [def_fingerprint_absent] if not exported.
+///
+/// Mirrors `UnitExportFingerprints::fingerprint`.
+unit_export_fingerprint_get(
+  fps: UnitExportFingerprints,
+  name: Utf8String,
+  ns: Namespace,
+) -> DefFingerprint = match ns {
+  #nsValue -> fps.value_fps[name] else #notFound -> fps.absent,
+  #nsType -> fps.type_fps[name] else #notFound -> fps.absent,
+  #nsUnit -> fps.unit_fps[name] else #notFound -> fps.absent,
+};
+
+/// Folds an upstream query-set [salt] into one export fingerprint.
+///
+/// Mirrors `UnitExportFingerprints::with_dependency_salt`.
+salt_def_fingerprint(base: DefFingerprint, salt: Digest) -> DefFingerprint {
+  h0 = hasher_new(1);
+  h1 = hasher_write_tag(h0, 242);
+  h2 = hasher_write_digest(h1, base.digest);
+  h3 = hasher_write_digest(h2, salt);
+  DefFingerprint(digest: hasher_finish(h3))
+}
+
+/// Canonical sorted set of outgoing symbol queries recorded by one compilation unit.
+///
+/// Mirrors `export_hash_symbol::UnitSymbolQueries`.
+struct UnitSymbolQueries { entries: [SymbolQueryEntry], digest: Digest }
+
+/// Constructs a [UnitSymbolQueries] table and computes its canonical BLAKE3 digest.
+///
+/// Mirrors `UnitSymbolQueries::from_entries`.
+unit_symbol_queries_from_entries(entries: [SymbolQueryEntry]) -> UnitSymbolQueries {
+  st = loop i {
+    initial .h = hasher_write_tag(hasher_new(1), 243);
+    while i < entries.len;
+    match entries[i] {
+      #outOfBounds -> {},
+      e -> {
+        h1 = hasher_write_str(h, e.key.target_unit);
+        h2 = hasher_write_str(h1, e.key.symbol_name);
+        h3 = hasher_write_tag(h2, ns_index(e.key.namespace));
+        h' = hasher_write_digest(h3, e.fingerprint.digest);
+      },
+    };
+    i' = i + 1;
+  };
+  UnitSymbolQueries(entries:, digest: if entries.len == 0 then digest_zero() else hasher_finish(st.h))
+}
+
+/// Checks whether every recorded query in [queries] matches the current upstream table in `O(|queries|)`
+/// time.
+///
+/// Mirrors `UnitSymbolQueries::all_unchanged`.
+unit_symbol_queries_all_unchanged(
+  queries: UnitSymbolQueries,
+  upstream: Map(Utf8String, UnitExportFingerprints),
+) -> bool {
+  absent = def_fingerprint_absent();
+  st = loop i {
+    initial .ok = true;
+    while i < queries.entries.len && ok;
+    match queries.entries[i] {
+      #outOfBounds -> {},
+      e -> {
+        cur = match upstream[e.key.target_unit] {
+          #notFound -> absent,
+          fps -> unit_export_fingerprint_get(fps, e.key.symbol_name, e.key.namespace),
+        };
+        if !digest_eq(cur.digest, e.fingerprint.digest) {
+          ok' = false;
+        };
+      },
+    };
+    i' = i + 1;
+  };
+  st.ok
+}

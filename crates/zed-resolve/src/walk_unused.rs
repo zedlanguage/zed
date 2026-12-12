@@ -76,8 +76,25 @@ impl<'a> WalkCtx<'a> {
             must_read_defs: Vec::new(),
             scope_must_read_marks: Vec::new(),
             active_decl_counts: Vec::new(),
+            ref_records: Vec::new(),
             errors: Vec::new(),
         }
+    }
+
+    pub(crate) fn record_scope_ref(
+        &mut self,
+        name: SymId,
+        namespace: crate::model::Namespace,
+        span: Span,
+        resolution: Resolution,
+    ) {
+        self.ref_records.push(crate::scope_graph::ScopeRefRecord {
+            scope: self.env.current_scope(),
+            name,
+            namespace,
+            byte_offset: span.start.0,
+            resolution,
+        });
     }
 }
 

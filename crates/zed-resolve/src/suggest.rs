@@ -98,6 +98,7 @@ impl LexicalEnv {
         }
         stack.push(UnitAliasEntry { scope, unit, span });
         self.trail.push(TrailEntry::Unit(alias));
+        self.sg_log.record_unit_alias(scope, alias, unit);
         Ok(())
     }
 
@@ -117,6 +118,15 @@ impl LexicalEnv {
         overloadable: bool,
     ) -> Result<(), ResolveError> {
         let scope = self.current_scope();
+        let edge = if self
+            .scopes
+            .get(scope)
+            .is_some_and(|s| s.kind == ScopeKind::Prelude)
+        {
+            crate::scope_graph::ScopeEdgeKind::Wildcard
+        } else {
+            crate::scope_graph::ScopeEdgeKind::Import
+        };
         if let Some(unit_top) = self.unit_stacks.get(name.0).and_then(|v| v.last())
             && unit_top.scope == scope
         {
@@ -126,6 +136,8 @@ impl LexicalEnv {
                 candidates: vec![def_id],
             });
         }
+        self.sg_log
+            .record_import(scope, edge, Namespace::Value, name, def_id);
         let stack = self.val_stacks.get_or_insert_with(name.0, Vec::new);
         if let Some(top) = stack.last_mut() {
             if top.scope == scope {
@@ -181,6 +193,17 @@ impl LexicalEnv {
     /// conflicting distinct types to use sites as [`ResolveError::AmbiguousName`].
     pub(crate) fn bind_selective_type(&mut self, name: SymId, def_id: DefId) {
         let scope = self.current_scope();
+        let edge = if self
+            .scopes
+            .get(scope)
+            .is_some_and(|s| s.kind == ScopeKind::Prelude)
+        {
+            crate::scope_graph::ScopeEdgeKind::Wildcard
+        } else {
+            crate::scope_graph::ScopeEdgeKind::Import
+        };
+        self.sg_log
+            .record_import(scope, edge, Namespace::Type, name, def_id);
         let stack = self.ty_stacks.get_or_insert_with(name.0, Vec::new);
         if let Some(top) = stack.last_mut()
             && top.scope == scope

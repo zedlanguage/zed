@@ -9,10 +9,10 @@ Every Rust source file in the workspace is accounted for in **Section 5** below 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
 | `PARITY_COMPLETE_R8_01` | 2831 | 1010683 | Ported 1-to-1 and post-audit delta-synced in `R8-01` (`zed/selfhost/` 4,307 modules, `libzed/src/`). |
-| `POST_R8_SEALED_PORT_NOW` | 151 | 54740 | Post-`R8-01` sealed subsystems (formatter, reactive, hoist, live-eval/patch, codecs, VFS, taint, symbolic unit calculus) mirrored 1-to-1 in `zed/selfhost/` & `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
+| `POST_R8_SEALED_PORT_NOW` | 163 | 59310 | Post-`R8-01` sealed subsystems (formatter, reactive, hoist, live-eval/patch, codecs, VFS, taint, symbolic unit calculus, scope-graph resolver) mirrored 1-to-1 in `zed/selfhost/` & `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `POST_R8_INFLIGHT_PORT_NEXT` | 0 | 0 | Zero remaining in-flight Rust files (`R8-01` 6/6 delta sync 100% complete). |
 | `HOST_ONLY_INFRA` | 17 | 6707 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`; even `zedc` is now 100% mirrored in `zed/selfhost/zedc/`). |
-| **Total Rust Source** | **2999** | **1072130** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
+| **Total Rust Source** | **3011** | **1076700** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
 
 Pure-Zed codebase footprint at `c1652dc27`:
 - Repository `zed/**/*.zed`: **4771 files** (**1413351 LOC**) across `zed/{selfhost,compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/` (`0` files `> 500` LOC).
@@ -24,18 +24,18 @@ Pure-Zed codebase footprint at `c1652dc27`:
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `xtask` | 11 | 4555 | 0 | 0 | 0 | 11 | Host-only Cargo DAG, hygiene, and coverage task runner |
 | `zed-benchkit` | 6 | 2152 | 0 | 0 | 0 | 6 | Host-only Linux perf_event_open PMU scaling harness |
-| `zed-check` | 769 | 286155 | 765 | 4 | 0 | 0 | `zed/selfhost/check/` (1,027 modules), `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
+| `zed-check` | 770 | 286618 | 765 | 5 | 0 | 0 | `zed/selfhost/check/` (1,028 modules), `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
 | `zed-codegen` | 271 | 93321 | 271 | 0 | 0 | 0 | `zed/selfhost/codegen/` (296 modules), `zed/backend/{x64_full,arm64_full,wasm_full,gpu_full}/` |
 | `zed-diag` | 23 | 7646 | 23 | 0 | 0 | 0 | `zed/selfhost/diag/` (30 modules), `libzed/src/text/diag.zed` |
 | `zed-domains` | 69 | 22156 | 69 | 0 | 0 | 0 | `zed/selfhost/domains/` (133 modules) |
-| `zed-driver` | 226 | 86409 | 183 | 43 | 0 | 0 | `zed/selfhost/driver/` (257 modules), `zed/backend/{x64_full,arm64_full}/`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed` |
+| `zed-driver` | 232 | 88517 | 183 | 49 | 0 | 0 | `zed/selfhost/driver/` (263 modules), `zed/backend/{x64_full,arm64_full}/`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed` |
 | `zed-ds` | 10 | 2432 | 10 | 0 | 0 | 0 | `zed/selfhost/ds/` (18 modules), `libzed/src/core/ds.zed` |
 | `zed-hash` | 7 | 1114 | 7 | 0 | 0 | 0 | `zed/selfhost/hash/` (12 modules), `libzed/src/core/hash.zed` |
 | `zed-intern` | 12 | 3549 | 12 | 0 | 0 | 0 | `zed/selfhost/intern/` (15 modules), `libzed/src/core/intern.zed` |
 | `zed-kernel` | 66 | 23761 | 66 | 0 | 0 | 0 | `zed/selfhost/kernel/` (121 modules) |
 | `zed-num` | 13 | 3753 | 13 | 0 | 0 | 0 | `zed/selfhost/num/` (21 modules), `libzed/src/math/num.zed` |
 | `zed-opt` | 192 | 65379 | 186 | 6 | 0 | 0 | `zed/selfhost/opt/` (351 modules), `zed/bootstrap_full/compiler/hoist.zed` |
-| `zed-resolve` | 44 | 17009 | 44 | 0 | 0 | 0 | `zed/selfhost/resolve/` (108 modules) |
+| `zed-resolve` | 49 | 19008 | 44 | 5 | 0 | 0 | `zed/selfhost/resolve/` (113 modules) |
 | `zed-rt` | 397 | 135233 | 341 | 56 | 0 | 0 | `zed/selfhost/rt/` (206 modules), `libzed/src/{sys,codec,vfs}/`, `zed/lib/net/tls13.zed` |
 | `zed-span` | 4 | 1069 | 4 | 0 | 0 | 0 | `zed/selfhost/span/` (7 modules) |
 | `zed-stage` | 149 | 58208 | 139 | 10 | 0 | 0 | `zed/selfhost/stage/` (202 modules), `zed/bootstrap_full/compiler/{reactive,stage_r7_ext}.zed` |
@@ -129,6 +129,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-check` | `crates/zed-check/src/ad/wire_post.rs` | 497 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/ad/wire_post.zed`, `zed/selfhost/check/ad/wire_post_linalg.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/ad/wire_rules.rs` | 440 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/ad/wire_kinks.zed`, `zed/selfhost/check/ad/wire_rules.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/ad/wire_sym.rs` | 268 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/check/ad/wire_sym.zed` | `R9-04/symbolic-surface-and-unit-calculus` |
+| `zed-check` | `crates/zed-check/src/member_res.rs` | 463 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/check/member_res.zed` | `R9-02c/scope-graph-resolver` |
 | `zed-check` | `crates/zed-check/src/ad/wire_tests.rs` | 107 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/ad/wire.zed`, `zed/selfhost/check/ad/wire_types.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/algebras.rs` | 55 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/algebras.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/algebras/ast_check.rs` | 442 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/algebras/ast_check.zed` | `R8-01/sealed` |
@@ -1257,6 +1258,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-driver` | `crates/zed-driver/src/agent_ast_walk.rs` | 357 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/agent_ast_walk.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/agent_dev.rs` | 365 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/agent_dev.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/agent_edit.rs` | 225 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/agent_edit.zed` | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/agent_edit_member.rs` | 379 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/driver/agent_edit_member.zed` | `R9-02c/scope-graph-resolver` |
 | `zed-driver` | `crates/zed-driver/src/agent_edit_ops.rs` | 469 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/agent_edit_ops.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/agent_edit_param.rs` | 219 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/agent_edit_param.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/agent_edit_sel.rs` | 428 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/agent_edit_sel.zed` | `R8-01/sealed` |
@@ -1294,6 +1296,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-driver` | `crates/zed-driver/src/diag_bridge.rs` | 350 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/diag_bridge.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/dirty_cone.rs` | 261 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/dirty_cone.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/dirty_cone/engine.rs` | 490 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/dirty_cone/engine.zed` | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/dirty_cone/selective.rs` | 318 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/driver/dirty_cone/selective.zed` | `R9-02c/scope-graph-resolver` |
 | `zed-driver` | `crates/zed-driver/src/dirty_cone/evict.rs` | 500 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/dirty_cone/evict.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/dirty_cone/graph.rs` | 403 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/dirty_cone/graph.zed`, `zed/selfhost/driver/dirty_cone/graph_build.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/dirty_cone/replay.rs` | 477 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/dirty_cone/replay.zed`, `zed/selfhost/driver/dirty_cone/replay_hash.zed` | `R8-01/sealed` |
@@ -1316,6 +1319,7 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-driver` | `crates/zed-driver/src/format_tree.rs` | 331 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/driver/format_tree.zed` | `R8-01+R9-03/sealed` |
 | `zed-driver` | `crates/zed-driver/src/incremental_session.rs` | 407 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/incremental_session.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/incremental_session_graph.rs` | 429 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/incremental_session_eval.zed`, `zed/selfhost/driver/incremental_session_graph.zed` | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/incremental_session_symbol.rs` | 437 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/driver/incremental_session_symbol.zed` | `R9-02c/scope-graph-resolver` |
 | `zed-driver` | `crates/zed-driver/src/incremental_session_tests.rs` | 180 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/incremental_session.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/interleave_rt.rs` | 321 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/interleave_rt.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/interleave_rt/dirty_bridge.rs` | 168 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/interleave_rt/dirty_bridge.zed` | `R8-01/sealed` |
@@ -1383,6 +1387,9 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-driver` | `crates/zed-driver/src/lsp_session/features.rs` | 425 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/features.zed`, `zed/selfhost/driver/lsp_session/features_sort.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/lsp_session/live_ops.rs` | 178 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/live_ops.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/lsp_session/span_lookup.rs` | 146 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/features.zed` | `R9/f4-sealed` |
+| `zed-driver` | `crates/zed-driver/src/lsp_session/completion.rs` | 397 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/driver/lsp_session/completion.zed` | `R9-02c/scope-graph-resolver` |
+| `zed-driver` | `crates/zed-driver/src/lsp_session/completion_dot.rs` | 428 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/driver/lsp_session/completion_dot.zed` | `R9-02c/scope-graph-resolver` |
+| `zed-driver` | `crates/zed-driver/src/lsp_session/member_spans.rs` | 149 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/driver/lsp_session/member_spans.zed` | `R9-02c/scope-graph-resolver` |
 | `zed-driver` | `crates/zed-driver/src/lsp_session/tokens.rs` | 143 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/tokens.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/lsp_session/types.rs` | 291 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/types.zed` | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/lsp_session/unit_image.rs` | 384 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/driver/lsp_session/unit_image.zed` | `R8-01/sealed` |
@@ -1780,6 +1787,8 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-opt` | `crates/zed-opt/src/vectorize/types.rs` | 414 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/opt/vectorize/types.zed` | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/cycles.rs` | 231 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/cycles.zed`, `zed/selfhost/resolve/cycles_sort.zed` | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/export_hash.rs` | 490 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/export_hash.zed`, `zed/selfhost/resolve/export_hash_core.zed` | `R8-01/sealed` |
+| `zed-resolve` | `crates/zed-resolve/src/export_hash_queries.rs` | 362 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/resolve/export_hash_queries.zed` | `R9-02c/scope-graph-resolver` |
+| `zed-resolve` | `crates/zed-resolve/src/export_hash_symbol.rs` | 307 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/resolve/export_hash_symbol.zed` | `R9-02c/scope-graph-resolver` |
 | `zed-resolve` | `crates/zed-resolve/src/export_hash_expr.rs` | 465 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/export_hash_common.zed`, `zed/selfhost/resolve/export_hash_expr.zed` | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/export_hash_expr/data.rs` | 365 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/export_hash_expr_data.zed`, `zed/selfhost/resolve/export_hash_refs_gen.zed` | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/export_hash_gen.rs` | 486 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/export_hash_gen.zed`, `zed/selfhost/resolve/export_hash_refs_gen.zed` | `R8-01/sealed` |
@@ -1809,6 +1818,9 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-resolve` | `crates/zed-resolve/src/prelude_load.rs` | 481 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/prelude_load.zed`, `zed/selfhost/resolve/prelude_load_core.zed` | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/prelude_scan.rs` | 133 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/prelude_scan.zed` | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/prelude_tables.rs` | 447 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/prelude_tables.zed` | `R8-01/sealed` |
+| `zed-resolve` | `crates/zed-resolve/src/scope_graph.rs` | 428 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/resolve/scope_graph.zed` | `R9-02c/scope-graph-resolver` |
+| `zed-resolve` | `crates/zed-resolve/src/scope_graph_build.rs` | 459 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/resolve/scope_graph_build.zed` | `R9-02c/scope-graph-resolver` |
+| `zed-resolve` | `crates/zed-resolve/src/scope_graph_capture.rs` | 443 | `POST_R8_SEALED_PORT_NOW` | `zed/selfhost/resolve/scope_graph_capture.zed` | `R9-02c/scope-graph-resolver` |
 | `zed-resolve` | `crates/zed-resolve/src/scope_stack.rs` | 63 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/cycles.zed` | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/scopes.rs` | 498 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/scopes.zed`, `zed/selfhost/resolve/scopes_core.zed` | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/suggest.rs` | 423 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/resolve/scopes_types.zed`, `zed/selfhost/resolve/suggest.zed` | `R8-01/sealed` |

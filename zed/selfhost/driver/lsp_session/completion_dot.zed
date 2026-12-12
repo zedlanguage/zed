@@ -1,0 +1,69 @@
+//! Dot-member (`expr.<cursor>`) and cross-unit imported symbol completion helpers for
+//! `driver.lsp_session.completion` (`R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session/completion_dot.rs
+
+import driver.lsp_session.completion.{CompletionItemKind, LspCompletionItem, completion_sort_priority};
+
+/// Lightweight descriptor of one field or method available on a receiver `struct` type.
+///
+/// ## Fields
+/// - [name]: Member identifier name.
+/// - [is_method]: `true` for a method or UFCS callable, `false` for a struct field.
+/// - [detail]: Formatted semantic type or method signature.
+/// - [type_matches_expected]: `true` when the member result matches the expected hole type.
+struct DotMemberSpec { name: Utf8String, is_method: bool, detail: Utf8String, type_matches_expected: bool }
+
+/// Builds deterministic dot-member completion candidates for `expr.<prefix>` on a nominal receiver type,
+/// placing fields before methods within matching priority tiers.
+///
+/// Mirrors dot-member completion assembly in `lsp_session::completion_dot`.
+///
+/// ## Params
+/// - [members]: Struct fields and methods discovered for the receiver type.
+/// - [prefix]: Partial identifier already typed after `.`.
+///
+/// ## Returns
+/// Filtered list of [LspCompletionItem] entries.
+build_dot_member_completions(members: [DotMemberSpec], prefix: Utf8String) -> [LspCompletionItem] {
+  st = loop i {
+    initial .out: [LspCompletionItem] = [];
+    while i < members.len;
+    match members[i] {
+      #outOfBounds -> {},
+      m -> {
+        if prefix == "" || m.name.starts_with(prefix) {
+          kind: CompletionItemKind = if m.is_method then #compMethod else #compField;
+          prio = completion_sort_priority(m.type_matches_expected, if m.is_method then 1 else 0);
+          out' = out.push(
+            LspCompletionItem(
+              label: m.name,
+              kind:,
+              detail: m.detail,
+              type_matches_expected: m.type_matches_expected,
+              sort_priority: prio,
+            ),
+          );
+        };
+      },
+    };
+    i' = i + 1;
+  };
+  st.out
+}
+
+/// Extracts the trailing identifier fragment after the rightmost `.` in [line_prefix], or `#none` when the
+/// cursor is not in dot-member position.
+extract_dot_member_prefix(line_prefix: Utf8String) -> #none | #some(Utf8String) {
+  n = line_prefix.byte_len;
+  st = loop i {
+    initial .dot_pos = -1;
+    while i < n;
+    b = line_prefix.byte_at(i) else #outOfBounds -> 0;
+    if b == 46 {
+      dot_pos' = i;
+    };
+    i' = i + 1;
+  };
+  if st.dot_pos < 0 { #none } else { #some(line_prefix.slice(st.dot_pos + 1, n) else #outOfBounds -> "") }
+}

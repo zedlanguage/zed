@@ -11,6 +11,7 @@ mod ad_lower;
 mod agent_ast_walk;
 pub mod agent_dev;
 pub mod agent_edit;
+mod agent_edit_member;
 mod agent_edit_ops;
 mod agent_edit_param;
 mod agent_edit_sel;
@@ -43,6 +44,7 @@ pub mod doc_site;
 pub mod format_tree;
 pub mod incremental_session;
 mod incremental_session_graph;
+mod incremental_session_symbol;
 pub mod interleave_rt;
 pub mod intrinsics_driver;
 mod kernel_port_bridge;
@@ -206,10 +208,11 @@ pub use llvm_oracle::{
     verify_tier_parity,
 };
 pub use lsp_session::{
-    EditCutoffKind, FastDevLinkResult, InlayFact, InlayFactKind, LiveFunctionPatchReport,
-    LspEditReport, LspHoverInfo, LspLiveStatus, LspLocation, LspSessionConfig, LspSessionError,
-    LspWorkspaceSession, PatchableUnitImage, PrelinkedHostImage, SEMANTIC_TOKEN_TYPES,
-    SemanticTokenEntry, UnitPatchResult, WatchProbeResult, WatchProbeStatus,
+    CompletionItemKind, EditCutoffKind, FastDevLinkResult, InlayFact, InlayFactKind,
+    LiveFunctionPatchReport, LspCompletionItem, LspEditReport, LspHoverInfo, LspLiveStatus,
+    LspLocation, LspSessionConfig, LspSessionError, LspWorkspaceSession, PatchableUnitImage,
+    PrelinkedHostImage, SEMANTIC_TOKEN_TYPES, SemanticTokenEntry, UnitPatchResult,
+    WatchProbeResult, WatchProbeStatus,
 };
 pub use manifest_caps::{
     RuntimePolicy, build_mock_port_host, default_cli_caps, derive_manifest_runtime_policy,

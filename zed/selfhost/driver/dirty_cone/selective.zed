@@ -1,0 +1,63 @@
+//! Selective per-symbol successor propagation for incremental dirty-cone waves
+//! (`O(|changed_exports| + |affected_subscribers|)`, `R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-driver/src/dirty_cone/selective.rs
+
+import driver.dirty_cone.{ConeNodeId, cone_node_id};
+
+/// Result of evaluating one dirty node during a selective incremental wave.
+///
+/// Mirrors `dirty_cone::selective::SelectiveEvalOutput`.
+///
+/// ## Fields
+/// - [digest_word]: Updated node value/export digest token.
+/// - [propagate]: `true` when downstream subscribers of changed symbols must re-evaluate.
+struct SelectiveEvalOutput { digest_word: int, propagate: bool }
+
+/// Summary of one selective per-symbol dirty-cone wave.
+///
+/// ## Fields
+/// - [evaluated_nodes]: Ordered list of node indices actually re-evaluated.
+/// - [cutoff_nodes]: Number of downstream nodes cut off without re-evaluation.
+struct SelectiveWaveSummary { evaluated_nodes: [ConeNodeId], cutoff_nodes: int }
+
+/// Filters downstream subscriber node indices to only those subscribing to at least one symbol key present in
+/// [changed_keys], preserving deterministic ascending order.
+///
+/// Mirrors selective propagation scheduling in `dirty_cone::selective::commit_wave_selective`.
+///
+/// ## Params
+/// - [changed_keys]: Set of changed `(unit, symbol, namespace)` keys produced by edited roots.
+/// - [subscribers]: Map from symbol key to subscribed downstream node indices.
+///
+/// ## Returns
+/// Deduplicated array of downstream [ConeNodeId] handles requiring re-evaluation.
+select_affected_subscribers(changed_keys: [Utf8String], subscribers: Map(Utf8String, [int])) -> [ConeNodeId] {
+  st = loop i {
+    initial .seen: Set(int) = Set();
+    initial .out: [ConeNodeId] = [];
+    while i < changed_keys.len;
+    key = changed_keys[i] else #outOfBounds -> "";
+    subs = subscribers[key] else #notFound -> [];
+    inner = loop j {
+      initial .s = seen;
+      initial .acc = out;
+      while j < subs.len;
+      nid = subs[j] else #outOfBounds -> -1;
+      if nid >= 0 && !s.contains(nid) {
+        s' = s.insert(nid);
+        acc' = acc.push(cone_node_id(nid));
+      };
+      j' = j + 1;
+    };
+    seen' = inner.s;
+    out' = inner.acc;
+    i' = i + 1;
+  };
+  st.out
+}
+
+/// Computes the count of cut-off downstream nodes given total direct dependents and the selectively affected
+/// subscriber subset.
+compute_cutoff_count(total_dependents: int, affected_count: int) -> int = if total_dependents
+  > affected_count then total_dependents - affected_count else 0;

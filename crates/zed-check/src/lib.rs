@@ -77,6 +77,7 @@ mod match_pat;
 mod match_repairs;
 mod match_sound;
 mod match_sound_rec;
+pub mod member_res;
 pub mod narrow;
 mod narrow_arith;
 mod narrow_float;
@@ -372,6 +373,7 @@ pub use intrinsics::{
     is_target_intrinsic_cond_expr, is_target_intrinsics_expr, parse_intrinsic_annot_id,
     parse_target_has_intrinsic_call,
 };
+pub use member_res::{MemberResTable, MemberResolution};
 pub use order::{
     ChunkByCertificate, ChunkByGrouping, E_UNPROVED_KEY_ORDER, Monotonicity, OrderDir, OrderKeyId,
     OrderRelation, RangeSliceKind, RangeSlicePlan, SeqOrderFact, SeqOrderPlan, SliceByKeyCheck,

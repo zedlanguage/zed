@@ -205,6 +205,9 @@ fn collect_ref_rename_edits(
             });
         }
     }
+    crate::agent_edit_member::collect_member_rename_edits(
+        ctx, targets, old_ident, new, edits, sites, seen,
+    );
     collect_pun_and_struct_import_edits(ctx, targets, old_ident, new, edits, sites, seen);
     for (tid, res) in ctx.resolved.type_resolutions() {
         if resolution_matches_defs(res, ctx.resolved, targets)

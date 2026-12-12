@@ -463,9 +463,17 @@ fn bind_explicit_prelude_units(ctx: &mut WalkCtx<'_>, prelude_units: &[UnitId]) 
                     .env
                     .bind_existing_value(name, orig_def, Span::synthetic(), overloadable)
                     .is_ok()
-                    && info.exports.is_exported_method(orig_def)
                 {
-                    ctx.env.register_method(name, orig_def);
+                    let sc = ctx.env.current_scope();
+                    ctx.env.sg_log.record_wildcard(
+                        sc,
+                        crate::model::Namespace::Value,
+                        name,
+                        orig_def,
+                    );
+                    if info.exports.is_exported_method(orig_def) {
+                        ctx.env.register_method(name, orig_def);
+                    }
                 }
             }
         }
@@ -475,6 +483,10 @@ fn bind_explicit_prelude_units(ctx: &mut WalkCtx<'_>, prelude_units: &[UnitId]) 
                 let _ = ctx
                     .env
                     .bind_existing_type(ty_name, ty_def, Span::synthetic());
+                let sc = ctx.env.current_scope();
+                ctx.env
+                    .sg_log
+                    .record_wildcard(sc, crate::model::Namespace::Type, ty_name, ty_def);
             }
         }
     }

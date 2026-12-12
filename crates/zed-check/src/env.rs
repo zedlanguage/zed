@@ -112,6 +112,8 @@ pub struct TypedUnit {
     pub blocks: BlockTable,
     /// Structured typed `?` hole records (`design/04-01 §1.1`, `R9-04c`).
     pub typed_holes: Vec<crate::typed_holes::TypedHoleRecord>,
+    /// Unified post-check field and method/UFCS member resolution table.
+    pub member_resolutions: crate::member_res::MemberResTable,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
 }
@@ -122,13 +124,11 @@ impl TypedUnit {
     pub fn struct_info(&self, def: DefId) -> Option<&StructInfo> {
         self.structs.get(&def)
     }
-
     /// Returns the checked [`RemapPlan`] for expression `eid`, if any.
     #[must_use]
     pub fn remap_plan(&self, eid: ExprId) -> Option<&RemapPlan> {
         self.remaps.get(&eid)
     }
-
     pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> AtomBubblePolicy {
         self.ctor_arg_bubbles
             .get(&(call_id, field))
@@ -140,7 +140,6 @@ impl TypedUnit {
     pub fn call_arg_bubbles(&self, call_id: ExprId) -> Option<&[AtomBubblePolicy]> {
         self.call_arg_bubbles.get(&call_id).map(Vec::as_slice)
     }
-
     /// Returns written-arg-index -> formal-slot permutation for reordered indirect/builtin calls.
     #[must_use]
     pub fn indirect_call_arg_order(&self, call_id: ExprId) -> Option<&[usize]> {
@@ -148,7 +147,6 @@ impl TypedUnit {
             .get(&call_id)
             .map(Vec::as_slice)
     }
-
     /// Returns the semantic [`TypeId`] assigned to `expr`, if any.
     #[must_use]
     pub fn expr_type(&self, expr: ExprId) -> Option<TypeId> {
@@ -164,11 +162,14 @@ impl TypedUnit {
     pub fn selected_call(&self, expr: ExprId) -> Option<DefId> {
         self.selected_calls.get(expr.0).copied()
     }
-
+    /// Returns the unified post-check [`crate::MemberResolution`] for member expression `expr`.
+    #[must_use]
+    pub fn member_resolution(&self, expr: ExprId) -> Option<&crate::member_res::MemberResolution> {
+        self.member_resolutions.get(expr)
+    }
     pub(crate) fn selected_pun_entry(&self, site: PunSite) -> Option<Option<DefId>> {
         self.selected_puns.get(&site).copied()
     }
-
     /// Returns `true` when checking emitted at least one error-severity diagnostic.
     #[must_use]
     pub fn has_errors(&self) -> bool {
@@ -260,6 +261,7 @@ pub struct TypeEnv {
     pub(crate) narrowed_stack: Vec<DefId>,
     pub(crate) refined_local_stack: Vec<(SymId, DefId)>,
     pub(crate) holes: crate::typed_holes::HoleEnvState,
+    pub(crate) member_origins: crate::member_res::MemberOriginState,
     /// `O(1)` lookup for division-by-zero origin spans (feeds verified repairs).
     pub div_origins: FastHashMap<u32, DivZeroOrigin>,
     /// Pre-interned `#divByZero` symbol.
@@ -376,6 +378,7 @@ impl TypeEnv {
             narrowed_stack: Vec::new(),
             refined_local_stack: Vec::new(),
             holes: crate::typed_holes::HoleEnvState::default(),
+            member_origins: crate::member_res::MemberOriginState::default(),
             div_origins: FastHashMap::default(),
             div_by_zero_sym: b.atoms[0].0,
             div_by_zero_ty: b.atoms[0].1,
@@ -485,6 +488,7 @@ impl TypeEnv {
             effects: self.effects,
             blocks: self.blocks,
             typed_holes: self.holes.records,
+            member_resolutions: self.member_origins.table,
             diags,
         }
     }

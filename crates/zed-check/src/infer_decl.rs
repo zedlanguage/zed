@@ -74,6 +74,7 @@ pub fn check_unit_with_config(
         .for_each(|&d| collect_decl_signature(&mut env, &inputs, d));
     crate::contracts::refine_signatures(&mut env, &inputs, top_decls);
     index_ufcs_candidates(&mut env);
+    crate::member_res::seed_struct_origins(&mut env, &inputs, top_decls);
     crate::remap::collect_unit_remap_annots(&mut env, ast, top_decls, resolved, interner);
     if config.enforce_uniform_blocks {
         crate::block_check::precollect_empty_callables(
@@ -91,6 +92,7 @@ pub fn check_unit_with_config(
             &mut env, ast, top_decls, resolved, interner, source,
         );
     }
+    crate::member_res::finalize_member_resolutions(&mut env, ast);
     let mut typed = env.into_typed_unit();
     crate::facet_wire::check_typed_unit_facets(&mut typed, ast, top_decls, resolved, interner);
     crate::ffi::wire::wire_check_unit_ffi(&mut typed, ast, top_decls, interner);

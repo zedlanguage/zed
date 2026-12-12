@@ -7,7 +7,7 @@ use std::path::Path;
 
 use zed_check::TypedUnit;
 use zed_intern::Interner;
-use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
+use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::{SourceFile, Span};
 use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Stmt};
 
@@ -148,23 +148,12 @@ pub(crate) fn find_defs_by_name(
     name: &str,
     user_byte_len: usize,
 ) -> BTreeSet<DefId> {
-    let method_parts = name.split_once('.');
     let mut top = BTreeSet::new();
     let mut locals = BTreeSet::new();
     for (def_id, info) in resolved.defs.iter_enumerated() {
-        let resolved_name = interner.resolve_or_empty(info.name);
         let in_user = info.span.is_synthetic() || (info.span.start.0 as usize) < user_byte_len;
-        if !in_user {
-            continue;
-        }
-        let matched = match (method_parts, info.kind) {
-            (Some((rq, mq)), DefKind::Method { receiver }) => {
-                interner.resolve_or_empty(receiver) == rq && resolved_name == mq
-            }
-            (Some(_), _) => false,
-            (None, _) => resolved_name == name,
-        };
-        if matched {
+        if in_user && crate::agent_edit_member::def_matches_selector(resolved, interner, info, name)
+        {
             if info.is_top {
                 top.insert(def_id);
             } else {

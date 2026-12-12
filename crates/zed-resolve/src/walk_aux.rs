@@ -256,6 +256,7 @@ impl WalkCtx<'_> {
         match self.env.lookup_value_checked(name) {
             Ok(Some(res)) => {
                 self.mark_resolution_read(res);
+                self.record_scope_ref(name, Namespace::Value, span, res);
                 return res;
             }
             Err(candidates) => {
@@ -279,7 +280,9 @@ impl WalkCtx<'_> {
                 }) =>
             {
                 self.mark_def_read(ty_def);
-                return Resolution::Single(ty_def);
+                let res = Resolution::Single(ty_def);
+                self.record_scope_ref(name, Namespace::Type, span, res);
+                return res;
             }
             Err(candidates) => {
                 self.errors.push(ResolveError::AmbiguousName {
@@ -361,7 +364,9 @@ impl WalkCtx<'_> {
             match self.env.lookup_type_checked(*single) {
                 Ok(Some(def)) => {
                     self.mark_def_read(def);
-                    return Resolution::Single(def);
+                    let res = Resolution::Single(def);
+                    self.record_scope_ref(*single, Namespace::Type, span, res);
+                    return res;
                 }
                 Err(candidates) => {
                     self.errors.push(ResolveError::AmbiguousName {

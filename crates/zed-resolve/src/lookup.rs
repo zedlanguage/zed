@@ -12,7 +12,7 @@ pub use crate::overload::{
     CandidateIter, CandidateView, ChainSlice, OverloadArena, OverloadSetView,
 };
 
-use crate::imports::{bind_unit_imports, collect_top_decls, extract_imports_from_ast};
+use crate::imports::{bind_unit_imports, collect_top_decls};
 use crate::imports_walk::{build_workspace_topo_graph, register_workspace_inputs};
 use crate::model::{
     DefId, DefInfo, OverloadSetId, Resolution, ResolveError, Scope, ScopeId, ScopeKind, UnitId,
@@ -21,6 +21,8 @@ use crate::prelude::PreludeConfig;
 use crate::prelude_load::{
     UnitPreludeSource, bind_unit_prelude_tier, collect_prelude_reach, order_prelude_first,
 };
+use crate::scope_graph::{ScopeGraph, ScopeGraphView, ScopeRefRecord};
+use crate::scope_graph_build::resolve_unit_in_env;
 use crate::scopes::LexicalEnv;
 use crate::units::{ImportSpec, UnitExports, UnitGraph};
 use crate::walk::WalkCtx;
@@ -52,6 +54,7 @@ pub struct ResolvedUnit {
     pub overloads: OverloadArena,
     /// Public export surface and private-name guard of this unit.
     pub exports: UnitExports,
+    scope_graph: ScopeGraph,
     tables: ResolutionTables,
     /// Deterministically sorted resolution errors.
     pub errors: Vec<ResolveError>,
@@ -63,7 +66,6 @@ impl ResolvedUnit {
     pub fn expr_resolution(&self, expr: ExprId) -> Option<&Resolution> {
         self.tables.expr_res.get(expr.0)
     }
-
     /// Returns the interned [`OverloadSetId`] recorded for a UFCS call/field `expr`, if any.
     #[must_use]
     pub fn expr_ufcs_set(&self, expr: ExprId) -> Option<OverloadSetId> {
@@ -72,25 +74,21 @@ impl ResolvedUnit {
             _ => None,
         }
     }
-
     /// Returns the resolution recorded for `ty`, if any.
     #[must_use]
     pub fn type_resolution(&self, ty: TypeId) -> Option<&Resolution> {
         self.tables.type_res.get(ty.0)
     }
-
     /// Returns the resolution recorded for `pat`, if any.
     #[must_use]
     pub fn pat_resolution(&self, pat: PatId) -> Option<&Resolution> {
         self.tables.pat_res.get(pat.0)
     }
-
     /// Returns the primary [`DefId`] allocated for declaration `decl`, if any.
     #[must_use]
     pub fn decl_def(&self, decl: DeclId) -> Option<DefId> {
         self.tables.decl_defs.get(decl.0).copied()
     }
-
     /// Returns all [`DefId`]s allocated for declaration `decl` (including every
     /// named target of a multi-target `Decl::Bind`).
     #[must_use]
@@ -100,14 +98,12 @@ impl ResolvedUnit {
             .get(decl.0)
             .map_or(&[], Vec::as_slice)
     }
-
     /// Returns the resolution recorded for punned call argument `arg_idx` of `expr`.
     #[must_use]
     pub fn call_arg_pun_resolution(&self, expr: ExprId, arg_idx: usize) -> Option<&Resolution> {
         let idx = u32::try_from(arg_idx).ok()?;
         self.tables.call_arg_pun_res.get(&(expr.0, idx))
     }
-
     /// Returns the resolution recorded for punned record field `field_idx` of `expr`.
     #[must_use]
     pub fn record_field_pun_resolution(
@@ -118,20 +114,17 @@ impl ResolvedUnit {
         let idx = u32::try_from(field_idx).ok()?;
         self.tables.record_field_pun_res.get(&(expr.0, idx))
     }
-
     /// Returns the resolution recorded for `StructField::Import` at `field_idx` of `decl`.
     #[must_use]
     pub fn struct_import_resolution(&self, decl: DeclId, field_idx: usize) -> Option<&Resolution> {
         let idx = u32::try_from(field_idx).ok()?;
         self.tables.struct_import_res.get(&(decl.0, idx))
     }
-
     /// Borrows definition metadata by handle.
     #[must_use]
     pub fn def(&self, id: DefId) -> Option<&DefInfo> {
         self.defs.get(id)
     }
-
     /// Borrows lexical scope metadata by handle.
     #[must_use]
     pub fn scope(&self, id: ScopeId) -> Option<&Scope> {
@@ -193,6 +186,13 @@ impl ResolvedUnit {
     #[must_use]
     pub fn has_errors(&self) -> bool {
         !self.errors.is_empty()
+    }
+
+    /// Borrows the immutable Scope Graph query view for this resolved unit.
+    #[inline]
+    #[must_use]
+    pub const fn scope_graph(&self) -> ScopeGraphView<'_> {
+        self.scope_graph.view(&self.defs, &self.scopes)
     }
 }
 
@@ -286,6 +286,25 @@ impl UnitResolution {
         let idx = u32::try_from(field_idx).ok()?;
         self.tables.struct_import_res.get(&(decl.0, idx))
     }
+
+    pub(crate) fn into_resolved(
+        unit: UnitId,
+        env: LexicalEnv,
+        scope_graph: ScopeGraph,
+        res: Self,
+    ) -> ResolvedUnit {
+        ResolvedUnit {
+            unit,
+            root_scope: res.root_scope,
+            defs: env.defs,
+            scopes: env.scopes,
+            overloads: env.overloads.into_arena(),
+            exports: res.exports,
+            scope_graph,
+            tables: res.tables,
+            errors: res.errors,
+        }
+    }
 }
 
 /// Complete multi-unit resolution output sharing unified workspace-wide handles.
@@ -341,37 +360,13 @@ pub fn resolve_unit_with_graph(
     prelude: &PreludeConfig,
     units: &UnitGraph,
 ) -> ResolvedUnit {
-    let mut env = LexicalEnv::with_prelude(prelude);
-    let imports = units
-        .unit(unit)
-        .filter(|u| !u.imports.is_empty())
-        .map_or_else(
-            || extract_imports_from_ast(arena, top_decls),
-            |u| u.imports.clone(),
-        );
-    let mut unit_res = resolve_single_in_env(
-        WorkspaceUnitInput {
-            unit,
-            arena,
-            top_decls,
-        },
-        &imports,
-        interner,
-        units,
-        UnitPreludeSource::Config(prelude),
-        &mut env,
-    );
-    unit_res.errors.sort_by_key(ResolveError::sort_key);
-    ResolvedUnit {
+    let env = LexicalEnv::with_prelude(prelude);
+    let input = WorkspaceUnitInput {
         unit,
-        root_scope: unit_res.root_scope,
-        defs: env.defs,
-        scopes: env.scopes,
-        overloads: env.overloads.into_arena(),
-        exports: unit_res.exports,
-        tables: unit_res.tables,
-        errors: unit_res.errors,
-    }
+        arena,
+        top_decls,
+    };
+    resolve_unit_in_env(input, interner, prelude, units, &[], env)
 }
 
 /// Resolves an entire multi-unit workspace in topological dependency order.
@@ -434,7 +429,8 @@ pub fn resolve_workspace_with_prelude(
         } else {
             UnitPreludeSource::Config(prelude)
         };
-        let unit_res = resolve_single_in_env(inp, &imports, interner, graph, prelude_src, &mut env);
+        let (unit_res, _) =
+            resolve_single_in_env(inp, &imports, interner, graph, prelude_src, &mut env);
         if let Some(info) = graph.unit_mut(unit_id) {
             info.exports = unit_res.exports.clone();
         }
@@ -453,20 +449,18 @@ pub fn resolve_workspace_with_prelude(
     }
 }
 
-fn resolve_single_in_env(
+pub(crate) fn resolve_single_in_env(
     input: WorkspaceUnitInput<'_>,
     imports: &[ImportSpec],
     interner: &StringInterner,
     units: &UnitGraph,
     prelude_src: UnitPreludeSource<'_>,
     env: &mut LexicalEnv,
-) -> UnitResolution {
-    // Normative 4-tier scope nesting (`design/04-03 §5.2`):
+) -> (UnitResolution, Vec<ScopeRefRecord>) {
     // Tier 4 (prelude) < Tier 3 (top-level imports) < Tier 2 (unit top level) < Tier 1 (blocks).
     let _prelude_tier = env.enter_scope(ScopeKind::Prelude, input.unit, Span::synthetic());
     let mut exports = UnitExports::new();
     let mut ctx = WalkCtx::new(input.arena, interner, units, input.unit, env);
-
     bind_unit_prelude_tier(&mut ctx, prelude_src);
     let _import_tier = ctx
         .env
@@ -482,7 +476,7 @@ fn resolve_single_in_env(
     ctx.env.exit_scope();
     ctx.errors.sort_by_key(ResolveError::sort_key);
 
-    UnitResolution {
+    let unit_res = UnitResolution {
         root_scope,
         exports,
         tables: ResolutionTables {
@@ -496,5 +490,6 @@ fn resolve_single_in_env(
             struct_import_res: ctx.struct_import_res,
         },
         errors: ctx.errors,
-    }
+    };
+    (unit_res, ctx.ref_records)
 }
