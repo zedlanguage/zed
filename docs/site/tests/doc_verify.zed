@@ -1,460 +1,458 @@
-// Self-hosted automated doc-site and reactive-playground verifier (`R9-01c/docs-verify`).
-// Verifies BFS curriculum and treeview/anchor referential integrity, checked inline
-// doc directives (`{@link}`, `{@type}`, `{@sig}`, `{@source}`, `{@eval}`), colspan
-// multi-level map header sums, and 4-profile reactive/batch/retained commutation in O(V + E).
+// Self-hosted automated doc-site and reactive-playground verifier (`R9-01c/docs-verify`). Verifies BFS
+// curriculum and treeview/anchor referential integrity, checked inline doc directives (`{@link}`, `{@type}`,
+// `{@sig}`, `{@source}`, `{@eval}`), colspan multi-level map header sums, and 4-profile
+// reactive/batch/retained commutation in O(V + E).
 
-struct DvTocReport {
-    status: int,
-    topic_count: int,
-    link_count: int,
-    viz_count: int,
-    digest: int,
+struct DvTocReport { status: int, topic_count: int, link_count: int, viz_count: int, digest: int }
+
+struct DvDirReport { status: int, checked: int, passed: int, failed: int, first_err: int }
+
+struct DvCommuteReport { status: int, waves_checked: int, cutoffs: int, digest: int }
+
+dv_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
+
+dv_get_s(v: Vec(Utf8String), idx: int, def: Utf8String) -> Utf8String = v[idx] else #outOfBounds -> def;
+
+dv_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+
+dv_mix(acc: int, x: int) -> int {
+  m = bitXor(acc * 31 + x + 17, acc div 7);
+  m mod 1000000007
 }
 
-struct DvDirReport {
-    status: int,
-    checked: int,
-    passed: int,
-    failed: int,
-    first_err: int,
-}
+// Error codes for curriculum, anchor, directive, colspan, and commutation checks: 0 = OK -1 = malformed array
+// lengths or empty curriculum -2 = BFS tier ordering regression or out-of-range level -3 = duplicate topic id
+// or duplicate anchor -4 = missing or orphan page index alignment -5 = broken cross-link (prerequisite /
+// seeAlso / anchor target missing) -6 = missing guided experimentation prompt or invalid visualizer kind -7 =
+// broken colspan/rowspan header width sum -8 = tampered reactive cache digest or profile-switching output
+// divergence
 
-struct DvCommuteReport {
-    status: int,
-    waves_checked: int,
-    cutoffs: int,
-    digest: int,
-}
-
-dv_get(v: Vec(int), idx: int, def: int) -> int =
-    v[idx] else #outOfBounds -> def;
-
-dv_get_s(v: Vec(Utf8String), idx: int, def: Utf8String) -> Utf8String =
-    v[idx] else #outOfBounds -> def;
-
-dv_set(v: Vec(int), idx: int, val: int) -> Vec(int) =
-    v.set(idx, val) else #outOfBounds -> v;
-
-dv_mix(acc: int, x: int) -> int = {
-    m = bitXor(acc * 31 + x + 17, acc div 7);
-    m mod 1000000007
-};
-
-// Error codes for curriculum, anchor, directive, colspan, and commutation checks:
-//   0 = OK
-//  -1 = malformed array lengths or empty curriculum
-//  -2 = BFS tier ordering regression or out-of-range level
-//  -3 = duplicate topic id or duplicate anchor
-//  -4 = missing or orphan page index alignment
-//  -5 = broken cross-link (prerequisite / seeAlso / anchor target missing)
-//  -6 = missing guided experimentation prompt or invalid visualizer kind
-//  -7 = broken colspan/rowspan header width sum
-//  -8 = tampered reactive cache digest or profile-switching output divergence
-
-// 1. O(P + E) TOC, BFS curriculum, orphan-page, anchor, and cross-link verifier.
-// `page_order` maps disk/index page order (`0..n-1`) and must be a bijection with `topic_ids`.
-// `link_from`/`link_to` encode `prerequisites` and `seeAlso` edges by topic ID.
-// `viz_kinds` holds `-1` (none) or `0..=8` (valid visualizer kind).
+// 1. O(P + E) TOC, BFS curriculum, orphan-page, anchor, and cross-link verifier. `page_order` maps disk/index
+//    page order (`0..n-1`) and must be a bijection with `topic_ids`. `link_from`/`link_to` encode
+//    `prerequisites` and `seeAlso` edges by topic ID. `viz_kinds` holds `-1` (none) or `0..=8` (valid
+//    visualizer kind).
 dv_verify_pages_and_links(
-    n: int,
-    viz_n: int,
-    base_dig: int,
-    id_map: int ->? int,
-    page_ids: Vec(int),
-    link_from: Vec(int),
-    link_to: Vec(int),
+  n: int,
+  viz_n: int,
+  base_dig: int,
+  id_map: int ->? int,
+  page_ids: Vec(int),
+  link_from: Vec(int),
+  link_to: Vec(int),
 ) -> DvTocReport {
-    page_chk = loop i {
-        while i < n;
-        initial .err = 0;
-        initial .seen: int ->? int = Map();
-        pid = dv_get(v: page_ids, idx: i, def: -1);
-        in_toc = match id_map.get(pid) { #notFound -> false, _ -> true };
-        dup_p = match seen.get(pid) { #notFound -> false, _ -> true };
-        err' = if err != 0 then err else if !in_toc || dup_p then -4 else 0;
-        seen' = seen.set(pid, 1);
+  page_chk = loop i {
+    while i < n;
+    initial .err = 0;
+    initial .seen: int ->? int = Map();
+    pid = dv_get(v: page_ids, idx: i, def: -1);
+    in_toc = match id_map.get(pid) { #notFound -> false, _ -> true };
+    dup_p = match seen.get(pid) { #notFound -> false, _ -> true };
+    err' = if err != 0 then err else if !in_toc || dup_p then -4 else 0;
+    seen' = seen.set(pid, 1);
+  };
+  if page_chk.err != 0 {
+    DvTocReport(status: page_chk.err, topic_count: n, link_count: 0, viz_count: viz_n, digest: 0)
+  } else {
+    m = link_from.len;
+    link_chk = loop j {
+      while j < m;
+      initial .err = 0;
+      initial .dig = base_dig;
+      src = dv_get(v: link_from, idx: j, def: -1);
+      dst = dv_get(v: link_to, idx: j, def: -1);
+      s_ok = match id_map.get(src) { #notFound -> false, _ -> true };
+      d_ok = match id_map.get(dst) { #notFound -> false, _ -> true };
+      err' = if err != 0 then err else if !s_ok || !d_ok || src == dst then -5 else 0;
+      dig' = dv_mix(acc: dig, x: src * 97 + dst);
     };
-    if page_chk.err != 0 {
-        DvTocReport(status: page_chk.err, topic_count: n, link_count: 0, viz_count: viz_n, digest: 0)
-    } else {
-        m = link_from.len;
-        link_chk = loop j {
-            while j < m;
-            initial .err = 0;
-            initial .dig = base_dig;
-            src = dv_get(v: link_from, idx: j, def: -1);
-            dst = dv_get(v: link_to, idx: j, def: -1);
-            s_ok = match id_map.get(src) { #notFound -> false, _ -> true };
-            d_ok = match id_map.get(dst) { #notFound -> false, _ -> true };
-            err' = if err != 0 then err else if !s_ok || !d_ok || src == dst then -5 else 0;
-            dig' = dv_mix(acc: dig, x: src * 97 + dst);
-        };
-        DvTocReport(
-            status: link_chk.err,
-            topic_count: n,
-            link_count: m,
-            viz_count: viz_n,
-            digest: if link_chk.err == 0 then link_chk.dig else 0,
-        )
-    }
+    DvTocReport(
+      status: link_chk.err,
+      topic_count: n,
+      link_count: m,
+      viz_count: viz_n,
+      digest: if link_chk.err == 0 then link_chk.dig else 0,
+    )
+  }
 }
 
 dv_verify_toc_curriculum(
-    topic_ids: Vec(int),
-    bfs_levels: Vec(int),
-    anchor_hashes: Vec(int),
-    page_ids: Vec(int),
-    prompt_ok: Vec(int),
-    viz_kinds: Vec(int),
-    link_from: Vec(int),
-    link_to: Vec(int),
+  topic_ids: Vec(int),
+  bfs_levels: Vec(int),
+  anchor_hashes: Vec(int),
+  page_ids: Vec(int),
+  prompt_ok: Vec(int),
+  viz_kinds: Vec(int),
+  link_from: Vec(int),
+  link_to: Vec(int),
 ) -> DvTocReport {
-    n = topic_ids.len;
-    if n <= 0
-        || bfs_levels.len != n
-        || anchor_hashes.len != n
-        || page_ids.len != n
-        || prompt_ok.len != n
-        || viz_kinds.len != n
-        || link_from.len != link_to.len
-    {
-        DvTocReport(status: -1, topic_count: 0, link_count: 0, viz_count: 0, digest: 0)
+  n = topic_ids.len;
+  if n <= 0
+    || bfs_levels.len != n
+    || anchor_hashes.len != n
+    || page_ids.len != n
+    || prompt_ok.len != n
+    || viz_kinds.len != n
+    || link_from.len != link_to.len {
+    DvTocReport(status: -1, topic_count: 0, link_count: 0, viz_count: 0, digest: 0)
+  } else {
+    scan = loop i {
+      while i < n;
+      initial .err = 0;
+      initial .prev_lvl = 0;
+      initial .id_map: int ->? int = Map();
+      initial .anc_map: int ->? int = Map();
+      initial .viz_n = 0;
+      initial .dig = 14695981;
+      tid = dv_get(v: topic_ids, idx: i, def: -1);
+      lvl = dv_get(v: bfs_levels, idx: i, def: -1);
+      anc = dv_get(v: anchor_hashes, idx: i, def: 0);
+      pok = dv_get(v: prompt_ok, idx: i, def: 0);
+      vk = dv_get(v: viz_kinds, idx: i, def: -2);
+      dup_id = match id_map.get(tid) { #notFound -> false, _ -> true };
+      dup_anc = match anc_map.get(anc) { #notFound -> false, _ -> true };
+      next_err = if err != 0 { err } else if lvl < 0 || lvl > 5 || lvl < prev_lvl { -2 } else if tid < 0
+        || anc == 0
+        || dup_id
+        || dup_anc { -3 } else if pok == 0 || vk < -1 || vk > 8 { -6 } else { 0 };
+      err' = next_err;
+      prev_lvl' = if lvl >= 0 then lvl else prev_lvl;
+      id_map' = id_map.set(tid, i);
+      anc_map' = anc_map.set(anc, i);
+      viz_n' = if vk >= 0 then viz_n + 1 else viz_n;
+      dig' = dv_mix(acc: dv_mix(acc: dig, x: tid * 13 + lvl), x: anc);
+    };
+    if scan.err != 0 {
+      DvTocReport(status: scan.err, topic_count: n, link_count: 0, viz_count: scan.viz_n, digest: 0)
     } else {
-        scan = loop i {
-            while i < n;
-            initial .err = 0;
-            initial .prev_lvl = 0;
-            initial .id_map: int ->? int = Map();
-            initial .anc_map: int ->? int = Map();
-            initial .viz_n = 0;
-            initial .dig = 14695981;
-            tid = dv_get(v: topic_ids, idx: i, def: -1);
-            lvl = dv_get(v: bfs_levels, idx: i, def: -1);
-            anc = dv_get(v: anchor_hashes, idx: i, def: 0);
-            pok = dv_get(v: prompt_ok, idx: i, def: 0);
-            vk = dv_get(v: viz_kinds, idx: i, def: -2);
-            dup_id = match id_map.get(tid) { #notFound -> false, _ -> true };
-            dup_anc = match anc_map.get(anc) { #notFound -> false, _ -> true };
-            next_err = if err != 0 {
-                err
-            } else if lvl < 0 || lvl > 5 || lvl < prev_lvl {
-                -2
-            } else if tid < 0 || anc == 0 || dup_id || dup_anc {
-                -3
-            } else if pok == 0 || vk < -1 || vk > 8 {
-                -6
-            } else {
-                0
-            };
-            err' = next_err;
-            prev_lvl' = if lvl >= 0 then lvl else prev_lvl;
-            id_map' = id_map.set(tid, i);
-            anc_map' = anc_map.set(anc, i);
-            viz_n' = if vk >= 0 then viz_n + 1 else viz_n;
-            dig' = dv_mix(acc: dv_mix(acc: dig, x: tid * 13 + lvl), x: anc);
-        };
-        if scan.err != 0 {
-            DvTocReport(status: scan.err, topic_count: n, link_count: 0, viz_count: scan.viz_n, digest: 0)
-        } else {
-            dv_verify_pages_and_links(n:, viz_n: scan.viz_n, base_dig: scan.dig, id_map: scan.id_map, page_ids:, link_from:, link_to:)
-        }
+      dv_verify_pages_and_links(
+        n:,
+        viz_n: scan.viz_n,
+        base_dig: scan.dig,
+        id_map: scan.id_map,
+        page_ids:,
+        link_from:,
+        link_to:,
+      )
     }
+  }
 }
 
-// 2. O(D + T + M) Checked Markdown doc-directive verifier (`{@link}`, `{@type}`, `{@sig}`,
-// `{@source}`, `{@eval}`). Directive kinds: 0=link, 1=type, 2=sig, 3=source, 4=eval.
-// Error codes: 1=brokenLink, 2=hiddenTarget, 3=unknownType, 4=staleSig, 5=staleSource,
-// 6=impureEval, 7=evalFailed, 8=staleEval.
+// 2. O(D + T + M) Checked Markdown doc-directive verifier (`{@link}`, `{@type}`, `{@sig}`, `{@source}`,
+//    `{@eval}`). Directive kinds: 0=link, 1=type, 2=sig, 3=source, 4=eval. Error codes: 1=brokenLink,
+//    2=hiddenTarget, 3=unknownType, 4=staleSig, 5=staleSource, 6=impureEval, 7=evalFailed, 8=staleEval.
 dv_verify_directives(
-    decl_names: Vec(Utf8String),
-    decl_sigs: Vec(Utf8String),
-    decl_srcs: Vec(Utf8String),
-    decl_public: Vec(int),
-    known_types: Vec(Utf8String),
-    dir_kinds: Vec(int),
-    dir_targets: Vec(Utf8String),
-    dir_expected: Vec(Utf8String),
-    dir_actual: Vec(Utf8String),
-    dir_flags: Vec(int),
+  decl_names: Vec(Utf8String),
+  decl_sigs: Vec(Utf8String),
+  decl_srcs: Vec(Utf8String),
+  decl_public: Vec(int),
+  known_types: Vec(Utf8String),
+  dir_kinds: Vec(int),
+  dir_targets: Vec(Utf8String),
+  dir_expected: Vec(Utf8String),
+  dir_actual: Vec(Utf8String),
+  dir_flags: Vec(int),
 ) -> DvDirReport {
-    d_len = decl_names.len;
-    m = dir_kinds.len;
-    if decl_sigs.len != d_len
-        || decl_srcs.len != d_len
-        || decl_public.len != d_len
-        || dir_targets.len != m
-        || dir_expected.len != m
-        || dir_actual.len != m
-        || dir_flags.len != m
-    {
-        DvDirReport(status: -1, checked: 0, passed: 0, failed: 0, first_err: -1)
-    } else {
-        d_idx = loop i {
-            while i < d_len;
-            initial .mp: Utf8String ->? int = Map();
-            mp' = mp.set(dv_get_s(v: decl_names, idx: i, def: ""), i);
-        }.mp;
-        t_idx = loop i {
-            while i < known_types.len;
-            initial .mp: Utf8String ->? int = Map();
-            mp' = mp.set(dv_get_s(v: known_types, idx: i, def: ""), 1);
-        }.mp;
-        st = loop i {
-            while i < m;
-            initial .pass = 0;
-            initial .fail = 0;
-            initial .ferr = 0;
-            kind = dv_get(v: dir_kinds, idx: i, def: -1);
-            tgt = dv_get_s(v: dir_targets, idx: i, def: "");
-            exp = dv_get_s(v: dir_expected, idx: i, def: "");
-            act = dv_get_s(v: dir_actual, idx: i, def: "");
-            flg = dv_get(v: dir_flags, idx: i, def: 0);
-            code = dv_check_one_dir(
-                kind:, tgt:, exp:, act:, flg:, d_idx:, t_idx:, decl_sigs:, decl_srcs:, decl_public:,
-            );
-            pass' = if code == 0 then pass + 1 else pass;
-            fail' = if code != 0 then fail + 1 else fail;
-            ferr' = if ferr == 0 && code != 0 then code else ferr;
-        };
-        DvDirReport(
-            status: if st.fail == 0 then 0 else -st.ferr,
-            checked: m,
-            passed: st.pass,
-            failed: st.fail,
-            first_err: st.ferr,
-        )
-    }
+  d_len = decl_names.len;
+  m = dir_kinds.len;
+  if decl_sigs.len != d_len
+    || decl_srcs.len != d_len
+    || decl_public.len != d_len
+    || dir_targets.len != m
+    || dir_expected.len != m
+    || dir_actual.len != m
+    || dir_flags.len != m { DvDirReport(status: -1, checked: 0, passed: 0, failed: 0, first_err: -1) } else {
+    d_idx = loop i {
+      while i < d_len;
+      initial .mp: Utf8String ->? int = Map();
+      mp' = mp.set(dv_get_s(v: decl_names, idx: i, def: ""), i);
+    }.mp;
+    t_idx = loop i {
+      while i < known_types.len;
+      initial .mp: Utf8String ->? int = Map();
+      mp' = mp.set(dv_get_s(v: known_types, idx: i, def: ""), 1);
+    }.mp;
+    st = loop i {
+      while i < m;
+      initial .pass = 0;
+      initial .fail = 0;
+      initial .ferr = 0;
+      kind = dv_get(v: dir_kinds, idx: i, def: -1);
+      tgt = dv_get_s(v: dir_targets, idx: i, def: "");
+      exp = dv_get_s(v: dir_expected, idx: i, def: "");
+      act = dv_get_s(v: dir_actual, idx: i, def: "");
+      flg = dv_get(v: dir_flags, idx: i, def: 0);
+      code = dv_check_one_dir(
+        kind:,
+        tgt:,
+        exp:,
+        act:,
+        flg:,
+        d_idx:,
+        t_idx:,
+        decl_sigs:,
+        decl_srcs:,
+        decl_public:,
+      );
+      pass' = if code == 0 then pass + 1 else pass;
+      fail' = if code != 0 then fail + 1 else fail;
+      ferr' = if ferr == 0 && code != 0 then code else ferr;
+    };
+    DvDirReport(
+      status: if st.fail == 0 then 0 else -st.ferr,
+      checked: m,
+      passed: st.pass,
+      failed: st.fail,
+      first_err: st.ferr,
+    )
+  }
 }
 
 dv_check_one_dir(
-    kind: int,
-    tgt: Utf8String,
-    exp: Utf8String,
-    act: Utf8String,
-    flg: int,
-    d_idx: Utf8String ->? int,
-    t_idx: Utf8String ->? int,
-    decl_sigs: Vec(Utf8String),
-    decl_srcs: Vec(Utf8String),
-    decl_public: Vec(int),
-) -> int =
-    if kind == 0 {
-        match d_idx.get(tgt) {
-            #notFound -> 1,
-            idx -> if dv_get(v: decl_public, idx:, def: 0) == 0 then 2 else 0,
-        }
-    } else if kind == 1 {
-        match t_idx.get(tgt) {
-            #notFound -> match d_idx.get(tgt) {
-                #notFound -> 3,
-                idx -> if dv_get(v: decl_public, idx:, def: 0) == 0 then 2 else 0,
-            },
-            _ -> 0,
-        }
-    } else if kind == 2 {
-        match d_idx.get(tgt) {
-            #notFound -> 1,
-            idx -> if dv_get(v: decl_public, idx:, def: 0) == 0 then 2
-                   else if exp == "" || exp != dv_get_s(v: decl_sigs, idx:, def: "") then 4
-                   else 0,
-        }
-    } else if kind == 3 {
-        match d_idx.get(tgt) {
-            #notFound -> 1,
-            idx -> if dv_get(v: decl_public, idx:, def: 0) == 0 then 2
-                   else if exp == "" || exp != dv_get_s(v: decl_srcs, idx:, def: "") then 5
-                   else 0,
-        }
-    } else if kind == 4 {
-        // flg bit 0 = is_pure, bit 1 = eval_failed
-        if bitAnd(flg, 1) == 0 then 6
-        else if bitAnd(flg, 2) != 0 then 7
-        else if exp == "" || exp != act then 8
-        else 0
-    } else {
-        9
-    };
+  kind: int,
+  tgt: Utf8String,
+  exp: Utf8String,
+  act: Utf8String,
+  flg: int,
+  d_idx: Utf8String ->? int,
+  t_idx: Utf8String ->? int,
+  decl_sigs: Vec(Utf8String),
+  decl_srcs: Vec(Utf8String),
+  decl_public: Vec(int),
+) -> int = if kind == 0 {
+  match d_idx.get(tgt) { #notFound -> 1, idx -> if dv_get(v: decl_public, idx:, def: 0) == 0 then 2 else 0 }
+} else if kind == 1 {
+  match t_idx.get(tgt) {
+    #notFound -> match d_idx.get(tgt) {
+      #notFound -> 3,
+      idx -> if dv_get(v: decl_public, idx:, def: 0) == 0 then 2 else 0,
+    },
+    _ -> 0,
+  }
+} else if kind == 2 {
+  match d_idx.get(tgt) {
+    #notFound -> 1,
+    idx -> if dv_get(v: decl_public, idx:, def: 0) == 0 then 2 else if exp == ""
+      || exp != dv_get_s(v: decl_sigs, idx:, def: "") then 4 else 0,
+  }
+} else if kind == 3 {
+  match d_idx.get(tgt) {
+    #notFound -> 1,
+    idx -> if dv_get(v: decl_public, idx:, def: 0) == 0 then 2 else if exp == ""
+      || exp != dv_get_s(v: decl_srcs, idx:, def: "") then 5 else 0,
+  }
+} else if kind == 4 {
+  // flg bit 0 = is_pure, bit 1 = eval_failed
+  if bitAnd(flg, 1) == 0 then 6 else if bitAnd(flg, 2) != 0 then 7 else if exp == ""
+    || exp != act then 8 else 0
+} else { 9 };
 
 // 3. Exact rectangular multi-level Map `colspan`/`rowspan` HTML header grid verifier.
-// `row_off[r]..row_off[r+1]` slices cell spans (`colspans`, `rowspans`) for header row `r`.
-// Returns `0` iff every row spans exactly `expected_cols` and no rowspan overflows `rows`.
+//    `row_off[r]..row_off[r+1]` slices cell spans (`colspans`, `rowspans`) for header row `r`. Returns `0`
+//    iff every row spans exactly `expected_cols` and no rowspan overflows `rows`.
 dv_verify_colspan_grid(
-    rows: int,
-    expected_cols: int,
-    row_off: Vec(int),
-    colspans: Vec(int),
-    rowspans: Vec(int),
+  rows: int,
+  expected_cols: int,
+  row_off: Vec(int),
+  colspans: Vec(int),
+  rowspans: Vec(int),
 ) -> int {
-    if rows <= 0 || expected_cols <= 0 || row_off.len != rows + 1 || colspans.len != rowspans.len {
-        -7
-    } else {
-        carry0 = loop i {
-            while i < rows;
-            initial .c: Vec(int) = [];
-            c' = c.push(0);
-        }.c;
-        st = loop r {
-            while r < rows;
-            initial .err = 0;
-            initial .carry = carry0;
-            s0 = dv_get(v: row_off, idx: r, def: 0);
-            s1 = dv_get(v: row_off, idx: r + 1, def: 0);
-            bad_off = s0 < 0 || s1 < s0 || s1 > colspans.len;
-            row_res = if err != 0 || bad_off {
-                invalid_row = { .rerr = -7; .w = 0; .c_cur = carry; };
-                invalid_row
-            } else {
-                loop j {
-                    while j < s1 - s0;
-                    initial .rerr = 0;
-                    initial .w = dv_get(v: carry, idx: r, def: 0);
-                    initial .c_cur = carry;
-                    cs = dv_get(v: colspans, idx: s0 + j, def: 0);
-                    rs = dv_get(v: rowspans, idx: s0 + j, def: 0);
-                    invalid = cs <= 0 || rs <= 0 || r + rs > rows;
-                    c_next = if invalid {
-                        c_cur
-                    } else {
-                        loop extra {
-                            while extra < rs - 1;
-                            initial .cc = c_cur;
-                            tr = r + 1 + extra;
-                            cc' = dv_set(v: cc, idx: tr, val: dv_get(v: cc, idx: tr, def: 0) + cs);
-                        }.cc
-                    };
-                    rerr' = if rerr != 0 then rerr else if invalid then -7 else 0;
-                    w' = w + cs;
-                    c_cur' = c_next;
-                }
-            };
-            err' = if err != 0 then err
-                   else if row_res.rerr != 0 || row_res.w != expected_cols then -7
-                   else 0;
-            carry' = row_res.c_cur;
+  if rows <= 0 || expected_cols <= 0 || row_off.len != rows + 1 || colspans.len != rowspans.len { -7 } else {
+    carry0 = loop i {
+      while i < rows;
+      initial .c: Vec(int) = [];
+      c' = c.push(0);
+    }.c;
+    st = loop r {
+      while r < rows;
+      initial .err = 0;
+      initial .carry = carry0;
+      s0 = dv_get(v: row_off, idx: r, def: 0);
+      s1 = dv_get(v: row_off, idx: r + 1, def: 0);
+      bad_off = s0 < 0 || s1 < s0 || s1 > colspans.len;
+      row_res = if err != 0 || bad_off {
+        invalid_row = {
+          .rerr = -7;
+          .w = 0;
+          .c_cur = carry;
         };
-        st.err
-    }
+        invalid_row
+      } else {
+        loop j {
+          while j < s1 - s0;
+          initial .rerr = 0;
+          initial .w = dv_get(v: carry, idx: r, def: 0);
+          initial .c_cur = carry;
+          cs = dv_get(v: colspans, idx: s0 + j, def: 0);
+          rs = dv_get(v: rowspans, idx: s0 + j, def: 0);
+          invalid = cs <= 0 || rs <= 0 || r + rs > rows;
+          c_next = if invalid { c_cur } else {
+            loop extra {
+              while extra < rs - 1;
+              initial .cc = c_cur;
+              tr = r + 1 + extra;
+              cc' = dv_set(v: cc, idx: tr, val: dv_get(v: cc, idx: tr, def: 0) + cs);
+            }.cc
+          };
+          rerr' = if rerr != 0 then rerr else if invalid then -7 else 0;
+          w' = w + cs;
+          c_cur' = c_next;
+        }
+      };
+      err' = if err != 0 then err else if row_res.rerr != 0 || row_res.w != expected_cols then -7 else 0;
+      carry' = row_res.c_cur;
+    };
+    st.err
+  }
 }
 
 // 4. Shared canonical reactive-playground workload matching JS `SAMPLE_PROGRAM` & Rust tests:
-// `base_factor = 7`, `cfg_scale = 100`, `pre_table = 700`, `band = slider div 10`,
-// `mapped = ((band * band) + 51) mod 997`, `total = mapped + pre_table`.
-dv_eval_playground_batch(slider: int) -> int = {
-    pre_table = 100 * 7;
-    band = slider div 10;
-    mapped = (band * band + 51) mod 997;
-    mapped + pre_table
-};
+//    `base_factor = 7`, `cfg_scale = 100`, `pre_table = 700`, `band = slider div 10`,
+//    `mapped = ((band * band) + 51) mod 997`, `total = mapped + pre_table`.
+dv_eval_playground_batch(slider: int) -> int {
+  pre_table = 100 * 7;
+  band = slider div 10;
+  mapped = (band * band + 51) mod 997;
+  mapped + pre_table
+}
 
-// Verifies 4-profile reactive-vs-batch equivalence + early cutoff + digest integrity.
-// `profile_outputs` must be `4 * waves.len` flattened `[tiny..., balanced..., throughput..., playground...]`.
-// `expected_digest == 0` skips digest check; nonzero must match computed canonical digest.
+// Verifies 4-profile reactive-vs-batch equivalence + early cutoff + digest integrity. `profile_outputs` must
+// be `4 * waves.len` flattened `[tiny..., balanced..., throughput..., playground...]`. `expected_digest == 0`
+// skips digest check; nonzero must match computed canonical digest.
 dv_verify_profile_commutation(
-    waves: Vec(int),
-    profile_outputs: Vec(int),
-    expected_digest: int,
-    observed_cutoffs: Vec(int),
+  waves: Vec(int),
+  profile_outputs: Vec(int),
+  expected_digest: int,
+  observed_cutoffs: Vec(int),
 ) -> DvCommuteReport {
-    w_len = waves.len;
-    if w_len <= 0 || profile_outputs.len != w_len * 4 || observed_cutoffs.len != 4 {
-        DvCommuteReport(status: -8, waves_checked: 0, cutoffs: 0, digest: 0)
-    } else {
-        st = loop i {
-            while i < w_len;
-            initial .err = 0;
-            initial .prev_band = -999999;
-            initial .cuts = 0;
-            initial .dig = 21661362;
-            s = dv_get(v: waves, idx: i, def: 0);
-            band = s div 10;
-            oracle = dv_eval_playground_batch(slider: s);
-            p0 = dv_get(v: profile_outputs, idx: i, def: -1);
-            p1 = dv_get(v: profile_outputs, idx: w_len + i, def: -1);
-            p2 = dv_get(v: profile_outputs, idx: w_len * 2 + i, def: -1);
-            p3 = dv_get(v: profile_outputs, idx: w_len * 3 + i, def: -1);
-            match_all = p0 == oracle && p1 == oracle && p2 == oracle && p3 == oracle;
-            err' = if err != 0 then err else if !match_all then -8 else 0;
-            cuts' = if i > 0 && band == prev_band then cuts + 1 else cuts;
-            prev_band' = band;
-            dig' = dv_mix(acc: dig, x: oracle * 17 + i);
-        };
-        dig_ok = expected_digest == 0 || expected_digest == st.dig;
-        obs_ok = dv_get(v: observed_cutoffs, idx: 0, def: -1) == 0
-            && dv_get(v: observed_cutoffs, idx: 1, def: -1) == st.cuts
-            && dv_get(v: observed_cutoffs, idx: 2, def: -1) == st.cuts
-            && dv_get(v: observed_cutoffs, idx: 3, def: -1) == st.cuts;
-        DvCommuteReport(
-            status: if st.err != 0 || !dig_ok || !obs_ok then -8 else 0,
-            waves_checked: w_len,
-            cutoffs: st.cuts,
-            digest: if st.err == 0 && dig_ok && obs_ok then st.dig else 0,
-        )
-    }
+  w_len = waves.len;
+  if w_len <= 0 || profile_outputs.len != w_len * 4 || observed_cutoffs.len != 4 {
+    DvCommuteReport(status: -8, waves_checked: 0, cutoffs: 0, digest: 0)
+  } else {
+    st = loop i {
+      while i < w_len;
+      initial .err = 0;
+      initial .prev_band = -999999;
+      initial .cuts = 0;
+      initial .dig = 21661362;
+      s = dv_get(v: waves, idx: i, def: 0);
+      band = s div 10;
+      oracle = dv_eval_playground_batch(slider: s);
+      p0 = dv_get(v: profile_outputs, idx: i, def: -1);
+      p1 = dv_get(v: profile_outputs, idx: w_len + i, def: -1);
+      p2 = dv_get(v: profile_outputs, idx: w_len * 2 + i, def: -1);
+      p3 = dv_get(v: profile_outputs, idx: w_len * 3 + i, def: -1);
+      match_all = p0 == oracle && p1 == oracle && p2 == oracle && p3 == oracle;
+      err' = if err != 0 then err else if !match_all then -8 else 0;
+      cuts' = if i > 0 && band == prev_band then cuts + 1 else cuts;
+      prev_band' = band;
+      dig' = dv_mix(acc: dig, x: oracle * 17 + i);
+    };
+    dig_ok = expected_digest == 0 || expected_digest == st.dig;
+    obs_ok = dv_get(v: observed_cutoffs, idx: 0, def: -1) == 0
+      && dv_get(v: observed_cutoffs, idx: 1, def: -1) == st.cuts
+      && dv_get(v: observed_cutoffs, idx: 2, def: -1) == st.cuts
+      && dv_get(v: observed_cutoffs, idx: 3, def: -1) == st.cuts;
+    DvCommuteReport(
+      status: if st.err != 0 || !dig_ok || !obs_ok then -8 else 0,
+      waves_checked: w_len,
+      cutoffs: st.cuts,
+      digest: if st.err == 0 && dig_ok && obs_ok then st.dig else 0,
+    )
+  }
 }
 
 // 5. Linear O(N) scaling benchmark driver for TOC + directive verification sweep.
 dv_bench_toc_directive_sweep(n: int) -> int {
-    if n <= 0 {
-        0
-    } else {
-        build = loop i {
-            while i < n;
-            initial .tids: Vec(int) = [];
-            initial .lvls: Vec(int) = [];
-            initial .ancs: Vec(int) = [];
-            initial .pids: Vec(int) = [];
-            initial .poks: Vec(int) = [];
-            initial .vks: Vec(int) = [];
-            initial .lf: Vec(int) = [];
-            initial .lt: Vec(int) = [];
-            lvl = (i * 6) div n;
-            clamped = if lvl > 5 then 5 else lvl;
-            tids' = tids.push(i);
-            lvls' = lvls.push(clamped);
-            ancs' = ancs.push(i * 2654435761 + 101);
-            pids' = pids.push(n - 1 - i);
-            poks' = poks.push(1);
-            vks' = vks.push(if (i mod 3) == 0 then i mod 9 else -1);
-            lf' = if i > 0 then lf.push(i) else lf;
-            lt' = if i > 0 then lt.push(i - 1) else lt;
-        };
-        rep = dv_verify_toc_curriculum(
-            topic_ids: build.tids, bfs_levels: build.lvls, anchor_hashes: build.ancs, page_ids: build.pids,
-            prompt_ok: build.poks, viz_kinds: build.vks, link_from: build.lf, link_to: build.lt,
-        );
-        if rep.status == 0 then rep.digest + rep.topic_count + rep.link_count else rep.status
-    }
+  if n <= 0 { 0 } else {
+    build = loop i {
+      while i < n;
+      initial .tids: Vec(int) = [];
+      initial .lvls: Vec(int) = [];
+      initial .ancs: Vec(int) = [];
+      initial .pids: Vec(int) = [];
+      initial .poks: Vec(int) = [];
+      initial .vks: Vec(int) = [];
+      initial .lf: Vec(int) = [];
+      initial .lt: Vec(int) = [];
+      lvl = i * 6 div n;
+      clamped = if lvl > 5 then 5 else lvl;
+      tids' = tids.push(i);
+      lvls' = lvls.push(clamped);
+      ancs' = ancs.push(i * 2654435761 + 101);
+      pids' = pids.push(n - 1 - i);
+      poks' = poks.push(1);
+      vks' = vks.push(if i mod 3 == 0 then i mod 9 else -1);
+      lf' = if i > 0 then lf.push(i) else lf;
+      lt' = if i > 0 then lt.push(i - 1) else lt;
+    };
+    rep = dv_verify_toc_curriculum(
+      topic_ids: build.tids,
+      bfs_levels: build.lvls,
+      anchor_hashes: build.ancs,
+      page_ids: build.pids,
+      prompt_ok: build.poks,
+      viz_kinds: build.vks,
+      link_from: build.lf,
+      link_to: build.lt,
+    );
+    if rep.status == 0 then rep.digest + rep.topic_count + rep.link_count else rep.status
+  }
 }
 
 // 6. O(1) zero-allocation direct-mapped anchor hash lookup (power-of-two table, mask = len - 1).
 dv_lookup_anchor_o1(keys: Vec(int), vals: Vec(int), mask: int, anchor_hash: int) -> int {
-    if mask <= 0 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 {
-        -2
-    } else {
-        slot = bitAnd(anchor_hash, mask);
-        if dv_get(v: keys, idx: slot, def: -1) == anchor_hash {
-            dv_get(v: vals, idx: slot, def: -1)
-        } else {
-            -1
-        }
-    }
+  if mask <= 0 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 { -2 } else {
+    slot = bitAnd(anchor_hash, mask);
+    if dv_get(v: keys, idx: slot, def: -1) == anchor_hash { dv_get(v: vals, idx: slot, def: -1) } else { -1 }
+  }
 }
 
-main() -> int = {
-    waves: Vec(int) = [42, 45, 73, 79, 12];
-    outs: Vec(int) = [
-        767, 767, 800, 800, 752,
-        767, 767, 800, 800, 752,
-        767, 767, 800, 800, 752,
-        767, 767, 800, 800, 752,
-    ];
-    com = dv_verify_profile_commutation(waves:, profile_outputs: outs, expected_digest: 0, observed_cutoffs: [0, 2, 2, 2]);
-    grid_ok = dv_verify_colspan_grid(rows: 2, expected_cols: 4, row_off: [0, 2, 6], colspans: [2, 2, 1, 1, 1, 1], rowspans: [1, 1, 1, 1, 1, 1]);
-    grid_bad = dv_verify_colspan_grid(rows: 2, expected_cols: 4, row_off: [0, 2, 5], colspans: [2, 1, 1, 1, 1], rowspans: [1, 1, 1, 1, 1]);
-    sweep = dv_bench_toc_directive_sweep(n: 26);
-    if com.status == 0 && com.cutoffs == 2 && grid_ok == 0 && grid_bad == -7 && sweep > 0 {
-        com.digest
-    } else {
-        -999
-    }
-};
+main() -> int {
+  waves: Vec(int) = [42, 45, 73, 79, 12];
+  outs: Vec(int) = [
+    767,
+    767,
+    800,
+    800,
+    752,
+    767,
+    767,
+    800,
+    800,
+    752,
+    767,
+    767,
+    800,
+    800,
+    752,
+    767,
+    767,
+    800,
+    800,
+    752,
+  ];
+  com = dv_verify_profile_commutation(
+    waves:,
+    profile_outputs: outs,
+    expected_digest: 0,
+    observed_cutoffs: [0, 2, 2, 2],
+  );
+  grid_ok = dv_verify_colspan_grid(
+    rows: 2,
+    expected_cols: 4,
+    row_off: [0, 2, 6],
+    colspans: [2, 2, 1, 1, 1, 1],
+    rowspans: [1, 1, 1, 1, 1, 1],
+  );
+  grid_bad = dv_verify_colspan_grid(
+    rows: 2,
+    expected_cols: 4,
+    row_off: [0, 2, 5],
+    colspans: [2, 1, 1, 1, 1],
+    rowspans: [1, 1, 1, 1, 1],
+  );
+  sweep = dv_bench_toc_directive_sweep(n: 26);
+  if com.status == 0 && com.cutoffs == 2 && grid_ok == 0 && grid_bad == -7 && sweep > 0 { com.digest } else {
+    -999
+  }
+}

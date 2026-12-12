@@ -1,0 +1,256 @@
+//! Pure-Zed Five-Tier ChangeStratum Lattice & O(V + E) Hot-Path Partitioner
+//! (`zed/bootstrap_full/compiler/reactive/lattice.zed`).
+//!
+//! Exact iterative O(V + E) port of `crates/zed-stage/src/reactive/{model,cost,seed,lattice}.rs`:
+//! - Five-tier ChangeStratum total order: Static < InitOnce < LoopInvariant(d) < WaveReactive(D) <
+//!   HotTransient
+//! - O(V + E) region hierarchy (loop_depth, in_cond, in_crypto, enclosing_theta)
+//! - True O(V + E) CSR value-consumer & region-node FIFO worklist monotone propagation (no pass-count cap;
+//!   handles arbitrary-length reverse-ordered DAG chains in linear time)
+//! - O(V + E) reverse-topological downstream eval cost DP.
+/// Data record for the reactive strata lattice (`RlatRegionMeta`).
+struct RlatRegionMeta {
+  loop_depth: Vec(int),
+  in_cond: Vec(int),
+  in_crypto: Vec(int),
+  enclosing_theta: Vec(int),
+}
+
+/// Data record for the reactive strata lattice (`RlatGraph`).
+struct RlatGraph {
+  n_len: int,
+  v_len: int,
+  r_len: int,
+  in_cryptosafe: int,
+  reg_kind: Vec(int),
+  reg_parent: Vec(int),
+  reg_owner: Vec(int),
+  rp_s: Vec(int),
+  rp_l: Vec(int),
+  reg_params: Vec(int),
+  rr_s: Vec(int),
+  rr_l: Vec(int),
+  reg_results: Vec(int),
+  node_kind: Vec(int),
+  node_region: Vec(int),
+  node_param_idx: Vec(int),
+  in_s: Vec(int),
+  in_l: Vec(int),
+  node_in: Vec(int),
+  out_s: Vec(int),
+  out_l: Vec(int),
+  node_out: Vec(int),
+  cr_s: Vec(int),
+  cr_l: Vec(int),
+  node_cr: Vec(int),
+  val_seed_s: Vec(int),
+  val_seed_sec: Vec(int),
+  val_seed_unt: Vec(int),
+  node_seed_sec: Vec(int),
+  node_seed_unt: Vec(int),
+  node_seed_imp: Vec(int),
+  node_costs: Vec(int),
+}
+
+/// Data record for the reactive strata lattice carrying rlat adj (`vc_s`, `vc_l`, `vc_nodes`, `rn_s`).
+struct RlatAdj {
+  vc_s: Vec(int),
+  vc_l: Vec(int),
+  vc_nodes: Vec(int),
+  rn_s: Vec(int),
+  rn_l: Vec(int),
+  rn_nodes: Vec(int),
+}
+
+/// Data record for the reactive strata lattice carrying rlat state (`vs`, `vsec`, `vunt`, `ns`).
+struct RlatState {
+  vs: Vec(int),
+  vsec: Vec(int),
+  vunt: Vec(int),
+  ns: Vec(int),
+  nsec: Vec(int),
+  nunt: Vec(int),
+  nimp: Vec(int),
+  cs: Vec(int),
+  csec: Vec(int),
+  cunt: Vec(int),
+  inq: Vec(int),
+  queue: Vec(int),
+}
+
+/// Data record for the reactive strata lattice (`RlatResult`).
+struct RlatResult {
+  node_strata: Vec(int),
+  value_strata: Vec(int),
+  node_secret: Vec(int),
+  node_untrusted: Vec(int),
+  node_impure: Vec(int),
+  downstream_costs: Vec(int),
+  loop_depth: Vec(int),
+  in_cond: Vec(int),
+  enclosing_theta: Vec(int),
+}
+
+/// Returns constant `static` (`0`) for the reactive strata lattice solver.
+rlat_static() -> int = 0;
+
+/// Returns constant `init once` (`65536`) for the reactive strata lattice solver.
+rlat_init_once() -> int = 65536;
+
+/// Executes `loop inv` on [d] in the reactive strata lattice solver returning `int`.
+rlat_loop_inv(d: int) -> int = 131072 + d;
+
+/// Executes `wave` on [d] in the reactive strata lattice solver returning `int`.
+rlat_wave(d: int) -> int = 196608 + d;
+
+/// Returns constant `hot` (`262144`) for the reactive strata lattice solver.
+rlat_hot() -> int = 262144;
+
+/// Executes `tier` on [s] in the reactive strata lattice solver returning `int`.
+rlat_tier(s: int) -> int = s div 65536;
+
+/// Executes `depth` on [s] in the reactive strata lattice solver returning `int`.
+rlat_depth(s: int) -> int = s mod 65536;
+
+/// Executes `join` on [a], [b] in the reactive strata lattice solver returning `int`.
+rlat_join(a: int, b: int) -> int = if a >= b then a else b;
+
+/// Executes `is hot path` on [s], [wave_depth] in the reactive strata lattice solver returning `bool`.
+rlat_is_hot_path(s: int, wave_depth: int) -> bool = s >= rlat_wave(wave_depth);
+
+local rlat_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+
+local rlat_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len then (v.set(i, x)
+  else #outOfBounds -> []) else v;
+
+local rlat_fill(n: int, x: int) -> Vec(int) = loop i {
+  initial .o: Vec(int) = [];
+  while i < n;
+  o' = o.push(x);
+}.o;
+
+/// Converts boolean [c] to `1` or `0` for packed lattice masks.
+rlat_b(c: bool) -> int = if c then 1 else 0;
+
+/// Returns `1` iff either [a] or [b] is non-zero.
+rlat_or(a: int, b: int) -> int = if a != 0 || b != 0 then 1 else 0;
+
+local rlat_param_val(g: RlatGraph, i: int, nr: int) -> int = if rlat_gi(g.node_kind, i, 0) == 4
+  && rlat_gi(g.node_param_idx, i, 0) < rlat_gi(g.rp_l, nr, 0) then rlat_gi(
+  g.reg_params,
+  rlat_gi(g.rp_s, nr, 0) + rlat_gi(g.node_param_idx, i, 0),
+  -1,
+) else -1;
+
+/// Executes `compute region meta` on [g] in the reactive strata lattice solver returning [RlatRegionMeta].
+rlat_compute_region_meta(g: RlatGraph) -> RlatRegionMeta {
+  ev: Vec(int) = [];
+  lp = loop r {
+    initial .dep, .cond, .cry, .th = (ev, ev, ev, ev);
+    while r < g.r_len;
+    walk = loop st {
+      initial .cur, .d, .c, .cr, .enc, .hit_lam = (r, 0, 0, g.in_cryptosafe, -1, 0);
+      while st < g.r_len + 1 && cur >= 0;
+      rk = rlat_gi(g.reg_kind, cur, 0);
+      ow = rlat_gi(g.reg_owner, cur, -1);
+      ok = if ow >= 0 then rlat_gi(g.node_kind, ow, 0) else 0;
+      if hit_lam == 0 && rk == 2 {
+        d' = d + 1;
+      };
+      if rk is int[1, 3..=7] {
+        c' = 1;
+      };
+      if ok == 9 {
+        cr' = 1;
+      };
+      if hit_lam == 0 && enc < 0 && rk == 2 {
+        enc' = ow;
+      };
+      if rk == 1 {
+        hit_lam' = 1;
+      };
+      cur' = rlat_gi(g.reg_parent, cur, -1);
+    };
+    dep' = dep.push(walk.d);
+    cond' = cond.push(walk.c);
+    cry' = cry.push(walk.cr);
+    th' = th.push(walk.enc);
+  };
+  RlatRegionMeta(loop_depth: lp.dep, in_cond: lp.cond, in_crypto: lp.cry, enclosing_theta: lp.th)
+}
+
+local rlat_build_csr(buckets: int, keys: Vec(int), vals: Vec(int)) -> (Vec(int), Vec(int), Vec(int)) {
+  cnt = loop i {
+    initial .c = rlat_fill(buckets, 0);
+    while i < keys.len;
+    k = rlat_gi(keys, i, -1);
+    if k >= 0 && k < buckets {
+      c' = rlat_si(c, k, rlat_gi(c, k, 0) + 1);
+    };
+  }.c;
+  offs = loop i {
+    initial .s: Vec(int) = [];
+    initial .tot = 0;
+    while i < buckets;
+    s' = s.push(tot);
+    tot' = tot + rlat_gi(cnt, i, 0);
+  };
+  filled = loop i {
+    initial .cur, .out = (offs.s, rlat_fill(offs.tot, 0));
+    while i < keys.len;
+    k = rlat_gi(keys, i, -1);
+    if k >= 0 && k < buckets {
+      p = rlat_gi(cur, k, 0);
+      out' = rlat_si(out, p, rlat_gi(vals, i, 0));
+      cur' = rlat_si(cur, k, p + 1);
+    };
+  };
+  (offs.s, cnt, filled.out)
+}
+
+/// Builds CSR value-consumer and region-node adjacency lists for [g].
+rlat_build_adj(g: RlatGraph) -> RlatAdj {
+  ev: Vec(int) = [];
+  edges = loop i {
+    initial .vk, .vv, .rk, .rv = (ev, ev, ev, ev);
+    while i < g.n_len;
+    nr = rlat_gi(g.node_region, i, 0);
+    is0 = rlat_gi(g.in_s, i, 0);
+    il0 = rlat_gi(g.in_l, i, 0);
+    e1 = loop j {
+      initial .a, .b = (vk, vv);
+      while j < il0;
+      a' = a.push(rlat_gi(g.node_in, is0 + j, 0));
+      b' = b.push(i);
+    };
+    pv = rlat_param_val(g, i, nr);
+    a2 = if pv >= 0 then e1.a.push(pv) else e1.a;
+    b2 = if pv >= 0 then e1.b.push(i) else e1.b;
+    crs = rlat_gi(g.cr_s, i, 0);
+    crl = rlat_gi(g.cr_l, i, 0);
+    e3 = loop bi {
+      initial .a, .b = (a2, b2);
+      while bi < crl;
+      cr = rlat_gi(g.node_cr, crs + bi, 0);
+      rrs = rlat_gi(g.rr_s, cr, 0);
+      rrl = rlat_gi(g.rr_l, cr, 0);
+      inner = loop k {
+        initial .xa, .xb = (a, b);
+        while k < rrl;
+        xa' = xa.push(rlat_gi(g.reg_results, rrs + k, 0));
+        xb' = xb.push(i);
+      };
+      a' = inner.xa;
+      b' = inner.xb;
+    };
+    vk' = e3.a;
+    vv' = e3.b;
+    rk' = rk.push(nr);
+    rv' = rv.push(i);
+  };
+  vc = rlat_build_csr(g.v_len, edges.vk, edges.vv);
+  rn = rlat_build_csr(g.r_len, edges.rk, edges.rv);
+  RlatAdj(vc_s: vc[0], vc_l: vc[1], vc_nodes: vc[2], rn_s: rn[0], rn_l: rn[1], rn_nodes: rn[2])
+}
+
+main() -> int = rlat_join(rlat_static(), rlat_init_once());

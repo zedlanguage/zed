@@ -57,8 +57,12 @@ fn compile_l1_jit(
     let base = fs::read_to_string(compiler_dir().join(module_file))?;
     let dir = std::env::temp_dir().join(format!("zed-r8-l1-scale-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir.join("syntax"))?;
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(
+        dir.join("syntax/lex.zed"),
+        fs::read_to_string(compiler_dir().join("syntax/lex.zed"))?,
+    )?;
     let entry_path = dir.join("entry.zed");
     fs::write(&entry_path, format!("{base}\n\n{driver_main}\n"))?;
     let pkg = PackageConfig {

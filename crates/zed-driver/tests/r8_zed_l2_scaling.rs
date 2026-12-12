@@ -43,8 +43,17 @@ fn compile_zed_jit(tag: &str, src: &str) -> Result<(JitModule, FuncId), Box<dyn 
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("zed-r8-l2-scale-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir.join("types"))?;
+    fs::create_dir_all(dir.join("check"))?;
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(
+        dir.join("types/arena.zed"),
+        read_l2_module("types/arena.zed")?,
+    )?;
+    fs::write(
+        dir.join("check/blocks.zed"),
+        read_l2_module("check/blocks.zed")?,
+    )?;
     let entry_path = dir.join("entry.zed");
     fs::write(&entry_path, src)?;
     let pkg = PackageConfig {

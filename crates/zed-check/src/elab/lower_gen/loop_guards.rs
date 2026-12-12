@@ -330,12 +330,18 @@ pub(crate) fn emit_filled_locals_buf(
     st: &LoopLowerState,
     atom: SymId,
 ) -> ValueId {
+    let need_local_slots = st.has_barriers || st.plan.step_locals.iter().any(|sl| !sl.local);
+    let local_slots = if need_local_slots {
+        st.local_facts.len()
+    } else {
+        0
+    };
     let primed_extra = if st.primed_buf_base.is_some() {
         st.gen_facts.len()
     } else {
         0
     };
-    let slot_count = st.local_facts.len() + usize::from(st.bare_slot.is_some()) + primed_extra;
+    let slot_count = local_slots + usize::from(st.bare_slot.is_some()) + primed_extra;
     if slot_count == 0 {
         return ctx.emit_const(reg, ConstVal::Unit, st.locals_state_fact.clone(), st.span);
     }

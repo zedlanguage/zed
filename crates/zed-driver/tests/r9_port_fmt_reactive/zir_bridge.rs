@@ -558,6 +558,7 @@ pub(super) fn serialize_zir_driver(
     let (zn, zv, zr) = (vec![0i64; f.nl], vec![0i64; f.vl], vec![0i64; f.rl]);
     let mut o = String::new();
     for rel in [
+        "zed/bootstrap_full/compiler/reactive/lattice/model.zed",
         "zed/bootstrap_full/compiler/reactive/lattice.zed",
         "zed/bootstrap_full/compiler/reactive.zed",
         "zed/bootstrap_full/compiler/hoist.zed",

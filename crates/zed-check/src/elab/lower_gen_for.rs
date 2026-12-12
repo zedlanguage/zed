@@ -406,8 +406,8 @@ fn dispatch_for_break_step(
             st.stage = ForStage::EvalBreakStmt;
             ForAdvance::ExecStmt(sid)
         }
-        TreeStep::Done(brk_hit) => {
-            open_for_gamma(ctx, st, brk_hit, false, true, None);
+        TreeStep::Done(vals) => {
+            open_for_gamma(ctx, st, vals[0], false, true, None);
             st.stage = ForStage::BodyItems;
             ForAdvance::Continue
         }

@@ -297,6 +297,18 @@ fn word_slice_cabi_covers_all_ops_identities_atoms_bigint_and_errors() -> Result
             call_words(&mut ctx, &one, 0, 0),
             call_words(&mut ctx, &one, par_fold_op::ADD, 1 << 12),
             call_words(&mut ctx, &one, par_fold_op::ADD, 3 << 4),
+            call_words(
+                &mut ctx,
+                &[],
+                par_fold_op::ADD,
+                id_fl(par_fold_policy::CANONICAL_TREE, par_fold_carrier::BOOL),
+            ),
+            call_words(
+                &mut ctx,
+                &[Word::bool(true)],
+                par_fold_op::ADD,
+                id_fl(par_fold_policy::CANONICAL_TREE, par_fold_carrier::INT),
+            ),
         ];
         for w in bad_words {
             assert_eq!(w.as_atom(), Some(TYPE_ERR_ATOM));

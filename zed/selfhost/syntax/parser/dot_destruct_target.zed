@@ -267,8 +267,8 @@ check_primed_in_frame(
 ) -> Parser = match p.loop_frames.pop() {
   #empty -> push_dot_on_state_update(p, dot_span, base_owned, #none, full_span),
   (rest, frame) -> {
-    // Top-level `.x' = ...;` inside any `loop` body is legal and exposes field `x'`;
-    // only nested `.x' = ...;` inside an inner `if`/`match`/block is rejected.
+    // Top-level `.x' = ...;` inside any `loop` body is legal and exposes field `x'`; only nested `.x' = ...;`
+    // inside an inner `if`/`match`/block is rejected.
     init_at = match frame.inits.get(base_sym.raw) else #notFound -> #none {
       #none -> #none,
       sp -> span_new(sp.file, sp.start, sp.start),

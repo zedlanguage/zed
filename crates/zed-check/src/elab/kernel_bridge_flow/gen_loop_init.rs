@@ -197,8 +197,7 @@ pub(super) fn eval_kstep_items(
                     }
                     PrimedUpdateKind::CondTree(root) => {
                         let mode = TreeMode::Primed {
-                            primed_sym: upd.primed_sym,
-                            fact: Box::new(EdgeFact::unknown()),
+                            targets: vec![(upd.primed_sym, EdgeFact::unknown())],
                         };
                         let mut primed_cache = TreeDepCache::default();
                         lower_ktree_expr(

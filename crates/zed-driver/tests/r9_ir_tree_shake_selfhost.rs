@@ -24,8 +24,8 @@ use helpers::{
     BOOTSTRAP_TS_FILES, COMPILER_TS_FILES, TempDirGuard, TestRes, assert_3way_rust_zed_parity,
     assert_4way_and_elf, build_cyclic_dead_and_diamond_closure_zir, build_multi_entry_library_zir,
     detect_external_mode, dot_assign_pkg, encode_zir_module, fmt_equiv_lit, fmt_fn_lit,
-    fmt_node_lit, fmt_reg_lit, link_compiler_tree_shake_src, read_rel, repo_root,
-    run_jit_canonical, run_zed_module_shake_canonical, verify_exec_trace_order_proved,
+    fmt_node_lit, fmt_reg_lit, link_compiler_tree_shake_src, read_bootstrap_ts_src, read_rel,
+    repo_root, run_jit_canonical, run_zed_module_shake_canonical, verify_exec_trace_order_proved,
     verify_zed_file_hygiene,
 };
 use zed_check::{CheckConfig, check_module_source_with_config};
@@ -65,17 +65,23 @@ fn selfhost_files_parse_format_uniform_check_trace_order_and_manifest() -> TestR
             cw.render_diagnostics(DiagFormat::Plain)
         );
     }
-    for (rel, check_fn) in [
+    for (rel, src, check_fn) in [
+        (
+            "zed/bootstrap_full/compiler/tree_shake/model.zed",
+            read_rel("zed/bootstrap_full/compiler/tree_shake/model.zed")?,
+            "bs_ts_model_self_check",
+        ),
         (
             "zed/bootstrap_full/compiler/tree_shake.zed",
+            read_bootstrap_ts_src()?,
             "bs_ts_self_check",
         ),
         (
             "zed/bootstrap_full/compiler/tree_shake/cone_plan.zed",
+            read_rel("zed/bootstrap_full/compiler/tree_shake/cone_plan.zed")?,
             "bs_ts_cone_plan_self_check",
         ),
     ] {
-        let src = read_rel(rel)?;
         let mode = detect_external_mode(&src);
         let mut interner = Interner::new();
         let (pc, rc, tc) = check_module_source_with_config(
@@ -148,7 +154,7 @@ fn assert_rootless_fallback_parity(
 #[test]
 fn rust_vs_zed_exact_differential_parity_zir_and_stage_corpus() -> TestRes {
     let compiler_src = link_compiler_tree_shake_src()?;
-    let bootstrap_src = read_rel("zed/bootstrap_full/compiler/tree_shake.zed")?;
+    let bootstrap_src = read_bootstrap_ts_src()?;
     let mut interner = Interner::new();
 
     let cyc_mod = build_cyclic_dead_and_diamond_closure_zir(&mut interner)?;
@@ -302,7 +308,7 @@ fn selfhost_4way_differential_parity_and_stripped_aot_elf_audit() -> TestRes {
         &format!("{compiler_src}\n\nmain() -> int = ts_self_check();\n"),
         "int:1",
     )?;
-    let boot_ts = read_rel("zed/bootstrap_full/compiler/tree_shake.zed")?;
+    let boot_ts = read_bootstrap_ts_src()?;
     assert_4way_and_elf(
         "r9_ts_bootstrap_4way",
         &format!("{boot_ts}\n\nmain() -> int = bs_ts_self_check();\n"),
@@ -364,7 +370,7 @@ fn build_neg_probe_src(use_facade: bool, is_dot_assign: bool, shake_fn: &str) ->
 #[test]
 fn selfhost_negative_controls_fail_closed() -> TestRes {
     let compiler_src = link_compiler_tree_shake_src()?;
-    let boot_src = read_rel("zed/bootstrap_full/compiler/tree_shake.zed")?;
+    let boot_src = read_bootstrap_ts_src()?;
     let expected = "tuple:(int:1,int:3,int:2,int:5,int:6,int:7,int:8,int:9)";
     for (tag, base, use_facade, sfn) in [
         ("neg_compiler", &compiler_src, true, "ts_tree_shake_module"),
@@ -536,7 +542,7 @@ fn build_fastpath_and_validation_probe(
 #[test]
 fn selfhost_full_scan_csr_equiv_and_post_pe_regressions() -> TestRes {
     let compiler_src = link_compiler_tree_shake_src()?;
-    let boot_src = read_rel("zed/bootstrap_full/compiler/tree_shake.zed")?;
+    let boot_src = read_bootstrap_ts_src()?;
 
     // 1. P0-1 + P0-2: Non-`@cryptosafe` `full_scan` + CSR multi-group `@equivalent` compaction.
     let exp_fs = "tuple:(bool:true,int:4,bool:true,bool:true,bool:true,int:3,int:3,bool:true)";
@@ -595,7 +601,7 @@ fn selfhost_full_scan_csr_equiv_and_post_pe_regressions() -> TestRes {
 #[test]
 fn selfhost_fastpath_validation_and_cone_bounds_regressions() -> TestRes {
     let compiler_src = link_compiler_tree_shake_src()?;
-    let boot_src = read_rel("zed/bootstrap_full/compiler/tree_shake.zed")?;
+    let boot_src = read_bootstrap_ts_src()?;
     let boot_cone = read_rel("zed/bootstrap_full/compiler/tree_shake/cone_plan.zed")?;
 
     // 3. P0-3b: All-live fast-path validation (`nd.region` OOB & wrong owner -> 3),

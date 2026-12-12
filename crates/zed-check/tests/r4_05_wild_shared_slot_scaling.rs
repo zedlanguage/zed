@@ -92,7 +92,7 @@ fn build_shared_slot_source(n: usize) -> String {
         }
         let _ = write!(s, "(#k{i}, ErrU)");
     }
-    s.push_str(";\nf(x: Pairs) -> #_ = { local a, _ = x; a };\nmain() -> #_ = f((#k0, #e0));\n");
+    s.push_str(";\nf(x: Pairs) -> #_ = { a, _ = x; a };\nmain() -> #_ = f((#k0, #e0));\n");
     s
 }
 

@@ -1,7 +1,7 @@
 // The editor supplies tenths as two decimal digits in exported linear memory.
-main() -> int = {
+main() -> int {
   ticks = "ticks:00";
   tens = (ticks.byte_at(6) else _ -> 48) - 48;
   ones = (ticks.byte_at(7) else _ -> 48) - 48;
   (tens * 10 + ones) div 10
-};
+}

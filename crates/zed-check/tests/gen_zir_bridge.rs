@@ -524,3 +524,87 @@ extra(n: int, xs: [int], tag: Utf8String) = {
     assert_eq!(count_theta_nodes(&u_bi.module), 0);
     Ok(())
 }
+
+#[test]
+fn loop_match_or_pattern_binders_and_r2_patterns_preserve_kernel_bindings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let eval_main = |src: &str,
+                     cfg: zed_check::CheckConfig|
+     -> Result<zed_kernel::Value, Box<dyn std::error::Error>> {
+        let mut interner = Interner::new();
+        let (p, r, t) =
+            zed_check::check_module_source_with_config(FileId(0), src, &mut interner, cfg);
+        assert!(p.errors.is_empty(), "parse: {:?}", p.errors);
+        assert!(r.errors.is_empty(), "resolve: {:?}", r.errors);
+        assert!(!t.has_errors(), "type: {:?}", t.diags.as_slice());
+        let elab = zed_check::elaborate_unit_checked(&p.arena, &p.top_decls, &r, &t, &interner)?;
+        let main_sym = interner.intern("main");
+        Ok(elab.kernel.eval_call(main_sym, &[], &mut interner)?)
+    };
+    let dot_src = r#"
+type Node = #leaf(int) | #arr(int) | #set(int) | #rng(int) | #stop(int);
+run_items(xs: [Node]) -> int = loop i {
+  initial .acc = 0;
+  while i < xs.len;
+  cur = xs[i] else #outOfBounds -> #leaf(0);
+  match cur {
+    (#arr(v) | #set(v) | #rng(v)) where v > 5 -> { acc' = acc + v * 2; },
+    (#arr(v) | #set(v) | #rng(v)) -> { acc' = acc + v; },
+    (#stop(k) | #leaf(k)) where k >= 50 -> { break; },
+    #stop(k) -> { acc' = acc + k; },
+    #leaf(x) -> { acc' = acc + x; },
+  };
+}.acc;
+run_r2(rs: [{ tag: #a, x: int } | { tag: #b, x: int }], ns: [int | #skip]) -> int {
+  dflt = { .tag = #a; .x = 0; };
+  res = loop i {
+    initial .sr = 0;
+    initial .sn = 0;
+    while i < rs.len;
+    r = rs[i] else #outOfBounds -> dflt;
+    match r { ({ tag: #a, x: } | { tag: #b, x: }) -> { sr' = sr + x; } };
+    n = ns[i] else #outOfBounds -> #skip;
+    match n { (0..=3) -> { sn' = sn + 100; }, (k is int) -> { sn' = sn + k; }, #skip -> { sn' = sn + 1; } };
+  };
+  res.sr + res.sn
+}
+main() -> int = run_items([#arr(2), #set(10), #rng(3), #leaf(4), #stop(5), #stop(50), #arr(999)])
+  + run_r2([{ tag: #a, x: 7 }, { tag: #b, x: 8 }, { tag: #a, x: 9 }], [2, 11, #skip]);
+"#;
+    assert_eq!(
+        eval_main(dot_src, zed_check::CheckConfig::DOT_ASSIGN)?,
+        zed_kernel::Value::Int(zed_num::Int::from(170))
+    );
+    let legacy_src = r#"
+main() -> int = loop i {
+  initial acc = 0;
+  while i < 3;
+  local cur: (#a(int) | #b(int) | #c) = if i == 0 { #a(10) } else if i == 1 { #b(20) } else { #c };
+  match cur { (#a(v) | #b(v)) -> { acc' = acc + v; }, #c -> { acc' = acc + 1; } };
+}.acc;
+"#;
+    assert_eq!(
+        eval_main(legacy_src, zed_check::CheckConfig::UNIFORM_BLOCKS)?,
+        zed_kernel::Value::Int(zed_num::Int::from(31))
+    );
+    // Error propagation inside loop conditional trees fails closed with UnsupportedExpr.
+    for bad_loop in [
+        "f(x: f64) -> int = loop i { initial .a = 0; while i < 1; if round(x) > 0 { a' = 1; }; }.a;",
+        "f(x: f64) -> int = loop i { initial .a = 0; while i < 1; if i == 0 { a' = round(x); }; }.a;",
+        "f(x: f64) -> int = loop i { initial .a = 0; while i < 1; match round(x) { k where k > 0 -> { a' = k; }, _ -> { a' = a; } }; }.a;",
+        "f(x: f64) -> int = loop i { initial .a = 0; while i < 1; match i { k where round(x) > 0 -> { a' = k; }, _ -> { a' = a; } }; }.a;",
+    ] {
+        let mut bi = Interner::new();
+        let (bp, br, bt) = zed_check::check_module_source_with_config(
+            FileId(0),
+            bad_loop,
+            &mut bi,
+            zed_check::CheckConfig::DOT_ASSIGN,
+        );
+        assert!(matches!(
+            zed_check::elab::lower_unit_to_kernel(&bp.arena, &bp.top_decls, &br, &bt, &bi),
+            Err(zed_check::elab::ElabError::UnsupportedExpr { .. })
+        ));
+    }
+    Ok(())
+}

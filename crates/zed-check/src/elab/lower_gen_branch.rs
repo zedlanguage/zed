@@ -23,27 +23,22 @@ use crate::elab::lower_gen_tree::{
 };
 
 pub(crate) enum TreeMode {
-    Break {
-        target_level: Option<u32>,
-    },
-    Primed {
-        primed_sym: SymId,
-        fact: Box<EdgeFact>,
-    },
+    Break { target_level: Option<u32> },
+    Primed { targets: Vec<(SymId, EdgeFact)> },
 }
 
 pub(crate) enum TreeStep {
     EvalExpr(ExprId),
     ExecStmt(StmtId),
-    Done(ValueId),
+    Done(Vec<ValueId>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum BlockPhase {
     NextStmt,
     AfterPrimedVal {
         sid: StmtId,
-        proj: LoopBindProj,
+        hits: Vec<(usize, LoopBindProj)>,
         bind_targets: bool,
     },
     AfterBindThenSubExpr {
@@ -72,7 +67,8 @@ pub(crate) enum TreeFrame {
 pub(crate) struct GenTreeState {
     pub(crate) mode: TreeMode,
     pub(crate) span: Span,
-    pub(crate) cur_val: ValueId,
+    pub(crate) cur_vals: Vec<ValueId>,
+    pub(crate) batch_upd_idxs: Vec<usize>,
     pub(crate) frames: Vec<TreeFrame>,
     pub(crate) deps: TreeDepCache,
 }
@@ -82,51 +78,50 @@ impl GenTreeState {
         Self {
             mode: TreeMode::Break { target_level },
             span,
-            cur_val: ValueId(0),
+            cur_vals: vec![ValueId(0)],
+            batch_upd_idxs: Vec::new(),
             frames: Vec::new(),
             deps: TreeDepCache::default(),
         }
     }
 
-    pub(crate) fn new_primed(
-        primed_sym: SymId,
-        fact: EdgeFact,
-        carry_in: ValueId,
+    pub(crate) fn new_primed_batch(
+        targets: Vec<(SymId, EdgeFact)>,
+        carry_in: Vec<ValueId>,
+        batch_upd_idxs: Vec<usize>,
         span: Span,
     ) -> Self {
         Self {
-            mode: TreeMode::Primed {
-                primed_sym,
-                fact: Box::new(fact),
-            },
+            mode: TreeMode::Primed { targets },
             span,
-            cur_val: carry_in,
+            cur_vals: carry_in,
+            batch_upd_idxs,
             frames: Vec::new(),
             deps: TreeDepCache::default(),
         }
     }
 
-    pub(crate) fn res_fact(&self) -> EdgeFact {
+    pub(crate) fn res_facts(&self) -> Vec<EdgeFact> {
         match &self.mode {
-            TreeMode::Break { .. } => EdgeFact::typed(ZirType::Bool),
-            TreeMode::Primed { fact, .. } => (**fact).clone(),
+            TreeMode::Break { .. } => vec![EdgeFact::typed(ZirType::Bool)],
+            TreeMode::Primed { targets } => targets.iter().map(|(_, f)| f.clone()).collect(),
         }
     }
 
-    pub(crate) fn default_val(
+    pub(crate) fn default_vals(
         &self,
         ctx: &mut ZirLowerer<'_>,
         reg: RegionId,
-        entry_val: ValueId,
-    ) -> ValueId {
+        entry_vals: &[ValueId],
+    ) -> Vec<ValueId> {
         match &self.mode {
-            TreeMode::Break { .. } => ctx.emit_const(
+            TreeMode::Break { .. } => vec![ctx.emit_const(
                 reg,
                 ConstVal::Bool(false),
                 EdgeFact::typed(ZirType::Bool),
                 self.span,
-            ),
-            TreeMode::Primed { .. } => entry_val,
+            )],
+            TreeMode::Primed { .. } => entry_vals.to_vec(),
         }
     }
 
@@ -148,10 +143,8 @@ pub(crate) fn start_gen_tree(
     root: ExprId,
     break_levels: &FastHashMap<StmtId, u32>,
 ) -> TreeStep {
-    if let Some(step) = enter_tree_node(ctx, st, root, break_levels) {
-        return step;
-    }
-    advance_gen_tree(ctx, st, break_levels)
+    enter_tree_node(ctx, st, root, break_levels)
+        .unwrap_or_else(|| advance_gen_tree(ctx, st, break_levels))
 }
 
 pub(crate) fn resume_gen_tree_stmt(
@@ -169,20 +162,25 @@ pub(crate) fn resume_gen_tree_val(
     break_levels: &FastHashMap<StmtId, u32>,
 ) -> TreeStep {
     match st.frames.last_mut() {
-        Some(TreeFrame::Block(bf))
+        Some(TreeFrame::Block(bf)) => {
             if let BlockPhase::AfterPrimedVal {
                 sid,
-                proj,
+                hits,
                 bind_targets,
-            } = bf.phase =>
-        {
-            bf.phase = BlockPhase::NextStmt;
-            if bind_targets && let Some((targets, _, _, bspan)) = stmt_bind_parts(ctx.ast, sid) {
-                let tv = targets.to_vec();
-                bind_block_targets(ctx, &tv, val, bspan);
+            } = std::mem::replace(&mut bf.phase, BlockPhase::NextStmt)
+            {
+                if bind_targets && let Some((targets, _, _, bspan)) = stmt_bind_parts(ctx.ast, sid)
+                {
+                    bind_block_targets(ctx, targets, val, bspan);
+                }
+                if let TreeMode::Primed { targets } = &st.mode {
+                    for (slot, proj) in hits {
+                        let fact = targets[slot].1.clone();
+                        st.cur_vals[slot] =
+                            project_zir_loop_val(ctx, ctx.cur_region, val, proj, fact, st.span);
+                    }
+                }
             }
-            let fact = st.res_fact();
-            st.cur_val = project_zir_loop_val(ctx, ctx.cur_region, val, proj, fact, st.span);
         }
         Some(TreeFrame::If(_)) => {
             if let Some(step) = handle_if_cond_val(ctx, st, val, break_levels) {
@@ -230,7 +228,7 @@ fn advance_gen_tree(
             },
         }
     }
-    TreeStep::Done(st.cur_val)
+    TreeStep::Done(std::mem::take(&mut st.cur_vals))
 }
 
 pub(crate) fn enter_tree_node(
@@ -274,7 +272,7 @@ pub(crate) fn enter_tree_node(
             );
             st.frames.push(TreeFrame::If(IfFrame {
                 parent: ctx.cur_region,
-                entry_val: st.cur_val,
+                entry_vals: st.cur_vals.clone(),
                 then_branch,
                 else_branch,
                 cond_val: ValueId(0),
@@ -291,7 +289,7 @@ pub(crate) fn enter_tree_node(
             Some(TreeStep::EvalExpr(scrutinee))
         }
         _ => {
-            st.cur_val = st.default_val(ctx, ctx.cur_region, st.cur_val);
+            st.cur_vals = st.default_vals(ctx, ctx.cur_region, &st.cur_vals);
             None
         }
     }
@@ -309,7 +307,7 @@ fn push_match_frame(
         .unwrap_or(ctx.typed.arena.any);
     st.frames.push(TreeFrame::Match(Box::new(MatchFrame {
         parent: ctx.cur_region,
-        entry_val: st.cur_val,
+        entry_vals: st.cur_vals.clone(),
         scrut: ValueId(0),
         scrut_ty,
         arms,
@@ -340,10 +338,11 @@ fn step_block_frame(
         if matches!(st.mode, TreeMode::Break { .. }) {
             let more_active = bf.plan.suffix_active.get(sub_idx).copied().unwrap_or(false);
             if !more_active {
-                st.cur_val = finish_block_frame(ctx, bf, st.cur_val, st.span);
+                st.cur_vals =
+                    finish_block_frame(ctx, bf, std::mem::take(&mut st.cur_vals), st.span);
                 return None;
             }
-            open_block_short_circuit(ctx, &mut bf, st.cur_val, st.span);
+            open_block_short_circuit(ctx, &mut bf, st.cur_vals[0], st.span);
         }
     }
     while bf.idx < bf.stmts.len() {
@@ -362,7 +361,7 @@ fn step_block_frame(
                 EdgeFact::typed(ZirType::Bool),
                 st.span,
             );
-            st.cur_val = finish_block_frame(ctx, bf, tv, st.span);
+            st.cur_vals = finish_block_frame(ctx, bf, vec![tv], st.span);
             return None;
         }
         if let Some(parts) = stmt_bind_parts(ctx.ast, sid) {
@@ -384,8 +383,8 @@ fn step_block_frame(
         st.frames.push(TreeFrame::Block(bf));
         return enter_tree_node(ctx, st, t, break_levels);
     }
-    let final_v = st.default_val(ctx, ctx.cur_region, st.cur_val);
-    st.cur_val = finish_block_frame(ctx, bf, final_v, st.span);
+    let final_v = st.default_vals(ctx, ctx.cur_region, &st.cur_vals);
+    st.cur_vals = finish_block_frame(ctx, bf, final_v, st.span);
     None
 }
 
@@ -407,19 +406,27 @@ fn step_block_bind_stmt(
 ) -> Option<TreeStep> {
     let bneed = bf.plan.bind_needed.get(cur_idx).copied().unwrap_or(false);
     let ract = bf.plan.rhs_active.get(cur_idx).copied().unwrap_or(false);
-    if let TreeMode::Primed { primed_sym, .. } = st.mode
-        && let Some(pidx) = targets
+    if let TreeMode::Primed { targets: ptargets } = &st.mode {
+        let hits: Vec<(usize, LoopBindProj)> = targets
             .iter()
-            .position(|t| matches!(t, BindTarget::Name(s) if *s == primed_sym))
-    {
-        let proj = loop_bind_proj(targets, meta, pidx);
-        bf.phase = BlockPhase::AfterPrimedVal {
-            sid,
-            proj,
-            bind_targets: bneed,
-        };
-        st.frames.push(TreeFrame::Block(bf));
-        return Some(TreeStep::EvalExpr(val_expr));
+            .enumerate()
+            .filter_map(|(pidx, t)| match t {
+                BindTarget::Name(s) => ptargets
+                    .iter()
+                    .position(|(ps, _)| ps == s)
+                    .map(|slot| (slot, loop_bind_proj(targets, meta, pidx))),
+                _ => None,
+            })
+            .collect();
+        if !hits.is_empty() {
+            bf.phase = BlockPhase::AfterPrimedVal {
+                sid,
+                hits,
+                bind_targets: bneed,
+            };
+            st.frames.push(TreeFrame::Block(bf));
+            return Some(TreeStep::EvalExpr(val_expr));
+        }
     }
     if bneed && ract {
         bf.phase = BlockPhase::AfterBindThenSubExpr {
@@ -457,14 +464,18 @@ fn open_block_short_circuit(
 fn finish_block_frame(
     ctx: &mut ZirLowerer<'_>,
     mut bf: BlockFrame,
-    mut cur: ValueId,
+    mut cur: Vec<ValueId>,
     span: Span,
-) -> ValueId {
-    let bool_f = EdgeFact::typed(ZirType::Bool);
-    while let Some((parent, pred, br_false, br_true)) = bf.short_circuits.pop() {
-        ctx.set_region_results(br_false, &[cur]);
-        ctx.cur_region = parent;
-        cur = ctx.emit_gamma(parent, pred, &[], &[br_false, br_true], &bool_f, span);
+) -> Vec<ValueId> {
+    if !bf.short_circuits.is_empty() {
+        let bool_f = EdgeFact::typed(ZirType::Bool);
+        let mut scalar = cur[0];
+        while let Some((parent, pred, br_false, br_true)) = bf.short_circuits.pop() {
+            ctx.set_region_results(br_false, &[scalar]);
+            ctx.cur_region = parent;
+            scalar = ctx.emit_gamma(parent, pred, &[], &[br_false, br_true], &bool_f, span);
+        }
+        cur[0] = scalar;
     }
     ctx.rollback_scope(bf.mark);
     cur

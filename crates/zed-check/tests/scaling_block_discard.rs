@@ -167,8 +167,8 @@ f() -> int = Seq(#a, #b).rangeSummary(0, 2) else #a -> 1 else #b -> 2 else #errs
     let bad_idx_sort = "\
 k(i: int, x: int) -> int = 0 - i;
 main() -> int = {
-    local xs = Seq(10, 20, 30, 40, 50).sortBy(k);
-    local ys = xs.sliceByKey(k, -3..=-1);
+    xs = Seq(10, 20, 30, 40, 50).sortBy(k);
+    ys = xs.sliceByKey(k, -3..=-1);
     ys.len
 };
 ";
@@ -206,7 +206,7 @@ kf(x: int) -> int | #divByZero = 100 div x;
 seq_unused_idx() -> [int] = Seq(30, 10, 20).sortBy((_i, x) -> x).sliceByKey((_i, x) -> x, 10..=25);
 map_id_proj(m: Map(int, int)) -> Map(int, int) = m.sliceByKey((k, _v) -> k, 1..=5);
 seq_fallible() -> [int] | #divByZero = {
-    local xs = Seq(10, 5, 2).sortBy(kf) else #divByZero -> [];
+    xs = Seq(10, 5, 2).sortBy(kf) else #divByZero -> [];
     xs.sliceByKey(kf, 15..=60)
 };
 ";
@@ -259,8 +259,8 @@ fn boundary_widening_top_down_discard_and_homogeneous_union_len() -> TestRes {
     // 1. `#boundary` on `Map(Utf8String, int)` widens value to `int | Utf8String` and strips `#boundary`.
     let bad_map_boundary = "\
 main() -> int = {
-    local m = Map((\"abc\", 0)).where(v -> #boundary);
-    local x = m[\"abc\"] else #notFound -> 0;
+    m = Map((\"abc\", 0)).where(v -> #boundary);
+    x = m[\"abc\"] else #notFound -> 0;
     if x is #boundary { 0 } else { x + 1 }
 };
 ";
@@ -272,8 +272,8 @@ main() -> int = {
 
     let bad_arr_boundary = "\
 main() -> int = {
-    local xs = [\"abc\"].filter(s -> #boundary);
-    local x = xs[0] else #outOfBounds -> \"fallback\";
+    xs = [\"abc\"].filter(s -> #boundary);
+    x = xs[0] else #outOfBounds -> \"fallback\";
     x.len
 };
 ";
@@ -309,9 +309,9 @@ f(m: Map(int, [int | #err])) -> Map(int, Map(int, int)) =
     let bad_td_depth3_range = "\
 take_range(r: Range(int)) -> int = r[0] else #outOfBounds -> -1;
 f(m: Map(int, Map(int, Range(int)))) -> int = {
-    local out = discardTopDown(m, (_k, _v) -> true);
-    local m1 = out[1] else #notFound -> Map();
-    local r2 = m1[2] else #notFound -> 0..=0;
+    out = discardTopDown(m, (_k, _v) -> true);
+    m1 = out[1] else #notFound -> Map();
+    r2 = m1[2] else #notFound -> 0..=0;
     take_range(r2)
 };
 ";
@@ -324,23 +324,23 @@ f(m: Map(int, Map(int, Range(int)))) -> int = {
     // 3. `.len`, `.count`, `.len()`, and prelude `len(...)` on homogeneous collection unions elaborate cleanly!
     let union_len_src = "\
 arr_u(xs: [int]) -> int = {
-    local ys = xs.scan(0, (a, x) -> a div x) else #divByZero -> [99];
+    ys = xs.scan(0, (a, x) -> a div x) else #divByZero -> [99];
     ys.len + ys.count + len(ys) + ys.len()
 };
 set_u(flag: bool) -> int = {
-    local s = if flag { Set(1, 2) } else { Set(3) };
+    s = if flag { Set(1, 2) } else { Set(3) };
     s.len + len(s) + s.len()
 };
 rng_u(flag: bool) -> int = {
-    local r = if flag { 0..<5 } else { 10..=12 };
+    r = if flag { 0..<5 } else { 10..=12 };
     r.len + len(r)
 };
 bytes_u(flag: bool, a: Bytes, b: Bytes) -> int = {
-    local bs = if flag { a } else { b };
+    bs = if flag { a } else { b };
     bs.len + len(bs)
 };
 map_u(flag: bool) -> int = {
-    local m = if flag { Map((1, 10)) } else { Map() };
+    m = if flag { Map((1, 10)) } else { Map() };
     m.len + len(m)
 };
 ";
@@ -358,12 +358,12 @@ unit_guard(flag: bool) = {
     ()
 };
 pun_and_multi_atom(flag: bool) = {
-    local a = 20;
-    local b = 22;
-    local x = 5;
-    local xs = [1, 2, 3];
-    local s_disp = { 1, 2 };
-    local m_disp = { 1 -> 10, 2 -> 20 };
+    a = 20;
+    b = 22;
+    x = 5;
+    xs = [1, 2, 3];
+    s_disp = { 1, 2 };
+    m_disp = { 1 -> 10, 2 -> 20 };
     _ = unit_guard(flag);
     if flag { return #pair(a, b); };
     sub(b:, a:) + x + len(xs:) + s_disp.len + m_disp.len
@@ -378,16 +378,16 @@ take_i(i: int) -> int = i;
 type Boxed = { v: int };
 add_i(self: Boxed, i: int) -> int = self.v + i;
 tuple_sort(ps: [(int, int)]) -> [(int, int)] = ps.sortBy(p -> (p[0], p[1]));
-cb_inner_atom(xs: [int]) -> [int] = xs.sortBy(x -> { local y = (1 div x) else #divByZero -> 0; x + y });
+cb_inner_atom(xs: [int]) -> [int] = xs.sortBy(x -> { y = (1 div x) else #divByZero -> 0; x + y });
 sort_walk(xs: [int], bxs: [Boxed]) = (
     xs.sortBy((i, x) -> (j -> i + j)(x)),
     xs.sortBy((i, x) -> (i -> i + x)(0)),
     xs.sortBy((i, x) -> take_i(i:) + x),
     bxs.sortBy((i, b) -> b.add_i(i:)),
     bxs.sortBy((i, b) -> b.add_i(i + 1)),
-    xs.sortBy((i, x) -> { local y = i + 1; x + y }),
+    xs.sortBy((i, x) -> { y = i + 1; x + y }),
     xs.sortBy((i, x) -> { return i + x; }),
-    xs.sortBy((_i, x) -> { local h() -> int = 1; x + h() }),
+    xs.sortBy((_i, x) -> { h() -> int = 1; x + h() }),
 );
 ";
     let _ = check_module_source(FileId(0), walk_src, &mut interner);

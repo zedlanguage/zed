@@ -894,6 +894,25 @@ main() -> int = a(9);
             Err(StageError::InvalidZir(_))
         ));
     }
+    let mut ad_mod = custom_mod.clone();
+    ad_mod.ad_sites.push(zed_zir::ZirAdSite {
+        func: zed_zir::FuncId(0),
+        primal_func: zed_zir::FuncId(0),
+        kind: zed_zir::ZirAdKind::Jvp,
+        axis: 0,
+        use_reals: false,
+        kinks_zero: false,
+        checkpoints: None,
+        steps: None,
+        lowered: false,
+    });
+    let ad_in = SpecDedupInput {
+        pre_spec: &ad_mod,
+        ..custom_in
+    };
+    let (_, ad_dedup) = deduplicate_specializations(&ad_in, StageLimits::default(), &mut interner)?;
+    assert_eq!(ad_dedup.shared_after, 0);
+
     let empty_spec = SpecializedUnit::default();
     let empty_in = SpecDedupInput {
         spec: &empty_spec,
@@ -912,6 +931,18 @@ main() -> int = a(9);
         &mut ci,
     )?;
     assert_eq!(unsimp.spec_dedup.shared_after, 0);
+    // Mutually recursive unsimplified clone cycle must NOT self-certify via call edges.
+    let unsimp_cycle = compile_ok(
+        "ping(a: Vec(int), n: int) -> int = if n <= 0 { a[0] else #outOfBounds -> 0 } else { pong(a, n - 1) };\npong(a: Vec(int), n: int) -> int = if n <= 0 { a[1] else #outOfBounds -> 1 } else { ping(a, n - 1) };\ndyn_i() -> int = { s = loop { initial .i = 0; while i < 1; i' = i + 1; }; s.i };\nmain() -> int = ping([10, 20], dyn_i() + 3);",
+        &mut ci,
+    )?;
+    assert_eq!(unsimp_cycle.spec_dedup.shared_after, 0);
+    // Caller delegating to an intrinsically simplified clone MUST stay specialized.
+    let trans_simp = compile_ok(
+        "leaf(flag: bool, x: int) -> int = if flag { x + 1 } else { log <- Utf8String(x); x + 2 };\nwrap(flag: bool, x: int) -> int = leaf(flag, x);\ndyn_i() -> int = { s = loop { initial .i = 0; while i < 1; i' = i + 1; }; s.i };\nmain() -> int = wrap(true, dyn_i());",
+        &mut ci,
+    )?;
+    assert!(trans_simp.spec_dedup.shared_after >= 2);
     let as_unit = compile_ok(
         "vlen(mode: int, xs: Vec(int)) -> int = if mode > 0 { xs.len } else { log <- Utf8String(xs.len); 0 };\nmain() -> int = { a = [1, 2, 3]; vlen(1, a) + vlen(2, a) };",
         &mut ci,

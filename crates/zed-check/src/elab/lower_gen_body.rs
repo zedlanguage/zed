@@ -103,6 +103,7 @@ pub(crate) struct LoopLowerState {
     pub(crate) cur_hist_state: ValueId,
     pub(crate) computed_locals: Vec<bool>,
     pub(crate) computed_primed: Vec<bool>,
+    pub(crate) shared_rhs_cache: FastHashMap<(RegionId, ExprId), ValueId>,
     pub(crate) old_gen_vals: Vec<ValueId>,
     pub(crate) next_gen_vals: Vec<ValueId>,
     pub(crate) next_gen_state: ValueId,
@@ -114,7 +115,6 @@ pub(crate) struct LoopLowerState {
     pub(crate) next_while_gamma: Option<(RegionId, RegionId, RegionId, ScopeMark)>,
     pub(crate) pending_items: Vec<StepItem>,
     pub(crate) in_level: Option<u32>,
-    pub(crate) active_upd_idx: usize,
     pub(crate) level_breaks: Vec<BreakEntry>,
     pub(crate) level_break_idx: usize,
     pub(crate) level_break_vals: Vec<ValueId>,
@@ -193,6 +193,11 @@ fn step_loop_stage(
         LoopStage::AfterPrimedDirect(upd_idx, proj) => {
             let raw = pop_val(vals);
             if let Some(upd) = st.parsed.primed_updates.get(upd_idx) {
+                if !matches!(proj, LoopBindProj::Whole)
+                    && let PrimedUpdateKind::Direct { expr, .. } = upd.kind
+                {
+                    st.shared_rhs_cache.insert((st.cur_reg, expr), raw);
+                }
                 let fact = st
                     .gen_facts
                     .get(upd.gv_idx)
@@ -280,7 +285,16 @@ fn step_next_item(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdva
         match item {
             StepItem::Local(slot) => {
                 if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
-                    let expr = st.parsed.step_local_stmts[pos].value;
+                    let stmt = &st.parsed.step_local_stmts[pos];
+                    let expr = stmt.value;
+                    if !matches!(stmt.proj, LoopBindProj::Whole)
+                        && let Some(&cached) = st.shared_rhs_cache.get(&(st.cur_reg, expr))
+                    {
+                        crate::elab::lower_gen_tree::bind_completed_local_val(
+                            ctx, st, slot, cached,
+                        );
+                        continue;
+                    }
                     st.stage = LoopStage::AfterLocalItem(slot);
                     return LoopAdvance::PushExprs(vec![expr]);
                 }
@@ -291,24 +305,24 @@ fn step_next_item(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdva
                 };
                 match upd.kind {
                     PrimedUpdateKind::Direct { expr, proj } => {
+                        if !matches!(proj, LoopBindProj::Whole)
+                            && let Some(&cached) = st.shared_rhs_cache.get(&(st.cur_reg, expr))
+                        {
+                            let fact = st
+                                .gen_facts
+                                .get(upd.gv_idx)
+                                .cloned()
+                                .unwrap_or_else(EdgeFact::unknown);
+                            let val =
+                                project_zir_loop_val(ctx, st.cur_reg, cached, proj, fact, upd.span);
+                            commit_primed_val(ctx, st, upd.gv_idx, upd.primed_sym, upd.span, val);
+                            continue;
+                        }
                         st.stage = LoopStage::AfterPrimedDirect(upd_idx, proj);
                         return LoopAdvance::PushExprs(vec![expr]);
                     }
                     PrimedUpdateKind::CondTree(root) => {
-                        let (gv_idx, primed_sym, span) = (upd.gv_idx, upd.primed_sym, upd.span);
-                        let fact = st
-                            .gen_facts
-                            .get(gv_idx)
-                            .cloned()
-                            .unwrap_or_else(EdgeFact::unknown);
-                        let Some(&carry) = st.next_gen_vals.get(gv_idx) else {
-                            continue;
-                        };
-                        st.active_upd_idx = upd_idx;
-                        let mut tree = GenTreeState::new_primed(primed_sym, fact, carry, span);
-                        let step =
-                            start_gen_tree(ctx, &mut tree, root, &st.parsed.break_stmt_levels);
-                        if let Some(adv) = dispatch_primed_tree_step(ctx, st, tree, step) {
+                        if let Some(adv) = start_cond_tree_batch(ctx, st, upd_idx, root) {
                             return adv;
                         }
                     }
@@ -399,8 +413,8 @@ fn dispatch_break_tree_step(
             st.stage = LoopStage::EvalBreakStmt(level);
             Some(LoopAdvance::ExecStmt(sid))
         }
-        TreeStep::Done(v) => {
-            st.level_break_vals.push(v);
+        TreeStep::Done(vals) => {
+            st.level_break_vals.push(vals[0]);
             None
         }
     }
@@ -446,7 +460,7 @@ fn step_resume_primed_tree(
     LoopAdvance::Continue
 }
 
-use crate::elab::lower_gen::for_theta::dispatch_primed_tree_step;
+use crate::elab::lower_gen::for_theta::{dispatch_primed_tree_step, start_cond_tree_batch};
 
 fn step_after_until(
     ctx: &mut ZirLowerer<'_>,

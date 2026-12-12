@@ -211,9 +211,48 @@ impl CandidateFolder<'_> {
                 )));
                 self.drain_work_stack();
                 self.copy_touched_metadata();
-                if !self.active_clone_simplified {
-                    self.unsimplified_clones.push(ci);
+                self.clone_intrinsic_simplified[ci] = self.active_clone_simplified;
+            }
+        }
+    }
+
+    /// Marks every lowered clone that neither simplified intrinsically nor
+    /// transitively calls an intrinsically simplified clone as unsimplified.
+    ///
+    /// Strictly `O(V + E)` iterative backward reachability so mutually
+    /// recursive unsimplified clone cycles cannot certify one another.
+    pub(crate) fn finalize_unsimplified_clones(&mut self) {
+        if self.first_err.is_some() {
+            return;
+        }
+        let n = self.clone_cand_fids.len();
+        let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (caller, callees) in self.clone_call_edges.iter().enumerate() {
+            for &callee in callees {
+                if callee < n {
+                    rev_adj[callee].push(caller);
                 }
+            }
+        }
+        let mut useful = vec![false; n];
+        let mut work = Vec::new();
+        for ci in 0..n {
+            if self.clone_cand_fids[ci].is_some() && self.clone_intrinsic_simplified[ci] {
+                useful[ci] = true;
+                work.push(ci);
+            }
+        }
+        while let Some(callee) = work.pop() {
+            for &caller in &rev_adj[callee] {
+                if self.clone_cand_fids[caller].is_some() && !useful[caller] {
+                    useful[caller] = true;
+                    work.push(caller);
+                }
+            }
+        }
+        for (ci, cand_fid) in self.clone_cand_fids.iter().enumerate() {
+            if cand_fid.is_some() && !useful[ci] {
+                self.unsimplified_clones.push(ci);
             }
         }
     }

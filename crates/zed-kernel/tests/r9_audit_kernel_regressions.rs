@@ -1,6 +1,7 @@
 //! Adversarial audit regressions for `zed-kernel`:
-//! 1. `ParBool` `full_scan: true` absorbing boolean precedence over later failure atoms
-//!    while still preserving earlier atom priority and full-scan type validation.
+//! 1. `ParBool` `full_scan: true` constant-time first-atom precedence over absorbing
+//!    booleans (matching `zed_rt_par_bool_combine_full_scan` & `zed-stage`) and full-scan
+//!    type validation.
 //! 2. `Term::Range` sibling type-validation when the other endpoint is a failure atom.
 //! 3. `Value::Range` / `LazyFamilyNode::Range` atom-key propagation across `Prim::At`,
 //!    `Prim::MapGet`, and lazy demand lookups.
@@ -56,7 +57,9 @@ fn par_bool_full_scan_absorbing_precedence_and_type_checks() {
     let t_e2 = arena.alloc(Term::Lit(Value::atom(e2)));
     let t_int = arena.alloc(Term::Lit(Value::Int(Int::from(7))));
 
-    // Absorbing `false` BEFORE failure atom wins under `full_scan: true`.
+    // Under `@cryptosafe` `full_scan: true`, failure atoms ALWAYS win over absorbing
+    // booleans (matching `zed_rt_par_bool_combine_full_scan` and `zed-stage`) so an
+    // earlier secret `false` never leaks through whether a later failure atom fires.
     let false_then_err = arena.alloc(Term::ParBool {
         op: ParBoolOp::And,
         full_scan: true,
@@ -64,10 +67,10 @@ fn par_bool_full_scan_absorbing_precedence_and_type_checks() {
     });
     assert_eq!(
         eval_with_session(&arena, &interner, atoms, false_then_err),
-        Ok(Value::Bool(false))
+        Ok(Value::atom(e1))
     );
 
-    // Absorbing `true` BEFORE failure atom wins for `Or` under `full_scan: true`.
+    // Same for `Or`: failure atom after absorbing `true` still surfaces under `full_scan: true`.
     let true_then_err = arena.alloc(Term::ParBool {
         op: ParBoolOp::Or,
         full_scan: true,
@@ -75,14 +78,14 @@ fn par_bool_full_scan_absorbing_precedence_and_type_checks() {
     });
     assert_eq!(
         eval_with_session(&arena, &interner, atoms, true_then_err),
-        Ok(Value::Bool(true))
+        Ok(Value::atom(e2))
     );
 
-    // Failure atom BEFORE absorbing boolean still wins under `full_scan: true`.
+    // First failure atom wins over later failure atoms under `full_scan: true`.
     let err_then_false = arena.alloc(Term::ParBool {
         op: ParBoolOp::And,
         full_scan: true,
-        operands: vec![t_e1, t_false],
+        operands: vec![t_e1, t_false, t_e2],
     });
     assert_eq!(
         eval_with_session(&arena, &interner, atoms, err_then_false),

@@ -1,0 +1,317 @@
+//! Standalone zero-import mirror of iterative `O(V + E)` post-specialization IR tree-shaking
+//! (`zed/bootstrap_full/compiler/tree_shake.zed`) matching `zed/compiler/tree_shake.zed` and Rust
+//! `zed-{zir,check,stage,codegen}`. Policies: 0=EntryAndExported, 1=EntryAndExplicitExports, 2=Explicit.
+//! Kinds: 0=Const, 1=Str, 2=Prim, 3=ApplyDirect, 6=Gamma, 9=ParBool, 12=PatchDynamic, 13=EquivDispatch,
+//! 15=Return. Errors: 0=ok, 1=entry, 2=func, 3=region, 4=node, 5=const, 6=str, 7=equiv, 8=pool, 9=policy.
+/// Data record for the bootstrap IR tree-shaker (`BsTsFunc`).
+struct BsTsFunc {
+  name_id: int,
+  body_region: int,
+  exported: bool,
+  explicit_export: bool,
+  cryptosafe: bool,
+  is_spec_clone: bool,
+}
+
+/// Data record for the bootstrap IR tree-shaker (`BsTsRegion`).
+struct BsTsRegion { kind: int, node_start: int, node_end: int, pruned_branch: bool }
+
+/// Data record for the bootstrap IR tree-shaker (`BsTsNode`).
+struct BsTsNode { region: int, kind: int, target: int, child_start: int, child_len: int, full_scan: bool }
+
+/// Data record for the bootstrap IR tree-shaker (`BsTsEquivArm`).
+struct BsTsEquivArm { equiv_id: int, arm_func: int, live_selected: bool }
+
+/// Data record for the bootstrap IR tree-shaker (`BsTsModule`).
+struct BsTsModule {
+  entry: int,
+  funcs: [BsTsFunc],
+  regions: [BsTsRegion],
+  nodes: [BsTsNode],
+  child_regions: [int],
+  child_dead: [bool],
+  const_pool: [int],
+  str_pool: [int],
+  equiv_off: [int],
+  equiv_arms: [BsTsEquivArm],
+}
+
+/// Data record for the bootstrap IR tree-shaker (`BsTsStats`).
+struct BsTsStats {
+  funcs_before: int,
+  funcs_after: int,
+  funcs_removed: int,
+  regions_removed: int,
+  nodes_removed: int,
+  consts_removed: int,
+  strs_removed: int,
+  equivs_removed: int,
+  kept_all_fallback: bool,
+  func_remap: [int],
+  region_remap: [int],
+  node_remap: [int],
+  const_remap: [int],
+  str_remap: [int],
+  equiv_remap: [int],
+}
+
+/// Data record for the bootstrap IR tree-shaker (`BsTsShakeResult`).
+struct BsTsShakeResult {
+  ok: bool,
+  err_code: int,
+  bad_id: int,
+  module: BsTsModule,
+  stats: BsTsStats,
+  digest: int,
+}
+
+/// Data record for the bootstrap IR tree-shaker (`BsTsWork`).
+struct BsTsWork {
+  err_code: int,
+  bad_id: int,
+  f_live: [bool],
+  r_live: [bool],
+  n_live: [bool],
+  c_live: [bool],
+  s_live: [bool],
+  eg_live: [bool],
+  e_live: [bool],
+  live_f: int,
+  live_r: int,
+  live_n: int,
+  live_c: int,
+  live_s: int,
+  live_eg: int,
+  live_e: int,
+  skip_dead: int,
+  saw_pruned: bool,
+  f_q: [int],
+  f_head: int,
+}
+
+/// Visitor tuple pairing [`BsTsWork`] with node-visit worklists.
+type BtsVisitRes = (BsTsWork, [int], [bool]);
+
+/// Compaction tuple returning compacted nodes plus child-region arrays.
+type BtsNodesRes = ([BsTsNode], [int], [bool]);
+
+/// Returns `xs[i]` or [d] when out of bounds.
+bts_gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> d;
+
+/// Returns `xs[i]` or [d] when out of bounds.
+bts_gb(xs: [bool], i: int, d: bool) -> bool = xs[i] else #outOfBounds -> d;
+
+/// Builds a boolean vector of length [n] filled with [v].
+bts_fill_b(n: int, v: bool) -> [bool] = loop i {
+  while i < n;
+  initial .o: [bool] = [];
+  o' = o.push(v);
+}.o;
+
+/// Builds `[0, 1, ..., n - 1]`.
+bts_iota(n: int) -> [int] = loop i {
+  while i < n;
+  initial .o: [int] = [];
+  o' = o.push(i);
+}.o;
+
+/// Updates `xs[i]` to [v] when in bounds, returning [xs] unchanged otherwise.
+bts_sb(xs: [bool], i: int, v: bool) -> [bool] = if i >= 0 && i < xs.len then (xs.set(i, v)
+  else #outOfBounds -> []) else xs;
+
+local bts_mix(h: int, x: int) -> int = bitAnd(bitXor(h, x) * 16777619 + 1469598103, 2147483647);
+
+local bts_mk_f(n: int, b: int, ex: bool, xex: bool, cr: bool, sc: bool) -> BsTsFunc = BsTsFunc(
+  name_id: n,
+  body_region: b,
+  exported: ex,
+  explicit_export: xex,
+  cryptosafe: cr,
+  is_spec_clone: sc,
+);
+
+local bts_mk_r(k: int, s: int, e: int, p: bool) -> BsTsRegion = BsTsRegion(
+  kind: k,
+  node_start: s,
+  node_end: e,
+  pruned_branch: p,
+);
+
+local bts_mk_n(r: int, k: int, t: int, cs: int, cl: int, fs: bool) -> BsTsNode = BsTsNode(
+  region: r,
+  kind: k,
+  target: t,
+  child_start: cs,
+  child_len: cl,
+  full_scan: fs,
+);
+
+local bts_efn() -> BsTsFunc = bts_mk_f(-1, -1, false, false, false, false);
+
+local bts_ereg() -> BsTsRegion = bts_mk_r(0, 0, 0, false);
+
+local bts_end() -> BsTsNode = bts_mk_n(-1, 2, -1, 0, 0, false);
+
+local bts_eeq() -> BsTsEquivArm = BsTsEquivArm(equiv_id: -1, arm_func: -1, live_selected: false);
+
+local bts_emod() -> BsTsModule = BsTsModule(
+  entry: -1,
+  funcs: [],
+  regions: [],
+  nodes: [],
+  child_regions: [],
+  child_dead: [],
+  const_pool: [],
+  str_pool: [],
+  equiv_off: [],
+  equiv_arms: [],
+);
+
+local bts_gcount(m: BsTsModule) -> int = if m.equiv_off.len > 1 then m.equiv_off.len - 1 else 0;
+
+/// Executes `is reachable` on [func_remap], [fid] in the bootstrap IR tree-shaker returning `bool`.
+bs_ts_is_reachable(func_remap: [int], fid: int) -> bool = fid >= 0
+  && fid < func_remap.len
+  && bts_gi(func_remap, fid, -1) >= 0;
+
+/// Executes `remapped func` on [func_remap], [fid] in the bootstrap IR tree-shaker returning `int`.
+bs_ts_remapped_func(func_remap: [int], fid: int) -> int = if fid < 0
+  || fid >= func_remap.len then -1 else bts_gi(func_remap, fid, -1);
+
+/// Constructs an identity [`BsTsStats`] record for [m].
+bts_id_stats(m: BsTsModule, kept_fb: bool) -> BsTsStats = BsTsStats(
+  funcs_before: m.funcs.len,
+  funcs_after: m.funcs.len,
+  funcs_removed: 0,
+  regions_removed: 0,
+  nodes_removed: 0,
+  consts_removed: 0,
+  strs_removed: 0,
+  equivs_removed: 0,
+  kept_all_fallback: kept_fb,
+  func_remap: bts_iota(m.funcs.len),
+  region_remap: bts_iota(m.regions.len),
+  node_remap: bts_iota(m.nodes.len),
+  const_remap: bts_iota(m.const_pool.len),
+  str_remap: bts_iota(m.str_pool.len),
+  equiv_remap: bts_iota(m.equiv_arms.len),
+);
+
+/// Constructs a failed [`BsTsShakeResult`] carrying [code] and [bad].
+bts_err_res(code: int, bad: int) -> BsTsShakeResult {
+  em = bts_emod();
+  BsTsShakeResult(
+    ok: false,
+    err_code: code,
+    bad_id: bad,
+    module: em,
+    stats: bts_id_stats(em, false),
+    digest: 0,
+  )
+}
+
+local bts_mix_ints(h0: int, xs: [int]) -> int = loop i {
+  while i < xs.len;
+  initial .h = bts_mix(h0, xs.len);
+  h' = bts_mix(h, bts_gi(xs, i, 0));
+}.h;
+
+/// Executes `module digest` on [m] in the bootstrap IR tree-shaker returning `int`.
+bs_ts_module_digest(m: BsTsModule) -> int {
+  h1 = loop i {
+    while i < m.funcs.len;
+    initial .h = bts_mix(bts_mix(216613626, m.entry + 17), m.funcs.len);
+    f = m.funcs[i] else #outOfBounds -> bts_efn();
+    fl = (if f.exported then 1 else 0)
+      + (if f.explicit_export then 2 else 0)
+      + (if f.cryptosafe then 4 else 0)
+      + (if f.is_spec_clone then 8 else 0);
+    h' = bts_mix(bts_mix(bts_mix(h, f.name_id), f.body_region), fl);
+  }.h;
+  h2 = loop i {
+    while i < m.nodes.len;
+    initial .h = bts_mix(h1, m.nodes.len);
+    n = m.nodes[i] else #outOfBounds -> bts_end();
+    h' = bts_mix(bts_mix(bts_mix(h, n.region), n.kind), n.target);
+  }.h;
+  h4 = bts_mix_ints(bts_mix_ints(h2, m.const_pool), m.str_pool);
+  loop i {
+    while i < m.equiv_arms.len;
+    initial .h = bts_mix(h4, m.equiv_arms.len);
+    ea = m.equiv_arms[i] else #outOfBounds -> bts_eeq();
+    h' = bts_mix(bts_mix(h, ea.equiv_id), ea.arm_func);
+  }.h
+}
+
+local bts_top_bounds(m: BsTsModule) -> (int, int) = if m.entry != -1
+  && (m.entry < 0 || m.entry >= m.funcs.len) { (1, m.entry) } else if m.child_dead.len != 0
+  && m.child_dead.len != m.child_regions.len { (8, m.child_dead.len) } else if m.equiv_off.len is int[0..=1]
+  && m.equiv_arms.len != 0 { (7, m.equiv_arms.len) } else if m.equiv_off.len > 0
+  && (bts_gi(m.equiv_off, 0, -1) != 0 || bts_gi(m.equiv_off, m.equiv_off.len - 1, -1) != m.equiv_arms.len) {
+  (7, m.equiv_off.len)
+} else { (0, -1) };
+
+local bts_val_nodes(m: BsTsModule) -> int {
+  gc = bts_gcount(m);
+  e1 = loop i {
+    initial .e = 0;
+    while i < m.nodes.len && e == 0;
+    n = m.nodes[i] else #outOfBounds -> bts_end();
+    bc = n.child_start < 0 || n.child_len < 0 || n.child_start + n.child_len > m.child_regions.len;
+    te = match n.kind {
+      0 -> if n.target < 0 || n.target >= m.const_pool.len then 5 else 0,
+      1 -> if n.target < 0 || n.target >= m.str_pool.len then 6 else 0,
+      3 -> if n.target < 0 || n.target >= m.funcs.len then 2 else 0,
+      12 -> if n.target < 0 || n.target >= m.funcs.len then 2 else 0,
+      13 -> if n.target < 0 || n.target >= gc then 7 else 0,
+      _ -> 0,
+    };
+    e' = if n.region < 0 || n.region >= m.regions.len then 3 else if bc then 8 else te;
+  }.e;
+  e2 = if e1 != 0 then e1 else loop i {
+    initial .e = 0;
+    while i < m.child_regions.len && e == 0;
+    cr = bts_gi(m.child_regions, i, -1);
+    e' = if cr < 0 || cr >= m.regions.len then 3 else 0;
+  }.e;
+  e3 = if e2 != 0 then e2 else loop i {
+    initial .e = 0;
+    while i + 1 < m.equiv_off.len && e == 0;
+    a = bts_gi(m.equiv_off, i, -1);
+    b = bts_gi(m.equiv_off, i + 1, -1);
+    e' = if a < 0 || b <= a || b > m.equiv_arms.len then 7 else 0;
+  }.e;
+  if e3 != 0 then e3 else loop i {
+    initial .e = 0;
+    while i < m.equiv_arms.len && e == 0;
+    ea = m.equiv_arms[i] else #outOfBounds -> bts_eeq();
+    e' = if ea.arm_func < 0 || ea.arm_func >= m.funcs.len then 7 else 0;
+  }.e
+}
+
+/// Executes `check valid` on [m] in the bootstrap IR tree-shaker returning `int`.
+bs_ts_check_valid(m: BsTsModule) -> int {
+  tb = bts_top_bounds(m);
+  fe = if tb[0] != 0 then tb[0] else loop i {
+    initial .e = 0;
+    while i < m.funcs.len && e == 0;
+    f = m.funcs[i] else #outOfBounds -> bts_efn();
+    e' = if f.body_region < 0 || f.body_region >= m.regions.len then 3 else 0;
+  }.e;
+  re = if fe != 0 then fe else loop i {
+    initial .e = 0;
+    while i < m.regions.len && e == 0;
+    r = m.regions[i] else #outOfBounds -> bts_ereg();
+    e' = if r.node_start < 0 || r.node_end < r.node_start || r.node_end > m.nodes.len then 4 else loop {
+      initial nid, .oe = (r.node_start, 0);
+      while nid < r.node_end && oe == 0;
+      nd = m.nodes[nid] else #outOfBounds -> bts_end();
+      oe' = if nd.region != i then 3 else 0;
+      nid' = nid + 1;
+    }.oe;
+  }.e;
+  if re != 0 then re else bts_val_nodes(m)
+}
+
+/// Minimal self-check confirming an empty module validates cleanly.
+bs_ts_model_self_check() -> int = bs_ts_check_valid(bts_emod());

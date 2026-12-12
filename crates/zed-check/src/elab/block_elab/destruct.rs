@@ -11,7 +11,9 @@ use zed_span::Span;
 use zed_syntax::ast::{
     AstArena, BindDestructShape, BindTarget, Decl, DotBindMeta, ExprId, PushTarget, Stmt, StmtId,
 };
-use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ValueRepr, ZirModule, ZirType};
+use zed_zir::{
+    ConstVal, EdgeFact, NodeId, PrimOp, RegionId, ValueId, ValueRepr, ZirModule, ZirType,
+};
 
 use crate::elab::ElabError;
 use crate::elab::block_elab::stdio_push::checked_stdio_push_port;
@@ -383,6 +385,15 @@ pub(crate) fn resolve_gamma_out_fact(
     branches: &[RegionId],
     out_fact: &EdgeFact,
 ) -> Option<EdgeFact> {
+    resolve_gamma_slot_fact(module, branches, 0, out_fact)
+}
+
+pub(crate) fn resolve_gamma_slot_fact(
+    module: &ZirModule,
+    branches: &[RegionId],
+    slot: usize,
+    out_fact: &EdgeFact,
+) -> Option<EdgeFact> {
     let out_r = out_fact.value_repr();
     if out_r == ValueRepr::Mixed {
         return None;
@@ -391,7 +402,7 @@ pub(crate) fn resolve_gamma_out_fact(
         let Some(f) = module
             .regions
             .get(br)
-            .and_then(|r| r.results.first().copied())
+            .and_then(|r| r.results.get(slot).copied())
             .and_then(|v| module.edge_fact(v))
         else {
             return false;
@@ -406,4 +417,27 @@ pub(crate) fn resolve_gamma_out_fact(
             .with_purity(out_fact.purity)
             .with_cost(out_fact.cost)
     })
+}
+
+pub(crate) fn emit_gamma_multi(
+    ctx: &mut ZirLowerer<'_>,
+    region: RegionId,
+    pred: ValueId,
+    branches: &[RegionId],
+    out_facts: &[EdgeFact],
+    span: Span,
+) -> Vec<ValueId> {
+    let eff: Vec<EdgeFact> = out_facts
+        .iter()
+        .enumerate()
+        .map(|(slot, f)| {
+            resolve_gamma_slot_fact(ctx.builder.module(), branches, slot, f)
+                .unwrap_or_else(|| f.clone())
+        })
+        .collect();
+    let res = ctx
+        .builder
+        .emit_gamma(region, pred, &[], branches, &eff, span);
+    ctx.try_zir(res, (NodeId(0), vec![ValueId(0); out_facts.len()]))
+        .1
 }

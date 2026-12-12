@@ -220,8 +220,7 @@ pub(crate) fn finish_zir_loop_bare_expr(
         }
     ) {
         st.step_bare_val = Some(val);
-    } else {
-        let slot = st.local_facts.len();
+    } else if let Some(slot) = st.bare_slot {
         st.cur_locals_buf = emit_array_set(
             ctx,
             st.cur_reg,

@@ -50,8 +50,14 @@ fn compile_opt_jit(src: &str) -> Result<JitModule, Box<dyn Error>> {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("zed-r8-l3-sc-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir.join("stage"))?;
+    fs::create_dir_all(dir.join("verify"))?;
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(dir.join("stage/mix.zed"), read_l3_module("stage/mix.zed")?)?;
+    fs::write(
+        dir.join("verify/certs.zed"),
+        read_l3_module("verify/certs.zed")?,
+    )?;
     let entry = dir.join("entry.zed");
     fs::write(&entry, src)?;
     let pkg = PackageConfig {

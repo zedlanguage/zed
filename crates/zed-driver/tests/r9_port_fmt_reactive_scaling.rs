@@ -260,7 +260,10 @@ fn run_compiler_scaling() -> Result<(ScalingReport, ScalingReport), Box<dyn Erro
     )?;
     let lat_jit = CompiledJit::compile_sources(
         "r9_pfr_lat_scaling.zed",
-        &["zed/bootstrap_full/compiler/reactive/lattice.zed"],
+        &[
+            "zed/bootstrap_full/compiler/reactive/lattice/model.zed",
+            "zed/bootstrap_full/compiler/reactive/lattice.zed",
+        ],
     )?;
     let plan_jit = CompiledJit::compile_sources(
         "r9_pfr_plan_scaling.zed",
@@ -326,6 +329,7 @@ fn run_runtime_scaling() -> TestRes {
         "r9_pfr_rdag_scaling.zed",
         &[
             "zed/bootstrap_full/rt/reactive_dag/memo.zed",
+            "zed/bootstrap_full/rt/reactive_dag/topo.zed",
             "zed/bootstrap_full/rt/reactive_dag.zed",
         ],
     )?;

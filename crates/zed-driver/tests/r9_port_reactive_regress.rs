@@ -82,8 +82,9 @@ fn run_zed_ints(tag: &str, src: &str, fn_name: &str) -> Result<Vec<i64>, Box<dyn
 #[test]
 fn p0_3_reactive_dag_memo_collision_exact_equality() -> TestRes {
     let src = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         strip_main(&load_zed("zed/bootstrap_full/rt/reactive_dag/memo.zed")?),
+        strip_main(&load_zed("zed/bootstrap_full/rt/reactive_dag/topo.zed")?),
         strip_main(&load_zed("zed/bootstrap_full/rt/reactive_dag.zed")?),
         r#"
 test_p0_3() -> Vec(int) = {

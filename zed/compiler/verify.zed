@@ -4,156 +4,206 @@
 //! contradiction replayer, `BilinearCert` sparse tensor identity replayer, and e-graph rewrite verifier.
 
 import libzed.core.ds as lds;
+
 import libzed.algo.graph as lg;
+
 import libzed.math.num as lnum;
+
+import verify.certs.{
+  BilinearCheckResult,
+  EGraphCheckResult,
+  ver_flags_exceed,
+  verify_bilinear_cert,
+  verify_egraph_cert,
+  verify_hyperplane_witness,
+};
 
 /// Verdict returned by [`verify_trace_order_ranks`].
 struct TraceOrderCheckResult { status: int, tier1_count: int, tier2_count: int, tier3_count: int }
+
 /// Verdict returned by [`verify_farkas_cert`].
 struct FarkasCheckResult { status: int, steps_replayed: int, cited_goal: bool }
-/// Verdict returned by [`verify_bilinear_cert`].
-struct BilinearCheckResult { status: int, evaluated_terms: int, matched_nnz: int }
-/// Verdict returned by [`verify_egraph_cert`].
-struct EGraphCheckResult { status: int, verified_steps: int, root_has_wipe: bool, root_is_float: bool }
+
 local vg(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
-local vs(v: Vec(int), idx: int, val: int) -> Vec(int) =
-  if idx >= 0 && idx < v.len { v.set(idx, val) else #outOfBounds -> [] } else { v };
-local tc_err(s: int) -> TraceOrderCheckResult =
-  TraceOrderCheckResult(status: s, tier1_count: 0, tier2_count: 0, tier3_count: 0);
-local fk_err(s: int) -> FarkasCheckResult =
-  FarkasCheckResult(status: s, steps_replayed: 0, cited_goal: false);
-local bl_err(s: int) -> BilinearCheckResult =
-  BilinearCheckResult(status: s, evaluated_terms: 0, matched_nnz: 0);
-local eg_mk(s: int, v: int, w: bool, f: bool) -> EGraphCheckResult =
-  EGraphCheckResult(status: s, verified_steps: v, root_has_wipe: w, root_is_float: f);
-local eg_err(s: int) -> EGraphCheckResult = eg_mk(s, 0, false, false);
+
+local vs(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
+  v.set(idx, val) else #outOfBounds -> []
+} else { v };
+
+local tc_err(s: int) -> TraceOrderCheckResult = TraceOrderCheckResult(
+  status: s,
+  tier1_count: 0,
+  tier2_count: 0,
+  tier3_count: 0,
+);
+
+local fk_err(s: int) -> FarkasCheckResult = FarkasCheckResult(
+  status: s,
+  steps_replayed: 0,
+  cited_goal: false,
+);
+
 /// Allocates a vector of [n] copies of [val].
 ver_fill(n: int, val: int) -> Vec(int) = lds.fill_ints(n, val);
+
 /// Computes exact mathematical floor division `floor(a / d)`, returning `0` when [d] `<= 0`.
 ver_floor_div(a: int, d: int) -> int = if d <= 0 { 0 } else { lnum.floor_div(a, d) else #divByZero -> 0 };
-/// Returns `true` iff law-flag mask [active] is invalid or exceeds [permitted].
-ver_flags_exceed(active: int, permitted: int) -> bool =
-  active is not int[0..=15] || permitted is not int[0..=15]
-    || bitAnd(active, bitXor(15, permitted)) != 0;
-// --- 1A. TraceOrderCert Hyperplane Wavefront Witness (`n . d_k >= 1`) ---
-/// Verifies wavefront hyperplane [normal] satisfies `normal . d_k >= 1` for all [dep_count] vectors.
-verify_hyperplane_witness(
-  normal: Vec(int), dep_flat: Vec(int), dep_count: int,
-  target_value: int, target_region: int, value_regions: Vec(int),
-) -> int = {
-  dim = normal.len;
-  if dim <= 0 { -10 } else if dep_count <= 0 { -11 } else if dep_flat.len != dep_count * dim { -12 }
-  else if target_value < 0 || target_value >= value_regions.len
-    || vg(value_regions, target_value, -1) != target_region { -14 }
-  else {
-    loop k {
-      while k < dep_count; initial .err = 0;
-      dot = loop j {
-        while j < dim; initial .acc = 0;
-        acc' = acc + vg(normal, j, 0) * vg(dep_flat, k * dim + j, 0);
-      }.acc;
-      if err == 0 && dot < 1 { err' = -13; };
-    }.err
-  }
-};
+
 // --- 1B. Scoped StreamPlan + top-down `libzed.graph.tarjan_scc` `Delta(C) > 0` ---
 /// Peels one scope level [min_d] of a stream plan via Tarjan SCC to detect zero-delay cycles.
 local stream_scc_step(
-  n: int, sk: Vec(int), ssc: Vec(int), sdel: Vec(int),
-  in_st: Vec(int), active: Vec(int), min_d: int,
-) -> (bool, Vec(int), bool) = {
+  n: int,
+  sk: Vec(int),
+  ssc: Vec(int),
+  sdel: Vec(int),
+  in_st: Vec(int),
+  active: Vec(int),
+  min_d: int,
+) -> (bool, Vec(int), bool) {
   filt = loop i {
     while i < n;
-    initial .srcs: Vec(int) = []; initial .dsts: Vec(int) = []; initial .slp = lds.fill_ints(n, 0);
+    initial .srcs: Vec(int) = [];
+    initial .dsts: Vec(int) = [];
+    initial .slp = lds.fill_ints(n, 0);
     inp = vg(in_st, i, -1);
-    surv = inp >= 0 && vg(active, inp, 0) != 0 && vg(active, i, 0) != 0
+    surv = inp >= 0
+      && vg(active, inp, 0) != 0
+      && vg(active, i, 0) != 0
       && !(vg(sk, i, 0) == 1 && vg(sdel, i, 0) >= 1 && vg(ssc, i, 0) <= min_d);
     if surv {
-      srcs' = srcs.push(inp); dsts' = dsts.push(i);
-      if inp == i { slp' = vs(slp, i, 1); };
+      srcs' = srcs.push(inp);
+      dsts' = dsts.push(i);
+      if inp == i {
+        slp' = vs(slp, i, 1);
+      };
     };
   };
   scc = lg.tarjan_scc(lg.digraph_from_edges(n, filt.srcs, filt.dsts));
   agg = loop cid {
     while cid < scc.comp_count;
-    initial .zero_cyc = false; initial .next_act = lds.fill_ints(n, 0); initial .deeper = false;
+    initial .zero_cyc = false;
+    initial .next_act = lds.fill_ints(n, 0);
+    initial .deeper = false;
     nodes = lg.scc_nodes_of(scc, cid);
-    is_cyc = nodes.len > 1 || (nodes.len == 1 && vg(filt.slp, vg(nodes, 0, -1), 0) != 0);
+    is_cyc = nodes.len > 1 || nodes.len == 1 && vg(filt.slp, vg(nodes, 0, -1), 0) != 0;
     smin = loop j {
-      while j < nodes.len; initial .md = 1000000;
+      while j < nodes.len;
+      initial .md = 1000000;
       md' = min(md, vg(ssc, vg(nodes, j, 0), 0));
     }.md;
-    bad = is_cyc && smin <= min_d; keep = is_cyc && !bad;
+    bad = is_cyc && smin <= min_d;
+    keep = is_cyc && !bad;
     if keep {
-      next_act' = loop j { while j < nodes.len; initial .da = next_act; da' = vs(da, vg(nodes, j, 0), 1); }
-        .da;
+      next_act' = loop j {
+        while j < nodes.len;
+        initial .da = next_act;
+        da' = vs(da, vg(nodes, j, 0), 1);
+      }.da;
       deeper' = true;
     };
-    if bad { zero_cyc' = true; };
+    if bad {
+      zero_cyc' = true;
+    };
   };
   (agg.zero_cyc, agg.next_act, agg.deeper)
-};
+}
 
 /// Verifies scoped stream plan structural invariants and `Delta(C) > 0` across all feedback cycles.
 verify_stream_plan_delta_positive(
-  n: int, stage_kind: Vec(int), stage_scope: Vec(int), stage_delay: Vec(int), in_stage: Vec(int),
-) -> int =
-  if n < 0 || stage_kind.len != n || stage_scope.len != n
-    || stage_delay.len != n || in_stage.len != n { -20 }
-  else {
-    chk = loop i {
-      while i < n;
-      initial .err = 0; initial .has_back = false;
-      k = vg(stage_kind, i, -1); sc = vg(stage_scope, i, -1);
-      del = vg(stage_delay, i, 0); inp = vg(in_stage, i, -2);
-      isc = if inp >= 0 { vg(stage_scope, inp, -1) } else { -1 };
-      bad_d = (k == 1 && (del < 1 || inp < 0)) || (k != 1 && del != 0) || (k is int[2..=3] && inp < 0);
-      bad_sc = inp >= 0
-        && ((k == 2 && sc != isc + 1) || (k == 3 && (isc <= 0 || sc != isc - 1))
-          || (k is not int[2..=3] && sc != isc));
-      err' = if err != 0 { err }
-        else if k is not int[0..=3] || sc < 0 || inp >= n || inp < -1 || bad_d || bad_sc { -20 }
-        else if inp >= i && inp >= 0 && (k != 1 || del < 1) { -21 } else { 0 };
-      has_back' = has_back || (inp >= i && inp >= 0);
-    };
-    if chk.err != 0 { chk.err } else if !chk.has_back { 0 } else {
-      loop {
-        initial .active = lds.fill_ints(n, 1); initial .has_work = true;
-        initial .err = 0; initial .rounds = 0;
-        while has_work && err == 0 && rounds <= n;
-        md = loop i {
-          while i < n; initial .m = 1000000;
-          if vg(active, i, 0) != 0 { m' = min(m, vg(stage_scope, i, 0)); };
-        }.m;
-        step = stream_scc_step(n, stage_kind, stage_scope, stage_delay, in_stage, active, md);
-        active' = step[1]; has_work' = step[2];
-        err' = if step[0] { -22 } else { 0 }; rounds' = rounds + 1;
-      }.err
-    }
+  n: int,
+  stage_kind: Vec(int),
+  stage_scope: Vec(int),
+  stage_delay: Vec(int),
+  in_stage: Vec(int),
+) -> int = if n < 0
+  || stage_kind.len != n
+  || stage_scope.len != n
+  || stage_delay.len != n
+  || in_stage.len != n { -20 } else {
+  chk = loop i {
+    while i < n;
+    initial .err = 0;
+    initial .has_back = false;
+    k = vg(stage_kind, i, -1);
+    sc = vg(stage_scope, i, -1);
+    del = vg(stage_delay, i, 0);
+    inp = vg(in_stage, i, -2);
+    isc = if inp >= 0 { vg(stage_scope, inp, -1) } else { -1 };
+    bad_d = k == 1 && (del < 1 || inp < 0) || k != 1 && del != 0 || k is int[2..=3] && inp < 0;
+    bad_sc = inp >= 0
+      && (k == 2 && sc != isc + 1
+        || k == 3 && (isc <= 0 || sc != isc - 1)
+        || k is not int[2..=3] && sc != isc);
+    err' = if err != 0 { err } else if k is not int[0..=3]
+      || sc < 0
+      || inp >= n
+      || inp < -1
+      || bad_d
+      || bad_sc { -20 } else if inp >= i && inp >= 0 && (k != 1 || del < 1) { -21 } else { 0 };
+    has_back' = has_back || inp >= i && inp >= 0;
   };
+  if chk.err != 0 { chk.err } else if !chk.has_back { 0 } else {
+    loop {
+      initial .active = lds.fill_ints(n, 1);
+      initial .has_work = true;
+      initial .err = 0;
+      initial .rounds = 0;
+      while has_work && err == 0 && rounds <= n;
+      md = loop i {
+        while i < n;
+        initial .m = 1000000;
+        if vg(active, i, 0) != 0 {
+          m' = min(m, vg(stage_scope, i, 0));
+        };
+      }.m;
+      step = stream_scc_step(n, stage_kind, stage_scope, stage_delay, in_stage, active, md);
+      active' = step[1];
+      has_work' = step[2];
+      err' = if step[0] { -22 } else { 0 };
+      rounds' = rounds + 1;
+    }.err
+  }
+};
 
 // --- 1C. Combined TraceOrderCert Tier 1-3 rank verifier ---
 
 /// Verifies Tier 1-3 `TraceOrderCert` lexical `(epoch, step)` monotonicity and version lag invariants.
 verify_trace_order_ranks(
-  val_count: int, node_count: int, rank_val: Vec(int), rank_tier: Vec(int),
-  rank_epoch: Vec(int), rank_step: Vec(int), rank_src: Vec(int),
-  rank_strict_ver: Vec(int), rank_lag: Vec(int),
-) -> TraceOrderCheckResult = {
+  val_count: int,
+  node_count: int,
+  rank_val: Vec(int),
+  rank_tier: Vec(int),
+  rank_epoch: Vec(int),
+  rank_step: Vec(int),
+  rank_src: Vec(int),
+  rank_strict_ver: Vec(int),
+  rank_lag: Vec(int),
+) -> TraceOrderCheckResult {
   rlen = rank_val.len;
-  if val_count < 0 || rank_tier.len != rlen || rank_epoch.len != rlen || rank_step.len != rlen
-    || rank_src.len != rlen || rank_strict_ver.len != rlen || rank_lag.len != rlen { tc_err(-2) }
-  else if rlen == 0 && node_count > 0 { tc_err(-1) }
-  else {
+  if val_count < 0
+    || rank_tier.len != rlen
+    || rank_epoch.len != rlen
+    || rank_step.len != rlen
+    || rank_src.len != rlen
+    || rank_strict_ver.len != rlen
+    || rank_lag.len != rlen { tc_err(-2) } else if rlen == 0 && node_count > 0 { tc_err(-1) } else {
     idx = loop i {
       while i < rlen;
-      initial .seen = lds.fill_ints(val_count, 0); initial .ep_v = lds.fill_ints(val_count, 0);
-      initial .st_v = lds.fill_ints(val_count, 0); initial .err = 0;
-      v = vg(rank_val, i, -1); s = vg(rank_src, i, -1);
-      ne = if err != 0 { err } else if v < 0 || v >= val_count || s >= val_count || s < -1 { -2 }
-        else if vg(seen, v, 0) != 0 { -3 } else if s == v { -4 } else { 0 };
+      initial .seen = lds.fill_ints(val_count, 0);
+      initial .ep_v = lds.fill_ints(val_count, 0);
+      initial .st_v = lds.fill_ints(val_count, 0);
+      initial .err = 0;
+      v = vg(rank_val, i, -1);
+      s = vg(rank_src, i, -1);
+      ne = if err != 0 { err } else if v < 0 || v >= val_count || s >= val_count || s < -1 { -2 } else if vg(
+        seen,
+        v,
+        0,
+      )
+        != 0 { -3 } else if s == v { -4 } else { 0 };
       if ne == 0 {
-        seen' = vs(seen, v, 1); ep_v' = vs(ep_v, v, vg(rank_epoch, i, 0));
+        seen' = vs(seen, v, 1);
+        ep_v' = vs(ep_v, v, vg(rank_epoch, i, 0));
         st_v' = vs(st_v, v, vg(rank_step, i, 0));
       };
       err' = ne;
@@ -161,340 +211,283 @@ verify_trace_order_ranks(
     if idx.err != 0 { tc_err(idx.err) } else {
       scan = loop i {
         while i < rlen;
-        initial .err = 0; initial .t1 = 0; initial .t2 = 0; initial .t3 = 0;
-        s = vg(rank_src, i, -1); ep = vg(rank_epoch, i, 0);
-        st = vg(rank_step, i, 0); tr = vg(rank_tier, i, 0);
+        initial .err = 0;
+        initial .t1 = 0;
+        initial .t2 = 0;
+        initial .t3 = 0;
+        s = vg(rank_src, i, -1);
+        ep = vg(rank_epoch, i, 0);
+        st = vg(rank_step, i, 0);
+        tr = vg(rank_tier, i, 0);
         sep = if s >= 0 { vg(idx.ep_v, s, 0) } else { 0 };
         sst = if s >= 0 { vg(idx.st_v, s, 0) } else { 0 };
-        strict_bad = vg(rank_strict_ver, i, 0) != 0 && (s < 0 || !(sep < ep || (sep == ep && sst < st)));
-        ne = if err != 0 { err }
-          else if s >= 0 && vg(idx.seen, s, 0) == 0 { -5 }
-          else if s >= 0 && !(sep < ep || (sep == ep && sst <= st)) { -6 }
-          else if strict_bad { -7 } else if tr == 3 && vg(rank_lag, i, 0) < 1 { -8 } else { 0 };
+        strict_bad = vg(rank_strict_ver, i, 0) != 0 && (s < 0 || !(sep < ep || sep == ep && sst < st));
+        ne = if err != 0 { err } else if s >= 0 && vg(idx.seen, s, 0) == 0 { -5 } else if s >= 0
+          && !(sep < ep || sep == ep && sst <= st) { -6 } else if strict_bad { -7 } else if tr == 3
+          && vg(rank_lag, i, 0) < 1 { -8 } else { 0 };
         err' = ne;
-        t1' = t1 + (if ne == 0 && tr == 1 { 1 } else { 0 });
-        t2' = t2 + (if ne == 0 && tr == 2 { 1 } else { 0 });
-        t3' = t3 + (if ne == 0 && tr == 3 { 1 } else { 0 });
+        t1' = t1 + if ne == 0 && tr == 1 { 1 } else { 0 };
+        t2' = t2 + if ne == 0 && tr == 2 { 1 } else { 0 };
+        t3' = t3 + if ne == 0 && tr == 3 { 1 } else { 0 };
       };
       TraceOrderCheckResult(
-        status: scan.err, tier1_count: scan.t1, tier2_count: scan.t2, tier3_count: scan.t3,
+        status: scan.err,
+        tier1_count: scan.t1,
+        tier2_count: scan.t2,
+        tier3_count: scan.t3,
       )
     }
   }
-};
+}
+
 // --- 2. 3-Opcode Farkas / Gomory-Chvatal exact-integer verifier ---
 /// Combines rows [r1] and [r2] with positive weights [w1], [w2] and optional Gomory-Chvatal division [dv].
 local farkas_combine(
-  vc: int, vis: Vec(int), rc: Vec(int), rr: Vec(int),
-  r1: int, w1: int, r2: int, w2: int, hd: int, dv: int,
-) -> (Vec(int), Vec(int), int) = {
+  vc: int,
+  vis: Vec(int),
+  rc: Vec(int),
+  rr: Vec(int),
+  r1: int,
+  w1: int,
+  r2: int,
+  w2: int,
+  hd: int,
+  dv: int,
+) -> (Vec(int), Vec(int), int) {
   comb = loop j {
-    while j < vc; initial .out = rc; initial .cerr = 0;
+    while j < vc;
+    initial .out = rc;
+    initial .cerr = 0;
     sc = w1 * vg(rc, r1 * vc + j, 0) + w2 * vg(rc, r2 * vc + j, 0);
     br = hd != 0 && sc != 0 && vg(vis, j, 0) == 0;
-    bd = hd != 0 && sc != 0 && !br && ((sc mod dv) else #divByZero -> 1) != 0;
+    bd = hd != 0 && sc != 0 && !br && (sc mod dv else #divByZero -> 1) != 0;
     v = if hd != 0 && sc != 0 && !br && !bd { ver_floor_div(sc, dv) } else if br || bd { 0 } else { sc };
     out' = out.push(v);
     cerr' = if cerr != 0 { cerr } else if br { -38 } else if bd { -39 } else { 0 };
   };
   raw = w1 * vg(rr, r1, 0) + w2 * vg(rr, r2, 0);
   (comb.out, rr.push(if hd != 0 { ver_floor_div(raw, dv) } else { raw }), comb.cerr)
-};
+}
+
 /// Replays one Farkas proof step (`0=premise, 1=negated_goal, 2=combine`) at step [s].
 local farkas_step(
-  s: int, vc: int, vis: Vec(int), pc: int, pcoefs: Vec(int), prhs: Vec(int),
-  has_goal: bool, gcoefs: Vec(int), grhs: int, rc: Vec(int), rr: Vec(int), cited: bool,
-  op: int, r1: int, w1: int, r2: int, w2: int, hd: int, dv: int,
+  s: int,
+  vc: int,
+  vis: Vec(int),
+  pc: int,
+  pcoefs: Vec(int),
+  prhs: Vec(int),
+  has_goal: bool,
+  gcoefs: Vec(int),
+  grhs: int,
+  rc: Vec(int),
+  rr: Vec(int),
+  cited: bool,
+  op: int,
+  r1: int,
+  w1: int,
+  r2: int,
+  w2: int,
+  hd: int,
+  dv: int,
 ) -> (Vec(int), Vec(int), int, bool) = match op {
   0 -> if r1 < 0 || r1 >= pc { (rc, rr, -32, cited) } else {
-    row = loop j { while j < vc; initial .o = rc; o' = o.push(vg(pcoefs, r1 * vc + j, 0)); }.o;
+    row = loop j {
+      while j < vc;
+      initial .o = rc;
+      o' = o.push(vg(pcoefs, r1 * vc + j, 0));
+    }.o;
     (row, rr.push(vg(prhs, r1, 0)), 0, cited)
   },
   1 -> if !has_goal { (rc, rr, -33, cited) } else {
     ng = loop j {
-      while j < vc; initial .o = rc; initial .ge = 0;
+      while j < vc;
+      initial .o = rc;
+      initial .ge = 0;
       c = vg(gcoefs, j, 0);
       o' = o.push(-c);
-      if ge == 0 && c != 0 && vg(vis, j, 0) == 0 { ge' = -34; };
+      if ge == 0 && c != 0 && vg(vis, j, 0) == 0 {
+        ge' = -34;
+      };
     };
     (ng.o, rr.push(-grhs - 1), ng.ge, true)
   },
-  2 -> if w1 <= 0 || w2 <= 0 { (rc, rr, -35, cited) }
-    else if hd != 0 && dv <= 0 { (rc, rr, -36, cited) }
-    else if r1 < 0 || r1 >= s || r2 < 0 || r2 >= s { (rc, rr, -37, cited) }
-    else {
-      cb = farkas_combine(vc, vis, rc, rr, r1, w1, r2, w2, hd, dv);
-      (cb[0], cb[1], cb[2], cited)
-    },
+  2 -> if w1 <= 0 || w2 <= 0 { (rc, rr, -35, cited) } else if hd != 0 && dv <= 0 {
+    (rc, rr, -36, cited)
+  } else if r1 < 0 || r1 >= s || r2 < 0 || r2 >= s { (rc, rr, -37, cited) } else {
+    cb = farkas_combine(vc, vis, rc, rr, r1, w1, r2, w2, hd, dv);
+    (cb[0], cb[1], cb[2], cited)
+  },
   _ -> (rc, rr, -31, cited),
 };
 
 /// Replays a 3-opcode Farkas/Gomory-Chvatal exact-integer contradiction certificate.
 verify_farkas_cert(
-  var_count: int, var_is_int: Vec(int), premise_count: int, prem_coefs: Vec(int), prem_rhs: Vec(int),
-  has_goal: bool, goal_coefs: Vec(int), goal_rhs: int,
-  step_op: Vec(int), step_r1: Vec(int), step_w1: Vec(int), step_r2: Vec(int), step_w2: Vec(int),
-  step_has_div: Vec(int), step_div: Vec(int),
-) -> FarkasCheckResult = {
+  var_count: int,
+  var_is_int: Vec(int),
+  premise_count: int,
+  prem_coefs: Vec(int),
+  prem_rhs: Vec(int),
+  has_goal: bool,
+  goal_coefs: Vec(int),
+  goal_rhs: int,
+  step_op: Vec(int),
+  step_r1: Vec(int),
+  step_w1: Vec(int),
+  step_r2: Vec(int),
+  step_w2: Vec(int),
+  step_has_div: Vec(int),
+  step_div: Vec(int),
+) -> FarkasCheckResult {
   scount = step_op.len;
-  if var_count <= 0 || var_is_int.len != var_count || premise_count < 0
-    || prem_coefs.len != premise_count * var_count || prem_rhs.len != premise_count
-    || (has_goal && goal_coefs.len != var_count) || step_r1.len != scount || step_w1.len != scount
-    || step_r2.len != scount || step_w2.len != scount
-    || step_has_div.len != scount || step_div.len != scount { fk_err(-30) }
-  else if scount <= 0 { fk_err(-31) }
-  else {
+  if var_count <= 0
+    || var_is_int.len != var_count
+    || premise_count < 0
+    || prem_coefs.len != premise_count * var_count
+    || prem_rhs.len != premise_count
+    || has_goal && goal_coefs.len != var_count
+    || step_r1.len != scount
+    || step_w1.len != scount
+    || step_r2.len != scount
+    || step_w2.len != scount
+    || step_has_div.len != scount
+    || step_div.len != scount { fk_err(-30) } else if scount <= 0 { fk_err(-31) } else {
     res = loop s {
       while s < scount;
-      initial .rc: Vec(int) = []; initial .rr: Vec(int) = []; initial .err = 0; initial .cited = false;
+      initial .rc: Vec(int) = [];
+      initial .rr: Vec(int) = [];
+      initial .err = 0;
+      initial .cited = false;
       st = if err != 0 { (rc, rr, err, cited) } else {
         farkas_step(
-          s, var_count, var_is_int, premise_count, prem_coefs, prem_rhs,
-          has_goal, goal_coefs, goal_rhs, rc, rr, cited,
-          vg(step_op, s, -1), vg(step_r1, s, -1), vg(step_w1, s, 0),
-          vg(step_r2, s, -1), vg(step_w2, s, 0), vg(step_has_div, s, 0), vg(step_div, s, 0),
+          s,
+          var_count,
+          var_is_int,
+          premise_count,
+          prem_coefs,
+          prem_rhs,
+          has_goal,
+          goal_coefs,
+          goal_rhs,
+          rc,
+          rr,
+          cited,
+          vg(step_op, s, -1),
+          vg(step_r1, s, -1),
+          vg(step_w1, s, 0),
+          vg(step_r2, s, -1),
+          vg(step_w2, s, 0),
+          vg(step_has_div, s, 0),
+          vg(step_div, s, 0),
         )
       };
-      rc' = st[0]; rr' = st[1]; err' = st[2]; cited' = st[3];
+      rc' = st[0];
+      rr' = st[1];
+      err' = st[2];
+      cited' = st[3];
     };
-    if res.err != 0 { FarkasCheckResult(status: res.err, steps_replayed: scount, cited_goal: res.cited) }
-    else {
+    if res.err != 0 {
+      FarkasCheckResult(status: res.err, steps_replayed: scount, cited_goal: res.cited)
+    } else {
       last_b = (scount - 1) * var_count;
       all_z = loop j {
-        while j < var_count; initial .z = true; z' = z && vg(res.rc, last_b + j, 0) == 0;
+        while j < var_count;
+        initial .z = true;
+        z' = z && vg(res.rc, last_b + j, 0) == 0;
       }.z;
       st = if !all_z || vg(res.rr, scount - 1, 0) >= 0 { -40 } else if res.cited { 1 } else { 0 };
       FarkasCheckResult(status: st, steps_replayed: scount, cited_goal: res.cited)
     }
   }
-};
-// --- 3. Exact-integer BilinearCert replayer ---
-/// Validates canonical sorted, non-zero, in-bounds sparse factor entries for one factor matrix.
-local bilin_check_factor(
-  ranks: Vec(int), idxs: Vec(int), vals: Vec(int), rank_count: int, dim: int,
-) -> int = loop p {
-  while p < ranks.len; initial .err = 0; initial .prev_key = -1;
-  r = vg(ranks, p, -1); ix = vg(idxs, p, -1); key = r * dim + ix;
-  err' = if err != 0 { err } else if r < 0 || r >= rank_count || ix < 0 || ix >= dim { -55 }
-    else if vg(vals, p, 0) == 0 { -54 } else if key <= prev_key { -53 } else { 0 };
-  prev_key' = key;
-}.err;
-/// Scans the end index of contiguous entries sharing rank [r] from [pos].
-local bilin_span_end(xs: Vec(int), pos: int, r: int) -> int =
-  loop { initial .p = pos; while p < xs.len && vg(xs, p, -1) == r; p' = p + 1; }.p;
-/// Accumulates one rank-1 outer product `U_r x V_r x W_r` into sparse tensor map [m0].
-local bilin_accum_rank(
-  m0: Map(int, int), t0: int, db: int, dc: int,
-  up: int, ue: int, ui: Vec(int), uv: Vec(int),
-  vp: int, ve: int, vj: Vec(int), vv: Vec(int),
-  wp: int, we: int, wk: Vec(int), wv: Vec(int),
-) -> (Map(int, int), int) = {
-  ra = loop {
-    initial .pu = up; initial .cm = m0; initial .ct = t0;
-    while pu < ue;
-    ii = vg(ui, pu, 0); u_val = vg(uv, pu, 0);
-    iv = loop {
-      initial .pv = vp; initial .mv = cm; initial .tv = ct;
-      while pv < ve;
-      jj = vg(vj, pv, 0); uvp = u_val * vg(vv, pv, 0);
-      iw = loop {
-        initial .pw = wp; initial .mw = mv; initial .tw = tv;
-        while pw < we;
-        key = (ii * db + jj) * dc + vg(wk, pw, 0);
-        nv = (mw[key] else #notFound -> 0) + uvp * vg(wv, pw, 0);
-        mw' = if nv == 0 { mw.remove(key) } else { mw.set(key, nv) };
-        tw' = tw + 1; pw' = pw + 1;
-      };
-      mv' = iw.mw; tv' = iw.tw; pv' = pv + 1;
-    };
-    cm' = iv.mv; ct' = iv.tv; pu' = pu + 1;
-  };
-  (ra.cm, ra.ct)
-};
+}
 
-/// Replays exact sparse bilinear tensor identity `scale * T = sum_r U_r x V_r x W_r`.
-verify_bilinear_cert(
-  dim_a: int, dim_b: int, dim_c: int, rank_count: int, scale: int,
-  t_i: Vec(int), t_j: Vec(int), t_k: Vec(int), t_v: Vec(int),
-  u_r: Vec(int), u_i: Vec(int), u_v: Vec(int),
-  v_r: Vec(int), v_j: Vec(int), v_v: Vec(int),
-  w_r: Vec(int), w_k: Vec(int), w_v: Vec(int),
-) -> BilinearCheckResult =
-  if dim_a <= 0 || dim_b <= 0 || dim_c <= 0 { bl_err(-50) }
-  else if scale <= 0 { bl_err(-51) } else if rank_count <= 0 { bl_err(-52) }
-  else if t_i.len != t_j.len || t_i.len != t_k.len || t_i.len != t_v.len || u_r.len != u_i.len
-    || u_r.len != u_v.len || v_r.len != v_j.len || v_r.len != v_v.len
-    || w_r.len != w_k.len || w_r.len != w_v.len { bl_err(-53) }
-  else {
-    eu = bilin_check_factor(u_r, u_i, u_v, rank_count, dim_a);
-    ev = bilin_check_factor(v_r, v_j, v_v, rank_count, dim_b);
-    ew = bilin_check_factor(w_r, w_k, w_v, rank_count, dim_c);
-    et = loop p {
-      while p < t_i.len; initial .err = 0; initial .prev_k = -1;
-      i = vg(t_i, p, -1); j = vg(t_j, p, -1); k = vg(t_k, p, -1);
-      key = (i * dim_b + j) * dim_c + k;
-      err' = if err != 0 { err }
-        else if i < 0 || i >= dim_a || j < 0 || j >= dim_b || k < 0 || k >= dim_c { -55 }
-        else if vg(t_v, p, 0) == 0 { -54 } else if key <= prev_k { -53 } else { 0 };
-      prev_k' = key;
-    }.err;
-    if eu != 0 || ev != 0 || ew != 0 || et != 0 {
-      bl_err(if eu != 0 { eu } else if ev != 0 { ev } else if ew != 0 { ew } else { et })
-    } else {
-      acc = loop r {
-        while r < rank_count;
-        initial .m: Map(int, int) = Map(); initial .terms = 0;
-        initial .up = 0; initial .vp = 0; initial .wp = 0;
-        ue = bilin_span_end(u_r, up, r); ve = bilin_span_end(v_r, vp, r); we = bilin_span_end(w_r, wp, r);
-        ra = bilin_accum_rank(m, terms, dim_b, dim_c, up, ue, u_i, u_v, vp, ve, v_j, v_v, wp, we, w_k, w_v);
-        m' = ra[0]; terms' = ra[1]; up' = ue; vp' = ve; wp' = we;
-      };
-      chk = loop p {
-        while p < t_i.len; initial .rem = acc.m; initial .ok = true;
-        key = (vg(t_i, p, 0) * dim_b + vg(t_j, p, 0)) * dim_c + vg(t_k, p, 0);
-        ok' = ok && (rem[key] else #notFound -> 0) == scale * vg(t_v, p, 0);
-        rem' = rem.remove(key);
-      };
-      ok_all = chk.ok && chk.rem.len == 0;
-      BilinearCheckResult(
-        status: if ok_all { 0 } else { -56 },
-        evaluated_terms: acc.terms, matched_nnz: if ok_all { t_i.len } else { 0 },
-      )
-    }
-  };
-// --- 4. E-Graph / rewrite certificate replay verifier ---
-/// Checks one e-graph rewrite certificate proof step [s] against law, `Wipe`, and IEEE-float guards.
-local egraph_step_ok(
-  s: int, exact_int: bool, ops: Vec(int), c1: Vec(int), c2: Vec(int), aux: Vec(int),
-  wipe: Vec(int), flt: Vec(int), step_lhs: Vec(int), step_rhs: Vec(int),
-  l: int, r: int, rule: int, sa: int, sb: int,
-) -> int = {
-  nf = vg(flt, l, 0) == 0 && vg(flt, r, 0) == 0;
-  lop = vg(ops, l, -1); lc1 = vg(c1, l, -1); lc2 = vg(c2, l, -1);
-  rz = vg(ops, r, -1) == 0 && vg(aux, r, 1) == 0;
-  if vg(wipe, l, 0) != vg(wipe, r, 0) { -61 } else {
-    match rule {
-      0 -> if l == r { 0 } else { -63 },
-      (1 | 2) -> {
-        wo = if rule == 1 { 2 } else { 4 }; wc = if rule == 1 { 0 } else { 1 };
-        o1 = lc1 == r && lc2 >= 0 && vg(ops, lc2, -1) == 0 && vg(aux, lc2, -1) == wc;
-        o2 = lc2 == r && lc1 >= 0 && vg(ops, lc1, -1) == 0 && vg(aux, lc1, -1) == wc;
-        if exact_int && nf && lop == wo && (o1 || o2) { 0 } else { -63 }
-      },
-      3 -> {
-        z1 = lc1 >= 0 && vg(ops, lc1, -1) == 0 && vg(aux, lc1, 1) == 0;
-        z2 = lc2 >= 0 && vg(ops, lc2, -1) == 0 && vg(aux, lc2, 1) == 0;
-        if exact_int && lop == 4 && rz && (z1 || z2) && vg(wipe, l, 0) == 0 && nf { 0 } else { -63 }
-      },
-      4 -> if exact_int && lop == 3 && lc1 >= 0 && lc1 == lc2
-        && rz && vg(wipe, l, 0) == 0 && nf { 0 } else { -63 },
-      (5 | 6) -> {
-        bc = lc1 >= 0 && lc2 >= 0 && vg(ops, lc1, -1) == 0 && vg(ops, lc2, -1) == 0 && vg(ops, r, -1) == 0;
-        v1 = vg(aux, lc1, 0); v2 = vg(aux, lc2, 0); vr = vg(aux, r, 0);
-        m_ok = (rule == 5 && lop == 2 && vr == v1 + v2) || (rule == 6 && lop == 4 && vr == v1 * v2);
-        if exact_int && nf && bc && m_ok { 0 } else { -63 }
-      },
-      7 -> if exact_int && nf && lop == 5 && lc1 >= 0
-        && vg(ops, lc1, -1) == 5 && vg(c1, lc1, -1) == r { 0 } else { -63 },
-      8 -> if sa >= 0 && sa < s && vg(step_lhs, sa, -1) == r && vg(step_rhs, sa, -1) == l { 0 } else { -63 },
-      9 -> if sa >= 0 && sa < s && sb >= 0 && sb < s && vg(step_lhs, sa, -1) == l
-        && vg(step_rhs, sa, -1) == vg(step_lhs, sb, -2) && vg(step_rhs, sb, -1) == r { 0 } else { -63 },
-      10 -> {
-        rc1 = vg(c1, r, -1); rc2 = vg(c2, r, -1);
-        o1 = lc1 == rc1 || (sa >= 0 && sa < s && vg(step_lhs, sa, -1) == lc1 && vg(step_rhs, sa, -1) == rc1);
-        o2 = lc2 == rc2 || (sb >= 0 && sb < s && vg(step_lhs, sb, -1) == lc2 && vg(step_rhs, sb, -1) == rc2);
-        if lop == vg(ops, r, -2) && vg(aux, l, 0) == vg(aux, r, 1) && o1 && o2 { 0 } else { -63 }
-      },
-      _ -> -63,
-    }
-  }
-};
-
-/// Replays an e-graph equality certificate under permitted law flags, `Wipe` preservation, and float guards.
-verify_egraph_cert(
-  active_flags: int, permitted_flags: int, ops: Vec(int), c1: Vec(int), c2: Vec(int), aux: Vec(int),
-  initial_root: int, final_root: int,
-  step_lhs: Vec(int), step_rhs: Vec(int), step_rule: Vec(int), step_a: Vec(int), step_b: Vec(int),
-) -> EGraphCheckResult = {
-  tn = ops.len; sn = step_lhs.len;
-  if ver_flags_exceed(active_flags, permitted_flags) { eg_err(-60) }
-  else if tn <= 0 || c1.len != tn || c2.len != tn || aux.len != tn
-    || initial_root < 0 || initial_root >= tn || final_root < 0 || final_root >= tn { eg_err(-62) }
-  else if step_rhs.len != sn || step_rule.len != sn || step_a.len != sn || step_b.len != sn { eg_err(-63) }
-  else {
-    ta = loop i {
-      while i < tn;
-      initial .wipe = lds.fill_ints(tn, 0); initial .flt = lds.fill_ints(tn, 0); initial .err = 0;
-      op = vg(ops, i, -1); a = vg(c1, i, -1); b = vg(c2, i, -1);
-      hw = op == 6 || (a >= 0 && vg(wipe, a, 0) != 0) || (b >= 0 && vg(wipe, b, 0) != 0);
-      hf = op == 7 || (a >= 0 && vg(flt, a, 0) != 0) || (b >= 0 && vg(flt, b, 0) != 0);
-      wipe' = vs(wipe, i, if hw { 1 } else { 0 }); flt' = vs(flt, i, if hf { 1 } else { 0 });
-      if err == 0 && (op is not int[0..=7] || a >= i || b >= i || a < -1 || b < -1) { err' = -62; };
-    };
-    iw = vg(ta.wipe, initial_root, 0) != 0; fw = vg(ta.wipe, final_root, 0) != 0;
-    ifl = vg(ta.flt, initial_root, 0) != 0; ffl = vg(ta.flt, final_root, 0) != 0;
-    if ta.err != 0 { eg_err(ta.err) } else if iw != fw { eg_mk(-61, 0, iw, ifl) } else {
-      rerr = loop s {
-        while s < sn; initial .err = 0;
-        l = vg(step_lhs, s, -1); r = vg(step_rhs, s, -1);
-        err' = if err != 0 { err } else if l < 0 || l >= tn || r < 0 || r >= tn { -62 } else {
-          egraph_step_ok(
-            s, active_flags mod 2 == 1, ops, c1, c2, aux, ta.wipe, ta.flt, step_lhs, step_rhs,
-            l, r, vg(step_rule, s, -1), vg(step_a, s, -1), vg(step_b, s, -1),
-          )
-        };
-      }.err;
-      if rerr != 0 { eg_mk(rerr, sn, iw, ifl) } else {
-        end_ok = initial_root == final_root
-          || (sn > 0 && vg(step_lhs, sn - 1, -1) == initial_root
-            && vg(step_rhs, sn - 1, -1) == final_root);
-        eg_mk(if end_ok { 0 } else { -64 }, sn, iw && fw, ifl || ffl)
-      }
-    }
-  }
-};
 // --- 5. O(N) synthetic verifier benchmark driver ---
 /// Runs an `O(N)` synthetic verifier pipeline exercising `TraceOrderCert`, Farkas, and e-graph checkers.
-verify_bench_pipeline(n: int) -> int = {
-  zeros = lds.fill_ints(n, 0); iota = lds.iota_ints(n);
+verify_bench_pipeline(n: int) -> int {
+  zeros = lds.fill_ints(n, 0);
+  iota = lds.iota_ints(n);
   tr = loop i {
     while i < n;
-    initial .rt: Vec(int) = []; initial .rsrc: Vec(int) = []; initial .rsv: Vec(int) = [];
-    initial .rlag: Vec(int) = []; initial .deps: Vec(int) = [];
-    initial .sk: Vec(int) = []; initial .sinp: Vec(int) = [];
+    initial .rt: Vec(int) = [];
+    initial .rsrc: Vec(int) = [];
+    initial .rsv: Vec(int) = [];
+    initial .rlag: Vec(int) = [];
+    initial .deps: Vec(int) = [];
+    initial .sk: Vec(int) = [];
+    initial .sinp: Vec(int) = [];
     rt' = rt.push(if i == 0 { 1 } else if i == n - 1 { 3 } else { 2 });
     rsrc' = rsrc.push(if i == 0 { -1 } else { i - 1 });
     rsv' = rsv.push(if i > 0 && i < n - 1 { 1 } else { 0 });
     rlag' = rlag.push(if i == n - 1 { 1 } else { 0 });
-    deps' = deps.push(1).push(0); sk' = sk.push(if i == 0 { 1 } else { 0 });
+    deps' = deps.push(1).push(0);
+    sk' = sk.push(if i == 0 { 1 } else { 0 });
     sinp' = sinp.push(if i == 0 { n - 1 } else { i - 1 });
   };
   tc = verify_trace_order_ranks(n, n, iota, tr.rt, zeros, iota, tr.rsrc, tr.rsv, tr.rlag);
   hp = verify_hyperplane_witness([1, 1], tr.deps, n, 0, 0, zeros);
   sp = verify_stream_plan_delta_positive(n, tr.sk, zeros, tr.sk, tr.sinp);
-  fk_z = lds.fill_ints(n + 2, 0); fk_ones = lds.fill_ints(n, 1);
+  fk_z = lds.fill_ints(n + 2, 0);
+  fk_ones = lds.fill_ints(n, 1);
   f_res = verify_farkas_cert(
-    1, [1], 2, [1, -1], [0, -1], false, [0], 0,
-    [0, 0] ++ lds.fill_ints(n, 2), [0, 1] ++ zeros, [0, 0] ++ fk_ones,
-    [0, 0] ++ fk_ones, [0, 0] ++ fk_ones, fk_z, fk_z,
+    1,
+    [1],
+    2,
+    [1, -1],
+    [0, -1],
+    false,
+    [0],
+    0,
+    [0, 0] ++ lds.fill_ints(n, 2),
+    [0, 1] ++ zeros,
+    [0, 0] ++ fk_ones,
+    [0, 0] ++ fk_ones,
+    [0, 0] ++ fk_ones,
+    fk_z,
+    fk_z,
   );
   eg = loop i {
     while i < n;
-    initial .c1: Vec(int) = [-1, -1]; initial .sl: Vec(int) = []; initial .sr: Vec(int) = [];
-    c1' = c1.push(i + 1); sl' = sl.push(i + 2); sr' = sr.push(i + 1);
+    initial .c1: Vec(int) = [-1, -1];
+    initial .sl: Vec(int) = [];
+    initial .sr: Vec(int) = [];
+    c1' = c1.push(i + 1);
+    sl' = sl.push(i + 2);
+    sr' = sr.push(i + 1);
   };
   egt = loop i {
     while i < n - 1;
-    initial .sl = eg.sl; initial .sr = eg.sr;
-    initial .sa = lds.fill_ints(n, -1); initial .sb = lds.fill_ints(n, -1);
-    sl' = sl.push(n + 1); sr' = sr.push(n - 1 - i);
-    sa' = sa.push(if i == 0 { n - 1 } else { n + i - 1 }); sb' = sb.push(n - 2 - i);
+    initial .sl = eg.sl;
+    initial .sr = eg.sr;
+    initial .sa = lds.fill_ints(n, -1);
+    initial .sb = lds.fill_ints(n, -1);
+    sl' = sl.push(n + 1);
+    sr' = sr.push(n - 1 - i);
+    sa' = sa.push(if i == 0 { n - 1 } else { n + i - 1 });
+    sb' = sb.push(n - 2 - i);
   };
   r_tail = lds.fill_ints(if n > 1 { n - 1 } else { 0 }, 9);
   eg_res = verify_egraph_cert(
-    3, 7, [0, 1] ++ lds.fill_ints(n, 2), eg.c1, [-1, -1] ++ zeros, [0, 7] ++ zeros,
-    n + 1, 1, egt.sl, egt.sr, lds.fill_ints(n, 1) ++ r_tail, egt.sa, egt.sb,
+    3,
+    7,
+    [0, 1] ++ lds.fill_ints(n, 2),
+    eg.c1,
+    [-1, -1] ++ zeros,
+    [0, 7] ++ zeros,
+    n + 1,
+    1,
+    egt.sl,
+    egt.sr,
+    lds.fill_ints(n, 1) ++ r_tail,
+    egt.sa,
+    egt.sb,
   );
-  tc.status + tc.tier1_count + tc.tier2_count + tc.tier3_count
-    + hp + sp + f_res.status + eg_res.status + eg_res.verified_steps
-};
+  tc.status
+    + tc.tier1_count
+    + tc.tier2_count
+    + tc.tier3_count
+    + hp
+    + sp
+    + f_res.status
+    + eg_res.status
+    + eg_res.verified_steps
+}

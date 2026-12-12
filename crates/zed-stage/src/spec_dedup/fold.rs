@@ -110,6 +110,8 @@ pub(crate) struct CandidateFolder<'a> {
     pub(crate) active_param_remap: Option<Vec<Option<u32>>>,
     pub(crate) suppress_callsite_rewrite: bool,
     pub(crate) active_clone_simplified: bool,
+    pub(crate) clone_intrinsic_simplified: Vec<bool>,
+    pub(crate) clone_call_edges: Vec<Vec<usize>>,
     pub(crate) unsimplified_clones: Vec<usize>,
     pub(crate) touched_remaps: Vec<NodeId>,
     pub(crate) touched_keypaths: Vec<RegionId>,
@@ -158,6 +160,8 @@ pub(crate) fn build_candidate_module(
         active_param_remap: None,
         suppress_callsite_rewrite: false,
         active_clone_simplified: false,
+        clone_intrinsic_simplified: vec![false; input.spec.specs.len()],
+        clone_call_edges: vec![Vec::new(); input.spec.specs.len()],
         unsimplified_clones: Vec::new(),
         touched_remaps: Vec::new(),
         touched_keypaths: Vec::new(),
@@ -169,6 +173,7 @@ pub(crate) fn build_candidate_module(
     folder.preregister_clone_funcs(&decl_meta, &policy.preserve_base)?;
     folder.lower_base_funcs(&policy.protected_base_fids);
     folder.lower_clone_funcs();
+    folder.finalize_unsimplified_clones();
     folder.propagate_intrinsic_and_cryptosafe_tags();
     let base_fids = &folder.base_cand_fids;
     zed_zir::copy_attached_plans_into_builder(

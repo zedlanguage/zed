@@ -932,3 +932,139 @@ main() -> int {
     }
     Ok(())
 }
+
+#[test]
+fn t08_cond_tree_batch_dead_locals_and_tuple_rhs_dedup_parity() -> TestRes {
+    let src = r#"
+mk_pair(i: int) -> (int, int) = (i + 1, i * 2);
+
+batch_cond(n: int) -> int {
+    lp = loop i {
+        initial .a, .b, .c, .d = (0, 0, 0, 0);
+        while i < n;
+        (p0, p1) = mk_pair(i);
+        if i mod 2 == 0 {
+            (a', b') = (a + p0, b + p1);
+            c' = c + 1;
+        } else {
+            d' = d + p0 + p1;
+        };
+    };
+    lp.a * 1000 + lp.b * 100 + lp.c * 10 + lp.d
+}
+
+ordered_cond_primed(n: int) -> int = loop i {
+    initial x, y = (1, 0);
+    while i < n;
+    if i mod 2 == 0 {
+        y' = x' + 1;
+        x' = x + 2;
+    };
+    x' * 100 + y'
+};
+
+per_step_private_locals(n: int) -> int = loop i {
+    initial s = 0;
+    while i < n;
+    t1 = i * 3;
+    t2 = t1 + 1;
+    s' = s + t2;
+    s' + i
+};
+
+dot_exposed_local(n: int) -> int = loop i {
+    initial s = 0;
+    while i < n;
+    priv = i * 2;
+    .last_priv = priv + 1 + s;
+    s' = s + priv;
+}.last_priv else #outOfBounds -> 0;
+
+guarded_match_cond(n: int) -> int = loop i {
+    initial a = 0;
+    while i < n;
+    hit = match i {
+        k where k mod 2 == 0 -> { a' = a + k + 1; 1 },
+        _ -> 0,
+    };
+    a' + hit
+};
+
+main() -> int = batch_cond(6) + ordered_cond_primed(4) + per_step_private_locals(4) + dot_exposed_local(4) + guarded_match_cond(5);
+"#;
+    // guarded_match_cond(5): i=0 (+1), i=2 (+3), i=4 (+5, hit=1) => 10; 10804 + 10 = 10814.
+    let _ = assert_four_way_dot("cond_tree_batch_and_dead_locals", src, "int:10814")?;
+
+    // Structural ZIR invariants on `batch_cond`:
+    // 1) Multi-target `if/else` lowers to a single batched `Gamma` (not 4).
+    // 2) Tuple-destructured `(p0, p1) = mk_pair(i)` emits exactly 1 `Apply` (not 2).
+    // 3) Private bare step-locals without barriers emit 0 `ArrayMake` for `locals_buf`.
+    let mut interner = Interner::new();
+    let (parsed, resolved, typed) =
+        check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::DOT_ASSIGN);
+    assert!(parsed.errors.is_empty() && resolved.errors.is_empty() && !typed.has_errors());
+    let elab = elaborate_unit_checked(
+        &parsed.arena,
+        &parsed.top_decls,
+        &resolved,
+        &typed,
+        &interner,
+    )?;
+    let batch_sym = interner.get("batch_cond").ok_or("missing batch_cond")?;
+    let batch_fn = elab
+        .module
+        .funcs
+        .iter_enumerated()
+        .find_map(|(_, f)| (f.name == batch_sym).then_some(f))
+        .ok_or("batch_cond ZIR fn missing")?;
+    let mut theta_body = None;
+    let mut stack = vec![batch_fn.body];
+    while let Some(rid) = stack.pop() {
+        let Some(reg) = elab.module.regions.get(rid) else {
+            continue;
+        };
+        for &nid in &reg.nodes {
+            let Some(node) = elab.module.nodes.get(nid) else {
+                continue;
+            };
+            match node.kind {
+                NodeKind::Gamma { branches } => {
+                    if let Some(brs) = elab.module.gamma_branches(branches) {
+                        stack.extend(brs.iter().copied());
+                    }
+                }
+                NodeKind::Theta { body } => {
+                    theta_body = Some(body);
+                }
+                _ => {}
+            }
+        }
+    }
+    let tb = theta_body.ok_or("batch_cond ThetaBody missing")?;
+    let mut gammas = 0usize;
+    let mut applies = 0usize;
+    let mut array_makes = 0usize;
+    if let Some(reg) = elab.module.regions.get(tb) {
+        for &nid in &reg.nodes {
+            match elab.module.nodes.get(nid).map(|n| n.kind) {
+                Some(NodeKind::Gamma { .. }) => gammas += 1,
+                Some(NodeKind::Apply { .. }) => applies += 1,
+                Some(NodeKind::Prim(PrimOp::ArrayMake)) => array_makes += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        gammas, 1,
+        "expected 1 batched Gamma in batch_cond, got {gammas}"
+    );
+    assert_eq!(
+        applies, 1,
+        "expected 1 deduped mk_pair Apply in batch_cond, got {applies}"
+    );
+    assert_eq!(
+        array_makes, 0,
+        "expected 0 ArrayMake (zero locals_buf) in batch_cond, got {array_makes}"
+    );
+    Ok(())
+}

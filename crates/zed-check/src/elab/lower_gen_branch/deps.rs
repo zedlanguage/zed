@@ -287,12 +287,12 @@ fn stmt_sub_expr(ast: &AstArena, sid: StmtId) -> Option<ExprId> {
 }
 
 fn targets_write_primed(mode: &TreeMode, targets: &[BindTarget]) -> bool {
-    let TreeMode::Primed { primed_sym, .. } = mode else {
+    let TreeMode::Primed { targets: ptargets } = mode else {
         return false;
     };
     targets
         .iter()
-        .any(|t| matches!(t, BindTarget::Name(s) if s == primed_sym))
+        .any(|t| matches!(t, BindTarget::Name(s) if ptargets.iter().any(|(ps, _)| ps == s)))
 }
 
 fn step_backward_stmt(

@@ -95,7 +95,11 @@ fn compile_workspace_jit(
     let dir = TempDirGuard::new(tag)?;
     fs::write(dir.path().join("zed.manifest"), "version = \"0.1.0\";\n")?;
     for (name, body) in files {
-        fs::write(dir.path().join(name), body)?;
+        let dst = dir.path().join(name);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dst, body)?;
     }
     let entry = dir.path().join("main.zed");
     fs::write(&entry, main_src)?;
@@ -178,6 +182,7 @@ fn r9_zedc_rebind_linear_compiler_via_libzed_pmu_scaling() -> BenchRes {
     let files = vec![
         ("ds.zed", read_compiler("ds.zed")?),
         ("hash.zed", read_compiler("hash.zed")?),
+        ("stage/mix.zed", read_compiler("stage/mix.zed")?),
         ("stage.zed", read_compiler("stage.zed")?),
     ];
     let make_main = |n: usize| {

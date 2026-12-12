@@ -104,7 +104,6 @@ pub(crate) enum Frame {
         tid: TermId,
         next_idx: usize,
         acc_bool: bool,
-        saw_absorbing: bool,
         first_atom: Option<Value>,
     },
     ParFork {

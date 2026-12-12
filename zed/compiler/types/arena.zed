@@ -1,0 +1,326 @@
+//! Self-hosted hash-consed `TypeArena`, 18-bit `CarrierMask`, and `mu`-type unfolding
+//! (`zed/compiler/types/arena.zed`).
+
+// --- 18-bit disjoint CarrierMask bit positions ---
+carrier_unit() -> int = 1;
+
+carrier_bool() -> int = 2;
+
+carrier_int() -> int = 4;
+
+carrier_rat() -> int = 8;
+
+carrier_f16() -> int = 16;
+
+carrier_bf16() -> int = 32;
+
+carrier_f32() -> int = 64;
+
+carrier_f64() -> int = 128;
+
+carrier_str() -> int = 256;
+
+carrier_bytes() -> int = 512;
+
+carrier_tuple() -> int = 1024;
+
+carrier_struct() -> int = 2048;
+
+carrier_array() -> int = 4096;
+
+carrier_map() -> int = 8192;
+
+carrier_set() -> int = 16384;
+
+carrier_fn() -> int = 32768;
+
+carrier_atom() -> int = 65536;
+
+carrier_range() -> int = 131072;
+
+carrier_all() -> int = 262143;
+
+/// Computes carrier-mask union `a | b`.
+mask_union(a: int, b: int) -> int = bitOr(a, b);
+
+/// Computes carrier-mask intersection `a & b`.
+mask_inter(a: int, b: int) -> int = bitAnd(a, b);
+
+/// Computes 18-bit carrier complement `~a`.
+mask_compl(a: int) -> int = bitXor(262143, bitAnd(a, 262143));
+
+/// Computes 18-bit carrier difference `a \ b`.
+mask_diff(a: int, b: int) -> int = bitAnd(a, bitXor(262143, bitAnd(b, 262143)));
+
+/// Returns `true` iff masks [a] and [b] share no carrier bits.
+mask_disjoint(a: int, b: int) -> bool = bitAnd(a, b) == 0;
+
+/// Returns `true` iff every bit in [a] is present in [b].
+mask_is_subset(a: int, b: int) -> bool = bitAnd(a, bitXor(262143, bitAnd(b, 262143))) == 0;
+
+// --- Hash-consed TypeArena & flat TyNode representation ---
+/// Named field entry inside a structural record [`TyNode`].
+struct RecField { name: int, ty: int }
+
+/// Hash-consed type AST node stored inside [`TypeArena`].
+struct TyNode { tag: int, a: int, b: int, fields: [RecField] }
+
+/// Flat hash-consed arena mapping structural nodes to canonical integer ids and carrier masks.
+struct TypeArena { nodes: [TyNode], masks: [int], buckets: Map(int, [int]) }
+
+/// Updated arena and interned type id returned by constructors.
+struct InternRes { arena: TypeArena, id: int }
+
+/// Builds a non-record [`TyNode`] with empty field list.
+ty_mk(tag: int, a: int, b: int) -> TyNode = TyNode(tag:, a:, b:, fields: []);
+
+ty_id_never() -> int = 0;
+
+ty_id_any() -> int = 1;
+
+arena_node(arena: TypeArena, id: int) -> TyNode = arena.nodes[id] else #outOfBounds -> ty_mk(0, 0, 0);
+
+arena_mask(arena: TypeArena, id: int) -> int = arena.masks[id] else #outOfBounds -> 0;
+
+arena_len(arena: TypeArena) -> int = arena.nodes.len;
+
+/// Creates a new [`TypeArena`] pre-seeded with `never` (`0`) and `any` (`1`).
+arena_new() -> TypeArena {
+  r0 = arena_intern_raw(TypeArena(nodes: [], masks: [], buckets: Map()), ty_mk(0, 0, 0), 0);
+  arena_intern_raw(r0.arena, ty_mk(1, 0, 0), 262143).arena
+}
+
+// --- Structural hashing & collision-free hash-consing ---
+hash_mix(h: int, v: int) -> int = bitXor(h * 1315423911 + 2654435761, v * 2246822519);
+
+hash_fields(fs: [RecField]) -> int = loop i {
+  while i < fs.len;
+  initial .h = 17;
+  f = fs[i] else #outOfBounds -> RecField(name: 0, ty: 0);
+  h' = hash_mix(hash_mix(h, f.name), f.ty);
+}.h;
+
+ty_node_hash(n: TyNode) -> int = hash_mix(
+  hash_mix(hash_mix(n.tag + 1, n.a), n.b),
+  if n.tag == 5 { hash_fields(n.fields) } else { 0 },
+);
+
+rec_fields_eq(a: [RecField], b: [RecField]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    while i < a.len;
+    initial .eq = true;
+    fa = a[i] else #outOfBounds -> RecField(name: -1, ty: -1);
+    fb = b[i] else #outOfBounds -> RecField(name: -2, ty: -2);
+    eq' = eq && fa.name == fb.name && fa.ty == fb.ty;
+  }.eq
+};
+
+ty_node_eq(x: TyNode, y: TyNode) -> bool = x.tag == y.tag
+  && x.a == y.a
+  && x.b == y.b
+  && (x.tag != 5 || rec_fields_eq(x.fields, y.fields));
+
+find_in_bucket(arena: TypeArena, bucket: [int], target: TyNode) -> int = loop i {
+  while i < bucket.len;
+  initial .found = -1;
+  cand = bucket[i] else #outOfBounds -> -1;
+  if found < 0 && cand >= 0 && ty_node_eq(arena_node(arena, cand), target) {
+    found' = cand;
+  };
+}.found;
+
+/// Interns [node] with carrier [mask] into [arena], returning its canonical deduplicated id.
+arena_intern_raw(arena: TypeArena, node: TyNode, mask: int) -> InternRes {
+  h = ty_node_hash(node);
+  empty_b: [int] = [];
+  bucket = arena.buckets[h] else #notFound -> empty_b;
+  hit = find_in_bucket(arena, bucket, node);
+  if hit >= 0 { InternRes(arena:, id: hit) } else {
+    nid = arena.nodes.len;
+    a1 = TypeArena(
+      nodes: arena.nodes.push(node),
+      masks: arena.masks.push(mask),
+      buckets: arena.buckets.set(h, bucket.push(nid)),
+    );
+    InternRes(arena: a1, id: nid)
+  }
+}
+
+// --- Canonical field sorting & hash-consed type constructors ---
+insert_field_sorted(fs: [RecField], f: RecField) -> [RecField] {
+  sim = loop i {
+    while i < fs.len;
+    initial .acc: [RecField] = [];
+    initial .inserted = false;
+    cur = fs[i] else #outOfBounds -> RecField(name: 0, ty: 0);
+    put = !inserted && f.name <= cur.name;
+    acc' = if put { if f.name == cur.name { acc.push(f) } else { acc.push(f).push(cur) } } else {
+      acc.push(cur)
+    };
+    inserted' = inserted || put;
+  };
+  if sim.inserted { sim.acc } else { sim.acc.push(f) }
+}
+
+sort_fields(fs: [RecField]) -> [RecField] = loop i {
+  while i < fs.len;
+  initial .acc: [RecField] = [];
+  acc' = insert_field_sorted(acc, fs[i] else #outOfBounds -> RecField(name: 0, ty: 0));
+}.acc;
+
+/// Interns a primitive carrier type identified by [carrier_bit].
+mk_prim(arena: TypeArena, carrier_bit: int) -> InternRes {
+  m = bitAnd(carrier_bit, 262143);
+  if m == 0 { InternRes(arena:, id: 0) } else if m == 262143 { InternRes(arena:, id: 1) } else {
+    arena_intern_raw(arena, ty_mk(2, m, 0), m)
+  }
+}
+
+/// Interns closed integer interval type `[lo..=hi]` (or `never` when `lo > hi`).
+mk_int_range(arena: TypeArena, lo: int, hi: int) -> InternRes = if lo > hi { InternRes(arena:, id: 0) } else {
+  arena_intern_raw(arena, ty_mk(3, lo, hi), 4)
+};
+
+/// Interns singleton atom type [tag_id].
+mk_atom(arena: TypeArena, tag_id: int) -> InternRes = arena_intern_raw(arena, ty_mk(4, tag_id, 0), 65536);
+
+/// Interns closed or open structural record type with canonically sorted [fields].
+mk_record(arena: TypeArena, fields: [RecField], closed: bool) -> InternRes {
+  nd = TyNode(tag: 5, a: if closed { 1 } else { 0 }, b: 0, fields: sort_fields(fields));
+  arena_intern_raw(arena, nd, 2048)
+}
+
+/// Interns covariant array type `[elem]`.
+mk_array(arena: TypeArena, elem: int) -> InternRes = arena_intern_raw(arena, ty_mk(6, elem, 0), 4096);
+
+/// Interns function arrow type `param -> ret`.
+mk_fn(arena: TypeArena, param: int, ret: int) -> InternRes = arena_intern_raw(
+  arena,
+  ty_mk(7, param, ret),
+  32768,
+);
+
+/// Interns recursive `mu`-type binder variable [var_id].
+mk_mu_var(arena: TypeArena, var_id: int) -> InternRes = arena_intern_raw(arena, ty_mk(11, var_id, 0), 262143);
+
+/// Interns semantic negation `!inner`.
+mk_not(arena: TypeArena, inner: int) -> InternRes = if inner == 0 { InternRes(arena:, id: 1) } else if inner
+  == 1 { InternRes(arena:, id: 0) } else {
+  n = arena_node(arena, inner);
+  if n.tag == 10 { InternRes(arena:, id: n.a) } else if n.tag == 2 { mk_prim(arena, mask_compl(n.a)) } else {
+    arena_intern_raw(arena, ty_mk(10, inner, 0), 262143)
+  }
+};
+
+/// Interns canonical symmetric union `a | b`.
+mk_union(arena: TypeArena, a: int, b: int) -> InternRes = if a == 0 { InternRes(arena:, id: b) } else if b
+  == 0
+  || a == b { InternRes(arena:, id: a) } else if a == 1 || b == 1 { InternRes(arena:, id: 1) } else {
+  lo = min(a, b);
+  hi = max(a, b);
+  arena_intern_raw(arena, ty_mk(8, lo, hi), bitOr(arena_mask(arena, lo), arena_mask(arena, hi)))
+};
+
+/// Interns canonical symmetric intersection `a & b` with `O(1)` carrier-disjointness short-circuit.
+mk_inter(arena: TypeArena, a: int, b: int) -> InternRes = if a == 0 || b == 0 {
+  InternRes(arena:, id: 0)
+} else if a == 1 { InternRes(arena:, id: b) } else if b == 1 || a == b { InternRes(arena:, id: a) } else {
+  m = bitAnd(arena_mask(arena, a), arena_mask(arena, b));
+  if m == 0 { InternRes(arena:, id: 0) } else { arena_intern_raw(arena, ty_mk(9, min(a, b), max(a, b)), m) }
+};
+
+/// Interns set difference `a \ b` (`a & !b`).
+mk_diff(arena: TypeArena, a: int, b: int) -> InternRes {
+  nb = mk_not(arena, b);
+  mk_inter(nb.arena, a, nb.id)
+}
+
+// --- Contractive mu-type validation & equirecursive unfolding ---
+is_mu_contractive_step(arena: TypeArena, var_id: int, tid: int, guarded: bool, fuel: int) -> bool = if fuel
+  <= 0 { false } else {
+  n = arena_node(arena, tid);
+  match n.tag {
+    11 -> n.a != var_id || guarded,
+    10 -> is_mu_contractive_step(arena, var_id, n.a, guarded, fuel - 1),
+    (8 | 9) -> is_mu_contractive_step(arena, var_id, n.a, guarded, fuel - 1)
+      && is_mu_contractive_step(arena, var_id, n.b, guarded, fuel - 1),
+    12 -> n.a == var_id || is_mu_contractive_step(arena, var_id, n.b, guarded, fuel - 1),
+    _ -> true,
+  }
+};
+
+/// Returns `true` iff every occurrence of [var_id] in [body] is guarded by a type constructor.
+is_mu_contractive(arena: TypeArena, var_id: int, body: int) -> bool {
+  g0 = arena.nodes.len == 4611686018427387903;
+  is_mu_contractive_step(arena, var_id, body, g0, arena.nodes.len * 2 + 64)
+}
+
+/// Interns a contractive recursive type `mu var_id. body`, failing closed with `#nonContractiveMu`.
+mk_mu(arena: TypeArena, var_id: int, body: int) -> InternRes | #nonContractiveMu = if !is_mu_contractive(
+  arena,
+  var_id,
+  body,
+) { #nonContractiveMu } else { arena_intern_raw(arena, ty_mk(12, var_id, body), arena_mask(arena, body)) };
+
+subst_fields(
+  arena: TypeArena,
+  fs: [RecField],
+  var_id: int,
+  repl: int,
+  idx: int,
+  acc: [RecField],
+  fuel: int,
+) -> (TypeArena, [RecField]) = if idx >= fs.len { (arena, acc) } else {
+  f = fs[idx] else #outOfBounds -> RecField(name: 0, ty: 0);
+  sr = mu_subst(arena, f.ty, var_id, repl, fuel);
+  subst_fields(sr.arena, fs, var_id, repl, idx + 1, acc.push(RecField(name: f.name, ty: sr.id)), fuel)
+};
+
+mu_subst_ctor(arena: TypeArena, n: TyNode, var_id: int, repl: int, fuel: int) -> InternRes = match n.tag {
+  5 -> {
+    z0 = if arena.nodes.len == 4611686018427387903 { 1 } else { 0 };
+    sf = subst_fields(arena, n.fields, var_id, repl, z0, [], fuel - 1);
+    mk_record(sf[0], sf[1], n.a != 0)
+  },
+  6 -> {
+    r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
+    mk_array(r0.arena, r0.id)
+  },
+  _ -> {
+    r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
+    r1 = mu_subst(r0.arena, n.b, var_id, repl, fuel - 1);
+    mk_fn(r1.arena, r0.id, r1.id)
+  },
+};
+
+mu_subst(arena: TypeArena, tid: int, var_id: int, repl: int, fuel: int) -> InternRes = if fuel <= 0 {
+  InternRes(arena:, id: tid)
+} else {
+  n = arena_node(arena, tid);
+  match n.tag {
+    (0..=4) -> InternRes(arena:, id: tid),
+    (5..=7) -> mu_subst_ctor(arena, n, var_id, repl, fuel),
+    (8 | 9) -> {
+      r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
+      r1 = mu_subst(r0.arena, n.b, var_id, repl, fuel - 1);
+      if n.tag == 8 { mk_union(r1.arena, r0.id, r1.id) } else { mk_inter(r1.arena, r0.id, r1.id) }
+    },
+    10 -> {
+      r0 = mu_subst(arena, n.a, var_id, repl, fuel - 1);
+      mk_not(r0.arena, r0.id)
+    },
+    11 -> InternRes(arena:, id: if n.a == var_id { repl } else { tid }),
+    _ -> if n.a == var_id { InternRes(arena:, id: tid) } else {
+      r0 = mu_subst(arena, n.b, var_id, repl, fuel - 1);
+      arena_intern_raw(r0.arena, ty_mk(12, n.a, r0.id), arena_mask(r0.arena, r0.id))
+    },
+  }
+};
+
+/// Unfolds one equirecursive layer of [mu_id] (`mu X. T -> T[X := mu X. T]`).
+mu_unfold(arena: TypeArena, mu_id: int) -> InternRes {
+  n = arena_node(arena, mu_id);
+  if n.tag == 12 { mu_subst(arena, n.b, n.a, mu_id, arena.nodes.len * 2 + 64) } else {
+    InternRes(arena:, id: mu_id)
+  }
+}

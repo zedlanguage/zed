@@ -111,6 +111,23 @@ impl StackGuard {
     }
 }
 
+/// Type-erased subsystem slot so [`RtContext`]'s `Drop` does not statically
+/// anchor unused optional subsystems into AOT binaries under `--gc-sections`.
+pub(crate) trait ErasedSubsystem<T> {
+    fn as_ref_val(&self) -> &T;
+    fn as_mut_val(&mut self) -> &mut T;
+}
+struct SubsystemBox<T>(T);
+impl<T> ErasedSubsystem<T> for SubsystemBox<T> {
+    fn as_ref_val(&self) -> &T {
+        &self.0
+    }
+    fn as_mut_val(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+pub(crate) type ParFoldSchedSlot = Option<Box<dyn ErasedSubsystem<(usize, HeartbeatScheduler)>>>;
+
 /// Explicit per-execution runtime context passed to C-ABI `zed_rt_*` functions.
 ///
 /// Contains the precise RC [`RtHeap`], guarded [`StackGuard`], [`LimitTracker`],
@@ -131,16 +148,16 @@ pub struct RtContext {
     pub memo: MemoScopeStack,
     cancel_token: Option<CancelToken>,
     ports: Option<Box<dyn RtPortHost>>,
-    stores: Option<Box<RtStoreTable>>,
-    policies: Option<Box<RtPolicyTable>>,
-    ffi: Option<Box<crate::ffi_runtime::FfiRuntimeState>>,
-    dbsp: Option<Box<crate::abi_dbsp_ops::DbspRegistry>>,
-    persist_stores: Option<Box<PersistStoreRegistry>>,
+    stores: Option<Box<dyn ErasedSubsystem<RtStoreTable>>>,
+    policies: Option<Box<dyn ErasedSubsystem<RtPolicyTable>>>,
+    ffi: Option<Box<dyn ErasedSubsystem<crate::ffi_runtime::FfiRuntimeState>>>,
+    dbsp: Option<Box<dyn ErasedSubsystem<crate::abi_dbsp_ops::DbspRegistry>>>,
+    persist_stores: Option<Box<dyn ErasedSubsystem<PersistStoreRegistry>>>,
     rpc_client: Option<Box<dyn crate::abi_rpc_split::RtRpcClient>>,
     rt_compile_host: Option<Box<dyn RtCompileHost>>,
     started: Instant,
     par_fold_workers: Option<u32>,
-    pub(crate) par_fold_sched: Option<(usize, HeartbeatScheduler)>,
+    pub(crate) par_fold_sched: ParFoldSchedSlot,
 }
 
 impl Default for RtContext {
@@ -232,17 +249,22 @@ impl RtContext {
     /// Returns a reusable [`HeartbeatScheduler`] configured for `workers` threads,
     /// shutting down any differently-sized cached pool cleanly (zero process globals).
     pub(crate) fn ensure_par_fold_scheduler(
-        cache: &mut Option<(usize, HeartbeatScheduler)>,
+        cache: &mut ParFoldSchedSlot,
         workers: usize,
     ) -> Result<&HeartbeatScheduler, HeartbeatError> {
-        if matches!(cache, Some((w, _)) if *w != workers) {
+        if cache
+            .as_deref()
+            .is_some_and(|s| s.as_ref_val().0 != workers)
+        {
             *cache = None;
         }
         match cache {
-            Some((_, sched)) => Ok(sched),
+            Some(slot) => Ok(&slot.as_ref_val().1),
             slot @ None => {
                 let sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1))?;
-                Ok(&slot.insert((workers, sched)).1)
+                let boxed: Box<dyn ErasedSubsystem<(usize, HeartbeatScheduler)>> =
+                    Box::new(SubsystemBox((workers, sched)));
+                Ok(&slot.insert(boxed).as_ref_val().1)
             }
         }
     }
@@ -250,20 +272,22 @@ impl RtContext {
     /// Lazily initializes and mutably borrows the per-context DBSP handle table.
     pub(crate) fn dbsp_mut(&mut self) -> &mut crate::abi_dbsp_ops::DbspRegistry {
         self.dbsp
-            .get_or_insert_with(|| Box::new(crate::abi_dbsp_ops::DbspRegistry::new()))
+            .get_or_insert_with(|| Box::new(SubsystemBox(crate::abi_dbsp_ops::DbspRegistry::new())))
+            .as_mut_val()
     }
 
     /// Borrows the per-context DBSP handle table if any DBSP handle was allocated.
     #[inline]
     #[must_use]
     pub(crate) fn dbsp_ref(&self) -> Option<&crate::abi_dbsp_ops::DbspRegistry> {
-        self.dbsp.as_deref()
+        self.dbsp.as_deref().map(ErasedSubsystem::as_ref_val)
     }
 
     /// Lazily initializes and mutably borrows the per-context persistent store registry.
     pub(crate) fn persist_stores_mut(&mut self) -> &mut PersistStoreRegistry {
         self.persist_stores
-            .get_or_insert_with(|| Box::new(PersistStoreRegistry::new()))
+            .get_or_insert_with(|| Box::new(SubsystemBox(PersistStoreRegistry::new())))
+            .as_mut_val()
     }
 
     /// Attaches a capability-gated runtime `compile(...)` host (`R7-01/rt-compile`).
@@ -344,12 +368,16 @@ impl RtContext {
 
     /// Returns a mutable reference to the lazily initialized transactional store table.
     pub fn stores_mut(&mut self) -> &mut RtStoreTable {
-        self.stores.get_or_insert_with(Box::default)
+        self.stores
+            .get_or_insert_with(|| Box::new(SubsystemBox(RtStoreTable::default())))
+            .as_mut_val()
     }
 
     /// Returns a mutable reference to the lazily initialized port resilience policy table.
     pub fn policies_mut(&mut self) -> &mut RtPolicyTable {
-        self.policies.get_or_insert_with(Box::default)
+        self.policies
+            .get_or_insert_with(|| Box::new(SubsystemBox(RtPolicyTable::default())))
+            .as_mut_val()
     }
 
     /// Detaches and returns the attached port host, if any, carrying over its elapsed
@@ -367,13 +395,16 @@ impl RtContext {
     /// Borrowed view of lazily initialized FFI runtime state, if any FFI calls ran.
     #[must_use]
     pub fn ffi(&self) -> Option<&crate::ffi_runtime::FfiRuntimeState> {
-        self.ffi.as_deref()
+        self.ffi.as_deref().map(ErasedSubsystem::as_ref_val)
     }
 
     /// Lazily initializes and returns mutable access to per-context FFI runtime state.
     pub fn ffi_mut(&mut self) -> &mut crate::ffi_runtime::FfiRuntimeState {
         self.ffi
-            .get_or_insert_with(|| Box::new(crate::ffi_runtime::FfiRuntimeState::new()))
+            .get_or_insert_with(|| {
+                Box::new(SubsystemBox(crate::ffi_runtime::FfiRuntimeState::new()))
+            })
+            .as_mut_val()
     }
 
     /// Attaches an explicit auto-split RPC client transport (loopback TCP or pipe).

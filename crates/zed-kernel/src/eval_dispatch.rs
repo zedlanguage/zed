@@ -103,7 +103,6 @@ impl EvalSession<'_, '_> {
                     tid,
                     next_idx: 1,
                     acc_bool: identity,
-                    saw_absorbing: false,
                     first_atom: None,
                 });
                 Ok(StepTarget::Eval(first))
@@ -129,7 +128,6 @@ impl EvalSession<'_, '_> {
             tid,
             next_idx,
             mut acc_bool,
-            mut saw_absorbing,
             mut first_atom,
         } = frame
         else {
@@ -145,20 +143,15 @@ impl EvalSession<'_, '_> {
                     ParBoolOp::And => acc_bool && b,
                     ParBoolOp::Or => acc_bool || b,
                 };
-                if b == absorbing {
-                    if !full_scan {
-                        return Ok(FrameResult::Next(StepTarget::Apply(Value::Bool(absorbing))));
-                    }
-                    if first_atom.is_none() {
-                        saw_absorbing = true;
-                    }
+                if !full_scan && b == absorbing {
+                    return Ok(FrameResult::Next(StepTarget::Apply(Value::Bool(absorbing))));
                 }
             }
             Value::Atom { .. } => {
                 if !full_scan {
                     return Ok(FrameResult::Next(StepTarget::Apply(val)));
                 }
-                if !saw_absorbing && first_atom.is_none() {
+                if first_atom.is_none() {
                     first_atom = Some(val);
                 }
             }
@@ -179,7 +172,6 @@ impl EvalSession<'_, '_> {
                 tid,
                 next_idx: next_idx + 1,
                 acc_bool,
-                saw_absorbing,
                 first_atom,
             });
             return Ok(FrameResult::Next(StepTarget::Eval(next_op)));

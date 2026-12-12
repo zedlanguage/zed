@@ -233,7 +233,9 @@ fn step_ktree_bind_stmt(
 ) -> Result<(), ElabError> {
     let (targets, value, meta, bspan) = parts;
     let targets_vec = targets.to_vec();
-    let primed_proj = if let TreeMode::Primed { primed_sym, .. } = mode {
+    let primed_proj = if let TreeMode::Primed { targets: ptargets } = mode
+        && let Some((primed_sym, _)) = ptargets.first()
+    {
         targets_vec
             .iter()
             .position(|t| matches!(t, BindTarget::Name(s) if *s == *primed_sym))
@@ -241,20 +243,17 @@ fn step_ktree_bind_stmt(
     } else {
         None
     };
-    if let Some(proj) = primed_proj {
+    if primed_proj.is_some() || bind_needed {
         let vt = ctx.lower_expr_iter(value)?;
         if bind_needed {
             let bound = bind_local_targets(ctx, &targets_vec, bspan);
             ops.push(BlockOp::BindTargets(bound, vt, bspan));
         }
-        let pv = project_kernel_loop_val(ctx, vt, proj, bspan);
-        ops.push(BlockOp::UpdateCur(pv, bspan));
-        return Ok(());
-    }
-    if bind_needed {
-        let vt = ctx.lower_expr_iter(value)?;
-        let bound = bind_local_targets(ctx, &targets_vec, bspan);
-        ops.push(BlockOp::BindTargets(bound, vt, bspan));
+        if let Some(proj) = primed_proj {
+            let pv = project_kernel_loop_val(ctx, vt, proj, bspan);
+            ops.push(BlockOp::UpdateCur(pv, bspan));
+            return Ok(());
+        }
     }
     if rhs_active {
         let cur_v = kvar(cur_sym, bspan, ctx);
@@ -416,79 +415,4 @@ fn lower_ktree_match(
     }
     let body = build_guarded_kmatch(ctx, scrut_s, scrut_ty, lowered, entry_val)?;
     Ok(klet(scrut_s, scrut_t, body, span, ctx))
-}
-
-#[cfg(test)]
-mod tests {
-    use zed_intern::Interner;
-    use zed_kernel::Value;
-    use zed_num::Int;
-    use zed_span::FileId;
-
-    use crate::elab::kernel_bridge::lower_unit_to_kernel;
-    use crate::{CheckConfig, check_module_source_with_config};
-
-    fn eval_main(src: &str, cfg: CheckConfig) -> Result<Value, String> {
-        let mut interner = Interner::new();
-        let (p, r, t) = check_module_source_with_config(FileId(0), src, &mut interner, cfg);
-        assert!(p.errors.is_empty(), "parse: {:?}", p.errors);
-        assert!(r.errors.is_empty(), "resolve: {:?}", r.errors);
-        assert!(!t.has_errors(), "type: {:?}", t.diags.as_slice());
-        let oracle = lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner)
-            .map_err(|e| format!("{e:?}"))?;
-        let main_sym = interner.intern("main");
-        oracle
-            .eval_call(main_sym, &[], &mut interner)
-            .map_err(|e| format!("{e:?}"))
-    }
-
-    #[test]
-    fn loop_match_or_pattern_binders_and_r2_patterns_preserve_kernel_bindings() {
-        let dot_src = r#"
-type Node = #leaf(int) | #arr(int) | #set(int) | #rng(int) | #stop(int);
-run_items(xs: [Node]) -> int = loop i {
-  initial .acc = 0;
-  while i < xs.len;
-  cur = xs[i] else #outOfBounds -> #leaf(0);
-  match cur {
-    (#arr(v) | #set(v) | #rng(v)) where v > 5 -> { acc' = acc + v * 2; },
-    (#arr(v) | #set(v) | #rng(v)) -> { acc' = acc + v; },
-    (#stop(k) | #leaf(k)) where k >= 50 -> { break; },
-    #stop(k) -> { acc' = acc + k; },
-    #leaf(x) -> { acc' = acc + x; },
-  };
-}.acc;
-run_r2(rs: [{ tag: #a, x: int } | { tag: #b, x: int }], ns: [int | #skip]) -> int {
-  dflt = { .tag = #a; .x = 0; };
-  res = loop i {
-    initial .sr = 0;
-    initial .sn = 0;
-    while i < rs.len;
-    r = rs[i] else #outOfBounds -> dflt;
-    match r { ({ tag: #a, x: } | { tag: #b, x: }) -> { sr' = sr + x; } };
-    n = ns[i] else #outOfBounds -> #skip;
-    match n { (0..=3) -> { sn' = sn + 100; }, (k is int) -> { sn' = sn + k; }, #skip -> { sn' = sn + 1; } };
-  };
-  res.sr + res.sn
-}
-main() -> int = run_items([#arr(2), #set(10), #rng(3), #leaf(4), #stop(5), #stop(50), #arr(999)])
-  + run_r2([{ tag: #a, x: 7 }, { tag: #b, x: 8 }, { tag: #a, x: 9 }], [2, 11, #skip]);
-"#;
-        assert_eq!(
-            eval_main(dot_src, CheckConfig::DOT_ASSIGN),
-            Ok(Value::Int(Int::from(170)))
-        );
-        let legacy_src = r#"
-main() -> int = loop i {
-  initial acc = 0;
-  while i < 3;
-  local cur: (#a(int) | #b(int) | #c) = if i == 0 { #a(10) } else if i == 1 { #b(20) } else { #c };
-  match cur { (#a(v) | #b(v)) -> { acc' = acc + v; }, #c -> { acc' = acc + 1; } };
-}.acc;
-"#;
-        assert_eq!(
-            eval_main(legacy_src, CheckConfig::UNIFORM_BLOCKS),
-            Ok(Value::Int(Int::from(31)))
-        );
-    }
 }

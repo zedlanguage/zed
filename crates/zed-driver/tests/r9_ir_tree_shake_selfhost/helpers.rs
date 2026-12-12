@@ -38,10 +38,19 @@ pub const COMPILER_TS_FILES: [&str; 5] = [
     "zed/compiler/tree_shake.zed",
 ];
 
-pub const BOOTSTRAP_TS_FILES: [&str; 2] = [
+pub const BOOTSTRAP_TS_FILES: [&str; 3] = [
+    "zed/bootstrap_full/compiler/tree_shake/model.zed",
     "zed/bootstrap_full/compiler/tree_shake.zed",
     "zed/bootstrap_full/compiler/tree_shake/cone_plan.zed",
 ];
+
+pub fn read_bootstrap_ts_src() -> Result<String, Box<dyn Error>> {
+    Ok(format!(
+        "{}\n\n{}",
+        read_rel("zed/bootstrap_full/compiler/tree_shake/model.zed")?,
+        read_rel("zed/bootstrap_full/compiler/tree_shake.zed")?,
+    ))
+}
 
 pub struct TempDirGuard(PathBuf);
 

@@ -336,7 +336,12 @@ impl CandidateFolder<'_> {
             if let Some(cand_fid) = self.clone_cand_fids.get(t_idx).copied().flatten()
                 && self.clone_base_arity.get(t_idx).copied() == Some(old_ins.len())
             {
-                self.active_clone_simplified = true;
+                if let Some(SpecId::Clone(caller_ci)) = self.active_caller_spec
+                    && let Some(edges) = self.clone_call_edges.get_mut(caller_ci as usize)
+                    && caller_ci as usize != t_idx
+                {
+                    edges.push(t_idx);
+                }
                 let filtered: Vec<ValueId> = self.clone_surviving_params[t_idx]
                     .iter()
                     .map(|&p| old_ins[p])

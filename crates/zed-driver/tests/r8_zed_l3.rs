@@ -79,8 +79,14 @@ fn link_l3_workspace(tag: &str, extras: &[&str], src: &str) -> Result<String, Bo
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("zed-r8-l3-{tag}-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir.join("stage"))?;
+    fs::create_dir_all(dir.join("verify"))?;
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(dir.join("stage/mix.zed"), read_l3_module("stage/mix.zed")?)?;
+    fs::write(
+        dir.join("verify/certs.zed"),
+        read_l3_module("verify/certs.zed")?,
+    )?;
     for name in extras {
         fs::write(dir.join(name), read_l3_module(name)?)?;
     }
@@ -941,7 +947,8 @@ fn r8_zed_l3_opt_emitted_cert_replayed_by_self_hosted_verify_4way() -> TestRes {
         "opt-ver",
         &["opt.zed", "verify.zed"],
         r#"import opt.{egraph_add, egraph_extract, egraph_new, egraph_saturate};
-import verify.{ver_fill, verify_egraph_cert};
+import verify.{ver_fill};
+import verify.certs.{verify_egraph_cert};
 
 main() -> (int, int, int) = {
     eg0 = egraph_new();

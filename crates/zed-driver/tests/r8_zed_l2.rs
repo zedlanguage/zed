@@ -53,6 +53,8 @@ fn dot_assign_pkg() -> PackageConfig {
 fn link_l2_source(tag: &str, src: &str) -> Result<String, Box<dyn Error>> {
     let pkg = TempWorkspace::new(tag)?;
     pkg.write("zed.manifest", "version = \"0.1.0\";\n")?;
+    pkg.write("types/arena.zed", &read_l2_module("types/arena.zed")?)?;
+    pkg.write("check/blocks.zed", &read_l2_module("check/blocks.zed")?)?;
     let entry = pkg.write("entry.zed", src)?;
     let ws = load_workspace_from_file(&entry, &dot_assign_pkg())?;
     assert!(
@@ -769,15 +771,19 @@ main() -> [int] = {{
 fn r8_zed_l2_3unit_workspace_link_jit_and_aot_parity() -> TestRes {
     let pkg = TempWorkspace::new("3unit")?;
     pkg.write("zed.manifest", "version = \"0.1.0\";\n")?;
+    pkg.write("types/arena.zed", &read_l2_module("types/arena.zed")?)?;
     pkg.write("types.zed", &read_l2_module("types.zed")?)?;
     pkg.write("resolve.zed", &read_l2_module("resolve.zed")?)?;
+    pkg.write("check/blocks.zed", &read_l2_module("check/blocks.zed")?)?;
     pkg.write("check.zed", &read_l2_module("check.zed")?)?;
     let main_path = pkg.write(
         "main.zed",
         r#"
-import types.{arena_new, carrier_int, mk_int_range, mk_prim, ty_is_subtype};
+import types.arena.{arena_new, carrier_int, mk_int_range, mk_prim};
+import types.{ty_is_subtype};
 import resolve.{cap_fs, check_grants, detect_import_cycles};
-import check.{ast_add, ast_new, check_env_new, e_add, e_int, e_var, elab_to_zir, env_bind_var, eval_zir, ty_int};
+import check.blocks.{ast_add, ast_new, e_add, e_int, e_var, ty_int};
+import check.{check_env_new, elab_to_zir, env_bind_var, eval_zir};
 
 main() -> int = {
     a0 = arena_new();

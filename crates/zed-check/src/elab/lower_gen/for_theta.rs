@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashSet;
 use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::{ExprId, ForGen};
@@ -17,11 +18,14 @@ use crate::elab::lower_expr_step::ZirLowerer;
 use crate::elab::lower_gen::finish_ops::PostThetaBareFrame;
 use crate::elab::lower_gen::loop_guards::insert_and_trim_frame_map_raw;
 use crate::elab::lower_gen_body::{LoopAdvance, LoopLowerState, LoopStage};
-use crate::elab::lower_gen_branch::{GenTreeState, TreeStep};
+use crate::elab::lower_gen_branch::{GenTreeState, TreeStep, start_gen_tree};
+use crate::elab::lower_gen_break::collect_expr_ident_syms;
 use crate::elab::lower_gen_for::{ForLowerState, ForStage};
 use crate::elab::lower_gen_for_ops::{
     ForBodyItem, classify_for_iter_fact, close_for_iter_atom_guard, strip_union_atoms,
 };
+use crate::elab::lower_gen_parse::PrimedUpdateKind;
+use crate::elab::lower_gen_plan::StepItem;
 use crate::elab::lower_gen_tree::commit_primed_val;
 
 pub(crate) fn finish_for_theta(
@@ -408,6 +412,60 @@ pub(crate) fn maybe_append_broken_post_theta_frame(
     )
 }
 
+pub(crate) fn start_cond_tree_batch(
+    ctx: &mut ZirLowerer<'_>,
+    st: &mut LoopLowerState,
+    first_upd_idx: usize,
+    root: ExprId,
+) -> Option<LoopAdvance> {
+    let first = st.parsed.primed_updates.get(first_upd_idx)?;
+    let &first_carry = st.next_gen_vals.get(first.gv_idx)?;
+    let span = first.span;
+    let mut rvalue_syms = Vec::new();
+    let mut rvalue_seen = FastHashSet::default();
+    collect_expr_ident_syms(ctx.ast, &[root], &mut rvalue_syms, &mut rvalue_seen);
+    let mut targets = vec![(
+        first.primed_sym,
+        st.gen_facts
+            .get(first.gv_idx)
+            .cloned()
+            .unwrap_or_else(EdgeFact::unknown),
+    )];
+    let mut carry_in = vec![first_carry];
+    let mut batch_idxs = vec![first_upd_idx];
+    let mut seen_gvs = vec![first.gv_idx];
+    if !rvalue_seen.contains(&first.primed_sym) {
+        while let Some(&StepItem::Primed(next_idx)) = st.pending_items.last() {
+            let Some(next_upd) = st.parsed.primed_updates.get(next_idx) else {
+                break;
+            };
+            if !matches!(next_upd.kind, PrimedUpdateKind::CondTree(r2) if r2 == root)
+                || seen_gvs.contains(&next_upd.gv_idx)
+                || rvalue_seen.contains(&next_upd.primed_sym)
+            {
+                break;
+            }
+            let Some(&next_carry) = st.next_gen_vals.get(next_upd.gv_idx) else {
+                break;
+            };
+            st.pending_items.pop();
+            seen_gvs.push(next_upd.gv_idx);
+            batch_idxs.push(next_idx);
+            carry_in.push(next_carry);
+            targets.push((
+                next_upd.primed_sym,
+                st.gen_facts
+                    .get(next_upd.gv_idx)
+                    .cloned()
+                    .unwrap_or_else(EdgeFact::unknown),
+            ));
+        }
+    }
+    let mut tree = GenTreeState::new_primed_batch(targets, carry_in, batch_idxs, span);
+    let step = start_gen_tree(ctx, &mut tree, root, &st.parsed.break_stmt_levels);
+    dispatch_primed_tree_step(ctx, st, tree, step)
+}
+
 pub(crate) fn dispatch_primed_tree_step(
     ctx: &mut ZirLowerer<'_>,
     st: &mut LoopLowerState,
@@ -425,9 +483,11 @@ pub(crate) fn dispatch_primed_tree_step(
             st.stage = LoopStage::EvalPrimedStmt;
             Some(LoopAdvance::ExecStmt(sid))
         }
-        TreeStep::Done(final_val) => {
-            if let Some(upd) = st.parsed.primed_updates.get(st.active_upd_idx) {
-                commit_primed_val(ctx, st, upd.gv_idx, upd.primed_sym, upd.span, final_val);
+        TreeStep::Done(final_vals) => {
+            for (&u_idx, final_val) in tree.batch_upd_idxs.iter().zip(final_vals) {
+                if let Some(upd) = st.parsed.primed_updates.get(u_idx) {
+                    commit_primed_val(ctx, st, upd.gv_idx, upd.primed_sym, upd.span, final_val);
+                }
             }
             None
         }

@@ -1,0 +1,300 @@
+//! Self-hosted Layer-1 byte lexer and token/AST tags (`zed/compiler/syntax/lex.zed`).
+
+import libzed.text.text as lt;
+
+// --- Token & AST tags ---
+tok_eof() -> int = 0;
+
+tok_ident() -> int = 1;
+
+tok_int() -> int = 2;
+
+tok_str() -> int = 3;
+
+tok_atom() -> int = 4;
+
+tok_kw_local() -> int = 5;
+
+tok_kw_if() -> int = 6;
+
+tok_kw_else() -> int = 7;
+
+tok_kw_struct() -> int = 8;
+
+tok_kw_type() -> int = 9;
+
+tok_lparen() -> int = 10;
+
+tok_rparen() -> int = 11;
+
+tok_lbrace() -> int = 12;
+
+tok_rbrace() -> int = 13;
+
+tok_comma() -> int = 14;
+
+tok_colon() -> int = 15;
+
+tok_semi() -> int = 16;
+
+tok_eq() -> int = 17;
+
+tok_eqeq() -> int = 18;
+
+tok_neq() -> int = 19;
+
+tok_lt() -> int = 20;
+
+tok_le() -> int = 21;
+
+tok_gt() -> int = 22;
+
+tok_ge() -> int = 23;
+
+tok_plus() -> int = 24;
+
+tok_minus() -> int = 25;
+
+tok_star() -> int = 26;
+
+tok_slash() -> int = 27;
+
+tok_arrow() -> int = 28;
+
+tok_and() -> int = 29;
+
+tok_or() -> int = 30;
+
+tok_bang() -> int = 31;
+
+tok_error() -> int = 99;
+
+ast_int() -> int = 1;
+
+ast_ident() -> int = 2;
+
+ast_atom() -> int = 3;
+
+ast_str() -> int = 4;
+
+ast_unary() -> int = 5;
+
+ast_binary() -> int = 6;
+
+ast_call() -> int = 7;
+
+ast_if() -> int = 8;
+
+ast_block() -> int = 9;
+
+ast_local() -> int = 10;
+
+ast_fn_decl() -> int = 11;
+
+ast_bind_decl() -> int = 12;
+
+ast_module() -> int = 13;
+
+ast_error() -> int = 99;
+
+/// Lexed source token with byte span `[start, end_pos)` and decoded integer/length payload.
+struct Token { kind: int, start: int, end_pos: int, val: int }
+
+/// Output of [`lex_bytes`]: flat token stream plus lexer error count.
+struct LexResult { tokens: [Token], error_count: int }
+
+/// Flat-arena AST node storing kind [tag], operator/payload [op], children `(a, b, c)`, and byte span.
+struct AstNode { tag: int, op: int, a: int, b: int, c: int, start: int, end_pos: int }
+
+/// Flat-arena AST returned by [`parse_bytes`].
+struct AstArena { nodes: [AstNode], items: [int], root: int, error_count: int }
+
+/// Parser cursor pairing [arena], current token index [pos], and last emitted node id [out_id].
+struct ParseState { arena: AstArena, pos: int, out_id: int }
+
+/// Comment scanner result tracking updated position and unclosed block-comment status.
+struct CommentScan { pos: int, unclosed: bool }
+
+/// Decimal integer scanner result.
+struct IntScan { pos: int, val: int }
+
+/// String literal scanner result.
+struct StrScan { pos: int, closed: bool }
+
+/// Single/two-character operator lexer result.
+struct OpLex { tok: Token, next_pos: int }
+
+/// Result of appending one [`AstNode`] to an [`AstArena`].
+struct ArenaPush { arena: AstArena, id: int }
+
+/// Pratt left and right binding powers for an infix operator.
+struct BpPair { lbp: int, rbp: int }
+
+/// Result of parsing a list of argument/parameter/declaration node ids.
+struct ListParse { st: ParseState, items: [int] }
+
+/// Result of parsing block statements and optional tail expression.
+struct BlockParse { st: ParseState, stmts: [int], tail: int }
+
+// --- Byte classification & comment/token scanners ---
+/// Returns byte at [pos] in [src], or `-1` when out of bounds.
+byte_at(src: Bytes, pos: int) -> int = if pos < 0 || pos >= src.len { -1 } else {
+  src.get(pos) else #outOfBounds -> -1
+};
+
+is_space(b: int) -> bool = lt.is_ascii_space(b);
+
+is_digit(b: int) -> bool = lt.is_ascii_digit(b);
+
+is_ident_start(b: int) -> bool = lt.is_ascii_ident_start(b);
+
+is_ident_cont(b: int) -> bool = lt.is_ascii_ident_continue(b);
+
+/// Advances past a `//` line comment to the byte after `\n` (or [n]).
+skip_line_comment(src: Bytes, pos: int, n: int) -> int = if pos >= n { pos } else if byte_at(src, pos) == 10 {
+  pos + 1
+} else { skip_line_comment(src, pos + 1, n) };
+
+/// Advances past a nested `/* ... */` block comment tracking nesting [depth].
+skip_block_comment(src: Bytes, pos: int, n: int, depth: int) -> CommentScan = if depth <= 0 {
+  CommentScan(pos:, unclosed: false)
+} else if pos >= n { CommentScan(pos:, unclosed: true) } else {
+  b0 = byte_at(src, pos);
+  b1 = byte_at(src, pos + 1);
+  if b0 == 47 && b1 == 42 { skip_block_comment(src, pos + 2, n, depth + 1) } else if b0 == 42 && b1 == 47 {
+    skip_block_comment(src, pos + 2, n, depth - 1)
+  } else { skip_block_comment(src, pos + 1, n, depth) }
+};
+
+/// Skips contiguous ASCII whitespace and line/block comments starting at [pos].
+skip_ws_and_comments(src: Bytes, pos: int, n: int, unclosed: bool) -> CommentScan = if pos >= n {
+  CommentScan(pos:, unclosed:)
+} else {
+  b0 = byte_at(src, pos);
+  if is_space(b0) { skip_ws_and_comments(src, pos + 1, n, unclosed) } else if b0 == 47
+    && byte_at(src, pos + 1) == 47 {
+    skip_ws_and_comments(src, skip_line_comment(src, pos + 2, n), n, unclosed)
+  } else if b0 == 47 && byte_at(src, pos + 1) == 42 {
+    cs = skip_block_comment(src, pos + 2, n, 1);
+    skip_ws_and_comments(src, cs.pos, n, unclosed || cs.unclosed)
+  } else { CommentScan(pos:, unclosed:) }
+};
+
+/// Scans a base-10 integer literal (allowing `_` separators) from [pos].
+scan_int(src: Bytes, pos: int, n: int, acc: int) -> IntScan = if pos >= n { IntScan(pos:, val: acc) } else {
+  b = byte_at(src, pos);
+  if is_digit(b) { scan_int(src, pos + 1, n, acc * 10 + (b - 48)) } else if b == 95 {
+    scan_int(src, pos + 1, n, acc)
+  } else { IntScan(pos:, val: acc) }
+};
+
+/// Returns the end byte offset of an identifier starting before [pos].
+scan_ident_end(src: Bytes, pos: int, n: int) -> int = if pos < n && is_ident_cont(byte_at(src, pos)) {
+  scan_ident_end(src, pos + 1, n)
+} else { pos };
+
+/// Scans to the closing `"` of a string literal, respecting backslash escapes.
+scan_str_end(src: Bytes, pos: int, n: int) -> StrScan = if pos >= n { StrScan(pos:, closed: false) } else {
+  b = byte_at(src, pos);
+  if b == 34 { StrScan(pos: pos + 1, closed: true) } else if b == 92 && pos + 1 < n {
+    scan_str_end(src, pos + 2, n)
+  } else { scan_str_end(src, pos + 1, n) }
+};
+
+/// Classifies identifier slice `[s, e)` into a reserved keyword token tag or `tok_ident()`.
+classify_ident_kind(src: Bytes, s: int, e: int) -> int {
+  slen = e - s;
+  b0 = byte_at(src, s);
+  b1 = byte_at(src, s + 1);
+  b2 = byte_at(src, s + 2);
+  b3 = byte_at(src, s + 3);
+  if slen == 2 && b0 == 105 && b1 == 102 { tok_kw_if() } else if slen == 4
+    && b0 == 101
+    && b1 == 108
+    && b2 == 115
+    && b3 == 101 { tok_kw_else() } else if slen == 4 && b0 == 116 && b1 == 121 && b2 == 112 && b3 == 101 {
+    tok_kw_type()
+  } else if slen == 5 && b0 == 108 && b1 == 111 && b2 == 99 && b3 == 97 && byte_at(src, s + 4) == 108 {
+    tok_kw_local()
+  } else if slen == 6
+    && b0 == 115
+    && b1 == 116
+    && b2 == 114
+    && b3 == 117
+    && byte_at(src, s + 4) == 99
+    && byte_at(src, s + 5) == 116 { tok_kw_struct() } else { tok_ident() }
+}
+
+/// Lexes a 1- or 2-byte operator or punctuation token starting at [start].
+lex_single_op(b0: int, b1: int, start: int) -> OpLex {
+  two = if b0 == 61 && b1 == 61 { tok_eqeq() } else if b0 == 33 && b1 == 61 { tok_neq() } else if b0 == 60
+    && b1 == 61 { tok_le() } else if b0 == 62 && b1 == 61 { tok_ge() } else if b0 == 45 && b1 == 62 {
+    tok_arrow()
+  } else if b0 == 38 && b1 == 38 { tok_and() } else if b0 == 124 && b1 == 124 { tok_or() } else { -1 };
+  if two >= 0 { OpLex(tok: Token(kind: two, start:, end_pos: start + 2, val: 0), next_pos: start + 2) } else {
+    kind = match b0 {
+      40 -> tok_lparen(),
+      41 -> tok_rparen(),
+      123 -> tok_lbrace(),
+      125 -> tok_rbrace(),
+      44 -> tok_comma(),
+      58 -> tok_colon(),
+      59 -> tok_semi(),
+      61 -> tok_eq(),
+      60 -> tok_lt(),
+      62 -> tok_gt(),
+      43 -> tok_plus(),
+      45 -> tok_minus(),
+      42 -> tok_star(),
+      47 -> tok_slash(),
+      33 -> tok_bang(),
+      _ -> tok_error(),
+    };
+    OpLex(tok: Token(kind:, start:, end_pos: start + 1, val: b0), next_pos: start + 1)
+  }
+}
+
+/// Tail-recursive `O(N)` byte lexer loop producing tokens and error count.
+lex_loop(src: Bytes, pos: int, n: int, toks: [Token], errs: int) -> LexResult {
+  ws = skip_ws_and_comments(src, pos, n, false);
+  p = ws.pos;
+  errs0 = if ws.unclosed { errs + 1 } else { errs };
+  if p >= n {
+    LexResult(tokens: toks.push(Token(kind: tok_eof(), start: n, end_pos: n, val: 0)), error_count: errs0)
+  } else {
+    b0 = byte_at(src, p);
+    if is_digit(b0) {
+      res = scan_int(src, p, n, 0);
+      tk = Token(kind: tok_int(), start: p, end_pos: res.pos, val: res.val);
+      lex_loop(src, res.pos, n, toks.push(tk), errs0)
+    } else if is_ident_start(b0) {
+      ep = scan_ident_end(src, p + 1, n);
+      tk = Token(kind: classify_ident_kind(src, p, ep), start: p, end_pos: ep, val: ep - p);
+      lex_loop(src, ep, n, toks.push(tk), errs0)
+    } else if b0 == 35 {
+      if is_ident_start(byte_at(src, p + 1)) {
+        ep = scan_ident_end(src, p + 2, n);
+        tk = Token(kind: tok_atom(), start: p, end_pos: ep, val: ep - p);
+        lex_loop(src, ep, n, toks.push(tk), errs0)
+      } else {
+        tk = Token(kind: tok_error(), start: p, end_pos: p + 1, val: 35);
+        lex_loop(src, p + 1, n, toks.push(tk), errs0 + 1)
+      }
+    } else if b0 == 34 {
+      sr = scan_str_end(src, p + 1, n);
+      k = if sr.closed { tok_str() } else { tok_error() };
+      tk = Token(kind: k, start: p, end_pos: sr.pos, val: sr.pos - p);
+      lex_loop(src, sr.pos, n, toks.push(tk), if sr.closed { errs0 } else { errs0 + 1 })
+    } else {
+      op_res = lex_single_op(b0, byte_at(src, p + 1), p);
+      ne = if op_res.tok.kind == tok_error() { errs0 + 1 } else { errs0 };
+      lex_loop(src, op_res.next_pos, n, toks.push(op_res.tok), ne)
+    }
+  }
+}
+
+/// Lexes [src] into a flat [`LexResult`] terminated by `tok_eof()`.
+lex_bytes(src: Bytes) -> LexResult {
+  empty: [Token] = [];
+  lex_loop(src, 0, src.len, empty, 0)
+}

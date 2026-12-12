@@ -500,12 +500,14 @@ fn r9_zedc_rebind_4way_parity_rebound_compiler_and_libzed_vfs_archive() -> TestR
         "hash.zed",
         "diag.zed",
         "resolve.zed",
+        "stage/mix.zed",
         "stage.zed",
     ] {
-        fs::write(
-            ws_dir.path().join(name),
-            read_rel(&format!("zed/compiler/{name}"))?,
-        )?;
+        let dst = ws_dir.path().join(name);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dst, read_rel(&format!("zed/compiler/{name}"))?)?;
     }
     let entry = ws_dir.path().join("main.zed");
     fs::write(

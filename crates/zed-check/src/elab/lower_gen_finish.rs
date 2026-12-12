@@ -482,7 +482,7 @@ fn build_zir_loop_non_record_value(
             site: BareEvalSite::PerStepInStep | BareEvalSite::PerStepStateOnly,
             ..
         } => {
-            let slot = st.local_facts.len();
+            let slot = st.bare_slot?;
             let fact = if is_outer_result && !st.any_guard_fallible {
                 st.out_fact.clone()
             } else {

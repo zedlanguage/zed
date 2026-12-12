@@ -53,62 +53,75 @@ use zir_bridge::{build_rich_zir, enc_act, enc_reason, enc_stratum, serialize_zir
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-const MODULES: [(&str, &str, bool); 12] = [
+const MODULES: [(&str, &str, &[&str]); 14] = [
     (
         "format_doc",
         "zed/bootstrap_full/compiler/format/doc.zed",
-        true,
+        &[],
     ),
     (
         "format_prec",
         "zed/bootstrap_full/compiler/format/prec.zed",
-        true,
+        &[],
     ),
     (
         "format_canon",
         "zed/bootstrap_full/compiler/format.zed",
-        true,
+        &[],
+    ),
+    (
+        "reactive_lattice_model",
+        "zed/bootstrap_full/compiler/reactive/lattice/model.zed",
+        &[],
     ),
     (
         "reactive_lattice",
         "zed/bootstrap_full/compiler/reactive/lattice.zed",
-        true,
+        &["zed/bootstrap_full/compiler/reactive/lattice/model.zed"],
     ),
     (
         "reactive_plan",
         "zed/bootstrap_full/compiler/reactive.zed",
-        true,
+        &[],
     ),
-    ("hoist_pass", "zed/bootstrap_full/compiler/hoist.zed", true),
+    ("hoist_pass", "zed/bootstrap_full/compiler/hoist.zed", &[]),
     (
         "reactive_dag_memo",
         "zed/bootstrap_full/rt/reactive_dag/memo.zed",
-        true,
+        &[],
+    ),
+    (
+        "reactive_dag_topo",
+        "zed/bootstrap_full/rt/reactive_dag/topo.zed",
+        &["zed/bootstrap_full/rt/reactive_dag/memo.zed"],
     ),
     (
         "reactive_dag",
         "zed/bootstrap_full/rt/reactive_dag.zed",
-        false,
+        &[
+            "zed/bootstrap_full/rt/reactive_dag/memo.zed",
+            "zed/bootstrap_full/rt/reactive_dag/topo.zed",
+        ],
     ),
     (
         "retained_handle_table",
         "zed/bootstrap_full/rt/retained_port/handle_table.zed",
-        true,
+        &[],
     ),
     (
         "retained_planner",
         "zed/bootstrap_full/rt/retained_port/planner.zed",
-        true,
+        &[],
     ),
     (
         "retained_pool",
         "zed/bootstrap_full/rt/retained_port/pool.zed",
-        true,
+        &[],
     ),
     (
         "retained_port",
         "zed/bootstrap_full/rt/retained_port.zed",
-        true,
+        &[],
     ),
 ];
 
@@ -314,11 +327,10 @@ fn verify_four_way_and_elf(tag: &str, src: &str) -> TestRes {
 #[test]
 fn all_eleven_modules_parse_format_check_compose_and_4way_elf_parity() -> TestRes {
     let mut merged = String::new();
-    let memo_src = strip_main(&read_zed("zed/bootstrap_full/rt/reactive_dag/memo.zed")?);
-    for (tag, rel, standalone) in MODULES {
+    for (tag, rel, deps) in MODULES {
         let src = read_zed(rel)?;
         assert!(src.lines().count() <= 500, "[{rel}] > 500 LOC");
-        if standalone {
+        if deps.is_empty() {
             verify_four_way_and_elf(tag, &src)?;
         } else {
             let mut interner = Interner::new();
@@ -330,7 +342,13 @@ fn all_eleven_modules_parse_format_check_compose_and_4way_elf_parity() -> TestRe
                 f1.formatted,
                 format_source_with_mode(tag, &f1.formatted, SyntaxMode::DotAssign)?.formatted
             );
-            verify_four_way_and_elf(tag, &format!("{memo_src}\n{src}"))?;
+            let mut composed = String::new();
+            for dep in deps {
+                composed.push_str(&strip_main(&read_zed(dep)?));
+                composed.push('\n');
+            }
+            composed.push_str(&src);
+            verify_four_way_and_elf(tag, &composed)?;
         }
         merged.push_str(&strip_main(&src));
         merged.push('\n');
@@ -572,8 +590,9 @@ fn live_rust_vs_zed_reactive_dag_runtime_parity() -> TestRes {
     let (rust_seq, rust_euc) = rust_reactive_dag_trace()?;
     let rust_edges = rust_rdag_edge_parity()?;
     let zed_src = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         strip_main(&read_zed("zed/bootstrap_full/rt/reactive_dag/memo.zed")?),
+        strip_main(&read_zed("zed/bootstrap_full/rt/reactive_dag/topo.zed")?),
         strip_main(&read_zed("zed/bootstrap_full/rt/reactive_dag.zed")?),
         r#"test_waves() -> Vec(int) = {
   sp = RdagSpec(n_len: 10, node_id: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], stratum: [0, 0, 0, 1, 1, 2, 2, 2, 2, 2], action: [0, 0, 0, 2, 2, 4, 1, 4, 3, 4], max_entries: [0, 0, 0, 0, 0, 0, 0, 0, 16, 0], op: [0, 0, 7, 3, 5, 3, 4, 5, 22, 21], imm: [10, 5, 0, 0, 0, 1, 0, 0, 500, 0], lut_s: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], lut_l: [0, 0, 0, 0, 0, 0, 4, 0, 0, 0], lut_data: [100, 200, 300, 900], in_s: [0, 0, 0, 2, 2, 4, 4, 5, 7, 8], in_l: [0, 0, 2, 0, 2, 0, 1, 2, 1, 3], inputs: [0, 1, 3, 2, 5, 4, 6, 7, 8, 2, 0], is_untrusted: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], is_secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], outputs: [7, 9], memo_budget_bytes: 4194304, max_untrusted_entries: 1024, entry_overhead_bytes: 80);

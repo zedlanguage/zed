@@ -1,0 +1,246 @@
+//! Self-hosted type bitmasks, 4-form block checker, atom bubbling, and AST helpers
+//! (`zed/compiler/check/blocks.zed`).
+
+// Bitmasks: `ty_never=0`, `unit=1`, `bool=2`, `int=4`, `str=8`, `rec=16`, `all_vals=31`; failure atoms:
+// `div_by_zero=256`, `not_found=512`, `out_of_bounds=1024`, `invalid=2048`, `err=4096`.
+ty_never() -> int = 0;
+
+ty_unit() -> int = 1;
+
+ty_bool() -> int = 2;
+
+ty_int() -> int = 4;
+
+ty_str() -> int = 8;
+
+ty_rec() -> int = 16;
+
+ty_all_vals() -> int = 31;
+
+atom_div_by_zero() -> int = 256;
+
+atom_not_found() -> int = 512;
+
+atom_out_of_bounds() -> int = 1024;
+
+atom_invalid() -> int = 2048;
+
+atom_err() -> int = 4096;
+
+ty_all_atoms() -> int = 7936;
+
+ty_all() -> int = 7967;
+
+/// Projects value-type bits from bitmask [m].
+ty_val_part(m: int) -> int = bitAnd(m, 31);
+
+/// Projects failure-atom bits from bitmask [m].
+ty_atom_part(m: int) -> int = bitAnd(m, 7936);
+
+/// Computes set-theoretic union `a | b`.
+ty_join(a: int, b: int) -> int = bitOr(a, b);
+
+/// Computes set-theoretic intersection `a & b`.
+ty_meet(a: int, b: int) -> int = bitAnd(a, b);
+
+/// Strips bits in [remove] from type bitmask [m].
+ty_strip(m: int, remove: int) -> int = bitAnd(m, bitXor(7967, bitAnd(remove, 7967)));
+
+/// Returns `true` iff [sub] is a semantic subtype of [sup].
+ty_is_sub(sub: int, sup: int) -> bool = bitAnd(sub, bitXor(7967, bitAnd(sup, 7967))) == 0;
+
+// --- Uniform 4-Form Block Checker (R6-00) ---
+/// Statement node inside a block (`1=local, 2=exposed, 3=effect, 4=pure_discard`).
+struct BlockStmt { kind: int, sym: int, expr: int }
+
+bs_local(sym: int, expr: int) -> BlockStmt = BlockStmt(kind: 1, sym:, expr:);
+
+bs_exposed(sym: int, expr: int) -> BlockStmt = BlockStmt(kind: 2, sym:, expr:);
+
+bs_effect(expr: int) -> BlockStmt = BlockStmt(kind: 3, sym: 0, expr:);
+
+bs_pure_discard(expr: int) -> BlockStmt = BlockStmt(kind: 4, sym: 0, expr:);
+
+/// Classified block shape under Zed's uniform 4-form block rules.
+type BlockForm = #form0_effect
+  | #form1_value
+  | #form2_record([int])
+  | #err_empty_block
+  | #err_mixed_exposed_tail;
+
+/// Result of checking branch shape agreement across `if`/`match` arms.
+type BranchShapeRes = #form3_ok | #err_branch_shape_mismatch;
+
+/// Inserts [v] into sorted deduplicated integer vector [xs].
+insert_sorted_int(xs: [int], v: int) -> [int] {
+  sim = loop i {
+    while i < xs.len;
+    initial .out: [int] = [];
+    initial .placed = false;
+    cur = xs[i] else #outOfBounds -> 0;
+    put = !placed && v <= cur;
+    out' = if put { if v == cur { out.push(v) } else { out.push(v).push(cur) } } else { out.push(cur) };
+    placed' = placed || put;
+  };
+  if sim.placed { sim.out } else { sim.out.push(v) }
+}
+
+/// Returns `true` iff integer arrays [a] and [b] have equal length and elements.
+int_arrays_eq(a: [int], b: [int]) -> bool = a.len == b.len
+  && loop i {
+    while i < a.len;
+    initial .eq = true;
+    eq' = eq && (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+  }.eq;
+
+/// Classifies [stmts] and [has_tail] into a [`BlockForm`] verdict.
+check_block_form(stmts: [BlockStmt], has_tail: bool) -> BlockForm {
+  sim = loop i {
+    while i < stmts.len;
+    initial .exposed: [int] = [];
+    initial .has_effect = false;
+    st = stmts[i] else #outOfBounds -> BlockStmt(kind: 4, sym: 0, expr: 0);
+    if st.kind == 2 {
+      exposed' = insert_sorted_int(exposed, st.sym);
+    };
+    if st.kind == 3 {
+      has_effect' = true;
+    };
+  };
+  if has_tail {
+    if sim.exposed.len > 0 { #err_mixed_exposed_tail } else { #form1_value }
+  } else if sim.exposed.len > 0 { #form2_record(sim.exposed) } else if sim.has_effect { #form0_effect } else {
+    #err_empty_block
+  }
+}
+
+/// Maps [`BlockForm`] [f] to its closed tag (`0=effect, 1=value, 2=record, -1=err`) without wildcards.
+local bf_tag(f: BlockForm) -> int = match f {
+  #form0_effect -> 0,
+  #form1_value -> 1,
+  #form2_record(_) -> 2,
+  (#err_empty_block | #err_mixed_exposed_tail) -> -1,
+};
+
+/// Verifies that branch forms [a] and [b] share the same shape and exact sorted exposed field set.
+check_branch_shape_agreement(a: BlockForm, b: BlockForm) -> BranchShapeRes = match a {
+  #form2_record(fa) -> match b {
+    #form2_record(fb) -> if int_arrays_eq(fa, fb) { #form3_ok } else { #err_branch_shape_mismatch },
+    (#form0_effect | #form1_value | #err_empty_block | #err_mixed_exposed_tail) -> #err_branch_shape_mismatch,
+  },
+  (#form0_effect | #form1_value) -> if bf_tag(a) == bf_tag(b) { #form3_ok } else {
+    #err_branch_shape_mismatch
+  },
+  (#err_empty_block | #err_mixed_exposed_tail) -> #err_branch_shape_mismatch,
+};
+
+// --- Failure-Atom Bubbling & Match Exhaustiveness ---
+
+/// Result of binary operator atom-bubbling type check.
+type BubbleRes = #bubbled(int) | #opTypeErr((int, int));
+
+/// Result of match exhaustiveness checking.
+type ExhaustRes = #exhaustive | #nonExhaustive(int);
+
+/// Bubbles failure atoms from [lhs] and [rhs] while validating value bits against [expect_val].
+bubble_binary_atoms(lhs: int, rhs: int, expect_val: int, out_val: int, extra_atoms: int) -> BubbleRes {
+  lv = bitAnd(lhs, 31);
+  rv = bitAnd(rhs, 31);
+  ex_c = bitXor(7967, bitAnd(expect_val, 7967));
+  if lv != 0 && bitAnd(lv, ex_c) != 0 { #opTypeErr((lv, expect_val)) } else if rv != 0
+    && bitAnd(rv, ex_c) != 0 { #opTypeErr((rv, expect_val)) } else {
+    atoms = bitOr(bitAnd(lhs, 7936), bitAnd(rhs, 7936));
+    if lv == 0 || rv == 0 { #bubbled(atoms) } else { #bubbled(bitOr(out_val, bitOr(atoms, extra_atoms))) }
+  }
+}
+
+/// Verifies that [handled_mask] (or [has_wild]) exhaustively covers every variant in [scrut_ty].
+check_exhaustiveness(scrut_ty: int, handled_mask: int, has_wild: bool) -> ExhaustRes = if has_wild {
+  #exhaustive
+} else {
+  missing = bitAnd(scrut_ty, bitXor(7967, bitAnd(handled_mask, 7967)));
+  if missing == 0 { #exhaustive } else { #nonExhaustive(missing) }
+};
+
+// --- Flat AST Arena & Versioned Collision-Free Checking Environment ---
+
+/// Single `match` arm pairing a pattern bitmask with body expression index.
+struct MatchArm { pat_mask: int, body: int }
+
+/// Flat AST node stored inside [`AstArena`].
+struct AstNode { tag: int, a: int, b: int, c: int, arms: [MatchArm], stmts: [BlockStmt] }
+
+/// Flat-vector AST arena for the self-hosted checker.
+struct AstArena { nodes: [AstNode] }
+
+/// Updated arena and allocated node index returned by [`ast_add`].
+struct AstAddRes { ast: AstArena, id: int }
+
+ast_node(tag: int, a: int, b: int, c: int) -> AstNode = AstNode(tag:, a:, b:, c:, arms: [], stmts: []);
+
+e_int(n: int) -> AstNode = ast_node(1, n, 0, 0);
+
+e_bool(v: bool) -> AstNode = ast_node(2, if v { 1 } else { 0 }, 0, 0);
+
+e_atom(t: int) -> AstNode = ast_node(3, t, 0, 0);
+
+e_var(sym: int) -> AstNode = ast_node(4, sym, 0, 0);
+
+e_proj(rec_sym: int, field_id: int) -> AstNode = ast_node(5, rec_sym, field_id, 0);
+
+e_add(l: int, r: int) -> AstNode = ast_node(6, l, r, 0);
+
+e_div(l: int, r: int) -> AstNode = ast_node(7, l, r, 0);
+
+e_eq(l: int, r: int) -> AstNode = ast_node(8, l, r, 0);
+
+e_is(target: int, mask: int) -> AstNode = ast_node(9, target, mask, 0);
+
+e_not(inner: int) -> AstNode = ast_node(10, inner, 0, 0);
+
+e_and(l: int, r: int) -> AstNode = ast_node(11, l, r, 0);
+
+e_if(cond: int, thn: int, els: int) -> AstNode = ast_node(12, cond, thn, els);
+
+e_else(expr: int, mask: int, fallback: int) -> AstNode = ast_node(13, expr, mask, fallback);
+
+e_match(scrut: int, arms: [MatchArm], has_wild: bool) -> AstNode = AstNode(
+  tag: 14,
+  a: scrut,
+  b: if has_wild { 1 } else { 0 },
+  c: 0,
+  arms:,
+  stmts: [],
+);
+
+e_block(stmts: [BlockStmt], tail: int, has_tail: bool) -> AstNode = AstNode(
+  tag: 15,
+  a: tail,
+  b: if has_tail { 1 } else { 0 },
+  c: 0,
+  arms: [],
+  stmts:,
+);
+
+/// Creates an empty [`AstArena`].
+ast_new() -> AstArena = AstArena(nodes: []);
+
+/// Appends [node] to [ast] and returns the updated arena and new node id.
+ast_add(ast: AstArena, node: AstNode) -> AstAddRes = AstAddRes(
+  ast: AstArena(nodes: ast.nodes.push(node)),
+  id: ast.nodes.len,
+);
+
+/// Fetches node [id] from [ast], returning a sentinel tag-0 node on `#outOfBounds`.
+ast_get(ast: AstArena, id: int) -> AstNode = ast.nodes[id] else #outOfBounds -> ast_node(0, 0, 0, 0);
+
+/// Zigzag-encodes signed integer [x] to a non-negative integer.
+zz_nat(x: int) -> int = bin_zigzag_encode(x);
+
+/// Cantor-pairs signed integers [a] and [b] into a collision-free non-negative key.
+pair_key(a: int, b: int) -> int {
+  x = bin_zigzag_encode(a);
+  y = bin_zigzag_encode(b);
+  s = x + y;
+  shr(s * (s + 1), 1) + y
+}

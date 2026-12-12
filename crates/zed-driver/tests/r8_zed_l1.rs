@@ -69,8 +69,12 @@ fn link_l1_source(
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("zed-r8-l1-{tag}-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir.join("syntax"))?;
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(
+        dir.join("syntax/lex.zed"),
+        read_l1_module("syntax/lex.zed")?,
+    )?;
     let entry = dir.join("entry.zed");
     fs::write(&entry, format!("{module_src}\n\n{driver_main}\n"))?;
     let pkg = PackageConfig {

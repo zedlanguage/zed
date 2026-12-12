@@ -39,6 +39,10 @@ pub(crate) fn new_loop_lower_state(
     let skipped_atom = ctx.interner.get("skippedByBreak").unwrap_or(SymId(0));
     let oob_atom = ctx.interner.get("outOfBounds").unwrap_or(SymId(0));
     let (gen_var_idx, step_local_idx) = index_loop_names(&plan);
+    let has_barriers = !plan.checkpoints.checkpoints.is_empty();
+    let sl_len = plan.step_locals.len();
+    let need_local_slots = has_barriers || plan.step_locals.iter().any(|sl| !sl.local);
+    let sl_buf_len = if need_local_slots { sl_len } else { 0 };
     let (bare_fact, bare_slot) = match body_mode {
         LoopBodyMode::BareExpr { expr, site } => (
             ctx.expr_fact(expr),
@@ -46,22 +50,22 @@ pub(crate) fn new_loop_lower_state(
                 site,
                 BareEvalSite::PerStepInStep | BareEvalSite::PerStepStateOnly
             )
-            .then_some(plan.step_locals.len()),
+            .then_some(sl_buf_len),
         ),
         LoopBodyMode::Record | LoopBodyMode::Empty => (EdgeFact::typed(ZirType::Unit), None),
     };
-    let sl_len = plan.step_locals.len();
     let any_primed_in_cp = plan
         .checkpoints
         .checkpoints
         .iter()
         .any(|cp| cp.new_bindings.iter().any(|&b| (b as usize) >= sl_len));
-    let primed_buf_base = any_primed_in_cp.then_some(sl_len + usize::from(bare_slot.is_some()));
+    let primed_buf_base = any_primed_in_cp.then_some(sl_buf_len + usize::from(bare_slot.is_some()));
     let (gen_facts, local_facts, gen_state_fact, locals_state_fact) = build_loop_state_facts(
         ctx,
         &plan,
         skipped_atom,
         oob_atom,
+        need_local_slots,
         bare_slot.map(|_| &bare_fact),
         primed_buf_base.is_some(),
     );
@@ -84,7 +88,6 @@ pub(crate) fn new_loop_lower_state(
     );
     let carried_facts = with_port_facts(&carried_base, &parsed.port_syms);
     let theta_res_facts = with_port_facts(&theta_base, &parsed.port_syms);
-    let has_barriers = !plan.checkpoints.checkpoints.is_empty();
     let any_guard_fallible = parsed
         .while_conds
         .iter()
@@ -210,6 +213,7 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
         cur_hist_state: ValueId(0),
         computed_locals: vec![false; sl_len],
         computed_primed: vec![false; gv_len],
+        shared_rhs_cache: FastHashMap::default(),
         old_gen_vals: Vec::new(),
         next_gen_vals: Vec::new(),
         next_gen_state: ValueId(0),
@@ -221,7 +225,6 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
         next_while_gamma: None,
         pending_items: Vec::new(),
         in_level: None,
-        active_upd_idx: 0,
         level_breaks: Vec::new(),
         level_break_idx: 0,
         level_break_vals: Vec::new(),

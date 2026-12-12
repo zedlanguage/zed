@@ -207,8 +207,9 @@ main() -> int = 0;
 
 fn bench_rdag_memo_hit_o1(ctx: &mut RtContext) -> BenchRes {
     let rdag_src = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         strip_main(&load_zed("zed/bootstrap_full/rt/reactive_dag/memo.zed")?),
+        strip_main(&load_zed("zed/bootstrap_full/rt/reactive_dag/topo.zed")?),
         strip_main(&load_zed("zed/bootstrap_full/rt/reactive_dag.zed")?),
         r#"
 struct MemoHitFx { m: RdagMemo, sp_in: Vec(int), ct: Vec(int), cd: Vec(int), hs: Vec(int) }

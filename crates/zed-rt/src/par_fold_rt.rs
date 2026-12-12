@@ -12,7 +12,7 @@
 use std::num::NonZeroUsize;
 
 use crate::heap::{ObjTag, RtError, RtHeap};
-use crate::heartbeat::{HeartbeatScheduler, MAX_HEARTBEAT_WORKERS};
+use crate::heartbeat::MAX_HEARTBEAT_WORKERS;
 use crate::par_fold::{
     F64ReduceOp, par_fold_f64_canonical, par_fold_f64_compensated, par_fold_f64_exact,
 };
@@ -20,7 +20,7 @@ use crate::par_fold_rt_ops::{
     FoldOut, finish_fold_outcome, reduce_bool_words, reduce_f64_words, reduce_i64_words,
     reduce_range_inner,
 };
-use crate::stack::RtContext;
+use crate::stack::{ParFoldSchedSlot, RtContext};
 use crate::word::{CANON_NAN_BITS, Word, builtin_atom};
 
 /// Environment variable overriding default worker count for `zed_rt_par_fold_*`.
@@ -141,10 +141,14 @@ pub fn resolve_par_fold_workers(ctx_override: Option<u32>, requested: u32, len: 
         .clamp(2, 4)
 }
 
-fn parse_env_workers() -> Option<usize> {
-    let raw = std::env::var(PAR_FOLD_WORKERS_ENV).ok()?;
+fn parse_workers_str(raw: &str) -> Option<usize> {
     let n = raw.trim().parse::<usize>().ok()?;
     (n > 0).then_some(n)
+}
+
+fn parse_env_workers() -> Option<usize> {
+    let raw = std::env::var(PAR_FOLD_WORKERS_ENV).ok()?;
+    parse_workers_str(&raw)
 }
 
 #[inline]
@@ -403,7 +407,7 @@ fn classify_items(
 
 fn reduce_words_borrowed(
     heap: &RtHeap,
-    sched_cache: &mut Option<(usize, HeartbeatScheduler)>,
+    sched_cache: &mut ParFoldSchedSlot,
     ctx_workers: Option<u32>,
     items: &[Word],
     cfg: ParFoldCfg,
@@ -459,5 +463,17 @@ const fn op_valid_for_kind(op: u8, policy: u8, kind: ElemKind) -> bool {
         ),
         ElemKind::F64 => decode_f64_op(op).is_some(),
         ElemKind::Bool => matches!(op, par_fold_op::AND | par_fold_op::OR),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_workers_str;
+
+    #[test]
+    fn parse_workers_str_handles_valid_zero_and_malformed() {
+        assert_eq!(parse_workers_str(" 4 "), Some(4));
+        assert_eq!(parse_workers_str("0"), None);
+        assert_eq!(parse_workers_str("bad"), None);
     }
 }

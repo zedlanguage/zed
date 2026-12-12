@@ -9,6 +9,7 @@ use zed_syntax::ast::{AstArena, ExprId, MatchArm, StmtId};
 use zed_types::TypeId;
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
+use crate::elab::block_elab::destruct::emit_gamma_multi;
 use crate::elab::lower_expr_pat::emit_pat_predicate;
 use crate::elab::lower_expr_pat_bind::bind_pat_value;
 use crate::elab::lower_expr_step::{ScopeMark, ZirLowerer, pop_val};
@@ -36,7 +37,7 @@ pub(crate) enum IfPhase {
 
 pub(crate) struct IfFrame {
     pub(crate) parent: RegionId,
-    pub(crate) entry_val: ValueId,
+    pub(crate) entry_vals: Vec<ValueId>,
     pub(crate) then_branch: ExprId,
     pub(crate) else_branch: Option<ExprId>,
     pub(crate) cond_val: ValueId,
@@ -82,17 +83,17 @@ pub(crate) fn handle_if_cond_val(
     };
     match iff.fast {
         IfFast::DirectThen => {
-            st.cur_val = cond_val;
+            st.cur_vals = vec![cond_val];
             return None;
         }
         IfFast::DirectElse => {
-            st.cur_val = ctx.emit_prim(
+            st.cur_vals = vec![ctx.emit_prim(
                 ctx.cur_region,
                 PrimOp::Not,
                 &[cond_val],
                 EdgeFact::typed(ZirType::Bool),
                 st.span,
-            );
+            )];
             return None;
         }
         IfFast::Full => {}
@@ -106,13 +107,13 @@ pub(crate) fn handle_if_cond_val(
         let then_e = iff.then_branch;
         iff.branch_mark = ctx.mark_scope();
         ctx.cur_region = br_true;
-        st.cur_val = iff.entry_val;
+        st.cur_vals = iff.entry_vals.clone();
         iff.phase = IfPhase::Then;
         st.frames.push(TreeFrame::If(iff));
         return enter_tree_node(ctx, st, then_e, break_levels);
     }
-    let dv = st.default_val(ctx, br_true, iff.entry_val);
-    ctx.set_region_results(br_true, &[dv]);
+    let dv = st.default_vals(ctx, br_true, &iff.entry_vals);
+    ctx.set_region_results(br_true, &dv);
     enter_if_else(ctx, st, iff, break_levels)
 }
 
@@ -124,12 +125,12 @@ pub(crate) fn step_if_frame(
 ) -> Option<TreeStep> {
     match iff.phase {
         IfPhase::Then => {
-            ctx.set_region_results(iff.br_true, &[st.cur_val]);
+            ctx.set_region_results(iff.br_true, &st.cur_vals);
             ctx.rollback_scope(iff.branch_mark);
             enter_if_else(ctx, st, iff, break_levels)
         }
         IfPhase::Else => {
-            ctx.set_region_results(iff.br_false, &[st.cur_val]);
+            ctx.set_region_results(iff.br_false, &st.cur_vals);
             ctx.rollback_scope(iff.branch_mark);
             close_if_frame(ctx, st, iff);
             None
@@ -149,26 +150,26 @@ fn enter_if_else(
     {
         iff.branch_mark = ctx.mark_scope();
         ctx.cur_region = iff.br_false;
-        st.cur_val = iff.entry_val;
+        st.cur_vals = iff.entry_vals.clone();
         iff.phase = IfPhase::Else;
         st.frames.push(TreeFrame::If(iff));
         return enter_tree_node(ctx, st, eb, break_levels);
     }
-    let dv = st.default_val(ctx, iff.br_false, iff.entry_val);
-    ctx.set_region_results(iff.br_false, &[dv]);
+    let dv = st.default_vals(ctx, iff.br_false, &iff.entry_vals);
+    ctx.set_region_results(iff.br_false, &dv);
     close_if_frame(ctx, st, iff);
     None
 }
 
 fn close_if_frame(ctx: &mut ZirLowerer<'_>, st: &mut GenTreeState, iff: IfFrame) {
     ctx.cur_region = iff.parent;
-    let fact = st.res_fact();
-    st.cur_val = ctx.emit_gamma(
+    let facts = st.res_facts();
+    st.cur_vals = emit_gamma_multi(
+        ctx,
         iff.parent,
         iff.cond_val,
-        &[],
         &[iff.br_false, iff.br_true],
-        &fact,
+        &facts,
         st.span,
     );
 }
@@ -182,7 +183,7 @@ pub(crate) enum MatchPhase {
 
 pub(crate) struct MatchFrame {
     pub(crate) parent: RegionId,
-    pub(crate) entry_val: ValueId,
+    pub(crate) entry_vals: Vec<ValueId>,
     pub(crate) scrut: ValueId,
     pub(crate) scrut_ty: TypeId,
     pub(crate) arms: Vec<MatchArm>,
@@ -216,7 +217,7 @@ pub(crate) fn step_match_frame(
     if mf.phase == MatchPhase::ArmBody {
         ctx.rollback_scope(mf.cur_mark);
         if let Some(&(_, _, else_rid, then_rid)) = mf.pending_gammas.last() {
-            ctx.set_region_results(then_rid, &[st.cur_val]);
+            ctx.set_region_results(then_rid, &st.cur_vals);
             ctx.cur_region = else_rid;
         }
     }
@@ -321,15 +322,15 @@ fn launch_match_arm_step(
         .push((mf.cur_owner, pred, else_rid, then_rid));
     mf.idx += 1;
     if !st.subtree_active(ctx.ast, ctx.interner, break_levels, arm.body) {
-        let dv = st.default_val(ctx, then_rid, mf.entry_val);
-        ctx.set_region_results(then_rid, &[dv]);
+        let dv = st.default_vals(ctx, then_rid, &mf.entry_vals);
+        ctx.set_region_results(then_rid, &dv);
         ctx.cur_region = else_rid;
         return None;
     }
     ctx.cur_region = then_rid;
     mf.cur_mark = ctx.mark_scope();
     bind_arm_pat(ctx, mf, arm);
-    st.cur_val = mf.entry_val;
+    st.cur_vals = mf.entry_vals.clone();
     mf.phase = MatchPhase::ArmBody;
     Some(arm.body)
 }
@@ -341,16 +342,16 @@ fn bind_arm_pat(ctx: &mut ZirLowerer<'_>, mf: &MatchFrame, arm: MatchArm) {
 }
 
 fn close_match_frame(ctx: &mut ZirLowerer<'_>, st: &mut GenTreeState, mut mf: MatchFrame) {
-    let mut cur = st.default_val(ctx, ctx.cur_region, mf.entry_val);
-    let fact = st.res_fact();
+    let mut cur = st.default_vals(ctx, ctx.cur_region, &mf.entry_vals);
+    let facts = st.res_facts();
     while let Some((owner, pred, else_rid, then_rid)) = mf.pending_gammas.pop() {
-        ctx.set_region_results(else_rid, &[cur]);
+        ctx.set_region_results(else_rid, &cur);
         ctx.cur_region = owner;
-        cur = ctx.emit_gamma(owner, pred, &[], &[else_rid, then_rid], &fact, st.span);
+        cur = emit_gamma_multi(ctx, owner, pred, &[else_rid, then_rid], &facts, st.span);
     }
     ctx.rollback_scope(mf.entry_mark);
     ctx.cur_region = mf.parent;
-    st.cur_val = cur;
+    st.cur_vals = cur;
 }
 
 pub(crate) fn commit_primed_val(
@@ -393,6 +394,7 @@ pub(crate) fn build_loop_state_facts(
     plan: &GenLoopPlan,
     skipped_atom: SymId,
     oob_atom: SymId,
+    need_local_slots: bool,
     bare_fact: Option<&EdgeFact>,
     include_primed_slots: bool,
 ) -> (Vec<EdgeFact>, Vec<EdgeFact>, EdgeFact, EdgeFact) {
@@ -407,28 +409,29 @@ pub(crate) fn build_loop_state_facts(
         .map(|sl| lower_type_to_edge_fact(&ctx.typed.arena, sl.result_ty))
         .collect();
     let gen_state_fact = dedup_array_fact(gen_facts.iter().map(|f| f.ty.clone()));
-    let locals_state_fact =
-        if local_facts.is_empty() && bare_fact.is_none() && !include_primed_slots {
-            EdgeFact::typed(ZirType::Unit)
-        } else {
-            let extra = [
-                ZirType::Atom(Some(skipped_atom)),
-                ZirType::Atom(Some(oob_atom)),
-            ];
-            dedup_array_fact(
-                local_facts
-                    .iter()
-                    .map(|f| f.ty.clone())
-                    .chain(bare_fact.map(|f| f.ty.clone()))
-                    .chain(
-                        include_primed_slots
-                            .then(|| gen_facts.iter().map(|f| f.ty.clone()))
-                            .into_iter()
-                            .flatten(),
-                    )
-                    .chain(extra),
-            )
-        };
+    let has_local_slots = need_local_slots && !local_facts.is_empty();
+    let locals_state_fact = if !has_local_slots && bare_fact.is_none() && !include_primed_slots {
+        EdgeFact::typed(ZirType::Unit)
+    } else {
+        let extra = [
+            ZirType::Atom(Some(skipped_atom)),
+            ZirType::Atom(Some(oob_atom)),
+        ];
+        dedup_array_fact(
+            has_local_slots
+                .then(|| local_facts.iter().map(|f| f.ty.clone()))
+                .into_iter()
+                .flatten()
+                .chain(bare_fact.map(|f| f.ty.clone()))
+                .chain(
+                    include_primed_slots
+                        .then(|| gen_facts.iter().map(|f| f.ty.clone()))
+                        .into_iter()
+                        .flatten(),
+                )
+                .chain(extra),
+        )
+    };
     (gen_facts, local_facts, gen_state_fact, locals_state_fact)
 }
 
@@ -441,6 +444,24 @@ pub(crate) fn bind_completed_local_slot(
     vals: &mut Vec<ValueId>,
 ) {
     let raw = pop_val(vals);
+    if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
+        let stmt = &st.parsed.step_local_stmts[pos];
+        if !matches!(
+            stmt.proj,
+            crate::elab::block_elab::destruct::LoopBindProj::Whole
+        ) {
+            st.shared_rhs_cache.insert((st.cur_reg, stmt.value), raw);
+        }
+    }
+    bind_completed_local_val(ctx, st, slot, raw);
+}
+
+pub(crate) fn bind_completed_local_val(
+    ctx: &mut ZirLowerer<'_>,
+    st: &mut LoopLowerState,
+    slot: usize,
+    raw: ValueId,
+) {
     let val = if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
         let stmt = &st.parsed.step_local_stmts[pos];
         let fact = st
@@ -458,15 +479,17 @@ pub(crate) fn bind_completed_local_slot(
     } else {
         raw
     };
-    st.cur_locals_buf = emit_array_set(
-        ctx,
-        st.cur_reg,
-        st.cur_locals_buf,
-        slot,
-        val,
-        &st.locals_state_fact,
-        st.span,
-    );
+    if st.has_barriers || st.plan.step_locals.get(slot).is_some_and(|sl| !sl.local) {
+        st.cur_locals_buf = emit_array_set(
+            ctx,
+            st.cur_reg,
+            st.cur_locals_buf,
+            slot,
+            val,
+            &st.locals_state_fact,
+            st.span,
+        );
+    }
     if slot < st.computed_locals.len() {
         st.computed_locals[slot] = true;
     }
