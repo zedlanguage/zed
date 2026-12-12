@@ -74,7 +74,9 @@ unit_export_fingerprints_from_summaries(summaries: [ExportSummary]) -> UnitExpor
     initial .tmap: Map(Utf8String, DefFingerprint) = Map();
     while i < summaries.len;
     match summaries[i] {
-      #outOfBounds -> {},
+      #outOfBounds -> {
+        vmap' = vmap;
+      },
       item -> {
         fp = DefFingerprint(digest: item.digest);
         if item.kind == "type" || item.kind == "struct" || item.kind == "trait" || item.kind == "enum" {
@@ -129,7 +131,9 @@ unit_symbol_queries_from_entries(entries: [SymbolQueryEntry]) -> UnitSymbolQueri
     initial .h = hasher_write_tag(hasher_new(1), 243);
     while i < entries.len;
     match entries[i] {
-      #outOfBounds -> {},
+      #outOfBounds -> {
+        h' = h;
+      },
       e -> {
         h1 = hasher_write_str(h, e.key.target_unit);
         h2 = hasher_write_str(h1, e.key.symbol_name);
@@ -155,7 +159,9 @@ unit_symbol_queries_all_unchanged(
     initial .ok = true;
     while i < queries.entries.len && ok;
     match queries.entries[i] {
-      #outOfBounds -> {},
+      #outOfBounds -> {
+        ok' = ok;
+      },
       e -> {
         cur = match upstream[e.key.target_unit] {
           #notFound -> absent,

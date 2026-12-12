@@ -32,7 +32,7 @@ import driver.s1_core.text.{str_split_lines, str_split_once, str_trim};
 
 import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty, sym_id};
 
-import resolve.model.{DefInfo, OverloadSet, Resolution};
+import resolve.model.{DefInfo, OverloadSet, Resolution, ScopeKind};
 
 import span.source.{source_map_get, source_map_new};
 
@@ -134,6 +134,15 @@ local run_query_mode(env: QueryEnv, mode: QueryMode) -> #ok(
   #typeSig(_) -> #err(rt_err("semantic query handled earlier")),
   #byHash(_) -> #err(rt_err("semantic query handled earlier")),
   #duplicates -> #err(rt_err("semantic query handled earlier")),
+};
+
+/// Returns `true` when [info] is a synthetic struct-default `#dkLocal` inside a `#skStruct` scope that must
+/// be excluded from `find_defs_by_name` rename/query target collection.
+///
+/// Mirrors struct-scope `#dkLocal` filtering in `agent_query::find_defs_by_name`.
+is_struct_default_local_def(info: DefInfo, scope_kinds: [ScopeKind]) -> bool = match info.kind {
+  #dkLocal -> match scope_kinds[info.scope.raw] { #skStruct -> true, _ -> false },
+  _ -> false,
 };
 
 /// Finds all user definitions matching [name] (`foo` or `Type.method`), preferring top-level definitions.

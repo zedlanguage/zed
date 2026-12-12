@@ -743,7 +743,7 @@ fn vscode_extension_manifest_entrypoints_and_node_smoke_suite() -> TestRes {
     let allowed_pkg_urls = [
         "https://github.com/zedlanguage/zed.git",
         "https://github.com/zedlanguage/zed/issues",
-        "https://zed-live-docs.web.app",
+        "https://zedlang.org/",
     ];
     for rel in required_files {
         let full = ext_root.join(rel);

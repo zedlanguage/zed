@@ -367,13 +367,11 @@ fn emit_subprogram_and_lines(
         }
     }
     rows.sort_by_key(|r| r.0);
-    if rows.is_empty()
-        && let Some((dfid, line, col)) = resolve_span(fdbg.span, sources, file_map)
-    {
-        rows.push((0, dfid, line, col));
-    }
-    if rows.is_empty() {
-        rows.push((0, fallback_dfid, 1, 1));
+    if rows.first().is_none_or(|r| r.0 > 0) {
+        let entry = resolve_span(fdbg.span, sources, file_map)
+            .or_else(|| rows.first().map(|r| (r.1, r.2, r.3)))
+            .unwrap_or((fallback_dfid, 1, 1));
+        rows.insert(0, (0, entry.0, entry.1, entry.2));
     }
 
     let lp = &mut dwarf.unit.line_program;

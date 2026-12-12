@@ -151,6 +151,14 @@ pub(crate) fn find_defs_by_name(
     let mut top = BTreeSet::new();
     let mut locals = BTreeSet::new();
     for (def_id, info) in resolved.defs.iter_enumerated() {
+        if matches!(info.kind, zed_resolve::DefKind::Local)
+            && matches!(
+                resolved.scope_graph().scope_kind(info.scope),
+                Some(zed_resolve::ScopeKind::Struct)
+            )
+        {
+            continue;
+        }
         let in_user = info.span.is_synthetic() || (info.span.start.0 as usize) < user_byte_len;
         if in_user && crate::agent_edit_member::def_matches_selector(resolved, interner, info, name)
         {

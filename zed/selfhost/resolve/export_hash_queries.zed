@@ -13,7 +13,7 @@ import resolve.export_hash_symbol.{
   unit_symbol_queries_from_entries,
 };
 
-import resolve.model.{Namespace};
+import resolve.model.{DefKind, Namespace};
 
 /// Lightweight descriptor of one cross-unit symbol reference collected during resolution.
 struct CrossUnitRefSpec { target_unit: Utf8String, symbol_name: Utf8String, namespace: Namespace }
@@ -39,30 +39,38 @@ extract_unit_symbol_queries(
     initial .seen: Set(Utf8String) = Set();
     initial .out: [SymbolQueryEntry] = [];
     while i < refs.len;
-    match refs[i] {
-      #outOfBounds -> {},
-      r -> {
-        ns_tag = match r.namespace { #nsValue -> "V", #nsType -> "T", #nsUnit -> "U" };
-        dedup_key = "${r.target_unit}::${ns_tag}::${r.symbol_name}";
-        if !seen.contains(dedup_key) {
-          seen' = seen.insert(dedup_key);
-          fp = match upstream[r.target_unit] {
-            #notFound -> absent,
-            fps -> unit_export_fingerprint_get(fps, r.symbol_name, r.namespace),
-          };
-          entry = SymbolQueryEntry(
-            key: SymbolQueryKey(
-              target_unit: r.target_unit,
-              symbol_name: r.symbol_name,
-              namespace: r.namespace,
-            ),
-            fingerprint: fp,
-          );
-          out' = out.push(entry);
+    r = refs[i] else #outOfBounds -> CrossUnitRefSpec(target_unit: "", symbol_name: "", namespace: #nsValue);
+    if r.target_unit != "" {
+      ns_tag = match r.namespace { #nsValue -> "V", #nsType -> "T", #nsUnit -> "U" };
+      dedup_key = "${r.target_unit}::${ns_tag}::${r.symbol_name}";
+      if !seen.contains(dedup_key) {
+        seen' = seen.insert(dedup_key);
+        fp = match upstream[r.target_unit] {
+          #notFound -> absent,
+          fps -> unit_export_fingerprint_get(fps, r.symbol_name, r.namespace),
         };
-      },
+        entry = SymbolQueryEntry(
+          key: SymbolQueryKey(target_unit: r.target_unit, symbol_name: r.symbol_name, namespace: r.namespace),
+          fingerprint: fp,
+        );
+        out' = out.push(entry);
+      };
     };
     i' = i + 1;
   };
   unit_symbol_queries_from_entries(st.out)
 }
+
+/// Returns `true` when a definition in [same_unit] with [kind] can never be shadowed or merged by an upstream
+/// wildcard import (`Param`, `Local`, `TypeParam`, or non-overloadable non-prelude same-unit defs).
+///
+/// Mirrors `export_hash_queries::is_strictly_local_resolution`.
+is_strictly_local_def_kind(same_unit: bool, kind: DefKind) -> bool = match kind {
+  #dkParam -> true,
+  #dkLocal -> true,
+  #dkTypeParam -> true,
+  #dkFunc -> false,
+  #dkMethod(_) -> false,
+  #dkPrelude(_) -> false,
+  _ -> same_unit,
+};

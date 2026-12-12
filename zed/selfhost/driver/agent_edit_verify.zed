@@ -247,6 +247,14 @@ expr_ident_span_exact(
         interner_resolve_or_empty(interner, m.method),
         ident,
       ),
+      #mutMethodCall(m) -> member_ident_span(
+        source,
+        arena,
+        m.receiver,
+        sp.end.raw,
+        interner_resolve_or_empty(interner, m.method),
+        ident,
+      ),
       #infixCall(ix) -> if interner_resolve_or_empty(interner, ix.op) != ident { #none } else {
         match arena_expr_span(arena, ix.lhs) {
           #none -> #none,
@@ -422,6 +430,18 @@ map_orig_span(runs: [AppliedRun], orig_s: int, orig_e: int) -> (int, int) {
     };
     (new_s, new_e)
   }
+}
+
+/// Maps a planned [RenameSite] into its post-edit `(start, end)` span, narrowing punned binder expansions
+/// (`field: new_name`) onto the trailing newly bound identifier.
+///
+/// Mirrors pun-aware def-span mapping in `agent_edit_verify::verify_rename_capture_safe`.
+map_rename_site_span(runs: [AppliedRun], site: RenameSite, new_len: int) -> (int, int) {
+  (ns, ne) = map_orig_span(runs, site.start, site.end);
+  if site.is_pun {
+    tail_s = if ne >= new_len then ne - new_len else 0;
+    (tail_s, ne)
+  } else { (ns, ne) }
 }
 
 /// Applies [edits] with tracked runs and checks pre-rewrite collisions in one convenience entrypoint.

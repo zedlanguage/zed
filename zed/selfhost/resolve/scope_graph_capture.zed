@@ -68,7 +68,9 @@ would_capture_rename(
       initial .hit: #none | #some(RenameCaptureConflict) = #none;
       while i < defs.len && match hit { #none -> true, #some(_) -> false };
       match defs[i] {
-        #outOfBounds -> {},
+        #outOfBounds -> {
+          hit' = hit;
+        },
         d -> {
           if i != target_def.raw
             && d.scope.raw == def_scope.raw
@@ -94,7 +96,9 @@ would_capture_rename(
           initial .hit: #none | #some(RenameCaptureConflict) = #none;
           while j < graph.refs.len && match hit { #none -> true, #some(_) -> false };
           match graph.refs[j] {
-            #outOfBounds -> {},
+            #outOfBounds -> {
+              hit' = hit;
+            },
             r -> {
               if r.name.raw == new_name.raw
                 && r.namespace == namespace

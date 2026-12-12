@@ -222,7 +222,7 @@ fn dwarf5_writer_and_srcloc_helpers_cover_constant_reloc_and_empty_funcs() {
     let summary =
         crate::dwarf5::emit_dwarf5_sections(&mut product, &dbg_funcs, Some(&sm), ".", "u").unwrap();
     assert_eq!(summary.functions, 2);
-    assert_eq!(summary.line_rows, 3);
+    assert_eq!(summary.line_rows, 4);
     // Verify CU emits `.debug_rnglists` (`DW_AT_ranges`) and DWARF5 file table Entry 1
     // (satisfying GNU binutils `addr2line`, `llvm-symbolizer`, and `eu-addr2line`).
     let obj_bytes = product.emit().unwrap();
@@ -232,8 +232,10 @@ fn dwarf5_writer_and_srcloc_helpers_cover_constant_reloc_and_empty_funcs() {
         "DWARF5 CU must emit .debug_rnglists for DW_AT_ranges"
     );
     let lines = crate::dwarf5::inspect_dwarf5_lines(&obj_bytes).unwrap();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 4);
     assert!(lines.iter().all(|l| l.file == "u.zed"));
+    assert_eq!(lines[1].line, 2);
+    assert_eq!(lines[2].line, 1);
 
     // Cover non-dot `comp_dir` branch (`entry_dir = "."`) and empty-ranges branch (`code_size == 0`).
     let mut product_abs = ObjectModule::new(

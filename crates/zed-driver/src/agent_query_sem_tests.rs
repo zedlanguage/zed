@@ -244,3 +244,250 @@ fn compute_alpha_hashes_zir_dups_and_duplicate_span_dedup() {
     });
     assert!(find_zir_duplicate_groups(&bad_mod, &bad_interner).is_err());
 }
+
+#[test]
+fn agent_edit_verify_edge_paths() {
+    use std::collections::BTreeSet;
+    use zed_resolve::{DefId, Resolution, resolve_unit};
+    use zed_span::FileId;
+    use zed_syntax::ast::{ExprId, PatId, TypeId};
+    use zed_syntax::parse_module;
+
+    use crate::agent_edit_verify::{
+        RenameSite, RenameVerifyInput, check_res_targets, collect_punned_binder_spans,
+        expr_ident_span_exact, last_path_ident_span, map_orig_span, pat_last_matches,
+        push_pat_pun_def_edit, type_last_matches, verify_rename_capture_safe,
+    };
+
+    let mut interner = Interner::new();
+    let src = "f(x: (int, int)) -> int = match x { _ -> 0 };\n";
+    let parsed = parse_module(FileId(0), src, &mut interner);
+    let prelude = zed_check::standard_prelude_with_collections(&mut interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    let targets: BTreeSet<DefId> = [DefId(0)].into_iter().collect();
+
+    assert!(check_res_targets(&Resolution::Error, &resolved, &targets, "a", "b").is_ok());
+    assert!(
+        check_res_targets(
+            &Resolution::Single(DefId(99_999)),
+            &resolved,
+            &targets,
+            "a",
+            "b"
+        )
+        .is_err()
+    );
+    assert!(expr_ident_span_exact("", &parsed.arena, ExprId(0), &interner, "x").is_none());
+    assert!(expr_ident_span_exact(src, &parsed.arena, ExprId(99_999), &interner, "x").is_none());
+    assert!(last_path_ident_span("abc", 0, 99, "a").is_none());
+    assert!(last_path_ident_span("abc", 0, 3, "zzz").is_none());
+    assert!(!type_last_matches(
+        &parsed.arena,
+        TypeId(99_999),
+        &interner,
+        "x"
+    ));
+    assert!(!pat_last_matches(
+        &parsed.arena,
+        PatId(99_999),
+        &interner,
+        "x"
+    ));
+    assert_eq!(map_orig_span(&[], 2, 5), (2, 5));
+    let runs = vec![(0, 2, 0, 2, false), (2, 3, 2, 5, true), (3, 6, 5, 8, false)];
+    assert_eq!(map_orig_span(&runs, 1, 1), (1, 1));
+    assert_eq!(map_orig_span(&runs, 10, 10), (10, 10));
+    assert_eq!(map_orig_span(&runs, 1, 4), (1, 6));
+
+    // OOB span in `push_pat_pun_def_edit` returns `false`.
+    let mut edits = Vec::new();
+    let mut sites = Vec::new();
+    let mut seen = BTreeSet::new();
+    assert!(!push_pat_pun_def_edit(
+        "ab",
+        Span::new(FileId(0), zed_span::BytePos(99), zed_span::BytePos(100)),
+        "x",
+        "y",
+        &mut edits,
+        &mut sites,
+        &mut seen,
+    ));
+
+    // `Expr::InfixCall` exact span extraction (match + non-match).
+    let infix_src = "mix(a: int, b: int) -> int = a + b;\nmain() -> int = 1 ~mix~ 2;\n";
+    let mut i_inf = Interner::new();
+    let p_inf = parse_module(FileId(0), infix_src, &mut i_inf);
+    let mut found_infix = false;
+    for raw in 0..p_inf.arena.expr_count() {
+        let eid = ExprId(u32::try_from(raw).unwrap_or(0));
+        if expr_ident_span_exact(infix_src, &p_inf.arena, eid, &i_inf, "mix").is_some() {
+            found_infix = true;
+            assert!(expr_ident_span_exact(infix_src, &p_inf.arena, eid, &i_inf, "other").is_none());
+        }
+    }
+    assert!(found_infix);
+
+    // Direct `verify_rename_capture_safe` negative paths: dup def, missing renamed def,
+    // renamed ref captured by shadowing binding, and outer ref captured by renamed def.
+    let s_dup = "a = 1;\nb = 2;\n";
+    let mut i_dup = Interner::new();
+    let p_dup = parse_module(FileId(0), s_dup, &mut i_dup);
+    let pr_dup = zed_check::standard_prelude_with_collections(&mut i_dup);
+    let r_dup = resolve_unit(&p_dup.arena, &p_dup.top_decls, &i_dup, &pr_dup);
+    let empty_t = BTreeSet::new();
+    let dup_in = RenameVerifyInput {
+        source: s_dup,
+        orig_resolved: &r_dup,
+        orig_interner: &i_dup,
+        targets: &empty_t,
+        old: "a",
+        new: "b",
+        edits: &[(0, 1, "b".to_owned())],
+        sites: &[RenameSite {
+            start: 0,
+            end: 1,
+            is_def: true,
+            is_pun: false,
+        }],
+    };
+    assert!(verify_rename_capture_safe(&dup_in).is_err());
+
+    let miss_in = RenameVerifyInput {
+        source: "a() -> int = 1;\n",
+        orig_resolved: &r_dup,
+        orig_interner: &i_dup,
+        targets: &empty_t,
+        old: "a",
+        new: "z",
+        edits: &[],
+        sites: &[],
+    };
+    assert!(verify_rename_capture_safe(&miss_in).is_err());
+
+    let s_cap = "g(b: int) -> int { a = 1; b }\n";
+    let a_pos = s_cap.find("a = 1").expect("a pos");
+    let cap_in = RenameVerifyInput {
+        source: s_cap,
+        orig_resolved: &r_dup,
+        orig_interner: &i_dup,
+        targets: &empty_t,
+        old: "a",
+        new: "b",
+        edits: &[(a_pos, a_pos + 1, "b".to_owned())],
+        sites: &[RenameSite {
+            start: a_pos,
+            end: a_pos + 1,
+            is_def: true,
+            is_pun: false,
+        }],
+    };
+    assert!(verify_rename_capture_safe(&cap_in).is_err());
+
+    let s_refcap = "g(a: int) -> int { b = 2; a + b }\n";
+    let def_a = s_refcap.find("a: int").expect("def a");
+    let ref_a = s_refcap.find("a + b").expect("ref a");
+    let refcap_in = RenameVerifyInput {
+        source: s_refcap,
+        orig_resolved: &r_dup,
+        orig_interner: &i_dup,
+        targets: &empty_t,
+        old: "a",
+        new: "b",
+        edits: &[
+            (def_a, def_a + 1, "b".to_owned()),
+            (ref_a, ref_a + 1, "b".to_owned()),
+        ],
+        sites: &[
+            RenameSite {
+                start: def_a,
+                end: def_a + 1,
+                is_def: true,
+                is_pun: false,
+            },
+            RenameSite {
+                start: ref_a,
+                end: ref_a + 1,
+                is_def: false,
+                is_pun: false,
+            },
+        ],
+    };
+    assert!(verify_rename_capture_safe(&refcap_in).is_err());
+
+    // Field access `r.b` (`is_field_ufcs && !Single`) + non-captured outer ref (`resolution_matches_defs == false`).
+    let s_fld =
+        "b(x: int) -> int = x;\nh() -> int = b(0);\nf(r: { b: int }) -> int { a = 1; a + r.b }\n";
+    let a_def = s_fld.find("a = 1").expect("a def");
+    let a_ref = s_fld.find("a + r.b").expect("a ref");
+    let fld_in = RenameVerifyInput {
+        source: s_fld,
+        orig_resolved: &r_dup,
+        orig_interner: &i_dup,
+        targets: &empty_t,
+        old: "a",
+        new: "b",
+        edits: &[
+            (a_def, a_def + 1, "b".to_owned()),
+            (a_ref, a_ref + 1, "b".to_owned()),
+        ],
+        sites: &[
+            RenameSite {
+                start: a_def,
+                end: a_def + 1,
+                is_def: true,
+                is_pun: false,
+            },
+            RenameSite {
+                start: a_ref,
+                end: a_ref + 1,
+                is_def: false,
+                is_pun: false,
+            },
+        ],
+    };
+    assert!(verify_rename_capture_safe(&fld_in).is_ok());
+
+    let mut i_rec = Interner::new();
+    let p_rec = parse_module(
+        FileId(0),
+        "f(r: { x: int, y: int }) -> int { { x: _, y } = r; y }\n",
+        &mut i_rec,
+    );
+    assert!(!collect_punned_binder_spans(&p_rec.arena).1.is_empty());
+
+    // Duplicate-span guard branches in `push_pat_pun_def_edit` (`colon`, `.dot`, plain) + `after` colon fallback.
+    for (src_p, sp_p) in [
+        (
+            "x:",
+            Span::new(FileId(0), zed_span::BytePos(0), zed_span::BytePos(1)),
+        ),
+        (
+            ".x",
+            Span::new(FileId(0), zed_span::BytePos(0), zed_span::BytePos(2)),
+        ),
+        (
+            "x",
+            Span::new(FileId(0), zed_span::BytePos(0), zed_span::BytePos(1)),
+        ),
+    ] {
+        let mut s_seen = BTreeSet::new();
+        assert!(push_pat_pun_def_edit(
+            src_p,
+            sp_p,
+            "x",
+            "z",
+            &mut edits,
+            &mut sites,
+            &mut s_seen
+        ));
+        assert!(push_pat_pun_def_edit(
+            src_p,
+            sp_p,
+            "x",
+            "z",
+            &mut edits,
+            &mut sites,
+            &mut s_seen
+        ));
+    }
+}

@@ -157,10 +157,26 @@ fn collect_def_rename_edits(
     sites: &mut Vec<RenameSite>,
     seen: &mut BTreeSet<(usize, usize)>,
 ) {
+    let (pun_pats, rec_puns) = crate::agent_edit_verify::collect_punned_binder_spans(ctx.arena);
     for &def_id in targets {
         let Some(info) = ctx.resolved.def(def_id) else {
             continue;
         };
+        let pun_sp = rec_puns
+            .get(&(info.span.start.0, info.span.end.0, info.name))
+            .copied()
+            .or_else(|| {
+                pun_pats
+                    .contains(&(info.span.start.0, info.span.end.0))
+                    .then_some(info.span)
+            });
+        if let Some(psp) = pun_sp
+            && crate::agent_edit_verify::push_pat_pun_def_edit(
+                ctx.source, psp, old_ident, new, edits, sites, seen,
+            )
+        {
+            continue;
+        }
         let span = match info.kind {
             DefKind::Method { .. } => find_method_def_ident_span(ctx.source, info.span, old_ident),
             _ => find_ident_span_in(ctx.source, info.span, old_ident),
@@ -271,15 +287,16 @@ fn expr_ref_matches_targets(
                 )
             }
         }
-        Some(Expr::MethodCall { .. } | Expr::InfixCall { .. } | Expr::Call { .. }) => {
-            match ctx.selected_call_state(eid) {
-                SelectedCallState::Local(sel) => targets.contains(&sel),
-                SelectedCallState::External => false,
-                SelectedCallState::Unresolved => {
-                    resolution_matches_defs(res, ctx.resolved, targets)
-                }
-            }
-        }
+        Some(
+            Expr::MethodCall { .. }
+            | Expr::MutMethodCall { .. }
+            | Expr::InfixCall { .. }
+            | Expr::Call { .. },
+        ) => match ctx.selected_call_state(eid) {
+            SelectedCallState::Local(sel) => targets.contains(&sel),
+            SelectedCallState::External => false,
+            SelectedCallState::Unresolved => resolution_matches_defs(res, ctx.resolved, targets),
+        },
         _ => match ctx.selected_call_state(eid) {
             SelectedCallState::Local(sel) => targets.contains(&sel),
             SelectedCallState::External => false,
@@ -379,7 +396,12 @@ fn collect_expr_pun_renames(
                 }
             }
         }
-        Some(Expr::Call { args, .. } | Expr::MethodCall { args, .. }) => {
+        Some(
+            Expr::Call { args, .. }
+            | Expr::MethodCall { args, .. }
+            | Expr::MutMethodCall { args, .. }
+            | Expr::WithFacet { args, .. },
+        ) => {
             for (idx, a) in args.iter().enumerate() {
                 if a.value.is_none()
                     && a.label.is_some()

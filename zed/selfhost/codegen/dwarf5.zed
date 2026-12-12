@@ -206,9 +206,10 @@ local encode_func_line_seq(buf0: [int], relocs0: [DwarfReloc], fdbg: FuncDebugRe
   }.acc;
   fb_line = if fdbg.decl_line > 0 then fdbg.decl_line else 1;
   fb_col = if fdbg.decl_col > 0 then fdbg.decl_col else 1;
-  sorted: [FuncLineLoc] = if filtered.len == 0 {
-    [FuncLineLoc(pc_offset: 0, file_idx: fdbg.decl_file, line: fb_line, column: fb_col)]
-  } else { sort_locs(filtered) };
+  entry_loc = FuncLineLoc(pc_offset: 0, file_idx: fdbg.decl_file, line: fb_line, column: fb_col);
+  sorted0: [FuncLineLoc] = if filtered.len == 0 then [] else sort_locs(filtered);
+  needs_entry = match sorted0[0] { #outOfBounds -> true, first -> first.pc_offset > 0 };
+  sorted: [FuncLineLoc] = if needs_entry then [entry_loc] ++ sorted0 else sorted0;
   // Extended opcode DW_LNE_set_address (0, len=9, op=2, u64 addr).
   addr_off = buf0.len + 3;
   b1 = push_u64_le(push_bytes(buf0, [0, 9, 2]), fdbg.code_base);

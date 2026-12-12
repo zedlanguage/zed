@@ -107,6 +107,15 @@ local validate_rename_names(old: Utf8String, new_name: Utf8String) -> #ok(Utf8St
   }
 }
 
+/// Formats the pun-preserving replacement text (`old_ident: new_name`) when renaming a punned record/ctor
+/// pattern or record-destructuring binder so the field label stays intact.
+///
+/// Mirrors `agent_edit_verify::push_pat_pun_def_edit` invoked from
+/// `agent_edit_ops::collect_def_rename_edits`.
+format_pun_binder_rename(old_ident: Utf8String, new_name: Utf8String) -> Utf8String = old_ident
+  ++ ": "
+  ++ new_name;
+
 /// Collects definition-site rename edits for [targets].
 local collect_def_rename_edits(
   ctx: EditPlanCtx,

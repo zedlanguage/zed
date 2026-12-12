@@ -4,7 +4,7 @@
 
 import resolve.deps.intern.{SymId};
 
-import resolve.model.{DefId, DefInfo, Namespace, ScopeId};
+import resolve.model.{DefId, DefInfo, DefKind, Namespace, ScopeId};
 
 import resolve.scope_graph.{
   ScopeDeclEdge,
@@ -81,7 +81,9 @@ build_scope_graph(
     initial .edges: [ScopeDeclEdge] = [];
     while i < defs.len;
     match defs[i] {
-      #outOfBounds -> {},
+      #outOfBounds -> {
+        edges' = edges;
+      },
       info -> {
         edge = ScopeDeclEdge(
           name: info.name,
@@ -98,7 +100,9 @@ build_scope_graph(
     initial .edges = decl_st.edges;
     while j < log.import_edges.len;
     match log.import_edges[j] {
-      #outOfBounds -> {},
+      #outOfBounds -> {
+        edges' = edges;
+      },
       ie -> {
         edge = ScopeDeclEdge(name: ie.name, namespace: ie.namespace, edge: ie.edge, def_id: ie.def_id);
         edges' = edges.push(edge);
@@ -117,13 +121,37 @@ prefer_higher_specificity(
   b: ScopeEdgeKind,
 ) -> ScopeEdgeKind = if scope_edge_specificity_rank(a) <= scope_edge_specificity_rank(b) then a else b;
 
+/// Returns `true` when [kind] participates in multi-definition overload sets (`Func`, `Method`, or
+/// overloadable prelude functions).
+///
+/// Mirrors `DefKind::is_overloadable` used in `scope_graph_build::build_csr_and_binding_maps`.
+def_kind_is_overloadable(kind: DefKind) -> bool = match kind {
+  #dkFunc -> true,
+  #dkMethod(_) -> true,
+  #dkPrelude(is_fn) -> is_fn,
+  _ -> false,
+};
+
+/// Returns `true` when a lower-specificity edge [cand] must be dropped because a strictly higher-specificity
+/// edge [best] already binds the same `(name, namespace)` for a non-overloadable definition.
+///
+/// Mirrors specificity filtering in `scope_graph_build::build_csr_and_binding_maps`.
+should_skip_lower_specificity_edge(
+  best: ScopeEdgeKind,
+  cand: ScopeEdgeKind,
+  kind: DefKind,
+) -> bool = scope_edge_specificity_rank(cand) > scope_edge_specificity_rank(best)
+  && !def_kind_is_overloadable(kind);
+
 /// Checks whether a candidate declaration `(name, ns)` already appears in [edges].
 scope_edges_has_name(edges: [ScopeDeclEdge], name: SymId, ns: Namespace) -> bool {
   st = loop i {
     initial .found = false;
     while i < edges.len && !found;
     match edges[i] {
-      #outOfBounds -> {},
+      #outOfBounds -> {
+        found' = found;
+      },
       e -> {
         if e.name.raw == name.raw && e.namespace == ns {
           found' = true;

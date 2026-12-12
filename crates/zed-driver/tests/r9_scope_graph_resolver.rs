@@ -16,8 +16,8 @@ use zed_check::{CheckConfig, MemberResolution, check_module_source_with_config};
 use zed_driver::{
     CompileConfig, CompletionItemKind, CutoffGranularity, DiagFormat, EditOp, EditOptions,
     IncrementalSessionConfig, IncrementalUnitInput, IncrementalWorkspaceSession, LspSessionConfig,
-    LspWorkspaceSession, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
-    compile_source_with_mode, edit_source, hash_source_hex, inspect_elf64,
+    LspWorkspaceSession, MAX_STANDALONE_AOT_BYTES, OracleConfig, QueryMode, SyntaxMode,
+    compile_source_with_mode, edit_source, hash_source_hex, inspect_elf64, query_file,
     verify_differential_with_mode,
 };
 use zed_hash::FastHashMap;
@@ -257,6 +257,72 @@ bar(x: int) -> int = helper_b(x) + 77;
     );
     let fp3 = UnitExportFingerprints::from_ast(&p3.arena, &p3.top_decls, &interner);
     assert!(!qs.all_unchanged(|name| (name == "m").then_some(&fp3)));
+
+    // Struct-field import queries (`struct Wrapper { import m.S; ... }` and wildcard `import m.*;`)
+    // must record `Namespace::Type` symbol queries so changes to `m.S` invalidate the importer.
+    let p_struct_imp = parse_module_with_mode(
+        FileId(4),
+        "import m;\nimport m.*;\nstruct W1 { import m.S; k: int }\nstruct W2 { import S; k: int }\n",
+        &mut interner,
+        SynMode::DotAssign,
+    );
+    let r_struct_imp = resolve_unit_with_graph(
+        d_id,
+        &p_struct_imp.arena,
+        &p_struct_imp.top_decls,
+        &interner,
+        &prel,
+        &g,
+    );
+    let qs_struct = extract_unit_symbol_queries(
+        &p_struct_imp.arena,
+        &p_struct_imp.top_decls,
+        &r_struct_imp,
+        &interner,
+        &unames,
+        &["m".to_owned()],
+        |name| (name == "m").then_some(&fp1),
+    );
+    assert!(
+        qs_struct.entries().iter().any(|e| e.key.target_unit == "m"
+            && e.key.symbol_name == "S"
+            && e.key.namespace == Namespace::Type),
+        "struct-import query must track m.S in Type namespace: {:?}",
+        qs_struct.entries()
+    );
+    // Qualified receiver fallback when `unit_names` lacks an entry for the imported unit,
+    // plus duplicate import, wildcard local-overloadable + record non-pun/local-pun, and nested field receiver.
+    let p_edge_q = parse_module_with_mode(
+        FileId(5),
+        "import m;\nimport m;\nimport m.*;\nm.out <- 1;\nstruct W3 { import m.S; k: int }\nS.ext_m() -> int = 1;\nlocal_ov() -> int = 1;\nf(loc: int) -> int { m.out <- 2; r = { a: 1, loc }; local_ov() + m.a() + (1 ~op~ 2) + g(x:) + r.a }\n",
+        &mut interner,
+        SynMode::DotAssign,
+    );
+    let r_edge_q = resolve_unit_with_graph(
+        d_id,
+        &p_edge_q.arena,
+        &p_edge_q.top_decls,
+        &interner,
+        &prel,
+        &g,
+    );
+    let qs_qual_fallback = extract_unit_symbol_queries(
+        &p_edge_q.arena,
+        &p_edge_q.top_decls,
+        &r_edge_q,
+        &interner,
+        &FastHashMap::default(),
+        &["m".to_owned()],
+        |name| (name == "m").then_some(&fp1),
+    );
+    assert!(
+        qs_qual_fallback
+            .entries()
+            .iter()
+            .any(|e| e.key.target_unit == "m" && e.key.symbol_name == "a"),
+        "qualified alias fallback must still track m.a: {:?}",
+        qs_qual_fallback.entries()
+    );
     Ok(())
 }
 
@@ -883,5 +949,263 @@ main() -> int {
         "[r9_scope_graph_resolver] 4-way PASS canonical={} aot_bytes={} compiler_syms={compiler_syms}",
         rep.aot_canonical, build.binary.size_bytes
     );
+    Ok(())
+}
+
+#[test]
+fn t06_scope_graph_invalidation_rename_and_dwarf5_size() -> TestRes {
+    // 1. B8: PerSymbolQuery invalidation on record pun `{ x }`, call-arg pun `f(x:)`,
+    //    `StructField::Import`, and wildcard `DefKind::Func` overload merge!
+    let u_v1 = "x = 10;\nf(x: int) -> int = x + 1;\n";
+    let u_v2 = "x = 20;\nf(x: int) -> int = x + 1;\n";
+    let d_pun = "import u.{x, f};\nmain() -> int { r = { x: }; r.x + f(x:) }\n";
+    let (mut sess, _) = IncrementalWorkspaceSession::from_units(
+        vec![
+            IncrementalUnitInput {
+                name: "u".to_owned(),
+                source: u_v1.to_owned(),
+                deps: vec![],
+            },
+            IncrementalUnitInput {
+                name: "d".to_owned(),
+                source: d_pun.to_owned(),
+                deps: vec!["u".to_owned()],
+            },
+        ],
+        per_symbol_cfg(),
+    )?;
+    let w2 = sess.apply_edits(&[("u", u_v2)])?;
+    assert!(
+        w2.evaluated_units.contains(&"d".to_owned()),
+        "changing `u.x` must invalidate downstream punned `{{ x }}` / `f(x:)` unit `d`: {w2:?}"
+    );
+
+    // Wildcard `import u.*` must merge overloaded `DefKind::Func` definitions alongside local overloads.
+    let ov_u = "foo(a: int) -> int = a + 1;\n";
+    let ov_d =
+        "import u.*;\nfoo(a: int, b: int) -> int = a + b;\nmain() -> int = foo(1) + foo(2, 3);\n";
+    let (_ov_sess, ov_w) = IncrementalWorkspaceSession::from_units(
+        vec![
+            IncrementalUnitInput {
+                name: "u".to_owned(),
+                source: ov_u.to_owned(),
+                deps: vec![],
+            },
+            IncrementalUnitInput {
+                name: "d".to_owned(),
+                source: ov_d.to_owned(),
+                deps: vec!["u".to_owned()],
+            },
+        ],
+        per_symbol_cfg(),
+    )?;
+    assert_eq!(ov_w.evaluated_units, vec!["u", "d"]);
+
+    // 2. B9: `--rename` skips unrelated `struct Size { x: int }`, expands punned args/records/dot-binds,
+    //    and traverses `Expr::MutMethodCall` receivers cleanly!
+    let ren_src = r#"struct Point { x: int, y: int }
+struct Size { x: int, w: int }
+struct Counter { n: int }
+
+Counter.bump(d: int) -> Counter = Counter(n: this.n + d);
+
+demo(x: int) -> int {
+  p = Point(x:, y: 1);
+  r = { x:, y: 2 };
+  s = Size(x: 3, w: 4);
+  b = { .val = x + 1 };
+  c_res = loop i {
+    initial .c = Counter(n: 0);
+    while i < 1;
+    c*.bump(d: x);
+  };
+  p.x + r.x + s.x + b.val + c_res.c.n
+}
+"#;
+    let ren_out = edit_source(
+        "b9_rename.zed",
+        ren_src,
+        &EditOptions {
+            expect_hash: hash_source_hex(ren_src),
+            op: EditOp::Rename {
+                old: "x".to_owned(),
+                new: "z".to_owned(),
+            },
+            dry_run: true,
+            force: false,
+        },
+    )?;
+    assert_eq!(ren_out.error_count, 0);
+    assert!(
+        ren_out.formatted.contains("struct Size { x: int, w: int }"),
+        "rename must NOT mutate unrelated struct field `Size.x`:\n{}",
+        ren_out.formatted
+    );
+    assert!(
+        ren_out.formatted.contains("Point(x: z, y: 1)"),
+        "rename must expand call-arg pun `Point(x:)` -> `Point(x: z)`:\n{}",
+        ren_out.formatted
+    );
+    assert!(
+        ren_out.formatted.contains("{ x: z, y: 2 }"),
+        "rename must expand record pun `{{ x:, y: 2 }}` -> `{{ x: z, y: 2 }}`:\n{}",
+        ren_out.formatted
+    );
+    assert!(
+        ren_out.formatted.contains("c*.bump(d: z)"),
+        "rename must update argument inside `MutMethodCall`:\n{}",
+        ren_out.formatted
+    );
+
+    // Also verify punned pattern + record-destructuring rename (`Point(x:) -> Point(x: z)`, `{ .x } -> { x: .z }`).
+    let pun_pat_src = r#"struct Point { x: int, y: int }
+
+pick(p: Point) -> int {
+  v = match p {
+    Point(x:, y: _) -> x,
+  };
+  v
+}
+"#;
+    let pun_pat_out = edit_source(
+        "b9_pun_pat.zed",
+        pun_pat_src,
+        &EditOptions {
+            expect_hash: hash_source_hex(pun_pat_src),
+            op: EditOp::Rename {
+                old: "x".to_owned(),
+                new: "z".to_owned(),
+            },
+            dry_run: true,
+            force: false,
+        },
+    )?;
+    assert_eq!(pun_pat_out.error_count, 0);
+    assert!(
+        pun_pat_out.formatted.contains("Point(x: z, y: _) -> z"),
+        "rename must expand punned struct pattern `Point(x:)` -> `Point(x: z)`:\n{}",
+        pun_pat_out.formatted
+    );
+
+    // 3. B10: `zedc size` (`size_source`) + DWARF5 offset-0 entry line row on debug AOT ELF!
+    let size_src = "add_one(x: int) -> int = x + 1;\nmain() -> int = add_one(41);\n";
+    let compiled = compile_source_with_mode(
+        "b10_size_dwarf.zed",
+        size_src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    let size_rep = zed_driver::size_source("b10_size_dwarf.zed", size_src)?;
+    assert!(size_rep.total_bytes > 0 && size_rep.total_bytes < MAX_STANDALONE_AOT_BYTES);
+    assert!(size_rep.text_bytes > 0);
+
+    let tmp_elf = std::env::temp_dir().join(format!("zed_b10_dwarf5_{}.elf", std::process::id()));
+    let mut dbg_cfg = zed_driver::BuildConfig::new(&tmp_elf);
+    dbg_cfg.emit_dwarf = true;
+    dbg_cfg.strip = false;
+    let dbg_build = zed_driver::build_aot(&compiled, &dbg_cfg)?;
+    assert!(dbg_build.binary.size_bytes > 0);
+    let elf_bytes = std::fs::read(&tmp_elf)?;
+    let _ = std::fs::remove_file(&tmp_elf);
+    let elf_info = inspect_elf64(&elf_bytes)?;
+    assert!(
+        elf_info.debug_bytes > 0,
+        "debug AOT ELF must contain non-empty DWARF5 debug sections"
+    );
+    Ok(())
+}
+
+#[test]
+fn t07_punned_destructure_rename_and_query_file_edges() -> TestRes {
+    // 1. Plain & dot-exposed record-destructuring pun rename preserve field labels (`agent_edit_verify`).
+    let rec_plain = "pick(r: { x: int, y: int }) -> int {\n  { x, y } = r;\n  x + y\n}\n";
+    let out_plain = edit_source(
+        "pun_plain.zed",
+        rec_plain,
+        &EditOptions {
+            expect_hash: hash_source_hex(rec_plain),
+            op: EditOp::Rename {
+                old: "x".to_owned(),
+                new: "px".to_owned(),
+            },
+            dry_run: true,
+            force: false,
+        },
+    )?;
+    assert_eq!(out_plain.error_count, 0);
+    assert!(
+        out_plain.formatted.contains("{ x: px, y } = r;"),
+        "plain record pun rename must preserve field label:\n{}",
+        out_plain.formatted
+    );
+    assert!(out_plain.formatted.contains("px + y"));
+
+    let rec_dot = "pick_dot(r: { x: int, y: int }) -> int {\n  _ = { { .x, y } = r; };\n  r.y\n}\n";
+    let out_dot = edit_source(
+        "pun_dot.zed",
+        rec_dot,
+        &EditOptions {
+            expect_hash: hash_source_hex(rec_dot),
+            op: EditOp::Rename {
+                old: "x".to_owned(),
+                new: "px".to_owned(),
+            },
+            dry_run: true,
+            force: false,
+        },
+    )?;
+    assert_eq!(out_dot.error_count, 0);
+    assert!(
+        out_dot.formatted.contains("{ x: .px, y } = r;"),
+        "dot-exposed record pun rename must preserve field label:\n{}",
+        out_dot.formatted
+    );
+
+    // 2. `query_file` error, standalone non-import, standalone import + `UnitQual`, and `UsesPort` push paths.
+    let missing = std::env::temp_dir().join("zed_nonexistent_query_file_99999.zed");
+    assert!(query_file(&missing, &QueryMode::Refs("foo".to_owned())).is_err());
+
+    let dir = std::env::temp_dir().join(format!("zed_t07_qfile_{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let solo_p = dir.join("solo.zed");
+    let solo_src = "stdout <- \"top\";\nmain() -> int {\n  stdout <- \"body\";\n  0\n}\n";
+    std::fs::write(&solo_p, solo_src)?;
+    let q_ports = query_file(&solo_p, &QueryMode::UsesPort("stdout".to_owned()))?;
+    assert!(
+        q_ports
+            .hits
+            .iter()
+            .filter(|h| h.kind == "port_push")
+            .count()
+            >= 2,
+        "must find both top-level and stmt stdout push hits: {:?}",
+        q_ports.hits
+    );
+    assert!(query_file(&solo_p, &QueryMode::Handle("#deadbeef".to_owned())).is_err());
+
+    // Infix-call rename (`Expr::InfixCall` span extraction in `agent_edit_verify`).
+    let infix_src = "mix(a: int, b: int) -> int = a + b;\nmain() -> int = 1 ~mix~ 2;\n";
+    let out_infix = edit_source(
+        "infix_ren.zed",
+        infix_src,
+        &EditOptions {
+            expect_hash: hash_source_hex(infix_src),
+            op: EditOp::Rename {
+                old: "mix".to_owned(),
+                new: "combine".to_owned(),
+            },
+            dry_run: true,
+            force: false,
+        },
+    )?;
+    assert_eq!(out_infix.error_count, 0);
+    assert!(out_infix.formatted.contains("1 ~combine~ 2"));
+
+    std::fs::write(dir.join("helper.zed"), "val() -> int = 7;\n")?;
+    let imp_p = dir.join("entry.zed");
+    std::fs::write(&imp_p, "import helper;\nmain() -> int = helper.val();\n")?;
+    let q_imp = query_file(&imp_p, &QueryMode::Refs("val".to_owned()))?;
+    assert_eq!(q_imp.mode, "refs");
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

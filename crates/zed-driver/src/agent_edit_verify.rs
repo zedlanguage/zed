@@ -69,7 +69,14 @@ pub(crate) fn verify_rename_capture_safe(input: &RenameVerifyInput<'_>) -> Resul
         .sites
         .iter()
         .filter(|s| s.is_def)
-        .map(|s| map_orig_span(&runs, s.start, s.end))
+        .map(|s| {
+            let (ns, ne) = map_orig_span(&runs, s.start, s.end);
+            if s.is_pun {
+                (ne.saturating_sub(input.new.len()), ne)
+            } else {
+                (ns, ne)
+            }
+        })
         .collect();
     let new_targets = locate_renamed_defs(&resolved, &interner, input.new, &mapped_defs);
     if new_targets.is_empty() {
@@ -95,8 +102,9 @@ pub(crate) fn verify_rename_capture_safe(input: &RenameVerifyInput<'_>) -> Resul
         }
     }
 
+    let def_spans: BTreeSet<(usize, usize)> = mapped_defs.iter().copied().collect();
     for (&site_span, &(ref res, is_field_ufcs)) in &site_index {
-        if renamed_ref_spans.contains(&site_span) {
+        if renamed_ref_spans.contains(&site_span) || def_spans.contains(&site_span) {
             continue;
         }
         if is_field_ufcs && !matches!(res, Resolution::Single(_)) {
@@ -238,6 +246,11 @@ pub(crate) fn expr_ident_span_exact(
             receiver,
             method: field,
             ..
+        }
+        | Expr::MutMethodCall {
+            receiver,
+            method: field,
+            ..
         } => {
             if interner.resolve_or_empty(*field) != ident {
                 return None;
@@ -357,4 +370,104 @@ pub(crate) fn map_orig_span(runs: &[AppliedRun], orig_s: usize, orig_e: usize) -
             }
         });
     (new_s, new_e)
+}
+
+pub(crate) type PunBinderSpans = (
+    BTreeSet<(u32, u32)>,
+    std::collections::BTreeMap<(u32, u32, zed_intern::SymId), zed_span::Span>,
+);
+
+pub(crate) fn collect_punned_binder_spans(arena: &zed_syntax::ast::AstArena) -> PunBinderSpans {
+    use zed_syntax::ast::{BindDestructShape, BindTarget, Pat, PatId, StmtId};
+    let mut pat_out = BTreeSet::new();
+    for raw in 0..arena.pat_count() {
+        let pid = PatId(u32::try_from(raw).unwrap_or(u32::MAX));
+        if let Some(Pat::Ctor { fields, .. } | Pat::Record(fields) | Pat::Atom { fields, .. }) =
+            arena.pat(pid)
+        {
+            for f in fields {
+                if f.pat.is_none() && !f.span.is_synthetic() {
+                    pat_out.insert((f.span.start.0, f.span.end.0));
+                }
+            }
+        }
+    }
+    let mut rec_out = std::collections::BTreeMap::new();
+    for raw in 0..arena.stmt_count() {
+        let sid = StmtId(u32::try_from(raw).unwrap_or(u32::MAX));
+        if let (Some(sp), Some(meta)) = (arena.stmt_span(sid), arena.stmt_dot_meta(sid))
+            && let BindDestructShape::Record { fields, .. } = &meta.destruct
+        {
+            for rf in fields {
+                if !rf.renamed
+                    && let BindTarget::Name(sym) = rf.target
+                {
+                    rec_out.insert((sp.start.0, sp.end.0, sym), rf.span);
+                }
+            }
+        }
+    }
+    (pat_out, rec_out)
+}
+
+pub(crate) fn push_pat_pun_def_edit(
+    source: &str,
+    span: zed_span::Span,
+    old_ident: &str,
+    new: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+    sites: &mut Vec<RenameSite>,
+    seen: &mut BTreeSet<(usize, usize)>,
+) -> bool {
+    let (s, e) = (span.start.as_usize(), span.end.as_usize());
+    let Some(slice) = source.get(s..e) else {
+        return false;
+    };
+    let after = source.get(e..).unwrap_or("");
+    let ws = after.len() - after.trim_start_matches([' ', '\t']).len();
+    let colon_pos = slice
+        .find(':')
+        .map(|rel| s + rel + 1)
+        .or_else(|| after[ws..].starts_with(':').then_some(e + ws + 1));
+    if let Some(pos) = colon_pos {
+        if seen.insert((pos, pos)) {
+            crate::workspace_fs::push_valid_edit(source, pos, pos, format!(" {new}"), edits);
+            sites.push(RenameSite {
+                start: pos,
+                end: pos,
+                is_def: true,
+                is_pun: true,
+            });
+        }
+        return true;
+    }
+    let trimmed = slice.trim();
+    if trimmed.starts_with('.') {
+        if seen.insert((s, e)) {
+            crate::workspace_fs::push_valid_edit(
+                source,
+                s,
+                e,
+                format!("{old_ident}: .{new}"),
+                edits,
+            );
+            sites.push(RenameSite {
+                start: s,
+                end: e,
+                is_def: true,
+                is_pun: true,
+            });
+        }
+        return true;
+    }
+    if seen.insert((e, e)) {
+        crate::workspace_fs::push_valid_edit(source, e, e, format!(": {new}"), edits);
+        sites.push(RenameSite {
+            start: e,
+            end: e,
+            is_def: true,
+            is_pun: true,
+        });
+    }
+    true
 }

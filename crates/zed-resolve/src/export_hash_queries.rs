@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use zed_hash::FastHashMap;
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{
-    AstArena, Decl, DeclId, Expr, ExprId, Pat, PatId, Stmt, StmtId, Type, TypeId,
+    AstArena, Decl, DeclId, Expr, ExprId, Pat, PatId, Stmt, StmtId, StructField, Type, TypeId,
 };
 
 use crate::export_hash_symbol::{
@@ -349,6 +349,21 @@ fn collect_type_pat_stmt_queries(
                     push_key(keys, w, s, Namespace::Type);
                 }
             }
+            Some(Decl::Struct { fields, .. }) => {
+                for (f_idx, field) in fields.iter().enumerate() {
+                    if let StructField::Import { path, .. } = field {
+                        record_path_type_query(
+                            path,
+                            resolved,
+                            resolved.struct_import_resolution(did, f_idx),
+                            interner,
+                            alias_to_unit,
+                            wildcard_units,
+                            keys,
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -415,7 +430,9 @@ fn is_strictly_local_resolution(resolved: &ResolvedUnit, res: Option<&Resolution
     matches!(
         info.kind,
         DefKind::Param | DefKind::Local | DefKind::TypeParam
-    ) || (info.unit == resolved.unit && !matches!(info.kind, DefKind::Prelude { .. }))
+    ) || (info.unit == resolved.unit
+        && !matches!(info.kind, DefKind::Prelude { .. })
+        && !info.kind.is_overloadable())
 }
 
 fn format_dotted(interner: &StringInterner, path: &[SymId]) -> String {
@@ -439,5 +456,42 @@ const fn def_kind_namespace(kind: DefKind, fallback: Namespace) -> Namespace {
         | DefKind::Local
         | DefKind::Field { .. } => Namespace::Value,
         DefKind::Import { .. } | DefKind::Prelude { .. } => fallback,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PreludeConfig, resolve_unit};
+    use zed_span::FileId;
+    use zed_syntax::parse_module;
+
+    #[test]
+    fn query_helper_edge_branches() {
+        let mut interner = StringInterner::new();
+        let parsed = parse_module(FileId(0), "main() -> int = 1 + 2;\n", &mut interner);
+        let prel = PreludeConfig::standard(&mut interner);
+        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prel);
+        let alias_map = FastHashMap::default();
+        assert!(qualified_receiver_units(&parsed.arena, ExprId(0), &alias_map).is_none());
+        assert!(qualified_receiver_units(&parsed.arena, ExprId(99_999), &alias_map).is_none());
+        assert!(!is_strictly_local_resolution(
+            &resolved,
+            Some(&Resolution::Single(DefId(99_999)))
+        ));
+        assert_eq!(
+            def_kind_namespace(DefKind::Prelude { is_func: false }, Namespace::Type),
+            Namespace::Type
+        );
+        assert_eq!(
+            def_kind_namespace(
+                DefKind::Import {
+                    target_unit: UnitId(0),
+                    target_def: None,
+                },
+                Namespace::Value
+            ),
+            Namespace::Value
+        );
     }
 }

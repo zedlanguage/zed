@@ -196,6 +196,12 @@ fn build_csr_and_binding_maps(
                 group_order.push(key);
                 (e.edge, Vec::new())
             });
+            let overloadable = defs
+                .get(e.def_id)
+                .is_some_and(|info| info.kind.is_overloadable());
+            if e.edge.specificity_rank() > entry.0.specificity_rank() && !overloadable {
+                continue;
+            }
             if seen_defs.insert((e.namespace, e.name, e.def_id)) {
                 entry.1.push(e.def_id);
             }
