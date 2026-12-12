@@ -45,7 +45,7 @@ import resolve.export_hash_local_sort.{
 ///
 /// ## Returns
 /// Pair `(unit_aliases, top_non_local)`.
-local collect_unit_hash_context(arena: AstArena, top_decls: [int]) -> (Map(int, [SymId]), Set(int)) {
+collect_unit_hash_context(arena: AstArena, top_decls: [int]) -> (Map(int, [SymId]), Set(int)) {
   st = loop i {
     initial .aliases: Map(int, [SymId]) = Map();
     initial .top_nl: Set(int) = Set();

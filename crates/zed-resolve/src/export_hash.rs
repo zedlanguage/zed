@@ -154,7 +154,7 @@ fn group_summaries(items: &[ExportSummary]) -> BTreeMap<(&str, &str), Vec<Digest
 
 /// Collects top-level whole-unit import aliases (`import pkg.a [as alias]`) and
 /// non-local top-level bound symbol names for unit-qualifier disambiguation.
-fn collect_unit_hash_context(
+pub(crate) fn collect_unit_hash_context(
     arena: &AstArena,
     top_decls: &[DeclId],
 ) -> (BTreeMap<SymId, Vec<SymId>>, FastHashSet<SymId>) {

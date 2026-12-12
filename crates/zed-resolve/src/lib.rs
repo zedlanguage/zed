@@ -74,6 +74,7 @@ pub use export_hash::{
 pub use export_hash_queries::extract_unit_symbol_queries;
 pub use export_hash_symbol::{
     DefFingerprint, SymbolQueryEntry, SymbolQueryKey, UnitExportFingerprints, UnitSymbolQueries,
+    compute_closed_export_summaries,
 };
 pub use grants::{
     DirectCapabilityUse, GrantPolicy, GrantViolation, UnitGrantInput, check_package_grants,

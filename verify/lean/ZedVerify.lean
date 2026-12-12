@@ -2598,4 +2598,86 @@ private def sgDownstreamQueries : List SymbolQueryModel :=
 #guard resolveQueriedBindings sgOldExports sgDownstreamQueries !=
        resolveQueriedBindings sgNewExportsQueriedEdit sgDownstreamQueries
 
+/-! ### Reference-Closure Soundness for `compute_closed_export_summaries` (`B2` / `N5`) -/
+
+/-- Same-unit declaration graph `(ownDigest, directRefs)` backing
+    `compute_closed_export_summaries` (`crates/zed-resolve/src/export_hash_symbol.rs`). -/
+structure UnitDeclGraph where
+  ownDigest : Nat → Nat
+  refs : Nat → List Nat
+
+/-- Transitive reachability within `fuel` hops in a `UnitDeclGraph`. -/
+inductive ReachesIn (g : UnitDeclGraph) : Nat → Nat → Nat → Prop where
+  | refl (u k : Nat) : ReachesIn g k u u
+  | step {u w v k : Nat} (hEdge : w ∈ g.refs u) (hTail : ReachesIn g k w v) :
+      ReachesIn g (k + 1) u v
+
+/-- Closed-export agreement at root `u`: every declaration `v` reachable from `u`
+    within any hop count `k` has an identical own digest and outgoing reference list
+    in both `g1` and `g2` (models collision-free SCC closure fingerprints `0xF4`/`0xF5`/`0xF6`). -/
+def ClosedAgreement (g1 g2 : UnitDeclGraph) (u : Nat) : Prop :=
+  ∀ k v, ReachesIn g1 k u v → g1.ownDigest v = g2.ownDigest v ∧ g1.refs v = g2.refs v
+
+/-- Callee-first SCC induction step: if `u` matches on its own digest and direct
+    references, and every direct referent `w ∈ g1.refs u` satisfies `ClosedAgreement`,
+    then `u` itself satisfies `ClosedAgreement`. -/
+theorem closed_agreement_of_local_and_refs
+    (g1 g2 : UnitDeclGraph) (u : Nat)
+    (hOwn : g1.ownDigest u = g2.ownDigest u)
+    (hRefs : g1.refs u = g2.refs u)
+    (hSucc : ∀ w, w ∈ g1.refs u → ClosedAgreement g1 g2 w) :
+    ClosedAgreement g1 g2 u := by
+  intro k v hReach
+  cases hReach with
+  | refl => exact ⟨hOwn, hRefs⟩
+  | step hEdge hTail => exact hSucc _ hEdge _ _ hTail
+
+/-- Transitive reference-closure soundness of `CutoffGranularity::PerSymbolQuery`:
+    when every queried upstream export satisfies `ClosedAgreement` (guaranteed under
+    collision-free `compute_closed_export_summaries` when its closed `DefFingerprint`
+    is unchanged), EVERY same-unit declaration `v` transitively reached from any
+    queried export (type alias, struct, constant, transitive callee, or receiver
+    method) is guaranteed bit-for-bit unchanged across the edit. -/
+theorem per_symbol_closed_cutoff_sound
+    (oldUnits newUnits : Nat → UnitDeclGraph)
+    (queries : List SymbolQueryModel)
+    (hClosed : ∀ q, q ∈ queries → ClosedAgreement (oldUnits q.unitId) (newUnits q.unitId) q.symId) :
+    ∀ q, q ∈ queries → ∀ k v, ReachesIn (oldUnits q.unitId) k q.symId v →
+      (oldUnits q.unitId).ownDigest v = (newUnits q.unitId).ownDigest v ∧
+      (oldUnits q.unitId).refs v = (newUnits q.unitId).refs v := by
+  intro q hq k v hReach
+  exact hClosed q hq k v hReach
+
+/--
+info: 'ZedVerify.closed_agreement_of_local_and_refs' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms closed_agreement_of_local_and_refs
+
+/--
+info: 'ZedVerify.per_symbol_closed_cutoff_sound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms per_symbol_closed_cutoff_sound
+
+/-- Executable bounded reference-closure summary over a `UnitDeclGraph` (for `#guard` vectors). -/
+private def closedSummaryBounded (g : UnitDeclGraph) : Nat → Nat → List (Nat × Nat)
+  | 0, u => [(u, g.ownDigest u)]
+  | k + 1, u =>
+      (u, g.ownDigest u) :: (g.refs u).flatMap (fun w => closedSummaryBounded g k w)
+
+-- Unit `u`: `foo (1) -> mid (2) -> T (3)`, unrelated `bar (4)`.
+private def refGraphBase : UnitDeclGraph :=
+  { ownDigest := fun | 1 => 10 | 2 => 20 | 3 => 30 | 4 => 40 | _ => 0
+    refs := fun | 1 => [2] | 2 => [3] | _ => [] }
+
+private def refGraphEditBar : UnitDeclGraph :=
+  { refGraphBase with ownDigest := fun | 1 => 10 | 2 => 20 | 3 => 30 | 4 => 999 | _ => 0 }
+
+private def refGraphEditT : UnitDeclGraph :=
+  { refGraphBase with ownDigest := fun | 1 => 10 | 2 => 20 | 3 => 777 | 4 => 40 | _ => 0 }
+
+#guard closedSummaryBounded refGraphBase 4 1 == closedSummaryBounded refGraphEditBar 4 1
+#guard closedSummaryBounded refGraphBase 4 1 != closedSummaryBounded refGraphEditT 4 1
+
 end ZedVerify

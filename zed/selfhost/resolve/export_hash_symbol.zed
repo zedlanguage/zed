@@ -7,7 +7,23 @@ import hash.digest.{Digest, digest_eq, digest_zero};
 
 import hash.hasher.{hasher_finish, hasher_new, hasher_write_digest, hasher_write_str, hasher_write_tag};
 
-import resolve.export_hash_core.{ExportSummary};
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl};
+
+import resolve.deps.ds.{DiGraph, digraph_add_edge, digraph_build, digraph_builder_new, tarjan_scc};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
+
+import resolve.export_hash.{collect_unit_hash_context, compute_export_summaries};
+
+import resolve.export_hash_common.{decl_bound_syms, strip_annots};
+
+import resolve.export_hash_core.{ExportSummary, RefCollectEnv};
+
+import resolve.export_hash_local_sort.{sort_digests, sort_export_summaries};
+
+import resolve.export_hash_refs.{collect_decl_referenced_syms};
 
 import resolve.model.{Namespace};
 
@@ -175,4 +191,179 @@ unit_symbol_queries_all_unchanged(
     i' = i + 1;
   };
   st.ok
+}
+
+/// Builds the same-unit reference graph over top-level bound symbols: `u -> v` when a declaration of `u`
+/// references `v` unshadowed or `u` is a receiver type exposing method `v` (`O(V + E)`).
+local unit_ref_graph(arena: AstArena, top_decls: [int], interner: StringInterner) -> (
+  Map(int, int),
+  [SymId],
+  DiGraph,
+) {
+  (unit_aliases, top_non_local) = collect_unit_hash_context(arena, top_decls);
+  nodes = loop i {
+    initial .m: Map(int, int) = Map();
+    initial .ns: [SymId] = [];
+    while i < top_decls.len;
+    raw = get_int(top_decls, i, -1);
+    bound = decl_bound_syms(arena, strip_annots(arena, raw));
+    sub = loop j {
+      initial .mm = m;
+      initial .nns = ns;
+      while j < bound.len;
+      pair = bound[j] else #outOfBounds -> (SymId(raw: -1), 0);
+      sym = pair[0];
+      if !mm.contains(sym.raw) {
+        mm' = mm.set(sym.raw, nns.len);
+        nns' = nns.push(sym);
+      };
+    };
+    m' = sub.mm;
+    ns' = sub.nns;
+  };
+  utf8_sym = match interner_get(interner, "Utf8String") { #none -> -1, s -> s.raw };
+  env = RefCollectEnv(unit_aliases:, top_non_local:, local_syms: nodes.m, utf8_string_sym: utf8_sym);
+  b_fin = loop i {
+    initial .b = digraph_builder_new(nodes.ns.len);
+    while i < top_decls.len;
+    raw = get_int(top_decls, i, -1);
+    inner = strip_annots(arena, raw);
+    refs = collect_decl_referenced_syms(arena, raw, env);
+    bound = decl_bound_syms(arena, inner);
+    b1 = loop j {
+      initial .bb = b;
+      while j < bound.len;
+      pair = bound[j] else #outOfBounds -> (SymId(raw: -1), 0);
+      bb' = match nodes.m.get(pair[0].raw) {
+        #notFound -> bb,
+        u -> loop k {
+          initial .bk = bb;
+          while k < refs.len;
+          r = refs[k] else #outOfBounds -> SymId(raw: -1);
+          bk' = match nodes.m.get(r.raw) {
+            #notFound -> bk,
+            v -> if v != u then digraph_add_edge(bk, u, v) else bk,
+          };
+        }.bk,
+      };
+    }.bb;
+    b' = match ast_decl(arena, inner) {
+      #declMethod(dm) -> match nodes.m.get(dm.receiver.raw) {
+        #notFound -> b1,
+        r -> match nodes.m.get(dm.name.raw) {
+          #notFound -> b1,
+          m -> if r != m then digraph_add_edge(b1, r, m) else b1,
+        },
+      },
+      _ -> b1,
+    };
+  }.b;
+  (nodes.m, nodes.ns, digraph_build(b_fin))
+}
+
+/// Computes per-export digests closed over same-unit transitive references (`O((V + E) log V)`).
+///
+/// Mirrors `export_hash_symbol::compute_closed_export_summaries` (`0xF4` / `0xF5` / `0xF6`).
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [top_decls]: Top-level declaration IDs.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Reference-closed `[ExportSummary]` array.
+compute_closed_export_summaries(
+  arena: AstArena,
+  top_decls: [int],
+  interner: StringInterner,
+) -> [ExportSummary] {
+  summaries = compute_export_summaries(arena, top_decls, interner);
+  (node_of, names, graph) = unit_ref_graph(arena, top_decls, interner);
+  scc = tarjan_scc(graph);
+  empty_es: [ExportSummary] = [];
+  own = loop i {
+    initial .m: Map(Utf8String, [ExportSummary]) = Map();
+    while i < summaries.len;
+    m' = match summaries[i] {
+      #outOfBounds -> m,
+      item -> {
+        cur = m.get(item.name) else #notFound -> empty_es;
+        m0 = m.set(item.name, empty_es);
+        m0.set(item.name, cur.push(item))
+      },
+    };
+  }.m;
+  comp_digests = loop ci {
+    initial .cds: [Digest] = [];
+    while ci < scc.components.len;
+    comp: [int] = scc.components[ci] else #outOfBounds -> [];
+    acc = loop ui {
+      initial .mems: [ExportSummary] = [];
+      initial .succs: [Digest] = [];
+      while ui < comp.len;
+      u = get_int(comp, ui, -1);
+      nm = match names[u] { #outOfBounds -> "", s -> interner_resolve_or_empty(interner, s) };
+      parts = own.get(nm) else #notFound -> empty_es;
+      mems' = loop pi {
+        initial .ms = mems;
+        while pi < parts.len;
+        ms' = match parts[pi] { #outOfBounds -> ms, it -> ms.push(it) };
+      }.ms;
+      lo = get_int(graph.offsets, u, 0);
+      hi = get_int(graph.offsets, u + 1, lo);
+      succs' = loop ei {
+        initial .ss = succs;
+        while lo + ei < hi;
+        v = get_int(graph.targets, lo + ei, -1);
+        cv = get_int(scc.component_of, v, -1);
+        ss' = if cv >= 0 && cv != ci { match cds[cv] { #outOfBounds -> ss, d -> ss.push(d) } } else { ss };
+      }.ss;
+    };
+    sorted_mems = sort_export_summaries(acc.mems);
+    sorted_succs = sort_digests(acc.succs);
+    h_mem = loop mi {
+      initial .h = hasher_write_tag(hasher_new(1), 0xF4);
+      while mi < sorted_mems.len;
+      h' = match sorted_mems[mi] {
+        #outOfBounds -> h,
+        it -> hasher_write_digest(hasher_write_str(hasher_write_str(h, it.name), it.kind), it.digest),
+      };
+    }.h;
+    h_fin = loop si {
+      initial .h = hasher_write_tag(h_mem, 0xF5);
+      while si < sorted_succs.len;
+      d = sorted_succs[si] else #outOfBounds -> digest_zero();
+      dup = si > 0 && digest_eq(d, sorted_succs[si - 1] else #outOfBounds -> digest_zero());
+      h' = if dup then h else hasher_write_digest(h, d);
+    }.h;
+    cds' = cds.push(hasher_finish(h_fin));
+  }.cds;
+  loop i {
+    initial .out: [ExportSummary] = [];
+    while i < summaries.len;
+    out' = match summaries[i] {
+      #outOfBounds -> out,
+      item -> {
+        closed_d = match interner_get(interner, item.name) {
+          #none -> item.digest,
+          sym -> match node_of.get(sym.raw) {
+            #notFound -> item.digest,
+            u -> {
+              c = get_int(scc.component_of, u, -1);
+              match comp_digests[c] {
+                #outOfBounds -> item.digest,
+                cl -> hasher_finish(
+                  hasher_write_digest(
+                    hasher_write_digest(hasher_write_tag(hasher_new(1), 0xF6), item.digest),
+                    cl,
+                  ),
+                ),
+              }
+            },
+          },
+        };
+        out.push(item with { digest = closed_d })
+      },
+    };
+  }.out
 }

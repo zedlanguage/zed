@@ -189,8 +189,8 @@ fn make_scoped_unit_src(n_funcs: usize) -> String {
 
 fn bench_scope_graph_build_and_completion_linear() -> BenchRes {
     let rep = check_scaling(
-        "r9_sg_build_and_complete_32_to_256",
-        32,
+        "r9_sg_build_and_complete_256_to_2048",
+        256,
         8,
         |n| {
             let src = make_scoped_unit_src(n);
@@ -211,7 +211,7 @@ fn bench_scope_graph_build_and_completion_linear() -> BenchRes {
         },
     )?;
     log_report(&rep);
-    rep.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
+    rep.assert_work(WorkExpectation::Linear { min_ratio: 6.0 })?;
     rep.assert_bytes(BytesExpectation::MustAllocate)?;
     assert!(rep.work_ratio < HARD_LIMIT_RATIO);
     assert!(

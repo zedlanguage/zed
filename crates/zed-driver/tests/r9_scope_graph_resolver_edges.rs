@@ -380,3 +380,119 @@ use_pun(x: int, y: int, o: Other) -> int {
     assert!(pun_renamed.formatted.contains("Point(px: x, y:)"));
     Ok(())
 }
+
+/// Applies one edit to unit `edited` and returns whether unit `down` was re-evaluated.
+fn reevaluates(units: &[(&str, &str, &[&str])], edited: &str, src: &str, down: &str) -> bool {
+    let inputs = units
+        .iter()
+        .map(|&(name, source, deps)| IncrementalUnitInput {
+            name: name.to_owned(),
+            source: source.to_owned(),
+            deps: deps.iter().map(|d| (*d).to_owned()).collect(),
+        });
+    let Ok((mut sess, _)) =
+        IncrementalWorkspaceSession::from_units(inputs.collect(), per_symbol_cfg())
+    else {
+        return false;
+    };
+    let wave = sess.apply_edits(&[(edited, src)]);
+    wave.is_ok_and(|w| w.evaluated_units.iter().any(|u| u == down))
+}
+
+#[test]
+fn t07_same_unit_references_and_overload_merge_block_cutoff() {
+    // A queried export depends on a public type alias, struct, or constant of its
+    // own unit: editing that sibling must re-evaluate the downstream unit.
+    let d_foo: (&str, &str, &[&str]) =
+        ("d", "import u.{foo};\nf(n: int) -> int = foo(n);\n", &["u"]);
+    let alias = [
+        (
+            "u",
+            "type T = int;\nfoo(x: T) -> T = x;\nbar() -> int = 1;\n",
+            &[][..],
+        ),
+        d_foo,
+    ];
+    assert!(reevaluates(
+        &alias,
+        "u",
+        "type T = f64;\nfoo(x: T) -> T = x;\nbar() -> int = 1;\n",
+        "d"
+    ));
+    // Control: an edit to a sibling that `foo` does not reach still cuts off.
+    assert!(!reevaluates(
+        &alias,
+        "u",
+        "type T = int;\nfoo(x: T) -> T = x;\nbar() -> int = 2;\n",
+        "d"
+    ));
+
+    let konst = [
+        ("u", "K: int = 3;\nfoo(x: int) -> int = x + K;\n", &[][..]),
+        d_foo,
+    ];
+    assert!(reevaluates(
+        &konst,
+        "u",
+        "K: int = 4;\nfoo(x: int) -> int = x + K;\n",
+        "d"
+    ));
+
+    let d_mk: (&str, &str, &[&str]) = ("d", "import u.{mk};\nf() -> int = mk().a;\n", &["u"]);
+    let field = [
+        ("u", "struct S { a: int }\nmk() -> S = S(a: 1);\n", &[][..]),
+        d_mk,
+    ];
+    assert!(reevaluates(
+        &field,
+        "u",
+        "struct S { a: f64 }\nmk() -> S = S(a: 1);\n",
+        "d"
+    ));
+
+    // Transitive: `foo` reaches `T` only through the public callee `mid`.
+    let chain_u = "type T = int;\nmid(x: T) -> T = x;\nfoo(x: int) -> int = mid(x);\n";
+    let chain = [("u", chain_u, &[][..]), d_foo];
+    let chain_edit = "type T = f64;\nmid(x: T) -> T = x;\nfoo(x: int) -> int = mid(x);\n";
+    assert!(reevaluates(&chain, "u", chain_edit, "d"));
+
+    // Transitive through a local helper to a public struct and its method.
+    let local_bridge_u = "struct S { a: int }\nS.get() -> int = this.a;\nlocal h() -> S = S(a: 1);\nfoo(x: int) -> int = x + h().get();\n";
+    let local_bridge = [("u", local_bridge_u, &[][..]), d_foo];
+    let local_bridge_edit = "struct S { a: int }\nS.get() -> int = this.a + 10;\nlocal h() -> S = S(a: 1);\nfoo(x: int) -> int = x + h().get();\n";
+    assert!(reevaluates(&local_bridge, "u", local_bridge_edit, "d"));
+
+    // A struct returned by an export carries its methods: editing a method of
+    // that struct must re-evaluate a caller that reaches it through `mk`.
+    let d_get: (&str, &str, &[&str]) = ("d", "import u.{mk};\nf() -> int = mk().get();\n", &["u"]);
+    let method_u = "struct S { a: int }\nS.get() -> int = this.a;\nmk() -> S = S(a: 1);\n";
+    let method = [("u", method_u, &[][..]), d_get];
+    let method_edit = "struct S { a: int }\nS.get() -> f64 = 1.5;\nmk() -> S = S(a: 1);\n";
+    assert!(reevaluates(&method, "u", method_edit, "d"));
+
+    // A top-level function merges with a wildcard unit's overloads of the same
+    // name, so a new wildcard overload must re-evaluate the caller.
+    let app_fn = "lh(x: int) -> int = x;\nmain() -> f64 = lh(1.5);\n";
+    let merge = [
+        ("w", "other() -> int = 1;\n", &[][..]),
+        ("app", app_fn, &["w"][..]),
+    ];
+    assert!(reevaluates(
+        &merge,
+        "w",
+        "other() -> int = 1;\nlh(x: f64) -> f64 = x;\n",
+        "app"
+    ));
+    // Control: a type declared in the unit beats the wildcard tier, so no merge.
+    let app_ty = "struct P { a: int }\nmain() -> int = P(a: 1).a;\n";
+    let own_ty = [
+        ("w", "other() -> int = 1;\n", &[][..]),
+        ("app", app_ty, &["w"][..]),
+    ];
+    assert!(!reevaluates(
+        &own_ty,
+        "w",
+        "other() -> int = 1;\nstruct P { a: f64 }\n",
+        "app"
+    ));
+}

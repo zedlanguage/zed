@@ -10,11 +10,14 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use zed_ds::{DiGraph, DiGraphBuilder, NodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
-use zed_intern::StringInterner;
-use zed_syntax::ast::{AstArena, DeclId};
+use zed_intern::{StringInterner, SymId};
+use zed_syntax::ast::{AstArena, Decl, DeclId};
 
-use crate::export_hash::{ExportSummary, compute_export_summaries};
+use crate::export_hash::{ExportSummary, collect_unit_hash_context, compute_export_summaries};
+use crate::export_hash_local::{decl_bound_syms, strip_annots};
+use crate::export_hash_refs::{RefCollectEnv, collect_decl_referenced_syms};
 use crate::model::Namespace;
 
 /// Alpha-normalized BLAKE3 fingerprint for one `(symbol_name, Namespace)` export
@@ -85,7 +88,7 @@ impl UnitExportFingerprints {
     /// Computes per-export alpha-normalized fingerprints directly from a parsed unit.
     #[must_use]
     pub fn from_ast(arena: &AstArena, top_decls: &[DeclId], interner: &StringInterner) -> Self {
-        let summaries = compute_export_summaries(arena, top_decls, interner);
+        let summaries = compute_closed_export_summaries(arena, top_decls, interner);
         Self::from_summaries(&summaries)
     }
 
@@ -304,4 +307,125 @@ fn hash_export_slot(ns: Namespace, parts: &[(&'static str, Digest)]) -> DefFinge
         h.write_digest(digest);
     }
     DefFingerprint(h.finish())
+}
+
+/// Per-export digests closed over same-unit references: each digest covers
+/// every top-level declaration of the unit reachable from the export (including
+/// methods exposed by a reachable receiver type), so editing a referenced
+/// sibling type alias, struct, constant, method, or callee invalidates every
+/// export that reaches it. `O((V + E) log V)`.
+#[must_use]
+pub fn compute_closed_export_summaries(
+    arena: &AstArena,
+    top_decls: &[DeclId],
+    interner: &StringInterner,
+) -> Vec<ExportSummary> {
+    let mut summaries = compute_export_summaries(arena, top_decls, interner);
+    let (node_of, names, graph) = unit_ref_graph(arena, top_decls, interner);
+    let scc = tarjan_scc(&graph);
+    let mut own: BTreeMap<&str, Vec<(&'static str, Digest)>> = BTreeMap::new();
+    for item in &summaries {
+        own.entry(item.name.as_str())
+            .or_default()
+            .push((item.kind, item.digest));
+    }
+    // Components come callee-first, so every successor digest is already known.
+    let mut comp_digest: Vec<Digest> = Vec::with_capacity(scc.components.len());
+    for (ci, comp) in scc.components.iter().enumerate() {
+        let mut members = Vec::new();
+        let mut succs = Vec::new();
+        for &u in comp {
+            let name = names
+                .get(u.index())
+                .map_or("", |&s| interner.resolve_or_empty(s));
+            let parts = own.get(name).map_or(&[][..], Vec::as_slice);
+            members.extend(parts.iter().map(|&(kind, digest)| (name, kind, digest)));
+            let targets = graph.successors(u).iter();
+            let comps = targets.filter_map(|&v| scc.component_id(v));
+            succs.extend(
+                comps
+                    .filter(|&cv| cv != ci)
+                    .filter_map(|cv| comp_digest.get(cv)),
+            );
+        }
+        members.sort_unstable();
+        succs.sort_unstable();
+        succs.dedup();
+        let mut h = Hasher::new(Domain::Module);
+        h.write_tag(0xF4);
+        for (name, kind, digest) in members {
+            h.write_str(name);
+            h.write_str(kind);
+            h.write_digest(digest);
+        }
+        h.write_tag(0xF5);
+        for &digest in succs {
+            h.write_digest(digest);
+        }
+        comp_digest.push(h.finish());
+    }
+    for item in &mut summaries {
+        let node = interner.get(&item.name).and_then(|s| node_of.get(&s));
+        let comp = node.and_then(|&u| scc.component_of.get(u));
+        if let Some(&closure) = comp.and_then(|&c| comp_digest.get(c as usize)) {
+            let mut h = Hasher::new(Domain::Module);
+            h.write_tag(0xF6);
+            h.write_digest(item.digest);
+            h.write_digest(closure);
+            item.digest = h.finish();
+        }
+    }
+    summaries
+}
+
+/// Reference graph over the unit's top-level bound symbols: an edge `u -> v`
+/// means a declaration of `u` mentions `v` unshadowed (or `u` is a receiver
+/// type exposing method `v`). `O(V + E)`.
+fn unit_ref_graph(
+    arena: &AstArena,
+    top_decls: &[DeclId],
+    interner: &StringInterner,
+) -> (FastHashMap<SymId, usize>, Vec<SymId>, DiGraph) {
+    let (unit_aliases, top_non_local) = collect_unit_hash_context(arena, top_decls);
+    let mut node_of: FastHashMap<SymId, usize> = FastHashMap::default();
+    let mut names = Vec::new();
+    for &raw in top_decls {
+        for (sym, _) in decl_bound_syms(arena, strip_annots(arena, raw)) {
+            node_of.entry(sym).or_insert_with(|| {
+                names.push(sym);
+                names.len() - 1
+            });
+        }
+    }
+    let env = RefCollectEnv {
+        unit_aliases: &unit_aliases,
+        top_non_local: &top_non_local,
+        local_syms: &node_of,
+        utf8_string_sym: interner.get("Utf8String"),
+    };
+    let node = |i: usize| NodeId(u32::try_from(i).unwrap_or(u32::MAX));
+    let mut builder = DiGraphBuilder::with_nodes(names.len());
+    let mut refs = Vec::new();
+    for &raw in top_decls {
+        refs.clear();
+        collect_decl_referenced_syms(arena, raw, &env, &mut refs);
+        for (sym, _) in decl_bound_syms(arena, strip_annots(arena, raw)) {
+            let Some(&u) = node_of.get(&sym) else {
+                continue;
+            };
+            for v in refs.iter().filter_map(|r| node_of.get(r)) {
+                if *v != u {
+                    builder.add_edge(node(u), node(*v));
+                }
+            }
+        }
+        // A value of the receiver type exposes its methods to every importer.
+        if let Some(Decl::Method { receiver, name, .. }) = arena.decl(strip_annots(arena, raw))
+            && let (Some(&r), Some(&m)) = (node_of.get(receiver), node_of.get(name))
+            && r != m
+        {
+            builder.add_edge(node(r), node(m));
+        }
+    }
+    (node_of, names, builder.build())
 }

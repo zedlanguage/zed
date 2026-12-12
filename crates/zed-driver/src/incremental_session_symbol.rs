@@ -11,13 +11,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use zed_hash::{Domain, FastHashMap, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{
     DefInfo, DefKind, ExportSummary, LexicalEnv, Namespace, PreludeConfig, UnitExportFingerprints,
-    UnitGraph, UnitId, UnitSymbolQueries, Visibility, compute_export_summaries,
+    UnitGraph, UnitId, UnitSymbolQueries, Visibility, compute_closed_export_summaries,
     compute_unit_export_address, extract_all_imports_from_ast, extract_unit_symbol_queries,
     resolve_unit_in_env,
 };
@@ -252,7 +252,7 @@ fn evaluate_unit_per_symbol(
     let source_digest = hash_source_bytes(source);
     let mut interner = Interner::new();
     let parsed = parse_module_with_mode(FileId(0), source, &mut interner, mode);
-    let summaries = compute_export_summaries(&parsed.arena, &parsed.top_decls, &interner);
+    let summaries = compute_closed_export_summaries(&parsed.arena, &parsed.top_decls, &interner);
     let export_digest = compute_unit_export_address(&parsed.arena, &parsed.top_decls, &interner);
     let raw_fp = UnitExportFingerprints::from_summaries(&summaries);
 
@@ -386,7 +386,7 @@ fn collect_explicit_import_paths(
     arena: &zed_syntax::ast::AstArena,
     top_decls: &[zed_syntax::ast::DeclId],
     interner: &Interner,
-) -> HashSet<String> {
+) -> BTreeSet<String> {
     extract_all_imports_from_ast(arena, top_decls)
         .into_iter()
         .map(|spec| {
