@@ -132,6 +132,8 @@ fn symbolic_algebra_bool_zir_parity_and_mutation_negative_control() -> TestRes {
            sym_pow, sym_sub, sym_var};\n\
          import opt.symbolic.assumptions.{binder_assumptions_new, binder_assumptions_push, \
            binder_spec_new, binder_spec_with_domain, iv_at_least, sym_domain_from_interval};\n\
+         import opt.symbolic.integral.{integrate_poly_term};\n\
+         import opt.symbolic.integral_elem.{classify_elem_integral};\n\
          import opt.symbolic.types.{carrier_bool, carrier_int, laws_strict_ieee};\n\
          import span.types.{span_synthetic};\n\
          import zir.codec_bin.{decode_binary};\n\
@@ -223,6 +225,19 @@ probe_symbolic(zir_bytes: [int]) -> Utf8String = {
         }
       }
     },
+  };
+  _ = match integrate_poly_term(1, 1, 2, false) {
+    #notInCarrier -> 0,
+    #notElementary -> 0,
+    #outsideFragment(_) -> 0,
+    pt -> pt.new_exp,
+  };
+  _ = match classify_elem_integral(#expLinear(1), true, false) {
+    #expScaled(_) -> 1,
+    #notInCarrier -> 0,
+    #notElementary -> 0,
+    #outsideFragment(_) -> 0,
+    _ -> 0,
   };
   exp_fmt ++ "|" ++ exp_dig ++ "|" ++ d_poly_fmt ++ "|" ++ d_pow_fmt ++ "|" ++ d_pow_dig ++ "|"
     ++ simp1_fmt ++ "|" ++ simp2_fmt ++ "|" ++ b_sum ++ "|" ++ z_dig

@@ -169,8 +169,8 @@ main() -> (Utf8String, int) = {
     let cap = EvalCap::pure(1, "a1-m3");
     let m3_src = r#"
 main(n: int) -> (f64, f64, int, Utf8String, Utf8String) = {
-    local s32 = f32(0.1);
-    local ti = int(-3.9) else #notFinite -> 0;
+    s32 = f32(0.1);
+    ti = int(-3.9) else #notFinite -> 0;
     (f64(n), f64(s32), ti, Utf8String(n), Utf8String(s32))
 };
 "#;
@@ -314,10 +314,10 @@ fn a4_string_views_m3_and_preallocated() -> TestRes {
     let cap = EvalCap::pure(2, "a4-m3");
     let m3_src = r#"
 main(s: Utf8String) -> (int, int, Utf8String, Utf8String, Utf8String, Utf8String) = {
-    local cps = s::codepoints;
-    local c0 = cps[0] else #outOfBounds -> 0;
-    local sp = s.trim.split(",");
-    local p1 = sp[1] else #outOfBounds -> "";
+    cps = s::codepoints;
+    c0 = cps[0] else #outOfBounds -> 0;
+    sp = s.trim.split(",");
+    p1 = sp[1] else #outOfBounds -> "";
     (s::len, c0, p1, s.lower, s.upper, s.trim)
 };
 "#;

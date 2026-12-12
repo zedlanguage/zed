@@ -1587,6 +1587,15 @@ fn t15_step_dependent_bare_expr_carries_zero_step_and_break_atoms() -> TestRes {
             "f(n: int) -> int = loop i { initial acc = 0; t = acc + 1; acc' = t; until acc' >= n; t };",
             false,
         ),
+        (
+            "loop_push_effect_with_step_bare_requires_oob",
+            "f(n: int, out: OutStream(int)) -> int = loop i {\n\
+                 while i < n;\n\
+                 out <- i;\n\
+                 i\n\
+             };\n",
+            true,
+        ),
     ] {
         let mut interner = Interner::new();
         let (parsed, _, typed) =

@@ -31,7 +31,7 @@ use zed_codegen::{
 };
 use zed_driver::{
     CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig,
-    compile_source_with_mode, format_source_verified, inspect_elf64, run_jit, verify_differential,
+    compile_source_with_mode, format_source_verified, inspect_elf64, run_jit,
     verify_differential_with_mode,
 };
 use zed_syntax::SyntaxMode;
@@ -73,11 +73,7 @@ fn assert_4way_elf(tag: &str, src: &str, mode: SyntaxMode, expected: &str) -> Te
     assert_eq!(jit.live_objects, 0, "[{tag}] RtHeap leak");
     assert_eq!(jit.canonical, expected);
 
-    let rep = if mode == SyntaxMode::Legacy {
-        verify_differential(tag, src, &OracleConfig::default())?
-    } else {
-        verify_differential_with_mode(tag, src, &OracleConfig::default(), mode)?
-    };
+    let rep = verify_differential_with_mode(tag, src, &OracleConfig::default(), mode)?;
     assert_eq!(rep.kernel_canonical, expected);
     assert_eq!(rep.jit_pre_pe_canonical, expected);
     assert_eq!(rep.jit_post_pe_canonical, expected);

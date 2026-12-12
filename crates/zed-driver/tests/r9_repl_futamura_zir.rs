@@ -211,9 +211,9 @@ main() -> (bool, int) = {{
 
     // Mutation control: changing `fz_eval_ops` op 4 (`la * lb` -> `la + lb`) MUST trigger `#parityMismatch`
     // because M4 `fzn_exec_page` in `futamura_native.zed` is completely independent of `fz_eval_ops`.
-    let needle = "else if op == 4 { la * lb }";
+    let needle = "4 -> la * lb,";
     assert!(stack.contains(needle), "missing fz_eval_ops mul needle");
-    let mutated = stack.replacen(needle, "else if op == 4 { la + lb }", 1);
+    let mutated = stack.replacen(needle, "4 -> la + lb,", 1);
     let mut_driver = format!(
         "main() -> bool = match fzir_check_four_mode_parity_src({fn_src}, fzir_build_affine_fn(6, 6, 0), 6, 768) {{ #parityMismatch -> true, _ -> false }};\n"
     );

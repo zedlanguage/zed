@@ -603,13 +603,13 @@ type ReentCb = (int) -> int | #fuelExhausted;
     if n <= 0 { len(x) * 100 + len(y) } else { ping_f(n - 1, y, x) };
 
 call_with_local(n: int) -> int | #fuelExhausted = {
-    local s1 = "hi-" ++ "1";
-    local s2 = "world-" ++ "2";
+    s1 = "hi-" ++ "1";
+    s2 = "world-" ++ "2";
     ping_f(n, s1, s2)
 };
 
 @fuel(2) mk_reent_cb() -> ReentCb | #fuelExhausted = (k: int) -> {
-    local fresh = "reent-" ++ "owned";
+    fresh = "reent-" ++ "owned";
     reent_borrow(k, fresh)
 };
 
@@ -632,7 +632,7 @@ main() -> (int, int, int, int) = (
         "r2_tail_fueled_mutual",
         src,
         &OracleConfig::default(),
-        SyntaxMode::Legacy,
+        SyntaxMode::DotAssign,
     )?;
     assert_eq!(
         rep.kernel_canonical,

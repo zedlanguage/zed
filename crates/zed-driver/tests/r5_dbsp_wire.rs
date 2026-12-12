@@ -261,15 +261,15 @@ main() -> (Stream(ZSet(int, int)), bool, [int], bool, bool, bool) {
 fn compiled_stream_plans_middle_end_stream_fuse_and_trace_order_cert() -> TestRes {
     let src = r#"
 main() -> (int, [(int, (int, int), int)], [(int, (int, int), int)]) = {
-    local raw = zset([(1, 10, 2), (2, 20, 1), (3, -5, 1)]);
-    local d0 = raw.zset_distinct();
-    local f1 = d0.zset_filter(1, 0);
-    local m1 = f1.zset_map(1, 5);
-    local d1 = m1.zset_distinct();
-    local cnt = d1.zset_count();
-    local right = zset([(1, 100, 1), (2, 200, 1)]);
-    local j1 = zset([(1, 5, 1)]).zset_join(right);
-    local j2 = zset([(2, 7, 1)]).zset_join(right);
+    raw = zset([(1, 10, 2), (2, 20, 1), (3, -5, 1)]);
+    d0 = raw.zset_distinct();
+    f1 = d0.zset_filter(1, 0);
+    m1 = f1.zset_map(1, 5);
+    d1 = m1.zset_distinct();
+    cnt = d1.zset_count();
+    right = zset([(1, 100, 1), (2, 200, 1)]);
+    j1 = zset([(1, 5, 1)]).zset_join(right);
+    j2 = zset([(2, 7, 1)]).zset_join(right);
     (cnt, j1, j2)
 };
 "#;
@@ -606,8 +606,8 @@ main() -> ([int], Stream(ZSet(int, int)), int) { run_chain(true) }
     //    MUST fail closed even with recomputed endpoint hashes.
     let src = r#"
 main() -> int = {
-    local _dead = 1 + 2;
-    local raw = zset([(1, 10, 2), (2, 20, 1)]);
+    _dead = 1 + 2;
+    raw = zset([(1, 10, 2), (2, 20, 1)]);
     raw.zset_distinct().zset_filter(1, 0).zset_map(1, 5).zset_distinct().zset_count()
 };
 "#;

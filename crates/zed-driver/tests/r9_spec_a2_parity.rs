@@ -9,7 +9,7 @@
 use std::error::Error;
 
 use zed_driver::{
-    MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_cli_differential_with_mode, verify_differential,
+    MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_cli_differential_with_mode,
     verify_differential_with_mode,
 };
 use zed_syntax::SyntaxMode;
@@ -18,10 +18,7 @@ type TestRes = Result<(), Box<dyn Error>>;
 
 fn assert_4way(tag: &str, src: &str, mode: SyntaxMode, expected_canonical: &str) -> TestRes {
     let cfg = OracleConfig::default();
-    let rep = match mode {
-        SyntaxMode::Legacy => verify_differential(tag, src, &cfg)?,
-        SyntaxMode::DotAssign => verify_differential_with_mode(tag, src, &cfg, mode)?,
-    };
+    let rep = verify_differential_with_mode(tag, src, &cfg, mode)?;
     assert_eq!(rep.kernel_canonical, expected_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, expected_canonical);
     assert_eq!(rep.jit_post_pe_canonical, expected_canonical);

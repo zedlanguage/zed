@@ -353,9 +353,11 @@ main() -> int {
     g0_n = g_tup[0].to("N");
     g1_w = g_tup[1].to("W");
 
-    // jvp & vjp tuple-unit propagation
+    // jvp & vjp tuple-unit propagation + unitless nested derivative (extract_target_units None)
     (jy, jdy) = jvp(pos, 3.0 with units("s"), 1.0 with units("s"));
     (vy, vdx) = vjp(pos, 3.0 with units("s"), 1.0);
+    d2_plain = derivative(derivative((x: f64) -> x * x));
+    d2_val = d2_plain(3.0);
 
     ok_vals = if (v_s without units("m s^-1")) > 29.9 && (v_ms without units("m s^-1")) > 29.9
         && (a_s without units("m s^-2")) > 9.9
@@ -365,6 +367,7 @@ main() -> int {
         && (p_watts without units("W")) > 3.9 && (g1_w without units("W")) > 3.9
         && (jy without units("m")) > 44.9 && (jdy without units("m")) > 29.9
         && (vy without units("m")) > 44.9 && (vdx without units("m s^-1")) > 29.9
+        && d2_val > 1.9
     then 1 else 0;
     ok_u1 = if u_vel == "m/s" && u_app == "m/s" && u_imm == "m/s" then 10 else 0;
     ok_u2 = if u_acc == "m/s^2" && u_back == "m" && u_spos == "m" && u_epos == "m" then 100 else 0;

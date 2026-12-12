@@ -115,7 +115,7 @@ fn owned_rust_prod_files() -> Result<BTreeSet<String>, Box<dyn Error>> {
                 && !p
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with("_tests.rs"))
+                    .is_some_and(|n| n.ends_with("_tests.rs") || n == "tests.rs")
             {
                 let rel = p.strip_prefix(&src_root)?;
                 out.insert(rel.to_string_lossy().replace('\\', "/"));

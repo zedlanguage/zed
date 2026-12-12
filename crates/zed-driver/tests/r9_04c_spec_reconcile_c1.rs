@@ -21,8 +21,8 @@ use zed_codegen::{
 };
 use zed_driver::{
     CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, RunConfig,
-    compile_source, compile_workspace_file, explain_rule, inspect_elf64, run_jit,
-    verify_differential, verify_differential_with_mode,
+    compile_source, compile_source_with_mode, compile_workspace_file, explain_rule, inspect_elf64,
+    run_jit, verify_differential, verify_differential_with_mode,
 };
 use zed_syntax::SyntaxMode;
 
@@ -183,7 +183,12 @@ fn c7_live_emitted_codes_and_explain_rule_roundtrip() -> TestRes {
         ..CompileConfig::default()
     };
     for (code, src) in syntax_cases {
-        let unit = compile_source(code, src, cfg)?;
+        let mode = if code == "E_SYN_LOCAL_INITIAL" {
+            SyntaxMode::Legacy
+        } else {
+            SyntaxMode::DotAssign
+        };
+        let unit = compile_source_with_mode(code, src, cfg, mode)?;
         assert!(
             unit.diagnostics.as_slice().iter().any(|d| d.code == code),
             "expected live diagnostic `{code}`, got: {:?}",

@@ -59,7 +59,8 @@ impl Drop for TempDirGuard {
 }
 
 fn assert_4way(tag: &str, src: &str, want: &str) -> TestRes {
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let dot = to_dot_assign(src);
+    let rep = verify_differential(tag, &dot, &OracleConfig::default())?;
     assert_eq!(rep.max_check_executions, 1);
     assert!(
         rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
@@ -394,9 +395,9 @@ fn r6_linalg_check_and_layout_tiling_integration() -> TestRes {
     let mut env = UnitCheckEnv::with_prelude(&mut interner)?;
     let src = r#"
 contract(a: [f64; 16, 16], b: [f64; 16, 16], d: Diagonal, x: [f64; 16]) -> f64 = {
-    local c = matmul(a, b);
-    local y = matvec(d, x);
-    local z = matvec(c, y);
+    c = matmul(a, b);
+    y = matvec(d, x);
+    z = matvec(c, y);
     dot(y, z)
 };
 "#;
@@ -749,7 +750,8 @@ main() -> (bool, bool, bool, bool, bool, bool, bool, bool, bool) = {
 }
 
 fn verify_wired_linalg_kernel_counts(src: &str, min_kernels: usize) -> TestRes {
-    let unit = compile_source("wired_linalg.zed", src, CompileConfig::default())?;
+    let dot = to_dot_assign(src);
+    let unit = compile_source("wired_linalg.zed", &dot, CompileConfig::default())?;
     assert!(
         !unit.has_errors(),
         "{}",

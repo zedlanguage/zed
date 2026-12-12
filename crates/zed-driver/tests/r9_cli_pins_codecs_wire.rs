@@ -29,8 +29,7 @@ use zed_driver::{
     extract_decl_entries, extract_watch_probes, find_alpha_duplicate_groups,
     find_zir_duplicate_groups, interpret_source, interpret_zir, parse_and_validate_diamond_pins,
     pin_workspace, promote_probe_to_test_row, query_file, query_source, render_query,
-    resolve_diamond_pins, run_native_handle, run_tests_source, verify_differential,
-    verify_differential_with_mode,
+    resolve_diamond_pins, run_native_handle, run_tests_source, verify_differential_with_mode,
 };
 use zed_hash::{Domain, Hasher};
 use zed_kernel::Value;
@@ -458,10 +457,11 @@ main() -> (Any, Any, Any, Any, Any, Any, Any, Any) = {
     )
 };
 ";
-    let rep_legacy = verify_differential(
+    let rep_legacy = verify_differential_with_mode(
         "r9_archive_codecs_legacy",
         legacy_prog,
         &OracleConfig::default(),
+        SyntaxMode::Legacy,
     )?;
     assert_eq!(rep_legacy.kernel_canonical, rep_legacy.jit_pre_pe_canonical);
     assert_eq!(
@@ -505,8 +505,8 @@ log_num(m: MainArgs, _x: int) -> Unit {
     m.stdout <- \"x\";
     ()
 }
-local _unused_a(p: int) -> int = { local q = p + 3; q * 2 };
-local _unused_b(r: int) -> int = { local s = r + 3; s * 2 };
+local _unused_a(p: int) -> int = { q = p + 3; q * 2 };
+local _unused_b(r: int) -> int = { s = r + 3; s * 2 };
 main() -> int = add_one(1) + inc_val(1) + mul_two(2) + pair_sum(1, 2) + bounded(5);
 ";
     // 1. `--type "int -> int"` matches `int -> int` and subtype `int -> int[0..=10]`!

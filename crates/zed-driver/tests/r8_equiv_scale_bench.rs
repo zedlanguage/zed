@@ -400,6 +400,26 @@ fn verify_host_compiler_25_and_libzed_14() -> TestRes {
             if !lz_link.exists() {
                 std::os::unix::fs::symlink(&lz_root, &lz_link)?;
             }
+            if let Some(parent) = repo_root().join(rel).parent() {
+                let mut dirs = vec![parent.to_path_buf()];
+                while let Some(cur) = dirs.pop() {
+                    for ent in fs::read_dir(&cur)? {
+                        let p = ent?.path();
+                        if p.is_dir() {
+                            if p.file_name().is_some_and(|n| n != "libzed") {
+                                dirs.push(p);
+                            }
+                        } else if p.extension().is_some_and(|e| e == "zed") {
+                            let sub = p.strip_prefix(parent)?;
+                            let dst = dir.0.join(sub);
+                            if let Some(dp) = dst.parent() {
+                                fs::create_dir_all(dp)?;
+                            }
+                            fs::copy(&p, &dst)?;
+                        }
+                    }
+                }
+            }
             fs::write(dir.0.join("zed.manifest"), "version = \"0.1.0\";\n")?;
             let entry = dir.0.join("entry.zed");
             fs::write(&entry, &probe)?;
@@ -414,6 +434,23 @@ fn verify_host_compiler_25_and_libzed_14() -> TestRes {
                 )
             );
             link_workspace_to_source(&ws)
+        } else if probe.contains("import ") {
+            let ws = load_workspace_from_file(&repo_root().join(rel), &dot_pkg())?;
+            assert!(
+                !ws.has_errors(),
+                "[{rel}] host ws load failed:\n{}",
+                zed_driver::render_diagnostics(
+                    ws.diagnostics.as_slice(),
+                    &ws.sources,
+                    DiagFormat::Plain
+                )
+            );
+            let body = link_workspace_to_source(&ws);
+            if body.contains("\nmain(") || body.starts_with("main(") {
+                body
+            } else {
+                format!("{body}\nmain() -> int = 1;\n")
+            }
         } else {
             probe
         };

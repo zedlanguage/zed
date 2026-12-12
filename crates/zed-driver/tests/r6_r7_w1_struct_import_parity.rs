@@ -89,7 +89,7 @@ fn r6_r7_u6_positional_lambda_binding_four_way_parity() -> TestRes {
 named_fn(a: int, b: int) -> int = a * 10 + b;
 
 main() -> (int, int, int) = {
-    local w = (a: int, b: int) -> a * 10 + b;
+    w = (a: int, b: int) -> a * 10 + b;
     (
         ((a: int, b: int) -> a * 10 + b)(b: 1, a: 2),
         w(b: 3, a: 4),

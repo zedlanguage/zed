@@ -34,8 +34,9 @@ use zed_codegen::{
     link_executable,
 };
 use zed_driver::{
-    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, SyntaxMode,
-    compile_source_with_mode, inspect_elf64, verify_differential, verify_differential_with_mode,
+    CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig, SyntaxMode,
+    compile_source_with_mode, inspect_elf64, link_workspace_to_source, load_workspace_from_file,
+    verify_differential, verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_resolve::Capability;
@@ -336,7 +337,22 @@ fn pmu_port_zed_passes_4way_differential_canonical_fmt_and_aot_audit() -> TestRe
 
     // 4-way differential parity in `SyntaxMode::DotAssign`:
     // zed-kernel == Pre-PE JIT == Post-PE JIT == stripped < 1 MB AOT ELF (0 leaks).
-    let dot_driver = format!("{src}\n\nmain() -> bool = pmu_self_check();\n");
+    let ws = load_workspace_from_file(
+        &repo_root().join(rel),
+        &PackageConfig {
+            syntax_mode: SyntaxMode::DotAssign,
+            ..PackageConfig::default()
+        },
+    )?;
+    assert!(
+        !ws.has_errors(),
+        "pmu_port workspace errors:\n{}",
+        zed_driver::render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    let linked = link_workspace_to_source(&ws);
+    let dot_driver = format!(
+        "{linked}\n\nmain() -> bool {{\n  v_ok = pmu_eval_scaling(ScalingInput(small_work: 1000, large_work: 8200, small_bytes: 0, large_bytes: 0), #linear, #expectZero);\n  v_bad = pmu_eval_scaling(ScalingInput(small_work: 1000, large_work: 64000, small_bytes: 0, large_bytes: 0), #linear, #expectZero);\n  pmu_verdict_code(v_ok) == 0 && pmu_verdict_code(v_bad) == 1\n}}\n"
+    );
     let oracle_cfg = OracleConfig {
         port_caps: PortCaps::deny_all().with_pmu(true),
         ..OracleConfig::default()

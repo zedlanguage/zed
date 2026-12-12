@@ -15,8 +15,8 @@ fn codec_call_modes_and_type_errors() -> TestRes {
     // Exercise call syntax `decode(...)`, `encode(...)`, `then(...)` and infix `~via~` / `~then~`.
     let call_and_infix = r#"
         main() -> (Any, Any, Any) = {
-            local framed = then(bin_length_prefixed(#w1, #big), bin_u8());
-            local infixed = bin_length_prefixed(#w1, #big) ~then~ bin_u8();
+            framed = then(bin_length_prefixed(#w1, #big), bin_u8());
+            infixed = bin_length_prefixed(#w1, #big) ~then~ bin_u8();
             (decode(bin_u8(), encode(bin_u8(), 42)),
              decode(framed, Bytes(1, 7)),
              Bytes(1, 9) ~via~ infixed)
@@ -79,8 +79,8 @@ fn audit_parity_regressions_agree_across_all_four_tiers() -> TestRes {
             _ -> false,
         };
         main() -> (Any, Any, Any, Any, Any, Any, Any, Any, Any) = {
-            local err = bin_fixed_size(2).then(bin_u8()).encode(999);
-            local split_lines = lines().encode("a,b".split(","));
+            err = bin_fixed_size(2).then(bin_u8()).encode(999);
+            split_lines = lines().encode("a,b".split(","));
             (codec_apply(1, 0, 3r),
              codec_apply(1, 0, true),
              codec_apply(7, 1, 18446744073709551616),

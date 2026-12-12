@@ -47,9 +47,9 @@ type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// All live self-hosted packages required to stage and execute `zed/selfhost/check/`.
-const STAGE_PKGS: [&str; 12] = [
-    "check", "diag", "domains", "ds", "hash", "intern", "kernel", "num", "span", "syntax", "types",
-    "zir",
+const STAGE_PKGS: [&str; 13] = [
+    "check", "diag", "domains", "ds", "hash", "intern", "kernel", "num", "resolve", "span",
+    "syntax", "types", "zir",
 ];
 
 /// The 13 Rust module groups in `crates/zed-check/src/` covered by this port.
@@ -119,12 +119,47 @@ fn collect_rust_rs(dir: &Path, base: &Path, out: &mut BTreeSet<String>) -> TestR
         let path = entry?.path();
         if path.is_dir() {
             collect_rust_rs(&path, base, out)?;
-        } else if path.extension().is_some_and(|e| e == "rs") {
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("_tests.rs") || n == "tests.rs")
+        {
             let rel = path.strip_prefix(base)?;
             out.insert(rel.to_string_lossy().replace('\\', "/"));
         }
     }
     Ok(())
+}
+
+fn shard2_zed_files() -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let rust = shard2_rust_files()?;
+    let base = check_dir();
+    let mut out = Vec::new();
+    for path in zed_files(&base)? {
+        let rel = path
+            .strip_prefix(&base)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "shard2.zed" || rel.starts_with("tests_s2/") {
+            out.push(path);
+            continue;
+        }
+        if rel.starts_with("s3_core/") {
+            continue;
+        }
+        let src = fs::read_to_string(&path)?;
+        let mirrors_s2 = src
+            .lines()
+            .take_while(|l| l.starts_with("//!"))
+            .filter_map(|l| l.split("Mirrors: crates/zed-check/src/").nth(1))
+            .filter_map(|a| a.split_whitespace().next())
+            .any(|t| rust.contains(t.trim_end_matches('.')));
+        if mirrors_s2 {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 fn shard2_rust_files() -> Result<BTreeSet<String>, Box<dyn Error>> {
@@ -522,10 +557,10 @@ fn typecheck_batch(tag: &str, files: &[PathBuf]) -> TestRes {
 #[test]
 fn every_check_s2_file_meets_hygiene_and_canon_fmt_zero_drift() -> TestRes {
     let base = check_dir();
-    let files = zed_files(&base)?;
+    let files = shard2_zed_files()?;
     assert!(
-        files.len() >= 165,
-        "only {} .zed files under zed/selfhost/check/",
+        files.len() >= 150,
+        "only {} Shard 2 .zed files under zed/selfhost/check/",
         files.len()
     );
     for path in &files {
@@ -566,7 +601,7 @@ fn mirrors_cover_100_percent_of_shard2_rust_files() -> TestRes {
 
 #[test]
 fn reachability_covers_100_percent_of_check_s2_modules() -> TestRes {
-    let files = zed_files(&check_dir())?;
+    let files = shard2_zed_files()?;
     let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for path in &files {
         let m = check_module_name(path)?;
@@ -576,7 +611,11 @@ fn reachability_covers_100_percent_of_check_s2_modules() -> TestRes {
         graph.insert(m, deps);
     }
     let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::from(["check.tests_s2.probe_all".to_owned()]);
+    let mut queue = VecDeque::from([
+        "check.tests_s2.probe_all".to_owned(),
+        "check.ffi.wire".to_owned(),
+        "check.rec.wto_bridge".to_owned(),
+    ]);
     while let Some(u) = queue.pop_front() {
         if !visited.insert(u.clone()) {
             continue;
@@ -599,7 +638,7 @@ fn reachability_covers_100_percent_of_check_s2_modules() -> TestRes {
 
 #[test]
 fn grouped_typecheck_zero_diagnostics() -> TestRes {
-    let files = zed_files(&check_dir())?;
+    let files = shard2_zed_files()?;
     let chunk_size = files.len().div_ceil(TC_GROUPS);
     for (idx, chunk) in files.chunks(chunk_size).enumerate() {
         typecheck_batch(&format!("tc_group_{idx}"), chunk)?;

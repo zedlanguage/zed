@@ -19,7 +19,7 @@ use zed_codegen::{
 use zed_driver::{
     BuildConfig, CompileConfig, OracleConfig, RunConfig, SyntaxMode, build_aot,
     compile_source_with_mode, inspect_source_with_cpu_tiers, parse_cpu_tiers_flag, run_jit,
-    verify_differential,
+    verify_differential, verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_span::Span;
@@ -90,15 +90,14 @@ fn nbody_style_sqrt_unboxed_clif_vcode_and_5way_parity() -> TestRes {
             step_clif.contains("fmul") && step_clif.contains("fdiv"),
             "[{mode:?}] expected unboxed fmul/fdiv around sqrt(d2):\n{step_clif}"
         );
-        // The loop body (`block4`) must contain ZERO runtime `call` instructions.
+        // The hot loop block containing `= sqrt ` must contain ZERO runtime `call` instructions.
         let loop_body = step_clif
-            .split("block4:")
-            .nth(1)
-            .and_then(|rest| rest.split("block5:").next())
-            .ok_or("missing tail-loop body block4")?;
+            .split("\nblock")
+            .find(|blk| blk.contains("= sqrt "))
+            .ok_or("missing hot sqrt tail-loop block in CLIF")?;
         assert!(
             !loop_body.contains("call "),
-            "[{mode:?}] hot sqrt loop retained boxed runtime call:\n{loop_body}"
+            "[{mode:?}] hot sqrt loop retained boxed runtime call:\nblock{loop_body}"
         );
 
         let vcode_fns = inspect_module_codegen(
@@ -157,10 +156,11 @@ fn nbody_style_sqrt_unboxed_clif_vcode_and_5way_parity() -> TestRes {
     }
 
     // 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`).
-    let rep = verify_differential(
+    let rep = verify_differential_with_mode(
         "nbody_sqrt_4way",
         NBODY_LOOP_LEGACY,
         &OracleConfig::default(),
+        SyntaxMode::Legacy,
     )?;
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.kernel_canonical, rep.jit_post_pe_canonical);

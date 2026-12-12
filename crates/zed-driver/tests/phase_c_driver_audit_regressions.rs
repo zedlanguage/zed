@@ -225,7 +225,13 @@ fn external_dot_assign_libzed_compat_works_for_mixed_legacy_and_pure_dot_assign(
     };
     fs::write(&entry, main_src)?;
 
-    let cw = compile_workspace_file(&entry, PackageConfig::default())?;
+    let cw = compile_workspace_file(
+        &entry,
+        PackageConfig {
+            syntax_mode: SyntaxMode::Legacy,
+            ..PackageConfig::default()
+        },
+    )?;
     assert!(
         !cw.has_errors(),
         "mixed Legacy + DotAssign libzed errors: {:?}",

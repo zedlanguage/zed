@@ -733,7 +733,124 @@ fn zir_to_kernel_and_ops_cover_mutual_scc_all_consts_gamma_else_and_prims() -> T
     let (_, cf32_v) = b.emit_prim(r_ops, PrimOp::CastToF32, &[cf64_v], f32_f.clone(), sp)?;
     let (_, _cs) = b.emit_prim(r_ops, PrimOp::CastToStr, &[p_ops[0]], any_f.clone(), sp)?;
     let (_, _cf32s) = b.emit_prim(r_ops, PrimOp::CastF32ToStr, &[cf32_v], any_f.clone(), sp)?;
-    let _ = (cf32, cstr, cbytes);
+    for op in [
+        PrimOp::Add,
+        PrimOp::Sub,
+        PrimOp::Mul,
+        PrimOp::Eq,
+        PrimOp::Ne,
+        PrimOp::Xor,
+        PrimOp::Lt,
+        PrimOp::Le,
+        PrimOp::Gt,
+        PrimOp::Ge,
+        PrimOp::And,
+    ] {
+        let (_, _) = b.emit_prim(r_ops, op, &[p_ops[0], c2], any_f.clone(), sp)?;
+    }
+    for op in [PrimOp::Neg, PrimOp::Abs] {
+        let (_, _) = b.emit_prim(r_ops, op, &[p_ops[0]], int_f.clone(), sp)?;
+    }
+    let (_, _idiv) = b.emit_prim(r_ops, PrimOp::Div, &[p_ops[0], c2], int_f.clone(), sp)?;
+    let (_, _fdiv) = b.emit_prim(r_ops, PrimOp::Div, &[cf64_v, cf64_v], f64_f.clone(), sp)?;
+    let (_, arr_v) = b.emit_prim(r_ops, PrimOp::ArrayMake, &[p_ops[0], c2], any_f.clone(), sp)?;
+    let (_, _) = b.emit_prim(r_ops, PrimOp::ArrayGet, &[arr_v, c2], any_f.clone(), sp)?;
+    let (_, _) = b.emit_prim(r_ops, PrimOp::ArrayLen, &[arr_v], int_f.clone(), sp)?;
+    let (_, _) = b.emit_prim(r_ops, PrimOp::ArrayPush, &[arr_v, c2], any_f.clone(), sp)?;
+    let (_, _) = b.emit_prim(r_ops, PrimOp::ArrayPop, &[arr_v], any_f.clone(), sp)?;
+    let (_, _) = b.emit_prim(r_ops, PrimOp::ArraySet, &[arr_v, c2, c2], any_f.clone(), sp)?;
+    let (_, _) = b.emit_prim(
+        r_ops,
+        PrimOp::ArraySlice,
+        &[arr_v, c2, c2],
+        any_f.clone(),
+        sp,
+    )?;
+    let (_, _) = b.emit_prim(
+        r_ops,
+        PrimOp::ArrayConcat,
+        &[arr_v, arr_v],
+        any_f.clone(),
+        sp,
+    )?;
+    let (_, tup_v) = b.emit_prim(r_ops, PrimOp::TupleMake, &[p_ops[0], c2], any_f.clone(), sp)?;
+    let (_, _) = b.emit_prim(r_ops, PrimOp::TupleGet(0), &[tup_v], int_f.clone(), sp)?;
+    let (_, _ais) = b.emit_prim(
+        r_ops,
+        PrimOp::AtomIs(tag_sym),
+        &[p_ops[0]],
+        bool_f.clone(),
+        sp,
+    )?;
+    let (_, _rget) = b.emit_prim(
+        r_ops,
+        PrimOp::RecordGet(tag_sym),
+        &[p_ops[0]],
+        any_f.clone(),
+        sp,
+    )?;
+    let (_, _rwith) = b.emit_prim(
+        r_ops,
+        PrimOp::RecordWith(tag_sym),
+        &[p_ops[0], c2],
+        any_f.clone(),
+        sp,
+    )?;
+    let str_f = EdgeFact::typed(ZirType::Str);
+    let (_, _sc) = b.emit_prim(r_ops, PrimOp::Add, &[cstr, cstr], str_f, sp)?;
+    let port_sym = interner.intern("stdout");
+    let (_, _pc) = b.emit_port_call(
+        r_ops,
+        port_sym,
+        zed_zir::PortOp::Push,
+        &[p_ops[0], cstr],
+        std::slice::from_ref(&any_f),
+        sp,
+    )?;
+    let (_, _pc1) = b.emit_port_call(
+        r_ops,
+        port_sym,
+        zed_zir::PortOp::Push,
+        &[p_ops[0]],
+        std::slice::from_ref(&any_f),
+        sp,
+    )?;
+    // Valid RecordMake + ConstVal::Unit/Rat/F64/Atom + Indirect Apply + Lambda capture + Gamma fwd
+    let (_, c_unit) = b.emit_const(r_ops, ConstVal::Unit, any_f.clone(), sp)?;
+    let (_, c_rat) = b.emit_const(
+        r_ops,
+        ConstVal::Rat(zed_num::Rat::from_int(Int::from(3))),
+        any_f.clone(),
+        sp,
+    )?;
+    let (_, c_f64) = b.emit_const(r_ops, ConstVal::F64(CanonF64::new(1.5)), f64_f.clone(), sp)?;
+    let (_, c_atom) = b.emit_const(r_ops, ConstVal::Atom(tag_sym), any_f.clone(), sp)?;
+    let (_, _rmk_ok) = b.emit_prim(
+        r_ops,
+        PrimOp::RecordMake,
+        &[c_atom, p_ops[0]],
+        any_f.clone(),
+        sp,
+    )?;
+    let (r_cap, p_cap) = b.create_region(
+        RegionKind::Lambda,
+        &[
+            ParamSpec::typed(None, ZirType::Int),
+            ParamSpec::typed(None, ZirType::Int),
+        ],
+    )?;
+    let (_, cap_sum) = b.emit_prim(r_cap, PrimOp::Add, &[p_cap[0], p_cap[1]], int_f.clone(), sp)?;
+    b.set_region_results(r_cap, &[cap_sum])?;
+    let (_, cap_lam) = b.emit_lambda(r_ops, r_cap, 1, 1, &[p_ops[0]], any_f.clone(), sp)?;
+    let (_, _ind) = b.emit_apply(
+        r_ops,
+        ApplyTarget::Indirect,
+        &[cap_lam, c2],
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+    let (_, _lp) = b.emit_load_param(r_ops, 0, int_f.clone(), sp)?;
+    let _ = (cf32, cstr, cbytes, c_unit, c_rat, c_f64);
 
     // 3-way Gamma (hits split_last multi-branch arm!)
     let (r_g0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
@@ -754,11 +871,21 @@ fn zir_to_kernel_and_ops_cover_mutual_scc_all_consts_gamma_else_and_prims() -> T
         sp,
     )?;
 
-    // ElseHandle with explicit default_arm (lines 258-262) + empty-output branch!
-    let (r_eh_body, _) = b.create_region(RegionKind::ElseBody, &[])?;
-    b.set_region_results(r_eh_body, &[g3[0]])?;
-    let (r_eh_arm, _) = b.create_region(RegionKind::ElseHandler, &[])?;
+    // ElseHandle with forwarded input + 2-param handler + explicit default_arm!
+    let (r_eh_body, p_eh_b) = b.create_region(
+        RegionKind::ElseBody,
+        &[ParamSpec::typed(None, ZirType::Int)],
+    )?;
+    b.set_region_results(r_eh_body, &[p_eh_b[0]])?;
+    let (r_eh_arm, p_eh_a) = b.create_region(
+        RegionKind::ElseHandler,
+        &[
+            ParamSpec::typed(None, ZirType::Unknown),
+            ParamSpec::typed(None, ZirType::Int),
+        ],
+    )?;
     let (_, vh1) = b.emit_const(r_eh_arm, ConstVal::Int(Int::from(99)), int_f.clone(), sp)?;
+    let (_, _vh_add) = b.emit_prim(r_eh_arm, PrimOp::Add, &[vh1, p_eh_a[1]], int_f.clone(), sp)?;
     b.set_region_results(r_eh_arm, &[vh1])?;
     let (r_eh_def, _) = b.create_region(RegionKind::ElseHandler, &[])?;
     let (_, vhd) = b.emit_const(r_eh_def, ConstVal::Int(Int::from(0)), int_f.clone(), sp)?;
@@ -771,19 +898,36 @@ fn zir_to_kernel_and_ops_cover_mutual_scc_all_consts_gamma_else_and_prims() -> T
             handler: r_eh_arm,
         }],
         Some(r_eh_def),
-        &[],
+        &[g3[0]],
         std::slice::from_ref(&int_f),
         sp,
     )?;
 
-    // Empty-result function (`[] => Unit`)
-    let (_f_void, r_void, _) = b.begin_function(interner.intern("void_fn"), &[], true, sp)?;
+    // Self-recursive 1-node SCC (hits `is_self_rec == true` in `zir_to_kernel.rs:139`)
+    let (f_self, r_self, p_self) = b.begin_function(
+        interner.intern("self_rec"),
+        &[ParamSpec::typed(None, ZirType::Int)],
+        true,
+        sp,
+    )?;
+    let (_, sr_res) = b.emit_apply(
+        r_self,
+        ApplyTarget::Direct(f_self),
+        &[p_self[0]],
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+    b.set_region_results(r_self, &[sr_res[0]])?;
+
+    // Empty-result function (`[] => Unit`) + 0-output call (`[] => bindings.push`)
+    let (f_void, r_void, _) = b.begin_function(interner.intern("void_fn"), &[], true, sp)?;
     b.set_region_results(r_void, &[])?;
 
-    // Main calls `is_even` & `all_ops_fn`
+    // Main calls `is_even`, `void_fn`, `self_rec`, & `all_ops_fn`
     let (f_main, r_main, _) = b.begin_function(interner.intern("main"), &[], true, sp)?;
     let (_, four) = b.emit_const(r_main, ConstVal::Int(Int::from(4)), int_f.clone(), sp)?;
     let (_, _ev) = b.emit_apply(r_main, ApplyTarget::Direct(f_even), &[four], &[bool_f], sp)?;
+    let (_, _vv) = b.emit_apply(r_main, ApplyTarget::Direct(f_void), &[], &[], sp)?;
     let (_, res) = b.emit_apply(
         r_main,
         ApplyTarget::Direct(f_ops),
@@ -794,9 +938,15 @@ fn zir_to_kernel_and_ops_cover_mutual_scc_all_consts_gamma_else_and_prims() -> T
     b.set_region_results(r_main, &[res[0]])?;
     b.set_region_results(r_ops, &[eh_out[0]])?;
     b.set_entry(f_main);
-    let mod_ok = b.finish();
+    let mut mod_ok = b.finish();
     let k_ok = zir_module_to_kernel_oracle(&mod_ok, &interner)?;
     assert!(k_ok.entry.is_some());
+    mod_ok.entry = Some(f_ops);
+    assert!(
+        zir_module_to_kernel_oracle(&mod_ok, &interner)?
+            .entry
+            .is_none()
+    );
 
     // 3. Error paths in `zir_to_kernel.rs` & `zir_to_kernel_ops.rs`:
     //    (a) Unsupported node (`ParFork`) -> Err(UnsupportedExpr)

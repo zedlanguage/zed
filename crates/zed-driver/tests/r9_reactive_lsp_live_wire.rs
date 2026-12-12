@@ -210,7 +210,7 @@ fn reactive_profiles_retained_ports_commutation_and_negative_controls() -> TestR
 
     let unit = compile_source(
         "port_sites.zed",
-        HOIST_LOOP_LEGACY,
+        HOIST_LOOP_DOT_ASSIGN,
         CompileConfig::at(MiddleEndLevel::Off),
     )?;
     let mut mod_clean = unit
