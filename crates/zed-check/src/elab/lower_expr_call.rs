@@ -60,6 +60,26 @@ pub(crate) fn enter_selected_call(
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
+    enter_selected_call_with_recv(
+        ctx,
+        call_id,
+        receiver.map(ArgSource::Expr),
+        args,
+        ret_fact,
+        span,
+        work,
+    )
+}
+
+pub(crate) fn enter_selected_call_with_recv(
+    ctx: &mut ZirLowerer<'_>,
+    call_id: ExprId,
+    receiver: Option<ArgSource>,
+    args: &[CallArg],
+    ret_fact: EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+) -> Result<(), ElabError> {
     let def_id = ctx
         .typed
         .selected_call(call_id)
@@ -101,7 +121,7 @@ pub(crate) fn enter_selected_call(
     {
         let mut sources = Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
         if let Some(recv) = receiver {
-            sources.push(ArgSource::Expr(recv));
+            sources.push(recv);
         }
         sources.extend(raw_arg_sources(call_id, arg_offset, args));
         let first_ty = sources
@@ -161,6 +181,11 @@ pub(crate) fn eval_arg_source(
             work.push(LowerStep::EnterExpr(e));
             Ok(())
         }
+        ArgSource::PreEvalZir(v, _) => {
+            vals.push(v);
+            Ok(())
+        }
+        ArgSource::PreEvalKernel(_, _) => Ok(()),
         ArgSource::Pun { sym, span, site } => eval_pun_source(ctx, sym, span, site, work, vals),
     }
 }

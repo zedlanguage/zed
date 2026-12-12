@@ -320,7 +320,9 @@ pub(crate) fn materialize_level_refs(
                 if let Some(upd) = st.parsed.primed_updates.get(u) {
                     match upd.kind {
                         PrimedUpdateKind::Direct { expr: e, .. }
-                        | PrimedUpdateKind::CondTree(e) => roots.push(e),
+                        | PrimedUpdateKind::CondTree(e)
+                        | PrimedUpdateKind::MutCall { call_eid: e }
+                        | PrimedUpdateKind::MutFor { for_eid: e, .. } => roots.push(e),
                     }
                 }
             }
@@ -451,9 +453,10 @@ pub(crate) fn materialize_post_checkpoint(ctx: &mut ZirLowerer<'_>, st: &mut Loo
     }
     for upd in &st.parsed.primed_updates {
         match upd.kind {
-            PrimedUpdateKind::Direct { expr: e, .. } | PrimedUpdateKind::CondTree(e) => {
-                roots.push(e)
-            }
+            PrimedUpdateKind::Direct { expr: e, .. }
+            | PrimedUpdateKind::CondTree(e)
+            | PrimedUpdateKind::MutCall { call_eid: e }
+            | PrimedUpdateKind::MutFor { for_eid: e, .. } => roots.push(e),
         }
     }
     roots.extend(st.parsed.until_conds.iter().copied());

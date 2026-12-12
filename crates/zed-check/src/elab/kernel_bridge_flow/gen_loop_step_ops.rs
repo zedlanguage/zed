@@ -93,26 +93,6 @@ pub(super) fn collect_loop_defs(
     }
 }
 
-pub(super) fn eval_kstep_local_slot(
-    ctx: &mut KernelLowerer<'_>,
-    parsed: &ParsedLoopBody,
-    slot: usize,
-    span: Span,
-) -> Result<TermId, ElabError> {
-    if let Some(Some(stmt_idx)) = parsed.step_local_by_slot.get(slot)
-        && let Some(sl_stmt) = parsed.step_local_stmts.get(*stmt_idx)
-    {
-        let raw = ctx.lower_expr_iter(sl_stmt.value)?;
-        return Ok(crate::elab::block_elab::destruct::project_kernel_loop_val(
-            ctx,
-            raw,
-            sl_stmt.proj,
-            sl_stmt.span,
-        ));
-    }
-    Ok(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span))
-}
-
 pub(super) fn eval_klevel_breaks(
     ctx: &mut KernelLowerer<'_>,
     parsed: &ParsedLoopBody,
@@ -360,7 +340,7 @@ pub(super) fn push_kactive_loop(
     true
 }
 
-pub(super) fn wrap_klets(
+pub(crate) fn wrap_klets(
     ctx: &mut KernelLowerer<'_>,
     binds: Vec<(SymId, TermId)>,
     mut body: TermId,
@@ -423,9 +403,11 @@ pub(super) fn finish_kstep_guards(
     let urmark = ctx.gen_state.rebind_undo.len();
     bind_kloop_primed_vars(ctx, loop_defs, next_gv_syms);
     for upd in &parsed.primed_updates {
-        if let Some(&ngs) = next_gv_syms.get(upd.gv_idx) {
-            ctx.bind_scope(upd.primed_sym, ngs);
-            if let Some(&pdef) = ctx.binder_defs.get(&(upd.primed_sym, upd.span)) {
+        if let Some(&ngs) = next_gv_syms.get(upd.gv_idx)
+            && let Some(ps) = upd.primed_sym
+        {
+            ctx.bind_scope(ps, ngs);
+            if let Some(&pdef) = ctx.binder_defs.get(&(ps, upd.span)) {
                 ctx.gen_state.rebind_def(pdef, ngs);
             }
         }

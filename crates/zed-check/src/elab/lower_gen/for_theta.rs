@@ -10,8 +10,7 @@ use zed_syntax::ast::{ExprId, ForGen};
 use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::elab::block_elab::stdio_push::{
-    collect_region_ports, collect_stdio_push_ports, extend_port_facts, extend_port_specs,
-    store_region_ports,
+    collect_region_ports, collect_stdio_push_ports, extend_port_facts, store_region_ports,
 };
 use crate::elab::block_elab::{for_body_has_fallible_discard, split_for_body_uniform};
 use crate::elab::lower_expr_step::ZirLowerer;
@@ -27,6 +26,7 @@ use crate::elab::lower_gen_for_ops::{
 use crate::elab::lower_gen_parse::PrimedUpdateKind;
 use crate::elab::lower_gen_plan::StepItem;
 use crate::elab::lower_gen_tree::commit_primed_val;
+use crate::elab::lower_mut_method::gen_wire::PrimedTreeTarget;
 
 pub(crate) fn finish_for_theta(
     ctx: &mut ZirLowerer<'_>,
@@ -59,7 +59,7 @@ pub(crate) fn finish_for_theta(
     ];
     collect_region_ports(ctx, st.cur_reg, &st.port_syms, &mut cur_res);
     ctx.set_region_results(st.cur_reg, &cur_res);
-    let res_facts = for_theta_res_facts(&st);
+    let res_facts = crate::elab::lower_gen_break::for_theta_res_facts(&st);
     while let Some(fr) = st.gammas.pop() {
         let g = ctx.builder.emit_gamma(
             fr.parent,
@@ -262,6 +262,7 @@ pub(crate) fn init_for_lower_state(
         active_post_eff: None,
         saved_body_val: None,
         pending_discard: None,
+        mut_wave: None,
         is_empty_body,
         iter_kind,
         iter_can_atom,
@@ -326,6 +327,9 @@ fn collect_for_port_syms(
 }
 
 pub(crate) fn for_acc_fact(st: &ForLowerState) -> EdgeFact {
+    if st.mut_wave.is_some() {
+        return st.out_fact.clone();
+    }
     if st.is_empty_body {
         return EdgeFact::typed(ZirType::Unit);
     }
@@ -349,22 +353,6 @@ pub(crate) fn for_carried_facts(st: &ForLowerState) -> Vec<EdgeFact> {
     ];
     extend_port_facts(&mut facts, &st.port_syms);
     facts
-}
-
-pub(crate) fn for_carried_specs(st: &ForLowerState) -> Vec<ParamSpec> {
-    let mut specs: Vec<ParamSpec> = for_carried_facts(st)
-        .into_iter()
-        .take(6)
-        .map(ParamSpec::new)
-        .collect();
-    extend_port_specs(&mut specs, &st.port_syms);
-    specs
-}
-
-fn for_theta_res_facts(st: &ForLowerState) -> Vec<EdgeFact> {
-    let mut out = vec![EdgeFact::typed(ZirType::Bool)];
-    out.extend(for_carried_facts(st));
-    out
 }
 
 pub(crate) fn maybe_append_broken_post_theta_frame(
@@ -424,24 +412,30 @@ pub(crate) fn start_cond_tree_batch(
     let mut rvalue_syms = Vec::new();
     let mut rvalue_seen = FastHashSet::default();
     collect_expr_ident_syms(ctx.ast, &[root], &mut rvalue_syms, &mut rvalue_seen);
-    let mut targets = vec![(
-        first.primed_sym,
+    let fact_of = |gv_idx: usize| {
         st.gen_facts
-            .get(first.gv_idx)
+            .get(gv_idx)
             .cloned()
-            .unwrap_or_else(EdgeFact::unknown),
-    )];
+            .unwrap_or_else(EdgeFact::unknown)
+    };
+    let mut targets = vec![PrimedTreeTarget {
+        base_sym: first.base_sym,
+        primed_sym: first.primed_sym,
+        fact: fact_of(first.gv_idx),
+    }];
     let mut carry_in = vec![first_carry];
     let mut batch_idxs = vec![first_upd_idx];
     let mut seen_gvs = vec![first.gv_idx];
-    if !rvalue_seen.contains(&first.primed_sym) {
+    if !first.primed_sym.is_some_and(|ps| rvalue_seen.contains(&ps)) {
         while let Some(&StepItem::Primed(next_idx)) = st.pending_items.last() {
             let Some(next_upd) = st.parsed.primed_updates.get(next_idx) else {
                 break;
             };
             if !matches!(next_upd.kind, PrimedUpdateKind::CondTree(r2) if r2 == root)
                 || seen_gvs.contains(&next_upd.gv_idx)
-                || rvalue_seen.contains(&next_upd.primed_sym)
+                || next_upd
+                    .primed_sym
+                    .is_some_and(|ps| rvalue_seen.contains(&ps))
             {
                 break;
             }
@@ -452,13 +446,11 @@ pub(crate) fn start_cond_tree_batch(
             seen_gvs.push(next_upd.gv_idx);
             batch_idxs.push(next_idx);
             carry_in.push(next_carry);
-            targets.push((
-                next_upd.primed_sym,
-                st.gen_facts
-                    .get(next_upd.gv_idx)
-                    .cloned()
-                    .unwrap_or_else(EdgeFact::unknown),
-            ));
+            targets.push(PrimedTreeTarget {
+                base_sym: next_upd.base_sym,
+                primed_sym: next_upd.primed_sym,
+                fact: fact_of(next_upd.gv_idx),
+            });
         }
     }
     let mut tree = GenTreeState::new_primed_batch(targets, carry_in, batch_idxs, span);
@@ -482,6 +474,11 @@ pub(crate) fn dispatch_primed_tree_step(
             st.active_tree = Some(tree);
             st.stage = LoopStage::EvalPrimedStmt;
             Some(LoopAdvance::ExecStmt(sid))
+        }
+        TreeStep::EvalMutUpdate { call_eid, mode } => {
+            st.active_tree = Some(tree);
+            st.stage = LoopStage::EvalPrimedVal;
+            Some(LoopAdvance::MutMethod { call_eid, mode })
         }
         TreeStep::Done(final_vals) => {
             for (&u_idx, final_val) in tree.batch_upd_idxs.iter().zip(final_vals) {

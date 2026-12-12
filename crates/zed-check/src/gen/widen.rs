@@ -383,15 +383,7 @@ pub(crate) fn resolve_gen_update_type(
         }
         GenVarUpdateKind::PrimedKeyedPush => resolve_keyed_push_type(env, inputs, upd),
         GenVarUpdateKind::MutMethodCall => {
-            let eid = upd.expr?;
-            let Expr::MutMethodCall { receiver, .. } = inputs.ast.expr(eid)? else {
-                return None;
-            };
-            if matches!(inputs.ast.expr(*receiver), Some(Expr::Name(_))) {
-                env.expr_types.get(eid.0).copied()
-            } else {
-                None
-            }
+            crate::elab::lower_mut_method::widen_mut_call_state_ty(env, inputs.ast, upd.expr?)
         }
     }
 }

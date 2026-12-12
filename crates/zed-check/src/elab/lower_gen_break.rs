@@ -368,3 +368,95 @@ fn emit_trim_oldest_keys_theta(
     let outs = ctx.try_zir(res, (zed_zir::NodeId(0), Vec::new())).1;
     outs.get(3).copied().unwrap_or(map_val)
 }
+
+pub(crate) fn dispatch_loop_break_tree_step(
+    st: &mut crate::elab::lower_gen_body::LoopLowerState,
+    level: u32,
+    tree: crate::elab::lower_gen_branch::GenTreeState,
+    step: crate::elab::lower_gen_branch::TreeStep,
+) -> Option<crate::elab::lower_gen_body::LoopAdvance> {
+    use crate::elab::lower_gen_body::{LoopAdvance, LoopStage};
+    use crate::elab::lower_gen_branch::TreeStep;
+    match step {
+        TreeStep::EvalExpr(e) => {
+            st.active_tree = Some(tree);
+            st.stage = LoopStage::EvalBreakVal(level);
+            Some(LoopAdvance::PushExprs(vec![e]))
+        }
+        TreeStep::ExecStmt(sid) => {
+            st.active_tree = Some(tree);
+            st.stage = LoopStage::EvalBreakStmt(level);
+            Some(LoopAdvance::ExecStmt(sid))
+        }
+        TreeStep::EvalMutUpdate { .. } => None,
+        TreeStep::Done(vals) => {
+            st.level_break_vals.push(vals[0]);
+            None
+        }
+    }
+}
+
+pub(crate) fn handle_tree_match_guard_val(
+    ctx: &mut ZirLowerer<'_>,
+    st: &mut crate::elab::lower_gen_branch::GenTreeState,
+    guard_val: ValueId,
+    break_levels: &zed_hash::FastHashMap<zed_syntax::ast::StmtId, u32>,
+) -> Option<crate::elab::lower_gen_branch::TreeStep> {
+    use crate::elab::lower_gen_branch::{TreeFrame, enter_tree_node};
+    use crate::elab::lower_gen_tree::{MatchStepOut, step_match_guard};
+    let Some(TreeFrame::Match(mf)) = st.frames.pop() else {
+        return None;
+    };
+    match step_match_guard(ctx, st, mf, guard_val, break_levels) {
+        MatchStepOut::Popped => None,
+        MatchStepOut::Yield(step) => Some(step),
+        MatchStepOut::EnterChild(child) => enter_tree_node(ctx, st, child, break_levels),
+    }
+}
+
+pub(crate) fn for_carried_specs(st: &crate::elab::lower_gen_for::ForLowerState) -> Vec<ParamSpec> {
+    let mut specs: Vec<ParamSpec> = crate::elab::lower_gen::for_theta::for_carried_facts(st)
+        .into_iter()
+        .take(6)
+        .map(ParamSpec::new)
+        .collect();
+    crate::elab::block_elab::stdio_push::extend_port_specs(&mut specs, &st.port_syms);
+    specs
+}
+
+pub(crate) fn for_theta_res_facts(st: &crate::elab::lower_gen_for::ForLowerState) -> Vec<EdgeFact> {
+    let mut out = vec![EdgeFact::typed(ZirType::Bool)];
+    out.extend(crate::elab::lower_gen::for_theta::for_carried_facts(st));
+    out
+}
+
+pub(crate) fn dispatch_for_break_tree(
+    ctx: &mut ZirLowerer<'_>,
+    st: &mut crate::elab::lower_gen_for::ForLowerState,
+    tree: crate::elab::lower_gen_branch::GenTreeState,
+    step: crate::elab::lower_gen_branch::TreeStep,
+) -> crate::elab::lower_gen_for::ForAdvance {
+    use crate::elab::lower_gen_branch::TreeStep;
+    use crate::elab::lower_gen_for::{ForAdvance, ForStage};
+    match step {
+        TreeStep::EvalExpr(e) => {
+            st.active_tree = Some(tree);
+            st.stage = ForStage::EvalBreakVal;
+            ForAdvance::PushExprs(vec![e])
+        }
+        TreeStep::ExecStmt(sid) => {
+            st.active_tree = Some(tree);
+            st.stage = ForStage::EvalBreakStmt;
+            ForAdvance::ExecStmt(sid)
+        }
+        TreeStep::EvalMutUpdate { .. } => {
+            st.stage = ForStage::BodyItems;
+            ForAdvance::Continue
+        }
+        TreeStep::Done(vals) => {
+            crate::elab::lower_gen_for_ops::open_for_gamma(ctx, st, vals[0], false, true, None);
+            st.stage = ForStage::BodyItems;
+            ForAdvance::Continue
+        }
+    }
+}

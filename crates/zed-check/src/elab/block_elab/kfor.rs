@@ -9,13 +9,14 @@ use zed_kernel::{Prim, Term, TermId, Value};
 use zed_span::Span;
 use zed_syntax::ast::{ExprId, ForGen, Stmt, StmtId};
 
-pub(crate) use super::kfor_ops::KForState;
 use super::kfor_ops::{
     KForInnerFold, KForStage, bind_kfor_elem, build_kfor_nested_step_body, finish_kfor_inner_step,
     prepare_kfor_iter_src,
 };
+pub(crate) use super::kfor_ops::{KForState, enter_kfor_with_wave};
 use super::kfor_wrap::{
     KForItem, KForSegment, capture_kfor_bind, capture_kfor_decl_items, finalize_kfor_outer,
+    kfor_syms,
 };
 use super::zloop::split_for_body_uniform;
 use crate::elab::ElabError;
@@ -27,9 +28,8 @@ use crate::elab::kernel_bridge_flow::gen_loop_tree::lower_ktree_expr;
 use crate::elab::kernel_bridge_step::{KStep, drain_terms, pop_term};
 use crate::elab::lower_gen_branch::TreeMode;
 use crate::elab::lower_gen_branch::deps::TreeDepCache;
-use crate::elab::lower_gen_for_ops::{ForBodyItem, classify_for_iter_fact};
+use crate::elab::lower_gen_for_ops::ForBodyItem;
 use crate::elab::lower_local_decl::enter_kernel_local_decl;
-use crate::elab::lower_ty::lower_type_to_edge_fact;
 
 /// Schedules strictly iterative `zed-kernel` lowering for `Expr::For` onto the
 /// shared `work` stack and `ctx.gen_state.frames`.
@@ -47,28 +47,17 @@ pub(crate) fn enter_kfor(
     work: &mut Vec<KStep>,
     vals: &mut Vec<TermId>,
 ) {
-    let Some((first, rest)) = gens.split_first() else {
-        vals.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
-        return;
-    };
-    let raw_iter_ty = ctx
-        .typed
-        .expr_type(first.iter)
-        .unwrap_or(ctx.typed.arena.any);
-    let raw_iter_fact = lower_type_to_edge_fact(&ctx.typed.arena, raw_iter_ty);
-    let (iter_kind, _, _, _, iter_can_atom) = classify_for_iter_fact(&raw_iter_fact);
-    let st = KForState::new(
-        first.clone(),
-        rest.to_vec(),
+    enter_kfor_with_wave(
+        ctx,
+        gens,
         guard,
         body,
         inherited_acc,
-        ctx.typed.blocks.is_empty_form(body),
-        iter_kind,
-        iter_can_atom,
+        None,
         span,
+        work,
+        vals,
     );
-    push_kfor_eval(ctx, st, first.iter, work);
 }
 
 /// Advances a [`KForState`] frame until it either suspends waiting for a child
@@ -165,13 +154,14 @@ fn handle_after_iter(
         let body = st.body;
         let acc = st.acc_sym;
         let span = st.span;
+        let mw = st.mut_wave;
         st.stage = KForStage::AfterNestedGen;
         let resume_at = work.len();
         ctx.gen_state.frames.push(KGenFrame {
             resume_at,
             kind: KGenFrameKind::AdvanceFor(Box::new(st)),
         });
-        enter_kfor(ctx, &rem, guard, body, Some(acc), span, work, vals);
+        enter_kfor_with_wave(ctx, &rem, guard, body, Some(acc), mw, span, work, vals);
         return None;
     }
     let split = split_for_body_uniform(ctx.ast, ctx.resolved, ctx.typed, ctx.interner, st.body);
@@ -206,6 +196,12 @@ fn schedule_first_while_or_body(
 fn enter_kfor_body_scope(ctx: &mut KernelLowerer<'_>, mut st: KForState) -> KForState {
     st.body_mark = ctx.sym_undo.len();
     st.body_rmark = ctx.gen_state.rebind_undo.len();
+    if let Some((gv_sym, gv_def, _)) = st.mut_wave {
+        ctx.bind_scope(gv_sym, st.acc_sym);
+        if let Some(d) = gv_def {
+            ctx.gen_state.rebind_def(d, st.acc_sym);
+        }
+    }
     st.item_idx = 0;
     st.in_post_items = false;
     st.stage = KForStage::BodyItems;
@@ -307,6 +303,22 @@ fn dispatch_kfor_stmt(
             Ok(None)
         }
         Stmt::Expr(e) | Stmt::Push { value: e, .. } | Stmt::Emit { value: e, .. } => {
+            if matches!(stmt, Stmt::Expr(_))
+                && let Some((upd_s, lets)) =
+                    crate::elab::lower_mut_method::kernel::try_lower_kfor_mut_wave_expr(
+                        ctx,
+                        st.mut_wave,
+                        e,
+                        sspan,
+                    )?
+            {
+                st.cur_items.extend(
+                    lets.into_iter()
+                        .map(|(sym, val)| KForItem::Let { sym, val }),
+                );
+                st.bare_val_sym = Some(upd_s);
+                return Ok(Some(st));
+            }
             let check_atom = matches!(stmt, Stmt::Expr(_)) && expr_has_loose_atoms(ctx.typed, e);
             st.stage = KForStage::AfterDiscardStmt {
                 check_atom,
@@ -398,7 +410,9 @@ fn start_kfor_acc_and_until(
     mut st: KForState,
     work: &mut Vec<KStep>,
 ) -> Option<KForState> {
-    let next_acc_term = if st.is_empty_body {
+    let next_acc_term = if st.mut_wave.is_some() {
+        kvar(st.bare_val_sym.unwrap_or(st.acc_sym), st.span, ctx)
+    } else if st.is_empty_body {
         kvar(st.acc_sym, st.span, ctx)
     } else {
         let iter_val = if let Some(s) = st.bare_val_sym {
@@ -421,17 +435,6 @@ fn start_kfor_acc_and_until(
     }
     st.stage = KForStage::FinalizeStep;
     Some(st)
-}
-
-fn kfor_syms(st: &KForState) -> (SymId, TermId, SymId, SymId, SymId, SymId) {
-    (
-        st.raw_sym,
-        st.raw_term,
-        st.step_sym,
-        st.i_sym,
-        st.len_sym,
-        st.acc_sym,
-    )
 }
 
 fn handle_after_nested_gen(ctx: &mut KernelLowerer<'_>, st: KForState, vals: &mut Vec<TermId>) {

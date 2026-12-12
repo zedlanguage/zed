@@ -200,3 +200,272 @@ pub fn validate_bound_facet(
     }
     BoundFacetValidation::Valid(u64::try_from(n).unwrap_or(0))
 }
+
+pub(crate) fn register_block_aliases(
+    ctx: &super::flow::FlowScanCtx<'_>,
+    stmts: &[zed_syntax::ast::StmtId],
+    out: &mut super::flow::LoopFlowAnalysis,
+) -> Vec<(SymId, Option<u32>)> {
+    use zed_syntax::ast::{BindTarget, Decl, Stmt, primed_base_name};
+    let mut saved = Vec::new();
+    for &sid in stmts {
+        let targets: Option<&[BindTarget]> = match ctx.arena.stmt(sid) {
+            Some(Stmt::Bind { targets, .. }) => Some(targets),
+            Some(&Stmt::Decl(mut did)) => {
+                while let Some(Decl::Annotated { decl, .. }) = ctx.arena.decl(did) {
+                    did = *decl;
+                }
+                match ctx.arena.decl(did) {
+                    Some(Decl::Bind { targets, .. }) => Some(targets),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(targets) = targets else { continue };
+        for t in targets {
+            if let BindTarget::Name(sym) = *t
+                && primed_base_name(ctx.interner, sym).is_none()
+            {
+                let idx = u32::try_from(out.break_dag.bindings.len()).unwrap_or(u32::MAX);
+                out.break_dag
+                    .bindings
+                    .push(super::checkpoint::BindingNodeInput {
+                        name: sym,
+                        stmt: super::checkpoint::BRANCH_ALIAS_STMT,
+                        deps: Vec::new(),
+                        reads_gen_or_frames: false,
+                        reads_primed: false,
+                    });
+                let prev = out.binding_index.insert(sym, idx);
+                saved.push((sym, prev));
+            }
+        }
+    }
+    saved
+}
+
+pub(crate) fn restore_block_aliases(
+    binding_index: &mut FastHashMap<SymId, u32>,
+    saved: Vec<(SymId, Option<u32>)>,
+) {
+    for (sym, prev) in saved.into_iter().rev() {
+        if let Some(old) = prev {
+            binding_index.insert(sym, old);
+        } else {
+            binding_index.remove(&sym);
+        }
+    }
+}
+
+pub(crate) fn collect_stmt_local_syms(
+    ctx: &super::flow::FlowScanCtx<'_>,
+    sid: zed_syntax::ast::StmtId,
+) -> Vec<SymId> {
+    use zed_syntax::ast::{BindTarget, Decl, Stmt, primed_base_name};
+    let targets: Option<&[BindTarget]> = match ctx.arena.stmt(sid) {
+        Some(Stmt::Bind { targets, .. }) => Some(targets),
+        Some(&Stmt::Decl(mut did)) => {
+            while let Some(Decl::Annotated { decl, .. }) = ctx.arena.decl(did) {
+                did = *decl;
+            }
+            match ctx.arena.decl(did) {
+                Some(Decl::Bind { targets, .. }) => Some(targets),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some(targets) = targets else {
+        return Vec::new();
+    };
+    targets
+        .iter()
+        .filter_map(|t| match *t {
+            BindTarget::Name(sym) if primed_base_name(ctx.interner, sym).is_none() => Some(sym),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn scan_block_expr(
+    ctx: &super::flow::FlowScanCtx<'_>,
+    stmts: &[zed_syntax::ast::StmtId],
+    tail: Option<zed_syntax::ast::ExprId>,
+    owner: super::flow::ReadOwner,
+    in_until: bool,
+    tasks: &mut Vec<super::flow::ScanTask>,
+    out: &mut super::flow::LoopFlowAnalysis,
+) {
+    use super::flow::{ReadOwner, ScanTask};
+    let keep_owner = !matches!(owner, ReadOwner::General);
+    let mut stmt_shadows: Vec<Vec<SymId>> = Vec::new();
+    if keep_owner {
+        tasks.push(ScanTask::PopBlockOwner);
+        let mut all_shadows = Vec::new();
+        for &s in stmts {
+            let syms = collect_stmt_local_syms(ctx, s);
+            all_shadows.extend_from_slice(&syms);
+            stmt_shadows.push(syms);
+        }
+        if !all_shadows.is_empty() {
+            tasks.push(ScanTask::PopShadow(all_shadows));
+        }
+    } else {
+        let saved = register_block_aliases(ctx, stmts, out);
+        if !saved.is_empty() {
+            tasks.push(ScanTask::PopAliases(saved));
+        }
+    }
+    if let Some(t) = tail {
+        tasks.push(ScanTask::Expr {
+            id: t,
+            owner,
+            in_until,
+        });
+    }
+    for (idx, &s) in stmts.iter().enumerate().rev() {
+        if keep_owner
+            && let Some(syms) = stmt_shadows.get_mut(idx)
+            && !syms.is_empty()
+        {
+            tasks.push(ScanTask::PushShadow(std::mem::take(syms)));
+        }
+        tasks.push(ScanTask::Stmt {
+            id: s,
+            top_level: false,
+        });
+    }
+    if keep_owner {
+        tasks.push(ScanTask::PushBlockOwner(owner));
+    }
+}
+
+pub(crate) fn collect_pat_bound_syms(
+    arena: &AstArena,
+    interner: &Interner,
+    root: zed_syntax::ast::PatId,
+) -> Vec<SymId> {
+    use zed_syntax::ast::{Pat, primed_base_name};
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        match arena.pat(pid) {
+            Some(Pat::Name(sym)) if primed_base_name(interner, *sym).is_none() => out.push(*sym),
+            Some(Pat::Atom {
+                fields, positional, ..
+            }) => {
+                stack.extend(positional.iter().copied());
+                for f in fields {
+                    match f.pat {
+                        Some(p) => stack.push(p),
+                        None if primed_base_name(interner, f.name).is_none() => out.push(f.name),
+                        None => {}
+                    }
+                }
+            }
+            Some(Pat::Ctor { fields, .. } | Pat::Record(fields)) => {
+                for f in fields {
+                    match f.pat {
+                        Some(p) => stack.push(p),
+                        None if primed_base_name(interner, f.name).is_none() => out.push(f.name),
+                        None => {}
+                    }
+                }
+            }
+            Some(Pat::Tuple(items) | Pat::Or(items)) => stack.extend(items.iter().copied()),
+            Some(Pat::List { items, rest }) => {
+                stack.extend(items.iter().copied());
+                if let Some(r) = *rest
+                    && primed_base_name(interner, r).is_none()
+                {
+                    out.push(r);
+                }
+            }
+            Some(Pat::Is {
+                binder: Some(sym), ..
+            }) if primed_base_name(interner, *sym).is_none() => out.push(*sym),
+            _ => {}
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+pub(crate) fn push_indexed_scan(
+    keys: &[zed_syntax::ast::IndexKey],
+    value: zed_syntax::ast::ExprId,
+    boundaries: &[zed_syntax::ast::BoundaryItem],
+    owner: super::flow::ReadOwner,
+    tasks: &mut Vec<super::flow::ScanTask>,
+) {
+    for b in boundaries.iter().rev() {
+        tasks.push(super::flow::ScanTask::Expr {
+            id: b.value,
+            owner,
+            in_until: false,
+        });
+        for k in b.keys.iter().rev() {
+            push_key_scan(*k, owner, tasks);
+        }
+    }
+    tasks.push(super::flow::ScanTask::Expr {
+        id: value,
+        owner,
+        in_until: false,
+    });
+    for k in keys.iter().rev() {
+        push_key_scan(*k, owner, tasks);
+    }
+}
+
+fn push_key_scan(
+    key: zed_syntax::ast::IndexKey,
+    owner: super::flow::ReadOwner,
+    tasks: &mut Vec<super::flow::ScanTask>,
+) {
+    let eid = match key {
+        zed_syntax::ast::IndexKey::Bound { iter, .. } => iter,
+        zed_syntax::ast::IndexKey::Expr { expr, .. } => expr,
+    };
+    tasks.push(super::flow::ScanTask::Expr {
+        id: eid,
+        owner,
+        in_until: false,
+    });
+}
+
+pub(crate) fn seed_body_tasks(
+    ctx: &super::flow::FlowScanCtx<'_>,
+    body: zed_syntax::ast::ExprId,
+    tasks: &mut Vec<super::flow::ScanTask>,
+) -> bool {
+    match ctx.arena.expr(body) {
+        Some(zed_syntax::ast::Expr::Block { stmts, tail }) => {
+            if let Some(t) = *tail {
+                tasks.push(super::flow::ScanTask::Expr {
+                    id: t,
+                    owner: super::flow::ReadOwner::General,
+                    in_until: false,
+                });
+            }
+            for &s in stmts.iter().rev() {
+                tasks.push(super::flow::ScanTask::Stmt {
+                    id: s,
+                    top_level: true,
+                });
+            }
+            true
+        }
+        Some(_) => {
+            tasks.push(super::flow::ScanTask::Expr {
+                id: body,
+                owner: super::flow::ReadOwner::General,
+                in_until: false,
+            });
+            true
+        }
+        None => false,
+    }
+}

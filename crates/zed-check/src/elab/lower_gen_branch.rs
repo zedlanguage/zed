@@ -6,7 +6,7 @@
 pub(crate) mod deps;
 
 use zed_hash::FastHashMap;
-use zed_intern::{Interner, SymId};
+use zed_intern::Interner;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, MatchArm, Stmt, StmtId};
 use zed_zir::{ConstVal, EdgeFact, RegionId, RegionKind, ValueId, ZirType};
@@ -17,19 +17,24 @@ use crate::elab::block_elab::destruct::{
     stmt_expr_part,
 };
 use crate::elab::lower_expr_step::{ScopeMark, ZirLowerer};
+use crate::elab::lower_gen_break::handle_tree_match_guard_val;
 use crate::elab::lower_gen_tree::{
     IfFrame, IfPhase, MatchFrame, MatchPhase, MatchStepOut, classify_if_fast, handle_if_cond_val,
-    step_if_frame, step_match_frame, step_match_guard, step_match_scrutinee,
+    step_if_frame, step_match_frame, step_match_scrutinee,
 };
+
+use crate::elab::lower_mut_method::ZirMutMode;
+use crate::elab::lower_mut_method::gen_wire::{PrimedTreeTarget, enter_mut_tree_node};
 
 pub(crate) enum TreeMode {
     Break { target_level: Option<u32> },
-    Primed { targets: Vec<(SymId, EdgeFact)> },
+    Primed { targets: Vec<PrimedTreeTarget> },
 }
 
 pub(crate) enum TreeStep {
     EvalExpr(ExprId),
     ExecStmt(StmtId),
+    EvalMutUpdate { call_eid: ExprId, mode: ZirMutMode },
     Done(Vec<ValueId>),
 }
 
@@ -60,6 +65,7 @@ pub(crate) enum TreeFrame {
     Block(BlockFrame),
     If(IfFrame),
     Match(Box<MatchFrame>),
+    MutSlot(usize),
 }
 
 pub(crate) struct GenTreeState {
@@ -84,7 +90,7 @@ impl GenTreeState {
     }
 
     pub(crate) fn new_primed_batch(
-        targets: Vec<(SymId, EdgeFact)>,
+        targets: Vec<PrimedTreeTarget>,
         carry_in: Vec<ValueId>,
         batch_upd_idxs: Vec<usize>,
         span: Span,
@@ -102,7 +108,7 @@ impl GenTreeState {
     pub(crate) fn res_facts(&self) -> Vec<EdgeFact> {
         match &self.mode {
             TreeMode::Break { .. } => vec![EdgeFact::typed(ZirType::Bool)],
-            TreeMode::Primed { targets } => targets.iter().map(|(_, f)| f.clone()).collect(),
+            TreeMode::Primed { targets } => targets.iter().map(|t| t.fact.clone()).collect(),
         }
     }
 
@@ -174,7 +180,7 @@ pub(crate) fn resume_gen_tree_val(
                 }
                 if let TreeMode::Primed { targets } = &st.mode {
                     for (slot, proj) in hits {
-                        let fact = targets[slot].1.clone();
+                        let fact = targets[slot].fact.clone();
                         st.cur_vals[slot] =
                             project_zir_loop_val(ctx, ctx.cur_region, val, proj, fact, st.span);
                     }
@@ -182,6 +188,13 @@ pub(crate) fn resume_gen_tree_val(
                 if let Some((rhs, sub_idx)) = rhs_sub {
                     bf.phase = BlockPhase::AfterBindThenSubExpr(rhs, sub_idx);
                 }
+            }
+        }
+        Some(TreeFrame::MutSlot(slot)) => {
+            let slot = *slot;
+            let _ = st.frames.pop();
+            if slot < st.cur_vals.len() {
+                st.cur_vals[slot] = val;
             }
         }
         Some(TreeFrame::If(_)) => {
@@ -193,7 +206,7 @@ pub(crate) fn resume_gen_tree_val(
             step_match_scrutinee(mf, val, ctx.mark_scope());
         }
         Some(TreeFrame::Match(_)) => {
-            if let Some(step) = handle_match_guard_val(ctx, st, val, break_levels) {
+            if let Some(step) = handle_tree_match_guard_val(ctx, st, val, break_levels) {
                 return step;
             }
         }
@@ -228,6 +241,7 @@ fn advance_gen_tree(
                     }
                 }
             },
+            TreeFrame::MutSlot(_) => {}
         }
     }
     TreeStep::Done(std::mem::take(&mut st.cur_vals))
@@ -290,6 +304,7 @@ pub(crate) fn enter_tree_node(
             push_match_frame(ctx, st, scrutinee, arms);
             Some(TreeStep::EvalExpr(scrutinee))
         }
+        Expr::MutMethodCall { .. } => enter_mut_tree_node(ctx, st, eid),
         _ => {
             st.cur_vals = st.default_vals(ctx, ctx.cur_region, &st.cur_vals);
             None
@@ -415,7 +430,7 @@ fn step_block_bind_stmt(
             .filter_map(|(pidx, t)| match t {
                 BindTarget::Name(s) => ptargets
                     .iter()
-                    .position(|(ps, _)| ps == s)
+                    .position(|pt| pt.primed_sym == Some(*s))
                     .map(|slot| (slot, loop_bind_proj(targets, meta, pidx))),
                 _ => None,
             })
@@ -479,20 +494,4 @@ fn finish_block_frame(
     }
     ctx.rollback_scope(bf.mark);
     cur
-}
-
-fn handle_match_guard_val(
-    ctx: &mut ZirLowerer<'_>,
-    st: &mut GenTreeState,
-    guard_val: ValueId,
-    break_levels: &FastHashMap<StmtId, u32>,
-) -> Option<TreeStep> {
-    let Some(TreeFrame::Match(mf)) = st.frames.pop() else {
-        return None;
-    };
-    match step_match_guard(ctx, st, mf, guard_val, break_levels) {
-        MatchStepOut::Popped => None,
-        MatchStepOut::Yield(step) => Some(step),
-        MatchStepOut::EnterChild(child) => enter_tree_node(ctx, st, child, break_levels),
-    }
 }

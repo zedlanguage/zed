@@ -14,8 +14,9 @@ use crate::elab::block_elab::stdio_push::{
 };
 use crate::elab::lower_expr_step::{ZirLowerer, pop_val};
 pub(crate) use crate::elab::lower_gen::for_theta::{
-    emit_for_step_lt, finish_for_theta, for_acc_fact, for_carried_specs,
+    emit_for_step_lt, finish_for_theta, for_acc_fact,
 };
+pub(crate) use crate::elab::lower_gen_break::for_carried_specs;
 use crate::elab::lower_gen_for::{ForGuardGamma, ForLowerState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +167,7 @@ pub(crate) fn setup_for_theta_entry(
     ctx.cur_region = theta_body;
     st.scope_mark = ctx.mark_scope();
     bind_for_elem(ctx, st);
+    crate::elab::lower_mut_method::gen_wire::bind_zir_for_mut_wave_var(ctx, st);
     true
 }
 

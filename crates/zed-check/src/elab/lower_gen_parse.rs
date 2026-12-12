@@ -18,6 +18,7 @@ use crate::elab::block_elab::destruct::{
 use crate::elab::block_elab::stdio_push::{collect_stdio_push_ports, stmt_loop_push_or_emit};
 use crate::elab::lower_expr_step::ZirLowerer;
 use crate::elab::lower_gen::frames_demand::analyze_self_lookbacks;
+use crate::elab::lower_mut_method::gen_wire::{peel_annot_expr, try_record_mut_or_for_update};
 use crate::gen_check::GenLoopPlan;
 use crate::gen_check::boundary_expr::extract_index_key_const_interval;
 
@@ -46,11 +47,14 @@ pub(crate) struct StepLocalStmt {
 pub(crate) enum PrimedUpdateKind {
     Direct { expr: ExprId, proj: LoopBindProj },
     CondTree(ExprId),
+    MutCall { call_eid: ExprId },
+    MutFor { for_eid: ExprId, call_eid: ExprId },
 }
 
 pub(crate) struct PrimedUpdateStmt {
     pub(crate) gv_idx: usize,
-    pub(crate) primed_sym: SymId,
+    pub(crate) base_sym: SymId,
+    pub(crate) primed_sym: Option<SymId>,
     pub(crate) kind: PrimedUpdateKind,
     pub(crate) span: Span,
 }
@@ -369,7 +373,8 @@ fn classify_loop_bind(
         {
             out.primed_updates.push(PrimedUpdateStmt {
                 gv_idx,
-                primed_sym: sym,
+                base_sym,
+                primed_sym: Some(sym),
                 kind: PrimedUpdateKind::Direct { expr: value, proj },
                 span,
             });
@@ -407,6 +412,7 @@ fn scan_expr_breaks_and_updates(
     break_idx: &mut usize,
     out: &mut ParsedLoopBody,
 ) {
+    let clean_root = peel_annot_expr(ast, root);
     let mut levels_seen: FastHashSet<u32> = FastHashSet::default();
     let mut gvs_seen: FastHashSet<usize> = FastHashSet::default();
     let mut stack = vec![PreOrderItem::Expr(root)];
@@ -429,7 +435,8 @@ fn scan_expr_breaks_and_updates(
                         {
                             out.primed_updates.push(PrimedUpdateStmt {
                                 gv_idx,
-                                primed_sym: sym,
+                                base_sym,
+                                primed_sym: Some(sym),
                                 kind: PrimedUpdateKind::CondTree(root),
                                 span: bspan,
                             });
@@ -440,33 +447,48 @@ fn scan_expr_breaks_and_updates(
                     stack.push(PreOrderItem::Expr(e));
                 }
             }
-            PreOrderItem::Expr(cur) => match ast.expr(cur) {
-                Some(Expr::Annotated { expr, .. }) => stack.push(PreOrderItem::Expr(*expr)),
-                Some(Expr::Block { stmts, tail }) => {
-                    if let Some(t) = tail {
-                        stack.push(PreOrderItem::Expr(*t));
-                    }
-                    for &sid in stmts.iter().rev() {
-                        stack.push(PreOrderItem::Stmt(sid));
-                    }
+            PreOrderItem::Expr(cur) => {
+                if try_record_mut_or_for_update(
+                    ast,
+                    interner,
+                    plan,
+                    gv_idx_map,
+                    root,
+                    clean_root,
+                    cur,
+                    &mut gvs_seen,
+                    out,
+                ) {
+                    continue;
                 }
-                Some(Expr::If {
-                    then_branch,
-                    else_branch,
-                    ..
-                }) => {
-                    if let Some(eb) = else_branch {
-                        stack.push(PreOrderItem::Expr(*eb));
+                match ast.expr(cur) {
+                    Some(Expr::Annotated { expr, .. }) => stack.push(PreOrderItem::Expr(*expr)),
+                    Some(Expr::Block { stmts, tail }) => {
+                        if let Some(t) = tail {
+                            stack.push(PreOrderItem::Expr(*t));
+                        }
+                        for &sid in stmts.iter().rev() {
+                            stack.push(PreOrderItem::Stmt(sid));
+                        }
                     }
-                    stack.push(PreOrderItem::Expr(*then_branch));
-                }
-                Some(Expr::Match { arms, .. }) => {
-                    for arm in arms.iter().rev() {
-                        stack.push(PreOrderItem::Expr(arm.body));
+                    Some(Expr::If {
+                        then_branch,
+                        else_branch,
+                        ..
+                    }) => {
+                        if let Some(eb) = else_branch {
+                            stack.push(PreOrderItem::Expr(*eb));
+                        }
+                        stack.push(PreOrderItem::Expr(*then_branch));
                     }
+                    Some(Expr::Match { arms, .. }) => {
+                        for arm in arms.iter().rev() {
+                            stack.push(PreOrderItem::Expr(arm.body));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
         }
     }
 }

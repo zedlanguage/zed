@@ -358,6 +358,12 @@ fn enter_ctrl_or_call_expr(
             }
             enter_selected_call(ctx, eid, Some(receiver), &args, fact, span, work)
         }
+        Expr::MutMethodCall { .. } => crate::elab::lower_mut_method::enter_zir_mut_method(
+            ctx,
+            eid,
+            crate::elab::lower_mut_method::ZirMutMode::ExprOnly,
+            work,
+        ),
         Expr::InfixCall { lhs, rhs, .. } => enter_infix_call(ctx, eid, lhs, rhs, fact, span, work),
         Expr::Else { expr: base, arms } => {
             work.push(LowerStep::EnterElse {

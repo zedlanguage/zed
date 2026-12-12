@@ -52,6 +52,7 @@ pub(crate) struct KForState {
     pub(super) guard: Option<ExprId>,
     pub(super) body: ExprId,
     pub(super) inherited_acc: Option<SymId>,
+    pub(super) mut_wave: Option<(SymId, Option<zed_resolve::DefId>, ExprId)>,
     pub(super) is_empty_body: bool,
     pub(super) iter_kind: ForIterKind,
     pub(super) iter_can_atom: bool,
@@ -110,6 +111,7 @@ impl KForState {
             guard,
             body,
             inherited_acc,
+            mut_wave: None,
             is_empty_body,
             iter_kind,
             iter_can_atom,
@@ -443,4 +445,46 @@ fn build_kfor_inner_tail(
         span,
     );
     klet(next_acc_sym, next_acc_term, after_until, span, ctx)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "for-entry scheduler takes ctx, generator clauses, guard, body, inherited acc, mut wave, span, worklist, and values"
+)]
+pub(crate) fn enter_kfor_with_wave(
+    ctx: &mut KernelLowerer<'_>,
+    gens: &[ForGen],
+    guard: Option<ExprId>,
+    body: ExprId,
+    inherited_acc: Option<SymId>,
+    mut_wave: Option<(SymId, Option<zed_resolve::DefId>, ExprId)>,
+    span: Span,
+    work: &mut Vec<crate::elab::kernel_bridge_step::KStep>,
+    vals: &mut Vec<TermId>,
+) {
+    let Some((first, rest)) = gens.split_first() else {
+        vals.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
+        return;
+    };
+    let raw_iter_ty = ctx
+        .typed
+        .expr_type(first.iter)
+        .unwrap_or(ctx.typed.arena.any);
+    let raw_iter_fact =
+        crate::elab::lower_ty::lower_type_to_edge_fact(&ctx.typed.arena, raw_iter_ty);
+    let (iter_kind, _, _, _, iter_can_atom) =
+        crate::elab::lower_gen_for_ops::classify_for_iter_fact(&raw_iter_fact);
+    let mut st = KForState::new(
+        first.clone(),
+        rest.to_vec(),
+        guard,
+        body,
+        inherited_acc,
+        ctx.typed.blocks.is_empty_form(body),
+        iter_kind,
+        iter_can_atom,
+        span,
+    );
+    st.mut_wave = mut_wave;
+    super::stdio_push::push_kfor_eval_with_port(ctx, st, first.iter, None, span, work);
 }

@@ -1143,3 +1143,354 @@ main() -> int {
     let _ = assert_four_way_dot("condtree_deps_annotated_match_local_fn", src, "int:10723")?;
     Ok(())
 }
+
+#[test]
+fn t13_checkpoint_cycles_destruct_and_nested_primed_parity() -> TestRes {
+    // 1. Nested-block primed cycle, multi-target destructuring cycle, and branch-local alias chain cycle.
+    for (tag, bad_src) in [
+        (
+            "nested_primed_cycle",
+            r#"main() -> int {
+    r = loop i {
+        initial .a = 0;
+        initial .b = 0;
+        while i < 2;
+        if i == 0 {
+            a' = b' + 1;
+            b' = a' + 1;
+        };
+    };
+    r.a + r.b
+}"#,
+        ),
+        (
+            "multi_target_destruct_cycle",
+            r#"main() -> int {
+    r = loop i {
+        initial .a = 0;
+        while i < 2;
+        x, a' = (a' + 1, x + 1);
+        if x > 0 { break; };
+    };
+    r.a
+}"#,
+        ),
+        (
+            "branch_alias_chain_cycle",
+            r#"main() -> int {
+    r = loop i {
+        initial .a = 0;
+        while i < 2;
+        if i == 0 {
+            t1 = a';
+            t2 = t1 + 1;
+            a' = t2 + 1;
+        };
+    };
+    r.a
+}"#,
+        ),
+    ] {
+        let mut interner = Interner::new();
+        let (parsed, _res, typed) = check_module_source_with_config(
+            FileId(0),
+            bad_src,
+            &mut interner,
+            CheckConfig::DOT_ASSIGN,
+        );
+        assert!(parsed.errors.is_empty(), "{tag} parse: {:?}", parsed.errors);
+        assert!(
+            typed
+                .diags
+                .as_slice()
+                .iter()
+                .any(|d| d.code.as_str() == E_GEN_BREAK_CHECKPOINT_CYCLE),
+            "{tag}: expected {E_GEN_BREAK_CHECKPOINT_CYCLE}, got: {:?}",
+            typed.diags
+        );
+    }
+
+    // 2. Illegal primed read nested inside a `while` guard block (`E_GEN_PRIMED_READ`).
+    let bad_while_src = r#"main() -> int {
+    r = loop i {
+        initial .a = 0;
+        while { t = a'; t < 3 };
+        a' = a + 1;
+    };
+    r.a
+}"#;
+    let mut interner = Interner::new();
+    let (parsed, _res, typed) = check_module_source_with_config(
+        FileId(0),
+        bad_while_src,
+        &mut interner,
+        CheckConfig::DOT_ASSIGN,
+    );
+    assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
+    assert!(
+        typed
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code.as_str() == "E_GEN_PRIMED_READ"),
+        "expected E_GEN_PRIMED_READ for nested while block, got: {:?}",
+        typed.diags
+    );
+
+    // 3. Valid multi-target destructuring across `break;` + nested primed block (`42099`) 4-way parity.
+    let ok_src = r#"
+step_pair(i: int, cur: int) -> (int, int) = (i, cur + i + 1);
+
+destruct_break() -> int {
+    r = loop i {
+        initial .b = 0;
+        while i < 5;
+        x, b' = step_pair(i, b);
+        if x == 3 { break; };
+    };
+    r.b
+}
+
+nested_primed_b2() -> int {
+    (fa, fb) = loop i {
+        initial a = 0;
+        initial b = 0;
+        while i < 1;
+        if i == 0 {
+            a' = {
+                b' = 99;
+                42
+            };
+        };
+        (a', b')
+    };
+    fa * 1000 + fb
+}
+
+inner_shadow_step_local() -> int {
+    r = loop i {
+        initial .acc = 0;
+        while i < 3;
+        pair = match i {
+            0 -> {
+                (s2, _) = (acc + 10, 0);
+                (s2, 1)
+            },
+            s2 -> (acc + s2, 1),
+        };
+        (s2, tag) = pair;
+        acc' = s2 + tag;
+    };
+    r.acc
+}
+
+main() -> int = destruct_break() * 100000 + nested_primed_b2() + inner_shadow_step_local();
+"#;
+    // destruct_break: i=0 -> b=1, i=1 -> b=3, i=2 -> b=6, i=3 -> break => 6 -> *100000 = 600000
+    // nested_primed_b2: 42099
+    // inner_shadow_step_local: i=0 -> 11, i=1 -> 13, i=2 -> 16 => 16
+    // total = 642115
+    let _ = assert_four_way_dot(
+        "b1_b2_destruct_break_and_nested_primed",
+        ok_src,
+        "int:642115",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn t14_mut_method_call_4way_parity() -> TestRes {
+    let src_part1 = r#"
+struct Counter { n: int }
+struct Pair { a: Counter, b: Counter }
+
+Counter.bump(d: int) -> Counter = Counter(n: this.n + d);
+Counter.bump_get(d: int) -> (Counter, int) = (Counter(n: this.n + d), this.n);
+
+run_direct() -> int {
+    r = loop i {
+        initial .c = Counter(n: 10);
+        while i < 3;
+        c*.bump(d: i);
+    };
+    r.c.n
+}
+
+run_field() -> int {
+    r = loop i {
+        initial .p = Pair(a: Counter(n: 2), b: Counter(n: 5));
+        while i < 3;
+        p.a*.bump(d: i + 1);
+    };
+    r.p.a.n * 10 + r.p.b.n
+}
+
+run_index() -> int {
+    r = loop i {
+        initial .grid = [Counter(n: 10), Counter(n: 20), Counter(n: 30)];
+        while i < 3;
+        grid[i]*.bump(d: i + 1);
+    };
+    g0 = r.grid[0] else #outOfBounds -> Counter(n: 0);
+    g1 = r.grid[1] else #outOfBounds -> Counter(n: 0);
+    g2 = r.grid[2] else #outOfBounds -> Counter(n: 0);
+    g0.n + g1.n + g2.n
+}
+
+run_pair_ret() -> int {
+    r = loop i {
+        initial .c = Counter(n: 10);
+        initial .acc = 0;
+        while i < 3;
+        prev = c*.bump_get(d: i + 1);
+        acc' = acc + prev;
+    };
+    r.c.n * 100 + r.acc
+}
+
+main() -> int = run_direct() * 100000000 + run_field() * 1000000 + run_index() * 10000 + run_pair_ret();
+"#;
+    // direct=13, field=85, index=66, pair=1634 -> 1385661634
+    let _ = assert_four_way_dot(
+        "b3_mut_method_direct_field_index_pair",
+        src_part1,
+        "int:1385661634",
+    )?;
+
+    let src_part2 = r#"
+struct Counter { n: int }
+
+Counter.bump(d: int) -> Counter = Counter(n: this.n + d);
+
+run_cond() -> int {
+    r = loop i {
+        initial .c = Counter(n: 1);
+        while i < 4;
+        if i mod 2 == 0 {
+            c*.bump(d: 10);
+        } else {
+            c*.bump(d: 1);
+        };
+    };
+    r.c.n
+}
+
+run_for_wave() -> int {
+    r = loop step {
+        initial .grid = [Counter(n: 1), Counter(n: 2), Counter(n: 3)];
+        while step < 2;
+        for j in 0..<3 {
+            grid[j]*.bump(d: step + 1);
+        };
+    };
+    g0 = r.grid[0] else #outOfBounds -> Counter(n: 0);
+    g1 = r.grid[1] else #outOfBounds -> Counter(n: 0);
+    g2 = r.grid[2] else #outOfBounds -> Counter(n: 0);
+    g0.n + g1.n + g2.n
+}
+
+run_push() -> int {
+    r = loop i {
+        initial .xs = [1];
+        while i < 3;
+        xs*.push(i + 2);
+    };
+    last = r.xs[3] else #outOfBounds -> 0;
+    r.xs.len() * 10 + last
+}
+
+run_standalone() -> int = Counter(n: 5)*.bump(d: 7).n;
+
+main() -> int = run_cond() * 1000000 + run_for_wave() * 10000 + run_push() * 100 + run_standalone();
+"#;
+    // cond=23, for_wave=15, push=44, standalone=12 -> 23154412
+    let _ = assert_four_way_dot(
+        "b3_mut_method_cond_for_wave_push_standalone",
+        src_part2,
+        "int:23154412",
+    )?;
+
+    let src_part3 = r#"
+struct Counter { n: int }
+
+Counter.bump(d: int) -> Counter = Counter(n: this.n + d);
+Counter.bump_get(d: int) -> (Counter, int) = (Counter(n: this.n + d), this.n);
+step_pair(p: (int, int), d: int) -> (int, int) = (p[0] + d, p[1] + 1);
+
+run_map_index() -> int {
+    r = loop i {
+        initial .m = Map().set("a", Counter(n: 10)).set("b", Counter(n: 20));
+        while i < 2;
+        m["a"]*.bump(d: i + 1);
+    };
+    ca = r.m["a"] else #notFound -> Counter(n: 0);
+    cb = r.m["b"] else #notFound -> Counter(n: 0);
+    ca.n * 100 + cb.n
+}
+
+run_standalone_pair() -> int = Counter(n: 5)*.bump_get(d: 7);
+
+run_tuple_carrier() -> int {
+    r = loop i {
+        initial .p = (1, 0);
+        while i < 3;
+        p*.step_pair(i + 1);
+    };
+    r.p[0] * 10 + r.p[1]
+}
+
+run_one_arm_and_annot() -> int {
+    r = loop i {
+        initial .c = Counter(n: 1);
+        while i < 4;
+        if i mod 2 == 0 {
+            @inline c*.bump(d: 5);
+        };
+    };
+    r.c.n
+}
+
+run_for_multi_stmt() -> int {
+    r = loop step {
+        initial .grid = [Counter(n: 2), Counter(n: 4)];
+        while step < 2;
+        for j in 0..<2 {
+            delta = step + j + 1;
+            grid[j]*.bump(d: delta);
+        };
+    };
+    g0 = r.grid[0] else #outOfBounds -> Counter(n: 0);
+    g1 = r.grid[1] else #outOfBounds -> Counter(n: 0);
+    g0.n + g1.n
+}
+
+main() -> int = run_map_index() * 1000000 + run_standalone_pair() * 100000
+    + run_tuple_carrier() * 1000 + run_one_arm_and_annot() * 10 + run_for_multi_stmt();
+"#;
+    // map_index: a=13, b=20 -> 1320 (*1e6 = 1320000000)
+    // standalone_pair: 5 (*1e5 = 500000)
+    // tuple_carrier: p=(7, 3) -> 73 (*1e3 = 73000)
+    // one_arm_and_annot: 1 + 5 + 5 = 11 (*10 = 110)
+    // for_multi_stmt: step=0 -> [3, 6], step=1 -> [5, 9] -> 14
+    // total = 1320573124
+    let _ = assert_four_way_dot(
+        "b3_mut_method_map_pair_tuple_annot_for_stmts",
+        src_part3,
+        "int:1320573124",
+    )?;
+
+    // Part 4: default parameter referencing Phase-1 param via call-arg pun & record-field pun
+    // alongside atom-bubbling argument (exercises `collect_default_dep_slots` punning paths).
+    let src_part4 = r#"
+id_x(x: int) -> int = x;
+use_pun_def(x: int, y: int = id_x(x:) + { x: }.x) -> int = x + y;
+maybe_val(flag: bool) -> int | #bad = if flag then 7 else #bad;
+main() -> int {
+    ok = use_pun_def(maybe_val(true)) else #bad -> 0;
+    err = use_pun_def(maybe_val(false)) else #bad -> 100;
+    ok + err
+}
+"#;
+    let _ = assert_four_way_dot("b3_default_param_pun_bubble", src_part4, "int:121")?;
+    Ok(())
+}

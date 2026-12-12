@@ -52,6 +52,7 @@ pub(crate) fn resolve_arg_source_type(
 ) -> Option<TypeId> {
     match *src {
         ArgSource::Expr(eid) | ArgSource::Default(eid) => typed.expr_type(eid),
+        ArgSource::PreEvalZir(_, ty) | ArgSource::PreEvalKernel(_, ty) => ty,
         ArgSource::Pun { site, .. } => {
             let def_id = site
                 .and_then(|st| typed.selected_pun_entry(st))

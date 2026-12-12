@@ -19,9 +19,9 @@ pub(crate) use crate::elab::lower_gen::loop_guards::{
 };
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
 use crate::elab::lower_gen_branch::{
-    GenTreeState, TreeStep, resume_gen_tree_stmt, resume_gen_tree_val, start_gen_tree,
+    GenTreeState, resume_gen_tree_stmt, resume_gen_tree_val, start_gen_tree,
 };
-use crate::elab::lower_gen_break::disjoin_bools;
+use crate::elab::lower_gen_break::{disjoin_bools, dispatch_loop_break_tree_step};
 use crate::elab::lower_gen_finish::{
     finish_loop_theta, materialize_level_refs, materialize_post_checkpoint, open_checkpoint_barrier,
 };
@@ -31,6 +31,10 @@ use crate::elab::lower_gen_loop_ops::{
 use crate::elab::lower_gen_parse::{BreakEntry, ParsedLoopBody, PrimedUpdateKind};
 use crate::elab::lower_gen_plan::{StepItem, topo_sort_step_items};
 use crate::elab::lower_gen_tree::{bind_completed_local_slot, commit_primed_val};
+use crate::elab::lower_mut_method::gen_wire::{
+    MutForWaveSpec, finish_zir_loop_mut_update, launch_zir_loop_mut_method,
+    launch_zir_mut_for_wave, try_step_zir_mut_primed,
+};
 use crate::gen_check::GenLoopPlan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +43,11 @@ pub(crate) enum LoopStage {
     NextItem,
     AfterLocalItem(usize),
     AfterPrimedDirect(usize, LoopBindProj),
+    AfterMutCall {
+        upd_idx: usize,
+        cache_ret: bool,
+        is_for_wave: bool,
+    },
     EvalPrimedVal,
     EvalPrimedStmt,
     EvalBreakVal(u32),
@@ -136,6 +145,11 @@ pub(crate) enum LoopAdvance {
     Continue,
     PushExprs(Vec<ExprId>),
     ExecStmt(StmtId),
+    MutMethod {
+        call_eid: ExprId,
+        mode: crate::elab::lower_mut_method::ZirMutMode,
+    },
+    MutForWave(Box<MutForWaveSpec>),
     Finished(ValueId),
 }
 
@@ -166,6 +180,16 @@ pub(crate) fn advance_loop_theta(
                     kind: GenFrameKind::AdvanceLoopTheta(Box::new(st)),
                 });
                 work.push(LowerStep::ExecStmt(sid));
+                return;
+            }
+            LoopAdvance::MutMethod { call_eid, mode } => {
+                gen_state.sync_active_loop(&st);
+                launch_zir_loop_mut_method(ctx, st, call_eid, mode, work, &mut gen_state.frames);
+                return;
+            }
+            LoopAdvance::MutForWave(spec) => {
+                gen_state.sync_active_loop(&st);
+                launch_zir_mut_for_wave(ctx, st, *spec, work, &mut gen_state.frames);
                 return;
             }
             LoopAdvance::Finished(cont) => {
@@ -209,6 +233,11 @@ fn step_loop_stage(
             st.stage = LoopStage::NextItem;
             LoopAdvance::Continue
         }
+        LoopStage::AfterMutCall {
+            upd_idx,
+            cache_ret,
+            is_for_wave,
+        } => finish_zir_loop_mut_update(ctx, st, upd_idx, cache_ret, is_for_wave, vals),
         LoopStage::EvalPrimedVal => {
             let v = pop_val(vals);
             step_resume_primed_tree(ctx, st, Some(v))
@@ -287,9 +316,7 @@ fn step_next_item(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdva
                 if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
                     let stmt = &st.parsed.step_local_stmts[pos];
                     let expr = stmt.value;
-                    if !matches!(stmt.proj, LoopBindProj::Whole)
-                        && let Some(&cached) = st.shared_rhs_cache.get(&(st.cur_reg, expr))
-                    {
+                    if let Some(&cached) = st.shared_rhs_cache.get(&(st.cur_reg, expr)) {
                         crate::elab::lower_gen_tree::bind_completed_local_val(
                             ctx, st, slot, cached,
                         );
@@ -323,6 +350,11 @@ fn step_next_item(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdva
                     }
                     PrimedUpdateKind::CondTree(root) => {
                         if let Some(adv) = start_cond_tree_batch(ctx, st, upd_idx, root) {
+                            return adv;
+                        }
+                    }
+                    PrimedUpdateKind::MutCall { .. } | PrimedUpdateKind::MutFor { .. } => {
+                        if let Some(adv) = try_step_zir_mut_primed(ctx, st, upd_idx) {
                             return adv;
                         }
                     }
@@ -366,7 +398,7 @@ fn advance_level_breaks(
             BreakEntry::Expr(root) => {
                 let mut tree = GenTreeState::new_break(Some(level), st.span);
                 let step = start_gen_tree(ctx, &mut tree, root, &st.parsed.break_stmt_levels);
-                if let Some(adv) = dispatch_break_tree_step(st, level, tree, step) {
+                if let Some(adv) = dispatch_loop_break_tree_step(st, level, tree, step) {
                     return adv;
                 }
             }
@@ -389,35 +421,11 @@ fn step_resume_break_tree(
             Some(v) => resume_gen_tree_val(ctx, &mut tree, v, &st.parsed.break_stmt_levels),
             None => resume_gen_tree_stmt(ctx, &mut tree, &st.parsed.break_stmt_levels),
         };
-        if let Some(adv) = dispatch_break_tree_step(st, level, tree, step) {
+        if let Some(adv) = dispatch_loop_break_tree_step(st, level, tree, step) {
             return adv;
         }
     }
     advance_level_breaks(ctx, st, level)
-}
-
-fn dispatch_break_tree_step(
-    st: &mut LoopLowerState,
-    level: u32,
-    tree: GenTreeState,
-    step: TreeStep,
-) -> Option<LoopAdvance> {
-    match step {
-        TreeStep::EvalExpr(e) => {
-            st.active_tree = Some(tree);
-            st.stage = LoopStage::EvalBreakVal(level);
-            Some(LoopAdvance::PushExprs(vec![e]))
-        }
-        TreeStep::ExecStmt(sid) => {
-            st.active_tree = Some(tree);
-            st.stage = LoopStage::EvalBreakStmt(level);
-            Some(LoopAdvance::ExecStmt(sid))
-        }
-        TreeStep::Done(vals) => {
-            st.level_break_vals.push(vals[0]);
-            None
-        }
-    }
 }
 
 fn step_start_post_checkpoint(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdvance {

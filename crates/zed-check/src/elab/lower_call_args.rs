@@ -95,7 +95,7 @@ pub(crate) fn plan_two_phase_call_args(
     arg_offset: usize,
     params: &[Param],
     is_method: bool,
-    receiver: Option<ExprId>,
+    receiver: Option<ArgSource>,
     args: &[CallArg],
 ) -> CallPhasePlan {
     let param_offset = usize::from(is_method);
@@ -107,7 +107,7 @@ pub(crate) fn plan_two_phase_call_args(
         && total_slots > 0
     {
         filled[0] = true;
-        explicit_slots.push((0, ArgSource::Expr(recv)));
+        explicit_slots.push((0, recv));
         next_pos = 1;
     }
     for (idx, arg) in args.iter().enumerate() {
@@ -198,7 +198,7 @@ pub(crate) fn enter_zir_two_phase_call(
     params: Vec<Param>,
     is_method: bool,
     arg_offset: usize,
-    receiver: Option<ExprId>,
+    receiver: Option<ArgSource>,
     args: &[CallArg],
     ret_fact: EdgeFact,
     span: Span,

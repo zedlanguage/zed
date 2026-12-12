@@ -327,6 +327,52 @@ fn scaling_form3_post_theta_and_per_step_elaboration_linear() -> TestRes {
         2.0,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
+    )?;
+
+    // B1 regression: branch-local alias chain inside conditional primed update must
+    // check in strictly linear O(B + V + E) time (NOT O(N^2) fixed-point iteration).
+    let gen_branch_alias_src = |n: usize| -> String {
+        let mut src = String::with_capacity(n * 48 + 200);
+        let _ = writeln!(src, "main() -> int = loop i {{");
+        let _ = writeln!(src, "    initial acc = 0;");
+        let _ = writeln!(src, "    while i < 4;");
+        let _ = writeln!(src, "    if i >= 0 {{");
+        let _ = writeln!(src, "        t0 = acc + i;");
+        for j in 1..n {
+            let prev = j - 1;
+            let _ = writeln!(src, "        t{j} = t{prev} + 1;");
+        }
+        let last = n - 1;
+        let _ = writeln!(src, "        acc' = t{last};");
+        let _ = writeln!(src, "    }};");
+        let _ = writeln!(src, "    acc'");
+        let _ = writeln!(src, "}};");
+        src
+    };
+    let rep_alias = check_scaling(
+        "r9_zloop_branch_alias_chain_check_32_to_256",
+        32,
+        5,
+        gen_branch_alias_src,
+        |src| {
+            let mut interner = Interner::new();
+            let (parsed, _res, typed) = check_module_source_with_config(
+                FileId(0),
+                src,
+                &mut interner,
+                CheckConfig::DOT_ASSIGN,
+            );
+            assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
+            assert!(!typed.has_errors(), "type: {:?}", typed.diags);
+            black_box(typed.diags.len())
+        },
+    )?;
+    assert_linear(
+        &rep_alias,
+        BytesExpectation::MustAllocate,
+        2.0,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
     )
 }
 

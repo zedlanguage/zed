@@ -358,7 +358,7 @@ pub(crate) fn commit_primed_val(
     ctx: &mut ZirLowerer<'_>,
     st: &mut LoopLowerState,
     gv_idx: usize,
-    primed_sym: SymId,
+    primed_sym: Option<SymId>,
     span: Span,
     val: ValueId,
 ) {
@@ -368,13 +368,15 @@ pub(crate) fn commit_primed_val(
     if gv_idx < st.computed_primed.len() {
         st.computed_primed[gv_idx] = true;
     }
-    if let Some(&def_id) = ctx.binder_defs.get(&(primed_sym, st.span)) {
-        ctx.bind_local(def_id, Some(primed_sym), val);
-    }
-    if span != st.span
-        && let Some(&def_id) = ctx.binder_defs.get(&(primed_sym, span))
-    {
-        ctx.bind_local(def_id, Some(primed_sym), val);
+    if let Some(ps) = primed_sym {
+        if let Some(&def_id) = ctx.binder_defs.get(&(ps, st.span)) {
+            ctx.bind_local(def_id, Some(ps), val);
+        }
+        if span != st.span
+            && let Some(&def_id) = ctx.binder_defs.get(&(ps, span))
+        {
+            ctx.bind_local(def_id, Some(ps), val);
+        }
     }
     if let Some(base) = st.primed_buf_base {
         st.cur_locals_buf = emit_array_set(

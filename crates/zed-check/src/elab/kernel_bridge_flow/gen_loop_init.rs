@@ -5,7 +5,7 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_kernel::{Prim, TermId};
+use zed_kernel::{Prim, Term, TermId, Value};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, Expr, ExprId, Stmt, primed_base_name};
@@ -13,6 +13,7 @@ use zed_zir::EdgeFact;
 
 use crate::cone_walk::walk_expr_preorder;
 use crate::elab::ElabError;
+use crate::elab::block_elab::destruct::{LoopBindProj, project_kernel_loop_val};
 use crate::elab::block_elab::kloop::{
     BareSiteCtx, KLoopMode, KStepLocalsSource, build_kloop_value,
 };
@@ -22,12 +23,14 @@ use crate::elab::lower_gen_branch::TreeMode;
 use crate::elab::lower_gen_branch::deps::TreeDepCache;
 use crate::elab::lower_gen_parse::{InitTargetKind, ParsedLoopBody, PrimedUpdateKind};
 use crate::elab::lower_gen_plan::StepItem;
+use crate::elab::lower_mut_method::gen_wire::PrimedTreeTarget;
+use crate::elab::lower_mut_method::kernel::eval_kmut_primed_update;
 use crate::elab::unwrap_annotated;
 use crate::env::TypedUnit;
 use crate::gen_check::GenLoopPlan;
 
 use super::gen_loop::{kint, klet, kprim, ktuple_get, kvar};
-use super::gen_loop_step_ops::{LoopDefs, eval_kstep_local_slot};
+use super::gen_loop_step_ops::LoopDefs;
 use super::gen_loop_tree::lower_ktree_expr;
 
 pub(super) fn eval_kloop_initials(
@@ -172,11 +175,12 @@ pub(super) fn eval_kstep_items(
     span: Span,
 ) -> Result<(), ElabError> {
     let (sl_syms, computed_sl, next_gv_syms, computed_primed) = state;
+    let mut shared_rhs: FastHashMap<ExprId, SymId> = FastHashMap::default();
     for &item in items {
         match item {
             StepItem::Local(slot) => {
                 computed_sl[slot] = true;
-                let vt = eval_kstep_local_slot(ctx, parsed, slot, span)?;
+                let vt = eval_kstep_local_cached(ctx, parsed, slot, &mut shared_rhs, binds, span)?;
                 ctx.bind_scope(plan.step_locals[slot].name, sl_syms[slot]);
                 if let Some(sdef) = loop_defs.step_locals[slot] {
                     ctx.gen_state.rebind_def(sdef, sl_syms[slot]);
@@ -190,14 +194,17 @@ pub(super) fn eval_kstep_items(
                 let carry = kvar(next_gv_syms[upd.gv_idx], span, ctx);
                 let uterm = match upd.kind {
                     PrimedUpdateKind::Direct { expr: rhs, proj } => {
-                        let raw = ctx.lower_expr_iter(rhs)?;
-                        crate::elab::block_elab::destruct::project_kernel_loop_val(
-                            ctx, raw, proj, upd.span,
-                        )
+                        let raw =
+                            eval_shared_krhs(ctx, rhs, proj, &mut shared_rhs, binds, upd.span)?;
+                        project_kernel_loop_val(ctx, raw, proj, upd.span)
                     }
                     PrimedUpdateKind::CondTree(root) => {
                         let mode = TreeMode::Primed {
-                            targets: vec![(upd.primed_sym, EdgeFact::unknown())],
+                            targets: vec![PrimedTreeTarget {
+                                base_sym: upd.base_sym,
+                                primed_sym: upd.primed_sym,
+                                fact: EdgeFact::unknown(),
+                            }],
                         };
                         let mut primed_cache = TreeDepCache::default();
                         lower_ktree_expr(
@@ -210,6 +217,18 @@ pub(super) fn eval_kstep_items(
                             upd.span,
                         )?
                     }
+                    PrimedUpdateKind::MutCall { .. } | PrimedUpdateKind::MutFor { .. } => {
+                        let init_gv = next_gv_syms[upd.gv_idx];
+                        eval_kmut_primed_update(
+                            ctx,
+                            upd,
+                            loop_defs,
+                            init_gv,
+                            &mut shared_rhs,
+                            binds,
+                        )?
+                        .unwrap_or(carry)
+                    }
                 };
                 let ns = ctx.fresh_sym();
                 binds.push((ns, uterm));
@@ -217,17 +236,57 @@ pub(super) fn eval_kstep_items(
                 if let Some(flag) = computed_primed.get_mut(upd.gv_idx) {
                     *flag = true;
                 }
-                ctx.bind_scope(upd.primed_sym, ns);
+                if let Some(ps) = upd.primed_sym {
+                    ctx.bind_scope(ps, ns);
+                    if let Some(&pdef) = ctx.binder_defs.get(&(ps, upd.span)) {
+                        ctx.gen_state.rebind_def(pdef, ns);
+                    }
+                }
                 if let Some(Some((_, pdef))) = loop_defs.primed_gen_vars.get(upd.gv_idx) {
                     ctx.gen_state.rebind_def(*pdef, ns);
-                }
-                if let Some(&pdef) = ctx.binder_defs.get(&(upd.primed_sym, upd.span)) {
-                    ctx.gen_state.rebind_def(pdef, ns);
                 }
             }
         }
     }
     Ok(())
+}
+
+fn eval_kstep_local_cached(
+    ctx: &mut KernelLowerer<'_>,
+    parsed: &ParsedLoopBody,
+    slot: usize,
+    shared_rhs: &mut FastHashMap<ExprId, SymId>,
+    binds: &mut Vec<(SymId, TermId)>,
+    span: Span,
+) -> Result<TermId, ElabError> {
+    if let Some(Some(stmt_idx)) = parsed.step_local_by_slot.get(slot)
+        && let Some(sl) = parsed.step_local_stmts.get(*stmt_idx)
+    {
+        let raw = eval_shared_krhs(ctx, sl.value, sl.proj, shared_rhs, binds, sl.span)?;
+        return Ok(project_kernel_loop_val(ctx, raw, sl.proj, sl.span));
+    }
+    Ok(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span))
+}
+
+fn eval_shared_krhs(
+    ctx: &mut KernelLowerer<'_>,
+    rhs: ExprId,
+    proj: LoopBindProj,
+    shared_rhs: &mut FastHashMap<ExprId, SymId>,
+    binds: &mut Vec<(SymId, TermId)>,
+    span: Span,
+) -> Result<TermId, ElabError> {
+    if let Some(&sym) = shared_rhs.get(&rhs) {
+        return Ok(kvar(sym, span, ctx));
+    }
+    if matches!(proj, LoopBindProj::Whole) {
+        return ctx.lower_expr_iter(rhs);
+    }
+    let raw = ctx.lower_expr_iter(rhs)?;
+    let sym = ctx.fresh_sym();
+    binds.push((sym, raw));
+    shared_rhs.insert(rhs, sym);
+    Ok(kvar(sym, span, ctx))
 }
 
 /// Increments `t_sym`, appends the current step's frame record into `fr_sym`,

@@ -77,6 +77,7 @@ pub(crate) mod lower_intrinsic;
 pub(crate) mod lower_is;
 mod lower_linalg;
 mod lower_local_decl;
+pub(crate) mod lower_mut_method;
 mod lower_overload_val;
 mod lower_par_bool;
 pub(crate) mod lower_ports;
@@ -351,6 +352,10 @@ pub(crate) enum ArgSource {
     },
     /// Omitted parameter supplied by its declaration default expression.
     Default(ExprId),
+    /// Pre-evaluated ZIR value (used to avoid double-evaluating `*.` receivers).
+    PreEvalZir(zed_zir::ValueId, Option<zed_types::TypeId>),
+    /// Pre-evaluated Kernel term (used to avoid double-evaluating `*.` receivers).
+    PreEvalKernel(zed_kernel::TermId, Option<zed_types::TypeId>),
 }
 
 /// Unwraps outer `Decl::Annotated` wrappers to reach the underlying declaration handle.

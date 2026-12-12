@@ -152,8 +152,10 @@ pub(crate) enum KStep {
     R7(Box<crate::elab::lower_r7_wire::KR7Step>),
     Reduce(Box<crate::elab::kernel_bridge_reduce::KReduceStep>),
     FinishStringInterp(crate::elab::lower_interp::KInterpStep),
+    ProjectMutRet {
+        span: Span,
+    },
 }
-
 pub(crate) fn emit_kint(
     ctx: &mut KernelLowerer<'_>,
     sym: SymId,
@@ -481,20 +483,6 @@ fn emit_kprelude_shift(
         kif(ctx, huge_b, sat, normal, span)
     };
     let body = kif(ctx, neg_b, normal, non_neg, span);
-    let let_b = ctx.arena.alloc_spanned(
-        Term::Let {
-            name: sb_sym,
-            value: b,
-            body,
-        },
-        span,
-    );
-    ctx.arena.alloc_spanned(
-        Term::Let {
-            name: sa_sym,
-            value: a,
-            body: let_b,
-        },
-        span,
-    )
+    let let_b = crate::elab::kernel_bridge_flow::gen_loop::klet(sb_sym, b, body, span, ctx);
+    crate::elab::kernel_bridge_flow::gen_loop::klet(sa_sym, a, let_b, span, ctx)
 }

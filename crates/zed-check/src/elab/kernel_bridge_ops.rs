@@ -202,6 +202,11 @@ fn lower_kctrl_expr(
         Expr::MethodCall { receiver, args, .. } => {
             enter_kselected_call(ctx, eid, Some(receiver), &args, span, work)
         }
+        Expr::MutMethodCall { receiver, args, .. } => {
+            crate::elab::lower_mut_method::kernel::enter_kmut_method_expr(
+                ctx, eid, receiver, &args, span, work,
+            )
+        }
         Expr::InfixCall { lhs, rhs, .. } => {
             let args = [
                 CallArg {
@@ -480,6 +485,11 @@ fn finish_kterm_step(
                 span,
                 vals,
             );
+        }
+        KStep::ProjectMutRet { span } => {
+            let raw = pop_term(vals);
+            let out = crate::elab::kernel_bridge_flow::gen_loop::ktuple_get(raw, 1, span, ctx);
+            vals.push(out);
         }
         _ => {}
     }

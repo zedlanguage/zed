@@ -18,15 +18,15 @@ use crate::elab::block_elab::{
 };
 use crate::elab::block_plan::expr_has_loose_atoms;
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, pop_val};
-use crate::elab::lower_gen::for_theta::init_for_lower_state;
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame};
 use crate::elab::lower_gen_branch::{
-    GenTreeState, TreeStep, resume_gen_tree_stmt, resume_gen_tree_val, start_gen_tree,
+    GenTreeState, resume_gen_tree_stmt, resume_gen_tree_val, start_gen_tree,
 };
 use crate::elab::lower_gen_for_ops::{
     ForBodyItem, ForIterKind, close_for_iter_atom_guard, emit_for_step_lt, finish_for_theta,
     handle_after_nested_gen, open_for_gamma, open_for_guard_step, setup_for_theta_entry,
 };
+use crate::elab::lower_mut_method::gen_wire::{enter_for_zir_with_wave, schedule_zir_for_exprs};
 
 pub(crate) struct ForGuardGamma {
     pub(crate) parent: RegionId,
@@ -45,6 +45,7 @@ pub(crate) enum ForStage {
     BodyItems,
     AfterDiscardStmt,
     SaveBareBody,
+    SaveMutWaveVal,
     EvalBreakVal,
     EvalBreakStmt,
     PostEffect,
@@ -72,6 +73,7 @@ pub(crate) struct ForLowerState {
     pub(crate) active_post_eff: Option<ExprId>,
     pub(crate) saved_body_val: Option<ValueId>,
     pub(crate) pending_discard: Option<ForDiscardPlan>,
+    pub(crate) mut_wave: Option<(SymId, Option<zed_resolve::DefId>, ExprId)>,
     pub(crate) is_empty_body: bool,
     pub(crate) iter_kind: ForIterKind,
     pub(crate) iter_can_atom: bool,
@@ -113,27 +115,31 @@ pub(crate) fn enter_for_zir(
     work: &mut Vec<LowerStep>,
     gen_frames: &mut Vec<GenLowerFrame>,
 ) {
-    let (iter_expr, st) =
-        init_for_lower_state(ctx, gens, guard, body, inherited_acc, out_fact, span);
-    let resume_at = work.len();
-    gen_frames.push(GenLowerFrame {
-        resume_at,
-        kind: GenFrameKind::AdvanceFor(Box::new(st)),
-    });
-    work.push(LowerStep::PopNonTail);
-    ctx.non_tail_depth += 1;
-    work.push(LowerStep::EnterExpr(iter_expr));
+    enter_for_zir_with_wave(
+        ctx,
+        gens,
+        guard,
+        body,
+        inherited_acc,
+        None,
+        out_fact,
+        span,
+        work,
+        gen_frames,
+    );
 }
 
-enum ForAdvance {
+pub(crate) enum ForAdvance {
     Continue,
     PushExprs(Vec<ExprId>),
     ExecStmt(StmtId),
+    MutWaveUpdate(ExprId),
     EnterNested {
         rem: Vec<ForGen>,
         guard: Option<ExprId>,
         body: ExprId,
         acc: ValueId,
+        mut_wave: Option<(SymId, Option<zed_resolve::DefId>, ExprId)>,
         out_fact: Box<EdgeFact>,
         span: Span,
     },
@@ -164,7 +170,7 @@ pub(crate) fn advance_for_theta(
             _ => match step_for_stage(ctx, &mut st, vals) {
                 ForAdvance::Continue => {}
                 ForAdvance::PushExprs(exprs) => {
-                    schedule_for_exprs(ctx, st, &exprs, work, gen_frames);
+                    schedule_zir_for_exprs(ctx, st, &exprs, work, gen_frames);
                     return;
                 }
                 ForAdvance::ExecStmt(sid) => {
@@ -176,11 +182,18 @@ pub(crate) fn advance_for_theta(
                     work.push(LowerStep::ExecStmt(sid));
                     return;
                 }
+                ForAdvance::MutWaveUpdate(call_eid) => {
+                    crate::elab::lower_mut_method::gen_wire::launch_zir_for_mut_update(
+                        ctx, st, call_eid, work, gen_frames,
+                    );
+                    return;
+                }
                 ForAdvance::EnterNested {
                     rem,
                     guard,
                     body,
                     acc,
+                    mut_wave,
                     out_fact,
                     span,
                 } => {
@@ -189,12 +202,13 @@ pub(crate) fn advance_for_theta(
                         resume_at,
                         kind: GenFrameKind::AdvanceFor(Box::new(st)),
                     });
-                    enter_for_zir(
+                    enter_for_zir_with_wave(
                         ctx,
                         rem,
                         guard,
                         body,
                         Some(acc),
+                        mut_wave,
                         *out_fact,
                         span,
                         work,
@@ -249,6 +263,11 @@ fn step_for_stage(
             st.stage = ForStage::BodyItems;
             ForAdvance::Continue
         }
+        ForStage::SaveMutWaveVal => {
+            st.saved_body_val = Some(pop_val(vals));
+            st.stage = ForStage::BodyItems;
+            ForAdvance::Continue
+        }
         ForStage::EvalBreakVal => {
             let v = pop_val(vals);
             step_for_break_tree(ctx, st, Some(v))
@@ -292,6 +311,7 @@ fn step_for_iter(
             guard,
             body,
             acc,
+            mut_wave: st.mut_wave,
             out_fact: Box::new(out_fact),
             span,
         };
@@ -323,6 +343,13 @@ fn step_for_body_items(ctx: &mut ZirLowerer<'_>, st: &mut ForLowerState) -> ForA
         st.item_idx += 1;
         match item {
             ForBodyItem::Stmt(sid) => {
+                if let Some(call_eid) =
+                    crate::elab::lower_mut_method::gen_wire::match_zir_for_mut_wave_stmt(
+                        ctx, st, sid,
+                    )
+                {
+                    return ForAdvance::MutWaveUpdate(call_eid);
+                }
                 if let Some(plan) = classify_for_stmt_discard(ctx.ast, ctx.typed, sid) {
                     let expr = match &plan {
                         ForDiscardPlan::Single { expr, .. } => *expr,
@@ -348,7 +375,7 @@ fn step_for_body_items(ctx: &mut ZirLowerer<'_>, st: &mut ForLowerState) -> ForA
                 let empty_levels: FastHashMap<StmtId, u32> = FastHashMap::default();
                 let mut tree = GenTreeState::new_break(None, st.span);
                 let step = start_gen_tree(ctx, &mut tree, root, &empty_levels);
-                dispatch_for_break_step(ctx, st, tree, step)
+                crate::elab::lower_gen_break::dispatch_for_break_tree(ctx, st, tree, step)
             }
         }
     } else if !st.in_post_items
@@ -383,35 +410,10 @@ fn step_for_break_tree(
             Some(v) => resume_gen_tree_val(ctx, &mut tree, v, &empty_levels),
             None => resume_gen_tree_stmt(ctx, &mut tree, &empty_levels),
         };
-        return dispatch_for_break_step(ctx, st, tree, step);
+        return crate::elab::lower_gen_break::dispatch_for_break_tree(ctx, st, tree, step);
     }
     st.stage = ForStage::BodyItems;
     ForAdvance::Continue
-}
-
-fn dispatch_for_break_step(
-    ctx: &mut ZirLowerer<'_>,
-    st: &mut ForLowerState,
-    tree: GenTreeState,
-    step: TreeStep,
-) -> ForAdvance {
-    match step {
-        TreeStep::EvalExpr(e) => {
-            st.active_tree = Some(tree);
-            st.stage = ForStage::EvalBreakVal;
-            ForAdvance::PushExprs(vec![e])
-        }
-        TreeStep::ExecStmt(sid) => {
-            st.active_tree = Some(tree);
-            st.stage = ForStage::EvalBreakStmt;
-            ForAdvance::ExecStmt(sid)
-        }
-        TreeStep::Done(vals) => {
-            open_for_gamma(ctx, st, vals[0], false, true, None);
-            st.stage = ForStage::BodyItems;
-            ForAdvance::Continue
-        }
-    }
 }
 
 fn handle_after_for_body(
@@ -421,7 +423,9 @@ fn handle_after_for_body(
     vals: &mut Vec<ValueId>,
     gen_frames: &mut Vec<GenLowerFrame>,
 ) {
-    st.next_acc = if st.is_empty_body {
+    st.next_acc = if st.mut_wave.is_some() {
+        st.saved_body_val.unwrap_or(st.cur_params[3])
+    } else if st.is_empty_body {
         st.cur_params[3]
     } else {
         let body_val = crate::elab::block_elab::emit_zir_for_body_val(ctx, &st, vals);
@@ -438,7 +442,7 @@ fn handle_after_for_body(
     if let Some(&first_u) = st.until_conds.first() {
         st.guard_idx = 0;
         st.stage = ForStage::Until;
-        schedule_for_exprs(ctx, st, &[first_u], work, gen_frames);
+        schedule_zir_for_exprs(ctx, st, &[first_u], work, gen_frames);
         return;
     }
     st.next_stopped = ctx.emit_const(
@@ -464,7 +468,7 @@ fn handle_after_for_until(
     open_for_guard_step(ctx, &mut st, cond_expr, u_val, false, true);
     st.guard_idx += 1;
     if let Some(&next_u) = st.until_conds.get(st.guard_idx) {
-        schedule_for_exprs(ctx, st, &[next_u], work, gen_frames);
+        schedule_zir_for_exprs(ctx, st, &[next_u], work, gen_frames);
         return;
     }
     st.next_acc = st.cur_params[3];
@@ -477,23 +481,4 @@ fn handle_after_for_until(
     st.next_err = ctx.emit_const(st.cur_reg, ConstVal::Unit, EdgeFact::unknown(), st.span);
     let cont = emit_for_step_lt(ctx, st.cur_reg, st.cur_params[0], st.cur_params[1], st.span);
     finish_for_theta(ctx, st, cont, vals);
-}
-
-fn schedule_for_exprs(
-    ctx: &mut ZirLowerer<'_>,
-    st: ForLowerState,
-    exprs: &[ExprId],
-    work: &mut Vec<LowerStep>,
-    gen_frames: &mut Vec<GenLowerFrame>,
-) {
-    let resume_at = work.len();
-    gen_frames.push(GenLowerFrame {
-        resume_at,
-        kind: GenFrameKind::AdvanceFor(Box::new(st)),
-    });
-    for &e in exprs.iter().rev() {
-        work.push(LowerStep::PopNonTail);
-        ctx.non_tail_depth += 1;
-        work.push(LowerStep::EnterExpr(e));
-    }
 }

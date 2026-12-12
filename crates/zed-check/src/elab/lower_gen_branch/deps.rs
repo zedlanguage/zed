@@ -14,6 +14,7 @@ use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Stmt, St
 use super::TreeMode;
 use crate::elab::block_elab::destruct::{stmt_bind_parts, stmt_expr_part};
 use crate::elab::lower_gen_break::collect_expr_ident_syms;
+use crate::elab::lower_mut_method::gen_wire::mut_call_target_slot;
 
 /// Memoized activity and free-variable dependency tables for one [`super::GenTreeState`].
 #[derive(Default)]
@@ -202,6 +203,9 @@ impl TreeDepCache {
                     }
                 }
             }
+            Expr::MutMethodCall { .. } => {
+                self.push_finish_expr_roots(ast, eid, &[eid], work);
+            }
             _ => {
                 self.needed_syms.insert(eid, Vec::new());
             }
@@ -290,9 +294,9 @@ fn targets_write_primed(mode: &TreeMode, targets: &[BindTarget]) -> bool {
     let TreeMode::Primed { targets: ptargets } = mode else {
         return false;
     };
-    targets
-        .iter()
-        .any(|t| matches!(t, BindTarget::Name(s) if ptargets.iter().any(|(ps, _)| ps == s)))
+    targets.iter().any(
+        |t| matches!(t, BindTarget::Name(s) if ptargets.iter().any(|pt| pt.primed_sym == Some(*s))),
+    )
 }
 
 fn step_backward_stmt(
@@ -487,6 +491,7 @@ fn compute_node_active(
             .iter()
             .any(|arm| memo.get(&arm.body).copied().unwrap_or(false)),
         Some(Expr::Annotated { expr, .. }) => memo.get(expr).copied().unwrap_or(false),
+        Some(Expr::MutMethodCall { .. }) => mut_call_target_slot(ast, mode, eid).is_some(),
         _ => false,
     }
 }

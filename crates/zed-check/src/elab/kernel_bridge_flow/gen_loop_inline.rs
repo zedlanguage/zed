@@ -58,6 +58,8 @@ fn eval_inlined_call_args(
     for src in sources {
         let t = match src {
             ArgSource::Expr(e) | ArgSource::Default(e) => ctx.lower_expr_iter(e)?,
+            ArgSource::PreEvalKernel(term, _) => term,
+            ArgSource::PreEvalZir(_, _) => continue,
             ArgSource::Pun { sym, span, .. } => {
                 let s = ctx
                     .scope_syms

@@ -118,6 +118,9 @@ fn run_step(
         LowerStep::DiscardGuard(dg) => run_discard_guard_step(ctx, *dg, work, vals),
         LowerStep::FinishMustConsume(tag, span) => finish_must_consume(ctx, tag, span, vals),
         LowerStep::ParBool(st) => step_zir_par_bool(ctx, *st, work, vals),
+        LowerStep::MutMethod(st) => {
+            crate::elab::lower_mut_method::step_zir_mut_method(ctx, *st, work, vals)
+        }
         other => step_control_flow(ctx, other, work, vals),
     }
 }

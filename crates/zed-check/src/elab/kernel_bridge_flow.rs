@@ -374,6 +374,24 @@ pub(crate) fn enter_kselected_call(
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
+    enter_kselected_call_with_recv(
+        ctx,
+        call_id,
+        receiver.map(ArgSource::Expr),
+        args,
+        span,
+        work,
+    )
+}
+
+pub(crate) fn enter_kselected_call_with_recv(
+    ctx: &mut KernelLowerer<'_>,
+    call_id: ExprId,
+    receiver: Option<ArgSource>,
+    args: &[CallArg],
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
     let def_id = ctx
         .typed
         .selected_call(call_id)
@@ -406,7 +424,7 @@ pub(crate) fn enter_kselected_call(
     {
         let mut sources = Vec::with_capacity(args.len() + usize::from(receiver.is_some()));
         if let Some(recv) = receiver {
-            sources.push(ArgSource::Expr(recv));
+            sources.push(recv);
         }
         sources.extend(raw_karg_sources(call_id, arg_offset, args));
         let first_ty = sources.first().and_then(|s| {

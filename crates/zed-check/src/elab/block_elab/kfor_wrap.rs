@@ -452,3 +452,16 @@ fn wrap_kfor_lets(
     }
     body
 }
+
+pub(super) fn kfor_syms(
+    st: &super::kfor_ops::KForState,
+) -> (SymId, TermId, SymId, SymId, SymId, SymId) {
+    (
+        st.raw_sym,
+        st.raw_term,
+        st.step_sym,
+        st.i_sym,
+        st.len_sym,
+        st.acc_sym,
+    )
+}

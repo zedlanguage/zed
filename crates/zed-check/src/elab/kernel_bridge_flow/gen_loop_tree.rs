@@ -87,6 +87,9 @@ pub(crate) fn lower_ktree_expr(
             dep_cache,
             espan,
         ),
+        Some(Expr::MutMethodCall { .. }) => {
+            crate::elab::lower_mut_method::kernel::lower_kmut_method_update_term(ctx, eid, espan)
+        }
         _ => Ok(entry_val),
     }
 }
@@ -234,11 +237,12 @@ fn step_ktree_bind_stmt(
     let (targets, value, meta, bspan) = parts;
     let targets_vec = targets.to_vec();
     let primed_proj = if let TreeMode::Primed { targets: ptargets } = mode
-        && let Some((primed_sym, _)) = ptargets.first()
+        && let Some(pt) = ptargets.first()
+        && let Some(primed_sym) = pt.primed_sym
     {
         targets_vec
             .iter()
-            .position(|t| matches!(t, BindTarget::Name(s) if *s == *primed_sym))
+            .position(|t| matches!(t, BindTarget::Name(s) if *s == primed_sym))
             .map(|pidx| loop_bind_proj(&targets_vec, meta, pidx))
     } else {
         None

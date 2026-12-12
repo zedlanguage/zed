@@ -1,0 +1,182 @@
+//! Iterative place-path extraction, `(new_state, ret)` pair return classification, and functional container
+//! widening helpers for mutating method calls (`x*.m(...)`, `p.field*.m(...)`, `grid[i]*.m(...)`, and
+//! injective `for`-wave updates inside `loop` bodies).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_mut_method/mod.rs
+
+import intern.interner.{SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_array_len, arena_bounded_morphism};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops_union.{arena_union};
+
+import types.record_ops_with.{record_with_field};
+
+import types.subtype.{is_subtype};
+
+/// One projection hop from the root generation variable to the mutated leaf.
+///
+/// Mirrors `lower_mut_method::PlaceStep`.
+type PlaceStep = #placeField(SymId, ExprId, ExprId) | #placeIndex(ExprId, ExprId, ExprId);
+
+/// Root expression and root-to-leaf projection path of a `#mutMethodCall` receiver.
+///
+/// Mirrors `lower_mut_method::MutPlacePath`.
+struct MutPlacePath { root_eid: ExprId, steps: [PlaceStep] }
+
+/// Output lowering mode for `#mutMethodCall`.
+///
+/// Mirrors `lower_mut_method::ZirMutMode`.
+type ZirMutMode = #exprOnly | #updateOnly | #updateAndRet;
+
+/// Classification result of a mutating method call's return type `(new_state_ty, expr_val_ty, returns_pair)`.
+struct MutCallReturnClass { state_ty: TypeId, val_ty: TypeId, returns_pair: bool }
+
+/// Peels outer `#annotated` wrappers from [eid].
+///
+/// Mirrors `lower_mut_method::gen_wire::peel_annot_expr`.
+peel_annot_expr(ast: AstArena, eid: ExprId) -> ExprId = loop {
+  initial .cur = eid;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #annotated(a) -> {
+      cur' = a.expr;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Iteratively peels field and index projections from [receiver] down to its root generation variable.
+///
+/// Mirrors `lower_mut_method::extract_mut_place_path`.
+extract_mut_place_path(ast: AstArena, receiver: ExprId) -> MutPlacePath {
+  st = loop {
+    initial .cur = receiver;
+    initial .rev: [PlaceStep] = [];
+    initial done = false;
+    while !done;
+    clean = peel_annot_expr(ast, cur);
+    match arena_expr(ast, clean) {
+      #field(f) -> {
+        rev' = rev.push(#placeField(f.field, f.receiver, clean));
+        cur' = f.receiver;
+      },
+      #safeField(f) -> {
+        rev' = rev.push(#placeField(f.field, f.receiver, clean));
+        cur' = f.receiver;
+      },
+      #index(ix) -> {
+        rev' = rev.push(#placeIndex(ix.index, ix.receiver, clean));
+        cur' = ix.receiver;
+      },
+      _ -> {
+        cur' = clean;
+        done' = true;
+      },
+    };
+  };
+  n = st.rev.len;
+  steps = loop i {
+    initial .out: [PlaceStep] = [];
+    while i < n;
+    out' = match st.rev[n - 1 - i] { #outOfBounds -> out, step -> out.push(step) };
+  }.out;
+  MutPlacePath(root_eid: st.cur, steps:)
+}
+
+/// Classifies a mutating method call's return type into `(new_state_ty, expr_val_ty, returns_pair)`.
+///
+/// When a method on carrier `S` returns a 2-tuple `(S', R)` whose first element matches the receiver carrier
+/// (and the receiver itself is not that 2-tuple), `x*.m(...)` commits `result.0` as the updated state and
+/// yields `result.1`.
+///
+/// Mirrors `lower_mut_method::classify_mut_call_return`.
+classify_mut_call_return(
+  arena: TypeArena,
+  recv_ty: TypeId,
+  param0_ty: TypeId | #none,
+  raw_ret_ty: TypeId,
+) -> MutCallReturnClass {
+  hint = match param0_ty { #none -> recv_ty, p0 -> p0 };
+  sub_ok = (a: TypeId, b: TypeId) -> match is_subtype(arena, a.raw, b.raw) {
+    #ok(v) -> v,
+    #refusal(_) -> false,
+  };
+  match arena_get(arena, raw_ret_ty) {
+    #tuple(elems) -> if elems.len == 2 && hint.raw != arena.any.raw {
+      e0 = elems[0] else #outOfBounds -> arena.any;
+      e1 = elems[1] else #outOfBounds -> arena.any;
+      hint_is_same_pair = match arena_get(arena, hint) {
+        #tuple(pe) -> pe.len == 2 && sub_ok(raw_ret_ty, hint),
+        _ -> false,
+      };
+      if !hint_is_same_pair && (e0.raw == hint.raw || sub_ok(e0, hint) || sub_ok(hint, e0)) {
+        MutCallReturnClass(state_ty: e0, val_ty: e1, returns_pair: true)
+      } else { MutCallReturnClass(state_ty: raw_ret_ty, val_ty: raw_ret_ty, returns_pair: false) }
+    } else { MutCallReturnClass(state_ty: raw_ret_ty, val_ty: raw_ret_ty, returns_pair: false) },
+    _ -> MutCallReturnClass(state_ty: raw_ret_ty, val_ty: raw_ret_ty, returns_pair: false),
+  }
+}
+
+/// Rebuilds an indexed container type (`Array` or `Morphism`, including unions) after mutating one element to
+/// [elem_ty].
+///
+/// Mirrors `lower_mut_method::widen_indexed_container_ty`.
+widen_indexed_container_ty(arena: TypeArena, parent_ty: TypeId, elem_ty: TypeId) -> (
+  TypeArena,
+  TypeId,
+) = match arena_get(arena, parent_ty) {
+  #union(members) -> {
+    st = loop i {
+      initial .a = arena;
+      initial .out: [TypeId] = [];
+      while i < members.len;
+      m = members[i] else #outOfBounds -> a.never;
+      (a1, wm) = widen_indexed_container_leaf(a, m, elem_ty);
+      a' = a1;
+      out' = out.push(wm);
+    };
+    ru = arena_union(st.a, st.out);
+    (ru.arena, ru.id)
+  },
+  _ -> widen_indexed_container_leaf(arena, parent_ty, elem_ty),
+};
+
+/// Rebuilds a single non-union `Array` or `Morphism` container type with widened element type [elem_ty].
+local widen_indexed_container_leaf(arena: TypeArena, ty: TypeId, elem_ty: TypeId) -> (
+  TypeArena,
+  TypeId,
+) = match arena_get(arena, ty) {
+  #array(elem, len) -> {
+    ru = arena_union(arena, [elem, elem_ty]);
+    ra = match len { #none -> arena_array(ru.arena, ru.id), d -> arena_array_len(ru.arena, ru.id, d) };
+    (ra.arena, ra.id)
+  },
+  #morphism(g, p, val, fin) -> {
+    ru = arena_union(arena, [val, elem_ty]);
+    rm = arena_bounded_morphism(ru.arena, g, p, ru.id, fin);
+    (rm.arena, rm.id)
+  },
+  _ -> (arena, ty),
+};
+
+/// Rebuilds a record container type after mutating [field] to [cur_ty], falling back to [parent_ty] if
+/// [field] is not statically guaranteed.
+///
+/// Mirrors field-step widening in `lower_mut_method::widen_mut_call_state_ty`.
+widen_field_container_ty(arena: TypeArena, parent_ty: TypeId, field: SymId, cur_ty: TypeId) -> (
+  TypeArena,
+  TypeId,
+) {
+  out = record_with_field(arena, parent_ty, field.raw, cur_ty);
+  match out.ty { #none -> (out.arena, parent_ty), tid -> (out.arena, tid) }
+}

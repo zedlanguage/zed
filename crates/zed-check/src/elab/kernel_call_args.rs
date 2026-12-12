@@ -48,7 +48,7 @@ pub(crate) fn enter_kernel_two_phase_call(
     params: Vec<Param>,
     is_method: bool,
     arg_offset: usize,
-    receiver: Option<ExprId>,
+    receiver: Option<crate::elab::ArgSource>,
     args: &[CallArg],
     span: Span,
     work: &mut Vec<KStep>,

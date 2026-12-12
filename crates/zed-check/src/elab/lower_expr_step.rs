@@ -211,6 +211,7 @@ pub(crate) enum LowerStep {
     ParBool(Box<crate::elab::lower_par_bool::ZirParBoolStep>),
     Reduce(Box<crate::elab::lower_reduce::ZirReduceStep>),
     R7(Box<crate::elab::lower_r7_wire::ZirR7Step>),
+    MutMethod(Box<crate::elab::lower_mut_method::ZirMutStep>),
     AfterIfCond {
         then_br: BranchSpec,
         else_br: BranchSpec,

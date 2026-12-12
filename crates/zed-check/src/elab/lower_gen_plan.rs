@@ -162,6 +162,7 @@ pub(crate) fn topo_sort_step_items(
     }
     let mut pos_by_local: FastHashMap<usize, usize> = FastHashMap::default();
     let mut pos_by_primed: FastHashMap<SymId, usize> = FastHashMap::default();
+    let mut pos_by_mut_call: FastHashMap<ExprId, usize> = FastHashMap::default();
     for (pos, &item) in items.iter().enumerate() {
         match item {
             StepItem::Local(s) => {
@@ -169,7 +170,12 @@ pub(crate) fn topo_sort_step_items(
             }
             StepItem::Primed(u) => {
                 if let Some(upd) = parsed.primed_updates.get(u) {
-                    pos_by_primed.entry(upd.primed_sym).or_insert(pos);
+                    if let Some(ps) = upd.primed_sym {
+                        pos_by_primed.entry(ps).or_insert(pos);
+                    }
+                    if let PrimedUpdateKind::MutCall { call_eid } = upd.kind {
+                        pos_by_mut_call.entry(call_eid).or_insert(pos);
+                    }
                 }
             }
         }
@@ -188,7 +194,10 @@ pub(crate) fn topo_sort_step_items(
                 .flatten()
                 .map(|p| parsed.step_local_stmts[p].value),
             StepItem::Primed(u) => parsed.primed_updates.get(u).map(|upd| match upd.kind {
-                PrimedUpdateKind::Direct { expr, .. } | PrimedUpdateKind::CondTree(expr) => expr,
+                PrimedUpdateKind::Direct { expr, .. }
+                | PrimedUpdateKind::CondTree(expr)
+                | PrimedUpdateKind::MutCall { call_eid: expr }
+                | PrimedUpdateKind::MutFor { for_eid: expr, .. } => expr,
             }),
         };
         let Some(expr) = root else {
@@ -197,6 +206,14 @@ pub(crate) fn topo_sort_step_items(
         syms.clear();
         seen.clear();
         edge_seen.clear();
+        if matches!(item, StepItem::Local(_))
+            && let Some(&mut_pos) = pos_by_mut_call.get(&expr)
+            && mut_pos != idx
+            && edge_seen.insert(mut_pos)
+        {
+            adj[mut_pos].push(idx);
+            indeg[idx] += 1;
+        }
         collect_expr_ident_syms(ast, &[expr], &mut syms, &mut seen);
         for &sym in &syms {
             let dep_opt = step_local_idx

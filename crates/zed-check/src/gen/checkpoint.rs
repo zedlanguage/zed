@@ -1,9 +1,15 @@
 //! Deterministic `O(b + v + e)` `U_k` break-checkpoint DAG solver (`design/03-04 §4.3`).
 
 use zed_ds::{DiGraphBuilder, NodeId, topo_sort};
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::StmtId;
+
+/// Sentinel [`StmtId`] marking synthetic branch-local alias nodes inside
+/// [`BreakDagInput::bindings`] so cycle detection and level propagation stay
+/// strictly `O(B + V + E)` without leaking alias indices into [`CheckpointLevel`].
+pub(crate) const BRANCH_ALIAS_STMT: StmtId = StmtId(u32::MAX - 1);
 
 use crate::env::TypeEnv;
 use crate::gen_check::emit_gen_error_with_note;
@@ -132,8 +138,13 @@ pub fn compute_break_checkpoints(input: &BreakDagInput) -> BreakCheckpointPlan {
 
     let (break_levels, max_level, b_acyclic) = compute_break_levels(input);
     let (binding_min_level, primed_in_closure) =
-        propagate_binding_levels(input, &break_levels, &bind_order);
-    let checkpoints = bucket_checkpoint_levels(&break_levels, &binding_min_level, max_level);
+        propagate_binding_levels(input, &break_levels, max_level);
+    let checkpoints = bucket_checkpoint_levels(
+        &break_levels,
+        &input.bindings,
+        &binding_min_level,
+        max_level,
+    );
 
     BreakCheckpointPlan {
         break_levels,
@@ -269,32 +280,61 @@ fn add_unified_dag_edges(
 fn propagate_binding_levels(
     input: &BreakDagInput,
     break_levels: &[u32],
-    bind_order: &[NodeId],
+    max_level: u32,
 ) -> (Vec<Option<u32>>, bool) {
-    let mut min_level: Vec<Option<u32>> = vec![None; input.bindings.len()];
+    let n_binds = input.bindings.len();
+    let mut min_level: Vec<Option<u32>> = vec![None; n_binds];
     let mut primed_in_closure = false;
+    let mut by_stmt: FastHashMap<StmtId, Vec<usize>> = FastHashMap::default();
+    for (idx, b) in input.bindings.iter().enumerate() {
+        if b.stmt != StmtId(u32::MAX) && b.stmt != BRANCH_ALIAS_STMT {
+            by_stmt.entry(b.stmt).or_default().push(idx);
+        }
+    }
+    by_stmt.retain(|_, group| group.len() > 1);
+
+    let level_count = max_level as usize;
+    let mut breaks_at_lvl: Vec<Vec<usize>> = vec![Vec::new(); level_count];
     for (b_idx, brk) in input.breaks.iter().enumerate() {
         if brk.direct_reads_primed {
             primed_in_closure = true;
         }
-        let lvl = break_levels[b_idx];
-        for &v in &brk.direct_reach_bindings {
-            if let Some(slot) = min_level.get_mut(v as usize) {
-                *slot = Some(slot.map_or(lvl, |prev| prev.min(lvl)));
-            }
+        if let Some(bucket) = breaks_at_lvl.get_mut(break_levels[b_idx].saturating_sub(1) as usize)
+        {
+            bucket.push(b_idx);
         }
     }
-    for &node in bind_order.iter().rev() {
-        let u = node.0 as usize;
-        let Some(u_lvl) = min_level[u] else {
-            continue;
-        };
-        if input.bindings[u].reads_primed {
-            primed_in_closure = true;
+
+    let mut stack: Vec<usize> = Vec::new();
+    for (lvl_idx, b_list) in breaks_at_lvl.iter().enumerate() {
+        let lvl = u32::try_from(lvl_idx + 1).unwrap_or(u32::MAX);
+        for &b_idx in b_list {
+            for &v in &input.breaks[b_idx].direct_reach_bindings {
+                let vi = v as usize;
+                if vi < n_binds && min_level[vi].is_none() {
+                    min_level[vi] = Some(lvl);
+                    stack.push(vi);
+                }
+            }
         }
-        for &dep in &input.bindings[u].deps {
-            if let Some(slot) = min_level.get_mut(dep as usize) {
-                *slot = Some(slot.map_or(u_lvl, |prev| prev.min(u_lvl)));
+        while let Some(u) = stack.pop() {
+            if input.bindings[u].reads_primed {
+                primed_in_closure = true;
+            }
+            for &dep in &input.bindings[u].deps {
+                let di = dep as usize;
+                if di < n_binds && min_level[di].is_none() {
+                    min_level[di] = Some(lvl);
+                    stack.push(di);
+                }
+            }
+            if let Some(sibs) = by_stmt.get(&input.bindings[u].stmt) {
+                for &sib in sibs {
+                    if min_level[sib].is_none() {
+                        min_level[sib] = Some(lvl);
+                        stack.push(sib);
+                    }
+                }
             }
         }
     }
@@ -303,6 +343,7 @@ fn propagate_binding_levels(
 
 fn bucket_checkpoint_levels(
     break_levels: &[u32],
+    bindings: &[BindingNodeInput],
     binding_min_level: &[Option<u32>],
     max_level: u32,
 ) -> Vec<CheckpointLevel> {
@@ -315,6 +356,12 @@ fn bucket_checkpoint_levels(
     }
     let mut level_binds: Vec<Vec<u32>> = vec![Vec::new(); level_count];
     for (v_idx, &lvl_opt) in binding_min_level.iter().enumerate() {
+        if bindings
+            .get(v_idx)
+            .is_some_and(|b| b.stmt == BRANCH_ALIAS_STMT)
+        {
+            continue;
+        }
         if let Some(lvl) = lvl_opt
             && let Some(bucket) = level_binds.get_mut(lvl.saturating_sub(1) as usize)
         {

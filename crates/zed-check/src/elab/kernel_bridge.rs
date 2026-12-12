@@ -401,18 +401,28 @@ impl<'a> KernelLowerer<'a> {
         body
     }
 
+    pub(crate) fn drive_worklist(
+        &mut self,
+        frame_base: usize,
+        work: &mut Vec<KStep>,
+        vals: &mut Vec<TermId>,
+    ) -> Result<(), ElabError> {
+        while let Some(step) = work.pop() {
+            match step {
+                KStep::EnterExpr(eid) => self.enter_unit_rw(eid, work, vals)?,
+                KStep::UnitRw(s) => self.run_unit_rw(s, work, vals)?,
+                other => run_k_ctrl_step(self, other, work, vals)?,
+            }
+            drain_kgen_frames(self, frame_base, work, vals)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn lower_expr_iter(&mut self, root: ExprId) -> Result<TermId, ElabError> {
         let frame_base = self.gen_state.frames.len();
         let mut work = vec![KStep::EnterExpr(root)];
         let mut vals: Vec<TermId> = Vec::new();
-        while let Some(step) = work.pop() {
-            match step {
-                KStep::EnterExpr(eid) => self.enter_unit_rw(eid, &mut work, &mut vals)?,
-                KStep::UnitRw(s) => self.run_unit_rw(s, &mut work, &mut vals)?,
-                other => run_k_ctrl_step(self, other, &mut work, &mut vals)?,
-            }
-            drain_kgen_frames(self, frame_base, &mut work, &mut vals)?;
-        }
+        self.drive_worklist(frame_base, &mut work, &mut vals)?;
         vals.pop().ok_or(ElabError::MissingAstNode {
             kind: "expr",
             id: root.0,

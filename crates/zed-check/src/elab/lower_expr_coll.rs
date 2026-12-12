@@ -318,7 +318,7 @@ pub(crate) fn collect_coll_sources(
         Expr::Display(zed_syntax::ast::DisplayExpr::Set(items)) => {
             Ok(items.into_iter().map(ArgSource::Expr).collect())
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, args, .. } | Expr::MutMethodCall { receiver, args, .. } => {
             if matches!(
                 op,
                 CollectionOp::IntervalSetEmpty | CollectionOp::IntervalSetFromRange
@@ -353,7 +353,7 @@ pub(crate) fn collect_coll_sources(
     }
 }
 
-fn args_to_sources(args: &[CallArg]) -> Vec<ArgSource> {
+pub(crate) fn args_to_sources(args: &[CallArg]) -> Vec<ArgSource> {
     args.iter()
         .filter_map(|a| {
             if let Some(e) = a.value {

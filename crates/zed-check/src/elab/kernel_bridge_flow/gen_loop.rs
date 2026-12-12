@@ -476,6 +476,11 @@ pub(crate) fn eval_karg(
             work.push(KStep::EnterExpr(e));
             Ok(())
         }
+        ArgSource::PreEvalKernel(t, _) => {
+            vals.push(t);
+            Ok(())
+        }
+        ArgSource::PreEvalZir(_, _) => Ok(()),
         ArgSource::Pun { sym, span, .. } => {
             let synth = ctx
                 .scope_syms

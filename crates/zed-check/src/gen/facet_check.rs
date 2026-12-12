@@ -10,7 +10,9 @@ use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId, Stmt, StmtId};
 use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
+use crate::calls::ResolvedCallArg;
 use crate::coll_ops::CollectionOp;
+use crate::elab::lower_mut_method::classify_mut_call_return;
 use crate::env::TypeEnv;
 use crate::gen_check::indexed_check::enter_stmt_indexed_def;
 use crate::gen_check::retention::{BoundFacetValidation, validate_bound_facet};
@@ -20,6 +22,7 @@ use crate::gen_check::{
     emit_gen_error,
 };
 use crate::infer::{CallableFrame, CheckInputs, CheckMode, Step, record};
+use crate::member_res::record_selected_call_member;
 
 /// Enters `Expr::ReadFacet` (`sim::len`, `sim::frames`, etc.).
 pub(crate) fn enter_read_facet(
@@ -321,16 +324,17 @@ pub(crate) fn enter_mut_method_call(
     });
 }
 
-/// Finishes `Expr::MutMethodCall`, preserving receiver/UFCS return type.
+/// Finishes `Expr::MutMethodCall`, preserving receiver/UFCS or built-in collection return type.
 pub(crate) fn finish_mut_method_call(
     env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
     id: ExprId,
     method: SymId,
     arg_count: usize,
     vals: &mut Vec<TypeId>,
 ) {
     let start = vals.len().saturating_sub(arg_count);
-    let _ = vals.drain(start..);
+    let arg_tys: Vec<TypeId> = vals.drain(start..).collect();
     let recv_ty = vals.pop().unwrap_or(env.arena.any);
     let chosen_def = env.ufcs_by_name.get(&method).and_then(|cands| {
         cands
@@ -342,14 +346,61 @@ pub(crate) fn finish_mut_method_call(
                     .and_then(|sig| sig.params.first())
                     .is_some_and(|p| p.ty == recv_ty)
             })
+            .or_else(|| {
+                cands.iter().copied().find(|d| {
+                    env.fn_sigs
+                        .get(d)
+                        .and_then(|sig| sig.params.first())
+                        .is_some_and(|p| is_subtype(&env.arena, recv_ty, p.ty).unwrap_or(false))
+                })
+            })
             .or_else(|| cands.first().copied())
     });
     if let Some(def_id) = chosen_def {
         env.set_selected_call(id, def_id);
+        let ret_ty = if let Some(sig) = env.fn_sigs.get(&def_id).cloned() {
+            let p0 = sig.params.first().map(|p| p.ty);
+            let (_, val_ty, _) = classify_mut_call_return(&env.arena, recv_ty, p0, sig.ret_ty);
+            record_selected_call_member(env, id, true, &sig, val_ty);
+            val_ty
+        } else {
+            recv_ty
+        };
+        record(env, id, ret_ty, vals);
+        return;
     }
-    let ret_ty = chosen_def
-        .and_then(|def_id| env.fn_sigs.get(&def_id).map(|sig| sig.ret_ty))
-        .unwrap_or(recv_ty);
+    let span = inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic);
+    let mut all_args = Vec::with_capacity(arg_tys.len() + 1);
+    all_args.push(ResolvedCallArg {
+        label: None,
+        ty: recv_ty,
+        span,
+    });
+    for ty in arg_tys {
+        all_args.push(ResolvedCallArg {
+            label: None,
+            ty,
+            span,
+        });
+    }
+    let saved_diags = env.diags.len();
+    let coll_ty = crate::coll_methods::try_check_coll_method(
+        env,
+        inputs.ast,
+        inputs.interner,
+        id,
+        method,
+        &all_args,
+        span,
+    );
+    let ret_ty = if let Some(ty) = coll_ty
+        && env.diags.len() == saved_diags
+    {
+        ty
+    } else {
+        env.diags.truncate(saved_diags);
+        recv_ty
+    };
     record(env, id, ret_ty, vals);
 }
 

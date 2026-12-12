@@ -29,6 +29,12 @@ import span.types.{Span};
 
 import syntax.ast.ids.{StmtId};
 
+/// Sentinel `StmtId` marking synthetic branch-local alias nodes inside `BreakDagInput.bindings` so cycle
+/// detection and level propagation stay `O(B + V + E)` without leaking alias indices into `CheckpointLevel`.
+///
+/// Mirrors `checkpoint::BRANCH_ALIAS_STMT`.
+branch_alias_stmt_id() -> StmtId = 4294967294;
+
 /// Single `break;` node inside a step's intra-step break dependency DAG.
 ///
 /// ## Fields
@@ -345,13 +351,16 @@ local propagate_binding_levels(input: BreakDagInput, break_levels: [int], bind_o
   (prop.ml, prop.primed)
 }
 
-/// Buckets breaks and new bindings by 1-based checkpoint level `1..=max_level`.
+/// Buckets breaks and new bindings by 1-based checkpoint level `1..=max_level`, excluding synthetic
+/// branch-alias nodes (`branch_alias_stmt_id()`).
 local bucket_checkpoint_levels(
   break_levels: [int],
+  bindings: [BindingNodeInput],
   binding_min_level: [int | #none],
   max_level: int,
 ) -> [CheckpointLevel] {
   ei: [int] = [];
+  alias_stmt = branch_alias_stmt_id();
   init_b = loop i {
     initial .out: [[int]] = [];
     while i < max_level;
@@ -366,9 +375,12 @@ local bucket_checkpoint_levels(
   lv = loop vi {
     initial .b = init_b;
     while vi < binding_min_level.len;
-    b' = match binding_min_level[vi] else #outOfBounds -> #none {
-      #none -> b,
-      lvl -> if lvl >= 1 then push_bucket(b, lvl - 1, vi) else b,
+    is_alias = match bindings[vi] { #outOfBounds -> false, bn -> bn.stmt == alias_stmt };
+    b' = if is_alias { b } else {
+      match binding_min_level[vi] else #outOfBounds -> #none {
+        #none -> b,
+        lvl -> if lvl >= 1 then push_bucket(b, lvl - 1, vi) else b,
+      }
     };
   }.b;
   loop i {
@@ -412,7 +424,7 @@ compute_break_checkpoints(input: BreakDagInput) -> BreakCheckpointPlan {
   } else {
     (break_levels, max_level, b_acyclic) = compute_break_levels(input);
     (binding_min_level, primed_in_closure) = propagate_binding_levels(input, break_levels, bind_order);
-    checkpoints = bucket_checkpoint_levels(break_levels, binding_min_level, max_level);
+    checkpoints = bucket_checkpoint_levels(break_levels, input.bindings, binding_min_level, max_level);
     BreakCheckpointPlan(
       break_levels:,
       binding_min_level:,

@@ -1,22 +1,29 @@
 //! Expression scanning helpers backing [`super::flow::analyze_loop_flow`].
 
 use zed_hash::FastHashMap;
-use zed_intern::{Interner, SymId};
+use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
     AstArena, BindTarget, Expr, ExprId, UnaryOp, is_primed_name, primed_base_name,
 };
 
 use crate::gen_check::boundary_expr::push_expr_children;
+use crate::gen_check::checkpoint::BRANCH_ALIAS_STMT;
 use crate::gen_check::flow::{CondFrame, FlowScanCtx, LoopFlowAnalysis, ReadOwner, ScanTask};
 use crate::gen_check::loop_init::collect_inner_loop_shadows;
+use crate::gen_check::retention::{collect_pat_bound_syms, scan_block_expr};
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "iterative expr scanner threads owner, until-flag, shadows, enclosing cond stack, and worklist"
+)]
 pub(crate) fn scan_expr(
     ctx: &FlowScanCtx<'_>,
     eid: ExprId,
     owner: ReadOwner,
     in_until: bool,
     shadowed: &FastHashMap<SymId, u32>,
+    cond_stack: &[CondFrame],
     tasks: &mut Vec<ScanTask>,
     out: &mut LoopFlowAnalysis,
 ) {
@@ -42,11 +49,7 @@ pub(crate) fn scan_expr(
                     |ln| matches!(ctx.arena.expr(*receiver), Some(Expr::Name(s)) if *s == ln),
                 ) =>
         {
-            if let ReadOwner::StepLocal(idx) = owner
-                && let Some(b) = out.break_dag.bindings.get_mut(idx as usize)
-            {
-                b.reads_gen_or_frames = true;
-            }
+            mark_owner_reads_frames(owner, out);
         }
         Expr::Name(sym) => {
             if shadowed.get(sym).copied().unwrap_or(0) == 0 {
@@ -64,21 +67,29 @@ pub(crate) fn scan_expr(
             push_scan_expr(*receiver, owner, in_until, tasks);
         }
         Expr::Block { stmts, tail } => {
-            if let Some(t) = *tail {
-                push_scan_expr(t, owner, in_until, tasks);
-            }
-            for &s in stmts.iter().rev() {
-                tasks.push(ScanTask::Stmt {
-                    id: s,
-                    top_level: false,
-                });
-            }
+            scan_block_expr(ctx, stmts, *tail, owner, in_until, tasks, out);
         }
         Expr::If { .. } | Expr::Match { .. } => {
-            scan_branch_expr(ctx, expr, owner, in_until, tasks, out);
+            scan_branch_expr(ctx, expr, owner, in_until, shadowed, tasks, out);
         }
         Expr::For { gens, guard, body } => {
             scan_for_expr(gens, *guard, *body, owner, in_until, tasks);
+        }
+        Expr::MutMethodCall { receiver, .. }
+            if !matches!(owner, ReadOwner::WhileGuard | ReadOwner::UntilGuard)
+                && let Some(root) = zed_syntax::ast::extract_mut_root_var(ctx.arena, *receiver)
+                && ctx.gen_set.contains(&root)
+                && shadowed.get(&root).copied().unwrap_or(0) == 0 =>
+        {
+            if let Some(&pidx) = out.primed_node_index.get(&root)
+                && let Some(b) = out.break_dag.bindings.get_mut(pidx as usize)
+            {
+                for frame in cond_stack {
+                    b.deps.extend(frame.binds.iter().copied());
+                }
+            }
+            let mut_owner = combine_owners(owner, ReadOwner::PrimedUpdate(Some(root)), out);
+            push_expr_children_scan(ctx.arena, expr, mut_owner, in_until, tasks);
         }
         _ => push_expr_children_scan(ctx.arena, expr, owner, in_until, tasks),
     }
@@ -146,6 +157,7 @@ fn scan_branch_expr(
     expr: &Expr,
     owner: ReadOwner,
     in_until: bool,
+    shadowed: &FastHashMap<SymId, u32>,
     tasks: &mut Vec<ScanTask>,
     out: &LoopFlowAnalysis,
 ) {
@@ -154,15 +166,7 @@ fn scan_branch_expr(
         Expr::Match { scrutinee, .. } => *scrutinee,
         _ => return,
     };
-    let (binds, primed) =
-        collect_expr_binding_refs(ctx.arena, ctx.interner, head, &out.binding_index);
-    let cond_bind = extract_direct_cond_binding(ctx.arena, head, &out.binding_index);
-    let head_frame = CondFrame {
-        binds,
-        prior_breaks: Vec::new(),
-        cond_bind,
-        primed,
-    };
+    let head_frame = build_cond_frame(ctx.arena, head, &out.binding_index, shadowed, &[]);
     tasks.push(ScanTask::PopCond);
     match expr {
         Expr::If {
@@ -177,22 +181,23 @@ fn scan_branch_expr(
         }
         Expr::Match { arms, .. } => {
             for arm in arms.iter().rev() {
+                let pnames = collect_pat_bound_syms(ctx.arena, ctx.interner, arm.pat);
+                if !pnames.is_empty() {
+                    tasks.push(ScanTask::PopShadow(pnames.clone()));
+                }
                 if let Some(g) = arm.guard {
-                    let (g_binds, g_primed) =
-                        collect_expr_binding_refs(ctx.arena, ctx.interner, g, &out.binding_index);
-                    let g_cond = extract_direct_cond_binding(ctx.arena, g, &out.binding_index);
+                    let g_frame =
+                        build_cond_frame(ctx.arena, g, &out.binding_index, shadowed, &pnames);
                     tasks.push(ScanTask::PopCond);
                     push_scan_expr(arm.body, owner, in_until, tasks);
-                    tasks.push(ScanTask::PushCond(CondFrame {
-                        binds: g_binds,
-                        prior_breaks: Vec::new(),
-                        cond_bind: g_cond,
-                        primed: g_primed,
-                    }));
+                    tasks.push(ScanTask::PushCond(g_frame));
                     push_scan_expr(g, owner, in_until, tasks);
                     tasks.push(ScanTask::BeginHeadCond);
                 } else {
                     push_scan_expr(arm.body, owner, in_until, tasks);
+                }
+                if !pnames.is_empty() {
+                    tasks.push(ScanTask::PushShadow(pnames));
                 }
             }
         }
@@ -203,25 +208,109 @@ fn scan_branch_expr(
     tasks.push(ScanTask::BeginHeadCond);
 }
 
+fn build_cond_frame(
+    arena: &AstArena,
+    head: ExprId,
+    binding_index: &FastHashMap<SymId, u32>,
+    shadowed: &FastHashMap<SymId, u32>,
+    extra: &[SymId],
+) -> CondFrame {
+    let mut binds = Vec::new();
+    let mut stack = vec![head];
+    while let Some(eid) = stack.pop() {
+        let Some(expr) = arena.expr(eid) else {
+            continue;
+        };
+        if let Expr::Name(sym) = expr {
+            if !is_sym_shadowed(*sym, shadowed, extra)
+                && let Some(&idx) = binding_index.get(sym)
+            {
+                binds.push(idx);
+            }
+        } else {
+            push_expr_children(arena, expr, &mut stack);
+        }
+    }
+    let cond_bind = extract_direct_cond_binding(arena, head, binding_index, shadowed, extra);
+    CondFrame {
+        binds,
+        prior_breaks: Vec::new(),
+        cond_bind,
+        primed: false,
+    }
+}
+
+fn is_sym_shadowed(sym: SymId, shadowed: &FastHashMap<SymId, u32>, extra: &[SymId]) -> bool {
+    shadowed.get(&sym).copied().unwrap_or(0) > 0 || extra.binary_search(&sym).is_ok()
+}
+
 fn extract_direct_cond_binding(
     arena: &AstArena,
     cond: ExprId,
     binding_index: &FastHashMap<SymId, u32>,
+    shadowed: &FastHashMap<SymId, u32>,
+    extra: &[SymId],
 ) -> Option<u32> {
-    match arena.expr(cond)? {
-        Expr::Name(sym) => binding_index.get(sym).copied(),
+    let sym = match arena.expr(cond)? {
+        Expr::Name(s) => *s,
         Expr::Unary {
             op: UnaryOp::Not,
             operand,
         } => match arena.expr(*operand)? {
-            Expr::Name(sym) => binding_index.get(sym).copied(),
-            _ => None,
+            Expr::Name(s) => *s,
+            _ => return None,
         },
-        _ => None,
+        _ => return None,
+    };
+    (!is_sym_shadowed(sym, shadowed, extra))
+        .then(|| binding_index.get(&sym).copied())
+        .flatten()
+}
+
+fn mark_owner_reads_frames(owner: ReadOwner, out: &mut LoopFlowAnalysis) {
+    match owner {
+        ReadOwner::StepLocal(idx) => {
+            if let Some(b) = out.break_dag.bindings.get_mut(idx as usize) {
+                b.reads_gen_or_frames = true;
+            }
+        }
+        ReadOwner::Multi { start, len } => {
+            let s = start as usize;
+            let e = s + usize::from(len);
+            for i in s..e {
+                if let Some(&ReadOwner::StepLocal(idx)) = out.owner_pool.get(i)
+                    && let Some(b) = out.break_dag.bindings.get_mut(idx as usize)
+                {
+                    b.reads_gen_or_frames = true;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
 fn record_name_read(
+    ctx: &FlowScanCtx<'_>,
+    sym: SymId,
+    span: Span,
+    owner: ReadOwner,
+    in_until: bool,
+    out: &mut LoopFlowAnalysis,
+) {
+    if let ReadOwner::Multi { start, len } = owner {
+        let s = start as usize;
+        let e = s + usize::from(len);
+        for i in s..e {
+            if let Some(&sub) = out.owner_pool.get(i) {
+                record_single_name_read(ctx, sym, span, sub, in_until, out);
+            }
+        }
+        return;
+    }
+    record_single_name_read(ctx, sym, span, owner, in_until, out);
+}
+
+fn record_single_name_read(
     ctx: &FlowScanCtx<'_>,
     sym: SymId,
     span: Span,
@@ -282,34 +371,11 @@ fn record_name_read(
                     out.cross_step_old_reads.insert(sym);
                 }
             }
-            ReadOwner::General => {
+            ReadOwner::General | ReadOwner::Multi { .. } => {
                 out.cross_step_old_reads.insert(sym);
             }
         }
     }
-}
-
-fn collect_expr_binding_refs(
-    arena: &AstArena,
-    _interner: &Interner,
-    root: ExprId,
-    binding_index: &FastHashMap<SymId, u32>,
-) -> (Vec<u32>, bool) {
-    let mut binds = Vec::new();
-    let mut stack = vec![root];
-    while let Some(eid) = stack.pop() {
-        let Some(expr) = arena.expr(eid) else {
-            continue;
-        };
-        if let Expr::Name(sym) = expr {
-            if let Some(&idx) = binding_index.get(sym) {
-                binds.push(idx);
-            }
-        } else {
-            push_expr_children(arena, expr, &mut stack);
-        }
-    }
-    (binds, false)
 }
 
 fn push_expr_children_scan(
@@ -356,18 +422,58 @@ pub(super) fn classify_bind_owner(
     ctx: &FlowScanCtx<'_>,
     targets: &[BindTarget],
     top_level: bool,
-    binding_index: &FastHashMap<SymId, u32>,
+    out: &mut LoopFlowAnalysis,
 ) -> ReadOwner {
-    if let [BindTarget::Name(sym)] = targets {
-        if let Some(base) = is_primed_name(ctx.interner, *sym) {
-            return ReadOwner::PrimedUpdate(Some(base));
-        }
-        if primed_base_name(ctx.interner, *sym).is_some() {
-            return ReadOwner::PrimedUpdate(None);
-        }
-        if top_level && let Some(&idx) = binding_index.get(sym) {
-            return ReadOwner::StepLocal(idx);
+    let mut owners: Vec<ReadOwner> = Vec::with_capacity(targets.len());
+    for t in targets {
+        let BindTarget::Name(sym) = *t else { continue };
+        if let Some(base) = is_primed_name(ctx.interner, sym) {
+            owners.push(ReadOwner::PrimedUpdate(Some(base)));
+        } else if primed_base_name(ctx.interner, sym).is_some() {
+            owners.push(ReadOwner::PrimedUpdate(None));
+        } else if let Some(&idx) = out.binding_index.get(&sym)
+            && (top_level
+                || out
+                    .break_dag
+                    .bindings
+                    .get(idx as usize)
+                    .is_some_and(|b| b.stmt == BRANCH_ALIAS_STMT))
+        {
+            owners.push(ReadOwner::StepLocal(idx));
         }
     }
-    ReadOwner::General
+    match owners.as_slice() {
+        [] => ReadOwner::General,
+        [single] => *single,
+        _ => intern_multi_owners(&owners, out),
+    }
+}
+
+pub(super) fn combine_owners(a: ReadOwner, b: ReadOwner, out: &mut LoopFlowAnalysis) -> ReadOwner {
+    let mut flat = Vec::new();
+    push_flat_owner(a, &out.owner_pool, &mut flat);
+    push_flat_owner(b, &out.owner_pool, &mut flat);
+    intern_multi_owners(&flat, out)
+}
+
+fn push_flat_owner(o: ReadOwner, pool: &[ReadOwner], dst: &mut Vec<ReadOwner>) {
+    match o {
+        ReadOwner::General => {}
+        ReadOwner::Multi { start, len } => {
+            let s = start as usize;
+            let e = s + usize::from(len);
+            if let Some(slice) = pool.get(s..e) {
+                dst.extend_from_slice(slice);
+            }
+        }
+        other => dst.push(other),
+    }
+}
+
+fn intern_multi_owners(owners: &[ReadOwner], out: &mut LoopFlowAnalysis) -> ReadOwner {
+    let start = u32::try_from(out.owner_pool.len()).unwrap_or(u32::MAX);
+    let len = u16::try_from(owners.len()).unwrap_or(u16::MAX);
+    out.owner_pool
+        .extend_from_slice(&owners[..usize::from(len)]);
+    ReadOwner::Multi { start, len }
 }

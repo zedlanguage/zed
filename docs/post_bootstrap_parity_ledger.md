@@ -8,11 +8,11 @@ Every Rust source file in the workspace is accounted for in **Section 5** below 
 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
-| `PARITY_COMPLETE_R8_01` | 2831 | 1010683 | Ported 1-to-1 and post-audit delta-synced in `R8-01` (`zed/selfhost/` 4,307 modules, `libzed/src/`). |
+| `PARITY_COMPLETE_R8_01` | 2835 | 1012423 | Ported 1-to-1 and post-audit delta-synced in `R8-01` (`zed/selfhost/` 4,308 modules, `libzed/src/`). |
 | `POST_R8_SEALED_PORT_NOW` | 163 | 59310 | Post-`R8-01` sealed subsystems (formatter, reactive, hoist, live-eval/patch, codecs, VFS, taint, symbolic unit calculus, scope-graph resolver) mirrored 1-to-1 in `zed/selfhost/` & `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `POST_R8_INFLIGHT_PORT_NEXT` | 0 | 0 | Zero remaining in-flight Rust files (`R8-01` 6/6 delta sync 100% complete). |
 | `HOST_ONLY_INFRA` | 17 | 6707 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`; even `zedc` is now 100% mirrored in `zed/selfhost/zedc/`). |
-| **Total Rust Source** | **3011** | **1076700** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
+| **Total Rust Source** | **3015** | **1078440** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
 
 Pure-Zed codebase footprint at `c1652dc27`:
 - Repository `zed/**/*.zed`: **4771 files** (**1413351 LOC**) across `zed/{selfhost,compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/` (`0` files `> 500` LOC).
@@ -24,7 +24,7 @@ Pure-Zed codebase footprint at `c1652dc27`:
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `xtask` | 11 | 4555 | 0 | 0 | 0 | 11 | Host-only Cargo DAG, hygiene, and coverage task runner |
 | `zed-benchkit` | 6 | 2152 | 0 | 0 | 0 | 6 | Host-only Linux perf_event_open PMU scaling harness |
-| `zed-check` | 770 | 286618 | 765 | 5 | 0 | 0 | `zed/selfhost/check/` (1,028 modules), `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
+| `zed-check` | 774 | 288358 | 769 | 5 | 0 | 0 | `zed/selfhost/check/` (1,029 modules), `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
 | `zed-codegen` | 271 | 93321 | 271 | 0 | 0 | 0 | `zed/selfhost/codegen/` (296 modules), `zed/backend/{x64_full,arm64_full,wasm_full,gpu_full}/` |
 | `zed-diag` | 23 | 7646 | 23 | 0 | 0 | 0 | `zed/selfhost/diag/` (30 modules), `libzed/src/text/diag.zed` |
 | `zed-domains` | 69 | 22156 | 69 | 0 | 0 | 0 | `zed/selfhost/domains/` (133 modules) |
@@ -396,6 +396,10 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-check` | `crates/zed-check/src/elab/lower_local_decl/order.rs` | 469 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_local_decl/order.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs` | 366 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_local_decl/order/def_refs.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_local_decl/order/kernel_order.rs` | 420 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_local_decl/order/kernel_order.zed` | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_mut_method/gen_wire.rs` | 464 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_mut_method.zed` | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_mut_method/kernel.rs` | 336 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_mut_method.zed` | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_mut_method/mod.rs` | 499 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_mut_method.zed` | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_mut_method/tests.rs` | 441 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_mut_method.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_overload_val.rs` | 329 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_overload_val.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_overload_val_tests.rs` | 91 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_overload_val.zed` | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_par_bool.rs` | 223 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/check/elab/lower_par_bool.zed` | `R8-01/sealed` |

@@ -32,6 +32,7 @@ mod indexed_check;
 mod loop_check;
 #[path = "gen/loop_init.rs"]
 mod loop_init;
+pub(crate) use loop_init::widen_carrier_type;
 #[path = "gen/loop_plan.rs"]
 mod loop_plan;
 #[path = "gen/must_assign.rs"]
@@ -388,7 +389,7 @@ pub(crate) fn drain_ready_gen_frames(
                 arg_count,
                 ..
             } => {
-                facet_check::finish_mut_method_call(env, id, method, arg_count, vals);
+                facet_check::finish_mut_method_call(env, inputs, id, method, arg_count, vals);
             }
             GenFrame::AfterIndexedBoundaries { state, .. } => {
                 indexed_check::finish_indexed_boundaries(env, inputs, *state, work, vals);
