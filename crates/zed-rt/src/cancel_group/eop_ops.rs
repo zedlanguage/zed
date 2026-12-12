@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -39,7 +40,7 @@ type InterruptHook = Box<dyn FnOnce() + Send + 'static>;
 struct InterruptInner {
     fired: bool,
     next_id: u64,
-    hooks: Vec<(u64, InterruptHook)>,
+    hooks: BTreeMap<u64, InterruptHook>,
 }
 
 /// Lazily allocated interrupt-hook and condition-variable state attached to a
@@ -61,7 +62,7 @@ impl InterruptState {
             mu: Mutex::new(InterruptInner {
                 fired: false,
                 next_id: 1,
-                hooks: Vec::new(),
+                hooks: BTreeMap::new(),
             }),
             cvar: Condvar::new(),
         }
@@ -106,7 +107,7 @@ impl InterruptState {
             }
             let id = g.next_id;
             g.next_id = g.next_id.saturating_add(1);
-            g.hooks.push((id, wrapped));
+            g.hooks.insert(id, wrapped);
             id
         };
         if cancelled.load(Ordering::SeqCst) {
@@ -124,12 +125,7 @@ impl InterruptState {
         if g.fired {
             return false;
         }
-        if let Some(pos) = g.hooks.iter().position(|(id, _)| *id == hook_id) {
-            let _ = g.hooks.swap_remove(pos);
-            true
-        } else {
-            false
-        }
+        g.hooks.remove(&hook_id).is_some()
     }
 
     fn wait_timeout(&self, cancelled: &AtomicBool, duration: Duration) -> DelayOutcome {

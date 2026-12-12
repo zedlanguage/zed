@@ -4,7 +4,7 @@
 //! All traversals are strictly iterative (explicit worklists, DAG-memoized,
 //! zero native recursion, `#![forbid(unsafe_code)]`).
 
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
@@ -123,6 +123,54 @@ pub(crate) fn compute_mu_carriers_and_full(
     compute_mu_carriers_with_vars(arena, body, &[])
 }
 
+enum MuCarrierStep {
+    Enter(TypeId, u32),
+    SaveMemo(TypeId, u32),
+    Union(usize),
+    Inter(usize),
+    Neg,
+    Diff,
+}
+
+fn enter_mu_carrier_node(
+    arena: &TypeArena,
+    id: TypeId,
+    depth: u32,
+    resolved_vars: &[Option<(CarrierMask, CarrierMask)>],
+    work: &mut Vec<MuCarrierStep>,
+    vals: &mut Vec<(CarrierMask, CarrierMask)>,
+) {
+    match arena.get(id) {
+        None => vals.push((CarrierMask::EMPTY, CarrierMask::EMPTY)),
+        Some(TypeNode::MuVar(idx)) => vals.push(resolve_var_carriers(*idx, depth, resolved_vars)),
+        Some(TypeNode::Mu { body: inner, .. }) => {
+            work.push(MuCarrierStep::Enter(*inner, depth.saturating_add(1)));
+        }
+        Some(TypeNode::Union(items)) => {
+            work.push(MuCarrierStep::Union(items.len()));
+            for &child in items.iter().rev() {
+                work.push(MuCarrierStep::Enter(child, depth));
+            }
+        }
+        Some(TypeNode::Inter(items)) => {
+            work.push(MuCarrierStep::Inter(items.len()));
+            for &child in items.iter().rev() {
+                work.push(MuCarrierStep::Enter(child, depth));
+            }
+        }
+        Some(TypeNode::Neg(inner)) => {
+            work.push(MuCarrierStep::Neg);
+            work.push(MuCarrierStep::Enter(*inner, depth));
+        }
+        Some(TypeNode::Diff(lhs, rhs)) => {
+            work.push(MuCarrierStep::Diff);
+            work.push(MuCarrierStep::Enter(*rhs, depth));
+            work.push(MuCarrierStep::Enter(*lhs, depth));
+        }
+        Some(_) => vals.push((arena.carriers(id), arena.full_carriers(id))),
+    }
+}
+
 /// Computes exact `(carriers, full_carriers)` along `body`'s top-level
 /// unguarded Boolean/`Mu` spine, resolving free group variables `0..resolved_vars.len()`
 /// from `resolved_vars` when non-empty.
@@ -131,63 +179,37 @@ pub(crate) fn compute_mu_carriers_with_vars(
     body: TypeId,
     resolved_vars: &[Option<(CarrierMask, CarrierMask)>],
 ) -> (CarrierMask, CarrierMask) {
-    enum Step {
-        Enter(TypeId, u32),
-        Union(usize),
-        Inter(usize),
-        Neg,
-        Diff,
-    }
-    let mut work = vec![Step::Enter(body, 0)];
+    let mut work = vec![MuCarrierStep::Enter(body, 0)];
     let mut vals: Vec<(CarrierMask, CarrierMask)> = Vec::new();
+    let mut memo: FastHashMap<(TypeId, u32), (CarrierMask, CarrierMask)> = FastHashMap::default();
     while let Some(step) = work.pop() {
         match step {
-            Step::Enter(id, depth) => {
+            MuCarrierStep::SaveMemo(id, depth) => {
+                if let Some(&pair) = vals.last() {
+                    memo.insert((id, depth), pair);
+                }
+            }
+            MuCarrierStep::Enter(id, depth) => {
                 if arena.mu_free_depth(id) == 0 {
                     vals.push((arena.carriers(id), arena.full_carriers(id)));
                     continue;
                 }
-                match arena.get(id) {
-                    None => vals.push((CarrierMask::EMPTY, CarrierMask::EMPTY)),
-                    Some(TypeNode::MuVar(idx)) => {
-                        vals.push(resolve_var_carriers(*idx, depth, resolved_vars));
-                    }
-                    Some(TypeNode::Mu { body: inner, .. }) => {
-                        work.push(Step::Enter(*inner, depth.saturating_add(1)));
-                    }
-                    Some(TypeNode::Union(items)) => {
-                        work.push(Step::Union(items.len()));
-                        for &child in items.iter().rev() {
-                            work.push(Step::Enter(child, depth));
-                        }
-                    }
-                    Some(TypeNode::Inter(items)) => {
-                        work.push(Step::Inter(items.len()));
-                        for &child in items.iter().rev() {
-                            work.push(Step::Enter(child, depth));
-                        }
-                    }
-                    Some(TypeNode::Neg(inner)) => {
-                        work.push(Step::Neg);
-                        work.push(Step::Enter(*inner, depth));
-                    }
-                    Some(TypeNode::Diff(lhs, rhs)) => {
-                        work.push(Step::Diff);
-                        work.push(Step::Enter(*rhs, depth));
-                        work.push(Step::Enter(*lhs, depth));
-                    }
-                    Some(_) => vals.push((arena.carriers(id), arena.full_carriers(id))),
+                if let Some(&cached) = memo.get(&(id, depth)) {
+                    vals.push(cached);
+                    continue;
                 }
+                work.push(MuCarrierStep::SaveMemo(id, depth));
+                enter_mu_carrier_node(arena, id, depth, resolved_vars, &mut work, &mut vals);
             }
-            Step::Union(n) => fold_carrier_pair(&mut vals, n, true),
-            Step::Inter(n) => fold_carrier_pair(&mut vals, n, false),
-            Step::Neg => {
+            MuCarrierStep::Union(n) => fold_carrier_pair(&mut vals, n, true),
+            MuCarrierStep::Inter(n) => fold_carrier_pair(&mut vals, n, false),
+            MuCarrierStep::Neg => {
                 let (vc, vf) = vals
                     .pop()
                     .unwrap_or((CarrierMask::EMPTY, CarrierMask::EMPTY));
                 vals.push((CarrierMask::ALL.diff(vf), vc.complement()));
             }
-            Step::Diff => {
+            MuCarrierStep::Diff => {
                 let (rc, rf) = vals
                     .pop()
                     .unwrap_or((CarrierMask::EMPTY, CarrierMask::EMPTY));

@@ -6,7 +6,7 @@ use zed_domains::{Bound, IntDomain, Interval};
 use zed_hash::{FastHashMap, FastHashSet};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
-pub use crate::coll_lookup::classify_lookup;
+pub use crate::coll_lookup::{LookupOutcome, MissAtomKind, classify_lookup};
 use crate::dnf::{Dnf, normalize_dnf};
 use crate::dnf_atom::PayloadExpr;
 use crate::dnf_compound::CompoundDnf;
@@ -21,33 +21,6 @@ pub enum KeyValidity {
     MayContainNan(FloatKind),
     /// Key type contains a first-class function carrier (undecidable equality).
     ContainsFunction,
-}
-
-/// Missing-key failure atom prescribed by Zed's lookup miss-atom law.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MissAtomKind {
-    /// Exact contiguous integer-interval or rank-indexed lookup (`[T]`, `Bytes`, `Range`, `int[a..b] -> V`).
-    OutOfBounds,
-    /// Partial or general keyed map/set lookup (`Map(K, V)`, `K ->? V`, `L .. U -> V`, `Set(T)`).
-    NotFound,
-}
-
-/// Static typing outcome for an indexing lookup `receiver[key]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LookupOutcome {
-    /// Key is statically guaranteed present; lookup is total with value type `TypeId`.
-    Total(TypeId),
-    /// Key may miss at runtime, returning `val | #outOfBounds` or `val | #notFound`.
-    Fallible {
-        /// Element/value type on hit.
-        val: TypeId,
-        /// Exact miss atom on absence.
-        miss: MissAtomKind,
-    },
-    /// Key is statically disjoint from the receiver's permitted key domain (compile error).
-    AlwaysMiss,
-    /// Receiver is not an indexable collection carrier.
-    InvalidReceiver,
 }
 
 /// Validates whether `key_ty` is legal as a `Map(K, V)` key or `Set(T)` element
@@ -91,10 +64,10 @@ fn check_key_type_impl(arena: &TypeArena, key_ty: TypeId, allow_open: bool) -> K
                 if !dnf.fns.is_empty() {
                     return KeyValidity::ContainsFunction;
                 }
-                if let Some(kind) = first_nan_kind(&dnf) {
-                    return KeyValidity::MayContainNan(kind);
-                }
-                if let Some(bad) = push_dnf_compound_children(arena, &dnf, &mut stack) {
+                if let Some(bad) = first_nan_kind(&dnf)
+                    .map(KeyValidity::MayContainNan)
+                    .or_else(|| push_dnf_compound_children(arena, &dnf, &mut stack))
+                {
                     return bad;
                 }
             }
@@ -168,7 +141,7 @@ fn push_dnf_compound_children(
     dnf: &Dnf,
     stack: &mut Vec<TypeId>,
 ) -> Option<KeyValidity> {
-    for (c, allow_fn_bridge) in dnf_carriers(dnf) {
+    for (c, bridge) in dnf_carriers(dnf) {
         let CompoundDnf::Clauses(clauses) = c else {
             if matches!(c, CompoundDnf::UniverseMinus(_)) {
                 return Some(KeyValidity::ContainsFunction);
@@ -179,12 +152,12 @@ fn push_dnf_compound_children(
             if cl.pos_conj.is_empty() && cl.pos_disj.is_empty() {
                 return Some(KeyValidity::ContainsFunction);
             }
-            let skip_fn = allow_fn_bridge && cl.pos_conj.iter().any(|&p| !is_fn_node(arena, p));
+            let skip = bridge && cl.pos_conj.iter().any(|&p| !is_fn_node(arena, p));
             stack.extend(
                 cl.pos_conj
                     .iter()
                     .copied()
-                    .filter(|&p| !(skip_fn && is_fn_node(arena, p))),
+                    .filter(|&p| !(skip && is_fn_node(arena, p))),
             );
             stack.extend(cl.pos_disj.iter().copied());
         }
@@ -330,15 +303,10 @@ fn is_finite_type_memo(
     ty: TypeId,
     memo: &mut FastHashMap<TypeId, bool>,
 ) -> bool {
+    use TypeNode as T;
     eval_gfp_bool(ty, memo, |cur| match arena.get(cur) {
-        Some(
-            TypeNode::Never
-            | TypeNode::Unit
-            | TypeNode::Bool
-            | TypeNode::BoolLit(_)
-            | TypeNode::Atom(_),
-        ) => DagStep::Leaf(true),
-        Some(TypeNode::Int(dom)) => DagStep::Leaf(is_bounded_int(dom)),
+        Some(T::Never | T::Unit | T::Bool | T::BoolLit(_) | T::Atom(_)) => DagStep::Leaf(true),
+        Some(T::Int(dom)) => DagStep::Leaf(is_bounded_int(dom)),
         Some(node) => expand_structural_step(node),
         None => DagStep::Leaf(false),
     })
@@ -385,91 +353,107 @@ pub fn is_finite_iterable(arena: &TypeArena, ty: TypeId) -> bool {
     check_finite_coll(arena, ty, true)
 }
 
-fn check_finite_coll(arena: &TypeArena, ty: TypeId, shallow: bool) -> bool {
-    let (mut fin, mut coll) = (FastHashMap::default(), FastHashMap::default());
-    is_finite_coll_memo(arena, ty, shallow, &mut fin, &mut coll)
-}
-
 fn expand_finite_coll_node(
     arena: &TypeArena,
     cur: TypeId,
     shallow: bool,
     fin_memo: &mut FastHashMap<TypeId, bool>,
 ) -> DagStep {
+    use TypeNode as T;
     match arena.get(cur) {
         Some(
-            TypeNode::Never
-            | TypeNode::Unit
-            | TypeNode::Bool
-            | TypeNode::BoolLit(_)
-            | TypeNode::Int(_)
-            | TypeNode::Rat
-            | TypeNode::Float(_)
-            | TypeNode::Utf8String
-            | TypeNode::Bytes
-            | TypeNode::Atom(_)
-            | TypeNode::MuVar(_),
+            T::Never
+            | T::Unit
+            | T::Bool
+            | T::BoolLit(_)
+            | T::Int(_)
+            | T::Rat
+            | T::Float(_)
+            | T::Utf8String
+            | T::Bytes
+            | T::Atom(_)
+            | T::MuVar(_),
         ) => DagStep::Leaf(true),
-        Some(TypeNode::Range { elem, finite }) => {
+        Some(T::Range { elem, finite }) => {
             DagStep::Leaf(*finite || is_finite_type_memo(arena, *elem, fin_memo))
         }
-        Some(TypeNode::Morphism {
+        Some(T::Morphism {
             permission, finite, ..
         }) if !*finite && !is_finite_type_memo(arena, *permission, fin_memo) => {
             DagStep::Leaf(false)
         }
-        Some(TypeNode::Morphism { .. } | TypeNode::Array { .. } | TypeNode::Set(_)) if shallow => {
-            DagStep::Leaf(true)
+        Some(T::Morphism { .. } | T::Array { .. } | T::Set(_)) if shallow => DagStep::Leaf(true),
+        Some(T::Mu { body, .. }) => DagStep::All(vec![arena.unfolded_mu(cur).unwrap_or(*body)]),
+        Some(T::Array { elem, .. } | T::Set(elem) | T::Morphism { val: elem, .. }) => {
+            DagStep::All(vec![*elem])
         }
-        Some(TypeNode::Mu { body, .. }) => {
-            DagStep::All(vec![arena.unfolded_mu(cur).unwrap_or(*body)])
-        }
-        Some(
-            TypeNode::Array { elem, .. }
-            | TypeNode::Set(elem)
-            | TypeNode::Morphism { val: elem, .. },
-        ) => DagStep::All(vec![*elem]),
         Some(node) => expand_structural_step(node),
         None => DagStep::Leaf(false),
     }
 }
 
-fn is_finite_coll_memo(
-    arena: &TypeArena,
-    ty: TypeId,
-    shallow: bool,
-    fin_memo: &mut FastHashMap<TypeId, bool>,
-    coll_memo: &mut FastHashMap<TypeId, bool>,
-) -> bool {
-    if eval_gfp_bool(ty, coll_memo, |cur| {
-        expand_finite_coll_node(arena, cur, shallow, fin_memo)
-    }) {
-        return true;
+fn check_finite_coll(arena: &TypeArena, root: TypeId, shallow: bool) -> bool {
+    let (mut fin, mut coll) = (FastHashMap::default(), FastHashMap::default());
+    let (mut work, mut vals, mut active) = (
+        vec![CollStep::Check(root)],
+        Vec::new(),
+        FastHashSet::default(),
+    );
+    while let Some(step) = work.pop() {
+        match step {
+            CollStep::All(ty, n) => {
+                active.remove(&ty);
+                let ok = vals.drain(vals.len().saturating_sub(n)..).all(|b| b);
+                coll.insert(ty, ok);
+                vals.push(ok);
+            }
+            CollStep::Any(n) => {
+                let ok = vals.drain(vals.len().saturating_sub(n)..).any(|b| b);
+                vals.push(ok);
+            }
+            CollStep::Check(ty) => {
+                if eval_gfp_bool(ty, &mut coll, |c| {
+                    expand_finite_coll_node(arena, c, shallow, &mut fin)
+                }) {
+                    vals.push(true);
+                } else if !matches!(
+                    arena.get(ty),
+                    Some(TypeNode::Inter(_) | TypeNode::Diff(_, _) | TypeNode::Neg(_))
+                ) || !active.insert(ty)
+                {
+                    vals.push(false);
+                } else if !normalize_dnf(arena, ty)
+                    .ok()
+                    .is_some_and(|dnf| push_dnf_finite_steps(arena, ty, &dnf, &mut work))
+                {
+                    active.remove(&ty);
+                    vals.push(false);
+                }
+            }
+        }
     }
-    matches!(
-        arena.get(ty),
-        Some(TypeNode::Inter(_) | TypeNode::Diff(_, _) | TypeNode::Neg(_))
-    ) && normalize_dnf(arena, ty)
-        .is_ok_and(|dnf| is_dnf_finite_collection(arena, &dnf, shallow, fin_memo, coll_memo))
+    vals.pop().unwrap_or(false)
 }
 
-fn is_dnf_finite_collection(
+enum CollStep {
+    Check(TypeId),
+    All(TypeId, usize),
+    Any(usize),
+}
+
+fn push_dnf_finite_steps(
     arena: &TypeArena,
+    ty: TypeId,
     dnf: &Dnf,
-    shallow: bool,
-    fin_memo: &mut FastHashMap<TypeId, bool>,
-    coll_memo: &mut FastHashMap<TypeId, bool>,
+    work: &mut Vec<CollStep>,
 ) -> bool {
     let mut payloads = Vec::new();
-    if !dnf.fns.is_empty()
-        || !push_dnf_atom_payloads(dnf, &mut payloads)
-        || !payloads
-            .into_iter()
-            .all(|ty| is_finite_coll_memo(arena, ty, shallow, fin_memo, coll_memo))
-    {
+    if !dnf.fns.is_empty() || !push_dnf_atom_payloads(dnf, &mut payloads) {
         return false;
     }
-    for (cdnf, allow_fn_bridge) in dnf_carriers(dnf) {
+    let mut pending: Vec<CollStep> = payloads.into_iter().rev().map(CollStep::Check).collect();
+    let mut count = pending.len();
+    for (cdnf, bridge) in dnf_carriers(dnf) {
         let CompoundDnf::Clauses(clauses) = cdnf else {
             if matches!(cdnf, CompoundDnf::UniverseMinus(_)) {
                 return false;
@@ -477,23 +461,36 @@ fn is_dnf_finite_collection(
             continue;
         };
         for cl in clauses {
-            if (cl.pos_conj.is_empty() && cl.pos_disj.is_empty())
-                || (!cl.pos_conj.iter().any(|p| cl.neg.contains(p))
-                    && !if !cl.pos_conj.is_empty() {
-                        cl.pos_conj.iter().any(|&p| {
-                            !(allow_fn_bridge && is_fn_node(arena, p))
-                                && is_finite_coll_memo(arena, p, shallow, fin_memo, coll_memo)
-                        })
-                    } else {
-                        cl.pos_disj
-                            .iter()
-                            .filter(|p| !cl.neg.contains(p))
-                            .all(|&p| is_finite_coll_memo(arena, p, shallow, fin_memo, coll_memo))
-                    })
-            {
+            if cl.pos_conj.is_empty() && cl.pos_disj.is_empty() {
                 return false;
             }
+            let negs: FastHashSet<TypeId> = cl.neg.iter().copied().collect();
+            if cl.pos_conj.is_empty() {
+                for &p in cl.pos_disj.iter().filter(|p| !negs.contains(p)) {
+                    count += 1;
+                    pending.push(CollStep::Check(p));
+                }
+                continue;
+            }
+            if cl.pos_conj.iter().any(|p| negs.contains(p)) {
+                continue;
+            }
+            let prev = pending.len();
+            pending.push(CollStep::Any(0));
+            for &p in cl.pos_conj.iter().rev() {
+                if !(bridge && is_fn_node(arena, p)) {
+                    pending.push(CollStep::Check(p));
+                }
+            }
+            let n_cands = pending.len() - prev - 1;
+            if n_cands == 0 {
+                return false;
+            }
+            pending[prev] = CollStep::Any(n_cands);
+            count += 1;
         }
     }
+    work.push(CollStep::All(ty, count));
+    work.extend(pending);
     true
 }

@@ -1,10 +1,9 @@
 //! Cooperative workgroup scheduling with explicit bounded device call frames.
 #![forbid(unsafe_code)]
+use crate::mlir::MlirLowerError;
 use crate::mlir::graph::{Arg, Function, Inst, Program};
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Write as _,
-};
+use std::fmt::Write as _;
+use zed_hash::{FastHashMap, FastHashSet};
 
 pub(super) fn unfold(f: &mut Function) {
     let mut out = Vec::new();
@@ -55,8 +54,8 @@ fn batches(f: &Function) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
     while pc < f.ops.len() {
         let start = pc;
-        let mut reads = HashSet::new();
-        let mut writes = HashSet::new();
+        let mut reads = FastHashSet::default();
+        let mut writes = FastHashSet::default();
         // Constructor stores to disjoint slots of a fresh aggregate may share a warp.
         let store = store_slot(&f.ops[start]);
         while pc < f.ops.len() && pc - start < 32 {
@@ -102,22 +101,28 @@ fn batches(f: &Function) -> Vec<(usize, usize)> {
     }
     groups
 }
-fn emit_assignment(s: &mut String, lane: usize, op: &Inst) {
+fn emit_assignment(s: &mut String, lane: usize, op: &Inst) -> Result<(), MlirLowerError> {
     if let Inst::Eval(dst, name @ ("push" | "concat" | "set"), args) = op {
-        let op = match *name {
+        let op_code = match *name {
             "push" => 0,
             "concat" => 1,
             _ => 2,
         };
+        let a0 = *args
+            .first()
+            .ok_or(MlirLowerError::Invalid("missing array operand 0"))?;
+        let a1 = *args
+            .get(1)
+            .ok_or(MlirLowerError::Invalid("missing array operand 1"))?;
         let third = args.get(2).copied().unwrap_or(Arg::Word(5, 0));
         let _ = writeln!(
             s,
-            "copy_array(lane,base+{dst},{op},{},{},{});",
-            expr(args[0]),
-            expr(args[1]),
+            "copy_array(lane,base+{dst},{op_code},{},{},{});",
+            expr(a0),
+            expr(a1),
             expr(third)
         );
-        return;
+        return Ok(());
     }
     let (dst, rhs) = match op {
         Inst::Copy(dst, a) => (*dst, expr(*a)),
@@ -125,11 +130,22 @@ fn emit_assignment(s: &mut String, lane: usize, op: &Inst) {
             let operands = args.iter().map(|v| expr(*v)).collect::<Vec<_>>().join(",");
             (*dst, format!("z_{name}({operands})"))
         }
-        _ => return,
+        Inst::Call(..)
+        | Inst::Fork(..)
+        | Inst::Label(_)
+        | Inst::Jump(_)
+        | Inst::Branch(..)
+        | Inst::Trace(..)
+        | Inst::Return(_) => {
+            return Err(MlirLowerError::Invalid(
+                "non-assignment instruction in assignment batch",
+            ));
+        }
     };
     let _ = writeln!(s, "if(lane=={lane}) regs[base+{dst}]={rhs};");
+    Ok(())
 }
-pub(super) fn device(p: &Program) -> String {
+pub(super) fn device(p: &Program) -> Result<String, MlirLowerError> {
     let mut s = String::new();
     let offsets: Vec<_> = p
         .functions
@@ -140,14 +156,16 @@ pub(super) fn device(p: &Program) -> String {
             Some(old)
         })
         .collect();
-    let entry = offsets[p.entry];
+    let entry = *offsets.get(p.entry).ok_or(MlirLowerError::Invalid(
+        "entry function index out of bounds",
+    ))?;
     let _ = writeln!(
         s,
         "KERNEL {{int lane=LANE; int pc={entry};int depth=0;int base=0; while(pc>=0){{switch(pc){{"
     );
     for (i, f) in p.functions.iter().enumerate() {
         let start = offsets[i];
-        let labels: HashMap<_, _> = f
+        let labels: FastHashMap<usize, usize> = f
             .ops
             .iter()
             .enumerate()
@@ -163,45 +181,59 @@ pub(super) fn device(p: &Program) -> String {
             let _ = writeln!(s, "case {}: {{", start + a);
             if assignment(&f.ops[a]).is_some() {
                 for (lane, op) in f.ops[a..b].iter().enumerate() {
-                    emit_assignment(&mut s, lane, op);
+                    emit_assignment(&mut s, lane, op)?;
                 }
                 let _ = writeln!(s, "pc={};", start + b);
             } else {
-                control(&mut s, &f.ops[a], start + b, &labels, p, &offsets);
+                control(&mut s, &f.ops[a], start + b, &labels, p, &offsets)?;
             }
             s.push_str("break;}\n");
         }
     }
     s.push_str("default: if(lane==0)fault();pc=-1;break;} SYNC; } }\n");
-    s
+    Ok(s)
 }
 fn control(
     s: &mut String,
     op: &Inst,
     next: usize,
-    labels: &HashMap<usize, usize>,
+    labels: &FastHashMap<usize, usize>,
     p: &Program,
     offsets: &[usize],
-) {
+) -> Result<(), MlirLowerError> {
     match op {
         Inst::Label(_) => {
             let _ = writeln!(s, "pc={next};");
         }
         Inst::Jump(l) => {
-            let _ = writeln!(s, "pc={};", labels[l]);
+            let target = *labels
+                .get(l)
+                .ok_or(MlirLowerError::Invalid("jump target label out of bounds"))?;
+            let _ = writeln!(s, "pc={target};");
         }
         Inst::Branch(r, y, n) => {
-            let _ = writeln!(s, "pc=regs[base+{r}].y!=0 ? {} : {};", labels[y], labels[n]);
+            let ty = *labels
+                .get(y)
+                .ok_or(MlirLowerError::Invalid("branch true label out of bounds"))?;
+            let tn = *labels
+                .get(n)
+                .ok_or(MlirLowerError::Invalid("branch false label out of bounds"))?;
+            let _ = writeln!(s, "pc=regs[base+{r}].y!=0 ? {ty} : {tn};");
         }
         Inst::Call(dst, f, args) => {
+            let callee = p.functions.get(*f).ok_or(MlirLowerError::Invalid(
+                "call target function out of bounds",
+            ))?;
+            let off = *offsets
+                .get(*f)
+                .ok_or(MlirLowerError::Invalid("call target offset out of bounds"))?;
             s.push_str("if(depth+1>=FRAMES){if(lane==0)fault();pc=-1;break;}\nif(lane==0){\n");
-            for (src, d) in args.iter().zip(&p.functions[*f].params) {
+            for (src, d) in args.iter().zip(&callee.params) {
                 let _ = writeln!(s, "regs[base+STRIDE+{d}]=regs[base+{src}];");
             }
             let _ = writeln!(
                 s,
-                "retpc[depth]={next}; dest[depth]=base+{dst};}} depth++;base+=STRIDE;pc={};",
-                offsets[*f]
+                "retpc[depth]={next}; dest[depth]=base+{dst};}} depth++;base+=STRIDE;pc={off};",
             );
         }
         Inst::Return(r) => {
@@ -217,6 +249,68 @@ fn control(
                 id.0
             );
         }
-        _ => unreachable!("only control instructions reach the dispatcher"),
+        Inst::Copy(..) | Inst::Eval(..) | Inst::Fork(..) => {
+            return Err(MlirLowerError::Invalid(
+                "non-control instruction reached GPU control dispatcher",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_prog(ops: Vec<Inst>, entry: usize) -> Program {
+        Program {
+            functions: vec![Function {
+                params: Vec::new(),
+                slots: 4,
+                ops,
+            }],
+            entry,
+            str_pool: Vec::new(),
+            cli_entry: false,
+        }
+    }
+
+    #[test]
+    fn schedule_device_fails_closed_on_malformed_ir_instead_of_panicking() {
+        let empty = Program {
+            functions: Vec::new(),
+            entry: 0,
+            str_pool: Vec::new(),
+            cli_entry: false,
+        };
+        assert!(device(&empty).is_err());
+        assert!(device(&mk_prog(vec![Inst::Jump(99)], 0)).is_err());
+        assert!(device(&mk_prog(vec![Inst::Branch(0, 99, 1)], 0)).is_err());
+        assert!(device(&mk_prog(vec![Inst::Label(1), Inst::Branch(0, 1, 99)], 0)).is_err());
+        assert!(device(&mk_prog(vec![Inst::Call(0, 9, vec![])], 0)).is_err());
+        assert!(device(&mk_prog(vec![Inst::Eval(0, "push", vec![])], 0)).is_err());
+        assert!(
+            device(&mk_prog(
+                vec![Inst::Eval(0, "concat", vec![Arg::Word(0, 1)])],
+                0
+            ))
+            .is_err()
+        );
+        let mut s = String::new();
+        assert!(emit_assignment(&mut s, 0, &Inst::Return(0)).is_err());
+        let p = mk_prog(vec![Inst::Return(0)], 0);
+        let labels = FastHashMap::default();
+        assert!(
+            control(
+                &mut s,
+                &Inst::Copy(0, Arg::Word(0, 1)),
+                1,
+                &labels,
+                &p,
+                &[0]
+            )
+            .is_err()
+        );
+        assert!(control(&mut s, &Inst::Call(0, 0, vec![]), 1, &labels, &p, &[]).is_err());
     }
 }

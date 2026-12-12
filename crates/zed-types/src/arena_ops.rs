@@ -110,38 +110,50 @@ fn emit_bool_union(arena: &TypeArena, bits: u8, out: &mut Vec<TypeId>) {
 fn emit_int_union(
     arena: &mut TypeArena,
     mut spans: Vec<IntSpan>,
-    finite_elems: Vec<Int>,
+    mut finite_elems: Vec<Int>,
     out: &mut Vec<TypeId>,
 ) {
     if spans.is_empty() && finite_elems.is_empty() {
         return;
     }
-    // Fold singleton finite elements that overlap or touch a span in O(F log S)
-    // so adjacent unions like `int[0..=5] | 6` collapse into `int[0..=6]`.
+    // Fold contiguous finite-element runs that overlap or touch a span in
+    // O((S + F) log(S + F)) so unions like `int[0..=5] | {6, 7}` collapse
+    // associatively into `int[0..=7]`.
     if !spans.is_empty() {
         merge_int_spans(&mut spans);
         let base_len = spans.len();
         let mut remaining = Vec::new();
-        for x in finite_elems {
-            let key = Bound::Finite(x.clone());
-            let idx = spans[..base_len].partition_point(|sp| sp.hi < key);
-            if idx < base_len && spans[idx].contains(&x) {
-                continue;
+        if !finite_elems.is_empty() {
+            finite_elems.sort();
+            finite_elems.dedup();
+            let one = Int::one();
+            let mut i = 0usize;
+            while i < finite_elems.len() {
+                let mut j = i + 1;
+                while j < finite_elems.len() && finite_elems[j - 1].add(&one) == finite_elems[j] {
+                    j += 1;
+                }
+                let r_lo = &finite_elems[i];
+                let r_hi = &finite_elems[j - 1];
+                let lo_key = Bound::Finite(r_lo.clone());
+                let idx = spans[..base_len].partition_point(|sp| sp.hi < lo_key);
+                let touches_right = idx < base_len && matches!(&spans[idx].lo, Bound::NegInf)
+                    || (idx < base_len
+                        && matches!(&spans[idx].lo, Bound::Finite(lo) if r_hi.add(&one) >= *lo));
+                let touches_left = idx > 0
+                    && matches!(&spans[idx - 1].hi, Bound::Finite(hi) if hi.add(&one) >= *r_lo);
+                if touches_left || touches_right {
+                    spans.push(IntSpan {
+                        lo: Bound::Finite(r_lo.clone()),
+                        hi: Bound::Finite(r_hi.clone()),
+                    });
+                } else {
+                    remaining.extend_from_slice(&finite_elems[i..j]);
+                }
+                i = j;
             }
-            let touches_right = idx < base_len
-                && matches!(&spans[idx].lo, Bound::Finite(lo) if x.add(&Int::one()) == *lo);
-            let touches_left = idx > 0
-                && matches!(&spans[idx - 1].hi, Bound::Finite(hi) if hi.add(&Int::one()) == x);
-            if touches_left || touches_right {
-                spans.push(IntSpan {
-                    lo: Bound::Finite(x.clone()),
-                    hi: Bound::Finite(x),
-                });
-            } else {
-                remaining.push(x);
-            }
+            merge_int_spans(&mut spans);
         }
-        merge_int_spans(&mut spans);
         for sp in spans {
             out.push(arena.int_interval(sp.to_interval()));
         }

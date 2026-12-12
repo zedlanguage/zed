@@ -434,10 +434,15 @@ fn prim_is_fuse_safe(module: &ZirModule, idx: &ModuleIndex, nid: NodeId, op: Pri
     if is_pure_total_node(module, idx, nid) {
         return true;
     }
-    if matches!(op, PrimOp::Div | PrimOp::Mod)
+    if op == PrimOp::Div
         && let Some(&rhs) = node_ins(module, nid).get(1)
     {
         return proved_nonzero_int(module, idx, rhs).is_some();
+    }
+    if op == PrimOp::Mod
+        && let Some(&rhs) = node_ins(module, nid).get(1)
+    {
+        return zed_verify::proved_positive_int_value(module, rhs);
     }
     false
 }

@@ -216,11 +216,18 @@ impl AdBuilder {
     }
 }
 
+struct CopyFilter<'a> {
+    aliases: &'a FastHashMap<ValueId, ValueId>,
+    dead_nodes: &'a FastHashSet<NodeId>,
+    topo_orders: &'a [Vec<NodeId>],
+}
+
 /// Copies a validated [`ZirModule`] verbatim into a fresh [`AdBuilder`].
 pub(crate) fn copy_module_into_builder(src: &ZirModule) -> AdBuilder {
     let empty_aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let empty_dead: FastHashSet<NodeId> = FastHashSet::default();
-    rebuild_module_into_builder(src, &empty_aliases, &empty_dead)
+    let topo = super::cleanup::compute_region_topo_orders(src);
+    rebuild_module_into_builder(src, &empty_aliases, &empty_dead, &topo)
 }
 
 /// Rebuilds `src` into a fresh [`AdBuilder`] applying `aliases` and skipping `dead_nodes`.
@@ -228,6 +235,7 @@ pub(crate) fn rebuild_module_into_builder(
     src: &ZirModule,
     aliases: &FastHashMap<ValueId, ValueId>,
     dead_nodes: &FastHashSet<NodeId>,
+    topo_orders: &[Vec<NodeId>],
 ) -> AdBuilder {
     let mut b = AdBuilder::new();
     let mut val_map: FastHashMap<ValueId, ValueId> = FastHashMap::default();
@@ -253,16 +261,13 @@ pub(crate) fn rebuild_module_into_builder(
     for tag in &src.intrinsics {
         b.inner.record_intrinsic(tag.func, tag.id);
     }
+    let filter = CopyFilter {
+        aliases,
+        dead_nodes,
+        topo_orders,
+    };
     while let Some(job) = worklist.pop() {
-        copy_region_filtered(
-            src,
-            &mut b,
-            job,
-            &mut val_map,
-            aliases,
-            dead_nodes,
-            &mut worklist,
-        );
+        copy_region_filtered(src, &mut b, job, &mut val_map, &filter, &mut worklist);
     }
     b
 }
@@ -280,16 +285,19 @@ fn copy_region_filtered(
     b: &mut AdBuilder,
     job: CopyJob,
     val_map: &mut FastHashMap<ValueId, ValueId>,
-    aliases: &FastHashMap<ValueId, ValueId>,
-    dead_nodes: &FastHashSet<NodeId>,
+    filter: &CopyFilter<'_>,
     worklist: &mut Vec<CopyJob>,
 ) {
     let orig_reg = &src.regions.as_slice()[job.orig_rid.0 as usize];
     for (&op, &dp) in orig_reg.params.iter().zip(job.dst_params.iter()) {
         val_map.insert(op, dp);
     }
-    for &nid in &orig_reg.nodes {
-        if dead_nodes.contains(&nid) {
+    let nodes = filter
+        .topo_orders
+        .get(job.orig_rid.0 as usize)
+        .map_or(orig_reg.nodes.as_slice(), Vec::as_slice);
+    for &nid in nodes {
+        if filter.dead_nodes.contains(&nid) {
             continue;
         }
         let kind = src.nodes.as_slice()[nid.0 as usize].kind;
@@ -298,7 +306,7 @@ fn copy_region_filtered(
         let orig_out = src.node_outputs(nid).unwrap_or(&[]);
         let mapped_in: Vec<ValueId> = orig_in
             .iter()
-            .map(|&v| lookup_mapped_val(b, val_map, aliases, v))
+            .map(|&v| lookup_mapped_val(b, val_map, filter.aliases, v))
             .collect();
         let out_facts: Vec<EdgeFact> = orig_out
             .iter()
@@ -321,7 +329,7 @@ fn copy_region_filtered(
     let dst_res: Vec<ValueId> = orig_reg
         .results
         .iter()
-        .map(|&v| lookup_mapped_val(b, val_map, aliases, v))
+        .map(|&v| lookup_mapped_val(b, val_map, filter.aliases, v))
         .collect();
     b.set_region_results(job.dst_rid, &dst_res);
 }

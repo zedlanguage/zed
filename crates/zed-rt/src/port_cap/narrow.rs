@@ -7,17 +7,41 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
 use super::grants::{NetGrant, ProcGrant, validate_env_name};
-use super::{PortCaps, PortError, check_flag, normalize_port_path, path_matches_grant};
+use super::{PortCaps, PortError, check_flag, normalize_port_path};
+
+pub(super) fn path_covered_by_set(target: &str, grants: &BTreeSet<String>) -> bool {
+    if grants.contains(target) {
+        return true;
+    }
+    if target.starts_with('/') {
+        if grants.contains("/") || grants.contains("") {
+            return true;
+        }
+    } else if grants.contains(".") {
+        return true;
+    }
+    let mut prefix = target;
+    while let Some(slash) = prefix.rfind('/') {
+        if slash == 0 {
+            break;
+        }
+        prefix = &prefix[..slash];
+        if grants.contains(prefix) {
+            return true;
+        }
+    }
+    false
+}
 
 fn intersect_path_sets(a: &BTreeSet<String>, b: &BTreeSet<String>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for p in a {
-        if b.iter().any(|g| path_matches_grant(p, g)) {
+        if path_covered_by_set(p, b) {
             out.insert(p.clone());
         }
     }
     for q in b {
-        if a.iter().any(|g| path_matches_grant(q, g)) {
+        if path_covered_by_set(q, a) {
             out.insert(q.clone());
         }
     }
@@ -38,10 +62,39 @@ fn intersect_net_grants(a: &BTreeSet<NetGrant>, b: &BTreeSet<NetGrant>) -> BTree
 
 fn intersect_proc_grants(a: &BTreeSet<ProcGrant>, b: &BTreeSet<ProcGrant>) -> BTreeSet<ProcGrant> {
     let mut out = BTreeSet::new();
-    for ga in a {
-        for gb in b {
-            if let Some(narrowed) = ga.intersect(gb) {
-                out.insert(narrowed);
+    let mut ia = a.iter().peekable();
+    let mut ib = b.iter().peekable();
+    while let (Some(&ga), Some(&gb)) = (ia.peek(), ib.peek()) {
+        match ga.executable.cmp(&gb.executable) {
+            std::cmp::Ordering::Less => {
+                let _ = ia.next();
+            }
+            std::cmp::Ordering::Greater => {
+                let _ = ib.next();
+            }
+            std::cmp::Ordering::Equal => {
+                let exe = ga.executable.as_str();
+                let mut run_a = Vec::new();
+                while let Some(&next) = ia.peek()
+                    && next.executable == exe
+                {
+                    run_a.push(next);
+                    let _ = ia.next();
+                }
+                let mut run_b = Vec::new();
+                while let Some(&next) = ib.peek()
+                    && next.executable == exe
+                {
+                    run_b.push(next);
+                    let _ = ib.next();
+                }
+                for xa in &run_a {
+                    for xb in &run_b {
+                        if let Some(narrowed) = xa.intersect(xb) {
+                            out.insert(narrowed);
+                        }
+                    }
+                }
             }
         }
     }

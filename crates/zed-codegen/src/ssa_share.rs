@@ -135,6 +135,8 @@ impl ShareLowerIndex {
         let mut promote_before_node: FastHashMap<NodeId, Vec<ValueId>> = FastHashMap::default();
         let mut promote_at_region_exit: FastHashMap<RegionId, Vec<ValueId>> =
             FastHashMap::default();
+        let mut seen_before_node: FastHashSet<(NodeId, ValueId)> = FastHashSet::default();
+        let mut seen_at_region_exit: FastHashSet<(RegionId, ValueId)> = FastHashSet::default();
         let mut port_payloads = FastHashSet::default();
         for site in &plan.promote_to_atomic {
             if site.kind == PromoteKind::PortChannelEscape {
@@ -142,15 +144,14 @@ impl ShareLowerIndex {
                 continue;
             }
             if let Some(nid) = site.node {
-                let entry = promote_before_node.entry(nid).or_default();
-                if !entry.contains(&site.value) {
-                    entry.push(site.value);
+                if seen_before_node.insert((nid, site.value)) {
+                    promote_before_node.entry(nid).or_default().push(site.value);
                 }
-            } else {
-                let entry = promote_at_region_exit.entry(site.region).or_default();
-                if !entry.contains(&site.value) {
-                    entry.push(site.value);
-                }
+            } else if seen_at_region_exit.insert((site.region, site.value)) {
+                promote_at_region_exit
+                    .entry(site.region)
+                    .or_default()
+                    .push(site.value);
             }
         }
         Ok(Self {

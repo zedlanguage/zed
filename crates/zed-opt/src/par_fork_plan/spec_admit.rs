@@ -5,8 +5,7 @@
 
 use zed_hash::FastHashMap;
 use zed_zir::{
-    ConstVal, ForkMode, FuncId, NodeId, NodeKind, PortOp, PrimOp, RegionId, ValueOrigin,
-    WorkQuantum, ZirModule, ZirType,
+    ForkMode, FuncId, NodeId, NodeKind, PortOp, PrimOp, RegionId, WorkQuantum, ZirModule, ZirType,
 };
 
 use super::{ForkPlanConfig, quantum::classify_fork_mode};
@@ -150,18 +149,23 @@ fn audit_arm_demand_cone(
             AuditFrame::LeaveFunc(fid) => {
                 func_color.insert(fid, 2);
             }
-            AuditFrame::EnterFunc(fid) => match func_color.get(&fid).copied().unwrap_or(0) {
-                1 => return Err(SpecArmReject::ImpureOrUnbounded),
-                2 => {}
-                _ => {
-                    let Some(f) = module.funcs.get(fid) else {
-                        return Err(SpecArmReject::ImpureOrUnbounded);
-                    };
-                    func_color.insert(fid, 1);
-                    stack.push(AuditFrame::LeaveFunc(fid));
-                    stack.push(AuditFrame::Region(f.body));
+            AuditFrame::EnterFunc(fid) => {
+                if module.is_cryptosafe_func(fid) {
+                    return Err(SpecArmReject::ImpureOrUnbounded);
                 }
-            },
+                match func_color.get(&fid).copied().unwrap_or(0) {
+                    1 => return Err(SpecArmReject::ImpureOrUnbounded),
+                    2 => {}
+                    _ => {
+                        let Some(f) = module.funcs.get(fid) else {
+                            return Err(SpecArmReject::ImpureOrUnbounded);
+                        };
+                        func_color.insert(fid, 1);
+                        stack.push(AuditFrame::LeaveFunc(fid));
+                        stack.push(AuditFrame::Region(f.body));
+                    }
+                }
+            }
             AuditFrame::Region(rid) => {
                 if cfg.cryptosafe_regions.contains(&rid) {
                     return Err(SpecArmReject::ImpureOrUnbounded);
@@ -340,7 +344,7 @@ fn check_spec_prim(module: &ZirModule, nid: NodeId, op: PrimOp) -> Result<(), Sp
             let safe = module
                 .node_inputs(nid)
                 .and_then(|ins| ins.get(1).copied())
-                .is_some_and(|v| value_statically_nonzero(module, v));
+                .is_some_and(|v| zed_verify::proved_nonzero_int_value(module, v).is_some());
             safe.then_some(())
                 .ok_or(SpecArmReject::GuardDependentTrapHazard)
         }
@@ -348,7 +352,7 @@ fn check_spec_prim(module: &ZirModule, nid: NodeId, op: PrimOp) -> Result<(), Sp
             let safe = module
                 .node_inputs(nid)
                 .and_then(|ins| ins.get(1).copied())
-                .is_some_and(|v| value_statically_positive(module, v));
+                .is_some_and(|v| zed_verify::proved_positive_int_value(module, v));
             safe.then_some(())
                 .ok_or(SpecArmReject::GuardDependentTrapHazard)
         }
@@ -374,43 +378,4 @@ fn check_spec_prim(module: &ZirModule, nid: NodeId, op: PrimOp) -> Result<(), Sp
         }
         _ => Err(SpecArmReject::GuardDependentTrapHazard),
     }
-}
-
-fn value_statically_positive(module: &ZirModule, vid: zed_zir::ValueId) -> bool {
-    if let Some(fact) = module.edge_fact(vid)
-        && let Some(dom) = &fact.domain
-        && let Some(iv) = &dom.interval
-        && iv.lo.as_ref().is_some_and(|l| l.is_positive())
-    {
-        return true;
-    }
-    if let Some(def) = module.values.get(vid)
-        && let ValueOrigin::NodeOutput { node, .. } = def.origin
-        && let Some(n) = module.nodes.get(node)
-        && let NodeKind::Const(cid) = n.kind
-        && let Some(ConstVal::Int(i)) = module.const_val(cid)
-    {
-        return i.is_positive();
-    }
-    false
-}
-
-fn value_statically_nonzero(module: &ZirModule, vid: zed_zir::ValueId) -> bool {
-    if let Some(fact) = module.edge_fact(vid)
-        && let Some(dom) = &fact.domain
-        && let Some(iv) = &dom.interval
-        && (iv.lo.as_ref().is_some_and(|l| l.is_positive())
-            || iv.hi.as_ref().is_some_and(|h| h.is_negative()))
-    {
-        return true;
-    }
-    if let Some(def) = module.values.get(vid)
-        && let ValueOrigin::NodeOutput { node, .. } = def.origin
-        && let Some(n) = module.nodes.get(node)
-        && let NodeKind::Const(cid) = n.kind
-        && let Some(ConstVal::Int(i)) = module.const_val(cid)
-    {
-        return !i.is_zero();
-    }
-    false
 }

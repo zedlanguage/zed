@@ -3,16 +3,45 @@
 //! as narrowed `Union`, `Inter`, and `Diff` collection receivers.
 
 use zed_domains::{Bound, IntDomain, Interval};
+use zed_hash::FastHashMap;
 use zed_num::Int;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::arena_repr::{clip_int_domain_ge, nonneg_int_domain};
-use crate::coll_rules::{LookupOutcome, MissAtomKind};
+use crate::carrier::Carrier;
 use crate::dnf::{IntSet, normalize_dnf};
 use crate::subtype::{is_disjoint, is_equiv, is_subtype};
 
+/// Missing-key failure atom prescribed by Zed's lookup miss-atom law.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissAtomKind {
+    /// Exact contiguous integer-interval or rank-indexed lookup (`[T]`, `Bytes`, `Range`, `int[a..b] -> V`).
+    OutOfBounds,
+    /// Partial or general keyed map/set lookup (`Map(K, V)`, `K ->? V`, `L .. U -> V`, `Set(T)`).
+    NotFound,
+}
+
+/// Static typing outcome for an indexing lookup `receiver[key]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupOutcome {
+    /// Key is statically guaranteed present; lookup is total with value type `TypeId`.
+    Total(TypeId),
+    /// Key may miss at runtime, returning `val | #outOfBounds` or `val | #notFound`.
+    Fallible {
+        /// Element/value type on hit.
+        val: TypeId,
+        /// Exact miss atom on absence.
+        miss: MissAtomKind,
+    },
+    /// Key is statically disjoint from the receiver's permitted key domain (compile error).
+    AlwaysMiss,
+    /// Receiver is not an indexable collection carrier.
+    InvalidReceiver,
+}
+
 enum LookupStep {
     Enter(TypeId),
+    SaveMemo(TypeId),
     Emit(LookupOutcome),
     FinishUnion(Box<[TypeId]>),
     FinishInter(usize),
@@ -21,15 +50,28 @@ enum LookupStep {
 /// Classifies an indexing operation `recv_ty[key_ty]` according to Zed's
 /// lookup miss-atom law (total on `L`, compile error disjoint from `U`,
 /// `#outOfBounds` on contiguous integer intervals/arrays/bytes/ranges,
-/// `#notFound` on general maps and sets), strictly iteratively with zero
-/// native call-stack recursion.
+/// `#notFound` on general maps and sets), strictly iteratively and DAG-memoized
+/// in `O(V + E)` with zero native call-stack recursion.
 pub fn classify_lookup(arena: &mut TypeArena, recv_ty: TypeId, key_ty: TypeId) -> LookupOutcome {
     let mut work = vec![LookupStep::Enter(recv_ty)];
     let mut results: Vec<LookupOutcome> = Vec::new();
+    let mut memo: FastHashMap<TypeId, LookupOutcome> = FastHashMap::default();
     while let Some(step) = work.pop() {
         match step {
             LookupStep::Emit(outcome) => results.push(outcome),
-            LookupStep::Enter(id) => step_enter_lookup(arena, id, key_ty, &mut work, &mut results),
+            LookupStep::SaveMemo(id) => {
+                if let Some(&outcome) = results.last() {
+                    memo.insert(id, outcome);
+                }
+            }
+            LookupStep::Enter(id) => {
+                if let Some(&cached) = memo.get(&id) {
+                    results.push(cached);
+                    continue;
+                }
+                work.push(LookupStep::SaveMemo(id));
+                step_enter_lookup(arena, id, key_ty, &mut work, &mut results);
+            }
             LookupStep::FinishUnion(arms) => {
                 let start = results.len().saturating_sub(arms.len());
                 let sub: Vec<LookupOutcome> = results.drain(start..).collect();
@@ -139,15 +181,42 @@ fn classify_record_lookup(
             LookupOutcome::AlwaysMiss
         };
     }
-    let label_tys: Vec<TypeId> = rec.fields.iter().map(|f| arena.atom(f.name)).collect();
-    let labels = arena.union(label_tys.iter().copied());
-    let mut selected = Vec::new();
-    for (field, &label_ty) in rec.fields.iter().zip(&label_tys) {
-        if !is_disjoint(arena, key_ty, label_ty).unwrap_or(true) {
-            selected.push(field.ty);
+    let (selected, key_sub_labels) = match normalize_dnf(arena, key_ty) {
+        Ok(dnf) => {
+            let selected: Vec<TypeId> = rec
+                .fields
+                .iter()
+                .filter(|f| {
+                    if dnf.atoms.cofinite {
+                        !dnf.atoms.bare.contains(&f.name)
+                    } else {
+                        dnf.atoms.bare.contains(&f.name)
+                    }
+                })
+                .map(|f| f.ty)
+                .collect();
+            let only_atoms = dnf.active_carriers().diff(Carrier::Atom.mask()).is_empty();
+            let key_sub_labels = if dnf.atoms.cofinite
+                || !dnf.atoms.bare.iter().all(|&sym| rec.field(sym).is_some())
+            {
+                false
+            } else if only_atoms && dnf.atoms.payloads.is_empty() {
+                true
+            } else {
+                let label_tys: Vec<TypeId> =
+                    rec.fields.iter().map(|f| arena.atom(f.name)).collect();
+                let labels = arena.union(label_tys);
+                is_subtype(arena, key_ty, labels).unwrap_or(false)
+            };
+            (selected, key_sub_labels)
         }
-    }
-    if is_subtype(arena, key_ty, labels).unwrap_or(false) {
+        Err(_) => {
+            // Sound fail-closed fallback on DNF refusal: never drop reachable fields.
+            let all_tys = rec.fields.iter().map(|f| f.ty).collect();
+            (all_tys, false)
+        }
+    };
+    if key_sub_labels {
         return LookupOutcome::Total(arena.union(selected));
     }
     if rec.open {
@@ -379,9 +448,8 @@ fn classify_bytes_lookup(arena: &mut TypeArena, key_ty: TypeId) -> LookupOutcome
     if is_disjoint(arena, key_ty, nonneg).unwrap_or(false) {
         return LookupOutcome::AlwaysMiss;
     }
-    let u8_ty = arena.int_interval(Interval::from_i64(0, 255));
     LookupOutcome::Fallible {
-        val: u8_ty,
+        val: arena.int_interval(Interval::from_i64(0, 255)),
         miss: MissAtomKind::OutOfBounds,
     }
 }
@@ -399,9 +467,9 @@ fn classify_morphism_lookup(
     if is_disjoint(arena, key_ty, permission).unwrap_or(false) {
         return LookupOutcome::AlwaysMiss;
     }
-    let miss = if is_equiv(arena, guarantee, permission).unwrap_or(false)
-        && is_contiguous_int_interval_type(arena, guarantee)
-    {
+    let exact_iv = is_equiv(arena, guarantee, permission).unwrap_or(false)
+        && is_contiguous_int_interval_type(arena, guarantee);
+    let miss = if exact_iv {
         MissAtomKind::OutOfBounds
     } else {
         MissAtomKind::NotFound
@@ -411,23 +479,19 @@ fn classify_morphism_lookup(
 
 fn is_contiguous_int_interval_type(arena: &TypeArena, ty: TypeId) -> bool {
     match arena.get(ty) {
-        Some(TypeNode::Int(dom)) => {
-            if let Some(set) = dom.finite_set() {
+        Some(TypeNode::Int(dom)) => dom.finite_set().map_or_else(
+            || dom.congruence().is_top(),
+            |set| {
                 dom.interval()
                     .width()
                     .is_some_and(|w| w == Int::from(set.len() as u64))
-            } else {
-                dom.congruence().is_top()
-            }
-        }
+            },
+        ),
         Some(TypeNode::Union(_) | TypeNode::Inter(_) | TypeNode::Diff(_, _)) => {
-            let Ok(dnf) = normalize_dnf(arena, ty) else {
-                return false;
-            };
-            if dnf.active_carriers() != crate::carrier::Carrier::Int.mask() {
-                return false;
-            }
-            matches!(dnf.int, IntSet::Pure(ref spans) if spans.len() == 1)
+            normalize_dnf(arena, ty).is_ok_and(|dnf| {
+                dnf.active_carriers() == Carrier::Int.mask()
+                    && matches!(dnf.int, IntSet::Pure(ref spans) if spans.len() == 1)
+            })
         }
         _ => false,
     }

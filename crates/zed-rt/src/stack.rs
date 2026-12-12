@@ -3,7 +3,6 @@
 //! Native Zed code passes an explicit `*mut RtContext` to runtime entrypoints
 //! rather than touching hidden global or thread-local mutable state.
 
-use std::any::Any;
 use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -132,11 +131,11 @@ pub struct RtContext {
     pub memo: MemoScopeStack,
     cancel_token: Option<CancelToken>,
     ports: Option<Box<dyn RtPortHost>>,
-    stores: Option<Box<dyn Any>>,
-    policies: Option<Box<dyn Any>>,
-    ffi: Option<Box<dyn Any>>,
-    dbsp: Option<Box<dyn Any>>,
-    persist_stores: Option<Box<dyn Any>>,
+    stores: Option<Box<RtStoreTable>>,
+    policies: Option<Box<RtPolicyTable>>,
+    ffi: Option<Box<crate::ffi_runtime::FfiRuntimeState>>,
+    dbsp: Option<Box<crate::abi_dbsp_ops::DbspRegistry>>,
+    persist_stores: Option<Box<PersistStoreRegistry>>,
     rpc_client: Option<Box<dyn crate::abi_rpc_split::RtRpcClient>>,
     rt_compile_host: Option<Box<dyn RtCompileHost>>,
     started: Instant,
@@ -250,19 +249,21 @@ impl RtContext {
 
     /// Lazily initializes and mutably borrows the per-context DBSP handle table.
     pub(crate) fn dbsp_mut(&mut self) -> &mut crate::abi_dbsp_ops::DbspRegistry {
-        lazy_ext_mut(&mut self.dbsp, crate::abi_dbsp_ops::DbspRegistry::new)
+        self.dbsp
+            .get_or_insert_with(|| Box::new(crate::abi_dbsp_ops::DbspRegistry::new()))
     }
 
     /// Borrows the per-context DBSP handle table if any DBSP handle was allocated.
     #[inline]
     #[must_use]
     pub(crate) fn dbsp_ref(&self) -> Option<&crate::abi_dbsp_ops::DbspRegistry> {
-        self.dbsp.as_deref().and_then(<dyn Any>::downcast_ref)
+        self.dbsp.as_deref()
     }
 
     /// Lazily initializes and mutably borrows the per-context persistent store registry.
     pub(crate) fn persist_stores_mut(&mut self) -> &mut PersistStoreRegistry {
-        lazy_ext_mut(&mut self.persist_stores, PersistStoreRegistry::new)
+        self.persist_stores
+            .get_or_insert_with(|| Box::new(PersistStoreRegistry::new()))
     }
 
     /// Attaches a capability-gated runtime `compile(...)` host (`R7-01/rt-compile`).
@@ -343,12 +344,12 @@ impl RtContext {
 
     /// Returns a mutable reference to the lazily initialized transactional store table.
     pub fn stores_mut(&mut self) -> &mut RtStoreTable {
-        lazy_ext_mut(&mut self.stores, RtStoreTable::default)
+        self.stores.get_or_insert_with(Box::default)
     }
 
     /// Returns a mutable reference to the lazily initialized port resilience policy table.
     pub fn policies_mut(&mut self) -> &mut RtPolicyTable {
-        lazy_ext_mut(&mut self.policies, RtPolicyTable::default)
+        self.policies.get_or_insert_with(Box::default)
     }
 
     /// Detaches and returns the attached port host, if any, carrying over its elapsed
@@ -366,12 +367,13 @@ impl RtContext {
     /// Borrowed view of lazily initialized FFI runtime state, if any FFI calls ran.
     #[must_use]
     pub fn ffi(&self) -> Option<&crate::ffi_runtime::FfiRuntimeState> {
-        self.ffi.as_deref().and_then(<dyn Any>::downcast_ref)
+        self.ffi.as_deref()
     }
 
     /// Lazily initializes and returns mutable access to per-context FFI runtime state.
     pub fn ffi_mut(&mut self) -> &mut crate::ffi_runtime::FfiRuntimeState {
-        lazy_ext_mut(&mut self.ffi, crate::ffi_runtime::FfiRuntimeState::new)
+        self.ffi
+            .get_or_insert_with(|| Box::new(crate::ffi_runtime::FfiRuntimeState::new()))
     }
 
     /// Attaches an explicit auto-split RPC client transport (loopback TCP or pipe).
@@ -459,14 +461,4 @@ impl RtContext {
         }
         Ok(self.heap.live_objects())
     }
-}
-
-#[expect(
-    clippy::expect_used,
-    reason = "each private RtContext extension slot is initialized exclusively with its matching concrete type T"
-)]
-fn lazy_ext_mut<T: 'static>(slot: &mut Option<Box<dyn Any>>, init: fn() -> T) -> &mut T {
-    slot.get_or_insert_with(|| Box::new(init()))
-        .downcast_mut::<T>()
-        .expect("type-erased RtContext extension slot matches its accessor type")
 }

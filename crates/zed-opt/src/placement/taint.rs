@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_zir::{Node, NodeId, NodeKind, RegionId, ValueId, ZirModule};
+use zed_zir::{ApplyTarget, Node, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 
 use super::model::PlacementConfig;
 
@@ -84,7 +84,7 @@ fn push_theta_edges(
     }
 }
 
-fn push_region_results_to_node(
+fn push_else_handler_edges(
     module: &ZirModule,
     reg_id: RegionId,
     node_v: usize,
@@ -92,6 +92,9 @@ fn push_region_results_to_node(
     edges: &mut Vec<(usize, usize)>,
 ) {
     if let Some(reg) = module.regions.get(reg_id) {
+        for &p in &reg.params {
+            push_checked(edges, node_v, p.index(), total);
+        }
         for &res in &reg.results {
             push_checked(edges, res.index(), node_v, total);
         }
@@ -116,6 +119,28 @@ fn push_region_io_edges(
     }
 }
 
+fn push_direct_apply_edges(
+    module: &ZirModule,
+    fid: zed_zir::FuncId,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    total: usize,
+    edges: &mut Vec<(usize, usize)>,
+) {
+    if let Some(body) = module
+        .funcs
+        .get(fid)
+        .and_then(|f| module.regions.get(f.body))
+    {
+        for (&arg, &param) in inputs.iter().zip(body.params.iter()) {
+            push_checked(edges, arg.index(), param.index(), total);
+        }
+        for (&res, &out) in body.results.iter().zip(outputs.iter()) {
+            push_checked(edges, res.index(), out.index(), total);
+        }
+    }
+}
+
 fn push_val_node_edges(
     module: &ZirModule,
     nid: NodeId,
@@ -128,6 +153,26 @@ fn push_val_node_edges(
     let inputs = module.node_inputs(nid).unwrap_or(&[]);
     let outputs = module.node_outputs(nid).unwrap_or(&[]);
     match node.kind {
+        NodeKind::LoadParam { index } => {
+            push_standard_node_edges(inputs, outputs, node_v, total, edges);
+            if let Some(&param) = module
+                .regions
+                .get(node.region)
+                .and_then(|r| r.params.get(index as usize))
+            {
+                push_checked(edges, param.index(), node_v, total);
+            }
+        }
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(fid),
+        } => {
+            push_standard_node_edges(inputs, outputs, node_v, total, edges);
+            push_direct_apply_edges(module, fid, inputs, outputs, total, edges);
+        }
+        NodeKind::Lambda { body, .. } => {
+            push_standard_node_edges(inputs, outputs, node_v, total, edges);
+            push_else_handler_edges(module, body, node_v, total, edges);
+        }
         NodeKind::Gamma { branches } => {
             for &pred in inputs.iter().take(1) {
                 push_checked(edges, pred.index(), node_v, total);
@@ -150,22 +195,20 @@ fn push_val_node_edges(
             push_standard_node_edges(inputs, outputs, node_v, total, edges);
             push_region_io_edges(module, body, node_v, inputs, total, edges);
             for arm in module.else_arms(arms).unwrap_or(&[]) {
-                push_region_results_to_node(module, arm.handler, node_v, total, edges);
+                push_else_handler_edges(module, arm.handler, node_v, total, edges);
             }
             if let Some(def_reg) = default_arm {
-                push_region_results_to_node(module, def_reg, node_v, total, edges);
+                push_else_handler_edges(module, def_reg, node_v, total, edges);
             }
         }
-        NodeKind::ParBool { branches, .. } | NodeKind::ParFork { branches, .. } => {
+        NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             push_standard_node_edges(inputs, outputs, node_v, total, edges);
             for &br_id in module.gamma_branches(branches).unwrap_or(&[]) {
                 push_region_io_edges(module, br_id, node_v, inputs, total, edges);
-            }
-        }
-        NodeKind::DagSchedule { chunks, .. } => {
-            push_standard_node_edges(inputs, outputs, node_v, total, edges);
-            for &ch_id in module.gamma_branches(chunks).unwrap_or(&[]) {
-                push_region_io_edges(module, ch_id, node_v, inputs, total, edges);
             }
         }
         _ => push_standard_node_edges(inputs, outputs, node_v, total, edges),

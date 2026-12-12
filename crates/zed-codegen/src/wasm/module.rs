@@ -5,8 +5,8 @@ use super::{
     lower::{Result, emit_func},
 };
 use crate::AtomTable;
-use std::collections::HashMap;
 use std::fmt::Write as _;
+use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_zir::{FuncId, ModuleRcPlan, NodeKind, ZirModule, ZirType};
 
@@ -31,7 +31,7 @@ pub(super) fn emit(
     imports(&mut m, host, cli, ports);
     let mut funcs = String::new();
     let mut data = Vec::new();
-    let kernels: HashMap<_, _> = z
+    let kernels: FastHashMap<_, _> = z
         .intrinsics
         .iter()
         .filter_map(|t| super::simd::kernel(t.id).map(|k| (t.func, k)))

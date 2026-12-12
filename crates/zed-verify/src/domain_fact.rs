@@ -230,7 +230,8 @@ fn verify_div_by_zero(
         {
             return Some(l);
         }
-        if let Some(h) = hi
+        if op == PrimOp::Div
+            && let Some(h) = hi
             && h.is_negative()
         {
             return Some(h);

@@ -23,7 +23,6 @@ pub use crate::loop_gen_body::{
     ZirLoopBodyRef, compute_loop_body_digest, compute_loop_gen_digest,
     compute_loop_gen_digest_with_body,
 };
-pub use crate::loop_gen_body_extract::{classify_loop_body_exec_plan, extract_loop_body};
 pub use crate::loop_gen_body_ssa::eval_loop_body_ref;
 pub use crate::loop_gen_emit::{
     CompiledLoopKernel, compile_loop_kernel_jit, dump_loop_kernel_clif, emit_loop_kernel_object,
@@ -34,6 +33,7 @@ pub use crate::loop_gen_exec::{
 pub use crate::loop_gen_exec_par::{
     exec_edit_distance_jit, exec_parallel_patch_jit, exec_stencil_2d_jit,
 };
+pub use crate::loop_gen_ir::extract_loop_body;
 pub use crate::loop_gen_ref::{
     eval_direct_ring_body_ref, eval_direct_ring_ref, eval_edit_distance_ref,
     eval_parallel_patch_body_ref, eval_parallel_patch_ref, eval_stencil_1d_body_ref,
@@ -403,5 +403,84 @@ fn classify_parallel_patch(
         scale,
         bias,
         fail_on_val,
+    })
+}
+
+/// Classifies a loop plan AND binds a validated ZIR loop body from `body_ref`
+/// directly into the resulting [`LoopGenPlan`] digest and Cranelift codegen lowering.
+pub fn classify_loop_body_exec_plan(
+    body_ref: crate::loop_gen_body::ZirLoopBodyRef<'_>,
+    theta: &ThetaLoopPlan,
+    frames: &FrameWindowPlan,
+    patch: Option<&PatchPlan>,
+    splice: Option<&SplicePlan>,
+    dep_spec: &LoopDependenceSpec,
+    interner: &zed_intern::Interner,
+) -> Result<LoopGenPlan, LoopGenError> {
+    let mut plan = classify_loop_exec_plan(theta, frames, patch, splice, dep_spec, interner)?;
+    let kind = crate::loop_gen_body::LoopBodyKind::from_exec_plan(plan.exec_plan);
+    let body = extract_loop_body(body_ref.module, body_ref.region, kind, interner)?;
+    plan.digest = crate::loop_gen_body::compute_loop_gen_digest_with_body(
+        plan.exec_plan,
+        plan.theta_digest,
+        plan.frame_digest,
+        plan.patch_digest,
+        Some(body.digest),
+    );
+    plan.body = Some(body);
+    Ok(plan)
+}
+
+pub(crate) fn try_extract_theta_scalar_body(
+    module: &zed_zir::ZirModule,
+    opt: &crate::proof_opts::ModuleOptPlan,
+    rc: &zed_zir::ModuleRcPlan,
+    body: zed_zir::RegionId,
+) -> Option<crate::loop_gen_body_ssa::ThetaScalarBody> {
+    use crate::abi_map::ValRepr;
+    use crate::loop_gen_body::BodyInst;
+    use crate::loop_gen_body_extract::{BodyExtractor, edge_i64_bounds};
+    use crate::loop_gen_body_ssa::{BodyValType, ThetaScalarBody};
+    use zed_ds::Id;
+
+    if !opt.enabled {
+        return None;
+    }
+    let reg = module.regions.get(body)?;
+    if reg.results.len() != reg.params.len() + 1 {
+        return None;
+    }
+    let (np, nn, nres) = (reg.params.len(), reg.nodes.len(), reg.results.len());
+    let mut ext = BodyExtractor::new(module, opt, rc, false, true, np, nn);
+    let mut ptys = Vec::with_capacity(np);
+    for (idx, &pvid) in reg.params.iter().enumerate() {
+        let (ty, bounds) = match opt.repr(pvid) {
+            ValRepr::UnboxedI64 => (BodyValType::Int, Some(edge_i64_bounds(module, pvid)?)),
+            ValRepr::UnboxedBool => (BodyValType::Bool, None),
+            _ => return None,
+        };
+        ext.val_slots[pvid.index()] = Some(ext.push(BodyInst::Param(idx as u32), ty, bounds));
+        ptys.push(ty);
+    }
+    ext.lower_region_nodes(body, false).ok()?;
+    let (mut result_slots, mut result_types) = (Vec::with_capacity(nres), Vec::with_capacity(nres));
+    for (idx, &rv) in reg.results.iter().enumerate() {
+        let slot = ext.slot_of(rv).ok()?;
+        let ty = ext.slot_types[slot as usize];
+        let want = ptys
+            .get(idx.wrapping_sub(1))
+            .copied()
+            .unwrap_or(BodyValType::Bool);
+        if ty != want {
+            return None;
+        }
+        result_slots.push(slot);
+        result_types.push(ty);
+    }
+    Some(ThetaScalarBody {
+        insts: ext.insts,
+        captures: ext.captures,
+        result_slots,
+        result_types,
     })
 }

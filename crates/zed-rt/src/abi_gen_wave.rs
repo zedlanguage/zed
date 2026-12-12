@@ -2,7 +2,7 @@
 //! `d`-D hyperplane wavefronts, 2D skewed wavefront grids, 1D boundary-unswitched
 //! stencils, and Levenshtein edit distance (`R4-01b/par-seq-upd`, `R5-03/ddg-rt-wave`).
 
-use crate::abi::slice_from_raw;
+use crate::abi::{slice_from_raw, slice_from_raw_mut};
 use crate::heap::RtHeap;
 use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
 use crate::wavefront::{
@@ -160,11 +160,13 @@ pub unsafe extern "C" fn zed_rt_wavefront_hyperplane_run(
     ) else {
         return -2;
     };
-    if grid_len == 0 || grid_ptr.is_null() || !grid_ptr.is_aligned() {
+    if grid_len == 0 {
         return -2;
     }
-    // SAFETY: Checked non-null aligned mutable `grid_ptr` of length `grid_len`.
-    let grid = unsafe { std::slice::from_raw_parts_mut(grid_ptr, grid_len) };
+    // SAFETY: Caller supplies valid aligned mutable `grid_ptr` of length `grid_len`.
+    let Some(grid) = (unsafe { slice_from_raw_mut(grid_ptr, grid_len) }) else {
+        return -2;
+    };
     let dep_slices: Vec<&[i32]> = (0..dep_count)
         .map(|k| &deps_flat[k * dims_len..(k + 1) * dims_len])
         .collect();
@@ -220,11 +222,13 @@ pub unsafe extern "C" fn zed_rt_wavefront_grid_2d_run(
     let Some(raw_deps) = (unsafe { slice_from_raw(deps_ptr, flat_deps) }) else {
         return -2;
     };
-    if grid_len == 0 || grid_ptr.is_null() || !grid_ptr.is_aligned() {
+    if grid_len == 0 {
         return -2;
     }
-    // SAFETY: Checked non-null aligned mutable `grid_ptr` of length `grid_len`.
-    let grid = unsafe { std::slice::from_raw_parts_mut(grid_ptr, grid_len) };
+    // SAFETY: Caller supplies valid aligned mutable `grid_ptr` of length `grid_len`.
+    let Some(grid) = (unsafe { slice_from_raw_mut(grid_ptr, grid_len) }) else {
+        return -2;
+    };
     let deps: Vec<DpDep2D> = raw_deps
         .as_chunks::<2>()
         .0
@@ -310,25 +314,27 @@ pub unsafe extern "C" fn zed_rt_wavefront_stencil_1d_run(
     let Some(w) = (unsafe { slice_from_raw(weights_ptr, 3) }) else {
         return -2;
     };
-    if width == 0 || divisor <= 0 || buf_ptr.is_null() || !buf_ptr.is_aligned() {
+    if width == 0 || divisor <= 0 {
         return -2;
     }
+    let (Ok(l_dx), Ok(r_dx)) = (
+        i32::try_from(left_halo.max(1)),
+        i32::try_from(right_halo.max(1)),
+    ) else {
+        return -2;
+    };
     let deps = [
-        StencilDep1D {
-            dt: 1,
-            dx: -i32::try_from(left_halo.max(1)).unwrap_or(1),
-        },
+        StencilDep1D { dt: 1, dx: -l_dx },
         StencilDep1D { dt: 1, dx: 0 },
-        StencilDep1D {
-            dt: 1,
-            dx: i32::try_from(right_halo.max(1)).unwrap_or(1),
-        },
+        StencilDep1D { dt: 1, dx: r_dx },
     ];
     let Ok(halo) = validate_stencil_deps_1d(&deps) else {
         return -2;
     };
-    // SAFETY: Checked non-null aligned mutable `buf_ptr` of length `width`.
-    let buf = unsafe { std::slice::from_raw_parts_mut(buf_ptr, width) };
+    // SAFETY: Caller supplies valid aligned mutable `buf_ptr` of length `width`.
+    let Some(buf) = (unsafe { slice_from_raw_mut(buf_ptr, width) }) else {
+        return -2;
+    };
     let mut heap = RtHeap::new();
     let Ok(mut ring) = StencilRing1D::new(width, 2, halo) else {
         return -2;

@@ -257,7 +257,9 @@ pub fn is_exact_const_in_format(c: &Rat, fmt: FpFormat) -> bool {
         return false;
     }
     match fmt {
-        FpFormat::Fixed(f) => f.is_valid() && k <= f.frac_bits,
+        FpFormat::Fixed(f) => {
+            k <= f.frac_bits && fixed_range(f).is_some_and(|r| *c >= r.lo && *c <= r.hi)
+        }
         FpFormat::F16 => is_exact_binary_float(c.num_ref(), i64::from(k), 11, -14, 15),
         FpFormat::Bf16 => is_exact_binary_float(c.num_ref(), i64::from(k), 8, -126, 127),
         FpFormat::F32 => is_exact_binary_float(c.num_ref(), i64::from(k), 24, -126, 127),

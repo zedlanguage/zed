@@ -16,6 +16,7 @@ enum ProjKind {
 
 enum ProjStep {
     Enter(TypeId),
+    SaveMemo(TypeId),
     FinishUnion(usize),
     FinishInter(usize),
 }
@@ -49,9 +50,22 @@ pub fn project_record_field(arena: &mut TypeArena, root: TypeId, field: SymId) -
 fn project_iter(arena: &mut TypeArena, root: TypeId, kind: ProjKind) -> TypeId {
     let mut work = vec![ProjStep::Enter(root)];
     let mut vals: Vec<TypeId> = Vec::new();
+    let mut memo: FastHashMap<TypeId, TypeId> = FastHashMap::default();
     while let Some(step) = work.pop() {
         match step {
-            ProjStep::Enter(id) => enter_proj(arena, id, kind, &mut work, &mut vals),
+            ProjStep::SaveMemo(id) => {
+                if let Some(&v) = vals.last() {
+                    memo.insert(id, v);
+                }
+            }
+            ProjStep::Enter(id) => {
+                if let Some(&cached) = memo.get(&id) {
+                    vals.push(cached);
+                    continue;
+                }
+                work.push(ProjStep::SaveMemo(id));
+                enter_proj(arena, id, kind, &mut work, &mut vals);
+            }
             ProjStep::FinishUnion(n) => {
                 let start = vals.len().saturating_sub(n);
                 let parts: Vec<TypeId> = vals.drain(start..).collect();

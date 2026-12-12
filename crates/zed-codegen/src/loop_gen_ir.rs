@@ -415,3 +415,64 @@ pub(crate) fn build_patch_range_ir(
     b.ins().return_(&[ret]);
     b.finalize(target_cfg);
 }
+
+/// Extracts a verified scalar loop body program from ZIR `region`, gating every
+/// arithmetic and comparison op on proved `i64` non-overflow and exact scalar types.
+pub fn extract_loop_body(
+    module: &zed_zir::ZirModule,
+    region: zed_zir::RegionId,
+    kind: crate::loop_gen_body::LoopBodyKind,
+    interner: &zed_intern::Interner,
+) -> Result<LoopBodyProgram, crate::loop_gen::LoopGenError> {
+    use crate::CodegenError;
+    use crate::loop_gen_body::{BodyInst, compute_loop_body_digest};
+    use crate::loop_gen_body_extract::{BodyExtractor, bad_body, edge_i64_bounds};
+    use crate::loop_gen_body_ssa::BodyValType;
+    use crate::proof_opts::analyze_module_opts;
+    use zed_ds::Id;
+    use zed_zir::{ZirType, alpha_hash_module, plan_module_rc, validate_module};
+
+    validate_module(module).map_err(CodegenError::from)?;
+    let rc = plan_module_rc(module).map_err(CodegenError::from)?;
+    let opt = analyze_module_opts(module, &rc, true);
+    let alpha = alpha_hash_module(module, interner).map_err(CodegenError::from)?;
+    let reg = module
+        .regions
+        .get(region)
+        .ok_or(bad_body("region id oob"))?;
+    if reg.params.len() != kind.expected_params() {
+        return Err(bad_body("loop body param count mismatch"));
+    }
+    let mut ext = BodyExtractor::new(
+        module,
+        &opt,
+        &rc,
+        kind.allows_fail(),
+        false,
+        reg.params.len(),
+        reg.nodes.len(),
+    );
+    for (idx, &param) in reg.params.iter().enumerate() {
+        if module.edge_fact(param).map(|ef| &ef.ty) != Some(&ZirType::Int) {
+            return Err(bad_body("loop body param must be Int"));
+        }
+        let b = edge_i64_bounds(module, param).ok_or(bad_body("loop param lacks i64 bounds"))?;
+        ext.val_slots[param.index()] =
+            Some(ext.push(BodyInst::Param(idx as u32), BodyValType::Int, Some(b)));
+    }
+    let res = ext.lower_single_region(region, kind.allows_fail())?;
+    if ext.slot_types[res as usize] != BodyValType::Int {
+        return Err(bad_body("loop body must yield Int"));
+    }
+    let pcnt = reg.params.len() as u32;
+    let digest = compute_loop_body_digest(kind, pcnt, &ext.insts, res, ext.has_guard_fail, alpha);
+    Ok(LoopBodyProgram {
+        kind,
+        param_count: pcnt,
+        insts: ext.insts,
+        result_slot: res,
+        has_guard_fail: ext.has_guard_fail,
+        module_alpha_digest: alpha,
+        digest,
+    })
+}

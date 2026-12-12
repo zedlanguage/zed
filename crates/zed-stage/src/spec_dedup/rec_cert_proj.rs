@@ -92,14 +92,17 @@ fn build_scc_mapping(
     src_scc: &VerifiedSccEffects,
     src_cert: &TerminationCert,
 ) -> Option<SccMapping> {
+    let src_pos_by_def: FastHashMap<DefId, usize> = src_scc
+        .members
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| (d, i))
+        .collect();
     let mut src_pos_of_new = Vec::with_capacity(entries.len());
     let mut new_pos_of_src = FastHashMap::default();
     let mut param_remaps = Vec::with_capacity(entries.len());
     for (new_idx, entry) in entries.iter().enumerate() {
-        let src_pos = src_scc
-            .members
-            .iter()
-            .position(|&d| d == entry.source_def)?;
+        let src_pos = *src_pos_by_def.get(&entry.source_def)?;
         let src_u32 = u32::try_from(src_pos).unwrap_or(u32::MAX);
         let new_u32 = u32::try_from(new_idx).unwrap_or(u32::MAX);
         if new_pos_of_src.insert(src_u32, new_u32).is_some() {

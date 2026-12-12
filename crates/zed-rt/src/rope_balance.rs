@@ -225,8 +225,8 @@ impl RtHeap {
         let mut carry = right;
         let mut carry_h = 0u8;
         let mut cur = left;
+        let mut cptr = ptr;
         loop {
-            let cptr = Self::ptr_of(cur)?;
             let (ctag, caux) = {
                 let chdr = self.header_ref(cptr);
                 (chdr.tag, chdr.aux)
@@ -240,6 +240,13 @@ impl RtHeap {
                     carry = self.alloc_concat_owned(body.right, carry)?;
                     carry_h = carry_h.saturating_add(1);
                     cur = body.left;
+                    cptr = match Self::ptr_of(cur) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            self.release_live(carry);
+                            return Err(err);
+                        }
+                    };
                     continue;
                 }
                 (hl > hr && hr > carry_h) || (hl == hr && caux >= carry_h)

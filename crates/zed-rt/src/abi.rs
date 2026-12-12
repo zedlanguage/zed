@@ -182,6 +182,23 @@ pub(crate) unsafe fn slice_from_raw<'a, T>(ptr: *const T, len: usize) -> Option<
     Some(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "borrowing mutable C-ABI (ptr, len) slice argument after null, alignment, and size checks"
+)]
+pub(crate) unsafe fn slice_from_raw_mut<'a, T>(ptr: *mut T, len: usize) -> Option<&'a mut [T]> {
+    if len == 0 {
+        return Some(&mut []);
+    }
+    let bytes = len.checked_mul(std::mem::size_of::<T>())?;
+    if ptr.is_null() || !ptr.is_aligned() || bytes > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: Caller passed a non-null aligned exclusively writable pointer to `len`
+    // initialized `T` values whose total byte span fits within `isize::MAX`.
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+}
+
 /// Allocates a new [`RtContext`] with the given recursion depth limit
 /// (`0` selects [`DEFAULT_STACK_LIMIT`], matching [`zed_rt_ctx_new_with_limits`]).
 #[expect(

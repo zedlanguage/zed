@@ -411,7 +411,7 @@ pub fn plan_module_slp_packs(
     }
 
     let mut h = Hasher::with_domain(SLP_PLAN_DOMAIN);
-    h.write_bytes(&[target.isa.tag(), u8::from(is_cryptosafe)]);
+    h.write_bytes(&[target.isa.tag(), u8::from(eff_crypto)]);
     h.write_u32(u32::from(target.vector_bits));
     h.write_u64(acc.packs.len() as u64);
     for p in &acc.packs {
@@ -426,7 +426,7 @@ pub fn plan_module_slp_packs(
 
     Ok(SlpPackPlan {
         target,
-        is_cryptosafe,
+        is_cryptosafe: eff_crypto,
         packs: acc.packs,
         packed_nodes: acc.packed_nodes,
         skipped_nodes: acc.skipped_nodes,

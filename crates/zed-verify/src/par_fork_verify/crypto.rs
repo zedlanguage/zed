@@ -22,6 +22,7 @@ impl DerivedCryptosafe {
         let mut cryptosafe_regions = policy.cryptosafe_regions.clone();
         let mut secret_values = policy.secret_values.clone();
         let mut seeded_funcs: FastHashSet<FuncId> = policy.cryptosafe_funcs.clone();
+        seeded_funcs.extend(module.cryptosafe_funcs.iter().copied());
         let region_owner = map_regions_to_funcs(module);
 
         seed_structural_cryptosafe(

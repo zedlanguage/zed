@@ -240,11 +240,10 @@ pub(crate) fn expand_coord_at(
     if outside_all != arena.never {
         out.push((outside_all, NextBoxMode::ClearAll));
     }
-    let mut seen = Vec::new();
+    let mut seen: FastHashSet<TypeId> = FastHashSet::default();
     for &bi in active {
         let region = arena.diff(base_ty, boxes[bi][coord_idx]);
-        if region != arena.never && !seen.contains(&region) {
-            seen.push(region);
+        if region != arena.never && seen.insert(region) {
             out.push((region, NextBoxMode::FilterByWitness { excluded_box: bi }));
         }
     }

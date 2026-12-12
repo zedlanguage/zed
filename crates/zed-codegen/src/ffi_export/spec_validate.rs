@@ -220,8 +220,11 @@ fn validate_fn_spec(arena: &CTypeArena, f: &ExportFnSpec) -> Result<(), FfiExpor
             _ => {}
         }
     }
-    for &dname in &default_names {
-        let has_field = format!("has_{dname}");
+    for p in &f.params {
+        if !p.has_default {
+            continue;
+        }
+        let has_field = format!("has_{}", p.name);
         if default_names.contains(has_field.as_str()) {
             return Err(FfiExportError::DuplicateParamName {
                 symbol: f.c_symbol.clone(),

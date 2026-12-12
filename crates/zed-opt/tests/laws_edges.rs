@@ -406,7 +406,8 @@ fn guards_linear_and_non_affine_cert_composition_edges() -> TestResult {
     bd.set_entry(fd);
     let (_, neg5) = bd.emit_const(rd, ConstVal::Int(Int::from(-5)), f_int(), sp())?;
     let (_, _d1) = bd.emit_prim(rd, PrimOp::Div, &[pd[0], neg5], f_int(), sp())?;
-    let (_, _d2) = bd.emit_prim(rd, PrimOp::Mod, &[pd[0], pd[1]], f_int(), sp())?;
+    let (_, _d2) = bd.emit_prim(rd, PrimOp::Div, &[pd[0], pd[1]], f_int(), sp())?;
+    let (_, _kept_neg_mod) = bd.emit_prim(rd, PrimOp::Mod, &[pd[0], pd[1]], f_int(), sp())?;
     let (_, fl_inner) = bd.emit_const(rd, ConstVal::Int(Int::from(4)), f_int(), sp())?;
     let (_, _dead_j3) = bd.emit_prim(
         rd,
@@ -433,6 +434,14 @@ fn guards_linear_and_non_affine_cert_composition_edges() -> TestResult {
     )?;
     validate_module(&res_d.module)?;
     assert_eq!(replay_linear_witnesses(&res_d.cert)?, 2);
+    assert!(
+        res_d
+            .module
+            .nodes
+            .iter_enumerated()
+            .any(|(_, n)| matches!(n.kind, zed_zir::NodeKind::Prim(PrimOp::Mod))),
+        "negative-divisor Mod must NOT be dead-pruned"
+    );
 
     // 3. ReindexFusion non-affine composition (Injective + Backlinked -> Backlinked + sub_witnesses) + --debug distinct span refusal
     let sp1 = Span::new(FileId(1), BytePos(0), BytePos(5));

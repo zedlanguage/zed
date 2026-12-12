@@ -1,6 +1,8 @@
 //! External call-site parameter bound checking and proof-used bound collection
 //! backing `R4-R3-U2b` cross-SCC termination soundness.
 
+use std::collections::BTreeMap;
+
 use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
@@ -8,12 +10,71 @@ use zed_num::Int;
 use zed_zir::{FuncId, ZirModule};
 
 use crate::termination::{ExternalCalleeObligation, TerminationMemberSpec, TerminationVerifyError};
-use crate::termination_zir_bounds::{
-    ResolvedSccBounds, caller_param_bounds, eval_arg_lb, eval_arg_ub,
-};
+use crate::termination_zir_bounds::{ResolvedSccBounds, caller_param_bounds};
 use crate::termination_zir_ctx::{NameSlot, VerifiedCalleeContext};
 use crate::termination_zir_euler::is_verified_euler_driver;
+use crate::termination_zir_ineq::FlatArg;
 use crate::termination_zir_walk::{ZirExtCallSite, ZirMemberFacts};
+
+pub(super) fn eval_arg_lb(
+    arg: &FlatArg,
+    lbs: &FastHashMap<u32, Int>,
+    ubs: &FastHashMap<u32, Int>,
+    cand_ret_lo: &FastHashMap<u32, Int>,
+) -> Option<Int> {
+    match arg {
+        FlatArg::Param(p) => lbs.get(p).cloned(),
+        FlatArg::CallResult(callee) => cand_ret_lo.get(callee).cloned(),
+        FlatArg::DivParam { param, divisor } if *divisor >= 2 => {
+            let lb = lbs.get(param)?;
+            (*lb >= Int::zero())
+                .then(|| lb.div_euclid(&Int::from(*divisor)).ok())
+                .flatten()
+        }
+        FlatArg::Affine(map, c) => {
+            let mut sum = c.clone();
+            for (var, coeff) in map {
+                let bound = if *coeff > Int::zero() {
+                    lbs.get(var)?
+                } else {
+                    ubs.get(var)?
+                };
+                sum = sum.add(&coeff.mul(bound));
+            }
+            Some(sum)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn eval_arg_ub(
+    arg: &FlatArg,
+    lbs: &FastHashMap<u32, Int>,
+    ubs: &FastHashMap<u32, Int>,
+) -> Option<Int> {
+    match arg {
+        FlatArg::Param(p) => ubs.get(p).cloned(),
+        FlatArg::DivParam { param, divisor } if *divisor >= 2 => {
+            let ub = ubs.get(param)?;
+            (*ub >= Int::zero())
+                .then(|| ub.div_euclid(&Int::from(*divisor)).ok())
+                .flatten()
+        }
+        FlatArg::Affine(map, c) => {
+            let mut sum = c.clone();
+            for (var, coeff) in map {
+                let bound = if *coeff > Int::zero() {
+                    ubs.get(var)?
+                } else {
+                    lbs.get(var)?
+                };
+                sum = sum.add(&coeff.mul(bound));
+            }
+            Some(sum)
+        }
+        _ => None,
+    }
+}
 
 /// Proved parameter lower/upper bound required at every external call site.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,19 +210,15 @@ pub(crate) fn check_ext_call_bounds(
     if reqs.is_empty() {
         return true;
     }
-    let empty = FastHashMap::default();
+    let empty = BTreeMap::new();
     let empty_ret = FastHashMap::default();
-    if site_satisfies_reqs(caller_idx, site, reqs, &empty, &empty, &empty_ret) {
+    if site_satisfies_reqs(site, reqs, &empty, &empty, &empty_ret) {
         return true;
     }
-    if site_satisfies_reqs(
-        caller_idx,
-        site,
-        reqs,
-        &bounds.cand_lo,
-        &bounds.cand_hi,
-        &bounds.cand_ret_lo,
-    ) {
+    let u = caller_idx as usize;
+    let member_lo = bounds.cand_lo.get(u).unwrap_or(&empty);
+    let member_hi = bounds.cand_hi.get(u).unwrap_or(&empty);
+    if site_satisfies_reqs(site, reqs, member_lo, member_hi, &bounds.cand_ret_lo) {
         *used_caller_bounds = true;
         return true;
     }
@@ -169,19 +226,17 @@ pub(crate) fn check_ext_call_bounds(
 }
 
 fn site_satisfies_reqs(
-    caller_idx: u32,
     site: &ZirExtCallSite,
     reqs: &[ParamBoundReq],
-    cand_lo: &FastHashMap<(u32, u32), Int>,
-    cand_hi: &FastHashMap<(u32, u32), Int>,
+    member_lo: &BTreeMap<u32, Int>,
+    member_hi: &BTreeMap<u32, Int>,
     cand_ret_lo: &FastHashMap<u32, Int>,
 ) -> bool {
     let (lbs, ubs) = caller_param_bounds(
-        caller_idx,
         &site.explicit_guards,
         &site.raw_neq_guards,
-        cand_lo,
-        cand_hi,
+        member_lo,
+        member_hi,
     );
     for req in reqs {
         let Some(Some(arg)) = site.args.get(req.param as usize) else {
@@ -210,23 +265,21 @@ pub(crate) fn collect_member_required_bounds(
     if !used_proof_bounds {
         return Vec::new();
     }
-    let mut by_param: FastHashMap<u32, (Option<Int>, Option<Int>)> = FastHashMap::default();
-    for (&(m, p), lo) in &bounds.cand_lo {
-        if m == u {
+    let mut by_param: BTreeMap<u32, (Option<Int>, Option<Int>)> = BTreeMap::new();
+    if let Some(lo_map) = bounds.cand_lo.get(u as usize) {
+        for (&p, lo) in lo_map {
             by_param.entry(p).or_default().0 = Some(lo.clone());
         }
     }
-    for (&(m, p), hi) in &bounds.cand_hi {
-        if m == u {
+    if let Some(hi_map) = bounds.cand_hi.get(u as usize) {
+        for (&p, hi) in hi_map {
             by_param.entry(p).or_default().1 = Some(hi.clone());
         }
     }
-    let mut reqs: Vec<ParamBoundReq> = by_param
+    by_param
         .into_iter()
         .map(|(param, (lo, hi))| ParamBoundReq { param, lo, hi })
-        .collect();
-    reqs.sort_unstable_by_key(|r| r.param);
-    reqs
+        .collect()
 }
 
 /// Scans every uncertified function in `module` (including nested `Lambda`
@@ -333,12 +386,12 @@ fn check_uncertified_func_sites(
     is_acyclic: bool,
     state: &mut UncertBoundState,
 ) {
-    let empty_cand: FastHashMap<(u32, u32), Int> = FastHashMap::default();
+    let empty_cand: BTreeMap<u32, Int> = BTreeMap::new();
     let empty_ret: FastHashMap<u32, Int> = FastHashMap::default();
     let (own_lo, own_hi) = if is_acyclic {
         build_uncert_own_cands(facts)
     } else {
-        (FastHashMap::default(), FastHashMap::default())
+        (BTreeMap::new(), BTreeMap::new())
     };
     let mut relied_on_own = false;
     for site in &facts.ext_calls {
@@ -361,12 +414,12 @@ fn check_uncertified_func_sites(
         if reqs.is_empty() {
             continue;
         }
-        if site_satisfies_reqs(0, site, reqs, &empty_cand, &empty_cand, &empty_ret) {
+        if site_satisfies_reqs(site, reqs, &empty_cand, &empty_cand, &empty_ret) {
             continue;
         }
         if is_acyclic
             && (!own_lo.is_empty() || !own_hi.is_empty())
-            && site_satisfies_reqs(0, site, reqs, &own_lo, &own_hi, &empty_ret)
+            && site_satisfies_reqs(site, reqs, &own_lo, &own_hi, &empty_ret)
         {
             relied_on_own = true;
             state.req_deps[pos].push(target);
@@ -384,16 +437,16 @@ fn check_uncertified_func_sites(
     }
 }
 
-type BoundCandMap = FastHashMap<(u32, u32), Int>;
+type BoundCandMap = BTreeMap<u32, Int>;
 
 fn build_uncert_own_cands(facts: &ZirMemberFacts) -> (BoundCandMap, BoundCandMap) {
-    let mut lo: BoundCandMap = FastHashMap::default();
-    let mut hi: BoundCandMap = FastHashMap::default();
+    let mut lo: BoundCandMap = BTreeMap::new();
+    let mut hi: BoundCandMap = BTreeMap::new();
     for (&p, v) in &facts.param_cand_lo {
-        lo.insert((0, p), v.clone());
+        lo.insert(p, v.clone());
     }
     for (&p, v) in &facts.param_cand_hi {
-        hi.insert((0, p), v.clone());
+        hi.insert(p, v.clone());
     }
     (lo, hi)
 }

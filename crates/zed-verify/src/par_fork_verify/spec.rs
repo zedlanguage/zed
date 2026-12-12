@@ -321,7 +321,38 @@ fn push_nested_spec_regions(module: &ZirModule, kind: NodeKind, stack: &mut Vec<
     }
 }
 
-/// A cancelled operand may trap or loop, but cannot perform external effects.
+/// Returns `true` when `op` mutates state, runs external runtime/store/codec
+/// hooks, or invokes higher-order callbacks that may carry external effects.
+const fn is_forbidden_cancellable_prim(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::BoxAllocZeroed
+            | PrimOp::WriteHoleSlot
+            | PrimOp::StoreOp
+            | PrimOp::RtCompile
+            | PrimOp::DbspApply
+            | PrimOp::CodecApply
+            | PrimOp::GrammarParse
+            | PrimOp::GrammarSerialize
+            | PrimOp::GrammarParseRecover
+            | PrimOp::Reindex
+            | PrimOp::Group
+            | PrimOp::Discard
+            | PrimOp::Classes
+            | PrimOp::SeqSliceByKey
+            | PrimOp::SeqSort
+            | PrimOp::SeqChunkBy
+            | PrimOp::PrefixScan
+            | PrimOp::Join3
+            | PrimOp::JoinDiff
+            | PrimOp::JoinNWay
+            | PrimOp::CollPatch
+            | PrimOp::ParFold
+    )
+}
+
+/// A cancelled operand may trap or loop, but cannot perform external effects,
+/// mutate hole slots, or invoke opaque callbacks.
 pub(super) fn verify_cancellable_arms(
     module: &ZirModule,
     nid: NodeId,
@@ -350,6 +381,14 @@ pub(super) fn verify_cancellable_arms(
                                 branch,
                                 inner,
                                 "external effect or indirect call in cancellable arm",
+                            ));
+                        }
+                        NodeKind::Prim(op) if is_forbidden_cancellable_prim(op) => {
+                            return Err(spec_arm_err(
+                                nid,
+                                branch,
+                                inner,
+                                "mutating, runtime-effect, or callback primitive in cancellable arm",
                             ));
                         }
                         NodeKind::Apply {

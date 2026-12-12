@@ -132,19 +132,6 @@ pub fn normalize_port_path(raw: &str) -> Result<String, PortError> {
     }
 }
 
-fn path_matches_grant(target: &str, grant: &str) -> bool {
-    if grant == "/" {
-        return target.starts_with('/');
-    }
-    if grant == "." {
-        return !target.starts_with('/');
-    }
-    target == grant
-        || target
-            .strip_prefix(grant)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
 /// Explicit capability set granted to an [`crate::RtPortHost`] (deny-all by default).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PortCaps {
@@ -280,7 +267,7 @@ fn check_path_set(
     path: &str,
 ) -> Result<String, PortError> {
     let norm = normalize_port_path(path)?;
-    if grants.iter().any(|grant| path_matches_grant(&norm, grant)) {
+    if narrow::path_covered_by_set(&norm, grants) {
         Ok(norm)
     } else {
         Err(PortError::PermissionDenied {

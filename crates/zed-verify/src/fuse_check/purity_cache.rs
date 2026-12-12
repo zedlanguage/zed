@@ -5,7 +5,8 @@ use zed_ds::Id;
 use zed_zir::{ApplyTarget, NodeId, NodeKind, PrimOp, Purity, RegionId, ZirModule};
 
 use super::guards::{
-    const_i64_val, lambda_body_of, proved_nonzero_int, static_failure_atom, type_admits_atom,
+    const_i64_val, lambda_body_of, proved_nonzero_int, proved_positive_int, static_failure_atom,
+    type_admits_atom,
 };
 use super::index::{VerifyIndex, collect_child_regions, gamma_brs, node_ins, node_outs};
 
@@ -257,9 +258,12 @@ fn prim_pure_total(
     }
     let inputs = node_ins(module, nid);
     match op {
-        P::Div | P::Mod => inputs
+        P::Div => inputs
             .get(1)
             .is_some_and(|&d| proved_nonzero_int(module, idx, d)),
+        P::Mod => inputs
+            .get(1)
+            .is_some_and(|&d| proved_positive_int(module, idx, d)),
         P::Reindex | P::Group | P::Discard | P::Classes => {
             idx.remap_of(module, nid)
                 .is_some_and(|info| !info.may_collide)

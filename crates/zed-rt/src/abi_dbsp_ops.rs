@@ -359,32 +359,127 @@ fn read_word_list(heap: &RtHeap, words: &[Word], depth: u8) -> Option<DbspVal> {
     Some(DbspVal::List(out))
 }
 
-/// Encodes a [`DbspVal`] into a freshly allocated owned [`Word`] on `heap`,
-/// guaranteeing leak-free Perceus release of intermediates on OOM.
-pub(crate) fn write_dbsp_word(heap: &mut RtHeap, val: &DbspVal) -> Result<Word, RtError> {
-    match val {
-        DbspVal::Unit => Ok(Word::unit()),
-        DbspVal::Bool(b) => Ok(Word::bool(*b)),
-        DbspVal::Int(n) => Ok(Word::int(*n)),
-        DbspVal::Tuple(items) => write_word_seq(heap, items, true),
-        DbspVal::List(items) => write_word_seq(heap, items, false),
+struct WriteDbspFrame<'a> {
+    items: &'a [DbspVal],
+    next: usize,
+    as_tuple: bool,
+    built: Vec<Word>,
+}
+
+fn release_write_stack(heap: &mut RtHeap, stack: Vec<WriteDbspFrame<'_>>) {
+    for frame in stack {
+        for w in frame.built {
+            let _ = heap.dec_rc_inner(w);
+        }
     }
 }
 
-fn write_word_seq(heap: &mut RtHeap, items: &[DbspVal], as_tuple: bool) -> Result<Word, RtError> {
-    let mut words = Vec::with_capacity(items.len());
-    let res = (|| {
-        for item in items {
-            words.push(write_dbsp_word(heap, item)?);
-        }
-        if as_tuple {
-            heap.alloc_tuple_inner(&words)
-        } else {
-            heap.alloc_pvec_inner(&words)
-        }
-    })();
-    for w in words {
-        let _ = heap.dec_rc_inner(w);
+/// Encodes a [`DbspVal`] into a freshly allocated owned [`Word`] on `heap`
+/// strictly iteratively (`O(1)` native stack depth), guaranteeing leak-free
+/// Perceus release of intermediates on OOM at any nesting depth.
+pub(crate) fn write_dbsp_word(heap: &mut RtHeap, val: &DbspVal) -> Result<Word, RtError> {
+    let mut stack = Vec::new();
+    match val {
+        DbspVal::Unit => return Ok(Word::unit()),
+        DbspVal::Bool(b) => return Ok(Word::bool(*b)),
+        DbspVal::Int(n) => return Ok(Word::int(*n)),
+        DbspVal::Tuple(items) => stack.push(WriteDbspFrame {
+            items,
+            next: 0,
+            as_tuple: true,
+            built: Vec::with_capacity(items.len()),
+        }),
+        DbspVal::List(items) => stack.push(WriteDbspFrame {
+            items,
+            next: 0,
+            as_tuple: false,
+            built: Vec::with_capacity(items.len()),
+        }),
     }
-    res
+    while let Some(mut frame) = stack.pop() {
+        if frame.next < frame.items.len() {
+            let item = &frame.items[frame.next];
+            frame.next += 1;
+            let child = match item {
+                DbspVal::Unit => {
+                    frame.built.push(Word::unit());
+                    None
+                }
+                DbspVal::Bool(b) => {
+                    frame.built.push(Word::bool(*b));
+                    None
+                }
+                DbspVal::Int(n) => {
+                    frame.built.push(Word::int(*n));
+                    None
+                }
+                DbspVal::Tuple(sub) => Some((sub.as_slice(), true)),
+                DbspVal::List(sub) => Some((sub.as_slice(), false)),
+            };
+            stack.push(frame);
+            if let Some((sub, as_tuple)) = child {
+                stack.push(WriteDbspFrame {
+                    items: sub,
+                    next: 0,
+                    as_tuple,
+                    built: Vec::with_capacity(sub.len()),
+                });
+            }
+            continue;
+        }
+        let res = if frame.as_tuple {
+            heap.alloc_tuple_inner(&frame.built)
+        } else {
+            heap.alloc_pvec_inner(&frame.built)
+        };
+        for w in frame.built {
+            let _ = heap.dec_rc_inner(w);
+        }
+        let built_word = match res {
+            Ok(w) => w,
+            Err(err) => {
+                release_write_stack(heap, stack);
+                return Err(err);
+            }
+        };
+        if let Some(parent) = stack.last_mut() {
+            parent.built.push(built_word);
+        } else {
+            return Ok(built_word);
+        }
+    }
+    Ok(Word::unit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_dbsp_word_iterative_handles_deep_nesting_and_oom_zero_leaks() {
+        let mut deep = DbspVal::Int(7);
+        for i in 0..1_201 {
+            deep = if i % 2 == 0 {
+                DbspVal::Tuple(vec![deep, DbspVal::Bool(i % 4 == 0)])
+            } else {
+                DbspVal::List(vec![deep, DbspVal::Unit])
+            };
+        }
+        let mut heap = RtHeap::new();
+        let w = write_dbsp_word(&mut heap, &deep).expect("encode deep");
+        assert!(w.is_heap_ptr());
+        heap.dec_rc_inner(w).expect("dec deep");
+        let list_root =
+            write_dbsp_word(&mut heap, &DbspVal::List(vec![DbspVal::Int(3)])).expect("list");
+        heap.dec_rc_inner(list_root).expect("dec list");
+        assert_eq!(heap.live_objects(), 0);
+
+        let with_sibling = DbspVal::Tuple(vec![DbspVal::Tuple(vec![DbspVal::Int(1)]), deep]);
+        let mut tight = RtHeap::with_memory_limit(1024);
+        assert!(matches!(
+            write_dbsp_word(&mut tight, &with_sibling),
+            Err(RtError::OutOfMemory { .. })
+        ));
+        assert_eq!(tight.live_objects(), 0);
+    }
 }

@@ -687,6 +687,30 @@ fn flat_array_preflight_restitute_atom_rc_pvec_concat_and_port_translate() -> Te
         );
         assert_eq!(rc3, Word::atom(atoms.alloc_failed));
         assert_eq!(rt_c_oom3.heap.live_objects(), 0);
+
+        // Self-refill at rc == 1 (`rec == val` / `tup == val`) must skip `*_with_or_reuse`
+        // (which would otherwise clone+leak and free `rec` before `dec_rc(val)`).
+        let rec = rt.heap.alloc_record(&[(1, Word::unit())])?;
+        assert!(rt.heap.is_unique(rec));
+        zed_jit_record_refill_owned(
+            &raw mut rt,
+            rec.tag(),
+            rec.payload_bits(),
+            1,
+            rec.tag(),
+            rec.payload_bits(),
+        );
+        let tup = rt.heap.alloc_tuple(&[Word::unit()])?;
+        assert!(rt.heap.is_unique(tup));
+        zed_jit_tuple_refill_owned(
+            &raw mut rt,
+            tup.tag(),
+            tup.payload_bits(),
+            0,
+            tup.tag(),
+            tup.payload_bits(),
+        );
+        assert_eq!(rt.heap.live_objects(), 0);
         Ok(())
     }
 }

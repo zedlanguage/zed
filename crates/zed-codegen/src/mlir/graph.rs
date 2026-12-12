@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use super::MlirLowerError as Error;
 use crate::tail_call::{FuncTailPlan, analyze_func_self_tail_calls_unopt};
-use std::collections::HashMap;
+use zed_hash::FastHashMap;
 use zed_zir::{
     ApplyTarget, ConstVal, FuncId, ModuleRcPlan, NodeId, NodeKind as K, PortOp, RegionId, ValueId,
     ZirModule, ZirType,
@@ -47,9 +47,9 @@ pub(super) struct Builder<'a, 'b> {
     pub plan: &'a ModuleRcPlan,
     pub outlined: &'b mut Vec<RegionId>,
     pub str_pool: &'b mut Vec<Vec<u8>>,
-    pub str_index: &'b mut HashMap<Vec<u8>, usize>,
+    pub str_index: &'b mut FastHashMap<Vec<u8>, usize>,
     pub ops: Vec<Inst>,
-    registers: HashMap<ValueId, Reg>,
+    registers: FastHashMap<ValueId, Reg>,
     slots: usize,
     labels: usize,
     pub debug: bool,
@@ -94,7 +94,7 @@ fn build_program(z: &ZirModule, debug: bool, host: bool) -> Result<Program> {
     let plan = zed_zir::plan_module_rc(z).map_err(|e| Error::Graph(e.to_string()))?;
     let mut outlined: Vec<_> = z.funcs.iter_enumerated().map(|(_, f)| f.body).collect();
     let mut str_pool = Vec::new();
-    let mut str_index = HashMap::new();
+    let mut str_index = FastHashMap::default();
     let mut functions = Vec::new();
     let top_count = z.funcs.len();
     while let Some(&body) = outlined.get(functions.len()) {
@@ -111,7 +111,7 @@ fn build_program(z: &ZirModule, debug: bool, host: bool) -> Result<Program> {
             str_pool: &mut str_pool,
             str_index: &mut str_index,
             ops: Vec::new(),
-            registers: HashMap::new(),
+            registers: FastHashMap::default(),
             slots: 0,
             labels: 0,
             debug,

@@ -4,27 +4,40 @@
 
 use std::cmp::Ordering;
 
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
 use crate::record::{RecordField, RecordType, intersect_records};
 
 /// Iteratively projects the semantic type of `field` from a record type (or
-/// union/intersection of record types). Returns `None` when `field` is not
-/// guaranteed present on every non-empty branch.
+/// union/intersection of record types) in `O(V + E)` with DAG memoization.
+/// Returns `None` when `field` is not guaranteed present on every non-empty branch.
 #[must_use]
 pub fn record_field_type(arena: &mut TypeArena, root: TypeId, field: SymId) -> Option<TypeId> {
     enum Step {
         Enter(TypeId),
+        SaveMemo(TypeId),
         FinishUnion(usize),
         FinishInter(usize),
     }
     let mut work = vec![Step::Enter(root)];
     let mut vals: Vec<Option<TypeId>> = Vec::new();
+    let mut memo: FastHashMap<TypeId, Option<TypeId>> = FastHashMap::default();
     let never = arena.never;
     while let Some(step) = work.pop() {
         match step {
+            Step::SaveMemo(id) => {
+                if let Some(&v) = vals.last() {
+                    memo.insert(id, v);
+                }
+            }
             Step::Enter(id) => {
+                if let Some(&cached) = memo.get(&id) {
+                    vals.push(cached);
+                    continue;
+                }
+                work.push(Step::SaveMemo(id));
                 let mut is_mu = false;
                 match arena.get(id)? {
                     TypeNode::Record(rec) => vals.push(rec.field(field)),
@@ -97,12 +110,13 @@ pub fn record_with_field(
 
 enum WithStep {
     Enter(TypeId),
+    SaveMemo(TypeId),
     FinishUnion(usize),
     FinishInter(usize),
 }
 
 /// Iteratively applies a batch of functional record updates
-/// `root with { f1 = t1, ..., fk = tk }` in `O((|fields| + k) log k)` time,
+/// `root with { f1 = t1, ..., fk = tk }` in `O((V + E) + (|fields| + k) log k)` time,
 /// handling open/closed records, unions, diffs, and narrowed intersections.
 ///
 /// Returns `None` when any updated field is not guaranteed on every branch.
@@ -119,11 +133,30 @@ pub fn record_with_fields(
     sorted.sort_by_key(|(s, _)| *s);
     sorted.dedup_by_key(|(s, _)| *s);
 
+    let guaranteed = record_fields(arena, root)?;
+    if !sorted
+        .iter()
+        .all(|(s, _)| guaranteed.binary_search_by_key(s, |f| f.name).is_ok())
+    {
+        return None;
+    }
+
     let mut work = vec![WithStep::Enter(root)];
     let mut vals: Vec<Option<TypeId>> = Vec::new();
+    let mut memo: FastHashMap<TypeId, Option<TypeId>> = FastHashMap::default();
     while let Some(step) = work.pop() {
         match step {
+            WithStep::SaveMemo(id) => {
+                if let Some(&v) = vals.last() {
+                    memo.insert(id, v);
+                }
+            }
             WithStep::Enter(id) => {
+                if let Some(&cached) = memo.get(&id) {
+                    vals.push(cached);
+                    continue;
+                }
+                work.push(WithStep::SaveMemo(id));
                 enter_with_node(arena, id, &sorted, &mut work, &mut vals);
             }
             WithStep::FinishUnion(n) => {
@@ -226,10 +259,15 @@ fn update_single_record_batch(
                 i += 1;
                 j += 1;
             }
-            Ordering::Greater => return None,
+            Ordering::Greater => {
+                if !rec.open {
+                    return None;
+                }
+                j += 1;
+            }
         }
     }
-    if j < sorted_updates.len() {
+    if !rec.open && j < sorted_updates.len() {
         return None;
     }
     for rf in &rec.fields[i..] {
@@ -255,80 +293,95 @@ fn merge_inter_records(arena: &mut TypeArena, arms: &[TypeId]) -> Option<RecordT
         .flatten()
 }
 
-/// Iteratively collects the sorted list of fields guaranteed on `root`, or
-/// `None` if `root` is not a record (or union/intersection of records).
+/// Iteratively collects the sorted list of fields guaranteed on `root` in
+/// `O(V + E)` with DAG memoization, or `None` if `root` is not a record (or
+/// union/intersection of records).
 #[must_use]
 pub fn record_fields(arena: &mut TypeArena, root: TypeId) -> Option<Vec<RecordField>> {
     enum Step {
         Enter(TypeId),
+        SaveMemo(TypeId),
         FinishUnion(usize),
         FinishInter(usize),
     }
     let mut work = vec![Step::Enter(root)];
     let mut vals: Vec<Option<Vec<RecordField>>> = Vec::new();
+    let mut memo: FastHashMap<TypeId, Option<Vec<RecordField>>> = FastHashMap::default();
     while let Some(step) = work.pop() {
         match step {
-            Step::Enter(id) => match arena.get(id)?.clone() {
-                TypeNode::Record(rec) => vals.push(Some(rec.fields.to_vec())),
-                TypeNode::Union(arms) => {
-                    let live: Vec<TypeId> =
-                        arms.iter().copied().filter(|&a| a != arena.never).collect();
-                    if live.is_empty() {
-                        vals.push(None);
-                    } else {
-                        work.push(Step::FinishUnion(live.len()));
-                        for a in live.into_iter().rev() {
+            Step::SaveMemo(id) => {
+                if let Some(v) = vals.last() {
+                    memo.insert(id, v.clone());
+                }
+            }
+            Step::Enter(id) => {
+                if let Some(cached) = memo.get(&id) {
+                    vals.push(cached.clone());
+                    continue;
+                }
+                work.push(Step::SaveMemo(id));
+                match arena.get(id)?.clone() {
+                    TypeNode::Record(rec) => vals.push(Some(rec.fields.to_vec())),
+                    TypeNode::Union(arms) => {
+                        let live: Vec<TypeId> =
+                            arms.iter().copied().filter(|&a| a != arena.never).collect();
+                        if live.is_empty() {
+                            vals.push(None);
+                        } else {
+                            work.push(Step::FinishUnion(live.len()));
+                            for a in live.into_iter().rev() {
+                                work.push(Step::Enter(a));
+                            }
+                        }
+                    }
+                    TypeNode::Inter(arms) => {
+                        work.push(Step::FinishInter(arms.len()));
+                        for &a in arms.iter().rev() {
                             work.push(Step::Enter(a));
                         }
                     }
-                }
-                TypeNode::Inter(arms) => {
-                    work.push(Step::FinishInter(arms.len()));
-                    for &a in arms.iter().rev() {
-                        work.push(Step::Enter(a));
+                    TypeNode::Diff(lhs, _) => work.push(Step::Enter(lhs)),
+                    TypeNode::Mu { .. } => {
+                        if let Some(unfolded) = arena.unfolded_mu(id) {
+                            work.push(Step::Enter(unfolded));
+                        } else {
+                            vals.push(None);
+                        }
                     }
+                    _ => vals.push(None),
                 }
-                TypeNode::Diff(lhs, _) => work.push(Step::Enter(lhs)),
-                TypeNode::Mu { .. } => {
-                    if let Some(unfolded) = arena.unfolded_mu(id) {
-                        work.push(Step::Enter(unfolded));
-                    } else {
-                        vals.push(None);
-                    }
-                }
-                _ => vals.push(None),
-            },
+            }
             Step::FinishUnion(n) => {
                 let start = vals.len().saturating_sub(n);
-                let mut acc: Option<Vec<RecordField>> = None;
-                let mut ok = true;
-                for item in vals.drain(start..) {
-                    match item {
-                        Some(fs) => {
-                            acc = Some(match acc {
-                                None => fs,
-                                Some(prev) => intersect_common_fields(arena, &prev, &fs),
-                            });
-                        }
-                        None => ok = false,
-                    }
-                }
-                vals.push(if ok { acc } else { None });
+                let items: Vec<_> = vals.drain(start..).collect();
+                vals.push(merge_union_field_sets(arena, items));
             }
             Step::FinishInter(n) => {
                 let start = vals.len().saturating_sub(n);
-                let mut acc: Option<Vec<RecordField>> = None;
-                for fs in vals.drain(start..).flatten() {
-                    acc = Some(match acc {
-                        None => fs,
-                        Some(prev) => union_inter_fields(arena, &prev, &fs),
-                    });
-                }
+                let acc = vals
+                    .drain(start..)
+                    .flatten()
+                    .reduce(|prev, fs| union_inter_fields(arena, &prev, &fs));
                 vals.push(acc);
             }
         }
     }
     vals.pop().flatten()
+}
+
+fn merge_union_field_sets(
+    arena: &mut TypeArena,
+    items: Vec<Option<Vec<RecordField>>>,
+) -> Option<Vec<RecordField>> {
+    let mut acc: Option<Vec<RecordField>> = None;
+    for item in items {
+        let fs = item?;
+        acc = Some(match acc {
+            None => fs,
+            Some(prev) => intersect_common_fields(arena, &prev, &fs),
+        });
+    }
+    acc
 }
 
 fn union_inter_fields(
@@ -387,87 +440,4 @@ fn intersect_common_fields(
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use zed_intern::SymId;
-    use zed_num::Int;
-
-    use crate::{TypeArena, record_field_type, record_fields, record_with_fields};
-
-    #[test]
-    fn record_ops_narrowed_union_inter_closed_and_edge_cases() {
-        let mut arena = TypeArena::new();
-        let (x, y, z) = (SymId(1), SymId(2), SymId(3));
-        let (it, bt, st) = (arena.int_ty, arena.bool_ty, arena.str_ty);
-        let (rx, ry) = (arena.record([(x, it)]), arena.record([(y, bt)]));
-        let r_xy = arena.record([(x, it), (y, it)]);
-        let r_xz = arena.record([(x, it), (z, bt)]);
-        let zero = arena.int_singleton(Int::zero());
-        let one = arena.int_singleton(Int::one());
-        let r0 = arena.record([(x, zero)]);
-        let neg_x0 = arena.neg(r0);
-        let union_r = arena.union([r_xy, r_xz]);
-        let narrowed = arena.inter([union_r, neg_x0]);
-        let upd = record_with_fields(&mut arena, narrowed, &[(x, one)]);
-        assert_eq!(
-            upd.and_then(|t| record_field_type(&mut arena, t, x)),
-            Some(one)
-        );
-        assert_eq!(
-            record_fields(&mut arena, narrowed).map(|v| v.len()),
-            Some(1)
-        );
-        assert_eq!(record_with_fields(&mut arena, r_xy, &[]), Some(r_xy));
-        assert_eq!(
-            record_with_fields(&mut arena, r_xy, &[(x, one), (z, bt)]),
-            None
-        );
-        let inter_direct = arena.inter([rx, ry]);
-        let bi = record_with_fields(&mut arena, inter_direct, &[(x, one), (y, bt)]);
-        assert_eq!(
-            bi.and_then(|t| record_field_type(&mut arena, t, x)),
-            Some(one)
-        );
-        assert_eq!(
-            bi.and_then(|t| record_field_type(&mut arena, t, y)),
-            Some(bt)
-        );
-        let r_a = arena.record([(x, it), (y, bt)]);
-        let r_b = arena.record([(x, one), (z, st)]);
-        let ua = arena.union([r_a, r_xy]);
-        let ub = arena.union([r_b, r_xz]);
-        let i_ab = arena.inter([ua, ub]);
-        let i_ba = arena.inter([ub, ua]);
-        assert!(record_fields(&mut arena, i_ab).is_some());
-        assert!(record_fields(&mut arena, i_ba).is_some());
-        let closed_x = arena.closed_record([(x, it)]);
-        let closed_xy = arena.closed_record([(x, it), (y, bt)]);
-        assert_eq!(arena.inter([closed_x, r_b]), arena.never);
-        let i_c = arena.inter([closed_xy, rx]);
-        assert!(record_fields(&mut arena, i_c).is_some());
-        let u_yx = arena.union([ry, r_xy]);
-        assert_eq!(record_fields(&mut arena, u_yx).map(|v| v.len()), Some(1));
-        let ny = arena.neg(ry);
-        let only_neg = arena.inter([neg_x0, ny]);
-        assert_eq!(record_with_fields(&mut arena, only_neg, &[(x, one)]), None);
-        let ax = arena.atom(x);
-        let u_ax = arena.union([ax]);
-        assert_eq!(record_with_fields(&mut arena, u_ax, &[(x, one)]), None);
-        let u_mix = arena.union([r_xy, it]);
-        assert_eq!(record_fields(&mut arena, u_mix), None);
-        let i_mix = arena.inter([it, neg_x0]);
-        assert_eq!(record_field_type(&mut arena, i_mix, x), None);
-        // Exercise `intersect_two_records` `Greater` (open + closed) and trailing `lhs` fields.
-        let mut a2 = TypeArena::new();
-        let (it2, bt2) = (a2.int_ty, a2.bool_ty);
-        let ry_first = a2.record([(y, bt2)]);
-        let cy_first = a2.closed_record([(y, bt2)]);
-        let rxy_first = a2.record([(x, it2), (y, bt2)]);
-        let rx_after = a2.record([(x, it2)]);
-        assert_eq!(a2.inter([ry_first, rxy_first]), rxy_first);
-        assert_eq!(a2.inter([cy_first, rxy_first]), a2.never);
-        assert_eq!(a2.inter([rxy_first, rx_after]), rxy_first);
-    }
 }

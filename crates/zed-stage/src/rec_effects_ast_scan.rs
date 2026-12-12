@@ -214,18 +214,22 @@ pub(super) fn analyze_loop_variant(
     LoopVarInfo::default()
 }
 
-fn parse_int_lit(ast: &AstArena, interner: &Interner, eid: ExprId) -> Option<Int> {
-    match ast.expr(eid)? {
-        Expr::Int(sym) => {
-            let s = interner.resolve(*sym)?.replace('_', "");
-            Some(Int::from(s.parse::<i128>().ok()?))
-        }
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            operand,
-        } => Some(parse_int_lit(ast, interner, *operand)?.neg()),
-        _ => None,
+fn parse_int_lit(ast: &AstArena, interner: &Interner, mut eid: ExprId) -> Option<Int> {
+    let mut negate = false;
+    while let Some(Expr::Unary {
+        op: UnaryOp::Neg,
+        operand,
+    }) = ast.expr(eid)
+    {
+        negate = !negate;
+        eid = *operand;
     }
+    let Expr::Int(sym) = ast.expr(eid)? else {
+        return None;
+    };
+    let s = interner.resolve(*sym)?.replace('_', "");
+    let val = Int::from(s.parse::<i128>().ok()?);
+    Some(if negate { val.neg() } else { val })
 }
 
 fn is_named(ast: &AstArena, interner: &Interner, eid: ExprId, base: &str) -> bool {

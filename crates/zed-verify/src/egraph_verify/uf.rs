@@ -15,6 +15,7 @@ pub(crate) struct EClassUnionFind {
     next_in_class: Vec<usize>,
     term_parents: Vec<Vec<usize>>,
     secret_propagated: Vec<bool>,
+    float_propagated: Vec<bool>,
     sort: Vec<CertSort>,
     secret: Vec<SecretTaint>,
     float_tainted: Vec<bool>,
@@ -33,12 +34,14 @@ impl EClassUnionFind {
             });
         }
         let secret_propagated = ta.secret.iter().map(|s| s.is_secret()).collect();
+        let float_propagated = ta.float_tainted.clone();
         Self {
             parent: (0..n).collect(),
             rank: vec![0; n],
             next_in_class: (0..n).collect(),
             term_parents,
             secret_propagated,
+            float_propagated,
             sort: ta.sort.clone(),
             secret: ta.secret.clone(),
             float_tainted: ta.float_tainted.clone(),
@@ -104,6 +107,33 @@ impl EClassUnionFind {
         }
     }
 
+    /// Propagates newly acquired IEEE float taint upward along `term_parents` in
+    /// strictly `O(|terms| + |edges|)` total amortized work across the replay.
+    fn propagate_float_from(&mut self, start_root: usize) {
+        let mut queue = vec![start_root];
+        while let Some(r) = queue.pop() {
+            let mut cur = r;
+            loop {
+                if !self.float_propagated[cur] {
+                    self.float_propagated[cur] = true;
+                    let plen = self.term_parents[cur].len();
+                    for idx in 0..plen {
+                        let p = self.term_parents[cur][idx];
+                        let pr = self.find(p);
+                        if !self.float_tainted[pr] {
+                            self.float_tainted[pr] = true;
+                            queue.push(pr);
+                        }
+                    }
+                }
+                cur = self.next_in_class[cur];
+                if cur == r {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Unions `lhs` and `rhs` after a verified step, rejecting cross-sort merges.
     pub(crate) fn union_checked(
         &mut self,
@@ -141,6 +171,21 @@ impl EClassUnionFind {
         if let Some(ps) = pub_side {
             self.secret[ps] = SecretTaint::Secret;
             self.propagate_secret_from(ps);
+        }
+        let non_float_side = if merged_float {
+            if !self.float_tainted[ra] {
+                Some(ra)
+            } else if !self.float_tainted[rb] {
+                Some(rb)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(nfs) = non_float_side {
+            self.float_tainted[nfs] = true;
+            self.propagate_float_from(nfs);
         }
         let ra = self.find(lhs.0 as usize);
         let rb = self.find(rhs.0 as usize);

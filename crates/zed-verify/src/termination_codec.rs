@@ -128,74 +128,83 @@ fn write_call_edge(w: &mut Writer, e: &TermCallEdge) {
     }
 }
 
-fn write_proof(w: &mut Writer, p: &TerminationProofWitness) {
-    match p {
-        TerminationProofWitness::Acyclic => w.tag(0),
-        TerminationProofWitness::StructuralDescent { member_param } => {
-            w.tag(1);
-            w.u32v(*member_param);
-        }
-        TerminationProofWitness::NumericDescent {
-            member_param,
-            lower_bound,
-        } => {
-            w.tag(2);
-            w.u32v(*member_param);
-            w.int(lower_bound);
-        }
-        TerminationProofWitness::FiniteCombinator { sites } => {
-            w.tag(3);
-            w.count(sites.len());
-            for s in sites {
-                write_bool(w, s.is_finite_receiver);
-                write_bool(w, s.body_is_total);
+fn write_proof(w: &mut Writer, root: &TerminationProofWitness) {
+    let mut pending_loops: Vec<&[LoopWitnessKind]> = Vec::new();
+    let mut cur = root;
+    loop {
+        match cur {
+            TerminationProofWitness::Acyclic => w.tag(0),
+            TerminationProofWitness::StructuralDescent { member_param } => {
+                w.tag(1);
+                w.u32v(*member_param);
+            }
+            TerminationProofWitness::NumericDescent {
+                member_param,
+                lower_bound,
+            } => {
+                w.tag(2);
+                w.u32v(*member_param);
+                w.int(lower_bound);
+            }
+            TerminationProofWitness::FiniteCombinator { sites } => {
+                w.tag(3);
+                w.count(sites.len());
+                for s in sites {
+                    write_bool(w, s.is_finite_receiver);
+                    write_bool(w, s.body_is_total);
+                }
+            }
+            TerminationProofWitness::BoundedLoop { loops } => {
+                w.tag(4);
+                w.count(loops.len());
+                for lp in loops {
+                    write_loop_witness(w, lp);
+                }
+            }
+            TerminationProofWitness::LexicographicRank { levels } => {
+                w.tag(5);
+                w.count(levels.len());
+                for lvl in levels {
+                    write_lex_level(w, lvl);
+                }
+            }
+            TerminationProofWitness::ExplicitMeasure {
+                member_measures,
+                call_witnesses,
+            } => {
+                w.tag(6);
+                w.count(member_measures.len());
+                for m in member_measures {
+                    write_affine_measure(w, m);
+                }
+                w.count(call_witnesses.len());
+                for cw in call_witnesses {
+                    w.u32v(cw.call_edge_idx);
+                    write_linear_obligation(w, &cw.floor);
+                    write_linear_obligation(w, &cw.decrease);
+                }
+            }
+            TerminationProofWitness::FuelBounded { fuel, exhaust_atom } => {
+                w.tag(7);
+                w.uvarint(*fuel);
+                write_str(w, exhaust_atom);
+            }
+            TerminationProofWitness::RecursiveWithLoops {
+                recursion,
+                embedded_loops,
+            } => {
+                w.tag(8);
+                pending_loops.push(embedded_loops.as_slice());
+                cur = recursion;
+                continue;
             }
         }
-        TerminationProofWitness::BoundedLoop { loops } => {
-            w.tag(4);
-            w.count(loops.len());
-            for lp in loops {
-                write_loop_witness(w, lp);
-            }
-        }
-        TerminationProofWitness::LexicographicRank { levels } => {
-            w.tag(5);
-            w.count(levels.len());
-            for lvl in levels {
-                write_lex_level(w, lvl);
-            }
-        }
-        TerminationProofWitness::ExplicitMeasure {
-            member_measures,
-            call_witnesses,
-        } => {
-            w.tag(6);
-            w.count(member_measures.len());
-            for m in member_measures {
-                write_affine_measure(w, m);
-            }
-            w.count(call_witnesses.len());
-            for cw in call_witnesses {
-                w.u32v(cw.call_edge_idx);
-                write_linear_obligation(w, &cw.floor);
-                write_linear_obligation(w, &cw.decrease);
-            }
-        }
-        TerminationProofWitness::FuelBounded { fuel, exhaust_atom } => {
-            w.tag(7);
-            w.uvarint(*fuel);
-            write_str(w, exhaust_atom);
-        }
-        TerminationProofWitness::RecursiveWithLoops {
-            recursion,
-            embedded_loops,
-        } => {
-            w.tag(8);
-            write_proof(w, recursion);
-            w.count(embedded_loops.len());
-            for lp in embedded_loops {
-                write_loop_witness(w, lp);
-            }
+        break;
+    }
+    while let Some(embedded_loops) = pending_loops.pop() {
+        w.count(embedded_loops.len());
+        for lp in embedded_loops {
+            write_loop_witness(w, lp);
         }
     }
 }

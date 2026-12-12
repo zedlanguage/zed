@@ -2,7 +2,7 @@
 //! [`super::index::ReplayIndex`].
 
 use zed_ds::Id;
-use zed_zir::{NodeId, NodeKind, PrimOp, Purity, RegionId, ZirModule};
+use zed_zir::{NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ZirModule};
 
 use super::guards::{
     POLICY_ASSERT_EMPTY, decode_join3_flags, lambda_body_of, proved_nonzero_int,
@@ -249,28 +249,34 @@ fn prim_pure_total_with_table(
         P::SetUnion | P::SetInter | P::SetDiff | P::BytesLen | P::BytesConcat => true,
         P::RangeMake { .. } | P::RangeMakeOpen | P::RangeLen | P::RangeContains => true,
         P::SeqMake | P::SeqConcat | P::SeqOrderedValues => true,
-        P::Div | P::Mod => inputs
+        P::KeypathShow
+        | P::KeypathOrigin
+        | P::KeypathOriginShow
+        | P::KeypathShard
+        | P::StrLen
+        | P::StrByteLen
+        | P::StrBytes
+        | P::StrSlice
+        | P::StrCodepoints
+        | P::StrSplit
+        | P::StrLower
+        | P::StrUpper
+        | P::StrTrim
+        | P::CastToF64
+        | P::CastToF32
+        | P::CastToStr
+        | P::CastF32ToStr
+        | P::TargetHasIntrinsic(_) => true,
+        P::Div => inputs
             .get(1)
             .is_some_and(|&d| proved_nonzero_int(module, idx, d).is_some()),
+        P::Mod => inputs
+            .get(1)
+            .is_some_and(|&d| crate::domain_fact::proved_positive_int_value(module, d)),
         P::Reindex | P::Group | P::Discard | P::Classes => {
-            idx.remap_of(module, nid)
-                .is_some_and(|info| !info.may_collide)
-                && inputs.iter().skip(1).all(|&f| {
-                    lambda_body_of(module, idx, f)
-                        .and_then(|b| region_pure.get(b.index()).copied())
-                        .unwrap_or(false)
-                })
+            remap_pure_total(module, idx, nid, inputs, region_pure)
         }
-        P::Join3 => inputs
-            .get(2)
-            .and_then(|&fv| const_i64(module, idx, fv))
-            .is_some_and(|raw| {
-                let f = decode_join3_flags(raw);
-                f.lp != POLICY_ASSERT_EMPTY
-                    && f.bp != POLICY_ASSERT_EMPTY
-                    && f.rp != POLICY_ASSERT_EMPTY
-                    && !f.has_handlers
-            }),
+        P::Join3 => join3_pure_total(module, idx, inputs),
         P::SeqSort => inputs.get(2).is_none_or(|&kf| {
             lambda_body_of(module, idx, kf)
                 .and_then(|b| region_pure.get(b.index()).copied())
@@ -295,25 +301,36 @@ fn prim_pure_total_with_table(
         | P::StoreOp
         | P::StrFromBytes
         | P::CastToInt => false,
-        P::KeypathShow
-        | P::KeypathOrigin
-        | P::KeypathOriginShow
-        | P::KeypathShard
-        | P::StrLen
-        | P::StrByteLen
-        | P::StrBytes
-        | P::StrSlice
-        | P::StrCodepoints
-        | P::StrSplit
-        | P::StrLower
-        | P::StrUpper
-        | P::StrTrim
-        | P::CastToF64
-        | P::CastToF32
-        | P::CastToStr
-        | P::CastF32ToStr
-        | P::TargetHasIntrinsic(_) => true,
     }
+}
+
+fn remap_pure_total(
+    module: &ZirModule,
+    idx: &ReplayIndex,
+    nid: NodeId,
+    inputs: &[ValueId],
+    region_pure: &[bool],
+) -> bool {
+    idx.remap_of(module, nid)
+        .is_some_and(|info| !info.may_collide)
+        && inputs.iter().skip(1).all(|&f| {
+            lambda_body_of(module, idx, f)
+                .and_then(|b| region_pure.get(b.index()).copied())
+                .unwrap_or(false)
+        })
+}
+
+fn join3_pure_total(module: &ZirModule, idx: &ReplayIndex, inputs: &[ValueId]) -> bool {
+    inputs
+        .get(2)
+        .and_then(|&fv| const_i64(module, idx, fv))
+        .is_some_and(|raw| {
+            let f = decode_join3_flags(raw);
+            f.lp != POLICY_ASSERT_EMPTY
+                && f.bp != POLICY_ASSERT_EMPTY
+                && f.rp != POLICY_ASSERT_EMPTY
+                && !f.has_handlers
+        })
 }
 
 /// Checks `region_cannot_fail` in `O(|results|)` via memoized `region_pure_total`.

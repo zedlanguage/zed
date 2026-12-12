@@ -453,24 +453,46 @@ fn domain_fact_bounds_and_div_by_zero_binding_and_rejections() -> TestRes {
             sp(),
         )?;
         let (bad_div, _) = b.emit_prim(rid, PrimOp::Div, &[ps[0], z_forged], f_int(), sp())?;
-        let (neg_mod, out) = b.emit_prim(rid, PrimOp::Mod, &[ps[0], ps[1]], f_int(), sp())?;
+        let (neg_div, out) = b.emit_prim(rid, PrimOp::Div, &[ps[0], ps[1]], f_int(), sp())?;
+        let (neg_mod, _) = b.emit_prim(rid, PrimOp::Mod, &[ps[0], ps[1]], f_int(), sp())?;
         let (_, arr1) = b.emit_prim(rid, PrimOp::ArrayMake, &[ps[0]], f_arr_int(), sp())?;
         let (_, alen) = b.emit_prim(rid, PrimOp::ArrayLen, &[arr1], f_int(), sp())?;
         let (len_div, _) = b.emit_prim(rid, PrimOp::Div, &[ps[0], alen], f_int(), sp())?;
+        let (len_mod, _) = b.emit_prim(rid, PrimOp::Mod, &[ps[0], alen], f_int(), sp())?;
         b.set_region_results(rid, &[out])?;
         let m = b.finish();
 
         verify_df_step(
             &m,
             &interner,
-            vec![neg_mod.0],
+            vec![neg_div.0],
             DomainFactKind::DivByZeroCheck,
             nonzero_witness(-2),
         )?;
+        assert!(matches!(
+            verify_df_step(
+                &m,
+                &interner,
+                vec![neg_mod.0],
+                DomainFactKind::DivByZeroCheck,
+                nonzero_witness(-2),
+            ),
+            Err(CombinedReplayError::DomainFactBindingMismatch {
+                kind: DomainFactKind::DivByZeroCheck,
+                ..
+            })
+        ));
         verify_df_step(
             &m,
             &interner,
             vec![len_div.0],
+            DomainFactKind::DivByZeroCheck,
+            nonzero_witness(1),
+        )?;
+        verify_df_step(
+            &m,
+            &interner,
+            vec![len_mod.0],
             DomainFactKind::DivByZeroCheck,
             nonzero_witness(1),
         )?;

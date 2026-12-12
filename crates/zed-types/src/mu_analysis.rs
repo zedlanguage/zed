@@ -304,6 +304,7 @@ pub fn is_fold_eligible(arena: &TypeArena, ty: TypeId) -> bool {
 
 fn is_fold_eligible_from_stack(arena: &TypeArena, mut stack: Vec<(TypeId, u32)>) -> bool {
     let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
+    let mut bound_memo: FastHashMap<(TypeId, u32), bool> = FastHashMap::default();
     while let Some((id, depth)) = stack.pop() {
         if arena.mu_free_depth(id) == 0 || !visited.insert((id, depth)) {
             continue;
@@ -333,16 +334,18 @@ fn is_fold_eligible_from_stack(arena: &TypeArena, mut stack: Vec<(TypeId, u32)>)
                 val,
                 finite,
             } => {
-                let bad_key = reaches_bound_var(arena, *guarantee, depth)
-                    || reaches_bound_var(arena, *permission, depth);
+                let bad_key = reaches_bound_var_memo(arena, *guarantee, depth, &mut bound_memo)
+                    || reaches_bound_var_memo(arena, *permission, depth, &mut bound_memo);
                 let enumerable = *finite || is_finite_type(arena, *permission);
-                if bad_key || (!enumerable && reaches_bound_var(arena, *val, depth)) {
+                if bad_key
+                    || (!enumerable && reaches_bound_var_memo(arena, *val, depth, &mut bound_memo))
+                {
                     return false;
                 }
                 stack.push((*val, depth));
             }
             _ => {
-                if reaches_bound_var(arena, id, depth) {
+                if reaches_bound_var_memo(arena, id, depth, &mut bound_memo) {
                     return false;
                 }
             }
@@ -351,21 +354,73 @@ fn is_fold_eligible_from_stack(arena: &TypeArena, mut stack: Vec<(TypeId, u32)>)
     true
 }
 
-fn reaches_bound_var(arena: &TypeArena, root: TypeId, max_depth: u32) -> bool {
-    let mut stack = vec![(root, max_depth)];
-    let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
-    while let Some((id, d)) = stack.pop() {
-        if arena.mu_free_depth(id) == 0 || !visited.insert((id, d)) {
-            continue;
-        }
-        let Some(node) = arena.get(id) else {
-            continue;
-        };
-        match node {
-            TypeNode::MuVar(idx) if *idx <= d => return true,
-            TypeNode::Mu { body, .. } => stack.push((*body, d.saturating_add(1))),
-            _ => push_all_children(node, d, &mut stack),
+fn reaches_bound_var_memo(
+    arena: &TypeArena,
+    root: TypeId,
+    max_depth: u32,
+    memo: &mut FastHashMap<(TypeId, u32), bool>,
+) -> bool {
+    let free = arena.mu_free_depth(root);
+    if free == 0 {
+        return false;
+    }
+    if free <= max_depth.saturating_add(1) {
+        return true;
+    }
+    if let Some(&cached) = memo.get(&(root, max_depth)) {
+        return cached;
+    }
+    enum Step {
+        Enter(TypeId, u32),
+        Finish(TypeId, u32, usize),
+    }
+    let mut work = vec![Step::Enter(root, max_depth)];
+    let mut vals: Vec<bool> = Vec::new();
+    let mut child_buf: Vec<(TypeId, u32)> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Finish(id, d, count) => {
+                let start = vals.len().saturating_sub(count);
+                let hit = vals.drain(start..).any(|b| b);
+                memo.insert((id, d), hit);
+                vals.push(hit);
+            }
+            Step::Enter(id, d) => {
+                let fd = arena.mu_free_depth(id);
+                if fd == 0 {
+                    vals.push(false);
+                    continue;
+                }
+                if fd <= d.saturating_add(1) {
+                    vals.push(true);
+                    continue;
+                }
+                if let Some(&cached) = memo.get(&(id, d)) {
+                    vals.push(cached);
+                    continue;
+                }
+                match arena.get(id) {
+                    None => vals.push(false),
+                    Some(TypeNode::MuVar(idx)) => {
+                        let hit = *idx <= d;
+                        memo.insert((id, d), hit);
+                        vals.push(hit);
+                    }
+                    Some(TypeNode::Mu { body, .. }) => {
+                        work.push(Step::Finish(id, d, 1));
+                        work.push(Step::Enter(*body, d.saturating_add(1)));
+                    }
+                    Some(node) => {
+                        child_buf.clear();
+                        push_all_children(node, d, &mut child_buf);
+                        work.push(Step::Finish(id, d, child_buf.len()));
+                        for (cid, cd) in child_buf.drain(..).rev() {
+                            work.push(Step::Enter(cid, cd));
+                        }
+                    }
+                }
+            }
         }
     }
-    false
+    vals.pop().unwrap_or(false)
 }

@@ -258,8 +258,8 @@ impl FactWaveCache {
             idx_map.insert(id, i);
         }
         let mut gb = DiGraphBuilder::with_nodes(ids.len());
-        for (&caller, adj) in &self.callees {
-            if let Some(&ci) = idx_map.get(&caller) {
+        for (ci, &caller) in ids.iter().enumerate() {
+            if let Some(adj) = self.callees.get(&caller) {
                 for &callee in adj {
                     if let Some(&ti) = idx_map.get(&callee) {
                         gb.add_edge(NodeId(ti as u32), NodeId(ci as u32));
@@ -294,8 +294,8 @@ impl FactWaveCache {
         }
         let mut edge_set = FastHashSet::default();
         let mut edges = Vec::new();
-        for (&caller, adj) in &self.callees {
-            if let Some(&ci) = idx_map.get(&caller) {
+        for (ci, &caller) in ids.iter().enumerate() {
+            if let Some(adj) = self.callees.get(&caller) {
                 let dst = member_to_scc[ci];
                 for &callee in adj {
                     if let Some(&ti) = idx_map.get(&callee) {

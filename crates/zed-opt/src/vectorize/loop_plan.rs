@@ -102,6 +102,36 @@ fn check_vals_for_region(
     }
 }
 
+const fn is_unsupported_vec_prim(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::Div
+            | PrimOp::Mod
+            | PrimOp::StoreOp
+            | PrimOp::RtCompile
+            | PrimOp::CodecApply
+            | PrimOp::DbspApply
+            | PrimOp::GrammarParse
+            | PrimOp::GrammarSerialize
+            | PrimOp::GrammarParseRecover
+            | PrimOp::BoxAllocZeroed
+            | PrimOp::WriteHoleSlot
+            | PrimOp::Reindex
+            | PrimOp::Group
+            | PrimOp::Discard
+            | PrimOp::Classes
+            | PrimOp::SeqSort
+            | PrimOp::SeqSliceByKey
+            | PrimOp::SeqChunkBy
+            | PrimOp::PrefixScan
+            | PrimOp::Join3
+            | PrimOp::JoinDiff
+            | PrimOp::JoinNWay
+            | PrimOp::ParFold
+            | PrimOp::CollPatch
+    )
+}
+
 fn summarize_region_local(
     module: &ZirModule,
     rid: RegionId,
@@ -126,17 +156,7 @@ fn summarize_region_local(
                         | PrimOp::BitOr
                         | PrimOp::BitXor,
                     ) => sum.arith_ops += 1,
-                    NodeKind::Prim(
-                        PrimOp::Div
-                        | PrimOp::Mod
-                        | PrimOp::StoreOp
-                        | PrimOp::RtCompile
-                        | PrimOp::CodecApply
-                        | PrimOp::DbspApply
-                        | PrimOp::GrammarParse
-                        | PrimOp::GrammarSerialize
-                        | PrimOp::GrammarParseRecover,
-                    ) => {
+                    NodeKind::Prim(op) if is_unsupported_vec_prim(op) => {
                         sum.has_unsupported_ctrl = true;
                     }
                     NodeKind::PortCall { .. } => {
@@ -148,9 +168,7 @@ fn summarize_region_local(
                     | NodeKind::Lambda { .. }
                     | NodeKind::ParBool { .. }
                     | NodeKind::ParFork { .. }
-                    | NodeKind::DagSchedule { .. } => {
-                        sum.has_unsupported_ctrl = true;
-                    }
+                    | NodeKind::DagSchedule { .. } => sum.has_unsupported_ctrl = true,
                     NodeKind::Const(_)
                     | NodeKind::Prim(_)
                     | NodeKind::Gamma { .. }
@@ -464,7 +482,7 @@ pub fn plan_module_loop_vectorization(
     let plan_digest = compute_loop_plan_digest(
         target,
         elem,
-        is_cryptosafe,
+        eff_crypto,
         &ddg.report_digest,
         &vectorized_loops,
         &rejected_loops,
@@ -472,7 +490,7 @@ pub fn plan_module_loop_vectorization(
     Ok(LoopVecPlan {
         target,
         elem,
-        is_cryptosafe,
+        is_cryptosafe: eff_crypto,
         ddg_report_digest: ddg.report_digest,
         vectorized_loops,
         rejected_loops,

@@ -89,27 +89,29 @@ pub(crate) fn project_func_level_seeds(
         pinned_ports: before_seeds.pinned_ports.clone(),
         ..BtaSeeds::default()
     };
+    let mut before_to_after: FastHashMap<FuncId, FuncId> = FastHashMap::default();
     for (bf, fdef) in before.funcs.iter_enumerated() {
         if let Some(&af) = interner
             .resolve(fdef.name)
             .and_then(|n| after_by_name.get(n))
         {
+            before_to_after.insert(bf, af);
             if before_seeds.cryptosafe_funcs.contains(&bf) {
                 mapped.cryptosafe_funcs.insert(af);
             }
             if before_seeds.impure_funcs.contains(&bf) {
                 mapped.impure_funcs.insert(af);
             }
-            for &(sf, slot) in &before_seeds.secret_params {
-                if sf == bf {
-                    mapped.secret_params.insert((af, slot));
-                }
-            }
-            for &(uf, slot) in &before_seeds.untrusted_params {
-                if uf == bf {
-                    mapped.untrusted_params.insert((af, slot));
-                }
-            }
+        }
+    }
+    for &(sf, slot) in &before_seeds.secret_params {
+        if let Some(&af) = before_to_after.get(&sf) {
+            mapped.secret_params.insert((af, slot));
+        }
+    }
+    for &(uf, slot) in &before_seeds.untrusted_params {
+        if let Some(&af) = before_to_after.get(&uf) {
+            mapped.untrusted_params.insert((af, slot));
         }
     }
     mapped

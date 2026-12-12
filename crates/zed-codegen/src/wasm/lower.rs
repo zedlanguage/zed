@@ -20,15 +20,26 @@ pub(super) struct Function<'a> {
     pub atoms: AtomTable,
     root: RegionId,
     tail: FuncTailPlan,
-    depth: usize,
+    pub(super) depth: usize,
+    pub(super) err: Option<&'static str>,
 }
 
 pub(super) type Result<T = ()> = std::result::Result<T, Error>;
 
-// plan_module_rc validates all operand, result and region spans before emission.
-pub(super) fn pool<T>(values: &[T], span: zed_zir::IdSpan) -> &[T] {
+pub(super) fn pool<T>(values: &[T], span: zed_zir::IdSpan) -> Result<&[T]> {
     let start = span.start as usize;
-    &values[start..start + span.len()]
+    let end = start
+        .checked_add(span.len())
+        .ok_or(Error::Invalid("pool span overflow"))?;
+    values
+        .get(start..end)
+        .ok_or(Error::Invalid("pool span out of bounds"))
+}
+
+pub(super) fn get_region(zir: &ZirModule, rid: RegionId) -> Result<&zed_zir::Region> {
+    zir.regions
+        .get(rid)
+        .ok_or(Error::Invalid("region id out of bounds"))
 }
 
 pub(super) fn emit_func(
@@ -51,8 +62,9 @@ pub(super) fn emit_func(
         root,
         tail,
         depth: 0,
+        err: None,
     };
-    let reg = &zir.regions.as_slice()[root.0 as usize];
+    let reg = get_region(zir, root)?;
     let mut head = format!("(func $zir{}", id.0);
     for p in &reg.params {
         let _ = write!(head, " (param ${p} i64)");
@@ -64,6 +76,7 @@ pub(super) fn emit_func(
         super::simd::dispatch(&mut f.code, kernel, zir, reg)?;
     }
     f.region(root)?;
+    f.check_err()?;
     f.gets(&reg.results);
     head.push_str(&f.locals);
     if f.tail.has_self_tail() {
@@ -77,7 +90,7 @@ pub(super) fn emit_func(
     Ok(head)
 }
 
-impl Function<'_> {
+impl<'a> Function<'a> {
     pub fn ins(&mut self, ins: &str) {
         self.code.push_str(ins);
         self.code.push('\n');
@@ -93,27 +106,104 @@ impl Function<'_> {
             self.get(v);
         }
     }
+    pub fn latch_err(&mut self, msg: &'static str) {
+        if self.err.is_none() {
+            self.err = Some(msg);
+        }
+    }
+    pub fn pool_slice<'b, T>(&mut self, values: &'b [T], span: zed_zir::IdSpan) -> &'b [T] {
+        let s = span.start as usize;
+        s.checked_add(span.len())
+            .and_then(|e| values.get(s..e))
+            .unwrap_or_else(|| {
+                self.latch_err("pool span out of bounds");
+                &[]
+            })
+    }
+    pub fn region_io(&mut self, rid: RegionId) -> (&'a [ValueId], &'a [ValueId]) {
+        self.zir.regions.get(rid).map_or_else(
+            || {
+                self.latch_err("region id out of bounds");
+                (&[][..], &[][..])
+            },
+            |r| (r.params.as_slice(), r.results.as_slice()),
+        )
+    }
+    pub fn slice_from<'b>(
+        &mut self,
+        vs: &'b [ValueId],
+        skip: usize,
+        msg: &'static str,
+    ) -> &'b [ValueId] {
+        vs.get(skip..).unwrap_or_else(|| {
+            self.latch_err(msg);
+            &[]
+        })
+    }
+    pub fn split_first_reg<'b>(
+        &mut self,
+        rs: &'b [RegionId],
+        msg: &'static str,
+    ) -> (RegionId, &'b [RegionId]) {
+        rs.split_first().map_or_else(
+            || {
+                self.latch_err(msg);
+                (RegionId(u32::MAX), &[][..])
+            },
+            |(&f, r)| (f, r),
+        )
+    }
+    pub fn first_val(&mut self, vs: &[ValueId], msg: &'static str) -> ValueId {
+        vs.first().copied().unwrap_or_else(|| {
+            self.latch_err(msg);
+            ValueId(0)
+        })
+    }
+    pub fn split_first_val<'b>(
+        &mut self,
+        vs: &'b [ValueId],
+        msg: &'static str,
+    ) -> (ValueId, &'b [ValueId]) {
+        vs.split_first().map_or_else(
+            || {
+                self.latch_err(msg);
+                (ValueId(0), &[][..])
+            },
+            |(&f, r)| (f, r),
+        )
+    }
+    pub fn check_err(&self) -> Result {
+        if let Some(msg) = self.err {
+            Err(Error::Invalid(msg))
+        } else {
+            Ok(())
+        }
+    }
     pub fn assign(&mut self, dest: &[ValueId], src: &[ValueId]) {
-        // ZIR validates structural region arities before scheduling the nodes.
-        assert_eq!(dest.len(), src.len(), "invalid compiler-generated transfer");
+        if dest.len() != src.len() {
+            self.latch_err("region transfer arity mismatch");
+            return;
+        }
         self.gets(src);
         for &v in dest.iter().rev() {
             self.set(v);
         }
     }
     pub fn bind_region(&mut self, rid: RegionId, args: &[ValueId], out: &[ValueId]) -> Result {
-        self.assign(&self.zir.regions.as_slice()[rid.0 as usize].params, args);
+        let reg = get_region(self.zir, rid)?;
+        self.assign(&reg.params, args);
         self.region(rid)?;
-        self.assign(out, &self.zir.regions.as_slice()[rid.0 as usize].results);
-        Ok(())
+        self.assign(out, &reg.results);
+        self.check_err()
     }
     pub fn region(&mut self, rid: RegionId) -> Result {
+        self.check_err()?;
         self.depth += 1;
         if self.depth > 192 {
             return Err(Error::Invalid("region nesting exceeds Wasm lowering limit"));
         }
         if rid != self.root {
-            self.declare(&self.zir.regions.as_slice()[rid.0 as usize].params);
+            self.declare(&get_region(self.zir, rid)?.params);
         }
         let order = &self
             .plan
@@ -124,38 +214,51 @@ impl Function<'_> {
             self.node(rid, id)?;
         }
         self.depth -= 1;
-        Ok(())
+        self.check_err()
     }
     fn declare(&mut self, vs: &[ValueId]) {
         for v in vs {
             let _ = write!(self.locals, " (local ${v} i64)");
         }
     }
-    fn node(&mut self, rid: RegionId, id: NodeId) -> Result {
+    pub(super) fn node(&mut self, rid: RegionId, id: NodeId) -> Result {
         let z = self.zir;
-        let node = &z.nodes.as_slice()[id.0 as usize];
-        let a = pool(&z.value_pool, node.inputs);
-        let out = pool(&z.value_pool, node.outputs);
+        let node = z
+            .nodes
+            .get(id)
+            .ok_or(Error::Invalid("node id out of bounds"))?;
+        let a = pool(&z.value_pool, node.inputs)?;
+        let out = pool(&z.value_pool, node.outputs)?;
         self.declare(out);
         match node.kind {
-            NodeKind::Const(c) => self.constant(&z.consts.as_slice()[c.0 as usize])?,
+            NodeKind::Const(c) => {
+                let cv = z
+                    .const_val(c)
+                    .ok_or(Error::Invalid("const id out of bounds"))?;
+                self.constant(cv)?;
+            }
             NodeKind::LoadParam { index } => {
-                self.get(z.regions.as_slice()[rid.0 as usize].params[index as usize])
+                let param = *get_region(z, rid)?
+                    .params
+                    .get(index as usize)
+                    .ok_or(Error::Invalid("load param index out of bounds"))?;
+                self.get(param);
             }
             NodeKind::Return => return Ok(()),
             NodeKind::Apply {
                 target: ApplyTarget::Direct(fid),
             } => {
                 if self.tail.is_self_tail_apply(id) {
-                    self.assign(&z.regions.as_slice()[self.root.0 as usize].params, a);
+                    self.assign(&get_region(z, self.root)?.params, a);
                     self.ins("br $tail");
-                    return Ok(());
+                    return self.check_err();
                 }
                 self.gets(a);
                 let _ = writeln!(self.code, "call $zir{}", fid.0);
             }
             NodeKind::Prim(p) => {
-                self.prim(id, p, a, out[0])?;
+                let out0 = *out.first().ok_or(Error::Invalid("prim missing output"))?;
+                self.prim(id, p, a, out0)?;
             }
             NodeKind::PortCall { port, .. } => {
                 let fd = if port.0 == self.atoms.stderr_port {
@@ -163,8 +266,11 @@ impl Function<'_> {
                 } else {
                     1
                 };
+                let payload = *a
+                    .get(1)
+                    .ok_or(Error::Invalid("port call missing payload"))?;
                 let _ = writeln!(self.code, "i32.const {fd}");
-                self.get(a[1]);
+                self.get(payload);
                 self.ins("call $write_str i64.const 4");
             }
             kind => return self.control(id, kind, a, out),
@@ -205,6 +311,28 @@ impl Function<'_> {
             .extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         self.data.extend_from_slice(bytes);
         self.word((offset as u64 + 64) | tag);
+    }
+    #[cfg(test)]
+    pub(super) fn new_for_test<'b>(
+        zir: &'b ZirModule,
+        plan: &'b ModuleRcPlan,
+        atoms: AtomTable,
+        root: RegionId,
+        data: &'b mut Vec<u8>,
+        depth: usize,
+    ) -> Function<'b> {
+        Function {
+            zir,
+            plan,
+            code: String::new(),
+            locals: String::new(),
+            data,
+            atoms,
+            root,
+            tail: FuncTailPlan::default(),
+            depth,
+            err: None,
+        }
     }
     pub fn word(&mut self, n: u64) {
         let _ = writeln!(self.code, "i64.const {n}");

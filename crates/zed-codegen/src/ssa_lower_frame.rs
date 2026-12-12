@@ -154,7 +154,7 @@ pub(crate) fn declare_fueled_rest_workers<M: Module>(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FuncFrameSlots {
     slot_by_node: FastHashMap<NodeId, (StackSlot, usize)>,
-    slots_by_scope: FastHashMap<RegionId, Vec<(StackSlot, usize)>>,
+    slots_by_scope: std::collections::BTreeMap<RegionId, Vec<(StackSlot, usize)>>,
 }
 
 impl FuncFrameSlots {

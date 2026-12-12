@@ -5,8 +5,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::path::Path;
 
 use crate::ffi_handle::{
@@ -41,9 +41,9 @@ struct TrackedHandleMeta {
 pub struct FfiRuntimeState {
     /// Generational FFI handle registry (`design/05-06 §§3-5`).
     pub handles: FfiHandleRegistry,
-    ptr_handles: HashMap<u64, TrackedHandleMeta>,
-    dl_libs: HashMap<String, DynLibHandle>,
-    workers: HashMap<String, IsolatedWorker>,
+    ptr_handles: BTreeMap<u64, TrackedHandleMeta>,
+    dl_libs: BTreeMap<String, DynLibHandle>,
+    workers: BTreeMap<String, IsolatedWorker>,
 }
 
 impl Default for FfiRuntimeState {
@@ -58,9 +58,9 @@ impl FfiRuntimeState {
     pub fn new() -> Self {
         Self {
             handles: FfiHandleRegistry::new(),
-            ptr_handles: HashMap::new(),
-            dl_libs: HashMap::new(),
-            workers: HashMap::new(),
+            ptr_handles: BTreeMap::new(),
+            dl_libs: BTreeMap::new(),
+            workers: BTreeMap::new(),
         }
     }
 
@@ -98,9 +98,8 @@ impl FfiRuntimeState {
 
 impl Drop for FfiRuntimeState {
     fn drop(&mut self) {
-        let remaining: Vec<(u64, TrackedHandleMeta)> = self.ptr_handles.drain().collect();
-        let mut by_id: HashMap<HandleId, (u64, String, Option<String>)> =
-            HashMap::with_capacity(remaining.len());
+        let remaining = std::mem::take(&mut self.ptr_handles);
+        let mut by_id: BTreeMap<HandleId, (u64, String, Option<String>)> = BTreeMap::new();
         for (raw_ptr, meta) in remaining {
             by_id.insert(meta.id, (raw_ptr, meta.library, meta.release_symbol));
         }
@@ -116,7 +115,7 @@ impl Drop for FfiRuntimeState {
                 0
             });
         }
-        for (_, mut worker) in self.workers.drain() {
+        for (_, mut worker) in std::mem::take(&mut self.workers) {
             let _ = worker.shutdown();
         }
         self.dl_libs.clear();
@@ -239,7 +238,7 @@ pub fn run_ffi_isolate_child_worker() -> i32 {
     if std::fs::symlink_metadata("/proc/self/fd").is_ok() && !(fd3_ok && fd4_ok) {
         return 1;
     }
-    let mut libs: HashMap<String, DynLibHandle> = HashMap::new();
+    let mut libs: BTreeMap<String, DynLibHandle> = BTreeMap::new();
     let res = run_child_worker_ipc_fds(MAX_ISOLATE_PAYLOAD_BYTES, |_opcode, _handles, payload| {
         dispatch_child_ffi_request(&mut libs, payload)
     });
@@ -249,14 +248,14 @@ pub fn run_ffi_isolate_child_worker() -> i32 {
 /// Dispatches framed child-worker FFI payloads over a shared library cache.
 #[doc(hidden)]
 pub fn dispatch_ffi_isolate_payload(payload: &[u8]) -> WorkerDispatchResult {
-    let mut libs = HashMap::new();
+    let mut libs = BTreeMap::new();
     dispatch_child_ffi_request(&mut libs, payload)
 }
 
 /// Dispatches multiple child-worker FFI payloads reusing one `dlopen` cache.
 #[doc(hidden)]
 pub fn dispatch_ffi_isolate_batch(payloads: &[&[u8]]) -> Vec<WorkerDispatchResult> {
-    let mut libs = HashMap::new();
+    let mut libs = BTreeMap::new();
     payloads
         .iter()
         .map(|p| dispatch_child_ffi_request(&mut libs, p))
@@ -264,7 +263,7 @@ pub fn dispatch_ffi_isolate_batch(payloads: &[&[u8]]) -> Vec<WorkerDispatchResul
 }
 
 fn dispatch_child_ffi_request(
-    libs: &mut HashMap<String, DynLibHandle>,
+    libs: &mut BTreeMap<String, DynLibHandle>,
     payload: &[u8],
 ) -> WorkerDispatchResult {
     if payload.len() < 4 {

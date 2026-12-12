@@ -145,7 +145,7 @@ pub(super) fn lower_gpu_with_stride(
     }
     s.push_str("FN W z_join(W a,W i,W b){return a.x==4?a:b.x==4?b:z_store(a,i,b);}\n");
     s.push_str(include_str!("gpu/array.inc"));
-    s.push_str(&schedule::device(&p));
+    s.push_str(&schedule::device(&p)?);
     if target == GpuTarget::Cuda {
         s.push_str(&runtime::host(z, names, debug));
         s.push_str(include_str!("gpu/launch.inc"));

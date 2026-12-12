@@ -278,6 +278,9 @@ pub(crate) fn is_divisor_chain(congs: &[Congruence]) -> bool {
     let mut mods: Vec<&Int> = congs.iter().map(|c| &c.modulus).collect();
     mods.sort();
     mods.dedup();
+    if mods.first().is_some_and(|m| m.is_zero()) {
+        return false;
+    }
     mods.windows(2)
         .all(|w| w[1].rem_positive(w[0]).is_ok_and(|r| r.is_zero()))
 }

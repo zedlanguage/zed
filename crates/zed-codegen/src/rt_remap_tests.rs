@@ -963,6 +963,26 @@ fn blelloch_parallel_scan_exercises_multi_worker_stealing_and_zero_leaks() -> Te
             .is_none()
         );
 
+        // Direct `zed_jit_reindex_nested_owned` rejects null-fn_ptr 5-arg closure cleanly.
+        let m4_l3 = ctx.heap.alloc_pmap(&[(Word::int(4), Word::int(10))])?;
+        let m4_l2 = ctx.heap.alloc_pmap(&[(Word::int(3), m4_l3)])?;
+        let m4_l1 = ctx.heap.alloc_pmap(&[(Word::int(2), m4_l2)])?;
+        let map4 = ctx.heap.alloc_pmap(&[(Word::int(1), m4_l1)])?;
+        let c_null5 = ctx.heap.alloc_closure(0, 5, &[])?;
+        let r_args = [map4, c_null5];
+        let r_bad = crate::rt_remap_nested::zed_jit_reindex_nested_owned(
+            &raw mut ctx,
+            &raw const at,
+            r_args.as_ptr(),
+            r_args.len(),
+            4,
+            2,
+        );
+        assert_eq!(r_bad, Word::atom(at.type_mismatch));
+        for w in [c_null5, map4, m4_l1, m4_l2, m4_l3] {
+            ctx.heap.dec_rc(w)?;
+        }
+
         assert_eq!(ctx.heap.live_objects(), 0);
     }
     Ok(())

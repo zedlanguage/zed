@@ -2,7 +2,7 @@
 //! lowering with [`crate::HeartbeatScheduler`] and [`crate::CancelGroup`]
 //! (`R7-02b/par-fork-plan`).
 
-use crate::abi::{ctx_mut, ctx_ref, slice_from_raw};
+use crate::abi::{ctx_mut, ctx_ref, slice_from_raw, slice_from_raw_mut};
 use crate::cancel_group::CancelToken;
 use crate::cancel_group_abi::{PAR_BOOL_CANCELLED_ATOM, ParBoolLaneFn};
 use crate::cancel_group_clone::{ClonedWord, materialize_word, snapshot_word};
@@ -34,17 +34,13 @@ pub unsafe extern "C" fn zed_rt_par_fork_all(
     env_len: usize,
     out_ptr: *mut Word,
 ) -> Word {
-    if lane_count > 0 {
-        if out_ptr.is_null() {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        }
-        // SAFETY: Caller guarantees `out_ptr` is writable for `lane_count` `Word`s;
-        // pre-filling with `Word::unit()` prevents uninitialized reads on any early error/cancel exit.
-        unsafe {
-            std::slice::from_raw_parts_mut(out_ptr, lane_count).fill(Word::unit());
-        }
-    }
-    // SAFETY: Caller guarantees valid C-ABI slices and writable `out_ptr`.
+    // SAFETY: Caller guarantees valid C-ABI slices and writable aligned `out_ptr`.
+    let Some(out_slice) = (unsafe { slice_from_raw_mut(out_ptr, lane_count) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    // Pre-filling with `Word::unit()` prevents uninitialized reads on any early error/cancel exit.
+    out_slice.fill(Word::unit());
+    // SAFETY: Caller guarantees valid aligned `lanes_ptr[..lane_count]` and `env_ptr[..env_len]`.
     let (Some(lanes), Some(env)) = (unsafe { slice_from_raw(lanes_ptr, lane_count) }, unsafe {
         slice_from_raw(env_ptr, env_len)
     }) else {
@@ -59,18 +55,17 @@ pub unsafe extern "C" fn zed_rt_par_fork_all(
         return Word::atom(PAR_BOOL_CANCELLED_ATOM);
     }
     if has_fuel || lane_count <= 1 {
-        // SAFETY: Exclusive `ctx`, valid `lanes`, `env`, and `out_ptr[..lane_count]`.
-        return unsafe { run_all_serial(ctx, lanes, env, out_ptr) };
+        let out_raw = if out_slice.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            out_slice.as_mut_ptr()
+        };
+        // SAFETY: Exclusive `ctx`, valid `lanes`, `env`, and `out_raw[..lane_count]`.
+        return unsafe { run_all_serial(ctx, lanes, env, out_raw) };
     }
     // SAFETY: `ctx` validated non-null and exclusively borrowed above.
     let Some(parent) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    let out_slice = if lane_count == 0 {
-        &mut [][..]
-    } else {
-        // SAFETY: `out_ptr` is non-null and writable for `lane_count` `Word`s.
-        unsafe { std::slice::from_raw_parts_mut(out_ptr, lane_count) }
     };
     run_all_parallel(parent, lanes, env, out_slice)
 }

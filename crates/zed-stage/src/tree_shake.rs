@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{AliasClass, FuncId, ModuleRcPlan, ZirModule, tree_shake_module, validate_module};
 
 use crate::StageError;
@@ -56,12 +56,15 @@ pub fn default_residual_roots(module: &ZirModule) -> Option<TreeShakeRoots> {
 /// entry or extra root exists.
 #[must_use]
 pub fn executable_entry_roots(module: &ZirModule, extra_roots: &[FuncId]) -> TreeShakeRoots {
-    let mut roots = Vec::with_capacity(extra_roots.len() + usize::from(module.entry.is_some()));
+    let cap = extra_roots.len() + usize::from(module.entry.is_some());
+    let mut roots = Vec::with_capacity(cap);
+    let mut seen = FastHashSet::with_capacity_and_hasher(cap, Default::default());
     if let Some(entry) = module.entry {
+        seen.insert(entry);
         roots.push(entry);
     }
     for &fid in extra_roots {
-        if !roots.contains(&fid) {
+        if seen.insert(fid) {
             roots.push(fid);
         }
     }
@@ -91,11 +94,11 @@ pub(crate) fn mix_roots_for_target(
         roots.push(entry);
     }
     for (fid, fdef) in module.funcs.iter_enumerated() {
-        if fdef.exported && !roots.contains(&fid) {
+        if fdef.exported && Some(fid) != module.entry {
             roots.push(fid);
         }
     }
-    if !roots.contains(&target) && target.index() < module.funcs.len() {
+    if target.index() < module.funcs.len() {
         roots.push(target);
     }
     (!roots.is_empty()).then_some(TreeShakeRoots::Explicit(roots))

@@ -265,7 +265,6 @@ fn prim_pure_total_with_table(
     region_pure: &[bool],
 ) -> bool {
     use PrimOp as P;
-    let inputs = module.node_inputs(nid).unwrap_or(&[]);
     match op {
         P::Add | P::Sub | P::Mul | P::Neg | P::Abs => true,
         P::Eq | P::Ne | P::Lt | P::Le | P::Gt | P::Ge => true,
@@ -280,10 +279,47 @@ fn prim_pure_total_with_table(
         P::SetUnion | P::SetInter | P::SetDiff | P::BytesLen | P::BytesConcat => true,
         P::RangeMake { .. } | P::RangeMakeOpen | P::RangeLen | P::RangeContains => true,
         P::SeqMake | P::SeqConcat | P::SeqOrderedValues => true,
-        P::Div | P::Mod => inputs
+        P::KeypathShow | P::KeypathOrigin | P::KeypathOriginShow | P::KeypathShard => true,
+        P::StrLen | P::StrByteLen | P::StrBytes | P::StrSlice | P::StrCodepoints => true,
+        P::StrSplit | P::StrLower | P::StrUpper | P::StrTrim => true,
+        P::CastToF64 | P::CastToF32 | P::CastToStr | P::CastF32ToStr => true,
+        P::TargetHasIntrinsic(_) => true,
+        P::Div
+        | P::Mod
+        | P::Reindex
+        | P::Group
+        | P::Discard
+        | P::Classes
+        | P::Join3
+        | P::SeqSort => prim_dynamic_pure_total(module, idx, nid, op, region_pure),
+        P::Pow | P::Shl | P::Shr | P::BytesMake | P::BytesGet | P::BytesSlice => false,
+        P::ArrayGet | P::ArrayPop | P::ArraySet | P::ArraySlice => false,
+        P::MapGet | P::MapInverse | P::RangeGet | P::RangeSlice => false,
+        P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary | P::ParFold => false,
+        P::PrefixScan | P::JoinDiff | P::JoinNWay | P::CollPatch => false,
+        P::BoxAllocZeroed | P::WriteHoleSlot | P::KeypathEntries => false,
+        P::StrFromCodepoint | P::StrCharAt | P::StrByteAt | P::StrFromBytes => false,
+        P::CodecApply | P::DbspApply | P::RtCompile | P::StoreOp | P::CastToInt => false,
+        P::GrammarParse | P::GrammarSerialize | P::GrammarParseRecover => false,
+    }
+}
+
+fn prim_dynamic_pure_total(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    nid: NodeId,
+    op: PrimOp,
+    region_pure: &[bool],
+) -> bool {
+    let inputs = module.node_inputs(nid).unwrap_or(&[]);
+    match op {
+        PrimOp::Div => inputs
             .get(1)
             .is_some_and(|&d| proved_nonzero_int(module, idx, d).is_some()),
-        P::Reindex | P::Group | P::Discard | P::Classes => {
+        PrimOp::Mod => inputs
+            .get(1)
+            .is_some_and(|&d| zed_verify::proved_positive_int_value(module, d)),
+        PrimOp::Reindex | PrimOp::Group | PrimOp::Discard | PrimOp::Classes => {
             idx.remap_of(module, nid)
                 .is_some_and(|info| !info.may_collide)
                 && inputs.iter().skip(1).all(|&f| {
@@ -292,7 +328,7 @@ fn prim_pure_total_with_table(
                         .unwrap_or(false)
                 })
         }
-        P::Join3 => inputs
+        PrimOp::Join3 => inputs
             .get(2)
             .and_then(|&fv| super::group_b2::const_i64(module, idx, fv))
             .is_some_and(|raw| {
@@ -302,47 +338,12 @@ fn prim_pure_total_with_table(
                     && f.rp != POLICY_ASSERT_EMPTY
                     && !f.has_handlers
             }),
-        P::SeqSort => inputs.get(2).is_none_or(|&kf| {
+        PrimOp::SeqSort => inputs.get(2).is_none_or(|&kf| {
             lambda_body_of(module, idx, kf)
                 .and_then(|b| region_pure.get(b.index()).copied())
                 .unwrap_or(false)
         }),
-        P::Pow | P::Shl | P::Shr | P::BytesMake | P::BytesGet | P::BytesSlice => false,
-        P::ArrayGet | P::ArrayPop | P::ArraySet | P::ArraySlice => false,
-        P::MapGet | P::MapInverse | P::RangeGet | P::RangeSlice => false,
-        P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary | P::ParFold => false,
-        P::PrefixScan | P::JoinDiff | P::JoinNWay | P::CollPatch => false,
-        P::BoxAllocZeroed | P::WriteHoleSlot | P::KeypathEntries => false,
-        P::StrFromCodepoint
-        | P::StrCharAt
-        | P::StrByteAt
-        | P::CodecApply
-        | P::DbspApply
-        | P::RtCompile
-        | P::GrammarParse
-        | P::GrammarSerialize
-        | P::GrammarParseRecover
-        | P::StoreOp
-        | P::StrFromBytes
-        | P::CastToInt => false,
-        P::KeypathShow
-        | P::KeypathOrigin
-        | P::KeypathOriginShow
-        | P::KeypathShard
-        | P::StrLen
-        | P::StrByteLen
-        | P::StrBytes
-        | P::StrSlice
-        | P::StrCodepoints
-        | P::StrSplit
-        | P::StrLower
-        | P::StrUpper
-        | P::StrTrim
-        | P::CastToF64
-        | P::CastToF32
-        | P::CastToStr
-        | P::CastF32ToStr
-        | P::TargetHasIntrinsic(_) => true,
+        _ => false,
     }
 }
 
@@ -426,10 +427,6 @@ fn prim_plain_fuse_safe(
         });
     }
     node_pure_total_with_table(module, idx, nid, region_pure)
-        || (matches!(op, PrimOp::Div | PrimOp::Mod)
-            && inputs
-                .get(1)
-                .is_some_and(|&rhs| proved_nonzero_int(module, idx, rhs).is_some()))
 }
 
 fn outputs_pure(module: &ZirModule, nid: NodeId) -> bool {

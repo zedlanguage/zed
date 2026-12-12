@@ -162,12 +162,13 @@ fn residual_progression_covered(
             coarser_spans.push(entry.span.clone());
         }
     }
-    let sub_spans = if coarser_spans.is_empty() {
-        vec![base_span]
+    let (sub_spans, need_requery) = if coarser_spans.is_empty() {
+        (vec![base_span], false)
     } else {
         merge_int_spans(&mut coarser_spans);
-        subtract_spans(&base_span, &coarser_spans)
+        (subtract_spans(&base_span, &coarser_spans), true)
     };
+    let mut sub_hits = Vec::new();
     for sub_sp in sub_spans {
         let red = DomainProduct::reduce(sub_sp.to_interval(), cong.clone());
         if red.interval.is_empty() {
@@ -179,7 +180,21 @@ fn residual_progression_covered(
             }
             continue;
         }
-        if !check_strict_residual(&red.interval, &red.congruence, neg_finite, neg_index, hits)? {
+        let active_hits: &[usize] = if need_requery {
+            neg_index
+                .bounded_tree
+                .query_overlapping(&sub_sp, &mut sub_hits);
+            &sub_hits
+        } else {
+            hits
+        };
+        if !check_strict_residual(
+            &red.interval,
+            &red.congruence,
+            neg_finite,
+            neg_index,
+            active_hits,
+        )? {
             return Ok(false);
         }
     }
@@ -435,10 +450,14 @@ fn divisor_chain_residual_covered(
         .filter(|x| {
             base.contains(x)
                 && !mods.iter().any(|m| {
-                    x.rem_positive(m)
-                        .ok()
-                        .and_then(|r| by_mod.get(m).map(|s| s.contains(&r)))
-                        .unwrap_or(false)
+                    if m.is_zero() {
+                        by_mod.get(m).is_some_and(|s| s.contains(x))
+                    } else {
+                        x.rem_positive(m)
+                            .ok()
+                            .and_then(|r| by_mod.get(m).map(|s| s.contains(&r)))
+                            .unwrap_or(false)
+                    }
                 })
         })
         .count() as u64;

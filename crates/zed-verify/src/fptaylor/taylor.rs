@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 use zed_num::Rat;
 
 use super::dyadic::Dyadic;
@@ -258,9 +260,9 @@ fn check_budget_against_report(
     Ok(())
 }
 
-/// Builds a deterministic worst-case input corner guided by adjoint signs.
+/// Builds a deterministic worst-case input corner guided by adjoint signs in `O(V + I log I)`.
 pub(crate) fn worst_case_corner(dag: &FpTaylorDag, adjoints: &[DyadicInterval]) -> WitnessPoint {
-    let mut inputs: Vec<(u32, Rat)> = Vec::new();
+    let mut by_index: BTreeMap<u32, Rat> = BTreeMap::new();
     for (idx, node) in dag.nodes.iter().enumerate() {
         if let FpOp::Input { index, domain } = &node.op {
             let pick = if adjoints.get(idx).is_some_and(|a| a.hi.abs() >= a.lo.abs()) {
@@ -268,15 +270,12 @@ pub(crate) fn worst_case_corner(dag: &FpTaylorDag, adjoints: &[DyadicInterval]) 
             } else {
                 domain.lo.clone()
             };
-            if let Some(slot) = inputs.iter_mut().find(|(i, _)| *i == *index) {
-                slot.1 = pick;
-            } else {
-                inputs.push((*index, pick));
-            }
+            by_index.insert(*index, pick);
         }
     }
-    inputs.sort_by_key(|(i, _)| *i);
-    WitnessPoint { inputs }
+    WitnessPoint {
+        inputs: by_index.into_iter().collect(),
+    }
 }
 
 fn validate_node_operands(id: u32, node: &FpNode) -> Result<(), FpTaylorError> {

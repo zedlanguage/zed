@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
@@ -175,9 +175,10 @@ fn check_monotone_emptiness_in_body(
 ) -> Result<(), MuError> {
     let mut stack = vec![(body, 0u32, false)];
     let mut visited: FastHashSet<(TypeId, u32, bool)> = FastHashSet::default();
+    let mut reach_memo: FastHashMap<(TypeId, u32), bool> = FastHashMap::default();
     let mut child_buf: Vec<(TypeId, u32)> = Vec::new();
     while let Some((id, depth, under_meet)) = stack.pop() {
-        if !reaches_group_var(arena, id, depth, group_len)
+        if !reaches_group_var_memo(arena, id, depth, group_len, &mut reach_memo)
             || !visited.insert((id, depth, under_meet))
         {
             continue;
@@ -187,14 +188,14 @@ fn check_monotone_emptiness_in_body(
         };
         match node {
             TypeNode::Neg(inner) => {
-                if reaches_group_var(arena, *inner, depth, group_len) {
+                if reaches_group_var_memo(arena, *inner, depth, group_len, &mut reach_memo) {
                     return Err(MuError::NonMonotoneEmptiness {
                         detail: "recursive variable appears under complement `!`".to_owned(),
                     });
                 }
             }
             TypeNode::Diff(lhs, rhs) => {
-                if reaches_group_var(arena, *rhs, depth, group_len) {
+                if reaches_group_var_memo(arena, *rhs, depth, group_len, &mut reach_memo) {
                     return Err(MuError::NonMonotoneEmptiness {
                         detail: "recursive variable appears on the right-hand side of `\\`"
                             .to_owned(),
@@ -208,11 +209,17 @@ fn check_monotone_emptiness_in_body(
                 }
             }
             TypeNode::Fn { params, ret } => {
-                check_fn_monotone(arena, params, *ret, depth, group_len, under_meet)?;
+                check_fn_monotone(
+                    arena,
+                    params,
+                    *ret,
+                    depth,
+                    group_len,
+                    under_meet,
+                    &mut reach_memo,
+                )?;
                 stack.push((*ret, depth, under_meet));
-                for &p in params.iter() {
-                    stack.push((p, depth, under_meet));
-                }
+                stack.extend(params.iter().map(|&p| (p, depth, under_meet)));
             }
             TypeNode::Morphism {
                 guarantee,
@@ -220,16 +227,13 @@ fn check_monotone_emptiness_in_body(
                 val,
                 finite,
             } => {
-                check_morphism_monotone(
-                    arena,
-                    (*guarantee, *permission, *val, *finite),
-                    depth,
-                    group_len,
-                    under_meet,
-                )?;
-                stack.push((*guarantee, depth, under_meet));
-                stack.push((*permission, depth, under_meet));
-                stack.push((*val, depth, under_meet));
+                let m = (*guarantee, *permission, *val, *finite);
+                check_morphism_monotone(arena, m, depth, group_len, under_meet, &mut reach_memo)?;
+                stack.extend([
+                    (*guarantee, depth, under_meet),
+                    (*permission, depth, under_meet),
+                    (*val, depth, under_meet),
+                ]);
             }
             TypeNode::Mu { body: inner, .. } => {
                 stack.push((*inner, depth.saturating_add(1), under_meet));
@@ -237,9 +241,7 @@ fn check_monotone_emptiness_in_body(
             _ => {
                 child_buf.clear();
                 push_all_children(node, depth, &mut child_buf);
-                for (cid, cdepth) in child_buf.drain(..) {
-                    stack.push((cid, cdepth, under_meet));
-                }
+                stack.extend(child_buf.drain(..).map(|(c, d)| (c, d, under_meet)));
             }
         }
     }
@@ -253,10 +255,11 @@ fn check_fn_monotone(
     depth: u32,
     group_len: u32,
     under_meet: bool,
+    reach_memo: &mut FastHashMap<(TypeId, u32), bool>,
 ) -> Result<(), MuError> {
     if !params
         .iter()
-        .any(|&p| reaches_group_var(arena, p, depth, group_len))
+        .any(|&p| reaches_group_var_memo(arena, p, depth, group_len, reach_memo))
     {
         return Ok(());
     }
@@ -267,7 +270,7 @@ fn check_fn_monotone(
                     .to_owned(),
         });
     }
-    check_codomain_inhabited_non_group(arena, ret, depth, group_len)
+    check_codomain_inhabited_non_group(arena, ret, depth, group_len, reach_memo)
 }
 
 fn check_morphism_monotone(
@@ -276,8 +279,9 @@ fn check_morphism_monotone(
     depth: u32,
     group_len: u32,
     under_meet: bool,
+    reach_memo: &mut FastHashMap<(TypeId, u32), bool>,
 ) -> Result<(), MuError> {
-    if !reaches_group_var(arena, guarantee, depth, group_len) {
+    if !reaches_group_var_memo(arena, guarantee, depth, group_len, reach_memo) {
         return Ok(());
     }
     if under_meet {
@@ -292,7 +296,7 @@ fn check_morphism_monotone(
             detail: "recursive variable appears in guaranteed domain of finite morphism".to_owned(),
         });
     }
-    check_codomain_inhabited_non_group(arena, val, depth, group_len)?;
+    check_codomain_inhabited_non_group(arena, val, depth, group_len, reach_memo)?;
     if permission != arena.any && guarantee != permission {
         return Err(MuError::NonMonotoneEmptiness {
             detail: "recursive variable in morphism guarantee without matching permission"
@@ -307,8 +311,9 @@ fn check_codomain_inhabited_non_group(
     cod: TypeId,
     depth: u32,
     group_len: u32,
+    reach_memo: &mut FastHashMap<(TypeId, u32), bool>,
 ) -> Result<(), MuError> {
-    if reaches_group_var(arena, cod, depth, group_len) {
+    if reaches_group_var_memo(arena, cod, depth, group_len, reach_memo) {
         return Err(MuError::NonMonotoneEmptiness {
             detail: "recursive variable appears in guaranteed domain of arrow/morphism whose codomain reaches the same recursive group"
                 .to_owned(),
@@ -337,30 +342,76 @@ fn check_codomain_inhabited_non_group(
 }
 
 /// Returns `true` iff `root` contains a free `MuVar(idx)` satisfying
-/// `depth <= idx < depth + group_len`.
-pub(crate) fn reaches_group_var(
+/// `depth <= idx < depth + group_len` in `O(1)` when `free_depth <= depth + group_len`
+/// and amortized `O(V + E)` via post-order memoization otherwise.
+fn reaches_group_var_memo(
     arena: &TypeArena,
     root: TypeId,
     depth: u32,
     group_len: u32,
+    memo: &mut FastHashMap<(TypeId, u32), bool>,
 ) -> bool {
-    if arena.mu_free_depth(root) <= depth {
+    let free = arena.mu_free_depth(root);
+    if free <= depth {
         return false;
     }
-    let mut stack = vec![(root, depth)];
-    let mut visited: FastHashSet<(TypeId, u32)> = FastHashSet::default();
-    while let Some((id, d)) = stack.pop() {
-        if arena.mu_free_depth(id) <= d || !visited.insert((id, d)) {
-            continue;
-        }
-        let Some(node) = arena.get(id) else {
-            continue;
-        };
-        match node {
-            TypeNode::MuVar(idx) if *idx >= d && (*idx - d) < group_len => return true,
-            TypeNode::Mu { body, .. } => stack.push((*body, d.saturating_add(1))),
-            _ => push_all_children(node, d, &mut stack),
+    if free <= depth.saturating_add(group_len) {
+        return true;
+    }
+    if let Some(&cached) = memo.get(&(root, depth)) {
+        return cached;
+    }
+    enum Step {
+        Enter(TypeId, u32),
+        Finish(TypeId, u32, usize),
+    }
+    let mut work = vec![Step::Enter(root, depth)];
+    let mut vals: Vec<bool> = Vec::new();
+    let mut child_buf: Vec<(TypeId, u32)> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Finish(id, d, count) => {
+                let start = vals.len().saturating_sub(count);
+                let hit = vals.drain(start..).any(|b| b);
+                memo.insert((id, d), hit);
+                vals.push(hit);
+            }
+            Step::Enter(id, d) => {
+                let fd = arena.mu_free_depth(id);
+                if fd <= d {
+                    vals.push(false);
+                    continue;
+                }
+                if fd <= d.saturating_add(group_len) {
+                    vals.push(true);
+                    continue;
+                }
+                if let Some(&cached) = memo.get(&(id, d)) {
+                    vals.push(cached);
+                    continue;
+                }
+                match arena.get(id) {
+                    None => vals.push(false),
+                    Some(TypeNode::MuVar(idx)) => {
+                        let hit = *idx >= d && (*idx - d) < group_len;
+                        memo.insert((id, d), hit);
+                        vals.push(hit);
+                    }
+                    Some(TypeNode::Mu { body, .. }) => {
+                        work.push(Step::Finish(id, d, 1));
+                        work.push(Step::Enter(*body, d.saturating_add(1)));
+                    }
+                    Some(node) => {
+                        child_buf.clear();
+                        push_all_children(node, d, &mut child_buf);
+                        work.push(Step::Finish(id, d, child_buf.len()));
+                        for (cid, cd) in child_buf.drain(..).rev() {
+                            work.push(Step::Enter(cid, cd));
+                        }
+                    }
+                }
+            }
         }
     }
-    false
+    vals.pop().unwrap_or(false)
 }

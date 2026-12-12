@@ -170,7 +170,7 @@ fn evaluate_and_apply_hoist(
         ));
     };
     if let Some(trap_outcome) =
-        check_trap_safety(nid, node_kind, lazy_guarded, &crossed_thetas, plan)
+        check_trap_safety(out, nid, node_kind, lazy_guarded, &crossed_thetas, plan)
     {
         return Ok(trap_outcome);
     }
@@ -211,13 +211,19 @@ fn evaluate_and_apply_hoist(
 }
 
 fn check_trap_safety(
+    out: &ZirModule,
     nid: NodeId,
     kind: NodeKind,
     lazy_guarded: bool,
     crossed_thetas: &[NodeId],
     plan: &HoistPlan,
 ) -> Option<SingleOutcome> {
-    let fallible = is_fallible_kind(kind) && !plan.discharged_fallible_nodes.contains(&nid);
+    let out_admits_atom = out.node_outputs(nid).unwrap_or(&[]).iter().any(|&v| {
+        out.edge_fact(v)
+            .is_some_and(|f| crate::laws::guards::type_admits_atom(&f.ty))
+    });
+    let fallible = (is_fallible_kind(kind) || out_admits_atom)
+        && !plan.discharged_fallible_nodes.contains(&nid);
     if !fallible {
         return None;
     }

@@ -1841,10 +1841,10 @@ fn rt_remap_nested_covers_many_args_prefixes_collisions_and_all_errors() -> Test
         run(f_2_2_long3, &[&map2_with_empty])?,
         Some(atoms.type_mismatch)
     );
-    assert_eq!(
-        run(f_4_2_ext_kf, &[&map4, &c_null5])?,
-        Some(atoms.type_mismatch)
-    );
+    assert!(matches!(
+        jit.call_func_owned(f_4_2_ext_kf, &mut ctx, &[&map4, &c_null5]),
+        Err(zed_codegen::CodegenError::Runtime(msg)) if msg.contains("closure argument")
+    ));
 
     release_all(
         &mut ctx,

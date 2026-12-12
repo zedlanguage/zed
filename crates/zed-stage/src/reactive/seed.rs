@@ -44,50 +44,43 @@ impl ValueState {
 }
 
 /// Validates every value and node ID referenced in `spec` against `module` bounds.
+///
+/// Always reports the canonical minimum out-of-bounds or invalid ID so errors
+/// never depend on hash-table iteration order.
 pub(super) fn validate_root_spec(
     module: &ZirModule,
     spec: &WaveRootSpec,
 ) -> Result<(), ReactivePlanError> {
     let v_len = module.values.len();
     let n_len = module.nodes.len();
-    let check_v = |vid: ValueId| -> Result<(), ReactivePlanError> {
-        if vid.index() >= v_len {
-            Err(ReactivePlanError::InvalidRootId {
-                kind: "value",
-                id: vid.0,
-                count: v_len,
-            })
-        } else {
-            Ok(())
-        }
-    };
-    let check_n = |nid: NodeId| -> Result<(), ReactivePlanError> {
-        if nid.index() >= n_len {
-            Err(ReactivePlanError::InvalidRootId {
-                kind: "node",
-                id: nid.0,
-                count: n_len,
-            })
-        } else {
-            Ok(())
-        }
-    };
-    for &v in spec
+    if let Some(bad_v) = spec
         .init_once_values
         .iter()
         .chain(spec.wave_values.iter())
         .chain(spec.secret_values.iter())
         .chain(spec.untrusted_values.iter())
+        .chain(spec.loop_induction_values.keys())
+        .copied()
+        .filter(|v| v.index() >= v_len)
+        .min_by_key(|v| v.0)
     {
-        check_v(v)?;
+        return Err(ReactivePlanError::InvalidRootId {
+            kind: "value",
+            id: bad_v.0,
+            count: v_len,
+        });
     }
-    for (&v, &depth) in &spec.loop_induction_values {
-        check_v(v)?;
-        if depth == 0 {
-            return Err(ReactivePlanError::InvalidLoopDepth { value: v.0 });
-        }
+    if let Some(bad_loop_v) = spec
+        .loop_induction_values
+        .iter()
+        .filter_map(|(&v, &depth)| (depth == 0).then_some(v))
+        .min_by_key(|v| v.0)
+    {
+        return Err(ReactivePlanError::InvalidLoopDepth {
+            value: bad_loop_v.0,
+        });
     }
-    for &n in spec
+    if let Some(bad_n) = spec
         .secret_nodes
         .iter()
         .chain(spec.untrusted_nodes.iter())
@@ -97,8 +90,15 @@ pub(super) fn validate_root_spec(
         .chain(spec.loop_min_trips.keys())
         .chain(spec.finite_domain_cards.keys())
         .chain(spec.explicit_node_costs.keys())
+        .copied()
+        .filter(|n| n.index() >= n_len)
+        .min_by_key(|n| n.0)
     {
-        check_n(n)?;
+        return Err(ReactivePlanError::InvalidRootId {
+            kind: "node",
+            id: bad_n.0,
+            count: n_len,
+        });
     }
     Ok(())
 }

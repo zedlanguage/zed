@@ -4,30 +4,24 @@
 //! operand type proofs.
 
 use zed_ds::Id;
-use zed_intern::Interner;
 use zed_zir::{
-    ConstVal, FrameWindowPlan, ModuleRcPlan, NodeId, NodeKind, PatchPlan, PrimOp, RegionId,
-    SplicePlan, ThetaLoopPlan, ValueId, ValueOrigin, ZirModule, ZirType, alpha_hash_module,
-    plan_module_rc, validate_module,
+    ConstVal, ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule,
 };
 
-use crate::CodegenError;
 use crate::abi_map::ValRepr;
-use crate::loop_gen::{LoopDependenceSpec, LoopGenError, LoopGenPlan, classify_loop_exec_plan};
-use crate::loop_gen_body::{
-    BodyInst, LoopBodyKind, LoopBodyProgram, ZirLoopBodyRef, compute_loop_body_digest,
-    compute_loop_gen_digest_with_body,
-};
-use crate::loop_gen_body_ssa::{BodyValType, ThetaScalarBody, map_bin_op, map_un_op};
+use crate::loop_gen::LoopGenError;
+pub(crate) use crate::loop_gen::try_extract_theta_scalar_body;
+use crate::loop_gen_body::BodyInst;
+use crate::loop_gen_body_ssa::{BodyValType, map_bin_op, map_un_op};
 use crate::loop_gen_exec::{check_scalar_bin_op, check_scalar_un_op, fits_i64_bounds};
 use crate::proof_fold::domain_i128_bounds;
-use crate::proof_opts::{ModuleOptPlan, analyze_module_opts};
+use crate::proof_opts::ModuleOptPlan;
 
-const fn bad_body(reason: &'static str) -> LoopGenError {
+pub(crate) const fn bad_body(reason: &'static str) -> LoopGenError {
     LoopGenError::InvalidSpec { reason }
 }
 
-fn edge_i64_bounds(module: &ZirModule, vid: ValueId) -> Option<(i128, i128)> {
+pub(crate) fn edge_i64_bounds(module: &ZirModule, vid: ValueId) -> Option<(i128, i128)> {
     module
         .edge_fact(vid)?
         .domain
@@ -36,24 +30,52 @@ fn edge_i64_bounds(module: &ZirModule, vid: ValueId) -> Option<(i128, i128)> {
         .filter(|&(lo, hi)| fits_i64_bounds(lo, hi))
 }
 
-struct BodyExtractor<'a> {
+enum YieldTarget {
+    Root,
+    FailOut(ValueId),
+    SelectThen(Box<SelectThenData>),
+    SelectElse {
+        out_vid: ValueId,
+        cond: u32,
+        prev_in_select: bool,
+        then_val: u32,
+    },
+}
+
+struct SelectThenData {
+    out_vid: ValueId,
+    cond: u32,
+    br_false: RegionId,
+    forwarded: Vec<u32>,
+    prev_in_select: bool,
+}
+
+struct RegionFrame<'a> {
+    nodes: &'a [NodeId],
+    result: Option<ValueId>,
+    cursor: usize,
+    allow_fail: bool,
+    yield_to: YieldTarget,
+}
+
+pub(crate) struct BodyExtractor<'a> {
     module: &'a ZirModule,
     opt: &'a ModuleOptPlan,
     rc: &'a ModuleRcPlan,
     allows_fail: bool,
     capture_outer: bool,
     next_param_idx: u32,
-    captures: Vec<ValueId>,
-    insts: Vec<BodyInst>,
-    slot_types: Vec<BodyValType>,
+    pub(crate) captures: Vec<ValueId>,
+    pub(crate) insts: Vec<BodyInst>,
+    pub(crate) slot_types: Vec<BodyValType>,
     slot_bounds: Vec<Option<(i128, i128)>>,
-    val_slots: Vec<Option<u32>>,
-    has_guard_fail: bool,
+    pub(crate) val_slots: Vec<Option<u32>>,
+    pub(crate) has_guard_fail: bool,
     in_select_branch: bool,
 }
 
 impl<'a> BodyExtractor<'a> {
-    fn new(
+    pub(crate) fn new(
         module: &'a ZirModule,
         opt: &'a ModuleOptPlan,
         rc: &'a ModuleRcPlan,
@@ -80,7 +102,12 @@ impl<'a> BodyExtractor<'a> {
         }
     }
 
-    fn push(&mut self, inst: BodyInst, ty: BodyValType, bounds: Option<(i128, i128)>) -> u32 {
+    pub(crate) fn push(
+        &mut self,
+        inst: BodyInst,
+        ty: BodyValType,
+        bounds: Option<(i128, i128)>,
+    ) -> u32 {
         let idx = self.insts.len() as u32;
         self.insts.push(inst);
         self.slot_types.push(ty);
@@ -88,7 +115,7 @@ impl<'a> BodyExtractor<'a> {
         idx
     }
 
-    fn slot_of(&mut self, vid: ValueId) -> Result<u32, LoopGenError> {
+    pub(crate) fn slot_of(&mut self, vid: ValueId) -> Result<u32, LoopGenError> {
         if let Some(s) = self.val_slots.get(vid.index()).copied().flatten() {
             return Ok(s);
         }
@@ -123,12 +150,23 @@ impl<'a> BodyExtractor<'a> {
         Ok(slot)
     }
 
-    fn lower_region_nodes(&mut self, rid: RegionId, allow_fail: bool) -> Result<(), LoopGenError> {
+    fn make_region_frame(
+        &self,
+        rid: RegionId,
+        allow_fail: bool,
+        yield_to: YieldTarget,
+        require_single: bool,
+    ) -> Result<RegionFrame<'a>, LoopGenError> {
         let reg = self
             .module
             .regions
             .get(rid)
             .ok_or(bad_body("ZIR loop body region id out of bounds"))?;
+        if require_single && reg.results.len() != 1 {
+            return Err(bad_body(
+                "ZIR loop body region must yield exactly 1 scalar result",
+            ));
+        }
         let rplan = self.rc.region(rid);
         if self.capture_outer
             && let Some(rp) = rplan
@@ -139,43 +177,119 @@ impl<'a> BodyExtractor<'a> {
             ));
         }
         let nodes = rplan.map_or(reg.nodes.as_slice(), |rp| rp.node_order.as_slice());
-        for &nid in nodes {
-            if self.capture_outer
-                && self
-                    .rc
-                    .node(nid)
-                    .is_some_and(|n| !n.pre.is_empty() || !n.post.is_empty())
-            {
-                return Err(bad_body("Theta scalar body node carries Perceus RC ops"));
+        Ok(RegionFrame {
+            nodes,
+            result: reg.results.first().copied(),
+            cursor: 0,
+            allow_fail,
+            yield_to,
+        })
+    }
+
+    pub(crate) fn lower_region_nodes(
+        &mut self,
+        rid: RegionId,
+        allow_fail: bool,
+    ) -> Result<(), LoopGenError> {
+        let mut regions =
+            vec![self.make_region_frame(rid, allow_fail, YieldTarget::Root, false)?];
+        while let Some(mut frame) = regions.pop() {
+            if frame.cursor < frame.nodes.len() {
+                let (nid, af) = (frame.nodes[frame.cursor], frame.allow_fail);
+                frame.cursor += 1;
+                regions.push(frame);
+                if self.capture_outer
+                    && self
+                        .rc
+                        .node(nid)
+                        .is_some_and(|n| !n.pre.is_empty() || !n.post.is_empty())
+                {
+                    return Err(bad_body("Theta scalar body node carries Perceus RC ops"));
+                }
+                if self.capture_outer && self.opt.node(nid).is_dead {
+                    continue;
+                }
+                self.lower_node(nid, af, &mut regions)?;
+            } else {
+                self.finish_region(frame, &mut regions)?;
             }
-            if self.capture_outer && self.opt.node(nid).is_dead {
-                continue;
-            }
-            self.lower_node(nid, allow_fail)?;
         }
         Ok(())
     }
 
-    fn lower_single_region(
+    fn finish_region(
+        &mut self,
+        frame: RegionFrame<'a>,
+        regions: &mut Vec<RegionFrame<'a>>,
+    ) -> Result<(), LoopGenError> {
+        if matches!(frame.yield_to, YieldTarget::Root) {
+            return Ok(());
+        }
+        let slot = self.slot_of(frame.result.unwrap_or(ValueId(0)))?;
+        match frame.yield_to {
+            YieldTarget::Root => Ok(()),
+            YieldTarget::FailOut(out_vid) => {
+                self.val_slots[out_vid.index()] = Some(slot);
+                Ok(())
+            }
+            YieldTarget::SelectThen(sel) => {
+                self.bind_region_params(sel.br_false, &sel.forwarded);
+                let next = YieldTarget::SelectElse {
+                    out_vid: sel.out_vid,
+                    cond: sel.cond,
+                    prev_in_select: sel.prev_in_select,
+                    then_val: slot,
+                };
+                regions.push(self.make_region_frame(sel.br_false, false, next, true)?);
+                Ok(())
+            }
+            YieldTarget::SelectElse {
+                out_vid,
+                cond,
+                prev_in_select,
+                then_val,
+            } => {
+                let ev = slot;
+                self.in_select_branch = prev_in_select;
+                let ty = self.slot_types[then_val as usize];
+                if ty != self.slot_types[ev as usize] {
+                    return Err(bad_body("Gamma Select branch type mismatch"));
+                }
+                let nb = (ty == BodyValType::Int)
+                    .then(|| {
+                        self.slot_bounds[then_val as usize]
+                            .zip(self.slot_bounds[ev as usize])
+                            .map(|((a, b), (c, d))| (a.min(c), b.max(d)))
+                    })
+                    .flatten();
+                let inst = BodyInst::Select {
+                    cond,
+                    then_val,
+                    else_val: ev,
+                };
+                self.val_slots[out_vid.index()] = Some(self.push(inst, ty, nb));
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn lower_single_region(
         &mut self,
         rid: RegionId,
         allow_fail: bool,
     ) -> Result<u32, LoopGenError> {
-        let reg = self
-            .module
-            .regions
-            .get(rid)
-            .ok_or(bad_body("ZIR loop body region id out of bounds"))?;
-        if reg.results.len() != 1 {
-            return Err(bad_body(
-                "ZIR loop body region must yield exactly 1 scalar result",
-            ));
-        }
+        let frame = self.make_region_frame(rid, allow_fail, YieldTarget::Root, true)?;
+        let res_vid = frame.result.unwrap_or(ValueId(0));
         self.lower_region_nodes(rid, allow_fail)?;
-        self.slot_of(reg.results[0])
+        self.slot_of(res_vid)
     }
 
-    fn lower_node(&mut self, nid: NodeId, allow_fail: bool) -> Result<(), LoopGenError> {
+    fn lower_node(
+        &mut self,
+        nid: NodeId,
+        allow_fail: bool,
+        regions: &mut Vec<RegionFrame<'a>>,
+    ) -> Result<(), LoopGenError> {
         let node = self
             .module
             .nodes
@@ -190,13 +304,19 @@ impl<'a> BodyExtractor<'a> {
         for &vid in inputs {
             in_slots.push(self.slot_of(vid)?);
         }
-        let slot = match node.kind {
-            NodeKind::Const(cid) => self.lower_const(cid)?,
-            NodeKind::Prim(op) => self.lower_prim(nid, op, &in_slots, allow_fail)?,
-            NodeKind::Gamma { branches } => self.lower_gamma(branches, &in_slots, allow_fail)?,
+        match node.kind {
+            NodeKind::Const(cid) => {
+                self.val_slots[outputs[0].index()] = Some(self.lower_const(cid)?);
+            }
+            NodeKind::Prim(op) => {
+                let s = self.lower_prim(nid, op, &in_slots, allow_fail)?;
+                self.val_slots[outputs[0].index()] = Some(s);
+            }
+            NodeKind::Gamma { branches } => {
+                self.push_gamma(branches, &in_slots, outputs[0], allow_fail, regions)?;
+            }
             _ => return Err(bad_body("unsupported ZIR node kind in scalar loop body")),
-        };
-        self.val_slots[outputs[0].index()] = Some(slot);
+        }
         Ok(())
     }
 
@@ -261,12 +381,14 @@ impl<'a> BodyExtractor<'a> {
         Ok(self.push(BodyInst::Bin(bop, a, b), ty, nb))
     }
 
-    fn lower_gamma(
+    fn push_gamma(
         &mut self,
         branches: zed_zir::IdSpan,
         in_slots: &[u32],
+        out_vid: ValueId,
         allow_fail: bool,
-    ) -> Result<u32, LoopGenError> {
+        regions: &mut Vec<RegionFrame<'a>>,
+    ) -> Result<(), LoopGenError> {
         let brs = self.module.gamma_branches(branches).unwrap_or(&[]);
         if brs.len() != 2 || in_slots.is_empty() {
             return Err(bad_body(
@@ -286,39 +408,36 @@ impl<'a> BodyExtractor<'a> {
                 return Err(bad_body("fail-atom Gamma not allowed in non-fallible body"));
             }
             self.has_guard_fail = true;
-            let inst = BodyInst::GuardFail {
-                cond,
-                fail_on_true,
-                atom_id,
-            };
-            self.push(inst, BodyValType::Bool, None);
+            self.push(
+                BodyInst::GuardFail {
+                    cond,
+                    fail_on_true,
+                    atom_id,
+                },
+                BodyValType::Bool,
+                None,
+            );
             self.bind_region_params(live_br, forwarded);
-            return self.lower_single_region(live_br, allow_fail);
+            regions.push(self.make_region_frame(
+                live_br,
+                allow_fail,
+                YieldTarget::FailOut(out_vid),
+                true,
+            )?);
+            return Ok(());
         }
-        let prev = self.in_select_branch;
+        let prev_in_select = self.in_select_branch;
         self.in_select_branch = true;
-        self.bind_region_params(br_true, forwarded);
-        let then_val = self.lower_single_region(br_true, false)?;
-        self.bind_region_params(br_false, forwarded);
-        let else_val = self.lower_single_region(br_false, false)?;
-        self.in_select_branch = prev;
-        let ty = self.slot_types[then_val as usize];
-        if ty != self.slot_types[else_val as usize] {
-            return Err(bad_body("Gamma Select branch type mismatch"));
-        }
-        let nb = (ty == BodyValType::Int)
-            .then(|| {
-                self.slot_bounds[then_val as usize]
-                    .zip(self.slot_bounds[else_val as usize])
-                    .map(|((tlo, thi), (elo, ehi))| (tlo.min(elo), thi.max(ehi)))
-            })
-            .flatten();
-        let sel = BodyInst::Select {
+        let sel = Box::new(SelectThenData {
+            out_vid,
             cond,
-            then_val,
-            else_val,
-        };
-        Ok(self.push(sel, ty, nb))
+            br_false,
+            forwarded: forwarded.to_vec(),
+            prev_in_select,
+        });
+        self.bind_region_params(br_true, forwarded);
+        regions.push(self.make_region_frame(br_true, false, YieldTarget::SelectThen(sel), true)?);
+        Ok(())
     }
 
     fn bind_region_params(&mut self, rid: RegionId, forwarded: &[u32]) {
@@ -356,142 +475,4 @@ fn branch_pure_const_atom(module: &ZirModule, rid: RegionId) -> Option<u32> {
         ConstVal::Atom(sym) => Some(sym.0),
         _ => None,
     }
-}
-
-/// Extracts a verified scalar loop body program from ZIR `region`, gating every
-/// arithmetic and comparison op on proved `i64` non-overflow and exact scalar types.
-pub fn extract_loop_body(
-    module: &ZirModule,
-    region: RegionId,
-    kind: LoopBodyKind,
-    interner: &Interner,
-) -> Result<LoopBodyProgram, LoopGenError> {
-    validate_module(module).map_err(CodegenError::from)?;
-    let rc = plan_module_rc(module).map_err(CodegenError::from)?;
-    let opt = analyze_module_opts(module, &rc, true);
-    let alpha = alpha_hash_module(module, interner).map_err(CodegenError::from)?;
-    let reg = module
-        .regions
-        .get(region)
-        .ok_or(bad_body("region id oob"))?;
-    if reg.params.len() != kind.expected_params() {
-        return Err(bad_body("loop body param count mismatch"));
-    }
-    let mut ext = BodyExtractor::new(
-        module,
-        &opt,
-        &rc,
-        kind.allows_fail(),
-        false,
-        reg.params.len(),
-        reg.nodes.len(),
-    );
-    for (idx, &param) in reg.params.iter().enumerate() {
-        if module.edge_fact(param).map(|ef| &ef.ty) != Some(&ZirType::Int) {
-            return Err(bad_body("loop body param must be Int"));
-        }
-        let b = edge_i64_bounds(module, param).ok_or(bad_body("loop param lacks i64 bounds"))?;
-        ext.val_slots[param.index()] =
-            Some(ext.push(BodyInst::Param(idx as u32), BodyValType::Int, Some(b)));
-    }
-    let res = ext.lower_single_region(region, kind.allows_fail())?;
-    if ext.slot_types[res as usize] != BodyValType::Int {
-        return Err(bad_body("loop body must yield Int"));
-    }
-    let pcnt = reg.params.len() as u32;
-    let digest = compute_loop_body_digest(kind, pcnt, &ext.insts, res, ext.has_guard_fail, alpha);
-    Ok(LoopBodyProgram {
-        kind,
-        param_count: pcnt,
-        insts: ext.insts,
-        result_slot: res,
-        has_guard_fail: ext.has_guard_fail,
-        module_alpha_digest: alpha,
-        digest,
-    })
-}
-
-pub(crate) fn try_extract_theta_scalar_body(
-    module: &ZirModule,
-    opt: &ModuleOptPlan,
-    rc: &ModuleRcPlan,
-    body: RegionId,
-) -> Option<ThetaScalarBody> {
-    if !opt.enabled {
-        return None;
-    }
-    let reg = module.regions.get(body)?;
-    if reg.results.len() != reg.params.len() + 1 {
-        return None;
-    }
-    let mut ext = BodyExtractor::new(
-        module,
-        opt,
-        rc,
-        false,
-        true,
-        reg.params.len(),
-        reg.nodes.len(),
-    );
-    let mut ptys = Vec::with_capacity(reg.params.len());
-    for (idx, &pvid) in reg.params.iter().enumerate() {
-        let (ty, bounds) = match opt.repr(pvid) {
-            ValRepr::UnboxedI64 => (BodyValType::Int, Some(edge_i64_bounds(module, pvid)?)),
-            ValRepr::UnboxedBool => (BodyValType::Bool, None),
-            _ => return None,
-        };
-        ext.val_slots[pvid.index()] = Some(ext.push(BodyInst::Param(idx as u32), ty, bounds));
-        ptys.push(ty);
-    }
-    ext.lower_region_nodes(body, false).ok()?;
-    let (mut result_slots, mut result_types) = (
-        Vec::with_capacity(reg.results.len()),
-        Vec::with_capacity(reg.results.len()),
-    );
-    for (idx, &rv) in reg.results.iter().enumerate() {
-        let slot = ext.slot_of(rv).ok()?;
-        let ty = ext.slot_types[slot as usize];
-        if ty
-            != if idx == 0 {
-                BodyValType::Bool
-            } else {
-                ptys[idx - 1]
-            }
-        {
-            return None;
-        }
-        result_slots.push(slot);
-        result_types.push(ty);
-    }
-    Some(ThetaScalarBody {
-        insts: ext.insts,
-        captures: ext.captures,
-        result_slots,
-        result_types,
-    })
-}
-
-/// Classifies a loop plan AND binds a validated ZIR loop body from `body_ref`
-/// directly into the resulting [`LoopGenPlan`] digest and Cranelift codegen lowering.
-pub fn classify_loop_body_exec_plan(
-    body_ref: ZirLoopBodyRef<'_>,
-    theta: &ThetaLoopPlan,
-    frames: &FrameWindowPlan,
-    patch: Option<&PatchPlan>,
-    splice: Option<&SplicePlan>,
-    dep_spec: &LoopDependenceSpec,
-    interner: &Interner,
-) -> Result<LoopGenPlan, LoopGenError> {
-    let mut plan = classify_loop_exec_plan(theta, frames, patch, splice, dep_spec, interner)?;
-    let kind = LoopBodyKind::from_exec_plan(plan.exec_plan);
-    let body = extract_loop_body(body_ref.module, body_ref.region, kind, interner)?;
-    plan.digest = compute_loop_gen_digest_with_body(
-        plan.exec_plan,
-        plan.theta_digest,
-        plan.frame_digest,
-        plan.patch_digest,
-        Some(body.digest),
-    );
-    plan.body = Some(body);
-    Ok(plan)
 }

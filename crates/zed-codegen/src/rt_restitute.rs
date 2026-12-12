@@ -255,7 +255,7 @@ pub(crate) unsafe extern "C" fn zed_jit_record_refill_owned(
         let Some(c) = ctx_mut(ctx) else {
             return;
         };
-        if c.heap.is_unique(rec) {
+        if rec != val && c.heap.is_unique(rec) {
             let _ = c.heap.record_with_or_reuse(rec, field_id, val);
         }
         let _ = c.heap.dec_rc(val);
@@ -284,7 +284,7 @@ pub(crate) unsafe extern "C" fn zed_jit_tuple_refill_owned(
         let Some(c) = ctx_mut(ctx) else {
             return;
         };
-        if c.heap.is_unique(tup) {
+        if tup != val && c.heap.is_unique(tup) {
             let _ = c.heap.tuple_set_or_reuse(tup, idx, val);
         }
         let _ = c.heap.dec_rc(val);

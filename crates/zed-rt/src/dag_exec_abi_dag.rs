@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-use crate::abi::{ctx_mut, slice_from_raw};
+use crate::abi::{ctx_mut, slice_from_raw, slice_from_raw_mut};
 use crate::cancel_group::{CancelToken, lock_unpoison};
 use crate::cancel_group_abi::PAR_BOOL_CANCELLED_ATOM;
 use crate::cancel_group_clone::{ClonedWord, materialize_word, snapshot_word};
@@ -84,18 +84,12 @@ pub unsafe extern "C" fn zed_rt_dag_schedule_run(
     out_ptr: *mut Word,
     out_len: usize,
 ) -> Word {
-    if out_len > 0 && out_ptr.is_null() {
+    // SAFETY: Caller guarantees aligned writable `out_ptr[..out_len]`.
+    let Some(out_slice) = (unsafe { slice_from_raw_mut(out_ptr, out_len) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
-    }
-    let out_slice = if out_len == 0 {
-        &mut [][..]
-    } else {
-        // SAFETY: `out_ptr` is non-null with capacity `out_len`; pre-zeroing avoids uninit reads.
-        let s = unsafe { std::slice::from_raw_parts_mut(out_ptr, out_len) };
-        s.fill(Word::unit());
-        s
     };
-    if desc_ptr.is_null() {
+    out_slice.fill(Word::unit());
+    if desc_ptr.is_null() || !desc_ptr.is_aligned() {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     }
     // SAFETY: Caller guarantees valid `desc_ptr`, `env_ptr[..env_len]`, and exclusive `ctx`.

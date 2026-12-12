@@ -11,7 +11,9 @@ use num_bigint::{BigInt, Sign};
 use zed_hash::FastHashSet;
 use zed_num::{Int, Rat};
 use zed_rt::{ObjTag, OwnedWord, RtContext, RtError, Word, WordRef, builtin_atom, tag};
-use zed_zir::{ApplyTarget, NodeKind, PrimOp, RegionId, ZirModule};
+use zed_zir::{
+    ApplyTarget, ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule,
+};
 
 use crate::abi_map::{
     INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG, INTERNAL_RESOURCE_TAG,
@@ -362,6 +364,7 @@ pub(crate) fn compute_func_closure_flags(zir: &ZirModule) -> Vec<u8> {
                         record_closure_node(
                             zir,
                             fi,
+                            nid,
                             node.kind,
                             &mut flags,
                             &mut callers,
@@ -389,6 +392,7 @@ pub(crate) fn compute_func_closure_flags(zir: &ZirModule) -> Vec<u8> {
 fn record_closure_node(
     zir: &ZirModule,
     fi: usize,
+    nid: NodeId,
     kind: NodeKind,
     flags: &mut [u8],
     callers: &mut [Vec<usize>],
@@ -409,7 +413,9 @@ fn record_closure_node(
                 slot.push(fi);
             }
         }
-        NodeKind::Prim(op) if is_closure_callback_prim(op) => flags[fi] |= FUNC_MAY_INDIRECT,
+        NodeKind::Prim(op) if prim_may_invoke_closure(zir, nid, op) => {
+            flags[fi] |= FUNC_MAY_INDIRECT;
+        }
         NodeKind::Theta { body } => stack.push(body),
         NodeKind::Gamma { branches }
         | NodeKind::ParBool { branches, .. }
@@ -438,16 +444,55 @@ fn record_closure_node(
     }
 }
 
-const fn is_closure_callback_prim(op: PrimOp) -> bool {
+fn const_int_input(zir: &ZirModule, inputs: &[ValueId], idx: usize) -> Option<i64> {
+    let vid = *inputs.get(idx)?;
+    let ValueOrigin::NodeOutput { node, index: 0 } = zir.values.get(vid)?.origin else {
+        return None;
+    };
+    let NodeKind::Const(cid) = zir.nodes.get(node)?.kind else {
+        return None;
+    };
+    match zir.const_val(cid)? {
+        ConstVal::Int(n) => n.to_i64(),
+        _ => None,
+    }
+}
+
+fn is_local_lambda(zir: &ZirModule, vid: ValueId) -> bool {
     matches!(
-        op,
-        PrimOp::SeqSliceByKey
-            | PrimOp::SeqSort
-            | PrimOp::SeqChunkBy
-            | PrimOp::PrefixScan
-            | PrimOp::Discard
-            | PrimOp::Group
-            | PrimOp::Reindex
-            | PrimOp::Join3
+        zir.values.get(vid).map(|v| v.origin),
+        Some(ValueOrigin::NodeOutput { node, index: 0 })
+            if matches!(zir.nodes.get(node).map(|n| n.kind), Some(NodeKind::Lambda { .. }))
     )
+}
+
+fn prim_may_invoke_closure(zir: &ZirModule, nid: NodeId, op: PrimOp) -> bool {
+    let inputs = zir.node_inputs(nid).unwrap_or(&[]);
+    match op {
+        PrimOp::SeqSort => {
+            const_int_input(zir, inputs, 1).is_none_or(|f| (f & 8) == 0 && (f & 4) != 0)
+                && inputs.get(2).is_none_or(|&v| !is_local_lambda(zir, v))
+        }
+        PrimOp::SeqSliceByKey => {
+            const_int_input(zir, inputs, 1).is_none_or(|f| (f & 2) != 0)
+                && inputs.last().is_none_or(|&v| !is_local_lambda(zir, v))
+        }
+        PrimOp::PrefixScan => {
+            const_int_input(zir, inputs, 1).is_none_or(|f| ((f >> 5) & 0x1F) == 0)
+                && inputs.get(2).is_none_or(|&v| !is_local_lambda(zir, v))
+        }
+        PrimOp::Join3 => {
+            const_int_input(zir, inputs, 2).is_none_or(|f| (f & 1024) != 0)
+                && inputs
+                    .get(3..)
+                    .is_none_or(|hs| hs.iter().any(|&v| !is_local_lambda(zir, v)))
+        }
+        PrimOp::SeqChunkBy | PrimOp::Discard | PrimOp::Group => {
+            inputs.get(1).is_none_or(|&v| !is_local_lambda(zir, v))
+        }
+        PrimOp::Reindex => {
+            inputs.len() < 2 || inputs[1..].iter().any(|&v| !is_local_lambda(zir, v))
+        }
+        _ => false,
+    }
 }

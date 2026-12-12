@@ -158,45 +158,64 @@ fn collect_raw_decls(
 }
 
 impl SpecEngine<'_> {
-    fn scan_base_fn(&mut self, fi: usize, work: &mut Vec<WorkItem>) {
-        if self.base_scanned[fi] {
+    fn scan_base_fn(&mut self, start_fi: usize, work: &mut Vec<WorkItem>) {
+        if self.base_scanned[start_fi] {
             return;
         }
-        self.base_scanned[fi] = true;
-        let info = &self.env.fns[fi];
-        let raw_decl = self.raw_decls.get(&info.def).copied();
-        let mut scan_budget = SpecBudget::new(crate::StageLimits::default());
-        let mut body_out = eval_specialized_body(
-            &self.env,
-            raw_decl,
-            Some(info),
-            &[],
-            info.body,
-            &mut self.env_consts,
-            &mut self.env_closures,
-            &mut scan_budget,
-        );
-        let escaped = std::mem::take(&mut body_out.escaped_unit_fns);
-        self.record_escaped_fns(escaped, work);
-        let calls = std::mem::take(&mut body_out.live_calls);
-        for call in calls.into_iter().rev() {
-            work.push(WorkItem::ResolveCall {
-                caller_spec: None,
-                caller_fn: Some(fi),
-                caller_dag: None,
-                call,
-            });
-        }
-        self.base_direct[fi] = Some(body_out);
+        let mut pending = vec![start_fi];
+        self.drain_base_scans(&mut pending, work);
     }
 
     fn record_escaped_fns(&mut self, escaped: Vec<DefId>, work: &mut Vec<WorkItem>) {
+        let mut pending = Vec::new();
+        self.enqueue_escaped_fns(escaped, &mut pending);
+        self.drain_base_scans(&mut pending, work);
+    }
+
+    fn enqueue_escaped_fns(&mut self, escaped: Vec<DefId>, pending: &mut Vec<usize>) {
+        let mut newly_added = Vec::new();
         for d in escaped {
             if self.escaped_unit_fns.insert(d)
                 && let Some(&efi) = self.env.fn_by_def.get(&d)
+                && !self.base_scanned[efi]
             {
-                self.scan_base_fn(efi, work);
+                newly_added.push(efi);
             }
+        }
+        pending.extend(newly_added.into_iter().rev());
+    }
+
+    fn drain_base_scans(&mut self, pending: &mut Vec<usize>, work: &mut Vec<WorkItem>) {
+        while let Some(fi) = pending.pop() {
+            if self.base_scanned[fi] {
+                continue;
+            }
+            self.base_scanned[fi] = true;
+            let info = &self.env.fns[fi];
+            let raw_decl = self.raw_decls.get(&info.def).copied();
+            let mut scan_budget = SpecBudget::new(crate::StageLimits::default());
+            let mut body_out = eval_specialized_body(
+                &self.env,
+                raw_decl,
+                Some(info),
+                &[],
+                info.body,
+                &mut self.env_consts,
+                &mut self.env_closures,
+                &mut scan_budget,
+            );
+            let escaped = std::mem::take(&mut body_out.escaped_unit_fns);
+            let calls = std::mem::take(&mut body_out.live_calls);
+            for call in calls.into_iter().rev() {
+                work.push(WorkItem::ResolveCall {
+                    caller_spec: None,
+                    caller_fn: Some(fi),
+                    caller_dag: None,
+                    call,
+                });
+            }
+            self.base_direct[fi] = Some(body_out);
+            self.enqueue_escaped_fns(escaped, pending);
         }
     }
 

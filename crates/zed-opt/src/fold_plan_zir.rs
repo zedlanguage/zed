@@ -156,7 +156,12 @@ fn record_executed_children(
         }
     };
     match kind {
-        NodeKind::Gamma { branches } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             for &b in module.gamma_branches(branches).unwrap_or(&[]) {
                 link(b);
             }
@@ -180,7 +185,15 @@ fn record_executed_children(
         } => {
             module.funcs.get(fid).into_iter().for_each(|f| link(f.body));
         }
-        _ => {}
+        NodeKind::Apply {
+            target: ApplyTarget::Indirect,
+        }
+        | NodeKind::Lambda { .. }
+        | NodeKind::Const(_)
+        | NodeKind::Prim(_)
+        | NodeKind::PortCall { .. }
+        | NodeKind::LoadParam { .. }
+        | NodeKind::Return => {}
     }
 }
 
