@@ -269,7 +269,12 @@ mod tests {
             sp,
         )?;
         bf.set_entry(fidf);
-        let (_, fone) = bf.emit_const(rf, ConstVal::F64(1.0f64.to_bits()), ff.clone(), sp)?;
+        let (_, fone) = bf.emit_const(
+            rf,
+            ConstVal::F64(zed_num::CanonF64::new(1.0)),
+            ff.clone(),
+            sp,
+        )?;
         let (_, fm1) = bf.emit_prim(rf, PrimOp::Mul, &[psf[0], fone], ff.clone(), sp)?;
         let (_, fm2) = bf.emit_prim(rf, PrimOp::Mul, &[fm1, fone], ff, sp)?;
         bf.set_region_results(rf, &[fm2])?;
