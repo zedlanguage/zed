@@ -255,7 +255,7 @@ mod tests {
         let m2 = b2.finish();
         assert!(!region_has_ac_op(&m2, m2.regions.get(r2).expect("reg2")));
         assert!(run_subdag_pass(&m2, &[(fid2, false)], &cfg, &it, &mut acc)?.is_none());
-        let mut tiny_cfg = cfg;
+        let mut tiny_cfg = cfg.clone();
         tiny_cfg.converge.limits.max_nodes = 1;
         assert!(run_subdag_pass(&m, &[(fid, false)], &tiny_cfg, &it, &mut acc)?.is_none());
         assert!(skip_or_egraph_err(ZirBridgeError::Reconstruct { detail: "boom" }).is_err());

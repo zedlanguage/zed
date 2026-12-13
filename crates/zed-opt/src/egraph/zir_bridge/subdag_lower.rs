@@ -132,12 +132,12 @@ pub fn lower_pure_subdag_to_egraph(
         env.vals.insert(out_vid, (cls, out_ty));
     }
 
-    env.vals
-        .get(&subdag.root_value)
-        .map(|&(cls, _)| cls)
-        .ok_or(ZirBridgeError::UnsupportedNode {
+    let Some(&(cls, _)) = env.vals.get(&subdag.root_value) else {
+        return Err(ZirBridgeError::UnsupportedNode {
             detail: "missing sub-DAG root value",
-        })
+        });
+    };
+    Ok(cls)
 }
 
 /// Splices verified extracted sub-DAGs in-place at each `root_node`'s position
@@ -194,7 +194,10 @@ pub fn splice_extracted_subdags_into_module(
     for (old_v, new_v) in subst_pairs {
         batch.substitute(old_v, new_v);
     }
-    compact_module(&mut working, &mut batch).map_err(|_| ZirBridgeError::Reconstruct {
-        detail: "compaction failed after sub-DAG e-graph splice",
-    })
+    let Ok(compacted) = compact_module(&mut working, &mut batch) else {
+        return Err(ZirBridgeError::Reconstruct {
+            detail: "compaction failed after sub-DAG e-graph splice",
+        });
+    };
+    Ok(compacted)
 }
