@@ -168,7 +168,6 @@ impl AbiJit {
                 ObjTag::FlatI64 | ObjTag::FlatF64 => self.ctx.heap.inspect_flat_items(wref)?,
                 ObjTag::Array => self.ctx.heap.inspect_array_items(wref)?,
                 ObjTag::PamSeq => self.ctx.heap.inspect_pam_seq_items(wref)?,
-                ObjTag::FlatI64 => self.ctx.heap.inspect_flat_items(wref)?,
                 other => return Err(format!("unexpected tag {other:?} from `{name}`").into()),
             };
             items

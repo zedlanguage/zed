@@ -1,0 +1,355 @@
+//! Cross-target backend ABI, container alignment, relocation, and fail-closed linker audit
+//! across all 6 native targets (`{linux, macos, windows} x {x86_64, aarch64}`) + `wasm32-wasi`.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zed_codegen::{JitConfig, JitModule, OptLevel};
+use zed_driver::SyntaxMode::DotAssign;
+use zed_driver::{
+    ALL_RELEASE_TARGET_TRIPLES, CompileConfig, CrossBuildConfig, CrossLinkerSession, DiagFormat,
+    PackageConfig, ReleaseTargetTriple, audit_cross_binary, build_cross_target_with_session,
+    compile_source_with_mode, link_workspace_to_source, load_workspace_from_file,
+    render_diagnostics,
+};
+use zed_rt::{DEFAULT_STACK_LIMIT, RtContext};
+
+type TestRes = Result<(), Box<dyn Error>>;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zed_r10_abi_link_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(fs::canonicalize(&dir)?))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn u16_le(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+fn u32_le(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+fn u64_le(b: &[u8], o: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[o..o + 8]);
+    u64::from_le_bytes(a)
+}
+
+fn put_u16(b: &mut [u8], o: usize, v: u16) {
+    b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(b: &mut [u8], o: usize, v: u64) {
+    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn mutate_elf64_negatives(triple: ReleaseTargetTriple, base: &[u8]) {
+    assert!(audit_cross_binary(triple, &base[..16]).is_err());
+
+    let mut bad_lsb = base.to_vec();
+    bad_lsb[5] = 2;
+    assert!(audit_cross_binary(triple, &bad_lsb).is_err());
+
+    let mut bad_phnum = base.to_vec();
+    put_u16(&mut bad_phnum, 56, 0);
+    assert!(audit_cross_binary(triple, &bad_phnum).is_err());
+
+    let phoff = u64_le(base, 32) as usize;
+    let phent = usize::from(u16_le(base, 54));
+    let phnum = usize::from(u16_le(base, 56));
+
+    let mut bad_align = base.to_vec();
+    put_u64(&mut bad_align, phoff + 48, 16);
+    assert!(audit_cross_binary(triple, &bad_align).is_err());
+
+    let mut no_exec = base.to_vec();
+    for i in 0..phnum {
+        let o = phoff + i * phent;
+        if u32_le(&no_exec, o) == 1 {
+            let fl = u32_le(&no_exec, o + 4) & !1;
+            put_u32(&mut no_exec, o + 4, fl);
+        }
+    }
+    assert!(audit_cross_binary(triple, &no_exec).is_err());
+}
+
+fn find_macho_cmd(b: &[u8], target_cmd: u32) -> usize {
+    let ncmds = u32_le(b, 16) as usize;
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        let (cmd, sz) = (u32_le(b, off), u32_le(b, off + 4) as usize);
+        if cmd == target_cmd {
+            return off;
+        }
+        off += sz;
+    }
+    0
+}
+
+fn mutate_macho64_negatives(triple: ReleaseTargetTriple, base: &[u8]) {
+    assert!(audit_cross_binary(triple, &base[..16]).is_err());
+
+    let mut bad_ncmds = base.to_vec();
+    put_u32(&mut bad_ncmds, 16, 0);
+    assert!(audit_cross_binary(triple, &bad_ncmds).is_err());
+
+    let mut trunc_lc = base.to_vec();
+    put_u32(&mut trunc_lc, 20, 4);
+    assert!(audit_cross_binary(triple, &trunc_lc).is_err());
+
+    let mut bad_lcsz = base.to_vec();
+    put_u32(&mut bad_lcsz, 36, 4);
+    assert!(audit_cross_binary(triple, &bad_lcsz).is_err());
+
+    let seg_off = find_macho_cmd(base, 0x19);
+    let mut bad_seg = base.to_vec();
+    put_u64(&mut bad_seg, seg_off + 24, 1);
+    assert!(audit_cross_binary(triple, &bad_seg).is_err());
+
+    let main_off = find_macho_cmd(base, 0x8000_0028);
+    let mut bad_main = base.to_vec();
+    put_u64(&mut bad_main, main_off + 8, base.len() as u64 + 64);
+    assert!(audit_cross_binary(triple, &bad_main).is_err());
+
+    let dylib_off = find_macho_cmd(base, 0x0C);
+    let mut bad_dylib = base.to_vec();
+    put_u32(&mut bad_dylib, dylib_off, 0xFF);
+    assert!(audit_cross_binary(triple, &bad_dylib).is_err());
+
+    let fx_off = find_macho_cmd(base, 0x8000_0034);
+    let fx_data = u32_le(base, fx_off + 8) as usize;
+    let mut bad_fx_oob = base.to_vec();
+    put_u32(&mut bad_fx_oob, fx_off + 12, 8);
+    assert!(audit_cross_binary(triple, &bad_fx_oob).is_err());
+
+    let mut bad_fx_tbl = base.to_vec();
+    put_u32(&mut bad_fx_tbl, fx_data + 12, 0x00FF_FFFF);
+    assert!(audit_cross_binary(triple, &bad_fx_tbl).is_err());
+
+    let sym_off = u32_le(base, fx_data + 12) as usize;
+    let imp_off = u32_le(base, fx_data + 8) as usize;
+    let name_off = (u32_le(base, fx_data + imp_off) >> 9) as usize;
+    let mut bad_prefix = base.to_vec();
+    bad_prefix[fx_data + sym_off + name_off] = b'X';
+    assert!(audit_cross_binary(triple, &bad_prefix).is_err());
+
+    let cs_lc = find_macho_cmd(base, 0x1D);
+    let cs_off = u32_le(base, cs_lc + 8) as usize;
+    let mut no_cs = base.to_vec();
+    put_u32(&mut no_cs, cs_lc, 0xFF);
+    assert!(audit_cross_binary(triple, &no_cs).is_err());
+
+    let mut bad_cs_align = base.to_vec();
+    put_u32(&mut bad_cs_align, cs_lc + 8, cs_off as u32 + 4);
+    assert!(audit_cross_binary(triple, &bad_cs_align).is_err());
+
+    let mut bad_cd = base.to_vec();
+    bad_cd[cs_off + 20 + 37] = 1;
+    assert!(audit_cross_binary(triple, &bad_cd).is_err());
+}
+
+fn mutate_pe32plus_negatives(triple: ReleaseTargetTriple, base: &[u8]) {
+    assert!(audit_cross_binary(triple, b"NOPE").is_err());
+
+    let pe = u32_le(base, 0x3C) as usize;
+    let opt = pe + 24;
+    let opt_sz = usize::from(u16_le(base, pe + 20));
+    let tbl = opt + opt_sz;
+
+    let mut bad_pe = base.to_vec();
+    bad_pe[pe] = b'X';
+    assert!(audit_cross_binary(triple, &bad_pe).is_err());
+
+    let mut bad_align = base.to_vec();
+    put_u32(&mut bad_align, opt + 32, 2048);
+    assert!(audit_cross_binary(triple, &bad_align).is_err());
+
+    let mut bad_nsecs = base.to_vec();
+    put_u16(&mut bad_nsecs, pe + 6, 0);
+    assert!(audit_cross_binary(triple, &bad_nsecs).is_err());
+
+    let mut bad_sec_va = base.to_vec();
+    put_u32(&mut bad_sec_va, tbl + 12, 123);
+    assert!(audit_cross_binary(triple, &bad_sec_va).is_err());
+
+    let mut no_pdata = base.to_vec();
+    let nsecs = usize::from(u16_le(base, pe + 6));
+    for i in 0..nsecs {
+        let s = tbl + i * 40;
+        if no_pdata[s..s + 8].starts_with(b".pdata\0") {
+            no_pdata[s + 1] = b'z';
+        }
+    }
+    assert!(audit_cross_binary(triple, &no_pdata).is_err());
+
+    let mut bad_exc = base.to_vec();
+    put_u32(&mut bad_exc, opt + 140, 0);
+    assert!(audit_cross_binary(triple, &bad_exc).is_err());
+}
+
+#[test]
+fn seven_target_strict_container_audit_and_fail_closed_negatives() -> TestRes {
+    let tmp = TempDirGuard::new("7tgt_neg")?;
+    let entry = tmp.path().join("app.zed");
+    fs::write(
+        &entry,
+        "main(m: MainArgs) -> int {\n  m.stdout <- ZED_TARGET_TRIPLE ++ \"\\n\";\n  0\n}\n",
+    )?;
+    let session = CrossLinkerSession::load()?;
+
+    for &triple in ALL_RELEASE_TARGET_TRIPLES {
+        let out = tmp.path().join(format!("bin_{}", triple.as_str()));
+        let cfg = CrossBuildConfig::for_triple(triple);
+        let built = build_cross_target_with_session(&session, &entry, &out, &cfg)?;
+        let bytes = fs::read(&out)?;
+        assert_eq!(bytes.len() as u64, built.size_bytes);
+        audit_cross_binary(triple, &bytes)?;
+
+        match triple {
+            ReleaseTargetTriple::X86_64Linux | ReleaseTargetTriple::Aarch64Linux => {
+                mutate_elf64_negatives(triple, &bytes);
+            }
+            ReleaseTargetTriple::X86_64Macos | ReleaseTargetTriple::Aarch64Macos => {
+                mutate_macho64_negatives(triple, &bytes);
+            }
+            ReleaseTargetTriple::X86_64Windows | ReleaseTargetTriple::Aarch64Windows => {
+                mutate_pe32plus_negatives(triple, &bytes);
+            }
+            ReleaseTargetTriple::Wasm32Wasi => {
+                assert!(audit_cross_binary(triple, b"\x00asm\x01\x00\x00\x00").is_err());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pure_zed_linker_double_mangle_guard_and_arm64_seh_zero_len_reject() -> TestRes {
+    let link_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../zed/backend/link");
+    let tmp = TempDirGuard::new("zed_link_neg")?;
+    for entry in fs::read_dir(&link_dir)? {
+        let p = entry?.path();
+        if p.is_file()
+            && let Some(name) = p.file_name()
+        {
+            fs::copy(&p, tmp.path().join(name))?;
+        }
+    }
+    let drv = tmp.path().join("audit_drv.zed");
+    fs::write(
+        &drv,
+        r#"import abi_spec.{abi_spec_for};
+import link_bytes.{contains};
+import macho64_link.{macho64_link};
+import pe_coff_link.{pe_coff_link};
+import reg_sched_model.{arch_reg_model};
+import unit_image.{
+  LIB_LIBSYSTEM, R_X64_PLT32, SEC_TEXT, TGT_IMPORT, ui_add_atom, ui_add_import, ui_add_reloc,
+  ui_add_unwind, ui_set_entry, unit_image_new,
+};
+
+main() -> int {
+  // 1. x18 reserved on Apple Silicon & Windows ARM64, allocatable on Linux AArch64.
+  m_mac = arch_reg_model(abi_spec_for(#aarch64Macos));
+  m_win = arch_reg_model(abi_spec_for(#aarch64Windows));
+  m_lnx = arch_reg_model(abi_spec_for(#aarch64Linux));
+  x18_ok = !contains(m_mac.allocatable_gpr, 18)
+    && !contains(m_win.allocatable_gpr, 18)
+    && contains(m_lnx.allocatable_gpr, 18);
+
+  // 2. Win64 ABI table checks: shadow space 32, callee-saved rdi(7)/rsi(6)/xmm6..15, SEH true.
+  w64 = abi_spec_for(#x86_64Windows);
+  w64_ok = w64.shadow_space_bytes == 32
+    && w64.stack_probe_threshold == 4096
+    && w64.emit_seh_unwind
+    && contains(w64.callee_saved_gpr, 6)
+    && contains(w64.callee_saved_gpr, 7)
+    && w64.callee_saved_vec.len == 10;
+
+  // 3. Mach-O linker must not double-mangle an already `_`-prefixed import name.
+  mo0 = ui_add_atom(unit_image_new(#x86_64), "entry", SEC_TEXT, [232, 0, 0, 0, 0, 195], 16, 0);
+  mo1 = ui_add_import(mo0, LIB_LIBSYSTEM, "_exit", 0);
+  mo2 = ui_set_entry(ui_add_reloc(mo1, 0, 1, R_X64_PLT32, 0, TGT_IMPORT, -4), 0);
+  mo_ok = match macho64_link(mo2, "org.zedlang.mangle") {
+    #linkError -> false,
+    bs -> bs.len > 4096,
+  };
+
+  // 4. ARM64 PE SEH must reject 0-byte function unwind entries (fail closed).
+  pe0 = ui_add_atom(unit_image_new(#aarch64), "empty_fn", SEC_TEXT, [], 4, 0);
+  pe1 = ui_set_entry(ui_add_unwind(pe0, 0, 0, 16, 1), 0);
+  pe_reject = match pe_coff_link(pe1) {
+    #linkError -> true,
+    _ -> false,
+  };
+
+  if x18_ok && w64_ok && mo_ok && pe_reject then 1 else 0
+}
+"#,
+    )?;
+    let ws = load_workspace_from_file(
+        &drv,
+        &PackageConfig {
+            syntax_mode: DotAssign,
+            ..PackageConfig::default()
+        },
+    )?;
+    assert!(
+        !ws.has_errors(),
+        "{}",
+        render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
+    );
+    let linked = link_workspace_to_source(&ws);
+    let unit =
+        compile_source_with_mode("abi_link_drv", &linked, CompileConfig::default(), DotAssign)?;
+    assert!(
+        !unit.has_errors(),
+        "{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    let res = unit.residual().ok_or("missing residual")?;
+    let jit = JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        JitConfig {
+            atoms: unit.atoms,
+            opt_level: OptLevel::Speed,
+            ..JitConfig::default()
+        },
+    )?;
+    let main_sym = unit.interner.get("main").ok_or("missing main")?;
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let out = jit.call_by_name_owned(main_sym, &mut ctx, &[])?;
+    assert_eq!(out.as_int(), Some(1));
+    ctx.heap.release(out)?;
+    assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(())
+}

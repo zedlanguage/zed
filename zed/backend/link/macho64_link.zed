@@ -226,7 +226,8 @@ local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout
   names = loop k {
     initial .out: [Utf8String] = [];
     while k < nimp;
-    out' = out.push("_" ++ (img.imp_name[gb(io.order, k)] else #outOfBounds -> ""));
+    raw_nm = img.imp_name[gb(io.order, k)] else #outOfBounds -> "";
+    out' = out.push(if (raw_nm.byte_at(0) else #outOfBounds -> 0) == 95 then raw_nm else "_" ++ raw_nm);
   }.out;
   got = encode_segment_chains(fx, fill(8 * (nimp + gp.count), 0), got_va);
   blob = chained_fixups_blob(

@@ -23,9 +23,14 @@ use crate::pure_zed_be::{
 };
 use crate::replay_host::CapturingPortHost;
 use crate::{
-    CompiledUnit, CompiledWorkspace, DiagFormat, MAX_STANDALONE_AOT_BYTES, PackageConfig,
-    RunConfig, compile_workspace_file, discover_package_root,
+    CompiledUnit, CompiledWorkspace, DiagFormat, PackageConfig, RunConfig, compile_workspace_file,
+    discover_package_root,
 };
+
+#[path = "audit.rs"]
+mod audit;
+
+pub use audit::audit_cross_binary;
 
 /// Configuration for zero-external-SDK 7-target cross-compilation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,9 +114,6 @@ pub struct CrossLinkerSession {
 type BoxErr = Box<dyn Error>;
 fn link_box_err(err: BoxErr) -> PureZedBeError {
     PureZedBeError::LinkFailed(err.to_string())
-}
-fn audit_str_err(msg: impl Into<String>) -> PureZedBeError {
-    PureZedBeError::ElfAuditFailed(msg.into())
 }
 fn run_box_err(err: BoxErr) -> PureZedBeError {
     PureZedBeError::RunFailed(err.to_string())
@@ -370,78 +372,6 @@ fn eval_cross_program_payload(
         _ => (cap_out, 0),
     };
     Ok((out_b, cap_err, ec))
-}
-
-fn u16_le(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-fn u32_le(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
-fn has_be32(b: &[u8], magic: u32) -> bool {
-    let needle = magic.to_be_bytes();
-    b.windows(4).any(|w| w == needle)
-}
-
-/// Independently verifies container magic, architecture, signatures, and ELF hygiene.
-pub fn audit_cross_binary(triple: ReleaseTargetTriple, bytes: &[u8]) -> Result<(), PureZedBeError> {
-    use ReleaseTargetTriple as T;
-    match triple {
-        T::X86_64Linux | T::Aarch64Linux => {
-            let mach = if triple == T::X86_64Linux { 62 } else { 183 };
-            if bytes.len() < 64
-                || &bytes[..4] != b"\x7fELF"
-                || bytes[4] != 2
-                || u16_le(bytes, 18) != mach
-            {
-                return Err(audit_str_err("cross-target ELF64 header/machine mismatch"));
-            }
-            let _ = link::audit_standalone_elf_bytes(bytes, Some(MAX_STANDALONE_AOT_BYTES), true)?;
-        }
-        T::X86_64Macos | T::Aarch64Macos => {
-            let cpu = if triple == T::X86_64Macos {
-                0x0100_0007
-            } else {
-                0x0100_000C
-            };
-            if bytes.len() < 32
-                || u32_le(bytes, 0) != 0xFEED_FACF
-                || u32_le(bytes, 4) != cpu
-                || !has_be32(bytes, 0xFADE_0CC0)
-                || !has_be32(bytes, 0xFADE_0C02)
-            {
-                return Err(audit_str_err(
-                    "cross-target Mach-O 64 header/signature check failed",
-                ));
-            }
-        }
-        T::X86_64Windows | T::Aarch64Windows => {
-            let mach = if triple == T::X86_64Windows {
-                0x8664
-            } else {
-                0xAA64
-            };
-            if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
-                return Err(audit_str_err("cross-target PE32+ missing MZ header"));
-            }
-            let off = u32_le(bytes, 0x3c) as usize;
-            if off + 26 > bytes.len()
-                || &bytes[off..off + 4] != b"PE\0\0"
-                || u16_le(bytes, off + 4) != mach
-                || u16_le(bytes, off + 24) != 0x020B
-            {
-                return Err(audit_str_err(
-                    "cross-target PE32+ signature/machine mismatch",
-                ));
-            }
-        }
-        T::Wasm32Wasi => {
-            if bytes.len() < 8 || &bytes[..8] != b"\x00asm\x01\x00\x00\x00" {
-                return Err(audit_str_err("cross-target wasm32-wasi invalid header"));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn is_ident_ch(c: char) -> bool {
