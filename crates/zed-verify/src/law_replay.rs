@@ -10,7 +10,7 @@
 
 mod btree_seq;
 mod clone;
-mod compact;
+pub(crate) mod compact;
 mod error;
 mod group_a1;
 mod group_a2;

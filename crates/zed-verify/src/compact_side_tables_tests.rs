@@ -195,7 +195,8 @@ fn compact_module_preserves_parallel_side_tables_and_metadata() {
     assert_eq!(out.par_fork_plans.len(), 1);
     assert_eq!(out.dag_schedules.len(), 1);
 
-    let mut rbatch = crate::law_replay::index::ReplayBatch::new(&m_law);
+    let mut rbatch =
+        crate::law_replay::index::ReplayBatch::new(&m_law, Vec::new(), Vec::new(), Vec::new());
     let out_law = crate::law_replay::compact::compact_module(&mut m_law, &mut rbatch);
     validate_module(&out_law).expect("valid law_replay");
     assert_eq!(out_law.par_fork_plans.len(), 1);

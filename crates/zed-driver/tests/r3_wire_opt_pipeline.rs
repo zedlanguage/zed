@@ -399,7 +399,12 @@ fn t06_workspace_loader_carries_level() -> TestRes {
 
 #[test]
 fn t07_cryptosafe_module_is_left_unoptimized() -> TestRes {
-    let unit = compile_at(&legacy("lib/crypto/x25519.zed")?, MiddleEndLevel::Release)?;
+    let all_cs = Program {
+        tag: "all_cryptosafe_unit".into(),
+        src: "@cryptosafe\nmain(x: int) -> int = x + 0;\n".into(),
+        mode: SyntaxMode::DotAssign,
+    };
+    let unit = compile_at(&all_cs, MiddleEndLevel::Release)?;
     let rep = report_of(&unit)?;
     assert_eq!(
         (rep.applied, rep.skipped),
@@ -411,6 +416,9 @@ fn t07_cryptosafe_module_is_left_unoptimized() -> TestRes {
         rep.to_string().ends_with(" skipped=cryptosafe_funcs"),
         "{rep}"
     );
+    let mixed = compile_at(&legacy("lib/crypto/x25519.zed")?, MiddleEndLevel::Release)?;
+    let mrep = report_of(&mixed)?;
+    assert!(mrep.applied && mrep.skipped.is_none(), "{mrep}");
     Ok(())
 }
 
