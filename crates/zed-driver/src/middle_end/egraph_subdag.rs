@@ -212,7 +212,7 @@ mod tests {
         b.set_entry(fid);
         let (_, z) = b.emit_const(r, ConstVal::Int(Int::zero()), fi.clone(), sp)?;
         let (_, s1) = b.emit_prim(r, PrimOp::Add, &[ps[0], z], fi.clone(), sp)?;
-        let (_, s2) = b.emit_prim(r, PrimOp::Add, &[s1, z], fi, sp)?;
+        let (_, s2) = b.emit_prim(r, PrimOp::Add, &[s1, z], fi.clone(), sp)?;
         b.set_region_results(r, &[s2])?;
         let m = b.finish();
         let cfg = EGraphPassConfig::default();
@@ -229,6 +229,25 @@ mod tests {
         assert!(out.is_some());
         assert_eq!(funcs, 1);
         assert!(certs.iter().all(|c| c.is_cryptosafe));
+
+        // Cover !improved + pending.is_empty() + skippable limit error paths
+        let mut b2 = ModuleBuilder::new();
+        let (fid2, r2, ps2) = b2.begin_function(
+            it.intern("no_imp"),
+            &[ParamSpec::new(fi.clone()), ParamSpec::new(fi.clone())],
+            true,
+            sp,
+        )?;
+        b2.set_entry(fid2);
+        let (_, c2) = b2.emit_const(r2, ConstVal::Int(Int::from(2i64)), fi.clone(), sp)?;
+        let (_, p1) = b2.emit_prim(r2, PrimOp::Sub, &[ps2[0], ps2[1]], fi.clone(), sp)?;
+        let (_, p2) = b2.emit_prim(r2, PrimOp::Sub, &[p1, c2], fi, sp)?;
+        b2.set_region_results(r2, &[p2])?;
+        let m2 = b2.finish();
+        assert!(run_subdag_pass(&m2, &[(fid2, false)], &cfg, &it, &mut acc)?.is_none());
+        let mut tiny_cfg = cfg;
+        tiny_cfg.converge.limits.max_enodes = 1;
+        assert!(run_subdag_pass(&m, &[(fid, false)], &tiny_cfg, &it, &mut acc)?.is_none());
         Ok(())
     }
 }

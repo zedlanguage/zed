@@ -957,20 +957,42 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
     let (_, fa) = b.emit_prim(r, PrimOp::Add, &[ps[2], ps[2]], ff.clone(), sp)?;
     let (_, _fn1) = b.emit_prim(r, PrimOp::Neg, &[fa], ff.clone(), sp)?;
     let (_, _ra) = b.emit_prim(r, PrimOp::Add, &[ps[3], ps[3]], fr.clone(), sp)?;
+    // Right-associated AC tree a + (b + c) + mismatched input types + unsupported op
+    let (_, ac_r) = b.emit_prim(r, PrimOp::Add, &[ps[0], c1], fi.clone(), sp)?;
+    let (_, _ac_outer) = b.emit_prim(r, PrimOp::Add, &[ps[0], ac_r], fi.clone(), sp)?;
+    let (_, _mix_t) = b.emit_prim(r, PrimOp::Add, &[ps[0], ps[1]], fi.clone(), sp)?;
     let (bad_nid, _) = b.emit_load_param(r, 0, fi.clone(), sp)?;
     b.set_region_results(r, &[p1])?;
     let m = b.finish();
 
     let cfg = SubdagConfig::default();
+    assert!(collect_nested_regions(&m, r, 0).is_empty());
+    assert_eq!(
+        collect_nested_regions(&m, RegionId(99_999), 4),
+        vec![RegionId(99_999)]
+    );
     assert_eq!(
         collect_nested_regions(&m, r, cfg.max_regions_per_func),
         vec![r]
     );
+    assert!(extract_pure_subdags_in_region(&m, RegionId(99_999), cfg).is_empty());
+    assert!(
+        extract_pure_subdags_in_region(
+            &m,
+            r,
+            SubdagConfig {
+                max_subdags_per_region: 0,
+                ..cfg
+            }
+        )
+        .is_empty()
+    );
     let sds = extract_pure_subdags_in_region(&m, r, cfg);
     assert!(!sds.is_empty());
-
-    let mut eg = EGraph::with_capacity(64, EGraphLimits::default())?;
-    let _root = lower_pure_subdag_to_egraph(&m, &sds[0], &mut eg, true)?;
+    for sd in &sds {
+        let mut eg_i = EGraph::with_capacity(64, EGraphLimits::default())?;
+        let _ = lower_pure_subdag_to_egraph(&m, sd, &mut eg_i, true)?;
+    }
     let same = splice_extracted_subdags_into_module(&m, &[], &it)?;
     assert_eq!(same.nodes.len(), m.nodes.len());
 

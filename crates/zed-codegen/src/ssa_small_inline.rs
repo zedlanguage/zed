@@ -221,43 +221,61 @@ mod tests {
     use crate::{JitConfig, JitModule};
 
     #[test]
-    fn small_byte_at_non_int_index_falls_back_to_slow_path()
+    fn small_byte_at_and_len_cover_fast_and_non_int_slow_paths()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut it = Interner::new();
         let mut b = ModuleBuilder::new();
         let sp = Span::synthetic();
         let (fid, r, ps) = b.begin_function(
-            it.intern("bad_idx"),
+            it.intern("small_bytes_paths"),
             &[
-                ParamSpec::new(EdgeFact::typed(ZirType::Str)),
+                ParamSpec::new(EdgeFact::typed(ZirType::Bytes)),
+                ParamSpec::new(EdgeFact::typed(ZirType::Int)),
                 ParamSpec::new(EdgeFact::typed(ZirType::Bool)),
             ],
             true,
             sp,
         )?;
         b.set_entry(fid);
-        let (_, out) = b.emit_prim(
+        let (_, blen) = b.emit_prim(
             r,
-            PrimOp::StrByteAt,
+            PrimOp::BytesLen,
+            &[ps[0]],
+            EdgeFact::typed(ZirType::Int),
+            sp,
+        )?;
+        let (_, bok) = b.emit_prim(
+            r,
+            PrimOp::BytesGet,
             &[ps[0], ps[1]],
             EdgeFact::unknown(),
             sp,
         )?;
-        b.set_region_results(r, &[out])?;
+        let (_, bbad) = b.emit_prim(
+            r,
+            PrimOp::BytesGet,
+            &[ps[0], ps[2]],
+            EdgeFact::unknown(),
+            sp,
+        )?;
+        let (_, sum) = b.emit_prim(r, PrimOp::Add, &[blen, bok], EdgeFact::unknown(), sp)?;
+        let _ = sum;
+        b.set_region_results(r, &[bbad])?;
         let m = b.finish();
         let rc = plan_module_rc(&m)?;
         let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
         let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-        let s =
-            OwnedWord::from_scalar(crate::ssa_small_inline::Word::small_str("abc").ok_or("s")?)?;
+        let s = OwnedWord::from_scalar(
+            crate::ssa_small_inline::Word::small_bytes(b"abcdefghij").ok_or("b")?,
+        )?;
         let res = jit.call_by_name_owned(
-            it.intern("bad_idx"),
+            it.intern("small_bytes_paths"),
             &mut ctx,
-            &[&s, &OwnedWord::bool(true)],
+            &[&s, &OwnedWord::int(7), &OwnedWord::bool(true)],
         )?;
         assert!(res.is_atom(), "expected #typeMismatch atom, got {res:?}");
-        ctx.heap.release(s);
-        ctx.heap.release(res);
+        let _ = ctx.heap.release(s);
+        let _ = ctx.heap.release(res);
         assert_eq!(ctx.heap.live_objects(), 0);
         Ok(())
     }
