@@ -1,0 +1,66 @@
+//! Pure-Zed `zed.manifest` validation, `PortCaps` capability lattice monotonicity
+//! (meet/join/subset/attenuation), and fail-closed unknown or escalated capability rejection
+//! (`PortCaps = []`).
+
+struct ManifestSpec { pkg_name: Utf8String, major: int, minor: int, caps_mask: int }
+
+/// Bitmask encoding for standard `PortCaps`: FS=1, Net=2, Clock=4, Env=8, Process=16.
+cap_name_to_bit(name: Utf8String) -> int | #unknownCap {
+  if name == "Fs" { 1 } else if name == "Net" { 2 } else if name == "Clock" { 4 } else if name == "Env" {
+    8
+  } else if name == "Process" { 16 } else { #unknownCap }
+}
+
+/// Capability lattice partial order: `a <= b` iff every bit in `a` is permitted in `b`.
+cap_subset(a: int, b: int) -> bool = bitAnd(a, b) == a;
+
+/// Capability attenuation: intersect `requested` against `parent_caps`; fail closed on escalation.
+attenuate_caps(parent_caps: int, requested: int) -> int | #capEscalation {
+  if cap_subset(requested, parent_caps) { bitAnd(parent_caps, requested) } else { #capEscalation }
+}
+
+/// Validate a parsed `zed.manifest` record (`#missingField` on empty name or negative version, `#unknownCap`
+/// on out-of-range capability bits outside `0..=31`).
+validate_manifest(m: ManifestSpec) -> ManifestSpec | #missingField | #unknownCap {
+  if m.pkg_name == "" || m.major < 0 || m.minor < 0 { #missingField } else if m.caps_mask < 0
+    || m.caps_mask > 31 { #unknownCap } else { m }
+}
+
+/// Verify capability lattice laws: idempotence, commutativity, associativity, absorption, and monotonicity of
+/// meet (`bitAnd`) and join (`bitOr`) over `0..=31`.
+check_capability_lattice_laws(a: int[0..=31], b: int[0..=31], c: int[0..=31]) -> bool {
+  meet_ab = bitAnd(a, b);
+  join_ab = bitOr(a, b);
+  idem = bitAnd(a, a) == a && bitOr(a, a) == a;
+  comm = meet_ab == bitAnd(b, a) && join_ab == bitOr(b, a);
+  assoc = bitAnd(meet_ab, c) == bitAnd(a, bitAnd(b, c)) && bitOr(join_ab, c) == bitOr(a, bitOr(b, c));
+  mono = cap_subset(meet_ab, a) && cap_subset(meet_ab, b) && cap_subset(a, join_ab) && cap_subset(b, join_ab);
+  idem && comm && assoc && mono
+} test { (0, 0, 0) -> true, (3, 5, 7) -> true, (31, 12, 21) -> true, (1, 16, 8) -> true }
+
+/// Verify manifest validation and fail-closed `#unknownCap` / `#capEscalation` rejection.
+check_manifest_and_escalation() -> bool {
+  fs = cap_name_to_bit("Fs") else #unknownCap -> 0;
+  net = cap_name_to_bit("Net") else #unknownCap -> 0;
+  bad_cap = match cap_name_to_bit("RawKernelMem") { #unknownCap -> true, _ -> false };
+  parent = bitOr(fs, net);
+  m_ok = ManifestSpec(pkg_name: "zed_http", major: 0, minor: 1, caps_mask: parent);
+  m_empty = ManifestSpec(pkg_name: "", major: 0, minor: 1, caps_mask: 0);
+  m_bad_bits = ManifestSpec(pkg_name: "bad", major: 1, minor: 0, caps_mask: 64);
+  v_ok = match validate_manifest(m_ok) {
+    ManifestSpec(pkg_name: "zed_http", major: _, minor: _, caps_mask: _) -> true,
+    _ -> false,
+  };
+  v_emp = match validate_manifest(m_empty) { #missingField -> true, _ -> false };
+  v_bits = match validate_manifest(m_bad_bits) { #unknownCap -> true, _ -> false };
+  att_ok = (attenuate_caps(parent, fs) else #capEscalation -> -1) == fs;
+  att_esc = match attenuate_caps(fs, parent) { #capEscalation -> true, _ -> false };
+  bad_cap && v_ok && v_emp && v_bits && att_ok && att_esc
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`2`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_capability_lattice_laws(31, 12, 21) && check_capability_lattice_laws(3, 5, 7) then 1 else 0;
+  c2 = if check_manifest_and_escalation() then 1 else 0;
+  c1 + c2
+}

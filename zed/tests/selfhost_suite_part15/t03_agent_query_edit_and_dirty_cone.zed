@@ -1,0 +1,76 @@
+//! Pure-Zed AST query/edit atomicity, symbol lookup, and deterministic dirty-cone reverse-dependency
+//! invalidation including cycle termination (`PortCaps = []`).
+
+struct SpanEdit { start: int, stop: int, delta: int }
+
+/// Validate a sorted batch of span edits against `buf_len`: rejects OOB, inverted spans, or overlapping
+/// ranges fail-closed with `#editConflict`.
+validate_atomic_edits(edits: [SpanEdit], buf_len: int) -> int | #editConflict {
+  st = loop i {
+    initial .ok = true;
+    initial .prev_stop = 0;
+    initial .net_delta = 0;
+    while i < edits.len && ok;
+    e = edits[i] else #outOfBounds -> SpanEdit(start: -1, stop: -1, delta: 0);
+    valid = e.start >= prev_stop && e.start <= e.stop && e.stop <= buf_len;
+    ok' = ok && valid;
+    prev_stop' = e.stop;
+    net_delta' = net_delta + e.delta;
+  };
+  if st.ok { buf_len + st.net_delta } else { #editConflict }
+}
+
+/// Compute transitive dirty-cone bitmask over a 6-node module graph (`adj[u]` is bitmask of direct dependents
+/// of `u`) starting from `seed_mask`. Terminates cleanly on cycles!
+dirty_cone_mask(adj: [int], seed_mask: int) -> int {
+  loop step {
+    initial .dirty = seed_mask;
+    initial .changed = true;
+    while step < 8 && changed;
+    next = loop u {
+      initial .acc = dirty;
+      while u < adj.len;
+      bit = shl(1, u);
+      deps = adj[u] else #outOfBounds -> 0;
+      acc' = if bitAnd(dirty, bit) != 0 then bitOr(acc, deps) else acc;
+    }.acc;
+    changed' = next != dirty;
+    dirty' = next;
+  }.dirty
+}
+
+/// Verify atomic edit batch acceptance and fail-closed overlap/OOB conflict rejection.
+check_atomic_edits() -> bool {
+  good = [
+    SpanEdit(start: 2, stop: 5, delta: 2),
+    SpanEdit(start: 5, stop: 9, delta: -1),
+    SpanEdit(start: 12, stop: 15, delta: 3),
+  ];
+  overlap = [SpanEdit(start: 2, stop: 7, delta: 1), SpanEdit(start: 6, stop: 10, delta: 1)];
+  oob = [SpanEdit(start: 18, stop: 25, delta: 0)];
+  inverted = [SpanEdit(start: 8, stop: 4, delta: 0)];
+  r_good = (validate_atomic_edits(good, 20) else #editConflict -> -1) == 24;
+  r_ov = match validate_atomic_edits(overlap, 20) { #editConflict -> true, _ -> false };
+  r_oob = match validate_atomic_edits(oob, 20) { #editConflict -> true, _ -> false };
+  r_inv = match validate_atomic_edits(inverted, 20) { #editConflict -> true, _ -> false };
+  r_good && r_ov && r_oob && r_inv
+} test { () -> true }
+
+/// Verify dirty-cone isolation on a DAG and deterministic fixpoint termination on a cycle.
+check_dirty_cone() -> bool {
+  // DAG: 0 -> 1 -> 2, 0 -> 3; isolated component 4 -> 5
+  dag = [10, 4, 0, 0, 32, 0];
+  cone0 = dirty_cone_mask(dag, 1);
+  cone4 = dirty_cone_mask(dag, 16);
+  // Cycle: 0 -> 1 -> 2 -> 0; isolated node 3
+  cyc = [2, 4, 1, 0];
+  cone_cyc = dirty_cone_mask(cyc, 1);
+  cone0 == 15 && cone4 == 48 && bitAnd(cone0, 48) == 0 && cone_cyc == 7
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`2`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_atomic_edits() then 1 else 0;
+  c2 = if check_dirty_cone() then 1 else 0;
+  c1 + c2
+}

@@ -1,0 +1,82 @@
+//! Pure-Zed canonical formatting idempotence (`fmt(fmt(x)) == fmt(x)`), ZedDoc link resolution, and strict
+//! doc-lint negative controls (`PortCaps = []`).
+
+struct DocDecl { name: Utf8String, is_pub: bool, has_doc: bool, doc_len: int, link_target: Utf8String }
+
+/// Canonicalize an ASCII whitespace-separated token stream represented as byte codes: collapses repeated
+/// spaces (`32`), trims leading/trailing spaces, and preserves tokens.
+canon_fmt_bytes(bs: [int]) -> [int] {
+  n = bs.len;
+  trimmed = loop i {
+    initial .out: [int] = [];
+    initial .prev_space = true;
+    while i < n;
+    c = bs[i] else #outOfBounds -> 32;
+    is_sp = c == 32 || c == 9;
+    out' = if is_sp { if prev_space then out else out.push(32) } else { out.push(c) };
+    prev_space' = is_sp;
+  }.out;
+  m = trimmed.len;
+  if m > 0 && (trimmed[m - 1] else #outOfBounds -> 0) == 32 {
+    loop i {
+      initial .res: [int] = [];
+      while i < m - 1;
+      v = trimmed[i] else #outOfBounds -> 0;
+      res' = res.push(v);
+    }.res
+  } else { trimmed }
+}
+
+/// Verify canonical formatter idempotence (`fmt(fmt(x)) == fmt(x)`) across dirty inputs.
+check_fmt_idempotence(raw: [int]) -> bool {
+  once = canon_fmt_bytes(raw);
+  twice = canon_fmt_bytes(once);
+  once == twice
+} test {
+  [] -> true,
+  [32, 32, 9] -> true,
+  [32, 102, 110, 32, 32, 120, 32] -> true,
+  [97, 9, 9, 98, 32, 99] -> true,
+}
+
+/// Check whether `target` exists in the exported declaration list.
+symbol_exists(decls: [DocDecl], target: Utf8String) -> bool {
+  loop i {
+    initial .found = false;
+    while i < decls.len && !found;
+    d = decls[i]
+      else #outOfBounds -> DocDecl(name: "", is_pub: false, has_doc: false, doc_len: 0, link_target: "");
+    found' = d.name == target;
+  }.found
+}
+
+/// Strict ZedDoc linter: public decls must have non-empty docs and valid `[target]` links.
+lint_doc_decl(decls: [DocDecl], d: DocDecl) -> int | #missingDoc | #emptyDoc | #brokenDocLink {
+  if d.is_pub && !d.has_doc { #missingDoc } else if d.has_doc && d.doc_len <= 0 {
+    #emptyDoc
+  } else if d.link_target != "" && !symbol_exists(decls, d.link_target) { #brokenDocLink } else { 1 }
+}
+
+/// Verify ZedDoc link resolution and strict doc-lint fail-closed negative controls.
+check_docgen_and_lint() -> bool {
+  d_ok = DocDecl(name: "parse", is_pub: true, has_doc: true, doc_len: 24, link_target: "Token");
+  d_tok = DocDecl(name: "Token", is_pub: true, has_doc: true, doc_len: 12, link_target: "");
+  d_priv = DocDecl(name: "helper", is_pub: false, has_doc: false, doc_len: 0, link_target: "");
+  d_nodoc = DocDecl(name: "bad_pub", is_pub: true, has_doc: false, doc_len: 0, link_target: "");
+  d_empty = DocDecl(name: "empty_doc", is_pub: true, has_doc: true, doc_len: 0, link_target: "");
+  d_broken = DocDecl(name: "bad_link", is_pub: true, has_doc: true, doc_len: 15, link_target: "Ghost");
+  decls = [d_ok, d_tok, d_priv];
+  r_ok = match lint_doc_decl(decls, d_ok) { 1 -> true, _ -> false };
+  r_priv = match lint_doc_decl(decls, d_priv) { 1 -> true, _ -> false };
+  r_miss = match lint_doc_decl(decls, d_nodoc) { #missingDoc -> true, _ -> false };
+  r_emp = match lint_doc_decl(decls, d_empty) { #emptyDoc -> true, _ -> false };
+  r_brk = match lint_doc_decl(decls, d_broken) { #brokenDocLink -> true, _ -> false };
+  r_ok && r_priv && r_miss && r_emp && r_brk
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`2`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_fmt_idempotence([32, 102, 110, 32, 32, 120, 32]) && check_fmt_idempotence([]) then 1 else 0;
+  c2 = if check_docgen_and_lint() then 1 else 0;
+  c1 + c2
+}

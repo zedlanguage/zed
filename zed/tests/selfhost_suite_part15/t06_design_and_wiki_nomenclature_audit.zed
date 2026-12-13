@@ -1,0 +1,85 @@
+//! Pure-Zed language semantics & nomenclature audit: DotAssign primed-read DAG scheduling (simultaneous state
+//! swap without temporaries), Form 3 loop tail semantics, SI physical dimension algebra + unit-preserving
+//! kinematics derivative, and constant-time `@cryptosafe` isolation negative controls (`PortCaps = []`).
+
+struct Dim { m: int, l: int, t: int }
+
+/// DotAssign primed-read DAG scheduling: simultaneous `(a, b) -> (b, a + b)` without a temp.
+fib_simultaneous_swap(n: int[0..=30]) -> int {
+  loop i {
+    initial .a = 0;
+    initial .b = 1;
+    while i < n;
+    a' = b;
+    b' = a + b;
+  }.a
+} test { 0 -> 0, 1 -> 1, 10 -> 55, 20 -> 6765 }
+
+/// Form 3 loop tail semantics: multi-field exposed record returned directly from `loop`.
+form3_loop_stats(n: int[0..=100]) -> (int, int) {
+  st = loop i {
+    initial .sum = 0;
+    initial .sq_sum = 0;
+    while i < n;
+    sum' = sum + i;
+    sq_sum' = sq_sum + i * i;
+  };
+  (st.sum, st.sq_sum)
+}
+
+/// SI dimension multiplication (exponents add).
+dim_mul(a: Dim, b: Dim) -> Dim = Dim(m: a.m + b.m, l: a.l + b.l, t: a.t + b.t);
+
+/// SI dimension division (exponents subtract).
+dim_div(a: Dim, b: Dim) -> Dim = Dim(m: a.m - b.m, l: a.l - b.l, t: a.t - b.t);
+
+/// Checked SI dimension addition: rejects mismatched dimensions fail-closed with `#dimMismatch`.
+dim_add_checked(a: Dim, b: Dim) -> Dim | #dimMismatch {
+  if a.m == b.m && a.l == b.l && a.t == b.t { a } else { #dimMismatch }
+}
+
+/// Constant-time branchless select (`mask == -1` selects `a`, `mask == 0` selects `b`).
+ct_select(mask: int, a: int, b: int) -> int = bitOr(bitAnd(a, mask), bitAnd(b, bitXor(mask, -1)));
+
+/// Taint-isolation gate: secret values (`is_secret == true`) MUST NOT flow to public sink (`#taintLeak`).
+publish_checked(val: int, is_secret: bool) -> int | #taintLeak {
+  if is_secret { #taintLeak } else { val }
+}
+
+/// Verify SI dimension algebra, unit-preserving derivative `d(0.5*g*t^2)/dt == g*t`, and `#dimMismatch`.
+check_dimensions_and_deriv() -> bool {
+  len_d = Dim(m: 0, l: 1, t: 0);
+  time_d = Dim(m: 0, l: 0, t: 1);
+  mass_d = Dim(m: 1, l: 0, t: 0);
+  vel_d = dim_div(len_d, time_d);
+  acc_d = dim_div(vel_d, time_d);
+  force_d = dim_mul(mass_d, acc_d);
+  // Central finite difference for x(t) = 0.5 * 9.8 * t^2 at t = 3.0 -> v(3.0) = 29.4
+  g = 9.8;
+  t = 3.0;
+  h = 0.0001;
+  xp = 0.5 * g * (t + h) * (t + h);
+  xm = 0.5 * g * (t - h) * (t - h);
+  dv = (xp - xm) / (2.0 * h);
+  same_ok = match dim_add_checked(vel_d, vel_d) { Dim(m: 0, l: 1, t: -1) -> true, _ -> false };
+  mismatch_ok = match dim_add_checked(vel_d, acc_d) { #dimMismatch -> true, _ -> false };
+  force_d.m == 1 && force_d.l == 1 && force_d.t == -2 && fabs(dv - g * t) <= 0.0001 && same_ok && mismatch_ok
+} test { () -> true }
+
+/// Verify Form 3 loop tail, branchless `ct_select`, and `#taintLeak` negative control.
+check_loop_and_cryptosafe() -> bool {
+  (s, sq) = form3_loop_stats(10);
+  sel_a = ct_select(-1, 1234, 5678);
+  sel_b = ct_select(0, 1234, 5678);
+  pub_ok = (publish_checked(42, false) else #taintLeak -> -1) == 42;
+  leak_blocked = match publish_checked(99, true) { #taintLeak -> true, _ -> false };
+  s == 45 && sq == 285 && sel_a == 1234 && sel_b == 5678 && pub_ok && leak_blocked
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`3`) for 4-way differential parity.
+main() -> int {
+  c1 = if fib_simultaneous_swap(20) == 6765 && fib_simultaneous_swap(0) == 0 then 1 else 0;
+  c2 = if check_dimensions_and_deriv() then 1 else 0;
+  c3 = if check_loop_and_cryptosafe() then 1 else 0;
+  c1 + c2 + c3
+}
