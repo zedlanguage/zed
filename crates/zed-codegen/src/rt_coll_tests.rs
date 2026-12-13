@@ -753,6 +753,7 @@ fn rt_flat_vec_shims_and_oom_paths() {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "direct C-ABI shim test for Wave O16 paths")]
 fn wave_o16_large_record_heap_pairs_and_rope_bytes_len() {
     use crate::rt_atoms::zed_jit_record_make_owned;
     let at = AtomTable::default();
@@ -780,17 +781,23 @@ fn wave_o16_large_record_heap_pairs_and_rope_bytes_len() {
             zed_jit_record_make_owned(c, a, bad_k.as_ptr(), bad_k.len()),
             Word::atom(at.type_mismatch)
         );
-        // Cover flat_concat fast path + RopeLeaf + BytesSlice in rt_coll::word_len_u128.
+        // Cover flat_concat fast path + heap RopeLeaf + heap BytesSlice (> 14 B) in word_len_u128.
         let fl1 = (*c).heap.alloc_flat_i64(&[1, 2], 2).unwrap_or(Word::unit());
         let fl2 = (*c).heap.alloc_flat_i64(&[3, 4], 2).unwrap_or(Word::unit());
         let fl3 = c2(zed_jit_pvec_concat_owned, c, a, fl1, fl2);
         assert_eq!(c1(zed_jit_len, c, a, fl3), Word::int(4));
         let _ = (*c).heap.dec_rc(fl3);
-        let rope = (*c).heap.alloc_rope_leaf("hello").unwrap_or(Word::unit());
-        assert_eq!(c1(zed_jit_len, c, a, rope), Word::int(5));
+        let rope = (*c)
+            .heap
+            .alloc_rope_str("hello world longer than 14 bytes")
+            .unwrap_or(Word::unit());
+        assert_eq!(c1(zed_jit_len, c, a, rope), Word::int(32));
         let _ = (*c).heap.dec_rc(rope);
-        let bs = (*c).heap.alloc_bytes(b"abc").unwrap_or(Word::unit());
-        assert_eq!(c1(zed_jit_len, c, a, bs), Word::int(3));
+        let bs = (*c)
+            .heap
+            .alloc_bytes(b"0123456789abcdef")
+            .unwrap_or(Word::unit());
+        assert_eq!(c1(zed_jit_len, c, a, bs), Word::int(16));
         let _ = (*c).heap.dec_rc(bs);
         assert_eq!((*c).heap.live_objects(), 0);
     }
