@@ -478,4 +478,37 @@ fn ml_view_edge_queries_are_total() {
     assert!(ev.loop_of(v_g_oob).is_none());
     assert!(ev.loop_of(v_tg_empty).is_none());
     assert!(ev.loop_of(v_rm_const).is_none());
+    assert!(ev.accumulators(RegionId(99_999)).is_empty());
+    assert!(ev.loop_of(v_p).is_none());
+    assert!(ev.free_uses(RegionId(99_999)).is_empty());
+    // Cover split_mul pred(l) branch and both-false None branch.
+    let mut bmul = ModuleBuilder::new();
+    let (_, rmul, pmul) = bmul
+        .begin_function(
+            SymId(77),
+            &[
+                ParamSpec::new(EdgeFact::typed(ZirType::Int)),
+                ParamSpec::new(EdgeFact::typed(ZirType::Int)),
+            ],
+            true,
+            sp,
+        )
+        .expect("rmul");
+    let (_, mv) = bmul
+        .emit_prim(
+            rmul,
+            PrimOp::Mul,
+            &[pmul[0], pmul[1]],
+            EdgeFact::typed(ZirType::Int),
+            sp,
+        )
+        .expect("mv");
+    bmul.set_region_results(rmul, &[mv]).expect("rmr");
+    let mmul = bmul.finish();
+    let vmul = MlView::new(&mmul);
+    assert_eq!(
+        super::split_mul(&vmul, mv, |v| v == pmul[0]),
+        Some((pmul[1], pmul[0]))
+    );
+    assert_eq!(super::split_mul(&vmul, mv, |_| false), None);
 }

@@ -284,4 +284,7 @@ fn strides_covers_shl_mul_commuted_and_non_unit_rejection() {
     assert_eq!(strides(&view, mul_inv_l, ob, ib, 0), Some((0, 0)));
     assert_eq!(strides(&view, mul_non_inv, ob, ib, 0), None);
     assert!(lift_nest(&view, out_nid, ob, in_nid, ib, &BatchLiftConfig::default()).is_none());
+    assert_eq!(enclosing_theta(&view, out_nid), None);
+    assert_eq!(enclosing_theta(&view, in_nid), Some((out_nid, ob)));
+    assert_eq!(strides(&view, c1, ob, ib, 0), Some((0, 0)));
 }

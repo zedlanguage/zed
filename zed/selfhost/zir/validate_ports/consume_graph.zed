@@ -41,7 +41,7 @@ import zir.validate_ports.state_graph_ext.{func_get, node_get, region_get};
 
 import zir.par_fork_io.{par_node_fwd_inputs};
 
-import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, OptRegionId};
+import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, NodeKind, OptRegionId};
 
 /// Forwarding layout of one child region: [p_off] (first param), [r_off] (first result), [back] (loop back
 /// edge), [blocker] (direct callee sym, `-1` = none).
@@ -199,7 +199,38 @@ local add_apply_tag_edges(
 /// - [nid]: Node handle.
 ///
 /// ## Returns
-/// The extended edge list.
+/// The extended edge list. Adds branch-forwarding edges for `#gamma` or `#parBool` node [nid] across
+/// [branches] in [m].
+local add_branch_tag_edges(
+  m: ZirModule,
+  hubs: HubLayout,
+  e: TagEdges,
+  nid: int,
+  kind: NodeKind,
+  branches: IdSpan,
+  ins: [ValueId],
+  outs: [ValueId],
+  plain: TagCfg,
+) -> TagEdges {
+  empty_r: [RegionId] = [];
+  brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(s) -> s, #none -> empty_r };
+  fwd = par_node_fwd_inputs(kind, ins);
+  match atom_bubble_guarded_val(m, nid, brs) {
+    #some(_) -> {
+      e0 = add_tag_edges(m, hubs, e, get_int(brs, 0, -1), fwd, outs, plain);
+      tail_outs = loop i {
+        initial acc: [ValueId] = [];
+        while i + 1 < outs.len;
+        acc' = acc.push(get_int(outs, i + 1, -1));
+        acc'
+      };
+      add_tag_edges(m, hubs, e0, get_int(brs, 1, -1), fwd, tail_outs, plain with { r_off = 1 })
+    },
+    #none -> add_tag_edges_all(m, hubs, e, brs, fwd, outs, plain),
+  }
+}
+
+/// Collects forwarding edges for one node [nid] inside [rid]/[reg], using [m], [hubs], and [e].
 local collect_node_tag_edges(
   m: ZirModule,
   hubs: HubLayout,
@@ -209,7 +240,6 @@ local collect_node_tag_edges(
   nid: int,
 ) -> TagEdges {
   empty_v: [ValueId] = [];
-  empty_r: [RegionId] = [];
   ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
   outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
   plain = TagCfg(p_off: 0, r_off: 0, back: false, blocker: -1);
@@ -230,40 +260,8 @@ local collect_node_tag_edges(
         acc'
       },
       #apply(target) -> add_apply_tag_edges(m, hubs, e, target, ins, outs),
-      #gamma(branches) -> {
-        brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(s) -> s, #none -> empty_r };
-        fwd = par_node_fwd_inputs(n.kind, ins);
-        match atom_bubble_guarded_val(m, nid, brs) {
-          #some(_) -> {
-            e0 = add_tag_edges(m, hubs, e, get_int(brs, 0, -1), fwd, outs, plain);
-            tail_outs = loop i {
-              initial acc: [ValueId] = [];
-              while i + 1 < outs.len;
-              acc' = acc.push(get_int(outs, i + 1, -1));
-              acc'
-            };
-            add_tag_edges(m, hubs, e0, get_int(brs, 1, -1), fwd, tail_outs, plain with { r_off = 1 })
-          },
-          #none -> add_tag_edges_all(m, hubs, e, brs, fwd, outs, plain),
-        }
-      },
-      #parBool(_, _, branches) -> {
-        brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(s) -> s, #none -> empty_r };
-        fwd = par_node_fwd_inputs(n.kind, ins);
-        match atom_bubble_guarded_val(m, nid, brs) {
-          #some(_) -> {
-            e0 = add_tag_edges(m, hubs, e, get_int(brs, 0, -1), fwd, outs, plain);
-            tail_outs = loop i {
-              initial acc: [ValueId] = [];
-              while i + 1 < outs.len;
-              acc' = acc.push(get_int(outs, i + 1, -1));
-              acc'
-            };
-            add_tag_edges(m, hubs, e0, get_int(brs, 1, -1), fwd, tail_outs, plain with { r_off = 1 })
-          },
-          #none -> add_tag_edges_all(m, hubs, e, brs, fwd, outs, plain),
-        }
-      },
+      #gamma(branches) -> add_branch_tag_edges(m, hubs, e, nid, n.kind, branches, ins, outs, plain),
+      #parBool(_, _, branches) -> add_branch_tag_edges(m, hubs, e, nid, n.kind, branches, ins, outs, plain),
       #parFork(_, _, _, _) -> add_par_or_dag_tag_edges(m, hubs, e, n.kind, ins, outs),
       #dagSchedule(_, _, _) -> add_par_or_dag_tag_edges(m, hubs, e, n.kind, ins, outs),
       #theta(body) -> add_tag_edges(

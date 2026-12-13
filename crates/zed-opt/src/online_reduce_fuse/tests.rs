@@ -329,4 +329,68 @@ fn builder_of_and_ml_view_cover_direct_apply_const_acc_and_forwarded_gamma() {
     assert_eq!(builder_of(&view, call_outs[0]), Some(th_nid));
     assert_eq!(view.accumulators(tb).len(), 1);
     assert!(view.loops_feeding(g_outs[0], 0).is_empty());
+
+    // Cover uses_exp closure with Some(&interner) hitting both non-exp and "exp" callees.
+    let mut b_exp = ModuleBuilder::new();
+    let (f_exp, r_exp, p_exp) = b_exp
+        .begin_function(
+            it.intern("exp"),
+            &[ParamSpec::new(int_f.clone())],
+            false,
+            sp,
+        )
+        .expect("fexp");
+    b_exp.set_region_results(r_exp, &[p_exp[0]]).expect("rexp");
+    let (f_oth, r_oth, p_oth) = b_exp
+        .begin_function(
+            it.intern("other"),
+            &[ParamSpec::new(int_f.clone())],
+            false,
+            sp,
+        )
+        .expect("foth");
+    b_exp.set_region_results(r_oth, &[p_oth[0]]).expect("roth");
+    let (_, r_m, p_m) = b_exp
+        .begin_function(
+            it.intern("m_exp"),
+            &[ParamSpec::new(int_f.clone())],
+            true,
+            sp,
+        )
+        .expect("rm");
+    let (tb_e, tp_e) = b_exp
+        .create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])
+        .expect("tbe");
+    let (_, cf_e) = b_exp
+        .emit_const(tb_e, ConstVal::Bool(false), bool_f.clone(), sp)
+        .expect("cfe");
+    let (_, eo1) = b_exp
+        .emit_apply(
+            tb_e,
+            zed_zir::ApplyTarget::Direct(f_oth),
+            &[tp_e[0]],
+            std::slice::from_ref(&int_f),
+            sp,
+        )
+        .expect("eo1");
+    let (_, eo2) = b_exp
+        .emit_apply(
+            tb_e,
+            zed_zir::ApplyTarget::Direct(f_exp),
+            &[eo1[0]],
+            std::slice::from_ref(&int_f),
+            sp,
+        )
+        .expect("eo2");
+    b_exp
+        .set_region_results(tb_e, &[cf_e, eo2[0]])
+        .expect("tber");
+    let (th_e, _) = b_exp
+        .emit_theta(r_m, tb_e, &[p_m[0]], std::slice::from_ref(&int_f), sp)
+        .expect("the");
+    b_exp.set_region_results(r_m, &[p_m[0]]).expect("rmr");
+    let m_exp = b_exp.finish();
+    let v_exp = MlView::new(&m_exp);
+    assert!(uses_exp(&v_exp, Some(&it), &[th_e], &[1]));
+    assert!(!uses_exp(&v_exp, Some(&it), &[th_e], &[0]));
 }
