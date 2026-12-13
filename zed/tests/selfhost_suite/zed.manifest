@@ -1,0 +1,5 @@
+// Self-contained pure-Zed verification suite manifest (`PortCaps = []`).
+// All modules under `zed/tests/selfhost_suite/` are strictly pure with zero ambient port grants.
+
+version = "0.1.0";
+compiler = "0.1.0";

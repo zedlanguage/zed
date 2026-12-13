@@ -1,0 +1,99 @@
+//! Text declarative grammars (`struct ... grammar`, `matching grammar`) with lossless
+//! `parseText`/`serializeText` round-trips, `parseTextRecovering` batch error isolation, fail-closed
+//! `#syntaxError(pos:)`, and text codec combinators (`csv`, `tsv`, `escaped`).
+//!
+//! - Covers gaps vs: crates/zed-driver/tests/r7_user_grammar_parity.rs,
+//!   crates/zed-syntax/tests/user_grammar.rs, crates/zed-driver/tests/r5_codec_text.rs
+//!
+//! Verifies double round-trip idempotency, exact error byte positions, and union command grammars.
+
+/// Alphabetic identifier token for the key-value text grammar.
+type Ident = Utf8String matching grammar { alpha+ };
+
+/// Signed integer literal token for the key-value text grammar.
+type SignedNum = Utf8String matching grammar { "-"? digit+ };
+
+/// Single `key=value` setting entry.
+struct Setting grammar { key: Ident "=" val: SignedNum }
+
+/// Braced list of comma-separated `key=value` settings.
+struct ConfigDoc grammar { "{" entries: Setting* sep "," "}" }
+
+/// Command `set <key> <val>` in a text protocol.
+struct SetCmd grammar { "set" key: Ident val: SignedNum }
+
+/// Command `del <key>` in a text protocol.
+struct DelCmd grammar { "del" key: Ident }
+
+/// Closed union of text protocol commands.
+type Cmd = SetCmd | DelCmd;
+
+/// Canonicalizes a `ConfigDoc` text snippet or returns `"err:<pos>"`.
+///
+/// ## Params
+/// - [text]: Raw config document text.
+///
+/// ## Returns
+/// Canonical serialized text or error string with byte position.
+canon_config(text: Utf8String) -> Utf8String = match ConfigDoc.parseText(text) {
+  #syntaxError(pos:) -> "err:${pos}",
+  doc -> doc.serializeText,
+} test { "{ a = 1 , b = -20 }" -> "{a=1,b=-20}", "{}" -> "{}", "{a=1,}" -> "err:5" }
+
+/// Counts valid vs malformed `ConfigDoc` lines using `parseTextRecovering`.
+///
+/// ## Params
+/// - [batch]: Newline-delimited config documents.
+///
+/// ## Returns
+/// Pair `(valid_count, error_count)`.
+count_recovered_configs(batch: Utf8String) -> (int, int) {
+  rows = ConfigDoc.parseTextRecovering(batch, "\n");
+  st = loop i {
+    initial .ok_n = 0;
+    initial .err_n = 0;
+    while i < rows.len;
+    row = rows[i] else #outOfBounds -> ConfigDoc(entries: []);
+    is_err = match row { #syntaxError(_) -> true, _ -> false };
+    ok_n' = if is_err then ok_n else ok_n + 1;
+    err_n' = if is_err then err_n + 1 else err_n;
+  };
+  (st.ok_n, st.err_n)
+}
+
+/// Verifies double round-trip idempotency and batch error recovery for `ConfigDoc` text grammar.
+test_text_config_roundtrip_and_recovery() -> bool {
+  c0 = canon_config("{ alpha = 42 , beta = -7 }");
+  c1 = canon_config(c0);
+  batch = "{x=1}\n{bad 2}\n{y=-9}\n{z=3,}";
+  (ok_n, err_n) = count_recovered_configs(batch);
+  c0 == "{alpha=42,beta=-7}" && c1 == c0 && ok_n == 2 && err_n == 2
+}
+
+/// Verifies union command grammar `Cmd = SetCmd | DelCmd` round-trip and error reporting.
+test_text_cmd_union_roundtrip() -> bool {
+  r_set = match Cmd.parseText("set rate 120") { #syntaxError(_) -> "", cmd -> Cmd.serializeText(cmd) };
+  r_del = match Cmd.parseText("del rate") { #syntaxError(_) -> "", cmd -> Cmd.serializeText(cmd) };
+  r_bad = match Cmd.parseText("noop 123") { #syntaxError(pos:) -> pos == 0, _ -> false };
+  r_set == "set rate 120" && r_del == "del rate" && r_bad
+}
+
+/// Verifies built-in text codecs (`csv`, `tsv`, `escaped`) round-trip quoted/escaped characters.
+test_text_codec_combinators() -> bool {
+  rows = [["a,b", "q\"r"], ["c", "d"]];
+  csv_enc = csv(#rfc4180).encode(rows) else _ -> "";
+  csv_dec = csv(#rfc4180).decode(csv_enc) else _ -> [];
+  t_rows = [["k\tv", "back\\slash"]];
+  tsv_enc = tsv(#ianaEscaped).encode(t_rows) else _ -> "";
+  tsv_dec = tsv(#ianaEscaped).decode(tsv_enc) else _ -> [];
+  esc_enc = escaped().encode("x\ty\nz") else _ -> "";
+  esc_dec = escaped().decode(esc_enc) else _ -> "";
+  csv_dec == rows && tsv_dec == t_rows && esc_dec == "x\ty\nz"
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_text_config_roundtrip_and_recovery(),
+  test_text_cmd_union_roundtrip(),
+  test_text_codec_combinators(),
+].where(b -> b).len;

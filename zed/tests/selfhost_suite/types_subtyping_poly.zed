@@ -1,0 +1,254 @@
+//! Subtyping, union/intersection/negation types, occurrence narrowing (`is`, `is not`, `||`, De Morgan,
+//! `|||`), parameterized algebraic types, and polymorphic/overloaded functions.
+//!
+//! - Covers gaps vs: crates/zed-types/tests/union_narrow.rs, crates/zed-types/tests/union_narrow_edges.rs,
+//!   crates/zed-check/tests/b08_regressions.rs, crates/zed-driver/tests/r3_r2_t3_parity.rs
+//!
+//! Verifies semantic subtyping across refined integer domains, structural record width subtyping,
+//! union/intersection/negation types, flow-sensitive occurrence narrowing, generic `Opt(T)`/`PairBox(A, B)`,
+//! ad-hoc overloaded functions, and higher-order combinators.
+
+/// Generic optional union parameterized by element type [T].
+type Opt(T) = T | #none;
+
+/// Generic immutable box holding a pair of values.
+struct PairBox(A, B) { first: A, second: B }
+
+/// Closed heterogeneous scalar union for occurrence narrowing tests.
+type Scalar = int | Utf8String | bool;
+
+/// Accepts any `int` and doubles it; callable with any refined sub-domain `int[a..=b]`.
+///
+/// ## Params
+/// - [n]: Integer value.
+///
+/// ## Returns
+/// `2 * n`.
+double_any_int(n: int) -> int = n * 2 test { 0 -> 0, 7 -> 14, -3 -> -6 }
+
+/// Accepts a narrow sub-domain `int[0..=10]` and widens it to `int[0..=100]`.
+///
+/// ## Params
+/// - [small]: Bounded small integer.
+///
+/// ## Returns
+/// `small * small`, statically within `0..=100`.
+widen_square(small: int[0..=10]) -> int[0..=100] = small * small test { 0 -> 0, 5 -> 25, 10 -> 100 }
+
+/// Demonstrates structural width subtyping on records: requires only `{ id: int }`.
+///
+/// ## Params
+/// - [r]: Record containing at least an integer `id` field.
+///
+/// ## Returns
+/// `r.id + 1`.
+next_id(r: { id: int }) -> int = r.id + 1;
+
+/// Projects the first slot of an intersection type `(int, int | #boom) & (int, Any)`.
+///
+/// ## Params
+/// - [x]: Tuple inhabiting the intersection type.
+///
+/// ## Returns
+/// First integer slot (or `#boom` if propagated).
+inter_tuple_first(x: (int, int | #boom) & (int, Any)) -> int | #boom {
+  (a, _) = x;
+  a
+} test { (42, #boom) -> #boom, (9, 10) -> 9 }
+
+/// Projects the first slot of a negated intersection `(int, int | #boom) & !(bool, bool)`.
+///
+/// ## Params
+/// - [x]: Tuple inhabiting the difference/intersection type.
+///
+/// ## Returns
+/// First integer slot.
+neg_inter_tuple_first(x: (int, int | #boom) & !(bool, bool)) -> int | #boom {
+  (a, _) = x;
+  a
+} test { (77, #boom) -> #boom, (12, 34) -> 12 }
+
+/// Demonstrates flow-sensitive occurrence narrowing via `is` on `int | #missing`.
+///
+/// ## Params
+/// - [v]: Integer or `#missing` sentinel.
+///
+/// ## Returns
+/// `v * 10` when [v] is an `int`, otherwise `-1`.
+narrow_int_or_missing(v: int | #missing) -> int = if v is int then v * 10 else -1 test {
+  4 -> 40,
+  -2 -> -20,
+  #missing -> -1,
+}
+
+/// Narrows `Scalar` to `int | Utf8String` via disjunction `(x is int) || (x is Utf8String)`.
+///
+/// ## Params
+/// - [x]: Scalar union value.
+///
+/// ## Returns
+/// [x] narrowed to `int | Utf8String`, or `0` when [x] is `bool`.
+or_narrow(x: Scalar) -> int | Utf8String = if x is int || x is Utf8String { x } else { 0 } test {
+  5 -> 5,
+  "hi" -> "hi",
+  true -> 0,
+}
+
+/// Narrows `Scalar` to `int | Utf8String` via De Morgan negation `!(x is not int && x is not Utf8String)`.
+///
+/// ## Params
+/// - [x]: Scalar union value.
+///
+/// ## Returns
+/// [x] narrowed to `int | Utf8String`, or `0` when [x] is `bool`.
+de_morgan_narrow(x: Scalar) -> int | Utf8String = if !(x is not int && x is not Utf8String) { x } else {
+  0
+} test { 9 -> 9, "ok" -> "ok", false -> 0 }
+
+/// Narrows `Scalar` to `int | Utf8String` via parallel boolean disjunction `|||`.
+///
+/// ## Params
+/// - [x]: Scalar union value.
+///
+/// ## Returns
+/// [x] narrowed to `int | Utf8String`, or `0` when [x] is `bool`.
+par_or_narrow(x: Scalar) -> int | Utf8String = if x is int ||| x is Utf8String { x } else { 0 } test {
+  12 -> 12,
+  "zed" -> "zed",
+  true -> 0,
+}
+
+/// Demonstrates occurrence narrowing on parameterized `Opt(int)`.
+///
+/// ## Params
+/// - [m]: Optional integer (`int | #none`).
+/// - [fallback]: Default value when [m] is `#none`.
+///
+/// ## Returns
+/// Narrowed integer or [fallback].
+unwrap_opt_int(m: Opt(int), fallback: int) -> int = if m is int then m else fallback test {
+  (19, 0) -> 19,
+  (#none, 7) -> 7,
+}
+
+/// Polymorphic overloaded weight function on `int`: returns `abs(x)`.
+///
+/// ## Params
+/// - [x]: Integer value.
+///
+/// ## Returns
+/// Absolute value of [x].
+weight(x: int) -> int = abs(x);
+
+/// Polymorphic overloaded weight function on `Utf8String`: returns string length.
+///
+/// ## Params
+/// - [s]: UTF-8 string value.
+///
+/// ## Returns
+/// Length of [s].
+weight(s: Utf8String) -> int = s.len;
+
+/// Polymorphic overloaded weight function on `bool`: returns `1` for `true`, `0` for `false`.
+///
+/// ## Params
+/// - [b]: Boolean value.
+///
+/// ## Returns
+/// `1` if [b] is `true`, otherwise `0`.
+weight(b: bool) -> int = if b then 1 else 0;
+
+/// Higher-order integer function composition `(f o g)(x) = f(g(x))`.
+///
+/// ## Params
+/// - [f]: Outer integer transform.
+/// - [g]: Inner integer transform.
+/// - [x]: Input integer.
+///
+/// ## Returns
+/// `f(g(x))`.
+compose_int(f: int -> int, g: int -> int, x: int) -> int = f(g(x));
+
+/// Applies an integer endomorphism [f] twice to [x].
+///
+/// ## Params
+/// - [f]: Unary integer function.
+/// - [x]: Seed value.
+///
+/// ## Returns
+/// `f(f(x))`.
+twice_int(f: int -> int, x: int) -> int = f(f(x));
+
+/// Builds a tagged record whose `payload` field type depends on its literal `kind` tag.
+///
+/// ## Params
+/// - [is_num]: Selects the numeric variant when `true`.
+///
+/// ## Returns
+/// Discriminated record union.
+make_tagged(is_num: bool) = if is_num {
+  .kind = 1;
+  .payload = 42;
+} else {
+  .kind = 2;
+  .payload = "zed";
+};
+
+/// Verifies integer domain subtyping and structural record width subtyping.
+test_subtyping_domains_and_records() -> bool {
+  small: int[0..=10] = 6;
+  wide: int[0..=100] = widen_square(small);
+  full: int = double_any_int(wide);
+  exact = next_id({ id: 10 });
+  wider = next_id({ id: 20, label: "extra", active: true });
+  wide == 36 && full == 72 && exact == 11 && wider == 21
+}
+
+/// Verifies intersection and negation type projection preserves runtime values.
+test_intersection_and_negation_types() -> bool {
+  a = inter_tuple_first((15, #boom));
+  b = inter_tuple_first((25, 99));
+  c = neg_inter_tuple_first((35, #boom));
+  d = neg_inter_tuple_first((45, 0));
+  a == #boom && b == 25 && c == #boom && d == 45
+}
+
+/// Verifies `is` / `is not` / De Morgan / `|||` occurrence narrowing and tagged record discrimination.
+test_occurrence_narrowing_and_tagged_records() -> bool {
+  n0 = or_narrow("alpha");
+  n1 = de_morgan_narrow(7);
+  n2 = par_or_narrow(false);
+  t_num = match make_tagged(true) { { kind: 1, payload: n } -> n, { kind: 2, payload: _ } -> 0 };
+  t_str = match make_tagged(false) { { kind: 1, payload: _ } -> "", { kind: 2, payload: s } -> s };
+  n0 == "alpha" && n1 == 7 && n2 == 0 && t_num == 42 && t_str == "zed"
+}
+
+/// Verifies ad-hoc polymorphic overloading, higher-order combinators, and generic `PairBox(A, B)`.
+test_polymorphic_overloads_and_generics() -> bool {
+  w_int = weight(-17);
+  w_str = weight("selfhost");
+  w_bool = weight(true);
+  comp = compose_int(x -> x * 3, x -> x + 4, 5);
+  tw = twice_int(x -> x + 7, 10);
+  p0 = PairBox(first: 7, second: "seven");
+  p1 = PairBox(first: p0.second, second: p0.first);
+  w_int == 17 && w_str == 8 && w_bool == 1 && comp == 27 && tw == 24 && p1.first == "seven" && p1.second == 7
+}
+
+/// Verifies generic `Opt(T)` instantiations across `int` and `Utf8String`.
+test_parameterized_opt_types() -> bool {
+  m1: Opt(int) = 11;
+  m2: Opt(int) = #none;
+  ms: Opt(Utf8String) = "ok";
+  ms_len = if ms is Utf8String then ms.len else 0;
+  unwrap_opt_int(m1, 0) == 11 && unwrap_opt_int(m2, -5) == -5 && ms_len == 2
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_subtyping_domains_and_records(),
+  test_intersection_and_negation_types(),
+  test_occurrence_narrowing_and_tagged_records(),
+  test_polymorphic_overloads_and_generics(),
+  test_parameterized_opt_types(),
+].where(b -> b).len;

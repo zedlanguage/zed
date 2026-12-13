@@ -1,0 +1,188 @@
+//! Persistent collections (`Array`, `Map`, `Set`, `Bytes`, `IntervalSet`), DBSP incremental/fixpoint
+//! semantics (`ZSet`, `Stream`, `integrate`, `differentiate`, `delay`, `window`, `nested_fix`, waves), and
+//! deterministic parallel folds (`xs >< op`).
+//!
+//! - Covers gaps vs: crates/zed-driver/tests/r5_dbsp_wire.rs, crates/zed-driver/tests/r10_dbsp_issues_7_8.rs,
+//!   crates/zed-driver/tests/r3_wire_par_fold.rs, crates/zed-driver/tests/r9_interval_sets.rs
+//!
+//! Previously zero pure-Zed tests under `zed/tests/` exercised DBSP incremental streams or `nested_fix`.
+
+/// PE-folded constant `IntervalSet` for ASCII control and delimiter ranges.
+CTRL_SET = IntervalSet([0..<32, 34, 92, 127]);
+
+/// Generates a deterministic signed integer sequence of length [n].
+///
+/// ## Params
+/// - [n]: Number of elements.
+///
+/// ## Returns
+/// Array of `n` mixed-sign integers.
+local det_seq(n: int[0..=20000]) -> [int] = for i in 0..<n { (i * 4999 + 17) mod 1009 - 504 };
+
+/// Checks `IntervalSet` membership against an explicit reference predicate.
+///
+/// ## Params
+/// - [cp]: Integer code point.
+///
+/// ## Returns
+/// `true` iff [cp] is in `CTRL_SET`.
+is_ctrl(cp: int) -> bool = cp in CTRL_SET test {
+  0 -> true,
+  31 -> true,
+  32 -> false,
+  34 -> true,
+  92 -> true,
+  127 -> true,
+}
+
+/// Verifies persistent immutability of `Array`, `Map`, `Set`, and `Bytes`.
+test_persistent_collections() -> bool {
+  a0 = [10, 20, 30];
+  a1 = a0.set(1, 99);
+  a2 = a1.push(40);
+  pop_ok = match a2.pop() { #empty -> false, (rest, last) -> rest == a1 && last == 40 };
+  m0 = Map(("k1", 1), ("k2", 2));
+  m1 = m0.set("k3", 3).set("k1", 10).remove("k2");
+  s0 = Set(5, 3, 5, 1);
+  s1 = s0.insert(7).remove(3);
+  b0 = Bytes(1, 2, 3, 4);
+  b1 = Bytes(1, 2, 3, 4);
+  a0 == [10, 20, 30]
+    && a1 == [10, 99, 30]
+    && pop_ok
+    && (m0["k1"] else #notFound -> 0) == 1
+    && (m1["k1"] else #notFound -> 0) == 10
+    && (m1["k2"] else #notFound -> -1) == -1
+    && (m1["k3"] else #notFound -> 0) == 3
+    && s0.len == 3
+    && s1.len == 3
+    && 7 in s1
+    && !(3 in s1)
+    && b0 == b1
+    && b0.len == 4
+}
+
+/// Verifies `IntervalSet` runtime algebra (`union`, `intersect`, `diff`, `contains`, `interval_count`).
+test_interval_set_algebra() -> bool {
+  a = IntervalSet([0..=9, 20..=29]);
+  b = IntervalSet([5..=24]);
+  u = a.union(b);
+  inter = a.intersect(b);
+  diff = a.diff(b);
+  empty = a.diff(u);
+  u.len == 30
+    && u.interval_count == 1
+    && 15 in u
+    && inter.len == 10
+    && inter.interval_count == 2
+    && inter.contains(7)
+    && !inter.contains(15)
+    && diff.len == 10
+    && diff.contains(0)
+    && diff.contains(29)
+    && empty.is_empty
+}
+
+/// Verifies `ZSet` signed weight cancellation, additive inverse, filter/map/distinct, and join.
+test_dbsp_zset_algebra() -> bool {
+  a: ZSet(int, int) = zset([(1, 10, 3), (2, 20, 2), (1, 10, -3), (3, -5, -1)]);
+  zero = a.zset_add(a.zset_negate());
+  added = a.zset_insert((4, 40, 2)).zset_filter(1, 0).zset_map(1, 5);
+  dist = added.zset_distinct();
+  rhs = zset([(2, 100, 2), (4, 200, 1)]);
+  joined = dist.zset_join(rhs);
+  zero.zset_count() == 0
+    && a.zset_count() == 1
+    && dist == zset([(2, 25, 1), (4, 45, 1)])
+    && joined == [(2, (25, 100), 2), (4, (45, 200), 1)]
+}
+
+/// Verifies DBSP stream inverse identities `D(I(s)) == s`, `I(D(s)) == s`, and `delay(1)`.
+test_dbsp_stream_identities_and_delay() -> bool {
+  s: Stream(ZSet(int, int)) = [zset([(1, 10, 1)]), zset([(2, 20, 2)]), zset([(1, 10, -1), (3, 30, 1)])];
+  d_of_i = s.integrate().differentiate();
+  i_of_d = s.differentiate().integrate();
+  delayed = s.delay(1);
+  d_of_i == s && i_of_d == s && delayed == [zset([]), zset([(1, 10, 1)]), zset([(2, 20, 2)])]
+}
+
+/// Verifies DBSP incremental `stream_join`, `stream_distinct`, tumbling `.window`, and `.sliding_window`.
+test_dbsp_stream_join_and_windows() -> bool {
+  wa: Stream(ZSet(int, int)) = [zset([(1, 10, 1)]), zset([(2, 20, 1)]), zset([(1, 10, -1)])];
+  wb: Stream(ZSet(int, int)) = [zset([(1, 100, 1)]), zset([(1, 200, 1)]), zset([(2, 300, 1)])];
+  dj = wa.stream_join(wb);
+  dd = [zset([(1, 10, 2)]), zset([(1, 10, -1)]), zset([(1, 10, -1)])].stream_distinct();
+  evs: Stream((int, int, int, int)) = [(2, 1, 10, 1), (8, 1, 10, 2), (11, 2, 20, 1), (9, 1, 10, -1)];
+  tumbled = evs.window(10, 2);
+  slid = [(2, 1, 10, 1), (7, 2, 20, 1)].sliding_window(10, 5);
+  dj.len == 3
+    && dd == [zset([(1, 10, 1)]), zset([]), zset([(1, 10, -1)])]
+    && tumbled.len == 2
+    && slid.len == 3
+}
+
+/// Verifies scoped `nested_fix` convergence, fuel `#boundary`, `wave_advance`, and `wave_validate_graph`.
+test_dbsp_fixpoint_and_wave_scopes() -> bool {
+  edges = zset([(1, 2, 1), (2, 3, 1), (3, 1, 1), (1, 4, 1)]);
+  seeds = [zset([(1, 0, 1)]), zset([(1, 0, -1)])];
+  fix_out = nested_fix(edges, seeds, 16) else #boundary -> [];
+  hit_fuel = match nested_fix(edges, [zset([(1, 0, 1)])], 1) { #boundary -> true, _ -> false };
+  entered = [0].wave_advance(0, 5) else #invalid -> [];
+  stepped = entered.wave_advance(2, 1) else #invalid -> [];
+  left_ok = stepped.wave_advance(1, 0) else #invalid -> [];
+  root_err = match [0].wave_advance(1, 0) { #invalid -> true, _ -> false };
+  ok_graph = wave_validate_graph(
+    [0, 1, 1, 0],
+    [(0, 1, 2, 0, 0), (1, 2, 1, 1, 1), (2, 3, 3, 0, 0), (3, 0, 1, 0, 1)],
+  )
+    else #invalid -> false;
+  bad_cycle = match wave_validate_graph(
+    [0, 1, 1, 0],
+    [(0, 1, 2, 0, 0), (1, 2, 1, 1, 1), (2, 3, 3, 0, 0), (3, 0, 0, 0, 0)],
+  ) {
+    #invalid -> true,
+    _ -> false,
+  };
+  fix_out.len == 2 && hit_fuel && left_ok == [0] && root_err && ok_graph && bad_cycle
+}
+
+/// Dynamic helper so `#empty` and non-empty fold branches are both statically reachable.
+///
+/// ## Params
+/// - [xs]: Integer array to fold.
+///
+/// ## Returns
+/// `1` when empty, otherwise `sum + 100`.
+local fold_sum_or_one(xs: [int]) -> int = match xs >< (+) { #empty -> 1, v -> v + 100 };
+
+/// Verifies deterministic parallel folds (`@canonicalTree`, `@compensated`, `@exact`, `@unordered`,
+/// `#empty`).
+test_deterministic_parallel_folds() -> bool {
+  xs = det_seq(2049);
+  seq_sum = xs.foldl(0, (a, b) -> a + b);
+  tree_sum = @canonicalTree xs >< (+) else #empty -> 0;
+  unord_sum = @unordered xs >< (+) else #empty -> 0;
+  cancel = [10000000000000000.0, 1.0, -10000000000000000.0, 1.0];
+  comp = @compensated cancel >< (+);
+  extreme = [1.0e308, 1.0e-308, -1.0e308, 1.0e-308];
+  ex = @exact extreme >< (+);
+  empty_res = fold_sum_or_one([]);
+  nonempty_res = fold_sum_or_one([41]);
+  tree_sum == seq_sum
+    && unord_sum == seq_sum
+    && comp == 2.0
+    && ex == 2.0e-308
+    && empty_res == 1
+    && nonempty_res == 141
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_persistent_collections(),
+  test_interval_set_algebra(),
+  test_dbsp_zset_algebra(),
+  test_dbsp_stream_identities_and_delay(),
+  test_dbsp_stream_join_and_windows(),
+  test_dbsp_fixpoint_and_wave_scopes(),
+  test_deterministic_parallel_folds(),
+].where(b -> b).len;

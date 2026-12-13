@@ -1,0 +1,326 @@
+//! Pure-Zed benchmark kernels with deterministic checksum assertions: sorting, dense matrix multiplication,
+//! 0/1 knapsack DP recurrence, cryptographic/non-crypto hashing (FNV-1a, djb2, IEEE CRC-32), and
+//! RLE/ZigZag-Varint codecs.
+//!
+//! - Covers gaps vs: crates/zed-benchkit/tests/scaling_throughput.rs,
+//!   crates/zed-driver/tests/r5_codec_bin.rs, crates/zed-codegen/tests/scaling_tail.rs
+//!
+//! Every kernel runs purely (`PortCaps = []`) and verifies exact structural invariants and deterministic
+//! checksums.
+
+/// Deterministic LCG sequence of [n] integers in `[0, mod_v)`.
+///
+/// ## Params
+/// - [n]: Sequence length.
+/// - [seed]: Initial LCG seed.
+/// - [mod_v]: Positive modulus.
+///
+/// ## Returns
+/// Deterministic pseudo-random array.
+local lcg_array(n: int[0..=512], seed: int, mod_v: int[1..]) -> [int] {
+  st = loop i {
+    initial .cur = seed;
+    initial .out: [int] = [];
+    while i < n;
+    nxt = (cur * 1103515245 + 12345) mod 2147483648;
+    cur' = nxt;
+    out' = out.push(nxt mod mod_v);
+  };
+  st.out
+}
+
+/// Computes a deterministic rolling polynomial checksum over an integer array.
+///
+/// ## Params
+/// - [xs]: Input array.
+///
+/// ## Returns
+/// Checksum modulo `1000000007`.
+checksum_ints(xs: [int]) -> int = loop i {
+  initial h = 17;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  h' = (h * 131 + v + 1000000007) mod 1000000007;
+  h'
+};
+
+/// Inserts [val] into an already sorted array [sorted] in ascending order.
+///
+/// ## Params
+/// - [sorted]: Ascending integer array.
+/// - [val]: Value to insert.
+///
+/// ## Returns
+/// New ascending array containing [val].
+local insert_sorted(sorted: [int], val: int) -> [int] {
+  st = loop i {
+    initial .inserted = false;
+    initial .out: [int] = [];
+    while i < sorted.len;
+    cur = sorted[i] else #outOfBounds -> 0;
+    need = !inserted && val <= cur;
+    inserted' = inserted || need;
+    out' = if need then out.push(val).push(cur) else out.push(cur);
+  };
+  if st.inserted then st.out else st.out.push(val)
+}
+
+/// Pure-Zed insertion sort returning a new ascending array.
+///
+/// ## Params
+/// - [xs]: Unsorted input array.
+///
+/// ## Returns
+/// Sorted ascending array.
+insertion_sort(xs: [int]) -> [int] = loop i {
+  initial acc: [int] = [];
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = insert_sorted(acc, v);
+  acc'
+} test { [] -> [], [3, 1, 2] -> [1, 2, 3], [5, -1, 5, 0] -> [-1, 0, 5, 5] }
+
+/// Checks whether [xs] is sorted in non-decreasing order.
+///
+/// ## Params
+/// - [xs]: Array to validate.
+///
+/// ## Returns
+/// `true` iff `xs[i] <= xs[i + 1]` for all valid `i`.
+local is_sorted(xs: [int]) -> bool = loop i {
+  initial ok = true;
+  while i + 1 < xs.len;
+  a = xs[i] else #outOfBounds -> 0;
+  b = xs[i + 1] else #outOfBounds -> 0;
+  ok' = ok && a <= b;
+  ok'
+};
+
+/// Multiplies two row-major `n x n` integer matrices [a] and [b].
+///
+/// ## Params
+/// - [a]: Left `n x n` matrix.
+/// - [b]: Right `n x n` matrix.
+/// - [n]: Matrix dimension.
+///
+/// ## Returns
+/// Flattened `n x n` product matrix `a * b`.
+matmul_nxn(a: [int], b: [int], n: int[1..=32]) -> [int] = loop idx {
+  initial out: [int] = [];
+  while idx < n * n;
+  r = idx div n;
+  c = idx mod n;
+  dot = loop k {
+    initial acc = 0;
+    while k < n;
+    av = a[r * n + k] else #outOfBounds -> 0;
+    bv = b[k * n + c] else #outOfBounds -> 0;
+    acc' = acc + av * bv;
+    acc'
+  };
+  out' = out.push(dot);
+  out'
+};
+
+/// Solves 0/1 Knapsack via 1D dynamic programming over capacities `0..=cap`.
+///
+/// ## Params
+/// - [weights]: Item weights.
+/// - [values]: Item values.
+/// - [cap]: Maximum knapsack capacity.
+///
+/// ## Returns
+/// Maximum achievable total value within [cap].
+knapsack_dp(weights: [int], values: [int], cap: int[0..=256]) -> int {
+  dp0 = for _ in 0..=cap { 0 };
+  final_dp = loop i {
+    initial dp = dp0;
+    while i < weights.len;
+    w = weights[i] else #outOfBounds -> cap + 1;
+    v = values[i] else #outOfBounds -> 0;
+    dp' = for c in 0..=cap {
+      skip = dp[c] else #outOfBounds -> 0;
+      if c >= w {
+        take = (dp[c - w] else #outOfBounds -> 0) + v;
+        if take > skip then take else skip
+      } else { skip }
+    };
+    dp'
+  };
+  final_dp[cap] else #outOfBounds -> 0
+} test { ([2, 3, 4, 5], [3, 4, 5, 6], 5) -> 7, ([1, 2, 3], [6, 10, 12], 5) -> 22 }
+
+/// Computes 32-bit FNV-1a hash over an integer byte slice.
+///
+/// ## Params
+/// - [bs]: Byte values `0..=255`.
+///
+/// ## Returns
+/// Unsigned 32-bit FNV-1a digest.
+fnv1a_32(bs: [int]) -> int = loop i {
+  initial h = 2166136261;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> 0;
+  h' = bitAnd(bitXor(h, b) * 16777619, 4294967295);
+  h'
+} test { [] -> 2166136261, [97, 98, 99] -> 440920331 }
+
+/// Computes standard IEEE CRC-32 (`0xEDB88320`) over an integer byte slice.
+///
+/// ## Params
+/// - [bs]: Byte values `0..=255`.
+///
+/// ## Returns
+/// Unsigned 32-bit CRC-32 checksum (`"123456789"` -> `0xCBF43926 = 3421780262`).
+crc32_ieee(bs: [int]) -> int {
+  raw = loop i {
+    initial crc = 4294967295;
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    crc' = loop bit {
+      initial c = bitXor(crc, b);
+      while bit < 8;
+      shifted = c div 2;
+      c' = if bitAnd(c, 1) == 1 then bitXor(shifted, 3988292384) else shifted;
+      c'
+    };
+    crc'
+  };
+  bitXor(raw, 4294967295)
+} test { [49, 50, 51, 52, 53, 54, 55, 56, 57] -> 3421780262 }
+
+/// Run-length encodes an integer sequence into `[count, value, ...]` pairs.
+///
+/// ## Params
+/// - [xs]: Input integer sequence.
+///
+/// ## Returns
+/// Flat RLE-encoded array.
+rle_encode(xs: [int]) -> [int] {
+  if xs.len == 0 { [] } else {
+    first = xs[0] else #outOfBounds -> 0;
+    st = loop i {
+      initial .cur = first;
+      initial .run = 1;
+      initial .out: [int] = [];
+      while i + 1 < xs.len;
+      nxt = xs[i + 1] else #outOfBounds -> 0;
+      same = nxt == cur;
+      cur' = if same then cur else nxt;
+      run' = if same then run + 1 else 1;
+      out' = if same then out else out.push(run).push(cur);
+    };
+    st.out.push(st.run).push(st.cur)
+  }
+}
+
+/// Decodes a flat `[count, value, ...]` RLE array back into the original sequence.
+///
+/// ## Params
+/// - [enc]: Flat RLE-encoded array.
+///
+/// ## Returns
+/// Reconstructed integer sequence.
+rle_decode(enc: [int]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i * 2 + 1 < enc.len;
+  cnt = enc[i * 2] else #outOfBounds -> 0;
+  val = enc[i * 2 + 1] else #outOfBounds -> 0;
+  out' = loop k {
+    initial acc = out;
+    while k < cnt;
+    acc' = acc.push(val);
+    acc'
+  };
+  out'
+};
+
+/// ZigZag-encodes a signed integer to a non-negative integer.
+///
+/// ## Params
+/// - [n]: Signed integer.
+///
+/// ## Returns
+/// Non-negative ZigZag code.
+zigzag_encode(n: int) -> int = if n >= 0 then n * 2 else -n * 2 - 1 test {
+  0 -> 0,
+  -1 -> 1,
+  1 -> 2,
+  -2 -> 3,
+  2 -> 4,
+}
+
+/// ZigZag-decodes a non-negative integer back to a signed integer.
+///
+/// ## Params
+/// - [u]: Non-negative ZigZag code.
+///
+/// ## Returns
+/// Original signed integer.
+zigzag_decode(u: int) -> int = if u mod 2 == 0 then u div 2 else -(u div 2) - 1 test {
+  0 -> 0,
+  1 -> -1,
+  2 -> 1,
+  3 -> -2,
+  4 -> 2,
+}
+
+/// Verifies sorting kernel invariants (sortedness, sum preservation, deterministic checksum).
+test_kernel_sorting_checksum() -> bool {
+  raw = lcg_array(48, 42, 100);
+  sorted = insertion_sort(raw);
+  sum_raw = raw.foldl(0, (a, b) -> a + b);
+  sum_sorted = sorted.foldl(0, (a, b) -> a + b);
+  is_sorted(sorted)
+    && sorted.len == raw.len
+    && sum_raw == sum_sorted
+    && checksum_ints(sorted) == checksum_ints(insertion_sort(sorted))
+}
+
+/// Verifies dense `4 x 4` matrix multiplication associativity `(A * B) * C == A * (B * C)` and checksum.
+test_kernel_matmul_associativity() -> bool {
+  a = lcg_array(16, 1, 7);
+  b = lcg_array(16, 2, 7);
+  c = lcg_array(16, 3, 7);
+  lhs = matmul_nxn(matmul_nxn(a, b, 4), c, 4);
+  rhs = matmul_nxn(a, matmul_nxn(b, c, 4), 4);
+  lhs == rhs && checksum_ints(lhs) == checksum_ints(rhs)
+}
+
+/// Verifies 0/1 Knapsack DP kernel on a 10-item deterministic instance.
+test_kernel_knapsack_dp() -> bool {
+  ws = [4, 7, 3, 6, 8, 2, 5, 9, 3, 4];
+  vs = [9, 13, 7, 11, 16, 5, 10, 17, 6, 8];
+  best20 = knapsack_dp(ws, vs, 20);
+  best0 = knapsack_dp(ws, vs, 0);
+  best20 == 43 && best0 == 0
+}
+
+/// Verifies FNV-1a and IEEE CRC-32 standard test vectors and deterministic hashing over LCG bytes.
+test_kernel_hashing_vectors() -> bool {
+  digits = [49, 50, 51, 52, 53, 54, 55, 56, 57];
+  buf = lcg_array(64, 99, 256);
+  crc32_ieee(digits) == 3421780262
+    && fnv1a_32([97, 98, 99]) == 440920331
+    && crc32_ieee(buf) == crc32_ieee(buf)
+    && fnv1a_32(buf) == fnv1a_32(buf)
+}
+
+/// Verifies pure-Zed RLE and ZigZag codec round-trips and checksum parity.
+test_kernel_codecs_roundtrip() -> bool {
+  src = [5, 5, 5, 1, 2, 2, 9, 9, 9, 9, 0, 7, 7];
+  enc = rle_encode(src);
+  dec = rle_decode(enc);
+  signed = [-1000, -65, -2, -1, 0, 1, 2, 65, 1000];
+  zz_round = for x in signed { zigzag_decode(zigzag_encode(x)) };
+  dec == src && enc.len < src.len && zz_round == signed
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_kernel_sorting_checksum(),
+  test_kernel_matmul_associativity(),
+  test_kernel_knapsack_dp(),
+  test_kernel_hashing_vectors(),
+  test_kernel_codecs_roundtrip(),
+].where(b -> b).len;

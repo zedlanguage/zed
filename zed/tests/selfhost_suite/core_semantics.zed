@@ -1,0 +1,239 @@
+//! Core Zed language semantics: DotAssign blocks, loops with primed DAG updates, records, structs, algebraic
+//! unions, exhaustive pattern matching, and failure bubbling.
+//!
+//! - Covers gaps vs: crates/zed-check/tests/match_exhaust.rs, crates/zed-check/tests/gen_check.rs,
+//!   crates/zed-driver/tests/r6_block_records.rs, crates/zed-driver/tests/r3_collections.rs
+//!
+//! All tests are strictly pure (`PortCaps = []`) and verify exact runtime semantics under DotAssign mode.
+
+/// Immutable 2D grid coordinate.
+struct Point { x: int, y: int }
+
+/// Translates a `Point` by ([dx], [dy]).
+///
+/// ## Params
+/// - [dx]: Horizontal offset.
+/// - [dy]: Vertical offset.
+///
+/// ## Returns
+/// Shifted `Point`.
+Point.shift(dx: int, dy: int) -> Point = Point(x: this.x + dx, y: this.y + dy);
+
+/// Computes Manhattan norm `|x| + |y|` for a `Point`.
+///
+/// ## Returns
+/// Non-negative L1 distance from the origin.
+Point.l1 -> int = abs(this.x) + abs(this.y) test {
+  Point(x: 3, y: -4) -> 7,
+  Point(x: 0, y: 0) -> 0,
+  Point(x: -5, y: -2) -> 7,
+}
+
+/// Configuration record with refined integer fields.
+struct Limits { retries: int[0..=8], budget: int[1..=1000], name: Utf8String }
+
+/// Tagged circle shape with defaulted discriminant.
+struct Circle { kind: #circle = #circle, r: int[0..] }
+
+/// Tagged axis-aligned box with defaulted discriminant.
+struct BoxShape { kind: #box = #box, w: int[0..], h: int[0..] }
+
+/// Tagged right triangle with defaulted discriminant.
+struct TriShape { kind: #tri = #tri, base: int[0..], height: int[0..] }
+
+/// Closed union of geometric shapes for exhaustive struct-pattern dispatch.
+type Geo = Circle | BoxShape | TriShape;
+
+/// Structured algebraic result carrying an integer or an error tag.
+type EvalRes = #ok(int) | #err(Utf8String);
+
+/// Constructs a `Point` using field punning.
+///
+/// ## Params
+/// - [x]: X coordinate.
+/// - [y]: Y coordinate.
+///
+/// ## Returns
+/// `Point(x:, y:)`.
+make_point(x: int, y: int) -> Point = Point(x:, y:) test { (4, -9) -> Point(x: 4, y: -9) }
+
+/// Computes `2 * area` (using `pi ~ 3` for circles) via exhaustive struct-union pattern matching.
+///
+/// ## Params
+/// - [shape]: Geometric shape variant.
+///
+/// ## Returns
+/// Twice the integer area approximation.
+double_area(shape: Geo) -> int = match shape {
+  Circle(kind: #circle, r:) -> 6 * r * r,
+  BoxShape(kind: #box, w:, h:) -> 2 * w * h,
+  TriShape(kind: #tri, base:, height:) -> base * height,
+} test { Circle(r: 3) -> 54, BoxShape(w: 4, h: 5) -> 40, TriShape(base: 6, height: 7) -> 42 }
+
+/// Evaluates an integer division returning an algebraic `EvalRes`.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// `#ok(a div b)` when [b] is non-zero, otherwise `#err("div0")`.
+checked_div(a: int, b: int) -> EvalRes = if b == 0 then #err("div0") else #ok(a div b) test {
+  (42, 6) -> #ok(7),
+  (9, 0) -> #err("div0"),
+  (-9, 2) -> #ok(-5),
+}
+
+/// Classifies an ASCII byte using range patterns and grouped alternatives.
+///
+/// ## Params
+/// - [b]: Byte value to classify.
+///
+/// ## Returns
+/// Character class atom.
+classify_byte(b: int) -> #ws | #digit | #alpha | #other = match b {
+  (9 | 10 | 13 | 32) -> #ws,
+  (48..=57) -> #digit,
+  ((65..=90) | (97..=122)) -> #alpha,
+  _ -> #other,
+} test { 32 -> #ws, 48 -> #digit, 65 -> #alpha, 122 -> #alpha, 33 -> #other }
+
+/// Computes the [n]-th Fibonacci number using simultaneous primed updates `(a', b')`.
+///
+/// ## Params
+/// - [n]: Non-negative index.
+///
+/// ## Returns
+/// Fibonacci number `F(n)`.
+fib_loop(n: int[0..=40]) -> int {
+  st = loop i {
+    initial .a = 0;
+    initial .b = 1;
+    while i < n;
+    a' = b;
+    b' = a + b;
+  };
+  st.a
+} test { 0 -> 0, 1 -> 1, 2 -> 1, 10 -> 55, 20 -> 6765 }
+
+/// Demonstrates a primed DAG where `sum'` and `sq'` depend on earlier bindings and loop state.
+///
+/// ## Params
+/// - [n]: Upper exclusive bound.
+///
+/// ## Returns
+/// Pair `(sum of 0..<n, sum of squares of 0..<n)`.
+primed_dag_stats(n: int[0..=200]) -> (int, int) {
+  st = loop i {
+    initial .sum = 0;
+    initial .sq = 0;
+    while i < n;
+    sum' = sum + i;
+    sq' = sq + i * i;
+  };
+  (st.sum, st.sq)
+} test { 0 -> (0, 0), 5 -> (10, 30), 10 -> (45, 285) }
+
+/// Finds the first index whose element exceeds [threshold] using an `until` loop exit.
+///
+/// ## Params
+/// - [xs]: Array of integers.
+/// - [threshold]: Strict lower bound.
+///
+/// ## Returns
+/// First matching index or `-1` if none exceeds [threshold].
+first_above(xs: [int], threshold: int) -> int {
+  st = loop i {
+    initial .found = -1;
+    while i < xs.len;
+    until found >= 0;
+    v = xs[i] else #outOfBounds -> threshold;
+    found' = if v > threshold then i else found;
+  };
+  st.found
+} test { ([1, 3, 5, 2], 4) -> 2, ([1, 2, 3], 10) -> -1, ([], 0) -> -1 }
+
+/// Bubbles both `#outOfBounds` and `#divByZero` from a single indexed division expression.
+///
+/// ## Params
+/// - [xs]: Dividend array.
+/// - [idx]: Element index.
+/// - [d]: Divisor.
+///
+/// ## Returns
+/// Quotient or bubbled failure atom.
+safe_indexed_div(xs: [int], idx: int, d: int) -> int | #outOfBounds | #divByZero = xs[idx] div d test {
+  ([12, 20], 1, 5) -> 4,
+  ([12, 20], 5, 5) -> #outOfBounds,
+  ([12, 20], 0, 0) -> #divByZero,
+}
+
+/// Verifies DotAssign Form 1 expression blocks and Form 2 exposed-record blocks.
+test_dot_assign_blocks() -> bool {
+  scalar = {
+    x = 6;
+    y = 7;
+    x * y + 1
+  };
+  rec = {
+    base = 10;
+    .lo = base - 3;
+    .hi = base + 5;
+    .span = base + 5 - (base - 3);
+  };
+  scalar == 43 && rec.lo == 7 && rec.hi == 15 && rec.span == 8
+}
+
+/// Verifies struct construction, punning, receiver methods, and non-mutating `with { ... }` updates.
+test_structs_methods_and_with_update() -> bool {
+  p0 = make_point(2, -5);
+  p1 = p0.shift(3, 9);
+  lim0 = Limits(retries: 2, budget: 250, name: "init");
+  lim1 = lim0 with { retries = 6, name = "scaled" };
+  p0.l1() == 7
+    && p1.x == 5
+    && p1.y == 4
+    && p1.l1() == 9
+    && lim0.retries == 2
+    && lim0.name == "init"
+    && lim1.retries == 6
+    && lim1.budget == 250
+    && lim1.name == "scaled"
+}
+
+/// Verifies nested tuple destructuring and anonymous record field projection.
+test_tuples_and_nested_records() -> bool {
+  nested = ((10, 20), ("zed", true));
+  (left, right) = nested;
+  (a, b) = left;
+  (tag, ok) = right;
+  cfg = { host: "local", port: { num: 8080, tls: false } };
+  a + b == 30 && tag == "zed" && ok && cfg.host == "local" && cfg.port.num == 8080 && !cfg.port.tls
+}
+
+/// Verifies exhaustive matching over `Geo` structs and `EvalRes` payload atoms.
+test_exhaustive_union_matching() -> bool {
+  shapes: [Geo] = [Circle(r: 2), BoxShape(w: 3, h: 4), TriShape(base: 5, height: 6)];
+  areas = for s in shapes { double_area(s) };
+  r_ok = match checked_div(30, 5) { #ok(v) -> v, #err(_) -> -1 };
+  r_err = match checked_div(30, 0) { #ok(v) -> v, #err(m) -> -m.len };
+  areas == [24, 24, 30] && r_ok == 6 && r_err == -4
+}
+
+/// Verifies grouped failure handlers (`else (#a | #b) -> ...`) and `for ... where ...` comprehensions.
+test_failure_handlers_and_comprehensions() -> bool {
+  h0 = safe_indexed_div([15, 30], 1, 3) else (#outOfBounds | #divByZero) -> -1;
+  h1 = safe_indexed_div([15, 30], 9, 3) else (#outOfBounds | #divByZero) -> -1;
+  h2 = safe_indexed_div([15, 30], 0, 0) else #outOfBounds -> -2 else #divByZero -> -3;
+  evens_sq = for x in [1, 2, 3, 4, 5, 6] where x mod 2 == 0 { x * x };
+  h0 == 10 && h1 == -1 && h2 == -3 && evens_sq == [4, 16, 36]
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_dot_assign_blocks(),
+  test_structs_methods_and_with_update(),
+  test_tuples_and_nested_records(),
+  test_exhaustive_union_matching(),
+  test_failure_handlers_and_comprehensions(),
+].where(b -> b).len;

@@ -1,0 +1,79 @@
+//! Binary declarative grammars (`struct ... grammar`) with lossless `parseBytes`/`serializeBytes`
+//! round-trips, fail-closed `#syntaxError(pos:)` rejection, and binary codec combinators.
+//!
+//! - Covers gaps vs: crates/zed-driver/tests/r7_r1_w1_bin_grammar_regressions.rs,
+//!   crates/zed-driver/tests/r7_stage_grammar_store_wire.rs, crates/zed-driver/tests/r5_codec_bin.rs
+//!
+//! Verifies magic headers, big-endian/little-endian integers, dependent-length repeats, tagged discriminated
+//! payloads, and composable binary codec pipelines (`bin_u16`, `bin_sleb128`, `bin_uleb128`,
+//! `bin_length_prefixed`, `bin_base64`, `bin_hex`).
+
+/// Big-endian 16-bit wire entry.
+struct WireItem grammar { val: u16 with endian(#big) }
+
+/// Binary telemetry packet with magic prefix, version byte, dependent-length items, and tagged body.
+struct Packet grammar {
+  bytes(0x5A, 0x45)
+  ver: u8
+  count: u16 with endian(#big)
+  items: WireItem* with length(count)
+  tag: u8
+  body: (u8 | u16 with endian(#big)) with tagged(tag, 1, 2)
+}
+
+/// Round-trips a binary `Packet` with `tag = 2` (`u16` payload) and 2 big-endian items.
+test_binary_packet_tag2_roundtrip() -> bool {
+  wire = Bytes(90, 69, 1, 0, 2, 0, 11, 0, 22, 2, 3, 4);
+  match Packet.parseBytes(wire) {
+    #syntaxError(_) -> false,
+    pkt -> pkt.ver == 1 && pkt.count == 2 && pkt.body == 772 && pkt.serializeBytes == wire,
+  }
+}
+
+/// Round-trips a binary `Packet` with `count = 0` and `tag = 1` (`u8` payload).
+test_binary_packet_empty_items_tag1() -> bool {
+  wire = Bytes(90, 69, 3, 0, 0, 1, 99);
+  match Packet.parseBytes(wire) {
+    #syntaxError(_) -> false,
+    pkt -> pkt.ver == 3 && pkt.count == 0 && pkt.body == 99 && pkt.serializeBytes == wire,
+  }
+}
+
+/// Rejects bad magic header, truncated item payload, trailing garbage, and invalid tag fail-closed.
+test_binary_packet_fail_closed() -> bool {
+  bad_magic = match Packet.parseBytes(Bytes(0, 69, 1, 0, 0, 1, 5)) {
+    #syntaxError(pos:) -> pos == 0,
+    _ -> false,
+  };
+  truncated = match Packet.parseBytes(Bytes(90, 69, 1, 0, 2, 0, 11)) { #syntaxError(_) -> true, _ -> false };
+  bad_tag = match Packet.parseBytes(Bytes(90, 69, 1, 0, 0, 9, 1)) { #syntaxError(_) -> true, _ -> false };
+  trailing = match Packet.parseBytes(Bytes(90, 69, 1, 0, 0, 1, 5, 255)) {
+    #syntaxError(_) -> true,
+    _ -> false,
+  };
+  bad_magic && truncated && bad_tag && trailing
+}
+
+/// Verifies built-in binary codec combinators (`bin_u16`, `bin_sleb128`, `bin_length_prefixed`, `bin_base64`,
+/// `bin_hex`).
+test_binary_codec_pipelines_and_errors() -> bool {
+  u16_le = bin_u16(#little).encode(0x1234) else _ -> Bytes();
+  framed = bin_length_prefixed(#w2, #big).then(bin_sleb128());
+  f_enc = framed.encode(-300) else _ -> Bytes();
+  f_dec = framed.decode(f_enc) else _ -> 0;
+  armor = bin_base64().then(bin_hex());
+  raw = Bytes(0, 127, 128, 255);
+  a_enc = armor.encode(raw) else _ -> Bytes();
+  a_dec = armor.decode(a_enc) else _ -> Bytes();
+  bad_hex = bin_hex().decode(Bytes(48, 71)) else _ -> Bytes(99);
+  bad_uleb = bin_uleb128().decode(Bytes(128)) else _ -> -999;
+  u16_le == Bytes(52, 18) && f_dec == -300 && a_dec == raw && bad_hex == Bytes(99) && bad_uleb == -999
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_binary_packet_tag2_roundtrip(),
+  test_binary_packet_empty_items_tag1(),
+  test_binary_packet_fail_closed(),
+  test_binary_codec_pipelines_and_errors(),
+].where(b -> b).len;
