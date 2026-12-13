@@ -236,6 +236,57 @@ impl Congruence {
             residue: result,
         }
     }
+
+    /// Exact forward bitwise complement `!self = -self - 1`.
+    #[must_use]
+    pub fn bit_not(&self) -> Self {
+        Self::new(self.modulus.clone(), self.residue.neg().sub(&Int::one()))
+    }
+
+    /// Exact forward left shift `self << k = self * 2^k`.
+    #[must_use]
+    pub fn shl(&self, k: u16) -> Self {
+        self.scale(&Int::pow2(k))
+    }
+
+    /// Sound forward arithmetic right shift `self >> k = floor(self / 2^k)`.
+    ///
+    /// Exact when `self` is a singleton or `2^k | modulus`
+    /// (`x ≡ r (mod m) => floor(x / 2^k) ≡ floor(r / 2^k) (mod m / 2^k)`),
+    /// and conservatively `ℤ` otherwise.
+    #[must_use]
+    pub fn shr(&self, k: u16) -> Self {
+        if k == 0 {
+            return self.clone();
+        }
+        let d = Int::pow2(k);
+        let q = self.residue.div_floor(&d).unwrap_or_default();
+        if self.is_singleton() {
+            return Self::singleton(q);
+        }
+        if self.modulus.rem_positive(&d).is_ok_and(|r| r.is_zero()) {
+            Self::new(self.modulus.div_floor(&d).unwrap_or_default(), q)
+        } else {
+            Self::top()
+        }
+    }
+
+    /// Sound forward low-bit mask `self & (2^k - 1) = self rem_euclid 2^k`.
+    ///
+    /// Preserves `r (mod gcd(m, 2^k))` (and exact `{r mod 2^k}` for singletons
+    /// or `{0}` when `k == 0`).
+    #[must_use]
+    pub fn bit_and_pow2_mask(&self, k: u16) -> Self {
+        if k == 0 {
+            return Self::singleton(Int::zero());
+        }
+        let d = Int::pow2(k);
+        if self.is_singleton() {
+            return Self::singleton(self.residue.rem_positive(&d).unwrap_or_default());
+        }
+        let g = gcd(&self.modulus, &d);
+        Self::new(g, self.residue.clone())
+    }
 }
 
 impl fmt::Display for Congruence {

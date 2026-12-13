@@ -1,4 +1,4 @@
-//! Verified `i64` machine-word peephole / superoptimizer rewrite catalog (`Step 9C`).
+//! Verified `i64` machine-word peephole / superoptimizer rewrite catalog (`Step 9C` + SMT mining).
 //!
 //! Mirrors: crates/zed-opt/src/bv_peephole.rs
 //!
@@ -12,25 +12,43 @@
 ///
 /// ## Variants
 /// - [#mulLea]: `x * (1 + 2^shift) -> x + (x << shift)` (`lea`), `shift ∈ {1, 2, 3}`.
+/// - [#mulPow2MinusOne]: `x * (2^shift - 1) -> (x << shift) - x`, `shift ∈ 2..=63`.
 /// - [#mulPow2Shl]: `x * 2^k -> x << k` (wrapping), `k <= 63`.
 /// - [#uDivPow2Shr]: unsigned `x / 2^k -> x >>> k`, `k <= 63`.
 /// - [#uRemPow2Mask]: unsigned `x % 2^k -> x & (2^k - 1)`, `k <= 63`.
 /// - [#divEuclidPow2Sar]: Euclidean `x div 2^k -> x >> k` for every `x`, `k <= 62`.
 /// - [#remEuclidPow2Mask]: Euclidean `x mod 2^k -> x & (2^k - 1)` for every `x`, `k <= 62`.
 /// - [#sDivPow2NonNeg]: range-proved signed `x / 2^k -> x >>> k` when `x >= 0`, `k <= 62`.
+/// - [#sRemPow2NonNeg]: range-proved signed `x % 2^k -> x & (2^k - 1)` when `x >= 0`, `k <= 62`.
+/// - [#sDivPow2ExactSar]: congruence-proved exact signed `x / 2^k -> x >> k`, `k <= 62`.
 /// - [#sDivNegOne]: signed `x / -1 -> -x` (total where `idiv` traps on `i64::MIN`).
+/// - [#remBoundedId]: range-proved `x mod d -> x` when `d > 0 && 0 <= x < d`.
 /// - [#ctSelectMask]: branchless `c ? x : y -> y ^ ((x ^ y) & -c)`.
 /// - [#absBranchless]: branchless wrapping `|x| -> (x ^ (x >> 63)) - (x >> 63)`.
+/// - [#absNonNegId]: range-proved `|x| -> x` when `x >= 0`.
+/// - [#absNonPosNeg]: range-proved wrapping `|x| -> -x` when `x <= 0`.
+/// - [#ctMinBranchless]: overflow-free `@cryptosafe` branchless `min(x, y)`.
+/// - [#ctMaxBranchless]: overflow-free `@cryptosafe` branchless `max(x, y)`.
+/// - [#ctAvgFloorBranchless]: overflow-free branchless floor average `(x & y) + ((x ^ y) >> 1)`.
 type BvRule = #mulLea(shift: int)
+  | #mulPow2MinusOne(shift: int)
   | #mulPow2Shl(k: int)
   | #uDivPow2Shr(k: int)
   | #uRemPow2Mask(k: int)
   | #divEuclidPow2Sar(k: int)
   | #remEuclidPow2Mask(k: int)
   | #sDivPow2NonNeg(k: int)
+  | #sRemPow2NonNeg(k: int)
+  | #sDivPow2ExactSar(k: int)
   | #sDivNegOne
+  | #remBoundedId(d: int)
   | #ctSelectMask
-  | #absBranchless;
+  | #absBranchless
+  | #absNonNegId
+  | #absNonPosNeg
+  | #ctMinBranchless
+  | #ctMaxBranchless
+  | #ctAvgFloorBranchless;
 
 /// Division / remainder flavour: [#unsigned], [#signedTrunc] (`idiv`), or Zed's [#euclid].
 type BvDivKind = #unsigned | #signedTrunc | #euclid;
@@ -62,10 +80,24 @@ local sar_u(u: int, k: int) -> int = if u >= shl(1, 63) && k > 0 && k <= 64 then
   word_mod() - shl(1, 64 - k),
 ) else shr_nn(u, k);
 
+/// Overflow-free signed `<` mask on word images `ux`, `uy`: `2^64 - 1` iff `x < y`, else `0`.
+local ct_lt_mask_u(ux: int, uy: int) -> int {
+  diff = to_u(ux - uy);
+  x_xor_y = bitXor(ux, uy);
+  d_xor_x = bitXor(diff, ux);
+  sar_u(bitXor(diff, bitAnd(x_xor_y, d_xor_x)), 63)
+}
+
 /// Signed truncating division (`idiv` semantics) or [#trap] on `i64::MIN / -1` and division by zero.
 local trunc_div(x: int, c: int) -> int | #trap = if c == 0 || x == -shl(1, 63) && c == -1 { #trap } else {
   q = abs(x) div abs(c) else #divByZero -> 0;
   if x < 0 != c < 0 then -q else q
+};
+
+/// Signed truncating remainder (`idiv` semantics) or [#trap] on `i64::MIN % -1` and division by zero.
+local trunc_rem(x: int, c: int) -> int | #trap = if c == 0 || x == -shl(1, 63) && c == -1 { #trap } else {
+  r = abs(x) mod abs(c) else #divByZero -> 0;
+  if x < 0 then -r else r
 };
 
 /// Returns `true` iff the rule's shape parameters are inside its proved range.
@@ -77,18 +109,27 @@ local trunc_div(x: int, c: int) -> int | #trap = if c == 0 || x == -shl(1, 63) &
 /// `true` iff [r] is well formed.
 bvp_is_well_formed(r: BvRule) -> bool = match r {
   #mulLea(shift) -> shift >= 1 && shift <= 3,
+  #mulPow2MinusOne(shift) -> shift >= 2 && shift <= 63,
   #mulPow2Shl(k) -> k >= 0 && k <= 63,
   #uDivPow2Shr(k) -> k >= 0 && k <= 63,
   #uRemPow2Mask(k) -> k >= 0 && k <= 63,
   #divEuclidPow2Sar(k) -> k >= 0 && k <= 62,
   #remEuclidPow2Mask(k) -> k >= 0 && k <= 62,
   #sDivPow2NonNeg(k) -> k >= 0 && k <= 62,
+  #sRemPow2NonNeg(k) -> k >= 0 && k <= 62,
+  #sDivPow2ExactSar(k) -> k >= 0 && k <= 62,
   #sDivNegOne -> true,
+  #remBoundedId(d) -> d > 0,
   #ctSelectMask -> true,
   #absBranchless -> true,
+  #absNonNegId -> true,
+  #absNonPosNeg -> true,
+  #ctMinBranchless -> true,
+  #ctMaxBranchless -> true,
+  #ctAvgFloorBranchless -> true,
 };
 
-/// Range precondition: only [#sDivPow2NonNeg] requires `x >= 0`.
+/// Domain precondition checked against concrete operand [x].
 ///
 /// ## Params
 /// - [r]: Peephole rule.
@@ -96,14 +137,22 @@ bvp_is_well_formed(r: BvRule) -> bool = match r {
 ///
 /// ## Returns
 /// `true` iff the rewrite is admitted at [x].
-bvp_admits(r: BvRule, x: int) -> bool = match r { #sDivPow2NonNeg(_) -> x >= 0, _ -> true };
+bvp_admits(r: BvRule, x: int) -> bool = match r {
+  #sDivPow2NonNeg(_) -> x >= 0,
+  #sRemPow2NonNeg(_) -> x >= 0,
+  #absNonNegId -> x >= 0,
+  #absNonPosNeg -> x <= 0,
+  #sDivPow2ExactSar(k) -> k >= 0 && k <= 62 && bitAnd(to_u(x), pow2_pos(k) - 1) == 0,
+  #remBoundedId(d) -> d > 0 && x >= 0 && x < d,
+  _ -> true,
+};
 
 /// Source semantics of [r] (`#trap` when the machine instruction traps or the rule is ill formed).
 ///
 /// ## Params
 /// - [r]: Peephole rule.
 /// - [x]: Primary operand (`i64`).
-/// - [y]: Select `else` operand (`i64`).
+/// - [y]: Secondary operand (`i64`).
 /// - [c]: Select condition bit.
 ///
 /// ## Returns
@@ -112,15 +161,24 @@ bvp_lhs_eval(r: BvRule, x: int, y: int, c: bool) -> int | #trap = if !bvp_is_wel
   r,
 ) then #trap else match r {
   #mulLea(shift) -> wrap(x * (1 + pow2_pos(shift))),
+  #mulPow2MinusOne(shift) -> wrap(x * (pow2_pos(shift) - 1)),
   #mulPow2Shl(k) -> wrap(x * pow2_pos(k)),
   #uDivPow2Shr(k) -> to_s(to_u(x) div pow2_pos(k) else #divByZero -> 0),
   #uRemPow2Mask(k) -> to_s(to_u(x) mod pow2_pos(k) else #divByZero -> 0),
   #divEuclidPow2Sar(k) -> x div pow2_pos(k) else #divByZero -> 0,
   #remEuclidPow2Mask(k) -> x mod pow2_pos(k) else #divByZero -> 0,
   #sDivPow2NonNeg(k) -> trunc_div(x, pow2_pos(k)),
+  #sRemPow2NonNeg(k) -> trunc_rem(x, pow2_pos(k)),
+  #sDivPow2ExactSar(k) -> trunc_div(x, pow2_pos(k)),
   #sDivNegOne -> trunc_div(x, -1),
+  #remBoundedId(d) -> x mod d else #divByZero -> 0,
   #ctSelectMask -> if c then x else y,
   #absBranchless -> wrap(abs(x)),
+  #absNonNegId -> wrap(abs(x)),
+  #absNonPosNeg -> wrap(abs(x)),
+  #ctMinBranchless -> if x < y then x else y,
+  #ctMaxBranchless -> if x < y then y else x,
+  #ctAvgFloorBranchless -> (x + y) div 2,
 };
 
 /// Rewritten branch-free, division-free semantics of [r] computed with bit operations on word images.
@@ -128,32 +186,48 @@ bvp_lhs_eval(r: BvRule, x: int, y: int, c: bool) -> int | #trap = if !bvp_is_wel
 /// ## Params
 /// - [r]: Peephole rule.
 /// - [x]: Primary operand (`i64`).
-/// - [y]: Select `else` operand (`i64`).
+/// - [y]: Secondary operand (`i64`).
 /// - [c]: Select condition bit.
 ///
 /// ## Returns
 /// Rewritten result, or [#illFormed] for ill-formed rules.
 bvp_rhs_eval(r: BvRule, x: int, y: int, c: bool) -> int | #illFormed {
   u = to_u(x);
+  uy = to_u(y);
   ones = word_mod() - 1;
   if !bvp_is_well_formed(r) { #illFormed } else {
     match r {
       #mulLea(shift) -> wrap(x + to_s(bitAnd(shl_nn(u, shift), ones))),
+      #mulPow2MinusOne(shift) -> to_s(to_u(bitAnd(shl_nn(u, shift), ones) - u)),
       #mulPow2Shl(k) -> to_s(bitAnd(shl_nn(u, k), ones)),
       #uDivPow2Shr(k) -> to_s(shr_nn(u, k)),
       #sDivPow2NonNeg(k) -> to_s(shr_nn(u, k)),
       #uRemPow2Mask(k) -> to_s(bitAnd(u, pow2_pos(k) - 1)),
       #remEuclidPow2Mask(k) -> to_s(bitAnd(u, pow2_pos(k) - 1)),
+      #sRemPow2NonNeg(k) -> to_s(bitAnd(u, pow2_pos(k) - 1)),
       #divEuclidPow2Sar(k) -> to_s(sar_u(u, k)),
+      #sDivPow2ExactSar(k) -> to_s(sar_u(u, k)),
       #sDivNegOne -> to_s(to_u(word_mod() - u)),
+      #absNonPosNeg -> to_s(to_u(word_mod() - u)),
+      #remBoundedId(_) -> x,
+      #absNonNegId -> x,
       #ctSelectMask -> {
         mask = if c then ones else 0;
-        to_s(bitXor(to_u(y), bitAnd(bitXor(u, to_u(y)), mask)))
+        to_s(bitXor(uy, bitAnd(bitXor(u, uy), mask)))
       },
       #absBranchless -> {
         s = sar_u(u, 63);
         to_s(to_u(bitXor(u, s) - s))
       },
+      #ctMinBranchless -> {
+        s = ct_lt_mask_u(u, uy);
+        to_s(bitXor(uy, bitAnd(bitXor(u, uy), s)))
+      },
+      #ctMaxBranchless -> {
+        s = ct_lt_mask_u(u, uy);
+        to_s(bitXor(u, bitAnd(bitXor(u, uy), s)))
+      },
+      #ctAvgFloorBranchless -> to_s(to_u(bitAnd(u, uy) + sar_u(bitXor(u, uy), 1))),
     }
   }
 }
@@ -168,16 +242,37 @@ bvp_rhs_eval(r: BvRule, x: int, y: int, c: bool) -> int | #illFormed {
 bvp_lean_theorem(r: BvRule) -> Utf8String = match r {
   #mulLea(shift) -> if shift == 1 then "peep_mul_lea3" else if shift
     == 2 then "peep_mul_lea5" else "peep_mul_lea9",
+  #mulPow2MinusOne(_) -> "peep_mul_pow2_minus_one",
   #mulPow2Shl(_) -> "peep_mul_pow2_shl",
   #uDivPow2Shr(_) -> "peep_udiv_pow2_shr",
   #uRemPow2Mask(_) -> "peep_urem_pow2_mask",
   #divEuclidPow2Sar(_) -> "peep_div_euclid_pow2_sar",
   #remEuclidPow2Mask(_) -> "peep_rem_euclid_pow2_mask",
   #sDivPow2NonNeg(_) -> "peep_sdiv_pow2_nonneg",
+  #sRemPow2NonNeg(_) -> "peep_srem_pow2_nonneg",
+  #sDivPow2ExactSar(_) -> "peep_sdiv_pow2_exact_sar",
   #sDivNegOne -> "peep_sdiv_neg_one",
+  #remBoundedId(_) -> "peep_rem_bounded_id",
   #ctSelectMask -> "peep_select_mask",
   #absBranchless -> "peep_abs_branchless",
+  #absNonNegId -> "peep_abs_nonneg_id",
+  #absNonPosNeg -> "peep_abs_nonpos_neg",
+  #ctMinBranchless -> "peep_ct_min_branchless",
+  #ctMaxBranchless -> "peep_ct_max_branchless",
+  #ctAvgFloorBranchless -> "peep_ct_avg_floor_branchless",
 };
+
+/// Branchless single-compare fold of `lo <= x && x <= hi` into `(x - lo) <=u (hi - lo)`.
+///
+/// ## Params
+/// - [x]: Candidate value (`i64`).
+/// - [lo]: Lower bound (`i64`).
+/// - [hi]: Upper bound (`i64`).
+///
+/// ## Returns
+/// Folded boolean result, or [#invalidRange] when `lo > hi`.
+bvp_range_check_unsigned_fold(x: int, lo: int, hi: int) -> bool | #invalidRange = if lo
+  > hi then #invalidRange else to_u(x - lo) <= to_u(hi - lo);
 
 /// Returns `k` iff `c == 2^k` as an unsigned 64-bit word, else `-1`.
 local pow2_exponent(c: int) -> int {
@@ -205,6 +300,24 @@ bvp_select_mul_const(c: int) -> BvRule | #none {
   } else if k >= 0 { #mulPow2Shl(k:) } else { #none }
 }
 
+/// Extended multiplier selector adding `x * (2^k - 1) -> (x << k) - x` (`7, 15, 31, 63, ...`).
+///
+/// ## Params
+/// - [c]: Constant multiplier (`i64`).
+///
+/// ## Returns
+/// Selected [BvRule] or [#none].
+bvp_select_mul_const_shift_sub(c: int) -> BvRule | #none {
+  base = bvp_select_mul_const(c);
+  match base {
+    #none -> if c > 0 {
+      k = pow2_exponent(wrap(c + 1));
+      if k >= 2 && k <= 63 then #mulPow2MinusOne(shift: k) else #none
+    } else { #none },
+    rule -> rule,
+  }
+}
+
 /// Selects the division rewrite for `x / c` given [kind] and whether `x >= 0` is range-proved.
 ///
 /// ## Params
@@ -214,13 +327,28 @@ bvp_select_mul_const(c: int) -> BvRule | #none {
 ///
 /// ## Returns
 /// Selected [BvRule] or [#none].
-bvp_select_div_const(kind: BvDivKind, c: int, x_nonneg: bool) -> BvRule | #none {
+bvp_select_div_const(kind: BvDivKind, c: int, x_nonneg: bool) -> BvRule
+  | #none = bvp_select_div_const_refined(kind, c, x_nonneg, false);
+
+/// Refinement-aware division selector also exploiting congruence `x ≡ 0 (mod c)`.
+///
+/// ## Params
+/// - [kind]: Division flavour.
+/// - [c]: Constant divisor (`i64`).
+/// - [x_nonneg]: `true` when `x >= 0` is proved.
+/// - [x_divisible_by_c]: `true` when `x ≡ 0 (mod c)` is proved.
+///
+/// ## Returns
+/// Selected [BvRule] or [#none].
+bvp_select_div_const_refined(kind: BvDivKind, c: int, x_nonneg: bool, x_divisible_by_c: bool) -> BvRule
+  | #none {
   k = pow2_exponent(c);
   match kind {
     #unsigned -> if k >= 0 then #uDivPow2Shr(k:) else #none,
     #euclid -> if k >= 0 && k <= 62 then #divEuclidPow2Sar(k:) else #none,
-    #signedTrunc -> if k >= 0 && k <= 62 && x_nonneg then #sDivPow2NonNeg(k:) else if c
-      == -1 then #sDivNegOne else #none,
+    #signedTrunc -> if k >= 0 && k <= 62 && x_nonneg then #sDivPow2NonNeg(k:) else if k >= 0
+      && k <= 62
+      && x_divisible_by_c then #sDivPow2ExactSar(k:) else if c == -1 then #sDivNegOne else #none,
   }
 }
 
@@ -232,11 +360,44 @@ bvp_select_div_const(kind: BvDivKind, c: int, x_nonneg: bool) -> BvRule | #none 
 ///
 /// ## Returns
 /// Selected [BvRule] or [#none].
-bvp_select_rem_const(kind: BvDivKind, c: int) -> BvRule | #none {
+bvp_select_rem_const(kind: BvDivKind, c: int) -> BvRule | #none = bvp_select_rem_const_refined(
+  kind,
+  c,
+  false,
+  false,
+);
+
+/// Refinement-aware remainder selector exploiting `x >= 0` and `0 <= x < c` proofs.
+///
+/// ## Params
+/// - [kind]: Division flavour.
+/// - [c]: Constant divisor (`i64`).
+/// - [x_nonneg]: `true` when `x >= 0` is proved.
+/// - [x_lt_c]: `true` when `x < c` is proved.
+///
+/// ## Returns
+/// Selected [BvRule] or [#none].
+bvp_select_rem_const_refined(kind: BvDivKind, c: int, x_nonneg: bool, x_lt_c: bool) -> BvRule | #none {
   k = pow2_exponent(c);
   match kind {
     #unsigned -> if k >= 0 then #uRemPow2Mask(k:) else #none,
-    #euclid -> if k >= 0 && k <= 62 then #remEuclidPow2Mask(k:) else #none,
-    #signedTrunc -> #none,
+    #euclid -> if c > 0 && x_nonneg && x_lt_c then #remBoundedId(d: c) else if k >= 0
+      && k <= 62 then #remEuclidPow2Mask(k:) else #none,
+    #signedTrunc -> if c > 0 && x_nonneg && x_lt_c then #remBoundedId(d: c) else if k >= 0
+      && k <= 62
+      && x_nonneg then #sRemPow2NonNeg(k:) else #none,
   }
 }
+
+/// Refinement-aware absolute-value selector exploiting proved sign bounds.
+///
+/// ## Params
+/// - [x_nonneg]: `true` when `x >= 0` is proved.
+/// - [x_nonpos]: `true` when `x <= 0` is proved.
+///
+/// ## Returns
+/// Selected [BvRule].
+bvp_select_abs_refined(
+  x_nonneg: bool,
+  x_nonpos: bool,
+) -> BvRule = if x_nonneg then #absNonNegId else if x_nonpos then #absNonPosNeg else #absBranchless;

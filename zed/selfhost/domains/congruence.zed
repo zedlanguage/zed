@@ -283,6 +283,65 @@ cong_pow(c: Congruence, exp: int) -> Congruence = if exp == 0 { cong_singleton(1
   Congruence(modulus: m, residue: res)
 };
 
+/// Exact forward bitwise complement $\lnot c = -c - 1$.
+///
+/// ## Params
+/// - [c]: Operand congruence.
+///
+/// ## Returns
+/// Complemented [Congruence].
+cong_bit_not(c: Congruence) -> Congruence = cong_new(c.modulus, -c.residue - 1);
+
+/// Exact forward left shift $c \ll k = c \cdot 2^k$.
+///
+/// ## Params
+/// - [c]: Operand congruence.
+/// - [k]: Non-negative shift amount (`<= 65535`).
+///
+/// ## Returns
+/// Shifted [Congruence].
+cong_shl(c: Congruence, k: int) -> Congruence = if k <= 0 then c else cong_scale(c, shl(1, k));
+
+/// Sound forward arithmetic right shift $c \gg k = \lfloor c / 2^k \rfloor$.
+///
+/// Exact when [c] is a singleton or $2^k \mid c.\text{modulus}$, and conservatively $\mathbb{Z}$ otherwise.
+///
+/// ## Params
+/// - [c]: Operand congruence.
+/// - [k]: Non-negative shift amount (`<= 65535`).
+///
+/// ## Returns
+/// Sound shifted [Congruence].
+cong_shr(c: Congruence, k: int) -> Congruence {
+  if k <= 0 { c } else {
+    d = shl(1, k);
+    q = c.residue div d else #divByZero -> 0;
+    if cong_is_singleton(c) { cong_singleton(q) } else {
+      rem = rem_positive(c.modulus, d) else #nonPositiveModulus -> 1;
+      if rem == 0 then cong_new(c.modulus div d else #divByZero -> 1, q) else cong_top()
+    }
+  }
+}
+
+/// Sound forward low-bit mask $c \mathbin{\&} (2^k - 1) = c \bmod 2^k$.
+///
+/// Preserves $r \pmod{\gcd(m, 2^k)}$, `{r mod 2^k}` for singletons, and `{0}` when $k \le 0$.
+///
+/// ## Params
+/// - [c]: Operand congruence.
+/// - [k]: Non-negative mask bit width (`<= 65535`).
+///
+/// ## Returns
+/// Sound masked [Congruence].
+cong_bit_and_pow2_mask(c: Congruence, k: int) -> Congruence {
+  if k <= 0 { cong_singleton(0) } else {
+    d = shl(1, k);
+    if cong_is_singleton(c) {
+      cong_singleton(rem_positive(c.residue, d) else #nonPositiveModulus -> 0)
+    } else { cong_new(int_gcd(c.modulus, d), c.residue) }
+  }
+}
+
 /// Formats [c] matching Rust's `Display for Congruence` (`"{r}"`, `"Z"`, or `"r (mod m)"`).
 ///
 /// ## Params

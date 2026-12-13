@@ -3652,6 +3652,176 @@ info: 'ZedVerify.peep_sdiv_ne_sar_refuted' depends on axioms: [propext]
 #guard_msgs in
 #print axioms peep_sdiv_ne_sar_refuted
 
+/-! ### D. Offline Z3/SMT-mined superoptimizer & congruence-bitwise theorems -/
+
+/-- D1 `MulPow2MinusOne`: `x * (2^k - 1) = (x <<< k) - x` for all `BitVec 64` and `k`. -/
+theorem peep_mul_pow2_minus_one (x : BitVec 64) (k : Nat) :
+    x * ((1#64 <<< k) - 1) = (x <<< k) - x := by
+  rw [BitVec.mul_sub, peep_mul_pow2_shl, BitVec.mul_one]
+
+/-- D2 `SRemPow2NonNeg`: nonnegative signed remainder by `2^k` equals low-bit mask (`k ≤ 62`). -/
+theorem peep_srem_pow2_nonneg (x : BitVec 64) (k : Nat) (hk : k ≤ 62) (hx : 0 ≤ x.toInt) :
+    x.srem (1#64 <<< k) = x &&& ((1#64 <<< k) - 1) := by
+  have hxm : x.msb = false := by
+    rw [BitVec.msb_eq_false_iff_two_mul_lt]
+    rw [BitVec.toInt_eq_toNat_cond] at hx
+    have := x.isLt
+    split at hx
+    · assumption
+    · omega
+  have hp : 2 ^ k ≤ 2 ^ 62 := Nat.pow_le_pow_right (by decide) hk
+  have hp2 : 2 ^ k < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by omega)
+  have h1 : (1#64 <<< k).toNat = 2 ^ k := by
+    simp [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]; omega
+  have hym : (1#64 <<< k).msb = false := by
+    rw [BitVec.msb_eq_false_iff_two_mul_lt, h1]; omega
+  rw [BitVec.srem_eq, hxm, hym]
+  exact peep_urem_pow2_mask x k (by omega)
+
+/-- D3 `SDivPow2ExactSar`: congruence-proved exact signed division `x / 2^k = x.sshiftRight k`
+    for all signed `x` (including negative `x` and `intMin 64`) when `x &&& (2^k - 1) = 0`. -/
+theorem peep_sdiv_pow2_exact_sar (x : BitVec 64) (k : Nat) (hk : k ≤ 62)
+    (he : x &&& ((1#64 <<< k) - 1) = 0#64) :
+    x.sdiv (1#64 <<< k) = x.sshiftRight k := by
+  apply BitVec.toInt_inj.mp
+  have hrem := peep_rem_euclid_pow2_mask x k hk
+  rw [he] at hrem
+  have hmod : x.toInt % (2 : Int) ^ k = 0 := by simpa using hrem.symm
+  have hdvd : (2 : Int) ^ k ∣ x.toInt := Int.dvd_of_emod_eq_zero hmod
+  have hp : (0 : Int) < (2 : Int) ^ k := Int.pow_pos (by decide)
+  have hpow : (1#64 <<< k).toInt = (2 : Int) ^ k := by
+    have h1 : (1#64 <<< k).toNat = 2 ^ k := by
+      have hp2 : 2 ^ k < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by omega)
+      simp [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]; omega
+    have hmsb : (1#64 <<< k).msb = false := by
+      have hp1 : 2 ^ k ≤ 2 ^ 62 := Nat.pow_le_pow_right (by decide) hk
+      rw [BitVec.msb_eq_false_iff_two_mul_lt, h1]; omega
+    rw [BitVec.toInt_eq_toNat_of_msb hmsb, h1]; simp
+  rw [BitVec.toInt_sdiv, hpow, peep_div_euclid_pow2_sar]
+  rcases hdvd with ⟨q, hq⟩
+  rw [hq, Int.mul_tdiv_cancel_left _ (Int.ne_of_gt hp), Int.mul_ediv_cancel_left _ (Int.ne_of_gt hp)]
+  have hq_lo : -(2 ^ 63 : Int) ≤ q := by
+    have := x.le_toInt
+    have h1 : (1 : Int) ≤ (2 : Int) ^ k := by omega
+    nlinarith
+  have hq_hi : q < (2 ^ 63 : Int) := by
+    have := x.toInt_lt
+    have h1 : (1 : Int) ≤ (2 : Int) ^ k := by omega
+    nlinarith
+  rw [Int.bmod_eq_of_le (by omega) (by omega)]
+
+/-- D4 `RemBoundedId`: range-proved `0 ≤ x < d` eliminates remainder `x mod d = x`. -/
+theorem peep_rem_bounded_id (x d : Int) (hx0 : 0 ≤ x) (hxd : x < d) : x % d = x :=
+  Int.emod_eq_of_lt hx0 hxd
+
+/-- D5 `AbsNonNegId`: range-proved `x ≥ 0` eliminates `abs(x)`. -/
+theorem peep_abs_nonneg_id (x : BitVec 64) (hx : 0 ≤ x.toInt) :
+    (if x.msb then -x else x) = x := by
+  have hxm : x.msb = false := by
+    rw [BitVec.msb_eq_false_iff_two_mul_lt]
+    rw [BitVec.toInt_eq_toNat_cond] at hx
+    have := x.isLt
+    split at hx
+    · assumption
+    · omega
+  simp [hxm]
+
+/-- D6 `AbsNonPosNeg`: range-proved `x ≤ 0` reduces wrapping `abs(x)` to `-x`. -/
+theorem peep_abs_nonpos_neg (x : BitVec 64) (hx : x.toInt ≤ 0) :
+    (if x.msb then -x else x) = -x := by
+  cases hm : x.msb
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    have h0 : x.toInt = 0 := by
+      have hge := BitVec.toInt_nonneg_of_msb_false hm
+      omega
+    have hx0 : x = 0#64 := BitVec.toInt_inj.mp (by simpa using h0)
+    subst hx0; decide
+  · simp
+
+/-- Overflow-free signed `<` bitmask: `allOnes` iff `x.slt y`, else `0`. -/
+def ctSignedLtMask (x y : BitVec 64) : BitVec 64 :=
+  ((x - y) ^^^ ((x ^^^ y) &&& ((x - y) ^^^ x))).sshiftRight 63
+
+/-- D7 `CtMinBranchless`: overflow-free `@cryptosafe` branchless `min(x, y)`. -/
+theorem peep_ct_min_branchless (x y : BitVec 64) :
+    y ^^^ ((x ^^^ y) &&& ctSignedLtMask x y) = if x.slt y then x else y := by
+  have hmask : ctSignedLtMask x y = 0#64 - (if x.slt y then 1#64 else 0#64) := by
+    unfold ctSignedLtMask
+    rw [sshiftRight63_eq]
+    have hmsb : ((x - y) ^^^ ((x ^^^ y) &&& ((x - y) ^^^ x))).msb = x.slt y := by
+      rw [BitVec.slt_eq_not_carry]
+      simp [BitVec.msb_xor, BitVec.msb_and, BitVec.msb_sub]
+      cases x.msb <;> cases y.msb <;> cases (x - y).msb <;> decide
+    rw [hmsb]
+    cases x.slt y <;> decide
+  rw [hmask, peep_select_mask]
+
+/-- D8 `CtMaxBranchless`: overflow-free `@cryptosafe` branchless `max(x, y)`. -/
+theorem peep_ct_max_branchless (x y : BitVec 64) :
+    x ^^^ ((x ^^^ y) &&& ctSignedLtMask x y) = if x.slt y then y else x := by
+  have hmask : ctSignedLtMask x y = 0#64 - (if x.slt y then 1#64 else 0#64) := by
+    unfold ctSignedLtMask
+    rw [sshiftRight63_eq]
+    have hmsb : ((x - y) ^^^ ((x ^^^ y) &&& ((x - y) ^^^ x))).msb = x.slt y := by
+      rw [BitVec.slt_eq_not_carry]
+      simp [BitVec.msb_xor, BitVec.msb_and, BitVec.msb_sub]
+      cases x.msb <;> cases y.msb <;> cases (x - y).msb <;> decide
+    rw [hmsb]
+    cases x.slt y <;> decide
+  rw [hmask, BitVec.xor_comm x y, peep_select_mask]
+
+/-- D9 `CtAvgFloorBranchless`: overflow-free floor average `(x & y) + ((x ^ y) >> 1)`. -/
+theorem peep_ct_avg_floor_branchless (x y : BitVec 64) :
+    ((x &&& y) + (x ^^^ y).sshiftRight 1).toInt = (x.toInt + y.toInt) / 2 := by
+  have hsum : x.toInt + y.toInt = 2 * (x &&& y).toInt + (x ^^^ y).toInt := by
+    have hu : x.toNat + y.toNat = 2 * (x &&& y).toNat + (x ^^^ y).toNat := by
+      omega
+    rw [BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond,
+      BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond]
+    omega
+  rw [hsum, Int.mul_add_ediv_left _ _ (by decide), ← peep_div_euclid_pow2_sar (x ^^^ y) 1]
+  have hlo : -(2 ^ 63 : Int) ≤ (x &&& y).toInt + ((x ^^^ y).sshiftRight 1).toInt := by
+    have := x.le_toInt; have := y.le_toInt; omega
+  have hhi : (x &&& y).toInt + ((x ^^^ y).sshiftRight 1).toInt < (2 ^ 63 : Int) := by
+    have := x.toInt_lt; have := y.toInt_lt; omega
+  rw [BitVec.toInt_add, Int.bmod_eq_of_le (by omega) (by omega)]
+
+/-- D10 `RangeCheckUnsignedFold`: `lo ≤ x ≤ hi ↔ (x - lo) ≤u (hi - lo)` when `lo ≤ hi`. -/
+theorem peep_range_check_unsigned_fold (x lo hi : BitVec 64) (h : lo.toInt ≤ hi.toInt) :
+    (lo.toInt ≤ x.toInt ∧ x.toInt ≤ hi.toInt) ↔ (x - lo).toNat ≤ (hi - lo).toNat := by
+  have hlo := lo.le_toInt; have hlo' := lo.toInt_lt
+  have hhi := hi.le_toInt; have hhi' := hi.toInt_lt
+  have hx := x.le_toInt; have hx' := x.toInt_lt
+  simp only [BitVec.toNat_sub, BitVec.toInt_eq_toNat_cond] at *
+  omega
+
+/-- D11 `CongBitNot`: `x ≡ r (mod m) → ~x ≡ -r - 1 (mod m)`. -/
+theorem cong_bit_not_sound (x r m : Int) (h : x % m = r % m) :
+    (-x - 1) % m = (-r - 1) % m := by
+  have h1 : (-x - 1) - (-r - 1) = -(x - r) := by omega
+  have hd : m ∣ x - r := Int.dvd_of_emod_eq_zero (by rw [Int.sub_emod, h, Int.sub_self, Int.zero_emod])
+  have hd2 : m ∣ (-x - 1) - (-r - 1) := by rw [h1]; exact Int.dvd_neg.mpr hd
+  exact Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr (Int.emod_eq_zero_of_dvd hd2)
+
+/-- D12 `CongShl`: `x ≡ r (mod m) → x * 2^k ≡ r * 2^k (mod m * 2^k)`. -/
+theorem cong_shl_sound (x r m : Int) (k : Nat) (h : x % m = r % m) :
+    (x * (2 : Int) ^ k) % (m * (2 : Int) ^ k) = (r * (2 : Int) ^ k) % (m * (2 : Int) ^ k) := by
+  rw [Int.mul_emod_mul_of_pos _ _ (Int.pow_pos (by decide)),
+      Int.mul_emod_mul_of_pos _ _ (Int.pow_pos (by decide)), h]
+
+#print axioms peep_mul_pow2_minus_one
+#print axioms peep_srem_pow2_nonneg
+#print axioms peep_sdiv_pow2_exact_sar
+#print axioms peep_rem_bounded_id
+#print axioms peep_abs_nonneg_id
+#print axioms peep_abs_nonpos_neg
+#print axioms peep_ct_min_branchless
+#print axioms peep_ct_max_branchless
+#print axioms peep_ct_avg_floor_branchless
+#print axioms peep_range_check_unsigned_fold
+#print axioms cong_bit_not_sound
+#print axioms cong_shl_sound
+
 end Step9CDomains
 
 namespace MOpLayer
