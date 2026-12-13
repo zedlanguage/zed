@@ -282,12 +282,16 @@ impl<'m> MlView<'m> {
                         .node_inputs(nid)
                         .and_then(|i| i.get(1..))
                         .unwrap_or(&[]);
-                    let out_idx = usize::from(index);
+                    let out_idx = usize::try_from(index).ok()?;
                     cur = regions.iter().find_map(|&r| {
                         let res = *self.m.regions.get(r)?.results.get(out_idx)?;
                         let cand = match self.m.values.get(res).map(|d| d.origin) {
                             Some(ValueOrigin::RegionParam { region, index: pi }) if region == r => {
-                                fwd.get(usize::from(pi)).copied().unwrap_or(res)
+                                usize::try_from(pi)
+                                    .ok()
+                                    .and_then(|k| fwd.get(k))
+                                    .copied()
+                                    .unwrap_or(res)
                             }
                             _ => res,
                         };
