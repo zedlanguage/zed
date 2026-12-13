@@ -143,14 +143,7 @@ impl Parser<'_> {
 
         loop {
             let then_branch = if self.is_ident_word("then") {
-                let tk = self.bump().span;
-                self.push_error(SyntaxError::MixedIfBranchForm {
-                    span: tk,
-                    repair: MixedIfRepair::SwitchThenToBlock {
-                        then_delete_span: self.keyword_delete_span(tk),
-                    },
-                });
-                self.parse_guarded_pratt_or()
+                self.parse_mixed_then_arm()
             } else {
                 self.recover_before_block(err_before);
                 if !self.at(TokenKind::LBrace) && self.errors.len() > err_before {
@@ -179,22 +172,39 @@ impl Parser<'_> {
                 break;
             }
             if self.is_dot_assign() && self.else_pattern_arrow_end_at(self.pos + 1).is_none() {
-                self.bump(); // `else`
-                let arm = self.parse_guarded_pratt_or();
-                let prev = self.prev_span();
-                let arm_span = self.arena.expr_span(arm).unwrap_or(prev);
-                self.push_error(SyntaxError::MixedIfBranchForm {
-                    span: arm_span,
-                    repair: MixedIfRepair::WrapExprInBraces {
-                        arm_start: Span::new(arm_span.file, arm_span.start, arm_span.start),
-                        arm_end: Span::new(arm_span.file, arm_span.end, arm_span.end),
-                    },
-                });
-                final_else = Some(arm);
+                final_else = Some(self.parse_mixed_else_arm());
             }
             break;
         }
         self.build_if_chain(chain, final_else, IfStyle::Block)
+    }
+
+    #[inline(never)]
+    fn parse_mixed_then_arm(&mut self) -> ExprId {
+        let tk = self.bump().span;
+        self.push_error(SyntaxError::MixedIfBranchForm {
+            span: tk,
+            repair: MixedIfRepair::SwitchThenToBlock {
+                then_delete_span: self.keyword_delete_span(tk),
+            },
+        });
+        self.parse_guarded_pratt_or()
+    }
+
+    #[inline(never)]
+    fn parse_mixed_else_arm(&mut self) -> ExprId {
+        self.bump(); // `else`
+        let arm = self.parse_guarded_pratt_or();
+        let prev = self.prev_span();
+        let arm_span = self.arena.expr_span(arm).unwrap_or(prev);
+        self.push_error(SyntaxError::MixedIfBranchForm {
+            span: arm_span,
+            repair: MixedIfRepair::WrapExprInBraces {
+                arm_start: Span::new(arm_span.file, arm_span.start, arm_span.start),
+                arm_end: Span::new(arm_span.file, arm_span.end, arm_span.end),
+            },
+        });
+        arm
     }
 
     fn build_if_chain(

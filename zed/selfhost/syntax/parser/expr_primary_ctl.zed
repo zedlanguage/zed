@@ -112,32 +112,39 @@ eat_ident_word(p: Parser, h: ParseHooks, word: Utf8String) -> (Parser, bool) = m
 /// ## Returns
 /// The parser and the `#match` expression.
 parse_match_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
-  (p1, match_tok) = bump(p);
-  start = match_tok.span;
-  head_err = p1.errors.len;
-  f_head = h.expr.parse_head_expr;
-  (p2, scrutinee) = f_head(p1, h);
-  p3 = recover_before_block(p2, head_err);
-  (p4, open) = expect(p3, #lBrace);
-  match open {
-    #none -> ctl_alloc_expr(p4, #match(ExprMatch(scrutinee:, arms: [])), start.merge(prev_span(p4))),
-    open_tok -> {
-      // Read arms until `}`, end of input, or a separator failure.
-      r = loop {
-        initial .q: Parser = p4;
-        initial .arms: [MatchArm] = [];
-        initial .go: bool = true;
-        while go && !at(q, #rBrace) && !at_eof(q);
-        // Bind the tuple first: a destructuring call in a loop body runs once per binder.
-        q2_arms2_cont = parse_match_arm(q, h, arms);
-        (q2, arms2, cont) = q2_arms2_cont;
-        q' = q2;
-        arms' = arms2;
-        go' = cont;
-      };
-      (p5, _close) = expect_close(r.q, "{", open_tok.span, #rBrace);
-      ctl_alloc_expr(p5, #match(ExprMatch(scrutinee:, arms: r.arms)), start.merge(prev_span(p5)))
-    },
+  (p0, entered) = enter_depth(p);
+  if !entered { ctl_alloc_expr(p0, #error, current(p0).span) } else {
+    (p1, match_tok) = bump(p0);
+    start = match_tok.span;
+    head_err = p1.errors.len;
+    f_head = h.expr.parse_head_expr;
+    (p2, scrutinee) = f_head(p1, h);
+    p3 = recover_before_block(p2, head_err);
+    (p4, open) = expect(p3, #lBrace);
+    match open {
+      #none -> {
+        p5 = leave_depth(p4);
+        ctl_alloc_expr(p5, #match(ExprMatch(scrutinee:, arms: [])), start.merge(prev_span(p5)))
+      },
+      open_tok -> {
+        // Read arms until `}`, end of input, or a separator failure.
+        r = loop {
+          initial .q: Parser = p4;
+          initial .arms: [MatchArm] = [];
+          initial .go: bool = true;
+          while go && !at(q, #rBrace) && !at_eof(q);
+          // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+          q2_arms2_cont = parse_match_arm(q, h, arms);
+          (q2, arms2, cont) = q2_arms2_cont;
+          q' = q2;
+          arms' = arms2;
+          go' = cont;
+        };
+        (p5, _close) = expect_close(r.q, "{", open_tok.span, #rBrace);
+        p6 = leave_depth(p5);
+        ctl_alloc_expr(p6, #match(ExprMatch(scrutinee:, arms: r.arms)), start.merge(prev_span(p6)))
+      },
+    }
   }
 }
 
@@ -208,37 +215,41 @@ parse_match_guard(p: Parser, h: ParseHooks) -> (Parser, ExprId | #none) {
 /// ## Returns
 /// The parser and the `#for` expression.
 parse_for_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
-  (p1, for_tok) = bump(p);
-  start = for_tok.span;
-  head_err = p1.errors.len;
-  // Generators are separated by `,`.
-  r = loop {
-    initial .q: Parser = p1;
-    initial .gens: [ForGen] = [];
-    initial .go: bool = true;
-    while go;
-    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
-    q2_g_cont = parse_for_gen(q, h);
-    (q2, g, cont) = q2_g_cont;
-    q' = q2;
-    gens' = match g { #none -> gens, one -> gens.push(one) };
-    go' = cont;
-  };
-  (p2, has_where) = eat_ident_word(r.q, h, "where");
-  f_head = h.expr.parse_head_expr;
-  (p3, guard) = if has_where {
-    (pa, ge) = f_head(p2, h);
-    some_guard: ExprId | #none = ge;
-    (pa, some_guard)
-  } else { (p2, #none) };
-  p4 = recover_before_block(p3, head_err);
-  (p5, body) = if !at(p4, #lBrace) && p4.errors.len > head_err {
-    ctl_alloc_expr(p4, #error, current(p4).span)
-  } else {
-    f_body = h.expr.parse_body_block;
-    f_body(p4, h, true)
-  };
-  ctl_alloc_expr(p5, #for(ExprFor(gens: r.gens, guard:, body:)), start.merge(prev_span(p5)))
+  (p0, entered) = enter_depth(p);
+  if !entered { ctl_alloc_expr(p0, #error, current(p0).span) } else {
+    (p1, for_tok) = bump(p0);
+    start = for_tok.span;
+    head_err = p1.errors.len;
+    // Generators are separated by `,`.
+    r = loop {
+      initial .q: Parser = p1;
+      initial .gens: [ForGen] = [];
+      initial .go: bool = true;
+      while go;
+      // Bind the tuple first: a destructuring call in a loop body runs once per binder.
+      q2_g_cont = parse_for_gen(q, h);
+      (q2, g, cont) = q2_g_cont;
+      q' = q2;
+      gens' = match g { #none -> gens, one -> gens.push(one) };
+      go' = cont;
+    };
+    (p2, has_where) = eat_ident_word(r.q, h, "where");
+    f_head = h.expr.parse_head_expr;
+    (p3, guard) = if has_where {
+      (pa, ge) = f_head(p2, h);
+      some_guard: ExprId | #none = ge;
+      (pa, some_guard)
+    } else { (p2, #none) };
+    p4 = recover_before_block(p3, head_err);
+    (p5, body) = if !at(p4, #lBrace) && p4.errors.len > head_err {
+      ctl_alloc_expr(p4, #error, current(p4).span)
+    } else {
+      f_body = h.expr.parse_body_block;
+      f_body(p4, h, true)
+    };
+    p6 = leave_depth(p5);
+    ctl_alloc_expr(p6, #for(ExprFor(gens: r.gens, guard:, body:)), start.merge(prev_span(p6)))
+  }
 }
 
 /// Parses one generator `binder {-> binder} in iter` of a `for` expression.

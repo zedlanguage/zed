@@ -323,7 +323,7 @@ fn collect_for_port_syms(
         roots.push(g);
     }
     roots.extend(gens.iter().map(|g| g.iter));
-    collect_stdio_push_ports(ctx.ast, ctx.interner, ctx.typed, &roots)
+    collect_stdio_push_ports(ctx, &roots)
 }
 
 pub(crate) fn for_acc_fact(st: &ForLowerState) -> EdgeFact {

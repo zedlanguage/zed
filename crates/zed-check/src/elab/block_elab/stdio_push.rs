@@ -24,7 +24,7 @@ use crate::elab::lower_expr_step::{ZirLowerer, pop_val};
 use crate::elab::unwrap_annotated;
 use crate::env::TypedUnit;
 
-const PORT_STATE_NAMES: [&str; 10] = [
+pub(crate) const PORT_STATE_NAMES: [&str; 10] = [
     "stderr", "stdout", "stdin", "clock", "fs", "net", "proc", "log", "store", "policy",
 ];
 
@@ -293,17 +293,12 @@ pub(super) fn push_kfor_eval_with_port(
     ]);
 }
 
-/// Iteratively collects the canonical sorted set (`["stderr", "stdout"]`) of
-/// stdio ports pushed inside `roots` (excluding nested `Lambda` / local
-/// callable bodies) so `Theta` loops carry linear `ZirType::State(port)` tokens
-/// only when needed (`O(|roots|)`).
+/// Iteratively collects the canonical sorted set of port domains touched inside `roots`
+/// (direct port builtins, live stdio pushes, or direct calls to port-threaded helpers),
+/// excluding nested `Lambda` / local callable bodies (`O(|roots|)`).
 #[must_use]
-pub(crate) fn collect_stdio_push_ports(
-    ast: &AstArena,
-    interner: &Interner,
-    typed: &TypedUnit,
-    roots: &[ExprId],
-) -> Vec<SymId> {
+pub(crate) fn collect_stdio_push_ports(ctx: &ZirLowerer<'_>, roots: &[ExprId]) -> Vec<SymId> {
+    let (ast, interner, typed) = (ctx.ast, ctx.interner, ctx.typed);
     let mut seen: FastHashSet<SymId> = FastHashSet::default();
     let mut skip_fns: FastHashSet<ExprId> = FastHashSet::default();
     for &root in roots {
@@ -311,15 +306,7 @@ pub(crate) fn collect_stdio_push_ports(
             if skip_fns.remove(&eid) || matches!(ast.expr(eid), Some(Expr::Lambda { .. })) {
                 return false;
             }
-            if let Some(Expr::Call { callee, .. }) = ast.expr(eid)
-                && let Some(Expr::Name(sym)) = ast.expr(*callee)
-                && let Some(dom) = interner
-                    .resolve(*sym)
-                    .and_then(crate::elab::lower_ports::port_prelude_domain)
-                && let Some(psym) = interner.get(dom)
-            {
-                seen.insert(psym);
-            }
+            crate::elab::lower_intrinsic::record_call_ports(ctx, eid, &mut seen);
             if let Some(Expr::Block { stmts, .. }) = ast.expr(eid) {
                 for &sid in stmts {
                     match ast.stmt(sid) {
@@ -371,9 +358,8 @@ pub(crate) fn collect_stdio_push_ports(
         .collect()
 }
 
-/// Returns the active linear `ZirType::State(port)` token in `region`, minting
-/// a zero-byte root push in `region` when none exists yet so nested `Theta`
-/// loops receive a genuine linear state parameter rather than `ConstVal::Unit`.
+/// Returns the active linear `ZirType::State(port)` token in `region`, minting a
+/// zero-byte root push or `op = 0` seed when none exists yet.
 pub(crate) fn ensure_zir_port_state(
     ctx: &mut ZirLowerer<'_>,
     region: RegionId,

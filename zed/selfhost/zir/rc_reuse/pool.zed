@@ -100,7 +100,7 @@ reuse_pool_clear(pool: ReusePool) -> ReusePool {
 }
 
 /// Evicts all child-holding drop candidates from [pool] while preserving empty dismantled shells
-/// (`remaining_mask == 0`, Rust `ReusePool::evict_child_holders`).
+/// (`remaining_mask == 0` on a statically unique aggregate, Rust `ReusePool::evict_child_holders`).
 ///
 /// ## Params
 /// - [pool]: Pool to update before a CoW mutator primitive.

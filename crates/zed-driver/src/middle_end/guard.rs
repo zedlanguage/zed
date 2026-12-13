@@ -13,13 +13,19 @@ use crate::oracle_opt::{check_r3_opt_audit, plan_and_verify_opt_rc};
 
 /// Returns the name of the first module table that compaction does not carry
 /// across, or `None` when the module is safe to optimize.
+///
+/// `cryptosafe_funcs` takes independent precedence over every other table: a
+/// `@cryptosafe` module always selects the protected constant-time fast path,
+/// whatever DDG, schedule, intrinsic, or tier metadata it also carries.
 #[must_use]
 pub fn unsupported_table(m: &ZirModule) -> Option<&'static str> {
+    if !m.cryptosafe_funcs.is_empty() {
+        return Some("cryptosafe_funcs");
+    }
     let tables = [
         (m.ddg_ranks.is_empty(), "ddg_ranks"),
         (m.dag_schedules.is_empty(), "dag_schedules"),
         (m.intrinsics.is_empty(), "intrinsics"),
-        (m.cryptosafe_funcs.is_empty(), "cryptosafe_funcs"),
         (m.cpu_tiers.is_empty(), "cpu_tiers"),
         (m.tier_variants.is_empty(), "tier_variants"),
     ];

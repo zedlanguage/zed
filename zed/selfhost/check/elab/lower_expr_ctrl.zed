@@ -19,9 +19,13 @@ import zir.facts.{EdgeFact, edge_fact_typed};
 
 import zir.ir_ids.{RegionId, ValueId};
 
+import check.elab.block_elab.stdio_push.{emit_if_gamma_with_ports, inherit_parent_port_states};
+
 import check.elab.block_plan.{BranchSpec};
 
 import check.elab.lower_closure.{compute_lambda_captures_typed};
+
+import check.elab.lower_intrinsic.{seed_if_branch_ports};
 
 import check.elab.lower_expr_step.{
   LowerStep,
@@ -75,9 +79,10 @@ step_after_if_cond(
 ) -> (ZirLowerer, [LowerStep], [ValueId]) {
   (v_rest, cond_val) = pop_val(vals);
   parent = ctx.cur_region;
-  (c1, then_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  c0 = seed_if_branch_ports(ctx, parent, then_br, else_br, span);
+  (c1, then_rid, _) = zir_create_region(c0, #gammaBranch, []);
   mk = zir_scope_mark(c1);
-  c2 = c1 with { cur_region = then_rid };
+  c2 = inherit_parent_port_states(c1, parent, then_rid) with { cur_region = then_rid };
   w1 = work.push(#afterIfThen(parent, cond_val, then_rid, mk, else_br, fact, span));
   push_branch_spec(c2, then_br, fact, span, w1, v_rest)
 }
@@ -100,7 +105,7 @@ step_after_if_then(
   c2 = zir_rollback_scope(c1, then_mark);
   (c3, else_rid, _) = zir_create_region(c2, #gammaBranch, []);
   mk = zir_scope_mark(c3);
-  c4 = c3 with { cur_region = else_rid };
+  c4 = inherit_parent_port_states(c3, parent, else_rid) with { cur_region = else_rid };
   w1 = work.push(#finishIfElse(parent, cond_val, then_rid, else_rid, mk, fact, span));
   push_branch_spec(c4, else_br, fact, span, w1, v_rest)
 }
@@ -120,8 +125,22 @@ step_finish_if_else(
   (v_rest, else_val) = pop_val(vals);
   c1 = zir_set_region_results(ctx, else_rid, [else_val]);
   c2 = zir_rollback_scope(c1, else_mark) with { cur_region = parent };
+  then_val = match c2.builder.module.regions[then_rid] {
+    #outOfBounds -> 0,
+    r -> get_int_or(r.results, 0, 0),
+  };
   // ZIR `Gamma` branches are ordered `[else_branch (0), then_branch (1)]`.
-  (c3, gv) = zir_emit_gamma(c2, parent, cond_val, [], [else_rid, then_rid], fact, span);
+  (c3, gv) = emit_if_gamma_with_ports(
+    c2,
+    parent,
+    cond_val,
+    else_rid,
+    then_rid,
+    else_val,
+    then_val,
+    fact,
+    span,
+  );
   (c3, v_rest.push(gv))
 }
 

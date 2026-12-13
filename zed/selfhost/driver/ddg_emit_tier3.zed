@@ -126,8 +126,38 @@ local build_theta_span_index(module: ZirModule, thetas: [ThetaEntry]) -> Map(Utf
   };
 }.idx;
 
-/// Extracts Tier-3 generation-lag witnesses and upgrades matching `ddg_ranks` entries, preferring exact
-/// `plan.span == theta_node.span` matches before falling back to positional order.
+/// Claims the first claimable theta at or after cursor [cur0] in [idxs], returning
+/// `(ranks, claimed, t_claimed, out, advanced_cursor)`. A failed claim is permanent (`claimed` only grows),
+/// so every entry is visited once.
+local claim_from_bucket(
+  thetas: [ThetaEntry],
+  idxs: [int],
+  cur0: int,
+  cand: LagPlanCand,
+  rank_idx: Map(int, int),
+  ranks: [ValueDdgRank],
+  claimed: Set(int),
+  t_claimed: [bool],
+  out: [GenLagWitness],
+) -> ([ValueDdgRank], Set(int), [bool], [GenLagWitness], int) {
+  st = loop {
+    initial .r = ranks;
+    initial .cl = claimed;
+    initial .tc = t_claimed;
+    initial .o = out;
+    initial .cur = cur0;
+    initial .done = false;
+    while cur < idxs.len && !done;
+    ti = get_int(idxs, cur, -1);
+    cur' = cur + 1;
+    (r', cl', tc', o', done') = claim_theta_for_lag(thetas, ti, cand, rank_idx, r, cl, tc, o);
+  };
+  (st.r, st.cl, st.tc, st.o, st.cur)
+}
+
+/// Binds lag plans to Thetas in two linear passes: every real-span plan first reserves an exact
+/// `plan.span == theta_node.span` match (an unmatched real span gets no witness), then only synthetic-span
+/// plans fall back to positional order over the remaining Thetas.
 local extract_gen_lag_witnesses(
   module: ZirModule,
   thetas: [ThetaEntry],
@@ -138,43 +168,63 @@ local extract_gen_lag_witnesses(
   by_span = build_theta_span_index(module, thetas);
   ranks0 = module.ddg_ranks;
   m_base = module with { ddg_ranks = [] };
-  st = loop ci {
+  ex = loop ci {
     initial .ranks = ranks0;
     initial .claimed = claimed0;
     initial .t_claimed = fill_bools(thetas.len, false);
-    initial .next_t = 0;
+    initial .cursors: Map(Utf8String, int) = Map();
     initial .out: [GenLagWitness] = [];
+    while ci < cands.len;
+    (nr, nc, ntc, ncur, no) = match cands[ci] {
+      #outOfBounds -> (ranks, claimed, t_claimed, cursors, out),
+      cand -> {
+        key = lag_span_key(cand.span);
+        hits: [int] = if key == "" then [] else (by_span.get(key) else #notFound -> []);
+        if hits.len == 0 { (ranks, claimed, t_claimed, cursors, out) } else {
+          cur0 = cursors.get(key) else #notFound -> 0;
+          (r1, c1, tc1, o1, cur1) = claim_from_bucket(
+            thetas,
+            hits,
+            cur0,
+            cand,
+            rank_idx,
+            ranks,
+            claimed,
+            t_claimed,
+            out,
+          );
+          (r1, c1, tc1, cursors.set(key, cur1), o1)
+        }
+      },
+    };
+    ranks' = nr;
+    claimed' = nc;
+    t_claimed' = ntc;
+    cursors' = ncur;
+    out' = no;
+  };
+  st = loop ci {
+    initial .ranks = ex.ranks;
+    initial .claimed = ex.claimed;
+    initial .t_claimed = ex.t_claimed;
+    initial .next_t = 0;
+    initial .out = ex.out;
     while ci < cands.len;
     (nr, nc, ntc, nnt, no) = match cands[ci] {
       #outOfBounds -> (ranks, claimed, t_claimed, next_t, out),
-      cand -> {
-        key = lag_span_key(cand.span);
-        span_hits: [int] = if key == "" then [] else (by_span.get(key) else #notFound -> []);
-        sp_try = loop si {
+      cand -> if lag_span_key(cand.span) != "" { (ranks, claimed, t_claimed, next_t, out) } else {
+        inner = loop {
           initial .r = ranks;
           initial .cl = claimed;
           initial .tc = t_claimed;
+          initial .nt = next_t;
           initial .o = out;
           initial .done = false;
-          while si < span_hits.len && !done;
-          ti = get_int(span_hits, si, -1);
-          (r', cl', tc', o', done') = claim_theta_for_lag(thetas, ti, cand, rank_idx, r, cl, tc, o);
+          while nt < thetas.len && !done;
+          nt' = nt + 1;
+          (r', cl', tc', o', done') = claim_theta_for_lag(thetas, nt, cand, rank_idx, r, cl, tc, o);
         };
-        if sp_try.done { (sp_try.r, sp_try.cl, sp_try.tc, next_t, sp_try.o) } else {
-          inner = loop {
-            initial .r = sp_try.r;
-            initial .cl = sp_try.cl;
-            initial .tc = sp_try.tc;
-            initial .nt = next_t;
-            initial .o = sp_try.o;
-            initial .done = false;
-            while nt < thetas.len && !done;
-            ti = nt;
-            nt' = nt + 1;
-            (r', cl', tc', o', done') = claim_theta_for_lag(thetas, ti, cand, rank_idx, r, cl, tc, o);
-          };
-          (inner.r, inner.cl, inner.tc, inner.nt, inner.o)
-        }
+        (inner.r, inner.cl, inner.tc, inner.nt, inner.o)
       },
     };
     ranks' = nr;

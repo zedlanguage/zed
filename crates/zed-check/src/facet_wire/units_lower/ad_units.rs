@@ -21,6 +21,9 @@ mod ad_sig;
 use zed_diag::DiagDoc;
 use zed_domains::units_affine::NumericKind;
 use zed_hash::{FastHashMap, FastHashSet};
+use zed_intern::SymId;
+use zed_resolve::{DefId, Resolution};
+use zed_span::Span;
 use zed_syntax::ast::{Expr, ExprId, Param};
 
 use self::ad_sig::derive_ad_sig;
@@ -29,7 +32,9 @@ use super::sigs::{
     numeric_of_ty,
 };
 use super::walk::Walker;
+use super::walk_build::bind_parts;
 use crate::ad::wire::{AdCallPlan, AdTarget};
+use crate::effects::walk::{push_non_block_children, push_stmt_body_exprs};
 use crate::unit_check::{
     AssumedUnitPosition, QuantityType, UnitCheckContext, UnitCheckEnv, UnitCheckMode,
     check_unit_expr,
@@ -288,14 +293,36 @@ fn synth_body_unit(
     env: &mut UnitCheckEnv,
     ctx: &mut UnitCheckContext,
     body: ExprId,
-    param_defs: &[(zed_resolve::DefId, QuantityType)],
+    param_defs: &[(DefId, QuantityType)],
 ) -> Option<QuantityType> {
-    let saved_vars = std::mem::take(&mut ctx.vars);
+    let mut visiting = FastHashSet::default();
+    synth_body_unit_inner(sh, env, ctx, body, param_defs, &mut visiting, true)
+}
+
+fn synth_body_unit_inner(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    ctx: &mut UnitCheckContext,
+    body: ExprId,
+    param_defs: &[(DefId, QuantityType)],
+    visiting: &mut FastHashSet<DefId>,
+    require_unit: bool,
+) -> Option<QuantityType> {
+    let mut bound: FastHashSet<DefId> = param_defs.iter().map(|(d, _)| *d).collect();
+    let free = collect_free_defs(sh, body, &mut bound);
+    let mut captures: Vec<(DefId, QuantityType)> = Vec::new();
+    for def in free {
+        if let Some(q) = resolve_captured_unit(sh, env, ctx, def, visiting) {
+            captures.push((def, q));
+        }
+    }
     let mut known = FastHashMap::default();
-    for (def, q) in param_defs {
-        let sym = sh.def_sym(*def);
-        ctx.vars.insert(sym, q.clone());
-        known.insert(*def, sym);
+    let mut saved: Vec<(SymId, Option<QuantityType>)> = Vec::new();
+    for (def, q) in captures.into_iter().chain(param_defs.iter().cloned()) {
+        let sym = sh.def_sym(def);
+        let prev = ctx.vars.insert(sym, q);
+        saved.push((sym, prev));
+        known.insert(def, sym);
     }
     let low = Walker::new(sh, known, None).run(body);
     let res = if low.root.unknown {
@@ -311,8 +338,108 @@ fn synth_body_unit(
         )
         .ok()
         .map(|c| c.ty)
-        .filter(|q| q.unit.is_some())
+        .filter(|q| !require_unit || q.unit.is_some())
     };
-    ctx.vars = saved_vars;
+    for (sym, prev) in saved.into_iter().rev() {
+        match prev {
+            Some(old) => {
+                ctx.vars.insert(sym, old);
+            }
+            None => {
+                ctx.vars.remove(&sym);
+            }
+        }
+    }
     res
+}
+
+/// Collects every outer `DefId` referenced inside `root` that is not bound inside `root` itself.
+fn collect_free_defs(sh: &Shared<'_>, root: ExprId, bound: &mut FastHashSet<DefId>) -> Vec<DefId> {
+    let mut seen: FastHashSet<DefId> = FastHashSet::default();
+    let mut free = Vec::new();
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        let Some(expr) = sh.ast.expr(eid) else {
+            continue;
+        };
+        match expr {
+            Expr::Name(_) => {
+                if let Some(Resolution::Single(def)) = sh.resolved.expr_resolution(eid)
+                    && !bound.contains(def)
+                    && seen.insert(*def)
+                {
+                    free.push(*def);
+                }
+            }
+            Expr::Block { stmts, tail } => {
+                if let Some(t) = tail {
+                    stack.push(*t);
+                }
+                for &s in stmts {
+                    let sp = sh.ast.stmt_span(s).unwrap_or_else(Span::synthetic);
+                    if let Some((targets, _, value, bspan)) = bind_parts(sh.ast, s, sp) {
+                        for t in targets {
+                            if let Some(d) = sh.target_def(t, bspan) {
+                                bound.insert(d);
+                            }
+                        }
+                        stack.push(value);
+                    } else {
+                        push_stmt_body_exprs(sh.ast, s, &mut stack);
+                    }
+                }
+            }
+            Expr::Lambda { params, body } => {
+                for p in params {
+                    if let Some(d) = sh.binders.get(&(p.name, p.span)).copied() {
+                        bound.insert(d);
+                    }
+                    if let Some(d_expr) = p.default {
+                        stack.push(d_expr);
+                    }
+                }
+                stack.push(*body);
+            }
+            _ => push_non_block_children(expr, &mut stack),
+        }
+    }
+    free
+}
+
+/// Resolves the quantity of an outer lexical definition captured inside a lambda or AD target.
+fn resolve_captured_unit(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    ctx: &mut UnitCheckContext,
+    def: DefId,
+    visiting: &mut FastHashSet<DefId>,
+) -> Option<QuantityType> {
+    if let Some(q) = sh.param_units.get(&def).or_else(|| sh.values.get(&def)) {
+        return Some(q.clone());
+    }
+    if let Some(cached) = sh.capture_units.get(&def) {
+        return cached.clone();
+    }
+    let (init_eid, units_txt, span) = sh.local_inits.get(&def)?.clone();
+    if !visiting.insert(def) {
+        return None;
+    }
+    let resolved = if let Some(txt) = units_txt {
+        sh.numeric_of_def(def).and_then(|num| {
+            grade(
+                env,
+                sh.interner,
+                (Some(txt), None),
+                AssumedUnitPosition::LocalBinding,
+                span,
+            )
+            .flatten()
+            .map(|g| declared(num, g))
+        })
+    } else {
+        synth_body_unit_inner(sh, env, ctx, init_eid, &[], visiting, false)
+    };
+    visiting.remove(&def);
+    sh.capture_units.insert(def, resolved.clone());
+    resolved
 }

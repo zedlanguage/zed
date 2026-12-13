@@ -105,14 +105,22 @@ local is_cow_mutator_node(kind: NodeKind) -> bool = match kind {
 
 /// Returns `(value_id, holds_children)` for a `Drop` or `DropResidual` op (`(-1, false)` otherwise).
 ///
+/// A zero-mask residual is childless only when the dismantled aggregate is statically `#unique`: the runtime
+/// take vacates a taken slot only on a dynamically unique shell and otherwise leaves the slot holding the
+/// child (`zed_jit_tuple_take_owned` / `zed_jit_record_take_owned`).
+///
 /// ## Params
 /// - [op]: RC op.
+/// - [aliases]: Map `ValueId -> AliasClass` of inferred aliasing.
 ///
 /// ## Returns
-/// Dropped value id and whether its pending drop still retains live child refcounts.
-local drop_candidate_info(op: RcOp) -> (int, bool) = match op {
+/// Dropped value id and whether its pending drop may still retain live child refcounts.
+drop_candidate_info(op: RcOp, aliases: Map(int, AliasClass)) -> (int, bool) = match op {
   #drop(v) -> (v, true),
-  #dropResidual(agg, mask) -> (agg, mask != 0),
+  #dropResidual(agg, mask) -> {
+    unique = match aliases.get(agg) { #unique -> true, _ -> false };
+    (agg, mask != 0 || !unique)
+  },
   _ -> (-1, false),
 };
 
@@ -165,7 +173,7 @@ local push_drops(
 ) -> ReusePool = loop idx {
   initial p = pool;
   while idx < ops.len;
-  info = drop_candidate_info(ops[idx] else #outOfBounds -> #dup(-1));
+  info = drop_candidate_info(ops[idx] else #outOfBounds -> #dup(-1), t.aliases);
   (v, holds_children) = info;
   // Values a callee may restitute on failure must keep their drop.
   eligible = v >= 0 && !callee_restitute_is_restitutable_value(t.callee_restitute, rid, v);

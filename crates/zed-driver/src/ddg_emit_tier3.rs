@@ -257,6 +257,9 @@ fn collect_lag_plan_candidates(module: &ZirModule) -> Vec<LagCand> {
     cands
 }
 
+/// Theta indices sharing one real span plus the cursor of the next unvisited entry.
+type SpanBucket = (Vec<usize>, usize);
+
 struct LagClaimState<'a> {
     module: &'a mut ZirModule,
     thetas: &'a [ThetaEntry],
@@ -295,6 +298,20 @@ fn claim_theta_for_lag(st: &mut LagClaimState<'_>, ti: usize, cand: &LagCand) ->
     true
 }
 
+/// Claims the first claimable theta at or after the bucket cursor, advancing it past each visited
+/// entry. A failed claim is permanent (`claimed` only grows), so every entry is visited once.
+fn claim_from_bucket(st: &mut LagClaimState<'_>, bucket: &mut SpanBucket, cand: &LagCand) {
+    while let Some(&ti) = bucket.0.get(bucket.1) {
+        bucket.1 += 1;
+        if claim_theta_for_lag(st, ti, cand) {
+            return;
+        }
+    }
+}
+
+/// Binds lag plans to Thetas in two linear passes: every real-span plan first reserves an exact
+/// `plan.span == theta_node.span` match (an unmatched real span gets no witness), then only
+/// synthetic-span plans fall back to positional order over the remaining Thetas.
 fn extract_gen_lag_witnesses(
     module: &mut ZirModule,
     thetas: &[ThetaEntry],
@@ -304,12 +321,12 @@ fn extract_gen_lag_witnesses(
     out: &mut Vec<GenLagWitness>,
 ) {
     let candidates = collect_lag_plan_candidates(module);
-    let mut by_span: FastHashMap<zed_span::Span, Vec<usize>> = FastHashMap::default();
+    let mut by_span: FastHashMap<zed_span::Span, SpanBucket> = FastHashMap::default();
     for (ti, th) in thetas.iter().enumerate() {
         if let Some(&sp) = module.node_spans.get(th.node.0 as usize)
             && !sp.is_synthetic()
         {
-            by_span.entry(sp).or_default().push(ti);
+            by_span.entry(sp).or_default().0.push(ti);
         }
     }
     let mut st = LagClaimState {
@@ -320,26 +337,16 @@ fn extract_gen_lag_witnesses(
         theta_lag_claimed,
         out,
     };
+    for cand in candidates.iter().filter(|c| !c.span.is_synthetic()) {
+        if let Some(bucket) = by_span.get_mut(&cand.span) {
+            claim_from_bucket(&mut st, bucket, cand);
+        }
+    }
     let mut next_theta = 0usize;
-    for cand in &candidates {
-        let mut matched = false;
-        if !cand.span.is_synthetic()
-            && let Some(indices) = by_span.get(&cand.span)
-        {
-            for &ti in indices {
-                if claim_theta_for_lag(&mut st, ti, cand) {
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if matched {
-            continue;
-        }
+    for cand in candidates.iter().filter(|c| c.span.is_synthetic()) {
         while next_theta < st.thetas.len() {
-            let ti = next_theta;
             next_theta += 1;
-            if claim_theta_for_lag(&mut st, ti, cand) {
+            if claim_theta_for_lag(&mut st, next_theta - 1, cand) {
                 break;
             }
         }

@@ -32,6 +32,7 @@ use zed_span::FileId;
 type TestRes = Result<(), Box<dyn Error>>;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static FD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct TempDirGuard(PathBuf);
 
@@ -224,6 +225,7 @@ fn surface_zed_direct_pmu_calls_run_in_jit_and_stripped_aot_elf() -> TestRes {
         let elab = unit.elaborated().ok_or("missing elaborated ZIR")?;
         let res = unit.residual().ok_or("missing residual ZIR")?;
         // 1. Pre-PE JIT & Post-PE JIT with `PortCaps.pmu = true` (zero leaks, zero FD leaks).
+        let _fd_guard = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let fds_before = open_fd_count()?;
         for (stage, zir_mod, rc_plan) in [
             ("pre_pe", &elab.module, &elab.rc_plan),
@@ -530,6 +532,183 @@ main() -> int {
     assert!(
         emit_module_object(&m_pb, &rc_pb, None, None, &aot_no_main)
             .is_err_and(|e| e.to_string().contains("PMU PortOp::Sync op 91"))
+    );
+    Ok(())
+}
+
+#[test]
+fn t6_pmu_port_in_helper_functions_4way_parity_and_aot_under_1mb() -> TestRes {
+    let _fd_guard = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 1. 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped < 1 MB AOT ELF`,
+    //    0 compiler symbols, 0 live objects) for `port(Pmu)` builtins called from helper functions:
+    //    direct helper + main, nested helpers, fallible helper without `else`, helper in `loop`,
+    //    one-sided `if` branch, recursive helper, early `return` helper, and closure-taking helper.
+    let helper_4way_src = r#"
+local open_h() -> int | #pmuUnavailable = pmu_open();
+local read_b() -> int = heap_alloc_bytes() else #pmuUnavailable -> -1;
+local diff_b() -> int {
+  b0 = read_b();
+  b1 = read_b();
+  b1 - b0
+}
+local run_one(h: int) -> int {
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  pmu_stop_read(h) else #pmuUnavailable -> -1 else #pmuMultiplexed -> -2
+}
+local measure_cb(f: (int) -> int, n: int) -> int {
+  b0 = read_b();
+  x = f(n);
+  b1 = read_b();
+  x + (b1 - b0)
+}
+local rec_b(n: int) -> int =
+  if n <= 0 { 0 } else { (heap_alloc_bytes() else #pmuUnavailable -> 1) + rec_b(n - 1) };
+local early_b(flag: bool) -> int {
+  b0 = heap_alloc_bytes() else #pmuUnavailable -> -1;
+  if flag { return b0; };
+  b1 = heap_live_objects() else #pmuUnavailable -> -2;
+  b0 + b1
+}
+local work(k: int) -> int = k + 1;
+
+main() -> int {
+  h = open_h() else #pmuUnavailable -> -10;
+  c = if h >= 0 {
+    r = run_one(h);
+    _ = pmu_close(h) else #pmuUnavailable -> ();
+    r
+  } else { h };
+  a = heap_alloc_bytes() else #pmuUnavailable -> -1;
+  d = diff_b();
+  cb = measure_cb(work, 41);
+  lp = loop i {
+    initial .acc = 0;
+    while i < 3;
+    acc' = acc + read_b();
+  }.acc;
+  br = if true { read_b() } else { 0 };
+  rc = rec_b(3);
+  er = early_b(true) + early_b(false);
+  c + a + d + cb + lp + br + rc + er
+}
+"#;
+    let oracle = zed_driver::verify_differential_with_mode(
+        "pmu_helper_4way.zed",
+        helper_4way_src,
+        &zed_driver::OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert_eq!(oracle.kernel_canonical, "int:26");
+    assert_eq!(oracle.kernel_canonical, oracle.jit_pre_pe_canonical);
+    assert_eq!(oracle.kernel_canonical, oracle.jit_post_pe_canonical);
+    assert_eq!(oracle.kernel_canonical, oracle.aot_canonical);
+    assert!(
+        oracle.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
+        "AOT ELF too large: {} B",
+        oracle.aot_size_bytes
+    );
+
+    // 2. Live granted `PortCaps::pmu()` execution across helper functions (JIT + stripped AOT ELF):
+    //    proves `State(clock)` ordering keeps `pmu_open` -> `run_one(h)` -> `pmu_close` & heap reads live!
+    let live_helper_src = r#"
+local sum_rec(i: int, n: int, acc: int) -> int =
+  if i >= n then acc else sum_rec(i + 1, n, acc + i);
+local make_arr(n: int) -> [int] = for i in 0..<n { i * 2 };
+local read_bytes() -> int = heap_alloc_bytes() else #pmuUnavailable -> -102;
+local read_live() -> int = heap_live_objects() else #pmuUnavailable -> -103;
+local measure_sum(h: int, n: int) -> int {
+  _ = pmu_start(h) else #pmuUnavailable -> ();
+  s = sum_rec(0, n, 0);
+  c = pmu_stop_read(h) else #pmuUnavailable -> -104 else #pmuMultiplexed -> -105;
+  if s > 0 then c else -106
+}
+
+main() -> int {
+  h = pmu_open() else #pmuUnavailable -> -101;
+  if h < 0 {
+    h
+  } else {
+    b0 = read_bytes();
+    l0 = read_live();
+    c1 = measure_sum(h, 512);
+    b1 = read_bytes();
+    c2 = measure_sum(h, 4096);
+    arr = make_arr(64);
+    b2 = read_bytes();
+    l1 = read_live();
+    _ = pmu_close(h) else #pmuUnavailable -> ();
+    ok_pure_zero = b1 == b0 && l0 == 0;
+    ok_alloc_seen = b2 > b1 && l1 > 0 && len(arr) == 64;
+    ok_pmu_counts = c1 > 0 && c2 > c1;
+    if ok_pure_zero && ok_alloc_seen && ok_pmu_counts { 1 } else { 0 }
+  }
+}
+"#;
+    let unit = compile_source_with_mode(
+        "pmu_helper_live.zed",
+        live_helper_src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(
+        !unit.has_errors(),
+        "pmu_helper_live errors:\n{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    let res = unit.residual().ok_or("missing residual")?;
+    let main_sym = unit.interner.get("main").ok_or("missing main")?;
+    let jit = JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            atoms: unit.atoms,
+            enable_proof_opts: true,
+        },
+    )?;
+    let caps = PortCaps::deny_all().with_pmu(true);
+    let mut rt = RtContext::default().with_ports(Box::new(StdPortHost::new(caps)));
+    let out = jit.call_by_name_owned(main_sym, &mut rt, &[])?;
+    let val = out.as_int().ok_or("expected int from live pmu helper")?;
+    let _ = rt.heap.release(out);
+    assert_eq!(rt.heap.live_objects(), 0);
+    assert_eq!(rt.pmu.open_count(), 0);
+    // On hosts with PMU enabled `val == 1`; if perf_event_open is restricted `val == -101`.
+    assert!(
+        val == 1 || val == -101,
+        "unexpected live helper PMU result: {val}"
+    );
+
+    // 3. Method-based PMU helper, pure helper taken as first-class value, and stdio-push helper.
+    let method_src = r#"
+struct Probe { bias: int }
+Probe.read_b() -> int = (heap_alloc_bytes() else #pmuUnavailable -> -1) + this.bias;
+Probe.open_h() -> int | #pmuUnavailable = pmu_open();
+local pure_fn() -> int = 1;
+local log_it(m: MainArgs) -> int { m.stdout <- "ok\n"; 0 }
+
+main(m: MainArgs) -> int {
+  p = Probe(bias: 2);
+  a = p.read_b();
+  b = p.read_b();
+  h = p.open_h() else #pmuUnavailable -> -5;
+  c = if true { p.read_b() } else { 0 };
+  f = pure_fn;
+  d = f();
+  e = log_it(m);
+  a + b + h + c + d + e
+}
+"#;
+    let m_unit = compile_source_with_mode(
+        "pmu_method_helper.zed",
+        method_src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(
+        !m_unit.has_errors(),
+        "pmu_method_helper errors:\n{}",
+        m_unit.render_diagnostics(DiagFormat::Plain)
     );
     Ok(())
 }

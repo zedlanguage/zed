@@ -790,8 +790,62 @@ fn selfhost_check_s5a_differential_facets_arrow_cone_vs_rust() -> TestRes {
 #[test]
 fn selfhost_check_s5a_differential_infer_vs_rust() -> TestRes {
     let h = JitHarness::compile_rel("tests_s5a/probe_infer.zed")?;
-    let cases = ["a: int = 1 + 2; b: int = a * 3;", "bad: int = true;"];
-    for src in cases {
+    let cases: &[(&str, Option<&str>)] = &[
+        ("a: int = 1 + 2; b: int = a * 3;", None),
+        ("bad: int = true;", None),
+        // R3-A3 / R3-A1: selfhost checker MUST match Rust on direct, conditional, default, nested, and affine HO units!
+        (
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = 3.0 with units(\"m\");\n\
+             apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 = 1.0;\n\
+             main() -> f64 = apply(pos);\n",
+            Some("E_UNIT_MISMATCH"),
+        ),
+        (
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = 3.0 with units(\"m\");\n\
+             apply(f: (f64 with units(\"s\")) -> f64 with units(\"m\")) -> f64 = 1.0;\n\
+             main() -> f64 = apply(pos);\n",
+            None,
+        ),
+        (
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = 3.0 with units(\"m\");\n\
+             apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 = 1.0;\n\
+             main() -> f64 = apply(if true then pos else pos);\n",
+            Some("E_UNIT_MISMATCH"),
+        ),
+        (
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = 3.0 with units(\"m\");\n\
+             apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 = 1.0;\n\
+             main() -> f64 = (if true then apply else apply)(pos);\n",
+            Some("E_UNIT_MISMATCH"),
+        ),
+        (
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = 3.0 with units(\"m\");\n\
+             apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\") = pos) -> f64 = 1.0;\n\
+             main() -> f64 = 1.0;\n",
+            Some("E_UNIT_MISMATCH"),
+        ),
+        (
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = 3.0 with units(\"m\");\n\
+             apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 = 1.0;\n\
+             outer(h: ((f64 with units(\"s\")) -> f64 with units(\"m\")) -> f64) -> f64 = 1.0;\n\
+             main() -> f64 = outer(apply);\n",
+            Some("E_UNIT_MISMATCH"),
+        ),
+        (
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = 3.0 with units(\"m\");\n\
+             apply(f: (f64 with units(\"s\")) -> f64 with units(\"m\")) -> f64 = 1.0;\n\
+             outer(h: ((f64 with units(\"s\")) -> f64 with units(\"m\")) -> f64) -> f64 = 1.0;\n\
+             main() -> f64 = outer(apply);\n",
+            None,
+        ),
+        (
+            "point(x: f64 with units(\"degC\")) -> f64 = 1.0;\n\
+             apply(f: (f64 with units(\"K\")) -> f64) -> f64 = 1.0;\n\
+             main() -> f64 = apply(if true then point else point);\n",
+            Some("E_UNIT_MISMATCH"),
+        ),
+    ];
+    for &(src, expect_code) in cases {
         let mut it = Interner::new();
         let (_parsed, _resolved, typed) =
             check_module_source_with_config(FileId(0), src, &mut it, CheckConfig::DOT_ASSIGN);
@@ -801,6 +855,20 @@ fn selfhost_check_s5a_differential_infer_vs_rust() -> TestRes {
             zed_out.starts_with(&format!("errs={rust_errs}|")),
             "source `{src}`: rust_errs={rust_errs} vs zed=`{zed_out}`"
         );
+        if let Some(code) = expect_code {
+            assert!(
+                typed
+                    .diags
+                    .as_slice()
+                    .iter()
+                    .any(|d| d.code.as_str() == code),
+                "rust missing `{code}` for `{src}`"
+            );
+            assert!(
+                zed_out.contains(code),
+                "selfhost missing `{code}` for `{src}`: `{zed_out}`"
+            );
+        }
     }
     Ok(())
 }

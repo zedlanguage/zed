@@ -444,7 +444,11 @@ analyze_taint_and_calls(m: ZirModule, rc: ModuleRcPlan, order: [RegionId]) -> Ta
   forced = loop i {
     initial .out: [bool] = [];
     while i < final_masks.len;
-    out' = out.push((final_masks[i] else #outOfBounds -> 0) != 0);
+    is_st = match zir_edge_fact(m, i) {
+      #some(f) -> match f.ty { #state(_) -> true, _ -> false },
+      #none -> false,
+    };
+    out' = out.push((final_masks[i] else #outOfBounds -> 0) != 0 && !is_st);
   }.out;
   TaintAnalysis(forced_boxed: forced, region_has_calls:)
 }

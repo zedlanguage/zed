@@ -256,7 +256,7 @@ fn finish_return_stmt(
             ctx.emit_prim(ctx.cur_region, PrimOp::TupleMake, &items, fact, span)
         }
     };
-    ctx.emit_return(ctx.cur_region, &[ret_val], span);
+    crate::elab::lower_ports::emit_return_with_ports(ctx, ret_val, span);
     if let Some(slot) = ctx.block_returns.last_mut()
         && slot.is_none()
     {
@@ -398,14 +398,9 @@ impl ZirLowerer<'_> {
         out_fact: &EdgeFact,
         span: Span,
     ) -> ValueId {
-        let res =
-            self.builder
-                .emit_apply(region, target, inputs, std::slice::from_ref(out_fact), span);
-        self.try_zir(res, (NodeId(0), Vec::new()))
-            .1
-            .first()
-            .copied()
-            .unwrap_or(ValueId(0))
+        crate::elab::lower_ports::emit_direct_apply_with_ports(
+            self, region, target, inputs, out_fact, span,
+        )
     }
 
     #[expect(

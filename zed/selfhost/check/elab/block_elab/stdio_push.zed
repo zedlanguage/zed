@@ -16,7 +16,7 @@ import syntax.ast.ids.{ExprId, StmtId};
 
 import zir.builder.{ParamSpec, param_spec_new};
 
-import zir.builder_emit.{builder_emit_port_call};
+import zir.builder_emit.{builder_emit_gamma, builder_emit_port_call};
 
 import zir.facts.{EdgeFact, edge_fact_typed};
 
@@ -24,7 +24,7 @@ import zir.ir_ids.{RegionId, ValueId};
 
 import check.elab.{ElabError};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const};
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_gamma, zir_set_region_results};
 
 import check.elab.lower_ports.{port_prelude_domain};
 
@@ -152,16 +152,124 @@ collect_stdio_push_ports(ast: AstArena, interner: StringInterner, root: ExprId) 
       },
     };
   };
-  loop i {
-    initial .out: [SymId] = [];
+  mask_to_port_syms(interner, st.seen)
+}
+
+/// Converts a set of raw port-domain symbol ids into ordered `SymId`s in `PORT_STATE_NAMES` order.
+mask_to_port_syms(interner: StringInterner, seen: Set(int)) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < PORT_STATE_NAMES.len;
+  nm = PORT_STATE_NAMES[i] else #outOfBounds -> "";
+  out' = match interner_get(interner, nm) {
+    #none -> out,
+    sym -> if seen.contains(sym.raw) then out.push(sym) else out,
+  };
+}.out;
+
+/// Seeds [child] (`GammaBranch`) with any active linear `ZirType::State(port)` tokens held by [parent].
+inherit_parent_port_states(ctx: ZirLowerer, parent: RegionId, child: RegionId) -> ZirLowerer {
+  ps = loop i {
+    initial .m = ctx.port_states;
     while i < PORT_STATE_NAMES.len;
     nm = PORT_STATE_NAMES[i] else #outOfBounds -> "";
-    out' = match interner_get(interner, nm) {
-      #none -> out,
-      sym -> if st.seen.contains(sym.raw) then out.push(sym) else out,
+    m' = match interner_get(ctx.interner, nm) {
+      #none -> m,
+      sym -> match m.get((parent, sym.raw)) { #notFound -> m, tok -> m.set((child, sym.raw), tok) },
     };
-  }.out
+  }.m;
+  ctx with { port_states = ps }
 }
+
+/// Emits a `Gamma` node threading any linear port state tokens mutated inside [else_rid] or [then_rid].
+emit_if_gamma_with_ports(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  cond_val: ValueId,
+  else_rid: RegionId,
+  then_rid: RegionId,
+  else_val: ValueId,
+  then_val: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  tp = loop i {
+    initial .ports: [SymId] = [];
+    initial .e_res: [ValueId] = [else_val];
+    initial .t_res: [ValueId] = [then_val];
+    while i < PORT_STATE_NAMES.len;
+    nm = PORT_STATE_NAMES[i] else #outOfBounds -> "";
+    (p1, er1, tr1) = match interner_get(ctx.interner, nm) {
+      #none -> (ports, e_res, t_res),
+      sym -> match ctx.port_states.get((parent, sym.raw)) {
+        #notFound -> (ports, e_res, t_res),
+        pt -> {
+          et = ctx.port_states.get((else_rid, sym.raw)) else #notFound -> pt;
+          tt = ctx.port_states.get((then_rid, sym.raw)) else #notFound -> pt;
+          if et != pt || tt != pt { (ports.push(sym), e_res.push(et), t_res.push(tt)) } else {
+            (ports, e_res, t_res)
+          }
+        },
+      },
+    };
+    ports' = p1;
+    e_res' = er1;
+    t_res' = tr1;
+  };
+  if tp.ports.len == 0 { zir_emit_gamma(ctx, parent, cond_val, [], [else_rid, then_rid], fact, span) } else {
+    c1 = zir_set_region_results(ctx, else_rid, tp.e_res);
+    c2 = zir_set_region_results(c1, then_rid, tp.t_res);
+    match builder_emit_gamma(
+      c2.builder,
+      parent,
+      cond_val,
+      [],
+      [else_rid, then_rid],
+      with_port_facts([fact], tp.ports),
+      span,
+    ) {
+      #err(ze) -> (c2 with { err = #zir(ze) }, 0),
+      (b1, _, outs) -> {
+        ps = loop i {
+          initial .m = c2.port_states;
+          while i < tp.ports.len;
+          p = tp.ports[i] else #outOfBounds -> SymId(raw: 0);
+          m' = match outs[1 + i] { #outOfBounds -> m, v -> m.set((parent, p.raw), v) };
+        }.m;
+        (c2 with { builder = b1, port_states = ps }, outs[0] else #outOfBounds -> 0)
+      },
+    }
+  }
+}
+
+/// Seeds [region]'s `port_states` map with incoming parameter `ValueId`s starting at [off].
+seed_region_ports(
+  ctx: ZirLowerer,
+  region: RegionId,
+  ports: [SymId],
+  param_vids: [ValueId],
+  off: int,
+) -> ZirLowerer {
+  ps = loop i {
+    initial .m = ctx.port_states;
+    while i < ports.len;
+    p = ports[i] else #outOfBounds -> SymId(raw: 0);
+    m' = match param_vids[off + i] { #outOfBounds -> m, v -> m.set((region, p.raw), v) };
+  }.m;
+  ctx with { port_states = ps }
+}
+
+/// Appends the final `ValueId` of each threaded port in [ports] from [region] onto [base].
+collect_region_ports(
+  ctx: ZirLowerer,
+  region: RegionId,
+  ports: [SymId],
+  base: [ValueId],
+) -> [ValueId] = loop i {
+  initial .out = base;
+  while i < ports.len;
+  p = ports[i] else #outOfBounds -> SymId(raw: 0);
+  out' = match ctx.port_states.get((region, p.raw)) { #notFound -> out, v -> out.push(v) };
+}.out;
 
 /// Ensures [region] holds an active linear `ZirType::State(port)` token for [port], seeding `#push` for
 /// stdio/log domains and `#sync` for other capability domains.
@@ -202,7 +310,7 @@ ensure_zir_port_state(ctx: ZirLowerer, region: RegionId, port: SymId, span: Span
 }
 
 /// Scans block statements for stdio `#push` targets and pushes child expressions onto [stack].
-local scan_block_stdio_stmts(
+scan_block_stdio_stmts(
   ast: AstArena,
   interner: StringInterner,
   stmts: [StmtId],

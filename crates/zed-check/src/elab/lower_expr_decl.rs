@@ -8,6 +8,9 @@ use zed_syntax::ast::{BindTarget, Decl, DeclId, ExprId, Param};
 use zed_types::TypeNode;
 use zed_zir::{EdgeFact, FuncId, ParamSpec, RegionKind, ZirType};
 
+use crate::elab::block_elab::stdio_push::{
+    collect_region_ports, extend_port_specs, seed_region_ports,
+};
 use crate::elab::block_elab::{is_implicit_exit0_main, wrap_zir_implicit_exit0_main};
 use crate::elab::lower_expr::lower_expr_iter;
 use crate::elab::lower_expr_step::{FuncMeta, TopBindInfo, ZirLowerer};
@@ -27,6 +30,7 @@ pub(crate) fn register_top_decls_filtered(
     top_decls: &[DeclId],
     live_defs: Option<&FastHashSet<DefId>>,
 ) -> Result<(), ElabError> {
+    crate::elab::lower_intrinsic::populate_helper_port_domains(ctx, top_decls, live_defs);
     let main_sym = ctx.interner.get("main");
     let mut entry_candidate: Option<FuncId> = None;
 
@@ -188,8 +192,13 @@ fn register_callable(
     } else {
         lower_type_to_edge_fact(&ctx.typed.arena, ret_ty)
     };
+    let port_syms = ctx.def_port_syms.get(&def_id).cloned().unwrap_or_default();
+    extend_port_specs(&mut specs, &port_syms);
     let (body_rid, param_vids) = ctx.create_region(RegionKind::Function, &specs);
     let func_id = ctx.add_function(name, body_rid, exported, span);
+    if !port_syms.is_empty() {
+        ctx.func_port_syms.insert(func_id, port_syms);
+    }
     let _ = ctx.func_ids.insert(def_id, func_id);
     if !is_method {
         ctx.top_syms.insert(name, def_id);
@@ -334,11 +343,12 @@ fn lower_callable_body(
     implicit_exit0: bool,
     span: Span,
 ) -> Result<(), ElabError> {
-    let (body_rid, param_vids, ast_params, is_method, body_expr) = {
+    let (func_id, body_rid, param_vids, ast_params, is_method, body_expr) = {
         let Some(meta) = ctx.func_meta.get(&def_id) else {
             return Ok(());
         };
         (
+            meta.func_id,
             meta.body_rid,
             meta.param_vids.clone(),
             meta.ast_params.clone(),
@@ -346,6 +356,11 @@ fn lower_callable_body(
             meta.body_expr,
         )
     };
+    let port_syms = ctx
+        .func_port_syms
+        .get(&func_id)
+        .cloned()
+        .unwrap_or_default();
     let mark = ctx.mark_scope();
     ctx.cur_region = body_rid;
     ctx.this_val = if is_method {
@@ -354,6 +369,13 @@ fn lower_callable_body(
         None
     };
     let offset = usize::from(is_method);
+    seed_region_ports(
+        ctx,
+        body_rid,
+        &port_syms,
+        &param_vids,
+        ast_params.len() + offset,
+    );
     for (i, p) in ast_params.iter().enumerate() {
         if let (Some(&p_def), Some(&p_vid)) = (
             ctx.binder_defs.get(&(p.name, p.span)),
@@ -363,19 +385,24 @@ fn lower_callable_body(
         }
     }
     let prev_fuel = ctx.cur_fn_has_fuel;
+    let prev_ports = std::mem::replace(&mut ctx.cur_fn_ports, port_syms.clone());
     ctx.cur_fn_has_fuel = ctx
         .typed
         .termination_verdict(def_id)
         .is_some_and(|v| v.fuel_limit.is_some());
     let raw_val = lower_expr_iter(ctx, body_expr);
     ctx.cur_fn_has_fuel = prev_fuel;
+    ctx.cur_fn_ports = prev_ports;
     let raw_val = raw_val?;
     let result_val = if implicit_exit0 {
         wrap_zir_implicit_exit0_main(ctx, body_expr, raw_val, span)
     } else {
         raw_val
     };
-    ctx.set_region_results(body_rid, &[result_val]);
+    let mut results = Vec::with_capacity(1 + port_syms.len());
+    results.push(result_val);
+    collect_region_ports(ctx, body_rid, &port_syms, &mut results);
+    ctx.set_region_results(body_rid, &results);
     ctx.this_val = None;
     ctx.rollback_scope(mark);
     Ok(())

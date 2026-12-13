@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 mod cov;
 mod cov_json;
+mod cov_standalone;
 mod hygiene;
 mod hygiene_docs;
 mod hygiene_prose;
@@ -73,6 +74,8 @@ pub(crate) struct RootManifest {
 #[derive(Deserialize)]
 pub(crate) struct WorkspaceSection {
     pub(crate) members: Vec<String>,
+    #[serde(default)]
+    pub(crate) exclude: Vec<String>,
 }
 
 #[derive(Deserialize)]

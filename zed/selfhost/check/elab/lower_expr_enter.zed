@@ -24,6 +24,8 @@ import check.elab.block_plan.{BranchSpec, block_stmt_slice_full};
 
 import check.elab.lower_expr_call.{enter_call};
 
+import check.elab.lower_intrinsic.{expr_contains_port_or_helper};
+
 import check.elab.lower_expr_coll.{enter_coll_op};
 
 import check.elab.lower_expr_record.{enter_field_access, enter_record_lit, enter_with_expr};
@@ -238,7 +240,8 @@ local enter_else_expr(
     out_fact: fact,
     span: sp,
   );
-  (c1 with { cur_region = body_rid }, work.push(#stepElse(est)).push(#enterExpr(base)), vals)
+  next_reg = if expr_contains_port_or_helper(c1, base) then ctx.cur_region else body_rid;
+  (c1 with { cur_region = next_reg }, work.push(#stepElse(est)).push(#enterExpr(base)), vals)
 }
 
 /// Enters `#index(receiver, index)` using its checked `CollectionOp` or `#arrayGet`.

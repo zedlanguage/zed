@@ -222,6 +222,9 @@ local dispatch_clock(br: KernelRtPortBridge, va: ValArena, op: int) -> SyncStepR
       },
     },
   }
+} else if op >= 90 && op <= 95 {
+  (va1, pu) = val_atom(va, br.atoms.pmu_unavailable);
+  #syncHandled(br, va1, pu)
 } else { #syncUnhandled };
 
 /// Dispatches filesystem and clock sync operations (`1..=6`, `10..=12`).

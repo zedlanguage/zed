@@ -3,13 +3,30 @@
 //!
 //! Mirrors: crates/zed-check/src/facet_wire/units_lower/rewrites.rs
 
-import check.facet_wire.units_lower.plan.{cmp_prog, compose_rw_prog, conversion_prog, point_scale_prog};
+import check.facet_wire.units_lower.ho_fn.{
+  HoFnUnits,
+  HoParamUnit,
+  HoState,
+  ho_dummy_sym,
+  ho_grade_scalar_ty,
+  ho_param_has_units,
+};
 
-import check.facet_wire.units_lower.sigs.{carrier_ty};
+import check.facet_wire.units_lower.plan.{
+  cmp_prog,
+  compose_rw_prog,
+  conversion_prog,
+  point_scale_prog,
+  synth_expr_qty,
+};
+
+import check.facet_wire.units_lower.sigs.{UnitWalkShared, carrier_ty};
 
 import check.facet_wire.units_lower.walk_build.{UnitExprId, UnitSite};
 
 import check.s5a_core.types_aux.{RwProgram, UnitRewrite};
+
+import check.unit_check.model_a.{QuantityType, qty_unitless};
 
 import diag.model.{DiagDoc, diag_error};
 
@@ -21,13 +38,17 @@ import domains.units_affine.convert_types.{ConversionPlan};
 
 import domains.units_affine.types.{ConstNumericVal, NumericKind};
 
+import resolve.model.{DefId};
+
 import span.types.{span_synthetic};
 
-import syntax.ast.{AstArena, arena_expr_span};
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{Param};
 
 import syntax.ast.ids.{ExprId};
 
-import types.arena_node.{TypeArena};
+import types.arena_node.{TypeArena, TypeId};
 
 /// Diagnostic code emitted when a cross-unit float comparison has no exact runtime scaling.
 E_UNIT_COMPARISON_REJECTED: Utf8String = "E_UNIT_COMPARISON_REJECTED";
@@ -265,3 +286,73 @@ local translate_rescales(
     nth' = nnth;
   }.out
 }
+
+/// Synthesizes a [HoFnUnits] descriptor for inline lambda [lam_eid], preserving outer captured bindings and
+/// parameter shadowing via unique `DefId`s (`R3-A2`).
+extract_lambda_ho_units(sh: UnitWalkShared, st0: HoState, lam_eid: ExprId) -> (
+  HoState,
+  HoFnUnits | #none,
+) = match arena_expr(sh.ast, lam_eid) {
+  #lambda(lam) -> {
+    p_st = loop i {
+      initial .st = st0;
+      initial .hps: [HoParamUnit] = [];
+      initial .bv: Map(int, QuantityType) = Map();
+      initial .hu = false;
+      while i < lam.params.len;
+      p = lam.params[i]
+        else #outOfBounds -> Param(name: ho_dummy_sym(), ty: #none, default: #none, span: span_synthetic());
+      p_def: DefId | #none = sh.binders.get((p.name.raw, p.span.file.raw, p.span.start.raw, p.span.end.raw))
+        else #notFound -> #none;
+      ho_p: HoFnUnits | #none = match p_def {
+        #none -> #none,
+        d -> st.ho_fn_defs.get(d.raw) else #notFound -> #none,
+      };
+      (st1, hp, bv1) = match ho_p {
+        #none -> {
+          sem_ty: TypeId | #none = match p_def {
+            #none -> #none,
+            d -> sh.typed.def_types.get(d.raw) else #notFound -> #none,
+          };
+          (ue1, di1, q, _) = ho_grade_scalar_ty(
+            sh,
+            st.uenv,
+            st.dom_it,
+            p.ty,
+            sem_ty,
+            #paramOrStructField,
+            p.span,
+          );
+          st_u = st with { uenv = ue1, dom_it = di1 };
+          bv_next = match p_def {
+            #none -> bv,
+            d -> match q { #none -> bv.set(d.raw, qty_unitless(#f64)), qq -> bv.set(d.raw, qq) },
+          };
+          (st_u, #scalar(q), bv_next)
+        },
+        inner -> (st, #fn(inner), bv),
+      };
+      st' = st1;
+      hps' = hps.push(hp);
+      bv' = bv1;
+      hu' = hu || ho_param_has_units(hp);
+    };
+    (st2, ret_raw) = synth_expr_qty(sh, p_st.st, lam.body, p_st.bv, Set(), 0);
+    ret_scalar: QuantityType | #none = match ret_raw {
+      #none -> #none,
+      rq -> if rq.unit is #none then #none else rq,
+    };
+    (
+      st2,
+      HoFnUnits(
+        params: p_st.hps,
+        ret_scalar:,
+        ret_tuple: #none,
+        ret_fn: #none,
+        has_units: p_st.hu || ret_scalar is not #none,
+        has_numeric: true,
+      ),
+    )
+  },
+  _ -> (st0, #none),
+};

@@ -3,11 +3,26 @@
 
 use crate::ast::{BinOp, BindTarget, Expr, ExprId, ForGen, MatchArm, StringPart};
 use crate::parser::Parser;
-use crate::token::{Keyword, TokenKind};
+use crate::token::{Keyword, Token, TokenKind};
 
 impl Parser<'_> {
     pub(crate) fn parse_primary(&mut self, in_head: bool) -> ExprId {
         let tok = self.current();
+        match tok.kind {
+            TokenKind::LParen => self.parse_paren_or_tuple_expr(),
+            TokenKind::LBracket => self.parse_array_expr(),
+            TokenKind::LBrace => self.parse_expr_brace(in_head),
+            TokenKind::Kw(Keyword::If) => self.parse_if_expr_unified(),
+            TokenKind::Kw(Keyword::Match) => self.parse_match_expr(),
+            TokenKind::Kw(Keyword::For) => self.parse_for_expr(),
+            TokenKind::Kw(Keyword::Loop) => self.parse_loop_expr(),
+            TokenKind::Dot if self.is_dot_assign() => self.parse_leading_dot_expr_recovery(in_head),
+            _ => self.parse_primary_leaf(tok),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_primary_leaf(&mut self, tok: Token) -> ExprId {
         match tok.kind {
             TokenKind::IntLit => {
                 self.bump();
@@ -46,14 +61,6 @@ impl Parser<'_> {
                 self.bump();
                 self.arena.alloc_expr(Expr::Name(sym), tok.span)
             }
-            TokenKind::LParen => self.parse_paren_or_tuple_expr(),
-            TokenKind::LBracket => self.parse_array_expr(),
-            TokenKind::LBrace => self.parse_expr_brace(in_head),
-            TokenKind::Kw(Keyword::If) => self.parse_if_expr_unified(),
-            TokenKind::Kw(Keyword::Match) => self.parse_match_expr(),
-            TokenKind::Kw(Keyword::For) => self.parse_for_expr(),
-            TokenKind::Kw(Keyword::Loop) => self.parse_loop_expr(),
-            TokenKind::Dot if self.is_dot_assign() => self.parse_leading_dot_expr_recovery(in_head),
             _ => {
                 self.error_unexpected("expression", tok);
                 self.arena.alloc_expr(Expr::Error, tok.span)
@@ -116,11 +123,15 @@ impl Parser<'_> {
     }
 
     fn parse_match_expr(&mut self) -> ExprId {
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, self.current().span);
+        }
         let start = self.bump().span; // `match`
         let head_err = self.errors.len();
         let scrutinee = self.parse_head_expr();
         self.recover_before_block(head_err);
         let Some(open_tok) = self.expect(TokenKind::LBrace) else {
+            self.leave_depth();
             let span = start.merge(self.prev_span());
             return self.arena.alloc_expr(
                 Expr::Match {
@@ -170,11 +181,15 @@ impl Parser<'_> {
             }
         }
         self.expect_close("{", open_brace, TokenKind::RBrace);
+        self.leave_depth();
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Match { scrutinee, arms }, span)
     }
 
     fn parse_for_expr(&mut self) -> ExprId {
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, self.current().span);
+        }
         let start = self.bump().span; // `for`
         let head_err = self.errors.len();
         let mut gens = Vec::new();
@@ -228,6 +243,7 @@ impl Parser<'_> {
         } else {
             self.parse_body_block(true)
         };
+        self.leave_depth();
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::For { gens, guard, body }, span)
     }

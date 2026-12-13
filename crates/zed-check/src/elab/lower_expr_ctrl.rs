@@ -236,6 +236,7 @@ fn after_if_cond(
 ) -> Result<(), ElabError> {
     let cond_val = pop_val(vals);
     let parent = ctx.cur_region;
+    crate::elab::lower_intrinsic::seed_if_branch_ports(ctx, parent, &then_br, &else_br, span);
     let then_mark = ctx.mark_scope();
     let (then_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
     crate::elab::block_elab::stdio_push::inherit_parent_port_states(ctx, parent, then_rid);

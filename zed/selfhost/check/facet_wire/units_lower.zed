@@ -3,7 +3,23 @@
 //!
 //! Mirrors: crates/zed-check/src/facet_wire/units_lower.rs
 
-import check.facet_wire.units_lower.ho_fn_sub.{check_ho_fn_subtype};
+import check.facet_wire.units_lower.ho_fn.{
+  HoCalleeSlots,
+  HoFnUnits,
+  HoParamUnit,
+  HoState,
+  collect_all_binding_inits,
+  extract_arrow_units,
+  extract_ret_units,
+  ho_declared_qty,
+  ho_dummy_sym,
+  ho_grade_scalar_ty,
+  ho_grade_texts,
+  ho_resolve_numeric,
+  ho_tuple_has_units,
+};
+
+import check.facet_wire.units_lower.ho_fn_sub.{check_ho_fn_call_sites};
 
 import check.facet_wire.units_lower.rewrites.{
   CheckedUnitTables,
@@ -20,11 +36,15 @@ import check.s5a_core.env_ops.{unwrap_annotated_decl};
 
 import check.s5a_core.types.{ResolvedUnitView, TypedUnit};
 
-import check.s5a_core.types_aux.{UnitCheckEnv, UnitRewrite};
+import check.s5a_core.types_aux as aux;
 
-import check.s5a_core.types_ops.{quantity_unitless, resolved_view_def};
+import check.s5a_core.types_ops.{quantity_assumed, quantity_strict, quantity_unitless, resolved_view_def};
+
+import check.unit_check.model_a as uc;
 
 import diag.model.{DiagDoc, diag_error};
+
+import domains.units.ext_intern as dom_it;
 
 import domains.units_affine.types.{NumericKind};
 
@@ -34,28 +54,21 @@ import resolve.model.{DefId};
 
 import span.types.{Span, span_synthetic};
 
-import syntax.ast.{AstArena, arena_decl};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
+
+import syntax.ast.expr_ops.{Param};
 
 import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{TypeId, arena_get};
 
 /// Diagnostic code emitted when `.to(...)` or `::units` targets an operand with unknown unit.
 E_UNIT_CONVERSION_REJECTED: Utf8String = "E_UNIT_CONVERSION_REJECTED";
 
-/// Checks the units of every body in the unit, stores the runtime rewrites in [typed0], and returns
-/// `(updated_typed, updated_interner, diagnostics)`.
-///
-/// ## Params
-/// - [env]: Physical-unit checking environment.
-/// - [ast]: Parsed `AstArena`.
-/// - [top_decls]: Top-level declarations.
-/// - [resolved]: Resolved unit view.
-/// - [typed0]: Checked `TypedUnit`.
-/// - [it0]: Active `StringInterner`.
-///
-/// ## Returns
-/// Triple `(TypedUnit, StringInterner, [DiagDoc])`.
+/// Checks the units of every body in the unit, validates higher-order function signatures/calls/defaults/
+/// captures, stores runtime rewrites in [typed0], and returns `(updated_typed, updated_interner, diags)`.
 check_unit_bodies(
-  env: UnitCheckEnv,
+  env: aux.UnitCheckEnv,
   ast: AstArena,
   top_decls: [DeclId],
   resolved: ResolvedUnitView,
@@ -63,7 +76,6 @@ check_unit_bodies(
   it0: StringInterner,
 ) -> (TypedUnit, StringInterner, [DiagDoc]) {
   _ = env;
-  _ho_ref = check_ho_fn_subtype;
   (it1, hole_sym) = interner_intern(it0, "%u_");
   binders = build_binder_index(resolved);
   sh0 = UnitWalkShared(
@@ -78,10 +90,17 @@ check_unit_bodies(
     hole_sym:,
   );
   fn_decls = all_fn_decls(ast, sh0.interner);
-  bodies = collect_unit_bodies(ast, fn_decls, top_decls);
+  (ho_diags, bodies) = match uc.unit_env_with_prelude(dom_it.interner_new()) {
+    #err(_) -> ([], collect_fallback_bodies(ast, fn_decls, top_decls)),
+    #ok((uenv0, dom_it0)) -> {
+      (ho_st, reg_bodies) = register_unit_sigs(sh0, uenv0, dom_it0, fn_decls, top_decls);
+      (_, ds) = check_ho_fn_call_sites(sh0, ho_st);
+      (ds, reg_bodies)
+    },
+  };
   run = loop i {
     initial .sh = sh0;
-    initial .out = unit_outcome_new();
+    initial .out = unit_outcome_new() with { diags = ho_diags };
     while i < bodies.len;
     fb = bodies[i] else #outOfBounds -> FnBody(body: -1, params: [], ret: #none);
     (sh1, out1) = check_one_unit_body(sh, fb, out);
@@ -91,6 +110,237 @@ check_unit_bodies(
   typed1 = apply_widenings(typed0, run.out.widen);
   typed2 = merge_unit_rewrites(typed1, run.out.rewrites);
   (typed2, run.sh.interner, run.out.diags)
+}
+
+/// Converts a `unit_check.model_a.QuantityType` into `s5a_core.types_aux.QuantityType` when graded.
+local uc_to_aux_qty(q_opt: uc.QuantityType | #none) -> aux.QuantityType | #none = match q_opt {
+  #none -> #none,
+  q -> match q.unit {
+    #none -> #none,
+    g -> if g.assumed then quantity_assumed(q.numeric, g.unit, #written) else quantity_strict(
+      q.numeric,
+      g.unit,
+      #written,
+    ),
+  },
+};
+
+/// Registers all function, method, lambda, default-argument, and binding unit signatures into `HoState`.
+local register_unit_sigs(
+  sh: UnitWalkShared,
+  uenv0: uc.UnitCheckEnv,
+  dom_it0: dom_it.StringInterner,
+  fn_decls: [(DeclId, Utf8String | #none)],
+  top_decls: [DeclId],
+) -> (HoState, [FnBody]) {
+  st0 = HoState(
+    uenv: uenv0,
+    dom_it: dom_it0,
+    ho_callees: Map(),
+    ho_lambdas: Map(),
+    ho_fn_defs: Map(),
+    ho_sites: [],
+    param_units: Map(),
+    local_inits: Map(),
+  );
+  f_res = loop i {
+    initial .st = st0;
+    initial .bs: [FnBody] = [];
+    while i < fn_decls.len;
+    (did, annot) = fn_decls[i] else #outOfBounds -> (-1, #none);
+    (st1, fb_opt) = register_one_fn(sh, st, did, annot);
+    st' = st1;
+    bs' = match fb_opt { #none -> bs, fb -> bs.push(fb) };
+  };
+  t_res = loop i {
+    initial .bs = f_res.bs;
+    while i < top_decls.len;
+    did = unwrap_annotated_decl(sh.ast, top_decls[i] else #outOfBounds -> -1);
+    bs' = match arena_decl(sh.ast, did) {
+      #bind(b) -> bs.push(FnBody(body: b.value, params: [], ret: #none)),
+      #expr(e) -> bs.push(FnBody(body: e, params: [], ret: #none)),
+      _ -> bs,
+    };
+  };
+  st2 = loop raw {
+    initial .st = f_res.st;
+    while raw < sh.ast.exprs.len;
+    st' = match arena_expr(sh.ast, raw) {
+      #lambda(lam) -> {
+        (stl, slots, _, _, _, _) = register_param_list(sh, st, lam.params, 0);
+        if slots.len > 0 {
+          stl with {
+            ho_lambdas = stl.ho_lambdas.set(
+              raw,
+              HoCalleeSlots(params: lam.params, is_method: false, fn_slots: slots),
+            ),
+          }
+        } else { stl }
+      },
+      _ -> st,
+    };
+  }.st;
+  (collect_all_binding_inits(sh, st2), t_res.bs)
+}
+
+/// Registers one function or method declaration into [HoState] and returns its body.
+local register_one_fn(sh: UnitWalkShared, st0: HoState, did: DeclId, annot: Utf8String | #none) -> (
+  HoState,
+  FnBody | #none,
+) {
+  sp = arena_decl_span(sh.ast, did) else #none -> span_synthetic();
+  fn_def: DefId | #none = sh.resolved.decl_defs.get(did) else #notFound -> #none;
+  match arena_decl(sh.ast, did) {
+    #function(f) -> register_callable(sh, st0, fn_def, f.params, f.ret_ty, f.body, annot, false, sp),
+    #method(m) -> register_callable(sh, st0, fn_def, m.params, m.ret_ty, m.body, annot, true, sp),
+    _ -> (st0, #none),
+  }
+}
+
+/// Registers callable parameter and return unit signatures into [HoState].
+local register_callable(
+  sh: UnitWalkShared,
+  st0: HoState,
+  fn_def: DefId | #none,
+  params: [Param],
+  ret_ty: aux.AstTypeId | #none,
+  body: ExprId,
+  annot: Utf8String | #none,
+  is_method: bool,
+  span: Span,
+) -> (HoState, FnBody) {
+  off = if is_method then 1 else 0;
+  (st1, fn_slots, ho_params, p_has_u, p_has_n, body_ps) = register_param_list(sh, st0, params, off);
+  sem_ret: TypeId | #none = match fn_def {
+    #none -> #none,
+    d -> match sh.typed.def_types.get(d.raw) {
+      #notFound -> #none,
+      tid -> match arena_get(sh.typed.arena, tid) { #fnTy(_, rt) -> rt, _ -> #none },
+    },
+  };
+  (st2, rs, rt, rfn, rn) = match ret_ty {
+    #none -> (st1, #none, #none, #none, false),
+    rty -> {
+      (ue1, di1, rf) = extract_arrow_units(sh, st1.uenv, st1.dom_it, rty, sem_ret, span, 0);
+      match rf {
+        #none -> {
+          (ue2, di2, q, tup, hn) = extract_ret_units(sh, ue1, di1, rty, rty, sem_ret, span);
+          q_fin = if q is #none && annot is not #none {
+            (ue3, di3, ga) = ho_grade_texts(ue2, di2, annot, #none, #resultType, span);
+            nk = ho_resolve_numeric(sh, rty, sem_ret);
+            (
+              ue3,
+              di3,
+              match nk { #none -> #none, n -> match ga { #none -> #none, g -> ho_declared_qty(n, g) } },
+            )
+          } else { (ue2, di2, q) };
+          (st1 with { uenv = q_fin[0], dom_it = q_fin[1] }, q_fin[2], tup, #none, hn)
+        },
+        inner -> (st1 with { uenv = ue1, dom_it = di1 }, #none, #none, inner, inner.has_numeric),
+      }
+    },
+  };
+  hu = p_has_u
+    || rs is not #none
+    || match rt { #none -> false, ts -> ho_tuple_has_units(ts) }
+    || match rfn { #none -> false, inner -> inner.has_units };
+  hn = p_has_n || rn || hu;
+  st_fin = match fn_def {
+    #none -> st2,
+    def -> {
+      st3 = if fn_slots.len > 0 {
+        st2 with { ho_callees = st2.ho_callees.set(def.raw, HoCalleeSlots(params:, is_method:, fn_slots:)) }
+      } else { st2 };
+      if hn {
+        fn_ho = HoFnUnits(
+          params: ho_params,
+          ret_scalar: rs,
+          ret_tuple: rt,
+          ret_fn: rfn,
+          has_units: hu,
+          has_numeric: hn,
+        );
+        st3 with { ho_fn_defs = st3.ho_fn_defs.set(def.raw, fn_ho) }
+      } else { st3 }
+    },
+  };
+  (st_fin, FnBody(body:, params: body_ps, ret: uc_to_aux_qty(rs)))
+}
+
+/// Grades each parameter in [params] and registers higher-order parameter slots.
+local register_param_list(sh: UnitWalkShared, st0: HoState, params: [Param], slot_offset: int) -> (
+  HoState,
+  [(int, HoFnUnits)],
+  [HoParamUnit],
+  bool,
+  bool,
+  [(DefId, aux.QuantityType)],
+) {
+  r = loop i {
+    initial .st = st0;
+    initial .slots: [(int, HoFnUnits)] = [];
+    initial .hps: [HoParamUnit] = [];
+    initial .hu = false;
+    initial .hn = false;
+    initial .bps: [(DefId, aux.QuantityType)] = [];
+    while i < params.len;
+    p = params[i]
+      else #outOfBounds -> Param(name: ho_dummy_sym(), ty: #none, default: #none, span: span_synthetic());
+    p_def: DefId | #none = sh.binders.get((p.name.raw, p.span.file.raw, p.span.start.raw, p.span.end.raw))
+      else #notFound -> #none;
+    sem_ty: TypeId | #none = match p_def {
+      #none -> #none,
+      d -> sh.typed.def_types.get(d.raw) else #notFound -> #none,
+    };
+    arr_res = match p.ty {
+      #none -> (st.uenv, st.dom_it, #none),
+      pty -> extract_arrow_units(sh, st.uenv, st.dom_it, pty, sem_ty, p.span, 0),
+    };
+    st_a = st with { uenv = arr_res[0], dom_it = arr_res[1] };
+    (st_n, slots_n, hp, pu, pn, bps_n) = match arr_res[2] {
+      #none -> {
+        (ue1, di1, q, has_n) = ho_grade_scalar_ty(
+          sh,
+          st_a.uenv,
+          st_a.dom_it,
+          p.ty,
+          sem_ty,
+          #paramOrStructField,
+          p.span,
+        );
+        st_q = match p_def {
+          #none -> st_a with { uenv = ue1, dom_it = di1 },
+          d -> match q {
+            #none -> st_a with { uenv = ue1, dom_it = di1 },
+            qq -> st_a with { uenv = ue1, dom_it = di1, param_units = st_a.param_units.set(d.raw, qq) },
+          },
+        };
+        nbps = match p_def {
+          #none -> bps,
+          d -> match uc_to_aux_qty(q) { #none -> bps, aq -> bps.push((d, aq)) },
+        };
+        (st_q, slots, #scalar(q), q is not #none, has_n, nbps)
+      },
+      ho -> {
+        st_d = match p_def { #none -> st_a, d -> st_a with { ho_fn_defs = st_a.ho_fn_defs.set(d.raw, ho) } };
+        st_s = match p.default {
+          #none -> st_d,
+          def_eid -> if ho.has_units || ho.has_numeric {
+            st_d with { ho_sites = st_d.ho_sites.push((def_eid, ho)) }
+          } else { st_d },
+        };
+        ns = if ho.has_units || ho.has_numeric then slots.push((slot_offset + i, ho)) else slots;
+        (st_s, ns, #fn(ho), ho.has_units, ho.has_numeric, bps)
+      },
+    };
+    st' = st_n;
+    slots' = slots_n;
+    hps' = hps.push(hp);
+    hu' = hu || pu;
+    hn' = hn || pn;
+    bps' = bps_n;
+  };
+  (r.st, r.slots, r.hps, r.hu, r.hn, r.bps)
 }
 
 /// Builds `(sym_raw, file, start, end) -> DefId` binder lookup from [resolved].
@@ -106,8 +356,8 @@ local build_binder_index(resolved: ResolvedUnitView) -> Map((int, int, int, int)
   };
 }.m;
 
-/// Collects callable and top-level binding/expression bodies to lower and check.
-local collect_unit_bodies(
+/// Fallback body collection when prelude unit registry fails to initialize.
+local collect_fallback_bodies(
   ast: AstArena,
   fn_decls: [(DeclId, Utf8String | #none)],
   top_decls: [DeclId],
@@ -166,7 +416,7 @@ local check_one_unit_body(sh0: UnitWalkShared, fb: FnBody, out0: UnitOutcome) ->
   (low.sh, out2)
 }
 
-/// Applies numeric carrier widenings onto `typed.expr_types`.
+/// Applies numeric widening entries recorded during unit checking onto [typed0].
 local apply_widenings(typed0: TypedUnit, widen: [(ExprId, NumericKind)]) -> TypedUnit = loop i {
   initial .t = typed0;
   while i < widen.len;
@@ -175,8 +425,8 @@ local apply_widenings(typed0: TypedUnit, widen: [(ExprId, NumericKind)]) -> Type
   t' = t with { expr_types = t.expr_types.set(eid, cty) };
 }.t;
 
-/// Merges new unit rewrites into `typed.unit_rewrites`.
-local merge_unit_rewrites(typed0: TypedUnit, rewrites: Map(ExprId, UnitRewrite)) -> TypedUnit {
+/// Merges synthesized unit conversion rewrites into [typed0].
+local merge_unit_rewrites(typed0: TypedUnit, rewrites: Map(ExprId, aux.UnitRewrite)) -> TypedUnit {
   ks = rewrites.keys();
   loop i {
     initial .t = typed0;
@@ -189,7 +439,7 @@ local merge_unit_rewrites(typed0: TypedUnit, rewrites: Map(ExprId, UnitRewrite))
   }.t
 }
 
-/// Builds the diagnostic for `.to(...)` / `::units` on a value with unknown unit.
+/// Builds the `E_UNIT_CONVERSION_REJECTED` diagnostic for an unannotated receiver.
 local unknown_recv_diag(span: Span, what: Utf8String) -> DiagDoc = diag_error(
   E_UNIT_CONVERSION_REJECTED,
   span,

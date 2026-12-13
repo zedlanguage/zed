@@ -6,10 +6,14 @@
 use zed_diag::DiagDoc;
 use zed_domains::units::GradedUnit;
 use zed_intern::Interner;
+use zed_resolve::DefId;
 use zed_span::Span;
+use zed_syntax::ast::{Param, TypeId};
+use zed_types::TypeNode;
 
-use super::ho_fn::HoFnUnits;
-use super::sigs::{TupleElemUnit, UnitCallee};
+use super::extract_arrow_units;
+use super::ho_fn::{HoFnUnits, HoParamUnit};
+use super::sigs::{Shared, TupleElemUnit, UnitCallee};
 use crate::unit_check::{
     E_UNIT_MISMATCH, QuantityType, UnitCheckEnv, fn_param_subtype_ok, fn_return_subtype_ok,
 };
@@ -32,22 +36,112 @@ fn describe_opt_graded(
     }
 }
 
+/// Records the full [`HoFnUnits`] signature (including nested arrow parameters and returns) for
+/// declared function or method `def`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles declared function HoFnUnits from pre-graded scalar params and AST return"
+)]
+pub(super) fn register_fn_ho_def(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    def: DefId,
+    params: &[Param],
+    slot_sig: &[Option<usize>],
+    sig_params: &[QuantityType],
+    is_method: bool,
+    ret_ty: Option<TypeId>,
+    ret_scalar: Option<QuantityType>,
+    ret_tuple: Option<Vec<Option<TupleElemUnit>>>,
+    span: Span,
+) {
+    let offset = usize::from(is_method);
+    let mut ho_params = Vec::with_capacity(params.len());
+    let mut has_units =
+        ret_scalar.is_some() || ret_tuple.as_ref().is_some_and(|ts| tuple_has_units(ts));
+    let mut has_numeric = has_units;
+    for (idx, p) in params.iter().enumerate() {
+        let p_def = sh.binders.get(&(p.name, p.span)).copied();
+        if let Some(inner) = p_def.and_then(|d| sh.ho_fn_defs.get(&d)).cloned() {
+            has_units |= inner.has_units;
+            has_numeric |= inner.has_numeric;
+            ho_params.push(HoParamUnit::Fn(Box::new(inner)));
+        } else {
+            let q = slot_sig
+                .get(offset + idx)
+                .copied()
+                .flatten()
+                .and_then(|k| sig_params.get(k).cloned());
+            has_units |= q.is_some();
+            has_numeric |= q.is_some() || p_def.and_then(|d| sh.numeric_of_def(d)).is_some();
+            ho_params.push(HoParamUnit::Scalar(q));
+        }
+    }
+    let ret_fn = ret_ty.and_then(|rt| {
+        let TypeNode::Fn { ret: sem_ret, .. } =
+            sh.typed.def_type(def).and_then(|t| sh.typed.arena.get(t))?
+        else {
+            return None;
+        };
+        extract_arrow_units(sh, env, rt, *sem_ret, span, 0).map(Box::new)
+    });
+    if let Some(rf) = &ret_fn {
+        has_units |= rf.has_units;
+        has_numeric |= rf.has_numeric;
+    }
+    if has_units || has_numeric {
+        sh.ho_fn_defs.insert(
+            def,
+            HoFnUnits {
+                params: ho_params,
+                ret_scalar,
+                ret_tuple,
+                ret_fn,
+                has_units,
+                has_numeric,
+            },
+        );
+    }
+}
+
+/// Builds an unannotated [`HoFnUnits`] fallback for a function `def` without unit annotations.
+pub(super) fn unannotated_fn_units(sh: &Shared<'_>, def: DefId) -> Option<HoFnUnits> {
+    let TypeNode::Fn { params, ret, .. } =
+        sh.typed.def_type(def).and_then(|t| sh.typed.arena.get(t))?
+    else {
+        return None;
+    };
+    let ret_tuple = match sh.typed.arena.get(*ret) {
+        Some(TypeNode::Tuple(es)) => Some(vec![None; es.len()]),
+        _ => None,
+    };
+    Some(HoFnUnits {
+        params: vec![HoParamUnit::Scalar(None); params.len()],
+        ret_scalar: None,
+        ret_tuple,
+        ret_fn: None,
+        has_units: false,
+        has_numeric: true,
+    })
+}
+
 /// Converts a registered [`UnitCallee`] into a normalized [`HoFnUnits`] signature.
 pub(super) fn callee_to_ho(c: &UnitCallee) -> HoFnUnits {
     let offset = usize::from(c.is_method);
-    let params: Vec<Option<QuantityType>> = c
+    let params: Vec<HoParamUnit> = c
         .slot_sig
         .iter()
         .skip(offset)
-        .map(|slot| slot.and_then(|k| c.param_q.get(k).cloned()))
+        .map(|slot| HoParamUnit::Scalar(slot.and_then(|k| c.param_q.get(k).cloned())))
         .collect();
-    let has_units = params.iter().any(Option::is_some)
+    let has_units = params.iter().any(HoParamUnit::has_units)
         || c.ret.is_some()
         || c.tuple_ret.as_ref().is_some_and(|ts| tuple_has_units(ts));
     HoFnUnits {
         params,
         ret_scalar: c.ret.clone(),
         ret_tuple: c.tuple_ret.clone(),
+        ret_fn: None,
         has_units,
         has_numeric: true,
     }
@@ -70,8 +164,9 @@ pub(super) fn tuple_has_units(elems: &[Option<TupleElemUnit>]) -> bool {
     false
 }
 
-/// Verifies `actual <: expected` across arity, parameters (`fn_param_subtype_ok`), and scalar
-/// or tuple return types (`fn_return_subtype_ok`).
+/// Verifies `actual <: expected` across arity, parameters (scalar contravariance via
+/// `fn_param_subtype_ok`, nested arrow contravariance via recursive `check_ho_fn_subtype`),
+/// and scalar, tuple, or nested-arrow return types (covariance).
 pub(super) fn check_ho_fn_subtype(
     env: &UnitCheckEnv,
     actual: &HoFnUnits,
@@ -90,16 +185,45 @@ pub(super) fn check_ho_fn_subtype(
             ),
         )));
     }
-    for (idx, (exp_q, act_q)) in expected.params.iter().zip(&actual.params).enumerate() {
-        let exp_u = exp_q.as_ref().and_then(|q| q.unit.as_ref());
-        let act_u = act_q.as_ref().and_then(|q| q.unit.as_ref());
-        let num_ok = match (exp_q, act_q) {
-            (Some(e), Some(a)) => e.numeric == a.numeric,
-            _ => true,
-        };
-        if !num_ok || !fn_param_subtype_ok(exp_u, act_u) {
-            return Err(param_mismatch_diag(env, idx, exp_u, act_u, interner, span));
+    for (idx, (exp_p, act_p)) in expected.params.iter().zip(&actual.params).enumerate() {
+        match (exp_p, act_p) {
+            (HoParamUnit::Scalar(exp_q), HoParamUnit::Scalar(act_q)) => {
+                let exp_u = exp_q.as_ref().and_then(|q| q.unit.as_ref());
+                let act_u = act_q.as_ref().and_then(|q| q.unit.as_ref());
+                let num_ok = match (exp_q, act_q) {
+                    (Some(e), Some(a)) => e.numeric == a.numeric,
+                    _ => true,
+                };
+                if !num_ok || !fn_param_subtype_ok(exp_u, act_u) {
+                    return Err(param_mismatch_diag(env, idx, exp_u, act_u, interner, span));
+                }
+            }
+            (HoParamUnit::Fn(exp_fn), HoParamUnit::Fn(act_fn)) => {
+                // Contravariant function parameter: caller supplies `exp_fn`, callee expects `act_fn`.
+                check_ho_fn_subtype(env, exp_fn, act_fn, interner, span)?;
+            }
+            (HoParamUnit::Fn(_), HoParamUnit::Scalar(_))
+            | (HoParamUnit::Scalar(_), HoParamUnit::Fn(_)) => {
+                return Err(Box::new(DiagDoc::error(
+                    E_UNIT_MISMATCH,
+                    span,
+                    format!(
+                        "function parameter #{} unit subtyping mismatch: function-typed parameter mismatch",
+                        idx + 1
+                    ),
+                )));
+            }
         }
+    }
+    if let Some(exp_ret_fn) = &expected.ret_fn {
+        let Some(act_ret_fn) = &actual.ret_fn else {
+            return Err(Box::new(DiagDoc::error(
+                E_UNIT_MISMATCH,
+                span,
+                "function return unit subtyping mismatch: expected function return with units",
+            )));
+        };
+        return check_ho_fn_subtype(env, act_ret_fn, exp_ret_fn, interner, span);
     }
     if let Some(exp_tup) = &expected.ret_tuple {
         let Some(act_tup) = &actual.ret_tuple else {
@@ -218,114 +342,14 @@ fn ret_mismatch_diag(
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::sigs::declared;
-    use super::*;
-    use crate::unit_check::NumericKind;
-
-    fn mk_q(
-        env: &mut UnitCheckEnv,
-        int: &mut Interner,
-        txt: &str,
-        assumed: bool,
-    ) -> Result<QuantityType, Box<dyn std::error::Error>> {
-        let sp = Span::synthetic();
-        let Ok(u) = env.resolve_unit_text(txt, int, sp) else {
-            return Err(format!("bad unit {txt}").into());
-        };
-        Ok(declared(NumericKind::F64, GradedUnit { unit: u, assumed }))
+/// Peels `depth` nested `ret_fn` layers from `ho` when resolving indirect call results.
+pub(super) fn peel_ret_fn(mut ho: HoFnUnits, depth: u8) -> Option<HoFnUnits> {
+    for _ in 0..depth {
+        ho = *ho.ret_fn?;
     }
-
-    #[test]
-    fn ho_fn_sub_covers_arity_tuple_nested_and_assumed_branches()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut int = Interner::new();
-        let mut env = UnitCheckEnv::with_prelude(&mut int)?;
-        let q_m = mk_q(&mut env, &mut int, "m", false)?;
-        let q_s = mk_q(&mut env, &mut int, "s", false)?;
-        let q_sa = mk_q(&mut env, &mut int, "s", true)?;
-        let sp = Span::synthetic();
-
-        assert!(!tuple_has_units(&[
-            None,
-            Some(TupleElemUnit::Nested(vec![None]))
-        ]));
-        assert!(tuple_has_units(&[Some(TupleElemUnit::Nested(vec![Some(
-            TupleElemUnit::Scalar(q_m.clone())
-        )]))]));
-        assert!(scalar_of_elem(None).is_none());
-        assert!(scalar_of_elem(Some(&TupleElemUnit::Nested(vec![]))).is_none());
-
-        let exp = HoFnUnits {
-            params: vec![Some(q_s.clone())],
-            ret_scalar: Some(q_m.clone()),
-            ret_tuple: None,
-            has_units: true,
-            has_numeric: true,
-        };
-        let wrong_arity = HoFnUnits {
-            params: vec![],
-            ..exp.clone()
-        };
-        assert!(check_ho_fn_subtype(&env, &wrong_arity, &exp, &int, sp).is_err());
-
-        let act_assumed = HoFnUnits {
-            params: vec![Some(q_sa)],
-            ..exp.clone()
-        };
-        assert!(check_ho_fn_subtype(&env, &act_assumed, &exp, &int, sp).is_err());
-        let act_unitless_ret = HoFnUnits {
-            ret_scalar: None,
-            ..exp.clone()
-        };
-        assert!(check_ho_fn_subtype(&env, &act_unitless_ret, &exp, &int, sp).is_err());
-
-        let tup_exp = HoFnUnits {
-            params: vec![None],
-            ret_scalar: None,
-            ret_tuple: Some(vec![
-                None,
-                Some(TupleElemUnit::Nested(vec![Some(TupleElemUnit::Scalar(
-                    q_m,
-                ))])),
-            ]),
-            has_units: true,
-            has_numeric: true,
-        };
-        assert!(check_ho_fn_subtype(&env, &exp, &tup_exp, &int, sp).is_err());
-        let tup_bad_len = HoFnUnits {
-            ret_tuple: Some(vec![None]),
-            ..tup_exp.clone()
-        };
-        assert!(check_ho_fn_subtype(&env, &tup_bad_len, &tup_exp, &int, sp).is_err());
-        let tup_bad_el = HoFnUnits {
-            ret_tuple: Some(vec![
-                None,
-                Some(TupleElemUnit::Nested(vec![Some(TupleElemUnit::Scalar(
-                    q_s,
-                ))])),
-            ]),
-            ..tup_exp.clone()
-        };
-        assert!(check_ho_fn_subtype(&env, &tup_bad_el, &tup_exp, &int, sp).is_err());
-        let tup_none_el = HoFnUnits {
-            ret_tuple: Some(vec![None, Some(TupleElemUnit::Nested(vec![None]))]),
-            ..tup_exp.clone()
-        };
-        assert!(check_ho_fn_subtype(&env, &tup_none_el, &tup_exp, &int, sp).is_err());
-        assert!(check_ho_fn_subtype(&env, &tup_exp, &tup_exp, &int, sp).is_ok());
-        let callee_tup = UnitCallee {
-            sym: int.intern("mk_pair"),
-            param_q: Vec::new(),
-            slot_sig: vec![None],
-            params: Vec::new(),
-            is_method: false,
-            ret: None,
-            tuple_ret: tup_exp.ret_tuple.clone(),
-            is_vjp: false,
-        };
-        assert!(callee_to_ho(&callee_tup).has_units);
-        Ok(())
-    }
+    Some(ho)
 }
+
+#[cfg(test)]
+#[path = "ho_fn_sub_tests.rs"]
+mod tests;

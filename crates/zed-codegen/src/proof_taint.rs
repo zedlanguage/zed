@@ -472,7 +472,16 @@ pub(crate) fn analyze_taint_and_calls(
             propagate_node_consumer(module, &seeds, (nid, slot, bits), &mut masks, &mut work);
         }
     }
-    let forced_boxed = masks.into_iter().map(|m| m != 0).collect();
+    let forced_boxed = masks
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            m != 0
+                && !module
+                    .edge_fact(ValueId(u32::try_from(i).unwrap_or(u32::MAX)))
+                    .is_some_and(|f| matches!(f.ty, ZirType::State(_)))
+        })
+        .collect();
     TaintAnalysis {
         forced_boxed,
         region_has_calls,

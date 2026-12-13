@@ -8,6 +8,9 @@ mod ad;
 mod json;
 mod prelude;
 
+#[cfg(test)]
+mod lib_tests;
+
 use std::alloc::{Layout, alloc as std_alloc, dealloc as std_dealloc};
 use std::collections::BTreeMap;
 
@@ -333,6 +336,10 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "exported raw WASM C-ABI deallocator called by host JS harness"
+)]
 pub extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     if ptr.is_null() {
         return;

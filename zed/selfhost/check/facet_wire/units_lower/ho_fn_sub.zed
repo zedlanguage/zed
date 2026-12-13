@@ -1,15 +1,25 @@
-//! Higher-order function-parameter physical-unit subtyping checks (`design/04-04 §4.6`, line 498).
+//! Higher-order function-parameter physical-unit subtyping and call-site / default / binding checks
+//! (`design/04-04 §4.6`, line 498).
 //!
 //! Mirrors: crates/zed-check/src/facet_wire/units_lower/ho_fn_sub.rs
 
+import check.facet_wire.units_lower.rewrites.{extract_lambda_ho_units};
+
 import check.facet_wire.units_lower.ho_fn.{
   E_HO_UNIT_MISMATCH,
+  HoCalleeSlots,
   HoFnUnits,
+  HoState,
   HoTupleElem,
+  ho_callee_slots_for_def,
   ho_elem_scalar,
+  ho_push_join_kids,
+  ho_unannotated_fn,
   opt_graded,
   opt_numeric_ok,
 };
+
+import check.facet_wire.units_lower.sigs.{UnitWalkShared};
 
 import check.s5a_core.arr.{s5a_int_to_str};
 
@@ -19,11 +29,19 @@ import check.unit_check.model_a.{UnitCheckEnv};
 
 import diag.model.{DiagDoc, diag_error};
 
-import domains.units.ext_intern.{StringInterner};
+import domains.units.ext_intern as dom_it;
 
 import domains.units.types.{GradedUnit};
 
-import span.types.{Span};
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{ExprId};
 
 /// Formats a parameter unit-subtyping error diagnostic.
 local ho_param_mismatch(
@@ -31,7 +49,7 @@ local ho_param_mismatch(
   idx: int,
   exp_u: GradedUnit | #none,
   act_u: GradedUnit | #none,
-  interner: StringInterner,
+  interner: dom_it.StringInterner,
   span: Span,
 ) -> DiagDoc {
   exp_desc = describe_opt_graded(env, exp_u, interner);
@@ -54,7 +72,7 @@ local ho_ret_mismatch(
   env: UnitCheckEnv,
   exp_u: GradedUnit | #none,
   act_u: GradedUnit | #none,
-  interner: StringInterner,
+  interner: dom_it.StringInterner,
   span: Span,
 ) -> DiagDoc {
   exp_desc = describe_opt_graded(env, exp_u, interner);
@@ -71,7 +89,7 @@ local check_ho_tuple_ret(
   env: UnitCheckEnv,
   actual: [HoTupleElem | #none],
   expected: [HoTupleElem | #none],
-  interner: StringInterner,
+  interner: dom_it.StringInterner,
   span: Span,
 ) -> #ok | #err(DiagDoc) {
   empty_stk: [([HoTupleElem | #none], [HoTupleElem | #none])] = [];
@@ -114,25 +132,13 @@ local check_ho_tuple_ret(
   }.out
 }
 
-/// Checks higher-order function unit subtyping `actual <: expected` (`design/04-04 §4.6`, line 498):
-/// - Expected parameter `assumedUnits(u)` accepts `units(u)` or `assumedUnits(u)`.
-/// - Expected parameter `units(u)` accepts only `units(u)`.
-/// - Scalar and tuple returns are checked covariantly via `fn_return_subtype_ok`.
-///
-/// ## Params
-/// - [env]: Active `UnitCheckEnv`.
-/// - [actual]: Actual passed function's unit signature.
-/// - [expected]: Declared function-typed parameter's unit signature.
-/// - [interner]: Shared `StringInterner`.
-/// - [span]: Call-site argument `Span`.
-///
-/// ## Returns
-/// `#ok` when compatible, or `#err(DiagDoc)` with `E_UNIT_MISMATCH`.
+/// Checks higher-order function unit subtyping `actual <: expected` (`design/04-04 §4.6`, line 498),
+/// including contravariant nested arrow parameters and covariant arrow/tuple/scalar returns.
 check_ho_fn_subtype(
   env: UnitCheckEnv,
   actual: HoFnUnits,
   expected: HoFnUnits,
-  interner: StringInterner,
+  interner: dom_it.StringInterner,
   span: Span,
 ) -> #ok | #err(DiagDoc) = if actual.params.len != expected.params.len {
   #err(diag_error(E_HO_UNIT_MISMATCH, span, "function arity mismatch"))
@@ -140,34 +146,348 @@ check_ho_fn_subtype(
   p_chk = loop i {
     initial .res: #ok | #err(DiagDoc) = #ok;
     while i < expected.params.len && res is #ok;
-    eq = expected.params[i] else #outOfBounds -> #none;
-    aq = actual.params[i] else #outOfBounds -> #none;
-    eu = opt_graded(eq);
-    au = opt_graded(aq);
-    if !opt_numeric_ok(eq, aq) || !fn_param_subtype_ok(eu, au) {
-      res' = #err(ho_param_mismatch(env, i, eu, au, interner, span));
+    ep = expected.params[i] else #outOfBounds -> #scalar(#none);
+    ap = actual.params[i] else #outOfBounds -> #scalar(#none);
+    res' = match (ep, ap) {
+      (#scalar(eq), #scalar(aq)) -> {
+        eu = opt_graded(eq);
+        au = opt_graded(aq);
+        if !opt_numeric_ok(eq, aq) || !fn_param_subtype_ok(eu, au) {
+          #err(ho_param_mismatch(env, i, eu, au, interner, span))
+        } else { res }
+      },
+      (#fn(exp_fn), #fn(act_fn)) -> check_ho_fn_subtype(env, exp_fn, act_fn, interner, span),
+      _ -> #err(diag_error(E_HO_UNIT_MISMATCH, span, "function-typed parameter unit mismatch")),
     };
   }.res;
   match p_chk {
     #err(d) -> #err(d),
-    #ok -> match expected.ret_tuple {
-      #none -> {
-        eu = opt_graded(expected.ret_scalar);
-        au = opt_graded(actual.ret_scalar);
-        if !opt_numeric_ok(expected.ret_scalar, actual.ret_scalar) || !fn_return_subtype_ok(eu, au) {
-          #err(ho_ret_mismatch(env, eu, au, interner, span))
-        } else { #ok }
+    #ok -> match expected.ret_fn {
+      #none -> match expected.ret_tuple {
+        #none -> {
+          eu = opt_graded(expected.ret_scalar);
+          au = opt_graded(actual.ret_scalar);
+          if !opt_numeric_ok(expected.ret_scalar, actual.ret_scalar) || !fn_return_subtype_ok(eu, au) {
+            #err(ho_ret_mismatch(env, eu, au, interner, span))
+          } else { #ok }
+        },
+        exp_tup -> match actual.ret_tuple {
+          #none -> #err(
+            diag_error(
+              E_HO_UNIT_MISMATCH,
+              span,
+              "function return unit subtyping mismatch: expected tuple return with units",
+            ),
+          ),
+          act_tup -> check_ho_tuple_ret(env, act_tup, exp_tup, interner, span),
+        },
       },
-      exp_tup -> match actual.ret_tuple {
+      exp_rfn -> match actual.ret_fn {
         #none -> #err(
           diag_error(
             E_HO_UNIT_MISMATCH,
             span,
-            "function return unit subtyping mismatch: expected tuple return with units",
+            "function return unit subtyping mismatch: expected function return with units",
           ),
         ),
-        act_tup -> check_ho_tuple_ret(env, act_tup, exp_tup, interner, span),
+        act_rfn -> check_ho_fn_subtype(env, act_rfn, exp_rfn, interner, span),
       },
     },
   }
 };
+
+/// Checks all queued parameter defaults, typed function bindings, and direct/indirect call sites in [sh].
+check_ho_fn_call_sites(sh: UnitWalkShared, st0: HoState) -> (HoState, [DiagDoc]) {
+  s1 = loop i {
+    initial .st = st0;
+    initial .diags: [DiagDoc] = [];
+    while i < st0.ho_sites.len;
+    (eid, exp) = st0.ho_sites[i] else #outOfBounds -> (-1, empty_ho_fn());
+    (st1, ds1) = if eid >= 0 then check_expr_against_ho(sh, st, eid, exp, diags) else (st, diags);
+    st' = st1;
+    diags' = ds1;
+  };
+  r = loop raw {
+    initial .st = s1.st;
+    initial .diags = s1.diags;
+    while raw < sh.ast.exprs.len;
+    (st1, ds1) = match arena_expr(sh.ast, raw) {
+      #call(c) -> check_call_targets(
+        sh,
+        st,
+        collect_callee_targets(sh, st, raw, c.callee, false),
+        #none,
+        c.args,
+        diags,
+      ),
+      #methodCall(mc) -> check_call_targets(
+        sh,
+        st,
+        collect_callee_targets(sh, st, raw, raw, true),
+        mc.receiver,
+        mc.args,
+        diags,
+      ),
+      _ -> (st, diags),
+    };
+    st' = st1;
+    diags' = ds1;
+  };
+  (r.st, r.diags)
+}
+
+/// Returns an empty [HoFnUnits] sentinel for out-of-bounds loop fallbacks.
+local empty_ho_fn() -> HoFnUnits = HoFnUnits(
+  params: [],
+  ret_scalar: #none,
+  ret_tuple: #none,
+  ret_fn: #none,
+  has_units: false,
+  has_numeric: false,
+);
+
+/// Validates higher-order call arguments against every resolved callee slot signature.
+local check_call_targets(
+  sh: UnitWalkShared,
+  st0: HoState,
+  targets: [HoCalleeSlots],
+  recv: ExprId | #none,
+  args: [CallArg],
+  diags0: [DiagDoc],
+) -> (HoState, [DiagDoc]) {
+  r = loop ti {
+    initial .st = st0;
+    initial .ds = diags0;
+    while ti < targets.len;
+    tgt = targets[ti] else #outOfBounds -> HoCalleeSlots(params: [], is_method: false, fn_slots: []);
+    (st1, ds1) = check_one_ho_call(sh, st, tgt, recv, args, ds);
+    st' = st1;
+    ds' = ds1;
+  };
+  (r.st, r.ds)
+}
+
+/// Matches call arguments (unlabeled + labeled) against [ho_callee] and validates every HO parameter slot.
+local check_one_ho_call(
+  sh: UnitWalkShared,
+  st0: HoState,
+  ho_callee: HoCalleeSlots,
+  recv: ExprId | #none,
+  args: [CallArg],
+  diags0: [DiagDoc],
+) -> (HoState, [DiagDoc]) {
+  off = if ho_callee.is_method then 1 else 0;
+  r = loop si {
+    initial .st = st0;
+    initial .ds = diags0;
+    while si < ho_callee.fn_slots.len;
+    (slot_idx, expected) = ho_callee.fn_slots[si] else #outOfBounds -> (-1, empty_ho_fn());
+    arg_opt = find_slot_arg(ho_callee.params, off, slot_idx, recv, args);
+    (st1, ds1) = match arg_opt {
+      #none -> (st, ds),
+      arg_eid -> check_expr_against_ho(sh, st, arg_eid, expected, ds),
+    };
+    st' = st1;
+    ds' = ds1;
+  };
+  (r.st, r.ds)
+}
+
+/// Locates the call argument expression bound to parameter slot [slot_idx].
+local find_slot_arg(params: [Param], off: int, slot_idx: int, recv: ExprId | #none, args: [CallArg]) -> ExprId
+  | #none = if slot_idx == 0 && off == 1 { recv } else {
+  p_idx = slot_idx - off;
+  p_name = match params[p_idx] { #outOfBounds -> -1, p -> p.name.raw };
+  labeled = loop i {
+    initial .hit: ExprId | #none = #none;
+    while i < args.len && hit is #none;
+    hit' = match args[i] {
+      #outOfBounds -> #none,
+      a -> match a.label { #none -> #none, l -> if l.raw == p_name then a.value else #none },
+    };
+  }.hit;
+  match labeled {
+    #none -> {
+      pos_st = loop i {
+        initial .pos = 0;
+        initial .hit: ExprId | #none = #none;
+        while i < args.len && hit is #none;
+        (np, nh) = match args[i] {
+          #outOfBounds -> (pos, hit),
+          a -> if a.label is #none { if pos == p_idx then (pos + 1, a.value) else (pos + 1, #none) } else {
+            (pos, #none)
+          },
+        };
+        pos' = np;
+        hit' = nh;
+      };
+      pos_st.hit
+    },
+    v -> v,
+  }
+};
+
+/// Checks all candidate function signatures reachable from [expr_id] against [exp].
+local check_expr_against_ho(
+  sh: UnitWalkShared,
+  st0: HoState,
+  expr_id: ExprId,
+  expected: HoFnUnits,
+  diags0: [DiagDoc],
+) -> (HoState, [DiagDoc]) {
+  (st1, actuals) = collect_actual_fn_units(sh, st0, expr_id);
+  r = loop i {
+    initial .ds = diags0;
+    initial .failed = false;
+    while i < actuals.len && !failed;
+    (actual, sp) = actuals[i] else #outOfBounds -> (empty_ho_fn(), span_synthetic());
+    (nds, nfail) = if expected.has_units || actual.has_units {
+      match check_ho_fn_subtype(st1.uenv, actual, expected, st1.dom_it, sp) {
+        #ok -> (ds, false),
+        #err(d) -> (ds.push(d), true),
+      }
+    } else { (ds, false) };
+    ds' = nds;
+    failed' = nfail;
+  };
+  (st1, r.ds)
+}
+
+/// Collects all higher-order callee slot descriptors reachable from [callee_eid].
+local collect_callee_targets(
+  sh: UnitWalkShared,
+  st: HoState,
+  call_eid: ExprId,
+  callee: ExprId,
+  is_method: bool,
+) -> [HoCalleeSlots] = match sh.typed.selected_calls.get(call_eid) {
+  #notFound -> if is_method { [] } else {
+    empty_s: [ExprId] = [];
+    loop {
+      initial .stk: [ExprId] = [callee];
+      initial .vis: Set(int) = Set();
+      initial .out: [HoCalleeSlots] = [];
+      while stk.len > 0;
+      (rest, eid) = stk.pop() else #empty -> (empty_s, -1);
+      (ns, nv, no) = match arena_expr(sh.ast, eid) {
+        #none -> (rest, vis, out),
+        ex -> {
+          (j_stk, is_join) = ho_push_join_kids(ex, rest);
+          if is_join { (j_stk, vis, out) } else {
+            match ex {
+              #name(_) -> match sh.resolved.expr_res.get(eid) {
+                #resSingle(def) -> match ho_callee_slots_for_def(st, def.raw) {
+                  #none -> if vis.contains(def.raw) { (rest, vis, out) } else {
+                    match st.local_inits.get(def.raw) {
+                      #notFound -> (rest, vis, out),
+                      (init_e, _, _) -> (rest.push(init_e), vis.insert(def.raw), out),
+                    }
+                  },
+                  sl -> (rest, vis, out.push(sl)),
+                },
+                _ -> (rest, vis, out),
+              },
+              #lambda(_) -> match st.ho_lambdas.get(eid) {
+                #notFound -> (rest, vis, out),
+                sl -> (rest, vis, out.push(sl)),
+              },
+              _ -> (rest, vis, out),
+            }
+          }
+        },
+      };
+      stk' = ns;
+      vis' = nv;
+      out' = no;
+    }.out
+  },
+  def -> match ho_callee_slots_for_def(st, def.raw) { #none -> [], sl -> [sl] },
+};
+
+/// Peels [depth] nested `ret_fn` layers from [ho0] when resolving indirect call results.
+local ho_peel_ret_fn(ho0: HoFnUnits, depth: int) -> HoFnUnits | #none {
+  loop i {
+    initial .cur: HoFnUnits | #none = ho0;
+    while i < depth;
+    cur' = match cur { #none -> #none, h -> h.ret_fn };
+  }.cur
+}
+
+/// Pushes [ho] peeled by [depth] return-function layers onto [out] if present.
+local push_peeled_ho(out: [(HoFnUnits, Span)], ho: HoFnUnits, depth: int, sp: Span) -> [(
+  HoFnUnits,
+  Span,
+)] = match ho_peel_ret_fn(ho, depth) { #none -> out, h -> out.push((h, sp)) };
+
+/// Collects all candidate [HoFnUnits] values reachable through joins, aliases, and calls.
+local collect_actual_fn_units(sh: UnitWalkShared, st0: HoState, arg_eid: ExprId) -> (
+  HoState,
+  [(HoFnUnits, Span)],
+) {
+  empty_s: [(ExprId, int)] = [];
+  empty_e: [ExprId] = [];
+  r = loop {
+    initial .st = st0;
+    initial .stk: [(ExprId, int)] = [(arg_eid, 0)];
+    initial .vis: Set((int, int)) = Set();
+    initial .out: [(HoFnUnits, Span)] = [];
+    while stk.len > 0;
+    (rest, item) = stk.pop() else #empty -> (empty_s, (-1, 0));
+    (eid, unwraps) = item;
+    sp = arena_expr_span(sh.ast, eid) else #none -> span_synthetic();
+    (st1, ns, nv, no) = match arena_expr(sh.ast, eid) {
+      #none -> (st, rest, vis, out),
+      ex -> {
+        (kids, is_join) = ho_push_join_kids(ex, empty_e);
+        if is_join {
+          j_stk = loop k {
+            initial .acc = rest;
+            while k < kids.len;
+            acc' = match kids[k] { #outOfBounds -> acc, c -> acc.push((c, unwraps)) };
+          }.acc;
+          (st, j_stk, vis, out)
+        } else {
+          match ex {
+            #name(_) -> match sh.resolved.expr_res.get(eid) {
+              #resSingle(def) -> match st.ho_fn_defs.get(def.raw) {
+                #notFound -> if !vis.contains((def.raw, unwraps)) {
+                  match st.local_inits.get(def.raw) {
+                    #notFound -> match ho_unannotated_fn(sh, def.raw) {
+                      #none -> (st, rest, vis, out),
+                      uho -> (st, rest, vis, push_peeled_ho(out, uho, unwraps, sp)),
+                    },
+                    (init_e, _, _) -> (st, rest.push((init_e, unwraps)), vis.insert((def.raw, unwraps)), out),
+                  }
+                } else { (st, rest, vis, out) },
+                ho -> (st, rest, vis, push_peeled_ho(out, ho, unwraps, sp)),
+              },
+              _ -> (st, rest, vis, out),
+            },
+            #lambda(_) -> {
+              (st_l, lho) = extract_lambda_ho_units(sh, st, eid);
+              match lho {
+                #none -> (st_l, rest, vis, out),
+                h -> (st_l, rest, vis, push_peeled_ho(out, h, unwraps, sp)),
+              }
+            },
+            #call(c) -> if unwraps < 8 {
+              match sh.typed.selected_calls.get(eid) {
+                #notFound -> (st, rest.push((c.callee, unwraps + 1)), vis, out),
+                d -> match st.ho_fn_defs.get(d.raw) {
+                  #notFound -> (st, rest.push((c.callee, unwraps + 1)), vis, out),
+                  h -> (st, rest, vis, push_peeled_ho(out, h, unwraps + 1, sp)),
+                },
+              }
+            } else { (st, rest, vis, out) },
+            _ -> (st, rest, vis, out),
+          }
+        }
+      },
+    };
+    st' = st1;
+    stk' = ns;
+    vis' = nv;
+    out' = no;
+  };
+  (r.st, r.out)
+}

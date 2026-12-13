@@ -73,7 +73,7 @@ fn enter_else(
     let body_mark = ctx.mark_scope();
     let base_ty = ctx.typed.expr_type(base).unwrap_or(ctx.typed.arena.any);
     let (body_rid, _) = ctx.create_region(RegionKind::ElseBody, &[]);
-    if !crate::elab::lower_ports::expr_contains_port_op(ctx.ast, base, ctx.interner) {
+    if !crate::elab::lower_intrinsic::expr_contains_port_or_helper(ctx, base) {
         ctx.cur_region = body_rid;
     }
     let st = ElseBuildState {

@@ -218,7 +218,7 @@ fn define_restitute_function<M: Module>(
         .map(|&r| mctx.opt.repr(r))
         .collect();
     let needs_stack_guard = mctx.opt.region_has_calls(meta.body);
-    if needs_stack_guard && (result_reprs.len() != 1 || result_reprs[0] != ValRepr::BoxedWord) {
+    if needs_stack_guard && !crate::tail_lower::is_single_boxed_word_return(&result_reprs) {
         return Err(CodegenError::Backend(
             "stack-guarded restitute companion must return a single boxed word".to_owned(),
         ));

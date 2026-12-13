@@ -20,24 +20,17 @@ import driver.middle_end.vector_par_types.{
 
 import driver.s2_core.types.{DriverError};
 
-import intern.interner.{SymId};
+import intern.interner.{StringInterner, SymId};
 
 import span.types.{span_synthetic};
 
+import verify.trace_order_types.{TraceOrderCert};
+
 import zir.arr.{get_int};
 
-import zir.intrinsics.{
-  IntrinsicId,
-  cpu_feat_dit_doit,
-  cpu_feat_sse2,
-  intrinsic_all,
-  intrinsic_signature,
-  intrinsic_to_u16,
-};
+import zir.intrinsics.{cpu_feat_dit_doit, cpu_feat_sse2, intrinsic_to_u16};
 
 import zir.intrinsics_tiers.{CpuTierSpec, cpu_tier_from_host_mask, target_arch_host};
-
-import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
 
 import zir.ir.{
   FuncDef,
@@ -291,76 +284,73 @@ detect_bilinear_candidates(
 /// - [is_cryptosafe]: Enforces constant-time intrinsic filtering when `true`.
 ///
 /// ## Returns
+/// Computed `TierVectorPlan`. Plans tier-specific vectorization and active intrinsics over [m] for [tier]
+/// consuming [cert_vals].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [tier]: Target `CpuTierSpec`.
+/// - [cert_vals]: Certified `ValueId` set from `forks.collect_certified_vec_vals`.
+/// - [elem]: Selected `SimdElemKind`.
+/// - [is_cryptosafe]: Enforces constant-time intrinsic and DOIT filtering when `true`.
+///
+/// ## Returns
 /// Computed `TierVectorPlan`.
 plan_tier_vectorization(
   m: ZirModule,
   tier: CpuTierSpec,
+  cert_vals: Set(int),
   elem: SimdElemKind,
   is_cryptosafe: bool,
-) -> TierVectorPlan {
-  all_ids = intrinsic_all();
-  active = loop i {
-    initial .xs: [IntrinsicId] = [];
-    while i < all_ids.len;
-    xs' = match all_ids[i] {
-      #outOfBounds -> xs,
-      id -> {
-        sup = cpu_tier_supports_intrinsic(tier, id);
-        ct_ok = !is_cryptosafe || tier.ct_dit_active && intrinsic_signature(id).const_time_safe;
-        if sup && ct_ok then xs.push(id) else xs
-      },
-    };
-  }.xs;
-  cs_regs = collect_cryptosafe_regions(m);
-  vec_loops = loop rid {
-    initial .cnt = 0;
-    while rid < m.regions.len;
-    reg = m.regions[rid] else #outOfBounds -> def_region();
-    if reg.kind == #thetaBody
-      && !cs_regs.contains(rid)
-      && reg.nodes.len > 0
-      && tier.vector_width_bits >= 128 {
-      cnt' = cnt + 1;
-    };
-  }.cnt;
-  TierVectorPlan(
-    tier:,
-    elem:,
-    tile_bytes: shr(tier.vector_width_bits, 3),
-    active_intrinsics: active,
-    vectorized_loops: vec_loops,
-    slp_packs: 0,
-  )
-}
+) -> TierVectorPlan = forks.plan_tier_vectorization_inner(
+  m,
+  tier,
+  cert_vals,
+  collect_cryptosafe_regions(m),
+  elem,
+  is_cryptosafe,
+);
 
-/// Plans vectorization across every `CpuTierSpec` in `m.cpu_tiers` (or host baseline tier when empty).
+/// Plans vectorization across `m.cpu_tiers` (or host baseline) consuming verified [cert].
 ///
 /// ## Params
 /// - [m]: Target `ZirModule`.
+/// - [cert]: Optional verified `TraceOrderCert` witness.
+/// - [interner]: String interner.
 /// - [elem]: Selected `SimdElemKind`.
-/// - [is_cryptosafe]: Enforces constant-time intrinsic filtering when `true`.
+/// - [is_cryptosafe]: Enforces constant-time intrinsic and DOIT filtering when `true`.
 ///
 /// ## Returns
-/// Ordered `[TierVectorPlan]` array.
-plan_multi_tier_vectorization(m: ZirModule, elem: SimdElemKind, is_cryptosafe: bool) -> [TierVectorPlan] {
-  if m.cpu_tiers.len > 0 {
-    loop i {
-      initial .ps: [TierVectorPlan] = [];
-      while i < m.cpu_tiers.len;
-      ps' = match m.cpu_tiers[i] {
-        #outOfBounds -> ps,
-        tier -> ps.push(plan_tier_vectorization(m, tier, elem, is_cryptosafe)),
-      };
-    }.ps
-  } else {
-    mask = cpu_feat_sse2();
-    host = target_arch_host();
-    tier = if host == #x86_64 {
-      x86_tier_to_cpu_tier_spec(active_x86_isa_tier(mask), bitAnd(mask, cpu_feat_dit_doit()) != 0)
-    } else { cpu_tier_from_host_mask(host, mask) };
-    [plan_tier_vectorization(m, tier, elem, is_cryptosafe)]
-  }
-}
+/// `#ok([TierVectorPlan])` or `#err(DriverError)`.
+plan_multi_tier_vectorization(
+  m: ZirModule,
+  cert: #none | #some(TraceOrderCert),
+  interner: StringInterner,
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+) -> #ok([TierVectorPlan]) | #err(DriverError) = match forks.collect_certified_vec_vals(m, cert, interner) {
+  #err(e) -> #err(e),
+  #ok(cert_vals) -> {
+    ps = if m.cpu_tiers.len > 0 {
+      loop i {
+        initial .out: [TierVectorPlan] = [];
+        while i < m.cpu_tiers.len;
+        out' = match m.cpu_tiers[i] {
+          #outOfBounds -> out,
+          t -> out.push(plan_tier_vectorization(m, t, cert_vals, elem, is_cryptosafe)),
+        };
+      }.out
+    } else {
+      mask = cpu_feat_sse2();
+      host = target_arch_host();
+      t = if host == #x86_64 {
+        x86_tier_to_cpu_tier_spec(active_x86_isa_tier(mask), bitAnd(mask, cpu_feat_dit_doit()) != 0)
+      } else { cpu_tier_from_host_mask(host, mask) };
+      [plan_tier_vectorization(m, t, cert_vals, elem, is_cryptosafe)]
+    };
+    #ok(ps)
+  },
+};
 
 /// Summarizes `(primary_vectorized_loops, intrinsic_vec_rewrites)` across [plans] for [m].
 ///
@@ -413,20 +403,26 @@ summarize_tier_plans(m: ZirModule, plans: [TierVectorPlan]) -> (int, int) {
   (primary_vec, rewrites + target_queries * plans.len)
 }
 
-/// Plans tier vectorization and computes `TierVectorSummary` for [m].
-///
-/// ## Params
-/// - [m]: Target `ZirModule`.
-/// - [elem]: Selected `SimdElemKind`.
-/// - [is_cryptosafe]: Enforces constant-time intrinsic filtering when `true`.
-///
-/// ## Returns
-/// Complete `TierVectorSummary`.
-plan_tier_vectors(m: ZirModule, elem: SimdElemKind, is_cryptosafe: bool) -> TierVectorSummary {
-  plans = plan_multi_tier_vectorization(m, elem, is_cryptosafe);
-  (vectorized_loops, intrinsic_vec_rewrites) = summarize_tier_plans(m, plans);
-  TierVectorSummary(plans:, vectorized_loops:, intrinsic_vec_rewrites:)
-}
+/// Plans tier vectorization and computes `TierVectorSummary` for [m] using verified [cert].
+plan_tier_vectors(
+  m: ZirModule,
+  cert: #none | #some(TraceOrderCert),
+  interner: StringInterner,
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+) -> #ok(TierVectorSummary) | #err(DriverError) = match plan_multi_tier_vectorization(
+  m,
+  cert,
+  interner,
+  elem,
+  is_cryptosafe,
+) {
+  #err(e) -> #err(e),
+  #ok(plans) -> {
+    (vectorized_loops, intrinsic_vec_rewrites) = summarize_tier_plans(m, plans);
+    #ok(TierVectorSummary(plans:, vectorized_loops:, intrinsic_vec_rewrites:))
+  },
+};
 
 /// Delegates static `ParFork` work-quantum planning over [m] under [cfg].
 ///

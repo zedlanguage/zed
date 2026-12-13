@@ -282,6 +282,7 @@ impl KernelRtPortBridge {
                 let r = s.host.clock_now().map_err(|e| s.map_port_err(&e))?;
                 Ok(s.u64_val(r.monotonic_ns))
             }),
+            90..=95 => self.atom(self.atoms.pmu_unavailable),
             _ => return None,
         };
         Some(val)

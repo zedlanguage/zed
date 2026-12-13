@@ -434,6 +434,12 @@ fn check_workspace_dag_catches_dylib_layer_isolation_and_clippy_violations() {
     write("docs/plan_dag.md", "malformed without items table\n");
     assert!(run_task_with(&base, Task::CheckDag, &rec, &mut noop_cov).is_err());
     assert!(run_task_with(&base, Task::Check, &rec, &mut noop_cov).is_err());
+    write(
+        "docs/plan_dag.md",
+        "# Plan\n## Items by level\n| Level | Id | Title | Size | Hard | Needs | Files |\n|---|---|---|---|---|---|---|\n| 0 | A | Done: root | S | no | none | `a` |\n",
+    );
+    assert!(run_task_with(&base, Task::CheckDag, &rec, &mut noop_cov).is_ok());
+    assert!(run_task_with(&base, Task::Check, &rec, &mut noop_cov).is_ok());
     let _ = std::fs::remove_file(base.join("docs/plan_dag.md"));
 
     write("Cargo.toml", "[workspace]\nmembers = [\"b\"]\n");

@@ -107,7 +107,7 @@ pub(crate) fn parse_loop_body(
     body: ExprId,
 ) -> ParsedLoopBody {
     let mut out = parse_loop_body_ast(ctx.ast, ctx.interner, plan, body);
-    out.port_syms = collect_stdio_push_ports(ctx.ast, ctx.interner, ctx.typed, &[body]);
+    out.port_syms = collect_stdio_push_ports(ctx, &[body]);
     out
 }
 

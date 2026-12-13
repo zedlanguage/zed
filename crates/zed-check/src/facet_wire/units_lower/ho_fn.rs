@@ -1,38 +1,65 @@
 //! Higher-order function-parameter physical-unit checking (`design/04-04 §4.6`, line 498).
 //!
-//! Extracts declared unit signatures from function-typed parameters (`f: (f64 with units("s")) ->
-//! f64 with units("m")`), registers them as callable unit signatures so calls through `f(...)`
-//! inside the enclosing body are unit-checked, and validates every higher-order call argument
-//! (`apply(pos)`, `apply(jvp(pos))`, `apply((t: ...) -> ...)`) against the expected parameter
-//! signature.
+//! Registers callable parameter signatures (including nested higher-order arrows), collects
+//! single-name binding initializers for lexical capture and alias tracking, and validates every
+//! higher-order call argument, indirect callee, expression join (`if`/`match`/`block`/`else`),
+//! parameter default, and typed function binding.
 
 #![forbid(unsafe_code)]
 
 use zed_diag::DiagDoc;
+use zed_hash::FastHashSet;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, Expr, ExprId, Param, Type as AstType, TypeId as AstTypeId};
-use zed_types::{TypeId as TyId, TypeNode};
+use zed_syntax::ast::{BindTarget, CallArg, Decl, DeclId, Expr, ExprId, Param, StmtId, TypeId};
 
 use super::ad_units::extract_lambda_units;
-use super::ho_fn_sub::{callee_to_ho, check_ho_fn_subtype, tuple_has_units};
-use super::sigs::{
-    Shared, TupleElemUnit, build_derived_callee, declared, facet_texts, grade, numeric_of_ty,
+use super::extract_arrow_units;
+use super::ho_fn_sub::{
+    callee_to_ho, check_ho_fn_subtype, peel_ret_fn, tuple_has_units, unannotated_fn_units,
 };
+use super::sigs::{Shared, TupleElemUnit, build_derived_callee, facet_texts};
+use super::walk_build::bind_parts;
 use crate::elab::{ArgSource, match_call_args};
-use crate::unit_check::{AssumedUnitPosition, QuantityType, UnitCheckContext, UnitCheckEnv};
+use crate::unit_check::{QuantityType, UnitCheckContext, UnitCheckEnv};
+
+/// One parameter slot in a normalized [`HoFnUnits`] signature.
+#[derive(Clone, Debug)]
+pub(super) enum HoParamUnit {
+    /// Scalar numeric parameter (with optional unit; `None` = unitless/unannotated).
+    Scalar(Option<QuantityType>),
+    /// Function-typed parameter carrying its own arrow descriptor.
+    Fn(Box<HoFnUnits>),
+}
+
+impl HoParamUnit {
+    pub(super) fn has_units(&self) -> bool {
+        match self {
+            Self::Scalar(q) => q.is_some(),
+            Self::Fn(ho) => ho.has_units,
+        }
+    }
+
+    fn as_scalar(&self) -> Option<QuantityType> {
+        match self {
+            Self::Scalar(q) => q.clone(),
+            Self::Fn(_) => None,
+        }
+    }
+}
 
 /// Normalized unit signature of a first-class function value or function-typed parameter.
 #[derive(Clone, Debug)]
 pub(super) struct HoFnUnits {
-    pub(super) params: Vec<Option<QuantityType>>,
+    pub(super) params: Vec<HoParamUnit>,
     pub(super) ret_scalar: Option<QuantityType>,
     pub(super) ret_tuple: Option<Vec<Option<TupleElemUnit>>>,
+    pub(super) ret_fn: Option<Box<HoFnUnits>>,
     pub(super) has_units: bool,
     pub(super) has_numeric: bool,
 }
 
-/// Higher-order function-typed parameter slots on a declared function or method.
+/// Higher-order function-typed parameter slots on a declared function, method, or lambda.
 #[derive(Clone, Debug)]
 pub(super) struct HoCalleeSlots {
     pub(super) params: Vec<Param>,
@@ -47,8 +74,8 @@ struct HoCheckCtx<'s, 'a> {
     diags: &'s mut Vec<DiagDoc>,
 }
 
-/// Registers unit signatures for any function-typed parameters on `fn_def` (and populates
-/// `sh.callees` for each parameter so calls `f(...)` inside the body are unit-checked).
+/// Registers unit signatures for function-typed parameters on `fn_def`, populates `sh.callees`
+/// and `sh.ho_fn_defs`, and queues any function-typed parameter defaults for checking.
 pub(super) fn register_fn_ho_params(
     sh: &mut Shared<'_>,
     env: &mut UnitCheckEnv,
@@ -56,30 +83,7 @@ pub(super) fn register_fn_ho_params(
     params: &[Param],
     is_method: bool,
 ) {
-    let slot_offset = usize::from(is_method);
-    let mut fn_slots = Vec::new();
-    for (idx, p) in params.iter().enumerate() {
-        let Some(p_def) = sh.binders.get(&(p.name, p.span)).copied() else {
-            continue;
-        };
-        let Some(ho) = extract_param_arrow_units(sh, env, p_def, p.ty, p.span) else {
-            continue;
-        };
-        if ho.has_units {
-            let sym = sh.def_sym(p_def);
-            let callee = build_derived_callee(
-                sym,
-                &ho.params,
-                ho.ret_scalar.clone(),
-                ho.ret_tuple.clone(),
-                false,
-            );
-            sh.callees.insert(p_def, callee);
-        }
-        if ho.has_units || ho.has_numeric {
-            fn_slots.push((slot_offset + idx, ho));
-        }
-    }
+    let fn_slots = collect_param_ho_slots(sh, env, params, usize::from(is_method));
     if let Some(def) = fn_def
         && !fn_slots.is_empty()
     {
@@ -94,63 +98,162 @@ pub(super) fn register_fn_ho_params(
     }
 }
 
-/// Registers unit signatures for any function-typed parameters on an inline lambda.
+/// Registers unit signatures for function-typed parameters on an inline lambda.
 pub(super) fn register_lambda_ho_params(
     sh: &mut Shared<'_>,
     env: &mut UnitCheckEnv,
+    lam_eid: ExprId,
     params: &[Param],
 ) {
-    for p in params {
+    let fn_slots = collect_param_ho_slots(sh, env, params, 0);
+    if !fn_slots.is_empty() {
+        sh.ho_lambdas.insert(
+            lam_eid,
+            HoCalleeSlots {
+                params: params.to_vec(),
+                is_method: false,
+                fn_slots,
+            },
+        );
+    }
+}
+
+fn collect_param_ho_slots(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    params: &[Param],
+    slot_offset: usize,
+) -> Vec<(usize, HoFnUnits)> {
+    let mut fn_slots = Vec::new();
+    for (idx, p) in params.iter().enumerate() {
         let Some(p_def) = sh.binders.get(&(p.name, p.span)).copied() else {
             continue;
         };
-        let Some(ho) = extract_param_arrow_units(sh, env, p_def, p.ty, p.span) else {
+        let (Some(p_ty), Some(sem_ty)) = (p.ty, sh.typed.def_type(p_def)) else {
+            continue;
+        };
+        let Some(ho) = extract_arrow_units(sh, env, p_ty, sem_ty, p.span, 0) else {
             continue;
         };
         if ho.has_units {
             let sym = sh.def_sym(p_def);
+            let scalar_params: Vec<Option<QuantityType>> =
+                ho.params.iter().map(HoParamUnit::as_scalar).collect();
             let callee = build_derived_callee(
                 sym,
-                &ho.params,
+                &scalar_params,
                 ho.ret_scalar.clone(),
                 ho.ret_tuple.clone(),
                 false,
             );
             sh.callees.insert(p_def, callee);
         }
+        sh.ho_fn_defs.insert(p_def, ho.clone());
+        if let Some(def_eid) = p.default
+            && (ho.has_units || ho.has_numeric)
+        {
+            sh.ho_expected_sites.push((def_eid, ho.clone()));
+        }
+        if ho.has_units || ho.has_numeric {
+            fn_slots.push((slot_offset + idx, ho));
+        }
+    }
+    fn_slots
+}
+
+/// Collects single-name top-level and block binding initializers for lexical capture and function
+/// alias tracking, and queues typed function bindings for unit-subtyping checks.
+pub(super) fn collect_binding_inits(sh: &mut Shared<'_>, env: &mut UnitCheckEnv) {
+    for raw in 0..sh.ast.decl_count() {
+        let did = DeclId(u32::try_from(raw).unwrap_or(u32::MAX));
+        let Some(Decl::Bind {
+            targets, ty, value, ..
+        }) = sh.ast.decl(did).cloned()
+        else {
+            continue;
+        };
+        let span = sh.ast.decl_span(did).unwrap_or_else(Span::synthetic);
+        let def = match targets.as_slice() {
+            [BindTarget::Name(_)] => sh.resolved.decl_def(did),
+            _ => None,
+        };
+        record_binding_init(sh, env, def, ty, value, span);
+    }
+    for raw in 0..sh.ast.stmt_count() {
+        let sid = StmtId(u32::try_from(raw).unwrap_or(u32::MAX));
+        let sp = sh.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
+        let Some((targets, ty, value, bspan)) = bind_parts(sh.ast, sid, sp) else {
+            continue;
+        };
+        let def = match targets {
+            [t] => sh.target_def(t, bspan),
+            _ => None,
+        };
+        record_binding_init(sh, env, def, ty, value, bspan);
     }
 }
 
-/// Checks every call site passing a function argument to a function-typed parameter in `ast`.
+fn record_binding_init(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    def: Option<DefId>,
+    ty: Option<TypeId>,
+    value: ExprId,
+    span: Span,
+) {
+    let Some(def) = def else { return };
+    let (units, assumed) = facet_texts(sh.ast, sh.interner, ty);
+    if assumed.is_none() {
+        sh.local_inits.entry(def).or_insert((value, units, span));
+    }
+    if let (Some(ast_ty), Some(sem_ty)) = (ty, sh.typed.def_type(def))
+        && let Some(ho) = extract_arrow_units(sh, env, ast_ty, sem_ty, span, 0)
+        && (ho.has_units || ho.has_numeric)
+    {
+        sh.ho_fn_defs.insert(def, ho.clone());
+        sh.ho_expected_sites.push((value, ho));
+    }
+}
+
+/// Checks parameter defaults, typed function bindings, and every direct or indirect call site
+/// passing a function argument to a function-typed parameter in `ast`.
 pub(super) fn check_ho_fn_call_sites(
     sh: &mut Shared<'_>,
     env: &mut UnitCheckEnv,
     ctx: &mut UnitCheckContext,
     diags: &mut Vec<DiagDoc>,
 ) {
-    if sh.ho_callees.is_empty() {
-        return;
-    }
-    let count = sh.ast.expr_count();
+    let sites = std::mem::take(&mut sh.ho_expected_sites);
     let mut hc = HoCheckCtx {
         sh,
         env,
         ctx,
         diags,
     };
-    for raw in 0..count {
+    for (expr_id, expected) in sites {
+        check_expr_against_expected(&mut hc, expr_id, &expected);
+    }
+    if hc.sh.ho_callees.is_empty() && hc.sh.ho_lambdas.is_empty() && hc.sh.ho_fn_defs.is_empty() {
+        return;
+    }
+    for raw in 0..hc.sh.ast.expr_count() {
         let eid = ExprId(u32::try_from(raw).unwrap_or(u32::MAX));
-        let (def, recv, args) = match hc.sh.ast.expr(eid).cloned() {
-            Some(Expr::Call { callee, args }) => (resolve_callee(hc.sh, eid, callee), None, args),
-            Some(Expr::MethodCall { receiver, args, .. }) => {
-                (resolve_callee(hc.sh, eid, eid), Some(receiver), args)
-            }
+        let (targets, recv, args) = match hc.sh.ast.expr(eid).cloned() {
+            Some(Expr::Call { callee, args }) => (
+                collect_callee_targets(hc.sh, eid, callee, false),
+                None,
+                args,
+            ),
+            Some(Expr::MethodCall { receiver, args, .. }) => (
+                collect_callee_targets(hc.sh, eid, eid, true),
+                Some(receiver),
+                args,
+            ),
             _ => continue,
         };
-        let Some(ho_callee) = def.and_then(|d| hc.sh.ho_callees.get(&d)).cloned() else {
-            continue;
-        };
-        check_one_ho_call(&mut hc, &ho_callee, recv, &args);
+        for ho_callee in targets {
+            check_one_ho_call(&mut hc, &ho_callee, recv, &args);
+        }
     }
 }
 
@@ -162,250 +265,234 @@ fn check_one_ho_call(
 ) {
     let slots = match_call_args(&ho_callee.params, ho_callee.is_method, recv, args);
     for (slot_idx, expected) in &ho_callee.fn_slots {
-        let Some(ArgSource::Expr(arg_eid)) = slots.get(*slot_idx) else {
-            continue;
-        };
-        let Some(actual) = resolve_actual_fn_units(hc.sh, hc.env, hc.ctx, *arg_eid) else {
-            continue;
-        };
+        if let Some(ArgSource::Expr(arg_eid)) = slots.get(*slot_idx) {
+            check_expr_against_expected(hc, *arg_eid, expected);
+        }
+    }
+}
+
+fn check_expr_against_expected(hc: &mut HoCheckCtx<'_, '_>, expr_id: ExprId, expected: &HoFnUnits) {
+    let actuals = collect_actual_fn_units(hc.sh, hc.env, hc.ctx, expr_id);
+    for (actual, span) in actuals {
         if !expected.has_units && !actual.has_units {
             continue;
         }
-        let span = hc
-            .sh
-            .ast
-            .expr_span(*arg_eid)
-            .unwrap_or_else(Span::synthetic);
         if let Err(d) = check_ho_fn_subtype(hc.env, &actual, expected, hc.sh.interner, span) {
             hc.diags.push(*d);
+            break;
         }
     }
 }
 
-fn resolve_callee(sh: &Shared<'_>, call: ExprId, callee: ExprId) -> Option<DefId> {
-    sh.typed
-        .selected_call(call)
-        .or_else(|| match sh.resolved.expr_resolution(callee) {
-            Some(Resolution::Single(d)) => Some(*d),
-            _ => None,
-        })
+/// Pushes the branch/tail child expressions of expression joins (`@annot`, `block`, `if`,
+/// `match`, `else`) onto `stack`, returning `true` when `expr` was a join wrapper.
+fn push_join_children(expr: &Expr, stack: &mut Vec<ExprId>) -> bool {
+    match expr {
+        Expr::Annotated { expr, .. } => stack.push(*expr),
+        Expr::Block { tail: Some(t), .. } => stack.push(*t),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            if let Some(eb) = else_branch {
+                stack.push(*eb);
+            }
+            stack.push(*then_branch);
+        }
+        Expr::Match { arms, .. } => {
+            for a in arms.iter().rev() {
+                stack.push(a.body);
+            }
+        }
+        Expr::Else { expr: base, arms } => {
+            for a in arms.iter().rev() {
+                stack.push(a.body);
+            }
+            stack.push(*base);
+        }
+        _ => return false,
+    }
+    true
 }
 
-fn extract_param_arrow_units(
-    sh: &mut Shared<'_>,
-    env: &mut UnitCheckEnv,
-    p_def: DefId,
-    p_ty: Option<AstTypeId>,
-    span: Span,
-) -> Option<HoFnUnits> {
-    let arrow_ty = p_ty?;
-    let (
-        Some(AstType::Arrow { params, ret, .. }),
-        Some(TypeNode::Fn {
-            params: sem_params,
-            ret: sem_ret,
-            ..
-        }),
-    ) = (
-        sh.ast.ty(arrow_ty).cloned(),
-        sh.typed
-            .def_type(p_def)
-            .and_then(|t| sh.typed.arena.get(t))
-            .cloned(),
-    )
-    else {
-        return None;
-    };
-    let mut param_qs = Vec::with_capacity(params.len());
-    let mut has_numeric = false;
-    for (ap, &sp) in params.iter().zip(sem_params.iter()) {
-        let num = numeric_of_ty(&sh.typed.arena, sp);
-        has_numeric |= num.is_some();
-        let texts = facet_texts(sh.ast, sh.interner, Some(ap.ty));
-        let g = grade(
-            env,
-            sh.interner,
-            texts,
-            AssumedUnitPosition::ParamOrStructField,
-            span,
-        )
-        .flatten();
-        param_qs.push(num.zip(g).map(|(n, gu)| declared(n, gu)));
+/// Collects every reachable higher-order callee slot descriptor for `callee`.
+fn collect_callee_targets(
+    sh: &Shared<'_>,
+    call: ExprId,
+    callee: ExprId,
+    is_method: bool,
+) -> Vec<HoCalleeSlots> {
+    if let Some(def) = sh.typed.selected_call(call) {
+        return callee_slots_for_def(sh, def).into_iter().collect();
     }
-    let (ret_scalar, ret_tuple, ret_num) =
-        extract_ret_arrow_units(sh, env, arrow_ty, ret, sem_ret, span);
-    has_numeric |= ret_num;
-    let has_units = param_qs.iter().any(Option::is_some)
-        || ret_scalar.is_some()
-        || ret_tuple.as_ref().is_some_and(|ts| tuple_has_units(ts));
-    Some(HoFnUnits {
-        params: param_qs,
-        ret_scalar,
-        ret_tuple,
-        has_units,
-        has_numeric,
+    if is_method {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut visited_defs: FastHashSet<DefId> = FastHashSet::default();
+    let mut stack = vec![callee];
+    while let Some(eid) = stack.pop() {
+        let Some(expr) = sh.ast.expr(eid) else {
+            continue;
+        };
+        if push_join_children(expr, &mut stack) {
+            continue;
+        }
+        match expr {
+            Expr::Name(_) => {
+                if let Some(Resolution::Single(def)) = sh.resolved.expr_resolution(eid) {
+                    if let Some(slots) = callee_slots_for_def(sh, *def) {
+                        out.push(slots);
+                    } else if visited_defs.insert(*def)
+                        && let Some((init, _, _)) = sh.local_inits.get(def)
+                    {
+                        stack.push(*init);
+                    }
+                }
+            }
+            Expr::Lambda { .. } => {
+                if let Some(slots) = sh.ho_lambdas.get(&eid) {
+                    out.push(slots.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn callee_slots_for_def(sh: &Shared<'_>, def: DefId) -> Option<HoCalleeSlots> {
+    if let Some(slots) = sh.ho_callees.get(&def) {
+        return Some(slots.clone());
+    }
+    let ho = sh.ho_fn_defs.get(&def)?;
+    let fn_slots: Vec<(usize, HoFnUnits)> = ho
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| match p {
+            HoParamUnit::Fn(inner) if inner.has_units || inner.has_numeric => {
+                Some((i, (**inner).clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    if fn_slots.is_empty() {
+        return None;
+    }
+    let params = (0..ho.params.len())
+        .map(|_| Param {
+            name: sh.hole_sym,
+            ty: None,
+            default: None,
+            span: Span::synthetic(),
+        })
+        .collect();
+    Some(HoCalleeSlots {
+        params,
+        is_method: false,
+        fn_slots,
     })
 }
 
-/// Extracts per-element unit annotations from a declared function's tuple return type, if any.
-pub(super) fn extract_decl_tuple_ret(
-    sh: &mut Shared<'_>,
-    env: &mut UnitCheckEnv,
-    fn_def: Option<DefId>,
-    ret_ty: Option<AstTypeId>,
-    span: Span,
-) -> Option<Vec<Option<TupleElemUnit>>> {
-    let (Some(ast_ret), Some(TypeNode::Fn { ret: sem_ret, .. })) = (
-        ret_ty,
-        fn_def
-            .and_then(|d| sh.typed.def_type(d))
-            .and_then(|t| sh.typed.arena.get(t)),
-    ) else {
-        return None;
-    };
-    let (_, tup, _) = extract_ret_arrow_units(sh, env, ast_ret, ast_ret, *sem_ret, span);
-    tup.filter(|ts| tuple_has_units(ts))
-}
-
-fn extract_ret_arrow_units(
-    sh: &mut Shared<'_>,
-    env: &mut UnitCheckEnv,
-    arrow_ty: AstTypeId,
-    ast_ret: AstTypeId,
-    sem_ret: TyId,
-    span: Span,
-) -> (
-    Option<QuantityType>,
-    Option<Vec<Option<TupleElemUnit>>>,
-    bool,
-) {
-    if let (Some(AstType::Tuple(a_elems)), Some(TypeNode::Tuple(s_elems))) = (
-        sh.ast.ty(ast_ret).cloned(),
-        sh.typed.arena.get(sem_ret).cloned(),
-    ) {
-        let mut elems = Vec::with_capacity(a_elems.len());
-        let mut any_num = false;
-        for (&ae, &se) in a_elems.iter().zip(s_elems.iter()) {
-            let (elem, num) = extract_tuple_elem(sh, env, ae, se, span);
-            any_num |= num;
-            elems.push(elem);
-        }
-        return (None, Some(elems), any_num);
-    }
-    let num = numeric_of_ty(&sh.typed.arena, sem_ret);
-    let mut texts = facet_texts(sh.ast, sh.interner, Some(ast_ret));
-    if texts.0.is_none() && texts.1.is_none() {
-        texts = facet_texts(sh.ast, sh.interner, Some(arrow_ty));
-    }
-    let g = grade(
-        env,
-        sh.interner,
-        texts,
-        AssumedUnitPosition::ResultType,
-        span,
-    )
-    .flatten();
-    (
-        num.zip(g).map(|(n, gu)| declared(n, gu)),
-        None,
-        num.is_some(),
-    )
-}
-
-fn extract_tuple_elem(
-    sh: &mut Shared<'_>,
-    env: &mut UnitCheckEnv,
-    ast_ty: AstTypeId,
-    sem_ty: TyId,
-    span: Span,
-) -> (Option<TupleElemUnit>, bool) {
-    if let (Some(AstType::Tuple(a_elems)), Some(TypeNode::Tuple(s_elems))) = (
-        sh.ast.ty(ast_ty).cloned(),
-        sh.typed.arena.get(sem_ty).cloned(),
-    ) {
-        let mut inner = Vec::with_capacity(a_elems.len());
-        let mut any_num = false;
-        for (&ae, &se) in a_elems.iter().zip(s_elems.iter()) {
-            let num = numeric_of_ty(&sh.typed.arena, se);
-            any_num |= num.is_some();
-            let texts = facet_texts(sh.ast, sh.interner, Some(ae));
-            let g = grade(
-                env,
-                sh.interner,
-                texts,
-                AssumedUnitPosition::ResultType,
-                span,
-            )
-            .flatten();
-            inner.push(
-                num.zip(g)
-                    .map(|(n, gu)| TupleElemUnit::Scalar(declared(n, gu))),
-            );
-        }
-        return (Some(TupleElemUnit::Nested(inner)), any_num);
-    }
-    let num = numeric_of_ty(&sh.typed.arena, sem_ty);
-    let texts = facet_texts(sh.ast, sh.interner, Some(ast_ty));
-    let g = grade(
-        env,
-        sh.interner,
-        texts,
-        AssumedUnitPosition::ResultType,
-        span,
-    )
-    .flatten();
-    (
-        num.zip(g)
-            .map(|(n, gu)| TupleElemUnit::Scalar(declared(n, gu))),
-        num.is_some(),
-    )
-}
-
-fn resolve_actual_fn_units(
+/// Collects every reachable actual [`HoFnUnits`] alternative produced by `arg_eid`.
+fn collect_actual_fn_units(
     sh: &mut Shared<'_>,
     env: &mut UnitCheckEnv,
     ctx: &mut UnitCheckContext,
     arg_eid: ExprId,
-) -> Option<HoFnUnits> {
-    if let Some(c) = sh.ad_expr_callees.get(&arg_eid) {
-        return Some(callee_to_ho(c));
-    }
-    match sh.ast.expr(arg_eid) {
-        Some(Expr::Name(_)) => {
-            let Some(Resolution::Single(def)) = sh.resolved.expr_resolution(arg_eid) else {
-                return None;
-            };
-            if let Some(c) = sh.callees.get(def) {
-                return Some(callee_to_ho(c));
+) -> Vec<(HoFnUnits, Span)> {
+    let mut out = Vec::new();
+    let mut visited_defs: FastHashSet<(DefId, u8)> = FastHashSet::default();
+    let mut stack = vec![(arg_eid, 0u8)];
+    let mut children = Vec::new();
+    let mut push_ho = |ho: HoFnUnits, depth: u8, sp: Span| {
+        if let Some(h) = peel_ret_fn(ho, depth) {
+            out.push((h, sp));
+        }
+    };
+    while let Some((eid, unwraps)) = stack.pop() {
+        let sp = sh.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
+        if let Some(c) = sh.ad_expr_callees.get(&eid) {
+            push_ho(callee_to_ho(c), unwraps, sp);
+            continue;
+        }
+        let Some(expr) = sh.ast.expr(eid).cloned() else {
+            continue;
+        };
+        children.clear();
+        if push_join_children(&expr, &mut children) {
+            stack.extend(children.drain(..).map(|c| (c, unwraps)));
+            continue;
+        }
+        match expr {
+            Expr::Name(_) => {
+                let Some(Resolution::Single(def)) = sh.resolved.expr_resolution(eid).copied()
+                else {
+                    continue;
+                };
+                if let Some(ho) = sh.ho_fn_defs.get(&def) {
+                    push_ho(ho.clone(), unwraps, sp);
+                } else if let Some(c) = sh.callees.get(&def) {
+                    push_ho(callee_to_ho(c), unwraps, sp);
+                } else if visited_defs.insert((def, unwraps))
+                    && let Some((init, _, _)) = sh.local_inits.get(&def)
+                {
+                    stack.push((*init, unwraps));
+                } else if let Some(ho) = unannotated_fn_units(sh, def) {
+                    push_ho(ho, unwraps, sp);
+                }
             }
-            let Some(TypeNode::Fn { params, ret, .. }) =
-                sh.typed.def_type(*def).and_then(|t| sh.typed.arena.get(t))
-            else {
-                return None;
-            };
-            let ret_tuple = match sh.typed.arena.get(*ret) {
-                Some(TypeNode::Tuple(es)) => Some(vec![None; es.len()]),
-                _ => None,
-            };
-            Some(HoFnUnits {
-                params: vec![None; params.len()],
-                ret_scalar: None,
-                ret_tuple,
-                has_units: false,
-                has_numeric: true,
-            })
+            Expr::Lambda { params, .. } => {
+                if let Some(ho) = lambda_actual_ho(sh, env, ctx, eid, &params) {
+                    push_ho(ho, unwraps, sp);
+                }
+            }
+            Expr::Call { callee, .. } if unwraps < 8 => {
+                if let Some(d) = sh.typed.selected_call(eid)
+                    && let Some(ho) = sh.ho_fn_defs.get(&d)
+                {
+                    push_ho(ho.clone(), unwraps + 1, sp);
+                } else {
+                    stack.push((callee, unwraps + 1));
+                }
+            }
+            _ => {}
         }
-        Some(Expr::Lambda { .. }) => {
-            let sig = extract_lambda_units(sh, env, ctx, arg_eid)?;
-            let has_units = sig.has_any_unit();
-            Some(HoFnUnits {
-                params: sig.params,
-                ret_scalar: sig.ret_scalar,
-                ret_tuple: sig.ret_tuple,
-                has_units,
-                has_numeric: true,
-            })
-        }
-        _ => None,
     }
+    out
+}
+
+fn lambda_actual_ho(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    ctx: &mut UnitCheckContext,
+    eid: ExprId,
+    params: &[Param],
+) -> Option<HoFnUnits> {
+    let sig = extract_lambda_units(sh, env, ctx, eid)?;
+    let ho_params: Vec<HoParamUnit> = params
+        .iter()
+        .zip(sig.params)
+        .map(|(p, q)| {
+            sh.binders
+                .get(&(p.name, p.span))
+                .and_then(|d| sh.ho_fn_defs.get(d))
+                .map_or(HoParamUnit::Scalar(q), |h| {
+                    HoParamUnit::Fn(Box::new(h.clone()))
+                })
+        })
+        .collect();
+    let has_units = ho_params.iter().any(HoParamUnit::has_units)
+        || sig.ret_scalar.is_some()
+        || sig.ret_tuple.as_ref().is_some_and(|ts| tuple_has_units(ts));
+    Some(HoFnUnits {
+        params: ho_params,
+        ret_scalar: sig.ret_scalar,
+        ret_tuple: sig.ret_tuple,
+        ret_fn: None,
+        has_units,
+        has_numeric: true,
+    })
 }

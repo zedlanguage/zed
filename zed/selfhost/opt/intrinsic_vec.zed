@@ -229,11 +229,11 @@ plan_tier_vectorization(
   is_cryptosafe: bool,
 ) -> TierVectorPlan | VecError {
   eff_crypto = is_cryptosafe || module.cryptosafe_funcs.len > 0;
-  target_spec = simd_target_for_tier(tier);
+  target_spec = simd_target_for_tier(tier) with { is_cryptosafe_target = eff_crypto };
   tu = tier_wrapper_tile_and_unroll(tier);
   active_intrinsics = collect_active_intrinsics(tier, eff_crypto);
-  is_scalar = match target_spec.isa { #scalarOnly -> true, _ -> false };
-  if is_scalar {
+  skip_simd = match target_spec.isa { #scalarOnly -> true, _ -> false } || eff_crypto && !tier.ct_dit_active;
+  if skip_simd {
     TierVectorPlan(
       tier_name: tier.name,
       target_spec:,

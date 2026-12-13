@@ -882,6 +882,7 @@ import zir.hash.scc_dead_tests.{
 import zir.rc_reuse_tests.{
   remove_indices_compacts_unsorted_and_duplicate_positions_in_one_pass,
   reuse_pool_skips_live_inputs_preserves_lifo_and_handles_stamp_wrap,
+  zero_mask_residual_is_childless_only_for_a_statically_unique_shell,
 };
 import zir.remap_emit.sign_tests.{
   a_power_needs_a_lambda_with_an_integer_or_tuple_key,
@@ -902,7 +903,8 @@ probe_units() -> int = {
   b6 = if omitted_and_packed_groups_require_unambiguous_evidence() then 64 else 0;
   b7 = if a_power_needs_a_lambda_with_an_integer_or_tuple_key() then 128 else 0;
   b8 = if invalid_or_dynamic_projections_cannot_supply_a_group_domain() then 256 else 0;
-  b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8
+  b9 = if zero_mask_residual_is_childless_only_for_a_statically_unique_shell() then 512 else 0;
+  b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9
 };
 
 /// Entry point required by the workspace loader.
@@ -914,7 +916,7 @@ main() -> int {
 #[test]
 fn ported_zir_unit_tests_pass() -> TestRes {
     let o = Oracle::compile("units", UNIT_TESTS)?;
-    assert_eq!(o.call("probe_units", &[])?, Value::Int(Int::from(511i64)));
+    assert_eq!(o.call("probe_units", &[])?, Value::Int(Int::from(1023i64)));
     Ok(())
 }
 

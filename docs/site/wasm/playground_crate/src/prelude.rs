@@ -20,6 +20,13 @@ pub struct PreparedSource {
     pub trusted_prelude_start: Option<u32>,
 }
 
+fn unlinked(source: &str) -> PreparedSource {
+    PreparedSource {
+        effective: source.to_owned(),
+        trusted_prelude_start: None,
+    }
+}
+
 /// Appends only the transitively referenced embedded prelude declarations after
 /// `source` so user byte spans, line numbers, and diagnostics never shift.
 pub fn prepare_with_prelude(source: &str) -> PreparedSource {
@@ -30,10 +37,7 @@ pub fn prepare_with_prelude(source: &str) -> PreparedSource {
         }
     });
     if seeds.is_empty() {
-        return PreparedSource {
-            effective: source.to_owned(),
-            trusted_prelude_start: None,
-        };
+        return unlinked(source);
     }
 
     let mut interner = Interner::new();
@@ -44,12 +48,6 @@ pub fn prepare_with_prelude(source: &str) -> PreparedSource {
     let iface = build_embedded_prelude_interface();
     let mut selected = Vec::new();
     iface.collect_transitive_decls(seeds.iter().map(String::as_str), &mut selected);
-    if selected.is_empty() {
-        return PreparedSource {
-            effective: source.to_owned(),
-            trusted_prelude_start: None,
-        };
-    }
 
     let mangled = compute_mangled(&iface, &selected, &user_vals, &user_types);
     let unit_sources: Vec<&str> = EMBEDDED_PRELUDE_UNITS.iter().map(|u| u.source).collect();
@@ -62,11 +60,9 @@ pub fn prepare_with_prelude(source: &str) -> PreparedSource {
         if !emitted.insert((item.unit_idx, item.span_start, item.span_end)) {
             continue;
         }
-        let Some(&unit_src) = unit_sources.get(usize::from(item.unit_idx)) else {
-            continue;
-        };
-        let raw = unit_src
-            .get(item.span_start as usize..item.span_end as usize)
+        let raw = unit_sources
+            .get(usize::from(item.unit_idx))
+            .and_then(|s| s.get(item.span_start as usize..item.span_end as usize))
             .unwrap_or("");
         if raw.is_empty() {
             continue;
@@ -78,10 +74,7 @@ pub fn prepare_with_prelude(source: &str) -> PreparedSource {
     }
 
     if appended.is_empty() {
-        return PreparedSource {
-            effective: source.to_owned(),
-            trusted_prelude_start: None,
-        };
+        return unlinked(source);
     }
 
     let mut effective = String::with_capacity(source.len() + appended.len() + 2);
@@ -134,7 +127,7 @@ fn collect_user_top_names(
     (vals, types)
 }
 
-fn compute_mangled<'a>(
+pub(crate) fn compute_mangled<'a>(
     iface: &'a PreludeInterface,
     selected: &[u32],
     user_vals: &BTreeSet<String>,
@@ -159,7 +152,7 @@ fn compute_mangled<'a>(
     out
 }
 
-fn push_rewritten_decl(out: &mut String, raw: &str, mangled: &FastHashSet<&str>) {
+pub(crate) fn push_rewritten_decl(out: &mut String, raw: &str, mangled: &FastHashSet<&str>) {
     let body = raw
         .strip_prefix("local ")
         .or_else(|| raw.strip_prefix("local\t"))

@@ -29,20 +29,23 @@ use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId};
+use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId, Type as AstType, TypeId as AstTypeId};
+use zed_types::{TypeId as TyId, TypeNode};
 
+use self::ho_fn::{HoFnUnits, HoParamUnit};
+use self::ho_fn_sub::tuple_has_units;
 use self::rewrites::{Outcome, translate};
 use self::sigs::{
-    FnBody, Shared, all_fn_decls, callee_sig, carrier_ty, register_fn, register_lambdas,
-    register_value,
+    FnBody, Shared, TupleElemUnit, all_fn_decls, callee_sig, carrier_ty, declared, facet_texts,
+    grade, numeric_of_ty, register_fn, register_lambdas, register_value,
 };
 use self::walk::Walker;
 use crate::ad::E_AD_UNIT_MISMATCH;
 use crate::elab::{build_binder_index, unwrap_annotated};
 use crate::env::TypedUnit;
 use crate::unit_check::{
-    E_UNIT_CONVERSION_REJECTED, QuantityType, UnitCheckContext, UnitCheckEnv, UnitCheckMode,
-    UnitOrigin, check_unit_expr,
+    AssumedUnitPosition, E_UNIT_CONVERSION_REJECTED, QuantityType, UnitCheckContext, UnitCheckEnv,
+    UnitCheckMode, UnitOrigin, check_unit_expr,
 };
 use zed_domains::units::{Unit, UnitForm};
 use zed_domains::units_affine::NumericKind;
@@ -70,9 +73,15 @@ pub fn check_unit_bodies(
             values: FastHashMap::default(),
             callees: FastHashMap::default(),
             ho_callees: FastHashMap::default(),
+            ho_lambdas: FastHashMap::default(),
+            ho_fn_defs: FastHashMap::default(),
+            ho_expected_sites: Vec::new(),
             ad_expr_callees: FastHashMap::default(),
             fn_bodies: FastHashMap::default(),
             lambda_params: FastHashMap::default(),
+            param_units: FastHashMap::default(),
+            local_inits: FastHashMap::default(),
+            capture_units: FastHashMap::default(),
             top_fn_bindings: Vec::new(),
             def_syms: FastHashMap::default(),
             hole_sym,
@@ -87,6 +96,7 @@ pub fn check_unit_bodies(
             .filter_map(|&d| top_root(&mut sh, env, d))
             .collect();
         register_lambdas(&mut sh, env);
+        ho_fn::collect_binding_inits(&mut sh, env);
         let mut ctx = UnitCheckContext::default();
         for c in sh.callees.values() {
             ctx.fns.insert(c.sym, callee_sig(c));
@@ -249,4 +259,194 @@ fn delta_quantity(
     } else {
         QuantityType::strict(q.numeric, unit, UnitOrigin::Derived)
     })
+}
+
+/// Maximum recursion depth for nested arrow type descriptors (`(((...) -> ...) -> ...)`).
+const MAX_ARROW_DEPTH: u8 = 16;
+
+/// Recursively extracts a normalized [`HoFnUnits`] descriptor from an AST arrow type and its
+/// resolved semantic [`TypeNode::Fn`], preserving nested higher-order arrows in params and return.
+fn extract_arrow_units(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    arrow_ty: AstTypeId,
+    sem_ty: TyId,
+    span: Span,
+    depth: u8,
+) -> Option<HoFnUnits> {
+    if depth >= MAX_ARROW_DEPTH {
+        return None;
+    }
+    let (
+        Some(AstType::Arrow { params, ret, .. }),
+        Some(TypeNode::Fn {
+            params: sem_params,
+            ret: sem_ret,
+            ..
+        }),
+    ) = (
+        sh.ast.ty(arrow_ty).cloned(),
+        sh.typed.arena.get(sem_ty).cloned(),
+    )
+    else {
+        return None;
+    };
+    let mut param_qs = Vec::with_capacity(params.len());
+    let mut has_numeric = false;
+    for (ap, &sp) in params.iter().zip(sem_params.iter()) {
+        if let Some(inner) = extract_arrow_units(sh, env, ap.ty, sp, span, depth + 1) {
+            has_numeric |= inner.has_numeric;
+            param_qs.push(HoParamUnit::Fn(Box::new(inner)));
+            continue;
+        }
+        let num = numeric_of_ty(&sh.typed.arena, sp);
+        has_numeric |= num.is_some();
+        let texts = facet_texts(sh.ast, sh.interner, Some(ap.ty));
+        let g = grade(
+            env,
+            sh.interner,
+            texts,
+            AssumedUnitPosition::ParamOrStructField,
+            span,
+        )
+        .flatten();
+        param_qs.push(HoParamUnit::Scalar(
+            num.zip(g).map(|(n, gu)| declared(n, gu)),
+        ));
+    }
+    let (ret_scalar, ret_tuple, ret_fn, ret_num) =
+        if let Some(rf) = extract_arrow_units(sh, env, ret, sem_ret, span, depth + 1) {
+            let rn = rf.has_numeric;
+            (None, None, Some(Box::new(rf)), rn)
+        } else {
+            let (rs, rt, rn) = extract_ret_arrow_units(sh, env, arrow_ty, ret, sem_ret, span);
+            (rs, rt, None, rn)
+        };
+    has_numeric |= ret_num;
+    let has_units = param_qs.iter().any(HoParamUnit::has_units)
+        || ret_scalar.is_some()
+        || ret_tuple.as_ref().is_some_and(|ts| tuple_has_units(ts))
+        || ret_fn.as_ref().is_some_and(|rf| rf.has_units);
+    Some(HoFnUnits {
+        params: param_qs,
+        ret_scalar,
+        ret_tuple,
+        ret_fn,
+        has_units,
+        has_numeric,
+    })
+}
+
+/// Extracts per-element unit annotations from a declared function's tuple return type, if any.
+fn extract_decl_tuple_ret(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    fn_def: Option<DefId>,
+    ret_ty: Option<AstTypeId>,
+    span: Span,
+) -> Option<Vec<Option<TupleElemUnit>>> {
+    let (Some(ast_ret), Some(TypeNode::Fn { ret: sem_ret, .. })) = (
+        ret_ty,
+        fn_def
+            .and_then(|d| sh.typed.def_type(d))
+            .and_then(|t| sh.typed.arena.get(t)),
+    ) else {
+        return None;
+    };
+    let (_, tup, _) = extract_ret_arrow_units(sh, env, ast_ret, ast_ret, *sem_ret, span);
+    tup.filter(|ts| tuple_has_units(ts))
+}
+
+fn extract_ret_arrow_units(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    arrow_ty: AstTypeId,
+    ast_ret: AstTypeId,
+    sem_ret: TyId,
+    span: Span,
+) -> (
+    Option<QuantityType>,
+    Option<Vec<Option<TupleElemUnit>>>,
+    bool,
+) {
+    if let (Some(AstType::Tuple(a_elems)), Some(TypeNode::Tuple(s_elems))) = (
+        sh.ast.ty(ast_ret).cloned(),
+        sh.typed.arena.get(sem_ret).cloned(),
+    ) {
+        let mut elems = Vec::with_capacity(a_elems.len());
+        let mut any_num = false;
+        for (&ae, &se) in a_elems.iter().zip(s_elems.iter()) {
+            let (elem, num) = extract_tuple_elem(sh, env, ae, se, span);
+            any_num |= num;
+            elems.push(elem);
+        }
+        return (None, Some(elems), any_num);
+    }
+    let num = numeric_of_ty(&sh.typed.arena, sem_ret);
+    let mut texts = facet_texts(sh.ast, sh.interner, Some(ast_ret));
+    if texts.0.is_none() && texts.1.is_none() {
+        texts = facet_texts(sh.ast, sh.interner, Some(arrow_ty));
+    }
+    let g = grade(
+        env,
+        sh.interner,
+        texts,
+        AssumedUnitPosition::ResultType,
+        span,
+    )
+    .flatten();
+    (
+        num.zip(g).map(|(n, gu)| declared(n, gu)),
+        None,
+        num.is_some(),
+    )
+}
+
+fn extract_tuple_elem(
+    sh: &mut Shared<'_>,
+    env: &mut UnitCheckEnv,
+    ast_ty: AstTypeId,
+    sem_ty: TyId,
+    span: Span,
+) -> (Option<TupleElemUnit>, bool) {
+    if let (Some(AstType::Tuple(a_elems)), Some(TypeNode::Tuple(s_elems))) = (
+        sh.ast.ty(ast_ty).cloned(),
+        sh.typed.arena.get(sem_ty).cloned(),
+    ) {
+        let mut inner = Vec::with_capacity(a_elems.len());
+        let mut any_num = false;
+        for (&ae, &se) in a_elems.iter().zip(s_elems.iter()) {
+            let num = numeric_of_ty(&sh.typed.arena, se);
+            any_num |= num.is_some();
+            let texts = facet_texts(sh.ast, sh.interner, Some(ae));
+            let g = grade(
+                env,
+                sh.interner,
+                texts,
+                AssumedUnitPosition::ResultType,
+                span,
+            )
+            .flatten();
+            inner.push(
+                num.zip(g)
+                    .map(|(n, gu)| TupleElemUnit::Scalar(declared(n, gu))),
+            );
+        }
+        return (Some(TupleElemUnit::Nested(inner)), any_num);
+    }
+    let num = numeric_of_ty(&sh.typed.arena, sem_ty);
+    let texts = facet_texts(sh.ast, sh.interner, Some(ast_ty));
+    let g = grade(
+        env,
+        sh.interner,
+        texts,
+        AssumedUnitPosition::ResultType,
+        span,
+    )
+    .flatten();
+    (
+        num.zip(g)
+            .map(|(n, gu)| TupleElemUnit::Scalar(declared(n, gu))),
+        num.is_some(),
+    )
 }

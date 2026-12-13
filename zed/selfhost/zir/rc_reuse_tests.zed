@@ -1,11 +1,13 @@
-//! Exercises the pool stamp rollover, exact-layout priority, size-class fallback, and indexed drop removal.
-//! Both cases use fixed-size inputs and constant space.
+//! Exercises the pool stamp rollover, exact-layout priority, size-class fallback, indexed drop removal, and
+//! the unique-shell residual classification. All cases use fixed-size inputs and constant space.
 //!
 //! Mirrors: crates/zed-zir/src/rc_reuse_tests.rs
 
 import zir.rc_model.{RcOp};
 
-import zir.rc_reuse.{remove_indices};
+import zir.facts.{AliasClass};
+
+import zir.rc_reuse.{drop_candidate_info, remove_indices};
 
 import zir.rc_reuse.pool.{ReuseCandidate, reuse_pool_new, reuse_pool_push, reuse_pool_take};
 
@@ -55,4 +57,24 @@ remove_indices_compacts_unsorted_and_duplicate_positions_in_one_pass() -> bool {
     (#drop(1), #drop(3)) -> remaining.len == 2,
     _ -> false,
   }
+}
+
+/// Checks that a zero-mask residual counts as childless only when its aggregate is statically unique.
+///
+/// ## Returns
+/// True when only the unique shell is childless and every other alias class keeps its children.
+zero_mask_residual_is_childless_only_for_a_statically_unique_shell() -> bool {
+  // The runtime take vacates a slot only on a dynamically unique shell, so a zero mask proves an empty shell
+  // only when the aggregate is statically `#unique`.
+  aliases: Map(int, AliasClass) = Map().set(0, #unique).set(1, #unknown).set(2, #shared).set(3, #borrowed);
+  a4 = aliases.set(4, #region(0));
+  (v0, h0) = drop_candidate_info(#dropResidual(0, 0), a4);
+  others = loop agg {
+    initial ok = true;
+    while agg < 5;
+    (v, h) = drop_candidate_info(#dropResidual(agg + 1, 0), a4);
+    ok' = ok && v == agg + 1 && h;
+    ok'
+  };
+  v0 == 0 && !h0 && others
 }

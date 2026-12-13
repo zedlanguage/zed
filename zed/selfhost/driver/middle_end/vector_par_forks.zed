@@ -11,17 +11,31 @@ import driver.middle_end.vector_par_types.{
   ForkPlanConfig,
   ForkPlanReport,
   ParForkPlanSummary,
+  SimdElemKind,
+  TierVectorPlan,
 };
 
 import driver.s2_core.types.{DriverError};
 
+import intern.interner.{StringInterner};
+
 import verify.par_fork_verify.{verify_par_fork_module};
+
+import verify.trace_order.{verify_trace_order_cert};
+
+import verify.trace_order_types.{TraceOrderCert};
 
 import zir.arr.{get_int};
 
 import zir.error_show.{zir_error_show};
 
-import zir.ir.{Node, Region, ZirModule, zir_region_pool_slice};
+import zir.intrinsics.{IntrinsicId, intrinsic_all, intrinsic_signature};
+
+import zir.intrinsics_tiers.{CpuTierSpec};
+
+import zir.intrinsics_tiers_mask.{cpu_tier_supports_intrinsic};
+
+import zir.ir.{Node, Region, ZirModule, zir_node_outputs, zir_region_pool_slice};
 
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
 
@@ -264,4 +278,169 @@ promote_admitted_par_forks_with_cs(m: ZirModule, cfg: ForkPlanConfig, cs_regions
       },
     }
   }
+}
+
+/// Collects grounded witness sets `(disjoint_ids, hyperplane_ids, hyperplane_values)` from [cert].
+local extract_cert_witness_sets(cert: #none | #some(TraceOrderCert)) -> (
+  Set(int),
+  Set(int),
+  Set(int),
+) = match cert {
+  #none -> (Set(), Set(), Set()),
+  #some(c) -> {
+    dj = loop i {
+      initial .s: Set(int) = Set();
+      while i < c.disjoint_witnesses.len;
+      s' = match c.disjoint_witnesses[i] { #outOfBounds -> s, w -> s.insert(w.witness_id) };
+    }.s;
+    hp = loop i {
+      initial .sids: Set(int) = Set();
+      initial .vals: Set(int) = Set();
+      while i < c.hyperplane_witnesses.len;
+      (ns, nv) = match c.hyperplane_witnesses[i] {
+        #outOfBounds -> (sids, vals),
+        w -> (sids.insert(w.schedule_id), vals.insert(w.target_value)),
+      };
+      sids' = ns;
+      vals' = nv;
+    };
+    (dj, hp.sids, hp.vals)
+  },
+};
+
+/// Verifies [cert] (when present) and collects certified vectorizable `ValueId`s from `m.ddg_ranks` and
+/// [cert] witnesses, failing closed when a witness-backed rank lacks a grounded certificate witness.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cert]: Optional `TraceOrderCert` witness.
+/// - [interner]: String interner for `verify_trace_order_cert`.
+///
+/// ## Returns
+/// `#ok(certified_value_ids)` or `#err(DriverError)`.
+collect_certified_vec_vals(
+  m: ZirModule,
+  cert: #none | #some(TraceOrderCert),
+  interner: StringInterner,
+) -> #ok(Set(int)) | #err(DriverError) = match validate_module(m) {
+  #err(_) -> #err(#errRuntime("vectorization failed: invalid ZIR module")),
+  #ok -> {
+    c_chk: #ok | #err(DriverError) = match cert {
+      #none -> #ok,
+      #some(c) -> match verify_trace_order_cert(m, c, interner) {
+        #err(_) -> #err(#errRuntime("vectorization failed: TraceOrderCert verification failed")),
+        #ok(_) -> #ok,
+      },
+    };
+    match c_chk {
+      #err(e) -> #err(e),
+      #ok -> {
+        (dj_ids, hp_sids, hp_vals) = extract_cert_witness_sets(cert);
+        res = loop i {
+          initial .vals = hp_vals;
+          initial .ok = true;
+          while i < m.ddg_ranks.len && ok;
+          (nv, nok) = match m.ddg_ranks[i] {
+            #outOfBounds -> (vals, ok),
+            r -> match r.edge_rank {
+              #tier2DisjointWrite(wid) -> if dj_ids.contains(wid) then (vals.insert(r.value), true) else (
+                vals,
+                false,
+              ),
+              #tier3Hyperplane(sid) -> if hp_sids.contains(sid) then (vals.insert(r.value), true) else (
+                vals,
+                false,
+              ),
+              _ -> (vals.insert(r.value), true),
+            },
+          };
+          vals' = nv;
+          ok' = nok;
+        };
+        if res.ok then #ok(res.vals) else #err(#errRuntime("vectorization failed: ungrounded DDG witness"))
+      },
+    }
+  },
+};
+
+/// Returns `true` iff any output of node [nid] appears in [cert_vals].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [nid]: `Theta` node index.
+/// - [cert_vals]: Certified `ValueId` set from [collect_certified_vec_vals].
+///
+/// ## Returns
+/// `true` when at least one output of [nid] is certified.
+theta_outputs_certified(m: ZirModule, nid: int, cert_vals: Set(int)) -> bool = match zir_node_outputs(
+  m,
+  nid,
+) {
+  #none -> false,
+  #some(outs) -> loop i {
+    initial .hit = false;
+    while i < outs.len && !hit;
+    hit' = cert_vals.contains(get_int(outs, i, -1));
+  }.hit,
+};
+
+/// Plans tier-specific vectorization and active intrinsics over [m] for [tier] consuming [cert_vals] and
+/// precomputed `@cryptosafe` regions [cs_regs].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [tier]: Target `CpuTierSpec`.
+/// - [cert_vals]: Certified `ValueId` set from [collect_certified_vec_vals].
+/// - [cs_regs]: Precomputed `@cryptosafe` regions.
+/// - [elem]: Selected `SimdElemKind`.
+/// - [is_cryptosafe]: Enforces constant-time intrinsic and DOIT filtering when `true`.
+///
+/// ## Returns
+/// Computed `TierVectorPlan`.
+plan_tier_vectorization_inner(
+  m: ZirModule,
+  tier: CpuTierSpec,
+  cert_vals: Set(int),
+  cs_regs: Set(int),
+  elem: SimdElemKind,
+  is_cryptosafe: bool,
+) -> TierVectorPlan {
+  all_ids = intrinsic_all();
+  active = loop i {
+    initial .xs: [IntrinsicId] = [];
+    while i < all_ids.len;
+    xs' = match all_ids[i] {
+      #outOfBounds -> xs,
+      id -> if cpu_tier_supports_intrinsic(tier, id)
+        && (!is_cryptosafe || tier.ct_dit_active && intrinsic_signature(id).const_time_safe) {
+        xs.push(id)
+      } else { xs },
+    };
+  }.xs;
+  allow_simd = tier.vector_width_bits >= 128 && (!is_cryptosafe || tier.ct_dit_active);
+  vec_loops = if !allow_simd { 0 } else {
+    loop nid {
+      initial .cnt = 0;
+      while nid < m.nodes.len;
+      nd = m.nodes[nid] else #outOfBounds -> def_node();
+      cnt' = match nd.kind {
+        #theta(body) -> {
+          reg = m.regions[body] else #outOfBounds -> def_region();
+          cert_ok = m.ddg_ranks.len == 0 || theta_outputs_certified(m, nid, cert_vals);
+          if reg.kind == #thetaBody && !cs_regs.contains(body) && reg.nodes.len > 0 && cert_ok {
+            cnt + 1
+          } else { cnt }
+        },
+        _ -> cnt,
+      };
+    }.cnt
+  };
+  TierVectorPlan(
+    tier:,
+    elem:,
+    tile_bytes: shr(tier.vector_width_bits, 3),
+    active_intrinsics: active,
+    vectorized_loops: vec_loops,
+    slp_packs: 0,
+  )
 }

@@ -348,7 +348,7 @@ fn optimize_residual_inner(
     };
     let ad_cleaned = run_ad_opt_pass(module, &mut report)?;
     if let Some(table) = unsupported_table(module) {
-        return run_unsupported_table_path(module, table, level, ad_cleaned, report);
+        return run_unsupported_table_path(module, interner, table, level, ad_cleaned, report);
     }
     let schedule = validate_strategy_for_mode(mode, level, host_target_kind())?;
     let cfg = if schedule.run_fusion {
@@ -385,14 +385,33 @@ fn optimize_residual_inner(
     })
 }
 
+/// Verifies every `@cryptosafe` function reference points to a live function body
+/// region in `O(|cryptosafe_funcs|)` with zero heap allocations on valid modules.
+fn validate_cryptosafe_entries(module: &ZirModule) -> Result<(), DriverError> {
+    for &fid in &module.cryptosafe_funcs {
+        let valid = module
+            .funcs
+            .get(fid)
+            .is_some_and(|f| module.regions.get(f.body).is_some());
+        if !valid {
+            return Err(DriverError::Runtime(format!(
+                "invalid @cryptosafe function entry `{fid:?}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn run_unsupported_table_path(
     module: &ZirModule,
+    interner: &Interner,
     table: &'static str,
     level: MiddleEndLevel,
     mut early_opt: Option<ZirModule>,
     mut report: MiddleEndReport,
 ) -> Result<MiddleEndOutput, DriverError> {
     if table == "cryptosafe_funcs" {
+        validate_cryptosafe_entries(module)?;
         let fast = validate_cryptosafe_fast_path(host_target_kind())?;
         report.strategy_digest = fast.strategy_digest;
         report.codegen_strategy_digest = fast.codegen_strategy_digest;
@@ -406,9 +425,12 @@ fn run_unsupported_table_path(
         }
     }
     report.skipped = Some(table);
-    if level == MiddleEndLevel::Release && table != "cryptosafe_funcs" {
+    let has_tier_meta = !module.cpu_tiers.is_empty()
+        || !module.intrinsics.is_empty()
+        || !module.tier_variants.is_empty();
+    if level == MiddleEndLevel::Release && (table != "cryptosafe_funcs" || has_tier_meta) {
         let plan_mod = early_opt.as_ref().unwrap_or(module);
-        vector_par_pass::run_tier_vector_plan_only(plan_mod, &mut report)?;
+        vector_par_pass::run_tier_vector_plan_only(plan_mod, interner, &mut report)?;
     }
     let optimized = if let Some(mut early) = early_opt {
         let rc = validate_and_plan_rc(&mut early)?;

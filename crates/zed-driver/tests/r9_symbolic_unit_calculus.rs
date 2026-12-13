@@ -1106,3 +1106,216 @@ main() -> f64 = apply_t(plain_tup) + forward_t(plain_tup);
     assert_compile_diag("ho_fn_unitless_tup_reject", bad_tup, "E_UNIT_MISMATCH")?;
     Ok(())
 }
+
+#[test]
+fn t09_r3_a1_a2_indirect_ho_nested_defaults_and_lexical_capture() -> TestRes {
+    // R3-A1: every indirect higher-order unit mismatch must reject fail-closed with E_UNIT_MISMATCH.
+    let base = "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = (3.0 with units(\"m s^-2\")) * t * t;\n\
+                apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 { y = f(2.0 with units(\"kg\")); y without units(\"m\") }\n";
+    let rejects: &[(&str, String)] = &[
+        (
+            "r3_a1_cond_arg",
+            format!("{base}main() -> f64 = apply(if true then pos else pos);\n"),
+        ),
+        (
+            "r3_a1_block_arg",
+            format!("{base}main() -> f64 = apply({{ vv = pos; vv }});\n"),
+        ),
+        (
+            "r3_a1_cond_callee",
+            format!("{base}main() -> f64 = (if true then apply else apply)(pos);\n"),
+        ),
+        (
+            "r3_a1_default_arg",
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = (3.0 with units(\"m s^-2\")) * t * t;\n\
+             apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\") = pos) -> f64 { y = f(2.0 with units(\"kg\")); y without units(\"m\") }\n\
+             main() -> f64 = apply();\n"
+                .to_owned(),
+        ),
+        (
+            "r3_a1_nested_ho",
+            format!(
+                "{base}outer(h: ((f64 with units(\"s\")) -> f64 with units(\"m\")) -> f64) -> f64 = h(pos);\n\
+                 main() -> f64 = outer(apply);\n"
+            ),
+        ),
+        (
+            "r3_a1_affine_cond",
+            "point(x: f64 with units(\"degC\")) -> f64 = x without units(\"degC\");\n\
+             apply(f: (f64 with units(\"K\")) -> f64) -> f64 = f(20.0 with units(\"K\"));\n\
+             main() -> f64 = apply(if true then point else point);\n"
+                .to_owned(),
+        ),
+        (
+            "r3_a1_typed_fn_bind",
+            format!(
+                "{base}main() -> f64 {{ g: (f64 with units(\"kg\")) -> f64 with units(\"m\") = pos; apply(g) }}\n"
+            ),
+        ),
+        (
+            "r3_a1_match_arg",
+            format!(
+                "{base}main() -> f64 = apply(match 1 {{ 0 -> pos, _ -> pos }});\n"
+            ),
+        ),
+        (
+            "r3_a1_else_arg",
+            format!(
+                "{base}pick() -> ((f64 with units(\"s\")) -> f64 with units(\"m\")) | #none = pos;\n\
+                 main() -> f64 = apply(pick() else #none -> pos);\n"
+            ),
+        ),
+        (
+            "r3_a1_lambda_callee",
+            format!(
+                "{base}main() -> f64 = ((g: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> (g(2.0 with units(\"kg\")) without units(\"m\")))(pos);\n"
+            ),
+        ),
+        // R3-A2 unsound capture: callback requires unitless return, lambda captures metre local.
+        (
+            "r3_a2_capture_unsound",
+            "apply(f: (f64 with units(\"kg\")) -> f64) -> f64 = f(2.0 with units(\"kg\"));\n\
+             main() -> f64 { m = 1.0 with units(\"m\"); apply((v: f64 with units(\"kg\")) -> m) }\n"
+                .to_owned(),
+        ),
+        // R3-A2 unitless capture control: callback requires metres, lambda returns unitless local.
+        (
+            "r3_a2_unitless_capture_reject",
+            "apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 { y = f(2.0 with units(\"kg\")); y without units(\"m\") }\n\
+             main() -> f64 { k = 1.0; apply((v: f64 with units(\"kg\")) -> k) }\n"
+                .to_owned(),
+        ),
+        // R3-A2 shadowing control: lambda parameter `m` (kg) shadows outer `m` (m), mismatching expected `m` return.
+        (
+            "r3_a2_shadow_param_reject",
+            "apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 { y = f(2.0 with units(\"kg\")); y without units(\"m\") }\n\
+             main() -> f64 { m = 1.0 with units(\"m\"); apply((m: f64 with units(\"kg\")) -> m) + (m without units(\"m\")) }\n"
+                .to_owned(),
+        ),
+    ];
+    for (tag, src) in rejects {
+        assert_compile_diag(tag, src, "E_UNIT_MISMATCH")?;
+    }
+
+    // Valid R3-A1 + R3-A2 controls: nested HO, affine degC, lexical capture (local + outer param +
+    // transitive local + outer binding used after AD expression), verified 4-way < 1 MB stripped ELF!
+    let valid_4way = r#"
+pos(t: f64 with units("s")) -> f64 with units("m") = (3.0 with units("m s^-2")) * t * t;
+apply_s(f: (f64 with units("s")) -> f64 with units("m")) -> f64 {
+    y = f(2.0 with units("s"));
+    y without units("m")
+}
+apply_kg(f: (f64 with units("kg")) -> f64 with units("m")) -> f64 {
+    y = f(2.0 with units("kg"));
+    y without units("m")
+}
+outer(h: ((f64 with units("s")) -> f64 with units("m")) -> f64) -> f64 = h(pos);
+point(x: f64 with units("degC")) -> f64 = x without units("degC");
+apply_c(f: (f64 with units("degC")) -> f64) -> f64 = f(20.0 with units("degC"));
+use_outer_param(p: f64 with units("m")) -> f64 = apply_kg((v: f64 with units("kg")) -> p);
+use_after_ad(d: f64 with units("m")) -> f64 {
+    vel = derivative((t: f64 with units("s")) -> (2.0 with units("m s^-1")) * t);
+    q = vel(3.0 with units("s")) * (1.0 with units("s")) + d;
+    q without units("m")
+}
+main() -> int {
+    m: f64 with units("m") = 1.0 with units("m");
+    m2 = m + m;
+    a = outer(apply_s);
+    b = apply_c(if true then point else point);
+    c = apply_kg((v: f64 with units("kg")) -> m);
+    d = apply_kg((v: f64 with units("kg")) -> m2);
+    e = use_outer_param(5.0 with units("m"));
+    f = use_after_ad(3.0 with units("m"));
+    if a > 11.9 && b > 19.9 && c > 0.9 && d > 1.9 && e > 4.9 && f > 4.9 then 42 else 0
+}
+"#;
+    assert_four_way("r3_a1_a2_valid_controls", valid_4way, "int:42")?;
+
+    // Cover remaining R3-A1/R3-A2 branches: function-returning function (`ret_fn`), top-level typed
+    // function binding, local callee alias, lambda with HO parameter passed to `outer`, nested lambda
+    // with default + non-bind stmt inside block body, shadowing outer binding, AD callee in HO arg,
+    // indirect maker call, annotated arg, and prelude unannotated fn rejection (`unannotated_fn_units`).
+    let bad_prelude = r#"
+apply_s(f: (f64 with units("s")) -> f64 with units("m")) -> f64 {
+    y = f(2.0 with units("s"));
+    y without units("m")
+}
+main() -> f64 = apply_s(abs);
+"#;
+    assert_compile_diag(
+        "r3_a1_prelude_unannotated_fn",
+        bad_prelude,
+        "E_UNIT_MISMATCH",
+    )?;
+
+    // Indirect call returning mismatched HO fn through alias + unknown receiver `.in("m")` reject.
+    let bad_indirect_ret = r#"
+bad_kg(x: f64 with units("kg")) -> f64 with units("m") = (x without units("kg")) with units("m");
+make_bad() -> ((f64 with units("kg")) -> f64 with units("m")) = bad_kg;
+apply_s(f: (f64 with units("s")) -> f64 with units("m")) -> f64 = f(2.0 with units("s")) without units("m");
+main() -> f64 { maker = make_bad; apply_s(maker()) }
+"#;
+    assert_compile_diag("r3_a1_indirect_ret_fn", bad_indirect_ret, "E_UNIT_MISMATCH")?;
+
+    let bad_unknown_recv = "main(x: f64) -> f64 = x.to(\"m\") without units(\"m\");\n";
+    assert_compile_diag(
+        "r3_unknown_recv_in",
+        bad_unknown_recv,
+        "E_UNIT_CONVERSION_REJECTED",
+    )?;
+
+    let extra_edges = r#"
+pos(t: f64 with units("s")) -> f64 with units("m") = (3.0 with units("m s^-2")) * t * t;
+make_pos() -> ((f64 with units("s")) -> f64 with units("m")) = pos;
+use_curried(mk: () -> ((f64 with units("s")) -> f64 with units("m"))) -> f64 = mk()(2.0 with units("s")) without units("m");
+top_pos: (f64 with units("s")) -> f64 with units("m") = pos;
+add_f32(a: f32 with units("m"), b: f32 with units("m")) -> f32 with units("m") = a + b;
+add_int(a: int with units("m"), b: int with units("m")) -> int with units("m") = a + b;
+add_rat(a: rat with units("m"), b: rat with units("m")) -> rat with units("m") = a + b;
+apply_s(f: (f64 with units("s")) -> f64 with units("m")) -> f64 {
+    y = f(2.0 with units("s"));
+    y without units("m")
+}
+apply_vel(f: (f64 with units("s")) -> f64 with units("m s^-1")) -> f64 {
+    y = f(2.0 with units("s"));
+    y without units("m s^-1")
+}
+apply_kg(f: (f64 with units("kg")) -> f64 with units("m")) -> f64 {
+    y = f(2.0 with units("kg"));
+    y without units("m")
+}
+outer(h: ((f64 with units("s")) -> f64 with units("m")) -> f64) -> f64 = h(pos);
+helper_shadow(v: f64 with units("s")) -> f64 {
+    m: f64 with units("m") = 1.0 with units("m");
+    _ = v;
+    apply_kg((v: f64 with units("kg")) -> {
+        _ = v;
+        if false { return m; };
+        inner = (z: f64 = 0.0) -> z;
+        m + m + (inner(0.0) with units("m"))
+    })
+}
+main() -> int {
+    alias_apply = apply_s;
+    maker = make_pos;
+    vel = derivative(pos);
+    acc = derivative(vel);
+    a0 = acc(2.0 with units("s")) without units("m s^-2");
+    r0 = use_curried(make_pos);
+    r1 = alias_apply(maker());
+    r2 = alias_apply(top_pos);
+    r3 = outer((g: (f64 with units("s")) -> f64 with units("m")) -> (g(2.0 with units("s")) without units("m")));
+    r4 = helper_shadow(1.0 with units("s"));
+    r5 = apply_vel(vel);
+    r6 = apply_s(@pure pos);
+    r7 = apply_s(make_pos());
+    _f32 = add_f32(1.0f32 with units("m"), 2.0f32 with units("m")) without units("m");
+    _int = add_int(1 with units("m"), 2 with units("m")) without units("m");
+    _rat = add_rat(1r with units("m"), 2r with units("m")) without units("m");
+    if a0 > 5.9 && r0 > 11.9 && r1 > 11.9 && r2 > 11.9 && r3 > 11.9 && r4 > 1.9 && r5 > 11.9 && r6 > 11.9 && r7 > 11.9 && _int == 3 then 7 else 0
+}
+"#;
+    assert_four_way("r3_a1_a2_extra_edges", extra_edges, "int:7")?;
+    Ok(())
+}

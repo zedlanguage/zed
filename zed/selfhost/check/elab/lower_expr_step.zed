@@ -3,7 +3,7 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_expr_step.rs
 
-import intern.interner.{StringInterner, SymId};
+import intern.interner.{StringInterner, SymId, interner_resolve};
 
 import resolve.lookup.{ResolvedUnit};
 
@@ -28,11 +28,12 @@ import zir.builder_emit.{
   builder_emit_gamma,
   builder_emit_lambda,
   builder_emit_par_bool,
+  builder_emit_port_call,
   builder_emit_prim,
   builder_emit_theta,
 };
 
-import zir.facts.{EdgeFact};
+import zir.facts.{EdgeFact, edge_fact_typed};
 
 import zir.ir.{RegionKind};
 
@@ -141,6 +142,9 @@ struct ZirLowerer {
   non_tail_depth: int,
   capture_scratch: CaptureScratch,
   port_states: Map((RegionId, int), ValueId),
+  def_port_syms: Map(int, [SymId]),
+  func_port_syms: Map(FuncId, [SymId]),
+  cur_fn_ports: [SymId],
   mc_seeds: [(ValueId, SymId)],
   exit0_main_def: DefId | #none,
   saved_block_vals: [(ExprId, ValueId)],
@@ -174,6 +178,9 @@ zir_lowerer_new(
   non_tail_depth: 0,
   capture_scratch: capture_scratch_with_defs(resolved.defs.len),
   port_states: Map(),
+  def_port_syms: Map(),
+  func_port_syms: Map(),
+  cur_fn_ports: [],
   mc_seeds: [],
   exit0_main_def: #none,
   saved_block_vals: [],
@@ -305,7 +312,45 @@ zir_emit_prim(ctx: ZirLowerer, rid: RegionId, op: PrimOp, inputs: [ValueId], fac
   }
 }
 
-/// Emits an `Apply` node into [rid] on [ctx].
+/// Ensures [rid] holds an active linear `ZirType::State(port)` token for [port], minting a zero-cost seed
+/// when absent.
+local ensure_port_state_step(ctx: ZirLowerer, rid: RegionId, port: SymId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = match ctx.port_states.get((rid, port.raw)) {
+  #notFound -> {
+    (c1, uv) = zir_emit_const(ctx, rid, #unit, edge_fact_typed(#unit), span);
+    of = edge_fact_typed(#state(port));
+    nm = interner_resolve(c1.interner, port) else #none -> "";
+    is_push = nm == "stdout" || nm == "stderr" || nm == "log";
+    (c2, tok) = if is_push {
+      (ce, emp) = zir_emit_const(c1, rid, #str(""), edge_fact_typed(#str), span);
+      match builder_emit_port_call(ce.builder, rid, port, #push, [uv, emp], [of], span) {
+        #err(ze) -> (ce with { err = #zir(ze) }, 0),
+        (b1, _, outs) -> (ce with { builder = b1 }, get_int_or(outs, 0, 0)),
+      }
+    } else {
+      (cs, z0) = zir_emit_const(c1, rid, #int(0), edge_fact_typed(#int), span);
+      match builder_emit_port_call(
+        cs.builder,
+        rid,
+        port,
+        #sync,
+        [uv, z0],
+        [of, edge_fact_typed(#unit)],
+        span,
+      ) {
+        #err(ze) -> (cs with { err = #zir(ze) }, 0),
+        (b1, _, outs) -> (cs with { builder = b1 }, get_int_or(outs, 0, 0)),
+      }
+    };
+    (c2 with { port_states = c2.port_states.set((rid, port.raw), tok) }, tok)
+  },
+  tok -> (ctx, tok),
+};
+
+/// Emits an `Apply` node into [rid] on [ctx], threading any linear `ZirType::State(port)` tokens required by
+/// a port-threaded direct helper function.
 zir_emit_apply(
   ctx: ZirLowerer,
   rid: RegionId,
@@ -314,9 +359,40 @@ zir_emit_apply(
   fact: EdgeFact,
   span: Span,
 ) -> (ZirLowerer, ValueId) {
-  match builder_emit_apply(ctx.builder, rid, target, inputs, [fact], span) {
-    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
-    (b1, _, outs) -> (ctx with { builder = b1 }, get_int_or(outs, 0, 0)),
+  ports: [SymId] = match target {
+    #direct(fid) -> ctx.func_port_syms.get(fid) else #notFound -> [],
+    #indirect -> [],
+  };
+  if ports.len == 0 {
+    match builder_emit_apply(ctx.builder, rid, target, inputs, [fact], span) {
+      #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+      (b1, _, outs) -> (ctx with { builder = b1 }, get_int_or(outs, 0, 0)),
+    }
+  } else {
+    prep = loop i {
+      initial .c = ctx;
+      initial .ins = inputs;
+      initial .ofs: [EdgeFact] = [fact];
+      while i < ports.len;
+      p = ports[i] else #outOfBounds -> SymId(raw: 0);
+      (c1, tok) = ensure_port_state_step(c, rid, p, span);
+      c' = c1;
+      ins' = ins.push(tok);
+      ofs' = ofs.push(edge_fact_typed(#state(p)));
+    };
+    match builder_emit_apply(prep.c.builder, rid, target, prep.ins, prep.ofs, span) {
+      #err(ze) -> (prep.c with { err = #zir(ze) }, 0),
+      (b1, _, outs) -> {
+        ps1 = loop i {
+          initial .ps = prep.c.port_states;
+          while i < ports.len;
+          p = ports[i] else #outOfBounds -> SymId(raw: 0);
+          ov = get_int_or(outs, 1 + i, 0);
+          ps' = ps.set((rid, p.raw), ov);
+        }.ps;
+        (prep.c with { builder = b1, port_states = ps1 }, get_int_or(outs, 0, 0))
+      },
+    }
   }
 }
 

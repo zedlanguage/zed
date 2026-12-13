@@ -4,10 +4,13 @@
 
 #![forbid(unsafe_code)]
 
-use zed_intern::{Interner, SymId};
+#[cfg(test)]
+use zed_intern::Interner;
+use zed_intern::SymId;
 use zed_kernel::{PortOp as KernelPortOp, Term, TermId, Value};
 use zed_num::Int;
 use zed_span::Span;
+#[cfg(test)]
 use zed_syntax::ast::{AstArena, Expr, ExprId};
 use zed_zir::port_ops::{
     OP_CLOCK_MONOTONIC_NS, OP_CLOCK_NOW, OP_CLOCK_WALL_NS, OP_FS_EXISTS, OP_FS_LIST, OP_FS_READ,
@@ -20,10 +23,17 @@ use zed_zir::port_ops::{
     OP_STORE_BEGIN, OP_STORE_COMMIT, OP_STORE_DELETE, OP_STORE_GEN, OP_STORE_GET, OP_STORE_NEW,
     OP_STORE_PUT, OP_STORE_ROLLBACK,
 };
-use zed_zir::{ConstVal, EdgeFact, NodeId, PortOp as ZirPortOp, PrimOp, ValueId, ZirType};
+use zed_zir::{
+    ApplyTarget, ConstVal, EdgeFact, NodeId, PortOp as ZirPortOp, PrimOp, RegionId, ValueId,
+    ZirType,
+};
 
+#[cfg(test)]
 use crate::cone_walk::walk_expr_preorder;
 use crate::elab::ElabError;
+use crate::elab::block_elab::stdio_push::{
+    collect_region_ports, ensure_and_collect_ports, store_region_ports, with_port_facts,
+};
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::lower_cast::{PreludeCastKind, emit_zir_prelude_cast, reject_if_ambient_stdio};
 use crate::elab::lower_expr_step::ZirLowerer;
@@ -135,8 +145,54 @@ pub(crate) fn port_prelude_domain(name: &str) -> Option<&'static str> {
     classify_port_builtin(name).map(|s| s.port_name)
 }
 
+/// Emits `Apply` while threading any linear `ZirType::State(port)` tokens required by a
+/// port-threaded direct helper function.
+pub(crate) fn emit_direct_apply_with_ports(
+    ctx: &mut ZirLowerer<'_>,
+    region: RegionId,
+    target: ApplyTarget,
+    inputs: &[ValueId],
+    out_fact: &EdgeFact,
+    span: Span,
+) -> ValueId {
+    if let ApplyTarget::Direct(fid) = target
+        && let Some(ports) = ctx.func_port_syms.get(&fid).cloned()
+    {
+        let mut call_in = Vec::with_capacity(inputs.len() + ports.len());
+        call_in.extend_from_slice(inputs);
+        ensure_and_collect_ports(ctx, region, &ports, span, &mut call_in);
+        let out_facts = with_port_facts(std::slice::from_ref(out_fact), &ports);
+        let res = ctx
+            .builder
+            .emit_apply(region, target, &call_in, &out_facts, span);
+        let (_, outs) = ctx.try_zir(res, (NodeId(0), Vec::new()));
+        store_region_ports(ctx, region, &ports, &outs, 1);
+        return outs.first().copied().unwrap_or(ValueId(0));
+    }
+    let res = ctx
+        .builder
+        .emit_apply(region, target, inputs, std::slice::from_ref(out_fact), span);
+    ctx.try_zir(res, (NodeId(0), Vec::new()))
+        .1
+        .first()
+        .copied()
+        .unwrap_or(ValueId(0))
+}
+
+/// Emits `Return` in `ctx.cur_region`, appending active linear `State(port)` tokens when returning
+/// early from a port-threaded helper function.
+pub(crate) fn emit_return_with_ports(ctx: &mut ZirLowerer<'_>, ret_val: ValueId, span: Span) {
+    let mut vals = vec![ret_val];
+    if !ctx.cur_fn_ports.is_empty() {
+        let ps = ctx.cur_fn_ports.clone();
+        collect_region_ports(ctx, ctx.cur_region, &ps, &mut vals);
+    }
+    ctx.emit_return(ctx.cur_region, &vals, span);
+}
+
 /// Returns `true` when `root` contains a Phase-2 port prelude call or a live port push,
 /// so `enter_else` can evaluate `base` in `parent` and keep linear `port_states` sound.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn expr_contains_port_op(ast: &AstArena, root: ExprId, interner: &Interner) -> bool {
     let mut found = false;

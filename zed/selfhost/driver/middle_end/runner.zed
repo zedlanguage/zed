@@ -84,35 +84,56 @@ local validate_and_plan_rc(m: ZirModule) -> #ok(OptimizedModule) | #err(DriverEr
   #ok -> me_guard.plan_and_verify_opt_rc(m),
 };
 
+/// Verifies every `@cryptosafe` function reference points to a live function body region in
+/// `O(|cryptosafe_funcs|)` with zero extra allocation on valid modules.
+local validate_cryptosafe_entries(m: ZirModule) -> #ok | #err(DriverError) = loop i {
+  initial .err: #ok | #err(DriverError) = #ok;
+  while i < m.cryptosafe_funcs.len && match err { #ok -> true, #err(_) -> false };
+  err' = match m.cryptosafe_funcs[i] {
+    #outOfBounds -> err,
+    fid -> match m.funcs[fid] {
+      #outOfBounds -> #err(#errRuntime("invalid @cryptosafe function entry")),
+      f -> if f.body >= 0 && f.body < m.regions.len { err } else {
+        #err(#errRuntime("invalid @cryptosafe function entry"))
+      },
+    },
+  };
+}.err;
+
 /// Handles modules carrying an unsupported compaction table (`cryptosafe_funcs`, `cpu_tiers`, etc.).
 local handle_skipped_table(
   m: ZirModule,
+  interner: StringInterner,
   ad_cleaned: #none | #some(ZirModule),
   table: Utf8String,
   level: me_guard.MiddleEndLevel,
   rep0: me_guard.MiddleEndReport,
 ) -> #ok(MiddleEndOutput) | #err(DriverError) {
   rep1_res: #ok(me_guard.MiddleEndReport) | #err(DriverError) = if table == "cryptosafe_funcs" {
-    match strat.validate_cryptosafe_fast_path(strat.host_target_kind()) {
+    match validate_cryptosafe_entries(m) {
       #err(e) -> #err(e),
-      #ok(fast) -> #ok(
-        rep0 with {
-          strategy_digest = fast.strategy_digest,
-          codegen_strategy_digest = fast.codegen_strategy_digest,
-          proof_unlocks = fast.catalog_unlocks,
-          skipped = table,
-        },
-      ),
+      #ok -> match strat.validate_cryptosafe_fast_path(strat.host_target_kind()) {
+        #err(e) -> #err(e),
+        #ok(fast) -> #ok(
+          rep0 with {
+            strategy_digest = fast.strategy_digest,
+            codegen_strategy_digest = fast.codegen_strategy_digest,
+            proof_unlocks = fast.catalog_unlocks,
+            skipped = table,
+          },
+        ),
+      },
     }
   } else { #ok(rep0 with { skipped = table }) };
   match rep1_res {
     #err(e) -> #err(e),
     #ok(rep1) -> {
       plan_mod = match ad_cleaned { #some(am) -> am, #none -> m };
+      has_tier_meta = m.cpu_tiers.len > 0 || m.intrinsics.len > 0 || m.tier_variants.len > 0;
       rep2_res: #ok(me_guard.MiddleEndReport) | #err(DriverError) = if level == #meRelease
-        && table != "cryptosafe_funcs" { vp_pass.run_tier_vector_plan_only(plan_mod, rep1) } else {
-        #ok(rep1)
-      };
+        && (table != "cryptosafe_funcs" || has_tier_meta) {
+        vp_pass.run_tier_vector_plan_only(plan_mod, interner, rep1)
+      } else { #ok(rep1) };
       match rep2_res {
         #err(e) -> #err(e),
         #ok(rep2) -> match ad_cleaned {
@@ -329,7 +350,7 @@ optimize_residual_inner(
             },
           }
         },
-        tbl_name -> handle_skipped_table(m, ad_cleaned, tbl_name, level, rep_ad),
+        tbl_name -> handle_skipped_table(m, interner, ad_cleaned, tbl_name, level, rep_ad),
       },
     },
   }

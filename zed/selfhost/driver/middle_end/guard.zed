@@ -257,18 +257,19 @@ middle_end_report_display(rep: MiddleEndReport) -> Utf8String {
 
 /// Returns the name of the first attached `ZirModule` table compaction does not carry across, or `#none`.
 ///
-/// Mirrors `crates/zed-driver/src/middle_end/guard.rs::unsupported_table` in exact precedence order.
+/// Mirrors `crates/zed-driver/src/middle_end/guard.rs::unsupported_table`: `cryptosafe_funcs` takes
+/// independent precedence over every other table so `@cryptosafe` modules always select the protected path.
 ///
 /// ## Params
 /// - [m]: Candidate `ZirModule`.
 ///
 /// ## Returns
 /// Table name string or `#none` when safe to optimize.
-unsupported_table(m: ZirModule) -> Utf8String | #none = if m.ddg_ranks.len > 0 {
-  "ddg_ranks"
-} else if m.dag_schedules.len > 0 { "dag_schedules" } else if m.intrinsics.len > 0 {
-  "intrinsics"
-} else if m.cryptosafe_funcs.len > 0 { "cryptosafe_funcs" } else if m.cpu_tiers.len > 0 {
+unsupported_table(m: ZirModule) -> Utf8String | #none = if m.cryptosafe_funcs.len > 0 {
+  "cryptosafe_funcs"
+} else if m.ddg_ranks.len > 0 { "ddg_ranks" } else if m.dag_schedules.len > 0 {
+  "dag_schedules"
+} else if m.intrinsics.len > 0 { "intrinsics" } else if m.cpu_tiers.len > 0 {
   "cpu_tiers"
 } else if m.tier_variants.len > 0 { "tier_variants" } else { #none };
 

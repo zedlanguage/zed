@@ -97,9 +97,21 @@ pub(super) struct Shared<'a> {
     pub(super) values: FastHashMap<DefId, QuantityType>,
     pub(super) callees: FastHashMap<DefId, UnitCallee>,
     pub(super) ho_callees: FastHashMap<DefId, super::ho_fn::HoCalleeSlots>,
+    /// Function-typed parameter slots of inline lambdas, keyed by lambda expression.
+    pub(super) ho_lambdas: FastHashMap<ExprId, super::ho_fn::HoCalleeSlots>,
+    /// Full higher-order unit signatures for functions, methods, and function-typed bindings/params.
+    pub(super) ho_fn_defs: FastHashMap<DefId, super::ho_fn::HoFnUnits>,
+    /// Non-call values checked against a declared function type (parameter defaults, typed bindings).
+    pub(super) ho_expected_sites: Vec<(ExprId, super::ho_fn::HoFnUnits)>,
     pub(super) ad_expr_callees: FastHashMap<ExprId, UnitCallee>,
     pub(super) fn_bodies: FastHashMap<DefId, (ExprId, Vec<(DefId, QuantityType)>)>,
     pub(super) lambda_params: FastHashMap<ExprId, Vec<(DefId, QuantityType)>>,
+    /// Declared quantity of every unit-annotated function, method, or lambda parameter.
+    pub(super) param_units: FastHashMap<DefId, QuantityType>,
+    /// Single-name binding initializers `(expr, declared_units_text, span)` by `DefId`.
+    pub(super) local_inits: FastHashMap<DefId, (ExprId, Option<String>, Span)>,
+    /// Memoized synthesized quantity of captured bindings (`None` = unitless/unknown).
+    pub(super) capture_units: FastHashMap<DefId, Option<QuantityType>>,
     pub(super) top_fn_bindings: Vec<(DefId, ExprId)>,
     pub(super) def_syms: FastHashMap<DefId, SymId>,
     /// Name of discarded `Let` bindings; never read.
@@ -144,7 +156,7 @@ impl Shared<'_> {
         }
     }
 
-    fn numeric_of_def(&self, def: DefId) -> Option<NumericKind> {
+    pub(super) fn numeric_of_def(&self, def: DefId) -> Option<NumericKind> {
         numeric_of_ty(&self.typed.arena, self.typed.def_type(def)?)
     }
 
@@ -267,7 +279,25 @@ pub(super) fn register_fn(
     if let Some(def) = fn_def {
         sh.fn_bodies.insert(def, (body, out.params.clone()));
     }
-    let tuple_ret = super::ho_fn::extract_decl_tuple_ret(sh, env, fn_def, ret_ty, span);
+    for (def, q) in &out.params {
+        sh.param_units.insert(*def, q.clone());
+    }
+    let tuple_ret = super::extract_decl_tuple_ret(sh, env, fn_def, ret_ty, span);
+    if let Some(def) = fn_def {
+        super::ho_fn_sub::register_fn_ho_def(
+            sh,
+            env,
+            def,
+            params,
+            &slot_sig,
+            &sig_params,
+            is_method,
+            ret_ty,
+            out.ret.clone(),
+            tuple_ret.clone(),
+            span,
+        );
+    }
     let has_units = !sig_params.is_empty() || out.ret.is_some() || tuple_ret.is_some();
     if let Some(def) = fn_def.filter(|_| valid && has_units) {
         let callee = UnitCallee {
@@ -371,10 +401,13 @@ pub(super) fn register_lambdas(sh: &mut Shared<'_>, env: &mut UnitCheckEnv) {
             };
             graded.push((def, declared(numeric, g)));
         }
+        for (def, q) in &graded {
+            sh.param_units.insert(*def, q.clone());
+        }
         if !graded.is_empty() {
             sh.lambda_params.insert(eid, graded);
         }
-        super::ho_fn::register_lambda_ho_params(sh, env, &params);
+        super::ho_fn::register_lambda_ho_params(sh, env, eid, &params);
     }
 }
 

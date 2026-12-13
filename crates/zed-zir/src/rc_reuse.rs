@@ -216,15 +216,119 @@ const fn is_reuse_barrier(kind: NodeKind) -> bool {
     )
 }
 
-#[inline]
-const fn drop_candidate_info(op: RcOp) -> Option<(ValueId, bool)> {
+/// Read-only tables shared by every region during reuse pairing.
+#[derive(Clone, Copy)]
+struct ReuseTables<'a> {
+    /// Static allocation layouts from [`infer_value_layouts`].
+    layouts: &'a DenseMap<ValueId, Option<ReuseLayout>>,
+    /// Inferred static aliasing of every value.
+    aliases: &'a DenseMap<ValueId, AliasClass>,
+    /// Values a callee may hand back on failure; their drops are never reused.
+    callee_restitute: &'a CalleeRestituteMap,
+}
+
+/// Per-region pairing accumulator.
+struct PairAcc<'a> {
+    /// Candidate pool, shared across regions.
+    pool: &'a mut ReusePool,
+    /// Per-node pre ops receiving `TryReuse`.
+    pre: &'a mut DenseMap<NodeId, Vec<RcOp>>,
+    /// Entry-op positions consumed by a reuse.
+    removed_entry: Vec<usize>,
+    /// Post-op positions consumed by a reuse, keyed by owning node.
+    removed_post: BTreeMap<NodeId, Vec<usize>>,
+}
+
+/// Returns the dropped value of a `Drop` / `DropResidual` op and whether its
+/// pending drop may still retain live heap children.
+///
+/// A zero-mask residual is childless only when the dismantled aggregate is
+/// statically [`AliasClass::Unique`]: the runtime take vacates a taken slot
+/// only on a dynamically unique shell and otherwise leaves the slot holding
+/// the child (`zed_jit_tuple_take_owned` / `zed_jit_record_take_owned`).
+fn drop_candidate_info(
+    op: RcOp,
+    aliases: &DenseMap<ValueId, AliasClass>,
+) -> Option<(ValueId, bool)> {
     match op {
         RcOp::Drop(v) => Some((v, true)),
         RcOp::DropResidual {
             agg,
             remaining_mask,
-        } => Some((agg, remaining_mask != 0)),
+        } => {
+            let unique = aliases.get(agg).copied() == Some(AliasClass::Unique);
+            Some((agg, remaining_mask != 0 || !unique))
+        }
         _ => None,
+    }
+}
+
+/// Pushes every eligible drop in `ops` as a candidate; `src_node` is the
+/// owning node for post ops and `None` for region entry ops.
+fn push_drops(
+    t: ReuseTables<'_>,
+    rid: RegionId,
+    ops: &[RcOp],
+    src_node: Option<NodeId>,
+    pool: &mut ReusePool,
+) {
+    for (idx, &op) in ops.iter().enumerate() {
+        if let Some((v, holds_children)) = drop_candidate_info(op, t.aliases)
+            && !t.callee_restitute.is_restitutable_value(rid, v)
+        {
+            let source = src_node.map_or(DropSource::Entry(idx), |nid| DropSource::Post(nid, idx));
+            push_candidate(t, v, source, holds_children, pool);
+        }
+    }
+}
+
+/// Pairs one node: reuses a candidate for its allocation, clears or evicts
+/// the pool at barriers and CoW mutators, then adds the node's post drops.
+fn pair_node(
+    module: &ZirModule,
+    t: ReuseTables<'_>,
+    rid: RegionId,
+    post_ops: &DenseMap<NodeId, Vec<RcOp>>,
+    nid: NodeId,
+    acc: &mut PairAcc<'_>,
+) {
+    let Some(node) = module.nodes.get(nid) else {
+        return;
+    };
+    if let Some(target_layout) = alloc_layout(module, nid)
+        && module
+            .node_outputs(nid)
+            .and_then(|outs| outs.first())
+            .is_some_and(|&out| value_needs_rc(module, out))
+        && let Some(cand) = acc
+            .pool
+            .take(target_layout, module.node_inputs(nid).unwrap_or(&[]))
+    {
+        record_pick(acc, nid, cand);
+    }
+
+    if is_reuse_barrier(node.kind) {
+        acc.pool.clear();
+    } else if matches!(node.kind, NodeKind::Prim(op) if crate::prim_meta::prim_is_cow_mutator(op)) {
+        acc.pool.evict_child_holders();
+    }
+
+    let posts = post_ops.get(nid).map_or(&[][..], Vec::as_slice);
+    push_drops(t, rid, posts, Some(nid), acc.pool);
+}
+
+/// Records a reuse of `cand` by allocation `nid`: appends `TryReuse` to the
+/// node's pre ops when that list exists and marks the candidate's drop for removal.
+fn record_pick(acc: &mut PairAcc<'_>, nid: NodeId, cand: ReuseCandidate) {
+    if let Some(pre) = acc.pre.get_mut(nid) {
+        pre.push(RcOp::TryReuse {
+            from: cand.from,
+            target_node: nid,
+        });
+    }
+    match cand.source {
+        DropSource::Entry(idx) => acc.removed_entry.push(idx),
+        DropSource::Post(src_nid, idx) => acc.removed_post.entry(src_nid).or_default().push(idx),
     }
 }
 
@@ -233,92 +337,36 @@ const fn drop_candidate_info(op: RcOp) -> Option<(ValueId, bool)> {
 /// drops from `entry_ops` and `post_ops` in `O(V + E)` amortized time.
 #[expect(
     clippy::too_many_arguments,
-    reason = "reuse pass updates entry_ops and per-node pre/post buffers using shared pool, layout, and alias tables"
+    reason = "reuse pass updates entry_ops and per-node pre/post buffers using a shared pool and tables"
 )]
-pub(crate) fn pair_region_reuse(
+fn pair_region_reuse(
     module: &ZirModule,
     rid: RegionId,
     node_order: &[NodeId],
-    layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
-    aliases: &DenseMap<ValueId, AliasClass>,
-    callee_restitute: &CalleeRestituteMap,
+    t: ReuseTables<'_>,
     pool: &mut ReusePool,
     entry_ops: &mut Vec<RcOp>,
     pre_ops: &mut DenseMap<NodeId, Vec<RcOp>>,
     post_ops: &mut DenseMap<NodeId, Vec<RcOp>>,
 ) {
     pool.clear();
-    let mut removed_entry: Vec<usize> = Vec::new();
-    let mut removed_post: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
-
-    for (idx, &op) in entry_ops.iter().enumerate() {
-        if let Some((v, holds_children)) = drop_candidate_info(op)
-            && !callee_restitute.is_restitutable_value(rid, v)
-        {
-            push_candidate(
-                v,
-                DropSource::Entry(idx),
-                holds_children,
-                layouts,
-                aliases,
-                pool,
-            );
-        }
-    }
-
+    push_drops(t, rid, entry_ops, None, pool);
+    let mut acc = PairAcc {
+        pool,
+        pre: pre_ops,
+        removed_entry: Vec::new(),
+        removed_post: BTreeMap::new(),
+    };
     for &nid in node_order {
-        let Some(node) = module.nodes.get(nid) else {
-            continue;
-        };
-        if let Some(target_layout) = alloc_layout(module, nid)
-            && module
-                .node_outputs(nid)
-                .and_then(|outs| outs.first())
-                .is_some_and(|&out| value_needs_rc(module, out))
-            && let Some(cand) = pool.take(target_layout, module.node_inputs(nid).unwrap_or(&[]))
-        {
-            if let Some(pre) = pre_ops.get_mut(nid) {
-                pre.push(RcOp::TryReuse {
-                    from: cand.from,
-                    target_node: nid,
-                });
-            }
-            match cand.source {
-                DropSource::Entry(idx) => removed_entry.push(idx),
-                DropSource::Post(src_nid, idx) => {
-                    removed_post.entry(src_nid).or_default().push(idx)
-                }
-            }
-        }
-
-        if is_reuse_barrier(node.kind) {
-            pool.clear();
-        } else if matches!(node.kind, NodeKind::Prim(op) if crate::prim_meta::prim_is_cow_mutator(op))
-        {
-            pool.evict_child_holders();
-        }
-
-        for (idx, &op) in post_ops
-            .get(nid)
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .enumerate()
-        {
-            if let Some((v, holds_children)) = drop_candidate_info(op)
-                && !callee_restitute.is_restitutable_value(rid, v)
-            {
-                push_candidate(
-                    v,
-                    DropSource::Post(nid, idx),
-                    holds_children,
-                    layouts,
-                    aliases,
-                    pool,
-                );
-            }
-        }
+        pair_node(module, t, rid, post_ops, nid, &mut acc);
     }
 
+    // Removal happens after the scan, so post-op positions recorded above stay valid.
+    let PairAcc {
+        mut removed_entry,
+        removed_post,
+        ..
+    } = acc;
     remove_indices(entry_ops, &mut removed_entry);
     for (src_nid, mut idxs) in removed_post {
         if let Some(posts) = post_ops.get_mut(src_nid) {
@@ -327,19 +375,19 @@ pub(crate) fn pair_region_reuse(
     }
 }
 
+/// Adds `v` to `pool` unless it may be shared or borrowed or has no known layout.
 fn push_candidate(
+    t: ReuseTables<'_>,
     v: ValueId,
     source: DropSource,
     holds_children: bool,
-    layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
-    aliases: &DenseMap<ValueId, AliasClass>,
     pool: &mut ReusePool,
 ) {
-    let alias = aliases.get(v).copied().unwrap_or(AliasClass::Unknown);
+    let alias = t.aliases.get(v).copied().unwrap_or(AliasClass::Unknown);
     if matches!(alias, AliasClass::Shared | AliasClass::Borrowed) {
         return;
     }
-    let Some(layout) = layouts.get(v).copied().flatten() else {
+    let Some(layout) = t.layouts.get(v).copied().flatten() else {
         return;
     };
     pool.push(
@@ -383,6 +431,11 @@ pub(crate) fn run_module_reuse_pairing(
     pre_map: &mut DenseMap<NodeId, Vec<RcOp>>,
     post_map: &mut DenseMap<NodeId, Vec<RcOp>>,
 ) {
+    let tables = ReuseTables {
+        layouts,
+        aliases: inferred_alias,
+        callee_restitute,
+    };
     let mut reuse_pool = ReusePool::new(module.values.len());
     for &rid in &liveness.region_postorder {
         if let Some(reg_plan) = regions.get_mut(rid) {
@@ -390,9 +443,7 @@ pub(crate) fn run_module_reuse_pairing(
                 module,
                 rid,
                 &reg_plan.node_order,
-                layouts,
-                inferred_alias,
-                callee_restitute,
+                tables,
                 &mut reuse_pool,
                 &mut reg_plan.entry_ops,
                 pre_map,

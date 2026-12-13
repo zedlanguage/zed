@@ -57,6 +57,7 @@ struct BridgeAtomTable {
   not_finite: SymId,
   empty: SymId,
   rate_limited: SymId,
+  pmu_unavailable: SymId,
   log_port: SymId,
 }
 
@@ -90,7 +91,8 @@ bridge_atom_table_from_interner(interner: StringInterner) -> (StringInterner, Br
   (i20, not_finite) = interner_intern(i19, "notFinite");
   (i21, empty) = interner_intern(i20, "empty");
   (i22, rate_limited) = interner_intern(i21, "rateLimited");
-  (i23, log_port) = interner_intern(i22, "log");
+  (i23, pmu_unavailable) = interner_intern(i22, "pmuUnavailable");
+  (i24, log_port) = interner_intern(i23, "log");
   tbl = BridgeAtomTable(
     div_by_zero:,
     int_overflow:,
@@ -114,9 +116,10 @@ bridge_atom_table_from_interner(interner: StringInterner) -> (StringInterner, Br
     not_finite:,
     empty:,
     rate_limited:,
+    pmu_unavailable:,
     log_port:,
   );
-  (i23, tbl)
+  (i24, tbl)
 }
 
 /// Deterministic runtime limit checker mirroring `zed_rt::LimitTracker`.

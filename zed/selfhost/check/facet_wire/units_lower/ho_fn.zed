@@ -1,10 +1,37 @@
-//! Higher-order function-parameter physical-unit types and scalar helpers (`design/04-04 §4.6`, line 498).
+//! Higher-order function-parameter physical-unit types, scalar helpers, and recursive arrow-unit extraction
+//! (`design/04-04 §4.6`, line 498).
 //!
 //! Mirrors: crates/zed-check/src/facet_wire/units_lower/ho_fn.rs
 
-import check.unit_check.model_a.{QuantityType};
+import check.facet_wire.units_lower.sigs.{UnitWalkShared, facet_texts, numeric_of_ty};
+
+import check.unit_check.attach.{UnitDeclAnnotation, check_decl_unit_spec};
+
+import check.unit_check.model_a.{AssumedUnitPosition, QuantityType, UnitCheckEnv, qty_assumed, qty_strict};
+
+import domains.units.ext_intern as dom_it;
 
 import domains.units.types.{GradedUnit};
+
+import domains.units_affine.types.{NumericKind};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_stmt, arena_stmt_span, arena_ty};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+import types.arena_node as ty_node;
 
 /// Diagnostic code emitted when a higher-order function argument violates parameter/return unit subtyping.
 E_HO_UNIT_MISMATCH: Utf8String = "E_UNIT_MISMATCH";
@@ -12,47 +39,441 @@ E_HO_UNIT_MISMATCH: Utf8String = "E_UNIT_MISMATCH";
 /// Normalized scalar or nested tuple return unit descriptor for a higher-order function value.
 type HoTupleElem = #scalar(QuantityType) | #nested([HoTupleElem | #none]);
 
+/// One parameter slot in a normalized [HoFnUnits] signature (`#scalar` or nested `#fn` arrow).
+type HoParamUnit = #scalar(QuantityType | #none) | #fn(HoFnUnits);
+
 /// Normalized unit signature of a first-class function value or function-typed parameter.
-///
-/// ## Fields
-/// - [params]: Per-parameter declared `QuantityType` (`#none` when unitless).
-/// - [ret_scalar]: Declared scalar return `QuantityType`, if non-tuple.
-/// - [ret_tuple]: Declared per-element tuple return quantities, if tuple-returning.
-/// - [has_units]: `true` when at least one parameter or return slot carries a unit.
 struct HoFnUnits {
-  params: [QuantityType | #none],
+  params: [HoParamUnit],
   ret_scalar: QuantityType | #none,
   ret_tuple: [HoTupleElem | #none] | #none,
+  ret_fn: HoFnUnits | #none,
   has_units: bool,
+  has_numeric: bool,
+}
+
+/// Higher-order function-typed parameter slots on a declared function, method, or lambda.
+struct HoCalleeSlots { params: [Param], is_method: bool, fn_slots: [(int, HoFnUnits)] }
+
+/// Collected unit-checking tables for higher-order calls, defaults, typed bindings, and lexical captures.
+struct HoState {
+  uenv: UnitCheckEnv,
+  dom_it: dom_it.StringInterner,
+  ho_callees: Map(int, HoCalleeSlots),
+  ho_lambdas: Map(ExprId, HoCalleeSlots),
+  ho_fn_defs: Map(int, HoFnUnits),
+  ho_sites: [(ExprId, HoFnUnits)],
+  param_units: Map(int, QuantityType),
+  local_inits: Map(int, (ExprId, Utf8String | #none, Span)),
 }
 
 /// Returns `true` when [exp_q] and [act_q] have compatible numeric carriers (or either is absent).
-///
-/// ## Params
-/// - [exp_q]: Expected parameter or return `QuantityType`.
-/// - [act_q]: Actual parameter or return `QuantityType`.
-///
-/// ## Returns
-/// `true` iff carriers match or either slot is absent.
 opt_numeric_ok(exp_q: QuantityType | #none, act_q: QuantityType | #none) -> bool = match exp_q {
   #none -> true,
   eq -> match act_q { #none -> true, aq -> eq.numeric == aq.numeric },
 };
 
 /// Extracts the optional `GradedUnit` carried by [q_opt].
-///
-/// ## Params
-/// - [q_opt]: Optional `QuantityType`.
-///
-/// ## Returns
-/// The underlying `GradedUnit` or `#none`.
 opt_graded(q_opt: QuantityType | #none) -> GradedUnit | #none = match q_opt { #none -> #none, q -> q.unit };
 
 /// Extracts the scalar `QuantityType` of a [HoTupleElem], or `#none` for nested tuples.
-///
-/// ## Params
-/// - [el]: Optional tuple element descriptor.
-///
-/// ## Returns
-/// Underlying scalar `QuantityType` or `#none`.
 ho_elem_scalar(el: HoTupleElem | #none) -> QuantityType | #none = match el { #scalar(q) -> q, _ -> #none };
+
+/// Returns `true` iff [p] carries any unit fact.
+ho_param_has_units(p: HoParamUnit) -> bool = match p { #scalar(q) -> q is not #none, #fn(h) -> h.has_units };
+
+/// Returns `true` iff any leaf inside a tuple unit list carries a unit.
+ho_tuple_has_units(elems: [HoTupleElem | #none]) -> bool = loop i {
+  initial .found = false;
+  while i < elems.len && !found;
+  found' = match elems[i] else #outOfBounds -> #none {
+    #none -> false,
+    #scalar(_) -> true,
+    #nested(inner) -> ho_tuple_has_units(inner),
+  };
+}.found;
+
+/// Builds a written `QuantityType` from [numeric] and [g], preserving its `assumed` bit.
+ho_declared_qty(numeric: NumericKind, g: GradedUnit) -> QuantityType = if g.assumed {
+  qty_assumed(numeric, g.unit, #written)
+} else { qty_strict(numeric, g.unit, #written) };
+
+/// Dummy sentinel symbol used for out-of-bounds array defaults.
+ho_dummy_sym() -> SymId = SymId(raw: -1);
+
+/// Resolves the numeric carrier of AST type [ty_opt], falling back to syntax names when [sem_ty] is absent.
+ho_resolve_numeric(sh: UnitWalkShared, ty_opt: TypeId | #none, sem_ty: ty_node.TypeId | #none) -> NumericKind
+  | #none = match sem_ty {
+  #none -> numeric_of_ast_ty(sh.ast, sh.interner, ty_opt),
+  tid -> match numeric_of_ty(sh.typed.arena, tid) {
+    #none -> numeric_of_ast_ty(sh.ast, sh.interner, ty_opt),
+    nk -> nk,
+  },
+};
+
+/// Extracts a scalar `NumericKind` directly from an AST type node (`f64`, `f32`, `int`, `rat`).
+local numeric_of_ast_ty(ast: AstArena, it: StringInterner, ty_opt: TypeId | #none) -> NumericKind
+  | #none = match ty_opt {
+  #none -> #none,
+  tid -> match arena_ty(ast, tid) {
+    #name(path) -> if path.len == 1 {
+      match interner_resolve(it, path[0] else #outOfBounds -> ho_dummy_sym()) {
+        "f64" -> #f64,
+        "f32" -> #f32,
+        "int" -> #int,
+        "rat" -> #rat,
+        _ -> #none,
+      }
+    } else { #none },
+    #range(r) -> numeric_of_ast_ty(ast, it, r.base),
+    _ -> #none,
+  },
+};
+
+/// Grades `(units_text, assumed_text)` in [pos] against [uenv], returning
+/// `(uenv, dom_it, GradedUnit | #none)`.
+ho_grade_texts(
+  uenv: UnitCheckEnv,
+  dom_it: dom_it.StringInterner,
+  u_txt: Utf8String | #none,
+  a_txt: Utf8String | #none,
+  pos: AssumedUnitPosition,
+  span: Span,
+) -> (UnitCheckEnv, dom_it.StringInterner, GradedUnit | #none) {
+  if u_txt is #none && a_txt is #none { (uenv, dom_it, #none) } else {
+    spec = UnitDeclAnnotation(units_text: u_txt, assumed_units_text: a_txt, position: pos, span:);
+    match check_decl_unit_spec(uenv, spec, dom_it) {
+      #err(_) -> (uenv, dom_it, #none),
+      #ok((u1, d1, g)) -> (u1, d1, g),
+    }
+  }
+}
+
+/// Grades one AST type [ty_opt] (with optional semantic [sem_ty]) into `(uenv, dom_it, qty_opt, has_num)`.
+ho_grade_scalar_ty(
+  sh: UnitWalkShared,
+  uenv: UnitCheckEnv,
+  dom_it: dom_it.StringInterner,
+  ty_opt: TypeId | #none,
+  sem_ty: ty_node.TypeId | #none,
+  pos: AssumedUnitPosition,
+  span: Span,
+) -> (UnitCheckEnv, dom_it.StringInterner, QuantityType | #none, bool) {
+  nk = ho_resolve_numeric(sh, ty_opt, sem_ty);
+  (u_txt, a_txt) = facet_texts(sh.ast, sh.interner, ty_opt);
+  (u1, d1, g_opt) = ho_grade_texts(uenv, dom_it, u_txt, a_txt, pos, span);
+  qty: QuantityType | #none = match nk {
+    #none -> #none,
+    num -> match g_opt { #none -> #none, g -> ho_declared_qty(num, g) },
+  };
+  (u1, d1, qty, nk is not #none)
+}
+
+/// Extracts a recursive [HoFnUnits] descriptor from an AST `#arrow` type (bounded by `depth < 16`).
+extract_arrow_units(
+  sh: UnitWalkShared,
+  uenv: UnitCheckEnv,
+  dom_it: dom_it.StringInterner,
+  ast_ty: TypeId,
+  sem_ty: ty_node.TypeId | #none,
+  span: Span,
+  depth: int,
+) -> (UnitCheckEnv, dom_it.StringInterner, HoFnUnits | #none) {
+  if depth >= 16 { (uenv, dom_it, #none) } else {
+    match arena_ty(sh.ast, ast_ty) {
+      #arrow(arr) -> {
+        (sem_ps, sem_ret): ([ty_node.TypeId], ty_node.TypeId | #none) = match sem_ty {
+          #none -> ([], #none),
+          tid -> match ty_node.arena_get(sh.typed.arena, tid) { #fnTy(ps, rt) -> (ps, rt), _ -> ([], #none) },
+        };
+        p_st = loop i {
+          initial .ue = uenv;
+          initial .di = dom_it;
+          initial .out: [HoParamUnit] = [];
+          initial .has_u = false;
+          initial .has_n = false;
+          while i < arr.params.len;
+          ap_ty = match arr.params[i] { #outOfBounds -> -1, ap -> ap.ty };
+          sp_opt: ty_node.TypeId | #none = match sem_ps[i] { #outOfBounds -> #none, t -> t };
+          (ue1, di1, sub_ho) = extract_arrow_units(sh, ue, di, ap_ty, sp_opt, span, depth + 1);
+          (ue2, di2, hp, pu, pn) = match sub_ho {
+            #none -> {
+              (uea, dia, q, hn) = ho_grade_scalar_ty(sh, ue1, di1, ap_ty, sp_opt, #paramOrStructField, span);
+              (uea, dia, #scalar(q), q is not #none, hn)
+            },
+            inner -> (ue1, di1, #fn(inner), inner.has_units, inner.has_numeric),
+          };
+          ue' = ue2;
+          di' = di2;
+          out' = out.push(hp);
+          has_u' = has_u || pu;
+          has_n' = has_n || pn;
+        };
+        (ue3, di3, rfn) = extract_arrow_units(sh, p_st.ue, p_st.di, arr.ret, sem_ret, span, depth + 1);
+        match rfn {
+          #none -> {
+            (ue4, di4, rs, rt, rn) = extract_ret_units(sh, ue3, di3, ast_ty, arr.ret, sem_ret, span);
+            hu = p_st.has_u || rs is not #none || match rt { #none -> false, ts -> ho_tuple_has_units(ts) };
+            (
+              ue4,
+              di4,
+              HoFnUnits(
+                params: p_st.out,
+                ret_scalar: rs,
+                ret_tuple: rt,
+                ret_fn: #none,
+                has_units: hu,
+                has_numeric: p_st.has_n || rn,
+              ),
+            )
+          },
+          inner_r -> (
+            ue3,
+            di3,
+            HoFnUnits(
+              params: p_st.out,
+              ret_scalar: #none,
+              ret_tuple: #none,
+              ret_fn: inner_r,
+              has_units: p_st.has_u || inner_r.has_units,
+              has_numeric: p_st.has_n || inner_r.has_numeric,
+            ),
+          ),
+        }
+      },
+      _ -> (uenv, dom_it, #none),
+    }
+  }
+}
+
+/// Extracts scalar or tuple return units for an arrow or function return type.
+extract_ret_units(
+  sh: UnitWalkShared,
+  uenv: UnitCheckEnv,
+  dom_it: dom_it.StringInterner,
+  outer_ty: TypeId,
+  ast_ret: TypeId,
+  sem_ret: ty_node.TypeId | #none,
+  span: Span,
+) -> (
+  UnitCheckEnv,
+  dom_it.StringInterner,
+  QuantityType | #none,
+  [HoTupleElem | #none] | #none,
+  bool,
+) = match arena_ty(sh.ast, ast_ret) {
+  #tuple(a_els) -> {
+    s_els: [ty_node.TypeId] = match sem_ret {
+      #none -> [],
+      tid -> match ty_node.arena_get(sh.typed.arena, tid) { #tuple(es) -> es, _ -> [] },
+    };
+    st = loop i {
+      initial .ue = uenv;
+      initial .di = dom_it;
+      initial .els: [HoTupleElem | #none] = [];
+      initial .any_n = false;
+      while i < a_els.len;
+      ae = a_els[i] else #outOfBounds -> -1;
+      se: ty_node.TypeId | #none = match s_els[i] { #outOfBounds -> #none, t -> t };
+      (ue1, di1, q, hn) = ho_grade_scalar_ty(sh, ue, di, ae, se, #resultType, span);
+      el: HoTupleElem | #none = match q { #none -> #none, qq -> #scalar(qq) };
+      ue' = ue1;
+      di' = di1;
+      els' = els.push(el);
+      any_n' = any_n || hn;
+    };
+    (st.ue, st.di, #none, st.els, st.any_n)
+  },
+  _ -> {
+    (u0, a0) = facet_texts(sh.ast, sh.interner, ast_ret);
+    (u_txt, a_txt) = if u0 is #none && a0 is #none { facet_texts(sh.ast, sh.interner, outer_ty) } else {
+      (u0, a0)
+    };
+    nk = ho_resolve_numeric(sh, ast_ret, sem_ret);
+    (ue1, di1, g_opt) = ho_grade_texts(uenv, dom_it, u_txt, a_txt, #resultType, span);
+    qty: QuantityType | #none = match nk {
+      #none -> #none,
+      num -> match g_opt { #none -> #none, g -> ho_declared_qty(num, g) },
+    };
+    (ue1, di1, qty, #none, nk is not #none)
+  },
+};
+
+/// Collects single-name top-level and block binding initializers and queues typed arrow bindings.
+collect_all_binding_inits(sh: UnitWalkShared, st0: HoState) -> HoState {
+  st1 = loop raw {
+    initial .st = st0;
+    while raw < sh.ast.decls.len;
+    sp = arena_decl_span(sh.ast, raw) else #none -> span_synthetic();
+    st' = match arena_decl(sh.ast, raw) {
+      #bind(b) -> {
+        def_opt: DefId | #none = if b.targets.len == 1 {
+          match b.targets[0] {
+            #name(_) -> sh.resolved.decl_defs.get(raw) else #notFound -> #none,
+            _ -> #none,
+          }
+        } else { #none };
+        record_bind_init(sh, st, def_opt, b.ty, b.value, sp)
+      },
+      _ -> st,
+    };
+  }.st;
+  loop raw {
+    initial .st = st1;
+    while raw < sh.ast.stmts.len;
+    sp = arena_stmt_span(sh.ast, raw) else #none -> span_synthetic();
+    st' = match arena_stmt(sh.ast, raw) {
+      #bind(b) -> record_stmt_bind_init(sh, st, b.targets, b.ty, b.value, sp),
+      #decl(d) -> match arena_decl(sh.ast, d) {
+        #bind(b) -> {
+          dsp = arena_decl_span(sh.ast, d) else #none -> sp;
+          record_stmt_bind_init(sh, st, b.targets, b.ty, b.value, dsp)
+        },
+        _ -> st,
+      },
+      _ -> st,
+    };
+  }.st
+}
+
+/// Records a single-name statement binding initializer into [HoState].
+local record_stmt_bind_init(
+  sh: UnitWalkShared,
+  st: HoState,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+  span: Span,
+) -> HoState = if targets.len != 1 { st } else {
+  def_opt: DefId | #none = match targets[0] {
+    #name(sym) -> sh.binders.get((sym.raw, span.file.raw, span.start.raw, span.end.raw))
+      else #notFound -> #none,
+    _ -> #none,
+  };
+  record_bind_init(sh, st, def_opt, ty, value, span)
+};
+
+/// Records binding initializer [value] and optional arrow expectation for [def_opt].
+local record_bind_init(
+  sh: UnitWalkShared,
+  st0: HoState,
+  def_opt: DefId | #none,
+  ty: TypeId | #none,
+  value: ExprId,
+  span: Span,
+) -> HoState = match def_opt {
+  #none -> st0,
+  def -> {
+    (u_txt, a_txt) = facet_texts(sh.ast, sh.interner, ty);
+    st1 = if a_txt is #none {
+      st0 with { local_inits = st0.local_inits.set(def.raw, (value, u_txt, span)) }
+    } else { st0 };
+    match ty {
+      #none -> st1,
+      ast_ty -> {
+        sem_ty: ty_node.TypeId | #none = sh.typed.def_types.get(def.raw) else #notFound -> #none;
+        (ue1, di1, ho_opt) = extract_arrow_units(sh, st1.uenv, st1.dom_it, ast_ty, sem_ty, span, 0);
+        st2 = st1 with { uenv = ue1, dom_it = di1 };
+        match ho_opt {
+          #none -> st2,
+          ho -> if ho.has_units || ho.has_numeric {
+            st2 with {
+              ho_fn_defs = st2.ho_fn_defs.set(def.raw, ho),
+              ho_sites = st2.ho_sites.push((value, ho)),
+            }
+          } else { st2 },
+        }
+      },
+    }
+  },
+};
+
+/// Pushes branch/tail children of join expressions (`@annot`, `block`, `if`, `match`, `else`) onto [stk].
+ho_push_join_kids(expr: Expr, stk: [ExprId]) -> ([ExprId], bool) = match expr {
+  #annotated(a) -> (stk.push(a.expr), true),
+  #block(b) -> match b.tail { #none -> (stk, true), t -> (stk.push(t), true) },
+  #if(ife) -> {
+    s1 = match ife.else_branch { #none -> stk, eb -> stk.push(eb) };
+    (s1.push(ife.then_branch), true)
+  },
+  #match(m) -> (
+    loop i {
+      initial .s = stk;
+      while i < m.arms.len;
+      idx = m.arms.len - 1 - i;
+      s' = match m.arms[idx] { #outOfBounds -> s, arm -> s.push(arm.body) };
+    }.s,
+    true,
+  ),
+  #else(ee) -> (
+    loop i {
+      initial .s = stk;
+      while i < ee.arms.len;
+      idx = ee.arms.len - 1 - i;
+      s' = match ee.arms[idx] { #outOfBounds -> s, arm -> s.push(arm.body) };
+    }.s.push(ee.expr),
+    true,
+  ),
+  _ -> (stk, false),
+};
+
+/// Resolves higher-order callee slots for definition [def_raw] from `ho_callees` or `ho_fn_defs`.
+ho_callee_slots_for_def(st: HoState, def_raw: int) -> HoCalleeSlots | #none = match st.ho_callees.get(
+  def_raw,
+) {
+  #notFound -> match st.ho_fn_defs.get(def_raw) {
+    #notFound -> #none,
+    ho -> {
+      fs = loop i {
+        initial .acc: [(int, HoFnUnits)] = [];
+        while i < ho.params.len;
+        acc' = match ho.params[i] else #outOfBounds -> #scalar(#none) {
+          #fn(inner) -> if inner.has_units || inner.has_numeric then acc.push((i, inner)) else acc,
+          _ -> acc,
+        };
+      }.acc;
+      if fs.len == 0 { #none } else {
+        ps = loop i {
+          initial .acc: [Param] = [];
+          while i < ho.params.len;
+          acc' = acc.push(Param(name: ho_dummy_sym(), ty: #none, default: #none, span: span_synthetic()));
+        }.acc;
+        HoCalleeSlots(params: ps, is_method: false, fn_slots: fs)
+      }
+    },
+  },
+  sl -> sl,
+};
+
+/// Builds an unannotated [HoFnUnits] fallback for a function [def_raw] without declared unit annotations.
+ho_unannotated_fn(sh: UnitWalkShared, def_raw: int) -> HoFnUnits | #none = match sh.typed.def_types.get(
+  def_raw,
+) {
+  #notFound -> #none,
+  tid -> match ty_node.arena_get(sh.typed.arena, tid) {
+    #fnTy(ps, rt) -> {
+      hps = loop i {
+        initial .acc: [HoParamUnit] = [];
+        while i < ps.len;
+        acc' = acc.push(#scalar(#none));
+      }.acc;
+      rtup: [HoTupleElem | #none] | #none = match ty_node.arena_get(sh.typed.arena, rt) {
+        #tuple(es) -> loop i {
+          initial .acc: [HoTupleElem | #none] = [];
+          while i < es.len;
+          acc' = acc.push(#none);
+        }.acc,
+        _ -> #none,
+      };
+      HoFnUnits(
+        params: hps,
+        ret_scalar: #none,
+        ret_tuple: rtup,
+        ret_fn: #none,
+        has_units: false,
+        has_numeric: true,
+      )
+    },
+    _ -> #none,
+  },
+};

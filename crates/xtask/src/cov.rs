@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 
-use crate::RootManifest;
 use crate::cov_json::{FileCoverage, MetricCounts, extract_json_executable, parse_llvm_cov_export};
+use crate::cov_standalone::{cov_cargo_invocations, coverage_crate_dirs, standalone_crate_dirs};
 
 /// Exact unrounded `95.0%` threshold ratio (`19 / 20`).
 pub(crate) const MIN_COV_NUM: u64 = 19;
@@ -153,39 +153,38 @@ pub(crate) fn source_has_prod_fn(source: &str) -> bool {
     false
 }
 
-/// Discovers all expected in-scope production `.rs` files across workspace members.
+/// Discovers all expected in-scope production `.rs` files across workspace
+/// members and standalone in-repo crates (see `cov_standalone`).
 pub(crate) fn discover_expected_prod_files(root: &Path) -> Result<Vec<PathBuf>> {
-    let root_toml = std::fs::read_to_string(root.join("Cargo.toml"))
-        .context("failed to read root Cargo.toml")?;
-    let manifest: RootManifest =
-        toml::from_str(&root_toml).context("failed to parse root Cargo.toml")?;
-
     let mut files = Vec::new();
-    for member in &manifest.workspace.members {
-        let src_dir = root.join(member).join("src");
-        if !src_dir.is_dir() {
-            continue;
-        }
-        let mut stack = vec![src_dir];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).context("failed to read crate src directory")? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs") && !is_test_only_source(&path)
-                {
-                    let text = std::fs::read_to_string(&path)
-                        .context("failed to read crate source file")?;
-                    if source_has_prod_fn(&text) {
-                        files.push(normalize_rel_path(root, &path));
-                    }
-                }
-            }
+    for crate_dir in coverage_crate_dirs(root)? {
+        let src_dir = root.join(crate_dir).join("src");
+        if src_dir.is_dir() {
+            collect_src_prod_files(root, src_dir, &mut files)?;
         }
     }
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+fn collect_src_prod_files(root: &Path, src_dir: PathBuf, files: &mut Vec<PathBuf>) -> Result<()> {
+    let mut stack = vec![src_dir];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).context("failed to read crate src directory")? {
+            let path = entry?.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") && !is_test_only_source(&path) {
+                let text =
+                    std::fs::read_to_string(&path).context("failed to read crate source file")?;
+                if source_has_prod_fn(&text) {
+                    files.push(normalize_rel_path(root, &path));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn normalize_rel_path(root: &Path, path: &Path) -> PathBuf {
@@ -321,51 +320,27 @@ fn clear_profraw_dir(prof_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Builds every instrumented workspace and standalone-crate test binary plus the
+/// workspace CLI binaries, returning the deduplicated executables in order.
 fn build_cov_binaries(
     root: &Path,
-    target_s: &str,
-    prof_pattern_s: &str,
+    standalone: &[PathBuf],
+    envs: &[(&str, &str)],
     exec: &dyn CovExecutor,
 ) -> Result<Vec<PathBuf>> {
-    let envs = [
-        ("CARGO_TARGET_DIR", target_s),
-        ("RUSTFLAGS", COV_RUSTFLAGS),
-        ("LLVM_PROFILE_FILE", prof_pattern_s),
-    ];
-    let cargo = Path::new("cargo");
-    let test_args: Vec<String> = [
-        "test",
-        "--workspace",
-        "--all-targets",
-        "--all-features",
-        "--no-run",
-        "--message-format=json",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    let bin_args: Vec<String> = [
-        "build",
-        "--workspace",
-        "--bins",
-        "--all-features",
-        "--message-format=json",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-
-    let test_out = exec
-        .run_output(root, cargo, &test_args, &envs)
-        .context("failed to build instrumented coverage test binaries")?;
-    let bin_out = exec
-        .run_output(root, cargo, &bin_args, &envs)
-        .context("failed to build instrumented workspace CLI binaries")?;
-
     let mut seen = BTreeSet::new();
     let mut binaries = Vec::new();
-    collect_executables_from_json(&test_out, &mut seen, &mut binaries);
-    collect_executables_from_json(&bin_out, &mut seen, &mut binaries);
+    for args in cov_cargo_invocations(root, standalone, true) {
+        let out = exec
+            .run_output(root, Path::new("cargo"), &args, envs)
+            .with_context(|| {
+                format!(
+                    "failed to build instrumented coverage binaries (`cargo {}`)",
+                    args.join(" ")
+                )
+            })?;
+        collect_executables_from_json(&out, &mut seen, &mut binaries);
+    }
     if binaries.is_empty() {
         bail!("no test or CLI binaries discovered for coverage run");
     }
@@ -394,6 +369,7 @@ pub(crate) fn run_cov_with(
     tools: &CovTools,
     exec: &dyn CovExecutor,
 ) -> Result<CovSummary> {
+    let standalone = standalone_crate_dirs(root)?;
     let target_dir = root.join("build/cov/target");
     let nonce = COV_RUN_NONCE.fetch_add(1, Ordering::Relaxed);
     let run_dir = target_dir.join(format!("profraw-xtask-{}-{nonce}", std::process::id()));
@@ -406,24 +382,18 @@ pub(crate) fn run_cov_with(
         .join("zed-%p-%m.profraw")
         .to_string_lossy()
         .into_owned();
-    let binaries = build_cov_binaries(root, &target_s, &prof_pattern_s, exec)?;
+    let envs = [
+        ("CARGO_TARGET_DIR", target_s.as_str()),
+        ("RUSTFLAGS", COV_RUSTFLAGS),
+        ("LLVM_PROFILE_FILE", prof_pattern_s.as_str()),
+    ];
+    let binaries = build_cov_binaries(root, &standalone, &envs, exec)?;
     // Discard any build-script or proc-macro `.profraw` files before running tests.
     clear_profraw_dir(&prof_dir)?;
 
-    let run_args: Vec<String> = ["test", "--workspace", "--all-targets", "--all-features"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    exec.run_status(
-        root,
-        Path::new("cargo"),
-        &run_args,
-        &[
-            ("CARGO_TARGET_DIR", &target_s),
-            ("RUSTFLAGS", COV_RUSTFLAGS),
-            ("LLVM_PROFILE_FILE", &prof_pattern_s),
-        ],
-    )?;
+    for run_args in cov_cargo_invocations(root, &standalone, false) {
+        exec.run_status(root, Path::new("cargo"), &run_args, &envs)?;
+    }
 
     let mut merge_args = vec!["merge".to_owned(), "-sparse".to_owned()];
     let mut raw_count = 0usize;

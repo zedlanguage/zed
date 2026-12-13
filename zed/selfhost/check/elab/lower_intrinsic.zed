@@ -3,7 +3,9 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_intrinsic.rs
 
-import intern.interner.{StringInterner, interner_resolve, sym_id};
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve, sym_id};
+
+import resolve.model.{DefId};
 
 import span.types.{Span, span_synthetic};
 
@@ -19,11 +21,21 @@ import zir.builder.{ModuleBuilder, builder_record_cryptosafe, builder_record_int
 
 import zir.intrinsics.{IntrinsicId, intrinsic_from_canonical};
 
-import zir.ir_ids.{FuncId};
+import zir.ir_ids.{FuncId, RegionId};
 
 import check.elab.{ElabError, unwrap_annotated};
 
-import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs};
+import check.elab.block_elab.stdio_push.{ensure_zir_port_state, mask_to_port_syms, scan_block_stdio_stmts};
+
+import check.elab.block_plan.{BranchSpec, block_stmt_slice_resolve};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import check.elab.lower_ports.{is_port_prelude_name, port_prelude_domain};
+
+import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs, resolved_expr_res};
+
+import check.s4_core.typed_unit.{typed_selected_call};
 
 import check.s4_core.util.{unescape_string_lit};
 
@@ -259,3 +271,118 @@ classify_target_has_intrinsic_call(
   },
   _ -> #notQuery,
 };
+
+/// Returns `true` when [root] contains a Phase-2 port prelude call or a direct call to a port-threaded
+/// helper.
+expr_contains_port_or_helper(ctx: ZirLowerer, root: ExprId) -> bool = loop {
+  initial stack: [ExprId] = [root];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  (rest, eid) = stack.pop() else #empty -> ([], -1);
+  hit = match arena_expr(ctx.ast, eid) {
+    #call(c) -> {
+      is_b = match arena_expr(ctx.ast, c.callee) {
+        #name(sym) -> is_port_prelude_name(interner_resolve(ctx.interner, sym) else #none -> ""),
+        _ -> false,
+      };
+      is_b || resolve_helper_ports(ctx, eid, c.callee).len > 0
+    },
+    #methodCall(_) -> resolve_helper_ports(ctx, eid, eid).len > 0,
+    _ -> false,
+  };
+  found' = hit;
+  stack' = if hit then [] else push_expr_children(ctx.ast, eid, rest);
+}.found;
+
+/// Returns the threaded port-domain symbols for a direct helper call, if any.
+local resolve_helper_ports(ctx: ZirLowerer, call_eid: ExprId, callee_eid: ExprId) -> [SymId] {
+  d_opt: DefId | #none = match typed_selected_call(ctx.typed, call_eid) {
+    #none -> match resolved_expr_res(ctx.resolved, callee_eid) { #resSingle(d) -> d, _ -> #none },
+    d -> d,
+  };
+  match d_opt { #none -> [], d -> ctx.def_port_syms.get(d.raw) else #notFound -> [] }
+}
+
+/// Ensures [parent] holds an active `State(port)` token for every port domain touched inside either branch.
+seed_if_branch_ports(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  then_br: BranchSpec,
+  else_br: BranchSpec,
+  span: Span,
+) -> ZirLowerer {
+  roots = collect_branch_roots(ctx.ast, else_br, collect_branch_roots(ctx.ast, then_br, []));
+  ports = collect_roots_ports(ctx, roots);
+  loop i {
+    initial .c = ctx;
+    while i < ports.len;
+    p = ports[i] else #outOfBounds -> SymId(raw: 0);
+    (c1, _) = ensure_zir_port_state(c, parent, p, span);
+    c' = c1;
+  }.c
+}
+
+/// Appends top-level expression roots from branch [br] into [out].
+local collect_branch_roots(ast: AstArena, br: BranchSpec, out: [ExprId]) -> [ExprId] = match br {
+  #expr(e) -> out.push(e),
+  #unit -> out,
+  #seq(seq) -> {
+    o0 = match seq.prefix_discard { #none -> out, pd -> out.push(pd) };
+    o1 = match seq.tail { #none -> o0, t -> o0.push(t) };
+    sids = block_stmt_slice_resolve(ast, seq.stmts);
+    loop i {
+      initial .acc = o1;
+      while i < sids.len;
+      sid = sids[i] else #outOfBounds -> -1;
+      acc' = push_stmt_body_exprs(ast, sid, acc);
+    }.acc
+  },
+};
+
+/// Collects ordered port-domain symbols touched directly or via helper calls inside [roots].
+local collect_roots_ports(ctx: ZirLowerer, roots: [ExprId]) -> [SymId] {
+  st = loop {
+    initial stack = roots;
+    initial .seen: Set(int) = Set();
+    while stack.len > 0;
+    (rest, eid) = stack.pop() else #empty -> ([], -1);
+    match arena_expr(ctx.ast, eid) {
+      #lambda(_) -> {
+        stack' = rest;
+      },
+      #call(c) -> {
+        s1 = match arena_expr(ctx.ast, c.callee) {
+          #name(sym) -> match port_prelude_domain(interner_resolve(ctx.interner, sym) else #none -> "") {
+            #none -> seen,
+            dom -> match interner_get(ctx.interner, dom) { #none -> seen, ps -> seen.insert(ps.raw) },
+          },
+          _ -> seen,
+        };
+        hps = resolve_helper_ports(ctx, eid, c.callee);
+        seen' = insert_syms(s1, hps);
+        stack' = push_expr_children(ctx.ast, eid, rest);
+      },
+      #methodCall(_) -> {
+        seen' = insert_syms(seen, resolve_helper_ports(ctx, eid, eid));
+        stack' = push_expr_children(ctx.ast, eid, rest);
+      },
+      #block(b) -> {
+        (s1, _, next_s) = scan_block_stdio_stmts(ctx.ast, ctx.interner, b.stmts, b.tail, seen, [], rest);
+        seen' = s1;
+        stack' = next_s;
+      },
+      _ -> {
+        stack' = push_expr_children(ctx.ast, eid, rest);
+      },
+    };
+  };
+  mask_to_port_syms(ctx.interner, st.seen)
+}
+
+/// Inserts each raw symbol id from [syms] into [seen].
+local insert_syms(seen: Set(int), syms: [SymId]) -> Set(int) = loop i {
+  initial .s = seen;
+  while i < syms.len;
+  sym = syms[i] else #outOfBounds -> SymId(raw: -1);
+  s' = s.insert(sym.raw);
+}.s;

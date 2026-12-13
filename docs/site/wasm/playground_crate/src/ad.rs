@@ -1,5 +1,7 @@
 //! Symbolic and first/higher-order AD lowering for in-browser playground execution.
 
+use std::error::Error;
+
 use zed_intern::{Interner, SymId};
 use zed_opt::ad_opt::{HvpConfig, hvp_function};
 use zed_opt::symbolic::{
@@ -13,6 +15,8 @@ use zed_zir::{
     extract_func_subgraph, gradient_function, jvp_function, plan_module_rc,
     splice_func_no_compact_seeded, validate_module, verify_rc_balance, vjp_function,
 };
+
+type AdRes = Result<(), Box<dyn Error>>;
 
 #[derive(Clone, Copy)]
 enum SymKind {
@@ -35,6 +39,10 @@ enum FirstOrderKind {
 }
 
 pub fn lower_staged_ad(staged: &mut StagedUnit, interner: &Interner) -> Result<(), String> {
+    lower_staged_ad_inner(staged, interner).map_err(|e| e.to_string())
+}
+
+fn lower_staged_ad_inner(staged: &mut StagedUnit, interner: &Interner) -> AdRes {
     let Some(elab) = staged.elaborated.as_mut() else {
         return Ok(());
     };
@@ -42,13 +50,12 @@ pub fn lower_staged_ad(staged: &mut StagedUnit, interner: &Interner) -> Result<(
         return Ok(());
     }
     lower_pending(&mut elab.module, interner)?;
-    validate_module(&elab.module).map_err(|e| format!("{e}"))?;
-    let rc_plan = plan_module_rc(&elab.module).map_err(|e| format!("{e}"))?;
+    validate_module(&elab.module)?;
+    let rc_plan = plan_module_rc(&elab.module)?;
     apply_alias_facts(&mut elab.module, &rc_plan);
-    verify_rc_balance(&elab.module, &rc_plan).map_err(|e| format!("{e}"))?;
+    verify_rc_balance(&elab.module, &rc_plan)?;
     elab.rc_plan = rc_plan;
-    elab.kernel = zed_check::elab::zir_module_to_kernel_oracle(&elab.module, interner)
-        .map_err(|e| format!("{e}"))?;
+    elab.kernel = zed_check::elab::zir_module_to_kernel_oracle(&elab.module, interner)?;
     Ok(())
 }
 
@@ -82,12 +89,11 @@ fn math_roots(cat: &JvpMathCatalog) -> Vec<FuncId> {
     .collect()
 }
 
-fn lower_pending(module: &mut ZirModule, interner: &Interner) -> Result<(), String> {
+fn lower_pending(module: &mut ZirModule, interner: &Interner) -> AdRes {
     let math_full = JvpMathCatalog::from_module(module, interner);
     let roots = math_roots(&math_full);
     let mut helper_sym = ad_helper_sym_seed(module);
     let count = module.ad_sites.len();
-    let mut spliced = false;
     for idx in 0..count {
         let site = module.ad_sites[idx].clone();
         if site.lowered {
@@ -96,47 +102,21 @@ fn lower_pending(module: &mut ZirModule, interner: &Interner) -> Result<(), Stri
         if let Some(sk) = sym_kind(site.kind) {
             lower_sym(module, site, sk, &math_full, &mut helper_sym)?;
         } else {
-            match site.kind {
-                ZirAdKind::Hvp => lower_hvp(module, site, &roots, interner, &mut helper_sym)?,
-                ZirAdKind::Jvp => {
-                    lower_first_order(
-                        module,
-                        site,
-                        FirstOrderKind::Jvp,
-                        &roots,
-                        interner,
-                        &mut helper_sym,
-                    )?;
+            let fo = match site.kind {
+                ZirAdKind::Hvp => {
+                    lower_hvp(module, site, &roots, interner, &mut helper_sym)?;
+                    module.ad_sites[idx].lowered = true;
+                    continue;
                 }
-                ZirAdKind::Vjp => {
-                    lower_first_order(
-                        module,
-                        site,
-                        FirstOrderKind::Vjp,
-                        &roots,
-                        interner,
-                        &mut helper_sym,
-                    )?;
-                }
-                ZirAdKind::Grad => {
-                    lower_first_order(
-                        module,
-                        site,
-                        FirstOrderKind::Grad,
-                        &roots,
-                        interner,
-                        &mut helper_sym,
-                    )?;
-                }
-                _ => {}
-            }
+                ZirAdKind::Jvp => FirstOrderKind::Jvp,
+                ZirAdKind::Vjp => FirstOrderKind::Vjp,
+                _ => FirstOrderKind::Grad,
+            };
+            lower_first_order(module, site, fo, &roots, interner, &mut helper_sym)?;
         }
-        spliced = true;
         module.ad_sites[idx].lowered = true;
     }
-    if spliced {
-        compact_module_funcs(module).map_err(|e| format!("{e}"))?;
-    }
+    compact_module_funcs(module)?;
     Ok(())
 }
 
@@ -146,15 +126,14 @@ fn lower_sym(
     kind: SymKind,
     math: &JvpMathCatalog,
     helper_sym: &mut u32,
-) -> Result<(), String> {
+) -> AdRes {
     let fdef = module
         .funcs
         .get(site.primal_func)
         .copied()
-        .ok_or_else(|| "symbolic AD primal out of bounds".to_owned())?;
+        .ok_or("symbolic AD primal out of bounds")?;
     let mut arena = SymArena::new();
-    let mut bundle = from_zir_region_with_math(module, fdef.body, &mut arena, math)
-        .map_err(|e| format!("{e}"))?;
+    let mut bundle = from_zir_region_with_math(module, fdef.body, &mut arena, math)?;
     let laws = if site.use_reals {
         AlgebraLaws::Reals
     } else {
@@ -164,58 +143,39 @@ fn lower_sym(
     let root = match kind {
         SymKind::Diff => {
             let axis = u32::try_from(site.axis).unwrap_or(0);
-            derivative(&mut arena, bundle.expr, axis, laws, b)
-                .map(|d| {
-                    if !arena.contains_float(d.expr) || laws == AlgebraLaws::Reals {
-                        simplify(&mut arena, d.expr, &bundle.assumptions, laws, b)
-                            .map_or(d.expr, |s| s.expr)
-                    } else {
-                        d.expr
-                    }
-                })
-                .map_err(|e| format!("{e}"))?
+            let d = derivative(&mut arena, bundle.expr, axis, laws, b)?;
+            if !arena.contains_float(d.expr) || laws == AlgebraLaws::Reals {
+                simplify(&mut arena, d.expr, &bundle.assumptions, laws, b)
+                    .map_or(d.expr, |s| s.expr)
+            } else {
+                d.expr
+            }
         }
-        SymKind::Simplify => simplify(&mut arena, bundle.expr, &bundle.assumptions, laws, b)
-            .map(|r| r.expr)
-            .map_err(|e| format!("{e}"))?,
-        SymKind::Expand => expand(&mut arena, bundle.expr, laws, b)
-            .map(|r| r.1.expr)
-            .map_err(|e| format!("{e}"))?,
+        SymKind::Simplify => simplify(&mut arena, bundle.expr, &bundle.assumptions, laws, b)?.expr,
+        SymKind::Expand => expand(&mut arena, bundle.expr, laws, b)?.1.expr,
         SymKind::Integral => {
             let cidx = u32::try_from(bundle.assumptions.specs().len()).unwrap_or(1);
-            let r = integral(&mut arena, bundle.expr, 0, cidx, &bundle.assumptions, b)
-                .map_err(|e| format!("{e}"))?;
+            let r = integral(&mut arena, bundle.expr, 0, cidx, &bundle.assumptions, b)?;
             bundle
                 .assumptions
                 .push(BinderSpec::new(bundle.result_carrier));
             r.expr
         }
-        SymKind::Nnf => nnf(&mut arena, bundle.expr, b)
-            .map(|r| r.expr)
-            .map_err(|e| format!("{e}"))?,
-        SymKind::Anf => anf(&mut arena, bundle.expr, &bundle.assumptions, b)
-            .map(|r| r.expr)
-            .map_err(|e| format!("{e}"))?,
-        SymKind::Dnf => dnf(&mut arena, bundle.expr, &bundle.assumptions, b)
-            .map(|r| r.expr)
-            .map_err(|e| format!("{e}"))?,
-        SymKind::Cnf => cnf(&mut arena, bundle.expr, &bundle.assumptions, b)
-            .map(|r| r.expr)
-            .map_err(|e| format!("{e}"))?,
-        SymKind::Collect => collect(&mut arena, bundle.expr, &bundle.assumptions, b)
-            .map(|r| r.expr)
-            .map_err(|e| format!("{e}"))?,
+        SymKind::Nnf => nnf(&mut arena, bundle.expr, b)?.expr,
+        SymKind::Anf => anf(&mut arena, bundle.expr, &bundle.assumptions, b)?.expr,
+        SymKind::Dnf => dnf(&mut arena, bundle.expr, &bundle.assumptions, b)?.expr,
+        SymKind::Cnf => cnf(&mut arena, bundle.expr, &bundle.assumptions, b)?.expr,
+        SymKind::Collect => collect(&mut arena, bundle.expr, &bundle.assumptions, b)?.expr,
     };
     let dst = module
         .funcs
         .get(site.func)
         .copied()
-        .ok_or_else(|| "symbolic AD target out of bounds".to_owned())?;
+        .ok_or("symbolic AD target out of bounds")?;
     let (sym_mod, ext) =
-        to_zir_region_with_math(&arena, root, &bundle.assumptions, dst.name, dst.span, math)
-            .map_err(|e| format!("{e}"))?;
-    splice_func_no_compact_seeded(module, site.func, &sym_mod, FuncId(0), &ext, helper_sym)
-        .map_err(|e| format!("{e}"))
+        to_zir_region_with_math(&arena, root, &bundle.assumptions, dst.name, dst.span, math)?;
+    splice_func_no_compact_seeded(module, site.func, &sym_mod, FuncId(0), &ext, helper_sym)?;
+    Ok(())
 }
 
 fn lower_hvp(
@@ -224,9 +184,8 @@ fn lower_hvp(
     roots: &[FuncId],
     interner: &Interner,
     helper_sym: &mut u32,
-) -> Result<(), String> {
-    let (sub_mod, sub_root) =
-        extract_func_subgraph(module, site.primal_func, roots).map_err(|e| format!("{e}"))?;
+) -> AdRes {
+    let (sub_mod, sub_root) = extract_func_subgraph(module, site.primal_func, roots)?;
     let math = JvpMathCatalog::from_module(&sub_mod, interner);
     let nd = interner.get("notDifferentiable").unwrap_or(SymId(0));
     let mut cfg = if site.use_reals {
@@ -240,7 +199,7 @@ fn lower_hvp(
     if site.kinks_zero {
         cfg.vjp.kink_policy = JvpKinkPolicy::ZeroSubgradient;
     }
-    let res = hvp_function(&sub_mod, sub_root, &cfg).map_err(|e| format!("{e}"))?;
+    let res = hvp_function(&sub_mod, sub_root, &cfg)?;
     splice_func_no_compact_seeded(
         module,
         site.func,
@@ -248,8 +207,8 @@ fn lower_hvp(
         res.hvp_func,
         &[],
         helper_sym,
-    )
-    .map_err(|e| format!("{e}"))
+    )?;
+    Ok(())
 }
 
 fn lower_first_order(
@@ -259,9 +218,8 @@ fn lower_first_order(
     roots: &[FuncId],
     interner: &Interner,
     helper_sym: &mut u32,
-) -> Result<(), String> {
-    let (sub_mod, sub_root) =
-        extract_func_subgraph(module, site.primal_func, roots).map_err(|e| format!("{e}"))?;
+) -> AdRes {
+    let (sub_mod, sub_root) = extract_func_subgraph(module, site.primal_func, roots)?;
     let math = JvpMathCatalog::from_module(&sub_mod, interner);
     let mode = if site.use_reals {
         JvpMode::Reals
@@ -284,11 +242,9 @@ fn lower_first_order(
                     kink_policy: kink,
                     math,
                 },
-            )
-            .map_err(|e| format!("{e}"))?;
+            )?;
             let root = res.jvp_func_of(sub_root).unwrap_or(FuncId(0));
-            splice_func_no_compact_seeded(module, site.func, &res.module, root, &[], helper_sym)
-                .map_err(|e| format!("{e}"))
+            splice_func_no_compact_seeded(module, site.func, &res.module, root, &[], helper_sym)?;
         }
         FirstOrderKind::Vjp | FirstOrderKind::Grad => {
             let cfg = VjpConfig {
@@ -299,14 +255,13 @@ fn lower_first_order(
                 tape_budget_bytes: 64 * 1024,
             };
             let res = if matches!(kind, FirstOrderKind::Grad) {
-                gradient_function(&sub_mod, sub_root, &cfg)
+                gradient_function(&sub_mod, sub_root, &cfg)?
             } else {
-                vjp_function(&sub_mod, sub_root, &cfg)
-            }
-            .map_err(|e| format!("{e}"))?;
+                vjp_function(&sub_mod, sub_root, &cfg)?
+            };
             let root = res.vjp_func_of(sub_root).unwrap_or(FuncId(0));
-            splice_func_no_compact_seeded(module, site.func, &res.module, root, &[], helper_sym)
-                .map_err(|e| format!("{e}"))
+            splice_func_no_compact_seeded(module, site.func, &res.module, root, &[], helper_sym)?;
         }
     }
+    Ok(())
 }

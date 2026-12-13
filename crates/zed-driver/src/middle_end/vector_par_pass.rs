@@ -323,12 +323,23 @@ pub(crate) fn run_vector_par_passes(
 /// `report` while enforcing `@cryptosafe` DOIT / `ct_dit_active` isolation.
 pub(crate) fn run_tier_vector_plan_only(
     module: &ZirModule,
+    interner: &Interner,
     report: &mut MiddleEndReport,
 ) -> Result<(), DriverError> {
-    let is_cryptosafe = !module.cryptosafe_funcs.is_empty();
-    let elem = helpers::detect_simd_elem_kind(module, is_cryptosafe);
-    let plans = plan_multi_tier_vectorization(module, None, elem, is_cryptosafe).map_err(rt_err)?;
-    let (vectorized_loops, intrinsic_vec_rewrites) = helpers::summarize_tier_plans(module, &plans);
+    let mut work_mod;
+    let (plan_mod, cert) = if needs_trace_order_cert(module) {
+        work_mod = module.clone();
+        let c = crate::ddg_emit::emit_module_ddg_ranks(&mut work_mod, interner)?;
+        (&work_mod, Some(c))
+    } else {
+        (module, None)
+    };
+    let is_cryptosafe = !plan_mod.cryptosafe_funcs.is_empty();
+    let elem = helpers::detect_simd_elem_kind(plan_mod, is_cryptosafe);
+    let plans = plan_multi_tier_vectorization(plan_mod, cert.as_ref(), elem, is_cryptosafe)
+        .map_err(rt_err)?;
+    let (vectorized_loops, intrinsic_vec_rewrites) =
+        helpers::summarize_tier_plans(plan_mod, &plans);
     report.tier_vector_plans = plans.len();
     report.vectorized_loops = vectorized_loops;
     report.intrinsic_vec_rewrites = intrinsic_vec_rewrites;

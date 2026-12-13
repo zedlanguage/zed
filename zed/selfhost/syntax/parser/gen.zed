@@ -30,9 +30,11 @@ import syntax.parser.core_cursor.{
   bump,
   current,
   eat,
+  enter_depth,
   error_unexpected,
   expect,
   expect_ident,
+  leave_depth,
   peek,
   prev_span,
   push_error,
@@ -57,28 +59,35 @@ import syntax.parser.gen_index.{expect_semi_or_sync};
 /// ## Returns
 /// The parser and the `#loop` expression.
 parse_loop_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
-  (p1, start_tok) = bump(p);
-  err_before = p1.errors.len;
-  (p2, step_var) = match peek(p1) {
-    #ident(sym) -> {
-      (q, _tok) = bump(p1);
-      (q, sym)
-    },
-    _ -> (p1, #none),
-  };
-  p3 = if at(p2, #lBrace) then p2 else loop_missing_brace(p2, err_before, step_var);
-  // The body is parsed inside a fresh loop frame unless recovery failed.
-  (p4, body) = if !at(p3, #lBrace) && p3.errors.len > err_before {
-    (a, id) = arena_alloc_expr(p3.arena, #error, current(p3).span);
-    (p3 with { arena = a }, id)
+  (p0, entered) = enter_depth(p);
+  if !entered {
+    (a, id) = arena_alloc_expr(p0.arena, #error, current(p0).span);
+    (p0 with { arena = a }, id)
   } else {
-    parse_body_block = h.expr.parse_body_block;
-    (q, b) = parse_body_block(push_loop_frame(p3), h, true);
-    (pop_and_finalize_loop_frame(q), b)
-  };
-  span = start_tok.span.merge(prev_span(p4));
-  (a, id) = arena_alloc_expr(p4.arena, #loop(ExprLoop(step_var:, body:)), span);
-  (p4 with { arena = a }, id)
+    (p1, start_tok) = bump(p0);
+    err_before = p1.errors.len;
+    (p2, step_var) = match peek(p1) {
+      #ident(sym) -> {
+        (q, _tok) = bump(p1);
+        (q, sym)
+      },
+      _ -> (p1, #none),
+    };
+    p3 = if at(p2, #lBrace) then p2 else loop_missing_brace(p2, err_before, step_var);
+    // The body is parsed inside a fresh loop frame unless recovery failed.
+    (p4, body) = if !at(p3, #lBrace) && p3.errors.len > err_before {
+      (a, id) = arena_alloc_expr(p3.arena, #error, current(p3).span);
+      (p3 with { arena = a }, id)
+    } else {
+      parse_body_block = h.expr.parse_body_block;
+      (q, b) = parse_body_block(push_loop_frame(p3), h, true);
+      (pop_and_finalize_loop_frame(q), b)
+    };
+    p5 = leave_depth(p4);
+    span = start_tok.span.merge(prev_span(p5));
+    (a, id) = arena_alloc_expr(p5.arena, #loop(ExprLoop(step_var:, body:)), span);
+    (p5 with { arena = a }, id)
+  }
 }
 
 /// Reports a missing `{` after `loop` and resynchronizes to the next block start.

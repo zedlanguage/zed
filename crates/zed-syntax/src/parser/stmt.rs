@@ -13,11 +13,24 @@ impl Parser<'_> {
     /// without a trailing `;` (`design/02-02 §2.3`).
     pub(crate) fn parse_block_item(&mut self, allow_omit_semi: bool) -> BlockItem {
         let start = self.current().span;
-        if let Some(stmt) = self.try_parse_leading_stmt(start, allow_omit_semi) {
-            return BlockItem::Stmt(stmt);
-        }
         if matches!(self.peek(), TokenKind::Annot(_)) {
             return self.parse_annotated_block_item(start);
+        }
+        if let Some(stmt) = self.try_parse_non_expr_block_stmt(start, allow_omit_semi) {
+            return BlockItem::Stmt(stmt);
+        }
+        let expr = self.parse_expr();
+        self.finish_expr_block_item(start, expr)
+    }
+
+    #[inline(never)]
+    fn try_parse_non_expr_block_stmt(
+        &mut self,
+        start: zed_span::Span,
+        allow_omit_semi: bool,
+    ) -> Option<crate::ast::StmtId> {
+        if let Some(stmt) = self.try_parse_leading_stmt(start, allow_omit_semi) {
+            return Some(stmt);
         }
         if matches!(
             self.peek(),
@@ -35,23 +48,23 @@ impl Parser<'_> {
         {
             let decl = self.parse_decl();
             let span = self.arena.decl_span(decl).unwrap_or(start);
-            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(decl), span));
+            return Some(self.arena.alloc_stmt(Stmt::Decl(decl), span));
         }
         if let Some(stmt) = self.try_parse_dot_block_stmt(start, allow_omit_semi) {
-            return BlockItem::Stmt(stmt);
+            return Some(stmt);
         }
         if self.looks_like_indexed_def_at(self.pos) {
-            return BlockItem::Stmt(self.parse_indexed_def_stmt(start));
+            return Some(self.parse_indexed_def_stmt(start));
         }
         if self.looks_like_push() {
             let (target, value) = self.parse_push_parts(false);
             let span = start.merge(self.prev_span());
-            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Push { target, value }, span));
+            return Some(self.arena.alloc_stmt(Stmt::Push { target, value }, span));
         }
         if self.looks_like_binding() {
             let (targets, ty, value) = self.parse_binding_parts(false, allow_omit_semi);
             let span = start.merge(self.prev_span());
-            return BlockItem::Stmt(self.arena.alloc_stmt(
+            return Some(self.arena.alloc_stmt(
                 Stmt::Bind {
                     local: false,
                     targets,
@@ -61,7 +74,11 @@ impl Parser<'_> {
                 span,
             ));
         }
-        let expr = self.parse_expr();
+        None
+    }
+
+    #[inline(never)]
+    fn finish_expr_block_item(&mut self, start: zed_span::Span, expr: ExprId) -> BlockItem {
         if matches!(self.arena.expr(expr), Some(Expr::Error)) {
             self.sync_to_stmt();
             let span = start.merge(self.prev_span());

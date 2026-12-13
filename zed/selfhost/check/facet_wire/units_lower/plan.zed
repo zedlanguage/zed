@@ -3,7 +3,21 @@
 //!
 //! Mirrors: crates/zed-check/src/facet_wire/units_lower/plan.rs
 
+import check.facet_wire.units_lower.ho_fn.{HoState, ho_declared_qty, ho_grade_texts};
+
+import check.facet_wire.units_lower.sigs.{UnitWalkShared, numeric_of_ty};
+
+import check.s5a_core.bridge.{extract_single_str_arg};
+
 import check.s5a_core.types_aux.{RwConst, RwNode, RwOp, RwProgram};
+
+import check.unit_check.model.{unit_env_resolve_text};
+
+import check.unit_check.model_a.{QuantityType, qty_strict, qty_unitless};
+
+import check.unit_check.ops_bin.{check_binary_op};
+
+import check.unit_check.ops_bin_a.{BinaryUnitOp};
 
 import domains.units.ext_rat.{Rat, rat_is_int, rat_is_one, rat_is_zero};
 
@@ -14,6 +28,18 @@ import domains.units_affine.convert_types.{AffineTransform, ConversionTransform,
 import domains.units_affine.float_core.{rat_to_f32_exact, rat_to_f64_exact};
 
 import domains.units_affine.types.{CmpKind, ConstNumericVal, NumericKind};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{BinOp, CallArg};
+
+import syntax.ast.ids.{ExprId, StmtId};
 
 /// Why a comparison plan has no exact runtime program.
 local INEXACT_FLOAT_CMP: Utf8String = "a cross-unit float comparison has no exact scaled form; "
@@ -249,3 +275,204 @@ compose_rw_prog(first: RwProgram, second: RwProgram) -> RwProgram {
   }.out;
   RwProgram(nodes: ns)
 }
+
+/// Synthesizes the scalar `QuantityType` of expression [eid] under lexical environment [bound_vars],
+/// resolving captured outer bindings from `st.param_units` and `st.local_inits` with cycle guard [visiting].
+synth_expr_qty(
+  sh: UnitWalkShared,
+  st0: HoState,
+  eid: ExprId,
+  bound_vars: Map(int, QuantityType),
+  visiting: Set(int),
+  depth: int,
+) -> (HoState, QuantityType | #none) {
+  if depth >= 32 { (st0, #none) } else {
+    sp = arena_expr_span(sh.ast, eid) else #none -> span_synthetic();
+    match arena_expr(sh.ast, eid) {
+      #annotated(a) -> synth_expr_qty(sh, st0, a.expr, bound_vars, visiting, depth + 1),
+      #float(_) -> (st0, qty_unitless(#f64)),
+      #int(_) -> (st0, qty_unitless(#int)),
+      #rat(_) -> (st0, qty_unitless(#rat)),
+      #unary(u) -> synth_expr_qty(sh, st0, u.operand, bound_vars, visiting, depth + 1),
+      #withFacet(wf) -> synth_with_facet_qty(
+        sh,
+        st0,
+        wf.base,
+        wf.facet,
+        wf.args,
+        bound_vars,
+        visiting,
+        depth,
+        sp,
+      ),
+      #without(wo) -> {
+        fname = interner_resolve(sh.interner, wo.facet) else #none -> "";
+        (st1, base_q) = synth_expr_qty(sh, st0, wo.base, bound_vars, visiting, depth + 1);
+        if fname == "units" {
+          nk = match base_q { #none -> #f64, bq -> bq.numeric };
+          (st1, qty_unitless(nk))
+        } else { (st1, base_q) }
+      },
+      #binary(b) -> synth_binary_qty(sh, st0, b.op, b.lhs, b.rhs, bound_vars, visiting, depth, sp),
+      #if(ife) -> synth_expr_qty(sh, st0, ife.then_branch, bound_vars, visiting, depth + 1),
+      #block(blk) -> synth_block_qty(sh, st0, blk.stmts, blk.tail, bound_vars, visiting, depth + 1),
+      #name(_) -> synth_name_qty(sh, st0, eid, bound_vars, visiting, depth + 1),
+      _ -> (st0, #none),
+    }
+  }
+}
+
+/// Synthesizes a quantity type from a `with units(...)` expression.
+local synth_with_facet_qty(
+  sh: UnitWalkShared,
+  st0: HoState,
+  base: ExprId,
+  facet: SymId,
+  args: [CallArg],
+  bound_vars: Map(int, QuantityType),
+  visiting: Set(int),
+  depth: int,
+  sp: Span,
+) -> (HoState, QuantityType | #none) {
+  fname = interner_resolve(sh.interner, facet) else #none -> "";
+  (st1, base_q) = synth_expr_qty(sh, st0, base, bound_vars, visiting, depth + 1);
+  if fname != "units" { (st1, base_q) } else {
+    match extract_single_str_arg(sh.ast, args, sh.interner) {
+      #none -> (st1, #none),
+      txt -> match unit_env_resolve_text(st1.uenv, txt, st1.dom_it, sp) {
+        #err(_) -> (st1, #none),
+        #ok((ue1, di1, u)) -> {
+          nk = match base_q { #none -> #f64, bq -> bq.numeric };
+          (st1 with { uenv = ue1, dom_it = di1 }, qty_strict(nk, u, #written))
+        },
+      },
+    }
+  }
+}
+
+/// Synthesizes a quantity type across a binary expression (`+`, `-`, `*`, `/`, `^`).
+local synth_binary_qty(
+  sh: UnitWalkShared,
+  st0: HoState,
+  op: BinOp,
+  lhs: ExprId,
+  rhs: ExprId,
+  bound_vars: Map(int, QuantityType),
+  visiting: Set(int),
+  depth: int,
+  sp: Span,
+) -> (HoState, QuantityType | #none) {
+  (st1, lq) = synth_expr_qty(sh, st0, lhs, bound_vars, visiting, depth + 1);
+  (st2, rq) = synth_expr_qty(sh, st1, rhs, bound_vars, visiting, depth + 1);
+  op_opt: BinaryUnitOp | #none = match op {
+    #add -> #add,
+    #sub -> #sub,
+    #mul -> #mul,
+    #div -> #div,
+    _ -> #none,
+  };
+  match op_opt {
+    #none -> (st2, #none),
+    bop -> match lq {
+      #none -> (st2, #none),
+      l -> match rq {
+        #none -> (st2, #none),
+        r -> match check_binary_op(st2.uenv, bop, l, r, st2.dom_it, sp) {
+          #ok(q) -> (st2, q),
+          #err(_) -> (st2, #none),
+        },
+      },
+    },
+  }
+}
+
+/// Synthesizes the quantity type of a block expression while binding local declarations.
+local synth_block_qty(
+  sh: UnitWalkShared,
+  st0: HoState,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  bound0: Map(int, QuantityType),
+  visiting: Set(int),
+  depth: int,
+) -> (HoState, QuantityType | #none) {
+  r = loop i {
+    initial .st = st0;
+    initial .bv = bound0;
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    sp = arena_stmt_span(sh.ast, sid) else #none -> span_synthetic();
+    (st1, bv1) = match arena_stmt(sh.ast, sid) {
+      #bind(b) -> bind_local_qty(sh, st, bv, b.targets, b.value, sp, visiting, depth),
+      #decl(d) -> match arena_decl(sh.ast, d) {
+        #bind(b) -> {
+          dsp = arena_decl_span(sh.ast, d) else #none -> sp;
+          bind_local_qty(sh, st, bv, b.targets, b.value, dsp, visiting, depth)
+        },
+        _ -> (st, bv),
+      },
+      _ -> (st, bv),
+    };
+    st' = st1;
+    bv' = bv1;
+  };
+  match tail { #none -> (r.st, #none), t -> synth_expr_qty(sh, r.st, t, r.bv, visiting, depth + 1) }
+}
+
+/// Records a local statement binding's synthesized quantity into [bound_vars].
+local bind_local_qty(
+  sh: UnitWalkShared,
+  st0: HoState,
+  bv: Map(int, QuantityType),
+  targets: [BindTarget],
+  value: ExprId,
+  span: Span,
+  visiting: Set(int),
+  depth: int,
+) -> (HoState, Map(int, QuantityType)) = if targets.len != 1 { (st0, bv) } else {
+  match targets[0] {
+    #name(sym) -> match sh.binders.get((sym.raw, span.file.raw, span.start.raw, span.end.raw)) {
+      #notFound -> (st0, bv),
+      def -> {
+        (st1, q_opt) = synth_expr_qty(sh, st0, value, bv, visiting, depth + 1);
+        match q_opt { #none -> (st1, bv), q -> (st1, bv.set(def.raw, q)) }
+      },
+    },
+    _ -> (st0, bv),
+  }
+};
+
+/// Resolves the quantity type of an identifier reference from locals or lexical captures.
+local synth_name_qty(
+  sh: UnitWalkShared,
+  st0: HoState,
+  eid: ExprId,
+  bound_vars: Map(int, QuantityType),
+  visiting: Set(int),
+  depth: int,
+) -> (HoState, QuantityType | #none) = match sh.resolved.expr_res.get(eid) {
+  #resSingle(def) -> match bound_vars.get(def.raw) {
+    #notFound -> match st0.param_units.get(def.raw) {
+      #notFound -> if visiting.contains(def.raw) { (st0, #none) } else {
+        match st0.local_inits.get(def.raw) {
+          #notFound -> (st0, #none),
+          (init_eid, u_txt, bsp) -> match u_txt {
+            #none -> synth_expr_qty(sh, st0, init_eid, bound_vars, visiting.insert(def.raw), depth + 1),
+            txt -> {
+              (ue1, di1, g_opt) = ho_grade_texts(st0.uenv, st0.dom_it, txt, #none, #localBinding, bsp);
+              st1 = st0 with { uenv = ue1, dom_it = di1 };
+              nk = match sh.typed.def_types.get(def.raw) {
+                #notFound -> #f64,
+                tid -> numeric_of_ty(sh.typed.arena, tid) else #none -> #f64,
+              };
+              (st1, match g_opt { #none -> #none, g -> ho_declared_qty(nk, g) })
+            },
+          },
+        }
+      },
+      pq -> (st0, pq),
+    },
+    bq -> (st0, bq),
+  },
+  _ -> (st0, #none),
+};

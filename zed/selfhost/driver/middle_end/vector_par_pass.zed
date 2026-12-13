@@ -50,6 +50,8 @@ import verify.bilinear.{verify_bilinear_cert};
 
 import verify.bilinear.types.{BilinearCert};
 
+import verify.trace_order_types.{TraceOrderCert};
+
 import zir.arr.{sort_dedup_ints};
 
 import zir.ir.{ZirModule};
@@ -305,64 +307,87 @@ local solve_placement(m: ZirModule, cfg: PlacementConfig) -> PlacementPlan {
   )
 }
 
-/// Runs all 5 vector/parallel passes on [m] assuming DDG ranks have been populated when absent.
-local analyze_with_populated_ddg(m: ZirModule, cfg: VectorParConfig) -> #ok(VectorParPlanBundle)
-  | #err(DriverError) {
+/// Returns `true` iff [m] needs DDG rank emission / `TraceOrderCert` re-emission: either `m.ddg_ranks` is
+/// empty or it carries witness-backed `#tier2DisjointWrite`/`#tier3Hyperplane` entries.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::needs_trace_order_cert`.
+local needs_trace_order_cert(m: ZirModule) -> bool = if m.ddg_ranks.len == 0 { true } else {
+  loop i {
+    initial .need = false;
+    while i < m.ddg_ranks.len && !need;
+    need' = match m.ddg_ranks[i] {
+      #outOfBounds -> false,
+      r -> match r.edge_rank { #tier2DisjointWrite(_) -> true, #tier3Hyperplane(_) -> true, _ -> false },
+    };
+  }.need
+};
+
+/// Runs all 5 vector/parallel passes on [m] consuming optional verified `TraceOrderCert` [cert].
+local analyze_with_populated_ddg(
+  m: ZirModule,
+  cert: #none | #some(TraceOrderCert),
+  interner: StringInterner,
+  cfg: VectorParConfig,
+) -> #ok(VectorParPlanBundle) | #err(DriverError) {
   is_cs = m.cryptosafe_funcs.len > 0;
   elem = helpers.detect_simd_elem_kind(m, is_cs);
-  tv = helpers.plan_tier_vectors(m, elem, is_cs);
-  bpol = BilinearLoweringPolicy(strassen_crossover_n: cfg.strassen_crossover_n, cryptosafe: is_cs);
-  custom_err = loop i {
-    initial .err: #none | #some(DriverError) = #none;
-    while i < cfg.custom_bilinear_certs.len && err == #none;
-    err' = match cfg.custom_bilinear_certs[i] {
-      #outOfBounds -> err,
-      chk -> match verify_custom_bilinear_strict(chk, bpol) { #err(e) -> #some(e), #ok -> err },
-    };
-  }.err;
-  match custom_err {
-    #some(e) -> #err(e),
-    #none -> {
-      cands = helpers.detect_bilinear_candidates(m, cfg.strassen_crossover_n, cfg.approx_float_strassen);
-      b_st = loop i {
-        initial .decs: [BilinearLoweringDecision] = [];
-        initial .lowered = 0;
-        while i < cands.len;
-        (nd, nl) = match cands[i] {
-          #outOfBounds -> (decs, lowered),
-          c -> {
-            dec = evaluate_bilinear_candidate(c.scheme, c.carrier, c.size, bpol);
-            hit = match dec { #bldLowerToScheme(_, _) -> 1, #bldKeepClassical(_) -> 0 };
-            (decs.push(dec), lowered + hit)
-          },
+  match helpers.plan_tier_vectors(m, cert, interner, elem, is_cs) {
+    #err(e) -> #err(e),
+    #ok(tv) -> {
+      bpol = BilinearLoweringPolicy(strassen_crossover_n: cfg.strassen_crossover_n, cryptosafe: is_cs);
+      custom_err = loop i {
+        initial .err: #none | #some(DriverError) = #none;
+        while i < cfg.custom_bilinear_certs.len && err == #none;
+        err' = match cfg.custom_bilinear_certs[i] {
+          #outOfBounds -> err,
+          chk -> match verify_custom_bilinear_strict(chk, bpol) { #err(e) -> #some(e), #ok -> err },
         };
-        decs' = nd;
-        lowered' = nl;
-      };
-      cs_regs = helpers.collect_cryptosafe_regions(m);
-      pf = helpers.plan_par_forks_and_dag(m, cfg.fork_config, cs_regs);
-      place_cfg = PlacementConfig(profile: cfg.placement_profile, cryptosafe_mode: is_cs);
-      place_plan = solve_placement(m, place_cfg);
-      gpu_meta = placement_to_gpu_metadata(place_plan);
-      stats = VectorParStats(
-        vectorized_loops: tv.vectorized_loops,
-        tier_vector_plans: tv.plans.len,
-        intrinsic_vec_rewrites: tv.intrinsic_vec_rewrites,
-        bilinear_lowerings: b_st.lowered,
-        par_fork_chunks: pf.chunks,
-        placement_decisions: place_plan.placements.len,
-      );
-      #ok(
-        VectorParPlanBundle(
-          tier_plans: tv.plans,
-          bilinear_decisions: b_st.decs,
-          fork_report: pf.report,
-          dag_schedule: pf.dag_schedule,
-          placement_plan: place_plan,
-          gpu_metadata: gpu_meta,
-          stats:,
-        ),
-      )
+      }.err;
+      match custom_err {
+        #some(e) -> #err(e),
+        #none -> {
+          cands = helpers.detect_bilinear_candidates(m, cfg.strassen_crossover_n, cfg.approx_float_strassen);
+          b_st = loop i {
+            initial .decs: [BilinearLoweringDecision] = [];
+            initial .lowered = 0;
+            while i < cands.len;
+            (nd, nl) = match cands[i] {
+              #outOfBounds -> (decs, lowered),
+              c -> {
+                dec = evaluate_bilinear_candidate(c.scheme, c.carrier, c.size, bpol);
+                hit = match dec { #bldLowerToScheme(_, _) -> 1, #bldKeepClassical(_) -> 0 };
+                (decs.push(dec), lowered + hit)
+              },
+            };
+            decs' = nd;
+            lowered' = nl;
+          };
+          cs_regs = helpers.collect_cryptosafe_regions(m);
+          pf = helpers.plan_par_forks_and_dag(m, cfg.fork_config, cs_regs);
+          place_cfg = PlacementConfig(profile: cfg.placement_profile, cryptosafe_mode: is_cs);
+          place_plan = solve_placement(m, place_cfg);
+          gpu_meta = placement_to_gpu_metadata(place_plan);
+          stats = VectorParStats(
+            vectorized_loops: tv.vectorized_loops,
+            tier_vector_plans: tv.plans.len,
+            intrinsic_vec_rewrites: tv.intrinsic_vec_rewrites,
+            bilinear_lowerings: b_st.lowered,
+            par_fork_chunks: pf.chunks,
+            placement_decisions: place_plan.placements.len,
+          );
+          #ok(
+            VectorParPlanBundle(
+              tier_plans: tv.plans,
+              bilinear_decisions: b_st.decs,
+              fork_report: pf.report,
+              dag_schedule: pf.dag_schedule,
+              placement_plan: place_plan,
+              gpu_metadata: gpu_meta,
+              stats:,
+            ),
+          )
+        },
+      }
     },
   }
 }
@@ -392,36 +417,20 @@ local needs_trace_order_cert(m: ZirModule) -> bool = m.ddg_ranks.len == 0
 /// `placement`) over [m] under [cfg] with independent certificate verification.
 ///
 /// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::analyze_module_vector_par`.
-///
-/// ## Params
-/// - [m]: Target `ZirModule`.
-/// - [interner]: String interner.
-/// - [cfg]: Active [VectorParConfig].
-///
-/// ## Returns
-/// `#ok(VectorParPlanBundle)` or `#err(DriverError)`.
 analyze_module_vector_par(m: ZirModule, interner: StringInterner, cfg: VectorParConfig) -> #ok(
   VectorParPlanBundle,
 )
   | #err(DriverError) = if needs_trace_order_cert(m) {
   match emit_module_ddg_ranks(m, interner) {
     #err(e) -> #err(#errRuntime(driver_error_display(e))),
-    #ok(ddg_out) -> analyze_with_populated_ddg(ddg_out.module, cfg),
+    #ok(ddg_out) -> analyze_with_populated_ddg(ddg_out.module, #some(ddg_out.cert), interner, cfg),
   }
-} else { analyze_with_populated_ddg(m, cfg) };
+} else { analyze_with_populated_ddg(m, #none, interner, cfg) };
 
 /// Release middle-end hook promoting admitted `#parBool` nodes to `#parFork`, running vector/parallel passes,
 /// clearing transiently emitted DDG ranks, and recording all 6 counters onto [report].
 ///
 /// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::run_vector_par_passes`.
-///
-/// ## Params
-/// - [m]: Target `ZirModule`.
-/// - [interner]: String interner.
-/// - [report]: Incoming `MiddleEndReport`.
-///
-/// ## Returns
-/// `#ok((updated_module, any_promoted, updated_report))` or `#err(DriverError)`.
 run_vector_par_passes(m: ZirModule, interner: StringInterner, report: MiddleEndReport) -> #ok(
   (ZirModule, bool, MiddleEndReport),
 )
@@ -431,15 +440,16 @@ run_vector_par_passes(m: ZirModule, interner: StringInterner, report: MiddleEndR
     #err(e) -> #err(e),
     #ok((m1, promoted)) -> {
       had_ddg = m1.ddg_ranks.len > 0;
-      ddg_res: #ok(ZirModule) | #err(DriverError) = if needs_trace_order_cert(m1) {
+      ddg_res: #ok((ZirModule, #none | #some(TraceOrderCert)))
+        | #err(DriverError) = if needs_trace_order_cert(m1) {
         match emit_module_ddg_ranks(m1, interner) {
           #err(e) -> #err(#errRuntime(driver_error_display(e))),
-          #ok(out) -> #ok(out.module),
+          #ok(out) -> #ok((out.module, #some(out.cert))),
         }
-      } else { #ok(m1) };
+      } else { #ok((m1, #none)) };
       match ddg_res {
         #err(e) -> #err(e),
-        #ok(m_ddg) -> match analyze_with_populated_ddg(m_ddg, cfg) {
+        #ok((m_ddg, cert)) -> match analyze_with_populated_ddg(m_ddg, cert, interner, cfg) {
           #err(e) -> #err(e),
           #ok(bundle) -> {
             m_final = if !had_ddg then m_ddg with { ddg_ranks = [] } else m_ddg;
@@ -460,25 +470,36 @@ run_vector_par_passes(m: ZirModule, interner: StringInterner, report: MiddleEndR
 }
 
 /// Computes read-only multi-tier vectorization plans directly for skipped modules (`--cpu-tiers`,
-/// `@intrinsic`, `@cryptosafe`) and updates [report].
+/// `@intrinsic`, `@cryptosafe`, pre-populated `ddg_ranks`) with verified `TraceOrderCert` witness.
 ///
 /// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::run_tier_vector_plan_only`.
-///
-/// ## Params
-/// - [m]: Target `ZirModule`.
-/// - [report]: Incoming `MiddleEndReport`.
-///
-/// ## Returns
-/// `#ok(updated_report)`.
-run_tier_vector_plan_only(m: ZirModule, report: MiddleEndReport) -> #ok(MiddleEndReport) | #err(DriverError) {
-  is_cs = m.cryptosafe_funcs.len > 0;
-  elem = helpers.detect_simd_elem_kind(m, is_cs);
-  tv = helpers.plan_tier_vectors(m, elem, is_cs);
-  #ok(
-    report with {
-      tier_vector_plans = tv.plans.len,
-      vectorized_loops = tv.vectorized_loops,
-      intrinsic_vec_rewrites = tv.intrinsic_vec_rewrites,
+run_tier_vector_plan_only(m: ZirModule, interner: StringInterner, report: MiddleEndReport) -> #ok(
+  MiddleEndReport,
+)
+  | #err(DriverError) {
+  ddg_res: #ok((ZirModule, #none | #some(TraceOrderCert))) | #err(DriverError) = if needs_trace_order_cert(
+    m,
+  ) {
+    match emit_module_ddg_ranks(m, interner) {
+      #err(e) -> #err(#errRuntime(driver_error_display(e))),
+      #ok(out) -> #ok((out.module, #some(out.cert))),
+    }
+  } else { #ok((m, #none)) };
+  match ddg_res {
+    #err(e) -> #err(e),
+    #ok((plan_m, cert)) -> {
+      is_cs = plan_m.cryptosafe_funcs.len > 0;
+      elem = helpers.detect_simd_elem_kind(plan_m, is_cs);
+      match helpers.plan_tier_vectors(plan_m, cert, interner, elem, is_cs) {
+        #err(e) -> #err(e),
+        #ok(tv) -> #ok(
+          report with {
+            tier_vector_plans = tv.plans.len,
+            vectorized_loops = tv.vectorized_loops,
+            intrinsic_vec_rewrites = tv.intrinsic_vec_rewrites,
+          },
+        ),
+      }
     },
-  )
+  }
 }

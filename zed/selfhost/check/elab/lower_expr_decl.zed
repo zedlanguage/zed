@@ -3,13 +3,13 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_expr_decl.rs
 
-import intern.interner.{SymId, interner_get};
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
 
 import resolve.model.{DefId};
 
 import span.types.{Span, span_synthetic};
 
-import syntax.ast.{arena_decl, arena_decl_span};
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr};
 
 import syntax.ast.expr_ops.{Param};
 
@@ -23,6 +23,14 @@ import check.elab.{ElabError, unwrap_annotated};
 
 import check.elab.block_elab.{is_implicit_exit0_main, wrap_zir_implicit_exit0_main};
 
+import check.elab.block_elab.stdio_push.{
+  PORT_STATE_NAMES,
+  append_port_param_specs,
+  collect_region_ports,
+  scan_block_stdio_stmts,
+  seed_region_ports,
+};
+
 import check.elab.lower_expr.{lower_expr_iter};
 
 import check.elab.lower_expr_step.{
@@ -35,11 +43,15 @@ import check.elab.lower_expr_step.{
   zir_set_region_results,
 };
 
-import check.elab.lower_intrinsic.{record_decl_intrinsic_and_cryptosafe};
+import check.elab.lower_intrinsic.{extract_decl_intrinsic_id, record_decl_intrinsic_and_cryptosafe};
+
+import check.elab.lower_ports.{port_prelude_domain};
 
 import check.elab.reach.{ElabReachSummary};
 
-import check.s4_core.ast_walk.{resolved_decl_def};
+import check.s4_core.ast_walk.{push_expr_children, resolved_decl_def, resolved_expr_res};
+
+import check.s4_core.typed_unit.{typed_selected_call};
 
 import check.s4_core.util.{get_int_or, sym_span_key};
 
@@ -50,9 +62,10 @@ import check.s4_core.zir_step_types.{FuncMeta};
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_expr_decl.rs::register_top_decls_filtered`.
 register_top_decls_filtered(ctx: ZirLowerer, top_decls: [DeclId], reach: ElabReachSummary) -> ZirLowerer {
-  main_sym = interner_get(ctx.interner, "main");
+  c0 = populate_helper_port_domains(ctx, top_decls, reach);
+  main_sym = interner_get(c0.interner, "main");
   loop i {
-    initial .c = ctx;
+    initial .c = c0;
     while i < top_decls.len && c.err is #none;
     raw_id = top_decls[i] else #outOfBounds -> -1;
     did = unwrap_annotated(c.ast, raw_id);
@@ -120,7 +133,9 @@ local register_callable_decl(
   def_id -> {
     live = reach.kept_all_fallback || reach.live_defs.contains(def_id.raw);
     if !live { ctx } else {
-      (pspecs, pfacts) = build_func_param_specs(ctx, params, is_method);
+      (pspecs0, pfacts) = build_func_param_specs(ctx, params, is_method);
+      ports = ctx.def_port_syms.get(def_id.raw) else #notFound -> [];
+      pspecs = append_port_param_specs(pspecs0, ports);
       match builder_begin_function(ctx.builder, name, pspecs, exported, sp) {
         #err(ze) -> ctx with { err = #zir(ze) },
         (b1, fid, body_rid, pvals) -> {
@@ -140,9 +155,11 @@ local register_callable_decl(
             is_method:,
             body_expr: body,
           );
+          fps = if ports.len > 0 then c1.func_port_syms.set(fid, ports) else c1.func_port_syms;
           c1 with {
             func_metas = c1.func_metas.set(def_id.raw, meta),
             func_ids = c1.func_ids.set(def_id.raw, fid),
+            func_port_syms = fps,
             func_order = c1.func_order.push(def_id),
             exit0_main_def = if is_exit0 then def_id else c1.exit0_main_def,
           }
@@ -192,9 +209,12 @@ local lower_one_registered_func(ctx: ZirLowerer, def_id: DefId) -> ZirLowerer = 
   #notFound -> ctx,
   meta -> {
     mk = zir_scope_mark(ctx);
-    c0 = bind_func_body_params(ctx with { cur_region = meta.body_rid }, meta);
+    ports = ctx.func_port_syms.get(meta.func_id) else #notFound -> [];
+    off = meta.ast_params.len + (if meta.is_method then 1 else 0);
+    c0a = bind_func_body_params(ctx with { cur_region = meta.body_rid, cur_fn_ports = ports }, meta);
+    c0 = seed_region_ports(c0a, meta.body_rid, ports, meta.param_vids, off);
     match lower_expr_iter(c0, meta.body_expr) {
-      #err(e) -> zir_rollback_scope(c0, mk) with { err = e },
+      #err(e) -> zir_rollback_scope(c0, mk) with { err = e, cur_fn_ports = [] },
       #ok((c1, body_val)) -> {
         is_exit0 = match c1.exit0_main_def { #none -> false, d -> d.raw == def_id.raw };
         (c2, final_v) = if is_exit0 {
@@ -203,8 +223,9 @@ local lower_one_registered_func(ctx: ZirLowerer, def_id: DefId) -> ZirLowerer = 
             (b1, zv) -> (c1 with { builder = b1 }, zv),
           }
         } else { (c1, body_val) };
-        c3 = zir_set_region_results(c2, meta.body_rid, [final_v]);
-        zir_rollback_scope(c3, mk) with { this_val = #none }
+        res_vs = collect_region_ports(c2, meta.body_rid, ports, [final_v]);
+        c3 = zir_set_region_results(c2, meta.body_rid, res_vs);
+        zir_rollback_scope(c3, mk) with { this_val = #none, cur_fn_ports = [] }
       },
     }
   },
@@ -227,4 +248,235 @@ local bind_func_body_params(ctx: ZirLowerer, meta: FuncMeta) -> ZirLowerer {
       d -> zir_bind_def(c, d, p.name, pv),
     };
   }.c
+}
+
+/// Computes the transitive set of linear port domains touched by each non-entry helper function called
+/// directly in [top_decls], populating `ctx.def_port_syms` (`O(V + E)`).
+local populate_helper_port_domains(
+  ctx: ZirLowerer,
+  top_decls: [DeclId],
+  reach: ElabReachSummary,
+) -> ZirLowerer {
+  main_sym = interner_get(ctx.interner, "main");
+  c_st = loop i {
+    initial .entry = -1;
+    initial .cands: [(int, ExprId, bool)] = [];
+    initial .cset: Set(int) = Set();
+    while i < top_decls.len;
+    raw = top_decls[i] else #outOfBounds -> -1;
+    did = unwrap_annotated(ctx.ast, raw);
+    (ne, nc, ns) = match arena_decl(ctx.ast, did) {
+      #function(f) -> match resolved_decl_def(ctx.resolved, did) {
+        #none -> (entry, cands, cset),
+        d -> if !reach.kept_all_fallback && !reach.live_defs.contains(d.raw) { (entry, cands, cset) } else {
+          is_m = match main_sym { #none -> false, ms -> ms.raw == f.name.raw };
+          is_intr = extract_decl_intrinsic_id(ctx.ast, ctx.interner, raw) is not #none;
+          (
+            if is_m || entry < 0 then d.raw else entry,
+            cands.push((d.raw, f.body, is_intr)),
+            cset.insert(d.raw),
+          )
+        },
+      },
+      #method(m) -> match resolved_decl_def(ctx.resolved, did) {
+        #none -> (entry, cands, cset),
+        d -> if !reach.kept_all_fallback && !reach.live_defs.contains(d.raw) { (entry, cands, cset) } else {
+          (if entry < 0 then d.raw else entry, cands.push((d.raw, m.body, false)), cset.insert(d.raw))
+        },
+      },
+      _ -> (entry, cands, cset),
+    };
+    entry' = ne;
+    cands' = nc;
+    cset' = ns;
+  };
+  sc = loop i {
+    initial .masks: Map(int, int) = Map();
+    initial .rev: Map(int, [int]) = Map();
+    initial .called: Set(int) = Set();
+    initial .taken: Set(int) = Set();
+    while i < c_st.cands.len;
+    (cd, body, _) = c_st.cands[i] else #outOfBounds -> (-1, -1, false);
+    r = scan_fn_ports(ctx, cd, body, c_st.cset, masks, rev, called, taken);
+    masks' = r.ms;
+    rev' = r.rv;
+    called' = r.cl;
+    taken' = r.tk;
+  };
+  prop = propagate_fn_port_masks(sc.masks, sc.rev, c_st.cands);
+  dps = loop i {
+    initial .m = ctx.def_port_syms;
+    while i < c_st.cands.len;
+    (cd, _, is_intr) = c_st.cands[i] else #outOfBounds -> (-1, -1, false);
+    pm = prop.get(cd) else #notFound -> 0;
+    syms = bitmask_to_port_syms(ctx.interner, pm);
+    m' = if syms.len > 0 && !is_intr && cd != c_st.entry && sc.called.contains(cd) && !sc.taken.contains(cd) {
+      m.set(cd, syms)
+    } else { m };
+  }.m;
+  ctx with { def_port_syms = dps }
+}
+
+/// Maps a canonical port domain name to its bit position in `PORT_STATE_NAMES`.
+local port_domain_bit(name: Utf8String) -> int = loop i {
+  initial .bit = 0;
+  while i < PORT_STATE_NAMES.len && bit == 0;
+  nm = PORT_STATE_NAMES[i] else #outOfBounds -> "";
+  if nm == name {
+    bit' = shl(1, i);
+  };
+}.bit;
+
+/// Expands a port-domain bitmask back into ordered interned port-domain symbols.
+local bitmask_to_port_syms(interner: StringInterner, mask: int) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < PORT_STATE_NAMES.len;
+  nm = PORT_STATE_NAMES[i] else #outOfBounds -> "";
+  out' = if bitAnd(mask, shl(1, i)) != 0 {
+    match interner_get(interner, nm) { #none -> out, sym -> out.push(sym) }
+  } else { out };
+}.out;
+
+/// Converts a set of interned port-domain symbols into its canonical bitmask.
+local set_to_port_bitmask(interner: StringInterner, seen: Set(int)) -> int = loop i {
+  initial .m = 0;
+  while i < PORT_STATE_NAMES.len;
+  nm = PORT_STATE_NAMES[i] else #outOfBounds -> "";
+  m' = match interner_get(interner, nm) {
+    #none -> m,
+    sym -> if seen.contains(sym.raw) then bitOr(m, shl(1, i)) else m,
+  };
+}.m;
+
+/// Resolves a single-target expression resolution to its [DefId], if present.
+local resolve_expr_single_def(ctx: ZirLowerer, eid: ExprId) -> DefId | #none = match resolved_expr_res(
+  ctx.resolved,
+  eid,
+) {
+  #resSingle(d) -> d,
+  _ -> #none,
+};
+
+/// Records a direct helper-call edge into `cl` and reverse-caller adjacency `rv`.
+local record_cand_call_edge(
+  ctx: ZirLowerer,
+  caller: int,
+  call_eid: ExprId,
+  callee_eid: ExprId,
+  cset: Set(int),
+  cl: Set(int),
+  rv: Map(int, [int]),
+) -> (Set(int), Map(int, [int])) = match match typed_selected_call(ctx.typed, call_eid) {
+  #none -> resolve_expr_single_def(ctx, callee_eid),
+  d -> d,
+} {
+  #none -> (cl, rv),
+  d -> if cset.contains(d.raw) {
+    empty_i: [int] = [];
+    prev_rv: [int] = rv.get(d.raw) else #notFound -> empty_i;
+    (cl.insert(d.raw), rv.set(d.raw, prev_rv.push(caller)))
+  } else { (cl, rv) },
+};
+
+/// Scans one candidate body for direct port calls, stdio pushes, helper calls, and value escapes.
+local scan_fn_ports(
+  ctx: ZirLowerer,
+  caller: int,
+  root: ExprId,
+  cset: Set(int),
+  masks0: Map(int, int),
+  rev0: Map(int, [int]),
+  called0: Set(int),
+  taken0: Set(int),
+) -> { ms: Map(int, int), rv: Map(int, [int]), cl: Set(int), tk: Set(int) } {
+  r = loop {
+    initial stack: [ExprId] = [root];
+    initial .callees: Set(ExprId) = Set();
+    initial .ms = masks0;
+    initial .rv = rev0;
+    initial .cl = called0;
+    initial .tk = taken0;
+    while stack.len > 0;
+    (rest, eid) = stack.pop() else #empty -> ([], -1);
+    match arena_expr(ctx.ast, eid) {
+      #call(c) -> {
+        callees' = callees.insert(c.callee);
+        ms' = match arena_expr(ctx.ast, c.callee) {
+          #name(sym) -> match port_prelude_domain(interner_resolve(ctx.interner, sym) else #none -> "") {
+            #none -> ms,
+            dom -> {
+              b = port_domain_bit(dom);
+              if b != 0 then ms.set(caller, bitOr(ms.get(caller) else #notFound -> 0, b)) else ms
+            },
+          },
+          _ -> ms,
+        };
+        (cl', rv') = record_cand_call_edge(ctx, caller, eid, c.callee, cset, cl, rv);
+        stack' = push_expr_children(ctx.ast, eid, rest);
+      },
+      #methodCall(_) -> {
+        (cl', rv') = record_cand_call_edge(ctx, caller, eid, eid, cset, cl, rv);
+        stack' = push_expr_children(ctx.ast, eid, rest);
+      },
+      #name(_) -> {
+        tk' = if callees.contains(eid) { tk } else {
+          match resolve_expr_single_def(ctx, eid) {
+            #none -> tk,
+            d -> if cset.contains(d.raw) then tk.insert(d.raw) else tk,
+          }
+        };
+        stack' = rest;
+      },
+      #block(b) -> {
+        (s1, _, next_s) = scan_block_stdio_stmts(ctx.ast, ctx.interner, b.stmts, b.tail, Set(), [], rest);
+        bm = set_to_port_bitmask(ctx.interner, s1);
+        ms' = if bm != 0 then ms.set(caller, bitOr(ms.get(caller) else #notFound -> 0, bm)) else ms;
+        stack' = next_s;
+      },
+      _ -> {
+        stack' = push_expr_children(ctx.ast, eid, rest);
+      },
+    };
+  };
+  .ms = r.ms;
+  .rv = r.rv;
+  .cl = r.cl;
+  .tk = r.tk;
+}
+
+/// Computes the reverse-call-graph fixpoint of port-domain bitmasks across candidate helpers.
+local propagate_fn_port_masks(
+  masks0: Map(int, int),
+  rev: Map(int, [int]),
+  cands: [(int, ExprId, bool)],
+) -> Map(int, int) {
+  w0 = loop i {
+    initial .wk: [int] = [];
+    while i < cands.len;
+    (cd, _, _) = cands[i] else #outOfBounds -> (-1, -1, false);
+    wk' = if (masks0.get(cd) else #notFound -> 0) != 0 then wk.push(cd) else wk;
+  }.wk;
+  empty_i: [int] = [];
+  loop {
+    initial .wk = w0;
+    initial .ms = masks0;
+    while wk.len > 0;
+    (rest, callee) = wk.pop() else #empty -> (empty_i, -1);
+    cm = ms.get(callee) else #notFound -> 0;
+    callers: [int] = rev.get(callee) else #notFound -> empty_i;
+    step = loop ci {
+      initial .w = rest;
+      initial .m = ms;
+      while ci < callers.len;
+      caller = callers[ci] else #outOfBounds -> -1;
+      prev = m.get(caller) else #notFound -> 0;
+      merged = bitOr(prev, cm);
+      if merged != prev {
+        m' = m.set(caller, merged);
+        w' = w.push(caller);
+      };
+    };
+    wk' = step.w;
+    ms' = step.m;
+  }.ms
 }

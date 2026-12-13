@@ -14,6 +14,9 @@ use crate::token::{Keyword, SyntaxError, TokenKind};
 impl Parser<'_> {
     /// Parses `loop [t] { ... }` (`syntax.peg:236`).
     pub(crate) fn parse_loop_expr(&mut self) -> ExprId {
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, self.current().span);
+        }
         let start = self.bump().span; // `loop`
         let err_before = self.errors.len();
         let step_var = if let TokenKind::Ident(sym) = self.peek() {
@@ -23,16 +26,7 @@ impl Parser<'_> {
             None
         };
         if !self.at(TokenKind::LBrace) {
-            if self.errors.len() == err_before {
-                let found = self.current();
-                let expected = if step_var.is_some() {
-                    "`{`"
-                } else {
-                    "loop step variable or `{`"
-                };
-                self.error_unexpected(expected, found);
-            }
-            self.sync_to_block_start();
+            self.recover_missing_loop_brace(err_before, step_var.is_some());
         }
         let body = if !self.at(TokenKind::LBrace) && self.errors.len() > err_before {
             self.arena.alloc_expr(Expr::Error, self.current().span)
@@ -42,8 +36,23 @@ impl Parser<'_> {
             self.pop_and_finalize_loop_frame();
             b
         };
+        self.leave_depth();
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Loop { step_var, body }, span)
+    }
+
+    #[inline(never)]
+    fn recover_missing_loop_brace(&mut self, err_before: usize, has_step_var: bool) {
+        if self.errors.len() == err_before {
+            let found = self.current();
+            let expected = if has_step_var {
+                "`{`"
+            } else {
+                "loop step variable or `{`"
+            };
+            self.error_unexpected(expected, found);
+        }
+        self.sync_to_block_start();
     }
 
     /// Parses postfix `*.method(args...)` mutating call (`syntax.peg:172,180`).

@@ -1,4 +1,5 @@
-//! Unit tests for `ReusePool` input-overlap skipping, stamp wrap-around, and `remove_indices`.
+//! Unit tests for `ReusePool` input-overlap skipping, stamp wrap-around, `remove_indices`,
+//! and child-holder classification of dropped residual shells.
 
 use super::*;
 use crate::ir::{NodeId, ValueId};
@@ -79,25 +80,34 @@ fn cow_mutator_evicts_child_holders_while_preserving_empty_dismantled_shells() {
     assert!(!prim_is_cow_mutator(PrimOp::ArrayMake));
     assert!(!prim_is_cow_mutator(PrimOp::Add));
 
+    let mut aliases: DenseMap<ValueId, AliasClass> = DenseMap::new();
+    aliases.insert(ValueId(2), AliasClass::Unique);
+    aliases.insert(ValueId(3), AliasClass::Unique);
     assert_eq!(
-        drop_candidate_info(RcOp::Drop(ValueId(1))),
+        drop_candidate_info(RcOp::Drop(ValueId(1)), &aliases),
         Some((ValueId(1), true))
     );
     assert_eq!(
-        drop_candidate_info(RcOp::DropResidual {
-            agg: ValueId(2),
-            remaining_mask: 0,
-        }),
+        drop_candidate_info(
+            RcOp::DropResidual {
+                agg: ValueId(2),
+                remaining_mask: 0,
+            },
+            &aliases
+        ),
         Some((ValueId(2), false))
     );
     assert_eq!(
-        drop_candidate_info(RcOp::DropResidual {
-            agg: ValueId(3),
-            remaining_mask: 2,
-        }),
+        drop_candidate_info(
+            RcOp::DropResidual {
+                agg: ValueId(3),
+                remaining_mask: 2,
+            },
+            &aliases
+        ),
         Some((ValueId(3), true))
     );
-    assert_eq!(drop_candidate_info(RcOp::Dup(ValueId(4))), None);
+    assert_eq!(drop_candidate_info(RcOp::Dup(ValueId(4)), &aliases), None);
 
     let mut pool = ReusePool::new(4);
     pool.push(
@@ -122,4 +132,31 @@ fn cow_mutator_evicts_child_holders_while_preserving_empty_dismantled_shells() {
         Some(ValueId(0))
     );
     assert!(pool.take(ReuseLayout::Array(2), &[]).is_none());
+}
+
+#[test]
+fn zero_mask_residual_is_childless_only_for_a_statically_unique_shell() {
+    // The runtime take vacates a slot only on a dynamically unique shell, so a zero
+    // mask proves an empty shell only when the aggregate is statically `Unique`.
+    let mut aliases: DenseMap<ValueId, AliasClass> = DenseMap::new();
+    aliases.insert(ValueId(0), AliasClass::Unique);
+    aliases.insert(ValueId(1), AliasClass::Unknown);
+    aliases.insert(ValueId(2), AliasClass::Shared);
+    aliases.insert(ValueId(3), AliasClass::Borrowed);
+    aliases.insert(ValueId(4), AliasClass::Region(RegionId(0)));
+    let residual = |agg: u32| RcOp::DropResidual {
+        agg: ValueId(agg),
+        remaining_mask: 0,
+    };
+    assert_eq!(
+        drop_candidate_info(residual(0), &aliases),
+        Some((ValueId(0), false))
+    );
+    for agg in 1..=5 {
+        assert_eq!(
+            drop_candidate_info(residual(agg), &aliases),
+            Some((ValueId(agg), true)),
+            "non-unique (or unrecorded) shell v{agg} must stay child-holding"
+        );
+    }
 }

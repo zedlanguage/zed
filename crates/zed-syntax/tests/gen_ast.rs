@@ -700,4 +700,69 @@ fn deep_generation_loops_and_chains_are_stack_safe() {
             .any(|e| matches!(e, SyntaxError::NestingTooDeep { .. })),
         "expected NestingTooDeep, got: {errs:?}"
     );
+
+    // 3. Odd-depth module-body `loop`, `for`, and `match` nesting hit each construct's
+    // own `enter_depth` guard cleanly, and 420-deep braced `if` / statement blocks fail
+    // closed without stack overflow while 256-deep braced `if` (`s4_18`) parses cleanly.
+    let mut narrow_256 = String::from("f(x: int) -> int = ");
+    for i in 0..256 {
+        narrow_256.push_str(&format!("if x > {i} {{ "));
+    }
+    narrow_256.push('x');
+    for _ in 0..256 {
+        narrow_256.push_str(" } else { 0 }");
+    }
+    narrow_256.push_str(";\n");
+    let mut it_ok = Interner::new();
+    let ok_out = parse_module(FileId(3), &narrow_256, &mut it_ok);
+    assert!(
+        ok_out.errors.is_empty(),
+        "256-deep braced if narrowing must parse cleanly: {:?}",
+        ok_out.errors
+    );
+
+    let mut deep_if = String::from("f(x: int) -> int = ");
+    for i in 0..420 {
+        deep_if.push_str(&format!("if x > {i} {{ "));
+    }
+    deep_if.push('x');
+    for _ in 0..420 {
+        deep_if.push_str(" } else { 0 }");
+    }
+    deep_if.push_str(";\n");
+
+    let cases = [
+        format!(
+            "f() -> int = {}break;{};\n",
+            "loop { ".repeat(420),
+            " }".repeat(420)
+        ),
+        format!(
+            "f(xs: [int]) -> int = {}1{};\n",
+            "for x in xs { ".repeat(420),
+            " }".repeat(420)
+        ),
+        format!(
+            "f(x: int) -> int = {}1{};\n",
+            "match x { _ -> ".repeat(420),
+            " }".repeat(420)
+        ),
+        format!(
+            "f() -> int = {}1{};\n",
+            "{ a = 1; ".repeat(420),
+            " }".repeat(420)
+        ),
+        deep_if,
+    ];
+    for (idx, src) in cases.iter().enumerate() {
+        let mut it = Interner::new();
+        let out = parse_module(FileId(10 + idx as u32), src, &mut it);
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| matches!(e, SyntaxError::NestingTooDeep { .. })),
+            "case {idx}: expected NestingTooDeep, got: {:?}",
+            out.errors
+        );
+    }
 }
