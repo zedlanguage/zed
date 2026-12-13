@@ -471,10 +471,7 @@ try_lower_x64_superopt(
   }
 } else { try_alu_imm_superopt(buf, fn, ra, ana, dst_v, op, u0, u1) };
 
-/// Verifies canonical `decode(encode(inst)) == inst` across all 7 superopt opcodes (`70..=76`).
-///
-/// ## Returns
-/// `7` when every superopt opcode round-trips identically, else `< 7`.
+/// Verifies `decode(encode(inst)) == inst` across all 7 superopt opcodes (`70..=76`), returning `7` on pass.
 x64_superopt_roundtrip_check() -> int {
   samples = [
     mk_inst(OP_LEA_SIB, REG_RAX, REG_R10, REG_R11, 2, 0, 16, 0),
