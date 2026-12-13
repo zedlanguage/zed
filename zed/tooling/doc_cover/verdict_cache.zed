@@ -127,8 +127,6 @@ struct VerdictCache {
   refused_impure: int,
 }
 
-local empty_verdict_entries() -> [VerdictEntry] = [];
-
 local dummy_verdict_entry() -> VerdictEntry = VerdictEntry(
   key: VerdictKey(
     kind: #test,
@@ -145,7 +143,7 @@ local dummy_verdict_entry() -> VerdictEntry = VerdictEntry(
 );
 
 verdict_cache_new() -> VerdictCache = VerdictCache(
-  entries: empty_verdict_entries(),
+  entries: [],
   buckets: Map(),
   hits: 0,
   misses: 0,
@@ -234,7 +232,7 @@ verdict_cache_gc_retain(c: VerdictCache, retain_digests: [int]) -> VerdictCache 
   }.m;
   st = loop {
     initial .i = 0;
-    initial .out_entries = empty_verdict_entries();
+    initial .out_entries: [VerdictEntry] = [];
     initial .out_buckets: int ->? [int] = Map();
     while i < c.entries.len;
     ent = c.entries[i] else #outOfBounds -> dummy_verdict_entry();

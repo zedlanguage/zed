@@ -264,7 +264,14 @@ grpc_parse_route(path: [int]) -> GrpcRoute | #grpcUnimplemented {
       while 1 + i < path.len && p == -1;
       p' = if (path[1 + i] else #outOfBounds -> 0) == 47 then 1 + i else -1;
     }.p;
-    if sl <= 1 || sl + 1 >= path.len { #grpcUnimplemented } else {
+    extra_sl = if sl <= 1 { false } else {
+      loop i {
+        initial .found = false;
+        while sl + 1 + i < path.len && !found;
+        found' = (path[sl + 1 + i] else #outOfBounds -> 0) == 47;
+      }.found
+    };
+    if sl <= 1 || sl + 1 >= path.len || extra_sl { #grpcUnimplemented } else {
       GrpcRoute(service: path.slice(1, sl), method: path.slice(sl + 1, path.len))
     }
   }

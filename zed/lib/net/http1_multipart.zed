@@ -27,15 +27,18 @@ local struct MpPartHdrs {
 
 /// Parses a quoted parameter `key="value"` inside a part header line `[start, end)`.
 local mp_extract_quoted(buf: [int], start: int, end: int, key_eq: [int]) -> [int] {
-  idx = http_kmp_find(buf, ByteSpan(off: start, len: end - start), key_eq);
-  if idx < 0 { [] } else {
+  idx0 = http_kmp_find(buf, ByteSpan(off: start, len: end - start), key_eq);
+  idx = if idx0 > start && !((buf[idx0 - 1] else #outOfBounds -> 0) is int[9, 32, 59]) {
+    http_kmp_find(buf, ByteSpan(off: idx0 + 1, len: end - idx0 - 1), key_eq)
+  } else { idx0 };
+  if idx < 0 || idx > start && !((buf[idx - 1] else #outOfBounds -> 0) is int[9, 32, 59]) { [] } else {
     s = idx + key_eq.len;
     e = loop {
       initial .p = s;
       while p < end && (buf[p] else #outOfBounds -> 0) != 34;
       p' = p + 1;
     }.p;
-    buf.slice(s, e)
+    if e >= end then [] else buf.slice(s, e)
   }
 }
 
@@ -103,7 +106,7 @@ http1_extract_boundary(raw: [int], ct: ByteSpan) -> [int] | #badRequest {
         p' = p + 1;
       }.p;
       blen = ve - s;
-      if blen < 1 || blen > 70 { #badRequest } else { raw.slice(s, ve) }
+      if quoted && ve >= end || blen < 1 || blen > 70 { #badRequest } else { raw.slice(s, ve) }
     }
   }
 }
@@ -113,6 +116,7 @@ http1_parse_multipart(body: [int], boundary: [int], max_parts: int) -> [Multipar
   | #badRequest
   | #payloadTooLarge {
   delim = http_append_bytes([45, 45], boundary);
+  crlf_delim = http_append_bytes([13, 10], delim);
   first = http_kmp_find(body, ByteSpan(off: 0, len: body.len), delim);
   if boundary.len == 0 || first < 0 { #badRequest } else {
     lp = loop {
@@ -134,10 +138,8 @@ http1_parse_multipart(body: [int], boundary: [int], max_parts: int) -> [Multipar
         if !hdr.ok {
           err' = 1;
         } else {
-          nxt = http_kmp_find(body, ByteSpan(off: hdr.next_pos, len: body.len - hdr.next_pos), delim);
-          if nxt < hdr.next_pos + 2
-            || (body[nxt - 2] else #outOfBounds -> 0) != 13
-            || (body[nxt - 1] else #outOfBounds -> 0) != 10 {
+          nxt = http_kmp_find(body, ByteSpan(off: hdr.next_pos, len: body.len - hdr.next_pos), crlf_delim);
+          if nxt < hdr.next_pos {
             err' = 1;
           } else {
             parts' = parts.push(
@@ -146,10 +148,10 @@ http1_parse_multipart(body: [int], boundary: [int], max_parts: int) -> [Multipar
                 filename: hdr.filename,
                 content_type: hdr.content_type,
                 body_off: hdr.next_pos,
-                body_len: nxt - 2 - hdr.next_pos,
+                body_len: nxt - hdr.next_pos,
               ),
             );
-            pos' = nxt + delim.len;
+            pos' = nxt + crlf_delim.len;
           };
         };
       };

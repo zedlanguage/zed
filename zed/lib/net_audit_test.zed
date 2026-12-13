@@ -1,0 +1,191 @@
+//! Adversarial regression tests for `zed/lib/net/` audit findings (HTTP/1.1, multipart, HTTP/2, HTTP/3 +
+//! QPACK, WebSocket RFC 6455, DEFLATE/GZIP, and gRPC route parsing).
+
+import net.grpc.{grpc_parse_route};
+
+import net.hpack.{hpack_encode};
+
+import net.http1.{http1_serialize_response};
+
+import net.http1_multipart.{http1_extract_boundary, http1_parse_multipart};
+
+import net.http2.{
+  H2Conn,
+  H2Frame,
+  h2_conn_new,
+  h2_conn_step,
+  h2_rst_stream_frame,
+  h2_settings_frame,
+  h2_window_update_frame,
+};
+
+import net.http3.{h3_decode_settings, qpack_decode_headers, qpack_table_new};
+
+import net.http_types.{ByteSpan, HttpHeader, HttpResponse, http_bytes_eq_str, http_str_bytes};
+
+import net.router.{deflate_compress_stream, deflate_decompress_stream, gzip_compress, gzip_decompress};
+
+import net.websocket.{ws_decode_frame};
+
+local step_ok(c: H2Conn, f: H2Frame) -> (bool, H2Conn) = match h2_conn_step(c, f) {
+  #h2ProtocolError -> (false, c),
+  #h2FlowControlError -> (false, c),
+  #h2StreamClosed -> (false, c),
+  #h2CompressionError -> (false, c),
+  out -> (true, out.conn),
+};
+
+/// Rejects caller-supplied `Content-Length` and `Transfer-Encoding` in `http1_serialize_response`.
+test_http1_serialize_response_rejects_framing_headers() -> bool {
+  r_cl = HttpResponse(
+    status: 200,
+    keep_alive: true,
+    headers: [HttpHeader(name: http_str_bytes("Content-Length"), value: http_str_bytes("999"))],
+    body: http_str_bytes("ok"),
+  );
+  cl_rejected = match http1_serialize_response(r_cl, false) { #badRequest -> true, _v -> false };
+  r_te = HttpResponse(
+    status: 200,
+    keep_alive: true,
+    headers: [HttpHeader(name: http_str_bytes("transfer-encoding"), value: http_str_bytes("chunked"))],
+    body: http_str_bytes("ok"),
+  );
+  te_rejected = match http1_serialize_response(r_te, false) { #badRequest -> true, _v -> false };
+  cl_rejected && te_rejected
+}
+
+/// Rejects `filename=` hijacking `name=`, unterminated quoted boundaries, and embedded `--boundary`.
+test_multipart_filename_hijack_and_boundary_edges() -> bool {
+  b = http_str_bytes("bnd");
+  mp = http_str_bytes(
+    "--bnd\r\nContent-Disposition: form-data; filename=\"evil.txt\"; "
+      ++ "name=\"real\"\r\n\r\nhello\r\n--bnd--\r\n",
+  );
+  p0_ok = match http1_parse_multipart(mp, b, 8) {
+    #badRequest -> false,
+    #payloadTooLarge -> false,
+    parts -> if parts.len == 1 {
+      match parts[0] {
+        #outOfBounds -> false,
+        p0 -> http_bytes_eq_str(p0.name, "real", false) && http_bytes_eq_str(p0.filename, "evil.txt", false),
+      }
+    } else { false },
+  };
+  ct_bad = http_str_bytes("multipart/form-data; boundary=\"unterminated");
+  bad_bnd = match http1_extract_boundary(ct_bad, ByteSpan(off: 0, len: ct_bad.len)) {
+    #badRequest -> true,
+    _v -> false,
+  };
+  mp_emb = http_str_bytes(
+    "--bnd\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nfoo--bndbar\r\n--bnd--\r\n",
+  );
+  emb_ok = match http1_parse_multipart(mp_emb, b, 8) {
+    #badRequest -> false,
+    #payloadTooLarge -> false,
+    parts_emb -> if parts_emb.len == 1 {
+      match parts_emb[0] { #outOfBounds -> false, pe -> pe.body_len == 11 }
+    } else { false },
+  };
+  p0_ok && bad_bnd && emb_ok
+}
+
+/// Padded `DATA` frames must debit the full payload length (`Pad Length` + data + padding).
+test_http2_padded_data_flow_control() -> bool {
+  c0 = h2_conn_new();
+  req_hdrs = [
+    HttpHeader(name: http_str_bytes(":method"), value: http_str_bytes("POST")),
+    HttpHeader(name: http_str_bytes(":path"), value: http_str_bytes("/")),
+  ];
+  enc = hpack_encode(c0.hpack_enc, req_hdrs, false);
+  (ok1, c1) = step_ok(c0, H2Frame(frame_type: 1, flags: 4, stream_id: 1, payload: enc.wire));
+  pad_payload = [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  (ok2, c2) = step_ok(c1, H2Frame(frame_type: 0, flags: 8, stream_id: 1, payload: pad_payload));
+  win_ok = match c2.streams[0] {
+    #outOfBounds -> false,
+    st0 -> c2.recv_window == 65535 - 11 && st0.recv_window == 65535 - 11,
+  };
+  ok1 && ok2 && win_ok
+}
+
+/// `SETTINGS_INITIAL_WINDOW_SIZE` must adjust existing stream send windows and detect overflow.
+test_http2_settings_initial_window_size_adjusts_streams() -> bool {
+  c0 = h2_conn_new();
+  req_hdrs = [
+    HttpHeader(name: http_str_bytes(":method"), value: http_str_bytes("GET")),
+    HttpHeader(name: http_str_bytes(":path"), value: http_str_bytes("/")),
+  ];
+  enc = hpack_encode(c0.hpack_enc, req_hdrs, false);
+  (ok1, c1) = step_ok(c0, H2Frame(frame_type: 1, flags: 4, stream_id: 1, payload: enc.wire));
+  (ok2, c2) = step_ok(c1, h2_settings_frame([(4, 1000)], false));
+  lowered = match c2.streams[0] { #outOfBounds -> false, st0 -> st0.send_window == 1000 };
+  (ok3, c3) = step_ok(c2, h2_window_update_frame(1, 2000000000));
+  ov_rejected = match h2_conn_step(c3, h2_settings_frame([(4, 2147483647)], false)) {
+    #h2FlowControlError -> true,
+    _ -> false,
+  };
+  ok1 && ok2 && lowered && ok3 && ov_rejected
+}
+
+/// Rejects `WINDOW_UPDATE`/`RST_STREAM` on idle streams and `HEADERS` on half-closed-remote streams.
+test_http2_stream_state_violations() -> bool {
+  c0 = h2_conn_new();
+  wu_idle = match h2_conn_step(c0, h2_window_update_frame(1, 100)) { #h2ProtocolError -> true, _ -> false };
+  rst_idle = match h2_conn_step(c0, h2_rst_stream_frame(1, 0)) { #h2ProtocolError -> true, _ -> false };
+  req_hdrs = [
+    HttpHeader(name: http_str_bytes(":method"), value: http_str_bytes("GET")),
+    HttpHeader(name: http_str_bytes(":path"), value: http_str_bytes("/")),
+  ];
+  enc = hpack_encode(c0.hpack_enc, req_hdrs, false);
+  (ok1, c1) = step_ok(c0, H2Frame(frame_type: 1, flags: 5, stream_id: 1, payload: enc.wire));
+  hcr_rejected = match h2_conn_step(c1, H2Frame(frame_type: 1, flags: 4, stream_id: 1, payload: enc.wire)) {
+    #h2StreamClosed -> true,
+    _ -> false,
+  };
+  wu_idle && rst_idle && ok1 && hcr_rejected
+}
+
+/// Rejects duplicate unknown HTTP/3 setting IDs and out-of-range QPACK Required Insert Count.
+test_http3_duplicate_settings_and_qpack_ric() -> bool {
+  dup_rejected = match h3_decode_settings([51, 1, 51, 2]) { #h3SettingsError -> true, _ -> false };
+  tbl = qpack_table_new(64);
+  bad_ric = match qpack_decode_headers(tbl, [5, 0], 16) { #qpackError -> true, _ -> false };
+  dup_rejected && bad_ric
+}
+
+/// Rejects non-minimal WebSocket 16-bit/64-bit payload lengths and 1-byte `CLOSE` frames.
+test_websocket_non_minimal_lengths_and_one_byte_close() -> bool {
+  nonmin16 = [129, 126, 0, 5, 104, 101, 108, 108, 111];
+  r16 = match ws_decode_frame(nonmin16, 0, false, 1024) { #wsProtocolError -> true, _ -> false };
+  nonmin64 = [129, 127, 0, 0, 0, 0, 0, 0, 0, 200];
+  r64 = match ws_decode_frame(nonmin64, 0, false, 1024) { #wsProtocolError -> true, _ -> false };
+  close1 = [136, 1, 3];
+  rc1 = match ws_decode_frame(close1, 0, false, 1024) { #wsProtocolError -> true, _ -> false };
+  r16 && r64 && rc1
+}
+
+/// Rejects trailing garbage bytes after the final DEFLATE block (and inside GZIP streams).
+test_deflate_and_gzip_reject_trailing_garbage() -> bool {
+  raw = deflate_compress_stream(http_str_bytes("hello"), 1024);
+  def_rejected = match deflate_decompress_stream(raw.push(255)) { #badRequest -> true, _ -> false };
+  gz = gzip_compress(http_str_bytes("hello"));
+  gz_bad = loop i {
+    initial .out: [int] = [];
+    while i < gz.len;
+    b = gz[i] else #outOfBounds -> 0;
+    if i == gz.len - 8 {
+      out' = out.push(255).push(b);
+    } else {
+      out' = out.push(b);
+    };
+  }.out;
+  gz_rejected = match gzip_decompress(gz_bad) { #badRequest -> true, _ -> false };
+  def_rejected && gz_rejected
+}
+
+/// Rejects gRPC routes containing extra `/` characters inside the method name.
+test_grpc_parse_route_rejects_extra_slash() -> bool = match grpc_parse_route(
+  http_str_bytes("/ArenaService/Echo/extra"),
+) {
+  #grpcUnimplemented -> true,
+  _ -> false,
+};

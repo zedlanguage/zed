@@ -97,20 +97,56 @@ mcp_has_cl_prefix(bs: Bytes) -> bool = bs.len >= 22
   && mcp_byte(bs, 14) == 58
   && mcp_byte(bs, 15) == 32;
 
-mcp_scan_digits(bs: Bytes, pos: int, acc: int, seen: int) -> McpDigits = if pos >= bs.len {
-  McpDigits(ok: seen > 0, val: acc, pos:)
-} else {
-  b = mcp_byte(bs, pos);
-  if b is int[48..=57] {
-    nv = acc * 10 + (b - 48);
-    if nv > mcp_max_frame_bytes() then McpDigits(ok: false, val: -1, pos:) else mcp_scan_digits(
-      bs,
-      pos + 1,
-      nv,
-      seen + 1,
-    )
-  } else { McpDigits(ok: seen > 0, val: acc, pos:) }
-};
+mcp_scan_digits(bs: Bytes, pos0: int, acc0: int, seen0: int) -> McpDigits {
+  lp = loop {
+    initial .pos = pos0;
+    initial .acc = acc0;
+    initial .seen = seen0;
+    initial .overflow = false;
+    initial .stop = false;
+    while pos < bs.len && !stop && !overflow;
+    b = mcp_byte(bs, pos);
+    is_d = b is int[48..=57];
+    nv = if is_d then acc * 10 + (b - 48) else acc;
+    ov = is_d && (nv > mcp_max_frame_bytes() || seen >= 16);
+    overflow' = ov;
+    stop' = !is_d;
+    if is_d && !ov {
+      acc' = nv;
+      seen' = seen + 1;
+      pos' = pos + 1;
+    };
+  };
+  if lp.overflow then McpDigits(ok: false, val: -1, pos: lp.pos) else McpDigits(
+    ok: lp.seen > 0,
+    val: lp.acc,
+    pos: lp.pos,
+  )
+}
+
+local mcp_scan_extra_headers(bs: Bytes, pos0: int) -> int {
+  lp = loop {
+    initial .p = pos0;
+    initial .done = false;
+    initial .bad = false;
+    while !done && !bad;
+    if p + 2 > bs.len || p + 16 <= bs.len && mcp_has_cl_prefix(bs.slice(p, bs.len)) {
+      bad' = true;
+    } else if mcp_byte(bs, p) == 13 && mcp_byte(bs, p + 1) == 10 {
+      p' = p + 2;
+      done' = true;
+    } else {
+      le = loop {
+        initial .q = p;
+        while q < bs.len && mcp_byte(bs, q) != 13 && mcp_byte(bs, q) != 10;
+        q' = q + 1;
+      }.q;
+      bad' = le == p || le + 1 >= bs.len || mcp_byte(bs, le) != 13 || mcp_byte(bs, le + 1) != 10;
+      p' = le + 2;
+    };
+  };
+  if lp.bad then -1 else lp.p
+}
 
 /// Verifies single JSON object `{ ... }` balance (braces and brackets), string quoting, and rejects raw
 /// controls (`< 0x20`).
@@ -153,16 +189,13 @@ mcp_parse_stdio_frame(bs: Bytes) -> McpFrame = if bs.len == 0 {
   McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: 0, body_len: 0)
 } else if mcp_has_cl_prefix(bs) {
   d = mcp_scan_digits(bs, 16, 0, 0);
-  if !d.ok || d.val <= 0 || d.pos + 4 > bs.len {
-    McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: 0, body_len: 0)
-  } else if mcp_byte(bs, d.pos) != 13
-    || mcp_byte(bs, d.pos + 1) != 10
-    || mcp_byte(bs, d.pos + 2) != 13
-    || mcp_byte(bs, d.pos + 3) != 10 {
+  if !d.ok || d.val <= 0 || d.pos + 2 > bs.len || mcp_byte(bs, d.pos) != 13 || mcp_byte(bs, d.pos + 1) != 10 {
     McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: 0, body_len: 0)
   } else {
-    bstart = d.pos + 4;
-    if bs.len - bstart != d.val || !mcp_body_well_formed(bs, bstart, d.val) {
+    bstart = mcp_scan_extra_headers(bs, d.pos + 2);
+    if bstart < 0 {
+      McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: 0, body_len: 0)
+    } else if bs.len - bstart != d.val || !mcp_body_well_formed(bs, bstart, d.val) {
       McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: bstart, body_len: d.val)
     } else {
       McpFrame(
@@ -325,4 +358,14 @@ mcp_handle_request(
     js = "{\"jsonrpc\":\"2.0\",\"id\":" ++ mcp_int_str(req_id) ++ ",\"result\":{\"shutdown\":true}}";
     McpDispatchResult(ok: true, err_code: mcp_ok(), srv: s1, result_code: 0, response_json: js)
   }
+}
+
+/// Regression: MCP stdio framing accepts optional `Content-Type`, rejects duplicate `Content-Length`, and
+/// handles iterative digit scanning cleanly.
+test_mcp_stdio_frame_content_type_and_dup_cl() -> bool {
+  valid = "Content-Length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}".bytes();
+  r_ok = mcp_parse_stdio_frame(valid);
+  dup = "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".bytes();
+  r_dup = mcp_parse_stdio_frame(dup);
+  r_ok.ok && r_ok.body_len == 2 && r_ok.body_start == valid.len - 2 && !r_dup.ok
 }

@@ -122,7 +122,7 @@ h3_decode_settings(payload: [int]) -> H3Settings | #h3SettingsError {
     initial .cap = 0;
     initial .max_fs = 65536;
     initial .blk = 0;
-    initial seen = 0;
+    initial seen: Map(int, bool) = Map();
     initial .bad = false;
     while pos < payload.len && !bad;
     match quic_decode_varint(payload, pos) {
@@ -134,14 +134,14 @@ h3_decode_settings(payload: [int]) -> H3Settings | #h3SettingsError {
           bad' = true;
         },
         vv -> {
-          bit = match iv.value { 0x01 -> 1, 0x06 -> 2, 0x07 -> 4, _ -> 0 };
-          if iv.value is int[0x02..=0x05] || bit != 0 && bitAnd(seen, bit) != 0 {
+          dup = seen.get(iv.value) else #notFound -> false;
+          if iv.value is int[0x02..=0x05] || dup {
             bad' = true;
           } else {
             cap' = if iv.value == 0x01 then vv.value else cap;
             max_fs' = if iv.value == 0x06 then vv.value else max_fs;
             blk' = if iv.value == 0x07 then vv.value else blk;
-            seen' = bitOr(seen, bit);
+            seen' = seen.set(iv.value, true);
             pos' = vv.next_off;
           };
         },
@@ -355,12 +355,12 @@ qpack_decode_headers(tbl: QpackTable, block: [int], max_headers: int) -> [HttpHe
       #hpackError -> #qpackError,
       db -> {
         max_ent = tbl.max_capacity div 32;
-        ric = if ric_enc.value == 0 { 0 } else if max_ent <= 0 { -1 } else {
+        ric = if ric_enc.value == 0 { 0 } else if max_ent <= 0 || ric_enc.value > 2 * max_ent { -1 } else {
           full = 2 * max_ent;
           max_v = tbl.insert_count + max_ent;
           wrapped = max_v - max_v mod full;
           cand = wrapped + ric_enc.value - 1;
-          if cand > max_v then cand - full else cand
+          if cand > max_v then if cand <= full then -1 else cand - full else cand
         };
         sign = bitAnd(block[ric_enc.next_off] else #outOfBounds -> 0, 0x80) != 0;
         base = if sign then ric - db.value - 1 else ric + db.value;

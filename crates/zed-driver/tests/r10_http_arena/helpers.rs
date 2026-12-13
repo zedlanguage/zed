@@ -341,6 +341,7 @@ pub fn take_byte_array(ctx: &mut RtContext, word: OwnedWord) -> Res<Vec<u8>> {
             ObjTag::Array => ctx.heap.inspect_array_items(wref)?,
             ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(wref)?,
             ObjTag::PamSeq => ctx.heap.inspect_pam_seq_items(wref)?,
+            ObjTag::FlatI64 => ctx.heap.inspect_flat_items(wref)?,
             other => return Err(format!("expected list tag, got {other:?}").into()),
         }
     };

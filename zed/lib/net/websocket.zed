@@ -263,12 +263,9 @@ ws_decode_frame(buf: [int], off: int, require_mask: bool, max_payload: int) -> W
     } else {
       (plen, p_off, bad_len) = if len7 <= 125 { (len7, off + 2, 0) } else if len7 == 126 {
         if off + 4 > buf.len { (0, 0, 1) } else {
-          (
-            shl(bitAnd(buf[off + 2] else #outOfBounds -> 0, 255), 8)
-              + bitAnd(buf[off + 3] else #outOfBounds -> 0, 255),
-            off + 4,
-            0,
-          )
+          v16 = shl(bitAnd(buf[off + 2] else #outOfBounds -> 0, 255), 8)
+            + bitAnd(buf[off + 3] else #outOfBounds -> 0, 255);
+          (v16, off + 4, if v16 < 126 then 2 else 0)
         }
       } else if off + 10 > buf.len { (0, 0, 1) } else if bitAnd(buf[off + 2] else #outOfBounds -> 0, 0x80)
         != 0 { (0, 0, 2) } else {
@@ -277,11 +274,11 @@ ws_decode_frame(buf: [int], off: int, require_mask: bool, max_payload: int) -> W
           while i < 8;
           v' = shl(v, 8) + bitAnd(buf[off + 2 + i] else #outOfBounds -> 0, 255);
         }.v;
-        (v64, off + 10, 0)
+        (v64, off + 10, if v64 <= 65535 then 2 else 0)
       };
-      if bad_len == 1 { #incomplete } else if bad_len == 2 { #wsProtocolError } else if plen > max_payload {
-        #payloadTooLarge
-      } else {
+      if bad_len == 1 { #incomplete } else if bad_len == 2 || op == 8 && plen == 1 {
+        #wsProtocolError
+      } else if plen > max_payload { #payloadTooLarge } else {
         m_len = if masked then 4 else 0;
         data_off = p_off + m_len;
         if data_off + plen > buf.len { #incomplete } else if masked {

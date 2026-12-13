@@ -115,25 +115,42 @@ lsp_scan_cl_digits(bs: Bytes, pos0: int, acc0: int, seen0: int) -> LspDigits {
   )
 }
 
-/// Validates `Content-Length: N\r\n\r\n` framing and exact payload length (`<= 16 MiB`).
-lsp_parse_frame_header(bs: Bytes) -> LspFrameCheck = if !lsp_has_cl_prefix(bs) {
-  LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0)
-} else {
-  d = lsp_scan_cl_digits(bs, 16, 0, 0);
-  if !d.ok || d.val <= 0 || d.pos + 4 > bs.len {
-    LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0)
-  } else if lsp_byte(bs, d.pos) != 13
-    || lsp_byte(bs, d.pos + 1) != 10
-    || lsp_byte(bs, d.pos + 2) != 13
-    || lsp_byte(bs, d.pos + 3) != 10 {
-    LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0)
+/// Validates `Content-Length: N\r\n[Header: val\r\n]*\r\n` framing and exact payload length (`<= 16 MiB`).
+lsp_parse_frame_header(bs: Bytes) -> LspFrameCheck {
+  bad0 = LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0);
+  d = if lsp_has_cl_prefix(bs) then lsp_scan_cl_digits(bs, 16, 0, 0) else LspDigits(
+    ok: false,
+    val: 0,
+    pos: 0,
+  );
+  if !d.ok || d.val <= 0 || d.pos + 2 > bs.len || lsp_byte(bs, d.pos) != 13 || lsp_byte(bs, d.pos + 1) != 10 {
+    bad0
   } else {
-    bstart = d.pos + 4;
-    if bs.len - bstart != d.val {
-      LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: d.val, body_start: bstart)
-    } else { LspFrameCheck(ok: true, err: jsonrpc_ok(), declared_len: d.val, body_start: bstart) }
+    lp = loop {
+      initial .p = d.pos + 2;
+      initial .done = false;
+      initial .bad = false;
+      while !done && !bad;
+      if p + 2 > bs.len || p + 16 <= bs.len && lsp_has_cl_prefix(bs.slice(p, bs.len)) {
+        bad' = true;
+      } else if lsp_byte(bs, p) == 13 && lsp_byte(bs, p + 1) == 10 {
+        p' = p + 2;
+        done' = true;
+      } else {
+        le = loop {
+          initial .q = p;
+          while q < bs.len && lsp_byte(bs, q) != 13 && lsp_byte(bs, q) != 10;
+          q' = q + 1;
+        }.q;
+        bad' = le == p || le + 1 >= bs.len || lsp_byte(bs, le) != 13 || lsp_byte(bs, le + 1) != 10;
+        p' = le + 2;
+      };
+    };
+    if lp.bad { bad0 } else if bs.len - lp.p != d.val {
+      LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: d.val, body_start: lp.p)
+    } else { LspFrameCheck(ok: true, err: jsonrpc_ok(), declared_len: d.val, body_start: lp.p) }
   }
-};
+}
 
 // --- 2. Strict Manifest Version Check & LSP Document Lifecycle ---
 lsp_server_new(major: int, minor: int, patch: int, max_docs: int) -> LspServer {
@@ -465,3 +482,13 @@ lsp_format_live_notification(
   ++ "\",\"params\":"
   ++ params_json
   ++ "}";
+
+/// Regression: LSP 3.17 framing accepts optional `Content-Type` headers and rejects duplicate
+/// `Content-Length`.
+test_lsp_frame_header_content_type_and_dup_cl() -> bool {
+  valid = "Content-Length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}".bytes();
+  r_ok = lsp_parse_frame_header(valid);
+  dup = "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".bytes();
+  r_dup = lsp_parse_frame_header(dup);
+  r_ok.ok && r_ok.declared_len == 2 && r_ok.body_start == valid.len - 2 && !r_dup.ok
+}

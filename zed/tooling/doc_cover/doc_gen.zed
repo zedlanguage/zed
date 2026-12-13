@@ -83,14 +83,6 @@ local empty_doc_fence() -> DocFence = DocFence(
   executed_ok: false,
 );
 
-local empty_dir_errors() -> [DocDirectiveError] = [];
-
-local empty_fence_errors() -> [DocFenceError] = [];
-
-local empty_doc_decls() -> [DocDecl] = [];
-
-local empty_str_list() -> [Utf8String] = [];
-
 // --- Balanced O(N log N) String Join (Avoids O(N^2) Linear Concatenation) ---
 
 /// Joins `parts` with `sep` via pairwise reduction in O(N log N) to avoid quadratic string copying.
@@ -102,7 +94,7 @@ doc_join_balanced(parts: [Utf8String], sep: Utf8String) -> Utf8String = if parts
     while cur.len > 1;
     nxt = loop {
       initial .i = 0;
-      initial .acc = empty_str_list();
+      initial .acc: [Utf8String] = [];
       while i < cur.len;
       a = cur[i] else #outOfBounds -> "";
       acc' = if i + 1 < cur.len {
@@ -122,7 +114,7 @@ doc_join_balanced(parts: [Utf8String], sep: Utf8String) -> Utf8String = if parts
 /// declarations intact for resolution and type-checking.
 doc_filter_public_decls(decls: [DocDecl]) -> [DocDecl] = loop {
   initial .i = 0;
-  initial .out = empty_doc_decls();
+  initial .out: [DocDecl] = [];
   while i < decls.len;
   d = decls[i] else #outOfBounds -> empty_doc_decl();
   if d.public && !d.doc_hidden {
@@ -231,8 +223,8 @@ doc_verify_directives(
   st = loop {
     initial i = 0;
     initial .passed = 0;
-    initial .rendered = empty_str_list();
-    initial .errs = empty_dir_errors();
+    initial .rendered: [Utf8String] = [];
+    initial .errs: [DocDirectiveError] = [];
     while i < directives.len;
     dir = directives[i] else #outOfBounds -> empty_doc_directive();
     step = doc_check_one_dir(decls, decl_idx, type_idx, dir, allow_hidden_links);
@@ -255,7 +247,7 @@ doc_check_fences(fences: [DocFence]) -> DocFenceReport {
     initial .i = 0;
     initial .passed = 0;
     initial .skipped = 0;
-    initial .errs = empty_fence_errors();
+    initial .errs: [DocFenceError] = [];
     while i < fences.len;
     f = fences[i] else #outOfBounds -> empty_doc_fence();
     res = match f.kind {

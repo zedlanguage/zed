@@ -276,18 +276,26 @@ local h2_apply_settings(conn: H2Conn, f: H2Frame) -> H2StepOut | #h2ProtocolErro
       val = h2_u32be(f.payload, off + 2);
       if id == 1 {
         c' = c with { hpack_enc = hpack_set_max_size(c.hpack_enc, val) };
+      } else if id == 4 && val > 2147483647 {
+        err' = 2;
       } else if id == 4 {
-        if val > 2147483647 {
-          err' = 2;
-        } else {
-          c' = c with { initial_window_size = val };
+        delta = val - c.initial_window_size;
+        adj = loop j {
+          initial .ss: [H2Stream] = [];
+          initial .ov = false;
+          while j < c.streams.len && !ov;
+          st = c.streams[j] else #outOfBounds -> H2Stream();
+          act = st.state is int[3..=5];
+          ns = if act then st.send_window + delta else st.send_window;
+          ov' = act && ns > 2147483647;
+          ss' = ss.push(st with { send_window = ns });
         };
+        err' = if adj.ov then 2 else err;
+        c' = if adj.ov then c else c with { initial_window_size = val, streams = adj.ss };
+      } else if id == 5 && (val < 16384 || val > 16777215) {
+        err' = 1;
       } else if id == 5 {
-        if val < 16384 || val > 16777215 {
-          err' = 1;
-        } else {
-          c' = c with { max_frame_size = val };
-        };
+        c' = c with { max_frame_size = val };
       };
     };
     if lp.err == 1 { #h2ProtocolError } else if lp.err == 2 { #h2FlowControlError } else {
@@ -306,7 +314,7 @@ local h2_apply_headers(conn: H2Conn, f: H2Frame, is_cont: bool) -> H2StepOut
     frag -> {
       (c1, slot) = h2_ensure_stream(conn, f.stream_id);
       st0 = c1.streams[slot] else #outOfBounds -> H2Stream();
-      if !is_cont && st0.state == 6 { #h2StreamClosed } else {
+      if !is_cont && (st0.state == 5 || st0.state == 6) { #h2StreamClosed } else {
         comb = if is_cont then http_append_bytes(st0.header_frag, frag) else frag;
         end_hdrs = bitAnd(f.flags, H2_FLAG_END_HEADERS) != 0;
         end_str = !is_cont && bitAnd(f.flags, H2_FLAG_END_STREAM) != 0;
@@ -342,16 +350,17 @@ local h2_apply_data(conn: H2Conn, f: H2Frame) -> H2StepOut
       slot = conn.stream_idx.get(f.stream_id) else #notFound -> -1;
       if slot < 0 { #h2StreamClosed } else {
         st0 = conn.streams[slot] else #outOfBounds -> H2Stream();
-        if st0.state != 3 && st0.state != 4 { #h2StreamClosed } else if data.len > conn.recv_window
-          || data.len > st0.recv_window { #h2FlowControlError } else {
+        flen = f.payload.len;
+        if st0.state != 3 && st0.state != 4 { #h2StreamClosed } else if flen > conn.recv_window
+          || flen > st0.recv_window { #h2FlowControlError } else {
           end_str = bitAnd(f.flags, H2_FLAG_END_STREAM) != 0;
           ns = if end_str then if st0.state == 4 then 6 else 5 else st0.state;
           st1 = st0 with {
             state = ns,
-            recv_window = st0.recv_window - data.len,
+            recv_window = st0.recv_window - flen,
             body = http_append_bytes(st0.body, data),
           };
-          c2 = h2_put_stream(conn with { recv_window = conn.recv_window - data.len }, slot, st1);
+          c2 = h2_put_stream(conn with { recv_window = conn.recv_window - flen }, slot, st1);
           H2StepOut(conn: c2, ready_stream_id: if end_str then f.stream_id else 0)
         }
       }
@@ -367,10 +376,12 @@ local h2_apply_window_update(conn: H2Conn, f: H2Frame) -> H2StepOut | #h2Protoco
       H2StepOut(conn: conn with { send_window = conn.send_window + inc })
     }
   } else {
-    (c1, slot) = h2_ensure_stream(conn, f.stream_id);
-    st0 = c1.streams[slot] else #outOfBounds -> H2Stream();
-    if st0.send_window + inc > 2147483647 { #h2FlowControlError } else {
-      H2StepOut(conn: h2_put_stream(c1, slot, st0 with { send_window = st0.send_window + inc }))
+    slot = conn.stream_idx.get(f.stream_id) else #notFound -> -1;
+    if slot < 0 { #h2ProtocolError } else {
+      st0 = conn.streams[slot] else #outOfBounds -> H2Stream();
+      if st0.send_window + inc > 2147483647 { #h2FlowControlError } else {
+        H2StepOut(conn: h2_put_stream(conn, slot, st0 with { send_window = st0.send_window + inc }))
+      }
     }
   }
 }
@@ -397,7 +408,7 @@ h2_conn_step(conn: H2Conn, f: H2Frame) -> H2StepOut
       },
       3 -> {
         slot = conn.stream_idx.get(f.stream_id) else #notFound -> -1;
-        if slot < 0 { H2StepOut(conn:) } else {
+        if slot < 0 { #h2ProtocolError } else {
           st0 = conn.streams[slot] else #outOfBounds -> H2Stream();
           H2StepOut(conn: h2_put_stream(conn, slot, st0 with { state = 6 }))
         }

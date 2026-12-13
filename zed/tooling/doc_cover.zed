@@ -95,7 +95,7 @@ local dc_name_for(i: int[0..]) -> Utf8String = "fn_"
 /// O(N log N) doc-directive checking and balanced Markdown rendering over `n` declarations.
 doc_cover_bench_doc_pipeline(n: int) -> int {
   decls = loop i {
-    initial .out = empty_doc_decls();
+    initial .out: [DocDecl] = [];
     while i < n;
     name = dc_name_for(i);
     out' = out.push(

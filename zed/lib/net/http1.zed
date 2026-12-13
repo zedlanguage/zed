@@ -465,8 +465,11 @@ http1_serialize_response(resp: HttpResponse, chunked: bool) -> [int] | #badReque
     initial .bad = false;
     while i < resp.headers.len && !bad;
     h = resp.headers[i] else #outOfBounds -> HttpHeader();
-    if !h1_all_tchar(h.name, ByteSpan(off: 0, len: h.name.len))
-      || h1_val_has_ctl(h.value, ByteSpan(off: 0, len: h.value.len)) {
+    ns = ByteSpan(off: 0, len: h.name.len);
+    if !h1_all_tchar(h.name, ns)
+      || h1_val_has_ctl(h.value, ByteSpan(off: 0, len: h.value.len))
+      || http_span_eq_str(h.name, ns, "content-length", true)
+      || http_span_eq_str(h.name, ns, "transfer-encoding", true) {
       bad' = true;
     } else {
       o1 = http_append_bytes(out, h.name).push(58).push(32);

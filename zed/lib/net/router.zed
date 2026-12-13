@@ -381,7 +381,7 @@ deflate_compress_stream(data: [int], chunk_limit: int) -> [int] {
 /// Decodes an RFC 1951 stored-block DEFLATE stream [raw], verifying `LEN ^ NLEN == 0xFFFF`.
 deflate_decompress_stream(raw: [int]) -> [int] | #badRequest {
   lp = loop {
-    initial pos = 0;
+    initial .pos = 0;
     initial .out: [int] = [];
     initial .done = false;
     initial .bad = false;
@@ -394,7 +394,7 @@ deflate_decompress_stream(raw: [int]) -> [int] | #badRequest {
       bfinal = bitAnd(hdr, 1);
       blen = (raw[pos + 1] else #outOfBounds -> 0) + shl(raw[pos + 2] else #outOfBounds -> 0, 8);
       nlen = (raw[pos + 3] else #outOfBounds -> 0) + shl(raw[pos + 4] else #outOfBounds -> 0, 8);
-      if btype != 0 || bitXor(blen, nlen) != 65535 || pos + 5 + blen > raw.len {
+      if btype != 0 || shr(hdr, 3) != 0 || bitXor(blen, nlen) != 65535 || pos + 5 + blen > raw.len {
         bad' = true;
       } else {
         out' = loop j {
@@ -407,7 +407,7 @@ deflate_decompress_stream(raw: [int]) -> [int] | #badRequest {
       };
     };
   };
-  if lp.bad then #badRequest else lp.out
+  if lp.bad || lp.pos != raw.len then #badRequest else lp.out
 }
 
 /// Compresses [data] into a valid RFC 1952 GZIP stream (header + DEFLATE blocks + CRC-32 + ISIZE).

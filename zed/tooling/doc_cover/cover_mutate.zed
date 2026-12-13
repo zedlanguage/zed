@@ -238,8 +238,6 @@ mutant_suppression_hash(
   mut_mix(h4, witness_digest)
 }
 
-local empty_mutants() -> [Mutant] = [];
-
 local dummy_mut_site() -> AstMutSite = AstMutSite(
   site_id: -1,
   op_kind: 0,
@@ -340,7 +338,7 @@ local emit_site_mutants(acc: [Mutant], s: AstMutSite) -> [Mutant] {
 /// Generates deterministic single-site H1-H13 mutants in O(N), skipping law clauses unless requested.
 mutate_generate(sites: [AstMutSite], include_laws: bool) -> [Mutant] = loop {
   initial .i = 0;
-  initial .acc = empty_mutants();
+  initial .acc: [Mutant] = [];
   while i < sites.len;
   s = sites[i] else #outOfBounds -> dummy_mut_site();
   acc' = if s.is_law_clause && !include_laws then acc else emit_site_mutants(acc, s);
