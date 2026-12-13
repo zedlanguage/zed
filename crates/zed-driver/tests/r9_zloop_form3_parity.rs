@@ -1080,8 +1080,8 @@ main() -> int {
         "expected 0 ArraySet (zero locals_buf) in batch_cond, got {array_sets}"
     );
     assert_eq!(
-        array_makes, 1,
-        "expected 1 ArrayMake (gen_state pack only, zero locals_buf) in batch_cond, got {array_makes}"
+        array_makes, 0,
+        "W2 unpacked Theta emits 0 ArrayMake (direct params, zero gen_state/locals_buf) in batch_cond, got {array_makes}"
     );
     Ok(())
 }

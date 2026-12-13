@@ -234,10 +234,10 @@ fn scaling_post_theta_form3_jit_loops_linear_and_zero_alloc() -> TestRes {
         },
     )?;
     assert_eq!(rt.heap.live_objects(), 0);
-    // Single-slot `gen_state` allocates O(1) entry bytes reused in place by Perceus (`<= 1.5x`).
+    // W2 unpacked `Theta` carries `acc` as a direct scalar parameter (`0 -> 0 B` heap allocation).
     assert_linear(
         &rep_s,
-        BytesExpectation::MustAllocate,
+        BytesExpectation::ExpectZero,
         2.0,
         PREFERRED_RATIO,
         1.5,
