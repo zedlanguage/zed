@@ -236,38 +236,54 @@ fn scan_single_binary(
     ))
 }
 
-pub(super) fn r_u16(bytes: &[u8], off: usize, le: bool) -> Result<u16, FfiCallError> {
-    let s = bytes
-        .get(off..off + 2)
-        .ok_or_else(|| FfiCallError::StaticCtorAuditError("truncated u16 field".to_owned()))?;
-    Ok(if le {
-        u16::from_le_bytes([s[0], s[1]])
-    } else {
-        u16::from_be_bytes([s[0], s[1]])
-    })
+pub(super) fn slice_at(
+    bytes: &[u8],
+    off: usize,
+    len: usize,
+    msg: &str,
+) -> Result<&[u8], FfiCallError> {
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| FfiCallError::StaticCtorAuditError(msg.to_owned()))?;
+    bytes
+        .get(off..end)
+        .ok_or_else(|| FfiCallError::StaticCtorAuditError(msg.to_owned()))
 }
 
-pub(super) fn r_u32(bytes: &[u8], off: usize, le: bool) -> Result<u32, FfiCallError> {
-    let s = bytes
-        .get(off..off + 4)
-        .ok_or_else(|| FfiCallError::StaticCtorAuditError("truncated u32 field".to_owned()))?;
-    Ok(if le {
-        u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+pub(super) fn u16_at(s: &[u8], off: usize, le: bool) -> u16 {
+    let a = [s[off], s[off + 1]];
+    if le {
+        u16::from_le_bytes(a)
     } else {
-        u32::from_be_bytes([s[0], s[1], s[2], s[3]])
-    })
+        u16::from_be_bytes(a)
+    }
 }
 
-pub(super) fn r_u64(bytes: &[u8], off: usize, le: bool) -> Result<u64, FfiCallError> {
-    let s = bytes
-        .get(off..off + 8)
-        .ok_or_else(|| FfiCallError::StaticCtorAuditError("truncated u64 field".to_owned()))?;
-    let arr = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
-    Ok(if le {
-        u64::from_le_bytes(arr)
+pub(super) fn u32_at(s: &[u8], off: usize, le: bool) -> u32 {
+    let a = [s[off], s[off + 1], s[off + 2], s[off + 3]];
+    if le {
+        u32::from_le_bytes(a)
     } else {
-        u64::from_be_bytes(arr)
-    })
+        u32::from_be_bytes(a)
+    }
+}
+
+pub(super) fn u64_at(s: &[u8], off: usize, le: bool) -> u64 {
+    let a = [
+        s[off],
+        s[off + 1],
+        s[off + 2],
+        s[off + 3],
+        s[off + 4],
+        s[off + 5],
+        s[off + 6],
+        s[off + 7],
+    ];
+    if le {
+        u64::from_le_bytes(a)
+    } else {
+        u64::from_be_bytes(a)
+    }
 }
 
 pub(super) fn read_cstr(table: &[u8], off: usize) -> &str {
@@ -310,13 +326,13 @@ fn scan_elf64(
             ));
         }
     };
-    let e_phoff = r_u64(bytes, 32, le)? as usize;
-    let e_shoff = r_u64(bytes, 40, le)? as usize;
-    let e_phentsize = r_u16(bytes, 54, le)? as usize;
-    let e_phnum = r_u16(bytes, 56, le)? as usize;
-    let e_shentsize = r_u16(bytes, 58, le)? as usize;
-    let e_shnum = r_u16(bytes, 60, le)? as usize;
-    let e_shstrndx = r_u16(bytes, 62, le)? as usize;
+    let e_phoff = u64_at(bytes, 32, le) as usize;
+    let e_shoff = u64_at(bytes, 40, le) as usize;
+    let e_phentsize = u16_at(bytes, 54, le) as usize;
+    let e_phnum = u16_at(bytes, 56, le) as usize;
+    let e_shentsize = u16_at(bytes, 58, le) as usize;
+    let e_shnum = u16_at(bytes, 60, le) as usize;
+    let e_shstrndx = u16_at(bytes, 62, le) as usize;
     let mut scanned_dyn = false;
     if e_shoff != 0 && e_shnum > 0 {
         if e_shentsize < 64 {
@@ -326,11 +342,16 @@ fn scan_elf64(
         }
         let shstrtab = elf64_shstrtab(bytes, e_shoff, e_shentsize, e_shnum, e_shstrndx, le)?;
         for idx in 0..e_shnum {
-            let sh = e_shoff + idx * e_shentsize;
-            let sh_name = r_u32(bytes, sh, le)? as usize;
-            let sh_type = r_u32(bytes, sh + 4, le)?;
-            let sh_offset = r_u64(bytes, sh + 24, le)? as usize;
-            let sh_size = r_u64(bytes, sh + 32, le)?;
+            let sh = slice_at(
+                bytes,
+                e_shoff + idx * e_shentsize,
+                64,
+                "truncated ELF64 shdr",
+            )?;
+            let sh_name = u32_at(sh, 0, le) as usize;
+            let sh_type = u32_at(sh, 4, le);
+            let sh_offset = u64_at(sh, 24, le) as usize;
+            let sh_size = u64_at(sh, 32, le);
             let name = read_cstr(shstrtab, sh_name);
             let is_ctor_type = matches!(sh_type, 14..=16);
             if sh_size > 0 && (is_ctor_type || is_elf_ctor_section_name(name)) {
@@ -353,10 +374,15 @@ fn scan_elf64(
     }
     if !scanned_dyn && e_phoff != 0 && e_phnum > 0 && e_phentsize >= 56 {
         for idx in 0..e_phnum {
-            let ph = e_phoff + idx * e_phentsize;
-            if r_u32(bytes, ph, le)? == 2 {
-                let p_off = r_u64(bytes, ph + 8, le)? as usize;
-                let p_filesz = r_u64(bytes, ph + 32, le)? as usize;
+            let ph = slice_at(
+                bytes,
+                e_phoff + idx * e_phentsize,
+                56,
+                "truncated ELF64 phdr",
+            )?;
+            if u32_at(ph, 0, le) == 2 {
+                let p_off = u64_at(ph, 8, le) as usize;
+                let p_filesz = u64_at(ph, 32, le) as usize;
                 scan_elf64_dynamic(bytes, p_off, p_filesz, le, member, out)?;
             }
         }
@@ -375,15 +401,15 @@ fn elf64_shstrtab(
     if shstrndx >= shnum {
         return Ok(&[]);
     }
-    let sh = shoff + shstrndx * shentsize;
-    let off = r_u64(bytes, sh + 24, le)? as usize;
-    let size = r_u64(bytes, sh + 32, le)? as usize;
-    let end = off.checked_add(size).ok_or_else(|| {
-        FfiCallError::StaticCtorAuditError("ELF64 shstrtab range overflow".to_owned())
-    })?;
-    bytes
-        .get(off..end)
-        .ok_or_else(|| FfiCallError::StaticCtorAuditError("truncated ELF64 shstrtab".to_owned()))
+    let sh = slice_at(
+        bytes,
+        shoff + shstrndx * shentsize,
+        64,
+        "truncated ELF64 shstrtab shdr",
+    )?;
+    let off = u64_at(sh, 24, le) as usize;
+    let size = u64_at(sh, 32, le) as usize;
+    slice_at(bytes, off, size, "truncated ELF64 shstrtab")
 }
 
 fn scan_elf64_dynamic(
@@ -394,16 +420,11 @@ fn scan_elf64_dynamic(
     member: Option<&str>,
     out: &mut Vec<CtorFinding>,
 ) -> Result<(), FfiCallError> {
-    let end = off.checked_add(size).ok_or_else(|| {
-        FfiCallError::StaticCtorAuditError("ELF64 dynamic range overflow".to_owned())
-    })?;
-    let dyn_bytes = bytes
-        .get(off..end)
-        .ok_or_else(|| FfiCallError::StaticCtorAuditError("truncated ELF64 dynamic".to_owned()))?;
+    let dyn_bytes = slice_at(bytes, off, size, "truncated ELF64 dynamic")?;
     let mut cur = 0usize;
     while cur + 16 <= dyn_bytes.len() {
-        let tag = r_u64(dyn_bytes, cur, le)?;
-        let val = r_u64(dyn_bytes, cur + 8, le)?;
+        let tag = u64_at(dyn_bytes, cur, le);
+        let val = u64_at(dyn_bytes, cur + 8, le);
         if tag == 0 {
             break;
         }

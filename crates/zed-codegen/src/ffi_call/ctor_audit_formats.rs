@@ -4,7 +4,7 @@
 
 use crate::ffi_call::FfiCallError;
 
-use super::{CtorFinding, CtorHookKind, r_u16, r_u32, r_u64, read_cstr};
+use super::{CtorFinding, CtorHookKind, read_cstr, slice_at, u16_at, u32_at, u64_at};
 
 pub(super) fn scan_macho64(
     bytes: &[u8],
@@ -17,29 +17,27 @@ pub(super) fn scan_macho64(
         ));
     }
     let le = bytes[0..4] == [0xCF, 0xFA, 0xED, 0xFE];
-    let ncmds = r_u32(bytes, 16, le)? as usize;
+    let ncmds = u32_at(bytes, 16, le) as usize;
     let mut off = 32usize;
     for _ in 0..ncmds {
-        let cmd = r_u32(bytes, off, le)?;
-        let cmdsize = r_u32(bytes, off + 4, le)? as usize;
+        let hdr = slice_at(bytes, off, 8, "truncated Mach-O 64 load command")?;
+        let cmd = u32_at(hdr, 0, le);
+        let cmdsize = u32_at(hdr, 4, le) as usize;
         if cmdsize < 8 || off.checked_add(cmdsize).is_none_or(|e| e > bytes.len()) {
             return Err(FfiCallError::StaticCtorAuditError(
                 "invalid Mach-O 64 load command size".to_owned(),
             ));
         }
+        let lc = &bytes[off..off + cmdsize];
         if cmd == 0x19 && cmdsize >= 72 {
-            let nsects = r_u32(bytes, off + 64, le)? as usize;
-            let mut s_off = off + 72;
+            let nsects = u32_at(lc, 64, le) as usize;
+            let mut s_off = 72usize;
             for _ in 0..nsects {
-                if s_off + 80 > off + cmdsize {
-                    return Err(FfiCallError::StaticCtorAuditError(
-                        "truncated Mach-O 64 section_64".to_owned(),
-                    ));
-                }
-                let sect = read_cstr(&bytes[s_off..s_off + 16], 0);
-                let seg = read_cstr(&bytes[s_off + 16..s_off + 32], 0);
-                let size = r_u64(bytes, s_off + 40, le)?;
-                let stype = r_u32(bytes, s_off + 64, le)? & 0xFF;
+                let sec = slice_at(lc, s_off, 80, "truncated Mach-O 64 section_64")?;
+                let sect = read_cstr(&sec[0..16], 0);
+                let seg = read_cstr(&sec[16..32], 0);
+                let size = u64_at(sec, 40, le);
+                let stype = u32_at(sec, 64, le) & 0xFF;
                 let is_init = matches!(stype, 0x09 | 0x0A | 0x16 | 0x17)
                     || matches!(
                         (seg, sect),
@@ -59,7 +57,7 @@ pub(super) fn scan_macho64(
                 s_off += 80;
             }
         } else if cmd == 0x1B && cmdsize >= 16 {
-            let init_addr = r_u64(bytes, off + 8, le)?;
+            let init_addr = u64_at(lc, 8, le);
             if init_addr != 0 {
                 out.push(CtorFinding {
                     member: member.map(str::to_owned),
@@ -97,30 +95,32 @@ pub(super) fn scan_pe_coff(
     out: &mut Vec<CtorFinding>,
 ) -> Result<(), FfiCallError> {
     let coff_off = if bytes.len() >= 64 && &bytes[0..2] == b"MZ" {
-        r_u32(bytes, 60, true)? as usize + 4
+        u32_at(bytes, 60, true) as usize + 4
     } else {
         0
     };
-    let nsects = r_u16(bytes, coff_off + 2, true)? as usize;
-    let sym_off = r_u32(bytes, coff_off + 8, true)? as usize;
-    let nsyms = r_u32(bytes, coff_off + 12, true)? as usize;
-    let opt_sz = r_u16(bytes, coff_off + 16, true)? as usize;
+    let coff = slice_at(bytes, coff_off, 20, "truncated PE/COFF header")?;
+    let nsects = u16_at(coff, 2, true) as usize;
+    let sym_off = u32_at(coff, 8, true) as usize;
+    let nsyms = u32_at(coff, 12, true) as usize;
+    let opt_sz = u16_at(coff, 16, true) as usize;
     let opt_off = coff_off + 20;
     if opt_sz >= 2 {
-        let magic = r_u16(bytes, opt_off, true)?;
+        let opt = slice_at(bytes, opt_off, opt_sz, "truncated PE optional header")?;
+        let magic = u16_at(opt, 0, true);
         let dd_rel = match magic {
             0x010B => Some((92usize, 96usize)),
             0x020B => Some((108usize, 112usize)),
             _ => None,
         };
         if let Some((cnt_rel, dd_start)) = dd_rel
-            && opt_sz >= dd_start + 80
+            && opt.len() >= dd_start + 80
         {
-            let count = r_u32(bytes, opt_off + cnt_rel, true)?;
+            let count = u32_at(opt, cnt_rel, true);
             if count > 9 {
-                let tls_off = opt_off + dd_start + 9 * 8;
-                let rva = r_u32(bytes, tls_off, true)?;
-                let sz = r_u32(bytes, tls_off + 4, true)?;
+                let tls_off = dd_start + 9 * 8;
+                let rva = u32_at(opt, tls_off, true);
+                let sz = u32_at(opt, tls_off + 4, true);
                 if rva != 0 && sz > 0 {
                     out.push(CtorFinding {
                         member: member.map(str::to_owned),
@@ -139,13 +139,15 @@ pub(super) fn scan_pe_coff(
     };
     let sec_base = opt_off + opt_sz;
     for i in 0..nsects {
-        let s_off = sec_base + i * 40;
-        let raw = bytes.get(s_off..s_off + 8).ok_or_else(|| {
-            FfiCallError::StaticCtorAuditError("truncated PE/COFF section header".to_owned())
-        })?;
-        let name = pe_section_name(bytes, raw, strtab_off);
-        let vsz = r_u32(bytes, s_off + 8, true)?;
-        let rsz = r_u32(bytes, s_off + 16, true)?;
+        let sec = slice_at(
+            bytes,
+            sec_base + i * 40,
+            40,
+            "truncated PE/COFF section header",
+        )?;
+        let name = pe_section_name(bytes, &sec[0..8], strtab_off);
+        let vsz = u32_at(sec, 8, true);
+        let rsz = u32_at(sec, 16, true);
         let eff_sz = u64::from(vsz.max(rsz));
         let is_ctor = name.starts_with(".CRT$XC")
             || name.starts_with(".CRT$XI")

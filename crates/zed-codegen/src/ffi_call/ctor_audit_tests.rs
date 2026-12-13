@@ -318,8 +318,7 @@ fn covers_elf_be_phdr_dynamic_tags_and_ar_error_paths() {
 
     // Low-level helpers + ar header errors.
     assert_eq!(read_cstr(b"abc", 10), "");
-    assert!(r_u16(&[0], 0, true).is_err() && r_u32(&[0; 2], 0, true).is_err());
-    assert!(r_u64(&[0; 4], 0, true).is_err());
+    assert!(slice_at(&[0], 0, 2, "t").is_err() && slice_at(&[0], usize::MAX, 1, "o").is_err());
     assert!(audit_ffi_library_bytes("t.a", b"!<arch>\nshort", &CtorAuditPolicy::strict()).is_err());
     let mut bad_magic = b"!<arch>\n".to_vec();
     bad_magic.extend_from_slice(&[b' '; 60]);
