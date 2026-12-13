@@ -173,8 +173,14 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() -> Result<
     assert_eq!(run_abi(&mut ctx, &a1), 0);
     let ow_row = take_owned(&ctx, out_row)?;
     let ow_col = take_owned(&ctx, out_col)?;
-    assert_eq!(ctx.heap.inspect_flat_i64_slice(ow_row.as_ref())?[4], 9);
-    assert_eq!(ctx.heap.inspect_flat_i64_slice(ow_col.as_ref())?[3], 10);
+    assert_eq!(
+        ctx.heap.inspect_flat_i64_slice(ow_row.as_ref(&ctx.heap)?)?[4],
+        9
+    );
+    assert_eq!(
+        ctx.heap.inspect_flat_i64_slice(ow_col.as_ref(&ctx.heap)?)?[3],
+        10
+    );
     ctx.heap.release(ow_row).map_err(|e| e.error)?;
     ctx.heap.release(ow_col).map_err(|e| e.error)?;
 
