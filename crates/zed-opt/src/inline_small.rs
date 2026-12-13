@@ -79,7 +79,7 @@ pub struct InlineSmallStats {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CalleeEligibility {
-    Eligible { node_count: usize },
+    Eligible(usize, bool),
     Recursive,
     ImpureOrSpecial,
     TooLarge,
@@ -87,6 +87,7 @@ enum CalleeEligibility {
 
 struct InlineEnv<'a> {
     cfg: &'a InlineSmallConfig,
+    recursive: Vec<bool>,
     cryptosafe: Vec<bool>,
     eligibility: Vec<CalleeEligibility>,
     module_budget: usize,
@@ -234,7 +235,7 @@ fn classify_callee(
         return CalleeEligibility::ImpureOrSpecial;
     };
     let mut work = vec![fdef.body];
-    let (mut node_count, mut gamma_count) = (0usize, 0usize);
+    let (mut node_count, mut gamma_count, mut has_direct_calls) = (0usize, 0usize, false);
     while let Some(rid) = work.pop() {
         if let Some(reg) = module.regions.get(rid) {
             for &nid in &reg.nodes {
@@ -243,12 +244,10 @@ fn classify_callee(
                 };
                 node_count += 1;
                 match node.kind {
-                    NodeKind::Const(_)
-                    | NodeKind::Prim(_)
-                    | NodeKind::LoadParam { .. }
-                    | NodeKind::Apply {
+                    NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::LoadParam { .. } => {}
+                    NodeKind::Apply {
                         target: ApplyTarget::Direct(_),
-                    } => {}
+                    } => has_direct_calls = true,
                     NodeKind::Gamma { branches } => {
                         gamma_count += 1;
                         if let Some(brs) = module.gamma_branches(branches) {
@@ -273,7 +272,7 @@ fn classify_callee(
     if node_count > cfg.max_callee_nodes || gamma_count > cfg.max_gamma_nodes {
         return CalleeEligibility::TooLarge;
     }
-    CalleeEligibility::Eligible { node_count }
+    CalleeEligibility::Eligible(node_count, has_direct_calls)
 }
 
 fn collect_func_regions_with_theta(module: &ZirModule, body: RegionId) -> Vec<(RegionId, bool)> {
@@ -316,7 +315,13 @@ fn check_call_eligible(
         return None;
     }
     let node_count = match env.eligibility[callee_idx] {
-        CalleeEligibility::Eligible { node_count } => node_count,
+        CalleeEligibility::Eligible(node_count, has_direct_calls) => {
+            if env.recursive[caller_idx] && has_direct_calls {
+                stats.skipped_recursive += 1;
+                return None;
+            }
+            node_count
+        }
         CalleeEligibility::Recursive => {
             stats.skipped_recursive += 1;
             return None;
@@ -454,6 +459,7 @@ pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> 
     };
     let mut env = InlineEnv {
         cfg,
+        recursive,
         cryptosafe,
         eligibility,
         module_budget,

@@ -322,3 +322,74 @@ fn inline_small_covers_zero_result_callee_and_arity_mismatch() {
     let st = inline_small_helpers(&mut zir, &InlineSmallConfig::default());
     assert_eq!(st.inlined_calls, 0);
 }
+
+#[test]
+fn inline_small_skips_non_leaf_callee_inside_recursive_caller() {
+    use zed_intern::SymId;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::builder::{ModuleBuilder, ParamSpec};
+    use zed_zir::{ApplyTarget, ConstVal, EdgeFact, PrimOp, ZirType};
+
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let fi = EdgeFact::typed(ZirType::Int);
+    let pspec = [ParamSpec {
+        name: None,
+        fact: fi.clone(),
+    }];
+
+    // Leaf helper C: returns x + 1
+    let (f_c, body_c, p_c) = b.begin_function(SymId(20), &pspec, false, sp).expect("fc");
+    let (_, one) = b
+        .emit_const(body_c, ConstVal::Int(Int::from(1i64)), fi.clone(), sp)
+        .expect("1");
+    let (_, c_add) = b
+        .emit_prim(body_c, PrimOp::Add, &[p_c[0], one], fi.clone(), sp)
+        .expect("ca");
+    b.set_region_results(body_c, &[c_add]).expect("resc");
+
+    // Non-leaf small helper B: calls C(x)
+    let (f_b, body_b, p_b) = b.begin_function(SymId(21), &pspec, false, sp).expect("fb");
+    let (_, b_out) = b
+        .emit_apply(
+            body_b,
+            ApplyTarget::Direct(f_c),
+            &p_b,
+            std::slice::from_ref(&fi),
+            sp,
+        )
+        .expect("callc");
+    b.set_region_results(body_b, &b_out).expect("resb");
+
+    // Self-recursive caller A: calls B(x) and A(x)
+    let (f_a, body_a, p_a) = b.begin_function(SymId(22), &pspec, true, sp).expect("fa");
+    b.set_entry(f_a);
+    let (_, a_b) = b
+        .emit_apply(
+            body_a,
+            ApplyTarget::Direct(f_b),
+            &p_a,
+            std::slice::from_ref(&fi),
+            sp,
+        )
+        .expect("callb");
+    let (_, a_rec) = b
+        .emit_apply(
+            body_a,
+            ApplyTarget::Direct(f_a),
+            &a_b,
+            std::slice::from_ref(&fi),
+            sp,
+        )
+        .expect("calla");
+    b.set_region_results(body_a, &a_rec).expect("resa");
+
+    let mut zir = b.finish();
+    let st = inline_small_helpers(&mut zir, &InlineSmallConfig::default());
+    // C may be inlined into B, or B skipped in A because A is recursive and B has direct calls.
+    assert!(
+        st.skipped_recursive >= 2,
+        "expected recursive caller non-leaf skip + self-call skip: {st:?}"
+    );
+}
