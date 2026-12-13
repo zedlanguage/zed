@@ -28,6 +28,7 @@ pub use strategy_driver::{
 pub use guard::unsupported_table;
 use guard::{
     optimize_and_check, run_ad_opt_pass, run_contify_scc_pass, run_reactive_and_stream_passes,
+    validate_cryptosafe_entries,
 };
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
@@ -383,23 +384,6 @@ fn optimize_residual_inner(
         report,
         egraph_certs,
     })
-}
-
-/// Verifies every `@cryptosafe` function reference points to a live function body
-/// region in `O(|cryptosafe_funcs|)` with zero heap allocations on valid modules.
-fn validate_cryptosafe_entries(module: &ZirModule) -> Result<(), DriverError> {
-    for &fid in &module.cryptosafe_funcs {
-        let valid = module
-            .funcs
-            .get(fid)
-            .is_some_and(|f| module.regions.get(f.body).is_some());
-        if !valid {
-            return Err(DriverError::Runtime(format!(
-                "invalid @cryptosafe function entry `{fid:?}`"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn run_unsupported_table_path(

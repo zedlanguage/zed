@@ -193,3 +193,20 @@ impl std::fmt::Display for MiddleEndReport {
         }
     }
 }
+
+/// Verifies every `@cryptosafe` function reference points to a live function body
+/// region in `O(|cryptosafe_funcs|)` with zero heap allocations on valid modules.
+pub(super) fn validate_cryptosafe_entries(module: &ZirModule) -> Result<(), DriverError> {
+    for &fid in &module.cryptosafe_funcs {
+        let valid = module
+            .funcs
+            .get(fid)
+            .is_some_and(|f| module.regions.get(f.body).is_some());
+        if !valid {
+            return Err(DriverError::Runtime(format!(
+                "invalid @cryptosafe function entry `{fid:?}`"
+            )));
+        }
+    }
+    Ok(())
+}
