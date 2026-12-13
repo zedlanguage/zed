@@ -42,9 +42,11 @@ local alg_of(lo: QuatF64, hi: QuatF64) -> OctF64 = OctF64(o_lo: lo, o_hi: hi);
 
 /// Scales finite [v] by `2^k` in logarithmic steps.
 local alg_scale2(v: f64, k: int) -> f64 {
-  if k == 0 { v } else if k >= 24 { alg_scale2(v * 16777216.0, k - 24) } else if k <= -24 {
-    alg_scale2(v * (1.0 / 16777216.0), k + 24)
-  } else if k > 0 { alg_scale2(v * 2.0, k - 1) } else { alg_scale2(v * 0.5, k + 1) }
+  if k == 0 { v } else if k >= 24 { alg_scale2(v * 16777216.0, k - 24) } else if k < -1022 {
+    alg_scale2(v, k + 1022) * 2.2250738585072014e-308
+  } else if k <= -24 { alg_scale2(v * (1.0 / 16777216.0), k + 24) } else if k > 0 {
+    alg_scale2(v * 2.0, k - 1)
+  } else { alg_scale2(v * 0.5, k + 1) }
 }
 
 /// Degree-13 polynomial for `(exp(x) - 1) / x` on `[-0.5, 0.5]`.
@@ -449,8 +451,8 @@ cos(x: f64) -> f64 {
 
 tan(x: f64) -> f64 = sin(x) / cos(x);
 
-exp(x: f64) -> f64 = if x != x then x else if x > 709.78 then 1.0 / 0.0 else if x
-  < -745.0 then 0.0 else alg_exp_r(x, 0);
+exp(x: f64) -> f64 = if x != x then x else if x > 709.782712893384 then 1.0 / 0.0 else if x
+  < -745.1332191019412 then 0.0 else alg_exp_r(x, 0);
 
 log(x: f64) -> f64 = if x != x || x == 1.0 / 0.0 then x else if x < 0.0 then 0.0 / 0.0 else if x
   == 0.0 then -1.0 / 0.0 else alg_ln_r(x, 0.0);
@@ -475,7 +477,7 @@ csqrt(z: ComplexF64) -> ComplexF64 {
 
 cexp(z: ComplexF64) -> ComplexF64 {
   ea = exp(z.c_re);
-  complex(ea * cos(z.c_im), ea * sin(z.c_im))
+  if z.c_im == 0.0 then complex(ea, z.c_im) else complex(ea * cos(z.c_im), ea * sin(z.c_im))
 }
 
 clog(z: ComplexF64) -> ComplexF64 = complex(log(hypot(z.c_re, z.c_im)), alg_atan2(z.c_im, z.c_re));

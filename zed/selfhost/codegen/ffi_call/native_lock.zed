@@ -118,15 +118,23 @@ hash_native_bytes(bytes: [int]) -> Digest = hasher_new(#module)
 
 /// Splits a trimmed ASCII line into whitespace-delimited non-empty tokens.
 local split_ascii_ws(line: Utf8String) -> [Utf8String] {
-  raw = line.split(" ");
-  loop i {
+  n = line.byte_len;
+  st = loop i {
     initial .out: [Utf8String] = [];
-    while i < raw.len;
-    tok = (raw[i] else #outOfBounds -> "").trim;
-    if tok != "" {
-      out' = out.push(tok);
+    initial .start = -1;
+    while i < n;
+    b = line.byte_at(i) else #outOfBounds -> 32;
+    is_ws = b == 32 || b == 9 || b == 13 || b == 12;
+    if is_ws {
+      if start >= 0 {
+        out' = out.push(line.slice(start, i));
+        start' = -1;
+      };
+    } else if start < 0 {
+      start' = i;
     };
-  }.out
+  };
+  if st.start >= 0 then st.out.push(line.slice(st.start, n)) else st.out
 }
 
 /// Checks that [hex] is strictly 64 lowercase hexadecimal ASCII characters.

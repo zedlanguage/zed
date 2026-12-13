@@ -195,7 +195,7 @@ decode_sleb128(bs: [int], off: int) -> #ok(LebDecoded) | #err(Utf8String) {
       pos' = pos + 1;
       shift' = nxt_shift;
       if bitAnd(b, 128) == 0 {
-        if bitAnd(b, 64) != 0 && nxt_shift < 64 {
+        if bitAnd(b, 64) != 0 {
           acc' = nxt_acc - shl(1, nxt_shift);
         } else {
           acc' = nxt_acc;

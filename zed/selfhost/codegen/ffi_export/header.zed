@@ -367,24 +367,27 @@ emit_c_header(arena: CTypeArena, cache: LayoutCache, manifest: ExportManifest) -
 /// Escapes special JSON string characters (`"`, `\`, `\n`, `\r`, `\t`, and `< 0x20`).
 escape_json(s: Utf8String) -> Utf8String {
   n = s.byte_len;
-  loop i {
+  st = loop i {
     initial .out = "";
+    initial .run_start = 0;
     while i < n;
     b = s.byte_at(i) else #outOfBounds -> 0;
-    piece = match b {
+    esc = match b {
       34 -> "\\\"",
       92 -> "\\\\",
       10 -> "\\n",
       13 -> "\\r",
       9 -> "\\t",
-      _ -> if b < 32 {
-        hi = bitAnd(shr(b, 4), 15);
-        lo = bitAnd(b, 15);
-        "\\u00" ++ nibble_hex(hi) ++ nibble_hex(lo)
-      } else if b <= 127 { from_codepoint(b) } else { "?" },
+      _ -> if b < 32 { "\\u00" ++ nibble_hex(bitAnd(shr(b, 4), 15)) ++ nibble_hex(bitAnd(b, 15)) } else {
+        ""
+      },
     };
-    out' = out ++ piece;
-  }.out
+    if esc != "" {
+      out' = out ++ s.slice(run_start, i) ++ esc;
+      run_start' = i + 1;
+    };
+  };
+  if st.run_start < n then st.out ++ s.slice(st.run_start, n) else st.out
 }
 
 /// Formats Rust `Debug` name for [CAbiTarget] matching `emit_abi_dump_json`.

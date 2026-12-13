@@ -143,18 +143,42 @@ emit_rodata_bitset_raw(m: ClifModule, f: ClifFunc, x_reg: Utf8String, base: int,
     fc = clif_emit(fb, "  " ++ bv ++ " = iconst.i64 " ++ int_str(base));
     (clif_emit(fc, "  " ++ uv ++ " = isub " ++ x_reg ++ ", " ++ bv), uv)
   };
-  (f2, lp) = clif_fresh_val(f1);
-  (f3, bi) = clif_fresh_val(f2);
-  (f4, adr) = clif_fresh_val(f3);
-  (f5, raw) = clif_fresh_val(f4);
-  (f6, hit) = clif_fresh_val(f5);
-  g1 = clif_emit(f6, "  ; rodata_bitset span=" ++ int_str(span) ++ " sym=" ++ ro_name);
-  g2 = clif_emit(g1, "  " ++ lp ++ " = symbol_value.i64 %" ++ ro_name);
-  g3 = clif_emit(g2, "  " ++ bi ++ " = ushr_imm " ++ u ++ ", 3");
-  g4 = clif_emit(g3, "  " ++ adr ++ " = iadd " ++ lp ++ ", " ++ bi);
-  g5 = clif_emit(g4, "  " ++ raw ++ " = load.i8 readonly " ++ adr);
-  g6 = clif_emit(g5, "  " ++ hit ++ " = band_imm " ++ raw ++ ", 1");
-  (m1, g6, hit)
+  (f2, sv) = clif_fresh_val(f1);
+  (f3, rng) = clif_fresh_val(f2);
+  (f4, load_blk) = clif_fresh_blk(f3);
+  (f5, miss_blk) = clif_fresh_blk(f4);
+  (f6, merge_blk) = clif_fresh_blk(f5);
+  (f7, lp) = clif_fresh_val(f6);
+  (f8, bi) = clif_fresh_val(f7);
+  (f9, adr) = clif_fresh_val(f8);
+  (f10, raw) = clif_fresh_val(f9);
+  (f11, raw64) = clif_fresh_val(f10);
+  (f12, bp) = clif_fresh_val(f11);
+  (f13, shv) = clif_fresh_val(f12);
+  (f14, bit) = clif_fresh_val(f13);
+  (f15, hit) = clif_fresh_val(f14);
+  (f16, z0) = clif_fresh_val(f15);
+  (f17, out_v) = clif_fresh_val(f16);
+  g1 = clif_emit(f17, "  ; rodata_bitset span=" ++ int_str(span) ++ " sym=" ++ ro_name);
+  g2 = clif_emit(g1, "  " ++ sv ++ " = iconst.i64 " ++ int_str(span));
+  g3 = clif_emit(g2, "  " ++ rng ++ " = icmp ult " ++ u ++ ", " ++ sv);
+  g4 = clif_emit(g3, "  brif " ++ rng ++ ", " ++ load_blk ++ ", " ++ miss_blk);
+  g5 = clif_emit(g4, load_blk ++ ":");
+  g6 = clif_emit(g5, "  " ++ lp ++ " = symbol_value.i64 %" ++ ro_name);
+  g7 = clif_emit(g6, "  " ++ bi ++ " = ushr_imm " ++ u ++ ", 3");
+  g8 = clif_emit(g7, "  " ++ adr ++ " = iadd " ++ lp ++ ", " ++ bi);
+  g9 = clif_emit(g8, "  " ++ raw ++ " = load.i8 readonly " ++ adr);
+  g10 = clif_emit(g9, "  " ++ raw64 ++ " = uextend.i64 " ++ raw);
+  g11 = clif_emit(g10, "  " ++ bp ++ " = band_imm " ++ u ++ ", 7");
+  g12 = clif_emit(g11, "  " ++ shv ++ " = ushr " ++ raw64 ++ ", " ++ bp);
+  g13 = clif_emit(g12, "  " ++ bit ++ " = band_imm " ++ shv ++ ", 1");
+  g14 = clif_emit(g13, "  " ++ hit ++ " = ireduce.i8 " ++ bit);
+  g15 = clif_emit(g14, "  jump " ++ merge_blk ++ "(" ++ hit ++ ")");
+  g16 = clif_emit(g15, miss_blk ++ ":");
+  g17 = clif_emit(g16, "  " ++ z0 ++ " = iconst.i8 0");
+  g18 = clif_emit(g17, "  jump " ++ merge_blk ++ "(" ++ z0 ++ ")");
+  g19 = clif_emit(g18, merge_blk ++ "(" ++ out_v ++ ": i8):");
+  (m1, g19, out_v)
 }
 
 /// Tier 5 iterative `O(log K)` balanced binary search over sorted disjoint intervals.

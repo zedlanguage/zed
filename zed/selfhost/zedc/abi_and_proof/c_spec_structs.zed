@@ -169,7 +169,7 @@ local build_struct_dep_graph(ast: AstArena, it: StringInterner, raw_structs: [Ra
             _ -> ds,
           };
         }.ds;
-        deps = deps0.remove(idx);
+        deps = deps0;
         deg1 = set_int(in_deg, idx, deps.len);
         adj1 = loop k {
           initial .a = adj;

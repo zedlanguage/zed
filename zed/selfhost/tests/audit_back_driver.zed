@@ -1,0 +1,106 @@
+//! Regression tests for confirmed `zed/selfhost/driver/` bugs (DR-01..DR-06).
+
+import driver.doc_site.md_inline.{parse_inlines};
+
+import driver.live_eval.interp_cast_str.{live_atoms_from_interner};
+
+import driver.live_eval.interp_prim.{eval_zir_prim};
+
+import driver.live_patch.digest.{compute_word_digest};
+
+import driver.s1_core.sort.{ByteEdit, apply_edits_tracked, sort_byte_edits};
+
+import driver.value_codec.{is_seq_heap_tag};
+
+import driver.workspace_fs.{resolve_unit_file, unit_path_from_file};
+
+import hash.hasher.{hasher_with_domain};
+
+import intern.interner.{interner_new};
+
+import num.float.{CanonF64, f64_to_bits};
+
+import num.int.{Int, int_as_small};
+
+import num.rat.{Rat, rat_den, rat_num};
+
+import rt.heap_tags.{obj_tag_bytes_slice, obj_tag_flat_f64, obj_tag_flat_i64, obj_tag_rope_leaf};
+
+import rt.word_atoms.{tag_atom, tag_bool, tag_int};
+
+/// DR-01: `compute_word_digest` must use exact Rust `Word::tag` and `ObjTag` discriminants.
+reg_dr01_word_digest_tags() -> bool {
+  exp_int = hasher_with_domain("zed.live_patch.word.v1")
+    .write_u8(0)
+    .write_u64(tag_int())
+    .write_u64(42).finish;
+  exp_bool = hasher_with_domain("zed.live_patch.word.v1")
+    .write_u8(0)
+    .write_u64(tag_bool())
+    .write_u64(1).finish;
+  exp_atom = hasher_with_domain("zed.live_patch.word.v1")
+    .write_u8(0)
+    .write_u64(tag_atom())
+    .write_u64(7).finish;
+  exp_str = hasher_with_domain("zed.live_patch.word.v1")
+    .write_u8(1)
+    .write_u8(obj_tag_rope_leaf())
+    .write_str("hi").finish;
+  exp_bytes = hasher_with_domain("zed.live_patch.word.v1")
+    .write_u8(1)
+    .write_u8(obj_tag_bytes_slice())
+    .write_bytes([1, 2]).finish;
+  compute_word_digest(#lwInt(42)).bytes == exp_int.bytes
+    && compute_word_digest(#lwBool(true)).bytes == exp_bool.bytes
+    && compute_word_digest(#lwAtom(7)).bytes == exp_atom.bytes
+    && compute_word_digest(#lwStr("hi")).bytes == exp_str.bytes
+    && compute_word_digest(#lwBytes([1, 2])).bytes == exp_bytes.bytes
+} test { reg_dr01_word_digest_tags() -> true }
+
+/// DR-02: `#abs` on negative `Rat` must negate it, and `NaN <= NaN` / `NaN >= NaN` must be `false`.
+reg_dr02_rat_abs_and_nan_cmp() -> bool {
+  (_, atoms) = live_atoms_from_interner(interner_new());
+  r_neg = Rat(num: Int(repr: #small(-3)), den: Int(repr: #small(2)));
+  abs_ok = match eval_zir_prim(#abs, [#vRat(r_neg)], atoms, 1024) {
+    #ok(#vRat(out)) -> match int_as_small(rat_num(out)) { #none -> false, n -> n == 3 }
+      && match int_as_small(rat_den(out)) { #none -> false, d -> d == 2 },
+    _ -> false,
+  };
+  nan = #vF64(CanonF64(bits: f64_to_bits(0.0 / 0.0)));
+  le_ok = match eval_zir_prim(#le, [nan, nan], atoms, 1024) { #ok(#vBool(b)) -> !b, _ -> false };
+  ge_ok = match eval_zir_prim(#ge, [nan, nan], atoms, 1024) { #ok(#vBool(b)) -> !b, _ -> false };
+  abs_ok && le_ok && ge_ok
+} test { reg_dr02_rat_abs_and_nan_cmp() -> true }
+
+/// DR-03: `sort_byte_edits` must prefer longer spans on equal starts, and `apply_edits_tracked` must omit
+/// empty deletion runs.
+reg_dr03_sort_edits_and_deletion_runs() -> bool {
+  sorted = sort_byte_edits(
+    [ByteEdit(start: 1, end: 2, replacement: "X"), ByteEdit(start: 1, end: 4, replacement: "LONG")],
+  );
+  first_end = match sorted[0] { #outOfBounds -> -1, e -> e.end };
+  (out, runs) = apply_edits_tracked("abcdef", [ByteEdit(start: 1, end: 3, replacement: "")]);
+  first_end == 4 && out == "adef" && runs.len == 2
+} test { reg_dr03_sort_edits_and_deletion_runs() -> true }
+
+/// DR-04: `is_seq_heap_tag` must recognize flat numeric array tags (`obj_tag_flat_i64` and
+/// `obj_tag_flat_f64`).
+reg_dr04_seq_heap_tag_flat_arrays() -> bool = is_seq_heap_tag(obj_tag_flat_i64())
+  && is_seq_heap_tag(obj_tag_flat_f64()) test { reg_dr04_seq_heap_tag_flat_arrays() -> true }
+
+/// DR-05: `resolve_unit_file` and `unit_path_from_file` must preserve filesystem root `"/"`.
+reg_dr05_root_slash_paths() -> bool {
+  resolved_ok = resolve_unit_file("/", ["foo"]) == "/foo.zed";
+  inside_ok = match unit_path_from_file("/", "/foo.zed") {
+    #ok(segs) -> segs.len == 1 && (segs[0] else #outOfBounds -> "") == "foo",
+    #err(_) -> false,
+  };
+  outside_ok = match unit_path_from_file("/", "foo.zed") { #ok(_) -> false, #err(_) -> true };
+  resolved_ok && inside_ok && outside_ok
+} test { reg_dr05_root_slash_paths() -> true }
+
+/// DR-06: `[foo][]` must fall through to shorthand cross-link `[foo]` followed by literal `"[]"`.
+reg_dr06_md_inline_empty_ref_fallthrough() -> bool {
+  nodes = parse_inlines("[foo][]");
+  match nodes[0] { #crossLink(cl) -> cl.label == "foo" && cl.target == "foo", _ -> false }
+} test { reg_dr06_md_inline_empty_ref_fallthrough() -> true }

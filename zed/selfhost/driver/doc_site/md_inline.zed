@@ -336,6 +336,10 @@ local step_bracket_link(rest: [InlFrame], fr0: InlFrame) -> [InlFrame] {
       target = str_trim(bytes_slice_str(fr.bs, close + 2, tend));
       if target.byte_len > 0 && !str_contains(target, "\n") {
         rest.push(push_inline_node(fr, #crossLink(MdCrossLinkData(label: label_raw, target:)), tend + 1))
+      } else if is_valid_cross_link_target(label_raw) {
+        rest.push(
+          push_inline_node(fr, #crossLink(MdCrossLinkData(label: label_raw, target: label_raw)), close + 1),
+        )
       } else { rest.push(fr with { pos = i + 1, buf = fr.buf ++ "[" }) }
     } else if is_valid_cross_link_target(label_raw) {
       rest.push(

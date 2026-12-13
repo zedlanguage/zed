@@ -72,7 +72,8 @@ InitTarget    = '.'? Name ':' Type                                              
               | InitBindElem % ','                                                 L6
 InitBindElem  = '.'? Name                                                          L6
 Return        = 'return' Expr % ',' ';'                                            L1
-Emit          = 'emit' Expr ';'                                                    L4
+Emit          = 'emit' PushTarget ('[' nest(Expr) ']')* '<-' Expr ';'              L4
+              | 'emit' Expr ';'                                                    L4
 While         = 'while' Expr ';'                                                   L6
 Until         = 'until' Expr ';'                                                   L6
 Break         = 'break' ';'                                                        L6
@@ -191,7 +192,7 @@ ReduceTail    = '><' Postfix ReducePolicy?                                      
               | 'into' '(' nest(OutPattern) ')' Suffix*                            L8
               | 'with' '{' nest(WithItem % ',' ','?) '}' Suffix*                   L2
               | 'with' FacetCall Suffix*                                           L7
-              | 'without' FacetCall Suffix*                                        L12
+              | 'without' (FacetCall | Name) Suffix*                               L12
 ReducePolicy  = 'compensated' | 'tree' | 'unordered'                               L9
 Range         = Infix RangeTail                                                    L3
               | ~Infix                                                             L1

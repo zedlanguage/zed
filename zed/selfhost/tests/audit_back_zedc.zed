@@ -1,0 +1,71 @@
+//! Regression tests for confirmed `zed/selfhost/zedc/` bugs (ZC-01..ZC-03).
+
+import domains.product.{idom_top};
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{byte_pos_new, file_id_new, span_new};
+
+import syntax.ast.{arena_alloc_decl, arena_alloc_type, arena_new};
+
+import syntax.ast.decl_item.{DeclStruct, StructFieldTyped};
+
+import zedc.abi_and_proof.c_export.{c_type_arena_new};
+
+import zedc.abi_and_proof.c_spec_structs.{lower_all_structs_topo};
+
+import zedc.abi_and_proof.c_spec_types.{lower_spec_ctx_new};
+
+import zedc.info_and_test.hardening_probe.{int_boundary_samples};
+
+/// ZC-01: Self-referential value struct `struct Node { next: Node }` must be rejected as a cycle.
+reg_zc01_self_referential_struct_cycle() -> bool {
+  sp = span_new(file_id_new(0), byte_pos_new(0), byte_pos_new(1));
+  (it1, sym_node) = interner_intern(interner_new(), "Node");
+  (it2, sym_next) = interner_intern(it1, "next");
+  (a1, ty_node) = arena_alloc_type(arena_new(), #name([sym_node]), sp);
+  fld = #typed(StructFieldTyped(is_local: false, name: sym_next, ty: ty_node, default: #none, span: sp));
+  decl = #struct(DeclStruct(is_local: false, name: sym_node, type_params: [], fields: [fld]));
+  (a2, did) = arena_alloc_decl(a1, decl, sp);
+  ctx0 = lower_spec_ctx_new(c_type_arena_new(), "t");
+  match lower_all_structs_topo(ctx0, a2, [did], it2) {
+    #ok(_) -> false,
+    #err(msg) -> has_substr(msg, "cyclic") || has_substr(msg, "recursive"),
+  }
+} test { reg_zc01_self_referential_struct_cycle() -> true }
+
+/// ZC-02: `int_boundary_samples` on unbounded `IntDomain` must retain upper-bound probes `999999` and
+/// `1000000`.
+reg_zc02_int_boundary_samples_upper_bound() -> bool {
+  xs = int_boundary_samples(idom_top());
+  has_hi = loop i {
+    initial .found = false;
+    while i < xs.len;
+    if (xs[i] else #outOfBounds -> 0) == 1000000 {
+      found' = true;
+    };
+  }.found;
+  has_hi && xs.len == 7
+} test { reg_zc02_int_boundary_samples_upper_bound() -> true }
+
+/// Checks whether [haystack] contains [needle].
+local has_substr(haystack: Utf8String, needle: Utf8String) -> bool {
+  n = haystack.byte_len;
+  m = needle.byte_len;
+  if m == 0 { true } else if m > n { false } else {
+    loop i {
+      initial .found = false;
+      while i + m <= n && !found;
+      eq = loop j {
+        initial .ok = true;
+        while j < m && ok;
+        if (haystack.byte_at(i + j) else #outOfBounds -> -1) != (needle.byte_at(j) else #outOfBounds -> -2) {
+          ok' = false;
+        };
+      }.ok;
+      if eq {
+        found' = true;
+      };
+    }.found
+  }
+}

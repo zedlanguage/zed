@@ -26,7 +26,7 @@ import driver.live_eval.interp_prim_coll.{
 
 import num.float.{CanonF64, canon_f64_get, f64_to_bits};
 
-import num.rat.{Rat, rat_add, rat_cmp, rat_div, rat_mul, rat_neg, rat_sub};
+import num.rat.{Rat, rat_abs, rat_add, rat_cmp, rat_div, rat_mul, rat_neg, rat_sub};
 
 import zir.ir_ops.{PrimOp};
 
@@ -272,7 +272,7 @@ local eval_unary_arith(op: PrimOp, args: [LiveVal]) -> #ok(LiveVal) | #err(LiveE
         out = if op is #neg then -x else if x < 0.0 then -x else x;
         #ok(#vF64(CanonF64(bits: f64_to_bits(out))))
       },
-      #vRat(r) -> if op is #neg then #ok(#vRat(rat_neg(r))) else #ok(#vRat(r)),
+      #vRat(r) -> #ok(#vRat(if op is #neg then rat_neg(r) else rat_abs(r))),
       _ -> #err(#runtimeError("invalid unary arithmetic operand")),
     }
   }
@@ -288,13 +288,13 @@ local eval_cmp_prim(op: PrimOp, args: [LiveVal]) -> #ok(LiveVal) | #err(LiveEval
       && !(op is #ne) { #ok(b) } else if op is #eq { #ok(#vBool(live_val_eq(a, b))) } else if op is #ne {
       #ok(#vBool(!live_val_eq(a, b)))
     } else {
-      ord: int | #none = match a {
+      ord: int | #none | #unordered = match a {
         #vInt(ia) -> match b { #vInt(ib) -> if ia < ib then -1 else if ia > ib then 1 else 0, _ -> #none },
         #vF64(fa) -> match b {
           #vF64(fb) -> {
             x = canon_f64_get(fa);
             y = canon_f64_get(fb);
-            if x < y then -1 else if x > y then 1 else 0
+            if x != x || y != y then #unordered else if x < y then -1 else if x > y then 1 else 0
           },
           _ -> #none,
         },
@@ -306,6 +306,7 @@ local eval_cmp_prim(op: PrimOp, args: [LiveVal]) -> #ok(LiveVal) | #err(LiveEval
       };
       match ord {
         #none -> #err(#runtimeError("incomparable operands")),
+        #unordered -> #ok(#vBool(false)),
         c -> #ok(#vBool(match op { #lt -> c < 0, #le -> c <= 0, #gt -> c > 0, #ge -> c >= 0, _ -> false })),
       }
     }

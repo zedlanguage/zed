@@ -143,10 +143,10 @@ compute_code_page_digest(slot: FnSlotId, version: int, alpha_hash: Digest) -> Di
 compute_word_digest(word: LiveWord) -> Digest {
   h0 = hasher_with_domain("zed.live_patch.word.v1");
   match word {
-    #lwInt(n) -> h0.write_u8(0).write_u64(1).write_u64(n).finish,
-    #lwBool(b) -> h0.write_u8(0).write_u64(2).write_u64(if b then 1 else 0).finish,
-    #lwAtom(id) -> h0.write_u8(0).write_u64(4).write_u64(id).finish,
-    #lwStr(s) -> h0.write_u8(1).write_u8(0).write_str(s).finish,
-    #lwBytes(bs) -> h0.write_u8(1).write_u8(2).write_bytes(bs).finish,
+    #lwInt(n) -> h0.write_u8(0).write_u64(2).write_u64(n).finish,
+    #lwBool(b) -> h0.write_u8(0).write_u64(1).write_u64(if b then 1 else 0).finish,
+    #lwAtom(id) -> h0.write_u8(0).write_u64(5).write_u64(id).finish,
+    #lwStr(s) -> h0.write_u8(1).write_u8(2).write_str(s).finish,
+    #lwBytes(bs) -> h0.write_u8(1).write_u8(15).write_bytes(bs).finish,
   }
 }

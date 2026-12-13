@@ -130,7 +130,7 @@ local sort_dedup_trunc_ints(xs: [int], limit: int) -> [int] {
 /// - [d]: `IntDomain` parameter domain.
 ///
 /// ## Returns
-/// Up to 5 sorted unique boundary integers within `[-1_000_000, 1_000_000]`.
+/// Sorted unique boundary integers within `[-1_000_000, 1_000_000]`.
 int_boundary_samples(d: IntDomain) -> [int] {
   lo_raw = match iv_lo(d.interval) { #finite(v) -> v, _ -> -1000000 };
   hi_raw = match iv_hi(d.interval) { #finite(v) -> v, _ -> 1000000 };
@@ -145,7 +145,7 @@ int_boundary_samples(d: IntDomain) -> [int] {
     e = extras[i] else #outOfBounds -> 0;
     acc' = if e >= lo && e <= hi then acc.push(e) else acc;
   }.acc;
-  sort_dedup_trunc_ints(c1, 5)
+  sort_dedup_trunc_ints(c1, c1.len)
 }
 
 /// Returns boundary probe values for one scalar parameter type [pt] (`boundary_samples_for_type`).

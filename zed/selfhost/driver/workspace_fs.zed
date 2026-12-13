@@ -187,7 +187,7 @@ apply_non_overlapping_edits(source: Utf8String, edits: [TextSpanEdit]) -> Utf8St
 /// ## Returns
 /// Joined filesystem path ending with `.zed`.
 resolve_unit_file(root: Utf8String, segs: [Utf8String]) -> Utf8String {
-  clean_root = match str_strip_suffix(root, "/") { #none -> root, r -> r };
+  clean_root = if root == "/" { "/" } else { match str_strip_suffix(root, "/") { #none -> root, r -> r } };
   if segs.len == 0 { clean_root } else {
     rel = loop i {
       initial .acc = "";
@@ -196,7 +196,9 @@ resolve_unit_file(root: Utf8String, segs: [Utf8String]) -> Utf8String {
       part = if i + 1 == segs.len then s ++ ".zed" else s;
       acc' = if i == 0 then part else acc ++ "/" ++ part;
     }.acc;
-    if clean_root.byte_len == 0 then rel else clean_root ++ "/" ++ rel
+    if clean_root == "/" then "/" ++ rel else if clean_root.byte_len == 0 then rel else clean_root
+      ++ "/"
+      ++ rel
   }
 }
 
@@ -211,8 +213,8 @@ resolve_unit_file(root: Utf8String, segs: [Utf8String]) -> Utf8String {
 /// ## Returns
 /// `#ok([Utf8String])` or `#err(Utf8String)`.
 unit_path_from_file(root: Utf8String, file: Utf8String) -> #ok([Utf8String]) | #err(Utf8String) {
-  clean_root = match str_strip_suffix(root, "/") { #none -> root, r -> r };
-  prefix = if clean_root.byte_len == 0 then "" else clean_root ++ "/";
+  clean_root = if root == "/" { "/" } else { match str_strip_suffix(root, "/") { #none -> root, r -> r } };
+  prefix = if clean_root == "/" then "/" else if clean_root.byte_len == 0 then "" else clean_root ++ "/";
   rel_opt = if prefix.byte_len == 0 then file else str_strip_prefix(file, prefix);
   match rel_opt {
     #none -> #err("`" ++ file ++ "` is outside package root `" ++ root ++ "`"),

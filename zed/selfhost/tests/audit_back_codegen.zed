@@ -1,0 +1,107 @@
+//! Regression tests for confirmed `zed/selfhost/codegen/` bugs (CG-01..CG-06).
+
+import codegen.abi_dual.codec.{decode_niche_word, encode_niche_word};
+
+import codegen.abi_dual.model.{DualNichePlan};
+
+import codegen.ffi_call.native_lock.{parse_native_bundle_lock};
+
+import codegen.ffi_export.header.{escape_json};
+
+import codegen.match_gen.interval_set.{emit_rodata_bitset_raw};
+
+import codegen.s1_core.bytes_util.{decode_sleb128};
+
+import codegen.s2_core.abi.{atom_table_default};
+
+import codegen.s2_core.clif.{clif_func_new, clif_module_new};
+
+import rt.word_atoms.{tag_f64};
+
+/// CG-01: 10-byte negative SLEB128 (`-2^63`) must decode with sign extension.
+reg_cg01_sleb128_i64_min() -> bool {
+  min_i64 = -9223372036854775808;
+  enc = [128, 128, 128, 128, 128, 128, 128, 128, 128, 127];
+  match decode_sleb128(enc, 0) { #ok(d) -> d.val == min_i64 && d.next_off == enc.len, #err(_) -> false }
+} test { reg_cg01_sleb128_i64_min() -> true }
+
+/// CG-02: Exact `f32` subnormals must round-trip losslessly through `decode_niche_word` /
+/// `encode_niche_word`.
+reg_cg02_f32_subnormal_niche_roundtrip() -> bool {
+  plan = DualNichePlan(
+    kind: #unboxedScalar,
+    register_bytes: 8,
+    tag_bits_eliminated: true,
+    skips_rc_on_sentinels: true,
+    abi_boundary_materializes_word: true,
+    inline_atoms: [],
+    inline_atom_len: 0,
+    singleton_wrapper_tag: 0,
+    scalar_word_tag: tag_f64(),
+    scalar_is_f32: true,
+  );
+  match decode_niche_word(plan, 1) {
+    #ok(w) -> match encode_niche_word(plan, w) { #ok(raw) -> raw == 1, #err(_) -> false },
+    #err(_) -> false,
+  }
+} test { reg_cg02_f32_subnormal_niche_roundtrip() -> true }
+
+/// CG-03: `atom_table_default` must match Rust `AtomTable::default()` built-in IDs with zero collisions.
+reg_cg03_atom_table_default_ids() -> bool {
+  at = atom_table_default();
+  at.invalid == 6
+    && at.errs == 6
+    && at.empty == 16
+    && at.stderr_port == 4294967295
+    && at.stdout_port == 4294967295
+    && at.stdin_port == 4294967295
+    && at.stdio_port == 4294967295
+    && at.clock_port == 4294967295
+} test { reg_cg03_atom_table_default_ids() -> true }
+
+/// CG-04: `emit_rodata_bitset_raw` must emit both unsigned bounds check (`icmp ult`) and bit-position shift.
+reg_cg04_rodata_bitset_bounds_and_shift() -> bool {
+  m0 = clif_module_new("test_mod");
+  f0 = clif_func_new("test_fn", ["i64"], ["i8"]);
+  (_, f1, _) = emit_rodata_bitset_raw(m0, f0, "v0", 0, 128, [1, 2, 4, 8]);
+  ir = loop i {
+    initial .acc = "";
+    while i < f1.lines.len;
+    acc' = acc ++ (f1.lines[i] else #outOfBounds -> "") ++ "\n";
+  }.acc;
+  has_substr(ir, "icmp ult") && has_substr(ir, "band_imm") && has_substr(ir, "ushr ")
+} test { reg_cg04_rodata_bitset_bounds_and_shift() -> true }
+
+/// CG-05: `parse_native_bundle_lock` must split pin lines on tabs as well as spaces.
+reg_cg05_native_lock_tab_delimited() -> bool {
+  h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  line = "native\tx86_64-unknown-linux-gnu\tlibfoo\t" ++ h ++ "\n";
+  match parse_native_bundle_lock(line) { #ok(lk) -> lk.entries.len == 1, #err(_) -> false }
+} test { reg_cg05_native_lock_tab_delimited() -> true }
+
+/// CG-06: `escape_json` must preserve valid non-ASCII UTF-8 bytes rather than replacing them with `?`.
+reg_cg06_escape_json_preserves_utf8() -> bool = escape_json("café") == "café" test {
+  reg_cg06_escape_json_preserves_utf8() -> true,
+}
+
+/// Checks whether [haystack] contains [needle].
+local has_substr(haystack: Utf8String, needle: Utf8String) -> bool {
+  n = haystack.byte_len;
+  m = needle.byte_len;
+  if m == 0 { true } else if m > n { false } else {
+    loop i {
+      initial .found = false;
+      while i + m <= n && !found;
+      eq = loop j {
+        initial .ok = true;
+        while j < m && ok;
+        if (haystack.byte_at(i + j) else #outOfBounds -> -1) != (needle.byte_at(j) else #outOfBounds -> -2) {
+          ok' = false;
+        };
+      }.ok;
+      if eq {
+        found' = true;
+      };
+    }.found
+  }
+}

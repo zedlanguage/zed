@@ -265,9 +265,9 @@ parse_build_cmd(args: [Utf8String], g_target: Utf8String | #none, g_backend: Utf
   match st.err {
     #none -> match st.cur.file {
       #none -> #err("`zedc build` requires `<FILE>`"),
-      f -> match st.cur.output {
-        #none -> #err("`zedc build` requires `-o <OUTPUT>`"),
-        o -> #ok(
+      f -> {
+        o = match st.cur.output { #none -> "", out -> out };
+        #ok(
           #build(
             BuildCliArgs(
               file: f,
@@ -291,7 +291,7 @@ parse_build_cmd(args: [Utf8String], g_target: Utf8String | #none, g_backend: Utf
               strict: st.cur.strict,
             ),
           ),
-        ),
+        )
       },
     },
     e -> #err(e),
@@ -310,6 +310,7 @@ local struct CheckScan {
   rem: Utf8String | #none,
   deny: bool,
   dot: bool,
+  inc: bool,
 }
 
 /// Applies one token at [i] to [s] during `zedc check` parsing.
@@ -319,10 +320,9 @@ local step_check_tok(s: CheckScan, args: [Utf8String], i: int) -> #ok((CheckScan
     #ok((s with { fix_p = true }, i + 1))
   } else if tok == "--verify-pins" { #ok((s with { pins = true }, i + 1)) } else if tok == "--deny-warnings" {
     #ok((s with { deny = true }, i + 1))
-  } else if tok == "--dot-assign" { #ok((s with { dot = true }, i + 1)) } else if tok == "--format"
-    || tok == "--max-safety"
-    || tok == "--opt"
-    || tok == "--remarks" {
+  } else if tok == "--dot-assign" { #ok((s with { dot = true }, i + 1)) } else if tok == "--incremental" {
+    #ok((s with { inc = true }, i + 1))
+  } else if tok == "--format" || tok == "--max-safety" || tok == "--opt" || tok == "--remarks" {
     match cli_need_val(args, i + 1, tok) {
       #err(e) -> #err(e),
       #ok(v) -> if tok == "--max-safety" { #ok((s with { max_s = v }, i + 2)) } else if tok == "--remarks" {
@@ -361,6 +361,7 @@ parse_check_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
     rem: #none,
     deny: false,
     dot: false,
+    inc: false,
   );
   st = loop {
     initial i = 0;
@@ -394,6 +395,7 @@ parse_check_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
             remarks: st.cur.rem,
             deny_warnings: st.cur.deny,
             dot_assign: st.cur.dot,
+            incremental: st.cur.inc,
           ),
         ),
       ),

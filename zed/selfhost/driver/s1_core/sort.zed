@@ -240,7 +240,7 @@ local merge_byte_edits_into(dst: [ByteEdit], cur: [ByteEdit], lo: int, mid: int,
     } else {
       ae = cur[i] else #outOfBounds -> def_e;
       be = cur[j] else #outOfBounds -> def_e;
-      if ae.start < be.start || ae.start == be.start && ae.end <= be.end {
+      if ae.start < be.start || ae.start == be.start && ae.end >= be.end {
         out' = out.push(ae);
         i' = i + 1;
       } else {
@@ -346,15 +346,17 @@ apply_edits_tracked(source: Utf8String, edits: [ByteEdit]) -> (Utf8String, [Appl
       rep_len = e.replacement.byte_len;
       out' = o1 ++ e.replacement;
       out_len' = ol1 + rep_len;
-      runs' = r1.push(
-        AppliedRun(
-          orig_start: e.start,
-          orig_end: e.end,
-          new_start: ol1,
-          new_end: ol1 + rep_len,
-          replaced: true,
-        ),
-      );
+      runs' = if rep_len > 0 {
+        r1.push(
+          AppliedRun(
+            orig_start: e.start,
+            orig_end: e.end,
+            new_start: ol1,
+            new_end: ol1 + rep_len,
+            replaced: true,
+          ),
+        )
+      } else { r1 };
       cursor' = e.end;
     };
   };
