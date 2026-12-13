@@ -63,6 +63,9 @@ mul_peephole(x: Small) -> I64 = {
     a1 = x * 1;
     am1 = x * (-1);
     am3 = x * (-3);
+    am4 = x * (-4);
+    am5 = x * (-5);
+    am7 = x * (-7);
     a = x * 2;
     b = x * 3;
     c = x * 5;
@@ -73,8 +76,10 @@ mul_peephole(x: Small) -> I64 = {
     h = x * 257;
     z0 = (x + 0) + (0 + x) + (x - 0) + (3 * x);
     dneg = x div (-1);
-    a0 + a1 + am1 + am3 + a + b + c + d + e + f + g + h + z0 + dneg
+    a0 + a1 + am1 + am3 + am4 + am5 + am7 + a + b + c + d + e + f + g + h + z0 + dneg
 };
+
+mul_general(x: Small) -> I64 = x * 11 + x * (-11);
 
 dyn_guarded(a: I64, b: I64) -> int = {
     q = a div b else #divByZero -> -7;
@@ -86,7 +91,7 @@ main() -> int = {
     p = pow2_ops(-123456789);
     o = const_odd_ops(-987654321);
     n = nonneg_div(123456);
-    m = mul_peephole(-17);
+    m = mul_peephole(-17) + mul_general(-17);
     bitXor(bitXor(p, o), bitXor(n, m))
 };
 "#;
