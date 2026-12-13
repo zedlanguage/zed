@@ -6,11 +6,10 @@
 
 use zed_domains::Interval;
 use zed_intern::SymId;
-use zed_num::Int;
 use zed_resolve::DefId;
 use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, Expr, ExprId, GenVarUpdate, GenVarUpdateKind, IndexKey,
-    RangeKind, Stmt,
+    AstArena, BindTarget, BoundaryItem, Decl, DeclId, Expr, ExprId, GenVarUpdate, GenVarUpdateKind,
+    IndexKey, RangeKind, Stmt,
 };
 use zed_types::{
     Carrier, CarrierMask, TypeArena, TypeId, TypeNode, extract_atoms, is_subtype,
@@ -20,7 +19,8 @@ use zed_types::{
 use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::gen_check::IndexedDefKey;
-use crate::gen_check::boundary_expr::{extract_const_i64, extract_index_key_const_interval};
+use crate::gen_check::boundary_expr::extract_index_key_const_interval;
+use crate::gen_check::bounds_prop::infer_indexed_key_interval_in_env;
 use crate::gen_check::loop_init::widen_carrier_type;
 use crate::gen_check::state::{FamilyTypeInfo, GenUndo, LoopBodyState};
 use crate::infer::CheckInputs;
@@ -64,6 +64,7 @@ enum CompoundWrap {
     Set,
     Array,
     Range,
+    Morphism(TypeId, TypeId, bool),
 }
 
 fn join_compound_round0(arena: &mut TypeArena, prev: TypeId, next: TypeId) -> TypeId {
@@ -98,8 +99,24 @@ fn join_pair_round0(arena: &mut TypeArena, prev: TypeId, next: TypeId) -> TypeId
                 cur_l = a;
                 cur_r = b;
             }
-            (Some(TypeNode::Morphism { .. }), Some(TypeNode::Morphism { .. })) => {
-                break join_piecewise_morphism(arena, cur_l, cur_r);
+            (
+                Some(TypeNode::Morphism {
+                    guarantee: g1,
+                    permission: p1,
+                    val: v1,
+                    finite: f1,
+                }),
+                Some(TypeNode::Morphism {
+                    guarantee: g2,
+                    permission: p2,
+                    val: v2,
+                    finite: f2,
+                }),
+            ) => {
+                let (g, p) = (arena.union([g1, g2]), arena.union([p1, p2]));
+                wraps.push(CompoundWrap::Morphism(g, p, f1 && f2));
+                cur_l = v1;
+                cur_r = v2;
             }
             _ => {
                 if cur_l == arena.never || is_subtype(arena, cur_l, cur_r).unwrap_or(false) {
@@ -118,6 +135,7 @@ fn join_pair_round0(arena: &mut TypeArena, prev: TypeId, next: TypeId) -> TypeId
             CompoundWrap::Set => arena.set(leaf),
             CompoundWrap::Array => arena.array(leaf),
             CompoundWrap::Range => arena.range(leaf),
+            CompoundWrap::Morphism(g, p, f) => arena.bounded_morphism(g, p, leaf, f),
         };
     }
     leaf
@@ -171,66 +189,30 @@ fn carrier_mask_top(arena: &mut TypeArena, mask: CarrierMask) -> TypeId {
     arena.union(parts)
 }
 
-/// Iteratively merges two disjoint piecewise morphism types `a ⊎ b` along their
-/// shared nested `Morphism` axis spine (`design/04-01 §3.2`).
-pub(crate) fn join_piecewise_morphism(arena: &mut TypeArena, lhs: TypeId, rhs: TypeId) -> TypeId {
-    let (mut spine, mut cur_l, mut cur_r) = (Vec::new(), lhs, rhs);
-    while let (
-        Some(TypeNode::Morphism {
-            guarantee: g1,
-            permission: p1,
-            val: v1,
-            finite: f1,
-        }),
-        Some(TypeNode::Morphism {
-            guarantee: g2,
-            permission: p2,
-            val: v2,
-            finite: f2,
-        }),
-    ) = (arena.get(cur_l).cloned(), arena.get(cur_r).cloned())
-    {
-        spine.push((g1, p1, f1, g2, p2, f2));
-        cur_l = v1;
-        cur_r = v2;
-    }
-    let mut acc = join_morphism_leaf(arena, cur_l, cur_r);
-    while let Some((g1, p1, f1, g2, p2, f2)) = spine.pop() {
-        let (g, p) = (arena.union([g1, g2]), arena.union([p1, p2]));
-        acc = arena.bounded_morphism(g, p, acc, f1 && f2);
-    }
-    acc
-}
-
-fn join_morphism_leaf(arena: &mut TypeArena, lhs: TypeId, rhs: TypeId) -> TypeId {
-    let (mut elems, mut stack) = (Vec::new(), vec![lhs, rhs]);
-    while let Some(ty) = stack.pop() {
-        match (ty == arena.never, arena.get(ty).cloned()) {
-            (true, _) => {}
-            (_, Some(TypeNode::Union(items))) => stack.extend(items),
-            (_, Some(TypeNode::Array { elem, .. })) => elems.push(elem),
-            _ => return arena.union([lhs, rhs]),
-        }
-    }
-    if elems.is_empty() {
-        arena.never
-    } else {
-        let e = arena.union(elems);
-        arena.array(e)
-    }
-}
-
 /// Synthesizes nested `(guarantee .. permission) -> val` morphism for `IndexedDef`.
 pub(crate) fn synthesize_indexed_morphism(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     keys: &[IndexKey],
+    boundaries: &[BoundaryItem],
     val_ty: TypeId,
 ) -> (TypeId, TypeId) {
-    let axes: Vec<(TypeId, TypeId, bool)> = keys
+    let mut axes: Vec<(TypeId, TypeId, bool)> = keys
         .iter()
         .map(|&k| classify_indexed_axis(env, inputs, k))
         .collect();
+    for b in boundaries {
+        if b.keys.len() != axes.len() {
+            continue;
+        }
+        for (ax, &bk) in b.keys.iter().enumerate() {
+            let (_, b_perm, b_fin) = classify_indexed_axis(env, inputs, bk);
+            if b_perm != env.arena.never {
+                axes[ax].1 = env.arena.union([axes[ax].1, b_perm]);
+            }
+            axes[ax].2 = axes[ax].2 && b_fin;
+        }
+    }
     let outer = if axes[0].0 != env.arena.never {
         axes[0].0
     } else {
@@ -260,14 +242,18 @@ fn classify_indexed_axis(
         IndexKey::Bound { iter, .. } => iter,
         IndexKey::Expr { expr, .. } => expr,
     };
-    if let Some(Expr::Range { start, kind, .. }) = inputs.ast.expr(expr_id) {
-        let perm = extract_const_i64(inputs.ast, inputs.interner, *start)
-            .map_or(env.arena.int_ty, |lo| {
-                env.arena.int_interval(Interval::at_least(Int::from(lo)))
-            });
+    let iv = infer_indexed_key_interval_in_env(env, inputs, key);
+    let perm = if iv.is_empty() {
+        env.arena.never
+    } else if iv == Interval::top() {
+        env.arena.int_ty
+    } else {
+        env.arena.int_interval(iv)
+    };
+    if let Some(Expr::Range { kind, .. }) = inputs.ast.expr(expr_id) {
         return (env.arena.never, perm, *kind != RangeKind::Open);
     }
-    (env.arena.never, env.arena.int_ty, false)
+    (env.arena.never, perm, false)
 }
 
 /// Records `piece_morph` and `piece_val` into `GenTable::family_types` for

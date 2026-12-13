@@ -1,0 +1,112 @@
+//! `O(min(m, n))` `FixedRing(2)` two-row ping-pong lowering for bounded 2D `IndexedDef` families (`W6`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_ring.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_prim};
+
+import check.elab.lower_local_decl.indexed_dense_ops.{
+  OptDenseMax,
+  emit_axis_len,
+  emit_dummy_elem,
+  emit_offset_idx,
+  emit_prefill_array,
+};
+
+import check.elab.lower_local_decl.indexed_dense_plan.{DenseAxisPlan, Ring2ColBoundary, Ring2Row0Boundary};
+
+import check.elab.lower_local_decl.indexed_dense_read.{DenseFamilyEntry};
+
+/// Construction bundle for lowering a lag-1 2D indexed family into two ping-pong rows (`W6`).
+///
+/// ## Fields
+/// - [def_id]: Owning family definition id.
+/// - [name]: Family identifier symbol.
+/// - [elem_ty]: Element ZIR type.
+/// - [value]: Main recurrence RHS expression.
+/// - [span]: Source span.
+/// - [axis0]: Outer row axis plan.
+/// - [axis1]: Inner column axis plan.
+/// - [i_sym]: Row axis binder symbol.
+/// - [j_sym]: Column axis binder symbol.
+/// - [row0_bounds]: Row-0 initialization boundary clauses.
+/// - [col_bounds]: Per-row fixed-column boundary clauses.
+/// - [needs_last_col]: Whether post-construction reads touch the final column.
+/// - [outer_max_lag]: Maximum outer-axis lookback lag (`<= 1`).
+struct Ring2Build {
+  def_id: DefId,
+  name: SymId,
+  elem_ty: ZirType,
+  value: ExprId,
+  span: Span,
+  axis0: DenseAxisPlan,
+  axis1: DenseAxisPlan,
+  i_sym: SymId,
+  j_sym: SymId,
+  row0_bounds: [Ring2Row0Boundary],
+  col_bounds: [Ring2ColBoundary],
+  needs_last_col: bool,
+  outer_max_lag: int,
+}
+
+/// Allocated ping-pong buffers and storage entry for a `FixedRing(2)` 2D family (`W6`).
+///
+/// ## Fields
+/// - [ctx]: Updated [ZirLowerer].
+/// - [row0]: Prefilled initial row buffer.
+/// - [scratch_row]: Prefilled secondary ping-pong row buffer.
+/// - [init_col]: Optional final-column accumulator value.
+/// - [entry]: Post-construction [DenseFamilyEntry].
+struct Ring2Buffers {
+  ctx: ZirLowerer,
+  row0: ValueId,
+  scratch_row: ValueId,
+  init_col: OptDenseMax,
+  entry: DenseFamilyEntry,
+}
+
+/// Allocates the two `O(cols)` ping-pong row buffers `(row0, scratch_row)` and optional final-column
+/// accumulator for a `FixedRing(2)` 2D family (`W6`).
+allocate_ring2_buffers(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  b: Ring2Build,
+  hi0_v: ValueId,
+  hi1_v: ValueId,
+) -> Ring2Buffers {
+  (c1, stride_v, stride_max) = emit_axis_len(ctx, reg, b.axis1.lo, hi1_v, b.axis1.hi_max, b.span);
+  row_fact = edge_fact_typed(#array(b.elem_ty));
+  (c2, dummy) = emit_dummy_elem(c1, reg, b.elem_ty, b.span);
+  (c3, row0) = emit_prefill_array(c2, reg, stride_v, #maxBound(stride_max), dummy, row_fact, b.span);
+  (c4, scratch_row) = emit_prefill_array(c3, reg, stride_v, #maxBound(stride_max), dummy, row_fact, b.span);
+  (c5, last_col_idx) = emit_offset_idx(c4, reg, hi1_v, b.axis1.lo, b.axis1.hi_max, b.span);
+  (c6, init_col) = if b.needs_last_col {
+    (c5a, c0) = zir_emit_prim(c5, reg, #arrayGet, [row0, last_col_idx], edge_fact_typed(b.elem_ty), b.span);
+    (c5b, col_arr) = zir_emit_prim(c5a, reg, #arrayMake, [c0], row_fact, b.span);
+    (c5b, #maxBound(col_arr))
+  } else { (c5, #noBound) };
+  entry: DenseFamilyEntry = #postRing2(
+    b.axis0.lo,
+    b.axis0.hi_spec,
+    hi0_v,
+    b.axis0.hi_max,
+    b.axis1.lo,
+    b.axis1.hi_spec,
+    hi1_v,
+    b.axis1.hi_max,
+    row0,
+    init_col,
+  );
+  Ring2Buffers(ctx: c6, row0:, scratch_row:, init_col:, entry:)
+}

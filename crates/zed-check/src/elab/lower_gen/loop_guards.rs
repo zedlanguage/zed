@@ -11,6 +11,7 @@ use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, Value
 
 use crate::elab::block_elab::stdio_push::{ensure_and_collect_ports, seed_region_ports};
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, pop_val};
+use crate::elab::lower_gen::unpacked::{init_unpacked_theta_body, open_unpacked_outer_gamma};
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
 use crate::elab::lower_gen_body::{LoopAdvance, LoopLowerState, LoopStage, advance_loop_theta};
 use crate::elab::lower_gen_loop_ops::push_pre_while_step;
@@ -100,16 +101,27 @@ pub(crate) fn after_loop_pre_while(
     }
     let parent = st.parent;
     ctx.cur_region = parent;
-    let int_f = EdgeFact::typed(ZirType::Int);
-    let t0 = ctx.emit_const(parent, ConstVal::Int(Int::from(0)), int_f.clone(), st.span);
-    let steps0 = ctx.emit_const(parent, ConstVal::Int(Int::from(0)), int_f, st.span);
+    if st.unpacked_gen_state {
+        open_unpacked_outer_gamma(ctx, &mut st, enter_pred, pre_fail_atom);
+        start_loop_theta_body(ctx, st, work, gen_state);
+        return;
+    }
+    let t_f = st.step_t_fact.clone();
+    let fail_f = st.carried_facts[7].clone();
+    let t0 = ctx.emit_const(parent, ConstVal::Int(Int::from(0)), t_f.clone(), st.span);
+    let steps0 = ctx.emit_const(parent, ConstVal::Int(Int::from(0)), t_f, st.span);
     let broke0 = ctx.emit_const(
         parent,
         ConstVal::Bool(false),
         EdgeFact::typed(ZirType::Bool),
         st.span,
     );
-    let unit_atom = ctx.emit_const(parent, ConstVal::Unit, EdgeFact::unknown(), st.span);
+    let unit_atom = ctx.emit_const(parent, ConstVal::Unit, fail_f, st.span);
+    let init_fail = if st.any_guard_fallible {
+        pre_fail_atom
+    } else {
+        unit_atom
+    };
     let mut fwd = vec![
         t0,
         steps0,
@@ -118,7 +130,7 @@ pub(crate) fn after_loop_pre_while(
         st.init_frames_map,
         st.init_hist_state,
         broke0,
-        pre_fail_atom,
+        init_fail,
     ];
     ensure_and_collect_ports(ctx, parent, &st.parsed.port_syms, st.span, &mut fwd);
     let fwd_specs: Vec<ParamSpec> = st
@@ -151,6 +163,11 @@ pub(crate) fn start_loop_theta_body(
     work: &mut Vec<LowerStep>,
     gen_state: &mut GenLowerState,
 ) {
+    if st.unpacked_gen_state {
+        init_unpacked_theta_body(ctx, &mut st);
+        advance_loop_theta(ctx, st, work, &mut Vec::new(), gen_state);
+        return;
+    }
     let specs: Vec<ParamSpec> = st
         .carried_facts
         .iter()
@@ -168,7 +185,8 @@ pub(crate) fn start_loop_theta_body(
     ctx.cur_region = theta_body;
     st.theta_scope_mark = Some(ctx.mark_scope());
     st.cur_locals_buf = emit_filled_locals_buf(ctx, theta_body, &st, st.skipped_atom);
-    st.step_fail_atom = ctx.emit_const(theta_body, ConstVal::Unit, EdgeFact::unknown(), st.span);
+    let fail_f = st.carried_facts[7].clone();
+    st.step_fail_atom = ctx.emit_const(theta_body, ConstVal::Unit, fail_f, st.span);
     advance_loop_theta(ctx, st, work, &mut Vec::new(), gen_state);
 }
 

@@ -448,7 +448,7 @@ fn push_local_decl_exprs(ast: &AstArena, raw: DeclId, out: &mut Vec<ExprId>) {
     }
 }
 
-pub(super) fn push_indexed_def_exprs(
+pub(crate) fn push_indexed_def_exprs(
     keys: &[IndexKey],
     value: ExprId,
     boundaries: &[BoundaryItem],

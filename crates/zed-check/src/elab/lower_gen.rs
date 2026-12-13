@@ -10,12 +10,14 @@ pub(crate) mod frames_demand;
 mod lookback;
 mod lookback_inline;
 pub(crate) mod loop_guards;
+pub(crate) mod loop_init_helpers;
 mod rec_zir;
 mod rec_zir_euler;
 mod rec_zir_work;
 mod rec_zir_work_enter;
 mod rec_zir_work_ops;
 mod resume;
+pub(crate) mod unpacked;
 
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;

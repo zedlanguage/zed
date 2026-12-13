@@ -235,6 +235,8 @@ local match_array_reduce_theta(module: ZirModule, idx: ModuleIndex, ef: Extracte
         breg: Region = module.regions[body] else #outOfBounds -> default_region();
         if t_in.len != 2
           || t_out.len != 2
+          || ef.slot < 0
+          || ef.slot > 1
           || get_int(idx.use_counts, get_int(t_out, idx_slot, -1), 1) != 0
           || !is_const_zero(module, idx, get_int(t_in, idx_slot, -1))
           || breg.params.len != 2

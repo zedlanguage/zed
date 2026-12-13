@@ -280,6 +280,19 @@ pub struct ThetaKeyOnlySplit {
     pub cryptosafe_padded_bound: Option<u64>,
 }
 
+/// Certified multi-dimensional hyperplane wavefront schedule carried on a
+/// [`ThetaLoopPlan`] (`W5`), preserving the solver's primitive integer normal
+/// and constant dependence vectors for downstream tiled wavefront codegen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThetaWavefrontSpec {
+    /// Primitive integer hyperplane normal `n ∈ Z^d` satisfying `n · d_k >= 1`
+    /// (e.g. `[1, 1]` for anti-diagonal wavefront `w(i, j) = i + j`).
+    pub normal: Vec<i64>,
+    /// Deduplicated canonical constant dependence vectors `d_k = p - p_src`
+    /// (e.g. `[[0, 1], [1, 0], [1, 1]]`).
+    pub dependence_vectors: Vec<Vec<i64>>,
+}
+
 /// Complete canonical RVSDG `Theta`-loop plan descriptor with α-invariant digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThetaLoopPlan {
@@ -301,6 +314,8 @@ pub struct ThetaLoopPlan {
     pub key_only_split: ThetaKeyOnlySplit,
     /// `true` when the loop binds an explicit step index `t`.
     pub has_step_index: bool,
+    /// Optional certified multi-dimensional hyperplane wavefront schedule (`W5`).
+    pub wavefront: Option<ThetaWavefrontSpec>,
     /// Optional debug loop name (ignored by α-invariant BLAKE3 hashing).
     pub loop_debug_name: Option<SymId>,
     /// Optional source span (ignored by α-invariant BLAKE3 hashing).
@@ -340,12 +355,21 @@ impl ThetaLoopPlan {
             demanded_bound,
             key_only_split,
             has_step_index,
+            wavefront: None,
             loop_debug_name,
             span,
             digest: Digest::from_bytes([0; 32]),
         };
         plan.digest = plan.compute_digest(interner);
         plan
+    }
+
+    /// Attaches a certified [`ThetaWavefrontSpec`] and recomputes the α-invariant digest.
+    #[must_use]
+    pub fn with_wavefront(mut self, wavefront: ThetaWavefrontSpec, interner: &Interner) -> Self {
+        self.wavefront = Some(wavefront);
+        self.digest = self.compute_digest(interner);
+        self
     }
 
     /// Recomputes the α-invariant framed BLAKE3 digest (ignoring debug names and spans).

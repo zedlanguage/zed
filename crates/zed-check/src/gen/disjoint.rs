@@ -14,7 +14,9 @@ use crate::gen_check::disjoint_cross::{
     ArmHorizon, check_residue_moduli_guarded, check_symbolic_splits, check_symbolic_vs_residue,
 };
 
-pub(crate) use self::disjoint_md::check_multi_dim_piecewise_disjointness;
+pub(crate) use self::disjoint_md::{
+    check_multi_dim_piecewise_disjointness, emit_missing_md_boundary, match_nested_family_index,
+};
 
 /// Diagnostic code: piecewise writer domains could not be statically proved disjoint
 /// and no `with reducer(...)` arbitration was declared (`design/03-04 §4.6`).

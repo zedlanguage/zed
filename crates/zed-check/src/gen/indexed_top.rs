@@ -166,7 +166,7 @@ fn check_and_bind_top_keys(env: &mut TypeEnv, inputs: &CheckInputs<'_>, keys: &[
         };
         let _ = check_expr_iter(env, inputs, expr_id, CheckMode::Synth, FnContext::default());
     }
-    bind_index_key_vars(env, keys);
+    bind_index_key_vars(env, inputs, keys);
 }
 
 fn swap_typed_unit_tables(typed: &mut TypedUnit, env: &mut TypeEnv) {

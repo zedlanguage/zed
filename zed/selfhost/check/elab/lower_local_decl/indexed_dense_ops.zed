@@ -1,0 +1,153 @@
+//! Shared ZIR array prefill, axis bound, and dense index arithmetic helpers backing
+//! `check.elab.lower_local_decl.indexed_dense*`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_ops.rs
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{
+  EdgeFact,
+  ZirType,
+  domain_summary_from_interval,
+  edge_fact_typed,
+  edge_fact_with_domain,
+  int_interval_closed,
+};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.unpacked.{int_const_fact};
+
+/// Optional static integer upper bound carried without atom propagation.
+///
+/// ## Variants
+/// - [#noBound]: No static finite upper bound.
+/// - [#maxBound]: Finite inclusive integer upper bound.
+type OptDenseMax = #noBound | #maxBound(int);
+
+/// Builds an [EdgeFact] for an integer axis with closed bounds `[lo..=hi]` when safe for `i64`.
+bounded_int_fact(lo: int, hi: int) -> EdgeFact {
+  eff_hi = if hi <= lo then lo + 1 else hi;
+  edge_fact_with_domain(edge_fact_typed(#int), domain_summary_from_interval(int_interval_closed(lo, eff_hi)))
+}
+
+/// Widens a bound-key [EdgeFact] by one step in [descending] direction so induction variables remain unboxed
+/// without singleton folding (`W3`).
+widen_axis_step_fact(base: EdgeFact, descending: bool) -> EdgeFact = match base.domain.interval {
+  #none -> edge_fact_typed(#int),
+  iv -> match (iv.lo, iv.hi) {
+    (#some(lo), #some(hi)) -> if lo < -9223372036854775806 || hi > 9223372036854775805 || lo > hi {
+      edge_fact_typed(#int)
+    } else {
+      nlo = if descending then if lo - 1 < hi - 1 then lo - 1 else hi - 1 else lo;
+      nhi = if descending then hi else if hi + 1 > lo + 1 then hi + 1 else lo + 1;
+      bounded_int_fact(nlo, nhi)
+    },
+    _ -> edge_fact_typed(#int),
+  },
+};
+
+/// Emits `(hi_v - lo + 1)` axis length and computes its static upper bound `len_max`.
+emit_axis_len(ctx: ZirLowerer, reg: RegionId, lo: int, hi_v: ValueId, hi_max: int, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+  int,
+) {
+  len_max = hi_max - lo + 1;
+  off = 1 - lo;
+  if off == 0 { (ctx, hi_v, len_max) } else {
+    (c1, cv) = zir_emit_const(ctx, reg, #int(off), int_const_fact(off), span);
+    len_f = bounded_int_fact(1, len_max);
+    (c2, v) = zir_emit_prim(c1, reg, #add, [hi_v, cv], len_f, span);
+    (c2, v, len_max)
+  }
+}
+
+/// Emits `(idx_v - lo)` dense array offset expression for a bounded axis.
+emit_offset_idx(ctx: ZirLowerer, reg: RegionId, idx_v: ValueId, lo: int, hi_max: int, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = if lo == 0 { (ctx, idx_v) } else {
+  (c1, lo_v) = zir_emit_const(ctx, reg, #int(lo), int_const_fact(lo), span);
+  off_f = bounded_int_fact(0, if hi_max - lo > 0 then hi_max - lo else 1);
+  zir_emit_prim(c1, reg, #sub, [idx_v, lo_v], off_f, span)
+};
+
+/// Emits flattened row-major 2D dense offset `(i - lo0) * stride + (j - lo1)`.
+emit_flat_2d_idx(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  i_v: ValueId,
+  j_v: ValueId,
+  lo0: int,
+  lo1: int,
+  stride_v: ValueId,
+  total_max: OptDenseMax,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  int_f = match total_max { #noBound -> edge_fact_typed(#int), #maxBound(m) -> bounded_int_fact(0, m) };
+  hi_cap = match total_max { #noBound -> 1000000, #maxBound(m) -> m };
+  (c1, oi) = emit_offset_idx(ctx, reg, i_v, lo0, hi_cap, span);
+  (c2, oj) = emit_offset_idx(c1, reg, j_v, lo1, hi_cap, span);
+  (c3, row_off) = zir_emit_prim(c2, reg, #mul, [oi, stride_v], int_f, span);
+  zir_emit_prim(c3, reg, #add, [row_off, oj], int_f, span)
+}
+
+/// Emits a zero-initialized dummy element value matching [elem_ty] for dense array prefill.
+emit_dummy_elem(ctx: ZirLowerer, reg: RegionId, elem_ty: ZirType, span: Span) -> (ZirLowerer, ValueId) {
+  match elem_ty {
+    #int -> zir_emit_const(ctx, reg, #int(0), int_const_fact(0), span),
+    #bool -> zir_emit_const(ctx, reg, #bool(false), edge_fact_typed(#bool), span),
+    _ -> zir_emit_const(ctx, reg, #unit, edge_fact_typed(#unit), span),
+  }
+}
+
+/// Emits a `Theta` loop prefilling a dense array of [len_v] copies of [fill_val].
+emit_prefill_array(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  len_v: ValueId,
+  len_max: OptDenseMax,
+  fill_val: ValueId,
+  arr_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, empty) = zir_emit_prim(ctx, reg, #arrayMake, [], arr_fact, span);
+  idx_f = match len_max { #noBound -> edge_fact_typed(#int), #maxBound(m) -> bounded_int_fact(0, m + 1) };
+  bool_f = edge_fact_typed(#bool);
+  (c2, z0) = zir_emit_const(c1, reg, #int(0), idx_f, span);
+  (c3, enter) = zir_emit_prim(c2, reg, #lt, [z0, len_v], bool_f, span);
+  (c4, br_zero, pz) = zir_create_region(c3, #gammaBranch, [param_spec_new(arr_fact)]);
+  c5 = zir_set_region_results(c4, br_zero, [pz[0] else #outOfBounds -> empty]);
+  (c6, br_run, pr) = zir_create_region(c5, #gammaBranch, [param_spec_new(arr_fact)]);
+  (c7, tbody, tp) = zir_create_region(c6, #thetaBody, [param_spec_new(idx_f), param_spec_new(arr_fact)]);
+  p_k = tp[0] else #outOfBounds -> z0;
+  p_a = tp[1] else #outOfBounds -> empty;
+  (c8, next_a) = zir_emit_prim(c7, tbody, #arrayPush, [p_a, fill_val], arr_fact, span);
+  (c9, one) = zir_emit_const(c8, tbody, #int(1), int_const_fact(1), span);
+  (c10, next_k) = zir_emit_prim(c9, tbody, #add, [p_k, one], idx_f, span);
+  (c11, cont) = zir_emit_prim(c10, tbody, #lt, [next_k, len_v], bool_f, span);
+  c12 = zir_set_region_results(c11, tbody, [cont, next_k, next_a]);
+  (c13, touts) = zir_emit_theta(
+    c12,
+    br_run,
+    tbody,
+    [z0, pr[0] else #outOfBounds -> empty],
+    [idx_f, arr_fact],
+    span,
+  );
+  c14 = zir_set_region_results(c13, br_run, [touts[1] else #outOfBounds -> empty]);
+  zir_emit_gamma(c14, reg, enter, [empty], [br_zero, br_run], arr_fact, span)
+}

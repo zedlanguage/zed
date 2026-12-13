@@ -19,7 +19,7 @@ use crate::elab::block_elab::TypeFactCache;
 use crate::elab::block_plan::{BlockStmtSlice, BranchSpec};
 use crate::elab::lower_expr_coll::CollStep;
 use crate::elab::lower_expr_record::RecordStep;
-use crate::elab::lower_local_decl::LocalFuncStep;
+use crate::elab::lower_local_decl::{DenseFamilyEntry, DenseReadMode, LocalFuncStep};
 use crate::elab::lower_r3_ops::R3Step;
 use crate::elab::lower_remap::RemapStep;
 pub(crate) use crate::elab::lower_ty::{emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit};
@@ -275,6 +275,11 @@ pub(crate) enum LowerStep {
     DiscardGuard(Box<crate::elab::lower_discard::DiscardGuardStep>),
     FinishMustConsume(SymId, Span),
     FinishPortPush(SymId, Span),
+    FinishDenseFamilyRead {
+        mode: DenseReadMode,
+        fact: EdgeFact,
+        span: Span,
+    },
 }
 
 pub(crate) struct ZirLowerer<'a> {
@@ -306,6 +311,8 @@ pub(crate) struct ZirLowerer<'a> {
     pub(crate) ty_cache: TypeFactCache,
     pub(crate) pending_ad: crate::elab::lower_ad::PendingAdState,
     pub(crate) cur_fn_has_fuel: bool,
+    pub(crate) active_blocks: Vec<ExprId>,
+    pub(crate) dense_families: FastHashMap<DefId, DenseFamilyEntry>,
     pub(crate) first_err: Option<ElabError>,
 }
 
@@ -345,6 +352,8 @@ impl<'a> ZirLowerer<'a> {
             ty_cache: TypeFactCache::new(),
             pending_ad: crate::elab::lower_ad::PendingAdState::default(),
             cur_fn_has_fuel: false,
+            active_blocks: Vec::new(),
+            dense_families: FastHashMap::default(),
             first_err: None,
         }
     }

@@ -27,7 +27,7 @@ use crate::gen_check::disjoint::PiecewiseDomain;
 use crate::gen_check::state::IndexedDefState;
 use crate::gen_check::{
     E_GEN_BOUNDARY_COLLISION, E_GEN_FORWARD_READ, E_GEN_MISSING_BOUNDARY, E_GEN_UNBOUNDED_LOOKBACK,
-    emit_gen_error,
+    IndexedWavefrontPlan, emit_gen_error,
 };
 use crate::infer::CheckInputs;
 
@@ -41,12 +41,14 @@ pub(crate) fn check_indexed_def_boundaries(
     inputs: &CheckInputs<'_>,
     state: &IndexedDefState,
     bound_keys: &[SymId],
-) -> (Option<BoundaryCoverageResult>, Vec<MultiDimObligation>) {
+) -> (
+    Option<BoundaryCoverageResult>,
+    Vec<MultiDimObligation>,
+    Option<IndexedWavefrontPlan>,
+) {
     if state.keys.len() >= 2 {
-        return (
-            None,
-            check_indexed_def_multi_dim(env, inputs, state, bound_keys),
-        );
+        let (obs, wf) = check_indexed_def_multi_dim(env, inputs, state, bound_keys);
+        return (None, obs, wf);
     }
     let idx_var = bound_keys.first().copied();
     let dom_iv = state
@@ -62,7 +64,7 @@ pub(crate) fn check_indexed_def_boundaries(
     let (const_bounds, sym_bounds) = collect_1d_boundaries(inputs, state);
     report_1d_boundary_collisions(env, inputs, state.name, dom_iv, &const_bounds, &sym_bounds);
     if !state.self_recursive {
-        return (Some(check_1d_boundary_coverage(&[], &[])), Vec::new());
+        return (Some(check_1d_boundary_coverage(&[], &[])), Vec::new(), None);
     }
     let (prior_const, prior_sym) = collect_prior_1d_pieces(env, state.name);
     let mut all_const_cov = const_bounds;
@@ -105,7 +107,7 @@ pub(crate) fn check_indexed_def_boundaries(
         &prior_sym,
         &sym_demands,
     );
-    (Some(cov), Vec::new())
+    (Some(cov), Vec::new(), None)
 }
 
 fn report_uncovered_1d_sym(

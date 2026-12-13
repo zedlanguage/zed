@@ -35,13 +35,19 @@ import check.elab.{ElabError};
 
 import check.elab.lower_expr_step.{ZirLowerer};
 
+import check.elab.lower_gen.loop_init_helpers.{resolve_frame_tracking};
+
 import check.elab.lower_gen.resume.{GenLowerFrame, resume_gen_frame};
+
+import check.elab.lower_gen.unpacked.{build_loop_carried_facts_unpacked, can_use_unpacked_gen_state};
 
 import check.elab.lower_gen_for.{for_lower_state_new};
 
+import check.elab.lower_gen_parse.{ParsedLoopBody};
+
 import check.elab.lower_gen_plan.{extract_unit_theta_plans};
 
-import check.s4_core.plan_types.{RecShapeGraph};
+import check.s4_core.plan_types.{GenLoopPlan, RecShapeGraph};
 
 import check.s4_core.typed_unit.{TypedUnit};
 
@@ -157,4 +163,20 @@ finalize_gen_unit_checked(
       }
     },
   }
+}
+
+/// Checks whether a generation loop plan qualifies for direct unpacked `Theta` lowering and computes its
+/// carried/result `EdgeFact` vectors (`W2`).
+plan_unpacked_loop_facts(
+  plan: GenLoopPlan,
+  parsed: ParsedLoopBody,
+  step_t_fact: EdgeFact,
+  gen_facts: [EdgeFact],
+  locals_fact: EdgeFact,
+  hist_fact: EdgeFact,
+) -> (bool, [EdgeFact], [EdgeFact]) {
+  ft = resolve_frame_tracking(plan, false, #noDemand);
+  ok = can_use_unpacked_gen_state(plan, parsed, ft.enabled, false, hist_fact);
+  (carried, res) = build_loop_carried_facts_unpacked(step_t_fact, gen_facts, locals_fact, false);
+  (ok, carried, res)
 }

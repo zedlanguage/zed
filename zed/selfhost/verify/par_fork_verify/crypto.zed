@@ -87,6 +87,7 @@ local def_theta_plan() -> ThetaLoopPlan = ThetaLoopPlan(
   demanded_bound: #none,
   key_only_split: theta_key_only_split_default(),
   has_step_index: false,
+  wavefront: #none,
   loop_debug_name: #none,
   span: span_synthetic(),
   digest: digest_zero(),

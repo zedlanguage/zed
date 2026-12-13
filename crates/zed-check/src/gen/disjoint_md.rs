@@ -3,9 +3,14 @@
 //! 2. `O(w log^d w)` pure interval box sweep via [`check_multi_dim_boundary_collisions`],
 //! 3. Bounded exact pairwise check (`w <= 64`) with `O(w)` fail-closed `#assertEmpty`.
 
+use zed_intern::SymId;
 use zed_span::Span;
+use zed_syntax::ast::{AstArena, Expr, ExprId};
 
+use crate::env::TypeEnv;
 use crate::gen_check::boundary::{MultiDimBoundary, check_multi_dim_boundary_collisions};
+use crate::gen_check::{E_GEN_MISSING_BOUNDARY, emit_gen_error};
+use crate::infer::CheckInputs;
 
 use super::{DisjointnessProof, PiecewiseCollision, PiecewiseDomain, check_piecewise_disjointness};
 
@@ -151,4 +156,43 @@ const fn piece_domain_span(d: PiecewiseDomain) -> Span {
         | PiecewiseDomain::SymbolicSplit { span, .. }
         | PiecewiseDomain::Arbitrary { span, .. } => span,
     }
+}
+
+pub(crate) fn emit_missing_md_boundary(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    family: SymId,
+    span: Span,
+    counterexample: &Option<Vec<i64>>,
+) {
+    let name = inputs.interner.resolve(family).unwrap_or("?");
+    emit_gen_error(
+        env,
+        E_GEN_MISSING_BOUNDARY,
+        span,
+        format!(
+            "multi-dimensional boundary for `{name}` leaves uncovered coordinate {counterexample:?}"
+        ),
+    );
+}
+
+pub(crate) fn match_nested_family_index(
+    arena: &AstArena,
+    root: ExprId,
+    family: SymId,
+    dims: usize,
+) -> Option<(Vec<ExprId>, Span)> {
+    let span = arena.expr_span(root)?;
+    let (mut cur, mut rev_indices) = (root, Vec::with_capacity(dims));
+    for _ in 0..dims {
+        let Expr::Index { receiver, index } = arena.expr(cur)? else {
+            return None;
+        };
+        rev_indices.push(*index);
+        cur = *receiver;
+    }
+    matches!(arena.expr(cur), Some(Expr::Name(s)) if *s == family).then(|| {
+        rev_indices.reverse();
+        (rev_indices, span)
+    })
 }

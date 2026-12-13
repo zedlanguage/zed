@@ -300,6 +300,13 @@ theta_key_only_split_default() -> ThetaKeyOnlySplit = ThetaKeyOnlySplit(
   cryptosafe_padded_bound: #none,
 );
 
+/// Certified multi-dimensional hyperplane wavefront schedule carried on a [ThetaLoopPlan].
+///
+/// ## Fields
+/// - [normal]: Primitive integer hyperplane normal `n` satisfying `n · d_k >= 1`.
+/// - [dependence_vectors]: Deduplicated canonical constant dependence vectors `d_k`.
+struct ThetaWavefrontSpec { normal: [int], dependence_vectors: [[int]] }
+
 /// Complete canonical RVSDG `Theta`-loop plan descriptor with α-invariant digest.
 ///
 /// ## Fields
@@ -312,6 +319,7 @@ theta_key_only_split_default() -> ThetaKeyOnlySplit = ThetaKeyOnlySplit(
 /// - [demanded_bound]: Explicit runtime `with bound(n)`, if any.
 /// - [key_only_split]: Law 15 parallel `fam` split metadata.
 /// - [has_step_index]: `true` when the loop binds an explicit step index `t`.
+/// - [wavefront]: Optional certified multi-dimensional hyperplane wavefront schedule.
 /// - [loop_debug_name]: Optional debug loop name.
 /// - [span]: Source byte span.
 /// - [digest]: α-invariant framed BLAKE3-256 digest (`#zir` domain).
@@ -325,6 +333,7 @@ struct ThetaLoopPlan {
   demanded_bound: #none | #some(int),
   key_only_split: ThetaKeyOnlySplit,
   has_step_index: bool,
+  wavefront: #none | #some(ThetaWavefrontSpec),
   loop_debug_name: #none | #some(SymId),
   span: Span,
   digest: Digest,

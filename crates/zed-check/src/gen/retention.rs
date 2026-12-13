@@ -46,6 +46,8 @@ impl RetentionWindow {
     }
 }
 
+pub use crate::gen_check::bounds_prop::{FamilyRetentionMode, infer_2d_family_retention};
+
 /// Infers per-variable retention windows (`0` for static in-place overwrite,
 /// `1` when old `x` is shared across sibling updates or `until`, `k` for
 /// `frames[t - k]` on that variable, or `n` for `with bound(n)`).
@@ -468,4 +470,14 @@ pub(crate) fn seed_body_tasks(
         }
         None => false,
     }
+}
+
+/// Certified multi-dimensional hyperplane wavefront schedule preserved from
+/// `solve_hyperplane_wavefront` (`W5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedWavefrontPlan {
+    /// Primitive integer hyperplane normal `n ∈ Z^d` satisfying `n · d_k >= 1`.
+    pub normal: Vec<i64>,
+    /// Deduplicated canonical constant dependence vectors `d_k = p - p_src`.
+    pub dependence_vectors: Vec<Vec<i64>>,
 }

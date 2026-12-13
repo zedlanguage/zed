@@ -77,10 +77,12 @@ pub(crate) fn mut_call_target_slot(ast: &AstArena, mode: &TreeMode, eid: ExprId)
 /// is ALSO the RHS of any step-local binding in `st.parsed.step_local_stmts`.
 #[must_use]
 pub(crate) fn mut_call_used_by_step_local(st: &LoopLowerState, call_eid: ExprId) -> bool {
-    st.parsed
-        .step_local_stmts
-        .iter()
-        .any(|s| s.value == call_eid)
+    st.parsed.step_local_stmts.iter().any(|s| {
+        matches!(
+            s.kind,
+            crate::elab::lower_gen_parse::StepLocalKind::Bind { value, .. } if value == call_eid
+        )
+    })
 }
 
 /// Finishes `LoopStage::AfterMutCall` (or `AfterMutFor`) in `ZirLowerer`.

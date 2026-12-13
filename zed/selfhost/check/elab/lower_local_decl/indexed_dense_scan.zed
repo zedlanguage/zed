@@ -1,0 +1,126 @@
+//! Non-escaping block-read analysis, nested-index matching, and immutable upper-bound endpoint equality
+//! backing `check.elab.lower_local_decl.indexed_dense_plan`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_scan.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.theta.{ThetaLoopPlan, ThetaRetentionSpec, ThetaWavefrontSpec};
+
+import check.s4_core.util.{parse_int_lexeme};
+
+/// Loop-invariant upper-bound endpoint specification for one bounded family axis.
+///
+/// ## Variants
+/// - [#constHi]: Compile-time integer constant endpoint.
+/// - [#defHi]: Immutable local/parameter `DefId` plus constant integer offset.
+type HiSpec = #constHi(int) | #defHi(DefId, int);
+
+/// Extracts a compile-time integer constant from [eid] when [eid] is an integer literal or negated literal.
+local scan_const_i64(ast: AstArena, interner: StringInterner, eid: ExprId) -> int | #none = match arena_expr(
+  ast,
+  eid,
+) {
+  #int(lit) -> match interner_resolve(interner, lit) { #none -> #none, s -> parse_int_lexeme(s, false) },
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(ast, u.operand) {
+      #int(lit) -> match interner_resolve(interner, lit) { #none -> #none, s -> parse_int_lexeme(s, true) },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Tests whether [expr] statically equals [spec] (same constant or same immutable `DefId` plus offset).
+expr_matches_hi(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  expr: ExprId,
+  spec: HiSpec,
+) -> bool = match spec {
+  #constHi(c) -> match scan_const_i64(ast, interner, expr) { #none -> false, v -> v == c },
+  #defHi(def, offset) -> if offset == 0 {
+    match arena_expr(ast, expr) {
+      #name(_) -> match resolved.tables.expr_res.get(expr) { #resSingle(d) -> d.raw == def.raw, _ -> false },
+      _ -> false,
+    }
+  } else {
+    match arena_expr(ast, expr) {
+      #binary(bin) -> {
+        lhs_ok = match arena_expr(ast, bin.lhs) {
+          #name(_) -> match resolved.tables.expr_res.get(bin.lhs) {
+            #resSingle(d) -> d.raw == def.raw,
+            _ -> false,
+          },
+          _ -> false,
+        };
+        if !lhs_ok { false } else {
+          match (bin.op, scan_const_i64(ast, interner, bin.rhs)) {
+            (#add, k) -> k == offset,
+            (#sub, k) -> 0 - k == offset,
+            _ -> false,
+          }
+        }
+      },
+      _ -> false,
+    }
+  },
+};
+
+/// Unwraps nested `#index` expressions `[base][k0][k1]...` into `(base_expr, [k0, k1, ...])`.
+unwrap_nested_index(ast: AstArena, eid: ExprId) -> (ExprId, [ExprId]) {
+  st = loop {
+    initial .cur = eid;
+    initial .rev_idxs: [ExprId] = [];
+    initial .go = true;
+    while go;
+    (cur', rev_idxs', go') = match arena_expr(ast, cur) {
+      #index(ix) -> (ix.receiver, rev_idxs.push(ix.index), true),
+      _ -> (cur, rev_idxs, false),
+    };
+  };
+  idxs = loop i {
+    initial .out: [ExprId] = [];
+    while i < st.rev_idxs.len;
+    k = st.rev_idxs.len - 1 - i;
+    out' = match st.rev_idxs[k] { #outOfBounds -> out, e -> out.push(e) };
+  }.out;
+  (st.cur, idxs)
+}
+
+/// Checks whether [expr] references [target] directly as a name or resolution match.
+expr_is_def_ref(ast: AstArena, resolved: ResolvedUnit, expr: ExprId, target: DefId, name: SymId) -> bool {
+  match arena_expr(ast, expr) {
+    #name(sym) -> match resolved.tables.expr_res.get(expr) {
+      #resSingle(d) -> d.raw == target.raw,
+      _ -> sym.raw == name.raw,
+    },
+    _ -> false,
+  }
+}
+
+/// Builds a [ThetaWavefrontSpec] carrying a valid hyperplane normal and dependence vectors (`W5`).
+build_family_wavefront_spec(normal: [int], dep_vecs: [[int]]) -> ThetaWavefrontSpec = ThetaWavefrontSpec(
+  normal:,
+  dependence_vectors: dep_vecs,
+);
+
+/// Builds a canonical `ThetaLoopPlan` retention tag for dense (`#inPlaceZero`) or `FixedRing(2)` families.
+family_retention_spec(use_ring2: bool) -> ThetaRetentionSpec = if use_ring2 then #fixedRing(
+  2,
+) else #inPlaceZero;
+
+/// Attaches [wf] onto an existing [plan] for a lowered indexed family (`W5`).
+attach_wavefront_to_plan(plan: ThetaLoopPlan, wf: ThetaWavefrontSpec) -> ThetaLoopPlan = plan with {
+  wavefront = #some(wf),
+};

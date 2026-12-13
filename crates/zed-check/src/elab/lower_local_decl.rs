@@ -3,9 +3,19 @@
 //! functions lower to closures, and local binds mirror `Stmt::Bind`.
 
 mod indexed;
+mod indexed_dense;
+mod indexed_dense_ops;
+mod indexed_dense_plan;
+mod indexed_dense_read;
+mod indexed_dense_ring;
+mod indexed_dense_scan;
 mod indexed_kernel;
 mod mutual_kernel;
 mod mutual_zir;
+pub(crate) use self::indexed::{exec_zir_loop_indexed_def, push_indexed_stmt_exprs};
+pub(crate) use self::indexed_dense_read::{
+    DenseFamilyEntry, DenseReadMode, finish_dense_family_read, try_enter_dense_family_read,
+};
 pub(crate) use self::mutual_zir::lower_zir_overload_alias;
 pub(crate) mod order;
 
@@ -14,14 +24,16 @@ use zed_intern::SymId;
 use zed_kernel::{Term, TermId};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId, Param};
+use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId, Param, StmtId};
 use zed_types::TypeNode;
 use zed_zir::{FuncId, ParamSpec, RegionId, RegionKind, ValueId};
+
+use crate::gen_check::IndexedDefKey;
 
 use self::order::visit_expr_def_refs;
 pub(crate) use crate::elab::block_elab::destruct::finish_zir_local_func;
 use crate::elab::block_elab::destruct::{push_kpush_stmt, push_zir_push_stmt};
-use crate::elab::kernel_bridge::{KFuncInfo, KernelLowerer, def_sym};
+use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
 use crate::elab::lower_discard::{classify_kbind_item, classify_kdiscard_item};
 use crate::elab::lower_expr_step::{FuncMeta, LowerStep, SavedLambdaEnv, ZirLowerer};
@@ -108,7 +120,7 @@ pub(crate) fn exec_zir_local_decl(
             ..
         } => exec_zir_indexed_def(
             ctx,
-            (Some(decl_id), name, dspan),
+            (IndexedDefKey::Decl(decl_id), Some(decl_id), name, dspan),
             (&keys, value, &boundaries),
         ),
         _ => Ok(()),
@@ -118,7 +130,7 @@ pub(crate) fn exec_zir_local_decl(
 /// Lowers a block-local `Stmt::IndexedDef` or `Decl::IndexedDef` in [`ZirLowerer`].
 pub(crate) fn exec_zir_indexed_def(
     ctx: &mut ZirLowerer<'_>,
-    (decl_id, name, span): (Option<DeclId>, SymId, Span),
+    (plan_key, decl_id, name, span): (IndexedDefKey, Option<DeclId>, SymId, Span),
     (keys, value, boundaries): (
         &[zed_syntax::ast::IndexKey],
         ExprId,
@@ -129,7 +141,38 @@ pub(crate) fn exec_zir_indexed_def(
         .and_then(|d| ctx.resolved.decl_def(d))
         .or_else(|| ctx.binder_defs.get(&(name, span)).copied())
         .ok_or(ElabError::UnresolvedBinding { name, span })?;
-    indexed::lower_zir_local_indexed_def(ctx, def_id, name, keys, value, boundaries, span)
+    indexed::lower_zir_local_indexed_def(ctx, plan_key, def_id, name, keys, value, boundaries, span)
+}
+
+/// Lowers a loop-body `Stmt::IndexedDef` or `Decl::IndexedDef` to a kernel [`TermId`].
+pub(crate) fn eval_kernel_loop_indexed_def(
+    ctx: &mut KernelLowerer<'_>,
+    decl_id: Option<DeclId>,
+    stmt_id: StmtId,
+    name: SymId,
+    span: Span,
+) -> Result<TermId, ElabError> {
+    let Some((keys, value, boundaries)) =
+        indexed::extract_indexed_stmt_parts(ctx.ast, decl_id, stmt_id)
+    else {
+        return Err(ElabError::UnsupportedExpr {
+            kind: "missing indexed definition",
+            span,
+        });
+    };
+    let def_id = decl_id
+        .and_then(|d| ctx.resolved.decl_def(d))
+        .or_else(|| ctx.binder_defs.get(&(name, span)).copied())
+        .ok_or(ElabError::UnresolvedBinding { name, span })?;
+    indexed_kernel::lower_kernel_indexed_def_term(
+        ctx,
+        def_id,
+        name,
+        &keys,
+        value,
+        &boundaries,
+        span,
+    )
 }
 
 fn enter_zir_local_fn(
@@ -239,9 +282,9 @@ pub(crate) fn enter_kernel_local_decl(
         }
         Decl::Function {
             name, params, body, ..
-        } => enter_kernel_local_fn(
+        } => mutual_kernel::enter_kernel_local_fn(
             ctx,
-            KernelLocalFn {
+            mutual_kernel::KernelLocalFn {
                 decl_id,
                 name,
                 params,
@@ -339,61 +382,6 @@ pub(crate) fn enter_kernel_indexed_def(
         items,
         stmt_chunks,
     )
-}
-
-struct KernelLocalFn {
-    decl_id: DeclId,
-    name: SymId,
-    params: Vec<Param>,
-    body: ExprId,
-    span: Span,
-}
-
-fn enter_kernel_local_fn(
-    ctx: &mut KernelLowerer<'_>,
-    info: KernelLocalFn,
-    items: &mut Vec<KBlockItem>,
-    stmt_chunks: &mut Vec<Vec<KStep>>,
-) -> Result<(), ElabError> {
-    let KernelLocalFn {
-        decl_id,
-        name,
-        params,
-        body,
-        span,
-    } = info;
-    let def_id = ctx
-        .resolved
-        .decl_def(decl_id)
-        .ok_or(ElabError::UnresolvedBinding { name, span })?;
-    ctx.func_infos.insert(
-        def_id,
-        KFuncInfo {
-            name,
-            params: params.clone(),
-            is_method: false,
-            body,
-            span,
-        },
-    );
-    let self_rec = expr_refs_def(ctx.ast, ctx.resolved, ctx.typed, body, def_id);
-    let fn_sym = def_sym(def_id);
-    stmt_chunks.push(vec![
-        KStep::BindLocalSym {
-            name,
-            synth: fn_sym,
-        },
-        KStep::PopNonTail,
-        KStep::EnterKLambda {
-            params: params.clone(),
-            body,
-            self_rec_sym: self_rec.then_some((name, fn_sym)),
-            span,
-        },
-        KStep::PushNonTail,
-    ]);
-    items.push(KBlockItem::BindDef { sym: fn_sym, span });
-    Ok(())
 }
 
 pub(crate) use crate::elab::corpus_khelpers::enter_klambda_impl;

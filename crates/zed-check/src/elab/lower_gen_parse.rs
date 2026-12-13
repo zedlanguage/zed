@@ -9,7 +9,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, DotBindMeta, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId, primed_base_name,
+    BindTarget, Decl, DeclId, DotBindMeta, Expr, ExprId, InitTarget, Stmt, StmtId, primed_base_name,
 };
 
 use crate::elab::block_elab::destruct::{
@@ -18,9 +18,12 @@ use crate::elab::block_elab::destruct::{
 use crate::elab::block_elab::stdio_push::{collect_stdio_push_ports, stmt_loop_push_or_emit};
 use crate::elab::lower_expr_step::ZirLowerer;
 use crate::elab::lower_gen::frames_demand::analyze_self_lookbacks;
+use crate::elab::lower_gen::loop_init_helpers::{
+    PreOrderItem, expand_neg_boundary, push_preorder_expr_children,
+};
 use crate::elab::lower_mut_method::gen_wire::{peel_annot_expr, try_record_mut_or_for_update};
+use crate::elab::unwrap_annotated;
 use crate::gen_check::GenLoopPlan;
-use crate::gen_check::boundary_expr::extract_index_key_const_interval;
 
 #[derive(Clone, Debug)]
 pub(crate) enum InitTargetKind {
@@ -35,11 +38,22 @@ pub(crate) struct InitEvalSpec {
     pub(crate) value: ExprId,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StepLocalKind {
+    Bind {
+        value: ExprId,
+        proj: LoopBindProj,
+    },
+    Indexed {
+        decl_id: Option<DeclId>,
+        stmt_id: StmtId,
+    },
+}
+
 pub(crate) struct StepLocalStmt {
     pub(crate) slot: usize,
     pub(crate) name: SymId,
-    pub(crate) value: ExprId,
-    pub(crate) proj: LoopBindProj,
+    pub(crate) kind: StepLocalKind,
     pub(crate) span: Span,
 }
 
@@ -216,7 +230,37 @@ fn step_parse_loop_stmt(
             out.break_stmt_levels.insert(sid, level);
             push_break_entry(&mut out.breaks_by_level, level, BreakEntry::Bare);
         }
+        Some(Stmt::IndexedDef { name, .. }) => {
+            record_indexed_step_local(sl_idx_map, *name, None, sid, sspan, out);
+        }
+        Some(Stmt::Decl(raw)) => {
+            let did = unwrap_annotated(ast, *raw);
+            if let Some(Decl::IndexedDef { name, .. }) = ast.decl(did) {
+                let dspan = ast.decl_span(did).unwrap_or(sspan);
+                record_indexed_step_local(sl_idx_map, *name, Some(did), sid, dspan, out);
+            }
+        }
         _ => {}
+    }
+}
+
+fn record_indexed_step_local(
+    sl_idx_map: &FastHashMap<SymId, usize>,
+    name: SymId,
+    decl_id: Option<DeclId>,
+    stmt_id: StmtId,
+    span: Span,
+    out: &mut ParsedLoopBody,
+) {
+    if let Some(&slot) = sl_idx_map.get(&name) {
+        let pos = out.step_local_stmts.len();
+        out.step_local_by_slot[slot] = Some(pos);
+        out.step_local_stmts.push(StepLocalStmt {
+            slot,
+            name,
+            kind: StepLocalKind::Indexed { decl_id, stmt_id },
+            span,
+        });
     }
 }
 
@@ -271,48 +315,6 @@ fn expand_initial_stmt(
         | InitTarget::Indexed { name: sym, keys } => {
             record_init_span(out, gv_idx_map, *sym, span, false);
             expand_neg_boundary(ast, interner, *sym, keys, value, gv_idx_map, out);
-        }
-    }
-}
-
-fn expand_neg_boundary(
-    ast: &zed_syntax::ast::AstArena,
-    interner: &Interner,
-    var_sym: SymId,
-    keys: &[IndexKey],
-    value: ExprId,
-    gv_idx_map: &FastHashMap<SymId, usize>,
-    out: &mut ParsedLoopBody,
-) {
-    let (Some(&gv_idx), [key]) = (gv_idx_map.get(&var_sym), keys) else {
-        return;
-    };
-    let Some((lo, hi)) = extract_index_key_const_interval(ast, interner, *key)
-        .filter(|&(lo, hi)| lo <= hi && hi < 0)
-    else {
-        return;
-    };
-    let need = u32::try_from(lo.unsigned_abs()).unwrap_or(u32::MAX);
-    out.neg_depths[gv_idx] = out.neg_depths[gv_idx].max(need);
-    match *key {
-        IndexKey::Expr { .. } => out.init_specs.push(InitEvalSpec {
-            kind: InitTargetKind::NegPoint {
-                gv_idx,
-                neg_step: lo,
-            },
-            bound_var: None,
-            value,
-        }),
-        IndexKey::Bound {
-            name, span: bspan, ..
-        } => {
-            for neg_step in lo..=hi {
-                out.init_specs.push(InitEvalSpec {
-                    kind: InitTargetKind::NegPoint { gv_idx, neg_step },
-                    bound_var: Some((name, bspan, neg_step)),
-                    value,
-                });
-            }
         }
     }
 }
@@ -375,17 +377,11 @@ fn classify_loop_bind(
             out.step_local_stmts.push(StepLocalStmt {
                 slot,
                 name: sym,
-                value,
-                proj,
+                kind: StepLocalKind::Bind { value, proj },
                 span,
             });
         }
     }
-}
-
-enum PreOrderItem {
-    Expr(ExprId),
-    Stmt(StmtId),
 }
 
 /// Strictly iterative **exact source pre-order** scan of a conditional/match
@@ -453,40 +449,6 @@ fn scan_expr_breaks_and_updates(
                 push_preorder_expr_children(ast, cur, &mut stack);
             }
         }
-    }
-}
-
-fn push_preorder_expr_children(
-    ast: &zed_syntax::ast::AstArena,
-    cur: ExprId,
-    stack: &mut Vec<PreOrderItem>,
-) {
-    match ast.expr(cur) {
-        Some(Expr::Annotated { expr, .. }) => stack.push(PreOrderItem::Expr(*expr)),
-        Some(Expr::Block { stmts, tail }) => {
-            if let Some(t) = tail {
-                stack.push(PreOrderItem::Expr(*t));
-            }
-            for &sid in stmts.iter().rev() {
-                stack.push(PreOrderItem::Stmt(sid));
-            }
-        }
-        Some(Expr::If {
-            then_branch,
-            else_branch,
-            ..
-        }) => {
-            if let Some(eb) = else_branch {
-                stack.push(PreOrderItem::Expr(*eb));
-            }
-            stack.push(PreOrderItem::Expr(*then_branch));
-        }
-        Some(Expr::Match { arms, .. }) => {
-            for arm in arms.iter().rev() {
-                stack.push(PreOrderItem::Expr(arm.body));
-            }
-        }
-        _ => {}
     }
 }
 

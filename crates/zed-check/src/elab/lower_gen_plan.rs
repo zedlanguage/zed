@@ -10,17 +10,17 @@ use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, ExprId};
 use zed_zir::{
-    EdgeFact, FrameAccessKind, FramePlanError, FrameWindowPlan, ThetaCheckpointSlot, ThetaError,
+    FrameAccessKind, FramePlanError, FrameWindowPlan, ThetaCheckpointSlot, ThetaError,
     ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec,
-    ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopKind, ThetaStopSpec, ZirType,
-    validate_theta_plan,
+    ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopKind, ThetaStopSpec, validate_theta_plan,
 };
 
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer};
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
 use crate::elab::lower_gen_body::LoopLowerState;
 use crate::elab::lower_gen_break::collect_expr_ident_syms;
-use crate::elab::lower_gen_parse::{ParsedLoopBody, PrimedUpdateKind};
+use crate::elab::lower_gen_parse::{ParsedLoopBody, PrimedUpdateKind, StepLocalKind};
+use crate::elab::lower_local_decl::push_indexed_stmt_exprs;
 use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::env::TypedUnit;
 use crate::gen_check::{ClosedFormLen, GenLoopPlan, GuardPos, StepCountKind};
@@ -150,20 +150,37 @@ pub(crate) enum StepItem {
 /// `O(|items| log |items| + |AST_edges|)` time so every producer (`x` or `x'`)
 /// evaluates before any consumer in the same checkpoint level or post-checkpoint
 /// batch, breaking ties deterministically by ascending input position.
-fn step_item_root_expr(parsed: &ParsedLoopBody, item: StepItem) -> Option<ExprId> {
+fn push_step_item_root_exprs(
+    ast: &AstArena,
+    parsed: &ParsedLoopBody,
+    item: StepItem,
+    out: &mut Vec<ExprId>,
+) -> Option<ExprId> {
+    out.clear();
     match item {
-        StepItem::Local(slot) => parsed
-            .step_local_by_slot
-            .get(slot)
-            .copied()
-            .flatten()
-            .map(|p| parsed.step_local_stmts[p].value),
-        StepItem::Primed(u) => parsed.primed_updates.get(u).map(|upd| match upd.kind {
-            PrimedUpdateKind::Direct { expr, .. }
-            | PrimedUpdateKind::CondTree(expr)
-            | PrimedUpdateKind::MutCall { call_eid: expr }
-            | PrimedUpdateKind::MutFor { for_eid: expr, .. } => expr,
-        }),
+        StepItem::Local(slot) => {
+            let pos = parsed.step_local_by_slot.get(slot).copied().flatten()?;
+            match parsed.step_local_stmts[pos].kind {
+                StepLocalKind::Bind { value, .. } => {
+                    out.push(value);
+                    Some(value)
+                }
+                StepLocalKind::Indexed { decl_id, stmt_id } => {
+                    push_indexed_stmt_exprs(ast, decl_id, stmt_id, out);
+                    None
+                }
+            }
+        }
+        StepItem::Primed(u) => {
+            let expr = parsed.primed_updates.get(u).map(|upd| match upd.kind {
+                PrimedUpdateKind::Direct { expr, .. }
+                | PrimedUpdateKind::CondTree(expr)
+                | PrimedUpdateKind::MutCall { call_eid: expr }
+                | PrimedUpdateKind::MutFor { for_eid: expr, .. } => expr,
+            })?;
+            out.push(expr);
+            Some(expr)
+        }
     }
 }
 
@@ -226,16 +243,22 @@ pub(crate) fn topo_sort_step_items(
         }
     }
     let (mut adj, mut indeg) = (vec![Vec::new(); n], vec![0u32; n]);
-    let (mut syms, mut seen, mut edge_seen) =
-        (Vec::new(), FastHashSet::default(), FastHashSet::default());
+    let (mut roots, mut syms, mut seen, mut edge_seen) = (
+        Vec::new(),
+        Vec::new(),
+        FastHashSet::default(),
+        FastHashSet::default(),
+    );
     for (idx, &item) in items.iter().enumerate() {
-        let Some(expr) = step_item_root_expr(parsed, item) else {
+        let single_expr = push_step_item_root_exprs(ast, parsed, item, &mut roots);
+        if roots.is_empty() {
             continue;
-        };
+        }
         syms.clear();
         seen.clear();
         edge_seen.clear();
         if matches!(item, StepItem::Local(_))
+            && let Some(expr) = single_expr
             && let Some(&mp) = pos_mut.get(&expr)
             && mp != idx
             && edge_seen.insert(mp)
@@ -243,7 +266,7 @@ pub(crate) fn topo_sort_step_items(
             adj[mp].push(idx);
             indeg[idx] += 1;
         }
-        collect_expr_ident_syms(ast, &[expr], &mut syms, &mut seen);
+        collect_expr_ident_syms(ast, &roots, &mut syms, &mut seen);
         for &sym in &syms {
             let dep = step_local_idx
                 .get(&sym)
@@ -462,36 +485,4 @@ pub(crate) fn push_pre_while_step(
     work.push(LowerStep::PopNonTail);
     ctx.non_tail_depth += 1;
     work.push(LowerStep::EnterExpr(cond_expr));
-}
-
-pub(crate) fn build_loop_carried_facts(
-    gen_state_fact: &EdgeFact,
-    locals_state_fact: &EdgeFact,
-    frames_state_fact: &EdgeFact,
-    hist_state_fact: &EdgeFact,
-) -> ([EdgeFact; 8], [EdgeFact; 9]) {
-    let int_f = EdgeFact::typed(ZirType::Int);
-    let bool_f = EdgeFact::typed(ZirType::Bool);
-    let carried = [
-        int_f.clone(),
-        int_f,
-        gen_state_fact.clone(),
-        locals_state_fact.clone(),
-        frames_state_fact.clone(),
-        hist_state_fact.clone(),
-        bool_f.clone(),
-        EdgeFact::unknown(),
-    ];
-    let theta_res = [
-        bool_f,
-        carried[0].clone(),
-        carried[1].clone(),
-        carried[2].clone(),
-        carried[3].clone(),
-        carried[4].clone(),
-        carried[5].clone(),
-        carried[6].clone(),
-        carried[7].clone(),
-    ];
-    (carried, theta_res)
 }

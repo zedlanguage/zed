@@ -226,6 +226,7 @@ pub(crate) fn finish_zir_block(
     vals: &mut Vec<ValueId>,
 ) {
     let tail_val = if has_result { vals.pop() } else { None };
+    let _ = ctx.active_blocks.pop();
     let early = ctx.block_returns.pop().flatten();
     let res = early
         .or(tail_val)

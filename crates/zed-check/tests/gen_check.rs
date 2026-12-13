@@ -674,7 +674,7 @@ top_sim = loop t {
   loc_idx[i in 0..<2] = i;
   neg = x < 0;
   if !neg { _u = 1; print(x); } else { break; };
-  m_res = match t { 99 where x > 0 -> { break; }, _ -> t };
+  m_res = match t { 3 where x > 0 -> { break; }, _ -> t };
   sub_for = for j in 0..<2 where j >= 0 { j };
   _old_x = x*.bump(1);
   f' = f + 1.0;

@@ -21,8 +21,11 @@ use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::lower_gen::finish_ops::BareEvalSite;
 use crate::elab::lower_gen_branch::TreeMode;
 use crate::elab::lower_gen_branch::deps::TreeDepCache;
-use crate::elab::lower_gen_parse::{InitTargetKind, ParsedLoopBody, PrimedUpdateKind};
+use crate::elab::lower_gen_parse::{
+    InitTargetKind, ParsedLoopBody, PrimedUpdateKind, StepLocalKind,
+};
 use crate::elab::lower_gen_plan::StepItem;
+use crate::elab::lower_local_decl::eval_kernel_loop_indexed_def;
 use crate::elab::lower_mut_method::gen_wire::PrimedTreeTarget;
 use crate::elab::lower_mut_method::kernel::eval_kmut_primed_update;
 use crate::elab::unwrap_annotated;
@@ -273,8 +276,15 @@ fn eval_kstep_local_cached(
     if let Some(Some(stmt_idx)) = parsed.step_local_by_slot.get(slot)
         && let Some(sl) = parsed.step_local_stmts.get(*stmt_idx)
     {
-        let raw = eval_shared_krhs(ctx, sl.value, sl.proj, shared_rhs, binds, sl.span)?;
-        return Ok(project_kernel_loop_val(ctx, raw, sl.proj, sl.span));
+        return match sl.kind {
+            StepLocalKind::Bind { value, proj } => {
+                let raw = eval_shared_krhs(ctx, value, proj, shared_rhs, binds, sl.span)?;
+                Ok(project_kernel_loop_val(ctx, raw, proj, sl.span))
+            }
+            StepLocalKind::Indexed { decl_id, stmt_id } => {
+                eval_kernel_loop_indexed_def(ctx, decl_id, stmt_id, sl.name, sl.span)
+            }
+        };
     }
     Ok(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span))
 }
@@ -467,29 +477,24 @@ fn defer_nested_scope(
     work: &mut Vec<(ExprId, u32, u32)>,
 ) -> bool {
     match ast.expr(eid) {
-        Some(Expr::Loop { body, .. }) => {
-            work.push((*body, loop_d + 1, fn_d));
-            false
-        }
+        Some(Expr::Loop { body, .. }) => work.push((*body, loop_d + 1, fn_d)),
         Some(Expr::For { gens, guard, body }) => {
             work.push((*body, loop_d + 1, fn_d));
             if let Some(g) = *guard {
                 work.push((g, loop_d + 1, fn_d));
             }
-            for g in gens.iter().rev() {
-                work.push((g.iter, loop_d, fn_d));
-            }
-            false
+            work.extend(gens.iter().rev().map(|g| (g.iter, loop_d, fn_d)));
         }
         Some(Expr::Lambda { params, body }) => {
             work.push((*body, loop_d, fn_d + 1));
-            for p in params.iter().rev() {
-                if let Some(d) = p.default {
-                    work.push((d, loop_d, fn_d + 1));
-                }
-            }
-            false
+            work.extend(
+                params
+                    .iter()
+                    .rev()
+                    .filter_map(|p| p.default.map(|d| (d, loop_d, fn_d + 1))),
+            );
         }
-        _ => true,
+        _ => return true,
     }
+    false
 }

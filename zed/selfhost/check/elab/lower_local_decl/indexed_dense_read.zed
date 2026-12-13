@@ -1,0 +1,147 @@
+//! Dense and `FixedRing(2)` family read descriptors and `ArrayGet` + `#notFound` bounds-guard lowering.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_read.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.unpacked.{int_const_fact};
+
+import check.elab.lower_local_decl.indexed_dense_ops.{OptDenseMax, emit_flat_2d_idx, emit_offset_idx};
+
+import check.elab.lower_local_decl.indexed_dense_scan.{HiSpec};
+
+/// Active or post-construction dense storage descriptor registered per family `DefId`.
+///
+/// ## Variants
+/// - [#recFlat1D]: Active 1D flat array during recurrence construction.
+/// - [#postFlat1D]: Post-construction 1D flat array with dynamic upper bound.
+/// - [#recFlat2D]: Active 2D flat row-major array during recurrence construction.
+/// - [#postFlat2D]: Post-construction 2D flat row-major array.
+/// - [#recRing2]: Active two-row ping-pong `FixedRing(2)` buffers during row construction.
+/// - [#postRing2]: Post-construction `FixedRing(2)` final row (and optional final column).
+type DenseFamilyEntry = #recFlat1D(ValueId, int, int)
+  | #postFlat1D(ValueId, int, ValueId, int)
+  | #recFlat2D(ValueId, int, int, ValueId, OptDenseMax)
+  | #postFlat2D(ValueId, int, ValueId, int, ValueId, ValueId, OptDenseMax)
+  | #recRing2(SymId, ValueId, ValueId, int, int)
+  | #postRing2(int, HiSpec, ValueId, int, int, HiSpec, ValueId, int, ValueId, OptDenseMax);
+
+/// Continuation mode for lowering a dense indexed read expression.
+///
+/// ## Variants
+/// - [#direct1D]: Unchecked in-recurrence 1D `ArrayGet`.
+/// - [#checked1D]: Bounds-checked 1D `ArrayGet` returning `#notFound` when out of range.
+/// - [#direct2D]: Unchecked in-recurrence 2D flattened `ArrayGet`.
+/// - [#checked2D]: Bounds-checked 2D flattened `ArrayGet` returning `#notFound` when out of range.
+type DenseReadMode = #direct1D(ValueId, int, int)
+  | #checked1D(ValueId, int, ValueId, int)
+  | #direct2D(ValueId, int, int, ValueId, OptDenseMax)
+  | #checked2D(ValueId, int, ValueId, int, ValueId, ValueId, OptDenseMax);
+
+/// Emits a bounds-checked 1D dense read (`lo <= k && k <= hi_v -> arr[k - lo] else #notFound`).
+emit_checked_1d_get(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  arr: ValueId,
+  k_v: ValueId,
+  lo: int,
+  hi_v: ValueId,
+  hi_max: int,
+  not_found_sym: SymId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  bool_f = edge_fact_typed(#bool);
+  (c1, lo_v) = zir_emit_const(ctx, reg, #int(lo), int_const_fact(lo), span);
+  (c2, ge_lo) = zir_emit_prim(c1, reg, #ge, [k_v, lo_v], bool_f, span);
+  (c3, le_hi) = zir_emit_prim(c2, reg, #le, [k_v, hi_v], bool_f, span);
+  (c4, in_b) = zir_emit_prim(c3, reg, #and, [ge_lo, le_hi], bool_f, span);
+  (c5, br_nf, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, nf_v) = zir_emit_const(
+    c5,
+    br_nf,
+    #atom(not_found_sym),
+    edge_fact_typed(#atomSym(not_found_sym)),
+    span,
+  );
+  c7 = zir_set_region_results(c6, br_nf, [nf_v]);
+  (c8, br_ok, _) = zir_create_region(c7, #gammaBranch, []);
+  (c9, off) = emit_offset_idx(c8, br_ok, k_v, lo, hi_max, span);
+  (c10, val) = zir_emit_prim(c9, br_ok, #arrayGet, [arr, off], fact, span);
+  c11 = zir_set_region_results(c10, br_ok, [val]);
+  zir_emit_gamma(c11, reg, in_b, [], [br_nf, br_ok], fact, span)
+}
+
+/// Emits a direct or bounds-checked dense read according to [mode].
+finish_dense_family_read(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  mode: DenseReadMode,
+  k0: ValueId,
+  k1: ValueId,
+  not_found_sym: SymId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = match mode {
+  #direct1D(arr, lo, hi_max) -> {
+    (c1, off) = emit_offset_idx(ctx, reg, k0, lo, hi_max, span);
+    zir_emit_prim(c1, reg, #arrayGet, [arr, off], fact, span)
+  },
+  #checked1D(arr, lo, hi_v, hi_max) -> emit_checked_1d_get(
+    ctx,
+    reg,
+    arr,
+    k0,
+    lo,
+    hi_v,
+    hi_max,
+    not_found_sym,
+    fact,
+    span,
+  ),
+  #direct2D(buf, lo0, lo1, stride_v, total_max) -> {
+    (c1, off) = emit_flat_2d_idx(ctx, reg, k0, k1, lo0, lo1, stride_v, total_max, span);
+    zir_emit_prim(c1, reg, #arrayGet, [buf, off], fact, span)
+  },
+  #checked2D(buf, lo0, hi0_v, lo1, hi1_v, stride_v, total_max) -> {
+    bool_f = edge_fact_typed(#bool);
+    (c1, lo0_v) = zir_emit_const(ctx, reg, #int(lo0), int_const_fact(lo0), span);
+    (c2, lo1_v) = zir_emit_const(c1, reg, #int(lo1), int_const_fact(lo1), span);
+    (c3, g0) = zir_emit_prim(c2, reg, #ge, [k0, lo0_v], bool_f, span);
+    (c4, l0) = zir_emit_prim(c3, reg, #le, [k0, hi0_v], bool_f, span);
+    (c5, g1) = zir_emit_prim(c4, reg, #ge, [k1, lo1_v], bool_f, span);
+    (c6, l1) = zir_emit_prim(c5, reg, #le, [k1, hi1_v], bool_f, span);
+    (c7, ok0) = zir_emit_prim(c6, reg, #and, [g0, l0], bool_f, span);
+    (c8, ok1) = zir_emit_prim(c7, reg, #and, [g1, l1], bool_f, span);
+    (c9, in_b) = zir_emit_prim(c8, reg, #and, [ok0, ok1], bool_f, span);
+    (c10, br_nf, _) = zir_create_region(c9, #gammaBranch, []);
+    (c11, nf_v) = zir_emit_const(
+      c10,
+      br_nf,
+      #atom(not_found_sym),
+      edge_fact_typed(#atomSym(not_found_sym)),
+      span,
+    );
+    c12 = zir_set_region_results(c11, br_nf, [nf_v]);
+    (c13, br_ok, _) = zir_create_region(c12, #gammaBranch, []);
+    (c14, off) = emit_flat_2d_idx(c13, br_ok, k0, k1, lo0, lo1, stride_v, total_max, span);
+    (c15, val) = zir_emit_prim(c14, br_ok, #arrayGet, [buf, off], fact, span);
+    c16 = zir_set_region_results(c15, br_ok, [val]);
+    zir_emit_gamma(c16, reg, in_b, [], [br_nf, br_ok], fact, span)
+  },
+};

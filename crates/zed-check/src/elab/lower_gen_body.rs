@@ -14,23 +14,24 @@ use crate::elab::block_elab::LoopBodyMode;
 use crate::elab::block_elab::destruct::{LoopBindProj, project_zir_loop_val};
 use crate::elab::block_elab::zloop::{finish_zir_loop_bare_expr, step_zir_loop_post_primed};
 use crate::elab::lower_expr_step::{LowerStep, ScopeMark, ZirLowerer, pop_val};
+use crate::elab::lower_gen::for_theta::start_cond_tree_batch;
 pub(crate) use crate::elab::lower_gen::loop_guards::{
     BarrierGammaFrame, CheckpointGammaOpen, GuardChainState,
 };
-use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
-use crate::elab::lower_gen_branch::{
-    GenTreeState, resume_gen_tree_stmt, resume_gen_tree_val, start_gen_tree,
+use crate::elab::lower_gen::loop_init_helpers::{
+    step_after_until, step_resume_break_tree, step_resume_primed_tree,
 };
+use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
+use crate::elab::lower_gen_branch::{GenTreeState, start_gen_tree};
 use crate::elab::lower_gen_break::{disjoin_bools, dispatch_loop_break_tree_step};
 use crate::elab::lower_gen_finish::{
     finish_loop_theta, materialize_level_refs, materialize_post_checkpoint, open_checkpoint_barrier,
 };
-use crate::elab::lower_gen_loop_ops::{
-    push_loop_exprs, schedule_next_while_or_finish, step_after_next_while, step_guard_chain,
-};
-use crate::elab::lower_gen_parse::{BreakEntry, ParsedLoopBody, PrimedUpdateKind};
+use crate::elab::lower_gen_loop_ops::{push_loop_exprs, step_after_next_while};
+use crate::elab::lower_gen_parse::{BreakEntry, ParsedLoopBody, PrimedUpdateKind, StepLocalKind};
 use crate::elab::lower_gen_plan::{StepItem, topo_sort_step_items};
 use crate::elab::lower_gen_tree::{bind_completed_local_slot, commit_primed_val};
+use crate::elab::lower_local_decl::exec_zir_loop_indexed_def;
 use crate::elab::lower_mut_method::gen_wire::{
     MutForWaveSpec, finish_zir_loop_mut_update, launch_zir_loop_mut_method,
     launch_zir_mut_for_wave, try_step_zir_mut_primed,
@@ -78,6 +79,8 @@ pub(crate) struct LoopLowerState {
     pub(crate) oob_atom: SymId,
     pub(crate) gen_facts: Vec<EdgeFact>,
     pub(crate) local_facts: Vec<EdgeFact>,
+    pub(crate) step_t_fact: EdgeFact,
+    pub(crate) unpacked_gen_state: bool,
     pub(crate) gen_state_fact: EdgeFact,
     pub(crate) locals_state_fact: EdgeFact,
     pub(crate) frames_state_fact: EdgeFact,
@@ -106,6 +109,7 @@ pub(crate) struct LoopLowerState {
     pub(crate) theta_scope_mark: Option<ScopeMark>,
     pub(crate) cur_reg: RegionId,
     pub(crate) cur_t: ValueId,
+    pub(crate) cur_gen_vals: Vec<ValueId>,
     pub(crate) cur_gen_state: ValueId,
     pub(crate) cur_locals_buf: ValueId,
     pub(crate) cur_frames_map: ValueId,
@@ -243,11 +247,13 @@ fn step_loop_stage(
             step_resume_primed_tree(ctx, st, Some(v))
         }
         LoopStage::EvalPrimedStmt => step_resume_primed_tree(ctx, st, None),
-        LoopStage::EvalBreakVal(level) => {
-            let v = pop_val(vals);
-            step_resume_break_tree(ctx, st, level, Some(v))
+        LoopStage::EvalBreakVal(level) | LoopStage::EvalBreakStmt(level) => {
+            let v = matches!(st.stage, LoopStage::EvalBreakVal(_)).then(|| pop_val(vals));
+            match step_resume_break_tree(ctx, st, level, v) {
+                Some(adv) => adv,
+                None => advance_level_breaks(ctx, st, level),
+            }
         }
-        LoopStage::EvalBreakStmt(level) => step_resume_break_tree(ctx, st, level, None),
         LoopStage::StartPostCheckpoint => step_start_post_checkpoint(ctx, st),
         LoopStage::AfterEffectStmt => {
             if let Some(&eid) = st.parsed.effect_exprs.get(st.effect_idx.saturating_sub(1))
@@ -315,15 +321,30 @@ fn step_next_item(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdva
             StepItem::Local(slot) => {
                 if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
                     let stmt = &st.parsed.step_local_stmts[pos];
-                    let expr = stmt.value;
-                    if let Some(&cached) = st.shared_rhs_cache.get(&(st.cur_reg, expr)) {
-                        crate::elab::lower_gen_tree::bind_completed_local_val(
-                            ctx, st, slot, cached,
-                        );
-                        continue;
+                    match stmt.kind {
+                        StepLocalKind::Bind { value: expr, .. } => {
+                            if let Some(&cached) = st.shared_rhs_cache.get(&(st.cur_reg, expr)) {
+                                crate::elab::lower_gen_tree::bind_completed_local_val(
+                                    ctx, st, slot, cached,
+                                );
+                                continue;
+                            }
+                            st.stage = LoopStage::AfterLocalItem(slot);
+                            return LoopAdvance::PushExprs(vec![expr]);
+                        }
+                        StepLocalKind::Indexed { decl_id, stmt_id } => {
+                            let (name, sp) = (stmt.name, stmt.span);
+                            ctx.cur_region = st.cur_reg;
+                            match exec_zir_loop_indexed_def(ctx, decl_id, stmt_id, name, sp) {
+                                Ok(v) => crate::elab::lower_gen_tree::bind_completed_local_val(
+                                    ctx, st, slot, v,
+                                ),
+                                Err(e) => {
+                                    let _ = ctx.first_err.get_or_insert(e);
+                                }
+                            }
+                        }
                     }
-                    st.stage = LoopStage::AfterLocalItem(slot);
-                    return LoopAdvance::PushExprs(vec![expr]);
                 }
             }
             StepItem::Primed(upd_idx) => {
@@ -410,24 +431,6 @@ fn advance_level_breaks(
     LoopAdvance::Continue
 }
 
-fn step_resume_break_tree(
-    ctx: &mut ZirLowerer<'_>,
-    st: &mut LoopLowerState,
-    level: u32,
-    val: Option<ValueId>,
-) -> LoopAdvance {
-    if let Some(mut tree) = st.active_tree.take() {
-        let step = match val {
-            Some(v) => resume_gen_tree_val(ctx, &mut tree, v, &st.parsed.break_stmt_levels),
-            None => resume_gen_tree_stmt(ctx, &mut tree, &st.parsed.break_stmt_levels),
-        };
-        if let Some(adv) = dispatch_loop_break_tree_step(st, level, tree, step) {
-            return adv;
-        }
-    }
-    advance_level_breaks(ctx, st, level)
-}
-
 fn step_start_post_checkpoint(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdvance {
     materialize_post_checkpoint(ctx, st);
     let mut items: Vec<StepItem> = st
@@ -448,44 +451,4 @@ fn step_start_post_checkpoint(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState)
     st.in_level = None;
     st.stage = LoopStage::NextItem;
     LoopAdvance::Continue
-}
-
-fn step_resume_primed_tree(
-    ctx: &mut ZirLowerer<'_>,
-    st: &mut LoopLowerState,
-    val: Option<ValueId>,
-) -> LoopAdvance {
-    if let Some(mut tree) = st.active_tree.take() {
-        let step = match val {
-            Some(v) => resume_gen_tree_val(ctx, &mut tree, v, &st.parsed.break_stmt_levels),
-            None => resume_gen_tree_stmt(ctx, &mut tree, &st.parsed.break_stmt_levels),
-        };
-        if let Some(adv) = dispatch_primed_tree_step(ctx, st, tree, step) {
-            return adv;
-        }
-    }
-    st.stage = LoopStage::NextItem;
-    LoopAdvance::Continue
-}
-
-use crate::elab::lower_gen::for_theta::{dispatch_primed_tree_step, start_cond_tree_batch};
-
-fn step_after_until(
-    ctx: &mut ZirLowerer<'_>,
-    st: &mut LoopLowerState,
-    vals: &mut Vec<ValueId>,
-) -> LoopAdvance {
-    let u_val = pop_val(vals);
-    let Some(mut chain) = st.guard_chain.take() else {
-        return schedule_next_while_or_finish(ctx, st);
-    };
-    if let Some(next_cond) = step_guard_chain(ctx, &mut chain, u_val, st.span) {
-        st.guard_chain = Some(chain);
-        return LoopAdvance::PushExprs(vec![next_cond]);
-    }
-    let (after_until, u_fail) = chain.finish(ctx, st.span);
-    st.cur_reg = ctx.cur_region;
-    st.after_until = after_until;
-    st.step_fail_atom = u_fail;
-    schedule_next_while_or_finish(ctx, st)
 }

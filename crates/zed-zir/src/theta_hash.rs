@@ -12,7 +12,7 @@ use crate::hash_facts::hash_type;
 use crate::ir::FuncId;
 use crate::theta::{
     ThetaCheckpointSlot, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopPlan, ThetaRetentionSpec,
-    ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopSpec,
+    ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopSpec, ThetaWavefrontSpec,
 };
 
 /// Domain-separation version tag for [`ThetaLoopPlan`] BLAKE3 digests.
@@ -52,7 +52,25 @@ pub fn compute_theta_plan_digest(plan: &ThetaLoopPlan, interner: &Interner) -> D
 
     write_step_count(&mut h, plan.step_count);
     write_key_only_split(&mut h, &plan.key_only_split);
+    if let Some(wf) = &plan.wavefront {
+        write_wavefront(&mut h, wf);
+    }
     h.finish()
+}
+
+fn write_wavefront(h: &mut Hasher, wf: &ThetaWavefrontSpec) {
+    h.write_str("zed.zir.theta_wavefront.v1");
+    h.write_u64(wf.normal.len() as u64);
+    for &c in &wf.normal {
+        h.write_i64(c);
+    }
+    h.write_u64(wf.dependence_vectors.len() as u64);
+    for dep in &wf.dependence_vectors {
+        h.write_u64(dep.len() as u64);
+        for &c in dep {
+            h.write_i64(c);
+        }
+    }
 }
 
 /// Computes the deterministic framed BLAKE3-256 digest of a lowered RVSDG

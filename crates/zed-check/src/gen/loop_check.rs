@@ -5,10 +5,8 @@
 #[path = "loop_fixpoint.rs"]
 mod loop_fixpoint;
 
-use zed_domains::Interval;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_num::Int;
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{ExprId, InitTarget, LoopSyntaxSummary, Stmt, StmtId, primed_base_name};
@@ -122,8 +120,15 @@ pub(crate) fn finish_loop_initials(
     if let Some(t) = state.step_var
         && let Some(def_id) = env.binder_def(t, state.span)
     {
-        let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
-        env.set_def_type(def_id, non_neg);
+        let step_iv = crate::gen_check::bounds_prop::infer_loop_step_var_interval(
+            env,
+            inputs,
+            &state.summary,
+            state.step_var,
+            state.body,
+        );
+        let step_ty = env.arena.int_interval(step_iv);
+        env.set_def_type(def_id, step_ty);
         env.bind_scope_sym(t, def_id);
     }
 

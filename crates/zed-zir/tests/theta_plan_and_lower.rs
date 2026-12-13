@@ -10,9 +10,10 @@ use zed_span::{BytePos, FileId, Span};
 use zed_zir::{
     NodeKind, RcOp, THETA_CODEC_MAGIC, THETA_CODEC_VERSION, ThetaCheckpointSlot, ThetaError,
     ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec,
-    ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopKind, ThetaStopSpec, ZirModule, ZirType,
-    compute_theta_plan_digest, decode_theta_plan, encode_theta_plan, lower_theta_plan_to_zir,
-    plan_module_rc, validate_module, validate_theta_plan, verify_rc_balance,
+    ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopKind, ThetaStopSpec, ThetaWavefrontSpec,
+    ZirModule, ZirType, compute_theta_plan_digest, decode_theta_plan, encode_theta_plan,
+    lower_theta_plan_to_zir, plan_module_rc, validate_module, validate_theta_plan,
+    verify_rc_balance,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -733,5 +734,57 @@ fn lower_theta_plan_verifies_structure_rc_balance_and_negative_controls() -> Tes
     // Lower a second Theta plan into the same ZirModule (covers `module.entry.is_some()`).
     let l4 = lower_theta_plan_to_zir(&mut m3, &empty_plan, &mut i2)?;
     assert!(l4.verify_digest(&m3, &i2));
+    Ok(())
+}
+
+#[test]
+fn theta_plan_wavefront_codec_roundtrip_and_negative_controls() -> TestResult {
+    let mut i1 = Interner::new();
+    let base = sample_valid_plan(&mut i1);
+    let wf = ThetaWavefrontSpec {
+        normal: vec![1, 1],
+        dependence_vectors: vec![vec![1, 0], vec![0, 1], vec![1, 1]],
+    };
+    let with_wf = base.clone().with_wavefront(wf.clone(), &i1);
+    let encoded = encode_theta_plan(&with_wf, &i1);
+    let mut i2 = Interner::new();
+    let decoded = decode_theta_plan(&encoded, &mut i2)?;
+    assert_eq!(decoded.wavefront, Some(wf));
+    assert_eq!(decoded.digest, with_wf.digest);
+
+    // Dropping the entire wavefront trailer leaves a structurally valid base plan whose
+    // digest must fail (proving the digest commits to the wavefront specification).
+    let base_len = encode_theta_plan(&base, &i1).len();
+    assert!(matches!(
+        decode_theta_plan(&encoded[..base_len], &mut Interner::new()),
+        Err(ThetaError::DigestMismatch)
+    ));
+    // Exhaustive truncation inside the wavefront trailer covers every EOF path in decode_wavefront.
+    for cut in (base_len + 1)..encoded.len() {
+        let mut ti = Interner::new();
+        assert!(
+            matches!(
+                decode_theta_plan(&encoded[..cut], &mut ti),
+                Err(ThetaError::Codec { .. })
+            ),
+            "expected Codec error at wavefront truncation offset {cut}"
+        );
+    }
+
+    // Bad wavefront magic tag (4 bytes starting at base_len).
+    let mut bad_wf_magic = encoded.clone();
+    bad_wf_magic[base_len] ^= 0xFF;
+    assert!(matches!(
+        decode_theta_plan(&bad_wf_magic, &mut Interner::new()),
+        Err(ThetaError::Codec { .. })
+    ));
+
+    // Trailing byte after valid wavefront trailer.
+    let mut trailing = encoded;
+    trailing.push(0x42);
+    assert!(matches!(
+        decode_theta_plan(&trailing, &mut Interner::new()),
+        Err(ThetaError::Codec { .. })
+    ));
     Ok(())
 }

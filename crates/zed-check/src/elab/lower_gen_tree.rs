@@ -17,7 +17,7 @@ use crate::elab::lower_gen_body::LoopLowerState;
 use crate::elab::lower_gen_branch::{GenTreeState, TreeFrame, TreeMode, TreeStep, enter_tree_node};
 use crate::elab::lower_gen_break::is_direct_break_block;
 use crate::elab::lower_gen_loop_ops::emit_array_set;
-use crate::elab::lower_gen_parse::dedup_array_fact;
+use crate::elab::lower_gen_parse::{StepLocalKind, dedup_array_fact};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::gen_check::GenLoopPlan;
 
@@ -437,8 +437,6 @@ pub(crate) fn build_loop_state_facts(
     (gen_facts, local_facts, gen_state_fact, locals_state_fact)
 }
 
-pub(crate) use crate::elab::lower_gen_plan::build_loop_carried_facts;
-
 pub(crate) fn bind_completed_local_slot(
     ctx: &mut ZirLowerer<'_>,
     st: &mut LoopLowerState,
@@ -448,11 +446,10 @@ pub(crate) fn bind_completed_local_slot(
     let raw = pop_val(vals);
     if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
         let stmt = &st.parsed.step_local_stmts[pos];
-        if !matches!(
-            stmt.proj,
-            crate::elab::block_elab::destruct::LoopBindProj::Whole
-        ) {
-            st.shared_rhs_cache.insert((st.cur_reg, stmt.value), raw);
+        if let StepLocalKind::Bind { value, proj } = stmt.kind
+            && !matches!(proj, crate::elab::block_elab::destruct::LoopBindProj::Whole)
+        {
+            st.shared_rhs_cache.insert((st.cur_reg, value), raw);
         }
     }
     bind_completed_local_val(ctx, st, slot, raw);
@@ -466,13 +463,17 @@ pub(crate) fn bind_completed_local_val(
 ) {
     let val = if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
         let stmt = &st.parsed.step_local_stmts[pos];
+        let proj = match stmt.kind {
+            StepLocalKind::Bind { proj, .. } => proj,
+            StepLocalKind::Indexed { .. } => crate::elab::block_elab::destruct::LoopBindProj::Whole,
+        };
         let fact = st
             .local_facts
             .get(slot)
             .cloned()
             .unwrap_or_else(EdgeFact::unknown);
         let projected = crate::elab::block_elab::destruct::project_zir_loop_val(
-            ctx, st.cur_reg, raw, stmt.proj, fact, stmt.span,
+            ctx, st.cur_reg, raw, proj, fact, stmt.span,
         );
         if let Some(&def_id) = ctx.binder_defs.get(&(stmt.name, stmt.span)) {
             ctx.bind_local(def_id, Some(stmt.name), projected);

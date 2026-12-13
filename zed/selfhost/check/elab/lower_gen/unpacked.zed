@@ -1,0 +1,146 @@
+//! Direct separate-`Theta`-parameter loop-carried state lowering (`W2`) and bounded `[0, max_steps]` loop
+//! step-index `EdgeFact` synthesis (`W3`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/unpacked.rs
+
+import span.types.{Span};
+
+import zir.facts.{
+  EdgeFact,
+  domain_summary_from_interval,
+  edge_fact_typed,
+  edge_fact_unknown,
+  edge_fact_with_domain,
+  int_interval_closed,
+};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import check.elab.lower_gen_loop_ops.{emit_array_get};
+
+import check.elab.lower_gen_parse.{ParsedLoopBody};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+/// Loop-exit generation-variable values returned from `Theta` / outer `Gamma`.
+///
+/// ## Variants
+/// - [#packed]: Packed `gen_state` array value.
+/// - [#unpacked]: Direct separate `Theta` outputs, one [ValueId] per generation variable (`W2`).
+type LoopGenOutput = #packed(ValueId) | #unpacked([ValueId]);
+
+/// Complete post-`Theta` loop outputs shared by packed and unpacked lowering paths.
+///
+/// ## Fields
+/// - [steps]: Total completed step count value.
+/// - [gen_out]: Packed or unpacked generation-variable outputs.
+/// - [locals_buf]: Step-local state buffer value.
+/// - [frames_map]: Retained frame history map or unit token.
+/// - [broke]: Boolean indicator set when a break checkpoint exited early.
+/// - [fail_atom]: Guard failure atom or unit token.
+struct LoopThetaOutputs {
+  steps: ValueId,
+  gen_out: LoopGenOutput,
+  locals_buf: ValueId,
+  frames_map: ValueId,
+  broke: ValueId,
+  fail_atom: ValueId,
+}
+
+/// Returns `true` when a `loop` can pass each generation variable as its own direct `Theta` parameter/result
+/// (no break checkpoints, no `::frames`, no lookbacks).
+can_use_unpacked_gen_state(
+  plan: GenLoopPlan,
+  parsed: ParsedLoopBody,
+  track_frames: bool,
+  has_barriers: bool,
+  hist_state_fact: EdgeFact,
+) -> bool {
+  no_hist = match hist_state_fact.ty { #unit -> true, _ -> false };
+  no_breaks = parsed.breaks.len == 0;
+  !has_barriers && !track_frames && no_hist && no_breaks && plan.gen_vars.len > 0
+}
+
+/// Builds an exact singleton integer `EdgeFact` (`int[v..=v]`) for unboxed scalar constants.
+int_const_fact(v: int) -> EdgeFact = edge_fact_with_domain(
+  edge_fact_typed(#int),
+  domain_summary_from_interval(int_interval_closed(v, v)),
+);
+
+/// Builds the `EdgeFact` for carried loop step index `t` / `next_t` (`W3`).
+build_loop_step_t_fact(max_steps: int | #none) -> EdgeFact = match max_steps {
+  #none -> edge_fact_typed(#int),
+  ms -> if ms >= 0 && ms <= 9223372036854775805 {
+    hi = if ms < 1 then 1 else ms;
+    edge_fact_with_domain(edge_fact_typed(#int), domain_summary_from_interval(int_interval_closed(0, hi)))
+  } else { edge_fact_typed(#int) },
+};
+
+/// Builds packed `carried_facts` and `theta_res_facts` (`[cont, ..carried]`).
+build_loop_carried_facts_packed(
+  step_t_fact: EdgeFact,
+  gen_state_fact: EdgeFact,
+  locals_state_fact: EdgeFact,
+  frames_state_fact: EdgeFact,
+  hist_state_fact: EdgeFact,
+  any_guard_fallible: bool,
+) -> ([EdgeFact], [EdgeFact]) {
+  bool_f = edge_fact_typed(#bool);
+  fail_f = if any_guard_fallible then edge_fact_unknown() else edge_fact_typed(#unit);
+  carried = [
+    step_t_fact,
+    step_t_fact,
+    gen_state_fact,
+    locals_state_fact,
+    frames_state_fact,
+    hist_state_fact,
+    bool_f,
+    fail_f,
+  ];
+  theta_res = loop i {
+    initial .out = [bool_f];
+    while i < carried.len;
+    out' = match carried[i] { #outOfBounds -> out, f -> out.push(f) };
+  }.out;
+  (carried, theta_res)
+}
+
+/// Builds unpacked `carried_facts` (`[t, gv_0..gv_{G-1}, locals, fail]`) and `theta_res_facts` (`W2`).
+build_loop_carried_facts_unpacked(
+  step_t_fact: EdgeFact,
+  gen_facts: [EdgeFact],
+  locals_state_fact: EdgeFact,
+  any_guard_fallible: bool,
+) -> ([EdgeFact], [EdgeFact]) {
+  bool_f = edge_fact_typed(#bool);
+  fail_f = if any_guard_fallible then edge_fact_unknown() else edge_fact_typed(#unit);
+  c0 = loop i {
+    initial .out = [step_t_fact];
+    while i < gen_facts.len;
+    out' = match gen_facts[i] { #outOfBounds -> out, f -> out.push(f) };
+  }.out;
+  carried = c0.push(locals_state_fact).push(fail_f);
+  theta_res = loop i {
+    initial .out = [bool_f];
+    while i < carried.len;
+    out' = match carried[i] { #outOfBounds -> out, f -> out.push(f) };
+  }.out;
+  (carried, theta_res)
+}
+
+/// Reads generation variable [idx] via `ArrayGet` in packed mode or returns its direct [ValueId] in unpacked
+/// mode (`W2`).
+read_loop_gen_val(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  gen_out: LoopGenOutput,
+  idx: int,
+  idx_val: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = match gen_out {
+  #packed(buf) -> emit_array_get(ctx, reg, buf, idx_val, fact, span),
+  #unpacked(vals) -> (ctx, vals[idx] else #outOfBounds -> 0),
+};

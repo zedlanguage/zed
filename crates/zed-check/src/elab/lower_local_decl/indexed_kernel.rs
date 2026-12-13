@@ -11,6 +11,7 @@ use zed_span::Span;
 use zed_syntax::ast::{BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, RangeKind};
 
 use super::indexed::{derive_indexed_axis_schedule, first_scope_def};
+use super::mutual_kernel::bind_prior_kblock_items;
 use super::order::visit_expr_def_refs;
 use crate::elab::kernel_bridge::{KFuncInfo, KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_rec::wrap_z_combinator;
@@ -41,11 +42,45 @@ pub(super) fn lower_kernel_local_indexed_def(
             span,
         });
     }
+    let fn_sym = def_sym(def_id);
+    let pre_mark = ctx.sym_undo.len();
+    bind_prior_kblock_items(ctx, items);
+    let body_res = lower_kernel_indexed_def_term(ctx, def_id, name, keys, value, boundaries, span);
+    ctx.rollback_scope(pre_mark);
+    let acc = body_res?;
+    let _ = ctx.def_terms.insert(def_id, acc);
+    ctx.bind_scope(name, fn_sym);
+    stmt_chunks.push(vec![
+        KStep::BindLocalSym {
+            name,
+            synth: fn_sym,
+        },
+        KStep::FinishTuple { count: 0, span },
+    ]);
+    items.push(KBlockItem::BindDef { sym: fn_sym, span });
+    Ok(())
+}
+
+/// Lowers an `IndexedDef` (`Stmt::IndexedDef` or `Decl::IndexedDef`) to its
+/// standalone [`TermId`] inside [`KernelLowerer`], shared by block and loop bodies.
+pub(super) fn lower_kernel_indexed_def_term(
+    ctx: &mut KernelLowerer<'_>,
+    def_id: DefId,
+    name: SymId,
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[BoundaryItem],
+    span: Span,
+) -> Result<TermId, ElabError> {
+    if keys.is_empty() {
+        return Err(ElabError::UnsupportedExpr {
+            kind: "empty indexed definition",
+            span,
+        });
+    }
     ensure_local_fn_infos_registered(ctx, keys, value, boundaries);
     let fn_sym = def_sym(def_id);
     let cur_scope = ctx.resolved.def(def_id).map(|info| info.scope);
-    let pre_mark = ctx.sym_undo.len();
-    bind_prior_kblock_items(ctx, items);
     let (prior_root, mut acc) = if let Some(&prior_sym) = ctx.scope_syms.get(&name)
         && prior_sym.0 & 0x8000_0000 != 0
         && cur_scope.is_some()
@@ -67,29 +102,9 @@ pub(super) fn lower_kernel_local_indexed_def(
     };
     let fam = (fn_sym, prior_root, name);
     for b in boundaries {
-        let res = lower_kernel_indexed_clause(ctx, fam, &b.keys, b.value, acc, b.span);
-        match res {
-            Ok(v) => acc = v,
-            Err(e) => {
-                ctx.rollback_scope(pre_mark);
-                return Err(e);
-            }
-        }
+        acc = lower_kernel_indexed_clause(ctx, fam, &b.keys, b.value, acc, b.span)?;
     }
-    let body_res = lower_kernel_indexed_clause(ctx, fam, keys, value, acc, span);
-    ctx.rollback_scope(pre_mark);
-    acc = body_res?;
-    let _ = ctx.def_terms.insert(def_id, acc);
-    ctx.bind_scope(name, fn_sym);
-    stmt_chunks.push(vec![
-        KStep::BindLocalSym {
-            name,
-            synth: fn_sym,
-        },
-        KStep::FinishTuple { count: 0, span },
-    ]);
-    items.push(KBlockItem::BindDef { sym: fn_sym, span });
-    Ok(())
+    lower_kernel_indexed_clause(ctx, fam, keys, value, acc, span)
 }
 
 fn ensure_local_fn_infos_registered(
@@ -156,29 +171,6 @@ fn ensure_local_fn_infos_registered(
                     span,
                 },
             );
-        }
-    }
-}
-
-fn bind_prior_kblock_items(ctx: &mut KernelLowerer<'_>, items: &[KBlockItem]) {
-    for item in items {
-        match item {
-            KBlockItem::Bind { targets, span } | KBlockItem::BindGuard { targets, span, .. } => {
-                for target in targets {
-                    if let zed_syntax::ast::BindTarget::Name(sym) = *target
-                        && let Some(&d) = ctx.binder_defs.get(&(sym, *span))
-                    {
-                        ctx.bind_scope(sym, def_sym(d));
-                    }
-                }
-            }
-            KBlockItem::BindDef { sym, .. } if sym.0 & 0x8000_0000 != 0 => {
-                let d = DefId(sym.0 & 0x7FFF_FFFF);
-                if let Some(info) = ctx.resolved.defs.get(d) {
-                    ctx.bind_scope(info.name, *sym);
-                }
-            }
-            _ => {}
         }
     }
 }

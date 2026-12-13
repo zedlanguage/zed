@@ -18,13 +18,18 @@ pub(crate) use crate::elab::lower_gen::loop_guards::{
     emit_filled_locals_buf, push_loop_exprs, schedule_next_while_or_finish, start_loop_theta_body,
     step_after_next_while, step_guard_chain,
 };
+use crate::elab::lower_gen::loop_init_helpers::{
+    build_ring_offsets, index_loop_names, record_evaluated_init, resolve_frame_tracking,
+};
+use crate::elab::lower_gen::unpacked::{
+    build_loop_carried_facts_packed, build_loop_carried_facts_unpacked, build_loop_step_t_fact,
+    can_use_unpacked_gen_state,
+};
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
 use crate::elab::lower_gen_body::{GuardChainState, LoopLowerState, LoopStage};
 use crate::elab::lower_gen_break::ExternalFramesDemand;
-use crate::elab::lower_gen_parse::{
-    InitTargetKind, ParsedLoopBody, bind_loop_scope_vars, dedup_array_fact,
-};
-use crate::elab::lower_gen_tree::{build_loop_carried_facts, build_loop_state_facts};
+use crate::elab::lower_gen_parse::{ParsedLoopBody, bind_loop_scope_vars};
+use crate::elab::lower_gen_tree::build_loop_state_facts;
 use crate::gen_check::GenLoopPlan;
 
 pub(crate) fn new_loop_lower_state(
@@ -80,19 +85,21 @@ pub(crate) fn new_loop_lower_state(
         EdgeFact::typed(ZirType::Unit)
     };
     let (ring_offset_by_gv, hist_state_fact) = build_ring_offsets(&parsed, &gen_facts);
-    let (carried_base, theta_base) = build_loop_carried_facts(
-        &gen_state_fact,
-        &locals_state_fact,
-        &frames_state_fact,
-        &hist_state_fact,
-    );
-    let carried_facts = with_port_facts(&carried_base, &parsed.port_syms);
-    let theta_res_facts = with_port_facts(&theta_base, &parsed.port_syms);
-    let any_guard_fallible = parsed
-        .while_conds
-        .iter()
-        .chain(parsed.until_conds.iter())
-        .any(|&c| ctx.expr_fact(c).ty != ZirType::Bool);
+    let (carried_facts, theta_res_facts, unpacked_gen_state, step_t_fact, any_guard_fallible) =
+        compute_loop_carried_facts(
+            ctx,
+            &plan,
+            &parsed,
+            (
+                track_frames,
+                has_barriers,
+                &gen_facts,
+                &gen_state_fact,
+                &locals_state_fact,
+                &frames_state_fact,
+                &hist_state_fact,
+            ),
+        );
     init_empty_loop_state(LoopStateSeed {
         parent: ctx.cur_region,
         plan,
@@ -113,6 +120,8 @@ pub(crate) fn new_loop_lower_state(
         any_guard_fallible,
         gen_facts,
         local_facts,
+        step_t_fact,
+        unpacked_gen_state,
         gen_state_fact,
         locals_state_fact,
         frames_state_fact,
@@ -143,6 +152,8 @@ struct LoopStateSeed {
     any_guard_fallible: bool,
     gen_facts: Vec<EdgeFact>,
     local_facts: Vec<EdgeFact>,
+    step_t_fact: EdgeFact,
+    unpacked_gen_state: bool,
     gen_state_fact: EdgeFact,
     locals_state_fact: EdgeFact,
     frames_state_fact: EdgeFact,
@@ -179,6 +190,8 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
         oob_atom: s.oob_atom,
         gen_facts: s.gen_facts,
         local_facts: s.local_facts,
+        step_t_fact: s.step_t_fact,
+        unpacked_gen_state: s.unpacked_gen_state,
         gen_state_fact: s.gen_state_fact,
         locals_state_fact: s.locals_state_fact,
         frames_state_fact: s.frames_state_fact,
@@ -207,6 +220,7 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
         theta_scope_mark: None,
         cur_reg: RegionId(0),
         cur_t: ValueId(0),
+        cur_gen_vals: Vec::new(),
         cur_gen_state: ValueId(0),
         cur_locals_buf: ValueId(0),
         cur_frames_map: ValueId(0),
@@ -234,66 +248,62 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
     }
 }
 
-fn build_ring_offsets(
-    parsed: &ParsedLoopBody,
-    gen_facts: &[EdgeFact],
-) -> (Vec<Option<u32>>, EdgeFact) {
-    let mut offset_by_gv = vec![None; gen_facts.len()];
-    let mut elem_tys = Vec::new();
-    let mut cur_off = 0u32;
-    for (gv_idx, &depth) in parsed.ring_depths.iter().enumerate() {
-        if depth > 0 && !parsed.unbounded_self_frames {
-            offset_by_gv[gv_idx] = Some(cur_off);
-            cur_off = cur_off.saturating_add(depth);
-            let elem_ty = gen_facts
-                .get(gv_idx)
-                .map_or(ZirType::Unknown, |f| f.ty.clone());
-            elem_tys.push(elem_ty);
-        }
-    }
-    let hist_fact = dedup_array_fact(elem_tys.into_iter());
-    (offset_by_gv, hist_fact)
-}
-
-fn resolve_frame_tracking(
+fn compute_loop_carried_facts(
+    ctx: &mut ZirLowerer<'_>,
     plan: &GenLoopPlan,
-    unbounded_self_frames: bool,
-    ext_demand: ExternalFramesDemand,
-) -> (bool, Option<u64>) {
-    if unbounded_self_frames {
-        return (true, None);
-    }
-    match ext_demand {
-        ExternalFramesDemand::None => (false, None),
-        ExternalFramesDemand::Unbounded => match plan.demanded_bound {
-            Some(0) => (false, None),
-            bound => (true, bound),
-        },
-        ExternalFramesDemand::Bounded(k) => {
-            let bound = plan.demanded_bound.map_or(k, |b| b.max(k));
-            if bound == 0 {
-                (false, None)
-            } else {
-                (true, Some(bound))
-            }
-        }
-    }
-}
-
-fn index_loop_names(plan: &GenLoopPlan) -> (FastHashMap<SymId, usize>, FastHashMap<SymId, usize>) {
-    let gv = plan
-        .gen_vars
+    parsed: &ParsedLoopBody,
+    cfg: (
+        bool,
+        bool,
+        &[EdgeFact],
+        &EdgeFact,
+        &EdgeFact,
+        &EdgeFact,
+        &EdgeFact,
+    ),
+) -> (Vec<EdgeFact>, Vec<EdgeFact>, bool, EdgeFact, bool) {
+    let (
+        track_frames,
+        has_barriers,
+        gen_facts,
+        gen_state_fact,
+        locals_state_fact,
+        frames_state_fact,
+        hist_state_fact,
+    ) = cfg;
+    let step_t_fact =
+        build_loop_step_t_fact(ctx.ast, ctx.interner, ctx.typed, plan, &parsed.while_conds);
+    let any_guard_fallible = parsed
+        .while_conds
         .iter()
-        .enumerate()
-        .map(|(i, g)| (g.name, i))
-        .collect();
-    let sl = plan
-        .step_locals
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.name, i))
-        .collect();
-    (gv, sl)
+        .chain(parsed.until_conds.iter())
+        .any(|&c| ctx.expr_fact(c).ty != ZirType::Bool);
+    let unpacked =
+        can_use_unpacked_gen_state(plan, parsed, track_frames, has_barriers, hist_state_fact);
+    let (carried_base, theta_base) = if unpacked {
+        build_loop_carried_facts_unpacked(
+            &step_t_fact,
+            gen_facts,
+            locals_state_fact,
+            any_guard_fallible,
+        )
+    } else {
+        build_loop_carried_facts_packed(
+            &step_t_fact,
+            gen_state_fact,
+            locals_state_fact,
+            frames_state_fact,
+            hist_state_fact,
+            any_guard_fallible,
+        )
+    };
+    (
+        with_port_facts(&carried_base, &parsed.port_syms),
+        with_port_facts(&theta_base, &parsed.port_syms),
+        unpacked,
+        step_t_fact,
+        any_guard_fallible,
+    )
 }
 
 pub(crate) fn step_loop_init_eval(
@@ -339,38 +349,6 @@ pub(crate) fn step_loop_init_eval(
     finalize_loop_initials(ctx, st, work, gen_state);
 }
 
-fn record_evaluated_init(
-    ctx: &mut ZirLowerer<'_>,
-    st: &mut LoopLowerState,
-    spec_idx: usize,
-    val: ValueId,
-) {
-    let Some(spec) = st.parsed.init_specs.get(spec_idx).cloned() else {
-        return;
-    };
-    match spec.kind {
-        InitTargetKind::UnkeyedNames(names) if names.len() == 1 => {
-            st.unkeyed_inits.insert(names[0], val);
-        }
-        InitTargetKind::UnkeyedNames(names) => {
-            for (i, sym) in names.into_iter().enumerate() {
-                let f = st.gen_var_fact_by_name(sym);
-                let elem = ctx.emit_prim(
-                    ctx.cur_region,
-                    PrimOp::TupleGet(u32::try_from(i).unwrap_or(0)),
-                    &[val],
-                    f,
-                    st.span,
-                );
-                st.unkeyed_inits.insert(sym, elem);
-            }
-        }
-        InitTargetKind::NegPoint { gv_idx, neg_step } => {
-            st.neg_inits.insert((gv_idx, neg_step), val);
-        }
-    }
-}
-
 fn finalize_loop_initials(
     ctx: &mut ZirLowerer<'_>,
     mut st: LoopLowerState,
@@ -397,13 +375,15 @@ fn finalize_loop_initials(
         init_gen_vals.push(v);
     }
     build_neg_and_ring_buffers(ctx, &mut st, &init_gen_vals);
-    st.init_gen_state = emit_array_pack_or_unit(
-        ctx,
-        ctx.cur_region,
-        &init_gen_vals,
-        &st.gen_state_fact,
-        st.span,
-    );
+    if !st.unpacked_gen_state {
+        st.init_gen_state = emit_array_pack_or_unit(
+            ctx,
+            ctx.cur_region,
+            &init_gen_vals,
+            &st.gen_state_fact,
+            st.span,
+        );
+    }
     st.oob_locals_state = emit_filled_locals_buf(ctx, ctx.cur_region, &st, st.oob_atom);
     st.init_frames_map = if st.track_frames {
         ctx.emit_prim(
@@ -428,7 +408,7 @@ fn finalize_loop_initials(
         let t0 = ctx.emit_const(
             ctx.cur_region,
             ConstVal::Int(Int::from(0)),
-            EdgeFact::typed(ZirType::Int),
+            st.step_t_fact.clone(),
             st.span,
         );
         st.cur_t = t0;

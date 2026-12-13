@@ -35,6 +35,8 @@ import zir.theta_codec_ty.{
   reader_new,
   reader_read_bool,
   reader_read_bytes,
+  reader_read_count,
+  reader_read_i64,
   reader_read_opt_u32,
   reader_read_u16,
   reader_read_u8,
@@ -47,6 +49,7 @@ import zir.theta.{
   ThetaLoopPlan,
   ThetaStepLocalSpec,
   ThetaStopSpec,
+  ThetaWavefrontSpec,
   theta_loop_kind_from_tag,
   theta_loop_kind_tag,
   theta_stop_kind_tag,
@@ -149,7 +152,97 @@ encode_theta_plan(plan: ThetaLoopPlan, interner: StringInterner) -> [int] {
     #none -> push_u8(b6, 0),
     #some(pad) -> push_u64(push_u8(b6, 1), pad),
   };
-  concat_ints(b7, plan.digest.as_bytes)
+  b8 = concat_ints(b7, plan.digest.as_bytes);
+  match plan.wavefront { #none -> b8, #some(wf) -> encode_wavefront(b8, wf) }
+}
+
+/// Appends the optional `ZTWF` wavefront trailer onto [buf].
+local encode_wavefront(buf: [int], wf: ThetaWavefrontSpec) -> [int] {
+  b0 = concat_ints(buf, [90, 84, 87, 70]);
+  b1 = loop i {
+    initial acc = push_u32_len(b0, wf.normal.len);
+    while i < wf.normal.len;
+    acc' = push_u64(acc, wf.normal[i] else #outOfBounds -> 0);
+    acc'
+  };
+  empty_i: [int] = [];
+  loop i {
+    initial acc = push_u32_len(b1, wf.dependence_vectors.len);
+    while i < wf.dependence_vectors.len;
+    dep = wf.dependence_vectors[i] else #outOfBounds -> empty_i;
+    acc' = loop j {
+      initial inner = push_u32_len(acc, dep.len);
+      while j < dep.len;
+      inner' = push_u64(inner, dep[j] else #outOfBounds -> 0);
+      inner'
+    };
+    acc'
+  }
+}
+
+/// Reads an array of `i64` values prefixed by a u32 count.
+local decode_i64_vec(r: Reader) -> (Reader, [int]) | #err(ThetaError) {
+  match reader_read_count(r) {
+    #err(e) -> #err(e),
+    (r0, cnt) -> {
+      st = loop i {
+        initial .cur = r0;
+        initial .out: [int] = [];
+        initial .err: #none | #some(ThetaError) = #none;
+        while i < cnt && err is #none;
+        match reader_read_i64(cur) {
+          #err(e) -> {
+            err' = #some(e);
+          },
+          (r1, v) -> {
+            cur' = r1;
+            out' = out.push(v);
+          },
+        };
+      };
+      match st.err { #some(e) -> #err(e), #none -> (st.cur, st.out) }
+    },
+  }
+}
+
+/// Decodes the optional `ZTWF` wavefront trailer if unread bytes remain.
+local decode_opt_wavefront(r: Reader) -> (Reader, #none | #some(ThetaWavefrontSpec)) | #err(ThetaError) {
+  if reader_is_eof(r) { (r, #none) } else {
+    match reader_read_bytes(r, 4) {
+      #err(_) -> #err(#codec("trailing bytes after payload")),
+      (r1, tag) -> if !bytes_eq4(tag, 90, 84, 87, 70) { #err(#codec("trailing bytes after payload")) } else {
+        match decode_i64_vec(r1) {
+          #err(e) -> #err(e),
+          (r2, normal) -> match reader_read_count(r2) {
+            #err(e) -> #err(e),
+            (r3, dcnt) -> {
+              st = loop i {
+                initial .cur = r3;
+                initial .deps: [[int]] = [];
+                initial .err: #none | #some(ThetaError) = #none;
+                while i < dcnt && err is #none;
+                match decode_i64_vec(cur) {
+                  #err(e) -> {
+                    err' = #some(e);
+                  },
+                  (rn, v) -> {
+                    cur' = rn;
+                    deps' = deps.push(v);
+                  },
+                };
+              };
+              match st.err {
+                #some(e) -> #err(e),
+                #none -> if !reader_is_eof(st.cur) { #err(#codec("trailing bytes after payload")) } else {
+                  (st.cur, #some(ThetaWavefrontSpec(normal:, dependence_vectors: st.deps)))
+                },
+              }
+            },
+          },
+        }
+      },
+    }
+  }
 }
 
 /// Decodes body fields after magic/version checks and validates digest + structure fail-closed.
@@ -204,24 +297,28 @@ local decode_theta_tail(
           #err(e) -> #err(e),
           (r4, key_only_split) -> match reader_read_bytes(r4, 32) {
             #err(e) -> #err(e),
-            (r5, dbytes) -> if !reader_is_eof(r5) { #err(#codec("trailing bytes after payload")) } else {
-              plan = ThetaLoopPlan(
-                kind:,
-                gen_vars:,
-                step_locals:,
-                stops:,
-                checkpoints:,
-                step_count:,
-                demanded_bound:,
-                key_only_split:,
-                has_step_index:,
-                loop_debug_name: #none,
-                span: span_synthetic(),
-                digest: digest_from_bytes(dbytes),
-              );
-              if !digest_eq(compute_theta_plan_digest(plan, it), plan.digest) { #err(#digestMismatch) } else {
-                match validate_theta_plan(plan) { #err(e) -> #err(e), #ok -> (it, plan) }
-              }
+            (r5, dbytes) -> match decode_opt_wavefront(r5) {
+              #err(e) -> #err(e),
+              (_, wavefront) -> {
+                plan = ThetaLoopPlan(
+                  kind:,
+                  gen_vars:,
+                  step_locals:,
+                  stops:,
+                  checkpoints:,
+                  step_count:,
+                  demanded_bound:,
+                  key_only_split:,
+                  has_step_index:,
+                  wavefront:,
+                  loop_debug_name: #none,
+                  span: span_synthetic(),
+                  digest: digest_from_bytes(dbytes),
+                );
+                if !digest_eq(compute_theta_plan_digest(plan, it), plan.digest) {
+                  #err(#digestMismatch)
+                } else { match validate_theta_plan(plan) { #err(e) -> #err(e), #ok -> (it, plan) } }
+              },
             },
           },
         },

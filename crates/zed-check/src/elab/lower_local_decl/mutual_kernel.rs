@@ -4,9 +4,92 @@
 use zed_intern::SymId;
 use zed_kernel::{Prim, Term, TermId, Value};
 use zed_num::Int;
+use zed_resolve::DefId;
 use zed_span::Span;
+use zed_syntax::ast::{DeclId, ExprId, Param};
 
-use crate::elab::kernel_bridge::KernelLowerer;
+use super::expr_refs_def;
+use crate::elab::ElabError;
+use crate::elab::kernel_bridge::{KFuncInfo, KernelLowerer, def_sym};
+use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
+
+pub(super) struct KernelLocalFn {
+    pub(super) decl_id: DeclId,
+    pub(super) name: SymId,
+    pub(super) params: Vec<Param>,
+    pub(super) body: ExprId,
+    pub(super) span: Span,
+}
+
+pub(super) fn enter_kernel_local_fn(
+    ctx: &mut KernelLowerer<'_>,
+    info: KernelLocalFn,
+    items: &mut Vec<KBlockItem>,
+    stmt_chunks: &mut Vec<Vec<KStep>>,
+) -> Result<(), ElabError> {
+    let KernelLocalFn {
+        decl_id,
+        name,
+        params,
+        body,
+        span,
+    } = info;
+    let def_id = ctx
+        .resolved
+        .decl_def(decl_id)
+        .ok_or(ElabError::UnresolvedBinding { name, span })?;
+    ctx.func_infos.insert(
+        def_id,
+        KFuncInfo {
+            name,
+            params: params.clone(),
+            is_method: false,
+            body,
+            span,
+        },
+    );
+    let self_rec = expr_refs_def(ctx.ast, ctx.resolved, ctx.typed, body, def_id);
+    let fn_sym = def_sym(def_id);
+    stmt_chunks.push(vec![
+        KStep::BindLocalSym {
+            name,
+            synth: fn_sym,
+        },
+        KStep::PopNonTail,
+        KStep::EnterKLambda {
+            params,
+            body,
+            self_rec_sym: self_rec.then_some((name, fn_sym)),
+            span,
+        },
+        KStep::PushNonTail,
+    ]);
+    items.push(KBlockItem::BindDef { sym: fn_sym, span });
+    Ok(())
+}
+
+pub(super) fn bind_prior_kblock_items(ctx: &mut KernelLowerer<'_>, items: &[KBlockItem]) {
+    for item in items {
+        match item {
+            KBlockItem::Bind { targets, span } | KBlockItem::BindGuard { targets, span, .. } => {
+                for target in targets {
+                    if let zed_syntax::ast::BindTarget::Name(sym) = *target
+                        && let Some(&d) = ctx.binder_defs.get(&(sym, *span))
+                    {
+                        ctx.bind_scope(sym, def_sym(d));
+                    }
+                }
+            }
+            KBlockItem::BindDef { sym, .. } if sym.0 & 0x8000_0000 != 0 => {
+                let d = DefId(sym.0 & 0x7FFF_FFFF);
+                if let Some(info) = ctx.resolved.defs.get(d) {
+                    ctx.bind_scope(info.name, *sym);
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Wraps a packed tuple of `k >= 2` raw mutually-recursive local-function
 /// lambdas in a call-by-value mutual Z-combinator inside [`KernelLowerer`].

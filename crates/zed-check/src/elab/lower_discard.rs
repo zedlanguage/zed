@@ -41,6 +41,7 @@ pub(crate) fn enter_zir_block(
     let (prefix_discard, plan, post_stmts, post_tail) =
         plan_zir_block_with_norm(ctx, stmts, tail, prefix_discard, span);
     let mark = ctx.mark_scope();
+    ctx.active_blocks.push(block_expr);
     ctx.block_returns.push(None);
     schedule_zir_block_finish(
         ctx,

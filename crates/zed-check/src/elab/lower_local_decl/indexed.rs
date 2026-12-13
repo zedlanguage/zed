@@ -11,13 +11,21 @@ use zed_intern::SymId;
 use zed_num::Int;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{BoundaryItem, Expr, ExprId, IndexKey, RangeKind};
+use zed_syntax::ast::{
+    BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, RangeKind, Stmt, StmtId,
+};
 use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionKind, ValueId, ZirType};
 
 pub(super) use self::indexed_sched::derive_indexed_axis_schedule;
+use super::indexed_dense::try_lower_zir_dense_indexed_def;
+use super::indexed_dense_plan::widen_axis_step_fact;
+use super::indexed_dense_scan::attach_fallback_wavefront_plan;
 use crate::elab::ElabError;
 use crate::elab::lower_expr::lower_expr_iter;
 use crate::elab::lower_expr_step::ZirLowerer;
+use crate::elab::lower_gen::unpacked::int_const_fact;
+use crate::elab::reach_walk::push_indexed_def_exprs;
+use crate::gen_check::IndexedDefKey;
 use crate::gen_check::boundary::hyperplane::SignedAxisStep;
 
 struct ZirIndexedCtx<'a> {
@@ -27,10 +35,15 @@ struct ZirIndexedCtx<'a> {
     map_fact: &'a EdgeFact,
 }
 
-/// Lowers a block-local `Decl::IndexedDef` inside [`ZirLowerer`] and binds its
-/// family [`DefId`] to the materialized nested `Map` value.
+/// Lowers a block-local `Decl::IndexedDef` or `Stmt::IndexedDef` inside [`ZirLowerer`]
+/// and binds its family [`DefId`] to the materialized family value.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "local indexed-def lowering threads plan key, def_id, family name, AST parts, and span"
+)]
 pub(super) fn lower_zir_local_indexed_def(
     ctx: &mut ZirLowerer<'_>,
+    plan_key: IndexedDefKey,
     def_id: DefId,
     name: SymId,
     keys: &[IndexKey],
@@ -45,6 +58,13 @@ pub(super) fn lower_zir_local_indexed_def(
         });
     }
     let map_fact = ctx.def_fact(def_id);
+    if !has_prior_same_scope_family(ctx, def_id, name)
+        && try_lower_zir_dense_indexed_def(
+            ctx, plan_key, def_id, name, keys, value, boundaries, &map_fact, span,
+        )?
+    {
+        return Ok(());
+    }
     let (prior_def, mut acc) = existing_zir_family_map(ctx, def_id, name, &map_fact, span);
     let ic = ZirIndexedCtx {
         def_id,
@@ -63,7 +83,17 @@ pub(super) fn lower_zir_local_indexed_def(
         ctx.bind_local(pdef, None, acc);
     }
     ctx.bind_local(def_id, Some(name), acc);
+    attach_fallback_wavefront_plan(ctx, plan_key, name, map_fact.ty, span);
     Ok(())
+}
+
+fn has_prior_same_scope_family(ctx: &ZirLowerer<'_>, def_id: DefId, name: SymId) -> bool {
+    let cur_scope = ctx.resolved.def(def_id).map(|info| info.scope);
+    cur_scope.is_some()
+        && ctx.scope_syms.get(&name).is_some_and(|&prior| {
+            ctx.resolved.def(prior).map(|info| info.scope) == cur_scope
+                && ctx.def_values.contains_key(&prior)
+        })
 }
 
 fn existing_zir_family_map(
@@ -188,8 +218,17 @@ fn lower_zir_bound_axis(
     let (k_sym, iter, k_span, step) = bound;
     let (keys, schedule, step_idx, value) = rest;
     let (lo_v, hi_v) = lower_zir_range_bounds(ctx, iter, k_span)?;
+    let init_check = if step.descending { hi_v } else { lo_v };
     let parent = ctx.cur_region;
-    let int_f = EdgeFact::typed(ZirType::Int);
+    let axis_f = match ctx.binder_defs.get(&(k_sym, k_span)) {
+        Some(&d) => widen_axis_step_fact(
+            ctx.builder.module(),
+            init_check,
+            &ctx.def_fact(d),
+            step.descending,
+        ),
+        None => EdgeFact::typed(ZirType::Int),
+    };
     let bool_f = EdgeFact::typed(ZirType::Bool);
     let enter_pred = ctx.emit_prim(parent, PrimOp::Le, &[lo_v, hi_v], bool_f.clone(), span);
 
@@ -198,7 +237,7 @@ fn lower_zir_bound_axis(
 
     let (br_run, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
     let specs = [
-        ParamSpec::named(k_sym, int_f.clone()),
+        ParamSpec::named(k_sym, axis_f.clone()),
         ParamSpec::named(ic.name, ic.map_fact.clone()),
     ];
     let (theta_body, t_params) = ctx.create_region(RegionKind::ThetaBody, &specs);
@@ -220,17 +259,22 @@ fn lower_zir_bound_axis(
     )?;
     ctx.rollback_scope(mark);
 
-    let one = ctx.emit_const(theta_body, ConstVal::Int(Int::from(1)), int_f.clone(), span);
+    let one = ctx.emit_const(
+        theta_body,
+        ConstVal::Int(Int::from(1)),
+        int_const_fact(1),
+        span,
+    );
     let (init_i, step_op, cond_op, bound_v) = if step.descending {
         (hi_v, PrimOp::Sub, PrimOp::Ge, lo_v)
     } else {
         (lo_v, PrimOp::Add, PrimOp::Le, hi_v)
     };
-    let next_i = ctx.emit_prim(theta_body, step_op, &[p_i, one], int_f.clone(), span);
+    let next_i = ctx.emit_prim(theta_body, step_op, &[p_i, one], axis_f.clone(), span);
     let cont = ctx.emit_prim(theta_body, cond_op, &[next_i, bound_v], bool_f, span);
     ctx.set_region_results(theta_body, &[cont, next_i, next_acc]);
 
-    let out_facts = [int_f, ic.map_fact.clone()];
+    let out_facts = [axis_f, ic.map_fact.clone()];
     let th_res = ctx
         .builder
         .emit_theta(br_run, theta_body, &[init_i, acc], &out_facts, span);
@@ -249,7 +293,7 @@ fn lower_zir_bound_axis(
     ))
 }
 
-fn lower_zir_range_bounds(
+pub(super) fn lower_zir_range_bounds(
     ctx: &mut ZirLowerer<'_>,
     iter: ExprId,
     span: Span,
@@ -271,14 +315,14 @@ fn lower_zir_range_bounds(
     let hi_v = match kind {
         RangeKind::Through | RangeKind::Open => raw_hi,
         RangeKind::Below => {
-            let int_f = EdgeFact::typed(ZirType::Int);
             let one = ctx.emit_const(
                 ctx.cur_region,
                 ConstVal::Int(Int::from(1)),
-                int_f.clone(),
+                int_const_fact(1),
                 span,
             );
-            ctx.emit_prim(ctx.cur_region, PrimOp::Sub, &[raw_hi, one], int_f, span)
+            let sub_f = ctx.expr_fact(end_e);
+            ctx.emit_prim(ctx.cur_region, PrimOp::Sub, &[raw_hi, one], sub_f, span)
         }
     };
     Ok((lo_v, hi_v))
@@ -334,4 +378,89 @@ fn emit_zir_nested_map_set(
         );
     }
     updated
+}
+
+/// Extracts `(keys, value, boundaries)` from a `Stmt::IndexedDef` or unwrapped `Decl::IndexedDef`.
+pub(super) fn extract_indexed_stmt_parts(
+    ast: &zed_syntax::ast::AstArena,
+    decl_id: Option<DeclId>,
+    stmt_id: StmtId,
+) -> Option<(Vec<IndexKey>, ExprId, Vec<BoundaryItem>)> {
+    if let Some(did) = decl_id {
+        match ast.decl(did) {
+            Some(Decl::IndexedDef {
+                keys,
+                value,
+                boundaries,
+                ..
+            }) => Some((keys.clone(), *value, boundaries.clone())),
+            _ => None,
+        }
+    } else {
+        match ast.stmt(stmt_id) {
+            Some(Stmt::IndexedDef {
+                keys,
+                value,
+                boundaries,
+                ..
+            }) => Some((keys.clone(), *value, boundaries.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// Pushes all key, value, and boundary expressions of a loop-local `IndexedDef` onto `out`.
+pub(crate) fn push_indexed_stmt_exprs(
+    ast: &zed_syntax::ast::AstArena,
+    decl_id: Option<DeclId>,
+    stmt_id: StmtId,
+    out: &mut Vec<ExprId>,
+) {
+    if let Some(did) = decl_id {
+        if let Some(Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) = ast.decl(did)
+        {
+            push_indexed_def_exprs(keys, *value, boundaries, out);
+        }
+    } else if let Some(Stmt::IndexedDef {
+        keys,
+        value,
+        boundaries,
+        ..
+    }) = ast.stmt(stmt_id)
+    {
+        push_indexed_def_exprs(keys, *value, boundaries, out);
+    }
+}
+
+/// Lowers a loop-body `Stmt::IndexedDef` or `Decl::IndexedDef` in `ZirLowerer`
+/// and returns its bound [`ValueId`].
+pub(crate) fn exec_zir_loop_indexed_def(
+    ctx: &mut ZirLowerer<'_>,
+    decl_id: Option<DeclId>,
+    stmt_id: StmtId,
+    name: SymId,
+    span: Span,
+) -> Result<ValueId, ElabError> {
+    let Some((keys, value, boundaries)) = extract_indexed_stmt_parts(ctx.ast, decl_id, stmt_id)
+    else {
+        return Err(ElabError::UnsupportedExpr {
+            kind: "missing indexed definition statement",
+            span,
+        });
+    };
+    let key = decl_id.map_or(IndexedDefKey::Stmt(stmt_id), IndexedDefKey::Decl);
+    let def_id = decl_id
+        .and_then(|d| ctx.resolved.decl_def(d))
+        .or_else(|| ctx.binder_defs.get(&(name, span)).copied())
+        .ok_or(ElabError::UnresolvedBinding { name, span })?;
+    lower_zir_local_indexed_def(ctx, key, def_id, name, &keys, value, &boundaries, span)?;
+    ctx.def_values
+        .get(&def_id)
+        .copied()
+        .ok_or(ElabError::UnresolvedBinding { name, span })
 }

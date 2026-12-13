@@ -76,6 +76,7 @@ fn run_step(
         | LowerStep::FinishArray { .. }
         | LowerStep::EnterBlock { .. }
         | LowerStep::FinishBlock { .. }
+        | LowerStep::FinishDenseFamilyRead { .. }
         | LowerStep::PopDiscard => run_value_or_block_step(ctx, step, work, vals),
         LowerStep::FinishCall {
             call_id,
@@ -176,6 +177,9 @@ fn run_value_or_block_step(
         } => finish_zir_block(ctx, block_expr, has_result, fact, mark, span, vals),
         LowerStep::PopDiscard => {
             let _ = vals.pop();
+        }
+        LowerStep::FinishDenseFamilyRead { mode, fact, span } => {
+            crate::elab::lower_local_decl::finish_dense_family_read(ctx, mode, fact, span, vals);
         }
         _ => {}
     }

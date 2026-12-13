@@ -1,0 +1,157 @@
+//! Dense flat contiguous array (`W5`) and `FixedRing(2)` (`W6`) lowering coordinator for bounded non-escaping
+//! 1D and 2D `IndexedDef` families.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense.rs
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_prim};
+
+import check.elab.lower_local_decl.indexed_dense_ops.{emit_axis_len, emit_dummy_elem, emit_prefill_array};
+
+import check.elab.lower_local_decl.indexed_dense_plan.{DenseAxisPlan, DenseFamilyPlan, dense_2d_total_max};
+
+import check.elab.lower_local_decl.indexed_dense_read.{DenseFamilyEntry, finish_dense_family_read};
+
+import check.elab.lower_local_decl.indexed_dense_ring.{Ring2Build, allocate_ring2_buffers};
+
+/// Peels [dims] nested `#map` type layers off [ty] to recover the element [ZirType].
+peel_map_elem_ty(ty: ZirType, dims: int) -> ZirType = loop i {
+  initial .cur = ty;
+  while i < dims;
+  cur' = match cur { #map(_, v) -> v, _ -> #unknown };
+}.cur;
+
+/// Allocates the prefilled dense flat storage buffer for a planned 1D, 2D, or `FixedRing(2)` family.
+allocate_dense_family_storage(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  def_id: DefId,
+  name: SymId,
+  value: ExprId,
+  plan: DenseFamilyPlan,
+  elem_ty: ZirType,
+  hi0_v: ValueId,
+  hi1_v: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId, DenseFamilyEntry) = match plan {
+  #flat1D(axis0) -> {
+    (c1, len_v, len_max) = emit_axis_len(ctx, reg, axis0.lo, hi0_v, axis0.hi_max, span);
+    arr_f = edge_fact_typed(#array(elem_ty));
+    (c2, dummy) = emit_dummy_elem(c1, reg, elem_ty, span);
+    (c3, buf) = emit_prefill_array(c2, reg, len_v, #maxBound(len_max), dummy, arr_f, span);
+    (c3, buf, #postFlat1D(buf, axis0.lo, hi0_v, axis0.hi_max))
+  },
+  #flat2D(axis0, axis1, _) -> {
+    (c1, rows_v, _) = emit_axis_len(ctx, reg, axis0.lo, hi0_v, axis0.hi_max, span);
+    (c2, stride_v, _) = emit_axis_len(c1, reg, axis1.lo, hi1_v, axis1.hi_max, span);
+    total_max = dense_2d_total_max(axis0, axis1);
+    (c3, total_v) = zir_emit_prim(c2, reg, #mul, [rows_v, stride_v], edge_fact_typed(#int), span);
+    arr_f = edge_fact_typed(#array(elem_ty));
+    (c4, dummy) = emit_dummy_elem(c3, reg, elem_ty, span);
+    (c5, buf) = emit_prefill_array(c4, reg, total_v, total_max, dummy, arr_f, span);
+    (c5, buf, #postFlat2D(buf, axis0.lo, hi0_v, axis1.lo, hi1_v, stride_v, total_max))
+  },
+  #ring2(axis0, axis1, i_sym, _, j_sym, _, row0_bounds, col_bounds, needs_last_col, outer_max_lag) -> {
+    b = Ring2Build(
+      def_id:,
+      name:,
+      elem_ty:,
+      value:,
+      span:,
+      axis0:,
+      axis1:,
+      i_sym:,
+      j_sym:,
+      row0_bounds:,
+      col_bounds:,
+      needs_last_col:,
+      outer_max_lag:,
+    );
+    rb = allocate_ring2_buffers(ctx, reg, b, hi0_v, hi1_v);
+    (rb.ctx, rb.row0, rb.entry)
+  },
+};
+
+/// Reads element `(k0, k1)` from a materialized [DenseFamilyEntry] in [reg].
+read_dense_family_entry(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  entry: DenseFamilyEntry,
+  k0: ValueId,
+  k1: ValueId,
+  not_found_sym: SymId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = match entry {
+  #recFlat1D(buf, lo0, hi0_max) -> finish_dense_family_read(
+    ctx,
+    reg,
+    #direct1D(buf, lo0, hi0_max),
+    k0,
+    k1,
+    not_found_sym,
+    fact,
+    span,
+  ),
+  #postFlat1D(buf, lo0, hi0_v, hi0_max) -> finish_dense_family_read(
+    ctx,
+    reg,
+    #checked1D(buf, lo0, hi0_v, hi0_max),
+    k0,
+    k1,
+    not_found_sym,
+    fact,
+    span,
+  ),
+  #recFlat2D(buf, lo0, lo1, stride_v, total_max) -> finish_dense_family_read(
+    ctx,
+    reg,
+    #direct2D(buf, lo0, lo1, stride_v, total_max),
+    k0,
+    k1,
+    not_found_sym,
+    fact,
+    span,
+  ),
+  #postFlat2D(buf, lo0, hi0_v, lo1, hi1_v, stride_v, total_max) -> finish_dense_family_read(
+    ctx,
+    reg,
+    #checked2D(buf, lo0, hi0_v, lo1, hi1_v, stride_v, total_max),
+    k0,
+    k1,
+    not_found_sym,
+    fact,
+    span,
+  ),
+  #recRing2(_, prev_row, _, lo1, hi1_max) -> finish_dense_family_read(
+    ctx,
+    reg,
+    #direct1D(prev_row, lo1, hi1_max),
+    k1,
+    k1,
+    not_found_sym,
+    fact,
+    span,
+  ),
+  #postRing2(_, _, _, _, lo1, _, hi1_v, hi1_max, final_row, _) -> finish_dense_family_read(
+    ctx,
+    reg,
+    #checked1D(final_row, lo1, hi1_v, hi1_max),
+    k1,
+    k1,
+    not_found_sym,
+    fact,
+    span,
+  ),
+};

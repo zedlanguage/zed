@@ -1,0 +1,382 @@
+//! Bounded integer domain propagation for `loop` step indices (`t` / `next_t`) and bounded `IndexedDef`
+//! family axes (`W3`), plus 2D family retention selection (`W6`).
+//!
+//! Mirrors: crates/zed-check/src/gen/bounds_prop.rs
+
+import check.gen.boundary_expr.{extract_const_i64, extract_index_key_const_interval, push_expr_children};
+
+import check.gen.presburger.{synthesize_loop_step_count};
+
+import check.gen.types.{ClosedFormLen, GenLoopPlan};
+
+import check.s3_core.env.{CheckEnv, CheckInputs, check_env_def_ty, check_env_expr_ty, rv_expr_resolution};
+
+import domains.bound.{Bound};
+
+import domains.interval.{Interval, iv_at_least, iv_closed, iv_empty, iv_top};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.gen.{LoopSyntaxSummary};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{TypeArena, TypeId};
+
+/// Conservative `(lo, hi)` optional integer endpoints extracted from a type or expression.
+///
+/// ## Fields
+/// - [lo]: Optional finite lower endpoint.
+/// - [hi]: Optional finite upper endpoint.
+struct OptIntBounds { lo: int | #none, hi: int | #none }
+
+/// Retention strategy inferred for a bounded 2D indexed family (`W6`).
+///
+/// ## Variants
+/// - [#fullGrid]: Retain the complete 2D dense table.
+/// - [#fixedRing2]: Two-row ping-pong retention; payload `true` when the final column is also read.
+type FamilyRetentionMode = #fullGrid | #fixedRing2(bool);
+
+/// Extracts finite `(lo, hi)` integer bounds from semantic type [ty] in [arena].
+type_int_bounds(arena: TypeArena, ty: TypeId) -> OptIntBounds | #none = match ty_arena_get(arena, ty) {
+  #int(dom) -> match dom.interval {
+    #empty -> #none,
+    #range(lo, hi) -> {
+      lo_opt: int | #none = match lo { #finite(v) -> v, _ -> #none };
+      hi_opt: int | #none = match hi { #finite(v) -> v, _ -> #none };
+      match (lo_opt, hi_opt) { (#none, #none) -> #none, _ -> OptIntBounds(lo: lo_opt, hi: hi_opt) }
+    },
+  },
+  _ -> #none,
+};
+
+/// Adds two optional finite integer endpoints.
+local opt_add_bound(a: int | #none, b: int | #none) -> int | #none = match (a, b) {
+  (#none, _) -> #none,
+  (_, #none) -> #none,
+  (x, y) -> x + y,
+};
+
+/// Subtracts two optional finite integer endpoints.
+local opt_sub_bound(a: int | #none, b: int | #none) -> int | #none = match (a, b) {
+  (#none, _) -> #none,
+  (_, #none) -> #none,
+  (x, y) -> x - y,
+};
+
+/// Returns the smaller of two optional integer upper bounds.
+local opt_min_int(a: int | #none, b: int | #none) -> int | #none = match (a, b) {
+  (#none, y) -> y,
+  (x, #none) -> x,
+  (x, y) -> if x < y then x else y,
+};
+
+/// Evaluates conservative `(lo, hi)` integer bounds for [eid] during type checking.
+eval_expr_int_bounds_in_env(env: CheckEnv, inputs: CheckInputs, eid: ExprId) -> OptIntBounds
+  | #none = eval_expr_bounds_rec(env, inputs, eid, 0);
+
+/// Recursive bounded-depth affine bound extractor over `AstArena` expressions.
+local eval_expr_bounds_rec(env: CheckEnv, inputs: CheckInputs, eid: ExprId, depth: int) -> OptIntBounds
+  | #none {
+  if depth >= 16 { #none } else {
+    match extract_const_i64(inputs.ast, inputs.interner, eid) {
+      #none -> match check_env_expr_ty(env, eid) {
+        #none -> eval_expr_bounds_ast(env, inputs, eid, depth),
+        tid -> match type_int_bounds(env.arena, tid) {
+          #none -> eval_expr_bounds_ast(env, inputs, eid, depth),
+          b -> b,
+        },
+      },
+      c -> OptIntBounds(lo: c, hi: c),
+    }
+  }
+}
+
+/// Evaluates AST-level name and affine (`+`, `-`, unary `-`) integer bounds for [eid].
+local eval_expr_bounds_ast(env: CheckEnv, inputs: CheckInputs, eid: ExprId, depth: int) -> OptIntBounds
+  | #none = match arena_expr(inputs.ast, eid) {
+  #name(_) -> match rv_expr_resolution(inputs.resolved, eid) {
+    #resSingle(did) -> match check_env_def_ty(env, did) {
+      #none -> #none,
+      tid -> type_int_bounds(env.arena, tid),
+    },
+    _ -> #none,
+  },
+  #unary(u) -> match u.op {
+    #neg -> match eval_expr_bounds_rec(env, inputs, u.operand, depth + 1) {
+      #none -> #none,
+      b -> {
+        nlo: int | #none = match b.hi { #none -> #none, v -> 0 - v };
+        nhi: int | #none = match b.lo { #none -> #none, v -> 0 - v };
+        OptIntBounds(lo: nlo, hi: nhi)
+      },
+    },
+    _ -> #none,
+  },
+  #binary(bin) -> match bin.op {
+    #add -> match (
+      eval_expr_bounds_rec(env, inputs, bin.lhs, depth + 1),
+      eval_expr_bounds_rec(env, inputs, bin.rhs, depth + 1),
+    ) {
+      (#none, _) -> #none,
+      (_, #none) -> #none,
+      (a, b) -> OptIntBounds(lo: opt_add_bound(a.lo, b.lo), hi: opt_add_bound(a.hi, b.hi)),
+    },
+    #sub -> match (
+      eval_expr_bounds_rec(env, inputs, bin.lhs, depth + 1),
+      eval_expr_bounds_rec(env, inputs, bin.rhs, depth + 1),
+    ) {
+      (#none, _) -> #none,
+      (_, #none) -> #none,
+      (a, b) -> OptIntBounds(lo: opt_sub_bound(a.lo, b.hi), hi: opt_sub_bound(a.hi, b.lo)),
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Computes a sound finite non-negative upper bound on total executed loop steps from [cf].
+closed_form_max_steps(env: CheckEnv, inputs: CheckInputs, cf: ClosedFormLen) -> int | #none = match cf {
+  #exactConst(c) -> c,
+  #maxZero(bound, delta) -> match eval_expr_int_bounds_in_env(env, inputs, bound) {
+    #none -> #none,
+    b -> match b.hi { #none -> #none, hi -> if hi + delta < 0 then 0 else hi + delta },
+  },
+  #affineCeilDiv(start_e, start_c, bound_e, bound_c, step, inc_adj, min_steps) -> if step == 0 {
+    #none
+  } else {
+    a_b = match (start_c, start_e) {
+      (#none, #none) -> OptIntBounds(lo: 0, hi: 0),
+      (#none, e) -> eval_expr_int_bounds_in_env(env, inputs, e)
+        else #none -> OptIntBounds(lo: #none, hi: #none),
+      (c, _) -> OptIntBounds(lo: c, hi: c),
+    };
+    b_b = match bound_c {
+      #none -> eval_expr_int_bounds_in_env(env, inputs, bound_e)
+        else #none -> OptIntBounds(lo: #none, hi: #none),
+      c -> OptIntBounds(lo: c, hi: c),
+    };
+    diff: int | #none = if step > 0 { opt_sub_bound(b_b.hi, a_b.lo) } else { opt_sub_bound(a_b.hi, b_b.lo) };
+    match diff {
+      #none -> #none,
+      d -> {
+        adj_d = d + inc_adj;
+        abs_s = if step < 0 then 0 - step else step;
+        raw = if adj_d <= 0 then 0 else ((adj_d + abs_s - 1) div abs_s else #divByZero -> 0);
+        if raw < min_steps then min_steps else raw
+      },
+    }
+  },
+  #minForms(items) -> loop i {
+    initial .best: int | #none = #none;
+    while i < items.len;
+    best' = match items[i] {
+      #outOfBounds -> best,
+      it -> opt_min_int(best, closed_form_max_steps(env, inputs, it)),
+    };
+  }.best,
+  #domainLen(_) -> #none,
+};
+
+/// Returns `true` when [root] mentions any symbol raw id in [banned].
+local expr_mentions_any(ast: AstArena, root: ExprId, banned: Set(int)) -> bool {
+  empty_e: [ExprId] = [];
+  loop {
+    initial .stack: [ExprId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, eid) = stack.pop() else #empty -> (empty_e, -1);
+    (found', stack') = match arena_expr(ast, eid) {
+      #none -> (false, rest),
+      expr -> {
+        hit = match expr { #name(sym) -> banned.contains(sym.raw), _ -> false };
+        (hit, if hit then rest else push_expr_children(ast, expr, rest))
+      },
+    };
+  }.found
+}
+
+/// Extracts a sound upper bound on [step_var] from a `while` guard expression [cond].
+local while_cond_step_upper_bound(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  cond: ExprId,
+  step_var: SymId,
+  non_inv: Set(int),
+) -> int | #none {
+  empty_e: [ExprId] = [];
+  loop {
+    initial .stack: [ExprId] = [cond];
+    initial .best: int | #none = #none;
+    while stack.len > 0;
+    (rest, eid) = stack.pop() else #empty -> (empty_e, -1);
+    (stack', best') = match arena_expr(inputs.ast, eid) {
+      #binary(bin) -> match bin.op {
+        #and -> (rest.push(bin.lhs).push(bin.rhs), best),
+        _ -> {
+          matched: (ExprId, int) | #none = match (
+            bin.op,
+            arena_expr(inputs.ast, bin.lhs),
+            arena_expr(inputs.ast, bin.rhs),
+          ) {
+            (#lt, #name(s), _) -> if s.raw == step_var.raw then (bin.rhs, 0) else #none,
+            (#le, #name(s), _) -> if s.raw == step_var.raw then (bin.rhs, 1) else #none,
+            (#gt, _, #name(s)) -> if s.raw == step_var.raw then (bin.lhs, 0) else #none,
+            (#ge, _, #name(s)) -> if s.raw == step_var.raw then (bin.lhs, 1) else #none,
+            _ -> #none,
+          };
+          nb = match matched {
+            #none -> best,
+            (be, delta) -> if expr_mentions_any(inputs.ast, be, non_inv) { best } else {
+              match eval_expr_int_bounds_in_env(env, inputs, be) {
+                #none -> best,
+                b -> match b.hi {
+                  #none -> best,
+                  hi -> opt_min_int(best, if hi + delta < 0 then 0 else hi + delta),
+                },
+              }
+            },
+          };
+          (rest, nb)
+        },
+      },
+      _ -> (rest, best),
+    };
+  }.best
+}
+
+/// Infers the bounded `[0, max_steps]` [Interval] for a loop step variable [step_var].
+infer_loop_step_var_interval(
+  env: CheckEnv,
+  inputs: CheckInputs,
+  summary: LoopSyntaxSummary,
+  step_var: SymId | #none,
+  body: ExprId,
+) -> Interval {
+  plan = synthesize_loop_step_count(inputs.ast, inputs.interner, summary, step_var, body);
+  b0: int | #none = match plan.kind {
+    #presburger(cf) -> opt_min_int(plan.exact_const, closed_form_max_steps(env, inputs, cf)),
+    #runtimeTested -> plan.exact_const,
+  };
+  best = match step_var {
+    #none -> b0,
+    sv -> {
+      non_inv0 = loop i {
+        initial .s = Set().insert(sv.raw);
+        while i < summary.gen_vars.len;
+        s' = match summary.gen_vars[i] { #outOfBounds -> s, g -> s.insert(g.raw) };
+      }.s;
+      non_inv = loop i {
+        initial .s = non_inv0;
+        while i < summary.step_locals.len;
+        s' = match summary.step_locals[i] { #outOfBounds -> s, sl -> s.insert(sl.name.raw) };
+      }.s;
+      loop i {
+        initial .cur = b0;
+        while i < summary.stops.len;
+        cur' = match summary.stops[i] {
+          #outOfBounds -> cur,
+          st -> match (st.kind, st.unconditional, st.cond) {
+            (#while, true, #none) -> cur,
+            (#while, true, cond) -> opt_min_int(
+              cur,
+              while_cond_step_upper_bound(env, inputs, cond, sv, non_inv),
+            ),
+            _ -> cur,
+          },
+        };
+      }.cur
+    },
+  };
+  match best {
+    #none -> iv_at_least(0),
+    hi -> if hi >= 0 then iv_closed(#finite(v: 0), #finite(v: hi)) else iv_at_least(0),
+  }
+}
+
+/// Infers a sound finite upper bound `max_steps` for a lowered loop's carried step index.
+infer_loop_step_max_typed(env: CheckEnv, inputs: CheckInputs, plan: GenLoopPlan, while_conds: [ExprId]) -> int
+  | #none {
+  b0: int | #none = match plan.step_count.kind {
+    #presburger(cf) -> opt_min_int(plan.step_count.exact_const, closed_form_max_steps(env, inputs, cf)),
+    #runtimeTested -> plan.step_count.exact_const,
+  };
+  best = match plan.step_var {
+    #none -> b0,
+    sv -> {
+      non_inv0 = loop i {
+        initial .s = Set().insert(sv.raw);
+        while i < plan.gen_vars.len;
+        s' = match plan.gen_vars[i] { #outOfBounds -> s, gv -> s.insert(gv.name.raw) };
+      }.s;
+      non_inv = loop i {
+        initial .s = non_inv0;
+        while i < plan.step_locals.len;
+        s' = match plan.step_locals[i] { #outOfBounds -> s, sl -> s.insert(sl.name.raw) };
+      }.s;
+      loop i {
+        initial .cur = b0;
+        while i < while_conds.len;
+        cur' = match while_conds[i] {
+          #outOfBounds -> cur,
+          cond -> opt_min_int(cur, while_cond_step_upper_bound(env, inputs, cond, sv, non_inv)),
+        };
+      }.cur
+    },
+  };
+  match best { #none -> #none, u -> if u >= 0 then u else #none }
+}
+
+/// Infers the exact integer [Interval] for an indexed-family axis key [key].
+infer_indexed_key_interval_in_env(env: CheckEnv, inputs: CheckInputs, key: IndexKey) -> Interval {
+  match extract_index_key_const_interval(inputs.ast, inputs.interner, key) {
+    #none -> {
+      expr_id = match key { #bound(b) -> b.iter, #expr(e) -> e.expr };
+      match arena_expr(inputs.ast, expr_id) {
+        #range(r) -> {
+          lo_b: Bound = match eval_expr_int_bounds_in_env(env, inputs, r.start) {
+            #none -> #negInf,
+            b -> match b.lo { #none -> #negInf, v -> #finite(v:) },
+          };
+          hi_b: Bound = match (r.kind, r.end) {
+            (#open, _) -> #posInf,
+            (_, #none) -> #posInf,
+            (#through, end_e) -> match eval_expr_int_bounds_in_env(env, inputs, end_e) {
+              #none -> #posInf,
+              b -> match b.hi { #none -> #posInf, v -> #finite(v:) },
+            },
+            (#below, end_e) -> match eval_expr_int_bounds_in_env(env, inputs, end_e) {
+              #none -> #posInf,
+              b -> match b.hi { #none -> #posInf, v -> #finite(v: v - 1) },
+            },
+          };
+          iv_closed(lo_b, hi_b)
+        },
+        _ -> match eval_expr_int_bounds_in_env(env, inputs, expr_id) {
+          #none -> iv_top(),
+          b -> {
+            lo_b: Bound = match b.lo { #none -> #negInf, v -> #finite(v:) };
+            hi_b: Bound = match b.hi { #none -> #posInf, v -> #finite(v:) };
+            iv_closed(lo_b, hi_b)
+          },
+        },
+      }
+    },
+    (lo, hi) -> if lo <= hi then iv_closed(#finite(v: lo), #finite(v: hi)) else iv_empty(),
+  }
+}
+
+/// Selects the physical retention mode for a bounded 2D indexed family (`W6`).
+infer_2d_family_retention(
+  outer_max_lag: int,
+  reads_only_last_row: bool,
+  reads_only_last_row_or_col: bool,
+) -> FamilyRetentionMode = if outer_max_lag <= 1 && reads_only_last_row {
+  #fixedRing2(false)
+} else if outer_max_lag <= 1 && reads_only_last_row_or_col { #fixedRing2(true) } else { #fullGrid };

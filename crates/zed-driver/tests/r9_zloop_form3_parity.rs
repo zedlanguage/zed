@@ -310,11 +310,11 @@ fn assert_popcount_theta_has_no_bare_slot(
     assert_eq!(theta_count, 1, "expected 1 Theta in popcount_loop8");
     assert_eq!(
         theta_array_sets, 0,
-        "PostTheta popcount_loop8 must emit 0 ArraySet (gen_state uses fresh ArrayMake; zero bare locals slot)"
+        "PostTheta popcount_loop8 uses direct Theta params (zero gen_state ArraySet and zero bare locals slot)"
     );
     assert_eq!(
-        theta_array_makes, 1,
-        "PostTheta popcount_loop8 must emit only the gen_state ArrayMake (zero bare locals slot)"
+        theta_array_makes, 0,
+        "PostTheta popcount_loop8 uses direct Theta params (zero gen_state ArrayMake and zero bare locals slot)"
     );
     Ok(())
 }

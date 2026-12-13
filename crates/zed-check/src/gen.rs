@@ -6,6 +6,8 @@
 pub mod boundary;
 #[path = "gen/boundary_expr.rs"]
 pub mod boundary_expr;
+#[path = "gen/bounds_prop.rs"]
+pub(crate) mod bounds_prop;
 #[path = "gen/checkpoint.rs"]
 pub mod checkpoint;
 #[path = "gen/disjoint.rs"]
@@ -75,7 +77,10 @@ pub use disjoint::{
 };
 pub use disjoint_ast::{NonKeyMutViolation, find_non_key_mut_calls};
 pub use presburger::{ClosedFormLen, StepCountKind, StepCountPlan};
-pub use retention::{BoundFacetValidation, RetentionWindow, validate_bound_facet};
+pub use retention::{
+    BoundFacetValidation, FamilyRetentionMode, IndexedWavefrontPlan, RetentionWindow,
+    infer_2d_family_retention, validate_bound_facet,
+};
 pub use state::GenTable;
 
 use state::GenFrame;
@@ -238,6 +243,8 @@ pub struct IndexedDefPlan {
     pub boundary_1d: Option<BoundaryCoverageResult>,
     /// Multi-dimensional `#assertEmpty` obligations (when `dims >= 2`).
     pub multi_dim_obligations: Vec<MultiDimObligation>,
+    /// Certified hyperplane wavefront normal and dependence vectors (when `dims >= 2`).
+    pub wavefront: Option<IndexedWavefrontPlan>,
     /// Pairwise disjointness proof across all pieces targeting `name`.
     pub disjointness: DisjointnessProof,
 }

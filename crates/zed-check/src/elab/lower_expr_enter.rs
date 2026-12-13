@@ -17,7 +17,9 @@ use crate::elab::lower_expr_step::{
     LowerStep, ZirLowerer, emit_float_lit, emit_int_lit, emit_rat_lit, emit_str_lit,
 };
 use crate::elab::lower_expr_with::enter_must_consume_expr;
-use crate::elab::lower_local_decl::{exec_zir_indexed_def, exec_zir_local_decl};
+use crate::elab::lower_local_decl::{
+    exec_zir_indexed_def, exec_zir_local_decl, try_enter_dense_family_read,
+};
 use crate::elab::lower_overload_val::eta_wrap_func;
 use crate::elab::lower_r3_ops::{enter_r3_join, enter_r3_order, enter_r3_scan};
 use crate::elab::lower_remap::enter_remap_op;
@@ -125,6 +127,9 @@ fn enter_op_or_coll_expr(
     work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
+    if try_enter_dense_family_read(ctx, &expr, &fact, span, work) {
+        return Ok(());
+    }
     if let Some(res) = try_enter_planned_expr(ctx, eid, &expr, &fact, span, work, vals) {
         return res;
     }
@@ -480,12 +485,13 @@ pub(crate) fn exec_stmt(
             keys,
             value,
             boundaries,
-        } => exec_zir_indexed_def(ctx, (None, name, span), (&keys, value, &boundaries))?,
+        } => {
+            let key = crate::gen_check::IndexedDefKey::Stmt(sid);
+            exec_zir_indexed_def(ctx, (key, None, name, span), (&keys, value, &boundaries))?;
+        }
         Stmt::Initial { .. } | Stmt::While(_) | Stmt::Until(_) | Stmt::Break => {
-            return Err(ElabError::UnsupportedExpr {
-                kind: "generation statement",
-                span,
-            });
+            let kind = "generation statement";
+            return Err(ElabError::UnsupportedExpr { kind, span });
         }
         Stmt::Error => {}
     }

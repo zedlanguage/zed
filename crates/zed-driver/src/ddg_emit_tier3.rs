@@ -393,6 +393,16 @@ fn extract_hyperplane_witnesses(
     claimed: &mut FastHashSet<ValueId>,
     out: &mut Vec<HyperplaneWitness>,
 ) {
+    let mut wf_cursor = 0usize;
+    let certified_wfs: Vec<(Vec<i64>, Vec<Vec<i64>>)> = module
+        .theta_plans
+        .iter()
+        .filter_map(|p| {
+            p.wavefront
+                .as_ref()
+                .map(|w| (w.normal.clone(), w.dependence_vectors.clone()))
+        })
+        .collect();
     for theta in thetas {
         let Some((target_value, region)) =
             pick_theta_hyperplane_value(module, theta, rank_idx, claimed)
@@ -403,7 +413,11 @@ fn extract_hyperplane_witnesses(
             continue;
         };
         let schedule_id = u32::try_from(out.len()).unwrap_or(u32::MAX);
-        let (normal, deps) = if theta.has_nested_theta {
+        let (normal, deps) = if theta.has_nested_theta && wf_cursor < certified_wfs.len() {
+            let entry = certified_wfs[wf_cursor].clone();
+            wf_cursor += 1;
+            entry
+        } else if theta.has_nested_theta {
             (vec![1, 1], vec![vec![1, 0], vec![0, 1], vec![1, 1]])
         } else {
             (vec![1], vec![vec![1]])

@@ -1,0 +1,93 @@
+//! Bounded-domain extraction, `FixedRing(2)` row retention planning (`W6`), and dense family strategy
+//! selection backing `check.elab.lower_local_decl.indexed_dense`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_plan.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.gen_keys.{IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.lower_local_decl.indexed_dense_ops.{OptDenseMax};
+
+import check.elab.lower_local_decl.indexed_dense_scan.{HiSpec};
+
+/// Bounded integer axis specification for dense flat-array or ring-buffer lowering.
+///
+/// ## Fields
+/// - [lo]: Inclusive lower bound across main clause and all boundaries.
+/// - [main_lo]: Inclusive lower bound of the main recurrence clause.
+/// - [hi_spec]: Loop-invariant upper bound specification.
+/// - [hi_expr]: Upper bound AST expression.
+/// - [hi_below]: `true` when the range is half-open (`..<`).
+/// - [hi_max]: Static inclusive upper bound used for `i64` unboxing.
+struct DenseAxisPlan { lo: int, main_lo: int, hi_spec: HiSpec, hi_expr: ExprId, hi_below: bool, hi_max: int }
+
+/// Classified row-0 boundary clause for `FixedRing(2)` 2D lowering (`W6`).
+///
+/// ## Fields
+/// - [col_key]: Column index key for row 0.
+/// - [value]: Boundary RHS expression.
+/// - [span]: Source span.
+struct Ring2Row0Boundary { col_key: IndexKey, value: ExprId, span: Span }
+
+/// Classified per-row fixed-column boundary clause (`d[i in 1..=m][c] = expr`) (`W6`).
+///
+/// ## Fields
+/// - [row_sym]: Row axis binder symbol.
+/// - [row_span]: Row axis binder span.
+/// - [col_const]: Fixed integer column index.
+/// - [value]: Boundary RHS expression.
+/// - [span]: Source span.
+struct Ring2ColBoundary { row_sym: SymId, row_span: Span, col_const: int, value: ExprId, span: Span }
+
+/// Storage strategy selected for a bounded non-escaping 1D or 2D indexed family.
+///
+/// ## Variants
+/// - [#flat1D]: Contiguous 1D flat array (`W5`).
+/// - [#flat2D]: Contiguous row-major 2D flat array (`W5`).
+/// - [#ring2]: Two-row ping-pong `FixedRing(2)` carrier (`W6`).
+type DenseFamilyPlan = #flat1D(DenseAxisPlan)
+  | #flat2D(DenseAxisPlan, DenseAxisPlan, int)
+  | #ring2(
+    DenseAxisPlan,
+    DenseAxisPlan,
+    SymId,
+    Span,
+    SymId,
+    Span,
+    [Ring2Row0Boundary],
+    [Ring2ColBoundary],
+    bool,
+    int,
+  );
+
+/// Selects between `#ring2` and `#flat2D` storage for a bounded 2D family given [outer_max_lag] and
+/// post-construction read locality flags (`W6`).
+select_2d_dense_plan(
+  axis0: DenseAxisPlan,
+  axis1: DenseAxisPlan,
+  i_sym: SymId,
+  i_span: Span,
+  j_sym: SymId,
+  j_span: Span,
+  row0_bounds: [Ring2Row0Boundary],
+  col_bounds: [Ring2ColBoundary],
+  outer_max_lag: int,
+  reads_only_last_row: bool,
+  reads_only_last_row_or_col: bool,
+) -> DenseFamilyPlan = if outer_max_lag <= 1 && reads_only_last_row {
+  #ring2(axis0, axis1, i_sym, i_span, j_sym, j_span, row0_bounds, col_bounds, false, outer_max_lag)
+} else if outer_max_lag <= 1 && reads_only_last_row_or_col {
+  #ring2(axis0, axis1, i_sym, i_span, j_sym, j_span, row0_bounds, col_bounds, true, outer_max_lag)
+} else { #flat2D(axis0, axis1, outer_max_lag) };
+
+/// Returns the static maximum flattened cell count for a 2D [axis0] x [axis1] dense table.
+dense_2d_total_max(axis0: DenseAxisPlan, axis1: DenseAxisPlan) -> OptDenseMax {
+  r = axis0.hi_max - axis0.lo + 1;
+  c = axis1.hi_max - axis1.lo + 1;
+  if r <= 0 || c <= 0 then #noBound else #maxBound(r * c)
+}

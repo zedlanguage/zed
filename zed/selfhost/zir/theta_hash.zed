@@ -18,6 +18,7 @@ import zir.theta.{
   ThetaStepLocalSpec,
   ThetaStopSpec,
   ThetaRetentionSpec,
+  ThetaWavefrontSpec,
   theta_loop_kind_tag,
   theta_retention_tag,
   theta_step_count_tag,
@@ -119,7 +120,32 @@ compute_theta_plan_digest(plan: ThetaLoopPlan, it: StringInterner) -> Digest {
     h'
   };
   h6 = write_key_only_split(write_step_count(h5, plan.step_count), plan.key_only_split);
-  h6.finish
+  h7 = match plan.wavefront { #none -> h6, #some(wf) -> write_wavefront(h6, wf) };
+  h7.finish
+}
+
+/// Appends optional certified hyperplane wavefront schedule [wf] to [h].
+local write_wavefront(h: Hasher, wf: ThetaWavefrontSpec) -> Hasher {
+  h0 = h.write_str("zed.zir.theta_wavefront.v1").write_u64(wf.normal.len);
+  h1 = loop i {
+    initial acc = h0;
+    while i < wf.normal.len;
+    acc' = acc.write_i64(get_int(wf.normal, i, 0));
+    acc'
+  };
+  empty_i: [int] = [];
+  loop i {
+    initial acc = h1.write_u64(wf.dependence_vectors.len);
+    while i < wf.dependence_vectors.len;
+    dep = wf.dependence_vectors[i] else #outOfBounds -> empty_i;
+    acc' = loop j {
+      initial inner = acc.write_u64(dep.len);
+      while j < dep.len;
+      inner' = inner.write_i64(get_int(dep, j, 0));
+      inner'
+    };
+    acc'
+  }
 }
 
 /// Constructs a `ThetaLoopPlan` with its canonical α-invariant BLAKE3 digest populated.
@@ -165,11 +191,26 @@ theta_plan_new(
     demanded_bound:,
     key_only_split:,
     has_step_index:,
+    wavefront: #none,
     loop_debug_name:,
     span:,
     digest: zero,
   );
   raw with { digest = compute_theta_plan_digest(raw, it) }
+}
+
+/// Attaches a certified [ThetaWavefrontSpec] to [plan] and recomputes its α-invariant digest.
+///
+/// ## Params
+/// - [plan]: Base `ThetaLoopPlan`.
+/// - [wf]: Certified hyperplane wavefront schedule.
+/// - [it]: Symbol `StringInterner`.
+///
+/// ## Returns
+/// Updated `ThetaLoopPlan` with recomputed digest.
+theta_plan_with_wavefront(plan: ThetaLoopPlan, wf: ThetaWavefrontSpec, it: StringInterner) -> ThetaLoopPlan {
+  updated = plan with { wavefront = #some(wf) };
+  updated with { digest = compute_theta_plan_digest(updated, it) }
 }
 
 /// Recomputes the α-invariant framed BLAKE3 digest of [plan], ignoring debug names and spans

@@ -10,6 +10,7 @@ use zed_span::Span;
 use crate::theta::{
     ThetaCheckpointSlot, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan,
     ThetaRetentionSpec, ThetaStepCountSpec, ThetaStepLocalSpec, ThetaStopKind, ThetaStopSpec,
+    ThetaWavefrontSpec,
 };
 use crate::theta_codec_ty::{
     Reader, decode_zir_type, encode_zir_type, push_opt_u32, push_u16, push_u32, push_u32_vec,
@@ -20,6 +21,9 @@ use crate::theta_validate::{ThetaError, validate_theta_plan};
 
 /// Magic bytes identifying a canonical [`ThetaLoopPlan`] binary payload.
 pub const THETA_CODEC_MAGIC: [u8; 4] = *b"ZTHP";
+
+/// Optional trailing magic tag for a certified [`ThetaWavefrontSpec`] extension.
+const THETA_WAVEFRONT_MAGIC: [u8; 4] = *b"ZTWF";
 
 /// Current binary schema version for [`ThetaLoopPlan`].
 pub const THETA_CODEC_VERSION: u16 = 1;
@@ -95,6 +99,9 @@ pub fn encode_theta_plan(plan: &ThetaLoopPlan, interner: &Interner) -> Vec<u8> {
         None => buf.push(0),
     }
     buf.extend_from_slice(plan.digest.as_bytes());
+    if let Some(wf) = &plan.wavefront {
+        encode_wavefront(&mut buf, wf);
+    }
     buf
 }
 
@@ -130,11 +137,25 @@ pub fn decode_theta_plan(
     let digest_slice = r.read_bytes(32)?;
     let mut digest_bytes = [0u8; 32];
     digest_bytes.copy_from_slice(digest_slice);
-    if !r.is_eof() {
-        return Err(ThetaError::Codec {
+    let wavefront = if r.is_eof() {
+        None
+    } else {
+        let tag = r.read_bytes(4).map_err(|_| ThetaError::Codec {
             reason: "trailing bytes after payload",
-        });
-    }
+        })?;
+        if tag != THETA_WAVEFRONT_MAGIC {
+            return Err(ThetaError::Codec {
+                reason: "trailing bytes after payload",
+            });
+        }
+        let wf = decode_wavefront(&mut r)?;
+        if !r.is_eof() {
+            return Err(ThetaError::Codec {
+                reason: "trailing bytes after payload",
+            });
+        }
+        Some(wf)
+    };
 
     let plan = ThetaLoopPlan {
         kind,
@@ -146,6 +167,7 @@ pub fn decode_theta_plan(
         demanded_bound,
         key_only_split,
         has_step_index,
+        wavefront,
         loop_debug_name: None,
         span: Span::synthetic(),
         digest: Digest::from_bytes(digest_bytes),
@@ -312,4 +334,44 @@ fn encode_step_count(buf: &mut Vec<u8>, sc: ThetaStepCountSpec) {
         ThetaStepCountSpec::DomainLen { min_steps }
         | ThetaStepCountSpec::RuntimeTested { min_steps } => push_u64(buf, min_steps),
     }
+}
+
+fn encode_wavefront(buf: &mut Vec<u8>, wf: &ThetaWavefrontSpec) {
+    buf.extend_from_slice(&THETA_WAVEFRONT_MAGIC);
+    push_u32(buf, u32::try_from(wf.normal.len()).unwrap_or(u32::MAX));
+    for &c in &wf.normal {
+        push_u64(buf, c.cast_unsigned());
+    }
+    push_u32(
+        buf,
+        u32::try_from(wf.dependence_vectors.len()).unwrap_or(u32::MAX),
+    );
+    for dep in &wf.dependence_vectors {
+        push_u32(buf, u32::try_from(dep.len()).unwrap_or(u32::MAX));
+        for &c in dep {
+            push_u64(buf, c.cast_unsigned());
+        }
+    }
+}
+
+fn decode_wavefront(r: &mut Reader<'_>) -> Result<ThetaWavefrontSpec, ThetaError> {
+    let n_len = r.read_count()?;
+    let mut normal = Vec::with_capacity(n_len);
+    for _ in 0..n_len {
+        normal.push(r.read_u64()?.cast_signed());
+    }
+    let d_len = r.read_count()?;
+    let mut dependence_vectors = Vec::with_capacity(d_len);
+    for _ in 0..d_len {
+        let v_len = r.read_count()?;
+        let mut dep = Vec::with_capacity(v_len);
+        for _ in 0..v_len {
+            dep.push(r.read_u64()?.cast_signed());
+        }
+        dependence_vectors.push(dep);
+    }
+    Ok(ThetaWavefrontSpec {
+        normal,
+        dependence_vectors,
+    })
 }

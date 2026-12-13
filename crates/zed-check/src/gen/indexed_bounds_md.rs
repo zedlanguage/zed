@@ -4,14 +4,16 @@
 
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Expr, ExprId};
+use zed_syntax::ast::{Expr, ExprId};
 
 use crate::env::TypeEnv;
 use crate::gen_check::boundary::boundary_sym::{
     SymBoundaryBox, SymReadDemand, check_sym_box_overlap, check_sym_read_obligation,
     extract_index_key_sym_interval, extract_sym_endpoint,
 };
-use crate::gen_check::boundary::hyperplane::{HyperplaneOutcome, solve_hyperplane_wavefront};
+use crate::gen_check::boundary::hyperplane::{
+    HyperplaneOutcome, HyperplaneWitness, solve_hyperplane_wavefront,
+};
 use crate::gen_check::boundary::{
     MultiDimBoundary, MultiDimObligation, MultiDimRead, check_multi_dim_boundaries,
     check_multi_dim_boundary_collisions,
@@ -22,12 +24,13 @@ use crate::gen_check::boundary_expr::{
 };
 use crate::gen_check::state::IndexedDefState;
 use crate::gen_check::{
-    E_GEN_BOUNDARY_COLLISION, E_GEN_FORWARD_READ, E_GEN_MISSING_BOUNDARY, E_GEN_UNBOUNDED_LOOKBACK,
+    E_GEN_BOUNDARY_COLLISION, E_GEN_FORWARD_READ, E_GEN_UNBOUNDED_LOOKBACK, IndexedWavefrontPlan,
     emit_gen_error,
 };
 use crate::infer::CheckInputs;
 
 use super::piecewise_domain_to_sym_interval;
+use crate::gen_check::disjoint::{emit_missing_md_boundary, match_nested_family_index};
 
 #[derive(Clone, Copy)]
 enum AxisReadKind {
@@ -42,7 +45,7 @@ pub(super) fn check_indexed_def_multi_dim(
     inputs: &CheckInputs<'_>,
     state: &IndexedDefState,
     bound_keys: &[SymId],
-) -> Vec<MultiDimObligation> {
+) -> (Vec<MultiDimObligation>, Option<IndexedWavefrontPlan>) {
     let dims = state.keys.len();
     let dom_axes: Vec<Option<SymAxisInterval>> = state
         .keys
@@ -55,7 +58,11 @@ pub(super) fn check_indexed_def_multi_dim(
     let dom = full_dom.as_deref();
     report_md_collisions(env, inputs, state.name, dom, &const_bounds, &sym_bounds);
     if !state.self_recursive {
-        return Vec::new();
+        let wf = IndexedWavefrontPlan {
+            normal: vec![1; dims],
+            dependence_vectors: Vec::new(),
+        };
+        return (Vec::new(), Some(wf));
     }
     let prior_sym = collect_prior_md_pieces(env, state.name, dims);
 
@@ -89,9 +96,15 @@ pub(super) fn check_indexed_def_multi_dim(
         }
     }
 
-    if !check_md_wavefront(env, dims, &dep_vecs, &dep_spans) {
-        return obligations;
-    }
+    let Some(witness) = check_md_wavefront(env, dims, &dep_vecs, &dep_spans) else {
+        return (obligations, None);
+    };
+    dep_vecs.sort();
+    dep_vecs.dedup();
+    let wavefront = Some(IndexedWavefrontPlan {
+        normal: witness.normal,
+        dependence_vectors: dep_vecs,
+    });
 
     for (kinds, span) in valid_reads {
         let Some(ref domain) = full_dom else {
@@ -110,7 +123,7 @@ pub(super) fn check_indexed_def_multi_dim(
         }
         obligations.push(ob);
     }
-    obligations
+    (obligations, wavefront)
 }
 
 fn check_md_wavefront(
@@ -118,12 +131,14 @@ fn check_md_wavefront(
     dims: usize,
     dep_vecs: &[Vec<i64>],
     dep_spans: &[Span],
-) -> bool {
+) -> Option<HyperplaneWitness> {
     if dep_vecs.is_empty() {
-        return true;
+        return Some(HyperplaneWitness {
+            normal: vec![1; dims],
+        });
     }
     match solve_hyperplane_wavefront(dims, dep_vecs) {
-        HyperplaneOutcome::Acyclic(_) => true,
+        HyperplaneOutcome::Acyclic(witness) => Some(witness),
         HyperplaneOutcome::ZeroSelfCycle { read_idx } => {
             let sp = dep_spans
                 .get(read_idx)
@@ -136,7 +151,7 @@ fn check_md_wavefront(
                 "zero-offset self-cycle in multi-dimensional indexed definition is forbidden"
                     .to_owned(),
             );
-            false
+            None
         }
         HyperplaneOutcome::Infeasible { conflict_reads } => {
             let sp = conflict_reads
@@ -150,7 +165,7 @@ fn check_md_wavefront(
                 sp,
                 "no causal hyperplane wavefront exists for multi-dimensional self-reads".to_owned(),
             );
-            false
+            None
         }
     }
 }
@@ -458,43 +473,4 @@ fn evaluate_md_obligation(
         span,
     };
     check_sym_read_obligation(sym_bounds, prior_sym, &demand)
-}
-
-fn emit_missing_md_boundary(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    family: SymId,
-    span: Span,
-    counterexample: &Option<Vec<i64>>,
-) {
-    let name = inputs.interner.resolve(family).unwrap_or("?");
-    emit_gen_error(
-        env,
-        E_GEN_MISSING_BOUNDARY,
-        span,
-        format!(
-            "multi-dimensional boundary for `{name}` leaves uncovered coordinate {counterexample:?}"
-        ),
-    );
-}
-
-fn match_nested_family_index(
-    arena: &AstArena,
-    root: ExprId,
-    family: SymId,
-    dims: usize,
-) -> Option<(Vec<ExprId>, Span)> {
-    let span = arena.expr_span(root)?;
-    let (mut cur, mut rev_indices) = (root, Vec::with_capacity(dims));
-    for _ in 0..dims {
-        let Expr::Index { receiver, index } = arena.expr(cur)? else {
-            return None;
-        };
-        rev_indices.push(*index);
-        cur = *receiver;
-    }
-    matches!(arena.expr(cur), Some(Expr::Name(s)) if *s == family).then(|| {
-        rev_indices.reverse();
-        (rev_indices, span)
-    })
 }

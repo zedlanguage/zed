@@ -299,14 +299,18 @@ fn match_array_reduce_theta(
         module.node_inputs(ef.theta).unwrap_or(&[]),
         module.node_outputs(ef.theta).unwrap_or(&[]),
     );
-    let (acc_slot, idx_slot) = (ef.slot as usize, 1 - ef.slot as usize);
     let breg = module.regions.get(body)?;
     if t_in.len() != 2
         || t_out.len() != 2
-        || idx.use_counts.get(t_out[idx_slot].index()).copied() != Some(0)
-        || const_i64(module, idx, t_in[idx_slot]) != Some(0)
+        || ef.slot > 1
         || breg.params.len() != 2
         || breg.results.len() != 3
+    {
+        return None;
+    }
+    let (acc_slot, idx_slot) = (ef.slot as usize, 1 - ef.slot as usize);
+    if idx.use_counts.get(t_out[idx_slot].index()).copied() != Some(0)
+        || const_i64(module, idx, t_in[idx_slot]) != Some(0)
     {
         return None;
     }

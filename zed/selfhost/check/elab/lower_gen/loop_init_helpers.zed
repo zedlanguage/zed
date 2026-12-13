@@ -1,0 +1,173 @@
+//! Shared loop initialization, ring-offset layout, frame-tracking demand resolution, and post-`Theta`
+//! fallback helpers backing `check.elab.lower_gen*`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/loop_init_helpers.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.unpacked.{int_const_fact};
+
+import check.elab.lower_gen_loop_ops.{emit_array_get};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+/// Pre-order traversal item during loop statement inspection.
+///
+/// ## Variants
+/// - [#exprItem]: Expression handle.
+/// - [#stmtItem]: Statement handle.
+type PreOrderItem = #exprItem(ExprId) | #stmtItem(StmtId);
+
+/// External `::frames` retention demand reported by enclosing scopes.
+///
+/// ## Variants
+/// - [#noDemand]: No external `::frames` demand.
+/// - [#unbounded]: External read without explicit frame cap.
+/// - [#bounded]: External read bounded to at most `k` frames.
+type ExternalFramesDemand = #noDemand | #unbounded | #bounded(int);
+
+/// Pushes child expressions/statements of [cur] onto [stack] in reverse pre-order.
+push_preorder_expr_children(
+  ast: AstArena,
+  cur: ExprId,
+  stack: [PreOrderItem],
+) -> [PreOrderItem] = match arena_expr(ast, cur) {
+  #annotated(an) -> stack.push(#exprItem(an.expr)),
+  #block(b) -> {
+    s0 = match b.tail { #none -> stack, t -> stack.push(#exprItem(t)) };
+    loop i {
+      initial .st = s0;
+      while i < b.stmts.len;
+      idx = b.stmts.len - 1 - i;
+      st' = match b.stmts[idx] { #outOfBounds -> st, sid -> st.push(#stmtItem(sid)) };
+    }.st
+  },
+  #if(ie) -> {
+    s0 = match ie.else_branch { #none -> stack, eb -> stack.push(#exprItem(eb)) };
+    s0.push(#exprItem(ie.then_branch))
+  },
+  #match(me) -> loop i {
+    initial .st = stack;
+    while i < me.arms.len;
+    idx = me.arms.len - 1 - i;
+    st' = match me.arms[idx] { #outOfBounds -> st, arm -> st.push(#exprItem(arm.body)) };
+  }.st,
+  _ -> stack,
+};
+
+/// Computes per-generation-variable flat ring-buffer offsets from [ring_depths].
+build_ring_offsets(ring_depths: [int], unbounded_self_frames: bool) -> ([int | #none], int) {
+  st = loop i {
+    initial .offs: [int | #none] = [];
+    initial .cur = 0;
+    while i < ring_depths.len;
+    d = ring_depths[i] else #outOfBounds -> 0;
+    (offs', cur') = if d > 0 && !unbounded_self_frames { (offs.push(cur), cur + d) } else {
+      (offs.push(#none), cur)
+    };
+  };
+  (st.offs, st.cur)
+}
+
+/// Resolved `::frames` tracking decision and optional frame-count cap.
+///
+/// ## Fields
+/// - [enabled]: Whether the loop tracks `::frames`.
+/// - [bound]: Optional finite maximum retained frame count.
+struct FrameTracking { enabled: bool, bound: int | #none }
+
+/// Resolves whether a loop tracks `::frames` and its optional frame-count bound.
+resolve_frame_tracking(
+  plan: GenLoopPlan,
+  unbounded_self_frames: bool,
+  ext_demand: ExternalFramesDemand,
+) -> FrameTracking = if unbounded_self_frames { FrameTracking(enabled: true, bound: #none) } else {
+  match ext_demand {
+    #noDemand -> FrameTracking(enabled: false, bound: #none),
+    #unbounded -> match plan.demanded_bound {
+      #none -> FrameTracking(enabled: true, bound: #none),
+      b -> FrameTracking(enabled: b != 0, bound: if b == 0 then #none else b),
+    },
+    #bounded(k) -> {
+      b = match plan.demanded_bound { #none -> k, db -> if db > k then db else k };
+      if b == 0 then FrameTracking(enabled: false, bound: #none) else FrameTracking(enabled: true, bound: b)
+    },
+  }
+};
+
+/// Builds lookup maps from generation-variable and step-local symbol ids to slot indices.
+index_loop_names(plan: GenLoopPlan) -> (Map(int, int), Map(int, int)) {
+  gv = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < plan.gen_vars.len;
+    m' = match plan.gen_vars[i] { #outOfBounds -> m, g -> m.set(g.name.raw, i) };
+  }.m;
+  sl = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < plan.step_locals.len;
+    m' = match plan.step_locals[i] { #outOfBounds -> m, s -> m.set(s.name.raw, i) };
+  }.m;
+  (gv, sl)
+}
+
+/// Emits a zero-step / early-break fallback `Gamma` selecting between [locals_buf] and [post_val].
+emit_per_step_fallback(
+  ctx: ZirLowerer,
+  eval_reg: RegionId,
+  steps: ValueId,
+  broke: ValueId,
+  locals_buf: ValueId,
+  bare_slot_val: ValueId,
+  bare_fact: EdgeFact,
+  post_val: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  bool_f = edge_fact_typed(#bool);
+  (c1, zero) = zir_emit_const(ctx, eval_reg, #int(0), int_const_fact(0), span);
+  (c2, is_zero) = zir_emit_prim(c1, eval_reg, #eq, [steps, zero], bool_f, span);
+  (c3, use_fb) = zir_emit_prim(c2, eval_reg, #or, [is_zero, broke], bool_f, span);
+  (c4, br_step, _) = zir_create_region(c3, #gammaBranch, []);
+  (c5, step_v) = emit_array_get(c4, br_step, locals_buf, bare_slot_val, bare_fact, span);
+  c6 = zir_set_region_results(c5, br_step, [step_v]);
+  (c7, br_fb, _) = zir_create_region(c6, #gammaBranch, []);
+  c8 = zir_set_region_results(c7, br_fb, [post_val]);
+  zir_emit_gamma(c8, eval_reg, use_fb, [], [br_step, br_fb], bare_fact, span)
+}
+
+/// Materializes a fresh facet value barrier through a trivial constant-true `Gamma`.
+materialize_fresh_facet_val(ctx: ZirLowerer, parent: RegionId, val: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  (c1, pred) = zir_emit_const(ctx, parent, #bool(true), edge_fact_typed(#bool), span);
+  spec = [param_spec_new(fact)];
+  (c2, br_f, pf) = zir_create_region(c1, #gammaBranch, spec);
+  c3 = zir_set_region_results(c2, br_f, [pf[0] else #outOfBounds -> val]);
+  (c4, br_t, pt) = zir_create_region(c3, #gammaBranch, spec);
+  c5 = zir_set_region_results(c4, br_t, [pt[0] else #outOfBounds -> val]);
+  zir_emit_gamma(c5, parent, pred, [val], [br_f, br_t], fact, span)
+}
+
+/// Resolves the unit-sentinel fallback [EdgeFact] for uninitialized loop slots.
+loop_fallback_sentinel_fact() -> EdgeFact = edge_fact_unknown();

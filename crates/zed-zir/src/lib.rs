@@ -394,7 +394,7 @@ pub use theta::{
     ThetaBreakTrigger, ThetaCheckpointSlot, ThetaError, ThetaEvalInput, ThetaEvalResult,
     ThetaExitReason, ThetaFrameSnapshot, ThetaGenVarSpec, ThetaKeyOnlySplit, ThetaLoopKind,
     ThetaLoopPlan, ThetaLoweredIr, ThetaRetentionSpec, ThetaStepCountSpec, ThetaStepLocalSpec,
-    ThetaStopKind, ThetaStopSpec, ThetaVal, compute_theta_lowered_digest,
+    ThetaStopKind, ThetaStopSpec, ThetaVal, ThetaWavefrontSpec, compute_theta_lowered_digest,
     compute_theta_plan_digest, decode_theta_plan, encode_theta_plan, eval_lowered_theta_zir,
     eval_theta_plan_ref, lower_theta_plan_to_zir, validate_theta_plan,
 };

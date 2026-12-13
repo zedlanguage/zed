@@ -55,6 +55,7 @@ pub(crate) fn enter_stmt_indexed_def(
     let self_rec = expr_mentions_sym(inputs.ast, value, name);
     enter_indexed_def_common(
         env,
+        inputs,
         IndexedDefKey::Stmt(sid),
         (name, false, def_id, self_rec),
         (keys, value, boundaries),
@@ -88,6 +89,7 @@ pub(crate) fn enter_decl_indexed_def(
     let self_rec = expr_mentions_sym(inputs.ast, *value, *name);
     enter_indexed_def_common(
         env,
+        inputs,
         IndexedDefKey::Decl(decl_id),
         (*name, *local, def_id, self_rec),
         (keys, *value, boundaries),
@@ -97,6 +99,7 @@ pub(crate) fn enter_decl_indexed_def(
 
 fn enter_indexed_def_common(
     env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
     key: IndexedDefKey,
     meta: (SymId, bool, Option<DefId>, bool),
     parts: (&[IndexKey], ExprId, &[BoundaryItem]),
@@ -107,9 +110,9 @@ fn enter_indexed_def_common(
     let scope_mark = env.begin_tx();
     let prelim = prelim_morphism_type(env, keys.len().max(1), env.arena.any);
     bind_indexed_prelim_defs(env, name, def_id, prelim);
-    bind_index_key_vars(env, keys);
+    bind_index_key_vars(env, inputs, keys);
     for b in boundaries {
-        bind_index_key_vars(env, &b.keys);
+        bind_index_key_vars(env, inputs, &b.keys);
     }
 
     let resume_at = work.len();
@@ -138,6 +141,17 @@ fn enter_indexed_def_common(
             id: b.value,
             mode: CheckMode::Synth,
         });
+        for bk in b.keys.iter().rev() {
+            let iter_expr = match *bk {
+                IndexKey::Bound { iter, .. } => iter,
+                IndexKey::Expr { expr, .. } => expr,
+            };
+            work.push(Step::PopDiscard);
+            work.push(Step::EnterExpr {
+                id: iter_expr,
+                mode: CheckMode::Synth,
+            });
+        }
     }
     for k in keys.iter().rev() {
         let iter_expr = match *k {
@@ -152,16 +166,23 @@ fn enter_indexed_def_common(
     }
 }
 
-pub(super) fn bind_index_key_vars(env: &mut TypeEnv, keys: &[IndexKey]) {
-    for k in keys {
+pub(super) fn bind_index_key_vars(env: &mut TypeEnv, inputs: &CheckInputs<'_>, keys: &[IndexKey]) {
+    for &k in keys {
         if let IndexKey::Bound {
             name: ksym,
             span: kspan,
             ..
-        } = *k
+        } = k
             && let Some(kdef) = env.binder_def(ksym, kspan)
         {
-            env.set_def_type(kdef, env.arena.int_ty);
+            let iv =
+                crate::gen_check::bounds_prop::infer_indexed_key_interval_in_env(env, inputs, k);
+            let kty = if iv.is_empty() || iv == Interval::top() {
+                env.arena.int_ty
+            } else {
+                env.arena.int_interval(iv)
+            };
+            env.set_def_type(kdef, kty);
             env.bind_scope_sym(ksym, kdef);
         }
     }
@@ -325,7 +346,7 @@ pub(super) fn finalize_indexed_def_plan(
         report_non_injective_mut_calls(env, inputs, state.value, &bound_key_specs);
     }
 
-    let (boundary_1d, multi_dim_obligations) =
+    let (boundary_1d, multi_dim_obligations, wavefront) =
         check_indexed_def_boundaries(env, inputs, &state, &bound_keys);
 
     let disjointness = record_family_piece(env, inputs, &state);
@@ -335,7 +356,8 @@ pub(super) fn finalize_indexed_def_plan(
     val_parts.push(rhs_ty);
     val_parts.extend(b_tys);
     let val_ty = env.arena.union(val_parts);
-    let (key_ty, piece_morph) = synthesize_indexed_morphism(env, inputs, &state.keys, val_ty);
+    let (key_ty, piece_morph) =
+        synthesize_indexed_morphism(env, inputs, &state.keys, &state.boundaries, val_ty);
     let scope = env.gen_plans.current_block();
     let morphism_ty =
         publish_family_morphism(env, scope, state.name, state.def_id, piece_morph, val_ty);
@@ -351,6 +373,7 @@ pub(super) fn finalize_indexed_def_plan(
             morphism_ty,
             boundary_1d,
             multi_dim_obligations,
+            wavefront,
             disjointness,
         },
     );

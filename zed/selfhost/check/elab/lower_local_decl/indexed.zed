@@ -15,7 +15,7 @@ import syntax.ast.ids.{ExprId};
 
 import zir.builder.{param_spec_new};
 
-import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
 
 import zir.ir_ids.{ValueId};
 
@@ -27,6 +27,8 @@ import check.elab.lower_expr_step.{
   zir_emit_theta,
   zir_set_region_results,
 };
+
+import check.elab.lower_local_decl.indexed_dense.{peel_map_elem_ty};
 
 import check.elab.lower_local_decl.indexed_sched.{
   AxisBound,
@@ -107,3 +109,6 @@ emit_zir_indexed_1d_shell(ctx: ZirLowerer, ab: AxisBound, ascending: bool, fact:
   (c10, outs) = zir_emit_theta(c9, parent, body_rid, [s_v, init_map], [int_f, fact], span);
   (c10, get_int_or(outs, 1, init_map))
 }
+
+/// Recovers the element [ZirType] beneath [dims] map layers of an indexed-family carrier.
+indexed_family_elem_ty(fact: EdgeFact, dims: int) -> ZirType = peel_map_elem_ty(fact.ty, dims);
