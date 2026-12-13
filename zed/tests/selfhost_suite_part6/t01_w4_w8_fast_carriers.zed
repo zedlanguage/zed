@@ -1,0 +1,258 @@
+//! Unboxed `FlatI64`/`FlatF64` arrays, `SmallString`/`SmallBytes` inline boundary transitions (`0..=64` +
+//! multi-byte UTF-8), `FlatMap` open-addressed growth/collision/canonical key equivalence, and Euclidean
+//! `div`/`mod` edge cases including negative dividends, `i64::MIN`, powers of two, and `#divByZero`.
+//!
+//! Covers:
+//! - Unboxed `[int]` (`FlatI64`) and `[f64]` (`FlatF64`) indexing, slicing, value-semantic updates, NaN
+//! - `SmallString` & `SmallBytes` inline/heap boundary lengths (`0, 1, 14, 15, 20, 21, 64`) and UTF-8
+//! - `Map` (`FlatMap` -> `PMap`) insert/get/remove/growth/collision & canonical key equivalence
+//! - Euclidean `div`/`mod` identities (`a == b * (a div b) + (a mod b)`, `0 <= a mod b < |b|`, `#divByZero`)
+
+/// Tolerance predicate `|a - b| <= tol`.
+///
+/// ## Params
+/// - [a]: First `f64` value.
+/// - [b]: Second `f64` value.
+/// - [tol]: Allowed absolute tolerance.
+///
+/// ## Returns
+/// `true` iff `|a - b| <= tol`.
+local approx(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Builds a deterministic ASCII string of exact byte length [n] (`0..=128`).
+///
+/// ## Params
+/// - [n]: Desired byte length.
+///
+/// ## Returns
+/// ASCII `Utf8String` of length [n].
+make_ascii(n: int[0..=128]) -> Utf8String = loop i {
+  initial s = "";
+  while i < n;
+  ch = from_codepoint(97 + i mod 26);
+  s' = s ++ ch;
+  s'
+} test { 0 -> "", 1 -> "a", 5 -> "abcde" }
+
+/// Builds a `Bytes` value of length [n] containing `(i * 37 + 11) mod 256`.
+///
+/// ## Params
+/// - [n]: Byte count (`0..=128`).
+///
+/// ## Returns
+/// Deterministic `Bytes` buffer of length [n].
+make_bytes(n: int[0..=128]) -> Bytes = loop i {
+  initial b = Bytes();
+  while i < n;
+  b' = b ++ Bytes((i * 37 + 11) mod 256);
+  b'
+};
+
+/// Safe Euclidean division returning `#divByZero` when [b] is zero.
+///
+/// ## Params
+/// - [a]: Signed integer dividend.
+/// - [b]: Signed integer divisor.
+///
+/// ## Returns
+/// Euclidean quotient or `#divByZero`.
+safe_div_euclid(a: int, b: int) -> int | #divByZero = a div b test {
+  (7, 3) -> 2,
+  (-7, 3) -> -3,
+  (7, -3) -> -2,
+  (-7, -3) -> 3,
+  (0, 5) -> 0,
+  (42, 0) -> #divByZero,
+  (-1, 0) -> #divByZero,
+}
+
+/// Safe Euclidean remainder returning `#divByZero` when [b] is zero.
+///
+/// ## Params
+/// - [a]: Signed integer dividend.
+/// - [b]: Signed integer divisor.
+///
+/// ## Returns
+/// Non-negative Euclidean remainder (`0 <= r < |b|`) or `#divByZero`.
+safe_mod_euclid(a: int, b: int) -> int | #divByZero = a mod b test {
+  (7, 3) -> 1,
+  (-7, 3) -> 2,
+  (7, -3) -> #divByZero,
+  (-7, -3) -> #divByZero,
+  (-16, 8) -> 0,
+  (-17, 8) -> 7,
+  (99, 0) -> #divByZero,
+}
+
+/// Verifies `FlatI64` and `FlatF64` unboxed arrays: indexing, slicing, value-semantic updates, and canonical
+/// NaN behavior (`NaN != NaN`, finite preservation).
+test_flat_i64_and_flat_f64_arrays() -> bool {
+  xs = for i in 0..<32 { i * i - 10 };
+  xs_upd = xs.set(5, 999).push(777);
+  xs_slice = for i in 4..<10 { xs[i] else #outOfBounds -> 0 };
+  ok_i64 = xs.len == 32
+    && (xs[5] else #outOfBounds -> 0) == 15
+    && (xs_upd[5] else #outOfBounds -> 0) == 999
+    && xs_upd.len == 33
+    && (xs_upd[32] else #outOfBounds -> 0) == 777
+    && (xs[32] else #outOfBounds -> -1) == -1
+    && xs_slice.len == 6
+    && (xs_slice[0] else #outOfBounds -> 0) == 6
+    && (xs_slice[5] else #outOfBounds -> 0) == 71;
+  fs = for i in 0..<16 { f64(i) * 0.25 - 1.5 };
+  fs_upd = fs.set(0, 42.5).push(-0.0);
+  nan_val = 0.0 / 0.0;
+  fs_nan = fs.set(3, nan_val);
+  got_nan = fs_nan[3] else #outOfBounds -> 0.0;
+  ok_f64 = fs.len == 16
+    && approx(fs[0] else #outOfBounds -> 0.0, -1.5, 1e-12)
+    && approx(fs_upd[0] else #outOfBounds -> 0.0, 42.5, 1e-12)
+    && fs_upd.len == 17
+    && !(got_nan == got_nan)
+    && approx(fs[3] else #outOfBounds -> 0.0, -0.75, 1e-12);
+  ok_i64 && ok_f64
+}
+
+/// Verifies `SmallString` and `SmallBytes` inline-to-heap boundary transitions (`0, 1, 14, 15, 20, 21, 64`)
+/// plus multi-byte UTF-8 boundary slicing and equality parity.
+test_small_string_and_bytes_boundaries() -> bool {
+  lens = [0, 1, 14, 15, 20, 21, 64];
+  ok_str = loop i {
+    initial ok = true;
+    while i < lens.len;
+    n = lens[i] else #outOfBounds -> 0;
+    s = make_ascii(n);
+    prefix = if n >= 7 then s.sliceCodePoints(0..=6) else s;
+    round = prefix ++ (if n >= 7 then s.sliceCodePoints(7..=n - 1) else "");
+    ok' = ok && s.byte_len == n && s.len == n && round == s;
+    ok'
+  };
+  ok_bytes = loop i {
+    initial ok = true;
+    while i < lens.len;
+    n = lens[i] else #outOfBounds -> 0;
+    b = make_bytes(n);
+    b_copy = make_bytes(n);
+    first_ok = if n == 0 then true else (b[0] else #outOfBounds -> -1) == 11;
+    last_ok = if n == 0 then true else (b[n - 1] else #outOfBounds -> -1) == ((n - 1) * 37 + 11) mod 256;
+    ok' = ok && b.len == n && b == b_copy && first_ok && last_ok;
+    ok'
+  };
+  // Multi-byte UTF-8 straddling the 14/15/20-byte inline threshold
+  u_short = "café🚀";
+  u_long = "café🚀—日本語テスト—Zed";
+  ok_utf8 = u_short.len == 5
+    && u_short.byte_len == 9
+    && u_long.len == 16
+    && u_long.byte_len > 20
+    && u_long.sliceCodePoints(0..=4) == u_short;
+  ok_str && ok_bytes && ok_utf8
+}
+
+/// Verifies `FlatMap` insert/get/remove/growth/collision behavior across 96 keys and value-semantic
+/// non-aliasing when shared across copies.
+test_flat_map_growth_remove_and_sharing() -> bool {
+  m0 = loop i {
+    initial m: Map(int, int) = Map();
+    while i < 96;
+    k = i * 29 mod 96;
+    m' = m.set(k, k * 3 + 7);
+    m'
+  };
+  // Overwrite every 3rd key and delete every 4th key on a derived branch (must not mutate m0)
+  m1 = loop i {
+    initial m = m0;
+    while i < 96;
+    m' = if i mod 4 == 0 then m.remove(i) else if i mod 3 == 0 then m.set(i, -i) else m;
+    m'
+  };
+  ok_orig = loop i {
+    initial ok = true;
+    while i < 96;
+    ok' = ok && (m0[i] else #notFound -> -999) == i * 3 + 7;
+    ok'
+  };
+  ok_mut = loop i {
+    initial ok = true;
+    while i < 96;
+    want = if i mod 4 == 0 then -999 else if i mod 3 == 0 then -i else i * 3 + 7;
+    ok' = ok && (m1[i] else #notFound -> -999) == want;
+    ok'
+  };
+  ok_orig && ok_mut && m0.len == 96 && m1.len == 72
+}
+
+/// Verifies canonical key equivalence in `Map` across `SmallString == Rope`, `Int == BigInt`, and `Array`
+/// carriers.
+test_canonical_key_equivalence() -> bool {
+  // SmallString vs concatenated Rope key equivalence
+  k_lit = "key_0123456789abcdef";
+  k_cat = "key_01234" ++ "56789" ++ "abcdef";
+  ms = Map((k_lit, 42), ("short", 7));
+  ok_str_key = k_lit == k_cat
+    && (ms[k_cat] else #notFound -> -1) == 42
+    && (ms["sho" ++ "rt"] else #notFound -> -1) == 7;
+  // Int vs BigInt computed key equivalence (2^70 + 5)
+  big_a = loop i {
+    initial p = 1;
+    while i < 70;
+    p' = p * 2;
+    p'
+  };
+  big_b = big_a + 5;
+  big_c = big_a + 10 - 5;
+  mi = Map((big_b, 101), (0, 202));
+  ok_int_key = big_b == big_c
+    && (mi[big_c] else #notFound -> -1) == 101
+    && (mi[big_b - big_c] else #notFound -> -1) == 202;
+  // Array carrier equality & map key lookup
+  a1 = [1, 2, 3];
+  a2 = for i in 1..=3 { i };
+  ma = Map((a1, 55));
+  ok_arr_key = a1 == a2 && (ma[a2] else #notFound -> -1) == 55;
+  ok_str_key && ok_int_key && ok_arr_key
+}
+
+/// Verifies Euclidean `div`/`mod` invariants across negative dividends, powers of two, and `i64::MIN`
+/// boundaries (`a == b * (a div b) + (a mod b)` and `0 <= a mod b < |b|`).
+test_euclidean_div_mod_extremes() -> bool {
+  i64_min = -9223372036854775808;
+  i64_max = 9223372036854775807;
+  dividends = [i64_min, i64_min + 1, -1024, -17, -1, 0, 1, 17, 1024, i64_max];
+  divisors = [-64, -8, -7, -3, -1, 1, 2, 3, 7, 8, 64];
+  ok_law = loop i {
+    initial ok = true;
+    while i < dividends.len;
+    a = dividends[i] else #outOfBounds -> 0;
+    row_ok = loop j {
+      initial rok = true;
+      while j < divisors.len;
+      b = divisors[j] else #outOfBounds -> 1;
+      q = a div b;
+      step_ok = if b > 0 {
+        r = a mod b;
+        b * q + r == a && r >= 0 && r < b
+      } else {
+        rem = a - b * q;
+        mod_rej = match a mod b { #divByZero -> true };
+        mod_rej && rem >= 0 && rem < -b
+      };
+      rok' = rok && b != 0 && step_ok;
+      rok'
+    };
+    ok' = ok && row_ok;
+    ok'
+  };
+  // Special check: i64::MIN / -1 promotes cleanly to exact +2^63 without overflow trap
+  min_neg1 = i64_min div -1;
+  ok_law && min_neg1 == 9223372036854775808
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_flat_i64_and_flat_f64_arrays(),
+  test_small_string_and_bytes_boundaries(),
+  test_flat_map_growth_remove_and_sharing(),
+  test_canonical_key_equivalence(),
+  test_euclidean_div_mod_extremes(),
+].where(b -> b).len;

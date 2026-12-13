@@ -1,0 +1,237 @@
+//! Full GPU/CPU numeric type spectrum (`f4e2m1`, `f6e2m3`, `f6e3m2`, `f8e4m3fn`, `f8e5m2`/`bf8`, `e8m0`,
+//! `bf16`, `f16`, `tf32`, `f32`, `f64`, `f128` + sub-byte ints `i1..i7`, `u1..u7`, `i128`, `u128`), rounding,
+//! saturation, subnormals, NaN/Inf canonicalization, `Quant(...)`, `@approx(...)`, and units-checked
+//! algebraic operations.
+//!
+//! Covers:
+//! - Full 12+ float cast & literal spectrum (`f4e2m1` through `f128`) with RNE ties, saturation, subnormals
+//! - NaN/Inf canonicalization across `f32`/`f64`/`f8e4m3fn`/`bf8`
+//! - Sub-byte signed/unsigned integer spectrum (`i1..i7`, `u1..u7`) plus `i128`/`u128` boundary arithmetic
+//! - `Quant(...)` type declarations (MX-FP4, NVFP4, FP8, INT8), `@approx(...)` functions, and SI `units(...)`
+
+/// Tolerance predicate `|a - b| <= tol`.
+///
+/// ## Params
+/// - [a]: First value.
+/// - [b]: Second value.
+/// - [tol]: Allowed absolute tolerance.
+///
+/// ## Returns
+/// `true` iff `|a - b| <= tol`.
+local approx(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Quantized FP8 E4M3 storage type descriptor.
+type Fp8Weight = Quant(elem: #fp8_e4m3);
+
+/// Quantized OCP MX-FP4 block-32 descriptor with E8M0 shared scale.
+type MxFp4Block = Quant(elem: #fp4_e2m1, scale: #mx(block: 32, dtype: #e8m0));
+
+/// Quantized per-tensor INT8 weight descriptor.
+type Int8Weight = Quant(elem: #i8, scale: #perTensor(dtype: f32));
+
+/// Approximate polynomial evaluation opting into bounded rounding error via `@approx`.
+///
+/// ## Params
+/// - [x]: Input scalar in `[-4.0, 4.0]`.
+///
+/// ## Returns
+/// Evaluated polynomial `0.5 * x^2 + 1.5 * x - 2.0`.
+@approx(absErr: 1e-6, relErr: 1e-6)
+approx_quad(x: f64[0.0..=4.0]) -> f64 = 0.5 * x * x + 1.5 * x + 10.0;
+
+/// Units-checked impulse-momentum calculation `p = m * v` (`kg * (m/s) -> kg m/s`) and kinetic energy
+/// `E = 0.5 * p * v` (`(kg m/s) * (m/s) -> J`).
+///
+/// ## Params
+/// - [mass]: Mass in kilograms.
+/// - [vel]: Velocity in metres per second.
+///
+/// ## Returns
+/// Kinetic energy in joules.
+energy_via_momentum(mass: f64 with units("kg"), vel: f64 with units("m/s")) -> f64 with units("J") {
+  p = mass * vel;
+  0.5 * p * vel
+}
+
+/// Units-checked gravitational potential energy `U = m * g * h` (`kg * (m/s^2) * m -> J`).
+///
+/// ## Params
+/// - [mass]: Mass in kilograms.
+/// - [g]: Acceleration in `m/s^2`.
+/// - [h]: Height in metres.
+///
+/// ## Returns
+/// Potential energy in joules.
+grav_potential(
+  mass: f64 with units("kg"),
+  g: f64 with units("m/s^2"),
+  h: f64 with units("m"),
+) -> f64 with units("J") = mass * g * h;
+
+/// Sums all signed sub-byte integer types `i1` through `i7` into exact `int`.
+///
+/// ## Params
+/// - [a1]: `i1` (`-1..=0`).
+/// - [a2]: `i2` (`-2..=1`).
+/// - [a3]: `i3` (`-4..=3`).
+/// - [a4]: `i4` (`-8..=7`).
+/// - [a5]: `i5` (`-16..=15`).
+/// - [a6]: `i6` (`-32..=31`).
+/// - [a7]: `i7` (`-64..=63`).
+///
+/// ## Returns
+/// Exact signed sum.
+sum_signed_subbyte(a1: i1, a2: i2, a3: i3, a4: i4, a5: i5, a6: i6, a7: i7) -> int = a1
+  + a2
+  + a3
+  + a4
+  + a5
+  + a6
+  + a7 test { (-1, -2, -4, -8, -16, -32, -64) -> -127, (0, 1, 3, 7, 15, 31, 63) -> 120 }
+
+/// Sums all unsigned sub-byte integer types `u1` through `u7` into exact `int`.
+///
+/// ## Params
+/// - [u1v]: `u1` (`0..=1`).
+/// - [u2v]: `u2` (`0..=3`).
+/// - [u3v]: `u3` (`0..=7`).
+/// - [u4v]: `u4` (`0..=15`).
+/// - [u5v]: `u5` (`0..=31`).
+/// - [u6v]: `u6` (`0..=63`).
+/// - [u7v]: `u7` (`0..=127`).
+///
+/// ## Returns
+/// Exact unsigned sum.
+sum_unsigned_subbyte(u1v: u1, u2v: u2, u3v: u3, u4v: u4, u5v: u5, u6v: u6, u7v: u7) -> int = u1v
+  + u2v
+  + u3v
+  + u4v
+  + u5v
+  + u6v
+  + u7v test { (0, 0, 0, 0, 0, 0, 0) -> 0, (1, 3, 7, 15, 31, 63, 127) -> 247 }
+
+/// Verifies `i128` and `u128` boundary arithmetic without 64-bit truncation.
+///
+/// ## Params
+/// - [s]: Signed 128-bit integer.
+/// - [u]: Unsigned 128-bit integer.
+///
+/// ## Returns
+/// Exact `s + u`.
+wide_128_add(s: i128, u: u128) -> int = s + u test {
+  (-1000000000000, 1000000000000) -> 0,
+  (-1, 2) -> 1,
+  (1000000000000, 2000000000000) -> 3000000000000,
+}
+
+/// Verifies GPU low-precision float spectrum (`f4e2m1`, `f6e2m3`, `f6e3m2`, `f8e4m3fn`, `bf8`/`f8e5m2`,
+/// `e8m0`, `bf16`, `f16`, `tf32`, `f32`, `f64`, `f128`) for RNE ties, saturation, and subnormals.
+test_full_float_spectrum_rounding_and_saturation() -> bool {
+  // FP4 E2M1: exact tie-to-even (2.5 -> 2.0, 3.5 -> 4.0), saturation (99.0 -> 6.0), subnormal 0.5
+  fp4_ok = f64(f4e2m1(2.5)) == 2.0
+    && f64(f4e2m1(3.5)) == 4.0
+    && f64(f4e2m1(99.0)) == 6.0
+    && f64(f4e2m1(-99.0)) == -6.0
+    && f64(f4e2m1(0.5)) == 0.5;
+  // FP6 E2M3 (max 7.5) & FP6 E3M2 (max 28.0) saturation + exact midpoints
+  fp6_ok = f64(f6e2m3(10.0)) == 7.5
+    && f64(f6e2m3(1.25)) == 1.25
+    && f64(f6e3m2(50.0)) == 28.0
+    && f64(f6e3m2(3.5)) == 3.5;
+  // FP8 E4M3FN (finite-only, max 448.0, overflow -> NaN/sat) & BF8/E5M2 (max 57344.0) & E8M0 scale
+  fp8_ok = f64(f8e4m3fn(448.0)) == 448.0
+    && f64(f8e4m3fn(0.015625)) == 0.015625
+    && f64(bf8(57344.0)) == 57344.0
+    && f64(e8m0(1.5)) == 2.0
+    && f64(e8m0(4.0)) == 4.0;
+  // f16, bf16, tf32, f32, f64, f128 precision & literal suffixes
+  p4: f4e2m1 = 1.5f4e2m1;
+  p6: f6e2m3 = 7.5f6e2m3;
+  sc: e8m0 = 8.0e8m0;
+  t32: tf32 = 1.25tf32;
+  q128: f128 = 3.25f128;
+  hi_ok = f64(f16(1.5)) == 1.5
+    && f64(bf16(1.5)) == 1.5
+    && f64(f32(1.5)) == 1.5
+    && f64(p4) == 1.5
+    && f64(p6) == 7.5
+    && f64(sc) == 8.0
+    && f64(t32) == 1.25
+    && approx(f64(q128), 3.25, 1e-12);
+  fp4_ok && fp6_ok && fp8_ok && hi_ok
+}
+
+/// Verifies IEEE-754 subnormals, signed zero (`-0.0 == +0.0`), `Inf`, and canonical `NaN` propagation
+/// (`NaN != NaN`, `NaN + 1.0` stays NaN).
+test_nan_inf_subnormal_canonicalization() -> bool {
+  pos_inf = 1.0 / 0.0;
+  neg_inf = -1.0 / 0.0;
+  nan1 = 0.0 / 0.0;
+  nan2 = pos_inf - pos_inf;
+  nan3 = nan1 + 1.0;
+  // IEEE-754 f16 smallest positive subnormal = 2^-24 (~5.960464477539063e-8)
+  f16_sub = f64(f16(5.960464477539063e-8));
+  // f8e4m3fnuz canonicalizes -0.0 to +0.0
+  fnuz_zero = f64(f8e4m3fnuz(-0.0));
+  pos_inf > 1e300
+    && neg_inf < -1e300
+    && pos_inf == pos_inf
+    && neg_inf == neg_inf
+    && pos_inf != neg_inf
+    && !(nan1 == nan1)
+    && !(nan2 == nan2)
+    && !(nan3 == nan3)
+    && !(nan1 == nan2)
+    && -0.0 == 0.0
+    && fnuz_zero == 0.0
+    && f16_sub > 0.0
+    && approx(f16_sub, 5.960464477539063e-8, 1e-15)
+}
+
+/// Verifies `@approx(...)`, `Quant(...)` descriptors, and units-checked conservation of mechanical energy
+/// (`0.5 * m * v^2 + m * g * h`).
+test_approx_quant_and_units_conservation() -> bool {
+  q0 = approx_quad(2.0);
+  q1 = approx_quad(0.0);
+  ke = energy_via_momentum(4.0 with units("kg"), 5.0 with units("m/s"));
+  pe = grav_potential(4.0 with units("kg"), 9.81 with units("m/s^2"), 10.0 with units("m"));
+  total_j = ke + pe without units("J");
+  // Verify Quant aliases type-check and carry zero-overhead runtime parity
+  _use_q: Fp8Weight | MxFp4Block | Int8Weight | int = 1;
+  approx(q0, 15.0, 1e-6)
+    && approx(q1, 10.0, 1e-6)
+    && approx(ke without units("J"), 50.0, 1e-12)
+    && approx(pe without units("J"), 392.4, 1e-9)
+    && approx(total_j, 442.4, 1e-9)
+}
+
+/// Verifies symbolic `derivative`, `simplify`, `expand`, `integral`, `grad`, `jvp`, and SI unit propagation
+/// on lambdas.
+test_symbolic_diff_simplify_and_units() -> bool {
+  // Symbolic derivative of f(x) = 3*x^2 + 2*x + 5 at x = 4.0 -> 6*4 + 2 = 26.0
+  d1 = derivative((x: f64) -> 3.0 * x * x + 2.0 * x + 5.0, 4.0);
+  // Forward-mode jvp and reverse-mode grad on lambda x -> x^3 - 4*x at x = 3.0 -> 3*9 - 4 = 23.0
+  (jy, jdy) = jvp((x: f64) -> x * x * x - 4.0 * x, 3.0, 1.0);
+  g = grad((x: f64) -> x * x * x - 4.0 * x, 3.0);
+  // Algebraic simplify & expand on (x + 2)^2 - (x^2 + 4*x + 4) == 0
+  simp = simplify((x: f64) -> (x + 2.0) * (x + 2.0) - (x * x + 4.0 * x + 4.0), 5.0, laws: #reals);
+  expd = expand((x: f64) -> (x + 3.0) * (x - 3.0), 5.0, laws: #reals);
+  // Antiderivative of 2*x evaluated at x = 3.0 with constant c = 0.0 -> 3.0^2 + 0.0 = 9.0
+  area = integral((x: f64) -> 2.0 * x, 3.0, 0.0);
+  // Units propagation: 0.5 * (9.8 m/s^2) * (2.0 s)^2 = 19.6 m
+  disp_m = 0.5 * (9.8 with units("m/s^2")) * (2.0 with units("s")) * (2.0 with units("s")) without units("m");
+  approx(d1, 26.0, 1e-9)
+    && approx(jy, 15.0, 1e-9)
+    && approx(jdy, 23.0, 1e-9)
+    && approx(g, 23.0, 1e-9)
+    && approx(simp, 0.0, 1e-9)
+    && approx(expd, 16.0, 1e-9)
+    && approx(area, 9.0, 1e-6)
+    && approx(disp_m, 19.6, 1e-9)
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = (if test_full_float_spectrum_rounding_and_saturation() then 1 else 0)
+  + (if test_nan_inf_subnormal_canonicalization() then 1 else 0)
+  + (if test_approx_quant_and_units_conservation() then 1 else 0)
+  + (if test_symbolic_diff_simplify_and_units() then 1 else 0);

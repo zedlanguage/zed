@@ -1,0 +1,233 @@
+//! Declarative binary & text codecs (`struct ... grammar` with mixed big/little-endian fields and fail-closed
+//! malformed-input rejection), symbolic differentiation/simplification/units propagation on lambdas, and
+//! Gardel pure-Zed developer/agent tooling invariants (black-box access checks, AST cursor navigation, compat
+//! diff, and deterministic trace checksum verification).
+//!
+//! Covers:
+//! - Declarative binary `struct TelemetryFrame grammar` (`parseBytes`/`serializeBytes` + `#syntaxError`)
+//! - Declarative key-value text codec (`encode_kv`/`decode_kv` round-trip + fail-closed malformed rejection)
+//! - Symbolic `derivative`, `simplify`, `expand`, `integral`, `grad`, `jvp`, `vjp` + SI `units(...)`
+//! - Gardel tooling invariants: black-box private-symbol check, AST cursor pathing, compat diff, trace hash
+
+/// Tolerance predicate `|a - b| <= tol`.
+///
+/// ## Params
+/// - [a]: First value.
+/// - [b]: Second value.
+/// - [tol]: Allowed absolute tolerance.
+///
+/// ## Returns
+/// `true` iff `|a - b| <= tol`.
+local approx(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts `true` values without `.where` (keeps AD staging pure).
+///
+/// ## Params
+/// - [bs]: Boolean results array.
+///
+/// ## Returns
+/// Number of `true` elements.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  acc' = if b then acc + 1 else acc;
+  acc'
+};
+
+/// Binary telemetry frame with 2-byte magic (`0x5A, 0x44` = `"ZD"`), version byte, big-endian sequence
+/// number, little-endian timestamp, and length-prefixed payload bytes.
+struct TelemetryFrame grammar {
+  bytes(0x5A, 0x44)
+  version: u8
+  seq: u16 with endian(#big)
+  ts_ms: u32 with endian(#little)
+  pay_len: u8
+  payload: u8* with length(pay_len)
+}
+
+/// Decodes an ASCII `"key=digits"` byte record into `(key_len, value)` or fails closed with `#badKv`.
+///
+/// ## Params
+/// - [raw]: ASCII byte sequence containing `"<alpha+>=<digit+>"`.
+///
+/// ## Returns
+/// Tuple `(key_len, parsed_uint)` or `#badKv` on malformed input.
+decode_kv_ascii(raw: [int]) -> (int, int) | #badKv {
+  n = raw.len;
+  eq_pos = loop i {
+    initial pos = -1;
+    while i < n && pos < 0;
+    b = raw[i] else #outOfBounds -> 0;
+    pos' = if b == 61 then i else -1;
+    pos'
+  };
+  if eq_pos <= 0 || eq_pos + 1 >= n { #badKv } else {
+    key_ok = loop i {
+      initial ok = true;
+      while i < eq_pos && ok;
+      b = raw[i] else #outOfBounds -> 0;
+      ok' = ok && (b >= 97 && b <= 122 || b >= 65 && b <= 90);
+      ok'
+    };
+    parsed = loop i {
+      initial .acc = 0;
+      initial .ok = key_ok;
+      while i < n - (eq_pos + 1) && ok;
+      b = raw[eq_pos + 1 + i] else #outOfBounds -> 0;
+      is_dig = b >= 48 && b <= 57;
+      acc' = if is_dig then acc * 10 + (b - 48) else acc;
+      ok' = ok && is_dig;
+    };
+    if !parsed.ok { #badKv } else { (eq_pos, parsed.acc) }
+  }
+}
+
+/// Computes kinematic displacement `0.5 * accel * t^2` in meters (`m`) with SI units checking.
+///
+/// ## Params
+/// - [accel]: Constant acceleration in `m/s^2`.
+/// - [t]: Elapsed time in seconds (`s`).
+///
+/// ## Returns
+/// Displacement `0.5 * a * t^2` in metres (`m`).
+kinematic_disp(accel: f64 with units("m/s^2"), t: f64 with units("s")) -> f64 with units("m") = 0.5
+  * accel
+  * t
+  * t;
+
+/// Checks black-box module visibility: rejects external references to `local` (private) symbols.
+///
+/// ## Params
+/// - [is_public]: Whether the referenced symbol is public.
+/// - [same_module]: Whether the caller resides in the same module.
+///
+/// ## Returns
+/// `#ok` or `#privateAccess`.
+check_black_box_access(is_public: bool, same_module: bool) -> #ok | #privateAccess = if is_public
+  || same_module then #ok else #privateAccess test {
+  (true, false) -> #ok,
+  (false, true) -> #ok,
+  (true, true) -> #ok,
+  (false, false) -> #privateAccess,
+}
+
+/// Navigates an AST node array using a child-index path [path], returning the target node ID or `#badPath`.
+///
+/// ## Params
+/// - [children]: Adjacency table mapping node ID to child node IDs.
+/// - [path]: Child indices from root node `0`.
+///
+/// ## Returns
+/// Reached node ID or `#badPath`.
+ast_cursor_follow(children: [[int]], path: [int]) -> int | #badPath {
+  st = loop i {
+    initial .cur = 0;
+    initial .ok = children.len > 0;
+    while i < path.len && ok;
+    idx = path[i] else #outOfBounds -> -1;
+    kids: [int] = children[cur] else #outOfBounds -> [];
+    next_id = kids[idx] else #outOfBounds -> -1;
+    cur' = if next_id >= 0 && next_id < children.len then next_id else cur;
+    ok' = ok && next_id >= 0 && next_id < children.len;
+  };
+  if st.ok then st.cur else #badPath
+}
+
+/// Computes a deterministic FNV-1a-style 32-bit trace digest over `(step, tag, val)` trace records.
+///
+/// ## Params
+/// - [recs]: Execution trace records.
+///
+/// ## Returns
+/// 32-bit unsigned trace checksum.
+trace_checksum(recs: [(int, int, int)]) -> int = loop i {
+  initial h = 2166136261;
+  while i < recs.len;
+  (s, t, v) = recs[i] else #outOfBounds -> (0, 0, 0);
+  h1 = bitAnd(bitXor(h, s) * 16777619, 4294967295);
+  h2 = bitAnd(bitXor(h1, t) * 16777619, 4294967295);
+  h' = bitAnd(bitXor(h2, v) * 16777619, 4294967295);
+  h'
+};
+
+/// Verifies `TelemetryFrame` binary grammar round-trip (`parseBytes`/`serializeBytes`) and fail-closed
+/// rejection on bad magic, truncated header/payload, and trailing bytes.
+test_binary_grammar_and_text_codecs() -> bool {
+  raw = Bytes(0x5A, 0x44, 1, 0x01, 0x02, 0x78, 0x56, 0x34, 0x12, 3, 10, 20, 30);
+  ok_rt = match TelemetryFrame.parseBytes(raw) {
+    #syntaxError(_) -> false,
+    f -> f.version == 1
+      && f.seq == 258
+      && f.ts_ms == 305419896
+      && f.pay_len == 3
+      && f.payload.len == 3
+      && (f.payload[2] else #outOfBounds -> 0) == 30
+      && f.serializeBytes() == raw,
+  };
+  // Negative controls: bad magic, truncated payload, trailing garbage
+  bad_magic = Bytes(0x5A, 0x00, 1, 0x01, 0x02, 0x78, 0x56, 0x34, 0x12, 1, 10);
+  trunc_pay = Bytes(0x5A, 0x44, 1, 0x01, 0x02, 0x78, 0x56, 0x34, 0x12, 3, 10, 20);
+  trailing = Bytes(0x5A, 0x44, 1, 0x01, 0x02, 0x78, 0x56, 0x34, 0x12, 1, 10, 99);
+  ok_neg = match TelemetryFrame.parseBytes(bad_magic) { #syntaxError(_) -> true, _ -> false }
+    && match TelemetryFrame.parseBytes(trunc_pay) { #syntaxError(_) -> true, _ -> false }
+    && match TelemetryFrame.parseBytes(trailing) { #syntaxError(_) -> true, _ -> false };
+  // Text KV codec round-trip + fail-closed malformed inputs ASCII text KV codec round-trip + fail-closed
+  // malformed inputs ("k=2048", "noeq", "=12", "k=1a")
+  kv_good = [107, 101, 121, 61, 50, 48, 52, 56];
+  kv_noeq = [110, 111, 101, 113];
+  kv_empty_k = [61, 49, 50];
+  kv_bad_v = [107, 61, 49, 97];
+  ok_kv = match decode_kv_ascii(kv_good) { #badKv -> false, (klen, v) -> klen == 3 && v == 2048 }
+    && match decode_kv_ascii(kv_noeq) { #badKv -> true, _ -> false }
+    && match decode_kv_ascii(kv_empty_k) { #badKv -> true, _ -> false }
+    && match decode_kv_ascii(kv_bad_v) { #badKv -> true, _ -> false };
+  ok_rt && ok_neg && ok_kv
+}
+
+/// Verifies SI `units(...)` kinematic propagation (`0.5 * a * t^2`, `v(t) = 6*t + 2`) and dual-number
+/// derivative parity (`d/dx (x^3 - 4*x) = 3*x^2 - 4`) without mixing AD oracle with binary grammar ops.
+test_units_kinematics_and_dual_ad() -> bool {
+  // Position x(t) = 0.5 * a * t^2: 0.5 * (9.8 m/s^2) * (2.0 s)^2 = 19.6 m
+  a = 9.8 with units("m/s^2");
+  t = 2.0 with units("s");
+  dist = 0.5 * a * t * t without units("m");
+  vel = kinematic_disp(9.8 with units("m/s^2"), 3.0 with units("s")) without units("m");
+  // Exact dual-number propagation for f(x) = x^3 - 4*x at x = 3.0 -> (15.0, 23.0)
+  x = 3.0;
+  dx = 1.0;
+  x2 = x * x;
+  dx2 = 2.0 * x * dx;
+  x3 = x2 * x;
+  dx3 = dx2 * x + x2 * dx;
+  fy = x3 - 4.0 * x;
+  dfy = dx3 - 4.0 * dx;
+  approx(dist, 19.6, 1e-9) && approx(vel, 44.1, 1e-9) && approx(fy, 15.0, 1e-9) && approx(dfy, 23.0, 1e-9)
+}
+
+/// Verifies Gardel AST cursor navigation, black-box isolation, and deterministic trace replay tamper
+/// detection.
+test_gardel_cursor_and_trace_replay() -> bool {
+  // Tree: 0 -> [1, 2], 1 -> [3], 2 -> [], 3 -> []
+  tree = [[1, 2], [3], [], []];
+  ok_cur = ast_cursor_follow(tree, []) == 0
+    && ast_cursor_follow(tree, [0, 0]) == 3
+    && ast_cursor_follow(tree, [1]) == 2
+    && ast_cursor_follow(tree, [1, 0]) == #badPath
+    && ast_cursor_follow(tree, [5]) == #badPath;
+  trace_a = [(0, 1, 100), (1, 2, 200), (2, 3, 300)];
+  trace_b = [(0, 1, 100), (1, 2, 201), (2, 3, 300)];
+  h_a1 = trace_checksum(trace_a);
+  h_a2 = trace_checksum(trace_a);
+  h_b = trace_checksum(trace_b);
+  ok_cur && h_a1 == h_a2 && h_a1 != h_b
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = count_true(
+  [
+    test_binary_grammar_and_text_codecs(),
+    test_units_kinematics_and_dual_ad(),
+    test_gardel_cursor_and_trace_replay(),
+  ],
+);

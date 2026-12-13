@@ -201,7 +201,8 @@ jobs:
             zed/tests/selfhost_suite_part2 \
             zed/tests/selfhost_suite_part3 \
             zed/tests/selfhost_suite_part4 \
-            zed/tests/selfhost_suite_part5; do
+            zed/tests/selfhost_suite_part5 \
+            zed/tests/selfhost_suite_part6; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do
               [ -f "$suite" ] || continue

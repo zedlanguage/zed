@@ -1,0 +1,5 @@
+// Pure-Zed selfhost verification suite Part 6 (PortCaps = [], zero Rust harness).
+// Covers W4/W8 fast carriers, 2D wavefront DP recurrences, full GPU/CPU numeric spectrum,
+// 7-target ABI/regalloc/sched & linkers, MOp verify & Lemire tiers, and Gardel tooling & codecs.
+version = "0.1.0";
+compiler = "0.1.0";

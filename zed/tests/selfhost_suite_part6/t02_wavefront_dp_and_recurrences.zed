@@ -1,0 +1,310 @@
+//! 2D indexed recurrence families (Levenshtein edit distance, LCS, Smith-Waterman local alignment, grid
+//! shortest-path DP, and 0-dependence independent 2D grids) verified bit-identically against sequential
+//! reference loops across boundary sizes (`0x0`, `1xN`, `Nx1`, `16x16`).
+//!
+//! Covers:
+//! - 2D wavefront `d[i in 1..=m][j in 1..=n]` Levenshtein edit distance vs sequential reference
+//! - 2D wavefront LCS length vs sequential reference across empty, 1xN, Nx1, and 16x16 inputs
+//! - 2D wavefront Smith-Waterman local alignment (`max(0, diag + s, up - 2, left - 2)`) vs sequential loop
+//! - 2D wavefront weighted grid shortest-path DP vs sequential reference
+//! - 0-dependence independent 2D indexed grid `g[i in 0..<m][j in 0..<n]` (empty dependence set)
+
+/// Wavefront 2D Levenshtein edit distance between integer sequences [a] and [b].
+///
+/// ## Params
+/// - [a]: First sequence.
+/// - [b]: Second sequence.
+///
+/// ## Returns
+/// Minimum edit distance.
+wf_levenshtein(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  cost(i: int, j: int) -> int = if (a[i - 1] else #outOfBounds -> -1)
+    == (b[j - 1] else #outOfBounds -> -2) then 0 else 1;
+  d[i in 1..=m][j in 1..=n] = min(min(d[i - 1][j] + 1, d[i][j - 1] + 1), d[i - 1][j - 1] + cost(i, j))
+    with d[0][j in 0..=n] = j,
+    d[i in 1..=m][0] = i;
+  d[m][n] else #notFound -> -1
+} test { ([], []) -> 0, ([1], [1, 2, 3, 4]) -> 3, ([1, 2, 3, 4], [2]) -> 3, ([1, 2, 3], [1, 4, 3]) -> 1 }
+
+/// Sequential row-by-row reference Levenshtein edit distance for [a] and [b].
+///
+/// ## Params
+/// - [a]: First sequence.
+/// - [b]: Second sequence.
+///
+/// ## Returns
+/// Exact edit distance computed via 1D rolling row.
+seq_levenshtein(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  row0 = for j in 0..=n { j };
+  final_row = loop i {
+    initial prev = row0;
+    while i < m;
+    ai = a[i] else #outOfBounds -> -1;
+    prev' = loop j {
+      initial cur = [i + 1];
+      while j < n;
+      bj = b[j] else #outOfBounds -> -2;
+      c = if ai == bj then 0 else 1;
+      up = prev[j + 1] else #outOfBounds -> 0;
+      left = cur[j] else #outOfBounds -> 0;
+      diag = prev[j] else #outOfBounds -> 0;
+      cur' = cur.push(min(min(up + 1, left + 1), diag + c));
+      cur'
+    };
+    prev'
+  };
+  final_row[n] else #outOfBounds -> -1
+}
+
+/// Wavefront 2D Longest Common Subsequence (LCS) length for [a] and [b].
+///
+/// ## Params
+/// - [a]: First sequence.
+/// - [b]: Second sequence.
+///
+/// ## Returns
+/// LCS length.
+wf_lcs(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  eq(i: int, j: int) -> bool = (a[i - 1] else #outOfBounds -> -1) == (b[j - 1] else #outOfBounds -> -2);
+  dp[i in 1..=m][j in 1..=n] = if eq(i, j) then dp[i - 1][j - 1] + 1 else max(dp[i - 1][j], dp[i][j - 1])
+    with dp[0][j in 0..=n] = 0,
+    dp[i in 1..=m][0] = 0;
+  dp[m][n] else #notFound -> 0
+} test { ([], []) -> 0, ([7], [1, 7, 3]) -> 1, ([1, 7, 3], [7]) -> 1, ([1, 2, 3, 4], [2, 4, 1, 3]) -> 2 }
+
+/// Sequential row-by-row reference LCS length for [a] and [b].
+///
+/// ## Params
+/// - [a]: First sequence.
+/// - [b]: Second sequence.
+///
+/// ## Returns
+/// Exact LCS length.
+seq_lcs(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  row0 = for j in 0..=n { 0 };
+  final_row = loop i {
+    initial prev = row0;
+    while i < m;
+    ai = a[i] else #outOfBounds -> -1;
+    prev' = loop j {
+      initial cur = [0];
+      while j < n;
+      bj = b[j] else #outOfBounds -> -2;
+      val = if ai == bj then (prev[j] else #outOfBounds -> 0) + 1 else max(
+        prev[j + 1] else #outOfBounds -> 0,
+        cur[j] else #outOfBounds -> 0,
+      );
+      cur' = cur.push(val);
+      cur'
+    };
+    prev'
+  };
+  final_row[n] else #outOfBounds -> 0
+}
+
+/// Wavefront 2D Smith-Waterman local alignment score (`match=+3, mismatch=-2, gap=-2`) for [a] and [b].
+///
+/// ## Params
+/// - [a]: First sequence.
+/// - [b]: Second sequence.
+///
+/// ## Returns
+/// Maximum local alignment score across the entire `m x n` DP table.
+wf_smith_waterman(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  sub(i: int, j: int) -> int = if (a[i - 1] else #outOfBounds -> -1)
+    == (b[j - 1] else #outOfBounds -> -2) then 3 else -2;
+  h[i in 1..=m][j in 1..=n] = max(0, max(h[i - 1][j - 1] + sub(i, j), max(h[i - 1][j] - 2, h[i][j - 1] - 2)))
+    with h[0][j in 0..=n] = 0,
+    h[i in 1..=m][0] = 0;
+  loop i {
+    initial best = 0;
+    while i <= m;
+    row_best = loop j {
+      initial rb = 0;
+      while j <= n;
+      v = h[i][j] else #notFound -> 0;
+      rb' = max(rb, v);
+      rb'
+    };
+    best' = max(best, row_best);
+    best'
+  }
+} test { ([], []) -> 0, ([1, 2, 3], [4, 5, 6]) -> 0, ([1, 2, 3, 4], [9, 2, 3, 4, 8]) -> 9 }
+
+/// Sequential reference Smith-Waterman local alignment score (`match=+3, mismatch=-2, gap=-2`).
+///
+/// ## Params
+/// - [a]: First sequence.
+/// - [b]: Second sequence.
+///
+/// ## Returns
+/// Exact maximum local alignment score.
+seq_smith_waterman(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  st = loop i {
+    initial .prev = for j in 0..=n { 0 };
+    initial .best = 0;
+    while i < m;
+    ai = a[i] else #outOfBounds -> -1;
+    row_st = loop j {
+      initial .cur = [0];
+      initial .rb = best;
+      while j < n;
+      bj = b[j] else #outOfBounds -> -2;
+      s = if ai == bj then 3 else -2;
+      diag = (prev[j] else #outOfBounds -> 0) + s;
+      up = (prev[j + 1] else #outOfBounds -> 0) - 2;
+      left = (cur[j] else #outOfBounds -> 0) - 2;
+      v = max(0, max(diag, max(up, left)));
+      cur' = cur.push(v);
+      rb' = max(rb, v);
+    };
+    prev' = row_st.cur;
+    best' = row_st.rb;
+  };
+  st.best
+}
+
+/// Wavefront 2D monotone grid shortest path from `(0, 0)` to `(m - 1, n - 1)` with deterministic cell cost
+/// `((i * 7 + j * 13 + 5) mod 11) + 1`.
+///
+/// ## Params
+/// - [m]: Row count (`1..=32`).
+/// - [n]: Column count (`1..=32`).
+///
+/// ## Returns
+/// Minimum path cost from top-left to bottom-right moving only right or down.
+wf_grid_min_path(m: int[1..=32], n: int[1..=32]) -> int {
+  cell(i: int, j: int) -> int = (i * 7 + j * 13 + 5) mod 11 + 1;
+  dp[i in 1..<m][j in 1..<n] = min(dp[i - 1][j], dp[i][j - 1]) + cell(i, j)
+    with dp[0][j in 0..<n] = (j + 1) * 3,
+    dp[i in 1..<m][0] = (i + 1) * 4;
+  dp[m - 1][n - 1] else #notFound -> -1
+} test { (1, 1) -> 3, (1, 4) -> 12, (4, 1) -> 16 }
+
+/// Sequential reference 2D grid shortest path for `(m, n)` matching `wf_grid_min_path`.
+///
+/// ## Params
+/// - [m]: Row count (`1..=32`).
+/// - [n]: Column count (`1..=32`).
+///
+/// ## Returns
+/// Exact minimum path cost.
+seq_grid_min_path(m: int[1..=32], n: int[1..=32]) -> int {
+  cell(i: int, j: int) -> int = (i * 7 + j * 13 + 5) mod 11 + 1;
+  row0 = for j in 0..<n { (j + 1) * 3 };
+  final_row = loop i {
+    initial prev = row0;
+    while i + 1 < m;
+    r = i + 1;
+    first = (r + 1) * 4;
+    prev' = loop j {
+      initial cur = [first];
+      while j + 1 < n;
+      c = j + 1;
+      up = prev[c] else #outOfBounds -> 0;
+      left = cur[j] else #outOfBounds -> 0;
+      cur' = cur.push(min(up, left) + cell(r, c));
+      cur'
+    };
+    prev'
+  };
+  final_row[n - 1] else #outOfBounds -> -1
+}
+
+/// Zero-dependence independent 2D indexed grid summing `g[i][j] = (i + 1) * (j + 2) + (i mod 3)` over `0..<m`
+/// by `0..<n` (exercises empty-dependence Tier-3 hyperplane witness path).
+///
+/// ## Params
+/// - [m]: Row count (`0..=24`).
+/// - [n]: Column count (`0..=24`).
+///
+/// ## Returns
+/// Sum of all `m * n` independent grid cells.
+wf_zero_dep_grid_sum(m: int[0..=24], n: int[0..=24]) -> int {
+  g[i in 0..<m][j in 0..<n] = (i + 1) * (j + 2) + i mod 3;
+  loop i {
+    initial total = 0;
+    while i < m;
+    row_sum = loop j {
+      initial rs = 0;
+      while j < n;
+      rs' = rs + (g[i][j] else #notFound -> 0);
+      rs'
+    };
+    total' = total + row_sum;
+    total'
+  }
+} test { (0, 0) -> 0, (0, 5) -> 0, (5, 0) -> 0, (1, 4) -> 14, (4, 1) -> 23 }
+
+/// Deterministic sequence generator of length [n] over alphabet `0..4`.
+///
+/// ## Params
+/// - [n]: Sequence length.
+/// - [seed]: Deterministic multiplier seed.
+///
+/// ## Returns
+/// Integer sequence of length [n].
+local det_seq(n: int[0..=32], seed: int) -> [int] = for i in 0..<n { (i * seed + 3) mod 4 };
+
+/// Verifies bit-exact parity between wavefront and sequential Levenshtein, LCS, and Smith-Waterman across
+/// boundary shapes (`0x0`, `1x16`, `16x1`, `8x12`, `16x16`).
+test_wavefront_vs_seq_alignment_parity() -> bool {
+  shapes = [(0, 0), (0, 5), (5, 0), (1, 1), (1, 16), (16, 1), (8, 12), (16, 16)];
+  loop k {
+    initial ok = true;
+    while k < shapes.len;
+    (m, n) = shapes[k] else #outOfBounds -> (0, 0);
+    a = det_seq(m, 5);
+    b = det_seq(n, 7);
+    lev_ok = wf_levenshtein(a, b) == seq_levenshtein(a, b) && wf_levenshtein(a, b) == wf_levenshtein(b, a);
+    lcs_ok = wf_lcs(a, b) == seq_lcs(a, b) && wf_lcs(a, b) <= min(m, n);
+    sw_ok = wf_smith_waterman(a, b) == seq_smith_waterman(a, b)
+      && wf_smith_waterman(a, b) == wf_smith_waterman(b, a);
+    ok' = ok && lev_ok && lcs_ok && sw_ok;
+    ok'
+  }
+}
+
+/// Verifies bit-exact parity for 2D grid shortest-path DP and 0-dependence independent grids across `1x1`,
+/// `1x16`, `16x1`, `9x11`, and `16x16`.
+test_grid_dp_and_zero_dep_parity() -> bool {
+  shapes = [(1, 1), (1, 16), (16, 1), (9, 11), (16, 16)];
+  ok_grid = loop k {
+    initial ok = true;
+    while k < shapes.len;
+    (m, n) = shapes[k] else #outOfBounds -> (1, 1);
+    ok' = ok && wf_grid_min_path(m, n) == seq_grid_min_path(m, n);
+    ok'
+  };
+  // Compare 0-dependence 16x16 grid sum against closed-form nested loop sum
+  closed_16 = loop i {
+    initial acc = 0;
+    while i < 16;
+    row = loop j {
+      initial r = 0;
+      while j < 16;
+      r' = r + (i + 1) * (j + 2) + i mod 3;
+      r'
+    };
+    acc' = acc + row;
+    acc'
+  };
+  ok_grid && wf_zero_dep_grid_sum(16, 16) == closed_16 && wf_zero_dep_grid_sum(16, 16) == 20912
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [test_wavefront_vs_seq_alignment_parity(), test_grid_dp_and_zero_dep_parity()].where(
+  b -> b,
+).len;
