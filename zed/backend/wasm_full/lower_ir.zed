@@ -422,8 +422,26 @@ ZIR_GC_REF_TEST = 90;
 /// Low-ZIR opcode: WasmGC `ref.cast a0`.
 ZIR_GC_REF_CAST = 91;
 
-/// Maps zero-operand arithmetic/comparison Low-ZIR opcodes (`10..=52`) to Wasm opcode bytes (`-1` if none).
-map_simple_core_op(op: int) -> int = if op < 10 || op > 52 { -1 } else {
+/// Low-ZIR opcode: `i64.clz` (`0x79`).
+ZIR_I64_CLZ = 92;
+
+/// Low-ZIR opcode: `i64.ctz` (`0x7A`).
+ZIR_I64_CTZ = 93;
+
+/// Low-ZIR opcode: `i64.popcnt` (`0x7B`).
+ZIR_I64_POPCNT = 94;
+
+/// Low-ZIR opcode: `i64.rotl` (`0x89`).
+ZIR_I64_ROTL = 95;
+
+/// Low-ZIR opcode: `i64.rotr` (`0x8A`).
+ZIR_I64_ROTR = 96;
+
+/// Maps zero-operand arithmetic/comparison/bitmanip Low-ZIR opcodes (`10..=52`, `92..=96`) to Wasm bytes.
+map_simple_core_op(op: int) -> int = if op == ZIR_I64_CLZ { 121 } else if op == ZIR_I64_CTZ { 122 } else if op
+  == ZIR_I64_POPCNT { 123 } else if op == ZIR_I64_ROTL { 137 } else if op == ZIR_I64_ROTR { 138 } else if op
+  < 10
+  || op > 52 { -1 } else {
   hex_byte_at(
     "7c7d7e7f81838485868788505152535557596a6b6c7172747648494e4645a7acada0a1a2a39f636564b9b0",
     op - 10,

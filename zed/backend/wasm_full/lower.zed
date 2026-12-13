@@ -78,6 +78,8 @@ import lower_ir.{
 
 import lower_validate.{validate_zir_module_strict};
 
+import superopt_peephole.{superopt_zir_func};
+
 import sections.{
   BLOCK_VOID,
   VAL_I64,
@@ -289,7 +291,8 @@ local lower_zir_func(
   num_funcs: int,
 ) -> [int] | LowerErr {
   if f.ops.len != f.arg0.len || f.ops.len != f.arg1.len { #wasmInvalidZirOp } else {
-    num_locals = f.param_types.len + f.local_types.len;
+    f_opt = superopt_zir_func(f);
+    num_locals = f_opt.param_types.len + f_opt.local_types.len;
     loc_hdr = loop i {
       initial .out = push_uleb_unchecked([], f.local_types.len);
       while i < f.local_types.len;
@@ -300,10 +303,10 @@ local lower_zir_func(
       initial frames: [int] = [];
       initial .depth = 0;
       initial .err = 0;
-      while i < f.ops.len && err == 0;
-      op = get_byte(f.ops, i, -1);
-      a0 = get_byte(f.arg0, i, 0);
-      a1 = get_byte(f.arg1, i, 0);
+      while i < f_opt.ops.len && err == 0;
+      op = get_byte(f_opt.ops, i, -1);
+      a0 = get_byte(f_opt.arg0, i, 0);
+      a1 = get_byte(f_opt.arg1, i, 0);
       (f_ok, nf, nd) = step_ctrl_frames(frames, depth, op);
       if !f_ok {
         err' = 4;

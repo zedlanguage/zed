@@ -10,6 +10,7 @@ import encode_ext.{
   enc_ctrl_fields,
   enc_fp_fields,
   enc_intrin_fields,
+  enc_superopt_fields,
   in_signed,
   in_unsigned,
   ok_r,
@@ -92,14 +93,18 @@ local enc_alu_reg(inst: ArmInst) -> int {
   rn = if op == 10 then 31 else inst.rn;
   rd_ok = if op == 9 then inst.rd == 31 else if op == 8 then ok_r30(inst.rd) else ok_r(inst.rd);
   rn_ok = if op == 10 then inst.rn == 31 else if op == 6 then ok_r30(inst.rn) else ok_r(inst.rn);
-  if !rd_ok || !rn_ok || !ok_r(inst.rm) || inst.shift != 0 { -1 } else {
+  sh_ok = if op == 5 || op == 6 then inst.shift >= 0 && inst.shift <= 63 else inst.shift == 0;
+  if !rd_ok || !rn_ok || !ok_r(inst.rm) || !sh_ok { -1 } else {
     bitOr(
       bf(1, 31, 1),
       bitOr(
         bf(is_sub, 30, 1),
         bitOr(
           bf(set_f, 29, 1),
-          bitOr(bf(11, 24, 5), bitOr(bf(inst.rm, 16, 5), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+          bitOr(
+            bf(11, 24, 5),
+            bitOr(bf(inst.rm, 16, 5), bitOr(bf(inst.shift, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+          ),
         ),
       ),
     )
@@ -309,7 +314,16 @@ encode_inst(inst: ArmInst) -> int = if inst.op >= 0 && inst.op <= 4 then enc_alu
   || inst.op >= 52 && inst.op <= 55 then enc_mem(inst) else if inst.op >= 38
   && inst.op <= 51 then enc_fp_fields(inst.op, inst.rd, inst.rn, inst.rm, inst.ra) else if inst.op >= 56
   && inst.op <= 64 then enc_intrin_fields(inst.op, inst.rd, inst.rn, inst.rm) else if inst.op >= 65
-  && inst.op <= 75 then enc_ctrl_fields(inst.op, inst.rd, inst.rn, inst.imm, inst.cond) else -1;
+  && inst.op <= 75 then enc_ctrl_fields(inst.op, inst.rd, inst.rn, inst.imm, inst.cond) else if inst.op >= 76
+  && inst.op <= 83 then enc_superopt_fields(
+  inst.op,
+  inst.rd,
+  inst.rn,
+  inst.rm,
+  inst.imm,
+  inst.cond,
+  inst.shift,
+) else -1;
 
 /// Encodes a sequence of 32-bit instruction words into a little-endian byte buffer in `$O(n)`.
 ///

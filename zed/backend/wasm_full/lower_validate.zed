@@ -45,6 +45,7 @@ import lower_ir.{
   ZIR_I32_STORE8,
   ZIR_I32_WRAP_I64,
   ZIR_I64_ADD,
+  ZIR_I64_CLZ,
   ZIR_I64_CONST,
   ZIR_I64_DIV_S,
   ZIR_I64_EQZ,
@@ -52,7 +53,10 @@ import lower_ir.{
   ZIR_I64_EXTEND_I32_U,
   ZIR_I64_GE_S,
   ZIR_I64_LOAD,
+  ZIR_I64_POPCNT,
   ZIR_I64_REM_S,
+  ZIR_I64_ROTL,
+  ZIR_I64_ROTR,
   ZIR_I64_SHL,
   ZIR_I64_SHR_U,
   ZIR_I64_STORE,
@@ -268,6 +272,13 @@ local step_zv_val(st: ZvSt, op: int, a0: int, locs: [int], cs: bool) -> ZvSt {
       (s2, _, _) = zv_pop(s1, VAL_F64());
       zv_push(s2, if op >= ZIR_F64_LT && op <= ZIR_F64_GT then VAL_I32() else VAL_F64(), 0)
     }
+  } else if op >= ZIR_I64_CLZ && op <= ZIR_I64_POPCNT {
+    (s1, _, ts) = zv_pop(st, VAL_I64());
+    zv_push(s1, VAL_I64(), ts)
+  } else if op == ZIR_I64_ROTL || op == ZIR_I64_ROTR {
+    (s1, _, t1) = zv_pop(st, VAL_I64());
+    (s2, _, t0) = zv_pop(s1, VAL_I64());
+    if cs && t1 != 0 then s2 with { err = 1 } else zv_push(s2, VAL_I64(), bitOr(t0, t1))
   } else if op >= ZIR_I64_LOAD && op <= ZIR_F64_STORE {
     vt = if op == ZIR_I64_LOAD || op == ZIR_I64_STORE then VAL_I64() else if op == ZIR_F64_LOAD
       || op == ZIR_F64_STORE then VAL_F64() else VAL_I32();

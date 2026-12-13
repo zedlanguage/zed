@@ -243,3 +243,84 @@ enc_ctrl_fields(op: int, rd: int, rn: int, imm: int, cond: int) -> int {
     bitOr(bf(852, 22, 10), bitOr(bf(3, 16, 3), bitOr(bf(2, 12, 4), bf(31, 0, 5))))
   }
 }
+
+/// Encodes Z3-proved superopt opcodes `76..=83` (`BIC`, `ORN`, `EON`, `CSNEG`, `CSINC`, `UBFX`, `SBFX`,
+/// `EXTR`).
+///
+/// ## Params
+/// - [op]: Superopt opcode (`76..=83`).
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: First source GPR (`0..=30`).
+/// - [rm]: Second source GPR (`0..=30`, unused for `UBFX`/`SBFX`).
+/// - [imm]: `lsb` for `UBFX`/`SBFX`.
+/// - [cond]: Condition code nibble (`0..=14`) for `CSNEG`/`CSINC`.
+/// - [shift]: Shift/width (`0..=63` for `BIC`/`ORN`/`EON`/`EXTR`, `1..=64-lsb` for `UBFX`/`SBFX`).
+///
+/// ## Returns
+/// Exact 32-bit unsigned AArch64 word, or `-1` on out-of-range operands.
+enc_superopt_fields(op: int, rd: int, rn: int, rm: int, imm: int, cond: int, shift: int) -> int {
+  if op >= 76 && op <= 78 {
+    if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || shift < 0 || shift > 63 { -1 } else {
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(op - 76, 29, 2),
+          bitOr(
+            bf(10, 24, 5),
+            bitOr(
+              bf(1, 21, 1),
+              bitOr(bf(rm, 16, 5), bitOr(bf(shift, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+            ),
+          ),
+        ),
+      )
+    }
+  } else if op == 79 || op == 80 {
+    if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || cond < 0 || cond > 14 { -1 } else {
+      op_b = if op == 79 then 1 else 0;
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(op_b, 30, 1),
+          bitOr(
+            bf(212, 21, 9),
+            bitOr(
+              bf(rm, 16, 5),
+              bitOr(bf(cond, 12, 4), bitOr(bf(1, 10, 2), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+            ),
+          ),
+        ),
+      )
+    }
+  } else if op == 81 || op == 82 {
+    if !ok_r30(rd) || !ok_r30(rn) || imm < 0 || imm > 63 || shift < 1 || imm + shift > 64 { -1 } else {
+      opc = if op == 81 then 2 else 0;
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(opc, 29, 2),
+          bitOr(
+            bf(38, 23, 6),
+            bitOr(
+              bf(1, 22, 1),
+              bitOr(bf(imm, 16, 6), bitOr(bf(imm + shift - 1, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+            ),
+          ),
+        ),
+      )
+    }
+  } else if op == 83 {
+    if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || shift < 0 || shift > 63 { -1 } else {
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(39, 23, 6),
+          bitOr(
+            bf(1, 22, 1),
+            bitOr(bf(rm, 16, 5), bitOr(bf(shift, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+          ),
+        ),
+      )
+    }
+  } else { -1 }
+}

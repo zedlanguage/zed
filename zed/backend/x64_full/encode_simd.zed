@@ -4,7 +4,17 @@
 //! Pure module (`PortCaps = []`). Shared with `encode.zed` so every encoding file stays compact (`<= 350`
 //! LOC) and every helper computes REX/VEX/EVEX/ModRM algorithmically.
 
-import bytes_util.{fits_i32, fits_i8, push_u32};
+import bytes_util.{
+  OP_BMI_ANDN,
+  OP_BMI_BLSI,
+  OP_BMI_BLSMSK,
+  OP_BMI_BLSR,
+  OP_BMI_BZHI,
+  OP_BMI_RORX,
+  fits_i32,
+  fits_i8,
+  push_u32,
+};
 
 import inst.{
   OP_ADDSD,
@@ -257,4 +267,33 @@ enc_simd_ext(buf: [int], i: X64Inst) -> [int] | #invalidInst {
       emit_evex(buf, i.dst, i.src, i.src2, 2, 0, 1, ll, i.cc).push(opc).push(calc_modrm_rr(i.dst, i.src2))
     }
   }
+}
+
+/// Encodes canonical 64-bit VEX3 BMI1/BMI2 superopt instructions (`OP_BMI_ANDN..OP_BMI_RORX`).
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [i]: Canonical `X64Inst`.
+///
+/// ## Returns
+/// Extended buffer, or `#invalidInst` on invalid operands.
+enc_bmi_ext(buf: [int], i: X64Inst) -> [int] | #invalidInst {
+  op = i.op;
+  if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op == OP_BMI_ANDN {
+    if !reg_ok(i.src2) then #invalidInst else emit_vex(buf, i.dst, i.src, i.src2, 2, 1, 0, 0)
+      .push(242)
+      .push(calc_modrm_rr(i.dst, i.src2))
+  } else if op == OP_BMI_BLSI || op == OP_BMI_BLSR || op == OP_BMI_BLSMSK {
+    ext = if op == OP_BMI_BLSI then 3 else if op == OP_BMI_BLSR then 1 else 2;
+    emit_vex(buf, 0, i.dst, i.src, 2, 1, 0, 0).push(243).push(calc_modrm_rr(ext, i.src))
+  } else if op == OP_BMI_BZHI {
+    if !reg_ok(i.src2) then #invalidInst else emit_vex(buf, i.dst, i.src2, i.src, 2, 1, 0, 0)
+      .push(245)
+      .push(calc_modrm_rr(i.dst, i.src))
+  } else if op == OP_BMI_RORX {
+    if i.imm < 0 || i.imm > 63 then #invalidInst else emit_vex(buf, i.dst, 0, i.src, 3, 1, 0, 3)
+      .push(240)
+      .push(calc_modrm_rr(i.dst, i.src))
+      .push(i.imm)
+  } else { #invalidInst }
 }

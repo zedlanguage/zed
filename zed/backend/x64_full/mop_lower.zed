@@ -1,3 +1,13 @@
+import bytes_util.{
+  OP_BMI_ANDN,
+  OP_BMI_BLSI,
+  OP_BMI_BLSMSK,
+  OP_BMI_BLSR,
+  OP_BMI_BZHI,
+  OP_BMI_RORX,
+  OP_LEA_SIB,
+};
+
 //! `NoCompiler`-inspired ISA-generic `MOp` vocabulary and thin x86-64 `IsaLowering` (`X64Inst -> [MOp]`) for
 //! `zed/backend/x64_full/` (`docs/FUTURE_TODO.md §2`).
 //!
@@ -195,16 +205,23 @@ isa_lower_x64_to_mops(i: X64Inst, pc: int, next_pc: int) -> [MOp] {
     == OP_LOAD_SIB { [mk_mop(MOP_LOAD, i.dst, i.src, i.src2, i.disp, false, 0)] } else if op == OP_STORE_MEM {
     [mk_mop(MOP_STORE, -1, i.dst, i.src, i.disp, false, 0)]
   } else if op == OP_STORE_ZERO_MEM { [mk_mop(MOP_STORE, -1, i.dst, -1, i.disp, false, 1)] } else if op
-    == OP_LEA_MEM { [mk_mop(MOP_SET_REG, i.dst, i.src, -1, i.disp, false, 0)] } else if op == OP_LEA_RIP {
-    [mk_mop(MOP_SET_REG, i.dst, -1, -1, i.disp, false, 1)]
-  } else if op == OP_MOVSD_LOAD { [mk_mop(MOP_LOAD, i.dst, i.src, -1, i.disp, true, 0)] } else if op
-    == OP_MOVSD_STORE { [mk_mop(MOP_STORE, -1, i.dst, i.src, i.disp, true, 0)] } else if op == OP_MOVSD_RIP {
-    [mk_mop(MOP_LOAD, i.dst, -1, -1, i.disp, true, 0)]
-  } else if op == OP_MOVSD_RR { [mk_mop(MOP_SET_REG, i.dst, i.src, -1, 0, true, 0)] } else if op
-    == OP_MOVQ_XMM_GPR
-    || op == OP_CVTSI2SD { [mk_mop(MOP_SET_REG, i.dst, i.src, -1, 0, true, 3)] } else if op == OP_MOVQ_GPR_XMM
-    || op == OP_CVTTSD2SI { [mk_mop(MOP_SET_REG, i.dst, i.src, -1, 0, false, 4)] } else if op >= OP_ADDSD
-    && op <= OP_VPDPBUSD_ZMM {
+    == OP_LEA_MEM { [mk_mop(MOP_SET_REG, i.dst, i.src, -1, i.disp, false, 0)] } else if op == OP_LEA_SIB {
+    [mk_mop(MOP_SET_REG, i.dst, i.src, i.src2, i.disp, false, 0)]
+  } else if op == OP_BMI_ANDN || op == OP_BMI_BZHI {
+    [mk_mop(MOP_SET_REG, i.dst, i.src, i.src2, 0, false, 0), mk_mop(MOP_FLAGS, -1, i.dst, -1, 0, false, 0)]
+  } else if op == OP_BMI_BLSI || op == OP_BMI_BLSR || op == OP_BMI_BLSMSK {
+    [mk_mop(MOP_SET_REG, i.dst, i.src, -1, 0, false, 0), mk_mop(MOP_FLAGS, -1, i.dst, -1, 0, false, 0)]
+  } else if op == OP_BMI_RORX { [mk_mop(MOP_SET_REG, i.dst, i.src, -1, i.imm, false, 0)] } else if op
+    == OP_LEA_RIP { [mk_mop(MOP_SET_REG, i.dst, -1, -1, i.disp, false, 1)] } else if op == OP_MOVSD_LOAD {
+    [mk_mop(MOP_LOAD, i.dst, i.src, -1, i.disp, true, 0)]
+  } else if op == OP_MOVSD_STORE { [mk_mop(MOP_STORE, -1, i.dst, i.src, i.disp, true, 0)] } else if op
+    == OP_MOVSD_RIP { [mk_mop(MOP_LOAD, i.dst, -1, -1, i.disp, true, 0)] } else if op == OP_MOVSD_RR {
+    [mk_mop(MOP_SET_REG, i.dst, i.src, -1, 0, true, 0)]
+  } else if op == OP_MOVQ_XMM_GPR || op == OP_CVTSI2SD {
+    [mk_mop(MOP_SET_REG, i.dst, i.src, -1, 0, true, 3)]
+  } else if op == OP_MOVQ_GPR_XMM || op == OP_CVTTSD2SI {
+    [mk_mop(MOP_SET_REG, i.dst, i.src, -1, 0, false, 4)]
+  } else if op >= OP_ADDSD && op <= OP_VPDPBUSD_ZMM {
     s2 = if op >= OP_VXORPD then i.src2 else -1;
     cf = if op == OP_PSHUFB || op == OP_VPERMB then 1 else 0;
     [mk_mop(MOP_OPAQUE, i.dst, i.src, s2, 0, op != 52 && op != 53 && op != 54, cf)]

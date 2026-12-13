@@ -80,6 +80,8 @@ import lower_ops.{emit_const_f64, emit_const_gpr, emit_epilogue_teardown, lower_
 
 import par_copy.{emit1, emit_par_copy, load_gpr, load_xmm, spill_disp, store_gpr, store_xmm, vreg_loc_id};
 
+import superopt_peephole.{X64SuperoptAna, analyze_x64_superopt, try_lower_x64_superopt};
+
 // --- 1. Relocation Kind Constants & Patchable `UnitImage` Struct ---
 
 /// ELF64 `R_X86_64_64` (`1`): 64-bit absolute symbol address relocation (`movabs`).
@@ -363,7 +365,14 @@ local lower_term_op(st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i: int, cur_blk: 
 }
 
 /// Lowers one single non-terminator instruction (`IR_CONST_*`, ALU, `f64`, memory, call, wipe).
-local lower_one_inst(st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i: int, cur_blk: int) -> LowerSt {
+local lower_one_inst(
+  st: LowerSt,
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  ana: X64SuperoptAna,
+  i: int,
+  cur_blk: int,
+) -> LowerSt {
   op = gi(fn.ops, i, 0);
   if op == IR_PARAM || op == IR_BLOCK_PARAM { st } else if op == IR_CONST_I64 {
     st with { buf = store_gpr(emit_const_gpr(st.buf, REG_RAX, gi(fn.imm, i, 0)), ra, i, REG_RAX) }
@@ -373,7 +382,11 @@ local lower_one_inst(st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i: int, cur_blk:
     u0 = gi(fn.a0, i, 0);
     u1 = gi(fn.a1, i, 0);
     u2 = gi(fn.a2, i, 0);
-    st with { buf = lower_int_op(st.buf, ra, i, op, u0, u1, u2) }
+    nb = match try_lower_x64_superopt(st.buf, fn, ra, ana, i, op, u0, u1, u2) {
+      #noMatch -> lower_int_op(st.buf, ra, i, op, u0, u1, u2),
+      opt_buf -> opt_buf,
+    };
+    st with { buf = nb }
   } else if op >= IR_FADD && op <= IR_FMA {
     u0 = gi(fn.a0, i, 0);
     u1 = gi(fn.a1, i, 0);
@@ -413,6 +426,7 @@ local patch_branch_fixups(code: [int], blk_offs: [int], fix_offs: [int], fix_blk
 /// Populated [UnitImage], or `#invalidIr` if frame size or branch displacement overflows `i32`.
 lower_plan(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> UnitImage | #invalidIr {
   if !fits_i32(ra.sub_rsp) { #invalidIr } else {
+    ana = analyze_x64_superopt(fn);
     st0 = LowerSt(
       buf: emit_prologue(fn, ra),
       rel_offs: [],
@@ -430,7 +444,7 @@ lower_plan(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> UnitImage | #invalidIr 
       b = gi(vblk, i, 0);
       boffs' = if b != cur_blk then si(boffs, b, st.buf.len) else boffs;
       cur_blk' = b;
-      st' = lower_one_inst(st, fn, ra, i, b);
+      st' = lower_one_inst(st, fn, ra, ana, i, b);
     };
     match patch_branch_fixups(pass1.st.buf, pass1.boffs, pass1.st.fix_offs, pass1.st.fix_blks) {
       #invalidIr -> #invalidIr,

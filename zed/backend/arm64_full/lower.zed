@@ -26,6 +26,8 @@ import lower_step.{
 
 import regalloc.{RegAllocResult, arm64_regalloc_cfg};
 
+import superopt_peephole.{analyze_arm64_superopt, try_lower_arm64_superopt};
+
 /// Relocatable, hot-patchable AArch64 compiled image (`code`, `words`, `.rodata`, relocs, stats).
 ///
 /// ## Fields
@@ -172,6 +174,7 @@ local finalize_unit_image(
 /// Finalized, patchable [Arm64UnitImage].
 arm64_compile_cfg_fn(fn: IrFunc) -> Arm64UnitImage = if validate_ir_func(fn) < 0 { err_image() } else {
   ra = arm64_regalloc_cfg(fn);
+  so = analyze_arm64_superopt(fn);
   e: [int] = [];
   body = loop i {
     initial .ws = emit_prologue(e, ra, fn.cryptosafe);
@@ -186,16 +189,10 @@ arm64_compile_cfg_fn(fn: IrFunc) -> Arm64UnitImage = if validate_ir_func(fn) < 0
     };
     op = gi(fn.ops, i, 0);
     if op <= 38 || op == 45 {
-      ws' = lower_val_inst(
-        ws,
-        ra,
-        i,
-        op,
-        gi(fn.a0, i, 0),
-        gi(fn.a1, i, 0),
-        gi(fn.a2, i, 0),
-        gi(fn.imm, i, 0),
-      );
+      (ws_so, matched_so) = try_lower_arm64_superopt(ws, fn, ra, so, i);
+      ws' = if matched_so { ws_so } else {
+        lower_val_inst(ws, ra, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0), gi(fn.imm, i, 0))
+      };
       if op == 21 {
         es' = es with { csels = es.csels + 1 };
       };

@@ -1,0 +1,468 @@
+//! Deterministic `O(V + E)` x86-64 instruction-level superoptimization peephole pass for
+//! `zed/backend/x64_full/` (`Wave O5-A`).
+//!
+//! Wires the Z3/SMT-proved rules in `superopt.zed` directly into CFG lowering (`lower.zed`):
+//! - Baseline x86-64: `LEA` multiply-by-constant (18 constants), 3-operand `LEA` add, immediate ALU/shift
+//!   strength reductions, and algebraic identity folding.
+//! - CPU-tier-gated BMI1/BMI2: `ANDN`, `BLSI`, `BLSR`, `BLSMSK`, `BZHI`, and `RORX`, firing strictly when
+//!   `fn.host_features` enables `FEAT_BMI1` / `FEAT_BMI2` (never emitted on baseline).
+//! - `@cryptosafe` Intel DOIT branchless `min`/`max`/`abs` fusion via `CMP + MOV + CMOVcc`.
+//!
+//! Pure module (`PortCaps = []`). Every emitted byte decodes canonically through `decode.zed` and passes
+//! `mop_verify.zed` (`Meets` + Lemire ISA gating + 1-bit `#secret` DOIT trace).
+
+import bytes_util.{
+  OP_BMI_ANDN,
+  OP_BMI_BLSI,
+  OP_BMI_BLSMSK,
+  OP_BMI_BLSR,
+  OP_BMI_BZHI,
+  OP_BMI_RORX,
+  OP_LEA_SIB,
+  fits_i32,
+  gi,
+};
+
+import decode.{decode_inst};
+
+import encode.{encode_inst};
+
+import inst.{
+  CC_G,
+  CC_L,
+  OP_ADD_RI,
+  OP_AND_RI,
+  OP_NEG_R,
+  OP_SAR_RI,
+  OP_SHL_RI,
+  OP_SHR_RI,
+  OP_SUB_RI,
+  OP_XOR_RI,
+  OP_XOR_RR,
+  REG_R10,
+  REG_R11,
+  REG_RAX,
+  X64Inst,
+  inst_ri,
+  inst_rr,
+  mk_inst,
+  x64_inst_eq,
+};
+
+import ir.{
+  IR_ADD,
+  IR_AND,
+  IR_CMP,
+  IR_CONST_I64,
+  IR_MUL,
+  IR_NEG,
+  IR_OR,
+  IR_SAR,
+  IR_SELECT,
+  IR_SHL,
+  IR_SHR,
+  IR_SUB,
+  IR_XOR,
+  IrFunc,
+  RegAllocPlan,
+};
+
+import par_copy.{emit1, load_gpr, store_gpr};
+
+import superopt.{
+  BMI_ANDN,
+  BMI_BLSI,
+  BMI_BLSMSK,
+  BMI_BLSR,
+  BMI_BZHI,
+  BMI_RORX,
+  x64_lower_add3,
+  x64_lower_bmi_idiom,
+  x64_lower_doit_abs,
+  x64_lower_doit_max,
+  x64_lower_doit_min,
+  x64_lower_mul_const,
+};
+
+/// Single-pass `O(N)` constant-propagation summary over an `IrFunc` for superopt pattern matching.
+///
+/// ## Fields
+/// - [const_ok]: `1` at vreg `i` iff `fn.ops[i] == IR_CONST_I64`, else `0`.
+/// - [const_val]: Materialized 64-bit constant value at vreg `i` (`0` when non-constant).
+struct X64SuperoptAna { const_ok: [int], const_val: [int] }
+
+/// Builds an `O(N)` constant table for [fn] in one linear pass (`RC=1`).
+///
+/// ## Params
+/// - [fn]: Validated Low-ZIR CFG function.
+///
+/// ## Returns
+/// Populated [X64SuperoptAna] indexable in `O(1)` per instruction.
+analyze_x64_superopt(fn: IrFunc) -> X64SuperoptAna {
+  st = loop i {
+    initial .ok: [int] = [];
+    initial .val: [int] = [];
+    while i < fn.ops.len;
+    is_c = gi(fn.ops, i, -1) == IR_CONST_I64;
+    ok' = ok.push(if is_c then 1 else 0);
+    val' = val.push(if is_c then gi(fn.imm, i, 0) else 0);
+  };
+  X64SuperoptAna(const_ok: st.ok, const_val: st.val)
+}
+
+/// Appends byte slice [tail] onto [buf] in `O(tail.len)`.
+local append_bytes(buf: [int], tail: [int]) -> [int] = loop k {
+  initial .out = buf;
+  while k < tail.len;
+  out' = out.push(gi(tail, k, 0));
+}.out;
+
+/// Returns `true` iff SSA vreg [v] is an `IR_CONST_I64`.
+local is_c(ana: X64SuperoptAna, v: int) -> bool = gi(ana.const_ok, v, 0) != 0;
+
+/// Returns the constant value of SSA vreg [v] (requires `is_c(ana, v)`).
+local cv(ana: X64SuperoptAna, v: int) -> int = gi(ana.const_val, v, 0);
+
+/// Returns `k` (`1..=62`) if [c] is an exact positive power of two `2^k`, else `-1`.
+local exact_pow2_shift(c: int) -> int = if c <= 1 || bitAnd(c, c - 1) != 0 { -1 } else {
+  loop k {
+    initial .v = c;
+    initial .sh = 0;
+    while k < 63 && v > 1;
+    v' = shr(v, 1);
+    sh' = sh + 1;
+  }.sh
+};
+
+/// Appends a list of `X64Inst`s onto [buf] via `emit1`.
+local emit_inst_list(buf: [int], insts: [X64Inst]) -> [int] = loop k {
+  initial .b = buf;
+  while k < insts.len;
+  inst = insts[k] else #outOfBounds -> inst_rr(OP_XOR_RR, REG_RAX, REG_RAX);
+  b' = emit1(b, inst);
+}.b;
+
+/// Matches `IR_MUL` with constant operand using Z3-proved `LEA` / shift / algebraic rules.
+local try_mul_superopt(
+  buf: [int],
+  ra: RegAllocPlan,
+  ana: X64SuperoptAna,
+  dst_v: int,
+  u0: int,
+  u1: int,
+) -> [int] | #noMatch {
+  has_c = is_c(ana, u1) || is_c(ana, u0);
+  if !has_c { #noMatch } else {
+    (x, c) = if is_c(ana, u1) then (u0, cv(ana, u1)) else (u1, cv(ana, u0));
+    if c == 0 { store_gpr(emit1(buf, inst_rr(OP_XOR_RR, REG_RAX, REG_RAX)), ra, dst_v, REG_RAX) } else if c
+      == 1 { store_gpr(load_gpr(buf, ra, x, REG_RAX), ra, dst_v, REG_RAX) } else if c == -1 {
+      b1 = emit1(load_gpr(buf, ra, x, REG_RAX), mk_inst(OP_NEG_R, REG_RAX, 0, 0, 0, 0, 0, 0));
+      store_gpr(b1, ra, dst_v, REG_RAX)
+    } else {
+      sh = exact_pow2_shift(c);
+      if sh >= 1 {
+        b1 = emit1(load_gpr(buf, ra, x, REG_RAX), inst_ri(OP_SHL_RI, REG_RAX, sh));
+        store_gpr(b1, ra, dst_v, REG_RAX)
+      } else {
+        match x64_lower_mul_const(REG_RAX, REG_R10, c) {
+          #noMatch -> #noMatch,
+          #invalidInst -> #noMatch,
+          seq -> store_gpr(append_bytes(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
+        }
+      }
+    }
+  }
+}
+
+/// Returns `true` iff vreg [v] computes `x - 1` (`IR_SUB(x, 1)` or `IR_ADD(x, -1)`).
+local is_dec_of(fn: IrFunc, ana: X64SuperoptAna, v: int, x: int) -> bool {
+  op = gi(fn.ops, v, -1);
+  v0 = gi(fn.a0, v, -1);
+  v1 = gi(fn.a1, v, -1);
+  op == IR_SUB && v0 == x && is_c(ana, v1) && cv(ana, v1) == 1
+    || op == IR_ADD
+      && (v0 == x && is_c(ana, v1) && cv(ana, v1) == -1 || v1 == x && is_c(ana, v0) && cv(ana, v0) == -1)
+}
+
+/// Returns the inner source vreg `a` iff [v] computes `~a` (`IR_XOR(a, -1)`), else `-1`.
+local match_bitnot_src(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int = if gi(fn.ops, v, -1) != IR_XOR {
+  -1
+} else {
+  v0 = gi(fn.a0, v, -1);
+  v1 = gi(fn.a1, v, -1);
+  if is_c(ana, v1) && cv(ana, v1) == -1 then v0 else if is_c(ana, v0) && cv(ana, v0) == -1 then v1 else -1
+};
+
+/// Returns the index vreg `n` iff [v] computes `(1 << n) - 1`, else `-1`.
+local match_bzhi_mask_idx(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int {
+  if gi(fn.ops, v, -1) != IR_SUB { -1 } else {
+    s = gi(fn.a0, v, -1);
+    one = gi(fn.a1, v, -1);
+    if !is_c(ana, one) || cv(ana, one) != 1 || gi(fn.ops, s, -1) != IR_SHL { -1 } else {
+      lhs = gi(fn.a0, s, -1);
+      if is_c(ana, lhs) && cv(ana, lhs) == 1 then gi(fn.a1, s, -1) else -1
+    }
+  }
+}
+
+/// Matches BMI1/BMI2 `AND`/`XOR`/`OR` bit-idioms strictly gated by `fn.host_features`.
+local try_bmi_superopt(
+  buf: [int],
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  ana: X64SuperoptAna,
+  dst_v: int,
+  op: int,
+  u0: int,
+  u1: int,
+) -> [int] | #noMatch {
+  hf = fn.host_features;
+  if op == IR_AND {
+    na0 = match_bitnot_src(fn, ana, u0);
+    na1 = match_bitnot_src(fn, ana, u1);
+    if na0 >= 0 || na1 >= 0 {
+      (a, b) = if na0 >= 0 then (na0, u1) else (na1, u0);
+      match x64_lower_bmi_idiom(hf, BMI_ANDN, REG_RAX, REG_R10, REG_R11, 0) {
+        #unsupportedIsa -> #noMatch,
+        #invalidInst -> #noMatch,
+        seq -> {
+          b1 = load_gpr(load_gpr(buf, ra, a, REG_R10), ra, b, REG_R11);
+          store_gpr(append_bytes(b1, seq), ra, dst_v, REG_RAX)
+        },
+      }
+    } else if gi(fn.ops, u1, -1) == IR_NEG && gi(fn.a0, u1, -1) == u0
+      || gi(fn.ops, u0, -1) == IR_NEG && gi(fn.a0, u0, -1) == u1 {
+      x = if gi(fn.ops, u1, -1) == IR_NEG && gi(fn.a0, u1, -1) == u0 then u0 else u1;
+      match x64_lower_bmi_idiom(hf, BMI_BLSI, REG_RAX, REG_R10, 0, 0) {
+        #unsupportedIsa -> #noMatch,
+        #invalidInst -> #noMatch,
+        seq -> store_gpr(append_bytes(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
+      }
+    } else if is_dec_of(fn, ana, u1, u0) || is_dec_of(fn, ana, u0, u1) {
+      x = if is_dec_of(fn, ana, u1, u0) then u0 else u1;
+      match x64_lower_bmi_idiom(hf, BMI_BLSR, REG_RAX, REG_R10, 0, 0) {
+        #unsupportedIsa -> #noMatch,
+        #invalidInst -> #noMatch,
+        seq -> store_gpr(append_bytes(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
+      }
+    } else {
+      n0 = match_bzhi_mask_idx(fn, ana, u1);
+      n1 = match_bzhi_mask_idx(fn, ana, u0);
+      if n0 >= 0 || n1 >= 0 {
+        (x, n) = if n0 >= 0 then (u0, n0) else (u1, n1);
+        match x64_lower_bmi_idiom(hf, BMI_BZHI, REG_RAX, REG_R10, REG_R11, 0) {
+          #unsupportedIsa -> #noMatch,
+          #invalidInst -> #noMatch,
+          seq -> {
+            b1 = load_gpr(load_gpr(buf, ra, x, REG_R10), ra, n, REG_R11);
+            store_gpr(append_bytes(b1, seq), ra, dst_v, REG_RAX)
+          },
+        }
+      } else { #noMatch }
+    }
+  } else if op == IR_XOR && (is_dec_of(fn, ana, u1, u0) || is_dec_of(fn, ana, u0, u1)) {
+    x = if is_dec_of(fn, ana, u1, u0) then u0 else u1;
+    match x64_lower_bmi_idiom(hf, BMI_BLSMSK, REG_RAX, REG_R10, 0, 0) {
+      #unsupportedIsa -> #noMatch,
+      #invalidInst -> #noMatch,
+      seq -> store_gpr(append_bytes(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
+    }
+  } else if op == IR_OR {
+    op0 = gi(fn.ops, u0, -1);
+    op1 = gi(fn.ops, u1, -1);
+    is_r0 = op0 == IR_SHR && op1 == IR_SHL && gi(fn.a0, u0, -1) == gi(fn.a0, u1, -1);
+    is_r1 = op1 == IR_SHR && op0 == IR_SHL && gi(fn.a0, u0, -1) == gi(fn.a0, u1, -1);
+    if !is_r0 && !is_r1 { #noMatch } else {
+      (sr, sl) = if is_r0 then (u0, u1) else (u1, u0);
+      k_v = gi(fn.a1, sr, -1);
+      m_v = gi(fn.a1, sl, -1);
+      if !is_c(ana, k_v) || !is_c(ana, m_v) { #noMatch } else {
+        k = cv(ana, k_v);
+        if k < 1 || k > 63 || cv(ana, m_v) != 64 - k { #noMatch } else {
+          x = gi(fn.a0, sr, -1);
+          match x64_lower_bmi_idiom(hf, BMI_RORX, REG_RAX, REG_R10, 0, k) {
+            #unsupportedIsa -> #noMatch,
+            #invalidInst -> #noMatch,
+            seq -> store_gpr(append_bytes(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
+          }
+        }
+      }
+    }
+  } else { #noMatch }
+}
+
+/// Matches Intel DOIT `@cryptosafe` branchless `min`/`max`/`abs` via `IR_SELECT(IR_CMP(...), ...)`.
+local try_doit_select_superopt(
+  buf: [int],
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  ana: X64SuperoptAna,
+  dst_v: int,
+  u0: int,
+  u1: int,
+  u2: int,
+) -> [int] | #noMatch {
+  if gi(fn.ops, u0, -1) != IR_CMP { #noMatch } else {
+    ca = gi(fn.a0, u0, -1);
+    cb = gi(fn.a1, u0, -1);
+    cc = gi(fn.a2, u0, -1);
+    if cc == CC_L && ca == u1 && cb == u2 {
+      b1 = load_gpr(load_gpr(buf, ra, u1, REG_R10), ra, u2, REG_R11);
+      store_gpr(emit_inst_list(b1, x64_lower_doit_min(REG_RAX, REG_R10, REG_R11)), ra, dst_v, REG_RAX)
+    } else if cc == CC_G && ca == u1 && cb == u2 {
+      b1 = load_gpr(load_gpr(buf, ra, u1, REG_R10), ra, u2, REG_R11);
+      store_gpr(emit_inst_list(b1, x64_lower_doit_max(REG_RAX, REG_R10, REG_R11)), ra, dst_v, REG_RAX)
+    } else if cc == CC_L
+      && ca == u2
+      && is_c(ana, cb)
+      && cv(ana, cb) == 0
+      && gi(fn.ops, u1, -1) == IR_NEG
+      && gi(fn.a0, u1, -1) == u2 {
+      b1 = load_gpr(buf, ra, u2, REG_R10);
+      store_gpr(emit_inst_list(b1, x64_lower_doit_abs(REG_RAX, REG_R10)), ra, dst_v, REG_RAX)
+    } else { #noMatch }
+  }
+}
+
+/// Matches baseline 3-operand `LEA` add, immediate ALU/shift strength reductions, and identity folds.
+local try_alu_imm_superopt(
+  buf: [int],
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  ana: X64SuperoptAna,
+  dst_v: int,
+  op: int,
+  u0: int,
+  u1: int,
+) -> [int] | #noMatch {
+  if op == IR_ADD {
+    has_c = is_c(ana, u1) || is_c(ana, u0);
+    if !has_c { #noMatch } else {
+      (x, d) = if is_c(ana, u1) then (u0, cv(ana, u1)) else (u1, cv(ana, u0));
+      if d == 0 { store_gpr(load_gpr(buf, ra, x, REG_RAX), ra, dst_v, REG_RAX) } else if gi(fn.ops, x, -1)
+        == IR_ADD
+        && fits_i32(d) {
+        a = gi(fn.a0, x, -1);
+        b = gi(fn.a1, x, -1);
+        match x64_lower_add3(REG_RAX, REG_R10, REG_R11, d) {
+          #noMatch -> #noMatch,
+          #invalidInst -> #noMatch,
+          seq -> {
+            b1 = load_gpr(load_gpr(buf, ra, a, REG_R10), ra, b, REG_R11);
+            store_gpr(append_bytes(b1, seq), ra, dst_v, REG_RAX)
+          },
+        }
+      } else if fits_i32(d) {
+        b1 = emit1(load_gpr(buf, ra, x, REG_RAX), inst_ri(OP_ADD_RI, REG_RAX, d));
+        store_gpr(b1, ra, dst_v, REG_RAX)
+      } else { #noMatch }
+    }
+  } else if op == IR_SUB {
+    if u0 == u1 {
+      store_gpr(emit1(buf, inst_rr(OP_XOR_RR, REG_RAX, REG_RAX)), ra, dst_v, REG_RAX)
+    } else if is_c(ana, u1) && cv(ana, u1) == 0 {
+      store_gpr(load_gpr(buf, ra, u0, REG_RAX), ra, dst_v, REG_RAX)
+    } else if is_c(ana, u1) && fits_i32(cv(ana, u1)) {
+      b1 = emit1(load_gpr(buf, ra, u0, REG_RAX), inst_ri(OP_SUB_RI, REG_RAX, cv(ana, u1)));
+      store_gpr(b1, ra, dst_v, REG_RAX)
+    } else { #noMatch }
+  } else if op == IR_AND || op == IR_XOR {
+    if op == IR_XOR && u0 == u1 {
+      store_gpr(emit1(buf, inst_rr(OP_XOR_RR, REG_RAX, REG_RAX)), ra, dst_v, REG_RAX)
+    } else if is_c(ana, u1) || is_c(ana, u0) {
+      (x, c) = if is_c(ana, u1) then (u0, cv(ana, u1)) else (u1, cv(ana, u0));
+      if c == 0 {
+        b1 = if op == IR_AND then emit1(buf, inst_rr(OP_XOR_RR, REG_RAX, REG_RAX)) else load_gpr(
+          buf,
+          ra,
+          x,
+          REG_RAX,
+        );
+        store_gpr(b1, ra, dst_v, REG_RAX)
+      } else if fits_i32(c) {
+        mop = if op == IR_AND then OP_AND_RI else OP_XOR_RI;
+        b1 = emit1(load_gpr(buf, ra, x, REG_RAX), inst_ri(mop, REG_RAX, c));
+        store_gpr(b1, ra, dst_v, REG_RAX)
+      } else { #noMatch }
+    } else { #noMatch }
+  } else if op == IR_OR {
+    if is_c(ana, u1) && cv(ana, u1) == 0 {
+      store_gpr(load_gpr(buf, ra, u0, REG_RAX), ra, dst_v, REG_RAX)
+    } else if is_c(ana, u0) && cv(ana, u0) == 0 {
+      store_gpr(load_gpr(buf, ra, u1, REG_RAX), ra, dst_v, REG_RAX)
+    } else { #noMatch }
+  } else if op == IR_SHL || op == IR_SAR || op == IR_SHR {
+    if is_c(ana, u1) && cv(ana, u1) >= 0 && cv(ana, u1) <= 63 {
+      k = cv(ana, u1);
+      if k == 0 { store_gpr(load_gpr(buf, ra, u0, REG_RAX), ra, dst_v, REG_RAX) } else {
+        mop = if op == IR_SHL then OP_SHL_RI else if op == IR_SAR then OP_SAR_RI else OP_SHR_RI;
+        b1 = emit1(load_gpr(buf, ra, u0, REG_RAX), inst_ri(mop, REG_RAX, k));
+        store_gpr(b1, ra, dst_v, REG_RAX)
+      }
+    } else { #noMatch }
+  } else { #noMatch }
+}
+
+/// Attempts deterministic `O(1)` Z3-proved superopt lowering for one integer Low-ZIR instruction.
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [fn]: Enclosing Low-ZIR CFG function (supplies `host_features` and producer opcodes).
+/// - [ra]: Register allocation plan.
+/// - [ana]: Precomputed `O(N)` constant table from [analyze_x64_superopt].
+/// - [dst_v]: Destination vreg index.
+/// - [op]: Low-ZIR integer opcode.
+/// - [u0]: First source vreg.
+/// - [u1]: Second source vreg.
+/// - [u2]: Third source vreg or condition code.
+///
+/// ## Returns
+/// Superoptimized code buffer, or `#noMatch` to fall back to standard `lower_int_op`.
+try_lower_x64_superopt(
+  buf: [int],
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  ana: X64SuperoptAna,
+  dst_v: int,
+  op: int,
+  u0: int,
+  u1: int,
+  u2: int,
+) -> [int] | #noMatch = if op == IR_MUL { try_mul_superopt(buf, ra, ana, dst_v, u0, u1) } else if op
+  == IR_SELECT { try_doit_select_superopt(buf, fn, ra, ana, dst_v, u0, u1, u2) } else if op == IR_AND
+  || op == IR_XOR
+  || op == IR_OR {
+  match try_bmi_superopt(buf, fn, ra, ana, dst_v, op, u0, u1) {
+    #noMatch -> try_alu_imm_superopt(buf, fn, ra, ana, dst_v, op, u0, u1),
+    out -> out,
+  }
+} else { try_alu_imm_superopt(buf, fn, ra, ana, dst_v, op, u0, u1) };
+
+/// Verifies canonical `decode(encode(inst)) == inst` across all 7 superopt opcodes (`70..=76`).
+///
+/// ## Returns
+/// `7` when every superopt opcode round-trips identically, else `< 7`.
+x64_superopt_roundtrip_check() -> int {
+  samples = [
+    mk_inst(OP_LEA_SIB, REG_RAX, REG_R10, REG_R11, 2, 0, 16, 0),
+    mk_inst(OP_BMI_ANDN, REG_RAX, REG_R10, REG_R11, 0, 0, 0, 0),
+    inst_rr(OP_BMI_BLSI, REG_RAX, REG_R10),
+    inst_rr(OP_BMI_BLSR, REG_RAX, REG_R10),
+    inst_rr(OP_BMI_BLSMSK, REG_RAX, REG_R10),
+    mk_inst(OP_BMI_BZHI, REG_RAX, REG_R10, REG_R11, 0, 0, 0, 0),
+    mk_inst(OP_BMI_RORX, REG_RAX, REG_R10, 0, 0, 0, 0, 13),
+  ];
+  loop k {
+    initial .ok = 0;
+    while k < samples.len;
+    inst = samples[k] else #outOfBounds -> inst_rr(OP_XOR_RR, REG_RAX, REG_RAX);
+    hit = match encode_inst(inst) {
+      #invalidInst -> 0,
+      bs -> match decode_inst(bs, 0) {
+        #decodeError -> 0,
+        d -> if d.next_off == bs.len && x64_inst_eq(d.inst, inst) then 1 else 0,
+      },
+    };
+    ok' = ok + hit;
+  }.ok
+}

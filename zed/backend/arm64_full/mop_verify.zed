@@ -55,13 +55,14 @@ lower_arm_to_mops(inst: ArmInst) -> [MOp] {
     if op == 4 { [mk_mop(3, -1, inst.rn, -1, inst.imm, 0)] } else {
       [mk_mop(0, inst.rd, inst.rn, -1, inst.imm, 0), mk_mop(3, -1, inst.rn, -1, inst.imm, 0)]
     }
-  } else if op is int[5..=6, 11..=20] {
-    [mk_mop(0, inst.rd, inst.rn, inst.rm, 0, op)]
+  } else if op is int[5..=6, 11..=20, 76..=78, 81..=83] {
+    src2 = if op is int[81, 82] then -1 else inst.rm;
+    [mk_mop(0, inst.rd, inst.rn, src2, inst.imm, op)]
   } else if op is int[7..=9] {
     if op == 9 { [mk_mop(3, -1, inst.rn, inst.rm, 0, 0)] } else {
       [mk_mop(0, inst.rd, inst.rn, inst.rm, 0, 0), mk_mop(3, -1, inst.rn, inst.rm, 0, 0)]
     }
-  } else if op == 10 { [mk_mop(0, inst.rd, inst.rm, -1, 0, 0)] } else if op == 21 {
+  } else if op == 10 { [mk_mop(0, inst.rd, inst.rm, -1, 0, 0)] } else if op is int[21, 79, 80] {
     [mk_mop(8, inst.rd, inst.rn, inst.rm, 0, inst.cond)]
   } else if op == 22 { [mk_mop(0, inst.rd, -2, -1, 0, inst.cond)] } else if op >= 23 && op <= 27 {
     src = if op == 24 then inst.rd else -1;

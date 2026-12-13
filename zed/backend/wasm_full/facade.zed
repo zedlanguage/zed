@@ -71,6 +71,8 @@ import wasip2.{
   wrap_core_module_as_component,
 };
 
+import superopt_peephole.{superopt_zir_module, wasm_superopt_simd128_gated};
+
 import wasmgc.{emit_wasmgc_full_demo_module, wasmgc_bench_emit_structs};
 
 /// Encodes `u32` as canonical ULEB128 (`#lebBoundsError` if out of range).
@@ -323,3 +325,11 @@ wf_emit_r8_bulk_mem_ct_demo() -> [int] = emit_r8_bulk_mem_ct_demo();
 
 /// Runs the full self-check across every module in `zed/backend/wasm_full/`.
 wf_all_self_checks() -> int = wasm_full_self_check();
+
+/// Runs the deterministic `$O(N)` Low-ZIR superopt peephole pass on [m].
+wf_superopt_zir_module(m: ZirModule) -> ZirModule = superopt_zir_module(m);
+
+/// Emits a capability-gated SIMD128 module, failing closed with `#wasmSimdRequired` when disabled.
+wf_superopt_simd128_gated(enable_simd128: bool) -> [int] | #wasmSimdRequired = wasm_superopt_simd128_gated(
+  enable_simd128,
+);

@@ -1,0 +1,193 @@
+//! Deterministic `$O(N)` Low-ZIR instruction-level superopt peephole pass for `wasm_full` (`PortCaps = []`).
+//!
+//! Applies Z3-proved WebAssembly superoptimizations directly over validated `ZirFunc` / `ZirModule` streams:
+//! - 7-to-3 instruction rotate fusion (`(x << k) | (x >>u (64-k))` -> `i64.rotl` / `i64.rotr`),
+//! - shift-add / shift-sub strength reduction for `i64.mul` by `c in {0, 1, 2, 3, 5, 7, 9, 15, 17, 31, 33}`,
+//! - 2-to-0 algebraic identity elimination (`+0`, `-0`, `|0`, `^0`, `<<0`, `>>0`, `*1`),
+//! - 2-to-1 `local.set k; local.get k` -> `local.tee k` fusion,
+//! - capability-gated SIMD128 emission (`#wasmSimdRequired` when disabled), while strictly preserving
+//!   `@cryptosafe` constant-time and stack-type invariants.
+
+import leb128.{get_byte};
+
+import lower_ir.{
+  ZIR_I64_ADD,
+  ZIR_I64_CONST,
+  ZIR_I64_MUL,
+  ZIR_I64_OR,
+  ZIR_I64_ROTL,
+  ZIR_I64_ROTR,
+  ZIR_I64_SHL,
+  ZIR_I64_SHR_S,
+  ZIR_I64_SHR_U,
+  ZIR_I64_SUB,
+  ZIR_I64_XOR,
+  ZIR_LOCAL_GET,
+  ZIR_LOCAL_SET,
+  ZIR_LOCAL_TEE,
+  ZirBuilder,
+  ZirFunc,
+  ZirModule,
+  zb_new,
+  zb_op,
+  zb_op1,
+  zb_op2,
+};
+
+import simd128.{emit_simd_f64x2_arith_module};
+
+/// Returns `true` iff `(f.ops[i..i+7])` is a 64-bit rotate idiom on a single local, returning
+/// `(matched, is_rotl, local_idx, rot_k)`.
+local match_zir_rotate(f: ZirFunc, i: int) -> (bool, bool, int, int) = if i + 7 > f.ops.len {
+  (false, false, 0, 0)
+} else {
+  o0 = get_byte(f.ops, i, -1);
+  o1 = get_byte(f.ops, i + 1, -1);
+  o2 = get_byte(f.ops, i + 2, -1);
+  o3 = get_byte(f.ops, i + 3, -1);
+  o4 = get_byte(f.ops, i + 4, -1);
+  o5 = get_byte(f.ops, i + 5, -1);
+  o6 = get_byte(f.ops, i + 6, -1);
+  x0 = get_byte(f.arg0, i, -1);
+  k0 = get_byte(f.arg0, i + 1, 0);
+  x1 = get_byte(f.arg0, i + 3, -2);
+  k1 = get_byte(f.arg0, i + 4, 0);
+  same_loc = o0 == ZIR_LOCAL_GET && o3 == ZIR_LOCAL_GET && x0 == x1 && x0 >= 0;
+  consts_ok = o1 == ZIR_I64_CONST && o4 == ZIR_I64_CONST && k0 >= 1 && k0 <= 63 && k0 + k1 == 64;
+  if same_loc && consts_ok && o6 == ZIR_I64_OR {
+    if o2 == ZIR_I64_SHL && o5 == ZIR_I64_SHR_U { (true, true, x0, k0) } else if o2 == ZIR_I64_SHR_U
+      && o5 == ZIR_I64_SHL { (true, false, x0, k0) } else { (false, false, 0, 0) }
+  } else { (false, false, 0, 0) }
+};
+
+/// Appends Z3-proved shift-add / shift-sub `local_x * c` onto [b] for
+/// `c in {0, 1, 2, 3, 5, 7, 9, 15, 17, 31, 33}`.
+local emit_mul_const_peephole(b: ZirBuilder, local_x: int, c: int) -> (ZirBuilder, bool) = if c == 0 {
+  (zb_op1(b, ZIR_I64_CONST, 0), true)
+} else if c == 1 { (zb_op1(b, ZIR_LOCAL_GET, local_x), true) } else if c == 2 {
+  (zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, 1), ZIR_I64_SHL), true)
+} else if c == 3 || c == 5 || c == 9 || c == 17 || c == 33 {
+  k = if c == 3 then 1 else if c == 5 then 2 else if c == 9 then 3 else if c == 17 then 4 else 5;
+  b0 = zb_op1(b, ZIR_LOCAL_GET, local_x);
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, k), ZIR_I64_SHL);
+  (zb_op(b1, ZIR_I64_ADD), true)
+} else if c == 7 || c == 15 || c == 31 {
+  k = if c == 7 then 3 else if c == 15 then 4 else 5;
+  b0 = zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, k), ZIR_I64_SHL);
+  (zb_op(zb_op1(b0, ZIR_LOCAL_GET, local_x), ZIR_I64_SUB), true)
+} else { (b, false) };
+
+/// Returns `true` iff `(f.ops[i..i+2])` is a redundant `i64` algebraic identity (`+0`, `-0`, `|0`, `^0`,
+/// `<<0`, `>>s0`, `>>u0`, `*1`).
+local is_noop_const_alu(op0: int, a0: int, op1: int) -> bool = op0 == ZIR_I64_CONST
+  && (a0 == 0
+    && (op1 == ZIR_I64_ADD
+      || op1 == ZIR_I64_SUB
+      || op1 == ZIR_I64_OR
+      || op1 == ZIR_I64_XOR
+      || op1 == ZIR_I64_SHL
+      || op1 == ZIR_I64_SHR_S
+      || op1 == ZIR_I64_SHR_U)
+    || a0 == 1 && op1 == ZIR_I64_MUL);
+
+/// Runs the deterministic `$O(N)` superopt peephole pass on one validated [ZirFunc].
+///
+/// ## Params
+/// - [f]: Validated input Low-ZIR function.
+///
+/// ## Returns
+/// Semantically identical, `@cryptosafe`-preserving superoptimized [ZirFunc].
+superopt_zir_func(f: ZirFunc) -> ZirFunc {
+  n = f.ops.len;
+  st = loop {
+    initial i = 0;
+    initial .b = zb_new();
+    while i < n;
+    (rot_ok, is_rotl, rloc, rk) = match_zir_rotate(f, i);
+    if rot_ok {
+      rop = if is_rotl then ZIR_I64_ROTL else ZIR_I64_ROTR;
+      b' = zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, rloc), ZIR_I64_CONST, rk), rop);
+      i' = i + 7;
+    } else {
+      o0 = get_byte(f.ops, i, -1);
+      a0 = get_byte(f.arg0, i, 0);
+      b0 = get_byte(f.arg1, i, 0);
+      o1 = if i + 1 < n then get_byte(f.ops, i + 1, -1) else -1;
+      a1 = if i + 1 < n then get_byte(f.arg0, i + 1, 0) else 0;
+      o2 = if i + 2 < n then get_byte(f.ops, i + 2, -1) else -1;
+      if i + 3 <= n && o0 == ZIR_LOCAL_GET && o1 == ZIR_I64_CONST && o2 == ZIR_I64_MUL {
+        (nb, mok) = emit_mul_const_peephole(b, a0, a1);
+        if mok {
+          b' = nb;
+          i' = i + 3;
+        } else {
+          b' = zb_op2(b, o0, a0, b0);
+          i' = i + 1;
+        };
+      } else if i + 2 <= n && is_noop_const_alu(o0, a0, o1) {
+        i' = i + 2;
+      } else if i + 2 <= n && o0 == ZIR_LOCAL_SET && o1 == ZIR_LOCAL_GET && a0 == a1 {
+        b' = zb_op1(b, ZIR_LOCAL_TEE, a0);
+        i' = i + 2;
+      } else {
+        b' = zb_op2(b, o0, a0, b0);
+        i' = i + 1;
+      };
+    };
+  };
+  ZirFunc(
+    export_name: f.export_name,
+    param_types: f.param_types,
+    ret_type: f.ret_type,
+    local_types: f.local_types,
+    ops: st.b.ops,
+    arg0: st.b.arg0,
+    arg1: st.b.arg1,
+  )
+}
+
+/// Runs the deterministic `$O(N)` superopt peephole pass over every function in [m].
+///
+/// ## Params
+/// - [m]: Validated Low-ZIR module.
+///
+/// ## Returns
+/// Superoptimized [ZirModule] with identical exports, memory, WasmGC, and `@cryptosafe` metadata.
+superopt_zir_module(m: ZirModule) -> ZirModule {
+  nf = m.funcs.len;
+  opt_funcs = loop i {
+    initial .out: [ZirFunc] = [];
+    while i < nf;
+    f = m.funcs[i]
+      else #outOfBounds -> ZirFunc(
+        export_name: "",
+        param_types: [],
+        ret_type: 64,
+        local_types: [],
+        ops: [],
+        arg0: [],
+        arg1: [],
+      );
+    out' = out.push(superopt_zir_func(f));
+  }.out;
+  ZirModule(
+    funcs: opt_funcs,
+    use_gc: m.use_gc,
+    mem_pages: m.mem_pages,
+    data_bytes: m.data_bytes,
+    br_tables: m.br_tables,
+    is_cryptosafe: m.is_cryptosafe,
+  )
+}
+
+/// Capability-gated SIMD128 superopt module emitter: fails closed with `#wasmSimdRequired` when
+/// [enable_simd128] is `false`.
+///
+/// ## Params
+/// - [enable_simd128]: `true` when target Wasm engine enables SIMD128 (`0xFD` prefix).
+///
+/// ## Returns
+/// Validated SIMD128 Wasm binary bytes, or `#wasmSimdRequired` when gated off.
+wasm_superopt_simd128_gated(enable_simd128: bool) -> [int] | #wasmSimdRequired = if !enable_simd128 {
+  #wasmSimdRequired
+} else { emit_simd_f64x2_arith_module() };

@@ -62,30 +62,56 @@ local dec_dp_imm(w: int) -> ArmInst {
       op = if opc == 0 then 25 else if opc == 2 then 23 else 24;
       mk_inst(op, ubits(w, 0, 5), 0, 0, 0, ubits(w, 5, 16), 0, ubits(w, 21, 2) * 16)
     }
+  } else if op0 == 6 && ubits(w, 31, 1) == 1 && ubits(w, 23, 6) == 38 && ubits(w, 22, 1) == 1 {
+    opc = ubits(w, 29, 2);
+    immr = ubits(w, 16, 6);
+    imms = ubits(w, 10, 6);
+    rn = ubits(w, 5, 5);
+    rd = ubits(w, 0, 5);
+    if (opc == 0 || opc == 2) && imms >= immr && rn <= 30 && rd <= 30 {
+      mk_inst(if opc == 2 then 81 else 82, rd, rn, 0, 0, immr, 0, imms - immr + 1)
+    } else { invalid_inst() }
+  } else if op0 == 7
+    && ubits(w, 31, 1) == 1
+    && ubits(w, 29, 2) == 0
+    && ubits(w, 23, 6) == 39
+    && ubits(w, 22, 1) == 1
+    && ubits(w, 21, 1) == 0 {
+    rm = ubits(w, 16, 5);
+    imms = ubits(w, 10, 6);
+    rn = ubits(w, 5, 5);
+    rd = ubits(w, 0, 5);
+    if rd <= 30 && rn <= 30 && rm <= 30 { mk_inst(83, rd, rn, rm, 0, 0, 0, imms) } else { invalid_inst() }
   } else { invalid_inst() }
 }
 
 /// Decodes 64-bit register ALU, logical, `MUL`/`MADD`, `SDIV`/`UDIV`, shifts, `CSEL`/`CSET`,
 /// `CLZ`/`RBIT`/`REV`.
 local dec_dp_reg(w: int) -> ArmInst {
-  if ubits(w, 31, 1) != 1 { invalid_inst() } else if ubits(w, 24, 5) == 11
-    && ubits(w, 21, 3) == 0
-    && ubits(w, 10, 6) == 0 {
+  if ubits(w, 31, 1) != 1 { invalid_inst() } else if ubits(w, 24, 5) == 11 && ubits(w, 21, 3) == 0 {
     is_sub = ubits(w, 30, 1);
     set_f = ubits(w, 29, 1);
     rm = ubits(w, 16, 5);
+    sh = ubits(w, 10, 6);
     rn = ubits(w, 5, 5);
     rd = ubits(w, 0, 5);
     op = if is_sub == 0 && set_f == 0 then 5 else if is_sub == 1
       && set_f == 0
       && rn == 31 then 10 else if is_sub == 1 && set_f == 0 then 6 else if is_sub == 0
       && set_f == 1 then 7 else if rd == 31 then 9 else 8;
-    mk_inst(op, rd, rn, rm, 0, 0, 0, 0)
-  } else if ubits(w, 24, 5) == 10 && ubits(w, 21, 3) == 0 && ubits(w, 10, 6) == 0 {
+    if sh != 0 && op != 5 && op != 6 { invalid_inst() } else { mk_inst(op, rd, rn, rm, 0, 0, 0, sh) }
+  } else if ubits(w, 24, 5) == 10 && ubits(w, 22, 2) == 0 {
     opc = ubits(w, 29, 2);
-    if opc > 2 { invalid_inst() } else {
-      mk_inst(15 + opc, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
-    }
+    n_inv = ubits(w, 21, 1);
+    sh = ubits(w, 10, 6);
+    rd = ubits(w, 0, 5);
+    rn = ubits(w, 5, 5);
+    rm = ubits(w, 16, 5);
+    if opc > 2 { invalid_inst() } else if n_inv == 0 && sh == 0 {
+      mk_inst(15 + opc, rd, rn, rm, 0, 0, 0, 0)
+    } else if n_inv == 1 && rd <= 30 && rn <= 30 && rm <= 30 {
+      mk_inst(76 + opc, rd, rn, rm, 0, 0, 0, sh)
+    } else { invalid_inst() }
   } else if ubits(w, 21, 10) == 216 && ubits(w, 15, 1) == 0 {
     // `MUL`/`MADD`: bits `[30:21] == 00_11011_000 == 216`, `o0=0`
     ra = ubits(w, 10, 5);
@@ -104,17 +130,25 @@ local dec_dp_reg(w: int) -> ArmInst {
     opc6 = ubits(w, 10, 6);
     op = if opc6 == 4 then 56 else if opc6 == 0 then 57 else if opc6 == 3 then 58 else op_invalid();
     if op < 0 { invalid_inst() } else { mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, 0, 0, 0) }
-  } else if ubits(w, 21, 10) == 212 {
-    // Conditional select (`CSEL` / `CSET`)
+  } else if ubits(w, 21, 9) == 212 && ubits(w, 29, 1) == 0 {
+    // Conditional select (`CSEL` / `CSET` / `CSNEG` / `CSINC`)
+    op_b = ubits(w, 30, 1);
     o2 = ubits(w, 10, 2);
     cond = ubits(w, 12, 4);
     rm = ubits(w, 16, 5);
     rn = ubits(w, 5, 5);
     rd = ubits(w, 0, 5);
-    if o2 == 0 && cond <= 14 { mk_inst(21, rd, rn, rm, 0, 0, cond, 0) } else if o2 == 1
+    if op_b == 0 && o2 == 0 && cond <= 14 { mk_inst(21, rd, rn, rm, 0, 0, cond, 0) } else if op_b == 0
+      && o2 == 1
       && rn == 31
       && rm == 31
-      && cond <= 13 { mk_inst(22, rd, 0, 0, 0, 0, bitXor(cond, 1), 0) } else { invalid_inst() }
+      && cond <= 13 { mk_inst(22, rd, 0, 0, 0, 0, bitXor(cond, 1), 0) } else if o2 == 1
+      && rd <= 30
+      && rn <= 30
+      && rm <= 30
+      && cond <= 14 { mk_inst(if op_b == 1 then 79 else 80, rd, rn, rm, 0, 0, cond, 0) } else {
+      invalid_inst()
+    }
   } else { invalid_inst() }
 }
 

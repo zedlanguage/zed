@@ -4,9 +4,9 @@
 //! from operand widths and register indices — zero hardcoded per-opcode REX tables. Delegates SSE2/VEX/EVEX
 //! encoding to `encode_simd.zed`. Pure module (`PortCaps = []`).
 
-import bytes_util.{fits_i32, fits_i8, fits_u32, push_u32, push_u64};
+import bytes_util.{OP_BMI_ANDN, OP_BMI_RORX, OP_LEA_SIB, fits_i32, fits_i8, fits_u32, push_u32, push_u64};
 
-import encode_simd.{calc_modrm_rr, emit_modrm_mem, enc_simd_ext, enc_sse2, push_opt_rex, reg_ok};
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, enc_bmi_ext, enc_simd_ext, enc_sse2, push_opt_rex, reg_ok};
 
 import inst.{
   OP_ADDSD,
@@ -205,7 +205,7 @@ local enc_mem_ops(buf: [int], i: X64Inst) -> [int] | #invalidInst {
       push_opt_rex(buf, 1, i.dst, 0, 0, true).push(141).push(bitAnd(i.dst, 7) * 8 + 5),
       i.disp,
     )
-  } else if op == OP_LOAD_SIB {
+  } else if op == OP_LOAD_SIB || op == OP_LEA_SIB {
     bad = !reg_ok(i.dst)
       || !reg_ok(i.src)
       || !reg_ok(i.src2)
@@ -214,7 +214,7 @@ local enc_mem_ops(buf: [int], i: X64Inst) -> [int] | #invalidInst {
       || i.scale > 3
       || !fits_i32(i.disp);
     if bad then #invalidInst else emit_modrm_sib(
-      push_opt_rex(buf, 1, i.dst, i.src2, i.src, true).push(139),
+      push_opt_rex(buf, 1, i.dst, i.src2, i.src, true).push(if op == OP_LOAD_SIB then 139 else 141),
       i.dst,
       i.src,
       i.src2,
@@ -262,6 +262,8 @@ encode_inst_into(buf: [int], inst: X64Inst) -> [int] | #invalidInst {
   } else if op >= OP_ADDSD && op <= OP_XORPD { enc_sse2(buf, inst) } else if op >= OP_POPCNT
     && op <= OP_VPDPBUSD_ZMM { enc_simd_ext(buf, inst) } else if op >= OP_JMP_REL32 && op <= OP_NOP {
     enc_ctrl_ops(buf, inst)
+  } else if op == OP_LEA_SIB { enc_mem_ops(buf, inst) } else if op >= OP_BMI_ANDN && op <= OP_BMI_RORX {
+    enc_bmi_ext(buf, inst)
   } else { #invalidInst }
 }
 

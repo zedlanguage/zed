@@ -5,7 +5,7 @@
 //! `rbp_set` guard), `R4-B2` (`MOP_FLAGS` frame-pointer aliasing ban), and `R4-B3` (positive `sub/add rsp`
 //! immediates and CFG branch-target stack-balance consistency).
 
-import bytes_util.{gi};
+import bytes_util.{OP_LEA_SIB, gi};
 
 import decode.{decode_inst};
 
@@ -165,6 +165,8 @@ ct_inst_ok(
     && (inst.op != OP_CALL_REL32 || fl.is_rel_call)
     && (inst.op != OP_LEA_RIP || fl.is_rel_lea)
     && (inst.op != OP_LEA_MEM || inst.src != REG_RBP && inst.src != REG_RSP)
+    && (inst.op != OP_LEA_SIB
+      || inst.src != REG_RBP && inst.src != REG_RSP && inst.src2 != REG_RBP && inst.src2 != REG_RSP)
     && (!fl.is_rel_jmp || dirty_count == 0)
     && (!in_epilogue
       || inst.op == OP_POP_R

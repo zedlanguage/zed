@@ -19,7 +19,8 @@ meets_writes_gpr_rd(op: int) -> bool = op <= 3
   || op == 49
   || op == 51
   || op >= 56 && op <= 58
-  || op == 61;
+  || op == 61
+  || op >= 76 && op <= 83;
 
 meets_is_prologue_op(inst: ArmInst, sp_d: int, fp_s: int, fp_set: int) -> bool {
   op = inst.op;
@@ -99,9 +100,9 @@ local meets_check_alu_ctrl(
   } else if op is int[2..=4] {
     bad = inst.rn is int[29..=31] || inst.rd is int[29..=30];
     (if bad then 3 else 0, fp_set)
-  } else if op is int[5..=21, 56..=58] {
+  } else if op is int[5..=21, 56..=58, 76..=83] {
     bad = inst.rn is int[29..=30]
-      || op <= 21 && inst.rm is int[29..=30]
+      || (op <= 21 || op is int[76..=80, 83]) && inst.rm is int[29..=30]
       || op == 12 && inst.ra is int[29..=30]
       || meets_writes_gpr_rd(op) && inst.rd is int[29..=30];
     (if bad then 3 else 0, fp_set)

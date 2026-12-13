@@ -235,3 +235,26 @@ align_pad(len: int, align: int) -> int {
   rem = bitAnd(len, align - 1);
   if rem == 0 then 0 else align - rem
 }
+
+// --- Superopt Extended Opcode Tags (`70..=76`) ---
+
+/// `lea r64, [base + index*(1<<scale) + disp]` (baseline).
+OP_LEA_SIB = 70;
+
+/// `andn r64, r64, r64` (BMI1).
+OP_BMI_ANDN = 71;
+
+/// `blsi r64, r64` (BMI1).
+OP_BMI_BLSI = 72;
+
+/// `blsr r64, r64` (BMI1).
+OP_BMI_BLSR = 73;
+
+/// `blsmsk r64, r64` (BMI1).
+OP_BMI_BLSMSK = 74;
+
+/// `bzhi r64, r64, r64` (BMI2).
+OP_BMI_BZHI = 75;
+
+/// `rorx r64, r64, imm8` (BMI2).
+OP_BMI_RORX = 76;

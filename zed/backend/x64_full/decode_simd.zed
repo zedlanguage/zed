@@ -3,7 +3,18 @@
 //!
 //! Pure module (`PortCaps = []`). Shared with `decode.zed` to keep each module under 500 LOC.
 
-import bytes_util.{fits_i8, gi, read_i32_le, sign_extend_8};
+import bytes_util.{
+  OP_BMI_ANDN,
+  OP_BMI_BLSI,
+  OP_BMI_BLSMSK,
+  OP_BMI_BLSR,
+  OP_BMI_BZHI,
+  OP_BMI_RORX,
+  fits_i8,
+  gi,
+  read_i32_le,
+  sign_extend_8,
+};
 
 import inst.{
   OP_ADDSD,
@@ -232,13 +243,27 @@ dec_vex3(buf: [int], off: int) -> DecodeResult | #decodeError {
     vvvv = 15 - bitAnd(shr(p2, 3), 15);
     l = bitAnd(shr(p2, 2), 1);
     pp = bitAnd(p2, 3);
-    if x != 0 || l != 0 || pp != 1 || shr(m, 6) != 3 { #decodeError } else {
-      dst = bitAnd(shr(m, 3), 7) + r * 8;
-      src2 = bitAnd(m, 7) + b * 8;
-      if opc == 87 && map == 1 && w == 0 && b == 1 {
-        DecodeResult(inst: mk_inst(OP_VXORPD, dst, vvvv, src2, 0, 0, 0, 0), next_off: off + 5)
-      } else if opc == 169 && map == 2 && w == 1 {
-        DecodeResult(inst: mk_inst(OP_VFMADD213SD, dst, vvvv, src2, 0, 0, 0, 0), next_off: off + 5)
+    if x != 0 || l != 0 || shr(m, 6) != 3 { #decodeError } else {
+      reg_f = bitAnd(shr(m, 3), 7);
+      dst = reg_f + r * 8;
+      rm_reg = bitAnd(m, 7) + b * 8;
+      if pp == 1 && opc == 87 && map == 1 && w == 0 && b == 1 {
+        DecodeResult(inst: mk_inst(OP_VXORPD, dst, vvvv, rm_reg, 0, 0, 0, 0), next_off: off + 5)
+      } else if pp == 1 && opc == 169 && map == 2 && w == 1 {
+        DecodeResult(inst: mk_inst(OP_VFMADD213SD, dst, vvvv, rm_reg, 0, 0, 0, 0), next_off: off + 5)
+      } else if pp == 0 && map == 2 && w == 1 && opc == 242 {
+        DecodeResult(inst: mk_inst(OP_BMI_ANDN, dst, vvvv, rm_reg, 0, 0, 0, 0), next_off: off + 5)
+      } else if pp == 0 && map == 2 && w == 1 && opc == 243 && r == 0 && reg_f >= 1 && reg_f <= 3 {
+        bop = if reg_f == 3 then OP_BMI_BLSI else if reg_f == 1 then OP_BMI_BLSR else OP_BMI_BLSMSK;
+        DecodeResult(inst: inst_rr(bop, vvvv, rm_reg), next_off: off + 5)
+      } else if pp == 0 && map == 2 && w == 1 && opc == 245 {
+        DecodeResult(inst: mk_inst(OP_BMI_BZHI, dst, rm_reg, vvvv, 0, 0, 0, 0), next_off: off + 5)
+      } else if pp == 3 && map == 3 && w == 1 && opc == 240 && vvvv == 0 {
+        ib = byte_at(buf, off + 5) else #decodeError -> -1;
+        if ib < 0 || ib > 63 then #decodeError else DecodeResult(
+          inst: mk_inst(OP_BMI_RORX, dst, rm_reg, 0, 0, 0, 0, ib),
+          next_off: off + 6,
+        )
       } else { #decodeError }
     }
   }
