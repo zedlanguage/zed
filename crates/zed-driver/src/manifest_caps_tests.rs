@@ -265,3 +265,29 @@ fn build_mock_port_host_and_spec_lines_cover_all_ok_and_error_paths() {
     assert!(apply_mock_spec_line(mk(), "proc:/bin/echo=not_an_int|out|err").is_err());
     assert!(apply_mock_spec_line(mk(), "unknown_key=val").is_err());
 }
+
+#[test]
+fn audit_foreign_native_library_covers_manifest_waiver_and_missing_path() {
+    use super::audit_foreign_native_library;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "zed_ffi_ctor_cov_{}_{}.bin",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Non-native bytes pass cleanly with no constructors; also exercise manifest Some + missing path Err.
+    fs::write(&tmp_path, b"ZED_NON_NATIVE_STUB").expect("write stub");
+    let mut manifest = PackageManifest::default();
+    manifest.options.push("waive_ffi_ctors=libfoo".to_owned());
+    let rep =
+        audit_foreign_native_library(&tmp_path, false, Some(&manifest)).expect("stub passes audit");
+    assert!(rep.findings.is_empty());
+    let _ = fs::remove_file(&tmp_path);
+
+    let err = audit_foreign_native_library(
+        Path::new("/nonexistent_zed_ffi_ctor_audit_path.so"),
+        false,
+        None,
+    );
+    assert!(err.is_err());
+}
