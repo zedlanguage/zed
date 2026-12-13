@@ -108,6 +108,16 @@ pub(super) fn run_subdag_pass(
     Ok(Some(spliced))
 }
 
+fn skip_or_egraph_err(
+    err: ZirBridgeError,
+) -> Result<Option<(EGraphCertEntry, ExtractedDag)>, DriverError> {
+    if is_skippable_egraph_err(&err) {
+        Ok(None)
+    } else {
+        Err(egraph_err(&err))
+    }
+}
+
 fn converge_one_subdag(
     module: &ZirModule,
     fid: FuncId,
@@ -121,15 +131,10 @@ fn converge_one_subdag(
         .map_err(egraph_err_val)?;
     let root = match lower_pure_subdag_to_egraph(module, sd, &mut eg, is_cryptosafe) {
         Ok(r) => r,
-        Err(err) if is_skippable_egraph_err(&err) => return Ok(None),
-        Err(err) => return Err(egraph_err(&err)),
+        Err(err) => return skip_or_egraph_err(err),
     };
     if let Err(err) = eg.rebuild() {
-        let bridge = ZirBridgeError::EGraph(err);
-        if is_skippable_egraph_err(&bridge) {
-            return Ok(None);
-        }
-        return Err(egraph_err(&bridge));
+        return skip_or_egraph_err(ZirBridgeError::EGraph(err));
     }
 
     let result_is_float = matches!(sd.root_type, ZirType::F64 | ZirType::F32);
@@ -253,6 +258,23 @@ mod tests {
         let mut tiny_cfg = cfg;
         tiny_cfg.converge.limits.max_nodes = 1;
         assert!(run_subdag_pass(&m, &[(fid, false)], &tiny_cfg, &it, &mut acc)?.is_none());
+        assert!(skip_or_egraph_err(ZirBridgeError::Reconstruct { detail: "boom" }).is_err());
+        // Cover F64 sub-DAG lowering + extraction path (`result_is_float == true`)
+        let ff = EdgeFact::typed(ZirType::F64);
+        let mut bf = ModuleBuilder::new();
+        let (fidf, rf, psf) = bf.begin_function(
+            it.intern("f64_sub"),
+            &[ParamSpec::new(ff.clone())],
+            true,
+            sp,
+        )?;
+        bf.set_entry(fidf);
+        let (_, fone) = bf.emit_const(rf, ConstVal::F64(1.0f64.to_bits()), ff.clone(), sp)?;
+        let (_, fm1) = bf.emit_prim(rf, PrimOp::Mul, &[psf[0], fone], ff.clone(), sp)?;
+        let (_, fm2) = bf.emit_prim(rf, PrimOp::Mul, &[fm1, fone], ff, sp)?;
+        bf.set_region_results(rf, &[fm2])?;
+        let mf = bf.finish();
+        let _ = run_subdag_pass(&mf, &[(fidf, false)], &cfg, &it, &mut acc)?;
         Ok(())
     }
 }

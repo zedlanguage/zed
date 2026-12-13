@@ -35,11 +35,7 @@ fn analyze_subdag_ac_trees(
     let mut ac_defs: FastHashMap<ValueId, (EAcOp, [ValueId; 2])> = FastHashMap::default();
     let mut same_op_uses: FastHashMap<ValueId, u32> = FastHashMap::default();
     for &nid in &subdag.node_ids {
-        let Some(node) = module.nodes.get(nid) else {
-            return Err(ZirBridgeError::UnsupportedNode {
-                detail: "missing node",
-            });
-        };
+        let node = &module.nodes[nid];
         let out_vid = module.node_outputs(nid).unwrap_or(&[])[0];
         let out_ty = checked_scalar_ty(module, out_vid)?;
         val_tys.insert(out_vid, out_ty);
@@ -94,11 +90,7 @@ pub fn lower_pure_subdag_to_egraph(
     };
 
     for &nid in &subdag.node_ids {
-        let Some(node) = module.nodes.get(nid) else {
-            return Err(ZirBridgeError::UnsupportedNode {
-                detail: "missing node",
-            });
-        };
+        let node = &module.nodes[nid];
         let out_vid = module.node_outputs(nid).unwrap_or(&[])[0];
         let out_ty = val_tys[&out_vid];
         if let Some(&(op, _)) = ac_defs.get(&out_vid) {
@@ -177,29 +169,25 @@ pub fn splice_extracted_subdags_into_module(
     }
 
     for (rid, mut repl_map) in by_region {
-        let Some(reg) = working.regions.get_mut(rid) else {
-            continue;
-        };
-        let old_nodes = std::mem::take(&mut reg.nodes);
-        let mut rebuilt = Vec::with_capacity(old_nodes.len());
-        for nid in old_nodes {
-            if let Some(new_nodes) = repl_map.remove(&nid) {
-                rebuilt.extend(new_nodes);
-            } else {
-                rebuilt.push(nid);
+        if let Some(reg) = working.regions.get_mut(rid) {
+            let old_nodes = std::mem::take(&mut reg.nodes);
+            let mut rebuilt = Vec::with_capacity(old_nodes.len());
+            for nid in old_nodes {
+                if let Some(new_nodes) = repl_map.remove(&nid) {
+                    rebuilt.extend(new_nodes);
+                } else {
+                    rebuilt.push(nid);
+                }
             }
+            reg.nodes = rebuilt;
         }
-        reg.nodes = rebuilt;
     }
 
     let mut batch = RewriteBatch::new(&working, subst_pairs.len().max(1));
     for (old_v, new_v) in subst_pairs {
         batch.substitute(old_v, new_v);
     }
-    match compact_module(&mut working, &mut batch) {
-        Ok(m) => Ok(m),
-        Err(_) => Err(ZirBridgeError::Reconstruct {
-            detail: "compaction failed after sub-DAG e-graph splice",
-        }),
-    }
+    compact_module(&mut working, &mut batch).map_err(|_| ZirBridgeError::Reconstruct {
+        detail: "compaction failed after sub-DAG e-graph splice",
+    })
 }
