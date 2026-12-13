@@ -269,7 +269,7 @@ fn strides_covers_shl_mul_commuted_and_non_unit_rejection() {
         .expect("ag");
     b.set_region_results(ib, &[cf, i_next]).expect("ibr");
     let (in_nid, _) = b
-        .emit_theta(ob, ib, &[c1], &[int_f.clone()], sp)
+        .emit_theta(ob, ib, &[c1], std::slice::from_ref(&int_f), sp)
         .expect("it");
     let (_, o_next) = b
         .emit_prim(ob, PrimOp::Add, &[ops[0], c1], int_f.clone(), sp)

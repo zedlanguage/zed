@@ -301,7 +301,14 @@ fn builder_of_and_ml_view_cover_direct_apply_const_acc_and_forwarded_gamma() {
         .expect("g1");
     b.set_region_results(g1, &[g1p[0]]).expect("g1r");
     let (_, g_outs) = b
-        .emit_gamma(r_mk, ct, &[th_outs[0]], &[g0, g1], &[arr_f.clone()], sp)
+        .emit_gamma(
+            r_mk,
+            ct,
+            &[th_outs[0]],
+            &[g0, g1],
+            std::slice::from_ref(&arr_f),
+            sp,
+        )
         .expect("gam");
     b.set_region_results(r_mk, &[g_outs[0]]).expect("mkr");
 
