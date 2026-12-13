@@ -84,7 +84,7 @@ local apply_unary(op: UnaryOp, v: EvalVal) -> EvalVal | #err(Utf8String) = match
   #not -> match v { #bool(b) -> #bool(!b), _ -> #err("unary `!` expects bool") },
 };
 
-/// Applies binary operator [op] to [lhs] and [rhs] with fail-closed division-by-zero checks.
+/// Applies binary operator [op] to [lhs] and [rhs] with fail-closed division/modulus checks.
 local apply_binary(op: BinOp, lhs: EvalVal, rhs: EvalVal) -> EvalVal | #err(Utf8String) = match op {
   #eq -> #bool(val_eq(lhs, rhs)),
   #ne -> #bool(!val_eq(lhs, rhs)),
@@ -97,7 +97,9 @@ local apply_binary(op: BinOp, lhs: EvalVal, rhs: EvalVal) -> EvalVal | #err(Utf8
       #mul -> #int(a * b),
       #div -> if b == 0 then #err("division by zero") else #int(a div b),
       #intDiv -> if b == 0 then #err("division by zero") else #int(a div b),
-      #mod -> if b == 0 then #err("modulo by zero") else #int(a mod b else #divByZero -> 0),
+      #mod -> if b == 0 then #err("modulo by zero") else if b < 0 then #err(
+        "modulus must be strictly positive",
+      ) else #int(a mod b),
       #lt -> #bool(a < b),
       #le -> #bool(a <= b),
       #gt -> #bool(a > b),
@@ -106,6 +108,23 @@ local apply_binary(op: BinOp, lhs: EvalVal, rhs: EvalVal) -> EvalVal | #err(Utf8
     },
     _ -> #err("binary arithmetic/comparison expects int operands"),
   },
+};
+
+/// Steps `#evalBinRhs` with strict short-circuit semantics for `&&` and `||`.
+local step_eval_bin_rhs(op: BinOp, rhs: ExprId, s: EvalState, rest: [Cont]) -> EvalState = match op {
+  #and -> match s.val {
+    #bool(lv) -> if !lv then s with { val = #bool(false), stack = rest } else s with {
+      stack = push_cont(push_cont(rest, #applyBin(op, s.val)), #evalExpr(rhs)),
+    },
+    _ -> s with { err = "`&&` expects bool" },
+  },
+  #or -> match s.val {
+    #bool(lv) -> if lv then s with { val = #bool(true), stack = rest } else s with {
+      stack = push_cont(push_cont(rest, #applyBin(op, s.val)), #evalExpr(rhs)),
+    },
+    _ -> s with { err = "`||` expects bool" },
+  },
+  _ -> s with { stack = push_cont(push_cont(rest, #applyBin(op, s.val)), #evalExpr(rhs)) },
 };
 
 /// Steps a single `#evalExpr` continuation on [eid].
@@ -327,9 +346,7 @@ local eval_one_step(
         #err(msg) -> s with { err = msg },
         nv -> s with { val = nv, stack = rest },
       },
-      #evalBinRhs(op, rhs) -> s with {
-        stack = push_cont(push_cont(rest, #applyBin(op, s.val)), #evalExpr(rhs)),
-      },
+      #evalBinRhs(op, rhs) -> step_eval_bin_rhs(op, rhs, s, rest),
       #applyBin(op, lhs) -> match apply_binary(op, lhs, s.val) {
         #err(msg) -> s with { err = msg },
         nv -> s with { val = nv, stack = rest },
@@ -392,7 +409,7 @@ eval_entry_fn(
   },
 };
 
-/// Evaluates a simple top-level literal constant expression into [EvalVal], or `#none`.
+/// Evaluates a simple top-level literal or unary constant expression into [EvalVal], or `#none`.
 local eval_simple_const(arena: AstArena, it: StringInterner, eid: ExprId) -> EvalVal
   | #none = match arena_expr(arena, eid) {
   #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(it, sym), false) {
@@ -400,6 +417,16 @@ local eval_simple_const(arena: AstArena, it: StringInterner, eid: ExprId) -> Eva
     n -> #int(n),
   },
   #bool(bv) -> #bool(bv),
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(arena, u.operand) {
+      #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(it, sym), true) {
+        #badInt -> #none,
+        n -> #int(n),
+      },
+      _ -> #none,
+    },
+    #not -> match arena_expr(arena, u.operand) { #bool(bv) -> #bool(!bv), _ -> #none },
+  },
   _ -> #none,
 };
 

@@ -4,17 +4,32 @@
 //! Uses only WASI Preview 1 `args_get`, `path_open`/`fd_read` (`readFile`), `fd_write` (`stdout`/`stderr`),
 //! and `proc_exit` with zero `@foreign("c")` or Rust dependencies.
 //!
-//! Subcommands:
-//! - `zedc-wasi version`
-//! - `zedc-wasi check <in.zed>` (lex + parse + check + lower via pure-Zed `stage1_driver`)
-//! - `zedc-wasi fmt <in.zed>` (canonical `DotAssign` formatting via `syntax.format`)
-//! - `zedc-wasi emit-summary <in.zed>` (full pure-Zed compile + `x64_full` verify -> ELF64 byte count)
+//! Subcommands (full pure-Zed parity with native `stage1_driver`):
+//! - `zedc-wasi version` / `--version` / `-V`
+//! - `zedc-wasi info [--json]`
+//! - `zedc-wasi targets`
+//! - `zedc-wasi check [--deny-warnings] [--dot-assign] [--no-cache] <in.zed>`
+//! - `zedc-wasi fmt [--check] [--dot-assign] <in.zed>`
+//! - `zedc-wasi test [--no-cache] [--dot-assign] <in.zed>`
+//! - `zedc-wasi run [--dot-assign] <in.zed>`
+//! - `zedc-wasi bench [--dot-assign] [--size <N>] <in.zed>`
+//! - `zedc-wasi emit-summary <in.zed>`
 
 import span.types.{span_int_to_dec};
+
+import stage1_driver.cli_post_retire.{
+  parse_check_args,
+  parse_fmt_args,
+  parse_single_source_args,
+  render_info_output,
+  render_targets_list,
+};
 
 import stage1_driver.compiler.{check_source, compile_source_to_elf64_obj};
 
 import stage1_driver.fmt.{format_source_canon};
+
+import stage1_driver.test_runner.{run_source_main, run_source_tests};
 
 import stage1_driver.types.{CheckSummary, compile_err_message};
 
@@ -57,13 +72,35 @@ local run_wasi_check(in_path: Utf8String) -> WasiCliOutcome = match read_wasi_so
   },
 };
 
-/// Runs `fmt` against a WASI-readable `.zed` file at [in_path].
-local run_wasi_fmt(in_path: Utf8String) -> WasiCliOutcome = match read_wasi_source(in_path) {
-  #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
-  src -> match format_source_canon(src) {
+/// Runs `fmt`, `test`, `run`, or `bench` against already-read UTF-8 source [src].
+local run_wasi_src_cmd(
+  cmd: Utf8String,
+  src: Utf8String,
+  in_path: Utf8String,
+  check_only: bool,
+) -> WasiCliOutcome = if cmd == "fmt" {
+  match format_source_canon(src) {
     #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-    formatted -> #ok(formatted),
-  },
+    formatted -> if !check_only { #ok(formatted) } else if formatted == src {
+      #ok("ok: formatted cleanly: " ++ in_path ++ "\n")
+    } else { #fail(1, "error: format drift in " ++ in_path ++ "\n") },
+  }
+} else if cmd == "test" {
+  match run_source_tests(src) { #testErr(msg) -> #fail(1, msg ++ "\n"), ok -> #ok(ok) }
+} else { match run_source_main(src) { #runErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"), ok -> #ok(ok) } };
+
+/// Parses arguments for WASI `fmt`, `test`, `run`, or `bench` into `(in_path, check_only, usage_err)`.
+local resolve_wasi_src_args(cmd: Utf8String, args: [Utf8String]) -> (Utf8String, bool, Utf8String) = if cmd
+  == "fmt" {
+  match parse_fmt_args(args) {
+    #usageErr(msg) -> ("", false, msg),
+    pair -> {
+      (fp, fc) = pair;
+      (fp, fc, "")
+    },
+  }
+} else {
+  match parse_single_source_args(args, cmd) { #usageErr(msg) -> ("", false, msg), p -> (p, false, "") }
 };
 
 /// Runs full pure-Zed compilation (`x64_full` verify + ELF64 `.o` emission) on [in_path].
@@ -77,21 +114,45 @@ local run_wasi_emit_summary(in_path: Utf8String) -> WasiCliOutcome = match read_
   },
 };
 
-/// Dispatches WASI CLI arguments [args] to `version`, `check`, `fmt`, or `emit-summary`.
+/// Dispatches WASI CLI arguments [args] with full pure-Zed post-retirement CLI parity.
 local dispatch_wasi(args: [Utf8String]) -> WasiCliOutcome {
   cmd = args[1] else #outOfBounds -> "";
-  if cmd == "version" { #ok("zed-wasi 0.1.0 (pure-zed wasm32-wasip1)\n") } else if cmd == "check" {
-    in_path = args[2] else #outOfBounds -> "";
-    if in_path == "" then #fail(2, "usage: zedc-wasi check <in.zed>\n") else run_wasi_check(in_path)
-  } else if cmd == "fmt" {
-    in_path = args[2] else #outOfBounds -> "";
-    if in_path == "" then #fail(2, "usage: zedc-wasi fmt <in.zed>\n") else run_wasi_fmt(in_path)
+  if cmd == "version" || cmd == "--version" || cmd == "-V" {
+    if args.len != 2 then #fail(2, "usage: zedc-wasi version\n") else #ok(
+      "zed-wasi 0.1.0 (pure-zed wasm32-wasip1)\n",
+    )
+  } else if cmd == "targets" {
+    if args.len != 2 then #fail(2, "usage: zedc-wasi targets\n") else #ok(render_targets_list())
+  } else if cmd == "info" {
+    flag = args[2] else #outOfBounds -> "";
+    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+      render_info_output(flag == "--json"),
+    ) else #fail(2, "usage: zedc-wasi info [--json]\n")
+  } else if cmd == "check" {
+    match parse_check_args(args) {
+      #usageErr(msg) -> #fail(2, msg ++ "\n"),
+      pair -> {
+        (in_path, _) = pair;
+        run_wasi_check(in_path)
+      },
+    }
+  } else if cmd == "fmt" || cmd == "test" || cmd == "run" || cmd == "bench" {
+    (in_path, chk, uerr) = resolve_wasi_src_args(cmd, args);
+    if uerr != "" { #fail(2, uerr ++ "\n") } else {
+      match read_wasi_source(in_path) {
+        #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+        src -> run_wasi_src_cmd(cmd, src, in_path, chk),
+      }
+    }
   } else if cmd == "emit-summary" {
     in_path = args[2] else #outOfBounds -> "";
-    if in_path == "" then #fail(2, "usage: zedc-wasi emit-summary <in.zed>\n") else run_wasi_emit_summary(
-      in_path,
-    )
-  } else { #fail(2, "usage: zedc-wasi <version|check|fmt|emit-summary> [args...]\n") }
+    if args.len != 3 || in_path == "" then #fail(
+      2,
+      "usage: zedc-wasi emit-summary <in.zed>\n",
+    ) else run_wasi_emit_summary(in_path)
+  } else {
+    #fail(2, "usage: zedc-wasi <version|info|targets|check|fmt|test|run|bench|emit-summary> [args...]\n")
+  }
 }
 
 /// WASI Preview 1 CLI entrypoint (`wasmtime --dir=. zedc-wasm32-wasi.wasm <cmd> [file]`).

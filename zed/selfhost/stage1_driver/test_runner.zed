@@ -1,8 +1,9 @@
 //! Pure `test` block extractor and `run` entrypoint driver for `zed/selfhost/stage1_driver/`
 //! (`PortCaps = []`).
 //!
-//! Extracts top-level `test "name" { ... }` blocks, verifies the stripped module via `compiler.check_source`,
-//! and executes each test block (or `main()` for `run`) via `stage1_driver.test_eval`.
+//! Extracts top-level `test "name" { ... }` and `test name { ... }` blocks, verifies the stripped module via
+//! `compiler.check_source`, and executes each test block (or `main()` for `run`) via
+//! `stage1_driver.test_eval`.
 
 import intern.interner.{interner_new};
 
@@ -24,8 +25,8 @@ import stage1_driver.test_eval.{collect_module_items, eval_entry_fn, render_eval
 
 import stage1_driver.types.{compile_err_message};
 
-/// Extracted top-level `test "name" { body }` block.
-local struct TestBlock { name: Utf8String, body_src: Utf8String, ends_semi: bool }
+/// Extracted top-level `test "name" { body }` or `test name { body }` block.
+local struct TestBlock { name: Utf8String, body_src: Utf8String }
 
 /// Extracted test suite alongside the stripped module source.
 local struct ExtractedSuite { stripped: Utf8String, tests: [TestBlock] }
@@ -68,14 +69,14 @@ local find_matching_rbrace(toks: [Token], open_idx: int) -> int = loop {
   };
 }.end_idx;
 
-/// Parses one top-level `test "name" { ... }` block starting at token index [i].
+/// Parses one top-level `test "name" { ... }` or `test name { ... }` block starting at token index [i].
 local parse_one_test_block(src: Utf8String, toks: [Token], i: int) -> (int, int, TestBlock)
   | #err(Utf8String) = match toks[i + 1] {
   #outOfBounds -> #err("incomplete `test` block header"),
   name_tok -> match toks[i + 2] {
     #outOfBounds -> #err("incomplete `test` block header"),
     lb_tok -> {
-      name_ok = match name_tok.kind { #stringLit -> true, _ -> false };
+      name_ok = match name_tok.kind { #stringLit -> true, #ident(_) -> true, _ -> false };
       lb_ok = match lb_tok.kind { #lBrace -> true, _ -> false };
       if !name_ok || !lb_ok { #err("expected `test \"name\" { ... }`") } else {
         rb_idx = find_matching_rbrace(toks, i + 2);
@@ -83,17 +84,9 @@ local parse_one_test_block(src: Utf8String, toks: [Token], i: int) -> (int, int,
           match toks[rb_idx] {
             #outOfBounds -> #err("unclosed `test` block brace"),
             rb_tok -> {
-              ends_s = match toks[rb_idx - 1] {
-                #outOfBounds -> true,
-                pt -> match pt.kind { #semi -> true, #rBrace -> true, _ -> false },
-              };
               raw_nm = utf8_byte_slice(src, name_tok.span.start.raw, name_tok.span.end.raw) else #none -> "";
               body = utf8_byte_slice(src, lb_tok.span.end.raw, rb_tok.span.start.raw) else #none -> "";
-              (
-                rb_idx + 1,
-                rb_tok.span.end.raw,
-                TestBlock(name: strip_quotes(raw_nm), body_src: body, ends_semi: ends_s),
-              )
+              (rb_idx + 1, rb_tok.span.end.raw, TestBlock(name: strip_quotes(raw_nm), body_src: body))
             },
           }
         }
@@ -102,7 +95,7 @@ local parse_one_test_block(src: Utf8String, toks: [Token], i: int) -> (int, int,
   },
 };
 
-/// Extracts all top-level `test "name" { ... }` blocks from [src] and returns stripped source + tests.
+/// Extracts all top-level `test` blocks from [src] and returns stripped source + extracted tests.
 local extract_top_tests(src: Utf8String) -> ExtractedSuite | #err(Utf8String) {
   (_, lexed) = lex_recovering(file_id_new(0), src, interner_new());
   if lexed.errors.len > 0 {
@@ -161,47 +154,55 @@ local extract_top_tests(src: Utf8String) -> ExtractedSuite | #err(Utf8String) {
   }
 }
 
-/// Runs all top-level `test "name" { ... }` blocks in [src] after checking the stripped module.
+/// Runs all top-level `test` blocks in [src] after checking the stripped module.
 ///
 /// ## Params
-/// - [src]: UTF-8 Zed source text containing zero or more `test "name" { ... }` blocks.
+/// - [src]: UTF-8 Zed source text containing zero or more `test` blocks.
 ///
 /// ## Returns
 /// Deterministic test summary line ending in `\n`, or `#testErr(reason)` fail-closed.
 run_source_tests(src: Utf8String) -> Utf8String | #testErr(Utf8String) = match extract_top_tests(src) {
   #err(msg) -> #testErr(msg),
-  suite -> match check_source(suite.stripped) {
-    #err(d) -> #testErr(compile_err_message(#err(d))),
-    _ -> {
-      st = loop i {
-        initial .passed = 0;
-        initial .fail_msg = "";
-        while i < suite.tests.len && fail_msg == "";
-        tb = suite.tests[i] else #outOfBounds -> TestBlock(name: "", body_src: "", ends_semi: true);
-        body_wrapped = if tb.ends_semi then tb.body_src ++ "\n0\n" else "assert(" ++ tb.body_src ++ ");\n0\n";
-        combined = suite.stripped ++ "\n__zed_test_entry() -> int {\n" ++ body_wrapped ++ "}\n";
-        match parse_stage1_module(combined) {
-          #err(d) -> {
-            fail_msg' = "FAIL: test \"" ++ tb.name ++ "\": " ++ compile_err_message(#err(d));
-          },
-          parsed -> {
-            (it, arena, decls) = parsed;
-            (fns, consts) = collect_module_items(arena, it, decls);
-            match eval_entry_fn(arena, it, fns, consts, "__zed_test_entry") {
-              #err(msg) -> {
-                fail_msg' = "FAIL: test \"" ++ tb.name ++ "\": " ++ msg;
-              },
-              _ -> {
-                passed' = passed + 1;
-              },
-            };
-          },
+  suite -> {
+    check_src = if suite.tests.len > 0 then suite.stripped
+      ++ "\n__zed_test_stub() -> int = 0;\n" else suite.stripped;
+    match check_source(check_src) {
+      #err(d) -> #testErr(compile_err_message(#err(d))),
+      _ -> {
+        st = loop i {
+          initial .passed = 0;
+          initial .fail_msg = "";
+          while i < suite.tests.len && fail_msg == "";
+          tb = suite.tests[i] else #outOfBounds -> TestBlock(name: "", body_src: "");
+          combined = suite.stripped ++ "\n__zed_test_entry() -> int {\n" ++ tb.body_src ++ "\n}\n";
+          match parse_stage1_module(combined) {
+            #err(d) -> {
+              fail_msg' = "FAIL: test \"" ++ tb.name ++ "\": " ++ compile_err_message(#err(d));
+            },
+            parsed -> {
+              (it, arena, decls) = parsed;
+              (fns, consts) = collect_module_items(arena, it, decls);
+              match eval_entry_fn(arena, it, fns, consts, "__zed_test_entry") {
+                #err(msg) -> {
+                  fail_msg' = "FAIL: test \"" ++ tb.name ++ "\": " ++ msg;
+                },
+                #bool(ok) -> if ok {
+                  passed' = passed + 1;
+                } else {
+                  fail_msg' = "FAIL: test \"" ++ tb.name ++ "\": test expression evaluated to false";
+                },
+                _ -> {
+                  passed' = passed + 1;
+                },
+              };
+            },
+          };
         };
-      };
-      if st.fail_msg != "" { #testErr(st.fail_msg) } else {
-        "ok: " ++ span_int_to_dec(st.passed) ++ "/" ++ span_int_to_dec(suite.tests.len) ++ " tests passed\n"
-      }
-    },
+        if st.fail_msg != "" { #testErr(st.fail_msg) } else {
+          "ok: " ++ span_int_to_dec(st.passed) ++ "/" ++ span_int_to_dec(suite.tests.len) ++ " tests passed\n"
+        }
+      },
+    }
   },
 };
 

@@ -16,7 +16,7 @@ local MAX_STANDALONE_BYTES: int = 1000000;
 /// ## Fields
 /// - [in_path]: Input `.zed` source path.
 /// - [out_path]: Output object/binary path.
-/// - [target]: Validated target triple.
+/// - [target]: Validated canonical target triple.
 /// - [opt_tier]: Optimization tier (`fast`, `speed`, or `release`).
 /// - [strip]: Whether `--strip` was requested.
 /// - [no_dwarf]: Whether `--no-dwarf` was requested.
@@ -37,22 +37,42 @@ struct BuildOpts {
 /// Deterministic version string ending in `\n`.
 render_version_banner() -> Utf8String = "zed-stage1 0.1.0 (pure-zed x86_64-linux-elf64)\n";
 
-/// Returns `true` iff [triple] is one of the 7 supported `v0.0.1` target triples.
+/// Canonicalizes a target triple or short alias into a supported canonical triple, or `""` if unsupported.
 ///
 /// ## Params
-/// - [triple]: Target triple string to validate.
+/// - [raw]: User-supplied target triple or short alias (e.g. `linux-x64`, `wasm32-wasi`).
 ///
 /// ## Returns
-/// `true` for supported triples, `false` otherwise.
-is_supported_target(triple: Utf8String) -> bool = triple == "x86_64-unknown-linux-gnu"
-  || triple == "x86_64-unknown-linux-musl"
-  || triple == "aarch64-unknown-linux-gnu"
-  || triple == "aarch64-unknown-linux-musl"
-  || triple == "aarch64-apple-darwin"
-  || triple == "x86_64-pc-windows-msvc"
-  || triple == "wasm32-unknown-unknown";
+/// Canonical supported target triple, or `""` when unrecognized.
+canonicalize_target(raw: Utf8String) -> Utf8String = if raw == "x86_64-unknown-linux-gnu"
+  || raw == "x86_64-linux"
+  || raw == "linux-x64" { "x86_64-unknown-linux-gnu" } else if raw == "x86_64-unknown-linux-musl" {
+  "x86_64-unknown-linux-musl"
+} else if raw == "aarch64-unknown-linux-gnu" || raw == "aarch64-linux" || raw == "linux-arm64" {
+  "aarch64-unknown-linux-gnu"
+} else if raw == "aarch64-unknown-linux-musl" { "aarch64-unknown-linux-musl" } else if raw
+  == "x86_64-apple-darwin"
+  || raw == "x86_64-macos"
+  || raw == "macos-x64" { "x86_64-apple-darwin" } else if raw == "aarch64-apple-darwin"
+  || raw == "aarch64-macos"
+  || raw == "macos-arm64" { "aarch64-apple-darwin" } else if raw == "x86_64-pc-windows-msvc"
+  || raw == "x86_64-windows"
+  || raw == "windows-x64" { "x86_64-pc-windows-msvc" } else if raw == "aarch64-pc-windows-msvc"
+  || raw == "aarch64-windows"
+  || raw == "windows-arm64" { "aarch64-pc-windows-msvc" } else if raw == "wasm32-unknown-unknown"
+  || raw == "wasm32-wasi"
+  || raw == "wasm32-wasip1" { "wasm32-unknown-unknown" } else { "" };
 
-/// Renders the 7 supported `v0.0.1` targets table.
+/// Returns `true` iff [triple] is a supported `v0.0.1` target triple or documented alias.
+///
+/// ## Params
+/// - [triple]: Target triple or alias string to validate.
+///
+/// ## Returns
+/// `true` for supported targets, `false` otherwise.
+is_supported_target(triple: Utf8String) -> bool = canonicalize_target(triple) != "";
+
+/// Renders the supported `v0.0.1` targets table.
 ///
 /// ## Returns
 /// Multi-line target listing ending in `\n`.
@@ -96,6 +116,25 @@ render_info_output(json_mode: bool) -> Utf8String = if json_mode then "{\"compil
 local is_flag(s: Utf8String) -> bool = if s.byte_len <= 0 then false else (s.byte_at(0)
   else #outOfBounds -> 0)
   == 45;
+
+/// Returns `true` iff [s] is a non-empty positive base-10 integer string (`>= 1`).
+local is_pos_int_str(s: Utf8String) -> bool {
+  n = s.byte_len;
+  if n <= 0 { false } else {
+    st = loop i {
+      initial .ok = true;
+      initial .nonzero = false;
+      while i < n && ok;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      if b < 48 || b > 57 {
+        ok' = false;
+      } else if b > 48 {
+        nonzero' = true;
+      };
+    };
+    st.ok && st.nonzero
+  }
+}
 
 /// Parses `check [--deny-warnings] [--dot-assign] [--no-cache] <in.zed>`.
 ///
@@ -182,11 +221,16 @@ parse_single_source_args(args: [Utf8String], cmd: Utf8String) -> Utf8String | #u
     tok = args[i] else #outOfBounds -> "";
     if tok == "--no-cache" || tok == "--dot-assign" || tok == "--deny-warnings" {
       i' = i + 1;
-    } else if tok == "--size" {
+    } else if tok == "--size" && cmd == "bench" {
       if i + 1 >= args.len {
         err' = "--size requires a value";
       } else {
-        i' = i + 2;
+        sv = args[i + 1] else #outOfBounds -> "";
+        if !is_pos_int_str(sv) {
+          err' = "--size requires a positive integer: " ++ sv;
+        } else {
+          i' = i + 2;
+        };
       };
     } else if is_flag(tok) {
       err' = "unknown " ++ cmd ++ " flag: " ++ tok;
@@ -247,10 +291,11 @@ parse_build_args(args: [Utf8String]) -> BuildOpts | #usageErr(Utf8String) {
         err' = "--target requires a triple";
       } else {
         v = args[i + 1] else #outOfBounds -> "";
-        if !is_supported_target(v) {
+        canon = canonicalize_target(v);
+        if canon == "" {
           err' = "unsupported target triple: " ++ v;
         } else {
-          tgt' = v;
+          tgt' = canon;
           i' = i + 2;
         };
       };

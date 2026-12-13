@@ -157,13 +157,15 @@ local run_check_exe_path(bin_path: Utf8String, no_lim: bool) -> CliOutcome = mat
 /// Dispatches CLI arguments [args] using `port(Fs)` for file reads and returning a [CliOutcome].
 local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
   cmd = args[1] else #outOfBounds -> "";
-  if cmd == "version" || cmd == "--version" || cmd == "-V" { #ok(render_version_banner()) } else if cmd
-    == "targets" { #ok(render_targets_list()) } else if cmd == "info" {
+  if cmd == "version" || cmd == "--version" || cmd == "-V" {
+    if args.len != 2 then #fail(2, "usage: stage1 version\n") else #ok(render_version_banner())
+  } else if cmd == "targets" {
+    if args.len != 2 then #fail(2, "usage: stage1 targets\n") else #ok(render_targets_list())
+  } else if cmd == "info" {
     flag = args[2] else #outOfBounds -> "";
-    if flag == "" || flag == "--json" then #ok(render_info_output(flag == "--json")) else #fail(
-      2,
-      "usage: stage1 info [--json]\n",
-    )
+    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+      render_info_output(flag == "--json"),
+    ) else #fail(2, "usage: stage1 info [--json]\n")
   } else if cmd == "check" {
     match parse_check_args(args) {
       #usageErr(msg) -> #fail(2, msg ++ "\n"),
@@ -183,7 +185,7 @@ local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
   } else if cmd == "emit-obj" {
     in_path = args[2] else #outOfBounds -> "";
     out_path = args[3] else #outOfBounds -> "";
-    if in_path == "" || out_path == "" then #fail(
+    if args.len != 4 || in_path == "" || out_path == "" then #fail(
       2,
       "usage: stage1 emit-obj <in.zed> <out.o>\n",
     ) else run_emit_path(in_path, out_path)
