@@ -302,4 +302,30 @@ mod tests {
         assert_eq!(scope.open_resources(), 0);
         assert!(ctx.ports().is_some_and(|p| p.caps().check_signal().is_ok()));
     }
+
+    #[test]
+    fn mock_signal_port_subscription_helpers_and_attach_cancel_on() {
+        let mut port = MockSignalPort::default();
+        assert_eq!(port.pending_count(), 0);
+        assert!(port.is_subscribed(SignalKind::SigInt));
+        assert_eq!(port.subscriptions().len(), 5);
+
+        port.subscribe_only(&[SignalKind::SigUsr1]);
+        assert!(!port.is_subscribed(SignalKind::SigInt));
+        assert!(port.is_subscribed(SignalKind::SigUsr1));
+        port.subscribe(SignalKind::SigHup);
+        assert!(port.is_subscribed(SignalKind::SigHup));
+
+        let tok = CancelToken::new();
+        port.attach_cancel_on(SignalKind::SigUsr1, tok.clone());
+        port.queue_signal(SignalKind::SigUsr1, 99);
+        assert_eq!(port.pending_count(), 1);
+        let ev = port.poll_signal();
+        assert_eq!(
+            ev.map(|e| (e.kind, e.monotonic_ns)),
+            Some((SignalKind::SigUsr1, 99))
+        );
+        assert!(tok.is_cancelled());
+        assert_eq!(port.pending_count(), 0);
+    }
 }

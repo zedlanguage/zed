@@ -250,4 +250,122 @@ mod tests {
         assert_eq!(res.ok().flatten(), Some(60));
         assert_eq!(attempts, 3);
     }
+
+    #[test]
+    fn run_socket_with_deadline_retries_eintr_and_restores_timeout() {
+        use super::*;
+        use std::net::{TcpListener, UdpSocket};
+        use std::thread;
+
+        let mut timeouts = Vec::new();
+        let mut tries = 0usize;
+        let out = run_socket_with_deadline(
+            Some(Duration::from_millis(200)),
+            |d| {
+                timeouts.push(d);
+                Ok(())
+            },
+            || {
+                tries += 1;
+                if tries < 2 {
+                    Err(io::Error::new(ErrorKind::Interrupted, "eintr"))
+                } else {
+                    Ok(7usize)
+                }
+            },
+        );
+        assert_eq!(out.ok(), Some(7));
+        assert!(timeouts.len() >= 2);
+        assert_eq!(
+            timeouts.last().copied().flatten(),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(
+            run_socket_with_deadline(None, |_| Ok(()), || Ok(9usize)).ok(),
+            Some(9)
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
+        let addr = listener.local_addr().expect("local addr");
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let mut b1 = [0u8; 4];
+            tcp_read_exact_deadline(
+                &mut s,
+                &mut b1,
+                Some(MonotonicDeadline::after(Duration::from_secs(2))),
+                Some(Duration::from_secs(2)),
+            )
+            .expect("read_exact deadline");
+            assert_eq!(&b1, b"ping");
+            tcp_write_all_deadline(&mut s, b"pong", Some(Duration::from_secs(2)))
+                .expect("write_all deadline");
+            let mut b2 = [0u8; 2];
+            tcp_read_exact_deadline(&mut s, &mut b2, None, None).expect("read_exact none");
+            assert_eq!(&b2, b"ok");
+            tcp_write_all_deadline(&mut s, b"hi", None).expect("write_all none");
+        });
+
+        let mut cli =
+            tcp_connect_with_deadline(addr, Some(Duration::from_secs(2))).expect("connect");
+        tcp_write_all_deadline(&mut cli, b"ping", Some(Duration::from_secs(2))).expect("write");
+        let mut chunk = [0u8; 8];
+        let n = tcp_read_chunk_deadline(&mut cli, &mut chunk, Some(Duration::from_secs(2)))
+            .expect("read chunk");
+        assert_eq!(&chunk[..n], b"pong");
+        tcp_write_all_deadline(&mut cli, b"ok", None).expect("write2");
+        let n2 = tcp_read_chunk_deadline(&mut cli, &mut chunk, None).expect("read chunk none");
+        assert_eq!(&chunk[..n2], b"hi");
+        srv.join().expect("server thread");
+
+        // Expired monotonic deadlines fail fast with TimedOut; EOF fails with UnexpectedEof.
+        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let srv2 = thread::spawn(move || {
+            let (s, _) = listener2.accept().expect("accept2");
+            drop(s);
+        });
+        let mut cli2 = tcp_connect_with_deadline(addr2, None).expect("connect none");
+        assert_eq!(
+            tcp_write_all_deadline(&mut cli2, b"x", Some(Duration::ZERO))
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::TimedOut)
+        );
+        let mut eof_buf = [0u8; 4];
+        assert_eq!(
+            tcp_read_exact_deadline(
+                &mut cli2,
+                &mut eof_buf,
+                Some(MonotonicDeadline::after(Duration::ZERO)),
+                Some(Duration::ZERO),
+            )
+            .err()
+            .map(|e| e.kind()),
+            Some(ErrorKind::TimedOut)
+        );
+        srv2.join().expect("srv2");
+        assert_eq!(
+            tcp_read_exact_deadline(
+                &mut cli2,
+                &mut eof_buf,
+                Some(MonotonicDeadline::after(Duration::from_secs(1))),
+                Some(Duration::from_secs(1)),
+            )
+            .err()
+            .map(|e| e.kind()),
+            Some(ErrorKind::UnexpectedEof)
+        );
+
+        let u1 = UdpSocket::bind("127.0.0.1:0").expect("udp1");
+        let u2 = UdpSocket::bind("127.0.0.1:0").expect("udp2");
+        let u2_addr = u2.local_addr().expect("u2 addr");
+        let sent = udp_send_to_deadline(&u1, b"abc", u2_addr, Some(Duration::from_secs(1)))
+            .expect("udp send");
+        assert_eq!(sent, 3);
+        let mut ubuf = [0u8; 8];
+        let (rn, _) =
+            udp_recv_from_deadline(&u2, &mut ubuf, Some(Duration::from_secs(1))).expect("udp recv");
+        assert_eq!(&ubuf[..rn], b"abc");
+    }
 }
