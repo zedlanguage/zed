@@ -13,6 +13,8 @@ import resolve.deps.ast_ops.{AstAnnot, AstParam, AstTypeParamDecl, BindTarget};
 
 import resolve.deps.intern.{SymId, interner_get, interner_resolve_or_empty};
 
+import resolve.numeric_types.{lookup_or_builtin_type};
+
 import resolve.model.{DefId, DefKind, Resolution, UnitId};
 
 import resolve.model_err.{
@@ -374,16 +376,18 @@ ctx_resolve_value_ref(ctx: WalkCtx, name: SymId, span: Span) -> (
 /// Pair `(updated_ctx, Resolution)`.
 ctx_resolve_type_path(ctx: WalkCtx, path: [SymId], span: Span) -> (WalkCtx, Resolution) = if path.len == 1 {
   single = path[0] else #outOfBounds -> SymId(raw: 0);
-  match env_lookup_type_checked(ctx.env, single) {
-    #checkedTyFound(def_id) -> (ctx_mark_def_read(ctx, def_id), #resSingle(def_id)),
+  out = lookup_or_builtin_type(ctx.env, ctx.interner, single);
+  c0 = ctx with { env = out.env };
+  match out.lookup {
+    #checkedTyFound(def_id) -> (ctx_mark_def_read(c0, def_id), #resSingle(def_id)),
     #checkedTyAmbig(cands) -> (
-      ctx_push_error(ctx, #errAmbiguousName(ErrAmbiguousName(name: single, span:, candidates: cands))),
+      ctx_push_error(c0, #errAmbiguousName(ErrAmbiguousName(name: single, span:, candidates: cands))),
       #resError,
     ),
     #checkedTyNone -> {
-      sug = env_suggest_type_typos(ctx.env, ctx.interner, single, max_typo_suggestions());
+      sug = env_suggest_type_typos(c0.env, c0.interner, single, max_typo_suggestions());
       c1 = ctx_push_error(
-        ctx with { env = sug[0] },
+        c0 with { env = sug[0] },
         #errUnresolvedName(ErrUnresolvedName(name: single, namespace: #nsType, span:, suggestions: sug[1])),
       );
       (c1, #resError)
