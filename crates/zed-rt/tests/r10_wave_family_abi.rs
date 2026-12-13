@@ -1,5 +1,11 @@
 //! Direct C-ABI coverage tests for `abi_gen_wave_family::zed_rt_wavefront_tiled_2d_family_run`.
 
+#![expect(
+    unsafe_code,
+    reason = "C-ABI integration tests for zed_rt_wavefront_tiled_2d_family_run"
+)]
+
+use std::error::Error;
 use std::ptr;
 
 use zed_rt::abi::{
@@ -97,8 +103,14 @@ fn base_args(
     }
 }
 
+fn run_abi(ctx: &mut RtContext, args: &WavefrontFamily2DCallArgs) -> i64 {
+    // SAFETY: `ctx` and `args` are valid aligned references for the duration of the FFI call.
+    unsafe { zed_rt_wavefront_tiled_2d_family_run(&raw mut *ctx, &raw const *args) }
+}
+
 #[test]
-fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
+fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() -> Result<(), Box<dyn Error>>
+{
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let mut out_row = Word::unit();
     let mut out_col = Word::unit();
@@ -111,6 +123,7 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
         &raw mut out_row,
         &raw mut out_col,
     );
+    // SAFETY: deliberately testing null-pointer rejection guards in the C-ABI entrypoint.
     unsafe {
         assert_eq!(
             zed_rt_wavefront_tiled_2d_family_run(ptr::null_mut(), &raw const dummy),
@@ -123,36 +136,21 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
     }
     let mut bad_m = dummy;
     bad_m.m = -1;
-    unsafe {
-        assert_eq!(
-            zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const bad_m),
-            -1
-        );
-    }
+    assert_eq!(run_abi(&mut ctx, &bad_m), -1);
     let mut zero_m = dummy;
     zero_m.m = 0;
-    unsafe {
-        assert_eq!(
-            zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const zero_m),
-            -1
-        );
-    }
+    assert_eq!(run_abi(&mut ctx, &zero_m), -1);
     let mut null_lc = dummy;
     null_lc.flags = WF_FAM_NEEDS_LAST_COL;
     null_lc.out_last_col = ptr::null_mut();
-    unsafe {
-        assert_eq!(
-            zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const null_lc),
-            -1
-        );
-    }
+    assert_eq!(run_abi(&mut ctx, &null_lc), -1);
 
     // 2. BorrowI64 + OwnedI64 padded + needs_lc + extras
-    let row0 = ctx.heap.alloc_flat_i64(&[0, 1, 2, 3, 4], 5).unwrap();
-    let scratch = ctx.heap.alloc_flat_i64(&[0; 5], 5).unwrap();
-    let init_col = ctx.heap.alloc_flat_i64(&[0], 1).unwrap();
-    let a_flat = ctx.heap.alloc_flat_i64(&[10, 20, 30], 3).unwrap();
-    let b_short = ctx.heap.alloc_flat_i64(&[5, 6], 2).unwrap();
+    let row0 = ctx.heap.alloc_flat_i64(&[0, 1, 2, 3, 4], 5)?;
+    let scratch = ctx.heap.alloc_flat_i64(&[0; 5], 5)?;
+    let init_col = ctx.heap.alloc_flat_i64(&[0], 1)?;
+    let a_flat = ctx.heap.alloc_flat_i64(&[10, 20, 30], 3)?;
+    let b_short = ctx.heap.alloc_flat_i64(&[5, 6], 2)?;
     let extra = [2i64];
     let mut a1 = base_args(row0, scratch, init_col, &raw mut out_row, &raw mut out_col);
     a1.a_seq = a_flat;
@@ -160,25 +158,24 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
     a1.extras_ptr = extra.as_ptr();
     a1.extras_len = 1;
     a1.flags = WF_FAM_NEEDS_LAST_COL | WF_FAM_HAS_A | WF_FAM_HAS_B | WF_FAM_HAS_B_DEFAULT;
-    let rc = unsafe { zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const a1) };
-    assert_eq!(rc, 0);
+    assert_eq!(run_abi(&mut ctx, &a1), 0);
     assert_eq!(
         ctx.heap
-            .inspect_flat_i64_slice(out_row.as_ref(&ctx.heap).unwrap())
-            .unwrap()[4],
+            .inspect_flat_i64_slice(out_row.as_ref(&ctx.heap).ok_or("missing out_row")?)
+            .ok_or("not flat i64")?[4],
         9
     );
     assert_eq!(
         ctx.heap
-            .inspect_flat_i64_slice(out_col.as_ref(&ctx.heap).unwrap())
-            .unwrap()[3],
+            .inspect_flat_i64_slice(out_col.as_ref(&ctx.heap).ok_or("missing out_col")?)
+            .ok_or("not flat i64")?[3],
         10
     );
-    ctx.heap.release(out_row).unwrap();
-    ctx.heap.release(out_col).unwrap();
+    ctx.heap.release(out_row)?;
+    ctx.heap.release(out_col)?;
 
     // 3. Short flat without default fails closed; disp_fail fails closed; unproven huge col0 fails closed
-    let scratch2 = ctx.heap.alloc_flat_i64(&[0; 5], 5).unwrap();
+    let scratch2 = ctx.heap.alloc_flat_i64(&[0; 5], 5)?;
     let mut no_def = base_args(
         row0,
         scratch2,
@@ -188,10 +185,7 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
     );
     no_def.b_seq = b_short;
     no_def.flags = WF_FAM_HAS_B;
-    assert_eq!(
-        unsafe { zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const no_def) },
-        -1
-    );
+    assert_eq!(run_abi(&mut ctx, &no_def), -1);
 
     let mut fail_d = base_args(
         row0,
@@ -201,10 +195,7 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
         ptr::null_mut(),
     );
     fail_d.disp_fn = disp_fail;
-    assert_eq!(
-        unsafe { zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const fail_d) },
-        -1
-    );
+    assert_eq!(run_abi(&mut ctx, &fail_d), -1);
 
     let mut huge_c = base_args(
         row0,
@@ -214,27 +205,20 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
         ptr::null_mut(),
     );
     huge_c.col0_fn = col0_huge;
-    assert_eq!(
-        unsafe { zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const huge_c) },
-        -1
-    );
+    assert_eq!(run_abi(&mut ctx, &huge_c), -1);
 
     // Same huge col0 succeeds when WF_FAM_UNBOXED_PROVEN is set!
     huge_c.flags = WF_FAM_UNBOXED_PROVEN;
-    assert_eq!(
-        unsafe { zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const huge_c) },
-        0
-    );
-    ctx.heap.release(out_row).unwrap();
+    assert_eq!(run_abi(&mut ctx, &huge_c), 0);
+    ctx.heap.release(out_row)?;
 
     // 4. Boxed ArrayAny + Bytes u8 (with and without default)
     let boxed_row0 = ctx
         .heap
-        .alloc_array(&[Word::int(0), Word::int(1), Word::int(2)])
-        .unwrap();
-    let boxed_a = ctx.heap.alloc_array(&[Word::int(7)]).unwrap();
-    let bytes_b = ctx.heap.alloc_bytes(b"xy").unwrap();
-    let scratch3 = ctx.heap.alloc_flat_i64(&[0; 3], 3).unwrap();
+        .alloc_array(&[Word::int(0), Word::int(1), Word::int(2)])?;
+    let boxed_a = ctx.heap.alloc_array(&[Word::int(7)])?;
+    let bytes_b = ctx.heap.alloc_bytes(b"xy")?;
+    let scratch3 = ctx.heap.alloc_flat_i64(&[0; 3], 3)?;
     let mut ab = base_args(
         boxed_row0,
         scratch3,
@@ -248,30 +232,22 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
     ab.b_seq = bytes_b;
     // Missing a_default on short boxed array -> fail closed
     ab.flags = WF_FAM_HAS_A | WF_FAM_HAS_B | WF_FAM_B_IS_U8;
-    assert_eq!(
-        unsafe { zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const ab) },
-        -1
-    );
+    assert_eq!(run_abi(&mut ctx, &ab), -1);
     // Missing b_default on short bytes -> fail closed
     ab.n = 4;
     ab.flags = WF_FAM_HAS_A | WF_FAM_HAS_A_DEFAULT | WF_FAM_HAS_B | WF_FAM_B_IS_U8;
-    assert_eq!(
-        unsafe { zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const ab) },
-        -1
-    );
+    assert_eq!(run_abi(&mut ctx, &ab), -1);
     // With both defaults -> succeeds!
     ab.n = 2;
     ab.flags =
         WF_FAM_HAS_A | WF_FAM_HAS_A_DEFAULT | WF_FAM_HAS_B | WF_FAM_B_IS_U8 | WF_FAM_HAS_B_DEFAULT;
-    assert_eq!(
-        unsafe { zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const ab) },
-        0
-    );
-    ctx.heap.release(out_row).unwrap();
+    assert_eq!(run_abi(&mut ctx, &ab), 0);
+    ctx.heap.release(out_row)?;
 
     // Release all owned test inputs and assert zero RC leaks!
     for w in [row0, a_flat, b_short, boxed_row0, boxed_a, bytes_b] {
-        ctx.heap.release(w).unwrap();
+        ctx.heap.release(w)?;
     }
     assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(())
 }
