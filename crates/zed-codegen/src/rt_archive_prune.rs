@@ -350,11 +350,20 @@ mod tests {
         let mut e_shnum = base.clone();
         e_shnum[60..62].copy_from_slice(&999u16.to_le_bytes());
         assert_eq!(prune_elf64_rel_panic_roots(&mut e_shnum), 0);
+        let mut e_shoff0 = base.clone();
+        e_shoff0[40..48].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(prune_elf64_rel_panic_roots(&mut e_shoff0), 0);
+        let mut e_shstrndx = base.clone();
+        e_shstrndx[62..64].copy_from_slice(&99u16.to_le_bytes());
+        assert_eq!(prune_elf64_rel_panic_roots(&mut e_shstrndx), 0);
         let mut e_shstr = base.clone();
         let shoff = usize::try_from(read_u64_le(&e_shstr, 40).unwrap()).unwrap();
         e_shstr[shoff + SHDR64_MIN_SIZE + 32..shoff + SHDR64_MIN_SIZE + 40]
             .copy_from_slice(&999_999u64.to_le_bytes());
         assert_eq!(prune_elf64_rel_panic_roots(&mut e_shstr), 0);
+        let mut e_be = base.clone();
+        e_be[5] = 2;
+        assert_eq!(prune_elf64_rel_panic_roots(&mut e_be), 0);
 
         assert!(!write_trap_body(&mut [0u8; 1], EM_X86_64));
         assert!(!write_trap_body(&mut [0u8; 3], EM_AARCH64));
