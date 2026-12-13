@@ -152,3 +152,7 @@ pub fn contify_scc_module(
         cert,
     })
 }
+
+#[cfg(test)]
+#[path = "contify_scc_tests.rs"]
+mod tests;
