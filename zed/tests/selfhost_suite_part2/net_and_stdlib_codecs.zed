@@ -1,0 +1,299 @@
+//! Pure-Zed networking protocol codecs and stdlib data-structure/codec invariants mirroring `zed/lib/net/`
+//! (`HTTP/1.1`, `HPACK`, `HTTP/2`, `WebSocket`, `gRPC/Protobuf`, `QUIC`, radix router) and `zed/lib/` stdlib
+//! codecs/collections (`CSV`, `Base64`, `Hex`, `IntervalSet`, `Rope`).
+//!
+//! Strictly pure (`PortCaps = []`) and self-contained with zero host socket or I/O dependencies.
+
+/// Validates an RFC 9110 HTTP token byte (`tchar`).
+///
+/// ## Params
+/// - [b]: Byte value `0..=255`.
+///
+/// ## Returns
+/// `true` iff [b] is a legal HTTP token character.
+http_is_tchar(
+  b: int,
+) -> bool = b is int[33, 35..=39, 42..=43, 45..=46, 48..=57, 65..=90, 94..=96, 97..=122, 124, 126] test {
+  65 -> true,
+  45 -> true,
+  13 -> false,
+  10 -> false,
+  32 -> false,
+}
+
+/// Checks whether a raw HTTP header value is free of CR/LF injection bytes (`\r`, `\n`, `\0`).
+///
+/// ## Params
+/// - [bs]: Header value bytes.
+///
+/// ## Returns
+/// `true` iff no CRLF or NUL byte is present.
+http_header_safe(bs: [int]) -> bool = loop i {
+  initial ok = true;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> 0;
+  ok' = ok && b != 13 && b != 10 && b != 0;
+  ok'
+} test { [111, 107] -> true, [111, 13, 10] -> false, [111, 0] -> false }
+
+/// Encodes a non-negative integer [val] using RFC 7541 HPACK [prefix_bits]-bit prefix encoding.
+///
+/// ## Params
+/// - [val]: Non-negative integer to encode.
+/// - [prefix_bits]: Prefix bit width (`1..=8`).
+///
+/// ## Returns
+/// Encoded byte sequence.
+hpack_encode_int(val: int[0..], prefix_bits: int[1..=8]) -> [int] {
+  max_p = shl(1, prefix_bits) - 1;
+  if val < max_p { [val] } else {
+    st = loop i {
+      initial .rem = val - max_p;
+      initial .out = [max_p];
+      while rem >= 128 && i < 16;
+      out' = out.push(bitOr(rem mod 128, 128));
+      rem' = rem div 128;
+    };
+    st.out.push(st.rem)
+  }
+}
+
+/// Decodes an RFC 7541 HPACK [prefix_bits]-bit integer from [bs].
+///
+/// ## Params
+/// - [bs]: Encoded byte sequence.
+/// - [prefix_bits]: Prefix bit width (`1..=8`).
+///
+/// ## Returns
+/// Decoded non-negative integer.
+hpack_decode_int(bs: [int], prefix_bits: int[1..=8]) -> int {
+  max_p = shl(1, prefix_bits) - 1;
+  first = bitAnd(bs[0] else #outOfBounds -> 0, max_p);
+  if first < max_p { first } else {
+    st = loop i {
+      initial .acc = max_p;
+      initial .shift: int[0..] = 0;
+      initial .done = false;
+      while !done && i + 1 < bs.len;
+      b = bs[i + 1] else #outOfBounds -> 0;
+      acc' = acc + shl(bitAnd(b, 127), shift);
+      shift' = shift + 7;
+      done' = bitAnd(b, 128) == 0;
+    };
+    st.acc
+  }
+}
+
+/// Encodes a 9-byte HTTP/2 frame header (`len:24`, `ftype:8`, `flags:8`, `stream_id:31`).
+///
+/// ## Params
+/// - [payload_len]: 24-bit payload length.
+/// - [ftype]: 8-bit frame type.
+/// - [flags]: 8-bit frame flags.
+/// - [stream_id]: 31-bit stream identifier.
+///
+/// ## Returns
+/// 9-byte HTTP/2 frame header.
+http2_encode_header(payload_len: int, ftype: int, flags: int, stream_id: int) -> [int] = [
+  bitAnd(shr(payload_len, 16), 255),
+  bitAnd(shr(payload_len, 8), 255),
+  bitAnd(payload_len, 255),
+  bitAnd(ftype, 255),
+  bitAnd(flags, 255),
+  bitAnd(shr(stream_id, 24), 127),
+  bitAnd(shr(stream_id, 16), 255),
+  bitAnd(shr(stream_id, 8), 255),
+  bitAnd(stream_id, 255),
+];
+
+/// Applies RFC 6455 WebSocket 4-byte XOR masking (involution: applying twice restores input).
+///
+/// ## Params
+/// - [payload]: Raw or masked payload bytes.
+/// - [mask]: 4-byte masking key.
+///
+/// ## Returns
+/// Masked/unmasked payload bytes.
+ws_xor_mask(payload: [int], mask: [int]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < payload.len;
+  p = payload[i] else #outOfBounds -> 0;
+  m = mask[i mod 4] else #outOfBounds -> 0;
+  out' = out.push(bitXor(p, m));
+  out'
+};
+
+/// Encodes a 5-byte gRPC length-prefixed message header (`compressed:1B`, `len:4B big-endian`).
+///
+/// ## Params
+/// - [compressed]: Compression flag (`0` or `1`).
+/// - [msg_len]: Message byte length.
+///
+/// ## Returns
+/// 5-byte gRPC frame prefix.
+grpc_frame_prefix(compressed: int[0..=1], msg_len: int[0..]) -> [int] = [
+  compressed,
+  bitAnd(shr(msg_len, 24), 255),
+  bitAnd(shr(msg_len, 16), 255),
+  bitAnd(shr(msg_len, 8), 255),
+  bitAnd(msg_len, 255),
+];
+
+/// Encodes a Protobuf wire tag `(field_number << 3) | wire_type`.
+///
+/// ## Params
+/// - [field_num]: Positive field number.
+/// - [wire_type]: Wire type (`0..=5`).
+///
+/// ## Returns
+/// Encoded Protobuf tag integer.
+pb_make_tag(field_num: int[1..], wire_type: int[0..=5]) -> int = bitOr(shl(field_num, 3), wire_type) test {
+  (1, 0) -> 8,
+  (2, 2) -> 18,
+}
+
+/// Encodes a QUIC RFC 9000 variable-length integer (`0..=1073741823`, 1/2/4-byte forms).
+///
+/// ## Params
+/// - [v]: Non-negative integer.
+///
+/// ## Returns
+/// QUIC varint byte array.
+quic_encode_varint(v: int[0..=1073741823]) -> [int] = if v < 64 { [v] } else if v < 16384 {
+  [bitOr(64, shr(v, 8)), bitAnd(v, 255)]
+} else {
+  [bitOr(128, bitAnd(shr(v, 24), 63)), bitAnd(shr(v, 16), 255), bitAnd(shr(v, 8), 255), bitAnd(v, 255)]
+};
+
+/// Decodes a 1/2/4-byte QUIC RFC 9000 variable-length integer.
+///
+/// ## Params
+/// - [bs]: Encoded QUIC varint bytes.
+///
+/// ## Returns
+/// Decoded integer value.
+quic_decode_varint(bs: [int]) -> int {
+  b0 = bs[0] else #outOfBounds -> 0;
+  tag = shr(b0, 6);
+  if tag == 0 { bitAnd(b0, 63) } else if tag == 1 {
+    bitAnd(b0, 63) * 256 + (bs[1] else #outOfBounds -> 0)
+  } else {
+    bitAnd(b0, 63) * 16777216
+      + (bs[1] else #outOfBounds -> 0) * 65536
+      + (bs[2] else #outOfBounds -> 0) * 256
+      + (bs[3] else #outOfBounds -> 0)
+  }
+}
+
+/// Static radix-style route dispatcher mapping canonical API paths to handler IDs.
+///
+/// ## Params
+/// - [path]: Request path string.
+///
+/// ## Returns
+/// Matched route handler ID or `#notFound`.
+route_dispatch(path: Utf8String) -> int | #notFound = match path {
+  "/health" -> 1,
+  "/v1/users" -> 2,
+  "/v1/orders" -> 3,
+  _ -> #notFound,
+} test { "/health" -> 1, "/v1/users" -> 2, "/missing" -> #notFound }
+
+/// Pure-Zed Rope chunk list supporting O(chunks) total length and indexed byte lookup.
+struct Rope { chunks: [[int]] }
+
+/// Computes total byte length of a `Rope`.
+///
+/// ## Params
+/// - [r]: Input `Rope`.
+///
+/// ## Returns
+/// Total number of bytes across all chunks.
+rope_len(r: Rope) -> int = loop i {
+  initial total = 0;
+  while i < r.chunks.len;
+  ch = r.chunks[i] else #outOfBounds -> [];
+  total' = total + ch.len;
+  total'
+};
+
+/// Looks up byte at [idx] inside a `Rope`, returning `-1` if out of bounds.
+///
+/// ## Params
+/// - [r]: Input `Rope`.
+/// - [idx]: Zero-based byte index.
+///
+/// ## Returns
+/// Byte value at [idx] or `-1`.
+rope_at(r: Rope, idx: int) -> int {
+  st = loop i {
+    initial .rem = idx;
+    initial .val = -1;
+    initial .found = false;
+    while !found && i < r.chunks.len;
+    ch: [int] = r.chunks[i] else #outOfBounds -> [];
+    hit = rem >= 0 && rem < ch.len;
+    val' = if hit then (ch[rem] else #outOfBounds -> -1) else val;
+    rem' = if hit then rem else rem - ch.len;
+    found' = hit;
+  };
+  st.val
+}
+
+/// Verifies HTTP/1.1 safety, HPACK integer round-trips, HTTP/2 frame header, and WebSocket masking.
+test_http_hpack_http2_websocket() -> bool {
+  hpack_ok = hpack_decode_int(hpack_encode_int(10, 5), 5) == 10
+    && hpack_decode_int(hpack_encode_int(1337, 5), 5) == 1337;
+  h2 = http2_encode_header(16384, 1, 4, 7);
+  h2_len = (h2[0] else #outOfBounds -> 0) * 65536
+    + (h2[1] else #outOfBounds -> 0) * 256
+    + (h2[2] else #outOfBounds -> 0);
+  h2_sid = h2[8] else #outOfBounds -> 0;
+  msg = [72, 101, 108, 108, 111];
+  mask = [55, 250, 33, 61];
+  masked = ws_xor_mask(msg, mask);
+  unmasked = ws_xor_mask(masked, mask);
+  hpack_ok && h2.len == 9 && h2_len == 16384 && h2_sid == 7 && masked != msg && unmasked == msg
+}
+
+/// Verifies gRPC/Protobuf wire framing, QUIC varint round-trips (1/2/4-byte), and radix routing.
+test_grpc_protobuf_quic_router() -> bool {
+  gp = grpc_frame_prefix(0, 513);
+  q1 = quic_decode_varint(quic_encode_varint(37));
+  q2 = quic_decode_varint(quic_encode_varint(15293));
+  q4 = quic_decode_varint(quic_encode_varint(494878333));
+  r_ok = (route_dispatch("/v1/orders") else #notFound -> -1) == 3;
+  r_miss = (route_dispatch("/nope") else #notFound -> -1) == -1;
+  gp == [0, 0, 0, 2, 1] && q1 == 37 && q2 == 15293 && q4 == 494878333 && r_ok && r_miss
+}
+
+/// Verifies stdlib codecs (`Base64`, `Hex`, `CSV`), `IntervalSet`, and `Rope` indexing.
+test_stdlib_codecs_rope_interval_set() -> bool {
+  raw = Bytes(10, 20, 30, 255);
+  b64 = bin_base64().encode(raw) else _ -> Bytes();
+  b64_back = bin_base64().decode(b64) else _ -> Bytes();
+  hx = bin_hex().encode(raw) else _ -> Bytes();
+  hx_back = bin_hex().decode(hx) else _ -> Bytes();
+  rows = [["id", "val"], ["1", "a,b"]];
+  c_enc = csv(#rfc4180).encode(rows) else _ -> "";
+  c_dec = csv(#rfc4180).decode(c_enc) else _ -> [];
+  iv = IntervalSet([0..=15, 32..=47]).union(IntervalSet([10..=35]));
+  rope = Rope(chunks: [[65, 66], [67, 68, 69], [70]]);
+  b64_back == raw
+    && hx_back == raw
+    && c_dec == rows
+    && iv.len == 48
+    && iv.interval_count == 1
+    && rope_len(rope) == 6
+    && rope_at(rope, 0) == 65
+    && rope_at(rope, 3) == 68
+    && rope_at(rope, 5) == 70
+    && rope_at(rope, 6) == -1
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_http_hpack_http2_websocket(),
+  test_grpc_protobuf_quic_router(),
+  test_stdlib_codecs_rope_interval_set(),
+].where(b -> b).len;

@@ -1,0 +1,182 @@
+//! Partial evaluation (`compile(...)` specialization & deduplication), structural record subtyping, `with`
+//! updates, nested closures, higher-order functions, tail recursion, and algebraic monoid/ring laws.
+//!
+//! - Covers gaps vs: crates/zed-driver/tests/r7_mix_parity.rs,
+//!   crates/zed-driver/tests/r6_callsite_spec_parity.rs, crates/zed-driver/tests/r6_spec_dedup_parity.rs,
+//!   crates/zed-codegen/tests/scaling_tail.rs
+//!
+//! Verifies specialization parity against direct evaluation, structural subtyping, functional record updates,
+//! nested closure captures, tail-recursive accumulators, and exact algebraic laws.
+
+/// Immutable service configuration updated functionally via `with { ... }`.
+struct ServiceCfg { host: Utf8String, port: int[1..=65535], retries: int[0..=16] }
+
+/// Affine transform `a * x + b` specialized on static coefficients `[a, b]`.
+///
+/// ## Params
+/// - [a]: Static slope.
+/// - [b]: Static intercept.
+/// - [x]: Dynamic input.
+///
+/// ## Returns
+/// `a * x + b`.
+affine_op(a: int, b: int, x: int) -> int = a * x + b test { (3, 5, 10) -> 35, (0, 7, 99) -> 7 }
+
+/// Recursive power-by-squaring specialized on a static exponent [e].
+///
+/// ## Params
+/// - [e]: Non-negative exponent.
+/// - [base]: Dynamic base.
+///
+/// ## Returns
+/// `base ^ e`.
+pow_pe(e: int[0..=16], base: int) -> int = if e == 0 { 1 } else if e mod 2 == 0 {
+  h = pow_pe(e div 2, base);
+  h * h
+} else { base * pow_pe(e - 1, base) } test { (0, 9) -> 1, (4, 3) -> 81, (6, 2) -> 64 }
+
+/// Evaluates cubic Horner polynomial `((a * x + b) * x + c) * x + d`.
+///
+/// ## Params
+/// - [a]: Cubic coefficient.
+/// - [b]: Quadratic coefficient.
+/// - [c]: Linear coefficient.
+/// - [d]: Constant term.
+/// - [x]: Dynamic point.
+///
+/// ## Returns
+/// Polynomial value at [x].
+horner3(a: int, b: int, c: int, d: int, x: int) -> int = ((a * x + b) * x + c) * x + d;
+
+/// Structural width-subtyping projection requiring only `{ weight: int }`.
+///
+/// ## Params
+/// - [item]: Record with at least an integer `weight` field.
+///
+/// ## Returns
+/// `item.weight * 2`.
+double_weight(item: { weight: int }) -> int = item.weight * 2;
+
+/// Higher-order mapper + reducer specialized per pure callback.
+///
+/// ## Params
+/// - [xs]: Input integer slice.
+/// - [f]: Element transform callback.
+///
+/// ## Returns
+/// Sum of `f(x)` across [xs].
+map_sum(xs: [int], f: int -> int) -> int = xs.map(f).foldl(0, (a, b) -> a + b);
+
+/// Returns a closure capturing [scale] and [bias] to compute `scale * x + bias`.
+///
+/// ## Params
+/// - [scale]: Captured multiplier.
+/// - [bias]: Captured offset.
+///
+/// ## Returns
+/// Unary closure `int -> int`.
+make_linear_closure(scale: int, bias: int) -> int -> int = (x: int) -> scale * x + bias;
+
+/// Returns a nested two-level closure `(a -> (b -> a * 100 + b + base))`.
+///
+/// ## Params
+/// - [base]: Outer captured base offset.
+///
+/// ## Returns
+/// Curried closure.
+make_nested_closure(base: int) -> int -> int -> int = (a: int) -> (b: int) -> a * 100 + b + base;
+
+/// Tail-recursive Euclidean GCD over non-negative integers.
+///
+/// ## Params
+/// - [a]: First non-negative integer.
+/// - [b]: Second non-negative integer.
+///
+/// ## Returns
+/// Greatest common divisor `gcd(a, b)`.
+tail_gcd(a: int[0..], b: int[0..]) -> int = if b == 0 then a else tail_gcd(b, a mod b) test {
+  (48, 18) -> 6,
+  (1071, 462) -> 21,
+  (0, 9) -> 9,
+}
+
+/// Tail-recursive triangular sum `acc + k + (k - 1) + ... + 1`.
+///
+/// ## Params
+/// - [k]: Remaining counter.
+/// - [acc]: Running accumulator.
+///
+/// ## Returns
+/// Final sum.
+tail_tri(k: int[0..], acc: int) -> int = if k == 0 then acc else tail_tri(k - 1, acc + k) test {
+  (0, 0) -> 0,
+  (10, 0) -> 55,
+  (100, 0) -> 5050,
+}
+
+/// Verifies `compile(...)` partial evaluation specialization, resource budgets, and dedup parity.
+test_partial_eval_specialization_and_dedup() -> bool {
+  f1 = compile(affine_op, 4, 9);
+  f2 = compile(affine_op, 4, 9);
+  budgeted = compile(affine_op, 4, 9, workLimit: 100000, memLimit: 1048576);
+  sq = compile(pow_pe, 2);
+  cube = compile(pow_pe, 3);
+  poly = compile(horner3, 1, -2, 3, -4);
+  f1(7) == affine_op(4, 9, 7)
+    && f1(7) == f2(7)
+    && budgeted(7) == 37
+    && sq(9) == 81
+    && cube(5) == 125
+    && poly(3) == horner3(1, -2, 3, -4, 3)
+    && poly(3) == 14
+}
+
+/// Verifies structural record width subtyping and persistent `with { ... }` updates.
+test_structural_records_and_with_updates() -> bool {
+  c0 = ServiceCfg(host: "edge", port: 443, retries: 2);
+  c1 = c0 with { port = 8443, retries = 5 };
+  w1 = double_weight({ weight: 12 });
+  w2 = double_weight({ weight: 15, tag: "heavy", active: true });
+  c0.port == 443
+    && c0.retries == 2
+    && c1.host == "edge"
+    && c1.port == 8443
+    && c1.retries == 5
+    && w1 == 24
+    && w2 == 30
+}
+
+/// Verifies nested closures, captured environments, and higher-order callsite specialization.
+test_closures_and_higher_order_functions() -> bool {
+  lin = make_linear_closure(6, -2);
+  curried = make_nested_closure(5);
+  inner = curried(3);
+  xs = [1, 2, 3, 4];
+  s1 = map_sum(xs, lin);
+  s2 = map_sum(xs, x -> x * x);
+  lin(5) == 28 && inner(7) == 312 && s1 == 52 && s2 == 30
+}
+
+/// Verifies exact integer ring & monoid laws (associativity, distributivity, identity) over probes.
+test_exact_algebraic_laws() -> bool {
+  triples = [(3, 7, -5), (0, 12, 9), (-4, -6, 11), (100, -50, 25)];
+  bad = triples.where(
+    t -> {
+      (a, b, c) = t;
+      add_assoc = a + b + c == a + (b + c);
+      mul_assoc = a * b * c == a * (b * c);
+      distrib = a * (b + c) == a * b + a * c;
+      ident = a + 0 == a && a * 1 == a;
+      !(add_assoc && mul_assoc && distrib && ident)
+    },
+  );
+  bad.len == 0 && tail_gcd(270, 192) == 6 && tail_tri(200, 0) == 20100
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_partial_eval_specialization_and_dedup(),
+  test_structural_records_and_with_updates(),
+  test_closures_and_higher_order_functions(),
+  test_exact_algebraic_laws(),
+].where(b -> b).len;

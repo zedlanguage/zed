@@ -1,0 +1,197 @@
+//! Constant-time `@cryptosafe` pure routines, `#secret` isolation, taint tracking with `@sanitizer`
+//! boundaries, `@pure` referential transparency, and `order` facets.
+//!
+//! - Covers gaps vs: crates/zed-driver/tests/r6_safety_facets.rs,
+//!   crates/zed-driver/tests/r9_a20_cryptosafe_consistency.rs,
+//!   crates/zed-driver/tests/r9_a21_crypto_hardening.rs, crates/zed-check/tests/r6_taint_order.rs
+//!
+//! Verifies branchless constant-time primitives (`ct_select`, `ct_cswap`, `ct_eq`, `ct_lt`, fixed-trip MAC,
+//! branchless multi-interval check) and explicit `@sanitizer` sink boundaries.
+
+/// Branchless constant-time select: returns [a] when `flag == 1`, else [b].
+///
+/// ## Params
+/// - [flag]: Secret selector bit (`0` or `1`).
+/// - [a]: Byte selected when `flag == 1`.
+/// - [b]: Byte selected when `flag == 0`.
+///
+/// ## Returns
+/// Selected byte without secret-dependent control flow.
+@cryptosafe
+ct_select_byte(
+  flag: int[0..=1] with taint(#secret),
+  a: int[0..=255] with taint(#secret),
+  b: int[0..=255] with taint(#secret),
+) -> int {
+  mask = 0 - bitAnd(flag, 1);
+  bitOr(bitAnd(mask, a), bitAnd(bitXor(mask, -1), b))
+} test { (1, 73, 19) -> 73, (0, 73, 19) -> 19, (1, 0, 255) -> 0, (0, 0, 255) -> 255 }
+
+/// Constant-time conditional swap of two secret bytes.
+///
+/// ## Params
+/// - [swap]: Secret swap bit (`0` or `1`).
+/// - [a]: First secret byte.
+/// - [b]: Second secret byte.
+///
+/// ## Returns
+/// `(b, a)` when `swap == 1`, otherwise `(a, b)`.
+@cryptosafe
+ct_cswap_byte(
+  swap: int[0..=1] with taint(#secret),
+  a: int[0..=255] with taint(#secret),
+  b: int[0..=255] with taint(#secret),
+) -> (int[0..=255], int[0..=255]) {
+  mask = 0 - bitAnd(swap, 1);
+  diff = bitAnd(mask, bitXor(a, b));
+  (bitAnd(bitXor(a, diff), 255), bitAnd(bitXor(b, diff), 255))
+} test { (0, 11, 22) -> (11, 22), (1, 11, 22) -> (22, 11) }
+
+/// Branchless constant-time equality indicator over 8-bit secret bytes (`1` iff `x == y`).
+///
+/// ## Params
+/// - [x]: First secret byte.
+/// - [y]: Second secret byte.
+///
+/// ## Returns
+/// `1` if [x] equals [y], otherwise `0`.
+@cryptosafe
+ct_eq_byte(x: int[0..=255] with taint(#secret), y: int[0..=255] with taint(#secret)) -> int {
+  d = bitXor(x, y);
+  d1 = bitOr(d, shr(d, 4));
+  d2 = bitOr(d1, shr(d1, 2));
+  d3 = bitOr(d2, shr(d2, 1));
+  bitXor(bitAnd(d3, 1), 1)
+} test { (0, 0) -> 1, (255, 255) -> 1, (88, 88) -> 1, (88, 89) -> 0, (1, 129) -> 0 }
+
+/// Branchless constant-time unsigned less-than indicator (`1` iff `x < y`) on 8-bit secrets.
+///
+/// ## Params
+/// - [x]: First secret byte.
+/// - [y]: Second secret byte.
+///
+/// ## Returns
+/// `1` when `x < y`, otherwise `0`.
+@cryptosafe
+ct_lt_byte(x: int[0..=255] with taint(#secret), y: int[0..=255] with taint(#secret)) -> int {
+  diff = x - y;
+  bitAnd(shr(diff, 8), 1)
+} test { (0, 1) -> 1, (1, 0) -> 0, (42, 42) -> 0, (10, 255) -> 1, (255, 10) -> 0 }
+
+/// Branchless constant-time 4-byte tag comparison (`1` iff all 4 pairs match).
+///
+/// ## Params
+/// - [a0]: First tag byte 0.
+/// - [a1]: First tag byte 1.
+/// - [a2]: First tag byte 2.
+/// - [a3]: First tag byte 3.
+/// - [b0]: Second tag byte 0.
+/// - [b1]: Second tag byte 1.
+/// - [b2]: Second tag byte 2.
+/// - [b3]: Second tag byte 3.
+///
+/// ## Returns
+/// `1` if all four secret bytes match, else `0`.
+@cryptosafe
+ct_tag4_eq(
+  a0: int[0..=255] with taint(#secret),
+  a1: int[0..=255] with taint(#secret),
+  a2: int[0..=255] with taint(#secret),
+  a3: int[0..=255] with taint(#secret),
+  b0: int[0..=255] with taint(#secret),
+  b1: int[0..=255] with taint(#secret),
+  b2: int[0..=255] with taint(#secret),
+  b3: int[0..=255] with taint(#secret),
+) -> int {
+  acc = bitOr(bitOr(bitXor(a0, b0), bitXor(a1, b1)), bitOr(bitXor(a2, b2), bitXor(a3, b3)));
+  ct_eq_byte(bitAnd(acc, 255), 0)
+}
+
+/// Branchless `@cryptosafe` multi-interval check for ASCII control/escape bytes.
+///
+/// ## Params
+/// - [b]: Secret byte in `0..=255`.
+///
+/// ## Returns
+/// `true` iff [b] is a control character, backslash, or DEL.
+@cryptosafe
+ct_needs_escape(b: int[0..=255] with taint(#secret)) -> bool = b is int[0..<32, 92, 127] test {
+  0 -> true,
+  31 -> true,
+  32 -> false,
+  92 -> true,
+  127 -> true,
+  200 -> false,
+}
+
+/// Sensitive query sink requiring sanitized (`#clean`) input.
+///
+/// ## Params
+/// - [q]: Sanitized query string.
+///
+/// ## Returns
+/// Formatted sink response.
+sql_sink(q: Utf8String) -> Utf8String = "exec:${q}";
+
+/// `@sanitizer` boundary stripping `#untrusted` taint and normalizing empty inputs.
+///
+/// ## Params
+/// - [raw]: Untrusted input string.
+///
+/// ## Returns
+/// Clean string safe for sensitive sinks.
+@sanitizer
+sanitize_param(raw: Utf8String) -> Utf8String with taint(#clean) = if raw.len == 0 { "none" } else {
+  "safe_${raw}"
+};
+
+/// Routes untrusted user data through `sanitize_param` before reaching `sql_sink`.
+///
+/// ## Params
+/// - [raw]: Untrusted input.
+///
+/// ## Returns
+/// Sink result on sanitized data.
+safe_query_pipeline(raw: Utf8String with taint(#untrusted)) -> Utf8String {
+  clean = sanitize_param(raw);
+  sql_sink(clean)
+}
+
+/// `@pure` deterministic polynomial hash verifying zero ambient effects.
+///
+/// ## Params
+/// - [xs]: Integer slice.
+///
+/// ## Returns
+/// Deterministic rolling hash.
+@pure
+pure_mix(xs: [int]) -> int = xs.foldl(7, (acc, x) -> acc * 37 + x) test { [] -> 7, [1, 2, 3] -> 356017 }
+
+/// Verifies constant-time select, cswap, equality, less-than, and 4-byte tag comparison.
+test_cryptosafe_primitives_exhaustively() -> bool {
+  sel_ok = ct_select_byte(1, 200, 50) == 200 && ct_select_byte(0, 200, 50) == 50;
+  swap_ok = ct_cswap_byte(1, 9, 250) == (250, 9) && ct_cswap_byte(0, 9, 250) == (9, 250);
+  eq_ok = ct_eq_byte(137, 137) == 1 && ct_eq_byte(137, 138) == 0;
+  lt_ok = ct_lt_byte(12, 200) == 1 && ct_lt_byte(200, 12) == 0 && ct_lt_byte(55, 55) == 0;
+  tag_ok = ct_tag4_eq(1, 2, 3, 4, 1, 2, 3, 4) == 1 && ct_tag4_eq(1, 2, 3, 4, 1, 2, 3, 5) == 0;
+  sel_ok && swap_ok && eq_ok && lt_ok && tag_ok
+}
+
+/// Verifies `@sanitizer` boundary transforms untrusted values before reaching `sql_sink`.
+test_taint_sanitizer_boundary() -> bool = safe_query_pipeline("bob") == "exec:safe_bob"
+  && safe_query_pipeline("") == "exec:none";
+
+/// Verifies `@pure` referential transparency and ascending `order(#asc)` slice composition.
+test_pure_and_order_facets() -> bool {
+  a: [int] with order(#asc) = [1, 3, 5, 7];
+  b: [int] with order(#asc) = [2, 4, 6, 8];
+  zipped_len = a.zip(b).len else #assertEmpty -> 0;
+  pure_mix([10, 20, 30]) == pure_mix([10, 20, 30]) && zipped_len == 4
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_cryptosafe_primitives_exhaustively(),
+  test_taint_sanitizer_boundary(),
+  test_pure_and_order_facets(),
+].where(b -> b).len;

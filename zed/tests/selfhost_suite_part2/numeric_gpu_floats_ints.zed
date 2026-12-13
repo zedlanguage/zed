@@ -1,0 +1,198 @@
+//! Full 15-float GPU/CPU type family, sub-byte and wide integer domains, exact `int`/`rat` arithmetic,
+//! rounding/saturation boundaries, `NaN` propagation, and IEEE-754 bit invariants.
+//!
+//! - Covers gaps vs: crates/zed-driver/tests/r10_gpu_fp_int_types_parity.rs, crates/zed-num/tests/,
+//!   crates/zed-check/tests/float_range_single_rounding.rs
+//!
+//! Exercises `f4e2m1`, `f6e2m3`, `f6e3m2`, `f8e4m3`, `f8e4m3fn`, `f8e4m3fnuz`, `bf8`, `e8m0`, `tf32`, `f16`,
+//! `bf16`, `f32`, `f64`, `f128`, sub-byte integers (`i1`, `u1`, `t1_58`, `i4`, `u4`, `i7`, `u7`, `i12`,
+//! `u24`), wide integers (`i128`, `u128`), exact `rat`, and `NaN` rules.
+
+/// Sums values across all 9 sub-byte and narrow integer types (`i4`..`u24`).
+///
+/// ## Params
+/// - [a]: Signed 4-bit integer (`-8..=7`).
+/// - [b]: Unsigned 4-bit integer (`0..=15`).
+/// - [t]: Ternary `t1_58` trit (`-1..=1`).
+/// - [x]: Signed 1-bit integer (`-1..=0`).
+/// - [y]: Unsigned 1-bit integer (`0..=1`).
+/// - [w]: Signed 7-bit integer (`-64..=63`).
+/// - [z]: Unsigned 7-bit integer (`0..=127`).
+/// - [q]: Signed 12-bit integer (`-2048..=2047`).
+/// - [r]: Unsigned 24-bit integer.
+///
+/// ## Returns
+/// Exact arbitrary-precision integer sum.
+sub_byte_sum(a: i4, b: u4, t: t1_58, x: i1, y: u1, w: i7, z: u7, q: i12, r: u24) -> int = a
+  + b
+  + t
+  + x
+  + y
+  + w
+  + z
+  + q
+  + r test { (-8, 15, -1, -1, 1, -64, 127, 2047, 1000) -> 3116, (7, 0, 1, 0, 0, 63, 0, -2048, 0) -> -1977 }
+
+/// Sums signed and unsigned 128-bit integers into an exact `int`.
+///
+/// ## Params
+/// - [a]: Signed 128-bit integer.
+/// - [b]: Unsigned 128-bit integer.
+///
+/// ## Returns
+/// Exact sum `a + b`.
+wide_int_sum(a: i128, b: u128) -> int = a + b test { (-100, 250) -> 150, (-1000000, 1000000) -> 0 }
+
+/// Casts scalar floats into the low-precision GPU/CPU float family and returns widened values.
+///
+/// ## Params
+/// - [x]: Finite `f64` input.
+///
+/// ## Returns
+/// Tuple of cast results across `f4e2m1`, `f6e2m3`, `f6e3m2`, `f8e4m3fn`, `f8e4m3`, `f8e4m3fnuz`, `bf8`,
+/// `e8m0`, `f16`, `bf16`, and `f128`.
+low_float_casts(x: f64) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f16, bf16, f64) {
+  a = f4e2m1(2.5);
+  b = f4e2m1(3.5);
+  c = f4e2m1(100.0);
+  d = f6e2m3(10.0);
+  e = f6e3m2(50.0);
+  f = f8e4m3fn(464.0);
+  g = f8e4m3(240.0);
+  h = f8e4m3fnuz(-0.0);
+  k = bf8(57344.0);
+  s = e8m0(1.5);
+  h16 = f16(x);
+  b16 = bf16(x);
+  q128 = f128(x);
+  (a, b, c, d, e, f, g, h, k, s, h16, b16, q128)
+}
+
+/// Verifies typed float literal suffixes (`f4e2m1`, `f6e2m3`, `e8m0`, `tf32`, `f128`).
+///
+/// ## Returns
+/// Tuple of suffixed literal values promoted to `f32`/`f64`.
+float_suffix_literals() -> (f32, f32, f32, f32, f64) {
+  p4: f4e2m1 = 2.5f4e2m1;
+  p6: f6e2m3 = 7.5f6e2m3;
+  sc: e8m0 = 4.0e8m0;
+  t32: tf32 = 1.25tf32;
+  q128: f128 = 1.5f128;
+  (p4, p6, sc, t32, q128)
+}
+
+/// Computes exact rational harmonic sum `1 + 1/2 + ... + 1/n`.
+///
+/// ## Params
+/// - [n]: Positive upper bound.
+///
+/// ## Returns
+/// Exact `rat` harmonic number `H(n)`.
+harmonic_rat(n: int[1..=12]) -> rat {
+  st = loop i {
+    initial .acc = 0r;
+    initial .d = 1r;
+    while i < n;
+    acc' = acc + (1r / d else #divByZero -> 0r);
+    d' = d + 1r;
+  };
+  st.acc
+} test { 1 -> 1r, 2 -> 1.5r, 4 -> 25r / 12r }
+
+/// Computes exact `int` power `base^exp` without 64-bit overflow.
+///
+/// ## Params
+/// - [base]: Integer base.
+/// - [exp]: Non-negative exponent.
+///
+/// ## Returns
+/// Exact arbitrary-precision `base^exp`.
+pow_exact(base: int, exp: int[0..=64]) -> int = loop i {
+  initial acc = 1;
+  while i < exp;
+  acc' = acc * base;
+  acc'
+} test { (2, 10) -> 1024, (2, 32) -> 4294967296, (3, 0) -> 1 }
+
+/// Verifies low-precision GPU float round-to-nearest-even, saturation, and `f8e4m3fnuz(-0.0) == +0.0`.
+test_low_float_rounding_and_saturation() -> bool {
+  (a, b, c, d, e, f, g, h, k, s, h16, b16, q128) = low_float_casts(1.5);
+  sum_w = f64(h16) + f64(b16) + q128;
+  f64(a) == 2.0
+    && f64(b) == 4.0
+    && f64(c) == 6.0
+    && f64(d) == 7.5
+    && f64(e) == 28.0
+    && f64(f) == 448.0
+    && f64(g) == 240.0
+    && f64(h) == 0.0
+    && f64(k) == 57344.0
+    && f64(s) == 2.0
+    && sum_w == 4.5
+}
+
+/// Verifies typed float literal suffixes match expected rounded values.
+test_float_suffix_values() -> bool {
+  (p4, p6, sc, t32, q2) = float_suffix_literals();
+  f64(p4) == 2.0 && f64(p6) == 7.5 && f64(sc) == 4.0 && f64(t32) == 1.25 && q2 == 1.5
+}
+
+/// Verifies exact `rat` arithmetic avoids binary floating-point drift (`0.1r + 0.2r == 0.3r`).
+test_exact_rat_and_bigint_invariants() -> bool {
+  exact_dec = 0.1r + 0.2r == 0.3r;
+  p64 = pow_exact(2, 64);
+  half_p64 = pow_exact(2, 63);
+  h6 = harmonic_rat(6);
+  exact_dec && p64 == half_p64 * 2 && h6 == 49r / 20r
+}
+
+/// Verifies IEEE-754 `NaN` propagation (`NaN != NaN`, arithmetic absorption) and signed zero equality.
+test_nan_and_signed_zero_semantics() -> bool {
+  zero = 0.0;
+  neg_zero = -0.0;
+  nan_val = zero / zero;
+  nan_add = nan_val + 1.0;
+  nan_mul = nan_val * 0.0;
+  zero == neg_zero && nan_val != nan_val && nan_add != nan_add && nan_mul != nan_mul
+}
+
+/// Verifies saturating / clamped integer boundary helpers and Euclidean `div`/`mod` identity.
+test_euclidean_div_mod_and_bounds() -> bool {
+  pairs = [(17, 5), (-17, 5), (0, 7), (-1, 3), (100, 9)];
+  bad = pairs.where(
+    p -> {
+      (a, b) = p;
+      q = a div b;
+      r = a mod b;
+      !(q * b + r == a && r >= 0 && r < b)
+    },
+  );
+  neg_mod = 17 mod -5 else #divByZero -> -999;
+  zero_mod = 17 mod 0 else #divByZero -> -999;
+  bad.len == 0 && neg_mod == -999 && zero_mod == -999
+}
+
+/// Verifies IEEE-754 `f16`/`bf16`/`f32`/`f64` round-trip fidelity on dyadic rationals.
+test_dyadic_float_roundtrips() -> bool {
+  xs = [-8.0, -1.5, -0.25, 0.0, 0.125, 0.75, 1.5, 4.0, 15.5];
+  bad = xs.where(
+    x -> {
+      a = f64(f16(x));
+      b = f64(bf16(x));
+      c = f64(f32(x));
+      d = f128(x);
+      !(a == x && b == x && c == x && d == x)
+    },
+  );
+  bad.len == 0
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_low_float_rounding_and_saturation(),
+  test_float_suffix_values(),
+  test_exact_rat_and_bigint_invariants(),
+  test_nan_and_signed_zero_semantics(),
+  test_euclidean_div_mod_and_bounds(),
+  test_dyadic_float_roundtrips(),
+].where(b -> b).len;

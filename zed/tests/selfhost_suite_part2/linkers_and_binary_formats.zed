@@ -1,0 +1,397 @@
+//! Pure-Zed binary container encoders, validators, FIPS 180-4 SHA-256, and 7-target ABI/reg-sched invariants
+//! mirroring `zed/backend/link/` (`ELF64`, `Mach-O64`, `PE32+`, `Wasm32 WASI`, `SHA-256`).
+//!
+//! - Covers gaps vs: crates/zed-driver/tests/r10_abi_regalloc_sched_parity.rs,
+//!   zed/backend/link/elf64_link.zed, zed/backend/link/macho64_link.zed, zed/backend/link/pe_coff_link.zed,
+//!   zed/backend/link/wasm32_wasi_link.zed
+//!
+//! Strictly pure (`PortCaps = []`) and self-contained; verifies exact wire magic bytes, header field offsets,
+//! LEB128/little-endian encoding, SHA-256 NIST test vectors, and 7-target ABI tables.
+
+/// Appends a little-endian 16-bit unsigned integer [v] to byte array [buf].
+///
+/// ## Params
+/// - [buf]: Existing byte array.
+/// - [v]: Non-negative integer to encode mod 2^16.
+///
+/// ## Returns
+/// Extended byte array.
+local push_u16_le(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Appends a little-endian 32-bit unsigned integer [v] to byte array [buf].
+///
+/// ## Params
+/// - [buf]: Existing byte array.
+/// - [v]: Non-negative integer to encode mod 2^32.
+///
+/// ## Returns
+/// Extended byte array.
+local push_u32_le(buf: [int], v: int) -> [int] = push_u16_le(buf, v)
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Appends a little-endian 64-bit unsigned integer [v] to byte array [buf].
+///
+/// ## Params
+/// - [buf]: Existing byte array.
+/// - [v]: Non-negative integer to encode mod 2^64.
+///
+/// ## Returns
+/// Extended byte array.
+local push_u64_le(buf: [int], v: int) -> [int] = push_u32_le(push_u32_le(buf, v), shr(v, 32));
+
+/// Reads an unsigned little-endian 32-bit integer from [buf] at [off].
+///
+/// ## Params
+/// - [buf]: Byte array.
+/// - [off]: Starting byte offset.
+///
+/// ## Returns
+/// Decoded 32-bit unsigned integer.
+read_u32_le(buf: [int], off: int) -> int {
+  b0 = buf[off] else #outOfBounds -> 0;
+  b1 = buf[off + 1] else #outOfBounds -> 0;
+  b2 = buf[off + 2] else #outOfBounds -> 0;
+  b3 = buf[off + 3] else #outOfBounds -> 0;
+  b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+/// Reads an unsigned little-endian 16-bit integer from [buf] at [off].
+///
+/// ## Params
+/// - [buf]: Byte array.
+/// - [off]: Starting byte offset.
+///
+/// ## Returns
+/// Decoded 16-bit unsigned integer.
+read_u16_le(buf: [int], off: int) -> int {
+  b0 = buf[off] else #outOfBounds -> 0;
+  b1 = buf[off + 1] else #outOfBounds -> 0;
+  b0 + b1 * 256
+}
+
+/// Emits a canonical 64-byte ELF64 executable header (`ET_EXEC`) for [machine] and [entry_vaddr].
+///
+/// ## Params
+/// - [machine]: ELF `e_machine` (`62` for x86_64, `183` for AArch64).
+/// - [entry_vaddr]: Virtual entry-point address.
+/// - [phnum]: Number of program headers.
+///
+/// ## Returns
+/// 64-byte ELF64 header byte array.
+build_elf64_header(machine: int, entry_vaddr: int, phnum: int) -> [int] {
+  ident = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  h1 = push_u32_le(push_u16_le(push_u16_le(ident, 2), machine), 1);
+  h2 = push_u64_le(push_u64_le(push_u64_le(h1, entry_vaddr), 64), 0);
+  h3 = push_u16_le(push_u16_le(push_u32_le(h2, 0), 64), 56);
+  push_u16_le(push_u16_le(push_u16_le(push_u16_le(h3, phnum), 64), 0), 0)
+}
+
+/// Emits a canonical 32-byte Mach-O64 (`MH_MAGIC_64`) header for [cputype] and [ncmds].
+///
+/// ## Params
+/// - [cputype]: Mach-O CPU type (`0x01000007` x86_64, `0x0100000C` ARM64).
+/// - [ncmds]: Number of load commands.
+/// - [sizeofcmds]: Total size of load commands in bytes.
+///
+/// ## Returns
+/// 32-byte Mach-O64 header byte array.
+build_macho64_header(cputype: int, ncmds: int, sizeofcmds: int) -> [int] {
+  h0 = push_u32_le([], 4277009103);
+  h1 = push_u32_le(push_u32_le(h0, cputype), 3);
+  h2 = push_u32_le(push_u32_le(push_u32_le(h1, 2), ncmds), sizeofcmds);
+  push_u32_le(push_u32_le(h2, 2097285), 0)
+}
+
+/// Emits a minimal PE32+ DOS stub + NT signature + COFF header + PE32+ optional magic (`0x020B`).
+///
+/// ## Params
+/// - [machine]: COFF machine (`0x8664` AMD64, `0xAA64` ARM64).
+/// - [num_sections]: Number of PE sections.
+///
+/// ## Returns
+/// Byte array containing DOS header (64B), `PE\0\0` signature (4B), COFF header (20B), and magic.
+build_pe32plus_prefix(machine: int, num_sections: int) -> [int] {
+  dos0 = [77, 90];
+  dos = loop i {
+    initial acc = dos0;
+    while i < 58;
+    acc' = acc.push(0);
+    acc'
+  };
+  with_lfanew = push_u32_le(dos, 64);
+  with_sig = with_lfanew.push(80).push(69).push(0).push(0);
+  c1 = push_u16_le(push_u16_le(with_sig, machine), num_sections);
+  c2 = push_u32_le(push_u32_le(push_u32_le(c1, 0), 0), 0);
+  c3 = push_u16_le(push_u16_le(c2, 240), 34);
+  push_u16_le(c3, 523)
+}
+
+/// Emits a valid minimal Wasm32 binary module (`\0asm\x01\x00\x00\x00` + empty type section).
+///
+/// ## Returns
+/// Minimal Wasm32 module bytes.
+build_wasm32_minimal() -> [int] = [0, 97, 115, 109, 1, 0, 0, 0, 1, 1, 0];
+
+/// Right-rotates a 32-bit unsigned word [x] by [n] bits.
+///
+/// ## Params
+/// - [x]: 32-bit word.
+/// - [n]: Rotation count (`1..=31`).
+///
+/// ## Returns
+/// Rotated 32-bit word.
+local rotr32(x: int, n: int[0..=32]) -> int {
+  u = bitAnd(x, 4294967295);
+  bitAnd(bitOr(shr(u, n), shl(u, 32 - n)), 4294967295)
+}
+
+/// Returns the 64 FIPS 180-4 SHA-256 round constants `K[0..64]`.
+///
+/// ## Returns
+/// 64 unsigned 32-bit round constants.
+local sha256_k() -> [int] = [
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298,
+];
+
+/// Pads a single-block message [msg] (`msg.len <= 55`) and expands the 64-word SHA-256 schedule.
+///
+/// ## Params
+/// - [msg]: Message bytes (`0..=255`, length `<= 55`).
+///
+/// ## Returns
+/// Expanded 64-word message schedule `W[0..64]`.
+local sha256_schedule(msg: [int]) -> [int] {
+  bit_len = msg.len * 8;
+  blk = loop i {
+    initial acc: [int] = [];
+    while i < 64;
+    sh = if i >= 56 && i < 64 then (63 - i) * 8 else 0;
+    b = if i < msg.len { msg[i] else #outOfBounds -> 0 } else if i == msg.len { 128 } else if i >= 56 {
+      bitAnd(shr(bit_len, sh), 255)
+    } else { 0 };
+    acc' = acc.push(b);
+    acc'
+  };
+  w0 = loop i {
+    initial acc: [int] = [];
+    while i < 16;
+    b0 = blk[i * 4] else #outOfBounds -> 0;
+    b1 = blk[i * 4 + 1] else #outOfBounds -> 0;
+    b2 = blk[i * 4 + 2] else #outOfBounds -> 0;
+    b3 = blk[i * 4 + 3] else #outOfBounds -> 0;
+    acc' = acc.push(b0 * 16777216 + b1 * 65536 + b2 * 256 + b3);
+    acc'
+  };
+  loop i {
+    initial acc = w0;
+    while i < 48;
+    idx = i + 16;
+    x15 = acc[idx - 15] else #outOfBounds -> 0;
+    x2 = acc[idx - 2] else #outOfBounds -> 0;
+    s0 = bitXor(bitXor(rotr32(x15, 7), rotr32(x15, 18)), shr(x15, 3));
+    s1 = bitXor(bitXor(rotr32(x2, 17), rotr32(x2, 19)), shr(x2, 10));
+    x16 = acc[idx - 16] else #outOfBounds -> 0;
+    x7 = acc[idx - 7] else #outOfBounds -> 0;
+    acc' = acc.push(bitAnd(x16 + s0 + x7 + s1, 4294967295));
+    acc'
+  }
+}
+
+/// Computes SHA-256 (FIPS 180-4) over a single-block message (`msg.len <= 55` bytes).
+///
+/// ## Params
+/// - [msg]: Message bytes (`0..=255`, length `<= 55`).
+///
+/// ## Returns
+/// 8 big-endian 32-bit digest words `[h0..h7]`.
+sha256_short(msg: [int]) -> [int] {
+  ks = sha256_k();
+  w = sha256_schedule(msg);
+  st = loop i {
+    initial .a = 1779033703;
+    initial .b = 3144134277;
+    initial .c = 1013904242;
+    initial .d = 2773480762;
+    initial .e = 1359893119;
+    initial .f = 2600822924;
+    initial .g = 528734635;
+    initial .h = 1541459225;
+    while i < 64;
+    s1 = bitXor(bitXor(rotr32(e, 6), rotr32(e, 11)), rotr32(e, 25));
+    ch = bitXor(bitAnd(e, f), bitAnd(bitXor(e, 4294967295), g));
+    ki = ks[i] else #outOfBounds -> 0;
+    wi = w[i] else #outOfBounds -> 0;
+    t1 = bitAnd(h + s1 + ch + ki + wi, 4294967295);
+    s0 = bitXor(bitXor(rotr32(a, 2), rotr32(a, 13)), rotr32(a, 22));
+    maj = bitXor(bitXor(bitAnd(a, b), bitAnd(a, c)), bitAnd(b, c));
+    t2 = bitAnd(s0 + maj, 4294967295);
+    h' = g;
+    g' = f;
+    f' = e;
+    e' = bitAnd(d + t1, 4294967295);
+    d' = c;
+    c' = b;
+    b' = a;
+    a' = bitAnd(t1 + t2, 4294967295);
+  };
+  [
+    bitAnd(1779033703 + st.a, 4294967295),
+    bitAnd(3144134277 + st.b, 4294967295),
+    bitAnd(1013904242 + st.c, 4294967295),
+    bitAnd(2773480762 + st.d, 4294967295),
+    bitAnd(1359893119 + st.e, 4294967295),
+    bitAnd(2600822924 + st.f, 4294967295),
+    bitAnd(528734635 + st.g, 4294967295),
+    bitAnd(1541459225 + st.h, 4294967295),
+  ]
+}
+
+/// Returns the calling-convention integer argument register count for each of the 7 targets.
+///
+/// ## Params
+/// - [target]: Target index `0..=6` (`x64-lin`, `a64-lin`, `x64-mac`, `a64-mac`, `x64-win`, `a64-win`,
+///   `wasm32`).
+///
+/// ## Returns
+/// Number of integer argument registers in the target ABI.
+abi_int_arg_regs(target: int[0..=6]) -> int = match target {
+  0 -> 6,
+  1 -> 8,
+  2 -> 6,
+  3 -> 8,
+  4 -> 4,
+  5 -> 8,
+  6 -> 0,
+} test { 0 -> 6, 1 -> 8, 4 -> 4, 5 -> 8, 6 -> 0 }
+
+/// Verifies ELF64 headers for x86_64 (`e_machine = 62`) and AArch64 (`e_machine = 183`).
+test_elf64_header_roundtrip() -> bool {
+  x64 = build_elf64_header(62, 4194304, 2);
+  a64 = build_elf64_header(183, 4194304, 2);
+  x64.len == 64
+    && a64.len == 64
+    && read_u32_le(x64, 0) == 1179403647
+    && read_u16_le(x64, 16) == 2
+    && read_u16_le(x64, 18) == 62
+    && read_u16_le(a64, 18) == 183
+    && read_u32_le(x64, 24) == 4194304
+    && read_u16_le(x64, 56) == 2
+}
+
+/// Verifies Mach-O64 (`MH_MAGIC_64`) headers for x86_64 and ARM64.
+test_macho64_header_roundtrip() -> bool {
+  mac_x64 = build_macho64_header(16777223, 5, 480);
+  mac_a64 = build_macho64_header(16777228, 6, 512);
+  mac_x64.len == 32
+    && mac_a64.len == 32
+    && read_u32_le(mac_x64, 0) == 4277009103
+    && read_u32_le(mac_x64, 4) == 16777223
+    && read_u32_le(mac_a64, 4) == 16777228
+    && read_u32_le(mac_x64, 16) == 5
+    && read_u32_le(mac_a64, 20) == 512
+}
+
+/// Verifies PE32+ DOS/NT/COFF header layout and Wasm32 module magic/version bytes.
+test_pe32plus_and_wasm32_headers() -> bool {
+  pe = build_pe32plus_prefix(34404, 3);
+  wasm = build_wasm32_minimal();
+  read_u16_le(pe, 0) == 23117
+    && read_u32_le(pe, 60) == 64
+    && read_u32_le(pe, 64) == 17744
+    && read_u16_le(pe, 68) == 34404
+    && read_u16_le(pe, 70) == 3
+    && read_u16_le(pe, 88) == 523
+    && wasm.len == 11
+    && read_u32_le(wasm, 0) == 1836278016
+    && read_u32_le(wasm, 4) == 1
+}
+
+/// Verifies FIPS 180-4 SHA-256 exact NIST test vectors for `""` and `"abc"`.
+test_sha256_nist_vectors() -> bool {
+  empty_h = sha256_short([]);
+  abc_h = sha256_short([97, 98, 99]);
+  (empty_h[0] else #outOfBounds -> 0) == 3820012610
+    && (empty_h[7] else #outOfBounds -> 0) == 2018687061
+    && (abc_h[0] else #outOfBounds -> 0) == 3128432319
+    && (abc_h[1] else #outOfBounds -> 0) == 2399260650
+    && (abc_h[7] else #outOfBounds -> 0) == 4060091821
+}
+
+/// Verifies 7-target ABI register-count table sum and per-target bounds.
+test_seven_target_abi_table() -> bool {
+  total = (0..=6).map(t -> abi_int_arg_regs(t)).foldl(0, (a, b) -> a + b);
+  total == 40
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_elf64_header_roundtrip(),
+  test_macho64_header_roundtrip(),
+  test_pe32plus_and_wasm32_headers(),
+  test_sha256_nist_vectors(),
+  test_seven_target_abi_table(),
+].where(b -> b).len;

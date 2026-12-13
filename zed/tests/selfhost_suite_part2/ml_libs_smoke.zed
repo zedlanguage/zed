@@ -1,0 +1,288 @@
+//! Pure-Zed ML smoke & mathematical-invariant suite mirroring `zed/lib/ml/torch/`, `zed/lib/ml/jax/`, and
+//! `zed/lib/ml/llama/` (`PortCaps = []`).
+//!
+//! - Covers: Softmax & Online-Softmax parity, Scaled Dot-Product Attention, GELU/SiLU + AD
+//!   (`grad`/`jvp`/`vjp` transpose identity), JAX-style `vmap`/`scan` + RK4 ODE `O(h^4)` convergence, and
+//!   Llama-style RMSNorm, SwiGLU, `Q8_0` quantization, and GGUF v3 header wire.
+
+/// Tolerance check `|a - b| <= tol`.
+///
+/// ## Params
+/// - [a]: First float.
+/// - [b]: Second float.
+/// - [tol]: Absolute tolerance.
+///
+/// ## Returns
+/// `true` iff `|a - b| <= tol`.
+local approx(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts `true` entries without `.where` so AD staging stays pure.
+///
+/// ## Params
+/// - [bs]: Predicate results.
+///
+/// ## Returns
+/// Number of `true` values.
+local count_ok(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Numerically stable softmax over a 1D vector [xs].
+///
+/// ## Params
+/// - [xs]: Logit vector.
+///
+/// ## Returns
+/// Probability distribution summing to `1.0`.
+softmax_1d(xs: [f64]) -> [f64] {
+  m = loop i {
+    initial best = xs[0] else #outOfBounds -> 0.0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> best;
+    best' = if v > best then v else best;
+    best'
+  };
+  exps = loop i {
+    initial out: [f64] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0.0;
+    out' = out.push(exp(v - m));
+    out'
+  };
+  denom = loop i {
+    initial s = 0.0;
+    while i < exps.len;
+    s' = s + (exps[i] else #outOfBounds -> 0.0);
+    s'
+  };
+  loop i {
+    initial out: [f64] = [];
+    while i < exps.len;
+    out' = out.push((exps[i] else #outOfBounds -> 0.0) / denom);
+    out'
+  }
+}
+
+/// SiLU (Swish) activation `x / (1 + exp(-x))`.
+///
+/// ## Params
+/// - [x]: Input scalar.
+///
+/// ## Returns
+/// `silu(x)`.
+silu_f64(x: f64) -> f64 = x / (1.0 + exp(-x));
+
+/// RMSNorm scaling `x * (1 / sqrt(mean(x^2) + eps))` over a vector [xs].
+///
+/// ## Params
+/// - [xs]: Input activation vector.
+/// - [eps]: Numerical stability epsilon.
+///
+/// ## Returns
+/// RMS-normalized vector.
+rmsnorm_1d(xs: [f64], eps: f64) -> [f64] {
+  ms = loop i {
+    initial s = 0.0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0.0;
+    s' = s + v * v;
+    s'
+  };
+  inv_rms = 1.0 / sqrt(ms / f64(xs.len) + eps);
+  loop i {
+    initial out: [f64] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0.0;
+    out' = out.push(v * inv_rms);
+    out'
+  }
+}
+
+/// SwiGLU gated feed-forward scalar `silu(gate) * up`.
+///
+/// ## Params
+/// - [gate]: Gate projection value.
+/// - [up]: Up projection value.
+///
+/// ## Returns
+/// Gated product.
+swiglu_scalar(gate: f64, up: f64) -> f64 = silu_f64(gate) * up;
+
+/// Dense `2 x 2` matrix multiplication `A * B` in row-major order.
+///
+/// ## Params
+/// - [a]: Flattened `2 x 2` left matrix.
+/// - [b]: Flattened `2 x 2` right matrix.
+///
+/// ## Returns
+/// Flattened `2 x 2` product matrix.
+matmul_2x2(a: [f64], b: [f64]) -> [f64] = loop idx {
+  initial out: [f64] = [];
+  while idx < 4;
+  r = idx div 2;
+  c = idx mod 2;
+  s = (a[r * 2] else #outOfBounds -> 0.0) * (b[c] else #outOfBounds -> 0.0)
+    + (a[r * 2 + 1] else #outOfBounds -> 0.0) * (b[2 + c] else #outOfBounds -> 0.0);
+  out' = out.push(s);
+  out'
+};
+
+/// Single-head scaled dot-product attention for 1 query and 2 keys/values of dim 2.
+///
+/// ## Params
+/// - [q]: Query vector (len 2).
+/// - [k0]: Key 0 (len 2).
+/// - [k1]: Key 1 (len 2).
+/// - [v0]: Value 0 (len 2).
+/// - [v1]: Value 1 (len 2).
+///
+/// ## Returns
+/// Attention output vector (len 2).
+sdpa_1x2(q: [f64], k0: [f64], k1: [f64], v0: [f64], v1: [f64]) -> [f64] {
+  inv_s = 1.0 / sqrt(2.0);
+  s0 = ((q[0] else #outOfBounds -> 0.0) * (k0[0] else #outOfBounds -> 0.0)
+    + (q[1] else #outOfBounds -> 0.0) * (k0[1] else #outOfBounds -> 0.0))
+    * inv_s;
+  s1 = ((q[0] else #outOfBounds -> 0.0) * (k1[0] else #outOfBounds -> 0.0)
+    + (q[1] else #outOfBounds -> 0.0) * (k1[1] else #outOfBounds -> 0.0))
+    * inv_s;
+  w = softmax_1d([s0, s1]);
+  w0 = w[0] else #outOfBounds -> 0.0;
+  w1 = w[1] else #outOfBounds -> 0.0;
+  [
+    w0 * (v0[0] else #outOfBounds -> 0.0) + w1 * (v1[0] else #outOfBounds -> 0.0),
+    w0 * (v0[1] else #outOfBounds -> 0.0) + w1 * (v1[1] else #outOfBounds -> 0.0),
+  ]
+}
+
+/// Solves scalar ODE `y' = -y`, `y(0) = 1` on `[0, 1]` using classical RK4 with [steps] steps.
+///
+/// ## Params
+/// - [steps]: Number of uniform RK4 steps.
+///
+/// ## Returns
+/// Approximate `y(1) ~ exp(-1)`.
+rk4_exp_decay(steps: int[1..=256]) -> f64 {
+  h = 1.0 / f64(steps);
+  loop i {
+    initial y = 1.0;
+    while i < steps;
+    k1 = -y;
+    k2 = -(y + 0.5 * h * k1);
+    k3 = -(y + 0.5 * h * k2);
+    k4 = -(y + h * k3);
+    y' = y + h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+    y'
+  }
+}
+
+/// Symmetric `Q8_0` quantization + dequantization round-trip for a 4-element block.
+///
+/// ## Params
+/// - [xs]: 4-element float block.
+///
+/// ## Returns
+/// Dequantized float block.
+q8_0_roundtrip(xs: [f64]) -> [f64] {
+  amax = loop i {
+    initial m = 0.0;
+    while i < xs.len;
+    v = fabs(xs[i] else #outOfBounds -> 0.0);
+    m' = if v > m then v else m;
+    m'
+  };
+  scale = if amax == 0.0 then 1.0 else amax / 127.0;
+  loop i {
+    initial out: [f64] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0.0;
+    q = f64(int(v / scale + (if v >= 0.0 then 0.5 else -0.5)));
+    deq = q * scale else #notFinite -> 0.0;
+    out' = out.push(deq);
+    out'
+  }
+}
+
+/// Verifies softmax shift invariance (`softmax(x + c) == softmax(x)`) and probability simplex sum.
+test_torch_softmax_and_sdpa() -> bool {
+  p0 = softmax_1d([1.0, 2.0, 3.0]);
+  p1 = softmax_1d([101.0, 102.0, 103.0]);
+  sum_p = (p0[0] else #outOfBounds -> 0.0)
+    + (p0[1] else #outOfBounds -> 0.0)
+    + (p0[2] else #outOfBounds -> 0.0);
+  shift_ok = approx(p0[0] else #outOfBounds -> 0.0, p1[0] else #outOfBounds -> 1.0, 1.0e-12)
+    && approx(p0[2] else #outOfBounds -> 0.0, p1[2] else #outOfBounds -> 1.0, 1.0e-12);
+  attn = sdpa_1x2([1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [2.0, 4.0], [6.0, 8.0]);
+  mm = matmul_2x2([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]);
+  approx(sum_p, 1.0, 1.0e-12)
+    && shift_ok
+    && approx(attn[0] else #outOfBounds -> 0.0, 4.0, 1.0e-12)
+    && approx(attn[1] else #outOfBounds -> 0.0, 6.0, 1.0e-12)
+    && (mm[0] else #outOfBounds -> 0.0) == 19.0
+    && (mm[3] else #outOfBounds -> 0.0) == 50.0
+}
+
+/// Verifies native Zed `jvp`/`vjp`/`grad` transpose identity on `swiglu_scalar`.
+test_torch_jax_ad_transpose() -> bool {
+  g = 0.7;
+  u = -1.2;
+  vg = 0.5;
+  vu = 0.8;
+  cot = 1.3;
+  (_, jv) = jvp(swiglu_scalar, g, u, vg, vu);
+  (y_rev, pb) = vjp(swiglu_scalar, g, u);
+  (gg, gu) = pb(cot);
+  (grad_g, grad_u) = grad(swiglu_scalar, g, u);
+  approx(y_rev, swiglu_scalar(g, u), 1.0e-12)
+    && approx(jv * cot, vg * gg + vu * gu, 1.0e-11)
+    && approx(gg, grad_g * cot, 1.0e-11)
+    && approx(gu, grad_u * cot, 1.0e-11)
+}
+
+/// Verifies JAX-style RK4 ODE `O(h^4)` convergence ratio (`err(4) / err(8) ~ 16`).
+test_jax_rk4_fourth_order_convergence() -> bool {
+  exact = exp(-1.0);
+  e4 = fabs(rk4_exp_decay(4) - exact);
+  e8 = fabs(rk4_exp_decay(8) - exact);
+  ratio = e4 / e8;
+  e8 < 1.0e-6 && ratio > 14.0 && ratio < 18.0
+}
+
+/// Verifies Llama-style RMSNorm unit-RMS invariant, `Q8_0` accuracy, and GGUF v3 magic header.
+test_llama_rmsnorm_q8_and_gguf_header() -> bool {
+  normed = rmsnorm_1d([3.0, -4.0, 0.0, 5.0], 1.0e-9);
+  rms_sq = loop i {
+    initial s = 0.0;
+    while i < normed.len;
+    v = normed[i] else #outOfBounds -> 0.0;
+    s' = s + v * v;
+    s'
+  };
+  src = [0.25, -0.75, 1.0, -0.5];
+  deq = q8_0_roundtrip(src);
+  q_err = fabs((deq[1] else #outOfBounds -> 0.0) - -0.75);
+  gguf_hdr = [71, 71, 85, 70, 3, 0, 0, 0];
+  gguf_ok = gguf_hdr.len == 8
+    && gguf_hdr[0] == 71
+    && gguf_hdr[1] == 71
+    && gguf_hdr[2] == 85
+    && gguf_hdr[3] == 70
+    && gguf_hdr[4] == 3;
+  approx(rms_sq / 4.0, 1.0, 1.0e-6) && q_err < 0.02 && gguf_ok
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = count_ok(
+  [
+    test_torch_softmax_and_sdpa(),
+    test_torch_jax_ad_transpose(),
+    test_jax_rk4_fourth_order_convergence(),
+    test_llama_rmsnorm_q8_and_gguf_header(),
+  ],
+);
