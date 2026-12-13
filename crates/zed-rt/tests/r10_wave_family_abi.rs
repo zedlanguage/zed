@@ -156,6 +156,22 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() -> Result<
     null_lc.flags = WF_FAM_NEEDS_LAST_COL;
     null_lc.out_last_col = ptr::null_mut();
     assert_eq!(run_abi(&mut ctx, &null_lc), -1);
+    let mut bad_n = dummy;
+    bad_n.n = -1;
+    assert_eq!(run_abi(&mut ctx, &bad_n), -1);
+    let mut null_row = dummy;
+    null_row.out_final_row = ptr::null_mut();
+    assert_eq!(run_abi(&mut ctx, &null_row), -1);
+    // Non-array row0 fails closed in read_word_as_i64_slice
+    assert_eq!(run_abi(&mut ctx, &dummy), -1);
+    // Cover Debug impls on WavefrontFamily2DCallArgs and WavefrontFamilyEnv
+    let env_dbg = WavefrontFamilyEnv {
+        a_ptr: ptr::null(),
+        b_ptr: ptr::null(),
+        cols_stride: 1,
+        extras_ptr: ptr::null(),
+    };
+    assert!(!format!("{dummy:?}{env_dbg:?}").is_empty());
 
     // 2. BorrowI64 + OwnedI64 padded + needs_lc + extras
     let row0 = ctx.heap.alloc_flat_i64(&[0, 1, 2, 3, 4], 5)?;
@@ -256,6 +272,33 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() -> Result<
         WF_FAM_HAS_A | WF_FAM_HAS_A_DEFAULT | WF_FAM_HAS_B | WF_FAM_B_IS_U8 | WF_FAM_HAS_B_DEFAULT;
     assert_eq!(run_abi(&mut ctx, &ab), 0);
     release_raw(&mut ctx, out_row)?;
+
+    // Non-int element in boxed array fails closed
+    // SAFETY: inline `Word::bool(true)` holds no heap pointers or refcounts.
+    let bad_boxed = unsafe { ctx.heap.alloc_array(&[Word::bool(true), Word::int(1)])? };
+    let mut bad_elem = ab;
+    bad_elem.a_seq = bad_boxed;
+    bad_elem.flags = WF_FAM_HAS_A;
+    assert_eq!(run_abi(&mut ctx, &bad_elem), -1);
+    release_raw(&mut ctx, bad_boxed)?;
+
+    // Non-bytes word passed as u8 sequence fails closed
+    let mut bad_u8 = ab;
+    bad_u8.b_seq = Word::unit();
+    bad_u8.flags = WF_FAM_HAS_B | WF_FAM_B_IS_U8;
+    assert_eq!(run_abi(&mut ctx, &bad_u8), -1);
+
+    // Unproven dimension > MAX_UNPROVEN_DIM fails closed in check_unproven_bounds
+    let mut huge_m = base_args(
+        row0,
+        scratch2,
+        Word::unit(),
+        &raw mut out_row,
+        ptr::null_mut(),
+    );
+    huge_m.m = 1_000_001;
+    huge_m.n = 4;
+    assert_eq!(run_abi(&mut ctx, &huge_m), -1);
 
     // Release all owned test inputs and assert zero RC leaks!
     for w in [row0, a_flat, b_short, boxed_row0, boxed_a, bytes_b] {

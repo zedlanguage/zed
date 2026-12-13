@@ -8,6 +8,8 @@ mod extract_body;
 mod family_ir;
 #[cfg(test)]
 mod o3b_cov_tests;
+#[cfg(test)]
+mod o3b_extract_cov_tests;
 pub mod unswitch;
 
 use cranelift_module::{FuncId as ClifFuncId, Module};
